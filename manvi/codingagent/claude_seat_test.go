@@ -668,3 +668,48 @@ func TestClaudeSeatEmailCollisionNamesTheSeatNotTheEmail(t *testing.T) {
 		t.Fatalf("collision error should name the validated seat: %v", err)
 	}
 }
+
+func TestClaudeSeatManviClaudeHomeTakesPrecedenceOverUserHome(t *testing.T) {
+	defaultHome := t.TempDir()
+	t.Setenv("HOME", defaultHome)
+	t.Setenv("USERPROFILE", defaultHome)
+
+	overrideHome := filepath.Join(t.TempDir(), "claude-home")
+	if err := os.Mkdir(overrideHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	seat := filepath.Join(overrideHome, ".claude-override")
+	if err := os.MkdirAll(seat, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeSeatTestFile(t, filepath.Join(overrideHome, ".claude-accounts"), "override "+seat+"\n")
+
+	repo := filepath.Join(overrideHome, "work", "repo")
+	writeSeatTestFile(t, filepath.Join(repo, ".claude-account"), "override\n")
+
+	t.Setenv(ClaudeHomeVariable, overrideHome)
+	resolvedSeat, err := filepath.EvalSymlinks(seat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ov, err := claudeSeatOverrides(repo)
+	if err != nil {
+		t.Fatalf("MANVI_CLAUDE_HOME seat routing failed: %v", err)
+	}
+	found := false
+	for _, kv := range ov.set {
+		if kv == "CLAUDE_CONFIG_DIR="+resolvedSeat {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected CLAUDE_CONFIG_DIR=%s in %+v", resolvedSeat, ov.set)
+	}
+
+	// Non-existent MANVI_CLAUDE_HOME must fail closed instead of falling back to $HOME.
+	t.Setenv(ClaudeHomeVariable, filepath.Join(t.TempDir(), "missing"))
+	if _, err := claudeSeatOverrides(repo); err == nil || !strings.Contains(err.Error(), ClaudeHomeVariable) {
+		t.Fatalf("missing MANVI_CLAUDE_HOME did not fail closed: %v", err)
+	}
+}

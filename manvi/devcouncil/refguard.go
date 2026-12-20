@@ -737,11 +737,13 @@ type moveVerdict struct {
 
 func (r *Registry) judgeOID(ctx context.Context, set secretFileSet, now string, base []string, verdicts map[string][]stagedLeak) *moveVerdict {
 	mv := &moveVerdict{}
-	commits, err := r.newCommits(ctx, now, base)
+	commits, nonCommitKind, peeledOID, err := r.classifyNewCommits(ctx, now, base)
 	switch {
 	case err != nil:
 		mv.problem = fmt.Sprintf("the commits it added could not be listed: %v", err)
 		mv.manual = true
+	case nonCommitKind != "":
+		return r.judgeNonCommit(ctx, set, now, nonCommitKind, peeledOID)
 	case len(commits) > maxGuardCommits:
 		mv.problem = fmt.Sprintf("it added more than %d commits, too many to scan; none were scanned", maxGuardCommits)
 		mv.manual = true
@@ -766,6 +768,98 @@ func (r *Registry) judgeOID(ctx context.Context, set secretFileSet, now string, 
 				}
 			}
 		}
+		for f := range files {
+			mv.files = append(mv.files, f)
+		}
+		sort.Strings(mv.files)
+	}
+	return mv
+}
+
+// judgeNonCommit inspects a ref target that peels to a non-commit object (a
+// blob or a tree) against set.blobs, set.values, KnownSecret, and (for trees)
+// secretPaths. Any secret match marks now as leaking so judgeMoves rolls back
+// the ref; an unreadable object or a tree exceeding the entry cap fails closed
+// with manual intervention required.
+func (r *Registry) judgeNonCommit(ctx context.Context, set secretFileSet, now, kind, peeledOID string) *moveVerdict {
+	mv := &moveVerdict{}
+	files := map[string]bool{}
+	recordHit := func(path, _ string) {
+		files[path] = true
+	}
+	switch kind {
+	case "blob":
+		label := fmt.Sprintf("(blob %s)", peeledOID[:min(12, len(peeledOID))])
+		if source, ok := set.blobs[peeledOID]; ok {
+			files[source] = true
+			label = source
+		}
+		if err := r.scanBlobs(ctx, set, []batchItem{{id: peeledOID, label: label}}, recordHit); err != nil {
+			mv.problem = fmt.Sprintf("non-commit blob %s could not be scanned: %v", now, err)
+			mv.manual = true
+			return mv
+		}
+	case "tree":
+		out, err := runGit(ctx, r.deps.Root, "ls-tree", "-r", "-z", peeledOID)
+		if err != nil {
+			mv.problem = fmt.Sprintf("non-commit tree %s could not be listed: %v", now, err)
+			mv.manual = true
+			return mv
+		}
+		maxEntries := r.scan.limits.resolved().guardTreeEntries
+		var items []batchItem
+		var paths []string
+		entries := 0
+		for _, rec := range strings.Split(out, "\x00") {
+			if rec == "" {
+				continue
+			}
+			entries++
+			if entries > maxEntries {
+				mv.problem = fmt.Sprintf("non-commit tree %s has more than %d entries, too many to scan; none were scanned", now, maxEntries)
+				mv.manual = true
+				return mv
+			}
+			meta, path, ok := strings.Cut(rec, "\t")
+			fields := strings.Fields(meta)
+			if !ok || len(fields) != 3 {
+				mv.problem = fmt.Sprintf("non-commit tree %s returned an unreadable entry: %q", now, rec)
+				mv.manual = true
+				return mv
+			}
+			mode, objType, objID := fields[0], fields[1], fields[2]
+			if objType != "blob" || (mode != "100644" && mode != "100755") {
+				continue
+			}
+			paths = append(paths, path)
+			if _, ok := set.blobs[objID]; ok {
+				files[path] = true
+			}
+			items = append(items, batchItem{id: objID, label: path})
+		}
+		if len(paths) > 0 {
+			hit, err := secretPaths(r.matcher(), paths)
+			if err != nil {
+				mv.problem = fmt.Sprintf("non-commit tree %s could not be checked against secret-path patterns: %v", now, err)
+				mv.manual = true
+				return mv
+			}
+			for _, p := range hit {
+				files[p] = true
+			}
+		}
+		if err := r.scanBlobs(ctx, set, items, recordHit); err != nil {
+			mv.problem = fmt.Sprintf("non-commit tree %s could not be scanned: %v", now, err)
+			mv.manual = true
+			return mv
+		}
+	default:
+		mv.problem = fmt.Sprintf("non-commit object %s has unsupported type %q", now, kind)
+		mv.manual = true
+		return mv
+	}
+	if len(files) > 0 {
+		mv.leaking = []string{now}
 		for f := range files {
 			mv.files = append(mv.files, f)
 		}
@@ -926,44 +1020,66 @@ func (s *refSnapshot) unreadableNow(after *refSnapshot) []string {
 
 // newCommits lists the commits reachable from oid and from none of the
 // recorded oids, at most maxGuardCommits+1 of them. A ref that now points at
-// something that is not a commit (an annotated tag of a blob) adds none.
+// something that is not a commit (a blob, a tree, or an annotated tag peeling
+// to one) adds no commits; judgeOID inspects those targets separately via
+// classifyNewCommits and judgeNonCommit.
 func (r *Registry) newCommits(ctx context.Context, oid string, recorded []string) ([]string, error) {
+	commits, _, _, err := r.classifyNewCommits(ctx, oid, recorded)
+	return commits, err
+}
+
+// classifyNewCommits either lists newly reachable commits for a commit-ish oid
+// or returns the peeled object type ("blob", "tree", etc.) and peeled oid for
+// a non-commit ref target.
+func (r *Registry) classifyNewCommits(ctx context.Context, oid string, recorded []string) (commits []string, nonCommitKind string, peeledOID string, err error) {
 	// The names go to rev-list line by line on standard input, where an empty
 	// line ends the list (dropping every exclusion after it) and a newline or a
 	// leading dash would add a line or an option. Only a bare hex object name
 	// (full or abbreviated, either case) is safe to pass, so anything else is
 	// refused rather than judged against a shorter list.
 	if err := checkBareObjectName(oid); err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
 	for _, id := range recorded {
 		if err := checkBareObjectName(id); err != nil {
-			return nil, err
+			return nil, "", "", err
 		}
 	}
 	if _, err := runGit(ctx, r.deps.Root, "rev-parse", "--verify", "--quiet", oid+"^{commit}"); err != nil {
 		kind, kerr := runGit(ctx, r.deps.Root, "cat-file", "-t", oid)
 		if kerr != nil {
-			return nil, kerr
+			return nil, "", "", kerr
 		}
-		if strings.TrimSpace(kind) == "commit" {
-			return nil, err
+		kind = strings.TrimSpace(kind)
+		if kind == "commit" {
+			return nil, "", "", err
 		}
-		if peeled, perr := runGit(ctx, r.deps.Root, "rev-parse", "--verify", "--quiet", oid+"^{}"); perr == nil {
-			if t, terr := runGit(ctx, r.deps.Root, "cat-file", "-t", strings.TrimSpace(peeled)); terr == nil && strings.TrimSpace(t) == "commit" {
-				return nil, err
+		peeled, perr := runGit(ctx, r.deps.Root, "rev-parse", "--verify", "--quiet", oid+"^{}")
+		if perr != nil {
+			return nil, "", "", perr
+		}
+		peeled = strings.TrimSpace(peeled)
+		peeledKind := kind
+		if peeled != oid {
+			t, terr := runGit(ctx, r.deps.Root, "cat-file", "-t", peeled)
+			if terr != nil {
+				return nil, "", "", terr
+			}
+			peeledKind = strings.TrimSpace(t)
+			if peeledKind == "commit" {
+				return nil, "", "", err
 			}
 		}
-		return nil, nil
+		return nil, peeledKind, peeled, nil
 	}
 	// The recorded ids grow with the number of refs, so they go on standard
 	// input: as arguments, tens of thousands of them exceed the operating
 	// system's limit and the call fails with "argument list too long".
 	out, err := runGitStdin(ctx, r.deps.Root, revListInput(oid, recorded), "rev-list", fmt.Sprintf("--max-count=%d", maxGuardCommits+1), "--stdin")
 	if err != nil {
-		return nil, err
+		return nil, "", "", err
 	}
-	return strings.Fields(out), nil
+	return strings.Fields(out), "", "", nil
 }
 
 // revListInput is what newCommits writes to `git rev-list --stdin`: the tip as

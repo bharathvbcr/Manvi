@@ -413,6 +413,18 @@ func Args(root string, q Query) []string {
 	}
 }
 
+// statusQualifiesWarm reports whether a status response carries all
+// host-contract fields needed to qualify a query directly without spawning a
+// cold CLI `devmap --json status` process.
+func statusQualifiesWarm(status *devmap.Status) bool {
+	return status != nil &&
+		status.HostContractVersion == devmap.HostContractVersion &&
+		strings.TrimSpace(status.DBPath) != "" &&
+		status.GenerationID > 0 &&
+		status.ReaderReady &&
+		status.QueryReady
+}
+
 // qualifyStatus reads the index status the way dc/devmap.Client.Advanced does
 // and refuses one that cannot qualify an answer: see ValidateStatus.
 func qualifyStatus(ctx context.Context, client *devmap.Client, kind string) (*devmap.Status, error) {
@@ -420,9 +432,9 @@ func qualifyStatus(ctx context.Context, client *devmap.Client, kind string) (*de
 	if err != nil {
 		return nil, err
 	}
-	if status == nil || status.HostContractVersion != devmap.HostContractVersion {
-		// Warm MCP devmap_status omits host_contract_version; qualify against
-		// the CLI status endpoint the same way dc/devmap.Client.Advanced does.
+	if !statusQualifiesWarm(status) && (status == nil || status.HostContractVersion != devmap.HostContractVersion || strings.TrimSpace(status.DBPath) == "") {
+		// Warm MCP devmap_status omitted required host-contract fields;
+		// qualify against the CLI status endpoint.
 		cliStatus, cliErr := devmap.New(client.Binary, client.Root).Status(ctx)
 		if cliErr != nil {
 			return nil, cliErr
@@ -708,15 +720,42 @@ func execDevmapCommand(runCtx context.Context, client *devmap.Client, q Query, a
 	return stdout, stderr, runErr, timedOut
 }
 
+func isUnsupportedAdvancedQueryError(detail string) bool {
+	return strings.Contains(strings.ToLower(detail), "unsupported advanced query")
+}
+
+func shouldFallbackToExtendedCLI(kind devmap.QueryKind, err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "index changed during") ||
+		strings.Contains(msg, "host contract") ||
+		strings.Contains(msg, "query is not ready") ||
+		strings.Contains(msg, "exceeded") {
+		return false
+	}
+	if isUnexpectedArgumentDetail(msg) || isUnsupportedSubcommandDetail(msg) || isUnsupportedAdvancedQueryError(msg) {
+		return true
+	}
+	switch kind {
+	case QueryAccess, QueryWriters, QueryClones, QueryRepoMap:
+		return strings.Contains(msg, "did not advertise capability") ||
+			strings.Contains(msg, "depth must be in 1..64, got 0") ||
+			strings.Contains(msg, "exit status ")
+	default:
+		return false
+	}
+}
+
 // toAdvancedQuery converts a devmapext.Query into a dc/devmap.AdvancedQuery
 // when the kind is supported by dc/devmap.Client.Advanced (and therefore by
 // Client's persistent warm `devmap mcp` session, with bounded CLI fallback).
-// Additive Manvi-only kinds (access, writers, clones) return ok=false and stay
-// on devmapext's CLI path.
 func toAdvancedQuery(q Query) (devmap.AdvancedQuery, bool) {
 	switch q.Kind {
 	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
-		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview,
+		QueryAccess, QueryWriters, QueryClones, QueryRepoMap:
 		return devmap.AdvancedQuery{
 			Kind:          q.Kind,
 			Query:         q.Query,
@@ -738,17 +777,32 @@ func toAdvancedQuery(q Query) (devmap.AdvancedQuery, bool) {
 	}
 }
 
+func clientWarmEnabled(client *devmap.Client) bool {
+	if w, ok := any(client).(interface{ WarmEnabled() bool }); ok {
+		return w.WarmEnabled()
+	}
+	return false
+}
+
+func isAdditiveWarmOnlyKind(kind devmap.QueryKind) bool {
+	switch kind {
+	case QueryAccess, QueryWriters, QueryClones, QueryRepoMap:
+		return true
+	default:
+		return false
+	}
+}
+
 // Run executes a validated extended DevMap query qualified against the current
-// index status. Kinds supported by dc/devmap.Client.Advanced are routed through
-// client.Advanced so clients with warm MCP enabled reuse their persistent
-// `devmap mcp` session (falling back transparently to CLI when warm mode is
-// off or unsupported). Additive kinds (access, writers, clones) run via
-// bounded CLI subprocesses with process-group timeout enforcement.
+// index status. Extended kinds are routed through client.Advanced so clients
+// with warm MCP enabled reuse their persistent `devmap mcp` session (falling
+// back transparently to bounded CLI subprocesses when warm mode is off, when
+// the server does not support the tool, or when CLI flags differ).
 func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedResult, error) {
 	if client == nil {
 		return devmap.AdvancedResult{}, errors.New("devmap client is nil")
 	}
-	if advQ, ok := toAdvancedQuery(q); ok {
+	if advQ, ok := toAdvancedQuery(q); ok && (!isAdditiveWarmOnlyKind(q.Kind) || clientWarmEnabled(client)) {
 		if advQ.Budget == 0 && client.Budget == 0 {
 			advQ.Budget = 2000
 		}
@@ -759,11 +813,11 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 			}
 			return res, nil
 		}
-		// dc/devmap.Client.Advanced passes CLI flags (for example `routes --budget`)
-		// that match warm MCP tool arguments but are rejected by the devmap CLI
-		// when warm MCP is disabled or falls back to CLI. Fall through to
-		// devmapext's bounded CLI path, which constructs CLI-compatible flags.
-		if ctx.Err() != nil || !isUnexpectedArgumentDetail(err.Error()) {
+		// dc/devmap.Client.Advanced may fall back to CLI flags or fail on older
+		// binaries / older dc/devmap pins. Fall through to devmapext's bounded
+		// CLI path, which probes subcommand support, strips unsupported flags,
+		// and classifies ErrSubcommandUnsupported.
+		if ctx.Err() != nil || !shouldFallbackToExtendedCLI(q.Kind, err) {
 			return devmap.AdvancedResult{}, err
 		}
 	}
@@ -875,6 +929,202 @@ func Run(ctx context.Context, client *devmap.Client, q Query) (devmap.AdvancedRe
 		Data:  json.RawMessage(append([]byte(nil), raw...)),
 		Index: status,
 	}, nil
+}
+
+// DeadForPathsArgs validates repository-relative path prefixes and constructs
+// the `devmap dead --root <root> --json [--budget N] --path <p>...` argument
+// vector. At least one non-empty path is required.
+func DeadForPathsArgs(root string, paths []string, budget int) ([]string, error) {
+	if budget < 0 || budget > DefaultMaxBudget {
+		return nil, fmt.Errorf("budget must be between 0 and %d", DefaultMaxBudget)
+	}
+	if len(paths) > DefaultMaxTargets {
+		return nil, fmt.Errorf("at most %d paths may be given", DefaultMaxTargets)
+	}
+	var cleanPaths []string
+	for _, p := range paths {
+		tok, err := safeToken("path", p, false)
+		if err != nil {
+			return nil, err
+		}
+		if tok != "" {
+			cleanPaths = append(cleanPaths, tok)
+		}
+	}
+	if len(cleanPaths) == 0 {
+		return nil, errors.New("dead requires at least one path")
+	}
+	args := []string{"dead", "--root", root, "--json"}
+	if budget > 0 {
+		args = append(args, "--budget", strconv.Itoa(budget))
+	}
+	for _, p := range cleanPaths {
+		args = append(args, "--path", p)
+	}
+	return args, nil
+}
+
+type deadForPathsWire struct {
+	Items                  []devmap.DeadSymbol        `json:"items"`
+	Hidden                 int                        `json:"hidden"`
+	Truncated              bool                       `json:"truncated"`
+	Note                   string                     `json:"note"`
+	WalkIncomplete         string                     `json:"walk_incomplete"`
+	Resolution             json.RawMessage            `json:"resolution"`
+	DeadClusters           []devmap.DeadCluster       `json:"dead_clusters"`
+	DeadClustersTruncated  int                        `json:"dead_clusters_truncated"`
+	DeadClustersIncomplete *string                    `json:"dead_clusters_incomplete"`
+	Excluded               *devmap.ExcludedPopulation `json:"excluded"`
+}
+
+// DeadForPaths runs `devmap dead --path <file>...` scoped to the given
+// repository-relative path prefixes, qualified atomically against the current
+// DevMap index snapshot.
+func DeadForPaths(ctx context.Context, client *devmap.Client, paths []string, budget int) (devmap.DeadResult, error) {
+	if client == nil {
+		return devmap.DeadResult{}, errors.New("devmap client is nil")
+	}
+	if budget == 0 && client.Budget > 0 {
+		budget = client.Budget
+	}
+	args, err := DeadForPathsArgs(client.Root, paths, budget)
+	if err != nil {
+		return devmap.DeadResult{}, err
+	}
+	status, err := qualifyStatus(devmap.WithCall(ctx), client, "dead")
+	if err != nil {
+		return devmap.DeadResult{}, err
+	}
+	timeout := client.Timeout
+	if timeout <= 0 {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			timeout = DefaultTimeout
+		}
+	}
+	runCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		runCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	stdout, stderr, runErr, timedOut := execDevmapCommand(runCtx, client, Query{}, args)
+	if timedOut {
+		return devmap.DeadResult{}, fmt.Errorf("devmap dead: %w", runCtx.Err())
+	}
+	if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
+		if isUnexpectedArgumentDetail(detail) && strings.Contains(strings.ToLower(detail), "--path") {
+			res, fallbackErr := client.Dead(ctx)
+			if fallbackErr != nil {
+				return devmap.DeadResult{}, fallbackErr
+			}
+			res.Degraded = append(res.Degraded, "devmap binary does not support --path on dead; fell back to repo-wide query")
+			return res, nil
+		}
+		if detail != "" {
+			return devmap.DeadResult{}, fmt.Errorf("devmap dead: %w: %s", runErr, detail)
+		}
+		return devmap.DeadResult{}, fmt.Errorf("devmap dead: %w", runErr)
+	}
+	if stdout.Overflow() {
+		return devmap.DeadResult{}, fmt.Errorf("devmap dead output exceeded %d bytes", DefaultMaxOutputBytes)
+	}
+	raw := bytes.TrimSpace(stdout.Bytes())
+	if len(raw) == 0 || !json.Valid(raw) {
+		return devmap.DeadResult{}, errors.New("devmap dead returned non-JSON output")
+	}
+
+	var wire deadForPathsWire
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return devmap.DeadResult{}, fmt.Errorf("decode devmap dead: %w", err)
+	}
+
+	after, err := qualifyStatus(ctx, client, "dead")
+	if err != nil {
+		return devmap.DeadResult{}, fmt.Errorf("qualify dead result with index status: %w", err)
+	}
+	if after.DBPath != status.DBPath || after.GenerationID != status.GenerationID {
+		return devmap.DeadResult{}, fmt.Errorf(
+			"devmap index changed during dead (before db=%q generation=%d; after db=%q generation=%d); the answer cannot be qualified atomically",
+			status.DBPath, status.GenerationID, after.DBPath, after.GenerationID)
+	}
+
+	res := devmap.DeadResult{
+		Result: devmap.Result[devmap.DeadSymbol]{
+			Items:  wire.Items,
+			Hidden: wire.Hidden,
+			Note:   wire.Note,
+		},
+		DeadClusters:          wire.DeadClusters,
+		DeadClustersTruncated: wire.DeadClustersTruncated,
+		Excluded:              wire.Excluded,
+		Index:                 status,
+	}
+	if wire.Truncated && wire.Hidden == 0 {
+		res.Degraded = append(res.Degraded, "dead symbol results were truncated by budget")
+	}
+	if wire.WalkIncomplete != "" {
+		res.Degraded = append(res.Degraded, "devmap says the answer is partial: "+wire.WalkIncomplete)
+	}
+	if wire.DeadClustersIncomplete != nil && *wire.DeadClustersIncomplete != "" {
+		res.DeadClustersIncomplete = *wire.DeadClustersIncomplete
+		res.Degraded = append(res.Degraded, "dead cluster scan incomplete: "+res.DeadClustersIncomplete)
+	}
+	if wire.DeadClustersTruncated > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d dead cluster(s) were omitted by the cluster cap", wire.DeadClustersTruncated))
+	}
+	if resReason := deadResolutionUnavailableReason(wire.Resolution); resReason != "" {
+		res.Degraded = append(res.Degraded, "dead resolution unavailable: "+resReason)
+	}
+	if !status.IsFresh {
+		res.Stale = true
+		res.Degraded = append(res.Degraded,
+			"the index is older than the working tree; these answers describe code as it was at the last build")
+	}
+	if status.PendingCount > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d file(s) are pending indexing", status.PendingCount))
+	}
+	if status.Quarantined > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d file(s) are quarantined and are not represented", status.Quarantined))
+	}
+	if wire.Hidden > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d result(s) were suppressed by the budget; this is a sample, not the whole answer", wire.Hidden))
+	}
+	return res, nil
+}
+
+func deadResolutionUnavailableReason(raw json.RawMessage) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == `"Available"` {
+		return ""
+	}
+	var unavailable struct {
+		Unavailable *struct {
+			Reason string `json:"reason"`
+		} `json:"Unavailable"`
+	}
+	if err := json.Unmarshal(raw, &unavailable); err == nil && unavailable.Unavailable != nil {
+		if r := strings.TrimSpace(unavailable.Unavailable.Reason); r != "" {
+			return r
+		}
+		return "Unavailable"
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		if strings.EqualFold(strings.TrimSpace(s), "available") || strings.TrimSpace(s) == "" {
+			return ""
+		}
+		return strings.TrimSpace(s)
+	}
+	return "Unavailable"
 }
 
 // LimitedBuffer captures up to limit bytes and discards any excess while

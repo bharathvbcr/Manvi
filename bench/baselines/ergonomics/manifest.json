@@ -8,14 +8,17 @@
   "tasks": [
     "binsearch",
     "classfix",
+    "globmatch",
     "intervals",
+    "json_patch",
+    "parser",
     "ttlcache"
   ],
-  "repeat_count": 3,
-  "n_runs": 12,
+  "repeat_count": 2,
+  "n_runs": 14,
   "bootstrap_seed": 20261215,
   "bootstrap_samples": 10000,
   "alpha": 0.05,
   "scrubbed": true,
-  "notes": "Generated offline from credential-scrubbed manvibench replay transcripts (4 real benchmark tasks x 3 repeats) scored by DevCouncil benchmarks/ergonomics CLI with fixed seed 20261215. Raw transcripts are intentionally excluded from git."
+  "notes": "Generated offline from credential-scrubbed manvibench replay transcripts (7 real benchmark tasks x 2 repeats, matching verify.sh --leg bench) scored by bench/mh/ergonomics.py under ergonomics.v1 with fixed seed 20261215. Raw transcripts are intentionally excluded from git."
 }

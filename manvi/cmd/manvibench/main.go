@@ -42,6 +42,7 @@ func runCLI(args []string) error {
 		tag                        string
 		tasksCSV                   string
 		harnessesCSV               string
+		referenceHarness           string
 		manviCLI                   bool
 		scheduleMode               string
 		scheduleSeed               int64
@@ -76,6 +77,9 @@ func runCLI(args []string) error {
 		dcverifyGate               bool
 		dcverifyBin                string
 		postTurnMaxBounces         int
+		publishDir                 string
+		publishRunID               string
+		publishTitle               string
 		cpuProfile                 string
 		memProfile                 string
 	)
@@ -91,7 +95,8 @@ func runCLI(args []string) error {
 	fs.StringVar(&configName, "config", "manvi", "Benchmark cell config name")
 	fs.StringVar(&tag, "tag", "", "Benchmark cell tag (default: UTC timestamp)")
 	fs.StringVar(&tasksCSV, "tasks", "", "Comma-separated subset of task names (default: all 19 tasks)")
-	fs.StringVar(&harnessesCSV, "harnesses", "manvi", "Comma-separated harness drivers to run (manvi,manvi-cli,claude,codex,opencode,aider,pi)")
+	fs.StringVar(&harnessesCSV, "harnesses", "manvi", "Comma-separated harness drivers to run (manvi,manvi-cli,claude,codex,opencode,aider,pi,openhands,swe-agent)")
+	fs.StringVar(&referenceHarness, "reference-harness", "", "Reference harness for head-to-head paired deltas (default: manvi, then manvi-cli, then first active harness)")
 	fs.BoolVar(&manviCLI, "manvi-cli", false, "Include or run Manvi in CLI subprocess mode (manvi-cli)")
 	fs.StringVar(&scheduleMode, "schedule", "rotate", "Interleaved round ordering: rotate or shuffle")
 	fs.Int64Var(&scheduleSeed, "schedule-seed", 0, "Deterministic seed for --schedule=shuffle")
@@ -126,6 +131,9 @@ func runCLI(args []string) error {
 	fs.BoolVar(&dcverifyGate, "dcverify-gate", false, "Enable dcverify rigor gates on end-of-turn verification (fails closed if binary is unhealthy)")
 	fs.StringVar(&dcverifyBin, "dcverify-bin", "", "Path to dcverify binary (falls back to MANVI_VERIFY_BINARY)")
 	fs.IntVar(&postTurnMaxBounces, "post-turn-max-bounces", 0, "Maximum post-turn verification bounces per turn (0 uses harness default when gate is enabled)")
+	fs.StringVar(&publishDir, "publish-dir", "", "Export a v1 published manifest (bench/summary.schema.json) under <dir>/<run_id>/ (refuses replay/synthetic providers)")
+	fs.StringVar(&publishRunID, "publish-run-id", "", "Override run_id for --publish-dir export (default: <YYYYMMDD>-<tag>)")
+	fs.StringVar(&publishTitle, "publish-title", "", "Override manifest title for --publish-dir export")
 	fs.StringVar(&cpuProfile, "cpuprofile", "", "Write Go CPU profile to this file")
 	fs.StringVar(&memProfile, "memprofile", "", "Write Go heap memory profile to this file")
 
@@ -201,6 +209,7 @@ func runCLI(args []string) error {
 		Tag:                        tag,
 		Tasks:                      taskNames,
 		Harnesses:                  harnessNames,
+		ReferenceHarness:           referenceHarness,
 		ManviCLI:                   manviCLI,
 		ScheduleMode:               scheduleMode,
 		ScheduleSeed:               scheduleSeed,
@@ -235,6 +244,9 @@ func runCLI(args []string) error {
 		DCVerifyGate:               dcverifyGate,
 		DCVerifyBin:                dcverifyBin,
 		PostTurnMaxBounces:         postTurnMaxBounces,
+		PublishDir:                 publishDir,
+		PublishRunID:               publishRunID,
+		PublishTitle:               publishTitle,
 		Out:                        os.Stdout,
 		Notes:                      os.Stderr,
 	})
@@ -260,6 +272,9 @@ func runCLI(args []string) error {
 		res.EpisodesWritten, res.EpisodesKept, res.OutDir)
 	if res.ReportPath != "" {
 		_, _ = fmt.Fprintf(os.Stdout, "[manvibench] head-to-head report -> %s\n", res.ReportPath)
+	}
+	if res.PublishedSummaryPath != "" {
+		_, _ = fmt.Fprintf(os.Stdout, "[manvibench] published v1 manifest -> %s\n", res.PublishedSummaryPath)
 	}
 	return nil
 }

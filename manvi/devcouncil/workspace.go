@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/gitversion"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -137,11 +138,16 @@ func (c *GitWorktreeCoordinator) ProvisionWorktree(ctx context.Context, label st
 	var addErr error
 	if headErr == nil {
 		headSHA = strings.TrimSpace(headOut)
-		if branch != "" {
-			_, addErr = runGit(provCtx, c.Root, "worktree", "add", "-b", branch, wtRaw, headSHA)
-		} else {
-			_, addErr = runGit(provCtx, c.Root, "worktree", "add", "--detach", wtRaw, headSHA)
+		addArgs := []string{"worktree", "add"}
+		if gitversion.SupportsRelativeWorktreePaths(provCtx) {
+			addArgs = append(addArgs, "--relative-paths")
 		}
+		if branch != "" {
+			addArgs = append(addArgs, "-b", branch, wtRaw, headSHA)
+		} else {
+			addArgs = append(addArgs, "--detach", wtRaw, headSHA)
+		}
+		_, addErr = runGit(provCtx, c.Root, addArgs...)
 	}
 	c.gitMu.Unlock()
 
@@ -423,4 +429,19 @@ func (r *Registry) ForWorktree(wt WorktreeDeps) (*Registry, error) {
 	deps.SubAgent = nil
 	deps.Workspaces = nil
 	return New(deps)
+}
+
+// gitSupportsRelativeWorktreePaths reports whether the local git binary is 2.48
+// or newer (the release that introduced `git worktree add --relative-paths`).
+// Fails closed (false) if version detection fails or cannot be parsed.
+func gitSupportsRelativeWorktreePaths(ctx context.Context, _ string) bool {
+	return gitversion.SupportsRelativeWorktreePaths(ctx)
+}
+
+// parseGitMajorMinor parses major and minor version numbers from `git --version`
+// output (e.g. "git version 2.48.0", "git version 2.39.3 (Apple Git-146)",
+// "git version 2.48.1.windows.1").
+func parseGitMajorMinor(raw string) (int, int, bool) {
+	major, minor, _, ok := gitversion.Parse(raw)
+	return major, minor, ok
 }

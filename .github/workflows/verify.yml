@@ -292,6 +292,29 @@ jobs:
           echo "$PIPX_BIN_DIR" >> "$GITHUB_PATH"
           "$PIPX_BIN_DIR/ruff" --version | grep -F "$RUFF_VERSION"
 
+      # Build the pinned DevCouncil ergonomics CLI recorded in
+      # bench/baselines/ergonomics/manifest.json so the bench leg enforces
+      # paired transcript-ergonomics gating against the committed baseline.
+      # Built in runner.temp rather than ../DevCouncil so the sibling checkout
+      # stays at scripts/module-pins.txt.
+      - name: Ergonomics CLI
+        if: matrix.leg == 'bench'
+        run: |
+          erg_sha="$(python3 -c 'import json; print(json.load(open("bench/baselines/ergonomics/manifest.json"))["devcouncil_commit_sha"])')"
+          test -n "$erg_sha"
+          erg_src="${{ runner.temp }}/devcouncil-ergonomics"
+          erg_bin="${{ runner.temp }}/ergonomics-bin/ergonomics"
+          rm -rf "$erg_src"
+          mkdir -p "$erg_src" "$(dirname "$erg_bin")"
+          git -C "$erg_src" init --quiet
+          git -C "$erg_src" remote add origin https://github.com/bharathvbcr/DevCouncil.git
+          git -C "$erg_src" fetch --depth 1 origin "$erg_sha"
+          git -C "$erg_src" checkout --detach --quiet FETCH_HEAD
+          (cd "$erg_src/benchmarks/ergonomics" && GOWORK=off go build -o "$erg_bin" .)
+          test -x "$erg_bin"
+          echo "MANVI_ERGONOMICS_CLI=$erg_bin" >> "$GITHUB_ENV"
+          echo "$(dirname "$erg_bin")" >> "$GITHUB_PATH"
+
       # What the tools need around them, every run: the tools on PATH, and on
       # Linux the sandbox the bench stress suite refuses to run without.
       - name: Sandbox and PATH
@@ -344,6 +367,14 @@ jobs:
         with:
           path: ~/.cache/manvi-local-model
           key: local-model-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/local-model.env') }}
+
+      # Offline stack-manifest documentation parity check against vendored
+      # protocols/release-train/v1.json and protocols/schema-versions/v1.json.
+      - name: Stack docs parity check
+        if: matrix.leg == 'checks'
+        run: |
+          node scripts/gen-docs.mjs --check
+          node --test scripts/gen-docs.test.mjs
 
       # Standalone black-box NDJSON wire smoke against the compiled manvi binary,
       # independent of the Jarvis consumer checkout in the checks leg.
@@ -982,7 +1013,7 @@ jobs:
 
       - name: Dispatch and await Waylode and Vani compatibility checks
         env:
-          CONSUMER_DISPATCH_TOKEN: ${{ secrets.MANVI_CONSUMER_DISPATCH_TOKEN }}
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_COMMIT: ${{ github.sha }}
           MANVI_RUN_ID: ${{ github.run_id }}
@@ -1064,3 +1095,25 @@ jobs:
         working-directory: manvi
         run: |
           go test -v -count=1 ./devcouncil -run '^(TestRigorWireParityDisallowUnknownFields|TestSplitDegradedAndRunRigorSurfaceASTAndBinaryDegradations|TestLiveDevmap)'
+
+  # Read-only source-only parity gate: verifies DevCouncil pins, v1.json schema
+  # constants (including csr_graph_version and resolution_reuse_epoch), and
+  # serve.ops.schema.json digest/checksums without building binaries.
+  source-parity:
+    name: Source parity gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Module replacements
+        run: bash scripts/fetch-modules.sh
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.22.2
+
+      - name: Run source-only parity check
+        run: node scripts/check-source-parity.mjs --json

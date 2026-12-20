@@ -18,6 +18,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -53,6 +54,10 @@ Flags:
                              no consent (default: $MANVI_PR_REVIEW_ALLOW_EGRESS)
   --no-devmap                Disable DevMap blast, context, and tools (ablation mode)
   --no-devcouncil            Disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)
+  --no-lappi                 Disable Lappi-PR first-pass triage (ablation mode)
+  --lappi-shadow             Run Lappi-PR first-pass triage in shadow mode alongside full review
+  --lappi-timeout D          Per-exchange Lappi-PR timeout (default: 10s, max: 10s)
+  --refresh-devmap-index     Opt in to refreshing a stale per-worktree DevMap index before blast
   --json                     Emit serve.PRReviewResult as JSON on stdout
   -h, --help                 Show this help
 
@@ -184,34 +189,46 @@ func reviewCommand(ctx context.Context, out, notes io.Writer, reg *flags.Registr
 	return reviewCommandWithModule(ctx, out, notes, reg, args, nil)
 }
 
+func reviewCommandWithEnv(env *dispatchEnv, args []string) error {
+	return reviewCommandWithLoader(env.ctx, env.out, env.notes, env.LoadRegistry, args, nil)
+}
+
 func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *flags.Registry, args []string, mod *serve.PRReviewModule) error {
+	return reviewCommandWithLoader(ctx, out, notes, func() (*flags.Registry, error) { return reg, nil }, args, mod)
+}
+
+func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg func() (*flags.Registry, error), args []string, mod *serve.PRReviewModule) error {
 	fs := flag.NewFlagSet("review", flag.ContinueOnError)
 	fs.SetOutput(notes)
 
 	var (
-		checkoutPath   string
-		baseRef        string
-		headRef        string
-		repository     string
-		pullNumber     int
-		title          string
-		description    string
-		taskID         string
-		storeDB        string
-		coveragePath   string
-		affectedTests  bool
-		requiredChecks reviewCheckList
-		rubricPath     string
-		rubricSHA      string
-		maxSpendUSD    float64
-		maxSpendNano   int64
-		ledgerPath     string
-		timeout        time.Duration
-		allowEgress    string
-		noDevMap       bool
-		noDevCouncil   bool
-		asJSON         bool
-		showHelp       bool
+		checkoutPath       string
+		baseRef            string
+		headRef            string
+		repository         string
+		pullNumber         int
+		title              string
+		description        string
+		taskID             string
+		storeDB            string
+		coveragePath       string
+		affectedTests      bool
+		requiredChecks     reviewCheckList
+		rubricPath         string
+		rubricSHA          string
+		maxSpendUSD        float64
+		maxSpendNano       int64
+		ledgerPath         string
+		timeout            time.Duration
+		allowEgress        string
+		noDevMap           bool
+		noDevCouncil       bool
+		noLappi            bool
+		lappiShadow        bool
+		lappiTimeout       time.Duration
+		refreshDevMapIndex bool
+		asJSON             bool
+		showHelp           bool
 	)
 
 	fs.StringVar(&checkoutPath, "checkout", "", "git checkout path")
@@ -235,6 +252,10 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	fs.StringVar(&allowEgress, "allow-egress", "", "consent to send the redacted review to this endpoint class (aws_bedrock or anthropic_api)")
 	fs.BoolVar(&noDevMap, "no-devmap", false, "disable DevMap blast, context, and tools (ablation mode)")
 	fs.BoolVar(&noDevCouncil, "no-devcouncil", false, "disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)")
+	fs.BoolVar(&noLappi, "no-lappi", false, "disable Lappi-PR first-pass triage (ablation mode)")
+	fs.BoolVar(&lappiShadow, "lappi-shadow", false, "run Lappi-PR triage in shadow mode alongside full multi-persona review")
+	fs.DurationVar(&lappiTimeout, "lappi-timeout", 0, "per-exchange Lappi-PR timeout (e.g. 5s)")
+	fs.BoolVar(&refreshDevMapIndex, "refresh-devmap-index", false, "opt in to refreshing a stale per-worktree DevMap index before blast")
 	fs.BoolVar(&asJSON, "json", false, "emit PRReviewResult as JSON")
 	fs.BoolVar(&showHelp, "help", false, "show help")
 	fs.BoolVar(&showHelp, "h", false, "show help")
@@ -326,6 +347,10 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 	}
 
 	if mod == nil {
+		reg, regErr := loadReg()
+		if regErr != nil {
+			return regErr
+		}
 		allowExec := affectedTests || len(requiredChecks) > 0
 		built, cleanup, buildErr := buildCLIReviewModule(reg, storeDB, allowExec)
 		if buildErr != nil {
@@ -342,22 +367,37 @@ func reviewCommandWithModule(ctx context.Context, out, notes io.Writer, reg *fla
 		defer cancel()
 	}
 
+	if lappiTimeout < 0 {
+		return fmt.Errorf("review: --lappi-timeout must not be negative (got %v)", lappiTimeout)
+	}
+	var lappiTimeoutMS int
+	if lappiTimeout > 0 {
+		lappiTimeoutMS = int(lappiTimeout.Milliseconds())
+		if lappiTimeoutMS == 0 {
+			lappiTimeoutMS = 1
+		}
+	}
+
 	params := serve.PRReviewParams{
-		CheckoutPath:      absCheckout,
-		BaseSHA:           baseSHA,
-		HeadSHA:           headSHA,
-		Repository:        strings.TrimSpace(repository),
-		PullNumber:        pullNumber,
-		Title:             title,
-		Description:       description,
-		TaskID:            strings.TrimSpace(taskID),
-		Rubric:            rubric,
-		EgressConsent:     egressConsent,
-		CoveragePath:      coveragePath,
-		RequiredChecks:    requiredChecks,
-		RunAffectedTests:  &affectedTests,
-		DisableDevMap:     noDevMap,
-		DisableDevCouncil: noDevCouncil,
+		CheckoutPath:       absCheckout,
+		BaseSHA:            baseSHA,
+		HeadSHA:            headSHA,
+		Repository:         strings.TrimSpace(repository),
+		PullNumber:         pullNumber,
+		Title:              title,
+		Description:        description,
+		TaskID:             strings.TrimSpace(taskID),
+		Rubric:             rubric,
+		EgressConsent:      egressConsent,
+		CoveragePath:       coveragePath,
+		RequiredChecks:     requiredChecks,
+		RunAffectedTests:   &affectedTests,
+		RefreshDevMapIndex: refreshDevMapIndex,
+		DisableDevMap:      noDevMap,
+		DisableDevCouncil:  noDevCouncil,
+		DisableLappi:       noLappi,
+		LappiShadow:        lappiShadow,
+		LappiTimeoutMS:     lappiTimeoutMS,
 		BudgetEnvelope: serve.PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: spendCeiling,
 			LedgerPath:      strings.TrimSpace(ledgerPath),
@@ -440,9 +480,17 @@ func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerification
 		reviewStore = sc
 	}
 
+	var lappiTriager serve.PRLappiTriager
+	if sock, sockErr := lappi.SocketPath(os.Getenv); sockErr == nil {
+		if client, clientErr := lappi.NewClient(sock, lappi.MaxExchangeTimeout); clientErr == nil {
+			lappiTriager = client
+		}
+	}
+
 	mod := &serve.PRReviewModule{
 		Deps: serve.PRReviewDeps{
 			NewProvider:           prReviewProviderFactory(reg, scrubber),
+			LappiTriage:           lappiTriager,
 			VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
 			RedactBinary:          redactBin,
 			GrepBinary:            toolBinary("MANVI_GREP_BINARY", "dcgrep"),
@@ -470,6 +518,21 @@ func writeReviewProse(out io.Writer, res serve.PRReviewResult) {
 		for _, reason := range res.Verdict.DecidedBy {
 			_, _ = fmt.Fprintf(out, "  - %s\n", reason)
 		}
+	}
+	if res.LappiFirstPass != nil {
+		fp := res.LappiFirstPass
+		_, _ = fmt.Fprintf(out, "Lappi-PR: status=%s decision=%s reading=%s escalated=%v latency_ms=%d",
+			fp.Status, fp.Decision, fp.Reading, fp.Escalated, fp.LatencyMS)
+		if fp.Shadow {
+			_, _ = fmt.Fprintf(out, " shadow=true")
+		}
+		if fp.EscalationReason != "" {
+			_, _ = fmt.Fprintf(out, " reason=%s", fp.EscalationReason)
+		}
+		if fp.MissedFinding != nil {
+			_, _ = fmt.Fprintf(out, " missed_finding=%v", *fp.MissedFinding)
+		}
+		_, _ = fmt.Fprintln(out)
 	}
 	if res.Summary != "" {
 		_, _ = fmt.Fprintf(out, "\nSummary:\n%s\n", res.Summary)

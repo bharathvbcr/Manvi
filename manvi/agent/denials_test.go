@@ -119,6 +119,60 @@ func TestRecordPolicyDoesNotDoubleCountBlockedWithDenials(t *testing.T) {
 	}
 }
 
+func TestRecordPolicyLogsMultipleGrants(t *testing.T) {
+	h := build(t, []replay.Turn{
+		toolTurn("call-1", "mcp_list_tools", `{}`),
+		textTurn("done"),
+	}, nil)
+
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{Name: "mcp_list_tools"},
+		Handler: func(context.Context, tools.Call) tools.Result {
+			return tools.Result{
+				Text:      `{"servers":[{"server":"a","tools":[]},{"server":"b","tools":[]}]}`,
+				Rule:      "command.unlisted",
+				Severity:  "soft",
+				GrantID:   "g-1, g-2",
+				GrantedBy: "human",
+				Grants: []tools.Grant{
+					{GrantID: "g-1", GrantedBy: "human", Rule: "command.unlisted", Target: "mcp_list_tools a"},
+					{GrantID: "g-2", GrantedBy: "human", Rule: "command.unlisted", Target: "mcp_list_tools b"},
+				},
+			}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("list mcp tools"))
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if out.Qualified != 1 {
+		t.Fatalf("Outcome.Qualified = %d, want 1", out.Qualified)
+	}
+
+	var grants []session.GrantData
+	for _, ev := range h.log.Events() {
+		if ev.Type == session.GrantApplied {
+			var g session.GrantData
+			if err := json.Unmarshal(ev.Data, &g); err != nil {
+				t.Fatal(err)
+			}
+			grants = append(grants, g)
+		}
+	}
+	if len(grants) != 2 {
+		t.Fatalf("GrantApplied events = %d, want 2: %+v", len(grants), grants)
+	}
+	if grants[0].GrantID != "g-1" || grants[1].GrantID != "g-2" {
+		t.Fatalf("unexpected grant IDs: %+v", grants)
+	}
+	if grants[0].Target != "mcp_list_tools a" || grants[1].Target != "mcp_list_tools b" {
+		t.Fatalf("unexpected grant targets: %+v", grants)
+	}
+}
+
 func TestDeniedOverrideDoesNotResetStallOrMutate(t *testing.T) {
 	p := &progressTracker{
 		mutating: map[string]bool{"devcouncil_request_override": true},

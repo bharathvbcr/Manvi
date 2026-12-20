@@ -34,9 +34,11 @@
     "check:benchmark-docs": "node scripts/gen-benchmark-docs.mjs --check",
     "gen:parity-matrix": "node scripts/check-parity-matrix.mjs",
     "check:parity-matrix": "node scripts/check-parity-matrix.mjs --check",
+    "sync:parity-manifests": "node scripts/check-parity-matrix.mjs --sync-manifests",
     "check:docs-a11y": "node scripts/check-docs-a11y.mjs",
     "check:mermaid": "node scripts/check-mermaid.mjs",
     "check:research-ledger": "node scripts/check-research-ledger.mjs",
+    "check:contracts": "node scripts/check-contracts.mjs",
     "check:specs": "devcouncil spec validate --all --strict"
   },
   "devDependencies": {

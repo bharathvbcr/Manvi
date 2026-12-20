@@ -36,6 +36,7 @@ cache="$2"
 pidfile="$cache/llama-server.pid"
 logfile="$cache/llama-server.log"
 port="${LOCAL_PROBE_PORT:-8080}"
+ctx="${LOCAL_PROBE_CTX:-4096}"
 
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -105,7 +106,7 @@ server="$bindir/llama-server"
 [[ -x "$server" ]] || { printf '%s has no llama-server\n' "$archive" >&2; exit 1; }
 
 stop_server
-"$server" -m "$model" --alias "$LOCAL_PROBE_MODEL_ALIAS" --jinja -ngl 0 -c 4096 \
+"$server" -m "$model" --alias "$LOCAL_PROBE_MODEL_ALIAS" --jinja -ngl 0 -c "$ctx" \
   --host 127.0.0.1 --port "$port" >"$logfile" 2>&1 &
 echo $! >"$pidfile"
 

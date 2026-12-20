@@ -225,3 +225,158 @@ func TestRequireLaunchableClaudeReadsABoundedPrefixOfAHugeFile(t *testing.T) {
 		t.Fatalf("the check took %v on a huge file; the read is not bounded", elapsed)
 	}
 }
+
+func TestResolveVersionManagerShims(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shim layout test")
+	}
+
+	writeExec := func(t *testing.T, p string, mode os.FileMode, content []byte) string {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// #nosec G306 -- test executable in temp dir
+		if err := os.WriteFile(p, content, mode); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+
+	nativeELF := []byte("\x7fELF\x02\x01\x01\x00")
+	nodeEntry := []byte("#!/usr/bin/env node\nconsole.log('ok')\n")
+
+	t.Run("nvm resolves to node entrypoint", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		nvmDir := filepath.Join(root, ".nvm")
+		t.Setenv("NVM_DIR", nvmDir)
+		if err := os.MkdirAll(filepath.Join(nvmDir, "alias"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(nvmDir, "alias", "default"), []byte("v22.14.0\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		target := writeExec(t, filepath.Join(nvmDir, "versions", "node", "v22.14.0", "bin", "claude"), 0o700, nodeEntry)
+		shim := writeExec(t, filepath.Join(nvmDir, "bin", "claude"), 0o700, []byte("#!/bin/sh\n# nvm shim\nexit 1\n"))
+
+		got, err := ResolveLaunchableClaude(shim)
+		if err != nil {
+			t.Fatalf("nvm shim refused: %v", err)
+		}
+		if got != target {
+			t.Fatalf("nvm shim resolved to %q, want %q", got, target)
+		}
+	})
+
+	t.Run("asdf resolves to native binary", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		asdfDir := filepath.Join(root, ".asdf")
+		t.Setenv("ASDF_DATA_DIR", asdfDir)
+		target := writeExec(t, filepath.Join(asdfDir, "installs", "nodejs", "22.14.0", "bin", "claude"), 0o700, nativeELF)
+		shim := writeExec(t, filepath.Join(asdfDir, "shims", "claude"), 0o700, []byte("#!/usr/bin/env bash\n# asdf-plugin: nodejs 22.14.0\nexec asdf exec claude \"$@\"\n"))
+
+		got, err := ResolveLaunchableClaude(shim)
+		if err != nil {
+			t.Fatalf("asdf shim refused: %v", err)
+		}
+		if got != target {
+			t.Fatalf("asdf shim resolved to %q, want %q", got, target)
+		}
+	})
+
+	t.Run("mise resolves to current install", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		miseDir := filepath.Join(root, "mise")
+		t.Setenv("MISE_DATA_DIR", miseDir)
+		target := writeExec(t, filepath.Join(miseDir, "installs", "node", "current", "bin", "agy"), 0o700, nodeEntry)
+		shim := writeExec(t, filepath.Join(miseDir, "shims", "agy"), 0o700, []byte("#!/bin/sh\n# mise shim\nexec mise exec -- agy \"$@\"\n"))
+
+		got, err := ResolveLaunchableAgy(shim)
+		if err != nil {
+			t.Fatalf("mise shim refused: %v", err)
+		}
+		if got != target {
+			t.Fatalf("mise shim resolved to %q, want %q", got, target)
+		}
+	})
+
+	t.Run("volta resolves via user bin package metadata", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		voltaHome := filepath.Join(root, ".volta")
+		t.Setenv("VOLTA_HOME", voltaHome)
+		metaPath := filepath.Join(voltaHome, "tools", "user", "bins", "claude.json")
+		if err := os.MkdirAll(filepath.Dir(metaPath), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(metaPath, []byte(`{"package":"@anthropic-ai/claude-code"}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		target := writeExec(t, filepath.Join(voltaHome, "tools", "image", "packages", "@anthropic-ai/claude-code", "bin", "claude"), 0o700, nodeEntry)
+		shim := writeExec(t, filepath.Join(voltaHome, "bin", "claude"), 0o700, []byte("#!/bin/sh\n# volta-shim\nexit 1\n"))
+
+		got, err := ResolveLaunchableClaude(shim)
+		if err != nil {
+			t.Fatalf("volta shim refused: %v", err)
+		}
+		if got != target {
+			t.Fatalf("volta shim resolved to %q, want %q", got, target)
+		}
+	})
+
+	t.Run("writable shim or writable parent directory fails closed", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		asdfDir := filepath.Join(root, ".asdf")
+		t.Setenv("ASDF_DATA_DIR", asdfDir)
+		writeExec(t, filepath.Join(asdfDir, "installs", "nodejs", "22.14.0", "bin", "claude"), 0o700, nativeELF)
+		shim := writeExec(t, filepath.Join(asdfDir, "shims", "claude"), 0o775, []byte("#!/bin/sh\nexec asdf exec claude \"$@\"\n"))
+		if err := os.Chmod(shim, 0o775); err != nil { // #nosec G302 -- test group-writable shim
+			t.Fatal(err)
+		}
+		var cw *ClaudeWrapperError
+		if _, err := ResolveLaunchableClaude(shim); !errors.As(err, &cw) || !strings.Contains(cw.Reason, "writable") {
+			t.Fatalf("group-writable shim was not refused with ClaudeWrapperError: %v", err)
+		}
+
+		// Fix shim mode, make parent dir world-writable.
+		if err := os.Chmod(shim, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Dir(shim), 0o777); err != nil { // #nosec G302 -- test world-writable shim dir
+			t.Fatal(err)
+		}
+		defer func() { _ = os.Chmod(filepath.Dir(shim), 0o700) }()
+		var aw *AgyWrapperError
+		if _, err := ResolveLaunchableAgy(shim); !errors.As(err, &aw) || !strings.Contains(aw.Reason, "writable") {
+			t.Fatalf("shim in world-writable dir was not refused with AgyWrapperError: %v", err)
+		}
+	})
+
+	t.Run("unrecognized shell wrapper fails closed even when private 0700", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		target := writeExec(t, filepath.Join(root, "real-claude"), 0o700, nativeELF)
+		wrapper := writeExec(t, filepath.Join(root, "claude"), 0o700, []byte("#!/bin/sh\nexec "+target+" \"$@\"\n"))
+
+		var cw *ClaudeWrapperError
+		if _, err := ResolveLaunchableClaude(wrapper); !errors.As(err, &cw) {
+			t.Fatalf("unrecognized shell wrapper was not refused with ClaudeWrapperError: %v", err)
+		}
+	})
+}

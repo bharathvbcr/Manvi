@@ -25,7 +25,7 @@ func TestSaveReportsOnlyNewDropsWhenTheEarlierHeaderLacksCreatedAt(t *testing.T)
 	if first.TrimmedTurns == 0 {
 		t.Fatal("fixture did not trim")
 	}
-	store := tightStore(dir)
+	store := tightStore(t, dir)
 	dropCreatedAt(t, store, id)
 	base := headerTrimmed(t, store, id)
 	if base == 0 {
@@ -33,7 +33,7 @@ func TestSaveReportsOnlyNewDropsWhenTheEarlierHeaderLacksCreatedAt(t *testing.T)
 	}
 
 	second := w17Cycle(t, dir, id, nil, "i", "j", "k")
-	got := headerTrimmed(t, tightStore(dir), id)
+	got := headerTrimmed(t, tightStore(t, dir), id)
 	if got < base {
 		t.Fatalf("cumulative trimmed_turns went down: %d -> %d", base, got)
 	}
@@ -51,9 +51,9 @@ func TestSaveReportsOnlyNewDropsWhenTheEarlierHeaderLacksCreatedAt(t *testing.T)
 func TestSaveReportsOnlyNewDropsWithCreatedAt(t *testing.T) {
 	dir, id := t.TempDir(), newID(t)
 	w17Cycle(t, dir, id, NewLog(), "a", "b", "c", "d", "e", "f", "g", "h")
-	base := headerTrimmed(t, tightStore(dir), id)
+	base := headerTrimmed(t, tightStore(t, dir), id)
 	second := w17Cycle(t, dir, id, nil, "i", "j", "k")
-	if got := headerTrimmed(t, tightStore(dir), id); second.TrimmedTurns != got-base {
+	if got := headerTrimmed(t, tightStore(t, dir), id); second.TrimmedTurns != got-base {
 		t.Fatalf("report %d, cumulative %d -> %d", second.TrimmedTurns, base, got)
 	}
 }

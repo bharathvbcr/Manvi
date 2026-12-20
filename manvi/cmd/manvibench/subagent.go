@@ -72,8 +72,9 @@ func (r *meteredSubAgentRunner) RunSubAgent(ctx context.Context, req devcouncil.
 		return devcouncil.SubAgentResult{}, fmt.Errorf("manvibench: sub-agent runner is not attached")
 	}
 
-	// Filter out recursive sub-agent dispatch tools from the child surface.
-	childTools := cfg.tools.Subset(func(t tools.Tool) bool {
+	// Filter out recursive sub-agent dispatch tools and read-only write tools
+	// from the child surface floor.
+	floor := func(t tools.Tool) bool {
 		if t.Group == tools.GroupSubagent || t.Schema.Name == "devcouncil_spawn_subagents" {
 			return false
 		}
@@ -81,7 +82,28 @@ func (r *meteredSubAgentRunner) RunSubAgent(ctx context.Context, req devcouncil.
 			return false
 		}
 		return true
-	})
+	}
+
+	childTools := cfg.tools.Subset(floor)
+	if req.Surface.Constrains() {
+		// Mirror production: a role's declared surface can only narrow the floor,
+		// never re-admit sub-agent dispatch tools or disallowed write tools.
+		narrowed := cfg.tools.Subset(func(t tools.Tool) bool {
+			return floor(t) && req.Surface.Permits(t.Schema.Name, t.Group)
+		})
+		if stranded := benchSurfaceDeadEnds(cfg.tools, childTools, narrowed); len(stranded) > 0 {
+			return devcouncil.SubAgentResult{}, fmt.Errorf(
+				"sub-agent %q cannot run: its role's tool surface strands a tool that can never succeed — %s; "+
+					"name the prerequisite in allowed_tools, or drop the tool that needs it",
+				req.Label, strings.Join(stranded, "; "))
+		}
+		if len(narrowed.Schemas()) == 0 {
+			return devcouncil.SubAgentResult{}, fmt.Errorf(
+				"sub-agent %q cannot run: its role's tool surface removes all permitted tools",
+				req.Label)
+		}
+		childTools = narrowed
+	}
 
 	childCtx := ctx
 	if cfg.native != nil {
@@ -152,4 +174,21 @@ func subAgentUsageFromOutcome(provider llm.Provider, model string, outcome agent
 		TaskID:             outcome.TaskID,
 		UnpricedSteps:      outcome.UnpricedSteps,
 	}
+}
+
+// benchSurfaceDeadEnds names tools stranded by a role's surface narrowing:
+// offered in narrowed while a prerequisite they require was removed relative
+// to floor. Mirrors surfaceDeadEnds in cmd/manvi/subagent.go.
+func benchSurfaceDeadEnds(parent, floor, narrowed *tools.Registry) []string {
+	inherited := map[string]bool{}
+	for _, gap := range parent.UnsatisfiedIn(floor.Schemas()) {
+		inherited[gap] = true
+	}
+	var added []string
+	for _, gap := range parent.UnsatisfiedIn(narrowed.Schemas()) {
+		if !inherited[gap] {
+			added = append(added, gap)
+		}
+	}
+	return added
 }

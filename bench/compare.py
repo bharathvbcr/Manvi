@@ -21,11 +21,19 @@ from mh.stats import (aligned_interaction, bootstrap_ci,
                       rates_of, role_of, sensitivity_rows, sidak_alpha,
                       usable_rows)
 from mh.pool import (arms_drift, contrast_conflicts, contrast_drift,
-                     merge_conflicts, pooled_drift, protocol_drift, ragged_reps,
+                     merge_conflicts, pooled_drift, ragged_reps,
                      rep_denominators, reps_of, seed_conflicts, seed_reuse,
                      unseeded_cells)
 from mh.runtime import is_starved_episode, is_unserved_episode
-from mh.ergonomics import ErgonomicsError, load_ergonomics_report  # noqa: F401  (re-exported for callers)
+from mh.ergonomics import (ERGONOMICS_METRICS,  # noqa: F401  (re-exported for callers)
+                           ErgonomicsError, load_ergonomics_report)
+from mh.gate import (ABSOLUTE_METRIC_KEYS, CELL_METRIC_KEYS,  # noqa: F401  (re-exported for callers)
+                     DEFAULT_GATE_PROFILE, ERGONOMICS_METRIC_KEYS,
+                     GATE_PROFILES, RELATIVE_METRIC_KEYS,
+                     _cell_decoding_rates, _cell_has_decoding_telemetry,
+                     _evaluate_ergonomics_gate, check_coverage,
+                     check_degeneracy, evaluate_ergonomics_gate,
+                     evaluate_regression_gate)
 from mh.telemetry import aggregate_tool_call_telemetry, tool_call_rates
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -35,9 +43,6 @@ RESULTS = os.environ.get("MH_RESULTS") or os.path.join(HERE, "results")
 ABLATIONS = ("baseline", "no-envboot", "no-verifygate",
              "no-checklist", "no-loopbreak", "no-outcap", "no-groundfs",
              "no-nativetools")
-CELL_METRIC_KEYS = ("prompt_tokens", "output_tokens", "wall_s", "tool_errors")
-RELATIVE_METRIC_KEYS = ("prompt_tokens", "output_tokens", "wall_s")
-ABSOLUTE_METRIC_KEYS = ("tool_errors",)
 
 
 class CellMergeError(RuntimeError):
@@ -87,7 +92,7 @@ def _is_head_to_head_aggregate(s):
 def _read_summary(label, path, problems):
     """One summary.json, validated, or None with the problem recorded."""
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             s = json.load(f)
     except (OSError, ValueError) as e:
         problems.append(f"{label}: summary.json is unreadable ({e})")
@@ -263,7 +268,7 @@ def write_report(report, path):
               f"null (listed under `nonfinite` in the report)\n")
         for p in sorted(nonfinite)[:20]:
             print(f"  {p}")
-    with open(path, "w") as f:
+    with open(path, "w", encoding="utf-8") as f:
         # allow_nan=False so a value that escaped json_safe fails here rather
         # than shipping a file that is not JSON.
         json.dump(doc, f, indent=2, default=str, allow_nan=False)
@@ -898,8 +903,20 @@ def stats_report(runs, allow_drift=False, coverage_trials=5000,
                         for r in cell["rows"])
             else sum(r.get("tool_errors", 0) or 0 for r in cell["rows"]))
         cell_infra_errors = sum(r.get("infra_errors", 0) or 0 for r in cell["rows"])
-        cell_tc_tel = aggregate_tool_call_telemetry(cell["rows"])
-        cell_tc_rates = tool_call_rates(cell_tool_calls, cell_tc_tel)
+        cell_tc_tel_missing = any(
+            "tool_call_telemetry" in r and r["tool_call_telemetry"] is None
+            for r in cell["rows"])
+        cell_tc_tel = (
+            None if cell_tc_tel_missing
+            else aggregate_tool_call_telemetry(cell["rows"]))
+        cell_tc_rates = (
+            {
+                "malformed_rate_per_call": None,
+                "fallback_rate_per_call": None,
+                "repair_rate_per_call": None,
+            }
+            if cell_tc_tel is None
+            else tool_call_rates(cell_tool_calls, cell_tc_tel))
         report["cells"][f"{model}|{cfg}"] = {
             "role": role_of(model),
             "n_repeats": len(xs),
@@ -1456,10 +1473,46 @@ def _print_devmap_lift(lift):
             print(f"  cost on/off: {_fmt_ratio(v['cost_ratio'])}")
 
 
+def _int_or_none(val):
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float) and math.isfinite(val):
+        return int(val)
+    return None
+
+
+def _ci_pair(val):
+    if isinstance(val, (list, tuple)) and len(val) == 2:
+        lo = _finite_number(val[0])
+        hi = _finite_number(val[1])
+        if lo is not None and hi is not None:
+            return lo, hi
+    return None, None
+
+
+def load_ergonomics_baseline(path):
+    """Load and validate a committed ergonomics.v1 JSON report used as a baseline."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            doc = json.load(f)
+    except (OSError, ValueError) as e:
+        raise ValueError(f"ergonomics baseline {path!r} is unreadable: {e}")
+    if not isinstance(doc, dict):
+        raise ValueError(
+            f"ergonomics baseline {path!r} is a {type(doc).__name__}, not a JSON object"
+        )
+    summary = doc.get("summary")
+    if not isinstance(summary, dict):
+        raise ValueError(f"ergonomics baseline {path!r} has no 'summary' object")
+    return doc
+
+
 def load_baseline(path):
     """Load and validate a committed compare.py JSON report used as a baseline."""
     try:
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             doc = json.load(f)
     except (OSError, ValueError) as e:
         raise ValueError(f"baseline {path!r} is unreadable: {e}")
@@ -1469,513 +1522,6 @@ def load_baseline(path):
     if not isinstance(cells, dict):
         raise ValueError(f"baseline {path!r} has no 'cells' object")
     return doc
-
-
-def _cell_has_decoding_telemetry(cell):
-    """Return True if a cell explicitly records decoding rates or tool_call_telemetry."""
-    if not isinstance(cell, dict):
-        return False
-    for k in ("malformed_rate_per_call", "fallback_rate_per_call", "repair_rate_per_call"):
-        if _finite_number(cell.get(k)) is not None:
-            return True
-    return isinstance(cell.get("tool_call_telemetry"), dict)
-
-
-def _cell_decoding_rates(cell, allow_legacy_zero=False):
-    """Extract (malformed, fallback, repair) per-call rates for a report cell."""
-    if not isinstance(cell, dict):
-        return {"malformed": None, "fallback": None, "repair": None}
-    mal = _finite_number(cell.get("malformed_rate_per_call"))
-    fb = _finite_number(cell.get("fallback_rate_per_call"))
-    rep = _finite_number(cell.get("repair_rate_per_call"))
-    if mal is not None or fb is not None or rep is not None:
-        return {"malformed": mal, "fallback": fb, "repair": rep}
-    tc_tel = cell.get("tool_call_telemetry")
-    tool_calls = cell.get("tool_calls", 0) or 0
-    if isinstance(tc_tel, dict):
-        computed = tool_call_rates(tool_calls, tc_tel)
-        return {
-            "malformed": _finite_number(computed["malformed_rate_per_call"]),
-            "fallback": _finite_number(computed["fallback_rate_per_call"]),
-            "repair": _finite_number(computed["repair_rate_per_call"]),
-        }
-    # Legacy baseline cell without tool_call_telemetry: only default to 0.0 when
-    # explicitly requested for warn-only diagnostics; configured thresholds must
-    # fail closed rather than fabricating a 0.0 baseline.
-    if allow_legacy_zero and tool_calls > 0:
-        return {"malformed": 0.0, "fallback": 0.0, "repair": 0.0}
-    return {"malformed": None, "fallback": None, "repair": None}
-
-
-def evaluate_regression_gate(
-    report,
-    baseline,
-    max_drop=0.0,
-    allow_drift=False,
-    metric_thresholds=None,
-    wall_s_abs_tolerance=0.0,
-    max_malformed_rate_increase=None,
-    max_fallback_rate_increase=None,
-    max_repair_rate_increase=None,
-    max_starved_fraction=None,
-):
-    """Evaluate a compare.py report against a baseline report, failing closed.
-
-    Every gated cell uses the per-cell pass rate and weighted bootstrap 95% CI
-    already computed in `report['cells']` (via `mh.stats.pass_counts_by_repeat`,
-    `rates_of`, `denominators_of`, and `bootstrap_ci`). A cell regresses beyond
-    `max_drop` when its upper 95% CI bound sits strictly below
-    `baseline_mean - max_drop` (i.e. `drop_ci_lo = baseline_mean - cur_hi > max_drop`).
-
-    When `metric_thresholds` is provided (mapping metric names from
-    `CELL_METRIC_KEYS` to non-negative maximum allowed increases), each enabled
-    metric is checked against `baseline['cell_metrics']` and
-    `report['cell_metrics']`:
-      - `prompt_tokens`, `output_tokens`, `wall_s`: relative fractional increase
-        (`cur_lo > base_mean * (1 + max_increase)`, or `cur_lo > 0` if `base_mean == 0`).
-      - `tool_errors`: absolute per-episode increase
-        (`cur_lo - base_mean > max_increase`).
-
-    Optional tool-call decoding thresholds (`max_malformed_rate_increase`,
-    `max_fallback_rate_increase`, `max_repair_rate_increase`) compare current vs
-    baseline per-call rates. When configured, exceeding a threshold fails closed
-    with `tool_call_decoding_regression` (separate from pass-rate `regression`);
-    when unset (`None`), increases are surfaced as warn-only diagnostics.
-
-    Fails closed when:
-      - any cell has `n_unserved > 0` (distinct infrastructure refusal failure),
-      - protocol drift is detected without `allow_drift` (either contrast drift
-        within this run or baseline-vs-current cell protocol drift),
-      - any current cell is missing from the baseline (or no cells were scored),
-      - any gated cell has a non-finite current or baseline estimate,
-      - any enabled metric is missing from the baseline or unmeasurable in current,
-      - any gated cell regresses beyond `max_drop` or any enabled metric threshold,
-      - any gated cell exceeds a configured tool-call decoding rate threshold, or
-      - any cell exceeds `max_starved_fraction` when configured (shrinking the
-        scoring denominator beyond the allowed starvation budget).
-    """
-    max_starved_frac = (
-        float(max_starved_fraction) if max_starved_fraction is not None else None
-    )
-    if max_starved_frac is not None and (
-        not math.isfinite(max_starved_frac) or not (0.0 <= max_starved_frac <= 1.0)
-    ):
-        raise ValueError(
-            f"max_starved_fraction must be a finite number in [0.0, 1.0], "
-            f"got {max_starved_fraction!r}"
-        )
-
-    base_cells = baseline.get("cells") or {}
-    base_prov = baseline.get("provenance") or {}
-    base_cell_metrics = baseline.get("cell_metrics")
-    cur_cells = report.get("cells") or {}
-    cur_prov = report.get("provenance") or {}
-    cur_cell_metrics = report.get("cell_metrics") or {}
-
-    active_thresholds = {}
-    for metric in CELL_METRIC_KEYS:
-        val = (metric_thresholds or {}).get(metric)
-        if val is not None:
-            active_thresholds[metric] = float(val)
-
-    thresholds = {
-        "malformed": (float(max_malformed_rate_increase)
-                      if max_malformed_rate_increase is not None else None),
-        "fallback": (float(max_fallback_rate_increase)
-                     if max_fallback_rate_increase is not None else None),
-        "repair": (float(max_repair_rate_increase)
-                   if max_repair_rate_increase is not None else None),
-    }
-
-    unserved = dict(report.get("unserved_cells") or {})
-    contrast_drifts = list(report.get("contrast_drift") or [])
-    baseline_drifts = []
-    missing_baseline = []
-    unmeasurable = []
-    regressed = []
-    missing_baseline_metrics = []
-    unmeasurable_metrics = []
-    regressed_metrics = []
-    missing_baseline_decoding = []
-    unmeasurable_decoding = []
-    decoding_regressed = []
-    decoding_warned = []
-    starved_exceeded_cells = []
-    cell_results = {}
-
-    eps = 1e-12
-    for key, cur in cur_cells.items():
-        n_total = int(cur.get("n", 0) or 0)
-        n_starved = int(cur.get("n_starved", 0) or 0)
-        starved_fraction = (n_starved / n_total) if n_total > 0 else None
-        starved_exceeded = bool(
-            max_starved_frac is not None
-            and starved_fraction is not None
-            and starved_fraction > max_starved_frac + eps
-        )
-        if starved_exceeded:
-            starved_exceeded_cells.append(key)
-
-        if key not in base_cells or not isinstance(base_cells[key], dict):
-            missing_baseline.append(key)
-            cell_results[key] = {
-                "status": "missing_baseline",
-                "regressed": False,
-                "decoding_regressed": False,
-                "current_mean": _finite_number(cur.get("mean")),
-                "current_lo": _finite_number(cur.get("lo")),
-                "current_hi": _finite_number(cur.get("hi")),
-                "n_repeats": cur.get("n_repeats"),
-                "n_starved": n_starved,
-                "starved_fraction": starved_fraction,
-                "starved_exceeded": starved_exceeded,
-                "n_unserved": cur.get("n_unserved", 0),
-            }
-            continue
-
-        base = base_cells[key]
-        base_proto = (base_prov.get(key) or {}).get("protocol") if isinstance(base_prov, dict) else None
-        cur_proto = (cur_prov.get(key) or {}).get("protocol") if isinstance(cur_prov, dict) else None
-        cell_drift = []
-        if isinstance(base_proto, dict) and base_proto:
-            cell_drift = protocol_drift(base_proto, cur_proto)
-            if cell_drift:
-                baseline_drifts.append({"cell": key, "keys": cell_drift})
-
-        base_mean = _finite_number(base.get("mean"))
-        base_lo = _finite_number(base.get("lo"))
-        base_hi = _finite_number(base.get("hi"))
-        cur_mean = _finite_number(cur.get("mean"))
-        cur_lo = _finite_number(cur.get("lo"))
-        cur_hi = _finite_number(cur.get("hi"))
-        n_unserved = int(cur.get("n_unserved", 0) or 0)
-
-        base_has_dec = _cell_has_decoding_telemetry(base)
-        base_dec = _cell_decoding_rates(base, allow_legacy_zero=False)
-        base_dec_warn = _cell_decoding_rates(base, allow_legacy_zero=True)
-        cur_dec = _cell_decoding_rates(cur, allow_legacy_zero=False)
-        dec_metrics = {}
-        exceeded_metrics = []
-        warned_metrics = []
-        missing_dec_metrics = []
-        unmeasurable_dec_metrics = []
-        for mname in ("malformed", "fallback", "repair"):
-            max_inc = thresholds[mname]
-            c_rate = cur_dec[mname]
-            if max_inc is not None:
-                b_rate = base_dec[mname]
-                if not base_has_dec or b_rate is None:
-                    missing_dec_metrics.append(mname)
-                    missing_baseline_decoding.append({"cell": key, "metric": mname})
-                    dec_metrics[mname] = {
-                        "status": "missing_baseline_telemetry",
-                        "baseline_rate": None,
-                        "current_rate": c_rate,
-                        "increase": None,
-                        "max_increase": max_inc,
-                        "exceeded": False,
-                        "warned": False,
-                    }
-                    continue
-                if c_rate is None:
-                    unmeasurable_dec_metrics.append(mname)
-                    unmeasurable_decoding.append({"cell": key, "metric": mname})
-                    dec_metrics[mname] = {
-                        "status": "unmeasurable",
-                        "baseline_rate": b_rate,
-                        "current_rate": None,
-                        "increase": None,
-                        "max_increase": max_inc,
-                        "exceeded": False,
-                        "warned": False,
-                    }
-                    continue
-                inc = c_rate - b_rate
-                exceeded = bool(inc > max_inc + eps)
-                if exceeded:
-                    exceeded_metrics.append(mname)
-                dec_metrics[mname] = {
-                    "status": "regressed" if exceeded else "pass",
-                    "baseline_rate": b_rate,
-                    "current_rate": c_rate,
-                    "increase": inc,
-                    "max_increase": max_inc,
-                    "exceeded": exceeded,
-                    "warned": False,
-                }
-            else:
-                b_rate = base_dec_warn[mname]
-                if b_rate is None and c_rate is not None:
-                    b_rate = 0.0
-                inc = (c_rate - b_rate) if (b_rate is not None and c_rate is not None) else None
-                warned = bool(inc is not None and inc > eps)
-                if warned:
-                    warned_metrics.append(mname)
-                dec_metrics[mname] = {
-                    "status": "warned" if warned else "pass",
-                    "baseline_rate": b_rate,
-                    "current_rate": c_rate,
-                    "increase": inc,
-                    "max_increase": max_inc,
-                    "exceeded": False,
-                    "warned": warned,
-                }
-        is_dec_regressed = bool(exceeded_metrics)
-        is_dec_warned = bool(warned_metrics)
-        any_dec_missing = bool(missing_dec_metrics)
-        any_dec_unmeasurable = bool(unmeasurable_dec_metrics)
-        dec_diag = {
-            "regressed": is_dec_regressed,
-            "warned": is_dec_warned,
-            "exceeded_metrics": exceeded_metrics,
-            "warned_metrics": warned_metrics,
-            "missing_baseline_metrics": missing_dec_metrics,
-            "unmeasurable_metrics": unmeasurable_dec_metrics,
-            "metrics": dec_metrics,
-        }
-
-        if base_mean is None or cur_mean is None or cur_lo is None or cur_hi is None:
-            unmeasurable.append(key)
-            cell_results[key] = {
-                "status": "unmeasurable",
-                "regressed": False,
-                "decoding_regressed": is_dec_regressed,
-                "tool_call_decoding": dec_diag,
-                "baseline_mean": base_mean,
-                "baseline_lo": base_lo,
-                "baseline_hi": base_hi,
-                "current_mean": cur_mean,
-                "current_lo": cur_lo,
-                "current_hi": cur_hi,
-                "n_repeats": cur.get("n_repeats"),
-                "n_starved": n_starved,
-                "starved_fraction": starved_fraction,
-                "starved_exceeded": starved_exceeded,
-                "n_unserved": n_unserved,
-                "protocol_drift": cell_drift,
-            }
-            continue
-
-        drop = base_mean - cur_mean
-        drop_ci_lo = base_mean - cur_hi
-        drop_ci_hi = base_mean - cur_lo
-        threshold = base_mean - max_drop
-        pass_regressed = bool(drop_ci_lo > max_drop + eps)
-
-        if is_dec_regressed and n_unserved == 0:
-            decoding_regressed.append(key)
-        elif is_dec_warned and n_unserved == 0:
-            decoding_warned.append(key)
-
-        metric_verdicts = {}
-        any_metric_regressed = False
-        any_metric_missing = False
-        any_metric_unmeasurable = False
-        if active_thresholds:
-            base_m_map = (base_cell_metrics.get(key)
-                          if isinstance(base_cell_metrics, dict) else None)
-            cur_m_map = (cur_cell_metrics.get(key)
-                         if isinstance(cur_cell_metrics, dict) else None)
-            for metric, max_inc in active_thresholds.items():
-                mode = "relative" if metric in RELATIVE_METRIC_KEYS else "absolute"
-                bm = (base_m_map.get(metric)
-                      if isinstance(base_m_map, dict) else None)
-                cm = (cur_m_map.get(metric)
-                      if isinstance(cur_m_map, dict) else None)
-                b_mean = _finite_number(bm.get("mean")) if isinstance(bm, dict) else None
-                b_lo = _finite_number(bm.get("lo")) if isinstance(bm, dict) else None
-                b_hi = _finite_number(bm.get("hi")) if isinstance(bm, dict) else None
-                c_mean = _finite_number(cm.get("mean")) if isinstance(cm, dict) else None
-                c_lo = _finite_number(cm.get("lo")) if isinstance(cm, dict) else None
-                c_hi = _finite_number(cm.get("hi")) if isinstance(cm, dict) else None
-
-                if b_mean is None:
-                    any_metric_missing = True
-                    missing_baseline_metrics.append({"cell": key, "metric": metric})
-                    metric_verdicts[metric] = {
-                        "status": "missing_baseline_metric",
-                        "mode": mode,
-                        "regressed": False,
-                        "max_increase": max_inc,
-                        "baseline_mean": b_mean,
-                        "current_mean": c_mean,
-                        "current_lo": c_lo,
-                        "current_hi": c_hi,
-                    }
-                    continue
-                if c_mean is None or c_lo is None or c_hi is None:
-                    any_metric_unmeasurable = True
-                    unmeasurable_metrics.append({"cell": key, "metric": metric})
-                    metric_verdicts[metric] = {
-                        "status": "unmeasurable",
-                        "mode": mode,
-                        "regressed": False,
-                        "max_increase": max_inc,
-                        "baseline_mean": b_mean,
-                        "baseline_lo": b_lo,
-                        "baseline_hi": b_hi,
-                        "current_mean": c_mean,
-                        "current_lo": c_lo,
-                        "current_hi": c_hi,
-                    }
-                    continue
-
-                inc = c_mean - b_mean
-                inc_ci_lo = c_lo - b_mean
-                inc_ci_hi = c_hi - b_mean
-                if mode == "relative":
-                    m_threshold = b_mean * (1.0 + max_inc)
-                    if metric == "wall_s" and wall_s_abs_tolerance > 0.0:
-                        m_threshold = max(m_threshold, b_mean + wall_s_abs_tolerance)
-                    if b_mean == 0.0:
-                        rel_inc = 0.0 if c_mean == 0.0 else None
-                        rel_inc_ci_lo = 0.0 if c_lo == 0.0 else None
-                        m_regressed = bool(c_lo > m_threshold + eps)
-                    else:
-                        rel_inc = inc / b_mean
-                        rel_inc_ci_lo = inc_ci_lo / b_mean
-                        m_regressed = bool(c_lo > m_threshold + eps)
-                else:
-                    m_threshold = b_mean + max_inc
-                    rel_inc = None
-                    rel_inc_ci_lo = None
-                    m_regressed = bool(inc_ci_lo > max_inc + eps)
-
-                if n_unserved > 0:
-                    m_status = "unserved"
-                elif m_regressed:
-                    m_status = "regressed"
-                    any_metric_regressed = True
-                    regressed_metrics.append({"cell": key, "metric": metric})
-                else:
-                    m_status = "pass"
-
-                metric_verdicts[metric] = {
-                    "status": m_status,
-                    "mode": mode,
-                    "regressed": m_regressed,
-                    "baseline_mean": b_mean,
-                    "baseline_lo": b_lo,
-                    "baseline_hi": b_hi,
-                    "current_mean": c_mean,
-                    "current_lo": c_lo,
-                    "current_hi": c_hi,
-                    "increase": inc,
-                    "increase_ci_lo": inc_ci_lo,
-                    "increase_ci_hi": inc_ci_hi,
-                    "relative_increase": rel_inc,
-                    "relative_increase_ci_lo": rel_inc_ci_lo,
-                    "max_increase": max_inc,
-                    "threshold": m_threshold,
-                }
-
-        is_regressed = pass_regressed or any_metric_regressed
-        if n_unserved > 0:
-            status = "unserved"
-        elif is_regressed:
-            status = "regressed"
-            if pass_regressed:
-                regressed.append(key)
-        elif is_dec_regressed:
-            status = "decoding_regressed"
-        elif any_metric_missing or any_dec_missing:
-            status = "missing_baseline_metric"
-        elif any_metric_unmeasurable or any_dec_unmeasurable:
-            status = "unmeasurable"
-        elif starved_exceeded:
-            status = "excessive_starvation"
-        else:
-            status = "pass"
-
-        entry = {
-            "status": status,
-            "regressed": is_regressed,
-            "pass_rate_regressed": pass_regressed,
-            "decoding_regressed": is_dec_regressed,
-            "tool_call_decoding": dec_diag,
-            "baseline_mean": base_mean,
-            "baseline_lo": base_lo,
-            "baseline_hi": base_hi,
-            "current_mean": cur_mean,
-            "current_lo": cur_lo,
-            "current_hi": cur_hi,
-            "drop": drop,
-            "drop_ci_lo": drop_ci_lo,
-            "drop_ci_hi": drop_ci_hi,
-            "max_drop": float(max_drop),
-            "threshold": threshold,
-            "n_repeats": cur.get("n_repeats"),
-            "n_starved": n_starved,
-            "starved_fraction": starved_fraction,
-            "starved_exceeded": starved_exceeded,
-            "n_unserved": n_unserved,
-            "protocol_drift": cell_drift,
-        }
-        if metric_verdicts:
-            entry["metrics"] = metric_verdicts
-        cell_results[key] = entry
-
-    has_drift = bool(contrast_drifts or baseline_drifts)
-    failure_reasons = []
-    if not cur_cells:
-        failure_reasons.append("no_cells")
-    if unserved:
-        failure_reasons.append("unserved_episodes")
-    if has_drift and not allow_drift:
-        failure_reasons.append("protocol_drift")
-    if missing_baseline:
-        failure_reasons.append("missing_baseline_cells")
-    if unmeasurable:
-        failure_reasons.append("unmeasurable_cells")
-    if missing_baseline_metrics:
-        failure_reasons.append("missing_baseline_metrics")
-    if unmeasurable_metrics:
-        failure_reasons.append("unmeasurable_metrics")
-    if missing_baseline_decoding:
-        failure_reasons.append("missing_baseline_decoding_telemetry")
-    if unmeasurable_decoding:
-        failure_reasons.append("unmeasurable_decoding_telemetry")
-    if regressed:
-        failure_reasons.append("regression")
-    if regressed_metrics:
-        failure_reasons.append("metric_regression")
-    if decoding_regressed:
-        failure_reasons.append("tool_call_decoding_regression")
-    if starved_exceeded_cells:
-        failure_reasons.append("excessive_starvation")
-
-    return {
-        "passed": len(failure_reasons) == 0,
-        "max_drop": float(max_drop),
-        "max_starved_fraction": max_starved_frac,
-        "metric_thresholds": active_thresholds,
-        "allow_drift": bool(allow_drift),
-        "tool_call_thresholds": {
-            "max_malformed_rate_increase": thresholds["malformed"],
-            "max_fallback_rate_increase": thresholds["fallback"],
-            "max_repair_rate_increase": thresholds["repair"],
-        },
-        "failure_reasons": failure_reasons,
-        "unserved_cells": unserved,
-        "starved_exceeded_cells": starved_exceeded_cells,
-        "protocol_drift": {
-            "contrast": contrast_drifts,
-            "baseline": baseline_drifts,
-        },
-        "protocol_drift_allowed": bool(allow_drift) and has_drift,
-        "missing_baseline_cells": missing_baseline,
-        "unmeasurable_cells": unmeasurable,
-        "regressed_cells": regressed,
-        "pass_rate_regressed_cells": list(regressed),
-        "decoding_regressed_cells": decoding_regressed,
-        "decoding_warned_cells": decoding_warned,
-        "missing_baseline_decoding": missing_baseline_decoding,
-        "unmeasurable_decoding": unmeasurable_decoding,
-        "missing_baseline_metrics": missing_baseline_metrics,
-        "unmeasurable_metrics": unmeasurable_metrics,
-        "regressed_metrics": regressed_metrics,
-        "cells": cell_results,
-    }
 
 
 def _fmt_rate_delta(metric):
@@ -2003,7 +1549,8 @@ def _fmt_metric_val(metric, val):
 
 def _print_regression_gate(gate):
     """Print human-readable regression gate table and verdict."""
-    print(f"\n## Regression gate  (max_drop={100 * gate['max_drop']:.1f}%)\n")
+    profile = gate.get("gate_profile", DEFAULT_GATE_PROFILE)
+    print(f"\n## Regression gate  (profile={profile}, max_drop={100 * gate['max_drop']:.1f}%)\n")
     print(f"{'cell':<46} {'base':>6} {'curr [95% CI]':<24} {'drop':>7}  status")
     print("-" * 102)
     for key, c in gate["cells"].items():
@@ -2046,6 +1593,63 @@ def _print_regression_gate(gate):
     if gate["missing_baseline_cells"]:
         print("\n  MISSING BASELINE CELLS: "
               + ", ".join(gate["missing_baseline_cells"]))
+    missing_cells = gate.get("missing_candidate_cells") or gate.get("dropped_baseline_cells")
+    if missing_cells:
+        tag = (" (WAIVED --allow-partial-cells)"
+               if (gate.get("partial_cells_allowed") or gate.get("dropped_cells_allowed"))
+               else " (BLOCKED)")
+        print(f"\n  MISSING CANDIDATE CELLS / DROPPED BASELINE CELLS{tag}: "
+              + ", ".join(missing_cells))
+    if gate.get("task_set_mismatches"):
+        print("\n  TASK SET MISMATCH:")
+        for item in gate["task_set_mismatches"]:
+            parts = []
+            if item.get("missing_tasks"):
+                parts.append("missing=" + ",".join(item["missing_tasks"]))
+            if item.get("extra_tasks"):
+                parts.append("extra=" + ",".join(item["extra_tasks"]))
+            if item.get("underrepresented_tasks"):
+                parts.append(
+                    "underrepresented=" + ",".join(
+                        f"{t['task']}({t['actual_n']}/{t['expected_n']})"
+                        for t in item["underrepresented_tasks"]
+                    )
+                )
+            print(f"    {item['cell']}: {'; '.join(parts)}")
+    if gate.get("insufficient_repeats"):
+        print("\n  INSUFFICIENT REPEATS: "
+              + ", ".join(
+                  f"{x['cell']}({x['current_n_repeats']}<{x['baseline_n_repeats']})"
+                  for x in gate["insufficient_repeats"]
+              ))
+    if gate.get("insufficient_usable"):
+        parts = [
+            f"{x['cell']} (current={x['current']}, required>={x['required']})"
+            for x in gate["insufficient_usable"]
+        ]
+        print("\n  SHRUNK SAMPLE SIZE / INSUFFICIENT USABLE EPISODES: " + "; ".join(parts))
+    elif gate.get("shrunk_sample_cells"):
+        parts = []
+        for key in gate["shrunk_sample_cells"]:
+            c = gate["cells"].get(key) or {}
+            parts.append(
+                f"{key} (cur_usable={c.get('n_usable')}, base_usable={c.get('baseline_n_usable')})"
+            )
+        print("\n  SHRUNK SAMPLE SIZE: " + ", ".join(parts))
+    if gate.get("degenerate_intervals"):
+        print("\n  DEGENERATE INTERVALS:")
+        for item in gate["degenerate_intervals"]:
+            print(f"    {item['cell']} (n_repeats={item['n_repeats']}): {item['reason']}")
+    elif gate.get("degenerate_cells"):
+        tag = "BLOCKED" if gate.get("failed_degenerate_cells") else "MATCHED BASELINE"
+        print(f"\n  DEGENERATE INTERVALS ({tag}):")
+        for key in gate["degenerate_cells"]:
+            c = gate["cells"].get(key) or {}
+            why = c.get("degenerate_interval_reason") or "zero-width interval"
+            state = ("NEWLY DEGENERATE" if c.get("newly_degenerate")
+                     else "STRICT" if c.get("degeneracy_failed")
+                     else "matched baseline")
+            print(f"    {key} [{state}]: {why}")
     if gate["unmeasurable_cells"]:
         print("\n  UNMEASURABLE CELLS: "
               + ", ".join(gate["unmeasurable_cells"]))
@@ -2103,6 +1707,25 @@ def _print_regression_gate(gate):
             frac_s = f"{100 * frac:.1f}%" if frac is not None else "n/a"
             parts.append(f"{key}={frac_s} (n_starved={c.get('n_starved', 0)})")
         print(f"\n  EXCESSIVE STARVATION (limit {lim_s}): " + ", ".join(parts))
+    erg_gate = gate.get("ergonomics") or {}
+    if erg_gate.get("status") not in (None, "not_configured"):
+        print(f"\n  ERGONOMICS GATE ({erg_gate['status'].upper()}, "
+              f"mode={erg_gate.get('mode') or 'unknown'}):")
+        if erg_gate.get("mode") == "missing_baseline":
+            print("    missing ergonomics baseline or paired comparison block")
+        elif erg_gate.get("mode") == "missing_report":
+            print("    --ergonomics-baseline supplied without an ergonomics report")
+        for metric, m in (erg_gate.get("metrics") or {}).items():
+            dm = m.get("delta_mean")
+            lo = m.get("delta_ci_lo")
+            hi = m.get("delta_ci_hi")
+            tol = m.get("max_delta", 0.0)
+            tol_s = f" (tol {tol:+.4f})" if tol else ""
+            if dm is not None and lo is not None and hi is not None:
+                print(f"    {metric:<30} delta={dm:+.4f}  95% CI [{lo:+.4f}, {hi:+.4f}]{tol_s}  "
+                      f"{m['status'].upper()}")
+            else:
+                print(f"    {metric:<30} delta=n/a  {m['status'].upper()}")
     verdict = "PASS" if gate["passed"] else f"FAIL ({', '.join(gate['failure_reasons'])})"
     print(f"\n  verdict: {verdict}")
 
@@ -2124,6 +1747,11 @@ def _refuse(err):
 
 
 def main():
+    # The report is UTF-8 ("Δ", "−", "≥"). A Windows console's code page,
+    # cp1252, has none of them, and the first delta section raised
+    # UnicodeEncodeError there before --json-out was written.
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
     ap.add_argument("filter", nargs="?", default=None,
                     help="substring of the results directory name")
@@ -2169,6 +1797,12 @@ def main():
                     help="compare per-cell pass rates and weighted bootstrap CIs "
                          "against a committed compare.py JSON report; records "
                          "results under the top-level `regression_gate` section.")
+    ap.add_argument("--gate-profile", choices=GATE_PROFILES,
+                    default=None,
+                    help="regression gate strictness profile: 'stochastic' fails "
+                         "closed on all degenerate intervals; 'replay' permits "
+                         "baseline-documented saturated intervals while still failing "
+                         "on n_repeats < 2 or newly degenerate cells.")
     ap.add_argument("--max-drop", type=float, default=0.0, metavar="FLOAT",
                     help="maximum allowed pass-rate drop (fraction in [0.0, 1.0], "
                          "default 0.0) before a statistically confirmed drop fails "
@@ -2214,17 +1848,31 @@ def main():
                     help="optional maximum allowed fraction of starved episodes per "
                          "cell (fraction in [0.0, 1.0]) before the regression gate "
                          "fails closed with excessive_starvation.")
+    ap.add_argument("--allow-partial-cells", action="store_true",
+                    help="allow a candidate sweep that omits one or more baseline "
+                         "cells (e.g. targeted local single-cell runs). Recorded in "
+                         "regression_gate as partial_cells_allowed.")
+    ap.add_argument("--allow-dropped-cells", action="store_true",
+                    help="alias for --allow-partial-cells: waive baseline cells "
+                         "absent from the current run in the regression gate.")
+    ap.add_argument("--strict-degeneracy", action="store_true",
+                    help="fail the regression gate on any degenerate cell interval, "
+                         "even when the baseline cell was also degenerate.")
     ap.add_argument("--fail-on-regression", action="store_true",
                     help="exit 1 when the regression gate fails (confirmed drop "
                          "beyond --max-drop, metric or tool-call decoding increase "
                          "beyond configured thresholds, n_unserved > 0, protocol "
-                         "drift without --allow-drift, missing baseline cells/metrics, "
-                         "or empty "
-                         "results). Requires --baseline.")
+                         "drift without --allow-drift, missing or dropped baseline "
+                         "cells/tasks/metrics, insufficient repeats, shrunk usable "
+                         "sample size, degenerate intervals, ergonomics regression, "
+                         "or empty results). Requires --baseline.")
     ap.add_argument("--ergonomics-cli", default="", metavar="PATH",
                     help="optional path to unified ergonomics CLI binary to score raw transcripts.")
     ap.add_argument("--ergonomics-dir", default="", metavar="DIR",
-                    help="raw transcript directory to score when --ergonomics-cli is set.")
+                    help="raw transcript directory to score in-repo or with --ergonomics-cli.")
+    ap.add_argument("--ergonomics-baseline", default="", metavar="PATH",
+                    help="optional committed ergonomics.v1 JSON baseline report to gate "
+                         "transcript ergonomics metrics inside the regression gate.")
     ap.add_argument("--ergonomics-baseline-dir", default="", metavar="DIR",
                     help="baseline transcript directory for paired ergonomics A/B comparison.")
     ap.add_argument("--ergonomics-candidate-dir", default="", metavar="DIR",
@@ -2233,10 +1881,34 @@ def main():
                     help="baseline arm label within --ergonomics-dir for paired comparison.")
     ap.add_argument("--ergonomics-candidate-arm", default="", metavar="ARM",
                     help="candidate arm label within --ergonomics-dir for paired comparison.")
+    ap.add_argument("--ergonomics-baseline-json", default="", metavar="PATH",
+                    help="committed ergonomics.v1 baseline JSON to compare paired against "
+                         "transcripts scored in-repo or with --ergonomics-cli from --ergonomics-dir.")
     ap.add_argument("--ergonomics-json", default="", metavar="PATH",
                     help="optional precomputed ergonomics JSON report to merge into report['ergonomics'].")
+    ap.add_argument("--fail-on-ergonomics-regression", action="store_true",
+                    help="exit 1 when the ergonomics gate fails (requires ergonomics input).")
     ap.add_argument("--ergonomics-timeout", type=float, default=600.0, metavar="SECONDS",
                     help="wall-clock bound on --ergonomics-cli (default 600); a timeout or non-zero exit fails the run.")
+    ap.add_argument("--require-ergonomics", action="store_true",
+                    help="fail the regression gate closed (missing_ergonomics_baseline) "
+                         "unless a paired ergonomics comparison is loaded and passes.")
+    ap.add_argument("--max-calls-to-first-useful-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="optional maximum allowed paired delta increase in "
+                         "calls_to_first_useful_answer (default 0.0 when gated).")
+    ap.add_argument("--max-wrong-tool-rate-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="optional maximum allowed paired delta increase in "
+                         "wrong_tool_rate in [0.0, 1.0] (default 0.0 when gated).")
+    ap.add_argument("--max-grep-fallback-rate-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="optional maximum allowed paired delta increase in "
+                         "grep_fallback_rate in [0.0, 1.0] (default 0.0 when gated).")
+    ap.add_argument("--max-tool-output-tokens-increase", type=float, default=None,
+                    metavar="FLOAT",
+                    help="optional maximum allowed paired delta increase in "
+                         "tool_output_tokens (default 0.0 when gated).")
     ap.add_argument("--fail-on-noise-floor", action="store_true",
                     help="exit 1 when any DevMap lift comparison fails the "
                          "identical-repeat noise-floor gate.")
@@ -2273,14 +1945,51 @@ def main():
         if flag_val is not None and (not math.isfinite(flag_val) or not (0.0 <= flag_val <= 1.0)):
             print(f"{flag_name} must be a finite number in [0.0, 1.0]", file=sys.stderr)
             raise SystemExit(2)
-    if args.fail_on_regression and not args.baseline:
-        print("--fail-on-regression requires --baseline <path>", file=sys.stderr)
+    ergonomics_thresholds = {}
+    for flag, metric, val, upper in (
+        ("--max-calls-to-first-useful-increase", "calls_to_first_useful_answer",
+         args.max_calls_to_first_useful_increase, None),
+        ("--max-wrong-tool-rate-increase", "wrong_tool_rate",
+         args.max_wrong_tool_rate_increase, 1.0),
+        ("--max-grep-fallback-rate-increase", "grep_fallback_rate",
+         args.max_grep_fallback_rate_increase, 1.0),
+        ("--max-tool-output-tokens-increase", "tool_output_tokens",
+         args.max_tool_output_tokens_increase, None),
+    ):
+        if val is not None:
+            if not math.isfinite(val) or val < 0.0 or (upper is not None and val > upper):
+                bound = f"[0.0, {upper}]" if upper is not None else ">= 0.0"
+                print(f"{flag} must be a finite number {bound}", file=sys.stderr)
+                raise SystemExit(2)
+            ergonomics_thresholds[metric] = val
+    has_ergonomics_input = bool(
+        args.ergonomics_json
+        or args.ergonomics_cli
+        or args.ergonomics_dir
+        or args.ergonomics_baseline_dir
+        or args.ergonomics_candidate_dir
+    )
+    if args.fail_on_regression and not args.baseline and not has_ergonomics_input:
+        print("--fail-on-regression requires --baseline <path> or ergonomics input", file=sys.stderr)
+        raise SystemExit(2)
+    if args.fail_on_ergonomics_regression and not has_ergonomics_input:
+        print("--fail-on-ergonomics-regression requires ergonomics input", file=sys.stderr)
+        raise SystemExit(2)
+    if args.ergonomics_baseline and not args.baseline and not has_ergonomics_input:
+        print("--ergonomics-baseline requires --baseline <path> or ergonomics input", file=sys.stderr)
         raise SystemExit(2)
     baseline = None
     if args.baseline:
         try:
             baseline = load_baseline(args.baseline)
         except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            raise SystemExit(2)
+    ergonomics_baseline = None
+    if args.ergonomics_baseline:
+        try:
+            ergonomics_baseline = load_ergonomics_baseline(args.ergonomics_baseline)
+        except (ErgonomicsError, OSError, ValueError) as e:
             print(f"error: {e}", file=sys.stderr)
             raise SystemExit(2)
     tags = tuple(t.strip() for t in args.tag.split(",") if t.strip())
@@ -2290,7 +1999,7 @@ def main():
         _refuse(e)
     if not runs:
         print("no results yet")
-        if args.fail_on_regression:
+        if args.fail_on_regression or args.fail_on_ergonomics_regression:
             print("error: regression gate failed: no results found",
                   file=sys.stderr)
             raise SystemExit(1)
@@ -2320,7 +2029,12 @@ def main():
             line += f"{cell:<{w}}"
         print(line)
     print("-" * (24 + w * len(labels)))
-    run_tels = [aggregate_tool_call_telemetry(r.get("rows", [])) for r in runs]
+    run_tels = [
+        None if any("tool_call_telemetry" in row and row["tool_call_telemetry"] is None
+                    for row in r.get("rows", []))
+        else aggregate_tool_call_telemetry(r.get("rows", []))
+        for r in runs
+    ]
     for key, fmt in (("pass_rate", "{:.1f}%"), ("wall_s", "{:.0f}s"),
                      ("prompt_tokens", "{:,}"), ("output_tokens", "{:,}"),
                      ("tool_errors", "{:,}"),
@@ -2330,7 +2044,7 @@ def main():
         line = f"{key:<24}"
         for r, tel in zip(runs, run_tels):
             if key in ("malformed_calls", "fallback_parses", "arguments_repaired"):
-                v = tel.get(key, 0)
+                v = tel.get(key, 0) if isinstance(tel, dict) else None
             else:
                 v = r.get(key)
                 if key not in r and key in ("prompt_tokens", "tool_errors"):
@@ -2366,19 +2080,6 @@ def main():
             reference_config=ref_cfg)
     except CellMergeError as e:
         _refuse(e)
-    gate = None
-    if baseline is not None:
-        gate = evaluate_regression_gate(
-            report, baseline, max_drop=args.max_drop,
-            allow_drift=args.allow_drift,
-            metric_thresholds=metric_thresholds,
-            wall_s_abs_tolerance=args.max_wall_s_abs,
-            max_malformed_rate_increase=args.max_malformed_rate_increase,
-            max_fallback_rate_increase=args.max_fallback_rate_increase,
-            max_repair_rate_increase=args.max_repair_rate_increase,
-            max_starved_fraction=args.max_starved_fraction)
-        report["regression_gate"] = gate
-        _print_regression_gate(gate)
     try:
         ergonomics = load_ergonomics_report(
             ergonomics_cli=args.ergonomics_cli,
@@ -2389,12 +2090,43 @@ def main():
             ergonomics_candidate_dir=args.ergonomics_candidate_dir,
             ergonomics_baseline_arm=args.ergonomics_baseline_arm,
             ergonomics_candidate_arm=args.ergonomics_candidate_arm,
+            ergonomics_baseline_json=args.ergonomics_baseline_json,
         )
-    except ErgonomicsError as e:
+    except (ErgonomicsError, OSError, ValueError) as e:
         raise SystemExit(f"error: {e}")
     if ergonomics is not None:
         report["ergonomics"] = ergonomics
         _print_ergonomics_summary(ergonomics)
+    gate = None
+    if baseline is not None:
+        gate = evaluate_regression_gate(
+            report, baseline, max_drop=args.max_drop,
+            allow_drift=args.allow_drift,
+            allow_partial_cells=args.allow_partial_cells,
+            metric_thresholds=metric_thresholds,
+            wall_s_abs_tolerance=args.max_wall_s_abs,
+            max_malformed_rate_increase=args.max_malformed_rate_increase,
+            max_fallback_rate_increase=args.max_fallback_rate_increase,
+            max_repair_rate_increase=args.max_repair_rate_increase,
+            max_starved_fraction=args.max_starved_fraction,
+            allow_dropped_cells=args.allow_dropped_cells,
+            strict_degeneracy=args.strict_degeneracy,
+            gate_profile=args.gate_profile,
+            ergonomics=ergonomics,
+            ergonomics_baseline=ergonomics_baseline,
+            require_ergonomics=args.require_ergonomics,
+            ergonomics_thresholds=ergonomics_thresholds)
+        report["regression_gate"] = gate
+        _print_regression_gate(gate)
+    erg_gate = None
+    if ergonomics is not None:
+        erg_gate = evaluate_ergonomics_gate(
+            ergonomics,
+            baseline=ergonomics_baseline,
+            thresholds=ergonomics_thresholds or None,
+        )
+        report["ergonomics_gate"] = erg_gate
+        _print_ergonomics_gate(erg_gate)
     if args.json_out:
         write_report(report, args.json_out)
         print(f"\nwrote {args.json_out}")
@@ -2409,15 +2141,24 @@ def main():
             print(f"\n## rendering figures into {outdir}\n")
         from_report(report, outdir,
                     source=os.path.basename(args.json_out) or None)
-    if args.fail_on_regression and gate is not None and not gate["passed"]:
-        if gate["unserved_cells"]:
-            total = sum(gate["unserved_cells"].values())
-            print(f"error: infrastructure failure — {total} unserved episode(s) "
-                  f"were refused by the provider ({gate['unserved_cells']}); "
-                  f"re-run once serving recovers", file=sys.stderr)
-        else:
-            print("error: regression gate failed ("
-                  + ", ".join(gate["failure_reasons"]) + ")", file=sys.stderr)
+    if args.fail_on_regression:
+        if gate is not None and not gate["passed"]:
+            if gate["unserved_cells"]:
+                total = sum(gate["unserved_cells"].values())
+                print(f"error: infrastructure failure — {total} unserved episode(s) "
+                      f"were refused by the provider ({gate['unserved_cells']}); "
+                      f"re-run once serving recovers", file=sys.stderr)
+            else:
+                print("error: regression gate failed ("
+                      + ", ".join(gate["failure_reasons"]) + ")", file=sys.stderr)
+            raise SystemExit(1)
+        if erg_gate is not None and not erg_gate["passed"]:
+            print("error: ergonomics gate failed ("
+                  + ", ".join(erg_gate["failure_reasons"]) + ")", file=sys.stderr)
+            raise SystemExit(1)
+    if args.fail_on_ergonomics_regression and (erg_gate is None or not erg_gate["passed"]):
+        reasons = ", ".join(erg_gate["failure_reasons"]) if erg_gate else "no_ergonomics_report"
+        print(f"error: ergonomics gate failed ({reasons})", file=sys.stderr)
         raise SystemExit(1)
     if args.fail_on_noise_floor:
         lift = report.get("devmap_lift") or {}
@@ -2459,6 +2200,38 @@ def _print_ergonomics_summary(erg):
                   f"delta_median={d.get('median', 0.0):+.4f}  "
                   f"95% CI [{ci[0]:+.4f}, {ci[1]:+.4f}]  "
                   f"crosses_zero={crosses}  verdict={direction}")
+
+
+def _print_ergonomics_gate(erg_gate):
+    """Print human-readable ergonomics gate table and verdict."""
+    print(f"\n## Ergonomics gate  (mode={erg_gate.get('mode', '?')}, "
+          f"n_runs={erg_gate.get('n_runs', 0)})\n")
+    for metric, m in (erg_gate.get("metrics") or {}).items():
+        status = (m.get("status") or "?").upper()
+        if "baseline_mean" in m:
+            b_s = f"{m['baseline_mean']:.4f}" if m.get("baseline_mean") is not None else "n/a"
+            c_s = f"{m['current_mean']:.4f}" if m.get("current_mean") is not None else "n/a"
+            if m.get("current_lo") is not None and m.get("current_hi") is not None:
+                c_s += f" [{m['current_lo']:.4f}, {m['current_hi']:.4f}]"
+            print(f"  {metric:<30} base={b_s:<10} curr={c_s:<28} {status}")
+        elif "delta_mean" in m:
+            d_s = f"{m['delta_mean']:+.4f}" if m.get("delta_mean") is not None else "n/a"
+            if m.get("delta_ci_lo") is not None and m.get("delta_ci_hi") is not None:
+                d_s += f" [{m['delta_ci_lo']:+.4f}, {m['delta_ci_hi']:+.4f}]"
+            print(f"  {metric:<30} delta={d_s:<30} {status}")
+        else:
+            c_s = f"{m['current_mean']:.4f}" if m.get("current_mean") is not None else "n/a"
+            print(f"  {metric:<30} curr={c_s:<30} {status}")
+    if erg_gate.get("task_mismatch"):
+        tm = erg_gate["task_mismatch"]
+        print(f"\n  ERGONOMICS TASK MISMATCH: missing={tm['missing_tasks']}, extra={tm['extra_tasks']}")
+    if erg_gate.get("regressed_metrics"):
+        print("\n  REGRESSED ERGONOMICS METRICS: " + ", ".join(erg_gate["regressed_metrics"]))
+    verdict = (
+        "PASS" if erg_gate["passed"]
+        else f"FAIL ({', '.join(erg_gate['failure_reasons'])})"
+    )
+    print(f"\n  verdict: {verdict}")
 
 
 if __name__ == "__main__":
