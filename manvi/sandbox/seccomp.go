@@ -109,6 +109,64 @@ func BuildDenyUnixSocketBPF(goarch string) ([]byte, error) {
 	return buf, nil
 }
 
+// BuildDenyAllSocketsBPF builds a minimal classic BPF seccomp filter for Linux
+// that denies ALL socket(2) calls (AF_UNIX, AF_INET, AF_INET6, AF_NETLINK,
+// AF_PACKET, AF_VSOCK, etc.) as well as io_uring_setup, io_uring_enter, and
+// io_uring_register with EACCES, and allows all other syscalls on the native
+// architecture. Used by the native Landlock + seccomp-bpf backend under
+// EgressDenyAll where network namespaces (--unshare-net) are unavailable.
+func BuildDenyAllSocketsBPF(goarch string) ([]byte, error) {
+	var auditArch, sysSocket uint32
+	switch goarch {
+	case "amd64":
+		auditArch = linuxAuditArchX86_64
+		sysSocket = linuxSysSocketX86_64
+	case "arm64":
+		auditArch = linuxAuditArchAArch64
+		sysSocket = linuxSysSocketAArch64
+	default:
+		return nil, fmt.Errorf("sandbox: seccomp socket filter unsupported on architecture %q", goarch)
+	}
+
+	const (
+		ldW    = bpfLD | bpfW | bpfABS
+		jeqK   = bpfJMP | bpfJEQ | bpfK
+		retK   = bpfRET | bpfK
+		denyOp = seccompRetErrno | linuxEACCES
+	)
+
+	prog := []sockFilter{
+		// [0] A = seccomp_data.arch
+		{code: ldW, k: seccompDataOffsetArch},
+		// [1] if A == auditArch -> [2], else -> [8] (deny)
+		{code: jeqK, jt: 0, jf: 6, k: auditArch},
+		// [2] A = seccomp_data.nr
+		{code: ldW, k: seccompDataOffsetNR},
+		// [3] if A == SYS_IO_URING_SETUP -> [8] (deny), else -> [4]
+		{code: jeqK, jt: 4, jf: 0, k: linuxSysIOUringSetup},
+		// [4] if A == SYS_IO_URING_ENTER -> [8] (deny), else -> [5]
+		{code: jeqK, jt: 3, jf: 0, k: linuxSysIOUringEnter},
+		// [5] if A == SYS_IO_URING_REGISTER -> [8] (deny), else -> [6]
+		{code: jeqK, jt: 2, jf: 0, k: linuxSysIOUringRegister},
+		// [6] if A == SYS_SOCKET -> [8] (deny), else -> [7] (allow)
+		{code: jeqK, jt: 1, jf: 0, k: sysSocket},
+		// [7] ALLOW
+		{code: retK, k: seccompRetAllow},
+		// [8] ERRNO(EACCES)
+		{code: retK, k: denyOp},
+	}
+
+	buf := make([]byte, len(prog)*sockFilterInstructionLen)
+	for i, ins := range prog {
+		off := i * sockFilterInstructionLen
+		binary.LittleEndian.PutUint16(buf[off:off+2], ins.code)
+		buf[off+2] = ins.jt
+		buf[off+3] = ins.jf
+		binary.LittleEndian.PutUint32(buf[off+4:off+8], ins.k)
+	}
+	return buf, nil
+}
+
 // newDenyUnixSocketSeccompPipe writes the AF_UNIX-denying BPF program into an
 // anonymous pipe, closes the write end, and returns the read end for passing to
 // bwrap via --seccomp 3 (exec.Cmd.ExtraFiles[0]).
