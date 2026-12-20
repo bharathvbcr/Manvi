@@ -94,9 +94,9 @@ type Deps struct {
 	LeaseBrokerSock string
 	// PressureSnapshot supplies the current host pressure snapshot derived from
 	// Manvi's HostResourceSteward and MemguardClient. When non-nil,
-	// tryForgeOffload serializes it into FORGE_ROUTE_PRESSURE_STATE for
-	// forge-route, and local execution in exec_tools.go clamps build parallelism
-	// during elevated or severe pressure.
+	// tryForgeOffload publishes it as a versioned hosttelemetry.HostSnapshot
+	// via FORGE_ROUTE_STATE_FILE for forge-route, and local execution in
+	// exec_tools.go clamps build parallelism during elevated or severe pressure.
 	PressureSnapshot func() (PressureSnapshot, bool)
 	Store            *store.Client
 	Gate             *gate.Gate

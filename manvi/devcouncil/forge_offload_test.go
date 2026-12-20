@@ -719,3 +719,91 @@ func TestOwnedByCurrentUser(t *testing.T) {
 		t.Fatal("/ is reported as owned by a non-root current user")
 	}
 }
+
+func TestForgeRouteEnvAllowlistForwardsCanonicalThresholdsAndDropsObsolete(t *testing.T) {
+	t.Setenv("FORGE_ROUTE_LOAD1_THRESHOLD", "9.9")
+	t.Setenv("FORGE_ROUTE_SWAP_THRESHOLD", "0.9")
+	t.Setenv("FORGE_ROUTE_LOAD1_PER_CPU_THRESHOLD", "2.5")
+	t.Setenv("FORGE_ROUTE_SWAP_MIB_THRESHOLD", "1536")
+	t.Setenv("FORGE_ROUTE_MEM_AVAIL_MIB_THRESHOLD", "3072")
+	t.Setenv("FORGE_ROUTE_DISK_FREE_GIB_THRESHOLD", "15")
+
+	env := forgeRouteEnv(t.TempDir())
+	joined := "\n" + strings.Join(env, "\n") + "\n"
+	for _, obsolete := range []string{"FORGE_ROUTE_LOAD1_THRESHOLD=", "FORGE_ROUTE_SWAP_THRESHOLD="} {
+		if strings.Contains(joined, "\n"+obsolete) {
+			t.Errorf("forgeRouteEnv forwarded obsolete threshold var %s", obsolete)
+		}
+	}
+	for _, want := range []string{
+		"FORGE_ROUTE_LOAD1_PER_CPU_THRESHOLD=2.5",
+		"FORGE_ROUTE_SWAP_MIB_THRESHOLD=1536",
+		"FORGE_ROUTE_MEM_AVAIL_MIB_THRESHOLD=3072",
+		"FORGE_ROUTE_DISK_FREE_GIB_THRESHOLD=15",
+	} {
+		if !strings.Contains(joined, "\n"+want+"\n") {
+			t.Errorf("forgeRouteEnv missing canonical threshold var %s", want)
+		}
+	}
+}
+
+func TestResolveForgeRouteStateFilePublishesSchemaVersionAndRejectsInvalid(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix file permissions required")
+	}
+	now := time.Now().UTC()
+	dir := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("FORGE_ROUTE_STATE_FILE", "")
+
+	snap := PressureSnapshot{
+		Tier:          "elevated",
+		PressureLevel: 2,
+		Load1:         16.0,
+		SwapHot:       true,
+		SampledAt:     now,
+	}
+	statePath := resolveForgeRouteStateFile(dir, &snap, now)
+	if statePath == "" {
+		t.Fatal("resolveForgeRouteStateFile returned empty path")
+	}
+	raw, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatalf("read published state file: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal published state file: %v", err)
+	}
+	if ver, ok := doc["schema_version"].(float64); !ok || int(ver) != hostSnapshotSchemaVersion {
+		t.Fatalf("published state file schema_version = %v, want %d (raw=%s)", doc["schema_version"], hostSnapshotSchemaVersion, raw)
+	}
+
+	// trustedFreshStateFile rejects unknown schema_version and future timestamps.
+	badSchema := filepath.Join(t.TempDir(), "bad-schema.json")
+	if err := os.WriteFile(badSchema, []byte(`{"schema_version":99,"sampled_at_unix_ms":`+
+		strings.TrimSpace(string(mustJSON(t, now.UnixMilli())))+`}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if trustedFreshStateFile(badSchema, dir, now) {
+		t.Fatal("trustedFreshStateFile accepted unknown schema_version=99")
+	}
+
+	futureState := filepath.Join(t.TempDir(), "future.json")
+	if err := os.WriteFile(futureState, []byte(`{"schema_version":1,"sampled_at_unix_ms":`+
+		strings.TrimSpace(string(mustJSON(t, now.Add(time.Minute).UnixMilli())))+`}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if trustedFreshStateFile(futureState, dir, now) {
+		t.Fatal("trustedFreshStateFile accepted future sampled_at_unix_ms")
+	}
+}
+
+func mustJSON(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}

@@ -2,7 +2,10 @@ package devcouncil
 
 import (
 	"context"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -42,9 +45,11 @@ var forgeRouteEnvAllowlist = []string{
 	"FORGE_SCHED_REMOTE_BASE",
 	"FORGE_SCHED_REPO_CONFIG",
 	"FORGE_ROUTE_FORCE",
-	"FORGE_ROUTE_LOAD1_THRESHOLD",
 	"FORGE_ROUTE_PRESSURE_THRESHOLD",
-	"FORGE_ROUTE_SWAP_THRESHOLD",
+	"FORGE_ROUTE_LOAD1_PER_CPU_THRESHOLD",
+	"FORGE_ROUTE_SWAP_MIB_THRESHOLD",
+	"FORGE_ROUTE_MEM_AVAIL_MIB_THRESHOLD",
+	"FORGE_ROUTE_DISK_FREE_GIB_THRESHOLD",
 	"FORGE_ROUTE_PROBE_TIMEOUT",
 	"FORGE_ROUTE_CACHE_FILE",
 	"FORGE_ROUTE_CACHE_TTL",
@@ -192,9 +197,20 @@ func defaultManviHostStatePath() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("manvi-host-state-%d.json", os.Getuid()))
 }
 
+const (
+	hostSnapshotSchemaVersion = 1
+	maxHostStateFileBytes     = 64 << 10
+)
+
+type versionedHostSnapshot struct {
+	SchemaVersion int `json:"schema_version"`
+	hosttelemetry.HostSnapshot
+}
+
 // trustedFreshStateFile reports whether path is an absolute, user-owned,
 // non-symlink regular file (not group/world writable and outside repoRoot)
-// containing a fresh hosttelemetry.HostSnapshot.
+// containing a fresh, non-future hosttelemetry.HostSnapshot with a supported
+// schema_version.
 func trustedFreshStateFile(path, repoRoot string, now time.Time) bool {
 	path = strings.TrimSpace(path)
 	if path == "" || !filepath.IsAbs(path) {
@@ -210,16 +226,115 @@ func trustedFreshStateFile(path, repoRoot string, now time.Time) bool {
 	if !ownedByCurrentUser(fi) || fi.Mode().Perm()&0o022 != 0 {
 		return false
 	}
-	_, fresh, err := hosttelemetry.ReadSnapshotFresh(path, now, hosttelemetry.DefaultMaxAge)
-	return err == nil && fresh
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	data, rerr := io.ReadAll(io.LimitReader(f, maxHostStateFileBytes+1))
+	_ = f.Close()
+	if rerr != nil || len(data) > maxHostStateFileBytes {
+		return false
+	}
+	var envelope map[string]any
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return false
+	}
+	if rawVer, hasSchema := envelope["schema_version"]; hasSchema {
+		verFloat, ok := rawVer.(float64)
+		if !ok || verFloat != float64(int(verFloat)) || int(verFloat) != hostSnapshotSchemaVersion {
+			return false
+		}
+	} else if _, hasLegacyVer := envelope["version"]; hasLegacyVer {
+		return false
+	}
+	snap, fresh, err := hosttelemetry.ReadSnapshotFresh(path, now, hosttelemetry.DefaultMaxAge)
+	if err != nil || !fresh {
+		return false
+	}
+	if snap.SampledAtUnixMS > now.UnixMilli() {
+		return false
+	}
+	return true
+}
+
+// writeVersionedHostSnapshotAtomic atomically publishes snap with
+// schema_version=1 to path (0600 regular file, symlink-safe parent and target).
+func writeVersionedHostSnapshotAtomic(path string, snap hosttelemetry.HostSnapshot) error {
+	path = strings.TrimSpace(path)
+	if path == "" || strings.ContainsRune(path, '\x00') {
+		return errors.New("invalid host state file path")
+	}
+	path = filepath.Clean(path)
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(dir); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || !ownedByCurrentUser(fi) {
+		return errors.New("untrusted host state directory")
+	}
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return errors.New("refusing non-regular or symlink host state file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	payload, err := json.Marshal(versionedHostSnapshot{
+		SchemaVersion: hostSnapshotSchemaVersion,
+		HostSnapshot:  snap,
+	})
+	if err != nil {
+		return err
+	}
+	payload = append(payload, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".state-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			return errors.New("refusing non-regular or symlink host state file")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 // resolveForgeRouteStateFile returns the FORGE_ROUTE_STATE_FILE path to pass
 // to forge-route:
 //  1. An operator-configured FORGE_ROUTE_STATE_FILE if it is trusted and fresh.
 //  2. memguard's canonical hosttelemetry.DefaultStatePath() if trusted and fresh.
-//  3. Manvi's own atomically published hosttelemetry.HostSnapshot file when snap
-//     is non-nil and no trusted memguard state.json is present.
+//  3. Manvi's own atomically published versioned hosttelemetry.HostSnapshot
+//     file when snap is non-nil and no trusted memguard state.json is present.
 func resolveForgeRouteStateFile(dir string, snap *PressureSnapshot, now time.Time) string {
 	if envPath := strings.TrimSpace(os.Getenv(forgeRouteStateFileEnv)); trustedFreshStateFile(envPath, dir, now) {
 		return envPath
@@ -234,7 +349,7 @@ func resolveForgeRouteStateFile(dir string, snap *PressureSnapshot, now time.Tim
 	if dst == "" || (dir != "" && pathWithin(dir, dst)) {
 		return ""
 	}
-	if err := hosttelemetry.WriteSnapshotAtomic(dst, snap.ToHostSnapshot(now)); err != nil {
+	if err := writeVersionedHostSnapshotAtomic(dst, snap.ToHostSnapshot(now)); err != nil {
 		return ""
 	}
 	return dst
