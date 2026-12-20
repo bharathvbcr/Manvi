@@ -24,10 +24,12 @@ func parseStrictArgs(cmd string, args []string, boolFlags []string, valueFlags [
 		bools:  make(map[string]bool, len(boolFlags)),
 		values: make(map[string]string, len(valueFlags)),
 	}
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
+	rest := args
+	for len(rest) > 0 {
+		arg := rest[0]
+		rest = rest[1:]
 		if arg == "--" {
-			res.positional = append(res.positional, args[i+1:]...)
+			res.positional = append(res.positional, rest...)
 			break
 		}
 		if slices.Contains(boolFlags, arg) {
@@ -35,11 +37,11 @@ func parseStrictArgs(cmd string, args []string, boolFlags []string, valueFlags [
 			continue
 		}
 		if slices.Contains(valueFlags, arg) {
-			if i+1 >= len(args) || args[i+1] == "" || args[i+1] == "--" {
+			if len(rest) == 0 || rest[0] == "" || rest[0] == "--" {
 				return parsedArgs{}, fmt.Errorf("option %q requires a value (see: manvi %s --help)", arg, cmd)
 			}
-			res.values[arg] = args[i+1]
-			i++
+			res.values[arg] = rest[0]
+			rest = rest[1:]
 			continue
 		}
 		if name, val, hasEq := strings.Cut(arg, "="); hasEq && slices.Contains(valueFlags, name) {
