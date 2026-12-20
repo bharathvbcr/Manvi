@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
@@ -15,6 +14,17 @@ import (
 
 // --- watch ---
 
+func parseWatchArgs(args []string) (bool, error) {
+	parsed, err := parseStrictArgs("watch", args, []string{"--json"}, nil)
+	if err != nil {
+		return false, err
+	}
+	if len(parsed.positional) > 0 {
+		return false, unexpectedArgError("watch", parsed.positional[0])
+	}
+	return parsed.bools["--json"], nil
+}
+
 // watch renders the harness event stream.
 //
 // It is here to make the structural point executable rather than only
@@ -22,7 +32,10 @@ import (
 // the JSON face, so anything visible here is visible to a CI job or an editor
 // without a second code path to keep in step.
 func watch(out io.Writer, reg *flags.Registry, args []string) (err error) {
-	asJSON := slices.Contains(args, "--json")
+	asJSON, err := parseWatchArgs(args)
+	if err != nil {
+		return err
+	}
 
 	scrubber := newArmedScrubber(nil)
 

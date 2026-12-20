@@ -509,18 +509,6 @@ func env(key, fallback string) string {
 
 // --- arg helpers ---
 
-func flagValue(args []string, name string) string {
-	for i, a := range args {
-		if a == name && i+1 < len(args) {
-			return args[i+1]
-		}
-		if v, ok := strings.CutPrefix(a, name+"="); ok {
-			return v
-		}
-	}
-	return ""
-}
-
 // parseInterleavedFlags parses CLI flags declared in specs from args in a
 // single pass, supporting both "--flag value" and "--flag=value" before or
 // after positional arguments. Flag scanning stops at the first "--" terminator,
