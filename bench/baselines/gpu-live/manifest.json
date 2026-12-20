@@ -9,9 +9,16 @@
   ],
   "schedule": "rotate",
   "share_gpu": false,
-  "excluded_harnesses": [
-    "opencode"
+  "selectable_local_harnesses": [
+    "manvi",
+    "manvi-cli",
+    "aider",
+    "pi",
+    "opencode",
+    "openhands",
+    "swe-agent"
   ],
+  "excluded_harnesses": [],
   "gate_thresholds": {
     "max_drop": 0.05,
     "max_prompt_tokens_increase": 0.15,

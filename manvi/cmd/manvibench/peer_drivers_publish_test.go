@@ -14,12 +14,14 @@ import (
 )
 
 func TestPeerDriversRegisteredWithEnvOverridesAndUncontainedPolicy(t *testing.T) {
-	for _, name := range []string{"opencode", "openhands", "swe-agent"} {
+	for _, name := range []string{"aider", "pi", "opencode", "openhands", "swe-agent"} {
 		if !slices.Contains(KnownHarnesses, name) {
 			t.Fatalf("KnownHarnesses missing %q: %v", name, KnownHarnesses)
 		}
 	}
 
+	t.Setenv("MANVIBENCH_AIDER_BIN", "/custom/aider")
+	t.Setenv("MANVIBENCH_PI_BIN", "/custom/pi")
 	t.Setenv("MANVIBENCH_OPENCODE_BIN", "/custom/opencode")
 	t.Setenv("MANVIBENCH_OPENHANDS_BIN", "/custom/openhands")
 	t.Setenv("MANVIBENCH_SWE_AGENT_BIN", "/custom/sweagent")
@@ -28,6 +30,8 @@ func TestPeerDriversRegisteredWithEnvOverridesAndUncontainedPolicy(t *testing.T)
 		name    string
 		wantBin string
 	}{
+		{name: "aider", wantBin: "/custom/aider"},
+		{name: "pi", wantBin: "/custom/pi"},
 		{name: "opencode", wantBin: "/custom/opencode"},
 		{name: "openhands", wantBin: "/custom/openhands"},
 		{name: "swe-agent", wantBin: "/custom/sweagent"},
@@ -56,6 +60,9 @@ func TestPeerDriversRegisteredWithEnvOverridesAndUncontainedPolicy(t *testing.T)
 		if g.Capability == nil {
 			t.Fatalf("%s CapabilitySpec is nil; must probe CLI capabilities dynamically", tc.name)
 		}
+		if g.BuildEnv == nil {
+			t.Fatalf("%s BuildEnv is nil; must wire non-credential local endpoint env vars", tc.name)
+		}
 	}
 }
 
@@ -72,6 +79,22 @@ func TestPeerDriverCapabilityProbePassAndFailClosed(t *testing.T) {
 		badHelp      string
 		missingToken string
 	}{
+		{
+			name:         "aider",
+			versionOut:   "aider 0.86.1",
+			helpMatch:    `[ "$1" = "--help" ]`,
+			goodHelp:     "usage: aider [--yes-always] [--no-auto-commits] [--model MODEL] [--openai-api-base URL] [--message MSG]\n",
+			badHelp:      "usage: aider [--yes-always] [--no-auto-commits] [--model MODEL] [--message MSG]\n",
+			missingToken: "--openai-api-base",
+		},
+		{
+			name:         "pi",
+			versionOut:   "0.73.1",
+			helpMatch:    `[ "$1" = "--help" ]`,
+			goodHelp:     "Usage: pi [options] [messages...]\n  --print, -p\n  --provider <name>\n  --model <pattern>\n",
+			badHelp:      "Usage: pi [options] [messages...]\n  --print, -p\n  --model <pattern>\n",
+			missingToken: "--provider",
+		},
 		{
 			name:         "opencode",
 			versionOut:   "opencode 0.9.1",
@@ -159,6 +182,20 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 		wantEnv   []string
 	}{
 		{
+			name:      "aider",
+			helpMatch: `[ "$1" = "--help" ]`,
+			goodHelp:  "usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG\n",
+			wantArgs:  []string{"--yes-always", "--no-auto-commits", "--openai-api-base", "http://127.0.0.1:8080/v1", "--model", "openai/qwen2.5-0.5b-instruct"},
+			wantEnv:   []string{"OPENAI_API_BASE=http://127.0.0.1:8080/v1", "OPENAI_BASE_URL=http://127.0.0.1:8080/v1"},
+		},
+		{
+			name:      "pi",
+			helpMatch: `[ "$1" = "--help" ]`,
+			goodHelp:  "Usage: pi --print --provider <name> --model <id>\n",
+			wantArgs:  []string{"--print", "--provider", "local", "--model", "qwen2.5-0.5b-instruct"},
+			wantEnv:   []string{"OPENAI_API_BASE=http://127.0.0.1:8080/v1", "OPENAI_BASE_URL=http://127.0.0.1:8080/v1", "PI_OFFLINE=1"},
+		},
+		{
 			name:      "opencode",
 			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
 			goodHelp:  "Usage: opencode run --model <id> --base-url <url> -- <prompt>\n",
@@ -188,8 +225,11 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 					"if "+tc.helpMatch+"; then printf '%s' '"+tc.goodHelp+"'; exit 0; fi\n"+
 					"printf 'ARGS:'\n"+
 					"for a in \"$@\"; do printf ' [%s]' \"$a\"; done\n"+
-					"printf '\\nENV_OPENAI_BASE_URL=%s\\n' \"$OPENAI_BASE_URL\"\n"+
+					"printf '\\nENV_OPENAI_API_BASE=%s\\n' \"$OPENAI_API_BASE\"\n"+
+					"printf 'ENV_OPENAI_BASE_URL=%s\\n' \"$OPENAI_BASE_URL\"\n"+
 					"printf 'ENV_LLM_BASE_URL=%s\\n' \"$LLM_BASE_URL\"\n"+
+					"printf 'ENV_PI_OFFLINE=%s\\n' \"$PI_OFFLINE\"\n"+
+					"printf 'ENV_PI_CODING_AGENT_DIR=%s\\n' \"$PI_CODING_AGENT_DIR\"\n"+
 					"printf 'ENV_ANTHROPIC_API_KEY=%s\\n' \"$ANTHROPIC_API_KEY\"\n"+
 					"printf 'ENV_OPENAI_API_KEY=%s\\n' \"$OPENAI_API_KEY\"\n"+
 					"printf 'ENV_GEMINI_API_KEY=%s\\n' \"$GEMINI_API_KEY\"\n"+
@@ -200,13 +240,15 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			privTmp := t.TempDir()
 			out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
-				Task:       Task{Instruction: "Fix the bug in app.py"},
-				SandboxDir: t.TempDir(),
-				Provider:   "local",
-				Model:      "qwen2.5-0.5b-instruct",
-				BaseURL:    "http://127.0.0.1:8080/v1",
-				Timeout:    5 * time.Second,
+				Task:          Task{Instruction: "Fix the bug in app.py"},
+				SandboxDir:    t.TempDir(),
+				PrivateTmpDir: privTmp,
+				Provider:      "local",
+				Model:         "qwen2.5-0.5b-instruct",
+				BaseURL:       "http://127.0.0.1:8080/v1",
+				Timeout:       5 * time.Second,
 			})
 			if err != nil {
 				t.Fatalf("RunEpisode(%s): %v", tc.name, err)
@@ -222,6 +264,19 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 			for _, wantKV := range tc.wantEnv {
 				if !strings.Contains(out.RawOutput, "ENV_"+wantKV) {
 					t.Errorf("%s env output missing %q:\n%s", tc.name, wantKV, out.RawOutput)
+				}
+			}
+			if tc.name == "pi" {
+				cfgPath := filepath.Join(privTmp, "pi-agent", "models.json")
+				rawCfg, err := os.ReadFile(cfgPath)
+				if err != nil {
+					t.Fatalf("pi did not write local models.json at %s: %v", cfgPath, err)
+				}
+				if !strings.Contains(string(rawCfg), "http://127.0.0.1:8080/v1") || !strings.Contains(string(rawCfg), "qwen2.5-0.5b-instruct") {
+					t.Errorf("pi models.json missing endpoint/model: %s", string(rawCfg))
+				}
+				if !strings.Contains(out.RawOutput, "ENV_PI_CODING_AGENT_DIR="+filepath.Join(privTmp, "pi-agent")) {
+					t.Errorf("pi env output missing PI_CODING_AGENT_DIR:\n%s", out.RawOutput)
 				}
 			}
 			for _, secret := range []string{

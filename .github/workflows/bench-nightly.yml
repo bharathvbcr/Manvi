@@ -12,8 +12,7 @@
 #    only on `workflow_dispatch` when the maintainer explicitly sets
 #    `approve_paid_spend: true`, selects a hosted provider (`gemini`,
 #    `anthropic`, `xai`) or paid competitor (`claude`, `codex`), and the
-#    required repository secret is present. `opencode` is intentionally omitted
-#    until its CLI flags are verified.
+#    required repository secret is present.
 name: bench-nightly
 
 on:
@@ -142,19 +141,6 @@ jobs:
         id: bench-live
         run: |
           set -euo pipefail
-          cat > "$HOME/.aider.conf.yml" <<'EOF'
-          openai-api-base: http://127.0.0.1:8080/v1
-          openai-api-key: local
-          no-git: true
-          no-gitignore: true
-          no-auto-commits: true
-          no-check-update: true
-          no-show-model-warnings: true
-          no-detect-urls: true
-          analytics-disable: true
-          no-pretty: true
-          map-tokens: 0
-          EOF
           out_root="$RUNNER_TEMP/bench-nightly"
           mkdir -p "$out_root/results" "$out_root/work" "$out_root/artifacts"
           tasks_arg="${{ inputs.tasks }}"

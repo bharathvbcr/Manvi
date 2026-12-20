@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/hosttelemetry"
 )
 
 const (
@@ -42,20 +44,21 @@ type MemguardPreTerminate struct {
 }
 
 type memguardEvent struct {
-	Type           string  `json:"type"`
-	Level          int     `json:"level"`
-	Pressure       int     `json:"pressure"`
-	PressureOK     *bool   `json:"pressure_ok"`
-	SwapFrac       float64 `json:"swap_frac"`
-	SwapFracLimit  float64 `json:"swap_frac_limit"`
-	SwapHot        bool    `json:"swap_hot"`
-	JobID          string  `json:"job_id"`
-	PGID           int     `json:"pgid"`
-	PID            int     `json:"pid"`
-	Name           string  `json:"name"`
-	FootprintBytes uint64  `json:"footprint_bytes"`
-	Reason         string  `json:"reason"`
-	DrainMS        int64   `json:"drain_ms"`
+	Type           string                      `json:"type"`
+	Level          int                         `json:"level"`
+	Pressure       int                         `json:"pressure"`
+	PressureOK     *bool                       `json:"pressure_ok"`
+	SwapFrac       float64                     `json:"swap_frac"`
+	SwapFracLimit  float64                     `json:"swap_frac_limit"`
+	SwapHot        bool                        `json:"swap_hot"`
+	JobID          string                      `json:"job_id"`
+	PGID           int                         `json:"pgid"`
+	PID            int                         `json:"pid"`
+	Name           string                      `json:"name"`
+	FootprintBytes uint64                      `json:"footprint_bytes"`
+	Reason         string                      `json:"reason"`
+	DrainMS        int64                       `json:"drain_ms"`
+	Snapshot       *hosttelemetry.HostSnapshot `json:"snapshot,omitempty"`
 }
 
 type memguardMsg struct {
@@ -121,6 +124,7 @@ type MemguardClient struct {
 	swapHot       bool
 	swapFrac      float64
 	swapFracLimit float64
+	lastSnapshot  *hosttelemetry.HostSnapshot
 	onPreTerm     func(MemguardPreTerminate)
 	regs          map[memguardRegKey]memguardReg // (jobID, pgid) -> reg
 	// send is the current connection's outbound queue. It is never closed:
@@ -201,6 +205,20 @@ func (c *MemguardClient) PressureState() (level int, swapHot bool, connected boo
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.pressureLevel, c.swapHot, c.connected
+}
+
+// LatestSnapshot returns the most recent HostSnapshot received over the
+// peer-verified memguard Unix socket while connected.
+func (c *MemguardClient) LatestSnapshot() (hosttelemetry.HostSnapshot, bool) {
+	if c == nil {
+		return hosttelemetry.HostSnapshot{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.connected || c.lastSnapshot == nil {
+		return hosttelemetry.HostSnapshot{}, false
+	}
+	return c.lastSnapshot.Clone(), true
 }
 
 // AdmissionOperation identifies which serve operation is being gated by
@@ -562,6 +580,7 @@ func (c *MemguardClient) serveConn(conn net.Conn) {
 	c.connected = false
 	c.pressureLevel = memguardPressureNormal
 	c.swapHot = false
+	c.lastSnapshot = nil
 	c.conn = nil
 	c.send = nil
 	c.mu.Unlock()
@@ -573,6 +592,13 @@ func (c *MemguardClient) serveConn(conn net.Conn) {
 
 func (c *MemguardClient) handleEvent(ev memguardEvent) {
 	switch ev.Type {
+	case "snapshot":
+		if ev.Snapshot != nil {
+			cp := ev.Snapshot.Clone()
+			c.mu.Lock()
+			c.lastSnapshot = &cp
+			c.mu.Unlock()
+		}
 	case "pressure":
 		c.mu.Lock()
 		if ev.Level > 0 {
