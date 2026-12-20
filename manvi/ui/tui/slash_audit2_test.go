@@ -28,7 +28,7 @@ func TestSlashEnterOnABareSlashRunsNothing(t *testing.T) {
 // it was refused as though nothing had been chosen.
 func TestSlashDropdownClickOnTheAlreadyHighlightedRowAcceptsIt(t *testing.T) {
 	a := newSlashApp()
-	typeText(a, "/use") // matched by summary only: pull is row 0
+	typeText(a, "/ls") // matched by subsequence only: leases is row 0
 	drawAt(a, 100, 30)
 	o := a.overlay
 	if o == nil || o.Kind != OverlayComplete || o.Sel() != 0 {
@@ -61,11 +61,11 @@ func TestInspectorStepsLeaveOutOperatorCommands(t *testing.T) {
 	}
 }
 
-// Moving the caret inside "/use" rebuilt the dropdown, and the row the
-// operator had moved to was forgotten: Down, Left, Enter said "no command".
+// Moving the caret inside "/pu" rebuilt the dropdown, and the row the
+// operator had moved to was forgotten: Down, Left, Enter refused it.
 func TestSlashChoiceSurvivesACaretMove(t *testing.T) {
 	a := newSlashApp()
-	typeText(a, "/use")
+	typeText(a, "/pu")
 	key(a, "down")
 	key(a, "left")
 	key(a, "right")

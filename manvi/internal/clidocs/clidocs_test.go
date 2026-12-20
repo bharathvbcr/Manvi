@@ -225,3 +225,30 @@ func TestFormatCommandUsageSupportsPrimaryNamesAndAliases(t *testing.T) {
 		t.Errorf("FormatCommandUsage(unknown-command) = %q, want empty", got)
 	}
 }
+
+func TestFormatCommandArgs(t *testing.T) {
+	cases := []struct {
+		name string
+		want string
+	}{
+		{"doctor", ""},
+		{"flags", "[--all] | set KEY VALUE"},
+		{"budget", "[reconcile]"},
+		{"local", "[--resolve] [--timeout DURATION]"},
+		{"use", "[cloud|local|bedrock] [--model ID] [--base-url URL] [--region REGION] [--json]"},
+		{"global", "[cloud|local|bedrock] [--model ID] [--base-url URL] [--region REGION] [--json]"},
+		{"check", "(PATH | --cmd COMMAND) [--task ID]"},
+		{"allow", "(PATH | --cmd COMMAND) --reason TEXT [--task ID]"},
+		{"tools", "[--json]"},
+		{"tool", "NAME [--json ARGS]"},
+		{"probe", "PROVIDER [--model NAME] [--effort LEVEL]"},
+		{"reflect", "--session ID [--library NAME] [--timeout DURATION]"},
+		{"logo", "[--svg]"},
+		{"unknown-command", ""},
+	}
+	for _, tc := range cases {
+		if got := FormatCommandArgs(tc.name); got != tc.want {
+			t.Errorf("FormatCommandArgs(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

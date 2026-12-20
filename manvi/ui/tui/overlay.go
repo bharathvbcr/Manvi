@@ -192,6 +192,7 @@ func (o *Overlay) refilter() {
 	// "/lease" from selecting "leases". Inline slash completion matches command
 	// names only so an unknown command like "/use" never hijacks to "/pull" via
 	// a substring in its description.
+	nameOnly := o.Kind == OverlayComplete && o.Trigger.Kind == '/'
 	var exact, prefix, sub []Item
 	for _, it := range o.items {
 		if it.Header {
@@ -210,8 +211,8 @@ func (o *Overlay) refilter() {
 			prefix = append(prefix, it)
 		case subsequence(label, q):
 			sub = append(sub, it)
-		case strings.Contains(strings.ToLower(it.Detail), q) ||
-			strings.Contains(strings.ToLower(it.Note), q):
+		case !nameOnly && (strings.Contains(strings.ToLower(it.Detail), q) ||
+			strings.Contains(strings.ToLower(it.Note), q)):
 			sub = append(sub, it)
 		}
 	}

@@ -43,18 +43,45 @@ func commandName(t *testing.T, effects []Effect) string {
 	return cmd.Name
 }
 
-// A query that only matches a summary must not run the first row.
+// A query that only matches by subsequence (not name prefix) must not run the first row.
 func TestSlashEnterDoesNotRunACommandItsNameDoesNotStartWith(t *testing.T) {
 	a := newSlashApp()
-	typeText(a, "/use")
+	typeText(a, "/ls")
 	if a.overlay == nil || a.overlay.Kind != OverlayComplete {
-		t.Fatal("expected the dropdown to be open with the summary matches")
+		t.Fatal("expected the dropdown to be open with the subsequence matches")
 	}
 	if effects := key(a, "enter"); len(effects) != 0 {
-		t.Fatalf("/use + Enter ran %#v", effects)
+		t.Fatalf("/ls + Enter ran %#v", effects)
 	}
 	if a.overlay != nil {
 		t.Fatal("the dropdown stayed open")
+	}
+	if notice, _ := a.Notice(); !strings.Contains(notice, "no command /ls") {
+		t.Fatalf("notice = %q, want the no-command notice", notice)
+	}
+}
+
+// Inline slash completion matches command names only, so an unknown command
+// whose text appears inside another command's summary must neither open a
+// description-matched dropdown nor let Tab rewrite the prompt.
+func TestSlashTabDoesNotRewriteUnknownCommandViaDescription(t *testing.T) {
+	a := newSlashApp()
+	typeText(a, "/use")
+	if a.overlay != nil {
+		t.Fatalf("expected no description-matched dropdown for /use, got %+v", a.overlay.filtered)
+	}
+	if effects := key(a, "tab"); len(effects) != 0 {
+		t.Fatalf("Tab ran %#v", effects)
+	}
+	if got := mustCurrent(a).Prompt.Value(); got != "/use" {
+		t.Fatalf("prompt = %q, want /use unchanged after Tab", got)
+	}
+
+	// Pressing Enter directly on /use reports no command without running /pull.
+	a = newSlashApp()
+	typeText(a, "/use")
+	if effects := key(a, "enter"); len(effects) != 0 {
+		t.Fatalf("/use + Enter ran %#v", effects)
 	}
 	if notice, _ := a.Notice(); !strings.Contains(notice, "no command /use") {
 		t.Fatalf("notice = %q, want the no-command notice", notice)
@@ -107,7 +134,7 @@ func TestSlashEnterExactNameBeatsALongerCommand(t *testing.T) {
 
 func TestSlashEnterAcceptsAnExplicitlyNavigatedRow(t *testing.T) {
 	a := newSlashApp()
-	typeText(a, "/use")
+	typeText(a, "/pu")
 	key(a, "down")
 	if got := commandName(t, key(a, "enter")); got != "push" {
 		t.Fatalf("Down then Enter ran %q, want the navigated push", got)
@@ -132,12 +159,27 @@ func TestOverlayNavigationFlagResetsWhenTheFilterChanges(t *testing.T) {
 
 func TestSlashTabStillOnlyCompletes(t *testing.T) {
 	a := newSlashApp()
-	typeText(a, "/use")
+	typeText(a, "/pu")
 	if effects := key(a, "tab"); len(effects) != 0 {
 		t.Fatalf("Tab ran %#v", effects)
 	}
 	if got := mustCurrent(a).Prompt.Value(); got != "/pull" && got != "/pull " {
 		t.Fatalf("prompt = %q, want the completed text", got)
+	}
+}
+
+// The command palette (Ctrl+P) still searches summaries so operators can
+// discover commands by behavior.
+func TestPaletteStillMatchesCommandsBySummaryText(t *testing.T) {
+	a := newSlashApp()
+	key(a, "ctrl+p")
+	typeText(a, "dirty")
+	if a.overlay == nil || a.overlay.Kind != OverlayPalette {
+		t.Fatalf("expected OverlayPalette to stay open, got %+v", a.overlay)
+	}
+	item, ok := a.overlay.Selected()
+	if !ok || item.Value != "pull" {
+		t.Fatalf("selected = (%+v, %v), want pull matched by summary text", item, ok)
 	}
 }
 
