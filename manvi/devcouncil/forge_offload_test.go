@@ -72,6 +72,41 @@ func TestForgeRouteEnvDropsSecretsAndKeepsRoutingVars(t *testing.T) {
 	}
 }
 
+func TestForgeRouteProbeEnvForwardsCurrentThresholdsAndDropsLegacy(t *testing.T) {
+	t.Setenv("FORGE_ROUTE_LOAD1_PER_CPU_THRESHOLD", "2.5")
+	t.Setenv("FORGE_ROUTE_SWAP_MIB_THRESHOLD", "1024")
+	t.Setenv("FORGE_ROUTE_MEM_AVAIL_MIB_THRESHOLD", "4096")
+	t.Setenv("FORGE_ROUTE_DISK_FREE_GIB_THRESHOLD", "25")
+	t.Setenv("FORGE_ROUTE_LOAD1_THRESHOLD", "9.9")
+	t.Setenv("FORGE_ROUTE_SWAP_THRESHOLD", "0.99")
+
+	root := t.TempDir()
+	for name, env := range map[string][]string{
+		"ForgeRouteProbeEnv": ForgeRouteProbeEnv(root),
+		"forgeRouteEnv":      forgeRouteEnv(root),
+	} {
+		joined := "\n" + strings.Join(env, "\n") + "\n"
+		for _, want := range []string{
+			"FORGE_ROUTE_LOAD1_PER_CPU_THRESHOLD=2.5",
+			"FORGE_ROUTE_SWAP_MIB_THRESHOLD=1024",
+			"FORGE_ROUTE_MEM_AVAIL_MIB_THRESHOLD=4096",
+			"FORGE_ROUTE_DISK_FREE_GIB_THRESHOLD=25",
+		} {
+			if !strings.Contains(joined, "\n"+want+"\n") {
+				t.Errorf("%s missing %s", name, want)
+			}
+		}
+		for _, legacy := range []string{
+			"FORGE_ROUTE_LOAD1_THRESHOLD=",
+			"FORGE_ROUTE_SWAP_THRESHOLD=",
+		} {
+			if strings.Contains(joined, "\n"+legacy) {
+				t.Errorf("%s still forwarded obsolete variable %s", name, legacy)
+			}
+		}
+	}
+}
+
 func TestTryForgeOffloadSuccessFallbackAndDisabled(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fakes require unix")

@@ -364,6 +364,12 @@ func TestForgeStatusRefresherSubprocessEnvAllowlistAndSSHAgentGating(t *testing.
 	t.Setenv("MANVI_FORGE_PRESSURE_ADMIT", "1")
 	t.Setenv("MANVI_FORGE_ROUTE_BIN", mockBin)
 	t.Setenv("FORGE_HOST", "ci@forge-env-test")
+	t.Setenv("FORGE_ROUTE_LOAD1_PER_CPU_THRESHOLD", "2.75")
+	t.Setenv("FORGE_ROUTE_SWAP_MIB_THRESHOLD", "1536")
+	t.Setenv("FORGE_ROUTE_MEM_AVAIL_MIB_THRESHOLD", "3072")
+	t.Setenv("FORGE_ROUTE_DISK_FREE_GIB_THRESHOLD", "30")
+	t.Setenv("FORGE_ROUTE_LOAD1_THRESHOLD", "8.8")
+	t.Setenv("FORGE_ROUTE_SWAP_THRESHOLD", "0.88")
 	t.Setenv("ANTHROPIC_API_KEY", "probe-env-must-not-carry-this")
 	t.Setenv("SSH_AUTH_SOCK", sockPath)
 
@@ -387,8 +393,21 @@ func TestForgeStatusRefresherSubprocessEnvAllowlistAndSSHAgentGating(t *testing.
 		t.Fatalf("read env output: %v", err)
 	}
 	envText := string(raw)
-	if !strings.Contains(envText, "FORGE_HOST=ci@forge-env-test") {
-		t.Fatalf("expected allowlisted FORGE_HOST in env, got:\n%s", envText)
+	for _, want := range []string{
+		"FORGE_HOST=ci@forge-env-test",
+		"FORGE_ROUTE_LOAD1_PER_CPU_THRESHOLD=2.75",
+		"FORGE_ROUTE_SWAP_MIB_THRESHOLD=1536",
+		"FORGE_ROUTE_MEM_AVAIL_MIB_THRESHOLD=3072",
+		"FORGE_ROUTE_DISK_FREE_GIB_THRESHOLD=30",
+	} {
+		if !strings.Contains(envText, want) {
+			t.Fatalf("expected allowlisted %s in env, got:\n%s", want, envText)
+		}
+	}
+	for _, legacy := range []string{"FORGE_ROUTE_LOAD1_THRESHOLD=", "FORGE_ROUTE_SWAP_THRESHOLD="} {
+		if strings.Contains(envText, legacy) {
+			t.Fatalf("obsolete %s forwarded into probe env:\n%s", legacy, envText)
+		}
 	}
 	if strings.Contains(envText, "ANTHROPIC_API_KEY") {
 		t.Fatalf("secret ANTHROPIC_API_KEY leaked into probe env:\n%s", envText)
