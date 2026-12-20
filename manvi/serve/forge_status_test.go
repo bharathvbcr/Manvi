@@ -20,6 +20,22 @@ import (
 
 func writeForgeCacheFile(t *testing.T, dir string, payload any) string {
 	t.Helper()
+	if m, ok := payload.(map[string]any); ok {
+		if _, has := m["schema_version"]; !has {
+			m["schema_version"] = 1
+		}
+		if _, has := m["kind"]; !has {
+			m["kind"] = "forge_probe_cache"
+		}
+		if st, ok := m["status"].(map[string]any); ok {
+			if _, has := st["schema_version"]; !has {
+				st["schema_version"] = 1
+			}
+			if _, has := st["kind"]; !has {
+				st["kind"] = "forge_status"
+			}
+		}
+	}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)

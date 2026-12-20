@@ -3,7 +3,6 @@
 package serve
 
 import (
-	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,7 +13,7 @@ import (
 
 func writeHostState(t *testing.T, snap hosttelemetry.HostSnapshot) string {
 	t.Helper()
-	b, err := json.Marshal(snap)
+	b, err := hosttelemetry.MarshalEnvelope(&snap, hosttelemetry.KindHostSnapshot)
 	if err != nil {
 		t.Fatal(err)
 	}

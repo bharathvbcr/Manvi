@@ -4,10 +4,13 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/hosttelemetry"
 )
 
 const (
@@ -29,15 +32,17 @@ type ForgeStatus struct {
 }
 
 type forgeCachedProbe struct {
-	FetchedAt time.Time         `json:"fetched_at"`
-	Status    *forgeSpoolStatus `json:"status,omitempty"`
-	Error     string            `json:"error,omitempty"`
+	hosttelemetry.Envelope
+	FetchedAt time.Time      `json:"fetched_at"`
+	Status    jsontext.Value `json:"status,omitempty"`
+	Error     string         `json:"error,omitempty"`
 }
 
 // forgeSpoolStatus is forge-route's view of the Forge spool. Updated and
 // Slots are pointers/maps so a cache that leaves them out is told apart from
 // one that reports them: either missing makes Forge unavailable.
 type forgeSpoolStatus struct {
+	hosttelemetry.Envelope
 	Updated *time.Time       `json:"updated"`
 	Tier    string           `json:"tier"`
 	Reasons []string         `json:"reasons,omitempty"`
@@ -108,8 +113,9 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 		return st
 	}
 	var cp forgeCachedProbe
-	if err := json.Unmarshal(b, &cp); err != nil {
-		return forgeUnavailable("forge status cache unreadable", time.Time{}, "")
+	if err := hosttelemetry.DecodeEnvelope(b, hosttelemetry.KindForgeProbeCache, &cp); err != nil {
+		slog.Warn("serve: rejected forge status cache envelope", "path", path, "err", err)
+		return forgeUnavailable(fmt.Sprintf("forge status cache invalid envelope: %v", err), time.Time{}, "")
 	}
 	if cp.FetchedAt.IsZero() {
 		return forgeUnavailable("forge status cache missing fetched_at", time.Time{}, "")
@@ -125,10 +131,19 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	if e := strings.TrimSpace(cp.Error); e != "" {
 		return forgeUnavailable(e, cp.FetchedAt, "")
 	}
-	if cp.Status == nil {
+	rawStatus := strings.TrimSpace(string(cp.Status))
+	if rawStatus == "" || rawStatus == "null" {
 		return forgeUnavailable("no forge status in cache", cp.FetchedAt, "")
 	}
-	st := cp.Status
+	var st forgeSpoolStatus
+	if err := json.Unmarshal(cp.Status, &st); err != nil {
+		slog.Warn("serve: rejected forge status payload", "path", path, "err", err)
+		return forgeUnavailable(fmt.Sprintf("forge status unreadable: %v", err), cp.FetchedAt, "")
+	}
+	if st.SchemaVersion != hosttelemetry.SchemaVersion || st.Kind != hosttelemetry.KindForgeStatus {
+		slog.Warn("serve: rejected forge status envelope", "path", path, "schema_version", st.SchemaVersion, "kind", st.Kind)
+		return forgeUnavailable(fmt.Sprintf("forge status invalid envelope (schema_version=%d kind=%q)", st.SchemaVersion, st.Kind), cp.FetchedAt, "")
+	}
 	tier := strings.ToLower(strings.TrimSpace(st.Tier))
 	switch {
 	case st.Updated == nil || st.Updated.IsZero():

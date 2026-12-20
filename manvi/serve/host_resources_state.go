@@ -2,10 +2,10 @@ package serve
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"slices"
 	"time"
@@ -78,8 +78,10 @@ func readHostStateSnapshot(path string, now time.Time, maxAge time.Duration) (ho
 		return hosttelemetry.HostSnapshot{}, err
 	}
 	var snap hosttelemetry.HostSnapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
-		return hosttelemetry.HostSnapshot{}, fmt.Errorf("decode host state file %q: %w", path, err)
+	if err := hosttelemetry.DecodeEnvelope(data, hosttelemetry.KindHostSnapshot, &snap); err != nil {
+		wrapped := fmt.Errorf("decode host state file %q: %w", path, err)
+		slog.Warn("serve: rejected host state file envelope", "path", path, "err", wrapped)
+		return hosttelemetry.HostSnapshot{}, wrapped
 	}
 	return snap, checkHostStateSampledAt(snap.SampledAtUnixMS, now, maxAge)
 }
