@@ -279,7 +279,7 @@ func TestPRDevMapImpactCompletenessEnvelopeWalkCaveatsAndUnavailableKinds(t *tes
 	if view.report.CompletenessEnvelope == nil || view.report.CompletenessEnvelope.Complete {
 		t.Fatalf("expected non-complete CompletenessEnvelope, got %+v", view.report.CompletenessEnvelope)
 	}
-	if !view.report.CompletenessEnvelope.WalkIncomplete || !view.report.CompletenessEnvelope.Truncated {
+	if !view.report.CompletenessEnvelope.IsWalkIncomplete() || !view.report.CompletenessEnvelope.Truncated {
 		t.Errorf("expected WalkIncomplete and Truncated on envelope, got %+v", view.report.CompletenessEnvelope)
 	}
 	if len(view.report.WalkCaveats) != 2 {
@@ -343,9 +343,9 @@ func TestPRVerdictGatesOnDevMapCompletenessEnvelope(t *testing.T) {
 				Status:   PRDevMapImpactUsed,
 				Complete: false,
 				CompletenessEnvelope: &mapclient.DevMapCompletenessEnvelope{
-					SchemaVersion:   1,
+					SchemaVersion:   mapclient.CompletenessEnvelopeSchemaVersion,
 					Complete:        false,
-					WalkIncomplete:  true,
+					WalkIncomplete:  mapclient.WalkIncompleteReason("blast_impact_incomplete"),
 					DegradedReasons: []string{"blast_impact_incomplete"},
 				},
 			},
