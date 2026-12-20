@@ -317,34 +317,99 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 			},
 		}, nil
 	case "aider":
-		// Flags checked against aider.chat/docs/config/options.html
-		// (2026-12-15): --yes-always, --no-auto-commits, --model, --message,
-		// --version. The prompt is joined to --message so one that begins
-		// with "-" is not read as an option.
+		// Flags checked against aider 0.86.1 --help and
+		// aider.chat/docs/config/options.html: --yes-always, --no-auto-commits,
+		// --model, --openai-api-base, --openai-api-key, --message, --version.
+		// The prompt is joined to --message so one that begins with "-" is not
+		// read as an option.
 		return &GenericCLIDriver{
 			DriverName: "aider",
 			Binary:     pick(os.Getenv("MANVIBENCH_AIDER_BIN"), "aider"),
+			Capability: &CapabilitySpec{
+				HelpArgs: []string{"--help"},
+				RequiredTokens: [][]string{
+					{"--yes-always"},
+					{"--no-auto-commits"},
+					{"--model"},
+					{"--openai-api-base"},
+					{"--message"},
+				},
+			},
 			BuildArgs: func(req EpisodeRequest, prompt string) []string {
 				args := []string{"--yes-always", "--no-auto-commits"}
+				baseURL := effectiveLocalBaseURL(req)
+				if baseURL != "" {
+					args = append(args, "--openai-api-base", baseURL)
+					if strings.EqualFold(strings.TrimSpace(req.Provider), "local") || strings.TrimSpace(req.ResolvedLocal.BaseURL) != "" {
+						// Dummy non-secret literal required by litellm's OpenAI client
+						// constructor for loopback local endpoints; host API keys remain
+						// withheld via childenv.Inherit().
+						args = append(args, "--openai-api-key", "local")
+					}
+				}
 				if req.Model != "" {
-					args = append(args, "--model", req.Model)
+					model := req.Model
+					if baseURL != "" && !strings.Contains(model, "/") {
+						model = "openai/" + model
+					}
+					args = append(args, "--model", model)
 				}
 				return append(args, "--message="+prompt)
 			},
+			BuildEnv: func(req EpisodeRequest) []string {
+				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
+					return []string{
+						"OPENAI_API_BASE=" + baseURL,
+						"OPENAI_BASE_URL=" + baseURL,
+						"AIDER_CHECK_UPDATE=false",
+						"AIDER_SHOW_MODEL_WARNINGS=false",
+						"AIDER_ANALYTICS_DISABLE=true",
+						"AIDER_PRETTY=false",
+						"AIDER_DETECT_URLS=false",
+					}
+				}
+				return nil
+			},
 		}, nil
 	case "pi":
-		// Flags checked against pi-mono packages/coding-agent/docs/cli.md
-		// (2026-12-15): -p/--print, --model, -v/--version, and "--" to stop
-		// option parsing before the prompt.
+		// Flags checked against @mariozechner/pi-coding-agent 0.73.1 --help:
+		// --print/-p, --provider, --model, --version/-v. Local OpenAI-compatible
+		// endpoints are configured via --provider local with an ephemeral
+		// models.json under PI_CODING_AGENT_DIR plus OPENAI_BASE_URL/OPENAI_API_BASE.
 		return &GenericCLIDriver{
 			DriverName: "pi",
 			Binary:     pick(os.Getenv("MANVIBENCH_PI_BIN"), "pi"),
+			Capability: &CapabilitySpec{
+				HelpArgs: []string{"--help"},
+				RequiredTokens: [][]string{
+					{"--print", "-p"},
+					{"--provider"},
+					{"--model"},
+				},
+			},
 			BuildArgs: func(req EpisodeRequest, prompt string) []string {
 				args := []string{"--print"}
+				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
+					args = append(args, "--provider", "local")
+				}
 				if req.Model != "" {
 					args = append(args, "--model", req.Model)
 				}
-				return append(args, "--", prompt)
+				return append(args, prompt)
+			},
+			BuildEnv: func(req EpisodeRequest) []string {
+				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
+					env := []string{
+						"OPENAI_API_BASE=" + baseURL,
+						"OPENAI_BASE_URL=" + baseURL,
+						"PI_OFFLINE=1",
+					}
+					if cfgDir, err := writePiLocalConfig(req.PrivateTmpDir, baseURL, req.Model); err == nil && cfgDir != "" {
+						env = append(env, "PI_CODING_AGENT_DIR="+cfgDir)
+					}
+					return env
+				}
+				return nil
 			},
 		}, nil
 	default:
@@ -1743,6 +1808,44 @@ func effectiveLocalBaseURL(req EpisodeRequest) string {
 		return b
 	}
 	return strings.TrimSpace(req.ResolvedLocal.BaseURL)
+}
+
+// writePiLocalConfig writes an ephemeral models.json inside <privateTmpDir>/pi-agent
+// so @mariozechner/pi-coding-agent targets the local OpenAI-compatible endpoint
+// without requiring a manual ~/.pi/agent/models.json file or forwarding host keys.
+func writePiLocalConfig(privateTmpDir, baseURL, model string) (string, error) {
+	root := strings.TrimSpace(privateTmpDir)
+	if root == "" {
+		return "", nil
+	}
+	cfgDir := filepath.Join(root, "pi-agent")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		return "", err
+	}
+	modelID := strings.TrimSpace(model)
+	if modelID == "" {
+		modelID = "local"
+	}
+	payload := map[string]any{
+		"providers": map[string]any{
+			"local": map[string]any{
+				"baseUrl": baseURL,
+				"api":     "openai-completions",
+				"apiKey":  "local",
+				"models": []map[string]any{
+					{"id": modelID},
+				},
+			},
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "models.json"), raw, 0o600); err != nil {
+		return "", err
+	}
+	return cfgDir, nil
 }
 
 // mergeNonCredentialEnv layers extra KEY=VALUE entries on top of base (which
