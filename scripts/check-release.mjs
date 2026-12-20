@@ -1335,6 +1335,51 @@ export function goModPinProblems(root) {
 }
 
 /**
+ * Verifies that `action.yml` defaults `inputs.devcouncil-version` to the
+ * published DevCouncil release tag recorded in `protocols/release-train/v1.json`
+ * (`repositories.DevCouncil.published_tag`), so default GitHub Action runs do
+ * not try to download an unpublished release tag.
+ *
+ * @param {string} root
+ * @returns {string[]}
+ */
+export function actionTagProblems(root) {
+  const actionPath = path.join(root, "action.yml");
+  const manifestPath = path.join(root, "protocols", "release-train", "v1.json");
+  if (!existsSync(actionPath)) return ["missing action.yml"];
+  if (!existsSync(manifestPath)) return ["missing protocols/release-train/v1.json"];
+
+  let manifest;
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  } catch (err) {
+    return [`protocols/release-train/v1.json is not valid JSON: ${firstLine(err)}`];
+  }
+  const publishedTag = manifest?.repositories?.DevCouncil?.published_tag;
+  if (typeof publishedTag !== "string" || !publishedTag.trim()) {
+    return ["protocols/release-train/v1.json is missing repositories.DevCouncil.published_tag"];
+  }
+
+  const actionText = readFileSync(actionPath, "utf8");
+  const blockMatch = /^[ \t]*devcouncil-version:\s*\r?\n((?:[ \t]+[^\r\n]*\r?\n)*)/m.exec(actionText);
+  if (!blockMatch) {
+    return ["action.yml is missing inputs.devcouncil-version"];
+  }
+  const defaultMatch = /^[ \t]+default:\s*["']?([^"'\s#]+)["']?/m.exec(blockMatch[1]);
+  if (!defaultMatch) {
+    return ["action.yml inputs.devcouncil-version is missing a default value"];
+  }
+  const actionDefault = defaultMatch[1];
+  if (actionDefault !== publishedTag) {
+    return [
+      `action.yml defaults devcouncil-version to ${JSON.stringify(actionDefault)}, ` +
+        `which diverges from DevCouncil published_tag ${JSON.stringify(publishedTag)} in protocols/release-train/v1.json`,
+    ];
+  }
+  return [];
+}
+
+/**
  * @param {string} root
  * @param {string} tag
  * @param {string} [submoduleTag]
@@ -1430,6 +1475,7 @@ export function main(argv = process.argv.slice(2)) {
   errors.push(...pins.errors);
   for (const line of pins.notCovered) console.error(`check-release: NOT COVERED: ${line}`);
   errors.push(...goModPinProblems(root));
+  errors.push(...actionTagProblems(root));
   const inTree = inTreeModuleProblems(root);
   errors.push(...inTree.errors);
   for (const line of inTree.notCovered) console.error(`check-release: NOT COVERED: ${line}`);
