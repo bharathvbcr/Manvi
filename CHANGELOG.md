@@ -106,6 +106,9 @@ under **Unreleased** in the same commit as the code.
 - [waylode, serve] The serve contract `HelloResult` gains optional `contract_package_version` and `contract_manifest_digest` strings populated from the pinned `@bharathvbcr/shared-contracts` bundle at build time. Additive only; protocol stays 1.
   - Migration: Pin `@bharathvbcr/shared-contracts` at the same version and SHA-256 digest across DevCouncil, Manvi, and Waylode.
   - Migration: Hosts (Waylode) validate `contract_package_version` and `contract_manifest_digest` from `hello`, rejecting mismatched contract bundles while emitting a compatibility warning for legacy builds that omit both fields.
+- [waylode, serve] Add structured `cause` field (`pressure`, `sensor_unavailable`, `mixed`) to `hosttelemetry.Observation`, `HostResourceStatusResult`, and `HostResourceDirectivesResult`, unify memguard/Forge admission formatting with sanitized cache errors, and add `pressure_held`, `hold_reason`, and `hold_deadline` with a bounded hold budget to `ManagedContinueResult`.
+  - Migration: All new JSON fields (`cause`, `pressure_held`, `hold_reason`, `hold_deadline`) are additive and optional (`omitempty`); older clients ignoring unknown fields remain compatible.
+  - Migration: Update any client parsing memguard E_BUSY refusal strings to expect `warning`/`critical` labels without raw `level=%d` and operation-specific wording for launches, continuations, and Mavi sessions.
 
 ### Added
 

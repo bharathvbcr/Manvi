@@ -6,6 +6,8 @@ github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261219174555-
 github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261219174555-58099b767fd2/go.mod h1:VeWl9+bWtzGRnIdGOTLKTzZNpFlO7N+pWohznmRjhF8=
 github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261217035728-8b87b85bfa6f h1:hlkfvzXTS+rf0iTv/M9uyyW3ZTgYupB29CIyN98+u/4=
 github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261217035728-8b87b85bfa6f/go.mod h1:8/FU0yT2ziL1wiZ8d6p37nCOi+6ChDV7cd7+JNoD54M=
+github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261220151135-736b0a2d2068 h1:/xt3DeTU7Kcc/BFvNU5B8Sk8GHaFcL/wStJM42qI0E0=
+github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261220151135-736b0a2d2068/go.mod h1:8/FU0yT2ziL1wiZ8d6p37nCOi+6ChDV7cd7+JNoD54M=
 github.com/bharathvbcr/gusset v0.0.4-0.20261205023559-4bf426aeaa18 h1:is/1uxjrmgwPR0eJ30Boqh4XFPmlJzM+/8bqviVDYI4=
 github.com/bharathvbcr/gusset v0.0.4-0.20261205023559-4bf426aeaa18/go.mod h1:W2oHOj+gUJfr/aO3B/WFfAfeabcyzJruhgyxJTZmVqo=
 github.com/dustin/go-humanize v1.1.0 h1:dbKTrvD0klcbBV/h4AWJdMuZogJACoMlvWIWZ5b2xWg=

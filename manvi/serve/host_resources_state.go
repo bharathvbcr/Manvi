@@ -60,7 +60,10 @@ func (s *HostResourceSteward) withOwnDiskFree(sample HostResourceSample) HostRes
 }
 
 // errHostStateUntrusted marks a state file the steward refuses to read.
-var errHostStateUntrusted = errors.New("host state file is not trusted")
+var (
+	errHostStateUntrusted = errors.New("host state file is not trusted")
+	errHostStateTooLarge  = fmt.Errorf("%w: exceeds size limit", errHostStateUntrusted)
+)
 
 // readHostStateSnapshot reads memguard's published state file under the rules
 // the steward trusts it by. hosttelemetry.ReadSnapshotFresh is not used: it
@@ -108,7 +111,7 @@ func readTrustedLocalFile(path string, limit int) ([]byte, error) {
 		return nil, err
 	}
 	if len(data) > limit {
-		return nil, fmt.Errorf("%w: %q exceeds %d bytes", errHostStateUntrusted, path, limit)
+		return nil, fmt.Errorf("%w: %q exceeds %d bytes", errHostStateTooLarge, path, limit)
 	}
 	return data, nil
 }

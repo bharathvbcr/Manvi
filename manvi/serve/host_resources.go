@@ -23,6 +23,17 @@ const (
 	ResourceTierSevere   ResourceTier = hosttelemetry.TierSevere
 )
 
+// EscalationCause distinguishes whether a non-clear host resource tier is
+// driven by resource pressure thresholds, unreadable sensors, or both.
+type EscalationCause = hosttelemetry.EscalationCause
+
+const (
+	EscalationCauseNone              EscalationCause = hosttelemetry.EscalationCauseNone
+	EscalationCausePressure          EscalationCause = hosttelemetry.EscalationCausePressure
+	EscalationCauseSensorUnavailable EscalationCause = hosttelemetry.EscalationCauseSensorUnavailable
+	EscalationCauseMixed             EscalationCause = hosttelemetry.EscalationCauseMixed
+)
+
 // Host resource directive codes emitted by the embedded steward.
 const (
 	// DirectiveThrottleConcurrency advises active agents to lower build/test
@@ -143,6 +154,7 @@ type HostResourceStatusResult struct {
 	Active         bool                    `json:"active"`
 	Tier           ResourceTier            `json:"tier"`
 	RawTier        ResourceTier            `json:"raw_tier"`
+	Cause          EscalationCause         `json:"cause,omitempty"`
 	Sample         HostResourceSample      `json:"sample"`
 	Readings       []HostResourceReading   `json:"readings"`
 	Reasons        []string                `json:"reasons,omitempty"`
@@ -156,6 +168,7 @@ type HostResourceStatusResult struct {
 // HostResourceDirectivesResult is host.resources.directives's cached inline answer.
 type HostResourceDirectivesResult struct {
 	Tier             ResourceTier            `json:"tier"`
+	Cause            EscalationCause         `json:"cause,omitempty"`
 	Directives       []HostResourceDirective `json:"directives"`
 	Codes            []string                `json:"codes,omitempty"`
 	Hint             string                  `json:"hint,omitempty"`
@@ -286,10 +299,16 @@ func ClassifyHostResources(sample HostResourceSample, th HostResourceThresholds)
 	return cls.Tier, cls.Readings, cls.Reasons, cls.Missing
 }
 
-func directivesForTier(tier ResourceTier) ([]HostResourceDirective, []string, string) {
+func directivesForTier(tier ResourceTier, cause EscalationCause) ([]HostResourceDirective, []string, string) {
 	switch tier {
 	case ResourceTierElevated:
 		hint := "Host resource pressure is elevated; reduce build/test parallelism and avoid spawning extra concurrent tools."
+		switch cause {
+		case EscalationCauseSensorUnavailable:
+			hint = "Host telemetry sensors are unavailable; reduce build/test parallelism and check host sensor health until readings recover."
+		case EscalationCauseMixed:
+			hint = "Host resource pressure is elevated and telemetry sensors are unavailable; reduce build/test parallelism and check host sensor health."
+		}
 		dirs := []HostResourceDirective{
 			{
 				Code:                   DirectiveThrottleConcurrency,
@@ -301,16 +320,28 @@ func directivesForTier(tier ResourceTier) ([]HostResourceDirective, []string, st
 		return dirs, []string{DirectiveThrottleConcurrency}, hint
 	case ResourceTierSevere:
 		hint := "Host resource pressure is severe; new session launches are paused and active turns should minimize concurrency."
+		pauseMsg := "Host resource pressure is severe; new session launches are paused until pressure clears."
+		throttleMsg := "Host resource pressure is severe; minimize concurrency and avoid memory- or disk-intensive operations."
+		switch cause {
+		case EscalationCauseSensorUnavailable:
+			hint = "Host telemetry sensors are unavailable; new session launches are paused fail-closed until sensor readings recover, and active turns should minimize concurrency."
+			pauseMsg = "Host telemetry sensors are unavailable; new session launches are paused fail-closed until sensor readings recover."
+			throttleMsg = "Host telemetry sensors are unavailable; minimize concurrency and check host sensor health until readings recover."
+		case EscalationCauseMixed:
+			hint = "Host resource pressure is severe and telemetry sensors are unavailable; new session launches are paused and active turns should minimize concurrency."
+			pauseMsg = "Host resource pressure is severe and telemetry sensors are unavailable; new session launches are paused until pressure and sensor health recover."
+			throttleMsg = "Host resource pressure is severe and telemetry sensors are unavailable; minimize concurrency and avoid memory- or disk-intensive operations."
+		}
 		dirs := []HostResourceDirective{
 			{
 				Code:    DirectivePauseNewLaunches,
 				Tier:    ResourceTierSevere,
-				Message: "Host resource pressure is severe; new session launches are paused until pressure clears.",
+				Message: pauseMsg,
 			},
 			{
 				Code:                   DirectiveThrottleConcurrency,
 				Tier:                   ResourceTierSevere,
-				Message:                "Host resource pressure is severe; minimize concurrency and avoid memory- or disk-intensive operations.",
+				Message:                throttleMsg,
 				RecommendedMaxParallel: 1,
 			},
 		}
@@ -527,11 +558,12 @@ func (s *HostResourceSteward) Observe(sample HostResourceSample) HostResourceSta
 	}
 	obs := s.gov.Observe(snap)
 	sampleCopy := cloneSample(sample, obs.Missing)
-	directives, codes, hint := directivesForTier(obs.Tier)
+	directives, codes, hint := directivesForTier(obs.Tier, obs.Cause)
 	status := HostResourceStatusResult{
 		Active:         true,
 		Tier:           obs.Tier,
 		RawTier:        obs.RawTier,
+		Cause:          obs.Cause,
 		Sample:         sampleCopy,
 		Readings:       obs.Readings,
 		Reasons:        obs.Reasons,
@@ -540,6 +572,7 @@ func (s *HostResourceSteward) Observe(sample HostResourceSample) HostResourceSta
 	}
 	dirs := HostResourceDirectivesResult{
 		Tier:             obs.Tier,
+		Cause:            obs.Cause,
 		Directives:       directives,
 		Codes:            codes,
 		Hint:             hint,
@@ -592,19 +625,40 @@ func (s *HostResourceSteward) Directives() HostResourceDirectivesResult {
 
 // CheckAdmission returns a retryable E_BUSY error when the steward's current
 // tier is severe, pausing new managed and Mavi session launches until pressure
-// clears.
+// or sensor health recovers.
 func (s *HostResourceSteward) CheckAdmission() *Error {
+	return s.CheckAdmissionFor("")
+}
+
+// CheckAdmissionFor returns a retryable E_BUSY error tailored to op when the
+// steward's current tier is severe, using the structured EscalationCause from
+// hosttelemetry.Observation to distinguish sensor-unavailable escalations from
+// real resource pressure.
+func (s *HostResourceSteward) CheckAdmissionFor(op AdmissionOperation) *Error {
 	if s == nil || s.inactive {
 		return nil
 	}
 	s.mu.RLock()
 	tier := s.status.Tier
+	cause := s.status.Cause
 	reasons := slices.Clone(s.status.Reasons)
 	s.mu.RUnlock()
 	if tier != ResourceTierSevere {
 		return nil
 	}
-	msg := "host resource pressure is severe; new session launches are paused until pressure clears"
+	subject := "new session launches"
+	if op != "" {
+		subject = admissionOpSubject(op)
+	}
+	var msg string
+	switch cause {
+	case EscalationCauseSensorUnavailable:
+		msg = fmt.Sprintf("host telemetry sensors are unavailable; %s are paused fail-closed until sensor readings recover", subject)
+	case EscalationCauseMixed:
+		msg = fmt.Sprintf("host resource pressure is severe and telemetry sensors are unavailable; %s are paused until pressure and sensor health recover", subject)
+	default:
+		msg = fmt.Sprintf("host resource pressure is severe; %s are paused until pressure clears", subject)
+	}
 	if len(reasons) > 0 {
 		msg = fmt.Sprintf("%s (%s)", msg, strings.Join(reasons, "; "))
 	}
@@ -679,6 +733,7 @@ func cloneStatusResult(st HostResourceStatusResult) HostResourceStatusResult {
 		Active:         st.Active,
 		Tier:           st.Tier,
 		RawTier:        st.RawTier,
+		Cause:          st.Cause,
 		Sample:         cloneSample(st.Sample, st.Sample.Missing),
 		Readings:       readings,
 		Reasons:        slices.Clone(st.Reasons),
@@ -690,6 +745,7 @@ func cloneStatusResult(st HostResourceStatusResult) HostResourceStatusResult {
 func cloneDirectivesResult(d HostResourceDirectivesResult) HostResourceDirectivesResult {
 	return HostResourceDirectivesResult{
 		Tier:             d.Tier,
+		Cause:            d.Cause,
 		Directives:       slices.Clone(d.Directives),
 		Codes:            slices.Clone(d.Codes),
 		Hint:             d.Hint,
