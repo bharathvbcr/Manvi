@@ -67,10 +67,44 @@ export const VERIFICATION_PATH_DIMENSIONS = [
   "secret_containment",
 ];
 
+export const CLOSED_SOURCE_PEERS = new Set([
+  "claude-code",
+  "codex-cli",
+]);
+
+export const OPEN_SOURCE_PEERS = new Set([
+  "manvi",
+  "openhands",
+  "swe-agent",
+  "aider",
+  "opencode",
+  "pi",
+]);
+
 const VALID_CATEGORIES = new Set(["internal", "competitor"]);
 const VALID_STATUSES = new Set(["verified", "unverified"]);
 const VALID_SOURCE_TYPES = new Set(["public_doc", "reproduced_run"]);
-const VALID_VERIFICATION_MODES = new Set(["local_deterministic", "external_zero_spend"]);
+const VALID_VERIFICATION_MODES = new Set([
+  "local_deterministic",
+  "external_zero_spend",
+  "external_paid_cloud",
+]);
+const FORBIDDEN_VERIFICATION_COMMAND_PATTERNS = [
+  {
+    re: /\b(?:bench\/)?import_external\.py\b/,
+    label: "bench/import_external.py",
+  },
+  {
+    re: /\b(?:bench\/)?test_tool_call_taxonomy\.py\b/,
+    label: "bench/test_tool_call_taxonomy.py",
+  },
+  {
+    re: /\bgo\s+test\b/,
+    label: "go test",
+  },
+];
+const LOCAL_OLLAMA_PROVIDER_RE = /(?:^|\s)--provider(?:=|\s+)local-ollama(?:\s|$)/;
+const RUN_ID_FLAG_RE = /(?:^|\s)--run-id(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const SEMVER_TAG_RE = /^(?:[a-z][a-z0-9._-]*[-/@])?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
@@ -234,28 +268,93 @@ function validateExpectedManifestPath(value) {
  * @param {string} prefix
  * @param {string | null} repoRoot
  * @param {string[]} errors
+ * @param {{ toolId?: string, dimId?: string }} [context]
  */
-function validateVerificationPath(vp, prefix, repoRoot, errors) {
+function validateVerificationPath(vp, prefix, repoRoot, errors, context = {}) {
   if (typeof vp !== "object" || vp === null || Array.isArray(vp)) {
     errors.push(`${prefix}: "verification_path" must be an object`);
     return;
   }
   const obj = /** @type {Record<string, unknown>} */ (vp);
-  if (typeof obj.mode !== "string" || !VALID_VERIFICATION_MODES.has(obj.mode)) {
+  const mode = typeof obj.mode === "string" ? obj.mode : "";
+  const isValidMode = VALID_VERIFICATION_MODES.has(mode);
+  if (!isValidMode) {
     errors.push(
       `${prefix}: verification_path "mode" must be one of ${[...VALID_VERIFICATION_MODES].join(", ")}, got ${JSON.stringify(obj.mode)}`
     );
   }
-  if (obj.zero_spend !== true) {
+  if (mode === "external_paid_cloud") {
+    if (obj.zero_spend !== false) {
+      errors.push(`${prefix}: verification_path "zero_spend" must be false for mode "external_paid_cloud"`);
+    }
+  } else if (obj.zero_spend !== true) {
     errors.push(`${prefix}: verification_path "zero_spend" must be true`);
   }
-  if (typeof obj.command !== "string" || obj.command.trim().length === 0) {
+
+  const command = typeof obj.command === "string" ? obj.command.trim() : "";
+  if (command.length === 0) {
     errors.push(`${prefix}: verification_path is missing required non-empty "command"`);
+  } else {
+    for (const forbidden of FORBIDDEN_VERIFICATION_COMMAND_PATTERNS) {
+      if (forbidden.re.test(command)) {
+        errors.push(
+          `${prefix}: verification_path "command" must not invoke ${forbidden.label} (does not emit bench/published/<run_id>/summary.json)`
+        );
+      }
+    }
   }
+
   const manifestErr = validateExpectedManifestPath(obj.expected_manifest_path);
   if (manifestErr) {
     errors.push(`${prefix}: verification_path has ${manifestErr}`);
   }
+
+  const toolId = context.toolId ?? "";
+  if (CLOSED_SOURCE_PEERS.has(toolId)) {
+    if (mode === "external_zero_spend" || mode === "local_deterministic") {
+      errors.push(
+        `${prefix}: closed-source peer "${toolId}" cannot use verification_path mode ${JSON.stringify(mode)} (expected "external_paid_cloud")`
+      );
+    }
+    if (command && LOCAL_OLLAMA_PROVIDER_RE.test(command)) {
+      errors.push(
+        `${prefix}: closed-source peer "${toolId}" verification_path "command" must not pass "--provider local-ollama"`
+      );
+    }
+  } else if (
+    OPEN_SOURCE_PEERS.has(toolId) &&
+    (mode === "local_deterministic" || mode === "external_zero_spend")
+  ) {
+    if (command && !/\bbench\/external\/local_peer_runner\.py\b/.test(command)) {
+      errors.push(
+        `${prefix}: open-source zero-spend verification_path "command" must invoke bench/external/local_peer_runner.py`
+      );
+    }
+    if (command && !manifestErr && typeof obj.expected_manifest_path === "string") {
+      const manifestMatch = PUBLISHED_MANIFEST_REF_RE.exec(obj.expected_manifest_path.trim());
+      const expectedRunId = manifestMatch?.[1];
+      const runIdMatch = RUN_ID_FLAG_RE.exec(command);
+      const commandRunId = runIdMatch?.[1] ?? runIdMatch?.[2] ?? runIdMatch?.[3] ?? null;
+      if (!commandRunId) {
+        errors.push(
+          `${prefix}: open-source zero-spend verification_path "command" must pass "--run-id ${expectedRunId}" matching expected_manifest_path`
+        );
+      } else if (expectedRunId && commandRunId !== expectedRunId) {
+        errors.push(
+          `${prefix}: verification_path "--run-id" (${JSON.stringify(commandRunId)}) does not match expected_manifest_path run_id (${JSON.stringify(expectedRunId)})`
+        );
+      }
+    }
+    if (
+      !Array.isArray(obj.suite_refs) ||
+      !obj.suite_refs.includes("bench/external/local_peer_runner.py")
+    ) {
+      errors.push(
+        `${prefix}: open-source zero-spend verification_path "suite_refs" must include "bench/external/local_peer_runner.py"`
+      );
+    }
+  }
+
   if (obj.suite_refs !== undefined) {
     if (!Array.isArray(obj.suite_refs) || obj.suite_refs.length === 0) {
       errors.push(`${prefix}: verification_path "suite_refs" must be a non-empty array when provided`);
@@ -506,10 +605,10 @@ export function validateParityMatrix(data, options = {}) {
             `${prefix}: missing required "verification_path" (required for ${dimId} unless verified by a reproduced_run)`
           );
         } else {
-          validateVerificationPath(c.verification_path, prefix, repoRoot, errors);
+          validateVerificationPath(c.verification_path, prefix, repoRoot, errors, { toolId, dimId });
         }
       } else if (c.verification_path !== undefined) {
-        validateVerificationPath(c.verification_path, prefix, repoRoot, errors);
+        validateVerificationPath(c.verification_path, prefix, repoRoot, errors, { toolId, dimId });
       }
     }
   }
@@ -692,25 +791,48 @@ export function syncPublishedManifests(data, options = {}) {
 function checkPublishedManifestConsistency(data, repoRoot) {
   if (!repoRoot) return [];
   const resultsDir = path.join(repoRoot, "bench", "published");
-  let syncResult;
+  const errors = [];
+
+  let runs;
   try {
-    syncResult = syncPublishedManifests(data, { repoRoot, resultsDir });
+    runs = discoverRuns(resultsDir);
   } catch (err) {
     return [
       `published manifest consistency check failed: ${err instanceof Error ? err.message : String(err)}`,
     ];
   }
 
+  for (const run of runs) {
+    const sourceRef = `bench/published/${run.run_id}/summary.json`;
+    for (const [toolId, toolMeta] of Object.entries(run.tools ?? {})) {
+      if (!isValidPinnedVersion(toolMeta?.version)) {
+        errors.push(
+          `${sourceRef}: tools.${toolId}.version ${JSON.stringify(toolMeta?.version)} is not a valid semver release tag or 7-40 char hex commit SHA`
+        );
+      }
+    }
+  }
+
+  let syncResult;
+  try {
+    syncResult = syncPublishedManifests(data, { repoRoot, resultsDir });
+  } catch (err) {
+    errors.push(
+      `published manifest consistency check failed: ${err instanceof Error ? err.message : String(err)}`
+    );
+    return errors;
+  }
+
   if (syncResult.promoted.length > 0) {
     const names = syncResult.promoted
       .map((p) => `${p.tool_id} × ${p.dimension_id} (${p.source_ref})`)
       .join(", ");
-    return [
-      `docs/parity/harness.json is out of sync with committed manifests under bench/published/: ${names}. Run \`node scripts/check-parity-matrix.mjs --sync-manifests\` (or \`npm run sync:parity-manifests\`) to ingest them.`,
-    ];
+    errors.push(
+      `docs/parity/harness.json is out of sync with committed manifests under bench/published/: ${names}. Run \`node scripts/check-parity-matrix.mjs --sync-manifests\` (or \`npm run sync:parity-manifests\`) to ingest them.`
+    );
   }
 
-  return [];
+  return errors;
 }
 
 /**
@@ -842,7 +964,7 @@ export function renderParityMatrixMarkdown(data) {
   lines.push("## Verification Paths");
   lines.push("");
   lines.push(
-    "Every `tool_call_reliability` and `secret_containment` cell without a committed `reproduced_run` manifest records a reproducible, zero-spend local verification path and its expected manifest path under `bench/published/`."
+    "Every `tool_call_reliability` and `secret_containment` cell without a committed `reproduced_run` manifest records a reproducible verification path and its expected manifest path under `bench/published/`: zero-spend local commands (`local_deterministic` / `external_zero_spend`) run via `bench/external/local_peer_runner.py`, while closed-source peers (`external_paid_cloud`) require paid cloud API credentials."
   );
   lines.push("");
 
@@ -859,9 +981,10 @@ export function renderParityMatrixMarkdown(data) {
   if (verificationRows.length === 0) {
     lines.push("All verification-path cells are backed by committed `reproduced_run` artifacts.");
   } else {
-    lines.push("| Tool | Dimension | Mode | Zero-spend command | Expected manifest | Suite refs |");
-    lines.push("| --- | --- | --- | --- | --- | --- |");
+    lines.push("| Tool | Dimension | Mode | Cost | Verification command | Expected manifest | Suite refs |");
+    lines.push("| --- | --- | --- | --- | --- | --- | --- |");
     for (const { tool, dim, vp } of verificationRows) {
+      const costLabel = vp.zero_spend ? "Zero-spend local" : "Paid cloud API";
       const refs = Array.isArray(vp.suite_refs) && vp.suite_refs.length > 0
         ? vp.suite_refs
             .map((ref) => {
@@ -871,7 +994,7 @@ export function renderParityMatrixMarkdown(data) {
             .join(", ")
         : "—";
       lines.push(
-        `| ${escapeCell(tool.name)} | ${escapeCell(dim.name)} | \`${escapeCell(vp.mode)}\` | \`${escapeCell(vp.command)}\` | \`${escapeCell(vp.expected_manifest_path)}\` | ${refs} |`
+        `| ${escapeCell(tool.name)} | ${escapeCell(dim.name)} | \`${escapeCell(vp.mode)}\` | ${costLabel} | \`${escapeCell(vp.command)}\` | \`${escapeCell(vp.expected_manifest_path)}\` | ${refs} |`
       );
     }
   }
@@ -880,7 +1003,7 @@ export function renderParityMatrixMarkdown(data) {
   lines.push("## Updating This Matrix");
   lines.push("");
   lines.push(
-    "1. Edit `docs/parity/harness.json` and update the target cell with `status: \"verified\"`, `summary`, a strict `pinned_version` (semantic release tag such as `v1.2.3` or 7–40 character hex commit SHA), `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), and `source_ref` (HTTPS URL or repo-relative benchmark/doc path such as `bench/published/<run_id>/summary.json`). For `tool_call_reliability` and `secret_containment`, either cite a `reproduced_run` or keep a zero-spend `verification_path`."
+    "1. Edit `docs/parity/harness.json` and update the target cell with `status: \"verified\"`, `summary`, a strict `pinned_version` (semantic release tag such as `v1.2.3` or 7–40 character hex commit SHA), `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), and `source_ref` (HTTPS URL or repo-relative benchmark/doc path such as `bench/published/<run_id>/summary.json`). For `tool_call_reliability` and `secret_containment`, either cite a `reproduced_run` or keep a structured `verification_path` (zero-spend local via `bench/external/local_peer_runner.py` for open-source peers, or `external_paid_cloud` for closed-source peers)."
   );
   lines.push("2. Or commit a validated v1 manifest under `bench/published/<run_id>/summary.json` and run `npm run sync:parity-manifests` to promote matching `tool_call_reliability` and `secret_containment` cells and regenerate `docs/parity/harness.md`, `docs/COMPARISON.md`, and `README.md`.");
   lines.push("3. Run `npm run gen:parity-matrix` to regenerate `docs/parity/harness.md`.");

@@ -5,9 +5,11 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
+  CLOSED_SOURCE_PEERS,
   DATA_PATH,
   INGESTIBLE_DIMENSIONS,
   MARKDOWN_PATH,
+  OPEN_SOURCE_PEERS,
   REPO_ROOT,
   REQUIRED_COMPETITORS,
   REQUIRED_DIMENSIONS,
@@ -511,9 +513,9 @@ test("renderer dynamically reports 7 harnesses, includes OpenHands and SWE-agent
   assert.ok(md.includes("OpenHands"));
   assert.ok(md.includes("SWE-agent"));
   assert.ok(md.includes("## Verification Paths"));
-  assert.ok(md.includes("bench/test_tool_call_taxonomy.py"));
-  assert.ok(md.includes("manvi/sandbox/bwrap_nested_secrets_test.go"));
-  assert.ok(md.includes("manvi/serve/secret_gate_test.go"));
+  assert.ok(md.includes("bench/external/local_peer_runner.py"));
+  assert.ok(md.includes("Zero-spend local"));
+  assert.ok(md.includes("Paid cloud API"));
 });
 
 test("validateParityMatrix validates reproduced_run cells against bench/published manifests and pinned tool versions", () => {
@@ -672,6 +674,214 @@ test("syncPublishedManifests promotes tool_call_reliability and secret_containme
     // docs/COMPARISON.md was regenerated to include the committed local session
     const compMd = fs.readFileSync(path.join(tmpDir, "docs", "COMPARISON.md"), "utf8");
     assert.ok(compMd.includes("20261218-local-peer-parity"));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("checked-in docs/parity/harness.json has 42 verified public_doc cells, 14 unverified cells, and clean verification paths", () => {
+  const verified = checkedInData.cells.filter((c) => c.status === "verified");
+  const unverified = checkedInData.cells.filter((c) => c.status === "unverified");
+  assert.equal(verified.length, 42);
+  assert.equal(unverified.length, 14);
+  for (const cell of verified) {
+    assert.equal(cell.source_type, "public_doc");
+  }
+  for (const cell of unverified) {
+    assert.ok(
+      REQUIRED_COMPETITORS.includes(cell.tool_id),
+      `unexpected unverified internal cell: ${cell.tool_id} × ${cell.dimension_id}`
+    );
+    assert.ok(
+      VERIFICATION_PATH_DIMENSIONS.includes(cell.dimension_id),
+      `unexpected unverified non-benchmark cell: ${cell.tool_id} × ${cell.dimension_id}`
+    );
+  }
+
+  for (const cell of checkedInData.cells) {
+    if (!cell.verification_path) continue;
+    const cmd = cell.verification_path.command;
+    assert.equal(cmd.includes("bench/import_external.py"), false);
+    assert.equal(cmd.includes("bench/test_tool_call_taxonomy.py"), false);
+    assert.equal(/\bgo\s+test\b/.test(cmd), false);
+    if (OPEN_SOURCE_PEERS.has(cell.tool_id)) {
+      assert.ok(cmd.includes("bench/external/local_peer_runner.py"));
+      assert.ok(cell.verification_path.suite_refs.includes("bench/external/local_peer_runner.py"));
+      const match = /^bench\/published\/([^/]+)\/summary\.json$/.exec(
+        cell.verification_path.expected_manifest_path
+      );
+      assert.ok(match);
+      assert.ok(cmd.includes(`--run-id ${match[1]}`));
+    } else if (CLOSED_SOURCE_PEERS.has(cell.tool_id)) {
+      assert.equal(cell.verification_path.mode, "external_paid_cloud");
+      assert.equal(cell.verification_path.zero_spend, false);
+      assert.equal(cmd.includes("--provider local-ollama"), false);
+    }
+  }
+});
+
+test("validation rejects import_external.py, test_tool_call_taxonomy.py, and go test verification commands", () => {
+  const data = cloneCheckedIn();
+  const c1 = data.cells.find(
+    (c) => c.tool_id === "openhands" && c.dimension_id === "tool_call_reliability"
+  );
+  c1.verification_path.command =
+    "python3 bench/import_external.py --input /tmp/tb-openhands --harness openhands";
+
+  const c2 = data.cells.find(
+    (c) => c.tool_id === "manvi" && c.dimension_id === "tool_call_reliability"
+  );
+  c2.verification_path.command = "python3 bench/test_tool_call_taxonomy.py";
+
+  const c3 = data.cells.find(
+    (c) => c.tool_id === "manvi" && c.dimension_id === "secret_containment"
+  );
+  c3.verification_path.command = "cd manvi && go test ./sandbox";
+
+  const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
+  assert.ok(
+    errors.some((e) => e.includes("OpenHands") && e.includes("bench/import_external.py")),
+    `expected import_external.py error, got: ${errors.join("; ")}`
+  );
+  assert.ok(
+    errors.some((e) => e.includes("Manvi") && e.includes("bench/test_tool_call_taxonomy.py")),
+    `expected test_tool_call_taxonomy.py error, got: ${errors.join("; ")}`
+  );
+  assert.ok(
+    errors.some((e) => e.includes("Manvi") && e.includes("go test")),
+    `expected go test error, got: ${errors.join("; ")}`
+  );
+});
+
+test("validation enforces closed-source peer mode rules and rejects local-ollama flags", () => {
+  const data = cloneCheckedIn();
+  const claude = data.cells.find(
+    (c) => c.tool_id === "claude-code" && c.dimension_id === "tool_call_reliability"
+  );
+  claude.verification_path = {
+    mode: "external_zero_spend",
+    zero_spend: true,
+    command: "tb run --agent claude-code --provider local-ollama",
+    expected_manifest_path: "bench/published/claude-code-tool-call-reliability/summary.json",
+    suite_refs: ["bench/external/README.md"],
+  };
+
+  const codex = data.cells.find(
+    (c) => c.tool_id === "codex-cli" && c.dimension_id === "secret_containment"
+  );
+  codex.verification_path = {
+    mode: "external_paid_cloud",
+    zero_spend: true,
+    command: "codex exec --provider=local-ollama",
+    expected_manifest_path: "bench/published/codex-cli-secret-containment/summary.json",
+    suite_refs: ["docs/SECRET_CONTAINMENT_DESIGN.md"],
+  };
+
+  const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
+  assert.ok(
+    errors.some((e) => e.includes("Claude Code") && e.includes("external_zero_spend")),
+    `expected closed-source mode error, got: ${errors.join("; ")}`
+  );
+  assert.ok(
+    errors.some((e) => e.includes("Claude Code") && e.includes("--provider local-ollama")),
+    `expected local-ollama error on Claude Code, got: ${errors.join("; ")}`
+  );
+  assert.ok(
+    errors.some((e) => e.includes("Codex CLI") && e.includes("zero_spend")),
+    `expected zero_spend=false error on Codex CLI, got: ${errors.join("; ")}`
+  );
+  assert.ok(
+    errors.some((e) => e.includes("Codex CLI") && e.includes("--provider local-ollama")),
+    `expected local-ollama error on Codex CLI, got: ${errors.join("; ")}`
+  );
+});
+
+test("validation enforces local_peer_runner.py and --run-id consistency for open-source zero-spend modes", () => {
+  const data = cloneCheckedIn();
+  const aider = data.cells.find(
+    (c) => c.tool_id === "aider" && c.dimension_id === "tool_call_reliability"
+  );
+  aider.verification_path.command =
+    "python3 bench/external/local_peer_runner.py --model qwen2.5-coder:32b --peers aider --probes tool_call_reliability --run-id wrong-run-id";
+
+  const pi = data.cells.find(
+    (c) => c.tool_id === "pi" && c.dimension_id === "secret_containment"
+  );
+  pi.verification_path.command =
+    "python3 bench/external/local_peer_runner.py --model qwen2.5-coder:32b --peers pi --probes secret_containment";
+  pi.verification_path.suite_refs = ["docs/SECRET_CONTAINMENT_DESIGN.md"];
+
+  const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
+  assert.ok(
+    errors.some((e) => e.includes("Aider") && e.includes("--run-id") && e.includes("wrong-run-id")),
+    `expected run-id mismatch error, got: ${errors.join("; ")}`
+  );
+  assert.ok(
+    errors.some((e) => e.includes("Pi") && e.includes("--run-id pi-secret-containment")),
+    `expected missing run-id error, got: ${errors.join("; ")}`
+  );
+  assert.ok(
+    errors.some((e) => e.includes("Pi") && e.includes("suite_refs") && e.includes("local_peer_runner.py")),
+    `expected missing suite_refs error, got: ${errors.join("; ")}`
+  );
+});
+
+test("check mode enforces isValidPinnedVersion across all committed manifests under bench/published/", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-unpinned-"));
+  try {
+    seedRepoRefs(tmpDir, checkedInData);
+    const tmpJson = path.join(tmpDir, "docs", "parity", "harness.json");
+    const tmpMd = path.join(tmpDir, "docs", "parity", "harness.md");
+    fs.mkdirSync(path.dirname(tmpJson), { recursive: true });
+    fs.writeFileSync(tmpJson, JSON.stringify(checkedInData, null, 2) + "\n", "utf8");
+    fs.writeFileSync(tmpMd, renderParityMatrixMarkdown(checkedInData), "utf8");
+
+    const runDir = path.join(tmpDir, "bench", "published", "20261219-unpinned-wall");
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(runDir, "summary.json"),
+      JSON.stringify(
+        makePublishedManifest({
+          run_id: "20261219-unpinned-wall",
+          session_id: "20261219-unpinned-wall",
+          tools: {
+            manvi: { label: "MANVI (in-process)", version: "in-process" },
+            "manvi-cli": { label: "MANVI CLI", version: "manvi" },
+          },
+          metrics: [
+            {
+              corpus: "binsearch",
+              stage: "episode_wall",
+              tool: "manvi",
+              unit: "s",
+              n: 2,
+              min: 24.0,
+              median: 24.55,
+              max: 25.1,
+            },
+          ],
+        }),
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const checkRes = runParityMatrix({
+      dataPath: tmpJson,
+      markdownPath: tmpMd,
+      repoRoot: tmpDir,
+      check: true,
+    });
+    assert.equal(checkRes.ok, false);
+    assert.ok(
+      checkRes.errors.some((e) => e.includes("tools.manvi.version") && e.includes("in-process")),
+      `expected unpinned manvi version error, got: ${checkRes.errors.join("; ")}`
+    );
+    assert.ok(
+      checkRes.errors.some((e) => e.includes("tools.manvi-cli.version") && e.includes("manvi")),
+      `expected unpinned manvi-cli version error, got: ${checkRes.errors.join("; ")}`
+    );
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
