@@ -356,6 +356,9 @@ if [[ -n "$BASELINE" && -f "$BASELINE" ]]; then
     --max-starved-fraction 0.0
     --fail-on-regression
   )
+  if (( ALLOW_SHORT_DRY_RUN == 1 )); then
+    compare_args+=(--gate-profile replay)
+  fi
 fi
 
 compare_status=0

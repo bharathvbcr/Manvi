@@ -1782,7 +1782,7 @@ step "Bench — instrument, statistics and cell assembly"
 # zero in it — so the one number that distinguishes a suite that ran from one
 # that did not was the number being discarded. It is read and totalled instead.
 bench_ran=0
-for t in test_stats.py test_pool.py test_external.py test_runtime.py test_compute.py test_tools.py stress_test.py \
+for t in test_stats.py test_pool.py test_gate.py test_external.py test_runtime.py test_compute.py test_tools.py stress_test.py \
          test_gemini_wire.py test_cerebras_wire.py test_local_openai_wire.py test_audit.py selftest.py test_adv_b25.py test_adv_b26.py test_bench_cli.py test_ci_replay_coverage.py test_tool_call_taxonomy.py test_devmap_lift.py test_cloud_study.py paper/test_supplement.py \
          batching/test_batching.py batching2/test_batching2.py; do
   bench_out="$( (cd bench && python3 "$t") 2>&1 )" || { printf '%s\n' "$bench_out" >&2; fail "bench/$t"; }
@@ -1853,6 +1853,7 @@ if [[ -n "$ergonomics_cli" ]]; then
   MH_RESULTS="$replay_tmp/results" python3 bench/compare.py \
     --tag pr-replay \
     --baseline bench/ci/replay-baseline.json \
+    --gate-profile replay \
     --ergonomics-cli "$ergonomics_cli" \
     --ergonomics-dir "$replay_tmp/results" \
     --ergonomics-baseline-json bench/baselines/ergonomics/manvibench-replay-baseline.json \
@@ -1868,12 +1869,14 @@ if [[ -n "$ergonomics_cli" ]]; then
     --max-repair-rate-increase 0.0 \
     --max-starved-fraction 0.0 \
     --fail-on-regression \
+    --fail-on-ergonomics-regression \
     --no-coverage-audit \
     --json-out "$replay_tmp/pr-replay-gate.json" || replay_status=$?
 else
   MH_RESULTS="$replay_tmp/results" python3 bench/compare.py \
     --tag pr-replay \
     --baseline bench/ci/replay-baseline.json \
+    --gate-profile replay \
     --ergonomics-dir "$replay_tmp/results" \
     --ergonomics-baseline-json bench/baselines/ergonomics/manvibench-replay-baseline.json \
     --require-ergonomics \
@@ -1888,14 +1891,39 @@ else
     --max-repair-rate-increase 0.0 \
     --max-starved-fraction 0.0 \
     --fail-on-regression \
+    --fail-on-ergonomics-regression \
     --no-coverage-audit \
     --json-out "$replay_tmp/pr-replay-gate.json" || replay_status=$?
 fi
-rm -rf "$replay_tmp"
 if (( replay_status != 0 )); then
-  fail "offline replay multi-metric regression gate failed (exit ${replay_status})"
+  rm -rf "$replay_tmp"
+  fail "offline replay multi-metric & ergonomics regression gate failed (exit ${replay_status})"
 fi
-printf '    covered: 19 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py multi-metric, completeness, decoding & transcript ergonomics gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate, starved_fraction, calls_to_first_useful_answer, wrong_tool_rate, grep_fallback_rate, tool_output_tokens)\n'
+# Self-contained ergonomics gate verification: confirm a regressed copy of
+# bench/baselines/ergonomics/manvibench-replay-baseline.json fails closed (exit 1)
+# without requiring any external binary.
+erg_reg_json="$replay_tmp/ergonomics-regressed.json"
+python3 - "$erg_reg_json" <<'PY'
+import json, sys
+with open("bench/baselines/ergonomics/manvibench-replay-baseline.json", encoding="utf-8") as f:
+    doc = json.load(f)
+doc["summary"]["wrong_tool_rate"]["mean"] = 0.25
+doc["summary"]["wrong_tool_rate"]["ci95"] = [0.25, 0.25]
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump(doc, f)
+PY
+erg_neg_status=0
+MH_RESULTS="$replay_tmp/results" python3 bench/compare.py \
+  --tag pr-replay \
+  --ergonomics-json "$erg_reg_json" \
+  --ergonomics-baseline bench/baselines/ergonomics/manvibench-replay-baseline.json \
+  --fail-on-ergonomics-regression \
+  --no-coverage-audit >/dev/null 2>&1 || erg_neg_status=$?
+rm -rf "$replay_tmp"
+if (( erg_neg_status != 1 )); then
+  fail "offline replay ergonomics gate did not fail closed on synthetic regression (exit ${erg_neg_status})"
+fi
+printf '    covered: 19 of 19 tasks x 2-repeat offline manvibench replay sweep + compare.py (--gate-profile replay) multi-metric, completeness, decoding & transcript ergonomics gate (pass_rate, prompt_tokens, output_tokens, wall_s, tool_errors, malformed_rate, fallback_rate, repair_rate, starved_fraction, calls_to_first_useful_answer, wrong_tool_rate, grep_fallback_rate, tool_output_tokens)\n'
 fi # end leg bench
 
 if [[ -n "$LEG" ]] && (( STEPS_RUN == 0 )); then
