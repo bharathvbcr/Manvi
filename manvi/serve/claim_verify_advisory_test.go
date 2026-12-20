@@ -11,20 +11,23 @@ import (
 )
 
 // TestClaimVerifyAdvisoryTelemetryNeverMutatesVerifyOutcomes confirms that
-// enabling MANVI_EXP_CLAIM_VERIFY emits advisory telemetry only and never
-// alters blocking work.verify.task outcomes (passed, failed, degraded) or
-// serialized VerifyRecord payloads.
+// enabling claim verification emits advisory telemetry only (from both
+// structured claims and extracted final-turn prose) and never alters blocking
+// work.verify.task outcomes (passed, failed, degraded) or serialized
+// VerifyRecord payloads.
 func TestClaimVerifyAdvisoryTelemetryNeverMutatesVerifyOutcomes(t *testing.T) {
 	outcomes := []string{VerifyPassed, VerifyFailed, VerifyDegraded}
 
-	encodeWithFlag := func(flagVal string) []string {
-		t.Setenv(tools.ClaimVerifyEnvVar, flagVal)
-
+	encodeWithClaimVerify := func(enable bool) []string {
 		// Exercise a tool registry with a failing claim verification report.
 		reg := tools.NewRegistry(bus.New())
-		cv, err := reg.EnableClaimVerify(t.TempDir())
-		if err != nil {
-			t.Fatalf("EnableClaimVerify(%q): %v", flagVal, err)
+		var cv *tools.ClaimVerifier
+		if enable {
+			var err error
+			cv, err = reg.EnableClaimVerify(t.TempDir())
+			if err != nil {
+				t.Fatalf("EnableClaimVerify: %v", err)
+			}
 		}
 		if err := reg.Register(tools.Tool{
 			Schema: llm.ToolSchema{
@@ -43,14 +46,12 @@ func TestClaimVerifyAdvisoryTelemetryNeverMutatesVerifyOutcomes(t *testing.T) {
 			Arguments: json.RawMessage(`{"path":"missing.go"}`),
 		})
 		if cv != nil {
-			rep := cv.VerifyClaims([]tools.AgentClaim{
-				{Kind: "file_edit", Path: "fabricated.go"},
-			})
+			rep := cv.VerifyProse("I updated `fabricated.go` and ran `devcouncil_exec` with no errors.")
 			if !rep.AdvisoryOnly {
 				t.Fatalf("expected AdvisoryOnly=true")
 			}
 			if !rep.Flagged {
-				t.Fatalf("expected advisory report to flag fabricated claim")
+				t.Fatalf("expected advisory report to flag fabricated prose claims")
 			}
 		}
 
@@ -88,13 +89,13 @@ func TestClaimVerifyAdvisoryTelemetryNeverMutatesVerifyOutcomes(t *testing.T) {
 		return encoded
 	}
 
-	offEncoded := encodeWithFlag("")
-	onEncoded := encodeWithFlag("1")
+	offEncoded := encodeWithClaimVerify(false)
+	onEncoded := encodeWithClaimVerify(true)
 
 	for i, outcome := range outcomes {
 		if offEncoded[i] != onEncoded[i] {
-			t.Errorf("VerifyRecord for outcome %q differed when %s=1:\noff=%s\non=%s",
-				outcome, tools.ClaimVerifyEnvVar, offEncoded[i], onEncoded[i])
+			t.Errorf("VerifyRecord for outcome %q differed when claim verification enabled:\noff=%s\non=%s",
+				outcome, offEncoded[i], onEncoded[i])
 		}
 	}
 }

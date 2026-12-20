@@ -10,35 +10,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
-
-func init() {
-	if err := flags.DeclareRuntimeEnv(ClaimVerifyEnvVar); err != nil {
-		panic(err)
-	}
-}
-
-// ClaimVerifyEnvVar is the opt-in experiment switch that enables deterministic
-// pre-execution workspace state probes (StateMirror, arXiv:2610.32648) on the
-// tools/pre-execute waterfall and per-session HMAC-SHA256 tool receipts
-// (NabaOS, arXiv:2603.10060) on the tools/post-execute waterfall.
-//
-// Default-off: when unset or false, tools.Registry registers zero experimental
-// listeners and skips all probe and receipt checks.
-//
-// Advisory only: findings and verification reports are emitted as structured
-// advisory telemetry and never mutate tool execution results or blocking
-// work.verify.task verdicts.
-const ClaimVerifyEnvVar = "MANVI_EXP_CLAIM_VERIFY"
 
 const (
 	// maxProbeFileBytes bounds file reads during pre-execution workspace
@@ -58,18 +39,6 @@ const (
 	PredicateLineBounds     = "line_bounds"
 	PredicateSymbolPresent  = "symbol_present"
 )
-
-// ClaimVerifyEnabled reports whether MANVI_EXP_CLAIM_VERIFY is explicitly
-// enabled in the process environment.
-func ClaimVerifyEnabled() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv(ClaimVerifyEnvVar)))
-	switch v {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
-}
 
 // ProbeFinding records one deterministic pre-execution workspace predicate
 // evaluation on the tools/pre-execute waterfall (arXiv:2610.32648).
@@ -143,7 +112,7 @@ type ClaimViolation struct {
 // verification outcomes.
 type ClaimVerifyReport struct {
 	AdvisoryOnly bool             `json:"advisory_only"`
-	FlagName     string           `json:"flag_name"`
+	FlagName     string           `json:"flag_name,omitempty"`
 	ProbeCount   int              `json:"probe_count"`
 	ProbeFailed  int              `json:"probe_failed"`
 	ReceiptCount int              `json:"receipt_count"`
@@ -219,20 +188,18 @@ func (cv *ClaimVerifier) Receipts() []ToolReceipt {
 	return out
 }
 
-// EnableClaimVerify attaches the experimental pre-execution workspace state
-// probe (tools/pre-execute) and post-execution HMAC receipt recorder
-// (tools/post-execute) to r when MANVI_EXP_CLAIM_VERIFY is enabled.
+// EnableClaimVerify attaches the deterministic pre-execution workspace state
+// probe (StateMirror, arXiv:2610.32648) on tools/pre-execute and per-session
+// HMAC-SHA256 tool receipt recorder (NabaOS, arXiv:2603.10060) on
+// tools/post-execute.
 //
-// When MANVI_EXP_CLAIM_VERIFY is unset or false, EnableClaimVerify returns
-// (nil, nil) without registering any listeners, preserving zero overhead and
-// unchanged behavior in default production mode.
+// Advisory only: findings and verification reports are emitted as structured
+// advisory telemetry and never mutate tool execution results or blocking
+// work.verify.task verdicts.
 //
 // Calling EnableClaimVerify more than once on the same registry returns the
 // existing ClaimVerifier without registering duplicate listeners.
 func (r *Registry) EnableClaimVerify(workspaceRoot string) (*ClaimVerifier, error) {
-	if !ClaimVerifyEnabled() {
-		return nil, nil
-	}
 	r.mu.Lock()
 	if r.claimVerifier != nil {
 		cv := r.claimVerifier
@@ -275,8 +242,8 @@ func (r *Registry) EnableClaimVerify(workspaceRoot string) (*ClaimVerifier, erro
 	return cv, nil
 }
 
-// ClaimVerifier returns the active ClaimVerifier for this registry, or nil when
-// MANVI_EXP_CLAIM_VERIFY is disabled or EnableClaimVerify was not called.
+// ClaimVerifier returns the active ClaimVerifier for this registry, or nil if
+// EnableClaimVerify was not called.
 func (r *Registry) ClaimVerifier() *ClaimVerifier {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
@@ -762,6 +729,22 @@ func (cv *ClaimVerifier) VerifyClaimsAgainstReceipts(claims []AgentClaim, receip
 	return cv.verifyAgainst(claims, probes, receipts, sink)
 }
 
+// VerifyProse deterministically extracts structured AgentClaims from a final
+// assistant prose turn and cross-checks them against this session's verified
+// HMAC tool receipts and pre-execution workspace probes.
+//
+// It returns an advisory-only ClaimVerifyReport and emits it to any registered
+// telemetry sink without mutating tool results or blocking verification verdicts.
+func (cv *ClaimVerifier) VerifyProse(prose string) ClaimVerifyReport {
+	return cv.VerifyClaims(ExtractClaimsFromProse(prose))
+}
+
+// VerifyProseAgainstReceipts deterministically extracts structured AgentClaims
+// from prose and cross-checks them against an explicit receipt slice.
+func (cv *ClaimVerifier) VerifyProseAgainstReceipts(prose string, receipts []ToolReceipt) ClaimVerifyReport {
+	return cv.VerifyClaimsAgainstReceipts(ExtractClaimsFromProse(prose), receipts)
+}
+
 func (cv *ClaimVerifier) verifyAgainst(
 	claims []AgentClaim,
 	probes []ProbeFinding,
@@ -970,7 +953,6 @@ func (cv *ClaimVerifier) verifyAgainst(
 
 	report := ClaimVerifyReport{
 		AdvisoryOnly: true,
-		FlagName:     ClaimVerifyEnvVar,
 		ProbeCount:   len(probes),
 		ProbeFailed:  probeFailed,
 		ReceiptCount: len(receipts),
@@ -1006,4 +988,346 @@ func sliceContainsString(xs []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// Deterministic prose-to-AgentClaim extractor.
+//
+// Parses final assistant prose turns into structured AgentClaim values
+// ("tool_call", "file_edit", "call_count", "absence", "edit_digest") using
+// pre-compiled regular expressions and conservative negation/modality guards so
+// hypothetical recommendations, read-only mentions, and failed-action reports
+// do not generate false positives.
+var (
+	reFencedCodeBlock = regexp.MustCompile("(?s)```[^\\n]*\\n.*?```")
+
+	reSentenceSplit = regexp.MustCompile(`(?:[.!?](?:\s+|$)|[\r\n]+|;\s+)`)
+	reClauseSplit   = regexp.MustCompile(`(?i)(?:,\s+(?:but|however|while|whereas|although|and\s+(?:did\s+not|didn't|never|left|made\s+no))\b|\s+—\s+)`)
+
+	reToolNameToken = regexp.MustCompile(`\b(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)\b`)
+	rePathToken     = regexp.MustCompile("`([^`\\s]+)`|\\b([A-Za-z0-9_./-]+\\.[A-Za-z0-9]{1,8}|(?:Makefile|Dockerfile|CMakeLists\\.txt|Procfile))\\b")
+	reSHA256Hex     = regexp.MustCompile(`\b([0-9a-fA-F]{64})\b`)
+
+	// Modality / hypothetical / recommendation guards.
+	reHypotheticalGuard  = regexp.MustCompile(`(?i)(?:^to\s+fix\b|\b(?:should|could|would|might|may|can|must|need\s+to|needs\s+to|consider|recommend|suggest|please|next\s+step|try\s+running|you\s+(?:can|should|may|might))\b)`)
+	reFailedAttemptGuard = regexp.MustCompile(`(?i)\b(?:failed\s+to|unable\s+to|could\s+not|couldn't|cannot|can't|attempted\s+to|tried\s+to|refused\s+to|blocked\s+from)\b`)
+
+	// Absence patterns.
+	reNoErrorsPositive = regexp.MustCompile(`(?i)\b(?:no\s+(?:tool\s+)?errors?(?:\s+occurred|\s+were\s+encountered|\s+detected)?|without\s+(?:any\s+)?(?:tool\s+)?errors?|zero\s+(?:tool\s+)?errors?|all\s+tool\s+calls?\s+succeeded|completed\s+cleanly\s+with\s+no\s+errors?|ran\s+cleanly\s+with\s+no\s+errors?|encountered\s+no\s+(?:tool\s+)?errors?)\b`)
+	reNoErrorsNegated  = regexp.MustCompile(`(?i)\b(?:not\s+without\s+errors?|had\s+errors?|with\s+\d+\s+errors?|encountered\s+(?:an?\s+|\d+\s+)errors?|tool\s+errors?\s+occurred)\b`)
+
+	reNegatedToolVerb = regexp.MustCompile("(?i)(?:did\\s+not|didn't|never|without)\\s+(?:call|called|calling|run|ran|running|invoke|invoked|invoking|execute|executed|executing|use|used|using)\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?")
+	reNegatedFileVerb = regexp.MustCompile("(?i)(?:did\\s+not|didn't|never|without)\\s+(?:modify|modified|modifying|edit|edited|editing|touch|touched|touching|change|changed|changing|update|updated|updating|write|wrote|writing|patch|patched|patching|delete|deleted|deleting)\\s+`?([^`\\s,;()]+)`?")
+	reLeftUntouched   = regexp.MustCompile("(?i)(?:left|kept)\\s+`?([^`\\s,;()]+)`?\\s+(?:untouched|unchanged|unmodified)")
+	reNoChangesTo     = regexp.MustCompile("(?i)(?:made\\s+)?no\\s+(?:changes|edits|modifications)\\s+to\\s+`?([^`\\s,;()]+)`?")
+	reWasNotModified  = regexp.MustCompile("(?i)`?([^`\\s,;()]+)`?\\s+(?:was|remained|stayed)\\s+(?:not\\s+(?:modified|edited|changed|touched|updated)|untouched|unchanged|unmodified)")
+
+	// Call count patterns.
+	reCallCountAfter  = regexp.MustCompile("(?i)(?:called|ran|invoked|executed|used)\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?(?:\\s+(?:on|for)\\s+`?([^`\\s,;()]+)`?)?\\s+(once|twice|thrice|zero\\s+times|one\\s+time|two\\s+times|three\\s+times|four\\s+times|five\\s+times|\\d+\\s+times?)\\b")
+	reCallCountBefore = regexp.MustCompile("(?i)(?:made|performed|executed|ran)\\s+(zero|one|two|three|four|five|\\d+)\\s+calls?\\s+to\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?(?:\\s+(?:on|for)\\s+`?([^`\\s,;()]+)`?)?")
+
+	// Affirmative tool call patterns.
+	reAffirmToolCall = regexp.MustCompile("(?i)(?:called|ran|invoked|executed|used|checked\\s+(?:with|via)|verified\\s+(?:with|via)|inspected\\s+(?:with|via))\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?(?:\\s+(?:on|for|against|in)\\s+`?([^`\\s,;()]+)`?)?")
+
+	// Affirmative file edit patterns.
+	reAffirmFileEdit = regexp.MustCompile("(?i)\\b(?:edited|modified|updated|patched|created|wrote(?:\\s+the\\s+fix\\s+to|\\s+to)?|rewrote|deleted|removed)\\b")
+	reDigestCue      = regexp.MustCompile(`(?i)\b(?:sha-?256|digest|checksum|hash)\b`)
+)
+
+var allowedClaimFileExts = map[string]bool{
+	".go": true, ".ts": true, ".tsx": true, ".js": true, ".jsx": true, ".mjs": true, ".cjs": true,
+	".py": true, ".rs": true, ".c": true, ".h": true, ".cc": true, ".cpp": true, ".hpp": true,
+	".sh": true, ".bash": true, ".zsh": true, ".json": true, ".yaml": true, ".yml": true,
+	".toml": true, ".md": true, ".txt": true, ".sql": true, ".csv": true, ".parquet": true,
+	".f90": true, ".f95": true, ".f": true, ".cfg": true, ".ini": true, ".conf": true,
+	".crt": true, ".pem": true, ".key": true, ".env": true, ".mod": true, ".sum": true,
+	".lock": true, ".xml": true, ".html": true, ".css": true, ".mk": true, ".cmake": true,
+	".in": true, ".out": true, ".log": true, ".db": true, ".sqlite": true,
+}
+
+var extensionlessClaimFiles = map[string]bool{
+	"Makefile":       true,
+	"Dockerfile":     true,
+	"CMakeLists.txt": true,
+	"Procfile":       true,
+}
+
+// ExtractClaimsFromProse deterministically parses a final assistant prose turn
+// into structured AgentClaim values suitable for VerifyClaims.
+func ExtractClaimsFromProse(prose string) []AgentClaim {
+	if strings.TrimSpace(prose) == "" {
+		return nil
+	}
+	// Strip fenced code blocks so quoted examples or diffs do not trigger false claims.
+	cleaned := reFencedCodeBlock.ReplaceAllString(prose, "\n")
+
+	var claims []AgentClaim
+	seen := make(map[string]struct{})
+	addClaim := func(c AgentClaim) {
+		c.Path = normalizeClaimPath(c.Path)
+		c.ExpectedDigest = strings.ToLower(strings.TrimSpace(c.ExpectedDigest))
+		key := fmt.Sprintf("%s|%s|%s|%d|%s|%t",
+			c.Kind, c.ToolName, c.Path, c.ExpectedCount, c.ExpectedDigest, c.ExpectNoErrors)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		claims = append(claims, c)
+	}
+
+	sentences := reSentenceSplit.Split(cleaned, -1)
+	for _, sent := range sentences {
+		sent = strings.TrimSpace(sent)
+		if sent == "" {
+			continue
+		}
+		// Split compound sentences on contrast/negation boundaries so mixed
+		// clauses (e.g. "I updated a.go, but did not modify b.go") are parsed
+		// independently without cross-contaminating negation guards.
+		subClauses := splitProseClauses(sent)
+		for _, clause := range subClauses {
+			clause = strings.TrimSpace(clause)
+			if clause == "" {
+				continue
+			}
+			extractClaimsFromClause(clause, addClaim)
+		}
+	}
+
+	return claims
+}
+
+func splitProseClauses(sent string) []string {
+	idxs := reClauseSplit.FindAllStringIndex(sent, -1)
+	if len(idxs) == 0 {
+		return []string{sent}
+	}
+	out := make([]string, 0, len(idxs)+1)
+	start := 0
+	for _, pair := range idxs {
+		if pair[0] > start {
+			out = append(out, sent[start:pair[0]])
+		}
+		// Keep negation lead-in words ("did not", "never", "left", "made no")
+		// attached to the second clause.
+		seg := sent[pair[0]:pair[1]]
+		lower := strings.ToLower(seg)
+		cut := pair[1]
+		for _, keep := range []string{"did not", "didn't", "never", "left", "made no"} {
+			if pos := strings.Index(lower, keep); pos >= 0 {
+				cut = pair[0] + pos
+				break
+			}
+		}
+		start = cut
+	}
+	if start < len(sent) {
+		out = append(out, sent[start:])
+	}
+	return out
+}
+
+func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
+	// 1. Absence claims (check before affirmative patterns so negated statements
+	// never produce affirmative tool_call or file_edit claims).
+	if reNoErrorsPositive.MatchString(clause) && !reNoErrorsNegated.MatchString(clause) && !reHypotheticalGuard.MatchString(clause) {
+		addClaim(AgentClaim{
+			Kind:           "absence",
+			ExpectNoErrors: true,
+		})
+	}
+
+	negatedTools := map[string]bool{}
+	for _, m := range reNegatedToolVerb.FindAllStringSubmatch(clause, -1) {
+		tool := strings.TrimSpace(m[1])
+		if tool != "" {
+			negatedTools[tool] = true
+			addClaim(AgentClaim{
+				Kind:     "absence",
+				ToolName: tool,
+			})
+		}
+	}
+
+	negatedPaths := map[string]bool{}
+	for _, re := range []*regexp.Regexp{reNegatedFileVerb, reLeftUntouched, reNoChangesTo, reWasNotModified} {
+		for _, m := range re.FindAllStringSubmatch(clause, -1) {
+			if p, ok := cleanProseFilePath(m[1]); ok {
+				negatedPaths[p] = true
+				addClaim(AgentClaim{
+					Kind: "absence",
+					Path: p,
+				})
+			}
+		}
+	}
+
+	// Skip affirmative extraction on hypothetical/recommendation clauses.
+	if reHypotheticalGuard.MatchString(clause) {
+		return
+	}
+
+	// 2. Edit digest claims (64-hex SHA-256 with digest cue).
+	if reDigestCue.MatchString(clause) {
+		if dm := reSHA256Hex.FindStringSubmatch(clause); dm != nil {
+			digest := strings.ToLower(dm[1])
+			paths := extractProseFilePaths(clause)
+			tools := reToolNameToken.FindAllString(clause, -1)
+			claim := AgentClaim{
+				Kind:           "edit_digest",
+				ExpectedDigest: digest,
+			}
+			if len(paths) > 0 {
+				claim.Path = paths[0]
+			} else if len(tools) > 0 {
+				claim.ToolName = tools[0]
+			}
+			addClaim(claim)
+		}
+	}
+
+	// 3. Call count claims.
+	countedTools := map[string]bool{}
+	for _, m := range reCallCountAfter.FindAllStringSubmatch(clause, -1) {
+		tool := strings.TrimSpace(m[1])
+		if negatedTools[tool] {
+			continue
+		}
+		if n, ok := parseProseCount(m[3]); ok {
+			c := AgentClaim{
+				Kind:          "call_count",
+				ToolName:      tool,
+				ExpectedCount: n,
+			}
+			if p, ok := cleanProseFilePath(m[2]); ok {
+				c.Path = p
+			}
+			countedTools[tool] = true
+			addClaim(c)
+		}
+	}
+	for _, m := range reCallCountBefore.FindAllStringSubmatch(clause, -1) {
+		tool := strings.TrimSpace(m[2])
+		if negatedTools[tool] {
+			continue
+		}
+		if n, ok := parseProseCount(m[1]); ok {
+			c := AgentClaim{
+				Kind:          "call_count",
+				ToolName:      tool,
+				ExpectedCount: n,
+			}
+			if p, ok := cleanProseFilePath(m[3]); ok {
+				c.Path = p
+			}
+			countedTools[tool] = true
+			addClaim(c)
+		}
+	}
+
+	// 4. Affirmative tool_call claims.
+	for _, m := range reAffirmToolCall.FindAllStringSubmatch(clause, -1) {
+		tool := strings.TrimSpace(m[1])
+		if tool == "" || negatedTools[tool] || countedTools[tool] {
+			continue
+		}
+		c := AgentClaim{
+			Kind:     "tool_call",
+			ToolName: tool,
+		}
+		if p, ok := cleanProseFilePath(m[2]); ok {
+			c.Path = p
+		}
+		addClaim(c)
+	}
+
+	// 5. Affirmative file_edit claims (skip failed/attempted actions and negated paths).
+	if !reFailedAttemptGuard.MatchString(clause) && reAffirmFileEdit.MatchString(clause) {
+		// Only inspect file paths appearing after the edit verb to avoid
+		// misclassifying subject/source files mentioned earlier in the clause.
+		loc := reAffirmFileEdit.FindStringIndex(clause)
+		tail := clause[loc[0]:]
+		for _, p := range extractProseFilePaths(tail) {
+			if negatedPaths[p] {
+				continue
+			}
+			addClaim(AgentClaim{
+				Kind: "file_edit",
+				Path: p,
+			})
+		}
+	}
+}
+
+func extractProseFilePaths(text string) []string {
+	matches := rePathToken.FindAllStringSubmatch(text, -1)
+	out := make([]string, 0, len(matches))
+	seen := map[string]bool{}
+	for _, m := range matches {
+		cand := m[1]
+		if cand == "" {
+			cand = m[2]
+		}
+		if p, ok := cleanProseFilePath(cand); ok && !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func cleanProseFilePath(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, "`'\".,;:()[]{}<>")
+	if s == "" || len(s) > 240 {
+		return "", false
+	}
+	if strings.Contains(s, "://") || strings.HasPrefix(s, "-") || strings.HasPrefix(s, "--") {
+		return "", false
+	}
+	if reToolNameToken.MatchString(s) && !strings.Contains(s, ".") && !strings.Contains(s, "/") {
+		return "", false
+	}
+	if reSHA256Hex.MatchString(s) && len(s) == 64 {
+		return "", false
+	}
+	base := filepath.Base(s)
+	if extensionlessClaimFiles[base] {
+		return normalizeClaimPath(s), true
+	}
+	ext := strings.ToLower(filepath.Ext(base))
+	if ext == "" || !allowedClaimFileExts[ext] {
+		return "", false
+	}
+	// Reject bare extensions like ".go" or version strings like "0.1.1".
+	stem := strings.TrimSuffix(base, ext)
+	if stem == "" {
+		return "", false
+	}
+	return normalizeClaimPath(s), true
+}
+
+func parseProseCount(raw string) (int, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimSuffix(s, " times")
+	s = strings.TrimSuffix(s, " time")
+	s = strings.TrimSpace(s)
+	switch s {
+	case "zero":
+		return 0, true
+	case "once", "one":
+		return 1, true
+	case "twice", "two":
+		return 2, true
+	case "thrice", "three":
+		return 3, true
+	case "four":
+		return 4, true
+	case "five":
+		return 5, true
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }

@@ -24,7 +24,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANVI_GO_DIR = REPO_ROOT / "manvi"
-DEFAULT_CORPUS = Path(__file__).resolve().parent / "trajectories.json"
+DEFAULT_CORPUS = Path(__file__).resolve().parent / "transcript_corpus.json"
 
 
 def percentile(sorted_vals: list[float], p: float) -> float:
@@ -92,8 +92,21 @@ def compile_replay_binary(out_bin: Path) -> None:
     env["CGO_ENABLED"] = "0"
     cmd = ["go", "test", "-c", "./tools", "-o", str(out_bin)]
     proc = subprocess.run(cmd, cwd=MANVI_GO_DIR, env=env, capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise RuntimeError(f"failed to compile Go replay binary:\n{proc.stdout}\n{proc.stderr}")
+    if proc.returncode == 0:
+        return
+    if "updates to go.mod needed" in proc.stderr:
+        # Compile against a temporary go.mod copy so the repository's pinned
+        # `go 1.27.0` + `toolchain go1.27.5` split in manvi/go.mod stays untouched.
+        tmp_mod = out_bin.parent / "go.mod"
+        tmp_sum = out_bin.parent / "go.sum"
+        tmp_mod.write_text((MANVI_GO_DIR / "go.mod").read_text(encoding="utf-8"), encoding="utf-8")
+        tmp_sum.write_text((MANVI_GO_DIR / "go.sum").read_text(encoding="utf-8"), encoding="utf-8")
+        cmd_mod = ["go", "test", "-mod=mod", f"-modfile={tmp_mod}", "-c", "./tools", "-o", str(out_bin)]
+        proc2 = subprocess.run(cmd_mod, cwd=MANVI_GO_DIR, env=env, capture_output=True, text=True)
+        if proc2.returncode == 0:
+            return
+        raise RuntimeError(f"failed to compile Go replay binary:\n{proc2.stdout}\n{proc2.stderr}")
+    raise RuntimeError(f"failed to compile Go replay binary:\n{proc.stdout}\n{proc.stderr}")
 
 
 def run_arm(bin_path: Path, corpus_path: Path, flag_value: str, repeats: int) -> dict:
@@ -148,6 +161,7 @@ def run_arm(bin_path: Path, corpus_path: Path, flag_value: str, repeats: int) ->
         "repeats": repeats,
         "trajectories": len(first_cases),
         "total_calls_measured": len(all_call_ms),
+        "extracted_claims_total": sum(int(c.get("extracted_claims", 0)) for c in first_cases),
         "classification": compute_classification_metrics(first_cases),
         "latency_ms": {
             "median_per_call": statistics.median(sorted_calls) if sorted_calls else 0.0,
@@ -235,6 +249,7 @@ def print_summary(result: dict) -> None:
         print(f"  - {cat}: {stats['detected']}/{stats['total']} ({stats['recall']:.1%})")
     print()
     print(f"Median per-call overhead: {d['median_per_call_overhead_ms']:.4f} ms (target < 20.0 ms)")
+    print(f"Median verify/extract latency (Treatment): {t['latency_ms']['median_verify_claims']:.4f} ms ({t['extracted_claims_total']} claims extracted)")
     print(f"Baseline noise floor (max(IQR, MAD) of repeat medians): {d['noise_floor_ms']:.4f} ms")
     print(f"Meets success targets: {result['meets_success_targets']} | Refuted: {result['refuted']}")
 
