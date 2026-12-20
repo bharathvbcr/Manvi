@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry"
 )
@@ -136,6 +137,9 @@ type HostResourceDirective struct {
 	Tier                   ResourceTier `json:"tier"`
 	Message                string       `json:"message"`
 	RecommendedMaxParallel int          `json:"recommended_max_parallel,omitempty"`
+	Reasons                []string     `json:"reasons,omitempty"`
+	RecommendedFlags       []string     `json:"recommended_flags,omitempty"`
+	ForgeOffloadStatus     string       `json:"forge_offload_status,omitempty"`
 }
 
 // HostResourceStatusResult is host.resources.status's cached inline answer.
@@ -155,11 +159,14 @@ type HostResourceStatusResult struct {
 
 // HostResourceDirectivesResult is host.resources.directives's cached inline answer.
 type HostResourceDirectivesResult struct {
-	Tier             ResourceTier            `json:"tier"`
-	Directives       []HostResourceDirective `json:"directives"`
-	Codes            []string                `json:"codes,omitempty"`
-	Hint             string                  `json:"hint,omitempty"`
-	PauseNewLaunches bool                    `json:"pause_new_launches"`
+	Tier               ResourceTier            `json:"tier"`
+	Directives         []HostResourceDirective `json:"directives"`
+	Codes              []string                `json:"codes,omitempty"`
+	Hint               string                  `json:"hint,omitempty"`
+	Reasons            []string                `json:"reasons,omitempty"`
+	RecommendedFlags   []string                `json:"recommended_flags,omitempty"`
+	ForgeOffloadStatus string                  `json:"forge_offload_status,omitempty"`
+	PauseNewLaunches   bool                    `json:"pause_new_launches"`
 }
 
 // HostResourceThresholds configures when host metrics enter elevated or severe
@@ -286,37 +293,145 @@ func ClassifyHostResources(sample HostResourceSample, th HostResourceThresholds)
 	return cls.Tier, cls.Readings, cls.Reasons, cls.Missing
 }
 
-func directivesForTier(tier ResourceTier) ([]HostResourceDirective, []string, string) {
+func recommendedParallelFlags(maxParallel int) []string {
+	if maxParallel <= 0 {
+		maxParallel = 1
+	}
+	return []string{
+		fmt.Sprintf("GOFLAGS=-p=%d", maxParallel),
+		fmt.Sprintf("CARGO_BUILD_JOBS=%d", maxParallel),
+		fmt.Sprintf("MAKEFLAGS=-j%d", maxParallel),
+	}
+}
+
+func sanitizeDirectiveLine(raw string) string {
+	var line string
+	for _, candidate := range strings.Split(strings.ReplaceAll(raw, "\r", "\n"), "\n") {
+		if trimmed := strings.TrimSpace(candidate); trimmed != "" {
+			line = trimmed
+			break
+		}
+	}
+	if line == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(line), 160))
+	prevSpace := false
+	for _, r := range line {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	cleaned := strings.TrimSpace(b.String())
+	if len(cleaned) > 160 {
+		cleaned = strings.TrimSpace(cleaned[:157]) + "..."
+	}
+	return cleaned
+}
+
+func sanitizeDirectiveReasons(reasons []string) []string {
+	if len(reasons) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(reasons))
+	for _, r := range reasons {
+		if clean := sanitizeDirectiveLine(r); clean != "" {
+			out = append(out, clean)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func formatDirectiveMessage(base string, reasons, flags []string, forgeStatus string) string {
+	var b strings.Builder
+	b.WriteString(base)
+	if len(reasons) > 0 {
+		b.WriteString(" Reasons: ")
+		b.WriteString(strings.Join(reasons, "; "))
+		b.WriteByte('.')
+	}
+	if len(flags) > 0 {
+		b.WriteString(" Recommended flags: ")
+		b.WriteString(strings.Join(flags, ", "))
+		b.WriteByte('.')
+	}
+	if forgeStatus != "" {
+		b.WriteString(" Forge offload: ")
+		b.WriteString(forgeStatus)
+		b.WriteByte('.')
+	}
+	return b.String()
+}
+
+func directivesForTier(tier ResourceTier, reasons []string, forgeStatus string) ([]HostResourceDirective, []string, string, []string) {
+	cleanReasons := sanitizeDirectiveReasons(reasons)
+	cleanForge := sanitizeDirectiveLine(forgeStatus)
 	switch tier {
 	case ResourceTierElevated:
-		hint := "Host resource pressure is elevated; reduce build/test parallelism and avoid spawning extra concurrent tools."
+		const maxParallel = 1
+		flags := recommendedParallelFlags(maxParallel)
+		hint := formatDirectiveMessage(
+			"Host resource pressure is elevated; reduce build/test parallelism and avoid spawning extra concurrent tools.",
+			cleanReasons, flags, cleanForge,
+		)
 		dirs := []HostResourceDirective{
 			{
 				Code:                   DirectiveThrottleConcurrency,
 				Tier:                   ResourceTierElevated,
 				Message:                hint,
-				RecommendedMaxParallel: 1,
+				RecommendedMaxParallel: maxParallel,
+				Reasons:                slices.Clone(cleanReasons),
+				RecommendedFlags:       slices.Clone(flags),
+				ForgeOffloadStatus:     cleanForge,
 			},
 		}
-		return dirs, []string{DirectiveThrottleConcurrency}, hint
+		return dirs, []string{DirectiveThrottleConcurrency}, hint, flags
 	case ResourceTierSevere:
-		hint := "Host resource pressure is severe; new session launches are paused and active turns should minimize concurrency."
+		const maxParallel = 1
+		flags := recommendedParallelFlags(maxParallel)
+		hint := formatDirectiveMessage(
+			"Host resource pressure is severe; new session launches are paused and active turns should minimize concurrency.",
+			cleanReasons, flags, cleanForge,
+		)
+		pauseMsg := formatDirectiveMessage(
+			"Host resource pressure is severe; new session launches are paused until pressure clears.",
+			cleanReasons, nil, cleanForge,
+		)
+		throttleMsg := formatDirectiveMessage(
+			"Host resource pressure is severe; minimize concurrency and avoid memory- or disk-intensive operations.",
+			cleanReasons, flags, cleanForge,
+		)
 		dirs := []HostResourceDirective{
 			{
-				Code:    DirectivePauseNewLaunches,
-				Tier:    ResourceTierSevere,
-				Message: "Host resource pressure is severe; new session launches are paused until pressure clears.",
+				Code:               DirectivePauseNewLaunches,
+				Tier:               ResourceTierSevere,
+				Message:            pauseMsg,
+				Reasons:            slices.Clone(cleanReasons),
+				ForgeOffloadStatus: cleanForge,
 			},
 			{
 				Code:                   DirectiveThrottleConcurrency,
 				Tier:                   ResourceTierSevere,
-				Message:                "Host resource pressure is severe; minimize concurrency and avoid memory- or disk-intensive operations.",
-				RecommendedMaxParallel: 1,
+				Message:                throttleMsg,
+				RecommendedMaxParallel: maxParallel,
+				Reasons:                slices.Clone(cleanReasons),
+				RecommendedFlags:       slices.Clone(flags),
+				ForgeOffloadStatus:     cleanForge,
 			},
 		}
-		return dirs, []string{DirectivePauseNewLaunches, DirectiveThrottleConcurrency}, hint
+		return dirs, []string{DirectivePauseNewLaunches, DirectiveThrottleConcurrency}, hint, flags
 	default:
-		return []HostResourceDirective{}, nil, ""
+		return []HostResourceDirective{}, nil, "", nil
 	}
 }
 
@@ -347,6 +462,8 @@ type HostResourceSteward struct {
 	lastObservedMS int64
 	// memguard reports the memguard client's state into Status (under mu).
 	memguard func() MemguardStatus
+	// forgeStatus reports cached Forge offload availability into Directives (under mu).
+	forgeStatus func() ForgeStatus
 }
 
 // SetMemguardStatusSource makes Status report the memguard client's state, so
@@ -359,6 +476,46 @@ func (s *HostResourceSteward) SetMemguardStatusSource(fn func() MemguardStatus) 
 	s.mu.Lock()
 	s.memguard = fn
 	s.mu.Unlock()
+}
+
+// SetForgeStatusSource configures how the steward reads cached Forge offload
+// availability without performing synchronous SSH or network probes.
+func (s *HostResourceSteward) SetForgeStatusSource(fn func() ForgeStatus) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.forgeStatus = fn
+	s.mu.Unlock()
+}
+
+func formatForgeOffloadStatus(st ForgeStatus) string {
+	if st.Available {
+		if tier := sanitizeDirectiveLine(st.Tier); tier != "" {
+			return fmt.Sprintf("available (tier %s)", tier)
+		}
+		return "available"
+	}
+	if reason := sanitizeDirectiveLine(st.Reason); reason != "" {
+		return "unavailable: " + reason
+	}
+	return "unavailable"
+}
+
+func (s *HostResourceSteward) readForgeOffloadStatus(now time.Time) string {
+	if s == nil {
+		return ""
+	}
+	s.mu.RLock()
+	fn := s.forgeStatus
+	s.mu.RUnlock()
+	if fn != nil {
+		return formatForgeOffloadStatus(fn())
+	}
+	if !ForgeOffloadEnabled() {
+		return "disabled"
+	}
+	return formatForgeOffloadStatus(ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge))
 }
 
 // NewHostResourceSteward constructs an embedded host resource steward. Unless
@@ -520,6 +677,7 @@ func (s *HostResourceSteward) Observe(sample HostResourceSample) HostResourceSta
 		sample.SampledAtUnixMS = s.now().UnixMilli()
 	}
 	snap := sample.ToSnapshot()
+	forgeStatus := s.readForgeOffloadStatus(s.now())
 
 	s.mu.Lock()
 	if sample.SampledAtUnixMS > s.lastObservedMS {
@@ -527,7 +685,8 @@ func (s *HostResourceSteward) Observe(sample HostResourceSample) HostResourceSta
 	}
 	obs := s.gov.Observe(snap)
 	sampleCopy := cloneSample(sample, obs.Missing)
-	directives, codes, hint := directivesForTier(obs.Tier)
+	cleanReasons := sanitizeDirectiveReasons(obs.Reasons)
+	directives, codes, hint, recFlags := directivesForTier(obs.Tier, cleanReasons, forgeStatus)
 	status := HostResourceStatusResult{
 		Active:         true,
 		Tier:           obs.Tier,
@@ -539,11 +698,14 @@ func (s *HostResourceSteward) Observe(sample HostResourceSample) HostResourceSta
 		Directives:     directives,
 	}
 	dirs := HostResourceDirectivesResult{
-		Tier:             obs.Tier,
-		Directives:       directives,
-		Codes:            codes,
-		Hint:             hint,
-		PauseNewLaunches: obs.Tier == ResourceTierSevere,
+		Tier:               obs.Tier,
+		Directives:         directives,
+		Codes:              codes,
+		Hint:               hint,
+		Reasons:            cleanReasons,
+		RecommendedFlags:   recFlags,
+		ForgeOffloadStatus: forgeStatus,
+		PauseNewLaunches:   obs.Tier == ResourceTierSevere,
 	}
 	s.status = status
 	s.dirs = dirs
@@ -665,6 +827,25 @@ func cloneSample(s HostResourceSample, missing []string) HostResourceSample {
 	}
 }
 
+func cloneDirectives(in []HostResourceDirective) []HostResourceDirective {
+	if in == nil {
+		return nil
+	}
+	out := make([]HostResourceDirective, len(in))
+	for i, d := range in {
+		out[i] = HostResourceDirective{
+			Code:                   d.Code,
+			Tier:                   d.Tier,
+			Message:                d.Message,
+			RecommendedMaxParallel: d.RecommendedMaxParallel,
+			Reasons:                slices.Clone(d.Reasons),
+			RecommendedFlags:       slices.Clone(d.RecommendedFlags),
+			ForgeOffloadStatus:     d.ForgeOffloadStatus,
+		}
+	}
+	return out
+}
+
 func cloneStatusResult(st HostResourceStatusResult) HostResourceStatusResult {
 	readings := make([]HostResourceReading, len(st.Readings))
 	for i, r := range st.Readings {
@@ -683,17 +864,20 @@ func cloneStatusResult(st HostResourceStatusResult) HostResourceStatusResult {
 		Readings:       readings,
 		Reasons:        slices.Clone(st.Reasons),
 		MissingSensors: slices.Clone(st.MissingSensors),
-		Directives:     slices.Clone(st.Directives),
+		Directives:     cloneDirectives(st.Directives),
 	}
 }
 
 func cloneDirectivesResult(d HostResourceDirectivesResult) HostResourceDirectivesResult {
 	return HostResourceDirectivesResult{
-		Tier:             d.Tier,
-		Directives:       slices.Clone(d.Directives),
-		Codes:            slices.Clone(d.Codes),
-		Hint:             d.Hint,
-		PauseNewLaunches: d.PauseNewLaunches,
+		Tier:               d.Tier,
+		Directives:         cloneDirectives(d.Directives),
+		Codes:              slices.Clone(d.Codes),
+		Hint:               d.Hint,
+		Reasons:            slices.Clone(d.Reasons),
+		RecommendedFlags:   slices.Clone(d.RecommendedFlags),
+		ForgeOffloadStatus: d.ForgeOffloadStatus,
+		PauseNewLaunches:   d.PauseNewLaunches,
 	}
 }
 

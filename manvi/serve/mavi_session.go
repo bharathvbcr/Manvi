@@ -108,15 +108,16 @@ type MaviPollParams struct {
 
 // MaviEvent is a wire-safe projection of codingagent.Event for Mavi streaming.
 type MaviEvent struct {
-	TurnID           string               `json:"turn_id,omitempty"`
-	Text             string               `json:"text,omitempty"`
-	Status           string               `json:"status,omitempty"`
-	ResolvedID       string               `json:"resolved_id,omitempty"`
-	CancelledID      string               `json:"cancelled_id,omitempty"`
-	Tools            []codingagent.Tool   `json:"tools,omitempty"`
-	Request          *MaviApprovalRequest `json:"request,omitempty"`
-	CostUSD          float64              `json:"cost_usd,omitempty"`
-	TruncatedBySteps bool                 `json:"truncated_by_steps,omitempty"`
+	TurnID           string                        `json:"turn_id,omitempty"`
+	Text             string                        `json:"text,omitempty"`
+	Status           string                        `json:"status,omitempty"`
+	ResolvedID       string                        `json:"resolved_id,omitempty"`
+	CancelledID      string                        `json:"cancelled_id,omitempty"`
+	Tools            []codingagent.Tool            `json:"tools,omitempty"`
+	Request          *MaviApprovalRequest          `json:"request,omitempty"`
+	ResourceAdvisory *codingagent.ResourceAdvisory `json:"resource_advisory,omitempty"`
+	CostUSD          float64                       `json:"cost_usd,omitempty"`
+	TruncatedBySteps bool                          `json:"truncated_by_steps,omitempty"`
 }
 
 // MaviApprovalRequest is a wire-safe projection of codingagent.Request.
@@ -131,22 +132,25 @@ type MaviApprovalRequest struct {
 
 // MaviPollResult returns buffered events, liveness, and supervisor telemetry.
 type MaviPollResult struct {
-	Events             []MaviEvent           `json:"events"`
-	Pending            []MaviApprovalRequest `json:"pending,omitempty"`
-	Ended              bool                  `json:"ended"`
-	ExitError          string                `json:"exit_error,omitempty"`
-	NextSeq            uint64                `json:"next_seq,omitempty"`
-	HasMore            bool                  `json:"has_more,omitempty"`
-	DroppedEvents      int                   `json:"dropped_events,omitempty"`
-	Stalled            bool                  `json:"stalled,omitempty"`
-	NoProgressSteps    int                   `json:"no_progress_steps,omitempty"`
-	Repeated           bool                  `json:"repeated,omitempty"`
-	TruncatedBySteps   bool                  `json:"truncated_by_steps,omitempty"`
-	CostUSD            float64               `json:"cost_usd,omitempty"`
-	BudgetExceeded     bool                  `json:"budget_exceeded,omitempty"`
-	ResourceTier       ResourceTier          `json:"resource_tier,omitempty"`
-	ResourceDirectives []string              `json:"resource_directives,omitempty"`
-	ResourceHint       string                `json:"resource_hint,omitempty"`
+	Events                   []MaviEvent           `json:"events"`
+	Pending                  []MaviApprovalRequest `json:"pending,omitempty"`
+	Ended                    bool                  `json:"ended"`
+	ExitError                string                `json:"exit_error,omitempty"`
+	NextSeq                  uint64                `json:"next_seq,omitempty"`
+	HasMore                  bool                  `json:"has_more,omitempty"`
+	DroppedEvents            int                   `json:"dropped_events,omitempty"`
+	Stalled                  bool                  `json:"stalled,omitempty"`
+	NoProgressSteps          int                   `json:"no_progress_steps,omitempty"`
+	Repeated                 bool                  `json:"repeated,omitempty"`
+	TruncatedBySteps         bool                  `json:"truncated_by_steps,omitempty"`
+	CostUSD                  float64               `json:"cost_usd,omitempty"`
+	BudgetExceeded           bool                  `json:"budget_exceeded,omitempty"`
+	ResourceTier             ResourceTier          `json:"resource_tier,omitempty"`
+	ResourceDirectives       []string              `json:"resource_directives,omitempty"`
+	ResourceHint             string                `json:"resource_hint,omitempty"`
+	ResourceReasons          []string              `json:"resource_reasons,omitempty"`
+	ResourceRecommendedFlags []string              `json:"resource_recommended_flags,omitempty"`
+	ForgeOffloadStatus       string                `json:"forge_offload_status,omitempty"`
 }
 
 // MaviFingerprintParams requests a read-only worktree fingerprint for dir.
@@ -546,6 +550,7 @@ func (r *ManagedRunner) pumpMaviSession(entry *maviSessionEntry) {
 			ResolvedID:       ev.ResolvedID,
 			CancelledID:      ev.CancelledID,
 			Tools:            ev.Tools,
+			ResourceAdvisory: ev.ResourceAdvisory,
 			CostUSD:          ev.CostUSD,
 			TruncatedBySteps: ev.TruncatedBySteps,
 		}
@@ -800,22 +805,25 @@ func (r *ManagedRunner) MaviPoll(ctx context.Context, raw json.RawMessage) (Mavi
 	}
 	snap := entry.provider.Snapshot()
 	return MaviPollResult{
-		Events:             events,
-		Pending:            pending,
-		Ended:              ended,
-		ExitError:          exitErr,
-		NextSeq:            nextSeq,
-		HasMore:            hasMore,
-		DroppedEvents:      droppedEvents,
-		Stalled:            snap.Stalled,
-		NoProgressSteps:    snap.NoProgressSteps,
-		Repeated:           snap.Repeated,
-		TruncatedBySteps:   snap.TruncatedBySteps,
-		CostUSD:            snap.CostUSD,
-		BudgetExceeded:     snap.BudgetExceeded,
-		ResourceTier:       snap.ResourceTier,
-		ResourceDirectives: snap.ResourceDirectives,
-		ResourceHint:       snap.ResourceHint,
+		Events:                   events,
+		Pending:                  pending,
+		Ended:                    ended,
+		ExitError:                exitErr,
+		NextSeq:                  nextSeq,
+		HasMore:                  hasMore,
+		DroppedEvents:            droppedEvents,
+		Stalled:                  snap.Stalled,
+		NoProgressSteps:          snap.NoProgressSteps,
+		Repeated:                 snap.Repeated,
+		TruncatedBySteps:         snap.TruncatedBySteps,
+		CostUSD:                  snap.CostUSD,
+		BudgetExceeded:           snap.BudgetExceeded,
+		ResourceTier:             snap.ResourceTier,
+		ResourceDirectives:       snap.ResourceDirectives,
+		ResourceHint:             snap.ResourceHint,
+		ResourceReasons:          snap.ResourceReasons,
+		ResourceRecommendedFlags: snap.ResourceRecommendedFlags,
+		ForgeOffloadStatus:       snap.ForgeOffloadStatus,
 	}, nil
 }
 

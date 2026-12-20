@@ -2283,9 +2283,34 @@
                 "type": "string",
                 "required": true
               },
+              "forge_offload_status": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
               "message": {
                 "type": "string",
                 "required": true
+              },
+              "reasons": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "recommended_flags": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
               },
               "recommended_max_parallel": {
                 "type": "integer",
@@ -2304,6 +2329,11 @@
             }
           }
         },
+        "forge_offload_status": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "hint": {
           "type": "string",
           "required": false,
@@ -2312,6 +2342,26 @@
         "pause_new_launches": {
           "type": "boolean",
           "required": true
+        },
+        "reasons": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "recommended_flags": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
         },
         "tier": {
           "type": "string",
@@ -2348,9 +2398,34 @@
                 "type": "string",
                 "required": true
               },
+              "forge_offload_status": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
               "message": {
                 "type": "string",
                 "required": true
+              },
+              "reasons": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "recommended_flags": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
               },
               "recommended_max_parallel": {
                 "type": "integer",
@@ -2669,6 +2744,11 @@
           "required": false,
           "omitempty": true
         },
+        "forge_offload_status": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "idle_deadline": {
           "type": "integer",
           "required": false,
@@ -2752,6 +2832,26 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "resource_reasons": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "resource_recommended_flags": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
         },
         "resource_tier": {
           "type": "string",
@@ -3615,6 +3715,63 @@
                 "required": false,
                 "omitempty": true
               },
+              "resource_advisory": {
+                "type": "object",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "fields": {
+                  "codes": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "forge_offload_status": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "message": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "reasons": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "recommended_flags": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "recommended_max_parallel": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "tier": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              },
               "status": {
                 "type": "string",
                 "required": false,
@@ -3680,6 +3837,11 @@
           }
         },
         "exit_error": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "forge_offload_status": {
           "type": "string",
           "required": false,
           "omitempty": true
@@ -3757,6 +3919,26 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "resource_reasons": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "resource_recommended_flags": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
         },
         "resource_tier": {
           "type": "string",
@@ -8250,6 +8432,11 @@
               "required": false,
               "omitempty": true
             },
+            "forge_offload_status": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
             "idle_deadline": {
               "type": "integer",
               "required": false,
@@ -8333,6 +8520,26 @@
               "type": "string",
               "required": false,
               "omitempty": true
+            },
+            "resource_reasons": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "resource_recommended_flags": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
             },
             "resource_tier": {
               "type": "string",
@@ -8542,6 +8749,11 @@
                     "required": false,
                     "omitempty": true
                   },
+                  "forge_offload_status": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
                   "idle_deadline": {
                     "type": "integer",
                     "required": false,
@@ -8625,6 +8837,26 @@
                     "type": "string",
                     "required": false,
                     "omitempty": true
+                  },
+                  "resource_reasons": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "resource_recommended_flags": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
                   },
                   "resource_tier": {
                     "type": "string",

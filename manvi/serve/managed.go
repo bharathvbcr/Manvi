@@ -176,7 +176,11 @@ func (r *ManagedRunner) SetForgeStatusReader(fn func() ForgeStatus) {
 	}
 	r.mu.Lock()
 	r.forgeStatus = fn
+	steward := r.steward
 	r.mu.Unlock()
+	if steward != nil {
+		steward.SetForgeStatusSource(fn)
+	}
 }
 
 // SetMemguardClient attaches an optional memguard socket client to the runner.
@@ -374,7 +378,11 @@ func (r *ManagedRunner) SetResourceSteward(steward *HostResourceSteward) {
 	}
 	r.mu.Lock()
 	r.steward = steward
+	forgeFn := r.forgeStatus
 	r.mu.Unlock()
+	if steward != nil && forgeFn != nil {
+		steward.SetForgeStatusSource(forgeFn)
+	}
 }
 
 func (r *ManagedRunner) checkResourceAdmission() *Error {

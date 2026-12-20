@@ -175,6 +175,15 @@ type ManagedContinueResult struct {
 	// ResourceHint carries advisory guidance for active agents to lower
 	// concurrency during elevated or severe pressure without terminating turns.
 	ResourceHint string `json:"resource_hint,omitempty"`
+	// ResourceReasons lists the active steward threshold or missing-sensor
+	// causes behind the current resource tier.
+	ResourceReasons []string `json:"resource_reasons,omitempty"`
+	// ResourceRecommendedFlags lists concrete build/test parallelism flags
+	// recommended while host pressure is elevated or severe.
+	ResourceRecommendedFlags []string `json:"resource_recommended_flags,omitempty"`
+	// ForgeOffloadStatus summarizes Forge offload availability ("disabled",
+	// "available ...", or "unavailable: ...").
+	ForgeOffloadStatus string `json:"forge_offload_status,omitempty"`
 	// QueuedCount is how many follow-ups are currently queued waiting for delivery.
 	QueuedCount int `json:"queued_count,omitempty"`
 	// QueuedRequestIDs lists the request_ids of queued follow-ups in FIFO order.
@@ -422,6 +431,9 @@ func (j *managedJob) applyTelemetry(res *ManagedContinueResult) {
 	res.ResourceTier = snap.ResourceTier
 	res.ResourceDirectives = snap.ResourceDirectives
 	res.ResourceHint = snap.ResourceHint
+	res.ResourceReasons = snap.ResourceReasons
+	res.ResourceRecommendedFlags = snap.ResourceRecommendedFlags
+	res.ForgeOffloadStatus = snap.ForgeOffloadStatus
 }
 
 func (j *managedJob) continueStatus() (ManagedContinueResult, error) {
