@@ -1,0 +1,1 @@
+{"schema_version":1,"kind":"forge_status","updated":"2026-12-15T12:00:00Z","pid":4242,"policy":"fair_sjf","tier":"clear","raw_tier":"clear","readings":[{"name":"cpu_temp_c","value":54.5,"tier":"clear"}],"slots_in_force":{"heavy":1,"light":2},"running":[],"queue":[]}

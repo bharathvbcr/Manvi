@@ -20,6 +20,10 @@ func Sample(_ context.Context, _ string) HostSnapshot {
 		cpus = 1
 	}
 	return HostSnapshot{
+		Envelope: Envelope{
+			SchemaVersion: SchemaVersion,
+			Kind:          KindHostSnapshot,
+		},
 		CPUs:            cpus,
 		SampledAtUnixMS: time.Now().UnixMilli(),
 		Missing: []string{

@@ -28,6 +28,10 @@ func Sample(_ context.Context, diskPath string) HostSnapshot {
 		cpus = 1
 	}
 	snap := HostSnapshot{
+		Envelope: Envelope{
+			SchemaVersion: SchemaVersion,
+			Kind:          KindHostSnapshot,
+		},
 		CPUs:            cpus,
 		SampledAtUnixMS: time.Now().UnixMilli(),
 	}

@@ -2,10 +2,9 @@ package hosttelemetry
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -62,7 +61,7 @@ func WriteSnapshotAtomic(path string, snap HostSnapshot) error {
 		return err
 	}
 
-	payload, err := json.Marshal(snap)
+	payload, err := MarshalEnvelope(&snap, KindHostSnapshot)
 	if err != nil {
 		return fmt.Errorf("hosttelemetry: marshal snapshot: %w", err)
 	}
@@ -106,9 +105,11 @@ func WriteSnapshotAtomic(path string, snap HostSnapshot) error {
 	return nil
 }
 
-// ReadSnapshotFresh reads a HostSnapshot from path if it exists, is not a
-// symlink, parses cleanly, and is no older than maxAge (defaults to
-// DefaultMaxAge = 10s when <= 0).
+// ReadSnapshotFresh reads a HostSnapshot from path if it exists, is a trusted
+// user-owned non-symlink regular file (not group- or world-writable), decodes
+// strictly as a schema_version=1 host_snapshot envelope, is not future-dated
+// (> now), and is no older than maxAge (defaults to DefaultMaxAge = 10s when
+// <= 0).
 func ReadSnapshotFresh(path string, now time.Time, maxAge time.Duration) (HostSnapshot, bool, error) {
 	path = strings.TrimSpace(path)
 	if path == "" || strings.ContainsRune(path, '\x00') {
@@ -122,45 +123,31 @@ func ReadSnapshotFresh(path string, now time.Time, maxAge time.Duration) (HostSn
 		now = time.Now()
 	}
 
-	fi, err := os.Lstat(path)
+	data, err := ReadTrustedFile(path, maxStateFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return HostSnapshot{}, false, nil
 		}
+		slog.Warn("hosttelemetry: rejected untrusted state file", "path", path, "err", err)
 		return HostSnapshot{}, false, err
-	}
-	if fi.Mode()&os.ModeSymlink != 0 {
-		return HostSnapshot{}, false, fmt.Errorf("hosttelemetry: refusing symlink state file %q", path)
-	}
-	if !fi.Mode().IsRegular() {
-		return HostSnapshot{}, false, fmt.Errorf("hosttelemetry: state file %q is not a regular file", path)
-	}
-
-	f, err := os.Open(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return HostSnapshot{}, false, nil
-		}
-		return HostSnapshot{}, false, err
-	}
-	defer f.Close()
-
-	data, err := io.ReadAll(io.LimitReader(f, maxStateFileBytes+1))
-	if err != nil {
-		return HostSnapshot{}, false, err
-	}
-	if len(data) > maxStateFileBytes {
-		return HostSnapshot{}, false, fmt.Errorf("hosttelemetry: state file %q exceeds %d bytes", path, maxStateFileBytes)
 	}
 
 	var snap HostSnapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
-		return HostSnapshot{}, false, fmt.Errorf("hosttelemetry: decode state file %q: %w", path, err)
+	if err := DecodeEnvelope(data, KindHostSnapshot, &snap); err != nil {
+		wrapped := fmt.Errorf("hosttelemetry: decode state file %q: %w", path, err)
+		slog.Warn("hosttelemetry: rejected state file envelope", "path", path, "err", wrapped)
+		return HostSnapshot{}, false, wrapped
 	}
 	if snap.SampledAtUnixMS <= 0 {
 		return HostSnapshot{}, false, nil
 	}
-	age := now.Sub(time.UnixMilli(snap.SampledAtUnixMS))
+	nowMS := now.UnixMilli()
+	if snap.SampledAtUnixMS > nowMS {
+		err := fmt.Errorf("%w: state file %q sampled_at_unix_ms %d is after now %d", ErrFutureTimestamp, path, snap.SampledAtUnixMS, nowMS)
+		slog.Warn("hosttelemetry: rejected future-dated state file", "path", path, "sampled_at_unix_ms", snap.SampledAtUnixMS, "now_unix_ms", nowMS, "err", err)
+		return HostSnapshot{}, false, err
+	}
+	age := time.Duration(nowMS-snap.SampledAtUnixMS) * time.Millisecond
 	if age > maxAge {
 		return HostSnapshot{}, false, nil
 	}

@@ -1,0 +1,199 @@
+package hosttelemetry
+
+import (
+	"bytes"
+	"encoding/json/v2"
+	"errors"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func captureSlog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+func TestEnvelopeGoldenStateFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "contracts", "state_v1.json"))
+	if err != nil {
+		t.Fatalf("read golden state_v1.json: %v", err)
+	}
+	var snap HostSnapshot
+	if err := DecodeEnvelope(raw, KindHostSnapshot, &snap); err != nil {
+		t.Fatalf("DecodeEnvelope(state_v1.json): %v", err)
+	}
+	if snap.SchemaVersion != SchemaVersion || snap.Kind != KindHostSnapshot {
+		t.Fatalf("envelope = (%d, %q), want (%d, %q)", snap.SchemaVersion, snap.Kind, SchemaVersion, KindHostSnapshot)
+	}
+	if snap.SwapTotalBytes == nil || *snap.SwapTotalBytes != 4294967296 {
+		t.Fatalf("swap_total_bytes = %v, want 4294967296", snap.SwapTotalBytes)
+	}
+
+	// Round-trip through MarshalEnvelope must preserve envelope and decode strictly.
+	out, err := MarshalEnvelope(&snap, KindHostSnapshot)
+	if err != nil {
+		t.Fatalf("MarshalEnvelope: %v", err)
+	}
+	var roundTrip HostSnapshot
+	if err := DecodeEnvelope(out, KindHostSnapshot, &roundTrip); err != nil {
+		t.Fatalf("round-trip DecodeEnvelope: %v", err)
+	}
+	if roundTrip.SchemaVersion != SchemaVersion || roundTrip.Kind != KindHostSnapshot {
+		t.Fatalf("round-trip envelope = (%d, %q)", roundTrip.SchemaVersion, roundTrip.Kind)
+	}
+
+	// Verify status_v1.json and cached_probe_v1.json golden fixtures carry canonical envelope headers.
+	for _, tc := range []struct {
+		file string
+		kind string
+	}{
+		{file: "status_v1.json", kind: KindForgeStatus},
+		{file: "cached_probe_v1.json", kind: KindForgeProbeCache},
+	} {
+		b, err := os.ReadFile(filepath.Join("testdata", "contracts", tc.file))
+		if err != nil {
+			t.Fatalf("read %s: %v", tc.file, err)
+		}
+		var hdr Envelope
+		if err := json.Unmarshal(b, &hdr); err != nil {
+			t.Fatalf("json.Unmarshal(%s): %v", tc.file, err)
+		}
+		if hdr.SchemaVersion != SchemaVersion || hdr.Kind != tc.kind {
+			t.Fatalf("%s envelope = (%d, %q), want (%d, %q)", tc.file, hdr.SchemaVersion, hdr.Kind, SchemaVersion, tc.kind)
+		}
+	}
+}
+
+func TestEnvelopeRejectsUnknownFieldsAndBadVersionLoudly(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("unknown_field_in_state_file", func(t *testing.T) {
+		logs := captureSlog(t)
+		p := filepath.Join(t.TempDir(), "state.json")
+		raw := `{"schema_version":1,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000,"unexpected_field":123}`
+		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
+		if fresh || !errors.Is(err, ErrUnknownField) {
+			t.Fatalf("ReadSnapshotFresh(unknown field) = (fresh=%v, err=%v), want ErrUnknownField", fresh, err)
+		}
+		if !strings.Contains(logs.String(), "unexpected_field") && !strings.Contains(logs.String(), "unknown") {
+			t.Fatalf("expected loud log entry for unknown field, got: %q", logs.String())
+		}
+	})
+
+	t.Run("missing_schema_version", func(t *testing.T) {
+		logs := captureSlog(t)
+		p := filepath.Join(t.TempDir(), "state.json")
+		raw := `{"kind":"host_snapshot","sampled_at_unix_ms":1797336000000}`
+		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
+		if fresh || !errors.Is(err, ErrUnsupportedVersion) {
+			t.Fatalf("ReadSnapshotFresh(missing version) = (fresh=%v, err=%v), want ErrUnsupportedVersion", fresh, err)
+		}
+		if !strings.Contains(logs.String(), "unsupported schema_version") {
+			t.Fatalf("expected loud log entry for missing version, got: %q", logs.String())
+		}
+	})
+
+	t.Run("unsupported_schema_version", func(t *testing.T) {
+		logs := captureSlog(t)
+		p := filepath.Join(t.TempDir(), "state.json")
+		raw := `{"schema_version":99,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000}`
+		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
+		if fresh || !errors.Is(err, ErrUnsupportedVersion) {
+			t.Fatalf("ReadSnapshotFresh(v99) = (fresh=%v, err=%v), want ErrUnsupportedVersion", fresh, err)
+		}
+		if !strings.Contains(logs.String(), "unsupported schema_version") {
+			t.Fatalf("expected loud log entry for unsupported version, got: %q", logs.String())
+		}
+	})
+
+	t.Run("wrong_kind", func(t *testing.T) {
+		logs := captureSlog(t)
+		p := filepath.Join(t.TempDir(), "state.json")
+		raw := `{"schema_version":1,"kind":"forge_status","sampled_at_unix_ms":1797336000000}`
+		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
+		if fresh || !errors.Is(err, ErrUnexpectedKind) {
+			t.Fatalf("ReadSnapshotFresh(wrong kind) = (fresh=%v, err=%v), want ErrUnexpectedKind", fresh, err)
+		}
+		if !strings.Contains(logs.String(), "unexpected envelope kind") {
+			t.Fatalf("expected loud log entry for wrong kind, got: %q", logs.String())
+		}
+	})
+}
+
+func TestReadSnapshotFreshRejectsFutureTimestampAndUntrustedFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix owner/mode checks")
+	}
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("future_timestamp_rejected", func(t *testing.T) {
+		logs := captureSlog(t)
+		p := filepath.Join(t.TempDir(), "state.json")
+		snap := calmSnap(now.Add(time.Minute))
+		if err := WriteSnapshotAtomic(p, snap); err != nil {
+			t.Fatalf("WriteSnapshotAtomic: %v", err)
+		}
+		_, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
+		if fresh || !errors.Is(err, ErrFutureTimestamp) {
+			t.Fatalf("ReadSnapshotFresh(future) = (fresh=%v, err=%v), want ErrFutureTimestamp", fresh, err)
+		}
+		if !strings.Contains(logs.String(), "future") {
+			t.Fatalf("expected loud log entry for future timestamp, got: %q", logs.String())
+		}
+	})
+
+	t.Run("group_and_world_writable_rejected", func(t *testing.T) {
+		for _, mode := range []os.FileMode{0o620, 0o602, 0o666} {
+			logs := captureSlog(t)
+			p := filepath.Join(t.TempDir(), "state.json")
+			if err := WriteSnapshotAtomic(p, calmSnap(now)); err != nil {
+				t.Fatalf("WriteSnapshotAtomic: %v", err)
+			}
+			if err := os.Chmod(p, mode); err != nil {
+				t.Fatal(err)
+			}
+			_, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
+			if fresh || !errors.Is(err, ErrUntrustedFile) {
+				t.Fatalf("mode %04o: ReadSnapshotFresh = (fresh=%v, err=%v), want ErrUntrustedFile", mode, fresh, err)
+			}
+			if !strings.Contains(logs.String(), "writable") {
+				t.Fatalf("mode %04o: expected loud log entry, got: %q", mode, logs.String())
+			}
+		}
+	})
+
+	t.Run("foreign_owner_rejected", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "state.json")
+		if err := WriteSnapshotAtomic(p, calmSnap(now)); err != nil {
+			t.Fatalf("WriteSnapshotAtomic: %v", err)
+		}
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateTrustedFileInfo(fi, os.Geteuid()+1); !errors.Is(err, ErrUntrustedFile) {
+			t.Fatalf("ValidateTrustedFileInfo(foreign uid) = %v, want ErrUntrustedFile", err)
+		}
+	})
+}

@@ -37,6 +37,7 @@ const (
 // zero) and named in Missing so callers never confuse an unreadable sensor with
 // a clear reading.
 type HostSnapshot struct {
+	Envelope
 	PressureLevel   *int     `json:"pressure_level,omitempty"`
 	Load1           *float64 `json:"load1,omitempty"`
 	Load1PerCPU     *float64 `json:"load1_per_cpu,omitempty"`
@@ -64,6 +65,7 @@ func (s HostSnapshot) SwapUsedMiB() *float64 {
 // Clone returns a deep copy of the snapshot.
 func (s HostSnapshot) Clone() HostSnapshot {
 	return HostSnapshot{
+		Envelope:        s.Envelope,
 		PressureLevel:   cloneIntPtr(s.PressureLevel),
 		Load1:           cloneFloat64Ptr(s.Load1),
 		Load1PerCPU:     cloneFloat64Ptr(s.Load1PerCPU),
