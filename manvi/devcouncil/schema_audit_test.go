@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -251,6 +252,8 @@ func TestWriteAndPatchFileSchemaValidationPreventsDataLoss(t *testing.T) {
 
 func TestNativeToolsRejectAliasedMissingDuplicateNullAndOutOfBoundsArgs(t *testing.T) {
 	f := newFixture(t)
+	f.reg.deps.Map = devmap.New(makeExecutableStub(t, t.TempDir(), "devmap"), f.root)
+	f.reopenSession()
 
 	cases := []struct {
 		name         string

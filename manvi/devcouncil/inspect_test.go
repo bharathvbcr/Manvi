@@ -216,6 +216,7 @@ func TestCodeToolIsCoreOnlyWithANavigator(t *testing.T) {
 // changes what the next call may do.
 func TestBatchableToolsAreRegisteredLookups(t *testing.T) {
 	f := newFixture(t)
+	f.reg.deps.Map = devmap.New(makeExecutableStub(t, t.TempDir(), "devmap"), f.root)
 	byName := map[string]tools.Tool{}
 	for _, tool := range f.reg.Tools() {
 		byName[tool.Schema.Name] = tool
