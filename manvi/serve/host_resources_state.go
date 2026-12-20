@@ -25,11 +25,17 @@ const maxHostStateFileBytes = 64 << 10
 // space is always this steward's own statfs of DiskPath, whatever the
 // snapshot says, since the publisher measured a volume of its own choosing.
 func (s *HostResourceSteward) defaultSample(ctx context.Context) HostResourceSample {
+	s.mu.RLock()
+	mgSnapFn := s.memguardSnapshot
+	last := s.lastObservedMS
+	s.mu.RUnlock()
+	if mgSnapFn != nil {
+		if snap, ok := mgSnapFn(); ok && checkHostStateSampledAt(snap.SampledAtUnixMS, s.now(), s.cfg.StateMaxAge) == nil && snap.SampledAtUnixMS > last {
+			return s.withOwnDiskFree(SampleFromSnapshot(snap))
+		}
+	}
 	if !s.cfg.DisableStateFile && s.cfg.StateFile != "" {
 		if snap, err := readHostStateSnapshot(s.cfg.StateFile, s.now(), s.cfg.StateMaxAge); err == nil {
-			s.mu.RLock()
-			last := s.lastObservedMS
-			s.mu.RUnlock()
 			if snap.SampledAtUnixMS > last {
 				return s.withOwnDiskFree(SampleFromSnapshot(snap))
 			}

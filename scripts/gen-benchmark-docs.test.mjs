@@ -6,6 +6,7 @@ import path from "node:path";
 
 import {
   REPO_ROOT,
+  STATIC_CLAIM_LINT_DOCS,
   assertSameSession,
   discoverRuns,
   formatPrimaryWithSpread,
@@ -178,7 +179,7 @@ describe("drift detection (--check)", () => {
   it("fails when a generated block is hand-edited or when a new manifest is committed without regenerating", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-bench-docs-"));
     try {
-      for (const rel of ["README.md", "docs/COMPARISON.md", "docs/TRADE_OFFS.md", "docs/PHILOSOPHY.md"]) {
+      for (const rel of ["README.md", "docs/COMPARISON.md", ...STATIC_CLAIM_LINT_DOCS]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
@@ -222,8 +223,8 @@ describe("drift detection (--check)", () => {
 });
 
 describe("validateComparisonClaims", () => {
-  it("passes cleanly on committed docs/COMPARISON.md, README.md, docs/TRADE_OFFS.md, and docs/PHILOSOPHY.md", () => {
-    for (const rel of ["docs/COMPARISON.md", "README.md", "docs/TRADE_OFFS.md", "docs/PHILOSOPHY.md"]) {
+  it("passes cleanly on committed targets and all STATIC_CLAIM_LINT_DOCS", () => {
+    for (const rel of ["docs/COMPARISON.md", "README.md", ...STATIC_CLAIM_LINT_DOCS]) {
       const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
       const violations = validateComparisonClaims(content, rel);
       assert.deepEqual(violations, [], `Expected zero violations in ${rel}, got: ${JSON.stringify(violations)}`);
@@ -322,10 +323,30 @@ describe("validateComparisonClaims", () => {
     assert.equal(violations[0].rule, "unbacked-performance-claim");
   });
 
+  it("catches HTML &nbsp; latency claims while allowing benign UI safety timers without perf context", () => {
+    const doc = [
+      "<p>A lease check drops from about 3.9&nbsp;ms to about 0.03&nbsp;ms on an idle machine.</p>",
+      "<p>Warm prefill takes 1.5&nbsp;s vs 120&nbsp;s cold prefill.</p>",
+      "- **Activation Quiet Period**: An approval card takes no input until 400 ms have passed since paint.",
+      "- **Overlay Isolation**: Closing an overlay restarts the 400 ms quiet period.",
+      "- **Quiet Period Latency**: Quiet period dispatch latency is 400 ms without a manifest.",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/04-visual-architecture-guide.html");
+    assert.deepEqual(
+      violations.map((v) => ({ line: v.line, rule: v.rule })),
+      [
+        { line: 1, rule: "unbacked-performance-claim" },
+        { line: 2, rule: "unbacked-performance-claim" },
+        { line: 5, rule: "unbacked-performance-claim" },
+      ]
+    );
+  });
+
   it("fails run({ check: true }) when an unsourced row or unbacked performance claim is introduced", () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-claim-lint-"));
     try {
-      for (const rel of ["README.md", "docs/COMPARISON.md", "docs/TRADE_OFFS.md", "docs/PHILOSOPHY.md"]) {
+      for (const rel of ["README.md", "docs/COMPARISON.md", ...STATIC_CLAIM_LINT_DOCS]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
         fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
@@ -366,8 +387,32 @@ describe("validateComparisonClaims", () => {
       assert.equal(philosophyRes.ok, false);
       assert.match(philosophyRes.message, /docs\/PHILOSOPHY\.md:\d+: \[unbacked-performance-claim\]/);
 
-      // Restore docs/PHILOSOPHY.md and inject an unsourced competitor row into docs/COMPARISON.md
+      // Restore docs/PHILOSOPHY.md and inject an unbacked claim into docs/README.md
       fs.writeFileSync(philosophyPath, origPhilosophy, "utf8");
+      const docsReadmePath = path.join(tmp, "docs/README.md");
+      const origDocsReadme = fs.readFileSync(docsReadmePath, "utf8");
+      fs.writeFileSync(docsReadmePath, `${origDocsReadme}\nZero-config 30ms discovery.\n`, "utf8");
+
+      const docsReadmeRes = run({ check: true, repoRoot: tmp });
+      assert.equal(docsReadmeRes.ok, false);
+      assert.match(docsReadmeRes.message, /docs\/README\.md:\d+: \[unbacked-performance-claim\]/);
+
+      // Restore docs/README.md and inject an &nbsp; latency claim into docs/04-visual-architecture-guide.html
+      fs.writeFileSync(docsReadmePath, origDocsReadme, "utf8");
+      const visualGuidePath = path.join(tmp, "docs/04-visual-architecture-guide.html");
+      const origVisualGuide = fs.readFileSync(visualGuidePath, "utf8");
+      fs.writeFileSync(
+        visualGuidePath,
+        `${origVisualGuide}\n<p>Lease check drops from 3.9&nbsp;ms to 0.03&nbsp;ms.</p>\n`,
+        "utf8"
+      );
+
+      const visualGuideRes = run({ check: true, repoRoot: tmp });
+      assert.equal(visualGuideRes.ok, false);
+      assert.match(visualGuideRes.message, /docs\/04-visual-architecture-guide\.html:\d+: \[unbacked-performance-claim\]/);
+
+      // Restore docs/04-visual-architecture-guide.html and inject an unsourced competitor row into docs/COMPARISON.md
+      fs.writeFileSync(visualGuidePath, origVisualGuide, "utf8");
       const compPath = path.join(tmp, "docs/COMPARISON.md");
       const origComp = fs.readFileSync(compPath, "utf8");
       fs.writeFileSync(

@@ -12,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -59,8 +60,8 @@ func TestTheFaceOffersUseTiersAndVersion(t *testing.T) {
 			t.Errorf("Commands() has no %q", name)
 		}
 	}
-	if got := specs["use"]; got != "[cloud|local] [--model ID] [--base-url URL]" || !mutating["use"] {
-		t.Errorf("use spec = %q mutating=%v", got, mutating["use"])
+	if got, want := specs["use"], clidocs.FormatCommandArgs("use"); got != want || !mutating["use"] {
+		t.Errorf("use spec = %q (want %q) mutating=%v", got, want, mutating["use"])
 	}
 	if got := specs["lease"]; got != "[list|acquire|release]" {
 		t.Errorf("lease Args = %q; an empty argument already means list, so it is all-optional", got)
@@ -423,5 +424,75 @@ func TestUseInTheFaceReachesTheServerItNamed(t *testing.T) {
 	got := localReadiness(t.Context(), h.reg)
 	if got.State != stateReady || !strings.Contains(got.Detail, srv.URL) {
 		t.Fatalf("readiness after /use = %+v, want ready on %s\ntranscript:\n%s", got, srv.URL, transcript(sink))
+	}
+}
+
+func TestTUICommandArgsIncludeCheckAndAllowCmdFlag(t *testing.T) {
+	h := &harnessHost{}
+	specs := map[string]string{}
+	for _, c := range h.Commands() {
+		specs[c.Name] = c.Args
+	}
+	for _, name := range []string{"check", "allow"} {
+		args := specs[name]
+		if !strings.Contains(args, "--cmd COMMAND") {
+			t.Errorf("/%s Args = %q, want --cmd COMMAND", name, args)
+		}
+		if !strings.Contains(args, "[--task ID]") {
+			t.Errorf("/%s Args = %q, want [--task ID]", name, args)
+		}
+	}
+
+	// Every CLI-backed command without an intentional TUI-specific override
+	// must stay synchronized with clidocs.
+	tuiOverride := map[string]bool{
+		"lease":   true, // bare /lease defaults to list
+		"map":     true, // bare /map defaults to status
+		"version": true, // TUI /version rejects arguments
+		"leases":  true, // TUI alias for lease list
+		"help":    true, // TUI-only
+		"clear":   true, // TUI-only
+		"quit":    true, // TUI-only
+	}
+	for _, c := range h.Commands() {
+		if tuiOverride[c.Name] {
+			continue
+		}
+		if _, ok := clidocs.LookupCommand(c.Name); !ok {
+			t.Errorf("command %q is neither in clidocs nor marked as a TUI override", c.Name)
+			continue
+		}
+		if want := clidocs.FormatCommandArgs(c.Name); c.Args != want {
+			t.Errorf("/%s Args = %q, want clidocs %q", c.Name, c.Args, want)
+		}
+	}
+}
+
+func TestSlashLeasesHelpPrintsUsageWithoutListingLeases(t *testing.T) {
+	h, _, _ := slashHost(t)
+	t.Chdir(t.TempDir())
+
+	for _, flag := range []string{"--help", "-h"} {
+		var out bytes.Buffer
+		if _, err := h.runCommand(t.Context(), h.sessions["S1"], "S1", "leases", []string{flag}, &out); err != nil {
+			t.Fatalf("/leases %s failed: %v (output=%q)", flag, err, out.String())
+		}
+		got := out.String()
+		if !strings.Contains(got, "usage:") || !strings.Contains(got, "manvi lease list") {
+			t.Fatalf("/leases %s printed %q, want lease usage text", flag, got)
+		}
+	}
+
+	// TUI-only commands also print formatted CommandSpec usage on --help
+	// without falling through to execution.
+	for _, name := range []string{"clear", "quit"} {
+		var out bytes.Buffer
+		if _, err := h.runCommand(t.Context(), h.sessions["S1"], "S1", name, []string{"--help"}, &out); err != nil {
+			t.Fatalf("/%s --help failed: %v", name, err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "usage:") || !strings.Contains(got, "/"+name) {
+			t.Fatalf("/%s --help printed %q, want formatted CommandSpec usage", name, got)
+		}
 	}
 }

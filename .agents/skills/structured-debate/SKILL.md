@@ -9,8 +9,8 @@ Use this skill when facing a high-stakes design tradeoff, complex diagnosis, or 
 
 ## Guardrails
 
-- **Read-only participants only**: Every participant and the judge MUST run under a read-only role (such as `critic` or `research`) so the debate never mutates repository files.
-- **Distinct models**: Choose 2 to 4 participants running on at least two distinct tiers (`basic`, `lite`, `heavy`, `advisor`) or distinct operator team members from the roster. Debating copies of the same model does not provide independent review.
+- **Read-only participants only**: Every participant and the judge MUST run under a read-only role so the debate never mutates repository files. Use `type_name: "critic"` for multi-tier debate participants and the judge (its ceiling covers `basic`, `lite`, `heavy`, and `advisor`). `research` is capped at `lite` (`basic` or `lite` only) — never assign `research` to `heavy` or `advisor`.
+- **Distinct models**: Choose 2 to 4 participants running on at least two distinct tiers (`basic`, `lite`, `heavy`, `advisor`) or distinct operator team members from the roster (ensuring the chosen role's ceiling covers each team member's tier). Debating copies of the same model does not provide independent review.
 - **Anonymized labels**: Label participants `A`, `B`, `C`, `D` when sharing positions across rounds and with the judge. Never reveal which model, provider, or tier produced which answer so participants and the judge defer only to evidence.
 - **Bounded rounds and context**: Run 1 to 3 rounds (default 2) and keep each carried answer concise (under ~8,000 characters) so no single participant crowds out the others.
 
@@ -22,9 +22,9 @@ Prepare a self-contained `question` and optional `context` block (relevant file 
 ### Step 2: Round 1 — Blind Opening Positions
 Dispatch 2 to 4 read-only sub-agents concurrently with `devcouncil_invoke_subagent`, assigning each participant a distinct tier or team member in `model` and a letter label (`A`, `B`, ...):
 
-- `type_name`: `"critic"` (or `"research"`)
+- `type_name`: `"critic"` (required for multi-tier debates across `heavy` or `advisor`; `research` is capped at `lite` and may only be used for `basic` or `lite` participants)
 - `role`: `"debate-participant-A"`, `"debate-participant-B"`, etc.
-- `model`: distinct tier or team member (e.g., `"lite"`, `"heavy"`, `"advisor"`)
+- `model`: distinct tier or team member whose tier fits the role's ceiling (e.g., `"lite"`, `"heavy"`, `"advisor"`)
 - `prompt`:
   > You are participant {LABEL} in a structured debate between independent models (round 1 of {ROUNDS}). Decide on the evidence: read the code or run read-only checks with your tools where it matters, and say what you checked. Do not defer to other participants; defer only to evidence.
   >

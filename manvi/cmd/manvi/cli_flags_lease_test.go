@@ -11,7 +11,103 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 )
+
+func TestParseInterleavedFlags(t *testing.T) {
+	specs := []clidocs.CLIFlagSpec{
+		clidocs.CheckFlagCmd,
+		clidocs.CheckFlagTask,
+		{Name: "mode", Aliases: []string{"permission-mode"}, Value: "MODE"},
+		{Name: "verbose"},
+	}
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		wantVals map[string]string
+		wantPos  []string
+		wantErr  string
+	}{
+		{
+			name:     "leading and trailing value flags",
+			args:     []string{"--task", "T-1", ".env", "--mode=strict"},
+			wantVals: map[string]string{"task": "T-1", "mode": "strict"},
+			wantPos:  []string{".env"},
+		},
+		{
+			name:     "alias maps to canonical flag name",
+			args:     []string{"--permission-mode", "plan", "file.go"},
+			wantVals: map[string]string{"mode": "plan"},
+			wantPos:  []string{"file.go"},
+		},
+		{
+			name:     "boolean flag",
+			args:     []string{"--verbose", "file.go"},
+			wantVals: map[string]string{"verbose": "true"},
+			wantPos:  []string{"file.go"},
+		},
+		{
+			name:     "double dash stops flag parsing",
+			args:     []string{"--task", "T-1", "--", "--unknown", "-dash.env"},
+			wantVals: map[string]string{"task": "T-1"},
+			wantPos:  []string{"--unknown", "-dash.env"},
+		},
+		{
+			name:     "repeated flag uses last value",
+			args:     []string{"--task", "T-1", "--task=T-2", ".env"},
+			wantVals: map[string]string{"task": "T-2"},
+			wantPos:  []string{".env"},
+		},
+		{
+			name:    "unknown long flag",
+			args:    []string{"--json", ".env"},
+			wantErr: `unknown flag "--json"`,
+		},
+		{
+			name:    "unknown flag with equals",
+			args:    []string{"--json=true", ".env"},
+			wantErr: `unknown flag "--json"`,
+		},
+		{
+			name:    "single dash rejected before terminator",
+			args:    []string{"-", ".env"},
+			wantErr: `unknown flag "-"`,
+		},
+		{
+			name:    "missing value at end of args",
+			args:    []string{"foo.go", "--task"},
+			wantErr: "flag --task requires a value",
+		},
+		{
+			name:    "missing value immediately before double dash",
+			args:    []string{"--task", "--", "foo.go"},
+			wantErr: "flag --task requires a value",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			orig := append([]string(nil), tc.args...)
+			vals, pos, err := parseInterleavedFlags(tc.args, specs)
+			if !reflect.DeepEqual(tc.args, orig) {
+				t.Fatalf("input args mutated: got %q, want %q", tc.args, orig)
+			}
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("parseInterleavedFlags(%v) err = %v, want substring %q", tc.args, err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseInterleavedFlags(%v) unexpected err = %v", tc.args, err)
+			}
+			if !reflect.DeepEqual(vals, tc.wantVals) {
+				t.Fatalf("vals = %#v, want %#v", vals, tc.wantVals)
+			}
+			if !reflect.DeepEqual(pos, tc.wantPos) {
+				t.Fatalf("pos = %q, want %q", pos, tc.wantPos)
+			}
+		})
+	}
+}
 
 func TestTakeFlagValue(t *testing.T) {
 	for _, tc := range []struct {
@@ -334,6 +430,222 @@ func TestLeaseAcquireStripsTTLAndReturnsConflictStatus(t *testing.T) {
 		}
 		if notes.Len() != 0 {
 			t.Fatalf("statusFor(errLeaseConflict) wrote duplicate notes %q, want empty", notes.String())
+		}
+	})
+}
+
+func TestCheckRejectsInvalidFlagsAndArguments(t *testing.T) {
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	defer setProjectRootForTest(root)()
+	writeStubDCStore(t, "", false)
+
+	reg, err := flags.NewHarnessRegistry(configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, _, err := buildGate(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "unknown flag before blocked file",
+			args:    []string{"--json", ".env"},
+			wantErr: `unknown flag "--json"`,
+		},
+		{
+			name:    "unknown short flag before file",
+			args:    []string{"-j", ".env"},
+			wantErr: `unknown flag "-j"`,
+		},
+		{
+			name:    "extra positional path",
+			args:    []string{".env", "extra.go"},
+			wantErr: "extra.go",
+		},
+		{
+			name:    "combined positional path and --cmd",
+			args:    []string{".env", "--cmd", "echo ok"},
+			wantErr: "--cmd",
+		},
+		{
+			name:    "missing value for trailing --task",
+			args:    []string{"foo.go", "--task"},
+			wantErr: "--task",
+		},
+		{
+			name:    "missing value for --task before double dash",
+			args:    []string{"--task", "--", ".env"},
+			wantErr: "--task",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out strings.Builder
+			err := check(t.Context(), &out, g, tc.args)
+			if err == nil {
+				t.Fatalf("check(%v) = nil, want error containing %q; out:\n%s", tc.args, tc.wantErr, out.String())
+			}
+			if errors.Is(err, errCheckBlocked) || errors.Is(err, errCheckHardBlocked) {
+				t.Fatalf("check(%v) returned policy block %v instead of CLI parse error", tc.args, err)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("check(%v) err = %q, want substring %q", tc.args, err.Error(), tc.wantErr)
+			}
+			var notes bytes.Buffer
+			if code := statusFor(err, &notes); code != 1 {
+				t.Fatalf("statusFor(check(%v)) = %d, want 1", tc.args, code)
+			}
+		})
+	}
+
+	t.Run("trailing --task flag remains valid", func(t *testing.T) {
+		var out strings.Builder
+		err := check(t.Context(), &out, g, []string{".env", "--task", "T-1"})
+		if !errors.Is(err, errCheckBlocked) && !errors.Is(err, errCheckHardBlocked) {
+			t.Fatalf("check(.env --task T-1): err = %v, want block error; out:\n%s", err, out.String())
+		}
+		if !strings.Contains(out.String(), ".env") {
+			t.Fatalf("expected decision target .env, got:\n%s", out.String())
+		}
+	})
+}
+
+func TestAllowRejectsInvalidFlagsAndArguments(t *testing.T) {
+	root := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(root); err == nil {
+		root = resolved
+	}
+	defer setProjectRootForTest(root)()
+
+	reg, err := flags.NewHarnessRegistry(configPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureStrict); err != nil {
+		t.Fatal(err)
+	}
+	g, _, err := buildGate(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "unknown --command flag",
+			args:    []string{"--command", "git push --force", "--reason", "needed"},
+			wantErr: `unknown flag "--command"`,
+		},
+		{
+			name:    "extra positional path",
+			args:    []string{".env", "extra.go", "--reason", "needed"},
+			wantErr: "extra.go",
+		},
+		{
+			name:    "combined positional path and --cmd",
+			args:    []string{".env", "--cmd", "echo ok", "--reason", "needed"},
+			wantErr: "--cmd",
+		},
+		{
+			name:    "missing value for trailing --reason",
+			args:    []string{".env", "--reason"},
+			wantErr: "flag --reason requires a value",
+		},
+		{
+			name:    "missing value for --reason before double dash",
+			args:    []string{"--reason", "--", ".env"},
+			wantErr: "flag --reason requires a value",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out strings.Builder
+			err := allow(t.Context(), &out, g, tc.args)
+			if err == nil {
+				t.Fatalf("allow(%v) = nil, want error containing %q; out:\n%s", tc.args, tc.wantErr, out.String())
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("allow(%v) err = %q, want substring %q", tc.args, err.Error(), tc.wantErr)
+			}
+			if strings.Contains(out.String(), "not blocked") {
+				t.Fatalf("allow(%v) should fail before evaluating target; out:\n%s", tc.args, out.String())
+			}
+			var notes bytes.Buffer
+			if code := statusFor(err, &notes); code != 1 {
+				t.Fatalf("statusFor(allow(%v)) = %d, want 1", tc.args, code)
+			}
+		})
+	}
+}
+
+func TestLeaseAcquireRejectsInvalidFlagsAndArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{
+			name:    "unknown flag before positional args",
+			args:    []string{"acquire", "--unknown", "T-1", "agent"},
+			wantErr: `unknown flag "--unknown"`,
+		},
+		{
+			name:    "missing value for trailing --ttl",
+			args:    []string{"acquire", "T-1", "agent", "--ttl"},
+			wantErr: "flag --ttl requires a value",
+		},
+		{
+			name:    "missing value for --ttl before double dash",
+			args:    []string{"acquire", "--ttl", "--", "T-1", "agent"},
+			wantErr: "flag --ttl requires a value",
+		},
+		{
+			name:    "extra positional argument",
+			args:    []string{"acquire", "T-1", "agent", "extra"},
+			wantErr: "usage: manvi lease acquire",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeStubDCStore(t, "", false)
+			var out strings.Builder
+			err := lease(t.Context(), &out, tc.args)
+			if err == nil {
+				t.Fatalf("lease(%v) = nil, want error containing %q; out:\n%s", tc.args, tc.wantErr, out.String())
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("lease(%v) err = %q, want substring %q", tc.args, err.Error(), tc.wantErr)
+			}
+			var notes bytes.Buffer
+			if code := statusFor(err, &notes); code != 1 {
+				t.Fatalf("statusFor(lease(%v)) = %d, want 1", tc.args, code)
+			}
+		})
+	}
+
+	t.Run("trailing --ttl remains valid", func(t *testing.T) {
+		argsLog := filepath.Join(t.TempDir(), "args.log")
+		writeStubDCStore(t, argsLog, false)
+
+		var out strings.Builder
+		if err := lease(t.Context(), &out, []string{"acquire", "T-1", "agent", "--ttl", "5m"}); err != nil {
+			t.Fatalf("lease(acquire T-1 agent --ttl 5m): err = %v\nout:\n%s", err, out.String())
+		}
+		logged, err := os.ReadFile(argsLog)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(logged), "--task T-1 --owner agent --ttl-seconds 300") {
+			t.Fatalf("dcstore received wrong args:\n%s", string(logged))
 		}
 	})
 }

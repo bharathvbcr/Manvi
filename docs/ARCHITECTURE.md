@@ -265,7 +265,7 @@ flowchart LR
 
 1. **`dc-glob`**: Zero-dependency implementation of CPython's `fnmatch` glob semantics, ensuring `*` crosses directory separators and character classes `[a-z]` behave identically in Go and Rust.
 2. **`dc-store`**: Direct wrapper around SQLite via `rusqlite`. Manages task metadata, leases, active ownership, and heartbeat extensions.
-3. **`dc-verify`**: High-performance unified diff parser and verification engine:
+3. **`dc-verify`**: Unified diff parser and verification engine:
    - Computes added line ranges per file.
    - Cross-references changes against task planned scopes.
    - Detects hard-coded secrets, syntax errors, and stub markers (`TODO`, `unimplemented!`, `panic!`).

@@ -835,30 +835,30 @@ func (h *harnessHost) closeSessionStore() error {
 // the first fix applied to only one.
 func (h *harnessHost) Commands() []tui.CommandSpec {
 	return []tui.CommandSpec{
-		{Name: "doctor", Summary: "configuration, store reachability, and weakened gates"},
-		{Name: "flags", Args: "[--all] | set KEY VALUE", Summary: "settings, their values, where each came from, and how to move one"},
-		{Name: "providers", Summary: "model backends and whether each one is usable"},
-		{Name: "agents", Summary: "sub-agent roles, the tier each runs on, and that tier's model"},
-		{Name: "budget", Args: "[reconcile]", Summary: "Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD"},
-		{Name: "local", Args: "[--resolve] [--timeout DURATION]", Summary: "find local model servers and what they serve"},
-		{Name: "use", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "run on the cloud or on a local model server, for this and every new manvi", Mutating: true},
-		{Name: "global", Args: "[cloud|local] [--model ID] [--base-url URL]", Summary: "alias for /use — the same cloud/local switch", Mutating: true},
-		{Name: "tiers", Summary: "which model each agent tier runs, and where each value came from"},
-		{Name: "version", Summary: "which build this is"},
-		{Name: "pull", Summary: "fast-forward the current branch; refuses a dirty tree", Mutating: true},
-		{Name: "push", Summary: "push the current branch to its configured upstream", Mutating: true},
-		{Name: "issues", Summary: "report open GitHub issues, newest activity first"},
-		{Name: "tools", Args: "[--json]", Summary: "the native DevCouncil tools an agent can call"},
+		{Name: "doctor", Args: clidocs.FormatCommandArgs("doctor"), Summary: "configuration, store reachability, and weakened gates"},
+		{Name: "flags", Args: clidocs.FormatCommandArgs("flags"), Summary: "settings, their values, where each came from, and how to move one"},
+		{Name: "providers", Args: clidocs.FormatCommandArgs("providers"), Summary: "model backends and whether each one is usable"},
+		{Name: "agents", Args: clidocs.FormatCommandArgs("agents"), Summary: "sub-agent roles, the tier each runs on, and that tier's model"},
+		{Name: "budget", Args: clidocs.FormatCommandArgs("budget"), Summary: "Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD"},
+		{Name: "local", Args: clidocs.FormatCommandArgs("local"), Summary: "find local model servers and what they serve"},
+		{Name: "use", Args: clidocs.FormatCommandArgs("use"), Summary: "run on the cloud or on a local model server, for this and every new manvi", Mutating: true},
+		{Name: "global", Args: clidocs.FormatCommandArgs("global"), Summary: "alias for /use — the same cloud/local switch", Mutating: true},
+		{Name: "tiers", Args: clidocs.FormatCommandArgs("tiers"), Summary: "which model each agent tier runs, and where each value came from"},
+		{Name: "version", Summary: "which build this is"}, // TUI /version rejects arguments; CLI flags run from a shell
+		{Name: "pull", Args: clidocs.FormatCommandArgs("pull"), Summary: "fast-forward the current branch; refuses a dirty tree", Mutating: true},
+		{Name: "push", Args: clidocs.FormatCommandArgs("push"), Summary: "push the current branch to its configured upstream", Mutating: true},
+		{Name: "issues", Args: clidocs.FormatCommandArgs("issues"), Summary: "report open GitHub issues, newest activity first"},
+		{Name: "tools", Args: clidocs.FormatCommandArgs("tools"), Summary: "the native DevCouncil tools an agent can call"},
 		{Name: "leases", Summary: "show active leases"},
-		{Name: "lease", Args: "[list|acquire|release]", Summary: "manage leases in the store"},
-		{Name: "check", Args: "PATH [--task ID]", Summary: "evaluate a write against policy, and say why"},
-		{Name: "allow", Args: "PATH --reason TEXT", Summary: "record a human override", Mutating: true},
-		{Name: "tool", Args: "NAME [--json ARGS]", Summary: "call a native tool directly", Mutating: true},
-		{Name: "map", Args: "[status|build|rebuild]", Summary: "repository index for navigation and the neighbour rule"},
-		{Name: "probe", Args: "PROVIDER [--model NAME] [--effort LEVEL]", Summary: "test a real live request against a provider"},
-		{Name: "reflect", Args: "--session ID", Summary: "turn a finished session into a lesson artifact"},
-		{Name: "gusset-check", Summary: "verify the linked Rust Gusset engine"},
-		{Name: "logo", Args: "[--svg]", Summary: "show the DevCouncil harness logo mark"},
+		{Name: "lease", Args: "[list|acquire|release]", Summary: "manage leases in the store"}, // bare /lease defaults to list
+		{Name: "check", Args: clidocs.FormatCommandArgs("check"), Summary: "evaluate a write or command against policy, and say why"},
+		{Name: "allow", Args: clidocs.FormatCommandArgs("allow"), Summary: "record a human override", Mutating: true},
+		{Name: "tool", Args: clidocs.FormatCommandArgs("tool"), Summary: "call a native tool directly", Mutating: true},
+		{Name: "map", Args: "[status|build|rebuild]", Summary: "repository index for navigation and the neighbour rule"}, // bare /map defaults to status
+		{Name: "probe", Args: clidocs.FormatCommandArgs("probe"), Summary: "test a real live request against a provider"},
+		{Name: "reflect", Args: clidocs.FormatCommandArgs("reflect"), Summary: "turn a finished session into a lesson artifact"},
+		{Name: "gusset-check", Args: clidocs.FormatCommandArgs("gusset-check"), Summary: "verify the linked Rust Gusset engine"},
+		{Name: "logo", Args: clidocs.FormatCommandArgs("logo"), Summary: "show the DevCouncil harness logo mark"},
 		{Name: "help", Summary: "show keyboard shortcuts and help"},
 		{Name: "clear", Summary: "clear the transcript buffer"},
 		{Name: "quit", Summary: "leave manvi"},
@@ -1652,22 +1652,62 @@ func handleNoopSlashCommand(_ context.Context, _ commandEnv, _ []string) (string
 	return "", nil
 }
 
+// slashCommandCLIAliases maps TUI slash-command aliases to their canonical
+// clidocs command name so `--help` resolves usage without falling through to
+// execution.
+var slashCommandCLIAliases = map[string]string{
+	"leases": "lease",
+}
+
+// slashCommandSpecAliases maps hidden TUI aliases to their advertised
+// CommandSpec name for fallback `--help` formatting.
+var slashCommandSpecAliases = map[string]string{
+	"cls":  "clear",
+	"exit": "quit",
+}
+
+func (h *harnessHost) formatSlashCommandUsage(name string) string {
+	docName := name
+	if canonical, ok := slashCommandCLIAliases[name]; ok {
+		docName = canonical
+	}
+	if lines := clidocs.FormatCommandUsage(docName); lines != "" {
+		return "usage:\n" + lines
+	}
+	specName := name
+	if canonical, ok := slashCommandSpecAliases[name]; ok {
+		specName = canonical
+	}
+	for _, spec := range h.Commands() {
+		if spec.Name == specName {
+			line := "  /" + spec.Name
+			if spec.Args != "" {
+				line += " " + spec.Args
+			}
+			if spec.Summary != "" {
+				line += "  " + spec.Summary
+			}
+			return "usage:\n" + line + "\n"
+		}
+	}
+	return "usage:\n  /" + name + "\n"
+}
+
 // runCommand runs one harness command, writing what it prints to out. It
 // returns the flag a `/flags set` moved, or "".
 func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, name string,
 	fields []string, out *bytes.Buffer) (string, error) {
-	if name != "use" && name != "global" && name != "flags" && helpRequested(fields) {
-		// The same rule as the CLI's, which these commands do not pass
-		// through: '/check PATH --help' judged the write. use and flags answer
-		// help with their own fuller text.
-		if lines := clidocs.FormatCommandUsage(name); lines != "" {
-			out.WriteString("usage:\n" + lines)
-			return "", nil
-		}
-	}
 	handler, ok := slashCommands[name]
 	if !ok {
 		return "", fmt.Errorf("unknown command %q", name)
+	}
+	if name != "use" && name != "global" && name != "flags" && helpRequested(fields) {
+		// The same rule as the CLI's, which these commands do not pass
+		// through: '/check PATH --help' judged the write, and '/leases --help'
+		// listed leases instead of printing usage. use and flags answer help
+		// with their own fuller text.
+		out.WriteString(h.formatSlashCommandUsage(name))
+		return "", nil
 	}
 	return handler(ctx, commandEnv{
 		host:      h,
