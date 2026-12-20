@@ -347,6 +347,9 @@ type HostResourceSteward struct {
 	lastObservedMS int64
 	// memguard reports the memguard client's state into Status (under mu).
 	memguard func() MemguardStatus
+	// memguardSnapshot returns the latest verified HostSnapshot received over
+	// memguard's Unix socket while connected (under mu).
+	memguardSnapshot func() (hosttelemetry.HostSnapshot, bool)
 }
 
 // SetMemguardStatusSource makes Status report the memguard client's state, so
@@ -358,6 +361,18 @@ func (s *HostResourceSteward) SetMemguardStatusSource(fn func() MemguardStatus) 
 	}
 	s.mu.Lock()
 	s.memguard = fn
+	s.mu.Unlock()
+}
+
+// SetMemguardSnapshotSource supplies verified HostSnapshot readings streamed
+// over memguard's Unix socket so the steward can consume them directly while
+// connected and fall back to the user-owned state.json mirror when disconnected.
+func (s *HostResourceSteward) SetMemguardSnapshotSource(fn func() (hosttelemetry.HostSnapshot, bool)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.memguardSnapshot = fn
 	s.mu.Unlock()
 }
 
