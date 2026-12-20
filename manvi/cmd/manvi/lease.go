@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 )
 
 // --- lease ---
@@ -19,9 +20,14 @@ import (
 var errLeaseConflict = errors.New("lease held by another owner")
 
 func lease(ctx context.Context, out io.Writer, args []string) error {
-	if len(args) == 0 {
-		return errors.New("lease needs a subcommand: list, acquire, release")
+	parsed, err := parseSubcommandArgs("lease", args)
+	if err != nil {
+		return err
 	}
+	return leaseParsed(ctx, out, parsed)
+}
+
+func leaseParsed(ctx context.Context, out io.Writer, parsed clidocs.ParsedArgs) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -30,7 +36,7 @@ func lease(ctx context.Context, out io.Writer, args []string) error {
 	leaseCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	switch args[0] {
+	switch parsed.Subcommand {
 	case "list":
 		leases, err := client.ActiveLeases(leaseCtx)
 		if err != nil {
@@ -46,21 +52,20 @@ func lease(ctx context.Context, out io.Writer, args []string) error {
 		return nil
 
 	case "acquire":
-		rawTTL, positional := takeFlagValue(args[1:], "--ttl")
-		positional = stripFlagTerminator(positional)
-		if len(positional) < 2 {
+		rawTTL := parsed.String(clidocs.LeaseAcquireFlagTTL.Name)
+		if len(parsed.Positional) != 2 {
 			return errors.New("usage: manvi lease acquire TASK OWNER [--ttl 15m]")
 		}
 		ttl := 15 * time.Minute
 		if rawTTL != "" {
-			parsed, err := time.ParseDuration(rawTTL)
+			parsedTTL, err := time.ParseDuration(rawTTL)
 			if err != nil {
 				return fmt.Errorf("--ttl %q: %w", rawTTL, err)
 			}
-			ttl = parsed
+			ttl = parsedTTL
 		}
 		l, err := client.Acquire(leaseCtx, store.AcquireRequest{
-			TaskID: positional[0], Owner: positional[1], TTL: ttl,
+			TaskID: parsed.Positional[0], Owner: parsed.Positional[1], TTL: ttl,
 		})
 		var conflict *store.Conflict
 		if errors.As(err, &conflict) {
@@ -75,10 +80,10 @@ func lease(ctx context.Context, out io.Writer, args []string) error {
 		return nil
 
 	case "release":
-		if len(args) < 3 {
+		if len(parsed.Positional) != 2 {
 			return errors.New("usage: manvi lease release TASK TOKEN")
 		}
-		released, err := client.Release(leaseCtx, args[1], args[2])
+		released, err := client.Release(leaseCtx, parsed.Positional[0], parsed.Positional[1])
 		if err != nil {
 			return err
 		}
@@ -89,5 +94,5 @@ func lease(ctx context.Context, out io.Writer, args []string) error {
 		_, _ = fmt.Fprintln(out, "released")
 		return nil
 	}
-	return fmt.Errorf("unknown lease subcommand %q", args[0])
+	return fmt.Errorf("unknown lease subcommand %q", parsed.Subcommand)
 }

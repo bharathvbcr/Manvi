@@ -36,6 +36,26 @@ type CommandDocRow struct {
 	Description string
 }
 
+// SubcommandSpec defines the argument validation rules for one sub-verb under
+// a top-level CommandSpec (for example `lease acquire` or `map status`).
+type SubcommandSpec struct {
+	// Name is the sub-verb token (e.g. "list", "acquire", "release", "set").
+	Name string
+	// CLIFlags lists the structured CLI options accepted by this sub-verb.
+	CLIFlags []CLIFlagSpec
+	// MinPositional is the minimum number of positional arguments required
+	// after the sub-verb name.
+	MinPositional int
+	// MaxPositional is the maximum number of positional arguments accepted
+	// after the sub-verb name. A negative value (-1) means unbounded (the
+	// handler checks positional arity itself while flags are still strictly
+	// validated at dispatch).
+	MaxPositional int
+	// Usage is an optional usage line (without the leading "usage: ") included
+	// when positional arity validation fails.
+	Usage string
+}
+
 // CommandSpec is the single structured definition for one top-level Manvi CLI
 // command.
 type CommandSpec struct {
@@ -52,6 +72,24 @@ type CommandSpec struct {
 	// CLIFlags lists the structured CLI options for commands whose parsers share
 	// flag specs with clidocs.
 	CLIFlags []CLIFlagSpec
+	// Subcommands lists structured sub-verb specifications when the command
+	// dispatches on a first sub-verb token.
+	Subcommands []SubcommandSpec
+	// AllowBare reports whether a command with Subcommands may also be invoked
+	// without a sub-verb (using the top-level CLIFlags and positional bounds).
+	AllowBare bool
+	// MinPositional is the minimum number of positional arguments required.
+	MinPositional int
+	// MaxPositional is the maximum number of positional arguments accepted.
+	// A negative value (-1) means unbounded.
+	MaxPositional int
+	// Usage is an optional usage line (without the leading "usage: ") included
+	// when positional arity validation fails.
+	Usage string
+	// CustomArgParser opts this command out of central pre-dispatch argument
+	// validation because the command owns a dedicated parser or custom help
+	// contract.
+	CustomArgParser bool
 	// Prepare governs whether preparesRepository returns true for this command.
 	Prepare PrepareMode
 	// PrepareSubcommands lists the sub-verbs that prepare the repository when
@@ -99,7 +137,8 @@ var commands = []CommandSpec{
 				Description: "Launch the modern full-screen Elm-loop TUI (tab strip, live theme switcher, session switcher, rich markdown & diff rendering). `--prompt` submits an opening prompt, `--resume` reopens a saved session by id, and `--permission-mode` sets the starting permission mode, so a host terminal tab can launch Manvi ready to work.",
 			},
 		},
-		Prepare: PrepareAlways,
+		CustomArgParser: true,
+		Prepare:         PrepareAlways,
 	},
 	{
 		Name: "doctor",
@@ -147,6 +186,11 @@ var commands = []CommandSpec{
 				Description: "Set a configuration value for the current process. Fails closed if the flag is marked `startup`-only or moves a safety setting illegally.",
 			},
 		},
+		CLIFlags:  FlagsListFlags,
+		AllowBare: true,
+		Subcommands: []SubcommandSpec{
+			{Name: "set", MaxPositional: -1},
+		},
 		Prepare: PrepareNever,
 	},
 	{
@@ -173,6 +217,22 @@ var commands = []CommandSpec{
 				Description: "Atomically relinquish a held task lease using its cryptographic token.",
 			},
 		},
+		Subcommands: []SubcommandSpec{
+			{Name: "list"},
+			{
+				Name:          "acquire",
+				CLIFlags:      LeaseAcquireFlags,
+				MinPositional: 2,
+				MaxPositional: 2,
+				Usage:         "manvi lease acquire TASK OWNER [--ttl 15m]",
+			},
+			{
+				Name:          "release",
+				MinPositional: 2,
+				MaxPositional: 2,
+				Usage:         "manvi lease release TASK TOKEN",
+			},
+		},
 		Prepare:            PrepareSubcommands,
 		PrepareSubcommands: []string{"list", "acquire", "release"},
 	},
@@ -189,8 +249,9 @@ var commands = []CommandSpec{
 				Description: "Probe write or command gate policy for a file path or shell command (`--cmd`) without touching the filesystem; outputs decision, fired rules, and explanation.",
 			},
 		},
-		CLIFlags: CheckFlags,
-		Prepare:  PrepareNever,
+		CLIFlags:      CheckFlags,
+		MaxPositional: 1,
+		Prepare:       PrepareNever,
 	},
 	{
 		Name: "allow",
@@ -205,8 +266,9 @@ var commands = []CommandSpec{
 				Description: "Record an audited human grant in the ledger to unblock a soft policy denial for a file path or shell command (`--cmd`), optionally scoped to `--task ID`.",
 			},
 		},
-		CLIFlags: AllowFlags,
-		Prepare:  PrepareWithArg,
+		CLIFlags:      AllowFlags,
+		MaxPositional: 1,
+		Prepare:       PrepareWithArg,
 	},
 	{
 		Name: "tools",
@@ -221,7 +283,8 @@ var commands = []CommandSpec{
 				Description: `List all 59 native tools (58 in a repository with no skills) with a read/write class and a one-sentence description. ` + "`--json`" + ` prints the same list as one JSON array of ` + "`{\"name\": string, \"class\": \"read\"\\|\"write\", \"description\": string}`" + ` objects, in the table's order, and exits 0. Any other argument is refused with exit 1.`,
 			},
 		},
-		Prepare: PrepareNever,
+		CustomArgParser: true,
+		Prepare:         PrepareNever,
 	},
 	{
 		Name: "tool",
@@ -235,7 +298,8 @@ var commands = []CommandSpec{
 				Description: "Execute a native tool directly over the same dispatch path an agent takes.",
 			},
 		},
-		Prepare: PrepareWithArg,
+		CustomArgParser: true,
+		Prepare:         PrepareWithArg,
 	},
 	{
 		Name: "providers",
@@ -294,6 +358,10 @@ var commands = []CommandSpec{
 				Description: "Show hosted provider spend (settled, retained, in flight, daily, per-run, and per-provider totals) against `MANVI_BUDGET_DAILY_USD`, `MANVI_BUDGET_RUN_USD`, and `MANVI_ANTHROPIC_BUDGET_USD`. With any spend cap set, every hosted request (`anthropic`, `gemini`, `xai`) from any project or session draws on one shared ledger, local models remain explicitly zero-cost, and a request whose worst-case cost would pass an active cap is refused before it is sent. The ledger defaults to `<user config dir>/manvi/budget/anthropic.json`; set `MANVI_BUDGET_LEDGER` (or legacy `MANVI_ANTHROPIC_BUDGET_LEDGER`) to an absolute path to move it. Managed Claude agents started by `manvi serve` never inherit `ANTHROPIC_API_KEY`, cap or no cap (see [Child processes](#child-processes)), so spend they could make on it never bypasses the ledger. `manvi budget reconcile` moves attempts left in flight by an exited process into retained spend (still counted against the limit); every reservation does the same before it is admitted.",
 			},
 		},
+		AllowBare: true,
+		Subcommands: []SubcommandSpec{
+			{Name: "reconcile"},
+		},
 		Prepare: PrepareNever,
 	},
 	{
@@ -323,7 +391,8 @@ var commands = []CommandSpec{
 				Description: "Scan loopback ports to discover active local LLM servers (Ollama, MLX, vLLM, llama.cpp, LM Studio, Jan). `--resolve` displays the chosen candidate with origin annotations.",
 			},
 		},
-		Prepare: PrepareNever,
+		CustomArgParser: true,
+		Prepare:         PrepareNever,
 	},
 	{
 		Name:    "use",
@@ -340,8 +409,9 @@ var commands = []CommandSpec{
 				Description: "Make Manvi's own user config the one cloud/local/bedrock switch for every app that runs manvi (a shell, Waylode, a script). Bare, report which is in force, where that came from (`default`, `config`, `env`, `flag`), the model each mode would use, any environment variable that shadows the saved choice, and the user config path; `--json` prints the same as a host contract (fields are added, never renamed). `use cloud` saves `llm.provider.default: anthropic`, and with `--model` the main tier `llm.tier.main` (checked against the Anthropic catalogue). `use local` saves `llm.provider.default: local` and optionally `llm.local.base_url` (an http(s) URL with a host, no credentials, query or fragment) and `llm.local.model`. `use bedrock` saves `llm.provider.default: bedrock` and optionally `llm.bedrock.region` (`--region`) and `llm.bedrock.model` (`--model`). The write goes to the user config (refused when that path is inside the repository), is atomic (temporary file and rename, `0600`), keeps every other line, and is read back through the real loader so the status printed is what the next run sees. It touches no credential: the key is whatever the host already supplies, and the status carries no credential state.",
 			},
 		},
-		CLIFlags: UseFlags,
-		Prepare:  PrepareNever,
+		CLIFlags:        UseFlags,
+		CustomArgParser: true,
+		Prepare:         PrepareNever,
 	},
 	{
 		Name: "pull",
@@ -397,7 +467,8 @@ var commands = []CommandSpec{
 				Description: "Stream the typed `ui.Event` wire to terminal or emit raw NDJSON lines for CI pipelines.",
 			},
 		},
-		Prepare: PrepareAlways,
+		CLIFlags: WatchFlags,
+		Prepare:  PrepareAlways,
 	},
 	{
 		Name: "run",
@@ -411,7 +482,8 @@ var commands = []CommandSpec{
 				Description: "Drive a single agent turn without terminal interaction. Ideal for scripts, CI, and benchmarks.<br/>• `-c`, `--continue`: Continue the latest session.<br/>• `--resume ID`: Resume a specific recorded session.<br/>• `--task ID`: Bind the turn to a task ID in `dcstore`.<br/>• `--json`: Emit the event stream as NDJSON. The first event is `session.start` and its `session_id` is the id printed on stderr.<br/>• `--approve-fd N`: With `--json` only. After each `approval.request`, read one JSON decision line from file descriptor N (3 or higher; 0, 1 and 2 are stdio). Absent, no approver is installed and a soft block is refused.<br/>• `--image PATH`: Attach an image to the user message. Repeatable, at most 4, each at most 8 MiB, sniffed as png, jpeg, gif or webp. A bad image exits 1 before a provider is contacted.<br/>• `--chat-only`: Offer the model no tools. The turn still runs. Absent, tools stay on, and `manvi run` does not infer the flag from the model.<br/>• `--max-steps N`: Cap maximum execution steps (default 500).<br/>• `--timeout D`: Bounded turn duration (e.g. `10m`).<br/>• `--quiet`: Suppress streaming prose.",
 			},
 		},
-		Prepare: PrepareAlways,
+		CustomArgParser: true,
+		Prepare:         PrepareAlways,
 	},
 	{
 		Name: "review",
@@ -425,7 +497,8 @@ var commands = []CommandSpec{
 				Description: "Run the unified read-only Manvi PR review agent over a git commit range using isolated persona sessions, `dc-redact` egress scrubbing, `dcverify` diff+rigor+coverage gates, opt-in OS-contained affected tests and required checks, and optional `dcstore` lease + signed `dc.ReviewRecord` persistence. Strictly read-only on the reviewed checkout (never mutates `.devcouncil` or `.gitignore`). A non-loopback provider needs consent naming its endpoint class exactly: `--allow-egress aws_bedrock` or `--allow-egress anthropic_api` (or `MANVI_PR_REVIEW_ALLOW_EGRESS`), sent as `work.review.pr`'s `egress_consent`; a loopback provider needs none. Affected tests (`--affected-tests`) and required checks (`--required-check NAME=CMD`) run only when asked for, inside OS containment with network denied, and are reported `not_run` when containment is unavailable. Exits `0` on `no_concerns_found`, `10` on `changes_required`, `11` on `needs_review` / unrun checks, and `1` on invocation or runtime error.",
 			},
 		},
-		Prepare: PrepareNever,
+		CustomArgParser: true,
+		Prepare:         PrepareNever,
 	},
 	{
 		Name: "reflect",
@@ -440,8 +513,9 @@ var commands = []CommandSpec{
 				Description: "Build an evidence packet from one session log (verify reports, prompt assembly and dropped sections, per-step usage, outcome counters; never message text or the checkpoint critic verdict) and run the read-only `reflector` role on it. The answer is read strictly: `<edits>` rows each attributed `helped`, `hurt`, `no observed effect` or `confounded`, then one `<experience>` (cue, lesson, evidence, confidence) or the line `NO_ENTRY`. An accepted lesson is stored as Markdown under `.devcouncil/artifacts/lessons/<library>/`; `NO_ENTRY` stores nothing; anything unreadable is refused, nothing is stored, the reason is printed and the status is 1. Lessons are never injected into a prompt: a person promotes them.",
 			},
 		},
-		CLIFlags: ReflectFlags,
-		Prepare:  PrepareAlways,
+		CLIFlags:        ReflectFlags,
+		CustomArgParser: true,
+		Prepare:         PrepareAlways,
 	},
 	{
 		Name: "map",
@@ -467,6 +541,12 @@ var commands = []CommandSpec{
 				Description: "Report code graph freshness, indexed symbols, areas, and rule permissiveness.",
 			},
 		},
+		AllowBare: true,
+		Subcommands: []SubcommandSpec{
+			{Name: "build"},
+			{Name: "rebuild"},
+			{Name: "status"},
+		},
 		Prepare:             PrepareSubcommands,
 		PrepareSubcommands:  []string{"build", "rebuild"},
 		ReadOnlySubcommands: []string{"status"},
@@ -484,8 +564,11 @@ var commands = []CommandSpec{
 				Description: "Dispatch a live test request with a real tool call to certify provider wire contracts, optionally overriding `--model` or reasoning `--effort`.",
 			},
 		},
-		CLIFlags: ProbeFlags,
-		Prepare:  PrepareNever,
+		CLIFlags:      ProbeFlags,
+		MinPositional: 1,
+		MaxPositional: 1,
+		Usage:         "manvi probe PROVIDER " + FormatFlagsSyntax(ProbeFlags, false),
+		Prepare:       PrepareNever,
 	},
 	{
 		Name: "acp",
@@ -499,8 +582,9 @@ var commands = []CommandSpec{
 				Description: "Serve Manvi over the Agent Client Protocol (ACP v1) as NDJSON JSON-RPC 2.0 on stdin/stdout: `initialize`, `session/new`, `session/prompt` with streamed `session/update` notifications (message and thought chunks, tool calls and their updates, and `notice` updates to a client that advertises the `session.notices` capability; without it, a degraded notice such as a retried stream arrives as a message chunk), `session/request_permission` (fail-closed: hard policy denials are never asked about) and `session/cancel`.",
 			},
 		},
-		CLIFlags: ACPFlags,
-		Prepare:  PrepareAlways,
+		CLIFlags:        ACPFlags,
+		CustomArgParser: true,
+		Prepare:         PrepareAlways,
 	},
 	{
 		Name: "serve",
@@ -514,8 +598,9 @@ var commands = []CommandSpec{
 				Description: "Expose policy evaluation, context preparation, completion parsing, and opt-in `work.*` workbench operations over NDJSON stdio or a detached Unix socket (`--listen` / `--attach`, optional `--idle-exit`, `--memguard-socket`, or deprecated `--legacy-workbench-crud`) for IDE extensions and host apps.",
 			},
 		},
-		CLIFlags: ServeFlags,
-		Prepare:  PrepareNever,
+		CLIFlags:        ServeFlags,
+		CustomArgParser: true,
+		Prepare:         PrepareNever,
 	},
 	{
 		Name: "logo",
@@ -529,7 +614,8 @@ var commands = []CommandSpec{
 				Description: "Draw the Fold M mark in the terminal from block characters, or print the published SVG.",
 			},
 		},
-		Prepare: PrepareNever,
+		CLIFlags: LogoFlags,
+		Prepare:  PrepareNever,
 	},
 	{
 		Name: "logs",
@@ -543,7 +629,8 @@ var commands = []CommandSpec{
 				Description: "Print where `manvi serve` keeps its redacted, 7-day log, list its files, and with `--tail N` print the last N lines. `--json` prints one object. Reads a directory only; never opens or creates a log. See [Logs](#logs).",
 			},
 		},
-		Prepare: PrepareNever,
+		CustomArgParser: true,
+		Prepare:         PrepareNever,
 	},
 	{
 		Name: "sandbox",
@@ -557,7 +644,8 @@ var commands = []CommandSpec{
 				Description: "Execute an arbitrary command or stdio MCP server inside Tier 1 OS containment (macOS Seatbelt / Linux bubblewrap + seccomp) or Tier 2 OCI/devcontainer isolation. Forwards stdin, stdout, stderr, and the child exit code transparently so external agent configs can wrap MCP servers directly. Fails closed on conflicting flags, missing runtimes, or monotonic containment violations. `--posture container` needs an explicit image (`--image` or a devcontainer's `image`) that is digest-pinned (`NAME@sha256:...`) or already present locally; no default image is pulled.",
 			},
 		},
-		Prepare: PrepareNever,
+		CustomArgParser: true,
+		Prepare:         PrepareNever,
 	},
 	{
 		Name:    "version",

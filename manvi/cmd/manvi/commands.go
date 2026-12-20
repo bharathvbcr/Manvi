@@ -33,6 +33,7 @@ type dispatchEnv struct {
 	bootErr    error
 	prepared   bool
 	prepareErr error
+	parsed     clidocs.ParsedArgs
 }
 
 // LoadRegistry performs environment validation, config loading, --yolo conflict
@@ -200,22 +201,15 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		}
 		return gussetCheck(env.out)
 	},
-	"flags": func(env *dispatchEnv, _ string, args []string) error {
-		if helpRequested(args) {
-			_, err := fmt.Fprintln(env.out, flagsUsage)
-			return err
-		}
+	"flags": func(env *dispatchEnv, _ string, _ []string) error {
 		reg, err := env.LoadRegistry()
 		if err != nil {
 			return err
 		}
-		_, err = flagsCommand(env.out, reg, args, surfaceShell)
+		_, err = flagsCommandParsed(env.out, reg, env.parsed, surfaceShell)
 		return err
 	},
-	"lease": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
+	"lease": func(env *dispatchEnv, _ string, _ []string) error {
 		if _, err := env.LoadRegistry(); err != nil {
 			return err
 		}
@@ -224,7 +218,7 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 				return err
 			}
 		}
-		return lease(env.ctx, env.out, args)
+		return leaseParsed(env.ctx, env.out, env.parsed)
 	},
 	"check": func(env *dispatchEnv, cmdName string, args []string) error {
 		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
@@ -367,10 +361,7 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 	"reflect": func(env *dispatchEnv, _ string, args []string) error {
 		return reflectCommandWithEnv(env, args)
 	},
-	"watch": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
+	"watch": func(env *dispatchEnv, _ string, _ []string) error {
 		reg, err := env.LoadRegistry()
 		if err != nil {
 			return err
@@ -378,7 +369,7 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		if err := env.PrepareRepo(); err != nil {
 			return err
 		}
-		return watch(env.out, reg, args)
+		return watchParsed(env.out, reg, env.parsed)
 	},
 	"run": func(env *dispatchEnv, _ string, args []string) error {
 		return runHeadlessWithEnv(env, args)
@@ -389,10 +380,7 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 	"tui": func(env *dispatchEnv, _ string, args []string) error {
 		return runTUIWithEnv(env, args)
 	},
-	"map": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
+	"map": func(env *dispatchEnv, _ string, _ []string) error {
 		reg, err := env.LoadRegistry()
 		if err != nil {
 			return err
@@ -402,17 +390,14 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 				return err
 			}
 		}
-		return mapCommand(env.ctx, env.out, reg, args)
+		return mapCommandParsed(env.ctx, env.out, reg, env.parsed)
 	},
-	"probe": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
+	"probe": func(env *dispatchEnv, _ string, _ []string) error {
 		reg, err := env.LoadRegistry()
 		if err != nil {
 			return err
 		}
-		return probe(env.ctx, env.out, reg, args)
+		return probeParsed(env.ctx, env.out, reg, env.parsed)
 	},
 	"acp": func(env *dispatchEnv, _ string, args []string) error {
 		return acpCommandWithEnv(env, os.Stdin, args)
@@ -454,10 +439,35 @@ func buildCLICommands() []cliCommand {
 	return cmds
 }
 
+func parseSubcommandArgs(cmdName string, args []string) (clidocs.ParsedArgs, error) {
+	spec, ok := clidocs.LookupCommand(cmdName)
+	if !ok {
+		return clidocs.ParsedArgs{}, fmt.Errorf("unknown command %q", cmdName)
+	}
+	return clidocs.ParseArgs(spec, args)
+}
+
 func dispatchCommand(env *dispatchEnv, args []string) error {
 	for _, cmd := range cliCommands {
 		if cmd.spec.Matches(args[0]) && cmd.run != nil {
-			return cmd.run(env, args[0], args[1:])
+			subArgs := args[1:]
+			if !cmd.spec.CustomArgParser {
+				if helpRequested(subArgs) {
+					if cmd.spec.Name == "flags" {
+						_, err := fmt.Fprintln(env.out, flagsUsage)
+						return err
+					}
+					if handled, err := defaultHelp(env.out, args[0], subArgs); handled || err != nil {
+						return err
+					}
+				}
+				parsed, err := clidocs.ParseArgs(cmd.spec, subArgs)
+				if err != nil {
+					return err
+				}
+				env.parsed = parsed
+			}
+			return cmd.run(env, args[0], subArgs)
 		}
 	}
 	return fmt.Errorf("unknown command %q\n\n%s", args[0], usage)

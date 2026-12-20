@@ -509,18 +509,6 @@ func env(key, fallback string) string {
 
 // --- arg helpers ---
 
-func flagValue(args []string, name string) string {
-	for i, a := range args {
-		if a == name && i+1 < len(args) {
-			return args[i+1]
-		}
-		if v, ok := strings.CutPrefix(a, name+"="); ok {
-			return v
-		}
-	}
-	return ""
-}
-
 // takeFlagValue extracts the value of a CLI flag (--name value or --name=value)
 // and returns it alongside a fresh slice with all matching flags before "--"
 // removed. Scanning stops at "--" so positional arguments starting with "-"

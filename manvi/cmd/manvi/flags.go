@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 )
 
 // --- flags ---
@@ -29,10 +29,18 @@ func flagsCommand(out io.Writer, reg *flags.Registry, args []string, from surfac
 		_, err := fmt.Fprintln(out, flagsUsage)
 		return "", err
 	}
-	if len(args) > 0 && args[0] == "set" {
-		return setFlag(out, reg, args[1:], from)
+	parsed, err := parseSubcommandArgs("flags", args)
+	if err != nil {
+		return "", err
 	}
-	return "", showFlags(out, reg, args)
+	return flagsCommandParsed(out, reg, parsed, from)
+}
+
+func flagsCommandParsed(out io.Writer, reg *flags.Registry, parsed clidocs.ParsedArgs, from surface) (string, error) {
+	if parsed.Subcommand == "set" {
+		return setFlag(out, reg, parsed.Positional, from)
+	}
+	return "", showFlagsParsed(out, reg, parsed)
 }
 
 const flagsUsage = `usage:
@@ -239,7 +247,15 @@ func userConfigKeys() map[string]bool {
 }
 
 func showFlags(out io.Writer, reg *flags.Registry, args []string) error {
-	all := slices.Contains(args, "--all")
+	parsed, err := parseSubcommandArgs("flags", args)
+	if err != nil {
+		return err
+	}
+	return showFlagsParsed(out, reg, parsed)
+}
+
+func showFlagsParsed(out io.Writer, reg *flags.Registry, parsed clidocs.ParsedArgs) error {
+	all := parsed.Bool(clidocs.FlagsFlagAll.Name)
 	user := userConfigKeys()
 	for _, key := range reg.Keys() {
 		def, _ := reg.Def(key)

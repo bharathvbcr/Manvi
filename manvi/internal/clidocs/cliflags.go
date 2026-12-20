@@ -259,4 +259,37 @@ var (
 		ACPFlagMode,
 		ACPFlagModel,
 	}
+
+	FlagsFlagAll = CLIFlagSpec{
+		Name:        "all",
+		Description: "include default-valued non-safety settings",
+	}
+	FlagsListFlags = []CLIFlagSpec{
+		FlagsFlagAll,
+	}
+
+	LeaseAcquireFlagTTL = CLIFlagSpec{
+		Name:        "ttl",
+		Value:       "DURATION",
+		Description: "lease duration (default 15m)",
+	}
+	LeaseAcquireFlags = []CLIFlagSpec{
+		LeaseAcquireFlagTTL,
+	}
+
+	WatchFlagJSON = CLIFlagSpec{
+		Name:        "json",
+		Description: "emit raw NDJSON events for CI",
+	}
+	WatchFlags = []CLIFlagSpec{
+		WatchFlagJSON,
+	}
+
+	LogoFlagSVG = CLIFlagSpec{
+		Name:        "svg",
+		Description: "emit the published SVG mark",
+	}
+	LogoFlags = []CLIFlagSpec{
+		LogoFlagSVG,
+	}
 )

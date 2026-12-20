@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -21,8 +21,16 @@ import (
 // documented: the terminal is not a privileged consumer. The same events drive
 // the JSON face, so anything visible here is visible to a CI job or an editor
 // without a second code path to keep in step.
-func watch(out io.Writer, reg *flags.Registry, args []string) (err error) {
-	asJSON := slices.Contains(args, "--json")
+func watch(out io.Writer, reg *flags.Registry, args []string) error {
+	parsed, err := parseSubcommandArgs("watch", args)
+	if err != nil {
+		return err
+	}
+	return watchParsed(out, reg, parsed)
+}
+
+func watchParsed(out io.Writer, reg *flags.Registry, parsed clidocs.ParsedArgs) (err error) {
+	asJSON := parsed.Bool(clidocs.WatchFlagJSON.Name)
 
 	scrubber := newArmedScrubber(nil)
 

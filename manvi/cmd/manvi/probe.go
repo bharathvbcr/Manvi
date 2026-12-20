@@ -37,18 +37,26 @@ type probeTurnResult struct {
 // command an operator runs, and it is the only thing in this repository that
 // can honestly report that an adapter works.
 func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
-	if len(args) == 0 {
+	parsed, err := parseSubcommandArgs("probe", args)
+	if err != nil {
+		return err
+	}
+	return probeParsed(ctx, out, reg, parsed)
+}
+
+func probeParsed(ctx context.Context, out io.Writer, reg *flags.Registry, parsed clidocs.ParsedArgs) error {
+	if len(parsed.Positional) == 0 {
 		return errors.New("usage: manvi probe PROVIDER " + clidocs.FormatFlagsSyntax(clidocs.ProbeFlags, false) + "\n" +
 			"  providers: " + strings.Join(providerNames(), ", "))
 	}
-	name := args[0]
-	model := flagValue(args[1:], clidocs.ProbeFlagModel.Flag())
+	name := parsed.Positional[0]
+	model := parsed.String(clidocs.ProbeFlagModel.Name)
 	// Named on the command line rather than read from llm.effort, for the same
 	// reason the model is: a probe reports on the request it was asked to make.
 	// Silently folding in ambient configuration would make one command's result
 	// depend on an environment the operator is not looking at, and this is the
 	// command whose whole value is that its result is unambiguous.
-	effort := flagValue(args[1:], clidocs.ProbeFlagEffort.Flag())
+	effort := parsed.String(clidocs.ProbeFlagEffort.Name)
 
 	if !knownProvider(name) {
 		// Ahead of the credential lookup, so a typo reads as a typo rather than

@@ -8,22 +8,27 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 )
 
 // --- map ---
 
 // mapCommand builds or reports the repo-navigation index.
 func mapCommand(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
+	parsed, err := parseSubcommandArgs("map", args)
+	if err != nil {
+		return err
+	}
+	return mapCommandParsed(ctx, out, reg, parsed)
+}
+
+func mapCommandParsed(ctx context.Context, out io.Writer, reg *flags.Registry, parsed clidocs.ParsedArgs) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	client := mapClient(projectRoot())
 
-	sub := ""
-	if len(args) > 0 {
-		sub = args[0]
-	}
-	switch sub {
+	switch parsed.Subcommand {
 	case "build":
 		return mapBuild(out, client, ctx)
 	case "rebuild":
@@ -45,7 +50,7 @@ func mapCommand(ctx context.Context, out io.Writer, reg *flags.Registry, args []
 	case "status", "":
 		return mapStatus(out, client, ctx, nil)
 	default:
-		return fmt.Errorf("unknown map subcommand %q (build, rebuild, status)", sub)
+		return fmt.Errorf("unknown map subcommand %q (build, rebuild, status)", parsed.Subcommand)
 	}
 }
 
