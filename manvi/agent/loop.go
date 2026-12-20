@@ -2782,7 +2782,24 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 			}
 		}
 	}
-	if result.GrantID != "" {
+	if len(result.Grants) > 0 {
+		for _, g := range result.Grants {
+			target := g.Target
+			if target == "" {
+				target = name
+			}
+			rule := g.Rule
+			if rule == "" {
+				rule = result.Rule
+			}
+			if _, err := l.appendEvent(session.GrantApplied, session.GrantData{
+				GrantID: g.GrantID, GrantedBy: g.GrantedBy,
+				Rule: rule, Target: target, Reason: result.Text,
+			}); err != nil {
+				return err
+			}
+		}
+	} else if result.GrantID != "" {
 		if _, err := l.appendEvent(session.GrantApplied, session.GrantData{
 			GrantID: result.GrantID, GrantedBy: result.GrantedBy,
 			Rule: result.Rule, Target: name, Reason: result.Text,
