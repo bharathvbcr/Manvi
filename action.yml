@@ -1,0 +1,540 @@
+name: Manvi PR Review
+description: Fork-safe composite GitHub Action running `manvi review` (work.review.pr) with pinned SHA-256 binaries, dcredact egress scrubbing, and inline Pull Request reviews.
+author: Manvi
+
+inputs:
+  repo:
+    description: "Repository directory to review (defaults to GITHUB_WORKSPACE; set to a separate head checkout dir when running from a trusted base workflow)"
+    required: false
+    default: "${{ github.workspace }}"
+  base-sha:
+    description: "PR base commit SHA (40-hex; defaults to pull_request.base.sha)"
+    required: false
+    default: "${{ github.event.pull_request.base.sha }}"
+  head-sha:
+    description: "PR head commit SHA (40-hex; defaults to pull_request.head.sha, never GITHUB_SHA)"
+    required: false
+    default: "${{ github.event.pull_request.head.sha }}"
+  manvi-version:
+    description: "Pinned Manvi release tag (e.g. v0.1.0) when downloading the manvi binary"
+    required: false
+    default: ""
+  manvi-sha256:
+    description: "Expected 64-hex SHA-256 checksum of the downloaded manvi binary (required when binary-dir is unset)"
+    required: false
+    default: ""
+  manvi-release-repo:
+    description: "GitHub repository hosting pinned Manvi release binaries"
+    required: false
+    default: "bharathvbcr/Manvi"
+  devcouncil-version:
+    description: "Pinned DevCouncil release tag (e.g. v0.2.5) for devmap, dcverify, and dcredact binaries"
+    required: false
+    default: "v0.2.5"
+  devcouncil-sha256:
+    description: "Expected 64-hex SHA-256 checksum of the downloaded DevCouncil release archive (required when binary-dir is unset)"
+    required: false
+    default: ""
+  devcouncil-release-repo:
+    description: "GitHub repository hosting pinned DevCouncil release tarballs"
+    required: false
+    default: "bharathvbcr/DevCouncil"
+  binary-dir:
+    description: "Optional pre-staged directory strictly outside $GITHUB_WORKSPACE containing manvi, devmap, dcverify, and dcredact binaries"
+    required: false
+    default: ""
+  refresh-devmap-index:
+    description: "Opt in to refreshing a stale per-worktree DevMap index before blast (true|false; never read from untrusted PR tree)"
+    required: false
+    default: "true"
+  allow-egress:
+    description: "Explicit consent for non-local review provider endpoint class: aws_bedrock or anthropic_api (never read from untrusted PR tree)"
+    required: false
+    default: ""
+  max-spend-usd:
+    description: "Spend ceiling in USD passed to manvi review (never read from untrusted PR tree)"
+    required: false
+    default: "2.0"
+  timeout:
+    description: "Overall review timeout passed to manvi review (Go duration, e.g. 10m)"
+    required: false
+    default: "10m"
+  coverage:
+    description: "Optional path to coverage profile for dcverify diff coverage"
+    required: false
+    default: ""
+  post-review:
+    description: "Post scrubbed inline Pull Request Review on same-repo PRs (forks ALWAYS skip all GitHub write API calls; use a trusted workflow_run poster for forks)"
+    required: false
+    default: "true"
+  github-token:
+    description: "Token used for same-repo Pull Request Review API calls (never used on fork PRs)"
+    required: false
+    default: "${{ github.token }}"
+
+outputs:
+  verdict:
+    description: "Review verdict recommendation: no_concerns_found, changes_required, needs_review, or error"
+    value: ${{ steps.review.outputs.verdict }}
+  exit-code:
+    description: "manvi review exit code: 0 (no_concerns_found), 10 (changes_required), 11 (needs_review), 1 (error)"
+    value: ${{ steps.review.outputs.exit_code }}
+  review-json:
+    description: "Path to bounded manvi-review.json artifact in RUNNER_TEMP"
+    value: ${{ steps.review.outputs.review_json }}
+  review-artifact:
+    description: "Path to bounded devcouncil.pr_review/v1 JSON artifact (pr-review.json) in RUNNER_TEMP"
+    value: ${{ steps.review.outputs.review_artifact }}
+  review-meta:
+    description: "Path to bounded devcouncil.pr_gate_meta/v1 metadata JSON artifact (pr-gate-meta.json) in RUNNER_TEMP"
+    value: ${{ steps.review.outputs.review_meta }}
+  is-fork:
+    description: "Whether the reviewed pull request is from a fork (true|false)"
+    value: ${{ steps.review.outputs.is_fork }}
+
+runs:
+  using: composite
+  steps:
+    - name: Bootstrap pinned Manvi and DevCouncil binaries outside workspace
+      id: bootstrap
+      shell: bash
+      env:
+        REPO_DIR_IN: ${{ inputs.repo }}
+        BIN_DIR_IN: ${{ inputs.binary-dir }}
+        MANVI_VERSION: ${{ inputs.manvi-version }}
+        MANVI_SHA256: ${{ inputs.manvi-sha256 }}
+        MANVI_RELEASE_REPO: ${{ inputs.manvi-release-repo }}
+        DEVCOUNCIL_VERSION: ${{ inputs.devcouncil-version }}
+        DEVCOUNCIL_SHA256: ${{ inputs.devcouncil-sha256 }}
+        DEVCOUNCIL_RELEASE_REPO: ${{ inputs.devcouncil-release-repo }}
+      run: |
+        set -euo pipefail
+
+        resolve_real() {
+          if command -v realpath >/dev/null 2>&1; then
+            realpath "$1"
+          elif [ -d "$1" ]; then
+            (cd "$1" && pwd -P)
+          else
+            local dir base
+            dir="$(cd "$(dirname "$1")" && pwd -P)"
+            base="$(basename "$1")"
+            printf '%s/%s\n' "$dir" "$base"
+          fi
+        }
+
+        sha256_file() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print $1}'
+          else
+            shasum -a 256 "$1" | awk '{print $1}'
+          fi
+        }
+
+        WORKSPACE_REAL="$(resolve_real "$GITHUB_WORKSPACE")"
+        REPO_REAL=""
+        if [ -n "$REPO_DIR_IN" ] && [ -d "$REPO_DIR_IN" ]; then
+          REPO_REAL="$(resolve_real "$REPO_DIR_IN")"
+        fi
+
+        ensure_outside_untrusted() {
+          local target="$1"
+          local resolved
+          resolved="$(resolve_real "$target")"
+          case "$resolved" in
+            "$WORKSPACE_REAL"|"$WORKSPACE_REAL"/*)
+              echo "::error::manvi review action: binary path '$target' resolves inside GITHUB_WORKSPACE"
+              exit 2
+              ;;
+          esac
+          if [ -n "$REPO_REAL" ]; then
+            case "$resolved" in
+              "$REPO_REAL"|"$REPO_REAL"/*)
+                echo "::error::manvi review action: binary path '$target' resolves inside repo under analysis"
+                exit 2
+                ;;
+            esac
+          fi
+          printf '%s\n' "$resolved"
+        }
+
+        if [ -n "$BIN_DIR_IN" ]; then
+          if [ ! -d "$BIN_DIR_IN" ]; then
+            echo "::error::manvi review action: binary-dir does not exist"
+            exit 2
+          fi
+          BIN_DIR="$(ensure_outside_untrusted "$BIN_DIR_IN")"
+        else
+          if ! [[ "$MANVI_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "::error::manvi review action: manvi-version must be a pinned semver tag (e.g. v0.1.0)"
+            exit 64
+          fi
+          if ! [[ "$MANVI_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::manvi review action: manvi-sha256 input (64-hex) is required when downloading manvi"
+            exit 64
+          fi
+          if ! [[ "$MANVI_RELEASE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::manvi review action: manvi-release-repo must be owner/repo"
+            exit 64
+          fi
+          if ! [[ "$DEVCOUNCIL_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+            echo "::error::manvi review action: devcouncil-version must be a pinned semver tag (e.g. v0.2.5)"
+            exit 64
+          fi
+          if ! [[ "$DEVCOUNCIL_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::manvi review action: devcouncil-sha256 input (64-hex) is required when downloading DevCouncil binaries"
+            exit 64
+          fi
+          if ! [[ "$DEVCOUNCIL_RELEASE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::manvi review action: devcouncil-release-repo must be owner/repo"
+            exit 64
+          fi
+
+          OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            x86_64|amd64) ARCH="amd64" ;;
+            arm64|aarch64) ARCH="arm64" ;;
+            *)
+              echo "::error::manvi review action: unsupported architecture $ARCH"
+              exit 2
+              ;;
+          esac
+
+          BIN_DIR="$RUNNER_TEMP/manvi-review-bin"
+          rm -rf "$BIN_DIR"
+          mkdir -p "$BIN_DIR"
+          BIN_DIR="$(ensure_outside_untrusted "$BIN_DIR")"
+
+          # Download and verify pinned Manvi binary.
+          MANVI_ASSET="manvi-${MANVI_VERSION}-${OS}-${ARCH}"
+          MANVI_DL="$RUNNER_TEMP/$MANVI_ASSET"
+          MANVI_URL="https://github.com/${MANVI_RELEASE_REPO}/releases/download/${MANVI_VERSION}/${MANVI_ASSET}"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$MANVI_DL" "$MANVI_URL"
+
+          ACTUAL_MANVI="$(sha256_file "$MANVI_DL" | tr '[:upper:]' '[:lower:]')"
+          EXPECTED_MANVI="$(printf '%s' "$MANVI_SHA256" | tr '[:upper:]' '[:lower:]')"
+          if [ "$ACTUAL_MANVI" != "$EXPECTED_MANVI" ]; then
+            echo "::error::manvi review action: SHA-256 verification failed for downloaded manvi binary"
+            rm -f "$MANVI_DL"
+            exit 2
+          fi
+          mv "$MANVI_DL" "$BIN_DIR/manvi"
+          chmod 0755 "$BIN_DIR/manvi"
+
+          # Download and verify pinned DevCouncil bundle (devmap, dcverify, dcredact).
+          DC_ASSET="devcouncil_${DEVCOUNCIL_VERSION}_${OS}_${ARCH}.tar.gz"
+          DC_ARCHIVE="$RUNNER_TEMP/$DC_ASSET"
+          DC_URL="https://github.com/${DEVCOUNCIL_RELEASE_REPO}/releases/download/${DEVCOUNCIL_VERSION}/${DC_ASSET}"
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$DC_ARCHIVE" "$DC_URL"
+
+          ACTUAL_DC="$(sha256_file "$DC_ARCHIVE" | tr '[:upper:]' '[:lower:]')"
+          EXPECTED_DC="$(printf '%s' "$DEVCOUNCIL_SHA256" | tr '[:upper:]' '[:lower:]')"
+          if [ "$ACTUAL_DC" != "$EXPECTED_DC" ]; then
+            echo "::error::manvi review action: SHA-256 verification failed for downloaded DevCouncil archive"
+            rm -f "$DC_ARCHIVE"
+            exit 2
+          fi
+          tar -xzf "$DC_ARCHIVE" -C "$BIN_DIR"
+          rm -f "$DC_ARCHIVE"
+        fi
+
+        for bin in manvi devmap dcverify dcredact; do
+          if [ ! -x "$BIN_DIR/$bin" ]; then
+            echo "::error::manvi review action: required executable '$bin' not found in binary directory"
+            exit 2
+          fi
+          ensure_outside_untrusted "$BIN_DIR/$bin" >/dev/null
+        done
+
+        echo "bin_dir=$BIN_DIR" >> "$GITHUB_OUTPUT"
+
+    - name: Run Manvi PR review and publish same-repo inline comments
+      id: review
+      shell: bash
+      env:
+        BIN_DIR: ${{ steps.bootstrap.outputs.bin_dir }}
+        REPO_DIR: ${{ inputs.repo }}
+        BASE_SHA: ${{ inputs.base-sha }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+        REFRESH_DEVMAP_INDEX: ${{ inputs.refresh-devmap-index }}
+        ALLOW_EGRESS: ${{ inputs.allow-egress }}
+        MAX_SPEND_USD: ${{ inputs.max-spend-usd }}
+        TIMEOUT: ${{ inputs.timeout }}
+        COVERAGE_IN: ${{ inputs.coverage }}
+        POST_REVIEW: ${{ inputs.post-review }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        GITHUB_API_URL: ${{ github.api_url }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        GITHUB_REPO_ID: ${{ github.repository_id }}
+        PR_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        PR_TITLE: ${{ github.event.pull_request.title }}
+        GOTOOLCHAIN: local
+      run: |
+        set -euo pipefail
+
+        # Fail closed: treat pull requests as forks unless both repo IDs are
+        # positive integers and match strictly.
+        IS_FORK="true"
+        if [[ "$PR_HEAD_REPO_ID" =~ ^[0-9]+$ ]] && [[ "$GITHUB_REPO_ID" =~ ^[0-9]+$ ]] && [ "$PR_HEAD_REPO_ID" = "$GITHUB_REPO_ID" ]; then
+          IS_FORK="false"
+        fi
+        echo "is_fork=$IS_FORK" >> "$GITHUB_OUTPUT"
+
+        if ! [[ "$BASE_SHA" =~ ^[0-9a-fA-F]{40}$ ]] || ! [[ "$HEAD_SHA" =~ ^[0-9a-fA-F]{40}$ ]]; then
+          echo "::error::manvi review action: base-sha and head-sha must be 40-hex commit SHAs"
+          echo "verdict=error" >> "$GITHUB_OUTPUT"
+          echo "exit_code=1" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+
+        ART_DIR="$RUNNER_TEMP/manvi-review-artifacts"
+        rm -rf "$ART_DIR"
+        mkdir -p "$ART_DIR"
+        REVIEW_JSON="$ART_DIR/manvi-review.json"
+        REVIEW_ARTIFACT="$ART_DIR/pr-review.json"
+        META_JSON="$ART_DIR/pr-gate-meta.json"
+
+        # Configure pinned sibling binaries outside workspace.
+        export MANVI_MAP_BINARY="$BIN_DIR/devmap"
+        export MANVI_VERIFY_BINARY="$BIN_DIR/dcverify"
+        export MANVI_REDACT_BINARY="$BIN_DIR/dcredact"
+
+        cmd=(
+          "$BIN_DIR/manvi" review
+          --checkout "$REPO_DIR"
+          --base "$BASE_SHA"
+          --head "$HEAD_SHA"
+          --max-spend-usd "$MAX_SPEND_USD"
+          --timeout "$TIMEOUT"
+          --json
+        )
+        if [ -n "$GITHUB_REPOSITORY" ]; then
+          cmd+=(--repo "$GITHUB_REPOSITORY")
+        fi
+        if [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] && [ "$PR_NUMBER" -gt 0 ]; then
+          cmd+=(--pr "$PR_NUMBER")
+        fi
+        if [ -n "$PR_TITLE" ]; then
+          cmd+=(--title "$PR_TITLE")
+        fi
+        if [ "$REFRESH_DEVMAP_INDEX" = "true" ]; then
+          cmd+=(--refresh-devmap-index)
+        fi
+        if [ -n "$ALLOW_EGRESS" ]; then
+          cmd+=(--allow-egress "$ALLOW_EGRESS")
+        fi
+        if [ -n "$COVERAGE_IN" ]; then
+          cmd+=(--coverage "$COVERAGE_IN")
+        fi
+
+        # Run manvi review (invoking work.review.pr with dcredact; no separate
+        # LLM harness) and bound the JSON artifact size to 2 MiB.
+        set +e
+        "${cmd[@]}" | head -c 2097152 > "$REVIEW_JSON"
+        REVIEW_EXIT=${PIPESTATUS[0]}
+        set -e
+
+        # Write bounded devcouncil.pr_gate_meta/v1 metadata artifact for
+        # workflow_run fork posters.
+        PR_NUM_JSON=0
+        if [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+          PR_NUM_JSON="$PR_NUMBER"
+        fi
+        HEAD_REPO_JSON=0
+        if [[ "$PR_HEAD_REPO_ID" =~ ^[0-9]+$ ]]; then
+          HEAD_REPO_JSON="$PR_HEAD_REPO_ID"
+        fi
+        BASE_REPO_JSON=0
+        if [[ "$GITHUB_REPO_ID" =~ ^[0-9]+$ ]]; then
+          BASE_REPO_JSON="$GITHUB_REPO_ID"
+        fi
+
+        cat > "$META_JSON" <<EOF
+        {
+          "schema": "devcouncil.pr_gate_meta/v1",
+          "pr_number": ${PR_NUM_JSON},
+          "head_sha": "${HEAD_SHA}",
+          "base_sha": "${BASE_SHA}",
+          "head_repo_id": ${HEAD_REPO_JSON},
+          "base_repo_id": ${BASE_REPO_JSON}
+        }
+        EOF
+
+        # Extract verdict and build scrubbed devcouncil.pr_review/v1 artifact
+        # using dcredact fail-closed (never post unredacted review text).
+        VERDICT="error"
+        SCRUB_OK="false"
+        if [ -s "$REVIEW_JSON" ] && command -v python3 >/dev/null 2>&1; then
+          VERDICT="$(python3 - "$REVIEW_JSON" "$REVIEW_ARTIFACT" "$HEAD_SHA" "$BIN_DIR/dcredact" <<'PYEOF'
+        import json, os, re, subprocess, sys
+
+        review_path, artifact_path, head_sha, dcredact_bin = sys.argv[1:5]
+        try:
+            with open(review_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            print("error")
+            sys.exit(0)
+
+        verdict = (data.get("verdict") or {}).get("recommendation") or "needs_review"
+
+        def scrub_text(text):
+            if not text:
+                return ""
+            req = json.dumps({"text": text})
+            proc = subprocess.run(
+                [dcredact_bin, "redact"],
+                input=req,
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError("dcredact exited non-zero")
+            resp = json.loads(proc.stdout)
+            if (
+                not resp.get("ok")
+                or not resp.get("redaction_ran")
+                or resp.get("id") != "dcredact"
+                or resp.get("component") != "dc-redact"
+                or resp.get("schema_version") != 1
+            ):
+                raise RuntimeError("dcredact reply failed validation")
+            out_text = resp.get("text", "")
+            if resp.get("input_bytes") != len(text.encode("utf-8")) or resp.get("output_bytes") != len(out_text.encode("utf-8")):
+                raise RuntimeError("dcredact byte count mismatch")
+            return out_text
+
+        def valid_repo_path(p):
+            if not p or p.startswith("/") or "\\" in p or "\x00" in p:
+                return False
+            parts = p.split("/")
+            if any(seg in ("", ".", "..") for seg in parts):
+                return False
+            if "[REDACTED" in p or "[withheld-secret-path]" in p:
+                return False
+            return True
+
+        try:
+            raw_summary = data.get("summary") or ""
+            scrubbed_summary = scrub_text(raw_summary)[:60000]
+            raw_comments = data.get("comments") or []
+            scrubbed_comments = []
+            for cm in raw_comments:
+                if len(scrubbed_comments) >= 50:
+                    break
+                path = cm.get("path") or ""
+                line = cm.get("line") or 0
+                side = cm.get("side") or "RIGHT"
+                body = cm.get("body") or ""
+                if not isinstance(line, int) or line <= 0 or side not in ("RIGHT", "LEFT"):
+                    continue
+                if not valid_repo_path(path):
+                    continue
+                scrubbed_path = scrub_text(path)
+                if scrubbed_path != path or not valid_repo_path(scrubbed_path):
+                    continue
+                scrubbed_body = scrub_text(body).strip()
+                if not scrubbed_body:
+                    continue
+                scrubbed_comments.append({
+                    "path": scrubbed_path,
+                    "line": line,
+                    "side": side,
+                    "body": scrubbed_body,
+                })
+
+            event = "COMMENT"
+            if verdict == "changes_required":
+                event = "REQUEST_CHANGES"
+
+            artifact = {
+                "schema": "devcouncil.pr_review/v1",
+                "head_sha": head_sha,
+                "event": event,
+                "body": scrubbed_summary,
+                "comments": scrubbed_comments,
+            }
+            with open(artifact_path, "w", encoding="utf-8") as out:
+                json.dump(artifact, out, indent=2)
+                out.write("\n")
+        except Exception:
+            # Fail closed: remove any partial artifact so unredacted text is never posted.
+            try:
+                os.remove(artifact_path)
+            except FileNotFoundError:
+                pass
+            print(verdict)
+            sys.exit(2)
+
+        print(verdict)
+        PYEOF
+          )" && SCRUB_OK="true" || SCRUB_OK="false"
+        fi
+
+        echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
+        echo "exit_code=$REVIEW_EXIT" >> "$GITHUB_OUTPUT"
+        echo "review_json=$REVIEW_JSON" >> "$GITHUB_OUTPUT"
+        echo "review_artifact=$REVIEW_ARTIFACT" >> "$GITHUB_OUTPUT"
+        echo "review_meta=$META_JSON" >> "$GITHUB_OUTPUT"
+
+        # Fork pull requests MUST skip all GitHub write API calls.
+        if [ "$IS_FORK" = "true" ]; then
+          echo "manvi review action: fork PR detected (head_repo_id=${PR_HEAD_REPO_ID:-unset}, base_repo_id=${GITHUB_REPO_ID:-unset}); skipping GitHub write API calls"
+          exit 0
+        fi
+
+        if [ "$POST_REVIEW" != "true" ]; then
+          exit 0
+        fi
+
+        if [ "$SCRUB_OK" != "true" ] || [ ! -s "$REVIEW_ARTIFACT" ]; then
+          echo "::error::manvi review action: dcredact egress scrubbing failed; failing closed and skipping inline review post"
+          exit 0
+        fi
+
+        if [ -z "$GITHUB_TOKEN" ] || [ -z "$GITHUB_REPOSITORY" ] || [ "$PR_NUM_JSON" -le 0 ]; then
+          exit 0
+        fi
+
+        # Submit scrubbed Pull Request Review on same-repo PRs.
+        API_BASE="${GITHUB_API_URL:-https://api.github.com}"
+        REVIEW_PAYLOAD="$(python3 - "$REVIEW_ARTIFACT" <<'PYEOF'
+        import json, sys
+        with open(sys.argv[1], "r", encoding="utf-8") as f:
+            art = json.load(f)
+        if not art.get("body") and not art.get("comments"):
+            sys.exit(0)
+        payload = {
+            "commit_id": art["head_sha"],
+            "event": art.get("event") or "COMMENT",
+            "body": art.get("body") or "",
+            "comments": art.get("comments") or [],
+        }
+        print(json.dumps(payload))
+        PYEOF
+        )"
+        if [ -n "$REVIEW_PAYLOAD" ]; then
+          curl -fsSL --proto '=https' --tlsv1.2 \
+            -X POST \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/json" \
+            -d "$REVIEW_PAYLOAD" \
+            "${API_BASE%/}/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUM_JSON}/reviews" >/dev/null
+        fi
+
+    - name: Enforce Manvi review exit code
+      if: ${{ !cancelled() }}
+      shell: bash
+      env:
+        REVIEW_EXIT_CODE: ${{ steps.review.outputs.exit_code }}
+      run: |
+        set -euo pipefail
+        if ! [[ "$REVIEW_EXIT_CODE" =~ ^[0-9]+$ ]]; then
+          exit 1
+        fi
+        exit "$REVIEW_EXIT_CODE"

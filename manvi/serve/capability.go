@@ -106,27 +106,23 @@ type ProbeResult struct {
 }
 
 // probe answers OpCapabilityProbe.
-func (s *Server) probe(ctx context.Context, raw json.RawMessage) (any, *Error) {
-	var p ProbeParams
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil, badRequest("capability.probe params: %v", err)
-	}
+func (s *Server) probe(ctx context.Context, p ProbeParams) (ProbeResult, *Error) {
 	if strings.TrimSpace(p.Model) == "" {
-		return nil, badRequest("capability.probe requires a model")
+		return ProbeResult{}, badRequest("capability.probe requires a model")
 	}
 	if err := checkTokenCount("declared_context_window", p.DeclaredContextWindow); err != nil {
-		return nil, err
+		return ProbeResult{}, err
 	}
 	if err := checkTokenCount("max_output_tokens", p.MaxOutputTokens); err != nil {
-		return nil, err
+		return ProbeResult{}, err
 	}
 	if p.TimeoutMS < 0 {
-		return nil, badRequest(
+		return ProbeResult{}, badRequest(
 			"timeout_ms is negative (%d); a negative deadline is not a fast probe, "+
 				"it is an unstated one", p.TimeoutMS)
 	}
 	if p.TimeoutMS > maxProbeTimeoutMS {
-		return nil, badRequest(
+		return ProbeResult{}, badRequest(
 			"timeout_ms is %d, past the %d ms ceiling; a probe holds the local lane, "+
 				"so this value is how long one probe may delay every other local call, "+
 				"and a sidecar that accepted 1<<31 would spend 596 hours indistinguishable "+
@@ -163,7 +159,7 @@ func (s *Server) probe(ctx context.Context, raw json.RawMessage) (any, *Error) {
 	}
 	s.probes.settle(cfg, lease, keep)
 	if perr != nil {
-		return nil, perr
+		return ProbeResult{}, perr
 	}
 	return result, nil
 }

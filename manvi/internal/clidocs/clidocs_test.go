@@ -29,6 +29,10 @@ func TestPreparesRepositoryMatchesCommandSpecs(t *testing.T) {
 	}{
 		{nil, true},
 		{[]string{"--prompt", "hi"}, true},
+		{[]string{"--prompt", "hi", "--help"}, false},
+		{[]string{"--prompt", "hi", "-h"}, false},
+		{[]string{"-p", "hi", "-h"}, false},
+		{[]string{"--prompt", "hi", "--", "--help"}, true},
 		{[]string{"tui"}, true},
 		{[]string{"run", "-p", "hi"}, true},
 		{[]string{"acp"}, true},

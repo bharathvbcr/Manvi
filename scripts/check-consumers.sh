@@ -11,6 +11,8 @@
 #
 # Environment:
 #   MANVI_CONSUMER_JARVIS      Jarvis checkout (default: ../Jarvis beside this repo)
+#   MANVI_CONSUMER_DEVCOUNCIL  Optional DevCouncil checkout (default: ../DevCouncil beside this repo)
+#   MANVI_CONSUMER_GITPULSE    Optional GitPulse checkout (default: ../GitPulse beside this repo)
 #   MANVI_CONSUMER_VANI        Optional Vani checkout (default: ../Vani beside this repo)
 #   MANVI_CONSUMER_VANI_CMD    Optional custom check command to run in Vani checkout
 #   MANVI_CONSUMER_REPLACES    file of extra `replace` lines for the scratch
@@ -24,20 +26,58 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 jarvis=${MANVI_CONSUMER_JARVIS:-$root/../Jarvis}
+devcouncil=${MANVI_CONSUMER_DEVCOUNCIL:-$root/../DevCouncil}
+gitpulse=${MANVI_CONSUMER_GITPULSE:-$root/../GitPulse}
 vani=${MANVI_CONSUMER_VANI:-$root/../Vani}
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 
-# 1. Required Jarvis consumer build & vet check.
+# 1. Required Jarvis consumer Go parity, build & vet check.
 if [ ! -f "$jarvis/go.mod" ]; then
 	echo "check-consumers: Jarvis checkout not found at $jarvis (set MANVI_CONSUMER_JARVIS); consumers NOT checked" >&2
 	exit 2
 fi
 jarvis=$(cd "$jarvis" && pwd)
 
+if [ ! -f "$root/manvi/go.mod" ]; then
+	echo "check-consumers: missing $root/manvi/go.mod" >&2
+	exit 1
+fi
+manvi_go_version=$(awk '/^go /{print $2; exit}' "$root/manvi/go.mod")
+if [ -z "$manvi_go_version" ]; then
+	echo "check-consumers: could not read go directive from $root/manvi/go.mod" >&2
+	exit 1
+fi
+
+check_go_version_parity() {
+	local label="$1"
+	local go_mod="$2"
+	local other_version
+	other_version=$(awk '/^go /{print $2; exit}' "$go_mod")
+	if [ -z "$other_version" ]; then
+		echo "check-consumers: could not read go directive from $label ($go_mod)" >&2
+		exit 1
+	fi
+	if [ "$other_version" != "$manvi_go_version" ]; then
+		echo "check-consumers: Go version mismatch: manvi/go.mod declares go $manvi_go_version, but $label ($go_mod) declares go $other_version" >&2
+		exit 1
+	fi
+	echo "check-consumers: Go version parity OK ($label: go $other_version)"
+}
+
+check_go_version_parity "Jarvis" "$jarvis/go.mod"
+
+if [ -f "$devcouncil/backend/go_orchestrator/go.mod" ]; then
+	check_go_version_parity "DevCouncil" "$devcouncil/backend/go_orchestrator/go.mod"
+fi
+
+if [ -f "$gitpulse/go/go.mod" ]; then
+	check_go_version_parity "GitPulse" "$gitpulse/go/go.mod"
+fi
+
 {
-	echo "go $(awk '/^go /{print $2; exit}' "$root/manvi/go.mod")"
+	echo "go $manvi_go_version"
 	printf 'use (\n\t%s\n\t%s\n)\n' "$root/manvi" "$jarvis"
 	if [ -n "${MANVI_CONSUMER_REPLACES:-}" ]; then
 		cat "$MANVI_CONSUMER_REPLACES"
@@ -55,12 +95,13 @@ jarvis=$(cd "$jarvis" && pwd)
 # 2. Optional Vani consumer check hook when a Vani checkout is present.
 if [ -f "$vani/go.mod" ]; then
 	vani=$(cd "$vani" && pwd)
+	check_go_version_parity "Vani" "$vani/go.mod"
 	if [ -n "${MANVI_CONSUMER_VANI_CMD:-}" ]; then
 		echo "check-consumers: Vani ($vani) custom hook"
 		(cd "$vani" && bash -c "$MANVI_CONSUMER_VANI_CMD")
 	else
 		{
-			echo "go $(awk '/^go /{print $2; exit}' "$root/manvi/go.mod")"
+			echo "go $manvi_go_version"
 			printf 'use (\n\t%s\n\t%s\n)\n' "$root/manvi" "$vani"
 			if [ -n "${MANVI_CONSUMER_REPLACES:-}" ]; then
 				cat "$MANVI_CONSUMER_REPLACES"

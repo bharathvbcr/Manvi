@@ -1,0 +1,12 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "The serve contract `HelloResult` gains optional `contract_package_version` and `contract_manifest_digest` strings populated from the pinned `@bharathvbcr/shared-contracts` bundle at build time. Additive only; protocol stays 1.",
+  "migration_steps": [
+    "Pin `@bharathvbcr/shared-contracts` at the same version and SHA-256 digest across DevCouncil, Manvi, and Waylode.",
+    "Hosts (Waylode) validate `contract_package_version` and `contract_manifest_digest` from `hello`, rejecting mismatched contract bundles while emitting a compatibility warning for legacy builds that omit both fields."
+  ]
+}

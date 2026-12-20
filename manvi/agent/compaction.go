@@ -535,11 +535,11 @@ func planCompactionFor(
 				continue
 			}
 			var textTokens int
-			if cache != nil && len(msg.Content) == 1 && textCount == 1 && images == 0 &&
+			if cache != nil && !target.TextOnlyToolHistory && len(msg.Content) == 1 && textCount == 1 && images == 0 &&
 				i < len(cache.msgs) && cache.msgs[i].kind == cbToolResultText &&
 				cache.msgs[i].textOnlyTools == target.TextOnlyToolHistory && cache.msgs[i].text1 == text {
-				// countMessageBlocks adds toolResultBlockOverhead + 4 for message scaffolding.
-				overhead := toolResultBlockOverhead(target.TextOnlyToolHistory) + 4
+				// countMessageBlocks adds nativeToolResultOverhead + 4 for message scaffolding.
+				const overhead = nativeToolResultOverhead + 4
 				textTokens = int(float64(cache.msgs[i].tokens-overhead) * scale)
 			} else {
 				textTokens = estimate(text)
@@ -921,8 +921,17 @@ func countRequestTokensFor(systemPrompt string, toolSchemas []llm.ToolSchema, me
 	total := cache.SystemTokens(systemPrompt)
 	total += cache.ToolTokens(toolSchemas)
 	if cache == nil {
+		prevTextOnlyUser := false
 		for _, msg := range messages {
-			total += countMessageBlocks(msg, target, nil)
+			tok := countMessageBlocks(msg, target, nil)
+			total += tok
+			if target.TextOnlyToolHistory && tok > 0 {
+				curTextOnlyUser := isTextOnlyUserAfterLowering(msg)
+				if prevTextOnlyUser && curTextOnlyUser {
+					total -= 4
+				}
+				prevTextOnlyUser = curTextOnlyUser
+			}
 		}
 		return total
 	}
@@ -994,26 +1003,56 @@ func ImageTokens(b llm.ImageBlock) int {
 	return min(w*h, maxImageTokens)
 }
 
-var (
-	textToolResultWrapperTokens = prompt.EstimateTokens("<tool_response>\n") +
-		prompt.EstimateTokens("\n</tool_response>")
-	textToolCallWrapperTokens = prompt.EstimateTokens("<tool_call>\n{\"name\":\"") +
-		prompt.EstimateTokens("\",\"arguments\":") +
-		prompt.EstimateTokens("}\n</tool_call>")
+const (
+	nativeToolResultOverhead = 8
+	nativeToolCallOverhead   = 12
 )
 
-func toolResultBlockOverhead(textOnlyTools bool) int {
-	if textOnlyTools {
-		return textToolResultWrapperTokens
+func stripReasoningBlocks(msg llm.Message) llm.Message {
+	hasReasoning := false
+	for _, b := range msg.Content {
+		if b.Kind() == llm.KindReasoning {
+			hasReasoning = true
+			break
+		}
 	}
-	return 8
+	if !hasReasoning {
+		return msg
+	}
+	filtered := make([]llm.ContentBlock, 0, len(msg.Content))
+	for _, b := range msg.Content {
+		if b.Kind() == llm.KindReasoning {
+			continue
+		}
+		filtered = append(filtered, b)
+	}
+	msg.Content = filtered
+	return msg
 }
 
-func toolCallBlockOverhead(textOnlyTools bool) int {
-	if textOnlyTools {
-		return textToolCallWrapperTokens
+// isTextOnlyUserAfterLowering reports whether llm.LowerMessageToolBlocks(msg)
+// would be a text-only RoleUser message (matching llm.isTextOnlyUser in
+// lowerToolHistory) without allocating a lowered content slice.
+func isTextOnlyUserAfterLowering(msg llm.Message) bool {
+	if msg.Role != llm.RoleUser || len(msg.Content) == 0 {
+		return false
 	}
-	return 12
+	for _, b := range msg.Content {
+		switch block := b.(type) {
+		case llm.TextBlock, llm.ToolCallBlock:
+			// TextBlock stays TextBlock; ToolCallBlock lowers to TextBlock.
+		case llm.ToolResultBlock:
+			// ToolResultBlock lowers to a TextBlock plus any non-TextBlock inner blocks.
+			for _, inner := range block.Content {
+				if _, ok := inner.(llm.TextBlock); !ok {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func countMessageBlocks(msg llm.Message, target CompactionTarget, cache *TokenCache) int {
@@ -1021,6 +1060,15 @@ func countMessageBlocks(msg llm.Message, target CompactionTarget, cache *TokenCa
 		onCountMessageBlocks(msg)
 	}
 	replayable := llm.MessageReasoningReplayable(msg, target.Provider, target.Model)
+	if target.TextOnlyToolHistory {
+		if !replayable {
+			msg = stripReasoningBlocks(msg)
+			if len(msg.Content) == 0 {
+				return 0
+			}
+		}
+		msg = llm.LowerMessageToolBlocks(msg)
+	}
 	total := 0
 	keptBlocks := 0
 	for _, b := range msg.Content {
@@ -1044,11 +1092,11 @@ func countMessageBlocks(msg llm.Message, target CompactionTarget, cache *TokenCa
 					total += cache.ImageTokens(ib)
 				}
 			}
-			total += toolResultBlockOverhead(target.TextOnlyToolHistory)
+			total += nativeToolResultOverhead
 		case llm.ToolCallBlock:
 			total += prompt.EstimateTokens(block.Name)
 			total += prompt.EstimateTokensBytes(block.Arguments)
-			total += toolCallBlockOverhead(target.TextOnlyToolHistory)
+			total += nativeToolCallOverhead
 		}
 	}
 	if !replayable && keptBlocks == 0 {
@@ -1091,6 +1139,7 @@ const (
 
 type cachedBlock struct {
 	kind    cachedBlockKind
+	isError bool
 	text1   string
 	text2   string
 	imgLen  int
@@ -1099,17 +1148,19 @@ type cachedBlock struct {
 }
 
 type cachedMessage struct {
-	role          llm.Role
-	replayable    bool
-	textOnlyTools bool
-	tokens        int
-	blockCount    int
-	kind          cachedBlockKind
-	text1         string
-	text2         string
-	imgLen        int
-	imgHash       uint64
-	blocks        []cachedBlock
+	role                llm.Role
+	replayable          bool
+	textOnlyTools       bool
+	isError             bool
+	loweredTextOnlyUser bool
+	tokens              int
+	blockCount          int
+	kind                cachedBlockKind
+	text1               string
+	text2               string
+	imgLen              int
+	imgHash             uint64
+	blocks              []cachedBlock
 }
 
 // TokenCache memoizes raw (uncalibrated) token counts for the system prompt,
@@ -1121,17 +1172,24 @@ type cachedMessage struct {
 // and content hashes for images) rather than aliasing caller slices, so any
 // compaction rewrite, waterfall mutation, or model switch that changes
 // replayability is detected and recounted accurately.
+//
+// Native/wire messages (TextOnlyToolHistory == false) and Stage 1 structured
+// messages counted for text-only models (TextOnlyToolHistory == true) use
+// separate message-cache lanes sharing one image-token decode cache so Stage 1
+// compaction planning and Stage 2 lowered wire counting never evict each other.
 type TokenCache struct {
-	sysText     string
-	sysTokens   int
-	hasSys      bool
-	tools       []cachedTool
-	toolsTokens int
-	hasTools    bool
-	seed        maphash.Seed
-	hasSeed     bool
-	images      map[imageCacheKey]int
-	msgs        []cachedMessage
+	sysText      string
+	sysTokens    int
+	hasSys       bool
+	tools        []cachedTool
+	toolsTokens  int
+	hasTools     bool
+	seed         maphash.Seed
+	hasSeed      bool
+	images       map[imageCacheKey]int
+	imageOwner   *TokenCache
+	msgs         []cachedMessage
+	textOnlyMsgs []cachedMessage
 }
 
 func (c *TokenCache) imageKey(data []byte) imageCacheKey {
@@ -1216,6 +1274,9 @@ func (c *TokenCache) ImageTokens(b llm.ImageBlock) int {
 	if c == nil {
 		return ImageTokens(b)
 	}
+	if c.imageOwner != nil {
+		return c.imageOwner.ImageTokens(b)
+	}
 	if len(b.Data) == 0 {
 		return maxImageTokens
 	}
@@ -1273,29 +1334,49 @@ func (c *TokenCache) PlanCompactionFor(
 }
 
 func (c *TokenCache) countMessages(messages []llm.Message, target CompactionTarget) int {
-	if len(messages) < len(c.msgs) {
-		clear(c.msgs[len(messages):])
-		c.msgs = c.msgs[:len(messages)]
-	} else if len(messages) > len(c.msgs) {
-		if cap(c.msgs) < len(messages) {
+	textOnlyTools := target.TextOnlyToolHistory
+	lane := &c.msgs
+	if textOnlyTools {
+		lane = &c.textOnlyMsgs
+	}
+	entries := *lane
+	if len(messages) < len(entries) {
+		clear(entries[len(messages):])
+		entries = entries[:len(messages)]
+	} else if len(messages) > len(entries) {
+		if cap(entries) < len(messages) {
 			grown := make([]cachedMessage, len(messages))
-			copy(grown, c.msgs)
-			c.msgs = grown
+			copy(grown, entries)
+			entries = grown
 		} else {
-			c.msgs = c.msgs[:len(messages)]
+			entries = entries[:len(messages)]
 		}
 	}
+	*lane = entries
+
 	total := 0
-	textOnlyTools := target.TextOnlyToolHistory
+	prevTextOnlyUser := false
 	for i, msg := range messages {
 		replayable := llm.MessageReasoningReplayable(msg, target.Provider, target.Model)
-		if c.messageMatches(&c.msgs[i], msg, replayable, textOnlyTools) {
-			total += c.msgs[i].tokens
-			continue
+		var tok int
+		var curTextOnlyUser bool
+		if c.messageMatches(&entries[i], msg, replayable, textOnlyTools) {
+			tok = entries[i].tokens
+			curTextOnlyUser = entries[i].loweredTextOnlyUser
+		} else {
+			tok = countMessageBlocks(msg, target, c)
+			if textOnlyTools {
+				curTextOnlyUser = isTextOnlyUserAfterLowering(msg)
+			}
+			c.storeMessage(&entries[i], msg, replayable, textOnlyTools, curTextOnlyUser, tok)
 		}
-		tok := countMessageBlocks(msg, target, c)
-		c.storeMessage(&c.msgs[i], msg, replayable, textOnlyTools, tok)
 		total += tok
+		if textOnlyTools && tok > 0 {
+			if prevTextOnlyUser && curTextOnlyUser {
+				total -= 4
+			}
+			prevTextOnlyUser = curTextOnlyUser
+		}
 	}
 	return total
 }
@@ -1325,7 +1406,7 @@ func (c *TokenCache) messageMatches(e *cachedMessage, msg llm.Message, replayabl
 		return ok && tc.Name == e.text1 && string(tc.Arguments) == e.text2
 	case cbToolResultText:
 		tr, ok := msg.Content[0].(llm.ToolResultBlock)
-		if !ok || len(tr.Content) != 1 {
+		if !ok || tr.IsError != e.isError || len(tr.Content) != 1 {
 			return false
 		}
 		tb, ok := tr.Content[0].(llm.TextBlock)
@@ -1367,14 +1448,14 @@ func (c *TokenCache) blockMatches(e *cachedBlock, b llm.ContentBlock) bool {
 		return ok && tc.Name == e.text1 && string(tc.Arguments) == e.text2
 	case cbToolResultText:
 		tr, ok := b.(llm.ToolResultBlock)
-		if !ok || len(tr.Content) != 1 {
+		if !ok || tr.IsError != e.isError || len(tr.Content) != 1 {
 			return false
 		}
 		tb, ok := tr.Content[0].(llm.TextBlock)
 		return ok && tb.Text == e.text1
 	case cbToolResult:
 		tr, ok := b.(llm.ToolResultBlock)
-		if !ok || len(tr.Content) != len(e.inner) {
+		if !ok || tr.IsError != e.isError || len(tr.Content) != len(e.inner) {
 			return false
 		}
 		for i, ib := range tr.Content {
@@ -1388,13 +1469,14 @@ func (c *TokenCache) blockMatches(e *cachedBlock, b llm.ContentBlock) bool {
 	}
 }
 
-func (c *TokenCache) storeMessage(e *cachedMessage, msg llm.Message, replayable, textOnlyTools bool, tokens int) {
+func (c *TokenCache) storeMessage(e *cachedMessage, msg llm.Message, replayable, textOnlyTools, loweredTextOnlyUser bool, tokens int) {
 	*e = cachedMessage{
-		role:          msg.Role,
-		replayable:    replayable,
-		textOnlyTools: textOnlyTools,
-		tokens:        tokens,
-		blockCount:    len(msg.Content),
+		role:                msg.Role,
+		replayable:          replayable,
+		textOnlyTools:       textOnlyTools,
+		loweredTextOnlyUser: loweredTextOnlyUser,
+		tokens:              tokens,
+		blockCount:          len(msg.Content),
 	}
 	if len(msg.Content) == 1 {
 		switch b := msg.Content[0].(type) {
@@ -1422,6 +1504,7 @@ func (c *TokenCache) storeMessage(e *cachedMessage, msg llm.Message, replayable,
 			if len(b.Content) == 1 {
 				if tb, ok := b.Content[0].(llm.TextBlock); ok {
 					e.kind = cbToolResultText
+					e.isError = b.IsError
 					e.text1 = tb.Text
 					return
 				}
@@ -1462,7 +1545,7 @@ func (c *TokenCache) encodeBlock(b llm.ContentBlock) (cachedBlock, bool) {
 	case llm.ToolResultBlock:
 		if len(block.Content) == 1 {
 			if tb, ok := block.Content[0].(llm.TextBlock); ok {
-				return cachedBlock{kind: cbToolResultText, text1: tb.Text}, true
+				return cachedBlock{kind: cbToolResultText, isError: block.IsError, text1: tb.Text}, true
 			}
 		}
 		inner := make([]cachedBlock, len(block.Content))
@@ -1473,7 +1556,7 @@ func (c *TokenCache) encodeBlock(b llm.ContentBlock) (cachedBlock, bool) {
 			}
 			inner[i] = cb
 		}
-		return cachedBlock{kind: cbToolResult, inner: inner}, true
+		return cachedBlock{kind: cbToolResult, isError: block.IsError, inner: inner}, true
 	default:
 		return cachedBlock{}, false
 	}

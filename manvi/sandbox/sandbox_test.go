@@ -3057,3 +3057,316 @@ func seccompShimFilterPath(t *testing.T, argv []string) string {
 	t.Fatalf("argv carries no seccomp shim: %q", argv)
 	return ""
 }
+
+func TestWorkspaceSpecDenyReadAndDenyWriteSeatbeltAndBwrap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX path semantics")
+	}
+	worktree := t.TempDir()
+	outside := t.TempDir()
+
+	// Create target files and directories inside worktree.
+	denyReadFile := filepath.Join(worktree, "private", "token.txt")
+	denyReadDir := filepath.Join(worktree, "vault")
+	denyWriteFile := filepath.Join(worktree, "config", "prod.yaml")
+	denyWriteDir := filepath.Join(worktree, "locked")
+	overlapFile := filepath.Join(worktree, "both.txt")
+
+	for _, dir := range []string{filepath.Dir(denyReadFile), denyReadDir, filepath.Dir(denyWriteFile), denyWriteDir} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{denyReadFile, denyWriteFile, overlapFile} {
+		if err := os.WriteFile(f, []byte("data\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Create symlink escapes for negative tests.
+	symlinkFile := filepath.Join(worktree, "escape-file")
+	outsideFile := filepath.Join(outside, "host-secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, symlinkFile); err != nil {
+		t.Fatal(err)
+	}
+	symlinkDir := filepath.Join(worktree, "escape-dir")
+	if err := os.Symlink(outside, symlinkDir); err != nil {
+		t.Fatal(err)
+	}
+
+	spec := WorkspaceSpec{
+		WorktreeRoot: worktree,
+		DenyRead:     []string{"private/token.txt", denyReadDir, "both.txt"},
+		DenyWrite:    []string{"config/prod.yaml", denyWriteDir, "both.txt"},
+	}
+
+	prepared, err := PrepareWorkspaceSpec(context.Background(), spec, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec: %v", err)
+	}
+
+	realWorktree := prepared.WorktreeRoot
+	realDenyReadFile := filepath.Join(realWorktree, "private", "token.txt")
+	realDenyReadDir := filepath.Join(realWorktree, "vault")
+	realDenyWriteFile := filepath.Join(realWorktree, "config", "prod.yaml")
+	realDenyWriteDir := filepath.Join(realWorktree, "locked")
+	realOverlapFile := filepath.Join(realWorktree, "both.txt")
+
+	// Verify Seatbelt SBPL renders explicit DenyRead and DenyWrite rules.
+	profile, err := BuildSeatbeltProfile(prepared)
+	if err != nil {
+		t.Fatalf("BuildSeatbeltProfile: %v", err)
+	}
+	for _, want := range []string{
+		"(deny file-read* file-write* file-link file-clone",
+		"(literal \"" + realDenyReadFile + "\")",
+		"(literal \"" + realOverlapFile + "\")",
+		"(subpath \"" + realDenyReadDir + "\")",
+		"(deny file-write* file-write-unlink file-link file-clone",
+		"(literal \"" + realDenyWriteFile + "\")",
+		"(subpath \"" + realDenyWriteDir + "\")",
+	} {
+		if !strings.Contains(profile, want) {
+			t.Errorf("Seatbelt profile missing %q:\n%s", want, profile)
+		}
+	}
+
+	// Verify bwrap args render --ro-bind /dev/null and --tmpfs/--remount-ro for
+	// DenyRead, and --ro-bind <p> <p> for DenyWrite without undoing DenyRead on overlap.
+	bwrapArgs, err := BuildBwrapArgs(prepared)
+	if err != nil {
+		t.Fatalf("BuildBwrapArgs: %v", err)
+	}
+	joined := strings.Join(bwrapArgs, " ")
+	for _, want := range []string{
+		"--ro-bind /dev/null " + realDenyReadFile,
+		"--ro-bind /dev/null " + realOverlapFile,
+		"--tmpfs " + realDenyReadDir + " --remount-ro " + realDenyReadDir,
+		"--ro-bind " + realDenyWriteFile + " " + realDenyWriteFile,
+		"--ro-bind " + realDenyWriteDir + " " + realDenyWriteDir,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("bwrap args missing %q:\n%s", want, joined)
+		}
+	}
+	// Overlap file must stay masked with /dev/null, never re-exposed with --ro-bind <file> <file>.
+	if strings.Contains(joined, "--ro-bind "+realOverlapFile+" "+realOverlapFile) {
+		t.Errorf("bwrap args re-exposed overlapping DenyRead+DenyWrite file:\n%s", joined)
+	}
+
+	// Verify fail-closed validation rejects malformed syntax, NUL bytes, and symlink escapes.
+	badInputs := []struct {
+		name string
+		spec WorkspaceSpec
+	}{
+		{"empty", WorkspaceSpec{WorktreeRoot: worktree, DenyRead: []string{""}}},
+		{"whitespace", WorkspaceSpec{WorktreeRoot: worktree, DenyWrite: []string{"   "}}},
+		{"nul-byte", WorkspaceSpec{WorktreeRoot: worktree, DenyRead: []string{"bad\x00path"}}},
+		{"control-char", WorkspaceSpec{WorktreeRoot: worktree, DenyWrite: []string{"bad\npath"}}},
+		{"glob-star", WorkspaceSpec{WorktreeRoot: worktree, DenyRead: []string{"*.env"}}},
+		{"glob-bracket", WorkspaceSpec{WorktreeRoot: worktree, DenyWrite: []string{"config/[ab].yaml"}}},
+		{"relative-escape", WorkspaceSpec{WorktreeRoot: worktree, DenyRead: []string{"../outside"}}},
+		{"symlink-target", WorkspaceSpec{WorktreeRoot: worktree, DenyRead: []string{"escape-file"}}},
+		{"symlink-dir-escape", WorkspaceSpec{WorktreeRoot: worktree, DenyWrite: []string{"escape-dir/host-secret.txt"}}},
+	}
+	for _, tc := range badInputs {
+		t.Run("reject-"+tc.name, func(t *testing.T) {
+			if _, err := PrepareWorkspaceSpec(context.Background(), tc.spec, nil); err == nil {
+				t.Errorf("PrepareWorkspaceSpec(%s) succeeded, want error", tc.name)
+			}
+			if _, err := BuildSeatbeltProfile(tc.spec); err == nil {
+				t.Errorf("BuildSeatbeltProfile(%s) succeeded, want error", tc.name)
+			}
+			if _, err := BuildBwrapArgs(tc.spec); err == nil {
+				t.Errorf("BuildBwrapArgs(%s) succeeded, want error", tc.name)
+			}
+		})
+	}
+
+	// Verify bwrap fails closed on absent DenyRead and absent writable DenyWrite paths.
+	if _, err := BuildBwrapArgs(WorkspaceSpec{
+		WorktreeRoot: worktree,
+		DenyRead:     []string{"does-not-exist.txt"},
+	}); err == nil {
+		t.Error("BuildBwrapArgs accepted absent DenyRead path, want fail-closed error")
+	}
+	if _, err := BuildBwrapArgs(WorkspaceSpec{
+		WorktreeRoot: worktree,
+		DenyWrite:    []string{"does-not-exist-writable.txt"},
+	}); err == nil {
+		t.Error("BuildBwrapArgs accepted absent writable DenyWrite path, want fail-closed error")
+	}
+}
+
+func TestPrepareWorkspaceSpec_ScansMonorepoGitRepoRoot(t *testing.T) {
+	base := t.TempDir()
+	realBase, err := filepath.EvalSymlinks(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repoRoot := filepath.Join(realBase, "repo")
+	pkgApp := filepath.Join(repoRoot, "packages", "app")
+	homeDir := filepath.Join(realBase, "home")
+
+	for _, d := range []string{
+		filepath.Join(repoRoot, ".git", "hooks"),
+		pkgApp,
+		homeDir,
+	} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, ".git", "config"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	parentEnv := filepath.Join(repoRoot, ".env")
+	if err := os.WriteFile(parentEnv, []byte("PARENT_SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	appEnv := filepath.Join(pkgApp, ".env")
+	if err := os.WriteFile(appEnv, []byte("APP_SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	spec, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
+		WorktreeRoot:        pkgApp,
+		HomeDir:             homeDir,
+		AutoDiscoverSecrets: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec: %v", err)
+	}
+	if spec.GitRepoRoot != repoRoot {
+		t.Fatalf("GitRepoRoot = %q, want %q", spec.GitRepoRoot, repoRoot)
+	}
+	if !slices.Contains(spec.RepoSecretFiles, parentEnv) {
+		t.Fatalf("PrepareWorkspaceSpec missed parent monorepo secret %q: RepoSecretFiles=%v", parentEnv, spec.RepoSecretFiles)
+	}
+	if !slices.Contains(spec.RepoSecretFiles, appEnv) {
+		t.Fatalf("PrepareWorkspaceSpec missed app secret %q: RepoSecretFiles=%v", appEnv, spec.RepoSecretFiles)
+	}
+}
+
+func TestBuildGitBoundaryPlan_LinkedWorktreeAndAbsentHooks(t *testing.T) {
+	base := t.TempDir()
+
+	// 1. Linked worktree: preserves readable .git pointer file in ReadOnlyFileBinds
+	//    and overlays writable GitCommonDir in ReadOnlyDirBinds.
+	writableParent := filepath.Join(base, "writable-parent")
+	commonGit := filepath.Join(writableParent, "main", ".git")
+	wtAdmin := filepath.Join(commonGit, "worktrees", "lane")
+	wtDir := filepath.Join(base, "wt-lane")
+	for _, d := range []string{filepath.Join(commonGit, "hooks"), wtAdmin, wtDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dotGitPointer := filepath.Join(wtDir, ".git")
+	if err := os.WriteFile(dotGitPointer, []byte("gitdir: "+wtAdmin+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtAdmin, "commondir"), []byte("../..\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wtPlan, err := BuildGitBoundaryPlan(GitBoundaryInput{
+		WorktreeRoot:   wtDir,
+		GitRepoRoot:    wtDir,
+		GitDir:         wtAdmin,
+		GitCommonDir:   commonGit,
+		GitPointerFile: true,
+	}, []string{wtDir, writableParent})
+	if err != nil {
+		t.Fatalf("BuildGitBoundaryPlan(linked worktree): %v", err)
+	}
+	wantPointerBind := GitBoundaryBind{Source: dotGitPointer, Target: dotGitPointer}
+	if !slices.Contains(wtPlan.ReadOnlyFileBinds, wantPointerBind) {
+		t.Errorf("linked worktree plan missing pointer bind %+v in %+v", wantPointerBind, wtPlan.ReadOnlyFileBinds)
+	}
+	if !slices.Contains(wtPlan.ReadOnlyDirBinds, commonGit) {
+		t.Errorf("linked worktree plan missing ReadOnlyDirBinds %q in %+v", commonGit, wtPlan.ReadOnlyDirBinds)
+	}
+	if !slices.Contains(wtPlan.ReadOnlyTmpfsDirs, filepath.Join(commonGit, "hooks")) {
+		t.Errorf("linked worktree plan missing hooks tmpfs %q in %+v", filepath.Join(commonGit, "hooks"), wtPlan.ReadOnlyTmpfsDirs)
+	}
+
+	// 2. Standalone repo with absent .git/hooks and .git/modules overlays .git read-only
+	//    without creating host directories.
+	standalone := filepath.Join(base, "standalone")
+	standaloneGit := filepath.Join(standalone, ".git")
+	if err := os.MkdirAll(standaloneGit, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(standaloneGit, "config"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(standaloneGit, "config.worktree"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	standalonePlan, err := BuildGitBoundaryPlan(GitBoundaryInput{
+		WorktreeRoot: standalone,
+		GitRepoRoot:  standalone,
+		GitDir:       standaloneGit,
+		GitCommonDir: standaloneGit,
+	}, []string{standalone})
+	if err != nil {
+		t.Fatalf("BuildGitBoundaryPlan(standalone absent hooks): %v", err)
+	}
+	if !slices.Contains(standalonePlan.ReadOnlyDirBinds, standaloneGit) {
+		t.Errorf("standalone plan missing ReadOnlyDirBinds %q in %+v", standaloneGit, standalonePlan.ReadOnlyDirBinds)
+	}
+	for _, cfg := range []string{
+		filepath.Join(standaloneGit, "config"),
+		filepath.Join(standaloneGit, "config.worktree"),
+	} {
+		wantBind := GitBoundaryBind{Source: "/dev/null", Target: cfg}
+		if !slices.Contains(standalonePlan.ReadOnlyFileBinds, wantBind) {
+			t.Errorf("standalone plan missing file bind %+v in %+v", wantBind, standalonePlan.ReadOnlyFileBinds)
+		}
+	}
+	for _, absent := range []string{
+		filepath.Join(standaloneGit, "hooks"),
+		filepath.Join(standaloneGit, "modules"),
+	} {
+		if _, statErr := os.Lstat(absent); !errors.Is(statErr, os.ErrNotExist) {
+			t.Errorf("BuildGitBoundaryPlan must not create host path %s (lstat err=%v)", absent, statErr)
+		}
+	}
+
+	// 3. Absent custom HooksPath inside writable root must fail closed without mutating host.
+	absentHooks := filepath.Join(standalone, ".githooks")
+	if _, err := BuildGitBoundaryPlan(GitBoundaryInput{
+		WorktreeRoot: standalone,
+		GitRepoRoot:  standalone,
+		GitDir:       standaloneGit,
+		GitCommonDir: standaloneGit,
+		HooksPath:    absentHooks,
+	}, []string{standalone}); err == nil {
+		t.Fatalf("expected fail-closed error for absent writable HooksPath %s", absentHooks)
+	} else if !strings.Contains(err.Error(), absentHooks) {
+		t.Errorf("expected error to mention %q, got: %v", absentHooks, err)
+	}
+	if _, statErr := os.Lstat(absentHooks); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("BuildGitBoundaryPlan must not create absent HooksPath %s (lstat err=%v)", absentHooks, statErr)
+	}
+
+	// 4. Synthetic non-git directory produces empty plan with no error.
+	nonGit := filepath.Join(base, "non-git")
+	if err := os.MkdirAll(nonGit, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	nonGitPlan, err := BuildGitBoundaryPlan(GitBoundaryInput{
+		WorktreeRoot: nonGit,
+	}, []string{nonGit})
+	if err != nil {
+		t.Fatalf("BuildGitBoundaryPlan(non-git): %v", err)
+	}
+	if len(nonGitPlan.ReadOnlyDirBinds) != 0 || len(nonGitPlan.ReadOnlyFileBinds) != 0 || len(nonGitPlan.ReadOnlyTmpfsDirs) != 0 {
+		t.Errorf("expected empty plan for non-git dir, got %+v", nonGitPlan)
+	}
+}

@@ -969,7 +969,7 @@ func TestBatchSchemaValidationRefusalsAndHints(t *testing.T) {
 		for _, want := range []string{
 			`missing required field "path"`,
 			`unknown field "file"`,
-			`allowed parameters: limit, offset, path`,
+			`allowed: limit, offset, path`,
 			`field "offset" must be integer, got string`,
 			`args must be a JSON object`,
 			`read:{"path":"main.go","limit":10}`,
@@ -1057,41 +1057,37 @@ func TestBatchSchemaValidationRefusalsAndHints(t *testing.T) {
 	})
 }
 
-func TestBatchSchemaValidationFallsBackOnUnsupportedKeywords(t *testing.T) {
+func TestBatchSchemaValidationCompositeSchemas(t *testing.T) {
 	cases := []struct {
-		name   string
-		schema string
-		args   string
+		name        string
+		schema      string
+		invalidArgs string
+		validArgs   string
 	}{
 		{
-			name:   "oneOf at root",
-			schema: `{"type":"object","properties":{"id":{"type":"string"},"slug":{"type":"string"}},"oneOf":[{"required":["id"]},{"required":["slug"]}],"additionalProperties":false}`,
-			args:   `{"id":"1","extra":"allowed_by_fallback"}`,
+			name:        "oneOf at root",
+			schema:      `{"type":"object","properties":{"id":{"type":"string"},"slug":{"type":"string"}},"oneOf":[{"required":["id"]},{"required":["slug"]}],"additionalProperties":false}`,
+			invalidArgs: `{"id":"1","extra":"rejected"}`,
+			validArgs:   `{"id":"1"}`,
 		},
 		{
-			name:   "anyOf at root",
-			schema: `{"type":"object","properties":{"a":{"type":"string"}},"anyOf":[{"required":["a"]}]}`,
-			args:   `{"unknown":true}`,
+			name:        "anyOf at root",
+			schema:      `{"type":"object","properties":{"a":{"type":"string"}},"anyOf":[{"required":["a"]}]}`,
+			invalidArgs: `{"unknown":true}`,
+			validArgs:   `{"a":"ok"}`,
 		},
 		{
-			name:   "$ref in property",
-			schema: `{"$defs":{"tag":{"type":"string"}},"type":"object","properties":{"tag":{"$ref":"#/$defs/tag"}},"required":["tag"],"additionalProperties":false}`,
-			args:   `{"other":"value"}`,
+			name:        "$ref in property",
+			schema:      `{"$defs":{"tag":{"type":"string"}},"type":"object","properties":{"tag":{"$ref":"#/$defs/tag"}},"required":["tag"],"additionalProperties":false}`,
+			invalidArgs: `{"tag":42}`,
+			validArgs:   `{"tag":"v1"}`,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			h := build(t, []replay.Turn{
-				toolTurn("b1", tools.BatchToolName, fmt.Sprintf(`{"calls":[{"tool":"complex","args":%s},{"tool":"complex","args":null}]}`, tc.args)),
-				textTurn("done"),
-			}, nil)
+			h := build(t, []replay.Turn{textTurn("done")}, nil)
 			withBatch(t, h)
-			// Register without compiled schema failure by using valid JSON Schema;
-			// admitInner must fall back to object-only validation (admitting the
-			// first call's object args while still refusing the second call's null).
-			// The handler itself may still run or be checked by dispatch; we use
-			// an object that passes admitInner's object-only fallback.
 			if err := h.tools.Register(tools.Tool{
 				Schema:   llm.ToolSchema{Name: "complex", Description: "complex", InputSchema: []byte(tc.schema)},
 				ReadOnly: true, Batchable: true,
@@ -1102,14 +1098,182 @@ func TestBatchSchemaValidationFallsBackOnUnsupportedKeywords(t *testing.T) {
 			h.loop.offered = map[string]struct{}{"complex": {}}
 			h.loop.candidates = h.loop.offered
 
-			if _, refusal := h.loop.admitInner("a batch", "complex", []byte(tc.args)); refusal != "" {
-				t.Fatalf("expected object-only fallback to admit %s, got refusal: %s", tc.args, refusal)
+			if _, refusal := h.loop.admitInner("a batch", "complex", []byte(tc.invalidArgs)); refusal == "" {
+				t.Fatalf("expected composite schema to reject invalid args %s", tc.invalidArgs)
+			}
+			if _, refusal := h.loop.admitInner("a batch", "complex", []byte(tc.validArgs)); refusal != "" {
+				t.Fatalf("expected composite schema to admit valid args %s, got refusal: %s", tc.validArgs, refusal)
 			}
 			if _, refusal := h.loop.admitInner("a batch", "complex", []byte(`null`)); refusal == "" {
-				t.Fatalf("expected object-only fallback to still refuse non-object args")
+				t.Fatalf("expected non-object args to be refused")
 			}
 		})
 	}
+}
+
+func TestBatchSchemaValidationFullRulesAndHooks(t *testing.T) {
+	t.Run("enum, minimum/maximum, and array items enforced before execution", func(t *testing.T) {
+		graphSchema := []byte(`{
+			"type":"object",
+			"properties":{
+				"kind":{"type":"string","enum":["callers","callees"]},
+				"depth":{"type":"integer","minimum":1,"maximum":5},
+				"targets":{"type":"array","items":{"type":"string"}}
+			},
+			"required":["kind"],
+			"additionalProperties":false
+		}`)
+		h := build(t, []replay.Turn{
+			toolTurn("b1", tools.BatchToolName, `{"calls":[`+
+				`{"tool":"devcouncil_code","args":{"kind":"invalid"}},`+
+				`{"tool":"devcouncil_code","args":{"kind":"callers","depth":0}},`+
+				`{"tool":"devcouncil_code","args":{"kind":"callers","depth":6}},`+
+				`{"tool":"devcouncil_code","args":{"kind":"callers","targets":[123]}},`+
+				`{"tool":"devcouncil_code","args":{"kind":"callers","depth":2,"targets":["Foo"]}}`+
+				`]}`),
+			textTurn("done"),
+		}, nil)
+		withBatch(t, h)
+		var ran atomic.Int32
+		if err := h.tools.Register(tools.Tool{
+			Schema:   llm.ToolSchema{Name: "devcouncil_code", Description: "code graph", InputSchema: graphSchema},
+			ReadOnly: true, Batchable: true,
+			Handler: func(_ context.Context, call tools.Call) tools.Result {
+				ran.Add(1)
+				return tools.Result{Text: "graph:" + string(call.Arguments)}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := h.loop.Run(context.Background(), userMsg("go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ran.Load() != 1 {
+			t.Fatalf("handler ran %d times, want 1 (only valid sibling)", ran.Load())
+		}
+		if out.Denied != 0 {
+			t.Fatalf("Denied = %d, want 0", out.Denied)
+		}
+		if toolResultBlock(t, h, "b1").IsError {
+			t.Fatalf("expected IsError=false on partial success")
+		}
+		text := toolResults(t, h)["b1"]
+		for _, want := range []string{
+			`"callers"`,
+			`"callees"`,
+			`depth`,
+			`targets`,
+			`graph:{"kind":"callers","depth":2,"targets":["Foo"]}`,
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("batch result missing %q:\n%s", want, text)
+			}
+		}
+	})
+
+	t.Run("omitted additionalProperties allows extra keys per JSON Schema", func(t *testing.T) {
+		openSchema := []byte(`{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}`)
+		h := build(t, []replay.Turn{
+			toolTurn("b1", tools.BatchToolName, `{"calls":[{"tool":"open_lookup","args":{"path":"main.go","extra":true}}]}`),
+			textTurn("done"),
+		}, nil)
+		withBatch(t, h)
+		var ran atomic.Int32
+		if err := h.tools.Register(tools.Tool{
+			Schema:   llm.ToolSchema{Name: "open_lookup", Description: "open", InputSchema: openSchema},
+			ReadOnly: true, Batchable: true,
+			Handler: func(_ context.Context, call tools.Call) tools.Result {
+				ran.Add(1)
+				return tools.Result{Text: "open:" + string(call.Arguments)}
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+			t.Fatal(err)
+		}
+		if ran.Load() != 1 {
+			t.Fatalf("handler ran %d times, want 1", ran.Load())
+		}
+		if toolResultBlock(t, h, "b1").IsError {
+			t.Fatalf("expected IsError=false for open-object schema:\n%s", toolResults(t, h)["b1"])
+		}
+	})
+
+	t.Run("OnValidationError hook runs and rejected calls do not pollute repeat ledger or ToolCalls", func(t *testing.T) {
+		readSchema := []byte(`{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}`)
+		h := build(t, []replay.Turn{textTurn("done")}, nil)
+		withBatch(t, h)
+		var ran atomic.Int32
+		if err := h.tools.Register(tools.Tool{
+			Schema:   llm.ToolSchema{Name: "devcouncil_read_file", Description: "read", InputSchema: readSchema},
+			ReadOnly: true, Batchable: true,
+			Handler: func(_ context.Context, call tools.Call) tools.Result {
+				ran.Add(1)
+				return tools.Result{Text: "read:" + string(call.Arguments)}
+			},
+			OnValidationError: func(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
+				var args struct {
+					Path   string `json:"path"`
+					Offset int    `json:"offset"`
+					Limit  int    `json:"limit"`
+				}
+				if err := json.Unmarshal(call.Arguments, &args, json.RejectUnknownMembers(true)); err == nil &&
+					args.Path != "" && (args.Offset < 0 || args.Limit < 0) {
+					return tools.Errorf("offset and limit must not be negative")
+				}
+				return errRes
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		h.loop.offered = map[string]struct{}{"devcouncil_read_file": {}}
+		h.loop.candidates = h.loop.offered
+
+		// Issue RepeatLimit+2 identical invalid calls with negative offset so any
+		// repeat-ledger entry would trip the repeat limit.
+		negCall := `{"tool":"devcouncil_read_file","args":{"path":"main.go","offset":-1}}`
+		calls := make([]string, RepeatLimit+2)
+		for i := range calls {
+			calls[i] = negCall
+		}
+		out := &Outcome{}
+		res, progressed, err := h.loop.runBatch(context.Background(), out, &stepTally{}, tools.Call{
+			ID:        "b1",
+			Name:      tools.BatchToolName,
+			Arguments: []byte(fmt.Sprintf(`{"calls":[%s]}`, strings.Join(calls, ","))),
+		})
+		if err != nil {
+			t.Fatalf("runBatch err = %v, want nil", err)
+		}
+		if progressed {
+			t.Fatalf("progressed = true, want false when all inner calls refused")
+		}
+		if !res.IsError {
+			t.Fatalf("expected IsError=true when all inner calls refused")
+		}
+		if ran.Load() != 0 {
+			t.Fatalf("handler ran %d times, want 0", ran.Load())
+		}
+		if out.ToolCalls != 0 {
+			t.Fatalf("out.ToolCalls = %d, want 0", out.ToolCalls)
+		}
+		if out.Repeated != 0 {
+			t.Fatalf("out.Repeated = %d, want 0", out.Repeated)
+		}
+		if out.Denied != 0 {
+			t.Fatalf("out.Denied = %d, want 0", out.Denied)
+		}
+		if !strings.Contains(res.Text, "offset and limit must not be negative") {
+			t.Fatalf("expected OnValidationError message in batch result:\n%s", res.Text)
+		}
+		if strings.Contains(res.Text, "already made") {
+			t.Fatalf("refused invalid calls must not hit repeat ledger:\n%s", res.Text)
+		}
+	})
 }
 
 func TestBatchRepeatCountResetsAfterWorkspaceMutation(t *testing.T) {
@@ -1182,5 +1346,73 @@ func TestBatchRepeatRefusalMentionsWorkspaceChange(t *testing.T) {
 	}
 	if text := toolResults(t, h)["b1"]; !strings.Contains(text, "since the last workspace change") {
 		t.Fatalf("expected batch repeat refusal to mention workspace change:\n%s", text)
+	}
+}
+
+func TestBatchNormalizesOptionalNullsAndQuotedScalars(t *testing.T) {
+	h := build(t, []replay.Turn{
+		toolTurn("b1", tools.BatchToolName, `{"calls":[
+			{"tool":"read_chunk","args":{"path":"main.go","offset":"10","limit":"50","ratio":"0.5","raw":"true","filter":null}},
+			{"tool":"read_chunk","args":{"path":null,"limit":"bad"}}
+		]}`),
+		textTurn("done"),
+	}, nil)
+	withBatch(t, h)
+
+	var gotArgs []byte
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "read_chunk",
+			Description: "read a chunk",
+			InputSchema: []byte(`{
+				"type":"object",
+				"required":["path"],
+				"additionalProperties":false,
+				"properties":{
+					"path":{"type":"string"},
+					"offset":{"type":"integer"},
+					"limit":{"type":"integer"},
+					"ratio":{"type":"number"},
+					"raw":{"type":"boolean"},
+					"filter":{"type":"string"}
+				}
+			}`),
+		},
+		ReadOnly:  true,
+		Batchable: true,
+		Handler: func(_ context.Context, call tools.Call) tools.Result {
+			gotArgs = append([]byte(nil), call.Arguments...)
+			return tools.Result{Text: "chunk-ok\n"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := h.loop.Run(context.Background(), userMsg("go")); err != nil {
+		t.Fatal(err)
+	}
+	resText := toolResults(t, h)["b1"]
+	if !strings.Contains(resText, "chunk-ok") {
+		t.Fatalf("first batch item should have been normalized and executed:\n%s", resText)
+	}
+	if !strings.Contains(resText, "refused, not run") {
+		t.Fatalf("second batch item with required null should have been refused:\n%s", resText)
+	}
+
+	var decoded struct {
+		Path   string  `json:"path"`
+		Offset int     `json:"offset"`
+		Limit  int     `json:"limit"`
+		Ratio  float64 `json:"ratio"`
+		Raw    bool    `json:"raw"`
+	}
+	if err := json.Unmarshal(gotArgs, &decoded); err != nil {
+		t.Fatalf("handler received unparseable normalized batch args %q: %v", string(gotArgs), err)
+	}
+	if decoded.Path != "main.go" || decoded.Offset != 10 || decoded.Limit != 50 || decoded.Ratio != 0.5 || !decoded.Raw {
+		t.Fatalf("unexpected normalized batch args %q -> %+v", string(gotArgs), decoded)
+	}
+	if strings.Contains(string(gotArgs), `"filter"`) {
+		t.Errorf("optional null field filter should be omitted from normalized batch args: %s", string(gotArgs))
 	}
 }

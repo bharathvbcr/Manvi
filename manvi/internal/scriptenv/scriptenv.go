@@ -24,6 +24,9 @@ var Names = []string{
 	// verify.yml, for every leg: where check-footprint-perf.sh writes its
 	// Markdown summary.
 	"MANVI_FOOTPRINT_SUMMARY",
+	// verify.yml (bench leg) and verify.sh: path to the external DevCouncil
+	// ergonomics CLI binary used by the replay ergonomics regression gate.
+	"MANVI_ERGONOMICS_CLI",
 	// verify.sh, around the serve host-plane doc generator's test.
 	"MANVI_SERVE_DOCS_OUT",
 	"MANVI_UPDATE_SERVE_DOCS",
@@ -54,8 +57,10 @@ var Names = []string{
 	"MANVI_FORGE_ROUTE_BIN",                   // devcouncil/forge_offload.go
 	"MANVI_LEASE_PRIORITY",                    // devcouncil/mac_lease.go
 	"MANVI_EXP_LOCAL_CONSTRAINED_TOOLS",       // llm/local/constrained.go
-	"MANVI_RESEARCH_TASK_ROUTER",              // agents/research_task_router.go
+	"MANVI_EXP_TASK_ROUTER",                   // agents/research_task_router.go
 	"MANVI_WAYLODE_PR_ACTIVE",                 // internal/waylodepr/waylodepr.go
+	"MANVI_CLAUDE_HOME",                       // codingagent/claude_seat.go
+	"MANVI_PROXY_BRIDGE_SHA256",               // sandbox/container_bridge.go
 }
 
 func init() {

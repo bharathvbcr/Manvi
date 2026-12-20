@@ -108,9 +108,12 @@ func startAgy(ctx context.Context, options Options, argv func(mode string) []str
 	if !filepath.IsAbs(program) || !filepath.IsAbs(options.Cwd) || strings.ContainsAny(program+options.Cwd, "\x00\r\n") {
 		return nil, beforeStart(errors.New("managed Antigravity requires an absolute executable and checkout path"))
 	}
-	if err := requireLaunchableAgy(program); err != nil {
+	resolvedProgram, err := resolveLaunchableAgy(program)
+	if err != nil {
 		return nil, beforeStart(err)
 	}
+	program = resolvedProgram
+	options.Program = program
 	cwd, err := filepath.EvalSymlinks(options.Cwd)
 	if err != nil {
 		return nil, beforeStart(fmt.Errorf("resolve managed checkout: %w", err))

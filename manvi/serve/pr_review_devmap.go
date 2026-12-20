@@ -52,6 +52,14 @@ type PRImpactCount struct {
 	Total int `json:"total"`
 }
 
+// PRBlastWalkCaveat is a structured non-fatal diagnostic recorded during a
+// DevMap blast graph walk (for example, isolated seeds or unresolved namesakes).
+type PRBlastWalkCaveat struct {
+	Kind      string `json:"kind"`
+	Message   string `json:"message"`
+	SeedCount *int   `json:"seed_count,omitempty"`
+}
+
 // PRDevMapImpact reports what DevMap's blast analysis contributed to a review.
 type PRDevMapImpact struct {
 	// Status is used, skipped (the index does not describe this review's head
@@ -68,11 +76,13 @@ type PRDevMapImpact struct {
 	GenerationID int    `json:"generation_id,omitempty"`
 	// Complete is false when DevMap could not place every changed line in a
 	// symbol or could not read part of the change: the lists are a lower bound.
-	Complete       bool          `json:"complete"`
-	Unattributed   int           `json:"unattributed,omitempty"`
-	Unavailable    int           `json:"unavailable,omitempty"`
-	ChangedSymbols PRImpactCount `json:"changed_symbols"`
-	DirectCallers  PRImpactCount `json:"direct_callers"`
+	Complete             bool                                  `json:"complete"`
+	CompletenessEnvelope *mapclient.DevMapCompletenessEnvelope `json:"completeness_envelope,omitempty"`
+	WalkCaveats          []PRBlastWalkCaveat                   `json:"walk_caveats,omitempty"`
+	Unattributed         int                                   `json:"unattributed,omitempty"`
+	Unavailable          int                                   `json:"unavailable,omitempty"`
+	ChangedSymbols       PRImpactCount                         `json:"changed_symbols"`
+	DirectCallers        PRImpactCount                         `json:"direct_callers"`
 	// DirectCallees counts outbound dependencies of the changed symbols
 	// collected via `devmap deps` on the same snapshot as blast.
 	DirectCallees *PRImpactCount `json:"direct_callees,omitempty"`
@@ -154,6 +164,31 @@ func parsePRBlast(raw []byte) (*mapclient.Blast, string, error) {
 		return nil, "", fmt.Errorf("decode devmap blast repository: %w", err)
 	}
 	return b, envelope.Repository.Root, nil
+}
+
+// parsePRBlastWalkCaveats decodes optional `walk_caveats` entries from a raw
+// `devmap blast --json` payload and scrubs any secret-path spellings.
+func parsePRBlastWalkCaveats(raw []byte) []PRBlastWalkCaveat {
+	var envelope struct {
+		WalkCaveats []PRBlastWalkCaveat `json:"walk_caveats"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil || len(envelope.WalkCaveats) == 0 {
+		return nil
+	}
+	out := make([]PRBlastWalkCaveat, 0, len(envelope.WalkCaveats))
+	for _, c := range envelope.WalkCaveats {
+		if strings.TrimSpace(c.Kind) == "" && strings.TrimSpace(c.Message) == "" {
+			continue
+		}
+		if policy.SecretPathSpelling(c.Message) {
+			c.Message = "[WITHHELD_SECRET_PATH]"
+		}
+		out = append(out, c)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // prBlastStart is where a blast report says its change starts: the part of
@@ -304,9 +339,26 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 		view.report.Status = PRDevMapImpactUsed
 		view.blast = rep
 		view.index = res.Index
-		view.report.Complete = rep.Complete && len(rep.Unattributed) == 0 && len(rep.Unavailable) == 0
-		view.report.Unattributed = len(rep.Unattributed)
+		env := mapclient.CompletenessEnvelopeFromBlast(rep)
+		view.report.CompletenessEnvelope = &env
+		view.report.WalkCaveats = parsePRBlastWalkCaveats(res.Data)
+		hasSeeds := len(rep.Seeds) > 0
+		significantUnattributed := 0
+		for _, u := range rep.Unattributed {
+			if !mapclient.IsBenignUnattributed(u, hasSeeds) {
+				significantUnattributed++
+			}
+		}
+		cls := rep.ClassifyCompleteness()
+		view.report.Complete = rep.Complete && significantUnattributed == 0 && len(rep.Unavailable) == 0 && !cls.UnattributedMismatch && env.Complete
+		view.report.Unattributed = significantUnattributed
 		view.report.Unavailable = len(rep.Unavailable)
+		if extraIncomplete, extraGaps := parsePRBlastExtras(res.Data, view.report.Unattributed); len(extraGaps) > 0 || extraIncomplete {
+			if extraIncomplete {
+				view.report.Complete = false
+			}
+			view.report.CoverageGaps = append(view.report.CoverageGaps, extraGaps...)
+		}
 
 		seen := make(map[string]bool, len(rep.Seeds))
 		for _, s := range rep.Seeds {
@@ -531,6 +583,30 @@ func capStrings(in []string, limit int) []string {
 	return in
 }
 
+func formatPRBlastUnavailable(u mapclient.BlastUnavailable) string {
+	kind := promptText(strings.TrimSpace(u.Kind))
+	if kind == "" {
+		kind = "unknown"
+	}
+	var meta []string
+	if u.Depth != nil {
+		meta = append(meta, fmt.Sprintf("depth=%d", *u.Depth))
+	}
+	if u.Reached != nil {
+		meta = append(meta, fmt.Sprintf("reached=%d", *u.Reached))
+	}
+	if u.Lines != nil {
+		meta = append(meta, fmt.Sprintf("lines=%d", *u.Lines))
+	}
+	if u.Ranges != nil {
+		meta = append(meta, fmt.Sprintf("ranges=%d", *u.Ranges))
+	}
+	if len(meta) > 0 {
+		return fmt.Sprintf("%s (%s)", kind, strings.Join(meta, ", "))
+	}
+	return kind
+}
+
 // writePRImpactSection renders the blast summary for a reviewer prompt.
 func writePRImpactSection(b *strings.Builder, v prImpactView, reviewed []string) {
 	r := v.report
@@ -543,7 +619,34 @@ func writePRImpactSection(b *strings.Builder, v prImpactView, reviewed []string)
 	if r.Complete {
 		b.WriteString("Completeness: complete for the indexed languages.\n")
 	} else {
-		fmt.Fprintf(b, "Completeness: INCOMPLETE, a lower bound (%d changed range(s) outside any symbol, %d part(s) unreadable).\n", r.Unattributed, r.Unavailable)
+		var parts []string
+		if r.Unattributed > 0 {
+			parts = append(parts, fmt.Sprintf("%d changed range(s) outside any symbol", r.Unattributed))
+		}
+		if v.blast != nil && len(v.blast.Unavailable) > 0 {
+			kinds := make([]string, 0, len(v.blast.Unavailable))
+			for _, u := range v.blast.Unavailable {
+				kinds = append(kinds, formatPRBlastUnavailable(u))
+			}
+			parts = append(parts, "unavailable: "+strings.Join(kinds, ", "))
+		} else if r.Unavailable > 0 {
+			parts = append(parts, fmt.Sprintf("%d unavailable part(s)", r.Unavailable))
+		}
+		if len(parts) > 0 {
+			fmt.Fprintf(b, "Completeness: INCOMPLETE, a lower bound (%s).\n", strings.Join(parts, "; "))
+		} else {
+			b.WriteString("Completeness: INCOMPLETE, a lower bound.\n")
+		}
+	}
+	if len(r.WalkCaveats) > 0 {
+		b.WriteString("Walk caveats:\n")
+		for _, c := range r.WalkCaveats {
+			if c.SeedCount != nil {
+				fmt.Fprintf(b, "  - %s (%d seed(s)): %s\n", promptText(c.Kind), *c.SeedCount, promptText(c.Message))
+			} else {
+				fmt.Fprintf(b, "  - %s: %s\n", promptText(c.Kind), promptText(c.Message))
+			}
+		}
 	}
 	fmt.Fprintf(b, "Changed symbols (%d of %d):\n", r.ChangedSymbols.Shown, r.ChangedSymbols.Total)
 	for _, s := range v.changedSymbols {
@@ -593,4 +696,92 @@ func writePRImpactSection(b *strings.Builder, v prImpactView, reviewed []string)
 	if r.AffectedTests.Total > 0 {
 		fmt.Fprintf(b, "Tests reaching the change (%d of %d): %s\n", r.AffectedTests.Shown, r.AffectedTests.Total, promptList(v.tests))
 	}
+}
+
+// sanitizeBlastGapText replaces any whitespace-delimited token matching
+// policy.SecretPathSpelling so blast caveats/envelope messages never echo
+// secret-bearing paths into reviewer prompts.
+func sanitizeBlastGapText(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if policy.SecretPathSpelling(s) {
+		return "[WITHHELD_SECRET_PATH]"
+	}
+	fields := strings.Fields(s)
+	changed := false
+	for i, tok := range fields {
+		trimmed := strings.Trim(tok, ".,;:()[]\"'`")
+		if trimmed != "" && policy.SecretPathSpelling(trimmed) {
+			fields[i] = strings.Replace(tok, trimmed, "[WITHHELD_SECRET_PATH]", 1)
+			changed = true
+		}
+	}
+	if !changed {
+		return s
+	}
+	return strings.Join(fields, " ")
+}
+
+// parsePRBlastExtras extracts walk_caveats and completeness_envelope directly
+// from raw `devmap blast --json` output without requiring a DevCouncil
+// dc/devmap.Blast schema change.
+func parsePRBlastExtras(raw []byte, knownUnattributed int) (incomplete bool, gaps []string) {
+	var doc struct {
+		WalkCaveats []struct {
+			Kind      string `json:"kind"`
+			Message   string `json:"message"`
+			SeedCount *int   `json:"seed_count"`
+		} `json:"walk_caveats"`
+		CompletenessEnvelope *struct {
+			Complete        bool     `json:"complete"`
+			WalkIncomplete  bool     `json:"walk_incomplete"`
+			Truncated       bool     `json:"truncated"`
+			Stale           bool     `json:"stale"`
+			DegradedReasons []string `json:"degraded_reasons"`
+			Unattributed    []struct {
+				Path   string `json:"path"`
+				Reason string `json:"reason"`
+			} `json:"unattributed"`
+		} `json:"completeness_envelope"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return false, nil
+	}
+	for _, wc := range doc.WalkCaveats {
+		kind := sanitizeBlastGapText(wc.Kind)
+		msg := sanitizeBlastGapText(wc.Message)
+		switch {
+		case kind != "" && msg != "":
+			gaps = append(gaps, fmt.Sprintf("walk caveat (%s): %s", kind, msg))
+		case kind != "":
+			gaps = append(gaps, fmt.Sprintf("walk caveat (%s)", kind))
+		case msg != "":
+			gaps = append(gaps, "walk caveat: "+msg)
+		}
+	}
+	if env := doc.CompletenessEnvelope; env != nil {
+		if !env.Complete || env.WalkIncomplete || env.Truncated || env.Stale || len(env.DegradedReasons) > 0 || len(env.Unattributed) > 0 {
+			incomplete = true
+		}
+		if env.WalkIncomplete {
+			gaps = append(gaps, "completeness envelope: walk incomplete")
+		}
+		if env.Truncated {
+			gaps = append(gaps, "completeness envelope: truncated")
+		}
+		if env.Stale {
+			gaps = append(gaps, "completeness envelope: stale")
+		}
+		for _, r := range env.DegradedReasons {
+			if clean := sanitizeBlastGapText(r); clean != "" {
+				gaps = append(gaps, "completeness envelope degraded: "+clean)
+			}
+		}
+		if len(env.Unattributed) > 0 && knownUnattributed == 0 {
+			gaps = append(gaps, fmt.Sprintf("completeness envelope: %d unattributed path(s)", len(env.Unattributed)))
+		}
+	}
+	return incomplete, gaps
 }

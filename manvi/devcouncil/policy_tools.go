@@ -3,6 +3,7 @@ package devcouncil
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -77,7 +78,7 @@ func (r *Registry) policyCheck(ctx context.Context, call tools.Call) tools.Resul
 	if err != nil {
 		return unavailable("policy decision", err)
 	}
-	return ok(r.decisionPayload(decision))
+	return annotatePreview(ok(r.decisionPayload(decision)), decision)
 }
 
 // policyCheckCommand previews devcouncil_exec_command's gate decision for a
@@ -107,7 +108,7 @@ func (r *Registry) policyCheckCommand(ctx context.Context, call tools.Call) tool
 	if err != nil {
 		return unavailable("command policy decision", err)
 	}
-	return ok(r.decisionPayload(decision))
+	return annotatePreview(ok(r.decisionPayload(decision)), decision)
 }
 
 // decisionPayload renders a decision so an agent can branch without reading
@@ -138,18 +139,19 @@ func (r *Registry) decisionPayload(d policy.Decision) map[string]any {
 	if d.GrantID != "" {
 		payload["granted_by"] = d.GrantedBy
 		payload["grant_id"] = d.GrantID
-		// A granted allow is not a clean pass, and the payload says so.
-		payload["clean"] = false
 	}
 	if d.Demoted != "" {
 		payload["demoted"] = d.Demoted
-		payload["clean"] = false
 	}
 	if d.Widened != "" {
 		// Named on every decision it authorises, not only on the one that
 		// created it. An agent reading this should be able to tell a write the
 		// plan authorised from one its own earlier argument did.
 		payload["widened"] = d.Widened
+	}
+	if !d.Clean() {
+		// Any non-clean decision (degraded check, override grant, posture
+		// demotion, self-widened scope, or block) is never a clean pass.
 		payload["clean"] = false
 	}
 	if d.Blocked() {
@@ -356,6 +358,100 @@ func annotate(result tools.Result, d policy.Decision) tools.Result {
 	return result
 }
 
+// annotatePreview propagates decision qualifications from a read-only policy
+// preview onto tools.Result via annotate, while keeping the JSON payload text
+// intact and leaving Blocked false because the preview itself answered rather
+// than being refused by the gate.
+func annotatePreview(result tools.Result, d policy.Decision) tools.Result {
+	rawText := result.Text
+	annotated := annotate(result, d)
+	annotated.Text = rawText
+	annotated.Blocked = false
+	return annotated
+}
+
+// annotateAll merges qualifications from every non-clean decision onto result
+// without overwriting earlier grants, demotions, widenings, or degraded notes.
+func annotateAll(result tools.Result, decisions ...policy.Decision) tools.Result {
+	for _, d := range decisions {
+		if d.Clean() {
+			continue
+		}
+		if d.Blocked() {
+			result.Blocked = true
+		}
+		result.Rule = mergeQualificationField(result.Rule, string(d.Rule))
+		result.Severity = mergeQualificationField(result.Severity, string(d.Severity))
+		if d.GrantID != "" {
+			if result.GrantID == "" {
+				result.GrantID = d.GrantID
+				result.GrantedBy = d.GrantedBy
+			} else if result.GrantID != d.GrantID {
+				label := d.Target
+				if label == "" {
+					label = "target"
+				}
+				var note string
+				if d.GrantedBy != "" {
+					note = fmt.Sprintf("additional server %s allowed by grant %s (%s)", label, d.GrantID, d.GrantedBy)
+				} else {
+					note = fmt.Sprintf("additional server %s allowed by grant %s", label, d.GrantID)
+				}
+				if !slices.Contains(result.Degraded, note) {
+					result.Degraded = append(result.Degraded, note)
+				}
+			}
+			if !hasGrantID(result.Grants, d.GrantID) {
+				result.Grants = append(result.Grants, tools.Grant{
+					GrantID:   d.GrantID,
+					GrantedBy: d.GrantedBy,
+					Rule:      string(d.Rule),
+					Target:    d.Target,
+				})
+			}
+		}
+		if d.Demoted != "" {
+			result.Demoted = mergeQualificationField(result.Demoted, d.Demoted)
+			result.Text += fmt.Sprintf("\n[%s would have blocked this: %s — allowed by %s]",
+				d.Rule, d.Reason, d.Demoted)
+		}
+		for _, note := range d.Degraded {
+			if note != "" && !slices.Contains(result.Degraded, note) {
+				result.Degraded = append(result.Degraded, note)
+			}
+		}
+		if d.Widened != "" {
+			result.Widened = mergeQualificationField(result.Widened, d.Widened)
+		}
+	}
+	return result
+}
+
+func mergeQualificationField(existing, add string) string {
+	add = strings.TrimSpace(add)
+	if add == "" {
+		return existing
+	}
+	if existing == "" {
+		return add
+	}
+	for _, part := range strings.Split(existing, ", ") {
+		if part == add {
+			return existing
+		}
+	}
+	return existing + ", " + add
+}
+
+func hasGrantID(grants []tools.Grant, id string) bool {
+	for _, g := range grants {
+		if g.GrantID == id {
+			return true
+		}
+	}
+	return false
+}
+
 // --- the override seam ---
 
 func (r *Registry) requestOverride(ctx context.Context, call tools.Call) tools.Result {
@@ -418,7 +514,11 @@ func (r *Registry) requestOverride(ctx context.Context, call tools.Call) tools.R
 			return unavailable("policy decision", writeErr)
 		}
 		if !writeDecision.Blocked() {
-			if delDec, delErr := r.deps.Gate.EvaluateWrite(target, task, dc.OpDelete); delErr == nil && delDec.Blocked() {
+			delDec, delErr := r.deps.Gate.EvaluateWrite(target, task, dc.OpDelete)
+			if delErr != nil {
+				return unavailable("policy decision", delErr)
+			}
+			if delDec.Blocked() {
 				writeDecision = delDec
 				op = dc.OpDelete
 			}

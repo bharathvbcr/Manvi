@@ -30,8 +30,7 @@ func TestAdvB26CredsLocalScanNeverSendsACredentialOrCarriesTerminalControls(t *t
 	defer srv.Close()
 	t.Setenv("OPENAI_API_KEY", "sk-advb26-sentinel")
 	t.Setenv("LOCAL_API_KEY", "sk-advb26-sentinel")
-	raw, _ := json.Marshal(ScanParams{Endpoints: []string{srv.URL + "/v1"}})
-	got, opErr := scanServer().localScan(context.Background(), raw)
+	got, opErr := scanServer().localScan(context.Background(), ScanParams{Endpoints: []string{srv.URL + "/v1"}})
 	if opErr != nil {
 		t.Fatalf("localScan: %v", opErr)
 	}

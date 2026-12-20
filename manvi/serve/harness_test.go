@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -230,6 +231,67 @@ func TestHarnessResolveRefusesWhatASpecMayNotCarry(t *testing.T) {
 	}
 }
 
+func TestHarnessResolveEnforcesStrictTopLevelAndSpecRefDecoding(t *testing.T) {
+	r := newTestResolver(t)
+	opts := Options{HardRules: true, Modules: []Module{HarnessModule{Resolver: r}}}
+
+	badTopAndSpec := map[string]string{
+		"duplicate session_id":         `{"session_id":"s1","session_id":"s2","provider":"local","spec":{"kind":"inline","inline":{"name":"x"}}}`,
+		"escaped duplicate session_id": `{"session_id":"s1","session_\u0069d":"s2","provider":"local","spec":{"kind":"inline","inline":{"name":"x"}}}`,
+		"duplicate provider":           `{"session_id":"s1","provider":"local","provider":"anthropic","spec":{"kind":"inline","inline":{"name":"x"}}}`,
+		"duplicate spec":               `{"session_id":"s1","provider":"local","spec":{"kind":"named","name":"registered"},"spec":{"kind":"named","name":"registered"}}`,
+		"case-folded top key":          `{"Session_ID":"s1","provider":"local","spec":{"kind":"inline","inline":{"name":"x"}}}`,
+		"unknown top key":              `{"session_id":"s1","provider":"local","extra":1,"spec":{"kind":"inline","inline":{"name":"x"}}}`,
+		"duplicate spec.kind":          `{"session_id":"s1","provider":"local","spec":{"kind":"inline","kind":"inline","inline":{"name":"x"}}}`,
+		"escaped duplicate spec.kind":  `{"session_id":"s1","provider":"local","spec":{"kind":"inline","k\u0069nd":"inline","inline":{"name":"x"}}}`,
+		"duplicate spec.name":          `{"session_id":"s1","provider":"local","spec":{"kind":"named","name":"registered","name":"registered"}}`,
+		"duplicate spec.inline":        `{"session_id":"s1","provider":"local","spec":{"kind":"inline","inline":{"name":"x"},"inline":{"name":"y"}}}`,
+		"case-folded spec key":         `{"session_id":"s1","provider":"local","spec":{"Kind":"inline","inline":{"name":"x"}}}`,
+		"unknown spec key":             `{"session_id":"s1","provider":"local","spec":{"kind":"inline","extra":true,"inline":{"name":"x"}}}`,
+		"null params":                  `null`,
+		"invalid utf8":                 "{\"session_id\":\"s\xff\",\"provider\":\"local\",\"spec\":{\"kind\":\"inline\",\"inline\":{\"name\":\"x\"}}}",
+		"lone surrogate":               `{"session_id":"s\ud800","provider":"local","spec":{"kind":"inline","inline":{"name":"x"}}}`,
+		"trailing token":               `{"session_id":"s1","provider":"local","spec":{"kind":"inline","inline":{"name":"x"}}} {}`,
+	}
+	for name, rawParams := range badTopAndSpec {
+		t.Run("bad_request/"+name, func(t *testing.T) {
+			// Direct handler check.
+			if _, e := r.resolve(context.Background(), json.RawMessage(rawParams)); e == nil || e.Code != ErrBadRequest {
+				t.Fatalf("resolve(%s) = %+v, want E_BAD_REQUEST", name, e)
+			}
+			// End-to-end wire check (skipping raw invalid UTF-8 / trailing tokens that
+			// cannot be embedded inside a valid outer JSON object).
+			if name != "invalid utf8" && name != "lone surrogate" && name != "trailing token" {
+				line := `{"id":"hr-bad","op":"harness.resolve","params":` + rawParams + "}\n"
+				resps := runLines(t, opts, line)
+				if len(resps) != 1 || resps[0].OK || resps[0].Error == nil || resps[0].Error.Code != ErrBadRequest {
+					t.Fatalf("wire harness.resolve(%s) = %+v, want E_BAD_REQUEST", name, resps)
+				}
+				if resps[0].ID != "hr-bad" {
+					t.Fatalf("wire harness.resolve(%s) id = %q, want %q", name, resps[0].ID, "hr-bad")
+				}
+			}
+		})
+	}
+
+	// Duplicate key inside spec.inline must still reach harness.DecodeSpec and
+	// return E_HARNESS_REFUSED with the correlated request id.
+	t.Run("inline_duplicate_returns_harness_refused_with_id", func(t *testing.T) {
+		line := `{"id":"hr-inline-dup","op":"harness.resolve","params":{"session_id":"s1","provider":"local","spec":{"kind":"inline","inline":{"name":"x","name":"y"}}}}` + "\n"
+		resps := runLines(t, opts, line)
+		if len(resps) != 1 {
+			t.Fatalf("got %d responses, want 1", len(resps))
+		}
+		resp := resps[0]
+		if resp.ID != "hr-inline-dup" {
+			t.Fatalf("id = %q, want %q", resp.ID, "hr-inline-dup")
+		}
+		if resp.OK || resp.Error == nil || resp.Error.Code != ErrHarnessRefused {
+			t.Fatalf("resp = %+v, want E_HARNESS_REFUSED", resp)
+		}
+	})
+}
+
 func TestHarnessResolveRefusesAnEssentialOrReservedSectionName(t *testing.T) {
 	r := newTestResolver(t)
 	for _, name := range testReserved {
@@ -291,6 +353,61 @@ func TestHarnessResolveRefusesAMalformedRequest(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHarnessResolveRejectsEnvelopeDuplicatesWhilePreservingInlineRefusal(t *testing.T) {
+	r := newTestResolver(t)
+	opts := Options{HardRules: true, Modules: []Module{HarnessModule{Resolver: r}}}
+
+	badRequests := map[string]string{
+		"top-level dup session_id": `{"session_id":"a","session_id":"b","provider":"local","spec":{"kind":"named","name":"registered"}}`,
+		"top-level escaped dup":    `{"session_id":"a","provid\u0065r":"local","provider":"local","spec":{"kind":"named","name":"registered"}}`,
+		"top-level dup spec":       `{"session_id":"a","provider":"local","spec":{"kind":"named","name":"registered"},"spec":{"kind":"named","name":"registered"}}`,
+		"spec dup kind":            `{"session_id":"a","provider":"local","spec":{"kind":"named","kind":"inline","name":"registered"}}`,
+		"spec dup name":            `{"session_id":"a","provider":"local","spec":{"kind":"named","name":"a","name":"registered"}}`,
+		"spec dup inline":          `{"session_id":"a","provider":"local","spec":{"kind":"inline","inline":{"name":"x"},"inline":{"name":"y"}}}`,
+		"case-folded top key":      `{"SESSION_ID":"a","provider":"local","spec":{"kind":"named","name":"registered"}}`,
+		"case-folded spec key":     `{"session_id":"a","provider":"local","spec":{"Kind":"named","name":"registered"}}`,
+		"invalid utf8":             "{\"session_id\":\"a\xff\",\"provider\":\"local\",\"spec\":{\"kind\":\"named\",\"name\":\"registered\"}}",
+		"lone surrogate":           `{"session_id":"a\ud800","provider":"local","spec":{"kind":"named","name":"registered"}}`,
+		"null params":              `null`,
+		"trailing data":            `{"session_id":"a","provider":"local","spec":{"kind":"named","name":"registered"}} {}`,
+	}
+
+	for name, rawParams := range badRequests {
+		t.Run("bad_request/"+name, func(t *testing.T) {
+			srv := New(&strings.Builder{}, opts)
+			_, opErr := srv.handle(context.Background(), Request{
+				ID:     "hr-" + name,
+				Op:     OpHarnessResolve,
+				Params: json.RawMessage(rawParams),
+			})
+			if opErr == nil || opErr.Code != ErrBadRequest {
+				t.Fatalf("harness.resolve(%s) = %+v, want E_BAD_REQUEST", name, opErr)
+			}
+		})
+	}
+
+	// Duplicate keys inside spec.inline sent over the NDJSON wire stream must
+	// pass frame decoding and the router gate and return E_HARNESS_REFUSED.
+	t.Run("inline_dup_over_ndjson", func(t *testing.T) {
+		var out strings.Builder
+		srv := New(&out, opts)
+		line := `{"id":"hr-inline-dup","op":"harness.resolve","params":{"session_id":"s","provider":"local","spec":{"kind":"inline","inline":{"name":"x","name":"y"}}}}` + "\n"
+		if err := srv.Serve(context.Background(), strings.NewReader(line)); err != nil {
+			t.Fatalf("Serve error = %v", err)
+		}
+		var resp Response
+		if err := json.Unmarshal([]byte(strings.TrimSpace(out.String())), &resp); err != nil {
+			t.Fatalf("unmarshal response %q: %v", out.String(), err)
+		}
+		if resp.OK || resp.Error == nil || resp.Error.Code != ErrHarnessRefused {
+			t.Fatalf("harness.resolve(inline dup) = %+v, want E_HARNESS_REFUSED", resp)
+		}
+		if resp.ID != "hr-inline-dup" {
+			t.Fatalf("response id = %q, want %q", resp.ID, "hr-inline-dup")
+		}
+	})
 }
 
 func TestHarnessResolveReportsAbsenceDistinctlyFromRefusal(t *testing.T) {

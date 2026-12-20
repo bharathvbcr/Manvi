@@ -21,3 +21,6 @@ func executableWithoutMode() bool { return true }
 func openNoFollowNonBlocking(path string) (*os.File, error) {
 	return os.Open(path) //nolint:gosec // read-only open of a path the caller inspected
 }
+
+// shimTrustProblem has no Unix uid/mode-bit ownership model on Windows.
+func shimTrustProblem(string) string { return "" }

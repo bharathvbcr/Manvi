@@ -239,6 +239,16 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.goos == 'linux'
+        with:
+          name: ${{ env.bridge_artifact }}
+          path: |
+            dist/${{ env.bridge_artifact }}
+            dist/${{ env.bridge_artifact }}.sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+
   # Dispatch downstream Waylode and Vani compatibility workflows against the
   # built candidate binary and block publish until both pass (fail closed).
   consumer-gate:
@@ -283,7 +293,7 @@ jobs:
       - name: Run Waylode and Vani compatibility checks
         id: consumers
         env:
-          CONSUMER_DISPATCH_TOKEN: ${{ secrets.MANVI_CONSUMER_DISPATCH_TOKEN }}
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
           GH_REPO: ${{ github.repository }}
           RELEASE_COMMIT: ${{ github.sha }}
           MANVI_RUN_ID: ${{ github.run_id }}
