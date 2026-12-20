@@ -79,8 +79,8 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
     "allow_same_dir": false,
     "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
-    "contract_digest": "97bd8c56338e8a735c9bf8d2e79db4a7b9f9223036f7b8bf8844b2290f590086",
-    "contract_manifest_digest": "3e9f29f88ede211d6e130a699f80bff2ff85eb8aca9393b2b9159a8f2080a4da",
+    "contract_digest": "0e0656c9dcfc87aa6061b2ca36f3db1d4344822fd5d11128a194cdb802a86ca5",
+    "contract_manifest_digest": "8c42d48b97e01889523f7b19e4db1aa91a6f8b62a10e69a3d4a34998d84adbc2",
     "contract_package_version": "1.0.0",
     "governance": {
       "active_grant_count": 0,
@@ -910,7 +910,7 @@ Every failed response sets `"ok": false` and returns an `Error` object (`{code, 
 | `E_BUDGET_EXCEEDED` | `ErrBudgetExceeded` | `manvi/serve/budget_pool.go` | ErrBudgetExceeded is returned when a run or budget group has reached its configured dollar ceiling. Not retryable without raising the cap. |
 | `E_BUDGET_EXHAUSTED` | `ErrBudgetExhausted` | `manvi/serve/host_rpc.go` | ErrBudgetExhausted is the wire error code returned by the host on a budget.* reverse RPC when a pre-flight reservation would exceed a daily or per-session spend cap. Matches budget.ErrCodeBudgetExhausted. |
 | `E_BUDGET_REFUSED` | `ErrBudgetRefused` | `manvi/serve/protocol.go` | ErrBudgetRefused means a capability budget envelope or credit authorization refused the operation. |
-| `E_BUSY` | `ErrBusy` | `manvi/serve/protocol.go` | ErrBusy means the request's lane already holds as many requests as it queues. Always retryable: nothing about the request was wrong. |
+| `E_BUSY` | `ErrBusy` | `manvi/serve/protocol.go` | ErrBusy means the target lane, capacity cap, host/memory pressure gate, or paused queue refused the request. Callers should inspect Retryable, Reason, and RetryAfterMs to decide whether to back off and retry or take a remedial action (such as resuming a paused continuation queue). |
 | `E_CANCELLED` | `ErrCancelled` | `manvi/serve/protocol.go` | ErrCancelled means the host cancelled this request with serve.cancel before it finished. |
 | `E_CLOSED` | `ErrClosed` | `manvi/serve/protocol.go` | ErrClosed means the target workbench worker or subsystem has been closed and will not accept further work. |
 | `E_CONTINUE_LIMIT` | `ErrContinueLimit` | `manvi/serve/managed_continue.go` | ErrContinueLimit means the run took all the turns it was prepared for, or its saved output has no room left for the claim. Not retryable. |

@@ -106,6 +106,9 @@ under **Unreleased** in the same commit as the code.
 - [waylode, serve] The serve contract `HelloResult` gains optional `contract_package_version` and `contract_manifest_digest` strings populated from the pinned `@bharathvbcr/shared-contracts` bundle at build time. Additive only; protocol stays 1.
   - Migration: Pin `@bharathvbcr/shared-contracts` at the same version and SHA-256 digest across DevCouncil, Manvi, and Waylode.
   - Migration: Hosts (Waylode) validate `contract_package_version` and `contract_manifest_digest` from `hello`, rejecting mismatched contract bundles while emitting a compatibility warning for legacy builds that omit both fields.
+- [waylode, serve] The serve `Error` object gains optional `reason` (string) and `retry_after_ms` (integer) fields (`required: false`, `omitempty`), and local budget, closed-runner, capacity-cap, and paused-queue refusals now return canonical wire codes (`E_BUDGET_REFUSED`, `E_CLOSED`, `E_BUSY`) instead of `E_DEPENDENCY` or `E_BAD_REQUEST`. Additive only; protocol stays 1.
+  - Migration: Hosts that branch on wire error codes: handle `E_BUDGET_REFUSED` (non-retryable) on `work.runs.managed.prepare`, `E_CLOSED` (non-retryable, `reason: "runner_closed"`) on closed managed/assist/scan runners, `E_BUSY` (`retryable: true`, `reason: "session_cap_reached"` / `"mavi_cap_reached"`, with `retry_after_ms`) on session caps, and `E_BUSY` (`retryable: false`, `reason: "queue_paused"`) on paused continuation queues.
+  - Migration: Hosts that vendor `contracts/serve.ops.schema.json`: re-vendor the updated schema and checksum.
 
 ### Added
 

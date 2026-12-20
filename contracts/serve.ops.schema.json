@@ -1517,6 +1517,16 @@
           "type": "string",
           "required": true
         },
+        "reason": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
         "retryable": {
           "type": "boolean",
           "required": false,
@@ -7795,6 +7805,16 @@
             "message": {
               "type": "string",
               "required": true
+            },
+            "reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "retry_after_ms": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
             },
             "retryable": {
               "type": "boolean",

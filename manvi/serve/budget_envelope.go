@@ -537,20 +537,40 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 		return "", nil
 	}
 	if keyErr != nil {
-		return "", fmt.Errorf("budget envelope signing key unavailable: %w", keyErr)
+		return "", &Error{
+			Code:    ErrBudgetRefused,
+			Message: fmt.Sprintf("budget envelope signing key unavailable: %s", ScrubBudgetEnvelopes(keyErr.Error())),
+			Reason:  ReasonBudgetKeyUnavailable,
+		}
 	}
 	if !configured && key == ([32]byte{}) {
-		return "", errors.New("budget envelope signing key is not configured")
+		return "", &Error{
+			Code:    ErrBudgetRefused,
+			Message: "budget envelope signing key is not configured",
+			Reason:  ReasonBudgetKeyUnconfigured,
+		}
 	}
 	if rawEnvelope == "" {
-		return "", errors.New("managed run requires a signed capability budget envelope")
+		return "", &Error{
+			Code:    ErrBudgetRefused,
+			Message: "managed run requires a signed capability budget envelope",
+			Reason:  ReasonBudgetEnvelopeMissing,
+		}
 	}
 
 	now := nowFn()
 	nowMs := uint64(max(0, now.UnixMilli()))
 	claims, err := VerifyBudgetEnvelopeAt(rawEnvelope, key, nowMs)
 	if err != nil {
-		return "", err
+		reason := ReasonBudgetEnvelopeInvalid
+		if strings.Contains(err.Error(), "expired") {
+			reason = ReasonBudgetEnvelopeExpired
+		}
+		return "", &Error{
+			Code:    ErrBudgetRefused,
+			Message: ScrubBudgetEnvelopes(err.Error()),
+			Reason:  reason,
+		}
 	}
 
 	unlockTask := lockBudgetRootTask(claims.RootTaskID)
@@ -562,11 +582,15 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 	if hasStore {
 		consumed, err = ReadConsumedBudget(ctx, evStore, claims.RootTaskID)
 		if err != nil {
-			return "", err
+			return "", &Error{Code: ErrStoreError, Message: err.Error()}
 		}
 		_, already = consumed.SeenSpawnRequests[requestID]
 		if (!already && consumed.Spawns >= claims.RemainingSpawns) || (already && consumed.Spawns > claims.RemainingSpawns) {
-			return "", fmt.Errorf("budget envelope spawn ceiling reached for task %q (%d of %d spawns consumed)", claims.RootTaskID, consumed.Spawns, claims.RemainingSpawns)
+			return "", &Error{
+				Code:    ErrBudgetRefused,
+				Message: fmt.Sprintf("budget envelope spawn ceiling reached for task %q (%d of %d spawns consumed)", claims.RootTaskID, consumed.Spawns, claims.RemainingSpawns),
+				Reason:  ReasonBudgetSpawnCeiling,
+			}
 		}
 	}
 
@@ -577,7 +601,11 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 	}
 	if claims.USDCeilingNano > 0 {
 		if (!already && consumed.SpendNano >= claims.USDCeilingNano) || exceedsUSDCeiling(consumed.SpendNano, effectiveEstimated, claims.USDCeilingNano) {
-			return "", fmt.Errorf("budget envelope USD ceiling exceeded for task %q (consumed=%d, estimated=%d, ceiling=%d nano)", claims.RootTaskID, consumed.SpendNano, effectiveEstimated, claims.USDCeilingNano)
+			return "", &Error{
+				Code:    ErrBudgetRefused,
+				Message: fmt.Sprintf("budget envelope USD ceiling exceeded for task %q (consumed=%d, estimated=%d, ceiling=%d nano)", claims.RootTaskID, consumed.SpendNano, effectiveEstimated, claims.USDCeilingNano),
+				Reason:  ReasonBudgetUSDCeiling,
+			}
 		}
 	}
 
@@ -592,25 +620,41 @@ func (r *ManagedRunner) authorizeBudgetEnvelope(ctx context.Context, requestID, 
 			USDCeilingNano:    claims.USDCeilingNano,
 		})
 		if authErr != nil {
-			return "", fmt.Errorf("relay credit authorization failed: %w", authErr)
+			return "", &Error{
+				Code:    ErrBudgetRefused,
+				Message: fmt.Sprintf("relay credit authorization failed: %s", ScrubBudgetEnvelopes(authErr.Error())),
+				Reason:  ReasonBudgetCreditAuthFailed,
+			}
 		}
 		if !authRes.Allowed {
-			return "", fmt.Errorf("relay credit authorization denied (%s): %s", authRes.ReasonCode, authRes.Message)
+			return "", &Error{
+				Code:    ErrBudgetRefused,
+				Message: fmt.Sprintf("relay credit authorization denied (%s): %s", authRes.ReasonCode, authRes.Message),
+				Reason:  ReasonBudgetCreditDenied,
+			}
 		}
 		if authRes.AuthorizedUSDCeilingNano > 0 && exceedsUSDCeiling(consumed.SpendNano, estimatedCostNano, authRes.AuthorizedUSDCeilingNano) {
-			return "", fmt.Errorf("relay authorized USD ceiling exceeded (consumed=%d, estimated=%d, authorized=%d nano)", consumed.SpendNano, estimatedCostNano, authRes.AuthorizedUSDCeilingNano)
+			return "", &Error{
+				Code:    ErrBudgetRefused,
+				Message: fmt.Sprintf("relay authorized USD ceiling exceeded (consumed=%d, estimated=%d, authorized=%d nano)", consumed.SpendNano, estimatedCostNano, authRes.AuthorizedUSDCeilingNano),
+				Reason:  ReasonBudgetCreditUSDCeiling,
+			}
 		}
 	}
 
 	spentForChild := saturatingAddUint64(consumed.SpendNano, effectiveEstimated)
 	_, childToken, err := AttenuateBudgetEnvelopeWithSpendAt(rawEnvelope, 1, spentForChild, key, nowMs)
 	if err != nil {
-		return "", err
+		return "", &Error{
+			Code:    ErrBudgetRefused,
+			Message: ScrubBudgetEnvelopes(err.Error()),
+			Reason:  ReasonBudgetAttenuationFailed,
+		}
 	}
 
 	if hasStore && !already {
 		if err := RecordBudgetSpend(ctx, evStore, claims.RootTaskID, "spawn", requestID, estimatedCostNano, now); err != nil {
-			return "", err
+			return "", &Error{Code: ErrStoreError, Message: err.Error()}
 		}
 	}
 	return childToken, nil
@@ -623,6 +667,13 @@ func (r *VerifyRunner) resolveCreditAuthorizer() RelayCreditAuthorizer {
 	return r.deps.CreditAuthorizer
 }
 
+func verifyBudgetRefused(reason, msg string) error {
+	return &workbenchTypedError{
+		wire: &Error{Code: ErrBudgetRefused, Message: msg, Reason: reason},
+		wb:   &store.WorkbenchError{Code: "budget_refused", Message: msg},
+	}
+}
+
 func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyTaskParams) error {
 	rawEnvelope := strings.TrimSpace(params.BudgetEnvelope)
 	creditAuth := r.resolveCreditAuthorizer()
@@ -632,25 +683,29 @@ func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyT
 		return nil
 	}
 	if keyErr != nil {
-		return &store.WorkbenchError{Code: "budget_refused", Message: fmt.Sprintf("budget envelope signing key unavailable: %v", keyErr)}
+		return verifyBudgetRefused(ReasonBudgetKeyUnavailable, fmt.Sprintf("budget envelope signing key unavailable: %s", ScrubBudgetEnvelopes(keyErr.Error())))
 	}
 	if !configured && r.deps.BudgetKey == nil && key == ([32]byte{}) {
-		return &store.WorkbenchError{Code: "budget_refused", Message: "budget envelope signing key is not configured"}
+		return verifyBudgetRefused(ReasonBudgetKeyUnconfigured, "budget envelope signing key is not configured")
 	}
 	if rawEnvelope == "" {
-		return &store.WorkbenchError{Code: "budget_refused", Message: "verification requires a signed capability budget envelope"}
+		return verifyBudgetRefused(ReasonBudgetEnvelopeMissing, "verification requires a signed capability budget envelope")
 	}
 	now := r.deps.Now()
 	nowMs := uint64(max(0, now.UnixMilli()))
 	claims, err := VerifyBudgetEnvelopeAt(rawEnvelope, key, nowMs)
 	if err != nil {
-		return &store.WorkbenchError{Code: "budget_refused", Message: ScrubBudgetEnvelopes(err.Error())}
+		reason := ReasonBudgetEnvelopeInvalid
+		if strings.Contains(err.Error(), "expired") {
+			reason = ReasonBudgetEnvelopeExpired
+		}
+		return verifyBudgetRefused(reason, ScrubBudgetEnvelopes(err.Error()))
 	}
 	if claims.RootTaskID != params.ItemID {
-		return &store.WorkbenchError{Code: "budget_refused", Message: "budget envelope root_task_id does not match verification item_id"}
+		return verifyBudgetRefused(ReasonBudgetTaskMismatch, "budget envelope root_task_id does not match verification item_id")
 	}
 	if claims.RemainingVerifications == 0 {
-		return &store.WorkbenchError{Code: "budget_refused", Message: "budget envelope verification ceiling exhausted"}
+		return verifyBudgetRefused(ReasonBudgetVerifyCeiling, "budget envelope verification ceiling exhausted")
 	}
 	unlockTask := lockBudgetRootTask(claims.RootTaskID)
 	defer unlockTask()
@@ -660,10 +715,10 @@ func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyT
 	}
 	_, already := consumed.SeenVerifyRequests[params.RequestID]
 	if (!already && consumed.Verifications >= claims.RemainingVerifications) || (already && consumed.Verifications > claims.RemainingVerifications) {
-		return &store.WorkbenchError{
-			Code:    "budget_refused",
-			Message: fmt.Sprintf("budget envelope verification ceiling reached for task %q (%d of %d verifications consumed)", claims.RootTaskID, consumed.Verifications, claims.RemainingVerifications),
-		}
+		return verifyBudgetRefused(
+			ReasonBudgetVerifyCeiling,
+			fmt.Sprintf("budget envelope verification ceiling reached for task %q (%d of %d verifications consumed)", claims.RootTaskID, consumed.Verifications, claims.RemainingVerifications),
+		)
 	}
 	effectiveEstimated := params.EstimatedCostNano
 	if already {
@@ -671,10 +726,10 @@ func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyT
 	}
 	if claims.USDCeilingNano > 0 {
 		if (!already && consumed.SpendNano >= claims.USDCeilingNano) || exceedsUSDCeiling(consumed.SpendNano, effectiveEstimated, claims.USDCeilingNano) {
-			return &store.WorkbenchError{
-				Code:    "budget_refused",
-				Message: fmt.Sprintf("budget envelope USD ceiling exceeded for task %q (consumed=%d, estimated=%d, ceiling=%d nano)", claims.RootTaskID, consumed.SpendNano, effectiveEstimated, claims.USDCeilingNano),
-			}
+			return verifyBudgetRefused(
+				ReasonBudgetUSDCeiling,
+				fmt.Sprintf("budget envelope USD ceiling exceeded for task %q (consumed=%d, estimated=%d, ceiling=%d nano)", claims.RootTaskID, consumed.SpendNano, effectiveEstimated, claims.USDCeilingNano),
+			)
 		}
 	}
 	if creditAuth != nil && !already {
@@ -687,22 +742,16 @@ func (r *VerifyRunner) authorizeVerifyBudget(ctx context.Context, params VerifyT
 			USDCeilingNano:    claims.USDCeilingNano,
 		})
 		if authErr != nil {
-			return &store.WorkbenchError{
-				Code:    "budget_refused",
-				Message: fmt.Sprintf("relay credit authorization failed: %v", authErr),
-			}
+			return verifyBudgetRefused(ReasonBudgetCreditAuthFailed, fmt.Sprintf("relay credit authorization failed: %s", ScrubBudgetEnvelopes(authErr.Error())))
 		}
 		if !authRes.Allowed {
-			return &store.WorkbenchError{
-				Code:    "budget_refused",
-				Message: fmt.Sprintf("relay credit authorization denied (%s): %s", authRes.ReasonCode, authRes.Message),
-			}
+			return verifyBudgetRefused(ReasonBudgetCreditDenied, fmt.Sprintf("relay credit authorization denied (%s): %s", authRes.ReasonCode, authRes.Message))
 		}
 		if authRes.AuthorizedUSDCeilingNano > 0 && exceedsUSDCeiling(consumed.SpendNano, params.EstimatedCostNano, authRes.AuthorizedUSDCeilingNano) {
-			return &store.WorkbenchError{
-				Code:    "budget_refused",
-				Message: fmt.Sprintf("relay authorized USD ceiling exceeded (consumed=%d, estimated=%d, authorized=%d nano)", consumed.SpendNano, params.EstimatedCostNano, authRes.AuthorizedUSDCeilingNano),
-			}
+			return verifyBudgetRefused(
+				ReasonBudgetCreditUSDCeiling,
+				fmt.Sprintf("relay authorized USD ceiling exceeded (consumed=%d, estimated=%d, authorized=%d nano)", consumed.SpendNano, params.EstimatedCostNano, authRes.AuthorizedUSDCeilingNano),
+			)
 		}
 	}
 	if !already {

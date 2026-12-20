@@ -1398,7 +1398,12 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return ManagedPrepared{}, errors.New("managed runner is closed")
+		return ManagedPrepared{}, &Error{
+			Code:      ErrClosed,
+			Message:   "managed runner is closed",
+			Retryable: false,
+			Reason:    ReasonRunnerClosed,
+		}
 	}
 	job := r.jobs[request.ID]
 	if job != nil {
@@ -1432,7 +1437,13 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		}
 		if active >= MaxManagedSessions {
 			r.mu.Unlock()
-			return ManagedPrepared{}, fmt.Errorf("%d managed sessions are already active, the most one machine supervises; finish or stop one first", MaxManagedSessions)
+			return ManagedPrepared{}, &Error{
+				Code:         ErrBusy,
+				Message:      fmt.Sprintf("%d managed sessions are already active, the most one machine supervises; finish or stop one first", MaxManagedSessions),
+				Retryable:    true,
+				Reason:       ReasonSessionCapReached,
+				RetryAfterMs: retryAfterSessionCapMs,
+			}
 		}
 		owner, err := managedOwnerID()
 		if err != nil {

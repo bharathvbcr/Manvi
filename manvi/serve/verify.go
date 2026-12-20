@@ -387,7 +387,11 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return VerifyResult{}, &store.WorkbenchError{Code: "closed", Message: "the verification worker is closed"}
+		msg := "the verification worker is closed"
+		return VerifyResult{}, &workbenchTypedError{
+			wire: &Error{Code: ErrClosed, Message: msg, Retryable: false, Reason: ReasonRunnerClosed},
+			wb:   &store.WorkbenchError{Code: "closed", Message: msg},
+		}
 	}
 	if known, err := r.lookupLocked(ctx, params.ItemID, params.RequestID); err != nil {
 		return VerifyResult{}, err
@@ -399,7 +403,11 @@ func (r *VerifyRunner) Start(ctx context.Context, raw json.RawMessage) (VerifyRe
 		return VerifyResult{Record: *known, Replayed: true}, nil
 	}
 	if len(r.jobs) >= verifyMaxActive {
-		return VerifyResult{}, &store.WorkbenchError{Code: "busy", Message: "too many verifications are running"}
+		msg := "too many verifications are running"
+		return VerifyResult{}, &workbenchTypedError{
+			wire: &Error{Code: ErrBusy, Message: msg, Retryable: true, Reason: ReasonVerifyCapReached, RetryAfterMs: retryAfterSessionCapMs},
+			wb:   &store.WorkbenchError{Code: "busy", Message: msg},
+		}
 	}
 	if strings.HasPrefix(params.RequestID, autoVerifyRequestPrefix) {
 		count, err := r.countAutoAttemptsLocked(ctx, params.ItemID)

@@ -122,9 +122,61 @@ type Error struct {
 	// that a host does not have to maintain its own list of which transport
 	// failures are transient — that list is exactly the thing that goes stale.
 	Retryable bool `json:"retryable,omitempty"`
+	// Reason is an optional machine-readable snake_case sub-reason that
+	// distinguishes specific refusal causes sharing a canonical error code
+	// (such as E_BUSY, E_CLOSED, or E_BUDGET_REFUSED) without parsing Message.
+	Reason string `json:"reason,omitempty"`
+	// RetryAfterMs is an optional advisory backoff in milliseconds for
+	// retryable refusals. Non-retryable refusals omit this field.
+	RetryAfterMs int `json:"retry_after_ms,omitempty"`
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
+
+// Machine-readable sub-reasons populated in Error.Reason for E_BUSY, E_CLOSED,
+// and E_BUDGET_REFUSED refusals.
+const (
+	// E_BUSY sub-reasons.
+	ReasonLaneQueueFull      = "lane_queue_full"
+	ReasonHostPressureSevere = "host_pressure_severe"
+	ReasonMemguardPressure   = "memguard_pressure"
+	ReasonMemguardSwap       = "memguard_swap"
+	ReasonSessionCapReached  = "session_cap_reached"
+	ReasonMaviCapReached     = "mavi_cap_reached"
+	ReasonAssistCapReached   = "assist_cap_reached"
+	ReasonQueuePaused        = "queue_paused"
+	ReasonScanRootBusy       = "scan_root_busy"
+	ReasonScanCapReached     = "scan_cap_reached"
+	ReasonVerifyCapReached   = "verify_cap_reached"
+
+	// E_CLOSED sub-reasons.
+	ReasonRunnerClosed = "runner_closed"
+
+	// E_BUDGET_REFUSED sub-reasons.
+	ReasonBudgetKeyUnavailable    = "budget_key_unavailable"
+	ReasonBudgetKeyUnconfigured   = "budget_key_unconfigured"
+	ReasonBudgetEnvelopeMissing   = "budget_envelope_missing"
+	ReasonBudgetEnvelopeExpired   = "budget_envelope_expired"
+	ReasonBudgetEnvelopeInvalid   = "budget_envelope_invalid"
+	ReasonBudgetTaskMismatch      = "budget_task_mismatch"
+	ReasonBudgetSpawnCeiling      = "budget_spawn_ceiling"
+	ReasonBudgetVerifyCeiling     = "budget_verification_ceiling"
+	ReasonBudgetUSDCeiling        = "budget_usd_ceiling"
+	ReasonBudgetCreditAuthFailed  = "budget_credit_auth_failed"
+	ReasonBudgetCreditDenied      = "budget_credit_denied"
+	ReasonBudgetCreditUSDCeiling  = "budget_credit_usd_ceiling"
+	ReasonBudgetAttenuationFailed = "budget_attenuation_failed"
+)
+
+// Bounded advisory backoff hints (milliseconds) attached to retryable E_BUSY
+// refusals.
+const (
+	retryAfterLaneBusyMs   = 250
+	retryAfterAssistCapMs  = 1000
+	retryAfterSessionCapMs = 2000
+	retryAfterScanCapMs    = 2000
+	retryAfterPressureMs   = 5000
+)
 
 // Error codes. A host may encounter a code it does not know — the set grows —
 // so an unrecognised code must be handled as a generic failure rather than as
@@ -147,8 +199,10 @@ const (
 	// ErrDependency means a configured local service was unavailable or its
 	// advertised contract was incompatible with this build.
 	ErrDependency = "E_DEPENDENCY"
-	// ErrBusy means the request's lane already holds as many requests as it
-	// queues. Always retryable: nothing about the request was wrong.
+	// ErrBusy means the target lane, capacity cap, host/memory pressure gate,
+	// or paused queue refused the request. Callers should inspect Retryable,
+	// Reason, and RetryAfterMs to decide whether to back off and retry or take
+	// a remedial action (such as resuming a paused continuation queue).
 	ErrBusy = "E_BUSY"
 	// ErrControllerBusy means a socket-served `manvi serve` already has a
 	// controlling client and this connection is not it. Retryable: the slot frees

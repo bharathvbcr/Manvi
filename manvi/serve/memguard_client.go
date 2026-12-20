@@ -259,7 +259,9 @@ func (c *MemguardClient) admission() (*Error, int) {
 				"new managed runs are paused while host memory pressure is elevated (level=%d); retry once pressure returns to normal",
 				level,
 			),
-			Retryable: true,
+			Retryable:    true,
+			Reason:       ReasonMemguardPressure,
+			RetryAfterMs: retryAfterPressureMs,
 		}, level
 	}
 	if swapHot {
@@ -269,7 +271,9 @@ func (c *MemguardClient) admission() (*Error, int) {
 				"new managed runs are paused while host swap usage is elevated (swap_frac=%.3f, limit=%.3f); retry once swap pressure clears",
 				swapFrac, swapLimit,
 			),
-			Retryable: true,
+			Retryable:    true,
+			Reason:       ReasonMemguardSwap,
+			RetryAfterMs: retryAfterPressureMs,
 		}, level
 	}
 	return nil, level
