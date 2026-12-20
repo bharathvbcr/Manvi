@@ -11,7 +11,9 @@
 #      (claude, codex) run ONLY in the separate `paid-comparison` job on manual
 #      workflow_dispatch with explicit opt-in, approval phrase, repository
 #      environment approval (`gpu-bench-paid-approval`), and configured secrets.
-#   5. Unverified harnesses (`opencode`) are excluded and refused.
+#   5. All five locally runnable peers (`aider`, `pi`, `opencode`, `openhands`,
+#      `swe-agent`) are capability-probed before episodes run and excluded from
+#      the white-box Manvi regression gate.
 name: bench-gpu
 
 on:
@@ -33,6 +35,15 @@ on:
         description: 'Optional pinned model tag override for local GPU runs'
         type: string
         default: ''
+      local_harnesses:
+        description: 'Interleaved harnesses for local GPU runs (capability-probed local peers only)'
+        type: choice
+        default: manvi,aider
+        options:
+          - manvi,aider
+          - manvi,aider,opencode,pi
+          - manvi,aider,pi,opencode,openhands,swe-agent
+          - manvi
       capture_baseline:
         description: 'Capture candidate baseline JSON instead of failing on missing baseline'
         type: boolean
@@ -141,6 +152,7 @@ jobs:
           RUNTIME: ${{ matrix.runtime }}
           DEFAULT_MODEL: ${{ matrix.model }}
           MODEL_OVERRIDE: ${{ inputs.model_override || '' }}
+          LOCAL_HARNESSES: ${{ inputs.local_harnesses || 'manvi,aider' }}
           BASELINE_PATH: ${{ matrix.baseline }}
           CAPTURE_BASELINE: ${{ inputs.capture_baseline == true && '1' || '0' }}
           LOCAL_BASE_URL: ${{ vars[format('BENCH_GPU_BASE_URL_{0}', matrix.runtime == 'lm-studio' && 'LM_STUDIO' || matrix.runtime == 'vllm' && 'VLLM' || 'OLLAMA')] || '' }}
@@ -154,7 +166,7 @@ jobs:
             --model "$MODEL"
             --repeat 5
             --seed 0
-            --harnesses manvi,aider
+            --harnesses "${LOCAL_HARNESSES:-manvi,aider}"
             --schedule rotate
             --baseline "$BASELINE_PATH"
             --artifact-dir "$ARTIFACT_DIR"

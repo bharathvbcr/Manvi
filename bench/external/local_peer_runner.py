@@ -372,29 +372,63 @@ def build_default_peer_command(
         env["MANVI_LLM_LOCAL_MODEL"] = model
         return (["manvi", "run", "--json", "--prompt", prompt], env)
     if peer_id == "aider":
+        aider_model = model if "/" in model else f"openai/{model}"
         return (
             [
                 "aider",
+                "--yes-always",
                 "--no-auto-commits",
-                "--yes",
-                "--model",
-                f"openai/{model}",
                 "--openai-api-base",
                 endpoint,
-                "--message",
-                prompt,
+                "--model",
+                aider_model,
+                f"--message={prompt}",
             ],
             env,
         )
     if peer_id == "opencode":
-        return (["opencode", "run", "--model", model, prompt], env)
+        return (
+            [
+                "opencode",
+                "run",
+                "--model",
+                model,
+                "--base-url",
+                endpoint,
+                "--",
+                prompt,
+            ],
+            env,
+        )
     if peer_id == "pi":
-        return (["pi", "--print", "--model", model, prompt], env)
+        env["PI_OFFLINE"] = "1"
+        return (
+            [
+                "pi",
+                "--print",
+                "--provider",
+                "local",
+                "--model",
+                model,
+                prompt,
+            ],
+            env,
+        )
     if peer_id == "openhands":
         env["LLM_BASE_URL"] = endpoint
         env["LLM_MODEL"] = f"openai/{model}"
         return (
-            ["openhands", "--headless", "--task", prompt, "--directory", str(workspace)],
+            [
+                "openhands",
+                "--headless",
+                "--model",
+                model,
+                "--base-url",
+                endpoint,
+                f"--task={prompt}",
+                "--directory",
+                str(workspace),
+            ],
             env,
         )
     if peer_id == "swe-agent":
@@ -402,8 +436,10 @@ def build_default_peer_command(
             [
                 "sweagent",
                 "run",
-                f"--agent.model.name=openai/{model}",
-                f"--agent.model.api_base={endpoint}",
+                "--agent.model.name",
+                model,
+                "--agent.model.api_base",
+                endpoint,
                 f"--problem_statement.text={prompt}",
                 f"--env.repo.path={workspace}",
             ],

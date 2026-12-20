@@ -71,7 +71,7 @@ test("bench-gpu.yml configures single-model GPU residency across ollama, vllm, a
   assert.doesNotMatch(WORKFLOW, /--allow-uncontained/, "workflow must never opt out of OS containment");
   assert.match(WORKFLOW, /--repeat 5/);
   assert.match(WORKFLOW, /--seed 0/);
-  assert.match(WORKFLOW, /--harnesses manvi,aider/);
+  assert.match(WORKFLOW, /--harnesses "\$\{LOCAL_HARNESSES:-manvi,aider\}"/);
   assert.match(WORKFLOW, /--schedule rotate/);
 
   const manifest = JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
@@ -86,7 +86,7 @@ test("bench-gpu.yml configures single-model GPU residency across ollama, vllm, a
   }
 });
 
-test("bench-gpu.yml gates paid providers and competitor arms behind workflow_dispatch, environment approval, and secrets, and excludes opencode", () => {
+test("bench-gpu.yml gates paid providers and competitor arms behind workflow_dispatch, environment approval, and secrets, and allows selectable local peers", () => {
   const paidIdx = WORKFLOW.indexOf("\n  paid-comparison:\n");
   assert.ok(paidIdx > 0, "paid-comparison job must exist");
   const paidJob = WORKFLOW.slice(paidIdx);
@@ -103,8 +103,20 @@ test("bench-gpu.yml gates paid providers and competitor arms behind workflow_dis
   assert.doesNotMatch(localJob, /--allow-paid-spend/);
   assert.doesNotMatch(localJob, /secrets\.(ANTHROPIC|GEMINI|XAI)_API_KEY/);
 
-  // opencode must never be offered as a choice in the workflow.
-  assert.doesNotMatch(WORKFLOW, /\bopencode\b/, "unverified opencode harness must be excluded");
+  // Capability-probed local peers are selectable via local_harnesses input and manifest.
+  assert.match(WORKFLOW, /local_harnesses:/, "bench-gpu.yml must allow selecting capability-probed local harnesses");
+  const manifest = JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
+  assert.deepEqual(manifest.excluded_harnesses, [], "manifest.excluded_harnesses must no longer exclude opencode");
+  for (const peer of ["aider", "pi", "opencode", "openhands", "swe-agent"]) {
+    assert.ok(
+      Array.isArray(manifest.selectable_local_harnesses) && manifest.selectable_local_harnesses.includes(peer),
+      `manifest.selectable_local_harnesses must include ${peer}`,
+    );
+  }
+
+  // Nightly workflow must no longer write $HOME/.aider.conf.yml workaround.
+  const nightlyWorkflow = readFileSync(path.join(ROOT, ".github/workflows/bench-nightly.yml"), "utf8");
+  assert.doesNotMatch(nightlyWorkflow, /\.aider\.conf\.yml/, "bench-nightly.yml must not write $HOME/.aider.conf.yml workaround");
 
   // Artifacts uploaded even on failure.
   assert.ok(
@@ -117,7 +129,7 @@ test("bench-gpu.yml gates paid providers and competitor arms behind workflow_dis
 
 // ---------------------------------------------------------------- 3. Runner guardrails & mock-endpoint dry runs
 
-test("bench-gpu-run.sh refuses opencode, --share-gpu, unapproved paid spend, missing baseline, and repeat < 5", () => {
+test("bench-gpu-run.sh refuses unknown harnesses, --share-gpu, unapproved paid spend, missing baseline, and repeat < 5", () => {
   const tmp = mkdtempSync(path.join(tmpdir(), "bench-gpu-guard-"));
   try {
     const run = (args, extraEnv = {}) =>
@@ -126,9 +138,9 @@ test("bench-gpu-run.sh refuses opencode, --share-gpu, unapproved paid spend, mis
         env: { ...process.env, ...extraEnv },
       });
 
-    const rOpencode = run(["--runtime", "vllm", "--model", "m", "--harnesses", "manvi,opencode", "--artifact-dir", tmp]);
-    assert.equal(rOpencode.status, 2);
-    assert.match(rOpencode.stderr, /refusing unverified harness 'opencode'/);
+    const rUnknown = run(["--runtime", "vllm", "--model", "m", "--harnesses", "manvi,unknown-cli", "--artifact-dir", tmp]);
+    assert.equal(rUnknown.status, 2);
+    assert.match(rUnknown.stderr, /unsupported harness 'unknown-cli'/);
 
     const rShare = run(["--runtime", "vllm", "--model", "m", "--share-gpu", "--artifact-dir", tmp]);
     assert.equal(rShare.status, 2);
@@ -141,6 +153,10 @@ test("bench-gpu-run.sh refuses opencode, --share-gpu, unapproved paid spend, mis
     const rPaidHarness = run(["--runtime", "vllm", "--model", "m", "--harnesses", "manvi,claude", "--artifact-dir", tmp]);
     assert.equal(rPaidHarness.status, 2);
     assert.match(rPaidHarness.stderr, /refusing paid competitor harness 'claude'/);
+
+    const rPaidCodex = run(["--runtime", "vllm", "--model", "m", "--harnesses", "manvi,codex", "--artifact-dir", tmp]);
+    assert.equal(rPaidCodex.status, 2);
+    assert.match(rPaidCodex.stderr, /refusing paid competitor harness 'codex'/);
 
     const rShort = run(["--runtime", "vllm", "--model", "m", "--repeat", "2", "--artifact-dir", tmp]);
     assert.equal(rShort.status, 2);
@@ -332,18 +348,45 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
     });
     assert.equal(build.status, 0, `go build manvibench failed:\n${build.stdout}\n${build.stderr}`);
 
-    // Stub aider binary responding to --version and exiting 0 cleanly.
+    // Stub peer binaries responding to --version, --help capability probes, and exiting 0 cleanly.
+    const piBin = path.join(tmp, "pi");
+    const opencodeBin = path.join(tmp, "opencode");
+    const openhandsBin = path.join(tmp, "openhands");
+    const sweAgentBin = path.join(tmp, "sweagent");
+
     writeFileSync(
       aiderBin,
-      "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo 'aider 0.82.0'; exit 0; fi\necho 'aider stub done'\nexit 0\n",
+      "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo 'aider 0.86.1'; exit 0; fi\nif [[ \"${1:-}\" == \"--help\" ]]; then echo 'usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG'; exit 0; fi\necho 'aider stub done'\nexit 0\n",
     );
-    chmodSync(aiderBin, 0o755);
+    writeFileSync(
+      piBin,
+      "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo '0.73.1'; exit 0; fi\nif [[ \"${1:-}\" == \"--help\" ]]; then echo 'Usage: pi --print --provider <name> --model <id>'; exit 0; fi\necho 'pi stub done'\nexit 0\n",
+    );
+    writeFileSync(
+      opencodeBin,
+      "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo 'opencode 1.19.6'; exit 0; fi\nif [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"--help\" ]]; then echo 'Usage: opencode run --model <id> --base-url <url> -- <prompt>'; exit 0; fi\necho 'opencode stub done'\nexit 0\n",
+    );
+    writeFileSync(
+      openhandsBin,
+      "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo 'openhands 0.41.0'; exit 0; fi\nif [[ \"${1:-}\" == \"--help\" ]]; then echo 'Usage: openhands --headless --model <id> --base-url <url> --task <prompt>'; exit 0; fi\necho 'openhands stub done'\nexit 0\n",
+    );
+    writeFileSync(
+      sweAgentBin,
+      "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo 'sweagent 1.1.0'; exit 0; fi\nif [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"--help\" ]]; then echo 'Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt>'; exit 0; fi\necho 'sweagent stub done'\nexit 0\n",
+    );
+    for (const b of [aiderBin, piBin, opencodeBin, openhandsBin, sweAgentBin]) {
+      chmodSync(b, 0o755);
+    }
 
     const hasBwrap = spawnSync("which", ["bwrap"]).status === 0;
     const extraFlags = hasBwrap ? [] : ["--allow-uncontained"];
     const baseEnv = {
       ...process.env,
       MANVIBENCH_AIDER_BIN: aiderBin,
+      MANVIBENCH_PI_BIN: piBin,
+      MANVIBENCH_OPENCODE_BIN: opencodeBin,
+      MANVIBENCH_OPENHANDS_BIN: openhandsBin,
+      MANVIBENCH_SWE_AGENT_BIN: sweAgentBin,
       ...(hasBwrap ? {} : { MH_UNCONTAINED_SHELL: "1" }),
     };
 
@@ -390,6 +433,45 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
       assert.ok(capH2H.deltas["mock-vllm-model|aider"], "head-to-head.json must include paired manvi vs aider delta");
       const transcriptsRoot = path.join(capDir, "transcripts");
       assert.ok(readdirSync(transcriptsRoot).length >= 1, "scrubbed transcripts must be collected");
+
+      // 1b. All five locally runnable peers (aider, pi, opencode, openhands, swe-agent)
+      // pass capability probes, appear in head-to-head.json, and are excluded from white-box gate.json.
+      const allPeersDir = path.join(tmp, "art-all-peers");
+      const rAllPeers = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", vllmPass.baseURL,
+          "--repeat", "1",
+          "--seed", "0",
+          "--harnesses", "manvi,aider,pi,opencode,openhands,swe-agent",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "2",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", allPeersDir,
+          "--capture-baseline",
+          "--allow-short-dry-run",
+          "--no-coverage-audit",
+          ...extraFlags,
+        ],
+        { env: baseEnv },
+      );
+      assert.equal(rAllPeers.status, 0, `all-peers capture failed:\n${rAllPeers.stdout}\n${rAllPeers.stderr}`);
+      const allPeersGate = JSON.parse(readFileSync(path.join(allPeersDir, "gate.json"), "utf8"));
+      const allPeersH2H = JSON.parse(readFileSync(path.join(allPeersDir, "head-to-head.json"), "utf8"));
+      for (const peer of ["aider", "pi", "opencode", "openhands", "swe-agent"]) {
+        assert.equal(
+          allPeersGate.cells[`mock-vllm-model|${peer}`],
+          undefined,
+          `white-box gate.json must exclude black-box ${peer} cell`,
+        );
+        assert.ok(allPeersH2H.cells[`mock-vllm-model|${peer}`], `${peer} cell must be present in head-to-head.json`);
+        assert.ok(allPeersH2H.deltas[`mock-vllm-model|${peer}`], `head-to-head.json must include paired manvi vs ${peer} delta`);
+      }
 
       // 2. Passing gate run against captured baseline.
       const passDir = path.join(tmp, "art-pass");
