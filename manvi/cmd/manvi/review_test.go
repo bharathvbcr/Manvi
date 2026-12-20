@@ -378,7 +378,7 @@ func TestReviewCommandAblationFlags(t *testing.T) {
 		if err := reviewCommandWithModule(context.Background(), &helpOut, &helpNotes, nil, []string{"--help"}, nil); err != nil {
 			t.Fatalf("review --help returned error: %v", err)
 		}
-		if !strings.Contains(helpOut.String(), "--no-lappi") || !strings.Contains(helpOut.String(), "--lappi-shadow") {
+		if !strings.Contains(helpOut.String(), "--no-lappi") || !strings.Contains(helpOut.String(), "--lappi-shadow") || !strings.Contains(helpOut.String(), "--lappi-mode") {
 			t.Fatalf("help output missing Lappi-PR flags:\n%s", helpOut.String())
 		}
 
@@ -410,6 +410,65 @@ func TestReviewCommandAblationFlags(t *testing.T) {
 		}
 		if res.LappiFirstPass == nil || res.LappiFirstPass.Status != serve.PRLappiStatusSkipped {
 			t.Fatalf("LappiFirstPass = %+v, want skipped", res.LappiFirstPass)
+		}
+
+		// --lappi-mode=off matches --no-lappi.
+		var offOut, offNotes bytes.Buffer
+		_ = reviewCommandWithModule(context.Background(), &offOut, &offNotes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
+			"--no-devcouncil",
+			"--lappi-mode", "off",
+			"--json",
+		}, mod)
+		var offRes serve.PRReviewResult
+		if decErr := json.Unmarshal(offOut.Bytes(), &offRes); decErr != nil {
+			t.Fatalf("decode --lappi-mode=off JSON output: %v\nraw:\n%s", decErr, offOut.String())
+		}
+		if offRes.LappiFirstPass == nil || offRes.LappiFirstPass.Status != serve.PRLappiStatusSkipped {
+			t.Fatalf("LappiFirstPass (--lappi-mode=off) = %+v, want skipped", offRes.LappiFirstPass)
+		}
+
+		// --lappi-mode=local-only does not require egress consent and returns needs_review when escalated.
+		var localOut, localNotes bytes.Buffer
+		localErr := reviewCommandWithModule(context.Background(), &localOut, &localNotes, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--no-devcouncil",
+			"--lappi-mode", "local-only",
+			"--json",
+		}, mod)
+		if !errors.Is(localErr, errVerifyNotRun) {
+			t.Fatalf("expected errVerifyNotRun (exit 11) for local-only escalated review, got: %v", localErr)
+		}
+		var localRes serve.PRReviewResult
+		if decErr := json.Unmarshal(localOut.Bytes(), &localRes); decErr != nil {
+			t.Fatalf("decode --lappi-mode=local-only JSON output: %v\nraw:\n%s", decErr, localOut.String())
+		}
+		if localRes.Verdict == nil || localRes.Verdict.Recommendation != serve.PRVerdictNeedsReview {
+			t.Fatalf("local-only Verdict = %+v, want needs_review", localRes.Verdict)
+		}
+
+		// Invalid --lappi-mode and conflicting flags fail fast.
+		if err := reviewCommandWithModule(context.Background(), &bytes.Buffer{}, &bytes.Buffer{}, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--lappi-mode", "bogus",
+		}, mod); err == nil {
+			t.Fatal("expected error for invalid --lappi-mode")
+		}
+		if err := reviewCommandWithModule(context.Background(), &bytes.Buffer{}, &bytes.Buffer{}, nil, []string{
+			"--checkout", repoDir,
+			"--base", base,
+			"--head", head,
+			"--lappi-mode", "enforce",
+			"--no-lappi",
+		}, mod); err == nil {
+			t.Fatal("expected error for conflicting --lappi-mode=enforce and --no-lappi")
 		}
 
 		var proseOut, proseNotes bytes.Buffer

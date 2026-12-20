@@ -54,8 +54,9 @@ Flags:
                              no consent (default: $MANVI_PR_REVIEW_ALLOW_EGRESS)
   --no-devmap                Disable DevMap blast, context, and tools (ablation mode)
   --no-devcouncil            Disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)
-  --no-lappi                 Disable Lappi-PR first-pass triage (ablation mode)
-  --lappi-shadow             Run Lappi-PR first-pass triage in shadow mode alongside full review
+  --no-lappi                 Disable Lappi-PR first-pass triage (ablation mode; alias for --lappi-mode=off)
+  --lappi-mode MODE          Lappi-PR triage router policy profile: off, shadow, enforce (default), or local-only
+  --lappi-shadow             Run Lappi-PR first-pass triage in shadow mode alongside full review (alias for --lappi-mode=shadow)
   --lappi-timeout D          Per-exchange Lappi-PR timeout (default: 10s, max: 10s)
   --refresh-devmap-index     Opt in to refreshing a stale per-worktree DevMap index before blast
   --json                     Emit serve.PRReviewResult as JSON on stdout
@@ -224,6 +225,7 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 		noDevMap           bool
 		noDevCouncil       bool
 		noLappi            bool
+		lappiMode          string
 		lappiShadow        bool
 		lappiTimeout       time.Duration
 		refreshDevMapIndex bool
@@ -252,8 +254,9 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 	fs.StringVar(&allowEgress, "allow-egress", "", "consent to send the redacted review to this endpoint class (aws_bedrock or anthropic_api)")
 	fs.BoolVar(&noDevMap, "no-devmap", false, "disable DevMap blast, context, and tools (ablation mode)")
 	fs.BoolVar(&noDevCouncil, "no-devcouncil", false, "disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)")
-	fs.BoolVar(&noLappi, "no-lappi", false, "disable Lappi-PR first-pass triage (ablation mode)")
-	fs.BoolVar(&lappiShadow, "lappi-shadow", false, "run Lappi-PR triage in shadow mode alongside full multi-persona review")
+	fs.BoolVar(&noLappi, "no-lappi", false, "disable Lappi-PR first-pass triage (ablation mode; alias for --lappi-mode=off)")
+	fs.StringVar(&lappiMode, "lappi-mode", "", "Lappi-PR triage router policy profile: off, shadow, enforce, or local-only")
+	fs.BoolVar(&lappiShadow, "lappi-shadow", false, "run Lappi-PR triage in shadow mode alongside full multi-persona review (alias for --lappi-mode=shadow)")
 	fs.DurationVar(&lappiTimeout, "lappi-timeout", 0, "per-exchange Lappi-PR timeout (e.g. 5s)")
 	fs.BoolVar(&refreshDevMapIndex, "refresh-devmap-index", false, "opt in to refreshing a stale per-worktree DevMap index before blast")
 	fs.BoolVar(&asJSON, "json", false, "emit PRReviewResult as JSON")
@@ -367,6 +370,14 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 		defer cancel()
 	}
 
+	if _, err := serve.ResolvePRTriagePolicy(serve.PRReviewParams{
+		LappiMode:    strings.TrimSpace(lappiMode),
+		DisableLappi: noLappi,
+		LappiShadow:  lappiShadow,
+	}); err != nil {
+		return fmt.Errorf("review: %w", err)
+	}
+
 	if lappiTimeout < 0 {
 		return fmt.Errorf("review: --lappi-timeout must not be negative (got %v)", lappiTimeout)
 	}
@@ -395,6 +406,7 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 		RefreshDevMapIndex: refreshDevMapIndex,
 		DisableDevMap:      noDevMap,
 		DisableDevCouncil:  noDevCouncil,
+		LappiMode:          strings.TrimSpace(lappiMode),
 		DisableLappi:       noLappi,
 		LappiShadow:        lappiShadow,
 		LappiTimeoutMS:     lappiTimeoutMS,
