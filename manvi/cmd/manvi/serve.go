@@ -493,6 +493,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	}
 	if memguardClient != nil {
 		resourceSteward.SetMemguardStatusSource(memguardClient.Status)
+		resourceSteward.SetMemguardSnapshotSource(memguardClient.LatestSnapshot)
 	}
 	options := serve.Options{
 		HardRules:       hardRules,

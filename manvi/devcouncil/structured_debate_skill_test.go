@@ -3,7 +3,9 @@ package devcouncil
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -157,5 +159,206 @@ func TestStructuredDebateSkillLoadsAndExecutesMultiTierReview(t *testing.T) {
 	}
 	if !tiersSeen[agents.TierLite] || !tiersSeen[agents.TierAdvisor] {
 		t.Errorf("tiers seen = %v, want both lite and advisor", tiersSeen)
+	}
+}
+
+// TestStructuredDebateSkillRoleCeilings verifies that every (type_name, tier)
+// pairing advertised in .agents/skills/structured-debate/SKILL.md passes
+// agents.ModelPlacement against agents.NewRegistry(), and that dispatching
+// critic across basic/lite/heavy/advisor succeeds while research on heavy is
+// still refused at its TierLite ceiling.
+func TestStructuredDebateSkillRoleCeilings(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	skillPath := filepath.Join(repoRoot, ".agents", "skills", "structured-debate", "SKILL.md")
+	raw, err := os.ReadFile(skillPath)
+	if err != nil {
+		t.Fatalf("read %s: %v", skillPath, err)
+	}
+	content := string(raw)
+
+	// Extract the Step 2 `- `type_name`: ...` and `- `model`: ...` bullet lines
+	// and validate every double-quoted role against every double-quoted tier.
+	var typeNameLine, modelLine string
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "- `type_name`:"):
+			typeNameLine = trimmed
+		case strings.HasPrefix(trimmed, "- `model`:"):
+			modelLine = trimmed
+		}
+	}
+	if typeNameLine == "" {
+		t.Fatalf("%s: missing Step 2 `- `type_name`:` guidance line", skillPath)
+	}
+	if modelLine == "" {
+		t.Fatalf("%s: missing Step 2 `- `model`:` guidance line", skillPath)
+	}
+
+	quoted := regexp.MustCompile(`"([^"]+)"`)
+	roleMatches := quoted.FindAllStringSubmatch(typeNameLine, -1)
+	tierMatches := quoted.FindAllStringSubmatch(modelLine, -1)
+
+	reg := agents.NewRegistry()
+	var advertisedRoles []string
+	for _, m := range roleMatches {
+		if _, ok := reg.Get(m[1]); ok {
+			advertisedRoles = append(advertisedRoles, m[1])
+		}
+	}
+	if len(advertisedRoles) == 0 {
+		t.Fatalf("%s: no built-in role found on %q", skillPath, typeNameLine)
+	}
+
+	var advertisedTiers []agents.Tier
+	for _, m := range tierMatches {
+		if tier, ok := agents.ParseTier(m[1]); ok {
+			advertisedTiers = append(advertisedTiers, tier)
+		}
+	}
+	if len(advertisedTiers) == 0 {
+		t.Fatalf("%s: no tier found on %q", skillPath, modelLine)
+	}
+
+	for _, roleName := range advertisedRoles {
+		def, ok := reg.Get(roleName)
+		if !ok {
+			t.Fatalf("advertised role %q not found in built-in registry", roleName)
+		}
+		if def.EnableWriteTools {
+			t.Errorf("advertised debate role %q must be read-only (EnableWriteTools=false)", roleName)
+		}
+		for _, tier := range advertisedTiers {
+			if _, err := agents.ModelPlacement(string(tier), def.Ceiling()); err != nil {
+				t.Errorf("SKILL.md advertises type_name %q with tier %q, which fails ModelPlacement: %v",
+					roleName, tier, err)
+			}
+		}
+	}
+
+	// Verify SKILL.md explicitly documents that research is capped at lite.
+	if !strings.Contains(content, "research") || !strings.Contains(content, "capped at `lite`") {
+		t.Errorf("%s: expected explicit note that research is capped at `lite`", skillPath)
+	}
+
+	// Dispatch critic across all four tiers (basic, lite, heavy, advisor) via
+	// devcouncil_invoke_subagent and verify all succeed as read-only children.
+	runner := &recordingSubAgentRunner{
+		reply: func(req SubAgentRequest) (SubAgentResult, error) {
+			return SubAgentResult{Summary: "POSITION: " + req.Label}, nil
+		},
+	}
+	pipeline := tools.NewRegistry(bus.New())
+	dcReg := &Registry{
+		deps: Deps{
+			Root:             repoRoot,
+			SubAgent:         runner,
+			SubagentRegistry: agents.NewRegistry(),
+			SubagentMgr:      agents.NewInstanceManager(),
+		},
+		session: &Session{},
+	}
+	if err := dcReg.Register(pipeline); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	allTiers := []agents.Tier{agents.TierBasic, agents.TierLite, agents.TierHeavy, agents.TierAdvisor}
+	criticSubs := make([]map[string]any, 0, len(allTiers))
+	for i, tier := range allTiers {
+		criticSubs = append(criticSubs, map[string]any{
+			"type_name": "critic",
+			"role":      "debate-participant-" + string(rune('A'+i)),
+			"model":     string(tier),
+			"prompt":    "Debate opening position. End with POSITION:",
+		})
+	}
+	criticArgs, _ := json.Marshal(map[string]any{"subagents": criticSubs})
+	criticRes := pipeline.Run(context.Background(), tools.Call{
+		ID: "critic-all-tiers", Name: "devcouncil_invoke_subagent", Arguments: criticArgs,
+	})
+	if criticRes.IsError {
+		t.Fatalf("critic fan-out across all tiers failed: %s", criticRes.Text)
+	}
+
+	runner.mu.Lock()
+	if len(runner.requests) != len(allTiers) {
+		t.Fatalf("dispatched %d critic sub-agents, want %d", len(runner.requests), len(allTiers))
+	}
+	seen := make(map[agents.Tier]bool, len(allTiers))
+	for _, req := range runner.requests {
+		if !req.ReadOnly {
+			t.Errorf("critic child %q was not read-only", req.Label)
+		}
+		seen[req.Tier] = true
+	}
+	runner.requests = nil
+	runner.mu.Unlock()
+	for _, tier := range allTiers {
+		if !seen[tier] {
+			t.Errorf("critic fan-out missing tier %q (seen=%v)", tier, seen)
+		}
+	}
+
+	// Confirm research on heavy still fails at its TierLite ceiling and
+	// aborts the entire fan-out without dispatching any child.
+	researchHeavyArgs, _ := json.Marshal(map[string]any{
+		"subagents": []map[string]any{
+			{
+				"type_name": "critic",
+				"role":      "debate-participant-A",
+				"model":     "lite",
+				"prompt":    "Opening position.",
+			},
+			{
+				"type_name": "research",
+				"role":      "debate-participant-B",
+				"model":     "heavy",
+				"prompt":    "Opening position.",
+			},
+		},
+	})
+	researchHeavyRes := pipeline.Run(context.Background(), tools.Call{
+		ID: "research-heavy", Name: "devcouncil_invoke_subagent", Arguments: researchHeavyArgs,
+	})
+	if !researchHeavyRes.IsError {
+		t.Fatalf("expected research on heavy to fail, got success: %s", researchHeavyRes.Text)
+	}
+	for _, want := range []string{"above", "Nothing was dispatched"} {
+		if !strings.Contains(researchHeavyRes.Text, want) {
+			t.Errorf("research on heavy refusal %q missing %q", researchHeavyRes.Text, want)
+		}
+	}
+	runner.mu.Lock()
+	if len(runner.requests) != 0 {
+		t.Fatalf("dispatched %d sub-agents despite research/heavy ceiling refusal", len(runner.requests))
+	}
+	runner.mu.Unlock()
+
+	// Confirm research remains valid for basic and lite participants.
+	researchLiteArgs, _ := json.Marshal(map[string]any{
+		"subagents": []map[string]any{
+			{
+				"type_name": "research",
+				"role":      "debate-participant-A",
+				"model":     "basic",
+				"prompt":    "Opening position.",
+			},
+			{
+				"type_name": "research",
+				"role":      "debate-participant-B",
+				"model":     "lite",
+				"prompt":    "Opening position.",
+			},
+		},
+	})
+	researchLiteRes := pipeline.Run(context.Background(), tools.Call{
+		ID: "research-lite", Name: "devcouncil_invoke_subagent", Arguments: researchLiteArgs,
+	})
+	if researchLiteRes.IsError {
+		t.Fatalf("expected research on basic/lite to succeed, got error: %s", researchLiteRes.Text)
 	}
 }

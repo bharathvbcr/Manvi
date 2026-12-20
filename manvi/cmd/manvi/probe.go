@@ -36,19 +36,52 @@ type probeTurnResult struct {
 // and reaches the public internet, none of which belong in `go test`. It is a
 // command an operator runs, and it is the only thing in this repository that
 // can honestly report that an adapter works.
-func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
+type probeOptions struct {
+	provider string
+	model    string
+	effort   string
+}
+
+func probeUsageError() error {
+	return errors.New("usage: manvi probe PROVIDER " + clidocs.FormatFlagsSyntax(clidocs.ProbeFlags, false) + "\n" +
+		"  providers: " + strings.Join(providerNames(), ", "))
+}
+
+func parseProbeArgs(args []string) (probeOptions, error) {
 	if len(args) == 0 {
-		return errors.New("usage: manvi probe PROVIDER " + clidocs.FormatFlagsSyntax(clidocs.ProbeFlags, false) + "\n" +
-			"  providers: " + strings.Join(providerNames(), ", "))
+		return probeOptions{}, probeUsageError()
 	}
-	name := args[0]
-	model := flagValue(args[1:], clidocs.ProbeFlagModel.Flag())
+	parsed, err := parseStrictArgs("probe", args, nil, []string{
+		clidocs.ProbeFlagModel.Flag(),
+		clidocs.ProbeFlagEffort.Flag(),
+	})
+	if err != nil {
+		return probeOptions{}, err
+	}
+	if len(parsed.positional) == 0 {
+		return probeOptions{}, probeUsageError()
+	}
+	if len(parsed.positional) > 1 {
+		return probeOptions{}, unexpectedArgError("probe", parsed.positional[1])
+	}
 	// Named on the command line rather than read from llm.effort, for the same
 	// reason the model is: a probe reports on the request it was asked to make.
 	// Silently folding in ambient configuration would make one command's result
 	// depend on an environment the operator is not looking at, and this is the
 	// command whose whole value is that its result is unambiguous.
-	effort := flagValue(args[1:], clidocs.ProbeFlagEffort.Flag())
+	return probeOptions{
+		provider: parsed.positional[0],
+		model:    parsed.values[clidocs.ProbeFlagModel.Flag()],
+		effort:   parsed.values[clidocs.ProbeFlagEffort.Flag()],
+	}, nil
+}
+
+func probe(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
+	opts, err := parseProbeArgs(args)
+	if err != nil {
+		return err
+	}
+	name, model, effort := opts.provider, opts.model, opts.effort
 
 	if !knownProvider(name) {
 		// Ahead of the credential lookup, so a typo reads as a typo rather than

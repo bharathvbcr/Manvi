@@ -178,6 +178,9 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
 			return err
 		}
+		if err := requireNoArgs(cmdName, args); err != nil {
+			return err
+		}
 		reg, err := env.LoadRegistry()
 		if err != nil {
 			return err
@@ -195,6 +198,9 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
 			return err
 		}
+		if err := requireNoArgs(cmdName, args); err != nil {
+			return err
+		}
 		if _, err := env.LoadRegistry(); err != nil {
 			return err
 		}
@@ -205,6 +211,11 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 			_, err := fmt.Fprintln(env.out, flagsUsage)
 			return err
 		}
+		if len(args) == 0 || args[0] != "set" {
+			if _, err := parseShowFlagsArgs(args); err != nil {
+				return err
+			}
+		}
 		reg, err := env.LoadRegistry()
 		if err != nil {
 			return err
@@ -214,6 +225,9 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 	},
 	"lease": func(env *dispatchEnv, cmdName string, args []string) error {
 		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
+			return err
+		}
+		if _, err := parseLeaseArgs(args); err != nil {
 			return err
 		}
 		if _, err := env.LoadRegistry(); err != nil {
@@ -289,6 +303,9 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
 			return err
 		}
+		if err := requireNoArgs(cmdName, args); err != nil {
+			return err
+		}
 		reg, err := env.LoadRegistry()
 		if err != nil {
 			return err
@@ -299,6 +316,9 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
 			return err
 		}
+		if err := requireNoArgs(cmdName, args); err != nil {
+			return err
+		}
 		reg, err := env.LoadRegistry()
 		if err != nil {
 			return err
@@ -307,6 +327,9 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 	},
 	"tiers": func(env *dispatchEnv, cmdName string, args []string) error {
 		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
+			return err
+		}
+		if err := requireNoArgs(cmdName, args); err != nil {
 			return err
 		}
 		reg, err := env.LoadRegistry()
@@ -371,6 +394,9 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
 			return err
 		}
+		if _, err := parseWatchArgs(args); err != nil {
+			return err
+		}
 		reg, err := env.LoadRegistry()
 		if err != nil {
 			return err
@@ -393,6 +419,9 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
 			return err
 		}
+		if _, err := parseMapArgs(args); err != nil {
+			return err
+		}
 		reg, err := env.LoadRegistry()
 		if err != nil {
 			return err
@@ -406,6 +435,9 @@ var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args 
 	},
 	"probe": func(env *dispatchEnv, cmdName string, args []string) error {
 		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
+			return err
+		}
+		if _, err := parseProbeArgs(args); err != nil {
 			return err
 		}
 		reg, err := env.LoadRegistry()

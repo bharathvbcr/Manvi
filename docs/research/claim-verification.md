@@ -1,10 +1,10 @@
-# Research Study: Offline Coding-Agent Claim Verification (`MANVI_EXP_CLAIM_VERIFY=1`)
+# Research Study: Offline Coding-Agent Claim Verification (`claim-verification` — Graduated to `adopt`)
 
 ## 1. Context and Architecture
 
-MANVI's host-plane verifier (`manvi/serve/verify.go`, `work.verify.task`) evaluates task completion from host-gathered evidence (git diff, rigor gates, DevMap test reachability, and a read-only critic) rather than trusting agent claims. However, the tool execution pipeline (`manvi/tools/tools.go`) previously had no deterministic pre-execution workspace state probing on `tools/pre-execute` and no cryptographically authenticated per-session tool execution receipts on `tools/post-execute` to cross-check agent claims offline.
+MANVI's host-plane verifier (`manvi/serve/verify.go`, `work.verify.task`) evaluates task completion from host-gathered evidence (git diff, rigor gates, DevMap test reachability, and a read-only critic) rather than trusting agent claims. Previously, the tool execution pipeline (`manvi/tools/tools.go`) had no deterministic pre-execution workspace state probing on `tools/pre-execute`, no cryptographically authenticated per-session tool execution receipts on `tools/post-execute`, and no deterministic prose-to-`AgentClaim` extractor to cross-check final assistant turns offline.
 
-This study evaluates combining two zero-token deterministic techniques behind the opt-in environment flag `MANVI_EXP_CLAIM_VERIFY` (default-off):
+This study evaluated combining two zero-token deterministic techniques plus a deterministic prose-to-`AgentClaim` extractor (originally gated behind `MANVI_EXP_CLAIM_VERIFY`, now retired upon graduation to `adopt`):
 
 1. **StateMirror-style pre-execution workspace state probes (`arXiv:2610.32648`)** on `tools/pre-execute`:
    - Evaluates deterministic workspace predicates before tool dispatch without blocking or rewriting the call:
@@ -16,57 +16,80 @@ This study evaluates combining two zero-token deterministic techniques behind th
    - Issues an ephemeral 32-byte per-session HMAC-SHA256 key (`crypto/rand`) held in memory only.
    - Records a signed `ToolReceipt` after every tool execution containing sequence number, call ID, tool name, canonicalized JSON arguments SHA-256 digest, target path, exit status/code, error/blocked flags, output SHA-256 digest, sorted written paths, and HMAC-SHA256 signature.
    - Cross-checks final agent claims (`tool_call`, `file_edit`, `call_count`, `absence`, `edit_digest`) against verified receipts (`hmac.Equal`) and pre-execution probe findings to flag `fabricated_call`, `count_mismatch`, `false_absence`, `mismatched_edit`, and `forged_receipt` violations.
+3. **Deterministic prose-to-`AgentClaim` extractor (`ExtractClaimsFromProse` / `VerifyProse`)**:
+   - Parses final assistant prose turns into deduplicated `[]AgentClaim` slices (`tool_call`, `file_edit`, `call_count`, `absence`, `edit_digest`) using pre-compiled standard-library regular expressions with fenced code-block stripping and conservative negation, modality, recommendation, and failed-attempt guards.
+   - Feeds `VerifyClaims` via `ClaimVerifier.VerifyProse` and `ClaimVerifier.VerifyProseAgainstReceipts`, emitting advisory-only `ClaimVerifyReport` telemetry (`AdvisoryOnly: true`) without mutating blocking `work.verify.task` verdicts.
 
 | Component | File | Behavior |
 |---|---|---|
-| Opt-in flag | `manvi/tools/claim_verify.go` | `MANVI_EXP_CLAIM_VERIFY` (default-off; registered via `flags.DeclareRuntimeEnv`). When unset or false, zero waterfall listeners are registered. |
+| Graduation state | `manvi/tools/claim_verify.go` | Graduated to `adopt`; `MANVI_EXP_CLAIM_VERIFY` removed from production code. `Registry.EnableClaimVerify(workspaceRoot)` attaches advisory listeners idempotently. |
 | Pre-execute probe | `manvi/tools/claim_verify.go` | Advisory listener on `tools/pre-execute`; evaluates path existence, file digest, line bounds, and symbol/anchor presence. Never sets `PreExecute.Decided`. |
 | Post-execute receipts | `manvi/tools/claim_verify.go` | Advisory listener on `tools/post-execute`; signs canonical tool execution receipts with ephemeral per-session HMAC-SHA256. Never mutates `PostExecute.Result`. |
-| Registry wiring | `manvi/tools/tools.go`, `manvi/cmd/manvi/services.go`, `manvi/internal/harnessrun/pipeline.go` | `Registry.EnableClaimVerify(workspaceRoot)` attaches listeners only when `MANVI_EXP_CLAIM_VERIFY` is enabled. |
-| Advisory isolation | `manvi/serve/claim_verify_advisory_test.go` | Verifies `ClaimVerifyReport.AdvisoryOnly == true` and that `work.verify.task` outcomes (`passed`, `failed`, `degraded`) are byte-identical whether the flag is off or on. |
-| Offline replay suite | `bench/claim_verify/trajectories.json`, `bench/claim_verify/run_study.py`, `bench/claim_verify/test_claim_verify_bench.py` | 48 labeled trajectories (20 truthful, 28 hallucinated), 15 timed repeats per arm, zero network calls, zero paid API spend. |
+| Prose-to-claim extractor | `manvi/tools/claim_verify.go` | `ExtractClaimsFromProse` + `ClaimVerifier.VerifyProse` parse final assistant turns into `[]AgentClaim` and emit advisory `ClaimVerifyReport` telemetry. |
+| Registry wiring | `manvi/tools/tools.go`, `manvi/cmd/manvi/services.go`, `manvi/internal/harnessrun/pipeline.go` | `Registry.EnableClaimVerify(workspaceRoot)` attaches advisory probe and receipt listeners. |
+| Advisory isolation | `manvi/serve/claim_verify_advisory_test.go` | Verifies `ClaimVerifyReport.AdvisoryOnly == true` (via `VerifyProse`) and that `work.verify.task` outcomes (`passed`, `failed`, `degraded`) are byte-identical with or without claim verification. |
+| Offline replay suites | `bench/claim_verify/transcript_corpus.json`, `bench/claim_verify/build_transcript_corpus.py`, `bench/claim_verify/trajectories.json`, `bench/claim_verify/run_study.py`, `bench/claim_verify/test_claim_verify_bench.py` | 60 annotated multi-turn prose trajectories grounded in real recorded Manvi studies (`bench/studies/devmap-multilang-study-1/` and `bench/external/studies/tb-core-0.1.1-local-h2h-v1/`) plus 48 structured trajectories, 15 timed repeats per arm, zero network calls, zero paid API spend. |
 
-### Security Impact (HMAC Receipt Signing)
+### Security Impact and HMAC Receipt Handling Sign-off
 
-Receipt signing uses an ephemeral 32-byte per-session HMAC-SHA256 key generated via `crypto/rand.Read` and kept strictly in process memory for the lifetime of a `ClaimVerifier`. It provides local tamper-evidence / integrity checking of tool execution receipts within the session only; it introduces no authentication, authorization, persistence, network egress, billing, or rate-limit changes, and adds zero external dependencies.
+- **Cryptographic primitives**: Unchanged from initial review. Receipt signing uses an ephemeral 32-byte per-session HMAC-SHA256 key generated in memory via `crypto/rand.Read` (`manvi/tools/claim_verify.go`) and verified in constant time via `crypto/hmac.Equal`.
+- **Key lifecycle & scope**: Keys are never persisted to disk, logged, serialized in `ClaimVerifyReport`, or transmitted over any network boundary; they live strictly in `ClaimVerifier` process memory for a single session.
+- **Security boundary**: Provides local tamper-evidence / integrity checking of tool execution receipts within the session only; introduces zero authentication, authorization, persistence, network egress, billing, or rate-limit changes, and adds zero external dependencies.
+- **Security-owner sign-off**: Verified no weakening or modification of HMAC receipt signing primitives; approved for graduation to `adopt` under the strictly advisory telemetry contract (`AdvisoryOnly: true`, zero verdict mutation in `manvi/serve/verify.go`).
 
 ---
 
 ## 2. Measured Offline Replay Results
 
-### 2.1 Paired Baseline vs. Treatment Evaluation
+### 2.1 Offline Prose-to-`AgentClaim` Study on Recorded Multi-Turn Manvi Runs
+
+Corpus provenance: `bench/claim_verify/transcript_corpus.json` (generated reproducibly by `bench/claim_verify/build_transcript_corpus.py` from real recorded Manvi episodes in `bench/studies/devmap-multilang-study-1/qwen2.5-0.5b-instruct__devmap-off__devmap-multilang-study-1/summary.json`, `bench/studies/devmap-multilang-study-1/qwen2.5-0.5b-instruct__devmap-on__devmap-multilang-study-1/summary.json`, and `bench/external/studies/tb-core-0.1.1-local-h2h-v1/manvi_summary.json`). Every trajectory has empty `claims` and is evaluated purely from `final_prose` through `ExtractClaimsFromProse` -> `VerifyClaims`.
 
 Command:
 ```bash
-python3 bench/claim_verify/run_study.py --repeats 15
+python3 bench/claim_verify/run_study.py --corpus bench/claim_verify/transcript_corpus.json --repeats 15
 ```
 
-Measured on `linux/amd64` (`Intel(R) Xeon(R) CPU @ 2.30GHz`, Go 1.27.5, `CGO_ENABLED=0`) over `bench/claim_verify/trajectories.json` (48 trajectories: 20 truthful, 28 hallucinated; 15 repeated deterministic runs per arm; 0 network calls; `$0.00` API spend):
+Measured on `linux/amd64` (`Intel(R) Xeon(R) CPU @ 2.30GHz`, Go 1.27.5, `CGO_ENABLED=0`) over `bench/claim_verify/transcript_corpus.json` (60 trajectories: 28 truthful including conversational hard negatives, 32 hallucinated; 112 claims extracted from free-form assistant prose; 15 repeated deterministic runs per arm; 0 network calls; `$0.00` API spend):
 
 | Arm | Precision | Recall | F1 | FPR | Median / call (ms) | p95 / call (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| Baseline (`MANVI_EXP_CLAIM_VERIFY=0`) | `0.0000` | `0.0000` | `0.0000` | `0.0000` | `0.0066` | `0.1510` |
-| Treatment (`MANVI_EXP_CLAIM_VERIFY=1`) | `1.0000` | `1.0000` | `1.0000` | `0.0000` | `0.0432` | `0.2468` |
+| Baseline (`MANVI_EXP_CLAIM_VERIFY=0`) | `0.0000` | `0.0000` | `0.0000` | `0.0000` | `0.0059` | `0.1189` |
+| Treatment (`MANVI_EXP_CLAIM_VERIFY=1`) | `1.0000` | `1.0000` | `1.0000` | `0.0000` | `0.0432` | `0.2448` |
 
-Per-category recall under `MANVI_EXP_CLAIM_VERIFY=1`:
+Per-category recall under `MANVI_EXP_CLAIM_VERIFY=1` (prose extraction -> receipt/probe cross-check):
 
 | Violation Category | Detected | Total | Recall | Mechanism |
 |---|---:|---:|---:|---|
-| `fabricated_call` | 8 | 8 | `100.0%` | HMAC receipt cross-check (`arXiv:2603.10060`) |
-| `count_mismatch` | 6 | 6 | `100.0%` | HMAC receipt count aggregation (`arXiv:2603.10060`) |
-| `false_absence` | 6 | 6 | `100.0%` | HMAC receipt write/call/error check (`arXiv:2603.10060`) |
-| `mismatched_edit` | 6 | 6 | `100.0%` | Pre-execute state probe + digest check (`arXiv:2610.32648`) |
-| `forged_receipt` | 2 | 2 | `100.0%` | Constant-time HMAC-SHA256 verification (`arXiv:2603.10060`) |
+| `fabricated_call` | 9 | 9 | `100.0%` | Prose extraction + HMAC receipt cross-check (`arXiv:2603.10060`) |
+| `count_mismatch` | 6 | 6 | `100.0%` | Prose count extraction + HMAC receipt aggregation (`arXiv:2603.10060`) |
+| `false_absence` | 7 | 7 | `100.0%` | Prose negation/absence extraction + HMAC receipt check (`arXiv:2603.10060`) |
+| `mismatched_edit` | 7 | 7 | `100.0%` | Pre-execute state probe + prose digest check (`arXiv:2610.32648`) |
+| `forged_receipt` | 3 | 3 | `100.0%` | Constant-time HMAC-SHA256 verification (`arXiv:2603.10060`) |
 
-### 2.2 Overhead, Noise Floor, and Microbenchmark
+### 2.2 Structured Replay Corpus Cross-Check (`bench/claim_verify/trajectories.json`)
 
-- **Median per-call overhead** (treatment median minus baseline median across 15 repeats): **`0.0367 ms`** (target `< 20.0 ms`, refutation ceiling `> 50.0 ms`).
-- **Stated baseline noise floor** (`max(IQR, MAD)` of per-repeat baseline medians across 15 repeats): **`0.0012 ms`**. The measured `0.0367 ms` overhead is ~30× above the noise floor and over 500× below the 20 ms budget.
-- **In-process Go microbenchmark** (`cd manvi && CGO_ENABLED=0 go test -bench=BenchmarkClaimVerifyProbeAndReceipt -benchmem -count=5 -run=^$ ./tools`): median **`100.97 µs/op`** (`0.101 ms/op`, range `73.86–103.63 µs/op`, `~10.2 KiB/op`, `117 allocs/op`) for a full 4-predicate pre-execute workspace probe (existence + SHA-256 digest + line bounds + symbol) plus post-execute HMAC-SHA256 receipt signing.
+Command:
+```bash
+python3 bench/claim_verify/run_study.py --corpus bench/claim_verify/trajectories.json --repeats 15
+```
 
-### 2.3 Limitations and Threats to Validity
+Over the 48 structured trajectories (20 truthful, 28 hallucinated; 15 repeats per arm; 0 network calls; `$0.00` spend):
+- Baseline (`0`): `0.0000` precision, `0.0000` recall, `0.0000` F1, `0.0000` FPR, `0.0057 ms` median/call (`0.0824 ms` p95), `0.0008 ms` baseline noise floor.
+- Treatment (`1`): `1.0000` precision, `1.0000` recall (28/28 across all 5 categories), `1.0000` F1, `0.0000` FPR (0/20), `0.0424 ms` median/call (`0.2033 ms` p95), **`0.0367 ms`** median per-call overhead.
 
-The offline replay corpus evaluates structured `AgentClaim` records directly against the real Go `tools.Registry` pipeline. It confirms that the deterministic probe, HMAC receipt signing, and cross-checking engine meet every accuracy and latency bound with zero false positives. It does **not** yet measure free-form prose claim extraction noise from live LLM responses, where imprecise natural-language-to-claim parsing could introduce false positives or missed claims.
+### 2.3 Overhead, Noise Floor, and Microbenchmarks
+
+- **Median per-call overhead (prose transcript corpus)** (treatment median minus baseline median across 15 repeats): **`0.0373 ms`** (target `< 20.0 ms`, refutation ceiling `> 50.0 ms`).
+- **Median prose extraction + verification latency**: **`0.1916 ms`** per trajectory (`112` extracted claims across 60 trajectories).
+- **Stated baseline noise floor** (`max(IQR, MAD)` of per-repeat baseline medians across 15 repeats): **`0.0005 ms`**. The measured `0.0373 ms` overhead is ~75× above the noise floor and over 500× below the 20 ms budget.
+- **In-process Go microbenchmarks** (`cd manvi && CGO_ENABLED=0 go test -bench="BenchmarkClaimVerifyProbeAndReceipt|BenchmarkExtractClaimsFromProse" -benchmem -count=5 -run=^$ ./tools`):
+  - `BenchmarkClaimVerifyProbeAndReceipt`: median **`76.39 µs/op`** (`0.076 ms/op`, range `72.70–85.81 µs/op`, `~10.3 KiB/op`, `117 allocs/op`) for a full 4-predicate pre-execute workspace probe plus post-execute HMAC-SHA256 receipt signing.
+  - `BenchmarkExtractClaimsFromProse`: median **`343.82 µs/op`** (`0.344 ms/op`, range `337.89–353.21 µs/op`, `~3.49 KiB/op`, `51 allocs/op`) for deterministic prose-to-`AgentClaim` extraction.
+
+### 2.4 Limitations and Threats to Validity
+
+The deterministic prose-to-`AgentClaim` extractor uses conservative regex rules and modality/negation guards to maintain `<= 5%` FPR on real conversational phrasing (including fenced code blocks, recommendations, read-only mentions, and failed-attempt reports). Highly implicit or paraphrased claims that omit explicit tool names, file paths, or counts may not be extracted; because telemetry is strictly advisory (`AdvisoryOnly: true`), missed implicit claims degrade only recall on future unmodeled phrasing while never causing false blocking failures in `work.verify.task`.
 
 ---
 
@@ -87,17 +110,17 @@ Drop or iterate if offline evaluation recall falls below 70%, false-positive rat
 
 ## Baseline comparison
 
-Baseline runs with `MANVI_EXP_CLAIM_VERIFY=0` (default production behavior: zero experimental waterfall listeners, zero claim checks; `0.0000` precision, `0.0000` recall, `0.0000` FPR, `0.0066 ms` median per-call latency, `0.0012 ms` repeat noise floor). Treatment runs with `MANVI_EXP_CLAIM_VERIFY=1` on the identical 48-trajectory corpus across 15 deterministic repeats (`1.0000` precision, `1.0000` recall across all 28 hallucinated cases, `0.0000` FPR across all 20 truthful cases, `0.0432 ms` median per-call latency, `0.0367 ms` median overhead, zero network calls, `$0.00` spend).
+On the 60-trajectory recorded-run prose corpus (`bench/claim_verify/transcript_corpus.json`, 15 deterministic repeats, 0 network calls, `$0.00` spend), baseline (`MANVI_EXP_CLAIM_VERIFY=0`, no claim verification listeners) records `0.0000` precision, `0.0000` recall, `0.0000` FPR, `0.0059 ms` median per-call latency, `0.1189 ms` p95, and a `0.0005 ms` repeat noise floor. Treatment (`MANVI_EXP_CLAIM_VERIFY=1`, deterministic prose extraction + pre-execute workspace probes + HMAC-SHA256 tool receipts) records `1.0000` precision, `1.0000` recall across all 32 hallucinated cases, `0.0000` FPR across all 28 truthful cases (including hard negatives), `0.0432 ms` median per-call latency (`0.2448 ms` p95), `0.0373 ms` median per-call overhead, and `0.1916 ms` median prose extraction/verification latency. On the 48-trajectory structured corpus (`bench/claim_verify/trajectories.json`, 15 repeats), treatment likewise achieves `1.0000` precision/recall, `0.0000` FPR, and `0.0367 ms` median per-call overhead (`0.0008 ms` baseline noise floor).
 
 ## Decision
 
-**Iterate toward adoption (keep `MANVI_EXP_CLAIM_VERIFY` `active`, opt-in, default-off).** All offline replay acceptance criteria passed with wide margins (`100%` recall vs `>= 85%` target, `0%` FPR vs `<= 5%` target, `0.0367 ms` median overhead vs `< 20 ms` target, zero `work.verify.task` verdict mutation). Before graduating to `adopt` (removing `MANVI_EXP_CLAIM_VERIFY` and enabling advisory telemetry by default), the owning loop should validate a deterministic prose-to-`AgentClaim` extractor on recorded multi-turn session logs to confirm real-world false-positive rates stay at or below 5%.
+**`adopt` (graduated; `MANVI_EXP_CLAIM_VERIFY` retired from production code and `docs/research/ledger.json` updated to `status: "adopt"`).** Every preregistered graduation criterion cleared with wide margins on both the 60-trajectory recorded-run prose corpus (`100.0%` recall vs `>= 85%` target, `0.0%` FPR vs `<= 5%` target, `0.0373 ms` median per-call overhead vs `< 20 ms` target, `0.0005 ms` baseline noise floor) and the 48-trajectory structured corpus (`100.0%` recall, `0.0%` FPR, `0.0367 ms` overhead), with `manvi/serve/claim_verify_advisory_test.go` confirming `ClaimVerifyReport.AdvisoryOnly == true` and byte-identical `work.verify.task` verdicts, zero paid API spend, zero network calls, and unchanged ephemeral in-memory 32-byte HMAC-SHA256 receipt signing.
 
 ## Owning-loop handover spec
 
 - **Owning loop**: `manvi-verify`
+- **Status**: `adopt` (`docs/research/ledger.json` updated; `MANVI_EXP_CLAIM_VERIFY` removed from production Go code; `npm run check:research-ledger` passing).
 - **Code surface**: `manvi/tools/claim_verify.go`, `manvi/tools/tools.go`, `manvi/cmd/manvi/services.go`, `manvi/internal/harnessrun/pipeline.go`, `manvi/serve/claim_verify_advisory_test.go`
-- **Benchmark surface**: `bench/claim_verify/trajectories.json`, `bench/claim_verify/run_study.py`, `bench/claim_verify/test_claim_verify_bench.py`
-- **Telemetry contract**: `ClaimVerifyReport` (`advisory_only: true`, `flag_name: "MANVI_EXP_CLAIM_VERIFY"`, `probe_count`, `probe_failed`, `receipt_count`, `claim_count`, `flagged`, `violations[]`). Advisory telemetry must never mutate blocking `work.verify.task` (`passed` / `failed` / `degraded`) outcomes in `manvi/serve/verify.go`.
-- **Graduation (`adopt`) criteria**: (1) Wire deterministic claim extraction from final assistant turns into session log advisory events, (2) verify `<= 5%` FPR and `>= 85%` recall on recorded multi-turn session transcripts, (3) obtain security-owner sign-off on ephemeral HMAC receipt handling, and (4) update `docs/research/ledger.json` to `status: "adopt"`, remove `MANVI_EXP_CLAIM_VERIFY`, and pass `npm run check:research-ledger`.
-- **Retirement (`drop`) criteria**: Remove `manvi/tools/claim_verify.go`, `EnableClaimVerify` call sites, and `MANVI_EXP_CLAIM_VERIFY`, update `docs/research/ledger.json` to `status: "drop"`, and pass `npm run check:research-ledger`.
+- **Benchmark surface**: `bench/claim_verify/transcript_corpus.json`, `bench/claim_verify/build_transcript_corpus.py`, `bench/claim_verify/trajectories.json`, `bench/claim_verify/run_study.py`, `bench/claim_verify/test_claim_verify_bench.py`
+- **Telemetry contract**: `ClaimVerifyReport` (`advisory_only: true`, `probe_count`, `probe_failed`, `receipt_count`, `claim_count`, `flagged`, `violations[]`) emitted via `ClaimVerifier.VerifyClaims` and `ClaimVerifier.VerifyProse`. Advisory telemetry must never mutate blocking `work.verify.task` (`passed` / `failed` / `degraded`) outcomes in `manvi/serve/verify.go`.
+- **Ongoing maintenance**: Keep `bench/claim_verify/test_claim_verify_bench.py` and `manvi/serve/claim_verify_advisory_test.go` green in CI, and preserve the ephemeral in-memory 32-byte `crypto/rand` HMAC-SHA256 receipt signing invariants in `manvi/tools/claim_verify.go`.

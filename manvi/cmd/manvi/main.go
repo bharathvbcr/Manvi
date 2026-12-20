@@ -557,16 +557,59 @@ func env(key, fallback string) string {
 
 // --- arg helpers ---
 
-func flagValue(args []string, name string) string {
-	for i, a := range args {
-		if a == name && i+1 < len(args) {
-			return args[i+1]
-		}
-		if v, ok := strings.CutPrefix(a, name+"="); ok {
-			return v
+// parseInterleavedFlags parses CLI flags declared in specs from args in a
+// single pass, supporting both "--flag value" and "--flag=value" before or
+// after positional arguments. Flag scanning stops at the first "--" terminator,
+// after which all remaining tokens are returned as literal positional
+// arguments. Any token before "--" starting with "-" that is not a declared
+// flag, or any declared value-taking flag missing its value (at the end of
+// args or directly before "--"), returns an error. The caller's args slice is
+// never mutated.
+func parseInterleavedFlags(args []string, specs []clidocs.CLIFlagSpec) (map[string]string, []string, error) {
+	byFlag := make(map[string]clidocs.CLIFlagSpec, len(specs))
+	for _, spec := range specs {
+		byFlag[spec.Flag()] = spec
+		for i := range spec.Aliases {
+			byFlag[spec.AliasFlag(i)] = spec
 		}
 	}
-	return ""
+
+	values := make(map[string]string)
+	positional := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(a, "-") {
+			flagName, eqVal, hasEq := strings.Cut(a, "=")
+			spec, ok := byFlag[flagName]
+			if !ok {
+				return nil, nil, fmt.Errorf("unknown flag %q", flagName)
+			}
+			if spec.Value == "" {
+				if hasEq {
+					values[spec.Name] = eqVal
+				} else {
+					values[spec.Name] = "true"
+				}
+				continue
+			}
+			if hasEq {
+				values[spec.Name] = eqVal
+				continue
+			}
+			if i+1 >= len(args) || args[i+1] == "--" {
+				return nil, nil, fmt.Errorf("flag %s requires a value", flagName)
+			}
+			values[spec.Name] = args[i+1]
+			i++
+			continue
+		}
+		positional = append(positional, a)
+	}
+	return values, positional, nil
 }
 
 // takeFlagValue extracts the value of a CLI flag (--name value or --name=value)
