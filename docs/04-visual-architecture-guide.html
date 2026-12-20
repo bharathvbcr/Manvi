@@ -1405,7 +1405,7 @@
       <li><strong>Acquire.</strong> <code>dcstore</code> opens <code>BEGIN IMMEDIATE</code> and inserts a lease row. A unique-index violation comes back as <code>{"ok":false,"error":"task held by ..."}</code>.</li>
       <li><strong>Renew and release.</strong> Leases carry a token and expiry; heartbeats extend them and release frees them.</li>
       <li><strong>Cancel cleanly.</strong> When a sub-agent tree is cancelled (for example <kbd>Ctrl</kbd>+<kbd>C</kbd>), MANVI calls <code>dcstore release</code> with a <strong>fresh, uncancelled context</strong> so the lock is freed for the next turn instead of lingering until expiry.</li>
-      <li><strong>Stay fast.</strong> A small pool of long-lived <code>dcstore serve</code> processes holds one SQLite connection each. A lease check drops from about 3.9&nbsp;ms (fork/exec dominated) to about 0.03&nbsp;ms p50 on an idle machine; under load the speed-up narrows, so treat it as one to two orders of magnitude.</li>
+      <li><strong>Amortize process spawn.</strong> A small pool of long-lived <code>dcstore serve</code> processes holds one SQLite connection each across many requests over stdio, amortizing per-call process spawn and database reopen costs across a session (exact per-call latency is unverified in committed benchmarks).</li>
     </ol>
   </section>
 
@@ -1577,7 +1577,7 @@ const COMPONENTS = [
 
   { group: RS, kind: 'rust', lang: 'Rust', name: 'dcstore',
     owns: 'Tasks and leases in SQLite. Mutual exclusion is a partial unique index on active leases, so the database is the single owner of the guarantee.',
-    reach: 'Child process, JSON over stdio. A pooled "serve" mode keeps one connection open across many requests (about 3.9 ms down to 0.03 ms per lease check).',
+    reach: 'Child process, JSON over stdio. A pooled "serve" mode keeps one SQLite connection open across many requests so per-call process spawn and database reopen costs are amortized across a session (exact per-call latency is unverified in committed benchmarks).',
     fail: 'Missing: every store-backed tool fails hard. Under dev a Go-only build still drives turns with writes marked demoted.' },
   { group: RS, kind: 'rust', lang: 'Rust', name: 'dcverify',
     owns: 'Unified-diff parsing, scope classification against planned globs, secret and stub detection, and intersection of added lines with Go coverprofile or LCOV coverage.',
