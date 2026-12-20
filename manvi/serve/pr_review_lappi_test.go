@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,9 +12,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
 )
 
 type mockLappiTriager struct {
@@ -426,6 +431,296 @@ func TestPRReviewLappiDisableAndShadowMissRate(t *testing.T) {
 		}
 		if res.LappiFirstPass == nil || res.LappiFirstPass.MissedFinding == nil || *res.LappiFirstPass.MissedFinding {
 			t.Fatalf("expected MissedFinding=false when full review found 0 findings, got %+v", res.LappiFirstPass)
+		}
+	})
+}
+
+type countingPRDevmapClient struct {
+	blastJSON    string
+	blastCalls   atomic.Int32
+	contextCalls atomic.Int32
+}
+
+func (c *countingPRDevmapClient) Status(context.Context) (*devmap.Status, error) {
+	return &devmap.Status{
+		DBPath:       "/tmp/wt/.devmap/devmap.sqlite",
+		GenerationID: 1,
+		IsFresh:      true,
+	}, nil
+}
+
+func (c *countingPRDevmapClient) Advanced(_ context.Context, _ devmap.AdvancedQuery) (devmap.AdvancedResult, error) {
+	c.contextCalls.Add(1)
+	return devmap.AdvancedResult{Data: json.RawMessage(`{}`)}, nil
+}
+
+func (c *countingPRDevmapClient) Extended(_ context.Context, q devmapext.Query) (devmap.AdvancedResult, error) {
+	if q.Kind == devmapext.QueryBlast {
+		c.blastCalls.Add(1)
+		return devmap.AdvancedResult{
+			Data:  json.RawMessage(c.blastJSON),
+			Index: &devmap.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 1, IsFresh: true},
+		}, nil
+	}
+	c.contextCalls.Add(1)
+	return devmap.AdvancedResult{Data: json.RawMessage(`{}`)}, nil
+}
+
+func TestPRReviewLappiFastPassSkipsEgressConsentAndBuildPRContext(t *testing.T) {
+	repoDir, base, head := initAblationTestRepo(t)
+
+	t.Run("fast_pass_succeeds_without_egress_consent_and_runs_zero_context_queries", func(t *testing.T) {
+		triager := &mockLappiTriager{}
+		dm := &countingPRDevmapClient{
+			blastJSON: blastFixture{root: repoDir, since: base, head: head, complete: true}.json(t),
+		}
+		mod, calls := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, triager)
+		mod.Deps.Devmap = func(string) DevmapClient { return dm }
+
+		res, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
+			CheckoutPath:      repoDir,
+			BaseSHA:           base,
+			HeadSHA:           head,
+			Repository:        "owner/repo",
+			PullNumber:        99,
+			Title:             "Safe change",
+			DisableDevCouncil: true,
+			// Intentionally omit EgressConsent on non-loopback aws_bedrock provider.
+			EgressConsent:  nil,
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		})
+		if rpcErr != nil {
+			t.Fatalf("expected fast-pass to succeed without egress_consent, got error: %+v", rpcErr)
+		}
+		if !res.OK {
+			t.Fatalf("res.OK = false, want true")
+		}
+		if triager.calls.Load() != 1 {
+			t.Fatalf("LappiTriage calls = %d, want 1", triager.calls.Load())
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("LLM calls = %d, want 0 on fast-pass", len(*calls))
+		}
+		if dm.blastCalls.Load() == 0 {
+			t.Fatalf("expected DevMap blast to run in Phase 1, got 0 calls")
+		}
+		if dm.contextCalls.Load() != 0 {
+			t.Fatalf("buildPRContext DevMap calls = %d, want 0 on fast-pass", dm.contextCalls.Load())
+		}
+		if res.LappiFirstPass == nil || res.LappiFirstPass.Status != PRLappiStatusPassed || res.LappiFirstPass.Escalated {
+			t.Fatalf("unexpected LappiFirstPass: %+v", res.LappiFirstPass)
+		}
+	})
+
+	t.Run("escalated_review_still_requires_egress_consent", func(t *testing.T) {
+		triager := &mockLappiTriager{
+			callback: func(context.Context, lappi.Request) lappi.PRTriageOutcome {
+				return lappi.PRTriageOutcome{
+					Reading:  lappi.ModelAnswered,
+					Decision: lappi.PRTriageDecisionEscalate,
+					Escalate: true,
+					Reason:   "model_escalated",
+				}
+			},
+		}
+		mod, calls := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, triager)
+		_, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
+			CheckoutPath:      repoDir,
+			BaseSHA:           base,
+			HeadSHA:           head,
+			DisableDevCouncil: true,
+			EgressConsent:     nil,
+			BudgetEnvelope:    PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		})
+		if rpcErr == nil {
+			t.Fatal("expected refusal when escalated review lacks egress_consent on aws_bedrock")
+		}
+		if !strings.Contains(rpcErr.Message, "egress_consent") {
+			t.Fatalf("expected egress_consent error, got: %s", rpcErr.Message)
+		}
+		if len(*calls) != 0 {
+			t.Fatalf("LLM calls = %d, want 0 when egress_consent is refused", len(*calls))
+		}
+	})
+}
+
+func TestPRReviewLappiFailClosedPreconditions(t *testing.T) {
+	cleanDiff := prDiffScope{
+		DiffText: "diff --git a/main.go b/main.go\n@@ -1 +1 @@\n-a\n+b\n",
+		Impact: prImpactView{
+			report: PRDevMapImpact{
+				Status:   PRDevMapImpactUsed,
+				Complete: true,
+			},
+		},
+	}
+	cleanGate := prgate.Report{Outcome: prgate.OutcomeSuccess}
+	cleanVerify := PRReviewVerification{
+		Checks: []PRVerificationCheck{{Name: "diff_coverage", Kind: PRCheckKindCoverage, Status: PRCheckPassed}},
+	}
+	localScrubber, err := (&PRReviewModule{Deps: PRReviewDeps{AllowBuiltinRedaction: true}}).resolvePRReviewScrubber(t.TempDir(), PRReviewEndpointLoopback)
+	if err != nil {
+		t.Fatalf("resolvePRReviewScrubber: %v", err)
+	}
+	egress := &redact.Provider{DCRedact: localScrubber}
+
+	cases := []struct {
+		name       string
+		diffScope  prDiffScope
+		gate       prgate.Report
+		verify     PRReviewVerification
+		wantReason string
+	}{
+		{
+			name:       "pr_gate_blocking_failure",
+			diffScope:  cleanDiff,
+			gate:       prgate.Report{Outcome: prgate.OutcomeFailure, Summary: prgate.SummaryCounts{BlockingFindings: 1}},
+			verify:     cleanVerify,
+			wantReason: "pr_gate_blocking_failure",
+		},
+		{
+			name:       "pr_gate_error",
+			diffScope:  cleanDiff,
+			gate:       prgate.Report{Outcome: prgate.OutcomeError},
+			verify:     cleanVerify,
+			wantReason: "pr_gate_error",
+		},
+		{
+			name:       "pr_gate_degraded",
+			diffScope:  cleanDiff,
+			gate:       prgate.Report{Outcome: prgate.OutcomeSuccess, Degraded: []prgate.DegradedItem{{Code: "blast_unavailable"}}},
+			verify:     cleanVerify,
+			wantReason: "pr_gate_degraded",
+		},
+		{
+			name:       "sensitive_paths_touched",
+			diffScope:  cleanDiff,
+			gate:       prgate.Report{Outcome: prgate.OutcomeSuccess, SensitivePaths: []string{".github/workflows/ci.yml"}},
+			verify:     cleanVerify,
+			wantReason: "sensitive_paths_touched",
+		},
+		{
+			name:       "dependency_paths_touched",
+			diffScope:  cleanDiff,
+			gate:       prgate.Report{Outcome: prgate.OutcomeSuccess, DependencyPaths: []string{"go.sum"}},
+			verify:     cleanVerify,
+			wantReason: "dependency_paths_touched",
+		},
+		{
+			name:      "verification_check_failed",
+			diffScope: cleanDiff,
+			gate:      cleanGate,
+			verify: PRReviewVerification{
+				Checks: []PRVerificationCheck{{Name: "unit_tests", Kind: PRCheckKindRequiredCheck, Status: PRCheckFailed}},
+			},
+			wantReason: "verification_check_failed",
+		},
+		{
+			name: "devmap_blast_failed",
+			diffScope: prDiffScope{
+				DiffText: cleanDiff.DiffText,
+				Impact:   prImpactView{report: PRDevMapImpact{Status: PRDevMapImpactFailed, Reason: "boom"}},
+			},
+			gate:       cleanGate,
+			verify:     cleanVerify,
+			wantReason: "devmap_blast_incomplete",
+		},
+		{
+			name: "devmap_blast_not_complete",
+			diffScope: prDiffScope{
+				DiffText: cleanDiff.DiffText,
+				Impact:   prImpactView{report: PRDevMapImpact{Status: PRDevMapImpactUsed, Complete: false}},
+			},
+			gate:       cleanGate,
+			verify:     cleanVerify,
+			wantReason: "devmap_blast_incomplete",
+		},
+		{
+			name: "devmap_blast_completeness_envelope_incomplete",
+			diffScope: prDiffScope{
+				DiffText: cleanDiff.DiffText,
+				Impact: prImpactView{report: PRDevMapImpact{
+					Status:               PRDevMapImpactUsed,
+					Complete:             true,
+					CompletenessEnvelope: &devmap.DevMapCompletenessEnvelope{Complete: false, DegradedReasons: []string{"partial"}},
+				}},
+			},
+			gate:       cleanGate,
+			verify:     cleanVerify,
+			wantReason: "devmap_blast_incomplete",
+		},
+		{
+			name: "devmap_blast_unattributed",
+			diffScope: prDiffScope{
+				DiffText: cleanDiff.DiffText,
+				Impact:   prImpactView{report: PRDevMapImpact{Status: PRDevMapImpactUsed, Complete: true, Unattributed: 2}},
+			},
+			gate:       cleanGate,
+			verify:     cleanVerify,
+			wantReason: "devmap_blast_incomplete",
+		},
+		{
+			name: "devmap_blast_coverage_gaps",
+			diffScope: prDiffScope{
+				DiffText: cleanDiff.DiffText,
+				Impact:   prImpactView{report: PRDevMapImpact{Status: PRDevMapImpactUsed, Complete: true, CoverageGaps: []string{"low-confidence callers"}}},
+			},
+			gate:       cleanGate,
+			verify:     cleanVerify,
+			wantReason: "devmap_blast_incomplete",
+		},
+		{
+			name: "files_omitted",
+			diffScope: prDiffScope{
+				DiffText:     cleanDiff.DiffText,
+				Impact:       cleanDiff.Impact,
+				FilesOmitted: []PRFileOmission{{Path: "big.go", Reason: "budget"}},
+			},
+			gate:       cleanGate,
+			verify:     cleanVerify,
+			wantReason: "files_omitted",
+		},
+		{
+			name: "secret_paths_withheld",
+			diffScope: prDiffScope{
+				DiffText: "diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n@@ -1 +1 @@\n-A=1\n+A=2\n",
+				Impact:   cleanDiff.Impact,
+			},
+			gate:       cleanGate,
+			verify:     cleanVerify,
+			wantReason: "secret_paths_withheld",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			triager := &mockLappiTriager{}
+			mod := &PRReviewModule{Deps: PRReviewDeps{LappiTriage: triager}}
+			fp, fastPass := mod.runLappiFirstPass(context.Background(), egress, PRReviewParams{}, tc.diffScope, tc.gate, tc.verify)
+			if fastPass {
+				t.Fatalf("expected fastPass=false for %s, got true (fp=%+v)", tc.name, fp)
+			}
+			if !fp.Escalated || fp.Status != PRLappiStatusEscalated {
+				t.Fatalf("expected escalated status for %s, got %+v", tc.name, fp)
+			}
+			if fp.EscalationReason != tc.wantReason {
+				t.Fatalf("EscalationReason = %q, want %q", fp.EscalationReason, tc.wantReason)
+			}
+			if triager.calls.Load() != 0 {
+				t.Fatalf("expected 0 Lappi calls when fail-closed precondition %q triggers before exchange, got %d", tc.wantReason, triager.calls.Load())
+			}
+		})
+	}
+
+	t.Run("all_preconditions_clean_allows_fast_pass", func(t *testing.T) {
+		triager := &mockLappiTriager{}
+		mod := &PRReviewModule{Deps: PRReviewDeps{LappiTriage: triager}}
+		fp, fastPass := mod.runLappiFirstPass(context.Background(), egress, PRReviewParams{}, cleanDiff, cleanGate, cleanVerify)
+		if !fastPass || fp.Escalated || fp.Status != PRLappiStatusPassed {
+			t.Fatalf("expected clean fast-pass, got fastPass=%v fp=%+v", fastPass, fp)
+		}
+		if triager.calls.Load() != 1 {
+			t.Fatalf("Lappi calls = %d, want 1", triager.calls.Load())
 		}
 	})
 }

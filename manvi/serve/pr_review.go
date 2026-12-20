@@ -638,203 +638,12 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		}
 	}
 
-	var (
-		baseProvider llm.Provider
-		defaultModel string
-		// endpointClass is where the review's requests go. NewBedrock and the
-		// built-in default are Bedrock whatever the provider calls itself.
-		endpointClass = PRReviewEndpointAWSBedrock
-	)
-	switch {
-	case m.Deps.NewBedrock != nil:
-		baseProvider = m.Deps.NewBedrock()
-		defaultModel = bedrock.DefaultModel
-	case m.Deps.NewProvider != nil:
-		selected, model, provErr := m.Deps.NewProvider(runCtx)
-		switch {
-		case errors.Is(provErr, ErrPRReviewProviderNotAllowed):
-			return zero, badRequest("%v", provErr)
-		case provErr != nil:
-			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("configure PR review provider: %v", provErr)}
-		case selected == nil:
-			// No operator selection: Bedrock, built exactly as below.
-			baseProvider = bedrock.New(bedrock.Config{HeaderTimeout: -1}, nil)
-			defaultModel = bedrock.DefaultModel
-		default:
-			class, classErr := prReviewEndpointClass(selected)
-			if classErr != nil {
-				return zero, classErr
-			}
-			baseProvider, defaultModel, endpointClass = selected, strings.TrimSpace(model), class
-			if defaultModel == "" && endpointClass == PRReviewEndpointAWSBedrock {
-				defaultModel = bedrock.DefaultModel
-			}
-		}
-	default:
-		// No separate header bound: a flex request can queue past the
-		// two-minute hosted default before its first header, and each
-		// abandoned attempt was retried while Bedrock might still be working
-		// on it, up to four times per reviewer. The review's own deadline
-		// (runCtx) bounds the wait instead.
-		baseProvider = bedrock.New(bedrock.Config{HeaderTimeout: -1}, nil)
-		defaultModel = bedrock.DefaultModel
-	}
-	isBedrock := endpointClass == PRReviewEndpointAWSBedrock
-	if consentErr := m.validatePRReviewEgressConsent(endpointClass, params); consentErr != nil {
-		return zero, consentErr
-	}
-	defaultTier := llm.ServiceTierDefault
-	if isBedrock {
-		defaultTier = llm.ServiceTierFlex
-	}
-
-	personas := params.Personas
-	if len(personas) == 0 {
-		personas = defaultPRReviewPersonasFor(defaultModel, defaultTier)
-	}
-	if len(personas) < dc.MinIndependentReviewers {
-		return zero, badRequest("at least %d independent personas are required (got %d)", dc.MinIndependentReviewers, len(personas))
-	}
-	if len(personas) > maxPRReviewPersonas {
-		return zero, badRequest("too many personas (%d > %d)", len(personas), maxPRReviewPersonas)
-	}
-
-	seenIDs := make(map[string]bool, len(personas))
-	allowances := make([]PRReviewerAllowance, len(personas))
-	for i := range personas {
-		p := &personas[i]
-		p.ID = strings.TrimSpace(p.ID)
-		p.Persona = strings.TrimSpace(p.Persona)
-		if p.ID == "" {
-			p.ID = fmt.Sprintf("persona-%d", i+1)
-		}
-		if seenIDs[p.ID] {
-			return zero, badRequest("duplicate persona id %q: independent reviewers need distinct ids", p.ID)
-		}
-		seenIDs[p.ID] = true
-		if p.Persona == "" {
-			p.Persona = p.ID
-		}
-		if strings.TrimSpace(p.Model) == "" {
-			if strings.TrimSpace(defaultModel) == "" {
-				return zero, badRequest("persona %q has no model and provider %q has no configured default model", p.ID, baseProvider.Name())
-			}
-			p.Model = defaultModel
-		}
-		tier := strings.ToLower(strings.TrimSpace(p.InferenceTier))
-		if tier == "" {
-			tier = defaultTier
-		}
-		if isBedrock {
-			if tier != llm.ServiceTierFlex {
-				// Batch is asynchronous (package batch/bedrock); the synchronous
-				// bedrock adapter refuses it, so reject it here rather than fail
-				// after the review has started.
-				return zero, badRequest("persona %q inference_tier %q must be %q", p.ID, p.InferenceTier, llm.ServiceTierFlex)
-			}
-		} else if tier != llm.ServiceTierDefault && tier != llm.ServiceTierFlex {
-			return zero, badRequest("persona %q inference_tier %q must be %q or %q", p.ID, p.InferenceTier, llm.ServiceTierDefault, llm.ServiceTierFlex)
-		}
-		p.InferenceTier = tier
-		// An allowance the model cannot honour is refused here, before the
-		// gate and DevMap run, not per reviewer by the metering layer after.
-		if p.MaxTokens < 0 {
-			return zero, badRequest("persona %q max_tokens %d must not be negative", p.ID, p.MaxTokens)
-		}
-		if c, ok := baseProvider.Capability(p.Model); ok && c.MaxOutputTokens > 0 && p.MaxTokens > c.MaxOutputTokens {
-			return zero, badRequest("persona %q max_tokens %d exceeds model %s's output limit of %d", p.ID, p.MaxTokens, p.Model, c.MaxOutputTokens)
-		} else if !ok {
-			if bc, bok := bedrock.Capability(p.Model); bok && bc.MaxOutputTokens > 0 && p.MaxTokens > bc.MaxOutputTokens {
-				return zero, badRequest("persona %q max_tokens %d exceeds model %s's output limit of %d", p.ID, p.MaxTokens, p.Model, bc.MaxOutputTokens)
-			}
-		}
-		allowances[i] = PRReviewerAllowance{PersonaID: p.ID, Requested: p.MaxTokens > 0}
-		p.MaxTokens = prReviewOutputTokensForProvider(baseProvider, p.Model, p.MaxTokens)
-		allowances[i].MaxTokens = p.MaxTokens
-		if strings.TrimSpace(p.SystemPrompt) == "" {
-			p.SystemPrompt = fmt.Sprintf("You are an independent read-only reviewer (%s). Return ONLY JSON {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"category\":\"...\",\"confidence\":\"high|medium|low\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.", p.Persona)
-		}
-	}
-
-	// Set up budget ledger strictly enforcing the per-run spend ceiling.
-	ledgerPath := strings.TrimSpace(params.BudgetEnvelope.LedgerPath)
-	var tempLedgerDir string
-	if ledgerPath == "" {
-		var mkErr error
-		tempLedgerDir, mkErr = os.MkdirTemp("", "manvi-pr-review-budget-*")
-		if mkErr != nil {
-			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("create budget dir: %v", mkErr)}
-		}
-		defer os.RemoveAll(tempLedgerDir)
-		ledgerPath = filepath.Join(tempLedgerDir, "ledger.json")
-	}
-	ledger, err := budget.Open(runCtx, ledgerPath, params.BudgetEnvelope.MaxSpendNanoUSD)
-	if err != nil {
-		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("open budget ledger: %v", err)}
-	}
-
-	// The review's own envelope (this ledger, at max_spend_nano_usd) is added
-	// inside whatever authority already meters the provider (the process's
-	// spend caps, or the host's brokered budget), so both admit every attempt.
-	metered, outerAuthority := prReviewMetering(baseProvider)
-	// A loopback model server publishes no prices, so nothing it serves can be
-	// reserved against a USD ceiling. Its review is bounded by the model's
-	// context window instead, and its cost is reported unpriced, never zero.
-	unpriced := false
-	if endpointClass == PRReviewEndpointLoopback {
-		probe := &budget.Provider{Inner: metered}
-		for _, p := range personas {
-			if _, ok := probe.PriceOf(p.Model); !ok {
-				unpriced = true
-			}
-		}
-	}
-	var (
-		meteredProvider *budget.Provider
-		egressInner     llm.Provider
-	)
-	if unpriced {
-		egressInner = baseProvider
-	} else {
-		authority := budget.Authorizer(ledger)
-		if outerAuthority != nil {
-			authority = budget.Stack(outerAuthority, ledger)
-		}
-		meteredProvider = &budget.Provider{
-			Inner:      metered,
-			Authorizer: authority,
-			TaskID:     prReviewTaskID(params),
-		}
-		egressInner = meteredProvider
-	}
-	// Everything sent to a reviewer or to auto-fix passes the egress
-	// redaction first: the diff, DevMap's context, commit messages and the
-	// pull request's own text all come from the repository under review.
-	dcScrubber, err := m.resolvePRReviewScrubber(root, endpointClass)
-	if err != nil {
-		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("configure egress redaction: %v", err)}
-	}
-	egress := &redact.Provider{
-		Inner:            egressInner,
-		DCRedact:         dcScrubber,
-		Credentials:      m.Deps.CredentialsScrubber,
-		RearmCredentials: m.Deps.RearmCredentials,
-	}
-	// A model with no rate on the persona's tier is one Bedrock does not
-	// offer that tier for (Claude has no flex), and the ledger refuses it at
-	// every call. Refuse it here, naming the model, rather than start a
-	// review whose every reviewer then fails as a "transport failure".
-	if pricer, ok := baseProvider.(budget.Pricer); ok {
-		for _, p := range personas {
-			prices, found := pricer.PriceOf(p.Model)
-			if !found {
-				continue
-			}
-			if _, rateErr := prices.RatesForTier(p.InferenceTier, 0); rateErr != nil {
-				return zero, badRequest("persona %q model %q is not offered on the %q tier", p.ID, p.Model, p.InferenceTier)
-			}
-		}
-	}
+	// Phase 1: Local deterministic phase.
+	// Resolve merge-base, acquire any dcstore lease, compute diff scope and
+	// DevMap blast, run deterministic PRGate and verification checks, set up
+	// local egress redaction, and run Lappi-PR first-pass triage BEFORE any
+	// third-party LLM provider setup, egress consent, budget ledger, or
+	// LLM-only DevMap context queries.
 
 	// The pull request's change starts at the merge base, as DevCouncil's
 	// gate measures it: diffing from base_sha would show every commit the
@@ -867,6 +676,18 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				_, _ = m.Deps.Store.Release(relCtx, taskID, token)
 			}()
 		}
+	}
+
+	// Set up local egress redaction (dcredact + CredentialsScrubber) before
+	// verification scrubbing or any bytes leave for the Lappi Unix socket.
+	dcScrubber, err := m.resolvePRReviewScrubber(root, PRReviewEndpointLoopback)
+	if err != nil {
+		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("configure egress redaction: %v", err)}
+	}
+	localEgress := &redact.Provider{
+		DCRedact:         dcScrubber,
+		Credentials:      m.Deps.CredentialsScrubber,
+		RearmCredentials: m.Deps.RearmCredentials,
 	}
 
 	// Compute diff scope (supporting incremental re-push diffing + DevMap slicing).
@@ -934,34 +755,29 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR verification outputs: %v", err)}
 		}
 	}
-	prContext := m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
-	// Review learnings are read as they were at the merge base, so the pull
-	// request under review cannot add or edit one to quiet its own review. A
-	// file that cannot be read or parsed is reported, never skipped in
-	// silence.
-	var degraded []PRReviewDegradation
-	if lv, lvErr := loadPRReviewLearningsAt(runCtx, root, mergeBase, diffScope.FilesReviewed); lvErr != nil {
-		degraded = append(degraded, PRReviewDegradation{
-			Code:   PRReviewDegradedLearningsUnreadable,
-			Detail: truncateReviewText(fmt.Sprintf("%s at the merge base was not used: %v", defaultPRReviewLearningsPath, lvErr), 512),
-		})
-	} else if lv != nil {
-		prContext.learnings = lv
-	}
-	prIntent := prIntentText(params, prCommitMessages(runCtx, root, mergeBase, params.HeadSHA))
 
-	rubric, rubricErr := resolvePRRubric(runCtx, root, mergeBase, params.Rubric)
-	if rubricErr != nil {
-		return zero, rubricErr
-	}
-
-	// Run Lappi-PR first-pass triage after deterministic PRGate and secret-path
-	// withholding, before any LLM persona calls. Only a valid pass with no
-	// PRGate blockers, no omitted diff files, and shadow mode off may skip LLM
-	// personas; every other case fails closed and escalates to full review.
-	lappiFP, lappiFastPass := m.runLappiFirstPass(runCtx, egress, params, diffScope, gate)
+	// Run Lappi-PR first-pass triage after deterministic PRGate, verification
+	// checks, and secret-path withholding, before any LLM-only setup. Only a
+	// valid pass with all fail-closed preconditions satisfied and shadow mode
+	// off may skip LLM personas; every other case escalates to Phase 2.
+	lappiFP, lappiFastPass := m.runLappiFirstPass(runCtx, localEgress, params, diffScope, gate, verification)
 
 	var (
+		baseProvider       llm.Provider
+		defaultModel       string
+		endpointClass      = PRReviewEndpointAWSBedrock
+		defaultTier        = llm.ServiceTierDefault
+		personas           []PRReviewPersona
+		allowances         []PRReviewerAllowance
+		ledger             *budget.Ledger
+		unpriced           bool
+		meteredProvider    *budget.Provider
+		egress             = localEgress
+		prContext          prContextView
+		degraded           []PRReviewDegradation
+		rubric             prResolvedRubric
+		providerInfo       *PRReviewProviderInfo
+		inferenceTier      string
 		reviewerRuns       []dc.ReviewerRun
 		recordFindings     []dc.ReviewFinding
 		inlineComments     []PRInlineComment
@@ -970,7 +786,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		totalInTok         int
 		totalOutTok        int
 		completedCount     int
-		totalReviewers     = len(personas)
+		totalReviewers     int
 		anyBudgetHit       bool
 		findingsOverCap    int
 		reviewersAtCap     int
@@ -1011,9 +827,29 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	}
 
 	if lappiFastPass {
+		defaultSum := sha256.Sum256([]byte(defaultPRReviewRubricBody))
+		rubric = prResolvedRubric{
+			meta: dc.ReviewRubric{
+				Path:   defaultPRReviewRubricPath,
+				SHA256: hex.EncodeToString(defaultSum[:]),
+			},
+			body: defaultPRReviewRubricBody,
+		}
+		prContext.report.Clones = PRDevMapContextPart{
+			Status: PRDevMapImpactSkipped,
+			Reason: "skipped via Lappi-PR first-pass triage",
+		}
+		prContext.report.Skeletons = PRDevMapContextPart{
+			Status: PRDevMapImpactSkipped,
+			Reason: "skipped via Lappi-PR first-pass triage",
+		}
 		lappiModel := strings.TrimSpace(lappiFP.Backend)
 		if lappiModel == "" {
 			lappiModel = "lappi-pr"
+		}
+		providerInfo = &PRReviewProviderInfo{
+			Name:          "lappi-pr",
+			EndpointClass: PRReviewEndpointLoopback,
 		}
 		reviewerRuns = []dc.ReviewerRun{{
 			ID:      "lappi-pr-triage",
@@ -1029,6 +865,218 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		personaLatenciesMS = map[string]int64{"lappi-pr-triage": lappiFP.LatencyMS}
 		summaries = []string{fmt.Sprintf("[lappi-pr-triage] Fast-passed PR triage (score=%.3f, latency_ms=%d).", lappiFP.Score, lappiFP.LatencyMS)}
 	} else {
+		// Phase 2: Escalated LLM phase.
+		switch {
+		case m.Deps.NewBedrock != nil:
+			baseProvider = m.Deps.NewBedrock()
+			defaultModel = bedrock.DefaultModel
+		case m.Deps.NewProvider != nil:
+			selected, model, provErr := m.Deps.NewProvider(runCtx)
+			switch {
+			case errors.Is(provErr, ErrPRReviewProviderNotAllowed):
+				return zero, badRequest("%v", provErr)
+			case provErr != nil:
+				return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("configure PR review provider: %v", provErr)}
+			case selected == nil:
+				// No operator selection: Bedrock, built exactly as below.
+				baseProvider = bedrock.New(bedrock.Config{HeaderTimeout: -1}, nil)
+				defaultModel = bedrock.DefaultModel
+			default:
+				class, classErr := prReviewEndpointClass(selected)
+				if classErr != nil {
+					return zero, classErr
+				}
+				baseProvider, defaultModel, endpointClass = selected, strings.TrimSpace(model), class
+				if defaultModel == "" && endpointClass == PRReviewEndpointAWSBedrock {
+					defaultModel = bedrock.DefaultModel
+				}
+			}
+		default:
+			// No separate header bound: a flex request can queue past the
+			// two-minute hosted default before its first header, and each
+			// abandoned attempt was retried while Bedrock might still be working
+			// on it, up to four times per reviewer. The review's own deadline
+			// (runCtx) bounds the wait instead.
+			baseProvider = bedrock.New(bedrock.Config{HeaderTimeout: -1}, nil)
+			defaultModel = bedrock.DefaultModel
+		}
+		isBedrock := endpointClass == PRReviewEndpointAWSBedrock
+		if consentErr := m.validatePRReviewEgressConsent(endpointClass, params); consentErr != nil {
+			return zero, consentErr
+		}
+		if isBedrock {
+			defaultTier = llm.ServiceTierFlex
+		}
+		providerInfo = &PRReviewProviderInfo{Name: baseProvider.Name(), EndpointClass: endpointClass}
+
+		personas = params.Personas
+		if len(personas) == 0 {
+			personas = defaultPRReviewPersonasFor(defaultModel, defaultTier)
+		}
+		if len(personas) < dc.MinIndependentReviewers {
+			return zero, badRequest("at least %d independent personas are required (got %d)", dc.MinIndependentReviewers, len(personas))
+		}
+		if len(personas) > maxPRReviewPersonas {
+			return zero, badRequest("too many personas (%d > %d)", len(personas), maxPRReviewPersonas)
+		}
+
+		seenIDs := make(map[string]bool, len(personas))
+		allowances = make([]PRReviewerAllowance, len(personas))
+		for i := range personas {
+			p := &personas[i]
+			p.ID = strings.TrimSpace(p.ID)
+			p.Persona = strings.TrimSpace(p.Persona)
+			if p.ID == "" {
+				p.ID = fmt.Sprintf("persona-%d", i+1)
+			}
+			if seenIDs[p.ID] {
+				return zero, badRequest("duplicate persona id %q: independent reviewers need distinct ids", p.ID)
+			}
+			seenIDs[p.ID] = true
+			if p.Persona == "" {
+				p.Persona = p.ID
+			}
+			if strings.TrimSpace(p.Model) == "" {
+				if strings.TrimSpace(defaultModel) == "" {
+					return zero, badRequest("persona %q has no model and provider %q has no configured default model", p.ID, baseProvider.Name())
+				}
+				p.Model = defaultModel
+			}
+			tier := strings.ToLower(strings.TrimSpace(p.InferenceTier))
+			if tier == "" {
+				tier = defaultTier
+			}
+			if isBedrock {
+				if tier != llm.ServiceTierFlex {
+					// Batch is asynchronous (package batch/bedrock); the synchronous
+					// bedrock adapter refuses it, so reject it here rather than fail
+					// after the review has started.
+					return zero, badRequest("persona %q inference_tier %q must be %q", p.ID, p.InferenceTier, llm.ServiceTierFlex)
+				}
+			} else if tier != llm.ServiceTierDefault && tier != llm.ServiceTierFlex {
+				return zero, badRequest("persona %q inference_tier %q must be %q or %q", p.ID, p.InferenceTier, llm.ServiceTierDefault, llm.ServiceTierFlex)
+			}
+			p.InferenceTier = tier
+			// An allowance the model cannot honour is refused here, before the
+			// reviewers run, not per reviewer by the metering layer after.
+			if p.MaxTokens < 0 {
+				return zero, badRequest("persona %q max_tokens %d must not be negative", p.ID, p.MaxTokens)
+			}
+			if c, ok := baseProvider.Capability(p.Model); ok && c.MaxOutputTokens > 0 && p.MaxTokens > c.MaxOutputTokens {
+				return zero, badRequest("persona %q max_tokens %d exceeds model %s's output limit of %d", p.ID, p.MaxTokens, p.Model, c.MaxOutputTokens)
+			} else if !ok {
+				if bc, bok := bedrock.Capability(p.Model); bok && bc.MaxOutputTokens > 0 && p.MaxTokens > bc.MaxOutputTokens {
+					return zero, badRequest("persona %q max_tokens %d exceeds model %s's output limit of %d", p.ID, p.MaxTokens, p.Model, bc.MaxOutputTokens)
+				}
+			}
+			allowances[i] = PRReviewerAllowance{PersonaID: p.ID, Requested: p.MaxTokens > 0}
+			p.MaxTokens = prReviewOutputTokensForProvider(baseProvider, p.Model, p.MaxTokens)
+			allowances[i].MaxTokens = p.MaxTokens
+			if strings.TrimSpace(p.SystemPrompt) == "" {
+				p.SystemPrompt = fmt.Sprintf("You are an independent read-only reviewer (%s). Return ONLY JSON {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"category\":\"...\",\"confidence\":\"high|medium|low\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.", p.Persona)
+			}
+		}
+		totalReviewers = len(personas)
+		inferenceTier = personas[0].InferenceTier
+
+		// Set up budget ledger strictly enforcing the per-run spend ceiling.
+		ledgerPath := strings.TrimSpace(params.BudgetEnvelope.LedgerPath)
+		var tempLedgerDir string
+		if ledgerPath == "" {
+			var mkErr error
+			tempLedgerDir, mkErr = os.MkdirTemp("", "manvi-pr-review-budget-*")
+			if mkErr != nil {
+				return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("create budget dir: %v", mkErr)}
+			}
+			defer os.RemoveAll(tempLedgerDir)
+			ledgerPath = filepath.Join(tempLedgerDir, "ledger.json")
+		}
+		ledger, err = budget.Open(runCtx, ledgerPath, params.BudgetEnvelope.MaxSpendNanoUSD)
+		if err != nil {
+			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("open budget ledger: %v", err)}
+		}
+
+		// The review's own envelope (this ledger, at max_spend_nano_usd) is added
+		// inside whatever authority already meters the provider (the process's
+		// spend caps, or the host's brokered budget), so both admit every attempt.
+		metered, outerAuthority := prReviewMetering(baseProvider)
+		// A loopback model server publishes no prices, so nothing it serves can be
+		// reserved against a USD ceiling. Its review is bounded by the model's
+		// context window instead, and its cost is reported unpriced, never zero.
+		if endpointClass == PRReviewEndpointLoopback {
+			probe := &budget.Provider{Inner: metered}
+			for _, p := range personas {
+				if _, ok := probe.PriceOf(p.Model); !ok {
+					unpriced = true
+				}
+			}
+		}
+		var egressInner llm.Provider
+		if unpriced {
+			egressInner = baseProvider
+		} else {
+			authority := budget.Authorizer(ledger)
+			if outerAuthority != nil {
+				authority = budget.Stack(outerAuthority, ledger)
+			}
+			meteredProvider = &budget.Provider{
+				Inner:      metered,
+				Authorizer: authority,
+				TaskID:     taskID,
+			}
+			egressInner = meteredProvider
+		}
+		// Everything sent to a reviewer or to auto-fix passes the egress
+		// redaction first: the diff, DevMap's context, commit messages and the
+		// pull request's own text all come from the repository under review.
+		llmScrubber, scrubErr := m.resolvePRReviewScrubber(root, endpointClass)
+		if scrubErr != nil {
+			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("configure egress redaction: %v", scrubErr)}
+		}
+		dcScrubber = llmScrubber
+		egress = &redact.Provider{
+			Inner:            egressInner,
+			DCRedact:         dcScrubber,
+			Credentials:      m.Deps.CredentialsScrubber,
+			RearmCredentials: m.Deps.RearmCredentials,
+		}
+		// A model with no rate on the persona's tier is one Bedrock does not
+		// offer that tier for (Claude has no flex), and the ledger refuses it at
+		// every call. Refuse it here, naming the model, rather than start a
+		// review whose every reviewer then fails as a "transport failure".
+		if pricer, ok := baseProvider.(budget.Pricer); ok {
+			for _, p := range personas {
+				prices, found := pricer.PriceOf(p.Model)
+				if !found {
+					continue
+				}
+				if _, rateErr := prices.RatesForTier(p.InferenceTier, 0); rateErr != nil {
+					return zero, badRequest("persona %q model %q is not offered on the %q tier", p.ID, p.Model, p.InferenceTier)
+				}
+			}
+		}
+
+		prContext = m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
+		// Review learnings are read as they were at the merge base, so the pull
+		// request under review cannot add or edit one to quiet its own review. A
+		// file that cannot be read or parsed is reported, never skipped in
+		// silence.
+		if lv, lvErr := loadPRReviewLearningsAt(runCtx, root, mergeBase, diffScope.FilesReviewed); lvErr != nil {
+			degraded = append(degraded, PRReviewDegradation{
+				Code:   PRReviewDegradedLearningsUnreadable,
+				Detail: truncateReviewText(fmt.Sprintf("%s at the merge base was not used: %v", defaultPRReviewLearningsPath, lvErr), 512),
+			})
+		} else if lv != nil {
+			prContext.learnings = lv
+		}
+		prIntent := prIntentText(params, prCommitMessages(runCtx, root, mergeBase, params.HeadSHA))
+
+		var rubricErr *Error
+		rubric, rubricErr = resolvePRRubric(runCtx, root, mergeBase, params.Rubric)
+		if rubricErr != nil {
+			return zero, rubricErr
+		}
+
 		var devmapClient DevmapClient
 		if !params.DisableDevMap && m.Deps.Devmap != nil {
 			devmapClient = m.Deps.Devmap(root)
@@ -1408,7 +1456,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	if err != nil {
 		return zero, &Error{Code: ErrInternal, Message: err.Error()}
 	}
-	redactionLayer := prReviewRedactionLayer(egress.DCRedact)
+	redactionLayer := prReviewRedactionLayer(dcScrubber)
 	attestation := PRReviewAttestation{
 		Schema:                PRReviewAttestationSchema,
 		RecordSignature:       record.Signature,
@@ -1444,7 +1492,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 
 	// Optional opt-in auto-fix workflow (never holds GitHub credentials).
 	var autoFixRes *PRAutoFixResult
-	if params.AutoFix != nil && params.AutoFix.Enabled {
+	if !lappiFastPass && params.AutoFix != nil && params.AutoFix.Enabled {
 		afRes, afIn, afOut := m.runAutoFix(runCtx, root, params, gateBlastDoc, ledger, meteredProvider, baseProvider, defaultModel, defaultTier, egress, inlineComments, diffScope.Impact.index, charge, costUnknown)
 		totalInTok += afIn
 		totalOutTok += afOut
@@ -1458,18 +1506,26 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	// that ran out of time has still spent, and reading the ledger on the
 	// expired context replaced the review with "context deadline exceeded".
 	// The read is detached from that deadline and has a short bound of its own.
-	snapCtx, snapCancel := context.WithTimeout(context.WithoutCancel(ctx), prReviewLedgerReadTimeout)
-	defer snapCancel()
-	snap, snapErr := ledger.Snapshot(snapCtx)
-	if snapErr != nil {
-		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger snapshot: %v", snapErr)}
+	var snap budget.Snapshot
+	if ledger != nil {
+		snapCtx, snapCancel := context.WithTimeout(context.WithoutCancel(ctx), prReviewLedgerReadTimeout)
+		defer snapCancel()
+		var snapErr error
+		snap, snapErr = ledger.Snapshot(snapCtx)
+		if snapErr != nil {
+			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger snapshot: %v", snapErr)}
+		}
 	}
 
 	overallSummary := fmt.Sprintf("Completed %d/%d independent reviewer personas on %d file(s) (%d finding(s)).",
 		completedCount, totalReviewers, len(diffScope.FilesReviewed), len(recordFindings))
 	if lappiFastPass {
+		skippedPersonas := len(params.Personas)
+		if skippedPersonas == 0 {
+			skippedPersonas = dc.MinIndependentReviewers
+		}
 		overallSummary = fmt.Sprintf("Lappi-PR first-pass triage passed on %d file(s); skipped %d LLM reviewer persona(s).",
-			len(diffScope.FilesReviewed), len(personas))
+			len(diffScope.FilesReviewed), skippedPersonas)
 	}
 	if len(summaries) > 0 {
 		overallSummary += "\n\n" + strings.Join(summaries, "\n")
@@ -1519,12 +1575,12 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			SettledCalls:    snap.Settled,
 			InputTokens:     totalInTok,
 			OutputTokens:    totalOutTok,
-			InferenceTier:   personas[0].InferenceTier,
+			InferenceTier:   inferenceTier,
 			ReviewerOutput:  allowances,
 			Unpriced:        unpriced,
 			DurationMS:      &budgetDurationMS,
 		},
-		Provider:           &PRReviewProviderInfo{Name: baseProvider.Name(), EndpointClass: endpointClass},
+		Provider:           providerInfo,
 		AutoFix:            autoFixRes,
 		DurationMS:         &totalDurationMS,
 		PersonaLatenciesMS: personaLatenciesMS,
