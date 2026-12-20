@@ -372,27 +372,22 @@ func TestReviewCommandAblationFlags(t *testing.T) {
 			t.Fatalf("PRGate = %+v, want mode=off outcome=skipped", res.PRGate)
 		}
 	})
-}
 
-func TestReviewCommandLappiFlags(t *testing.T) {
-	repoDir, base, head := initReviewTestRepo(t)
-	sessStore := sessiontest.NewStore(t, t.TempDir())
-
-	t.Run("help_lists_lappi_flags", func(t *testing.T) {
-		var out, notes bytes.Buffer
-		if err := reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{"--help"}, nil); err != nil {
+	t.Run("no_lappi_and_lappi_shadow_flags", func(t *testing.T) {
+		var helpOut, helpNotes bytes.Buffer
+		if err := reviewCommandWithModule(context.Background(), &helpOut, &helpNotes, nil, []string{"--help"}, nil); err != nil {
 			t.Fatalf("review --help returned error: %v", err)
 		}
-		if !strings.Contains(out.String(), "--no-lappi") || !strings.Contains(out.String(), "--lappi-shadow") {
-			t.Fatalf("help output missing lappi flags:\n%s", out.String())
+		if !strings.Contains(helpOut.String(), "--no-lappi") || !strings.Contains(helpOut.String(), "--lappi-shadow") {
+			t.Fatalf("help output missing Lappi-PR flags:\n%s", helpOut.String())
 		}
-	})
 
-	t.Run("no_lappi_records_skipped_reason", func(t *testing.T) {
 		mod := &serve.PRReviewModule{
 			Deps: serve.PRReviewDeps{
 				NewProvider: func(context.Context) (llm.Provider, string, error) {
-					return &fakeReviewCLIProvider{reply: `{"summary":"ok","findings":[]}`}, "fake-model", nil
+					return &fakeReviewCLIProvider{
+						reply: `{"summary":"Ablated review ok.","findings":[]}`,
+					}, "fake-model", nil
 				},
 				AllowBuiltinRedaction: true,
 				NewSessionLog:         newSessionLog,
@@ -404,45 +399,30 @@ func TestReviewCommandLappiFlags(t *testing.T) {
 			"--checkout", repoDir,
 			"--base", base,
 			"--head", head,
+			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
+			"--no-devcouncil",
 			"--no-lappi",
-			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
 			"--json",
 		}, mod)
 		var res serve.PRReviewResult
 		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {
 			t.Fatalf("decode JSON output: %v\nraw:\n%s", decErr, out.String())
 		}
-		if res.LappiFirstPass == nil || res.LappiFirstPass.Enabled || res.LappiFirstPass.Decision != serve.LappiPRDecisionSkipped || !strings.Contains(res.LappiFirstPass.EscalationReason, "--no-lappi") {
-			t.Fatalf("LappiFirstPass = %+v, want skipped with --no-lappi reason", res.LappiFirstPass)
+		if res.LappiFirstPass == nil || res.LappiFirstPass.Status != serve.PRLappiStatusSkipped {
+			t.Fatalf("LappiFirstPass = %+v, want skipped", res.LappiFirstPass)
 		}
-	})
 
-	t.Run("lappi_shadow_sets_shadow_flag", func(t *testing.T) {
-		mod := &serve.PRReviewModule{
-			Deps: serve.PRReviewDeps{
-				NewProvider: func(context.Context) (llm.Provider, string, error) {
-					return &fakeReviewCLIProvider{reply: `{"summary":"ok","findings":[]}`}, "fake-model", nil
-				},
-				AllowBuiltinRedaction: true,
-				NewSessionLog:         newSessionLog,
-				SessionStore:          sessStore,
-			},
-		}
-		var out, notes bytes.Buffer
-		_ = reviewCommandWithModule(context.Background(), &out, &notes, nil, []string{
+		var proseOut, proseNotes bytes.Buffer
+		_ = reviewCommandWithModule(context.Background(), &proseOut, &proseNotes, nil, []string{
 			"--checkout", repoDir,
 			"--base", base,
 			"--head", head,
-			"--lappi-shadow",
 			"--allow-egress", serve.PRReviewEndpointAnthropicAPI,
-			"--json",
+			"--no-devcouncil",
+			"--no-lappi",
 		}, mod)
-		var res serve.PRReviewResult
-		if decErr := json.Unmarshal(out.Bytes(), &res); decErr != nil {
-			t.Fatalf("decode JSON output: %v\nraw:\n%s", decErr, out.String())
-		}
-		if res.LappiFirstPass == nil || !res.LappiFirstPass.Shadow || !res.LappiFirstPass.Escalated || res.LappiFirstPass.ShadowComparison == nil {
-			t.Fatalf("LappiFirstPass = %+v, want shadow=true escalated=true with shadow_comparison", res.LappiFirstPass)
+		if !strings.Contains(proseOut.String(), "Lappi-PR:") {
+			t.Fatalf("prose output missing Lappi-PR status:\n%s", proseOut.String())
 		}
 	})
 }

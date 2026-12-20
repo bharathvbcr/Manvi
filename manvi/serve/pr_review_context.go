@@ -350,6 +350,19 @@ func firstNonEmpty(values ...string) string {
 	return ""
 }
 
+func normalizePRSkeletonPresence(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "not_in_index", "notinindex":
+		return "not_in_index"
+	case "empty":
+		return "empty"
+	case "indexed":
+		return "indexed"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
 func recordPRCoverageHonesty(part *PRDevMapContextPart, scopeLabel string, hidden int, truncated bool, walkIncomplete string) {
 	if hidden > 0 {
 		part.Hidden += hidden
@@ -462,30 +475,38 @@ func prSkeletons(ctx context.Context, b prReviewBlaster, want *mapclient.Status,
 				EndLine       int    `json:"end_line"`
 			} `json:"items"`
 		}
-		if err := json.Unmarshal(res.Data, &doc); err != nil || doc.Items == nil {
+		if err := json.Unmarshal(res.Data, &doc); err != nil {
+			failures = append(failures, f+": devmap skeleton returned unparseable output")
+			continue
+		}
+		presence := normalizePRSkeletonPresence(doc.Presence)
+		resReason := prTraceResolutionGap(doc.Resolution)
+		if doc.Items == nil && resReason == "" && presence != "not_in_index" {
 			failures = append(failures, f+": devmap skeleton returned no items")
 			continue
 		}
 		recordPRCoverageHonesty(&part, f, doc.Hidden, doc.Truncated, doc.WalkIncomplete)
-		sk := prSkeleton{path: f, presence: strings.TrimSpace(doc.Presence)}
-		if resReason := prTraceResolutionGap(doc.Resolution); resReason != "" {
+		sk := prSkeleton{path: f, presence: presence}
+		if resReason != "" {
 			sk.resolutionReason = sanitizeBlastGapText(resReason)
 			part.CoverageGaps = append(part.CoverageGaps, fmt.Sprintf("%s: skeleton resolution unavailable (%s)", promptText(f), sk.resolutionReason))
 		}
-		if strings.EqualFold(sk.presence, "NotInIndex") {
+		if presence == "not_in_index" {
 			part.CoverageGaps = append(part.CoverageGaps, fmt.Sprintf("%s: file not in index", promptText(f)))
 		}
-		for _, it := range *doc.Items {
-			if it.Kind == "File" {
-				continue
+		if doc.Items != nil {
+			for _, it := range *doc.Items {
+				if it.Kind == "File" {
+					continue
+				}
+				part.Items.Total++
+				if len(sk.lines) == maxPRSkeletonItems {
+					sk.omitted++
+					continue
+				}
+				sk.lines = append(sk.lines, fmt.Sprintf("%s %s (lines %d-%d)", strings.ToLower(it.Kind), promptText(it.QualifiedName), it.StartLine, it.EndLine))
+				part.Items.Shown++
 			}
-			part.Items.Total++
-			if len(sk.lines) == maxPRSkeletonItems {
-				sk.omitted++
-				continue
-			}
-			sk.lines = append(sk.lines, fmt.Sprintf("%s %s (lines %d-%d)", strings.ToLower(it.Kind), promptText(it.QualifiedName), it.StartLine, it.EndLine))
-			part.Items.Shown++
 		}
 		out = append(out, sk)
 	}
@@ -1032,9 +1053,9 @@ func writePRContextSections(b *strings.Builder, v prContextView) {
 			if s.resolutionReason != "" {
 				fmt.Fprintf(b, "  [resolution unavailable: %s]\n", promptText(s.resolutionReason))
 			}
-			if strings.EqualFold(s.presence, "NotInIndex") {
+			if s.presence == "not_in_index" {
 				b.WriteString("  [not in index; outline unavailable]\n")
-			} else if strings.EqualFold(s.presence, "Empty") && len(s.lines) == 0 {
+			} else if s.presence == "empty" && len(s.lines) == 0 {
 				b.WriteString("  [indexed, no definitions]\n")
 			}
 			for _, l := range s.lines {

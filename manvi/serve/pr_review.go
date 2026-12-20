@@ -35,6 +35,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/gitversion"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -224,14 +225,14 @@ type PRReviewParams struct {
 	// deterministic verification and omits the gate section from reviewer prompts
 	// for clean ablation benchmarking.
 	DisableDevCouncil bool `json:"disable_devcouncil,omitempty"`
-	// DisableLappi disables Lappi-PR first-pass triage and runs full multi-persona
-	// review directly (ablation mode, --no-lappi).
+	// DisableLappi disables Lappi-PR first-pass triage and marks it skipped by
+	// caller in PRReviewResult for clean ablation benchmarking.
 	DisableLappi bool `json:"disable_lappi,omitempty"`
 	// LappiShadow runs Lappi-PR first-pass triage alongside full multi-persona
-	// review and records escalation and miss-rate comparison telemetry (--lappi-shadow).
+	// review so PRReviewResult records miss-rate comparison telemetry.
 	LappiShadow bool `json:"lappi_shadow,omitempty"`
-	// LappiTimeoutMS optionally bounds the Lappi-PR first-pass exchange timeout
-	// in milliseconds (clamped to lappi.MaxExchangeTimeout). Zero uses DefaultLappiTimeout.
+	// LappiTimeoutMS optionally overrides the per-exchange Lappi-PR timeout in
+	// milliseconds (clamped to lappi.MaxExchangeTimeout).
 	LappiTimeoutMS int `json:"lappi_timeout_ms,omitempty"`
 }
 
@@ -387,9 +388,9 @@ type PRReviewResult struct {
 	// coverage, DevMap-selected affected tests, required checks, and tool
 	// availability.
 	Verification *PRReviewVerification `json:"verification,omitempty"`
-	// LappiFirstPass records Lappi-PR first-pass triage reading, decision,
-	// fail-closed escalation state, latency, and shadow miss-rate telemetry.
-	LappiFirstPass *PRLappiFirstPassResult `json:"lappi_first_pass,omitempty"`
+	// LappiFirstPass records Lappi-PR first-pass triage decision, latency,
+	// fail-closed escalation reason, and shadow miss-rate comparison telemetry.
+	LappiFirstPass *PRLappiFirstPass `json:"lappi_first_pass,omitempty"`
 }
 
 // PRReviewStore is the dcstore lease and review-record persistence boundary
@@ -473,10 +474,10 @@ type PRReviewDeps struct {
 	// persona. Zero defaults to 6 when read-only tools are available (1 when
 	// no tools are registered).
 	MaxReviewerSteps int
-	// LappiFirstPass optionally provides the Lappi-PR first-pass triage client
-	// over DevCouncil's lappi.Client.Ask transport. When nil, Lappi-PR escalates
-	// fail-closed to full multi-persona review.
-	LappiFirstPass PRLappiFirstPass
+	// LappiTriage optionally provides a Lappi-PR first-pass triage client
+	// (satisfied by *lappi.Client). When nil, Lappi-PR is reported as not_run
+	// and full multi-persona review executes.
+	LappiTriage PRLappiTriager
 }
 
 // PRReviewModule exposes host-plane multi-persona PR review (`work.review.pr`)
@@ -589,7 +590,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		return zero, badRequest("budget_envelope.max_spend_nano_usd must be positive; unbudgeted reviews are refused")
 	}
 	if params.LappiTimeoutMS < 0 {
-		return zero, badRequest("lappi_timeout_ms (%d) must not be negative", params.LappiTimeoutMS)
+		return zero, badRequest("lappi_timeout_ms must not be negative (got %d)", params.LappiTimeoutMS)
 	}
 	if len(params.RequiredChecks) > maxPRRequiredChecks {
 		return zero, badRequest("required_checks count (%d) exceeds maximum of %d", len(params.RequiredChecks), maxPRRequiredChecks)
@@ -954,23 +955,23 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		return zero, rubricErr
 	}
 
-	// Run Lappi-PR first-pass triage over the redacted, secret-path-filtered diff
-	// before budget fitting or multi-persona LLM execution. Any non-pass reading,
-	// redaction failure, PRGate blocker, omitted diff file, or shadow/ablation
-	// flag escalates fail-closed to full multi-persona review.
-	lappiOutcome := m.runLappiFirstPass(runCtx, egress, params, taskID, diffScope, gate, verification, prIntent)
-	lappiFastPass := !lappiOutcome.result.Escalated
+	// Run Lappi-PR first-pass triage after deterministic PRGate and secret-path
+	// withholding, before any LLM persona calls. Only a valid pass with no
+	// PRGate blockers, no omitted diff files, and shadow mode off may skip LLM
+	// personas; every other case fails closed and escalates to full review.
+	lappiFP, lappiFastPass := m.runLappiFirstPass(runCtx, egress, params, diffScope, gate)
 
 	var (
 		reviewerRuns       []dc.ReviewerRun
-		recordFindings     = make([]dc.ReviewFinding, 0)
-		inlineComments     = make([]PRInlineComment, 0)
+		recordFindings     []dc.ReviewFinding
+		inlineComments     []PRInlineComment
 		unanchored         []string
 		summaries          []string
 		totalInTok         int
 		totalOutTok        int
 		completedCount     int
-		totalReviewers     int
+		totalReviewers     = len(personas)
+		anyBudgetHit       bool
 		findingsOverCap    int
 		reviewersAtCap     int
 		personaLatenciesMS map[string]int64
@@ -978,7 +979,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		reviewCost         int64
 		reviewCostKnown    = true
 		isoProbe           = dc.IsolationPassed
-		isoDetail          string
+		isoDetail          = "Each reviewer executed in a fresh armed immutable session.Log inside Manvi's agent.Loop with zero shared deliberation history, bounded steps, and a strictly read-only tool allowlist."
 		costMu             sync.Mutex
 	)
 	costUnknown := func() {
@@ -1010,19 +1011,23 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	}
 
 	if lappiFastPass {
-		lappiModel := strings.TrimSpace(lappiOutcome.result.Backend)
+		lappiModel := strings.TrimSpace(lappiFP.Backend)
 		if lappiModel == "" {
 			lappiModel = "lappi-pr"
 		}
 		reviewerRuns = []dc.ReviewerRun{{
-			ID:      "lappi-first-pass",
+			ID:      "lappi-pr-triage",
 			Persona: "lappi-pr-triage",
 			Model:   lappiModel,
 			Status:  dc.ReviewerCompleted,
 		}}
+		recordFindings = []dc.ReviewFinding{}
 		completedCount = 1
 		totalReviewers = 1
-		isoDetail = "Lappi-PR first-pass triage passed cleanly with no PRGate blockers or omitted files; multi-persona LLM reviewers were skipped."
+		isoProbe = dc.IsolationNotRun
+		isoDetail = fmt.Sprintf("LLM reviewer personas skipped via Lappi-PR first-pass triage (backend=%s, score=%.3f, latency_ms=%d).", lappiModel, lappiFP.Score, lappiFP.LatencyMS)
+		personaLatenciesMS = map[string]int64{"lappi-pr-triage": lappiFP.LatencyMS}
+		summaries = []string{fmt.Sprintf("[lappi-pr-triage] Fast-passed PR triage (score=%.3f, latency_ms=%d).", lappiFP.Score, lappiFP.LatencyMS)}
 	} else {
 		var devmapClient DevmapClient
 		if !params.DisableDevMap && m.Deps.Devmap != nil {
@@ -1111,12 +1116,11 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 
 		// Assemble dc.ReviewRecord, deduplicated findings, and inline comments.
 		reviewerRuns = make([]dc.ReviewerRun, 0, len(outcomes))
+		// Allocated, not nil: a repeat finding updates an earlier entry by index.
+		// Both encode the same either way ([] and an omitted "comments").
 		recordFindings = make([]dc.ReviewFinding, 0, len(outcomes))
 		inlineComments = make([]PRInlineComment, 0, len(outcomes))
 		anchors := prDiffAnchors(diffScope.DiffText)
-		var anyBudgetHit bool
-		totalReviewers = len(personas)
-
 		// Reviewers quote the diff as they were sent it, redacted. Findings that
 		// quote a redacted line are placed against the redacted copy; one pass
 		// through the same scrubbers, and only when it changed something. A scrub
@@ -1309,7 +1313,6 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			}
 		}
 
-		isoDetail = "Each reviewer executed in a fresh armed immutable session.Log inside Manvi's agent.Loop with zero shared deliberation history, bounded steps, and a strictly read-only tool allowlist."
 		if prContext.learnings != nil {
 			isoDetail += fmt.Sprintf(" Learnings: %s (sha256:%s).", prContext.learnings.Summary.Path, prContext.learnings.Summary.SHA256)
 		}
@@ -1317,6 +1320,8 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			isoProbe = dc.IsolationFailed
 			isoDetail = "Isolation invariant check failed: " + why
 		}
+
+		finalizeLappiMissRate(&lappiFP, len(recordFindings))
 	}
 
 	// Scrub all finding and inline comment egress fields fail-closed BEFORE
@@ -1346,10 +1351,8 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
 	verdict := prVerdict(gate, completedCount, totalReviewers, recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks, &diffScope.Impact.report, &prContext.report)
-	populateLappiShadowComparison(&lappiOutcome, recordFindings, verdict)
-	lappiResult := lappiOutcome.result
 	recordVerdict := reviewRecordVerdict(verdict, recordFindings)
-	if isoProbe != dc.IsolationPassed {
+	if !lappiFastPass && isoProbe != dc.IsolationPassed {
 		recordVerdict = dc.VerdictFailed
 	}
 	record := dc.NewReviewRecord(
@@ -1401,6 +1404,10 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	if err != nil {
 		return zero, &Error{Code: ErrInternal, Message: err.Error()}
 	}
+	lappiDigest, err := lappiFirstPassDigest(&lappiFP)
+	if err != nil {
+		return zero, &Error{Code: ErrInternal, Message: err.Error()}
+	}
 	redactionLayer := prReviewRedactionLayer(egress.DCRedact)
 	attestation := PRReviewAttestation{
 		Schema:                PRReviewAttestationSchema,
@@ -1424,7 +1431,8 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		FilesSkipped:          nonNil(diffScope.FilesSkipped),
 		Redaction:             redactionLayer,
 		Degraded:              degraded,
-		LappiFirstPass:        &lappiResult,
+		LappiFirstPassStatus:  lappiFP.Status,
+		LappiFirstPassSHA256:  lappiDigest,
 	}
 	if prContext.learnings != nil {
 		attestation.LearningsPath = prContext.learnings.Summary.Path
@@ -1457,16 +1465,14 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger snapshot: %v", snapErr)}
 	}
 
-	var overallSummary string
+	overallSummary := fmt.Sprintf("Completed %d/%d independent reviewer personas on %d file(s) (%d finding(s)).",
+		completedCount, totalReviewers, len(diffScope.FilesReviewed), len(recordFindings))
 	if lappiFastPass {
-		overallSummary = fmt.Sprintf("Lappi-PR first-pass triage passed cleanly on %d file(s) (multi-persona LLM reviewers skipped; backend=%s, latency=%dms).",
-			len(diffScope.FilesReviewed), lappiResult.Backend, lappiResult.LatencyMS)
-	} else {
-		overallSummary = fmt.Sprintf("Completed %d/%d independent reviewer personas on %d file(s) (%d finding(s)).",
-			completedCount, len(personas), len(diffScope.FilesReviewed), len(recordFindings))
-		if len(summaries) > 0 {
-			overallSummary += "\n\n" + strings.Join(summaries, "\n")
-		}
+		overallSummary = fmt.Sprintf("Lappi-PR first-pass triage passed on %d file(s); skipped %d LLM reviewer persona(s).",
+			len(diffScope.FilesReviewed), len(personas))
+	}
+	if len(summaries) > 0 {
+		overallSummary += "\n\n" + strings.Join(summaries, "\n")
 	}
 	overallSummary, err = scrubPRReviewText(ctx, dcScrubber, "review summary", overallSummary)
 	if err != nil {
@@ -1482,8 +1488,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		learningsSummary = &s
 	}
 
+	reviewOK := lappiFastPass || (completedCount >= dc.MinIndependentReviewers && isoProbe == dc.IsolationPassed)
 	res := PRReviewResult{
-		OK:                 (lappiFastPass || completedCount >= dc.MinIndependentReviewers) && isoProbe == dc.IsolationPassed,
+		OK:                 reviewOK,
 		ReviewRecord:       record,
 		SigningPublicKey:   pubKeyB64,
 		Comments:           inlineComments,
@@ -1526,7 +1533,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		StoreReviewID:      storeReviewID,
 		Coverage:           &coverage,
 		Verification:       &verification,
-		LappiFirstPass:     &lappiResult,
+		LappiFirstPass:     &lappiFP,
 	}
 	if err := dcScrubber.ScrubStructured(ctx, &res, dcredact.StructuredOptions{}); err != nil {
 		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review result: %v", err)}
@@ -3149,7 +3156,7 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	defer os.RemoveAll(wtParent)
 	wtDir := filepath.Join(wtParent, "wt")
 	wtAddArgs := []string{"worktree", "add"}
-	if prReviewGitSupportsRelativeWorktreePaths(ctx, root) {
+	if gitversion.SupportsRelativeWorktreePaths(ctx) {
 		wtAddArgs = append(wtAddArgs, "--relative-paths")
 	}
 	wtAddArgs = append(wtAddArgs, "--detach", wtDir, params.HeadSHA)
@@ -4365,39 +4372,4 @@ func prReviewRedactionLayer(s *dcredact.Scrubber) string {
 		return "dcredact"
 	}
 	return "builtin"
-}
-
-// prReviewGitSupportsRelativeWorktreePaths reports whether git is >= 2.48.0 so
-// `git worktree add --relative-paths` can be passed safely. Fails closed on error.
-func prReviewGitSupportsRelativeWorktreePaths(ctx context.Context, root string) bool {
-	out, err := scanGit(ctx, root, "--version")
-	if err != nil {
-		return false
-	}
-	line := strings.TrimSpace(string(out))
-	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
-		line = strings.TrimSpace(line[:idx])
-	}
-	rest, ok := strings.CutPrefix(line, "git version ")
-	if !ok {
-		return false
-	}
-	fields := strings.FieldsFunc(rest, func(r rune) bool {
-		return r < '0' || r > '9'
-	})
-	if len(fields) == 0 {
-		return false
-	}
-	major, err := strconv.Atoi(fields[0])
-	if err != nil {
-		return false
-	}
-	minor := 0
-	if len(fields) >= 2 {
-		minor, err = strconv.Atoi(fields[1])
-		if err != nil {
-			return false
-		}
-	}
-	return major > 2 || (major == 2 && minor >= 48)
 }

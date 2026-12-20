@@ -299,7 +299,7 @@ func TestMCPMonotonicContainmentForbidsNativeChild(t *testing.T) {
 	})
 
 	for _, parent := range []sandbox.IsolationPosture{sandbox.PostureContained, sandbox.PostureContainer} {
-		t.Run(string(parent), func(t *testing.T) {
+		t.Run(string(parent)+"/explicit-native", func(t *testing.T) {
 			detectSandboxOuterContainer = func() (sandbox.SandboxOwner, bool) {
 				if parent == sandbox.PostureContainer {
 					return sandbox.OwnerOCIContainer, true
@@ -319,6 +319,50 @@ func TestMCPMonotonicContainmentForbidsNativeChild(t *testing.T) {
 			})
 			if err == nil || !strings.Contains(err.Error(), "monotonic containment") {
 				t.Fatalf("expected monotonic containment refusal for parent=%s child=native, got: %v", parent, err)
+			}
+		})
+
+		t.Run(string(parent)+"/nil-sandbox", func(t *testing.T) {
+			detectSandboxOuterContainer = func() (sandbox.SandboxOwner, bool) {
+				if parent == sandbox.PostureContainer {
+					return sandbox.OwnerOCIContainer, true
+				}
+				return sandbox.OwnerNone, false
+			}
+			currentSandboxPosture = func() sandbox.IsolationPosture { return parent }
+
+			_, err := newClientWithContext(context.Background(), ServerConfig{
+				Name:    "uncontained-nil",
+				Command: "/nonexistent-binary-for-monotonic-check",
+				Sandbox: nil,
+			})
+			if err == nil || !strings.Contains(err.Error(), "monotonic containment") {
+				t.Fatalf("expected monotonic containment refusal for parent=%s Sandbox=nil, got: %v", parent, err)
+			}
+			if strings.Contains(err.Error(), "fork/exec") {
+				t.Fatalf("nil-sandbox launch bypassed monotonic check and reached fork/exec: %v", err)
+			}
+		})
+	}
+}
+
+// Probe PA-01 regression: WAYLODE_ISOLATION_POSTURE=contained (and container)
+// with Sandbox: nil must return a monotonic containment refusal via the real
+// sandbox.CurrentIsolationPosture() rather than reaching fork/exec.
+func TestMCPMonotonicContainmentNilSandboxPA01(t *testing.T) {
+	for _, posture := range []string{string(sandbox.PostureContained), string(sandbox.PostureContainer)} {
+		t.Run(posture, func(t *testing.T) {
+			t.Setenv("WAYLODE_ISOLATION_POSTURE", posture)
+			_, err := newClientWithContext(context.Background(), ServerConfig{
+				Name:    "uncontained-nil",
+				Command: "/nonexistent-binary-for-monotonic-check",
+				Sandbox: nil,
+			})
+			if err == nil || !strings.Contains(err.Error(), "monotonic containment") {
+				t.Fatalf("PA-01: expected monotonic containment refusal for WAYLODE_ISOLATION_POSTURE=%s with Sandbox=nil, got: %v", posture, err)
+			}
+			if strings.Contains(err.Error(), "fork/exec") {
+				t.Fatalf("PA-01: reached fork/exec instead of monotonic containment refusal: %v", err)
 			}
 		})
 	}
@@ -369,11 +413,10 @@ func TestMCPOuterContainerSkipsNestedSandboxing(t *testing.T) {
 	_ = c.Close()
 }
 
-// Containment is off by default (owner ruling ft-aeb570dc): a declaration with no
-// sandbox block launches exactly as it did before sandboxing existed, for every
-// origin. No outer-container probe, no monotonic check (a contained parent would
-// refuse a native child), no wrapper, and the environment buildEnv builds,
-// unsanitized.
+// Containment is opt-in on a native host: a declaration with no sandbox block
+// launches unwrapped for every origin without probing for an outer container,
+// while still enforcing monotonic containment and sanitizing daemon-control /
+// socket-forwarding environment variables.
 func TestNilSandboxLaunchesAsBeforeForEveryOrigin(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell test helper")
@@ -396,7 +439,7 @@ func TestNilSandboxLaunchesAsBeforeForEveryOrigin(t *testing.T) {
 		t.Error("a declaration with no sandbox block probed for an outer container")
 		return sandbox.OwnerNone, false
 	}
-	currentSandboxPosture = func() sandbox.IsolationPosture { return sandbox.PostureContained }
+	currentSandboxPosture = func() sandbox.IsolationPosture { return sandbox.PostureNative }
 
 	for _, origin := range []Origin{OriginWorkspace, OriginProgram} {
 		t.Run(string(origin), func(t *testing.T) {
@@ -406,8 +449,12 @@ func TestNilSandboxLaunchesAsBeforeForEveryOrigin(t *testing.T) {
 				Command: "/bin/sh",
 				Args:    []string{"-c", "read line"},
 				Cwd:     root,
-				Env:     map[string]string{"SSH_AUTH_SOCK": "/tmp/declared.sock", "SAFE_VAR": "1"},
-				Origin:  origin,
+				Env: map[string]string{
+					"SSH_AUTH_SOCK": "/tmp/declared.sock",
+					"DOCKER_HOST":   "unix:///var/run/docker.sock",
+					"SAFE_VAR":      "1",
+				},
+				Origin: origin,
 			}
 			c, err := newClientWithContext(context.Background(), cfg)
 			if err != nil {
@@ -420,9 +467,14 @@ func TestNilSandboxLaunchesAsBeforeForEveryOrigin(t *testing.T) {
 			if c.cmd.Args[0] != "/bin/sh" || len(c.cmd.ExtraFiles) != 0 {
 				t.Fatalf("argv %v / extra files %d, want the declared command unwrapped", c.cmd.Args, len(c.cmd.ExtraFiles))
 			}
-			want := buildEnv(cfg, root)
+			want := sandbox.SanitizedSandboxEnv(buildEnv(cfg, root))
 			if strings.Join(c.cmd.Env, "\n") != strings.Join(want, "\n") {
-				t.Fatalf("environment differs from buildEnv:\n got %v\nwant %v", c.cmd.Env, want)
+				t.Fatalf("environment differs from SanitizedSandboxEnv(buildEnv):\n got %v\nwant %v", c.cmd.Env, want)
+			}
+			for _, entry := range c.cmd.Env {
+				if strings.HasPrefix(entry, "SSH_AUTH_SOCK=") || strings.HasPrefix(entry, "DOCKER_HOST=") {
+					t.Errorf("unsanitized env var leaked on nil-sandbox path: %s", entry)
+				}
 			}
 		})
 	}
@@ -559,4 +611,99 @@ func TestMCPSandboxContainerAllowlistPassesProxySocketPath(t *testing.T) {
 	if !captured.Egress.EnforcedByProxy {
 		t.Fatal("expected Egress.EnforcedByProxy to be true")
 	}
+	if !captured.AutoDiscoverSecrets {
+		t.Fatal("expected AutoDiscoverSecrets to be true for MCP PostureContainer")
+	}
+}
+
+func TestMCPSandboxForwardsDenyReadAndDenyWrite(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell test helper")
+	}
+	oldWrap := wrapSandboxExec
+	oldWrapC := wrapSandboxContainer
+	oldOuter := detectSandboxOuterContainer
+	oldPosture := currentSandboxPosture
+	t.Cleanup(func() {
+		wrapSandboxExec = oldWrap
+		wrapSandboxContainer = oldWrapC
+		detectSandboxOuterContainer = oldOuter
+		currentSandboxPosture = oldPosture
+	})
+
+	detectSandboxOuterContainer = func() (sandbox.SandboxOwner, bool) { return sandbox.OwnerNone, false }
+	currentSandboxPosture = func() sandbox.IsolationPosture { return sandbox.PostureNative }
+
+	wantDenyRead := []string{"secrets/token.txt", "private-dir"}
+	wantDenyWrite := []string{"config/prod.yaml", "locked-dir"}
+
+	t.Run("contained-workspace-spec", func(t *testing.T) {
+		var captured sandbox.WorkspaceSpec
+		wrapSandboxExec = func(_ context.Context, spec sandbox.WorkspaceSpec, argv []string) (*sandbox.WrappedCommand, error) {
+			captured = spec
+			return &sandbox.WrappedCommand{Argv: argv}, nil
+		}
+
+		c, err := newClientWithContext(context.Background(), ServerConfig{
+			Name:    "ws-deny-mcp",
+			Command: "/bin/sh",
+			Args:    []string{"-c", "read line"},
+			Cwd:     t.TempDir(),
+			Origin:  OriginProgram,
+			Sandbox: &SandboxConfig{
+				IsolationPolicy: sandbox.IsolationPolicy{
+					Posture:   sandbox.PostureContained,
+					DenyRead:  wantDenyRead,
+					DenyWrite: wantDenyWrite,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("newClientWithContext(contained): %v", err)
+		}
+		defer func() { _ = c.Close() }()
+
+		if strings.Join(captured.DenyRead, ",") != strings.Join(wantDenyRead, ",") {
+			t.Errorf("WorkspaceSpec.DenyRead = %v, want %v", captured.DenyRead, wantDenyRead)
+		}
+		if strings.Join(captured.DenyWrite, ",") != strings.Join(wantDenyWrite, ",") {
+			t.Errorf("WorkspaceSpec.DenyWrite = %v, want %v", captured.DenyWrite, wantDenyWrite)
+		}
+	})
+
+	t.Run("container-spec", func(t *testing.T) {
+		var captured sandbox.ContainerSpec
+		wrapSandboxContainer = func(_ context.Context, spec sandbox.ContainerSpec, argv []string) (*sandbox.WrappedCommand, error) {
+			captured = spec
+			return &sandbox.WrappedCommand{Argv: argv}, nil
+		}
+
+		c, err := newClientWithContext(context.Background(), ServerConfig{
+			Name:    "container-deny-mcp",
+			Command: "/bin/sh",
+			Args:    []string{"-c", "read line"},
+			Cwd:     t.TempDir(),
+			Origin:  OriginProgram,
+			Sandbox: &SandboxConfig{
+				Image: "alpine:3.20",
+				IsolationPolicy: sandbox.IsolationPolicy{
+					Posture:   sandbox.PostureContainer,
+					Runtime:   sandbox.RuntimeDocker,
+					DenyRead:  wantDenyRead,
+					DenyWrite: wantDenyWrite,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("newClientWithContext(container): %v", err)
+		}
+		defer func() { _ = c.Close() }()
+
+		if strings.Join(captured.DenyRead, ",") != strings.Join(wantDenyRead, ",") {
+			t.Errorf("ContainerSpec.DenyRead = %v, want %v", captured.DenyRead, wantDenyRead)
+		}
+		if strings.Join(captured.DenyWrite, ",") != strings.Join(wantDenyWrite, ",") {
+			t.Errorf("ContainerSpec.DenyWrite = %v, want %v", captured.DenyWrite, wantDenyWrite)
+		}
+	})
 }

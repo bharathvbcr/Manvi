@@ -18,6 +18,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
@@ -302,9 +303,16 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	if err != nil {
 		return err
 	}
+	var lappiTriager serve.PRLappiTriager
+	if sock, sockErr := lappi.SocketPath(os.Getenv); sockErr == nil {
+		if lappiClient, clientErr := lappi.NewClient(sock, lappi.MaxExchangeTimeout); clientErr == nil {
+			lappiTriager = lappiClient
+		}
+	}
 	prReviewMod := &serve.PRReviewModule{
 		Deps: serve.PRReviewDeps{
 			NewProvider:           prReviewProviderFactory(reg, prReviewScrubber),
+			LappiTriage:           lappiTriager,
 			VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
 			RedactBinary:          redactBin,
 			RequireRedactBinary:   requireRedactBinary,
@@ -317,7 +325,6 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			SessionStore:          session.NewStore(reviewSessionsDir()),
 			SigningKeyID:          prReviewKeyID,
 			SigningKey:            prReviewPrivKey,
-			LappiFirstPass:        serve.NewDefaultLappiPRAdapter(os.Getenv),
 		},
 	}
 	modules := []serve.Module{

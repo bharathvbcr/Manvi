@@ -296,7 +296,19 @@ func scanPRReviewDevmapCompleteness(raw []byte) []string {
 				switch uv := u.(type) {
 				case []any:
 					if len(uv) > 0 {
-						add(fmt.Sprintf("DevMap payload reports %d unavailable item(s)", len(uv)))
+						var kinds []string
+						for _, elem := range uv {
+							if m, ok := elem.(map[string]any); ok {
+								if k, ok := m["kind"].(string); ok && strings.TrimSpace(k) != "" {
+									kinds = append(kinds, strings.TrimSpace(k))
+								}
+							}
+						}
+						if len(kinds) > 0 {
+							add("DevMap payload reports unavailable item(s): " + strings.Join(kinds, ", "))
+						} else {
+							add(fmt.Sprintf("DevMap payload reports %d unavailable item(s)", len(uv)))
+						}
 					}
 				case string:
 					if s := strings.TrimSpace(uv); s != "" {

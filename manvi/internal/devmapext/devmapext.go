@@ -1017,6 +1017,14 @@ func DeadForPaths(ctx context.Context, client *devmap.Client, paths []string, bu
 		if detail == "" {
 			detail = strings.TrimSpace(stdout.String())
 		}
+		if isUnexpectedArgumentDetail(detail) && strings.Contains(strings.ToLower(detail), "--path") {
+			res, fallbackErr := client.Dead(ctx)
+			if fallbackErr != nil {
+				return devmap.DeadResult{}, fallbackErr
+			}
+			res.Degraded = append(res.Degraded, "devmap binary does not support --path on dead; fell back to repo-wide query")
+			return res, nil
+		}
 		if detail != "" {
 			return devmap.DeadResult{}, fmt.Errorf("devmap dead: %w: %s", runErr, detail)
 		}
@@ -1081,6 +1089,14 @@ func DeadForPaths(ctx context.Context, client *devmap.Client, paths []string, bu
 	if status.PendingCount > 0 {
 		res.Degraded = append(res.Degraded,
 			fmt.Sprintf("%d file(s) are pending indexing", status.PendingCount))
+	}
+	if status.Quarantined > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d file(s) are quarantined and are not represented", status.Quarantined))
+	}
+	if wire.Hidden > 0 {
+		res.Degraded = append(res.Degraded,
+			fmt.Sprintf("%d result(s) were suppressed by the budget; this is a sample, not the whole answer", wire.Hidden))
 	}
 	return res, nil
 }

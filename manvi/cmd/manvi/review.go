@@ -18,6 +18,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -55,6 +56,7 @@ Flags:
   --no-devcouncil            Disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)
   --no-lappi                 Disable Lappi-PR first-pass triage (ablation mode)
   --lappi-shadow             Run Lappi-PR first-pass triage in shadow mode alongside full review
+  --lappi-timeout D          Per-exchange Lappi-PR timeout (default: 10s, max: 10s)
   --refresh-devmap-index     Opt in to refreshing a stale per-worktree DevMap index before blast
   --json                     Emit serve.PRReviewResult as JSON on stdout
   -h, --help                 Show this help
@@ -223,6 +225,7 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 		noDevCouncil       bool
 		noLappi            bool
 		lappiShadow        bool
+		lappiTimeout       time.Duration
 		refreshDevMapIndex bool
 		asJSON             bool
 		showHelp           bool
@@ -250,7 +253,8 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 	fs.BoolVar(&noDevMap, "no-devmap", false, "disable DevMap blast, context, and tools (ablation mode)")
 	fs.BoolVar(&noDevCouncil, "no-devcouncil", false, "disable DevCouncil pr-gate, dcverify, and dcgrep (ablation mode)")
 	fs.BoolVar(&noLappi, "no-lappi", false, "disable Lappi-PR first-pass triage (ablation mode)")
-	fs.BoolVar(&lappiShadow, "lappi-shadow", false, "run Lappi-PR first-pass triage in shadow mode alongside full review")
+	fs.BoolVar(&lappiShadow, "lappi-shadow", false, "run Lappi-PR triage in shadow mode alongside full multi-persona review")
+	fs.DurationVar(&lappiTimeout, "lappi-timeout", 0, "per-exchange Lappi-PR timeout (e.g. 5s)")
 	fs.BoolVar(&refreshDevMapIndex, "refresh-devmap-index", false, "opt in to refreshing a stale per-worktree DevMap index before blast")
 	fs.BoolVar(&asJSON, "json", false, "emit PRReviewResult as JSON")
 	fs.BoolVar(&showHelp, "help", false, "show help")
@@ -363,6 +367,17 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 		defer cancel()
 	}
 
+	if lappiTimeout < 0 {
+		return fmt.Errorf("review: --lappi-timeout must not be negative (got %v)", lappiTimeout)
+	}
+	var lappiTimeoutMS int
+	if lappiTimeout > 0 {
+		lappiTimeoutMS = int(lappiTimeout.Milliseconds())
+		if lappiTimeoutMS == 0 {
+			lappiTimeoutMS = 1
+		}
+	}
+
 	params := serve.PRReviewParams{
 		CheckoutPath:       absCheckout,
 		BaseSHA:            baseSHA,
@@ -382,6 +397,7 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 		DisableDevCouncil:  noDevCouncil,
 		DisableLappi:       noLappi,
 		LappiShadow:        lappiShadow,
+		LappiTimeoutMS:     lappiTimeoutMS,
 		BudgetEnvelope: serve.PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: spendCeiling,
 			LedgerPath:      strings.TrimSpace(ledgerPath),
@@ -464,9 +480,17 @@ func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerification
 		reviewStore = sc
 	}
 
+	var lappiTriager serve.PRLappiTriager
+	if sock, sockErr := lappi.SocketPath(os.Getenv); sockErr == nil {
+		if client, clientErr := lappi.NewClient(sock, lappi.MaxExchangeTimeout); clientErr == nil {
+			lappiTriager = client
+		}
+	}
+
 	mod := &serve.PRReviewModule{
 		Deps: serve.PRReviewDeps{
 			NewProvider:           prReviewProviderFactory(reg, scrubber),
+			LappiTriage:           lappiTriager,
 			VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
 			RedactBinary:          redactBin,
 			GrepBinary:            toolBinary("MANVI_GREP_BINARY", "dcgrep"),
@@ -479,7 +503,6 @@ func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerification
 			AllowVerificationExec: allowVerificationExec,
 			SigningKeyID:          keyID,
 			SigningKey:            privKey,
-			LappiFirstPass:        serve.NewDefaultLappiPRAdapter(os.Getenv),
 		},
 	}
 	return mod, cleanup, nil
@@ -496,6 +519,21 @@ func writeReviewProse(out io.Writer, res serve.PRReviewResult) {
 			_, _ = fmt.Fprintf(out, "  - %s\n", reason)
 		}
 	}
+	if res.LappiFirstPass != nil {
+		fp := res.LappiFirstPass
+		_, _ = fmt.Fprintf(out, "Lappi-PR: status=%s decision=%s reading=%s escalated=%v latency_ms=%d",
+			fp.Status, fp.Decision, fp.Reading, fp.Escalated, fp.LatencyMS)
+		if fp.Shadow {
+			_, _ = fmt.Fprintf(out, " shadow=true")
+		}
+		if fp.EscalationReason != "" {
+			_, _ = fmt.Fprintf(out, " reason=%s", fp.EscalationReason)
+		}
+		if fp.MissedFinding != nil {
+			_, _ = fmt.Fprintf(out, " missed_finding=%v", *fp.MissedFinding)
+		}
+		_, _ = fmt.Fprintln(out)
+	}
 	if res.Summary != "" {
 		_, _ = fmt.Fprintf(out, "\nSummary:\n%s\n", res.Summary)
 	}
@@ -507,25 +545,6 @@ func writeReviewProse(out io.Writer, res serve.PRReviewResult) {
 			} else {
 				_, _ = fmt.Fprintf(out, "  [%s] %s\n", f.Severity, f.Summary)
 			}
-		}
-	}
-	if res.LappiFirstPass != nil {
-		lp := res.LappiFirstPass
-		_, _ = fmt.Fprintf(out, "\nLappi first-pass: reading=%s decision=%s escalated=%v", lp.Reading, lp.Decision, lp.Escalated)
-		if lp.Kind != "" {
-			_, _ = fmt.Fprintf(out, " kind=%s", lp.Kind)
-		}
-		if lp.EscalationReason != "" {
-			_, _ = fmt.Fprintf(out, " reason=%s", lp.EscalationReason)
-		}
-		if lp.LatencyMS > 0 {
-			_, _ = fmt.Fprintf(out, " latency=%dms", lp.LatencyMS)
-		}
-		_, _ = fmt.Fprintln(out)
-		if lp.ShadowComparison != nil {
-			sc := lp.ShadowComparison
-			_, _ = fmt.Fprintf(out, "  shadow: would_skip=%v findings=%d blocking_or_major=%d missed=%v\n",
-				sc.WouldHaveSkippedReviewers, sc.FullReviewFindingsCount, sc.FullReviewBlockingOrMajorCount, sc.MissedFinding)
 		}
 	}
 	if res.Verification != nil && len(res.Verification.Checks) > 0 {

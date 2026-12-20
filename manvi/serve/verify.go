@@ -644,11 +644,11 @@ func (r *VerifyRunner) countAutoAttemptsLocked(ctx context.Context, itemID strin
 // matched against, so it is written last — a failure between the two leaves a
 // run row nothing reads, never a claim that cannot be found.
 func (r *VerifyRunner) persist(ctx context.Context, record VerifyRecord) error {
-	data, err := encodeVerifyRecord(record, &r.owner)
+	data, outcome, err := encodeVerifyRecordWithOutcome(record, &r.owner)
 	if err != nil {
 		return err
 	}
-	status := record.Outcome
+	status := outcome
 	if record.State == verifyRunning {
 		status = verifyRunning
 	}
@@ -670,6 +670,11 @@ func (r *VerifyRunner) persist(ctx context.Context, record VerifyRecord) error {
 // record too large to store would otherwise fail settlement and leave the
 // verification unresolved.
 func encodeVerifyRecord(record VerifyRecord, owner *verifyOwner) (json.RawMessage, error) {
+	data, _, err := encodeVerifyRecordWithOutcome(record, owner)
+	return data, err
+}
+
+func encodeVerifyRecordWithOutcome(record VerifyRecord, owner *verifyOwner) (json.RawMessage, string, error) {
 	for _, step := range []func(*VerifyRecord){
 		func(*VerifyRecord) {},
 		func(v *VerifyRecord) { v.CriticSummary = devcouncil.TruncateRunes(v.CriticSummary, 1000) },
@@ -697,15 +702,20 @@ func encodeVerifyRecord(record VerifyRecord, owner *verifyOwner) (json.RawMessag
 		},
 	} {
 		step(&record)
+		// Uphold VerifyRecord.Degraded's contract: a passed record never has
+		// degraded entries. Failed and running outcomes remain unchanged.
+		if record.Outcome == VerifyPassed && len(record.Degraded) > 0 {
+			record.Outcome = VerifyDegraded
+		}
 		data, err := json.Marshal(storedVerifyRecord{VerifyRecord: record, Owner: owner})
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if len(data) <= maxVerifyRecordBytes {
-			return data, nil
+			return data, record.Outcome, nil
 		}
 	}
-	return nil, errors.New("verification record exceeds the storage bound even when shortened")
+	return nil, "", errors.New("verification record exceeds the storage bound even when shortened")
 }
 
 // item reads the board item whose criteria are to be judged. The criteria come

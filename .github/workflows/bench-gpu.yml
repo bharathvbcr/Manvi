@@ -1,0 +1,257 @@
+# Self-hosted GPU cross-runtime benchmark gate (Ollama, vLLM, LM Studio) and
+# owner-approved on-demand paid comparison workflow.
+#
+# Security & spend invariants:
+#   1. Never triggers on pull_request or pull_request_target (protects owner
+#      self-hosted GPU hardware from untrusted fork code execution).
+#   2. Minimal permissions (contents: read).
+#   3. Single-model GPU residency: matrix runs with max-parallel: 1 and never
+#      passes --share-gpu.
+#   4. Zero unapproved spend: paid hosted providers and paid competitor arms
+#      (claude, codex) run ONLY in the separate `paid-comparison` job on manual
+#      workflow_dispatch with explicit opt-in, approval phrase, repository
+#      environment approval (`gpu-bench-paid-approval`), and configured secrets.
+#   5. Unverified harnesses (`opencode`) are excluded and refused.
+name: bench-gpu
+
+on:
+  schedule:
+    # Nightly off-peak run on main.
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+    inputs:
+      runtime:
+        description: 'Local GPU runtime to run (all, ollama, vllm, or lm-studio)'
+        type: choice
+        default: all
+        options:
+          - all
+          - ollama
+          - vllm
+          - lm-studio
+      model_override:
+        description: 'Optional pinned model tag override for local GPU runs'
+        type: string
+        default: ''
+      capture_baseline:
+        description: 'Capture candidate baseline JSON instead of failing on missing baseline'
+        type: boolean
+        default: false
+      enable_paid_arms:
+        description: 'Run on-demand paid hosted provider / competitor comparison (requires environment approval)'
+        type: boolean
+        default: false
+      paid_provider:
+        description: 'Paid hosted provider (used only when enable_paid_arms is true)'
+        type: choice
+        default: anthropic
+        options:
+          - anthropic
+          - gemini
+          - xai
+      paid_model:
+        description: 'Pinned model ID for paid comparison (used only when enable_paid_arms is true)'
+        type: string
+        default: ''
+      paid_harnesses:
+        description: 'Interleaved harnesses for paid comparison (verified harnesses only)'
+        type: choice
+        default: manvi,aider
+        options:
+          - manvi,aider
+          - manvi,claude
+          - manvi,codex
+          - manvi
+      owner_approval:
+        description: 'Type APPROVE-PAID-BENCH to confirm paid API spend (used only when enable_paid_arms is true)'
+        type: string
+        default: ''
+
+concurrency:
+  group: bench-gpu-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-local-matrix:
+    name: gpu-local (${{ matrix.runtime }})
+    if: >-
+      (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && inputs.enable_paid_arms != true)
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      # Single-model GPU residency across the self-hosted runner: never overlap
+      # two local runtimes on the same GPU.
+      max-parallel: 1
+      matrix:
+        include:
+          - runtime: ollama
+            model: qwen2.5-coder:32b-instruct-q4_K_M
+            baseline: bench/baselines/gpu-live/ollama.json
+          - runtime: vllm
+            model: Qwen/Qwen2.5-Coder-32B-Instruct-AWQ
+            baseline: bench/baselines/gpu-live/vllm.json
+          - runtime: lm-studio
+            model: qwen2.5-coder-32b-instruct
+            baseline: bench/baselines/gpu-live/lm-studio.json
+    steps:
+      - name: Guard trigger and runtime selection
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RUNTIME: ${{ inputs.runtime || 'all' }}
+          MATRIX_RUNTIME: ${{ matrix.runtime }}
+        run: |
+          if [[ "$EVENT_NAME" != "schedule" && "$EVENT_NAME" != "workflow_dispatch" ]]; then
+            echo "Refusing unsupported trigger event: $EVENT_NAME" >&2
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_RUNTIME" != "all" && "$INPUT_RUNTIME" != "$MATRIX_RUNTIME" ]]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.select.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        if: steps.select.outputs.run == 'true'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manvi/go.mod
+          cache: false
+
+      - name: Build manvibench
+        if: steps.select.outputs.run == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          (cd manvi && go build -o "$RUNNER_TEMP/bin/manvibench" ./cmd/manvibench)
+
+      - name: Run 19-task GPU benchmark sweep and regression gate
+        if: steps.select.outputs.run == 'true'
+        env:
+          RUNTIME: ${{ matrix.runtime }}
+          DEFAULT_MODEL: ${{ matrix.model }}
+          MODEL_OVERRIDE: ${{ inputs.model_override || '' }}
+          BASELINE_PATH: ${{ matrix.baseline }}
+          CAPTURE_BASELINE: ${{ inputs.capture_baseline == true && '1' || '0' }}
+          LOCAL_BASE_URL: ${{ vars[format('BENCH_GPU_BASE_URL_{0}', matrix.runtime == 'lm-studio' && 'LM_STUDIO' || matrix.runtime == 'vllm' && 'VLLM' || 'OLLAMA')] || '' }}
+          LOCAL_SERVER_VERSION: ${{ vars[format('BENCH_GPU_SERVER_VERSION_{0}', matrix.runtime == 'lm-studio' && 'LM_STUDIO' || matrix.runtime == 'vllm' && 'VLLM' || 'OLLAMA')] || '' }}
+        run: |
+          MODEL="${MODEL_OVERRIDE:-$DEFAULT_MODEL}"
+          ARTIFACT_DIR="$RUNNER_TEMP/bench-gpu-${RUNTIME}"
+          args=(
+            --provider local
+            --runtime "$RUNTIME"
+            --model "$MODEL"
+            --repeat 5
+            --seed 0
+            --harnesses manvi,aider
+            --schedule rotate
+            --baseline "$BASELINE_PATH"
+            --artifact-dir "$ARTIFACT_DIR"
+            --manvibench-bin "$RUNNER_TEMP/bin/manvibench"
+          )
+          if [[ -n "$LOCAL_BASE_URL" ]]; then
+            args+=(--base-url "$LOCAL_BASE_URL")
+          fi
+          if [[ -n "$LOCAL_SERVER_VERSION" ]]; then
+            args+=(--local-server-version "$LOCAL_SERVER_VERSION")
+          fi
+          if [[ "$CAPTURE_BASELINE" == "1" ]]; then
+            args+=(--capture-baseline)
+          fi
+          bash scripts/bench-gpu-run.sh "${args[@]}"
+
+      - name: Upload gate JSON and scrubbed transcripts
+        if: always() && steps.select.outputs.run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-gpu-${{ matrix.runtime }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/bench-gpu-${{ matrix.runtime }}
+          if-no-files-found: warn
+          retention-days: 30
+
+  paid-comparison:
+    name: paid-comparison (${{ inputs.paid_provider }})
+    if: github.event_name == 'workflow_dispatch' && inputs.enable_paid_arms == true
+    environment: gpu-bench-paid-approval
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Verify explicit owner approval and required secrets
+        env:
+          OWNER_APPROVAL: ${{ inputs.owner_approval }}
+          PAID_PROVIDER: ${{ inputs.paid_provider }}
+          PAID_MODEL: ${{ inputs.paid_model }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+        run: |
+          if [[ "$OWNER_APPROVAL" != "APPROVE-PAID-BENCH" ]]; then
+            echo "Refusing paid benchmark run: owner_approval must equal APPROVE-PAID-BENCH" >&2
+            exit 1
+          fi
+          if [[ -z "$PAID_MODEL" ]]; then
+            echo "Refusing paid benchmark run: paid_model input is required" >&2
+            exit 1
+          fi
+          case "$PAID_PROVIDER" in
+            anthropic) [[ -n "$ANTHROPIC_API_KEY" ]] || { echo "Missing ANTHROPIC_API_KEY secret" >&2; exit 1; } ;;
+            gemini) [[ -n "$GEMINI_API_KEY" ]] || { echo "Missing GEMINI_API_KEY secret" >&2; exit 1; } ;;
+            xai) [[ -n "$XAI_API_KEY" ]] || { echo "Missing XAI_API_KEY secret" >&2; exit 1; } ;;
+            *) echo "Unsupported paid_provider: $PAID_PROVIDER" >&2; exit 1 ;;
+          esac
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manvi/go.mod
+          cache: false
+
+      - name: Build manvibench
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          (cd manvi && go build -o "$RUNNER_TEMP/bin/manvibench" ./cmd/manvibench)
+
+      - name: Run owner-approved paid benchmark comparison
+        env:
+          PAID_PROVIDER: ${{ inputs.paid_provider }}
+          PAID_MODEL: ${{ inputs.paid_model }}
+          PAID_HARNESSES: ${{ inputs.paid_harnesses }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+        run: |
+          ARTIFACT_DIR="$RUNNER_TEMP/bench-paid-${PAID_PROVIDER}"
+          bash scripts/bench-gpu-run.sh \
+            --provider "$PAID_PROVIDER" \
+            --model "$PAID_MODEL" \
+            --repeat 5 \
+            --harnesses "$PAID_HARNESSES" \
+            --schedule rotate \
+            --allow-paid-spend \
+            --artifact-dir "$ARTIFACT_DIR" \
+            --manvibench-bin "$RUNNER_TEMP/bin/manvibench"
+
+      - name: Upload paid comparison gate JSON and scrubbed transcripts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-paid-${{ inputs.paid_provider }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/bench-paid-${{ inputs.paid_provider }}
+          if-no-files-found: warn
+          retention-days: 30
