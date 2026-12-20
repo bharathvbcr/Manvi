@@ -1,6 +1,6 @@
 # MANVI Documentation Hub
 
-Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a high-performance coding-agent harness built in Go and Rust with native tool execution and dual-plane determinism. It ships as one binary with no interpreter or runtime to install; the only linked native code is the Gusset policy engine.
+Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a coding-agent harness built in Go and Rust with native tool execution and dual-plane determinism. It ships as one binary with no interpreter or runtime to install; the only linked native code is the Gusset policy engine.
 
 **Start here if you are new:** MANVI *wraps* DevCouncil **components and modules**. DevCouncil owns `devmap`, `dcstore`, `dcverify` and `dcgrep` — standalone binaries with a JSON-on-stdio contract — and MANVI is the harness that turns them into a runnable agent while linking none of them. Host apps such as Waylode use MANVI and selected DevCouncil modules independently, and can update one without taking the rest. That boundary is what makes MANVI embeddable. See [**Components and Harness**](COMPONENTS_AND_HARNESS.md).
 
@@ -70,7 +70,7 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a high-perfor
 ## Subsystem & Integration Guides
 
 - [**Running Against Local LLMs**](LOCAL_LLMS.md)  
-  Zero-config 30ms discovery, KV prefix-cache preservation (**1.5s warm vs 120s cold prefill**), wire-level parser recovery (Hermes, Qwen3 XML), `<think>` tag sanitization, and recoverable truncation.
+  Zero-config local endpoint discovery, append-only KV prefix-cache preservation (discovery and prefill latencies are unverified in committed benchmarks), wire-level parser recovery (Hermes, Qwen3 XML), `<think>` tag sanitization, and recoverable truncation.
 - [**Embedded Stdio Host Plane (`manvi serve`)**](SERVE_HOST_PLANE.md)  
   Zero-cgo line-delimited JSON protocol over stdio for embedding MANVI inside IDE extensions (VS Code, JetBrains), editors, and host desktop applications, including `local.scan` for model-server discovery.
 - [**Profile Workspaces, Tasks and Enhancement Proposals**](WORKBENCH.md)
@@ -80,7 +80,7 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a high-perfor
   attempt admission, the workflow capability compiler, and the native
   `manvi-desktop` broker protocol.
 - [**Terminal UI & Event Subsystem**](TUI_AND_EVENT_SUBSYSTEM.md)  
-  Modern full-screen Elm-loop TUI, multi-session tab strip, dynamic live theme switcher (`/theme`, `Ctrl+Y`), session modal (`Ctrl+S`), syntax highlighting, zero-allocation damage-diff painter, and keybindings.
+  Modern full-screen Elm-loop TUI, multi-session tab strip, dynamic live theme switcher (`/theme`, `Ctrl+Y`), session modal (`Ctrl+S`), syntax highlighting, damage-diffed painter (per-tick allocation overhead is unverified in committed benchmarks), and keybindings.
 - [**CLI & Configuration Reference**](CLI_AND_CONFIGURATION.md)  
   Complete CLI subcommand reference, exit codes (`0` through `5`, `10` and `11` for `manvi run`, `6`/`7` for `manvi check`, `8`/`9` for `manvi --version --check`), full flag catalogue, mutability scopes (`human` vs `startup`), `.devcouncil/config.yaml` schema, and posture matrix.
 - [**DevCouncil Native Tool Suite Reference**](TOOLS_REFERENCE.md)  

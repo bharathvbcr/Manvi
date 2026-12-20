@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 )
 
 // --- lease ---
@@ -17,6 +18,13 @@ import (
 // stdout, so statusFor maps this to exit status 1 without writing a duplicate
 // line to stderr.
 var errLeaseConflict = errors.New("lease held by another owner")
+
+var leaseAcquireFlags = []clidocs.CLIFlagSpec{
+	{
+		Name:  "ttl",
+		Value: "DURATION",
+	},
+}
 
 func lease(ctx context.Context, out io.Writer, args []string) error {
 	if len(args) == 0 {
@@ -46,18 +54,21 @@ func lease(ctx context.Context, out io.Writer, args []string) error {
 		return nil
 
 	case "acquire":
-		rawTTL, positional := takeFlagValue(args[1:], "--ttl")
-		positional = stripFlagTerminator(positional)
-		if len(positional) < 2 {
-			return errors.New("usage: manvi lease acquire TASK OWNER [--ttl 15m]")
+		usageErr := errors.New("usage: manvi lease acquire TASK OWNER [--ttl 15m]")
+		parsed, positional, err := parseInterleavedFlags(args[1:], leaseAcquireFlags)
+		if err != nil {
+			return fmt.Errorf("%w\n%s", err, usageErr)
+		}
+		if len(positional) != 2 {
+			return usageErr
 		}
 		ttl := 15 * time.Minute
-		if rawTTL != "" {
-			parsed, err := time.ParseDuration(rawTTL)
+		if rawTTL, ok := parsed["ttl"]; ok {
+			parsedTTL, err := time.ParseDuration(rawTTL)
 			if err != nil {
 				return fmt.Errorf("--ttl %q: %w", rawTTL, err)
 			}
-			ttl = parsed
+			ttl = parsedTTL
 		}
 		l, err := client.Acquire(leaseCtx, store.AcquireRequest{
 			TaskID: positional[0], Owner: positional[1], TTL: ttl,

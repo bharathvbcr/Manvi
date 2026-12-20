@@ -30,15 +30,27 @@ func (s *HostResourceSteward) defaultSample(ctx context.Context) HostResourceSam
 }
 
 func (s *HostResourceSteward) sampleStateOrDirect(ctx context.Context) (HostResourceSample, *hosttelemetry.HostSnapshot) {
+	s.mu.RLock()
+	mgSnapFn := s.memguardSnapshot
+	last := s.lastObservedMS
+	s.mu.RUnlock()
+	if mgSnapFn != nil {
+		if snap, ok := mgSnapFn(); ok && hosttelemetry.ValidateTierContract(snap.SchemaVersion, snap.Tier, snap.RawTier) == nil && checkHostStateSampledAt(snap.SampledAtUnixMS, s.now(), s.cfg.StateMaxAge) == nil {
+			if snap.HasDaemonTier() {
+				cp := snap.Clone()
+				return s.withOwnDiskFree(SampleFromSnapshot(snap)), &cp
+			}
+			if snap.SampledAtUnixMS > last {
+				return s.withOwnDiskFree(SampleFromSnapshot(snap)), nil
+			}
+		}
+	}
 	if !s.cfg.DisableStateFile && s.cfg.StateFile != "" {
 		if snap, err := readHostStateSnapshot(s.cfg.StateFile, s.now(), s.cfg.StateMaxAge); err == nil {
 			if snap.HasDaemonTier() {
 				cp := snap.Clone()
 				return s.withOwnDiskFree(SampleFromSnapshot(snap)), &cp
 			}
-			s.mu.RLock()
-			last := s.lastObservedMS
-			s.mu.RUnlock()
 			if snap.SampledAtUnixMS > last {
 				return s.withOwnDiskFree(SampleFromSnapshot(snap)), nil
 			}

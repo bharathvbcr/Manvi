@@ -45,24 +45,25 @@ type MemguardPreTerminate struct {
 }
 
 type memguardEvent struct {
-	Type           string             `json:"type"`
-	SchemaVersion  int                `json:"schema_version"`
-	Tier           hosttelemetry.Tier `json:"tier"`
-	RawTier        hosttelemetry.Tier `json:"raw_tier"`
-	Reasons        []string           `json:"reasons"`
-	Level          int                `json:"level"`
-	Pressure       int                `json:"pressure"`
-	PressureOK     *bool              `json:"pressure_ok"`
-	SwapFrac       float64            `json:"swap_frac"`
-	SwapFracLimit  float64            `json:"swap_frac_limit"`
-	SwapHot        bool               `json:"swap_hot"`
-	JobID          string             `json:"job_id"`
-	PGID           int                `json:"pgid"`
-	PID            int                `json:"pid"`
-	Name           string             `json:"name"`
-	FootprintBytes uint64             `json:"footprint_bytes"`
-	Reason         string             `json:"reason"`
-	DrainMS        int64              `json:"drain_ms"`
+	Type           string                      `json:"type"`
+	SchemaVersion  int                         `json:"schema_version"`
+	Tier           hosttelemetry.Tier          `json:"tier"`
+	RawTier        hosttelemetry.Tier          `json:"raw_tier"`
+	Reasons        []string                    `json:"reasons"`
+	Level          int                         `json:"level"`
+	Pressure       int                         `json:"pressure"`
+	PressureOK     *bool                       `json:"pressure_ok"`
+	SwapFrac       float64                     `json:"swap_frac"`
+	SwapFracLimit  float64                     `json:"swap_frac_limit"`
+	SwapHot        bool                        `json:"swap_hot"`
+	JobID          string                      `json:"job_id"`
+	PGID           int                         `json:"pgid"`
+	PID            int                         `json:"pid"`
+	Name           string                      `json:"name"`
+	FootprintBytes uint64                      `json:"footprint_bytes"`
+	Reason         string                      `json:"reason"`
+	DrainMS        int64                       `json:"drain_ms"`
+	Snapshot       *hosttelemetry.HostSnapshot `json:"snapshot,omitempty"`
 }
 
 // MemguardTierSnapshot is the latest daemon-computed tier state observed from
@@ -144,6 +145,7 @@ type MemguardClient struct {
 	rawTier       hosttelemetry.Tier
 	reasons       []string
 	schemaErr     string
+	lastSnapshot  *hosttelemetry.HostSnapshot
 	onPreTerm     func(MemguardPreTerminate)
 	regs          map[memguardRegKey]memguardReg // (jobID, pgid) -> reg
 	// send is the current connection's outbound queue. It is never closed:
@@ -241,6 +243,20 @@ func (c *MemguardClient) TierState() MemguardTierSnapshot {
 		Reasons:   slices.Clone(c.reasons),
 		SchemaErr: c.schemaErr,
 	}
+}
+
+// LatestSnapshot returns the most recent HostSnapshot received over the
+// peer-verified memguard Unix socket while connected.
+func (c *MemguardClient) LatestSnapshot() (hosttelemetry.HostSnapshot, bool) {
+	if c == nil {
+		return hosttelemetry.HostSnapshot{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.connected || c.lastSnapshot == nil {
+		return hosttelemetry.HostSnapshot{}, false
+	}
+	return c.lastSnapshot.Clone(), true
 }
 
 // AdmissionError returns a retryable E_BUSY error when memguard reports warning
@@ -592,6 +608,7 @@ func (c *MemguardClient) serveConn(conn net.Conn) {
 	c.rawTier = ""
 	c.reasons = nil
 	c.schemaErr = ""
+	c.lastSnapshot = nil
 	c.conn = nil
 	c.send = nil
 	c.mu.Unlock()
@@ -636,6 +653,13 @@ func (c *MemguardClient) applyTierContractLocked(ev memguardEvent) (logErr strin
 
 func (c *MemguardClient) handleEvent(ev memguardEvent) {
 	switch ev.Type {
+	case "snapshot":
+		if ev.Snapshot != nil {
+			cp := ev.Snapshot.Clone()
+			c.mu.Lock()
+			c.lastSnapshot = &cp
+			c.mu.Unlock()
+		}
 	case "pressure":
 		c.mu.Lock()
 		logErr, ok := c.applyTierContractLocked(ev)

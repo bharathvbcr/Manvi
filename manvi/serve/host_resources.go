@@ -349,6 +349,9 @@ type HostResourceSteward struct {
 	memguard func() MemguardStatus
 	// memguardTier supplies the live daemon-computed tier over IPC (under mu).
 	memguardTier func() MemguardTierSnapshot
+	// memguardSnapshot returns the latest verified HostSnapshot received over
+	// memguard's Unix socket while connected (under mu).
+	memguardSnapshot func() (hosttelemetry.HostSnapshot, bool)
 }
 
 // SetMemguardStatusSource makes Status report the memguard client's state, so
@@ -373,6 +376,18 @@ func (s *HostResourceSteward) SetMemguardTierSource(fn func() MemguardTierSnapsh
 	}
 	s.mu.Lock()
 	s.memguardTier = fn
+	s.mu.Unlock()
+}
+
+// SetMemguardSnapshotSource supplies verified HostSnapshot readings streamed
+// over memguard's Unix socket so the steward can consume them directly while
+// connected and fall back to the user-owned state.json mirror when disconnected.
+func (s *HostResourceSteward) SetMemguardSnapshotSource(fn func() (hosttelemetry.HostSnapshot, bool)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.memguardSnapshot = fn
 	s.mu.Unlock()
 }
 

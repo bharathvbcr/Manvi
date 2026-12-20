@@ -55,7 +55,17 @@ const PERF_UNIT_RE =
   /(?:sub-?\s*)?\b\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|sec|seconds|s(?=\s+(?:startup|latency|prefill|cold|warm|dispatch|ttft))|tok\/s|tokens\/s|ops\/s|req\/s|mb\/s|gb\/s|fps)\b/i;
 const PERF_CONTEXT_RE =
   /\b(?:startup|latency|prefill|dispatch|overhead|throughput|benchmark|faster|slower|speedup|p50|p95|p99|cold\s+start|warm\s+start|idle\s+tick|render(?:ing)?|frame\s+time|alloc(?:ation)?s?|memory\s+footprint|ttft)\b/i;
-export const STATIC_CLAIM_LINT_DOCS = ["docs/TRADE_OFFS.md", "docs/PHILOSOPHY.md"];
+const UI_SAFETY_TIMER_RE =
+  /\b(?:quiet\s+period|activation\s+delay|debounce|cooldown|grace\s+period)\b/i;
+const HTML_NBSP_RE = /(?:&nbsp;|&#160;|&#xa0;|\u00a0)/gi;
+export const STATIC_CLAIM_LINT_DOCS = [
+  "docs/TRADE_OFFS.md",
+  "docs/PHILOSOPHY.md",
+  "docs/README.md",
+  "docs/TUI_AND_EVENT_SUBSYSTEM.md",
+  "docs/ARCHITECTURE.md",
+  "docs/04-visual-architecture-guide.html",
+];
 
 function splitTableRow(line) {
   const trimmed = line.trim();
@@ -167,7 +177,9 @@ export function validateComparisonClaims(content, relPath) {
     }
 
     if (!BENCHMARK_MANIFEST_REF_RE.test(line)) {
-      if (ZERO_ALLOC_CLAIM_RE.test(line)) {
+      const claimLine = line.replace(HTML_NBSP_RE, " ");
+      const isUiSafetyTimer = UI_SAFETY_TIMER_RE.test(claimLine) && !PERF_CONTEXT_RE.test(claimLine);
+      if (ZERO_ALLOC_CLAIM_RE.test(claimLine)) {
         violations.push({
           file: relPath,
           line: i + 1,
@@ -175,7 +187,7 @@ export function validateComparisonClaims(content, relPath) {
           message:
             'Unbacked "zero-allocation", "zero-runtime overhead", or 0-byte allocation claim outside generated benchmark blocks without a benchmark manifest reference.',
         });
-      } else if (QUALITATIVE_PERF_CLAIM_RE.test(line)) {
+      } else if (QUALITATIVE_PERF_CLAIM_RE.test(claimLine)) {
         violations.push({
           file: relPath,
           line: i + 1,
@@ -184,9 +196,9 @@ export function validateComparisonClaims(content, relPath) {
             "Unbacked qualitative performance or superiority claim outside generated benchmark blocks without a benchmark manifest reference.",
         });
       } else if (
-        SPEEDUP_CLAIM_RE.test(line) ||
-        SUBSECOND_LATENCY_RE.test(line) ||
-        (PERF_UNIT_RE.test(line) && PERF_CONTEXT_RE.test(line))
+        SPEEDUP_CLAIM_RE.test(claimLine) ||
+        (SUBSECOND_LATENCY_RE.test(claimLine) && !isUiSafetyTimer) ||
+        (PERF_UNIT_RE.test(claimLine) && PERF_CONTEXT_RE.test(claimLine))
       ) {
         violations.push({
           file: relPath,
