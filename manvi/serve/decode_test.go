@@ -739,3 +739,278 @@ func TestStdioAndWaitingSocketFramesEnforceStructuralValidation(t *testing.T) {
 		}
 	})
 }
+
+type typedContractModule struct{}
+
+type typedContractParams struct {
+	Target string `json:"target"`
+}
+
+type typedContractResult struct {
+	Target string `json:"target"`
+}
+
+func (typedContractModule) Configure(r *Router) error {
+	return RegisterTyped[typedContractParams, typedContractResult](r, "test.typed_strict", func(_ context.Context, p typedContractParams) (typedContractResult, *Error) {
+		if p.Target == "" {
+			return typedContractResult{}, badRequest("test.typed_strict requires a target")
+		}
+		return typedContractResult{Target: p.Target}, nil
+	})
+}
+
+func TestServeWireDecodingRejectsDuplicateKeysAndWrongCase(t *testing.T) {
+	root := devmapRoot(t)
+	harnessResolver := newTestResolver(t)
+
+	opts := Options{
+		HardRules: true,
+		Modules: []Module{
+			HarnessModule{Resolver: harnessResolver},
+			ControlModule{Control: noServerControl{}},
+			typedContractModule{},
+		},
+	}
+
+	sendRawLines := func(t *testing.T, lines ...string) []Response {
+		t.Helper()
+		var out strings.Builder
+		srv := New(&out, opts)
+		input := strings.Join(lines, "\n") + "\n"
+		if err := srv.Serve(context.Background(), strings.NewReader(input)); err != nil {
+			t.Fatalf("Serve returned error: %v", err)
+		}
+		rawLines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		resps := make([]Response, 0, len(rawLines))
+		for _, line := range rawLines {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var r Response
+			if err := json.Unmarshal([]byte(line), &r); err != nil {
+				t.Fatalf("unmarshal response %q: %v", line, err)
+			}
+			resps = append(resps, r)
+		}
+		return resps
+	}
+
+	// 1. Outer request envelope: duplicate keys, uppercase ID/OP, trailing tokens,
+	// and invalid UTF-8 must return E_BAD_REQUEST without killing the serve loop.
+	t.Run("outer_envelope", func(t *testing.T) {
+		badFrames := map[string]string{
+			"duplicate op":       `{"id":"env1","op":"hello","op":"serve.status","params":{"protocol":1}}`,
+			"duplicate id":       `{"id":"env1","id":"env2","op":"hello","params":{"protocol":1}}`,
+			"uppercase ID":       `{"ID":"env3","op":"hello","params":{"protocol":1}}`,
+			"uppercase OP":       `{"id":"env4","OP":"hello","params":{"protocol":1}}`,
+			"uppercase ID+OP":    `{"ID":"env5","OP":"hello","params":{"protocol":1}}`,
+			"trailing token":     `{"id":"env6","op":"hello","params":{"protocol":1}} {}`,
+			"invalid utf8 frame": "{\"id\":\"env7\",\"op\":\"hello\",\"params\":{\"protocol\":1,\"host\":\"a\xff\"}}",
+		}
+		for name, frame := range badFrames {
+			t.Run(name, func(t *testing.T) {
+				// Send the bad frame followed by a valid hello to verify the serve loop survives.
+				resps := sendRawLines(t, frame, `{"id":"after","op":"hello","params":{"protocol":1}}`)
+				if len(resps) != 2 {
+					t.Fatalf("got %d responses (%+v), want 2", len(resps), resps)
+				}
+				if resps[0].OK || resps[0].Error == nil || resps[0].Error.Code != ErrBadRequest {
+					t.Fatalf("bad frame %q = %+v, want E_BAD_REQUEST", name, resps[0])
+				}
+				if !resps[1].OK || resps[1].ID != "after" {
+					t.Fatalf("subsequent valid hello failed after bad frame %q: %+v", name, resps[1])
+				}
+			})
+		}
+	})
+
+	// 2. Handlers that must reject duplicate keys and case-mismatched required fields with E_BAD_REQUEST.
+	rejectCases := []struct {
+		name   string
+		op     string
+		params string
+	}{
+		// policy.check.file
+		{
+			name:   "policy.check.file/duplicate_path",
+			op:     OpPolicyCheckFile,
+			params: `{"root":` + quote(root) + `,"path":"a.go","path":"../outside.go","op":"write"}`,
+		},
+		{
+			name:   "policy.check.file/uppercase_ROOT_PATH",
+			op:     OpPolicyCheckFile,
+			params: `{"ROOT":` + quote(root) + `,"PATH":"a.go","op":"write"}`,
+		},
+		// policy.check.command
+		{
+			name:   "policy.check.command/duplicate_command",
+			op:     OpPolicyCheckCommand,
+			params: `{"root":` + quote(root) + `,"command":"go test ./...","command":"rm -rf /"}`,
+		},
+		// policy.bundle.verify_and_apply
+		{
+			name:   "policy.bundle.verify_and_apply/duplicate_space_id",
+			op:     OpPolicyBundleVerifyAndApply,
+			params: `{"space_id":"s1","space_id":"s2","version":1,"bundle_json":"{}","pinned_public_key_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","signature_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}`,
+		},
+		{
+			name:   "policy.bundle.verify_and_apply/uppercase_SPACE_ID",
+			op:     OpPolicyBundleVerifyAndApply,
+			params: `{"SPACE_ID":"s1","version":1,"bundle_json":"{}","pinned_public_key_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","signature_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}`,
+		},
+		// harness.resolve
+		{
+			name:   "harness.resolve/duplicate_session_id",
+			op:     OpHarnessResolve,
+			params: `{"session_id":"s1","session_id":"s2","provider":"local","spec":{"kind":"named","name":"registered"}}`,
+		},
+		{
+			name:   "harness.resolve/uppercase_SESSION_ID",
+			op:     OpHarnessResolve,
+			params: `{"SESSION_ID":"s1","provider":"local","spec":{"kind":"named","name":"registered"}}`,
+		},
+		// RegisterTyped (custom module + built-in chat.forget)
+		{
+			name:   "register_typed/duplicate_target",
+			op:     "test.typed_strict",
+			params: `{"target":"a","target":"b"}`,
+		},
+		{
+			name:   "register_typed/uppercase_TARGET",
+			op:     "test.typed_strict",
+			params: `{"TARGET":"a"}`,
+		},
+		{
+			name:   "chat.forget/duplicate_session_id",
+			op:     OpChatForget,
+			params: `{"session_id":"s1","session_id":"s2"}`,
+		},
+		// capability.probe
+		{
+			name:   "capability.probe/duplicate_model",
+			op:     OpCapabilityProbe,
+			params: `{"model":"a","model":"b"}`,
+		},
+		{
+			name:   "capability.probe/uppercase_MODEL",
+			op:     OpCapabilityProbe,
+			params: `{"MODEL":"a"}`,
+		},
+		// chat.prepare
+		{
+			name:   "chat.prepare/duplicate_session_id",
+			op:     OpChatPrepare,
+			params: `{"session_id":"s1","session_id":"s2","context_window":8192}`,
+		},
+		{
+			name:   "chat.prepare/uppercase_SESSION_ID",
+			op:     OpChatPrepare,
+			params: `{"SESSION_ID":"s1","context_window":8192}`,
+		},
+		// chat.settle
+		{
+			name:   "chat.settle/duplicate_content",
+			op:     OpChatSettle,
+			params: `{"content":"a","content":"b"}`,
+		},
+		// local.scan
+		{
+			name:   "local.scan/duplicate_timeout_ms",
+			op:     OpLocalScan,
+			params: `{"timeout_ms":10,"timeout_ms":20}`,
+		},
+		{
+			name:   "local.scan/non_object_params",
+			op:     OpLocalScan,
+			params: `[]`,
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := roundTrip(t, opts, Request{
+				ID:     tc.name,
+				Op:     tc.op,
+				Params: json.RawMessage(tc.params),
+			})[0]
+			if resp.OK || resp.Error == nil || resp.Error.Code != ErrBadRequest {
+				t.Fatalf("%s: got %+v, want E_BAD_REQUEST", tc.name, resp)
+			}
+		})
+	}
+
+	// 3. Exact-case matching on optional fields: uppercase keys must not bind.
+	t.Run("exact_case_optional_fields", func(t *testing.T) {
+		settleResp := roundTrip(t, opts, Request{
+			ID:     "settle_upper",
+			Op:     OpChatSettle,
+			Params: json.RawMessage(`{"CONTENT":"should not bind"}`),
+		})[0]
+		if !settleResp.OK {
+			t.Fatalf("chat.settle with unknown uppercase key failed unexpectedly: %+v", settleResp.Error)
+		}
+		var settled SettleResult
+		if err := json.Unmarshal(settleResp.Result, &settled); err != nil {
+			t.Fatalf("unmarshal settle result: %v", err)
+		}
+		if settled.Text != "" {
+			t.Fatalf("chat.settle bound uppercase CONTENT key: got %q, want empty", settled.Text)
+		}
+
+		// policy.check.command: uppercase COMMAND must not bind to p.Command, so
+		// the gate sees an empty command (rule "command.empty") instead of "rm -rf /".
+		cmdResp := roundTrip(t, opts, Request{
+			ID:     "cmd_upper",
+			Op:     OpPolicyCheckCommand,
+			Params: json.RawMessage(`{"root":` + quote(root) + `,"COMMAND":"rm -rf /"}`),
+		})[0]
+		if !cmdResp.OK {
+			t.Fatalf("policy.check.command returned error: %+v", cmdResp.Error)
+		}
+		var dec struct {
+			Rule string `json:"rule"`
+		}
+		if err := json.Unmarshal(cmdResp.Result, &dec); err != nil {
+			t.Fatalf("unmarshal command decision: %v", err)
+		}
+		if dec.Rule != "command.empty" {
+			t.Fatalf("policy.check.command bound uppercase COMMAND key (rule=%q, want command.empty)", dec.Rule)
+		}
+	})
+
+	// 4. local.scan continues to accept empty params.
+	t.Run("local.scan/empty_params", func(t *testing.T) {
+		resp := roundTrip(t, opts, Request{
+			ID: "scan_empty",
+			Op: OpLocalScan,
+		})[0]
+		if !resp.OK {
+			t.Fatalf("local.scan with empty params failed: %+v", resp.Error)
+		}
+	})
+
+	// 5. Shared decodeWireFrame enforces structural rules and exact-case matching
+	// while ignoring unknown additive fields.
+	t.Run("decodeWireFrame", func(t *testing.T) {
+		frame, err := decodeWireFrame([]byte(`{"id":"1","op":"serve.status","unknown_additive":true}`))
+		if err != nil {
+			t.Fatalf("valid frame with unknown additive field rejected: %v", err)
+		}
+		if frame.ID != "1" || frame.Op != OpServeStatus {
+			t.Fatalf("decoded = %+v, want id=1 op=%s", frame, OpServeStatus)
+		}
+
+		for name, raw := range map[string]string{
+			"uppercase keys": `{"ID":"1","OP":"serve.status"}`,
+			"duplicate op":   `{"id":"1","op":"serve.status","op":"serve.takeover"}`,
+			"duplicate id":   `{"id":"1","id":"2","op":"serve.status"}`,
+			"trailing token": `{"id":"1","op":"serve.status"} {}`,
+			"invalid utf8":   "{\"id\":\"1\xff\",\"op\":\"serve.status\"}",
+			"non-object":     `["1","serve.status"]`,
+		} {
+			if dst, err := decodeWireFrame([]byte(raw)); err == nil {
+				t.Errorf("decodeWireFrame(%s): expected error, got %+v", name, dst)
+			}
+		}
+	})
+}
