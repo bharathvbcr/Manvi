@@ -1,271 +1,147 @@
 package serve
 
 import (
-	"container/list"
-	"context"
+	"bytes"
 	"encoding/json"
-	"errors"
-	"slices"
+	"os"
+	"reflect"
+	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
-	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
-func newTestIsolationRunner(store managedStore, factory ManagedFactory) *ManagedRunner {
-	return &ManagedRunner{
-		client:       store,
-		factory:      factory,
-		failureText:  func(err error) string { return err.Error() },
-		jobs:         make(map[string]*managedJob),
-		follows:      make(map[string]*armedFollow),
-		history:      make(map[string]*runHistoryEntry),
-		historyOrder: list.New(),
-		maviSessions: make(map[string]*maviSessionEntry),
-	}
-}
-
 func TestParseManagedIsolation(t *testing.T) {
-	pol, key, err := parseManagedIsolation(nil)
-	if err != nil || pol != nil || key != "" {
-		t.Fatalf("empty raw = (%v, %q, %v), want (nil, \"\", nil)", pol, key, err)
+	// Absent or null is allowed (backward-compatible Native mode).
+	if pol, err := parseManagedIsolation(nil); err != nil || pol != nil {
+		t.Fatalf("parseManagedIsolation(nil) = (%+v, %v), want (nil, nil)", pol, err)
+	}
+	if pol, err := parseManagedIsolation(json.RawMessage("null")); err != nil || pol != nil {
+		t.Fatalf("parseManagedIsolation(null) = (%+v, %v), want (nil, nil)", pol, err)
 	}
 
-	raw := json.RawMessage(`{"posture":"contained","egress":{"mode":"deny_all","deny_raw_ips":true}}`)
-	pol, key, err = parseManagedIsolation(raw)
+	// Valid Contained policy parses cleanly.
+	raw := json.RawMessage(`{"posture":"contained","runtime":"auto","egress":{"mode":"allowlist","allowed_domains":["api.anthropic.com"],"deny_raw_ips":true}}`)
+	pol, err := parseManagedIsolation(raw)
 	if err != nil {
-		t.Fatalf("parseManagedIsolation(contained) error = %v", err)
+		t.Fatalf("parseManagedIsolation(valid) error: %v", err)
 	}
-	if pol == nil || pol.Posture != sandbox.PostureContained || pol.Egress.Mode != sandbox.EgressDenyAll || key == "" {
-		t.Fatalf("unexpected parsed policy: %+v key=%q", pol, key)
+	if pol == nil || pol.Posture != sandbox.PostureContained || pol.Egress.Mode != sandbox.EgressAllowlist {
+		t.Fatalf("unexpected parsed policy: %+v", pol)
 	}
 
-	if _, _, err := parseManagedIsolation(json.RawMessage(`{"posture":"bogus"}`)); err == nil {
-		t.Fatalf("expected error for unknown posture")
+	// Invalid posture fails closed.
+	if _, err := parseManagedIsolation(json.RawMessage(`{"posture":"bogus"}`)); err == nil {
+		t.Fatal("expected error for invalid isolation posture")
 	}
-	if _, _, err := parseManagedIsolation(json.RawMessage(`{"posture":"contained","egress":{"mode":"bogus"}}`)); err == nil {
-		t.Fatalf("expected error for unknown egress mode")
+	// Invalid egress mode fails closed.
+	if _, err := parseManagedIsolation(json.RawMessage(`{"posture":"contained","egress":{"mode":"bogus"}}`)); err == nil {
+		t.Fatal("expected error for invalid isolation egress mode")
 	}
 }
 
-func TestManagedPrepareDelegatesContainedAndContainerIsolation(t *testing.T) {
+func TestResolveManagedIsolationPostures(t *testing.T) {
+	// Ensure outer container env vars are cleared for deterministic testing.
+	t.Setenv("WAYLODE_ISOLATION_POSTURE", "")
+	t.Setenv("WAYLODE_SANDBOX_OWNER", "")
+	t.Setenv("WAYLODE_CONTAINER_RUNTIME", "")
+
+	// 1. Native / omitted policy returns OwnerNone + PostureNative.
+	eff, env, err := resolveManagedIsolation(t.Context(), "claude", "build", nil)
+	if err != nil {
+		t.Fatalf("resolveManagedIsolation(nil) error: %v", err)
+	}
+	if eff.Posture != sandbox.PostureNative || eff.Owner != sandbox.OwnerNone || len(env) != 0 {
+		t.Fatalf("native receipt = %+v, env = %v", eff, env)
+	}
+
+	// 2. Contained for provider-owned sandboxes (claude, codex, agy) uses provider-first owner.
 	for _, tc := range []struct {
-		name     string
-		policy   sandbox.IsolationPolicy
-		resolved sandbox.EffectiveIsolation
-		wantEnv  []string
+		provider string
+		want     sandbox.SandboxOwner
 	}{
-		{
-			name: "contained",
-			policy: sandbox.IsolationPolicy{
-				Posture: sandbox.PostureContained,
-				Egress:  sandbox.EgressPolicy{Mode: sandbox.EgressDenyAll, DenyRawIPs: true},
-			},
-			resolved: sandbox.EffectiveIsolation{
-				Owner:      sandbox.OwnerProviderClaude,
-				Posture:    sandbox.PostureContained,
-				Runtime:    sandbox.RuntimeAuto,
-				EgressMode: sandbox.EgressDenyAll,
-			},
-			wantEnv: []string{
-				"WAYLODE_ISOLATION_POSTURE=contained",
-				"WAYLODE_SANDBOX_OWNER=provider_claude",
-				"WAYLODE_EGRESS_MODE=deny_all",
-			},
-		},
-		{
-			name: "container",
-			policy: sandbox.IsolationPolicy{
-				Posture: sandbox.PostureContainer,
-				Runtime: sandbox.RuntimePodman,
-				Egress:  sandbox.EgressPolicy{Mode: sandbox.EgressAllowlist, AllowedDomains: []string{"api.anthropic.com"}, DenyRawIPs: true},
-			},
-			resolved: sandbox.EffectiveIsolation{
-				Owner:      sandbox.OwnerOCIContainer,
-				Posture:    sandbox.PostureContainer,
-				Runtime:    sandbox.RuntimePodman,
-				EgressMode: sandbox.EgressAllowlist,
-			},
-			wantEnv: []string{
-				"WAYLODE_ISOLATION_POSTURE=container",
-				"WAYLODE_SANDBOX_OWNER=oci_container",
-				"WAYLODE_EGRESS_MODE=allowlist",
-				"WAYLODE_CONTAINER_RUNTIME=podman",
-			},
-		},
+		{"claude", sandbox.OwnerProviderClaude},
+		{"codex", sandbox.OwnerProviderCodex},
+		{"agy", sandbox.OwnerProviderAgy},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			store := newMemoryManagedStore(t, "claude")
-			var gotEnv []string
-			runner := newTestIsolationRunner(store, func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
-				gotEnv = slices.Clone(opts.ExtraEnv)
-				return newFakeManagedSession(4242), nil
-			})
-			t.Cleanup(func() { _ = runner.Close() })
-			runner.SetIsolationResolver(func(_ context.Context, provider string, pol sandbox.IsolationPolicy) (sandbox.EffectiveIsolation, error) {
-				if provider != "claude" {
-					t.Errorf("provider = %q, want claude", provider)
-				}
-				if pol.Posture != tc.policy.Posture {
-					t.Errorf("posture = %q, want %q", pol.Posture, tc.policy.Posture)
-				}
-				return tc.resolved, nil
-			})
+		pol := &sandbox.IsolationPolicy{
+			Posture: sandbox.PostureContained,
+			Egress: sandbox.EgressPolicy{
+				Mode:           sandbox.EgressAllowlist,
+				AllowedDomains: []string{"api.anthropic.com"},
+			},
+		}
+		eff, env, err := resolveManagedIsolation(t.Context(), tc.provider, "build", pol)
+		if err != nil {
+			t.Fatalf("resolveManagedIsolation(%s, contained) error: %v", tc.provider, err)
+		}
+		if eff.Owner != tc.want || eff.Posture != sandbox.PostureContained || eff.EgressMode != sandbox.EgressAllowlist {
+			t.Fatalf("resolveManagedIsolation(%s) = %+v, want owner=%s posture=contained egress=allowlist", tc.provider, eff, tc.want)
+		}
+		joined := strings.Join(env, "\n")
+		if !strings.Contains(joined, "WAYLODE_ISOLATION_POSTURE=contained") || !strings.Contains(joined, "WAYLODE_SANDBOX_OWNER="+string(tc.want)) {
+			t.Fatalf("resolveManagedIsolation(%s) env = %v, missing isolation vars", tc.provider, env)
+		}
+	}
 
-			reqBytes, err := json.Marshal(ManagedPrepareParams{
-				ID:               "run_1",
-				RequestID:        "req_1",
-				ExpectedRevision: 1,
-				Isolation:        &tc.policy,
-			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			prepared, err := runner.Prepare(context.Background(), reqBytes)
-			if err != nil {
-				t.Fatalf("Prepare() error = %v", err)
-			}
-			if prepared.EffectiveIsolation == nil {
-				t.Fatalf("expected EffectiveIsolation receipt, got nil")
-			}
-			if *prepared.EffectiveIsolation != tc.resolved {
-				t.Fatalf("EffectiveIsolation = %+v, want %+v", *prepared.EffectiveIsolation, tc.resolved)
-			}
-			for _, kv := range tc.wantEnv {
-				if !slices.Contains(gotEnv, kv) {
-					t.Fatalf("ExtraEnv %v missing %q", gotEnv, kv)
-				}
-			}
-		})
+	// 3. Claude in bypass mode cannot enforce Contained without an outer container.
+	if _, _, err := resolveManagedIsolation(t.Context(), "claude", "bypass", &sandbox.IsolationPolicy{Posture: sandbox.PostureContained}); err == nil {
+		t.Fatal("expected fail-closed error for claude bypass mode under Contained posture")
+	}
+
+	// 4. Container posture fails closed outside a container boundary.
+	if _, _, err := resolveManagedIsolation(t.Context(), "claude", "build", &sandbox.IsolationPolicy{Posture: sandbox.PostureContainer}); err == nil {
+		t.Fatal("expected fail-closed error for Container posture outside container boundary")
+	}
+
+	// 5. Container posture succeeds when running inside a verified container boundary.
+	t.Setenv("WAYLODE_SANDBOX_OWNER", string(sandbox.OwnerOCIContainer))
+	eff, env, err = resolveManagedIsolation(t.Context(), "claude", "build", &sandbox.IsolationPolicy{
+		Posture: sandbox.PostureContainer,
+		Runtime: sandbox.RuntimeDocker,
+		Egress:  sandbox.EgressPolicy{Mode: sandbox.EgressDenyAll},
+	})
+	if err != nil {
+		t.Fatalf("resolveManagedIsolation(container) error: %v", err)
+	}
+	if eff.Posture != sandbox.PostureContainer || eff.Owner != sandbox.OwnerOCIContainer || eff.EgressMode != sandbox.EgressDenyAll {
+		t.Fatalf("container receipt = %+v", eff)
+	}
+	if !strings.Contains(strings.Join(env, "\n"), "WAYLODE_ISOLATION_POSTURE=container") {
+		t.Fatalf("container env missing WAYLODE_ISOLATION_POSTURE=container: %v", env)
 	}
 }
 
-func TestManagedPrepareFailsClosedWhenIsolationUnavailable(t *testing.T) {
-	store := newMemoryManagedStore(t, "claude")
-	factoryCalled := false
-	runner := newTestIsolationRunner(store, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
-		factoryCalled = true
-		return newFakeManagedSession(4242), nil
-	})
-	t.Cleanup(func() { _ = runner.Close() })
-	runner.SetIsolationResolver(func(_ context.Context, _ string, _ sandbox.IsolationPolicy) (sandbox.EffectiveIsolation, error) {
-		return sandbox.EffectiveIsolation{}, errors.New("container runtime unavailable")
-	})
-
-	reqBytes, err := json.Marshal(ManagedPrepareParams{
-		ID:               "run_1",
-		RequestID:        "req_1",
-		ExpectedRevision: 1,
-		Isolation: &sandbox.IsolationPolicy{
-			Posture: sandbox.PostureContainer,
-			Egress:  sandbox.EgressPolicy{Mode: sandbox.EgressDenyAll, DenyRawIPs: true},
-		},
-	})
+func TestManagedIsolationContractFieldsMatchSchema(t *testing.T) {
+	raw, err := os.ReadFile(contractPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := runner.Prepare(context.Background(), reqBytes); err == nil {
-		t.Fatalf("expected Prepare() to fail closed when isolation resolver fails")
+	var committed serveContract
+	if err := json.Unmarshal(raw, &committed); err != nil {
+		t.Fatal(err)
 	}
-	if factoryCalled {
-		t.Fatalf("factory must not be invoked when isolation resolution fails")
-	}
-}
-
-type memoryManagedStore struct {
-	provider string
-	cwd      string
-	state    string
-	owner    string
-	session  string
-	rev      int64
-}
-
-func newMemoryManagedStore(t *testing.T, provider string) *memoryManagedStore {
-	t.Helper()
-	return &memoryManagedStore{
-		provider: provider,
-		cwd:      t.TempDir(),
-		state:    "prepared",
-		rev:      1,
-	}
-}
-
-func (s *memoryManagedStore) Workbench(_ context.Context, op string, raw json.RawMessage) (json.RawMessage, error) {
-	switch op {
-	case "runs.get":
-		return json.Marshal(map[string]any{
-			"item": map[string]any{
-				"id":         "run_1",
-				"revision":   s.rev,
-				"state":      s.state,
-				"kind":       "managed",
-				"provider":   s.provider,
-				"cwd":        s.cwd,
-				"mode":       "safe",
-				"brief":      map[string]any{"markdown": "implement fix"},
-				"owner_id":   s.owner,
-				"session_id": s.session,
-			},
-		})
-	case "runs.claim":
-		var req struct {
-			Owner   string `json:"owner_id"`
-			Session string `json:"session_id"`
+	for name, typ := range map[string]reflect.Type{
+		"ManagedPrepareParams": reflect.TypeFor[ManagedPrepareParams](),
+		"ManagedPrepared":      reflect.TypeFor[ManagedPrepared](),
+	} {
+		desc := describeType(typ)
+		if name == "ManagedPrepareParams" {
+			f := desc.Fields["isolation"]
+			if f == nil || f.Required {
+				t.Fatalf("ManagedPrepareParams.isolation must be optional, got %+v", f)
+			}
 		}
-		_ = json.Unmarshal(raw, &req)
-		s.state = "starting"
-		s.owner = req.Owner
-		s.session = req.Session
-		s.rev++
-		return json.RawMessage(`{"ok":true}`), nil
-	default:
-		return json.RawMessage(`{"ok":true}`), nil
+		if name == "ManagedPrepared" {
+			f := desc.Fields["effective_isolation"]
+			if f == nil || f.Required {
+				t.Fatalf("ManagedPrepared.effective_isolation must be optional, got %+v", f)
+			}
+		}
+		want, _ := json.Marshal(desc)
+		got, _ := json.Marshal(committed.Types[name])
+		if !bytes.Equal(want, got) {
+			t.Fatalf("%s in %s differs from Go type:\n got  %s\n want %s", name, contractPath, got, want)
+		}
 	}
-}
-
-func (s *memoryManagedStore) CreateDecision(context.Context, store.DecisionRequest) (json.RawMessage, error) {
-	return json.RawMessage(`{"ok":true}`), nil
-}
-
-func (s *memoryManagedStore) ClaimDecision(context.Context, store.DecisionRequest, string, int64) (json.RawMessage, error) {
-	return json.RawMessage(`{"ok":true}`), nil
-}
-
-type fakeManagedSession struct {
-	pid  int
-	done chan struct{}
-}
-
-func newFakeManagedSession(pid int) *fakeManagedSession {
-	return &fakeManagedSession{pid: pid, done: make(chan struct{})}
-}
-
-func (f *fakeManagedSession) PID() int                                { return f.pid }
-func (f *fakeManagedSession) Initialize(context.Context) error        { return nil }
-func (f *fakeManagedSession) Effective() codingagent.Effective        { return codingagent.Effective{} }
-func (f *fakeManagedSession) StartTurn(context.Context, string) error { return nil }
-func (f *fakeManagedSession) ContinueTurn(context.Context, string) error {
-	return codingagent.ErrContinueUnsupported
-}
-func (f *fakeManagedSession) Done() <-chan struct{} { return f.done }
-func (f *fakeManagedSession) Next(ctx context.Context) (codingagent.Event, error) {
-	<-ctx.Done()
-	return codingagent.Event{}, ctx.Err()
-}
-func (f *fakeManagedSession) ValidateResponse(codingagent.Request, codingagent.Response) error {
-	return nil
-}
-func (f *fakeManagedSession) Respond(context.Context, codingagent.Request, codingagent.Response) error {
-	return nil
-}
-func (f *fakeManagedSession) Cancel() error { return nil }
-func (f *fakeManagedSession) Close() (codingagent.Exit, error) {
-	select {
-	case <-f.done:
-	default:
-		close(f.done)
-	}
-	return codingagent.Exit{}, nil
 }

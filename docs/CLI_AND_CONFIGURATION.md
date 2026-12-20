@@ -328,6 +328,10 @@ is still honoured, because naming a root is a deliberate act.
 | `WAYLODE_EGRESS_MODE` | With an outer container, `deny_all` reports network access as off. Manvi does not enforce it; the container does. |
 | `WAYLODE_ALLOWED_DOMAINS` | A comma-separated list of domains the generated Claude sandbox settings allow network access to. Read only when the sandbox is turned on as above. |
 | `CLAUDE_CONFIG_DIR` | Claude Code's own configuration directory. When it is set explicitly (for the run or in the environment), Manvi reads `settings.json` there only to report whether Claude's sandbox is enabled. It is never written, and the default `~/.claude` is not read. |
+| `MANVI_BWRAP_PATH` | Optional absolute path to a trusted `bwrap` (bubblewrap) launcher binary on Linux. Checked before `WAYLODE_BWRAP_PATH` and before fixed non-writable directories (`/usr/bin`, `/bin`, `/usr/local/bin`, `/run/current-system/sw/bin`). Fails closed without falling back if explicitly set to a relative, missing, directory, non-executable, or group/world-writable path. Ambient `PATH` is never consulted. |
+| `WAYLODE_BWRAP_PATH` | Fallback operator-configured absolute path to a trusted `bwrap` binary on Linux when `MANVI_BWRAP_PATH` is unset, subject to the same fail-closed validation rules. |
+| `MANVI_PASTA_PATH` | Optional absolute path to a trusted `pasta` (passt) launcher binary on Linux for `EgressAllowlist` network namespace isolation. Checked before `WAYLODE_PASTA_PATH` and before fixed non-writable directories (`/usr/bin`, `/bin`, `/usr/local/bin`, `/run/current-system/sw/bin`). Fails closed without falling back if invalid. Ambient `PATH` is never consulted. |
+| `WAYLODE_PASTA_PATH` | Fallback operator-configured absolute path to a trusted `pasta` binary on Linux when `MANVI_PASTA_PATH` is unset, subject to the same fail-closed validation rules. |
 
 **Waylode spend breakers.** Read by `manvi/agent` to record priced step spend into Waylode's live spend journal (`spend-live.jsonl`) and enforce fail-closed daily and per-session AI spend circuit breakers (`spend-breakers.json`, `spend-snapshot.json`) before turns and steps.
 

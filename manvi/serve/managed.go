@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -107,8 +108,6 @@ type ManagedRunner struct {
 	// closes; made when the first hold is taken, closed once by Close.
 	reapStop chan struct{}
 	stopOnce sync.Once
-	// isolationResolver optionally overrides managed isolation resolution in tests.
-	isolationResolver func(context.Context, string, sandbox.IsolationPolicy) (sandbox.EffectiveIsolation, error)
 	// budgetKey and requireBudget configure signed capability budget envelope
 	// verification on Prepare. When budgetKey is set or WAYLODE_BUDGET_KEY_PATH
 	// is configured, Prepare fails closed on missing/invalid/exhausted envelopes.
@@ -432,12 +431,6 @@ type managedJob struct {
 	// is the strictly attenuated child envelope injected into the provider env.
 	budgetEnvelope string
 	childEnvelope  string
-	// isolation is the optional requested isolation policy delegated by the host
-	// (Waylode), isolationKey is its canonical JSON for retry matching, and
-	// effectiveIsolation is the resolved receipt returned in ManagedPrepared.
-	isolation          *sandbox.IsolationPolicy
-	isolationKey       string
-	effectiveIsolation *sandbox.EffectiveIsolation
 	// revisableHold is set by the finish of a run that ended through the run's own
 	// Close, so that a hold it takes may later revise the run (see reviseHeldRun).
 	// A run abandoned before it was active is recorded unresolved whatever Close
@@ -508,6 +501,10 @@ type managedJob struct {
 	stallLimit   int
 	budgetGroup  string
 	supervisor   *supervisedSession
+	// isolation is the requested effective isolation policy passed at Prepare
+	// time; effectiveIsolation is the verified receipt returned in ManagedPrepared.
+	isolation          *sandbox.IsolationPolicy
+	effectiveIsolation *sandbox.EffectiveIsolation
 	// streamEvents holds a bounded ring of live turn events for cursor-based
 	// work.runs.managed.follow streaming; guarded by mu.
 	streamSeq    int64
@@ -599,8 +596,8 @@ type ManagedPrepared struct {
 	// block a run that never finished had left, before doing anything else. Absent
 	// when there was nothing to take out.
 	HarnessRecovery string `json:"harness_recovery,omitempty"`
-	// EffectiveIsolation reports the resolved containment enforced for this
-	// managed run when the caller supplied an isolation policy.
+	// EffectiveIsolation is the resolved containment receipt actually enforced
+	// for this prepared managed run.
 	EffectiveIsolation *sandbox.EffectiveIsolation `json:"effective_isolation,omitempty"`
 }
 
@@ -1153,10 +1150,9 @@ type ManagedPrepareParams struct {
 	// EstimatedCostNano is the estimated nano-USD cost of this managed spawn
 	// checked against USDCeilingNano and persisted in dc-store.
 	EstimatedCostNano uint64 `json:"estimated_cost_nano,omitempty"`
-	// Isolation is an optional requested isolation policy delegated by the host
-	// (e.g. Waylode). When set, Manvi resolves and enforces the requested
-	// containment posture (fail-closed) and returns EffectiveIsolation in the
-	// ManagedPrepared receipt.
+	// Isolation is the effective isolation policy delegated by the host for this
+	// managed run. Optional; absent means host-native posture for backward
+	// compatibility with older hosts.
 	Isolation *sandbox.IsolationPolicy `json:"isolation,omitempty"`
 }
 
@@ -1389,7 +1385,7 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	if e != nil {
 		return ManagedPrepared{}, e
 	}
-	isolationPol, isolationKey, isoErr := parseManagedIsolation(fields["isolation"])
+	isolationPolicy, isoErr := parseManagedIsolation(fields["isolation"])
 	if isoErr != nil {
 		return ManagedPrepared{}, isoErr
 	}
@@ -1451,10 +1447,10 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		// The job outlives the request that prepared it, so it keeps the request's
 		// values and drops its cancellation.
 		jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Hour)
-		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue), maxTurns: maxTurns, maxBudgetUSD: maxBudgetUSD, stallLimit: stallLimit, budgetGroup: budgetGroup, budgetEnvelope: rawEnvelope, childEnvelope: childEnvelope, isolation: isolationPol, isolationKey: isolationKey}
+		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue), maxTurns: maxTurns, maxBudgetUSD: maxBudgetUSD, stallLimit: stallLimit, budgetGroup: budgetGroup, budgetEnvelope: rawEnvelope, childEnvelope: childEnvelope, isolation: isolationPolicy}
 		r.jobs[request.ID] = job
 		go r.prepare(jobCtx, job)
-	} else if job.preparation != request || job.harnessRef != harnessRef || job.parentID != parentID || job.maxContinue != maxContinue || job.maxTurns != maxTurns || job.maxBudgetUSD != maxBudgetUSD || job.stallLimit != stallLimit || job.budgetGroup != budgetGroup || job.isolationKey != isolationKey {
+	} else if job.preparation != request || job.harnessRef != harnessRef || job.parentID != parentID || job.maxContinue != maxContinue || job.maxTurns != maxTurns || job.maxBudgetUSD != maxBudgetUSD || job.stallLimit != stallLimit || job.budgetGroup != budgetGroup || !sameIsolationPolicy(job.isolation, isolationPolicy) {
 		r.mu.Unlock()
 		return ManagedPrepared{}, errors.New("retry the original managed preparation request")
 	}
@@ -1472,7 +1468,185 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	if job.provider == nil {
 		return ManagedPrepared{}, errors.New("managed process is no longer available")
 	}
-	return ManagedPrepared{2, job.id, job.owner, job.session, job.provider.PID(), job.phase, job.harnessDigest, job.recovery, job.effectiveIsolation}, nil
+	return ManagedPrepared{
+		ProtocolVersion:    2,
+		ID:                 job.id,
+		Owner:              job.owner,
+		Session:            job.session,
+		PID:                job.provider.PID(),
+		Phase:              job.phase,
+		HarnessDigest:      job.harnessDigest,
+		HarnessRecovery:    job.recovery,
+		EffectiveIsolation: job.effectiveIsolation,
+	}, nil
+}
+
+func parseManagedIsolation(raw json.RawMessage) (*sandbox.IsolationPolicy, *Error) {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return nil, nil
+	}
+	var pol sandbox.IsolationPolicy
+	if err := json.Unmarshal(raw, &pol); err != nil {
+		return nil, badRequest("isolation policy is invalid: %v", err)
+	}
+	if pol.Posture == "" {
+		pol.Posture = sandbox.PostureNative
+	}
+	if !pol.Posture.Valid() {
+		return nil, badRequest("invalid isolation posture %q", pol.Posture)
+	}
+	if pol.Runtime != "" && !pol.Runtime.Valid() {
+		return nil, badRequest("invalid isolation runtime %q", pol.Runtime)
+	}
+	if pol.Egress.Mode == "" {
+		pol.Egress.Mode = sandbox.EgressOpen
+	}
+	if !pol.Egress.Mode.Valid() {
+		return nil, badRequest("invalid isolation egress mode %q", pol.Egress.Mode)
+	}
+	return &pol, nil
+}
+
+func sameIsolationPolicy(a, b *sandbox.IsolationPolicy) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	ab, errA := json.Marshal(a)
+	bb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(ab, bb)
+}
+
+func detectManagedOuterContainer(reqRuntime sandbox.ContainerRuntimeKind) (sandbox.SandboxOwner, bool) {
+	switch sandbox.SandboxOwner(strings.TrimSpace(os.Getenv("WAYLODE_SANDBOX_OWNER"))) {
+	case sandbox.OwnerOCIContainer:
+		return sandbox.OwnerOCIContainer, true
+	case sandbox.OwnerAppleMicroVM:
+		return sandbox.OwnerAppleMicroVM, true
+	case sandbox.OwnerRemoteContainer:
+		return sandbox.OwnerRemoteContainer, true
+	}
+	if strings.TrimSpace(os.Getenv("WAYLODE_ISOLATION_POSTURE")) == string(sandbox.PostureContainer) {
+		rt := sandbox.ContainerRuntimeKind(strings.TrimSpace(os.Getenv("WAYLODE_CONTAINER_RUNTIME")))
+		if rt == "" {
+			rt = reqRuntime
+		}
+		switch rt {
+		case sandbox.RuntimeAppleContainer:
+			return sandbox.OwnerAppleMicroVM, true
+		case sandbox.RuntimeRemoteSSH:
+			return sandbox.OwnerRemoteContainer, true
+		default:
+			return sandbox.OwnerOCIContainer, true
+		}
+	}
+	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
+		if _, err := os.Stat(marker); err == nil {
+			return sandbox.OwnerOCIContainer, true
+		}
+	}
+	return sandbox.OwnerNone, false
+}
+
+func resolveManagedIsolation(ctx context.Context, provider, mode string, pol *sandbox.IsolationPolicy) (*sandbox.EffectiveIsolation, []string, error) {
+	reqPosture := sandbox.PostureNative
+	reqRuntime := sandbox.RuntimeAuto
+	reqEgress := sandbox.EgressOpen
+	var reqLimits sandbox.ResourceLimits
+	var allowedDomains []string
+	if pol != nil {
+		if pol.Posture != "" {
+			reqPosture = pol.Posture
+		}
+		if pol.Runtime != "" {
+			reqRuntime = pol.Runtime
+		}
+		if pol.Egress.Mode != "" {
+			reqEgress = pol.Egress.Mode
+		}
+		reqLimits = pol.Limits
+		allowedDomains = pol.Egress.AllowedDomains
+	}
+
+	switch reqPosture {
+	case sandbox.PostureNative:
+		return &sandbox.EffectiveIsolation{
+			Owner:      sandbox.OwnerNone,
+			Posture:    sandbox.PostureNative,
+			Runtime:    reqRuntime,
+			EgressMode: reqEgress,
+			Limits:     reqLimits,
+		}, nil, nil
+
+	case sandbox.PostureContained:
+		if owner, ok := detectManagedOuterContainer(reqRuntime); ok {
+			env := []string{
+				"WAYLODE_ISOLATION_POSTURE=" + string(sandbox.PostureContainer),
+				"WAYLODE_SANDBOX_OWNER=" + string(owner),
+				"WAYLODE_EGRESS_MODE=" + string(reqEgress),
+			}
+			return &sandbox.EffectiveIsolation{
+				Owner:      owner,
+				Posture:    sandbox.PostureContainer,
+				Runtime:    reqRuntime,
+				EgressMode: reqEgress,
+				Limits:     reqLimits,
+			}, env, nil
+		}
+		owner, err := sandbox.ResolveSandboxOwner(provider, sandbox.PostureContained, runtime.GOOS)
+		if err != nil {
+			return nil, nil, fmt.Errorf("managed contained isolation unavailable for %q: %w", provider, err)
+		}
+		if provider == "claude" && mode == "bypass" {
+			return nil, nil, errors.New("managed contained isolation cannot be enforced for claude in bypass mode without an outer container")
+		}
+		if owner == sandbox.OwnerWaylodeBwrap || owner == sandbox.OwnerWaylodeSeatbelt {
+			if err := sandbox.ProbeLauncherForEgress(ctx, reqEgress); err != nil {
+				return nil, nil, fmt.Errorf("managed contained isolation probe failed: %w", err)
+			}
+		}
+		env := []string{
+			"WAYLODE_ISOLATION_POSTURE=" + string(sandbox.PostureContained),
+			"WAYLODE_SANDBOX_OWNER=" + string(owner),
+			"WAYLODE_EGRESS_MODE=" + string(reqEgress),
+		}
+		if len(allowedDomains) > 0 {
+			env = append(env, "WAYLODE_EGRESS_ALLOWED_DOMAINS="+strings.Join(allowedDomains, ","))
+		}
+		return &sandbox.EffectiveIsolation{
+			Owner:      owner,
+			Posture:    sandbox.PostureContained,
+			Runtime:    reqRuntime,
+			EgressMode: reqEgress,
+			Limits:     reqLimits,
+		}, env, nil
+
+	case sandbox.PostureContainer:
+		owner, ok := detectManagedOuterContainer(reqRuntime)
+		if !ok {
+			return nil, nil, errors.New("managed container isolation requested, but Manvi is not running inside a verified container boundary")
+		}
+		env := []string{
+			"WAYLODE_ISOLATION_POSTURE=" + string(sandbox.PostureContainer),
+			"WAYLODE_SANDBOX_OWNER=" + string(owner),
+			"WAYLODE_EGRESS_MODE=" + string(reqEgress),
+		}
+		if reqRuntime != "" {
+			env = append(env, "WAYLODE_CONTAINER_RUNTIME="+string(reqRuntime))
+		}
+		return &sandbox.EffectiveIsolation{
+			Owner:      owner,
+			Posture:    sandbox.PostureContainer,
+			Runtime:    reqRuntime,
+			EgressMode: reqEgress,
+			Limits:     reqLimits,
+		}, env, nil
+
+	default:
+		return nil, nil, fmt.Errorf("unsupported isolation posture %q", reqPosture)
+	}
 }
 func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	defer close(job.ready)
@@ -1502,23 +1676,22 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	if err == nil && (run.State != "prepared" || run.Kind != "managed" || !codingagent.IsManagedProvider(run.Provider) || run.Revision != job.preparation.ExpectedRevision || len(withHarnessNote(managedTurn(run.Provider, run.Mode, run.Brief.Markdown, job.maxContinue), harnessFileFor(job.harnessRef, run.Provider))) > 128*1024 || strings.TrimSpace(run.Brief.Markdown) == "") {
 		err = errors.New("a managed attempt must be fresh, name a provider with a managed adapter, and carry a complete brief within 128 KiB")
 	}
-	if err == nil && job.isolation != nil {
-		eff, isoErr := r.resolveIsolation(ctx, run.Provider, *job.isolation)
-		if isoErr != nil {
-			err = isoErr
-		} else {
-			job.mu.Lock()
-			effCopy := eff
-			job.effectiveIsolation = &effCopy
-			job.mu.Unlock()
-		}
-	}
 	if err == nil {
 		err = r.enterCheckout(job, run) //nolint:contextcheck // the reaper recheckHeld may start is a runner-lifetime worker ended by Close; this attempt's context must not end it
 	}
 	// A harness is resolved and judged before the attempt is claimed, so a
 	// refused one leaves the saved attempt prepared and the host free to
 	// correct it. Nothing is written until the claim has succeeded.
+	var isolationEnv []string
+	if err == nil {
+		var effIso *sandbox.EffectiveIsolation
+		effIso, isolationEnv, err = resolveManagedIsolation(ctx, run.Provider, run.Mode, job.isolation)
+		if err == nil {
+			job.mu.Lock()
+			job.effectiveIsolation = effIso
+			job.mu.Unlock()
+		}
+	}
 	var spec harness.Spec
 	var root string
 	if err == nil && job.harnessRef != (ManagedHarness{}) {
@@ -1577,8 +1750,8 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 				LegacyBudgetEnvelopeEnv+"="+job.childEnvelope,
 			)
 		}
-		if job.effectiveIsolation != nil {
-			extraEnv = append(extraEnv, managedIsolationEnv(*job.effectiveIsolation)...)
+		if len(isolationEnv) > 0 {
+			extraEnv = append(extraEnv, isolationEnv...)
 		}
 		provider, err = r.factory(ctx, codingagent.Options{
 			Provider:          run.Provider,
