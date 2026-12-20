@@ -730,3 +730,86 @@ func FormatCommandUsage(name string) string {
 	}
 	return b.String()
 }
+
+// FormatCommandArgs returns a concise argument-hint string for one command (by
+// primary name or alias) derived from its structured CLI metadata, or "" when
+// the command takes no arguments or is unknown.
+func FormatCommandArgs(name string) string {
+	spec, ok := LookupCommand(name)
+	if !ok {
+		return ""
+	}
+	return spec.ArgsHint()
+}
+
+// ArgsHint derives the command's argument syntax from DocRows (falling back to
+// UsageLines when DocRows omits optional arguments) so TUI dropdown hints stay
+// synchronized with the CLI documentation without duplicating flag strings.
+func (c CommandSpec) ArgsHint() string {
+	if forms := extractDocRowArgs(c.Name, c.DocRows); len(forms) > 0 {
+		return strings.Join(forms, " | ")
+	}
+	if forms := extractUsageLineArgs(c.Name, c.UsageLines); len(forms) > 0 {
+		return strings.Join(forms, " | ")
+	}
+	return ""
+}
+
+func extractDocRowArgs(cmdName string, rows []CommandDocRow) []string {
+	prefix := "manvi " + cmdName
+	var forms []string
+	for _, row := range rows {
+		rest := row.Syntax
+		for {
+			start := strings.IndexByte(rest, '`')
+			if start < 0 {
+				break
+			}
+			rest = rest[start+1:]
+			end := strings.IndexByte(rest, '`')
+			if end < 0 {
+				break
+			}
+			span := rest[:end]
+			rest = rest[end+1:]
+			if !strings.HasPrefix(span, prefix) {
+				continue
+			}
+			after := span[len(prefix):]
+			if after != "" && after[0] != ' ' {
+				continue
+			}
+			arg := strings.TrimSpace(strings.ReplaceAll(after, `\|`, "|"))
+			if arg != "" && !slices.Contains(forms, arg) {
+				forms = append(forms, arg)
+			}
+			break
+		}
+	}
+	return forms
+}
+
+func extractUsageLineArgs(cmdName string, lines []string) []string {
+	prefix := "manvi " + cmdName
+	var forms []string
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, prefix) {
+			continue
+		}
+		after := trimmed[len(prefix):]
+		if after != "" && after[0] != ' ' {
+			continue
+		}
+		// Usage lines separate the invocation syntax from the description
+		// column with two or more spaces.
+		if idx := strings.Index(after, "  "); idx >= 0 {
+			after = after[:idx]
+		}
+		arg := strings.TrimSpace(after)
+		if arg != "" && !slices.Contains(forms, arg) {
+			forms = append(forms, arg)
+		}
+	}
+	return forms
+}
