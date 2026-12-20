@@ -48,7 +48,7 @@ MANVI was created as a new lightweight coding harness designed for local models,
 - **Corpora:** binsearch, classfix
 - **Raw data:** [report.md](bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/report.md) · [summary.json](bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/summary.json)
 
-| Corpus | Stage | MANVI (in-process) (`in-process`) | MANVI CLI (`manvi`) |
+| Corpus | Stage | MANVI (in-process) (`8f8b61c36a1d`) | MANVI CLI (`8f8b61c36a1d`) |
 |---|---|---:|---:|
 | binsearch | episode_wall | 24.55 s (min 24.00, max 25.10) | 36.70 s (min 36.70, max 36.70) |
 | classfix | episode_wall | 22.40 s (min 20.90, max 23.90) | 37.75 s (min 36.30, max 39.20) |
