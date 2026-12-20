@@ -270,18 +270,105 @@ var (
 	// ErrUnsupportedLinuxAllowlist is returned when allowlist egress is
 	// requested on Linux bubblewrap without a valid host proxy TCP port.
 	ErrUnsupportedLinuxAllowlist = errors.New("sandbox: linux bubblewrap allowlist egress requires a positive proxy port (1..65535); use EgressDenyAll or Tier 2 container isolation")
-	// pastaLookup checks the fixed Linux /usr/bin/pasta binary. Replaced only in tests.
+
+	// TrustedLinuxSandboxDirs lists the fixed, non-writable directories searched
+	// in order for Linux sandbox launcher binaries (bwrap, pasta). Ambient PATH
+	// is never consulted.
+	TrustedLinuxSandboxDirs = []string{
+		"/usr/bin",
+		"/bin",
+		"/usr/local/bin",
+		"/run/current-system/sw/bin",
+	}
+
+	// pastaLookup resolves the Linux pasta binary from an explicit operator
+	// override or TrustedLinuxSandboxDirs (never ambient PATH). Replaced only in tests.
 	pastaLookup = func() (string, error) {
-		info, err := os.Stat(PastaPath)
+		path, err := ResolveTrustedSandboxBinary("pasta", configuredPastaPath(), TrustedLinuxSandboxDirs)
 		if err != nil {
-			return "", fmt.Errorf("sandbox: %s is missing (install the passt package for Linux allowlist egress): %w", PastaPath, err)
+			return "", fmt.Errorf("%w (install the passt package for Linux allowlist egress)", err)
 		}
-		if info.IsDir() || info.Mode().Perm()&0o111 == 0 {
-			return "", fmt.Errorf("sandbox: %s is not an executable file", PastaPath)
-		}
-		return PastaPath, nil
+		return path, nil
 	}
 )
+
+const (
+	// BwrapPathEnv is the explicit operator-configured path override for bwrap.
+	BwrapPathEnv = "MANVI_BWRAP_PATH"
+	// PastaPathEnv is the explicit operator-configured path override for pasta.
+	PastaPathEnv = "MANVI_PASTA_PATH"
+	// WaylodeBwrapPathEnv is the Waylode-prefixed operator override for bwrap.
+	WaylodeBwrapPathEnv = "WAYLODE_BWRAP_PATH"
+	// WaylodePastaPathEnv is the Waylode-prefixed operator override for pasta.
+	WaylodePastaPathEnv = "WAYLODE_PASTA_PATH"
+)
+
+func configuredBwrapPath() string {
+	if v := strings.TrimSpace(os.Getenv(BwrapPathEnv)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv(WaylodeBwrapPathEnv))
+}
+
+func configuredPastaPath() string {
+	if v := strings.TrimSpace(os.Getenv(PastaPathEnv)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv(WaylodePastaPathEnv))
+}
+
+// validateTrustedBinary verifies that path is an absolute, existing regular
+// file that is executable and not writable by group or others.
+func validateTrustedBinary(path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("sandbox: %s must be an absolute path", path)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("sandbox: %s is missing: %w", path, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("sandbox: %s is a directory, not an executable file", path)
+	}
+	mode := info.Mode().Perm()
+	if mode&0o111 == 0 {
+		return fmt.Errorf("sandbox: %s is not an executable file", path)
+	}
+	if mode&0o022 != 0 {
+		return fmt.Errorf("sandbox: %s is writable by group or others (mode %04o)", path, mode)
+	}
+	return nil
+}
+
+// ResolveTrustedSandboxBinary locates name by checking configuredPath first
+// (failing closed if configuredPath is set but invalid), then searching
+// searchDirs in order. Ambient PATH is never consulted.
+func ResolveTrustedSandboxBinary(name, configuredPath string, searchDirs []string) (string, error) {
+	if configured := strings.TrimSpace(configuredPath); configured != "" {
+		if err := validateTrustedBinary(configured); err != nil {
+			return "", err
+		}
+		return configured, nil
+	}
+	var lastReject error
+	for _, dir := range searchDirs {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		candidate := filepath.Join(dir, name)
+		err := validateTrustedBinary(candidate)
+		if err == nil {
+			return candidate, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			lastReject = err
+		}
+	}
+	if lastReject != nil {
+		return "", lastReject
+	}
+	return "", fmt.Errorf("sandbox: %s not found in trusted directories (%s)", name, strings.Join(searchDirs, ", "))
+}
 
 // CanSpawnChild enforces monotonic containment: a contained parent cannot spawn
 // a native child, and a container parent cannot spawn a contained or native child.
