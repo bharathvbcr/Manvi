@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -238,8 +237,22 @@ func userConfigKeys() map[string]bool {
 	return keys
 }
 
+func parseShowFlagsArgs(args []string) (bool, error) {
+	parsed, err := parseStrictArgs("flags", args, []string{"--all"}, nil)
+	if err != nil {
+		return false, err
+	}
+	if len(parsed.positional) > 0 {
+		return false, unexpectedArgError("flags", parsed.positional[0])
+	}
+	return parsed.bools["--all"], nil
+}
+
 func showFlags(out io.Writer, reg *flags.Registry, args []string) error {
-	all := slices.Contains(args, "--all")
+	all, err := parseShowFlagsArgs(args)
+	if err != nil {
+		return err
+	}
 	user := userConfigKeys()
 	for _, key := range reg.Keys() {
 		def, _ := reg.Def(key)

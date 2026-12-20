@@ -12,17 +12,37 @@ import (
 
 // --- map ---
 
+func parseMapArgs(args []string) (string, error) {
+	parsed, err := parseStrictArgs("map", args, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	if len(parsed.positional) == 0 {
+		return "status", nil
+	}
+	sub := parsed.positional[0]
+	switch sub {
+	case "build", "rebuild", "status":
+	default:
+		return "", fmt.Errorf("unknown map subcommand %q (build, rebuild, status)", sub)
+	}
+	if len(parsed.positional) > 1 {
+		return "", unexpectedArgError("map", parsed.positional[1])
+	}
+	return sub, nil
+}
+
 // mapCommand builds or reports the repo-navigation index.
 func mapCommand(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) error {
+	sub, err := parseMapArgs(args)
+	if err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	client := mapClient(projectRoot())
 
-	sub := ""
-	if len(args) > 0 {
-		sub = args[0]
-	}
 	switch sub {
 	case "build":
 		return mapBuild(out, client, ctx)
@@ -42,7 +62,7 @@ func mapCommand(ctx context.Context, out io.Writer, reg *flags.Registry, args []
 		}
 		_, _ = fmt.Fprintf(out, "discarded %s; rebuilding from nothing\n", indexDir())
 		return mapBuild(out, client, ctx)
-	case "status", "":
+	case "status":
 		return mapStatus(out, client, ctx, nil)
 	default:
 		return fmt.Errorf("unknown map subcommand %q (build, rebuild, status)", sub)
