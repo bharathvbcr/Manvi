@@ -26,9 +26,11 @@ type ForgeStatus struct {
 	Reason         string
 	FetchedAt      time.Time
 	StaleOrMissing bool
+	SchemaError    bool
 }
 
 type forgeCachedProbe struct {
+	Version   jsontext.Value    `json:"version"`
 	FetchedAt time.Time         `json:"fetched_at"`
 	Status    *forgeSpoolStatus `json:"status,omitempty"`
 	Error     string            `json:"error,omitempty"`
@@ -38,6 +40,7 @@ type forgeCachedProbe struct {
 // Slots are pointers/maps so a cache that leaves them out is told apart from
 // one that reports them: either missing makes Forge unavailable.
 type forgeSpoolStatus struct {
+	Version jsontext.Value   `json:"version"`
 	Updated *time.Time       `json:"updated"`
 	Tier    string           `json:"tier"`
 	Reasons []string         `json:"reasons,omitempty"`
@@ -110,6 +113,18 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	var cp forgeCachedProbe
 	if err := json.Unmarshal(b, &cp); err != nil {
 		return forgeUnavailable("forge status cache unreadable", time.Time{}, "")
+	}
+	if err := validateTelemetrySchemaVersion(cp.Version, "status.json"); err != nil {
+		st := forgeUnavailable(err.Error(), cp.FetchedAt, "")
+		st.SchemaError = true
+		return st
+	}
+	if cp.Status != nil {
+		if err := validateTelemetrySchemaVersion(cp.Status.Version, "status.json.status"); err != nil {
+			st := forgeUnavailable(err.Error(), cp.FetchedAt, "")
+			st.SchemaError = true
+			return st
+		}
 	}
 	if cp.FetchedAt.IsZero() {
 		return forgeUnavailable("forge status cache missing fetched_at", time.Time{}, "")

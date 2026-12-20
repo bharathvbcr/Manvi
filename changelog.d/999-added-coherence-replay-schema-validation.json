@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "`manvi serve` now enforces telemetry schema version validation on `state.json` (`readHostStateSnapshot`) and Forge `status.json` (`ReadCachedForgeStatus`), failing loudly on unsupported future schema versions instead of silently falling back, and ships pinned golden coherence replay fixtures and `scripts/coherence-replay-ci.sh`."
+}

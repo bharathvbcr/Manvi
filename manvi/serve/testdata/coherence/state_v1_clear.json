@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "pressure_level": 1,
+  "load1": 1.0,
+  "load1_per_cpu": 0.25,
+  "cpus": 4,
+  "swap_used_bytes": 0,
+  "swap_total_bytes": 4294967296,
+  "swap_used_frac": 0.0,
+  "phys_bytes": 68719476736,
+  "mem_avail_mib": 16384,
+  "disk_free_gib": 100,
+  "sampled_at_unix_ms": 1797328798000
+}

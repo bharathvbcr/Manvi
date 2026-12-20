@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "fetched_at": "2026-12-15T09:58:00Z",
+  "status": {
+    "version": 1,
+    "updated": "2026-12-15T09:58:00Z",
+    "tier": "clear",
+    "slots_in_force": {
+      "heavy": 1,
+      "light": 1
+    },
+    "running": [],
+    "queue": []
+  }
+}

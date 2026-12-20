@@ -3,11 +3,14 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry"
@@ -62,6 +65,31 @@ func (s *HostResourceSteward) withOwnDiskFree(sample HostResourceSample) HostRes
 // errHostStateUntrusted marks a state file the steward refuses to read.
 var errHostStateUntrusted = errors.New("host state file is not trusted")
 
+// ErrUnsupportedSchemaVersion marks a state.json or status.json file that
+// declares a schema version this build does not understand.
+var ErrUnsupportedSchemaVersion = errors.New("unsupported telemetry schema version")
+
+const supportedTelemetrySchemaVersion = 1
+
+type telemetryVersionEnvelope struct {
+	Version jsontext.Value `json:"version"`
+}
+
+func validateTelemetrySchemaVersion(raw jsontext.Value, kind string) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var v int
+	if err := jsonv2.Unmarshal(raw, &v); err != nil {
+		return fmt.Errorf("%w: %s has non-integer version %s (supported: %d)", ErrUnsupportedSchemaVersion, kind, trimmed, supportedTelemetrySchemaVersion)
+	}
+	if v != 0 && v != supportedTelemetrySchemaVersion {
+		return fmt.Errorf("%w: %s version %d (supported: %d)", ErrUnsupportedSchemaVersion, kind, v, supportedTelemetrySchemaVersion)
+	}
+	return nil
+}
+
 // readHostStateSnapshot reads memguard's published state file under the rules
 // the steward trusts it by. hosttelemetry.ReadSnapshotFresh is not used: it
 // reads a file anyone could have written and accepts a sampled_at in the
@@ -76,6 +104,12 @@ func readHostStateSnapshot(path string, now time.Time, maxAge time.Duration) (ho
 	data, err := readTrustedLocalFile(path, maxHostStateFileBytes)
 	if err != nil {
 		return hosttelemetry.HostSnapshot{}, err
+	}
+	var verEnv telemetryVersionEnvelope
+	if err := jsonv2.Unmarshal(data, &verEnv); err == nil {
+		if err := validateTelemetrySchemaVersion(verEnv.Version, "state.json"); err != nil {
+			return hosttelemetry.HostSnapshot{}, err
+		}
 	}
 	var snap hosttelemetry.HostSnapshot
 	if err := json.Unmarshal(data, &snap); err != nil {
