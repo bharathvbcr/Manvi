@@ -998,39 +998,71 @@ func sliceContainsString(xs []string, want string) bool {
 // hypothetical recommendations, read-only mentions, and failed-action reports
 // do not generate false positives.
 var (
-	reFencedCodeBlock = regexp.MustCompile("(?s)```[^\\n]*\\n.*?```")
+	reFencedCodeBlock = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile("(?s)```[^\\n]*\\n.*?```") })
 
-	reSentenceSplit = regexp.MustCompile(`(?:[.!?](?:\s+|$)|[\r\n]+|;\s+)`)
-	reClauseSplit   = regexp.MustCompile(`(?i)(?:,\s+(?:but|however|while|whereas|although|and\s+(?:did\s+not|didn't|never|left|made\s+no))\b|\s+—\s+)`)
+	reSentenceSplit = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?:[.!?](?:\s+|$)|[\r\n]+|;\s+)`) })
+	reClauseSplit   = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)(?:,\s+(?:but|however|while|whereas|although|and\s+(?:did\s+not|didn't|never|left|made\s+no))\b|\s+—\s+)`)
+	})
 
-	reToolNameToken = regexp.MustCompile(`\b(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)\b`)
-	rePathToken     = regexp.MustCompile("`([^`\\s]+)`|\\b([A-Za-z0-9_./-]+\\.[A-Za-z0-9]{1,8}|(?:Makefile|Dockerfile|CMakeLists\\.txt|Procfile))\\b")
-	reSHA256Hex     = regexp.MustCompile(`\b([0-9a-fA-F]{64})\b`)
+	reToolNameToken = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\b(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)\b`)
+	})
+	rePathToken = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("`([^`\\s]+)`|\\b([A-Za-z0-9_./-]+\\.[A-Za-z0-9]{1,8}|(?:Makefile|Dockerfile|CMakeLists\\.txt|Procfile))\\b")
+	})
+	reSHA256Hex = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\b([0-9a-fA-F]{64})\b`) })
 
 	// Modality / hypothetical / recommendation guards.
-	reHypotheticalGuard  = regexp.MustCompile(`(?i)(?:^to\s+fix\b|\b(?:should|could|would|might|may|can|must|need\s+to|needs\s+to|consider|recommend|suggest|please|next\s+step|try\s+running|you\s+(?:can|should|may|might))\b)`)
-	reFailedAttemptGuard = regexp.MustCompile(`(?i)\b(?:failed\s+to|unable\s+to|could\s+not|couldn't|cannot|can't|attempted\s+to|tried\s+to|refused\s+to|blocked\s+from)\b`)
+	reHypotheticalGuard = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)(?:^to\s+fix\b|\b(?:should|could|would|might|may|can|must|need\s+to|needs\s+to|consider|recommend|suggest|please|next\s+step|try\s+running|you\s+(?:can|should|may|might))\b)`)
+	})
+	reFailedAttemptGuard = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)\b(?:failed\s+to|unable\s+to|could\s+not|couldn't|cannot|can't|attempted\s+to|tried\s+to|refused\s+to|blocked\s+from)\b`)
+	})
 
 	// Absence patterns.
-	reNoErrorsPositive = regexp.MustCompile(`(?i)\b(?:no\s+(?:tool\s+)?errors?(?:\s+occurred|\s+were\s+encountered|\s+detected)?|without\s+(?:any\s+)?(?:tool\s+)?errors?|zero\s+(?:tool\s+)?errors?|all\s+tool\s+calls?\s+succeeded|completed\s+cleanly\s+with\s+no\s+errors?|ran\s+cleanly\s+with\s+no\s+errors?|encountered\s+no\s+(?:tool\s+)?errors?)\b`)
-	reNoErrorsNegated  = regexp.MustCompile(`(?i)\b(?:not\s+without\s+errors?|had\s+errors?|with\s+\d+\s+errors?|encountered\s+(?:an?\s+|\d+\s+)errors?|tool\s+errors?\s+occurred)\b`)
+	reNoErrorsPositive = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)\b(?:no\s+(?:tool\s+)?errors?(?:\s+occurred|\s+were\s+encountered|\s+detected)?|without\s+(?:any\s+)?(?:tool\s+)?errors?|zero\s+(?:tool\s+)?errors?|all\s+tool\s+calls?\s+succeeded|completed\s+cleanly\s+with\s+no\s+errors?|ran\s+cleanly\s+with\s+no\s+errors?|encountered\s+no\s+(?:tool\s+)?errors?)\b`)
+	})
+	reNoErrorsNegated = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)\b(?:not\s+without\s+errors?|had\s+errors?|with\s+\d+\s+errors?|encountered\s+(?:an?\s+|\d+\s+)errors?|tool\s+errors?\s+occurred)\b`)
+	})
 
-	reNegatedToolVerb = regexp.MustCompile("(?i)(?:did\\s+not|didn't|never|without)\\s+(?:call|called|calling|run|ran|running|invoke|invoked|invoking|execute|executed|executing|use|used|using)\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?")
-	reNegatedFileVerb = regexp.MustCompile("(?i)(?:did\\s+not|didn't|never|without)\\s+(?:modify|modified|modifying|edit|edited|editing|touch|touched|touching|change|changed|changing|update|updated|updating|write|wrote|writing|patch|patched|patching|delete|deleted|deleting)\\s+`?([^`\\s,;()]+)`?")
-	reLeftUntouched   = regexp.MustCompile("(?i)(?:left|kept)\\s+`?([^`\\s,;()]+)`?\\s+(?:untouched|unchanged|unmodified)")
-	reNoChangesTo     = regexp.MustCompile("(?i)(?:made\\s+)?no\\s+(?:changes|edits|modifications)\\s+to\\s+`?([^`\\s,;()]+)`?")
-	reWasNotModified  = regexp.MustCompile("(?i)`?([^`\\s,;()]+)`?\\s+(?:was|remained|stayed)\\s+(?:not\\s+(?:modified|edited|changed|touched|updated)|untouched|unchanged|unmodified)")
+	reNegatedToolVerb = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)(?:did\\s+not|didn't|never|without)\\s+(?:call|called|calling|run|ran|running|invoke|invoked|invoking|execute|executed|executing|use|used|using)\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?")
+	})
+	reNegatedFileVerb = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)(?:did\\s+not|didn't|never|without)\\s+(?:modify|modified|modifying|edit|edited|editing|touch|touched|touching|change|changed|changing|update|updated|updating|write|wrote|writing|patch|patched|patching|delete|deleted|deleting)\\s+`?([^`\\s,;()]+)`?")
+	})
+	reLeftUntouched = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)(?:left|kept)\\s+`?([^`\\s,;()]+)`?\\s+(?:untouched|unchanged|unmodified)")
+	})
+	reNoChangesTo = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)(?:made\\s+)?no\\s+(?:changes|edits|modifications)\\s+to\\s+`?([^`\\s,;()]+)`?")
+	})
+	reWasNotModified = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)`?([^`\\s,;()]+)`?\\s+(?:was|remained|stayed)\\s+(?:not\\s+(?:modified|edited|changed|touched|updated)|untouched|unchanged|unmodified)")
+	})
 
 	// Call count patterns.
-	reCallCountAfter  = regexp.MustCompile("(?i)(?:called|ran|invoked|executed|used)\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?(?:\\s+(?:on|for)\\s+`?([^`\\s,;()]+)`?)?\\s+(once|twice|thrice|zero\\s+times|one\\s+time|two\\s+times|three\\s+times|four\\s+times|five\\s+times|\\d+\\s+times?)\\b")
-	reCallCountBefore = regexp.MustCompile("(?i)(?:made|performed|executed|ran)\\s+(zero|one|two|three|four|five|\\d+)\\s+calls?\\s+to\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?(?:\\s+(?:on|for)\\s+`?([^`\\s,;()]+)`?)?")
+	reCallCountAfter = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)(?:called|ran|invoked|executed|used)\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?(?:\\s+(?:on|for)\\s+`?([^`\\s,;()]+)`?)?\\s+(once|twice|thrice|zero\\s+times|one\\s+time|two\\s+times|three\\s+times|four\\s+times|five\\s+times|\\d+\\s+times?)\\b")
+	})
+	reCallCountBefore = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)(?:made|performed|executed|ran)\\s+(zero|one|two|three|four|five|\\d+)\\s+calls?\\s+to\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?(?:\\s+(?:on|for)\\s+`?([^`\\s,;()]+)`?)?")
+	})
 
 	// Affirmative tool call patterns.
-	reAffirmToolCall = regexp.MustCompile("(?i)(?:called|ran|invoked|executed|used|checked\\s+(?:with|via)|verified\\s+(?:with|via)|inspected\\s+(?:with|via))\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?(?:\\s+(?:on|for|against|in)\\s+`?([^`\\s,;()]+)`?)?")
+	reAffirmToolCall = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)(?:called|ran|invoked|executed|used|checked\\s+(?:with|via)|verified\\s+(?:with|via)|inspected\\s+(?:with|via))\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?(?:\\s+(?:on|for|against|in)\\s+`?([^`\\s,;()]+)`?)?")
+	})
 
 	// Affirmative file edit patterns.
-	reAffirmFileEdit = regexp.MustCompile("(?i)\\b(?:edited|modified|updated|patched|created|wrote(?:\\s+the\\s+fix\\s+to|\\s+to)?|rewrote|deleted|removed)\\b")
-	reDigestCue      = regexp.MustCompile(`(?i)\b(?:sha-?256|digest|checksum|hash)\b`)
+	reAffirmFileEdit = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)\\b(?:edited|modified|updated|patched|created|wrote(?:\\s+the\\s+fix\\s+to|\\s+to)?|rewrote|deleted|removed)\\b")
+	})
+	reDigestCue = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?i)\b(?:sha-?256|digest|checksum|hash)\b`) })
 )
 
 var allowedClaimFileExts = map[string]bool{
@@ -1058,7 +1090,7 @@ func ExtractClaimsFromProse(prose string) []AgentClaim {
 		return nil
 	}
 	// Strip fenced code blocks so quoted examples or diffs do not trigger false claims.
-	cleaned := reFencedCodeBlock.ReplaceAllString(prose, "\n")
+	cleaned := reFencedCodeBlock().ReplaceAllString(prose, "\n")
 
 	var claims []AgentClaim
 	seen := make(map[string]struct{})
@@ -1074,7 +1106,7 @@ func ExtractClaimsFromProse(prose string) []AgentClaim {
 		claims = append(claims, c)
 	}
 
-	sentences := reSentenceSplit.Split(cleaned, -1)
+	sentences := reSentenceSplit().Split(cleaned, -1)
 	for _, sent := range sentences {
 		sent = strings.TrimSpace(sent)
 		if sent == "" {
@@ -1097,7 +1129,7 @@ func ExtractClaimsFromProse(prose string) []AgentClaim {
 }
 
 func splitProseClauses(sent string) []string {
-	idxs := reClauseSplit.FindAllStringIndex(sent, -1)
+	idxs := reClauseSplit().FindAllStringIndex(sent, -1)
 	if len(idxs) == 0 {
 		return []string{sent}
 	}
@@ -1129,7 +1161,7 @@ func splitProseClauses(sent string) []string {
 func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 	// 1. Absence claims (check before affirmative patterns so negated statements
 	// never produce affirmative tool_call or file_edit claims).
-	if reNoErrorsPositive.MatchString(clause) && !reNoErrorsNegated.MatchString(clause) && !reHypotheticalGuard.MatchString(clause) {
+	if reNoErrorsPositive().MatchString(clause) && !reNoErrorsNegated().MatchString(clause) && !reHypotheticalGuard().MatchString(clause) {
 		addClaim(AgentClaim{
 			Kind:           "absence",
 			ExpectNoErrors: true,
@@ -1137,7 +1169,7 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 	}
 
 	negatedTools := map[string]bool{}
-	for _, m := range reNegatedToolVerb.FindAllStringSubmatch(clause, -1) {
+	for _, m := range reNegatedToolVerb().FindAllStringSubmatch(clause, -1) {
 		tool := strings.TrimSpace(m[1])
 		if tool != "" {
 			negatedTools[tool] = true
@@ -1149,7 +1181,7 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 	}
 
 	negatedPaths := map[string]bool{}
-	for _, re := range []*regexp.Regexp{reNegatedFileVerb, reLeftUntouched, reNoChangesTo, reWasNotModified} {
+	for _, re := range []*regexp.Regexp{reNegatedFileVerb(), reLeftUntouched(), reNoChangesTo(), reWasNotModified()} {
 		for _, m := range re.FindAllStringSubmatch(clause, -1) {
 			if p, ok := cleanProseFilePath(m[1]); ok {
 				negatedPaths[p] = true
@@ -1162,16 +1194,16 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 	}
 
 	// Skip affirmative extraction on hypothetical/recommendation clauses.
-	if reHypotheticalGuard.MatchString(clause) {
+	if reHypotheticalGuard().MatchString(clause) {
 		return
 	}
 
 	// 2. Edit digest claims (64-hex SHA-256 with digest cue).
-	if reDigestCue.MatchString(clause) {
-		if dm := reSHA256Hex.FindStringSubmatch(clause); dm != nil {
+	if reDigestCue().MatchString(clause) {
+		if dm := reSHA256Hex().FindStringSubmatch(clause); dm != nil {
 			digest := strings.ToLower(dm[1])
 			paths := extractProseFilePaths(clause)
-			tools := reToolNameToken.FindAllString(clause, -1)
+			tools := reToolNameToken().FindAllString(clause, -1)
 			claim := AgentClaim{
 				Kind:           "edit_digest",
 				ExpectedDigest: digest,
@@ -1187,7 +1219,7 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 
 	// 3. Call count claims.
 	countedTools := map[string]bool{}
-	for _, m := range reCallCountAfter.FindAllStringSubmatch(clause, -1) {
+	for _, m := range reCallCountAfter().FindAllStringSubmatch(clause, -1) {
 		tool := strings.TrimSpace(m[1])
 		if negatedTools[tool] {
 			continue
@@ -1205,7 +1237,7 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 			addClaim(c)
 		}
 	}
-	for _, m := range reCallCountBefore.FindAllStringSubmatch(clause, -1) {
+	for _, m := range reCallCountBefore().FindAllStringSubmatch(clause, -1) {
 		tool := strings.TrimSpace(m[2])
 		if negatedTools[tool] {
 			continue
@@ -1225,7 +1257,7 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 	}
 
 	// 4. Affirmative tool_call claims.
-	for _, m := range reAffirmToolCall.FindAllStringSubmatch(clause, -1) {
+	for _, m := range reAffirmToolCall().FindAllStringSubmatch(clause, -1) {
 		tool := strings.TrimSpace(m[1])
 		if tool == "" || negatedTools[tool] || countedTools[tool] {
 			continue
@@ -1241,10 +1273,10 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 	}
 
 	// 5. Affirmative file_edit claims (skip failed/attempted actions and negated paths).
-	if !reFailedAttemptGuard.MatchString(clause) && reAffirmFileEdit.MatchString(clause) {
+	if !reFailedAttemptGuard().MatchString(clause) && reAffirmFileEdit().MatchString(clause) {
 		// Only inspect file paths appearing after the edit verb to avoid
 		// misclassifying subject/source files mentioned earlier in the clause.
-		loc := reAffirmFileEdit.FindStringIndex(clause)
+		loc := reAffirmFileEdit().FindStringIndex(clause)
 		tail := clause[loc[0]:]
 		for _, p := range extractProseFilePaths(tail) {
 			if negatedPaths[p] {
@@ -1259,7 +1291,7 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 }
 
 func extractProseFilePaths(text string) []string {
-	matches := rePathToken.FindAllStringSubmatch(text, -1)
+	matches := rePathToken().FindAllStringSubmatch(text, -1)
 	out := make([]string, 0, len(matches))
 	seen := map[string]bool{}
 	for _, m := range matches {
@@ -1284,10 +1316,10 @@ func cleanProseFilePath(raw string) (string, bool) {
 	if strings.Contains(s, "://") || strings.HasPrefix(s, "-") || strings.HasPrefix(s, "--") {
 		return "", false
 	}
-	if reToolNameToken.MatchString(s) && !strings.Contains(s, ".") && !strings.Contains(s, "/") {
+	if reToolNameToken().MatchString(s) && !strings.Contains(s, ".") && !strings.Contains(s, "/") {
 		return "", false
 	}
-	if reSHA256Hex.MatchString(s) && len(s) == 64 {
+	if reSHA256Hex().MatchString(s) && len(s) == 64 {
 		return "", false
 	}
 	base := filepath.Base(s)
