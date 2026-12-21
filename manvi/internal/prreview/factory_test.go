@@ -1,0 +1,162 @@
+package prreview
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/serve"
+)
+
+func writeSigningKeyFile(t *testing.T, dir, keyID string, priv ed25519.PrivateKey) string {
+	t.Helper()
+	raw, err := json.Marshal(dc.SigningKey{
+		KeyID:      keyID,
+		PrivateKey: base64.StdEncoding.EncodeToString(priv),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "signing-key.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestProviderChoiceAndRedactionConfig(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"", bedrock.Name},
+		{"  ", bedrock.Name},
+		{"bedrock", bedrock.Name},
+		{"BEDROCK", bedrock.Name},
+		{"anthropic", anthropic.Name},
+		{"local", local.Name},
+	} {
+		got, err := ProviderChoice(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("ProviderChoice(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+
+	if _, err := ProviderChoice("openai"); !errors.Is(err, serve.ErrPRReviewProviderNotAllowed) {
+		t.Fatalf("ProviderChoice(openai) = %v, want ErrPRReviewProviderNotAllowed", err)
+	}
+
+	if req, allow := RedactionConfig("anthropic", ""); !req || allow {
+		t.Fatalf("RedactionConfig(anthropic, '') = (%v, %v), want (true, false)", req, allow)
+	}
+	if req, allow := RedactionConfig("local", ""); req || allow {
+		t.Fatalf("RedactionConfig(local, '') = (%v, %v), want (false, false)", req, allow)
+	}
+}
+
+func TestLoadSigningKeyFailClosed(t *testing.T) {
+	if _, _, err := LoadSigningKey("", true); err == nil {
+		t.Fatalf("expected error when signing key is required and empty")
+	}
+	if keyID, priv, err := LoadSigningKey("", false); err != nil || keyID != "" || priv != nil {
+		t.Fatalf("optional empty signing key = (%q, %v, %v), want empty nil nil", keyID, priv, err)
+	}
+
+	tmp := t.TempDir()
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Reserved ephemeral key ID must be rejected.
+	ephemeralPath := writeSigningKeyFile(t, tmp, serve.PRReviewEphemeralKeyID, priv)
+	if _, _, err := LoadSigningKey(ephemeralPath, true); err == nil {
+		t.Fatalf("expected reserved ephemeral key_id to be rejected")
+	}
+
+	// Valid key loads cleanly.
+	validPath := writeSigningKeyFile(t, tmp, "manvi-worker-prod-1", priv)
+	gotID, gotPriv, err := LoadSigningKey(validPath, true)
+	if err != nil {
+		t.Fatalf("LoadSigningKey valid: %v", err)
+	}
+	if gotID != "manvi-worker-prod-1" || !gotPriv.Equal(priv) {
+		t.Fatalf("unexpected key loaded: id=%q", gotID)
+	}
+}
+
+func TestNewProviderFactoryRoutesAnthropicWithoutBedrockFallback(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test-key-0123456789")
+	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:18080")
+
+	factory := NewProviderFactory(ProviderFactoryConfig{
+		Getenv: func(k string) string {
+			if k == ProviderEnv {
+				return anthropic.Name
+			}
+			return ""
+		},
+	})
+	provider, model, err := factory(context.Background())
+	if err != nil {
+		t.Fatalf("NewProviderFactory(anthropic): %v", err)
+	}
+	if provider == nil || provider.Name() != anthropic.Name {
+		t.Fatalf("expected anthropic provider, got %v", provider)
+	}
+	if model != DefaultAnthropicModel {
+		t.Fatalf("expected default anthropic model %q, got %q", DefaultAnthropicModel, model)
+	}
+}
+
+func TestNewModuleWiresDepsAndRunsCleanup(t *testing.T) {
+	tmp := t.TempDir()
+	sockPath := filepath.Join(tmp, "lappi.sock")
+	cleaned := false
+
+	mod, cleanup, err := NewModule(ModuleConfig{
+		Getenv: func(k string) string {
+			if k == "LAPPI_SOCKET" {
+				return sockPath
+			}
+			return ""
+		},
+		MapBinary:     "/usr/local/bin/devmap",
+		GrepBinary:    "/usr/local/bin/dcgrep",
+		RedactBinary:  "/usr/local/bin/dcredact",
+		ExtraCleanups: []func(){func() { cleaned = true }},
+	})
+	if err != nil {
+		t.Fatalf("NewModule: %v", err)
+	}
+	if mod.Deps.NewProvider == nil {
+		t.Fatalf("expected non-nil NewProvider")
+	}
+	if mod.Deps.Devmap == nil {
+		t.Fatalf("expected non-nil Devmap")
+	}
+	if mod.Deps.LappiTriage == nil {
+		t.Fatalf("expected non-nil LappiTriage when LAPPI_SOCKET is configured")
+	}
+	if mod.Deps.CredentialsScrubber == nil || mod.Deps.RearmCredentials == nil {
+		t.Fatalf("expected non-nil CredentialsScrubber and RearmCredentials")
+	}
+	if mod.Deps.GrepBinary != "/usr/local/bin/dcgrep" {
+		t.Fatalf("expected GrepBinary to be wired, got %q", mod.Deps.GrepBinary)
+	}
+
+	cleanup()
+	cleanup() // idempotent
+	if !cleaned {
+		t.Fatalf("expected cleanup callback to run")
+	}
+}

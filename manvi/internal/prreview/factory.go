@@ -1,0 +1,308 @@
+// Package prreview provides the shared serve.PRReviewModule and LLM provider
+// factory reused by `manvi review`, `manvi serve`, and `manvi-review-worker`.
+package prreview
+
+import (
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/Manvi/manvi/session"
+)
+
+const (
+	// ProviderEnv selects the LLM provider for work.review.pr.
+	ProviderEnv = "MANVI_PR_REVIEW_PROVIDER"
+	// SigningKeyFileEnv names the path to the 0600 JSON Ed25519 signing key file.
+	SigningKeyFileEnv = "MANVI_PR_REVIEW_SIGNING_KEY_FILE"
+	// DefaultAnthropicModel is the default Anthropic model used by
+	// work.review.pr when MANVI_MODEL is unset and no CLI tier resolver is
+	// supplied.
+	DefaultAnthropicModel = "claude-sonnet-5-5"
+)
+
+// ProviderChoice validates MANVI_PR_REVIEW_PROVIDER's value: blank is bedrock,
+// and only bedrock, anthropic, and local are accepted. Any other value is
+// refused, wrapping serve.ErrPRReviewProviderNotAllowed.
+func ProviderChoice(raw string) (string, error) {
+	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+	case "", bedrock.Name:
+		return bedrock.Name, nil
+	case anthropic.Name, local.Name:
+		return v, nil
+	default:
+		return "", fmt.Errorf("%s=%q: %w", ProviderEnv, raw, serve.ErrPRReviewProviderNotAllowed)
+	}
+}
+
+// RedactionConfig returns (requireRedactBinary, allowBuiltinRedaction) for
+// PRReviewDeps. Non-local providers default to requiring dcredact (fail closed)
+// unless MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is explicitly set. Local
+// loopback providers may run without dcredact unless MANVI_REDACT_BINARY is
+// explicitly configured.
+func RedactionConfig(providerEnv, allowBuiltinEnv string) (requireBinary, allowBuiltin bool) {
+	switch strings.ToLower(strings.TrimSpace(allowBuiltinEnv)) {
+	case "1", "true", "yes":
+		allowBuiltin = true
+	}
+	choice, err := ProviderChoice(providerEnv)
+	isLocal := err == nil && choice == local.Name
+	return !allowBuiltin && !isLocal, allowBuiltin
+}
+
+// LoadSigningKey loads an Ed25519 signing key from path. When required is true,
+// an empty path fails closed. Keys with the reserved ephemeral key ID or invalid
+// key lengths are always rejected fail-closed.
+func LoadSigningKey(path string, required bool) (string, ed25519.PrivateKey, error) {
+	raw := strings.TrimSpace(path)
+	if raw == "" {
+		if required {
+			return "", nil, fmt.Errorf("--signing-key-file (or %s) is required (fail-closed)", SigningKeyFileEnv)
+		}
+		return "", nil, nil
+	}
+	if strings.ContainsRune(raw, '\x00') {
+		return "", nil, fmt.Errorf("invalid signing key path: contains NUL byte")
+	}
+	keyID, privKey, err := dc.LoadSigningKey(filepath.Clean(raw))
+	if err != nil {
+		return "", nil, fmt.Errorf("load signing key %q: %w", raw, err)
+	}
+	if strings.TrimSpace(keyID) == serve.PRReviewEphemeralKeyID {
+		return "", nil, fmt.Errorf("signing key %q: key_id %q is reserved for ephemeral keys", raw, keyID)
+	}
+	if len(privKey) != ed25519.PrivateKeySize {
+		return "", nil, fmt.Errorf("signing key %q: invalid ed25519 private key length %d", raw, len(privKey))
+	}
+	return keyID, privKey, nil
+}
+
+// ProviderFactoryConfig configures NewProviderFactory.
+type ProviderFactoryConfig struct {
+	Registry      *flags.Registry
+	Scrubber      *credentials.Scrubber
+	ArmScrubber   func(s *credentials.Scrubber, r *credentials.Resolver)
+	Getenv        func(string) string
+	ResolveModel  func(ctx context.Context, providerName string, reg *flags.Registry) (string, error)
+	BuildProvider func(ctx context.Context, choice string, reg *flags.Registry, resolver *credentials.Resolver, notes io.Writer, model string) (llm.Provider, error)
+}
+
+// NewProviderFactory builds the provider factory for serve.PRReviewDeps.NewProvider.
+// It honors MANVI_PR_REVIEW_PROVIDER (bedrock default, anthropic, or local) and
+// never reads llm.default_provider so PR content egress is chosen explicitly.
+func NewProviderFactory(cfg ProviderFactoryConfig) func(context.Context) (llm.Provider, string, error) {
+	getenv := cfg.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	reg := cfg.Registry
+	if reg == nil {
+		reg = flags.New()
+	}
+	arm := cfg.ArmScrubber
+	if arm == nil {
+		arm = defaultArmScrubber
+	}
+	build := cfg.BuildProvider
+	if build == nil {
+		build = func(ctx context.Context, choice string, reg *flags.Registry, resolver *credentials.Resolver, notes io.Writer, model string) (llm.Provider, error) {
+			return harnessrun.BuildProvider(ctx, choice, reg, resolver, notes, model, harnessrun.ProviderHooks{})
+		}
+	}
+
+	return func(ctx context.Context) (llm.Provider, string, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, "", err
+		}
+		choice, err := ProviderChoice(getenv(ProviderEnv))
+		if err != nil {
+			return nil, "", err
+		}
+		var model string
+		switch choice {
+		case bedrock.Name:
+			return nil, "", nil
+		case anthropic.Name:
+			if cfg.ResolveModel != nil {
+				resolved, err := cfg.ResolveModel(ctx, anthropic.Name, reg)
+				if err != nil {
+					return nil, "", err
+				}
+				model = resolved
+			} else if envModel := strings.TrimSpace(getenv("MANVI_MODEL")); envModel != "" {
+				model = envModel
+			} else {
+				model = DefaultAnthropicModel
+			}
+		case local.Name:
+			if envModel := strings.TrimSpace(getenv("MANVI_MODEL")); envModel != "" {
+				model = envModel
+			} else {
+				m, _, err := reg.String(flags.LLMLocalModel)
+				if err != nil {
+					return nil, "", err
+				}
+				model = strings.TrimSpace(m)
+			}
+		}
+
+		credResolver := credentials.NewResolver()
+		arm(cfg.Scrubber, credResolver)
+		provider, err := build(ctx, choice, reg, credResolver, io.Discard, model)
+		arm(cfg.Scrubber, credResolver)
+		if err != nil {
+			return nil, "", err
+		}
+		return provider, model, nil
+	}
+}
+
+// ModuleConfig configures NewModule for building a fully wired serve.PRReviewModule.
+type ModuleConfig struct {
+	Getenv                func(string) string
+	Provider              ProviderFactoryConfig
+	NewProvider           func(context.Context) (llm.Provider, string, error)
+	MapBinary             string
+	Devmap                func(root string) serve.DevmapClient
+	LappiTriage           serve.PRLappiTriager
+	VerifierBinary        string
+	RedactBinary          string
+	RequireRedactBinary   bool
+	AllowBuiltinRedaction bool
+	GrepBinary            string
+	Scrubber              *credentials.Scrubber
+	ArmScrubber           func(s *credentials.Scrubber, r *credentials.Resolver)
+	NewSessionLog         func() *session.Log
+	SessionStore          *session.Store
+	Store                 serve.PRReviewStore
+	AllowVerificationExec bool
+	SigningKeyID          string
+	SigningKey            ed25519.PrivateKey
+	BudgetKey             *[32]byte
+	Timeout               time.Duration
+	Now                   func() time.Time
+	ExtraCleanups         []func()
+}
+
+// NewModule constructs a serve.PRReviewModule wired with shared provider
+// routing, WarmDevmapPool, Lappi-PR triage client (when configured), armed
+// credentials scrubber, and helper binaries. The returned cleanup function is
+// idempotent and releases WarmDevmapPool and any extra cleanups in LIFO order.
+func NewModule(cfg ModuleConfig) (*serve.PRReviewModule, func(), error) {
+	getenv := cfg.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+
+	var cleanups []func()
+	cleanups = append(cleanups, cfg.ExtraCleanups...)
+
+	var devmapFn func(string) serve.DevmapClient
+	if cfg.Devmap != nil {
+		devmapFn = cfg.Devmap
+	} else {
+		mapBin := strings.TrimSpace(cfg.MapBinary)
+		if mapBin == "" {
+			mapBin = "devmap"
+		}
+		devmapPool := serve.NewWarmDevmapPool(mapBin)
+		cleanups = append(cleanups, func() { _ = devmapPool.Close() })
+		devmapFn = func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
+	}
+
+	arm := cfg.ArmScrubber
+	if arm == nil {
+		arm = defaultArmScrubber
+	}
+	scrubber := cfg.Scrubber
+	if scrubber == nil {
+		scrubber = credentials.NewScrubber()
+		arm(scrubber, nil)
+	}
+
+	lappiTriager := cfg.LappiTriage
+	if lappiTriager == nil {
+		if sock, sockErr := lappi.SocketPath(getenv); sockErr == nil {
+			if client, clientErr := lappi.NewClient(sock, lappi.MaxExchangeTimeout); clientErr == nil {
+				lappiTriager = client
+			}
+		}
+	}
+
+	providerFn := cfg.NewProvider
+	if providerFn == nil {
+		provCfg := cfg.Provider
+		if provCfg.Getenv == nil {
+			provCfg.Getenv = getenv
+		}
+		if provCfg.Scrubber == nil {
+			provCfg.Scrubber = scrubber
+		}
+		if provCfg.ArmScrubber == nil {
+			provCfg.ArmScrubber = arm
+		}
+		providerFn = NewProviderFactory(provCfg)
+	}
+
+	mod := &serve.PRReviewModule{
+		Deps: serve.PRReviewDeps{
+			NewProvider:           providerFn,
+			LappiTriage:           lappiTriager,
+			VerifierBinary:        cfg.VerifierBinary,
+			RedactBinary:          cfg.RedactBinary,
+			RequireRedactBinary:   cfg.RequireRedactBinary,
+			AllowBuiltinRedaction: cfg.AllowBuiltinRedaction,
+			GrepBinary:            cfg.GrepBinary,
+			CredentialsScrubber:   scrubber,
+			RearmCredentials:      func() { arm(scrubber, nil) },
+			Devmap:                devmapFn,
+			NewSessionLog:         cfg.NewSessionLog,
+			SessionStore:          cfg.SessionStore,
+			Store:                 cfg.Store,
+			AllowVerificationExec: cfg.AllowVerificationExec,
+			SigningKeyID:          cfg.SigningKeyID,
+			SigningKey:            cfg.SigningKey,
+			BudgetKey:             cfg.BudgetKey,
+			Timeout:               cfg.Timeout,
+			Now:                   cfg.Now,
+		},
+	}
+
+	var closeOnce sync.Once
+	cleanup := func() {
+		closeOnce.Do(func() {
+			for i := len(cleanups) - 1; i >= 0; i-- {
+				if cleanups[i] != nil {
+					cleanups[i]()
+				}
+			}
+		})
+	}
+	return mod, cleanup, nil
+}
+
+func defaultArmScrubber(s *credentials.Scrubber, r *credentials.Resolver) {
+	if s == nil {
+		return
+	}
+	if r == nil {
+		r = credentials.NewResolver()
+	}
+	s.WatchAll(r)
+}
