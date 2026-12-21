@@ -1032,6 +1032,27 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		maxTurns = codingagent.MaxClaudeTurnsBound
 	}
 
+	var (
+		proxy    *accountingProxy
+		extraEnv []string
+		baseURL  string
+	)
+	if upstream := effectiveLocalBaseURL(req); upstream != "" {
+		proxy, err = startAccountingProxy(epCtx, accountingProxyConfig{
+			UpstreamBaseURL: upstream,
+			MaxSteps:        req.MaxSteps,
+			Temperature:     req.Temperature,
+			Seed:            req.Seed,
+			TopP:            req.TopP,
+		})
+		if err != nil {
+			return DriverOutcome{}, fmt.Errorf("harness claude: %w", err)
+		}
+		defer func() { _ = proxy.Close() }()
+		baseURL = proxy.URL()
+		extraEnv = []string{"ANTHROPIC_BASE_URL=" + baseURL}
+	}
+
 	started := time.Now()
 	sess, err := codingagent.StartClaude(epCtx, codingagent.Options{
 		Provider: "claude",
@@ -1040,6 +1061,8 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		Mode:     "preapproved",
 		MaxTurns: maxTurns,
 		Model:    req.Model,
+		BaseURL:  baseURL,
+		ExtraEnv: extraEnv,
 	})
 	if err != nil {
 		out := newMissingDriverOutcome()
@@ -1048,6 +1071,7 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		out.Finished = false
 		out.StopReason = "start_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 	defer func() { _, _ = sess.Close() }()
@@ -1060,6 +1084,7 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		out.Finished = false
 		out.StopReason = "init_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 
@@ -1071,10 +1096,16 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		out.Finished = false
 		out.StopReason = "turn_start_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 
-	return drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
+	out, err := drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
+	if err != nil {
+		return out, err
+	}
+	proxy.MergeInto(&out)
+	return out, nil
 }
 
 // CodexDriver reuses Manvi's managed codingagent.Codex adapter with
@@ -1103,6 +1134,30 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 	epCtx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
 
+	var (
+		proxy    *accountingProxy
+		extraEnv []string
+		baseURL  string
+	)
+	if upstream := effectiveLocalBaseURL(req); upstream != "" {
+		proxy, err = startAccountingProxy(epCtx, accountingProxyConfig{
+			UpstreamBaseURL: upstream,
+			MaxSteps:        req.MaxSteps,
+			Temperature:     req.Temperature,
+			Seed:            req.Seed,
+			TopP:            req.TopP,
+		})
+		if err != nil {
+			return DriverOutcome{}, fmt.Errorf("harness codex: %w", err)
+		}
+		defer func() { _ = proxy.Close() }()
+		baseURL = proxy.URL()
+		extraEnv = []string{
+			"OPENAI_BASE_URL=" + baseURL,
+			"OPENAI_API_BASE=" + baseURL,
+		}
+	}
+
 	started := time.Now()
 	sess, err := codingagent.StartCodex(epCtx, codingagent.Options{
 		Provider: "codex",
@@ -1110,6 +1165,8 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 		Cwd:      absSandbox,
 		Mode:     "preapproved",
 		Model:    req.Model,
+		BaseURL:  baseURL,
+		ExtraEnv: extraEnv,
 	})
 	if err != nil {
 		out := newMissingDriverOutcome()
@@ -1118,6 +1175,7 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 		out.Finished = false
 		out.StopReason = "start_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 	defer func() { _, _ = sess.Close() }()
@@ -1130,6 +1188,7 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 		out.Finished = false
 		out.StopReason = "init_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 
@@ -1141,10 +1200,16 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 		out.Finished = false
 		out.StopReason = "turn_start_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 
-	return drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
+	out, err := drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
+	if err != nil {
+		return out, err
+	}
+	proxy.MergeInto(&out)
+	return out, nil
 }
 
 func drainManagedSession(
@@ -1369,10 +1434,28 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 			return DriverOutcome{}, fmt.Errorf("harness %s: %w", d.DriverName, err)
 		}
 	}
-	prompt := buildExternalPrompt(req.Task)
+	proxyReq := req
+	var proxy *accountingProxy
+	if upstream := effectiveLocalBaseURL(req); upstream != "" {
+		proxy, err = startAccountingProxy(ctx, accountingProxyConfig{
+			UpstreamBaseURL: upstream,
+			MaxSteps:        req.MaxSteps,
+			Temperature:     req.Temperature,
+			Seed:            req.Seed,
+			TopP:            req.TopP,
+		})
+		if err != nil {
+			return DriverOutcome{}, fmt.Errorf("harness %s: %w", d.DriverName, err)
+		}
+		defer func() { _ = proxy.Close() }()
+		proxyReq.BaseURL = proxy.URL()
+		proxyReq.ResolvedLocal.BaseURL = proxy.URL()
+	}
+
+	prompt := buildExternalPrompt(proxyReq.Task)
 	var args []string
 	if d.BuildArgs != nil {
-		args = d.BuildArgs(req, prompt)
+		args = d.BuildArgs(proxyReq, prompt)
 	} else {
 		args = []string{prompt}
 	}
@@ -1383,11 +1466,14 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 	// childenv.Inherit() with withheld keys filtered out.
 	var env []string
 	if d.BuildEnv != nil {
-		if extra := d.BuildEnv(req); len(extra) > 0 {
+		if extra := d.BuildEnv(proxyReq); len(extra) > 0 {
 			env = mergeNonCredentialEnv(childenv.Inherit(), extra)
 		}
 	}
-	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
+	res := runSubprocessWithEnv(ctx, bin, args, proxyReq.SandboxDir, proxyReq.Timeout, env)
+	if proxy != nil {
+		_ = proxy.Close()
+	}
 	out := newMissingDriverOutcome()
 	out.WallS = res.wallS
 	out.ExitCode = res.exitCode
@@ -1398,7 +1484,10 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 	if res.errMsg != "" {
 		out.Errors = append(out.Errors, res.errMsg)
 	}
-	parseGenericCLIMetrics(res.stdout, res.stderr, &out)
+	proxy.MergeInto(&out)
+	parsed := newMissingDriverOutcome()
+	parseGenericCLIMetrics(res.stdout, res.stderr, &parsed)
+	mergeFallbackOutcome(&out, parsed)
 	return out, nil
 }
 

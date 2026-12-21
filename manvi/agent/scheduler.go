@@ -182,6 +182,7 @@ func (l *Loop) isOpaqueCall(call llm.ToolCallBlock) bool {
 
 type segmentEntry struct {
 	call                llm.ToolCallBlock
+	normalizedArgs      []byte
 	refusal             string
 	task                *schedTask
 	isBatch             bool
@@ -228,7 +229,7 @@ func (l *Loop) dispatchSingleOpaque(ctx context.Context, out *Outcome, tally *st
 // Disjoint reads and disjoint mutations below RepeatLimit remain in the same
 // wave so non-conflicting operations continue to overlap on the worker pool.
 func (l *Loop) callNeedsNewWave(call llm.ToolCallBlock, waveMutationAccess []tools.PathAccess) bool {
-	if l.repeats.count(call.Name, call.Arguments) >= RepeatLimit {
+	if l.repeats.count(call.Name, l.normalizeTopLevelArgs(call.Name, call.Arguments)) >= RepeatLimit {
 		return true
 	}
 	if call.Name == tools.BatchToolName {
@@ -343,10 +344,12 @@ func (l *Loop) dispatchWave(ctx context.Context, out *Outcome, tally *stepTally,
 		}
 		entries = append(entries, segmentEntry{call: call})
 		entry := &entries[len(entries)-1]
-		if _, refusal, ok := l.admitCall(out, tally, scopeTopLevel, "", call.Name, call.Arguments); !ok {
+		normalizedArgs, refusal, ok := l.admitCall(out, tally, scopeTopLevel, "", call.Name, call.Arguments)
+		if !ok {
 			entry.refusal = refusal
 			continue
 		}
+		entry.normalizedArgs = normalizedArgs
 
 		if call.Name == tools.BatchToolName {
 			entry.isBatch = true
@@ -510,7 +513,7 @@ func (l *Loop) dispatchWave(ctx context.Context, out *Outcome, tally *stepTally,
 			if entry.task.result.SchemaError {
 				tally.schemaErrors++
 			}
-			l.account(out, tally, call.Name, call.Arguments, entry.task.result)
+			l.account(out, tally, call.Name, entry.normalizedArgs, entry.task.result)
 		case schedTaskAbandoned:
 			if l.progress.isMutating(call.Name) {
 				out.Mutated = true

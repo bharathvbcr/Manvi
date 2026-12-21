@@ -69,7 +69,9 @@ func extractFallbackToolCalls(rawText string, tools []llm.ToolSchema) (string, [
 	return extractFallbackToolCallsWithIDs(rawText, tools, nil, "")
 }
 
-func extractFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idGen *callIDGenerator, stop llm.StopReason) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
+// extractTaggedFallbackToolCallsWithIDs recovers only explicit <tool_call>
+// blocks (Hermes JSON or Qwen XML) from rawText, skipping markdown fenced JSON.
+func extractTaggedFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idGen *callIDGenerator, stop llm.StopReason) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
 	trimmed := strings.TrimSpace(rawText)
 	if trimmed == "" {
 		return rawText, nil, nil, FallbackNone
@@ -95,6 +97,19 @@ func extractFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idG
 				})
 			}
 		}
+		return cleaned, blocks, malformed, format
+	}
+
+	return rawText, nil, nil, FallbackNone
+}
+
+func extractFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idGen *callIDGenerator, stop llm.StopReason) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
+	trimmed := strings.TrimSpace(rawText)
+	if trimmed == "" {
+		return rawText, nil, nil, FallbackNone
+	}
+
+	if cleaned, blocks, malformed, format := extractTaggedFallbackToolCallsWithIDs(trimmed, tools, idGen, stop); len(blocks) > 0 || len(malformed) > 0 {
 		return cleaned, blocks, malformed, format
 	}
 

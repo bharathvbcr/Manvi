@@ -203,6 +203,7 @@ type schemaNode struct {
 	properties          map[string]*schemaNode
 	patternProperties   []patternProp
 	required            []string
+	dependentRequired   map[string][]string
 	hasAdditionalProps  bool
 	additionalPropsBool *bool
 	additionalPropsNode *schemaNode
@@ -435,6 +436,30 @@ func (c *compiler) compileObjectSchema(node *schemaNode, obj map[string]any, ptr
 			req = append(req, s)
 		}
 		node.required = req
+	}
+
+	if depReqRaw, ok := obj["dependentRequired"]; ok {
+		depMap, ok := depReqRaw.(map[string]any)
+		if !ok {
+			return fmt.Errorf("dependentRequired at %s must be an object", ptr)
+		}
+		depReq := make(map[string][]string, len(depMap))
+		for k, rawList := range depMap {
+			arr, ok := rawList.([]any)
+			if !ok {
+				return fmt.Errorf("dependentRequired[%q] at %s must be an array", k, ptr)
+			}
+			reqs := make([]string, 0, len(arr))
+			for _, item := range arr {
+				s, ok := item.(string)
+				if !ok {
+					return fmt.Errorf("dependentRequired[%q] entries at %s must be strings", k, ptr)
+				}
+				reqs = append(reqs, s)
+			}
+			depReq[k] = reqs
+		}
+		node.dependentRequired = depReq
 	}
 
 	if addRaw, ok := obj["additionalProperties"]; ok {
@@ -1100,23 +1125,30 @@ func isExactBase10IntString(s string) bool {
 	return true
 }
 
-func (n *schemaNode) normalize(v any, extraRequired map[string]bool) (any, bool) {
-	return n.normalizeWithSeen(v, extraRequired, nil)
+func (n *schemaNode) normalize(v any, extraPolicy *objectNullPolicy) (any, bool) {
+	return n.normalizeWithSeen(v, extraPolicy, nil)
 }
 
-func (n *schemaNode) normalizeWithSeen(v any, extraRequired map[string]bool, seen map[*schemaNode]bool) (any, bool) {
+func (n *schemaNode) normalizeWithSeen(v any, extraPolicy *objectNullPolicy, seen map[*schemaNode]bool) (any, bool) {
 	if n == nil || n.boolSchema != nil || seen[n] {
 		return v, false
 	}
 	cur := v
 	changed := false
 
-	// Collect effective required keys across this node, $ref, allOf, and
-	// unambiguous nullable unions so an optional-null strip never drops a field
-	// required by a sibling branch.
-	var reqSet map[string]bool
+	// Collect effective object null policy across this node, $ref, allOf, and
+	// unambiguous nullable unions so optional-null stripping respects required
+	// keys, minProperties, combinators, conditionals, and dependentRequired from
+	// sibling branches.
+	var policy objectNullPolicy
+	var policyPtr *objectNullPolicy
 	if _, isObj := cur.(map[string]any); isObj {
-		reqSet = collectRequired(n, extraRequired, nil)
+		if extraPolicy != nil {
+			policy = *extraPolicy
+		} else {
+			policy = collectObjectNullPolicy(n)
+		}
+		policyPtr = &policy
 	}
 
 	nextSeen := seen
@@ -1129,7 +1161,7 @@ func (n *schemaNode) normalizeWithSeen(v any, extraRequired map[string]bool, see
 	}
 
 	if n.ref != nil {
-		if next, ok := n.ref.normalizeWithSeen(cur, reqSet, nextSeen); ok {
+		if next, ok := n.ref.normalizeWithSeen(cur, policyPtr, nextSeen); ok {
 			cur = next
 			changed = true
 		}
@@ -1137,7 +1169,7 @@ func (n *schemaNode) normalizeWithSeen(v any, extraRequired map[string]bool, see
 
 	switch tv := cur.(type) {
 	case map[string]any:
-		if next, ok := n.normalizeObject(tv, reqSet); ok {
+		if next, ok := n.normalizeObject(tv, policy); ok {
 			cur = next
 			changed = true
 		}
@@ -1158,7 +1190,7 @@ func (n *schemaNode) normalizeWithSeen(v any, extraRequired map[string]bool, see
 	// Recurse into unambiguous allOf branches while skipping ambiguous oneOf,
 	// anyOf, not, and conditional if/then/else branches.
 	for _, sub := range n.allOf {
-		if next, ok := sub.normalizeWithSeen(cur, reqSet, nextSeen); ok {
+		if next, ok := sub.normalizeWithSeen(cur, policyPtr, nextSeen); ok {
 			cur = next
 			changed = true
 		}
@@ -1168,7 +1200,7 @@ func (n *schemaNode) normalizeWithSeen(v any, extraRequired map[string]bool, see
 	// nullable anyOf or oneOf wrapper when not/if/then/else are absent and only
 	// one of anyOf or oneOf is present.
 	if unwrapped, _, ok := n.unwrapNullableUnion(); ok {
-		if next, ok := unwrapped.normalizeWithSeen(cur, reqSet, nextSeen); ok {
+		if next, ok := unwrapped.normalizeWithSeen(cur, policyPtr, nextSeen); ok {
 			cur = next
 			changed = true
 		}
@@ -1181,48 +1213,76 @@ func (n *schemaNode) hasAmbiguousCombinator() bool {
 	return len(n.oneOf) > 0 || len(n.anyOf) > 0 || n.not != nil || n.ifS != nil || n.thenS != nil || n.elseS != nil
 }
 
-func collectRequired(n *schemaNode, base map[string]bool, seen map[*schemaNode]bool) map[string]bool {
-	if n == nil || n.boolSchema != nil || seen[n] {
-		return base
-	}
-	if n.ref != nil || len(n.allOf) > 0 || len(n.anyOf) > 0 || len(n.oneOf) > 0 {
-		if seen == nil {
-			seen = make(map[*schemaNode]bool)
-		}
-		seen[n] = true
-		defer delete(seen, n)
-	}
-	out := base
-	add := func(keys []string) {
-		if len(keys) == 0 {
+type objectNullPolicy struct {
+	required             map[string]bool
+	minProperties        int
+	disableNullStripping bool
+}
+
+func collectObjectNullPolicy(n *schemaNode) objectNullPolicy {
+	var out objectNullPolicy
+	visited := make(map[*schemaNode]bool)
+	var walk func(cur *schemaNode)
+	walk = func(cur *schemaNode) {
+		if cur == nil || cur.boolSchema != nil || visited[cur] {
 			return
 		}
-		if out == nil {
-			out = make(map[string]bool, len(keys))
+		visited[cur] = true
+		if len(cur.required) > 0 {
+			if out.required == nil {
+				out.required = make(map[string]bool, len(cur.required))
+			}
+			for _, k := range cur.required {
+				out.required[k] = true
+			}
 		}
-		for _, k := range keys {
-			out[k] = true
+		if cur.hasMinProperties && cur.minProperties > out.minProperties {
+			out.minProperties = cur.minProperties
+		}
+		unwrapped, _, isNullableUnion := cur.unwrapNullableUnion()
+		if (!isNullableUnion && (len(cur.anyOf) > 0 || len(cur.oneOf) > 0)) ||
+			cur.not != nil ||
+			cur.ifS != nil || cur.thenS != nil || cur.elseS != nil ||
+			len(cur.dependentRequired) > 0 {
+			out.disableNullStripping = true
+		}
+		if cur.ref != nil {
+			walk(cur.ref)
+		}
+		for _, sub := range cur.allOf {
+			walk(sub)
+		}
+		if isNullableUnion {
+			walk(unwrapped)
 		}
 	}
-	add(n.required)
-	if n.ref != nil {
-		out = collectRequired(n.ref, out, seen)
-	}
-	for _, sub := range n.allOf {
-		out = collectRequired(sub, out, seen)
-	}
-	if unwrapped, _, ok := n.unwrapNullableUnion(); ok {
-		out = collectRequired(unwrapped, out, seen)
-	}
+	walk(n)
 	return out
 }
 
-func (n *schemaNode) normalizeObject(obj map[string]any, reqSet map[string]bool) (map[string]any, bool) {
+func (n *schemaNode) normalizeObject(obj map[string]any, policy objectNullPolicy) (map[string]any, bool) {
 	if len(obj) == 0 {
 		return obj, false
 	}
 	if len(n.properties) == 0 && len(n.patternProperties) == 0 && n.additionalPropsNode == nil {
 		return obj, false
+	}
+
+	allowNullStrip := !policy.disableNullStripping
+	if allowNullStrip && policy.minProperties > 0 {
+		candidateNulls := 0
+		for k, val := range obj {
+			if val != nil || policy.required[k] {
+				continue
+			}
+			propSchema := n.propertySchemaForNormalize(k)
+			if shouldStripOptionalNull(propSchema) {
+				candidateNulls++
+			}
+		}
+		if len(obj)-candidateNulls < policy.minProperties {
+			allowNullStrip = false
+		}
 	}
 
 	var out map[string]any
@@ -1242,7 +1302,7 @@ func (n *schemaNode) normalizeObject(obj map[string]any, reqSet map[string]bool)
 			continue
 		}
 		if val == nil {
-			if !reqSet[k] && shouldStripOptionalNull(propSchema) {
+			if allowNullStrip && !policy.required[k] && shouldStripOptionalNull(propSchema) {
 				ensureCopy()
 				delete(out, k)
 			}
@@ -1382,19 +1442,43 @@ func coerceScalarString(s string, types []string) (any, bool) {
 		if !ok {
 			return s, false
 		}
-		r, ok := toRat(num)
-		if !ok {
-			return s, false
+		numStr := string(num)
+		if allowInt && canExpandIntCoercion(numStr) {
+			if r, ok := toRat(num); ok && r.IsInt() {
+				intVal := r.Num()
+				if intVal.BitLen() <= maxCoerceIntBits {
+					expanded := intVal.String()
+					digits := strings.TrimPrefix(expanded, "-")
+					if len(digits) <= maxCoerceIntDigits {
+						return json.Number(expanded), true
+					}
+				}
+			}
 		}
-		if allowInt && r.IsInt() {
-			return json.Number(r.Num().String()), true
-		}
-		if allowNum {
+		if allowNum && safeDecimalExponent(numStr) {
 			return num, true
 		}
 	}
 
 	return s, false
+}
+
+const (
+	maxCoerceIntExponent = 30
+	maxCoerceIntDigits   = 64
+	maxCoerceIntBits     = 216
+)
+
+func canExpandIntCoercion(s string) bool {
+	idx := strings.IndexAny(s, "eE")
+	if idx < 0 {
+		return len(s) <= 4096
+	}
+	exp, err := strconv.Atoi(s[idx+1:])
+	if err != nil {
+		return false
+	}
+	return exp >= -maxCoerceIntExponent && exp <= maxCoerceIntExponent
 }
 
 func (n *schemaNode) validate(v any, loc []string) []*ValidationError {

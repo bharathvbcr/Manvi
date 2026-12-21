@@ -1253,9 +1253,7 @@ func TestClaudeSandboxEffectiveAndSingleOwnerCoordination(t *testing.T) {
 		if rErr != nil {
 			t.Fatal(rErr)
 		}
-		oldMarker := claudeContainerMarkerPresent
-		t.Cleanup(func() { claudeContainerMarkerPresent = oldMarker })
-		claudeContainerMarkerPresent = func() bool { return true }
+		sandbox.StubOuterContainerMarkerForTest(t, true)
 
 		t.Setenv("WAYLODE_EGRESS_MODE", "deny_all")
 		s, err := startClaude(t.Context(), Options{Program: bin, Cwd: root, Mode: "ask"}, fixtureArgs("normal"))
@@ -1272,6 +1270,50 @@ func TestClaudeSandboxEffectiveAndSingleOwnerCoordination(t *testing.T) {
 		eff := s.Effective()
 		if eff.Sandbox.Type != "workspaceWrite" || eff.Sandbox.NetworkAccess {
 			t.Fatalf("unexpected container sandbox: %+v", eff.Sandbox)
+		}
+	})
+
+	t.Run("V2-06: bare host rejects spoofed container env vars instead of skipping settings", func(t *testing.T) {
+		root, rErr := filepath.EvalSymlinks(t.TempDir())
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		sandbox.StubOuterContainerMarkerForTest(t, false)
+		t.Setenv("MANVI_CLAUDE_SANDBOX", "")
+
+		cases := []struct {
+			name    string
+			owner   string
+			posture string
+		}{
+			{name: "spoofed WAYLODE_SANDBOX_OWNER=oci_container", owner: string(sandbox.OwnerOCIContainer)},
+			{name: "spoofed WAYLODE_SANDBOX_OWNER=apple_microvm", owner: string(sandbox.OwnerAppleMicroVM)},
+			{name: "spoofed WAYLODE_ISOLATION_POSTURE=container", posture: string(sandbox.PostureContainer)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("WAYLODE_SANDBOX_OWNER", tc.owner)
+				t.Setenv("WAYLODE_ISOLATION_POSTURE", tc.posture)
+				_, _, owner, err := resolveClaudeIsolation(t.Context(), root, "edit", claudeArgs("acceptEdits", "s1"), envOverrides{})
+				if err == nil {
+					t.Fatalf("V2-06: expected fail-closed error on bare host for %s, got owner=%q", tc.name, owner)
+				}
+			})
+		}
+	})
+
+	t.Run("contained posture in bypass mode on bare host fails closed", func(t *testing.T) {
+		root, rErr := filepath.EvalSymlinks(t.TempDir())
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		sandbox.StubOuterContainerMarkerForTest(t, false)
+		t.Setenv("WAYLODE_ISOLATION_POSTURE", string(sandbox.PostureContained))
+		t.Setenv("WAYLODE_SANDBOX_OWNER", "")
+		t.Setenv("MANVI_CLAUDE_SANDBOX", "")
+
+		if _, _, owner, err := resolveClaudeIsolation(t.Context(), root, "bypass", claudeArgs("bypassPermissions", "s1"), envOverrides{}); err == nil {
+			t.Fatalf("expected fail-closed error for contained claude in bypass mode on bare host, got owner=%q", owner)
 		}
 	})
 }
