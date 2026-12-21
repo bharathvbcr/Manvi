@@ -269,6 +269,9 @@ func (e *Entry) marker(g Glyphs) string {
 	return g.Bullet
 }
 
+// neverGrantable tells the operator that no override can clear a hard denial.
+const neverGrantable = "this rule is never grantable; change the approach"
+
 // Summary is the single line an entry collapses to.
 func (e *Entry) Summary(th Theme, width int) render.Line {
 	g := th.Glyphs()
@@ -283,6 +286,12 @@ func (e *Entry) Summary(th Theme, width int) render.Line {
 		head = "result"
 	case ui.KindPolicy:
 		head = ev.Rule
+		if head == "" {
+			head = "policy"
+			if len(ev.Degraded) > 0 {
+				head = "degraded"
+			}
+		}
 	case ui.KindText:
 		head = "assistant"
 	case ui.KindReasoning:
@@ -314,7 +323,20 @@ func (e *Entry) Summary(th Theme, width int) render.Line {
 		line = line.Append("["+ev.Agent+"] ", th.Subtle())
 	}
 	line = line.Append(head+"  ", st)
-	line = line.Append(summaryBody(e.text(), width), th.Muted())
+	text := e.text()
+	if ev.Kind == ui.KindPolicy && strings.TrimSpace(text) == "" {
+		// A decision with no reason still says what it is about: a rule-less
+		// one drew a blank row.
+		switch deg := visibleDegraded(ev); {
+		case len(deg) == 1:
+			text = deg[0]
+		case len(deg) > 1:
+			text = fmt.Sprintf("%d caveats", len(deg))
+		case ev.Demoted != "":
+			text = "allowed by " + ev.Demoted
+		}
+	}
+	line = line.Append(summaryBody(text, width), th.Muted())
 	return line.Truncate(width)
 }
 
@@ -737,9 +759,15 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		if ev.Rule != "" && ev.Severity != "" {
 			note += " (" + ev.Severity + ")"
 		}
-		out = append(out, trailed(render.WrapText(ev.Text, body, th.Status(e.Status())), note, th, body)...)
+		if strings.TrimSpace(ev.Text) != "" || note != "" {
+			shown, rest := capRendered(ev.Text)
+			out = append(out, trailed(render.WrapText(shown, body, th.Status(e.Status())), note, th, body)...)
+			if rest != "" {
+				addWrapped(omittedMarker(rest), th.Subtle())
+			}
+		}
 		if ev.Severity == "hard" {
-			addWrapped("this rule is never grantable; change the approach", th.Subtle())
+			addWrapped(neverGrantable, th.Subtle())
 		}
 
 	case ui.KindApproval:
@@ -828,10 +856,21 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 		addWrapped(fmt.Sprintf("cleared by %s (%s) — not a clean pass", ev.GrantID, ev.GrantedBy),
 			th.Status(StatusGranted))
 	}
-	if len(ev.Degraded) > 0 {
+	if deg := visibleDegraded(ev); len(deg) > 0 {
 		// Printing nothing here is what would make an unexamined result look
-		// examined, so it is never folded away and never truncated to a count.
-		out = append(out, qualList("checks that did not run", ev.Degraded, th, body, th.Status(StatusDegraded))...)
+		// examined, so it is never hidden. A folded notice, report or rule-less
+		// decision states how many checks did not run; unfolding names each.
+		folds := ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport || ev.Kind == ui.KindPolicy && ev.Rule == ""
+		if folds && e.Folded && verboseDegraded(deg) {
+			unit := "caveats"
+			if len(deg) == 1 {
+				unit = "caveat"
+			}
+			addWrapped(fmt.Sprintf("checks that did not run: %d %s (%s details)", len(deg), unit, th.Glyphs().Collapsed),
+				th.Status(StatusDegraded))
+		} else {
+			out = append(out, qualList("checks that did not run", deg, th, body, th.Status(StatusDegraded))...)
+		}
 	}
 	weak := ev.Weakened
 	if ev.Kind == ui.KindSessionStart {

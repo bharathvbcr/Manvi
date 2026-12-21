@@ -24,6 +24,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
 )
@@ -109,6 +110,29 @@ func beyondPosture(posture string, weak []string) []string {
 	return out
 }
 
+// beyondPostureDegraded mirrors tui.beyondPostureDegraded: under yolo the
+// posture reason already says hard rules are off, so their marker is not also
+// counted as a check that could not run. DegradedChecks still lists it.
+func beyondPostureDegraded(posture string, degraded []string) []string {
+	if posture != flags.PostureYolo {
+		return degraded
+	}
+	out := make([]string, 0, len(degraded))
+	for _, d := range degraded {
+		if !ui.IsOnlyHardRulesDisabled([]string{d}) {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func countNoun(n int, noun string) string {
+	if n != 1 {
+		noun += "s"
+	}
+	return fmt.Sprintf("%d %s", n, noun)
+}
+
 // BuildGovernanceSummary computes the authoritative cross-surface governance
 // summary matching tui.Status.StrictSummary verbatim.
 func BuildGovernanceSummary(
@@ -123,13 +147,13 @@ func BuildGovernanceSummary(
 		reasons = append(reasons, effect.Short)
 	}
 	if weak := beyondPosture(postureTier, weakenedFlags); len(weak) > 0 {
-		reasons = append(reasons, fmt.Sprintf("%d safety flag(s) off default", len(weak)))
+		reasons = append(reasons, countNoun(len(weak), "safety flag")+" off default")
 	}
-	if len(degradedChecks) > 0 {
-		reasons = append(reasons, fmt.Sprintf("%d check(s) could not run", len(degradedChecks)))
+	if deg := beyondPostureDegraded(postureTier, degradedChecks); len(deg) > 0 {
+		reasons = append(reasons, countNoun(len(deg), "check")+" could not run")
 	}
 	if activeGrantCount > 0 {
-		reasons = append(reasons, fmt.Sprintf("%d override(s) applied", activeGrantCount))
+		reasons = append(reasons, countNoun(activeGrantCount, "override")+" applied")
 	}
 
 	weakCopy := make([]string, len(weakenedFlags))

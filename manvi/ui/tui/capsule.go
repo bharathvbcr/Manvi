@@ -164,18 +164,21 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 func (c *workCapsule) countTool(e *Entry, succeeded bool) {
 	name := strings.TrimPrefix(e.Event.Tool, toolPrefix)
 	switch name {
-	case "read_file", "list_dir", "get_diff", "graph_context":
+	case "read_file", "list_dir", "get_diff", "graph_context",
+		"dev_inspect", "policy_check_write", "policy_check_command",
+		"get_gaps", "get_next_actions", "list_artifacts", "get_task", "next_task":
 		c.reads++
-	case "patch_file", "write_file", "delete_file":
+	case "patch_file", "write_file", "delete_file", "create_artifact", "update_artifact":
 		c.edits++
 		if succeeded {
 			added, removed := e.editStats(name)
 			c.added += added
 			c.removed += removed
 		}
-	case "exec_command":
+	case "exec_command", "pr_sync", "pr_cluster", "pr_plan", "pr_execute":
 		c.runs++
-	case "grep", "find_files", "graph_query", "search_tools":
+	case "grep", "find_files", "graph_query", "search_tools",
+		"code", "code_extended", "code_dead":
 		c.searches++
 	case "spawn_subagents", "invoke_subagent":
 		// Subagents are counted in c.subagents; keep tool count clean if none forwarded yet.

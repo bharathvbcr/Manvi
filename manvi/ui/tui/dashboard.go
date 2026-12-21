@@ -293,8 +293,8 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 			meta = meta.Append(g.Granted+" "+itoa(v.Status.Grants)+" granted  ",
 				rowStyle(render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Bold}))
 		}
-		if len(v.Status.Degraded) > 0 {
-			meta = meta.Append(g.Degraded+" "+itoa(len(v.Status.Degraded))+" unrun  ",
+		if deg := beyondPostureDegraded(v.Status.Posture, v.Status.Degraded); len(deg) > 0 {
+			meta = meta.Append(g.Degraded+" "+itoa(len(deg))+" unrun  ",
 				rowStyle(th.Status(StatusDegraded)))
 		}
 		if !v.Activity().IsZero() {
@@ -349,9 +349,8 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	}
 	lines = append(lines, postureLine)
 
-	if len(st.Degraded) > 0 {
-		lines = append(lines, render.Styled("Unrun    ", th.Subtle()).
-			Append(strings.Join(st.Degraded, ", "), th.Status(StatusDegraded)))
+	if deg := beyondPostureDegraded(st.Posture, st.Degraded); len(deg) > 0 {
+		lines = append(lines, render.WrapText("Unrun: "+strings.Join(deg, ", "), pane.W, th.Status(StatusDegraded))...)
 	}
 
 	lines = append(lines, render.Line{})

@@ -5,8 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
 func TestAdvisoryDemotionCollapsesIntoCapsuleHeaderAndSingleCompactLine(t *testing.T) {
@@ -99,8 +101,8 @@ func TestAdvisoryDemotionCollapsesIntoCapsuleHeaderAndSingleCompactLine(t *testi
 	if strings.Contains(expanded, "Shell commands require an active task lease") {
 		t.Fatalf("expanded capsule still expands verbose advisory prose before unfolding:\n%s", expanded)
 	}
-	if got := strings.Count(expanded, "command.no_lease (soft)"); got != 3 {
-		t.Fatalf("expanded capsule showed %d advisory rows, want 3:\n%s", got, expanded)
+	if strings.Count(expanded, "command.no_lease") != 1 || !strings.Contains(expanded, "command.no_lease · allowed by policy ×3") {
+		t.Fatalf("expanded capsule should group the 3 advisories on one counted row:\n%s", expanded)
 	}
 
 	// Unfolding an individual advisory Policy entry reveals its full reason.
@@ -241,5 +243,261 @@ func TestYoloHardRulesDisabledQualificationsCollapseIntoCapsuleNotPinned(t *test
 	pinned := strings.Join(renderAllRows(s2, th, 100), "\n")
 	if !strings.Contains(pinned, "secret_scan") {
 		t.Fatalf("real degraded check was not pinned:\n%s", pinned)
+	}
+}
+
+func TestCodeGraphDegradedPolicyFoldsToSingleRowAndUnfolds(t *testing.T) {
+	th := unicodeDark()
+	s := NewScrollback()
+	s.StackWork = true
+
+	caveats := []string{
+		"code graph answer truncated",
+		"code graph walk incomplete",
+		"code graph index is stale",
+		"code graph index is degraded",
+	}
+
+	s.Append(ui.Event{Kind: ui.KindTurnStart, Text: "inspect graph"})
+	s.Append(ui.Event{Kind: ui.KindToolStart, Tool: "devcouncil_map_query", Arguments: []byte(`{"query":"ranker"}`)})
+	s.Append(ui.Event{Kind: ui.KindPolicy, Degraded: caveats})
+	s.Append(ui.Event{Kind: ui.KindToolResult, Text: "found 3 symbols\n"})
+	s.Append(ui.Event{Kind: ui.KindText, Text: "Done."})
+
+	collapsed := strings.Join(renderAllRows(s, th, 100), "\n")
+	if !strings.Contains(collapsed, "checks that did not run: 4 caveats") {
+		t.Fatalf("collapsed code-graph degraded policy should fold to one summary row:\n%s", collapsed)
+	}
+	for _, c := range caveats {
+		if strings.Contains(collapsed, c) {
+			t.Fatalf("collapsed transcript dumped raw caveat %q:\n%s", c, collapsed)
+		}
+	}
+
+	// Unfolding the pinned KindPolicy entry must reveal all 4 caveats.
+	policyIdx := -1
+	for i, e := range s.entries {
+		if e.Event.Kind == ui.KindPolicy {
+			policyIdx = i
+			break
+		}
+	}
+	if policyIdx < 0 {
+		t.Fatal("could not find KindPolicy entry")
+	}
+	s.selected = policyIdx
+	s.selectedHeader = false
+	if !s.ToggleFold() {
+		t.Fatal("multi-caveat degraded KindPolicy entry should be foldable")
+	}
+	unfolded := strings.Join(rowsOf(s.entries[policyIdx], th, 100), "\n")
+	for _, c := range caveats {
+		if !strings.Contains(unfolded, c) {
+			t.Fatalf("unfolded entry missing caveat %q:\n%s", c, unfolded)
+		}
+	}
+}
+
+func TestStrictSummaryDoesNotDoubleCountYoloHardRulesDisabled(t *testing.T) {
+	// Standing yolo hard-rules-disabled marker is already explained by the yolo
+	// posture banner; StrictSummary must not double-count it as "1 check could not run".
+	yoloOnly := Status{
+		Posture:  flags.PostureYolo,
+		Degraded: []string{"policy.hard_rules.disabled"},
+	}
+	strict, why := yoloOnly.StrictSummary()
+	if strict {
+		t.Fatal("yolo status reported strict=true")
+	}
+	if strings.Contains(why, "could not run") {
+		t.Fatalf("yolo StrictSummary double-counted policy.hard_rules.disabled: %q", why)
+	}
+
+	// When an unexpected degraded check also occurs under yolo, only the
+	// unexpected check is counted.
+	yoloPlusReal := Status{
+		Posture:  flags.PostureYolo,
+		Degraded: []string{"policy.hard_rules.disabled", "secret_scan"},
+	}
+	_, why = yoloPlusReal.StrictSummary()
+	if !strings.Contains(why, "1 check could not run") {
+		t.Fatalf("yolo StrictSummary should report 1 real unrun check, got: %q", why)
+	}
+
+	// Under non-yolo posture, policy.hard_rules.disabled is unexpected and must still be reported.
+	devDegraded := Status{
+		Posture:  flags.PostureDev,
+		Degraded: []string{"policy.hard_rules.disabled"},
+	}
+	_, why = devDegraded.StrictSummary()
+	if !strings.Contains(why, "1 check could not run") {
+		t.Fatalf("dev StrictSummary should report unexpected hard_rules.disabled, got: %q", why)
+	}
+}
+
+func TestCodeGraphAndPolicyToolsCategorizedInCapsuleAndActivity(t *testing.T) {
+	cases := []struct {
+		tool string
+		args string
+		want string
+	}{
+		{"devcouncil_code", `{"query":"ranker"}`, "Querying code graph:"},
+		{"devcouncil_dev_inspect", `{"target":"lease"}`, "Inspecting lease"},
+		{"devcouncil_policy_check_command", `{"command":"go test"}`, "Checking command policy for go test"},
+		{"devcouncil_get_gaps", `{"task_id":"T-1"}`, "Checking verification gaps T-1"},
+		{"devcouncil_create_artifact", `{"name":"plan.md"}`, "Creating artifact plan.md"},
+		{"devcouncil_pr_sync", `{}`, "Syncing PRs from GitHub"},
+	}
+	for _, tc := range cases {
+		got := doingPhrase(ui.Event{Kind: ui.KindToolStart, Tool: tc.tool, Arguments: []byte(tc.args)})
+		if strings.HasPrefix(got, "Using devcouncil_") {
+			t.Errorf("doingPhrase(%s) fell back to generic %q", tc.tool, got)
+		}
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("doingPhrase(%s) = %q, want substring %q", tc.tool, got, tc.want)
+		}
+	}
+
+	th := unicodeDark()
+	s := NewScrollback()
+	s.StackWork = true
+	s.Append(ui.Event{Kind: ui.KindTurnStart, Text: "audit"})
+	for _, call := range []struct{ id, tool, args string }{
+		{"c1", "devcouncil_code", `{"query":"ranker"}`},
+		{"c2", "devcouncil_dev_inspect", `{"target":"lease"}`},
+		{"c3", "devcouncil_create_artifact", `{"name":"notes.md"}`},
+		{"c4", "devcouncil_pr_sync", `{}`},
+	} {
+		s.Append(ui.Event{Kind: ui.KindToolStart, CallID: call.id, Tool: call.tool, Arguments: []byte(call.args)})
+		s.Append(ui.Event{Kind: ui.KindToolResult, CallID: call.id, Tool: call.tool, Text: "ok"})
+	}
+	s.Append(ui.Event{Kind: ui.KindText, Text: "All done."})
+
+	rendered := strings.Join(renderAllRows(s, th, 100), "\n")
+	for _, want := range []string{"1 read", "1 search", "1 edit", "1 cmd"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("capsule header missing semantic bucket %q:\n%s", want, rendered)
+		}
+	}
+	if strings.Contains(rendered, "tool") {
+		t.Fatalf("capsule header should not fall back to generic tools count:\n%s", rendered)
+	}
+}
+
+func TestAdvisoryKindPolicyFoldsToSingleRowAndMixedDegradedStripsYoloMarker(t *testing.T) {
+	th := unicodeDark()
+	s := NewScrollback()
+	s.StackWork = true
+
+	s.Append(ui.Event{Kind: ui.KindTurnStart, Text: "check ref"})
+	s.Append(ui.Event{Kind: ui.KindToolStart, CallID: "c1", Tool: "devcouncil_exec_command", Arguments: []byte(`{"command":"git status"}`)})
+	s.Append(ui.Event{
+		Kind:     ui.KindPolicy,
+		Rule:     "ref.changed_between_calls",
+		Severity: "advisory",
+		Text:     "a ref changed between agent calls\nrefs/heads/lane-sec-866 gained external commit 821f320f\nnothing was rolled back",
+	})
+	s.Append(ui.Event{Kind: ui.KindToolResult, CallID: "c1", Tool: "devcouncil_exec_command", Text: "clean"})
+	s.Append(ui.Event{Kind: ui.KindText, Text: "Continuing."})
+
+	collapsed := strings.Join(renderAllRows(s, th, 100), "\n")
+	if !strings.Contains(collapsed, "ref.changed_between_calls (advisory)") {
+		t.Fatalf("folded advisory KindPolicy missing compact header:\n%s", collapsed)
+	}
+	if strings.Contains(collapsed, "nothing was rolled back") {
+		t.Fatalf("folded advisory KindPolicy leaked multi-line body before unfolding:\n%s", collapsed)
+	}
+
+	advIdx := -1
+	for i, e := range s.entries {
+		if e.Event.Kind == ui.KindPolicy && e.Event.Rule == "ref.changed_between_calls" {
+			advIdx = i
+			break
+		}
+	}
+	if advIdx < 0 {
+		t.Fatal("missing advisory KindPolicy entry")
+	}
+	s.selected = advIdx
+	s.selectedHeader = false
+	if !s.ToggleFold() {
+		t.Fatal("multi-line advisory KindPolicy should be foldable")
+	}
+	unfolded := strings.Join(rowsOf(s.entries[advIdx], th, 100), "\n")
+	if !strings.Contains(unfolded, "nothing was rolled back") {
+		t.Fatalf("unfolded advisory KindPolicy missing full body:\n%s", unfolded)
+	}
+
+	// Mixed degraded list strips standing policy.hard_rules.disabled so only real caveats render.
+	mixed := &Entry{Event: ui.Event{
+		Kind:     ui.KindPolicy,
+		Rule:     "verify.check",
+		Severity: "soft",
+		Text:     "verify skipped",
+		Degraded: []string{"policy.hard_rules.disabled", "secret_scan"},
+	}}
+	mixedOut := strings.Join(rowsOf(mixed, th, 100), "\n")
+	if !strings.Contains(mixedOut, "secret_scan") {
+		t.Fatalf("mixed degraded entry missing real caveat:\n%s", mixedOut)
+	}
+	if strings.Contains(mixedOut, "policy.hard_rules.disabled") {
+		t.Fatalf("mixed degraded entry leaked standing yolo marker:\n%s", mixedOut)
+	}
+
+	// Rule-less degraded-only KindPolicy must have a non-empty Summary (no blank row).
+	ruleless := &Entry{Event: ui.Event{
+		Kind:     ui.KindPolicy,
+		Degraded: []string{"secret_scan", "code graph index is stale"},
+	}}
+	if sum := strings.TrimSpace(ruleless.Summary(th, 80).Text()); !strings.Contains(sum, "degraded") || !strings.Contains(sum, "2 caveats") {
+		t.Fatalf("rule-less degraded KindPolicy Summary = %q, want non-empty degraded summary", sum)
+	}
+}
+
+func TestInspectorStepsSkipsRoutinePostureAndInfoWrapsUnrun(t *testing.T) {
+	v := NewAgentView("S1", "session")
+	v.Apply(ui.Event{
+		Kind:     ui.KindSessionStart,
+		Posture:  flags.PostureYolo,
+		Model:    "claude-sonnet",
+		Degraded: []string{"policy.hard_rules.disabled", "code graph index is stale", "code graph walk incomplete"},
+	})
+	v.Apply(ui.Event{Kind: ui.KindTurnStart, Text: "audit"})
+	v.Apply(ui.Event{Kind: ui.KindToolStart, CallID: "c1", Tool: "devcouncil_code", Arguments: []byte(`{"query":"ranker"}`)})
+	v.Apply(ui.Event{Kind: ui.KindPolicy, Degraded: []string{"policy.hard_rules.disabled"}})
+	v.Apply(ui.Event{Kind: ui.KindToolResult, CallID: "c1", Tool: "devcouncil_code", Text: "ok"})
+
+	th := unicodeDark()
+	ins := NewInspector()
+	ins.Open = true
+
+	// Steps tab must show the tool call and skip the routine yolo posture policy row.
+	ins.Tab = TabSteps
+	stepsRect := render.Rect{X: 0, Y: 0, W: 54, H: 18}
+	stepsBuf := render.NewBuffer(54, 18)
+	ins.Draw(stepsBuf, stepsRect, th, v, true)
+	stepsFrame := rectString(stepsBuf, stepsRect)
+	if !strings.Contains(stepsFrame, "Queried code graph:") {
+		t.Fatalf("Steps tab missing categorized tool step:\n%s", stepsFrame)
+	}
+	if strings.Contains(stepsFrame, "policy.hard_rules.disabled") || strings.Contains(stepsFrame, "checks that did not run") {
+		t.Fatalf("Steps tab should skip routine yolo posture policy row:\n%s", stepsFrame)
+	}
+
+	// Info tab must strip policy.hard_rules.disabled and wrap long Unrun checks cleanly.
+	ins.Tab = TabInfo
+	infoRect := render.Rect{X: 0, Y: 0, W: 36, H: 20}
+	infoBuf := render.NewBuffer(36, 20)
+	ins.Draw(infoBuf, infoRect, th, v, true)
+	infoFrame := rectString(infoBuf, infoRect)
+	if strings.Contains(infoFrame, "policy.hard_rules.disabled") {
+		t.Fatalf("Info tab leaked standing yolo marker under Unrun checks:\n%s", infoFrame)
+	}
+	cleaned := strings.ReplaceAll(infoFrame, "│", " ")
+	normalized := strings.Join(strings.Fields(cleaned), " ")
+	for _, want := range []string{"code graph index is stale", "code graph walk incomplete"} {
+		if !strings.Contains(normalized, want) {
+			t.Fatalf("Info tab truncated wrapped Unrun check %q:\n%s", want, infoFrame)
+		}
 	}
 }

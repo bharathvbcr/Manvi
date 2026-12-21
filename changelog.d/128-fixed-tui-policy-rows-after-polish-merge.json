@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "TUI transcript: long lists of checks that did not run (code graph caveats) fold to one counted row again and unfold to every item, a hard denial shows once with its reason and that it can never be granted, oversized policy reasons are capped, and a yolo session no longer counts its own posture as a check that could not run. Code graph, artifact, policy and PR tools are named in the activity line and counted under reads, searches, edits and commands. `manvi serve`'s non-strict reasons use the same wording as the TUI again (`1 check could not run`)."
+}
