@@ -994,7 +994,7 @@ func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th
 		if total > 1 {
 			text += " (" + itoa(total) + " waiting)"
 		}
-		text += " — resize taller to answer, or press esc to dismiss "
+		text += " " + g.Dash + " resize taller, or esc to dismiss "
 	} else {
 		text = " " + g.Warn + " approval pending"
 		if total > 1 {
@@ -1002,7 +1002,7 @@ func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th
 		} else if v.approval.Request.Rule != "" {
 			text += " (" + v.approval.Request.Rule + ")"
 		}
-		text += " — resize taller to review, or press esc to deny "
+		text += " " + g.Dash + " resize taller, or esc to deny "
 	}
 	// The strict banner has no row of its own at this height, and the strip
 	// can sit where the status strip would be. Ported from PR #389's fallback
