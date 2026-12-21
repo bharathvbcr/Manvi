@@ -629,6 +629,89 @@ def test_nightly_gate_commands_execute():
               r_reg.returncode != 0 and "metric_regression" in reg_reasons,
               f"rc={r_reg.returncode} reasons={reg_reasons}")
 
+    # Every compare.py --baseline invocation across nightly-live-local and
+    # nightly-live-solvable must either explicitly pass --wire-probe-only /
+    # --allow-zero-pass-baseline (for 0.0% wire probes) OR use a committed
+    # baseline with mean > max_drop and non-skipped coverage audit.
+    wf_stripped = _strip_yaml_comments(open(NIGHTLY_WORKFLOW, encoding="utf-8").read())
+    jobs = _split_jobs(wf_stripped)
+    paid_pattern = re.compile(
+        r"--provider\s+(?:gemini|anthropic|xai)\b|--harnesses\s+[^\n]*\b(?:claude|codex)\b|"
+        r"GEMINI_API_KEY|ANTHROPIC_API_KEY|XAI_API_KEY|OPENAI_API_KEY"
+    )
+    solvable_job = jobs.get("nightly-live-solvable", "")
+    check("nightly-live-solvable job exists", bool(solvable_job), f"jobs={sorted(jobs)}")
+    check("nightly-live-solvable job references no paid providers, paid competitors, or API key secrets",
+          paid_pattern.search(solvable_job) is None, "found paid reference in nightly-live-solvable")
+    check("nightly-live-solvable omits --no-coverage-audit, --wire-probe-only, and --allow-zero-pass-baseline",
+          "--no-coverage-audit" not in solvable_job
+          and "--wire-probe-only" not in solvable_job
+          and "--allow-zero-pass-baseline" not in solvable_job)
+    compare_invocations = re.findall(
+        r"python3\s+bench/compare\.py(?:[^\n]*\\\n)*[^\n]*",
+        nightly_job + "\n" + solvable_job,
+    )
+    check("nightly jobs invoke bench/compare.py with --baseline at least twice (wire probe + solvable tier)",
+          len(compare_invocations) >= 2, f"found {len(compare_invocations)}")
+    has_active_solvable_gate = False
+    for idx, cmd in enumerate(compare_invocations):
+        m_base = re.search(r"--baseline\s+(\S+)", cmd)
+        m_drop = re.search(r"--max-drop\s+([0-9.]+)", cmd)
+        if not m_base:
+            continue
+        base_rel = m_base.group(1).strip("'\"")
+        base_abs = os.path.join(REPO_ROOT, base_rel)
+        max_drop = float(m_drop.group(1)) if m_drop else 0.0
+        wire_opt_in = ("--wire-probe-only" in cmd) or ("--allow-zero-pass-baseline" in cmd)
+        check(f"nightly compare.py[{idx}] baseline file exists ({base_rel})",
+              os.path.isfile(base_abs), base_abs)
+        if not os.path.isfile(base_abs):
+            continue
+        bdoc = json.load(open(base_abs, encoding="utf-8"))
+        bcells = bdoc.get("cells") or {}
+        bcov = bdoc.get("coverage") or {}
+        min_mean = min((c.get("mean") for c in bcells.values() if isinstance(c.get("mean"), (int, float))), default=0.0)
+        cov_active = bcov.get("skipped") is not True and bcov.get("measured") is not None
+        if wire_opt_in:
+            check(f"nightly compare.py[{idx}] explicitly opts into wire-probe mode ({base_rel})",
+                  True)
+        else:
+            check(f"nightly compare.py[{idx}] ({base_rel}) has mean > max_drop ({max_drop}) and coverage.skipped == false",
+                  min_mean > max_drop and cov_active,
+                  f"min_mean={min_mean} max_drop={max_drop} coverage={bcov}")
+            if min_mean > max_drop and cov_active:
+                has_active_solvable_gate = True
+    check("nightly workflow includes an active pass-rate regression gate (without --wire-probe-only / --allow-zero-pass-baseline)",
+          has_active_solvable_gate)
+
+    # Solvable CPU live baseline file and manifest entry invariants
+    solvable_json = os.path.join(LIVE_BASELINE_DIR, "local-solvable-baseline.json")
+    check("bench/baselines/ci-live/local-solvable-baseline.json exists",
+          os.path.isfile(solvable_json), solvable_json)
+    if os.path.isfile(solvable_json) and os.path.isfile(LIVE_MANIFEST_JSON):
+        solv = json.load(open(solvable_json, encoding="utf-8"))
+        manifest = json.load(open(LIVE_MANIFEST_JSON, encoding="utf-8"))
+        scells = solv.get("cells") or {}
+        scov = solv.get("coverage") or {}
+        smean = min((c.get("mean") for c in scells.values() if isinstance(c.get("mean"), (int, float))), default=0.0)
+        check("local-solvable-baseline.json achieves base_mean > 0.15 and coverage.skipped == false",
+              bool(scells) and smean > 0.15 and scov.get("skipped") is not True and scov.get("measured") is not None,
+              f"smean={smean} coverage={scov}")
+        sprovs = solv.get("provenance") or {}
+        check("local-solvable-baseline.json records loopback local llama.cpp provenance",
+              bool(sprovs) and all(
+                  (p.get("protocol") or {}).get("local_runtime") == "llama.cpp"
+                  and (p.get("protocol") or {}).get("local_base_url_class") == "loopback"
+                  for p in sprovs.values()
+              ),
+              str(sprovs))
+        stier = manifest.get("solvable_tier") or {}
+        check("ci-live manifest.json documents solvable_tier pointing to local-solvable-baseline.json",
+              stier.get("report_file") == "local-solvable-baseline.json"
+              and (stier.get("measured_pass_rate") or 0.0) > 0.15
+              and stier.get("coverage_audit_skipped") is False,
+              str(stier))
+
 
 def main():
     test_replay_fixture_and_baseline_coverage()

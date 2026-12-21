@@ -1657,8 +1657,12 @@ def _print_regression_gate(gate):
         print("\n  UNMEASURABLE CELLS: "
               + ", ".join(gate["unmeasurable_cells"]))
     if gate.get("unmeasurable_pass_rate_baseline_cells"):
-        print("\n  UNMEASURABLE PASS-RATE BASELINE (base_mean <= max_drop): "
+        print("\n  UNMEASURABLE PASS-RATE BASELINE (base_mean <= max_drop; "
+              "pass --wire-probe-only or --allow-zero-pass-baseline for wire-only probes): "
               + ", ".join(gate["unmeasurable_pass_rate_baseline_cells"]))
+    elif gate.get("zero_pass_baseline_allowed") and not gate.get("wire_probe_only"):
+        print("\n  WIRE-PROBE MODE (--allow-zero-pass-baseline): pass-rate "
+              "regression gating disabled for cells with base_mean <= max_drop")
     if gate.get("missing_baseline_metrics"):
         print("\n  MISSING BASELINE METRICS: "
               + ", ".join(f"{x['cell']}:{x['metric']}"
@@ -1869,6 +1873,11 @@ def main():
     ap.add_argument("--strict-degeneracy", action="store_true",
                     help="fail the regression gate on any degenerate cell interval, "
                          "even when the baseline cell was also degenerate.")
+    ap.add_argument("--allow-zero-pass-baseline", action="store_true",
+                    help="explicit wire-probe opt-in: allow baselines with "
+                         "base_mean <= max_drop without failing closed with "
+                         "unmeasurable_pass_rate_baseline. Recorded in "
+                         "regression_gate as zero_pass_baseline_allowed.")
     ap.add_argument("--fail-on-regression", action="store_true",
                     help="exit 1 when the regression gate fails (confirmed drop "
                          "beyond --max-drop, metric or tool-call decoding increase "
@@ -2131,6 +2140,7 @@ def main():
             ergonomics_baseline=ergonomics_baseline,
             require_ergonomics=args.require_ergonomics,
             ergonomics_thresholds=ergonomics_thresholds,
+            allow_zero_pass_baseline=args.allow_zero_pass_baseline,
             wire_probe_only=args.wire_probe_only)
         report["regression_gate"] = gate
         _print_regression_gate(gate)

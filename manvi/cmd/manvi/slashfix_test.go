@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
 // slashHost is a host whose registry is built as main builds it (user config
@@ -380,25 +381,48 @@ func TestBudgetWithoutACapSaysMeteringIsOff(t *testing.T) {
 	}
 }
 
-// TestUseInTheFaceTellsTheStatusBarTheNewModel. The settings notice after a
-// provider switch carries the model the next turn will run, so the face's chip
-// stops naming the model the operator just switched away from.
+// TestUseInTheFaceTellsTheStatusBarTheNewModel. A provider switch in the face
+// emits one concise KindToolResult carrying the model the next turn will run,
+// without duplicating the confirmation in a separate KindNotice or dumping
+// CLI-only sections and footers.
 func TestUseInTheFaceTellsTheStatusBarTheNewModel(t *testing.T) {
 	h, sink, _ := slashHost(t)
+	s2Sink := &capturingSink{}
+	h.sessions["S2"] = &tuiSession{id: "S2"}
+	h.sinks = func(id string) ui.Sink {
+		if id == "S2" {
+			return s2Sink
+		}
+		return sink
+	}
 	if err := h.Command(context.Background(), "S1", "use", "local --base-url http://127.0.0.1:9/v1 --model m"); err != nil {
 		t.Fatal(err)
 	}
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
-	for _, e := range sink.events {
-		if e.Kind == ui.KindNotice && strings.Contains(e.Text, flags.LLMDefaultProvider) {
-			if e.Model != "m" {
-				t.Fatalf("switch notice model = %q, want m", e.Model)
-			}
-			return
+	if got, want := kinds(sink.events), []ui.Kind{ui.KindToolStart, ui.KindToolResult}; !sameKinds(got, want) {
+		t.Fatalf("transcript kinds = %v, want %v (%+v)", got, want, sink.events)
+	}
+	res := sink.events[1]
+	if res.Model != "m" {
+		t.Fatalf("tool result model = %q, want m", res.Model)
+	}
+	if !strings.Contains(res.Text, "manvi runs on local: local") || !strings.Contains(res.Text, "model  m") {
+		t.Errorf("tool result missing active mode/model:\n%s", res.Text)
+	}
+	for _, unwanted := range []string{"cloud  main tier", "bedrock  ", "manvi use cloud", "this face now runs on"} {
+		if strings.Contains(res.Text, unwanted) {
+			t.Errorf("mutating TUI /use included unwanted text %q:\n%s", unwanted, res.Text)
 		}
 	}
-	t.Fatal("no settings notice after /use local")
+	s2Sink.mu.Lock()
+	defer s2Sink.mu.Unlock()
+	if got, want := kinds(s2Sink.events), []ui.Kind{ui.KindNotice}; !sameKinds(got, want) {
+		t.Fatalf("S2 kinds = %v, want %v (%+v)", got, want, s2Sink.events)
+	}
+	if s2Sink.events[0].Model != "m" {
+		t.Fatalf("S2 notice model = %q, want m", s2Sink.events[0].Model)
+	}
 }
 
 // TestTheAccountHintIsSeparatedFromWhatToSet. The hint is a fact on the
@@ -449,9 +473,6 @@ func TestTUICommandArgsIncludeCheckAndAllowCmdFlag(t *testing.T) {
 		"lease":   true, // bare /lease defaults to list
 		"map":     true, // bare /map defaults to status
 		"version": true, // TUI /version rejects arguments
-		"help":    true, // TUI-only
-		"clear":   true, // TUI-only
-		"quit":    true, // TUI-only
 	}
 	for _, c := range h.Commands() {
 		if tuiOverride[c.Name] {
@@ -482,16 +503,104 @@ func TestSlashLeasesHelpPrintsUsageWithoutListingLeases(t *testing.T) {
 		}
 	}
 
-	// TUI-only commands also print formatted CommandSpec usage on --help
-	// without falling through to execution.
-	for _, name := range []string{"clear", "quit"} {
+	// UI-local commands (help, clear, quit) live exclusively in manvi/ui/tui
+	// and are not registered on harnessHost.
+	for _, name := range []string{"help", "clear", "cls", "quit", "exit"} {
 		var out bytes.Buffer
-		if _, err := h.runCommand(t.Context(), h.sessions["S1"], "S1", name, []string{"--help"}, &out); err != nil {
-			t.Fatalf("/%s --help failed: %v", name, err)
+		if _, err := h.runCommand(t.Context(), h.sessions["S1"], "S1", name, []string{"--help"}, &out); err == nil {
+			t.Fatalf("harnessHost.runCommand(%q) succeeded, want unknown command error", name)
 		}
-		got := out.String()
-		if !strings.Contains(got, "usage:") || !strings.Contains(got, "/"+name) {
-			t.Fatalf("/%s --help printed %q, want formatted CommandSpec usage", name, got)
+	}
+}
+
+func TestArgsNoneHostCommandsRejectUnexpectedArgsAndAnswerHelp(t *testing.T) {
+	h, _, _ := slashHost(t)
+	t.Chdir(t.TempDir())
+
+	specByName := map[string]tui.CommandSpec{}
+	for _, spec := range h.Commands() {
+		specByName[spec.Name] = spec
+	}
+
+	zeroArgHostCmds := []string{"doctor", "providers", "agents", "tiers", "gusset-check", "version"}
+	for _, name := range zeroArgHostCmds {
+		spec, ok := specByName[name]
+		if !ok {
+			t.Fatalf("harnessHost.Commands() missing %q", name)
 		}
+		if spec.ArgPolicy != tui.ArgsNone {
+			t.Errorf("/%s ArgPolicy = %v, want tui.ArgsNone", name, spec.ArgPolicy)
+		}
+
+		t.Run(name+"/reject-flag", func(t *testing.T) {
+			var out bytes.Buffer
+			_, err := h.runCommand(t.Context(), h.sessions["S1"], "S1", name, []string{"--bogus"}, &out)
+			if err == nil {
+				t.Fatalf("/%s --bogus succeeded (output=%q), want error", name, out.String())
+			}
+			if !strings.Contains(err.Error(), `unknown option "--bogus"`) || !strings.Contains(err.Error(), "manvi "+name+" --help") {
+				t.Errorf("/%s --bogus err = %q, want requireNoArgs unknown option error", name, err.Error())
+			}
+		})
+
+		t.Run(name+"/reject-positional", func(t *testing.T) {
+			var out bytes.Buffer
+			_, err := h.runCommand(t.Context(), h.sessions["S1"], "S1", name, []string{"extra"}, &out)
+			if err == nil {
+				t.Fatalf("/%s extra succeeded (output=%q), want error", name, out.String())
+			}
+			if !strings.Contains(err.Error(), `unexpected argument "extra"`) || !strings.Contains(err.Error(), "manvi "+name+" --help") {
+				t.Errorf("/%s extra err = %q, want requireNoArgs unexpected argument error", name, err.Error())
+			}
+		})
+
+		t.Run(name+"/help", func(t *testing.T) {
+			for _, flag := range []string{"-h", "--help"} {
+				var out bytes.Buffer
+				if _, err := h.runCommand(t.Context(), h.sessions["S1"], "S1", name, []string{flag}, &out); err != nil {
+					t.Fatalf("/%s %s failed: %v", name, flag, err)
+				}
+				if got := out.String(); !strings.Contains(got, "usage:") {
+					t.Errorf("/%s %s output = %q, want usage:", name, flag, got)
+				}
+			}
+		})
+	}
+}
+
+func TestBudgetCommandSummaryMatchesMultiProviderCLIDocs(t *testing.T) {
+	h := &harnessHost{}
+	var budgetSpec tui.CommandSpec
+	found := false
+	for _, spec := range h.Commands() {
+		if spec.Name == "budget" {
+			budgetSpec = spec
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("harnessHost.Commands() missing budget")
+	}
+	if !strings.Contains(budgetSpec.Summary, "hosted provider spend") {
+		t.Errorf("harnessHost budget Summary = %q, want substring %q", budgetSpec.Summary, "hosted provider spend")
+	}
+	for _, want := range []string{"hosted provider spend", "MANVI_BUDGET_DAILY_USD", "MANVI_BUDGET_RUN_USD"} {
+		if !strings.Contains(budgetSpec.Detail, want) {
+			t.Errorf("harnessHost budget Detail = %q, want substring %q", budgetSpec.Detail, want)
+		}
+	}
+	if strings.Contains(budgetSpec.Summary, "MANVI_ANTHROPIC_BUDGET_USD") || strings.Contains(budgetSpec.Detail, "MANVI_ANTHROPIC_BUDGET_USD") {
+		t.Errorf("harnessHost budget copy (%q / %q) should not reference legacy MANVI_ANTHROPIC_BUDGET_USD", budgetSpec.Summary, budgetSpec.Detail)
+	}
+
+	usage := clidocs.FormatCommandUsage("budget")
+	for _, want := range []string{"hosted provider spend", "MANVI_BUDGET_DAILY_USD", "MANVI_BUDGET_RUN_USD"} {
+		if !strings.Contains(usage, want) {
+			t.Errorf("clidocs.FormatCommandUsage(budget) = %q, want substring %q", usage, want)
+		}
+	}
+	if strings.Contains(usage, "MANVI_ANTHROPIC_BUDGET_USD") {
+		t.Errorf("clidocs.FormatCommandUsage(budget) = %q, should not reference legacy MANVI_ANTHROPIC_BUDGET_USD", usage)
 	}
 }

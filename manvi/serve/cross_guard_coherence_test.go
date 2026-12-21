@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -227,10 +228,26 @@ func TestCrossGuardCoherenceScenarios(t *testing.T) {
 	}
 
 	// Unknown schema_version in state.json must be rejected loudly by readHostStateSnapshot.
+	// hosttelemetry.MarshalEnvelope refuses to write a version it does not
+	// own, so the future file is written as a v1 envelope with its version
+	// field rewritten, the way a newer memguard would publish it.
 	futureSnap := severeStateSnapshot(clock.Now())
-	futureSnap.SchemaVersion = hosttelemetry.SnapshotSchemaVersion + 1
 	futureSnap.Tier = hosttelemetry.TierSevere
 	writeStateFile(t, statePath, futureSnap, 0o600)
+	var futureDoc map[string]any
+	if raw, err := os.ReadFile(statePath); err != nil {
+		t.Fatal(err)
+	} else if err := json.Unmarshal(raw, &futureDoc); err != nil {
+		t.Fatal(err)
+	}
+	futureDoc["schema_version"] = hosttelemetry.SnapshotSchemaVersion + 1
+	futureRaw, err := json.Marshal(futureDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, futureRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := readHostStateSnapshot(statePath, clock.Now(), hosttelemetry.DefaultMaxAge); !errors.Is(err, errHostStateUntrusted) {
 		t.Fatalf("readHostStateSnapshot(future schema_version) = %v, want errHostStateUntrusted", err)
 	}

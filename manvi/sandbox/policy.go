@@ -134,6 +134,40 @@ func (m EgressMode) Valid() bool {
 	}
 }
 
+// SecretDiscoveryMode controls how sandbox entrypoints populate repository
+// secret paths. The zero value (SecretDiscoveryMerge) fails closed by running
+// automatic secret discovery and merging discovered paths with any explicit
+// RepoSecretFiles and RepoSecretDirs entries.
+type SecretDiscoveryMode string
+
+const (
+	// SecretDiscoveryMerge is the fail-closed default (zero value): run
+	// automatic secret discovery and merge discovered paths with any explicit
+	// RepoSecretFiles and RepoSecretDirs entries.
+	SecretDiscoveryMerge SecretDiscoveryMode = ""
+	// SecretDiscoveryExplicitOnly disables automatic filesystem walking and
+	// enforces only caller-supplied RepoSecretFiles and RepoSecretDirs.
+	SecretDiscoveryExplicitOnly SecretDiscoveryMode = "explicit_only"
+)
+
+// Valid reports whether m is a recognized SecretDiscoveryMode.
+func (m SecretDiscoveryMode) Valid() bool {
+	switch m {
+	case SecretDiscoveryMerge, SecretDiscoveryExplicitOnly:
+		return true
+	default:
+		return false
+	}
+}
+
+// Validate returns an error if m is not a recognized SecretDiscoveryMode.
+func (m SecretDiscoveryMode) Validate() error {
+	if !m.Valid() {
+		return fmt.Errorf("sandbox: invalid secret discovery mode %q", m)
+	}
+	return nil
+}
+
 // EgressPolicy configures outbound network filtering and credential injection.
 //
 // DenyRawIPs requires an enforcing egress proxy boundary (such as Waylode's
@@ -554,13 +588,16 @@ type WorkspaceSpec struct {
 	// HomeDir overrides os.UserHomeDir() for sensitive $HOME denial rules.
 	HomeDir string
 	// RepoSecretFiles and RepoSecretDirs hold resolved secret paths under
-	// WorktreeRoot. If empty and AutoDiscoverSecrets is true, PrepareWorkspaceSpec
-	// populates them using policy.SecretPathPatterns.
+	// WorktreeRoot (or WritableRoots). When SecretDiscoveryMode is
+	// SecretDiscoveryMerge (the zero value), PrepareWorkspaceSpec discovers
+	// workspace secrets using policy.SecretPathPatterns and merges them with
+	// any explicit entries.
 	RepoSecretFiles     []string
 	RepoSecretDirs      []string
-	AutoDiscoverSecrets bool
+	SecretDiscoveryMode SecretDiscoveryMode
 	// SecretWalk optionally configures secret-path discovery when
-	// AutoDiscoverSecrets is true. The zero value preserves default pruning.
+	// SecretDiscoveryMode is SecretDiscoveryMerge. The zero value preserves
+	// default pruning.
 	SecretWalk SecretWalkOptions
 	// GitDir, GitCommonDir, HooksPath, and GitPointerFile protect hooks,
 	// config, commondir, modules, and .git pointer files in standalone repos
@@ -719,13 +756,30 @@ func PrepareWorkspaceSpec(ctx context.Context, spec WorkspaceSpec, m policy.Matc
 		spec.GitRepoRoot = spec.WorktreeRoot
 	}
 
-	if spec.AutoDiscoverSecrets && len(spec.RepoSecretFiles) == 0 && len(spec.RepoSecretDirs) == 0 {
+	if err := spec.SecretDiscoveryMode.Validate(); err != nil {
+		return WorkspaceSpec{}, err
+	}
+	if spec.SecretDiscoveryMode == SecretDiscoveryMerge {
 		files, dirs, sErr := discoverWorkspaceSecrets(ctx, spec.WorktreeRoot, spec.GitRepoRoot, m, spec.SecretWalk)
 		if sErr != nil {
 			return WorkspaceSpec{}, sErr
 		}
-		spec.RepoSecretFiles = files
-		spec.RepoSecretDirs = dirs
+		if !spec.ReadOnly && len(spec.WritableRoots) > 0 {
+			extraFiles, extraDirs, eErr := discoverExtraWritableRootSecrets(
+				ctx,
+				[]string{spec.WorktreeRoot, spec.GitRepoRoot},
+				spec.WritableRoots,
+				m,
+				spec.SecretWalk,
+			)
+			if eErr != nil {
+				return WorkspaceSpec{}, eErr
+			}
+			files = append(files, extraFiles...)
+			dirs = append(dirs, extraDirs...)
+		}
+		spec.RepoSecretFiles = mergeSecretPaths(spec.RepoSecretFiles, files)
+		spec.RepoSecretDirs = mergeSecretPaths(spec.RepoSecretDirs, dirs)
 	}
 
 	if len(spec.DenyRead) > 0 {
@@ -2379,6 +2433,43 @@ func discoverWorkspaceSecrets(
 		scanRoot = worktreeRoot
 	}
 	return FindSecretPathsWithOptions(ctx, scanRoot, m, opts)
+}
+
+// discoverExtraWritableRootSecrets scans extra writable roots that lie outside
+// skipRoots and returns discovered secret files and directories.
+func discoverExtraWritableRootSecrets(
+	ctx context.Context,
+	skipRoots []string,
+	writableRoots []string,
+	m policy.Matcher,
+	opts SecretWalkOptions,
+) (files, dirs []string, err error) {
+	for _, extra := range dedupeSorted(writableRoots) {
+		if extra == "" || isPathWithinAny(extra, skipRoots) {
+			continue
+		}
+		if info, statErr := os.Stat(extra); statErr == nil && info.IsDir() {
+			extraFiles, extraDirs, eErr := FindSecretPathsWithOptions(ctx, extra, m, opts)
+			if eErr != nil {
+				return nil, nil, eErr
+			}
+			files = append(files, extraFiles...)
+			dirs = append(dirs, extraDirs...)
+		}
+	}
+	return files, dirs, nil
+}
+
+// mergeSecretPaths combines explicit and discovered secret path slices into a
+// deterministic, deduplicated, sorted slice without mutating either input.
+func mergeSecretPaths(explicit, discovered []string) []string {
+	if len(explicit) == 0 && len(discovered) == 0 {
+		return nil
+	}
+	combined := make([]string, 0, len(explicit)+len(discovered))
+	combined = append(combined, explicit...)
+	combined = append(combined, discovered...)
+	return dedupeSorted(combined)
 }
 
 func protectedGitPaths(spec WorkspaceSpec) (dirs, files []string) {

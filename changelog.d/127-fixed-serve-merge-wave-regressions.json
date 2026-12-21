@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "`manvi serve` policy and triage fixes after the 2026-12-20 merge wave: the force-push and branch-pinned push guards again refuse a git command word or subcommand spelled through Bash brace expansion (`{git,echo} push`, `git {push,status}`), including through `env -S` and wrapper arguments, while brace lists in push arguments stay readable; Lappi triage again escalates when the DevMap blast reports an incomplete completeness envelope, unattributed or unavailable lines, or coverage gaps, with reasons named `sensitive_paths_changed`, `dependency_paths_changed` and `devmap_impact_incomplete`; an unreadable host `state.json` envelope (including a future `schema_version`) is now also `errHostStateUntrusted`; and the `git --version` probe carries `core.hooksPath` and `core.fsmonitor=false` like every other host-side git child."
+}

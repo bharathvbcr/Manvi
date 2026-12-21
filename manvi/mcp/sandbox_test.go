@@ -17,7 +17,7 @@ func TestManagerConnectRoutesWorkspaceMCPThroughSandboxWithExtraFilesAndCleanup(
 	isolateTrust(t)
 	root := t.TempDir()
 
-	// Create a fake git repo and secret file to confirm AutoDiscoverSecrets and
+	// Create a fake git repo and secret file to confirm SecretDiscoveryMerge and
 	// git admin protection are wired into the sandbox spec.
 	if err := os.MkdirAll(filepath.Join(root, ".git", "hooks"), 0o750); err != nil {
 		t.Fatal(err)
@@ -132,8 +132,8 @@ done
 		t.Fatalf("mgr.Client: %v", err)
 	}
 
-	if !capturedSpec.AutoDiscoverSecrets {
-		t.Error("expected AutoDiscoverSecrets=true for workspace MCP server")
+	if capturedSpec.SecretDiscoveryMode != sandbox.SecretDiscoveryMerge {
+		t.Errorf("expected SecretDiscoveryMode=%q for workspace MCP server, got %q", sandbox.SecretDiscoveryMerge, capturedSpec.SecretDiscoveryMode)
 	}
 	if capturedSpec.EgressMode != sandbox.EgressDenyAll {
 		t.Errorf("expected default EgressMode=%q, got %q", sandbox.EgressDenyAll, capturedSpec.EgressMode)
@@ -611,8 +611,8 @@ func TestMCPSandboxContainerAllowlistPassesProxySocketPath(t *testing.T) {
 	if !captured.Egress.EnforcedByProxy {
 		t.Fatal("expected Egress.EnforcedByProxy to be true")
 	}
-	if !captured.AutoDiscoverSecrets {
-		t.Fatal("expected AutoDiscoverSecrets to be true for MCP PostureContainer")
+	if captured.SecretDiscoveryMode != sandbox.SecretDiscoveryMerge {
+		t.Fatalf("expected SecretDiscoveryMode=%q for MCP PostureContainer, got %q", sandbox.SecretDiscoveryMerge, captured.SecretDiscoveryMode)
 	}
 }
 

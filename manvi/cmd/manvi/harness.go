@@ -468,33 +468,51 @@ func callCLITool(ctx context.Context, out io.Writer, notes io.Writer, scrubber *
 	return callToolWithPreflight(ctx, out, notes, scrubber, native, pipeline, args, true)
 }
 
-func callToolWithPreflight(ctx context.Context, out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, native *devcouncil.Registry, pipeline *tools.Registry, args []string, preflightMCP bool) error {
-	if len(args) == 0 {
-		return errors.New(toolUsage)
-	}
-	if !pipeline.Has(args[0]) {
-		return fmt.Errorf("no native tool %q (see: manvi tools)", args[0])
-	}
+type toolArgs struct {
+	name    string
+	payload string
+}
 
+func parseToolArgs(args []string) (toolArgs, error) {
+	if len(args) == 0 {
+		return toolArgs{}, errors.New(toolUsage)
+	}
 	payload, err := toolPayload(args[1:])
+	if err != nil {
+		return toolArgs{}, err
+	}
+	if err := checkToolPayload(payload); err != nil {
+		return toolArgs{}, err
+	}
+	return toolArgs{
+		name:    args[0],
+		payload: payload,
+	}, nil
+}
+
+func callToolWithPreflight(ctx context.Context, out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, native *devcouncil.Registry, pipeline *tools.Registry, args []string, preflightMCP bool) error {
+	parsed, err := parseToolArgs(args)
 	if err != nil {
 		return err
 	}
-	if err := checkToolPayload(payload); err != nil {
-		return err
+	if !pipeline.Has(parsed.name) {
+		return fmt.Errorf("no native tool %q (see: manvi tools)", parsed.name)
 	}
+	return runParsedTool(ctx, out, notes, scrubber, native, pipeline, parsed, preflightMCP)
+}
 
+func runParsedTool(ctx context.Context, out io.Writer, notes io.Writer, scrubber *credentials.Scrubber, native *devcouncil.Registry, pipeline *tools.Registry, parsed toolArgs, preflightMCP bool) error {
 	if scrubber == nil {
 		scrubber = newArmedScrubber(nil)
 	}
-	if preflightMCP && args[0] == "mcp_call_tool" && pipeline.Has("mcp_list_tools") {
-		if err := preflightCLIMCPCall(ctx, out, notes, scrubber, native, pipeline, payload); err != nil {
+	if preflightMCP && parsed.name == "mcp_call_tool" && pipeline.Has("mcp_list_tools") {
+		if err := preflightCLIMCPCall(ctx, out, notes, scrubber, native, pipeline, parsed.payload); err != nil {
 			return err
 		}
 	}
 
 	result := pipeline.Run(ctx, tools.Call{
-		ID: "cli", Name: args[0], Arguments: json.RawMessage(payload),
+		ID: "cli", Name: parsed.name, Arguments: json.RawMessage(parsed.payload),
 	})
 
 	// A tool result is file contents, grep hits, or a command's stdout: bytes

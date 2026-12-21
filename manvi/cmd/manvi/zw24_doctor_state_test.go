@@ -51,7 +51,7 @@ func TestOtherCommandsAreStillRefusedOnALinkedStateDir(t *testing.T) {
 		t.Skipf("symlinks are not available: %v", err)
 	}
 	t.Setenv("MANVI_STATE_DIR", "link/state")
-	for _, args := range [][]string{{"lease", "list"}, {"reflect"}} {
+	for _, args := range [][]string{{"lease", "list"}, {"reflect", "--session", "test-session"}} {
 		if err := run(io.Discard, io.Discard, args); err == nil || !strings.Contains(err.Error(), "outside") {
 			t.Errorf("run(%v) = %v, want the state-directory refusal", args, err)
 		}

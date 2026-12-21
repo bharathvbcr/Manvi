@@ -123,12 +123,14 @@ func setFlag(out io.Writer, reg *flags.Registry, args []string, from surface) (s
 			_, _ = fmt.Fprintln(out, "\nwhatever had already read the old value is reloaded before the next turn")
 		}
 	}
-	// Last, and unconditional. The override layer lives in this process and
-	// dies with it, so from a shell this command changes nothing that outlives
-	// the exit — a trap worth spending three lines on, because the operator who
-	// falls into it believes the setting is applied.
-	_, _ = fmt.Fprintf(out, "\nthis override lasts as long as this process. To make it durable, %s\n",
-		durableAdvice(key, after.Raw))
+	if from == surfaceShell {
+		// The override layer lives in this process and dies with it, so from a
+		// shell this command changes nothing that outlives the exit — a trap
+		// worth spending three lines on, because the operator who falls into it
+		// believes the setting is applied.
+		_, _ = fmt.Fprintf(out, "\nthis override lasts as long as this process. To make it durable, %s\n",
+			durableAdvice(key, after.Raw))
+	}
 	return key, nil
 }
 

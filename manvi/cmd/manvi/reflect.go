@@ -118,13 +118,29 @@ func parseReflectArgs(args []string) (opts reflectOptions, help bool, err error)
 	return opts, false, nil
 }
 
+func validateReflectArgs(env *dispatchEnv, args []string) (any, bool, error) {
+	opts, help, parseErr := parseReflectArgs(args)
+	if help {
+		_, err := io.WriteString(env.out, reflectUsage)
+		return nil, true, err
+	}
+	if parseErr != nil {
+		return nil, false, parseErr
+	}
+	return opts, false, nil
+}
+
 // reflectCommandWithEnv runs `manvi reflect` with lazy config boot and
-// repository preparation so `-h`/`--help` never requires valid config.
+// repository preparation so `-h`/`--help` and invalid arguments never require
+// valid config or mutate the repository.
 func reflectCommandWithEnv(env *dispatchEnv, args []string) error {
 	opts, help, parseErr := parseReflectArgs(args)
 	if help {
 		_, err := io.WriteString(env.out, reflectUsage)
 		return err
+	}
+	if parseErr != nil {
+		return parseErr
 	}
 	reg, err := env.LoadRegistry()
 	if err != nil {
@@ -132,9 +148,6 @@ func reflectCommandWithEnv(env *dispatchEnv, args []string) error {
 	}
 	if err := env.PrepareRepo(); err != nil {
 		return err
-	}
-	if parseErr != nil {
-		return parseErr
 	}
 	return reflectCommandOpts(env.ctx, env.out, env.notes, reg, opts)
 }

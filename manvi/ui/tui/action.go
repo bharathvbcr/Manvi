@@ -229,22 +229,40 @@ type FileCompleter interface {
 	Files(query string) []string
 }
 
+// ArgPolicy declares how a slash command validates its argument list.
+// The zero value (ArgsCustom) delegates validation to the command handler so
+// existing host stubs and custom-validated commands remain safe by default.
+type ArgPolicy int
+
+const (
+	// ArgsCustom delegates argument validation to the command handler.
+	ArgsCustom ArgPolicy = iota
+	// ArgsNone rejects any arguments other than -h/--help before "--".
+	ArgsNone
+	// ArgsToggleOnOff accepts no arguments (toggle) or a single case-insensitive
+	// "on" or "off" token.
+	ArgsToggleOnOff
+)
+
 // CommandSpec describes a slash command.
 type CommandSpec struct {
 	Name string
+	// Aliases are alternate spellings that resolve to this command without
+	// appearing as separate entries in the palette or completion dropdown.
+	Aliases []string
 	// Args is a usage hint shown in the dropdown, e.g. "PATH --reason TEXT".
 	// Usage that starts with "[" means every argument is optional: Enter on the
 	// inline dropdown then runs the command bare instead of arming it.
 	Args string
+	// ArgPolicy declares machine-checked argument validation enforced centrally
+	// during command dispatch. Zero value is ArgsCustom.
+	ArgPolicy ArgPolicy
 	// Summary is a concise single-line row label (36 display columns or fewer)
 	// shown in inline completion and command palette rows.
 	Summary string
 	// Detail is optional extended guidance, shortcut chords, or caveats shown
 	// in the OverlayPalette note strip when this command is highlighted.
 	Detail string
-	// Aliases lists alternate slash command names (without leading "/") that
-	// resolve to this command without duplicating its row in menus.
-	Aliases []string
 	// Mutating marks a command that changes state, so the palette can show it
 	// differently from a read-only inspection.
 	Mutating bool

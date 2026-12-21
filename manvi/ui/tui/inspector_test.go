@@ -143,3 +143,68 @@ func TestInspectorOverflowIndicators(t *testing.T) {
 		t.Fatal("drawLines did not paint right-edge scrollbar thumb when len(lines) > r.H")
 	}
 }
+
+func TestInspectorThinkEmptyStateAndNoInlineCopyButtons(t *testing.T) {
+	v := NewAgentView("S1", "session")
+	v.Apply(ui.Event{Kind: ui.KindSessionStart, Posture: "strict"})
+
+	th := Dark()
+	ins := NewInspector()
+	ins.Open = true
+	ins.Tab = TabThink
+
+	drawRect := render.Rect{X: 0, Y: 0, W: 64, H: 14}
+	buf := render.NewBuffer(64, 14)
+	ins.Draw(buf, drawRect, th, v, true)
+	emptyFrame := rectString(buf, drawRect)
+	if !strings.Contains(emptyFrame, "No thinking trace in this session yet.") {
+		t.Fatalf("TabThink empty state missing expected message:\n%s", emptyFrame)
+	}
+	if strings.Contains(emptyFrame, "Reasoning streams here automatically as turns run.") {
+		t.Fatalf("TabThink empty state should be collapsed to one line:\n%s", emptyFrame)
+	}
+
+	// With a reasoning entry, TabThink keeps step controls but omits the inline [y] button.
+	v.Apply(ui.Event{Kind: ui.KindReasoning, Text: "step one reasoning"})
+	buf2 := render.NewBuffer(64, 14)
+	ins.Draw(buf2, drawRect, th, v, true)
+	thinkFrame := rectString(buf2, drawRect)
+	if strings.Contains(thinkFrame, "[y]") {
+		t.Fatalf("TabThink should not render inline [y] copy button:\n%s", thinkFrame)
+	}
+	if ins.prevBtn.Empty() || ins.nextBtn.Empty() {
+		t.Fatalf("TabThink lost prev/next step buttons: prev=%+v next=%+v", ins.prevBtn, ins.nextBtn)
+	}
+}
+
+func TestInspectorDiffsSingleFullFileWriteLabelAndNoInlineCopyButton(t *testing.T) {
+	v := NewAgentView("S1", "session")
+	v.Apply(ui.Event{Kind: ui.KindSessionStart, Posture: "strict"})
+
+	writeArgs, _ := json.Marshal(map[string]any{
+		"path":    "brand_new.go",
+		"content": "package main\n\nfunc main() {}\n",
+	})
+	v.Apply(ui.Event{Kind: ui.KindToolStart, CallID: "w1", Tool: "write_file", Arguments: writeArgs})
+	v.Apply(ui.Event{Kind: ui.KindToolResult, CallID: "w1", Tool: "write_file", Text: "ok"})
+
+	th := Dark()
+	ins := NewInspector()
+	ins.Open = true
+	ins.Tab = TabDiffs
+
+	drawRect := render.Rect{X: 0, Y: 0, W: 70, H: 18}
+	buf := render.NewBuffer(70, 18)
+	ins.Draw(buf, drawRect, th, v, true)
+	frame := rectString(buf, drawRect)
+
+	if strings.Contains(frame, "[y] copy diff") {
+		t.Fatalf("TabDiffs should not render inline [y] copy diff button:\n%s", frame)
+	}
+	if count := strings.Count(strings.ToLower(frame), "full-file write"); count != 1 {
+		t.Fatalf("TabDiffs rendered full-file write label %d times, want 1:\n%s", count, frame)
+	}
+	if !strings.Contains(frame, "Full-file write") {
+		t.Fatalf("TabDiffs missing cachedDiffLines full-file write notice:\n%s", frame)
+	}
+}
