@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -119,8 +120,7 @@ func TestNewProviderFactoryRoutesAnthropicWithoutBedrockFallback(t *testing.T) {
 }
 
 func TestNewModuleWiresDepsAndRunsCleanup(t *testing.T) {
-	tmp := t.TempDir()
-	sockPath := filepath.Join(tmp, "lappi.sock")
+	sockPath := shortLappiSocketPath(t)
 	cleaned := false
 
 	mod, cleanup, err := NewModule(ModuleConfig{
@@ -159,4 +159,22 @@ func TestNewModuleWiresDepsAndRunsCleanup(t *testing.T) {
 	if !cleaned {
 		t.Fatalf("expected cleanup callback to run")
 	}
+}
+
+// shortLappiSocketPath returns a socket path under a short directory. A
+// t.TempDir() path can exceed macOS's 104-byte Unix socket limit, which
+// lappi.NewClient refuses, so POSIX hosts use /tmp; Windows has no /tmp and
+// its own temp directory is short enough.
+func shortLappiSocketPath(t *testing.T) string {
+	t.Helper()
+	parent := "/tmp"
+	if runtime.GOOS == "windows" {
+		parent = ""
+	}
+	dir, err := os.MkdirTemp(parent, "manvi-lappi-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "lappi.sock")
 }

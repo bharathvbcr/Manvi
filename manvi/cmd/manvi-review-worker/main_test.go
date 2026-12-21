@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -40,7 +41,7 @@ func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 	}
 	signingKeyPath, priv := writeTestSigningKey(t, tmp, "manvi-worker-test-key")
 	ephemeralKeyPath, _ := writeTestSigningKey(t, tmp, serve.PRReviewEphemeralKeyID)
-	lappiSock := filepath.Join(tmp, "lappi.sock")
+	lappiSock := shortLappiSocketPath(t)
 
 	envMap := func(m map[string]string) func(string) string {
 		return func(k string) string { return m[k] }
@@ -157,4 +158,22 @@ func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 	if err := worker.Close(); err != nil {
 		t.Fatalf("worker.Close: %v", err)
 	}
+}
+
+// shortLappiSocketPath returns a socket path under a short directory. A
+// t.TempDir() path can exceed macOS's 104-byte Unix socket limit, which
+// lappi.NewClient refuses, so POSIX hosts use /tmp; Windows has no /tmp and
+// its own temp directory is short enough.
+func shortLappiSocketPath(t *testing.T) string {
+	t.Helper()
+	parent := "/tmp"
+	if runtime.GOOS == "windows" {
+		parent = ""
+	}
+	dir, err := os.MkdirTemp(parent, "manvi-lappi-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "lappi.sock")
 }
