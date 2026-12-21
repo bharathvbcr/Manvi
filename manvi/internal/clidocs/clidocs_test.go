@@ -224,6 +224,15 @@ func TestFormatCommandUsageSupportsPrimaryNamesAndAliases(t *testing.T) {
 	if got := FormatCommandUsage("unknown-command"); got != "" {
 		t.Errorf("FormatCommandUsage(unknown-command) = %q, want empty", got)
 	}
+	budgetUsage := FormatCommandUsage("budget")
+	for _, want := range []string{"hosted provider spend", "MANVI_BUDGET_DAILY_USD", "MANVI_BUDGET_RUN_USD"} {
+		if !strings.Contains(budgetUsage, want) {
+			t.Errorf("FormatCommandUsage(budget) = %q, want substring %q", budgetUsage, want)
+		}
+	}
+	if strings.Contains(budgetUsage, "MANVI_ANTHROPIC_BUDGET_USD") {
+		t.Errorf("FormatCommandUsage(budget) = %q, should not reference legacy MANVI_ANTHROPIC_BUDGET_USD", budgetUsage)
+	}
 }
 
 func TestFormatCommandArgs(t *testing.T) {

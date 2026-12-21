@@ -284,7 +284,7 @@ var commands = []CommandSpec{
 	{
 		Name: "budget",
 		UsageLines: []string{
-			"  manvi budget [reconcile]          Show Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD;",
+			"  manvi budget [reconcile]          Show hosted provider spend against MANVI_BUDGET_DAILY_USD and MANVI_BUDGET_RUN_USD;",
 			"                                    reconcile retains reservations left by exited processes",
 		},
 		DocRows: []CommandDocRow{

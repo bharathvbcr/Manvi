@@ -141,20 +141,6 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 	b.Fill(r, ' ', th.Base())
 
 	area := r
-	header, area := area.SplitTop(2)
-	var title render.Line
-	switch {
-	case fxOn && th.Unicode && th.Name != "plain":
-		title = fx.GradientSweep("  manvi", th.Accent, th.Info, tick, render.Bold)
-	case th.Unicode && th.Name != "plain":
-		title = render.GradientLine("  manvi", th.Accent, th.Info, render.Bold)
-	default:
-		title = render.Styled("  manvi", th.AccentStyle())
-	}
-	title = title.Append("  agent dashboard", th.Muted()).
-		Append("   "+itoa(len(views))+" session(s)", th.Subtle())
-	title.DrawIn(b, render.Rect{X: header.X, Y: header.Y, W: header.W, H: 1})
-
 	// A blocked session is the only thing on this screen that needs an
 	// operator's hands, so it is counted in the header rather than only marked
 	// in its row.
@@ -164,6 +150,23 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 			blocked++
 		}
 	}
+	headerH := 1
+	if blocked > 0 {
+		headerH = 2
+	}
+	header, area := area.SplitTop(headerH)
+	var title render.Line
+	switch {
+	case fxOn && th.Unicode && th.Name != "plain":
+		title = fx.GradientSweep("  manvi", th.Accent, th.Info, tick, render.Bold)
+	case th.Unicode && th.Name != "plain":
+		title = render.GradientLine("  manvi", th.Accent, th.Info, render.Bold)
+	default:
+		title = render.Styled("  manvi", th.AccentStyle())
+	}
+	title = title.Append("   "+itoa(len(views))+" session(s)", th.Subtle())
+	title.DrawIn(b, render.Rect{X: header.X, Y: header.Y, W: header.W, H: 1})
+
 	if blocked > 0 {
 		blockedStyle := th.Status(StatusWarn).With(render.Bold)
 		if fxOn {
@@ -192,7 +195,7 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		listArea, rightArea = area.SplitLeft(leftW)
 		divArea, previewArea = rightArea.SplitLeft(1)
 	}
-	body := listArea.Pad(1, 2, 1, 2)
+	body := listArea.Pad(1, 1, 1, 1)
 
 	now := time.Now()
 
@@ -317,43 +320,22 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		}
 	}
 	if !previewArea.Empty() && body.H > 0 && d.sel >= 0 && d.sel < len(views) {
-		d.drawPreview(b, previewArea, th, views[d.sel], tick, now)
+		d.drawPreview(b, previewArea, th, views[d.sel], now)
 	}
 
 	DrawShortcutBar(b, hints, th, CtxDashboard)
 }
 
-func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *AgentView, tick int, now time.Time) {
+func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *AgentView, now time.Time) {
 	if v == nil || r.Empty() {
 		return
 	}
-	pane := r.Pad(1, 2, 1, 2)
+	pane := r.Pad(1, 1, 1, 1)
 	if pane.Empty() || pane.W < 12 {
 		return
 	}
 	g := th.Glyphs()
 	var lines []render.Line
-
-	stateChip, stateStyle := "idle", th.Subtle()
-	switch {
-	case v.Closing():
-		stateChip, stateStyle = render.Spinner(g.Spinner, tick)+" closing", th.Status(StatusWarn).With(render.Bold)
-	case v.Approval() != nil:
-		stateChip, stateStyle = "blocked", th.Status(StatusWarn).With(render.Bold)
-	case v.Error() != "":
-		stateChip, stateStyle = "error", th.Status(StatusBlock).With(render.Bold)
-	case v.Status.Busy && v.Status.BusyLabel == "cancelling":
-		stateChip, stateStyle = render.Spinner(g.Spinner, tick)+" cancelling", th.Status(StatusWarn).With(render.Bold)
-	case v.Status.Busy:
-		stateChip, stateStyle = render.Spinner(g.Spinner, tick)+" busy", th.AccentStyle()
-	}
-	title := v.Title
-	if title == "" {
-		title = v.ID
-	}
-	lines = append(lines, render.Styled(title+"  ", th.Strong()).Append("["+stateChip+"]", stateStyle))
-
-	lines = append(lines, render.Styled(strings.Repeat(g.HBar, pane.W), render.Style{Fg: th.ruleColor(), Bg: th.Bg}))
 
 	st := v.Status
 	strict, why := st.StrictSummary()
@@ -366,28 +348,6 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 		postureLine = postureLine.Append(" ("+why+")", th.Status(StatusWarn))
 	}
 	lines = append(lines, postureLine)
-
-	modelText := g.OrDash(st.Model)
-	if st.InputTokens > 0 || st.OutputTokens > 0 {
-		modelText += " " + g.Dot + " " + compactCount(st.InputTokens) + g.ArrowDown + " " + compactCount(st.OutputTokens) + g.ArrowUp
-	}
-	lines = append(lines, render.Styled("Model    ", th.Subtle()).Append(modelText, th.Base()))
-
-	leaseText := g.Dash
-	leaseStyle := th.Muted()
-	if st.TaskID != "" {
-		leaseText = st.TaskID
-		leaseStyle = th.Status(StatusInfo)
-	}
-	grantLabel := itoa(st.Grants) + " grant(s)"
-	grantStyle := th.Muted()
-	if st.Grants > 0 {
-		grantStyle = th.Status(StatusGranted)
-	}
-	lines = append(lines, render.Styled("Lease    ", th.Subtle()).
-		Append(leaseText, leaseStyle).
-		Append("  "+g.Dot+"  ", th.Subtle()).
-		Append(grantLabel, grantStyle))
 
 	if len(st.Degraded) > 0 {
 		lines = append(lines, render.Styled("Unrun    ", th.Subtle()).
@@ -421,7 +381,6 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 			wait += " " + g.Dot + " +" + itoa(q) + " queued"
 		}
 		lines = append(lines, render.Styled(wait, th.Subtle()))
-		lines = append(lines, render.Styled("Press Enter to open session and answer", th.Subtle()))
 	} else {
 		if errText := v.Error(); errText != "" {
 			lines = append(lines, render.Styled("Last Error", th.Status(StatusBlock).With(render.Bold)))

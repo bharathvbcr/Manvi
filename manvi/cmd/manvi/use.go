@@ -118,25 +118,25 @@ const maxLocalModelLen = 256
 // runUseWithLoader is `manvi use` with lazy registry loading so `-h`/`--help`
 // and `help` succeed before configuration or environment validation runs.
 func runUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), args []string, rebuild func() (*flags.Registry, error)) error {
-	_, err := applyUseWithLoader(out, loadReg, args, rebuild)
+	_, err := applyUseWithLoader(out, loadReg, args, rebuild, surfaceShell)
 	return err
 }
 
 // runUse is `manvi use`. reg is the registry main already loaded, rebuild loads
 // it again after a write so the status printed is what the next run will see.
 func runUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*flags.Registry, error)) error {
-	_, err := applyUse(out, reg, args, rebuild)
+	_, err := applyUse(out, reg, args, rebuild, surfaceShell)
 	return err
 }
 
 // applyUse is runUse that also returns the keys it wrote, none for a status or
 // a help request. A host that keeps a registry alive (the face) needs them to
 // carry the choice into that registry; the CLI exits and has no use for them.
-func applyUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*flags.Registry, error)) ([]configPair, error) {
-	return applyUseWithLoader(out, func() (*flags.Registry, error) { return reg, nil }, args, rebuild)
+func applyUse(out io.Writer, reg *flags.Registry, args []string, rebuild func() (*flags.Registry, error), from surface) ([]configPair, error) {
+	return applyUseWithLoader(out, func() (*flags.Registry, error) { return reg, nil }, args, rebuild, from)
 }
 
-func applyUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), args []string, rebuild func() (*flags.Registry, error)) ([]configPair, error) {
+func applyUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), args []string, rebuild func() (*flags.Registry, error), from surface) ([]configPair, error) {
 	if helpRequested(args) {
 		// Anywhere: the flag set stops at the mode, so 'use --model X cloud
 		// --help' was refused as an unexpected argument rather than answered.
@@ -219,7 +219,7 @@ func applyUseWithLoader(out io.Writer, loadReg func() (*flags.Registry, error), 
 	if *asJSON {
 		return written, json.NewEncoder(out).Encode(status)
 	}
-	return written, printUseStatus(out, status)
+	return written, printUseStatus(out, status, from, len(written) > 0)
 }
 
 type configPair struct{ key, value string }
@@ -416,7 +416,7 @@ func humanConfigOrigin(origin, key string, fromUser map[string]bool) string {
 	return "repo config"
 }
 
-func printUseStatus(out io.Writer, s useStatus) error {
+func printUseStatus(out io.Writer, s useStatus, from surface, mutated bool) error {
 	fromUser := userConfigKeys()
 	providerFrom := humanConfigOrigin(s.ProviderFrom, flags.LLMDefaultProvider, fromUser)
 	cloudFrom := humanConfigOrigin(s.Cloud.ModelFrom, tierModelKey(agents.TierMain), fromUser)
@@ -446,17 +446,19 @@ func printUseStatus(out io.Writer, s useStatus) error {
 	if s.Model != "" {
 		fmt.Fprintf(&b, "model  %s (from %s)\n", s.Model, modelFrom)
 	}
-	fmt.Fprintf(&b, "cloud  main tier %s (from %s)\n", s.Cloud.Model, cloudFrom)
-	local := s.Local.Model
-	if local == "" {
-		local = "whatever the server serves"
+	if from == surfaceShell || !mutated {
+		fmt.Fprintf(&b, "cloud  main tier %s (from %s)\n", s.Cloud.Model, cloudFrom)
+		local := s.Local.Model
+		if local == "" {
+			local = "whatever the server serves"
+		}
+		fmt.Fprintf(&b, "local  %s (from %s) · model %s (from %s)\n", s.Local.BaseURL, localBaseFrom, local, localModelFrom)
+		fmt.Fprintf(&b, "bedrock  %s (from %s) · model %s (from %s)\n", s.Bedrock.Region, bedrockRegionFrom, s.Bedrock.Model, bedrockModelFrom)
 	}
-	fmt.Fprintf(&b, "local  %s (from %s) · model %s (from %s)\n", s.Local.BaseURL, localBaseFrom, local, localModelFrom)
-	fmt.Fprintf(&b, "bedrock  %s (from %s) · model %s (from %s)\n", s.Bedrock.Region, bedrockRegionFrom, s.Bedrock.Model, bedrockModelFrom)
 	for _, w := range s.Warnings {
 		fmt.Fprintf(&b, "warning: %s\n", w)
 	}
-	if s.UserConfig != "" {
+	if from == surfaceShell && s.UserConfig != "" {
 		fmt.Fprintf(&b, "saved in %s; 'manvi use cloud', 'manvi use local', or 'manvi use bedrock' switches every app that runs manvi\n", s.UserConfig)
 	}
 	_, err := io.WriteString(out, b.String())
