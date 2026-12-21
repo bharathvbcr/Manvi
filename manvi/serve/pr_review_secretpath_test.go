@@ -2,10 +2,17 @@ package serve
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // A pull request that changes a credential file must not hand its contents to
@@ -195,3 +202,81 @@ func TestPRReviewDevMapSlicesWithholdSecretPaths(t *testing.T) {
 		}
 	}
 }
+
+type countingPRReviewDevmapClient struct {
+	calls int
+}
+
+func (c *countingPRReviewDevmapClient) Status(_ context.Context) (*mapclient.Status, error) {
+	return &mapclient.Status{}, nil
+}
+
+func (c *countingPRReviewDevmapClient) Advanced(_ context.Context, _ mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
+	c.calls++
+	return mapclient.AdvancedResult{Data: []byte(`{"symbols":[]}`)}, nil
+}
+
+func TestPRReviewRepoPathAndToolsRefuseWindowsAliasesAndDrivePaths(t *testing.T) {
+	refused := []string{
+		"id_rsa.",
+		"C:.env",
+		"C:/foo/bar.go",
+		"CON",
+		".env::$DATA",
+		`"id_rsa."/`,
+	}
+	for _, p := range refused {
+		if err := checkPRReviewRepoPath(p); err == nil {
+			t.Errorf("checkPRReviewRepoPath(%q) = nil, want error", p)
+		}
+	}
+
+	allowed := []string{
+		"pkg/foo.go",
+		"docs/README.md",
+		".github/workflows/verify.yml",
+	}
+	for _, p := range allowed {
+		if err := checkPRReviewRepoPath(p); err != nil {
+			t.Errorf("checkPRReviewRepoPath(%q) = %v, want nil", p, err)
+		}
+	}
+
+	grepClient := &fakePRReviewGrepClient{
+		matches: []dcgrep.Match{{Path: "pkg/foo.go", LineNumber: 1, Line: "package pkg"}},
+	}
+	devmapClient := &countingPRReviewDevmapClient{}
+	reg, err := buildPRReviewToolRegistry(bus.New(), "", "", grepClient, devmapClient, &dcredact.Scrubber{}, nil)
+	if err != nil {
+		t.Fatalf("buildPRReviewToolRegistry: %v", err)
+	}
+	ctx := context.Background()
+
+	for _, bad := range []string{"id_rsa.", "C:.env"} {
+		grepArgs, err := json.Marshal(map[string]any{"pattern": "secret", "path": bad})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := reg.Run(ctx, tools.Call{Name: toolReviewGrep, Arguments: grepArgs})
+		if !res.IsError {
+			t.Errorf("review_grep(path=%q) succeeded (%+v), want error", bad, res)
+		}
+
+		outlineArgs, err := json.Marshal(map[string]any{"path": bad})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res = reg.Run(ctx, tools.Call{Name: toolReviewDevmapOutline, Arguments: outlineArgs})
+		if !res.IsError {
+			t.Errorf("review_devmap_outline(path=%q) succeeded (%+v), want error", bad, res)
+		}
+	}
+
+	if len(grepClient.reqs) != 0 {
+		t.Errorf("dcgrep.Search was invoked %d times for refused paths: %+v", len(grepClient.reqs), grepClient.reqs)
+	}
+	if devmapClient.calls != 0 {
+		t.Errorf("devmapClient.Advanced was invoked %d times for refused paths, want 0", devmapClient.calls)
+	}
+}
+
