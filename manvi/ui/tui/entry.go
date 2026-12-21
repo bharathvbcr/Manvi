@@ -1229,7 +1229,7 @@ func (e *Entry) streamRows(th Theme, body int, g Glyphs) (out []render.Line, rea
 		sl.open = openLine{}
 	}
 	open := text[len(sl.src):]
-	if body >= openMinWidth && !strings.Contains(open, "\n") && sl.md.settled(open) {
+	if body >= openMinWidth && !strings.Contains(open, "\n") && !strings.Contains(open, "<br") && sl.md.settled(open) {
 		if out, ready, ok := e.openRows(sl, th, body, g, open); ok {
 			return out, ready
 		}
@@ -1265,7 +1265,11 @@ func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open stri
 	if strings.IndexFunc(tail, otherSpace) >= 0 {
 		return nil, 0, false
 	}
-	parsed, spans, unresolved := scanInlineSpans(tail, th, th.Base(), true)
+	var prev byte
+	if n := len(oc.prefix); n > 0 {
+		prev = oc.prefix[n-1]
+	}
+	parsed, spans, unresolved := scanInlineAfter(prev, tail, th, th.Base(), true)
 	rows := parsed.Wrap(body)
 	// A wrap that returns no rows has nothing to vouch for. A tail narrower
 	// than the pane is not trimmed, so its trailing blanks stay; after kept
@@ -1322,7 +1326,7 @@ func findOpenCommit(tail string, parsed render.Line, spans []rawSpan, rows []ren
 			}
 			rowStart := pos
 			rowEnd := pos + len(t)
-			if i > 0 && rowEnd <= unresolved {
+			if i > 0 && rowEnd <= unresolved && cleanCut(tail, rowStart) {
 				commitRows = i
 				cutRawPos = rowStart
 			}
@@ -1418,9 +1422,9 @@ func findOpenCommit(tail string, parsed render.Line, spans []rawSpan, rows []ren
 	for i := 0; i <= maxCommit; i++ {
 		clean := false
 		cutPos := 0
-		if si < len(parsed) && (bi == 0 || !spans[si].styled) {
-			clean = true
+		if si < len(parsed) && !spans[si].inner && (bi == 0 || !spans[si].styled) {
 			cutPos = spans[si].rawStart + bi
+			clean = cleanCut(tail, cutPos)
 		}
 		nextSI, nextBI, endRaw, matched := matchRow(si, bi, rows[i])
 		if !matched {
@@ -1716,254 +1720,6 @@ var codeKeywords = map[string]bool{
 	"DELETE": true, "JOIN": true, "CREATE": true, "TABLE": true, "GROUP": true, "ORDER": true,
 }
 
-// hasInlineMarkup reports whether a line contains any delimiter character that
-// parseInlineSpans inspects: backtick, asterisk, tilde, or left bracket.
-func hasInlineMarkup(line string) bool {
-	return strings.ContainsAny(line, "`*~") || strings.Contains(line, "](")
-}
-
-// rawSpan maps one emitted render.Span back to its raw source byte range
-// [rawStart, rawEnd) in the scanned line.
-type rawSpan struct {
-	rawStart int
-	rawEnd   int
-	styled   bool
-}
-
-func parseInlineSpans(line string, th Theme, baseStyle render.Style) render.Line {
-	res, _, _ := scanInlineSpans(line, th, baseStyle, false)
-	return res
-}
-
-// scanInlineSpans parses inline markdown spans in a single UTF-8 byte pass
-// without allocating a rune slice. When track is true and at least one inline
-// construct matches, spans is populated in lockstep with the returned
-// render.Line; when no inline construct matches, spans is nil (signalling a
-// single 1-to-1 literal span covering line). unresolved is the earliest raw
-// byte offset where a future appended delta could close an open delimiter, or
-// len(line) if all delimiters are resolved or permanently literal.
-func scanInlineSpans(line string, th Theme, baseStyle render.Style, track bool) (res render.Line, spans []rawSpan, unresolved int) {
-	unresolved = len(line)
-	if !hasInlineMarkup(line) {
-		return render.Styled(line, baseStyle), nil, len(line)
-	}
-
-	markUnresolved := func(pos int) {
-		if pos < unresolved {
-			unresolved = pos
-		}
-	}
-
-	var matchedAny bool
-	litStart := 0
-
-	flushLiteral := func(end int) {
-		if end > litStart {
-			res = res.Append(line[litStart:end], baseStyle)
-			if track {
-				spans = append(spans, rawSpan{rawStart: litStart, rawEnd: end, styled: false})
-			}
-		}
-	}
-
-	emitStyled := func(rawStart, rawEnd, textStart, textEnd int, s render.Style) {
-		flushLiteral(rawStart)
-		matchedAny = true
-		if textEnd > textStart {
-			res = res.Append(line[textStart:textEnd], s)
-			if track {
-				spans = append(spans, rawSpan{rawStart: rawStart, rawEnd: rawEnd, styled: true})
-			}
-		}
-		litStart = rawEnd
-	}
-
-	noMoreDoubleStar := false
-	noMoreDoubleTilde := false
-	noMoreStar := false
-	// Monotonic cache for [label](...) closePar scans so repeated "[a]([b](..."
-	// sequences stay O(n).
-	lastParStart := -1
-	lastParStop := -1
-
-	n := len(line)
-	for i := 0; i < n; {
-		switch line[i] {
-		case '`':
-			rel := strings.IndexByte(line[i+1:], '`')
-			if rel >= 0 {
-				end := i + 1 + rel
-				// The informational colour, not the brand's red: red text in the
-				// middle of a sentence reads as the part that went wrong.
-				emitStyled(i, end+1, i+1, end, th.Status(StatusInfo))
-				i = end + 1
-				continue
-			}
-			markUnresolved(i)
-			i++
-			continue
-
-		case '*':
-			if i+1 < n && line[i+1] == '*' {
-				rel := -1
-				if !noMoreDoubleStar && i+2 < n {
-					rel = strings.Index(line[i+2:], "**")
-				}
-				if rel > 0 {
-					end := i + 2 + rel
-					emitStyled(i, end+2, i+2, end, baseStyle.With(render.Bold))
-					i = end + 2
-					continue
-				}
-				if rel < 0 {
-					noMoreDoubleStar = true
-					markUnresolved(i)
-				}
-				// rel == 0 (e.g. "****") is permanently literal for byte i.
-				i++
-				continue
-			}
-			// Single '*': at end of line it could still become "**" or "*italic*".
-			if i+1 == n {
-				markUnresolved(i)
-				i++
-				continue
-			}
-			// If the next rune is whitespace, this '*' can never open an italic span.
-			if !utf8.FullRuneInString(line[i+1:]) {
-				markUnresolved(i)
-				i++
-				continue
-			}
-			rFirst, _ := utf8.DecodeRuneInString(line[i+1:])
-			if !unicode.IsSpace(rFirst) {
-				rel := -1
-				if !noMoreStar {
-					rel = strings.IndexByte(line[i+1:], '*')
-				}
-				if rel >= 0 {
-					end := i + 1 + rel
-					rLast, _ := utf8.DecodeLastRuneInString(line[i+1 : end])
-					if !unicode.IsSpace(rLast) {
-						emitStyled(i, end+1, i+1, end, baseStyle.With(render.Italic))
-						i = end + 1
-						continue
-					}
-					// Closing '*' is preceded by space: permanently literal.
-				} else {
-					noMoreStar = true
-					markUnresolved(i)
-				}
-			}
-			i++
-			continue
-
-		case '~':
-			if i+1 == n {
-				// Trailing '~' could become "~~" on the next delta.
-				markUnresolved(i)
-				i++
-				continue
-			}
-			if line[i+1] == '~' {
-				rel := -1
-				if !noMoreDoubleTilde && i+2 < n {
-					rel = strings.Index(line[i+2:], "~~")
-				}
-				if rel > 0 {
-					end := i + 2 + rel
-					emitStyled(i, end+2, i+2, end, baseStyle.With(render.Strike))
-					i = end + 2
-					continue
-				}
-				if rel < 0 {
-					noMoreDoubleTilde = true
-					markUnresolved(i)
-				}
-				// rel == 0 (e.g. "~~~~") is permanently literal for byte i.
-				i++
-				continue
-			}
-			i++
-			continue
-
-		case '[':
-			// Markdown link: [label](url)
-			closeBr := i + 1
-			for closeBr < n && line[closeBr] != ']' && line[closeBr] != '[' {
-				closeBr++
-			}
-			if closeBr == n {
-				// No closing ']' or nested '[' yet: future delta could close it.
-				markUnresolved(i)
-				i++
-				continue
-			}
-			if line[closeBr] == '[' || closeBr == i+1 {
-				// Nested '[' or empty "[]": permanently literal.
-				i++
-				continue
-			}
-			// line[closeBr] == ']' with non-empty label.
-			if closeBr+1 == n {
-				// Ends right at "[label]": next delta could start with "(".
-				markUnresolved(i)
-				i++
-				continue
-			}
-			if line[closeBr+1] != '(' {
-				// ']' not followed by '(': permanently literal (e.g. JSON arrays).
-				i++
-				continue
-			}
-			parStart := closeBr + 2
-			closePar := parStart
-			if lastParStart >= 0 && parStart >= lastParStart && parStart <= lastParStop {
-				closePar = lastParStop
-			} else {
-				for closePar < n {
-					c := line[closePar]
-					if c < utf8.RuneSelf {
-						if c == ')' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f' {
-							break
-						}
-						closePar++
-					} else {
-						r, size := utf8.DecodeRuneInString(line[closePar:])
-						if unicode.IsSpace(r) {
-							break
-						}
-						closePar += size
-					}
-				}
-				lastParStart = parStart
-				lastParStop = closePar
-			}
-			if closePar == n {
-				// Still inside "(url" with no ')' or whitespace: unresolved.
-				markUnresolved(i)
-				i++
-				continue
-			}
-			if line[closePar] == ')' && closePar > parStart {
-				emitStyled(i, closePar+1, i+1, closeBr, th.Status(StatusInfo).With(render.Bold))
-				i = closePar + 1
-				continue
-			}
-			// Either whitespace inside "(...)" or empty "()": permanently literal.
-			i++
-			continue
-		}
-		i++
-	}
-
-	if !matchedAny {
-		return render.Styled(line, baseStyle), nil, unresolved
-	}
-	flushLiteral(n)
-	return res, spans, unresolved
-}
-
 // highlightCodeLine performs a single-pass lexical highlight over raw so
 // keywords, strings, inline comments, and numbers all highlight cleanly on the
 // same line instead of strings suppressing keyword highlighting.
@@ -2116,6 +1872,21 @@ func expandTabs(s string) string {
 type mdState struct {
 	inCode bool
 	lang   string
+	// The fence that opened the block: its character and length, which its
+	// close must match, the bytes it was indented by, and how many fences of a
+	// Markdown example are open inside it.
+	mark   byte
+	run    int
+	indent int
+	nest   int
+
+	// quote is the state inside a block quote while a fence is open there. It
+	// is replaced and never written through, as copies of a state share it.
+	quote *mdState
+	// quoteDepth is how many ">" the lines of that block carry, and quiet draws
+	// text as a quote's.
+	quoteDepth int
+	quiet      bool
 
 	pre   bool
 	diff  bool
@@ -2136,11 +1907,13 @@ const (
 	mdHeading1
 	mdHeading2
 	mdHeading3
+	mdHeading4
 	mdBullet
 	mdOrdered
 	mdQuote
 	mdRule
 	mdTable
+	mdHTML
 )
 
 // mdPrefixSpan is how much of a line kind reads: the longest literal it tests
@@ -2170,11 +1943,11 @@ func (st *mdState) kind(raw string) mdKind {
 	}
 	trimmed := strings.TrimSpace(raw)
 	switch {
-	case strings.HasPrefix(trimmed, "```"):
+	case st.fence(trimmed) == fenceOpen || st.fence(trimmed) == fenceClose:
 		return mdFence
 	case st.inCode:
 		if st.lang == "diff" || st.lang == "patch" {
-			if k := diffKind(raw); k != mdParagraph {
+			if k := diffKind(st.dedent(raw)); k != mdParagraph {
 				return k
 			}
 		}
@@ -2185,18 +1958,106 @@ func (st *mdState) kind(raw string) mdKind {
 		return mdHeading2
 	case strings.HasPrefix(raw, "### "):
 		return mdHeading3
-	case trimmed == "---" || trimmed == "***" || trimmed == "___":
+	case strings.HasPrefix(raw, "#### "), strings.HasPrefix(raw, "##### "), strings.HasPrefix(raw, "###### "):
+		return mdHeading4
+	case isRule(trimmed):
 		return mdRule
 	case strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "- "):
 		return mdBullet
-	case strings.HasPrefix(trimmed, "> "):
+	case strings.HasPrefix(trimmed, ">") && !strings.HasPrefix(trimmed, ">=") && !strings.HasPrefix(trimmed, ">>>"):
+		// A comparison and a Python prompt are not quotes.
 		return mdQuote
+	case isDetails(trimmed):
+		return mdHTML
 	case len(trimmed) >= 3 && strings.HasPrefix(trimmed, "|") && strings.HasSuffix(trimmed, "|"):
 		return mdTable
 	case orderedMarker(trimmed) > 0:
 		return mdOrdered
 	}
 	return mdParagraph
+}
+
+// isRule reports a thematic break: three or more of one of -, * and _, with or
+// without blanks between them.
+func isRule(trimmed string) bool {
+	if trimmed == "" || strings.IndexByte("-*_", trimmed[0]) < 0 {
+		return false
+	}
+	return strings.Count(trimmed, trimmed[:1]) >= 3 && strings.Trim(trimmed, trimmed[:1]+" ") == ""
+}
+
+// isDetails reports a line that is only the tags of a collapsible section.
+func isDetails(trimmed string) bool {
+	rest := strings.TrimPrefix(strings.TrimPrefix(trimmed, "<details>"), "<details open>")
+	return trimmed != "" && rest == "" || trimmed == "</details>" ||
+		strings.HasPrefix(rest, "<summary>") && strings.HasSuffix(rest, "</summary>")
+}
+
+// opensDetails reports whether raw, a line still arriving, could be one.
+func opensDetails(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return strings.HasPrefix(s, "<details") || strings.HasPrefix(s, "<summary") || strings.HasPrefix(s, "</details")
+}
+
+// alertLabels are the callouts a quote can open with: [!NOTE].
+var alertLabels = map[string]struct {
+	name   string
+	status StatusKind
+}{
+	"[!NOTE]": {"Note", StatusInfo}, "[!TIP]": {"Tip", StatusPass}, "[!IMPORTANT]": {"Important", StatusInfo},
+	"[!WARNING]": {"Warning", StatusWarn}, "[!CAUTION]": {"Caution", StatusBlock},
+}
+
+// text is the style of running text in this state.
+func (st *mdState) text(th Theme) render.Style {
+	if st.quiet {
+		return th.Muted()
+	}
+	return th.Base()
+}
+
+// quoted renders a line of a block quote: a bar for each level, then whatever
+// block the rest of the line is.
+func (st *mdState) quoted(out []render.Line, trimmed string, th Theme, width int) []render.Line {
+	inner := mdState{quiet: true}
+	limit := len(trimmed)
+	if st.quote != nil {
+		inner = *st.quote
+		limit = inner.quoteDepth
+	}
+	depth := 0
+	for depth < limit && strings.HasPrefix(trimmed, ">") {
+		trimmed = strings.TrimPrefix(trimmed[1:], " ")
+		depth++
+		if next := strings.TrimLeft(trimmed, " "); strings.HasPrefix(next, ">") && depth < limit {
+			trimmed = next
+		}
+	}
+	// A pane has room for only so many bars.
+	shown := min(depth, max((width-8)/2, 0), 6)
+	bars := render.Styled(strings.Repeat(th.Glyphs().VBar+" ", shown), render.Style{Fg: th.ruleColor(), Bg: th.Bg})
+	if shown == 0 {
+		bars = nil
+	}
+	inner.quoteDepth = depth
+	var rows []render.Line
+	if a, ok := alertLabels[strings.TrimSpace(trimmed)]; ok && !inner.inCode {
+		mark := ""
+		if a.status == StatusWarn || a.status == StatusBlock {
+			mark = th.Glyphs().Warn + " "
+		}
+		rows = render.Styled(mark+a.name, th.Status(a.status).With(render.Bold)).Wrap(width - 2*shown)
+	} else {
+		rows = inner.line(nil, trimmed, th, width-2*shown)
+	}
+	st.quote = nil
+	if inner.inCode {
+		st.quote = &inner
+	}
+	for _, r := range rows {
+		out = append(out, bars.Concat(r))
+	}
+	return out
 }
 
 // diffKind classifies a line of a unified diff, and answers mdParagraph for a
@@ -2237,7 +2098,8 @@ func orderedMarker(s string) int {
 // prefix test on raw or on its trimmed form, so it is decided once trimmed
 // holds mdPrefixSpan bytes — trimmed, not raw, because a "-" followed only by
 // blanks is not yet a list item and a delta carrying text makes it one — and a
-// leading "|" could still become a table row when a closing "|" arrives. A
+// leading "|" could still become a table row when a closing "|" arrives, and a
+// leading "\[", "$$" or "<details" a block when its close does. A
 // fence, which is a state and not a kind, is excluded by inCode. Inline markup
 // is handled incrementally inside openRows via span checkpointing.
 func (st *mdState) settled(raw string) bool {
@@ -2245,6 +2107,8 @@ func (st *mdState) settled(raw string) bool {
 	return !st.inCode &&
 		len(trimmed) >= mdPrefixSpan &&
 		!strings.HasPrefix(trimmed, "|") &&
+		!opensMath(raw) &&
+		!opensDetails(raw) &&
 		st.kind(raw) == mdParagraph
 }
 
@@ -2252,34 +2116,49 @@ func (st *mdState) settled(raw string) bool {
 func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []render.Line {
 	trimmed := strings.TrimSpace(raw)
 
-	switch k := st.kind(raw); k {
+	k := st.kind(raw)
+	if k != mdQuote {
+		st.quote = nil
+	}
+	switch k {
 	case mdFence:
 		// A fence draws nothing itself. The block it opens is told from the
 		// prose around it by its surface and the rule down its left edge, which
 		// say the same thing as a box did in two rows fewer.
-		if st.inCode = !st.inCode; st.inCode {
-			st.lang = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "```")))
-		}
+		st.stepFence(raw)
 		return out
 
 	case mdCode:
-		return codeRows(out, highlightCodeLine(expandTabs(raw), th, st.lang), th, width)
+		st.stepFence(raw)
+		return st.codeRows(out, highlightCodeLine(expandTabs(st.dedent(raw)), th, st.lang), th, width)
 
 	case mdDiffHeader, mdHunk, mdAdded, mdRemoved:
 		if st.inCode {
-			return codeRows(out, diffLine(k, expandTabs(raw), th, th.Bg), th, width)
+			return st.codeRows(out, diffLine(k, expandTabs(st.dedent(raw)), th, th.Bg), th, width)
 		}
 		st.diff = true
 		return append(out, diffLine(k, expandTabs(raw), th, th.Bg).Wrap(width)...)
 
 	case mdHeading1:
 		style := render.Style{Fg: th.Accent, Bg: th.Bg, Attrs: render.Bold}
-		return append(out, parseInlineSpans(strings.TrimPrefix(raw, "# "), th, style).Wrap(width)...)
+		return append(out, wrapInline(headingText(raw), th, style, width)...)
 	case mdHeading2:
-		return append(out, parseInlineSpans(strings.TrimPrefix(raw, "## "), th, th.Strong()).Wrap(width)...)
+		return append(out, wrapInline(headingText(raw), th, th.Strong(), width)...)
 	case mdHeading3:
 		style := render.Style{Fg: th.FgMuted, Bg: th.Bg, Attrs: render.Bold}
-		return append(out, parseInlineSpans(strings.TrimPrefix(raw, "### "), th, style).Wrap(width)...)
+		return append(out, wrapInline(headingText(raw), th, style, width)...)
+
+	case mdHeading4:
+		style := render.Style{Fg: th.FgMuted, Bg: th.Bg, Attrs: render.Italic}
+		return append(out, wrapInline(headingText(raw), th, style, width)...)
+
+	case mdHTML:
+		_, summary, ok := strings.Cut(trimmed, "<summary>")
+		if !ok {
+			return out
+		}
+		text := th.Glyphs().Expanded + " " + strings.TrimSuffix(summary, "</summary>")
+		return append(out, wrapInline(text, th, th.Strong(), width)...)
 
 	case mdRule:
 		glyph := "─"
@@ -2305,12 +2184,24 @@ func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []re
 		if depth > 8 {
 			depth = 8
 		}
+		rest = strings.TrimSpace(rest)
+		if box, text, ok := taskBox(rest, th); ok {
+			rest = text
+			if k == mdBullet {
+				mark = box
+			} else {
+				mark += " " + box
+			}
+		}
 		lead := strings.Repeat(" ", depth) + mark + " "
 		leadW := render.StringWidth(lead)
 		if leadW+8 > width {
 			lead, leadW = mark+" ", render.StringWidth(mark)+1
 		}
-		rows := parseInlineSpans(strings.TrimSpace(rest), th, th.Base()).Wrap(width - leadW)
+		if leadW+2 > width {
+			lead, leadW = "", 0
+		}
+		rows := wrapInline(rest, th, st.text(th), width-leadW)
 		for i, r := range rows {
 			if i == 0 {
 				out = append(out, render.Styled(lead, th.Muted()).Concat(r))
@@ -2321,12 +2212,7 @@ func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []re
 		return out
 
 	case mdQuote:
-		bar := render.Styled(th.Glyphs().VBar+" ", render.Style{Fg: th.ruleColor(), Bg: th.Bg})
-		quoted := strings.TrimSpace(strings.TrimPrefix(trimmed, ">"))
-		for _, r := range parseInlineSpans(quoted, th, th.Muted()).Wrap(width - 2) {
-			out = append(out, bar.Concat(r))
-		}
-		return out
+		return st.quoted(out, trimmed, th, width)
 
 	case mdTable:
 		return append(out, renderTableRow(trimmed, th, width)...)
@@ -2335,15 +2221,47 @@ func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []re
 	if st.pre {
 		return append(out, render.Styled(expandTabs(raw), st.plain).Wrap(width)...)
 	}
-	return append(out, parseInlineSpans(raw, th, th.Base()).Wrap(width)...)
+	return append(out, wrapInline(raw, th, st.text(th), width)...)
+}
+
+// headingText is a heading's text without its marks, the closing ones too.
+func headingText(raw string) string {
+	text := strings.TrimSpace(strings.TrimLeft(raw, "#"))
+	if open := strings.TrimRight(text, "#"); strings.HasSuffix(open, " ") {
+		text = strings.TrimSpace(open)
+	}
+	return text
+}
+
+// taskBox reads the checkbox opening a list item.
+func taskBox(item string, th Theme) (box, rest string, ok bool) {
+	if len(item) < 4 || item[0] != '[' || item[2] != ']' || item[3] != ' ' {
+		return "", "", false
+	}
+	switch item[1] {
+	case ' ':
+		box = "☐"
+	case 'x', 'X':
+		box = "☑"
+	default:
+		return "", "", false
+	}
+	if !th.Unicode {
+		box = strings.ToLower(item[:3])
+	}
+	return box, strings.TrimSpace(item[4:]), true
 }
 
 // codeRows appends a line of a code block: a rule, then the line, wrapped when
 // it is longer than the pane. It was cut at the edge, which ended a long line
 // in an ellipsis and left its end unreadable at any width. The rule is what
-// sets the block apart; it sits on the transcript's own ground, not a fill.
-func codeRows(out []render.Line, l render.Line, th Theme, width int) []render.Line {
+// sets the block apart; it sits on the transcript's own ground, not a fill. A
+// block inside a list item stands under the item's text.
+func (st *mdState) codeRows(out []render.Line, l render.Line, th Theme, width int) []render.Line {
 	rule := render.Styled(th.Glyphs().VBar+" ", render.Style{Fg: th.ruleColor(), Bg: th.Bg})
+	if pad := min(st.indent, 8); pad > 0 && width >= pad+16 {
+		rule = render.Styled(strings.Repeat(" ", pad), th.Base()).Concat(rule)
+	}
 	inner := width - rule.Width()
 	if inner < 1 {
 		inner = 1

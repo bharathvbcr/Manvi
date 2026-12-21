@@ -9,17 +9,31 @@ import (
 
 // blocks renders a reply or a prefix of completed lines. In prefix mode
 // the caller removed the final newline, which still counts toward consumed.
-// Never freeze a table's widths while another row could still arrive.
+// Never freeze a table's widths while another row could still arrive, or the
+// source of a formula while its close could.
 func (st *mdState) blocks(out []render.Line, text string, th Theme, width int, prefix bool) ([]render.Line, int) {
 	lines := strings.Split(text, "\n")
 	consumed := 0
 	for len(lines) > 0 {
 		raw := lines[0]
-		rows, align, n := st.readTable(lines, prefix)
+		src, n := st.readMath(lines, prefix)
 		if n == 0 {
 			break
 		}
-		if rows == nil {
+		drawn := false
+		if n > 0 {
+			out, drawn = drawMath(out, raw, src, th, width)
+		}
+		var rows [][]string
+		var align []string
+		if !drawn {
+			if rows, align, n = st.readTable(lines, prefix); n == 0 {
+				break
+			}
+		}
+		if drawn {
+			// Its rows are in out.
+		} else if rows == nil {
 			out = st.line(out, raw, th, width)
 		} else {
 			out = drawTable(out, rows, align, th, width)
@@ -72,7 +86,7 @@ func (st *mdState) readTable(lines []string, prefix bool) ([][]string, []string,
 			}
 			break
 		}
-		if size+len(lines[n]) > 64<<10 || strings.HasPrefix(strings.TrimSpace(lines[n]), "```") {
+		if size+len(lines[n]) > 64<<10 || st.fence(strings.TrimSpace(lines[n])) != fenceNone {
 			break
 		}
 		cells := tableCells(lines[n], sep)
@@ -157,16 +171,20 @@ func tableDivider(line, sep string, n int) []string {
 func drawTable(out []render.Line, rows [][]string, align []string, th Theme, width int) []render.Line {
 	cols := len(align)
 	sizes := make([]int, cols)
-	grid := make([][]render.Line, len(rows))
+	grid := make([][][]render.Line, len(rows))
 	for i, row := range rows {
 		style := th.Base()
 		if i == 0 {
 			style = th.Strong()
 		}
 		for j, c := range row {
-			cell := parseInlineSpans(expandTabs(c), th, style)
+			var cell []render.Line
+			for _, part := range splitBreaks(expandTabs(c)) {
+				line := parseInlineSpans(strings.TrimSpace(part), th, style)
+				cell = append(cell, line)
+				sizes[j] = max(sizes[j], line.Width(), 1)
+			}
 			grid[i] = append(grid[i], cell)
-			sizes[j] = max(sizes[j], cell.Width(), 1)
 		}
 	}
 	// Reserve short columns at their natural width, then share the remaining
@@ -175,7 +193,7 @@ func drawTable(out []render.Line, rows [][]string, align []string, th Theme, wid
 	if room < 10*cols {
 		if len(grid) == 1 {
 			for _, label := range grid[0] {
-				out = append(out, label.Wrap(width)...)
+				out = append(out, wrapCell(label, width)...)
 			}
 			return out
 		}
@@ -184,11 +202,11 @@ func drawTable(out []render.Line, rows [][]string, align []string, th Theme, wid
 				out = append(out, nil)
 			}
 			for j, cell := range row {
-				label := grid[0][j]
-				if label.Width() > 0 {
-					cell = label.Append(": ", th.Muted()).Concat(cell)
+				if label := joinCell(grid[0][j]); label.Width() > 0 {
+					first := label.Append(": ", th.Muted()).Concat(cell[0])
+					cell = append([]render.Line{first}, cell[1:]...)
 				}
-				out = append(out, cell.Wrap(width)...)
+				out = append(out, wrapCell(cell, width)...)
 			}
 		}
 		return out
@@ -211,7 +229,7 @@ func drawTable(out []render.Line, rows [][]string, align []string, th Theme, wid
 		wrapped := make([][]render.Line, cols)
 		height := 1
 		for j, c := range row {
-			wrapped[j] = c.Wrap(sizes[j])
+			wrapped[j] = wrapCell(c, sizes[j])
 			height = max(height, len(wrapped[j]))
 		}
 		for k := 0; k < height; k++ {
@@ -243,6 +261,27 @@ func drawTable(out []render.Line, rows [][]string, align []string, th Theme, wid
 		if i == 0 {
 			out = append(out, render.Styled(strings.Repeat(glyphs.HBar, used+3*(cols-1)), rule))
 		}
+	}
+	return out
+}
+
+// wrapCell wraps each line of a cell.
+func wrapCell(cell []render.Line, width int) []render.Line {
+	var out []render.Line
+	for _, l := range cell {
+		out = append(out, l.Wrap(width)...)
+	}
+	return out
+}
+
+// joinCell is a cell on one line.
+func joinCell(cell []render.Line) render.Line {
+	var out render.Line
+	for i, l := range cell {
+		if i > 0 && len(l) > 0 {
+			out = out.Append(" ", l[0].Style)
+		}
+		out = out.Concat(l)
 	}
 	return out
 }

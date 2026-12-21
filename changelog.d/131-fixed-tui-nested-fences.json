@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "A code block holding shorter fences is no longer cut at the first of them in the TUI, on screen or when copied."
+}
