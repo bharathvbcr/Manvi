@@ -1026,7 +1026,60 @@ var (
 		"--format": true,
 		"--output": true,
 	}
+	xargsLongValueFlags = map[string]bool{
+		"--arg-file":         true,
+		"--delimiter":        true,
+		"--max-lines":        true,
+		"--max-args":         true,
+		"--max-procs":        true,
+		"--max-chars":        true,
+		"--process-slot-var": true,
+	}
 )
+
+// xargsFlagsFailClosed reports whether consumed xargs option tokens contain
+// replacement flags (-I, -i, -J, --replace, --replace=*) or a value-taking
+// option missing its operand, all of which must fail closed.
+func xargsFlagsFailClosed(flags []string) bool {
+	for i := 0; i < len(flags); i++ {
+		arg := flags[i]
+		if arg == "--" {
+			return false
+		}
+		if strings.HasPrefix(arg, "--") {
+			if arg == "--replace" || strings.HasPrefix(arg, "--replace=") {
+				return true
+			}
+			if xargsLongValueFlags[arg] {
+				if i+1 >= len(flags) {
+					return true
+				}
+				i++
+			}
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			return false
+		}
+		short := arg[1:]
+		for idx := 0; idx < len(short); idx++ {
+			ch := short[idx]
+			if ch == 'I' || ch == 'i' || ch == 'J' {
+				return true
+			}
+			if strings.IndexByte("adELnPsRS", ch) >= 0 {
+				if idx+1 == len(short) {
+					if i+1 >= len(flags) {
+						return true
+					}
+					i++
+				}
+				break
+			}
+		}
+	}
+	return false
+}
 
 // consumeRunnerFlags strips leading POSIX/GNU flags from work/dyn for a
 // transparent command wrapper. shortValueFlags lists single-letter options that
@@ -1100,9 +1153,9 @@ func consumeRunnerFlags(
 
 // unwrapCommandWrappers strips leading K=V environment assignments and
 // normalized command wrappers (`env`, `command`, `builtin`, `exec`, `nohup`,
-// `timeout`, `nice`, `ionice`, `stdbuf`, `time`), consuming their flags and
-// positional operands (such as `timeout`'s duration) and stopping flag parsing
-// at `--`.
+// `timeout`, `nice`, `ionice`, `stdbuf`, `time`, `setsid`, `xargs`), consuming
+// their flags and positional operands (such as `timeout`'s duration) and
+// stopping flag parsing at `--`.
 //
 // When `env -S` / `--split-string` is encountered, its payload is re-parsed
 // and spliced into the token stream so wrapped commands are still inspected;
@@ -1361,6 +1414,40 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 				return nil, nil, true
 			}
 			continue
+		case "setsid":
+			work = work[1:]
+			dyn = dyn[1:]
+			var fc bool
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "", nil)
+			if fc {
+				return nil, nil, true
+			}
+			continue
+		case "xargs":
+			work = work[1:]
+			dyn = dyn[1:]
+			before := work
+			var fc bool
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "adEIJLnPsRS", xargsLongValueFlags)
+			if fc {
+				return nil, nil, true
+			}
+			consumed := before[:len(before)-len(work)]
+			if xargsFlagsFailClosed(consumed) {
+				return nil, nil, true
+			}
+			if len(work) == 0 {
+				return nil, nil, false
+			}
+			if dyn[0] {
+				return nil, nil, true
+			}
+			// xargs appends stdin-supplied arguments to the wrapped command at runtime;
+			// append a dynamic trailing marker so push/git/gh/sh guards fail closed
+			// when runtime arguments could alter the subcommand or push flags.
+			work = append(slices.Clone(work), "")
+			dyn = append(slices.Clone(dyn), true)
+			continue
 		default:
 			return work, dyn, false
 		}
@@ -1368,16 +1455,42 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 	return nil, nil, false
 }
 
-func isGitAliasConfig(kv string) bool {
+// isBlockedGitPushConfig reports whether an inline `-c` or `--config-env`
+// key-value pair defines a git config key that can alias subcommands or mutate
+// push behavior (`alias.*`, `push.*`, `remote.*.push`, `remote.*.pushurl`,
+// `remote.*.mirror`, `url.*.pushInsteadOf`, `branch.*.pushRemote`).
+func isBlockedGitPushConfig(kv string) bool {
 	key, _, _ := strings.Cut(kv, "=")
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "alias.")
+	k := strings.ToLower(strings.TrimSpace(key))
+	if strings.HasPrefix(k, "alias.") || strings.HasPrefix(k, "push.") {
+		return true
+	}
+	section, rest, ok := strings.Cut(k, ".")
+	if !ok {
+		return false
+	}
+	lastDot := strings.LastIndexByte(rest, '.')
+	if lastDot < 0 {
+		return false
+	}
+	varName := rest[lastDot+1:]
+	switch section {
+	case "remote":
+		return varName == "push" || varName == "pushurl" || varName == "mirror"
+	case "url":
+		return varName == "pushinsteadof"
+	case "branch":
+		return varName == "pushremote"
+	default:
+		return false
+	}
 }
 
 // parseGitGlobalOptions skips git top-level options before the subcommand and
-// returns the index of the subcommand token in tokens. When blockAliases is
-// true, any `-c` or `--config-env` defining an `alias.*` key (case-insensitive)
-// or lacking its value token returns a non-empty error string.
-func parseGitGlobalOptions(tokens []string, blockAliases bool) (int, string) {
+// returns the index of the subcommand token in tokens. When blockPushConfig is
+// true, any `-c` or `--config-env` defining a push-mutating or alias key
+// (case-insensitive) or lacking its value token returns a non-empty error string.
+func parseGitGlobalOptions(tokens []string, blockPushConfig bool) (int, string) {
 	i := 0
 	for i < len(tokens) {
 		tok := tokens[i]
@@ -1391,41 +1504,41 @@ func parseGitGlobalOptions(tokens []string, blockAliases bool) (int, string) {
 		switch {
 		case tok == "-c":
 			if i+1 >= len(tokens) {
-				if blockAliases {
+				if blockPushConfig {
 					return i, "git push policy blocks incomplete git -c config flag"
 				}
 				i++
 				continue
 			}
-			if blockAliases && isGitAliasConfig(tokens[i+1]) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", tokens[i+1])
+			if blockPushConfig && isBlockedGitPushConfig(tokens[i+1]) {
+				return i, fmt.Sprintf("git push policy blocks inline git config %q", tokens[i+1])
 			}
 			i += 2
 		case strings.HasPrefix(tok, "-c") && len(tok) > 2:
 			val := tok[2:]
-			if blockAliases && isGitAliasConfig(val) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", val)
+			if blockPushConfig && isBlockedGitPushConfig(val) {
+				return i, fmt.Sprintf("git push policy blocks inline git config %q", val)
 			}
 			i++
 		case tok == "--config-env":
 			if i+1 >= len(tokens) {
-				if blockAliases {
+				if blockPushConfig {
 					return i, "git push policy blocks incomplete git --config-env flag"
 				}
 				i++
 				continue
 			}
-			if blockAliases && isGitAliasConfig(tokens[i+1]) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", tokens[i+1])
+			if blockPushConfig && isBlockedGitPushConfig(tokens[i+1]) {
+				return i, fmt.Sprintf("git push policy blocks inline git config %q", tokens[i+1])
 			}
 			i += 2
 		case strings.HasPrefix(tok, "--config-env="):
 			val := strings.TrimPrefix(tok, "--config-env=")
-			if blockAliases && (strings.TrimSpace(val) == "" || isGitAliasConfig(val)) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", val)
+			if blockPushConfig && (strings.TrimSpace(val) == "" || isBlockedGitPushConfig(val)) {
+				return i, fmt.Sprintf("git push policy blocks inline git config %q", val)
 			}
 			i++
-		case tok == "-C" || tok == "--git-dir" || tok == "--work-tree" || tok == "--namespace" || tok == "--super-prefix":
+		case tok == "-C" || tok == "--git-dir" || tok == "--work-tree" || tok == "--namespace" || tok == "--super-prefix" || tok == "--attr-source":
 			if i+1 < len(tokens) {
 				i += 2
 			} else {
@@ -2190,13 +2303,13 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 	if commandBasename(unwrapped[0]) != "git" {
 		return "", false
 	}
-	subIdx, aliasErr := parseGitGlobalOptions(unwrapped[1:], true)
-	if aliasErr != "" {
-		return aliasErr, true
+	subIdx, cfgErr := parseGitGlobalOptions(unwrapped[1:], true)
+	if cfgErr != "" {
+		return cfgErr, true
 	}
 	i := 1 + subIdx
-	if i < len(unwrappedDyn) && unwrappedDyn[i] {
-		return "Force pushes are not allowed (dynamic git subcommand).", true
+	if slices.Contains(unwrappedDyn[1:min(i+1, len(unwrappedDyn))], true) {
+		return "Force pushes are not allowed (dynamic git options or subcommand).", true
 	}
 	if i >= len(unwrapped) || unwrapped[i] != "push" {
 		return "", false
@@ -2215,9 +2328,10 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
 			switch {
-			case arg == "-f", arg == "--force",
-				arg == "--force-with-lease", strings.HasPrefix(arg, "--force-with-lease="),
-				arg == "--force-if-includes":
+			case arg == "-f",
+				matchGitLongOptionPrefix(arg, "--force", "--for", false),
+				matchGitLongOptionPrefix(arg, "--force-with-lease", "--force-w", true),
+				matchGitLongOptionPrefix(arg, "--force-if-includes", "--force-i", false):
 				return "Force pushes are not allowed.", true
 			case arg == "-o", arg == "--push-option", arg == "--repo", arg == "--receive-pack", arg == "--exec":
 				j++ // consume flag value
@@ -2239,6 +2353,23 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// matchGitLongOptionPrefix reports whether arg is a valid, unambiguous Git
+// long-option prefix of full (starting with at least minPrefix). When
+// allowValue is true, an attached "=..." value is stripped before matching
+// (for options such as --force-with-lease=<refname>:<expect>).
+func matchGitLongOptionPrefix(arg, full, minPrefix string, allowValue bool) bool {
+	name := arg
+	if allowValue {
+		if idx := strings.IndexByte(arg, '='); idx >= 0 {
+			name = arg[:idx]
+		}
+	}
+	return len(name) >= len(minPrefix) &&
+		len(name) <= len(full) &&
+		strings.HasPrefix(name, minPrefix) &&
+		strings.HasPrefix(full, name)
 }
 
 func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch string) (string, bool) {
@@ -2285,17 +2416,22 @@ func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch 
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
 			switch {
-			case arg == "-f", arg == "--force",
-				arg == "--force-with-lease", strings.HasPrefix(arg, "--force-with-lease="),
-				arg == "--force-if-includes":
+			case arg == "-f",
+				matchGitLongOptionPrefix(arg, "--force", "--for", false),
+				matchGitLongOptionPrefix(arg, "--force-with-lease", "--force-w", true),
+				matchGitLongOptionPrefix(arg, "--force-if-includes", "--force-i", false):
 				return "branch-pinned push policy blocks force push flags", true
-			case arg == "-d", arg == "--delete":
+			case arg == "-d",
+				matchGitLongOptionPrefix(arg, "--delete", "--de", false):
 				return "branch-pinned push policy blocks remote ref deletion", true
-			case arg == "--tags", arg == "--follow-tags":
+			case matchGitLongOptionPrefix(arg, "--tags", "--ta", false),
+				matchGitLongOptionPrefix(arg, "--follow-tags", "--fol", false):
 				return "branch-pinned push policy blocks tag pushes", true
-			case arg == "--all", arg == "--mirror":
+			case matchGitLongOptionPrefix(arg, "--all", "--al", false),
+				matchGitLongOptionPrefix(arg, "--branches", "--b", false),
+				matchGitLongOptionPrefix(arg, "--mirror", "--m", false):
 				return "branch-pinned push policy blocks --all and --mirror pushes", true
-			case arg == "--prune":
+			case matchGitLongOptionPrefix(arg, "--prune", "--pru", false):
 				return "branch-pinned push policy blocks --prune pushes", true
 			case arg == "-o", arg == "--push-option", arg == "--repo", arg == "--receive-pack", arg == "--exec":
 				j++ // consume flag value
