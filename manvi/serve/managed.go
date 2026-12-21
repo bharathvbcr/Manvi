@@ -11,7 +11,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1550,134 +1549,12 @@ func sameIsolationPolicy(a, b *sandbox.IsolationPolicy) bool {
 	return errA == nil && errB == nil && bytes.Equal(ab, bb)
 }
 
-func detectManagedOuterContainer(reqRuntime sandbox.ContainerRuntimeKind) (sandbox.SandboxOwner, bool) {
-	switch sandbox.SandboxOwner(strings.TrimSpace(os.Getenv("WAYLODE_SANDBOX_OWNER"))) {
-	case sandbox.OwnerOCIContainer:
-		return sandbox.OwnerOCIContainer, true
-	case sandbox.OwnerAppleMicroVM:
-		return sandbox.OwnerAppleMicroVM, true
-	case sandbox.OwnerRemoteContainer:
-		return sandbox.OwnerRemoteContainer, true
-	}
-	if strings.TrimSpace(os.Getenv("WAYLODE_ISOLATION_POSTURE")) == string(sandbox.PostureContainer) {
-		rt := sandbox.ContainerRuntimeKind(strings.TrimSpace(os.Getenv("WAYLODE_CONTAINER_RUNTIME")))
-		if rt == "" {
-			rt = reqRuntime
-		}
-		switch rt {
-		case sandbox.RuntimeAppleContainer:
-			return sandbox.OwnerAppleMicroVM, true
-		case sandbox.RuntimeRemoteSSH:
-			return sandbox.OwnerRemoteContainer, true
-		default:
-			return sandbox.OwnerOCIContainer, true
-		}
-	}
-	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
-		if _, err := os.Stat(marker); err == nil {
-			return sandbox.OwnerOCIContainer, true
-		}
-	}
-	return sandbox.OwnerNone, false
-}
-
 func resolveManagedIsolation(ctx context.Context, provider, mode string, pol *sandbox.IsolationPolicy) (*sandbox.EffectiveIsolation, []string, error) {
-	reqPosture := sandbox.PostureNative
-	reqRuntime := sandbox.RuntimeAuto
-	reqEgress := sandbox.EgressOpen
-	var reqLimits sandbox.ResourceLimits
-	var allowedDomains []string
-	if pol != nil {
-		if pol.Posture != "" {
-			reqPosture = pol.Posture
-		}
-		if pol.Runtime != "" {
-			reqRuntime = pol.Runtime
-		}
-		if pol.Egress.Mode != "" {
-			reqEgress = pol.Egress.Mode
-		}
-		reqLimits = pol.Limits
-		allowedDomains = pol.Egress.AllowedDomains
-	}
-
-	switch reqPosture {
-	case sandbox.PostureNative:
-		return &sandbox.EffectiveIsolation{
-			Owner:      sandbox.OwnerNone,
-			Posture:    sandbox.PostureNative,
-			Runtime:    reqRuntime,
-			EgressMode: reqEgress,
-			Limits:     reqLimits,
-		}, nil, nil
-
-	case sandbox.PostureContained:
-		if owner, ok := detectManagedOuterContainer(reqRuntime); ok {
-			env := []string{
-				"WAYLODE_ISOLATION_POSTURE=" + string(sandbox.PostureContainer),
-				"WAYLODE_SANDBOX_OWNER=" + string(owner),
-				"WAYLODE_EGRESS_MODE=" + string(reqEgress),
-			}
-			return &sandbox.EffectiveIsolation{
-				Owner:      owner,
-				Posture:    sandbox.PostureContainer,
-				Runtime:    reqRuntime,
-				EgressMode: reqEgress,
-				Limits:     reqLimits,
-			}, env, nil
-		}
-		owner, err := sandbox.ResolveSandboxOwner(provider, sandbox.PostureContained, runtime.GOOS)
-		if err != nil {
-			return nil, nil, fmt.Errorf("managed contained isolation unavailable for %q: %w", provider, err)
-		}
-		if provider == "claude" && mode == "bypass" {
-			return nil, nil, errors.New("managed contained isolation cannot be enforced for claude in bypass mode without an outer container")
-		}
-		if owner == sandbox.OwnerWaylodeBwrap || owner == sandbox.OwnerWaylodeSeatbelt {
-			if err := sandbox.ProbeLauncherForEgress(ctx, reqEgress); err != nil {
-				return nil, nil, fmt.Errorf("managed contained isolation probe failed: %w", err)
-			}
-		}
-		env := []string{
-			"WAYLODE_ISOLATION_POSTURE=" + string(sandbox.PostureContained),
-			"WAYLODE_SANDBOX_OWNER=" + string(owner),
-			"WAYLODE_EGRESS_MODE=" + string(reqEgress),
-		}
-		if len(allowedDomains) > 0 {
-			env = append(env, "WAYLODE_EGRESS_ALLOWED_DOMAINS="+strings.Join(allowedDomains, ","))
-		}
-		return &sandbox.EffectiveIsolation{
-			Owner:      owner,
-			Posture:    sandbox.PostureContained,
-			Runtime:    reqRuntime,
-			EgressMode: reqEgress,
-			Limits:     reqLimits,
-		}, env, nil
-
-	case sandbox.PostureContainer:
-		owner, ok := detectManagedOuterContainer(reqRuntime)
-		if !ok {
-			return nil, nil, errors.New("managed container isolation requested, but Manvi is not running inside a verified container boundary")
-		}
-		env := []string{
-			"WAYLODE_ISOLATION_POSTURE=" + string(sandbox.PostureContainer),
-			"WAYLODE_SANDBOX_OWNER=" + string(owner),
-			"WAYLODE_EGRESS_MODE=" + string(reqEgress),
-		}
-		if reqRuntime != "" {
-			env = append(env, "WAYLODE_CONTAINER_RUNTIME="+string(reqRuntime))
-		}
-		return &sandbox.EffectiveIsolation{
-			Owner:      owner,
-			Posture:    sandbox.PostureContainer,
-			Runtime:    reqRuntime,
-			EgressMode: reqEgress,
-			Limits:     reqLimits,
-		}, env, nil
-
-	default:
-		return nil, nil, fmt.Errorf("unsupported isolation posture %q", reqPosture)
-	}
+	return sandbox.ResolveEffectiveIsolation(ctx, sandbox.IsolationResolveRequest{
+		Provider: provider,
+		Mode:     mode,
+		Policy:   pol,
+	})
 }
 func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	defer close(job.ready)

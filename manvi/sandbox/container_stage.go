@@ -24,8 +24,8 @@ type stagedFileSnapshot struct {
 	isDir      bool
 }
 
-type stagedWorkspace struct {
-	worktreeRoot string
+type stagedRoot struct {
+	hostRoot     string
 	stagedDir    string
 	readOnly     bool
 	gitDir       string
@@ -34,6 +34,14 @@ type stagedWorkspace struct {
 	secretFiles  []string
 	secretDirs   []string
 	baseline     map[string]stagedFileSnapshot
+}
+
+type stagedWorkspace struct {
+	worktreeRoot string
+	stagedDir    string
+	readOnly     bool
+	primary      *stagedRoot
+	extraRoots   []*stagedRoot
 	closed       atomic.Bool
 }
 
@@ -49,11 +57,31 @@ var (
 	maxStagedWorkspaceBytes = defaultMaxStagedWorkspaceBytes
 )
 
-// stageContainerWorkspace creates an isolated 0700 temporary directory and
-// copies non-secret files from spec.WorktreeRoot into it, excluding every
-// discovered or configured secret file, secret directory, symlink targeting a
-// secret or out-of-tree path, and .git metadata. It fails closed on any error
-// and removes the staging directory before returning.
+func createIsolatedStageDir() (string, error) {
+	stagedDir, err := os.MkdirTemp("", "manvi-stage-*")
+	if err != nil {
+		return "", fmt.Errorf("sandbox: create container staging directory: %w", err)
+	}
+	if runtime.GOOS != "windows" {
+		if chErr := os.Chmod(stagedDir, 0o700); chErr != nil {
+			_ = removeAllWritable(stagedDir)
+			return "", fmt.Errorf("sandbox: chmod container staging directory: %w", chErr)
+		}
+	}
+	if realStaged, rErr := filepath.EvalSymlinks(stagedDir); rErr == nil {
+		stagedDir = realStaged
+	} else {
+		stagedDir = filepath.Clean(stagedDir)
+	}
+	return stagedDir, nil
+}
+
+// stageContainerWorkspace creates isolated 0700 temporary directories and
+// copies non-secret files from spec.WorktreeRoot and each non-overlapping
+// WritableRoots directory into them under shared file and byte budgets,
+// excluding every discovered or configured secret file, secret directory,
+// symlink targeting a secret or out-of-tree path, and .git metadata. It fails
+// closed on any error and removes all staging directories before returning.
 func stageContainerWorkspace(ctx context.Context, spec ContainerSpec) (*stagedWorkspace, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -62,97 +90,154 @@ func stageContainerWorkspace(ctx context.Context, spec ContainerSpec) (*stagedWo
 		return nil, fmt.Errorf("sandbox: staging container workspace: %w", err)
 	}
 
-	worktreeRoot := strings.TrimSpace(spec.WorktreeRoot)
-	if worktreeRoot == "" {
-		return nil, errors.New("sandbox: worktree root is required for workspace staging")
+	plan, err := planContainerMounts(spec)
+	if err != nil {
+		return nil, err
 	}
-	if realRoot, err := filepath.EvalSymlinks(worktreeRoot); err == nil {
-		worktreeRoot = realRoot
-	} else {
-		worktreeRoot = filepath.Clean(worktreeRoot)
+
+	for _, root := range plan.roots {
+		info, statErr := os.Stat(root.canonHostRoot)
+		if statErr != nil {
+			return nil, fmt.Errorf("sandbox: stat container root %q for staging: %w", root.hostRoot, statErr)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("sandbox: container root %q must be a directory for staging", root.hostRoot)
+		}
 	}
 
 	secretFiles := normalizeSecretPaths(spec.RepoSecretFiles)
 	secretDirs := normalizeSecretPaths(spec.RepoSecretDirs)
 	if spec.AutoDiscoverSecrets {
-		discFiles, discDirs, err := FindSecretPathsWithOptions(ctx, worktreeRoot, nil, spec.SecretWalk)
-		if err != nil {
-			return nil, fmt.Errorf("sandbox: discovering repository secrets for container staging: %w", err)
-		}
-		secretFiles = dedupeSorted(append(secretFiles, normalizeSecretPaths(discFiles)...))
-		secretDirs = dedupeSorted(append(secretDirs, normalizeSecretPaths(discDirs)...))
-	}
-
-	stagedDir, err := os.MkdirTemp("", "manvi-stage-*")
-	if err != nil {
-		return nil, fmt.Errorf("sandbox: create container staging directory: %w", err)
-	}
-	if runtime.GOOS != "windows" {
-		if chErr := os.Chmod(stagedDir, 0o700); chErr != nil {
-			_ = removeAllWritable(stagedDir)
-			return nil, fmt.Errorf("sandbox: chmod container staging directory: %w", chErr)
+		for _, root := range plan.roots {
+			discFiles, discDirs, dErr := FindSecretPathsWithOptions(ctx, root.canonHostRoot, nil, spec.SecretWalk)
+			if dErr != nil {
+				return nil, fmt.Errorf("sandbox: discovering repository secrets for container staging: %w", dErr)
+			}
+			secretFiles = dedupeSorted(append(secretFiles, normalizeSecretPaths(discFiles)...))
+			secretDirs = dedupeSorted(append(secretDirs, normalizeSecretPaths(discDirs)...))
 		}
 	}
-	if realStaged, rErr := filepath.EvalSymlinks(stagedDir); rErr == nil {
-		stagedDir = realStaged
-	} else {
-		stagedDir = filepath.Clean(stagedDir)
-	}
 
+	gitDir := normalizeOptionalPath(spec.GitDir)
+	gitCommonDir := normalizeOptionalPath(spec.GitCommonDir)
+	hooksPath := normalizeOptionalPath(spec.HooksPath)
+
+	var createdDirs []string
 	ok := false
 	defer func() {
 		if !ok {
-			_ = removeAllWritable(stagedDir)
+			for _, d := range createdDirs {
+				_ = removeAllWritable(d)
+			}
 		}
 	}()
 
-	sw := &stagedWorkspace{
-		worktreeRoot: worktreeRoot,
-		stagedDir:    stagedDir,
-		readOnly:     spec.ReadOnly,
-		gitDir:       normalizeOptionalPath(spec.GitDir),
-		gitCommonDir: normalizeOptionalPath(spec.GitCommonDir),
-		hooksPath:    normalizeOptionalPath(spec.HooksPath),
-		secretFiles:  secretFiles,
-		secretDirs:   secretDirs,
-		baseline:     make(map[string]stagedFileSnapshot),
-	}
-
 	var fileCount int
 	var byteCount int64
-	if err := sw.copyDirToStage(ctx, worktreeRoot, stagedDir, "", spec.AutoDiscoverSecrets, &fileCount, &byteCount); err != nil {
-		return nil, err
+	var primary *stagedRoot
+	var extraRoots []*stagedRoot
+
+	for _, root := range plan.roots {
+		stagedDir, mkErr := createIsolatedStageDir()
+		if mkErr != nil {
+			return nil, mkErr
+		}
+		createdDirs = append(createdDirs, stagedDir)
+
+		sr := &stagedRoot{
+			hostRoot:     root.canonHostRoot,
+			stagedDir:    stagedDir,
+			readOnly:     root.readOnly,
+			gitDir:       gitDir,
+			gitCommonDir: gitCommonDir,
+			hooksPath:    hooksPath,
+			secretFiles:  secretFiles,
+			secretDirs:   secretDirs,
+			baseline:     make(map[string]stagedFileSnapshot),
+		}
+		if err := sr.copyDirToStage(ctx, sr.hostRoot, sr.stagedDir, "", spec.AutoDiscoverSecrets, &fileCount, &byteCount); err != nil {
+			return nil, err
+		}
+		if root.isWorktree {
+			primary = sr
+		} else {
+			extraRoots = append(extraRoots, sr)
+		}
 	}
 
 	ok = true
-	return sw, nil
+	return &stagedWorkspace{
+		worktreeRoot: primary.hostRoot,
+		stagedDir:    primary.stagedDir,
+		readOnly:     primary.readOnly,
+		primary:      primary,
+		extraRoots:   extraRoots,
+	}, nil
 }
 
-// Discard removes the temporary staging directory without syncing any changes
-// back to WorktreeRoot. It is safe to call more than once.
+// stagedWritableRootMap returns a map of canonical host writable root paths to
+// their isolated staging directories.
+func (s *stagedWorkspace) stagedWritableRootMap() map[string]string {
+	if s == nil || len(s.extraRoots) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(s.extraRoots))
+	for _, r := range s.extraRoots {
+		out[r.hostRoot] = r.stagedDir
+	}
+	return out
+}
+
+func (s *stagedWorkspace) allRoots() []*stagedRoot {
+	if s == nil {
+		return nil
+	}
+	roots := make([]*stagedRoot, 0, 1+len(s.extraRoots))
+	if s.primary != nil {
+		roots = append(roots, s.primary)
+	}
+	roots = append(roots, s.extraRoots...)
+	return roots
+}
+
+// Discard removes all temporary staging directories without syncing any changes
+// back to the host. It is safe to call more than once.
 func (s *stagedWorkspace) Discard() error {
 	if s == nil || s.closed.Swap(true) {
 		return nil
 	}
-	return removeAllWritable(s.stagedDir)
+	var errs []error
+	for _, r := range s.allRoots() {
+		if err := removeAllWritable(r.stagedDir); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
-// Close applies guarded non-secret edits from the staged directory back to
-// WorktreeRoot (unless ReadOnly) and always deletes the temporary staging
+// Close applies guarded non-secret edits from all staged directories back to
+// their host roots (unless ReadOnly) and always deletes every temporary staging
 // directory. It is safe to call on a nil receiver or more than once.
 func (s *stagedWorkspace) Close() error {
 	if s == nil || s.closed.Swap(true) {
 		return nil
 	}
-	var syncErr error
-	if !s.readOnly {
-		syncErr = s.syncBack()
+	var errs []error
+	var entryCount int
+	for _, r := range s.allRoots() {
+		if !r.readOnly {
+			if syncErr := r.syncBack(&entryCount); syncErr != nil {
+				errs = append(errs, syncErr)
+			}
+		}
+		if removeErr := removeAllWritable(r.stagedDir); removeErr != nil {
+			errs = append(errs, removeErr)
+		}
 	}
-	removeErr := removeAllWritable(s.stagedDir)
-	return errors.Join(syncErr, removeErr)
+	return errors.Join(errs...)
 }
 
-func (s *stagedWorkspace) copyDirToStage(
+func (s *stagedRoot) copyDirToStage(
 	ctx context.Context,
 	srcDir string,
 	dstDir string,
@@ -182,7 +267,7 @@ func (s *stagedWorkspace) copyDirToStage(
 		absDst := filepath.Join(dstDir, name)
 
 		// Never copy or modify .git metadata during staging.
-		if isProtectedGitRel(slashRel) || isProtectedGitAbs(absSrc, s.worktreeRoot, s.gitDir, s.gitCommonDir, "") {
+		if isProtectedGitRel(slashRel) || isProtectedGitAbs(absSrc, s.hostRoot, s.gitDir, s.gitCommonDir, "") {
 			continue
 		}
 
@@ -311,7 +396,7 @@ func copyFileToStage(src, dst string, perm os.FileMode, maxBytes int64) (int64, 
 	return written, sum, nil
 }
 
-func (s *stagedWorkspace) isStageSecretDir(absPath, slashRel string, autoDiscover bool) bool {
+func (s *stagedRoot) isStageSecretDir(absPath, slashRel string, autoDiscover bool) bool {
 	if isPathWithinAny(absPath, s.secretDirs) {
 		return true
 	}
@@ -321,7 +406,7 @@ func (s *stagedWorkspace) isStageSecretDir(absPath, slashRel string, autoDiscove
 	return false
 }
 
-func (s *stagedWorkspace) isStageSecretFile(absPath, slashRel string, autoDiscover bool) bool {
+func (s *stagedRoot) isStageSecretFile(absPath, slashRel string, autoDiscover bool) bool {
 	if isSecretAbsPath(absPath, s.secretFiles, s.secretDirs) {
 		return true
 	}
@@ -331,7 +416,7 @@ func (s *stagedWorkspace) isStageSecretFile(absPath, slashRel string, autoDiscov
 	return false
 }
 
-func (s *stagedWorkspace) shouldExcludeStageSymlink(absSrc, slashRel string, autoDiscover bool) bool {
+func (s *stagedRoot) shouldExcludeStageSymlink(absSrc, slashRel string, autoDiscover bool) bool {
 	if s.isStageSecretFile(absSrc, slashRel, autoDiscover) {
 		return true
 	}
@@ -351,17 +436,17 @@ func (s *stagedWorkspace) shouldExcludeStageSymlink(absSrc, slashRel string, aut
 	return false
 }
 
-func (s *stagedWorkspace) targetIsExcludedForStage(targetAbs string, autoDiscover bool) bool {
-	if !isPathWithin(targetAbs, s.worktreeRoot) {
+func (s *stagedRoot) targetIsExcludedForStage(targetAbs string, autoDiscover bool) bool {
+	if !isPathWithin(targetAbs, s.hostRoot) {
 		return true
 	}
-	if isProtectedGitAbs(targetAbs, s.worktreeRoot, s.gitDir, s.gitCommonDir, s.hooksPath) {
+	if isProtectedGitAbs(targetAbs, s.hostRoot, s.gitDir, s.gitCommonDir, s.hooksPath) {
 		return true
 	}
 	if isSecretAbsPath(targetAbs, s.secretFiles, s.secretDirs) {
 		return true
 	}
-	if rel, err := filepath.Rel(s.worktreeRoot, targetAbs); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+	if rel, err := filepath.Rel(s.hostRoot, targetAbs); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 		slashRel := filepath.ToSlash(rel)
 		if isProtectedGitRel(slashRel) {
 			return true
@@ -373,12 +458,11 @@ func (s *stagedWorkspace) targetIsExcludedForStage(targetAbs string, autoDiscove
 	return false
 }
 
-func (s *stagedWorkspace) syncBack() error {
+func (s *stagedRoot) syncBack(entryCount *int) error {
 	seen := make(map[string]bool)
-	var entryCount int
 	var errs []error
 
-	if err := s.syncDirFromStage(s.stagedDir, "", seen, &entryCount, &errs); err != nil {
+	if err := s.syncDirFromStage(s.stagedDir, "", seen, entryCount, &errs); err != nil {
 		errs = append(errs, err)
 	}
 
@@ -400,14 +484,14 @@ func (s *stagedWorkspace) syncBack() error {
 	})
 	for _, slashRel := range deletedKeys {
 		snap := s.baseline[slashRel]
-		hostPath := filepath.Join(s.worktreeRoot, filepath.FromSlash(slashRel))
-		if isProtectedGitRel(slashRel) || isProtectedGitAbs(hostPath, s.worktreeRoot, s.gitDir, s.gitCommonDir, s.hooksPath) {
+		hostPath := filepath.Join(s.hostRoot, filepath.FromSlash(slashRel))
+		if isProtectedGitRel(slashRel) || isProtectedGitAbs(hostPath, s.hostRoot, s.gitDir, s.gitCommonDir, s.hooksPath) {
 			continue
 		}
 		if isSecretRelPath(slashRel, snap.isDir) || isSecretAbsPath(hostPath, s.secretFiles, s.secretDirs) {
 			continue
 		}
-		if err := ensureNoHostSymlinkAncestors(s.worktreeRoot, hostPath); err != nil {
+		if err := ensureNoHostSymlinkAncestors(s.hostRoot, hostPath); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -425,7 +509,7 @@ func (s *stagedWorkspace) syncBack() error {
 	return errors.Join(errs...)
 }
 
-func (s *stagedWorkspace) syncDirFromStage(
+func (s *stagedRoot) syncDirFromStage(
 	curStageDir string,
 	relPrefix string,
 	seen map[string]bool,
@@ -449,9 +533,9 @@ func (s *stagedWorkspace) syncDirFromStage(
 			slashRel = relPrefix + "/" + name
 		}
 		stagedPath := filepath.Join(curStageDir, name)
-		hostPath := filepath.Join(s.worktreeRoot, filepath.FromSlash(slashRel))
+		hostPath := filepath.Join(s.hostRoot, filepath.FromSlash(slashRel))
 
-		if isProtectedGitRel(slashRel) || isProtectedGitAbs(hostPath, s.worktreeRoot, s.gitDir, s.gitCommonDir, s.hooksPath) {
+		if isProtectedGitRel(slashRel) || isProtectedGitAbs(hostPath, s.hostRoot, s.gitDir, s.gitCommonDir, s.hooksPath) {
 			*errs = append(*errs, fmt.Errorf("sandbox: refusing sync-back to protected git path %q", slashRel))
 			continue
 		}
@@ -475,7 +559,7 @@ func (s *stagedWorkspace) syncDirFromStage(
 				*errs = append(*errs, fmt.Errorf("sandbox: rejecting symlink %q during sync-back: %w", slashRel, vErr))
 				continue
 			}
-			if aErr := ensureNoHostSymlinkAncestors(s.worktreeRoot, hostPath); aErr != nil {
+			if aErr := ensureNoHostSymlinkAncestors(s.hostRoot, hostPath); aErr != nil {
 				*errs = append(*errs, aErr)
 				continue
 			}
@@ -490,7 +574,7 @@ func (s *stagedWorkspace) syncDirFromStage(
 		}
 
 		if entry.IsDir() {
-			if aErr := ensureNoHostSymlinkAncestors(s.worktreeRoot, hostPath); aErr != nil {
+			if aErr := ensureNoHostSymlinkAncestors(s.hostRoot, hostPath); aErr != nil {
 				*errs = append(*errs, aErr)
 				continue
 			}
@@ -535,7 +619,7 @@ func (s *stagedWorkspace) syncDirFromStage(
 			continue
 		}
 
-		if aErr := ensureNoHostSymlinkAncestors(s.worktreeRoot, hostPath); aErr != nil {
+		if aErr := ensureNoHostSymlinkAncestors(s.hostRoot, hostPath); aErr != nil {
 			*errs = append(*errs, aErr)
 			continue
 		}
@@ -550,7 +634,7 @@ func (s *stagedWorkspace) syncDirFromStage(
 	return nil
 }
 
-func (s *stagedWorkspace) validateSyncSymlinkTarget(hostPath, linkTarget string) error {
+func (s *stagedRoot) validateSyncSymlinkTarget(hostPath, linkTarget string) error {
 	if strings.TrimSpace(linkTarget) == "" {
 		return errors.New("empty symlink target")
 	}
@@ -570,17 +654,17 @@ func (s *stagedWorkspace) validateSyncSymlinkTarget(hostPath, linkTarget string)
 	return nil
 }
 
-func (s *stagedWorkspace) checkSyncTargetPath(targetAbs string) error {
-	if !isPathWithin(targetAbs, s.worktreeRoot) {
-		return fmt.Errorf("target %q escapes worktree root", targetAbs)
+func (s *stagedRoot) checkSyncTargetPath(targetAbs string) error {
+	if !isPathWithin(targetAbs, s.hostRoot) {
+		return fmt.Errorf("target %q escapes staged root", targetAbs)
 	}
-	if isProtectedGitAbs(targetAbs, s.worktreeRoot, s.gitDir, s.gitCommonDir, s.hooksPath) {
+	if isProtectedGitAbs(targetAbs, s.hostRoot, s.gitDir, s.gitCommonDir, s.hooksPath) {
 		return fmt.Errorf("target %q points into protected git metadata", targetAbs)
 	}
 	if isSecretAbsPath(targetAbs, s.secretFiles, s.secretDirs) {
 		return fmt.Errorf("target %q points to a secret path", targetAbs)
 	}
-	if rel, err := filepath.Rel(s.worktreeRoot, targetAbs); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+	if rel, err := filepath.Rel(s.hostRoot, targetAbs); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
 		slashRel := filepath.ToSlash(rel)
 		if isProtectedGitRel(slashRel) {
 			return fmt.Errorf("target %q points into .git metadata", slashRel)

@@ -348,31 +348,34 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
     });
     assert.equal(build.status, 0, `go build manvibench failed:\n${build.stdout}\n${build.stderr}`);
 
-    // Stub peer binaries responding to --version, --help capability probes, and exiting 0 cleanly.
+    // Stub peer binaries responding to --version, --help capability probes,
+    // making a single completion request through the accounting proxy, and exiting 0.
     const piBin = path.join(tmp, "pi");
     const opencodeBin = path.join(tmp, "opencode");
     const openhandsBin = path.join(tmp, "openhands");
     const sweAgentBin = path.join(tmp, "sweagent");
 
+    const peerProxyCall = `python3 -c 'import os,urllib.request; u=os.environ.get("OPENAI_BASE_URL","").rstrip("/"); u and urllib.request.urlopen(urllib.request.Request(u+"/chat/completions", data=b"{\\"model\\":\\"mock-vllm-model\\",\\"stream\\":true,\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"hi\\"}]}", headers={"Content-Type":"application/json"})).read()'`;
+
     writeFileSync(
       aiderBin,
-      "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo 'aider 0.86.1'; exit 0; fi\nif [[ \"${1:-}\" == \"--help\" ]]; then echo 'usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG'; exit 0; fi\necho 'aider stub done'\nexit 0\n",
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'aider 0.86.1'; exit 0; fi\nif [[ "\${1:-}" == "--help" ]]; then echo 'usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG'; exit 0; fi\n${peerProxyCall}\necho 'aider stub done'\nexit 0\n`,
     );
     writeFileSync(
       piBin,
-      "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo '0.73.1'; exit 0; fi\nif [[ \"${1:-}\" == \"--help\" ]]; then echo 'Usage: pi --print --provider <name> --model <id>'; exit 0; fi\necho 'pi stub done'\nexit 0\n",
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo '0.73.1'; exit 0; fi\nif [[ "\${1:-}" == "--help" ]]; then echo 'Usage: pi --print --provider <name> --model <id>'; exit 0; fi\n${peerProxyCall}\necho 'pi stub done'\nexit 0\n`,
     );
     writeFileSync(
       opencodeBin,
-      "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo 'opencode 1.19.6'; exit 0; fi\nif [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"--help\" ]]; then echo 'Usage: opencode run --model <id> --base-url <url> -- <prompt>'; exit 0; fi\necho 'opencode stub done'\nexit 0\n",
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'opencode 1.19.6'; exit 0; fi\nif [[ "\${1:-}" == "run" && "\${2:-}" == "--help" ]]; then echo 'Usage: opencode run --model <id> --base-url <url> -- <prompt>'; exit 0; fi\n${peerProxyCall}\necho 'opencode stub done'\nexit 0\n`,
     );
     writeFileSync(
       openhandsBin,
-      "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo 'openhands 0.41.0'; exit 0; fi\nif [[ \"${1:-}\" == \"--help\" ]]; then echo 'Usage: openhands --headless --model <id> --base-url <url> --task <prompt>'; exit 0; fi\necho 'openhands stub done'\nexit 0\n",
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'openhands 0.41.0'; exit 0; fi\nif [[ "\${1:-}" == "--help" ]]; then echo 'Usage: openhands --headless --model <id> --base-url <url> --task <prompt>'; exit 0; fi\n${peerProxyCall}\necho 'openhands stub done'\nexit 0\n`,
     );
     writeFileSync(
       sweAgentBin,
-      "#!/usr/bin/env bash\nif [[ \"${1:-}\" == \"--version\" ]]; then echo 'sweagent 1.1.0'; exit 0; fi\nif [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"--help\" ]]; then echo 'Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt>'; exit 0; fi\necho 'sweagent stub done'\nexit 0\n",
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'sweagent 1.1.0'; exit 0; fi\nif [[ "\${1:-}" == "run" && "\${2:-}" == "--help" ]]; then echo 'Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt>'; exit 0; fi\n${peerProxyCall}\necho 'sweagent stub done'\nexit 0\n`,
     );
     for (const b of [aiderBin, piBin, opencodeBin, openhandsBin, sweAgentBin]) {
       chmodSync(b, 0o755);
@@ -427,7 +430,20 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
       assert.equal(proto.share_gpu, false);
       assert.equal(proto.schedule_mode, "rotate");
       assert.equal(capDoc.cells["mock-vllm-model|manvi"].mean, 1.0);
-      assert.equal(capDoc.cells["mock-vllm-model|aider"], undefined, "white-box baseline-candidate.json must exclude black-box aider cell");
+      assert.ok(capDoc.cells["mock-vllm-model|aider"], "proxy-instrumented aider cell must enter baseline-candidate.json");
+      assert.ok(
+        capDoc.cell_metrics["mock-vllm-model|aider"].prompt_tokens.mean > 0,
+        "aider prompt_tokens must be captured via accounting proxy",
+      );
+      assert.ok(
+        capDoc.cell_metrics["mock-vllm-model|aider"].output_tokens.mean > 0,
+        "aider output_tokens must be captured via accounting proxy",
+      );
+      assert.equal(
+        capDoc.cell_metrics["mock-vllm-model|aider"].tool_errors.mean,
+        0,
+        "aider tool_errors must be non-null via accounting proxy",
+      );
       const capH2H = JSON.parse(readFileSync(path.join(capDir, "head-to-head.json"), "utf8"));
       assert.ok(capH2H.cells["mock-vllm-model|aider"], "aider cell must be present in head-to-head.json");
       assert.ok(capH2H.deltas["mock-vllm-model|aider"], "head-to-head.json must include paired manvi vs aider delta");
@@ -435,7 +451,7 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
       assert.ok(readdirSync(transcriptsRoot).length >= 1, "scrubbed transcripts must be collected");
 
       // 1b. All five locally runnable peers (aider, pi, opencode, openhands, swe-agent)
-      // pass capability probes, appear in head-to-head.json, and are excluded from white-box gate.json.
+      // pass capability probes, appear in head-to-head.json, and enter multi-metric gate.json.
       const allPeersDir = path.join(tmp, "art-all-peers");
       const rAllPeers = await runAsync(
         "bash",
@@ -464,17 +480,20 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
       const allPeersGate = JSON.parse(readFileSync(path.join(allPeersDir, "gate.json"), "utf8"));
       const allPeersH2H = JSON.parse(readFileSync(path.join(allPeersDir, "head-to-head.json"), "utf8"));
       for (const peer of ["aider", "pi", "opencode", "openhands", "swe-agent"]) {
-        assert.equal(
+        assert.ok(
           allPeersGate.cells[`mock-vllm-model|${peer}`],
-          undefined,
-          `white-box gate.json must exclude black-box ${peer} cell`,
+          `multi-metric gate.json must include proxy-instrumented ${peer} cell`,
+        );
+        assert.ok(
+          allPeersGate.cell_metrics[`mock-vllm-model|${peer}`].prompt_tokens.mean > 0,
+          `${peer} prompt_tokens must be captured via accounting proxy`,
         );
         assert.ok(allPeersH2H.cells[`mock-vllm-model|${peer}`], `${peer} cell must be present in head-to-head.json`);
         assert.ok(allPeersH2H.deltas[`mock-vllm-model|${peer}`], `head-to-head.json must include paired manvi vs ${peer} delta`);
       }
 
       // 1c. A peer emitting complete token + tool-error telemetry (opencode --format json)
-      // is eligible for gate.json while a telemetry-less peer (aider stub) stays excluded.
+      // is eligible for gate.json while a telemetry-less peer (aider stub without proxy call) stays excluded.
       const opencodeTelBin = path.join(tmp, "opencode-telemetry");
       writeFileSync(
         opencodeTelBin,
@@ -486,6 +505,16 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
           "exit 0\n",
       );
       chmodSync(opencodeTelBin, 0o755);
+      const aiderNoTelBin = path.join(tmp, "aider-no-telemetry");
+      writeFileSync(
+        aiderNoTelBin,
+        "#!/usr/bin/env bash\n" +
+          "if [[ \"${1:-}\" == \"--version\" ]]; then echo 'aider 0.86.1'; exit 0; fi\n" +
+          "if [[ \"${1:-}\" == \"--help\" ]]; then echo 'usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG'; exit 0; fi\n" +
+          "echo 'aider no-telemetry stub done'\n" +
+          "exit 0\n",
+      );
+      chmodSync(aiderNoTelBin, 0o755);
       const telPeerDir = path.join(tmp, "art-telemetry-peer");
       const rTelPeer = await runAsync(
         "bash",
@@ -508,7 +537,7 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
           "--no-coverage-audit",
           ...extraFlags,
         ],
-        { env: { ...baseEnv, MANVIBENCH_OPENCODE_BIN: opencodeTelBin } },
+        { env: { ...baseEnv, MANVIBENCH_OPENCODE_BIN: opencodeTelBin, MANVIBENCH_AIDER_BIN: aiderNoTelBin } },
       );
       assert.equal(rTelPeer.status, 0, `telemetry-peer capture failed:\n${rTelPeer.stdout}\n${rTelPeer.stderr}`);
       const telGate = JSON.parse(readFileSync(path.join(telPeerDir, "gate.json"), "utf8"));
