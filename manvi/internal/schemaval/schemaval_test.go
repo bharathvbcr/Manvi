@@ -285,3 +285,187 @@ func TestParseExactInt64(t *testing.T) {
 		}
 	}
 }
+
+func TestCompiledSchemaNormalizeNullableCombinators(t *testing.T) {
+	cs, err := CompileInputSchema("nullable_union_tool", json.RawMessage(`{
+		"$defs": {
+			"Limit": {"type": "integer"},
+			"Box": {"type": "object", "properties": {"n": {"type": "integer"}}}
+		},
+		"type": "object",
+		"properties": {
+			"anyof_int": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+			"oneof_bool": {"oneOf": [{"type": "boolean"}, {"type": "null"}]},
+			"ref_nullable": {"anyOf": [{"$ref": "#/$defs/Limit"}, {"type": "null"}]},
+			"nullable_obj": {"anyOf": [{"$ref": "#/$defs/Box"}, {"type": "null"}]},
+			"ambig": {"anyOf": [{"type": "integer"}, {"type": "boolean"}, {"type": "null"}]}
+		}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	val, err := DecodeStrictArguments(json.RawMessage(`{
+		"anyof_int": "42",
+		"oneof_bool": "true",
+		"ref_nullable": "7",
+		"nullable_obj": {"n": "9"},
+		"ambig": "42"
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	norm, changed := cs.Normalize(val)
+	if !changed {
+		t.Fatal("expected changed=true")
+	}
+	m := norm.(map[string]any)
+	if m["anyof_int"] != json.Number("42") {
+		t.Errorf("anyof_int = %#v, want 42", m["anyof_int"])
+	}
+	if m["oneof_bool"] != true {
+		t.Errorf("oneof_bool = %#v, want true", m["oneof_bool"])
+	}
+	if m["ref_nullable"] != json.Number("7") {
+		t.Errorf("ref_nullable = %#v, want 7", m["ref_nullable"])
+	}
+	if m["nullable_obj"].(map[string]any)["n"] != json.Number("9") {
+		t.Errorf("nullable_obj.n = %#v, want 9", m["nullable_obj"])
+	}
+	if m["ambig"] != "42" {
+		t.Errorf("ambig = %#v, want unchanged string \"42\"", m["ambig"])
+	}
+}
+
+func TestCompiledSchemaPropertyTypes(t *testing.T) {
+	var nilCS *CompiledSchema
+	if got := nilCS.PropertyTypes(); got != nil {
+		t.Fatalf("nil CompiledSchema.PropertyTypes() = %#v, want nil", got)
+	}
+
+	cs, err := CompileInputSchema("prop_types_tool", json.RawMessage(`{
+		"$defs": {
+			"Limit": {"type": "integer"},
+			"Filter": {"type": "object", "properties": {"env": {"type": "string"}}},
+			"Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, {"type": "null"}]},
+			"Base": {
+				"type": "object",
+				"properties": {
+					"from_ref": {"anyOf": [{"$ref": "#/$defs/Limit"}, {"type": "null"}]}
+				}
+			}
+		},
+		"allOf": [
+			{"$ref": "#/$defs/Base"},
+			{
+				"type": "object",
+				"properties": {
+					"nullable_str": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+					"type_arr_str": {"type": ["string", "null"]},
+					"type_arr_num": {"type": ["number", "null"]},
+					"multi_null_anyof": {"anyOf": [{"type": "integer"}, {"type": "null"}, {"const": null}]},
+					"multi_null_oneof": {"oneOf": [{"type": "boolean"}, {"type": "null"}, {"const": null}]},
+					"allof_narrow": {"allOf": [{"anyOf": [{"type": "integer"}, {"type": "null"}]}, {"type": "integer"}]},
+					"allof_ref": {"allOf": [{"$ref": "#/$defs/Filter"}]},
+					"ambig_union": {"anyOf": [{"type": "integer"}, {"type": "boolean"}, {"type": "null"}]},
+					"str_or_int": {"type": ["string", "integer"]},
+					"str_or_int_null": {"type": ["string", "integer", "null"]},
+					"with_not": {"anyOf": [{"type": "integer"}, {"type": "null"}], "not": {"type": "null"}},
+					"with_if": {"if": {"type": "string"}, "then": {"type": "string"}},
+					"both_comb": {"anyOf": [{"type": "integer"}, {"type": "null"}], "oneOf": [{"type": "integer"}, {"type": "null"}]},
+					"cyclic": {"$ref": "#/$defs/Loop"}
+				}
+			}
+		]
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := cs.PropertyTypes()
+	want := map[string]PropertyType{
+		"from_ref":         {Type: "integer", Nullable: true},
+		"nullable_str":     {Type: "string", Nullable: true},
+		"type_arr_str":     {Type: "string", Nullable: true},
+		"type_arr_num":     {Type: "number", Nullable: true},
+		"multi_null_anyof": {Type: "integer", Nullable: true},
+		"multi_null_oneof": {Type: "boolean", Nullable: false},
+		"allof_narrow":     {Type: "integer", Nullable: false},
+		"allof_ref":        {Type: "object", Nullable: false},
+	}
+	for k, w := range want {
+		if got[k] != w {
+			t.Errorf("PropertyTypes()[%q] = %+v, want %+v", k, got[k], w)
+		}
+	}
+	for _, omitted := range []string{"ambig_union", "str_or_int", "str_or_int_null", "with_not", "with_if", "both_comb", "cyclic"} {
+		if pt, exists := got[omitted]; exists {
+			t.Errorf("PropertyTypes()[%q] = %+v, want omitted (ambiguous/unknown)", omitted, pt)
+		}
+	}
+}
+
+func TestCompiledSchemaNormalizeNullableEdgeCases(t *testing.T) {
+	cs, err := CompileInputSchema("nullable_edge_tool", json.RawMessage(`{
+		"$defs": {
+			"Loop": {"anyOf": [{"$ref": "#/$defs/Loop"}, {"type": "null"}]},
+			"ReqBox": {
+				"type": "object",
+				"required": ["must"],
+				"properties": {
+					"must": {"type": "string"},
+					"count": {"type": "integer"}
+				}
+			}
+		},
+		"type": "object",
+		"properties": {
+			"cyclic": {"$ref": "#/$defs/Loop"},
+			"multi_null": {"anyOf": [{"type": "integer"}, {"type": "null"}, {"const": null}]},
+			"with_not": {"anyOf": [{"type": "integer"}, {"type": "null"}], "not": {"const": 0}},
+			"with_if": {"type": "integer", "if": {"const": "42"}, "then": {"type": "string"}},
+			"both_comb": {"anyOf": [{"type": "integer"}, {"type": "null"}], "oneOf": [{"type": "integer"}, {"type": "null"}]},
+			"int_or_bool": {"type": ["integer", "boolean"]},
+			"req_box": {"anyOf": [{"$ref": "#/$defs/ReqBox"}, {"type": "null"}]}
+		}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	val, err := DecodeStrictArguments(json.RawMessage(`{
+		"cyclic": "42",
+		"multi_null": "12",
+		"with_not": "42",
+		"with_if": "42",
+		"both_comb": "42",
+		"int_or_bool": "42",
+		"req_box": {"must": null, "count": "5"}
+	}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	norm, changed := cs.Normalize(val)
+	if !changed {
+		t.Fatal("expected changed=true")
+	}
+	m := norm.(map[string]any)
+	if m["cyclic"] != "42" {
+		t.Errorf("cyclic = %#v, want unchanged \"42\"", m["cyclic"])
+	}
+	if m["multi_null"] != json.Number("12") {
+		t.Errorf("multi_null = %#v, want 12", m["multi_null"])
+	}
+	for _, unchanged := range []string{"with_not", "with_if", "both_comb", "int_or_bool"} {
+		if m[unchanged] != "42" {
+			t.Errorf("%s = %#v, want unchanged \"42\"", unchanged, m[unchanged])
+		}
+	}
+	box := m["req_box"].(map[string]any)
+	if v, exists := box["must"]; !exists || v != nil {
+		t.Errorf("req_box.must = %#v (exists=%v), want preserved nil for required key", v, exists)
+	}
+	if box["count"] != json.Number("5") {
+		t.Errorf("req_box.count = %#v, want 5", box["count"])
+	}
+}
