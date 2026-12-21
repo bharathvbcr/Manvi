@@ -41,14 +41,16 @@ var uiCommands = []CommandSpec{
 		Summary:   "toggle stacked work capsules",
 		Detail:    "Toggle stacked turn work capsules vs full verbose stream (Ctrl+O; in the prompt it expands a paste first).",
 	},
-	{
-		Name:      "verbose",
-		Aliases:   []string{"quiet"},
-		Args:      "[on|off]",
-		ArgPolicy: ArgsToggleOnOff,
-		Summary:   "toggle verbose transcript notices",
-		Detail:    "Toggle verbose transcript notices to show or hide routine index and provenance notices (Alt+V).",
-	},
+	{Name: "verbose", Args: "[on|off]", ArgPolicy: ArgsToggleOnOff,
+		Summary: "toggle verbose transcript notices",
+		Detail:  "Show or hide routine index and provenance notices in the transcript (Alt+V)."},
+	// /quiet is the same switch seen from the other side, so it has its own
+	// row rather than an alias: an alias is a second spelling of a command
+	// (compact for stack), and its usage line is the command's own, so
+	// "/quiet on" would have read as "/verbose on". Here on means quiet.
+	{Name: "quiet", Args: "[on|off]", ArgPolicy: ArgsToggleOnOff,
+		Summary: "hide routine transcript notices",
+		Detail:  "Hide (on) or show (off) routine index and provenance notices; the inverse of /verbose (Alt+V)."},
 	{
 		Name:      "edit",
 		ArgPolicy: ArgsNone,
@@ -455,9 +457,18 @@ func (a *App) runCommand(name, args string) []Effect {
 			a.toggleStackWork()
 		}
 		return nil
-	case "verbose", "quiet":
+	case "verbose":
 		if toggleState != nil {
 			a.setTranscriptVerbosity(*toggleState)
+		} else {
+			a.toggleTranscriptVerbosity()
+		}
+		return nil
+	case "quiet":
+		// The inverse of /verbose: on hides the routine notices, off shows
+		// them, and bare flips whichever is in force, as /verbose does.
+		if toggleState != nil {
+			a.setTranscriptVerbosity(!*toggleState)
 		} else {
 			a.toggleTranscriptVerbosity()
 		}
