@@ -206,6 +206,7 @@ def test_synthetic_regression_gate():
         r_ok = subprocess.run(
             [sys.executable, os.path.join(HERE, "compare.py"),
              "--tag", "cand", "--baseline", base_json,
+             "--gate-profile", "replay",
              "--max-drop", "0.0", "--max-tool-errors-increase", "0.0",
              "--fail-on-regression", "--no-coverage-audit"],
             capture_output=True, text=True, env=env, timeout=60,
