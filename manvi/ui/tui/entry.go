@@ -48,6 +48,10 @@ type Entry struct {
 	// it would: a call whose result took its row, or a result that only
 	// repeats the decision above it or confirms the call above it.
 	absorbed bool
+	// quietHidden marks a routine non-degraded entry (healthy index report or
+	// repeated same-target stateless-reasoning notice) that is hidden in
+	// VerbosityQuiet mode while retained in Scrollback.entries for Verbose mode.
+	quietHidden bool
 	// result is the result a call was paired with, absorbed or not. A call that
 	// keeps its own row is worded by how that came out.
 	result *Entry
@@ -532,30 +536,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		title = title.Append("  "+orDash(ev.Posture), th.Muted()).
 			Append("  "+g.Dot+"  ", th.Subtle()).
 			Append(orDash(ev.Model), th.Muted())
-		// The quick actions. The three repository actions lead: they are the
-		// repeated maintenance loop this guide exists to shorten. In the text
-		// colours — in the status colours it read as three warnings before the
-		// session had done anything — and at the far edge of the title's row
-		// where both fit, on a row of its own where they do not.
-		quick := render.Styled("Quick: ", th.Subtle()).
-			Append("/pull /push /issues /doctor /tools", th.Muted())
-		guide := quick.Append("  "+g.Dot+"  ", th.Subtle()).
-			Append("Ctrl+P", th.Muted()).
-			Append(" palette", th.Subtle())
-		if guide.Width() > body {
-			// The commands outlast the pointer to the palette: the footer
-			// carries that key on every frame.
-			guide = quick
-		}
-		switch {
-		case title.Width()+4+guide.Width() <= body:
-			add(title.Pad(body-guide.Width(), th.Base()).Concat(guide))
-		case body > 40:
-			add(title.Truncate(body))
-			add(guide.Truncate(body))
-		default:
-			add(title.Truncate(body))
-		}
+		add(title.Truncate(body))
 
 		if ev.WorkspaceRoot != "" || ev.GitBranch != "" {
 			var parts []string
@@ -791,6 +772,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 
 	case ui.KindError:
 		addCapped(ev.Text, th.Status(StatusBlock))
+		addDetail(ev.Detail)
 
 	case ui.KindNotice:
 		addCapped(e.text(), th.Muted())

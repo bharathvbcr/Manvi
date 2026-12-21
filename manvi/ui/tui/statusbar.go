@@ -57,6 +57,50 @@ type Status struct {
 	WaitSecs        int
 	WaitAttempt     int
 	WaitMaxAttempts int
+
+	// IndexHealth summarizes standing healthy repository index state (e.g.
+	// "idx g7 · 120 sym") for persistent chrome, and IndexDetail carries the
+	// full summary for the session inspector.
+	IndexHealth string
+	IndexDetail string
+	// StatelessReasoning names the provider/model when same-target provenance
+	// drops indicate a stateless reasoning adapter.
+	StatelessReasoning string
+}
+
+// compactIndexHealth extracts a short standing status label (e.g.
+// "idx g7 · 120 sym") from a healthy repository index report headline.
+func compactIndexHealth(text string) string {
+	gen, syms := "", ""
+	if idx := strings.Index(text, "generation "); idx >= 0 {
+		rest := text[idx+len("generation "):]
+		for i, r := range rest {
+			if r < '0' || r > '9' {
+				gen = rest[:i]
+				break
+			}
+			if i == len(rest)-1 {
+				gen = rest
+			}
+		}
+	}
+	if idx := strings.Index(text, " symbols"); idx > 0 {
+		j := idx
+		for j > 0 && text[j-1] >= '0' && text[j-1] <= '9' {
+			j--
+		}
+		if j < idx {
+			syms = text[j:idx]
+		}
+	}
+	switch {
+	case gen != "" && syms != "":
+		return "idx g" + gen + " " + syms + "sym"
+	case gen != "":
+		return "idx g" + gen
+	default:
+		return "index ok"
+	}
 }
 
 // StrictSummary reports whether this session's results can be described as
@@ -164,6 +208,12 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 		if br := compactStatusText(st.GitBranch); br != "" {
 			put(7, false, render.Styled(br, base))
 		}
+	}
+	if st.IndexHealth != "" {
+		put(8, false, render.Styled(st.IndexHealth, base))
+	}
+	if st.StatelessReasoning != "" {
+		put(11, false, render.Styled("stateless reasoning", base))
 	}
 
 	// Right-hand cluster: what the session has spent and leaned on.

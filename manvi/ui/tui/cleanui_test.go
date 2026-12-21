@@ -1039,19 +1039,14 @@ func TestTheUsageLineGroupsItsCounts(t *testing.T) {
 func TestTheSessionOpeningIsOneRowWhereItFits(t *testing.T) {
 	th := unicodeDark()
 	e := &Entry{Event: ui.Event{Kind: ui.KindSessionStart, Posture: "strict", Model: "some-model"}}
-	wide := rowsOf(e, th, 120)
-	if len(wide) != 1 || !strings.Contains(wide[0], "some-model") || !strings.HasSuffix(wide[0], "Ctrl+P palette") {
-		t.Fatalf("a wide opening drew %q", wide)
-	}
-	mid := rowsOf(&Entry{Event: e.Event}, th, 70)
-	if len(mid) != 2 || !strings.Contains(mid[1], "/pull /push /issues") || !strings.Contains(mid[1], "Ctrl+P palette") {
-		t.Fatalf("a 70-column opening drew %q", mid)
-	}
-	// Narrower than the guide: the commands stay, whole, and nothing is cut
-	// with an ellipsis.
-	narrow := rowsOf(&Entry{Event: e.Event}, th, 50)
-	if len(narrow) != 2 || !strings.HasSuffix(narrow[1], "/doctor /tools") || strings.Contains(narrow[1], "…") {
-		t.Fatalf("a 50-column opening drew %q", narrow)
+	for _, width := range []int{120, 70, 50} {
+		got := rowsOf(&Entry{Event: e.Event}, th, width)
+		if len(got) != 1 || !strings.Contains(got[0], "strict") || !strings.Contains(got[0], "some-model") {
+			t.Fatalf("a %d-column opening drew %q", width, got)
+		}
+		if strings.Contains(got[0], "Ctrl+P palette") || strings.Contains(got[0], "/pull") {
+			t.Fatalf("a %d-column opening must not include static quick guide: %q", width, got)
+		}
 	}
 }
 

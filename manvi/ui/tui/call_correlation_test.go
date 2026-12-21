@@ -69,7 +69,7 @@ func TestParentSpawnSubagentsPairsAcrossInterleavedChildEvents(t *testing.T) {
 	if cap.duration != 5*time.Second {
 		t.Fatalf("cap.duration = %v, want 5s", cap.duration)
 	}
-	header := cap.headerLine(th, 100, false).Text()
+	header := cap.headerLine(th, 100, false, false, false, false).Text()
 	if !strings.Contains(header, "Worked 5s") {
 		t.Fatalf("capsule header = %q, want 'Worked 5s'", header)
 	}

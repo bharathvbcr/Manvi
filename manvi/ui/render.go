@@ -503,6 +503,10 @@ func (r *Renderer) Emit(e Event) {
 	case KindError:
 		r.endStream()
 		r.write("%s  ✗ %s%s\n", p.Red, r.safe(e.Text), p.Reset)
+		if strings.TrimSpace(e.Detail) != "" {
+			r.write("      %s%s%s\n", p.Dim, r.safe(e.Detail), p.Reset)
+		}
+		r.writeCaveats(e)
 
 	case KindNotice:
 		r.endStream()

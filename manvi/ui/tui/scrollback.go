@@ -10,6 +10,74 @@ import (
 
 func itoa(n int) string { return strconv.Itoa(n) }
 
+// Verbosity controls how much routine diagnostic chatter the transcript shows.
+// VerbosityQuiet (the default) hides routine healthy index reports and repeated
+// same-target stateless-reasoning notices while retaining every entry in
+// Scrollback.entries. VerbosityVerbose reveals all retained routine entries.
+type Verbosity int
+
+const (
+	VerbosityQuiet Verbosity = iota
+	VerbosityVerbose
+)
+
+// String returns the human-readable name of the verbosity tier.
+func (v Verbosity) String() string {
+	if v == VerbosityVerbose {
+		return "verbose"
+	}
+	return "quiet"
+}
+
+// isNonSuppressible enforces the hard safety/degradation visibility invariant:
+// any entry carrying degradation, weakened posture/flags, a grant, a demotion,
+// an error, a policy verdict, or an approval resolution is never suppressed in
+// any verbosity tier.
+func isNonSuppressible(ev ui.Event) bool {
+	if len(ev.Degraded) > 0 || len(ev.Weakened) > 0 ||
+		ev.GrantID != "" || ev.Demoted != "" || ev.IsError {
+		return true
+	}
+	switch ev.Kind {
+	case ui.KindError, ui.KindPolicy, ui.KindApprovalDone:
+		return true
+	}
+	return false
+}
+
+// isRoutineIndexReport reports whether ev is a routine healthy repository index
+// report (no degradation or error) that can be suppressed in Quiet mode while
+// its summary lives in persistent chrome.
+func isRoutineIndexReport(ev ui.Event) bool {
+	if isNonSuppressible(ev) || ev.Kind != ui.KindReport {
+		return false
+	}
+	return strings.HasPrefix(ev.Text, "repository index current")
+}
+
+const (
+	provenanceReplayMid    = " replayed without their reasoning: "
+	provenanceReplaySuffix = " has no way to carry its own back"
+)
+
+// sameTargetProvenanceModel extracts the provider/model name from a non-degraded
+// same-target ProvenanceDropped notice emitted by ui.Project. Cross-model and
+// unnamed drops carry Degraded and are always non-suppressible.
+func sameTargetProvenanceModel(ev ui.Event) (string, bool) {
+	if isNonSuppressible(ev) || ev.Kind != ui.KindNotice {
+		return "", false
+	}
+	mid := strings.Index(ev.Text, provenanceReplayMid)
+	if mid < 0 || !strings.HasSuffix(ev.Text, provenanceReplaySuffix) {
+		return "", false
+	}
+	model := strings.TrimSpace(ev.Text[mid+len(provenanceReplayMid) : len(ev.Text)-len(provenanceReplaySuffix)])
+	if model == "" {
+		return "", false
+	}
+	return model, true
+}
+
 // Scrollback is the transcript: a list of entries, a viewport over their
 // rendered rows, and a selection.
 //
@@ -94,6 +162,13 @@ type Scrollback struct {
 	// tool results, sub-agent activity) within a turn into one collapsible
 	// workCapsule row, while keeping policy/failure/grant rows pinned visibly.
 	StackWork bool
+	// Verbosity controls whether routine non-degraded entries (healthy index
+	// reports and repeated same-target provenance notices) are hidden (Quiet,
+	// the default) or shown (Verbose).
+	Verbosity Verbosity
+	// seenProvenance tracks stateless-reasoning models whose initial
+	// same-target provenance notice has already been shown in Quiet mode.
+	seenProvenance map[string]bool
 	// expandedCapsules records capsule start indices opened by the operator.
 	expandedCapsules map[int]bool
 	// sel holds an active cell-level mouse drag selection in layout-row space.
@@ -136,10 +211,13 @@ type rowRef struct {
 // entry, and rebuilding every row of a long transcript for it — once per frame
 // for the length of a turn — was the bulk of what a frame cost.
 type layoutSlot struct {
-	rows      []rowRef
-	width     int
-	theme     string
-	stackWork bool
+	rows        []rowRef
+	width       int
+	theme       string
+	stackWork   bool
+	verbosity   Verbosity
+	selHeader   int
+	hoverHeader int
 	// valid is how many leading entries rows still describes correctly. Every
 	// change to an entry's rendering lowers it to that entry's index; a layout
 	// pass re-renders from there to the end and leaves the prefix alone.
@@ -323,6 +401,20 @@ func (s *Scrollback) Append(ev ui.Event) {
 		e.Folded = e.Foldable && !isSlashCommand(e)
 	}
 	idx := len(s.entries)
+	if !isNonSuppressible(ev) {
+		if isRoutineIndexReport(ev) {
+			e.quietHidden = true
+		} else if model, ok := sameTargetProvenanceModel(ev); ok {
+			if s.seenProvenance == nil {
+				s.seenProvenance = map[string]bool{}
+			}
+			if s.seenProvenance[model] {
+				e.quietHidden = true
+			} else {
+				s.seenProvenance[model] = true
+			}
+		}
+	}
 	s.entries = append(s.entries, e)
 	if ev.Kind == ui.KindToolStart {
 		s.trackOpenCall(idx, ev)
@@ -678,6 +770,22 @@ func gapBefore(prev, cur *Entry) bool {
 	return !work(prev.Event.Kind) || !work(cur.Event.Kind)
 }
 
+// entryHidden reports whether entries[i] draws no rows in the current
+// verbosity tier. Hard non-suppressible entries are never hidden by verbosity.
+func (s *Scrollback) entryHidden(i int) bool {
+	if i < 0 || i >= len(s.entries) {
+		return true
+	}
+	e := s.entries[i]
+	if e.absorbed {
+		return true
+	}
+	if s.Verbosity == VerbosityQuiet && e.quietHidden && !isNonSuppressible(e.Event) {
+		return true
+	}
+	return false
+}
+
 // rows brings the flat row index at a width up to date and returns it.
 //
 // Only entries at or after the first one that changed are laid out again; the
@@ -686,6 +794,31 @@ func gapBefore(prev, cur *Entry) bool {
 // layout that did not would go on drawing the old theme's rows.
 func (s *Scrollback) rows(th Theme, width int) []rowRef {
 	slot := s.slotFor(th.Name, width)
+	if s.StackWork {
+		selHdr := -1
+		if s.selectedHeader && s.selected >= 0 {
+			selHdr = s.selected
+		}
+		hovHdr := s.hoverEntry
+		if slot.selHeader != selHdr {
+			if slot.selHeader >= 0 && slot.selHeader < slot.valid {
+				slot.valid = slot.selHeader
+			}
+			if selHdr >= 0 && selHdr < slot.valid {
+				slot.valid = selHdr
+			}
+			slot.selHeader = selHdr
+		}
+		if slot.hoverHeader != hovHdr {
+			if slot.hoverHeader >= 0 && slot.hoverHeader < slot.valid {
+				slot.valid = slot.hoverHeader
+			}
+			if hovHdr >= 0 && hovHdr < slot.valid {
+				slot.valid = hovHdr
+			}
+			slot.hoverHeader = hovHdr
+		}
+	}
 	if slot.valid < len(s.entries) {
 		// When StackWork is active, a new work entry can change the header
 		// summary of an open work run that started earlier, so step valid back
@@ -712,12 +845,13 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 		}
 		out := slot.rows[:keep]
 		// The entry above, for the spacing: the nearest one that is drawn. A
-		// call absorbed by its result has no rows, and is not what an entry
-		// sits under.
+		// call absorbed by its result or hidden by Quiet verbosity has no rows,
+		// and is not what an entry sits under.
 		above := slot.valid - 1
-		for above >= 0 && s.entries[above].absorbed {
+		for above >= 0 && s.entryHidden(above) {
 			above--
 		}
+		verbose := s.Verbosity == VerbosityVerbose
 		for i := slot.valid; i < len(s.entries); i++ {
 			if s.StackWork && workEntry(s.entries[i]) {
 				end := i + 1
@@ -730,9 +864,11 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 						out = append(out, rowRef{entry: i, gap: true, capsuleStart: -1})
 					}
 					expanded := s.expandedCapsules[i]
+					hdrSelected := s.selected == i && s.selectedHeader
+					hdrHovered := s.hoverEntry == i
 					out = append(out, rowRef{
 						entry:        i,
-						line:         cap.headerLine(th, width, expanded),
+						line:         cap.headerLine(th, width, expanded, hdrSelected, hdrHovered, verbose),
 						first:        true,
 						capsuleStart: i,
 					})
@@ -765,7 +901,7 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 				}
 			}
 
-			if s.entries[i].absorbed {
+			if s.entryHidden(i) {
 				continue
 			}
 			// No spacer under a row that is already blank: a reply that ends in
@@ -802,13 +938,13 @@ func blankTail(rows []rowRef) bool {
 	return true
 }
 
-// slotFor finds the layout slot for a width and theme, claiming the less
-// recently used one when neither matches.
+// slotFor finds the layout slot for a width, theme, stackWork, and verbosity,
+// claiming the less recently used one when neither matches.
 func (s *Scrollback) slotFor(theme string, width int) *layoutSlot {
 	s.useTick++
 	pick := -1
 	for i := range s.slots {
-		if s.slots[i].used && s.slots[i].width == width && s.slots[i].theme == theme && s.slots[i].stackWork == s.StackWork {
+		if s.slots[i].used && s.slots[i].width == width && s.slots[i].theme == theme && s.slots[i].stackWork == s.StackWork && s.slots[i].verbosity == s.Verbosity {
 			pick = i
 			break
 		}
@@ -820,7 +956,16 @@ func (s *Scrollback) slotFor(theme string, width int) *layoutSlot {
 		}
 		// The row slice is reused rather than reallocated; a slot changes
 		// width on a resize, and the rows it held are all replaced.
-		s.slots[pick] = layoutSlot{rows: s.slots[pick].rows[:0], width: width, theme: theme, stackWork: s.StackWork, used: true}
+		s.slots[pick] = layoutSlot{
+			rows:        s.slots[pick].rows[:0],
+			width:       width,
+			theme:       theme,
+			stackWork:   s.StackWork,
+			verbosity:   s.Verbosity,
+			selHeader:   -1,
+			hoverHeader: -1,
+			used:        true,
+		}
 	}
 	s.slotUse[pick] = s.useTick
 	return &s.slots[pick]
@@ -832,7 +977,7 @@ func (s *Scrollback) slotFor(theme string, width int) *layoutSlot {
 func (s *Scrollback) retain(theme string, w1, w2 int) {
 	for i := range s.slots {
 		sl := &s.slots[i]
-		if sl.used && (sl.theme != theme || sl.stackWork != s.StackWork || (sl.width != w1 && sl.width != w2)) {
+		if sl.used && (sl.theme != theme || sl.stackWork != s.StackWork || sl.verbosity != s.Verbosity || (sl.width != w1 && sl.width != w2)) {
 			s.slots[i] = layoutSlot{}
 		}
 	}
@@ -1012,7 +1157,7 @@ func (s *Scrollback) stopSelectable(idx int, header bool) bool {
 	if header {
 		return false
 	}
-	return !s.entries[idx].absorbed
+	return !s.entryHidden(idx)
 }
 
 // stepStop advances from cur by one selectable stop in dir (+1 down, -1 up).
@@ -1219,6 +1364,23 @@ func (s *Scrollback) ToggleCapsule(startIdx int) bool {
 	s.sel.Clear()
 	s.changed(startIdx)
 	return true
+}
+
+// ToggleVerbosity switches between Quiet (hiding routine healthy index reports
+// and repeated same-target provenance notices) and Verbose (showing all
+// retained entries), returning the new Verbosity tier.
+func (s *Scrollback) ToggleVerbosity() Verbosity {
+	if s.Verbosity == VerbosityQuiet {
+		s.Verbosity = VerbosityVerbose
+	} else {
+		s.Verbosity = VerbosityQuiet
+	}
+	if s.selected >= 0 && !s.stopSelectable(s.selected, s.selectedHeader) {
+		s.snapSelected(1)
+	}
+	s.sel.Clear()
+	s.touch()
+	return s.Verbosity
 }
 
 // ToggleStackWork switches between compact stacked work capsules and the full
@@ -1471,8 +1633,9 @@ func (s *Scrollback) SetSearch(query string, th Theme) bool {
 	// this once per keystroke, and lowering every entry's whole text each time
 	// copied the transcript per key — a large tool result alone is megabytes.
 	for i, e := range s.entries {
-		// A call drawn on its result's row has none of its own to jump to.
-		if !e.absorbed && strings.Contains(e.lowerText(), qLower) {
+		// A call drawn on its result's row or an entry hidden by Quiet
+		// verbosity has no visible row to jump to.
+		if !s.entryHidden(i) && strings.Contains(e.lowerText(), qLower) {
 			s.matches = append(s.matches, i)
 		}
 	}

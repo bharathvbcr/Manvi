@@ -229,16 +229,26 @@ func (h *harnessHost) refreshIndexInBackground(ctx context.Context) {
 		// what that one feeds: see refreshError. Reporting a failed artifact
 		// write as a failed index build named a capability that was working and
 		// left the one that was not unnamed.
-		text, degraded := refreshFailure(err)
-		sink.Emit(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: text})
-		sink.Emit(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(),
-			Text:     "run 'manvi map build' to see the whole error",
-			Degraded: degraded})
+		ev := refreshFailureEvent(err)
+		ev.At = time.Now().UTC()
+		sink.Emit(ev)
 		return
 	}
 	ev := refreshedEvent(report)
 	ev.At = time.Now().UTC()
 	sink.Emit(ev)
+}
+
+// refreshFailureEvent consolidates a background index/artifact rebuild failure
+// into one KindError event carrying remediation Detail and Degraded caveats.
+func refreshFailureEvent(err error) ui.Event {
+	text, degraded := refreshFailure(err)
+	return ui.Event{
+		Kind:     ui.KindError,
+		Text:     text,
+		Detail:   "run 'manvi map build' to see the whole error",
+		Degraded: degraded,
+	}
 }
 
 // refreshedEvent is what the transcript is told once a background refresh has

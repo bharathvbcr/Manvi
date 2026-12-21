@@ -86,3 +86,20 @@ func TestARefreshErrorUnwrapsToItsCause(t *testing.T) {
 		t.Fatal("the stage must survive being wrapped")
 	}
 }
+
+func TestRefreshFailureEventConsolidatesIntoSingleKindError(t *testing.T) {
+	cause := errors.New("devmap build failed: exit status 101")
+	ev := refreshFailureEvent(&refreshError{stage: stageIndex, err: cause})
+	if ev.Kind != "error" {
+		t.Fatalf("Kind = %q, want error", ev.Kind)
+	}
+	if !strings.Contains(ev.Text, cause.Error()) {
+		t.Fatalf("Text = %q, want cause %q", ev.Text, cause.Error())
+	}
+	if !strings.Contains(ev.Detail, "manvi map build") {
+		t.Fatalf("Detail = %q, want remediation command", ev.Detail)
+	}
+	if len(ev.Degraded) == 0 {
+		t.Fatal("consolidated KindError must carry Degraded caveats")
+	}
+}

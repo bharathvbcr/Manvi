@@ -17,6 +17,7 @@ var uiCommands = []CommandSpec{
 	{Name: "sessions", Summary: "switch between open sessions"},
 	{Name: "inspector", Summary: "toggle the right-hand thinking, steps, diffs, and info drawer (Ctrl+B)"},
 	{Name: "stack", Summary: "toggle stacked turn work capsules vs full verbose stream (Ctrl+O; in the prompt it expands a paste first)"},
+	{Name: "verbose", Summary: "toggle verbose transcript notices (show/hide routine index and provenance notices; Alt+V)"},
 	{Name: "edit", Summary: "compose the current prompt in $VISUAL / $EDITOR (Alt+E / F4)"},
 	{Name: "multiline", Summary: "toggle multiline composer mode (Alt+M)"},
 	{Name: "queue", Args: "[send | edit | clear]", Summary: "manage queued follow-up prompts"},
@@ -238,7 +239,7 @@ func (a *App) knownCommand(name string) bool {
 	// The aliases. They are not listed in either menu — one spelling per
 	// command is enough to find it by — but they still resolve.
 	switch name {
-	case "exit", "cls", "compact":
+	case "exit", "cls", "compact", "quiet":
 		return true
 	}
 	return false
@@ -283,14 +284,19 @@ func (a *App) runCommand(name, args string) []Effect {
 	switch name {
 	case "clear", "cls":
 		stack := v.Scroll.StackWork
+		verbosity := v.Scroll.Verbosity
 		v.Scroll = NewScrollback()
 		v.Scroll.StackWork = stack
+		v.Scroll.Verbosity = verbosity
 		return nil
 	case "inspector":
 		a.toggleInspector()
 		return nil
 	case "stack", "compact":
 		a.toggleStackWork()
+		return nil
+	case "verbose", "quiet":
+		a.toggleTranscriptVerbosity()
 		return nil
 	case "edit":
 		return a.launchExternalEditor()

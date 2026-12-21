@@ -22,6 +22,7 @@ const (
 	CmdTheme
 	CmdToggleInspector
 	CmdToggleVerbose
+	CmdToggleTranscriptVerbosity
 	CmdSuspend
 	CmdRedraw
 
@@ -199,6 +200,7 @@ var bindings = []Binding{
 	{Keys: []string{"y"}, Cmd: CmdCopy, Ctx: CtxScrollback, Label: "copy", Hint: true},
 	{Keys: []string{"Y"}, Cmd: CmdCopyMenu, Ctx: CtxScrollback, Label: "copy menu"},
 	{Keys: []string{"i"}, Cmd: CmdToggleInspector, Ctx: CtxScrollback, Label: "inspector"},
+	{Keys: []string{"v"}, Cmd: CmdToggleTranscriptVerbosity, Ctx: CtxScrollback, Label: "verbose notices"},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxScrollback, Label: "back to prompt"},
 
 	// Inspector drawer.
@@ -248,6 +250,7 @@ var bindings = []Binding{
 	{Keys: []string{"ctrl+s"}, Cmd: CmdSessions, Ctx: CtxGlobal, Label: "sessions"},
 	{Keys: []string{"ctrl+b"}, Cmd: CmdToggleInspector, Ctx: CtxGlobal, Label: "drawer"},
 	{Keys: []string{"ctrl+o"}, Cmd: CmdToggleVerbose, Ctx: CtxGlobal, Label: "expand work"},
+	{Keys: []string{"alt+v"}, Cmd: CmdToggleTranscriptVerbosity, Ctx: CtxGlobal, Label: "verbose notices"},
 	{Keys: []string{"ctrl+y"}, Cmd: CmdTheme, Ctx: CtxGlobal, Label: "theme"},
 	{Keys: []string{"ctrl+z"}, Cmd: CmdSuspend, Ctx: CtxGlobal, Label: "suspend"},
 	{Keys: []string{"ctrl+l"}, Cmd: CmdRedraw, Ctx: CtxGlobal, Label: "redraw"},
@@ -476,6 +479,9 @@ func (a *App) key(binding string) []Effect {
 		return nil
 	case CmdToggleVerbose:
 		a.toggleStackWork()
+		return nil
+	case CmdToggleTranscriptVerbosity:
+		a.toggleTranscriptVerbosity()
 		return nil
 	case CmdCopyMenu:
 		if v := a.Current(); v != nil {
@@ -915,6 +921,18 @@ func (a *App) toggleStackWork() {
 		return
 	}
 	a.setNotice("full verbose work stream (Ctrl+O stacks capsules)", StatusInfo)
+}
+
+func (a *App) toggleTranscriptVerbosity() {
+	v := a.Current()
+	if v == nil {
+		return
+	}
+	if v.Scroll.ToggleVerbosity() == VerbosityVerbose {
+		a.setNotice("transcript verbosity: verbose (showing routine notices)", StatusInfo)
+		return
+	}
+	a.setNotice("transcript verbosity: quiet (hiding routine notices)", StatusInfo)
 }
 
 func (a *App) launchExternalEditor() []Effect {
