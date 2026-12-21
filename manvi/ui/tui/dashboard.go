@@ -295,7 +295,7 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 		}
 		if len(v.Status.Degraded) > 0 {
 			meta = meta.Append(g.Degraded+" "+itoa(len(v.Status.Degraded))+" unrun  ",
-				rowStyle(render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Italic | render.Underline}))
+				rowStyle(th.Status(StatusDegraded)))
 		}
 		if !v.Activity().IsZero() {
 			// shortDuration answers "just now" under a second, which is already

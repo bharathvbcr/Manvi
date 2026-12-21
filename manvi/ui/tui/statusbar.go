@@ -113,6 +113,12 @@ func compactIndexHealth(text string) string {
 // It returns a reason rather than a boolean alone, so the bar never has to
 // invent an explanation for a warning it is showing.
 func (s Status) StrictSummary() (bool, string) {
+	count := func(n int, noun string) string {
+		if n != 1 {
+			noun += "s"
+		}
+		return itoa(n) + " " + noun
+	}
 	var reasons []string
 	if effect := flags.DescribePosture(s.Posture); effect.Relaxed {
 		reasons = append(reasons, effect.Short)
@@ -121,13 +127,13 @@ func (s Status) StrictSummary() (bool, string) {
 	// reason above already names it: "dev posture; 1 safety flag(s) off
 	// default" described one setting as two problems.
 	if weak := beyondPosture(s.Posture, s.Weakened); len(weak) > 0 {
-		reasons = append(reasons, itoa(len(weak))+" safety flag(s) off default")
+		reasons = append(reasons, count(len(weak), "safety flag")+" off default")
 	}
 	if len(s.Degraded) > 0 {
-		reasons = append(reasons, itoa(len(s.Degraded))+" check(s) could not run")
+		reasons = append(reasons, count(len(s.Degraded), "check")+" could not run")
 	}
 	if s.Grants > 0 {
-		reasons = append(reasons, itoa(s.Grants)+" override(s) applied")
+		reasons = append(reasons, count(s.Grants, "override")+" applied")
 	}
 	if len(reasons) == 0 {
 		return true, ""
@@ -437,6 +443,11 @@ func DrawStrictBanner(b *render.Buffer, r render.Rect, th Theme, st Status) {
 	// and the mark are what keep it from being missed.
 	warn := th.Status(StatusWarn)
 	b.Fill(r, ' ', th.Base())
+	// The posture is already identified in the footer. Keep the
+	// consequences and check counts in view on a single line.
+	if st.Posture == flags.PostureYolo {
+		why = strings.TrimPrefix(why, st.Posture+" posture: ")
+	}
 	render.Styled(" "+g.Warn+" not a strict run: ", warn.With(render.Bold)).
 		Append(why, warn).
 		Truncate(r.W).Draw(b, r.X, r.Y)

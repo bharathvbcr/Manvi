@@ -8,20 +8,24 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
-// codeBlock represents one fenced code block extracted from Markdown prose.
+// codeBlock holds a fenced block (numbered from one) or a standalone
+// shell candidate (index zero) in the order it appeared in the reply.
 type codeBlock struct {
 	Index int
 	Lang  string
 	Code  string
 }
 
-// extractCodeBlocks returns every fenced code block in text, in order.
+// extractCodeBlocks only inspects standalone commands outside fenced blocks.
 func extractCodeBlocks(text string) []codeBlock {
 	var blocks []codeBlock
 	inFence := false
 	lang := ""
 	var cur []string
-	for _, raw := range strings.Split(text, "\n") {
+	lines := strings.Split(text, "\n")
+	fenceIndex := 0
+	for i := 0; i < len(lines); i++ {
+		raw := lines[i]
 		trimmed := strings.TrimSpace(raw)
 		if strings.HasPrefix(trimmed, "```") {
 			if !inFence {
@@ -29,8 +33,9 @@ func extractCodeBlocks(text string) []codeBlock {
 				lang = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "```")))
 				cur = cur[:0]
 			} else {
+				fenceIndex++
 				blocks = append(blocks, codeBlock{
-					Index: len(blocks) + 1,
+					Index: fenceIndex,
 					Lang:  lang,
 					Code:  strings.Join(cur, "\n"),
 				})
@@ -42,6 +47,18 @@ func extractCodeBlocks(text string) []codeBlock {
 		}
 		if inFence {
 			cur = append(cur, raw)
+		} else if strings.HasPrefix(trimmed, "ssh ") && len(text) <= maxPasteBytes {
+			start := i
+			for i+1 < len(lines) {
+				next := strings.TrimSpace(lines[i+1])
+				if next == "" || strings.HasPrefix(next, "```") || strings.HasPrefix(next, "ssh ") {
+					break
+				}
+				i++
+			}
+			if code := standaloneSSH(lines[start : i+1]); code != "" {
+				blocks = append(blocks, codeBlock{Code: code, Lang: "bash"})
+			}
 		}
 	}
 	return blocks

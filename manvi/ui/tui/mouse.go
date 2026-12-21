@@ -12,6 +12,10 @@ func (a *App) scroll(t ActionScroll) []Effect {
 	// wheel-dead on the empty startup screen — the one screen where the
 	// palette is the way forward.
 	if a.overlay != nil {
+		if a.overlay.preview.Rect().Contains(t.X, t.Y) {
+			a.overlay.scrollPreview(t.Delta)
+			return nil
+		}
 		a.overlay.Move(sign(t.Delta))
 		return nil
 	}
@@ -96,6 +100,12 @@ func (a *App) click(t ActionClick) []Effect {
 			// one the ledger cannot tell from a deliberate one — the row it
 			// would accept can be a mutating command.
 			return nil
+		}
+		if q := o.Query(); q != nil {
+			if idx, ok := q.IndexAtPoint(t.X, t.Y); ok {
+				q.SetCursor(idx)
+				return nil
+			}
 		}
 		idx := o.ItemAt(t.X, t.Y)
 		if idx < 0 {

@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -333,6 +334,15 @@ func (s *Scrollback) Append(ev ui.Event) {
 
 	// Only the last entry grows, so whatever was last has stopped.
 	s.settleLast()
+	// Only a following model operation establishes that a paragraph was
+	// progress. Never shorten a streaming or final reply, code or a table.
+	if n := len(s.entries); n > 0 && ev.Kind == ui.KindToolStart && !strings.HasPrefix(ev.Tool, "/") {
+		prev := s.entries[n-1]
+		if prev.Event.Kind == ui.KindText && prev.Event.Agent == ev.Agent && !prev.Event.Qualified() && !prev.Event.IsError && len(prev.text()) > 200 && !strings.ContainsAny(strings.TrimSpace(prev.text()), "\n|`│") {
+			prev.progress = true
+			s.changed(n - 1)
+		}
+	}
 	e := &Entry{Event: ev, until: ev.At}
 	if ev.Kind == ui.KindText || ev.Kind == ui.KindReasoning {
 		e.Body.WriteString(ev.Text)
@@ -340,7 +350,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 	e.Foldable = foldable(ev)
 	e.operator = ev.Kind == ui.KindToolStart && strings.HasPrefix(ev.Tool, "/")
 	switch ev.Kind {
-	case ui.KindNotice, ui.KindReport:
+	case ui.KindSessionStart, ui.KindNotice, ui.KindReport, ui.KindPolicy:
 		// A notice opens with its evidence folded: four rows of generation
 		// numbers and node counts under every startup headline was the wall
 		// an operator scrolled past to reach the prompt.
@@ -398,6 +408,9 @@ func (s *Scrollback) Append(ev ui.Event) {
 		// reply off screen. Operator slash-command results (/doctor, /providers,
 		// etc.) open unfolded because their output IS what the operator asked
 		// to see; they remain Foldable so the operator can collapse them later.
+		if !e.Foldable && commandText(e) != "" {
+			e.Foldable = true
+		}
 		e.Folded = e.Foldable && !isSlashCommand(e)
 	}
 	idx := len(s.entries)
@@ -726,6 +739,10 @@ func decision(k ui.Kind) bool {
 
 func foldable(ev ui.Event) bool {
 	switch ev.Kind {
+	case ui.KindPolicy:
+		return true
+	case ui.KindSessionStart:
+		return ev.Posture == flags.PostureYolo || render.StringWidth(compactStatusText(ev.WorkspaceRoot)) > compactRootWidth
 	case ui.KindReasoning:
 		// Always: a finished thought collapses to its heading whatever its
 		// length, so the transcript reads as what was done and not as what was
@@ -872,21 +889,20 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 						first:        true,
 						capsuleStart: i,
 					})
-					if !expanded {
-						// Safety invariant: always show pinned blocks/failures/grants/degraded/warns.
-						for _, pi := range cap.pinned {
-							for j, l := range s.entries[pi].Lines(th, width) {
-								out = append(out, rowRef{entry: pi, line: l, first: j == 0, capsuleStart: -1})
-							}
+					for k := i; k < end; k++ {
+						e := s.entries[k]
+						count := cap.groups[e.group()]
+						if !s.visibleWork(k, expanded, count) {
+							continue
 						}
-					} else {
-						for k := i; k < end; k++ {
-							if s.entries[k].absorbed {
-								continue
-							}
-							for j, l := range s.entries[k].Lines(th, width) {
-								out = append(out, rowRef{entry: k, line: l, first: j == 0, capsuleStart: -1})
-							}
+						var lines []render.Line
+						if verbose {
+							lines = e.Lines(th, width)
+						} else {
+							lines = e.workLines(th, width, expanded, count)
+						}
+						for j, l := range lines {
+							out = append(out, rowRef{entry: k, line: l, first: j == 0, capsuleStart: -1})
 						}
 					}
 					above = end - 1
@@ -910,7 +926,21 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 			if above >= 0 && gapBefore(s.entries[above], s.entries[i]) && !blankTail(out) {
 				out = append(out, rowRef{entry: i, gap: true, capsuleStart: -1})
 			}
-			for j, l := range s.entries[i].Lines(th, width) {
+			e := s.entries[i]
+			var lines []render.Line
+			if s.compactProgress(e) {
+				lead, _, found := strings.Cut(strings.TrimSpace(e.text()), ". ")
+				if found {
+					lead += "."
+				}
+				head := render.Styled(th.Glyphs().Collapsed+" ", th.Subtle()).Concat(parseInlineSpans(lead, th, th.Muted()))
+				lines = []render.Line{e.finishRow(th, th.Glyphs(), width, 0, head.Truncate(max(1, width-gutter)))}
+			} else if s.StackWork && !verbose && workEntry(e) {
+				lines = e.workLines(th, width, true, workCount{})
+			} else {
+				lines = e.Lines(th, width)
+			}
+			for j, l := range lines {
 				out = append(out, rowRef{entry: i, line: l, first: j == 0, capsuleStart: -1})
 			}
 			above = i
@@ -1145,14 +1175,16 @@ func (s *Scrollback) stopSelectable(idx int, header bool) bool {
 	if idx < 0 || idx >= len(s.entries) {
 		return false
 	}
-	if start, _, ok := s.capsuleRange(idx); ok {
+	if start, end, ok := s.capsuleRange(idx); ok {
 		if header {
 			return idx == start
 		}
-		if s.expandedCapsules[start] {
-			return !s.entries[idx].absorbed
+		var count workCount
+		if group := s.entries[idx].group(); group != (workGroup{}) {
+			cap := buildWorkCapsule(s.entries, start, end)
+			count = cap.groups[group]
 		}
-		return isEntryPinned(s.entries[idx])
+		return s.visibleWork(idx, s.expandedCapsules[start], count)
 	}
 	if header {
 		return false
@@ -1546,6 +1578,10 @@ func (s *Scrollback) revealSelected(th Theme) {
 	s.follow = s.scroll >= maxScroll(viewport, len(rows))
 }
 
+func (s *Scrollback) compactProgress(e *Entry) bool {
+	return e.progress && !e.foldSet && s.StackWork && s.Verbosity == VerbosityQuiet
+}
+
 // ToggleFold folds or unfolds the selected entry (or its work capsule header).
 func (s *Scrollback) ToggleFold() bool {
 	if s.StackWork && s.selected >= 0 && s.capsuleOf(s.selected) == s.selected {
@@ -1558,7 +1594,25 @@ func (s *Scrollback) ToggleFold() bool {
 	if e == nil || !e.Foldable {
 		return false
 	}
-	e.Folded = !e.Folded
+	if start, end, ok := s.capsuleRange(s.selected); ok && s.Verbosity == VerbosityQuiet {
+		group := e.group()
+		if group.failure && !s.expandedCapsules[start] {
+			cap := buildWorkCapsule(s.entries, start, end)
+			if cap.groups[group].total > 1 {
+				return s.ToggleCapsule(start)
+			}
+		}
+		if group != (workGroup{}) && !group.failure {
+			for _, other := range s.entries[start:end] {
+				if other != e && other.group() == group {
+					other.Folded = !e.Folded
+					other.foldSet = true
+				}
+			}
+			s.changed(start)
+		}
+	}
+	e.Folded = !e.Folded && !s.compactProgress(e)
 	e.foldSet = true
 	s.sel.Clear()
 	s.changed(s.selected)
@@ -1690,7 +1744,8 @@ func (s *Scrollback) revealMatch(idx int, th Theme) {
 		s.sel.Clear()
 		s.changed(capStart)
 	}
-	if s.entries[idx].Foldable && s.entries[idx].Folded {
+	if s.entries[idx].Foldable && (s.entries[idx].Folded || s.compactProgress(s.entries[idx])) {
+		s.entries[idx].foldSet = true
 		s.entries[idx].Folded = false
 		s.sel.Clear()
 		s.changed(idx)

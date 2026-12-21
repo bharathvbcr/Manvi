@@ -1,0 +1,245 @@
+package tui
+
+import (
+	"encoding/json/v2"
+	"fmt"
+	"strings"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+)
+
+// Only combine the standing posture marker and soft advisory decisions.
+// Grants, hard denials, unexpected missing checks and other qualifications
+// always retain their own rows, even if the command also failed.
+type workGroup struct {
+	agent, rule, demoted string
+	unchecked, failure   bool
+}
+
+func (e *Entry) group() workGroup {
+	ev := e.Event
+	if ev.Kind == ui.KindToolResult && ev.IsError && !ev.Qualified() && ev.Rule == "" && ev.Severity == "" && strings.HasPrefix(ev.Text, "exit code ") {
+		tool := ev.Tool
+		if e.call != nil {
+			tool = e.call.Event.Tool
+		}
+		if strings.TrimPrefix(tool, toolPrefix) == "exec_command" {
+			return workGroup{agent: ev.Agent, failure: true}
+		}
+	}
+	if ev.Kind != ui.KindPolicy || ev.IsError || ev.GrantID != "" || len(ev.Weakened) > 0 || (ev.Severity != "" && ev.Severity != "soft") {
+		return workGroup{}
+	}
+	for _, check := range ev.Degraded {
+		if strings.TrimSpace(check) != "policy.hard_rules.disabled" {
+			return workGroup{}
+		}
+	}
+	if ev.Demoted == "" && (len(ev.Degraded) == 0 || ev.Rule != "") {
+		return workGroup{}
+	}
+	return workGroup{agent: ev.Agent, rule: ev.Rule, demoted: ev.Demoted, unchecked: len(ev.Degraded) > 0}
+}
+
+type workCount struct{ first, total int }
+
+// A paired result can carry its call when only decisions separated them.
+// Cross-agent and unmatched calls keep their own positions.
+func (e *Entry) combinedStart() bool {
+	return e.result != nil && e.result.under && !e.result.absorbed && !isEntryPinned(e) && !e.result.Event.Qualified() && e.result.Foldable
+}
+
+// visibleWork is shared by row layout and keyboard navigation. Unfolded
+// members stay reachable individually, including direct search hits.
+func (s *Scrollback) visibleWork(i int, expanded bool, count workCount) bool {
+	e := s.entries[i]
+	if e.absorbed {
+		return false
+	}
+	if s.Verbosity == VerbosityVerbose {
+		return expanded || isEntryPinned(e)
+	}
+	if !expanded && !isEntryPinned(e) {
+		return false
+	}
+	if e.combinedStart() {
+		return false
+	}
+	if count.total == 0 {
+		return true
+	}
+	if e.group().failure {
+		return expanded || i == count.first
+	}
+	return expanded && (i == count.first || !e.Folded)
+}
+
+// Only trust the structured guard operation for the distinction between a
+// detected credential and a scan that could not run. Leave the raw event intact.
+func diagnosticTitle(text string) string {
+	line, _, _ := strings.Cut(text, "\n")
+	line = strings.TrimSpace(line)
+	if strings.HasPrefix(line, "[") {
+		return "Diagnostic details"
+	}
+	if !strings.HasPrefix(line, "{") {
+		return render.TruncateWidth(summaryBody(text, 120), 120, "…")
+	}
+	var d struct {
+		Operation string `json:"operation"`
+		Reason    string `json:"reason"`
+		Manual    bool   `json:"manual_intervention"`
+	}
+	if len(line) > 128<<10 || json.Unmarshal([]byte(line), &d) != nil {
+		return "Diagnostic details"
+	}
+	title := "Diagnostic details"
+	switch d.Operation {
+	case "ref_changed_between_calls":
+		title = "Credential detected in a ref updated between calls"
+	case "shell_commit":
+		title = "Credential detected in a commit"
+	case "shell_ref_unscanned", "ref_unscanned_between_calls":
+		title = "Ref scan incomplete"
+	default:
+		if d.Reason != "" {
+			title = render.TruncateWidth(summaryBody(d.Reason, 120), 120, "…")
+		}
+	}
+	if d.Manual {
+		title = "Needs manual action · " + title
+	}
+	return title
+}
+
+func commandText(e *Entry) string {
+	if e.call == nil || strings.TrimPrefix(e.call.Event.Tool, toolPrefix) != "exec_command" {
+		return ""
+	}
+	args := callArgs(e.call.Event)
+	for _, key := range []string{"command", "cmd"} {
+		if cmd, ok := args[key].(string); ok && cmd != "" {
+			return cmd
+		}
+	}
+	return ""
+}
+
+func commandLabel(cmd string) string {
+	if strings.HasPrefix(cmd, "ssh ") && len(cmd) <= 32<<10 {
+		if items := commandsFromBlocks([]codeBlock{{Lang: "bash", Code: cmd}}); len(items) == 1 {
+			return items[0].Label
+		}
+	}
+	return oneLine(cmd)
+}
+
+func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) []render.Line {
+	ev := e.Event
+	body := max(1, width-gutter)
+	g := th.Glyphs()
+	summary := func(text string, status StatusKind, wrap bool) []render.Line {
+		if e.Foldable {
+			text = g.Collapsed + " " + text
+		}
+		style := th.Status(status)
+		rows := []render.Line{render.Styled(text, style).Truncate(body)}
+		if wrap {
+			rows = render.WrapText(text, body, style)
+		}
+		for i, l := range rows {
+			rows[i] = e.finishRow(th, g, body, i, l)
+		}
+		return rows
+	}
+	group := e.group()
+	if !expanded && group.failure && count.total > 1 {
+		return summary(fmt.Sprintf("%d commands failed", count.total), StatusBlock, true)
+	}
+	if !e.Folded {
+		rows := e.Lines(th, width)
+		if ev.Kind == ui.KindToolResult && e.call != nil {
+			// The raw command replaces its truncated head on expansion.
+			if cmd := commandText(e); cmd != "" {
+				shown, rest := capRendered(cmd)
+				label := "Ran "
+				if ev.IsError {
+					label = "Failed · "
+				}
+				details := renderPre(label+shown, th, body, th.Base())
+				if rest != "" {
+					details = append(details, render.WrapText(omittedMarker(rest), body, th.Subtle())...)
+				}
+				for i, l := range details {
+					details[i] = e.finishRow(th, g, body, i, l)
+				}
+				if !e.under && len(rows) > 0 {
+					rows = rows[1:]
+				}
+				return append(details, rows...)
+			}
+			if e.under && e.call.combinedStart() {
+				return append([]render.Line{e.finishRow(th, g, body, 0, callLine(e.call.Event, th, callDone).Truncate(body))}, rows...)
+			}
+		}
+		return rows
+	}
+	if group != (workGroup{}) && !group.failure {
+		label := group.rule
+		if label == "" {
+			label = "Hard rules off"
+		}
+		if group.demoted != "" {
+			label += " · allowed by policy"
+		}
+		if count.total > 1 {
+			label += fmt.Sprintf(" ×%d", count.total)
+		}
+		return summary(label, e.Status(), false)
+	}
+	if ev.Qualified() && ev.Kind != ui.KindPolicy {
+		return e.Lines(th, width)
+	}
+	switch ev.Kind {
+	case ui.KindPolicy:
+		label := ev.Rule
+		if ev.Severity == "hard" {
+			label += " (hard)"
+		}
+		if label != "" {
+			label += " · "
+		}
+		reason := diagnosticTitle(ev.Text)
+		if ev.Severity == "hard" && ev.Rule == "path.secret" && !strings.HasPrefix(strings.TrimSpace(ev.Text), "{") {
+			reason = "Protected path blocked"
+		}
+		lines := summary(label+reason, e.Status(), true)
+		for _, l := range e.qualify(nil, th, body) {
+			lines = append(lines, render.Styled(gutterPad, th.Base()).Concat(l))
+		}
+		return lines
+	case ui.KindToolResult:
+		cmd := commandText(e)
+		if ev.IsError {
+			label := diagnosticTitle(ev.Text)
+			if group.failure {
+				label, _, _ = strings.Cut(firstLine(ev.Text), " (took ")
+				if cmd != "" {
+					label += " · " + commandLabel(cmd)
+				}
+			}
+			return summary("Failed · "+label, StatusBlock, !group.failure)
+		}
+		if cmd != "" {
+			return summary("Ran "+commandLabel(cmd), StatusNeutral, false)
+		}
+		if e.call != nil {
+			return summary(callLine(e.call.Event, th, callDone).Text(), StatusNeutral, false)
+		}
+		if ev.Tool != "" {
+			return summary("Used "+ev.Tool, StatusNeutral, false)
+		}
+	}
+	return e.Lines(th, width)
+}

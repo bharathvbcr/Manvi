@@ -35,9 +35,8 @@ type workCapsule struct {
 	runningLabel string
 	duration     time.Duration
 
-	// pinned holds indices of entries whose status must remain visible even
-	// when the capsule is collapsed (blocks, failures, grants, degraded, warns).
-	pinned []int
+	groups                map[workGroup]workCount
+	unchecked, advisories int
 }
 
 func isSafetyPinnedStatus(st StatusKind) bool {
@@ -119,11 +118,21 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 			cap.subagents = append(cap.subagents, ev.Agent)
 		}
 
-		// Pin any entry with a non-routine safety/error outcome or resolved
-		// approval decision so collapsing can never hide a block, failure,
-		// grant, demotion, unrun check, or approval verdict.
-		if isEntryPinned(e) {
-			cap.pinned = append(cap.pinned, i)
+		if group := e.group(); group != (workGroup{}) && !e.absorbed {
+			if cap.groups == nil {
+				cap.groups = make(map[workGroup]workCount)
+			}
+			count := cap.groups[group]
+			if count.total == 0 {
+				count.first = i
+			}
+			count.total++
+			cap.groups[group] = count
+			if group.unchecked {
+				cap.unchecked++
+			} else if group.demoted != "" {
+				cap.advisories++
+			}
 		}
 
 		switch ev.Kind {
@@ -251,8 +260,21 @@ func (c *workCapsule) headerLine(th Theme, width int, expanded, selected, hovere
 	}
 
 	dot := " " + g.Dot + " "
+	var warnings render.Line
+	if c.unchecked > 0 {
+		warnings = warnings.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d unchecked", c.unchecked), th.Status(StatusDegraded))
+	}
+	if c.advisories > 0 {
+		warnings = warnings.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d advisory", c.advisories), th.Status(StatusGranted))
+	}
 	for _, p := range parts {
+		if len(warnings) > 0 && line.Width()+render.StringWidth(dot+p)+warnings.Width() > width {
+			break
+		}
 		line = line.Append(dot, th.Subtle()).Append(p, th.Muted())
+	}
+	if len(warnings) > 0 {
+		line = line.Truncate(max(1, width-warnings.Width())).Concat(warnings)
 	}
 	if c.added > 0 || c.removed > 0 {
 		line = line.Append(" (", th.Subtle())

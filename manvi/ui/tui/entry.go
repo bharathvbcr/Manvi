@@ -36,7 +36,8 @@ type Entry struct {
 	until time.Time
 	// foldSet records that the operator chose this entry's fold state, so
 	// settle does not undo an entry opened on purpose.
-	foldSet bool
+	foldSet  bool
+	progress bool // long paragraph followed by a model tool call
 
 	// call is the tool call a result answers. When under is false (the result
 	// came straight after the call), the result's row names the call and the
@@ -447,6 +448,9 @@ func (e *Entry) lowerText() string {
 
 const gutter = 3
 
+// Keep short roots intact. Long paths are available on expansion.
+const compactRootWidth = 48
+
 // gutterPad indents a continuation row under the marker.
 var gutterPad = strings.Repeat(" ", gutter)
 
@@ -489,6 +493,14 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			addWrapped(omittedMarker(rest), th.Subtle())
 		}
 	}
+	addDetailMarker := func() {
+		marker := render.Styled(g.Collapsed+" details", th.Subtle())
+		if n := len(out); n > ready && out[n-1].Width()+2+marker.Width() <= body {
+			out[n-1] = out[n-1].Append("  ", th.Subtle()).Concat(marker)
+		} else {
+			add(marker)
+		}
+	}
 	// addDetail draws a notice's secondary text a step quieter than its
 	// headline, a paragraph per line of it. It was set by the producers and
 	// drawn by nothing, so "open a new session to use the rebuilt graph" never
@@ -501,12 +513,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			// Folded, the detail is a marker on the headline's last row, or a
 			// row of its own when that row is full: still there, a keypress
 			// away, and said to be there.
-			marker := render.Styled(g.Collapsed+" details", th.Subtle())
-			if n := len(out); n > ready && out[n-1].Width()+2+marker.Width() <= body {
-				out[n-1] = out[n-1].Append("  ", th.Subtle()).Concat(marker)
-			} else {
-				add(marker)
-			}
+			addDetailMarker()
 			return
 		}
 		for para := range strings.SplitSeq(detail, "\n") {
@@ -541,10 +548,13 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		if ev.WorkspaceRoot != "" || ev.GitBranch != "" {
 			var parts []string
 			if ws := compactStatusText(ev.WorkspaceRoot); ws != "" {
-				parts = append(parts, "workspace "+ws)
+				if e.Folded && render.StringWidth(ws) > compactRootWidth {
+					ws = g.Ellipsis + "/" + compactWorkspaceName(ws)
+				}
+				parts = append(parts, ws)
 			}
 			if br := compactStatusText(ev.GitBranch); br != "" {
-				parts = append(parts, "branch "+br)
+				parts = append(parts, br)
 			}
 			if len(parts) > 0 {
 				addWrapped(strings.Join(parts, "  "+g.Dot+"  "), th.Subtle())
@@ -555,7 +565,14 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			// Restated every session rather than once. The posture changes what
 			// a clean run means, and an operator who has not seen it will read
 			// a green result as an enforced one.
-			addWrapped(effect.Notice, th.Status(StatusWarn))
+			if e.Folded && ev.Posture == flags.PostureYolo {
+				addWrapped(effect.Short, th.Status(StatusWarn))
+			} else {
+				addWrapped(effect.Notice, th.Status(StatusWarn))
+			}
+		}
+		if e.Folded {
+			addDetailMarker()
 		}
 
 	case ui.KindTurnStart:
@@ -881,7 +898,7 @@ func beyondPosture(posture string, weak []string) []string {
 // what came back, and one that failed keeps the head of what it printed.
 func (e *Entry) summarized() bool {
 	switch e.Event.Kind {
-	case ui.KindToolStart, ui.KindToolResult, ui.KindNotice, ui.KindReport:
+	case ui.KindSessionStart, ui.KindToolStart, ui.KindToolResult, ui.KindNotice, ui.KindReport, ui.KindPolicy:
 		// A notice, report, or foldable tool call folds its detail alone; see build.
 		return false
 	}
@@ -1147,20 +1164,9 @@ func (e *Entry) finishRow(th Theme, g Glyphs, body, i int, l render.Line) render
 }
 
 // streamRows renders an assistant reply as renderMarkdown would, reusing the
-// rows of every line that has already ended.
-//
-// A reply arrives as hundreds of deltas and was re-rendered whole for each:
-// split, highlighted and wrapped from its first byte, so a long reply cost the
-// square of its length. Only the last line can still change. A line's rows are
-// decided by that line and the fence state before it (see mdState), and text
-// is only ever added after the last break, so every row of every finished line
-// is final once its break arrives: an open backtick or an unpaired "**" on the
-// last line is resolved by text on that same line or not at all, and a "#" or
-// "-" that may yet become a heading or a list item is on the last line too. The
-// rows from the last break onward are rendered fresh each time; the boundary is
-// a break and never a point inside a line, since a line's inline spans and its
-// wrapping can both change as it grows. The one exception is a long plain
-// paragraph, which has no span to change and wraps greedily: see openLine.
+// completed blocks. A table can change width until its last row arrives,
+// so keep its source open alongside the current line. Plain paragraphs
+// still reuse their wrapped prefix via openRows.
 //
 // The returned rows are final up to ready, unfinished after it.
 func (e *Entry) streamRows(th Theme, body int, g Glyphs) (out []render.Line, ready int) {
@@ -1176,21 +1182,15 @@ func (e *Entry) streamRows(th Theme, body int, g Glyphs) (out []render.Line, rea
 		*sl = streamSlot{body: body, theme: th.Name, used: true}
 	}
 	if done := strings.LastIndexByte(text, '\n') + 1; done > len(sl.src) {
-		// Split(a+"\n"+b) is Split(a) followed by Split(b), which is why
-		// rendering the newly finished lines on from the cached state yields
-		// the rows a render of the whole text would.
-		var rows []render.Line
-		for _, raw := range strings.Split(text[len(sl.src):done-1], "\n") {
-			rows = sl.md.line(rows, raw, th, body)
-		}
+		rows, consumed := sl.md.blocks(nil, text[len(sl.src):done-1], th, body, true)
 		for _, l := range rows {
 			sl.rows = append(sl.rows, e.finishRow(th, g, body, len(sl.rows), l))
 		}
-		sl.src = text[:done]
+		sl.src = text[:len(sl.src)+consumed]
 		sl.open = openLine{}
 	}
 	open := text[len(sl.src):]
-	if body >= openMinWidth && sl.md.settled(open) {
+	if body >= openMinWidth && !strings.Contains(open, "\n") && sl.md.settled(open) {
 		if out, ready, ok := e.openRows(sl, th, body, g, open); ok {
 			return out, ready
 		}
@@ -1201,7 +1201,8 @@ func (e *Entry) streamRows(th Theme, body int, g Glyphs) (out []render.Line, rea
 	out = make([]render.Line, len(sl.rows), len(sl.rows)+4)
 	copy(out, sl.rows)
 	md := sl.md
-	return md.line(out, open, th, body), len(sl.rows)
+	out, _ = md.blocks(out, open, th, body, false)
+	return out, len(sl.rows)
 }
 
 // openRows is streamRows' last step for an open line that is a settled
@@ -1906,7 +1907,7 @@ func scanInlineSpans(line string, th Theme, baseStyle render.Style, track bool) 
 				continue
 			}
 			if line[closePar] == ')' && closePar > parStart {
-				emitStyled(i, closePar+1, i+1, closeBr, th.Status(StatusInfo).With(render.Underline))
+				emitStyled(i, closePar+1, i+1, closeBr, th.Status(StatusInfo).With(render.Bold))
 				i = closePar + 1
 				continue
 			}
@@ -2021,11 +2022,8 @@ func renderMarkdown(text string, th Theme, width int, isToolResult bool) []rende
 	if isToolResult {
 		return renderPre(text, th, width, th.Base())
 	}
-	out := []render.Line{}
 	var st mdState
-	for _, raw := range strings.Split(text, "\n") {
-		out = st.line(out, raw, th, width)
-	}
+	out, _ := st.blocks(nil, text, th, width, false)
 	return out
 }
 
@@ -2069,13 +2067,8 @@ func expandTabs(s string) string {
 	return b.String()
 }
 
-// mdState is everything renderMarkdown carries from one line to the next:
-// whether a fence is open, and its language. Every other construct here is
-// decided by its own line alone — nothing looks ahead to the next line or back
-// past the previous break — and that is the property a growing reply's
-// incremental render (Entry.streamRows) is built on. A construct that did look
-// across lines, a table sized to its widest row or a list renumbered by its
-// successors, would have to be carried here or end that reuse.
+// mdState carries fence state across completed blocks. The block scanner
+// keeps a possible table header pending until it can see the divider.
 //
 // The two fields after those are set only for text a tool printed (renderPre),
 // which no stream cache is kept for: pre turns markdown off, and diff records
