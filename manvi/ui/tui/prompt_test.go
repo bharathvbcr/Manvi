@@ -196,3 +196,33 @@ func TestSubmitTrimsAndClears(t *testing.T) {
 		t.Fatalf("submitting an empty prompt returned %q", got)
 	}
 }
+
+func TestWrappedDraftCaretAndHistory(t *testing.T) {
+	a, _ := newTestApp()
+	p := a.Current().Prompt
+	p.SetValue("older")
+	p.Submit()
+	drawAt(a, 48, 16)
+	width := a.Current().promptRect.W
+	draft := strings.Repeat("a", width) + "新b"
+	p.SetValue(draft)
+	drawAt(a, 48, 16)
+	key(a, "up")
+	if p.Value() != draft || p.cursor != 3 {
+		t.Fatalf("Up took history or lost screen column: %q at %d", p.Value(), p.cursor)
+	}
+	key(a, "down")
+	if p.cursor != width+2 {
+		t.Error("Down did not return to the end")
+	}
+	p.SetCursor(width)
+	_, row, col := p.layout(width)
+	if row != 1 || col != 0 {
+		t.Errorf("wrap caret at %d,%d", row, col)
+	}
+	p.SetValue(strings.Repeat("x", width))
+	_, row, col = p.layout(width)
+	if row != 1 || col != 0 {
+		t.Errorf("full line obscures final character at %d,%d", row, col)
+	}
+}

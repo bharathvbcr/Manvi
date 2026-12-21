@@ -458,13 +458,9 @@ func (t Theme) PostureStyle(posture string) render.Style {
 
 // Status maps an outcome to its style.
 //
-// Only a refusal has a colour of its own. The others are the text colour, told
-// apart by weight, slant and underline — the same at every colour depth, so an
-// outcome looks the same on a truecolor terminal as on one with no colour, and
-// nothing depends on a terminal keeping six hues apart. A demotion is bold; a
-// pass a grant cleared is underlined, and one reached without a check running
-// is slanted as well, because those are the two a reader must not take for a
-// plain pass.
+// Keep status text readable across wrapped paragraphs. Weight and slant
+// separate granted and degraded outcomes. Plain overlays retain their
+// non-colour markers for terminals that cannot distinguish hues.
 //
 // The one fallback left is keyed to the resolved colour depth, not to the plain
 // theme. Keying it to the theme was the natural-looking mistake: a dark theme
@@ -488,9 +484,9 @@ func (t Theme) Status(kind StatusKind) render.Style {
 		}
 		return s
 	case StatusGranted:
-		return render.Style{Fg: t.Fg, Bg: t.Bg, Attrs: render.Underline}
+		return render.Style{Fg: t.Fg, Bg: t.Bg, Attrs: render.Italic}
 	case StatusDegraded:
-		return render.Style{Fg: t.Fg, Bg: t.Bg, Attrs: render.Italic | render.Underline}
+		return render.Style{Fg: t.Fg, Bg: t.Bg, Attrs: render.Bold | render.Italic}
 	case StatusInfo:
 		return render.Style{Fg: t.Info, Bg: t.Bg}
 	}

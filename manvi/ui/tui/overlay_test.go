@@ -277,3 +277,89 @@ func TestCopyBudgetConstraints(t *testing.T) {
 		t.Error("ThemeOverlay unexpectedly enabled notes")
 	}
 }
+
+func TestOverlayFieldAndFilterSpacing(t *testing.T) {
+	a, _ := newTestApp()
+	for _, o := range []*Overlay{RenameOverlay("abcdef"), SearchOverlay("abcdef")} {
+		a.overlay = o
+		b := drawAt(a, 60, 14)
+		if strings.Contains(rectString(b, a.overlayRect), "no match") || a.overlayRect.H != 3 {
+			t.Errorf("redundant rows:\n%s", rectString(b, a.overlayRect))
+		}
+		field := o.Query().view.Rect()
+		a.Dispatch(ActionClick{X: field.X + 2, Y: field.Y, Button: 1})
+		typeText(a, "X")
+		if o.Query().Value() != "abXcdef" {
+			t.Errorf("query ignored pointer: %q", o.Query().Value())
+		}
+	}
+	key(a, "esc")
+	key(a, "ctrl+p")
+	drawAt(a, 98, 30)
+	before := a.overlay.Query().view.Rect()
+	typeText(a, "suggestions")
+	drawAt(a, 98, 30)
+	if after := a.overlay.Query().view.Rect(); after.Y != before.Y {
+		t.Errorf("query jumped %d to %d", before.Y, after.Y)
+	}
+}
+
+func TestCompactPreviewAndWheel(t *testing.T) {
+	a, _ := newTestApp()
+	long := "echo " + strings.Repeat("sample ", 32) + "finished"
+	a.overlay = NewOverlay(OverlaySuggestions, "Commands", []Item{commandItem(long), commandItem("pwd")}, true)
+	b := drawAt(a, 60, 12)
+	if !strings.Contains(rectString(b, a.overlayRect), "finished") && strings.Count(rectString(b, a.overlayRect), "sample") < 10 {
+		t.Error("blank space instead of preview")
+	}
+	a.Dispatch(ActionScroll{X: a.overlayRect.X + 3, Y: a.overlayRect.Bottom() - 2, Delta: 10})
+	b = drawAt(a, 60, 12)
+	if a.overlay.Sel() != 0 || !strings.Contains(rectString(b, a.overlayRect), "finished") {
+		t.Errorf("wheel did not scroll preview:\n%s", rectString(b, a.overlayRect))
+	}
+}
+
+func TestShortCommandIsShownOnce(t *testing.T) {
+	a, _ := newTestApp()
+	a.overlay = NewOverlay(OverlaySuggestions, "commands", []Item{commandItem("git status")}, true)
+	b := drawAt(a, 84, 24)
+	if got := rectString(b, a.overlayRect); strings.Count(got, "git status") != 1 || a.overlayRect.H > 5 {
+		t.Fatalf("redundant preview:\n%s", got)
+	}
+}
+
+func TestPreviewKeysStayOnCommand(t *testing.T) {
+	a, _ := newTestApp()
+	a.overlay = NewOverlay(OverlaySuggestions, "commands", []Item{commandItem("first\n2\n3\n4\nlast"), commandItem("pwd")}, true)
+	drawAt(a, 65, 20)
+	key(a, "shift+down")
+	b := drawAt(a, 65, 20)
+	if a.overlay.Sel() != 0 || !strings.Contains(rectString(b, a.overlayRect), "last") {
+		t.Fatal("hidden tail unreachable")
+	}
+	key(a, "down")
+	drawAt(a, 65, 20)
+	key(a, "up")
+	drawAt(a, 65, 20)
+	if a.overlay.preview.Top() != 0 {
+		t.Fatal("scroll position carried to a new selection")
+	}
+}
+
+func TestModalHidesInactiveShortcuts(t *testing.T) {
+	a, _ := newTestApp()
+	v := a.Current()
+	v.suggestedCount = 2
+	v.Status.Posture = "strict"
+	a.overlay = SearchOverlay("")
+	b := drawAt(a, 86, 20)
+	last := bufRowText(b, b.H-1)
+	if !strings.Contains(last, "strict") || strings.Contains(last, "alt+r") || strings.Contains(last, "ctrl+p") {
+		t.Fatalf("inactive shortcuts: %q", last)
+	}
+	key(a, "esc")
+	b = drawAt(a, 86, 20)
+	if !strings.Contains(bufRowText(b, b.H-1), "alt+r") {
+		t.Fatal("hints not restored")
+	}
+}

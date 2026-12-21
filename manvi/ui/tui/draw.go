@@ -45,6 +45,7 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 			a.tabRow = render.Rect{}
 		}
 		v.Status.TabBarVisible = len(a.tabs) > 0
+		v.modalOpen = a.overlay != nil && a.overlay.Kind != OverlayComplete
 		caret = v.Draw(b, area, a.Theme, a.tick, a.series.Values(), a.fxOn())
 	default:
 		a.tabs = nil
@@ -229,12 +230,8 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 		if maxH < 3 {
 			maxH = r.H
 		}
-		h := o.Height(maxH)
-		if h > r.H {
-			h = r.H
-		}
 		w := r.W * 2 / 3
-		if o.Kind == OverlaySettings {
+		if o.Kind == OverlaySettings || o.Kind == OverlaySuggestions {
 			// Four columns and a note strip: at two-thirds of a hundred
 			// columns the value column was the last thing on the row and the
 			// description was cut after its first few words.
@@ -249,8 +246,18 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 		if w < 1 {
 			w = r.W
 		}
+		previewRows := noteRows
+		if o.Kind == OverlaySuggestions {
+			previewRows = o.commandPreviewHeight(w)
+		}
+		h := min(r.H, o.heightFor(len(o.filtered), maxH, previewRows))
 		x := r.X + (r.W-w)/2
-		y := r.Y + (r.H-h)/3
+		// Pin the filter to its original row as matches narrow.
+		anchor := h
+		if o.Searchable {
+			anchor = min(r.H, o.heightFor(len(o.items), maxH, noteRows))
+		}
+		y := r.Y + (r.H-anchor)/3
 		if y+h > r.Bottom() {
 			y = r.Bottom() - h
 		}
@@ -258,6 +265,11 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 			y = r.Y
 		}
 		a.overlayRect = render.Rect{X: x, Y: y, W: w, H: h}
+		// Near full width the exposed slivers only show word fragments.
+		// Clear those cells for the modal's rows, leaving the footer intact.
+		if x-r.X <= 5 && a.Current() != nil && a.Current().Approval() == nil {
+			b.Fill(render.Rect{X: r.X, Y: y, W: r.W, H: h}, ' ', a.Theme.Base())
+		}
 	}
 	return o.Draw(b, a.overlayRect, a.Theme)
 }

@@ -37,6 +37,7 @@ const (
 	OverlayRename
 	// OverlayCopy is the contextual smart copy picker (reply, code blocks, diffs, thinking).
 	OverlayCopy
+	OverlaySuggestions
 	// OverlayHistory is the fuzzy prompt history picker (Ctrl+R).
 	OverlayHistory
 )
@@ -88,6 +89,9 @@ type Overlay struct {
 	// offset, so a click or hover is tested against the geometry on screen
 	// rather than a recomputed guess at it.
 	list viewport
+	// The note and list have independent scroll positions.
+	preview     viewport
+	previewText string
 	// Searchable gives the overlay its own query editor.
 	Searchable bool
 	// navigated records that the operator moved the highlight themselves —
@@ -109,9 +113,7 @@ type Overlay struct {
 	views []string
 }
 
-// noteRows is the height of the note strip, below the rule that opens it. It
-// is fixed rather than fitted to the highlighted note so that the list does not
-// change height as the highlight moves.
+// noteRows bounds the preview below the list. Command previews can use less.
 const noteRows = 4
 
 // NewOverlay builds a list overlay.
@@ -167,6 +169,10 @@ func (o *Overlay) refilter() {
 	o.navigated = false
 	if q != o.lastQuery {
 		o.sel, o.lastQuery = 0, q
+		// Rows from before the filter changed are no longer click targets.
+		o.list.Reset()
+		o.preview.Reset()
+		o.hover = -1
 	}
 	if q == "" {
 		o.filtered = o.items
@@ -199,6 +205,14 @@ func (o *Overlay) refilter() {
 			continue
 		}
 		label := strings.ToLower(it.Label)
+		// Long commands share enough flags and paths to match almost any
+		// subsequence. Keep literal matches in the order the reply gave them.
+		if o.Kind == OverlaySuggestions {
+			if strings.Contains(label, q) || strings.Contains(strings.ToLower(it.Value), q) {
+				sub = append(sub, it)
+			}
+			continue
+		}
 		// A settings row's marker is not part of its name: "policy" is a
 		// prefix of "! policy.file.mode" to anyone typing it. Tried as well
 		// as the label rather than instead of it, so a history entry "!ls"
@@ -398,15 +412,26 @@ func (o *Overlay) Empty() bool { return len(o.filtered) == 0 }
 
 // Height is the rows the overlay wants, bounded by max.
 func (o *Overlay) Height(max int) int {
-	h := len(o.filtered) + 2 // frame
-	if o.Searchable {
+	return o.heightFor(len(o.filtered), max, noteRows)
+}
+
+func (o *Overlay) fieldOnly() bool { return o.Kind == OverlaySearch || o.Kind == OverlayRename }
+
+func (o *Overlay) heightFor(count, max, previewRows int) int {
+	if o.fieldOnly() {
+		return 3
+	}
+	h := count + 2 // frame
+	if o.Kind == OverlaySuggestions {
+		h++
+	} else if o.Searchable {
 		h += 2
 	}
-	if len(o.filtered) == 0 {
-		h += 1
+	if count == 0 {
+		h++
 	}
-	if o.notes {
-		h += noteRows + 1
+	if o.notes && count > 0 && previewRows > 0 {
+		h += previewRows + 1
 	}
 	if h > max {
 		h = max
@@ -420,6 +445,9 @@ func (o *Overlay) Height(max int) int {
 // Draw paints the overlay, returning the caret position when it is searchable.
 func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 	o.list.Reset()
+	if o.query != nil {
+		o.query.ResetViewport()
+	}
 	fill := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
 	box := render.Box{
 		Border: borderFor(th),
@@ -429,6 +457,7 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 	}
 	inner := box.Draw(b, r)
 	if inner.Empty() {
+		o.preview.Reset()
 		return render.Rect{}
 	}
 
@@ -437,23 +466,30 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 		field := render.Rect{X: inner.X + 1, Y: inner.Y, W: inner.W - 2, H: 1}
 		b.Fill(field, ' ', render.Style{Fg: th.Fg, Bg: th.BgInset})
 		caret = o.query.Draw(b, field, th, true)
+		if o.fieldOnly() {
+			return caret
+		}
 		padTop := 2
-		if inner.H <= 4 {
+		if inner.H <= 4 || o.Kind == OverlaySuggestions {
 			padTop = 1
 		}
 		inner = inner.Pad(padTop, 0, 0, 0)
 	}
 
-	// The note strip takes the bottom of the box when there is room for it
-	// and still three rows of list above (or the whole list, when it is
-	// shorter); on a terminal too short for both, the list wins, because a row
-	// that cannot be reached cannot be described.
-	drewNote := false
-	if o.notes && inner.H >= noteRows+1+min(3, max(len(o.filtered), 1)) {
-		strip := render.Rect{X: inner.X, Y: inner.Bottom() - noteRows - 1, W: inner.W, H: noteRows + 1}
-		inner.H -= noteRows + 1
+	// Keep the list usable before spending rows on a preview. A short
+	// terminal can still show a few rows of a long command.
+	room := inner.H - 1 - min(3, len(o.filtered))
+	rows := min(room, noteRows)
+	drewNote := o.notes && len(o.filtered) > 0 && (rows == noteRows || (o.Kind == OverlaySuggestions && rows > 0))
+	if drewNote {
+		var strip render.Rect
+		inner, strip = inner.SplitBottom(rows + 1)
 		o.drawNote(b, strip, th)
-		drewNote = true
+	} else {
+		o.preview.Reset()
+	}
+	if inner.Empty() {
+		return caret
 	}
 
 	overflow := len(o.filtered) > inner.H
@@ -467,10 +503,12 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 	}
 
 	if len(o.filtered) == 0 {
-		if !drewNote || !filterActive {
-			render.Styled("  no match", render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}).
-				DrawIn(b, render.Rect{X: inner.X, Y: inner.Y, W: inner.W, H: 1})
+		msg := "  no match"
+		if o.notes && b.H >= 10 {
+			msg = "  nothing matches · Ctrl+U clears"
 		}
+		render.Styled(msg, render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}).
+			DrawIn(b, render.Rect{X: inner.X, Y: inner.Y, W: inner.W, H: 1})
 		return caret
 	}
 
@@ -502,6 +540,9 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 			st := th.Status(it.Status)
 			labelStyle.Fg = st.Fg
 			labelStyle.Attrs |= st.Attrs
+			if th.monochrome() && (it.Status == StatusGranted || it.Status == StatusDegraded) {
+				labelStyle.Attrs |= render.Underline
+			}
 		}
 		if selected {
 			labelStyle = th.SelectionStyle(labelStyle).With(render.Bold)
@@ -521,7 +562,11 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 		if selected {
 			prefix = g.Prompt + " "
 		}
-		line := render.Styled(prefix, labelStyle).Append(it.Label, labelStyle)
+		label := it.Label
+		if o.Kind == OverlaySuggestions && drewNote {
+			label = o.suggestionLabel(top+i, listRect.W-2, g.Ellipsis)
+		}
+		line := render.Styled(prefix, labelStyle).Append(label, labelStyle)
 		detail := it.Detail
 		if len(it.DetailParts) > 0 {
 			detail = strings.Join(it.DetailParts, " "+g.Bullet+" ")
@@ -543,14 +588,18 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 	return caret
 }
 
-// drawNote paints the highlighted item's Note under a rule: its first
-// paragraph in the text colour, the rest a step quieter, cut to the strip with
-// a marker rather than overrunning it.
+// Scroll the selected item's preview without moving the highlight.
+func (o *Overlay) scrollPreview(delta int) {
+	p := &o.preview
+	if p.Count() > 0 {
+		p.Set(p.Rect(), 1, p.Count(), p.Top()+delta)
+	}
+}
+
 func (o *Overlay) drawNote(b *render.Buffer, r render.Rect, th Theme) {
 	quiet := render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}
 	text := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
-	g := th.Glyphs()
-	render.Styled(strings.Repeat(g.HBar, r.W), quiet).Draw(b, r.X, r.Y)
+	render.Styled(strings.Repeat(th.Glyphs().HBar, r.W), quiet).Draw(b, r.X, r.Y)
 	// Where the highlight is, set into the rule's right end: a list cut off
 	// at the box's edge otherwise gives no sign of how much is below it, and
 	// a filter none of how much it kept.
@@ -560,12 +609,8 @@ func (o *Overlay) drawNote(b *render.Buffer, r render.Rect, th Theme) {
 	}
 
 	item, ok := o.Selected()
-	if !ok && o.Empty() && o.query != nil && o.query.Value() != "" {
-		render.Styled(" nothing matches; backspace or ctrl+u to widen the filter", quiet).
-			Truncate(r.W).Draw(b, r.X, r.Y+1)
-		return
-	}
 	if !ok || item.Note == "" {
+		o.preview.Reset()
 		return
 	}
 	var rows []render.Line
@@ -576,20 +621,25 @@ func (o *Overlay) drawNote(b *render.Buffer, r render.Rect, th Theme) {
 		}
 		rows = append(rows, render.WrapText(para, max(r.W-2, 8), s)...)
 	}
-	if len(rows) > noteRows {
-		more := g.Ellipsis
-		rows = rows[:noteRows]
-		last := rows[noteRows-1]
-		if last.Width()+render.StringWidth(more) <= r.W-2 {
-			last = last.Append(more, quiet)
-		} else {
-			// Cut by a column, which Truncate marks with its own ellipsis.
-			last = last.Truncate(max(last.Width()-1, 1))
-		}
-		rows[noteRows-1] = last
+	body := r.Pad(1, 0, 0, 0)
+	top := o.preview.Top()
+	if item.Note != o.previewText || o.preview.Rect().W != body.W {
+		top = 0
 	}
-	for i, l := range rows {
-		render.Styled(" ", quiet).Concat(l).Truncate(r.W).Draw(b, r.X, r.Y+1+i)
+	o.previewText = item.Note
+	o.preview.Set(body, 1, len(rows), top)
+	top = o.preview.Top()
+	if len(rows) > body.H {
+		hint := fmt.Sprintf(" %d-%d/%d ", top+1, top+body.H, len(rows))
+		if r.W >= 44 {
+			hint = " Shift+Up/Down" + hint
+		}
+		if render.StringWidth(hint)+render.StringWidth(o.position())+6 <= r.W {
+			render.Styled(hint, quiet).Draw(b, r.X+1, r.Y)
+		}
+	}
+	for i, l := range rows[top:min(top+body.H, len(rows))] {
+		render.Styled(" ", quiet).Concat(l).Truncate(r.W).Draw(b, r.X, body.Y+i)
 	}
 }
 
@@ -969,7 +1019,7 @@ func settingItem(s SettingSpec, valueW int, changed bool) Item {
 func SearchOverlay(initial string) *Overlay {
 	o := NewOverlay(OverlaySearch, "search transcript", nil, true)
 	if o.query != nil {
-		o.query.Placeholder = "search query (enter jump, n/N)"
+		o.query.Placeholder = "Enter to jump"
 		if initial != "" {
 			o.query.SetValue(initial)
 		}
@@ -1020,13 +1070,23 @@ func CopyOverlay(v *AgentView) *Overlay {
 		if entries[i].Event.Kind == ui.KindText && strings.TrimSpace(entries[i].text()) != "" {
 			reply := entries[i].text()
 			add("Last reply", "full assistant markdown", reply)
-			for _, cb := range extractCodeBlocks(reply) {
+			blocks := extractCodeBlocks(reply)
+			var standalone []codeBlock
+			for _, cb := range blocks {
+				if cb.Index == 0 {
+					standalone = append(standalone, cb)
+					continue
+				}
 				lang := cb.Lang
 				if lang == "" {
 					lang = "code"
 				}
 				lines := strings.Count(cb.Code, "\n") + 1
 				add(fmt.Sprintf("Code block #%d (%s)", cb.Index, lang), fmt.Sprintf("%d lines", lines), cb.Code)
+			}
+			for _, it := range commandsFromBlocks(standalone) {
+				add("SSH", it.Label, it.Value)
+				items[len(items)-1].Note = it.Value
 			}
 			break
 		}
@@ -1137,6 +1197,10 @@ func (a *App) acceptOverlay() []Effect {
 		a.overlay = nil
 		// Resolved against the terminal's capability, not the outgoing theme's.
 		a.Theme = PickThemeByNameUnchecked(item.Value, a.Profile, a.Unicode)
+		return nil
+	case OverlaySuggestions:
+		a.overlay = nil
+		a.draftSuggestion(item.Value)
 		return nil
 	case OverlayCopy:
 		a.overlay = nil

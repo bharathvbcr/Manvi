@@ -646,7 +646,7 @@ func (ins *Inspector) Draw(b *render.Buffer, r render.Rect, th Theme, v *AgentVi
 		}
 		st := th.Subtle()
 		if t == ins.Tab {
-			st = render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Bold | render.Underline}
+			st = th.Strong()
 			if !th.monochrome() {
 				st.Fg = th.Accent
 			}
