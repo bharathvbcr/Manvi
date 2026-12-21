@@ -553,13 +553,25 @@ func (s *stream) Response() (llm.Response, error) {
 	visibleText := s.text.String()
 	var fallbackCalls []llm.ToolCallBlock
 
-	// If wire settlement produced zero valid tool calls, inspect the visible
-	// text for fallback tool calls — but only for a server declared not to
-	// parse them. A server that does parse them (every hosted provider) never
-	// leaves a call in the text, so anything in the text that looks like one is
-	// the model quoting an example, and running it would execute prose.
-	if s.textFallback && len(s.tools) > 0 && validWireCalls == 0 && visibleText != "" {
-		cleaned, extracted, fbMalformed, format := extractFallbackToolCallsWithIDs(visibleText, s.tools, s.idGen, effectiveStop)
+	// Inspect visible text for fallback tool calls — but only for a server
+	// declared not to parse them reliably. A server that does parse them (every
+	// hosted provider) never leaves a call in the text, so anything in the text
+	// that looks like one is the model quoting an example, and running it would
+	// execute prose. When wire settlement already produced valid tool calls,
+	// only explicit <tool_call> blocks are extracted so markdown fenced JSON
+	// examples alongside a valid wire call stay prose.
+	if s.textFallback && len(s.tools) > 0 && visibleText != "" {
+		var (
+			cleaned     string
+			extracted   []llm.ToolCallBlock
+			fbMalformed []MalformedCall
+			format      FallbackFormat
+		)
+		if validWireCalls == 0 {
+			cleaned, extracted, fbMalformed, format = extractFallbackToolCallsWithIDs(visibleText, s.tools, s.idGen, effectiveStop)
+		} else {
+			cleaned, extracted, fbMalformed, format = extractTaggedFallbackToolCallsWithIDs(visibleText, s.tools, s.idGen, effectiveStop)
+		}
 		if len(extracted) > 0 || len(fbMalformed) > 0 {
 			visibleText = cleaned
 			fallbackCalls = extracted

@@ -889,8 +889,8 @@ func TestFallbackRunsWhenWireSettlementProducesZeroValidCalls(t *testing.T) {
 		}
 	})
 
-	t.Run("valid wire call still suppresses fallback extraction", func(t *testing.T) {
-		text := `Example: <tool_call>{"name":"read_file","arguments":{"path":"example.go"}}</tool_call>`
+	t.Run("valid wire call still suppresses fenced fallback extraction", func(t *testing.T) {
+		text := "Example:\n```json\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"example.go\"}}\n```"
 		a := sseFallbackAdapter(t,
 			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"wire_ok","function":{"name":"read_file","arguments":"{\"path\":\"real.go\"}"}}]}}]}`,
 			sseContentChunk(t, text),
@@ -1347,6 +1347,125 @@ func TestFallbackRawControlCharsInStrings(t *testing.T) {
 		}
 		if len(resp.Malformed) != 1 || resp.Malformed[0].Name != "write_file" {
 			t.Fatalf("malformed = %+v, want 1 write_file entry", resp.Malformed)
+		}
+	})
+}
+
+func TestFallbackMixedWireAndTaggedCalls(t *testing.T) {
+	offered := []llm.ToolSchema{{Name: "read_file"}, {Name: "list_files"}}
+
+	t.Run("extracts leaked hermes <tool_call> alongside valid wire call", func(t *testing.T) {
+		a := sseFallbackAdapter(t,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"wire_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`,
+			sseContentChunk(t, `Checking directory too. <tool_call>{"name":"list_files","arguments":{"path":"."}}</tool_call>`),
+			`data: {"choices":[{"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		)
+		resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 2 {
+			t.Fatalf("expected 2 tool calls (1 wire + 1 fallback), got %d: %+v", len(calls), calls)
+		}
+		if calls[0].ID != "wire_1" || calls[0].Name != "read_file" || string(calls[0].Arguments) != `{"path":"a.go"}` {
+			t.Errorf("wire call = %+v", calls[0])
+		}
+		if calls[1].Name != "list_files" || string(calls[1].Arguments) != `{"path":"."}` {
+			t.Errorf("fallback call = %+v", calls[1])
+		}
+		if resp.Message.Text() != "Checking directory too." {
+			t.Errorf("Message.Text() = %q, want %q", resp.Message.Text(), "Checking directory too.")
+		}
+		if resp.Decoding.FallbackFormat != string(FallbackHermes) {
+			t.Errorf("FallbackFormat = %q, want %q", resp.Decoding.FallbackFormat, FallbackHermes)
+		}
+		if resp.StopReason != llm.StopToolUse {
+			t.Errorf("StopReason = %q, want %q", resp.StopReason, llm.StopToolUse)
+		}
+	})
+
+	t.Run("reports malformed leaked <tool_call> alongside valid wire call and strips markup", func(t *testing.T) {
+		a := sseFallbackAdapter(t,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"wire_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`,
+			sseContentChunk(t, `Also listing. <tool_call>{"name":"list_files","arguments":{broken}</tool_call>`),
+			`data: {"choices":[{"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		)
+		resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 || calls[0].ID != "wire_1" || calls[0].Name != "read_file" {
+			t.Fatalf("expected 1 valid wire call, got %+v", calls)
+		}
+		if len(resp.Malformed) != 1 || resp.Malformed[0].Name != "list_files" {
+			t.Fatalf("expected 1 malformed fallback call for list_files, got %+v", resp.Malformed)
+		}
+		if resp.Message.Text() != "Also listing." {
+			t.Errorf("Message.Text() = %q, want %q", resp.Message.Text(), "Also listing.")
+		}
+		if strings.Contains(resp.Message.Text(), "<tool_call>") {
+			t.Errorf("raw <tool_call> leaked into Message.Text(): %q", resp.Message.Text())
+		}
+	})
+
+	t.Run("preserves fenced JSON as prose alongside valid wire call", func(t *testing.T) {
+		prose := "Example payload:\n```json\n{\"name\":\"list_files\",\"arguments\":{\"path\":\".\"}}\n```"
+		a := sseFallbackAdapter(t,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"wire_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`,
+			sseContentChunk(t, prose),
+			`data: {"choices":[{"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		)
+		resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 || calls[0].ID != "wire_1" || calls[0].Name != "read_file" {
+			t.Fatalf("expected only the wire call, got %+v", calls)
+		}
+		if resp.Message.Text() != prose {
+			t.Errorf("Message.Text() = %q, want %q", resp.Message.Text(), prose)
+		}
+		if resp.Decoding.FallbackFormat != "" {
+			t.Errorf("FallbackFormat = %q, want empty", resp.Decoding.FallbackFormat)
+		}
+	})
+
+	t.Run("hosted provider with TextToolFallback false leaves <tool_call> as prose alongside wire call", func(t *testing.T) {
+		prose := `Example: <tool_call>{"name":"list_files","arguments":{"path":"."}}</tool_call>`
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			frames := []string{
+				`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"wire_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.go\"}"}}]}}]}`,
+				sseContentChunk(t, prose),
+				`data: {"choices":[{"finish_reason":"tool_calls"}]}`,
+				`data: [DONE]`,
+			}
+			for _, f := range frames {
+				_, _ = w.Write([]byte(f + "\n\n"))
+			}
+		}))
+		defer srv.Close()
+
+		a := New(Options{
+			Name:             "hosted",
+			BaseURL:          srv.URL,
+			TextToolFallback: false,
+			Validate:         func(llm.Request) error { return nil },
+			Header:           func() (http.Header, error) { return http.Header{}, nil },
+		})
+		resp, _ := drain(t, a, llm.Request{Model: "m", Tools: offered})
+		if len(resp.Malformed) != 0 {
+			t.Fatalf("unexpected malformed calls: %+v", resp.Malformed)
+		}
+		calls := resp.Message.ToolCalls()
+		if len(calls) != 1 || calls[0].ID != "wire_1" {
+			t.Fatalf("expected only wire call, got %+v", calls)
+		}
+		if resp.Message.Text() != prose {
+			t.Errorf("Message.Text() = %q, want %q", resp.Message.Text(), prose)
 		}
 	})
 }

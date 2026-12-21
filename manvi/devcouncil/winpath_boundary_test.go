@@ -1,12 +1,23 @@
 package devcouncil
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 func TestReadRefusalAtAndContainedRelRefuseQuotedTrailingDotAndControls(t *testing.T) {
@@ -97,3 +108,151 @@ func TestPathWithinAndLeaseShimDirHandleIrregularJunctions(t *testing.T) {
 		}
 	})
 }
+
+func newPureGoBoundaryRegistry(t *testing.T, root string, posture string) *Registry {
+	t.Helper()
+	regFlags := flags.New()
+	if err := flags.DefineHarnessFlags(regFlags); err != nil {
+		t.Fatal(err)
+	}
+	if err := regFlags.LoadConfig(map[string]string{flags.HarnessPosture: posture}); err != nil {
+		t.Fatal(err)
+	}
+	g, err := gate.New(regFlags, root, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &Registry{
+		deps:    Deps{Root: root, Gate: g},
+		session: &Session{},
+	}
+}
+
+func TestDevCouncilBoundariesRefuseWindowsAliasesAndReservedDevices(t *testing.T) {
+	t.Run("gitStage refuses quoted trailing-dot secret alias", func(t *testing.T) {
+		root := t.TempDir()
+		for _, args := range [][]string{
+			{"init", "-q"}, {"config", "user.email", "t@test"}, {"config", "user.name", "t"},
+		} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = root
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v %s", args, err, out)
+			}
+		}
+		reg := newPureGoBoundaryRegistry(t, root, flags.PostureDev)
+		for _, bad := range []string{`"id_rsa."/`, "CON"} {
+			raw, err := json.Marshal(map[string]any{"paths": []string{bad}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := reg.gitStage(context.Background(), tools.Call{ID: "c1", Name: "devcouncil_git_stage", Arguments: raw})
+			if !res.IsError || !strings.Contains(res.Text, "does not resolve inside the repository") {
+				t.Fatalf("gitStage(%q) = %+v, want inside-repository refusal", bad, res)
+			}
+		}
+	})
+
+	t.Run("deleteFile refuses CON without unlinking file", func(t *testing.T) {
+		root := t.TempDir()
+		conPath := filepath.Join(root, "CON")
+		if runtime.GOOS != "windows" {
+			if err := os.WriteFile(conPath, []byte("keep-me\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Dev posture allows unleased in-repo deletes so this proves CON is
+		// refused by safe path normalization before pinForOp / pinned.Remove.
+		reg := newPureGoBoundaryRegistry(t, root, flags.PostureDev)
+		raw, err := json.Marshal(map[string]string{"path": "CON"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := reg.deleteFile(context.Background(), tools.Call{ID: "c1", Name: "devcouncil_delete_file", Arguments: raw})
+		if !res.IsError {
+			t.Fatalf("deleteFile(CON): expected error, got %+v", res)
+		}
+		if runtime.GOOS != "windows" {
+			if _, err := os.Stat(conPath); err != nil {
+				t.Fatalf("CON file was removed or unreadable after refused deleteFile: %v", err)
+			}
+		}
+	})
+
+	t.Run("resolveContainmentAllowPaths rejects trailing-dot alias and reserved device", func(t *testing.T) {
+		root := t.TempDir()
+		for _, bad := range []string{`"id_rsa."/`, "CON", ".env.", "C:.env"} {
+			if got, err := resolveContainmentAllowPaths(root, []string{bad}); err == nil {
+				t.Errorf("resolveContainmentAllowPaths(%q) = (%v, nil), want error", bad, got)
+			}
+		}
+		got, err := resolveContainmentAllowPaths(root, []string{"pkg/foo.go"})
+		if err != nil {
+			t.Fatalf("resolveContainmentAllowPaths(pkg/foo.go) unexpected error: %v", err)
+		}
+		if len(got) != 1 {
+			t.Fatalf("resolveContainmentAllowPaths(pkg/foo.go) = %v, want 1 entry", got)
+		}
+	})
+
+	t.Run("canonicalWriteRel falls back to opaque barrier for unsafe paths", func(t *testing.T) {
+		root := t.TempDir()
+		reg := &Registry{deps: Deps{Root: root}}
+		for _, bad := range []string{`"id_rsa."/`, ".env.", "CON", "C:.env"} {
+			if rel, ok := reg.canonicalWriteRel(bad); ok || rel != "" {
+				t.Errorf("canonicalWriteRel(%q) = (%q, %v), want (\"\", false)", bad, rel, ok)
+			}
+		}
+		if rel, ok := reg.canonicalWriteRel("pkg/foo.go"); !ok || rel != "pkg/foo.go" {
+			t.Errorf("canonicalWriteRel(\"pkg/foo.go\") = (%q, %v), want (\"pkg/foo.go\", true)", rel, ok)
+		}
+	})
+}
+
+func TestNoDirectPolicyNormalizeRepoPathOutsideCentralWrapper(t *testing.T) {
+	allowedFuncs := map[string]bool{
+		"normalizeRepoPathGuarded": true,
+	}
+
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatalf("reading devcouncil dir: %v", err)
+	}
+	fset := token.NewFileSet()
+	var violations []string
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatalf("parsing %s: %v", name, err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok || sel.Sel == nil || sel.Sel.Name != "NormalizeRepoPath" {
+					return true
+				}
+				ident, ok := sel.X.(*ast.Ident)
+				if !ok || ident.Name != "policy" {
+					return true
+				}
+				if !allowedFuncs[fn.Name.Name] {
+					pos := fset.Position(sel.Pos())
+					violations = append(violations, fmt.Sprintf("%s:%d in %s", name, pos.Line, fn.Name.Name))
+				}
+				return true
+			})
+		}
+	}
+	if len(violations) > 0 {
+		t.Fatalf("direct policy.NormalizeRepoPath calls outside central wrapper:\n  %s", strings.Join(violations, "\n  "))
+	}
+}
+

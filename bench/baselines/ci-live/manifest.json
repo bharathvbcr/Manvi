@@ -1,6 +1,7 @@
 {
   "schema_version": "ci-live-baseline.v1",
   "report_file": "local-live-baseline.json",
+  "manvi_report_file": "local-live-manvi-baseline.json",
   "commit_sha": "f13549ef90d089d9c333ba54a99f6162f90e8cfb",
   "provider": "local",
   "local_runtime": "llama.cpp",
