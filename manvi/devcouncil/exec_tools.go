@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -132,12 +134,13 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		timedOut  bool
 		runErr    error
 		offloaded bool
+		advisory  execAdvisory
 	)
 	if offloadTimeout > 0 {
 		offloadCtx, offloadCancel := context.WithTimeout(ctx, offloadTimeout)
 		defer offloadCancel()
 		activeTimeout = offloadTimeout
-		outText, exitCode, timedOut, runErr, offloaded = r.tryForgeOffload(offloadCtx, args.Command)
+		outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command)
 	}
 	var leaseNotes []string
 	if !offloaded {
@@ -165,8 +168,11 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		}
 		defer func() { _ = wrapped.Close() }()
 
+		env, clamp := r.localExecEnvDetailedFor(r.deps.Root, leaseAcquired)
+		advisory.applyClamp(clamp)
+
 		start = time.Now()
-		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, r.localEnvOnlyFor(r.deps.Root, leaseAcquired), wrapped.ExtraFiles...)
+		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
 	}
 	elapsed := time.Since(start)
 
@@ -180,6 +186,14 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	if between != nil {
 		res = between.withViolation(res)
 	}
+	if banner := advisory.banner(); banner != "" {
+		if res.Text == "" {
+			res.Text = banner
+		} else {
+			res.Text = strings.TrimRight(res.Text, "\n") + "\n" + banner
+		}
+	}
+	res.Degraded = append(res.Degraded, advisory.degradedEntries()...)
 	res.Degraded = append(res.Degraded, leaseNotes...)
 	res.Degraded = append(res.Degraded, run.notes...)
 	return res
@@ -261,6 +275,143 @@ func runArgvWithEnv(ctx context.Context, dir string, argv, env []string, extraFi
 	return output, res.exitCode, false, nil
 }
 
+// clampAdvisory records build-parallelism clamping applied to a local command.
+type clampAdvisory struct {
+	Tier          string
+	PressureLevel int
+	MaxParallel   int
+	ModifiedVars  []string
+	Note          string
+}
+
+// execAdvisory captures structured slowdown diagnostics for one
+// devcouncil_exec_command invocation: local parallelism clamping and any
+// Forge offload fallback reason.
+type execAdvisory struct {
+	Tier               string
+	PressureLevel      int
+	ClampedMaxParallel int
+	ModifiedVars       []string
+	ClampNote          string
+	ForgeFallback      string
+}
+
+func (a *execAdvisory) applyClamp(c clampAdvisory) {
+	if c.Note == "" && len(c.ModifiedVars) == 0 {
+		return
+	}
+	a.Tier = c.Tier
+	a.PressureLevel = c.PressureLevel
+	a.ClampedMaxParallel = c.MaxParallel
+	a.ModifiedVars = slices.Clone(c.ModifiedVars)
+	a.ClampNote = c.Note
+}
+
+func (a execAdvisory) empty() bool {
+	return a.ClampNote == "" && a.ForgeFallback == "" && len(a.ModifiedVars) == 0
+}
+
+func (a execAdvisory) degradedEntries() []string {
+	var out []string
+	if fb := sanitizeAdvisoryLine(a.ForgeFallback); fb != "" {
+		out = append(out, "forge_offload_fallback: "+fb)
+	}
+	if note := sanitizeAdvisoryLine(a.ClampNote); note != "" {
+		out = append(out, note)
+	}
+	return out
+}
+
+func (a execAdvisory) banner() string {
+	if a.empty() {
+		return ""
+	}
+	var parts []string
+	if fb := sanitizeAdvisoryLine(a.ForgeFallback); fb != "" {
+		parts = append(parts, "forge_fallback="+fb)
+	}
+	if a.ClampedMaxParallel > 0 {
+		parts = append(parts, fmt.Sprintf("clamp_max_parallel=%d", a.ClampedMaxParallel))
+	}
+	if a.Tier != "" {
+		parts = append(parts, "pressure_tier="+sanitizeAdvisoryLine(a.Tier))
+	}
+	if len(a.ModifiedVars) > 0 {
+		parts = append(parts, "clamp_vars="+strings.Join(a.ModifiedVars, ","))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "[exec-advisory: " + strings.Join(parts, " ") + "]"
+}
+
+const maxAdvisoryLineLen = 160
+
+// sanitizeAdvisoryLine reduces raw subprocess or error text to a single
+// control-free, bounded line with obvious secret values redacted so structured
+// advisories never embed multiline logs or credentials.
+func sanitizeAdvisoryLine(raw string) string {
+	var line string
+	for _, candidate := range strings.Split(strings.ReplaceAll(raw, "\r", "\n"), "\n") {
+		trimmed := strings.TrimSpace(candidate)
+		if trimmed != "" {
+			line = trimmed
+			break
+		}
+	}
+	if line == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(line), maxAdvisoryLineLen))
+	prevSpace := false
+	for _, r := range line {
+		if unicode.IsControl(r) {
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if unicode.IsSpace(r) {
+			if !prevSpace && b.Len() > 0 {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		prevSpace = false
+	}
+	cleaned := redactAdvisorySecrets(strings.TrimSpace(b.String()))
+	if len(cleaned) > maxAdvisoryLineLen {
+		cleaned = strings.TrimSpace(cleaned[:maxAdvisoryLineLen-3]) + "..."
+	}
+	return cleaned
+}
+
+func redactAdvisorySecrets(s string) string {
+	fields := strings.Fields(s)
+	for i, f := range fields {
+		lower := strings.ToLower(f)
+		if k, v, ok := strings.Cut(f, "="); ok && v != "" {
+			kl := strings.ToLower(k)
+			if strings.Contains(kl, "token") || strings.Contains(kl, "secret") || strings.Contains(kl, "password") || strings.Contains(kl, "api_key") || strings.Contains(kl, "apikey") || strings.Contains(kl, "credential") {
+				fields[i] = k + "=[redacted]"
+				continue
+			}
+		}
+		if strings.HasPrefix(lower, "sk-") || strings.HasPrefix(lower, "ghp_") || strings.HasPrefix(lower, "gho_") || strings.HasPrefix(lower, "github_pat_") || strings.HasPrefix(lower, "akia") {
+			fields[i] = "[redacted]"
+			continue
+		}
+		if lower == "bearer" && i+1 < len(fields) {
+			fields[i+1] = "[redacted]"
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
 // localExecEnv is the environment a local agent command or verification
 // command runs under: sanitizedEnv, with build parallelism capped while the
 // host pressure snapshot says the host is elevated or severe (or memguard
@@ -272,17 +423,22 @@ func (r *Registry) localExecEnv(dir string) (env []string, note string) {
 }
 
 func (r *Registry) localExecEnvFor(dir string, hostBrokerActive bool) (env []string, note string) {
+	env, clamp := r.localExecEnvDetailedFor(dir, hostBrokerActive)
+	return env, clamp.Note
+}
+
+func (r *Registry) localExecEnvDetailedFor(dir string, hostBrokerActive bool) (env []string, clamp clampAdvisory) {
 	env = sanitizedEnvFor(dir, hostBrokerActive)
 	if r == nil || r.deps.PressureSnapshot == nil {
-		return env, ""
+		return env, clampAdvisory{}
 	}
 	snap, ok := r.deps.PressureSnapshot()
 	if !ok {
-		return env, ""
+		return env, clampAdvisory{}
 	}
 	tier := strings.ToLower(strings.TrimSpace(snap.Tier))
 	if tier != "elevated" && tier != "severe" && snap.PressureLevel < 2 && !snap.SwapHot {
-		return env, ""
+		return env, clampAdvisory{}
 	}
 	limit := snap.RecommendedMaxParallel
 	if limit <= 0 {
@@ -290,20 +446,18 @@ func (r *Registry) localExecEnvFor(dir string, hostBrokerActive bool) (env []str
 	}
 	env, changed := clampBuildParallelism(env, limit)
 	if len(changed) == 0 {
-		return env, ""
+		return env, clampAdvisory{}
 	}
-	return env, fmt.Sprintf("host pressure (tier %s, memory pressure level %d) capped build parallelism at %d: %s",
-		cmpOr(tier, "unknown"), snap.PressureLevel, limit, strings.Join(changed, ", "))
-}
-
-// localEnvOnly is localExecEnv for a caller with nowhere to put the note.
-func (r *Registry) localEnvOnly(dir string) []string {
-	return r.localEnvOnlyFor(dir, macLeaseBrokerEnvActive())
-}
-
-func (r *Registry) localEnvOnlyFor(dir string, hostBrokerActive bool) []string {
-	env, _ := r.localExecEnvFor(dir, hostBrokerActive)
-	return env
+	tierLabel := cmpOr(tier, "unknown")
+	note := fmt.Sprintf("host pressure (tier %s, memory pressure level %d) capped build parallelism at %d: %s",
+		tierLabel, snap.PressureLevel, limit, strings.Join(changed, ", "))
+	return env, clampAdvisory{
+		Tier:          tierLabel,
+		PressureLevel: snap.PressureLevel,
+		MaxParallel:   limit,
+		ModifiedVars:  changed,
+		Note:          note,
+	}
 }
 
 func cmpOr(s, fallback string) string {

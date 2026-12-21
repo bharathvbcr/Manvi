@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -43,15 +44,18 @@ type SupervisorConfig struct {
 // resource state reported to GitPulse in ManagedContinueResult and Mavi poll
 // responses.
 type SupervisorTelemetry struct {
-	Stalled            bool         `json:"stalled,omitempty"`
-	NoProgressSteps    int          `json:"no_progress_steps,omitempty"`
-	Repeated           bool         `json:"repeated,omitempty"`
-	TruncatedBySteps   bool         `json:"truncated_by_steps,omitempty"`
-	CostUSD            float64      `json:"cost_usd,omitempty"`
-	BudgetExceeded     bool         `json:"budget_exceeded,omitempty"`
-	ResourceTier       ResourceTier `json:"resource_tier,omitempty"`
-	ResourceDirectives []string     `json:"resource_directives,omitempty"`
-	ResourceHint       string       `json:"resource_hint,omitempty"`
+	Stalled                  bool         `json:"stalled,omitempty"`
+	NoProgressSteps          int          `json:"no_progress_steps,omitempty"`
+	Repeated                 bool         `json:"repeated,omitempty"`
+	TruncatedBySteps         bool         `json:"truncated_by_steps,omitempty"`
+	CostUSD                  float64      `json:"cost_usd,omitempty"`
+	BudgetExceeded           bool         `json:"budget_exceeded,omitempty"`
+	ResourceTier             ResourceTier `json:"resource_tier,omitempty"`
+	ResourceDirectives       []string     `json:"resource_directives,omitempty"`
+	ResourceHint             string       `json:"resource_hint,omitempty"`
+	ResourceReasons          []string     `json:"resource_reasons,omitempty"`
+	ResourceRecommendedFlags []string     `json:"resource_recommended_flags,omitempty"`
+	ForgeOffloadStatus       string       `json:"forge_offload_status,omitempty"`
 }
 
 // defaultMutatingTools names provider CLI tools that can mutate repository or
@@ -76,28 +80,38 @@ type supervisedSession struct {
 	inner ManagedSession
 	cfg   SupervisorConfig
 
-	mu         sync.Mutex
-	progress   *agent.ProgressTracker
-	repeats    *agent.RepeatTracker
-	toolNames  map[string]string
-	seenStarts map[string]bool
-	steps      int
-	lastCost   float64
-	telemetry  SupervisorTelemetry
+	mu                    sync.Mutex
+	progress              *agent.ProgressTracker
+	repeats               *agent.RepeatTracker
+	toolNames             map[string]string
+	seenStarts            map[string]bool
+	steps                 int
+	lastCost              float64
+	telemetry             SupervisorTelemetry
+	lastNotifiedTier      ResourceTier
+	lastNotifiedReasonKey []string
+	pendingEvent          *codingagent.Event
 }
 
 func newSupervisedSession(inner ManagedSession, cfg SupervisorConfig) *supervisedSession {
 	if cfg.StallLimit <= 0 {
 		cfg.StallLimit = agent.NoProgressLimit
 	}
-	return &supervisedSession{
-		inner:      inner,
-		cfg:        cfg,
-		progress:   agent.NewProgressTracker(defaultMutatingTools),
-		repeats:    agent.NewRepeatTracker(),
-		toolNames:  make(map[string]string),
-		seenStarts: make(map[string]bool),
+	s := &supervisedSession{
+		inner:            inner,
+		cfg:              cfg,
+		progress:         agent.NewProgressTracker(defaultMutatingTools),
+		repeats:          agent.NewRepeatTracker(),
+		toolNames:        make(map[string]string),
+		seenStarts:       make(map[string]bool),
+		lastNotifiedTier: ResourceTierClear,
 	}
+	if cfg.Steward != nil {
+		dirs := cfg.Steward.Directives()
+		s.applyStewardSnapshotLocked(dirs)
+		s.recordNotifiedLocked(dirs)
+	}
+	return s
 }
 
 func (s *supervisedSession) PID() int                             { return s.inner.PID() }
@@ -131,6 +145,10 @@ func (s *supervisedSession) applyResourceDirectives(text string) string {
 		return text
 	}
 	dirs := s.cfg.Steward.Directives()
+	s.mu.Lock()
+	s.applyStewardSnapshotLocked(dirs)
+	s.recordNotifiedLocked(dirs)
+	s.mu.Unlock()
 	for _, d := range dirs.Directives {
 		if d.Code != DirectiveThrottleConcurrency {
 			continue
@@ -139,13 +157,48 @@ func (s *supervisedSession) applyResourceDirectives(text string) string {
 		if maxParallel <= 0 {
 			maxParallel = 1
 		}
-		header := fmt.Sprintf(
-			"[host-resource-directive: code=%s tier=%s recommended_max_parallel=%d] %s\n\n",
-			d.Code, dirs.Tier, maxParallel, d.Message,
-		)
-		return header + text
+		reasons := d.Reasons
+		if len(reasons) == 0 {
+			reasons = dirs.Reasons
+		}
+		flags := d.RecommendedFlags
+		if len(flags) == 0 {
+			flags = dirs.RecommendedFlags
+		}
+		forgeStatus := d.ForgeOffloadStatus
+		if forgeStatus == "" {
+			forgeStatus = dirs.ForgeOffloadStatus
+		}
+		header := formatResourceBanner("host-resource-directive", d.Code, dirs.Tier, maxParallel, reasons, flags, forgeStatus, d.Message)
+		return header + "\n\n" + text
 	}
 	return text
+}
+
+func formatResourceBanner(tag, code string, tier ResourceTier, maxParallel int, reasons, flags []string, forgeStatus, message string) string {
+	var fields []string
+	if code != "" {
+		fields = append(fields, "code="+code)
+	}
+	if tier != "" {
+		fields = append(fields, "tier="+string(tier))
+	}
+	if maxParallel > 0 {
+		fields = append(fields, fmt.Sprintf("recommended_max_parallel=%d", maxParallel))
+	}
+	if len(reasons) > 0 {
+		fields = append(fields, "reasons="+strings.Join(reasons, "; "))
+	}
+	if len(flags) > 0 {
+		fields = append(fields, "flags="+strings.Join(flags, ","))
+	}
+	if forgeStatus != "" {
+		fields = append(fields, "forge_offload="+forgeStatus)
+	}
+	if message != "" {
+		return fmt.Sprintf("[%s: %s] %s", tag, strings.Join(fields, " "), message)
+	}
+	return fmt.Sprintf("[%s: %s]", tag, strings.Join(fields, " "))
 }
 
 func (s *supervisedSession) resetTurn() {
@@ -156,6 +209,130 @@ func (s *supervisedSession) resetTurn() {
 	clear(s.toolNames)
 	clear(s.seenStarts)
 	s.steps = 0
+	s.pendingEvent = nil
+}
+
+func (s *supervisedSession) applyStewardSnapshotLocked(dirs HostResourceDirectivesResult) {
+	s.telemetry.ResourceTier = dirs.Tier
+	s.telemetry.ResourceDirectives = slices.Clone(dirs.Codes)
+	s.telemetry.ResourceHint = dirs.Hint
+	s.telemetry.ResourceReasons = slices.Clone(dirs.Reasons)
+	s.telemetry.ResourceRecommendedFlags = slices.Clone(dirs.RecommendedFlags)
+	s.telemetry.ForgeOffloadStatus = dirs.ForgeOffloadStatus
+}
+
+func (s *supervisedSession) recordNotifiedLocked(dirs HostResourceDirectivesResult) {
+	if dirs.Tier == ResourceTierClear || dirs.Tier == "" {
+		s.lastNotifiedTier = ResourceTierClear
+		s.lastNotifiedReasonKey = nil
+		return
+	}
+	s.lastNotifiedTier = dirs.Tier
+	s.lastNotifiedReasonKey = canonicalReasonKeys(dirs.Reasons)
+}
+
+// canonicalReasonKeys reduces steward reasons into stable, sorted cause keys
+// so minor numeric fluctuations or missing-sensor sample counters do not spam
+// duplicate mid-turn advisories while distinct new causes still surface.
+func canonicalReasonKeys(reasons []string) []string {
+	if len(reasons) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(reasons))
+	out := make([]string, 0, len(reasons))
+	for _, raw := range reasons {
+		r := sanitizeDirectiveLine(raw)
+		if r == "" {
+			continue
+		}
+		key := r
+		switch {
+		case strings.HasPrefix(r, "sensor_unavailable: "):
+			// Strip trailing sample counter such as " (1/3)".
+			if idx := strings.LastIndex(r, " ("); idx > 0 && strings.HasSuffix(r, ")") {
+				key = strings.TrimSpace(r[:idx])
+			}
+		default:
+			// Normalize "<sensor>=<value> (<tier>)" to "<sensor> (<tier>)".
+			if name, rest, ok := strings.Cut(r, "="); ok {
+				if paren := strings.Index(rest, " ("); paren >= 0 {
+					key = strings.TrimSpace(name) + rest[paren:]
+				} else {
+					key = strings.TrimSpace(name)
+				}
+			}
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// checkMidTurnAdvisory inspects the steward for a mid-turn tier escalation (or
+// newly added cause while elevated/severe), refreshes SupervisorTelemetry, and
+// returns a non-terminal advisory event when one should be emitted.
+func (s *supervisedSession) checkMidTurnAdvisory() (codingagent.Event, bool) {
+	if s == nil || s.cfg.Steward == nil {
+		return codingagent.Event{}, false
+	}
+	dirs := s.cfg.Steward.Directives()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.applyStewardSnapshotLocked(dirs)
+
+	if dirs.Tier != ResourceTierElevated && dirs.Tier != ResourceTierSevere {
+		s.lastNotifiedTier = ResourceTierClear
+		s.lastNotifiedReasonKey = nil
+		return codingagent.Event{}, false
+	}
+
+	keys := canonicalReasonKeys(dirs.Reasons)
+	prevRank := s.lastNotifiedTier.Rank()
+	curRank := dirs.Tier.Rank()
+	escalated := curRank > prevRank
+	causesChanged := curRank == prevRank && !slices.Equal(keys, s.lastNotifiedReasonKey)
+
+	// Always track the latest tier and cause set so de-escalation resets the
+	// threshold and a later re-escalation emits again.
+	s.lastNotifiedTier = dirs.Tier
+	s.lastNotifiedReasonKey = keys
+
+	if !escalated && !causesChanged {
+		return codingagent.Event{}, false
+	}
+
+	maxParallel := 1
+	code := DirectiveThrottleConcurrency
+	msg := dirs.Hint
+	for _, d := range dirs.Directives {
+		if d.Code == DirectiveThrottleConcurrency {
+			if d.RecommendedMaxParallel > 0 {
+				maxParallel = d.RecommendedMaxParallel
+			}
+			if d.Message != "" {
+				msg = d.Message
+			}
+			break
+		}
+	}
+	banner := formatResourceBanner("host-resource-advisory", code, dirs.Tier, maxParallel, dirs.Reasons, dirs.RecommendedFlags, dirs.ForgeOffloadStatus, msg)
+	return codingagent.Event{
+		Text: banner + "\n",
+		ResourceAdvisory: &codingagent.ResourceAdvisory{
+			Tier:                   string(dirs.Tier),
+			Codes:                  slices.Clone(dirs.Codes),
+			Reasons:                slices.Clone(dirs.Reasons),
+			RecommendedMaxParallel: maxParallel,
+			RecommendedFlags:       slices.Clone(dirs.RecommendedFlags),
+			ForgeOffloadStatus:     dirs.ForgeOffloadStatus,
+			Message:                msg,
+		},
+	}, true
 }
 
 // Snapshot returns a thread-safe copy of the session's current telemetry,
@@ -174,18 +351,49 @@ func (s *supervisedSession) Snapshot() SupervisorTelemetry {
 		snap.ResourceTier = dirs.Tier
 		snap.ResourceDirectives = dirs.Codes
 		snap.ResourceHint = dirs.Hint
+		snap.ResourceReasons = dirs.Reasons
+		snap.ResourceRecommendedFlags = dirs.RecommendedFlags
+		snap.ForgeOffloadStatus = dirs.ForgeOffloadStatus
 	}
 	return snap
 }
 
 // Next reads the next event from the wrapped ManagedSession and inspects it
 // with progressTracker, repeatTracker, step ceilings, and budget accounting.
-// When any threshold trips, it cancels the session context and returns a typed
-// supervisor error.
+// When host pressure escalates mid-turn, it emits a non-terminal advisory event
+// and refreshes SupervisorTelemetry without cancelling the turn.
+// When any supervisor threshold trips, it cancels the session context and
+// returns a typed supervisor error.
 func (s *supervisedSession) Next(ctx context.Context) (codingagent.Event, error) {
-	e, err := s.inner.Next(ctx)
-	if err != nil {
-		return codingagent.Event{}, err
+	if adv, ok := s.checkMidTurnAdvisory(); ok {
+		return adv, nil
+	}
+
+	s.mu.Lock()
+	buffered := s.pendingEvent
+	s.pendingEvent = nil
+	s.mu.Unlock()
+
+	var (
+		e   codingagent.Event
+		err error
+	)
+	if buffered != nil {
+		e = *buffered
+	} else {
+		e, err = s.inner.Next(ctx)
+		if err != nil {
+			return codingagent.Event{}, err
+		}
+		// If pressure escalated while inner.Next was blocked, buffer the
+		// provider event and deliver the non-terminal advisory first.
+		if adv, ok := s.checkMidTurnAdvisory(); ok {
+			evCopy := e
+			s.mu.Lock()
+			s.pendingEvent = &evCopy
+			s.mu.Unlock()
+			return adv, nil
+		}
 	}
 	if tripErr := s.inspect(e); tripErr != nil {
 		if s.cfg.Cancel != nil {

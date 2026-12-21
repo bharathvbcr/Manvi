@@ -408,12 +408,20 @@ func forgeRouteEnvForWithPressure(dir string, hostBrokerActive bool, brokerSock 
 // unavailable, disabled, or requests local fallback (exit 78), so the caller
 // falls back cleanly to local contained execution.
 func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool) {
+	outText, exitCode, timedOut, runErr, offloaded, _ = r.tryForgeOffloadDetailed(ctx, command)
+	return outText, exitCode, timedOut, runErr, offloaded
+}
+
+// tryForgeOffloadDetailed is tryForgeOffload with a concise, sanitized
+// single-line fallbackReason populated whenever an attempted offload falls back
+// to local execution (forge-route launch failure or exit 78).
+func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool, fallbackReason string) {
 	if !looksOffloadableCommand(command) {
-		return "", 0, false, nil, false
+		return "", 0, false, nil, false, ""
 	}
 	bin := r.resolveForgeRouteBin()
 	if bin == "" {
-		return "", 0, false, nil, false
+		return "", 0, false, nil, false, ""
 	}
 	brokerSock := r.macLeaseBrokerSock()
 	if brokerSock != "" && validateMacLeaseSockPath(brokerSock, r.deps.Root) != nil {
@@ -434,18 +442,26 @@ func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText
 		gracefulStop: forgeOffloadGracefulStop,
 	})
 	if res.timedOut {
-		return string(res.stdout), 0, true, nil, true
+		return string(res.stdout), 0, true, nil, true, ""
 	}
 	if res.failedToRun() {
 		// Never block local execution if forge-route cannot be launched.
-		return "", 0, false, nil, false
+		detail := sanitizeAdvisoryLine(res.err.Error())
+		if detail == "" {
+			return "", 0, false, nil, false, "forge-route launch failed"
+		}
+		return "", 0, false, nil, false, "forge-route launch failed: " + detail
 	}
 	if res.exitCode == forgeRouteFallbackCode {
-		return "", 0, false, nil, false
+		detail := sanitizeAdvisoryLine(string(res.stdout))
+		if detail == "" {
+			return "", 0, false, nil, false, "forge-route requested local fallback (exit 78)"
+		}
+		return "", 0, false, nil, false, "forge-route local fallback (exit 78): " + detail
 	}
 	output := string(res.stdout)
 	if res.stdoutNote != "" {
 		output = strings.TrimRight(output, "\n") + "\n" + res.stdoutNote + "\n"
 	}
-	return output, res.exitCode, false, nil, true
+	return output, res.exitCode, false, nil, true, ""
 }
