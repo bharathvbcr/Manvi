@@ -121,6 +121,118 @@ func TestAdvRedirectToHostPrivateOnlyOnRedirectHop(t *testing.T) {
 	}
 }
 
+// Adversarial probe V2-44: Go's net/http.Client automatically populates Referer
+// on HTTPS-to-HTTPS redirects before calling CheckRedirect. Every redirect hop
+// must strip Referer so source URLs, paths, and query tokens are never leaked.
+func TestAdvRedirectStripsReferer(t *testing.T) {
+	newLoopbackClient := func(t *testing.T, allowed []string, srv *httptest.Server) *Client {
+		t.Helper()
+		srvAddr := netip.MustParseAddrPort(strings.TrimPrefix(srv.URL, "https://"))
+		c := advClient(t, allowed, func(string) ([]netip.Addr, error) {
+			return []netip.Addr{srvAddr.Addr()}, nil
+		})
+		real := blockedAddr
+		c.blocked = func(a netip.Addr) (string, bool) {
+			if a == srvAddr.Addr() {
+				return "", false
+			}
+			return real(a)
+		}
+		tr := transportOf(t, c)
+		tr.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, srvAddr.String())
+		}
+		tr.TLSClientConfig = insecureTLS()
+		return c
+	}
+
+	t.Run("single_hop", func(t *testing.T) {
+		var mu sync.Mutex
+		var dstReferers []string
+		var dstHits int
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Host {
+			case "src.example":
+				http.Redirect(w, r, "https://dst.example/target", http.StatusFound)
+			case "dst.example":
+				mu.Lock()
+				dstHits++
+				dstReferers = append(dstReferers, r.Header.Values("Referer")...)
+				mu.Unlock()
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				_, _ = w.Write([]byte("reached destination"))
+			default:
+				http.Error(w, "unexpected host", http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+
+		c := newLoopbackClient(t, []string{"src.example", "dst.example"}, srv)
+		doc, err := c.Fetch(context.Background(), "https://src.example/secret-path?token=abc")
+		if err != nil {
+			t.Fatalf("Fetch failed: %v", err)
+		}
+		if doc.URL != "https://dst.example/target" {
+			t.Fatalf("doc.URL = %q, want https://dst.example/target", doc.URL)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if dstHits != 1 {
+			t.Fatalf("dst.example saw %d requests, want 1", dstHits)
+		}
+		if len(dstReferers) != 0 {
+			t.Fatalf("dst.example received Referer header(s) %q, want none", dstReferers)
+		}
+	})
+
+	t.Run("multi_hop", func(t *testing.T) {
+		var mu sync.Mutex
+		referersByHost := make(map[string][]string)
+		var visited []string
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			visited = append(visited, r.Host)
+			if vals := r.Header.Values("Referer"); len(vals) > 0 {
+				referersByHost[r.Host] = append(referersByHost[r.Host], vals...)
+			}
+			mu.Unlock()
+
+			switch r.Host {
+			case "a.example":
+				http.Redirect(w, r, "https://b.example/secret-b?token=bbb", http.StatusFound)
+			case "b.example":
+				http.Redirect(w, r, "https://c.example/final", http.StatusFound)
+			case "c.example":
+				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+				_, _ = w.Write([]byte("final hop"))
+			default:
+				http.Error(w, "unexpected host", http.StatusBadRequest)
+			}
+		}))
+		defer srv.Close()
+
+		c := newLoopbackClient(t, []string{"a.example", "b.example", "c.example"}, srv)
+		doc, err := c.Fetch(context.Background(), "https://a.example/secret-a?token=aaa")
+		if err != nil {
+			t.Fatalf("Fetch failed: %v", err)
+		}
+		if doc.URL != "https://c.example/final" {
+			t.Fatalf("doc.URL = %q, want https://c.example/final", doc.URL)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if strings.Join(visited, "->") != "a.example->b.example->c.example" {
+			t.Fatalf("visited = %v, want [a.example b.example c.example]", visited)
+		}
+		if len(referersByHost) != 0 {
+			t.Fatalf("redirect hops received Referer headers %v, want none", referersByHost)
+		}
+	})
+}
+
 // Redirects to other schemes, ports, credentials, IP literals, protocol-relative.
 func TestAdvRedirectTargetsAreAllRefused(t *testing.T) {
 	for _, loc := range []string{

@@ -180,41 +180,46 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 		goodHelp  string
 		wantArgs  []string
 		wantEnv   []string
+		urlFlag   string
 	}{
 		{
 			name:      "aider",
 			helpMatch: `[ "$1" = "--help" ]`,
 			goodHelp:  "usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG\n",
-			wantArgs:  []string{"--yes-always", "--no-auto-commits", "--openai-api-base", "http://127.0.0.1:8080/v1", "--model", "openai/qwen2.5-0.5b-instruct"},
-			wantEnv:   []string{"OPENAI_API_BASE=http://127.0.0.1:8080/v1", "OPENAI_BASE_URL=http://127.0.0.1:8080/v1"},
+			wantArgs:  []string{"--yes-always", "--no-auto-commits", "--openai-api-base", "--model", "openai/qwen2.5-0.5b-instruct"},
+			wantEnv:   []string{"OPENAI_API_BASE=", "OPENAI_BASE_URL="},
+			urlFlag:   "--openai-api-base",
 		},
 		{
 			name:      "pi",
 			helpMatch: `[ "$1" = "--help" ]`,
 			goodHelp:  "Usage: pi --print --provider <name> --model <id>\n",
 			wantArgs:  []string{"--print", "--provider", "local", "--model", "qwen2.5-0.5b-instruct"},
-			wantEnv:   []string{"OPENAI_API_BASE=http://127.0.0.1:8080/v1", "OPENAI_BASE_URL=http://127.0.0.1:8080/v1", "PI_OFFLINE=1"},
+			wantEnv:   []string{"OPENAI_API_BASE=", "OPENAI_BASE_URL=", "PI_OFFLINE=1"},
 		},
 		{
 			name:      "opencode",
 			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
 			goodHelp:  "Usage: opencode run --model <id> --base-url <url> -- <prompt>\n",
-			wantArgs:  []string{"run", "--model", "qwen2.5-0.5b-instruct", "--base-url", "http://127.0.0.1:8080/v1"},
-			wantEnv:   []string{"OPENAI_BASE_URL=http://127.0.0.1:8080/v1"},
+			wantArgs:  []string{"run", "--model", "qwen2.5-0.5b-instruct", "--base-url"},
+			wantEnv:   []string{"OPENAI_BASE_URL="},
+			urlFlag:   "--base-url",
 		},
 		{
 			name:      "openhands",
 			helpMatch: `[ "$1" = "--help" ]`,
 			goodHelp:  "Usage: openhands --headless --model <id> --base-url <url> --task <prompt>\n",
-			wantArgs:  []string{"--headless", "--model", "qwen2.5-0.5b-instruct", "--base-url", "http://127.0.0.1:8080/v1"},
-			wantEnv:   []string{"LLM_BASE_URL=http://127.0.0.1:8080/v1", "OPENAI_BASE_URL=http://127.0.0.1:8080/v1"},
+			wantArgs:  []string{"--headless", "--model", "qwen2.5-0.5b-instruct", "--base-url"},
+			wantEnv:   []string{"LLM_BASE_URL=", "OPENAI_BASE_URL="},
+			urlFlag:   "--base-url",
 		},
 		{
 			name:      "swe-agent",
 			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
 			goodHelp:  "Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt>\n",
-			wantArgs:  []string{"run", "--agent.model.name", "qwen2.5-0.5b-instruct", "--agent.model.api_base", "http://127.0.0.1:8080/v1"},
-			wantEnv:   []string{"OPENAI_BASE_URL=http://127.0.0.1:8080/v1"},
+			wantArgs:  []string{"run", "--agent.model.name", "qwen2.5-0.5b-instruct", "--agent.model.api_base"},
+			wantEnv:   []string{"OPENAI_BASE_URL="},
+			urlFlag:   "--agent.model.api_base",
 		},
 	}
 
@@ -256,14 +261,32 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 			if !out.Finished || out.ExitCode != 0 {
 				t.Fatalf("RunEpisode(%s) outcome = %+v", tc.name, out)
 			}
+			// Extract the ephemeral loopback proxy URL from ENV_OPENAI_BASE_URL.
+			var proxyURL string
+			for _, line := range strings.Split(out.RawOutput, "\n") {
+				if strings.HasPrefix(line, "ENV_OPENAI_BASE_URL=") {
+					proxyURL = strings.TrimSpace(strings.TrimPrefix(line, "ENV_OPENAI_BASE_URL="))
+					break
+				}
+			}
+			if !strings.HasPrefix(proxyURL, "http://127.0.0.1:") || !strings.HasSuffix(proxyURL, "/v1") || proxyURL == "http://127.0.0.1:8080/v1" {
+				t.Fatalf("%s expected ephemeral loopback proxy URL, got %q\n%s", tc.name, proxyURL, out.RawOutput)
+			}
 			for _, want := range tc.wantArgs {
 				if !strings.Contains(out.RawOutput, "["+want+"]") {
 					t.Errorf("%s args output missing %q:\n%s", tc.name, want, out.RawOutput)
 				}
 			}
-			for _, wantKV := range tc.wantEnv {
-				if !strings.Contains(out.RawOutput, "ENV_"+wantKV) {
-					t.Errorf("%s env output missing %q:\n%s", tc.name, wantKV, out.RawOutput)
+			if tc.urlFlag != "" && !strings.Contains(out.RawOutput, "["+tc.urlFlag+"] ["+proxyURL+"]") {
+				t.Errorf("%s args output missing proxy URL %q after %s:\n%s", tc.name, proxyURL, tc.urlFlag, out.RawOutput)
+			}
+			for _, wantPrefix := range tc.wantEnv {
+				wantLine := "ENV_" + wantPrefix
+				if strings.HasSuffix(wantPrefix, "=") {
+					wantLine += proxyURL
+				}
+				if !strings.Contains(out.RawOutput, wantLine) {
+					t.Errorf("%s env output missing %q:\n%s", tc.name, wantLine, out.RawOutput)
 				}
 			}
 			if tc.name == "pi" {
@@ -272,8 +295,8 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 				if err != nil {
 					t.Fatalf("pi did not write local models.json at %s: %v", cfgPath, err)
 				}
-				if !strings.Contains(string(rawCfg), "http://127.0.0.1:8080/v1") || !strings.Contains(string(rawCfg), "qwen2.5-0.5b-instruct") {
-					t.Errorf("pi models.json missing endpoint/model: %s", string(rawCfg))
+				if !strings.Contains(string(rawCfg), proxyURL) || !strings.Contains(string(rawCfg), "qwen2.5-0.5b-instruct") {
+					t.Errorf("pi models.json missing proxy endpoint %q / model: %s", proxyURL, string(rawCfg))
 				}
 				if !strings.Contains(out.RawOutput, "ENV_PI_CODING_AGENT_DIR="+filepath.Join(privTmp, "pi-agent")) {
 					t.Errorf("pi env output missing PI_CODING_AGENT_DIR:\n%s", out.RawOutput)

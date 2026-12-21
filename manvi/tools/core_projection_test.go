@@ -121,3 +121,96 @@ func TestCoreSchemasProjectBatchDescriptionDeterministically(t *testing.T) {
 		t.Error("CoreSchemas mutated the registered BatchTool description")
 	}
 }
+
+func TestCoreSchemasWithPinnedRespectsFiltersAndProjectsBatch(t *testing.T) {
+	r := NewRegistry(bus.New())
+	noop := func(context.Context, Call) Result { return Result{Text: "ok"} }
+	for _, tl := range []Tool{
+		{Schema: llm.ToolSchema{Name: "devcouncil_read_file"}, Group: GroupCore, ReadOnly: true, Batchable: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "devcouncil_write_file"}, Group: GroupCore, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "devcouncil_search_tools"}, Group: GroupCore, ReadOnly: true, DynamicOnly: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "mcp_call_tool"}, Group: GroupMCP, Extended: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "ext_readonly_batch"}, Group: GroupNav, ReadOnly: true, Extended: true, Batchable: true, Handler: noop},
+		{Schema: llm.ToolSchema{Name: "extra_git"}, Group: GroupGit, Extended: true, Batchable: true, Handler: noop},
+		BatchTool("devcouncil_read_file", "ext_readonly_batch", "extra_git"),
+	} {
+		if err := r.Register(tl); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	findDesc := func(schemas []llm.ToolSchema, name string) string {
+		for _, s := range schemas {
+			if s.Name == name {
+				return s.Description
+			}
+		}
+		t.Fatalf("schema %q not found", name)
+		return ""
+	}
+
+	// Static mode: pinned extended tools are retained; unrelated extended and
+	// DynamicOnly tools stay excluded; batch container projects pinned batchable tools.
+	gotStatic := r.CoreSchemasWithPinned([]string{"mcp_call_tool", "ext_readonly_batch", "devcouncil_search_tools"})
+	gotStaticNames := names(gotStatic)
+	for _, want := range []string{"devcouncil_read_file", "devcouncil_write_file", "mcp_call_tool", "ext_readonly_batch", BatchToolName} {
+		if !gotStaticNames[want] {
+			t.Errorf("CoreSchemasWithPinned missing %q: %v", want, gotStaticNames)
+		}
+	}
+	if gotStaticNames["extra_git"] {
+		t.Errorf("CoreSchemasWithPinned leaked unrelated extended tool extra_git: %v", gotStaticNames)
+	}
+	if gotStaticNames["devcouncil_search_tools"] {
+		t.Errorf("CoreSchemasWithPinned leaked DynamicOnly tool in static mode: %v", gotStaticNames)
+	}
+	batchDesc := findDesc(gotStatic, BatchToolName)
+	if !strings.Contains(batchDesc, "devcouncil_read_file, ext_readonly_batch") {
+		t.Errorf("expected batch description to advertise core + pinned batchable tools, got:\n%s", batchDesc)
+	}
+	if strings.Contains(batchDesc, "extra_git") {
+		t.Errorf("batch description leaked unpinned extended tool extra_git:\n%s", batchDesc)
+	}
+
+	// ReadOnly filter must never be bypassed by pinning a writable extended tool.
+	gotRO := names(r.CoreReadOnlySchemasWithPinned([]string{"mcp_call_tool", "ext_readonly_batch"}))
+	if gotRO["mcp_call_tool"] {
+		t.Errorf("CoreReadOnlySchemasWithPinned bypassed ReadOnly for writable pinned tool mcp_call_tool: %v", gotRO)
+	}
+	if !gotRO["ext_readonly_batch"] {
+		t.Errorf("CoreReadOnlySchemasWithPinned dropped read-only pinned tool ext_readonly_batch: %v", gotRO)
+	}
+
+	// Dynamic mode: inactive extended tools cannot be bypassed by pinning, while
+	// explicitly active extended and active DynamicOnly tools are retained when pinned.
+	r.EnableDynamic()
+	gotDynInactive := names(r.ActiveCoreSchemasWithPinned([]string{"mcp_call_tool"}))
+	if gotDynInactive["mcp_call_tool"] {
+		t.Errorf("ActiveCoreSchemasWithPinned bypassed dynamic-mode inactive filter for mcp_call_tool: %v", gotDynInactive)
+	}
+	if gotDynInactive["devcouncil_search_tools"] {
+		t.Errorf("ActiveCoreSchemasWithPinned included unpinned DynamicOnly tool: %v", gotDynInactive)
+	}
+
+	r.Activate("mcp_call_tool")
+	gotDynActive := names(r.ActiveCoreSchemasWithPinned([]string{"mcp_call_tool", "devcouncil_search_tools"}))
+	if !gotDynActive["mcp_call_tool"] {
+		t.Errorf("ActiveCoreSchemasWithPinned dropped active pinned tool mcp_call_tool: %v", gotDynActive)
+	}
+	if !gotDynActive["devcouncil_search_tools"] {
+		t.Errorf("ActiveCoreSchemasWithPinned dropped active pinned DynamicOnly tool devcouncil_search_tools: %v", gotDynActive)
+	}
+	if gotDynActive["extra_git"] {
+		t.Errorf("ActiveCoreSchemasWithPinned leaked unpinned extended tool extra_git: %v", gotDynActive)
+	}
+
+	// Dynamic mode ReadOnly still excludes writable active pinned tool.
+	gotDynRO := names(r.ActiveCoreReadOnlySchemasWithPinned([]string{"mcp_call_tool", "devcouncil_search_tools"}))
+	if gotDynRO["mcp_call_tool"] {
+		t.Errorf("ActiveCoreReadOnlySchemasWithPinned bypassed ReadOnly for active writable tool mcp_call_tool: %v", gotDynRO)
+	}
+	if !gotDynRO["devcouncil_search_tools"] {
+		t.Errorf("ActiveCoreReadOnlySchemasWithPinned dropped active read-only pinned tool devcouncil_search_tools: %v", gotDynRO)
+	}
+}
+

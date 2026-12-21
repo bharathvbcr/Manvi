@@ -123,3 +123,44 @@ func TestInheritWithholdsFromThisProcessEnvironment(t *testing.T) {
 		t.Fatalf("Inherit() = %q", env)
 	}
 }
+
+func TestWithheldAndFiltersStripAllBrokerEnvVars(t *testing.T) {
+	brokerVars := []struct {
+		name string
+		val  string
+	}{
+		{"MANVI_CRED_BROKER_SOCKET", "/tmp/manvi-broker.sock"},
+		{"MANVI_CRED_BROKER_FD", "7"},
+		{"MANVI_CRED_BROKER_TOKEN", "tok-manvi-secret"},
+		{"WAYLODE_CRED_BROKER_SOCKET", "/tmp/waylode-broker.sock"},
+		{"WAYLODE_CRED_BROKER_FD", "8"},
+		{"WAYLODE_CRED_BROKER_TOKEN", "tok-waylode-secret"},
+	}
+
+	withheld := Withheld()
+	in := []string{"PATH=/usr/bin", "HOME=/home/user"}
+	for _, bv := range brokerVars {
+		if !slices.Contains(withheld, bv.name) {
+			t.Errorf("Withheld() missing %s", bv.name)
+		}
+		in = append(in, bv.name+"="+bv.val)
+		t.Setenv(bv.name, bv.val)
+	}
+	t.Setenv("PATH", "/usr/bin")
+
+	filtered := WithoutProviderCredentials(in)
+	if want := []string{"PATH=/usr/bin", "HOME=/home/user"}; !slices.Equal(filtered, want) {
+		t.Fatalf("WithoutProviderCredentials = %q, want %q", filtered, want)
+	}
+
+	inherited := Inherit()
+	joined := strings.Join(inherited, "\n")
+	for _, bv := range brokerVars {
+		if strings.Contains(joined, bv.name+"=") {
+			t.Errorf("Inherit() leaked %s", bv.name)
+		}
+	}
+	if !slices.Contains(inherited, "PATH=/usr/bin") {
+		t.Errorf("Inherit() unexpectedly stripped PATH")
+	}
+}
