@@ -320,8 +320,8 @@ func extractShellCommandsWithDepth(command string, depth int) extractedShellAST 
 			tokens:  tokens,
 			dynamic: dynamic,
 		})
-		unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
-		if failClosed || len(unwrapped) == 0 {
+		unwrapped, unwrappedDyn, failClosedWrapper := unwrapCommandWrappers(tokens, dynamic)
+		if failClosedWrapper != "" || len(unwrapped) == 0 {
 			return true
 		}
 		script, isNested, nestedErr := extractNestedShellScript(unwrapped, unwrappedDyn)
@@ -650,8 +650,8 @@ func isRemotePRMutationCommand(command string) bool {
 // `gh pr close`, `gh issue close`, or a `gh api` call that does the same
 // through the REST or GraphQL surface.
 func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
-	unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
-	if failClosed {
+	unwrapped, unwrappedDyn, failClosedWrapper := unwrapCommandWrappers(tokens, dynamic)
+	if failClosedWrapper != "" {
 		return true
 	}
 	if len(unwrapped) == 0 {
@@ -960,7 +960,129 @@ var (
 		"--format": true,
 		"--output": true,
 	}
+	xargsLongValueFlags = map[string]bool{
+		"--arg-file":         true,
+		"--delimiter":        true,
+		"--max-lines":        true,
+		"--max-args":         true,
+		"--max-procs":        true,
+		"--max-chars":        true,
+		"--process-slot-var": true,
+	}
 )
+
+// consumeXargsFlags strips leading GNU/BSD xargs flags and returns the wrapped
+// command tokens. Because xargs injects stdin items as dynamic runtime
+// arguments (or substitutes them into replace-str placeholders from -I/-J/-i/
+// --replace), any remaining command has placeholder-bearing tokens marked
+// dynamic and a trailing dynamic sentinel appended on cloned slices.
+func consumeXargsFlags(work []string, dyn []bool) ([]string, []bool, bool) {
+	replaceStr := ""
+	for len(work) > 0 {
+		if dyn[0] {
+			return nil, nil, true
+		}
+		arg := work[0]
+		if arg == "--" {
+			work = work[1:]
+			dyn = dyn[1:]
+			break
+		}
+		if arg == "-" || !strings.HasPrefix(arg, "-") {
+			break
+		}
+		if strings.HasPrefix(arg, "--") {
+			switch {
+			case arg == "--replace":
+				replaceStr = "{}"
+				work = work[1:]
+				dyn = dyn[1:]
+			case strings.HasPrefix(arg, "--replace="):
+				replaceStr = strings.TrimPrefix(arg, "--replace=")
+				work = work[1:]
+				dyn = dyn[1:]
+			case xargsLongValueFlags[arg]:
+				if len(work) < 2 {
+					return nil, nil, false
+				}
+				if dyn[1] {
+					return nil, nil, true
+				}
+				work = work[2:]
+				dyn = dyn[2:]
+			default:
+				work = work[1:]
+				dyn = dyn[1:]
+			}
+			continue
+		}
+		short := arg[1:]
+		consumed := false
+		for idx := 0; idx < len(short); idx++ {
+			switch short[idx] {
+			case 'I', 'J':
+				if idx+1 < len(short) {
+					replaceStr = short[idx+1:]
+					work = work[1:]
+					dyn = dyn[1:]
+				} else if len(work) >= 2 {
+					if dyn[1] {
+						return nil, nil, true
+					}
+					replaceStr = work[1]
+					work = work[2:]
+					dyn = dyn[2:]
+				} else {
+					return nil, nil, false
+				}
+				consumed = true
+			case 'i':
+				if idx+1 < len(short) {
+					replaceStr = short[idx+1:]
+					work = work[1:]
+					dyn = dyn[1:]
+					consumed = true
+				} else {
+					replaceStr = "{}"
+				}
+			case 'a', 'd', 'E', 'L', 'n', 'P', 'R', 'S':
+				if idx+1 < len(short) {
+					work = work[1:]
+					dyn = dyn[1:]
+				} else if len(work) >= 2 {
+					if dyn[1] {
+						return nil, nil, true
+					}
+					work = work[2:]
+					dyn = dyn[2:]
+				} else {
+					return nil, nil, false
+				}
+				consumed = true
+			}
+			if consumed {
+				break
+			}
+		}
+		if !consumed {
+			work = work[1:]
+			dyn = dyn[1:]
+		}
+	}
+	if len(work) == 0 {
+		return nil, nil, false
+	}
+	outWork := append(slices.Clone(work), "")
+	outDyn := append(slices.Clone(dyn), true)
+	if replaceStr != "" {
+		for k := 0; k < len(work); k++ {
+			if strings.Contains(outWork[k], replaceStr) {
+				outDyn[k] = true
+			}
+		}
+	}
+	return outWork, outDyn, false
+}
 
 // consumeRunnerFlags strips leading POSIX/GNU flags from work/dyn for a
 // transparent command wrapper. shortValueFlags lists single-letter options that
@@ -1034,15 +1156,16 @@ func consumeRunnerFlags(
 
 // unwrapCommandWrappers strips leading K=V environment assignments and
 // normalized command wrappers (`env`, `command`, `builtin`, `exec`, `nohup`,
-// `timeout`, `nice`, `ionice`, `stdbuf`, `time`), consuming their flags and
-// positional operands (such as `timeout`'s duration) and stopping flag parsing
-// at `--`.
+// `timeout`, `nice`, `ionice`, `stdbuf`, `time`, `setsid`, `xargs`), consuming
+// their flags and positional operands (such as `timeout`'s duration) and
+// stopping flag parsing at `--`.
 //
 // When `env -S` / `--split-string` is encountered, its payload is re-parsed
 // and spliced into the token stream so wrapped commands are still inspected;
-// unreadable, dynamic, or deeply nested wrapper payloads/flags set
-// failClosed=true.
-func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, bool) {
+// unreadable, dynamic, or deeply nested wrapper payloads/flags return the
+// failing wrapper name (non-empty) so callers fail closed with clear
+// diagnostics.
+func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, string) {
 	work := tokens
 	dyn := dynamic
 	if len(dyn) != len(work) {
@@ -1057,7 +1180,7 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 			continue
 		}
 		if dyn[0] {
-			return work, dyn, false
+			return work, dyn, ""
 		}
 		switch commandBasename(t) {
 		case "env":
@@ -1090,32 +1213,32 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 					switch {
 					case arg == "--unset" || arg == "--chdir" || arg == "--argv0":
 						if len(work) < 2 {
-							return nil, nil, false
+							return nil, nil, ""
 						}
 						work = work[2:]
 						dyn = dyn[2:]
 					case arg == "--split-string":
 						if len(work) < 2 || dyn[1] {
-							return nil, nil, true
+							return nil, nil, "env"
 						}
 						splitDepth++
 						if splitDepth > maxEnvSplitDepth {
-							return nil, nil, true
+							return nil, nil, "env"
 						}
 						expanded, ok := splitEnvSplitString(work[1])
 						if !ok {
-							return nil, nil, true
+							return nil, nil, "env"
 						}
 						work = append(expanded, work[2:]...)
 						dyn = append(make([]bool, len(expanded)), dyn[2:]...)
 					case strings.HasPrefix(arg, "--split-string="):
 						splitDepth++
 						if splitDepth > maxEnvSplitDepth {
-							return nil, nil, true
+							return nil, nil, "env"
 						}
 						expanded, ok := splitEnvSplitString(strings.TrimPrefix(arg, "--split-string="))
 						if !ok {
-							return nil, nil, true
+							return nil, nil, "env"
 						}
 						work = append(expanded, work[1:]...)
 						dyn = append(make([]bool, len(expanded)), dyn[1:]...)
@@ -1138,7 +1261,7 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 							work = work[2:]
 							dyn = dyn[2:]
 						} else {
-							return nil, nil, false
+							return nil, nil, ""
 						}
 						consumed = true
 					case 'S':
@@ -1151,21 +1274,21 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 							restDyn = dyn[1:]
 						} else if len(work) >= 2 {
 							if dyn[1] {
-								return nil, nil, true
+								return nil, nil, "env"
 							}
 							payload = work[1]
 							rest = work[2:]
 							restDyn = dyn[2:]
 						} else {
-							return nil, nil, true
+							return nil, nil, "env"
 						}
 						splitDepth++
 						if splitDepth > maxEnvSplitDepth {
-							return nil, nil, true
+							return nil, nil, "env"
 						}
 						expanded, ok := splitEnvSplitString(payload)
 						if !ok {
-							return nil, nil, true
+							return nil, nil, "env"
 						}
 						work = append(expanded, rest...)
 						dyn = append(make([]bool, len(expanded)), restDyn...)
@@ -1220,7 +1343,7 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 							work = work[2:]
 							dyn = dyn[2:]
 						} else {
-							return nil, nil, false
+							return nil, nil, ""
 						}
 						consumed = true
 						break
@@ -1238,7 +1361,7 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 			var fc bool
 			work, dyn, fc = consumeRunnerFlags(work, dyn, "", nil)
 			if fc {
-				return nil, nil, true
+				return nil, nil, "nohup"
 			}
 			continue
 		case "timeout":
@@ -1247,13 +1370,13 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 			var fc bool
 			work, dyn, fc = consumeRunnerFlags(work, dyn, "ks", timeoutLongValueFlags)
 			if fc {
-				return nil, nil, true
+				return nil, nil, "timeout"
 			}
 			if len(work) == 0 {
-				return nil, nil, false
+				return nil, nil, ""
 			}
 			if dyn[0] {
-				return nil, nil, true
+				return nil, nil, "timeout"
 			}
 			// Consume the required DURATION positional operand.
 			work = work[1:]
@@ -1265,7 +1388,7 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 			var fc bool
 			work, dyn, fc = consumeRunnerFlags(work, dyn, "n", niceLongValueFlags)
 			if fc {
-				return nil, nil, true
+				return nil, nil, "nice"
 			}
 			continue
 		case "ionice":
@@ -1274,7 +1397,7 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 			var fc bool
 			work, dyn, fc = consumeRunnerFlags(work, dyn, "cnpPu", ioniceLongValueFlags)
 			if fc {
-				return nil, nil, true
+				return nil, nil, "ionice"
 			}
 			continue
 		case "stdbuf":
@@ -1283,7 +1406,7 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 			var fc bool
 			work, dyn, fc = consumeRunnerFlags(work, dyn, "ioe", stdbufLongValueFlags)
 			if fc {
-				return nil, nil, true
+				return nil, nil, "stdbuf"
 			}
 			continue
 		case "time":
@@ -1292,27 +1415,154 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 			var fc bool
 			work, dyn, fc = consumeRunnerFlags(work, dyn, "fo", timeLongValueFlags)
 			if fc {
-				return nil, nil, true
+				return nil, nil, "time"
+			}
+			continue
+		case "setsid":
+			work = work[1:]
+			dyn = dyn[1:]
+			var fc bool
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "", nil)
+			if fc {
+				return nil, nil, "setsid"
+			}
+			continue
+		case "xargs":
+			work = work[1:]
+			dyn = dyn[1:]
+			var fc bool
+			work, dyn, fc = consumeXargsFlags(work, dyn)
+			if fc {
+				return nil, nil, "xargs"
 			}
 			continue
 		default:
-			return work, dyn, false
+			return work, dyn, ""
 		}
 	}
-	return nil, nil, false
+	return nil, nil, ""
+}
+
+// safeGitConfigKeys is the explicit allowlist of git `-c` / `--config-env`
+// keys permitted on `git push` commands in strict mode. Keys are compared
+// lowercased and trimmed; all other keys (including `alias.*`, `push.*`,
+// `remote.*.push`, `core.sshCommand`, etc.) fail closed.
+var safeGitConfigKeys = map[string]bool{
+	"core.quotepath": true,
+	"color.ui":       true,
+	"color.diff":     true,
+	"color.status":   true,
+	"color.branch":   true,
+}
+
+// safeGitGlobalBoolFlags is the explicit allowlist of zero-argument git global
+// options permitted before a subcommand in strict mode.
+var safeGitGlobalBoolFlags = map[string]bool{
+	"-p":                   true,
+	"--paginate":           true,
+	"-P":                   true,
+	"--no-pager":           true,
+	"--no-replace-objects": true,
+	"--no-lazy-fetch":      true,
+	"--no-optional-locks":  true,
+	"--no-advice":          true,
+	"--bare":               true,
+	"--literal-pathspecs":  true,
+	"--glob-pathspecs":     true,
+	"--noglob-pathspecs":   true,
+	"--icase-pathspecs":    true,
+}
+
+// safeGitGlobalValueFlags is the explicit allowlist of git global options that
+// take an operand (either as `<flag> <val>` or `--<flag>=<val>`).
+var safeGitGlobalValueFlags = map[string]bool{
+	"-C":             true,
+	"--git-dir":      true,
+	"--work-tree":    true,
+	"--namespace":    true,
+	"--super-prefix": true,
+	"--attr-source":  true,
+}
+
+// safeGitPushLongFlags is the explicit allowlist of long flags permitted on
+// `git push`. Any other flag — including force/delete/tag/prune flags,
+// unambiguous Git prefix abbreviations (e.g. `--force-with`, `--del`, `--fol`),
+// or unknown future flags — fails closed.
+var safeGitPushLongFlags = map[string]bool{
+	"--set-upstream": true,
+	"--porcelain":    true,
+	"--dry-run":      true,
+	"--verbose":      true,
+	"--quiet":        true,
+	"--progress":     true,
+	"--no-progress":  true,
+}
+
+// isSafeGitPushFlag reports whether arg (which starts with "-" and is not "--")
+// is in the explicit safe `git push` flag allowlist. Short flag bundles (such
+// as `-uv`) are permitted only when every flag in the bundle is a safe
+// zero-argument short flag (`u`, `n`, `v`, `q`).
+func isSafeGitPushFlag(arg string) bool {
+	if strings.HasPrefix(arg, "--") {
+		return safeGitPushLongFlags[arg]
+	}
+	if len(arg) < 2 {
+		return false
+	}
+	for _, r := range arg[1:] {
+		switch r {
+		case 'u', 'n', 'v', 'q':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func parseGitConfigKey(kv string) (string, bool) {
+	key, _, _ := strings.Cut(kv, "=")
+	key = strings.ToLower(strings.TrimSpace(key))
+	if key == "" {
+		return "", false
+	}
+	return key, true
 }
 
 func isGitAliasConfig(kv string) bool {
-	key, _, _ := strings.Cut(kv, "=")
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "alias.")
+	key, ok := parseGitConfigKey(kv)
+	return ok && strings.HasPrefix(key, "alias.")
 }
 
 // parseGitGlobalOptions skips git top-level options before the subcommand and
-// returns the index of the subcommand token in tokens. When blockAliases is
-// true, any `-c` or `--config-env` defining an `alias.*` key (case-insensitive)
-// or lacking its value token returns a non-empty error string.
-func parseGitGlobalOptions(tokens []string, blockAliases bool) (int, string) {
+// returns the index of the subcommand token in tokens.
+//
+// In strict mode:
+//   - alwaysErr is non-empty for conditions that can disguise the subcommand
+//     itself: `alias.*` definitions, incomplete `-c` / `--config-env` /
+//     two-token global flags, or any global flag outside the explicit allowlist.
+//   - pushConfigErr is non-empty when `-c` or `--config-env` specifies a
+//     non-alias key outside safeGitConfigKeys; callers enforce it whenever the
+//     resolved subcommand is `push` (leaving non-push subcommands like `log`
+//     or `diff` to their own gates).
+func parseGitGlobalOptions(tokens []string, strict bool) (int, string, string) {
 	i := 0
+	pushConfigErr := ""
+	checkConfig := func(flagName, raw string) string {
+		if !strict {
+			return ""
+		}
+		key, ok := parseGitConfigKey(raw)
+		if !ok {
+			return fmt.Sprintf("git push policy blocks incomplete git %s config flag", flagName)
+		}
+		if strings.HasPrefix(key, "alias.") {
+			return fmt.Sprintf("git push policy blocks inline git alias %q", raw)
+		}
+		if !safeGitConfigKeys[key] && pushConfigErr == "" {
+			pushConfigErr = fmt.Sprintf("git push policy blocks unsupported git config key %q", key)
+		}
+		return ""
+	}
 	for i < len(tokens) {
 		tok := tokens[i]
 		if !strings.HasPrefix(tok, "-") {
@@ -1325,51 +1575,70 @@ func parseGitGlobalOptions(tokens []string, blockAliases bool) (int, string) {
 		switch {
 		case tok == "-c":
 			if i+1 >= len(tokens) {
-				if blockAliases {
-					return i, "git push policy blocks incomplete git -c config flag"
+				if strict {
+					return i, "git push policy blocks incomplete git -c config flag", ""
 				}
 				i++
 				continue
 			}
-			if blockAliases && isGitAliasConfig(tokens[i+1]) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", tokens[i+1])
+			if errStr := checkConfig("-c", tokens[i+1]); errStr != "" {
+				return i, errStr, ""
 			}
 			i += 2
 		case strings.HasPrefix(tok, "-c") && len(tok) > 2:
-			val := tok[2:]
-			if blockAliases && isGitAliasConfig(val) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", val)
+			if errStr := checkConfig("-c", tok[2:]); errStr != "" {
+				return i, errStr, ""
 			}
 			i++
 		case tok == "--config-env":
 			if i+1 >= len(tokens) {
-				if blockAliases {
-					return i, "git push policy blocks incomplete git --config-env flag"
+				if strict {
+					return i, "git push policy blocks incomplete git --config-env flag", ""
 				}
 				i++
 				continue
 			}
-			if blockAliases && isGitAliasConfig(tokens[i+1]) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", tokens[i+1])
+			if errStr := checkConfig("--config-env", tokens[i+1]); errStr != "" {
+				return i, errStr, ""
 			}
 			i += 2
 		case strings.HasPrefix(tok, "--config-env="):
 			val := strings.TrimPrefix(tok, "--config-env=")
-			if blockAliases && (strings.TrimSpace(val) == "" || isGitAliasConfig(val)) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", val)
+			if errStr := checkConfig("--config-env", val); errStr != "" {
+				return i, errStr, ""
 			}
 			i++
-		case tok == "-C" || tok == "--git-dir" || tok == "--work-tree" || tok == "--namespace" || tok == "--super-prefix":
-			if i+1 < len(tokens) {
-				i += 2
-			} else {
+		case safeGitGlobalValueFlags[tok]:
+			if i+1 >= len(tokens) {
+				if strict {
+					return i, fmt.Sprintf("git push policy blocks incomplete git global option %q", tok), ""
+				}
 				i++
+				continue
 			}
+			i += 2
+		case strings.HasPrefix(tok, "-C") && len(tok) > 2:
+			i++
+		case strings.HasPrefix(tok, "--") && strings.Contains(tok, "="):
+			name, _, _ := strings.Cut(tok, "=")
+			if safeGitGlobalValueFlags[name] {
+				i++
+				continue
+			}
+			if strict {
+				return i, fmt.Sprintf("git push policy blocks unsupported git global option %q", tok), ""
+			}
+			i++
+		case safeGitGlobalBoolFlags[tok]:
+			i++
 		default:
+			if strict {
+				return i, fmt.Sprintf("git push policy blocks unsupported git global option %q", tok), ""
+			}
 			i++
 		}
 	}
-	return i, ""
+	return i, "", pushConfigErr
 }
 
 // FileCheckParams is one file-write evaluation.
@@ -2111,9 +2380,9 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 	if len(tokens) == 0 {
 		return "", false
 	}
-	unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
-	if failClosed {
-		return "force-push policy blocks unreadable or dynamic command wrapper payload", true
+	unwrapped, unwrappedDyn, failClosedWrapper := unwrapCommandWrappers(tokens, dynamic)
+	if failClosedWrapper != "" {
+		return fmt.Sprintf("force-push policy blocks unreadable or dynamic %s command wrapper payload", failClosedWrapper), true
 	}
 	if len(unwrapped) == 0 {
 		return "", false
@@ -2124,16 +2393,19 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 	if commandBasename(unwrapped[0]) != "git" {
 		return "", false
 	}
-	subIdx, aliasErr := parseGitGlobalOptions(unwrapped[1:], true)
-	if aliasErr != "" {
-		return aliasErr, true
+	subIdx, alwaysErr, pushConfigErr := parseGitGlobalOptions(unwrapped[1:], true)
+	if alwaysErr != "" {
+		return alwaysErr, true
 	}
 	i := 1 + subIdx
-	if i < len(unwrappedDyn) && unwrappedDyn[i] {
-		return "Force pushes are not allowed (dynamic git subcommand).", true
+	if slices.Contains(unwrappedDyn[1:min(i+1, len(unwrappedDyn))], true) {
+		return "Force pushes are not allowed (dynamic git global option or subcommand).", true
 	}
 	if i >= len(unwrapped) || unwrapped[i] != "push" {
 		return "", false
+	}
+	if pushConfigErr != "" {
+		return pushConfigErr, true
 	}
 	if slices.Contains(unwrappedDyn[i+1:], true) {
 		return "Force pushes are not allowed (dynamic git push argument).", true
@@ -2148,25 +2420,10 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
-			switch {
-			case arg == "-f", arg == "--force",
-				arg == "--force-with-lease", strings.HasPrefix(arg, "--force-with-lease="),
-				arg == "--force-if-includes":
-				return "Force pushes are not allowed.", true
-			case arg == "-o", arg == "--push-option", arg == "--repo", arg == "--receive-pack", arg == "--exec":
-				j++ // consume flag value
-				continue
-			case strings.HasPrefix(arg, "-o"):
-				// Attached push option (-o<option>), not a bundled short flag.
-				continue
-			case strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2:
-				if strings.ContainsRune(arg[1:], 'f') {
-					return fmt.Sprintf("Force pushes are not allowed (flag bundle %q).", arg), true
-				}
-				continue
-			default:
-				continue
+			if !isSafeGitPushFlag(arg) {
+				return fmt.Sprintf("Force pushes are not allowed (unsupported git push flag %q).", arg), true
 			}
+			continue
 		}
 		if strings.HasPrefix(arg, "+") {
 			return "Force pushes are not allowed (force refspec +).", true
@@ -2179,9 +2436,9 @@ func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch 
 	if len(tokens) == 0 {
 		return "", false
 	}
-	unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
-	if failClosed {
-		return "branch-pinned push policy blocks unreadable or dynamic command wrapper payload", true
+	unwrapped, unwrappedDyn, failClosedWrapper := unwrapCommandWrappers(tokens, dynamic)
+	if failClosedWrapper != "" {
+		return fmt.Sprintf("branch-pinned push policy blocks unreadable or dynamic %s command wrapper payload", failClosedWrapper), true
 	}
 	if len(unwrapped) == 0 {
 		return "", false
@@ -2193,9 +2450,9 @@ func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch 
 		return "", false
 	}
 
-	subIdx, aliasErr := parseGitGlobalOptions(unwrapped[1:], true)
-	if aliasErr != "" {
-		return aliasErr, true
+	subIdx, alwaysErr, pushConfigErr := parseGitGlobalOptions(unwrapped[1:], true)
+	if alwaysErr != "" {
+		return alwaysErr, true
 	}
 	i := 1 + subIdx
 	if slices.Contains(unwrappedDyn[1:min(i+1, len(unwrappedDyn))], true) {
@@ -2203,6 +2460,9 @@ func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch 
 	}
 	if i >= len(unwrapped) || unwrapped[i] != "push" {
 		return "", false
+	}
+	if pushConfigErr != "" {
+		return pushConfigErr, true
 	}
 	if slices.Contains(unwrappedDyn[i+1:], true) {
 		return "branch-pinned push policy blocks dynamic git push arguments", true
@@ -2218,31 +2478,10 @@ func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch 
 			continue
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
-			switch {
-			case arg == "-f", arg == "--force",
-				arg == "--force-with-lease", strings.HasPrefix(arg, "--force-with-lease="),
-				arg == "--force-if-includes":
-				return "branch-pinned push policy blocks force push flags", true
-			case arg == "-d", arg == "--delete":
-				return "branch-pinned push policy blocks remote ref deletion", true
-			case arg == "--tags", arg == "--follow-tags":
-				return "branch-pinned push policy blocks tag pushes", true
-			case arg == "--all", arg == "--mirror":
-				return "branch-pinned push policy blocks --all and --mirror pushes", true
-			case arg == "--prune":
-				return "branch-pinned push policy blocks --prune pushes", true
-			case arg == "-o", arg == "--push-option", arg == "--repo", arg == "--receive-pack", arg == "--exec":
-				j++ // consume flag value
-				continue
-			case strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2:
-				// Combined short flags like -uf or -fd
-				if strings.ContainsAny(arg[1:], "fd") {
-					return fmt.Sprintf("branch-pinned push policy blocks flag bundle %q", arg), true
-				}
-				continue
-			default:
-				continue
+			if !isSafeGitPushFlag(arg) {
+				return fmt.Sprintf("branch-pinned push policy blocks unsupported git push flag %q", arg), true
 			}
+			continue
 		}
 		positionals = append(positionals, arg)
 	}
