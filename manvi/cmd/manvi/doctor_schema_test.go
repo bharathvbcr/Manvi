@@ -26,18 +26,6 @@ func writeDoctorStub(t *testing.T, name, script string) string {
 	return path
 }
 
-func setPassingCompatStubForTest(t *testing.T, name, binaryPath string) {
-	t.Helper()
-	compatStub := writeCompatScript(t, t.TempDir(), "dc-compat", fmt.Sprintf(`
-if [ "$1" = "--version" ]; then
-  printf '{"ok":true,"id":"dc-compat","component":"dc-compat","version":"0.2.5","protocol_version":%d,"manifest_digest":"%s"}\n'
-  exit 0
-fi
-printf '{"ok":true,"protocol_version":%d,"manifest_digest":"%s","verifier_version":"0.2.5","results":[{"name":"%s","path":"%s","ok":true,"status":"compatible","expected":{},"reported":{},"mismatches":[],"missing_fields":[],"detail":"%s compatibility verified against manifest"}]}\n'
-`, compatProtocolVersion, compatManifestDigest, compatProtocolVersion, compatManifestDigest, name, binaryPath, name))
-	t.Setenv(envCompatBinary, compatStub)
-}
-
 func TestDoctorRejectsStaleAndMixedSchemaDCStore(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -47,22 +35,22 @@ func TestDoctorRejectsStaleAndMixedSchemaDCStore(t *testing.T) {
 		{
 			name:        "missing workbench_schema",
 			versionJSON: fmt.Sprintf(`{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.4","schema_version":%d}`, expectedDCStoreSchemaVersion),
-			wantSubstr:  "workbench_schema=<missing>",
+			wantSubstr:  "missing schema field(s): workbench_schema",
 		},
 		{
 			name:        "stale workbench_schema with matching schema_version (mixed)",
 			versionJSON: fmt.Sprintf(`{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.4","schema_version":%d,"workbench_schema":%d}`, expectedDCStoreSchemaVersion, expectedDCStoreWorkbenchSchema-1),
-			wantSubstr:  fmt.Sprintf("workbench_schema=%d", expectedDCStoreWorkbenchSchema-1),
+			wantSubstr:  fmt.Sprintf("schema mismatch workbench_schema: expected=%d reported=%d", expectedDCStoreWorkbenchSchema, expectedDCStoreWorkbenchSchema-1),
 		},
 		{
 			name:        "stale schema_version with matching workbench_schema (mixed)",
 			versionJSON: fmt.Sprintf(`{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.4","schema_version":%d,"workbench_schema":%d}`, expectedDCStoreSchemaVersion-1, expectedDCStoreWorkbenchSchema),
-			wantSubstr:  fmt.Sprintf("schema_version=%d", expectedDCStoreSchemaVersion-1),
+			wantSubstr:  fmt.Sprintf("schema mismatch schema_version: expected=%d reported=%d", expectedDCStoreSchemaVersion, expectedDCStoreSchemaVersion-1),
 		},
 		{
 			name:        "missing schema_version with matching workbench_schema",
 			versionJSON: fmt.Sprintf(`{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.4","workbench_schema":%d}`, expectedDCStoreWorkbenchSchema),
-			wantSubstr:  "schema_version=<missing>",
+			wantSubstr:  "missing schema field(s): schema_version",
 		},
 	}
 
@@ -92,7 +80,6 @@ done
 exit 1
 `, tc.versionJSON, expectedDCStoreSchemaVersion)
 			stub := writeDoctorStub(t, "dcstore", script)
-			setPassingCompatStubForTest(t, "dcstore", stub)
 			t.Setenv("MANVI_STORE_BINARY", stub)
 
 			reg, err := newRegistry("")
@@ -145,10 +132,9 @@ exit 1
 		t.Chdir(root)
 		defer setProjectRootForTest(root)()
 		stub := makeStub(t, fmt.Sprintf(
-			`{"expected_schema_version":%d,"code_graph_schema_version":%d,"csr_graph_version":%d,"extraction_schema_version":%q,"resolution_reuse_epoch":%q}`,
+			`{"expected_schema_version":%d,"code_graph_schema_version":%d,"csr_graph_version":%d,"extraction_schema_version":%q,"resolution_reuse_epoch":%q,"host_contract_version":4}`,
 			expectedDevMapStoreSchema, expectedDevMapCodeGraphSchema, expectedDevMapCSRGraphVersion, expectedDevMapExtractionSchema, expectedDevMapResolutionReuseEpoch,
 		))
-		setPassingCompatStubForTest(t, "devmap", stub)
 		var out bytes.Buffer
 		reportDevMap(&out, t.Context(), devmap.New(stub, root))
 		text := out.String()
@@ -168,39 +154,39 @@ exit 1
 		{
 			name:       "legacy doctor omitting CSR, extraction, and epoch",
 			doctorJSON: fmt.Sprintf(`{"expected_schema_version":%d,"code_graph_schema_version":%d}`, expectedDevMapStoreSchema, expectedDevMapCodeGraphSchema),
-			wantSubstr: "csr_graph_version=<missing>",
+			wantSubstr: "csr_graph_version",
 		},
 		{
 			name: "stale expected_schema_version",
 			doctorJSON: fmt.Sprintf(
-				`{"expected_schema_version":%d,"code_graph_schema_version":%d,"csr_graph_version":%d,"extraction_schema_version":%q,"resolution_reuse_epoch":%q}`,
+				`{"expected_schema_version":%d,"code_graph_schema_version":%d,"csr_graph_version":%d,"extraction_schema_version":%q,"resolution_reuse_epoch":%q,"host_contract_version":4}`,
 				expectedDevMapStoreSchema-1, expectedDevMapCodeGraphSchema, expectedDevMapCSRGraphVersion, expectedDevMapExtractionSchema, expectedDevMapResolutionReuseEpoch,
 			),
-			wantSubstr: fmt.Sprintf("expected_schema_version=%d", expectedDevMapStoreSchema-1),
+			wantSubstr: fmt.Sprintf("schema mismatch expected_schema_version: expected=%d reported=%d", expectedDevMapStoreSchema, expectedDevMapStoreSchema-1),
 		},
 		{
 			name: "mixed schema stale csr_graph_version",
 			doctorJSON: fmt.Sprintf(
-				`{"expected_schema_version":%d,"code_graph_schema_version":%d,"csr_graph_version":%d,"extraction_schema_version":%q,"resolution_reuse_epoch":%q}`,
+				`{"expected_schema_version":%d,"code_graph_schema_version":%d,"csr_graph_version":%d,"extraction_schema_version":%q,"resolution_reuse_epoch":%q,"host_contract_version":4}`,
 				expectedDevMapStoreSchema, expectedDevMapCodeGraphSchema, expectedDevMapCSRGraphVersion-1, expectedDevMapExtractionSchema, expectedDevMapResolutionReuseEpoch,
 			),
-			wantSubstr: fmt.Sprintf("csr_graph_version=%d", expectedDevMapCSRGraphVersion-1),
+			wantSubstr: fmt.Sprintf("schema mismatch csr_graph_version: expected=%d reported=%d", expectedDevMapCSRGraphVersion, expectedDevMapCSRGraphVersion-1),
 		},
 		{
 			name: "mixed schema stale extraction_schema_version",
 			doctorJSON: fmt.Sprintf(
-				`{"expected_schema_version":%d,"code_graph_schema_version":%d,"csr_graph_version":%d,"extraction_schema_version":"142","resolution_reuse_epoch":%q}`,
+				`{"expected_schema_version":%d,"code_graph_schema_version":%d,"csr_graph_version":%d,"extraction_schema_version":"142","resolution_reuse_epoch":%q,"host_contract_version":4}`,
 				expectedDevMapStoreSchema, expectedDevMapCodeGraphSchema, expectedDevMapCSRGraphVersion, expectedDevMapResolutionReuseEpoch,
 			),
-			wantSubstr: `extraction_schema_version="142"`,
+			wantSubstr: fmt.Sprintf("schema mismatch extraction_schema_version: expected=%s reported=142", expectedDevMapExtractionSchema),
 		},
 		{
 			name: "mixed schema stale resolution_reuse_epoch",
 			doctorJSON: fmt.Sprintf(
-				`{"expected_schema_version":%d,"code_graph_schema_version":%d,"csr_graph_version":%d,"extraction_schema_version":%q,"resolution_reuse_epoch":"32"}`,
+				`{"expected_schema_version":%d,"code_graph_schema_version":%d,"csr_graph_version":%d,"extraction_schema_version":%q,"resolution_reuse_epoch":"32","host_contract_version":4}`,
 				expectedDevMapStoreSchema, expectedDevMapCodeGraphSchema, expectedDevMapCSRGraphVersion, expectedDevMapExtractionSchema,
 			),
-			wantSubstr: `resolution_reuse_epoch="32"`,
+			wantSubstr: fmt.Sprintf("schema mismatch resolution_reuse_epoch: expected=%s reported=32", expectedDevMapResolutionReuseEpoch),
 		},
 	}
 
@@ -210,7 +196,6 @@ exit 1
 			t.Chdir(root)
 			defer setProjectRootForTest(root)()
 			stub := makeStub(t, tc.doctorJSON)
-			setPassingCompatStubForTest(t, "devmap", stub)
 			var out bytes.Buffer
 			reportDevMap(&out, t.Context(), devmap.New(stub, root))
 			text := out.String()

@@ -432,7 +432,7 @@ demotion.
   "ok": true,
   "result": {
     "action": "deny",
-    "reason": "Force pushes are not allowed.",
+    "reason": "Force pushes are not allowed (unsupported git push flag \"--force\").",
     "rule": "command.force_push",
     "severity": "hard",
     "target": "git push --force origin main",

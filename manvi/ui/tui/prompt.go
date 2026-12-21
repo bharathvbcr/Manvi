@@ -80,9 +80,9 @@ type PasteChip struct {
 var rotatingTips = []string{
 	"ask, or / for commands",
 	"@ to attach file context",
-	"Tab switches to transcript • Ctrl+F searches",
+	"Ctrl+F searches transcript",
 	"Ctrl+G opens dashboard",
-	"Ctrl+P opens command palette",
+	"Ctrl+B toggles inspector",
 }
 
 // Tip returns a discoverability hint rotating on session activity.
