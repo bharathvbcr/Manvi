@@ -56,11 +56,16 @@ func buildLabel() string {
 // process, so --yolo may sit on either side of the subcommand; a request for
 // help is not a server and is not logged.
 func backgroundMode(args []string) string {
-	args, _ = takeYolo(args)
+	for _, flag := range globalBoolFlags {
+		args, _ = takeGlobalBoolFlag(args, flag)
+	}
 	if len(args) == 0 || args[0] != "serve" {
 		return ""
 	}
 	for _, a := range args[1:] {
+		if a == "--" {
+			break
+		}
 		if a == "-h" || a == "--help" || a == "help" {
 			return ""
 		}

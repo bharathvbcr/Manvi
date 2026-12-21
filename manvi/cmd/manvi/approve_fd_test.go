@@ -381,16 +381,39 @@ func TestScanApproveFDAgreesWithParseRunArgs(t *testing.T) {
 	if fd, set := scanApproveFD([]string{"-p", "--approve-fd", "3"}); set {
 		t.Fatalf("a prompt that looks like a flag was read as one: %d", fd)
 	}
+	if fd, set := scanApproveFD([]string{"-p=hello", "--json", "--approve-fd=3"}); !set || fd != 3 {
+		t.Fatalf("inline --approve-fd=3 with -p=hello = (%d, %v), want (3, true)", fd, set)
+	}
+	if fd, set := scanApproveFD([]string{"--image=a.png", "--approve-fd=7"}); !set || fd != 7 {
+		t.Fatalf("inline --approve-fd=7 after --image=a.png = (%d, %v), want (7, true)", fd, set)
+	}
+	if fd, set := scanApproveFD([]string{"-p", "hello", "--", "--approve-fd", "3"}); set {
+		t.Fatalf("--approve-fd after -- was claimed: %d", fd)
+	}
+	if fd, set := scanApproveFD([]string{"-p", "hello", "--", "--approve-fd=3"}); set {
+		t.Fatalf("--approve-fd=3 after -- was claimed: %d", fd)
+	}
+	if fd, set := scanApproveFD([]string{"--prompt", "--", "--approve-fd=3"}); set {
+		t.Fatalf("--approve-fd=3 after '--prompt --' was claimed: %d", fd)
+	}
 }
 
 func TestClaimApproveFDFromArgvOnlyActsForRunAndLeavesStdioAlone(t *testing.T) {
 	for _, args := range [][]string{
 		nil, {"doctor"}, {"tui", "--approve-fd", "3"}, {"run", "--approve-fd", "0"},
 		{"run", "--approve-fd", "2"}, {"--yolo", "run", "--approve-fd", "-1"}, {"run", "-p", "--approve-fd", "3"},
+		{"--allow-unlocked-credentials", "run", "--", "--approve-fd=99999"},
 	} {
 		if err := claimApproveFDFromArgv(args); err != nil {
 			t.Fatalf("%q: %v", args, err)
 		}
+	}
+
+	// Leading --allow-unlocked-credentials before run must be skipped just like --yolo,
+	// so --approve-fd=N is recognized and attempted (failing on an uninherited fd).
+	err := claimApproveFDFromArgv([]string{"--allow-unlocked-credentials", "run", "--json", "--approve-fd=99999"})
+	if err == nil || !strings.Contains(err.Error(), "--approve-fd 99999") {
+		t.Fatalf("claimApproveFDFromArgv with --allow-unlocked-credentials = %v, want error naming --approve-fd 99999", err)
 	}
 }
 

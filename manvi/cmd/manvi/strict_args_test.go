@@ -180,6 +180,85 @@ func TestParseStrictArgs(t *testing.T) {
 			t.Errorf("requireNoArgs(-- x): expected error")
 		}
 	})
+
+	t.Run("takeGlobalBoolFlag stops at double dash and does not mutate input", func(t *testing.T) {
+		orig := []string{"--yolo", "check", "--", "--yolo", "--allow-unlocked-credentials"}
+		snapshot := append([]string(nil), orig...)
+		got, found := takeGlobalBoolFlag(orig, "--yolo")
+		if !found {
+			t.Fatalf("expected found=true")
+		}
+		want := []string{"check", "--", "--yolo", "--allow-unlocked-credentials"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("got = %q, want %q", got, want)
+		}
+		if !reflect.DeepEqual(orig, snapshot) {
+			t.Errorf("input slice mutated: got %q, want %q", orig, snapshot)
+		}
+
+		gotAfter, foundAfter := takeGlobalBoolFlag([]string{"check", "--", "--allow-unlocked-credentials"}, "--allow-unlocked-credentials")
+		if foundAfter {
+			t.Errorf("expected foundAfter=false for flag after --")
+		}
+		wantAfter := []string{"check", "--", "--allow-unlocked-credentials"}
+		if !reflect.DeepEqual(gotAfter, wantAfter) {
+			t.Errorf("gotAfter = %q, want %q", gotAfter, wantAfter)
+		}
+	})
+
+	t.Run("parseStrictSpecArgs supports aliases, repeatable flags, inline equals, and double dash", func(t *testing.T) {
+		specs := []strictFlagSpec{
+			{name: "--continue", aliases: []string{"-c"}},
+			{name: "--prompt", aliases: []string{"-p"}, takesValue: true},
+			{name: "--image", takesValue: true, repeatable: true},
+		}
+		got, err := parseStrictSpecArgs("demo",
+			[]string{"-c", "-p=hello", "--image", "a.png", "--image=b.png", "--", "-c", "--unknown"},
+			specs,
+		)
+		if err != nil {
+			t.Fatalf("parseStrictSpecArgs returned error: %v", err)
+		}
+		if !got.bools["--continue"] {
+			t.Errorf("expected --continue=true via -c alias")
+		}
+		if got.values["--prompt"] != "hello" {
+			t.Errorf("--prompt = %q, want hello", got.values["--prompt"])
+		}
+		wantImages := []string{"a.png", "b.png"}
+		if !reflect.DeepEqual(got.multiValues["--image"], wantImages) {
+			t.Errorf("--image = %q, want %q", got.multiValues["--image"], wantImages)
+		}
+		wantPos := []string{"-c", "--unknown"}
+		if !reflect.DeepEqual(got.positional, wantPos) {
+			t.Errorf("positional = %q, want %q", got.positional, wantPos)
+		}
+
+		// Equals form on boolean alias is rejected.
+		if _, err := parseStrictSpecArgs("demo", []string{"-c=true"}, specs); err == nil {
+			t.Errorf("expected error for -c=true")
+		}
+		// Empty value on alias inline form is rejected.
+		if _, err := parseStrictSpecArgs("demo", []string{"-p="}, specs); err == nil {
+			t.Errorf("expected error for -p=")
+		}
+	})
+
+	t.Run("scanStrictFlagValues respects inline equals and double dash while tolerating unknown flags", func(t *testing.T) {
+		specs := []strictFlagSpec{
+			{name: "--prompt", aliases: []string{"-p"}, takesValue: true},
+			{name: "--approve-fd", takesValue: true},
+		}
+		got := scanStrictFlagValues(
+			[]string{"--bogus", "-p=hello", "--approve-fd=3", "-p", "--approve-fd", "--approve-fd", "5", "--", "--approve-fd=9"},
+			specs,
+			"--approve-fd",
+		)
+		want := []string{"3", "5"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("scanStrictFlagValues = %q, want %q", got, want)
+		}
+	})
 }
 
 func TestParseProbeArgsAndPreCredentialValidation(t *testing.T) {
