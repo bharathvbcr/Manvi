@@ -117,6 +117,26 @@ func TestSanitizedSandboxEnvStripsSockets(t *testing.T) {
 	}
 }
 
+func TestSanitizedSandboxEnvStripsBrokerEnvVars(t *testing.T) {
+	in := []string{
+		"PATH=/usr/bin",
+		"SSH_AUTH_SOCK=/tmp/ssh-agent.sock",
+		"DOCKER_HOST=unix:///var/run/docker.sock",
+		"MANVI_CRED_BROKER_SOCKET=/tmp/manvi.sock",
+		"MANVI_CRED_BROKER_FD=7",
+		"MANVI_CRED_BROKER_TOKEN=tok-manvi",
+		"WAYLODE_CRED_BROKER_SOCKET=/tmp/waylode.sock",
+		"WAYLODE_CRED_BROKER_FD=8",
+		"WAYLODE_CRED_BROKER_TOKEN=tok-waylode",
+		"manvi_cred_broker_token=tok-lower",
+		"HOME=/home/user",
+	}
+	got := SanitizedSandboxEnv(in)
+	if !slices.Equal(got, []string{"PATH=/usr/bin", "HOME=/home/user"}) {
+		t.Fatalf("SanitizedSandboxEnv = %v, want only PATH and HOME", got)
+	}
+}
+
 // claudeAbsRule is the absolute-path form of p in a Read(...) or Edit(...) rule,
 // as https://code.claude.com/docs/en/permissions gives it: //Users/alice on
 // unix, and on Windows, whose paths are matched in POSIX form (C:\Users\alice

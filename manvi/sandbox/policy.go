@@ -472,18 +472,36 @@ func ProtectedGitAdminRelPaths() []string {
 }
 
 // SanitizedSandboxEnv returns environ with socket-forwarding / daemon-control
-// variables (SSH_AUTH_SOCK, DOCKER_HOST) removed so sandboxed children cannot
-// reach host agent sockets even before OS network deny takes effect.
+// variables (SSH_AUTH_SOCK, DOCKER_HOST) and ephemeral credential broker
+// handoff variables (MANVI_CRED_BROKER_*, WAYLODE_CRED_BROKER_*) removed so
+// sandboxed children cannot reach host agent or credential broker sockets even
+// before OS network deny takes effect.
 func SanitizedSandboxEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
 		name, _, _ := strings.Cut(entry, "=")
-		if strings.EqualFold(name, "SSH_AUTH_SOCK") || strings.EqualFold(name, "DOCKER_HOST") {
+		if isSanitizedSandboxEnvVar(name) {
 			continue
 		}
 		out = append(out, entry)
 	}
 	return out
+}
+
+func isSanitizedSandboxEnvVar(name string) bool {
+	switch {
+	case strings.EqualFold(name, "SSH_AUTH_SOCK"),
+		strings.EqualFold(name, "DOCKER_HOST"),
+		strings.EqualFold(name, "MANVI_CRED_BROKER_SOCKET"),
+		strings.EqualFold(name, "MANVI_CRED_BROKER_FD"),
+		strings.EqualFold(name, "MANVI_CRED_BROKER_TOKEN"),
+		strings.EqualFold(name, "WAYLODE_CRED_BROKER_SOCKET"),
+		strings.EqualFold(name, "WAYLODE_CRED_BROKER_FD"),
+		strings.EqualFold(name, "WAYLODE_CRED_BROKER_TOKEN"):
+		return true
+	default:
+		return false
+	}
 }
 
 // ProviderHasNativeSandbox reports whether provider owns its own OS sandbox
@@ -817,6 +835,13 @@ func (w *WrappedCommand) Close() error {
 		}
 	}
 	return firstErr
+}
+
+// Cleanup closes any inherited file descriptors and runs any cleanup hooks
+// attached to w (such as removing a per-run private Landlock temporary
+// directory). It is an idempotent alias for Close.
+func (w *WrappedCommand) Cleanup() error {
+	return w.Close()
 }
 
 // WrapCommand wraps argv in the host's fallback OS sandbox for workspace-level

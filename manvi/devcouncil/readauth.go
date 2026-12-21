@@ -1,7 +1,6 @@
 package devcouncil
 
 import (
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -88,7 +87,7 @@ func readRefusalAt(root, rel string) string {
 		}
 		return string(policy.RuleSecretRead)
 	}
-	if normalized, outside := policy.NormalizeRepoPath(root, rel); outside || hasMalformedPathSegment(rel, filepath.ToSlash(normalized)) {
+	if _, ok := normalizeContainedRepoPath(root, rel); !ok {
 		return ruleOutsideRoot
 	}
 	if len(aliasedPaths(root, []string{rel})) > 0 {
