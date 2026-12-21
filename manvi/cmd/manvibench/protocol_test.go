@@ -209,6 +209,7 @@ func TestStrictToolDecodingRefusedForNonLocalProvider(t *testing.T) {
 }
 
 func TestStrictToolDecodingFlagAndEnvVarBlockPooling(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 	tmp := t.TempDir()
 	resultsDir := filepath.Join(tmp, "results")
@@ -311,6 +312,7 @@ func TestStrictToolDecodingFlagAndEnvVarBlockPooling(t *testing.T) {
 // against an Ollama server, where the local adapter sends no grammar. The cell
 // is a baseline in fact, so it must be stamped as one.
 func TestStrictToolDecodingStampsWhatTheAdapterApplied(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 	tmp := t.TempDir()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -392,6 +394,7 @@ func TestAppliedStrictToolDecoding(t *testing.T) {
 }
 
 func TestManifestRunStampsExternalSuiteProvenance(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 	repoDir, commit1, _ := createTestGitRepo(t)
 	tmp := t.TempDir()

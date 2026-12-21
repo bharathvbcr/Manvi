@@ -39,7 +39,10 @@ const (
 	// versionProbeTimeout bounds the "<binary> --version" probe each external
 	// harness must answer before a sweep starts.
 	versionProbeTimeout = 10 * time.Second
-	maxVersionLen       = 200
+	// standaloneLeaseGrace is how far the standalone task's lease outlasts the
+	// episode timeout, so verification after the model loop still holds it.
+	standaloneLeaseGrace = 5 * time.Minute
+	maxVersionLen        = 200
 )
 
 // CapabilitySpec describes a bounded CLI help probe that verifies an external
@@ -574,6 +577,10 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 		ExecContainmentTmpDir:    req.PrivateTmpDir,
 		SubAgent:                 subRunner,
 		StandaloneTask:           benchmarkStandaloneTask(req.Task),
+		// Nothing renews the standalone lease while the episode runs, so it is
+		// taken for the whole episode and the scoring after it; Close gives it
+		// back as soon as the episode ends.
+		StandaloneLeaseTTL: req.Timeout + standaloneLeaseGrace,
 	})
 	if err != nil {
 		return DriverOutcome{}, err

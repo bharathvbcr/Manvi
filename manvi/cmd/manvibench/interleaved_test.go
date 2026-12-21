@@ -386,6 +386,7 @@ func TestUnavailableHarnessesSkippedAndRecorded(t *testing.T) {
 }
 
 func TestInterleavedHeadToHeadEndToEndWithManviAndCLI(t *testing.T) {
+	useTestDCStore(t)
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script mock CLI test requires POSIX /bin/sh")
 	}

@@ -214,6 +214,7 @@ func TestExternalDriversTimeoutNeverEmitServingStarvation(t *testing.T) {
 }
 
 func TestInProcessDriverStarvedServingClassification(t *testing.T) {
+	useTestDCStore(t)
 	cases := []struct {
 		name         string
 		providerName string
