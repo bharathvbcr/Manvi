@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` in-process episodes no longer hold a synthetic task lease that the native tools accepted without asking the lease store: the standalone benchmark task is planned as an item of the episode's own `dcstore`, leased with a real token, and adopted through `Registry.AdoptLease`, so every write and verification checks that lease with the store and a released or expired lease is refused as `lease.invalid`."
+}

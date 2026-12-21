@@ -11,6 +11,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -76,7 +77,7 @@ func TestStandaloneTaskLeaseIsValidatedByTheStore(t *testing.T) {
 
 	write := func(name string) tools.Result {
 		return pipe.Tools.Run(ctx, tools.Call{
-			ID: name, Name: "devcouncil_write_file",
+			ID: llm.CallID(name), Name: "devcouncil_write_file",
 			Arguments: []byte(`{"path":"` + name + `","content":"x\n"}`),
 		})
 	}
