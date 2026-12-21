@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -13,18 +14,69 @@ import (
 // full, and absent from the palette and the completion dropdown that are the
 // only two places anyone goes looking.
 var uiCommands = []CommandSpec{
-	{Name: "settings", Summary: "browse every setting, its value, and where the value came from"},
-	{Name: "sessions", Summary: "switch between open sessions"},
-	{Name: "inspector", Summary: "toggle the right-hand thinking, steps, diffs, and info drawer (Ctrl+B)"},
-	{Name: "stack", Summary: "toggle stacked turn work capsules vs full verbose stream (Ctrl+O; in the prompt it expands a paste first)"},
-	{Name: "edit", Summary: "compose the current prompt in $VISUAL / $EDITOR (Alt+E / F4)"},
-	{Name: "multiline", Summary: "toggle multiline composer mode (Alt+M)"},
-	{Name: "queue", Args: "[send | edit | clear]", Summary: "manage queued follow-up prompts"},
-	{Name: "copy", Summary: "open the smart copy menu for replies, code blocks, diffs, and thinking"},
-	{Name: "theme", Summary: "choose a colour palette (dark, light, terminal, plain)"},
-	{Name: "help", Summary: "show keyboard shortcuts and help"},
-	{Name: "clear", Summary: "clear this transcript"},
-	{Name: "quit", Summary: "leave manvi"},
+	{
+		Name:    "settings",
+		Summary: "browse settings and origins",
+		Detail:  "Browse every setting, its current value, and where each value came from.",
+	},
+	{
+		Name:    "sessions",
+		Summary: "switch between open sessions",
+		Detail:  "Switch between open sessions (Ctrl+S).",
+	},
+	{
+		Name:    "inspector",
+		Summary: "toggle right-hand inspector drawer",
+		Detail:  "Toggle the right-hand thinking, steps, diffs, and info drawer (Ctrl+B).",
+	},
+	{
+		Name:    "stack",
+		Summary: "toggle stacked work capsules",
+		Detail:  "Toggle stacked turn work capsules vs full verbose stream (Ctrl+O; in the prompt it expands a paste first).",
+		Aliases: []string{"compact"},
+	},
+	{
+		Name:    "edit",
+		Summary: "compose prompt in external editor",
+		Detail:  "Compose the current prompt in $VISUAL / $EDITOR (Alt+E / F4).",
+	},
+	{
+		Name:    "multiline",
+		Summary: "toggle multiline composer mode",
+		Detail:  "Toggle multiline composer mode so Enter inserts a newline (Alt+M).",
+	},
+	{
+		Name:    "queue",
+		Args:    "[send | edit | clear]",
+		Summary: "manage queued follow-up prompts",
+		Detail:  "Inspect, resume, edit, or clear queued follow-up prompts.",
+	},
+	{
+		Name:    "copy",
+		Summary: "open smart copy menu",
+		Detail:  "Open the smart copy menu for replies, code blocks, diffs, and thinking.",
+	},
+	{
+		Name:    "theme",
+		Summary: "choose color palette",
+		Detail:  "Choose a colour palette: dark, light, terminal, or plain (Ctrl+Y).",
+	},
+	{
+		Name:    "help",
+		Summary: "show keyboard shortcuts and help",
+		Detail:  "Show keyboard shortcuts and slash commands (F1).",
+	},
+	{
+		Name:    "clear",
+		Summary: "clear this transcript",
+		Aliases: []string{"cls"},
+	},
+	{
+		Name:    "quit",
+		Summary: "leave manvi",
+		Detail:  "Exit manvi (Ctrl+Q).",
+		Aliases: []string{"exit"},
+	},
 }
 
 // menuCommands is what the palette and the completion dropdown list: the
@@ -51,7 +103,7 @@ func (a *App) menuCommands() []CommandSpec {
 // host nor this package offers it.
 func (a *App) commandSpec(name string) (CommandSpec, bool) {
 	for _, spec := range a.menuCommands() {
-		if spec.Name == name {
+		if spec.Name == name || slices.Contains(spec.Aliases, name) {
 			return spec, true
 		}
 	}
@@ -162,8 +214,7 @@ func (a *App) armCommand(name string) []Effect {
 	}
 	spec, _ := a.commandSpec(name)
 	if !v.Prompt.Empty() {
-		a.setNotice("/"+name+" takes "+spec.Args+
-			" — the composer has a draft, so it was not replaced; clear it with esc and choose again", StatusWarn)
+		a.setNotice("/"+name+" takes "+spec.Args+" — draft kept; press esc to clear", StatusWarn)
 		return nil
 	}
 	v.Focus = CtxPrompt
@@ -197,13 +248,11 @@ func (a *App) armSetting(key string) []Effect {
 		// so the command this would compose is certain to be refused, and a
 		// picker that spends the operator's keystroke on a guaranteed failure
 		// is a picker they stop trusting.
-		a.setNotice(key+" is startup-only and cannot be moved from here — it is "+
-			spec.Value+" ("+spec.Origin+")", StatusWarn)
+		a.setNotice(key+" is startup-only: "+spec.Value+" ("+spec.Origin+")", StatusWarn)
 		return nil
 	}
 	if !v.Prompt.Empty() {
-		a.setNotice("the composer has a draft, so it was not replaced; clear it with esc and choose "+
-			key+" again", StatusWarn)
+		a.setNotice("draft kept — press esc to clear, then choose "+key, StatusWarn)
 		return nil
 	}
 	v.Focus = CtxPrompt
@@ -225,13 +274,15 @@ func (a *App) armSetting(key string) []Effect {
 // knownCommand reports whether a name runs: a host command, one of this
 // face's own, or an alias of one.
 func (a *App) knownCommand(name string) bool {
-	for _, spec := range a.Host.Commands() {
-		if spec.Name == name {
-			return true
+	if a.Host != nil {
+		for _, spec := range a.Host.Commands() {
+			if spec.Name == name || slices.Contains(spec.Aliases, name) {
+				return true
+			}
 		}
 	}
 	for _, spec := range uiCommands {
-		if spec.Name == name {
+		if spec.Name == name || slices.Contains(spec.Aliases, name) {
 			return true
 		}
 	}
@@ -315,7 +366,7 @@ func (a *App) runCommand(name, args string) []Effect {
 	// different path, was dropped by the runner without a word, and looked from
 	// here like the harness had hung.
 	if v.Status.Busy {
-		a.setNotice("/"+name+" needs this session idle — a turn is running; ctrl+c cancels it", StatusWarn)
+		a.setNotice("/"+name+" needs an idle session — ctrl+c cancels turn", StatusWarn)
 		return nil
 	}
 	return []Effect{EffectCommand{SessionID: v.ID, Name: name, Args: args}}
@@ -339,7 +390,7 @@ func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
 
 	case "edit":
 		if !v.Prompt.Empty() {
-			a.setNotice("/queue edit — the composer has a draft, so it was not replaced; clear it with esc and try again", StatusWarn)
+			a.setNotice("/queue edit — draft kept; press esc to clear", StatusWarn)
 			return nil
 		}
 		next, ok := v.PopNextQueued()
@@ -394,6 +445,25 @@ func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
 	}
 }
 
+func paletteNote(spec CommandSpec) string {
+	var parts []string
+	if d := strings.TrimSpace(spec.Detail); d != "" {
+		parts = append(parts, d)
+	}
+	if len(spec.Aliases) > 0 {
+		aliases := make([]string, len(spec.Aliases))
+		for i, alias := range spec.Aliases {
+			aliases[i] = "/" + strings.TrimPrefix(alias, "/")
+		}
+		prefix := "alias: "
+		if len(aliases) > 1 {
+			prefix = "aliases: "
+		}
+		parts = append(parts, prefix+strings.Join(aliases, ", "))
+	}
+	return strings.Join(parts, "\n")
+}
+
 func (a *App) openPalette() {
 	var items []Item
 	for _, spec := range a.menuCommands() {
@@ -406,7 +476,11 @@ func (a *App) openPalette() {
 			detail = spec.Args + "   " + detail
 		}
 		items = append(items, Item{
-			Label: "/" + spec.Name, Detail: detail, Value: spec.Name, Status: status,
+			Label:  "/" + spec.Name,
+			Detail: detail,
+			Value:  spec.Name,
+			Status: status,
+			Note:   paletteNote(spec),
 		})
 	}
 	a.overlay = NewOverlay(OverlayPalette, "commands", items, true)
@@ -487,7 +561,7 @@ func (a *App) refreshCompletion() {
 		}
 		items := make([]Item, 0, len(files))
 		for _, f := range files {
-			items = append(items, Item{Label: f, Detail: "file", Value: f, Status: StatusInfo})
+			items = append(items, Item{Label: f, Value: f, Status: StatusInfo})
 		}
 		o := NewOverlay(OverlayComplete, "files", items, false)
 		o.Trigger = trigger

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,6 +18,8 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
 func TestSplitArgsCarriesQuotedValues(t *testing.T) {
@@ -340,17 +343,38 @@ func TestHarnessHostCommandsAreComplete(t *testing.T) {
 	}
 	host := &harnessHost{reg: reg}
 	cmds := host.Commands()
-	found := map[string]bool{}
+	byName := map[string]tui.CommandSpec{}
 	for _, c := range cmds {
-		found[c.Name] = true
+		byName[c.Name] = c
 	}
 	for _, want := range []string{
-		"doctor", "flags", "providers", "use", "global", "tiers", "agents", "budget", "local",
-		"tools", "leases", "lease", "check", "allow", "tool", "map", "probe", "reflect",
+		"doctor", "flags", "providers", "use", "tiers", "agents", "budget", "local",
+		"tools", "lease", "check", "allow", "tool", "map", "probe", "reflect",
 		"gusset-check", "version", "pull", "push", "issues", "logo", "help", "clear", "quit",
 	} {
-		if !found[want] {
+		if _, ok := byName[want]; !ok {
 			t.Errorf("harnessHost.Commands() missing %q", want)
+		}
+	}
+	for _, dup := range []string{"global", "leases"} {
+		if _, ok := byName[dup]; ok {
+			t.Errorf("harnessHost.Commands() should not duplicate alias %q as a top-level row", dup)
+		}
+	}
+	if !slices.Contains(byName["use"].Aliases, "global") {
+		t.Errorf("/use Aliases = %v, want 'global'", byName["use"].Aliases)
+	}
+	if !slices.Contains(byName["lease"].Aliases, "leases") {
+		t.Errorf("/lease Aliases = %v, want 'leases'", byName["lease"].Aliases)
+	}
+}
+
+func TestHarnessHostCommandSummariesFitCopyBudget(t *testing.T) {
+	const maxCols = 36
+	host := &harnessHost{}
+	for _, c := range host.Commands() {
+		if w := render.StringWidth(c.Summary); w > maxCols {
+			t.Errorf("harnessHost command /%s Summary %q is %d display columns, max %d", c.Name, c.Summary, w, maxCols)
 		}
 	}
 }

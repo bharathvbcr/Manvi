@@ -835,33 +835,159 @@ func (h *harnessHost) closeSessionStore() error {
 // the first fix applied to only one.
 func (h *harnessHost) Commands() []tui.CommandSpec {
 	return []tui.CommandSpec{
-		{Name: "doctor", Args: clidocs.FormatCommandArgs("doctor"), Summary: "configuration, store reachability, and weakened gates"},
-		{Name: "flags", Args: clidocs.FormatCommandArgs("flags"), Summary: "settings, their values, where each came from, and how to move one"},
-		{Name: "providers", Args: clidocs.FormatCommandArgs("providers"), Summary: "model backends and whether each one is usable"},
-		{Name: "agents", Args: clidocs.FormatCommandArgs("agents"), Summary: "sub-agent roles, the tier each runs on, and that tier's model"},
-		{Name: "budget", Args: clidocs.FormatCommandArgs("budget"), Summary: "Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD"},
-		{Name: "local", Args: clidocs.FormatCommandArgs("local"), Summary: "find local model servers and what they serve"},
-		{Name: "use", Args: clidocs.FormatCommandArgs("use"), Summary: "run on the cloud or on a local model server, for this and every new manvi", Mutating: true},
-		{Name: "global", Args: clidocs.FormatCommandArgs("global"), Summary: "alias for /use — the same cloud/local switch", Mutating: true},
-		{Name: "tiers", Args: clidocs.FormatCommandArgs("tiers"), Summary: "which model each agent tier runs, and where each value came from"},
-		{Name: "version", Summary: "which build this is"}, // TUI /version rejects arguments; CLI flags run from a shell
-		{Name: "pull", Args: clidocs.FormatCommandArgs("pull"), Summary: "fast-forward the current branch; refuses a dirty tree", Mutating: true},
-		{Name: "push", Args: clidocs.FormatCommandArgs("push"), Summary: "push the current branch to its configured upstream", Mutating: true},
-		{Name: "issues", Args: clidocs.FormatCommandArgs("issues"), Summary: "report open GitHub issues, newest activity first"},
-		{Name: "tools", Args: clidocs.FormatCommandArgs("tools"), Summary: "the native DevCouncil tools an agent can call"},
-		{Name: "leases", Summary: "show active leases"},
-		{Name: "lease", Args: "[list|acquire|release]", Summary: "manage leases in the store"}, // bare /lease defaults to list
-		{Name: "check", Args: clidocs.FormatCommandArgs("check"), Summary: "evaluate a write or command against policy, and say why"},
-		{Name: "allow", Args: clidocs.FormatCommandArgs("allow"), Summary: "record a human override", Mutating: true},
-		{Name: "tool", Args: clidocs.FormatCommandArgs("tool"), Summary: "call a native tool directly", Mutating: true},
-		{Name: "map", Args: "[status|build|rebuild]", Summary: "repository index for navigation and the neighbour rule"}, // bare /map defaults to status
-		{Name: "probe", Args: clidocs.FormatCommandArgs("probe"), Summary: "test a real live request against a provider"},
-		{Name: "reflect", Args: clidocs.FormatCommandArgs("reflect"), Summary: "turn a finished session into a lesson artifact"},
-		{Name: "gusset-check", Args: clidocs.FormatCommandArgs("gusset-check"), Summary: "verify the linked Rust Gusset engine"},
-		{Name: "logo", Args: clidocs.FormatCommandArgs("logo"), Summary: "show the DevCouncil harness logo mark"},
-		{Name: "help", Summary: "show keyboard shortcuts and help"},
-		{Name: "clear", Summary: "clear the transcript buffer"},
-		{Name: "quit", Summary: "leave manvi"},
+		{
+			Name:    "doctor",
+			Args:    clidocs.FormatCommandArgs("doctor"),
+			Summary: "check config, store, and gates",
+			Detail:  "Inspect configuration, store reachability, and weakened gates.",
+		},
+		{
+			Name:    "flags",
+			Args:    clidocs.FormatCommandArgs("flags"),
+			Summary: "inspect or change harness settings",
+			Detail:  "List settings, their values, where each came from, and how to move one.",
+		},
+		{
+			Name:    "providers",
+			Args:    clidocs.FormatCommandArgs("providers"),
+			Summary: "list model providers and status",
+			Detail:  "Show model backends and whether each one is usable.",
+		},
+		{
+			Name:    "agents",
+			Args:    clidocs.FormatCommandArgs("agents"),
+			Summary: "show sub-agent roles and tiers",
+			Detail:  "Show sub-agent roles, the tier each runs on, and that tier's model.",
+		},
+		{
+			Name:    "budget",
+			Args:    clidocs.FormatCommandArgs("budget"),
+			Summary: "show Anthropic spend vs budget",
+			Detail:  "Show Anthropic spend against MANVI_ANTHROPIC_BUDGET_USD.",
+		},
+		{
+			Name:    "local",
+			Args:    clidocs.FormatCommandArgs("local"),
+			Summary: "find local model servers",
+			Detail:  "Discover local model servers and what models they serve.",
+		},
+		{
+			Name:     "use",
+			Args:     clidocs.FormatCommandArgs("use"),
+			Summary:  "switch cloud or local model server",
+			Detail:   "Run on the cloud or on a local model server, for this and every new manvi.",
+			Aliases:  []string{"global"},
+			Mutating: true,
+		},
+		{
+			Name:    "tiers",
+			Args:    clidocs.FormatCommandArgs("tiers"),
+			Summary: "show agent tier models and origins",
+			Detail:  "Show which model each agent tier runs, and where each value came from.",
+		},
+		{
+			Name:    "version",
+			Summary: "show build version", // TUI /version rejects arguments; CLI flags run from a shell
+			Detail:  "Show which build this is.",
+		},
+		{
+			Name:     "pull",
+			Args:     clidocs.FormatCommandArgs("pull"),
+			Summary:  "fast-forward current git branch",
+			Detail:   "Fast-forward the current branch; refuses a dirty tree.",
+			Mutating: true,
+		},
+		{
+			Name:     "push",
+			Args:     clidocs.FormatCommandArgs("push"),
+			Summary:  "push current branch to upstream",
+			Detail:   "Push the current branch to its configured upstream.",
+			Mutating: true,
+		},
+		{
+			Name:    "issues",
+			Args:    clidocs.FormatCommandArgs("issues"),
+			Summary: "list open GitHub issues",
+			Detail:  "Report open GitHub issues, newest activity first.",
+		},
+		{
+			Name:    "tools",
+			Args:    clidocs.FormatCommandArgs("tools"),
+			Summary: "list native DevCouncil tools",
+			Detail:  "List the native DevCouncil tools an agent can call.",
+		},
+		{
+			Name:    "lease",
+			Args:    "[list|acquire|release]", // bare /lease defaults to list
+			Summary: "manage active leases",
+			Detail:  "List, acquire, or release active leases in the store.",
+			Aliases: []string{"leases"},
+		},
+		{
+			Name:    "check",
+			Args:    clidocs.FormatCommandArgs("check"),
+			Summary: "evaluate write or cmd vs policy",
+			Detail:  "Evaluate a write or command against policy, and say why.",
+		},
+		{
+			Name:     "allow",
+			Args:     clidocs.FormatCommandArgs("allow"),
+			Summary:  "record a human policy override",
+			Detail:   "Record a human override for a blocked path or command.",
+			Mutating: true,
+		},
+		{
+			Name:     "tool",
+			Args:     clidocs.FormatCommandArgs("tool"),
+			Summary:  "call a native tool directly",
+			Mutating: true,
+		},
+		{
+			Name:    "map",
+			Args:    "[status|build|rebuild]", // bare /map defaults to status
+			Summary: "manage repository navigation index",
+			Detail:  "Repository index for navigation and the neighbour rule.",
+		},
+		{
+			Name:    "probe",
+			Args:    clidocs.FormatCommandArgs("probe"),
+			Summary: "test a live provider request",
+			Detail:  "Test a real live request against a provider.",
+		},
+		{
+			Name:    "reflect",
+			Args:    clidocs.FormatCommandArgs("reflect"),
+			Summary: "turn session into lesson artifact",
+			Detail:  "Turn a finished session into a lesson artifact.",
+		},
+		{
+			Name:    "gusset-check",
+			Args:    clidocs.FormatCommandArgs("gusset-check"),
+			Summary: "verify linked Rust Gusset engine",
+			Detail:  "Verify the linked Rust Gusset engine.",
+		},
+		{
+			Name:    "logo",
+			Args:    clidocs.FormatCommandArgs("logo"),
+			Summary: "show DevCouncil harness logo",
+			Detail:  "Show the DevCouncil harness logo mark.",
+		},
+		{
+			Name:    "help",
+			Summary: "show keyboard shortcuts and help",
+			Detail:  "Show keyboard shortcuts and slash commands (F1).",
+		},
+		{
+			Name:    "clear",
+			Summary: "clear the transcript buffer",
+			Aliases: []string{"cls"},
+		},
+		{
+			Name:    "quit",
+			Summary: "leave manvi",
+			Detail:  "Exit manvi (Ctrl+Q).",
+			Aliases: []string{"exit"},
+		},
 	}
 }
 

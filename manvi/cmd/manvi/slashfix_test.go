@@ -449,7 +449,6 @@ func TestTUICommandArgsIncludeCheckAndAllowCmdFlag(t *testing.T) {
 		"lease":   true, // bare /lease defaults to list
 		"map":     true, // bare /map defaults to status
 		"version": true, // TUI /version rejects arguments
-		"leases":  true, // TUI alias for lease list
 		"help":    true, // TUI-only
 		"clear":   true, // TUI-only
 		"quit":    true, // TUI-only
