@@ -266,11 +266,7 @@ func (s *converseEventStream) Next() (llm.Chunk, error) {
 			return llm.Chunk{}, err
 		}
 		if msg.Headers[":message-type"] == "exception" {
-			exType := msg.Headers[":exception-type"]
-			if exType == "" {
-				exType = "unknownException"
-			}
-			s.err = fmt.Errorf("bedrock: converse-stream exception %s: %s", exType, strings.TrimSpace(string(msg.Payload)))
+			s.err = streamException("converse-stream", msg.Headers, msg.Payload)
 			s.done = true
 			return llm.Chunk{}, s.err
 		}

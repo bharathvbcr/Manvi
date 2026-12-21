@@ -897,11 +897,7 @@ func (s *eventStream) Next() (llm.Chunk, error) {
 			return llm.Chunk{}, err
 		}
 		if msg.Headers[":message-type"] == "exception" {
-			exType := msg.Headers[":exception-type"]
-			if exType == "" {
-				exType = "unknownException"
-			}
-			s.err = fmt.Errorf("bedrock: eventstream exception %s: %s", exType, strings.TrimSpace(string(msg.Payload)))
+			s.err = streamException("eventstream", msg.Headers, msg.Payload)
 			s.done = true
 			return llm.Chunk{}, s.err
 		}
