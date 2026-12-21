@@ -205,6 +205,30 @@ func (c *workCapsule) visibleCount(entries []*Entry) int {
 	return n
 }
 
+func (c *workCapsule) warningCounts(th Theme) render.Line {
+	dot := " " + th.Glyphs().Dot + " "
+	var warnings render.Line
+	if c.unchecked > 0 {
+		warnings = warnings.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d unchecked", c.unchecked), th.Status(StatusDegraded))
+	}
+	if c.advisories > 0 {
+		warnings = warnings.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d advisory", c.advisories), th.Status(StatusGranted))
+	}
+	return warnings
+}
+
+// Keep both disclosure counts intact in split panes. Continuation rows
+// belong to the same clickable header and keyboard stop.
+func (c workCapsule) headerRows(th Theme, width int, expanded, selected, hovered, verbose bool) []render.Line {
+	warnings := c.warningCounts(th)
+	if len(warnings) == 0 || warnings.Width()+10 <= width {
+		return []render.Line{c.headerLine(th, width, expanded, selected, hovered, verbose)}
+	}
+	c.advisories, c.unchecked = 0, 0
+	rows := []render.Line{c.headerLine(th, width, expanded, selected, hovered, verbose)}
+	return append(rows, warnings[1:].Wrap(width)...)
+}
+
 // headerLine renders the single-row capsule header with disclosure chevron,
 // concise activity counts, diff totals, and an expand hint when the header is
 // selected, hovered, or transcript verbosity is Verbose.
@@ -263,13 +287,7 @@ func (c *workCapsule) headerLine(th Theme, width int, expanded, selected, hovere
 	}
 
 	dot := " " + g.Dot + " "
-	var warnings render.Line
-	if c.unchecked > 0 {
-		warnings = warnings.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d unchecked", c.unchecked), th.Status(StatusDegraded))
-	}
-	if c.advisories > 0 {
-		warnings = warnings.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d advisory", c.advisories), th.Status(StatusGranted))
-	}
+	warnings := c.warningCounts(th)
 	for _, p := range parts {
 		if len(warnings) > 0 && line.Width()+render.StringWidth(dot+p)+warnings.Width() > width {
 			break

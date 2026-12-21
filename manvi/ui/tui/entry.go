@@ -36,8 +36,9 @@ type Entry struct {
 	until time.Time
 	// foldSet records that the operator chose this entry's fold state, so
 	// settle does not undo an entry opened on purpose.
-	foldSet  bool
-	progress bool // long paragraph followed by a model tool call
+	foldSet      bool
+	lowerCommand *string
+	progress     bool // long paragraph followed by a model tool call
 
 	// call is the tool call a result answers. When under is false (the result
 	// came straight after the call), the result's row names the call and the
@@ -270,7 +271,8 @@ func (e *Entry) marker(g Glyphs) string {
 }
 
 // neverGrantable tells the operator that no override can clear a hard denial.
-const neverGrantable = "this rule is never grantable; change the approach"
+const hardDenyLabel = "this rule is never grantable"
+const neverGrantable = hardDenyLabel + "; change the approach"
 
 // Summary is the single line an entry collapses to.
 func (e *Entry) Summary(th Theme, width int) render.Line {
