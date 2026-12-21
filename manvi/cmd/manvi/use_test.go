@@ -460,3 +460,81 @@ func TestUseHumanOutputDistinguishesUserAndRepoConfig(t *testing.T) {
 		t.Errorf("JSON contract changed: provider_from=%q local.model_from=%q", status.ProviderFrom, status.Local.ModelFrom)
 	}
 }
+
+func TestUseSurfaceFormatting(t *testing.T) {
+	newUseHarness(t)
+	t.Setenv("MANVI_MODEL", "env-model")
+	reg, err := newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rebuild := func() (*flags.Registry, error) { return newRegistry("") }
+
+	// CLI surfaceShell mutating keeps all provider sections and the shell footer.
+	var shellOut bytes.Buffer
+	if _, err := applyUse(&shellOut, reg, []string{"local", "--base-url", "http://192.0.2.10:8000/v1"}, rebuild, surfaceShell); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"manvi runs on local: local",
+		"MANVI_MODEL is set in this environment",
+		"model  env-model",
+		"cloud  main tier",
+		"local  http://192.0.2.10:8000/v1",
+		"bedrock  ",
+		"warning: the local base URL is not on this machine",
+		"manvi use cloud",
+	} {
+		if !strings.Contains(shellOut.String(), want) {
+			t.Errorf("surfaceShell output missing %q:\n%s", want, shellOut.String())
+		}
+	}
+
+	// TUI surfaceSession read-only keeps provider sections, ShadowedBy, and Warnings,
+	// but omits the shell footer.
+	reg, err = newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sessionRead bytes.Buffer
+	if _, err := applyUse(&sessionRead, reg, nil, rebuild, surfaceSession); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"manvi runs on local: local",
+		"MANVI_MODEL is set in this environment",
+		"cloud  main tier",
+		"local  http://192.0.2.10:8000/v1",
+		"bedrock  ",
+		"warning: the local base URL is not on this machine",
+	} {
+		if !strings.Contains(sessionRead.String(), want) {
+			t.Errorf("surfaceSession read-only output missing %q:\n%s", want, sessionRead.String())
+		}
+	}
+	if strings.Contains(sessionRead.String(), "manvi use cloud") {
+		t.Errorf("surfaceSession read-only output included shell footer:\n%s", sessionRead.String())
+	}
+
+	// TUI surfaceSession mutating prints only active mode/provider, model, ShadowedBy,
+	// and Warnings, omitting other provider sections and the shell footer.
+	var sessionMutate bytes.Buffer
+	if _, err := applyUse(&sessionMutate, reg, []string{"local", "--base-url", "http://192.0.2.10:8000/v1"}, rebuild, surfaceSession); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"manvi runs on local: local",
+		"MANVI_MODEL is set in this environment",
+		"model  env-model",
+		"warning: the local base URL is not on this machine",
+	} {
+		if !strings.Contains(sessionMutate.String(), want) {
+			t.Errorf("surfaceSession mutating output missing %q:\n%s", want, sessionMutate.String())
+		}
+	}
+	for _, unwanted := range []string{"cloud  main tier", "local  http://192.0.2.10:8000/v1", "bedrock  ", "manvi use cloud"} {
+		if strings.Contains(sessionMutate.String(), unwanted) {
+			t.Errorf("surfaceSession mutating output included %q:\n%s", unwanted, sessionMutate.String())
+		}
+	}
+}

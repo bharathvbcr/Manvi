@@ -292,6 +292,9 @@ func (v *AgentView) Apply(ev ui.Event) {
 			v.phase = "running " + ev.Tool
 		}
 	case ui.KindToolResult:
+		if ev.Model != "" {
+			v.Status.Model = ev.Model
+		}
 		v.clearWait()
 		v.phase = phaseWorking
 	}

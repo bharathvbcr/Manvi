@@ -1505,19 +1505,19 @@ func (h *harnessHost) Command(ctx context.Context, sessionID, name, args string)
 	if text == "" {
 		text = "(no output)"
 	}
-	sink.Emit(ui.Event{Kind: ui.KindToolResult, At: time.Now().UTC(), Tool: "/" + name, Text: text})
-	if name == "flags" && changed == "" {
-		// Appended here rather than inside showFlags because /settings is this
-		// face's, and the CLI shares that function. A pointer to a command the
-		// reader does not have is worse than no pointer.
-		sink.Emit(ui.Event{
-			Kind: ui.KindNotice, At: time.Now().UTC(),
-			Text: "/settings opens this list as a picker you can navigate and filter",
-		})
-	}
+	result := ui.Event{Kind: ui.KindToolResult, At: time.Now().UTC(), Tool: "/" + name, Text: text}
 	if changed != "" {
-		h.applyFlagChange(changed)
+		notice, failures := h.applyFlagChangeFrom(sessionID, changed)
+		result.Posture = notice.Posture
+		result.Weakened = notice.Weakened
+		result.Model = notice.Model
+		sink.Emit(result)
+		for _, f := range failures {
+			sink.Emit(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: f})
+		}
+		return nil
 	}
+	sink.Emit(result)
 	return nil
 }
 
@@ -1769,7 +1769,7 @@ func (h *harnessHost) useCommand(sessionID string, out *bytes.Buffer, fields []s
 	if rebuild == nil {
 		rebuild = func() (*flags.Registry, error) { return newRegistry(configPath()) }
 	}
-	written, err := applyUse(out, h.reg, fields, rebuild)
+	written, err := applyUse(out, h.reg, fields, rebuild, surfaceSession)
 	if errors.Is(err, errSavedButUnloadable) {
 		return "", fmt.Errorf("%w; this face did not switch and runs on what it had", err)
 	}
@@ -1810,8 +1810,6 @@ func (h *harnessHost) useCommand(sessionID string, out *bytes.Buffer, fields []s
 	if !moved {
 		return "", nil
 	}
-	provider, _, _ := h.reg.String(flags.LLMDefaultProvider)
-	_, _ = fmt.Fprintf(out, "\nthis face now runs on %s; each session re-attaches on its next turn\n", provider)
 	return flags.LLMDefaultProvider, nil
 }
 
@@ -1906,6 +1904,14 @@ func reloadPlanFor(key string) reloadPlan {
 // already established that no other session has a turn in flight, and this
 // session's turn is this command.
 func (h *harnessHost) applyFlagChange(key string) {
+	h.applyFlagChangeFrom("", key)
+}
+
+// applyFlagChangeFrom reloads what the change invalidated across every session,
+// broadcasts the settings notice and any reload failures to every session other
+// than originSessionID, and returns the notice metadata and failures for the
+// originating session to fold into its single tool result.
+func (h *harnessHost) applyFlagChangeFrom(originSessionID, key string) (ui.Event, []string) {
 	plan := reloadPlanFor(key)
 
 	h.mu.Lock()
@@ -1942,12 +1948,16 @@ func (h *harnessHost) applyFlagChange(key string) {
 
 	notice := h.settingsNotice(key, plan)
 	for _, id := range ids {
+		if originSessionID != "" && id == originSessionID {
+			continue
+		}
 		sink := h.sinkFor(id)
 		sink.Emit(notice)
 		for _, f := range failures {
 			sink.Emit(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: f})
 		}
 	}
+	return notice, failures
 }
 
 // weakenedNames renders the safety settings sitting off their defaults, each

@@ -380,25 +380,48 @@ func TestBudgetWithoutACapSaysMeteringIsOff(t *testing.T) {
 	}
 }
 
-// TestUseInTheFaceTellsTheStatusBarTheNewModel. The settings notice after a
-// provider switch carries the model the next turn will run, so the face's chip
-// stops naming the model the operator just switched away from.
+// TestUseInTheFaceTellsTheStatusBarTheNewModel. A provider switch in the face
+// emits one concise KindToolResult carrying the model the next turn will run,
+// without duplicating the confirmation in a separate KindNotice or dumping
+// CLI-only sections and footers.
 func TestUseInTheFaceTellsTheStatusBarTheNewModel(t *testing.T) {
 	h, sink, _ := slashHost(t)
+	s2Sink := &capturingSink{}
+	h.sessions["S2"] = &tuiSession{id: "S2"}
+	h.sinks = func(id string) ui.Sink {
+		if id == "S2" {
+			return s2Sink
+		}
+		return sink
+	}
 	if err := h.Command(context.Background(), "S1", "use", "local --base-url http://127.0.0.1:9/v1 --model m"); err != nil {
 		t.Fatal(err)
 	}
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
-	for _, e := range sink.events {
-		if e.Kind == ui.KindNotice && strings.Contains(e.Text, flags.LLMDefaultProvider) {
-			if e.Model != "m" {
-				t.Fatalf("switch notice model = %q, want m", e.Model)
-			}
-			return
+	if got, want := kinds(sink.events), []ui.Kind{ui.KindToolStart, ui.KindToolResult}; !sameKinds(got, want) {
+		t.Fatalf("transcript kinds = %v, want %v (%+v)", got, want, sink.events)
+	}
+	res := sink.events[1]
+	if res.Model != "m" {
+		t.Fatalf("tool result model = %q, want m", res.Model)
+	}
+	if !strings.Contains(res.Text, "manvi runs on local: local") || !strings.Contains(res.Text, "model  m") {
+		t.Errorf("tool result missing active mode/model:\n%s", res.Text)
+	}
+	for _, unwanted := range []string{"cloud  main tier", "bedrock  ", "manvi use cloud", "this face now runs on"} {
+		if strings.Contains(res.Text, unwanted) {
+			t.Errorf("mutating TUI /use included unwanted text %q:\n%s", unwanted, res.Text)
 		}
 	}
-	t.Fatal("no settings notice after /use local")
+	s2Sink.mu.Lock()
+	defer s2Sink.mu.Unlock()
+	if got, want := kinds(s2Sink.events), []ui.Kind{ui.KindNotice}; !sameKinds(got, want) {
+		t.Fatalf("S2 kinds = %v, want %v (%+v)", got, want, s2Sink.events)
+	}
+	if s2Sink.events[0].Model != "m" {
+		t.Fatalf("S2 notice model = %q, want m", s2Sink.events[0].Model)
+	}
 }
 
 // TestTheAccountHintIsSeparatedFromWhatToSet. The hint is a fact on the

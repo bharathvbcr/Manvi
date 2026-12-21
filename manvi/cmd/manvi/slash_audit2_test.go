@@ -110,15 +110,12 @@ func TestUseLocalWithNoModelNamesTheProviderOnTheStatusBar(t *testing.T) {
 	}
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
-	for _, e := range sink.events {
-		if e.Kind == ui.KindNotice && strings.Contains(e.Text, flags.LLMDefaultProvider) {
-			if e.Model != "local" {
-				t.Fatalf("switch notice model = %q, want local", e.Model)
-			}
-			return
-		}
+	if got, want := kinds(sink.events), []ui.Kind{ui.KindToolStart, ui.KindToolResult}; !sameKinds(got, want) {
+		t.Fatalf("transcript kinds = %v, want %v (%+v)", got, want, sink.events)
 	}
-	t.Fatal("no settings notice after /use local")
+	if got := sink.events[1].Model; got != "local" {
+		t.Fatalf("tool result model = %q, want local", got)
+	}
 }
 
 // Another process that edits the user config between this one's read and its
@@ -173,6 +170,14 @@ func TestGlobalIsUse(t *testing.T) {
 	}
 	if got := faceConfig.read(t); !strings.Contains(got, "llm.provider.default: anthropic") {
 		t.Fatalf("/global cloud did not save the choice:\n%s\n%s", got, transcript(sink))
+	}
+	if got, want := kinds(sink.events), []ui.Kind{ui.KindToolStart, ui.KindToolResult}; !sameKinds(got, want) {
+		t.Fatalf("/global cloud kinds = %v, want %v (%+v)", got, want, sink.events)
+	}
+	for _, unwanted := range []string{"local  http", "bedrock  ", "manvi use cloud", "this face now runs on"} {
+		if strings.Contains(sink.events[1].Text, unwanted) {
+			t.Errorf("/global cloud included unwanted text %q:\n%s", unwanted, sink.events[1].Text)
+		}
 	}
 }
 
