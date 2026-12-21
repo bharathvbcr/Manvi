@@ -1,0 +1,12 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "The serve `Error` object gains optional `reason` (string) and `retry_after_ms` (integer) fields (`required: false`, `omitempty`), and local budget, closed-runner, capacity-cap, and paused-queue refusals now return canonical wire codes (`E_BUDGET_REFUSED`, `E_CLOSED`, `E_BUSY`) instead of `E_DEPENDENCY` or `E_BAD_REQUEST`. Additive only; protocol stays 1.",
+  "migration_steps": [
+    "Hosts that branch on wire error codes: handle `E_BUDGET_REFUSED` (non-retryable) on `work.runs.managed.prepare`, `E_CLOSED` (non-retryable, `reason: \"runner_closed\"`) on closed managed/assist/scan runners, `E_BUSY` (`retryable: true`, `reason: \"session_cap_reached\"` / `\"mavi_cap_reached\"`, with `retry_after_ms`) on session caps, and `E_BUSY` (`retryable: false`, `reason: \"queue_paused\"`) on paused continuation queues.",
+    "Hosts that vendor `contracts/serve.ops.schema.json`: re-vendor the updated schema and checksum."
+  ]
+}

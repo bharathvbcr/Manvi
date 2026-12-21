@@ -378,7 +378,26 @@ func legacyStorePassthroughError(dependency string, err error) *Error {
 	return workbenchHostError(dependency, err)
 }
 
+// workbenchTypedError pairs a canonical wire *Error (carrying structured
+// Reason and RetryAfterMs fields) with a *store.WorkbenchError so Go callers
+// that inspect store.WorkbenchError via errors.As keep working while
+// workbenchHostError emits the enriched wire Error.
+type workbenchTypedError struct {
+	wire *Error
+	wb   *store.WorkbenchError
+}
+
+func (e *workbenchTypedError) Error() string { return e.wire.Error() }
+
+func (e *workbenchTypedError) Unwrap() []error { return []error{e.wire, e.wb} }
+
 func workbenchHostError(dependency string, err error) *Error {
+	// A typed refusal from this package (carrying Code, Retryable, Reason, and
+	// RetryAfterMs) takes precedence so structured metadata is preserved.
+	var typed *Error
+	if errors.As(err, &typed) && typed != nil {
+		return typed
+	}
 	var refusal *store.WorkbenchError
 	if errors.As(err, &refusal) {
 		wireCode, retryable, _ := canonicalWorkbenchError(refusal.Code)
@@ -387,12 +406,6 @@ func workbenchHostError(dependency string, err error) *Error {
 			Message:   refusal.Message,
 			Retryable: retryable,
 		}
-	}
-	// A typed refusal from this package, a harness one for instance, keeps its
-	// code: a host branches on it, and E_DEPENDENCY would say the wrong thing.
-	var typed *Error
-	if errors.As(err, &typed) && typed != nil {
-		return typed
 	}
 	var materialise *harnessMaterialiseError
 	if errors.As(err, &materialise) {

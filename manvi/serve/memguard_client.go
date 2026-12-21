@@ -360,9 +360,11 @@ func (c *MemguardClient) formatAdmission(op AdmissionOperation, withForge, forge
 			msg += " (forge offload does not admit critical memory pressure)"
 		}
 		return &Error{
-			Code:      ErrBusy,
-			Message:   msg,
-			Retryable: true,
+			Code:         ErrBusy,
+			Message:      msg,
+			Retryable:    true,
+			Reason:       ReasonMemguardPressure,
+			RetryAfterMs: retryAfterPressureMs,
 		}
 	}
 	if level >= memguardPressureWarning {
@@ -382,9 +384,11 @@ func (c *MemguardClient) formatAdmission(op AdmissionOperation, withForge, forge
 			}
 		}
 		return &Error{
-			Code:      ErrBusy,
-			Message:   msg,
-			Retryable: true,
+			Code:         ErrBusy,
+			Message:      msg,
+			Retryable:    true,
+			Reason:       ReasonMemguardPressure,
+			RetryAfterMs: retryAfterPressureMs,
 		}
 	}
 	if swapHot {
@@ -401,9 +405,11 @@ func (c *MemguardClient) formatAdmission(op AdmissionOperation, withForge, forge
 			}
 		}
 		return &Error{
-			Code:      ErrBusy,
-			Message:   msg,
-			Retryable: true,
+			Code:         ErrBusy,
+			Message:      msg,
+			Retryable:    true,
+			Reason:       ReasonMemguardSwap,
+			RetryAfterMs: retryAfterPressureMs,
 		}
 	}
 	return nil

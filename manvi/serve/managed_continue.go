@@ -616,7 +616,12 @@ func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, 
 		case pressureErr != nil:
 			refusal = pressureErr
 		case c.queuePaused:
-			refusal = &Error{Code: ErrBusy, Message: "the follow-up queue is paused after a refusal; send queue_action \"resume\" or \"clear\" first", Retryable: true}
+			refusal = &Error{
+				Code:      ErrBusy,
+				Message:   "the follow-up queue is paused after a refusal; send queue_action \"resume\" or \"clear\" first",
+				Retryable: false,
+				Reason:    ReasonQueuePaused,
+			}
 		case effectiveTurns+len(c.queued) >= 1+c.max:
 			// Before the in-flight check: a run on its last turn (or whose queued
 			// follow-ups already fill every remaining slot) has no turn left.

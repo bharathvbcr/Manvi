@@ -962,9 +962,11 @@ func (s *HostResourceSteward) CheckAdmissionFor(op AdmissionOperation) *Error {
 		msg = fmt.Sprintf("%s (%s)", msg, strings.Join(reasons, "; "))
 	}
 	return &Error{
-		Code:      ErrBusy,
-		Message:   msg,
-		Retryable: true,
+		Code:         ErrBusy,
+		Message:      msg,
+		Retryable:    true,
+		Reason:       ReasonHostPressureSevere,
+		RetryAfterMs: retryAfterPressureMs,
 	}
 }
 

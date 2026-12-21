@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -425,7 +426,13 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 	}
 	if r.liveMaviSessionCountLocked() >= maxMaviSessions {
 		r.mu.Unlock()
-		return MaviStartResult{}, badRequest("at most %d supervised mavi sessions may be active", maxMaviSessions)
+		return MaviStartResult{}, &Error{
+			Code:         ErrBusy,
+			Message:      fmt.Sprintf("at most %d supervised mavi sessions may be active", maxMaviSessions),
+			Retryable:    true,
+			Reason:       ReasonMaviCapReached,
+			RetryAfterMs: retryAfterSessionCapMs,
+		}
 	}
 	r.mu.Unlock()
 
@@ -511,7 +518,13 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 		r.budgetPool().DetachRun(in.BudgetGroup, in.SessionID)
 		_, _ = sup.Close()
 		cancel()
-		return MaviStartResult{}, badRequest("at most %d supervised mavi sessions may be active", maxMaviSessions)
+		return MaviStartResult{}, &Error{
+			Code:         ErrBusy,
+			Message:      fmt.Sprintf("at most %d supervised mavi sessions may be active", maxMaviSessions),
+			Retryable:    true,
+			Reason:       ReasonMaviCapReached,
+			RetryAfterMs: retryAfterSessionCapMs,
+		}
 	}
 	sessions[in.SessionID] = entry
 	r.mu.Unlock()

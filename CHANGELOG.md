@@ -111,6 +111,9 @@ under **Unreleased** in the same commit as the code.
 - [waylode, serve] Add structured `cause` field (`pressure`, `sensor_unavailable`, `mixed`) to `hosttelemetry.Observation`, `HostResourceStatusResult`, and `HostResourceDirectivesResult`, unify memguard/Forge admission formatting with sanitized cache errors, and add `pressure_held`, `hold_reason`, and `hold_deadline` with a bounded hold budget to `ManagedContinueResult`.
   - Migration: All new JSON fields (`cause`, `pressure_held`, `hold_reason`, `hold_deadline`) are additive and optional (`omitempty`); older clients ignoring unknown fields remain compatible.
   - Migration: Update any client parsing memguard E_BUSY refusal strings to expect `warning`/`critical` labels without raw `level=%d` and operation-specific wording for launches, continuations, and Mavi sessions.
+- [waylode, serve] The serve `Error` object gains optional `reason` (string) and `retry_after_ms` (integer) fields (`required: false`, `omitempty`), and local budget, closed-runner, capacity-cap, and paused-queue refusals now return canonical wire codes (`E_BUDGET_REFUSED`, `E_CLOSED`, `E_BUSY`) instead of `E_DEPENDENCY` or `E_BAD_REQUEST`. Additive only; protocol stays 1.
+  - Migration: Hosts that branch on wire error codes: handle `E_BUDGET_REFUSED` (non-retryable) on `work.runs.managed.prepare`, `E_CLOSED` (non-retryable, `reason: "runner_closed"`) on closed managed/assist/scan runners, `E_BUSY` (`retryable: true`, `reason: "session_cap_reached"` / `"mavi_cap_reached"`, with `retry_after_ms`) on session caps, and `E_BUSY` (`retryable: false`, `reason: "queue_paused"`) on paused continuation queues.
+  - Migration: Hosts that vendor `contracts/serve.ops.schema.json`: re-vendor the updated schema and checksum.
 
 ### Added
 

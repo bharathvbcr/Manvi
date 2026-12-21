@@ -952,7 +952,7 @@ func TestScanShutdownRefusalIsNotRetryable(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, e := h.runner.Start(context.Background(), json.RawMessage(fmt.Sprintf(`{"repo_root":%q}`, root)))
-	if e == nil || e.Code != ErrBusy || e.Retryable {
-		t.Fatalf("closed scan Start = %+v, want non-retryable %s", e, ErrBusy)
+	if e == nil || e.Code != ErrClosed || e.Retryable || e.Reason != ReasonRunnerClosed {
+		t.Fatalf("closed scan Start = %+v, want non-retryable %s with reason %q", e, ErrClosed, ReasonRunnerClosed)
 	}
 }
