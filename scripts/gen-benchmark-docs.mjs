@@ -320,14 +320,16 @@ export function validateComparisonClaims(content, relPath) {
         const cells = splitTableRow(line) ?? [];
         for (const col of activeTable.competitorCols) {
           const cell = cells[col.index] ?? "";
-          const hasDatedSource = PUBLIC_URL_RE.test(cell) && INLINE_DATE_RE.test(cell);
+          const hasDatedSource =
+            (PUBLIC_URL_RE.test(cell) || BENCHMARK_MANIFEST_REF_RE.test(cell)) &&
+            INLINE_DATE_RE.test(cell);
           const hasUnverified = UNVERIFIED_MARKER_RE.test(cell);
           if (!hasDatedSource && !hasUnverified) {
             violations.push({
               file: relPath,
               line: i + 1,
               rule: "unsourced-competitor-claim",
-              message: `Competitor column "${col.header}" must cite a dated public URL (https://... + YYYY-MM-DD) or explicitly state "unverified".`,
+              message: `Competitor column "${col.header}" must cite a dated public URL (https://... + YYYY-MM-DD), a dated published benchmark manifest (bench/published/.../summary.json + YYYY-MM-DD), or explicitly state "unverified".`,
             });
           }
         }
@@ -523,21 +525,149 @@ export function formatPrimaryWithSpread(metric, decimals, boldPrimary = false, p
   return `${lead} (${spread})`;
 }
 
+export const QUARANTINE_FILE = "quarantine.json";
+
+const RUN_DIAGNOSTICS = new WeakMap();
+
+/**
+ * Load quarantined run IDs from `<resultsDir>/quarantine.json` (read-only registry).
+ * Quarantined runs remain untouched on disk but are excluded from active docs and gates.
+ *
+ * @param {string} [resultsDir]
+ * @returns {Set<string>}
+ */
+export function loadQuarantinedRunIds(resultsDir = RESULTS_DIR) {
+  const registryPath = path.join(resultsDir, QUARANTINE_FILE);
+  if (!fs.existsSync(registryPath)) return new Set();
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(registryPath, "utf8"));
+  } catch (err) {
+    throw new Error(
+      `${registryPath}: failed to parse quarantine registry: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || parsed.schema_version !== 1) {
+    throw new Error(`${registryPath}: schema_version must be 1`);
+  }
+  if (!Array.isArray(parsed.quarantined_runs)) {
+    throw new Error(`${registryPath}: quarantined_runs must be an array`);
+  }
+  const ids = new Set();
+  for (const [idx, entry] of parsed.quarantined_runs.entries()) {
+    if (!entry || typeof entry !== "object" || typeof entry.run_id !== "string" || entry.run_id.trim().length === 0) {
+      throw new Error(`${registryPath}: quarantined_runs[${idx}].run_id must be a non-empty string`);
+    }
+    ids.add(entry.run_id.trim());
+  }
+  return ids;
+}
+
+/**
+ * Extract pass rates, timeout counts, and degenerate verdicts from sibling
+ * head_to_head.json / provenance.json artifacts in `runDir`.
+ *
+ * @param {Record<string, any>} run
+ * @param {string | null} runDir
+ */
+export function extractRunDiagnostics(run, runDir) {
+  /** @type {{ passRates: string[], totalEpisodes: number, timeoutCount: number, timeoutsByHarness: Record<string, number>, degenerateComparators: string[], allZeroPassRate: boolean, hasHeadToHead: boolean }} */
+  const diag = {
+    passRates: [],
+    totalEpisodes: 0,
+    timeoutCount: 0,
+    timeoutsByHarness: {},
+    degenerateComparators: [],
+    allZeroPassRate: false,
+    hasHeadToHead: false,
+  };
+  if (!runDir || !fs.existsSync(runDir)) return diag;
+
+  const h2hPath = path.join(runDir, "head_to_head.json");
+  if (fs.existsSync(h2hPath)) {
+    try {
+      const h2h = JSON.parse(fs.readFileSync(h2hPath, "utf8"));
+      if (h2h && typeof h2h === "object") {
+        diag.hasHeadToHead = true;
+        if (Array.isArray(h2h.harnesses)) {
+          let armsCounted = 0;
+          let armsZero = 0;
+          for (const h of h2h.harnesses) {
+            if (!h || typeof h !== "object" || typeof h.harness !== "string") continue;
+            const denom =
+              typeof h.n_usable === "number" && h.n_usable > 0
+                ? h.n_usable
+                : typeof h.n === "number"
+                  ? h.n
+                  : 0;
+            const passed = typeof h.passed === "number" ? h.passed : 0;
+            const rate =
+              typeof h.pass_rate === "number"
+                ? h.pass_rate
+                : denom > 0
+                  ? (100 * passed) / denom
+                  : 0;
+            if (denom > 0) {
+              armsCounted += 1;
+              if (passed === 0) armsZero += 1;
+              diag.passRates.push(`${h.harness}=${passed}/${denom} (${rate.toFixed(1)}%)`);
+            }
+          }
+          if (armsCounted > 0 && armsCounted === armsZero) {
+            diag.allZeroPassRate = true;
+          }
+        }
+        if (Array.isArray(h2h.paired_deltas)) {
+          for (const d of h2h.paired_deltas) {
+            if (d && typeof d === "object" && d.verdict === "degenerate" && typeof d.comparator === "string") {
+              diag.degenerateComparators.push(d.comparator);
+            }
+          }
+        }
+        if (Array.isArray(h2h.episodes)) {
+          diag.totalEpisodes = h2h.episodes.length;
+          for (const ep of h2h.episodes) {
+            if (!ep || typeof ep !== "object") continue;
+            if (ep.stop_reason === "timeout" || ep.exit_code === 124) {
+              diag.timeoutCount += 1;
+              const harness = typeof ep.harness === "string" && ep.harness ? ep.harness : "unknown";
+              diag.timeoutsByHarness[harness] = (diag.timeoutsByHarness[harness] ?? 0) + 1;
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed sibling diagnostics rather than crashing manifest loading.
+    }
+  }
+  return diag;
+}
+
 /**
  * Discover all committed v1 benchmark manifests under `resultsDir`, sorted
- * newest-first by run_date then run_id.
+ * newest-first by run_date then run_id. Quarantined runs listed in
+ * `<resultsDir>/quarantine.json` are excluded by default.
  * @param {string} [resultsDir]
+ * @param {{ includeQuarantined?: boolean }} [options]
  */
-export function discoverRuns(resultsDir = RESULTS_DIR) {
+export function discoverRuns(resultsDir = RESULTS_DIR, options = {}) {
   if (!fs.existsSync(resultsDir)) return [];
+  const quarantined = options.includeQuarantined ? new Set() : loadQuarantinedRunIds(resultsDir);
   const entries = fs.readdirSync(resultsDir, { withFileTypes: true });
   const runs = [];
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    const summaryPath = path.join(resultsDir, entry.name, "summary.json");
+    if (quarantined.has(entry.name)) continue;
+    const runDir = path.join(resultsDir, entry.name);
+    const summaryPath = path.join(runDir, "summary.json");
     if (!fs.existsSync(summaryPath)) continue;
     const raw = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
-    runs.push(validateManifest(raw, summaryPath));
+    if (raw && typeof raw === "object" && typeof raw.run_id === "string" && quarantined.has(raw.run_id)) {
+      continue;
+    }
+    const validated = validateManifest(raw, summaryPath);
+    RUN_DIAGNOSTICS.set(validated, extractRunDiagnostics(validated, runDir));
+    runs.push(validated);
   }
   runs.sort((a, b) => {
     if (a.run_date !== b.run_date) return b.run_date.localeCompare(a.run_date);
@@ -567,6 +697,7 @@ function renderSessionTable(run, relResultsBase) {
   const reportLink = `[${run.report_path}](${relResultsBase}/${run.run_id}/${run.report_path})`;
   const summaryLink = `[summary.json](${relResultsBase}/${run.run_id}/summary.json)`;
   const statDesc = `${run.primary_statistic}-of-${run.repeat_count}${run.interleaved ? " interleaved" : ""}`;
+  const diag = RUN_DIAGNOSTICS.get(run) ?? null;
 
   const lines = [
     `#### Session \`${run.session_id}\` (${run.run_date}, ${statDesc})`,
@@ -575,15 +706,57 @@ function renderSessionTable(run, relResultsBase) {
     `- **Provider:** \`${run.provider}\``,
     `- **Corpora:** ${run.corpora.map((c) => c.name).join(", ")}`,
     `- **Raw data:** ${reportLink} · ${summaryLink}`,
+  ];
+
+  if (diag?.hasHeadToHead) {
+    if (diag.passRates.length > 0) {
+      lines.push(`- **Pass rates:** ${diag.passRates.join(", ")}`);
+    }
+    if (diag.timeoutCount > 0) {
+      const breakdown = Object.entries(diag.timeoutsByHarness)
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([h, count]) => `${h}=${count}`)
+        .join(", ");
+      lines.push(
+        `- **Timeouts:** ${diag.timeoutCount}/${diag.totalEpisodes} episodes timed out (exit_code 124: ${breakdown})`
+      );
+    } else if (diag.totalEpisodes > 0) {
+      lines.push(`- **Timeouts:** 0/${diag.totalEpisodes}`);
+    }
+    if (diag.degenerateComparators.length > 0 || diag.allZeroPassRate) {
+      const reasons = [];
+      if (diag.degenerateComparators.length > 0) {
+        reasons.push(`degenerate comparator verdicts (${diag.degenerateComparators.join(", ")})`);
+      }
+      if (diag.allZeroPassRate) {
+        reasons.push("0.0% pass rate across all arms");
+      }
+      if (diag.timeoutCount > 0) {
+        reasons.push(`${diag.timeoutCount}/${diag.totalEpisodes} episode timeouts`);
+      }
+      lines.push(
+        "",
+        `> **Warning (degenerate verdict):** ${reasons.join("; ")}. Treat wall-time medians as diagnostic only, not comparative accuracy.`
+      );
+    }
+  }
+
+  lines.push(
     "",
     `| Corpus | Stage | ${toolHeaders.join(" | ")} |`,
     `|---|---|${toolIds.map(() => "---:").join("|")}|`,
-    ...rows,
-  ];
+    ...rows
+  );
   if (Array.isArray(run.notes) && run.notes.length > 0) {
-    lines.push("");
-    for (const note of run.notes) {
-      lines.push(`- ${note}`);
+    const filteredNotes =
+      diag?.hasHeadToHead && diag.passRates.length > 0
+        ? run.notes.filter((note) => !/^Pass rates:/i.test(String(note).trim()))
+        : run.notes;
+    if (filteredNotes.length > 0) {
+      lines.push("");
+      for (const note of filteredNotes) {
+        lines.push(`- ${note}`);
+      }
     }
   }
   return lines.join("\n");

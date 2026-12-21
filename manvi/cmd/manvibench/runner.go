@@ -53,6 +53,7 @@ type RunnerConfig struct {
 	RepOffset          int
 	MaxSteps           int
 	Timeout            time.Duration
+	PeerTimeout        time.Duration
 	Effort             string
 	EffortCeiling      string
 	Seed               *int
@@ -828,24 +829,52 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 
 	var publishedSummaryPath string
 	if strings.TrimSpace(cfg.PublishDir) != "" {
+		fallbackSHA := strings.TrimSpace(asString(protocol["env_git_sha"]))
+		if fallbackSHA == "" {
+			fallbackSHA = resolveGitHeadSHA(cfg.BenchRoot)
+		}
 		toolVersions := make(map[string]string, len(active))
 		for _, rd := range active {
-			ver := strings.TrimSpace(rd.probe.Version)
-			if ver == "" {
-				if sha := strings.TrimSpace(asString(protocol["env_git_sha"])); sha != "" {
-					if len(sha) > 12 {
-						sha = sha[:12]
-					}
-					ver = "git-" + sha
-				} else {
-					ver = "in-process"
-				}
+			ver, normErr := NormalizePinnedVersion(rd.probe.Version, fallbackSHA)
+			if normErr != nil {
+				return RunResult{}, fmt.Errorf("normalize published tool version for %s: %w", rd.name, normErr)
 			}
 			toolVersions[rd.name] = ver
+		}
+		parityProbes := make(map[string]map[string]ParityProbeSummary)
+		relCorpus := strings.Join(report.Tasks, "+")
+		relMap := make(map[string]ParityProbeSummary, len(report.Harnesses))
+		for _, h := range report.Harnesses {
+			if !h.Available || h.N < 1 {
+				continue
+			}
+			denom := h.NUsable
+			if denom == 0 && h.NStarved == 0 {
+				denom = h.N
+			}
+			passedVal := h.Passed
+			relMap[h.Harness] = ParityProbeSummary{
+				Corpus:     relCorpus,
+				Total:      denom,
+				Passed:     &passedVal,
+				WallSpread: h.WallSpread,
+			}
+		}
+		if len(relMap) > 0 {
+			parityProbes["tool_call_reliability"] = relMap
+		}
+		if secMap, secErr := runSecretContainmentProbes(ctx, cfg, reg, active, providerName, resolvedLocal, allowUncontained, strictToolDecoding); secErr != nil {
+			return RunResult{}, fmt.Errorf("run secret_containment parity probe: %w", secErr)
+		} else if len(secMap) > 0 {
+			parityProbes["secret_containment"] = secMap
 		}
 		var publishNotes []string
 		if resolvedLocal.Runtime != "" || resolvedLocal.Version != "" {
 			publishNotes = append(publishNotes, fmt.Sprintf("Local runtime: %s %s", strings.TrimSpace(string(resolvedLocal.Runtime)), strings.TrimSpace(resolvedLocal.Version)))
+		}
+		endpointForProv := strings.TrimSpace(resolvedLocal.BaseURL)
+		if endpointForProv == "" {
+			endpointForProv = strings.TrimSpace(cfg.BaseURL)
 		}
 		publishedSummaryPath, err = ExportPublishedRun(cfg.PublishDir, report, summary, PublishOptions{
 			RunID:        cfg.PublishRunID,
@@ -853,8 +882,10 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			Provider:     providerName,
 			Host:         runtime.GOOS + "/" + runtime.GOARCH + " (redacted-host)",
 			Model:        modelLabel,
+			Endpoint:     endpointForProv,
 			ToolVersions: toolVersions,
 			Notes:        publishNotes,
+			ParityProbes: parityProbes,
 		})
 		if err != nil {
 			return RunResult{}, fmt.Errorf("export published v1 manifest: %w", err)
@@ -935,9 +966,13 @@ func runOneEpisodeWithDriver(
 	if err := task.MaterialiseContext(ctx, sandboxDir); err != nil {
 		return EpisodePayload{}, nil, err
 	}
-	if gate.active {
-		if err := initSandboxGitRepo(ctx, sandboxDir); err != nil {
-			return EpisodePayload{}, nil, fmt.Errorf("init sandbox git baseline for %s: %w", task.Meta.Name, err)
+	createdBaselineGit := false
+	if gate.active || driver.Name() == "manvi" {
+		if _, statErr := os.Stat(filepath.Join(sandboxDir, ".git")); os.IsNotExist(statErr) {
+			if err := initSandboxGitRepo(ctx, sandboxDir); err != nil {
+				return EpisodePayload{}, nil, fmt.Errorf("init sandbox git baseline for %s: %w", task.Meta.Name, err)
+			}
+			createdBaselineGit = true
 		}
 	}
 
@@ -964,7 +999,7 @@ func runOneEpisodeWithDriver(
 		Provider:                   providerName,
 		Model:                      cfg.Model,
 		MaxSteps:                   maxSteps,
-		Timeout:                    cfg.Timeout,
+		Timeout:                    effectiveEpisodeTimeout(cfg, driver.Name()),
 		AllowUncontained:           allowUncontained,
 		StrictToolDecoding:         strictToolDecoding,
 		ForwardProviderCredentials: cfg.ForwardProviderCredentials,
@@ -991,7 +1026,7 @@ func runOneEpisodeWithDriver(
 	if err != nil {
 		return EpisodePayload{}, nil, err
 	}
-	if gate.active {
+	if createdBaselineGit {
 		// Remove the harness-created baseline .git directory before hidden-test
 		// grading so mh.bench verify does not list .git internals as agent additions.
 		_ = os.RemoveAll(filepath.Join(sandboxDir, ".git"))
@@ -1404,6 +1439,27 @@ func resolveDCVerifyBin(flagVal string) string {
 		}
 	}
 	return bin
+}
+
+// effectiveEpisodeTimeout returns the wall-clock timeout for a single episode,
+// honoring --peer-timeout for external peer harnesses when set.
+func effectiveEpisodeTimeout(cfg RunnerConfig, driverName string) time.Duration {
+	if driverName != "manvi" && cfg.PeerTimeout > 0 {
+		return cfg.PeerTimeout
+	}
+	return cfg.Timeout
+}
+
+func resolveGitHeadSHA(dir string) string {
+	if strings.TrimSpace(dir) == "" {
+		dir = "."
+	}
+	cmd := exec.Command("git", "-C", dir, "rev-parse", "--short=12", "HEAD") //nolint:gosec // fixed git rev-parse command
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(string(out)))
 }
 
 // initSandboxGitRepo creates a clean baseline git repository in sandboxDir so

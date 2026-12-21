@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -449,9 +450,11 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 						"OPENAI_BASE_URL=" + baseURL,
 						"AIDER_CHECK_UPDATE=false",
 						"AIDER_SHOW_MODEL_WARNINGS=false",
+						"AIDER_SHOW_RELEASE_NOTES=false",
 						"AIDER_ANALYTICS_DISABLE=true",
 						"AIDER_PRETTY=false",
 						"AIDER_DETECT_URLS=false",
+						"BROWSER=true",
 					}
 				}
 				return nil
@@ -533,6 +536,26 @@ func (d *ManviInProcessDriver) Probe(_ context.Context) DriverProbe {
 	return DriverProbe{Available: true, Binary: "in-process"}
 }
 
+// benchmarkStandaloneTask constructs a pre-checked-out task scope for an
+// isolated manvibench in-process episode so devcouncil_verify_task and policy
+// gates resolve cleanly without requiring an external dcstore checkout.
+func benchmarkStandaloneTask(task Task) *dc.Task {
+	id := "bench-" + Slugify(task.Meta.Name)
+	if id == "bench-" {
+		id = "bench-task"
+	}
+	return &dc.Task{
+		ID:    id,
+		Title: task.Meta.Name,
+		PlannedFiles: []dc.PlannedFile{
+			{Path: "**", AllowedChange: dc.ChangeModify},
+			{Path: "**", AllowedChange: dc.ChangeCreate},
+			{Path: "**", AllowedChange: dc.ChangeDelete},
+		},
+		ForbiddenChanges: append([]string(nil), task.Meta.Protect...),
+	}
+}
+
 func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
 	containmentMode := devcouncil.ContainmentWorkspace
 	if req.AllowUncontained {
@@ -550,6 +573,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 		ExecContainmentDenyPaths: denyPaths,
 		ExecContainmentTmpDir:    req.PrivateTmpDir,
 		SubAgent:                 subRunner,
+		StandaloneTask:           benchmarkStandaloneTask(req.Task),
 	})
 	if err != nil {
 		return DriverOutcome{}, err
