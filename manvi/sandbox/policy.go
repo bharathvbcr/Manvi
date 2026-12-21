@@ -769,6 +769,9 @@ func (w *WrappedCommand) Close() error {
 // isolation. It fails closed if the host launcher is missing, if the OS is
 // unsupported, or if spec.Provider already owns a native sandbox.
 func WrapCommand(ctx context.Context, spec WorkspaceSpec, argv []string) ([]string, error) {
+	if ProviderHasNativeSandbox(spec.Provider) {
+		return nil, fmt.Errorf("%w: provider %q manages its own sandbox", ErrNestedSandbox, spec.Provider)
+	}
 	if len(argv) == 0 {
 		return nil, errors.New("sandbox: command argv must not be empty")
 	}
@@ -776,7 +779,7 @@ func WrapCommand(ctx context.Context, spec WorkspaceSpec, argv []string) ([]stri
 	if err != nil {
 		return nil, err
 	}
-	return wrapWorkspace(prepared, argv)
+	return wrapWorkspace(ctx, prepared, argv)
 }
 
 // WrapExecCommand wraps argv in the host's fallback OS sandbox and returns a
@@ -784,6 +787,9 @@ func WrapCommand(ctx context.Context, spec WorkspaceSpec, argv []string) ([]stri
 // --seccomp filter pipe). Callers must attach ExtraFiles to exec.Cmd.ExtraFiles
 // and call Close once the command finishes.
 func WrapExecCommand(ctx context.Context, spec WorkspaceSpec, argv []string) (*WrappedCommand, error) {
+	if ProviderHasNativeSandbox(spec.Provider) {
+		return nil, fmt.Errorf("%w: provider %q manages its own sandbox", ErrNestedSandbox, spec.Provider)
+	}
 	if len(argv) == 0 {
 		return nil, errors.New("sandbox: command argv must not be empty")
 	}
@@ -791,7 +797,7 @@ func WrapExecCommand(ctx context.Context, spec WorkspaceSpec, argv []string) (*W
 	if err != nil {
 		return nil, err
 	}
-	return wrapWorkspaceExec(prepared, argv)
+	return wrapWorkspaceExec(ctx, prepared, argv)
 }
 
 // WrapWithSeatbelt builds a Seatbelt profile and prepends the fixed

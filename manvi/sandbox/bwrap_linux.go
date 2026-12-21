@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"errors"
 	"fmt"
 )
 
@@ -11,15 +12,48 @@ var bwrapLookup = func() (string, error) {
 	return ResolveTrustedSandboxBinary("bwrap", configuredBwrapPath(), TrustedLinuxSandboxDirs)
 }
 
+func probeBwrapLauncher(ctx context.Context) (string, error) {
+	path, err := bwrapLookup()
+	if err != nil {
+		return "", err
+	}
+	if err := runLauncherProbe(ctx, path, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true"); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
 // ProbeLauncher checks /usr/bin/bwrap metadata and runs a bounded live probe
 // confirming that unprivileged user namespaces and bwrap execution work on
 // this host.
 func ProbeLauncher(ctx context.Context) error {
-	path, err := bwrapLookup()
-	if err != nil {
-		return err
+	_, err := probeBwrapLauncher(ctx)
+	return err
+}
+
+// ProbeHostContainment probes Linux containment backends in priority order:
+// bwrap (preferred, supports mount namespaces and pasta allowlist egress),
+// falling back to native Landlock + seccomp-bpf when bwrap is unavailable.
+func ProbeHostContainment(ctx context.Context) HostContainmentProbe {
+	path, bwrapErr := probeBwrapLauncher(ctx)
+	if bwrapErr == nil {
+		return HostContainmentProbe{
+			Backend:      ContainmentBackendBwrap,
+			LauncherPath: path,
+		}
 	}
-	return runLauncherProbe(ctx, path, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true")
+	if abi, ok := ProbeLandlockABI(); ok && abi >= 1 {
+		return HostContainmentProbe{
+			Backend:     ContainmentBackendLandlock,
+			LandlockABI: abi,
+			PrimaryErr:  bwrapErr,
+		}
+	}
+	return HostContainmentProbe{
+		Backend:     ContainmentBackendUnavailable,
+		PrimaryErr:  bwrapErr,
+		FallbackErr: ErrLandlockUnsupported,
+	}
 }
 
 // ProbeAllowlistTransport checks /usr/bin/pasta metadata and runs a bounded
@@ -40,42 +74,60 @@ func ProbeAllowlistTransport(ctx context.Context) error {
 // EgressOpen and EgressDenyAll fall back to native Linux Landlock + seccomp-bpf
 // if supported by the kernel, while EgressAllowlist fails closed.
 func ProbeLauncherForEgress(ctx context.Context, mode EgressMode) error {
-	bwrapErr := ProbeLauncher(ctx)
-	if bwrapErr == nil {
+	probe := ProbeHostContainment(ctx)
+	switch probe.Backend {
+	case ContainmentBackendBwrap:
 		if mode == EgressAllowlist {
 			return ProbeAllowlistTransport(ctx)
 		}
 		return nil
-	}
-	if mode == EgressAllowlist {
-		return fmt.Errorf("%w (bwrap probe failed: %w)", ErrLandlockAllowlistUnsupported, bwrapErr)
-	}
-	if abi, ok := ProbeLandlockABI(); ok && abi >= 1 {
+	case ContainmentBackendLandlock:
+		if mode == EgressAllowlist {
+			return fmt.Errorf("%w (bwrap probe failed: %w)", ErrLandlockAllowlistUnsupported, probe.PrimaryErr)
+		}
 		return nil
+	default:
+		if mode == EgressAllowlist {
+			return fmt.Errorf("%w (bwrap probe failed: %w)", ErrLandlockAllowlistUnsupported, probe.PrimaryErr)
+		}
+		return probe.Err()
 	}
-	return fmt.Errorf("%w (landlock fallback unavailable: %w)", bwrapErr, ErrLandlockUnsupported)
 }
 
-func wrapWorkspace(spec WorkspaceSpec, argv []string) ([]string, error) {
-	if ProbeLauncher(context.Background()) == nil {
+func wrapWorkspace(ctx context.Context, spec WorkspaceSpec, argv []string) ([]string, error) {
+	probe := ProbeHostContainment(ctx)
+	switch probe.Backend {
+	case ContainmentBackendBwrap:
 		return WrapWithBwrap(spec, argv, bwrapLookup)
-	}
-	if abi, ok := ProbeLandlockABI(); ok && abi >= 1 {
+	case ContainmentBackendLandlock:
 		wc, err := WrapWithLandlockExec(spec, argv, nil)
 		if err != nil {
+			if errors.Is(err, ErrLandlockAllowlistUnsupported) && probe.PrimaryErr != nil {
+				return nil, fmt.Errorf("%w (bwrap probe failed: %w)", err, probe.PrimaryErr)
+			}
 			return nil, err
 		}
 		return wc.Argv, nil
+	default:
+		return nil, probe.Err()
 	}
-	return WrapWithBwrap(spec, argv, bwrapLookup)
 }
 
-func wrapWorkspaceExec(spec WorkspaceSpec, argv []string) (*WrappedCommand, error) {
-	if ProbeLauncher(context.Background()) == nil {
+func wrapWorkspaceExec(ctx context.Context, spec WorkspaceSpec, argv []string) (*WrappedCommand, error) {
+	probe := ProbeHostContainment(ctx)
+	switch probe.Backend {
+	case ContainmentBackendBwrap:
 		return WrapWithBwrapExec(spec, argv, bwrapLookup)
+	case ContainmentBackendLandlock:
+		wc, err := WrapWithLandlockExec(spec, argv, nil)
+		if err != nil {
+			if errors.Is(err, ErrLandlockAllowlistUnsupported) && probe.PrimaryErr != nil {
+				return nil, fmt.Errorf("%w (bwrap probe failed: %w)", err, probe.PrimaryErr)
+			}
+			return nil, err
+		}
+		return wc, nil
+	default:
+		return nil, probe.Err()
 	}
-	if abi, ok := ProbeLandlockABI(); ok && abi >= 1 {
-		return WrapWithLandlockExec(spec, argv, nil)
-	}
-	return WrapWithBwrapExec(spec, argv, bwrapLookup)
 }
