@@ -28,6 +28,28 @@ func TestModelPinningCodexLaunchArgs(t *testing.T) {
 	if _, err := codexLaunchArgsForOptions(Options{Model: "--evil"}); err == nil {
 		t.Fatal("expected flag-like model to be rejected")
 	}
+
+	withTurns, err := codexLaunchArgsForOptions(Options{Model: "o3-mini", MaxTurns: 12})
+	if err != nil {
+		t.Fatalf("model + max_turns: %v", err)
+	}
+	wantTurns := []string{"-c", `model="o3-mini"`, "-c", "max_turns=12", "app-server"}
+	if !slices.Equal(withTurns, wantTurns) {
+		t.Fatalf("model + max_turns args = %v, want %v", withTurns, wantTurns)
+	}
+
+	if _, err := codexLaunchArgsForOptions(Options{MaxTurns: -1}); err == nil {
+		t.Fatal("expected negative max_turns to be rejected")
+	}
+
+	codexEnv := codexExtraEnv(Options{BaseURL: "http://127.0.0.1:8080/v1"})
+	if !slices.Contains(codexEnv, "OPENAI_BASE_URL=http://127.0.0.1:8080/v1") {
+		t.Fatalf("codexExtraEnv = %v, want OPENAI_BASE_URL", codexEnv)
+	}
+	claudeEnv := claudeExtraEnv(Options{BaseURL: "http://127.0.0.1:8080/v1"})
+	if !slices.Contains(claudeEnv, "ANTHROPIC_BASE_URL=http://127.0.0.1:8080/v1") {
+		t.Fatalf("claudeExtraEnv = %v, want ANTHROPIC_BASE_URL", claudeEnv)
+	}
 }
 
 func TestModelPinningCodexVerify(t *testing.T) {
