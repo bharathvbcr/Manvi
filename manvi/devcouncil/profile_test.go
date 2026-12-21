@@ -212,15 +212,22 @@ func attachNavigator(t *testing.T, f *fixture) {
 	f.reopenSession()
 }
 
-// offerOf is the offer a loop puts on a step whose request carried schemas:
-// activation widens the next request unless the profile is core-only, the same
-// rule agent.Loop applies (activationWidens).
-func offerOf(schemas []llm.ToolSchema, coreOnly bool) tools.Offer {
+// offerOf is the offer a loop on surface puts on a step whose request carried
+// schemas, by the rule agent.Loop applies (activationNote): activation never
+// widens a core-only request, and otherwise a tool can be activated when the
+// surface holds it registered and inactive.
+func offerOf(surface *tools.Registry, schemas []llm.ToolSchema, coreOnly bool) tools.Offer {
 	names := make([]string, 0, len(schemas))
 	for _, s := range schemas {
 		names = append(names, s.Name)
 	}
-	return tools.NewOffer(names, !coreOnly)
+	return tools.NewOffer(names, func(name string) bool {
+		if coreOnly {
+			return false
+		}
+		_, ok := surface.InactiveNote(name)
+		return ok
+	})
 }
 
 // refuseExtendedKind sends an extended kind to devcouncil_code on pipe, under
@@ -290,7 +297,7 @@ func TestCodeGraphRoutingNamesOnlyToolsTheCoreProfileOffers(t *testing.T) {
 		ctx  context.Context
 	}{
 		{"no offer", t.Context()},
-		{"core offer", tools.WithOffer(t.Context(), offerOf(f.pipe.CoreSchemas(), true))},
+		{"core offer", tools.WithOffer(t.Context(), offerOf(f.pipe, f.pipe.CoreSchemas(), true))},
 	} {
 		for _, kind := range extendedCodeToolKinds() {
 			res := refuseExtendedKind(t, ctx.ctx, f.pipe, kind)
@@ -314,7 +321,10 @@ func TestCodeGraphRoutingNamesOnlyToolsTheCoreProfileOffers(t *testing.T) {
 //     not the activation tool;
 //   - dynamic loading offers the activation tool and leaves the extended tool
 //     inactive, so the refusal says to activate the extended tool through it;
-//     once activated, the extended tool is offered and is named on its own.
+//     once activated, the extended tool is offered and is named on its own;
+//     and on a dynamic surface that does not hold the extended tool at all (a
+//     sub-agent role whose allowed_tools leave it out), activation cannot
+//     reach it, so the refusal names neither.
 func TestCodeGraphRefusalNamesExactlyTheToolsEachProfileOffers(t *testing.T) {
 	f := newFixture(t)
 	attachNavigator(t, f)
@@ -340,6 +350,12 @@ func TestCodeGraphRefusalNamesExactlyTheToolsEachProfileOffers(t *testing.T) {
 		t.Fatalf("activating %s: %v", extended, err)
 	}
 
+	// A sub-agent's role surface narrows the registry by name (allowed_tools),
+	// so it can keep devcouncil_code and the activation tool and drop the
+	// extended tool.
+	strandedSurface := f.pipe.Subset(func(tl tools.Tool) bool { return tl.Schema.Name != extended })
+	strandedSurface.SyncToolProfile(tools.ProfileMinimal)
+
 	profiles := []struct {
 		name    string
 		surface *tools.Registry
@@ -351,9 +367,10 @@ func TestCodeGraphRefusalNamesExactlyTheToolsEachProfileOffers(t *testing.T) {
 		{name: "full_static", surface: fullSurface, offered: fullSurface.ActiveSchemas(), want: []string{code, extended}},
 		{name: "dynamic_loading", surface: dynamicSurface, offered: dynamicSurface.ActiveSchemas(), want: []string{code, extended, tools.ActivateToolName}},
 		{name: "dynamic_loading_after_activation", surface: activatedSurface, offered: activatedSurface.ActiveSchemas(), want: []string{code, extended}},
+		{name: "dynamic_loading_without_the_extended_tool", surface: strandedSurface, offered: strandedSurface.ActiveSchemas(), want: []string{code}},
 	}
 	for i := range profiles {
-		profiles[i].offer = offerOf(profiles[i].offered, profiles[i].name == "core_tools_only")
+		profiles[i].offer = offerOf(profiles[i].surface, profiles[i].offered, profiles[i].name == "core_tools_only")
 	}
 
 	// The surfaces are what the profiles claim to be, so the assertions below
@@ -377,6 +394,7 @@ func TestCodeGraphRefusalNamesExactlyTheToolsEachProfileOffers(t *testing.T) {
 		{"dynamic_loading", schemaNames(profiles[2].offered), extended, false},
 		{"dynamic_loading", schemaNames(profiles[2].offered), tools.ActivateToolName, true},
 		{"dynamic_loading_after_activation", schemaNames(profiles[3].offered), extended, true},
+		{"dynamic_loading_without_the_extended_tool", schemaNames(profiles[4].offered), tools.ActivateToolName, true},
 	} {
 		if check.offered[check.name] != check.want {
 			t.Fatalf("%s offers %s = %v, want %v; the surface is not the profile this test means", check.profile, check.name, check.offered[check.name], check.want)
@@ -398,7 +416,7 @@ func TestCodeGraphRefusalNamesExactlyTheToolsEachProfileOffers(t *testing.T) {
 				}
 				offered := schemaNames(p.offered)
 				for _, name := range got {
-					if !offered[name] && !(name == extended && p.offer.CanActivate()) {
+					if !offered[name] && !p.offer.CanActivate(name) {
 						t.Errorf("refusal of %q names %s, which %s neither offers nor can activate: %s", kind, name, p.name, res.Text)
 					}
 				}

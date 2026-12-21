@@ -530,8 +530,9 @@ const (
 	// static set, or dynamic loading after it was activated).
 	extendedOffered
 	// extendedActivatable: the extended tool is not offered, but the step
-	// offered the activation tool and activating it widens the next request
-	// (dynamic loading).
+	// offered the activation tool and activating the extended tool would put it
+	// in the next request (dynamic loading, with the tool registered on the
+	// surface that dispatched the call).
 	extendedActivatable
 )
 
@@ -544,7 +545,7 @@ func extendedRouteFrom(ctx context.Context) extendedRoute {
 		return extendedUnreachable
 	case offer.Offers(codeExtendedToolName()):
 		return extendedOffered
-	case offer.CanActivate():
+	case offer.CanActivate(codeExtendedToolName()):
 		return extendedActivatable
 	default:
 		return extendedUnreachable

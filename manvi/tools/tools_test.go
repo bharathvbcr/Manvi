@@ -508,8 +508,8 @@ func TestExtendedGroupsSorted(t *testing.T) {
 }
 
 // An Offer reaches the handler through the pipeline, and CanActivate holds only
-// when the activation tool is itself offered: a loop cannot claim activation
-// widens a request that does not carry the tool that activates.
+// for a tool the step does not offer, when the activation tool is itself offered
+// and the loop says activating that tool widens the next request.
 func TestOfferReachesTheHandlerAndActivationNeedsTheActivationTool(t *testing.T) {
 	var got Offer
 	var present bool
@@ -523,7 +523,8 @@ func TestOfferReachesTheHandlerAndActivationNeedsTheActivationTool(t *testing.T)
 		t.Fatalf("a call made without an offer saw one: %+v", got)
 	}
 
-	offer := NewOffer([]string{"probe", ActivateToolName}, true)
+	activatable := func(name string) bool { return name == "dormant" }
+	offer := NewOffer([]string{"probe", ActivateToolName}, activatable)
 	r.Run(WithOffer(t.Context(), offer), Call{ID: "offered", Name: "probe", Arguments: json.RawMessage(`{}`)})
 	if !present {
 		t.Fatal("the handler did not see the offer attached to its call")
@@ -531,15 +532,21 @@ func TestOfferReachesTheHandlerAndActivationNeedsTheActivationTool(t *testing.T)
 	if !got.Offers("probe") || !got.Offers(ActivateToolName) || got.Offers("absent") {
 		t.Errorf("offer membership is wrong: %+v", got)
 	}
-	if !got.CanActivate() {
-		t.Error("CanActivate is false with the activation tool offered and activation widening")
+	if !got.CanActivate("dormant") {
+		t.Error("CanActivate(dormant) is false with the activation tool offered and dormant activatable")
+	}
+	if got.CanActivate("elsewhere") {
+		t.Error("CanActivate(elsewhere) is true although the loop said activating it would not widen the request")
 	}
 
-	if NewOffer([]string{"probe"}, true).CanActivate() {
+	if NewOffer([]string{"probe"}, activatable).CanActivate("dormant") {
 		t.Error("CanActivate is true although the activation tool was not offered")
 	}
-	if NewOffer([]string{"probe", ActivateToolName}, false).CanActivate() {
-		t.Error("CanActivate is true although the loop said activation does not widen the request")
+	if NewOffer([]string{"probe", ActivateToolName}, nil).CanActivate("dormant") {
+		t.Error("CanActivate is true with no activatable predicate")
+	}
+	if NewOffer([]string{"probe", ActivateToolName}, func(string) bool { return true }).CanActivate("probe") {
+		t.Error("CanActivate is true for a tool the step already offers")
 	}
 	if _, ok := OfferFrom(nil); ok { //nolint:staticcheck // a nil context is what a stray caller passes
 		t.Error("OfferFrom(nil) reported an offer")

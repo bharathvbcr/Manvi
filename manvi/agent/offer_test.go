@@ -110,9 +110,15 @@ func TestEveryDispatchPathCarriesTheStepsOffer(t *testing.T) {
 				if s.offer.Offers(extended) != p.wantExtended {
 					t.Errorf("call %q: offer carries %s = %v, want %v", id, extended, s.offer.Offers(extended), p.wantExtended)
 				}
-				if s.offer.Offers(tools.ActivateToolName) != p.wantActivate || s.offer.CanActivate() != p.wantActivate {
-					t.Errorf("call %q: activation offered = %v, can activate = %v, want %v",
-						id, s.offer.Offers(tools.ActivateToolName), s.offer.CanActivate(), p.wantActivate)
+				if s.offer.Offers(tools.ActivateToolName) != p.wantActivate || s.offer.CanActivate(extended) != p.wantActivate {
+					t.Errorf("call %q: activation offered = %v, can activate %s = %v, want %v",
+						id, s.offer.Offers(tools.ActivateToolName), extended, s.offer.CanActivate(extended), p.wantActivate)
+				}
+				// Activation is judged per tool, by the rule the loop's own
+				// not-offered hint applies: an unregistered name, or one the
+				// step already offers, is never "activatable".
+				if s.offer.CanActivate("probe_unregistered") || s.offer.CanActivate(lookup) {
+					t.Errorf("call %q: offer claims an unregistered or already-offered tool can be activated", id)
 				}
 			}
 		})

@@ -2292,9 +2292,8 @@ func DeferredShown(ctx context.Context) bool {
 type offerKey struct{}
 
 // Offer is what the agent loop's current step put in front of the model: the
-// names of the tools its request carried, and whether a call to
-// ActivateToolName in this step can put an activated tool into the next
-// request.
+// names of the tools its request carried, and which further tools a call to
+// ActivateToolName in this step would put into the next request.
 //
 // A handler that names another tool in its answer — a routing hint after a
 // refusal — asks this rather than naming a tool the model may not have been
@@ -2308,19 +2307,23 @@ type offerKey struct{}
 // handler names no other tool.
 type Offer struct {
 	names       map[string]struct{}
-	canActivate bool
+	activatable func(name string) bool
 }
 
-// NewOffer records a step's offered tool names. canActivate says whether
-// activating a tool in this step would widen the next request; it holds only
-// when ActivateToolName is itself among names.
-func NewOffer(names []string, canActivate bool) Offer {
+// NewOffer records a step's offered tool names. activatable reports whether
+// activating name in this step would put it in the next request (it is
+// registered, inactive, and admitted by the loop's filters); it is consulted
+// only when ActivateToolName is itself among names, and nil means nothing can
+// be activated.
+func NewOffer(names []string, activatable func(name string) bool) Offer {
 	set := make(map[string]struct{}, len(names))
 	for _, name := range names {
 		set[name] = struct{}{}
 	}
-	_, activationOffered := set[ActivateToolName]
-	return Offer{names: set, canActivate: canActivate && activationOffered}
+	if _, activationOffered := set[ActivateToolName]; !activationOffered {
+		activatable = nil
+	}
+	return Offer{names: set, activatable: activatable}
 }
 
 // Offers reports whether the step's request carried name.
@@ -2329,10 +2332,10 @@ func (o Offer) Offers(name string) bool {
 	return ok
 }
 
-// CanActivate reports whether ActivateToolName was offered and activating a
-// registered, inactive tool would put it in the next request.
-func (o Offer) CanActivate() bool {
-	return o.canActivate
+// CanActivate reports whether name is not offered but ActivateToolName was,
+// and activating name would put it in the next request.
+func (o Offer) CanActivate(name string) bool {
+	return !o.Offers(name) && o.activatable != nil && o.activatable(name)
 }
 
 // WithOffer attaches the step's offer to a tool call's context.

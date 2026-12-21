@@ -77,21 +77,21 @@ func TestCodeToolValidationRouting(t *testing.T) {
 		{
 			name: "dynamic loading",
 			ctx: func(t *testing.T) context.Context {
-				return tools.WithOffer(t.Context(), tools.NewOffer([]string{"devcouncil_code", tools.ActivateToolName}, true))
+				return tools.WithOffer(t.Context(), tools.NewOffer([]string{"devcouncil_code", tools.ActivateToolName}, func(string) bool { return true }))
 			},
 			wantExtended: true, wantActivate: true,
 		},
 		{
 			name: "full static",
 			ctx: func(t *testing.T) context.Context {
-				return tools.WithOffer(t.Context(), tools.NewOffer([]string{"devcouncil_code", "devcouncil_code_extended"}, false))
+				return tools.WithOffer(t.Context(), tools.NewOffer([]string{"devcouncil_code", "devcouncil_code_extended"}, nil))
 			},
 			wantExtended: true,
 		},
 		{
 			name: "core_tools_only",
 			ctx: func(t *testing.T) context.Context {
-				return tools.WithOffer(t.Context(), tools.NewOffer([]string{"devcouncil_code"}, false))
+				return tools.WithOffer(t.Context(), tools.NewOffer([]string{"devcouncil_code"}, nil))
 			},
 		},
 		{
@@ -186,7 +186,7 @@ func TestCodeToolValidationRouting(t *testing.T) {
 		}
 		// Under dynamic loading, where the activation hint is allowed, it still
 		// belongs only to the kind-routing refusal.
-		dynamic := tools.NewOffer([]string{"devcouncil_code", tools.ActivateToolName}, true)
+		dynamic := tools.NewOffer([]string{"devcouncil_code", tools.ActivateToolName}, func(string) bool { return true })
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				res := reg.Run(tools.WithOffer(t.Context(), dynamic), tools.Call{
