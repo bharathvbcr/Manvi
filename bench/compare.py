@@ -1798,8 +1798,9 @@ def main():
                          "against a committed compare.py JSON report; records "
                          "results under the top-level `regression_gate` section.")
     ap.add_argument("--gate-profile", choices=GATE_PROFILES,
-                    default=None,
-                    help="regression gate strictness profile: 'stochastic' fails "
+                    default=DEFAULT_GATE_PROFILE,
+                    help="regression gate strictness profile (default: "
+                         f"'{DEFAULT_GATE_PROFILE}'): 'stochastic' fails "
                          "closed on all degenerate intervals; 'replay' permits "
                          "baseline-documented saturated intervals while still failing "
                          "on n_repeats < 2 or newly degenerate cells.")

@@ -29,6 +29,7 @@ func TestDevmapExtWarmMCPHelperProcess(t *testing.T) {
 	mode := os.Getenv("DEVMAPEXT_HELPER_MODE")
 	countFile := os.Getenv("DEVMAPEXT_HELPER_COUNT_FILE")
 	repoRoot := os.Getenv("DEVMAPEXT_HELPER_ROOT")
+	statusFixtureFile := os.Getenv("DEVMAPEXT_HELPER_STATUS_FILE")
 
 	var args []string
 	for i, a := range os.Args {
@@ -117,6 +118,20 @@ func TestDevmapExtWarmMCPHelperProcess(t *testing.T) {
 		"edge_count":              19,
 		"is_fresh":                true,
 		"repository":              repoAttr,
+	}
+	if statusFixtureFile != "" {
+		raw, err := os.ReadFile(statusFixtureFile) // #nosec G304 -- test helper fixture file
+		if err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "read status fixture: %v\n", err)
+			os.Exit(2)
+		}
+		var loaded map[string]any
+		if err := json.Unmarshal(raw, &loaded); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "unmarshal status fixture: %v\n", err)
+			os.Exit(2)
+		}
+		loaded["repository"] = repoAttr
+		statusPayload = loaded
 	}
 
 	isMCP := len(args) > 0 && args[len(args)-1] == "mcp"
@@ -644,6 +659,73 @@ func TestDevmapExtWarmFallbackWhenToolUnsupported(t *testing.T) {
 			}
 		}
 	})
+}
+
+func makeWarmHelperBinaryWithStatusFile(tb testing.TB, mode, statusFile string) (binPath, rootDir, countFile string) {
+	tb.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		tb.Fatalf("os.Executable: %v", err)
+	}
+	rootDir = tb.TempDir()
+	countFile = filepath.Join(rootDir, "spawns.log")
+	binPath = filepath.Join(rootDir, "devmap")
+	script := fmt.Sprintf(
+		"#!/bin/sh\n"+
+			"export GO_WANT_DEVMAPEXT_WARM_HELPER=1\n"+
+			"export DEVMAPEXT_HELPER_MODE=%q\n"+
+			"export DEVMAPEXT_HELPER_COUNT_FILE=%q\n"+
+			"export DEVMAPEXT_HELPER_ROOT=%q\n"+
+			"export DEVMAPEXT_HELPER_STATUS_FILE=%q\n"+
+			"exec %q -test.run=^TestDevmapExtWarmMCPHelperProcess$ -- \"$@\"\n",
+		mode, countFile, rootDir, statusFile, exe,
+	)
+	if err := os.WriteFile(binPath, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+		tb.Fatalf("write helper script: %v", err)
+	}
+	return binPath, rootDir, countFile
+}
+
+func TestWarmHostContractGoldenStatusFixtures(t *testing.T) {
+	cases := []struct {
+		name          string
+		fixture       string
+		wantVersion   int
+		wantSupported bool
+	}{
+		{name: "v2_unsupported_too_old", fixture: "testdata/status_v2.json", wantVersion: 2, wantSupported: false},
+		{name: "v3_supported_min", fixture: "testdata/status_v3.json", wantVersion: 3, wantSupported: true},
+		{name: "v4_supported_current", fixture: "testdata/status_v4.json", wantVersion: 4, wantSupported: true},
+		{name: "v5_unsupported_too_new", fixture: "testdata/status_v5.json", wantVersion: 5, wantSupported: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			absFixture, err := filepath.Abs(tc.fixture)
+			if err != nil {
+				t.Fatalf("abs fixture: %v", err)
+			}
+			bin, root, _ := makeWarmHelperBinaryWithStatusFile(t, "ok", absFixture)
+			client := devmap.New(bin, root)
+			client.EnableWarmMCP()
+			t.Cleanup(func() { _ = client.Close() })
+
+			ctx := context.Background()
+			res, err := Run(ctx, client, Query{Kind: QueryRoutes})
+			if tc.wantSupported {
+				if err != nil {
+					t.Fatalf("warm Run(%s) unexpected error: %v", tc.fixture, err)
+				}
+				if res.Index == nil || res.Index.HostContractVersion != tc.wantVersion {
+					t.Fatalf("warm Run(%s) index = %+v, want host_contract_version=%d", tc.fixture, res, tc.wantVersion)
+				}
+			} else {
+				if err == nil || !strings.Contains(err.Error(), "unsupported") {
+					t.Fatalf("warm Run(%s) = %v, want unsupported host contract error", tc.fixture, err)
+				}
+			}
+		})
+	}
 }
 
 // BenchmarkDevmapExtWarmRouting measures interleaved warm-vs-cold execution

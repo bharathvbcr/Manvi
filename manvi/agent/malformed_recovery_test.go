@@ -507,3 +507,221 @@ func TestOrdinaryRuntimeToolErrorsDoNotAdvanceMalformedRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestSchemaErrorNarrowingRetainsRetriedExtendedToolAndNotifies(t *testing.T) {
+	turns := []replay.Turn{
+		toolTurn("m1", "mcp_call_tool", `{"server_name":"demo","tool_name":"search","depth":"abc"}`),
+		toolTurn("m2", "mcp_call_tool", `{"server_name":"demo","tool_name":"search","depth":"1.5"}`),
+		toolTurn("m3", "mcp_call_tool", `{"server_name":"demo","tool_name":"search","depth":3}`),
+		textTurn("done"),
+	}
+	h := buildOn(t, localLadder(), turns, func(c *Config) {
+		c.Effort, c.EffortCeiling, c.MaxSteps = "low", "high", 50
+	})
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "core_read",
+			Description: "core tool",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		Group: tools.GroupCore,
+		Handler: func(context.Context, tools.Call) tools.Result {
+			return tools.Result{Text: "core ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var mcpSucceeded bool
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "mcp_call_tool",
+			Description: "extended MCP tool with strict schema",
+			InputSchema: json.RawMessage(`{
+				"type": "object",
+				"required": ["server_name", "tool_name", "depth"],
+				"additionalProperties": false,
+				"properties": {
+					"server_name": {"type": "string"},
+					"tool_name": {"type": "string"},
+					"depth": {"type": "integer", "minimum": 1, "maximum": 10}
+				}
+			}`),
+		},
+		Group:    tools.GroupMCP,
+		Extended: true,
+		Handler: func(context.Context, tools.Call) tools.Result {
+			mcpSucceeded = true
+			return tools.Result{Text: "mcp ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.tools.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "extra_git",
+			Description: "unrelated extended git tool",
+			InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+		},
+		Group:    tools.GroupGit,
+		Extended: true,
+		Handler: func(context.Context, tools.Call) tools.Result {
+			return tools.Result{Text: "git ok"}
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := h.loop.Run(context.Background(), userMsg("call mcp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.MalformedExhausted {
+		t.Fatalf("expected MalformedExhausted=false, got %+v", out)
+	}
+	if !out.ToolSurfaceNarrowed {
+		t.Fatalf("expected ToolSurfaceNarrowed=true after 2nd consecutive schema error")
+	}
+	if !mcpSucceeded {
+		t.Fatalf("expected step 3 valid mcp_call_tool call to succeed")
+	}
+	if out.Final.Text() != "done" {
+		t.Fatalf("Final = %q, want %q", out.Final.Text(), "done")
+	}
+
+	reqs := h.provider.Requests()
+	if len(reqs) != 4 {
+		t.Fatalf("requests = %d, want 4", len(reqs))
+	}
+	if len(reqs[0].Tools) != 3 || len(reqs[1].Tools) != 3 {
+		t.Fatalf("expected 3 tools before narrowing, got step1=%d step2=%d", len(reqs[0].Tools), len(reqs[1].Tools))
+	}
+	step3Names := make(map[string]bool, len(reqs[2].Tools))
+	for _, s := range reqs[2].Tools {
+		step3Names[s.Name] = true
+	}
+	if !step3Names["core_read"] || !step3Names["mcp_call_tool"] || step3Names["extra_git"] || len(step3Names) != 2 {
+		t.Fatalf("step 3 tools = %v, want {core_read, mcp_call_tool} without extra_git", step3Names)
+	}
+
+	var sawNarrowingNoticeInReq bool
+	for _, m := range reqs[2].Messages {
+		if m.Role == llm.RoleUser &&
+			strings.Contains(m.Text(), "narrowed to core tools") &&
+			strings.Contains(m.Text(), "mcp_call_tool") {
+			sawNarrowingNoticeInReq = true
+			break
+		}
+	}
+	if !sawNarrowingNoticeInReq {
+		t.Fatalf("expected step 3 messages to include a narrowing notice mentioning mcp_call_tool, got: %+v", reqs[2].Messages)
+	}
+
+	var sawHarnessNotice, sawRecoveryEvent bool
+	for _, e := range h.log.Events() {
+		switch e.Type {
+		case session.UserMessage:
+			var data session.MessageData
+			if json.Unmarshal(e.Data, &data) == nil &&
+				data.Origin == session.OriginHarness &&
+				strings.Contains(data.Message.Text(), "narrowed to core tools") &&
+				strings.Contains(data.Message.Text(), "mcp_call_tool") {
+				sawHarnessNotice = true
+			}
+		case session.MalformedRecovery:
+			var data session.MalformedRecoveryData
+			if json.Unmarshal(e.Data, &data) == nil && data.Action == malformedActionNarrow {
+				if data.BeforeTools != 3 || data.AfterTools != 2 {
+					t.Fatalf("MalformedRecovery counts = before:%d after:%d, want before:3 after:2", data.BeforeTools, data.AfterTools)
+				}
+				sawRecoveryEvent = true
+			}
+		}
+	}
+	if !sawHarnessNotice {
+		t.Fatal("expected harness-origin UserMessage narrowing notice in session log")
+	}
+	if !sawRecoveryEvent {
+		t.Fatal("expected session.MalformedRecovery event with Action=narrow_core_tools")
+	}
+}
+
+func TestSchemaErrorNarrowingResetsPinnedToolsOnNextTurn(t *testing.T) {
+	turns := []replay.Turn{
+		// Turn 1: two schema errors narrow and pin mcp_call_tool, then step 3 succeeds.
+		toolTurn("m1", "mcp_call_tool", `{"depth":"bad"}`),
+		toolTurn("m2", "mcp_call_tool", `{"depth":"bad2"}`),
+		toolTurn("m3", "mcp_call_tool", `{"depth":2}`),
+		textTurn("turn 1 done"),
+		// Turn 2: fresh turn should restore full tool surface and clear pinned tools.
+		textTurn("turn 2 done"),
+	}
+	h := buildOn(t, localLadder(), turns, func(c *Config) {
+		c.Effort, c.EffortCeiling, c.MaxSteps = "low", "high", 50
+	})
+	for _, tl := range []tools.Tool{
+		{
+			Schema: llm.ToolSchema{
+				Name:        "core_read",
+				Description: "core tool",
+				InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+			},
+			Group:   tools.GroupCore,
+			Handler: func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
+		},
+		{
+			Schema: llm.ToolSchema{
+				Name:        "mcp_call_tool",
+				Description: "strict mcp tool",
+				InputSchema: json.RawMessage(`{"type":"object","required":["depth"],"additionalProperties":false,"properties":{"depth":{"type":"integer"}}}`),
+			},
+			Group:    tools.GroupMCP,
+			Extended: true,
+			Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
+		},
+		{
+			Schema: llm.ToolSchema{
+				Name:        "extra_git",
+				Description: "extra git tool",
+				InputSchema: json.RawMessage(`{"type":"object","properties":{}}`),
+			},
+			Group:    tools.GroupGit,
+			Extended: true,
+			Handler:  func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
+		},
+	} {
+		if err := h.tools.Register(tl); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	out1, err := h.loop.Run(context.Background(), userMsg("turn 1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !out1.ToolSurfaceNarrowed || out1.MalformedExhausted {
+		t.Fatalf("unexpected turn 1 outcome: %+v", out1)
+	}
+	if got := h.loop.turnPinnedToolNames(); len(got) != 1 || got[0] != "mcp_call_tool" {
+		t.Fatalf("turn 1 pinned tools = %v, want [mcp_call_tool]", got)
+	}
+
+	out2, err := h.loop.Run(context.Background(), userMsg("turn 2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out2.ToolSurfaceNarrowed {
+		t.Fatalf("expected turn 2 ToolSurfaceNarrowed=false")
+	}
+	if got := h.loop.turnPinnedToolNames(); len(got) != 0 {
+		t.Fatalf("turn 2 pinned tools = %v, want empty", got)
+	}
+	reqs := h.provider.Requests()
+	if len(reqs) != 5 {
+		t.Fatalf("requests = %d, want 5", len(reqs))
+	}
+	if len(reqs[4].Tools) != 3 {
+		t.Fatalf("expected turn 2 to restore all 3 tools, got %d", len(reqs[4].Tools))
+	}
+}
+
+

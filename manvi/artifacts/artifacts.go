@@ -179,26 +179,12 @@ func NewStoreWithDirSync(dir string, sync func(dir string) error) (*Store, error
 
 // sanitizeName ensures an artifact name contains no traversal elements.
 func (s *Store) sanitizeName(name string) (string, error) {
-	name = strings.TrimSpace(name)
-	if name == "" {
+	if strings.TrimSpace(name) == "" {
 		return "", errors.New("artifacts: name cannot be empty")
 	}
-	if winpath.IsDriveRelative(name) {
-		return "", fmt.Errorf("artifacts: invalid artifact path %q", name)
-	}
-	if _, _, hasDrive := winpath.SplitDrivePrefix(name); hasDrive {
-		return "", fmt.Errorf("artifacts: invalid artifact path %q", name)
-	}
-	clean := filepath.Clean(name)
-	// A name is relative to the store on every platform. filepath.IsAbs is not
-	// enough on Windows, where a leading slash or backslash is rooted without
-	// being absolute (no drive) and "C:x" is drive-relative; a rooted name
-	// would be accepted and joined under the store. Both separators and any
-	// volume are refused on every platform, so the same name means the same
-	// thing everywhere.
-	if strings.HasPrefix(clean, "..") || filepath.IsAbs(clean) || filepath.VolumeName(clean) != "" ||
-		strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, `\`) {
-		return "", fmt.Errorf("artifacts: invalid artifact path %q", name)
+	clean, err := winpath.CleanRelative(name, false)
+	if err != nil {
+		return "", fmt.Errorf("artifacts: invalid artifact path %q: %w", name, err)
 	}
 	// "<name>.meta.json" is where the metadata of <name> is kept. A name in that
 	// namespace would clobber another artifact's metadata, or have its own
@@ -206,24 +192,15 @@ func (s *Store) sanitizeName(name string) (string, error) {
 	// case-blind and covers every path component: on a case-insensitive
 	// filesystem (APFS and NTFS by default) "x.META.JSON" is the sidecar of "x",
 	// and a directory called "x.meta.json" occupies the sidecar's name.
-	// Windows path-aliasing forms (trailing dots/spaces, colons/NTFS alternate
-	// data streams, and reserved DOS device names) are also refused on every
-	// platform.
-	for _, part := range strings.Split(strings.ReplaceAll(filepath.ToSlash(clean), `\`, "/"), "/") {
+	for _, part := range strings.Split(clean, "/") {
 		if isSidecarName(part) {
 			return "", fmt.Errorf("artifacts: invalid artifact name %q: names ending in %s are reserved for metadata", name, metaSuffix)
-		}
-		if err := winpath.ValidateComponent(part); err != nil {
-			return "", fmt.Errorf("artifacts: invalid artifact name %q: %w", name, err)
 		}
 		if isStoreTemp(part) {
 			return "", fmt.Errorf("artifacts: invalid artifact name %q: that shape is reserved for the store's temporary files", name)
 		}
 	}
-	// The name is slash-separated whatever the platform: it is what List reports
-	// (relName) and what a caller passed, so Get and Create must not hand it
-	// back as "lessons\\a.md" on Windows.
-	return filepath.ToSlash(clean), nil
+	return clean, nil
 }
 
 // metaSuffix is appended to an artifact's name to give its metadata file.
@@ -286,10 +263,10 @@ func (s *Store) checkAliases(clean string) error {
 // (".<base>.<16 hex>.tmp"): a crash between create and publish leaves one, and
 // it is not an artifact.
 func isStoreTemp(name string) bool {
-	if !strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".tmp") {
+	if !strings.HasPrefix(name, ".") || len(name) <= len(".tmp") || !strings.EqualFold(name[len(name)-len(".tmp"):], ".tmp") {
 		return false
 	}
-	stem := strings.TrimSuffix(name, ".tmp")
+	stem := name[:len(name)-len(".tmp")]
 	i := strings.LastIndex(stem, ".")
 	if i <= 0 || len(stem)-i-1 != 16 {
 		return false

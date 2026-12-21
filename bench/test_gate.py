@@ -277,14 +277,24 @@ check("check_degeneracy rejects unknown gate_profile", bad_profile_rejected)
 replay_base_path = os.path.join(HERE, "ci", "replay-baseline.json")
 with open(replay_base_path, encoding="utf-8") as f:
     replay_doc = json.load(f)
-g_replay_stoch = gate_mod.evaluate_regression_gate(replay_doc, replay_doc, gate_profile="stochastic")
+g_replay_stoch = gate_mod.evaluate_regression_gate(replay_doc, replay_doc)
 check("replay-baseline.json fails closed under default stochastic profile",
-      g_replay_stoch["passed"] is False
+      g_replay_stoch["gate_profile"] == "stochastic"
+      and g_replay_stoch["passed"] is False
       and "degenerate_interval" in g_replay_stoch["failure_reasons"],
       str(g_replay_stoch))
+g_replay_strict = gate_mod.evaluate_regression_gate(
+    replay_doc, replay_doc, gate_profile="replay", strict_degeneracy=True
+)
+check("strict_degeneracy=True overrides explicit gate_profile='replay' to stochastic",
+      g_replay_strict["gate_profile"] == "stochastic"
+      and g_replay_strict["passed"] is False
+      and "degenerate_interval" in g_replay_strict["failure_reasons"],
+      str(g_replay_strict))
 g_replay_ok = gate_mod.evaluate_regression_gate(replay_doc, replay_doc, gate_profile="replay")
 check("replay-baseline.json passes under replay profile",
-      g_replay_ok["passed"] is True
+      g_replay_ok["gate_profile"] == "replay"
+      and g_replay_ok["passed"] is True
       and bool(g_replay_ok["allowed_degenerate_intervals"]),
       str(g_replay_ok))
 

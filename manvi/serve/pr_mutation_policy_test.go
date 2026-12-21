@@ -60,6 +60,17 @@ func TestPostureHostDoesNotDemoteRemotePRMutations(t *testing.T) {
 		"GH.EXE pr merge 12",
 		`'C:\Tools\GH.EXE' pr -R acme/gitpulse close 12`,
 		"/usr/bin/env -i -u GH_HOST -- gh.exe pr --repo acme/gitpulse merge 12",
+		// V2-27 through V2-33: bundled short flags, enqueuePullRequest, dotless GHE host, and mutating subcommands
+		"gh api -sX PUT repos/acme/gitpulse/pulls/1/merge",
+		`gh api -sf query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }' graphql`,
+		`gh api https://ghe/api/graphql -f query='mutation { enqueuePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		"gh pr edit 7 --title updated",
+		"gh pr reopen 7",
+		"gh pr review 7 --approve",
+		"gh pr ready 7",
+		"gh issue edit 7 --title updated",
+		"gh issue reopen 7",
+		"gh api -X POST repos/acme/gitpulse/pulls/7/reviews -f event=APPROVE",
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command: cmd,

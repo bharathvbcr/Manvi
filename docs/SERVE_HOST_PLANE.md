@@ -972,3 +972,11 @@ Hosts that do not want provider API keys in `manvi serve`'s process environment 
 3. `manvi` reads the descriptor once at startup, closes it, unsets `MANVI_CREDENTIAL_FD`, keeps the credential in memory only, and exits non-zero without echoing the payload if it is malformed or names an unsupported key. Child processes never inherit provider credentials (`withholds_provider_credentials: true` and `withheld_provider_env` in `hello`).
 
 See [Child processes](CLI_AND_CONFIGURATION.md#child-processes) for the full credential-withholding and `MANVI_CREDENTIAL_FD` contract.
+
+### Ephemeral credential broker handoff (`MANVI_CRED_BROKER_FD`)
+
+Host launchers that supply a per-VM ephemeral credential broker on Unix should pass an authenticated, pre-connected Unix socketpair descriptor (`>= 3`) via `MANVI_CRED_BROKER_FD` instead of a filesystem socket path (`MANVI_CRED_BROKER_SOCKET`) and role token (`MANVI_CRED_BROKER_TOKEN`):
+
+1. Create a `socketpair(AF_UNIX, SOCK_STREAM)` in the launcher, bind the server end to the broker session/role out-of-band, and pass the client end (`>= 3`) to `manvi` via `MANVI_CRED_BROKER_FD`.
+2. At startup, `manvi` enforces `FD_CLOEXEC` on the inherited descriptor before duplicating it, closes the raw descriptor on both success and failure, verifies `FD_CLOEXEC` on the active connection, and unsets all six `MANVI_CRED_BROKER_*` and `WAYLODE_CRED_BROKER_*` variables (which are also stripped by `manvi/childenv` and `manvi/sandbox`).
+3. `MANVI_CRED_BROKER_FD` takes precedence over `MANVI_CRED_BROKER_SOCKET`. Legacy socket-path handoff emits a deprecation warning during migration and can be refused fail-closed by setting `MANVI_CRED_BROKER_FD_ONLY=1`.
