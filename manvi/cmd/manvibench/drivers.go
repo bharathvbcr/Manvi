@@ -262,6 +262,9 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 	case "codex":
 		return &CodexDriver{Binary: pick(os.Getenv("MANVIBENCH_CODEX_BIN"), "codex")}, nil
 	case "opencode":
+		// opencode-ai v1.19.6 configures custom local OpenAI-compatible
+		// endpoints via OPENCODE_CONFIG_CONTENT rather than a --base-url CLI
+		// flag.
 		return &GenericCLIDriver{
 			DriverName: "opencode",
 			Binary:     pick(os.Getenv("MANVIBENCH_OPENCODE_BIN"), "opencode"),
@@ -269,7 +272,6 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 				HelpArgs: []string{"run", "--help"},
 				RequiredTokens: [][]string{
 					{"--model", "-m"},
-					{"--base-url"},
 				},
 				OptionalTokens: map[string][]string{
 					"json_output": {"--format", "--output-format", "--json"},
@@ -281,11 +283,13 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 			},
 			BuildArgsWithCaps: func(req EpisodeRequest, prompt string, caps ProbedCapabilities) ([]string, *ParameterParity) {
 				args := []string{"run"}
+				baseURL := effectiveLocalBaseURL(req)
 				if req.Model != "" {
-					args = append(args, "--model", req.Model)
-				}
-				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
-					args = append(args, "--base-url", baseURL)
+					model := req.Model
+					if baseURL != "" && !strings.Contains(model, "/") {
+						model = "local/" + model
+					}
+					args = append(args, "--model", model)
 				}
 				var parity *ParameterParity
 				args, parity = appendProbedPeerFlags(args, req, caps, nil)
@@ -293,12 +297,19 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 			},
 			BuildEnv: func(req EpisodeRequest) []string {
 				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
-					return []string{"OPENAI_BASE_URL=" + baseURL}
+					env := []string{"OPENAI_BASE_URL=" + baseURL}
+					if cfgJSON, err := buildOpencodeConfigContent(baseURL, req.Model); err == nil && cfgJSON != "" {
+						env = append(env, "OPENCODE_CONFIG_CONTENT="+cfgJSON)
+					}
+					return env
 				}
 				return nil
 			},
 		}, nil
 	case "openhands":
+		// OpenHands headless mode receives local OpenAI-compatible endpoint and
+		// model wiring via LLM_BASE_URL and LLM_MODEL environment variables
+		// rather than --base-url / --model CLI flags.
 		return &GenericCLIDriver{
 			DriverName: "openhands",
 			Binary:     pick(os.Getenv("MANVIBENCH_OPENHANDS_BIN"), "openhands"),
@@ -306,9 +317,7 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 				HelpArgs: []string{"--help"},
 				RequiredTokens: [][]string{
 					{"--headless"},
-					{"--model"},
-					{"--base-url"},
-					{"--task"},
+					{"--task", "-t"},
 				},
 				OptionalTokens: map[string][]string{
 					"json_output": {"--json", "--output-format", "--format"},
@@ -320,24 +329,26 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 			},
 			BuildArgsWithCaps: func(req EpisodeRequest, prompt string, caps ProbedCapabilities) ([]string, *ParameterParity) {
 				args := []string{"--headless"}
-				if req.Model != "" {
-					args = append(args, "--model", req.Model)
-				}
-				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
-					args = append(args, "--base-url", baseURL)
-				}
 				var parity *ParameterParity
 				args, parity = appendProbedPeerFlags(args, req, caps, nil)
 				return append(args, "--task="+prompt), parity
 			},
 			BuildEnv: func(req EpisodeRequest) []string {
-				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
-					return []string{
-						"LLM_BASE_URL=" + baseURL,
-						"OPENAI_BASE_URL=" + baseURL,
-					}
+				baseURL := effectiveLocalBaseURL(req)
+				var env []string
+				if baseURL != "" {
+					env = append(env,
+						"LLM_BASE_URL="+baseURL,
+						"OPENAI_BASE_URL="+baseURL,
+					)
 				}
-				return nil
+				if model := strings.TrimSpace(req.Model); model != "" {
+					if baseURL != "" && !strings.Contains(model, "/") {
+						model = "openai/" + model
+					}
+					env = append(env, "LLM_MODEL="+model)
+				}
+				return env
 			},
 		}, nil
 	case "swe-agent":
@@ -350,6 +361,7 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 					{"--agent.model.name"},
 					{"--agent.model.api_base"},
 					{"--problem_statement.text"},
+					{"--env.repo.path"},
 				},
 				OptionalTokens: map[string][]string{
 					"json_output": {"--output_format", "--output-format", "--json"},
@@ -366,6 +378,9 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 				}
 				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
 					args = append(args, "--agent.model.api_base", baseURL)
+				}
+				if ws := strings.TrimSpace(req.SandboxDir); ws != "" {
+					args = append(args, "--env.repo.path="+ws)
 				}
 				var parity *ParameterParity
 				args, parity = appendProbedPeerFlags(args, req, caps, nil)
@@ -2386,6 +2401,45 @@ func effectiveLocalBaseURL(req EpisodeRequest) string {
 		return b
 	}
 	return strings.TrimSpace(req.ResolvedLocal.BaseURL)
+}
+
+// buildOpencodeConfigContent returns the JSON payload for OPENCODE_CONFIG_CONTENT
+// configuring an OpenAI-compatible "local" provider pointing at baseURL so
+// opencode-ai v1.19.6+ targets the local endpoint without a --base-url CLI flag.
+func buildOpencodeConfigContent(baseURL, model string) (string, error) {
+	url := strings.TrimSpace(baseURL)
+	if url == "" {
+		return "", nil
+	}
+	modelID := strings.TrimSpace(model)
+	modelID = strings.TrimPrefix(modelID, "local/")
+	if modelID == "" {
+		modelID = "local"
+	}
+	payload := map[string]any{
+		"$schema": "https://opencode.ai/config.json",
+		"provider": map[string]any{
+			"local": map[string]any{
+				"npm":  "@ai-sdk/openai-compatible",
+				"name": "Local",
+				"options": map[string]any{
+					"baseURL": url,
+					"apiKey":  "local",
+				},
+				"models": map[string]any{
+					modelID: map[string]any{
+						"name": modelID,
+					},
+				},
+			},
+		},
+		"model": "local/" + modelID,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 // writePiLocalConfig writes an ephemeral models.json inside <privateTmpDir>/pi-agent
