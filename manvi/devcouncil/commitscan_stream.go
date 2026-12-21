@@ -603,7 +603,9 @@ func cleanAssignedValue(raw string) string {
 }
 
 // stripUnquotedComment returns s up to the first `#` outside single or double
-// quotes. Backslash escapes are honoured inside double quotes.
+// quotes that is at index 0 or preceded by a space or tab, matching POSIX shell
+// and standard dotenv inline comment rules. Backslash escapes are honoured
+// inside double quotes.
 func stripUnquotedComment(s string) string {
 	var quote byte
 	escaped := false
@@ -625,7 +627,9 @@ func stripUnquotedComment(s string) string {
 		case '"', '\'':
 			quote = c
 		case '#':
-			return s[:i]
+			if i == 0 || s[i-1] == ' ' || s[i-1] == '\t' {
+				return s[:i]
+			}
 		}
 	}
 	return s
