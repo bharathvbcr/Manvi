@@ -128,12 +128,27 @@ func TestDevPostureIsRestatedOnEverySessionStart(t *testing.T) {
 	}
 }
 
-func TestSessionStartAdvertisesRepositoryQuickActions(t *testing.T) {
+func TestSessionStartOmitsStaticQuickGuideAndEmptyScreenShowsIt(t *testing.T) {
 	e := &Entry{Event: ui.Event{Kind: ui.KindSessionStart, Posture: "strict", Model: "some-model"}}
 	got := lineText(e.Lines(Dark(), 120))
-	for _, want := range []string{"Quick:", "/pull", "/push", "/issues", "Ctrl+P", "palette"} {
-		if !strings.Contains(got, want) {
-			t.Errorf("session guide omitted %q:\n%s", want, got)
+	for _, unwanted := range []string{"Quick:", "/pull", "/push", "/issues", "Ctrl+P", "palette"} {
+		if strings.Contains(got, unwanted) {
+			t.Errorf("KindSessionStart must not render static quick guide %q:\n%s", unwanted, got)
+		}
+	}
+	if !strings.Contains(got, "strict") || !strings.Contains(got, "some-model") {
+		t.Errorf("KindSessionStart must retain posture and model:\n%s", got)
+	}
+
+	// Empty-session guidance still advertises the quick commands and palette.
+	a := NewApp(Dark(), nil)
+	a.fx = false
+	buf := render.NewBuffer(100, 24)
+	a.Draw(buf)
+	empty := rectString(buf, render.Rect{X: 0, Y: 0, W: 100, H: 24})
+	for _, want := range []string{"Quick:", "/pull", "/push", "/issues", "/doctor", "/tools", "ctrl+p"} {
+		if !strings.Contains(empty, want) {
+			t.Errorf("empty-session guidance omitted %q:\n%s", want, empty)
 		}
 	}
 }

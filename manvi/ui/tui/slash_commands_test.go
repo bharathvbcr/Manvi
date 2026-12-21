@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -529,6 +531,32 @@ func TestToggleUICommandsExplicitOnOffBareHelpAndInvalid(t *testing.T) {
 			state:     func(a *App) bool { return a.Current().Inspector.Open },
 			reset:     func(a *App, v bool) { a.Current().Inspector.Open = v },
 		},
+		{
+			invoked:   "verbose",
+			canonical: "verbose",
+			state:     func(a *App) bool { return a.Current().Scroll.Verbosity == VerbosityVerbose },
+			reset: func(a *App, v bool) {
+				if v {
+					a.Current().Scroll.Verbosity = VerbosityVerbose
+				} else {
+					a.Current().Scroll.Verbosity = VerbosityQuiet
+				}
+			},
+		},
+		{
+			// /quiet is the inverse of /verbose: its state is quiet mode, so
+			// "on" means routine notices are hidden.
+			invoked:   "quiet",
+			canonical: "quiet",
+			state:     func(a *App) bool { return a.Current().Scroll.Verbosity == VerbosityQuiet },
+			reset: func(a *App, v bool) {
+				if v {
+					a.Current().Scroll.Verbosity = VerbosityQuiet
+				} else {
+					a.Current().Scroll.Verbosity = VerbosityVerbose
+				}
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -605,5 +633,55 @@ func TestToggleUICommandsExplicitOnOffBareHelpAndInvalid(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestQuietIsTheInverseOfVerbose pins every form of the two commands against
+// the transcript's verbosity itself, from both starting states: /quiet on hides
+// routine notices and /quiet off shows them, the opposite of /verbose on and
+// off, and a bare command of either kind flips whichever mode is in force.
+func TestQuietIsTheInverseOfVerbose(t *testing.T) {
+	cases := []struct {
+		command string
+		args    string
+		from    Verbosity
+		want    Verbosity
+	}{
+		{"quiet", "on", VerbosityVerbose, VerbosityQuiet},
+		{"quiet", "on", VerbosityQuiet, VerbosityQuiet},
+		{"quiet", "off", VerbosityVerbose, VerbosityVerbose},
+		{"quiet", "off", VerbosityQuiet, VerbosityVerbose},
+		{"quiet", "", VerbosityVerbose, VerbosityQuiet},
+		{"quiet", "", VerbosityQuiet, VerbosityVerbose},
+		{"verbose", "on", VerbosityVerbose, VerbosityVerbose},
+		{"verbose", "on", VerbosityQuiet, VerbosityVerbose},
+		{"verbose", "off", VerbosityVerbose, VerbosityQuiet},
+		{"verbose", "off", VerbosityQuiet, VerbosityQuiet},
+		{"verbose", "", VerbosityVerbose, VerbosityQuiet},
+		{"verbose", "", VerbosityQuiet, VerbosityVerbose},
+	}
+	for _, tc := range cases {
+		name := "/" + tc.command
+		if tc.args != "" {
+			name += " " + tc.args
+		}
+		t.Run(strings.TrimSpace(fmt.Sprintf("%s %s from %v", tc.command, tc.args, tc.from)), func(t *testing.T) {
+			a := newSlashTestApp()
+			a.Current().Scroll.Verbosity = tc.from
+			if effects := a.runCommand(tc.command, tc.args); len(effects) != 0 {
+				t.Fatalf("%s returned effects %#v; it is answered by the UI", name, effects)
+			}
+			if got := a.Current().Scroll.Verbosity; got != tc.want {
+				t.Fatalf("%s from %v left verbosity %v, want %v", name, tc.from, got, tc.want)
+			}
+		})
+	}
+
+	spec, ok := uiCommandSpec("quiet")
+	if !ok || spec.Name != "quiet" {
+		t.Fatalf("/quiet resolves to %+v (found %v), want its own row: as an alias its usage line would be /verbose's", spec, ok)
+	}
+	if verbose, _ := uiCommandSpec("verbose"); slices.Contains(verbose.Aliases, "quiet") {
+		t.Fatal("/quiet is an alias of /verbose; an alias is a second spelling, and /quiet means the opposite")
 	}
 }

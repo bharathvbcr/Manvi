@@ -1173,6 +1173,17 @@ func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *
 	if st.TaskID != "" {
 		kv("Lease", st.TaskID, th.Status(StatusInfo))
 	}
+	if st.IndexDetail != "" {
+		kv("Index", sanitizeHeaderPath(st.IndexDetail), th.Muted())
+	} else if st.IndexHealth != "" {
+		kv("Index", sanitizeHeaderPath(st.IndexHealth), th.Muted())
+	}
+	if st.StatelessReasoning != "" {
+		kv("Reasoning", "stateless ("+sanitizeHeaderPath(st.StatelessReasoning)+")", th.Subtle())
+	}
+	if v.Scroll != nil {
+		kv("Transcript", v.Scroll.Verbosity.String(), th.Subtle())
+	}
 	kv("Tokens", fmt.Sprintf("%s in / %s out", groupDigits(st.InputTokens), groupDigits(st.OutputTokens)), th.Muted())
 
 	strict, why := st.StrictSummary()
