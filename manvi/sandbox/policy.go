@@ -765,6 +765,13 @@ func (w *WrappedCommand) Close() error {
 	return firstErr
 }
 
+// Cleanup closes any inherited file descriptors and runs any cleanup hooks
+// attached to w (such as removing a per-run private Landlock temporary
+// directory). It is an idempotent alias for Close.
+func (w *WrappedCommand) Cleanup() error {
+	return w.Close()
+}
+
 // WrapCommand wraps argv in the host's fallback OS sandbox for workspace-level
 // isolation. It fails closed if the host launcher is missing, if the OS is
 // unsupported, or if spec.Provider already owns a native sandbox.
