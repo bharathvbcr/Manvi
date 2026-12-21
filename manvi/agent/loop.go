@@ -33,6 +33,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -496,6 +497,12 @@ type Loop struct {
 	// fallback on one turn never silently narrows later turns. Atomic because
 	// Loop.Draft may inspect schemas concurrently with Loop.Run.
 	turnCoreToolsOnly atomic.Bool
+	// turnPinnedTools holds sorted tool names pinned for the remainder of the
+	// current turn when malformed-call recovery narrows to core tools, so
+	// actively retried extended tools stay offered during retry. Reset at the
+	// start of each Run alongside turnCoreToolsOnly. Atomic because
+	// Loop.Draft may inspect schemas concurrently with Loop.Run.
+	turnPinnedTools atomic.Pointer[[]string]
 	// calib corrects the token estimator against the counts the server
 	// reports, so the budget converges on the tokenizer's answer instead of a
 	// heuristic's.
@@ -1477,7 +1484,7 @@ func malformedAssistantPlaceholder(malformed []llm.MalformedCall) string {
 // it, as a user message rather than a tool result: a tool result must name a
 // call id the assistant message actually contains, and a call that could not be
 // reconstructed was never surfaced as one.
-func (l *Loop) reportMalformed(ctx context.Context, response llm.Response, narrowedNow bool) error {
+func (l *Loop) reportMalformed(ctx context.Context, response llm.Response, narrowedNow bool, retainedPinned []string) error {
 	var b strings.Builder
 	b.WriteString("Your last message contained tool call(s) this harness could not read:\n")
 	for _, m := range response.Malformed {
@@ -1494,7 +1501,7 @@ func (l *Loop) reportMalformed(ctx context.Context, response llm.Response, narro
 		b.WriteString("\nSend the call again in full.")
 	}
 	if narrowedNow {
-		b.WriteString(" Available tools have been narrowed to core tools for the rest of this turn to reduce schema size.")
+		b.WriteString(" " + toolNarrowingNotice(retainedPinned))
 	}
 
 	if err := l.recordMalformedEvents(response); err != nil {
@@ -1521,8 +1528,78 @@ func (l *Loop) reportMalformed(ctx context.Context, response llm.Response, narro
 	return err
 }
 
+func toolNarrowingNotice(retained []string) string {
+	const base = "Available tools have been narrowed to core tools for the rest of this turn to reduce schema size."
+	if len(retained) == 0 {
+		return base
+	}
+	return base + " Retained retried tool(s): " + strings.Join(retained, ", ") + "."
+}
+
+func (l *Loop) reportToolNarrowing(retained []string) error {
+	_, err := l.log.Append(session.UserMessage, session.MessageData{
+		Message: llm.Message{
+			Role:    llm.RoleUser,
+			Content: []llm.ContentBlock{llm.TextBlock{Text: toolNarrowingNotice(retained)}},
+		},
+		Origin: session.OriginHarness,
+	})
+	return err
+}
+
 func (l *Loop) coreToolsOnly() bool {
 	return l.cfg.CoreToolsOnly || l.turnCoreToolsOnly.Load()
+}
+
+func (l *Loop) setTurnPinnedTools(names []string) {
+	if len(names) == 0 {
+		l.turnPinnedTools.Store(nil)
+		return
+	}
+	uniq := make(map[string]struct{}, len(names))
+	pinned := make([]string, 0, len(names))
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		if _, seen := uniq[name]; seen {
+			continue
+		}
+		uniq[name] = struct{}{}
+		pinned = append(pinned, name)
+	}
+	if len(pinned) == 0 {
+		l.turnPinnedTools.Store(nil)
+		return
+	}
+	sort.Strings(pinned)
+	l.turnPinnedTools.Store(&pinned)
+}
+
+func (l *Loop) turnPinnedToolNames() []string {
+	// Never bypass a statically configured CoreToolsOnly restriction.
+	if l.cfg.CoreToolsOnly || !l.turnCoreToolsOnly.Load() {
+		return nil
+	}
+	p := l.turnPinnedTools.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+func retainedPinnedToolNames(offered []llm.ToolSchema, pinned []string) []string {
+	if len(pinned) == 0 || len(offered) == 0 {
+		return nil
+	}
+	offeredSet := schemaNames(offered)
+	retained := make([]string, 0, len(pinned))
+	for _, name := range pinned {
+		if _, ok := offeredSet[name]; ok {
+			retained = append(retained, name)
+		}
+	}
+	return retained
 }
 
 func (l *Loop) schemas() []llm.ToolSchema {
@@ -1530,14 +1607,15 @@ func (l *Loop) schemas() []llm.ToolSchema {
 		return nil
 	}
 	coreOnly := l.coreToolsOnly()
+	pinned := l.turnPinnedToolNames()
 	if l.tools.IsDynamic() {
 		switch {
 		case l.cfg.ReadOnly && coreOnly:
-			return l.tools.ActiveCoreReadOnlySchemas()
+			return l.tools.ActiveCoreReadOnlySchemasWithPinned(pinned)
 		case l.cfg.ReadOnly:
 			return l.tools.ActiveReadOnlySchemas()
 		case coreOnly:
-			return l.tools.ActiveCoreSchemas()
+			return l.tools.ActiveCoreSchemasWithPinned(pinned)
 		default:
 			return l.tools.ActiveSchemas()
 		}
@@ -1554,16 +1632,17 @@ func (l *Loop) declarableSchemas() []llm.ToolSchema {
 		return nil
 	}
 	coreOnly := l.coreToolsOnly()
+	pinned := l.turnPinnedToolNames()
 	switch {
 	case l.cfg.ReadOnly && coreOnly:
-		return l.tools.CoreReadOnlySchemas()
+		return l.tools.CoreReadOnlySchemasWithPinned(pinned)
 	case l.cfg.ReadOnly && l.tools.IsDynamic():
 		// Inactive tools are declared too: activation widens the offered set.
 		return l.tools.ReadOnlySchemas()
 	case l.cfg.ReadOnly:
 		return l.tools.ActiveReadOnlySchemas()
 	case coreOnly:
-		return l.tools.CoreSchemas()
+		return l.tools.CoreSchemasWithPinned(pinned)
 	case l.tools.IsDynamic():
 		return l.tools.Schemas()
 	default:
@@ -1777,6 +1856,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// Reset turn-scoped fallback state and create a fresh per-turn
 	// malformed-call recovery controller.
 	l.turnCoreToolsOnly.Store(false)
+	l.setTurnPinnedTools(nil)
 	malformedCtrl := newMalformedController(l.cfg.MaxMalformedRetries, l.cfg.MaxMalformedTotal)
 	// emptyBounced tracks whether this turn has already bounced once for an
 	// empty-answer response (whether via a TurnStopping listener or the loop's
@@ -1989,14 +2069,18 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 				break
 			}
 			narrowedNow := false
+			var retainedPinned []string
 			if malformedDecision.narrowTools {
 				before := len(l.schemas())
+				l.setTurnPinnedTools(tally.schemaErrorTools)
 				l.turnCoreToolsOnly.Store(true)
-				after := len(l.schemas())
+				afterSchemas := l.schemas()
+				after := len(afterSchemas)
 				malformedCtrl.markNarrowed()
 				if after < before {
 					narrowedNow = true
 					out.ToolSurfaceNarrowed = true
+					retainedPinned = retainedPinnedToolNames(afterSchemas, l.turnPinnedToolNames())
 					if _, err := l.log.Append(session.MalformedRecovery, session.MalformedRecoveryData{
 						Action:      malformedActionNarrow,
 						Consecutive: malformedDecision.consecutive,
@@ -2008,16 +2092,22 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 					}
 				} else {
 					l.turnCoreToolsOnly.Store(false)
+					l.setTurnPinnedTools(nil)
 				}
 			}
 			if len(response.Malformed) > 0 {
-				if err := l.reportMalformed(ctx, response, narrowedNow); err != nil {
+				if err := l.reportMalformed(ctx, response, narrowedNow, retainedPinned); err != nil {
 					return out, err
 				}
 				if err := l.endStep(); err != nil {
 					return out, err
 				}
 				continue
+			}
+			if narrowedNow {
+				if err := l.reportToolNarrowing(retainedPinned); err != nil {
+					return out, err
+				}
 			}
 		}
 
@@ -2496,6 +2586,21 @@ type stepTally struct {
 	// validation before handler execution, so Loop.Run feeds them into
 	// malformedCtrl alongside adapter-level malformed calls.
 	schemaErrors int
+	// schemaErrorTools records the names of tools that returned SchemaError in
+	// this step so Stage 2 core narrowing can pin actively retried tools.
+	schemaErrorTools []string
+}
+
+func (t *stepTally) recordSchemaErrorTool(name string) {
+	if name == "" {
+		return
+	}
+	for _, existing := range t.schemaErrorTools {
+		if existing == name {
+			return
+		}
+	}
+	t.schemaErrorTools = append(t.schemaErrorTools, name)
 }
 
 // dispatchCalls runs one response's tool calls, overlapping non-conflicting
@@ -2567,6 +2672,7 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 		if ctx.Err() == nil {
 			if result.SchemaError {
 				tally.schemaErrors++
+				tally.recordSchemaErrorTool(call.Name)
 			}
 			if result.IsError {
 				l.containerBreaker.observeFailure()
@@ -2590,6 +2696,7 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 	})
 	if result.SchemaError {
 		tally.schemaErrors++
+		tally.recordSchemaErrorTool(call.Name)
 	}
 	l.account(out, tally, call.Name, call.Arguments, result)
 	return result, nil
