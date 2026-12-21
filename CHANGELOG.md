@@ -108,6 +108,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts (Waylode) validate `contract_package_version` and `contract_manifest_digest` from `hello`, rejecting mismatched contract bundles while emitting a compatibility warning for legacy builds that omit both fields.
 - [waylode, serve] Syncs the DevCouncil pin to acefac118b49 (with go 1.27.0 language floor and toolchain go1.27.5) and adopts DevCouncil's v2 DevMapCompletenessEnvelope contract in PR review. `completeness_envelope.walk_incomplete` changes from `bool` to nullable `string`, `parsePRBlastExtras` fails closed on JSON decode errors, and walk-incomplete reasons are surfaced (secret-path sanitized) in `coverage_gaps`.
   - Migration: Hosts that vendor contracts/serve.ops.schema.json (Waylode): re-vendor serve.ops.schema.json and CHECKSUMS, and accept nullable string values for `completeness_envelope.walk_incomplete` (v2 schema).
+- [waylode, serve] Add structured `cause` field (`pressure`, `sensor_unavailable`, `mixed`) to `hosttelemetry.Observation`, `HostResourceStatusResult`, and `HostResourceDirectivesResult`, unify memguard/Forge admission formatting with sanitized cache errors, and add `pressure_held`, `hold_reason`, and `hold_deadline` with a bounded hold budget to `ManagedContinueResult`.
+  - Migration: All new JSON fields (`cause`, `pressure_held`, `hold_reason`, `hold_deadline`) are additive and optional (`omitempty`); older clients ignoring unknown fields remain compatible.
+  - Migration: Update any client parsing memguard E_BUSY refusal strings to expect `warning`/`critical` labels without raw `level=%d` and operation-specific wording for launches, continuations, and Mavi sessions.
 
 ### Added
 

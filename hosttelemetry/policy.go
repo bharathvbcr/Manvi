@@ -16,6 +16,17 @@ const (
 	TierSevere   Tier = "severe"
 )
 
+// EscalationCause distinguishes whether a non-clear Observation tier is driven
+// by resource pressure thresholds, unreadable sensors, or both.
+type EscalationCause string
+
+const (
+	EscalationCauseNone              EscalationCause = ""
+	EscalationCausePressure          EscalationCause = "pressure"
+	EscalationCauseSensorUnavailable EscalationCause = "sensor_unavailable"
+	EscalationCauseMixed             EscalationCause = "mixed"
+)
+
 // Rank returns a numeric severity rank (0=clear, 1=elevated, 2=severe).
 func (t Tier) Rank() int {
 	switch t {
@@ -318,20 +329,22 @@ type governorSample struct {
 
 // Observation is the stateful output of Governor.Observe.
 type Observation struct {
-	Tier     Tier      `json:"tier"`
-	RawTier  Tier      `json:"raw_tier"`
-	Readings []Reading `json:"readings"`
-	Reasons  []string  `json:"reasons,omitempty"`
-	Missing  []string  `json:"missing,omitempty"`
+	Tier     Tier            `json:"tier"`
+	RawTier  Tier            `json:"raw_tier"`
+	Cause    EscalationCause `json:"cause,omitempty"`
+	Readings []Reading       `json:"readings"`
+	Reasons  []string        `json:"reasons,omitempty"`
+	Missing  []string        `json:"missing,omitempty"`
 }
 
 // Governor applies TierPolicy classification together with missing-sensor
 // escalation and 3-sample enter / 5-sample exit hysteresis.
 type Governor struct {
-	policy  TierPolicy
-	cur     Tier
-	hist    []governorSample
-	sensors map[string]*sensorHistory
+	policy   TierPolicy
+	cur      Tier
+	curCause EscalationCause
+	hist     []governorSample
+	sensors  map[string]*sensorHistory
 }
 
 // NewGovernor constructs a Governor for policy (applying defaults to any
@@ -362,6 +375,13 @@ func (g *Governor) Observe(snap HostSnapshot) Observation {
 	readings := cls.Readings
 	missing := cls.Missing
 
+	pressureTier := TierClear
+	for _, rd := range readings {
+		if !rd.Missing && rd.Tier.Rank() > pressureTier.Rank() {
+			pressureTier = rd.Tier
+		}
+	}
+
 	missReasons, missSevere := g.escalateMissingSensors(readings, missing)
 	if missSevere {
 		rawTier = TierSevere
@@ -370,13 +390,59 @@ func (g *Governor) Observe(snap HostSnapshot) Observation {
 		reasons = append(missReasons, reasons...)
 	}
 	tier := g.observeTier(rawTier, len(missing) == 0)
+	cause := g.updateCause(tier, rawTier, pressureTier, len(missing) > 0, missSevere)
 	return Observation{
 		Tier:     tier,
 		RawTier:  rawTier,
+		Cause:    cause,
 		Readings: readings,
 		Reasons:  reasons,
 		Missing:  missing,
 	}
+}
+
+func escalationCauseForTier(target, pressureTier Tier, hasMissing, missSevere bool) EscalationCause {
+	switch target {
+	case TierSevere:
+		hasPressure := pressureTier == TierSevere
+		switch {
+		case hasPressure && missSevere:
+			return EscalationCauseMixed
+		case missSevere:
+			return EscalationCauseSensorUnavailable
+		case hasPressure:
+			return EscalationCausePressure
+		default:
+			return EscalationCauseNone
+		}
+	case TierElevated:
+		hasPressure := pressureTier.Rank() >= TierElevated.Rank()
+		switch {
+		case hasPressure && hasMissing:
+			return EscalationCauseMixed
+		case hasMissing:
+			return EscalationCauseSensorUnavailable
+		case hasPressure:
+			return EscalationCausePressure
+		default:
+			return EscalationCauseNone
+		}
+	default:
+		return EscalationCauseNone
+	}
+}
+
+func (g *Governor) updateCause(tier, rawTier, pressureTier Tier, hasMissing, missSevere bool) EscalationCause {
+	if tier == TierClear {
+		g.curCause = EscalationCauseNone
+		return g.curCause
+	}
+	if rawTier.Rank() >= tier.Rank() {
+		if c := escalationCauseForTier(tier, pressureTier, hasMissing, missSevere); c != EscalationCauseNone {
+			g.curCause = c
+		}
+	}
+	return g.curCause
 }
 
 func (g *Governor) escalateMissingSensors(readings []Reading, missing []string) (reasons []string, severe bool) {

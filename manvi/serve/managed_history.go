@@ -33,6 +33,7 @@ type runHistoryEntry struct {
 	turns                    int
 	maxTurns                 int
 	unresolved               bool
+	lastRefusal              *ContinueRefusal
 	receipts                 map[string]continueReceiptSnapshot
 	stalled                  bool
 	noProgressSteps          int
@@ -116,6 +117,14 @@ func snapshotJobHistory(job *managedJob) *runHistoryEntry {
 		entry.turns = c.turns
 		entry.maxTurns = 1 + c.max
 		entry.unresolved = c.unresolved
+		if c.lastRefusal != nil {
+			entry.lastRefusal = &ContinueRefusal{
+				RequestID: c.lastRefusalRequestID,
+				Code:      c.lastRefusal.Code,
+				Message:   c.lastRefusal.Message,
+				Retryable: c.lastRefusal.Retryable,
+			}
+		}
 		if len(c.receipts) > 0 {
 			entry.receipts = make(map[string]continueReceiptSnapshot, len(c.receipts))
 			for reqID, rc := range c.receipts {
@@ -296,6 +305,10 @@ func (h *runHistoryEntry) continueStatus() (ManagedContinueResult, error) {
 		State:    state,
 		Turn:     h.turns,
 		MaxTurns: h.maxTurns,
+	}
+	if h.lastRefusal != nil {
+		copied := *h.lastRefusal
+		res.LastRefusal = &copied
 	}
 	h.applyTelemetry(&res)
 	return res, nil

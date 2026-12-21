@@ -200,6 +200,10 @@ func (r *ManagedRunner) SetMemguardClient(c *MemguardClient) {
 // pressure and swap_hot are an immediate refusal here, while the steward only
 // reaches severe after its hysteresis.
 func (r *ManagedRunner) memguardAdmission() *Error {
+	return r.memguardAdmissionFor(AdmissionOpLaunch)
+}
+
+func (r *ManagedRunner) memguardAdmissionFor(op AdmissionOperation) *Error {
 	r.mu.Lock()
 	mg := r.memguard
 	forgeReader := r.forgeStatus
@@ -212,7 +216,7 @@ func (r *ManagedRunner) memguardAdmission() *Error {
 	// Forge-aware admission relaxes this gate, so it takes its own opt-in on
 	// top of offload itself; with offload alone the gate is exactly main's.
 	if !ForgeOffloadEnabled() || !ForgePressureAdmitEnabled() {
-		return mg.AdmissionError()
+		return mg.AdmissionErrorFor(op)
 	}
 	var st ForgeStatus
 	if forgeReader != nil {
@@ -224,7 +228,7 @@ func (r *ManagedRunner) memguardAdmission() *Error {
 		}
 		st = ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge)
 	}
-	err := mg.AdmissionErrorWithForge(st.Available, st.Reason)
+	err := mg.AdmissionErrorWithForgeFor(op, st.Available, st.Reason)
 	if err != nil && refresher != nil && !st.Available && st.StaleOrMissing {
 		lvl, swapHot, connected := mg.PressureState()
 		if connected && lvl < memguardPressureCritical && (lvl >= memguardPressureWarning || swapHot) {
@@ -386,17 +390,25 @@ func (r *ManagedRunner) SetResourceSteward(steward *HostResourceSteward) {
 }
 
 func (r *ManagedRunner) checkResourceAdmission() *Error {
-	return r.ResourceSteward().CheckAdmission()
+	return r.checkResourceAdmissionFor(AdmissionOpLaunch)
+}
+
+func (r *ManagedRunner) checkResourceAdmissionFor(op AdmissionOperation) *Error {
+	return r.ResourceSteward().CheckAdmissionFor(op)
 }
 
 // checkPressureAdmission enforces the unified Forge-aware Mac pressure
 // admission gate across managed launches, continuations, and Mavi sessions.
 // It never runs synchronous SSH probes and must be called without holding job.mu.
 func (r *ManagedRunner) checkPressureAdmission() *Error {
-	if err := r.memguardAdmission(); err != nil {
+	return r.checkPressureAdmissionFor(AdmissionOpLaunch)
+}
+
+func (r *ManagedRunner) checkPressureAdmissionFor(op AdmissionOperation) *Error {
+	if err := r.memguardAdmissionFor(op); err != nil {
 		return err
 	}
-	return r.checkResourceAdmission()
+	return r.checkResourceAdmissionFor(op)
 }
 
 type managedRun struct {

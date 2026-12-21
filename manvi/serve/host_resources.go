@@ -24,6 +24,17 @@ const (
 	ResourceTierSevere   ResourceTier = hosttelemetry.TierSevere
 )
 
+// EscalationCause distinguishes whether a non-clear host resource tier is
+// driven by resource pressure thresholds, unreadable sensors, or both.
+type EscalationCause = hosttelemetry.EscalationCause
+
+const (
+	EscalationCauseNone              EscalationCause = hosttelemetry.EscalationCauseNone
+	EscalationCausePressure          EscalationCause = hosttelemetry.EscalationCausePressure
+	EscalationCauseSensorUnavailable EscalationCause = hosttelemetry.EscalationCauseSensorUnavailable
+	EscalationCauseMixed             EscalationCause = hosttelemetry.EscalationCauseMixed
+)
+
 // Host resource directive codes emitted by the embedded steward.
 const (
 	// DirectiveThrottleConcurrency advises active agents to lower build/test
@@ -147,6 +158,7 @@ type HostResourceStatusResult struct {
 	Active         bool                    `json:"active"`
 	Tier           ResourceTier            `json:"tier"`
 	RawTier        ResourceTier            `json:"raw_tier"`
+	Cause          EscalationCause         `json:"cause,omitempty"`
 	Sample         HostResourceSample      `json:"sample"`
 	Readings       []HostResourceReading   `json:"readings"`
 	Reasons        []string                `json:"reasons,omitempty"`
@@ -160,6 +172,7 @@ type HostResourceStatusResult struct {
 // HostResourceDirectivesResult is host.resources.directives's cached inline answer.
 type HostResourceDirectivesResult struct {
 	Tier               ResourceTier            `json:"tier"`
+	Cause              EscalationCause         `json:"cause,omitempty"`
 	Directives         []HostResourceDirective `json:"directives"`
 	Codes              []string                `json:"codes,omitempty"`
 	Hint               string                  `json:"hint,omitempty"`
@@ -373,17 +386,21 @@ func formatDirectiveMessage(base string, reasons, flags []string, forgeStatus st
 	return b.String()
 }
 
-func directivesForTier(tier ResourceTier, reasons []string, forgeStatus string) ([]HostResourceDirective, []string, string, []string) {
+func directivesForTier(tier ResourceTier, cause EscalationCause, reasons []string, forgeStatus string) ([]HostResourceDirective, []string, string, []string) {
 	cleanReasons := sanitizeDirectiveReasons(reasons)
 	cleanForge := sanitizeDirectiveLine(forgeStatus)
 	switch tier {
 	case ResourceTierElevated:
 		const maxParallel = 1
 		flags := recommendedParallelFlags(maxParallel)
-		hint := formatDirectiveMessage(
-			"Host resource pressure is elevated; reduce build/test parallelism and avoid spawning extra concurrent tools.",
-			cleanReasons, flags, cleanForge,
-		)
+		baseHint := "Host resource pressure is elevated; reduce build/test parallelism and avoid spawning extra concurrent tools."
+		switch cause {
+		case EscalationCauseSensorUnavailable:
+			baseHint = "Host telemetry sensors are unavailable; reduce build/test parallelism and check host sensor health until readings recover."
+		case EscalationCauseMixed:
+			baseHint = "Host resource pressure is elevated and telemetry sensors are unavailable; reduce build/test parallelism and check host sensor health."
+		}
+		hint := formatDirectiveMessage(baseHint, cleanReasons, flags, cleanForge)
 		dirs := []HostResourceDirective{
 			{
 				Code:                   DirectiveThrottleConcurrency,
@@ -399,18 +416,22 @@ func directivesForTier(tier ResourceTier, reasons []string, forgeStatus string) 
 	case ResourceTierSevere:
 		const maxParallel = 1
 		flags := recommendedParallelFlags(maxParallel)
-		hint := formatDirectiveMessage(
-			"Host resource pressure is severe; new session launches are paused and active turns should minimize concurrency.",
-			cleanReasons, flags, cleanForge,
-		)
-		pauseMsg := formatDirectiveMessage(
-			"Host resource pressure is severe; new session launches are paused until pressure clears.",
-			cleanReasons, nil, cleanForge,
-		)
-		throttleMsg := formatDirectiveMessage(
-			"Host resource pressure is severe; minimize concurrency and avoid memory- or disk-intensive operations.",
-			cleanReasons, flags, cleanForge,
-		)
+		baseHint := "Host resource pressure is severe; new session launches are paused and active turns should minimize concurrency."
+		basePause := "Host resource pressure is severe; new session launches are paused until pressure clears."
+		baseThrottle := "Host resource pressure is severe; minimize concurrency and avoid memory- or disk-intensive operations."
+		switch cause {
+		case EscalationCauseSensorUnavailable:
+			baseHint = "Host telemetry sensors are unavailable; new session launches are paused fail-closed until sensor readings recover, and active turns should minimize concurrency."
+			basePause = "Host telemetry sensors are unavailable; new session launches are paused fail-closed until sensor readings recover."
+			baseThrottle = "Host telemetry sensors are unavailable; minimize concurrency and check host sensor health until readings recover."
+		case EscalationCauseMixed:
+			baseHint = "Host resource pressure is severe and telemetry sensors are unavailable; new session launches are paused and active turns should minimize concurrency."
+			basePause = "Host resource pressure is severe and telemetry sensors are unavailable; new session launches are paused until pressure and sensor health recover."
+			baseThrottle = "Host resource pressure is severe and telemetry sensors are unavailable; minimize concurrency and avoid memory- or disk-intensive operations."
+		}
+		hint := formatDirectiveMessage(baseHint, cleanReasons, flags, cleanForge)
+		pauseMsg := formatDirectiveMessage(basePause, cleanReasons, nil, cleanForge)
+		throttleMsg := formatDirectiveMessage(baseThrottle, cleanReasons, flags, cleanForge)
 		dirs := []HostResourceDirective{
 			{
 				Code:               DirectivePauseNewLaunches,
@@ -779,11 +800,12 @@ func (s *HostResourceSteward) Observe(sample HostResourceSample) HostResourceSta
 	obs := s.gov.Observe(snap)
 	sampleCopy := cloneSample(sample, obs.Missing)
 	cleanReasons := sanitizeDirectiveReasons(obs.Reasons)
-	directives, codes, hint, recFlags := directivesForTier(obs.Tier, cleanReasons, forgeStatus)
+	directives, codes, hint, recFlags := directivesForTier(obs.Tier, obs.Cause, cleanReasons, forgeStatus)
 	status := HostResourceStatusResult{
 		Active:         true,
 		Tier:           obs.Tier,
 		RawTier:        obs.RawTier,
+		Cause:          obs.Cause,
 		Sample:         sampleCopy,
 		Readings:       obs.Readings,
 		Reasons:        obs.Reasons,
@@ -792,6 +814,7 @@ func (s *HostResourceSteward) Observe(sample HostResourceSample) HostResourceSta
 	}
 	dirs := HostResourceDirectivesResult{
 		Tier:               obs.Tier,
+		Cause:              obs.Cause,
 		Directives:         directives,
 		Codes:              codes,
 		Hint:               hint,
@@ -880,8 +903,16 @@ func (s *HostResourceSteward) Directives() HostResourceDirectivesResult {
 
 // CheckAdmission returns a retryable E_BUSY error when the steward's current
 // tier is severe, pausing new managed and Mavi session launches until pressure
-// clears.
+// or sensor health recovers.
 func (s *HostResourceSteward) CheckAdmission() *Error {
+	return s.CheckAdmissionFor("")
+}
+
+// CheckAdmissionFor returns a retryable E_BUSY error tailored to op when the
+// steward's current tier is severe, using the structured EscalationCause from
+// hosttelemetry.Observation to distinguish sensor-unavailable escalations from
+// real resource pressure.
+func (s *HostResourceSteward) CheckAdmissionFor(op AdmissionOperation) *Error {
 	if s == nil || s.inactive {
 		return nil
 	}
@@ -908,12 +939,25 @@ func (s *HostResourceSteward) CheckAdmission() *Error {
 	}
 	s.mu.RLock()
 	tier := s.status.Tier
+	cause := s.status.Cause
 	reasons := slices.Clone(s.status.Reasons)
 	s.mu.RUnlock()
 	if tier != ResourceTierSevere {
 		return nil
 	}
-	msg := "host resource pressure is severe; new session launches are paused until pressure clears"
+	subject := "new session launches"
+	if op != "" {
+		subject = admissionOpSubject(op)
+	}
+	var msg string
+	switch cause {
+	case EscalationCauseSensorUnavailable:
+		msg = fmt.Sprintf("host telemetry sensors are unavailable; %s are paused fail-closed until sensor readings recover", subject)
+	case EscalationCauseMixed:
+		msg = fmt.Sprintf("host resource pressure is severe and telemetry sensors are unavailable; %s are paused until pressure and sensor health recover", subject)
+	default:
+		msg = fmt.Sprintf("host resource pressure is severe; %s are paused until pressure clears", subject)
+	}
 	if len(reasons) > 0 {
 		msg = fmt.Sprintf("%s (%s)", msg, strings.Join(reasons, "; "))
 	}
@@ -1007,6 +1051,7 @@ func cloneStatusResult(st HostResourceStatusResult) HostResourceStatusResult {
 		Active:         st.Active,
 		Tier:           st.Tier,
 		RawTier:        st.RawTier,
+		Cause:          st.Cause,
 		Sample:         cloneSample(st.Sample, st.Sample.Missing),
 		Readings:       readings,
 		Reasons:        slices.Clone(st.Reasons),
@@ -1018,6 +1063,7 @@ func cloneStatusResult(st HostResourceStatusResult) HostResourceStatusResult {
 func cloneDirectivesResult(d HostResourceDirectivesResult) HostResourceDirectivesResult {
 	return HostResourceDirectivesResult{
 		Tier:               d.Tier,
+		Cause:              d.Cause,
 		Directives:         cloneDirectives(d.Directives),
 		Codes:              slices.Clone(d.Codes),
 		Hint:               d.Hint,

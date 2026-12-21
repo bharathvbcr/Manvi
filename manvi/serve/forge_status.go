@@ -4,11 +4,13 @@ import (
 	"errors"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry"
@@ -90,6 +92,21 @@ func forgeUnavailable(reason string, fetched time.Time, tier string) ForgeStatus
 	return ForgeStatus{Available: false, Reason: reason, FetchedAt: fetched, Tier: tier}
 }
 
+func sanitizeForgeCacheReadError(err error) string {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "forge status cache missing"
+	case errors.Is(err, os.ErrPermission):
+		return "forge status cache permission denied"
+	case errors.Is(err, errHostStateTooLarge):
+		return "forge status cache exceeds size limit"
+	case errors.Is(err, errHostStateUntrusted), errors.Is(err, syscall.ELOOP):
+		return "forge status cache untrusted"
+	default:
+		return "forge status cache unreadable"
+	}
+}
+
 // ReadCachedForgeStatus reads forge-route's cached status JSON file and
 // evaluates whether Forge currently has available capacity. It never performs
 // network or SSH I/O. Because a healthy answer relaxes the memguard gate, the
@@ -110,7 +127,7 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	}
 	b, err := readTrustedLocalFile(path, maxForgeCacheBytes)
 	if err != nil {
-		st := forgeUnavailable(fmt.Sprintf("forge status cache unavailable: %v", err), time.Time{}, "")
+		st := forgeUnavailable(sanitizeForgeCacheReadError(err), time.Time{}, "")
 		st.StaleOrMissing = true
 		return st
 	}
