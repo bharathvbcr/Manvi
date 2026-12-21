@@ -35,8 +35,9 @@ type manviWorkerInitParams struct {
 // field the session's loop reads (see manviLoopConfig). Fields it leaves out
 // are host-side only: Provider and Program pick and start the worker,
 // ExtraEnv becomes the worker's environment, OnChildPGID is relayed over the
-// wire, and Resume, McpServers and MaxBudgetUSD are not read by a native
-// session. TestManviWorkerOptionsAreAccountedFor keeps that list complete.
+// wire, and Resume, McpServers, MaxBudgetUSD, Temperature, TopP and Seed are
+// not read by a native session. TestManviWorkerOptionsAreAccountedFor keeps
+// that list complete.
 func manviWorkerInitParamsFor(opts Options, model, baseURL string) manviWorkerInitParams {
 	return manviWorkerInitParams{
 		Cwd:               opts.Cwd,

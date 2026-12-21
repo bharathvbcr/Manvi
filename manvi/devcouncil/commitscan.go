@@ -705,7 +705,38 @@ func (r *Registry) emptyTree(ctx context.Context) (string, error) {
 // while it is examined is refused rather than committed on the strength of a
 // read of something else, and the scan's degradation notes.
 func (r *Registry) checkStagedForCommit(ctx context.Context) (refusal *tools.Result, checkedTree string, notes []scanNote) {
+	return r.checkStagedForCommitWithMessage(ctx, "")
+}
+
+func (r *Registry) checkStagedForCommitWithMessage(ctx context.Context, message string) (refusal *tools.Result, checkedTree string, notes []scanNote) {
 	refuse := func(res tools.Result) (*tools.Result, string, []scanNote) { return &res, "", nil }
+	var (
+		set     secretFileSet
+		haveSet bool
+		setErr  error
+	)
+	if message != "" {
+		set, setErr = r.collectSecretFiles(ctx)
+		if setErr != nil {
+			return refuse(unavailable("commit-message secret check", setErr))
+		}
+		haveSet = true
+		msgReasons := map[string]bool{}
+		err := r.scanText(ctx, set, "(commit message)", message, func(_, reason string) {
+			msgReasons[reason] = true
+		})
+		if err != nil {
+			return refuse(unavailable("commit-message secret check", err))
+		}
+		if len(msgReasons) > 0 {
+			reasons := make([]string, 0, len(msgReasons))
+			for reason := range msgReasons {
+				reasons = append(reasons, reason)
+			}
+			sort.Strings(reasons)
+			return refuse(contentRefusal([]stagedLeak{{Path: "(commit message)", Reason: reasons}}, set.notes))
+		}
+	}
 	checkedTree, err := runGit(ctx, r.deps.Root, "write-tree")
 	if err != nil {
 		return refuse(unavailable("staged tree", err))
@@ -738,7 +769,15 @@ func (r *Registry) checkStagedForCommit(ctx context.Context) (refusal *tools.Res
 	if err != nil {
 		return refuse(unavailable("HEAD", err))
 	}
-	contentLeaks, scanNotes, err := r.treeContentLeaks(ctx, base, checkedTree)
+	var (
+		contentLeaks []stagedLeak
+		scanNotes    []scanNote
+	)
+	if haveSet {
+		contentLeaks, scanNotes, err = r.treeContentLeaksWith(ctx, set, base, checkedTree)
+	} else {
+		contentLeaks, scanNotes, err = r.treeContentLeaks(ctx, base, checkedTree)
+	}
 	if err != nil {
 		return refuse(unavailable("staged-content secret check", err))
 	}
@@ -869,20 +908,14 @@ func (r *Registry) treeContentLeaksWith(ctx context.Context, set secretFileSet, 
 	return out, notes, nil
 }
 
-// scanBlobs searches whole staged blobs for the values the check holds, in
-// bounded windows. With nothing to look for there is nothing to read.
-func (r *Registry) scanBlobs(ctx context.Context, set secretFileSet, items []batchItem, hit func(path, reason string)) error {
-	if len(items) == 0 {
-		return nil
-	}
+// windowNeedles builds the windowSink needles and required overlap for set and
+// KnownSecret.
+func (r *Registry) windowNeedles(set secretFileSet) ([]windowNeedle, int) {
 	var needles []windowNeedle
 	longest := 0
 	for value, source := range set.values {
 		needles = append(needles, windowNeedle{reason: "contains a value assigned in " + source, bytes: []byte(value)})
 		longest = max(longest, len(value))
-	}
-	if r.deps.KnownSecret == nil && len(needles) == 0 {
-		return nil
 	}
 	if r.deps.KnownSecret != nil {
 		known := defaultKnownSecretMaxLen
@@ -890,6 +923,50 @@ func (r *Registry) scanBlobs(ctx context.Context, set secretFileSet, items []bat
 			known = r.deps.KnownSecretMaxLen()
 		}
 		longest = max(longest, known)
+	}
+	return needles, max(longest-1, 0)
+}
+
+// scanText searches a string (such as a commit message) through the same
+// bounded windowSink matcher used for Git objects.
+func (r *Registry) scanText(ctx context.Context, set secretFileSet, label, text string, hit func(path, reason string)) error {
+	if len(text) == 0 {
+		return nil
+	}
+	needles, overlap := r.windowNeedles(set)
+	if r.deps.KnownSecret == nil && len(needles) == 0 {
+		return nil
+	}
+	limits := r.scan.limits.resolved()
+	if limits.scanTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, limits.scanTimeout)
+		defer cancel()
+	}
+	sink := &windowSink{
+		ctx: ctx, label: label, chunk: limits.chunkBytes, overlap: overlap,
+		values: needles, known: r.deps.KnownSecret, hit: hit,
+	}
+	data := []byte(text)
+	for len(data) > 0 {
+		n := min(len(data), limits.chunkBytes)
+		if _, err := sink.Write(data[:n]); err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	return sink.Close()
+}
+
+// scanBlobs searches whole Git objects for the values the check holds, in
+// bounded windows. With nothing to look for there is nothing to read.
+func (r *Registry) scanBlobs(ctx context.Context, set secretFileSet, items []batchItem, hit func(path, reason string)) error {
+	if len(items) == 0 {
+		return nil
+	}
+	needles, overlap := r.windowNeedles(set)
+	if r.deps.KnownSecret == nil && len(needles) == 0 {
+		return nil
 	}
 	limits := r.scan.limits.resolved()
 	if limits.scanTimeout > 0 {
@@ -899,7 +976,7 @@ func (r *Registry) scanBlobs(ctx context.Context, set secretFileSet, items []bat
 	}
 	return r.streamBlobs(ctx, items, func(item batchItem) blobSink {
 		return &windowSink{
-			ctx: ctx, label: item.label, chunk: limits.chunkBytes, overlap: max(longest-1, 0),
+			ctx: ctx, label: item.label, chunk: limits.chunkBytes, overlap: overlap,
 			values: needles, known: r.deps.KnownSecret, hit: hit,
 		}
 	})

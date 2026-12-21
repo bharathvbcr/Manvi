@@ -212,6 +212,110 @@ func TestCommitJudgesTheCommittedVersionOfAnEditedSecret(t *testing.T) {
 	requireLeak(t, stageAndCommit(t, f, "notes.txt"), "notes.txt", "contains a value assigned in .env.production")
 }
 
+// batchReader must validate expected blob, commit, and tag object headers,
+// stream each object through windowSink under the shared byte budget, and fail
+// closed on type mismatches, missing objects, or unsupported expected types.
+func TestBatchReaderObjectTypes(t *testing.T) {
+	t.Run("accepts blob, commit, and tag headers and streams through windowSink", func(t *testing.T) {
+		blobBody := "hello blob\n"
+		commitBody := "tree 0000000000000000000000000000000000000000\n\ncommit " + secretValue + "\n"
+		tagBody := "object 1111111111111111111111111111111111111111\ntype commit\ntag v1\n\ntag " + secretValue + "\n"
+
+		items := []batchItem{
+			{id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", label: "file.txt"},
+			{id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", label: "(commit bbbbbbbbbbbb)", objType: "commit"},
+			{id: "cccccccccccccccccccccccccccccccccccccccc", label: "(tag cccccccccccc)", objType: "tag"},
+		}
+		hits := map[string]bool{}
+		reader := &batchReader{
+			items:  items,
+			budget: 1 << 20,
+			sinkFor: func(item batchItem) blobSink {
+				return &windowSink{
+					ctx:     t.Context(),
+					label:   item.label,
+					chunk:   64,
+					overlap: len(secretValue) - 1,
+					values:  []windowNeedle{{reason: "matched .env", bytes: []byte(secretValue)}},
+					hit:     func(path, _ string) { hits[path] = true },
+				}
+			},
+		}
+		stream := fmt.Sprintf("%s blob %d\n%s\n%s commit %d\n%s\n%s tag %d\n%s\n",
+			items[0].id, len(blobBody), blobBody,
+			items[1].id, len(commitBody), commitBody,
+			items[2].id, len(tagBody), tagBody,
+		)
+		if _, err := reader.Write([]byte(stream)); err != nil {
+			t.Fatalf("batchReader.Write failed: %v", err)
+		}
+		if err := reader.complete(); err != nil {
+			t.Fatalf("batchReader.complete failed: %v", err)
+		}
+		if hits["file.txt"] {
+			t.Errorf("clean blob unexpectedly matched")
+		}
+		if !hits["(commit bbbbbbbbbbbb)"] {
+			t.Errorf("commit object carrying secret did not match")
+		}
+		if !hits["(tag cccccccccccc)"] {
+			t.Errorf("tag object carrying secret did not match")
+		}
+	})
+
+	t.Run("rejects mismatched object type", func(t *testing.T) {
+		items := []batchItem{{id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", label: "(tag bbbbbbbbbbbb)", objType: "tag"}}
+		reader := &batchReader{
+			items:   items,
+			budget:  1 << 20,
+			sinkFor: func(item batchItem) blobSink { return &windowSink{ctx: t.Context(), label: item.label, chunk: 64} },
+		}
+		if _, err := reader.Write([]byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb commit 4\ntest\n")); err == nil || !strings.Contains(err.Error(), "not a tag header") {
+			t.Fatalf("expected type mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("rejects missing non-blob object", func(t *testing.T) {
+		items := []batchItem{{id: "dddddddddddddddddddddddddddddddddddddddd", label: "(commit dddddddddddd)", objType: "commit"}}
+		reader := &batchReader{
+			items:   items,
+			budget:  1 << 20,
+			sinkFor: func(item batchItem) blobSink { return &windowSink{ctx: t.Context(), label: item.label, chunk: 64} },
+		}
+		if _, err := reader.Write([]byte("dddddddddddddddddddddddddddddddddddddddd missing\n")); err == nil || !strings.Contains(err.Error(), "is not in the object store") {
+			t.Fatalf("expected missing object error, got %v", err)
+		}
+	})
+
+	t.Run("rejects unsupported expected object type", func(t *testing.T) {
+		items := []batchItem{{id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", label: "(tree eeeeeeeeeeee)", objType: "tree"}}
+		reader := &batchReader{
+			items:   items,
+			budget:  1 << 20,
+			sinkFor: func(item batchItem) blobSink { return &windowSink{ctx: t.Context(), label: item.label, chunk: 64} },
+		}
+		if _, err := reader.Write([]byte("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee tree 4\ntest\n")); err == nil || !strings.Contains(err.Error(), "unsupported expected object type") {
+			t.Fatalf("expected unsupported type error, got %v", err)
+		}
+	})
+
+	t.Run("enforces streamBytes budget across mixed object types", func(t *testing.T) {
+		items := []batchItem{
+			{id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", label: "(tag aaaaaaaaaaaa)", objType: "tag"},
+			{id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", label: "(commit bbbbbbbbbbbb)", objType: "commit"},
+		}
+		reader := &batchReader{
+			items:   items,
+			budget:  10,
+			sinkFor: func(item batchItem) blobSink { return &windowSink{ctx: t.Context(), label: item.label, chunk: 64} },
+		}
+		stream := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa tag 6\n123456\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb commit 6\n123456\n"
+		if _, err := reader.Write([]byte(stream)); err == nil || !strings.Contains(err.Error(), "10-byte budget") {
+			t.Fatalf("expected budget error across mixed objects, got %v", err)
+		}
+	})
+}
+
 func TestStripUnquotedCommentAndCleanAssignedValue(t *testing.T) {
 	cases := []struct {
 		name      string

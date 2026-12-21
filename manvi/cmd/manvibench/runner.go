@@ -1059,6 +1059,13 @@ func runOneEpisodeWithDriver(
 		StarvedServing:           driverOut.StarvedServing,
 		Errors:                   errSamples,
 		Manvi:                    driverOut.Manvi,
+		ParameterParity:          driverOut.ParameterParity,
+	}
+
+	epProtocol := protocol
+	if driverOut.ParameterParity != nil {
+		epProtocol = cloneMap(protocol)
+		epProtocol["parameter_parity"] = driverOut.ParameterParity
 	}
 
 	return EpisodePayload{
@@ -1066,7 +1073,7 @@ func runOneEpisodeWithDriver(
 		Config:       configMeta,
 		Task:         task.Meta.Name,
 		Row:          row,
-		Protocol:     protocol,
+		Protocol:     epProtocol,
 		Run:          runMeta,
 		VerifyOutput: verifyOutput,
 		VerifyRecord: verifyRecord,

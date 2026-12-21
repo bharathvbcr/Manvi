@@ -424,3 +424,173 @@ func TestRunRefusesPublishDirWithReplayProvider(t *testing.T) {
 		t.Fatalf("Run with --publish-dir and replay provider = %v, want synthetic/replay refusal", err)
 	}
 }
+
+func TestPeerDriversForwardStructuredOutputAndSamplingFlagsWhenProbed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script mock binaries need POSIX /bin/sh")
+	}
+
+	temp := 0.2
+	topP := 0.85
+	seed := 42
+
+	cases := []struct {
+		name      string
+		helpMatch string
+		helpOut   string
+		wantArgs  []string
+		fixture   string
+		wantPT    int
+		wantOT    int
+		wantSteps int
+		wantCalls int
+		wantErrs  int
+	}{
+		{
+			name:      "opencode",
+			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
+			helpOut:   "Usage: opencode run [options] -- <prompt>\n  --model <id>\n  --base-url <url>\n  --format <fmt>\n  --max-steps <n>\n  --temperature <f>\n  --top-p <f>\n  --seed <n>\n",
+			wantArgs:  []string{"run", "--format", "json", "--max-steps", "12", "--temperature", "0.2", "--top-p", "0.85", "--seed", "42"},
+			fixture: `{"type":"tool_use","part":{"type":"tool","tool":"bash","state":{"status":"completed"}}}
+{"type":"tool_use","part":{"type":"tool","tool":"edit","state":{"status":"error"}}}
+{"type":"step_finish","part":{"tokens":{"input":310,"output":75},"cost":0.002}}
+{"type":"step_finish","part":{"tokens":{"input":190,"output":45},"cost":0.001}}`,
+			wantPT:    500,
+			wantOT:    120,
+			wantSteps: 2,
+			wantCalls: 2,
+			wantErrs:  1,
+		},
+		{
+			name:      "pi",
+			helpMatch: `[ "$1" = "--help" ]`,
+			helpOut:   "Usage: pi [options] [prompt]\n  --print, -p\n  --provider <name>\n  --model <id>\n  --mode <mode>\n  --max-steps <n>\n",
+			wantArgs:  []string{"--print", "--mode", "json", "--max-steps", "12", "--provider", "local"},
+			fixture: `{"type":"tool_execution_start","toolCallId":"t1","toolName":"read"}
+{"type":"tool_execution_end","toolCallId":"t1","isError":false}
+{"type":"tool_execution_start","toolCallId":"t2","toolName":"bash"}
+{"type":"tool_execution_end","toolCallId":"t2","isError":true}
+{"type":"message_end","message":{"role":"assistant","usage":{"input":400,"output":80,"cost":{"total":0.004}}}}`,
+			wantPT:    400,
+			wantOT:    80,
+			wantSteps: 1,
+			wantCalls: 2,
+			wantErrs:  1,
+		},
+		{
+			name:      "openhands",
+			helpMatch: `[ "$1" = "--help" ]`,
+			helpOut:   "Usage: openhands [options]\n  --headless\n  --model <id>\n  --base-url <url>\n  --task <prompt>\n  --json\n  --max-iterations <n>\n  --temperature <f>\n  --top-p <f>\n  --seed <n>\n",
+			wantArgs:  []string{"--headless", "--json", "--max-iterations", "12", "--temperature", "0.2", "--top-p", "0.85", "--seed", "42"},
+			fixture: `{"type":"tool_call","name":"run"}
+{"type":"tool_result","name":"run","exit_code":1}
+{"metrics":{"prompt_tokens":260,"completion_tokens":60,"accumulated_cost":0.003},"iterations":3}`,
+			wantPT:    260,
+			wantOT:    60,
+			wantSteps: 3,
+			wantCalls: 1,
+			wantErrs:  1,
+		},
+		{
+			name:      "swe-agent",
+			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
+			helpOut:   "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n  --output_format <fmt>\n  --agent.model.per_instance_call_limit <n>\n  --agent.model.temperature <f>\n  --agent.model.top_p <f>\n  --agent.model.seed <n>\n",
+			wantArgs:  []string{"run", "--output_format", "json", "--agent.model.per_instance_call_limit", "12", "--agent.model.temperature", "0.2", "--agent.model.top_p", "0.85", "--agent.model.seed", "42"},
+			fixture: `{"type":"tool_call","name":"bash"}
+{"type":"tool_result","status":"ok"}
+{"info":{"model_stats":{"tokens_sent":600,"tokens_received":150,"api_calls":4,"instance_cost":0.005}}}`,
+			wantPT:    600,
+			wantOT:    150,
+			wantSteps: 4,
+			wantCalls: 1,
+			wantErrs:  0,
+		},
+		{
+			name:      "aider",
+			helpMatch: `[ "$1" = "--help" ]`,
+			helpOut:   "usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG --max-steps N --temperature T --top-p P --seed S\n",
+			wantArgs:  []string{"--yes-always", "--no-auto-commits", "--max-steps", "12", "--temperature", "0.2", "--top-p", "0.85", "--seed", "42"},
+			fixture:   "Tokens: 1.2k sent, 300 received. Cost: $0.01 message, $0.02 session.\nsteps: 2\ntool_calls: 3\ntool_errors: 1\n",
+			wantPT:    1200,
+			wantOT:    300,
+			wantSteps: 2,
+			wantCalls: 3,
+			wantErrs:  1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			argsLog := filepath.Join(t.TempDir(), "args.txt")
+			fixtureFile := filepath.Join(t.TempDir(), "fixture.out")
+			if err := os.WriteFile(fixtureFile, []byte(tc.fixture+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			bin := writeScript(t, tc.name+"-telemetry",
+				"if [ \"$1\" = \"--version\" ]; then echo '"+tc.name+" 1.0.0'; exit 0; fi\n"+
+					"if "+tc.helpMatch+"; then printf '%s' '"+tc.helpOut+"'; exit 0; fi\n"+
+					"for a in \"$@\"; do printf '[%s] ' \"$a\"; done > \""+argsLog+"\"\n"+
+					"cat \""+fixtureFile+"\"\n"+
+					"exit 0\n")
+
+			drv, err := ResolveDriver(tc.name, DriverFactoryConfig{Binaries: map[string]string{tc.name: bin}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			privTmp := t.TempDir()
+			out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+				Task:          Task{Instruction: "Fix the bug"},
+				SandboxDir:    t.TempDir(),
+				PrivateTmpDir: privTmp,
+				Provider:      "local",
+				Model:         "qwen2.5-0.5b-instruct",
+				BaseURL:       "http://127.0.0.1:8080/v1",
+				MaxSteps:      12,
+				Temperature:   &temp,
+				TopP:          &topP,
+				Seed:          &seed,
+				Timeout:       5 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("RunEpisode(%s): %v", tc.name, err)
+			}
+			rawArgs, err := os.ReadFile(argsLog)
+			if err != nil {
+				t.Fatalf("read args log: %v", err)
+			}
+			argsStr := string(rawArgs)
+			for _, want := range tc.wantArgs {
+				if !strings.Contains(argsStr, "["+want+"]") {
+					t.Errorf("%s args missing %q: %s", tc.name, want, argsStr)
+				}
+			}
+			if tc.name == "pi" {
+				cfgBytes, err := os.ReadFile(filepath.Join(privTmp, "pi-agent", "models.json"))
+				if err != nil {
+					t.Fatalf("read pi models.json: %v", err)
+				}
+				cfgStr := string(cfgBytes)
+				for _, wantSub := range []string{`"temperature":0.2`, `"topP":0.85`, `"seed":42`} {
+					if !strings.Contains(cfgStr, wantSub) {
+						t.Errorf("pi models.json missing %s: %s", wantSub, cfgStr)
+					}
+				}
+			}
+			if out.PromptTokensMissing || out.PromptTokens != tc.wantPT {
+				t.Errorf("%s PromptTokens=%d (missing=%v), want %d", tc.name, out.PromptTokens, out.PromptTokensMissing, tc.wantPT)
+			}
+			if out.OutputTokensMissing || out.OutputTokens != tc.wantOT {
+				t.Errorf("%s OutputTokens=%d (missing=%v), want %d", tc.name, out.OutputTokens, out.OutputTokensMissing, tc.wantOT)
+			}
+			if out.StepsMissing || out.Steps != tc.wantSteps {
+				t.Errorf("%s Steps=%d (missing=%v), want %d", tc.name, out.Steps, out.StepsMissing, tc.wantSteps)
+			}
+			if out.ToolCallsMissing || out.ToolCalls != tc.wantCalls {
+				t.Errorf("%s ToolCalls=%d (missing=%v), want %d", tc.name, out.ToolCalls, out.ToolCallsMissing, tc.wantCalls)
+			}
+			if out.ToolErrorsMissing || out.ToolErrors != tc.wantErrs {
+				t.Errorf("%s ToolErrors=%d (missing=%v), want %d", tc.name, out.ToolErrors, out.ToolErrorsMissing, tc.wantErrs)
+			}
+		})
+	}
+}

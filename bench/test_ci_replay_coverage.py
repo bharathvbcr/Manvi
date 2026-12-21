@@ -256,6 +256,43 @@ def test_synthetic_regression_gate():
               r_err.returncode != 0 and "metric_regression" in err_reasons,
               f"rc={r_err.returncode} reasons={err_reasons}")
 
+        # 4. --wire-probe-only cannot be combined with --max-drop (exit 2)
+        env["MH_RESULTS"] = cand_ok
+        r_wire_bad = subprocess.run(
+            [sys.executable, os.path.join(HERE, "compare.py"),
+             "--tag", "cand", "--baseline", base_json,
+             "--wire-probe-only", "--max-drop", "0.15",
+             "--fail-on-regression", "--no-coverage-audit"],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        check("--wire-probe-only combined with --max-drop exits 2",
+              r_wire_bad.returncode == 2, f"rc={r_wire_bad.returncode} stderr={r_wire_bad.stderr}")
+
+        # 5. --wire-probe-only ignores pass-rate drop while still failing on tool_errors regression
+        env["MH_RESULTS"] = cand_drop
+        wire_drop_out = os.path.join(tmp, "wire_drop.json")
+        r_wire_drop = subprocess.run(
+            [sys.executable, os.path.join(HERE, "compare.py"),
+             "--tag", "cand", "--baseline", base_json,
+             "--wire-probe-only", "--max-tool-errors-increase", "0.0",
+             "--fail-on-regression", "--no-coverage-audit",
+             "--json-out", wire_drop_out],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        check("--wire-probe-only allows pass-rate drop when resource metrics pass",
+              r_wire_drop.returncode == 0, f"rc={r_wire_drop.returncode} stderr={r_wire_drop.stderr}")
+
+        env["MH_RESULTS"] = cand_err
+        r_wire_err = subprocess.run(
+            [sys.executable, os.path.join(HERE, "compare.py"),
+             "--tag", "cand", "--baseline", base_json,
+             "--wire-probe-only", "--max-tool-errors-increase", "0.0",
+             "--fail-on-regression", "--no-coverage-audit"],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        check("--wire-probe-only still fails closed on tool_errors regression",
+              r_wire_err.returncode != 0, f"rc={r_wire_err.returncode}")
+
 
 def test_workflow_and_live_baseline_guardrails():
     print("nightly workflow and live baseline guardrails")
@@ -321,6 +358,9 @@ def test_workflow_and_live_baseline_guardrails():
           and "--fail-on-regression" in nightly_job
           and "bench/baselines/ci-live/" in nightly_job
           and "--no-coverage-audit" not in nightly_job)
+    check("nightly-live-local runs in explicit --wire-probe-only mode without misleading --max-drop",
+          "--wire-probe-only" in nightly_job
+          and "--max-drop" not in nightly_job)
     check("nightly-live-local omits --allow-partial-cells and --allow-dropped-cells",
           "--allow-partial-cells" not in nightly_job
           and "--allow-dropped-cells" not in nightly_job)
@@ -518,7 +558,7 @@ def test_nightly_gate_commands_execute():
              "--tag", "nightly-live",
              "--reference-config", "manvi",
              "--baseline", b1,
-             "--max-drop", "0.15",
+             "--wire-probe-only",
              "--max-wall-s-increase", "1.0",
              "--max-wall-s-abs", "30.0",
              "--max-tool-errors-increase", "0.5",
@@ -538,7 +578,7 @@ def test_nightly_gate_commands_execute():
              "--tag", "nightly-live",
              "--reference-config", "manvi",
              "--baseline", b2,
-             "--max-drop", "0.15",
+             "--wire-probe-only",
              "--max-prompt-tokens-increase", "0.50",
              "--max-output-tokens-increase", "0.50",
              "--max-wall-s-increase", "1.0",
@@ -571,7 +611,7 @@ def test_nightly_gate_commands_execute():
              "--tag", "nightly-live",
              "--reference-config", "manvi",
              "--baseline", b2,
-             "--max-drop", "0.15",
+             "--wire-probe-only",
              "--max-prompt-tokens-increase", "0.50",
              "--max-output-tokens-increase", "0.50",
              "--max-wall-s-increase", "1.0",

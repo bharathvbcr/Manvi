@@ -16,8 +16,8 @@ import (
 
 // Canonical schema expectations pinned to DevCouncil/protocols/schema-versions/v1.json.
 const (
-	expectedDCStoreSchemaVersion       = store.SchemaVersion // 11
-	expectedDCStoreWorkbenchSchema     = 19
+	expectedDCStoreSchemaVersion       = store.SchemaVersion // 12
+	expectedDCStoreWorkbenchSchema     = 20
 	expectedDevMapStoreSchema          = 45
 	expectedDevMapCodeGraphSchema      = 2
 	expectedDevMapCSRGraphVersion      = 2
@@ -87,7 +87,7 @@ func runBoundedSchemaProbe(ctx context.Context, binary string, args ...string) (
 }
 
 // probeDCStoreSchema verifies that the resolved dcstore binary reports both
-// expected schema_version (11) and workbench_schema (19) via `dcstore --version`.
+// expected schema_version (12) and workbench_schema (20) via `dcstore --version`.
 func probeDCStoreSchema(ctx context.Context, binary string) error {
 	raw, err := runBoundedSchemaProbe(ctx, binary, "--version")
 	if err != nil {

@@ -801,8 +801,9 @@ func (cs *CompiledSchema) Validate(v any) error {
 //   - Coerces string values to integer, number, or boolean when the declared
 //     schema expects that scalar type, does not allow string, and the trimmed
 //     string parses cleanly without loss of precision.
-//   - Recurses across nested object properties and array items while skipping
-//     ambiguous combinator branches (oneOf, anyOf, not).
+//   - Recurses across nested object properties, array items, allOf, $ref, and
+//     unambiguous nullable anyOf/oneOf wrappers while skipping ambiguous
+//     combinator branches (multi-branch non-null oneOf/anyOf, not, if/then/else).
 //
 // Normalize is clone-on-write: when no change is needed it returns (v, false)
 // without mutating or allocating copies of maps or slices.
@@ -811,6 +812,280 @@ func (cs *CompiledSchema) Normalize(v any) (any, bool) {
 		return v, false
 	}
 	return cs.root.normalize(v, nil)
+}
+
+// PropertyType describes the resolved JSON Schema type of a top-level object
+// property for read-only inspection (such as XML parameter parsing).
+type PropertyType struct {
+	Type     string
+	Nullable bool
+}
+
+// PropertyTypes resolves top-level object properties (following $ref, allOf,
+// and unambiguous nullable anyOf/oneOf wrappers) into a read-only map of
+// property names to their resolved concrete type and nullability.
+//
+// Ambiguous unions (such as schemas allowing "string" alongside another type,
+// allowing more than one non-null concrete type, or using not/if/then/else)
+// are omitted from the returned map.
+func (cs *CompiledSchema) PropertyTypes() map[string]PropertyType {
+	if cs == nil || cs.root == nil {
+		return nil
+	}
+	collected := make(map[string][]*schemaNode)
+	collectTopLevelProperties(cs.root, collected, make(map[*schemaNode]bool))
+	if len(collected) == 0 {
+		return nil
+	}
+	out := make(map[string]PropertyType, len(collected))
+	for name, nodes := range collected {
+		var acc resolvedType
+		for _, node := range nodes {
+			acc = intersectResolvedType(acc, resolveNodeType(node, make(map[*schemaNode]bool)))
+			if acc.ambiguous {
+				break
+			}
+		}
+		if !acc.ambiguous && acc.hasType && acc.concrete != "" {
+			out[name] = PropertyType{
+				Type:     acc.concrete,
+				Nullable: acc.allowsNull,
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func collectTopLevelProperties(n *schemaNode, out map[string][]*schemaNode, seen map[*schemaNode]bool) {
+	if n == nil || n.boolSchema != nil || seen[n] {
+		return
+	}
+	if n.not != nil || n.ifS != nil || n.thenS != nil || n.elseS != nil {
+		return
+	}
+	seen[n] = true
+	defer delete(seen, n)
+
+	if n.ref != nil {
+		collectTopLevelProperties(n.ref, out, seen)
+	}
+	for _, k := range n.propKeys {
+		out[k] = append(out[k], n.properties[k])
+	}
+	for _, sub := range n.allOf {
+		collectTopLevelProperties(sub, out, seen)
+	}
+	if unwrapped, _, ok := n.unwrapNullableUnion(); ok {
+		collectTopLevelProperties(unwrapped, out, seen)
+	}
+}
+
+type resolvedType struct {
+	hasType    bool
+	concrete   string
+	allowsNull bool
+	ambiguous  bool
+}
+
+func intersectResolvedType(a, b resolvedType) resolvedType {
+	if a.ambiguous || b.ambiguous {
+		return resolvedType{ambiguous: true}
+	}
+	if !a.hasType {
+		return b
+	}
+	if !b.hasType {
+		return a
+	}
+	allowsNull := a.allowsNull && b.allowsNull
+	if a.concrete == b.concrete {
+		return resolvedType{hasType: true, concrete: a.concrete, allowsNull: allowsNull}
+	}
+	if a.concrete == "null" && b.allowsNull {
+		return resolvedType{hasType: true, concrete: "null", allowsNull: allowsNull}
+	}
+	if b.concrete == "null" && a.allowsNull {
+		return resolvedType{hasType: true, concrete: "null", allowsNull: allowsNull}
+	}
+	return resolvedType{ambiguous: true}
+}
+
+func resolveNodeType(n *schemaNode, seen map[*schemaNode]bool) resolvedType {
+	if n == nil || n.boolSchema != nil || seen[n] {
+		return resolvedType{}
+	}
+	if n.not != nil || n.ifS != nil || n.thenS != nil || n.elseS != nil {
+		return resolvedType{ambiguous: true}
+	}
+	seen[n] = true
+	defer delete(seen, n)
+
+	var acc resolvedType
+
+	if len(n.types) > 0 {
+		var concrete string
+		var allowsNull bool
+		for _, t := range n.types {
+			if t == "null" {
+				allowsNull = true
+				continue
+			}
+			if concrete == "" {
+				concrete = t
+			} else if concrete != t {
+				return resolvedType{ambiguous: true}
+			}
+		}
+		if concrete == "" && allowsNull {
+			concrete = "null"
+		}
+		acc = intersectResolvedType(acc, resolvedType{
+			hasType:    concrete != "",
+			concrete:   concrete,
+			allowsNull: allowsNull,
+		})
+		if acc.ambiguous {
+			return acc
+		}
+	}
+
+	if n.ref != nil {
+		acc = intersectResolvedType(acc, resolveNodeType(n.ref, seen))
+		if acc.ambiguous {
+			return acc
+		}
+	}
+
+	for _, sub := range n.allOf {
+		acc = intersectResolvedType(acc, resolveNodeType(sub, seen))
+		if acc.ambiguous {
+			return acc
+		}
+	}
+
+	if len(n.anyOf) > 0 || len(n.oneOf) > 0 {
+		unwrapped, nullCount, ok := n.unwrapNullableUnion()
+		if !ok {
+			return resolvedType{ambiguous: true}
+		}
+		sub := resolveNodeType(unwrapped, seen)
+		if sub.ambiguous {
+			return sub
+		}
+		if sub.hasType {
+			if len(n.anyOf) > 0 {
+				sub.allowsNull = true
+			} else {
+				// oneOf matches null only when exactly one branch matches null.
+				sub.allowsNull = nullCount == 1 && !sub.allowsNull
+			}
+			acc = intersectResolvedType(acc, sub)
+		}
+	}
+
+	return acc
+}
+
+// unwrapNullableUnion unwraps an unambiguous nullable anyOf or oneOf wrapper
+// containing exactly one non-null branch and one or more null-only branches.
+func (n *schemaNode) unwrapNullableUnion() (nonNull *schemaNode, nullCount int, ok bool) {
+	if n == nil || n.boolSchema != nil {
+		return nil, 0, false
+	}
+	if n.not != nil || n.ifS != nil || n.thenS != nil || n.elseS != nil {
+		return nil, 0, false
+	}
+	hasAny := len(n.anyOf) > 0
+	hasOne := len(n.oneOf) > 0
+	if hasAny == hasOne {
+		return nil, 0, false
+	}
+	branches := n.anyOf
+	if hasOne {
+		branches = n.oneOf
+	}
+	for _, b := range branches {
+		if isNullOnlySchema(b, nil) {
+			nullCount++
+			continue
+		}
+		if nonNull != nil {
+			return nil, 0, false
+		}
+		nonNull = b
+	}
+	if nullCount == 0 || nonNull == nil {
+		return nil, 0, false
+	}
+	return nonNull, nullCount, true
+}
+
+func isNullOnlySchema(n *schemaNode, seen map[*schemaNode]bool) bool {
+	if n == nil || n.boolSchema != nil {
+		return false
+	}
+	if n.not != nil || n.ifS != nil || n.thenS != nil || n.elseS != nil {
+		return false
+	}
+	if seen[n] {
+		return false
+	}
+	if n.ref != nil || len(n.allOf) > 0 || len(n.anyOf) > 0 || len(n.oneOf) > 0 {
+		if seen == nil {
+			seen = make(map[*schemaNode]bool)
+		}
+		seen[n] = true
+		defer delete(seen, n)
+	}
+
+	if len(n.types) > 0 {
+		for _, t := range n.types {
+			if t != "null" {
+				return false
+			}
+		}
+		return true
+	}
+	if n.hasConst {
+		return n.constVal == nil
+	}
+	if n.hasEnum {
+		if len(n.enumVals) == 0 {
+			return false
+		}
+		for _, v := range n.enumVals {
+			if v != nil {
+				return false
+			}
+		}
+		return true
+	}
+	if n.ref != nil {
+		return isNullOnlySchema(n.ref, seen)
+	}
+	if len(n.allOf) > 0 {
+		for _, sub := range n.allOf {
+			if isNullOnlySchema(sub, seen) {
+				return true
+			}
+		}
+		return false
+	}
+	if len(n.anyOf) > 0 && len(n.oneOf) == 0 {
+		for _, sub := range n.anyOf {
+			if !isNullOnlySchema(sub, seen) {
+				return false
+			}
+		}
+		return true
+	}
+	if len(n.oneOf) == 1 && len(n.anyOf) == 0 {
+		return isNullOnlySchema(n.oneOf[0], seen)
+	}
+	return false
 }
 
 // ParseExactInt64 parses an exact base-10 JSON integer string (no leading or
@@ -851,15 +1126,20 @@ func isExactBase10IntString(s string) bool {
 }
 
 func (n *schemaNode) normalize(v any, extraPolicy *objectNullPolicy) (any, bool) {
-	if n == nil || n.boolSchema != nil {
+	return n.normalizeWithSeen(v, extraPolicy, nil)
+}
+
+func (n *schemaNode) normalizeWithSeen(v any, extraPolicy *objectNullPolicy, seen map[*schemaNode]bool) (any, bool) {
+	if n == nil || n.boolSchema != nil || seen[n] {
 		return v, false
 	}
 	cur := v
 	changed := false
 
-	// Collect effective object null policy across this node, $ref, and allOf so
-	// optional-null stripping respects required keys, minProperties, combinators,
-	// conditionals, and dependentRequired from sibling branches.
+	// Collect effective object null policy across this node, $ref, allOf, and
+	// unambiguous nullable unions so optional-null stripping respects required
+	// keys, minProperties, combinators, conditionals, and dependentRequired from
+	// sibling branches.
 	var policy objectNullPolicy
 	var policyPtr *objectNullPolicy
 	if _, isObj := cur.(map[string]any); isObj {
@@ -871,8 +1151,17 @@ func (n *schemaNode) normalize(v any, extraPolicy *objectNullPolicy) (any, bool)
 		policyPtr = &policy
 	}
 
+	nextSeen := seen
+	if n.ref != nil || len(n.allOf) > 0 || len(n.anyOf) > 0 || len(n.oneOf) > 0 {
+		if nextSeen == nil {
+			nextSeen = make(map[*schemaNode]bool)
+		}
+		nextSeen[n] = true
+		defer delete(nextSeen, n)
+	}
+
 	if n.ref != nil {
-		if next, ok := n.ref.normalize(cur, policyPtr); ok {
+		if next, ok := n.ref.normalizeWithSeen(cur, policyPtr, nextSeen); ok {
 			cur = next
 			changed = true
 		}
@@ -898,10 +1187,20 @@ func (n *schemaNode) normalize(v any, extraPolicy *objectNullPolicy) (any, bool)
 		}
 	}
 
-	// Recurse into unambiguous allOf branches while skipping oneOf, anyOf, not,
-	// and conditional if/then/else branches.
+	// Recurse into unambiguous allOf branches while skipping ambiguous oneOf,
+	// anyOf, not, and conditional if/then/else branches.
 	for _, sub := range n.allOf {
-		if next, ok := sub.normalize(cur, policyPtr); ok {
+		if next, ok := sub.normalizeWithSeen(cur, policyPtr, nextSeen); ok {
+			cur = next
+			changed = true
+		}
+	}
+
+	// Delegate normalization to the single non-null branch of an unambiguous
+	// nullable anyOf or oneOf wrapper when not/if/then/else are absent and only
+	// one of anyOf or oneOf is present.
+	if unwrapped, _, ok := n.unwrapNullableUnion(); ok {
+		if next, ok := unwrapped.normalizeWithSeen(cur, policyPtr, nextSeen); ok {
 			cur = next
 			changed = true
 		}
@@ -911,7 +1210,7 @@ func (n *schemaNode) normalize(v any, extraPolicy *objectNullPolicy) (any, bool)
 }
 
 func (n *schemaNode) hasAmbiguousCombinator() bool {
-	return len(n.oneOf) > 0 || len(n.anyOf) > 0 || n.not != nil
+	return len(n.oneOf) > 0 || len(n.anyOf) > 0 || n.not != nil || n.ifS != nil || n.thenS != nil || n.elseS != nil
 }
 
 type objectNullPolicy struct {
@@ -940,7 +1239,9 @@ func collectObjectNullPolicy(n *schemaNode) objectNullPolicy {
 		if cur.hasMinProperties && cur.minProperties > out.minProperties {
 			out.minProperties = cur.minProperties
 		}
-		if len(cur.anyOf) > 0 || len(cur.oneOf) > 0 || cur.not != nil ||
+		unwrapped, _, isNullableUnion := cur.unwrapNullableUnion()
+		if (!isNullableUnion && (len(cur.anyOf) > 0 || len(cur.oneOf) > 0)) ||
+			cur.not != nil ||
 			cur.ifS != nil || cur.thenS != nil || cur.elseS != nil ||
 			len(cur.dependentRequired) > 0 {
 			out.disableNullStripping = true
@@ -950,6 +1251,9 @@ func collectObjectNullPolicy(n *schemaNode) objectNullPolicy {
 		}
 		for _, sub := range cur.allOf {
 			walk(sub)
+		}
+		if isNullableUnion {
+			walk(unwrapped)
 		}
 	}
 	walk(n)
@@ -1091,7 +1395,7 @@ func coerceScalarString(s string, types []string) (any, bool) {
 	if len(types) == 0 {
 		return s, false
 	}
-	var allowString, allowBool, allowInt, allowNum bool
+	var allowString, allowBool, allowInt, allowNum, allowOther bool
 	for _, t := range types {
 		switch t {
 		case "string":
@@ -1102,9 +1406,16 @@ func coerceScalarString(s string, types []string) (any, bool) {
 			allowInt = true
 		case "number":
 			allowNum = true
+		case "null":
+			// Nullable scalar union like ["integer", "null"] is unambiguous.
+		default:
+			allowOther = true
 		}
 	}
-	if allowString || (!allowBool && !allowInt && !allowNum) {
+	if allowString || allowOther || (!allowBool && !allowInt && !allowNum) {
+		return s, false
+	}
+	if allowBool && (allowInt || allowNum) {
 		return s, false
 	}
 
