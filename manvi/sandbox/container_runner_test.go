@@ -1891,3 +1891,409 @@ func TestBuildContainerRunArgs_ProtectsStandaloneConfigWorktree(t *testing.T) {
 		}
 	}
 }
+
+func collectVolumeMounts(argv []string) []string {
+	var out []string
+	for i := 0; i+1 < len(argv); i++ {
+		if argv[i] == "--volume" {
+			out = append(out, argv[i+1])
+		}
+	}
+	return out
+}
+
+func TestContainerMountPlanner_V212OverlappingWritableRoots(t *testing.T) {
+	oldRunner := containerExecRunner
+	t.Cleanup(func() { containerExecRunner = oldRunner })
+	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
+		if binary == "docker" {
+			return "27.0.0", "", nil
+		}
+		return "", "not found", errors.New("not found")
+	}
+
+	parent := t.TempDir()
+	if realParent, err := filepath.EvalSymlinks(parent); err == nil {
+		parent = realParent
+	}
+	ws := filepath.Join(parent, "repo")
+	sub := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(sub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	subEnv := filepath.Join(sub, ".env")
+	if err := os.WriteFile(subEnv, []byte("SUB_SECRET=leak\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "app.go"), []byte("package sub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	writableRoots := []string{sub}
+	if runtime.GOOS != "windows" {
+		subAlias := filepath.Join(parent, "sub-alias")
+		if err := os.Symlink(sub, subAlias); err != nil {
+			t.Fatal(err)
+		}
+		wsAlias := filepath.Join(parent, "ws-alias")
+		if err := os.Symlink(ws, wsAlias); err != nil {
+			t.Fatal(err)
+		}
+		writableRoots = append(writableRoots, subAlias, wsAlias)
+	}
+
+	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		WritableRoots:       writableRoots,
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		AutoDiscoverSecrets: true,
+	}, []string{"sh", "-c", "true"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand(overlapping WritableRoots): %v", err)
+	}
+	defer func() { _ = wrapped.Close() }()
+
+	mounts := collectVolumeMounts(wrapped.Argv)
+	stagedWS, _ := findWorkspaceVolumeSource(t, wrapped.Argv, "/workspace")
+	for _, m := range mounts {
+		src, dst, _ := parseBindMountSpec(m)
+		if isPathWithin(src, ws) {
+			t.Errorf("V2-12 regression: unstaged host worktree path mounted in %q (ws=%q)", m, ws)
+		}
+		if dst == filepath.ToSlash(sub) {
+			t.Errorf("V2-12 regression: overlapping worktree subdir was mounted separately at %q", m)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(stagedWS, "sub", ".env")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("staged workspace leaked sub/.env: %v", err)
+	}
+	foundSubEnvMask := false
+	for _, m := range mounts {
+		if strings.HasSuffix(m, ":/workspace/sub/.env:ro") {
+			foundSubEnvMask = true
+			break
+		}
+	}
+	if !foundSubEnvMask {
+		t.Errorf("missing secret mask for /workspace/sub/.env in mounts %v", mounts)
+	}
+
+	// Parent directory enclosing WorktreeRoot must be rejected fail-closed.
+	if _, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:  ws,
+		WritableRoots: []string{parent},
+		Runtime:       RuntimeDocker,
+		Image:         "alpine:3.20",
+		Egress:        EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+	}, []string{"true"}); err == nil || !strings.Contains(err.Error(), "encloses worktree root") {
+		t.Fatalf("expected parent-directory WritableRoots overlap to fail closed, got: %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		parentAlias := filepath.Join(t.TempDir(), "parent-alias")
+		if err := os.Symlink(parent, parentAlias); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := BuildContainerRunArgs(RuntimeDocker, ContainerSpec{
+			WorktreeRoot:  ws,
+			WritableRoots: []string{parentAlias},
+			Image:         "alpine:3.20",
+			Egress:        EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		}, "", []string{"true"}); err == nil || !strings.Contains(err.Error(), "encloses worktree root") {
+			t.Fatalf("expected symlinked parent-directory WritableRoots overlap to fail closed, got: %v", err)
+		}
+	}
+}
+
+func TestContainerMountPlanner_V213DenyWriteUsesStagedCopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires elevated privileges on Windows")
+	}
+	oldRunner := containerExecRunner
+	t.Cleanup(func() { containerExecRunner = oldRunner })
+	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
+		if binary == "docker" {
+			return "27.0.0", "", nil
+		}
+		return "", "not found", errors.New("not found")
+	}
+
+	ws := t.TempDir()
+	if realWS, err := filepath.EvalSymlinks(ws); err == nil {
+		ws = realWS
+	}
+	sub := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(sub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".env"), []byte("ROOT_SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, ".env"), []byte("SUB_SECRET=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "ok.txt"), []byte("safe\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../.env", filepath.Join(sub, "link-to-secret")); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		DenyWrite:           []string{"sub"},
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		AutoDiscoverSecrets: true,
+	}, []string{"sh", "-c", "true"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand(DenyWrite): %v", err)
+	}
+	defer func() { _ = wrapped.Close() }()
+
+	stagedWS, _ := findWorkspaceVolumeSource(t, wrapped.Argv, "/workspace")
+	mounts := collectVolumeMounts(wrapped.Argv)
+
+	wantStagedSubRO := filepath.Join(stagedWS, "sub") + ":/workspace/sub:ro"
+	if !slices.Contains(mounts, wantStagedSubRO) {
+		t.Fatalf("expected DenyWrite to bind staged subdir %q, got mounts: %v", wantStagedSubRO, mounts)
+	}
+	for _, m := range mounts {
+		src, _, _ := parseBindMountSpec(m)
+		if isPathWithin(src, ws) {
+			t.Errorf("V2-13 regression: DenyWrite bind-mounted unstaged host path %q (ws=%q)", m, ws)
+		}
+	}
+
+	// Verify the staged subdirectory stripped both .env and link-to-secret while keeping ok.txt.
+	if _, err := os.Lstat(filepath.Join(stagedWS, "sub", "ok.txt")); err != nil {
+		t.Errorf("staged sub/ok.txt missing: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stagedWS, "sub", ".env")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("staged sub/.env was not excluded: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stagedWS, "sub", "link-to-secret")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("staged sub/link-to-secret was not excluded: %v", err)
+	}
+}
+
+func TestWrapContainerCommand_MultiRootStagingSyncBackAndSharedBudgets(t *testing.T) {
+	oldRunner := containerExecRunner
+	t.Cleanup(func() { containerExecRunner = oldRunner })
+	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
+		if binary == "docker" {
+			return "27.0.0", "", nil
+		}
+		return "", "not found", errors.New("not found")
+	}
+
+	ws := t.TempDir()
+	extra := t.TempDir()
+	if realWS, err := filepath.EvalSymlinks(ws); err == nil {
+		ws = realWS
+	}
+	if realExtra, err := filepath.EvalSymlinks(extra); err == nil {
+		extra = realExtra
+	}
+	extraNested := filepath.Join(extra, "nested")
+	if err := os.MkdirAll(extraNested, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	wsMain := filepath.Join(ws, "main.go")
+	wsEnv := filepath.Join(ws, ".env")
+	extraNote := filepath.Join(extra, "note.txt")
+	extraSecret := filepath.Join(extra, "creds.pem")
+	if err := os.WriteFile(wsMain, []byte("package main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wsEnv, []byte("WS_SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extraNote, []byte("initial\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(extraSecret, []byte("EXTRA_PRIVATE_KEY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		WritableRoots:       []string{extraNested, extra},
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		AutoDiscoverSecrets: true,
+	}, []string{"sh", "-c", "true"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand(multi-root): %v", err)
+	}
+
+	stagedWS, _ := findWorkspaceVolumeSource(t, wrapped.Argv, "/workspace")
+	stagedExtra, extraRO := findWorkspaceVolumeSource(t, wrapped.Argv, filepath.ToSlash(extra))
+	if extraRO {
+		t.Fatalf("expected rw mount for extra writable root")
+	}
+	if stagedExtra == extra || stagedExtra == stagedWS {
+		t.Fatalf("extra writable root was not staged into its own isolated dir: stagedExtra=%q extra=%q stagedWS=%q", stagedExtra, extra, stagedWS)
+	}
+	if runtime.GOOS != "windows" {
+		info, statErr := os.Stat(stagedExtra)
+		if statErr != nil {
+			t.Fatalf("stat stagedExtra: %v", statErr)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Errorf("stagedExtra mode = %o, want 0700", info.Mode().Perm())
+		}
+	}
+
+	// Verify nested extra root was deduplicated (no separate mount for extra/nested).
+	mounts := collectVolumeMounts(wrapped.Argv)
+	for _, m := range mounts {
+		src, dst, _ := parseBindMountSpec(m)
+		if isPathWithin(src, ws) || isPathWithin(src, extra) {
+			t.Errorf("unstaged host path mounted in %q", m)
+		}
+		if dst == filepath.ToSlash(extraNested) {
+			t.Errorf("nested extra writable root should have collapsed into parent extra root: %q", m)
+		}
+	}
+
+	// Secrets in both roots must be excluded from staging.
+	if _, err := os.Lstat(filepath.Join(stagedWS, ".env")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stagedWS leaked .env: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(stagedExtra, "creds.pem")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stagedExtra leaked creds.pem: %v", err)
+	}
+
+	// Edit non-secret files in both staged roots and verify sync-back + cleanup.
+	if err := os.WriteFile(filepath.Join(stagedWS, "main.go"), []byte("package main // edited\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagedExtra, "note.txt"), []byte("updated-extra\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := wrapped.Close(); err != nil {
+		t.Fatalf("wrapped.Close(): %v", err)
+	}
+	if _, err := os.Lstat(stagedWS); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stagedWS still exists after Close: %v", err)
+	}
+	if _, err := os.Lstat(stagedExtra); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stagedExtra still exists after Close: %v", err)
+	}
+	if got, err := os.ReadFile(wsMain); err != nil || string(got) != "package main // edited\n" {
+		t.Errorf("host ws main.go = (%q, %v), want edited", string(got), err)
+	}
+	if got, err := os.ReadFile(extraNote); err != nil || string(got) != "updated-extra\n" {
+		t.Errorf("host extra note.txt = (%q, %v), want updated-extra", string(got), err)
+	}
+	if got, err := os.ReadFile(extraSecret); err != nil || string(got) != "EXTRA_PRIVATE_KEY\n" {
+		t.Errorf("host extra creds.pem was altered: (%q, %v)", string(got), err)
+	}
+
+	// Shared byte budget across WorktreeRoot and WritableRoots must fail closed.
+	oldMaxBytes := maxStagedWorkspaceBytes
+	t.Cleanup(func() { maxStagedWorkspaceBytes = oldMaxBytes })
+	maxStagedWorkspaceBytes = 64
+	if err := os.WriteFile(filepath.Join(ws, "a.bin"), make([]byte, 40), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extra, "b.bin"), make([]byte, 40), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if w, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		WritableRoots:       []string{extra},
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		AutoDiscoverSecrets: true,
+	}, []string{"true"}); err == nil {
+		_ = w.Close()
+		t.Fatal("expected shared staging byte budget across WorktreeRoot + WritableRoots to fail closed")
+	} else if !strings.Contains(err.Error(), "disk limit") {
+		t.Fatalf("unexpected error for shared byte budget: %v", err)
+	}
+}
+
+func TestResolveContainerSecretPath_MasksAllMatchingMounts(t *testing.T) {
+	ws := t.TempDir()
+	if realWS, err := filepath.EvalSymlinks(ws); err == nil {
+		ws = realWS
+	}
+	sub := filepath.Join(ws, "sub")
+	if err := os.MkdirAll(sub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	secretFile := filepath.Join(sub, ".env")
+	if err := os.WriteFile(secretFile, []byte("S=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	roots := []plannedContainerRoot{
+		{
+			hostRoot:      ws,
+			canonHostRoot: ws,
+			containerRoot: "/workspace",
+		},
+		{
+			hostRoot:      sub,
+			canonHostRoot: sub,
+			containerRoot: "/alt/sub",
+		},
+	}
+
+	_, dests, _, exists, err := resolveContainerSecretPath(secretFile, roots)
+	if err != nil {
+		t.Fatalf("resolveContainerSecretPath: %v", err)
+	}
+	if !exists {
+		t.Fatal("expected secretFile to exist")
+	}
+	if !slices.Contains(dests, "/workspace/sub/.env") || !slices.Contains(dests, "/alt/sub/.env") {
+		t.Fatalf("expected secretFile to map to both container destinations, got %v", dests)
+	}
+}
+
+func TestValidateContainerMounts_RejectsStagedWorktreeLeaks(t *testing.T) {
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "ws")
+	sub := filepath.Join(ws, "sub")
+	staged := t.TempDir()
+	if err := os.MkdirAll(sub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Staging active with empty gitCommonDir must still reject any raw host mount
+	// touching WorktreeRoot (both rw and ro, direct, subdir, or enclosing parent).
+	badMounts := [][]string{
+		{ws + ":/workspace:rw"},
+		{ws + ":/workspace:ro"},
+		{staged + ":/workspace:rw", sub + ":/workspace/sub:ro"},
+		{staged + ":/workspace:rw", sub + ":" + filepath.ToSlash(sub) + ":rw"},
+		{staged + ":/workspace:rw", parent + ":/parent:ro"},
+	}
+	for _, mounts := range badMounts {
+		if err := ValidateContainerMounts(mounts, "", ws); err == nil {
+			t.Errorf("ValidateContainerMounts(%v, \"\", ws) = nil, want security violation", mounts)
+		} else if !strings.Contains(err.Error(), "security violation") {
+			t.Errorf("ValidateContainerMounts(%v) error = %q, want security violation", mounts, err.Error())
+		}
+	}
+
+	// Mounts strictly from the staged directory and /dev/null must be allowed.
+	goodMounts := []string{
+		staged + ":/workspace:rw",
+		filepath.Join(staged, "sub") + ":/workspace/sub:ro",
+		"/dev/null:/workspace/.env:ro",
+	}
+	if err := ValidateContainerMounts(goodMounts, "", ws); err != nil {
+		t.Errorf("ValidateContainerMounts(staged mounts) = %v, want nil", err)
+	}
+}
