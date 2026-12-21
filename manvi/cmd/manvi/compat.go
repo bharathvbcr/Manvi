@@ -20,7 +20,7 @@ const (
 	// compatManifestDigest is the pinned SHA-256 hex digest of
 	// DevCouncil/protocols/schema-versions/v1.json. Checked against dc-compat
 	// before trusting any compatibility verdict.
-	compatManifestDigest = "f30965487b59a5505bfe6aba00a97391d3fd176d1b07047e5a9e25be7c7d9eb4"
+	compatManifestDigest = "ee3246672e387a9030c032fd9ecfd7513fda33c9f3453fc416ee4ea96c4afee9"
 
 	envCompatBinary   = "DC_COMPAT_BINARY"
 	compatProbeBudget = 5 * time.Second

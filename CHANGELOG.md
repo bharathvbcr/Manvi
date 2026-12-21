@@ -117,6 +117,8 @@ under **Unreleased** in the same commit as the code.
 - [waylode, serve] Add structured `cause` field (`pressure`, `sensor_unavailable`, `mixed`) to `hosttelemetry.Observation`, `HostResourceStatusResult`, and `HostResourceDirectivesResult`, unify memguard/Forge admission formatting with sanitized cache errors, and add `pressure_held`, `hold_reason`, and `hold_deadline` with a bounded hold budget to `ManagedContinueResult`.
   - Migration: All new JSON fields (`cause`, `pressure_held`, `hold_reason`, `hold_deadline`) are additive and optional (`omitempty`); older clients ignoring unknown fields remain compatible.
   - Migration: Update any client parsing memguard E_BUSY refusal strings to expect `warning`/`critical` labels without raw `level=%d` and operation-specific wording for launches, continuations, and Mavi sessions.
+- [waylode, jarvis, cli, serve] Manvi builds against DevCouncil 51ca5a0c (was 8c321804). It brings DevCouncil #880: the dc-store schema moves from 11 to 12 and the workbench schema from 19 to 20 for task symbol scopes (`planned_symbols`, `agent_appended_symbols`), and `manvi doctor` now expects a `dcstore` reporting 12 / 20. The DevMap store schema (45) is unchanged.
+  - Migration: Upgrade every `dcstore` binary that shares a workbench profile with Manvi to the DevCouncil 51ca5a0c build; a `dcstore` reporting dc-store 11 / workbench 19 now fails `manvi doctor`, and a Manvi built before this pin refuses an upgraded profile.
 
 ### Added
 
