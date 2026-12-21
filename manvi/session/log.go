@@ -167,6 +167,10 @@ const (
 	// LeaseChanged records a task lease acquisition or release for the session,
 	// without ever recording the lease token credential.
 	LeaseChanged Type = "lease/changed"
+	// ClaimVerifyReport records the advisory turn-end claim verification
+	// telemetry emitted by tools.ClaimVerifier. Strictly observational: never
+	// alters blocking verify/report verdicts or model-visible history.
+	ClaimVerifyReport Type = "verify/claim_report"
 )
 
 // Event is one durable record.

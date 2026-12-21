@@ -325,36 +325,50 @@ func (a *App) toggleInspector() {
 		return
 	}
 	if a.width > 0 && a.width < inspectorMinWidth {
-		if v.Inspector.Open && v.Inspector.modal {
-			v.Inspector.Open = false
-			v.Inspector.modal = false
-			if v.Focus == CtxInspector {
-				v.Focus = CtxPrompt
-			}
-			a.setNotice("inspector closed", StatusInfo)
-			return
-		}
-		if a.width < inspectorModalMinWidth {
-			a.setNotice("terminal too narrow for inspector (need >= "+itoa(inspectorModalMinWidth)+" cols)", StatusWarn)
-			return
-		}
-		v.Inspector.Open = true
-		v.Inspector.modal = true
-		v.Inspector.scroll = 0
-		v.Inspector.followThink = true
-		v.Focus = CtxInspector
-		a.setNotice("inspector open in modal overlay (Esc or Ctrl+B to close)", StatusInfo)
+		a.setInspector(!(v.Inspector.Open && v.Inspector.modal))
 		return
 	}
-	if v.Inspector.Open {
-		v.Inspector.Toggle()
+	a.setInspector(!v.Inspector.Open)
+}
+
+// setInspector explicitly opens or closes the active session's Inspector
+// idempotently while enforcing the same width and modal rules as toggleInspector.
+func (a *App) setInspector(open bool) {
+	v := a.Current()
+	if v == nil || v.Inspector == nil {
+		return
+	}
+	if !open {
+		if v.Inspector.Open {
+			v.Inspector.Open = false
+			v.Inspector.modal = false
+			v.Inspector.scroll = 0
+			v.Inspector.followThink = true
+		}
 		if v.Focus == CtxInspector {
 			v.Focus = CtxPrompt
 		}
 		a.setNotice("inspector closed", StatusInfo)
 		return
 	}
-	v.Inspector.Toggle()
+	if a.width > 0 && a.width < inspectorMinWidth {
+		if a.width < inspectorModalMinWidth {
+			a.setNotice("terminal too narrow for inspector (need >= "+itoa(inspectorModalMinWidth)+" cols)", StatusWarn)
+			return
+		}
+		if !v.Inspector.Open || !v.Inspector.modal {
+			v.Inspector.Open = true
+			v.Inspector.modal = true
+			v.Inspector.scroll = 0
+			v.Inspector.followThink = true
+		}
+		v.Focus = CtxInspector
+		a.setNotice("inspector open in modal overlay (Esc or Ctrl+B to close)", StatusInfo)
+		return
+	}
+	if !v.Inspector.Open {
+		v.Inspector.Toggle()
+	}
 	v.Inspector.modal = false
 	a.setNotice("inspector open (Ctrl+B to toggle)", StatusInfo)
 }

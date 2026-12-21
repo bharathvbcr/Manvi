@@ -447,7 +447,7 @@ func TestGenericCLIDriversRouteThroughAccountingProxyWithPlainTextStdout(t *test
 		{
 			name:      "swe-agent",
 			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			goodHelp:  "Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt>\n",
+			goodHelp:  "Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt> --env.repo.path <dir>\n",
 		},
 	}
 

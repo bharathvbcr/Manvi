@@ -35,7 +35,7 @@ const (
 
 // approvalClippedNotice is shown when an operator tries to confirm or pick an
 // option while the card's active controls were not painted on the last frame.
-const approvalClippedNotice = "approval controls are clipped — widen or lengthen the terminal, or press esc to deny"
+const approvalClippedNotice = "controls clipped — resize terminal or press esc to deny"
 
 // decisionLines lays a decision's subject out as styled rows: the label on the
 // first row and the rest indented under it. It is the one painter of a subject
@@ -247,7 +247,7 @@ func (c *ApprovalCard) activeControlMissing() bool {
 // card that offered only the listed options would quietly narrow every question
 // to the choices the model happened to think of, and the operator would have no
 // way to say the thing none of them says.
-const writeInOption = "write in a different answer"
+const writeInOption = "write in answer"
 
 type approvalStage int
 
@@ -259,7 +259,7 @@ const (
 // NewApprovalCard builds the card for a request.
 func NewApprovalCard(req ui.Request, reply chan ui.Decision) *ApprovalCard {
 	p := NewPrompt()
-	p.Placeholder = "why this is safe — recorded on the grant"
+	p.Placeholder = "reason for allowing"
 	c := &ApprovalCard{Request: req, Reply: reply, reason: p, arrived: time.Now(), Index: 1, Total: 1}
 	if !req.IsQuestion() {
 		// Unread until a frame has shown the end: a card that was never laid out
@@ -382,11 +382,11 @@ func (c *ApprovalCard) options() []string {
 		return append(out, writeInOption)
 	}
 	if !c.Request.Grantable {
-		return []string{"acknowledge - this rule is never grantable [esc/enter]"}
+		return []string{"acknowledge"}
 	}
 	return []string{
-		"deny - the operation is refused [esc]",
-		"allow once - record a scoped, reasoned grant [enter]",
+		"deny",
+		"allow once",
 	}
 }
 
@@ -592,6 +592,7 @@ type approvalLayout struct {
 	reasonRow       int // index within footer of the stageReason editor, or -1
 	subjectLast     int // index within body of the final subject row, or -1
 	subjectRowCount int
+	hasHintRow      bool // true when the final footer row is the inline modal hint bar
 }
 
 // layout builds the card's scrollable body and pinned action footer sections.
@@ -655,20 +656,13 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 		blankBody()
 		diffLines := strings.Split(c.Request.Diff, "\n")
 		maxDiff := 8
-		toggleHint := ""
-		if len(diffLines) > maxDiff {
-			if c.diffExpanded {
-				maxDiff = 40
-				toggleHint = "  [v collapse]"
-			} else {
-				toggleHint = "  [v expand]"
-			}
+		if c.diffExpanded {
+			maxDiff = 40
 		}
-		addBody(render.Styled(g.BoxTopLeft+g.HBar+" diff preview ", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}).
-			Append(toggleHint, muted))
+		addBody(render.Styled(g.BoxTopLeft+g.HBar+" diff preview", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}))
 		for idx, dl := range diffLines {
 			if idx >= maxDiff {
-				addBody(render.Styled(fmt.Sprintf("%s %s %d more diff lines (press v to toggle)", g.VBar, g.Ellipsis, len(diffLines)-maxDiff), muted))
+				addBody(render.Styled(fmt.Sprintf("%s %s %d more diff lines", g.VBar, g.Ellipsis, len(diffLines)-maxDiff), muted))
 				break
 			}
 			st := muted
@@ -710,25 +704,70 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 		addFooter(row)
 	}
 
-	if c.Request.MultiSelect && c.stage == stageChoose {
-		addFooter(render.Styled("space ticks an option; enter sends the ticked ones", muted))
-	}
-
 	if c.stage == stageReason {
 		blankFooter()
 		if c.isQuestion() {
-			addFooter(render.Styled("your answer (goes back to the model as you type it)", muted))
+			addFooter(render.Styled("your answer", muted))
 		} else {
-			addFooter(render.Styled("reason (required "+g.Dash+" a grant nobody can review later is not issued)", muted))
+			addFooter(render.Styled("reason (required)", muted))
 		}
 		res.reasonRow = len(res.footer)
 		blankFooter()
 	}
 	if !c.Request.Grantable && !c.isQuestion() {
-		addFooter(render.Styled("no grant clears this rule; the operation will be refused either way",
+		addFooter(render.Styled("never grantable "+g.Dash+" no grant clears this rule",
 			render.Style{Fg: th.Danger, Bg: th.BgOverlay}))
 	}
+	addFooter(c.inlineHintLine(th))
+	res.hasHintRow = true
 	return res
+}
+
+// inlineHintLine builds the single quiet inline modal hint row shown at the
+// bottom of the approval card footer.
+func (c *ApprovalCard) inlineHintLine(th Theme) render.Line {
+	g := th.Glyphs()
+	keyStyle := render.Style{Fg: th.FgMuted, Bg: th.BgOverlay}
+	labelStyle := render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}
+	if th.monochrome() {
+		keyStyle.Attrs |= render.Bold
+		labelStyle.Attrs |= render.Dim
+	}
+	sep := " " + g.Dot + " "
+
+	type hintPair struct {
+		key   string
+		label string
+	}
+	var pairs []hintPair
+	if c.stage == stageReason {
+		if c.isQuestion() {
+			pairs = append(pairs, hintPair{"enter", "send"}, hintPair{"esc", "back"})
+		} else {
+			pairs = append(pairs, hintPair{"enter", "allow"}, hintPair{"esc", "back"})
+		}
+	} else {
+		if c.isQuestion() && c.Request.MultiSelect {
+			pairs = append(pairs, hintPair{"space", "tick"})
+		}
+		pairs = append(pairs, hintPair{"enter", "confirm"}, hintPair{"esc", "deny"})
+		if c.Request.Diff != "" {
+			if c.diffExpanded {
+				pairs = append(pairs, hintPair{"v", "collapse"})
+			} else {
+				pairs = append(pairs, hintPair{"v", "expand"})
+			}
+		}
+	}
+
+	var line render.Line
+	for i, p := range pairs {
+		if i > 0 {
+			line = line.Append(sep, labelStyle)
+		}
+		line = line.Append(p.key, keyStyle).Append(" "+p.label, labelStyle)
+	}
+	return line
 }
 
 // content builds the card's combined body and footer lines and reports which
@@ -751,7 +790,7 @@ func (c *ApprovalCard) content(th Theme, width int) (lines []render.Line, reason
 
 // Height is how many rows the card needs at a width.
 func (c *ApprovalCard) Height(th Theme, width int) int {
-	inner := width - 6
+	inner := width - 2
 	if inner < 12 {
 		inner = 12
 	}
@@ -769,17 +808,17 @@ func (c *ApprovalCard) Height(th Theme, width int) int {
 		// One blank separator row (or scroll indicator row when overflowing).
 		sep = 1
 	}
-	// Two rows of frame and one of padding at each end.
-	return bodyH + sep + len(lay.footer) + 4
+	// One row for the top accent header rule; no bottom border or vertical padding.
+	return bodyH + sep + len(lay.footer) + 1
 }
 
 // Draw paints the card and returns the caret position, if the reason editor is
 // active.
 //
-// tick and fxOn drive the border's breathing pulse: a blocked turn is the one
-// thing on screen that needs a human, so the frame inhales slowly rather than
-// sitting still. When fxOn is false — plain theme, no colour, MANVI_FX=off —
-// the border is a flat accent as before.
+// tick and fxOn drive the top header rule's breathing pulse: a blocked turn is
+// the one thing on screen that needs a human, so the rule inhales slowly rather
+// than sitting still. When fxOn is false — plain theme, no colour, MANVI_FX=off
+// — the rule is a flat accent as before.
 func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, fxOn bool) render.Rect {
 	g := th.Glyphs()
 	accent := c.accent(th)
@@ -819,10 +858,8 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 	c.reason.ResetViewport()
 	c.subjectEndPainted = false
 
-	compact := r.H >= 3 && r.H <= 6
 	var inner render.Rect
-	switch {
-	case r.H < 3 || r.W < 4:
+	if r.H < 3 || r.W < 4 {
 		c.controlsClipped = true
 		c.leave()
 		if r.H >= 1 && r.W >= 4 {
@@ -832,61 +869,62 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 				DrawIn(b, render.Rect{X: r.X, Y: r.Y, W: r.W, H: 1})
 		}
 		return render.Rect{}
-	case compact:
-		// Compact chrome for 3-6 row panes: 1-row header bar and no vertical
-		// box borders or vertical padding so options stay visible and usable.
-		b.Fill(r, ' ', fill)
-		header := render.Rect{X: r.X, Y: r.Y, W: r.W, H: 1}
-		titleLine := render.Styled(title, render.Style{Fg: accent, Bg: th.BgOverlay, Attrs: render.Bold})
-		waitLine := render.Styled(waiting, render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay})
-		titleLine.Truncate(header.W).Draw(b, header.X, header.Y)
-		if waitW := waitLine.Width(); header.W-titleLine.Width() >= waitW {
-			waitLine.Draw(b, header.Right()-waitW, header.Y)
-		}
-		padX := 1
-		if r.W <= 4 {
-			padX = 0
-		}
-		inner = render.Rect{X: r.X + padX, Y: r.Y + 1, W: r.W - 2*padX, H: r.H - 1}
-	default:
-		box := render.Box{
-			Border: borderFor(th),
-			Style:  render.Style{Fg: border, Bg: th.BgOverlay},
-			Title: render.Styled(title,
-				render.Style{Fg: accent, Bg: th.BgOverlay, Attrs: render.Bold}),
-			Subtitle: render.Styled(waiting,
-				render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}),
-			Fill: &fill,
-		}
-		inner = box.Draw(b, r)
-		if inner.Empty() {
-			c.controlsClipped = true
-			c.leave()
-			return render.Rect{}
-		}
-		inner = inner.Pad(1, 2, 1, 2)
-		if inner.Empty() {
-			c.controlsClipped = true
-			c.leave()
-			return render.Rect{}
-		}
 	}
+
+	// Unified borderless ruled band for all heights r.H >= 3: a 1-row top
+	// accent rule with title left and waiting duration right, over a filled
+	// BgOverlay body with 1-column side inset and no bottom border or padding.
+	b.Fill(r, ' ', fill)
+	header := render.Rect{X: r.X, Y: r.Y, W: r.W, H: 1}
+	hbar := g.HBar
+	if !th.Unicode || th.monochrome() {
+		hbar = "-"
+	}
+	ruleStyle := render.Style{Fg: border, Bg: th.BgOverlay}
+	render.Styled(strings.Repeat(hbar, header.W), ruleStyle).Draw(b, header.X, header.Y)
+
+	titleLine := render.Styled(title, render.Style{Fg: accent, Bg: th.BgOverlay, Attrs: render.Bold})
+	waitLine := render.Styled(waiting, render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay})
+	titleX := header.X
+	if header.W > titleLine.Width()+2 {
+		titleX = header.X + 1
+	}
+	titleLine.Truncate(header.Right()-titleX).Draw(b, titleX, header.Y)
+	if waitW := waitLine.Width(); titleX+titleLine.Width()+1+waitW <= header.Right() {
+		waitX := header.Right() - waitW
+		if titleX+titleLine.Width()+2+waitW <= header.Right() {
+			waitX = header.Right() - waitW - 1
+		}
+		waitLine.Draw(b, waitX, header.Y)
+	}
+	padX := 1
+	if r.W <= 4 {
+		padX = 0
+	}
+	inner = render.Rect{X: r.X + padX, Y: r.Y + 1, W: r.W - 2*padX, H: r.H - 1}
 
 	lay := c.layout(th, inner.W)
 	reasonOnlyFooter := false
-	if compact && c.stage == stageReason && inner.H < len(lay.footer) && inner.H >= 2 {
-		// In compact mode, show a 2-row reason prompt (label + editor) so the
+	if c.stage == stageReason && inner.H < len(lay.footer) && inner.H >= 2 {
+		// In short panes, show a 2-row reason prompt (label + editor) so the
 		// operator can still complete an allow or write-in without clipping.
-		label := "reason (enter to allow, esc back)"
+		label := "reason (enter allow, esc back)"
 		if c.isQuestion() {
-			label = "your answer (enter to send, esc back)"
+			label = "your answer (enter send, esc back)"
 		}
 		lay.footer = []render.Line{
 			render.Styled(label, render.Style{Fg: th.FgMuted, Bg: th.BgOverlay}),
 			nil,
 		}
 		lay.reasonRow = 1
+		lay.hasHintRow = false
 		reasonOnlyFooter = true
+	}
+	if lay.hasHintRow && inner.H < len(lay.footer) && inner.H >= len(lay.footer)-1 {
+		// In a 3-row pane (inner.H == 2), drop the inline hint row so decision
+		// options remain visible and interactive without clipping.
+		lay.footer = lay.footer[:len(lay.footer)-1]
+		lay.hasHintRow = false
 	}
 	footerH := len(lay.footer)
 	if inner.H < footerH {
@@ -1135,15 +1173,15 @@ func (a *App) acceptApproval() []Effect {
 		case card.activeControlMissing():
 			a.setNotice(approvalClippedNotice, StatusWarn)
 		case was == stageChoose && card.SubjectUnread() && !card.isQuestion() && card.option != 0:
-			a.setNotice("the command is longer than the card — pgdn to the end before allowing it", StatusWarn)
+			a.setNotice("pgdn to end of command before allowing", StatusWarn)
 		case was == stageReason && card.isQuestion() && trimSpace(card.reason.Value()) == "":
-			a.setNotice("an empty answer is not an answer — type one, or press esc to leave it unanswered", StatusWarn)
+			a.setNotice("enter an answer, or press esc to dismiss", StatusWarn)
 		case was == stageReason && trimSpace(card.reason.Value()) == "":
-			a.setNotice("a reason is required — a grant nobody can review later is not issued", StatusWarn)
+			a.setNotice("a reason is required to allow", StatusWarn)
 		case needed:
 			// Enter did nothing, and silence would read as a broken key rather
 			// than as a question still waiting on an answer.
-			a.setNotice("tick at least one option with space — the cursor is not a selection", StatusWarn)
+			a.setNotice("tick at least one option with space", StatusWarn)
 		}
 		return nil
 	}

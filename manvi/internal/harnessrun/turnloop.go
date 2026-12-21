@@ -188,6 +188,17 @@ func NewTurnLoop(face TurnFace, deps TurnDeps) (*agent.Loop, error) {
 		}
 		return nil, err
 	}
+	if deps.Tools != nil && deps.Log != nil {
+		if cv := deps.Tools.ClaimVerifier(); cv != nil {
+			log := deps.Log
+			cv.SetTelemetrySink(func(rep tools.ClaimVerifyReport) {
+				// Strictly advisory: emit wire-only diagnostic event without
+				// mutating tool results or blocking verification verdicts.
+				rep.AdvisoryOnly = true
+				_, _ = log.Append(session.ClaimVerifyReport, rep)
+			})
+		}
+	}
 	if face.AttachBus != nil {
 		if err := face.AttachBus(loopBus); err != nil {
 			if disposeInbox != nil {

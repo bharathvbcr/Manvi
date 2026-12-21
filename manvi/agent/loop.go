@@ -749,6 +749,18 @@ func NewLoopContext(ctx context.Context, cfg Config, b *bus.Bus, log *session.Lo
 		}
 	}
 
+	if registry != nil && log != nil {
+		if cv := registry.ClaimVerifier(); cv != nil {
+			cv.SetTelemetrySink(func(rep tools.ClaimVerifyReport) {
+				// Strictly advisory: append to session log so ui.Project emits
+				// a wire-only ui.KindDiagnostic event without affecting model
+				// history or blocking verification verdicts.
+				rep.AdvisoryOnly = true
+				_, _ = log.Append(session.ClaimVerifyReport, rep)
+			})
+		}
+	}
+
 	// Compaction runs in the pre-step waterfall, but it does not rewrite the
 	// messages travelling through it. It appends to the log and re-derives, so
 	// what the model receives is what the log says — see agent/compaction.go
@@ -1856,6 +1868,13 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// normal path did not already end the turn.
 	defer l.closeOpenBoundaries()
 	defer l.announceTurnEnd(ctx)
+	claimsVerified := false
+	defer func() {
+		if !claimsVerified {
+			claimsVerified = true
+			l.verifyTurnClaims(&out, runErr)
+		}
+	}()
 	currentTurn, err := l.openTurn(ctx, prompt)
 	if err != nil {
 		return Outcome{}, err
@@ -2178,10 +2197,37 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 
 	out.ContextOverflowed = l.overflowed
 
+	if !claimsVerified {
+		claimsVerified = true
+		l.verifyTurnClaims(&out, nil)
+	}
+
 	if err := l.endTurn(); err != nil {
 		return out, err
 	}
 	return out, nil
+}
+
+// verifyTurnClaims runs advisory turn-end claim verification against the
+// turn's final assistant prose and resets the verifier's per-turn buffers so
+// probe and receipt memory stays bounded across multi-turn sessions.
+func (l *Loop) verifyTurnClaims(out *Outcome, runErr error) {
+	if l.tools == nil {
+		return
+	}
+	cv := l.tools.ClaimVerifier()
+	if cv == nil {
+		return
+	}
+	defer cv.ResetTurn()
+
+	finalText := ""
+	if out != nil {
+		finalText = out.Final.Text()
+	}
+	if runErr == nil || strings.TrimSpace(finalText) != "" || len(cv.Probes()) > 0 || len(cv.Receipts()) > 0 {
+		_ = cv.VerifyProse(finalText)
+	}
 }
 
 // endStep closes the open step in the log, recording what the step spent. A

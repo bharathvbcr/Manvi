@@ -2,27 +2,79 @@ package main
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 )
 
-// parsedArgs holds the result of strict CLI argument parsing for a subcommand.
-type parsedArgs struct {
-	bools      map[string]bool
-	values     map[string]string
-	positional []string
+// globalBoolFlags are the process-wide boolean flags accepted before or after
+// a subcommand name (up to the first "--" option terminator).
+var globalBoolFlags = []string{
+	"--yolo",
+	"--allow-unlocked-credentials",
 }
 
-// parseStrictArgs validates and parses args for cmd against the explicitly
-// allowed boolean flags (e.g. "--json", "--all") and value flags (e.g. "--ttl",
-// "--model"). It respects "--" as the option terminator: tokens after "--" are
-// recorded verbatim as positional arguments. Any unknown option or missing flag
-// value returns an error naming the offending token and referencing
-// "manvi <cmd> --help".
-func parseStrictArgs(cmd string, args []string, boolFlags []string, valueFlags []string) (parsedArgs, error) {
+// takeGlobalBoolFlag removes every occurrence of flag from args before the
+// first "--" option terminator and reports whether one was present. The "--"
+// terminator and all subsequent tokens are preserved verbatim.
+//
+// It returns a fresh slice rather than filtering in place: callers pass
+// os.Args[1:], and mutating the process's own argument vector would be a
+// surprise nobody reading the call site would expect.
+func takeGlobalBoolFlag(args []string, flag string) ([]string, bool) {
+	kept := make([]string, 0, len(args))
+	found := false
+	for i, a := range args {
+		if a == "--" {
+			kept = append(kept, args[i:]...)
+			break
+		}
+		if a == flag {
+			found = true
+			continue
+		}
+		kept = append(kept, a)
+	}
+	return kept, found
+}
+
+// strictFlagSpec describes one CLI option accepted by parseStrictSpecArgs and
+// shared with pre-exec option scanners such as scanApproveFD.
+type strictFlagSpec struct {
+	name       string   // canonical flag name, e.g. "--prompt"
+	aliases    []string // optional aliases, e.g. []string{"-p"}
+	takesValue bool     // true for value-taking flags, false for boolean flags
+	repeatable bool     // true when repeated values accumulate in multiValues
+}
+
+func indexStrictFlagSpecs(specs []strictFlagSpec) map[string]strictFlagSpec {
+	byFlag := make(map[string]strictFlagSpec, len(specs))
+	for _, spec := range specs {
+		byFlag[spec.name] = spec
+		for _, alias := range spec.aliases {
+			byFlag[alias] = spec
+		}
+	}
+	return byFlag
+}
+
+// parsedArgs holds the result of strict CLI argument parsing for a subcommand.
+type parsedArgs struct {
+	bools       map[string]bool
+	values      map[string]string
+	multiValues map[string][]string
+	positional  []string
+}
+
+// parseStrictSpecArgs validates and parses args for cmd against specs. It
+// supports flag aliases, repeatable value flags, inline "--flag=value" syntax,
+// and "--" as the option terminator: tokens after "--" are recorded verbatim
+// as positional arguments. Any unknown option or missing flag value returns an
+// error naming the offending token and referencing "manvi <cmd> --help".
+func parseStrictSpecArgs(cmd string, args []string, specs []strictFlagSpec) (parsedArgs, error) {
+	byFlag := indexStrictFlagSpecs(specs)
 	res := parsedArgs{
-		bools:  make(map[string]bool, len(boolFlags)),
-		values: make(map[string]string, len(valueFlags)),
+		bools:       make(map[string]bool),
+		values:      make(map[string]string),
+		multiValues: make(map[string][]string),
 	}
 	rest := args
 	for len(rest) > 0 {
@@ -32,24 +84,33 @@ func parseStrictArgs(cmd string, args []string, boolFlags []string, valueFlags [
 			res.positional = append(res.positional, rest...)
 			break
 		}
-		if slices.Contains(boolFlags, arg) {
-			res.bools[arg] = true
-			continue
-		}
-		if slices.Contains(valueFlags, arg) {
+		if spec, ok := byFlag[arg]; ok {
+			if !spec.takesValue {
+				res.bools[spec.name] = true
+				continue
+			}
 			if len(rest) == 0 || rest[0] == "" || rest[0] == "--" {
 				return parsedArgs{}, fmt.Errorf("option %q requires a value (see: manvi %s --help)", arg, cmd)
 			}
-			res.values[arg] = rest[0]
+			val := rest[0]
 			rest = rest[1:]
+			res.values[spec.name] = val
+			if spec.repeatable {
+				res.multiValues[spec.name] = append(res.multiValues[spec.name], val)
+			}
 			continue
 		}
-		if name, val, hasEq := strings.Cut(arg, "="); hasEq && slices.Contains(valueFlags, name) {
-			if val == "" {
-				return parsedArgs{}, fmt.Errorf("option %q requires a value (see: manvi %s --help)", name, cmd)
+		if name, val, hasEq := strings.Cut(arg, "="); hasEq {
+			if spec, ok := byFlag[name]; ok && spec.takesValue {
+				if val == "" {
+					return parsedArgs{}, fmt.Errorf("option %q requires a value (see: manvi %s --help)", name, cmd)
+				}
+				res.values[spec.name] = val
+				if spec.repeatable {
+					res.multiValues[spec.name] = append(res.multiValues[spec.name], val)
+				}
+				continue
 			}
-			res.values[name] = val
-			continue
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
 			return parsedArgs{}, unknownOptionError(cmd, arg)
@@ -57,6 +118,59 @@ func parseStrictArgs(cmd string, args []string, boolFlags []string, valueFlags [
 		res.positional = append(res.positional, arg)
 	}
 	return res, nil
+}
+
+// scanStrictFlagValues scans args using specs for all non-empty values passed
+// to the canonical target flag before the first "--" option terminator. Unlike
+// parseStrictSpecArgs, it tolerates unknown flags and missing values so
+// pre-exec scanners can inspect a single flag without pre-empting full
+// argument validation.
+func scanStrictFlagValues(args []string, specs []strictFlagSpec, target string) []string {
+	byFlag := indexStrictFlagSpecs(specs)
+	var found []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		if spec, ok := byFlag[arg]; ok {
+			if spec.takesValue {
+				if i+1 >= len(args) || args[i+1] == "--" {
+					continue
+				}
+				i++
+				if spec.name == target && args[i] != "" {
+					found = append(found, args[i])
+				}
+			}
+			continue
+		}
+		if name, val, hasEq := strings.Cut(arg, "="); hasEq {
+			if spec, ok := byFlag[name]; ok && spec.takesValue {
+				if spec.name == target && val != "" {
+					found = append(found, val)
+				}
+			}
+		}
+	}
+	return found
+}
+
+// parseStrictArgs validates and parses args for cmd against the explicitly
+// allowed boolean flags (e.g. "--json", "--all") and value flags (e.g. "--ttl",
+// "--model"). It respects "--" as the option terminator: tokens after "--" are
+// recorded verbatim as positional arguments. Any unknown option or missing flag
+// value returns an error naming the offending token and referencing
+// "manvi <cmd> --help".
+func parseStrictArgs(cmd string, args []string, boolFlags []string, valueFlags []string) (parsedArgs, error) {
+	specs := make([]strictFlagSpec, 0, len(boolFlags)+len(valueFlags))
+	for _, f := range boolFlags {
+		specs = append(specs, strictFlagSpec{name: f})
+	}
+	for _, f := range valueFlags {
+		specs = append(specs, strictFlagSpec{name: f, takesValue: true})
+	}
+	return parseStrictSpecArgs(cmd, args, specs)
 }
 
 func unknownOptionError(cmd, opt string) error {

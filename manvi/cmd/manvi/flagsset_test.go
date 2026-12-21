@@ -156,6 +156,48 @@ func TestFlagsSetSaysHowToMakeItDurable(t *testing.T) {
 	}
 }
 
+// TestFlagsSetSessionSurfaceOmitsDurabilityAdviceButKeepsWarnings ensures
+// surfaceSession omits the CLI process-lifetime lecture while preserving no-op
+// notes, safety warnings, and session reach text.
+func TestFlagsSetSessionSurfaceOmitsDurabilityAdviceButKeepsWarnings(t *testing.T) {
+	reg := newTestRegistry(t)
+
+	var out bytes.Buffer
+	if _, err := setFlag(&out, reg, []string{flags.HarnessPosture, flags.PostureYolo}, surfaceSession); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "as long as this process") || strings.Contains(out.String(), "To make it durable") {
+		t.Errorf("surfaceSession printed CLI durability advice:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "no longer at its safest value") {
+		t.Errorf("surfaceSession dropped safety warning:\n%s", out.String())
+	}
+
+	// Repeating the same value from the same layer keeps the no-op note.
+	out.Reset()
+	if _, err := setFlag(&out, reg, []string{flags.HarnessPosture, flags.PostureYolo}, surfaceSession); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "nothing changed") {
+		t.Errorf("surfaceSession dropped no-op note:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "as long as this process") {
+		t.Errorf("surfaceSession printed CLI durability advice on no-op:\n%s", out.String())
+	}
+
+	// Reload reach text is still printed on surfaceSession without CLI durability advice.
+	out.Reset()
+	if _, err := setFlag(&out, reg, []string{flags.GrantsAgentEnabled, "false"}, surfaceSession); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "reloaded before the next turn") {
+		t.Errorf("surfaceSession dropped reach text:\n%s", out.String())
+	}
+	if strings.Contains(out.String(), "as long as this process") {
+		t.Errorf("surfaceSession printed CLI durability advice on reload flag:\n%s", out.String())
+	}
+}
+
 // TestFlagsSetReportsHowFarTheChangeReaches. A registry that accepts a change
 // and prints the new value has done half a job; the other half is whether the
 // code governed by the flag will read it.
