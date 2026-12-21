@@ -597,14 +597,14 @@ func TestPRReviewLappiFailClosedPreconditions(t *testing.T) {
 			diffScope:  cleanDiff,
 			gate:       prgate.Report{Outcome: prgate.OutcomeSuccess, SensitivePaths: []string{".github/workflows/ci.yml"}},
 			verify:     cleanVerify,
-			wantReason: "sensitive_paths_touched",
+			wantReason: "sensitive_paths_changed",
 		},
 		{
 			name:       "dependency_paths_touched",
 			diffScope:  cleanDiff,
 			gate:       prgate.Report{Outcome: prgate.OutcomeSuccess, DependencyPaths: []string{"go.sum"}},
 			verify:     cleanVerify,
-			wantReason: "dependency_paths_touched",
+			wantReason: "dependency_paths_changed",
 		},
 		{
 			name:      "verification_check_failed",
@@ -623,7 +623,7 @@ func TestPRReviewLappiFailClosedPreconditions(t *testing.T) {
 			},
 			gate:       cleanGate,
 			verify:     cleanVerify,
-			wantReason: "devmap_blast_incomplete",
+			wantReason: "devmap_impact_incomplete",
 		},
 		{
 			name: "devmap_blast_not_complete",
@@ -633,7 +633,7 @@ func TestPRReviewLappiFailClosedPreconditions(t *testing.T) {
 			},
 			gate:       cleanGate,
 			verify:     cleanVerify,
-			wantReason: "devmap_blast_incomplete",
+			wantReason: "devmap_impact_incomplete",
 		},
 		{
 			name: "devmap_blast_completeness_envelope_incomplete",
@@ -647,7 +647,7 @@ func TestPRReviewLappiFailClosedPreconditions(t *testing.T) {
 			},
 			gate:       cleanGate,
 			verify:     cleanVerify,
-			wantReason: "devmap_blast_incomplete",
+			wantReason: "devmap_impact_incomplete",
 		},
 		{
 			name: "devmap_blast_unattributed",
@@ -657,7 +657,7 @@ func TestPRReviewLappiFailClosedPreconditions(t *testing.T) {
 			},
 			gate:       cleanGate,
 			verify:     cleanVerify,
-			wantReason: "devmap_blast_incomplete",
+			wantReason: "devmap_impact_incomplete",
 		},
 		{
 			name: "devmap_blast_coverage_gaps",
@@ -667,7 +667,7 @@ func TestPRReviewLappiFailClosedPreconditions(t *testing.T) {
 			},
 			gate:       cleanGate,
 			verify:     cleanVerify,
-			wantReason: "devmap_blast_incomplete",
+			wantReason: "devmap_impact_incomplete",
 		},
 		{
 			name: "files_omitted",
