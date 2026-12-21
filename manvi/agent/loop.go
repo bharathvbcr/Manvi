@@ -2048,7 +2048,11 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		malformedCalls := len(response.Malformed) + tally.schemaErrors
 		validCalls := max(0, len(calls)-tally.schemaErrors)
 		malformedDecision := malformedCtrl.observe(
-			validCalls, malformedCalls, l.hitOutputCap(ctx, response), l.coreToolsOnly(),
+			validCalls,
+			malformedCalls,
+			malformedRetryTools(response.Malformed, tally.schemaErrorTools),
+			l.hitOutputCap(ctx, response),
+			l.coreToolsOnly(),
 		)
 		if malformedDecision.escalateEffort {
 			tally.circling = true
@@ -2098,7 +2102,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			var retainedPinned []string
 			if malformedDecision.narrowTools {
 				before := len(l.schemas())
-				l.setTurnPinnedTools(tally.schemaErrorTools)
+				l.setTurnPinnedTools(malformedCtrl.pinnedTools())
 				l.turnCoreToolsOnly.Store(true)
 				afterSchemas := l.schemas()
 				after := len(afterSchemas)
@@ -2618,6 +2622,7 @@ type stepTally struct {
 }
 
 func (t *stepTally) recordSchemaErrorTool(name string) {
+	name = strings.TrimSpace(name)
 	if name == "" {
 		return
 	}
@@ -2627,6 +2632,27 @@ func (t *stepTally) recordSchemaErrorTool(name string) {
 		}
 	}
 	t.schemaErrorTools = append(t.schemaErrorTools, name)
+}
+
+// malformedRetryTools gathers trimmed, non-empty tool names from both
+// adapter-level response.Malformed entries and schema-validation rejections so
+// malformedController can pin every retried tool across a consecutive streak.
+func malformedRetryTools(malformed []llm.MalformedCall, schemaErrorTools []string) []string {
+	if len(malformed) == 0 && len(schemaErrorTools) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(malformed)+len(schemaErrorTools))
+	for _, m := range malformed {
+		if name := strings.TrimSpace(m.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	for _, name := range schemaErrorTools {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			names = append(names, trimmed)
+		}
+	}
+	return names
 }
 
 // dispatchCalls runs one response's tool calls, overlapping non-conflicting
