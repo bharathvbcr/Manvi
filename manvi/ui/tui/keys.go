@@ -147,8 +147,8 @@ var bindings = []Binding{
 	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxApproval, Label: "scroll card up"},
 	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxApproval, Label: "scroll card down"},
 	{Keys: []string{"v"}, Cmd: CmdToggleApprovalDiff, Ctx: CtxApproval, Label: "expand diff"},
-	{Keys: []string{"enter"}, Cmd: CmdAccept, Ctx: CtxApproval, Label: "confirm", Hint: true},
-	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxApproval, Label: "deny", Hint: true},
+	{Keys: []string{"enter"}, Cmd: CmdAccept, Ctx: CtxApproval, Label: "confirm"},
+	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxApproval, Label: "deny"},
 
 	// Prompt.
 	{Keys: []string{"enter"}, Cmd: CmdSubmit, Ctx: CtxPrompt, Label: "send"},
@@ -307,19 +307,15 @@ func hintsFor(ctx Context, multiline bool) []Binding {
 }
 
 // hintsForStatus returns shortcut-bar entries for a context, dynamically
-// surfacing multiline prompt chords and the approval diff toggle only when
-// the active approval carries a non-empty diff preview.
+// surfacing multiline prompt chords. Modal approval hints (enter, esc, v,
+// space) are rendered inline inside ApprovalCard rather than duplicated here.
 func hintsForStatus(ctx Context, multiline, approvalHasDiff bool) []Binding {
+	_ = approvalHasDiff
 	var out []Binding
 	if ctx == CtxPrompt && multiline {
 		out = append(out,
 			Binding{Keys: []string{"enter"}, Cmd: CmdNewline, Ctx: CtxPrompt, Label: "newline", Hint: true},
 			Binding{Keys: []string{"alt+enter / ctrl+j"}, Cmd: CmdForceSubmit, Ctx: CtxPrompt, Label: "send", Hint: true},
-		)
-	}
-	if ctx == CtxApproval && approvalHasDiff {
-		out = append(out,
-			Binding{Keys: []string{"v"}, Cmd: CmdToggleApprovalDiff, Ctx: CtxApproval, Label: "expand diff", Hint: true},
 		)
 	}
 	for _, b := range bindings {
