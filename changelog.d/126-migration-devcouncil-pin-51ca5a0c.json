@@ -1,0 +1,13 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "Manvi builds against DevCouncil 51ca5a0c (was 8c321804). It brings DevCouncil #880: the dc-store schema moves from 11 to 12 and the workbench schema from 19 to 20 for task symbol scopes (`planned_symbols`, `agent_appended_symbols`), and `manvi doctor` now expects a `dcstore` reporting 12 / 20. The DevMap store schema (45) is unchanged.",
+  "migration_steps": [
+    "Upgrade every `dcstore` binary that shares a workbench profile with Manvi to the DevCouncil 51ca5a0c build; a `dcstore` reporting dc-store 11 / workbench 19 now fails `manvi doctor`, and a Manvi built before this pin refuses an upgraded profile."
+  ]
+}

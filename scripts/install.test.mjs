@@ -106,7 +106,7 @@ describe("Manvi scripts/install.sh bootstrapper", () => {
       mkdirSync(path.join(prevRelease, "bin"), { recursive: true });
       makeFakeGo(fakeBinDir);
 
-      // Seed active release with a stale schema-17 dcstore (Manvi expects 19).
+      // Seed active release with a stale schema-17 dcstore (Manvi expects 20).
       makeFakeDcstore(path.join(prevRelease, "bin", "dcstore"), {
         schemaVersion: 11,
         workbenchSchema: 17,
@@ -138,8 +138,8 @@ describe("Manvi scripts/install.sh bootstrapper", () => {
       makeFakeGo(fakeBinDir);
 
       makeFakeDcstore(path.join(prevRelease, "bin", "dcstore"), {
-        schemaVersion: 11,
-        workbenchSchema: 19,
+        schemaVersion: 12,
+        workbenchSchema: 20,
       });
       symlinkSync("releases/prev-release", path.join(prefix, "current"));
 
@@ -215,7 +215,7 @@ for b in devmap dcverify dcgrep; do
 done
 cat > "$out/bin/dcstore" <<'DCEOF'
 #!/bin/sh
-echo '{"schema_version":"11","workbench_schema":"19"}'
+echo '{"schema_version":"12","workbench_schema":"20"}'
 DCEOF
 chmod +x "$out/bin/dcstore"
 `,
@@ -247,7 +247,7 @@ chmod +x "$out/bin/dcstore"
     mkdirSync(fakeBinDir, { recursive: true });
     mkdirSync(prevBin, { recursive: true });
     makeFakeGo(fakeBinDir);
-    makeFakeDcstore(path.join(prevBin, "dcstore"), { schemaVersion: 11, workbenchSchema: 19 });
+    makeFakeDcstore(path.join(prevBin, "dcstore"), { schemaVersion: 12, workbenchSchema: 20 });
     makeFakeDevmap(path.join(prevBin, "devmap"));
     symlinkSync("releases/prev-release", path.join(prefix, "current"));
     const legacyDirs = [".local/bin", ".cargo/bin", "go/bin"].map((d) => path.join(homeDir, d));
@@ -361,7 +361,7 @@ chmod +x "$out/bin/dcstore"
           commit: "0123456789abcdef0123456789abcdef01234567",
           schemas: {
             devmap_store: { current_schema_version: 1, min_reader_schema_version: 1 },
-            dc_store: { schema_version: 11, workbench_schema: 19 },
+            dc_store: { schema_version: 12, workbench_schema: 20 },
           },
         }),
         "utf8",
@@ -404,7 +404,7 @@ printf '#!/bin/sh\necho "0.9.0 (store schema 39, build test)"\n' > "$out/bin/dev
 chmod +x "$out/bin/devmap"
 cat > "$out/bin/dcstore" <<'DCEOF'
 #!/bin/sh
-echo '{"schema_version":"11","workbench_schema":"19"}'
+echo '{"schema_version":"12","workbench_schema":"20"}'
 DCEOF
 chmod +x "$out/bin/dcstore"
 `,
@@ -416,7 +416,7 @@ chmod +x "$out/bin/dcstore"
           schema_version: 1,
           tag: "v0.2.3",
           commit: PINNED_DEVCOUNCIL_COMMIT,
-          schemas: { dc_store: { schema_version: 11, workbench_schema: 19 } },
+          schemas: { dc_store: { schema_version: 12, workbench_schema: 20 } },
         }),
         "utf8",
       );
@@ -544,7 +544,7 @@ printf '#!/bin/sh\necho "0.9.0 (store schema 39, build test)"\n' > "$out/bin/dev
 chmod +x "$out/bin/devmap"
 cat > "$out/bin/dcstore" <<'DCEOF'
 #!/bin/sh
-echo '{"schema_version":"11","workbench_schema":"19"}'
+echo '{"schema_version":"12","workbench_schema":"20"}'
 DCEOF
 chmod +x "$out/bin/dcstore"
 `,
