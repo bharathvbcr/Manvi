@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
@@ -58,6 +59,8 @@ func TestStandaloneTaskLeaseIsValidatedByTheStore(t *testing.T) {
 				{Path: "**", AllowedChange: dc.ChangeDelete},
 			},
 		},
+		// Longer than the default, as a host with long episodes asks for.
+		StandaloneLeaseTTL: 3 * time.Hour,
 	})
 	if err != nil {
 		t.Fatalf("BuildPipeline: %v", err)
@@ -73,6 +76,17 @@ func TestStandaloneTaskLeaseIsValidatedByTheStore(t *testing.T) {
 	valid, err := client.Valid(ctx, state.TaskID, state.Token)
 	if err != nil || !valid {
 		t.Fatalf("the session holds a lease the store did not issue: valid=%v err=%v", valid, err)
+	}
+	active, err := client.Active(ctx, state.TaskID)
+	if err != nil || active == nil {
+		t.Fatalf("Active: lease=%v err=%v", active, err)
+	}
+	expires, err := time.Parse(time.RFC3339, active.ExpiresAt)
+	if err != nil {
+		t.Fatalf("lease expiry %q: %v", active.ExpiresAt, err)
+	}
+	if left := time.Until(expires); left < 2*time.Hour {
+		t.Fatalf("the standalone lease expires in %v; the episode asked for 3h and nothing renews it", left)
 	}
 
 	write := func(name string) tools.Result {

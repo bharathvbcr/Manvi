@@ -33,6 +33,7 @@ func TestLoadAll19Tasks(t *testing.T) {
 }
 
 func TestEndToEndManvibenchBinsearchAndComparePy(t *testing.T) {
+	useTestDCStore(t)
 	skipWithoutHiddenTestChecker(t, "")
 	benchRoot := repoBenchRoot(t)
 	tmp := t.TempDir()
@@ -530,6 +531,7 @@ func newBinsearchReplayProvider(repeats int) llm.Provider {
 }
 
 func TestSeedPinningAndAll17ProtocolKeys(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 	tmp := t.TempDir()
 	resultsDir := filepath.Join(tmp, "results")
@@ -629,6 +631,7 @@ func TestSeedPinningAndAll17ProtocolKeys(t *testing.T) {
 }
 
 func TestLocalProviderReceivesPerRepeatSeedAndSampling(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 	tmp := t.TempDir()
 	resultsDir := filepath.Join(tmp, "results")
@@ -742,6 +745,7 @@ func (m *mockSubAgentRunner) RunSubAgent(_ context.Context, _ devcouncil.SubAgen
 }
 
 func TestSubAgentMeterRecordsMockRunnerTelemetry(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 	tmp := t.TempDir()
 	resultsDir := filepath.Join(tmp, "results")
@@ -860,6 +864,7 @@ func TestSubAgentMeterRecordsMockRunnerTelemetry(t *testing.T) {
 }
 
 func TestComparePyPoolsDisjointSeededManvibenchRepeatsWithoutWarnings(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 	tmp := t.TempDir()
 	resultsDir := filepath.Join(tmp, "results")
@@ -978,6 +983,7 @@ func TestRunRefusesProtocolFlagsTheProviderWouldNotReceive(t *testing.T) {
 	}
 }
 func TestReplayDirEndToEndAndValidation(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 	replayDir := filepath.Join(benchRoot, "ci", "replay")
 	tmp := t.TempDir()

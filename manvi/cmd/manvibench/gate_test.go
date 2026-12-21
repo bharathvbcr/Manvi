@@ -154,6 +154,7 @@ func TestManvibenchDCVerifyGateFailsClosedOnInvalidBinary(t *testing.T) {
 }
 
 func TestManvibenchEndOfTurnCheckAndDCVerifyGateBounceRecovery(t *testing.T) {
+	useTestDCStore(t)
 	// The bounce recovery is judged by the hidden tests.
 	skipWithoutHiddenTestChecker(t, "")
 	benchRoot := repoBenchRoot(t)
@@ -302,6 +303,7 @@ func TestManvibenchEndOfTurnCheckAndDCVerifyGateBounceRecovery(t *testing.T) {
 }
 
 func TestManvibenchPairedControlAndGatedMetadataAndComparePy(t *testing.T) {
+	useTestDCStore(t)
 	// The gated arm recovers only by passing the hidden tests.
 	skipWithoutHiddenTestChecker(t, "")
 	benchRoot := repoBenchRoot(t)
@@ -797,6 +799,7 @@ func TestReproduceVerificationGateAblation(t *testing.T) {
 }
 
 func TestReplayDecodingRegressionGate(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 	replayDir := filepath.Join(benchRoot, "ci", "replay")
 	baselinePath := filepath.Join(benchRoot, "ci", "replay-baseline.json")

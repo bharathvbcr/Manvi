@@ -177,10 +177,16 @@ func TestBuildAndExportPublishedSummaryV1EmitsParityStagesAndProvenance(t *testi
 	}
 }
 
-func TestManviInProcessStandaloneTaskAvoidsCheckoutError(t *testing.T) {
-	// The standalone task is planned and leased in a real store, which
-	// BuildPipeline runs by name.
+// useTestDCStore puts the test build of dcstore first on PATH for t. An
+// in-process episode plans and leases its standalone task in a real store,
+// which BuildPipeline runs by name, so every test that runs one needs it.
+func useTestDCStore(t *testing.T) {
+	t.Helper()
 	t.Setenv("PATH", filepath.Dir(testsupport.DCStore(t))+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestManviInProcessStandaloneTaskAvoidsCheckoutError(t *testing.T) {
+	useTestDCStore(t)
 	sandboxDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(sandboxDir, "slug.py"), []byte("def slug(s):\n    return s\n"), 0o644); err != nil {
 		t.Fatal(err)

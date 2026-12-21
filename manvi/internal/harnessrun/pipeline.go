@@ -39,6 +39,11 @@ type PipelineConfig struct {
 	SubAgent                  devcouncil.SubAgentRunner
 	WithholdBatch             bool
 	StandaloneTask            *dc.Task
+	// StandaloneLeaseTTL is how long the standalone task's lease lasts. Nothing
+	// renews it during an episode, so a host whose episodes can run longer than
+	// pipelineLeaseTTL sets it to cover them; a shorter or zero value means
+	// pipelineLeaseTTL.
+	StandaloneLeaseTTL time.Duration
 }
 
 // Pipeline holds the constructed gate, devcouncil native tool registry, and
@@ -190,7 +195,7 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 	}
 	releaseStandalone := func() {}
 	if cfg.StandaloneTask != nil {
-		release, err := adoptStandaloneLease(storeClient, native, cfg.StandaloneTask)
+		release, err := adoptStandaloneLease(storeClient, native, cfg.StandaloneTask, max(cfg.StandaloneLeaseTTL, pipelineLeaseTTL))
 		if err != nil {
 			native.Close()
 			removeOwnStoreDir()
@@ -227,7 +232,7 @@ const standaloneStoreBound = 30 * time.Second
 // with the store, as they do a lease taken through devcouncil_checkout_task:
 // there is no token the tools accept without asking. The returned function
 // gives the lease back.
-func adoptStandaloneLease(client *store.Client, native *devcouncil.Registry, task *dc.Task) (func(), error) {
+func adoptStandaloneLease(client *store.Client, native *devcouncil.Registry, task *dc.Task, ttl time.Duration) (func(), error) {
 	id := strings.TrimSpace(task.ID)
 	if id == "" {
 		return nil, errors.New("a standalone task needs an id")
@@ -271,7 +276,7 @@ func adoptStandaloneLease(client *store.Client, native *devcouncil.Registry, tas
 		return nil, fmt.Errorf("planning task %s in the store: %w", id, err)
 	}
 	lease, err := client.Acquire(ctx, store.AcquireRequest{
-		TaskID: id, Owner: "manvibench", TTL: pipelineLeaseTTL,
+		TaskID: id, Owner: "manvibench", TTL: ttl,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("leasing task %s: %w", id, err)

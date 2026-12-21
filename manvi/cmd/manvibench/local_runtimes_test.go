@@ -62,6 +62,7 @@ func writeChatCompletion(w http.ResponseWriter, model, content string) {
 }
 
 func TestManvibenchEndToEndVLLM(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 	var modelsHits, chatHits atomic.Int32
 	srv := newMockOpenAIServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -142,6 +143,7 @@ func TestManvibenchEndToEndVLLM(t *testing.T) {
 }
 
 func TestManvibenchEndToEndLMStudio(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 	var nativeModelsHits, chatHits atomic.Int32
 	srv := newMockOpenAIServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -278,6 +280,7 @@ func TestManvibenchEndToEndLMStudio(t *testing.T) {
 }
 
 func TestManvibenchAutoDiscoveryAndAmbiguity(t *testing.T) {
+	useTestDCStore(t)
 	benchRoot := repoBenchRoot(t)
 
 	vllmSrv := newMockOpenAIServer(t, func(w http.ResponseWriter, r *http.Request) {
