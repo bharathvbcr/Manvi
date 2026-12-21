@@ -321,3 +321,73 @@ func TestAtomicStateFileWriteReadStalenessAndSymlinkRejection(t *testing.T) {
 		t.Fatal("expected WriteSnapshotAtomic to reject symlink directory")
 	}
 }
+
+func TestVersionedTierContractAndSnapshotRoundTrip(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "memguard")
+	statePath := filepath.Join(dir, "state.json")
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	snap := calmSnap(now)
+	snap.SchemaVersion = SnapshotSchemaVersion
+	snap.Tier = TierElevated
+	snap.RawTier = TierElevated
+	snap.Reasons = []string{"pressure_level=2 (elevated)"}
+
+	if !snap.HasDaemonTier() {
+		t.Fatal("expected HasDaemonTier() == true for v1 snapshot")
+	}
+	cloned := snap.Clone()
+	cloned.Reasons[0] = "mutated"
+	if snap.Reasons[0] != "pressure_level=2 (elevated)" {
+		t.Fatalf("Clone did not deep-copy Reasons: %v", snap.Reasons)
+	}
+
+	if err := WriteSnapshotAtomic(statePath, snap); err != nil {
+		t.Fatalf("WriteSnapshotAtomic: %v", err)
+	}
+	got, fresh, err := ReadSnapshotFresh(statePath, now.Add(time.Second), DefaultMaxAge)
+	if err != nil || !fresh {
+		t.Fatalf("ReadSnapshotFresh = (fresh=%v, err=%v), want fresh", fresh, err)
+	}
+	if !got.HasDaemonTier() || got.Tier != TierElevated || got.RawTier != TierElevated || !slices.Equal(got.Reasons, snap.Reasons) {
+		t.Fatalf("round-trip mismatch: got=%+v want tier=%q reasons=%v", got, TierElevated, snap.Reasons)
+	}
+
+	// Legacy v0 snapshot without tier remains backward-compatible.
+	legacy := calmSnap(now)
+	if legacy.HasDaemonTier() {
+		t.Fatal("expected HasDaemonTier() == false for legacy v0 snapshot")
+	}
+	if err := ValidateTierContract(0, "", ""); err != nil {
+		t.Fatalf("ValidateTierContract(v0) = %v, want nil", err)
+	}
+
+	// Unknown future schema version and invalid tier must fail loudly.
+	for _, tc := range []struct {
+		name    string
+		version int
+		tier    Tier
+		rawTier Tier
+	}{
+		{"future_version", SnapshotSchemaVersion + 1, TierElevated, TierElevated},
+		{"negative_version", -1, TierClear, TierClear},
+		{"v1_missing_tier", SnapshotSchemaVersion, "", TierClear},
+		{"v1_invalid_tier", SnapshotSchemaVersion, Tier("bogus"), TierClear},
+		{"v1_invalid_raw_tier", SnapshotSchemaVersion, TierClear, Tier("bogus")},
+	} {
+		if err := ValidateTierContract(tc.version, tc.tier, tc.rawTier); err == nil {
+			t.Errorf("%s: ValidateTierContract(%d, %q, %q) = nil, want error", tc.name, tc.version, tc.tier, tc.rawTier)
+		}
+	}
+
+	// ReadSnapshotFresh refuses an unknown schema_version loudly.
+	future := calmSnap(now)
+	future.SchemaVersion = SnapshotSchemaVersion + 1
+	future.Tier = TierSevere
+	if err := WriteSnapshotAtomic(statePath, future); err != nil {
+		t.Fatalf("WriteSnapshotAtomic(future): %v", err)
+	}
+	if _, fresh, err := ReadSnapshotFresh(statePath, now.Add(time.Second), DefaultMaxAge); err == nil || fresh {
+		t.Fatalf("ReadSnapshotFresh(future) = (fresh=%v, err=%v), want error", fresh, err)
+	}
+}

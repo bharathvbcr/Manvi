@@ -347,6 +347,8 @@ type HostResourceSteward struct {
 	lastObservedMS int64
 	// memguard reports the memguard client's state into Status (under mu).
 	memguard func() MemguardStatus
+	// memguardTier supplies the live daemon-computed tier over IPC (under mu).
+	memguardTier func() MemguardTierSnapshot
 	// memguardSnapshot returns the latest verified HostSnapshot received over
 	// memguard's Unix socket while connected (under mu).
 	memguardSnapshot func() (hosttelemetry.HostSnapshot, bool)
@@ -361,6 +363,19 @@ func (s *HostResourceSteward) SetMemguardStatusSource(fn func() MemguardStatus) 
 	}
 	s.mu.Lock()
 	s.memguard = fn
+	s.mu.Unlock()
+}
+
+// SetMemguardTierSource wires a live daemon tier reader (typically
+// MemguardClient.TierState) so HostResourceSteward obeys memguard's canonical
+// tier immediately when connected and falls back cleanly to state.json or its
+// local hosttelemetry.Governor on disconnect.
+func (s *HostResourceSteward) SetMemguardTierSource(fn func() MemguardTierSnapshot) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.memguardTier = fn
 	s.mu.Unlock()
 }
 
@@ -518,13 +533,76 @@ func (s *HostResourceSteward) Stop() {
 }
 
 // Tick runs the configured sampler once and feeds the resulting sample into the
-// hysteresis governor.
+// hysteresis governor. When using the default sampler and a fresh versioned
+// memguard state.json is present, Tick adopts the daemon-computed tier directly
+// instead of running a second hysteresis window on top.
 func (s *HostResourceSteward) Tick(ctx context.Context) HostResourceStatusResult {
+	if s.cfg.Sampler == nil {
+		sample, daemonSnap := s.sampleStateOrDirect(ctx)
+		if sample.SampledAtUnixMS == 0 {
+			sample.SampledAtUnixMS = s.now().UnixMilli()
+		}
+		if daemonSnap != nil && daemonSnap.HasDaemonTier() {
+			return s.observeDaemonSnapshot(sample, *daemonSnap)
+		}
+		return s.Observe(sample)
+	}
 	sample := s.sampler(ctx)
 	if sample.SampledAtUnixMS == 0 {
 		sample.SampledAtUnixMS = s.now().UnixMilli()
 	}
 	return s.Observe(sample)
+}
+
+func (s *HostResourceSteward) observeDaemonSnapshot(sample HostResourceSample, snap hosttelemetry.HostSnapshot) HostResourceStatusResult {
+	cls := s.policy.Classify(sample.ToSnapshot())
+	rawTier := snap.RawTier
+	if rawTier == "" {
+		rawTier = snap.Tier
+	}
+	reasons := slices.Clone(snap.Reasons)
+	directives, codes, hint := directivesForTier(snap.Tier)
+
+	s.mu.Lock()
+	if sample.SampledAtUnixMS > s.lastObservedMS {
+		s.lastObservedMS = sample.SampledAtUnixMS
+	}
+	sampleCopy := cloneSample(sample, cls.Missing)
+	status := HostResourceStatusResult{
+		Active:         true,
+		Tier:           snap.Tier,
+		RawTier:        rawTier,
+		Sample:         sampleCopy,
+		Readings:       cls.Readings,
+		Reasons:        reasons,
+		MissingSensors: cls.Missing,
+		Directives:     directives,
+	}
+	dirs := HostResourceDirectivesResult{
+		Tier:             snap.Tier,
+		Directives:       directives,
+		Codes:            codes,
+		Hint:             hint,
+		PauseNewLaunches: snap.Tier == ResourceTierSevere,
+	}
+	s.status = status
+	s.dirs = dirs
+	s.mu.Unlock()
+	return cloneStatusResult(status)
+}
+
+func (s *HostResourceSteward) liveMemguardTier() (MemguardTierSnapshot, bool) {
+	s.mu.RLock()
+	fn := s.memguardTier
+	s.mu.RUnlock()
+	if fn == nil {
+		return MemguardTierSnapshot{}, false
+	}
+	ts := fn()
+	if !ts.Connected || (!ts.HasTier && ts.SchemaErr == "") {
+		return MemguardTierSnapshot{}, false
+	}
+	return ts, true
 }
 
 // Observe classifies one sample, applies the per-sensor missing-sensor rule,
@@ -583,6 +661,25 @@ func (s *HostResourceSteward) Status() HostResourceStatusResult {
 	mg := s.memguard
 	s.mu.RUnlock()
 	out := cloneStatusResult(st)
+	if ts, ok := s.liveMemguardTier(); ok {
+		if ts.SchemaErr != "" {
+			dirs, _, _ := directivesForTier(ResourceTierSevere)
+			out.Tier = ResourceTierSevere
+			out.RawTier = ResourceTierSevere
+			out.Reasons = []string{"memguard_schema_error: " + ts.SchemaErr}
+			out.Directives = dirs
+		} else {
+			rawTier := ts.RawTier
+			if rawTier == "" {
+				rawTier = ts.Tier
+			}
+			dirs, _, _ := directivesForTier(ts.Tier)
+			out.Tier = ts.Tier
+			out.RawTier = rawTier
+			out.Reasons = slices.Clone(ts.Reasons)
+			out.Directives = dirs
+		}
+	}
 	if mg != nil {
 		status := mg()
 		out.Memguard = &status
@@ -599,6 +696,20 @@ func (s *HostResourceSteward) Directives() HostResourceDirectivesResult {
 			Directives: []HostResourceDirective{},
 		}
 	}
+	if ts, ok := s.liveMemguardTier(); ok {
+		tier := ts.Tier
+		if ts.SchemaErr != "" {
+			tier = ResourceTierSevere
+		}
+		dirs, codes, hint := directivesForTier(tier)
+		return HostResourceDirectivesResult{
+			Tier:             tier,
+			Directives:       dirs,
+			Codes:            codes,
+			Hint:             hint,
+			PauseNewLaunches: tier == ResourceTierSevere,
+		}
+	}
 	s.mu.RLock()
 	d := s.dirs
 	s.mu.RUnlock()
@@ -611,6 +722,27 @@ func (s *HostResourceSteward) Directives() HostResourceDirectivesResult {
 func (s *HostResourceSteward) CheckAdmission() *Error {
 	if s == nil || s.inactive {
 		return nil
+	}
+	if ts, ok := s.liveMemguardTier(); ok {
+		if ts.SchemaErr != "" {
+			return &Error{
+				Code:      ErrBusy,
+				Message:   fmt.Sprintf("memguard IPC contract error (%s); new session launches are paused until memguard and Manvi versions match", ts.SchemaErr),
+				Retryable: true,
+			}
+		}
+		if ts.Tier != ResourceTierSevere {
+			return nil
+		}
+		msg := "host resource pressure is severe; new session launches are paused until pressure clears"
+		if len(ts.Reasons) > 0 {
+			msg = fmt.Sprintf("%s (%s)", msg, strings.Join(ts.Reasons, "; "))
+		}
+		return &Error{
+			Code:      ErrBusy,
+			Message:   msg,
+			Retryable: true,
+		}
 	}
 	s.mu.RLock()
 	tier := s.status.Tier
