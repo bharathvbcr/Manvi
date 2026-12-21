@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -76,7 +77,7 @@ func TestASlashCommandReportsIntoTheTranscript(t *testing.T) {
 		},
 		{
 			name: "reading the flag table", cmd: "flags",
-			want: []ui.Kind{ui.KindToolStart, ui.KindToolResult, ui.KindNotice}, text: "/settings opens",
+			want: []ui.Kind{ui.KindToolStart, ui.KindToolResult}, text: "flags set KEY VALUE",
 		},
 		{
 			name: "pull while another session is busy", cmd: "pull", busy: []string{"S2"},
@@ -105,22 +106,95 @@ func TestASlashCommandReportsIntoTheTranscript(t *testing.T) {
 	}
 }
 
-// TestASlashFlagsSetAppliesTheChange: a set that moved a flag hands the key to
-// the host, which tells every session what the move reaches, and does not
-// offer the /settings pointer that belongs to reading the table.
+// TestASlashFlagsSetAppliesTheChange: a set that moved a flag emits a single
+// KindToolResult in the originating session carrying updated status fields,
+// omits CLI-only durability advice, and broadcasts KindNotice to other sessions.
 func TestASlashFlagsSetAppliesTheChange(t *testing.T) {
 	h, sink := commandHost(t)
 	if err := h.Command(context.Background(), "S1", "flags", "set "+flags.LLMLocalTemperature+" 0.2"); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := kinds(sink.events), []ui.Kind{ui.KindToolStart, ui.KindToolResult, ui.KindNotice}; !sameKinds(got, want) {
+	if got, want := kinds(sink.events), []ui.Kind{ui.KindToolStart, ui.KindToolResult}; !sameKinds(got, want) {
 		t.Fatalf("transcript kinds = %v, want %v (%+v)", got, want, sink.events)
 	}
-	if notice := sink.events[2].Text; strings.Contains(notice, "/settings opens") {
-		t.Errorf("a set was followed by the read-only pointer rather than the change notice: %q", notice)
+	res := sink.events[1]
+	if strings.Contains(res.Text, "/settings opens") {
+		t.Errorf("a set included the read-only /settings pointer: %q", res.Text)
+	}
+	if strings.Contains(res.Text, "as long as this process") {
+		t.Errorf("a TUI set included CLI durability advice: %q", res.Text)
+	}
+	if !strings.Contains(res.Text, "reloaded before the next turn") {
+		t.Errorf("a TUI set omitted reach text: %q", res.Text)
+	}
+	if res.Posture == "" {
+		t.Errorf("tool result did not carry Posture: %+v", res)
 	}
 	if v, _, err := h.reg.String(flags.LLMLocalTemperature); err != nil || v != "0.2" {
 		t.Errorf("%s = %q, %v after the set", flags.LLMLocalTemperature, v, err)
+	}
+}
+
+// TestASlashFlagsSetBroadcastsToOtherSessionsAndPropagatesReloadErrors verifies
+// that non-originating sessions still receive KindNotice with updated status
+// fields, while the originating session gets a single KindToolResult, and that
+// reload errors are emitted as KindError to every session.
+func TestASlashFlagsSetBroadcastsToOtherSessionsAndPropagatesReloadErrors(t *testing.T) {
+	s1Sink := &capturingSink{}
+	s2Sink := &capturingSink{}
+	sinks := map[string]*capturingSink{"S1": s1Sink, "S2": s2Sink}
+	h := &harnessHost{
+		reg: newTestRegistry(t),
+		sessions: map[string]*tuiSession{
+			"S1": {id: "S1"},
+			"S2": {id: "S2"},
+		},
+		busyTurns: func(string) []string { return nil },
+		sinks:     func(id string) ui.Sink { return sinks[id] },
+	}
+
+	if err := h.Command(context.Background(), "S1", "flags", "set "+flags.HarnessPosture+" "+flags.PostureYolo); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := kinds(s1Sink.events), []ui.Kind{ui.KindToolStart, ui.KindToolResult}; !sameKinds(got, want) {
+		t.Fatalf("S1 kinds = %v, want %v (%+v)", got, want, s1Sink.events)
+	}
+	res := s1Sink.events[1]
+	if res.Posture != flags.PostureYolo || len(res.Weakened) == 0 {
+		t.Fatalf("S1 result missing status sync: posture=%q weakened=%v", res.Posture, res.Weakened)
+	}
+	if !strings.Contains(res.Text, "no longer at its safest value") {
+		t.Errorf("S1 result missing safety warning:\n%s", res.Text)
+	}
+	if got, want := kinds(s2Sink.events), []ui.Kind{ui.KindNotice}; !sameKinds(got, want) {
+		t.Fatalf("S2 kinds = %v, want %v (%+v)", got, want, s2Sink.events)
+	}
+	notice := s2Sink.events[0]
+	if notice.Posture != flags.PostureYolo || len(notice.Weakened) == 0 {
+		t.Fatalf("S2 notice missing status sync: posture=%q weakened=%v", notice.Posture, notice.Weakened)
+	}
+	if !strings.Contains(notice.Text, flags.HarnessPosture+" is now "+flags.PostureYolo) {
+		t.Errorf("S2 notice text = %q, want posture change description", notice.Text)
+	}
+
+	// Reload failure: both originating and other sessions receive KindError.
+	s1Sink.events = nil
+	s2Sink.events = nil
+	h.sessions["S2"].gate = &gate.Gate{Flags: flags.New()}
+	if err := h.Command(context.Background(), "S1", "flags", "set "+flags.GrantsAgentEnabled+" false"); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := kinds(s1Sink.events), []ui.Kind{ui.KindToolStart, ui.KindToolResult, ui.KindError}; !sameKinds(got, want) {
+		t.Fatalf("S1 reload-error kinds = %v, want %v (%+v)", got, want, s1Sink.events)
+	}
+	if !strings.Contains(s1Sink.events[2].Text, "grant policy not reloaded") {
+		t.Errorf("S1 reload error = %q, want grant policy reload failure", s1Sink.events[2].Text)
+	}
+	if got, want := kinds(s2Sink.events), []ui.Kind{ui.KindNotice, ui.KindError}; !sameKinds(got, want) {
+		t.Fatalf("S2 reload-error kinds = %v, want %v (%+v)", got, want, s2Sink.events)
+	}
+	if !strings.Contains(s2Sink.events[1].Text, "grant policy not reloaded") {
+		t.Errorf("S2 reload error = %q, want grant policy reload failure", s2Sink.events[1].Text)
 	}
 }
 
