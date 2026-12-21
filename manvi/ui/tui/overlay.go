@@ -1079,9 +1079,9 @@ func (a *App) acceptOverlay() []Effect {
 			if query != "" {
 				v.Scroll.SetSearch(query, a.Theme)
 				if v.Scroll.MatchCount() > 0 {
-					a.setNotice(v.Scroll.SearchStatus()+" (n/N jumps)", StatusInfo)
+					a.emitNotice(TopicSearchMatch, v.Scroll.SearchStatus()+" (n/N jumps)", StatusInfo)
 				} else {
-					a.setNotice("no matches for: "+query, StatusWarn)
+					a.emitNotice(TopicDiagnostic, "no matches for: "+query, StatusWarn)
 				}
 			} else {
 				v.Scroll.ClearSearch()

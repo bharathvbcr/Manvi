@@ -348,12 +348,12 @@ func (a *App) setInspector(open bool) {
 		if v.Focus == CtxInspector {
 			v.Focus = CtxPrompt
 		}
-		a.setNotice("inspector closed", StatusInfo)
+		a.emitNotice(TopicInspectorToggle, "inspector closed", StatusInfo)
 		return
 	}
 	if a.width > 0 && a.width < inspectorMinWidth {
 		if a.width < inspectorModalMinWidth {
-			a.setNotice("terminal too narrow for inspector (need >= "+itoa(inspectorModalMinWidth)+" cols)", StatusWarn)
+			a.emitNotice(TopicDiagnostic, "terminal too narrow for inspector (need >= "+itoa(inspectorModalMinWidth)+" cols)", StatusWarn)
 			return
 		}
 		if !v.Inspector.Open || !v.Inspector.modal {
@@ -363,14 +363,14 @@ func (a *App) setInspector(open bool) {
 			v.Inspector.followThink = true
 		}
 		v.Focus = CtxInspector
-		a.setNotice("inspector open in modal overlay (Esc or Ctrl+B to close)", StatusInfo)
+		a.emitNotice(TopicInspectorToggle, "inspector open in modal overlay (Esc or Ctrl+B to close)", StatusInfo)
 		return
 	}
 	if !v.Inspector.Open {
 		v.Inspector.Toggle()
 	}
 	v.Inspector.modal = false
-	a.setNotice("inspector open (Ctrl+B to toggle)", StatusInfo)
+	a.emitNotice(TopicInspectorToggle, "inspector open (Ctrl+B to toggle)", StatusInfo)
 }
 
 // Context is where keys are currently being resolved.
@@ -607,7 +607,7 @@ func (a *App) Dispatch(act Action) []Effect {
 		if p := a.textTarget(); p != nil {
 			if v := a.Current(); v != nil && p == v.Prompt {
 				if chip := p.InsertPaste(t.Text); chip != "" {
-					a.setNotice("pasted "+itoa(len(t.Text))+" chars (Ctrl+O expands) "+chip, StatusInfo)
+					a.emitNotice(TopicPaste, "pasted "+itoa(len(t.Text))+" chars (Ctrl+O expands) "+chip, StatusInfo)
 				}
 			} else {
 				clean, _ := sanitizePasteText(t.Text)
@@ -794,7 +794,7 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	}
 	if len(v.queued) > 0 {
 		v.SetQueuePaused(true)
-		a.setNotice("queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusWarn)
+		a.emitNoticeFor(v, TopicQueuePaused, "queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusWarn)
 	}
 	return nil
 }
@@ -1211,6 +1211,17 @@ func (a *App) animating() bool {
 // The runner repaints on a tick only then; an idle terminal otherwise
 // repainted ten times a second to show the same cells.
 func (a *App) TickMoved() bool { return a.tickMoved }
+
+func (a *App) emitNotice(topic NoticeTopic, text string, kind StatusKind) {
+	a.emitNoticeFor(a.Current(), topic, text, kind)
+}
+
+func (a *App) emitNoticeFor(target *AgentView, topic NoticeTopic, text string, kind StatusKind) {
+	if a.shouldSuppressNotice(target, topic, kind) {
+		return
+	}
+	a.setNotice(text, kind)
+}
 
 func (a *App) setNotice(text string, kind StatusKind) {
 	a.notice, a.noticeAt, a.noticeKind = text, time.Now(), kind
