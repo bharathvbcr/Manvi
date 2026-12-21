@@ -71,8 +71,8 @@ func TestASlashCommandReportsIntoTheTranscript(t *testing.T) {
 			want: []ui.Kind{ui.KindToolStart, ui.KindToolResult, ui.KindError}, text: `unknown command "nope"`,
 		},
 		{
-			name: "a command handled by the face", cmd: "quit",
-			want: []ui.Kind{ui.KindToolStart, ui.KindToolResult}, text: "(no output)",
+			name: "UI-only command is not registered on host", cmd: "quit",
+			want: []ui.Kind{ui.KindToolStart, ui.KindToolResult, ui.KindError}, text: `unknown command "quit"`,
 		},
 		{
 			name: "reading the flag table", cmd: "flags",

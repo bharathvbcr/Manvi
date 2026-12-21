@@ -897,7 +897,15 @@ func (a *App) toggleMultiline() {
 	if v == nil {
 		return
 	}
-	v.Prompt.Multiline = !v.Prompt.Multiline
+	a.setMultiline(!v.Prompt.Multiline)
+}
+
+func (a *App) setMultiline(on bool) {
+	v := a.Current()
+	if v == nil {
+		return
+	}
+	v.Prompt.Multiline = on
 	if v.Prompt.Multiline {
 		a.setNotice("multiline "+ui.OnOff(true)+" — enter inserts a newline, alt+enter / ctrl+j sends", StatusInfo)
 	} else {
@@ -910,7 +918,15 @@ func (a *App) toggleStackWork() {
 	if v == nil {
 		return
 	}
-	if v.Scroll.ToggleStackWork() {
+	a.setStackWork(!v.Scroll.StackWork)
+}
+
+func (a *App) setStackWork(on bool) {
+	v := a.Current()
+	if v == nil {
+		return
+	}
+	if v.Scroll.SetStackWork(on) {
 		a.setNotice("work capsules stacked (Ctrl+O expands all)", StatusInfo)
 		return
 	}

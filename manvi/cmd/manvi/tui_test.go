@@ -347,10 +347,15 @@ func TestHarnessHostCommandsAreComplete(t *testing.T) {
 	for _, want := range []string{
 		"doctor", "flags", "providers", "use", "global", "tiers", "agents", "budget", "local",
 		"tools", "leases", "lease", "check", "allow", "tool", "map", "probe", "reflect",
-		"gusset-check", "version", "pull", "push", "issues", "logo", "help", "clear", "quit",
+		"gusset-check", "version", "pull", "push", "issues", "logo",
 	} {
 		if !found[want] {
 			t.Errorf("harnessHost.Commands() missing %q", want)
+		}
+	}
+	for _, uiOnly := range []string{"help", "clear", "quit"} {
+		if found[uiOnly] {
+			t.Errorf("harnessHost.Commands() should not duplicate UI-local command %q", uiOnly)
 		}
 	}
 }
