@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -20,6 +21,20 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
+
+// abbreviatedRedaction is the marker the dcredact binary (DevCouncil
+// rust/dc-redact) writes in place of a token: a short kept prefix, an
+// ellipsis and the original length, e.g. "AKIA… (20 chars)".
+var abbreviatedRedaction = regexp.MustCompile(`\S{0,10}… \(\d+ chars\)`)
+
+// hasRedactionMarker reports whether s carries a redaction marker from either
+// scrubber the egress path can resolve: the in-process fallback writes
+// "[REDACTED:<kind>]", and an installed dcredact writes the abbreviated form.
+// Callers separately assert that no seeded secret survives, so accepting
+// either form does not accept an unredacted surface.
+func hasRedactionMarker(s string) bool {
+	return strings.Contains(s, "[REDACTED") || abbreviatedRedaction.MatchString(s)
+}
 
 func seededEgressSecrets() (awsKey, ghpTok, antKey, stripeKey string) {
 	awsKey = "AKIA" + "IOSFODNN7EXAMPLE"
@@ -166,7 +181,7 @@ func TestPRReviewEgressScrubsAllSurfacesAndSignsRedactedRecord(t *testing.T) {
 	if res.Comments[0].Path != "a.go" {
 		t.Errorf("surviving inline comment path = %q, want a.go", res.Comments[0].Path)
 	}
-	if !strings.Contains(res.Comments[0].Body, "[REDACTED") {
+	if !hasRedactionMarker(res.Comments[0].Body) {
 		t.Errorf("expected redacted marker in inline comment body, got %q", res.Comments[0].Body)
 	}
 
@@ -191,10 +206,10 @@ func TestPRReviewEgressScrubsAllSurfacesAndSignsRedactedRecord(t *testing.T) {
 	for _, chk := range res.Verification.Checks {
 		if chk.Name == "unit-check" {
 			checkedVerify = true
-			if !strings.Contains(chk.OutputExcerpt, "[REDACTED") {
+			if !hasRedactionMarker(chk.OutputExcerpt) {
 				t.Errorf("expected redacted marker in verification OutputExcerpt, got %q", chk.OutputExcerpt)
 			}
-			if !strings.Contains(chk.Reason, "[REDACTED") {
+			if !hasRedactionMarker(chk.Reason) {
 				t.Errorf("expected redacted marker in verification Reason, got %q", chk.Reason)
 			}
 		}
@@ -207,7 +222,7 @@ func TestPRReviewEgressScrubsAllSurfacesAndSignsRedactedRecord(t *testing.T) {
 	if res.AutoFix == nil || !res.AutoFix.Verified || res.AutoFix.PatchDiff == "" {
 		t.Fatalf("expected verified AutoFix with PatchDiff, got %+v", res.AutoFix)
 	}
-	if !strings.Contains(res.AutoFix.PatchDiff, "[REDACTED") {
+	if !hasRedactionMarker(res.AutoFix.PatchDiff) {
 		t.Errorf("expected redacted marker in AutoFix.PatchDiff, got %q", res.AutoFix.PatchDiff)
 	}
 }

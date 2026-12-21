@@ -245,6 +245,12 @@ func (p Posture) commandAllowlistDefault() string {
 type extractedShellCommand struct {
 	tokens  []string
 	dynamic []bool // parallel to tokens; true when the word has dynamic expansion
+	// brace is parallel to tokens; true when the token came from Bash brace
+	// expansion. Expansion is exact, so most checks read the expanded tokens
+	// as written, but a brace in the command word or a git option/subcommand
+	// position means the invoked program was spelled indirectly, and the push
+	// guards refuse that (see braceAlignedSuffix).
+	brace []bool
 }
 
 // extractedShellAST holds all CallExpr invocations collected by walking a
@@ -290,12 +296,14 @@ func extractShellCommandsWithDepth(command string, depth int) extractedShellAST 
 		}
 		tokens := make([]string, 0, len(call.Args))
 		dynamic := make([]bool, 0, len(call.Args))
+		brace := make([]bool, 0, len(call.Args))
 		expandedTotal := 0
 		for _, word := range call.Args {
 			if !syntax.SplitBraces(word) {
 				tok, dyn := wordToShellToken(word)
 				tokens = append(tokens, tok)
 				dynamic = append(dynamic, dyn)
+				brace = append(brace, false)
 				continue
 			}
 			var wordTokens []string
@@ -318,14 +326,19 @@ func extractShellCommandsWithDepth(command string, depth int) extractedShellAST 
 			if failClosed || len(wordTokens) == 0 {
 				tokens = append(tokens, "")
 				dynamic = append(dynamic, true)
+				brace = append(brace, true)
 				continue
 			}
 			tokens = append(tokens, wordTokens...)
 			dynamic = append(dynamic, wordDyn...)
+			for range wordTokens {
+				brace = append(brace, true)
+			}
 		}
 		out.commands = append(out.commands, extractedShellCommand{
 			tokens:  tokens,
 			dynamic: dynamic,
+			brace:   brace,
 		})
 		unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
 		if failClosed || len(unwrapped) == 0 {
@@ -2295,7 +2308,7 @@ func checkBranchPinnedPushRecursive(command, allowedBranch string) (string, bool
 		return fmt.Sprintf("branch-pinned push policy blocks unreadable nested shell: %v", ast.failClosedErr), true
 	}
 	for _, cmd := range ast.commands {
-		if reason, blocked := checkClauseBranchPinnedPush(cmd.tokens, cmd.dynamic, allowedBranch); blocked {
+		if reason, blocked := checkClauseBranchPinnedPush(cmd.tokens, cmd.dynamic, cmd.brace, allowedBranch); blocked {
 			return reason, true
 		}
 	}
@@ -2336,14 +2349,44 @@ func checkForcePushRecursive(command string) (string, bool) {
 		return fmt.Sprintf("Force pushes are not allowed (unreadable nested shell: %v).", ast.failClosedErr), true
 	}
 	for _, cmd := range ast.commands {
-		if reason, blocked := clauseInvokesForcePush(cmd.tokens, cmd.dynamic); blocked {
+		if reason, blocked := clauseInvokesForcePush(cmd.tokens, cmd.dynamic, cmd.brace); blocked {
 			return reason, true
 		}
 	}
 	return "", false
 }
 
-func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
+// braceAlignedSuffix returns the brace-origin flags for unwrapped, the token
+// slice unwrapCommandWrappers produced from tokens. Wrapper stripping removes
+// a prefix and an `env -S` payload is split and spliced in front of the
+// tokens that followed it, so the tail of unwrapped is the tail of tokens:
+// flags are copied right to left while the two agree. Tokens before that
+// point in unwrapped came from a split payload string, which brace expansion
+// never touched. When a brace-expanded token sits in the part of tokens that
+// did not carry over (a wrapper argument such as `env FOO={a,b}`), which
+// tokens it fed cannot be told apart, so every flag is set and the caller
+// refuses.
+func braceAlignedSuffix(tokens []string, brace []bool, unwrapped []string) []bool {
+	out := make([]bool, len(unwrapped))
+	if len(brace) != len(tokens) {
+		for i := range out {
+			out[i] = true
+		}
+		return out
+	}
+	i, j := len(tokens)-1, len(unwrapped)-1
+	for ; i >= 0 && j >= 0 && tokens[i] == unwrapped[j]; i, j = i-1, j-1 {
+		out[j] = brace[i]
+	}
+	if slices.Contains(brace[:i+1], true) {
+		for k := range out {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func clauseInvokesForcePush(tokens []string, dynamic, brace []bool) (string, bool) {
 	if len(tokens) == 0 {
 		return "", false
 	}
@@ -2354,18 +2397,25 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 	if len(unwrapped) == 0 {
 		return "", false
 	}
+	unwrappedBrace := braceAlignedSuffix(tokens, brace, unwrapped)
 	if unwrappedDyn[0] {
 		return "Force pushes are not allowed (dynamic command invocation).", true
 	}
 	if commandBasename(unwrapped[0]) != "git" {
 		return "", false
 	}
+	// Expansion is exact, so a braced command word that did not resolve to git
+	// runs something else; one that did is git spelled indirectly.
+	if unwrappedBrace[0] {
+		return "Force pushes are not allowed (dynamic command invocation).", true
+	}
 	subIdx, cfgErr := parseGitGlobalOptions(unwrapped[1:], true)
 	if cfgErr != "" {
 		return cfgErr, true
 	}
 	i := 1 + subIdx
-	if slices.Contains(unwrappedDyn[1:min(i+1, len(unwrappedDyn))], true) {
+	if slices.Contains(unwrappedDyn[1:min(i+1, len(unwrappedDyn))], true) ||
+		slices.Contains(unwrappedBrace[1:min(i+1, len(unwrappedBrace))], true) {
 		return "Force pushes are not allowed (dynamic git options or subcommand).", true
 	}
 	if i >= len(unwrapped) || unwrapped[i] != "push" {
@@ -2429,7 +2479,7 @@ func matchGitLongOptionPrefix(arg, full, minPrefix string, allowValue bool) bool
 		strings.HasPrefix(full, name)
 }
 
-func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch string) (string, bool) {
+func checkClauseBranchPinnedPush(tokens []string, dynamic, brace []bool, allowedBranch string) (string, bool) {
 	if len(tokens) == 0 {
 		return "", false
 	}
@@ -2440,11 +2490,15 @@ func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch 
 	if len(unwrapped) == 0 {
 		return "", false
 	}
+	unwrappedBrace := braceAlignedSuffix(tokens, brace, unwrapped)
 	if unwrappedDyn[0] {
 		return "branch-pinned push policy blocks dynamic command invocation", true
 	}
 	if commandBasename(unwrapped[0]) != "git" {
 		return "", false
+	}
+	if unwrappedBrace[0] {
+		return "branch-pinned push policy blocks dynamic command invocation", true
 	}
 
 	subIdx, aliasErr := parseGitGlobalOptions(unwrapped[1:], true)
@@ -2452,7 +2506,8 @@ func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch 
 		return aliasErr, true
 	}
 	i := 1 + subIdx
-	if slices.Contains(unwrappedDyn[1:min(i+1, len(unwrappedDyn))], true) {
+	if slices.Contains(unwrappedDyn[1:min(i+1, len(unwrappedDyn))], true) ||
+		slices.Contains(unwrappedBrace[1:min(i+1, len(unwrappedBrace))], true) {
 		return "branch-pinned push policy blocks dynamic git options or subcommand", true
 	}
 	if i >= len(unwrapped) || unwrapped[i] != "push" {
