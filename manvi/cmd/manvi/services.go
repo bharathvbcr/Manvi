@@ -191,8 +191,12 @@ func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
 				if err := reg.EnableOutputCap(); err != nil {
 					return nil, err
 				}
-				if _, err := reg.EnableClaimVerify(root); err != nil {
+				cv, err := reg.EnableClaimVerify(root)
+				if err != nil {
 					return nil, err
+				}
+				if cv != nil {
+					cv.SetBufferCaps(tools.DefaultMaxProbesPerTurn, tools.DefaultMaxReceiptsPerTurn)
 				}
 				return nil, cx.Provide(svcTools, reg)
 			},

@@ -850,7 +850,8 @@ func toolDiscoverySection(extendedGroups []string) string {
 		"  - The listed tools are a working set. Additional extended tool groups exist\n" +
 		"    (" + groupList + ") but are not loaded yet.\n" +
 		"  - devcouncil_search_tools finds them by keyword or group and costs no context\n" +
-		"    (pass activate=true with a specific query to load bounded matches in one call).\n" +
+		"    (pass activate=true with a non-empty query to activate up to the top max_activate\n" +
+		"    ranked inactive matches and report any overflow in one call).\n" +
 		"  - devcouncil_activate_tools loads them by name, MCP tool alias, or group — " + groupList + " —\n" +
 		"    and they are callable from the next step onward.\n" +
 		"  - When no listed tool does what the step needs, search and activate. Do not\n" +

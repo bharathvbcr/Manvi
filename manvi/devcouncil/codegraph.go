@@ -52,9 +52,10 @@ func (r *Registry) codeTool() tools.Tool {
 				"trace (how query reaches to), affected (tests reachable from targets), "+
 				"and ask_evidence (ranked files+edges+tests for a behavior question). "+
 				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes). "+
-				"Source can be older than the file; when they disagree, the file wins.",
+				"Source can be older than the file; when they disagree, the file wins. "+
+				"For extended graph operations, activate devcouncil_code_extended via devcouncil_activate_tools.",
 			`{"type":"object","properties":{`+
-				`"kind":{"type":"string","enum":["explore","impact","trace","affected","ask_evidence"]},`+
+				`"kind":{"type":"string","enum":`+coreKindEnumJSON()+`},`+
 				`"query":{"type":"string","description":"symbol, file, or behavior question"},`+
 				`"to":{"type":"string","description":"trace destination"},`+
 				`"targets":{"type":"array","items":{"type":"string"},"description":"files or symbols (affected)"},`+
@@ -67,8 +68,9 @@ func (r *Registry) codeTool() tools.Tool {
 		// With no navigator it stays Extended and the profiles drop it, which is
 		// the rule for a tool that cannot answer.
 		Extended: r.deps.Map == nil,
-		Group:    tools.GroupNav,
-		Handler:  r.codeQuery,
+		Group:             tools.GroupNav,
+		Handler:           r.codeQuery,
+		OnValidationError: codeKindValidationError(false),
 		// Admitted inside devcouncil_batch: a lookup, safe to run concurrently.
 		// Batchable is set where each tool is defined, never from a list of
 		// names beside the registry, so a tool is in a batch because its own
@@ -111,11 +113,12 @@ func (r *Registry) codeExtendedTool() tools.Tool {
 				`"depth":{"type":"integer","minimum":1,"maximum":8,"description":"walk depth, default 2"},`+
 				`"budget":{"type":"integer","minimum":1,"maximum":20000,"description":"token budget, default 3000"}`+
 				`},"required":["kind"],"additionalProperties":false}`),
-		ReadOnly:  true,
-		Extended:  true,
-		Group:     tools.GroupNav,
-		Handler:   r.codeExtendedQuery,
-		Batchable: true,
+		ReadOnly:          true,
+		Extended:          true,
+		Group:             tools.GroupNav,
+		Handler:           r.codeExtendedQuery,
+		OnValidationError: codeKindValidationError(true),
+		Batchable:         true,
 	}
 }
 
@@ -399,11 +402,15 @@ func codeQueryFor(kind, query, to string, targets []string, depth, budget int) (
 	}
 	q := devmap.AdvancedQuery{Kind: devmap.QueryKind(kind), Query: strings.TrimSpace(query), To: strings.TrimSpace(to),
 		Targets: targets, Depth: depth, Budget: budget}
-	switch q.Kind {
-	case devmap.QueryExplore, devmap.QueryImpact, devmap.QueryTrace, devmap.QueryAffected, devmap.QueryAskEvidence:
-	default:
+	if !isCoreCodeKind(kind) {
+		if isExtendedCodeToolKind(kind) {
+			return devmap.AdvancedQuery{}, fmt.Errorf(
+				"kind %q is an extended code-graph operation; use devcouncil_code_extended (core kinds are %s)",
+				kind, joinKindsWithOr(coreCodeToolKinds()))
+		}
 		return devmap.AdvancedQuery{}, fmt.Errorf(
-			"kind must be one of explore, impact, trace, affected, ask_evidence, blast, suspects, skeleton, literals, doc_drift, routes, api_impact, cypher, preview, access, or writers; got %q", kind)
+			"kind must be one of %s (for extended operations, use devcouncil_code_extended); got %q",
+			joinKindsWithOr(coreCodeToolKinds()), kind)
 	}
 	if err := devmap.ValidateAdvancedQuery(q); err != nil {
 		return devmap.AdvancedQuery{}, err
@@ -420,13 +427,38 @@ var extendedCodeBounds = devmapext.Bounds{
 	MaxPreviewBytes: devmapext.DefaultMaxPreviewBytes,
 }
 
+// coreCodeKinds is the canonical list of core devmap operations exposed by
+// devcouncil_code, in advertised order.
+var coreCodeKinds = []devmap.QueryKind{
+	devmap.QueryExplore,
+	devmap.QueryImpact,
+	devmap.QueryTrace,
+	devmap.QueryAffected,
+	devmap.QueryAskEvidence,
+}
+
+// coreCodeToolKinds is devcouncil_code's kind enum in advertised order. The
+// schema, validation routing hook, and codeQueryFor error all read it.
+func coreCodeToolKinds() []string {
+	out := make([]string, 0, len(coreCodeKinds))
+	for _, k := range coreCodeKinds {
+		out = append(out, string(k))
+	}
+	return out
+}
+
+func isCoreCodeKind(kind string) bool {
+	return slices.Contains(coreCodeKinds, devmap.QueryKind(kind))
+}
+
 // codeDeadKind is answered by codeDeadFor rather than the devmap CLI, so it
 // is not one of devmapext's kinds; devcouncil_code_extended lists it last.
 const codeDeadKind = "dead"
 
 // extendedCodeToolKinds is devcouncil_code_extended's kind enum: devmapext's
-// list, then dead. The schema and the refusal both read it, so a kind added
-// to devmapext is advertised without touching this file.
+// list, then dead. The schema, validation routing hook, and refusal all read
+// it, so a kind added to devmapext is advertised and routed without touching
+// this file.
 func extendedCodeToolKinds() []string {
 	kinds := devmapext.ExtendedKinds()
 	out := make([]string, 0, len(kinds)+1)
@@ -436,10 +468,61 @@ func extendedCodeToolKinds() []string {
 	return append(out, codeDeadKind)
 }
 
-// extendedKindEnumJSON renders the kind enum as a JSON array. The kinds are
-// fixed lower-case identifiers, so quoting each is the whole encoding.
+// isExtendedCodeToolKind reports whether kind is any operation served by
+// devcouncil_code_extended, including codeDeadKind.
+func isExtendedCodeToolKind(kind string) bool {
+	return slices.Contains(extendedCodeToolKinds(), kind)
+}
+
+// kindEnumJSON renders a kind list as a JSON array. The kinds are fixed
+// lower-case identifiers, so quoting each is the whole encoding.
+func kindEnumJSON(kinds []string) string {
+	return `["` + strings.Join(kinds, `","`) + `"]`
+}
+
+func coreKindEnumJSON() string {
+	return kindEnumJSON(coreCodeToolKinds())
+}
+
+// extendedKindEnumJSON renders devcouncil_code_extended's kind enum as a JSON array.
 func extendedKindEnumJSON() string {
-	return `["` + strings.Join(extendedCodeToolKinds(), `","`) + `"]`
+	return kindEnumJSON(extendedCodeToolKinds())
+}
+
+// codeKindValidationError returns an OnValidationError hook that detects when
+// an agent sends an extended kind to devcouncil_code or a core kind to
+// devcouncil_code_extended and returns an actionable routing hint while
+// preserving errRes for all other schema validation failures.
+func codeKindValidationError(forExtended bool) func(context.Context, tools.Call, tools.Result) tools.Result {
+	return func(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
+		var args struct {
+			Kind string `json:"kind"`
+		}
+		if err := json.Unmarshal(call.Arguments, &args); err != nil {
+			return errRes
+		}
+		kind := strings.TrimSpace(args.Kind)
+		if kind == "" {
+			return errRes
+		}
+		if !forExtended && isExtendedCodeToolKind(kind) {
+			res := tools.Errorf(
+				"kind %q is an extended code-graph operation, not a core devcouncil_code kind (%s). "+
+					"Activate devcouncil_code_extended via devcouncil_activate_tools and call devcouncil_code_extended instead.",
+				kind, joinKindsWithOr(coreCodeToolKinds()))
+			res.SchemaError = true
+			return res
+		}
+		if forExtended && isCoreCodeKind(kind) {
+			res := tools.Errorf(
+				"kind %q is a core code-graph operation, not a devcouncil_code_extended kind. "+
+					"Call devcouncil_code instead.",
+				kind)
+			res.SchemaError = true
+			return res
+		}
+		return errRes
+	}
 }
 
 // joinKindsWithOr renders "a, b, or c".

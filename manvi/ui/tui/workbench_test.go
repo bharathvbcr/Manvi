@@ -569,7 +569,7 @@ func TestWideDashboardShowsSplitLivePreviewPaneAndFallsBackNarrow(t *testing.T) 
 	// Highlight session 0 (unblocked, 12 transcript rows -> last 8 shown).
 	a.dashboard.Select(0)
 	wideFrame := bufferString(drawAt(a, 132, 36))
-	for _, want := range []string{"│", "Posture", "strict", "claude-sonnet-4", "T-101", "2 grant(s)", "Recent Transcript", "transcript row 12", "transcript row 5"} {
+	for _, want := range []string{"│", "Posture", "strict", "claude-sonnet-4", "T-101", "2 granted", "Recent Transcript", "transcript row 12", "transcript row 5"} {
 		if !strings.Contains(wideFrame, want) {
 			t.Fatalf("wide dashboard missing %q:\n%s", want, wideFrame)
 		}
@@ -585,6 +585,9 @@ func TestWideDashboardShowsSplitLivePreviewPaneAndFallsBackNarrow(t *testing.T) 
 		if !strings.Contains(blockedFrame, want) {
 			t.Fatalf("wide dashboard blocked preview missing %q:\n%s", want, blockedFrame)
 		}
+	}
+	if strings.Contains(blockedFrame, "Press Enter to open session and answer") {
+		t.Fatalf("wide dashboard blocked preview should not duplicate footer enter hint:\n%s", blockedFrame)
 	}
 
 	// Narrow width (< 116) falls back to single column without preview pane.

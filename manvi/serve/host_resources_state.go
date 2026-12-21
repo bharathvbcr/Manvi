@@ -131,11 +131,15 @@ func readHostStateSnapshot(path string, now time.Time, maxAge time.Duration) (ho
 	}
 	var snap hosttelemetry.HostSnapshot
 	if err := hosttelemetry.DecodeEnvelope(data, hosttelemetry.KindHostSnapshot, &snap); err != nil {
+		// A file whose envelope cannot be read is one the steward refuses to
+		// read, so every decode rejection is also errHostStateUntrusted, the
+		// same as an untrusted owner or mode; the version and field sentinels
+		// stay in the chain for callers that tell those apart.
 		var wrapped error
 		if errors.Is(err, hosttelemetry.ErrUnsupportedVersion) {
-			wrapped = fmt.Errorf("%w: decode host state file %q: %w", ErrUnsupportedSchemaVersion, path, err)
+			wrapped = fmt.Errorf("%w: %w: decode host state file %q: %w", errHostStateUntrusted, ErrUnsupportedSchemaVersion, path, err)
 		} else {
-			wrapped = fmt.Errorf("decode host state file %q: %w", path, err)
+			wrapped = fmt.Errorf("%w: decode host state file %q: %w", errHostStateUntrusted, path, err)
 		}
 		slog.Warn("serve: rejected host state file envelope", "path", path, "err", wrapped)
 		return hosttelemetry.HostSnapshot{}, wrapped

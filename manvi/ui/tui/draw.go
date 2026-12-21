@@ -14,6 +14,12 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 	b.Fill(full, ' ', a.Theme.Base())
 	a.overlayRect = render.Rect{}
 
+	if w >= inspectorMinWidth {
+		if v := a.Current(); v != nil && v.Inspector != nil && v.Inspector.modal {
+			v.Inspector.modal = false
+		}
+	}
+
 	var caret render.Rect
 	switch {
 	case a.mode == ModeDashboard:
@@ -46,11 +52,6 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		a.drawEmpty(b, full)
 	}
 
-	if w >= inspectorMinWidth {
-		if v := a.Current(); v != nil && v.Inspector != nil && v.Inspector.modal {
-			v.Inspector.modal = false
-		}
-	}
 	if a.inspectorModalOpen() {
 		a.drawInspectorModal(b, full)
 		caret = render.Rect{}
@@ -132,11 +133,10 @@ func (a *App) drawInspectorModal(b *render.Buffer, r render.Rect) {
 	th := a.Theme
 	fill := th.Base()
 	box := render.Box{
-		Border:   borderFor(th),
-		Style:    render.Style{Fg: th.Accent, Bg: th.Bg},
-		Title:    render.Styled(" Inspector ", render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Bold}),
-		Subtitle: render.Styled(" Esc close ", th.Subtle()),
-		Fill:     &fill,
+		Border: borderFor(th),
+		Style:  render.Style{Fg: th.Accent, Bg: th.Bg},
+		Title:  render.Styled(" Inspector ", render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Bold}),
+		Fill:   &fill,
 	}
 	if inner := box.Draw(b, modal); !inner.Empty() {
 		v.Inspector.Draw(b, inner, th, v, true)

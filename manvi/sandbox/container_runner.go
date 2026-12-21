@@ -807,14 +807,16 @@ type ContainerSpec struct {
 	WorkspaceFolder        string
 	// RepoSecretFiles and RepoSecretDirs hold resolved secret paths under
 	// WorktreeRoot or WritableRoots to exclude from the staged container
-	// workspace and mask with read-only overlays. If empty and
-	// AutoDiscoverSecrets is true, WrapContainerCommand populates them using
-	// FindSecretPathsWithOptions.
+	// workspace and mask with read-only overlays. When SecretDiscoveryMode is
+	// SecretDiscoveryMerge (the zero value), WrapContainerCommand discovers
+	// secrets using FindSecretPathsWithOptions and merges them with any
+	// explicit entries.
 	RepoSecretFiles     []string
 	RepoSecretDirs      []string
-	AutoDiscoverSecrets bool
+	SecretDiscoveryMode SecretDiscoveryMode
 	// SecretWalk optionally configures secret-path discovery when
-	// AutoDiscoverSecrets is true. The zero value preserves default pruning.
+	// SecretDiscoveryMode is SecretDiscoveryMerge. The zero value preserves
+	// default pruning.
 	SecretWalk SecretWalkOptions
 
 	// secretFileMaskPath is an optional ephemeral empty host file created by
@@ -1711,12 +1713,16 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 		spec.WorktreeRoot = filepath.Clean(spec.WorktreeRoot)
 	}
 
+	if err := spec.SecretDiscoveryMode.Validate(); err != nil {
+		return nil, err
+	}
+
 	preStagePlan, err := planContainerMounts(spec)
 	if err != nil {
 		return nil, err
 	}
 
-	if spec.AutoDiscoverSecrets && len(spec.RepoSecretFiles) == 0 && len(spec.RepoSecretDirs) == 0 {
+	if spec.SecretDiscoveryMode == SecretDiscoveryMerge {
 		var files, dirs []string
 		for _, root := range preStagePlan.roots {
 			if !root.isWorktree {
@@ -1732,8 +1738,8 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 			files = append(files, rFiles...)
 			dirs = append(dirs, rDirs...)
 		}
-		spec.RepoSecretFiles = dedupeSorted(files)
-		spec.RepoSecretDirs = dedupeSorted(dirs)
+		spec.RepoSecretFiles = mergeSecretPaths(spec.RepoSecretFiles, files)
+		spec.RepoSecretDirs = mergeSecretPaths(spec.RepoSecretDirs, dirs)
 	}
 
 	if spec.GitDir == "" && spec.GitCommonDir == "" {

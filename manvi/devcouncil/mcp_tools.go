@@ -597,6 +597,16 @@ func brokerMCPToolListMulti(servers []mcp.ServerTools, toolName string, includeS
 				})
 			}
 		}
+		if len(filtered) == 0 {
+			if len(servers) == 0 {
+				return tools.Errorf("tool %q not found: no MCP servers configured", toolName)
+			}
+			searched := make([]string, 0, len(servers))
+			for _, s := range servers {
+				searched = append(searched, s.Server)
+			}
+			return tools.Errorf("tool %q not found on any MCP server (searched: %s)", toolName, strings.Join(searched, ", "))
+		}
 	}
 
 	start, err := parseMCPCursor(cursor)
