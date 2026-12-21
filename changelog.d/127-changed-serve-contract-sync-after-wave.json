@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "`contracts/serve.ops.schema.json` is regenerated for fields merged in #810 (`cause` on the host-resource status and directives results; `pressure_held`, `hold_reason` and `hold_deadline` on the managed continue result), all optional; the shared-contracts manifest digest and `docs/SERVE_HOST_PLANE.md` are refreshed to match. Waylode needs to re-vendor the contract."
+}

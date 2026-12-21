@@ -1077,14 +1077,13 @@ func TestWrapContainerCommand_AutoDiscoversSecrets(t *testing.T) {
 	}
 
 	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
-		WorktreeRoot:        ws,
-		Runtime:             RuntimeDocker,
-		Image:               "alpine:3.20",
-		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		WorktreeRoot: ws,
+		Runtime:      RuntimeDocker,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
 	}, []string{"sh", "-c", "cat /workspace/.env"})
 	if err != nil {
-		t.Fatalf("WrapContainerCommand(AutoDiscoverSecrets): %v", err)
+		t.Fatalf("WrapContainerCommand(SecretDiscoveryMerge): %v", err)
 	}
 	defer func() {
 		if cErr := wrapped.Close(); cErr != nil {
@@ -1118,21 +1117,38 @@ func TestWrapContainerCommand_AutoDiscoversSecrets(t *testing.T) {
 		}
 	}
 
-	// Explicit secret lists bypass auto-discovery rescanning.
+	// In SecretDiscoveryMerge (default), explicit RepoSecretFiles merges with auto-discovered secrets/ dir.
+	mergedWrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		SecretDiscoveryMode: SecretDiscoveryMerge,
+		RepoSecretFiles:     []string{envFile},
+	}, []string{"true"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand(SecretDiscoveryMerge with explicit RepoSecretFiles): %v", err)
+	}
+	defer func() { _ = mergedWrapped.Close() }()
+	if !slices.Contains(mergedWrapped.Argv, wantTmpfs) {
+		t.Errorf("SecretDiscoveryMerge with explicit RepoSecretFiles must still auto-discover secrets/ dir: %v", mergedWrapped.Argv)
+	}
+
+	// In SecretDiscoveryExplicitOnly, explicit secret lists bypass auto-discovery rescanning.
 	explicitWrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
 		WorktreeRoot:        ws,
 		Runtime:             RuntimeDocker,
 		Image:               "alpine:3.20",
 		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		SecretDiscoveryMode: SecretDiscoveryExplicitOnly,
 		RepoSecretFiles:     []string{envFile},
 	}, []string{"true"})
 	if err != nil {
-		t.Fatalf("WrapContainerCommand(explicit RepoSecretFiles): %v", err)
+		t.Fatalf("WrapContainerCommand(SecretDiscoveryExplicitOnly): %v", err)
 	}
 	defer func() { _ = explicitWrapped.Close() }()
 	if slices.Contains(explicitWrapped.Argv, wantTmpfs) {
-		t.Errorf("explicit RepoSecretFiles should not trigger auto-discovery of secrets/ dir: %v", explicitWrapped.Argv)
+		t.Errorf("SecretDiscoveryExplicitOnly should not trigger auto-discovery of secrets/ dir: %v", explicitWrapped.Argv)
 	}
 }
 
@@ -1184,11 +1200,10 @@ func TestWrapContainerCommand_StagesSecretFreeWorkspace(t *testing.T) {
 	}
 
 	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
-		WorktreeRoot:        ws,
-		Runtime:             RuntimeDocker,
-		Image:               "alpine:3.20",
-		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		WorktreeRoot: ws,
+		Runtime:      RuntimeDocker,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
 	}, []string{"sh", "-c", "true"})
 	if err != nil {
 		t.Fatalf("WrapContainerCommand: %v", err)
@@ -1306,11 +1321,10 @@ func TestWrapContainerCommand_ExcludesSecretSymlinksAndBlocksSecretOverwrite(t *
 	}
 
 	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
-		WorktreeRoot:        ws,
-		Runtime:             RuntimeDocker,
-		Image:               "alpine:3.20",
-		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		WorktreeRoot: ws,
+		Runtime:      RuntimeDocker,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
 	}, []string{"true"})
 	if err != nil {
 		t.Fatalf("WrapContainerCommand: %v", err)
@@ -1391,14 +1405,13 @@ func TestWrapContainerCommand_SyncBackRejectsUnsafeSymlinksAndProtectsGit(t *tes
 	}
 
 	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
-		WorktreeRoot:        ws,
-		GitDir:              filepath.Join(ws, ".git"),
-		GitCommonDir:        filepath.Join(ws, ".git"),
-		HooksPath:           gitHooks,
-		Runtime:             RuntimeDocker,
-		Image:               "alpine:3.20",
-		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		WorktreeRoot: ws,
+		GitDir:       filepath.Join(ws, ".git"),
+		GitCommonDir: filepath.Join(ws, ".git"),
+		HooksPath:    gitHooks,
+		Runtime:      RuntimeDocker,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
 	}, []string{"true"})
 	if err != nil {
 		t.Fatalf("WrapContainerCommand: %v", err)
@@ -1463,11 +1476,10 @@ func TestWrapContainerCommand_StagingDiskBoundFailsClosed(t *testing.T) {
 	}
 
 	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
-		WorktreeRoot:        ws,
-		Runtime:             RuntimeDocker,
-		Image:               "alpine:3.20",
-		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		WorktreeRoot: ws,
+		Runtime:      RuntimeDocker,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
 	}, []string{"true"})
 	if err == nil {
 		_ = wrapped.Close()
@@ -1495,12 +1507,11 @@ func TestWrapContainerCommand_ReadOnlySkipsSyncBack(t *testing.T) {
 	}
 
 	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
-		WorktreeRoot:        ws,
-		ReadOnly:            true,
-		Runtime:             RuntimeDocker,
-		Image:               "alpine:3.20",
-		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		WorktreeRoot: ws,
+		ReadOnly:     true,
+		Runtime:      RuntimeDocker,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
 	}, []string{"true"})
 	if err != nil {
 		t.Fatalf("WrapContainerCommand: %v", err)
@@ -1893,6 +1904,110 @@ func TestBuildContainerRunArgs_ProtectsStandaloneConfigWorktree(t *testing.T) {
 	}
 }
 
+func TestWrapContainerCommand_SecretDiscoveryModeMergesWorktreeAndWritableRoots(t *testing.T) {
+	oldRunner := containerExecRunner
+	t.Cleanup(func() { containerExecRunner = oldRunner })
+	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
+		if binary == "docker" {
+			return "27.0.0", "", nil
+		}
+		return "", "not found", errors.New("not found")
+	}
+
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws := filepath.Join(base, "worktree")
+	extraRoot := filepath.Join(base, "extra-writable")
+	for _, d := range []string{ws, extraRoot} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	wsEnv := filepath.Join(ws, ".env")
+	extraEnv := filepath.Join(extraRoot, ".env")
+	explicitFile := filepath.Join(ws, "custom-secret.txt")
+	for _, f := range []string{wsEnv, extraEnv, explicitFile} {
+		if err := os.WriteFile(f, []byte("SECRET=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hasMaskedDest := func(argv []string, containerDest string) bool {
+		suffix := ":" + containerDest + ":ro"
+		for i := 0; i+1 < len(argv); i++ {
+			if argv[i] == "--volume" && strings.HasSuffix(argv[i+1], suffix) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Zero-value SecretDiscoveryMode (SecretDiscoveryMerge) must discover .env
+	// in both WorktreeRoot and WritableRoots alongside explicit RepoSecretFiles.
+	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:    ws,
+		WritableRoots:   []string{extraRoot},
+		Runtime:         RuntimeDocker,
+		Image:           "alpine:3.20",
+		Egress:          EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		RepoSecretFiles: []string{explicitFile},
+	}, []string{"true"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand(zero-value merge): %v", err)
+	}
+	defer func() { _ = wrapped.Close() }()
+
+	if !hasMaskedDest(wrapped.Argv, "/workspace/.env") {
+		t.Errorf("zero-value merge missed /workspace/.env mask in %v", wrapped.Argv)
+	}
+	if !hasMaskedDest(wrapped.Argv, "/workspace/custom-secret.txt") {
+		t.Errorf("zero-value merge missed explicit /workspace/custom-secret.txt mask in %v", wrapped.Argv)
+	}
+	if !hasMaskedDest(wrapped.Argv, extraEnv) {
+		t.Errorf("zero-value merge missed WritableRoots .env mask %q in %v", extraEnv, wrapped.Argv)
+	}
+
+	// SecretDiscoveryExplicitOnly skips walking WorktreeRoot and WritableRoots.
+	explicitOnly, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		WritableRoots:       []string{extraRoot},
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		RepoSecretFiles:     []string{explicitFile},
+		SecretDiscoveryMode: SecretDiscoveryExplicitOnly,
+	}, []string{"true"})
+	if err != nil {
+		t.Fatalf("WrapContainerCommand(explicit_only): %v", err)
+	}
+	defer func() { _ = explicitOnly.Close() }()
+
+	if !hasMaskedDest(explicitOnly.Argv, "/workspace/custom-secret.txt") {
+		t.Errorf("explicit_only missed explicit /workspace/custom-secret.txt mask in %v", explicitOnly.Argv)
+	}
+	if hasMaskedDest(explicitOnly.Argv, "/workspace/.env") {
+		t.Errorf("explicit_only unexpectedly masked /workspace/.env in %v", explicitOnly.Argv)
+	}
+	if hasMaskedDest(explicitOnly.Argv, extraEnv) {
+		t.Errorf("explicit_only unexpectedly masked WritableRoots .env %q in %v", extraEnv, explicitOnly.Argv)
+	}
+
+	// Unknown SecretDiscoveryMode must fail closed with an explicit error.
+	if badWrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
+		WorktreeRoot:        ws,
+		Runtime:             RuntimeDocker,
+		Image:               "alpine:3.20",
+		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
+		SecretDiscoveryMode: SecretDiscoveryMode("unknown"),
+	}, []string{"true"}); err == nil {
+		_ = badWrapped.Close()
+		t.Fatalf("expected error for unknown SecretDiscoveryMode")
+	}
+}
+
 func collectVolumeMounts(argv []string) []string {
 	var out []string
 	for i := 0; i+1 < len(argv); i++ {
@@ -1944,12 +2059,11 @@ func TestContainerMountPlanner_V212OverlappingWritableRoots(t *testing.T) {
 	}
 
 	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
-		WorktreeRoot:        ws,
-		WritableRoots:       writableRoots,
-		Runtime:             RuntimeDocker,
-		Image:               "alpine:3.20",
-		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		WorktreeRoot:  ws,
+		WritableRoots: writableRoots,
+		Runtime:       RuntimeDocker,
+		Image:         "alpine:3.20",
+		Egress:        EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
 	}, []string{"sh", "-c", "true"})
 	if err != nil {
 		t.Fatalf("WrapContainerCommand(overlapping WritableRoots): %v", err)
@@ -2043,12 +2157,11 @@ func TestContainerMountPlanner_V213DenyWriteUsesStagedCopy(t *testing.T) {
 	}
 
 	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
-		WorktreeRoot:        ws,
-		DenyWrite:           []string{"sub"},
-		Runtime:             RuntimeDocker,
-		Image:               "alpine:3.20",
-		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		WorktreeRoot: ws,
+		DenyWrite:    []string{"sub"},
+		Runtime:      RuntimeDocker,
+		Image:        "alpine:3.20",
+		Egress:       EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
 	}, []string{"sh", "-c", "true"})
 	if err != nil {
 		t.Fatalf("WrapContainerCommand(DenyWrite): %v", err)
@@ -2122,12 +2235,11 @@ func TestWrapContainerCommand_MultiRootStagingSyncBackAndSharedBudgets(t *testin
 	}
 
 	wrapped, err := WrapContainerCommand(context.Background(), ContainerSpec{
-		WorktreeRoot:        ws,
-		WritableRoots:       []string{extraNested, extra},
-		Runtime:             RuntimeDocker,
-		Image:               "alpine:3.20",
-		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		WorktreeRoot:  ws,
+		WritableRoots: []string{extraNested, extra},
+		Runtime:       RuntimeDocker,
+		Image:         "alpine:3.20",
+		Egress:        EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
 	}, []string{"sh", "-c", "true"})
 	if err != nil {
 		t.Fatalf("WrapContainerCommand(multi-root): %v", err)
@@ -2209,12 +2321,11 @@ func TestWrapContainerCommand_MultiRootStagingSyncBackAndSharedBudgets(t *testin
 		t.Fatal(err)
 	}
 	if w, err := WrapContainerCommand(context.Background(), ContainerSpec{
-		WorktreeRoot:        ws,
-		WritableRoots:       []string{extra},
-		Runtime:             RuntimeDocker,
-		Image:               "alpine:3.20",
-		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		WorktreeRoot:  ws,
+		WritableRoots: []string{extra},
+		Runtime:       RuntimeDocker,
+		Image:         "alpine:3.20",
+		Egress:        EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
 	}, []string{"true"}); err == nil {
 		_ = w.Close()
 		t.Fatal("expected shared staging byte budget across WorktreeRoot + WritableRoots to fail closed")
@@ -2512,7 +2623,7 @@ func TestWrapContainerCommand_StagedDenyWriteAndOverlappingWritableRoots(t *test
 		Runtime:             RuntimeDocker,
 		Image:               "alpine:3.20",
 		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		SecretDiscoveryMode: SecretDiscoveryMerge,
 	}, []string{"sh", "-c", "true"})
 	if err != nil {
 		t.Fatalf("WrapContainerCommand: %v", err)
@@ -2583,7 +2694,7 @@ func TestWrapContainerCommand_StagedDenyWriteAndOverlappingWritableRoots(t *test
 		Runtime:             RuntimeDocker,
 		Image:               "alpine:3.20",
 		Egress:              EgressPolicy{Mode: EgressDenyAll, DenyRawIPs: true},
-		AutoDiscoverSecrets: true,
+		SecretDiscoveryMode: SecretDiscoveryMerge,
 	}, []string{"sh", "-c", "true"}); err == nil {
 		t.Errorf("WrapContainerCommand accepted parent directory %q in WritableRoots, want fail-closed error", base)
 	}

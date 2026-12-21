@@ -1,0 +1,3 @@
+{"name":"addfix","kind":"python","hidden":"hidden_test.py",
+ "protect":["test_calc.py"],"timeout":20,
+ "blurb":"fix a one-line arithmetic operator bug in calc.py"}

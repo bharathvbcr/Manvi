@@ -52,7 +52,7 @@ usage: scripts/bench-gpu-run.sh [options]
   --harnesses <csv>                       (default: manvi,aider; local peers: aider,pi,opencode,openhands,swe-agent)
   --schedule rotate|shuffle               (default: rotate)
   --tasks <csv>                           (default: all 19 tasks)
-  --baseline <path>                       (default: bench/baselines/gpu-live/<runtime>.json)
+  --baseline <path>                       (default: bench/baselines/gpu-live/<runtime>.json or hosted-live/<provider>.json)
   --artifact-dir <dir>                    (required; emits gate.json and scrubbed transcripts/)
   --tag <tag>                             (optional run tag)
   --max-steps <N>                         (default: 40)
@@ -173,6 +173,9 @@ case "$PROVIDER" in
         [[ -n "${XAI_API_KEY:-}" ]] || { echo "bench-gpu-run: XAI_API_KEY is required for --provider xai" >&2; exit 2; }
         ;;
     esac
+    if [[ -z "$BASELINE" ]]; then
+      BASELINE="$ROOT_DIR/bench/baselines/hosted-live/${PROVIDER}.json"
+    fi
     if [[ -z "$TAG" ]]; then
       TAG="paid-${PROVIDER}"
     fi
@@ -183,7 +186,7 @@ case "$PROVIDER" in
     ;;
 esac
 
-if (( CAPTURE_BASELINE == 0 )) && [[ "$PROVIDER" == "local" ]]; then
+if (( CAPTURE_BASELINE == 0 )); then
   if [[ ! -f "$BASELINE" ]]; then
     echo "bench-gpu-run: FAIL-CLOSED: baseline file not found: $BASELINE (capture initial baselines with --capture-baseline first)" >&2
     exit 1
@@ -402,6 +405,47 @@ if (( CAPTURE_BASELINE == 1 )); then
     echo "bench-gpu-run: compare.py baseline capture failed (exit ${cap_status})" >&2
     exit "$cap_status"
   fi
+  python3 - "$GATE_JSON" "$MAX_DROP" "$ALLOW_SHORT_DRY_RUN" <<'PY'
+import json, math, sys
+
+gate_path = sys.argv[1]
+max_drop = float(sys.argv[2])
+short_dry_run = sys.argv[3] == "1"
+doc = json.load(open(gate_path, encoding="utf-8"))
+cells = doc.get("cells") or {}
+errors = []
+
+if not cells:
+    errors.append("no Manvi cells present in candidate baseline")
+
+for k, c in sorted(cells.items()):
+    if (c.get("n_unserved") or 0) > 0:
+        errors.append(f"cell {k} has n_unserved={c['n_unserved']}")
+    if (c.get("n_starved") or 0) > 0:
+        errors.append(f"cell {k} has n_starved={c['n_starved']}")
+    if not short_dry_run:
+        mean = c.get("mean")
+        if not isinstance(mean, (int, float)) or isinstance(mean, bool) or not math.isfinite(mean):
+            errors.append(f"cell {k} has non-finite mean={mean!r}")
+        elif mean <= max_drop + 1e-12:
+            errors.append(
+                f"cell {k} has unmeasurable pass-rate headroom (mean={mean:.4f} <= max_drop={max_drop:.4f})"
+            )
+
+if not short_dry_run:
+    degen = doc.get("degenerate_intervals") or {}
+    if degen:
+        errors.append(f"degenerate_intervals is non-empty: {sorted(degen.keys())}")
+    cov = doc.get("coverage") or {}
+    if cov.get("skipped") is True:
+        errors.append(f"coverage.skipped is true ({cov.get('reason') or 'unknown reason'})")
+
+if errors:
+    print("bench-gpu-run: FAIL-CLOSED: candidate baseline rejected:", file=sys.stderr)
+    for err in errors:
+        print(f"  - {err}", file=sys.stderr)
+    raise SystemExit(1)
+PY
   cp "$GATE_JSON" "$ARTIFACT_DIR/baseline-candidate.json"
   echo "bench-gpu-run: wrote candidate baseline to $ARTIFACT_DIR/baseline-candidate.json"
   exit 0

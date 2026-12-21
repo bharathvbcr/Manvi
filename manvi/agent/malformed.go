@@ -1,5 +1,10 @@
 package agent
 
+import (
+	"slices"
+	"strings"
+)
+
 // DefaultMaxMalformedTotal is the total number of steps carrying malformed tool
 // calls a single turn tolerates before terminating with
 // Outcome.MalformedExhausted. Unlike DefaultMaxMalformedRetries (consecutive
@@ -48,6 +53,7 @@ type malformedController struct {
 	consecutive    int
 	total          int
 	narrowed       bool
+	retryTools     []string
 }
 
 func newMalformedController(maxConsecutive, maxTotal int) *malformedController {
@@ -63,9 +69,10 @@ func newMalformedController(maxConsecutive, maxTotal int) *malformedController {
 	}
 }
 
-func (c *malformedController) observe(validCalls, malformedCalls int, hitOutputCap, alreadyCoreOnly bool) malformedDecision {
+func (c *malformedController) observe(validCalls, malformedCalls int, retryTools []string, hitOutputCap, alreadyCoreOnly bool) malformedDecision {
 	if malformedCalls <= 0 {
 		c.consecutive = 0
+		c.retryTools = nil
 		return malformedDecision{consecutive: c.consecutive, total: c.total}
 	}
 
@@ -75,6 +82,7 @@ func (c *malformedController) observe(validCalls, malformedCalls int, hitOutputC
 		// malformed-only streak resets, while total malformed steps still
 		// advance to bound intermittent churn.
 		c.consecutive = 0
+		c.retryTools = nil
 		d := malformedDecision{consecutive: c.consecutive, total: c.total}
 		if c.total >= c.maxTotal {
 			d.exhausted = true
@@ -84,6 +92,7 @@ func (c *malformedController) observe(validCalls, malformedCalls int, hitOutputC
 	}
 
 	c.consecutive++
+	c.recordRetryTools(retryTools)
 	d := malformedDecision{consecutive: c.consecutive, total: c.total}
 
 	if c.consecutive >= c.maxConsecutive {
@@ -107,6 +116,32 @@ func (c *malformedController) observe(validCalls, malformedCalls int, hitOutputC
 	}
 
 	return d
+}
+
+// recordRetryTools appends trimmed, non-empty, deduplicated tool names to the
+// active consecutive malformed-only streak.
+func (c *malformedController) recordRetryTools(names []string) {
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			continue
+		}
+		if slices.Contains(c.retryTools, name) {
+			continue
+		}
+		c.retryTools = append(c.retryTools, name)
+	}
+}
+
+// pinnedTools returns a sorted copy of the candidate retry tool names recorded
+// during the active consecutive malformed-only streak.
+func (c *malformedController) pinnedTools() []string {
+	if len(c.retryTools) == 0 {
+		return nil
+	}
+	out := slices.Clone(c.retryTools)
+	slices.Sort(out)
+	return out
 }
 
 // markNarrowed latches the one-shot per-turn narrowing decision so the loop

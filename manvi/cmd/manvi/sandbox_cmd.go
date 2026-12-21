@@ -378,12 +378,11 @@ func sandboxCommandOpts(ctx context.Context, stdin io.Reader, stdout, stderr io.
 		switch opts.posture {
 		case sandbox.PostureContained:
 			wsSpec := sandbox.WorkspaceSpec{
-				WorktreeRoot:        workDir,
-				ReadOnly:            readOnly,
-				WritableRoots:       opts.writableRoots,
-				AutoDiscoverSecrets: true,
-				EgressMode:          egressPolicy.Mode,
-				EgressPolicy:        &egressPolicy,
+				WorktreeRoot:  workDir,
+				ReadOnly:      readOnly,
+				WritableRoots: opts.writableRoots,
+				EgressMode:    egressPolicy.Mode,
+				EgressPolicy:  &egressPolicy,
 			}
 			if egressProxy != nil {
 				wsSpec.ProxyPort = egressProxy.Port()
@@ -400,7 +399,6 @@ func sandboxCommandOpts(ctx context.Context, stdin io.Reader, stdout, stderr io.
 				WorktreeRoot:           workDir,
 				ReadOnly:               readOnly,
 				WritableRoots:          opts.writableRoots,
-				AutoDiscoverSecrets:    true,
 				Runtime:                opts.runtimeKind,
 				Image:                  opts.image,
 				Limits:                 opts.limits,

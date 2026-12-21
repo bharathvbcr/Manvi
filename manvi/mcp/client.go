@@ -494,13 +494,12 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 		switch effPolicy.Posture {
 		case sandbox.PostureContained:
 			wsSpec := sandbox.WorkspaceSpec{
-				WorktreeRoot:        worktreeRoot,
-				WritableRoots:       effPolicy.WritableRoots,
-				DenyRead:            effPolicy.DenyRead,
-				DenyWrite:           effPolicy.DenyWrite,
-				AutoDiscoverSecrets: true,
-				EgressMode:          egressPolicy.Mode,
-				EgressPolicy:        &egressPolicy,
+				WorktreeRoot:  worktreeRoot,
+				WritableRoots: effPolicy.WritableRoots,
+				DenyRead:      effPolicy.DenyRead,
+				DenyWrite:     effPolicy.DenyWrite,
+				EgressMode:    egressPolicy.Mode,
+				EgressPolicy:  &egressPolicy,
 			}
 			if egressProxy != nil {
 				wsSpec.ProxyPort = egressProxy.Port()
@@ -526,7 +525,6 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 				Env:                    childEnv,
 				AllowDevcontainer:      effPolicy.AllowDevcontainer,
 				BreakGlassDevcontainer: effPolicy.BreakGlassDevcontainer,
-				AutoDiscoverSecrets:    true,
 			}
 			if egressProxy != nil {
 				cSpec.ProxyAddr = egressProxy.Addr()
