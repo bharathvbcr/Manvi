@@ -2,8 +2,7 @@
   "kind": "migration",
   "consumers": [
     "serve",
-    "cli",
-    "github-action"
+    "cli"
   ],
   "summary": "The `work.review.pr` request schema adds optional `lappi_mode` (`off`, `shadow`, `enforce`, `local-only`) for the extracted policy-driven `PRTriageRouter`. Additive only; legacy `disable_lappi` and `lappi_shadow` fields remain supported.",
   "migration_steps": [
