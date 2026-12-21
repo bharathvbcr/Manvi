@@ -1089,11 +1089,37 @@ func TestGovernanceSummaryMatchesTUIStrictSummary(t *testing.T) {
 			wantStrict: false,
 			wantReasons: []string{
 				flags.DescribePosture(flags.PostureYolo).Short,
-				"1 safety flag(s) off default",
-				"1 check(s) could not run",
-				"2 override(s) applied",
+				"1 safety flag off default",
+				"1 check could not run",
+				"2 overrides applied",
 			},
 			wantGrantCount: 2,
+		},
+		{
+			name: "yolo does not count its own hard rules marker",
+			opts: Options{
+				HardRules:      false,
+				Posture:        PostureDevCouncil,
+				PostureTier:    flags.PostureYolo,
+				DegradedChecks: []string{"policy.hard_rules.disabled"},
+			},
+			wantTier:    flags.PostureYolo,
+			wantServe:   string(PostureDevCouncil),
+			wantStrict:  false,
+			wantReasons: []string{flags.DescribePosture(flags.PostureYolo).Short},
+		},
+		{
+			name: "the hard rules marker is reported under any other posture",
+			opts: Options{
+				HardRules:      true,
+				Posture:        PostureDevCouncil,
+				PostureTier:    flags.PostureStrict,
+				DegradedChecks: []string{"policy.hard_rules.disabled"},
+			},
+			wantTier:    flags.PostureStrict,
+			wantServe:   string(PostureDevCouncil),
+			wantStrict:  false,
+			wantReasons: []string{"1 check could not run"},
 		},
 	}
 
@@ -1187,7 +1213,7 @@ func TestGovernanceStatusResolvesRootGrantsAndDegradedChecks(t *testing.T) {
 	if !g1.StrictRun || g1.ActiveGrantCount != 0 {
 		t.Fatalf("without root: got %+v, want strict with 0 grants", g1)
 	}
-	if g2.StrictRun || g2.ActiveGrantCount != 3 || len(g2.NonStrictReasons) != 1 || g2.NonStrictReasons[0] != "3 override(s) applied" {
+	if g2.StrictRun || g2.ActiveGrantCount != 3 || len(g2.NonStrictReasons) != 1 || g2.NonStrictReasons[0] != "3 overrides applied" {
 		t.Fatalf("with root /repo/a: got %+v, want non-strict with 3 overrides", g2)
 	}
 }
