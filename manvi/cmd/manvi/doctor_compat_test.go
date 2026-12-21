@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,8 +21,10 @@ func writeCompatScript(t *testing.T, dir, name, body string) string {
 }
 
 // TestDoctorRefusesStaleAndMixedSchemaCompanionBinaries verifies that Manvi
-// doctor delegates companion checks to dc-compat and fails closed on stale
-// workbench_schema / schema_version (dcstore) and stale devmap format schemas.
+// doctor evaluates companion binaries directly against the embedded
+// @bharathvbcr/shared-contracts schema manifest (with no dc-compat binary on
+// PATH) and fails closed on stale workbench_schema / schema_version (dcstore)
+// and stale devmap format schemas.
 func TestDoctorRefusesStaleAndMixedSchemaCompanionBinaries(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell stubs require unix")
@@ -33,31 +34,25 @@ func TestDoctorRefusesStaleAndMixedSchemaCompanionBinaries(t *testing.T) {
 	defer setProjectRootForTest(root)()
 	isolatedUserConfig(t)
 	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+	// Ensure no dc-compat binary is on PATH.
+	t.Setenv("PATH", t.TempDir())
 
 	stubDir := t.TempDir()
-	compatStub := writeCompatScript(t, stubDir, "dc-compat", fmt.Sprintf(`
+	dcstoreStub := writeCompatScript(t, stubDir, "dcstore", `
 if [ "$1" = "--version" ]; then
-  printf '{"ok":true,"id":"dc-compat","component":"dc-compat","version":"0.2.5","protocol_version":%d,"manifest_digest":"%s"}\n'
+  printf '{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.4","schema_version":11,"workbench_schema":18}\n'
   exit 0
 fi
-req=$(cat)
-case "$req" in
-  *'"name":"dcstore"'*)
-    printf '{"ok":false,"protocol_version":%d,"manifest_digest":"%s","verifier_version":"0.2.5","results":[{"name":"dcstore","path":"/tmp/dcstore","ok":false,"status":"mixed_schema","expected":{"schema_version":11,"workbench_schema":19},"reported":{"schema_version":11,"workbench_schema":18},"mismatches":[{"field":"workbench_schema","expected":19,"reported":18}],"missing_fields":[],"detail":"dcstore incompatible: workbench_schema reported 18 (expected 19)","remediation":"Rebuild or reinstall dcstore from the matching DevCouncil release."}]}\n'
-    ;;
-  *'"name":"devmap"'*)
-    printf '{"ok":false,"protocol_version":%d,"manifest_digest":"%s","verifier_version":"0.2.5","results":[{"name":"devmap","path":"/tmp/devmap","ok":false,"status":"mixed_schema","expected":{"expected_schema_version":45,"csr_graph_version":2,"resolution_reuse_epoch":"33"},"reported":{"expected_schema_version":45,"csr_graph_version":1},"mismatches":[{"field":"csr_graph_version","expected":2,"reported":1}],"missing_fields":["resolution_reuse_epoch"],"detail":"devmap incompatible: csr_graph_version reported 1 (expected 2); missing required field(s): resolution_reuse_epoch","remediation":"Rebuild or reinstall devmap from the matching DevCouncil release."}]}\n'
-    ;;
-  *)
-    printf '{"ok":true,"protocol_version":%d,"manifest_digest":"%s","verifier_version":"0.2.5","results":[{"name":"ok","path":"/tmp/ok","ok":true,"status":"compatible","expected":{},"reported":{},"mismatches":[],"missing_fields":[],"detail":"ok"}]}\n'
-    ;;
-esac
-`, compatProtocolVersion, compatManifestDigest, compatProtocolVersion, compatManifestDigest, compatProtocolVersion, compatManifestDigest, compatProtocolVersion, compatManifestDigest))
+printf '{"ok":true,"store":"dc-store","schema_version":11,"exclusion_index":"verified"}\n'
+`)
+	devmapStub := writeCompatScript(t, stubDir, "devmap", `
+if [ "$1" = "doctor" ]; then
+  printf '{"version":"0.2.4","expected_schema_version":45,"code_graph_schema_version":2,"csr_graph_version":1,"extraction_schema_version":"146","host_contract_version":4}\n'
+  exit 0
+fi
+printf '{"generation_id":1,"node_count":10,"edge_count":5}\n'
+`)
 
-	dcstoreStub := writeCompatScript(t, stubDir, "dcstore", `printf '{"ok":true,"store":"dc-store","schema_version":11,"exclusion_index":"verified"}\n'`)
-	devmapStub := writeCompatScript(t, stubDir, "devmap", `printf '{"generation_id":1,"node_count":10,"edge_count":5}\n'`)
-
-	t.Setenv(envCompatBinary, compatStub)
 	t.Setenv("MANVI_STORE_BINARY", dcstoreStub)
 	t.Setenv("MANVI_MAP_BINARY", devmapStub)
 
@@ -90,39 +85,37 @@ esac
 	}
 }
 
-// TestDoctorRefusesStaleAndMissingCompatVerifier verifies that Manvi doctor
-// fails closed when dc-compat reports an outdated manifest_digest or is absent.
-func TestDoctorRefusesStaleAndMissingCompatVerifier(t *testing.T) {
+// TestEmbeddedCompatWorksWithoutDCCompatOnPath verifies that embedded
+// manifest-driven verification succeeds for compatible binaries and fails
+// closed on missing/unrunnable binaries without any dc-compat binary on PATH.
+func TestEmbeddedCompatWorksWithoutDCCompatOnPath(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shell stubs require unix")
 	}
 
-	t.Run("stale_manifest_digest", func(t *testing.T) {
+	t.Run("compatible_without_dc_compat_on_path", func(t *testing.T) {
+		t.Setenv("PATH", t.TempDir())
 		stubDir := t.TempDir()
-		staleCompat := writeCompatScript(t, stubDir, "dc-compat", fmt.Sprintf(`
-printf '{"ok":true,"id":"dc-compat","component":"dc-compat","version":"0.2.4","protocol_version":%d,"manifest_digest":"0000000000000000000000000000000000000000000000000000000000000000"}\n'
-`, compatProtocolVersion))
-		t.Setenv(envCompatBinary, staleCompat)
-
-		_, err := verifyCompanionBinary(t.Context(), "dcstore", "/tmp/dcstore")
-		if err == nil {
-			t.Fatal("expected stale dc-compat manifest_digest to be refused")
-		}
-		if !strings.Contains(err.Error(), "stale `dc-compat` verifier") || !strings.Contains(err.Error(), compatManifestDigest) {
+		dcstoreStub := writeCompatScript(t, stubDir, "dcstore", `
+printf '{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.5","schema_version":11,"workbench_schema":19}\n'
+`)
+		res, err := verifyCompanionBinary(t.Context(), "dcstore", dcstoreStub)
+		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if !res.OK || res.Status != "compatible" {
+			t.Fatalf("expected compatible result, got %+v", res)
 		}
 	})
 
-	t.Run("missing_verifier", func(t *testing.T) {
-		t.Setenv(envCompatBinary, "")
+	t.Run("missing_companion_binary_fails_closed", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
-
-		_, err := verifyCompanionBinary(t.Context(), "dcstore", "/tmp/dcstore")
-		if err == nil {
-			t.Fatal("expected missing dc-compat binary to fail closed")
-		}
-		if !strings.Contains(err.Error(), "dc-compat") {
+		res, err := verifyCompanionBinary(t.Context(), "dcstore", filepath.Join(t.TempDir(), "missing-dcstore"))
+		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if res.OK || res.Status != "unavailable" {
+			t.Fatalf("expected unavailable result for missing companion binary, got %+v", res)
 		}
 	})
 }
