@@ -4,7 +4,6 @@ package serve
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -50,7 +49,7 @@ func calmDirect(now func() time.Time) func(context.Context, string) hosttelemetr
 
 func writeStateFile(t *testing.T, path string, snap hosttelemetry.HostSnapshot, mode os.FileMode) {
 	t.Helper()
-	raw, err := json.Marshal(snap)
+	raw, err := hosttelemetry.MarshalEnvelope(&snap, hosttelemetry.KindHostSnapshot)
 	if err != nil {
 		t.Fatal(err)
 	}

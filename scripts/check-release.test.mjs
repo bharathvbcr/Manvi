@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -430,10 +430,7 @@ describe("in-tree Go modules", () => {
     }
     writeFileSync(path.join(root, "LICENSE"), readFileSync(path.join(REPO_ROOT, "LICENSE")));
     const src = path.join(REPO_ROOT, "hosttelemetry");
-    mkdirSync(path.join(root, "hosttelemetry"), { recursive: true });
-    for (const f of readdirSync(src)) {
-      writeFileSync(path.join(root, "hosttelemetry", f), readFileSync(path.join(src, f)));
-    }
+    cpSync(src, path.join(root, "hosttelemetry"), { recursive: true });
     return root;
   }
 

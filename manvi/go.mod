@@ -7,7 +7,7 @@ toolchain go1.27.5
 require (
 	github.com/awnumar/memguard v0.23.0
 	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261220145704-acefac118b49
-	github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261217035728-8b87b85bfa6f
+	github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261220151245-99b668c2677e
 	github.com/bharathvbcr/gusset v0.0.4-0.20261205023559-4bf426aeaa18
 	github.com/quasilyte/go-ruleguard/dsl v0.3.23
 	golang.org/x/sys v0.51.0
