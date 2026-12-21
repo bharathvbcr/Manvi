@@ -920,7 +920,7 @@ def evaluate_regression_gate(
       - optional transcript ergonomics gating (`_evaluate_ergonomics_gate`).
     """
     if gate_profile is None:
-        effective_profile = "stochastic" if strict_degeneracy else "replay"
+        effective_profile = "stochastic" if strict_degeneracy else DEFAULT_GATE_PROFILE
     else:
         if gate_profile not in GATE_PROFILES:
             raise ValueError(

@@ -48,7 +48,7 @@ func (r *Registry) resolvePath(path string) (string, error) {
 		return filepath.Join(r.deps.Root, filepath.FromSlash(rel)), nil
 	}
 
-	normalized, _ := policy.NormalizeRepoPath(r.deps.Root, path)
+	normalized, _, safe := normalizeRepoPathGuarded(r.deps.Root, path)
 	hardRules, _, err := flags.EffectiveHardRules(r.deps.Gate.Flags)
 	if err != nil {
 		// An unreadable setting is not permission. The containment stands.
@@ -56,6 +56,9 @@ func (r *Registry) resolvePath(path string) (string, error) {
 	}
 	if hardRules {
 		return "", fmt.Errorf("path %q is outside the repository", path)
+	}
+	if !safe {
+		return "", fmt.Errorf("path %q does not name a usable location", path)
 	}
 	// NormalizeRepoPath reports an escaping path as its resolved absolute form.
 	// Anything else it calls uncontained — a malformed path, or the root itself
@@ -65,6 +68,35 @@ func (r *Registry) resolvePath(path string) (string, error) {
 		return "", fmt.Errorf("path %q does not name a usable location", path)
 	}
 	return target, nil
+}
+
+// normalizeRepoPathGuarded is the sole DevCouncil wrapper around
+// policy.NormalizeRepoPath. It enforces cross-platform Windows path-aliasing
+// and malformed-segment checks before any caller can inspect or use the
+// normalized result.
+func normalizeRepoPathGuarded(root, raw string) (normalized string, contained bool, safe bool) {
+	if rootedpath.NotAbsolute(raw) || winpath.HasUnsafePath(raw) {
+		return "", false, false
+	}
+	norm, outside := policy.NormalizeRepoPath(root, raw)
+	slash := filepath.ToSlash(norm)
+	if hasMalformedPathSegment(raw, slash) {
+		return "", false, false
+	}
+	if outside {
+		return slash, false, true
+	}
+	return slash, true, true
+}
+
+// normalizeContainedRepoPath returns the clean, slash-separated
+// repository-relative path for raw when raw is safe and contained within root.
+func normalizeContainedRepoPath(root, raw string) (string, bool) {
+	norm, contained, safe := normalizeRepoPathGuarded(root, raw)
+	if !safe || !contained {
+		return "", false
+	}
+	return norm, true
 }
 
 // containedRel answers the one question every path-taking tool has to ask
@@ -80,18 +112,7 @@ func (r *Registry) resolvePath(path string) (string, error) {
 // NormalizeRepoPath resolves symlinks before judging, so a link whose target
 // escapes is reported uncontained here rather than followed later.
 func (r *Registry) containedRel(p string) (string, bool) {
-	if rootedpath.NotAbsolute(p) || winpath.HasUnsafePath(p) {
-		return "", false
-	}
-	normalized, outside := policy.NormalizeRepoPath(r.deps.Root, p)
-	if outside {
-		return "", false
-	}
-	slash := filepath.ToSlash(normalized)
-	if hasMalformedPathSegment(p, slash) {
-		return "", false
-	}
-	return slash, true
+	return normalizeContainedRepoPath(r.deps.Root, p)
 }
 
 // containedRelOf is containedRel's form for a path the tool already holds as an
@@ -362,9 +383,12 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 	// prompt: the identity snapshot has to predate human-scale delays, or a
 	// concurrent actor could swap a directory for a symlink while the prompt
 	// sat open and the kernel would follow it at open time. See safefs.go.
-	normalized, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
+	normalized, inside, safe := normalizeRepoPathGuarded(r.deps.Root, args.Path)
+	if !safe {
+		return tools.Errorf("path %q is outside the repository", args.Path)
+	}
 	var pinned *pinnedTarget
-	if !outside {
+	if inside {
 		var err error
 		pinned, err = pinWriteTarget(r.deps.Root, normalized)
 		if err != nil {
@@ -399,7 +423,7 @@ func (r *Registry) writeFile(ctx context.Context, call tools.Call) tools.Result 
 	// repository: an outside path is reachable only with the hard rules off,
 	// and devcouncil_read_file cannot read one, so the rule could never be
 	// satisfied there. See inspect.go.
-	if !outside && !creating {
+	if inside && !creating {
 		if refusal := r.overwriteRefusal(ctx, args.Path, normalized); refusal != nil {
 			return *refusal
 		}
@@ -493,9 +517,12 @@ func (r *Registry) deleteFile(ctx context.Context, call tools.Call) tools.Result
 	// matching writeFile and patchFile: a directory or leaf swapped while the
 	// prompt sits open must void the removal rather than unlinking whatever the
 	// swapped path now resolves to.
-	normalizedDelete, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
+	normalizedDelete, inside, safe := normalizeRepoPathGuarded(r.deps.Root, args.Path)
+	if !safe {
+		return tools.Errorf("path %q is outside the repository", args.Path)
+	}
 	var pinned *pinnedTarget
-	if !outside {
+	if inside {
 		var err error
 		pinned, err = pinForOp(r.deps.Root, normalizedDelete, "remove")
 		if err != nil {
@@ -1670,9 +1697,12 @@ func (r *Registry) patchFile(ctx context.Context, call tools.Call) tools.Result 
 	// Pinned before evaluation and before any approval prompt: patch is
 	// read-modify-write, so both halves must address the same verified file,
 	// and a directory swapped mid-deliberation must void the whole operation.
-	normalizedPatch, outside := policy.NormalizeRepoPath(r.deps.Root, args.Path)
+	normalizedPatch, inside, safe := normalizeRepoPathGuarded(r.deps.Root, args.Path)
+	if !safe {
+		return tools.Errorf("path %q is outside the repository", args.Path)
+	}
 	var pinned *pinnedTarget
-	if !outside {
+	if inside {
 		var err error
 		pinned, err = pinWriteTarget(r.deps.Root, normalizedPatch)
 		if err != nil {

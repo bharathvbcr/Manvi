@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -38,13 +39,13 @@ func TestDoctorRefusesStaleAndMixedSchemaCompanionBinaries(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 
 	stubDir := t.TempDir()
-	dcstoreStub := writeCompatScript(t, stubDir, "dcstore", `
+	dcstoreStub := writeCompatScript(t, stubDir, "dcstore", fmt.Sprintf(`
 if [ "$1" = "--version" ]; then
-  printf '{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.4","schema_version":11,"workbench_schema":18}\n'
+  printf '{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.4","schema_version":%d,"workbench_schema":%d}\n'
   exit 0
 fi
-printf '{"ok":true,"store":"dc-store","schema_version":11,"exclusion_index":"verified"}\n'
-`)
+printf '{"ok":true,"store":"dc-store","schema_version":%d,"exclusion_index":"verified"}\n'
+`, expectedDCStoreSchemaVersion, expectedDCStoreWorkbenchSchema-1, expectedDCStoreSchemaVersion))
 	devmapStub := writeCompatScript(t, stubDir, "devmap", `
 if [ "$1" = "doctor" ]; then
   printf '{"version":"0.2.4","expected_schema_version":45,"code_graph_schema_version":2,"csr_graph_version":1,"extraction_schema_version":"146","host_contract_version":4}\n'
@@ -68,7 +69,7 @@ printf '{"generation_id":1,"node_count":10,"edge_count":5}\n'
 
 	for _, want := range []string{
 		"workbench_schema",
-		"expected=19 reported=18",
+		fmt.Sprintf("expected=%d reported=%d", expectedDCStoreWorkbenchSchema, expectedDCStoreWorkbenchSchema-1),
 		"csr_graph_version",
 		"expected=2 reported=1",
 		"missing schema field(s): resolution_reuse_epoch",
@@ -96,9 +97,9 @@ func TestEmbeddedCompatWorksWithoutDCCompatOnPath(t *testing.T) {
 	t.Run("compatible_without_dc_compat_on_path", func(t *testing.T) {
 		t.Setenv("PATH", t.TempDir())
 		stubDir := t.TempDir()
-		dcstoreStub := writeCompatScript(t, stubDir, "dcstore", `
-printf '{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.5","schema_version":11,"workbench_schema":19}\n'
-`)
+		dcstoreStub := writeCompatScript(t, stubDir, "dcstore", fmt.Sprintf(`
+printf '{"ok":true,"id":"dcstore","component":"dc-store","version":"0.2.5","schema_version":%d,"workbench_schema":%d}\n'
+`, expectedDCStoreSchemaVersion, expectedDCStoreWorkbenchSchema))
 		res, err := verifyCompanionBinary(t.Context(), "dcstore", dcstoreStub)
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)

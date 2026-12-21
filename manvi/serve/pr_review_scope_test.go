@@ -94,19 +94,24 @@ func TestPRReviewIncrementalScopeIsSignedAndNotCalledClean(t *testing.T) {
 	}
 }
 
-// File names are used exactly as git lists them: a trailing space is part of
-// the name, and trimming it named a file git has no diff for.
+// File names are used exactly as git lists them without trimming: a leading
+// space is kept verbatim, while a trailing space is refused cross-platform as
+// a Windows path-aliasing hazard (PROmitUnsafePath).
 func TestPRReviewKeepsAFileNameWithATrailingSpace(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("a file name cannot end in a space on Windows")
 	}
 	root, base, _ := budgetRepo(t, 1, 1<<10)
-	spaced := "report.go "
-	if err := os.WriteFile(filepath.Join(root, spaced), []byte("package main\n\nvar trailingSpaceMarker = 1\n"), 0o600); err != nil {
+	leading := " report.go"
+	trailing := "report.go "
+	if err := os.WriteFile(filepath.Join(root, leading), []byte("package main\n\nvar leadingSpaceMarker = 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	gitIn(t, root, "add", "--", spaced)
-	gitIn(t, root, "commit", "-qm", "spaced name")
+	if err := os.WriteFile(filepath.Join(root, trailing), []byte("package main\n\nvar trailingSpaceMarker = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, root, "add", "--", leading, trailing)
+	gitIn(t, root, "commit", "-qm", "spaced names")
 	head := gitIn(t, root, "rev-parse", "HEAD")
 
 	mod, calls := reviewModuleWith(t, nil)
@@ -120,11 +125,17 @@ func TestPRReviewKeepsAFileNameWithATrailingSpace(t *testing.T) {
 	if err := json.Unmarshal(resp.Result, &res); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(res.FilesReviewed, spaced) {
-		t.Fatalf("files_reviewed = %q, want %q", res.FilesReviewed, spaced)
+	if !slices.Contains(res.FilesReviewed, leading) {
+		t.Fatalf("files_reviewed = %q, want %q", res.FilesReviewed, leading)
 	}
-	if !strings.Contains(promptOf(t, calls), "+var trailingSpaceMarker = 1") {
-		t.Fatal("the spaced file's diff did not reach the reviewers")
+	if !strings.Contains(promptOf(t, calls), "+var leadingSpaceMarker = 1") {
+		t.Fatal("the leading-space file's diff did not reach the reviewers")
+	}
+	if slices.Contains(res.FilesReviewed, trailing) {
+		t.Fatalf("files_reviewed = %q, must not include Windows-unsafe trailing-space path %q", res.FilesReviewed, trailing)
+	}
+	if !slices.Contains(res.FilesOmitted, PRFileOmission{Path: trailing, Reason: PROmitUnsafePath}) {
+		t.Fatalf("files_omitted = %+v, want %+v", res.FilesOmitted, PRFileOmission{Path: trailing, Reason: PROmitUnsafePath})
 	}
 }
 

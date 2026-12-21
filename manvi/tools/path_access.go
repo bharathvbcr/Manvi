@@ -1,9 +1,6 @@
 package tools
 
 import (
-	"path"
-	"strings"
-
 	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 )
 
@@ -67,24 +64,8 @@ func PathsOverlap(a, b string) bool {
 }
 
 func cleanRelPath(p string) (string, bool) {
-	if p == "" {
-		return "", false
-	}
-	if winpath.IsDriveRelative(p) {
-		return "", false
-	}
-	if _, _, hasDrive := winpath.SplitDrivePrefix(p); hasDrive {
-		return "", false
-	}
-	cleaned := path.Clean(strings.ReplaceAll(p, "\\", "/"))
-	cleaned = strings.TrimPrefix(cleaned, "./")
-	if cleaned == "" {
-		cleaned = "."
-	}
-	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") || winpath.IsDriveRelative(cleaned) {
-		return "", false
-	}
-	if _, _, hasDrive := winpath.SplitDrivePrefix(cleaned); hasDrive {
+	cleaned, err := winpath.CleanRelative(p, true)
+	if err != nil {
 		return "", false
 	}
 	return cleaned, true

@@ -46,6 +46,9 @@ func TestIsDriveRelative(t *testing.T) {
 func TestIsReservedDeviceName(t *testing.T) {
 	for _, reserved := range []string{
 		"CON", "con", "Con.txt", "PRN", "AUX", "NUL", "nul.meta.json",
+		"CONIN$", "conin$", "CONIN$.txt", "CONOUT$", "conout$::$DATA", "CLOCK$", "clock$.log",
+		"COM0", "com0", "LPT0", "lpt0.txt",
+		"COM\u00b9", "com\u00b2.txt", "COM\u00b3", "LPT\u00b9", "lpt\u00b2", "LPT\u00b3::$DATA",
 		"COM1", "com9", "COM3.log", "LPT1", "lpt9", "LPT2.", "CON ", "AUX::$DATA",
 	} {
 		if !IsReservedDeviceName(reserved) {
@@ -53,7 +56,7 @@ func TestIsReservedDeviceName(t *testing.T) {
 		}
 	}
 	for _, ok := range []string{
-		"COM0", "LPT0", "COM10", "CONSOLE", "NULL", "context.go", "aux_file.txt", "",
+		"COM10", "LPT10", "CONSOLE", "NULL", "context.go", "aux_file.txt", "",
 	} {
 		if IsReservedDeviceName(ok) {
 			t.Errorf("IsReservedDeviceName(%q) = true, want false", ok)
@@ -102,14 +105,92 @@ func TestStripExtendedLengthPrefix(t *testing.T) {
 		{`\\?\C:\Users\alice\.ssh`, `C:\Users\alice\.ssh`},
 		{`//?/c:/Users/alice/.ssh`, `c:/Users/alice/.ssh`},
 		{`\??\D:\repo\sub`, `D:\repo\sub`},
+		{`\\.\C:\Users\alice\.ssh`, `C:\Users\alice\.ssh`},
+		{`//./C:/Users/alice/.ssh`, `C:/Users/alice/.ssh`},
+		{`\\?/C:/Users/alice/.ssh`, `C:/Users/alice/.ssh`},
+		{`\??/C:/Users/alice/.ssh`, `C:/Users/alice/.ssh`},
+		{`/??\C:\Users\alice\.ssh`, `C:\Users\alice\.ssh`},
 		{`\\?\UNC\server\share\.ssh`, `\\server\share\.ssh`},
 		{`//?/UNC/server/share/.ssh`, `//server/share/.ssh`},
+		{`\\.\UNC\server\share\.ssh`, `\\server\share\.ssh`},
+		{`//./UNC/server/share/.ssh`, `//server/share/.ssh`},
+		{`\\?/UNC/server/share/.ssh`, `\\server/share/.ssh`},
+		{`\??/UNC/server/share/.ssh`, `\\server/share/.ssh`},
 		{`C:\Users\alice\.ssh`, `C:\Users\alice\.ssh`},
 		{`/Users/alice/.ssh`, `/Users/alice/.ssh`},
 	}
 	for _, tc := range tests {
 		if got := StripExtendedLengthPrefix(tc.in); got != tc.want {
 			t.Errorf("StripExtendedLengthPrefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if got := StripNamespacePrefix(tc.in); got != tc.want {
+			t.Errorf("StripNamespacePrefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestCleanRelative(t *testing.T) {
+	valid := []struct {
+		in       string
+		allowDot bool
+		want     string
+	}{
+		{"pkg/a.go", false, "pkg/a.go"},
+		{"pkg/a.go", true, "pkg/a.go"},
+		{`pkg\sub\a.go`, false, "pkg/sub/a.go"},
+		{"./pkg/a.go", false, "pkg/a.go"},
+		{"pkg/sub/../a.go", false, "pkg/a.go"},
+		{".", true, "."},
+		{"./", true, "."},
+		{"a/..", true, "."},
+		{"a/b/", false, "a/b"},
+	}
+	for _, tc := range valid {
+		got, err := CleanRelative(tc.in, tc.allowDot)
+		if err != nil {
+			t.Errorf("CleanRelative(%q, %v) returned error %v, want %q", tc.in, tc.allowDot, err, tc.want)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("CleanRelative(%q, %v) = %q, want %q", tc.in, tc.allowDot, got, tc.want)
+		}
+	}
+
+	invalid := []struct {
+		in       string
+		allowDot bool
+	}{
+		{"", false},
+		{"", true},
+		{".", false},
+		{"./", false},
+		{"a/..", false},
+		{"..", true},
+		{"../escape", true},
+		{`a\..\..\etc\passwd`, true},
+		{`a\..\..\etc\passwd`, false},
+		{"/abs/path", true},
+		{`\abs\path`, true},
+		{"C:foo", true},
+		{"C:/foo", true},
+		{`C:\foo`, true},
+		{"./C:foo", true},
+		{"foo.txt.", true},
+		{"foo.txt:stream", true},
+		{"foo.txt ", true},
+		{"CONIN$", false},
+		{"CONOUT$", true},
+		{"CLOCK$", true},
+		{"COM0", true},
+		{"LPT0", true},
+		{"COM\u00b9", true},
+		{"sub/COM\u00b2.txt", true},
+		{"sub/LPT\u00b3", false},
+		{"sub/CON/../safe.txt", true},
+	}
+	for _, tc := range invalid {
+		if got, err := CleanRelative(tc.in, tc.allowDot); err == nil {
+			t.Errorf("CleanRelative(%q, %v) = (%q, nil), want error", tc.in, tc.allowDot, got)
 		}
 	}
 }

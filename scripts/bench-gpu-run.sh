@@ -310,21 +310,21 @@ if unserved_zero_turn:
     raise SystemExit(1)
 PY
 
-# Enforce the full 8-metric white-box regression gate on Manvi cells (external
-# black-box competitor harnesses do not emit white-box prompt/output token or
-# tool-call decoding telemetry).
+# Enforce the multi-metric regression gate (pass rate, prompt/output tokens,
+# wall_s, tool_errors) across Manvi AND all proxy-instrumented external peers.
+# Only non-local paid competitor harnesses (claude/codex outside --provider local)
+# are excluded because they do not traverse the local accounting proxy.
 compare_args=(
   --tag "$TAG"
   --reference-config manvi
-  --exclude __aider__
-  --exclude __claude__
-  --exclude __codex__
-  --exclude __pi__
-  --exclude __opencode__
-  --exclude __openhands__
-  --exclude __swe-agent__
   --json-out "$GATE_JSON"
 )
+if [[ "$PROVIDER" != "local" ]]; then
+  compare_args+=(
+    --exclude __claude__
+    --exclude __codex__
+  )
+fi
 if (( NO_COVERAGE_AUDIT == 1 )); then
   compare_args+=(--no-coverage-audit)
 fi
@@ -350,9 +350,6 @@ if [[ -n "$BASELINE" && -f "$BASELINE" ]]; then
     --max-wall-s-increase "$MAX_WALL_S_INC"
     --max-wall-s-abs "$MAX_WALL_S_ABS"
     --max-tool-errors-increase "$MAX_TOOL_ERRORS_INC"
-    --max-malformed-rate-increase "$MAX_MALFORMED_RATE_INC"
-    --max-fallback-rate-increase "$MAX_FALLBACK_RATE_INC"
-    --max-repair-rate-increase "$MAX_REPAIR_RATE_INC"
     --max-starved-fraction 0.0
     --fail-on-regression
   )
@@ -367,4 +364,39 @@ MH_RESULTS="$RESULTS_DIR" python3 "$ROOT_DIR/bench/compare.py" "${compare_args[@
 if (( compare_status != 0 )); then
   echo "bench-gpu-run: compare.py regression/serving gate failed (exit ${compare_status})" >&2
   exit "$compare_status"
+fi
+
+# Enforce white-box tool-call decoding rates (malformed/fallback/repair) on
+# Manvi cells without weakening fail-closed telemetry rules in bench/mh/gate.py.
+if [[ -n "$BASELINE" && -f "$BASELINE" ]]; then
+  decoding_args=(
+    --tag "$TAG"
+    --reference-config manvi
+    --exclude __aider__
+    --exclude __claude__
+    --exclude __codex__
+    --exclude __pi__
+    --exclude __opencode__
+    --exclude __openhands__
+    --exclude __swe-agent__
+    --allow-dropped-cells
+    --baseline "$BASELINE"
+    --max-malformed-rate-increase "$MAX_MALFORMED_RATE_INC"
+    --max-fallback-rate-increase "$MAX_FALLBACK_RATE_INC"
+    --max-repair-rate-increase "$MAX_REPAIR_RATE_INC"
+    --fail-on-regression
+    --json-out "$ARTIFACT_DIR/manvi-decoding-gate.json"
+  )
+  if (( NO_COVERAGE_AUDIT == 1 )); then
+    decoding_args+=(--no-coverage-audit)
+  fi
+  if (( ALLOW_SHORT_DRY_RUN == 1 )); then
+    decoding_args+=(--gate-profile replay)
+  fi
+  decoding_status=0
+  MH_RESULTS="$RESULTS_DIR" python3 "$ROOT_DIR/bench/compare.py" "${decoding_args[@]}" || decoding_status=$?
+  if (( decoding_status != 0 )); then
+    echo "bench-gpu-run: compare.py white-box decoding gate failed (exit ${decoding_status})" >&2
+    exit "$decoding_status"
+  fi
 fi
