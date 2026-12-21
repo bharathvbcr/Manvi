@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "kind": "host_snapshot",
+  "pressure_level": 2,
+  "load1": 5.5,
+  "load1_per_cpu": 1.375,
+  "cpus": 4,
+  "swap_used_bytes": 0,
+  "swap_total_bytes": 4294967296,
+  "swap_used_frac": 0.1,
+  "phys_bytes": 68719476736,
+  "mem_avail_mib": 4096,
+  "disk_free_gib": 100,
+  "sampled_at_unix_ms": 1797328680000
+}

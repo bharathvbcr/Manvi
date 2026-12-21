@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"errors"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -29,6 +30,7 @@ type ForgeStatus struct {
 	Reason         string
 	FetchedAt      time.Time
 	StaleOrMissing bool
+	SchemaError    bool
 }
 
 type forgeCachedProbe struct {
@@ -115,7 +117,11 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	var cp forgeCachedProbe
 	if err := hosttelemetry.DecodeEnvelope(b, hosttelemetry.KindForgeProbeCache, &cp); err != nil {
 		slog.Warn("serve: rejected forge status cache envelope", "path", path, "err", err)
-		return forgeUnavailable(fmt.Sprintf("forge status cache invalid envelope: %v", err), time.Time{}, "")
+		st := forgeUnavailable(fmt.Sprintf("forge status cache invalid envelope: %v", err), time.Time{}, "")
+		if errors.Is(err, hosttelemetry.ErrUnsupportedVersion) {
+			st.SchemaError = true
+		}
+		return st
 	}
 	if cp.FetchedAt.IsZero() {
 		return forgeUnavailable("forge status cache missing fetched_at", time.Time{}, "")
@@ -142,7 +148,11 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	}
 	if st.SchemaVersion != hosttelemetry.SchemaVersion || st.Kind != hosttelemetry.KindForgeStatus {
 		slog.Warn("serve: rejected forge status envelope", "path", path, "schema_version", st.SchemaVersion, "kind", st.Kind)
-		return forgeUnavailable(fmt.Sprintf("forge status invalid envelope (schema_version=%d kind=%q)", st.SchemaVersion, st.Kind), cp.FetchedAt, "")
+		res := forgeUnavailable(fmt.Sprintf("forge status invalid envelope (schema_version=%d kind=%q)", st.SchemaVersion, st.Kind), cp.FetchedAt, "")
+		if st.SchemaVersion != hosttelemetry.SchemaVersion {
+			res.SchemaError = true
+		}
+		return res
 	}
 	tier := strings.ToLower(strings.TrimSpace(st.Tier))
 	switch {
