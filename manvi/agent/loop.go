@@ -906,32 +906,38 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 }
 
 func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (preparedHistory, bool, error) {
+	return l.compactPreparedWithMode(ctx, messages, false)
+}
+
+func (l *Loop) compactPreparedWithMode(ctx context.Context, messages []llm.Message, forceClientSide bool) (preparedHistory, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	schemas := l.wireSchemas()
-	if ServerSideClearing(l.cfg.Provider, schemas) {
-		prep, err := l.prepareHistoryContext(ctx, messages)
-		if err != nil {
-			return preparedHistory{}, false, err
+	if !forceClientSide {
+		if ServerSideClearing(l.cfg.Provider, schemas) {
+			prep, err := l.prepareHistoryContext(ctx, messages)
+			if err != nil {
+				return preparedHistory{}, false, err
+			}
+			if err := ctx.Err(); err != nil {
+				return preparedHistory{}, false, err
+			}
+			if err := l.reportServerSideOverflow(ctx, prep.messages, schemas); err != nil {
+				return preparedHistory{}, false, err
+			}
+			return prep, false, nil
 		}
-		if err := ctx.Err(); err != nil {
-			return preparedHistory{}, false, err
+		if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
+			prep, err := l.prepareHistoryContext(ctx, messages)
+			if err != nil {
+				return preparedHistory{}, false, err
+			}
+			if err := ctx.Err(); err != nil {
+				return preparedHistory{}, false, err
+			}
+			return prep, false, nil
 		}
-		if err := l.reportServerSideOverflow(ctx, prep.messages, schemas); err != nil {
-			return preparedHistory{}, false, err
-		}
-		return prep, false, nil
-	}
-	if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
-		prep, err := l.prepareHistoryContext(ctx, messages)
-		if err != nil {
-			return preparedHistory{}, false, err
-		}
-		if err := ctx.Err(); err != nil {
-			return preparedHistory{}, false, err
-		}
-		return prep, false, nil
 	}
 	// The ledger of what is already compacted is read from the log, not held
 	// on the Loop. A Loop lasts one turn; the log lasts the session, and a
@@ -1028,7 +1034,7 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 		}
 	}
 
-	if plan.Insufficient {
+	if !forceClientSide && plan.Insufficient {
 		if err := l.reportOverflow(ctx, plan); err != nil {
 			return preparedHistory{}, false, err
 		}
@@ -1060,16 +1066,10 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 // after a server context-length refusal (parsing an explicit limit from the
 // error body when available or inferring a safe ceiling below the failed
 // calibrated estimate), persists it to session.Log, and runs emergency tiered
-// compaction once.
+// client-side compaction once — including as a reactive fallback on
+// ServerSideClearing and mid-round ServerSideEditing turns, where
+// prepareHistoryContext strips invalidated signed thinking blocks before retry.
 func (l *Loop) recoverFromOverflow(ctx context.Context, messages []llm.Message, overflowErr error) (preparedHistory, bool, error) {
-	schemas := l.wireSchemas()
-	if ServerSideClearing(l.cfg.Provider, schemas) {
-		return preparedHistory{}, false, nil
-	}
-	if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
-		return preparedHistory{}, false, nil
-	}
-
 	currentWindow := l.budgetFor(ctx).ContextWindow
 	if err := ctx.Err(); err != nil {
 		return preparedHistory{}, false, err
@@ -1117,7 +1117,7 @@ func (l *Loop) recoverFromOverflow(ctx context.Context, messages []llm.Message, 
 	if !hasParsedLimit || l.calib.Calibrated(l.lastEstimate) <= newThreshold {
 		l.calib.Tighten(l.lastEstimate, newThreshold)
 	}
-	return l.compactPrepared(ctx, messages)
+	return l.compactPreparedWithMode(ctx, messages, true)
 }
 
 // prepareHistory runs the wire-shaping history filters once: stripping stale
@@ -1817,6 +1817,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		// text and no tool call" printed about one that carried both.
 		out.FinalTruncated, out.FinalEmpty = false, false
 
+		prevOverflowed := l.overflowed
 		prepared, err := l.enterStep(ctx, currentTurn, step)
 		if err != nil {
 			return l.endedByError(ctx, &out, err)
@@ -1831,6 +1832,9 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		for overflowRetries, stepStreamRetries := 0, 0; ; {
 			response, err = l.sendRequest(ctx, request)
 			if err == nil {
+				if overflowRetries > 0 {
+					l.overflowed = prevOverflowed
+				}
 				break
 			}
 			if hasUsage(response.Usage) {
