@@ -186,6 +186,7 @@ esac
 exit 0
 `,
   "cargo-audit": String.raw`exit 0`,
+  node: String.raw`exit 0`,
   bun: String.raw`[ "\${BUN:-ok}" = fail ] && exit 1; exit 0`,
   // Every bench suite: a summary line with its count, and, when asked, the line
   // a suite prints for a claim it could not check on this host.
@@ -231,7 +232,7 @@ function runGate(segments, tools, env = {}, { omit = [] } = {}) {
 
   const bin = path.join(base, "bin");
   mkdirSync(bin);
-  const names = { go: "go", golangci: "golangci-lint", govulncheck: "govulncheck", nilaway: "nilaway", cargo: "cargo", "cargo-audit": "cargo-audit", bun: "bun", python3: "python3" };
+  const names = { go: "go", golangci: "golangci-lint", govulncheck: "govulncheck", nilaway: "nilaway", cargo: "cargo", "cargo-audit": "cargo-audit", bun: "bun", python3: "python3", node: "node" };
   for (const tool of tools) {
     const file = path.join(bin, names[tool]);
     writeFileSync(file, `#!/usr/bin/env bash\n${STUBS[tool].replaceAll("\\${", "${")}\n`);
@@ -266,7 +267,7 @@ function assertNotAPass(run, why, { named } = {}) {
   }
 }
 
-const ALL = ["go", "golangci", "govulncheck", "nilaway"];
+const ALL = ["go", "golangci", "govulncheck", "nilaway", "node"];
 
 // ---------------------------------------------------------------- controls
 
