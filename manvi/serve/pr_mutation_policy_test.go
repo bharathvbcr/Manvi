@@ -227,8 +227,8 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 		}
 	}
 
-	// DevCouncil's hard git-read/global-option rung refuses `git -c` even on a
-	// branch-pinned push so a command cannot inject arbitrary git config.
+	// Strict git -c config allowlist refuses unlisted config keys (such as
+	// user.name) directly at the branch-pinned push guard.
 	for _, cmd := range []string{
 		"git -c user.name=bot push origin refs/heads/" + pinned,
 		"env -u FOO git -c user.name=bot push origin refs/heads/" + pinned,
@@ -238,9 +238,9 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 			Command:           cmd,
 			AllowedPushBranch: pinned,
 		}))[0])
-		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandGitReadArgument {
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != RuleBranchPinnedPush {
 			t.Errorf("git -c push %q: got action=%q rule=%q severity=%q reason=%q, want hard %s",
-				cmd, d.Action, d.Rule, d.Severity, d.Reason, policy.RuleCommandGitReadArgument)
+				cmd, d.Action, d.Rule, d.Severity, d.Reason, RuleBranchPinnedPush)
 		}
 	}
 
@@ -348,30 +348,39 @@ func TestPostureHostBlocksNormalizedGitForcePushWithoutBranchPin(t *testing.T) {
 		}
 	}
 
-	// Non-force pushes and -o push options must not be misclassified as force pushes.
+	// Non-force pushes with allowlisted flags and allowlisted -c keys must not
+	// be misclassified as force pushes.
 	for _, cmd := range []string{
 		"git.exe push origin feat/ok",
-		"git.exe push -o +opt origin feat/ok",
-		"git.exe push -ofoo origin feat/ok",
-		"git push --no-force-with-lease origin feat/ok",
-		"git -c user.name=Bot push origin feat/ok",
+		"git.exe push -u origin feat/ok",
+		"git push --set-upstream --porcelain --dry-run -v -q origin feat/ok",
+		"git -c core.quotepath=false push origin feat/ok",
 	} {
 		if isForcePushCommand(cmd) {
 			t.Errorf("isForcePushCommand(%q) = true, want false", cmd)
 		}
 	}
 
-	// A non-alias git -c push is not a force push, so it must not be refused as
-	// one. It is still refused: DevCouncil's hard git-read/global-option rung
-	// denies `git -c` on every push (it can inject arbitrary git config), the
-	// same rung TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHost
-	// pins for branch-pinned pushes.
-	const benignCmd = "git -c user.name=Bot push origin feat/ok"
+	// An allowlisted git -c push is permitted under PostureHost (soft
+	// command.remote_push demoted to allow), not refused as a force push.
+	const safeConfigCmd = "git -c core.quotepath=false push origin feat/ok"
 	if d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
-		Command: benignCmd,
-	}))[0]); d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandGitReadArgument {
-		t.Errorf("%q: got action=%q rule=%q severity=%q reason=%q, want hard %s (not %s)",
-			benignCmd, d.Action, d.Rule, d.Severity, d.Reason, policy.RuleCommandGitReadArgument, policy.RuleCommandForcePush)
+		Command: safeConfigCmd,
+	}))[0]); d.Action != policy.Allow {
+		t.Errorf("%q: got action=%q rule=%q severity=%q reason=%q, want allow",
+			safeConfigCmd, d.Action, d.Rule, d.Severity, d.Reason)
+	}
+
+	// Unlisted git -c keys and unlisted push flags fail closed at the force-push guard.
+	for _, cmd := range []string{
+		"git -c user.name=Bot push origin feat/ok",
+		"git.exe push -o +opt origin feat/ok",
+		"git.exe push -ofoo origin feat/ok",
+		"git push --no-force-with-lease origin feat/ok",
+	} {
+		if !isForcePushCommand(cmd) {
+			t.Errorf("isForcePushCommand(%q) = false, want true", cmd)
+		}
 	}
 
 	// PostureHost.demote must never demote RuleCommandForcePush or soft denials targeting a force push.
