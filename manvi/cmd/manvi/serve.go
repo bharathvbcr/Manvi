@@ -18,18 +18,16 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/internal/prreview"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
-	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
-	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
@@ -303,30 +301,25 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	if err != nil {
 		return err
 	}
-	var lappiTriager serve.PRLappiTriager
-	if sock, sockErr := lappi.SocketPath(os.Getenv); sockErr == nil {
-		if lappiClient, clientErr := lappi.NewClient(sock, lappi.MaxExchangeTimeout); clientErr == nil {
-			lappiTriager = lappiClient
-		}
+	prReviewMod, prReviewCleanup, err := prreview.NewModule(prreview.ModuleConfig{
+		NewProvider:           prReviewProviderFactory(reg, prReviewScrubber),
+		Devmap:                forRoot,
+		VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+		RedactBinary:          redactBin,
+		RequireRedactBinary:   requireRedactBinary,
+		AllowBuiltinRedaction: allowBuiltinRedaction,
+		GrepBinary:            toolBinary("MANVI_GREP_BINARY", "dcgrep"),
+		Scrubber:              prReviewScrubber,
+		ArmScrubber:           armScrubber,
+		NewSessionLog:         newSessionLog,
+		SessionStore:          session.NewStore(reviewSessionsDir()),
+		SigningKeyID:          prReviewKeyID,
+		SigningKey:            prReviewPrivKey,
+	})
+	if err != nil {
+		return err
 	}
-	prReviewMod := &serve.PRReviewModule{
-		Deps: serve.PRReviewDeps{
-			NewProvider:           prReviewProviderFactory(reg, prReviewScrubber),
-			LappiTriage:           lappiTriager,
-			VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-			RedactBinary:          redactBin,
-			RequireRedactBinary:   requireRedactBinary,
-			AllowBuiltinRedaction: allowBuiltinRedaction,
-			GrepBinary:            toolBinary("MANVI_GREP_BINARY", "dcgrep"),
-			CredentialsScrubber:   prReviewScrubber,
-			RearmCredentials:      func() { armScrubber(prReviewScrubber, nil) },
-			Devmap:                forRoot,
-			NewSessionLog:         newSessionLog,
-			SessionStore:          session.NewStore(reviewSessionsDir()),
-			SigningKeyID:          prReviewKeyID,
-			SigningKey:            prReviewPrivKey,
-		},
-	}
+	defer prReviewCleanup()
 	modules := []serve.Module{
 		serve.HarnessModule{Resolver: resolver},
 		prReviewMod,
@@ -816,60 +809,28 @@ func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg
 // The provider keeps whatever metering buildProvider put around it; the op
 // adds its per-review envelope inside that authority.
 func prReviewProviderFactory(reg *flags.Registry, scrubber *credentials.Scrubber) func(context.Context) (llm.Provider, string, error) {
-	return func(ctx context.Context) (llm.Provider, string, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
-		choice, err := prReviewProviderChoice(os.Getenv("MANVI_PR_REVIEW_PROVIDER"))
-		if err != nil {
-			return nil, "", err
-		}
-		var model string
-		switch choice {
-		case bedrock.Name:
-			return nil, "", nil
-		case anthropic.Name:
-			resolved, _, err := resolveModelFor(ctx, anthropic.Name, nil, reg)
+	return prreview.NewProviderFactory(prreview.ProviderFactoryConfig{
+		Registry:    reg,
+		Scrubber:    scrubber,
+		ArmScrubber: armScrubber,
+		ResolveModel: func(ctx context.Context, providerName string, reg *flags.Registry) (string, error) {
+			resolved, _, err := resolveModelFor(ctx, providerName, nil, reg)
 			if err != nil {
-				return nil, "", err
+				return "", err
 			}
-			model = resolved
-			if err := checkMainTierFor(reg, anthropic.Name, model); err != nil {
-				return nil, "", err
+			if err := checkMainTierFor(reg, providerName, resolved); err != nil {
+				return "", err
 			}
-		case local.Name:
-			if envModel := strings.TrimSpace(os.Getenv("MANVI_MODEL")); envModel != "" {
-				model = envModel
-			} else {
-				m, _, err := reg.String(flags.LLMLocalModel)
-				if err != nil {
-					return nil, "", err
-				}
-				model = strings.TrimSpace(m)
-			}
-		}
-		credResolver := credentials.NewResolver()
-		armScrubber(scrubber, credResolver)
-		provider, err := buildProvider(ctx, choice, reg, credResolver, io.Discard, model)
-		armScrubber(scrubber, credResolver)
-		if err != nil {
-			return nil, "", err
-		}
-		return provider, model, nil
-	}
+			return resolved, nil
+		},
+		BuildProvider: buildProvider,
+	})
 }
 
 // prReviewProviderChoice reads MANVI_PR_REVIEW_PROVIDER's value: blank is
 // bedrock, and only bedrock, anthropic and local are accepted.
 func prReviewProviderChoice(raw string) (string, error) {
-	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
-	case "", bedrock.Name:
-		return bedrock.Name, nil
-	case anthropic.Name, local.Name:
-		return v, nil
-	default:
-		return "", fmt.Errorf("MANVI_PR_REVIEW_PROVIDER=%q: %w", raw, serve.ErrPRReviewProviderNotAllowed)
-	}
+	return prreview.ProviderChoice(raw)
 }
 
 // prReviewRedactionConfig returns (requireRedactBinary, allowBuiltinRedaction)
@@ -878,13 +839,7 @@ func prReviewProviderChoice(raw string) (string, error) {
 // Local loopback providers may run without dcredact unless MANVI_REDACT_BINARY
 // is explicitly configured.
 func prReviewRedactionConfig(providerEnv, allowBuiltinEnv string) (requireBinary, allowBuiltin bool) {
-	switch strings.ToLower(strings.TrimSpace(allowBuiltinEnv)) {
-	case "1", "true", "yes":
-		allowBuiltin = true
-	}
-	choice, err := prReviewProviderChoice(providerEnv)
-	isLocal := err == nil && choice == local.Name
-	return !allowBuiltin && !isLocal, allowBuiltin
+	return prreview.RedactionConfig(providerEnv, allowBuiltinEnv)
 }
 
 // scanGapSource opens the verification store a repository keeps under its own

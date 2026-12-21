@@ -37,6 +37,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -426,13 +427,42 @@ type WorkerConfig struct {
 	PrepareCheckout CheckoutPreparer
 	PollInterval    time.Duration
 	ReviewTimeout   time.Duration
+	Cleanup         func()
 }
 
 // Worker claims metered `work.review.pr` jobs from `gitpulse-relay`, runs
 // `serve.PRReviewModule.RunPRReview` with strict read-only, budget, egress,
 // and `dcredact` invariants, and submits signed completions back to the relay.
 type Worker struct {
-	cfg WorkerConfig
+	cfg       WorkerConfig
+	closeOnce sync.Once
+}
+
+// Close releases resources owned by the worker (such as WarmDevmapPool and
+// helper clients). It is safe to call more than once.
+func (w *Worker) Close() error {
+	if w == nil {
+		return nil
+	}
+	w.closeOnce.Do(func() {
+		if w.cfg.Cleanup != nil {
+			w.cfg.Cleanup()
+		}
+	})
+	return nil
+}
+
+// Module returns the worker's configured PRReviewModule.
+func (w *Worker) Module() *serve.PRReviewModule {
+	if w == nil {
+		return nil
+	}
+	return w.cfg.Module
+}
+
+// HasCheckoutPreparer reports whether the worker has a CheckoutPreparer wired.
+func (w *Worker) HasCheckoutPreparer() bool {
+	return w != nil && w.cfg.PrepareCheckout != nil
 }
 
 // NewWorker validates WorkerConfig and enforces mandatory security invariants
@@ -514,10 +544,18 @@ func (w *Worker) ExecuteJob(ctx context.Context, job ReviewJob) ReviewCompletion
 		return comp
 	}
 
+	// A worker that prepares its own checkout never reviews a path the relay
+	// names: checkout_path is relay input, and honouring it would let a job
+	// point the review (and the excerpts it sends to the model) at any
+	// directory on this host. Only a worker with no preparer falls back to it.
 	checkoutPath := strings.TrimSpace(job.CheckoutPath)
 	var cleanup func()
 	if w.cfg.PrepareCheckout != nil {
-		p, fn, err := w.cfg.PrepareCheckout(ctx, job)
+		// Fetching an untrusted repository is bounded like the review itself,
+		// so a stalled remote cannot hold the worker (and its claim) forever.
+		prepCtx, prepCancel := context.WithTimeout(ctx, w.cfg.ReviewTimeout)
+		p, fn, err := w.cfg.PrepareCheckout(prepCtx, job)
+		prepCancel()
 		if err != nil {
 			comp.Error = fmt.Sprintf("prepare checkout: %v", err)
 			return comp

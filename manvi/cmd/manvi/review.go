@@ -18,8 +18,8 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/prreview"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
@@ -459,14 +459,6 @@ func reviewEgressConsent(flagValue, envValue string) (*serve.PRReviewEgressConse
 }
 
 func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerificationExec bool) (*serve.PRReviewModule, func(), error) {
-	devmapPool := serve.NewWarmDevmapPool(toolBinary("MANVI_MAP_BINARY", "devmap"))
-	cleanups := []func(){func() { _ = devmapPool.Close() }}
-	cleanup := func() {
-		for i := len(cleanups) - 1; i >= 0; i-- {
-			cleanups[i]()
-		}
-	}
-
 	scrubber := newArmedScrubber(nil)
 	redactBin := toolBinary("MANVI_REDACT_BINARY", dcredact.ComponentID)
 	if os.Getenv("MANVI_REDACT_BINARY") == "" && !isExecutableFile(redactBin) {
@@ -474,11 +466,13 @@ func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerification
 	}
 	keyID, privKey, err := loadPRReviewSigningKeyFromEnv()
 	if err != nil {
-		cleanup()
 		return nil, nil, err
 	}
 
-	var reviewStore serve.PRReviewStore
+	var (
+		reviewStore   serve.PRReviewStore
+		extraCleanups []func()
+	)
 	dbPath := strings.TrimSpace(storeDB)
 	if dbPath == "" {
 		candidate := storeDBPath()
@@ -488,36 +482,26 @@ func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerification
 	}
 	if dbPath != "" {
 		sc := store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), dbPath)
-		cleanups = append(cleanups, func() { sc.Close() })
+		extraCleanups = append(extraCleanups, func() { sc.Close() })
 		reviewStore = sc
 	}
 
-	var lappiTriager serve.PRLappiTriager
-	if sock, sockErr := lappi.SocketPath(os.Getenv); sockErr == nil {
-		if client, clientErr := lappi.NewClient(sock, lappi.MaxExchangeTimeout); clientErr == nil {
-			lappiTriager = client
-		}
-	}
-
-	mod := &serve.PRReviewModule{
-		Deps: serve.PRReviewDeps{
-			NewProvider:           prReviewProviderFactory(reg, scrubber),
-			LappiTriage:           lappiTriager,
-			VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-			RedactBinary:          redactBin,
-			GrepBinary:            toolBinary("MANVI_GREP_BINARY", "dcgrep"),
-			CredentialsScrubber:   scrubber,
-			RearmCredentials:      func() { armScrubber(scrubber, nil) },
-			Devmap:                func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) },
-			NewSessionLog:         newSessionLog,
-			SessionStore:          session.NewStore(reviewSessionsDir()),
-			Store:                 reviewStore,
-			AllowVerificationExec: allowVerificationExec,
-			SigningKeyID:          keyID,
-			SigningKey:            privKey,
-		},
-	}
-	return mod, cleanup, nil
+	return prreview.NewModule(prreview.ModuleConfig{
+		NewProvider:           prReviewProviderFactory(reg, scrubber),
+		MapBinary:             toolBinary("MANVI_MAP_BINARY", "devmap"),
+		VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+		RedactBinary:          redactBin,
+		GrepBinary:            toolBinary("MANVI_GREP_BINARY", "dcgrep"),
+		Scrubber:              scrubber,
+		ArmScrubber:           armScrubber,
+		NewSessionLog:         newSessionLog,
+		SessionStore:          session.NewStore(reviewSessionsDir()),
+		Store:                 reviewStore,
+		AllowVerificationExec: allowVerificationExec,
+		SigningKeyID:          keyID,
+		SigningKey:            privKey,
+		ExtraCleanups:         extraCleanups,
+	})
 }
 
 func writeReviewProse(out io.Writer, res serve.PRReviewResult) {

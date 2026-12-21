@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`manvi-review-worker` now wires a credential-isolated ephemeral shallow git checkout preparer (`--mirror-root` / `--git-clone-base-url`, invoking `git` with `-c core.hooksPath=/dev/null` and `-c protocol.file.allow=user` and cleaning up temporary checkouts on success and failure), reuses the shared `internal/prreview` factory for `NewProvider` (`aws_bedrock`, `anthropic_api`, `loopback`), `WarmDevmapPool`, `LappiTriage`, `CredentialsScrubber`, and `GrepBinary`, requires `--signing-key-file` / `MANVI_PR_REVIEW_SIGNING_KEY_FILE` fail-closed at startup without ephemeral key fallback, and closes `WarmDevmapPool` cleanly on `SIGINT`/`SIGTERM`."
+}

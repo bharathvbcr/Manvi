@@ -1,10 +1,36 @@
 package main
 
 import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
+
+func writeTestSigningKey(t *testing.T, dir, keyID string) (string, ed25519.PrivateKey) {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate signing key: %v", err)
+	}
+	raw, err := json.Marshal(dc.SigningKey{
+		KeyID:      keyID,
+		PrivateKey: base64.StdEncoding.EncodeToString(priv),
+	})
+	if err != nil {
+		t.Fatalf("marshal signing key: %v", err)
+	}
+	path := filepath.Join(dir, keyID+".json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatalf("write signing key: %v", err)
+	}
+	return path, priv
+}
 
 func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 	tmp := t.TempDir()
@@ -12,6 +38,9 @@ func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 	if err := os.WriteFile(fakeRedact, []byte("#!/bin/sh\ncat\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	signingKeyPath, priv := writeTestSigningKey(t, tmp, "manvi-worker-test-key")
+	ephemeralKeyPath, _ := writeTestSigningKey(t, tmp, serve.PRReviewEphemeralKeyID)
+	lappiSock := filepath.Join(tmp, "lappi.sock")
 
 	envMap := func(m map[string]string) func(string) string {
 		return func(k string) string { return m[k] }
@@ -19,8 +48,9 @@ func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 
 	// Credential isolation: GITHUB_TOKEN must be rejected.
 	if _, err := buildWorkerFromEnv(workerCLIConfig{
-		relayURL:    "https://relay.example.com",
-		dcredactBin: fakeRedact,
+		relayURL:       "https://relay.example.com",
+		dcredactBin:    fakeRedact,
+		signingKeyFile: signingKeyPath,
 	}, envMap(map[string]string{
 		"MANVI_RELAY_WORKER_SECRET": "secret",
 		"GITHUB_TOKEN":              "ghs_forbidden",
@@ -30,28 +60,101 @@ func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 
 	// Missing MANVI_RELAY_WORKER_SECRET must fail closed.
 	if _, err := buildWorkerFromEnv(workerCLIConfig{
-		relayURL:    "https://relay.example.com",
-		dcredactBin: fakeRedact,
+		relayURL:       "https://relay.example.com",
+		dcredactBin:    fakeRedact,
+		signingKeyFile: signingKeyPath,
 	}, envMap(map[string]string{})); err == nil {
 		t.Fatalf("expected fail-closed error when MANVI_RELAY_WORKER_SECRET is unset")
 	}
 
 	// Missing --dcredact-bin must fail closed.
 	if _, err := buildWorkerFromEnv(workerCLIConfig{
-		relayURL: "https://relay.example.com",
+		relayURL:       "https://relay.example.com",
+		signingKeyFile: signingKeyPath,
 	}, envMap(map[string]string{
 		"MANVI_RELAY_WORKER_SECRET": "secret",
 	})); err == nil {
 		t.Fatalf("expected fail-closed error when --dcredact-bin is unset")
 	}
 
-	// Valid config succeeds.
+	// Missing --signing-key-file (and MANVI_PR_REVIEW_SIGNING_KEY_FILE) must fail closed.
 	if _, err := buildWorkerFromEnv(workerCLIConfig{
 		relayURL:    "https://relay.example.com",
 		dcredactBin: fakeRedact,
 	}, envMap(map[string]string{
 		"MANVI_RELAY_WORKER_SECRET": "secret",
-	})); err != nil {
+	})); err == nil {
+		t.Fatalf("expected fail-closed error when --signing-key-file is unset")
+	}
+
+	// Unreadable --signing-key-file must fail closed.
+	if _, err := buildWorkerFromEnv(workerCLIConfig{
+		relayURL:       "https://relay.example.com",
+		dcredactBin:    fakeRedact,
+		signingKeyFile: filepath.Join(tmp, "missing-key.json"),
+	}, envMap(map[string]string{
+		"MANVI_RELAY_WORKER_SECRET": "secret",
+	})); err == nil {
+		t.Fatalf("expected fail-closed error when --signing-key-file does not exist")
+	}
+
+	// Reserved ephemeral key ID must fail closed.
+	if _, err := buildWorkerFromEnv(workerCLIConfig{
+		relayURL:       "https://relay.example.com",
+		dcredactBin:    fakeRedact,
+		signingKeyFile: ephemeralKeyPath,
+	}, envMap(map[string]string{
+		"MANVI_RELAY_WORKER_SECRET": "secret",
+	})); err == nil {
+		t.Fatalf("expected fail-closed error when --signing-key-file uses reserved ephemeral key ID")
+	}
+
+	// Valid config with signing key succeeds and wires checkout preparer and shared review deps.
+	worker, err := buildWorkerFromEnv(workerCLIConfig{
+		relayURL:       "https://relay.example.com",
+		dcredactBin:    fakeRedact,
+		signingKeyFile: signingKeyPath,
+		mirrorRoot:     tmp,
+		devmapBin:      "/usr/local/bin/devmap",
+		dcgrepBin:      "/usr/local/bin/dcgrep",
+	}, envMap(map[string]string{
+		"MANVI_RELAY_WORKER_SECRET": "secret",
+		"LAPPI_SOCKET":              lappiSock,
+	}))
+	if err != nil {
 		t.Fatalf("expected valid worker config to succeed, got %v", err)
+	}
+	defer func() { _ = worker.Close() }()
+
+	if !worker.HasCheckoutPreparer() {
+		t.Fatalf("expected PrepareCheckout to be wired")
+	}
+	mod := worker.Module()
+	if mod == nil {
+		t.Fatalf("expected non-nil PRReviewModule")
+	}
+	if mod.Deps.NewProvider == nil {
+		t.Fatalf("expected NewProvider to be wired")
+	}
+	if mod.Deps.Devmap == nil {
+		t.Fatalf("expected Devmap to be wired via WarmDevmapPool")
+	}
+	if mod.Deps.LappiTriage == nil {
+		t.Fatalf("expected LappiTriage to be wired when LAPPI_SOCKET is configured")
+	}
+	if mod.Deps.CredentialsScrubber == nil || mod.Deps.RearmCredentials == nil {
+		t.Fatalf("expected CredentialsScrubber and RearmCredentials to be wired")
+	}
+	if mod.Deps.GrepBinary != "/usr/local/bin/dcgrep" {
+		t.Fatalf("expected GrepBinary=/usr/local/bin/dcgrep, got %q", mod.Deps.GrepBinary)
+	}
+	if mod.Deps.SigningKeyID != "manvi-worker-test-key" || !mod.Deps.SigningKey.Equal(priv) {
+		t.Fatalf("expected configured signing key to be wired, got id=%q", mod.Deps.SigningKeyID)
+	}
+	if !mod.Deps.RequireRedactBinary || mod.Deps.AllowBuiltinRedaction || mod.Deps.AllowVerificationExec {
+		t.Fatalf("expected immutable worker security invariants to remain enforced")
+	}
+	if err := worker.Close(); err != nil {
+		t.Fatalf("worker.Close: %v", err)
 	}
 }
