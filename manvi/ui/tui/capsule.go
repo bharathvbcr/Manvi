@@ -194,8 +194,9 @@ func (c *workCapsule) visibleCount(entries []*Entry) int {
 }
 
 // headerLine renders the single-row capsule header with disclosure chevron,
-// concise activity counts, diff totals, and an expand hint.
-func (c *workCapsule) headerLine(th Theme, width int, expanded bool) render.Line {
+// concise activity counts, diff totals, and an expand hint when the header is
+// selected, hovered, or transcript verbosity is Verbose.
+func (c *workCapsule) headerLine(th Theme, width int, expanded, selected, hovered, verbose bool) render.Line {
 	g := th.Glyphs()
 	chev := g.Collapsed
 	if expanded {
@@ -267,13 +268,15 @@ func (c *workCapsule) headerLine(th Theme, width int, expanded bool) render.Line
 		line = line.Append(")", th.Subtle())
 	}
 
-	hint := "[Enter]"
-	if expanded {
-		hint = "[collapse]"
-	}
-	hintW := render.StringWidth(hint)
-	if width >= 40 && line.Width()+2+hintW <= width {
-		line = line.Pad(width-hintW, th.Base()).Append(hint, th.Subtle())
+	if selected || hovered || verbose {
+		hint := "[Enter]"
+		if expanded {
+			hint = "[collapse]"
+		}
+		hintW := render.StringWidth(hint)
+		if width >= 40 && line.Width()+2+hintW <= width {
+			line = line.Pad(width-hintW, th.Base()).Append(hint, th.Subtle())
+		}
 	}
 	return line.Truncate(width)
 }

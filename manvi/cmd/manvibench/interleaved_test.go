@@ -502,11 +502,19 @@ echo "fixed calc.py"
 		ConfigName:        "h2h",
 		Tag:               "e2e-interleaved",
 		Harnesses:         []string{"manvi", "pi", "opencode"},
-		HarnessBinaries:   map[string]string{"pi": mockBin},
-		ScheduleMode:      "rotate",
-		Repeat:            3,
-		MaxSteps:          10,
-		Timeout:           time.Minute,
+		// opencode is the unavailable arm, so its binary is pinned to a path
+		// that does not exist. Left to PATH it resolves to any opencode the
+		// host has installed: since #854 dropped the --base-url probe a real
+		// opencode passes the capability check, runs three more episodes
+		// against the host's own install, and the count below is 9.
+		HarnessBinaries: map[string]string{
+			"pi":       mockBin,
+			"opencode": filepath.Join(t.TempDir(), "no-such-opencode"),
+		},
+		ScheduleMode: "rotate",
+		Repeat:       3,
+		MaxSteps:     10,
+		Timeout:      time.Minute,
 		// pi applies no OS containment and the manifest task grades with its
 		// own verify_command, so the run must opt out explicitly.
 		AllowUncontained: true,
@@ -521,6 +529,13 @@ echo "fixed calc.py"
 	// 2 active harnesses * 1 task * 3 repeats = 6 episodes.
 	if res.EpisodesWritten != 6 {
 		t.Fatalf("EpisodesWritten = %d, want 6", res.EpisodesWritten)
+	}
+	if res.HeadToHead == nil || len(res.HeadToHead.Unavailable) != 1 || res.HeadToHead.Unavailable[0].Harness != "opencode" {
+		var unavailable []HarnessSummaryStats
+		if res.HeadToHead != nil {
+			unavailable = res.HeadToHead.Unavailable
+		}
+		t.Fatalf("Unavailable = %+v, want only opencode", unavailable)
 	}
 	if res.ReportPath == "" {
 		t.Fatal("expected ReportPath to be set")

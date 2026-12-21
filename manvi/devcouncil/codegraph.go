@@ -53,7 +53,7 @@ func (r *Registry) codeTool() tools.Tool {
 				"and ask_evidence (ranked files+edges+tests for a behavior question). "+
 				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes). "+
 				"Source can be older than the file; when they disagree, the file wins. "+
-				"For extended graph operations, activate devcouncil_code_extended via devcouncil_activate_tools.",
+				extendedKindsElsewhere+".",
 			`{"type":"object","properties":{`+
 				`"kind":{"type":"string","enum":`+coreKindEnumJSON()+`},`+
 				`"query":{"type":"string","description":"symbol, file, or behavior question"},`+
@@ -67,7 +67,7 @@ func (r *Registry) codeTool() tools.Tool {
 		// an agent should ask, so it is not something to discover and activate.
 		// With no navigator it stays Extended and the profiles drop it, which is
 		// the rule for a tool that cannot answer.
-		Extended: r.deps.Map == nil,
+		Extended:          r.deps.Map == nil,
 		Group:             tools.GroupNav,
 		Handler:           r.codeQuery,
 		OnValidationError: codeKindValidationError(false),
@@ -216,7 +216,7 @@ func (r *Registry) codeQuery(ctx context.Context, call tools.Call) tools.Result 
 			return unavailable("code graph "+args.Kind, err)
 		}
 	} else {
-		q, valErr := codeQueryFor(args.Kind, args.Query, args.To, args.Targets, args.Depth, args.Budget)
+		q, valErr := codeQueryFor(extendedRouteFrom(ctx), args.Kind, args.Query, args.To, args.Targets, args.Depth, args.Budget)
 		if valErr != nil {
 			return tools.Errorf("%v", valErr)
 		}
@@ -384,8 +384,10 @@ func identicalEverywhere(envelopes []map[string]any, field string) ([]map[string
 }
 
 // codeQueryFor validates the model's arguments into the bounded query, applying
-// this tool's defaults before devmap's own validation runs.
-func codeQueryFor(kind, query, to string, targets []string, depth, budget int) (devmap.AdvancedQuery, error) {
+// this tool's defaults before devmap's own validation runs. route is how the
+// model can reach the extended operations from the step it is in; a refusal of
+// a kind devcouncil_code does not run names only what route allows.
+func codeQueryFor(route extendedRoute, kind, query, to string, targets []string, depth, budget int) (devmap.AdvancedQuery, error) {
 	if devmap.QueryKind(kind) != devmap.QueryAskEvidence {
 		if depth == 0 {
 			depth = 2
@@ -405,12 +407,12 @@ func codeQueryFor(kind, query, to string, targets []string, depth, budget int) (
 	if !isCoreCodeKind(kind) {
 		if isExtendedCodeToolKind(kind) {
 			return devmap.AdvancedQuery{}, fmt.Errorf(
-				"kind %q is an extended code-graph operation; use devcouncil_code_extended (core kinds are %s)",
-				kind, joinKindsWithOr(coreCodeToolKinds()))
+				"kind %q is an extended code-graph operation, not a core kind (core kinds are %s). %s.",
+				kind, joinKindsWithOr(coreCodeToolKinds()), route.hint())
 		}
 		return devmap.AdvancedQuery{}, fmt.Errorf(
-			"kind must be one of %s (for extended operations, use devcouncil_code_extended); got %q",
-			joinKindsWithOr(coreCodeToolKinds()), kind)
+			"kind must be one of %s; got %q. %s.",
+			joinKindsWithOr(coreCodeToolKinds()), kind, route.where())
 	}
 	if err := devmap.ValidateAdvancedQuery(q); err != nil {
 		return devmap.AdvancedQuery{}, err
@@ -489,12 +491,107 @@ func extendedKindEnumJSON() string {
 	return kindEnumJSON(extendedCodeToolKinds())
 }
 
+// extendedKindsElsewhere is what devcouncil_code says about the operations it
+// does not run when it cannot tell what the model may call: in its static
+// description, which every profile shares, and in a refusal whose call carries
+// no offer (one that did not come through the agent loop) or whose step offered
+// neither the extended tool nor a way to activate it. It names no tool, because
+// devcouncil_code is core and every profile offers it, while
+// devcouncil_code_extended is Extended and the activation tool is DynamicOnly:
+// under llm.local.core_tools_only neither is offered, and outside dynamic mode
+// the activation tool is not either. A sentence naming them there would send
+// the model to "unknown tool" in exactly the profiles where it is already short
+// of options (see profile_test.go).
+const extendedKindsElsewhere = "Extended graph operations are not kinds of this tool; " +
+	"they run on a separate code-graph tool, offered only in some tool profiles"
+
+// codeExtendedToolName is devcouncil_code_extended's name, read off its one
+// definition (codeExtendedTool's schema call) rather than written a second
+// time. It is a function, not a package variable, because that definition
+// reaches the handlers that call it. It reaches a model only through
+// extendedRoute's sentences, and only when the step's offer carries the tool or
+// can activate it — a run-time fact the source scan in profile_test.go cannot
+// see; TestCodeGraphRefusalNamesExactlyTheToolsEachProfileOffers holds that
+// rule for every profile instead. Only refusals call it, so rebuilding the
+// definition per call costs nothing a successful call pays.
+func codeExtendedToolName() string {
+	return new(Registry).codeExtendedTool().Schema.Name
+}
+
+// extendedRoute is how a model can reach devcouncil_code_extended from the step
+// it is in, read from the offer the agent loop attached to the call.
+type extendedRoute int
+
+const (
+	// extendedUnreachable: the step offered neither the extended tool nor the
+	// activation tool (core_tools_only), or the call carries no offer.
+	extendedUnreachable extendedRoute = iota
+	// extendedOffered: the step's request carried the extended tool (the full
+	// static set, or dynamic loading after it was activated).
+	extendedOffered
+	// extendedActivatable: the extended tool is not offered, but the step
+	// offered the activation tool and activating the extended tool would put it
+	// in the next request (dynamic loading, with the tool registered on the
+	// surface that dispatched the call).
+	extendedActivatable
+)
+
+// extendedRouteFrom reads the route from the offer on ctx. No offer is
+// unreachable: what the model can call is unknown, so nothing is named.
+func extendedRouteFrom(ctx context.Context) extendedRoute {
+	offer, ok := tools.OfferFrom(ctx)
+	switch {
+	case !ok:
+		return extendedUnreachable
+	case offer.Offers(codeExtendedToolName()):
+		return extendedOffered
+	case offer.CanActivate(codeExtendedToolName()):
+		return extendedActivatable
+	default:
+		return extendedUnreachable
+	}
+}
+
+// hint is the routing sentence, without its closing period, that tells the
+// model where an extended kind runs. It names a tool only when route says the
+// model can reach it.
+func (route extendedRoute) hint() string {
+	switch route {
+	case extendedOffered:
+		return "Call " + codeExtendedToolName() + " instead"
+	case extendedActivatable:
+		name := codeExtendedToolName()
+		return "Activate " + name + " via " + tools.ActivateToolName + " and call " + name + " instead"
+	default:
+		return extendedKindsElsewhere
+	}
+}
+
+// where is the routing sentence, without its closing period, for a kind that
+// is not a code-graph kind at all: it says where the extended operations run
+// rather than redirecting this call there.
+func (route extendedRoute) where() string {
+	switch route {
+	case extendedOffered:
+		return "Extended graph operations run on " + codeExtendedToolName()
+	case extendedActivatable:
+		return "Extended graph operations run on " + codeExtendedToolName() +
+			"; activate it via " + tools.ActivateToolName
+	default:
+		return extendedKindsElsewhere
+	}
+}
+
 // codeKindValidationError returns an OnValidationError hook that detects when
 // an agent sends an extended kind to devcouncil_code or a core kind to
-// devcouncil_code_extended and returns an actionable routing hint while
-// preserving errRes for all other schema validation failures.
+// devcouncil_code_extended and returns a routing hint while preserving errRes
+// for all other schema validation failures. The hint from devcouncil_code names
+// the extended tool, and the activation tool, only when the step's offer lets
+// the model reach them (extendedRoute); the hint from devcouncil_code_extended
+// names devcouncil_code, which is offered wherever the extended tool is, since
+// both exist only with a navigator attached and devcouncil_code is then core.
 func codeKindValidationError(forExtended bool) func(context.Context, tools.Call, tools.Result) tools.Result {
-	return func(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
+	return func(ctx context.Context, call tools.Call, errRes tools.Result) tools.Result {
 		var args struct {
 			Kind string `json:"kind"`
 		}
@@ -507,17 +604,16 @@ func codeKindValidationError(forExtended bool) func(context.Context, tools.Call,
 		}
 		if !forExtended && isExtendedCodeToolKind(kind) {
 			res := tools.Errorf(
-				"kind %q is an extended code-graph operation, not a core devcouncil_code kind (%s). "+
-					"Activate devcouncil_code_extended via devcouncil_activate_tools and call devcouncil_code_extended instead.",
-				kind, joinKindsWithOr(coreCodeToolKinds()))
+				"kind %q is an extended code-graph operation, not a core %s kind (%s). %s.",
+				kind, canonicalCodeTool, joinKindsWithOr(coreCodeToolKinds()), extendedRouteFrom(ctx).hint())
 			res.SchemaError = true
 			return res
 		}
 		if forExtended && isCoreCodeKind(kind) {
 			res := tools.Errorf(
-				"kind %q is a core code-graph operation, not a devcouncil_code_extended kind. "+
-					"Call devcouncil_code instead.",
-				kind)
+				"kind %q is a core code-graph operation, not one of this tool's kinds. "+
+					"Call %s instead.",
+				kind, canonicalCodeTool)
 			res.SchemaError = true
 			return res
 		}

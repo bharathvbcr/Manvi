@@ -263,6 +263,14 @@ func (v *AgentView) Apply(ev ui.Event) {
 		if ev.GitBranch != "" {
 			v.Status.GitBranch = ev.GitBranch
 		}
+		if model, ok := sameTargetProvenanceModel(ev); ok {
+			v.Status.StatelessReasoning = model
+		}
+	case ui.KindReport:
+		if isRoutineIndexReport(ev) {
+			v.Status.IndexDetail = ev.Text
+			v.Status.IndexHealth = compactIndexHealth(ev.Text)
+		}
 	case ui.KindUsage:
 		v.committedIn += ev.InputTokens
 		v.committedOut += ev.OutputTokens
