@@ -379,6 +379,10 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= c.limits.MaxRedirects {
 		return fmt.Errorf("fetch: more than %d redirects", c.limits.MaxRedirects)
 	}
+	// Preserve the no-cookies, no-auth, no-referer invariant in Fetch: Go's
+	// net/http.Client automatically sets Referer on HTTPS-to-HTTPS redirects
+	// before invoking CheckRedirect.
+	req.Header.Del("Referer")
 	return c.vetURL(req.Context(), req.URL)
 }
 

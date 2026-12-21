@@ -176,8 +176,8 @@ func resolveContainmentAllowPaths(root string, allowPaths []string) ([]string, e
 		if trimmed == "" {
 			continue
 		}
-		normalized, outside := policy.NormalizeRepoPath(root, trimmed)
-		if outside || normalized == "" {
+		normalized, ok := normalizeContainedRepoPath(root, trimmed)
+		if !ok || normalized == "" {
 			return nil, fmt.Errorf("containment allowlist path %q is outside repository root", raw)
 		}
 		if normalized == "." {

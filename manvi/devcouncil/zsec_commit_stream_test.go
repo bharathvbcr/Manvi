@@ -211,3 +211,206 @@ func TestCommitJudgesTheCommittedVersionOfAnEditedSecret(t *testing.T) {
 	write(t, f.root, "notes.txt", "# notes\n"+prodBody+"EXTRA=1\n")
 	requireLeak(t, stageAndCommit(t, f, "notes.txt"), "notes.txt", "contains a value assigned in .env.production")
 }
+
+// batchReader must validate expected blob, commit, and tag object headers,
+// stream each object through windowSink under the shared byte budget, and fail
+// closed on type mismatches, missing objects, or unsupported expected types.
+func TestBatchReaderObjectTypes(t *testing.T) {
+	t.Run("accepts blob, commit, and tag headers and streams through windowSink", func(t *testing.T) {
+		blobBody := "hello blob\n"
+		commitBody := "tree 0000000000000000000000000000000000000000\n\ncommit " + secretValue + "\n"
+		tagBody := "object 1111111111111111111111111111111111111111\ntype commit\ntag v1\n\ntag " + secretValue + "\n"
+
+		items := []batchItem{
+			{id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", label: "file.txt"},
+			{id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", label: "(commit bbbbbbbbbbbb)", objType: "commit"},
+			{id: "cccccccccccccccccccccccccccccccccccccccc", label: "(tag cccccccccccc)", objType: "tag"},
+		}
+		hits := map[string]bool{}
+		reader := &batchReader{
+			items:  items,
+			budget: 1 << 20,
+			sinkFor: func(item batchItem) blobSink {
+				return &windowSink{
+					ctx:     t.Context(),
+					label:   item.label,
+					chunk:   64,
+					overlap: len(secretValue) - 1,
+					values:  []windowNeedle{{reason: "matched .env", bytes: []byte(secretValue)}},
+					hit:     func(path, _ string) { hits[path] = true },
+				}
+			},
+		}
+		stream := fmt.Sprintf("%s blob %d\n%s\n%s commit %d\n%s\n%s tag %d\n%s\n",
+			items[0].id, len(blobBody), blobBody,
+			items[1].id, len(commitBody), commitBody,
+			items[2].id, len(tagBody), tagBody,
+		)
+		if _, err := reader.Write([]byte(stream)); err != nil {
+			t.Fatalf("batchReader.Write failed: %v", err)
+		}
+		if err := reader.complete(); err != nil {
+			t.Fatalf("batchReader.complete failed: %v", err)
+		}
+		if hits["file.txt"] {
+			t.Errorf("clean blob unexpectedly matched")
+		}
+		if !hits["(commit bbbbbbbbbbbb)"] {
+			t.Errorf("commit object carrying secret did not match")
+		}
+		if !hits["(tag cccccccccccc)"] {
+			t.Errorf("tag object carrying secret did not match")
+		}
+	})
+
+	t.Run("rejects mismatched object type", func(t *testing.T) {
+		items := []batchItem{{id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", label: "(tag bbbbbbbbbbbb)", objType: "tag"}}
+		reader := &batchReader{
+			items:   items,
+			budget:  1 << 20,
+			sinkFor: func(item batchItem) blobSink { return &windowSink{ctx: t.Context(), label: item.label, chunk: 64} },
+		}
+		if _, err := reader.Write([]byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb commit 4\ntest\n")); err == nil || !strings.Contains(err.Error(), "not a tag header") {
+			t.Fatalf("expected type mismatch error, got %v", err)
+		}
+	})
+
+	t.Run("rejects missing non-blob object", func(t *testing.T) {
+		items := []batchItem{{id: "dddddddddddddddddddddddddddddddddddddddd", label: "(commit dddddddddddd)", objType: "commit"}}
+		reader := &batchReader{
+			items:   items,
+			budget:  1 << 20,
+			sinkFor: func(item batchItem) blobSink { return &windowSink{ctx: t.Context(), label: item.label, chunk: 64} },
+		}
+		if _, err := reader.Write([]byte("dddddddddddddddddddddddddddddddddddddddd missing\n")); err == nil || !strings.Contains(err.Error(), "is not in the object store") {
+			t.Fatalf("expected missing object error, got %v", err)
+		}
+	})
+
+	t.Run("rejects unsupported expected object type", func(t *testing.T) {
+		items := []batchItem{{id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", label: "(tree eeeeeeeeeeee)", objType: "tree"}}
+		reader := &batchReader{
+			items:   items,
+			budget:  1 << 20,
+			sinkFor: func(item batchItem) blobSink { return &windowSink{ctx: t.Context(), label: item.label, chunk: 64} },
+		}
+		if _, err := reader.Write([]byte("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee tree 4\ntest\n")); err == nil || !strings.Contains(err.Error(), "unsupported expected object type") {
+			t.Fatalf("expected unsupported type error, got %v", err)
+		}
+	})
+
+	t.Run("enforces streamBytes budget across mixed object types", func(t *testing.T) {
+		items := []batchItem{
+			{id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", label: "(tag aaaaaaaaaaaa)", objType: "tag"},
+			{id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", label: "(commit bbbbbbbbbbbb)", objType: "commit"},
+		}
+		reader := &batchReader{
+			items:   items,
+			budget:  10,
+			sinkFor: func(item batchItem) blobSink { return &windowSink{ctx: t.Context(), label: item.label, chunk: 64} },
+		}
+		stream := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa tag 6\n123456\nbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb commit 6\n123456\n"
+		if _, err := reader.Write([]byte(stream)); err == nil || !strings.Contains(err.Error(), "10-byte budget") {
+			t.Fatalf("expected budget error across mixed objects, got %v", err)
+		}
+	})
+}
+
+func TestStripUnquotedCommentAndCleanAssignedValue(t *testing.T) {
+	cases := []struct {
+		name      string
+		raw       string
+		wantStrip string
+		wantClean string
+	}{
+		{
+			name:      "embedded hash without leading whitespace",
+			raw:       "abc#superSecretToken9876543210",
+			wantStrip: "abc#superSecretToken9876543210",
+			wantClean: "abc#superSecretToken9876543210",
+		},
+		{
+			name:      "embedded hash followed by space-delimited inline comment",
+			raw:       "abc#superSecretToken9876543210 # production key",
+			wantStrip: "abc#superSecretToken9876543210 ",
+			wantClean: "abc#superSecretToken9876543210",
+		},
+		{
+			name:      "inline comment after space",
+			raw:       "secretvalue1234 # note",
+			wantStrip: "secretvalue1234 ",
+			wantClean: "secretvalue1234",
+		},
+		{
+			name:      "inline comment after tab",
+			raw:       "secretvalue1234\t# note",
+			wantStrip: "secretvalue1234\t",
+			wantClean: "secretvalue1234",
+		},
+		{
+			name:      "leading hash at index zero",
+			raw:       "#comment",
+			wantStrip: "",
+			wantClean: "",
+		},
+		{
+			name:      "leading space before hash",
+			raw:       " #comment",
+			wantStrip: " ",
+			wantClean: "",
+		},
+		{
+			name:      "double-quoted hash with spaces preserved",
+			raw:       `"p@ss # word12345678" # trailing comment`,
+			wantStrip: `"p@ss # word12345678" `,
+			wantClean: `p@ss # word12345678`,
+		},
+		{
+			name:      "single-quoted hash with spaces preserved",
+			raw:       `'p@ss # word12345678'	# tab comment`,
+			wantStrip: `'p@ss # word12345678'	`,
+			wantClean: `p@ss # word12345678`,
+		},
+		{
+			name:      "escaped double quote before hash inside double quotes",
+			raw:       `"abc\" # inside1234" # outside`,
+			wantStrip: `"abc\" # inside1234" `,
+			wantClean: `abc\" # inside1234`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripUnquotedComment(tc.raw); got != tc.wantStrip {
+				t.Errorf("stripUnquotedComment(%q) = %q, want %q", tc.raw, got, tc.wantStrip)
+			}
+			if got := cleanAssignedValue(tc.raw); got != tc.wantClean {
+				t.Errorf("cleanAssignedValue(%q) = %q, want %q", tc.raw, got, tc.wantClean)
+			}
+		})
+	}
+}
+
+// Probe V2-17: an unquoted .env value containing `#` without preceding
+// whitespace must not be truncated at `#` into a sub-threshold prefix.
+func TestCommitBlocksUnquotedSecretWithEmbeddedHash(t *testing.T) {
+	const embeddedHashSecret = "abc#superSecretToken9876543210" //nolint:gosec // G101: test fixture, not a credential
+	f := scanFixture(t)
+	write(t, f.root, ".env", "API_SECRET="+embeddedHashSecret+"\n")
+	write(t, f.root, "notes.txt", "leaked="+embeddedHashSecret+"\n")
+	run(t, f.root, "add", "notes.txt")
+
+	refusal, _, _ := f.reg.checkStagedForCommit(t.Context())
+	if refusal == nil {
+		t.Fatalf("checkStagedForCommit allowed staged leak of unquoted secret containing '#'")
+	}
+	if !refusal.IsError || refusal.Rule != string(policy.RuleSecretPath) || refusal.Severity != string(policy.Hard) {
+		t.Fatalf("unexpected refusal for embedded-hash secret: %+v", refusal)
+	}
+	if !strings.Contains(refusal.Text, "notes.txt") || !strings.Contains(refusal.Text, "contains a value assigned in .env") {
+		t.Fatalf("refusal should name notes.txt and .env: %s", refusal.Text)
+	}
+	if strings.Contains(refusal.Text, "superSecretToken9876543210") {
+		t.Fatalf("refusal must not echo the secret value: %s", refusal.Text)
+	}
+}

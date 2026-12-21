@@ -60,6 +60,17 @@ func TestPostureHostDoesNotDemoteRemotePRMutations(t *testing.T) {
 		"GH.EXE pr merge 12",
 		`'C:\Tools\GH.EXE' pr -R acme/gitpulse close 12`,
 		"/usr/bin/env -i -u GH_HOST -- gh.exe pr --repo acme/gitpulse merge 12",
+		// V2-27 through V2-33: bundled short flags, enqueuePullRequest, dotless GHE host, and mutating subcommands
+		"gh api -sX PUT repos/acme/gitpulse/pulls/1/merge",
+		`gh api -sf query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }' graphql`,
+		`gh api https://ghe/api/graphql -f query='mutation { enqueuePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		"gh pr edit 7 --title updated",
+		"gh pr reopen 7",
+		"gh pr review 7 --approve",
+		"gh pr ready 7",
+		"gh issue edit 7 --title updated",
+		"gh issue reopen 7",
+		"gh api -X POST repos/acme/gitpulse/pulls/7/reviews -f event=APPROVE",
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command: cmd,
@@ -97,12 +108,14 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndRefusesTicketlessMutat
 		"gh pr --repo=acme/gitpulse list",
 		"env -u FOO gh pr view 7",
 		"gh pr list",
-		"gh pr create --title test --body body --base main --head feat",
-		"gh pr review 7 --approve",
+		"gh pr status",
+		"gh pr diff 7",
+		"gh pr checks 7",
 		"gh pr checkout 7",
 		`echo "gh pr merge 1"`,
 		"gh api repos/acme/gitpulse/pulls/7",
 		"gh api -X GET repos/acme/gitpulse/pulls/7",
+		"gh api -X HEAD repos/acme/gitpulse/pulls/7",
 		"gh api repos/acme/gitpulse/issues",
 		`gh api graphql -f query='query { viewer { login } }'`,
 	} {
@@ -111,6 +124,20 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndRefusesTicketlessMutat
 		}))[0])
 		if d.Action != policy.Allow {
 			t.Errorf("%q: action = %q rule = %q demoted = %q, want demoted allow", cmd, d.Action, d.Rule, d.Demoted)
+		}
+	}
+
+	// Non-read-only gh pr subcommands (such as create and review) are blocked
+	// as Hard denials by the read-only allowlist.
+	for _, cmd := range []string{
+		"gh pr create --title test --body body --base main --head feat",
+		"gh pr review 7 --approve",
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command: cmd,
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("%q: action = %q rule = %q severity = %q demoted = %q, want hard deny", cmd, d.Action, d.Rule, d.Severity, d.Demoted)
 		}
 	}
 

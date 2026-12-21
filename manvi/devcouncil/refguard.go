@@ -737,19 +737,59 @@ type moveVerdict struct {
 
 func (r *Registry) judgeOID(ctx context.Context, set secretFileSet, now string, base []string, verdicts map[string][]stagedLeak) *moveVerdict {
 	mv := &moveVerdict{}
-	commits, nonCommitKind, peeledOID, err := r.classifyNewCommits(ctx, now, base)
-	switch {
-	case err != nil:
+	commits, tags, nonCommitKind, peeledOID, err := r.classifyNewCommits(ctx, now, base)
+	if err != nil {
 		mv.problem = fmt.Sprintf("the commits it added could not be listed: %v", err)
 		mv.manual = true
+		return mv
+	}
+	files := map[string]bool{}
+	leakingSet := map[string]bool{}
+	addLeaking := func(id string) {
+		if !leakingSet[id] {
+			leakingSet[id] = true
+			mv.leaking = append(mv.leaking, id)
+		}
+	}
+	if len(tags) > 0 {
+		tagItems := make([]batchItem, 0, len(tags))
+		tagByLabel := make(map[string]string, len(tags))
+		for _, tagOID := range tags {
+			label := fmt.Sprintf("(tag %s)", tagOID[:min(12, len(tagOID))])
+			tagItems = append(tagItems, batchItem{id: tagOID, label: label, objType: "tag"})
+			tagByLabel[label] = tagOID
+		}
+		if err := r.scanBlobs(ctx, set, tagItems, func(path, _ string) {
+			files[path] = true
+			if tagOID, ok := tagByLabel[path]; ok {
+				addLeaking(tagOID)
+			} else {
+				addLeaking(now)
+			}
+		}); err != nil {
+			mv.problem = fmt.Sprintf("tag object %s could not be scanned: %v", now, err)
+			mv.manual = true
+			return mv
+		}
+	}
+	switch {
 	case nonCommitKind != "":
-		return r.judgeNonCommit(ctx, set, now, nonCommitKind, peeledOID)
+		nonCommit := r.judgeNonCommit(ctx, set, now, nonCommitKind, peeledOID)
+		if nonCommit.problem != "" {
+			mv.problem = nonCommit.problem
+		}
+		mv.manual = mv.manual || nonCommit.manual
+		for _, id := range nonCommit.leaking {
+			addLeaking(id)
+		}
+		for _, f := range nonCommit.files {
+			files[f] = true
+		}
 	case len(commits) > maxGuardCommits:
 		mv.problem = fmt.Sprintf("it added more than %d commits, too many to scan; none were scanned", maxGuardCommits)
 		mv.manual = true
 	default:
 		mv.newCommits = commits
-		files := map[string]bool{}
 		for _, c := range commits {
 			leaks, seen := verdicts[c]
 			if !seen {
@@ -762,17 +802,17 @@ func (r *Registry) judgeOID(ctx context.Context, set secretFileSet, now string, 
 				verdicts[c] = leaks
 			}
 			if len(leaks) > 0 {
-				mv.leaking = append(mv.leaking, c)
+				addLeaking(c)
 				for _, l := range leaks {
 					files[l.Path] = true
 				}
 			}
 		}
-		for f := range files {
-			mv.files = append(mv.files, f)
-		}
-		sort.Strings(mv.files)
 	}
+	for f := range files {
+		mv.files = append(mv.files, f)
+	}
+	sort.Strings(mv.files)
 	return mv
 }
 
@@ -828,7 +868,7 @@ func (r *Registry) judgeNonCommit(ctx context.Context, set secretFileSet, now, k
 				return mv
 			}
 			mode, objType, objID := fields[0], fields[1], fields[2]
-			if objType != "blob" || (mode != "100644" && mode != "100755") {
+			if objType != "blob" || (mode != "100644" && mode != "100755" && mode != "120000") {
 				continue
 			}
 			paths = append(paths, path)
@@ -1018,68 +1058,105 @@ func (s *refSnapshot) unreadableNow(after *refSnapshot) []string {
 	return lost
 }
 
+// maxGuardTagDepth bounds how many nested annotated tag objects refguard will
+// peel before failing closed.
+const maxGuardTagDepth = 64
+
 // newCommits lists the commits reachable from oid and from none of the
 // recorded oids, at most maxGuardCommits+1 of them. A ref that now points at
 // something that is not a commit (a blob, a tree, or an annotated tag peeling
-// to one) adds no commits; judgeOID inspects those targets separately via
-// classifyNewCommits and judgeNonCommit.
+// to one) adds no commits; judgeOID inspects those targets and any newly
+// created tag objects via classifyNewCommits and judgeNonCommit.
 func (r *Registry) newCommits(ctx context.Context, oid string, recorded []string) ([]string, error) {
-	commits, _, _, err := r.classifyNewCommits(ctx, oid, recorded)
+	commits, _, _, _, err := r.classifyNewCommits(ctx, oid, recorded)
 	return commits, err
 }
 
-// classifyNewCommits either lists newly reachable commits for a commit-ish oid
-// or returns the peeled object type ("blob", "tree", etc.) and peeled oid for
-// a non-commit ref target.
-func (r *Registry) classifyNewCommits(ctx context.Context, oid string, recorded []string) (commits []string, nonCommitKind string, peeledOID string, err error) {
+// collectTagChain peels any annotated tag chain starting at oid, recording
+// every newly created tag OID (not present in recordedSet) before peeling to
+// the underlying non-tag object.
+func (r *Registry) collectTagChain(ctx context.Context, oid string, recordedSet map[string]bool) (tags []string, peeledKind, peeledOID string, err error) {
+	kind, err := runGit(ctx, r.deps.Root, "cat-file", "-t", oid)
+	if err != nil {
+		return nil, "", "", err
+	}
+	kind = strings.TrimSpace(kind)
+	cur := oid
+	visited := map[string]bool{}
+	for kind == "tag" {
+		if visited[cur] {
+			return nil, "", "", fmt.Errorf("tag cycle detected at %s", cur)
+		}
+		if len(visited) >= maxGuardTagDepth {
+			return nil, "", "", fmt.Errorf("tag chain starting at %s exceeds depth limit of %d", oid, maxGuardTagDepth)
+		}
+		visited[cur] = true
+		if !recordedSet[cur] {
+			tags = append(tags, cur)
+		}
+		hdr, _, err := runGitCapped(ctx, r.deps.Root, 1024, "cat-file", "tag", cur)
+		if err != nil {
+			return nil, "", "", fmt.Errorf("reading tag %s: %w", cur, err)
+		}
+		var targetOID, targetType string
+		for _, line := range strings.Split(hdr, "\n") {
+			line = strings.TrimRight(line, "\r")
+			if line == "" {
+				break
+			}
+			if rest, ok := strings.CutPrefix(line, "object "); ok && targetOID == "" {
+				targetOID = strings.TrimSpace(rest)
+			} else if rest, ok := strings.CutPrefix(line, "type "); ok && targetType == "" {
+				targetType = strings.TrimSpace(rest)
+			}
+		}
+		if err := checkBareObjectName(targetOID); err != nil {
+			return nil, "", "", fmt.Errorf("tag %s has unreadable target object %q: %w", cur, targetOID, err)
+		}
+		if targetType == "" {
+			return nil, "", "", fmt.Errorf("tag %s has no target type header", cur)
+		}
+		cur = targetOID
+		kind = targetType
+	}
+	return tags, kind, cur, nil
+}
+
+// classifyNewCommits collects any newly created annotated tag objects starting
+// at oid, then either lists newly reachable commits for a commit-ish oid or
+// returns the peeled object type ("blob", "tree", etc.) and peeled oid for a
+// non-commit ref target.
+func (r *Registry) classifyNewCommits(ctx context.Context, oid string, recorded []string) (commits []string, tags []string, nonCommitKind string, peeledOID string, err error) {
 	// The names go to rev-list line by line on standard input, where an empty
 	// line ends the list (dropping every exclusion after it) and a newline or a
 	// leading dash would add a line or an option. Only a bare hex object name
 	// (full or abbreviated, either case) is safe to pass, so anything else is
 	// refused rather than judged against a shorter list.
 	if err := checkBareObjectName(oid); err != nil {
-		return nil, "", "", err
+		return nil, nil, "", "", err
 	}
+	recordedSet := make(map[string]bool, len(recorded))
 	for _, id := range recorded {
 		if err := checkBareObjectName(id); err != nil {
-			return nil, "", "", err
+			return nil, nil, "", "", err
 		}
+		recordedSet[id] = true
 	}
-	if _, err := runGit(ctx, r.deps.Root, "rev-parse", "--verify", "--quiet", oid+"^{commit}"); err != nil {
-		kind, kerr := runGit(ctx, r.deps.Root, "cat-file", "-t", oid)
-		if kerr != nil {
-			return nil, "", "", kerr
-		}
-		kind = strings.TrimSpace(kind)
-		if kind == "commit" {
-			return nil, "", "", err
-		}
-		peeled, perr := runGit(ctx, r.deps.Root, "rev-parse", "--verify", "--quiet", oid+"^{}")
-		if perr != nil {
-			return nil, "", "", perr
-		}
-		peeled = strings.TrimSpace(peeled)
-		peeledKind := kind
-		if peeled != oid {
-			t, terr := runGit(ctx, r.deps.Root, "cat-file", "-t", peeled)
-			if terr != nil {
-				return nil, "", "", terr
-			}
-			peeledKind = strings.TrimSpace(t)
-			if peeledKind == "commit" {
-				return nil, "", "", err
-			}
-		}
-		return nil, peeledKind, peeled, nil
+	tags, peeledKind, peeledOID, err := r.collectTagChain(ctx, oid, recordedSet)
+	if err != nil {
+		return nil, nil, "", "", err
+	}
+	if peeledKind != "commit" {
+		return nil, tags, peeledKind, peeledOID, nil
 	}
 	// The recorded ids grow with the number of refs, so they go on standard
 	// input: as arguments, tens of thousands of them exceed the operating
 	// system's limit and the call fails with "argument list too long".
-	out, err := runGitStdin(ctx, r.deps.Root, revListInput(oid, recorded), "rev-list", fmt.Sprintf("--max-count=%d", maxGuardCommits+1), "--stdin")
+	out, err := runGitStdin(ctx, r.deps.Root, revListInput(peeledOID, recorded), "rev-list", fmt.Sprintf("--max-count=%d", maxGuardCommits+1), "--stdin")
 	if err != nil {
-		return nil, "", "", err
+		return nil, nil, "", "", err
 	}
-	return strings.Fields(out), "", "", nil
+	return strings.Fields(out), tags, "", "", nil
 }
 
 // revListInput is what newCommits writes to `git rev-list --stdin`: the tip as
@@ -1163,9 +1240,24 @@ func (r *Registry) commitLeaks(ctx context.Context, set secretFileSet, commit st
 			}
 		}
 	}
-	out := make([]stagedLeak, 0, len(common))
+	commitLabel := fmt.Sprintf("(commit %s)", commit[:min(12, len(commit))])
+	commitReasons := map[string]bool{}
+	if err := r.scanBlobs(ctx, set, []batchItem{{id: commit, label: commitLabel, objType: "commit"}}, func(_, reason string) {
+		commitReasons[reason] = true
+	}); err != nil {
+		return nil, err
+	}
+	out := make([]stagedLeak, 0, len(common)+1)
 	for _, l := range common {
 		out = append(out, l)
+	}
+	if len(commitReasons) > 0 {
+		reasons := make([]string, 0, len(commitReasons))
+		for reason := range commitReasons {
+			reasons = append(reasons, reason)
+		}
+		sort.Strings(reasons)
+		out = append(out, stagedLeak{Path: commitLabel, Reason: reasons})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, nil

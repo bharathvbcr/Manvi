@@ -73,6 +73,21 @@ export function checkContracts(root = DEFAULT_ROOT) {
     }
   }
 
+  const compatPath = path.join(root, "manvi", "cmd", "manvi", "compat.go");
+  if (!existsSync(compatPath)) {
+    errors.push(`missing ${compatPath}`);
+  } else {
+    const compatSrc = readFileSync(compatPath, "utf8");
+    if (!/\bvar\s+compatManifestDigest\s*=\s*serve\.CompatManifestDigest\b/.test(compatSrc)) {
+      errors.push(
+        "manvi/cmd/manvi/compat.go must derive compatManifestDigest from serve.CompatManifestDigest instead of hardcoding a hex digest",
+      );
+    }
+    if (/\bcompatManifestDigest\s*=\s*"[0-9a-fA-F]{64}"/.test(compatSrc)) {
+      errors.push("manvi/cmd/manvi/compat.go must not hardcode a 64-hex compatManifestDigest literal");
+    }
+  }
+
   return {
     ok: errors.length === 0,
     version: manifestResult.version,

@@ -11,7 +11,8 @@
   "approval_required": true,
   "approval_environment": "gpu-bench-paid-approval",
   "approval_phrase": "APPROVE-PAID-BENCH",
-  "selectable_paid_harnesses": [
+  "max_episodes_per_run": 190,
+  "selectable_hosted_harnesses": [
     "manvi",
     "aider",
     "claude",
@@ -31,16 +32,19 @@
   "providers": {
     "anthropic": {
       "model": "claude-sonnet-4-20250514",
+      "api_key_env": "ANTHROPIC_API_KEY",
       "baseline_file": "anthropic.json",
       "status": "pending_owner_measurement"
     },
     "gemini": {
       "model": "gemini-2.5-flash",
+      "api_key_env": "GEMINI_API_KEY",
       "baseline_file": "gemini.json",
       "status": "pending_owner_measurement"
     },
     "xai": {
       "model": "grok-3-mini",
+      "api_key_env": "XAI_API_KEY",
       "baseline_file": "xai.json",
       "status": "pending_owner_measurement"
     }

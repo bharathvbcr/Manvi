@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -208,8 +210,13 @@ func (p Posture) demoteWithCommand(d policy.Decision, command, reason string) po
 	if d.Rule == RuleBranchPinnedPush || d.Rule == policy.RuleCommandForcePush {
 		return d
 	}
-	if d.Rule == policy.RuleCommandNotAllowed && isRemotePRMutationCommand(command) {
-		return d
+	if d.Rule == policy.RuleCommandNotAllowed {
+		if refusalReason, blocked := remotePRMutationReason(command); blocked {
+			if d.Reason == "" {
+				d.Reason = refusalReason
+			}
+			return d
+		}
 	}
 	if (d.Rule == policy.RuleCommandNotAllowed || d.Rule == policy.RuleCommandRemotePush) && isForcePushCommand(command) {
 		return d
@@ -628,40 +635,73 @@ func parseHexEscape(s string, maxDigits int) (uint32, int) {
 }
 
 // isRemotePRMutationCommand reports whether any command invocation in the
-// parsed Bash AST merges, closes, or mutates a pull request on the remote
-// (`gh pr merge`, `gh pr close`, `gh issue close`, or a mutating `gh api`
-// call). It fails closed on shell syntax errors or dynamic command words that
+// parsed Bash AST invokes a non-read-only `gh pr`, `gh issue`, or `gh api`
+// command. It fails closed on shell syntax errors or dynamic command words that
 // cannot be resolved statically.
 func isRemotePRMutationCommand(command string) bool {
-	ast := extractShellCommands(command)
-	if ast.parseErr != nil || ast.failClosedErr != nil {
-		return true
-	}
-	for _, cmd := range ast.commands {
-		if clauseInvokesRemotePRMutation(cmd.tokens, cmd.dynamic) {
-			return true
-		}
-	}
-	return false
+	_, blocked := remotePRMutationReason(command)
+	return blocked
 }
 
-// clauseInvokesRemotePRMutation reports whether one shell command merges,
-// closes, or mutates a pull request on the remote: `gh pr merge`,
-// `gh pr close`, `gh issue close`, or a `gh api` call that does the same
-// through the REST or GraphQL surface.
+// remotePRMutationReason reports whether any command invocation in the parsed
+// Bash AST is blocked by the read-only allowlist for `gh pr`, `gh issue`, and
+// `gh api`, returning a human-readable refusal reason naming the blocked
+// subcommand, HTTP method, or GraphQL mutation.
+func remotePRMutationReason(command string) (string, bool) {
+	ast := extractShellCommands(command)
+	if ast.parseErr != nil || ast.failClosedErr != nil {
+		return "shell command could not be statically parsed for remote PR mutation check", true
+	}
+	for _, cmd := range ast.commands {
+		if reason, blocked := clauseRemotePRMutationReason(cmd.tokens, cmd.dynamic); blocked {
+			return reason, true
+		}
+	}
+	return "", false
+}
+
+// ghPRReadOnlySubcommands and ghIssueReadOnlySubcommands are the explicit
+// read-only allowlists for `gh pr` and `gh issue`. Any subcommand outside
+// these sets is denied fail-closed.
+var (
+	ghPRReadOnlySubcommands = map[string]bool{
+		"view":     true,
+		"list":     true,
+		"status":   true,
+		"diff":     true,
+		"checks":   true,
+		"checkout": true,
+	}
+	ghIssueReadOnlySubcommands = map[string]bool{
+		"view":   true,
+		"list":   true,
+		"status": true,
+	}
+)
+
+// clauseInvokesRemotePRMutation reports whether one shell command invokes a
+// non-read-only `gh pr`, `gh issue`, or `gh api` operation.
 func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
+	_, blocked := clauseRemotePRMutationReason(tokens, dynamic)
+	return blocked
+}
+
+// clauseRemotePRMutationReason decides, fail-closed, whether one shell command
+// violates the read-only allowlist for `gh pr`, `gh issue`, or `gh api`,
+// returning a clear refusal reason when blocked.
+func clauseRemotePRMutationReason(tokens []string, dynamic []bool) (string, bool) {
 	unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
 	if failClosed {
-		return true
+		return "wrapped shell command could not be statically verified as read-only", true
 	}
 	if len(unwrapped) == 0 {
-		return false
+		return "", false
 	}
 	if unwrappedDyn[0] {
-		return true
+		return "dynamic command name cannot be verified against gh read-only allowlist", true
 	}
 	if commandBasename(unwrapped[0]) != "gh" {
-		return false
+		return "", false
 	}
 	i := 1
 	// gh's repository selector may precede the command: `gh -R owner/repo api ...`.
@@ -676,10 +716,10 @@ func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 		i++
 	}
 	if i >= len(unwrapped) {
-		return false
+		return "", false
 	}
 	if unwrappedDyn[i] {
-		return true
+		return "dynamic gh subcommand cannot be verified against read-only allowlist", true
 	}
 	switch unwrapped[i] {
 	case "pr":
@@ -694,10 +734,16 @@ func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 			}
 			i++
 		}
-		if i < len(unwrapped) && unwrappedDyn[i] {
-			return true
+		if i >= len(unwrapped) {
+			return "", false
 		}
-		return i < len(unwrapped) && (unwrapped[i] == "merge" || unwrapped[i] == "close")
+		if unwrappedDyn[i] {
+			return "dynamic gh pr subcommand cannot be verified against read-only allowlist", true
+		}
+		if !ghPRReadOnlySubcommands[unwrapped[i]] {
+			return fmt.Sprintf("gh pr %s is not on the read-only allowlist (allowed: view, list, status, diff, checks, checkout)", unwrapped[i]), true
+		}
+		return "", false
 	case "issue":
 		i++
 		for i < len(unwrapped) && strings.HasPrefix(unwrapped[i], "-") {
@@ -710,20 +756,26 @@ func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 			}
 			i++
 		}
-		if i < len(unwrapped) && unwrappedDyn[i] {
-			return true
+		if i >= len(unwrapped) {
+			return "", false
 		}
-		return i < len(unwrapped) && unwrapped[i] == "close"
+		if unwrappedDyn[i] {
+			return "dynamic gh issue subcommand cannot be verified against read-only allowlist", true
+		}
+		if !ghIssueReadOnlySubcommands[unwrapped[i]] {
+			return fmt.Sprintf("gh issue %s is not on the read-only allowlist (allowed: view, list, status)", unwrapped[i]), true
+		}
+		return "", false
 	case "api":
 		if slices.Contains(unwrappedDyn[i+1:], true) {
-			return true
+			return "gh api command contains dynamic token that cannot be verified as read-only", true
 		}
-		return ghAPIMutatesPullRequest(unwrapped[i+1:])
+		return ghAPIMutationReason(unwrapped[i+1:])
 	}
-	return false
+	return "", false
 }
 
-// ghAPIValueFlags are the `gh api` flags that consume the next token.
+// ghAPIValueFlags are the `gh api` flags that consume a value.
 var ghAPIValueFlags = map[string]bool{
 	"-X": true, "--method": true, "-f": true, "-F": true, "--field": true,
 	"--raw-field": true, "-H": true, "--header": true, "--input": true,
@@ -731,60 +783,47 @@ var ghAPIValueFlags = map[string]bool{
 	"--hostname": true, "-p": true, "--preview": true,
 }
 
-// pullMergePath and pullPath match the REST endpoints that merge or edit a pull
-// request (and the issue endpoint, which edits a pull request's state too).
+// pullMergePath matches the REST pull-request merge endpoint, which is always
+// refused regardless of HTTP method. graphqlMutationPattern matches any
+// GraphQL `mutation` operation keyword.
 var (
 	pullMergePath = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`(^|/)pulls/[^/]+/merge$`)
 	})
-	pullEditPath = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile(`(^|/)(pulls|issues)/[^/]+$`)
+	graphqlMutationPattern = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)\bmutation\b`)
 	})
 )
 
-// graphqlPRMutations are the GraphQL mutations that merge, close, update, or
-// queue the merge of a pull request. Matched case-insensitively against the
-// query text.
-var graphqlPRMutations = []string{"mergepullrequest", "closepullrequest", "enablepullrequestautomerge", "updatepullrequest"}
-
 // ghAPIMutatesPullRequest decides, fail-closed, whether the arguments of a
-// `gh api` call merge or close a pull request. A body the policy cannot read
-// (`--input`, a `@file` field value) on a write-capable request counts as one.
+// `gh api` call violate the read-only allowlist.
 func ghAPIMutatesPullRequest(args []string) bool {
-	var method, endpoint string
+	_, blocked := ghAPIMutationReason(args)
+	return blocked
+}
+
+// ghAPIMutationReason decides, fail-closed, whether the arguments of a
+// `gh api` call violate the read-only allowlist: REST calls must use GET or
+// HEAD with no body, and GraphQL calls must contain no `mutation` operation.
+// Unreadable bodies (`--input`, `@file`), missing flag values, and unparseable
+// URLs fail closed.
+func ghAPIMutationReason(args []string) (string, bool) {
+	var methods []string
+	var endpoint string
 	var hasBody, unreadable bool
-	fields := map[string]string{}
-	for j := 0; j < len(args); j++ {
-		arg := args[j]
-		if arg == "--" {
-			continue
-		}
-		if !strings.HasPrefix(arg, "-") {
-			if endpoint == "" {
-				endpoint = arg
-			}
-			continue
-		}
-		name, value, hasValue := arg, "", false
-		switch {
-		case strings.HasPrefix(arg, "--"):
-			if k, v, ok := strings.Cut(arg, "="); ok {
-				name, value, hasValue = k, v, true
-			}
-		case len(arg) > 2 && ghAPIValueFlags[arg[:2]]:
-			name, value, hasValue = arg[:2], arg[2:], true
-		}
-		if !hasValue && ghAPIValueFlags[name] && j+1 < len(args) {
-			j++
-			value, hasValue = args[j], true
-		}
+	var queries []string
+	afterDoubleDash := false
+
+	recordFlag := func(name, value string) {
 		switch name {
 		case "-X", "--method":
-			method = strings.ToUpper(strings.TrimSpace(value))
+			methods = append(methods, strings.ToUpper(strings.TrimSpace(value)))
 		case "-f", "-F", "--field", "--raw-field":
 			hasBody = true
 			key, val, _ := strings.Cut(value, "=")
-			fields[strings.ToLower(strings.TrimSpace(key))] = val
+			if strings.EqualFold(strings.TrimSpace(key), "query") {
+				queries = append(queries, val)
+			}
 			if strings.HasPrefix(val, "@") {
 				unreadable = true
 			}
@@ -792,52 +831,132 @@ func ghAPIMutatesPullRequest(args []string) bool {
 			hasBody, unreadable = true, true
 		}
 	}
-	if method == "" {
-		method = "GET"
-		if hasBody {
-			method = "POST" // gh sends a request with fields or --input as POST
+	for j := 0; j < len(args); j++ {
+		arg := args[j]
+		if afterDoubleDash {
+			if endpoint == "" {
+				endpoint = arg
+			}
+			continue
 		}
-	}
-	lowerEndpoint := strings.ToLower(endpoint)
-	switch {
-	case strings.HasPrefix(lowerEndpoint, "https://"):
-		endpoint = endpoint[len("https://"):]
-	case strings.HasPrefix(lowerEndpoint, "http://"):
-		endpoint = endpoint[len("http://"):]
-	}
-	if q := strings.IndexAny(endpoint, "?#"); q >= 0 {
-		endpoint = endpoint[:q]
-	}
-	if slash := strings.Index(endpoint, "/"); slash >= 0 && strings.Contains(endpoint[:slash], ".") {
-		endpoint = endpoint[slash:] // drop the host
-	}
-	endpoint = strings.Trim(endpoint, "/")
-	if len(endpoint) >= len("api/v3/") && strings.EqualFold(endpoint[:len("api/v3/")], "api/v3/") {
-		endpoint = endpoint[len("api/v3/"):] // GitHub Enterprise REST prefix
-	}
-	if strings.EqualFold(endpoint, "api/graphql") || strings.EqualFold(endpoint, "graphql") {
-		endpoint = "graphql"
+		if arg == "--" {
+			afterDoubleDash = true
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			if endpoint == "" {
+				endpoint = arg
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
+			name, value, hasValue := arg, "", false
+			if k, v, ok := strings.Cut(arg, "="); ok {
+				name, value, hasValue = k, v, true
+			}
+			if ghAPIValueFlags[name] && !hasValue {
+				if j+1 >= len(args) {
+					return fmt.Sprintf("gh api flag %s is missing its value", name), true
+				}
+				j++
+				value = args[j]
+			}
+			recordFlag(name, value)
+			continue
+		}
+		// Parse bundled short flags left-to-right per spf13/pflag rules:
+		// boolean short flags advance one rune; the first value-taking short
+		// flag consumes the rest of the token (if non-empty) or the next arg.
+		shorts := arg[1:]
+		for k := 0; k < len(shorts); k++ {
+			flag := "-" + shorts[k:k+1]
+			if !ghAPIValueFlags[flag] {
+				continue
+			}
+			var value string
+			if k+1 < len(shorts) {
+				value = shorts[k+1:]
+			} else if j+1 < len(args) {
+				j++
+				value = args[j]
+			} else {
+				return fmt.Sprintf("gh api flag %s is missing its value", flag), true
+			}
+			recordFlag(flag, value)
+			break
+		}
 	}
 
-	if endpoint == "graphql" {
-		if unreadable {
-			return true
+	method := "GET"
+	if hasBody {
+		method = "POST" // gh sends a request with fields or --input as POST
+	}
+	if len(methods) > 0 {
+		method = methods[len(methods)-1]
+	}
+
+	isGraphQL := false
+	normalizedEndpoint := ""
+	if endpoint != "" {
+		u, err := url.Parse(endpoint)
+		if err != nil {
+			return fmt.Sprintf("gh api endpoint %q could not be parsed", endpoint), true
 		}
-		query := strings.ToLower(fields["query"])
-		for _, m := range graphqlPRMutations {
-			if strings.Contains(query, m) {
-				return true
+		p := strings.Trim(path.Clean("/"+u.Path), "/")
+		if u.Scheme == "" && u.Host == "" {
+			if slash := strings.Index(p, "/"); slash >= 0 && strings.Contains(p[:slash], ".") {
+				p = strings.Trim(p[slash:], "/")
 			}
 		}
-		return false
+		if len(p) >= len("api/v3/") && strings.EqualFold(p[:len("api/v3/")], "api/v3/") {
+			p = p[len("api/v3/"):] // GitHub Enterprise REST prefix
+		}
+		normalizedEndpoint = p
+		if strings.EqualFold(p, "api/graphql") || strings.EqualFold(p, "graphql") {
+			isGraphQL = true
+		}
 	}
-	if pullMergePath().MatchString(endpoint) {
-		return true
+
+	if isGraphQL {
+		if unreadable {
+			return "gh api GraphQL request with unreadable body (--input or @file) is blocked", true
+		}
+		for _, m := range methods {
+			if m != "GET" && m != "HEAD" && m != "POST" {
+				return fmt.Sprintf("gh api GraphQL request with HTTP method %s is not allowed", m), true
+			}
+		}
+		if method != "GET" && method != "HEAD" && method != "POST" {
+			return fmt.Sprintf("gh api GraphQL request with HTTP method %s is not allowed", method), true
+		}
+		for _, q := range queries {
+			if graphqlMutationPattern().MatchString(q) {
+				return "gh api GraphQL mutation operation is not allowed (only read-only GraphQL queries are permitted)", true
+			}
+		}
+		if (hasBody || method == "POST") && len(queries) == 0 {
+			return "gh api GraphQL request without a static query field is blocked", true
+		}
+		return "", false
 	}
-	if pullEditPath().MatchString(endpoint) && method != "GET" && method != "HEAD" {
-		return unreadable || strings.EqualFold(strings.TrimSpace(fields["state"]), "closed")
+	if unreadable {
+		return "gh api REST request with unreadable body (--input or @file) is blocked", true
 	}
-	return false
+	for _, m := range methods {
+		if m != "GET" && m != "HEAD" {
+			return fmt.Sprintf("gh api HTTP method %s is not allowed (only read-only GET and HEAD without a request body are permitted)", m), true
+		}
+	}
+	if method != "GET" && method != "HEAD" {
+		return fmt.Sprintf("gh api HTTP method %s is not allowed (only read-only GET and HEAD without a request body are permitted)", method), true
+	}
+	if hasBody {
+		return fmt.Sprintf("gh api %s request with a request body is not allowed (only read-only GET and HEAD without a request body are permitted)", method), true
+	}
+	if pullMergePath().MatchString(normalizedEndpoint) {
+		return "gh api pull request merge endpoint is not allowed", true
+	}
+	return "", false
 }
 
 func isEnvAssignment(token string) bool {
@@ -960,7 +1079,60 @@ var (
 		"--format": true,
 		"--output": true,
 	}
+	xargsLongValueFlags = map[string]bool{
+		"--arg-file":         true,
+		"--delimiter":        true,
+		"--max-lines":        true,
+		"--max-args":         true,
+		"--max-procs":        true,
+		"--max-chars":        true,
+		"--process-slot-var": true,
+	}
 )
+
+// xargsFlagsFailClosed reports whether consumed xargs option tokens contain
+// replacement flags (-I, -i, -J, --replace, --replace=*) or a value-taking
+// option missing its operand, all of which must fail closed.
+func xargsFlagsFailClosed(flags []string) bool {
+	for i := 0; i < len(flags); i++ {
+		arg := flags[i]
+		if arg == "--" {
+			return false
+		}
+		if strings.HasPrefix(arg, "--") {
+			if arg == "--replace" || strings.HasPrefix(arg, "--replace=") {
+				return true
+			}
+			if xargsLongValueFlags[arg] {
+				if i+1 >= len(flags) {
+					return true
+				}
+				i++
+			}
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			return false
+		}
+		short := arg[1:]
+		for idx := 0; idx < len(short); idx++ {
+			ch := short[idx]
+			if ch == 'I' || ch == 'i' || ch == 'J' {
+				return true
+			}
+			if strings.IndexByte("adELnPsRS", ch) >= 0 {
+				if idx+1 == len(short) {
+					if i+1 >= len(flags) {
+						return true
+					}
+					i++
+				}
+				break
+			}
+		}
+	}
+	return false
+}
 
 // consumeRunnerFlags strips leading POSIX/GNU flags from work/dyn for a
 // transparent command wrapper. shortValueFlags lists single-letter options that
@@ -1034,9 +1206,9 @@ func consumeRunnerFlags(
 
 // unwrapCommandWrappers strips leading K=V environment assignments and
 // normalized command wrappers (`env`, `command`, `builtin`, `exec`, `nohup`,
-// `timeout`, `nice`, `ionice`, `stdbuf`, `time`), consuming their flags and
-// positional operands (such as `timeout`'s duration) and stopping flag parsing
-// at `--`.
+// `timeout`, `nice`, `ionice`, `stdbuf`, `time`, `setsid`, `xargs`), consuming
+// their flags and positional operands (such as `timeout`'s duration) and
+// stopping flag parsing at `--`.
 //
 // When `env -S` / `--split-string` is encountered, its payload is re-parsed
 // and spliced into the token stream so wrapped commands are still inspected;
@@ -1295,6 +1467,40 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 				return nil, nil, true
 			}
 			continue
+		case "setsid":
+			work = work[1:]
+			dyn = dyn[1:]
+			var fc bool
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "", nil)
+			if fc {
+				return nil, nil, true
+			}
+			continue
+		case "xargs":
+			work = work[1:]
+			dyn = dyn[1:]
+			before := work
+			var fc bool
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "adEIJLnPsRS", xargsLongValueFlags)
+			if fc {
+				return nil, nil, true
+			}
+			consumed := before[:len(before)-len(work)]
+			if xargsFlagsFailClosed(consumed) {
+				return nil, nil, true
+			}
+			if len(work) == 0 {
+				return nil, nil, false
+			}
+			if dyn[0] {
+				return nil, nil, true
+			}
+			// xargs appends stdin-supplied arguments to the wrapped command at runtime;
+			// append a dynamic trailing marker so push/git/gh/sh guards fail closed
+			// when runtime arguments could alter the subcommand or push flags.
+			work = append(slices.Clone(work), "")
+			dyn = append(slices.Clone(dyn), true)
+			continue
 		default:
 			return work, dyn, false
 		}
@@ -1302,16 +1508,42 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, b
 	return nil, nil, false
 }
 
-func isGitAliasConfig(kv string) bool {
+// isBlockedGitPushConfig reports whether an inline `-c` or `--config-env`
+// key-value pair defines a git config key that can alias subcommands or mutate
+// push behavior (`alias.*`, `push.*`, `remote.*.push`, `remote.*.pushurl`,
+// `remote.*.mirror`, `url.*.pushInsteadOf`, `branch.*.pushRemote`).
+func isBlockedGitPushConfig(kv string) bool {
 	key, _, _ := strings.Cut(kv, "=")
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(key)), "alias.")
+	k := strings.ToLower(strings.TrimSpace(key))
+	if strings.HasPrefix(k, "alias.") || strings.HasPrefix(k, "push.") {
+		return true
+	}
+	section, rest, ok := strings.Cut(k, ".")
+	if !ok {
+		return false
+	}
+	lastDot := strings.LastIndexByte(rest, '.')
+	if lastDot < 0 {
+		return false
+	}
+	varName := rest[lastDot+1:]
+	switch section {
+	case "remote":
+		return varName == "push" || varName == "pushurl" || varName == "mirror"
+	case "url":
+		return varName == "pushinsteadof"
+	case "branch":
+		return varName == "pushremote"
+	default:
+		return false
+	}
 }
 
 // parseGitGlobalOptions skips git top-level options before the subcommand and
-// returns the index of the subcommand token in tokens. When blockAliases is
-// true, any `-c` or `--config-env` defining an `alias.*` key (case-insensitive)
-// or lacking its value token returns a non-empty error string.
-func parseGitGlobalOptions(tokens []string, blockAliases bool) (int, string) {
+// returns the index of the subcommand token in tokens. When blockPushConfig is
+// true, any `-c` or `--config-env` defining a push-mutating or alias key
+// (case-insensitive) or lacking its value token returns a non-empty error string.
+func parseGitGlobalOptions(tokens []string, blockPushConfig bool) (int, string) {
 	i := 0
 	for i < len(tokens) {
 		tok := tokens[i]
@@ -1325,41 +1557,41 @@ func parseGitGlobalOptions(tokens []string, blockAliases bool) (int, string) {
 		switch {
 		case tok == "-c":
 			if i+1 >= len(tokens) {
-				if blockAliases {
+				if blockPushConfig {
 					return i, "git push policy blocks incomplete git -c config flag"
 				}
 				i++
 				continue
 			}
-			if blockAliases && isGitAliasConfig(tokens[i+1]) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", tokens[i+1])
+			if blockPushConfig && isBlockedGitPushConfig(tokens[i+1]) {
+				return i, fmt.Sprintf("git push policy blocks inline git config %q", tokens[i+1])
 			}
 			i += 2
 		case strings.HasPrefix(tok, "-c") && len(tok) > 2:
 			val := tok[2:]
-			if blockAliases && isGitAliasConfig(val) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", val)
+			if blockPushConfig && isBlockedGitPushConfig(val) {
+				return i, fmt.Sprintf("git push policy blocks inline git config %q", val)
 			}
 			i++
 		case tok == "--config-env":
 			if i+1 >= len(tokens) {
-				if blockAliases {
+				if blockPushConfig {
 					return i, "git push policy blocks incomplete git --config-env flag"
 				}
 				i++
 				continue
 			}
-			if blockAliases && isGitAliasConfig(tokens[i+1]) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", tokens[i+1])
+			if blockPushConfig && isBlockedGitPushConfig(tokens[i+1]) {
+				return i, fmt.Sprintf("git push policy blocks inline git config %q", tokens[i+1])
 			}
 			i += 2
 		case strings.HasPrefix(tok, "--config-env="):
 			val := strings.TrimPrefix(tok, "--config-env=")
-			if blockAliases && (strings.TrimSpace(val) == "" || isGitAliasConfig(val)) {
-				return i, fmt.Sprintf("git push policy blocks inline git alias %q", val)
+			if blockPushConfig && (strings.TrimSpace(val) == "" || isBlockedGitPushConfig(val)) {
+				return i, fmt.Sprintf("git push policy blocks inline git config %q", val)
 			}
 			i++
-		case tok == "-C" || tok == "--git-dir" || tok == "--work-tree" || tok == "--namespace" || tok == "--super-prefix":
+		case tok == "-C" || tok == "--git-dir" || tok == "--work-tree" || tok == "--namespace" || tok == "--super-prefix" || tok == "--attr-source":
 			if i+1 < len(tokens) {
 				i += 2
 			} else {
@@ -1864,13 +2096,13 @@ func (s *Server) checkCommand(p CommandCheckParams) (policy.Decision, *Error) {
 		if refusal, blocked := branchPinnedPushRefusal(p.Command, p.AllowedPushBranch, id); blocked {
 			return refusal, nil
 		}
-		// Autonomous PR merging/closing is permanently blocked in branch-pinned auto-fix lanes.
-		if isRemotePRMutationCommand(p.Command) {
+		// Autonomous PR/issue mutations are permanently blocked in branch-pinned auto-fix lanes.
+		if reason, blocked := remotePRMutationReason(p.Command); blocked {
 			return policy.Decision{
 				Action:   policy.Deny,
 				Rule:     policy.RuleCommandNotAllowed,
 				Severity: policy.Hard,
-				Reason:   "autonomous pull request merge/close is permanently blocked under branch-pinned push policy",
+				Reason:   reason,
 				Target:   p.Command,
 				TaskID:   id,
 			}, nil
@@ -1884,11 +2116,15 @@ func (s *Server) checkCommand(p CommandCheckParams) (policy.Decision, *Error) {
 	d := cmdGate.EvaluateCommand(p.Command, scope)
 	s.recordDegraded(d.Degraded)
 
-	// Remote PR mutations (`gh pr merge` / `gh pr close`) that DevCouncil's
+	// Non-read-only `gh pr`, `gh issue`, and `gh api` commands that DevCouncil's
 	// command.remote_pr_mutation did not read, and that are not allowlisted,
-	// are upgraded to policy.Hard so Posture.demote never relaxes them.
-	if d.Action == policy.Deny && d.Rule == policy.RuleCommandNotAllowed && isRemotePRMutationCommand(p.Command) {
-		d.Severity = policy.Hard
+	// are upgraded to policy.Hard with an explicit refusal reason so
+	// Posture.demote never relaxes them.
+	if d.Action == policy.Deny && d.Rule == policy.RuleCommandNotAllowed {
+		if reason, blocked := remotePRMutationReason(p.Command); blocked {
+			d.Severity = policy.Hard
+			d.Reason = reason
+		}
 	}
 
 	// The files this command line redirects into are judged before the
@@ -2124,13 +2360,13 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 	if commandBasename(unwrapped[0]) != "git" {
 		return "", false
 	}
-	subIdx, aliasErr := parseGitGlobalOptions(unwrapped[1:], true)
-	if aliasErr != "" {
-		return aliasErr, true
+	subIdx, cfgErr := parseGitGlobalOptions(unwrapped[1:], true)
+	if cfgErr != "" {
+		return cfgErr, true
 	}
 	i := 1 + subIdx
-	if i < len(unwrappedDyn) && unwrappedDyn[i] {
-		return "Force pushes are not allowed (dynamic git subcommand).", true
+	if slices.Contains(unwrappedDyn[1:min(i+1, len(unwrappedDyn))], true) {
+		return "Force pushes are not allowed (dynamic git options or subcommand).", true
 	}
 	if i >= len(unwrapped) || unwrapped[i] != "push" {
 		return "", false
@@ -2149,9 +2385,10 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
 			switch {
-			case arg == "-f", arg == "--force",
-				arg == "--force-with-lease", strings.HasPrefix(arg, "--force-with-lease="),
-				arg == "--force-if-includes":
+			case arg == "-f",
+				matchGitLongOptionPrefix(arg, "--force", "--for", false),
+				matchGitLongOptionPrefix(arg, "--force-with-lease", "--force-w", true),
+				matchGitLongOptionPrefix(arg, "--force-if-includes", "--force-i", false):
 				return "Force pushes are not allowed.", true
 			case arg == "-o", arg == "--push-option", arg == "--repo", arg == "--receive-pack", arg == "--exec":
 				j++ // consume flag value
@@ -2173,6 +2410,23 @@ func clauseInvokesForcePush(tokens []string, dynamic []bool) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// matchGitLongOptionPrefix reports whether arg is a valid, unambiguous Git
+// long-option prefix of full (starting with at least minPrefix). When
+// allowValue is true, an attached "=..." value is stripped before matching
+// (for options such as --force-with-lease=<refname>:<expect>).
+func matchGitLongOptionPrefix(arg, full, minPrefix string, allowValue bool) bool {
+	name := arg
+	if allowValue {
+		if idx := strings.IndexByte(arg, '='); idx >= 0 {
+			name = arg[:idx]
+		}
+	}
+	return len(name) >= len(minPrefix) &&
+		len(name) <= len(full) &&
+		strings.HasPrefix(name, minPrefix) &&
+		strings.HasPrefix(full, name)
 }
 
 func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch string) (string, bool) {
@@ -2219,17 +2473,22 @@ func checkClauseBranchPinnedPush(tokens []string, dynamic []bool, allowedBranch 
 		}
 		if !afterDoubleDash && strings.HasPrefix(arg, "-") {
 			switch {
-			case arg == "-f", arg == "--force",
-				arg == "--force-with-lease", strings.HasPrefix(arg, "--force-with-lease="),
-				arg == "--force-if-includes":
+			case arg == "-f",
+				matchGitLongOptionPrefix(arg, "--force", "--for", false),
+				matchGitLongOptionPrefix(arg, "--force-with-lease", "--force-w", true),
+				matchGitLongOptionPrefix(arg, "--force-if-includes", "--force-i", false):
 				return "branch-pinned push policy blocks force push flags", true
-			case arg == "-d", arg == "--delete":
+			case arg == "-d",
+				matchGitLongOptionPrefix(arg, "--delete", "--de", false):
 				return "branch-pinned push policy blocks remote ref deletion", true
-			case arg == "--tags", arg == "--follow-tags":
+			case matchGitLongOptionPrefix(arg, "--tags", "--ta", false),
+				matchGitLongOptionPrefix(arg, "--follow-tags", "--fol", false):
 				return "branch-pinned push policy blocks tag pushes", true
-			case arg == "--all", arg == "--mirror":
+			case matchGitLongOptionPrefix(arg, "--all", "--al", false),
+				matchGitLongOptionPrefix(arg, "--branches", "--b", false),
+				matchGitLongOptionPrefix(arg, "--mirror", "--m", false):
 				return "branch-pinned push policy blocks --all and --mirror pushes", true
-			case arg == "--prune":
+			case matchGitLongOptionPrefix(arg, "--prune", "--pru", false):
 				return "branch-pinned push policy blocks --prune pushes", true
 			case arg == "-o", arg == "--push-option", arg == "--repo", arg == "--receive-pack", arg == "--exec":
 				j++ // consume flag value
