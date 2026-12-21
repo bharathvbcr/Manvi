@@ -9,10 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -66,7 +68,8 @@ func IsDriveRelative(p string) bool {
 }
 
 // IsReservedDeviceName reports whether a single path component names a Windows
-// reserved DOS device (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9),
+// reserved DOS device (CON, PRN, AUX, NUL, CONIN$, CONOUT$, CLOCK$,
+// COM0-COM9, LPT0-LPT9, and superscript COM/LPT digits ¹/²/³),
 // case-insensitively, ignoring extensions (e.g. "CON.txt"), alternate data
 // streams (e.g. "NUL::$DATA"), and trailing dots or spaces.
 func IsReservedDeviceName(component string) bool {
@@ -75,17 +78,22 @@ func IsReservedDeviceName(component string) bool {
 		base = base[:dot]
 	}
 	base = strings.TrimRight(base, " ")
-	if len(base) < 3 || len(base) > 4 {
+	if base == "" {
 		return false
 	}
 	upper := strings.ToUpper(base)
 	switch upper {
-	case "CON", "PRN", "AUX", "NUL":
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$":
 		return true
 	}
-	if len(upper) == 4 && (strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT")) {
-		d := upper[3]
-		return d >= '1' && d <= '9'
+	if strings.HasPrefix(upper, "COM") || strings.HasPrefix(upper, "LPT") {
+		suffix := upper[3:]
+		r, size := utf8.DecodeRuneInString(suffix)
+		if size > 0 && size == len(suffix) {
+			if (r >= '0' && r <= '9') || r == '\u00b9' || r == '\u00b2' || r == '\u00b3' {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -200,29 +208,96 @@ func hasUnsafeComponents(p string) bool {
 	return false
 }
 
-// StripExtendedLengthPrefix strips Windows extended-length and NT object
-// manager prefixes (`\\?\`, `//?/`, `\??\`) from p. Extended-length UNC paths
-// (`\\?\UNC\server\share`, `//?/UNC/server/share`) are rewritten to standard
-// UNC prefixes (`\\server\share`, `//server/share`).
-func StripExtendedLengthPrefix(p string) string {
+// StripNamespacePrefix strips Windows extended-length (`\\?\`), Win32 device
+// (`\\.\`), and NT object manager (`\??\`) prefixes from p, tolerating any
+// combination of forward and backward slashes. UNC variants such as
+// `\\?\UNC\server\share`, `\\.\UNC\server\share`, and `//?/UNC/server/share`
+// are rewritten to standard UNC prefixes (`\\server\share` or `//server/share`).
+func StripNamespacePrefix(p string) string {
 	trimmed := strings.TrimSpace(p)
-	for _, uncPrefix := range []string{`\\?\UNC\`, `\\?\unc\`, `//?/UNC/`, `//?/unc/`, `\??\UNC\`, `\??\unc\`} {
-		if len(trimmed) > len(uncPrefix) && strings.EqualFold(trimmed[:len(uncPrefix)], uncPrefix) {
-			if strings.HasPrefix(uncPrefix, "//") {
-				return "//" + trimmed[len(uncPrefix):]
-			}
-			return `\\` + trimmed[len(uncPrefix):]
-		}
+	if !hasWinNamespacePrefix(trimmed) {
+		return trimmed
 	}
-	for _, prefix := range []string{`\\?\`, `//?/`, `\??\`} {
-		if strings.HasPrefix(trimmed, prefix) {
-			rest := trimmed[len(prefix):]
-			if _, _, ok := SplitDrivePrefix(rest); ok {
-				return rest
-			}
+	rest := trimmed[4:]
+	if len(rest) > 4 && strings.EqualFold(rest[:3], "UNC") && isPathSep(rest[3]) {
+		if trimmed[0] == '/' {
+			return "//" + rest[4:]
 		}
+		return `\\` + rest[4:]
+	}
+	if _, _, ok := SplitDrivePrefix(rest); ok {
+		return rest
 	}
 	return trimmed
+}
+
+// StripExtendedLengthPrefix strips Windows extended-length, Win32 device, and
+// NT object manager prefixes from p. It delegates to StripNamespacePrefix.
+func StripExtendedLengthPrefix(p string) string {
+	return StripNamespacePrefix(p)
+}
+
+func isPathSep(b byte) bool {
+	return b == '/' || b == '\\'
+}
+
+func hasWinNamespacePrefix(s string) bool {
+	if len(s) < 4 || !isPathSep(s[0]) || !isPathSep(s[3]) {
+		return false
+	}
+	if isPathSep(s[1]) && (s[2] == '?' || s[2] == '.') {
+		return true
+	}
+	if s[1] == '?' && s[2] == '?' {
+		return true
+	}
+	return false
+}
+
+// CleanRelative normalizes a relative path into canonical slash-separated form
+// identically on Windows, macOS, and Linux. It replaces backslashes with
+// forward slashes before calling path.Clean, and rejects empty paths, Windows
+// drive prefixes or drive-relative paths, rooted paths, parent-directory
+// escapes (".."), "." (when allowDot is false), and any Windows path-aliasing
+// hazards detected by HasUnsafePath.
+func CleanRelative(raw string, allowDot bool) (string, error) {
+	if raw == "" {
+		return "", errors.New("winpath: relative path cannot be empty")
+	}
+	if IsDriveRelative(raw) {
+		return "", fmt.Errorf("winpath: path %q is drive-relative", raw)
+	}
+	if _, _, hasDrive := SplitDrivePrefix(raw); hasDrive {
+		return "", fmt.Errorf("winpath: path %q has a drive prefix", raw)
+	}
+	if HasUnsafePath(raw) {
+		return "", fmt.Errorf("winpath: path %q contains an unsafe Windows path component", raw)
+	}
+	normalized := strings.ReplaceAll(raw, `\`, "/")
+	if strings.HasPrefix(normalized, "/") {
+		return "", fmt.Errorf("winpath: path %q is rooted", raw)
+	}
+	cleaned := path.Clean(normalized)
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if cleaned == "" {
+		cleaned = "."
+	}
+	if cleaned == "." && !allowDot {
+		return "", fmt.Errorf("winpath: path %q resolves to current directory", raw)
+	}
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("winpath: path %q escapes relative root", raw)
+	}
+	if IsDriveRelative(cleaned) {
+		return "", fmt.Errorf("winpath: path %q is drive-relative", raw)
+	}
+	if _, _, hasDrive := SplitDrivePrefix(cleaned); hasDrive {
+		return "", fmt.Errorf("winpath: path %q has a drive prefix", raw)
+	}
+	if HasUnsafePath(cleaned) {
+		return "", fmt.Errorf("winpath: path %q contains an unsafe Windows path component", raw)
+	}
+	return cleaned, nil
 }
 
 // FoldPathOverlap reports whether two cleaned, slash-separated relative paths
