@@ -477,10 +477,34 @@ func ValidateContainerArgs(args []string) error {
 	return nil
 }
 
-// ValidateContainerMounts refuses any writable bind mount targeting, overlapping,
-// or enclosing gitCommonDir without a matching read-only overlay so container
-// workloads cannot tamper with host git hooks or repository configuration.
-func ValidateContainerMounts(mounts []string, gitCommonDir string) error {
+// ValidateContainerMounts enforces two security invariants over the final bind
+// mounts:
+//  1. When stagedRawRoots is non-empty (workspace staging is active), any bind
+//     mount (writable or read-only) whose host source equals, lies inside, or
+//     encloses any unstaged raw root is rejected so host secrets and symlinks
+//     cannot bypass staging.
+//  2. Any writable bind mount targeting, overlapping, or enclosing gitCommonDir
+//     without a matching read-only overlay is rejected so container workloads
+//     cannot tamper with host git hooks or repository configuration.
+func ValidateContainerMounts(mounts []string, gitCommonDir string, stagedRawRoots ...string) error {
+	for _, rawRoot := range stagedRawRoots {
+		trimmedRaw := strings.TrimSpace(rawRoot)
+		if trimmedRaw == "" {
+			continue
+		}
+		cleanRaw := resolveExistingPrefix(filepath.Clean(trimmedRaw))
+		for _, mount := range mounts {
+			src, _, _ := parseBindMountSpec(mount)
+			if strings.TrimSpace(src) == "" {
+				continue
+			}
+			cleanSrc := resolveExistingPrefix(filepath.Clean(src))
+			if cleanSrc == cleanRaw || isCleanedPathWithin(cleanSrc, cleanRaw) || isCleanedPathWithin(cleanRaw, cleanSrc) {
+				return fmt.Errorf("sandbox: security violation: refusing container bind mount %q referencing unstaged host root %q while staging is active", mount, cleanRaw)
+			}
+		}
+	}
+
 	if strings.TrimSpace(gitCommonDir) == "" {
 		return nil
 	}
@@ -543,27 +567,6 @@ func isPOSIXPathWithin(target, root string) bool {
 		return strings.HasPrefix(cleanTarget, "/")
 	}
 	return strings.HasPrefix(cleanTarget, cleanRoot+"/")
-}
-
-func mapHostPathToContainer(hostPath, worktreeRoot, workspaceFolder string, extraWritableRoots []string) (mountHostPath, containerPath string, ok bool) {
-	if rel, err := relPathWithin(hostPath, worktreeRoot); err == nil {
-		cleanWS := path.Clean(workspaceFolder)
-		if rel == "." {
-			return filepath.Clean(worktreeRoot), cleanWS, true
-		}
-		return filepath.Join(worktreeRoot, rel), path.Join(cleanWS, filepath.ToSlash(rel)), true
-	}
-	for _, extra := range extraWritableRoots {
-		if rel, err := relPathWithin(hostPath, extra); err == nil {
-			cleanExtra := filepath.Clean(extra)
-			if rel == "." {
-				return cleanExtra, filepath.ToSlash(cleanExtra), true
-			}
-			joined := filepath.Join(cleanExtra, rel)
-			return joined, filepath.ToSlash(joined), true
-		}
-	}
-	return "", "", false
 }
 
 func parseBindMountSpec(mount string) (src, dst string, readonly bool) {
@@ -671,25 +674,242 @@ type ContainerSpec struct {
 	// stagedWorktreeRoot is populated internally by WrapContainerCommand with
 	// the secret-free temporary staging copy of WorktreeRoot.
 	stagedWorktreeRoot string
+
+	// stagedWritableRoots maps canonical host writable root paths to their
+	// isolated secret-free staging directories, populated internally by
+	// WrapContainerCommand.
+	stagedWritableRoots map[string]string
 }
 
-type containerMountRoot struct {
-	hostRoot      string
-	realHostRoot  string
-	containerRoot string
+// plannedContainerRoot represents a single canonicalized host root and its
+// planned container bind mount (staged or direct).
+type plannedContainerRoot struct {
+	hostRoot         string
+	canonHostRoot    string
+	mountSource      string
+	canonMountSource string
+	containerRoot    string
+	readOnly         bool
+	isWorktree       bool
+	staged           bool
 }
 
-func newContainerMountRoot(hostRoot, containerRoot string) containerMountRoot {
-	cleanHost := filepath.Clean(hostRoot)
-	realHost := cleanHost
-	if resolved, err := filepath.EvalSymlinks(cleanHost); err == nil {
-		realHost = resolved
+// plannedContainerTarget maps a canonical host path into a specific planned
+// container root, giving both the container destination and the safe host bind
+// source (inside the staged directory when staging is active).
+type plannedContainerTarget struct {
+	root          plannedContainerRoot
+	rel           string
+	containerPath string
+	bindSource    string
+}
+
+// containerMountPlan is the single source of truth for workspace mounts, extra
+// writable roots, git boundary overlays, secret masks, and DenyRead/DenyWrite
+// overlays.
+type containerMountPlan struct {
+	workspaceFolder string
+	worktree        plannedContainerRoot
+	roots           []plannedContainerRoot
+}
+
+// planContainerMounts canonicalizes spec.WorktreeRoot and spec.WritableRoots,
+// collapses worktree subdirectories (and symlink aliases) into the worktree
+// root, deduplicates nested extra writable roots, and rejects parent-directory
+// overlaps that would enclose WorktreeRoot.
+func planContainerMounts(spec ContainerSpec) (*containerMountPlan, error) {
+	rawWorktree := strings.TrimSpace(spec.WorktreeRoot)
+	if rawWorktree == "" {
+		return nil, errors.New("sandbox: worktree root is required for container isolation")
 	}
-	return containerMountRoot{
-		hostRoot:      cleanHost,
-		realHostRoot:  realHost,
-		containerRoot: path.Clean(containerRoot),
+	cleanWorktree := filepath.Clean(rawWorktree)
+	canonWorktree := resolveExistingPrefix(cleanWorktree)
+
+	workspaceFolder := strings.TrimSpace(spec.WorkspaceFolder)
+	if workspaceFolder == "" {
+		workspaceFolder = "/workspace"
 	}
+	workspaceFolder = path.Clean(workspaceFolder)
+
+	stagingActive := strings.TrimSpace(spec.stagedWorktreeRoot) != ""
+	wsMountSource := cleanWorktree
+	if stagingActive {
+		wsMountSource = filepath.Clean(strings.TrimSpace(spec.stagedWorktreeRoot))
+	}
+
+	wtRoot := plannedContainerRoot{
+		hostRoot:         cleanWorktree,
+		canonHostRoot:    canonWorktree,
+		mountSource:      wsMountSource,
+		canonMountSource: resolveExistingPrefix(wsMountSource),
+		containerRoot:    workspaceFolder,
+		readOnly:         spec.ReadOnly,
+		isWorktree:       true,
+		staged:           stagingActive,
+	}
+
+	plan := &containerMountPlan{
+		workspaceFolder: workspaceFolder,
+		worktree:        wtRoot,
+		roots:           []plannedContainerRoot{wtRoot},
+	}
+
+	if spec.ReadOnly || len(spec.WritableRoots) == 0 {
+		return plan, nil
+	}
+
+	type candidateExtra struct {
+		raw   string
+		clean string
+		canon string
+	}
+	candidates := make([]candidateExtra, 0, len(spec.WritableRoots))
+	for _, rawExtra := range spec.WritableRoots {
+		trimmed := strings.TrimSpace(rawExtra)
+		if trimmed == "" {
+			continue
+		}
+		if strings.ContainsAny(trimmed, "\x00\n\r") {
+			return nil, fmt.Errorf("sandbox: container writable root %q contains invalid control characters", rawExtra)
+		}
+		cleanExtra := filepath.Clean(trimmed)
+		if !filepath.IsAbs(cleanExtra) {
+			return nil, fmt.Errorf("sandbox: container writable root %q must be an absolute path", rawExtra)
+		}
+		canonExtra := resolveExistingPrefix(cleanExtra)
+
+		// Collapse worktree root, worktree subdirectories, and symlink aliases
+		// pointing into the worktree into the primary worktree mount.
+		if canonExtra == canonWorktree || isCleanedPathWithin(canonExtra, canonWorktree) {
+			continue
+		}
+		// Reject any writable root that encloses WorktreeRoot (parent-directory
+		// overlap would expose the unstaged host worktree and its secrets).
+		if isCleanedPathWithin(canonWorktree, canonExtra) {
+			return nil, fmt.Errorf("sandbox: container writable root %q encloses worktree root %q", rawExtra, spec.WorktreeRoot)
+		}
+		// Also skip if someone explicitly passed the staged worktree path itself.
+		if stagingActive && (canonExtra == wtRoot.canonMountSource || isCleanedPathWithin(canonExtra, wtRoot.canonMountSource)) {
+			continue
+		}
+		candidates = append(candidates, candidateExtra{
+			raw:   rawExtra,
+			clean: cleanExtra,
+			canon: canonExtra,
+		})
+	}
+
+	// Sort shallowest canonical paths first so nested extra writable roots
+	// deterministically collapse into their enclosing extra root.
+	sort.Slice(candidates, func(i, j int) bool {
+		if len(candidates[i].canon) != len(candidates[j].canon) {
+			return len(candidates[i].canon) < len(candidates[j].canon)
+		}
+		if candidates[i].canon != candidates[j].canon {
+			return candidates[i].canon < candidates[j].canon
+		}
+		return candidates[i].clean < candidates[j].clean
+	})
+
+	for _, cand := range candidates {
+		// Collapse duplicates or subdirectories of an already-planned extra root.
+		covered := false
+		for _, existing := range plan.roots[1:] {
+			if cand.canon == existing.canonHostRoot || isCleanedPathWithin(cand.canon, existing.canonHostRoot) {
+				covered = true
+				break
+			}
+		}
+		if covered {
+			continue
+		}
+
+		containerDst := path.Clean(filepath.ToSlash(cand.clean))
+		if containerDst == workspaceFolder || isPOSIXPathWithin(containerDst, workspaceFolder) || isPOSIXPathWithin(workspaceFolder, containerDst) {
+			return nil, fmt.Errorf("sandbox: container writable root %q overlaps workspace destination %q", cand.raw, workspaceFolder)
+		}
+
+		mountSrc := cand.clean
+		rootStaged := false
+		if stagingActive {
+			stagedDir, ok := spec.stagedWritableRoots[cand.canon]
+			if !ok || strings.TrimSpace(stagedDir) == "" {
+				stagedDir, ok = spec.stagedWritableRoots[cand.clean]
+			}
+			if !ok || strings.TrimSpace(stagedDir) == "" {
+				return nil, fmt.Errorf("sandbox: container writable root %q is missing a staged directory while staging is active", cand.raw)
+			}
+			mountSrc = filepath.Clean(strings.TrimSpace(stagedDir))
+			rootStaged = true
+		}
+
+		plan.roots = append(plan.roots, plannedContainerRoot{
+			hostRoot:         cand.clean,
+			canonHostRoot:    cand.canon,
+			mountSource:      mountSrc,
+			canonMountSource: resolveExistingPrefix(mountSrc),
+			containerRoot:    containerDst,
+			readOnly:         false,
+			isWorktree:       false,
+			staged:           rootStaged,
+		})
+	}
+
+	return plan, nil
+}
+
+// mapMountSourceToContainer maps a host path residing within any planned
+// mountSource (staged when staging is active, raw otherwise) into its container
+// destination.
+func (p *containerMountPlan) mapMountSourceToContainer(hostPath string) (mountHostPath, containerPath string, ok bool) {
+	for _, root := range p.roots {
+		if rel, err := relPathWithin(hostPath, root.mountSource); err == nil {
+			if rel == "." {
+				return root.mountSource, root.containerRoot, true
+			}
+			return filepath.Join(root.mountSource, rel), path.Join(root.containerRoot, filepath.ToSlash(rel)), true
+		}
+	}
+	return "", "", false
+}
+
+// mapHostPath maps a canonical host path across every matching planned root.
+func (p *containerMountPlan) mapHostPath(canonHostPath string) []plannedContainerTarget {
+	var targets []plannedContainerTarget
+	for _, root := range p.roots {
+		if !isCleanedPathWithin(canonHostPath, root.canonHostRoot) {
+			continue
+		}
+		rel, err := filepath.Rel(root.canonHostRoot, canonHostPath)
+		if err != nil {
+			continue
+		}
+		cPath := root.containerRoot
+		bindSrc := root.mountSource
+		if rel != "." {
+			cPath = path.Join(root.containerRoot, filepath.ToSlash(rel))
+			bindSrc = filepath.Join(root.mountSource, rel)
+		}
+		targets = append(targets, plannedContainerTarget{
+			root:          root,
+			rel:           rel,
+			containerPath: cPath,
+			bindSource:    bindSrc,
+		})
+	}
+	return targets
+}
+
+// stagedRawHostRoots returns the canonical raw host roots for every planned
+// mount that is backed by a staged directory.
+func (p *containerMountPlan) stagedRawHostRoots() []string {
+	var raw []string
+	for _, root := range p.roots {
+		if root.staged {
+			raw = append(raw, root.canonHostRoot)
+		}
+	}
+	return raw
 }
 
 func validateContainerSecretDestination(dest string) error {
@@ -714,35 +934,36 @@ func isPOSIXPathWithinAny(p string, roots []string) bool {
 }
 
 // resolveContainerSecretPath validates a configured secret host path and maps
-// it into the container mount namespace. It fails closed on relative paths,
-// symlinks (direct or intermediate inside a mounted root), paths outside all
-// mounted roots, or paths whose container destination cannot be safely encoded
-// in OCI --mount/--volume flags.
-func resolveContainerSecretPath(rawPath string, roots []containerMountRoot) (hostClean, containerPath string, info os.FileInfo, exists bool, err error) {
+// it into every matching container destination across all planned mounts. It
+// fails closed on relative paths, symlinks (direct or intermediate inside a
+// mounted root), paths outside all mounted roots, or paths whose container
+// destination cannot be safely encoded in OCI --mount/--volume flags.
+func resolveContainerSecretPath(rawPath string, roots []plannedContainerRoot) (hostClean string, containerPaths []string, info os.FileInfo, exists bool, err error) {
 	if strings.ContainsAny(rawPath, "\x00\n\r") {
-		return "", "", nil, false, fmt.Errorf("sandbox: secret path %q contains invalid control characters", rawPath)
+		return "", nil, nil, false, fmt.Errorf("sandbox: secret path %q contains invalid control characters", rawPath)
 	}
 	cleanPath := filepath.Clean(rawPath)
 	if !filepath.IsAbs(cleanPath) {
-		return "", "", nil, false, fmt.Errorf("sandbox: secret path %q must be an absolute path", rawPath)
+		return "", nil, nil, false, fmt.Errorf("sandbox: secret path %q must be an absolute path", rawPath)
 	}
 
 	info, lErr := os.Lstat(cleanPath)
 	if lErr != nil {
 		if errors.Is(lErr, os.ErrNotExist) {
-			return cleanPath, "", nil, false, nil
+			return cleanPath, nil, nil, false, nil
 		}
-		return "", "", nil, false, fmt.Errorf("sandbox: stat secret path %q: %w", rawPath, lErr)
+		return "", nil, nil, false, fmt.Errorf("sandbox: stat secret path %q: %w", rawPath, lErr)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return "", "", nil, false, fmt.Errorf("sandbox: refusing symlink secret path %q in container overlay", rawPath)
+		return "", nil, nil, false, fmt.Errorf("sandbox: refusing symlink secret path %q in container overlay", rawPath)
 	}
 
 	realPath, eErr := filepath.EvalSymlinks(cleanPath)
 	if eErr != nil {
-		return "", "", nil, false, fmt.Errorf("sandbox: resolve secret path %q: %w", rawPath, eErr)
+		return "", nil, nil, false, fmt.Errorf("sandbox: resolve secret path %q: %w", rawPath, eErr)
 	}
 
+	seenDests := make(map[string]bool)
 	for _, root := range roots {
 		rel := ""
 		matched := false
@@ -750,8 +971,8 @@ func resolveContainerSecretPath(rawPath string, roots []containerMountRoot) (hos
 			candidate != "." && candidate != ".." && !strings.HasPrefix(candidate, ".."+string(filepath.Separator)) {
 			rel = candidate
 			matched = true
-		} else if root.realHostRoot != root.hostRoot {
-			if candidate, rErr := filepath.Rel(root.realHostRoot, cleanPath); rErr == nil &&
+		} else if root.canonHostRoot != root.hostRoot {
+			if candidate, rErr := filepath.Rel(root.canonHostRoot, cleanPath); rErr == nil &&
 				candidate != "." && candidate != ".." && !strings.HasPrefix(candidate, ".."+string(filepath.Separator)) {
 				rel = candidate
 				matched = true
@@ -761,22 +982,28 @@ func resolveContainerSecretPath(rawPath string, roots []containerMountRoot) (hos
 			continue
 		}
 
-		expectedReal := filepath.Join(root.realHostRoot, rel)
+		expectedReal := filepath.Join(root.canonHostRoot, rel)
 		if realPath != expectedReal {
-			return "", "", nil, false, fmt.Errorf("sandbox: refusing secret path %q that traverses a symlink inside mounted root %q", rawPath, root.hostRoot)
+			return "", nil, nil, false, fmt.Errorf("sandbox: refusing secret path %q that traverses a symlink inside mounted root %q", rawPath, root.hostRoot)
 		}
 
 		dest := path.Join(root.containerRoot, filepath.ToSlash(rel))
 		if err := validateContainerSecretDestination(dest); err != nil {
-			return "", "", nil, false, err
+			return "", nil, nil, false, err
 		}
 		if dest == root.containerRoot {
-			return "", "", nil, false, fmt.Errorf("sandbox: refusing secret path %q that resolves to mount root %q", rawPath, root.containerRoot)
+			return "", nil, nil, false, fmt.Errorf("sandbox: refusing secret path %q that resolves to mount root %q", rawPath, root.containerRoot)
 		}
-		return cleanPath, dest, info, true, nil
+		if !seenDests[dest] {
+			seenDests[dest] = true
+			containerPaths = append(containerPaths, dest)
+		}
 	}
 
-	return "", "", nil, false, fmt.Errorf("sandbox: secret path %q cannot be mapped into container mount namespace (outside mounted roots)", rawPath)
+	if len(containerPaths) == 0 {
+		return "", nil, nil, false, fmt.Errorf("sandbox: secret path %q cannot be mapped into container mount namespace (outside mounted roots)", rawPath)
+	}
+	return cleanPath, containerPaths, info, true, nil
 }
 
 // BuildContainerRunArgs constructs validated OCI CLI arguments for `run`.
@@ -833,45 +1060,30 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		proxyBridgeMount = fmt.Sprintf("%s:%s:ro", cleanBridge, containerProxyBridgePath)
 	}
 
-	workspaceFolder := strings.TrimSpace(spec.WorkspaceFolder)
-	if workspaceFolder == "" {
-		workspaceFolder = "/workspace"
+	plan, err := planContainerMounts(spec)
+	if err != nil {
+		return nil, err
 	}
+	workspaceFolder := plan.workspaceFolder
 
-	mountRoot := spec.WorktreeRoot
-	if strings.TrimSpace(spec.stagedWorktreeRoot) != "" {
-		mountRoot = spec.stagedWorktreeRoot
-	}
-
-	wsMode := "rw"
-	if spec.ReadOnly {
-		wsMode = "ro"
-	}
-	workspaceMount := fmt.Sprintf("%s:%s:%s", mountRoot, workspaceFolder, wsMode)
-	mounts := []string{workspaceMount}
-	mountRoots := []containerMountRoot{newContainerMountRoot(spec.WorktreeRoot, workspaceFolder)}
-
-	var extraWritableRoots []string
+	mounts := make([]string, 0, len(plan.roots))
 	var writableRoots []string
-	if !spec.ReadOnly {
-		writableRoots = append(writableRoots, mountRoot)
-		for _, extra := range dedupeSorted(spec.WritableRoots) {
-			if extra == "" || extra == spec.WorktreeRoot || extra == mountRoot {
-				continue
-			}
-			mounts = append(mounts, fmt.Sprintf("%s:%s:rw", extra, extra))
-			mountRoots = append(mountRoots, newContainerMountRoot(extra, filepath.ToSlash(filepath.Clean(extra))))
-			extraWritableRoots = append(extraWritableRoots, extra)
-			writableRoots = append(writableRoots, extra)
+	for _, root := range plan.roots {
+		mode := "rw"
+		if root.readOnly {
+			mode = "ro"
+		} else {
+			writableRoots = append(writableRoots, root.mountSource)
 		}
+		mounts = append(mounts, fmt.Sprintf("%s:%s:%s", root.mountSource, root.containerRoot, mode))
 	}
 
 	// Overlay git admin paths read-only inside the container using the shared
-	// Tier 1/Tier 2 git boundary planner. When mounting a staged workspace copy
-	// (mountRoot != spec.WorktreeRoot), .git metadata is excluded from the
+	// Tier 1/Tier 2 git boundary planner against the unified mount table. When
+	// mounting a staged workspace copy, .git metadata is excluded from the
 	// staged tree so host .git paths are not bind-mounted into workspaceFolder,
-	// while any extra writable roots and staged custom hooks directories remain
-	// protected.
+	// while any staged extra writable roots and staged custom hooks directories
+	// remain protected.
 	var tmpfsMounts []string
 	seenTmpfs := map[string]bool{}
 	if !spec.ReadOnly {
@@ -905,7 +1117,7 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 			seenMounts[m] = true
 		}
 		appendROVolume := func(hostPath string) {
-			mountHost, containerPath, ok := mapHostPathToContainer(hostPath, mountRoot, workspaceFolder, extraWritableRoots)
+			mountHost, containerPath, ok := plan.mapMountSourceToContainer(hostPath)
 			if !ok {
 				return
 			}
@@ -921,9 +1133,9 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		for _, bind := range gitPlan.ReadOnlyFileBinds {
 			appendROVolume(bind.Target)
 		}
-		if mountRoot != spec.WorktreeRoot && spec.HooksPath != "" && isPathWithin(spec.HooksPath, spec.WorktreeRoot) {
-			if rel, relErr := filepath.Rel(spec.WorktreeRoot, spec.HooksPath); relErr == nil && !strings.HasPrefix(rel, "..") {
-				stagedHooks := filepath.Join(mountRoot, rel)
+		if plan.worktree.staged && spec.HooksPath != "" && isPathWithin(spec.HooksPath, plan.worktree.canonHostRoot) {
+			if rel, relErr := relPathWithin(spec.HooksPath, plan.worktree.canonHostRoot); relErr == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+				stagedHooks := filepath.Join(plan.worktree.mountSource, rel)
 				if _, statErr := os.Lstat(stagedHooks); statErr == nil {
 					appendROVolume(stagedHooks)
 				}
@@ -931,7 +1143,7 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		}
 
 		for _, dir := range gitPlan.ReadOnlyTmpfsDirs {
-			_, containerPath, ok := mapHostPathToContainer(dir, mountRoot, workspaceFolder, extraWritableRoots)
+			_, containerPath, ok := plan.mapMountSourceToContainer(dir)
 			if !ok || seenTmpfs[containerPath] {
 				continue
 			}
@@ -940,63 +1152,66 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		}
 	}
 
+	resolveEmptyFileMaskSrc := func(targetPath string) (string, error) {
+		switch {
+		case goos == "linux":
+			return "/dev/null", nil
+		case strings.TrimSpace(spec.secretFileMaskPath) != "":
+			return spec.secretFileMaskPath, nil
+		case goos != "windows":
+			return "/dev/null", nil
+		default:
+			return "", fmt.Errorf("sandbox: masking secret file %q on %s requires an ephemeral empty host mask file (use WrapContainerCommand)", targetPath, goos)
+		}
+	}
+
 	// Mask repository secret directories with read-only empty tmpfs overlays and
-	// secret files with read-only /dev/null (or ephemeral empty file) masks,
+	// secret files with read-only /dev/null (or ephemeral empty file) masks
+	// across every matching container destination in the unified mount plan,
 	// skipping nested paths already hidden by a masked parent directory.
 	var (
 		secretTmpfsMounts   []string
-		maskedHostDirs      []string
 		maskedContainerDirs []string
 	)
 	for _, sdir := range dedupeSorted(spec.RepoSecretDirs) {
-		if isPathWithinAny(sdir, maskedHostDirs) {
-			continue
-		}
-		hostClean, dest, info, exists, sErr := resolveContainerSecretPath(sdir, mountRoots)
+		_, dests, info, exists, sErr := resolveContainerSecretPath(sdir, plan.roots)
 		if sErr != nil {
 			return nil, sErr
 		}
 		if !exists || !info.IsDir() {
 			continue
 		}
-		if isPOSIXPathWithinAny(dest, maskedContainerDirs) {
-			continue
+		for _, dest := range dests {
+			if isPOSIXPathWithinAny(dest, maskedContainerDirs) {
+				continue
+			}
+			if !seenTmpfs[dest] {
+				secretTmpfsMounts = append(secretTmpfsMounts, fmt.Sprintf("type=tmpfs,destination=%s,readonly", dest))
+				seenTmpfs[dest] = true
+			}
+			maskedContainerDirs = append(maskedContainerDirs, dest)
 		}
-		if !seenTmpfs[dest] {
-			secretTmpfsMounts = append(secretTmpfsMounts, fmt.Sprintf("type=tmpfs,destination=%s,readonly", dest))
-			seenTmpfs[dest] = true
-		}
-		maskedHostDirs = append(maskedHostDirs, hostClean)
-		maskedContainerDirs = append(maskedContainerDirs, dest)
 	}
 	maskedSecretFileDests := map[string]bool{}
 	for _, sfile := range dedupeSorted(spec.RepoSecretFiles) {
-		if isPathWithinAny(sfile, maskedHostDirs) {
-			continue
-		}
-		_, dest, info, exists, sErr := resolveContainerSecretPath(sfile, mountRoots)
+		_, dests, info, exists, sErr := resolveContainerSecretPath(sfile, plan.roots)
 		if sErr != nil {
 			return nil, sErr
 		}
 		if !exists || info.IsDir() {
 			continue
 		}
-		if isPOSIXPathWithinAny(dest, maskedContainerDirs) || maskedSecretFileDests[dest] {
-			continue
+		for _, dest := range dests {
+			if isPOSIXPathWithinAny(dest, maskedContainerDirs) || maskedSecretFileDests[dest] {
+				continue
+			}
+			maskSrc, mErr := resolveEmptyFileMaskSrc(sfile)
+			if mErr != nil {
+				return nil, mErr
+			}
+			mounts = append(mounts, fmt.Sprintf("%s:%s:ro", maskSrc, dest))
+			maskedSecretFileDests[dest] = true
 		}
-		var maskSrc string
-		switch {
-		case goos == "linux":
-			maskSrc = "/dev/null"
-		case strings.TrimSpace(spec.secretFileMaskPath) != "":
-			maskSrc = spec.secretFileMaskPath
-		case goos != "windows":
-			maskSrc = "/dev/null"
-		default:
-			return nil, fmt.Errorf("sandbox: masking secret file %q on %s requires an ephemeral empty host mask file (use WrapContainerCommand)", sfile, goos)
-		}
-		mounts = append(mounts, fmt.Sprintf("%s:%s:ro", maskSrc, dest))
-		maskedSecretFileDests[dest] = true
 	}
 
 	if proxySocketMount != "" {
@@ -1006,53 +1221,18 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		mounts = append(mounts, proxyBridgeMount)
 	}
 
-	// Enforce explicit DenyRead and DenyWrite rules inside the container.
-	// Any deny path that lies outside mounted roots, is absent/symlinked when
-	// needed for an overlay, or contains mount-option separators fails closed.
+	// Enforce explicit DenyRead and DenyWrite rules against the unified mount
+	// plan. Any deny path that lies outside mounted roots, is absent/symlinked
+	// when needed for an overlay, or contains mount-option separators fails
+	// closed. When staging is active, DenyWrite overlays bind the staged copy
+	// (or a read-only empty mask if excluded during staging), never the raw
+	// host path.
 	var denyTmpfsMounts []string
 	if len(spec.DenyRead) > 0 || len(spec.DenyWrite) > 0 {
 		homeDir, _ := os.UserHomeDir()
-		canonWorktree := resolveExistingPrefix(filepath.Clean(spec.WorktreeRoot))
-		type mountedRoot struct {
-			canonHost    string
-			containerDst string
-			readOnly     bool
-		}
-		mountedRoots := []mountedRoot{{
-			canonHost:    canonWorktree,
-			containerDst: workspaceFolder,
-			readOnly:     spec.ReadOnly,
-		}}
-		if !spec.ReadOnly {
-			for _, extra := range dedupeSorted(spec.WritableRoots) {
-				if extra == "" || extra == spec.WorktreeRoot {
-					continue
-				}
-				mountedRoots = append(mountedRoots, mountedRoot{
-					canonHost:    resolveExistingPrefix(filepath.Clean(extra)),
-					containerDst: extra,
-					readOnly:     false,
-				})
-			}
-		}
-		mapHostToContainer := func(hostPath string) (string, bool, bool) {
-			for _, mr := range mountedRoots {
-				if isCleanedPathWithin(hostPath, mr.canonHost) {
-					rel, err := filepath.Rel(mr.canonHost, hostPath)
-					if err != nil {
-						return "", false, false
-					}
-					if rel == "." {
-						return mr.containerDst, mr.readOnly, true
-					}
-					return strings.TrimRight(mr.containerDst, "/") + "/" + filepath.ToSlash(rel), mr.readOnly, true
-				}
-			}
-			return "", false, false
-		}
+		var maskedReadContainerDirs []string
+		maskedReadContainerFiles := map[string]bool{}
 
-		var maskedReadDirs []string
-		maskedReadFiles := map[string]bool{}
 		if len(spec.DenyRead) > 0 {
 			denyReadPaths, dErr := normalizeDenyPaths("deny_read", spec.DenyRead, spec.WorktreeRoot, homeDir)
 			if dErr != nil {
@@ -1062,18 +1242,20 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 				if strings.ContainsAny(p, ":,") {
 					return nil, fmt.Errorf("sandbox: container deny_read path %q contains invalid mount separator", p)
 				}
-				if p == canonWorktree {
+				if p == plan.worktree.canonHostRoot {
 					return nil, fmt.Errorf("sandbox: container backend cannot enforce deny_read on worktree root %q", p)
 				}
-				cPath, _, ok := mapHostToContainer(p)
-				if !ok {
+				targets := plan.mapHostPath(p)
+				if len(targets) == 0 {
 					return nil, fmt.Errorf("sandbox: container backend cannot enforce deny_read path %q outside mounted workspace", p)
 				}
-				if strings.ContainsAny(cPath, ":,") {
-					return nil, fmt.Errorf("sandbox: container deny_read target %q contains invalid mount separator", cPath)
-				}
-				if isPathWithinAny(p, maskedReadDirs) {
-					continue
+				for _, t := range targets {
+					if t.rel == "." {
+						return nil, fmt.Errorf("sandbox: container backend cannot enforce deny_read on mounted root %q", p)
+					}
+					if strings.ContainsAny(t.containerPath, ":,") {
+						return nil, fmt.Errorf("sandbox: container deny_read target %q contains invalid mount separator", t.containerPath)
+					}
 				}
 				info, sErr := os.Lstat(p)
 				if sErr != nil {
@@ -1082,20 +1264,29 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 				if info.Mode()&os.ModeSymlink != 0 {
 					return nil, fmt.Errorf("sandbox: container backend cannot enforce symlinked deny_read path %q", p)
 				}
-				if info.IsDir() {
-					if !seenTmpfs[cPath] {
-						denyTmpfsMounts = append(denyTmpfsMounts, cPath+":ro")
-						seenTmpfs[cPath] = true
+				for _, t := range targets {
+					if isPOSIXPathWithinAny(t.containerPath, maskedReadContainerDirs) || isPOSIXPathWithinAny(t.containerPath, maskedContainerDirs) {
+						continue
 					}
-					maskedReadDirs = append(maskedReadDirs, p)
-				} else {
-					mounts = append(mounts, fmt.Sprintf("/dev/null:%s:ro", cPath))
-					maskedReadFiles[p] = true
+					if info.IsDir() {
+						if !seenTmpfs[t.containerPath] {
+							denyTmpfsMounts = append(denyTmpfsMounts, t.containerPath+":ro")
+							seenTmpfs[t.containerPath] = true
+						}
+						maskedReadContainerDirs = append(maskedReadContainerDirs, t.containerPath)
+					} else if !maskedReadContainerFiles[t.containerPath] && !maskedSecretFileDests[t.containerPath] {
+						maskSrc, mErr := resolveEmptyFileMaskSrc(p)
+						if mErr != nil {
+							return nil, mErr
+						}
+						mounts = append(mounts, fmt.Sprintf("%s:%s:ro", maskSrc, t.containerPath))
+						maskedReadContainerFiles[t.containerPath] = true
+					}
 				}
 			}
 		}
 
-		var roWriteDirs []string
+		var roWriteContainerDirs []string
 		if len(spec.DenyWrite) > 0 {
 			denyWritePaths, dErr := normalizeDenyPaths("deny_write", spec.DenyWrite, spec.WorktreeRoot, homeDir)
 			if dErr != nil {
@@ -1105,15 +1296,14 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 				if strings.ContainsAny(p, ":,") {
 					return nil, fmt.Errorf("sandbox: container deny_write path %q contains invalid mount separator", p)
 				}
-				cPath, rootRO, ok := mapHostToContainer(p)
-				if !ok {
+				targets := plan.mapHostPath(p)
+				if len(targets) == 0 {
 					return nil, fmt.Errorf("sandbox: container backend cannot enforce deny_write path %q outside mounted workspace", p)
 				}
-				if strings.ContainsAny(cPath, ":,") {
-					return nil, fmt.Errorf("sandbox: container deny_write target %q contains invalid mount separator", cPath)
-				}
-				if rootRO || maskedReadFiles[p] || isPathWithinAny(p, maskedReadDirs) || isPathWithinAny(p, roWriteDirs) {
-					continue
+				for _, t := range targets {
+					if strings.ContainsAny(t.containerPath, ":,") {
+						return nil, fmt.Errorf("sandbox: container deny_write target %q contains invalid mount separator", t.containerPath)
+					}
 				}
 				info, sErr := os.Lstat(p)
 				if sErr != nil {
@@ -1122,15 +1312,59 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 				if info.Mode()&os.ModeSymlink != 0 {
 					return nil, fmt.Errorf("sandbox: container backend cannot enforce symlinked deny_write path %q", p)
 				}
-				mounts = append(mounts, fmt.Sprintf("%s:%s:ro", p, cPath))
-				if info.IsDir() {
-					roWriteDirs = append(roWriteDirs, p)
+				for _, t := range targets {
+					if t.root.readOnly ||
+						maskedReadContainerFiles[t.containerPath] ||
+						maskedSecretFileDests[t.containerPath] ||
+						isPOSIXPathWithinAny(t.containerPath, maskedReadContainerDirs) ||
+						isPOSIXPathWithinAny(t.containerPath, maskedContainerDirs) ||
+						isPOSIXPathWithinAny(t.containerPath, roWriteContainerDirs) {
+						continue
+					}
+
+					bindSrc := p
+					if t.root.staged {
+						bindSrc = t.bindSource
+						stagedInfo, stErr := os.Lstat(bindSrc)
+						if errors.Is(stErr, os.ErrNotExist) {
+							// Path was excluded during staging (e.g. .git or a secret).
+							// Never bind-mount the raw host path; mask read-only instead.
+							if info.IsDir() {
+								if !seenTmpfs[t.containerPath] {
+									denyTmpfsMounts = append(denyTmpfsMounts, t.containerPath+":ro")
+									seenTmpfs[t.containerPath] = true
+								}
+								roWriteContainerDirs = append(roWriteContainerDirs, t.containerPath)
+							} else {
+								maskSrc, mErr := resolveEmptyFileMaskSrc(p)
+								if mErr != nil {
+									return nil, mErr
+								}
+								mounts = append(mounts, fmt.Sprintf("%s:%s:ro", maskSrc, t.containerPath))
+							}
+							continue
+						}
+						if stErr != nil {
+							return nil, fmt.Errorf("sandbox: container backend cannot stat staged deny_write path %q: %w", p, stErr)
+						}
+						if stagedInfo.Mode()&os.ModeSymlink != 0 {
+							return nil, fmt.Errorf("sandbox: container backend cannot enforce symlinked staged deny_write path %q", p)
+						}
+						if strings.ContainsAny(bindSrc, ":,") {
+							return nil, fmt.Errorf("sandbox: container staged deny_write path %q contains invalid mount separator", bindSrc)
+						}
+					}
+
+					mounts = append(mounts, fmt.Sprintf("%s:%s:ro", bindSrc, t.containerPath))
+					if info.IsDir() {
+						roWriteContainerDirs = append(roWriteContainerDirs, t.containerPath)
+					}
 				}
 			}
 		}
 	}
 
-	if err := ValidateContainerMounts(mounts, spec.GitCommonDir); err != nil {
+	if err := ValidateContainerMounts(mounts, spec.GitCommonDir, plan.stagedRawHostRoots()...); err != nil {
 		return nil, err
 	}
 
@@ -1259,28 +1493,29 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 		spec.WorktreeRoot = filepath.Clean(spec.WorktreeRoot)
 	}
 
+	preStagePlan, err := planContainerMounts(spec)
+	if err != nil {
+		return nil, err
+	}
+
 	if spec.AutoDiscoverSecrets && len(spec.RepoSecretFiles) == 0 && len(spec.RepoSecretDirs) == 0 {
-		files, dirs, sErr := FindSecretPathsWithOptions(ctx, spec.WorktreeRoot, nil, spec.SecretWalk)
-		if sErr != nil {
-			return nil, sErr
-		}
-		if !spec.ReadOnly {
-			for _, extra := range dedupeSorted(spec.WritableRoots) {
-				if extra == "" || extra == spec.WorktreeRoot || isPathWithin(extra, spec.WorktreeRoot) {
+		var files, dirs []string
+		for _, root := range preStagePlan.roots {
+			if !root.isWorktree {
+				info, statErr := os.Stat(root.canonHostRoot)
+				if statErr != nil || !info.IsDir() {
 					continue
 				}
-				if info, statErr := os.Stat(extra); statErr == nil && info.IsDir() {
-					extraFiles, extraDirs, eErr := FindSecretPathsWithOptions(ctx, extra, nil, spec.SecretWalk)
-					if eErr != nil {
-						return nil, eErr
-					}
-					files = append(files, extraFiles...)
-					dirs = append(dirs, extraDirs...)
-				}
 			}
+			rFiles, rDirs, sErr := FindSecretPathsWithOptions(ctx, root.canonHostRoot, nil, spec.SecretWalk)
+			if sErr != nil {
+				return nil, sErr
+			}
+			files = append(files, rFiles...)
+			dirs = append(dirs, rDirs...)
 		}
-		spec.RepoSecretFiles = files
-		spec.RepoSecretDirs = dirs
+		spec.RepoSecretFiles = dedupeSorted(files)
+		spec.RepoSecretDirs = dedupeSorted(dirs)
 	}
 
 	if spec.GitDir == "" && spec.GitCommonDir == "" {
@@ -1358,6 +1593,7 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 		return nil, err
 	}
 	spec.stagedWorktreeRoot = staged.stagedDir
+	spec.stagedWritableRoots = staged.stagedWritableRootMap()
 
 	envEntries := collectContainerEnv(spec.Env, devEnv, spec.Egress.Mode)
 	var envFile *EphemeralEnvFile
@@ -1372,7 +1608,7 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 	}
 
 	var maskFile *ephemeralMaskFile
-	if runtime.GOOS != "linux" && len(spec.RepoSecretFiles) > 0 {
+	if runtime.GOOS != "linux" && (len(spec.RepoSecretFiles) > 0 || len(spec.DenyRead) > 0 || len(spec.DenyWrite) > 0) {
 		maskFile, err = createEphemeralEmptyMaskFile()
 		if err != nil {
 			_ = staged.Discard()
