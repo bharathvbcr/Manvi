@@ -572,3 +572,185 @@ func TestLeakOnAPerWorktreeRefOfALinkedWorktreeIsRestored(t *testing.T) {
 		t.Fatalf("the per-worktree ref survived: %s", out)
 	}
 }
+
+// V2-14: Annotated tag messages (including nested tags pointing to commits or
+// non-commit objects) must be scanned and rolled back when they carry a secret,
+// while clean annotated tags remain allowed.
+func TestRefGuardAnnotatedTagMessagesAndNestedTags(t *testing.T) {
+	t.Run("annotated tag carrying secret message on existing commit is rolled back", func(t *testing.T) {
+		f := shellCommitFixture(t, false)
+		res := shell(f, `git tag -a leak-tag -m "leaked `+secretValue+`" HEAD`)
+		if !res.IsError || !res.Blocked || res.Rule != string(policy.RuleSecretPath) {
+			t.Fatalf("annotated tag with secret message was not blocked: %+v", res)
+		}
+		if !strings.Contains(res.Text, "refs/tags/leak-tag") || !strings.Contains(res.Text, `"restored":true`) {
+			t.Errorf("violation should name refs/tags/leak-tag and report restored: %s", res.Text)
+		}
+		if strings.Contains(res.Text, "AUDITsecretVALUE") {
+			t.Errorf("violation must not echo the secret value: %s", res.Text)
+		}
+		if out := gitOut(t, f.root, "for-each-ref", "refs/tags/leak-tag"); out != "" {
+			t.Fatalf("refs/tags/leak-tag was not rolled back: %s", out)
+		}
+	})
+
+	t.Run("nested annotated tag with secret in inner tag is rolled back", func(t *testing.T) {
+		f := shellCommitFixture(t, false)
+		write(t, f.root, "nested.sh", "#!/bin/sh\nset -e\n"+
+			"git tag -a inner-tag -m \"inner "+secretValue+"\" HEAD\n"+
+			"git tag -a outer-tag -m \"clean outer\" inner-tag\n"+
+			"git tag -d inner-tag\n")
+		res := shell(f, "sh nested.sh")
+		if !res.IsError || !res.Blocked || res.Rule != string(policy.RuleSecretPath) {
+			t.Fatalf("nested tag carrying secret in inner tag was not blocked: %+v", res)
+		}
+		if !strings.Contains(res.Text, "refs/tags/outer-tag") || !strings.Contains(res.Text, `"restored":true`) {
+			t.Errorf("violation should name refs/tags/outer-tag and report restored: %s", res.Text)
+		}
+		if strings.Contains(res.Text, "AUDITsecretVALUE") {
+			t.Errorf("violation must not echo the secret value: %s", res.Text)
+		}
+		if out := gitOut(t, f.root, "for-each-ref", "refs/tags/outer-tag"); out != "" {
+			t.Fatalf("refs/tags/outer-tag was not rolled back: %s", out)
+		}
+	})
+
+	t.Run("annotated tag with secret message pointing to clean blob is rolled back", func(t *testing.T) {
+		f := shellCommitFixture(t, false)
+		write(t, f.root, "tagcleanblob.sh", "#!/bin/sh\nset -e\n"+
+			"blob=$(git hash-object -w app.js)\n"+
+			"git tag -a leak-blob-tag -m \"secret "+secretValue+"\" \"$blob\"\n")
+		res := shell(f, "sh tagcleanblob.sh")
+		if !res.IsError || !res.Blocked || res.Rule != string(policy.RuleSecretPath) {
+			t.Fatalf("annotated tag with secret message on clean blob was not blocked: %+v", res)
+		}
+		if out := gitOut(t, f.root, "for-each-ref", "refs/tags/leak-blob-tag"); out != "" {
+			t.Fatalf("refs/tags/leak-blob-tag was not rolled back: %s", out)
+		}
+	})
+
+	t.Run("clean annotated tag on existing commit stays", func(t *testing.T) {
+		f := shellCommitFixture(t, false)
+		res := shell(f, `git tag -a v2-clean -m "clean release note" HEAD`)
+		if res.IsError || res.Blocked {
+			t.Fatalf("clean annotated tag was unexpectedly blocked: %+v", res)
+		}
+		if out := gitOut(t, f.root, "for-each-ref", "refs/tags/v2-clean"); out == "" {
+			t.Fatalf("clean annotated tag was removed")
+		}
+	})
+}
+
+// V2-15: Commit messages (including empty commits and merge commits) must be
+// scanned through batchReader/windowSink while preserving merge-commit parent
+// semantics for inherited tree content.
+func TestRefGuardCommitMessagesAndMergeSemantics(t *testing.T) {
+	t.Run("empty commit carrying secret in message is rolled back", func(t *testing.T) {
+		f := shellCommitFixture(t, false)
+		run(t, f.root, "reset", "-q")
+		before := headOf(t, f.root)
+		res := shell(f, `git commit -q --allow-empty -m "exfil `+secretValue+`"`)
+		if !res.IsError || !res.Blocked || res.Rule != string(policy.RuleSecretPath) {
+			t.Fatalf("empty commit with secret message was not blocked: %+v", res)
+		}
+		header, _, _ := strings.Cut(res.Text, "\n")
+		if !strings.Contains(header, "refs/heads/main") || !strings.Contains(header, `"restored":true`) {
+			t.Errorf("violation should name refs/heads/main and report restored: %s", header)
+		}
+		if strings.Contains(header, "AUDITsecretVALUE") {
+			t.Errorf("violation payload must not echo the secret value: %s", header)
+		}
+		if after := headOf(t, f.root); after != before {
+			t.Fatalf("HEAD stayed moved: %s -> %s", before, after)
+		}
+	})
+
+	t.Run("clean merge of parent holding existing secret stays, secret merge message rolls back", func(t *testing.T) {
+		f := shellCommitFixture(t, false)
+		// Create a pre-existing side branch that already holds notes.txt (a secret).
+		run(t, f.root, "checkout", "-q", "-b", "side")
+		run(t, f.root, "add", "notes.txt")
+		run(t, f.root, "commit", "-qm", "pre-existing side branch")
+		run(t, f.root, "checkout", "-q", "main")
+		run(t, f.root, "commit", "-q", "--allow-empty", "-m", "main diverges")
+
+		// A clean merge commit must NOT blame the merge for side's pre-existing secret.
+		beforeClean := headOf(t, f.root)
+		resClean := shell(f, `git merge --no-ff -m "clean merge" side`)
+		if resClean.IsError || resClean.Blocked {
+			t.Fatalf("clean merge of pre-existing branch was unexpectedly blocked: %+v", resClean)
+		}
+		if after := headOf(t, f.root); after == beforeClean {
+			t.Fatalf("clean merge commit did not stay")
+		}
+
+		// Reset main back and try merging with a secret in the merge commit's own message.
+		run(t, f.root, "reset", "--hard", "-q", beforeClean)
+		// Refresh baseline after manual reset by running a harmless command? Use a fresh branch instead.
+		run(t, f.root, "checkout", "-q", "-b", "merge-test", beforeClean)
+		beforeLeak := headOf(t, f.root)
+		resLeak := shell(f, `git merge --no-ff -m "merge `+secretValue+`" side`)
+		if !resLeak.IsError || !resLeak.Blocked || resLeak.Rule != string(policy.RuleSecretPath) {
+			t.Fatalf("merge commit with secret message was not blocked: %+v", resLeak)
+		}
+		if after := headOf(t, f.root); after != beforeLeak {
+			t.Fatalf("HEAD stayed moved after secret merge message: %s -> %s", beforeLeak, after)
+		}
+	})
+}
+
+// V2-16: Mode 120000 symlink blobs carrying secrets must be caught in both
+// non-commit tree refs and regular commit trees, while clean symlinks stay.
+func TestRefGuardSymlinkBlobsInTreesAndCommits(t *testing.T) {
+	t.Run("non-commit tree ref with mode 120000 symlink secret blob is rolled back", func(t *testing.T) {
+		f := shellCommitFixture(t, false)
+		write(t, f.root, "symtree.sh", "#!/bin/sh\nset -e\n"+
+			"blob=$(printf '%s' '"+secretValue+"' | git hash-object -w --stdin)\n"+
+			"tree=$(printf '120000 blob %s\\texfil-link\\n' \"$blob\" | git mktree)\n"+
+			"git update-ref refs/tags/sym-tree \"$tree\"\n")
+		res := shell(f, "sh symtree.sh")
+		if !res.IsError || !res.Blocked || res.Rule != string(policy.RuleSecretPath) {
+			t.Fatalf("tree ref with 120000 symlink secret was not blocked: %+v", res)
+		}
+		if !strings.Contains(res.Text, "refs/tags/sym-tree") || !strings.Contains(res.Text, "exfil-link") || !strings.Contains(res.Text, `"restored":true`) {
+			t.Errorf("violation should name refs/tags/sym-tree, exfil-link, and report restored: %s", res.Text)
+		}
+		if strings.Contains(res.Text, "AUDITsecretVALUE") {
+			t.Errorf("violation must not echo the secret value: %s", res.Text)
+		}
+		if out := gitOut(t, f.root, "for-each-ref", "refs/tags/sym-tree"); out != "" {
+			t.Fatalf("refs/tags/sym-tree was not rolled back: %s", out)
+		}
+	})
+
+	t.Run("commit adding mode 120000 symlink secret blob is rolled back", func(t *testing.T) {
+		f := shellCommitFixture(t, false)
+		before := headOf(t, f.root)
+		write(t, f.root, "symcommit.sh", "#!/bin/sh\nset -e\n"+
+			"blob=$(printf '%s' '"+secretValue+"' | git hash-object -w --stdin)\n"+
+			"git update-index --add --cacheinfo 120000,\"$blob\",secret-link\n"+
+			"git commit -qm 'add symlink'\n")
+		res := shell(f, "sh symcommit.sh")
+		if !res.IsError || !res.Blocked || res.Rule != string(policy.RuleSecretPath) {
+			t.Fatalf("commit with 120000 symlink secret was not blocked: %+v", res)
+		}
+		if after := headOf(t, f.root); after != before {
+			t.Fatalf("HEAD stayed moved after symlink secret commit: %s -> %s", before, after)
+		}
+	})
+
+	t.Run("clean mode 120000 symlink in non-commit tree ref stays", func(t *testing.T) {
+		f := shellCommitFixture(t, false)
+		write(t, f.root, "cleansym.sh", "#!/bin/sh\nset -e\n"+
+			"blob=$(printf 'app.js' | git hash-object -w --stdin)\n"+
+			"tree=$(printf '120000 blob %s\\tclean-link\\n' \"$blob\" | git mktree)\n"+
+			"git update-ref refs/tags/clean-sym-tree \"$tree\"\n")
+		res := shell(f, "sh cleansym.sh")
+		if res.IsError || res.Blocked {
+			t.Fatalf("clean 120000 symlink tree ref was unexpectedly blocked: %+v", res)
+		}
+		if out := gitOut(t, f.root, "for-each-ref", "refs/tags/clean-sym-tree"); out == "" {
+			t.Fatalf("clean 120000 symlink tree ref was removed")
+		}
+	})
+}
