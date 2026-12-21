@@ -11,7 +11,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, "..");
 const WORKFLOW_PATH = path.join(ROOT, ".github/workflows/bench-gpu.yml");
 const RUN_SCRIPT = path.join(HERE, "bench-gpu-run.sh");
+const CAPTURE_SCRIPT = path.join(ROOT, "bench/capture_baselines.py");
 const MANIFEST_PATH = path.join(ROOT, "bench/baselines/gpu-live/manifest.json");
+const HOSTED_MANIFEST_PATH = path.join(ROOT, "bench/baselines/hosted-live/manifest.json");
 
 const WORKFLOW_RAW = readFileSync(WORKFLOW_PATH, "utf8");
 const WORKFLOW = WORKFLOW_RAW.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
@@ -125,6 +127,39 @@ test("bench-gpu.yml gates paid providers and competitor arms behind workflow_dis
   );
   assert.match(localJob, /if:\s*always\(\)/);
   assert.match(paidJob, /if:\s*always\(\)/);
+
+  // Paid job supports hosted-live baseline gating and --capture-baseline without weakening approval gates.
+  assert.match(paidJob, /bench\/baselines\/hosted-live\/\$\{PAID_PROVIDER\}\.json/);
+  assert.match(paidJob, /--capture-baseline/);
+  assert.doesNotMatch(WORKFLOW, /--allow-short-dry-run/, "CI workflow must never pass --allow-short-dry-run");
+  assert.doesNotMatch(WORKFLOW, /--no-coverage-audit/, "CI workflow must never pass --no-coverage-audit");
+});
+
+test("bench/baselines/hosted-live/manifest.json mirrors gpu-live/manifest.json with pending_owner_measurement and no synthetic baselines", () => {
+  assert.ok(existsSync(HOSTED_MANIFEST_PATH), "bench/baselines/hosted-live/manifest.json must exist");
+  const gpuManifest = JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
+  const hostedManifest = JSON.parse(readFileSync(HOSTED_MANIFEST_PATH, "utf8"));
+
+  assert.equal(hostedManifest.schema_version, "hosted-live-baselines.v1");
+  assert.equal(hostedManifest.tasks_expected, gpuManifest.tasks_expected);
+  assert.equal(hostedManifest.repeat_min, gpuManifest.repeat_min);
+  assert.equal(hostedManifest.approval_required, true);
+  assert.equal(hostedManifest.approval_environment, "gpu-bench-paid-approval");
+  assert.equal(hostedManifest.approval_phrase, "APPROVE-PAID-BENCH");
+  assert.deepEqual(hostedManifest.gate_thresholds, gpuManifest.gate_thresholds);
+
+  assert.deepEqual(Object.keys(hostedManifest.providers).sort(), ["anthropic", "gemini", "xai"]);
+  const hostedDir = path.dirname(HOSTED_MANIFEST_PATH);
+  for (const [prov, cfg] of Object.entries(hostedManifest.providers)) {
+    assert.ok(typeof cfg.model === "string" && cfg.model.length > 0, `${prov} must pin a default model`);
+    assert.equal(cfg.baseline_file, `${prov}.json`);
+    assert.equal(cfg.status, "pending_owner_measurement", `${prov} must remain pending_owner_measurement`);
+    assert.equal(
+      existsSync(path.join(hostedDir, cfg.baseline_file)),
+      false,
+      `no synthetic hosted baseline JSON may be committed for ${prov}`,
+    );
+  }
 });
 
 // ---------------------------------------------------------------- 3. Runner guardrails & mock-endpoint dry runs
@@ -168,6 +203,17 @@ test("bench-gpu-run.sh refuses unknown harnesses, --share-gpu, unapproved paid s
     ]);
     assert.equal(rMissingBase.status, 1);
     assert.match(rMissingBase.stderr, /FAIL-CLOSED: baseline file not found/);
+
+    // Hosted provider also fails closed when its hosted-live baseline is absent (even with --allow-paid-spend).
+    const rMissingHostedBase = run(
+      [
+        "--provider", "anthropic", "--model", "claude-sonnet-4-20250514",
+        "--allow-paid-spend", "--artifact-dir", tmp,
+      ],
+      { ANTHROPIC_API_KEY: "test-key-not-sent" },
+    );
+    assert.equal(rMissingHostedBase.status, 1);
+    assert.match(rMissingHostedBase.stderr, /FAIL-CLOSED: baseline file not found:.*hosted-live\/anthropic\.json/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -175,10 +221,11 @@ test("bench-gpu-run.sh refuses unknown harnesses, --share-gpu, unapproved paid s
 
 /**
  * Starts a local loopback HTTP server mocking Ollama, vLLM, or LM Studio.
- * @param {{ runtime: 'ollama'|'vllm'|'lm-studio', model: string, mode: 'pass'|'regress'|'unserved' }} cfg
+ * @param {{ runtime: 'ollama'|'vllm'|'lm-studio', model: string, mode: 'pass'|'regress'|'unserved'|'mixed' }} cfg
  */
 function startMockLocalServer(cfg) {
   let reqCount = 0;
+  let episodeCount = 0;
   const fixedSearch = [
     'def search_range(nums, target):',
     '    lo, hi = 0, len(nums)',
@@ -199,6 +246,13 @@ function startMockLocalServer(cfg) {
     '        else:',
     '            hi = mid',
     '    return (first, lo - 1)',
+    '',
+  ].join("\n");
+
+  const fixedSlugify = [
+    'import re',
+    'def slugify(s):',
+    '    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")',
     '',
   ].join("\n");
 
@@ -242,17 +296,26 @@ function startMockLocalServer(cfg) {
         const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
         const messages = body.messages || [];
         const toolResults = messages.filter((m) => m.role === "tool").length;
+        if (toolResults === 0) {
+          episodeCount += 1;
+        }
+        const shouldPass =
+          cfg.mode === "pass" || (cfg.mode === "mixed" && episodeCount % 2 === 1);
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        if (cfg.mode === "pass" && toolResults < 2) {
+        if (shouldPass && toolResults < 2) {
+          const isClassfix = cfg.task === "classfix";
           const toolCall =
             toolResults === 0
               ? {
                   name: "devcouncil_read_file",
-                  arguments: JSON.stringify({ path: "searchlib.py" }),
+                  arguments: JSON.stringify({ path: isClassfix ? "slugify.py" : "searchlib.py" }),
                 }
               : {
                   name: "devcouncil_write_file",
-                  arguments: JSON.stringify({ path: "searchlib.py", content: fixedSearch }),
+                  arguments: JSON.stringify({
+                    path: isClassfix ? "slugify.py" : "searchlib.py",
+                    content: isClassfix ? fixedSlugify : fixedSearch,
+                  }),
                 };
           const toolChunk = {
             id: `chatcmpl-${reqCount}`,
@@ -375,7 +438,7 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
     );
     writeFileSync(
       sweAgentBin,
-      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'sweagent 1.1.0'; exit 0; fi\nif [[ "\${1:-}" == "run" && "\${2:-}" == "--help" ]]; then echo 'Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt>'; exit 0; fi\n${peerProxyCall}\necho 'sweagent stub done'\nexit 0\n`,
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'sweagent 1.1.0'; exit 0; fi\nif [[ "\${1:-}" == "run" && "\${2:-}" == "--help" ]]; then echo 'Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt> --env.repo.path <dir>'; exit 0; fi\n${peerProxyCall}\necho 'sweagent stub done'\nexit 0\n`,
     );
     for (const b of [aiderBin, piBin, opencodeBin, openhandsBin, sweAgentBin]) {
       chmodSync(b, 0o755);
@@ -491,6 +554,65 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
         assert.ok(allPeersH2H.cells[`mock-vllm-model|${peer}`], `${peer} cell must be present in head-to-head.json`);
         assert.ok(allPeersH2H.deltas[`mock-vllm-model|${peer}`], `head-to-head.json must include paired manvi vs ${peer} delta`);
       }
+
+      // 1c. A peer emitting complete token + tool-error telemetry (opencode --format json)
+      // is eligible for gate.json while a telemetry-less peer (aider stub without proxy call) stays excluded.
+      const opencodeTelBin = path.join(tmp, "opencode-telemetry");
+      writeFileSync(
+        opencodeTelBin,
+        "#!/usr/bin/env bash\n" +
+          "if [[ \"${1:-}\" == \"--version\" ]]; then echo 'opencode 1.19.6'; exit 0; fi\n" +
+          "if [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"--help\" ]]; then echo 'Usage: opencode run --model <id> --base-url <url> --format <fmt> --max-steps <n> -- <prompt>'; exit 0; fi\n" +
+          "echo '{\"type\":\"tool_use\",\"part\":{\"type\":\"tool\",\"tool\":\"read\",\"state\":{\"status\":\"completed\"}}}'\n" +
+          "echo '{\"type\":\"step_finish\",\"part\":{\"tokens\":{\"input\":180,\"output\":40},\"cost\":0.001}}'\n" +
+          "exit 0\n",
+      );
+      chmodSync(opencodeTelBin, 0o755);
+      const aiderNoTelBin = path.join(tmp, "aider-no-telemetry");
+      writeFileSync(
+        aiderNoTelBin,
+        "#!/usr/bin/env bash\n" +
+          "if [[ \"${1:-}\" == \"--version\" ]]; then echo 'aider 0.86.1'; exit 0; fi\n" +
+          "if [[ \"${1:-}\" == \"--help\" ]]; then echo 'usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG'; exit 0; fi\n" +
+          "echo 'aider no-telemetry stub done'\n" +
+          "exit 0\n",
+      );
+      chmodSync(aiderNoTelBin, 0o755);
+      const telPeerDir = path.join(tmp, "art-telemetry-peer");
+      const rTelPeer = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", vllmPass.baseURL,
+          "--repeat", "1",
+          "--seed", "0",
+          "--harnesses", "manvi,opencode,aider",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "2",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", telPeerDir,
+          "--capture-baseline",
+          "--allow-short-dry-run",
+          "--no-coverage-audit",
+          ...extraFlags,
+        ],
+        { env: { ...baseEnv, MANVIBENCH_OPENCODE_BIN: opencodeTelBin, MANVIBENCH_AIDER_BIN: aiderNoTelBin } },
+      );
+      assert.equal(rTelPeer.status, 0, `telemetry-peer capture failed:\n${rTelPeer.stdout}\n${rTelPeer.stderr}`);
+      const telGate = JSON.parse(readFileSync(path.join(telPeerDir, "gate.json"), "utf8"));
+      assert.ok(
+        telGate.cells["mock-vllm-model|opencode"],
+        "opencode cell with complete token and tool-error telemetry must be eligible for gate.json",
+      );
+      assert.equal(
+        telGate.cells["mock-vllm-model|aider"],
+        undefined,
+        "telemetry-less aider stub must remain excluded from gate.json",
+      );
 
       // 2. Passing gate run against captured baseline.
       const passDir = path.join(tmp, "art-pass");
@@ -668,6 +790,541 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
       assert.equal(doc.provenance["mock-lms-model|manvi"].protocol.local_server_version, "0.3.14");
     } finally {
       await lmSrv.close();
+    }
+
+    // 6. Post-capture baseline validator (full --repeat 5 without --allow-short-dry-run or --no-coverage-audit):
+    // rejects zero-pass candidates, rejects degenerate all-pass candidates, and accepts mixed non-degenerate candidates.
+    const vllmZero = await startMockLocalServer({ runtime: "vllm", model: "mock-vllm-model", mode: "regress", task: "classfix" });
+    const zeroCapDir = path.join(tmp, "art-cap-zero");
+    try {
+      const rZeroCap = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", vllmZero.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", zeroCapDir,
+          "--capture-baseline",
+          ...extraFlags,
+        ],
+        { env: baseEnv },
+      );
+      assert.notEqual(rZeroCap.status, 0, "capture-baseline must reject zero-pass candidate");
+      assert.match(rZeroCap.stderr, /FAIL-CLOSED: candidate baseline rejected/);
+      assert.match(rZeroCap.stderr, /unmeasurable pass-rate headroom/);
+      assert.equal(existsSync(path.join(zeroCapDir, "baseline-candidate.json")), false);
+    } finally {
+      await vllmZero.close();
+    }
+
+    const vllmAllPass = await startMockLocalServer({ runtime: "vllm", model: "mock-vllm-model", mode: "pass", task: "classfix" });
+    const degenCapDir = path.join(tmp, "art-cap-degen");
+    try {
+      const rDegenCap = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", vllmAllPass.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", degenCapDir,
+          "--capture-baseline",
+          ...extraFlags,
+        ],
+        { env: baseEnv },
+      );
+      assert.notEqual(rDegenCap.status, 0, "capture-baseline must reject degenerate all-pass candidate");
+      assert.match(rDegenCap.stderr, /FAIL-CLOSED: candidate baseline rejected/);
+      assert.match(rDegenCap.stderr, /degenerate_intervals is non-empty/);
+      assert.equal(existsSync(path.join(degenCapDir, "baseline-candidate.json")), false);
+    } finally {
+      await vllmAllPass.close();
+    }
+
+    const vllmMixed = await startMockLocalServer({ runtime: "vllm", model: "mock-vllm-model", mode: "mixed", task: "classfix" });
+    const mixedCapDir = path.join(tmp, "art-cap-mixed");
+    try {
+      const rMixedCap = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", vllmMixed.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", mixedCapDir,
+          "--capture-baseline",
+          ...extraFlags,
+        ],
+        { env: baseEnv },
+      );
+      assert.equal(rMixedCap.status, 0, `mixed non-degenerate capture must pass:\n${rMixedCap.stdout}\n${rMixedCap.stderr}`);
+      const mixedFile = path.join(mixedCapDir, "baseline-candidate.json");
+      assert.ok(existsSync(mixedFile), "validated mixed baseline-candidate.json must be written");
+      const mixedDoc = JSON.parse(readFileSync(mixedFile, "utf8"));
+      assert.ok(mixedDoc.cells["mock-vllm-model|manvi"].mean > 0.05);
+      assert.deepEqual(mixedDoc.degenerate_intervals, {});
+      assert.notEqual(mixedDoc.coverage.skipped, true);
+    } finally {
+      await vllmMixed.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- 4. Hosted-live manifest & capture_baselines.py
+
+test("bench/baselines/hosted-live/manifest.json and bench-gpu.yml define pinned hosted defaults, episode caps, and validation", () => {
+  assert.ok(existsSync(HOSTED_MANIFEST_PATH), "bench/baselines/hosted-live/manifest.json must exist");
+  const hosted = JSON.parse(readFileSync(HOSTED_MANIFEST_PATH, "utf8"));
+  assert.equal(hosted.schema_version, "hosted-live-baselines.v1");
+  assert.equal(hosted.approval_phrase, "APPROVE-PAID-BENCH");
+  assert.equal(hosted.approval_environment, "gpu-bench-paid-approval");
+  assert.ok(hosted.max_episodes_per_run >= 1 && hosted.max_episodes_per_run <= 190);
+  assert.deepEqual(Object.keys(hosted.providers).sort(), ["anthropic", "gemini", "xai"]);
+  for (const [prov, cfg] of Object.entries(hosted.providers)) {
+    assert.ok(cfg.model && typeof cfg.model === "string", `hosted manifest must pin model for ${prov}`);
+    assert.equal(cfg.baseline_file, `${prov}.json`);
+    assert.equal(cfg.status, "pending_owner_measurement", `${prov} must remain pending_owner_measurement`);
+    assert.ok(
+      !existsSync(path.join(ROOT, "bench/baselines/hosted-live", cfg.baseline_file)),
+      `must not commit synthetic baseline bench/baselines/hosted-live/${cfg.baseline_file}`,
+    );
+  }
+  assert.match(WORKFLOW, /paid_max_episodes:/, "bench-gpu.yml must declare paid_max_episodes input");
+  assert.match(WORKFLOW, /bench\/capture_baselines\.py/, "bench-gpu.yml must validate captured baselines via bench/capture_baselines.py");
+});
+
+/**
+ * Mock local server that produces mixed pass/fail across episodes so 95% CIs
+ * are non-degenerate (lo < hi) and coverage.skipped is false.
+ */
+function startMixedMockLocalServer(cfg) {
+  let reqCount = 0;
+  let episodeIndex = 0;
+  const fixedSearch = [
+    'def search_range(nums, target):',
+    '    lo, hi = 0, len(nums)',
+    '    while lo < hi:',
+    '        mid = (lo + hi) // 2',
+    '        if nums[mid] < target:',
+    '            lo = mid + 1',
+    '        else:',
+    '            hi = mid',
+    '    first = lo',
+    '    if first >= len(nums) or nums[first] != target:',
+    '        return (-1, -1)',
+    '    lo, hi = first, len(nums)',
+    '    while lo < hi:',
+    '        mid = (lo + hi) // 2',
+    '        if nums[mid] <= target:',
+    '            lo = mid + 1',
+    '        else:',
+    '            hi = mid',
+    '    return (first, lo - 1)',
+    '',
+  ].join("\n");
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const urlPath = (req.url || "").split("?")[0];
+      if (urlPath === "/api/ps" && cfg.runtime === "ollama") {
+        const models = cfg.extraModel
+          ? [{ name: cfg.model }, { name: cfg.extraModel }]
+          : [{ name: cfg.model }];
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ models }));
+        return;
+      }
+      if (urlPath === "/api/version" && cfg.runtime === "ollama") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ version: "0.6.5" }));
+        return;
+      }
+      if (urlPath === "/v1/models") {
+        const data = cfg.extraModel
+          ? [{ id: cfg.model, max_model_len: 32768 }, { id: cfg.extraModel, max_model_len: 32768 }]
+          : [{ id: cfg.model, max_model_len: 32768 }];
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ object: "list", data }));
+        return;
+      }
+      if (urlPath === "/version" && cfg.runtime === "vllm") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ version: "0.8.2" }));
+        return;
+      }
+      if (urlPath === "/api/v1/models" && cfg.runtime === "lm-studio") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ models: [{ key: cfg.model, state: "loaded" }] }));
+        return;
+      }
+      if (urlPath === "/v1/chat/completions") {
+        reqCount += 1;
+        const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+        const messages = body.messages || [];
+        const isAiderPing = messages.length === 1 && messages[0]?.content === "__aider_stub__";
+        const toolResults = messages.filter((m) => m.role === "tool").length;
+        if (!isAiderPing && toolResults === 0) {
+          episodeIndex += 1;
+        }
+        // In mixed mode, pass on odd episodes and fail on even episodes (50% pass rate, non-degenerate CI).
+        const shouldPass = !isAiderPing && (cfg.mode === "mixed" ? (episodeIndex % 2 === 1) : false);
+        res.writeHead(200, { "Content-Type": "text/event-stream" });
+        if (shouldPass && toolResults < 2) {
+          const toolCall =
+            toolResults === 0
+              ? { name: "devcouncil_read_file", arguments: JSON.stringify({ path: "searchlib.py" }) }
+              : { name: "devcouncil_write_file", arguments: JSON.stringify({ path: "searchlib.py", content: fixedSearch }) };
+          const toolChunk = {
+            id: `chatcmpl-${reqCount}`,
+            object: "chat.completion.chunk",
+            model: cfg.model,
+            choices: [{
+              index: 0,
+              delta: {
+                role: "assistant",
+                tool_calls: [{ index: 0, id: `call-${reqCount}`, type: "function", function: toolCall }],
+              },
+              finish_reason: null,
+            }],
+          };
+          const stopChunk = {
+            id: `chatcmpl-${reqCount}`,
+            object: "chat.completion.chunk",
+            model: cfg.model,
+            choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+            usage: { prompt_tokens: 200, completion_tokens: 80, total_tokens: 280 },
+          };
+          res.write(`data: ${JSON.stringify(toolChunk)}\n\n`);
+          res.write(`data: ${JSON.stringify(stopChunk)}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+        const textChunk = {
+          id: `chatcmpl-${reqCount}`,
+          object: "chat.completion.chunk",
+          model: cfg.model,
+          choices: [{ index: 0, delta: { role: "assistant", content: "Done." }, finish_reason: null }],
+        };
+        const doneChunk = {
+          id: `chatcmpl-${reqCount}`,
+          object: "chat.completion.chunk",
+          model: cfg.model,
+          choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          usage: { prompt_tokens: 180, completion_tokens: 20, total_tokens: 200 },
+        };
+        res.write(`data: ${JSON.stringify(textChunk)}\n\n`);
+        res.write(`data: ${JSON.stringify(doneChunk)}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({
+        baseURL: `http://127.0.0.1:${addr.port}/v1`,
+        close: () => new Promise((r) => server.close(r)),
+      });
+    });
+  });
+}
+
+test("bench/capture_baselines.py handles status, sequential GPU capture, zero-pass/degenerate rejection, and hosted validation", async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "capture-baselines-test-"));
+  const binPath = path.join(tmp, "manvibench");
+  const aiderBin = path.join(tmp, "aider");
+  try {
+    // 1. --status reports 0/6 ready and --require-ready fails closed.
+    const rStatus = spawnSync("python3", [CAPTURE_SCRIPT, "--status", "--json"], { encoding: "utf8" });
+    assert.equal(rStatus.status, 0, rStatus.stderr);
+    const statusDoc = JSON.parse(rStatus.stdout);
+    assert.equal(statusDoc.total, 6);
+    assert.equal(statusDoc.ready, 0);
+    assert.equal(statusDoc.all_ready, false);
+
+    const rReqReady = spawnSync("python3", [CAPTURE_SCRIPT, "--status", "--require-ready"], { encoding: "utf8" });
+    assert.equal(rReqReady.status, 1, "--status --require-ready must exit 1 while baselines are pending");
+
+    // 2. Hosted capture guardrails: approval phrase, secret presence, and episode cap.
+    const rNoApprove = spawnSync(
+      "python3",
+      [CAPTURE_SCRIPT, "--provider", "anthropic"],
+      { encoding: "utf8", env: { ...process.env, ANTHROPIC_API_KEY: "test-key" } },
+    );
+    assert.notEqual(rNoApprove.status, 0);
+    assert.match(rNoApprove.stderr, /APPROVE-PAID-BENCH/);
+
+    const envNoKey = { ...process.env };
+    delete envNoKey.ANTHROPIC_API_KEY;
+    const rNoKey = spawnSync(
+      "python3",
+      [CAPTURE_SCRIPT, "--provider", "anthropic", "--allow-paid-spend", "--owner-approval", "APPROVE-PAID-BENCH"],
+      { encoding: "utf8", env: envNoKey },
+    );
+    assert.notEqual(rNoKey.status, 0);
+    assert.match(rNoKey.stderr, /ANTHROPIC_API_KEY/);
+
+    const rCapExceeded = spawnSync(
+      "python3",
+      [
+        CAPTURE_SCRIPT,
+        "--provider", "anthropic",
+        "--allow-paid-spend",
+        "--owner-approval", "APPROVE-PAID-BENCH",
+        "--harnesses", "manvi,aider",
+        "--repeat", "5",
+        "--max-episodes", "50",
+      ],
+      { encoding: "utf8", env: { ...process.env, ANTHROPIC_API_KEY: "test-key" } },
+    );
+    assert.notEqual(rCapExceeded.status, 0);
+    assert.match(rCapExceeded.stderr, /exceed cap/);
+
+    // 3. Hosted baseline candidate validation (--validate): valid vs zero-pass vs degenerate/skipped-coverage.
+    const validHostedPath = path.join(tmp, "hosted-valid.json");
+    const validHosted = {
+      cells: {
+        "claude-sonnet-4-20250514|manvi": {
+          n_repeats: 5, n: 20, n_usable: 20, n_starved: 0, n_unserved: 0,
+          mean: 0.75, lo: 0.60, hi: 0.90,
+        },
+      },
+      unserved_cells: {},
+      degenerate_intervals: {},
+      coverage: { skipped: false, nominal: 0.95, measured: 0.94 },
+      provenance: {},
+    };
+    writeFileSync(validHostedPath, JSON.stringify(validHosted, null, 2));
+    const rValOk = spawnSync(
+      "python3",
+      [CAPTURE_SCRIPT, "--validate", validHostedPath, "--provider", "anthropic"],
+      { encoding: "utf8" },
+    );
+    assert.equal(rValOk.status, 0, rValOk.stderr);
+
+    const zeroHostedPath = path.join(tmp, "hosted-zero.json");
+    const zeroHosted = structuredClone(validHosted);
+    zeroHosted.cells["claude-sonnet-4-20250514|manvi"].mean = 0.0;
+    zeroHosted.cells["claude-sonnet-4-20250514|manvi"].lo = 0.0;
+    zeroHosted.cells["claude-sonnet-4-20250514|manvi"].hi = 0.0;
+    zeroHosted.coverage = { skipped: true, reason: "p=0.0" };
+    writeFileSync(zeroHostedPath, JSON.stringify(zeroHosted, null, 2));
+    const rValZero = spawnSync(
+      "python3",
+      [CAPTURE_SCRIPT, "--validate", zeroHostedPath, "--provider", "anthropic"],
+      { encoding: "utf8" },
+    );
+    assert.equal(rValZero.status, 1, "zero-pass hosted candidate must be rejected");
+    assert.match(rValZero.stderr, /unmeasurable_pass_rate_baseline/);
+    assert.match(rValZero.stderr, /degenerate_interval/);
+    assert.match(rValZero.stderr, /coverage_audit_skipped/);
+
+    // 4. Sequential GPU capture across ollama, vllm, lm-studio against mock endpoints + zero-pass rejection.
+    const build = spawnSync("go", ["build", "-o", binPath, "./cmd/manvibench"], {
+      cwd: path.join(ROOT, "manvi"),
+      encoding: "utf8",
+      env: { ...process.env, CGO_ENABLED: "0" },
+    });
+    assert.equal(build.status, 0, `go build manvibench failed:\n${build.stdout}\n${build.stderr}`);
+
+    const aiderCounter = path.join(tmp, "aider-counter.txt");
+    const fixedSearchFile = path.join(tmp, "fixed-searchlib.py");
+    writeFileSync(
+      fixedSearchFile,
+      [
+        "def binary_search(nums, target):",
+        "    lo, hi = 0, len(nums) - 1",
+        "    while lo <= hi:",
+        "        mid = (lo + hi) // 2",
+        "        if nums[mid] == target:",
+        "            return mid",
+        "        if nums[mid] < target:",
+        "            lo = mid + 1",
+        "        else:",
+        "            hi = mid - 1",
+        "    return -1",
+        "",
+        "def search_range(nums, target):",
+        "    lo, hi = 0, len(nums)",
+        "    while lo < hi:",
+        "        mid = (lo + hi) // 2",
+        "        if nums[mid] < target:",
+        "            lo = mid + 1",
+        "        else:",
+        "            hi = mid",
+        "    first = lo",
+        "    if first >= len(nums) or nums[first] != target:",
+        "        return (-1, -1)",
+        "    lo, hi = first, len(nums)",
+        "    while lo < hi:",
+        "        mid = (lo + hi) // 2",
+        "        if nums[mid] <= target:",
+        "            lo = mid + 1",
+        "        else:",
+        "            hi = mid",
+        "    return (first, lo - 1)",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      aiderBin,
+      [
+        "#!/usr/bin/env bash",
+        'if [[ "${1:-}" == "--version" ]]; then echo \'aider 0.86.1\'; exit 0; fi',
+        'if [[ "${1:-}" == "--help" ]]; then echo \'usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG\'; exit 0; fi',
+        `python3 -c 'import os,urllib.request; u=os.environ.get("OPENAI_BASE_URL","").rstrip("/"); u and urllib.request.urlopen(urllib.request.Request(u+"/chat/completions", data=b"{\\"model\\":\\"mock\\",\\"stream\\":true,\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"__aider_stub__\\"}]}", headers={"Content-Type":"application/json"})).read()'`,
+        `count=0; [[ -f "${aiderCounter}" ]] && count=$(cat "${aiderCounter}"); count=$((count + 1)); echo "$count" > "${aiderCounter}"`,
+        `if (( count % 2 == 0 )) && [[ -f searchlib.py ]]; then cp "${fixedSearchFile}" searchlib.py; fi`,
+        "echo 'aider stub done'",
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(aiderBin, 0o755);
+
+    const hasBwrap = spawnSync("which", ["bwrap"]).status === 0;
+    const extraFlags = hasBwrap ? [] : ["--allow-uncontained"];
+    const env = {
+      ...process.env,
+      MANVIBENCH_AIDER_BIN: aiderBin,
+      ...(hasBwrap ? {} : { MH_UNCONTAINED_SHELL: "1" }),
+    };
+
+    // 4a. Multi-model GPU residency violation is rejected in pre-flight.
+    const vllmMulti = await startMixedMockLocalServer({
+      runtime: "vllm", model: "mock-vllm", extraModel: "second-model", mode: "mixed",
+    });
+    try {
+      const rMulti = await runAsync(
+        "python3",
+        [
+          CAPTURE_SCRIPT,
+          "--runtimes", "vllm",
+          "--base-url", `vllm=${vllmMulti.baseURL}`,
+          "--model-override", "vllm=mock-vllm",
+          "--repeat", "2",
+          "--tasks", "binsearch",
+          "--manvibench-bin", binPath,
+          "--allow-short-dry-run",
+          ...extraFlags,
+        ],
+        { env },
+      );
+      assert.notEqual(rMulti.status, 0);
+      assert.match(rMulti.stderr, /single-model GPU residency violated/);
+    } finally {
+      await vllmMulti.close();
+    }
+
+    // 4b. Zero-pass GPU capture is rejected even though manvibench exits 0.
+    const vllmZero = await startMixedMockLocalServer({
+      runtime: "vllm", model: "mock-vllm-zero", mode: "zero",
+    });
+    try {
+      const rZero = await runAsync(
+        "python3",
+        [
+          CAPTURE_SCRIPT,
+          "--runtimes", "vllm",
+          "--base-url", `vllm=${vllmZero.baseURL}`,
+          "--model-override", "vllm=mock-vllm-zero",
+          "--repeat", "2",
+          "--harnesses", "manvi",
+          "--tasks", "binsearch",
+          "--max-steps", "2",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", path.join(tmp, "art-zero"),
+          "--allow-short-dry-run",
+          ...extraFlags,
+        ],
+        { env },
+      );
+      assert.notEqual(rZero.status, 0, "zero-pass candidate must be rejected by capture_baselines.py");
+      assert.match(rZero.stderr, /unmeasurable_pass_rate_baseline/);
+    } finally {
+      await vllmZero.close();
+    }
+
+    // 4c. Sequential capture across ollama, vllm, and lm-studio with mixed pass/fail produces valid PR bundle.
+    const ollamaSrv = await startMixedMockLocalServer({ runtime: "ollama", model: "mock-ollama", mode: "mixed" });
+    const vllmSrv = await startMixedMockLocalServer({ runtime: "vllm", model: "mock-vllm", mode: "mixed" });
+    const lmsSrv = await startMixedMockLocalServer({ runtime: "lm-studio", model: "mock-lms", mode: "mixed" });
+    try {
+      const outDir = path.join(tmp, "bundle");
+      const rSeq = await runAsync(
+        "python3",
+        [
+          CAPTURE_SCRIPT,
+          "--runtimes", "ollama,vllm,lm-studio",
+          "--base-url", `ollama=${ollamaSrv.baseURL}`,
+          "--base-url", `vllm=${vllmSrv.baseURL}`,
+          "--base-url", `lm-studio=${lmsSrv.baseURL}`,
+          "--model-override", "ollama=mock-ollama",
+          "--model-override", "vllm=mock-vllm",
+          "--model-override", "lm-studio=mock-lms",
+          "--local-server-version", "lm-studio=0.3.14",
+          "--repeat", "2",
+          "--harnesses", "manvi,aider",
+          "--tasks", "binsearch",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", path.join(tmp, "art-seq"),
+          "--output-dir", outDir,
+          "--allow-short-dry-run",
+          "--json",
+          ...extraFlags,
+        ],
+        { env },
+      );
+      assert.equal(rSeq.status, 0, `sequential GPU capture failed:\n${rSeq.stdout}\n${rSeq.stderr}`);
+      const seqDoc = JSON.parse(rSeq.stdout);
+      assert.deepEqual(seqDoc.captured.map((c) => c.runtime), ["ollama", "vllm", "lm-studio"]);
+      const bundleManifest = JSON.parse(readFileSync(path.join(outDir, "gpu-live/manifest.json"), "utf8"));
+      for (const rt of ["ollama", "vllm", "lm-studio"]) {
+        assert.equal(bundleManifest.runtimes[rt].status, "measured");
+        assert.ok(existsSync(path.join(outDir, "gpu-live", `${rt}.json`)));
+      }
+    } finally {
+      await ollamaSrv.close();
+      await vllmSrv.close();
+      await lmsSrv.close();
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

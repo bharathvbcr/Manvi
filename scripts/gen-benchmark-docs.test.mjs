@@ -8,6 +8,8 @@ import {
   REPO_ROOT,
   STATIC_CLAIM_LINT_DOCS,
   assertSameSession,
+  classifyDocPath,
+  discoverDocFiles,
   discoverRuns,
   formatPrimaryWithSpread,
   formatSpread,
@@ -430,5 +432,147 @@ describe("validateComparisonClaims", () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("repo-wide doc classification and policy enforcement", () => {
+  it("classifies public, historical-frozen, preregistered-research, and rejects unclassified paths", () => {
+    assert.equal(classifyDocPath("README.md"), "public");
+    assert.equal(classifyDocPath(".github/METADATA.md"), "public");
+    assert.equal(classifyDocPath("docs/HARDENING_LEDGER.md"), "public");
+    assert.equal(classifyDocPath("docs/04-visual-architecture-guide.html"), "public");
+    assert.equal(classifyDocPath("specs/README.md"), "public");
+    assert.equal(classifyDocPath("native/README.md"), "public");
+    assert.equal(classifyDocPath("bench/README.md"), "public");
+
+    assert.equal(classifyDocPath("CHANGELOG.md"), "historical-frozen");
+    assert.equal(classifyDocPath("docs/archive/KNOWN_GAPS.md"), "historical-frozen");
+    assert.equal(classifyDocPath("docs/releases/v0.1.0.md"), "historical-frozen");
+
+    assert.equal(classifyDocPath("bench/paper/AUDIT.md"), "preregistered-research");
+    assert.equal(classifyDocPath("bench/published/20261219-run/report.md"), "preregistered-research");
+    assert.equal(classifyDocPath("bench/tasks/binsearch/TASK.md"), "preregistered-research");
+    assert.equal(classifyDocPath("bench/tasks-devmap/ext-go-semver/TASK.md"), "preregistered-research");
+    assert.equal(classifyDocPath("bench/tasks_verify_gate/go_config_merger/TASK.md"), "preregistered-research");
+    assert.equal(classifyDocPath("bench/batching/PREREG.md"), "preregistered-research");
+    assert.equal(classifyDocPath("bench/DESIGN.md"), "preregistered-research");
+    assert.equal(classifyDocPath("docs/research/claim-verification.md"), "preregistered-research");
+
+    assert.equal(classifyDocPath("unknown-dir/unclassified.md"), null);
+    assert.equal(classifyDocPath("scratch/notes.html"), null);
+    assert.equal(classifyDocPath("docs/not-a-doc.txt"), null);
+  });
+
+  it("classifies every tracked .md and .html file in the repository with zero unclassified paths", () => {
+    const files = discoverDocFiles(REPO_ROOT);
+    assert.ok(files.length >= 139, `expected at least 139 tracked doc files, got ${files.length}`);
+    const unclassified = files.filter((f) => classifyDocPath(f) === null);
+    assert.deepEqual(unclassified, [], `Unclassified doc files: ${unclassified.join(", ")}`);
+  });
+
+  it("fails run({ check: true }) on unclassified paths and automatically lints new public docs while skipping frozen/research docs", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-doc-class-"));
+    try {
+      for (const rel of ["README.md", "docs/COMPARISON.md", ...STATIC_CLAIM_LINT_DOCS]) {
+        const dst = path.join(tmp, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
+      }
+      const publishedSrc = path.join(REPO_ROOT, "bench", "published");
+      if (fs.existsSync(publishedSrc)) {
+        fs.cpSync(publishedSrc, path.join(tmp, "bench", "published"), { recursive: true });
+      }
+
+      // Frozen and preregistered docs with legacy numeric claims are skipped by policy
+      fs.writeFileSync(path.join(tmp, "CHANGELOG.md"), "# Changelog\n\n- 10x faster legacy entry.\n", "utf8");
+      fs.mkdirSync(path.join(tmp, "docs", "research"), { recursive: true });
+      fs.writeFileSync(
+        path.join(tmp, "docs", "research", "study.md"),
+        "# Study\n\nMeasured 12 ms latency in exploratory study.\n",
+        "utf8"
+      );
+      assert.equal(run({ check: true, repoRoot: tmp }).ok, true);
+
+      // Adding a new .md file outside frozen/research subtrees triggers strict claim lint automatically
+      const newDoc = path.join(tmp, "docs", "NEW_GUIDE.md");
+      fs.writeFileSync(newDoc, "# New Guide\n\nRuns in 15 ms startup latency.\n", "utf8");
+      const newDocRes = run({ check: true, repoRoot: tmp });
+      assert.equal(newDocRes.ok, false);
+      assert.match(newDocRes.message, /docs\/NEW_GUIDE\.md:3: \[unbacked-performance-claim\]/);
+      fs.rmSync(newDoc);
+
+      // Adding a file in an unclassified subtree fails with unclassified-doc-path
+      const unknownDir = path.join(tmp, "unclassified-subtree");
+      fs.mkdirSync(unknownDir, { recursive: true });
+      fs.writeFileSync(path.join(unknownDir, "notes.md"), "# Notes\n\nHarmless text.\n", "utf8");
+      const unknownRes = run({ check: true, repoRoot: tmp });
+      assert.equal(unknownRes.ok, false);
+      assert.match(unknownRes.message, /unclassified-subtree\/notes\.md:1: \[unclassified-doc-path\]/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("inline suppression directives and text/txt fence linting", () => {
+  it("allows valid operational-timer suppression for a single target line only", () => {
+    const doc = [
+      "# Native Broker",
+      "Observation reads the tree, waits 150 ms, and reads again. <!-- claim-lint-ignore: operational-timer -->",
+      "Next line still fails if it claims 15 ms startup latency.",
+      "<!-- claim-lint-ignore: operational-timer -->",
+      "Retry loop waits 200 ms before reobserving.",
+      "Line after standalone suppression still fails on 12 ms latency.",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "native/README.md");
+    assert.deepEqual(
+      violations.map((v) => ({ line: v.line, rule: v.rule })),
+      [
+        { line: 3, rule: "unbacked-performance-claim" },
+        { line: 6, rule: "unbacked-performance-claim" },
+      ]
+    );
+  });
+
+  it("rejects reasonless, empty, or unknown claim-lint-ignore directives", () => {
+    const doc = [
+      "# Notes",
+      "Waits 150 ms. <!-- claim-lint-ignore -->",
+      "Waits 150 ms. <!-- claim-lint-ignore: -->",
+      "Waits 150 ms. <!-- claim-lint-ignore: marketing-copy -->",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/NOTES.md");
+    const invalidRules = violations.filter((v) => v.rule === "invalid-claim-lint-ignore");
+    assert.deepEqual(
+      invalidRules.map((v) => v.line),
+      [2, 3, 4]
+    );
+  });
+
+  it("lints text and txt fenced blocks while still skipping bash/code fences", () => {
+    const doc = [
+      "# Metadata",
+      "```text",
+      "High-performance coding-agent harness in Go and Rust.",
+      "```",
+      "~~~txt",
+      "Achieves 10x faster startup in 12 ms.",
+      "~~~",
+      "```bash",
+      "# High-performance 12 ms claim inside bash fence is ignored",
+      "echo 'zero-allocation'",
+      "```",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, ".github/METADATA.md");
+    assert.deepEqual(
+      violations.map((v) => ({ line: v.line, rule: v.rule })),
+      [
+        { line: 3, rule: "unbacked-performance-claim" },
+        { line: 6, rule: "unbacked-performance-claim" },
+      ]
+    );
   });
 });

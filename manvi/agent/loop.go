@@ -749,6 +749,18 @@ func NewLoopContext(ctx context.Context, cfg Config, b *bus.Bus, log *session.Lo
 		}
 	}
 
+	if registry != nil && log != nil {
+		if cv := registry.ClaimVerifier(); cv != nil {
+			cv.SetTelemetrySink(func(rep tools.ClaimVerifyReport) {
+				// Strictly advisory: append to session log so ui.Project emits
+				// a wire-only ui.KindDiagnostic event without affecting model
+				// history or blocking verification verdicts.
+				rep.AdvisoryOnly = true
+				_, _ = log.Append(session.ClaimVerifyReport, rep)
+			})
+		}
+	}
+
 	// Compaction runs in the pre-step waterfall, but it does not rewrite the
 	// messages travelling through it. It appends to the log and re-derives, so
 	// what the model receives is what the log says — see agent/compaction.go
@@ -901,15 +913,17 @@ func (l *Loop) toolResultCapBytesFor(ctx context.Context) int {
 // compact plans, records and re-derives. It returns the history to send.
 //
 // On a provider that binds thinking to the history before it, a request that
-// offers tools is shrunk by the server, so this plans nothing for it (see
-// ServerSideEditing in agent/compaction.go) and only reports when even the
-// server's clearing leaves the history over budget. A client-side rewrite of an
-// earlier result would invalidate every thinking block signed after it.
+// offers tools is shrunk by the server, so this skips client-side edits while
+// EstimateAfterServerClearingFor fits within budget.Threshold() (preserving
+// ephemeral prompt caches and signed thinking). When even maximum server-side
+// clearing cannot fit under budget, it falls through into client-side Tier 1,
+// 2, and 3 compaction and eviction, and prepareHistoryContext strips any
+// invalidated signed thinking blocks via log.StripStale.
 //
 // A request on such a provider that offers no tools gets no server-side
-// clearing, so it is compacted here, and only at a turn boundary: never while
-// the last message is a tool result. The edit is then followed by the strip in
-// assembleRequest.
+// clearing, so it is compacted proactively only at a turn boundary: never while
+// the last message is a tool result, unless forced reactively after an HTTP 400
+// context-length refusal in recoverFromOverflow.
 func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	_, changed, err := l.compactPrepared(context.Background(), messages)
 	if err != nil {
@@ -930,6 +944,8 @@ func (l *Loop) compactPreparedWithMode(ctx context.Context, messages []llm.Messa
 		ctx = context.Background()
 	}
 	schemas := l.wireSchemas()
+	var cachedPrep preparedHistory
+	hasCachedPrep := false
 	if !forceClientSide {
 		if ServerSideClearing(l.cfg.Provider, schemas) {
 			prep, err := l.prepareHistoryContext(ctx, messages)
@@ -939,12 +955,16 @@ func (l *Loop) compactPreparedWithMode(ctx context.Context, messages []llm.Messa
 			if err := ctx.Err(); err != nil {
 				return preparedHistory{}, false, err
 			}
-			if err := l.reportServerSideOverflow(ctx, prep.messages, schemas); err != nil {
+			fits, err := l.fitsAfterServerClearing(ctx, prep.messages, schemas)
+			if err != nil {
 				return preparedHistory{}, false, err
 			}
-			return prep, false, nil
-		}
-		if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
+			if fits {
+				return prep, false, nil
+			}
+			cachedPrep = prep
+			hasCachedPrep = true
+		} else if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
 			prep, err := l.prepareHistoryContext(ctx, messages)
 			if err != nil {
 				return preparedHistory{}, false, err
@@ -986,12 +1006,17 @@ func (l *Loop) compactPreparedWithMode(ctx context.Context, messages []llm.Messa
 		return preparedHistory{}, false, err
 	}
 
-	planned, err := l.prepareHistoryContext(ctx, plannedRaw)
-	if err != nil {
-		return preparedHistory{}, false, err
-	}
-	if err := ctx.Err(); err != nil {
-		return preparedHistory{}, false, err
+	var planned preparedHistory
+	if hasCachedPrep && holds {
+		planned = cachedPrep
+	} else {
+		planned, err = l.prepareHistoryContext(ctx, plannedRaw)
+		if err != nil {
+			return preparedHistory{}, false, err
+		}
+		if err := ctx.Err(); err != nil {
+			return preparedHistory{}, false, err
+		}
 	}
 
 	budget := l.budgetFor(ctx)
@@ -1297,30 +1322,34 @@ func (l *Loop) commitPendingShown() {
 	}
 }
 
-// reportServerSideOverflow records the overflow the server cannot fix. The
-// server clears old tool results at its trigger, so the history can only stay
-// over budget when what remains after clearing all but the most recent tool uses
-// is still over Manvi's own threshold. That is the same condition the
-// client-side planner reports as Insufficient, and it is recorded and flagged
-// the same way.
-func (l *Loop) reportServerSideOverflow(ctx context.Context, prepared []llm.Message, schemas []llm.ToolSchema) error {
+// fitsAfterServerClearing reports whether the prepared history fits within the
+// loop's budget either as-is or after maximum server-side tool-result clearing
+// (clearing all but the most recent serverKeepToolUses tool results). When it
+// returns false, compactPrepared falls through into client-side compaction and
+// eviction rather than sending an oversized request.
+func (l *Loop) fitsAfterServerClearing(ctx context.Context, prepared []llm.Message, schemas []llm.ToolSchema) (bool, error) {
 	budget := l.budgetFor(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	textOnlyTools := llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, llm.Request{
+		Model: l.cfg.Model,
+		Tools: schemas,
+	})
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	target := CompactionTarget{
-		Provider: l.cfg.Provider,
-		Model:    l.cfg.Model,
-		TextOnlyToolHistory: llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, llm.Request{
-			Model: l.cfg.Model,
-			Tools: schemas,
-		}),
+		Provider:            l.cfg.Provider,
+		Model:               l.cfg.Model,
+		TextOnlyToolHistory: textOnlyTools,
 	}
-	if l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
-		return nil
+	threshold := budget.Threshold()
+	if l.calib.Calibrated(l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target)) <= threshold {
+		return true, nil
 	}
-	after := estimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared, target, &l.tokenCache)
-	if after <= budget.Threshold() {
-		return nil
-	}
-	return l.reportOverflow(ctx, CompactionPlan{Before: after, After: after, Insufficient: true})
+	after := l.calib.Calibrated(estimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared, target, &l.tokenCache))
+	return after <= threshold, nil
 }
 
 // reportOverflow records that history still exceeds the window after
@@ -1839,6 +1868,13 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// normal path did not already end the turn.
 	defer l.closeOpenBoundaries()
 	defer l.announceTurnEnd(ctx)
+	claimsVerified := false
+	defer func() {
+		if !claimsVerified {
+			claimsVerified = true
+			l.verifyTurnClaims(&out, runErr)
+		}
+	}()
 	currentTurn, err := l.openTurn(ctx, prompt)
 	if err != nil {
 		return Outcome{}, err
@@ -2031,7 +2067,11 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		malformedCalls := len(response.Malformed) + tally.schemaErrors
 		validCalls := max(0, len(calls)-tally.schemaErrors)
 		malformedDecision := malformedCtrl.observe(
-			validCalls, malformedCalls, l.hitOutputCap(ctx, response), l.coreToolsOnly(),
+			validCalls,
+			malformedCalls,
+			malformedRetryTools(response.Malformed, tally.schemaErrorTools),
+			l.hitOutputCap(ctx, response),
+			l.coreToolsOnly(),
 		)
 		if malformedDecision.escalateEffort {
 			tally.circling = true
@@ -2081,7 +2121,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			var retainedPinned []string
 			if malformedDecision.narrowTools {
 				before := len(l.schemas())
-				l.setTurnPinnedTools(tally.schemaErrorTools)
+				l.setTurnPinnedTools(malformedCtrl.pinnedTools())
 				l.turnCoreToolsOnly.Store(true)
 				afterSchemas := l.schemas()
 				after := len(afterSchemas)
@@ -2157,10 +2197,37 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 
 	out.ContextOverflowed = l.overflowed
 
+	if !claimsVerified {
+		claimsVerified = true
+		l.verifyTurnClaims(&out, nil)
+	}
+
 	if err := l.endTurn(); err != nil {
 		return out, err
 	}
 	return out, nil
+}
+
+// verifyTurnClaims runs advisory turn-end claim verification against the
+// turn's final assistant prose and resets the verifier's per-turn buffers so
+// probe and receipt memory stays bounded across multi-turn sessions.
+func (l *Loop) verifyTurnClaims(out *Outcome, runErr error) {
+	if l.tools == nil {
+		return
+	}
+	cv := l.tools.ClaimVerifier()
+	if cv == nil {
+		return
+	}
+	defer cv.ResetTurn()
+
+	finalText := ""
+	if out != nil {
+		finalText = out.Final.Text()
+	}
+	if runErr == nil || strings.TrimSpace(finalText) != "" || len(cv.Probes()) > 0 || len(cv.Receipts()) > 0 {
+		_ = cv.VerifyProse(finalText)
+	}
 }
 
 // endStep closes the open step in the log, recording what the step spent. A
@@ -2601,6 +2668,7 @@ type stepTally struct {
 }
 
 func (t *stepTally) recordSchemaErrorTool(name string) {
+	name = strings.TrimSpace(name)
 	if name == "" {
 		return
 	}
@@ -2610,6 +2678,27 @@ func (t *stepTally) recordSchemaErrorTool(name string) {
 		}
 	}
 	t.schemaErrorTools = append(t.schemaErrorTools, name)
+}
+
+// malformedRetryTools gathers trimmed, non-empty tool names from both
+// adapter-level response.Malformed entries and schema-validation rejections so
+// malformedController can pin every retried tool across a consecutive streak.
+func malformedRetryTools(malformed []llm.MalformedCall, schemaErrorTools []string) []string {
+	if len(malformed) == 0 && len(schemaErrorTools) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(malformed)+len(schemaErrorTools))
+	for _, m := range malformed {
+		if name := strings.TrimSpace(m.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	for _, name := range schemaErrorTools {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			names = append(names, trimmed)
+		}
+	}
+	return names
 }
 
 // dispatchCalls runs one response's tool calls, overlapping non-conflicting

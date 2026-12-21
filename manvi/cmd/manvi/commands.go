@@ -9,7 +9,9 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // dispatchEnv carries the shared runtime dependencies for every CLI command
@@ -165,310 +167,328 @@ func defaultHelp(out io.Writer, cmdName string, args []string) (bool, error) {
 	return false, nil
 }
 
-// cliCommand binds a structured clidocs.CommandSpec to its execution handler
-// in cmd/manvi so usage text, preparesRepository, subcommand dispatch, and
-// generated CLI docs share one canonical command table.
-type cliCommand struct {
-	spec clidocs.CommandSpec
-	run  func(env *dispatchEnv, cmdName string, args []string) error
+// commandLifecycle defines the explicit dispatch stages for a CLI subcommand.
+// runCommandLifecycle executes these stages in strict order:
+//  1. Default -h/--help handling (unless skipDefaultHelp is set).
+//  2. validate: parse and validate arguments before loading config or preparing
+//     the repository. Returning handled=true stops dispatch cleanly.
+//  3. env.LoadRegistry() (unless skipRegistry is set).
+//  4. prePrepare: optional read-only checks against loaded config/registries
+//     that must succeed before mutating the working tree.
+//  5. env.PrepareRepo(): executed only when the command's CommandSpec prepares
+//     the repository and stages 1–4 succeeded.
+//  6. run: execute the command body.
+type commandLifecycle struct {
+	skipDefaultHelp bool
+	skipRegistry    bool
+	validate        func(env *dispatchEnv, cmdName string, args []string) (state any, handled bool, err error)
+	prePrepare      func(env *dispatchEnv, reg *flags.Registry, state any) (any, error)
+	run             func(env *dispatchEnv, reg *flags.Registry, cmdName string, args []string, state any) error
 }
 
-var cliCommandHandlers = map[string]func(env *dispatchEnv, cmdName string, args []string) error{
-	"doctor": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if err := requireNoArgs(cmdName, args); err != nil {
-			return err
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		// Doctor is strictly read-only: never scaffold .devcouncil or mutate
-		// .gitignore. Still check the state directory so a committed symlink
-		// is reported as a finding without probing through it.
-		stateRefusal := env.stateRefusal
-		if env.lazyBoot && stateRefusal == nil {
-			stateRefusal = verifyStateDir()
-		}
-		return doctorWithState(env.ctx, env.out, reg, stateRefusal)
-	},
-	"gusset-check": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if err := requireNoArgs(cmdName, args); err != nil {
-			return err
-		}
-		if _, err := env.LoadRegistry(); err != nil {
-			return err
-		}
-		return gussetCheck(env.out)
-	},
-	"flags": func(env *dispatchEnv, _ string, args []string) error {
-		if helpRequested(args) {
-			_, err := fmt.Fprintln(env.out, flagsUsage)
-			return err
-		}
-		if len(args) == 0 || args[0] != "set" {
-			if _, err := parseShowFlagsArgs(args); err != nil {
-				return err
+type toolDispatchState struct {
+	parsed   toolArgs
+	native   *devcouncil.Registry
+	pipeline *tools.Registry
+}
+
+// cliCommand binds a structured clidocs.CommandSpec to its staged lifecycle
+// handler in cmd/manvi so usage text, preparesRepository, subcommand dispatch,
+// and generated CLI docs share one canonical command table.
+type cliCommand struct {
+	spec    clidocs.CommandSpec
+	handler *commandLifecycle
+}
+
+var cliCommandHandlers = map[string]*commandLifecycle{
+	"doctor": {
+		validate: func(_ *dispatchEnv, cmdName string, args []string) (any, bool, error) {
+			return nil, false, requireNoArgs(cmdName, args)
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, _ []string, _ any) error {
+			// Doctor is strictly read-only: never scaffold .devcouncil or mutate
+			// .gitignore. Still check the state directory so a committed symlink
+			// is reported as a finding without probing through it.
+			stateRefusal := env.stateRefusal
+			if env.lazyBoot && stateRefusal == nil {
+				stateRefusal = verifyStateDir()
 			}
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		_, err = flagsCommand(env.out, reg, args, surfaceShell)
-		return err
+			return doctorWithState(env.ctx, env.out, reg, stateRefusal)
+		},
 	},
-	"lease": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if _, err := parseLeaseArgs(args); err != nil {
-			return err
-		}
-		if _, err := env.LoadRegistry(); err != nil {
-			return err
-		}
-		if preparesRepository(env.fullArgs) {
-			if err := env.PrepareRepo(); err != nil {
-				return err
+	"gusset-check": {
+		validate: func(_ *dispatchEnv, cmdName string, args []string) (any, bool, error) {
+			return nil, false, requireNoArgs(cmdName, args)
+		},
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, _ []string, _ any) error {
+			return gussetCheck(env.out)
+		},
+	},
+	"flags": {
+		skipDefaultHelp: true,
+		validate: func(env *dispatchEnv, _ string, args []string) (any, bool, error) {
+			if helpRequested(args) {
+				_, err := fmt.Fprintln(env.out, flagsUsage)
+				return nil, true, err
 			}
-		}
-		return lease(env.ctx, env.out, args)
-	},
-	"check": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		return withGate(env.ctx, env.out, reg, args, check)
-	},
-	"allow": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		if preparesRepository(env.fullArgs) {
-			if err := env.PrepareRepo(); err != nil {
-				return err
+			if len(args) == 0 || args[0] != "set" {
+				if _, err := parseShowFlagsArgs(args); err != nil {
+					return nil, false, err
+				}
 			}
-		}
-		return withGate(env.ctx, env.out, reg, args, allow)
+			return nil, false, nil
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, args []string, _ any) error {
+			_, err := flagsCommand(env.out, reg, args, surfaceShell)
+			return err
+		},
 	},
-	"tools": func(env *dispatchEnv, _ string, args []string) error {
+	"lease": {
+		validate: func(_ *dispatchEnv, _ string, args []string) (any, bool, error) {
+			_, err := parseLeaseArgs(args)
+			return nil, false, err
+		},
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, args []string, _ any) error {
+			return lease(env.ctx, env.out, args)
+		},
+	},
+	"check": {
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, args []string, _ any) error {
+			return withGate(env.ctx, env.out, reg, args, check)
+		},
+	},
+	"allow": {
+		validate: func(_ *dispatchEnv, _ string, args []string) (any, bool, error) {
+			_, err := parseAllowArgs(args)
+			return nil, false, err
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, args []string, _ any) error {
+			return withGate(env.ctx, env.out, reg, args, allow)
+		},
+	},
+	"tools": {
 		// Deliberately excluded from defaultHelp: hosts parse stdout, so
 		// anything other than --json is refused with nothing written to stdout
 		// (TestAdvB25ToolsRefusesLookAlikeAndFormVariants).
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		return toolsCommand(env.out, reg, args)
+		skipDefaultHelp: true,
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, args []string, _ any) error {
+			return toolsCommand(env.out, reg, args)
+		},
 	},
-	"tool": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		if preparesRepository(env.fullArgs) {
-			if err := env.PrepareRepo(); err != nil {
-				return err
+	"tool": {
+		validate: func(_ *dispatchEnv, _ string, args []string) (any, bool, error) {
+			parsed, err := parseToolArgs(args)
+			if err != nil {
+				return nil, false, err
 			}
-		}
-		native, pipeline, err := nativeTools(reg)
-		if err != nil {
-			return err
-		}
-		scrubber := newArmedScrubber(nil)
-		notes := env.notes
-		if notes == nil {
-			notes = os.Stderr
-		}
-		return callCLITool(env.ctx, env.out, notes, scrubber, native, pipeline, args)
-	},
-	"providers": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if err := requireNoArgs(cmdName, args); err != nil {
-			return err
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		return showProviders(env.ctx, env.out, reg)
-	},
-	"agents": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if err := requireNoArgs(cmdName, args); err != nil {
-			return err
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		return showAgents(env.out, reg)
-	},
-	"tiers": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if err := requireNoArgs(cmdName, args); err != nil {
-			return err
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		return showTiers(env.out, reg)
-	},
-	"budget": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if _, err := env.LoadRegistry(); err != nil {
-			return err
-		}
-		return budgetCommand(env.ctx, env.out, args)
-	},
-	"use": func(env *dispatchEnv, _ string, args []string) error {
-		return runUseWithLoader(env.out, env.LoadRegistry, args, func() (*flags.Registry, error) { return newRegistry(configPath()) })
-	},
-	"local": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		return showLocal(env.ctx, env.out, reg, args)
-	},
-	"pull": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if _, err := env.LoadRegistry(); err != nil {
-			return err
-		}
-		return runQuickAction(env.ctx, env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
-	},
-	"push": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if _, err := env.LoadRegistry(); err != nil {
-			return err
-		}
-		return runQuickAction(env.ctx, env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
-	},
-	"issues": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if _, err := env.LoadRegistry(); err != nil {
-			return err
-		}
-		return runQuickAction(env.ctx, env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
-	},
-	"reflect": func(env *dispatchEnv, _ string, args []string) error {
-		return reflectCommandWithEnv(env, args)
-	},
-	"watch": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if _, err := parseWatchArgs(args); err != nil {
-			return err
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		if err := env.PrepareRepo(); err != nil {
-			return err
-		}
-		return watch(env.out, reg, args)
-	},
-	"run": func(env *dispatchEnv, _ string, args []string) error {
-		return runHeadlessWithEnv(env, args)
-	},
-	"review": func(env *dispatchEnv, _ string, args []string) error {
-		return reviewCommandWithEnv(env, args)
-	},
-	"tui": func(env *dispatchEnv, _ string, args []string) error {
-		return runTUIWithEnv(env, args)
-	},
-	"map": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if _, err := parseMapArgs(args); err != nil {
-			return err
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		if preparesRepository(env.fullArgs) {
-			if err := env.PrepareRepo(); err != nil {
-				return err
+			return parsed, false, nil
+		},
+		prePrepare: func(_ *dispatchEnv, reg *flags.Registry, state any) (any, error) {
+			parsed := state.(toolArgs)
+			native, pipeline, err := nativeTools(reg)
+			if err != nil {
+				return nil, err
 			}
-		}
-		return mapCommand(env.ctx, env.out, reg, args)
+			if !pipeline.Has(parsed.name) {
+				return nil, fmt.Errorf("no native tool %q (see: manvi tools)", parsed.name)
+			}
+			return toolDispatchState{
+				parsed:   parsed,
+				native:   native,
+				pipeline: pipeline,
+			}, nil
+		},
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, _ []string, state any) error {
+			st := state.(toolDispatchState)
+			scrubber := newArmedScrubber(nil)
+			notes := env.notes
+			if notes == nil {
+				notes = os.Stderr
+			}
+			return runParsedTool(env.ctx, env.out, notes, scrubber, st.native, st.pipeline, st.parsed, true)
+		},
 	},
-	"probe": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if _, err := parseProbeArgs(args); err != nil {
-			return err
-		}
-		reg, err := env.LoadRegistry()
-		if err != nil {
-			return err
-		}
-		return probe(env.ctx, env.out, reg, args)
+	"providers": {
+		validate: func(_ *dispatchEnv, cmdName string, args []string) (any, bool, error) {
+			return nil, false, requireNoArgs(cmdName, args)
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, _ []string, _ any) error {
+			return showProviders(env.ctx, env.out, reg)
+		},
 	},
-	"acp": func(env *dispatchEnv, _ string, args []string) error {
-		return acpCommandWithEnv(env, os.Stdin, args)
+	"agents": {
+		validate: func(_ *dispatchEnv, cmdName string, args []string) (any, bool, error) {
+			return nil, false, requireNoArgs(cmdName, args)
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, _ []string, _ any) error {
+			return showAgents(env.out, reg)
+		},
 	},
-	"serve": func(env *dispatchEnv, _ string, args []string) error {
-		return serveCommandRun(env.out, env.notes, env.LoadRegistry, args)
+	"tiers": {
+		validate: func(_ *dispatchEnv, cmdName string, args []string) (any, bool, error) {
+			return nil, false, requireNoArgs(cmdName, args)
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, _ []string, _ any) error {
+			return showTiers(env.out, reg)
+		},
 	},
-	"logo": func(env *dispatchEnv, cmdName string, args []string) error {
-		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
-			return err
-		}
-		if _, err := env.LoadRegistry(); err != nil {
-			return err
-		}
-		return showLogo(env.out, args)
+	"budget": {
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, args []string, _ any) error {
+			return budgetCommand(env.ctx, env.out, args)
+		},
 	},
-	"logs": func(env *dispatchEnv, _ string, args []string) error {
+	"use": {
+		skipDefaultHelp: true,
+		skipRegistry:    true,
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, args []string, _ any) error {
+			return runUseWithLoader(env.out, env.LoadRegistry, args, func() (*flags.Registry, error) { return newRegistry(configPath()) })
+		},
+	},
+	"local": {
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, args []string, _ any) error {
+			return showLocal(env.ctx, env.out, reg, args)
+		},
+	},
+	"pull": {
+		run: func(env *dispatchEnv, _ *flags.Registry, cmdName string, args []string, _ any) error {
+			return runQuickAction(env.ctx, env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
+		},
+	},
+	"push": {
+		run: func(env *dispatchEnv, _ *flags.Registry, cmdName string, args []string, _ any) error {
+			return runQuickAction(env.ctx, env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
+		},
+	},
+	"issues": {
+		run: func(env *dispatchEnv, _ *flags.Registry, cmdName string, args []string, _ any) error {
+			return runQuickAction(env.ctx, env.out, projectRoot(), cmdName, args, osQuickCommandRunner{})
+		},
+	},
+	"reflect": {
+		skipDefaultHelp: true,
+		validate: func(env *dispatchEnv, _ string, args []string) (any, bool, error) {
+			return validateReflectArgs(env, args)
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, _ []string, state any) error {
+			return reflectCommandOpts(env.ctx, env.out, env.notes, reg, state.(reflectOptions))
+		},
+	},
+	"watch": {
+		validate: func(_ *dispatchEnv, _ string, args []string) (any, bool, error) {
+			_, err := parseWatchArgs(args)
+			return nil, false, err
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, args []string, _ any) error {
+			return watch(env.out, reg, args)
+		},
+	},
+	"run": {
+		skipDefaultHelp: true,
+		validate: func(_ *dispatchEnv, _ string, args []string) (any, bool, error) {
+			opts, err := parseRunArgs(nil, args, os.Stdin)
+			if err != nil {
+				return nil, false, err
+			}
+			return opts, false, nil
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, _ []string, state any) error {
+			opts := state.(runOptions)
+			if opts.maxSteps == 0 {
+				opts.maxSteps = maxSteps(reg)
+			}
+			return runHeadlessOpts(env.out, env.notes, reg, opts)
+		},
+	},
+	"review": {
+		skipDefaultHelp: true,
+		skipRegistry:    true,
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, args []string, _ any) error {
+			return reviewCommandWithEnv(env, args)
+		},
+	},
+	"tui": {
+		skipDefaultHelp: true,
+		validate: func(env *dispatchEnv, _ string, args []string) (any, bool, error) {
+			opts, err := parseTUIArgs(args)
+			if err != nil {
+				return nil, false, err
+			}
+			if opts.showHelp {
+				_, writeErr := fmt.Fprint(env.out, tuiUsage)
+				return nil, true, writeErr
+			}
+			return opts, false, nil
+		},
+		run: func(_ *dispatchEnv, reg *flags.Registry, _ string, _ []string, state any) error {
+			return runTUIOpts(reg, state.(tuiOptions))
+		},
+	},
+	"map": {
+		validate: func(_ *dispatchEnv, _ string, args []string) (any, bool, error) {
+			_, err := parseMapArgs(args)
+			return nil, false, err
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, args []string, _ any) error {
+			return mapCommand(env.ctx, env.out, reg, args)
+		},
+	},
+	"probe": {
+		validate: func(_ *dispatchEnv, _ string, args []string) (any, bool, error) {
+			_, err := parseProbeArgs(args)
+			return nil, false, err
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, args []string, _ any) error {
+			return probe(env.ctx, env.out, reg, args)
+		},
+	},
+	"acp": {
+		skipDefaultHelp: true,
+		validate: func(env *dispatchEnv, _ string, args []string) (any, bool, error) {
+			opts, showHelp, err := parseACPArgs(args)
+			if err != nil {
+				return nil, false, err
+			}
+			if showHelp {
+				_, writeErr := io.WriteString(env.out, acpUsage)
+				return nil, true, writeErr
+			}
+			if !opts.stdio {
+				return nil, false, errors.New("manvi acp: only --stdio transport is supported")
+			}
+			return opts, false, nil
+		},
+		run: func(env *dispatchEnv, reg *flags.Registry, _ string, _ []string, state any) error {
+			return acpCommandOpts(os.Stdin, env.out, env.notes, reg, state.(acpOptions))
+		},
+	},
+	"serve": {
+		skipDefaultHelp: true,
+		skipRegistry:    true,
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, args []string, _ any) error {
+			return serveCommandRun(env.out, env.notes, env.LoadRegistry, args)
+		},
+	},
+	"logo": {
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, args []string, _ any) error {
+			return showLogo(env.out, args)
+		},
+	},
+	"logs": {
 		// Answered before the registry loads (see run) so it works when the
 		// configuration is what is broken; listed here so this registry stays
 		// the complete list of commands.
-		return logsCommand(env.out, args)
+		skipDefaultHelp: true,
+		skipRegistry:    true,
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, args []string, _ any) error {
+			return logsCommand(env.out, args)
+		},
 	},
-	"sandbox": func(env *dispatchEnv, _ string, args []string) error {
-		return sandboxCommandWithEnv(env, os.Stdin, args)
+	"sandbox": {
+		skipDefaultHelp: true,
+		skipRegistry:    true,
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, args []string, _ any) error {
+			return sandboxCommandWithEnv(env, os.Stdin, args)
+		},
 	},
 }
 
@@ -479,17 +499,69 @@ func buildCLICommands() []cliCommand {
 	cmds := make([]cliCommand, 0, len(specs))
 	for _, spec := range specs {
 		cmds = append(cmds, cliCommand{
-			spec: spec,
-			run:  cliCommandHandlers[spec.Name],
+			spec:    spec,
+			handler: cliCommandHandlers[spec.Name],
 		})
 	}
 	return cmds
 }
 
+func runCommandLifecycle(env *dispatchEnv, spec clidocs.CommandSpec, h *commandLifecycle, cmdName string, args []string) error {
+	if !h.skipDefaultHelp {
+		if handled, err := defaultHelp(env.out, cmdName, args); handled || err != nil {
+			return err
+		}
+	}
+
+	var state any
+	if h.validate != nil {
+		var handled bool
+		var err error
+		state, handled, err = h.validate(env, cmdName, args)
+		if handled || err != nil {
+			return err
+		}
+	}
+
+	var reg *flags.Registry
+	if !h.skipRegistry {
+		var err error
+		reg, err = env.LoadRegistry()
+		if err != nil {
+			return err
+		}
+	}
+
+	if h.prePrepare != nil {
+		var err error
+		state, err = h.prePrepare(env, reg, state)
+		if err != nil {
+			return err
+		}
+	}
+
+	if spec.Prepare != clidocs.PrepareNever && preparesRepository(env.fullArgs) {
+		if err := env.PrepareRepo(); err != nil {
+			return err
+		}
+	}
+
+	return h.run(env, reg, cmdName, args, state)
+}
+
+func dispatchTUI(env *dispatchEnv, args []string) error {
+	for _, cmd := range cliCommands {
+		if cmd.spec.Name == "tui" && cmd.handler != nil {
+			return runCommandLifecycle(env, cmd.spec, cmd.handler, "tui", args)
+		}
+	}
+	return fmt.Errorf("unknown command %q\n\n%s", "tui", usage)
+}
+
 func dispatchCommand(env *dispatchEnv, args []string) error {
 	for _, cmd := range cliCommands {
-		if cmd.spec.Matches(args[0]) && cmd.run != nil {
-			return cmd.run(env, args[0], args[1:])
+		if cmd.spec.Matches(args[0]) && cmd.handler != nil {
+			return runCommandLifecycle(env, cmd.spec, cmd.handler, args[0], args[1:])
 		}
 	}
 	return fmt.Errorf("unknown command %q\n\n%s", args[0], usage)

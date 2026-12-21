@@ -238,8 +238,8 @@ func TestDefaultPRVerifyCmdRunnerUsesOSContainmentAndFailsClosed(t *testing.T) {
 		if spec.EgressPolicy == nil || spec.EgressPolicy.Mode != sandbox.EgressDenyAll {
 			t.Errorf("expected EgressDenyAll in sandbox.WorkspaceSpec.EgressPolicy")
 		}
-		if !spec.AutoDiscoverSecrets {
-			t.Errorf("expected AutoDiscoverSecrets=true in sandbox.WorkspaceSpec")
+		if spec.SecretDiscoveryMode != sandbox.SecretDiscoveryMerge {
+			t.Errorf("expected SecretDiscoveryMode=%q in sandbox.WorkspaceSpec, got %q", sandbox.SecretDiscoveryMerge, spec.SecretDiscoveryMode)
 		}
 		return nil, errors.New("sandbox unavailable")
 	}

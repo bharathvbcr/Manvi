@@ -154,7 +154,7 @@ retain their original action ID, and post-delivery capture never repeats input.
 `workflow.Compile` owns artifact bytes and rejects duplicate keys, cycles,
 unreachable steps, duplicate output definitions and references not available on
 every incoming branch. Final steps must be observed checkpoints. `wait` uses the
-same typed predicate as `assert`, reobserves with a 200 ms command delay, and
+same typed predicate as `assert`, reobserves with a 200 ms command delay, and <!-- claim-lint-ignore: operational-timer -->
 pauses after the configured observation-attempt bound. The pure reducer contains
 no provider, driver, network or clock imports; offline replay cannot send input.
 
@@ -173,7 +173,7 @@ semantic form state, including protected values. Focus, timestamp, observation
 IDs and geometry are excluded; the native broker rechecks actionability and
 geometry. A change requests a new approval without granting or sending input:
 each `approval_changed` event advances `State.ApprovalAttempts` and consumes
-`Limits.MaxActions`, reobserving with a 200 ms delay and refocus until reaching
+`Limits.MaxActions`, reobserving with a 200 ms delay and refocus until reaching <!-- claim-lint-ignore: operational-timer -->
 the approval retry cap (`Limits.MaxApprovalRetries`, defaulting to
 `Limits.ObservationAttempts` when unset, and narrowable by overlays). Reaching
 the cap pauses and fences the broker with `state_changed` (`FailureStateChanged`)

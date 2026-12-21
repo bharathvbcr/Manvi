@@ -19,7 +19,7 @@ This document specifies the canonical repository metadata, search tags, and SEO 
 > Short, search-optimized description for the GitHub **About** section (under 350 characters):
 
 ```text
-High-performance coding-agent harness in Go and Rust — engineered for local LLMs, dual-plane process determinism, 6-rung policy safety, 59 native tools (58 with no skills) & MCP 2.0.
+Deterministic coding-agent harness in Go and Rust — engineered for local LLMs, dual-plane process isolation, 6-rung policy safety, 59 native tools (58 with no skills) & MCP 2.0.
 ```
 
 ---
@@ -55,7 +55,7 @@ dual-plane
 
 ## Social Preview & Open Graph Card
 
-- **Title**: `MANVI — Lightweight, High-Performance Coding-Agent Harness`
+- **Title**: `MANVI — Lightweight, Deterministic Coding-Agent Harness`
 - **Subtitle**: `Engineered for Local LLMs · Dual-Plane Go + Rust · 6-Rung Policy Ladder`
 - **Image**: `assets/manvi-mark.svg`
 - **Canonical URL**: `https://manvi.vbcr.dev/`

@@ -17,9 +17,15 @@ import (
 )
 
 const (
+	envCompatBinary      = "DC_COMPAT_BINARY"
 	compatProbeBudget    = 5 * time.Second
 	compatProbeOutputCap = 512 * 1024
 )
+
+// compatManifestDigest is the pinned SHA-256 hex digest of
+// schema-versions/v1.json, derived at initialization time from the embedded
+// @bharathvbcr/shared-contracts manifest (manvi/serve/contract_manifest.json).
+var compatManifestDigest = serve.CompatManifestDigest
 
 var requiredDCGrepCapabilities = []string{
 	"fixed_strings",

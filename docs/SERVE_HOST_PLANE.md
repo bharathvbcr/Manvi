@@ -79,9 +79,9 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
     "allow_same_dir": false,
     "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
-    "contract_digest": "9bc4a32a284043839edb238dc8925d1e2dba2cd7fc67904d39ce6f11d677a244",
-    "contract_manifest_digest": "c5b0578e0239c81641647ec485722632214cef39ae27b7a14bf355b039c8dbaf",
-    "contract_package_version": "1.0.0",
+    "contract_digest": "d8892027a6664eaf7bd52e7d1c99d6af64f839e219a3f23dfc1ff3b7146cd533",
+    "contract_manifest_digest": "c60484e781afa41612d4912662bb053c98dae638202adc484fde6f24d52a8a28",
+    "contract_package_version": "1.1.0",
     "governance": {
       "active_grant_count": 0,
       "degraded_checks": [],
@@ -191,9 +191,15 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
       "GOOGLE_API_KEY",
       "GROK_API_KEY",
       "LOCAL_API_KEY",
+      "MANVI_CRED_BROKER_FD",
+      "MANVI_CRED_BROKER_SOCKET",
+      "MANVI_CRED_BROKER_TOKEN",
       "MANVI_LABS_SESSION_TOKEN",
       "MANVI_PR_REVIEW_SIGNING_KEY_FILE",
       "OPENAI_API_KEY",
+      "WAYLODE_CRED_BROKER_FD",
+      "WAYLODE_CRED_BROKER_SOCKET",
+      "WAYLODE_CRED_BROKER_TOKEN",
       "XAI_API_KEY"
     ],
     "withholds_provider_credentials": true
@@ -910,7 +916,7 @@ Every failed response sets `"ok": false` and returns an `Error` object (`{code, 
 | `E_BUDGET_EXCEEDED` | `ErrBudgetExceeded` | `manvi/serve/budget_pool.go` | ErrBudgetExceeded is returned when a run or budget group has reached its configured dollar ceiling. Not retryable without raising the cap. |
 | `E_BUDGET_EXHAUSTED` | `ErrBudgetExhausted` | `manvi/serve/host_rpc.go` | ErrBudgetExhausted is the wire error code returned by the host on a budget.* reverse RPC when a pre-flight reservation would exceed a daily or per-session spend cap. Matches budget.ErrCodeBudgetExhausted. |
 | `E_BUDGET_REFUSED` | `ErrBudgetRefused` | `manvi/serve/protocol.go` | ErrBudgetRefused means a capability budget envelope or credit authorization refused the operation. |
-| `E_BUSY` | `ErrBusy` | `manvi/serve/protocol.go` | ErrBusy means the request's lane already holds as many requests as it queues. Always retryable: nothing about the request was wrong. |
+| `E_BUSY` | `ErrBusy` | `manvi/serve/protocol.go` | ErrBusy means the target lane, capacity cap, host/memory pressure gate, or paused queue refused the request. Callers should inspect Retryable, Reason, and RetryAfterMs to decide whether to back off and retry or take a remedial action (such as resuming a paused continuation queue). |
 | `E_CANCELLED` | `ErrCancelled` | `manvi/serve/protocol.go` | ErrCancelled means the host cancelled this request with serve.cancel before it finished. |
 | `E_CLOSED` | `ErrClosed` | `manvi/serve/protocol.go` | ErrClosed means the target workbench worker or subsystem has been closed and will not accept further work. |
 | `E_CONTINUE_LIMIT` | `ErrContinueLimit` | `manvi/serve/managed_continue.go` | ErrContinueLimit means the run took all the turns it was prepared for, or its saved output has no room left for the claim. Not retryable. |

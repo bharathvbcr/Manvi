@@ -301,7 +301,7 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	if isoErr != nil {
 		return nil, beforeStart(isoErr)
 	}
-	wire, err := startConnectionOverrides(ctx, program, args, cwd, mergeExtraEnv(childenv.Inherit(), options.ExtraEnv), seatOverrides, validateClaudeFrame)
+	wire, err := startConnectionOverrides(ctx, program, args, cwd, mergeExtraEnv(childenv.Inherit(), claudeExtraEnv(options)), seatOverrides, validateClaudeFrame)
 	if err != nil {
 		return nil, err
 	}
@@ -316,6 +316,20 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 		pending:      make(map[string]*claudePending),
 		seen:         make(map[string]bool),
 	}, nil
+}
+
+func claudeExtraEnv(options Options) []string {
+	baseURL := strings.TrimSpace(options.BaseURL)
+	if baseURL == "" {
+		return options.ExtraEnv
+	}
+	out := append([]string(nil), options.ExtraEnv...)
+	for _, kv := range out {
+		if k, _, ok := strings.Cut(kv, "="); ok && strings.EqualFold(strings.TrimSpace(k), "ANTHROPIC_BASE_URL") {
+			return out
+		}
+	}
+	return append(out, "ANTHROPIC_BASE_URL="+baseURL)
 }
 
 // claudeArgs is the launch line, and every flag on it is load-bearing.
@@ -1545,9 +1559,8 @@ func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string
 			return nil, Sandbox{}, sandbox.OwnerNone, err
 		}
 		settingsJSON, err := sandbox.BuildClaudeSandboxSettings(ctx, sandbox.ClaudeSandboxConfig{
-			WorktreeRoot:        cwd,
-			AutoDiscoverSecrets: true,
-			AllowedDomains:      parseAllowedDomainsEnv(),
+			WorktreeRoot:   cwd,
+			AllowedDomains: parseAllowedDomainsEnv(),
 		}, nil)
 		if err != nil {
 			return nil, Sandbox{}, sandbox.OwnerNone, err

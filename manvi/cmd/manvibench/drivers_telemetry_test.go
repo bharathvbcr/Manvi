@@ -1543,3 +1543,179 @@ func TestStatsAndBuildSummaryNullTelemetryJSONRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+func TestParseGenericCLIMetricsNestedNDJSONAndPlainTextToolFallbacks(t *testing.T) {
+	t.Run("plain text tool_calls and tool_errors fallbacks", func(t *testing.T) {
+		out := newMissingDriverOutcome()
+		stdout := "Completed run.\nprompt_tokens: 450\noutput_tokens: 90\nsteps: 3\ntool_calls: 5\ntool_errors: 2\n"
+		parseGenericCLIMetrics(stdout, "", &out)
+		if out.PromptTokensMissing || out.PromptTokens != 450 {
+			t.Errorf("PromptTokens=%d (missing=%v), want 450", out.PromptTokens, out.PromptTokensMissing)
+		}
+		if out.OutputTokensMissing || out.OutputTokens != 90 {
+			t.Errorf("OutputTokens=%d (missing=%v), want 90", out.OutputTokens, out.OutputTokensMissing)
+		}
+		if out.StepsMissing || out.Steps != 3 {
+			t.Errorf("Steps=%d (missing=%v), want 3", out.Steps, out.StepsMissing)
+		}
+		if out.ToolCallsMissing || out.ToolCalls != 5 {
+			t.Errorf("ToolCalls=%d (missing=%v), want 5", out.ToolCalls, out.ToolCallsMissing)
+		}
+		if out.ToolErrorsMissing || out.ToolErrors != 2 {
+			t.Errorf("ToolErrors=%d (missing=%v), want 2", out.ToolErrors, out.ToolErrorsMissing)
+		}
+	})
+
+	t.Run("plain text zero tool_calls and tool_errors are measured not missing", func(t *testing.T) {
+		out := newMissingDriverOutcome()
+		parseGenericCLIMetrics("tool calls = 0\ntool errors = 0\n", "", &out)
+		if out.ToolCallsMissing || out.ToolCalls != 0 {
+			t.Errorf("ToolCalls=%d (missing=%v), want 0", out.ToolCalls, out.ToolCallsMissing)
+		}
+		if out.ToolErrorsMissing || out.ToolErrors != 0 {
+			t.Errorf("ToolErrors=%d (missing=%v), want 0", out.ToolErrors, out.ToolErrorsMissing)
+		}
+	})
+
+	t.Run("nested assistant tool_calls array counts calls without fabricating zero", func(t *testing.T) {
+		out := newMissingDriverOutcome()
+		ndjson := `{"role":"assistant","tool_calls":[{"id":"c1","type":"function"},{"id":"c2","type":"function"}]}` + "\n" +
+			`{"type":"tool_result","tool_call_id":"c1","is_error":false}` + "\n" +
+			`{"type":"tool_result","tool_call_id":"c2","is_error":true}` + "\n"
+		parseGenericCLIMetrics(ndjson, "", &out)
+		if out.ToolCallsMissing || out.ToolCalls != 2 {
+			t.Errorf("ToolCalls=%d (missing=%v), want 2", out.ToolCalls, out.ToolCallsMissing)
+		}
+		if out.ToolErrorsMissing || out.ToolErrors != 1 {
+			t.Errorf("ToolErrors=%d (missing=%v), want 1", out.ToolErrors, out.ToolErrorsMissing)
+		}
+	})
+
+	t.Run("opencode nested step_finish and tool_use NDJSON events", func(t *testing.T) {
+		out := newMissingDriverOutcome()
+		ndjson := strings.Join([]string{
+			`{"type":"tool_use","part":{"type":"tool","tool":"read","state":{"status":"completed"}}}`,
+			`{"type":"tool_use","part":{"type":"tool","tool":"bash","state":{"status":"error"}}}`,
+			`{"type":"step_finish","part":{"tokens":{"input":200,"output":40},"cost":0.001}}`,
+			`{"type":"step_finish","part":{"tokens":{"input":150,"output":35},"cost":0.002}}`,
+		}, "\n")
+		parseGenericCLIMetrics(ndjson, "", &out)
+		if out.PromptTokensMissing || out.PromptTokens != 350 {
+			t.Errorf("PromptTokens=%d (missing=%v), want 350", out.PromptTokens, out.PromptTokensMissing)
+		}
+		if out.OutputTokensMissing || out.OutputTokens != 75 {
+			t.Errorf("OutputTokens=%d (missing=%v), want 75", out.OutputTokens, out.OutputTokensMissing)
+		}
+		if out.StepsMissing || out.Steps != 2 {
+			t.Errorf("Steps=%d (missing=%v), want 2", out.Steps, out.StepsMissing)
+		}
+		if out.ToolCallsMissing || out.ToolCalls != 2 {
+			t.Errorf("ToolCalls=%d (missing=%v), want 2", out.ToolCalls, out.ToolCallsMissing)
+		}
+		if out.ToolErrorsMissing || out.ToolErrors != 1 {
+			t.Errorf("ToolErrors=%d (missing=%v), want 1", out.ToolErrors, out.ToolErrorsMissing)
+		}
+		if out.CostUSDMissing || math.Abs(out.CostUSD-0.003) > 1e-9 {
+			t.Errorf("CostUSD=%v (missing=%v), want 0.003", out.CostUSD, out.CostUSDMissing)
+		}
+	})
+}
+
+func TestClaudeAndCodexDriverOptionsPropagationAndParity(t *testing.T) {
+	temp := 0.3
+	topP := 0.9
+	seed := 17
+	req := EpisodeRequest{
+		Model:       "test-model",
+		MaxSteps:    15,
+		BaseURL:     "http://127.0.0.1:8080/v1",
+		Temperature: &temp,
+		TopP:        &topP,
+		Seed:        &seed,
+	}
+
+	cOpts, cParity := claudeDriverOptions("/usr/bin/claude", "/tmp/sandbox", req)
+	if cOpts.MaxTurns != 15 {
+		t.Errorf("Claude MaxTurns = %d, want 15", cOpts.MaxTurns)
+	}
+	if cOpts.BaseURL != "http://127.0.0.1:8080/v1" {
+		t.Errorf("Claude BaseURL = %q, want http://127.0.0.1:8080/v1", cOpts.BaseURL)
+	}
+	if cOpts.Temperature == nil || *cOpts.Temperature != 0.3 || cOpts.TopP == nil || *cOpts.TopP != 0.9 || cOpts.Seed == nil || *cOpts.Seed != 17 {
+		t.Errorf("Claude sampling options not propagated: temp=%v topP=%v seed=%v", cOpts.Temperature, cOpts.TopP, cOpts.Seed)
+	}
+	if !slices.Equal(cParity.Forwarded, []string{"base_url", "json_output", "max_steps"}) {
+		t.Errorf("Claude parity.Forwarded = %v, want [base_url json_output max_steps]", cParity.Forwarded)
+	}
+	if !slices.Equal(cParity.Unsupported, []string{"seed", "temperature", "top_p"}) {
+		t.Errorf("Claude parity.Unsupported = %v, want [seed temperature top_p]", cParity.Unsupported)
+	}
+
+	xOpts, xParity := codexDriverOptions("/usr/bin/codex", "/tmp/sandbox", req)
+	if xOpts.MaxTurns != 15 {
+		t.Errorf("Codex MaxTurns = %d, want 15", xOpts.MaxTurns)
+	}
+	if xOpts.BaseURL != "http://127.0.0.1:8080/v1" {
+		t.Errorf("Codex BaseURL = %q, want http://127.0.0.1:8080/v1", xOpts.BaseURL)
+	}
+	if xOpts.Temperature == nil || *xOpts.Temperature != 0.3 || xOpts.TopP == nil || *xOpts.TopP != 0.9 || xOpts.Seed == nil || *xOpts.Seed != 17 {
+		t.Errorf("Codex sampling options not propagated: temp=%v topP=%v seed=%v", xOpts.Temperature, xOpts.TopP, xOpts.Seed)
+	}
+	if !slices.Equal(xParity.Forwarded, []string{"base_url", "json_output", "max_steps"}) {
+		t.Errorf("Codex parity.Forwarded = %v, want [base_url json_output max_steps]", xParity.Forwarded)
+	}
+	if !slices.Equal(xParity.Unsupported, []string{"seed", "temperature", "top_p"}) {
+		t.Errorf("Codex parity.Unsupported = %v, want [seed temperature top_p]", xParity.Unsupported)
+	}
+}
+
+func TestPeerDriverDisclosesUnsupportedParametersWhenOptionalFlagsAbsent(t *testing.T) {
+	temp := 0.1
+	topP := 0.8
+	seed := 9
+	tmp := t.TempDir()
+	argsLog := filepath.Join(tmp, "args.txt")
+	bin := writeShFake(t, filepath.Join(tmp, "fake-opencode"),
+		"#!/bin/sh\n"+
+			"if [ \"$1\" = \"--version\" ]; then echo 'opencode 0.9.0'; exit 0; fi\n"+
+			"if [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then echo 'Usage: opencode run --model <id>'; exit 0; fi\n"+
+			"printf '%s\\n' \"$@\" > \""+argsLog+"\"\n"+
+			"echo 'done'\n")
+	drv, err := ResolveDriver("opencode", DriverFactoryConfig{Binaries: map[string]string{"opencode": bin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+		Task:        Task{Instruction: "Fix bug"},
+		SandboxDir:  t.TempDir(),
+		Provider:    "local",
+		Model:       "m",
+		BaseURL:     "http://127.0.0.1:8080/v1",
+		MaxSteps:    10,
+		Temperature: &temp,
+		TopP:        &topP,
+		Seed:        &seed,
+		Timeout:     5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("RunEpisode: %v", err)
+	}
+	if out.ParameterParity == nil {
+		t.Fatal("expected ParameterParity to be populated")
+	}
+	if !slices.Equal(out.ParameterParity.Forwarded, []string{"base_url"}) {
+		t.Errorf("Forwarded = %v, want [base_url]", out.ParameterParity.Forwarded)
+	}
+	if !slices.Equal(out.ParameterParity.Unsupported, []string{"json_output", "max_steps", "seed", "temperature", "top_p"}) {
+		t.Errorf("Unsupported = %v, want [json_output max_steps seed temperature top_p]", out.ParameterParity.Unsupported)
+	}
+	rawArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"--format", "--max-steps", "--temperature", "--top-p", "--seed"} {
+		if strings.Contains(string(rawArgs), forbidden) {
+			t.Errorf("unprobed flag %s was passed to opencode:\n%s", forbidden, string(rawArgs))
+		}
+	}
+}

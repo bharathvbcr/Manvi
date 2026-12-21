@@ -19,7 +19,7 @@ import (
 // are consumed by the host (or by the worker's process environment).
 var (
 	manviWorkerOptionsCarried  = []string{"Cwd", "Mode", "AcknowledgeBypass", "MaxTurns", "Model", "BaseURL"}
-	manviWorkerOptionsHostOnly = []string{"Provider", "Program", "Resume", "McpServers", "MaxBudgetUSD", "ExtraEnv", "OnChildPGID"}
+	manviWorkerOptionsHostOnly = []string{"Provider", "Program", "Resume", "McpServers", "MaxBudgetUSD", "Temperature", "TopP", "Seed", "ExtraEnv", "OnChildPGID"}
 )
 
 func TestManviWorkerOptionsAreAccountedFor(t *testing.T) {

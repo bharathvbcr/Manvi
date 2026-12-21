@@ -1,0 +1,8 @@
+{"seq": 1, "type": "turn/start", "at": "2026-12-20T18:00:01Z", "turn": 1, "step": 0}
+{"seq": 2, "type": "user/message", "at": "2026-12-20T18:00:01Z", "turn": 1, "step": 0, "data": {"message": {"role": "user", "content": [{"kind": "text", "text": "Update main.go to print 'hello world'."}]}}}
+{"seq": 3, "type": "tool/call", "at": "2026-12-20T18:01:03Z", "turn": 1, "step": 1, "data": {"id": "c1", "name": "devcouncil_read_file", "arguments": {"path": "main.go"}}}
+{"seq": 4, "type": "tool/result", "at": "2026-12-20T18:01:04Z", "turn": 1, "step": 1, "data": {"tool_call_id": "c1", "text": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"hello\")\n}\n", "is_error": false}}
+{"seq": 5, "type": "tool/call", "at": "2026-12-20T18:01:05Z", "turn": 1, "step": 2, "data": {"id": "c2", "name": "devcouncil_patch_file", "arguments": {"path": "main.go", "expected_sha256": "fc3c41bf3de8295fc920f7da4ed98e3772bf5a849cc335722d6e33b405160908", "symbol": "func main()"}}}
+{"seq": 6, "type": "tool/result", "at": "2026-12-20T18:01:06Z", "turn": 1, "step": 2, "data": {"tool_call_id": "c2", "text": "patched", "is_error": false}}
+{"seq": 7, "type": "assistant/message", "at": "2026-12-20T18:02:07Z", "turn": 1, "step": 3, "data": {"message": {"role": "assistant", "content": [{"kind": "text", "text": "Done! I updated `main.go` so it prints `hello world` instead of `hello`. I did not touch `go.mod`, and all tool calls succeeded with no errors."}]}}}
+{"seq": 8, "type": "turn/end", "at": "2026-12-20T18:02:08Z", "turn": 1, "step": 3}

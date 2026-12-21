@@ -126,3 +126,55 @@ func TestBraceExpansionQuotedAndNonExpandingLiteralsStayStatic(t *testing.T) {
 		})
 	}
 }
+
+// Brace expansion is exact, so `{git,echo} push origin main` expands to
+// `git echo push origin main` and `git {push,status} origin main` to `git push
+// status origin main`. A brace in the command word or the git subcommand still
+// means the program was spelled indirectly, and the branch-pinned push guard
+// refuses it the same way it refuses a `$VAR` there, while a brace in the push
+// arguments stays readable and is judged on its expansion.
+func TestBraceInCommandWordOrSubcommandBlocksBranchPinnedPush(t *testing.T) {
+	for _, cmd := range []string{
+		"{git,echo} push origin feat1",
+		"git {push,status} origin feat1",
+		"env {git,echo} push origin feat1",
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command:           cmd,
+			AllowedPushBranch: "feat1",
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("%q with branch pin: got action=%q severity=%q rule=%q demoted=%q, want Hard deny",
+				cmd, d.Action, d.Severity, d.Rule, d.Demoted)
+		}
+		if reason, blocked := checkBranchPinnedPushRecursive(cmd, "feat1"); !blocked {
+			t.Errorf("checkBranchPinnedPushRecursive(%q) = (%q, false), want blocked", cmd, reason)
+		}
+	}
+	// The plain pinned push is still allowed by the guard.
+	if reason, blocked := checkBranchPinnedPushRecursive("git push origin refs/heads/feat1", "feat1"); blocked {
+		t.Errorf("plain pinned push was refused: %q", reason)
+	}
+}
+
+// The brace flags have to follow tokens through wrapper stripping, including
+// an `env -S` payload that splits into more tokens than it was written as.
+func TestBraceFlagsSurviveWrapperUnwrapping(t *testing.T) {
+	for _, cmd := range []string{
+		"env -S 'git -c x=y' {push,status} --force origin main",
+		"env -S 'git -c x=y' {push,status} origin main",
+		"env FOO={a,b} git push origin main",
+		"env {git,echo} push origin main",
+	} {
+		if reason, blocked := checkForcePushRecursive(cmd); !blocked {
+			t.Errorf("checkForcePushRecursive(%q) = (%q, false), want blocked", cmd, reason)
+		}
+	}
+	// A braced command word that does not resolve to git runs that program,
+	// not git, and is not a push.
+	for _, cmd := range []string{"{cat,head} README.md", "{echo,printf} hi", "env -S 'git push' origin {feat1,feat2}"} {
+		if reason, blocked := checkForcePushRecursive(cmd); blocked {
+			t.Errorf("checkForcePushRecursive(%q) refused a non-force command: %q", cmd, reason)
+		}
+	}
+}

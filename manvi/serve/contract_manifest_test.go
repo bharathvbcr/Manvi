@@ -2,6 +2,8 @@ package serve
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"os"
@@ -27,6 +29,16 @@ func TestEmbeddedContractManifestMatchesSharedPackage(t *testing.T) {
 	}
 	if ContractManifestDigest != m.Digest {
 		t.Fatalf("ContractManifestDigest = %q, want %q", ContractManifestDigest, m.Digest)
+	}
+	v1Path := filepath.Join("..", "..", "packages", "shared-contracts", "schema-versions", "v1.json")
+	v1Bytes, err := os.ReadFile(v1Path)
+	if err != nil {
+		t.Fatalf("read %s: %v", v1Path, err)
+	}
+	sum := sha256.Sum256(v1Bytes)
+	wantCompatDigest := hex.EncodeToString(sum[:])
+	if CompatManifestDigest != wantCompatDigest {
+		t.Fatalf("CompatManifestDigest = %q, want %q", CompatManifestDigest, wantCompatDigest)
 	}
 }
 

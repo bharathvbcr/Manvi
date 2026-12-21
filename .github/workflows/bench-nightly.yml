@@ -5,8 +5,11 @@
 #    scripts/local-model-server.sh (Qwen2.5-0.5B-Instruct Q4_K_M on loopback)
 #    and runs `manvibench --provider local` across `manvi` and `aider` with 3
 #    seeded repeats (`--repeat 3 --seed 0 --temperature 0.2 --schedule rotate`),
-#    comparing against `bench/baselines/ci-live/local-live-baseline.json` via
-#    `bench/compare.py --fail-on-regression` (without `--no-coverage-audit`).
+#    comparing against the frozen `bench/baselines/ci-live/local-live-baseline.json`
+#    via `bench/compare.py --wire-probe-only --fail-on-regression` (without
+#    `--no-coverage-audit`). Because the 0.5B CPU model scores 0.0% pass rate,
+#    this job is scoped strictly to wire, tool-decoding, token, and latency
+#    regression checks; pass-rate gating runs on the dedicated GPU/hosted suite.
 #
 # 2. `hosted-or-paid-manual` NEVER runs on pull_request or schedule. It runs
 #    only on `workflow_dispatch` when the maintainer explicitly sets
@@ -169,13 +172,14 @@ jobs:
             --transcripts \
             --allow-uncontained)
 
-          # Full multi-harness comparison (manvi + aider) against committed baseline
-          # without --no-coverage-audit so bootstrap 95% CIs and interval coverage are reported.
+          # Wire, latency, and tool-error smoke probe (manvi + aider) against frozen
+          # 0.5B CPU baseline in explicit wire_probe_only mode (active pass-rate gating
+          # runs in nightly-live-solvable and the self-hosted GPU / hosted-provider suite).
           MH_RESULTS="$out_root/results" python3 bench/compare.py \
             --tag nightly-live \
             --reference-config manvi \
             --baseline bench/baselines/ci-live/local-live-baseline.json \
-            --max-drop 0.15 \
+            --wire-probe-only \
             --max-wall-s-increase 1.0 \
             --max-wall-s-abs 30.0 \
             --max-tool-errors-increase 0.5 \
@@ -188,7 +192,7 @@ jobs:
             --tag nightly-live \
             --reference-config manvi \
             --baseline bench/baselines/ci-live/local-live-manvi-baseline.json \
-            --max-drop 0.15 \
+            --wire-probe-only \
             --max-prompt-tokens-increase 0.50 \
             --max-output-tokens-increase 0.50 \
             --max-wall-s-increase 1.0 \
@@ -226,6 +230,132 @@ jobs:
             ${{ runner.temp }}/bench-nightly/artifacts/results/**/head_to_head.json
             ${{ runner.temp }}/bench-nightly/artifacts/results/**/report.md
             ${{ runner.temp }}/bench-nightly/artifacts/results/**/transcripts/**
+          if-no-files-found: ignore
+          retention-days: 14
+
+  nightly-live-solvable:
+    name: nightly live solvable (llama-server CPU, pass-rate gate)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CGO_ENABLED: "0"
+      LOCAL_PROBE_CTX: "16384"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Module replacements
+        run: bash scripts/fetch-modules.sh
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manvi/go.mod
+          cache: false
+
+      - name: Go cache paths
+        id: go
+        run: |
+          echo "build=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "mod=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Go caches
+        id: go-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.go.outputs.build }}
+            ${{ steps.go.outputs.mod }}
+          key: bench-nightly-go-${{ runner.os }}-${{ hashFiles('manvi/go.mod', 'manvi/go.sum') }}
+          restore-keys: bench-nightly-go-${{ runner.os }}-
+
+      - name: Install bubblewrap
+        run: |
+          if ! command -v bwrap >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y bubblewrap
+          fi
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Restore local model server cache
+        id: local-model-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/manvi-local-model
+          key: local-model-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/local-model.env') }}
+
+      - name: Start pinned local model server
+        id: local-model
+        run: |
+          bash scripts/local-model-server.sh start "$HOME/.cache/manvi-local-model"
+          . scripts/local-model.env
+          echo "LOCAL_PROBE_MODEL_ALIAS=$LOCAL_PROBE_MODEL_ALIAS" >> "$GITHUB_ENV"
+          echo "LLAMA_CPP_VERSION=$LLAMA_CPP_VERSION" >> "$GITHUB_ENV"
+
+      - name: Run solvable zero-spend CPU live benchmark and pass-rate gate
+        id: bench-solvable
+        run: |
+          set -euo pipefail
+          out_root="$RUNNER_TEMP/bench-nightly-solvable"
+          mkdir -p "$out_root/results" "$out_root/work" "$out_root/artifacts"
+          # Solvable zero-spend CPU live tier: calibrated small-model slice with 50.0%
+          # baseline pass rate (> 0.15 max_drop) and non-skipped Monte-Carlo coverage audit.
+          # Runs WITHOUT --wire-probe-only or --allow-zero-pass-baseline so pass-rate gating is active.
+          (cd manvi && go run ./cmd/manvibench \
+            --bench-root "$GITHUB_WORKSPACE/bench" \
+            --tasks-dir "$GITHUB_WORKSPACE/bench/ci/solvable-tasks" \
+            --results-dir "$out_root/results" \
+            --work-dir "$out_root/work" \
+            --provider local \
+            --base-url http://127.0.0.1:8080/v1 \
+            --local-server-version "$LLAMA_CPP_VERSION" \
+            --model "$LOCAL_PROBE_MODEL_ALIAS" \
+            --config manvi \
+            --harnesses manvi \
+            --schedule rotate \
+            --tag nightly-solvable \
+            --tasks addfix,kvspec \
+            --repeat 3 \
+            --seed 0 \
+            --temperature 0.2 \
+            --core-tools-only \
+            --max-steps 4 \
+            --timeout 45s \
+            --transcripts \
+            --allow-uncontained)
+
+          MH_RESULTS="$out_root/results" python3 bench/compare.py \
+            --tag nightly-solvable \
+            --reference-config manvi \
+            --baseline bench/baselines/ci-live/local-solvable-baseline.json \
+            --max-drop 0.15 \
+            --max-prompt-tokens-increase 0.50 \
+            --max-output-tokens-increase 0.50 \
+            --max-wall-s-increase 1.0 \
+            --max-wall-s-abs 30.0 \
+            --max-tool-errors-increase 0.5 \
+            --max-malformed-rate-increase 0.25 \
+            --fail-on-regression \
+            --json-out "$out_root/artifacts/nightly-solvable-gate.json"
+
+          cp -R "$out_root/results" "$out_root/artifacts/results"
+
+      - name: Stop local model server
+        if: always()
+        run: bash scripts/local-model-server.sh stop "$HOME/.cache/manvi-local-model" || true
+
+      - name: Upload solvable gate summaries and scrubbed transcripts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-nightly-live-solvable
+          path: |
+            ${{ runner.temp }}/bench-nightly-solvable/artifacts/nightly-solvable-gate.json
+            ${{ runner.temp }}/bench-nightly-solvable/artifacts/results/**/summary.json
+            ${{ runner.temp }}/bench-nightly-solvable/artifacts/results/**/transcripts/**
           if-no-files-found: ignore
           retention-days: 14
 

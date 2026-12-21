@@ -57,6 +57,68 @@ func TestParseRunArgsFlags(t *testing.T) {
 	}
 }
 
+func TestParseRunArgsEqualsSyntaxRepeatableAndDoubleDash(t *testing.T) {
+	dir := t.TempDir()
+	imgA := filepath.Join(dir, "a.png")
+	imgB := filepath.Join(dir, "b.png")
+	pngHeader := []byte("\x89PNG\x0D\x0A\x1A\x0A")
+	if err := os.WriteFile(imgA, pngHeader, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(imgB, pngHeader, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	opts, err := parseRunArgs(newTestRegistry(t), []string{
+		"--max-steps=5",
+		"--timeout=5m",
+		"--json",
+		"--approve-fd=3",
+		"-p=hello",
+		"--image=" + imgA,
+		"--image=" + imgB,
+	}, nil)
+	if err != nil {
+		t.Fatalf("parseRunArgs inline forms: %v", err)
+	}
+	if opts.maxSteps != 5 {
+		t.Errorf("maxSteps = %d, want 5", opts.maxSteps)
+	}
+	if opts.timeout != 5*time.Minute {
+		t.Errorf("timeout = %v, want 5m", opts.timeout)
+	}
+	if !opts.approveFDSet || opts.approveFD != 3 {
+		t.Errorf("approveFD = (%d, %v), want (3, true)", opts.approveFD, opts.approveFDSet)
+	}
+	if opts.prompt != "hello" {
+		t.Errorf("prompt = %q, want %q", opts.prompt, "hello")
+	}
+	if len(opts.images) != 2 {
+		t.Errorf("len(images) = %d, want 2", len(opts.images))
+	}
+
+	opts, err = parseRunArgs(newTestRegistry(t), []string{"--", "--hello"}, nil)
+	if err != nil {
+		t.Fatalf("parseRunArgs -- --hello: %v", err)
+	}
+	if opts.prompt != "--hello" {
+		t.Errorf("prompt = %q, want %q", opts.prompt, "--hello")
+	}
+
+	for _, bad := range [][]string{
+		{"--unknown=1", "-p=hello"},
+		{"--json=true", "-p=hello"},
+		{"--max-steps=0", "-p=hello"},
+		{"--timeout=-1m", "-p=hello"},
+		{"--approve-fd=nope", "--json", "-p=hello"},
+		{"--prompt="},
+	} {
+		if _, err := parseRunArgs(newTestRegistry(t), bad, nil); err == nil {
+			t.Errorf("parseRunArgs(%q): expected error, got nil", bad)
+		}
+	}
+}
+
 func TestParseRunArgsEmptyPromptRefused(t *testing.T) {
 	_, err := parseRunArgs(newTestRegistry(t), []string{}, nil)
 	if err == nil {

@@ -34,6 +34,23 @@ var ContractManifestDigest string
 // schema-versions/v1.json file, verified against contract_manifest.json at init.
 var SchemaVersionsDigest string
 
+// CompatManifestDigest is the pinned SHA-256 hex digest of
+// schema-versions/v1.json derived from the embedded contract manifest.
+var CompatManifestDigest string
+
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 func init() {
 	var m contractManifest
 	if err := json.Unmarshal(embeddedContractManifest, &m); err != nil {
@@ -45,8 +62,8 @@ func init() {
 		panic("serve: embedded contract_manifest.json must declare non-empty version and digest")
 	}
 	expectedV1Digest := strings.TrimSpace(m.Files["schema-versions/v1.json"])
-	if expectedV1Digest == "" {
-		panic("serve: embedded contract_manifest.json missing files[\"schema-versions/v1.json\"]")
+	if !isSHA256Hex(expectedV1Digest) {
+		panic(fmt.Sprintf("serve: embedded contract_manifest.json has invalid schema-versions/v1.json digest %q", expectedV1Digest))
 	}
 	sum := sha256.Sum256(EmbeddedSchemaVersionsJSON)
 	actualV1Digest := hex.EncodeToString(sum[:])
@@ -60,4 +77,7 @@ func init() {
 		ContractManifestDigest = digest
 	}
 	SchemaVersionsDigest = actualV1Digest
+	if CompatManifestDigest == "" {
+		CompatManifestDigest = actualV1Digest
+	}
 }

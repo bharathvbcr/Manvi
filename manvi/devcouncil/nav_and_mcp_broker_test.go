@@ -675,6 +675,89 @@ func TestMCPBrokerListToolsMultiOversizedDescriptionAndErrorServers(t *testing.T
 	}
 }
 
+func TestMCPBrokerListToolsMultiToolNameMiss(t *testing.T) {
+	t.Run("miss across configured servers returns not-found error listing searched servers", func(t *testing.T) {
+		servers := []mcp.ServerTools{
+			{
+				Server: "alpha-srv",
+				Tools:  []mcp.Tool{{Name: "tool_a", Description: "A"}},
+			},
+			{
+				Server: "beta-srv",
+				Tools:  []mcp.Tool{{Name: "tool_b", Description: "B"}},
+			},
+		}
+		res := brokerMCPToolListMulti(servers, "missing_tool", true, "")
+		if !res.IsError {
+			t.Fatalf("expected IsError=true on multi-server tool_name miss, got ok: %s", res.Text)
+		}
+		for _, want := range []string{"missing_tool", "alpha-srv", "beta-srv"} {
+			if !strings.Contains(res.Text, want) {
+				t.Errorf("error text %q missing %q", res.Text, want)
+			}
+		}
+	})
+
+	t.Run("miss with zero configured servers returns unconfigured not-found error", func(t *testing.T) {
+		res := brokerMCPToolListMulti(nil, "missing_tool", true, "")
+		if !res.IsError {
+			t.Fatalf("expected IsError=true when no servers configured, got ok: %s", res.Text)
+		}
+		if !strings.Contains(res.Text, "missing_tool") || !strings.Contains(res.Text, "no MCP servers") {
+			t.Errorf("unexpected error text: %q", res.Text)
+		}
+	})
+
+	t.Run("miss with errored server preserves errored server entry", func(t *testing.T) {
+		servers := []mcp.ServerTools{
+			{
+				Server: "broken-srv",
+				Error:  "connection refused",
+			},
+			{
+				Server: "healthy-srv",
+				Tools:  []mcp.Tool{{Name: "tool_a", Description: "A"}},
+			},
+		}
+		res := brokerMCPToolListMulti(servers, "missing_tool", true, "")
+		if res.IsError {
+			t.Fatalf("expected IsError=false when errored server entry is preserved, got error: %s", res.Text)
+		}
+		var resp struct {
+			Servers []struct {
+				Server string `json:"server"`
+				Error  string `json:"error"`
+			} `json:"servers"`
+		}
+		if err := json.Unmarshal([]byte(firstLine(res.Text)), &resp); err != nil {
+			t.Fatalf("decode response: %v (raw: %s)", err, res.Text)
+		}
+		if len(resp.Servers) != 1 || resp.Servers[0].Server != "broken-srv" || resp.Servers[0].Error != "connection refused" {
+			t.Fatalf("unexpected servers payload: %+v", resp.Servers)
+		}
+	})
+
+	t.Run("matching tool across configured servers still succeeds", func(t *testing.T) {
+		servers := []mcp.ServerTools{
+			{
+				Server: "alpha-srv",
+				Tools:  []mcp.Tool{{Name: "tool_a", Description: "A"}},
+			},
+			{
+				Server: "beta-srv",
+				Tools:  []mcp.Tool{{Name: "tool_b", Description: "B"}},
+			},
+		}
+		res := brokerMCPToolListMulti(servers, "tool_b", true, "")
+		if res.IsError {
+			t.Fatalf("unexpected error on matching tool_name: %s", res.Text)
+		}
+		if !strings.Contains(res.Text, `"beta-srv"`) || !strings.Contains(res.Text, `"tool_b"`) || strings.Contains(res.Text, `"alpha-srv"`) {
+			t.Errorf("unexpected matching output: %s", res.Text)
+		}
+	})
+}
+
 // Verify end-to-end tool wiring through mcp_list_tools / mcp_list_resources / mcp_read_resource.
 func TestMCPToolsBrokerEndToEndThroughHandlers(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -769,6 +852,15 @@ func main() {
 	}
 	if !strings.Contains(listOut.Text, `"beta"`) || strings.Contains(listOut.Text, `"alpha"`) {
 		t.Errorf("mcp_list_tools(tool_name=beta) unexpected output: %s", listOut.Text)
+	}
+
+	// mcp_list_tools with missing tool_name and no server_name returns an explicit not-found error
+	missingOut := r.mcpListTools(ctx, tools.Call{Arguments: json.RawMessage(`{"tool_name":"nonexistent_tool"}`)})
+	if !missingOut.IsError {
+		t.Fatalf("mcp_list_tools(tool_name=nonexistent_tool) expected IsError=true, got ok: %s", missingOut.Text)
+	}
+	if !strings.Contains(missingOut.Text, "nonexistent_tool") || !strings.Contains(missingOut.Text, "demo") {
+		t.Errorf("mcp_list_tools(tool_name=nonexistent_tool) expected missing tool and searched server in error, got: %s", missingOut.Text)
 	}
 
 	// mcp_list_resources with cursor=1
