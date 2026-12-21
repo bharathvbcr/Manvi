@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode"
+  ],
+  "summary": "A transient Bedrock failure inside an accepted stream (`serviceUnavailableException`, `throttlingException`, `internalServerException`, `modelStreamErrorException`) is now a retryable in-stream failure, so the turn retries the step with backoff instead of ending on the first passing 503 (\"Bedrock is unable to process your request.\"). `validationException` and untyped exceptions still end the turn."
+}

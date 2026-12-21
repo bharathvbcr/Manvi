@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -66,6 +67,10 @@ func armScrubber(s *credentials.Scrubber, r *credentials.Resolver) {
 		r = credentials.NewResolver()
 	}
 	s.WatchAll(r)
+	// Keys a named AWS profile yields are fetched in-process and never pass
+	// through the environment, so the resolver cannot name them; they are
+	// pushed to s when issued, even between armings. Idempotent per scrubber.
+	awsprofile.Redact(s)
 	for _, key := range githubTokenEnv {
 		s.WatchValue(strings.TrimSpace(os.Getenv(key)), key)
 	}

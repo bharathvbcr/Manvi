@@ -51,6 +51,8 @@ func TestCatalogueLimitsAreTheModelCards(t *testing.T) {
 		{"us.moonshotai.kimi-k3", 1_000_000, 128_000},
 		{"us.openai.gpt-6.2-sol", 1_050_000, 128_000},
 		{"us.openai.gpt-6-luna", 1_050_000, 128_000},
+		{"us.openai.gpt-6.3-astra", 1_050_000, 130_000},
+		{"global.openai.gpt-6.3-astra", 1_050_000, 130_000},
 		{"us.xai.grok-4.7", 524_288, 524_288},
 	}
 	for _, c := range cases {
@@ -89,6 +91,7 @@ func TestBedrockRatesAreTheRegionalPriceList(t *testing.T) {
 		{"us.moonshotai.kimi-k3", 3300, 16500, 1650, 8250},
 		{"us.openai.gpt-6.2-sol", 2200, 11000, 0, 0},
 		{"us.openai.gpt-6-luna", 110, 550, 0, 0},
+		{"us.openai.gpt-6.3-astra", 8800, 44000, 0, 0},
 		{"us.xai.grok-4.7", 2200, 6600, 0, 0},
 	}
 	for _, c := range cases {
@@ -118,7 +121,7 @@ func TestBedrockRatesAreTheRegionalPriceList(t *testing.T) {
 		t.Errorf("Haiku 5.5 long-prompt pricing = above %d at %d/%d, want above 100000 at 550/2750",
 			haiku.LongPromptAbove, haiku.LongRates.Input, haiku.LongRates.Output)
 	}
-	for model, want := range map[string][2]int64{"us.openai.gpt-6.2-sol": {4400, 16500}, "us.openai.gpt-6-luna": {220, 825}} {
+	for model, want := range map[string][2]int64{"us.openai.gpt-6.2-sol": {4400, 16500}, "us.openai.gpt-6-luna": {220, 825}, "us.openai.gpt-6.3-astra": {17600, 66000}} {
 		p, _ := PriceOf(model)
 		if p.LongPromptAbove != 272_000 || p.LongRates.Input != want[0] || p.LongRates.Output != want[1] {
 			t.Errorf("%s long-prompt pricing = above %d at %d/%d, want above 272000 at %d/%d",

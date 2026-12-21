@@ -20,6 +20,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	llmbedrock "github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 )
 
 type awsClient struct {
@@ -30,6 +31,7 @@ type awsClient struct {
 	secretAccessKey string
 	sessionToken    string
 	resolver        *credentials.Resolver
+	profile         *awsprofile.Source
 	httpClient      *http.Client
 	now             func() time.Time
 }
@@ -73,12 +75,13 @@ func newAWSClient(cfg Config) *awsClient {
 		secretAccessKey: strings.TrimSpace(cfg.SecretAccessKey),
 		sessionToken:    strings.TrimSpace(cfg.SessionToken),
 		resolver:        resolver,
+		profile:         awsprofile.FromEnv(),
 		httpClient:      hc,
 		now:             now,
 	}
 }
 
-func (c *awsClient) credentialsFromBundle(bundle credentials.Bundle) (accessKey, secretKey, sessionToken string, err error) {
+func (c *awsClient) credentialsFromBundle(ctx context.Context, bundle credentials.Bundle) (accessKey, secretKey, sessionToken string, err error) {
 	accessKey = c.accessKeyID
 	if accessKey == "" {
 		if akSec, ok := bundle.Get("AWS_ACCESS_KEY_ID"); ok {
@@ -109,13 +112,22 @@ func (c *awsClient) credentialsFromBundle(bundle credentials.Bundle) (accessKey,
 			sessionToken = v
 		}
 	}
+	// A named profile (AWS_PROFILE) last, as for the streaming adapter: keys
+	// in the environment or the config win over it.
+	if (accessKey == "" || secretKey == "") && c.accessKeyID == "" && c.secretAccessKey == "" && c.profile != nil {
+		k, err := c.profile.Keys(ctx)
+		if err != nil {
+			return "", "", "", fmt.Errorf("batch/bedrock: %w", err)
+		}
+		accessKey, secretKey, sessionToken = k.AccessKeyID, k.SecretAccessKey, k.SessionToken
+	}
 	if accessKey == "" || secretKey == "" {
-		return "", "", "", errors.New("batch/bedrock: missing AWS credentials (set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY)")
+		return "", "", "", errors.New("batch/bedrock: missing AWS credentials (set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or AWS_PROFILE)")
 	}
 	return accessKey, secretKey, sessionToken, nil
 }
 
-func (c *awsClient) credentials() (accessKey, secretKey, sessionToken string, err error) {
+func (c *awsClient) credentials(ctx context.Context) (accessKey, secretKey, sessionToken string, err error) {
 	var bundle credentials.Bundle
 	if c.accessKeyID == "" || c.secretAccessKey == "" || c.sessionToken == "" {
 		bundle, err = c.resolver.ResolveBundle(llmbedrock.Name)
@@ -123,7 +135,7 @@ func (c *awsClient) credentials() (accessKey, secretKey, sessionToken string, er
 			return "", "", "", err
 		}
 	}
-	return c.credentialsFromBundle(bundle)
+	return c.credentialsFromBundle(ctx, bundle)
 }
 
 func (c *awsClient) doSigned(ctx context.Context, service, method, rawURL string, payload []byte, contentType string) ([]byte, int, error) {
@@ -150,14 +162,14 @@ func (c *awsClient) doSigned(ctx context.Context, service, method, rawURL string
 			}
 			req.Header.Set("Authorization", "Bearer "+bearer)
 		} else {
-			ak, sk, st, err := c.credentialsFromBundle(bundle)
+			ak, sk, st, err := c.credentialsFromBundle(ctx, bundle)
 			if err != nil {
 				return nil, 0, err
 			}
 			signSigV4(req, payload, ak, sk, st, c.region, service, c.now())
 		}
 	} else {
-		ak, sk, st, err := c.credentials()
+		ak, sk, st, err := c.credentials(ctx)
 		if err != nil {
 			return nil, 0, err
 		}

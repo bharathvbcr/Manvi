@@ -340,10 +340,11 @@ func (s *Scrollback) Append(ev ui.Event) {
 	e.Foldable = foldable(ev)
 	e.operator = ev.Kind == ui.KindToolStart && strings.HasPrefix(ev.Tool, "/")
 	switch ev.Kind {
-	case ui.KindNotice, ui.KindReport:
+	case ui.KindNotice, ui.KindReport, ui.KindPolicy:
 		// A notice opens with its evidence folded: four rows of generation
 		// numbers and node counts under every startup headline was the wall
-		// an operator scrolled past to reach the prompt.
+		// an operator scrolled past to reach the prompt. Long advisory policy
+		// notices likewise open folded to one compact line.
 		e.Folded = e.Foldable
 	case ui.KindReasoning:
 		// Shown as it arrives, and collapsed by settle once it has stopped.
@@ -708,9 +709,16 @@ func (s *Scrollback) restates(call, end int, result ui.Event, under bool) bool {
 	for _, d := range s.entries[call+1 : end] {
 		if d.Event.Kind == ui.KindPolicy &&
 			d.Event.Agent == result.Agent &&
-			(result.CallID == "" || d.Event.CallID == "" || d.Event.CallID == result.CallID) &&
-			strings.TrimSpace(d.Event.Text) == text {
-			return true
+			(result.CallID == "" || d.Event.CallID == "" || d.Event.CallID == result.CallID) {
+			dText := strings.TrimSpace(d.Event.Text)
+			if dText == text {
+				return true
+			}
+			if result.IsError {
+				if extracted := ui.PolicyDenialReason(text); extracted != "" && extracted == dText {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -737,10 +745,32 @@ func foldable(ev ui.Event) bool {
 		return strings.TrimSpace(ev.Text) != ""
 	case ui.KindText, ui.KindTurnStart:
 		return strings.Contains(ev.Text, "\n") || len(ev.Text) > 200
+	case ui.KindPolicy:
+		// Routine posture qualifications (advisory demotions and standing yolo
+		// hard-rules-disabled notices) with long or multi-line reasons fold to
+		// one compact line; denials, grants, and unexpected degraded checks stay open.
+		if ev.GrantID == "" && len(ev.Weakened) == 0 &&
+			(ev.Demoted != "" || ui.IsOnlyHardRulesDisabled(ev.Degraded)) &&
+			(len(ev.Degraded) == 0 || ui.IsOnlyHardRulesDisabled(ev.Degraded)) {
+			trimmed := strings.TrimSpace(ev.Text)
+			return strings.Contains(trimmed, "\n") || len(trimmed) > 80
+		}
+		return false
 	case ui.KindNotice, ui.KindReport:
-		// What folds is the detail, the evidence behind the headline; the
-		// headline and any qualification stay drawn either way. See Entry.build.
-		return strings.TrimSpace(ev.Detail) != ""
+		// What folds is the detail and verbose multi-item diagnostic caveats
+		// behind the headline; the headline and degraded status stay drawn.
+		return strings.TrimSpace(ev.Detail) != "" || hasVerboseDegraded(ev.Degraded)
+	}
+	return false
+}
+
+func hasVerboseDegraded(items []string) bool {
+	if len(items) > 1 {
+		return true
+	}
+	if len(items) == 1 {
+		s := strings.TrimSpace(items[0])
+		return strings.Contains(s, "\n") || len(s) > 120
 	}
 	return false
 }

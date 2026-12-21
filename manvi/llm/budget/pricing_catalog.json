@@ -668,6 +668,26 @@
       }
     },
     {
+      "model_id": "openai.gpt-6.3-astra",
+      "provider": "bedrock",
+      "rates": {
+        "input": 8800,
+        "output": 44000,
+        "cache_write": 11000,
+        "cache_write_1h": 0,
+        "cache_read": 440
+      },
+      "reasoning_in_output": true,
+      "long_prompt_above": 272000,
+      "long_rates": {
+        "input": 17600,
+        "output": 66000,
+        "cache_write": 22000,
+        "cache_write_1h": 0,
+        "cache_read": 880
+      }
+    },
+    {
       "model_id": "openai.gpt-6-luna",
       "provider": "bedrock",
       "rates": {

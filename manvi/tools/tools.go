@@ -134,6 +134,10 @@ type Result struct {
 	// log can record *why* without the loop having to understand policy.
 	Rule     string
 	Severity string
+	// PolicyReason carries the human-readable policy decision reason when policy
+	// denied or qualified a call, keeping it separate from model-facing Text
+	// (which holds raw tool output or structured refusal JSON).
+	PolicyReason string
 	// GrantID is set when an override cleared a block.
 	GrantID   string
 	GrantedBy string
@@ -332,12 +336,30 @@ func RefuseJSON(rule, severity string, payload any) Result {
 		return Refuse(rule, severity, "encoding refusal: %v", err)
 	}
 	return Result{
-		Text:     string(data),
-		IsError:  true,
-		Blocked:  true,
-		Rule:     rule,
-		Severity: severity,
+		Text:         string(data),
+		IsError:      true,
+		Blocked:      true,
+		Rule:         rule,
+		Severity:     severity,
+		PolicyReason: extractRefusalReason(data),
 	}
+}
+
+func extractRefusalReason(data []byte) string {
+	var body struct {
+		Reason  string `json:"reason"`
+		Message string `json:"message"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal(data, &body); err != nil {
+		return ""
+	}
+	for _, s := range []string{body.Reason, body.Message, body.Error} {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 // Handler runs a tool.

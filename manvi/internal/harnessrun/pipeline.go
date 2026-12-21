@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	_ "github.com/bharathvbcr/Manvi/manvi/internal/scriptenv" // the scripts' MANVI_* variables; see the package doc
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -116,6 +117,7 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 	resolver := credentials.NewResolver()
 	scrubber := credentials.NewScrubber()
 	scrubber.WatchAll(resolver)
+	awsprofile.Redact(scrubber)
 
 	storeDir := cfg.ExecContainmentTmpDir
 	if storeDir == "" {

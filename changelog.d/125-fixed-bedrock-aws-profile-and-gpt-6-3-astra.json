@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode"
+  ],
+  "summary": "Bedrock now signs with `AWS_PROFILE`: static-key and IAM Identity Center (SSO) profiles resolve to SigV4 keys in the streaming adapter and the batch client, refreshed before expiry and redacted from tool output. SSO keys come from the AWS CLI's `export-credentials`, which renews the hourly access token, so they last as long as the Identity Center session rather than an hour; assume-role and `credential_process` profiles are refused by name. `manvi providers` no longer reports Bedrock ready on `AWS_PROFILE` alone: it checks the profile offline. `openai.gpt-6.3-astra` gets its model-card limits (1,050,000-token window, 130,000 output) and Bedrock list prices instead of the generic 200K/8192 fallback and running unpriced."
+}

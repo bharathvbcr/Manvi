@@ -9,6 +9,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -157,6 +158,7 @@ func BuildRunEnv(
 	} else {
 		scrubber = credentials.NewScrubber()
 		scrubber.WatchAll(resolver)
+		awsprofile.Redact(scrubber)
 	}
 
 	return RunEnv{

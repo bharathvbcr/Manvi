@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 )
 
@@ -174,6 +175,9 @@ func probeProvider(ctx context.Context, out io.Writer, provider llm.Provider, na
 	// terminal — which is where an operator copies from when filing a bug.
 	scrubber := credentials.NewScrubber()
 	scrubber.Watch(secret)
+	// A Bedrock probe signed from AWS_PROFILE has no secret above: its keys
+	// are fetched in-process and handed over when issued.
+	awsprofile.Redact(scrubber)
 
 	turn1, err := runProbeTurn(ctx, provider, req, scrubber, "")
 	if err != nil {
