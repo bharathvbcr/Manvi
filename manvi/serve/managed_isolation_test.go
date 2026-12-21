@@ -41,7 +41,9 @@ func TestParseManagedIsolation(t *testing.T) {
 }
 
 func TestResolveManagedIsolationPostures(t *testing.T) {
-	// Ensure outer container env vars are cleared for deterministic testing.
+	// Ensure outer container env vars are cleared and host is treated as bare
+	// for deterministic testing.
+	sandbox.StubOuterContainerMarkerForTest(t, false)
 	t.Setenv("WAYLODE_ISOLATION_POSTURE", "")
 	t.Setenv("WAYLODE_SANDBOX_OWNER", "")
 	t.Setenv("WAYLODE_CONTAINER_RUNTIME", "")
@@ -94,7 +96,8 @@ func TestResolveManagedIsolationPostures(t *testing.T) {
 		t.Fatal("expected fail-closed error for Container posture outside container boundary")
 	}
 
-	// 5. Container posture succeeds when running inside a verified container boundary.
+	// 5. Container posture succeeds only when running inside a verified container boundary.
+	sandbox.StubOuterContainerMarkerForTest(t, true)
 	t.Setenv("WAYLODE_SANDBOX_OWNER", string(sandbox.OwnerOCIContainer))
 	eff, env, err = resolveManagedIsolation(t.Context(), "claude", "build", &sandbox.IsolationPolicy{
 		Posture: sandbox.PostureContainer,
@@ -110,6 +113,58 @@ func TestResolveManagedIsolationPostures(t *testing.T) {
 	if !strings.Contains(strings.Join(env, "\n"), "WAYLODE_ISOLATION_POSTURE=container") {
 		t.Fatalf("container env missing WAYLODE_ISOLATION_POSTURE=container: %v", env)
 	}
+}
+
+func TestResolveManagedIsolationAdversarialProbesV2(t *testing.T) {
+	t.Run("V2-04: bare host rejects spoofed WAYLODE_SANDBOX_OWNER=oci_container", func(t *testing.T) {
+		sandbox.StubOuterContainerMarkerForTest(t, false)
+		t.Setenv("WAYLODE_SANDBOX_OWNER", string(sandbox.OwnerOCIContainer))
+		t.Setenv("WAYLODE_ISOLATION_POSTURE", "")
+		t.Setenv("WAYLODE_CONTAINER_RUNTIME", "")
+
+		for _, pol := range []*sandbox.IsolationPolicy{
+			{Posture: sandbox.PostureContainer, Runtime: sandbox.RuntimeDocker},
+			{Posture: sandbox.PostureContained},
+			{Posture: sandbox.PostureNative},
+			nil,
+		} {
+			if _, _, err := resolveManagedIsolation(t.Context(), "claude", "build", pol); err == nil {
+				t.Fatalf("V2-04: expected fail-closed error for policy %+v on bare host with spoofed WAYLODE_SANDBOX_OWNER", pol)
+			}
+		}
+	})
+
+	t.Run("V2-05: bare host rejects spoofed WAYLODE_ISOLATION_POSTURE=container", func(t *testing.T) {
+		sandbox.StubOuterContainerMarkerForTest(t, false)
+		t.Setenv("WAYLODE_SANDBOX_OWNER", "")
+		t.Setenv("WAYLODE_ISOLATION_POSTURE", string(sandbox.PostureContainer))
+		t.Setenv("WAYLODE_CONTAINER_RUNTIME", string(sandbox.RuntimeDocker))
+
+		for _, pol := range []*sandbox.IsolationPolicy{
+			{Posture: sandbox.PostureContainer, Runtime: sandbox.RuntimeDocker},
+			{Posture: sandbox.PostureContained},
+			{Posture: sandbox.PostureNative},
+			nil,
+		} {
+			if _, _, err := resolveManagedIsolation(t.Context(), "claude", "bypass", pol); err == nil {
+				t.Fatalf("V2-05: expected fail-closed error for policy %+v on bare host with spoofed WAYLODE_ISOLATION_POSTURE=container", pol)
+			}
+		}
+	})
+
+	t.Run("V2-07: contained parent refuses native downgrade", func(t *testing.T) {
+		sandbox.StubOuterContainerMarkerForTest(t, false)
+		t.Setenv("WAYLODE_SANDBOX_OWNER", "")
+		t.Setenv("WAYLODE_ISOLATION_POSTURE", string(sandbox.PostureContained))
+		t.Setenv("WAYLODE_CONTAINER_RUNTIME", "")
+
+		for _, pol := range []*sandbox.IsolationPolicy{nil, {Posture: sandbox.PostureNative}} {
+			_, _, err := resolveManagedIsolation(t.Context(), "claude", "build", pol)
+			if err == nil || !strings.Contains(err.Error(), "monotonic containment") {
+				t.Fatalf("V2-07: expected monotonic containment refusal for policy %+v, got %v", pol, err)
+			}
+		}
+	})
 }
 
 func TestManagedIsolationContractFieldsMatchSchema(t *testing.T) {

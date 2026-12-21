@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "OpenAI-compatible streamed tool-call assembly now preserves pure name-only repeated initial tokens and replaces cumulative prefix name updates with exact retained-byte accounting while keeping repeated-header deduplication intact; on local TextToolFallback streams, leaked `<tool_call>` blocks are now extracted (or reported as malformed) alongside valid wire tool calls while fenced JSON prose remains untouched."
+}
