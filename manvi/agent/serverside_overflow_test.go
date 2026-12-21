@@ -152,7 +152,7 @@ type anthropicScriptedProvider struct {
 	*scriptedProvider
 }
 
-func (p *anthropicScriptedProvider) Name() string { return "anthropic" }
+func (p *anthropicScriptedProvider) Name() string { return anthropic.Name }
 
 func signedReasoningBlocks(msgs []llm.Message) int {
 	n := 0
@@ -177,6 +177,120 @@ func countSessionEvents(log *session.Log, typ session.Type) int {
 		}
 	}
 	return n
+}
+
+// Three oversized tool results exceed budget even after server-side clearing
+// (which keeps 3 tool uses). Proactive fallback must compact/evict them under
+// budget, strip stale signed thinking blocks, and succeed on the first request
+// without an HTTP 400 round-trip or a ContextOverflow event.
+func TestServerSideClearingProactiveFallbackShrinksUnclearableHistory(t *testing.T) {
+	t.Run("loop.compact shrinks oversized history under budget", func(t *testing.T) {
+		loop, log, msgs := serverSideOverflowLoop(t, 3, 600)
+		if !ServerSideClearing(loop.cfg.Provider, loop.schemas()) {
+			t.Fatal("the fixture's request does not take the server-side path")
+		}
+		if got := EstimateAfterServerClearing(loop.cfg.SystemPrompt, loop.schemas(), msgs); got <= loop.Budget().Threshold() {
+			t.Fatalf("fixture EstimateAfterServerClearing = %d <= threshold %d", got, loop.Budget().Threshold())
+		}
+		compacted, err := loop.compact(msgs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := CountRequestTokens(loop.cfg.SystemPrompt, loop.schemas(), compacted); got > loop.Budget().Threshold() {
+			t.Errorf("compacted tokens = %d > threshold %d; want history shrunk under budget", got, loop.Budget().Threshold())
+		}
+		if compactionEvents(log) == 0 {
+			t.Error("expected client-side ToolResultCompacted events on unclearable ServerSideClearing history, got 0")
+		}
+		if overflowEvents(log) != 0 || loop.overflowed {
+			t.Errorf("overflow events=%d flagged=%v, want 0 and false after proactive fallback succeeded", overflowEvents(log), loop.overflowed)
+		}
+	})
+
+	t.Run("Loop.Run succeeds on first request with AssertInvariant and strips stale thinking", func(t *testing.T) {
+		b := bus.New()
+		log := session.NewLog()
+		reg := tools.NewRegistry(b)
+		if err := reg.Register(tools.Tool{
+			Schema:  llm.ToolSchema{Name: "echo", Description: "echo", InputSchema: []byte(`{"type":"object"}`)},
+			Handler: func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		appendMsg := func(role llm.Role, typ session.Type, blocks ...llm.ContentBlock) {
+			if _, err := log.Append(typ, session.MessageData{Message: llm.Message{Role: role, Content: blocks}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := log.Append(session.TurnStart, nil); err != nil {
+			t.Fatal(err)
+		}
+		appendMsg(llm.RoleUser, session.UserMessage, llm.TextBlock{Text: "go"})
+		for i := 0; i < 3; i++ {
+			id := llm.CallID(fmt.Sprintf("toolu_%d", i))
+			appendMsg(llm.RoleAssistant, session.AssistantMessage,
+				llm.ReasoningBlock{Text: "thinking", Signature: fmt.Sprintf("sig_%d", i)},
+				llm.ToolCallBlock{ID: id, Name: "echo", Arguments: json.RawMessage(`{}`)},
+			)
+			if _, err := log.Append(session.ToolResult, session.ToolResultData{
+				ToolCallID: id,
+				Text:       bigOutput(600, fmt.Sprintf("r%d", i)),
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		base := &scriptedProvider{
+			window: 8192,
+			maxOut: 1024,
+			respond: func(_ int, req llm.Request) (llm.Response, error) {
+				tokens := CountRequestTokens(req.System, req.Tools, req.Messages)
+				if tokens > 6144 {
+					return llm.Response{}, &transport.Error{
+						Provider: anthropic.Name,
+						Status:   http.StatusBadRequest,
+						Body:     fmt.Sprintf("prompt is too long: %d tokens > 6144 maximum", tokens),
+					}
+				}
+				return llm.Response{
+					Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "done"}}},
+					StopReason: llm.StopEndTurn,
+					Usage:      llm.Usage{InputTokens: tokens, OutputTokens: 10},
+				}, nil
+			},
+		}
+		prov := &anthropicScriptedProvider{scriptedProvider: base}
+		loop, err := NewLoop(Config{
+			Provider:        prov,
+			Model:           "claude-opus-5-5",
+			SystemPrompt:    "p",
+			MaxSteps:        4,
+			MaxTokens:       1024,
+			AssertInvariant: true,
+		}, b, log, reg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		out, err := loop.Run(context.Background(), userMsg("continue"))
+		if err != nil {
+			t.Fatalf("Loop.Run failed: %v", err)
+		}
+		if len(base.requests) != 1 {
+			t.Fatalf("provider calls = %d, want 1 (proactive fallback must avoid HTTP 400 round-trip)", len(base.requests))
+		}
+		if out.ContextOverflowed || overflowEvents(log) != 0 {
+			t.Errorf("ContextOverflowed=%v overflowEvents=%d, want false and 0", out.ContextOverflowed, overflowEvents(log))
+		}
+		if compactionEvents(log) == 0 {
+			t.Error("expected client-side ToolResultCompacted events, got 0")
+		}
+		// Signed reasoning blocks after the first compacted tool result must be stripped.
+		if signedReasoningBlocks(base.requests[0].Messages[2:]) != 0 {
+			t.Error("stale signed reasoning blocks remained on the wire after proactive client-side compaction")
+		}
+	})
 }
 
 // When a ServerSideClearing turn hits an HTTP 400 context-length refusal from
@@ -221,13 +335,13 @@ func TestServerSideClearingRecoversFromHTTP400Overflow(t *testing.T) {
 	}
 
 	base := &scriptedProvider{
-		window: 16384,
+		window: 32768,
 		maxOut: 1024,
 		respond: func(call int, req llm.Request) (llm.Response, error) {
 			tokens := CountRequestTokens(req.System, req.Tools, req.Messages)
 			if call == 1 {
 				return llm.Response{}, &transport.Error{
-					Provider: "anthropic",
+					Provider: anthropic.Name,
 					Status:   http.StatusBadRequest,
 					Body:     fmt.Sprintf("prompt is too long: %d tokens > 8192 maximum", tokens),
 				}
@@ -348,7 +462,7 @@ func TestMidRoundServerSideEditingRecoversFromHTTP400Overflow(t *testing.T) {
 					t.Error("attempt 1 history is at turn boundary; fixture must be mid-tool-round")
 				}
 				return llm.Response{}, &transport.Error{
-					Provider: "anthropic",
+					Provider: anthropic.Name,
 					Status:   http.StatusBadRequest,
 					Body:     fmt.Sprintf("prompt is too long: %d tokens > 8192 maximum", tokens),
 				}
@@ -442,7 +556,7 @@ func TestServerSideClearingAbortsWhenOverflowRecoveryCannotShrink(t *testing.T) 
 		maxOut: 1024,
 		respond: func(_ int, _ llm.Request) (llm.Response, error) {
 			return llm.Response{}, &transport.Error{
-				Provider: "anthropic",
+				Provider: anthropic.Name,
 				Status:   http.StatusBadRequest,
 				Body:     "prompt is too long: 9000 tokens > 4096 maximum",
 			}
@@ -508,120 +622,6 @@ func hasSignedReasoning(msgs []llm.Message) bool {
 		}
 	}
 	return false
-}
-
-// Three oversized tool results exceed budget even after server-side clearing
-// (which keeps 3 tool uses). Proactive fallback must compact/evict them under
-// budget, strip stale signed thinking blocks, and succeed on the first request
-// without an HTTP 400 round-trip or a ContextOverflow event.
-func TestServerSideClearingProactiveFallbackShrinksUnclearableHistory(t *testing.T) {
-	t.Run("loop.compact shrinks oversized history under budget", func(t *testing.T) {
-		loop, log, msgs := serverSideOverflowLoop(t, 3, 600)
-		if !ServerSideClearing(loop.cfg.Provider, loop.schemas()) {
-			t.Fatal("the fixture's request does not take the server-side path")
-		}
-		if got := EstimateAfterServerClearing(loop.cfg.SystemPrompt, loop.schemas(), msgs); got <= loop.Budget().Threshold() {
-			t.Fatalf("fixture EstimateAfterServerClearing = %d <= threshold %d", got, loop.Budget().Threshold())
-		}
-		compacted, err := loop.compact(msgs)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := CountRequestTokens(loop.cfg.SystemPrompt, loop.schemas(), compacted); got > loop.Budget().Threshold() {
-			t.Errorf("compacted tokens = %d > threshold %d; want history shrunk under budget", got, loop.Budget().Threshold())
-		}
-		if compactionEvents(log) == 0 {
-			t.Error("expected client-side ToolResultCompacted events on unclearable ServerSideClearing history, got 0")
-		}
-		if overflowEvents(log) != 0 || loop.overflowed {
-			t.Errorf("overflow events=%d flagged=%v, want 0 and false after proactive fallback succeeded", overflowEvents(log), loop.overflowed)
-		}
-	})
-
-	t.Run("Loop.Run succeeds on first request with AssertInvariant and strips stale thinking", func(t *testing.T) {
-		b := bus.New()
-		log := session.NewLog()
-		reg := tools.NewRegistry(b)
-		if err := reg.Register(tools.Tool{
-			Schema:  llm.ToolSchema{Name: "echo", Description: "echo", InputSchema: []byte(`{"type":"object"}`)},
-			Handler: func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
-		}); err != nil {
-			t.Fatal(err)
-		}
-
-		appendMsg := func(role llm.Role, typ session.Type, blocks ...llm.ContentBlock) {
-			if _, err := log.Append(typ, session.MessageData{Message: llm.Message{Role: role, Content: blocks}}); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := log.Append(session.TurnStart, nil); err != nil {
-			t.Fatal(err)
-		}
-		appendMsg(llm.RoleUser, session.UserMessage, llm.TextBlock{Text: "go"})
-		for i := 0; i < 3; i++ {
-			id := llm.CallID(fmt.Sprintf("toolu_%d", i))
-			appendMsg(llm.RoleAssistant, session.AssistantMessage,
-				llm.ReasoningBlock{Text: "thinking", Signature: fmt.Sprintf("sig_%d", i)},
-				llm.ToolCallBlock{ID: id, Name: "echo", Arguments: json.RawMessage(`{}`)},
-			)
-			if _, err := log.Append(session.ToolResult, session.ToolResultData{
-				ToolCallID: id,
-				Text:       bigOutput(600, fmt.Sprintf("r%d", i)),
-			}); err != nil {
-				t.Fatal(err)
-			}
-		}
-
-		base := &scriptedProvider{
-			window: 8192,
-			maxOut: 1024,
-			respond: func(_ int, req llm.Request) (llm.Response, error) {
-				tokens := CountRequestTokens(req.System, req.Tools, req.Messages)
-				if tokens > 6144 {
-					return llm.Response{}, &transport.Error{
-						Provider: anthropic.Name,
-						Status:   http.StatusBadRequest,
-						Body:     fmt.Sprintf("prompt is too long: %d tokens > 6144 maximum", tokens),
-					}
-				}
-				return llm.Response{
-					Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "done"}}},
-					StopReason: llm.StopEndTurn,
-					Usage:      llm.Usage{InputTokens: tokens, OutputTokens: 10},
-				}, nil
-			},
-		}
-		prov := &serverSideScriptedProvider{scriptedProvider: base}
-		loop, err := NewLoop(Config{
-			Provider:        prov,
-			Model:           "claude-opus-5-5",
-			SystemPrompt:    "p",
-			MaxSteps:        4,
-			MaxTokens:       1024,
-			AssertInvariant: true,
-		}, b, log, reg)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		out, err := loop.Run(context.Background(), userMsg("continue"))
-		if err != nil {
-			t.Fatalf("Loop.Run failed: %v", err)
-		}
-		if len(base.requests) != 1 {
-			t.Fatalf("provider calls = %d, want 1 (proactive fallback must avoid HTTP 400 round-trip)", len(base.requests))
-		}
-		if out.ContextOverflowed || overflowEvents(log) != 0 {
-			t.Errorf("ContextOverflowed=%v overflowEvents=%d, want false and 0", out.ContextOverflowed, overflowEvents(log))
-		}
-		if compactionEvents(log) == 0 {
-			t.Error("expected client-side ToolResultCompacted events, got 0")
-		}
-		// Signed reasoning blocks after the first compacted tool result must be stripped.
-		if hasSignedReasoning(base.requests[0].Messages[2:]) {
-			t.Error("stale signed reasoning blocks remained on the wire after proactive client-side compaction")
-		}
-	})
 }
 
 // An unexpected HTTP 400 context-length refusal on a ServerSideClearing turn

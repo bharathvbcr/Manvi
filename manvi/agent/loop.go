@@ -950,9 +950,6 @@ func (l *Loop) compactPreparedWithMode(ctx context.Context, messages []llm.Messa
 			if fits {
 				return prep, false, nil
 			}
-			// Even maximum server-side clearing leaves the history over
-			// budget: fall through into client-side compaction and eviction
-			// proactively rather than sending a request the server refuses.
 			cachedPrep = prep
 			hasCachedPrep = true
 		} else if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
@@ -1098,8 +1095,8 @@ func (l *Loop) compactPreparedWithMode(ctx context.Context, messages []llm.Messa
 // after a server context-length refusal (parsing an explicit limit from the
 // error body when available or inferring a safe ceiling below the failed
 // calibrated estimate), persists it to session.Log, and runs emergency tiered
-// client-side compaction and eviction once — including as a reactive fallback
-// on ServerSideClearing and mid-round ServerSideEditing turns, where
+// client-side compaction once — including as a reactive fallback on
+// ServerSideClearing and mid-round ServerSideEditing turns, where
 // prepareHistoryContext strips invalidated signed thinking blocks before retry.
 func (l *Loop) recoverFromOverflow(ctx context.Context, messages []llm.Message, overflowErr error) (preparedHistory, bool, error) {
 	currentWindow := l.budgetFor(ctx).ContextWindow
