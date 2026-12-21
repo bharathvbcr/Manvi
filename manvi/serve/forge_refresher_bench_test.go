@@ -65,7 +65,7 @@ func TestForgeStatusRefresherBenchmarkSuite(t *testing.T) {
 		ProbeFn: func(ctx context.Context) error {
 			bgProbes.Add(1)
 			now := time.Now().UTC()
-			payload, _ := json.Marshal(map[string]any{
+			payload, _ := json.Marshal(stampForgeCacheEnvelope(map[string]any{
 				"fetched_at": now,
 				"status": map[string]any{
 					"updated":        now,
@@ -73,7 +73,7 @@ func TestForgeStatusRefresherBenchmarkSuite(t *testing.T) {
 					"slots_in_force": map[string]int{"heavy": 1, "light": 1},
 					"queue":          []any{},
 				},
-			})
+			}))
 			return os.WriteFile(cachePath, payload, 0o600)
 		},
 	})

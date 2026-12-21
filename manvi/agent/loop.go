@@ -749,6 +749,18 @@ func NewLoopContext(ctx context.Context, cfg Config, b *bus.Bus, log *session.Lo
 		}
 	}
 
+	if registry != nil && log != nil {
+		if cv := registry.ClaimVerifier(); cv != nil {
+			cv.SetTelemetrySink(func(rep tools.ClaimVerifyReport) {
+				// Strictly advisory: append to session log so ui.Project emits
+				// a wire-only ui.KindDiagnostic event without affecting model
+				// history or blocking verification verdicts.
+				rep.AdvisoryOnly = true
+				_, _ = log.Append(session.ClaimVerifyReport, rep)
+			})
+		}
+	}
+
 	// Compaction runs in the pre-step waterfall, but it does not rewrite the
 	// messages travelling through it. It appends to the log and re-derives, so
 	// what the model receives is what the log says — see agent/compaction.go
@@ -1856,6 +1868,13 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// normal path did not already end the turn.
 	defer l.closeOpenBoundaries()
 	defer l.announceTurnEnd(ctx)
+	claimsVerified := false
+	defer func() {
+		if !claimsVerified {
+			claimsVerified = true
+			l.verifyTurnClaims(&out, runErr)
+		}
+	}()
 	currentTurn, err := l.openTurn(ctx, prompt)
 	if err != nil {
 		return Outcome{}, err
@@ -2048,7 +2067,11 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		malformedCalls := len(response.Malformed) + tally.schemaErrors
 		validCalls := max(0, len(calls)-tally.schemaErrors)
 		malformedDecision := malformedCtrl.observe(
-			validCalls, malformedCalls, l.hitOutputCap(ctx, response), l.coreToolsOnly(),
+			validCalls,
+			malformedCalls,
+			malformedRetryTools(response.Malformed, tally.schemaErrorTools),
+			l.hitOutputCap(ctx, response),
+			l.coreToolsOnly(),
 		)
 		if malformedDecision.escalateEffort {
 			tally.circling = true
@@ -2098,7 +2121,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 			var retainedPinned []string
 			if malformedDecision.narrowTools {
 				before := len(l.schemas())
-				l.setTurnPinnedTools(tally.schemaErrorTools)
+				l.setTurnPinnedTools(malformedCtrl.pinnedTools())
 				l.turnCoreToolsOnly.Store(true)
 				afterSchemas := l.schemas()
 				after := len(afterSchemas)
@@ -2174,10 +2197,37 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 
 	out.ContextOverflowed = l.overflowed
 
+	if !claimsVerified {
+		claimsVerified = true
+		l.verifyTurnClaims(&out, nil)
+	}
+
 	if err := l.endTurn(); err != nil {
 		return out, err
 	}
 	return out, nil
+}
+
+// verifyTurnClaims runs advisory turn-end claim verification against the
+// turn's final assistant prose and resets the verifier's per-turn buffers so
+// probe and receipt memory stays bounded across multi-turn sessions.
+func (l *Loop) verifyTurnClaims(out *Outcome, runErr error) {
+	if l.tools == nil {
+		return
+	}
+	cv := l.tools.ClaimVerifier()
+	if cv == nil {
+		return
+	}
+	defer cv.ResetTurn()
+
+	finalText := ""
+	if out != nil {
+		finalText = out.Final.Text()
+	}
+	if runErr == nil || strings.TrimSpace(finalText) != "" || len(cv.Probes()) > 0 || len(cv.Receipts()) > 0 {
+		_ = cv.VerifyProse(finalText)
+	}
 }
 
 // endStep closes the open step in the log, recording what the step spent. A
@@ -2618,6 +2668,7 @@ type stepTally struct {
 }
 
 func (t *stepTally) recordSchemaErrorTool(name string) {
+	name = strings.TrimSpace(name)
 	if name == "" {
 		return
 	}
@@ -2627,6 +2678,27 @@ func (t *stepTally) recordSchemaErrorTool(name string) {
 		}
 	}
 	t.schemaErrorTools = append(t.schemaErrorTools, name)
+}
+
+// malformedRetryTools gathers trimmed, non-empty tool names from both
+// adapter-level response.Malformed entries and schema-validation rejections so
+// malformedController can pin every retried tool across a consecutive streak.
+func malformedRetryTools(malformed []llm.MalformedCall, schemaErrorTools []string) []string {
+	if len(malformed) == 0 && len(schemaErrorTools) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(malformed)+len(schemaErrorTools))
+	for _, m := range malformed {
+		if name := strings.TrimSpace(m.Name); name != "" {
+			names = append(names, name)
+		}
+	}
+	for _, name := range schemaErrorTools {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			names = append(names, trimmed)
+		}
+	}
+	return names
 }
 
 // dispatchCalls runs one response's tool calls, overlapping non-conflicting

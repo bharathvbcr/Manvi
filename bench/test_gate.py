@@ -368,12 +368,14 @@ check("paired ergonomics comparison regression fails closed",
       and eg_cmp_reg["regressed_metrics"] == ["wrong_tool_rate"],
       str(eg_cmp_reg))
 
-# ----------------------------------------------------------- stochastic pass-rate headroom & wire_probe_only
-print("stochastic pass-rate headroom (local-live-baseline.json) and wire_probe_only")
-# Regression prevented: local-live-baseline.json scores 0.0% pass_rate (0/6 episodes) on
-# qwen2.5-0.5b-instruct. Under gate_profile="stochastic" with max_drop=0.15, drop_ci_lo =
-# base_mean - cur_hi can never exceed max_drop, hiding pass_rate regressions behind a silent
-# "pass". evaluate_regression_gate must fail closed with unmeasurable_pass_rate_baseline.
+# ----------------------------------------------------------- fail-closed baseline headroom gate
+# Hidden pass-rate regression: bench/baselines/ci-live/local-live-baseline.json
+# scores 0.0% pass_rate (0/6 episodes) on qwen2.5-0.5b-instruct. Under
+# gate_profile="stochastic" with max_drop=0.15, drop_ci_lo = base_mean - cur_hi
+# can never exceed max_drop, hiding pass_rate regressions behind a silent
+# "pass". evaluate_regression_gate must fail closed with
+# unmeasurable_pass_rate_baseline unless explicitly waived for wire probes.
+print("fail-closed baseline headroom gate (local-live-baseline.json / pass_rate vs max_drop) and wire_probe_only")
 zero_base = _make_report(
     cells={
         "qwen2.5-0.5b-instruct|manvi": {
@@ -402,8 +404,18 @@ check("0.0% baseline with max_drop=0.15 fails closed under stochastic profile in
       g_zero_stoch["passed"] is False
       and "unmeasurable_pass_rate_baseline" in g_zero_stoch["failure_reasons"]
       and g_zero_stoch["cells"]["qwen2.5-0.5b-instruct|manvi"]["status"] == "unmeasurable_pass_rate_baseline"
-      and g_zero_stoch["unmeasurable_pass_rate_baseline_cells"] == ["qwen2.5-0.5b-instruct|manvi"],
+      and g_zero_stoch["unmeasurable_pass_rate_baseline_cells"] == ["qwen2.5-0.5b-instruct|manvi"]
+      and g_zero_stoch.get("zero_pass_baseline_allowed") is False,
       str(g_zero_stoch))
+
+g_zero_allow = gate_mod.evaluate_regression_gate(
+    zero_cur, zero_base, max_drop=0.15, allow_zero_pass_baseline=True
+)
+check("evaluate_regression_gate with allow_zero_pass_baseline=True passes wire checks and records zero_pass_baseline_allowed",
+      g_zero_allow["passed"] is True
+      and g_zero_allow.get("zero_pass_baseline_allowed") is True
+      and g_zero_allow["cells"]["qwen2.5-0.5b-instruct|manvi"].get("pass_rate_gating_disabled") is True,
+      str(g_zero_allow))
 
 # Also test directly against the committed frozen local-live-baseline.json
 local_live_path = os.path.join(HERE, "baselines", "ci-live", "local-live-baseline.json")
@@ -418,6 +430,15 @@ check("committed local-live-baseline.json fails closed with unmeasurable_pass_ra
       and len(g_local_live_stoch["unmeasurable_pass_rate_baseline_cells"]) == 2,
       str(g_local_live_stoch))
 
+g_live_allow_ok = gate_mod.evaluate_regression_gate(
+    local_live_doc, local_live_doc, max_drop=0.15, allow_drift=True, allow_zero_pass_baseline=True
+)
+check("local-live-baseline.json passes wire-probe mode when allow_zero_pass_baseline=True",
+      g_live_allow_ok["passed"] is True
+      and g_live_allow_ok.get("zero_pass_baseline_allowed") is True
+      and not g_live_allow_ok.get("unmeasurable_pass_rate_baseline_cells"),
+      str(g_live_allow_ok))
+
 # Boundary check: base_mean == max_drop (0.15 == 0.15) has zero detectable drop headroom
 boundary_base = copy.deepcopy(zero_base)
 boundary_base["cells"]["qwen2.5-0.5b-instruct|manvi"].update({"mean": 0.15, "lo": 0.05, "hi": 0.25})
@@ -428,6 +449,16 @@ check("stochastic profile fails closed when base_mean == max_drop (zero headroom
       g_boundary["passed"] is False
       and "unmeasurable_pass_rate_baseline" in g_boundary["failure_reasons"],
       str(g_boundary))
+
+headroom_base = copy.deepcopy(zero_base)
+headroom_base["cells"]["qwen2.5-0.5b-instruct|manvi"].update({"mean": 0.50, "lo": 0.25, "hi": 0.75})
+g_headroom_ok = gate_mod.evaluate_regression_gate(
+    copy.deepcopy(headroom_base), headroom_base, max_drop=0.15, gate_profile="stochastic"
+)
+check("evaluate_regression_gate passes when base_mean > max_drop (active pass_rate drop headroom)",
+      g_headroom_ok["passed"] is True
+      and "unmeasurable_pass_rate_baseline" not in g_headroom_ok["failure_reasons"],
+      str(g_headroom_ok))
 
 # wire_probe_only mode: allows 0.0% pass-rate CPU probe while keeping resource/decoding gates active
 g_wire_ok = gate_mod.evaluate_regression_gate(

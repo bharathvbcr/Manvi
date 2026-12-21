@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -13,19 +14,19 @@ import (
 // full, and absent from the palette and the completion dropdown that are the
 // only two places anyone goes looking.
 var uiCommands = []CommandSpec{
-	{Name: "settings", Summary: "browse every setting, its value, and where the value came from"},
-	{Name: "sessions", Summary: "switch between open sessions"},
-	{Name: "inspector", Summary: "toggle the right-hand thinking, steps, diffs, and info drawer (Ctrl+B)"},
-	{Name: "stack", Summary: "toggle stacked turn work capsules vs full verbose stream (Ctrl+O; in the prompt it expands a paste first)"},
-	{Name: "verbose", Summary: "toggle verbose transcript notices (show/hide routine index and provenance notices; Alt+V)"},
-	{Name: "edit", Summary: "compose the current prompt in $VISUAL / $EDITOR (Alt+E / F4)"},
-	{Name: "multiline", Summary: "toggle multiline composer mode (Alt+M)"},
-	{Name: "queue", Args: "[send | edit | clear]", Summary: "manage queued follow-up prompts"},
-	{Name: "copy", Summary: "open the smart copy menu for replies, code blocks, diffs, and thinking"},
-	{Name: "theme", Summary: "choose a colour palette (dark, light, terminal, plain)"},
-	{Name: "help", Summary: "show keyboard shortcuts and help"},
-	{Name: "clear", Summary: "clear this transcript"},
-	{Name: "quit", Summary: "leave manvi"},
+	{Name: "settings", ArgPolicy: ArgsNone, Summary: "browse every setting, its value, and where the value came from"},
+	{Name: "sessions", ArgPolicy: ArgsNone, Summary: "switch between open sessions"},
+	{Name: "inspector", Args: "[on|off]", ArgPolicy: ArgsToggleOnOff, Summary: "toggle the right-hand thinking, steps, diffs, and info drawer (Ctrl+B)"},
+	{Name: "stack", Aliases: []string{"compact"}, Args: "[on|off]", ArgPolicy: ArgsToggleOnOff, Summary: "toggle stacked turn work capsules vs full verbose stream (Ctrl+O; in the prompt it expands a paste first)"},
+	{Name: "verbose", Aliases: []string{"quiet"}, Args: "[on|off]", ArgPolicy: ArgsToggleOnOff, Summary: "toggle verbose transcript notices (show/hide routine index and provenance notices; Alt+V)"},
+	{Name: "edit", ArgPolicy: ArgsNone, Summary: "compose the current prompt in $VISUAL / $EDITOR (Alt+E / F4)"},
+	{Name: "multiline", Args: "[on|off]", ArgPolicy: ArgsToggleOnOff, Summary: "toggle multiline composer mode (Alt+M)"},
+	{Name: "queue", Args: "[send | edit | clear]", ArgPolicy: ArgsCustom, Summary: "manage queued follow-up prompts"},
+	{Name: "copy", ArgPolicy: ArgsNone, Summary: "open the smart copy menu for replies, code blocks, diffs, and thinking"},
+	{Name: "theme", ArgPolicy: ArgsNone, Summary: "choose a colour palette (dark, light, terminal, plain)"},
+	{Name: "help", ArgPolicy: ArgsNone, Summary: "show keyboard shortcuts and help"},
+	{Name: "clear", Aliases: []string{"cls"}, ArgPolicy: ArgsNone, Summary: "clear this transcript"},
+	{Name: "quit", Aliases: []string{"exit"}, ArgPolicy: ArgsNone, Summary: "leave manvi"},
 }
 
 // menuCommands is what the palette and the completion dropdown list: the
@@ -48,11 +49,24 @@ func (a *App) menuCommands() []CommandSpec {
 	return specs
 }
 
+func commandMatchesName(spec CommandSpec, name string) bool {
+	return spec.Name == name || slices.Contains(spec.Aliases, name)
+}
+
+func uiCommandSpec(name string) (CommandSpec, bool) {
+	for _, spec := range uiCommands {
+		if commandMatchesName(spec, name) {
+			return spec, true
+		}
+	}
+	return CommandSpec{}, false
+}
+
 // commandSpec finds a command's declared shape, or reports that neither the
 // host nor this package offers it.
 func (a *App) commandSpec(name string) (CommandSpec, bool) {
 	for _, spec := range a.menuCommands() {
-		if spec.Name == name {
+		if commandMatchesName(spec, name) {
 			return spec, true
 		}
 	}
@@ -227,28 +241,94 @@ func (a *App) armSetting(key string) []Effect {
 // face's own, or an alias of one.
 func (a *App) knownCommand(name string) bool {
 	for _, spec := range a.Host.Commands() {
-		if spec.Name == name {
+		if commandMatchesName(spec, name) {
 			return true
 		}
 	}
-	for _, spec := range uiCommands {
-		if spec.Name == name {
+	_, ok := uiCommandSpec(name)
+	return ok
+}
+
+// uiHelpRequested reports whether tokens ask for help: -h or --help anywhere
+// before "--".
+func uiHelpRequested(tokens []string) bool {
+	for _, tok := range tokens {
+		switch tok {
+		case "--":
+			return false
+		case "-h", "--help":
 			return true
 		}
-	}
-	// The aliases. They are not listed in either menu — one spelling per
-	// command is enough to find it by — but they still resolve.
-	switch name {
-	case "exit", "cls", "compact", "quiet":
-		return true
 	}
 	return false
+}
+
+func formatUICommandUsage(spec CommandSpec) string {
+	usage := "usage: /" + spec.Name
+	if spec.Args != "" {
+		usage += " " + spec.Args
+	}
+	if spec.Summary != "" {
+		usage += " — " + spec.Summary
+	}
+	return usage
+}
+
+// validateUIArgs enforces help interception and declarative ArgPolicy for a
+// UI-handled slash command before any action runs.
+func validateUIArgs(spec CommandSpec, args string) (toggleState *bool, notice string, kind StatusKind, stop bool) {
+	tokens := strings.Fields(args)
+	if uiHelpRequested(tokens) {
+		return nil, formatUICommandUsage(spec), StatusInfo, true
+	}
+	if len(tokens) > 0 && tokens[0] == "--" {
+		tokens = tokens[1:]
+	}
+	switch spec.ArgPolicy {
+	case ArgsNone:
+		if len(tokens) > 0 {
+			return nil, "usage: /" + spec.Name + " (takes no arguments)", StatusWarn, true
+		}
+	case ArgsToggleOnOff:
+		if len(tokens) == 0 {
+			return nil, "", StatusNeutral, false
+		}
+		if len(tokens) == 1 {
+			switch strings.ToLower(tokens[0]) {
+			case "on":
+				on := true
+				return &on, "", StatusNeutral, false
+			case "off":
+				off := false
+				return &off, "", StatusNeutral, false
+			}
+		}
+		usage := "usage: /" + spec.Name
+		if spec.Args != "" {
+			usage += " " + spec.Args
+		}
+		return nil, usage, StatusWarn, true
+	case ArgsCustom:
+		return nil, "", StatusNeutral, false
+	}
+	return nil, "", StatusNeutral, false
 }
 
 func (a *App) runCommand(name, args string) []Effect {
 	if a.Host != nil && !a.knownCommand(name) {
 		a.setNotice("no command /"+name+" — ctrl+p to list", StatusWarn)
 		return nil
+	}
+	var toggleState *bool
+	if spec, ok := uiCommandSpec(name); ok {
+		var notice string
+		var kind StatusKind
+		var stop bool
+		toggleState, notice, kind, stop = validateUIArgs(spec, args)
+		if stop {
+			a.setNotice(notice, kind)
+			return nil
+		}
 	}
 	// Global UI commands work even when no session is open (e.g. on the empty
 	// screen or during launch splash).
@@ -290,18 +370,34 @@ func (a *App) runCommand(name, args string) []Effect {
 		v.Scroll.Verbosity = verbosity
 		return nil
 	case "inspector":
-		a.toggleInspector()
+		if toggleState != nil {
+			a.setInspector(*toggleState)
+		} else {
+			a.toggleInspector()
+		}
 		return nil
 	case "stack", "compact":
-		a.toggleStackWork()
+		if toggleState != nil {
+			a.setStackWork(*toggleState)
+		} else {
+			a.toggleStackWork()
+		}
 		return nil
 	case "verbose", "quiet":
-		a.toggleTranscriptVerbosity()
+		if toggleState != nil {
+			a.setTranscriptVerbosity(*toggleState)
+		} else {
+			a.toggleTranscriptVerbosity()
+		}
 		return nil
 	case "edit":
 		return a.launchExternalEditor()
 	case "multiline":
-		a.toggleMultiline()
+		if toggleState != nil {
+			a.setMultiline(*toggleState)
+		} else {
+			a.toggleMultiline()
+		}
 		return nil
 	case "queue":
 		return a.runQueueCommand(v, args)

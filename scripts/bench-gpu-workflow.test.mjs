@@ -127,6 +127,39 @@ test("bench-gpu.yml gates paid providers and competitor arms behind workflow_dis
   );
   assert.match(localJob, /if:\s*always\(\)/);
   assert.match(paidJob, /if:\s*always\(\)/);
+
+  // Paid job supports hosted-live baseline gating and --capture-baseline without weakening approval gates.
+  assert.match(paidJob, /bench\/baselines\/hosted-live\/\$\{PAID_PROVIDER\}\.json/);
+  assert.match(paidJob, /--capture-baseline/);
+  assert.doesNotMatch(WORKFLOW, /--allow-short-dry-run/, "CI workflow must never pass --allow-short-dry-run");
+  assert.doesNotMatch(WORKFLOW, /--no-coverage-audit/, "CI workflow must never pass --no-coverage-audit");
+});
+
+test("bench/baselines/hosted-live/manifest.json mirrors gpu-live/manifest.json with pending_owner_measurement and no synthetic baselines", () => {
+  assert.ok(existsSync(HOSTED_MANIFEST_PATH), "bench/baselines/hosted-live/manifest.json must exist");
+  const gpuManifest = JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
+  const hostedManifest = JSON.parse(readFileSync(HOSTED_MANIFEST_PATH, "utf8"));
+
+  assert.equal(hostedManifest.schema_version, "hosted-live-baselines.v1");
+  assert.equal(hostedManifest.tasks_expected, gpuManifest.tasks_expected);
+  assert.equal(hostedManifest.repeat_min, gpuManifest.repeat_min);
+  assert.equal(hostedManifest.approval_required, true);
+  assert.equal(hostedManifest.approval_environment, "gpu-bench-paid-approval");
+  assert.equal(hostedManifest.approval_phrase, "APPROVE-PAID-BENCH");
+  assert.deepEqual(hostedManifest.gate_thresholds, gpuManifest.gate_thresholds);
+
+  assert.deepEqual(Object.keys(hostedManifest.providers).sort(), ["anthropic", "gemini", "xai"]);
+  const hostedDir = path.dirname(HOSTED_MANIFEST_PATH);
+  for (const [prov, cfg] of Object.entries(hostedManifest.providers)) {
+    assert.ok(typeof cfg.model === "string" && cfg.model.length > 0, `${prov} must pin a default model`);
+    assert.equal(cfg.baseline_file, `${prov}.json`);
+    assert.equal(cfg.status, "pending_owner_measurement", `${prov} must remain pending_owner_measurement`);
+    assert.equal(
+      existsSync(path.join(hostedDir, cfg.baseline_file)),
+      false,
+      `no synthetic hosted baseline JSON may be committed for ${prov}`,
+    );
+  }
 });
 
 // ---------------------------------------------------------------- 3. Runner guardrails & mock-endpoint dry runs
@@ -170,6 +203,17 @@ test("bench-gpu-run.sh refuses unknown harnesses, --share-gpu, unapproved paid s
     ]);
     assert.equal(rMissingBase.status, 1);
     assert.match(rMissingBase.stderr, /FAIL-CLOSED: baseline file not found/);
+
+    // Hosted provider also fails closed when its hosted-live baseline is absent (even with --allow-paid-spend).
+    const rMissingHostedBase = run(
+      [
+        "--provider", "anthropic", "--model", "claude-sonnet-4-20250514",
+        "--allow-paid-spend", "--artifact-dir", tmp,
+      ],
+      { ANTHROPIC_API_KEY: "test-key-not-sent" },
+    );
+    assert.equal(rMissingHostedBase.status, 1);
+    assert.match(rMissingHostedBase.stderr, /FAIL-CLOSED: baseline file not found:.*hosted-live\/anthropic\.json/);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -177,10 +221,11 @@ test("bench-gpu-run.sh refuses unknown harnesses, --share-gpu, unapproved paid s
 
 /**
  * Starts a local loopback HTTP server mocking Ollama, vLLM, or LM Studio.
- * @param {{ runtime: 'ollama'|'vllm'|'lm-studio', model: string, mode: 'pass'|'regress'|'unserved' }} cfg
+ * @param {{ runtime: 'ollama'|'vllm'|'lm-studio', model: string, mode: 'pass'|'regress'|'unserved'|'mixed' }} cfg
  */
 function startMockLocalServer(cfg) {
   let reqCount = 0;
+  let episodeCount = 0;
   const fixedSearch = [
     'def search_range(nums, target):',
     '    lo, hi = 0, len(nums)',
@@ -201,6 +246,13 @@ function startMockLocalServer(cfg) {
     '        else:',
     '            hi = mid',
     '    return (first, lo - 1)',
+    '',
+  ].join("\n");
+
+  const fixedSlugify = [
+    'import re',
+    'def slugify(s):',
+    '    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")',
     '',
   ].join("\n");
 
@@ -244,17 +296,26 @@ function startMockLocalServer(cfg) {
         const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
         const messages = body.messages || [];
         const toolResults = messages.filter((m) => m.role === "tool").length;
+        if (toolResults === 0) {
+          episodeCount += 1;
+        }
+        const shouldPass =
+          cfg.mode === "pass" || (cfg.mode === "mixed" && episodeCount % 2 === 1);
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        if (cfg.mode === "pass" && toolResults < 2) {
+        if (shouldPass && toolResults < 2) {
+          const isClassfix = cfg.task === "classfix";
           const toolCall =
             toolResults === 0
               ? {
                   name: "devcouncil_read_file",
-                  arguments: JSON.stringify({ path: "searchlib.py" }),
+                  arguments: JSON.stringify({ path: isClassfix ? "slugify.py" : "searchlib.py" }),
                 }
               : {
                   name: "devcouncil_write_file",
-                  arguments: JSON.stringify({ path: "searchlib.py", content: fixedSearch }),
+                  arguments: JSON.stringify({
+                    path: isClassfix ? "slugify.py" : "searchlib.py",
+                    content: isClassfix ? fixedSlugify : fixedSearch,
+                  }),
                 };
           const toolChunk = {
             id: `chatcmpl-${reqCount}`,
@@ -377,7 +438,7 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
     );
     writeFileSync(
       sweAgentBin,
-      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'sweagent 1.1.0'; exit 0; fi\nif [[ "\${1:-}" == "run" && "\${2:-}" == "--help" ]]; then echo 'Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt>'; exit 0; fi\n${peerProxyCall}\necho 'sweagent stub done'\nexit 0\n`,
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'sweagent 1.1.0'; exit 0; fi\nif [[ "\${1:-}" == "run" && "\${2:-}" == "--help" ]]; then echo 'Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt> --env.repo.path <dir>'; exit 0; fi\n${peerProxyCall}\necho 'sweagent stub done'\nexit 0\n`,
     );
     for (const b of [aiderBin, piBin, opencodeBin, openhandsBin, sweAgentBin]) {
       chmodSync(b, 0o755);
@@ -729,6 +790,107 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
       assert.equal(doc.provenance["mock-lms-model|manvi"].protocol.local_server_version, "0.3.14");
     } finally {
       await lmSrv.close();
+    }
+
+    // 6. Post-capture baseline validator (full --repeat 5 without --allow-short-dry-run or --no-coverage-audit):
+    // rejects zero-pass candidates, rejects degenerate all-pass candidates, and accepts mixed non-degenerate candidates.
+    const vllmZero = await startMockLocalServer({ runtime: "vllm", model: "mock-vllm-model", mode: "regress", task: "classfix" });
+    const zeroCapDir = path.join(tmp, "art-cap-zero");
+    try {
+      const rZeroCap = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", vllmZero.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", zeroCapDir,
+          "--capture-baseline",
+          ...extraFlags,
+        ],
+        { env: baseEnv },
+      );
+      assert.notEqual(rZeroCap.status, 0, "capture-baseline must reject zero-pass candidate");
+      assert.match(rZeroCap.stderr, /FAIL-CLOSED: candidate baseline rejected/);
+      assert.match(rZeroCap.stderr, /unmeasurable pass-rate headroom/);
+      assert.equal(existsSync(path.join(zeroCapDir, "baseline-candidate.json")), false);
+    } finally {
+      await vllmZero.close();
+    }
+
+    const vllmAllPass = await startMockLocalServer({ runtime: "vllm", model: "mock-vllm-model", mode: "pass", task: "classfix" });
+    const degenCapDir = path.join(tmp, "art-cap-degen");
+    try {
+      const rDegenCap = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", vllmAllPass.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", degenCapDir,
+          "--capture-baseline",
+          ...extraFlags,
+        ],
+        { env: baseEnv },
+      );
+      assert.notEqual(rDegenCap.status, 0, "capture-baseline must reject degenerate all-pass candidate");
+      assert.match(rDegenCap.stderr, /FAIL-CLOSED: candidate baseline rejected/);
+      assert.match(rDegenCap.stderr, /degenerate_intervals is non-empty/);
+      assert.equal(existsSync(path.join(degenCapDir, "baseline-candidate.json")), false);
+    } finally {
+      await vllmAllPass.close();
+    }
+
+    const vllmMixed = await startMockLocalServer({ runtime: "vllm", model: "mock-vllm-model", mode: "mixed", task: "classfix" });
+    const mixedCapDir = path.join(tmp, "art-cap-mixed");
+    try {
+      const rMixedCap = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", vllmMixed.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", mixedCapDir,
+          "--capture-baseline",
+          ...extraFlags,
+        ],
+        { env: baseEnv },
+      );
+      assert.equal(rMixedCap.status, 0, `mixed non-degenerate capture must pass:\n${rMixedCap.stdout}\n${rMixedCap.stderr}`);
+      const mixedFile = path.join(mixedCapDir, "baseline-candidate.json");
+      assert.ok(existsSync(mixedFile), "validated mixed baseline-candidate.json must be written");
+      const mixedDoc = JSON.parse(readFileSync(mixedFile, "utf8"));
+      assert.ok(mixedDoc.cells["mock-vllm-model|manvi"].mean > 0.05);
+      assert.deepEqual(mixedDoc.degenerate_intervals, {});
+      assert.notEqual(mixedDoc.coverage.skipped, true);
+    } finally {
+      await vllmMixed.close();
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });

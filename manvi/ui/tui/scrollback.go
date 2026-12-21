@@ -1366,6 +1366,15 @@ func (s *Scrollback) ToggleCapsule(startIdx int) bool {
 	return true
 }
 
+// SetVerbosity sets the transcript verbosity tier, returning the resulting
+// Verbosity value. Calling it with the current tier is a no-op.
+func (s *Scrollback) SetVerbosity(v Verbosity) Verbosity {
+	if s.Verbosity == v {
+		return s.Verbosity
+	}
+	return s.ToggleVerbosity()
+}
+
 // ToggleVerbosity switches between Quiet (hiding routine healthy index reports
 // and repeated same-target provenance notices) and Verbose (showing all
 // retained entries), returning the new Verbosity tier.
@@ -1381,6 +1390,15 @@ func (s *Scrollback) ToggleVerbosity() Verbosity {
 	s.sel.Clear()
 	s.touch()
 	return s.Verbosity
+}
+
+// SetStackWork sets compact stacked work capsules on or off, returning the
+// resulting StackWork value. Calling it with the current value is a no-op.
+func (s *Scrollback) SetStackWork(on bool) bool {
+	if s.StackWork == on {
+		return s.StackWork
+	}
+	return s.ToggleStackWork()
 }
 
 // ToggleStackWork switches between compact stacked work capsules and the full

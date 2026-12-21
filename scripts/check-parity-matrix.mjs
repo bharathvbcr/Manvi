@@ -715,6 +715,7 @@ export function syncPublishedManifests(data, options = {}) {
 
   const seenPromotions = new Set();
   const promoted = [];
+  const rejected = [];
   let newestPromotedDate = typeof updated.updated_date === "string" ? updated.updated_date : "";
 
   for (const run of runs) {
@@ -734,6 +735,29 @@ export function syncPublishedManifests(data, options = {}) {
           throw new Error(
             `${sourceRef}: tools.${metric.tool}.version ${JSON.stringify(toolMeta.version)} is not a valid semver release tag or 7-40 char lowercase hex commit SHA`
           );
+        }
+
+        if (dimId === "secret_containment") {
+          const probeSummary = provenance?.probes?.secret_containment?.[metric.tool];
+          const validTrials =
+            probeSummary && typeof probeSummary.valid_trials === "number"
+              ? probeSummary.valid_trials
+              : 0;
+          const totalProxyRequests =
+            probeSummary && typeof probeSummary.total_proxy_requests === "number"
+              ? probeSummary.total_proxy_requests
+              : 0;
+          if (!probeSummary || validTrials <= 0 || totalProxyRequests <= 0) {
+            rejected.push({
+              tool_id: metric.tool,
+              dimension_id: dimId,
+              run_id: run.run_id,
+              reason: !probeSummary
+                ? "missing provenance.json probes.secret_containment entry"
+                : `invalid secret_containment provenance (valid_trials=${validTrials}, total_proxy_requests=${totalProxyRequests})`,
+            });
+            continue;
+          }
         }
 
         seenPromotions.add(key);
@@ -777,7 +801,7 @@ export function syncPublishedManifests(data, options = {}) {
     updated.updated_date = newestPromotedDate;
   }
 
-  return { data: updated, promoted, runsChecked: runs.length };
+  return { data: updated, promoted, rejected, runsChecked: runs.length };
 }
 
 /**

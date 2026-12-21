@@ -428,3 +428,206 @@ func TestSlashTriggerCursorAtZeroDoesNotPanic(t *testing.T) {
 		}
 	})
 }
+
+func TestArgsNoneUICommandsHelpAndRejectUnexpectedArgs(t *testing.T) {
+	var zeroArgSpecs []CommandSpec
+	for _, spec := range uiCommands {
+		if spec.ArgPolicy == ArgsNone {
+			zeroArgSpecs = append(zeroArgSpecs, spec)
+		}
+	}
+	if len(zeroArgSpecs) == 0 {
+		t.Fatal("expected at least one ArgsNone UI command")
+	}
+
+	for _, spec := range zeroArgSpecs {
+		names := append([]string{spec.Name}, spec.Aliases...)
+		for _, invoked := range names {
+			t.Run(invoked+"/help", func(t *testing.T) {
+				for _, helpArg := range []string{"-h", "--help", "extra --help"} {
+					a := newSlashTestApp()
+					mustCurrent(a).Apply(ui.Event{Kind: ui.KindNotice, Text: "keep-me"})
+					beforeLen := a.Current().Scroll.Len()
+
+					effects := a.runCommand(invoked, helpArg)
+					if len(effects) != 0 {
+						t.Fatalf("/%s %s returned effects %#v, want none", invoked, helpArg, effects)
+					}
+					if a.Quitting() {
+						t.Fatalf("/%s %s triggered quit", invoked, helpArg)
+					}
+					if a.overlay != nil {
+						t.Fatalf("/%s %s opened overlay %+v", invoked, helpArg, a.overlay)
+					}
+					if a.Current().Scroll.Len() != beforeLen {
+						t.Fatalf("/%s %s mutated scrollback len %d -> %d", invoked, helpArg, beforeLen, a.Current().Scroll.Len())
+					}
+					notice, kind := a.Notice()
+					if kind != StatusInfo || !strings.Contains(notice, "usage: /"+spec.Name) {
+						t.Fatalf("/%s %s notice = %q (%v), want StatusInfo usage for /%s", invoked, helpArg, notice, kind, spec.Name)
+					}
+				}
+			})
+
+			t.Run(invoked+"/reject-args", func(t *testing.T) {
+				for _, badArg := range []string{"--bogus", "unexpected", "-- --help"} {
+					a := newSlashTestApp()
+					mustCurrent(a).Apply(ui.Event{Kind: ui.KindNotice, Text: "keep-me"})
+					beforeLen := a.Current().Scroll.Len()
+
+					effects := a.runCommand(invoked, badArg)
+					if len(effects) != 0 {
+						t.Fatalf("/%s %s returned effects %#v, want none", invoked, badArg, effects)
+					}
+					if a.Quitting() {
+						t.Fatalf("/%s %s triggered quit", invoked, badArg)
+					}
+					if a.overlay != nil {
+						t.Fatalf("/%s %s opened overlay %+v", invoked, badArg, a.overlay)
+					}
+					if a.Current().Scroll.Len() != beforeLen {
+						t.Fatalf("/%s %s mutated scrollback len %d -> %d", invoked, badArg, beforeLen, a.Current().Scroll.Len())
+					}
+					notice, kind := a.Notice()
+					if kind != StatusWarn || !strings.Contains(notice, "usage: /"+spec.Name) {
+						t.Fatalf("/%s %s notice = %q (%v), want StatusWarn usage for /%s", invoked, badArg, notice, kind, spec.Name)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestToggleUICommandsExplicitOnOffBareHelpAndInvalid(t *testing.T) {
+	cases := []struct {
+		invoked   string
+		canonical string
+		state     func(*App) bool
+		reset     func(*App, bool)
+	}{
+		{
+			invoked:   "multiline",
+			canonical: "multiline",
+			state:     func(a *App) bool { return a.Current().Prompt.Multiline },
+			reset:     func(a *App, v bool) { a.Current().Prompt.Multiline = v },
+		},
+		{
+			invoked:   "stack",
+			canonical: "stack",
+			state:     func(a *App) bool { return a.Current().Scroll.StackWork },
+			reset:     func(a *App, v bool) { a.Current().Scroll.StackWork = v },
+		},
+		{
+			invoked:   "compact",
+			canonical: "stack",
+			state:     func(a *App) bool { return a.Current().Scroll.StackWork },
+			reset:     func(a *App, v bool) { a.Current().Scroll.StackWork = v },
+		},
+		{
+			invoked:   "inspector",
+			canonical: "inspector",
+			state:     func(a *App) bool { return a.Current().Inspector.Open },
+			reset:     func(a *App, v bool) { a.Current().Inspector.Open = v },
+		},
+		{
+			invoked:   "verbose",
+			canonical: "verbose",
+			state:     func(a *App) bool { return a.Current().Scroll.Verbosity == VerbosityVerbose },
+			reset: func(a *App, v bool) {
+				if v {
+					a.Current().Scroll.Verbosity = VerbosityVerbose
+				} else {
+					a.Current().Scroll.Verbosity = VerbosityQuiet
+				}
+			},
+		},
+		{
+			invoked:   "quiet",
+			canonical: "verbose",
+			state:     func(a *App) bool { return a.Current().Scroll.Verbosity == VerbosityVerbose },
+			reset: func(a *App, v bool) {
+				if v {
+					a.Current().Scroll.Verbosity = VerbosityVerbose
+				} else {
+					a.Current().Scroll.Verbosity = VerbosityQuiet
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.invoked, func(t *testing.T) {
+			a := newSlashTestApp()
+			// Wide viewport so inspector opens as side drawer cleanly.
+			a.Dispatch(ActionResize{W: 140, H: 30})
+			tc.reset(a, false)
+
+			// Explicit on (idempotent across repeated calls).
+			a.runCommand(tc.invoked, "on")
+			if !tc.state(a) {
+				t.Fatalf("/%s on did not enable state", tc.invoked)
+			}
+			a.runCommand(tc.invoked, "ON")
+			if !tc.state(a) {
+				t.Fatalf("second /%s ON toggled state off instead of staying on", tc.invoked)
+			}
+
+			// Explicit off (idempotent across repeated calls).
+			a.runCommand(tc.invoked, "off")
+			if tc.state(a) {
+				t.Fatalf("/%s off did not disable state", tc.invoked)
+			}
+			a.runCommand(tc.invoked, "OFF")
+			if tc.state(a) {
+				t.Fatalf("second /%s OFF toggled state on instead of staying off", tc.invoked)
+			}
+
+			// Bare invocation toggles state.
+			a.runCommand(tc.invoked, "")
+			if !tc.state(a) {
+				t.Fatalf("bare /%s did not toggle false -> true", tc.invoked)
+			}
+			a.runCommand(tc.invoked, "")
+			if tc.state(a) {
+				t.Fatalf("second bare /%s did not toggle true -> false", tc.invoked)
+			}
+
+			// Help flags answer without mutating state.
+			for _, helpArg := range []string{"-h", "--help"} {
+				before := tc.state(a)
+				a.runCommand(tc.invoked, helpArg)
+				if tc.state(a) != before {
+					t.Fatalf("/%s %s mutated state %v -> %v", tc.invoked, helpArg, before, tc.state(a))
+				}
+				notice, kind := a.Notice()
+				if kind != StatusInfo || !strings.Contains(notice, "usage: /"+tc.canonical+" [on|off]") {
+					t.Fatalf("/%s %s notice = %q (%v), want StatusInfo usage", tc.invoked, helpArg, notice, kind)
+				}
+			}
+
+			// Invalid tokens return StatusWarn without mutating state.
+			for _, badArg := range []string{"maybe", "--bogus", "on off", "-- --help"} {
+				before := tc.state(a)
+				a.runCommand(tc.invoked, badArg)
+				if tc.state(a) != before {
+					t.Fatalf("/%s %s mutated state %v -> %v", tc.invoked, badArg, before, tc.state(a))
+				}
+				notice, kind := a.Notice()
+				if kind != StatusWarn || !strings.Contains(notice, "usage: /"+tc.canonical+" [on|off]") {
+					t.Fatalf("/%s %s notice = %q (%v), want StatusWarn usage", tc.invoked, badArg, notice, kind)
+				}
+			}
+
+			// Inline completion Enter still runs canonical toggle commands bare.
+			if tc.invoked == tc.canonical {
+				a.Current().Prompt.Clear()
+				before := tc.state(a)
+				typeText(a, "/"+tc.invoked)
+				key(a, "enter")
+				if tc.state(a) == before {
+					t.Fatalf("/%s + Enter from inline dropdown did not run bare", tc.invoked)
+				}
+			}
+		})
+	}
+}

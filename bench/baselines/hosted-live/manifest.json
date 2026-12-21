@@ -8,8 +8,9 @@
     "aider"
   ],
   "schedule": "rotate",
-  "approval_phrase": "APPROVE-PAID-BENCH",
+  "approval_required": true,
   "approval_environment": "gpu-bench-paid-approval",
+  "approval_phrase": "APPROVE-PAID-BENCH",
   "max_episodes_per_run": 190,
   "selectable_hosted_harnesses": [
     "manvi",

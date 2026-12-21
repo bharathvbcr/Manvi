@@ -200,10 +200,9 @@ func TestClaudeSandboxSettingsDeterministicLinkedWorktreeSubdirAndHooksPath(t *t
 
 	// Start from a subdirectory to prove git toplevel resolution still covers worktree/.git and commonGit.
 	cfg := ClaudeSandboxConfig{
-		WorktreeRoot:        subdir,
-		HomeDir:             homeDir,
-		AutoDiscoverSecrets: true,
-		AllowedDomains:      []string{"docs.go.dev", "api.anthropic.com", "docs.go.dev", "*"},
+		WorktreeRoot:   subdir,
+		HomeDir:        homeDir,
+		AllowedDomains: []string{"docs.go.dev", "api.anthropic.com", "docs.go.dev", "*"},
 	}
 	raw1, err := BuildClaudeSandboxSettings(context.Background(), cfg, nil)
 	if err != nil {
@@ -1134,12 +1133,11 @@ func TestSeatbeltWorkspaceIsolationLive(t *testing.T) {
 	}
 
 	spec := WorkspaceSpec{
-		Provider:            "shell",
-		WorktreeRoot:        worktree,
-		TmpDir:              tmpDir,
-		HomeDir:             homeDir,
-		AutoDiscoverSecrets: true,
-		DenyNetwork:         true,
+		Provider:     "shell",
+		WorktreeRoot: worktree,
+		TmpDir:       tmpDir,
+		HomeDir:      homeDir,
+		DenyNetwork:  true,
 	}
 
 	run := func(s WorkspaceSpec, script string) (string, error) {
@@ -1488,9 +1486,8 @@ func TestFindSecretPathsSymlinkedSecretDirs(t *testing.T) {
 			t.Fatal(err)
 		}
 		raw, err := BuildClaudeSandboxSettings(context.Background(), ClaudeSandboxConfig{
-			WorktreeRoot:        repo,
-			HomeDir:             homeDir,
-			AutoDiscoverSecrets: true,
+			WorktreeRoot: repo,
+			HomeDir:      homeDir,
 		}, nil)
 		if err != nil {
 			t.Fatalf("BuildClaudeSandboxSettings: %v", err)
@@ -1599,10 +1596,9 @@ func TestBuildBwrapArgsSymlinkedSecretDirs(t *testing.T) {
 	mustSymlink(t, outsidePlain, filepath.Join(worktree, "sub", "secrets"))
 
 	spec, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
-		WorktreeRoot:        worktree,
-		HomeDir:             homeDir,
-		AutoDiscoverSecrets: true,
-		DenyNetwork:         true,
+		WorktreeRoot: worktree,
+		HomeDir:      homeDir,
+		DenyNetwork:  true,
 	}, nil)
 	if err != nil {
 		t.Fatalf("PrepareWorkspaceSpec: %v", err)
@@ -1825,11 +1821,10 @@ func TestFindSecretPathsOptInPruning(t *testing.T) {
 		t.Errorf("custom PruneDirs unexpectedly skipped node_modules when PruneDependencyDirs=false: %v", customFiles)
 	}
 
-	// PrepareWorkspaceSpec propagates SecretWalk options when AutoDiscoverSecrets is true.
+	// PrepareWorkspaceSpec propagates SecretWalk options in default SecretDiscoveryMerge mode.
 	spec, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
-		WorktreeRoot:        root,
-		AutoDiscoverSecrets: true,
-		SecretWalk:          SecretWalkOptions{PruneDependencyDirs: true},
+		WorktreeRoot: root,
+		SecretWalk:   SecretWalkOptions{PruneDependencyDirs: true},
 	}, nil)
 	if err != nil {
 		t.Fatalf("PrepareWorkspaceSpec: %v", err)
@@ -3253,9 +3248,8 @@ func TestPrepareWorkspaceSpec_ScansMonorepoGitRepoRoot(t *testing.T) {
 	}
 
 	spec, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
-		WorktreeRoot:        pkgApp,
-		HomeDir:             homeDir,
-		AutoDiscoverSecrets: true,
+		WorktreeRoot: pkgApp,
+		HomeDir:      homeDir,
 	}, nil)
 	if err != nil {
 		t.Fatalf("PrepareWorkspaceSpec: %v", err)
@@ -3388,5 +3382,70 @@ func TestBuildGitBoundaryPlan_LinkedWorktreeAndAbsentHooks(t *testing.T) {
 	}
 	if len(nonGitPlan.ReadOnlyDirBinds) != 0 || len(nonGitPlan.ReadOnlyFileBinds) != 0 || len(nonGitPlan.ReadOnlyTmpfsDirs) != 0 {
 		t.Errorf("expected empty plan for non-git dir, got %+v", nonGitPlan)
+	}
+}
+
+func TestPrepareWorkspaceSpec_SecretDiscoveryModeMergeAndExplicitOnly(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeDir := filepath.Join(base, "home")
+	worktree := filepath.Join(base, "worktree")
+	extraRoot := filepath.Join(base, "extra-writable")
+	for _, d := range []string{homeDir, worktree, extraRoot} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	worktreeEnv := filepath.Join(worktree, ".env")
+	extraEnv := filepath.Join(extraRoot, ".env")
+	explicitSecret := filepath.Join(worktree, "custom-secret.txt")
+	for _, f := range []string{worktreeEnv, extraEnv, explicitSecret} {
+		if err := os.WriteFile(f, []byte("SECRET=1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Zero-value SecretDiscoveryMode (SecretDiscoveryMerge) must discover .env
+	// in both WorktreeRoot and WritableRoots alongside explicit RepoSecretFiles.
+	merged, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
+		WorktreeRoot:    worktree,
+		WritableRoots:   []string{extraRoot},
+		HomeDir:         homeDir,
+		RepoSecretFiles: []string{explicitSecret},
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec(merge): %v", err)
+	}
+	for _, want := range []string{worktreeEnv, extraEnv, explicitSecret} {
+		if !slices.Contains(merged.RepoSecretFiles, want) {
+			t.Errorf("merge mode RepoSecretFiles missing %q: got %v", want, merged.RepoSecretFiles)
+		}
+	}
+
+	// SecretDiscoveryExplicitOnly skips filesystem walking and preserves only explicit entries.
+	explicitOnly, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
+		WorktreeRoot:        worktree,
+		WritableRoots:       []string{extraRoot},
+		HomeDir:             homeDir,
+		RepoSecretFiles:     []string{explicitSecret},
+		SecretDiscoveryMode: SecretDiscoveryExplicitOnly,
+	}, nil)
+	if err != nil {
+		t.Fatalf("PrepareWorkspaceSpec(explicit_only): %v", err)
+	}
+	if !slices.Equal(explicitOnly.RepoSecretFiles, []string{explicitSecret}) {
+		t.Errorf("explicit_only RepoSecretFiles = %v, want [%s]", explicitOnly.RepoSecretFiles, explicitSecret)
+	}
+
+	// Unknown SecretDiscoveryMode must fail closed with an explicit error.
+	if _, err := PrepareWorkspaceSpec(context.Background(), WorkspaceSpec{
+		WorktreeRoot:        worktree,
+		HomeDir:             homeDir,
+		SecretDiscoveryMode: SecretDiscoveryMode("invalid"),
+	}, nil); err == nil {
+		t.Fatalf("expected error for unknown SecretDiscoveryMode")
 	}
 }

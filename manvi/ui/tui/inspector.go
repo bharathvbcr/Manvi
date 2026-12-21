@@ -72,7 +72,6 @@ type Inspector struct {
 	tabRects   [inspectorTabCount]render.Rect
 	prevBtn    render.Rect
 	nextBtn    render.Rect
-	copyBtn    render.Rect
 	closeBtn   render.Rect
 	fileRects  []inspectorItemRect
 	agentRects []inspectorAgentRect
@@ -564,9 +563,6 @@ func (ins *Inspector) Click(x, y int, v *AgentView) (copiedLabel, copiedText str
 		ins.StepThought(1, len(thoughtsOf(v.Scroll.Entries())))
 		return "", ""
 	}
-	if !ins.copyBtn.Empty() && ins.copyBtn.Contains(x, y) {
-		return ins.CopyContent(v)
-	}
 	for _, fr := range ins.fileRects {
 		if fr.rect.Contains(x, y) {
 			ins.diffIdx = fr.idx
@@ -589,7 +585,6 @@ func (ins *Inspector) Draw(b *render.Buffer, r render.Rect, th Theme, v *AgentVi
 	ins.rect = render.Rect{}
 	ins.prevBtn = render.Rect{}
 	ins.nextBtn = render.Rect{}
-	ins.copyBtn = render.Rect{}
 	ins.closeBtn = render.Rect{}
 	ins.fileRects = ins.fileRects[:0]
 	ins.agentRects = ins.agentRects[:0]
@@ -602,19 +597,25 @@ func (ins *Inspector) Draw(b *render.Buffer, r render.Rect, th Theme, v *AgentVi
 	ins.rect = r
 
 	g := th.Glyphs()
-	// Left vertical rule separating transcript from drawer.
-	divider, pane := r.SplitLeft(1)
-	divColor := th.ruleColor()
-	if focused {
-		divColor = th.Accent
-	}
-	divStyle := render.Style{Fg: divColor, Bg: th.Bg}
-	for y := divider.Y; y < divider.Bottom(); y++ {
-		b.SetString(divider.X, y, g.VBar, divStyle)
-	}
+	var inner render.Rect
+	if ins.modal {
+		b.Fill(r, ' ', th.Base())
+		inner = r.Pad(0, 1, 0, 0)
+	} else {
+		// Left vertical rule separating transcript from drawer.
+		divider, pane := r.SplitLeft(1)
+		divColor := th.ruleColor()
+		if focused {
+			divColor = th.Accent
+		}
+		divStyle := render.Style{Fg: divColor, Bg: th.Bg}
+		for y := divider.Y; y < divider.Bottom(); y++ {
+			b.SetString(divider.X, y, g.VBar, divStyle)
+		}
 
-	b.Fill(pane, ' ', th.Base())
-	inner := pane.Pad(0, 1, 0, 1)
+		b.Fill(pane, ' ', th.Base())
+		inner = pane.Pad(0, 1, 0, 1)
+	}
 	if inner.Empty() {
 		return
 	}
@@ -686,8 +687,6 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 		ins.thinkMaxScroll = 0
 		render.Styled("No thinking trace in this session yet.", th.Subtle()).
 			Truncate(r.W).Draw(b, r.X, r.Y+1)
-		render.Styled("Reasoning streams here automatically as turns run.", th.Subtle()).
-			Truncate(r.W).Draw(b, r.X, r.Y+2)
 		return
 	}
 	idx := ins.thoughtIdx
@@ -709,23 +708,19 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 		head = head.Append(" ["+cur.Event.Agent+"]", th.Subtle())
 	}
 
-	// Controls on the right: [◀] [▶] [y] (ASCII: [<] [>] [y])
-	prevTxt, nextTxt, copyTxt := "["+g.Prev+"]", "["+g.Next+"]", "[y]"
-	ctrlW := render.StringWidth(prevTxt) + 1 + render.StringWidth(nextTxt) + 1 + render.StringWidth(copyTxt)
+	// Controls on the right: [◀] [▶] (ASCII: [<] [>])
+	prevTxt, nextTxt := "["+g.Prev+"]", "["+g.Next+"]"
+	ctrlW := render.StringWidth(prevTxt) + 1 + render.StringWidth(nextTxt)
 	head.Truncate(max(hdr.W-ctrlW-1, 8)).Draw(b, hdr.X, hdr.Y)
 	if hdr.W >= ctrlW+12 {
 		rx := hdr.Right() - ctrlW
 		pw := render.StringWidth(prevTxt)
 		nw := render.StringWidth(nextTxt)
-		cw := render.StringWidth(copyTxt)
 		render.Styled(prevTxt, th.Subtle()).Draw(b, rx, hdr.Y)
 		ins.prevBtn = render.Rect{X: rx, Y: hdr.Y, W: pw, H: 1}
 		rx += pw + 1
 		render.Styled(nextTxt, th.Subtle()).Draw(b, rx, hdr.Y)
 		ins.nextBtn = render.Rect{X: rx, Y: hdr.Y, W: nw, H: 1}
-		rx += nw + 1
-		render.Styled(copyTxt, th.Muted()).Draw(b, rx, hdr.Y)
-		ins.copyBtn = render.Rect{X: rx, Y: hdr.Y, W: cw, H: 1}
 	}
 
 	_, body = body.SplitTop(1)
@@ -1100,12 +1095,9 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		y++
 	}
 
-	if y+1 >= r.Bottom() {
+	if y >= r.Bottom() {
 		return
 	}
-	// Copy diff button row.
-	copyLbl := "[y] copy diff"
-	cw := render.StringWidth(copyLbl)
 	leftLbl := ""
 	selEdit := edits[idx].edit
 	switch {
@@ -1114,22 +1106,16 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		if selEdit.AllowMultiple {
 			leftLbl = "snippet lines · per match"
 		}
-	case selEdit.Tool == "write_file" && !selEdit.HasBaseline:
-		leftLbl = "full-file write"
 	case selEdit.Tool == "delete_file":
 		leftLbl = "file deleted"
 	}
 	if leftLbl != "" {
-		avail := r.W - cw - 1
-		if avail > 0 {
-			render.Styled(leftLbl, th.Subtle()).Truncate(avail).Draw(b, r.X, y)
+		if y+1 >= r.Bottom() {
+			return
 		}
+		render.Styled(leftLbl, th.Subtle()).Truncate(r.W).Draw(b, r.X, y)
+		y++
 	}
-	if r.W > cw {
-		render.Styled(copyLbl, th.Subtle()).Draw(b, r.Right()-cw, y)
-		ins.copyBtn = render.Rect{X: r.Right() - cw, Y: y, W: cw, H: 1}
-	}
-	y++
 
 	diffRect := render.Rect{X: r.X, Y: y, W: r.W, H: r.Bottom() - y}
 	diffLines := ins.cachedDiffLines(edits[idx], th, diffRect.W)

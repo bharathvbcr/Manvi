@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
@@ -493,5 +494,96 @@ func TestNoKeyCombinationAnswersAnApprovalCardThroughTheNewBindings(t *testing.T
 		if a.Current().Approval() == nil {
 			t.Fatalf("%q dismissed the card without deciding it", binding)
 		}
+	}
+}
+
+// TestDashboardDynamicHeaderAndHitTesting verifies that the dashboard reserves
+// a 1-row header when no sessions are blocked, expands to a 2-row warning
+// header when any session is blocked, omits the redundant preview Enter prompt,
+// and keeps d.view click and hover hit-testing aligned across both states.
+func TestDashboardDynamicHeaderAndHitTesting(t *testing.T) {
+	a := NewApp(unicodeDark(), &stubHost{})
+	v1 := a.AddSession("S1", "session one")
+	v1.Title = "alpha"
+	v2 := a.AddSession("S2", "session two")
+	v2.Title = "beta"
+	a.setActive(0)
+
+	key(a, "ctrl+g")
+	if a.mode != ModeDashboard {
+		t.Fatal("ctrl+g did not open dashboard")
+	}
+	a.dashboard.Select(0)
+
+	// Unblocked state: 1-row header (row 0), 1-row top pad (row 1), first session at row 2.
+	unblocked := bufferString(drawAt(a, 132, 30))
+	unblockedLines := strings.Split(unblocked, "\n")
+	if !strings.Contains(unblockedLines[0], "manvi") || !strings.Contains(unblockedLines[0], "2 session(s)") {
+		t.Fatalf("unblocked header row 0 unexpected: %q", unblockedLines[0])
+	}
+	if strings.Contains(unblockedLines[0], "agent dashboard") {
+		t.Fatalf("header row 0 should omit redundant 'agent dashboard': %q", unblockedLines[0])
+	}
+	if strings.Contains(unblockedLines[1], "blocked on you") {
+		t.Fatalf("unblocked dashboard should not show blocked warning on row 1: %q", unblockedLines[1])
+	}
+	row0, ok := a.dashboard.view.RowRect(0)
+	if !ok || row0.Y != 2 {
+		t.Fatalf("unblocked row 0 rect = (%+v, %v), want Y=2", row0, ok)
+	}
+	row1, ok := a.dashboard.view.RowRect(1)
+	if !ok || row1.Y != 4 {
+		t.Fatalf("unblocked row 1 rect = (%+v, %v), want Y=4", row1, ok)
+	}
+	// Hover and click hit-testing in unblocked state.
+	if !a.dashboard.HoverAt(row1.X+2, row1.Y) || a.dashboard.hover != 2 {
+		t.Fatalf("unblocked HoverAt row 1 gave hover=%d, want 2", a.dashboard.hover)
+	}
+	a.Dispatch(ActionClick{X: row1.X + 2, Y: row1.Y, Button: 1})
+	if a.dashboard.Selected() != 1 {
+		t.Fatalf("unblocked click on row 1 selected %d, want 1", a.dashboard.Selected())
+	}
+
+	// Blocked state: 2-row header (row 0 title, row 1 warning), top pad (row 2), first session at row 3.
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S2",
+		Request: ui.Request{
+			ID:       "REQ-1",
+			Rule:     "policy.shell.exec",
+			Severity: "soft",
+			Subject:  "command",
+			Path:     "rm -rf tmp/",
+			Reason:   "clean temp directory",
+		},
+		Reply: make(chan ui.Decision, 1),
+	})
+	a.dashboard.Select(1)
+	blocked := bufferString(drawAt(a, 132, 30))
+	blockedLines := strings.Split(blocked, "\n")
+	if !strings.Contains(blockedLines[1], "1 session(s) blocked on you") {
+		t.Fatalf("blocked dashboard missing warning on row 1: %q", blockedLines[1])
+	}
+	if strings.Contains(blocked, "Press Enter to open session and answer") {
+		t.Fatalf("blocked preview should omit duplicate enter hint:\n%s", blocked)
+	}
+	bRow0, ok := a.dashboard.view.RowRect(0)
+	if !ok || bRow0.Y != 3 {
+		t.Fatalf("blocked row 0 rect = (%+v, %v), want Y=3", bRow0, ok)
+	}
+	bRow1, ok := a.dashboard.view.RowRect(1)
+	if !ok || bRow1.Y != 5 {
+		t.Fatalf("blocked row 1 rect = (%+v, %v), want Y=5", bRow1, ok)
+	}
+	// The old Y=2 is now top padding above row 0 and must not hit any session.
+	if got := a.dashboard.HitTest(bRow0.X+2, 2); got != -1 {
+		t.Fatalf("blocked HitTest at Y=2 = %d, want -1", got)
+	}
+	// Hover and click hit-testing in blocked state.
+	if !a.dashboard.HoverAt(bRow0.X+2, bRow0.Y) || a.dashboard.hover != 1 {
+		t.Fatalf("blocked HoverAt row 0 gave hover=%d, want 1", a.dashboard.hover)
+	}
+	a.Dispatch(ActionClick{X: bRow0.X + 2, Y: bRow0.Y, Button: 1})
+	if a.dashboard.Selected() != 0 {
+		t.Fatalf("blocked click on row 0 selected %d, want 0", a.dashboard.Selected())
 	}
 }

@@ -1678,7 +1678,7 @@ func TestPeerDriverDisclosesUnsupportedParametersWhenOptionalFlagsAbsent(t *test
 	bin := writeShFake(t, filepath.Join(tmp, "fake-opencode"),
 		"#!/bin/sh\n"+
 			"if [ \"$1\" = \"--version\" ]; then echo 'opencode 0.9.0'; exit 0; fi\n"+
-			"if [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then echo 'Usage: opencode run --model <id> --base-url <url>'; exit 0; fi\n"+
+			"if [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then echo 'Usage: opencode run --model <id>'; exit 0; fi\n"+
 			"printf '%s\\n' \"$@\" > \""+argsLog+"\"\n"+
 			"echo 'done'\n")
 	drv, err := ResolveDriver("opencode", DriverFactoryConfig{Binaries: map[string]string{"opencode": bin}})

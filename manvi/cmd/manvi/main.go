@@ -669,41 +669,16 @@ func isLeadingTUIFlag(arg string) bool {
 	return false
 }
 
-// takeYolo removes every --yolo from args and reports whether one was there.
-//
-// It returns a fresh slice rather than filtering in place: the caller's
-// arguments are os.Args[1:], and a helper that rewrites the process's own
-// argument vector is a surprise nobody reading the call site would expect.
+// takeYolo removes every --yolo before "--" from args and reports whether one
+// was there.
 func takeYolo(args []string) ([]string, bool) {
-	kept := make([]string, 0, len(args))
-	found := false
-	for _, a := range args {
-		if a == "--yolo" {
-			found = true
-			continue
-		}
-		kept = append(kept, a)
-	}
-	return kept, found
+	return takeGlobalBoolFlag(args, "--yolo")
 }
 
+// takeAllowUnlockedCredentials removes every --allow-unlocked-credentials
+// before "--" from args and reports whether one was there.
 func takeAllowUnlockedCredentials(args []string) ([]string, bool) {
-	kept := make([]string, 0, len(args))
-	found := false
-	afterDoubleDash := false
-	for _, a := range args {
-		if a == "--" {
-			afterDoubleDash = true
-			kept = append(kept, a)
-			continue
-		}
-		if !afterDoubleDash && a == "--allow-unlocked-credentials" {
-			found = true
-			continue
-		}
-		kept = append(kept, a)
-	}
-	return kept, found
+	return takeGlobalBoolFlag(args, "--allow-unlocked-credentials")
 }
 
 // helpRequested reports whether args ask for help: '-h' or '--help' anywhere

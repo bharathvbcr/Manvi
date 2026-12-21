@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,14 +28,6 @@ const maxDecisionLine = 64 << 10
 // stream, so a writer that floods the descriptor cannot flood the transcript.
 const maxDiscardNotices = 16
 
-// runValueFlags are the `manvi run` flags that consume the next argument,
-// which the argv pre-scan has to step over exactly as parseRunArgs does: in
-// `-p --approve-fd` the second word is a prompt, not a flag.
-var runValueFlags = map[string]bool{
-	"-p": true, "--prompt": true, "--resume": true, "--task": true,
-	"--max-steps": true, "--timeout": true, "--approve-fd": true, "--image": true,
-}
-
 // parseApproveFDValue is the one reading of --approve-fd's argument, shared by
 // parseRunArgs and the pre-scan.
 func parseApproveFDValue(raw string) (int, error) {
@@ -49,15 +42,9 @@ func parseApproveFDValue(raw string) (int, error) {
 // parseRunArgs would (the last one wins), without validating anything else. A
 // value that does not parse is left for parseRunArgs to report.
 func scanApproveFD(args []string) (fd int, set bool) {
-	for i := 0; i < len(args); i++ {
-		switch {
-		case args[i] == "--approve-fd" && i+1 < len(args):
-			i++
-			if n, err := parseApproveFDValue(args[i]); err == nil {
-				fd, set = n, true
-			}
-		case runValueFlags[args[i]]:
-			i++
+	for _, raw := range scanStrictFlagValues(args, runFlagSpecs, "--approve-fd") {
+		if n, err := parseApproveFDValue(raw); err == nil {
+			fd, set = n, true
 		}
 	}
 	return fd, set
@@ -72,7 +59,7 @@ func scanApproveFD(args []string) (fd int, set bool) {
 // touched here, since parseRunArgs refuses them.
 func claimApproveFDFromArgv(args []string) error {
 	i := 0
-	for i < len(args) && args[i] == "--yolo" {
+	for i < len(args) && slices.Contains(globalBoolFlags, args[i]) {
 		i++
 	}
 	if i >= len(args) || args[i] != "run" {

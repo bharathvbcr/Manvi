@@ -2,6 +2,7 @@ package gitversion
 
 import (
 	"context"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -69,7 +70,11 @@ func SupportsRelativeWorktreePaths(ctx context.Context) bool {
 	relativePathsOnce.Do(func() {
 		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 		defer cancel()
-		out, err := exec.CommandContext(probeCtx, "git", "--version").Output()
+		// The probe inherits the caller's working directory, which can be an
+		// agent-writable checkout, so it carries the same core.hooksPath and
+		// core.fsmonitor settings as every other host-side git child.
+		out, err := exec.CommandContext(probeCtx, "git", "--no-pager",
+			"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "--version").Output()
 		if err != nil {
 			return
 		}
