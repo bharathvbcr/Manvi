@@ -26,6 +26,7 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		a.dashboard.Draw(b, full, a.Theme, a.views, active, a.tick, a.fxOn())
 	case a.Current() != nil:
 		area := full
+		v := a.Current()
 		if len(a.views) > 1 {
 			// The session strip takes a row of its own only when there is
 			// more than one session to switch between — a single session
@@ -37,7 +38,8 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 			a.tabs = nil
 			a.tabRow = render.Rect{}
 		}
-		caret = a.Current().Draw(b, area, a.Theme, a.tick, a.series.Values(), a.fxOn())
+		v.Status.TabBarVisible = len(a.tabs) > 0
+		caret = v.Draw(b, area, a.Theme, a.tick, a.series.Values(), a.fxOn())
 	default:
 		a.tabs = nil
 		a.tabRow = render.Rect{}

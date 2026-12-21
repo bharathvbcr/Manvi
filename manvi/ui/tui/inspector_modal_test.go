@@ -26,11 +26,11 @@ func TestAdaptiveModalInspectorAt80x24AndNarrowReject(t *testing.T) {
 	// Ctrl+B at 80x24 opens modal Inspector overlay.
 	key(a, "ctrl+b")
 	v := a.Current()
-	if !v.Inspector.Open {
-		t.Fatal("ctrl+b did not open inspector at 80x24")
+	if !v.Inspector.Open || !v.Inspector.modal {
+		t.Fatalf("ctrl+b did not open modal inspector at 80x24: open=%v modal=%v", v.Inspector.Open, v.Inspector.modal)
 	}
-	if !strings.Contains(a.notice, "modal") {
-		t.Fatalf("expected modal notice at 80x24, got %q", a.notice)
+	if a.notice != "" {
+		t.Fatalf("expected suppressed modal info notice at 80x24, got %q", a.notice)
 	}
 	if a.Context() != CtxInspector {
 		t.Fatalf("expected CtxInspector context while modal inspector is open, got %v", a.Context())
@@ -82,8 +82,11 @@ func TestAdaptiveModalInspectorAt80x24AndNarrowReject(t *testing.T) {
 
 	// /inspector command also opens modal Inspector at 80x24.
 	a.runCommand("inspector", "")
-	if !v.Inspector.Open || !strings.Contains(a.notice, "modal") {
-		t.Fatalf("/inspector at 80x24 failed: open=%v notice=%q", v.Inspector.Open, a.notice)
+	if !v.Inspector.Open || !v.Inspector.modal {
+		t.Fatalf("/inspector at 80x24 failed: open=%v modal=%v", v.Inspector.Open, v.Inspector.modal)
+	}
+	if a.notice != "" {
+		t.Fatalf("expected suppressed /inspector info notice at 80x24, got %q", a.notice)
 	}
 	// Click outside modal dismisses it.
 	_ = drawAt(a, 80, 24)
