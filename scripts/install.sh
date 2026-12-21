@@ -17,8 +17,8 @@ set -eu
 # fallback Cargo commands pin to the exact DevCouncil commit recorded in
 # scripts/module-pins.txt (never main).
 DEVCOUNCIL_RELEASE_TAG=""
-DEVCOUNCIL_EXPECTED_DC_STORE_SCHEMA="11"
-DEVCOUNCIL_EXPECTED_WORKBENCH_SCHEMA="19"
+DEVCOUNCIL_EXPECTED_DC_STORE_SCHEMA="12"
+DEVCOUNCIL_EXPECTED_WORKBENCH_SCHEMA="20"
 DEVCOUNCIL_EXPECTED_DEVMAP_SCHEMA="45"
 
 read_devcouncil_pin_commit() {
