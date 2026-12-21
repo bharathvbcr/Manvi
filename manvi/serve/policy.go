@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -646,9 +647,8 @@ func isRemotePRMutationCommand(command string) bool {
 }
 
 // clauseInvokesRemotePRMutation reports whether one shell command merges,
-// closes, or mutates a pull request on the remote: `gh pr merge`,
-// `gh pr close`, `gh issue close`, or a `gh api` call that does the same
-// through the REST or GraphQL surface.
+// closes, edits, reopens, reviews, or readies a remote pull request via
+// `gh pr`, `gh issue`, or a `gh api` call through the REST or GraphQL surface.
 func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 	unwrapped, unwrappedDyn, failClosed := unwrapCommandWrappers(tokens, dynamic)
 	if failClosed {
@@ -697,7 +697,14 @@ func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 		if i < len(unwrapped) && unwrappedDyn[i] {
 			return true
 		}
-		return i < len(unwrapped) && (unwrapped[i] == "merge" || unwrapped[i] == "close")
+		if i >= len(unwrapped) {
+			return false
+		}
+		switch unwrapped[i] {
+		case "merge", "close", "edit", "reopen", "review", "ready":
+			return true
+		}
+		return false
 	case "issue":
 		i++
 		for i < len(unwrapped) && strings.HasPrefix(unwrapped[i], "-") {
@@ -713,7 +720,14 @@ func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 		if i < len(unwrapped) && unwrappedDyn[i] {
 			return true
 		}
-		return i < len(unwrapped) && unwrapped[i] == "close"
+		if i >= len(unwrapped) {
+			return false
+		}
+		switch unwrapped[i] {
+		case "close", "edit", "reopen":
+			return true
+		}
+		return false
 	case "api":
 		if slices.Contains(unwrappedDyn[i+1:], true) {
 			return true
@@ -731,53 +745,45 @@ var ghAPIValueFlags = map[string]bool{
 	"--hostname": true, "-p": true, "--preview": true,
 }
 
-// pullMergePath and pullPath match the REST endpoints that merge or edit a pull
-// request (and the issue endpoint, which edits a pull request's state too).
+// pullMergePath, pullReviewPath, and pullEditPath match the REST endpoints
+// that merge, review, or edit a pull request (and the issue endpoint, which
+// edits a pull request's state too).
 var (
 	pullMergePath = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`(^|/)pulls/[^/]+/merge$`)
+	})
+	pullReviewPath = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(^|/)pulls/[^/]+/reviews(/|$)`)
 	})
 	pullEditPath = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`(^|/)(pulls|issues)/[^/]+$`)
 	})
 )
 
-// graphqlPRMutations are the GraphQL mutations that merge, close, update, or
-// queue the merge of a pull request. Matched case-insensitively against the
-// query text.
-var graphqlPRMutations = []string{"mergepullrequest", "closepullrequest", "enablepullrequestautomerge", "updatepullrequest"}
+// graphqlPRMutations are the GraphQL mutations that merge, close, reopen,
+// update, review, ready/draft-toggle, or queue the merge of a pull request.
+// Matched case-insensitively against the query text.
+var graphqlPRMutations = []string{
+	"mergepullrequest",
+	"closepullrequest",
+	"enablepullrequestautomerge",
+	"updatepullrequest",
+	"enqueuepullrequest",
+	"reopenpullrequest",
+	"addpullrequestreview",
+	"submitpullrequestreview",
+	"markpullrequestreadyforreview",
+	"convertpullrequesttodraft",
+}
 
 // ghAPIMutatesPullRequest decides, fail-closed, whether the arguments of a
-// `gh api` call merge or close a pull request. A body the policy cannot read
+// `gh api` call mutate a pull request. A body the policy cannot read
 // (`--input`, a `@file` field value) on a write-capable request counts as one.
 func ghAPIMutatesPullRequest(args []string) bool {
 	var method, endpoint string
 	var hasBody, unreadable bool
 	fields := map[string]string{}
-	for j := 0; j < len(args); j++ {
-		arg := args[j]
-		if arg == "--" {
-			continue
-		}
-		if !strings.HasPrefix(arg, "-") {
-			if endpoint == "" {
-				endpoint = arg
-			}
-			continue
-		}
-		name, value, hasValue := arg, "", false
-		switch {
-		case strings.HasPrefix(arg, "--"):
-			if k, v, ok := strings.Cut(arg, "="); ok {
-				name, value, hasValue = k, v, true
-			}
-		case len(arg) > 2 && ghAPIValueFlags[arg[:2]]:
-			name, value, hasValue = arg[:2], arg[2:], true
-		}
-		if !hasValue && ghAPIValueFlags[name] && j+1 < len(args) {
-			j++
-			value, hasValue = args[j], true
-		}
+	applyFlag := func(name, value string) {
 		switch name {
 		case "-X", "--method":
 			method = strings.ToUpper(strings.TrimSpace(value))
@@ -792,6 +798,49 @@ func ghAPIMutatesPullRequest(args []string) bool {
 			hasBody, unreadable = true, true
 		}
 	}
+	for j := 0; j < len(args); j++ {
+		arg := args[j]
+		if arg == "--" {
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") {
+			if endpoint == "" {
+				endpoint = arg
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
+			name, value, hasValue := arg, "", false
+			if k, v, ok := strings.Cut(arg, "="); ok {
+				name, value, hasValue = k, v, true
+			}
+			if !hasValue && ghAPIValueFlags[name] && j+1 < len(args) {
+				j++
+				value = args[j]
+			}
+			applyFlag(name, value)
+			continue
+		}
+		// Parse short-flag clusters left-to-right per spf13/pflag rules:
+		// boolean short flags are skipped, and the first value flag consumes
+		// either the remaining characters in the token or the next token.
+		for idx, r := range arg[1:] {
+			name := "-" + string(r)
+			if !ghAPIValueFlags[name] {
+				continue
+			}
+			rest := arg[1+idx+len(string(r)):]
+			value := ""
+			if rest != "" {
+				value = rest
+			} else if j+1 < len(args) {
+				j++
+				value = args[j]
+			}
+			applyFlag(name, value)
+			break
+		}
+	}
 	if method == "" {
 		method = "GET"
 		if hasBody {
@@ -799,17 +848,31 @@ func ghAPIMutatesPullRequest(args []string) bool {
 		}
 	}
 	lowerEndpoint := strings.ToLower(endpoint)
-	switch {
-	case strings.HasPrefix(lowerEndpoint, "https://"):
-		endpoint = endpoint[len("https://"):]
-	case strings.HasPrefix(lowerEndpoint, "http://"):
-		endpoint = endpoint[len("http://"):]
-	}
-	if q := strings.IndexAny(endpoint, "?#"); q >= 0 {
-		endpoint = endpoint[:q]
-	}
-	if slash := strings.Index(endpoint, "/"); slash >= 0 && strings.Contains(endpoint[:slash], ".") {
-		endpoint = endpoint[slash:] // drop the host
+	if strings.HasPrefix(lowerEndpoint, "https://") || strings.HasPrefix(lowerEndpoint, "http://") {
+		if u, err := url.Parse(endpoint); err == nil {
+			endpoint = u.Path
+		} else {
+			if strings.HasPrefix(lowerEndpoint, "https://") {
+				endpoint = endpoint[len("https://"):]
+			} else {
+				endpoint = endpoint[len("http://"):]
+			}
+			if q := strings.IndexAny(endpoint, "?#"); q >= 0 {
+				endpoint = endpoint[:q]
+			}
+			if slash := strings.Index(endpoint, "/"); slash >= 0 {
+				endpoint = endpoint[slash:]
+			} else {
+				endpoint = ""
+			}
+		}
+	} else {
+		if q := strings.IndexAny(endpoint, "?#"); q >= 0 {
+			endpoint = endpoint[:q]
+		}
+		if slash := strings.Index(endpoint, "/"); slash >= 0 && strings.Contains(endpoint[:slash], ".") {
+			endpoint = endpoint[slash:] // drop the host
+		}
 	}
 	endpoint = strings.Trim(endpoint, "/")
 	if len(endpoint) >= len("api/v3/") && strings.EqualFold(endpoint[:len("api/v3/")], "api/v3/") {
@@ -832,6 +895,9 @@ func ghAPIMutatesPullRequest(args []string) bool {
 		return false
 	}
 	if pullMergePath().MatchString(endpoint) {
+		return true
+	}
+	if pullReviewPath().MatchString(endpoint) && method != "GET" && method != "HEAD" {
 		return true
 	}
 	if pullEditPath().MatchString(endpoint) && method != "GET" && method != "HEAD" {
