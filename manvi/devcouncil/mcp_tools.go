@@ -1123,20 +1123,25 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		ToolName   string          `json:"tool_name"`
 		Arguments  json.RawMessage `json:"arguments"`
 	}
+	schemaErrorf := func(format string, a ...any) tools.Result {
+		res := tools.Errorf(format, a...)
+		res.SchemaError = true
+		return res
+	}
 	if err := decode(call, &args); err != nil {
-		return tools.Errorf("bad arguments: %v", err)
+		return schemaErrorf("bad arguments: %v", err)
 	}
 	if strings.TrimSpace(args.ServerName) == "" {
-		return tools.Errorf("server_name is required")
+		return schemaErrorf("server_name is required")
 	}
 	if strings.TrimSpace(args.ToolName) == "" {
-		return tools.Errorf("tool_name is required")
+		return schemaErrorf("tool_name is required")
 	}
 	if err := mcp.ValidateServerName(args.ServerName); err != nil {
-		return tools.Errorf("%v", err)
+		return schemaErrorf("%v", err)
 	}
 	if err := mcp.ValidateToolName(args.ToolName); err != nil {
-		return tools.Errorf("%v", err)
+		return schemaErrorf("%v", err)
 	}
 
 	toolArgs, err := decodeMCPCallArguments(args.Arguments)

@@ -1,0 +1,20 @@
+{
+  "db_path": "/tmp/devmap-golden/devmap.sqlite",
+  "generation_id": 7,
+  "node_count": 42,
+  "edge_count": 19,
+  "is_fresh": true,
+  "host_contract_version": 3,
+  "binary_version": "0.2.4-golden",
+  "schema_version": 45,
+  "expected_schema_version": 45,
+  "schema_relation": "current",
+  "reader_ready": true,
+  "query_ready": true,
+  "capabilities": {
+    "explore": true,
+    "impact": true,
+    "trace": true,
+    "affected": true
+  }
+}

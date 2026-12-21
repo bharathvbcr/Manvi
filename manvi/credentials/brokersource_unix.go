@@ -15,20 +15,61 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
-// Non-secret environment variables naming the per-VM ephemeral credential
-// broker endpoint (POSIX Unix domain socket or inherited socketpair FD).
+// Environment variables naming the per-VM ephemeral credential broker endpoint.
+//
+// Host launchers should pass a pre-connected, authenticated Unix socketpair
+// descriptor via BrokerFDEnv (MANVI_CRED_BROKER_FD). The filesystem socket path
+// (BrokerSocketEnv / WaylodeBrokerSocketEnv) and role token
+// (BrokerTokenEnv / WaylodeBrokerTokenEnv) variables are deprecated because
+// same-UID child processes can dial a discovered filesystem socket path.
+// All six variables are unset at startup by NewBrokerClientFromEnv and stripped
+// by manvi/childenv and manvi/sandbox.
 const (
-	BrokerSocketEnv        = "MANVI_CRED_BROKER_SOCKET" //nolint:gosec // G101: socket path env var name, not a secret
-	BrokerFDEnv            = "MANVI_CRED_BROKER_FD"     //nolint:gosec // G101: inherited fd env var name, not a secret
-	BrokerTokenEnv         = "MANVI_CRED_BROKER_TOKEN"  //nolint:gosec // G101: role token env var name, not a secret
+	BrokerSocketEnv        = "MANVI_CRED_BROKER_SOCKET" //nolint:gosec // G101: deprecated socket path env var name, not a secret
+	BrokerFDEnv            = "MANVI_CRED_BROKER_FD"     //nolint:gosec // G101: inherited socketpair fd env var name, not a secret
+	BrokerTokenEnv         = "MANVI_CRED_BROKER_TOKEN"  //nolint:gosec // G101: deprecated role token env var name, not a secret
 	WaylodeBrokerSocketEnv = "WAYLODE_CRED_BROKER_SOCKET"
 	WaylodeBrokerFDEnv     = "WAYLODE_CRED_BROKER_FD"
 	WaylodeBrokerTokenEnv  = "WAYLODE_CRED_BROKER_TOKEN"
+
+	// BrokerFDOnlyEnv (and its Waylode alias) enables strict descriptor-only
+	// mode when set to a truthy value (1/true/yes/on), refusing deprecated
+	// filesystem socket-path handoff and requiring an inherited socketpair FD.
+	BrokerFDOnlyEnv        = "MANVI_CRED_BROKER_FD_ONLY"
+	WaylodeBrokerFDOnlyEnv = "WAYLODE_CRED_BROKER_FD_ONLY"
 )
+
+var brokerEnvVars = []string{
+	BrokerSocketEnv,
+	BrokerFDEnv,
+	BrokerTokenEnv,
+	WaylodeBrokerSocketEnv,
+	WaylodeBrokerFDEnv,
+	WaylodeBrokerTokenEnv,
+}
+
+var brokerFDOnly atomic.Bool
+
+// SetBrokerFDOnly enables or disables strict descriptor-only credential broker
+// mode. When enabled, NewBrokerClientFromEnv rejects filesystem socket-path
+// handoff (MANVI_CRED_BROKER_SOCKET / WAYLODE_CRED_BROKER_SOCKET) and requires
+// an inherited socketpair descriptor via MANVI_CRED_BROKER_FD.
+func SetBrokerFDOnly(strict bool) {
+	brokerFDOnly.Store(strict)
+}
+
+// BrokerFDOnlyEnabled reports whether strict descriptor-only broker mode is
+// enabled programmatically via SetBrokerFDOnly.
+func BrokerFDOnlyEnabled() bool {
+	return brokerFDOnly.Load()
+}
 
 // MaxBrokerFrameBytes bounds every length-prefixed JSON frame exchanged with
 // the ephemeral credential broker (64 KiB).
@@ -54,10 +95,15 @@ type brokerResponse struct {
 }
 
 // BrokerClient fetches provider credentials from the per-VM ephemeral
-// in-memory credential broker over a 0600 Unix domain socket or an inherited
-// pre-connected socketpair FD. It implements Fallback so any Resolver can
-// consume broker-held credentials without touching disk or environment
-// variables.
+// in-memory credential broker over an inherited pre-connected O_CLOEXEC
+// Unix socketpair FD (preferred) or a deprecated 0600 Unix domain socket path.
+// It implements Fallback so any Resolver can consume broker-held credentials
+// without touching disk or environment variables.
+//
+// Host launchers should authenticate the socketpair peer out-of-band before
+// exec and pass the client end via MANVI_CRED_BROKER_FD rather than exposing a
+// filesystem socket path (MANVI_CRED_BROKER_SOCKET) and role token
+// (MANVI_CRED_BROKER_TOKEN).
 type BrokerClient struct {
 	socketPath string
 	roleToken  string
@@ -68,6 +114,10 @@ type BrokerClient struct {
 
 // NewBrokerClientForSocket creates a broker client targeting a 0600 Unix
 // domain socket path inside a 0700 runtime directory.
+//
+// Deprecated: Filesystem Unix sockets remain dialable by same-UID child
+// processes if the path is discovered. Prefer NewBrokerClientForFD with an
+// authenticated, pre-connected Unix socketpair descriptor.
 func NewBrokerClientForSocket(socketPath, roleToken string) *BrokerClient {
 	return &BrokerClient{
 		socketPath: strings.TrimSpace(socketPath),
@@ -76,12 +126,28 @@ func NewBrokerClientForSocket(socketPath, roleToken string) *BrokerClient {
 }
 
 // NewBrokerClientForFD wraps a pre-connected inherited Unix socketpair FD (>= 3).
+// It immediately sets FD_CLOEXEC on the inherited descriptor before calling
+// net.FileConn, verifies that the duplicated connection carries FD_CLOEXEC so
+// no child process can inherit the socketpair, and closes the raw descriptor
+// on both success and every error path.
 func NewBrokerClientForFD(fd int, roleToken string) (*BrokerClient, error) {
 	if fd < 3 {
 		return nil, fmt.Errorf("credential broker: inherited descriptor must be >= 3")
 	}
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFD, 0)
+	if err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("credential broker: inherited descriptor is not open: %w", err)
+	}
+	if flags&unix.FD_CLOEXEC == 0 {
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, flags|unix.FD_CLOEXEC); err != nil {
+			_ = unix.Close(fd)
+			return nil, fmt.Errorf("credential broker: set FD_CLOEXEC on inherited descriptor: %w", err)
+		}
+	}
 	f := os.NewFile(uintptr(fd), "cred-broker-fd")
 	if f == nil {
+		_ = unix.Close(fd)
 		return nil, errors.New("credential broker: inherited descriptor is not open")
 	}
 	conn, err := net.FileConn(f)
@@ -89,10 +155,47 @@ func NewBrokerClientForFD(fd int, roleToken string) (*BrokerClient, error) {
 	if err != nil {
 		return nil, fmt.Errorf("credential broker: inherited descriptor is not a connected socket: %w", err)
 	}
+	if err := ensureConnCloseOnExec(conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	return &BrokerClient{
 		roleToken: strings.TrimSpace(roleToken),
 		fdConn:    conn,
 	}, nil
+}
+
+func ensureConnCloseOnExec(conn net.Conn) error {
+	sc, ok := conn.(syscall.Conn)
+	if !ok {
+		return errors.New("credential broker: connection does not expose raw descriptor for FD_CLOEXEC verification")
+	}
+	raw, err := sc.SyscallConn()
+	if err != nil {
+		return fmt.Errorf("credential broker: access raw socket descriptor: %w", err)
+	}
+	var ctrlErr error
+	if err := raw.Control(func(fd uintptr) {
+		flags, err := unix.FcntlInt(fd, unix.F_GETFD, 0)
+		if err != nil {
+			ctrlErr = fmt.Errorf("credential broker: inspect FD_CLOEXEC on socket: %w", err)
+			return
+		}
+		if flags&unix.FD_CLOEXEC == 0 {
+			if _, err := unix.FcntlInt(fd, unix.F_SETFD, flags|unix.FD_CLOEXEC); err != nil {
+				ctrlErr = fmt.Errorf("credential broker: enforce FD_CLOEXEC on socket: %w", err)
+				return
+			}
+			flags, err = unix.FcntlInt(fd, unix.F_GETFD, 0)
+			if err != nil || flags&unix.FD_CLOEXEC == 0 {
+				ctrlErr = errors.New("credential broker: duplicated socket failed FD_CLOEXEC verification")
+				return
+			}
+		}
+	}); err != nil {
+		return fmt.Errorf("credential broker: control raw socket descriptor: %w", err)
+	}
+	return ctrlErr
 }
 
 // Close releases any inherited socketpair connection held by the client.
@@ -109,12 +212,33 @@ func (c *BrokerClient) Close() error {
 
 // NewBrokerClientFromEnv constructs a BrokerClient when MANVI_CRED_BROKER_* or
 // WAYLODE_CRED_BROKER_* environment variables are configured.
+//
+// It always unsets all six MANVI_CRED_BROKER_* and WAYLODE_CRED_BROKER_*
+// variables from the process environment so child processes cannot inherit
+// them, regardless of whether construction succeeds or fails.
+//
+// Inherited socketpair descriptors (MANVI_CRED_BROKER_FD /
+// WAYLODE_CRED_BROKER_FD) take precedence over deprecated filesystem socket
+// paths (MANVI_CRED_BROKER_SOCKET / WAYLODE_CRED_BROKER_SOCKET). When strict
+// descriptor-only mode is enabled (MANVI_CRED_BROKER_FD_ONLY=1 or
+// SetBrokerFDOnly(true)), filesystem socket-path handoff is rejected;
+// otherwise, socket-path mode remains supported with a deprecation warning on
+// stderr for backward compatibility during migration.
 func NewBrokerClientFromEnv() (*BrokerClient, bool, error) {
+	return newBrokerClientFromEnv(os.Stderr)
+}
+
+func newBrokerClientFromEnv(warn io.Writer) (*BrokerClient, bool, error) {
 	token := firstNonEmptyEnv(BrokerTokenEnv, WaylodeBrokerTokenEnv)
-	if sock := firstNonEmptyEnv(BrokerSocketEnv, WaylodeBrokerSocketEnv); sock != "" {
-		return NewBrokerClientForSocket(sock, token), true, nil
+	fdRaw := firstNonEmptyEnv(BrokerFDEnv, WaylodeBrokerFDEnv)
+	sock := firstNonEmptyEnv(BrokerSocketEnv, WaylodeBrokerSocketEnv)
+	strictFDOnly := brokerFDOnly.Load() || parseEnvOptIn(firstNonEmptyEnv(BrokerFDOnlyEnv, WaylodeBrokerFDOnlyEnv))
+
+	if err := unsetBrokerEnv(); err != nil {
+		return nil, fdRaw != "" || sock != "", err
 	}
-	if fdRaw := firstNonEmptyEnv(BrokerFDEnv, WaylodeBrokerFDEnv); fdRaw != "" {
+
+	if fdRaw != "" {
 		fd, err := strconv.Atoi(fdRaw)
 		if err != nil || fd < 3 {
 			return nil, true, fmt.Errorf("credential broker: invalid descriptor %q", fdRaw)
@@ -125,13 +249,41 @@ func NewBrokerClientFromEnv() (*BrokerClient, bool, error) {
 		}
 		return client, true, nil
 	}
+	if sock != "" {
+		if strictFDOnly {
+			return nil, true, fmt.Errorf(
+				"credential broker: filesystem socket handoff (%s/%s) is disabled in strict descriptor-only mode (%s); pass an inherited socketpair descriptor via %s",
+				BrokerSocketEnv, WaylodeBrokerSocketEnv, BrokerFDOnlyEnv, BrokerFDEnv,
+			)
+		}
+		if warn != nil {
+			_, _ = fmt.Fprintf(
+				warn,
+				"manvi: WARNING: credential broker socket-path handoff (%s / %s) is deprecated; migrate host launcher to an inherited O_CLOEXEC socketpair descriptor via %s (set %s=1 to enforce descriptor-only mode).\n",
+				BrokerSocketEnv, WaylodeBrokerSocketEnv, BrokerFDEnv, BrokerFDOnlyEnv,
+			)
+		}
+		return NewBrokerClientForSocket(sock, token), true, nil
+	}
 	return nil, false, nil
 }
 
+func unsetBrokerEnv() error {
+	var firstErr error
+	for _, name := range brokerEnvVars {
+		if err := os.Unsetenv(name); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("credential broker: cannot remove %s from the environment: %w", name, err)
+		}
+	}
+	return firstErr
+}
+
 // InstallBrokerFallbackFromEnv installs the ephemeral credential broker as the
-// package-wide Fallback when configured via environment variables. It runs a
-// locked-memory preflight check first so constrained containers receive clear
-// RLIMIT_MEMLOCK remediation steps before attempting to seal secrets.
+// package-wide Fallback when configured via environment variables. It unsets
+// all six broker environment variables at startup, runs a locked-memory
+// preflight check first so constrained containers receive clear RLIMIT_MEMLOCK
+// remediation steps before attempting to seal secrets, and verifies broker
+// liveness via Ping.
 func InstallBrokerFallbackFromEnv() (bool, error) {
 	client, configured, err := NewBrokerClientFromEnv()
 	if !configured || err != nil {

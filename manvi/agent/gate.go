@@ -101,15 +101,20 @@ func (l *Loop) admitCallDetailed(out *Outcome, tally *stepTally, scope callScope
 		return args, l.notOfferedText(name), false, false
 	}
 
-	// Inner calls normalize and validate arguments before entering the repeat
-	// ledger so malformed inner arguments do not consume repeat budget and
-	// stringified objects share the same ledger key as raw objects.
-	if scope == scopeBatchInner {
+	// Normalize arguments before entering the repeat ledger so top-level and
+	// inner batch calls share one ledger key across schema-normalized variants.
+	// Inner calls reject invalid arguments before consuming repeat budget;
+	// top-level calls fall back to raw arguments so l.tools.Run still reports
+	// SchemaError with the real ctx and call.ID.
+	switch scope {
+	case scopeBatchInner:
 		normalized, refusal := l.normalizeAndValidateInnerArgs(name, jsontext.Value(args))
 		if refusal != "" {
 			return args, refusal, true, false
 		}
 		args = []byte(normalized)
+	case scopeTopLevel:
+		args = l.normalizeTopLevelArgs(name, args)
 	}
 
 	// Container failure breaker (top-level only): when a container tool has
@@ -194,6 +199,21 @@ func (l *Loop) normalizeAndValidateInnerArgs(name string, args jsontext.Value) (
 		args = jsontext.Value(normalized)
 	}
 	return args, ""
+}
+
+// normalizeTopLevelArgs schema-normalizes valid top-level arguments for repeat
+// ledger keying and wave splitting. On validation failure it returns the raw
+// args untouched so l.tools.Run still handles SchemaError and OnValidationError
+// with the real context and call ID.
+func (l *Loop) normalizeTopLevelArgs(name string, args []byte) []byte {
+	if l.tools == nil {
+		return args
+	}
+	normalized, res := l.tools.NormalizeAndValidateCall(name, args)
+	if res != nil {
+		return args
+	}
+	return normalized
 }
 
 // recordCallOutcome is the single durable call recorder shared by top-level
