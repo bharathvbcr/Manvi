@@ -35,7 +35,7 @@ successful storage requests additionally require a compatible `dcstore` binary.
 An old or unavailable binary produces an error, never an empty successful board.
 <!-- BEGIN GENERATED: manvi-workbench-version -->
 A `dcstore` build that reports its profile schema answers `dcstore --version`
-with `{"ok":true,"id":"dcstore","component":"dc-store","version":"…","workbench_schema":19}`;
+with `{"ok":true,"id":"dcstore","component":"dc-store","version":"…","workbench_schema":20}`;
 earlier builds report earlier schema versions or omit `workbench_schema`.
 <!-- END GENERATED: manvi-workbench-version -->
 
@@ -795,8 +795,8 @@ and `agent.update_item`) enforcing field bounds, per-task budgets,
 per-repository caps, replay detection, and agent log-region appends in one
 transaction. It changes no table, and is a hard fence because older hosts do
 not know these event kinds and must refuse the profile. The release pin
-(`scripts/module-pins.txt`, DevCouncil) carries workbench 19 with
-`dc-store` 11, as recorded in `CHANGELOG.md`; a Manvi built before that move
+(`scripts/module-pins.txt`, DevCouncil) carries workbench 20 with
+`dc-store` 12, as recorded in `CHANGELOG.md`; a Manvi built before that move
 refuses an upgraded profile.
 
 **Schema 18 to 19 cutover and rollback.** Before the first schema-19 write or

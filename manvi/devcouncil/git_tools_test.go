@@ -826,3 +826,100 @@ func noteSays(note any, want string) bool {
 	s, ok := note.(string)
 	return ok && strings.Contains(s, want)
 }
+
+// TestGitCommitRefusesSecretMessageBeforeCreatingObjects verifies that
+// gitCommit scans args.Message with windowSink and refuses secret values before
+// creating any Git object (tree or commit).
+func TestGitCommitRefusesSecretMessageBeforeCreatingObjects(t *testing.T) {
+	listObjects := func(t *testing.T, root string) string {
+		t.Helper()
+		out, err := exec.CommandContext(t.Context(), "git", "-C", root, "rev-list", "--all", "--objects").CombinedOutput()
+		if err != nil {
+			t.Fatalf("rev-list --all --objects: %v\n%s", err, out)
+		}
+		var loose []string
+		err = filepath.WalkDir(filepath.Join(root, ".git", "objects"), func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if !d.IsDir() {
+				rel, _ := filepath.Rel(root, p)
+				loose = append(loose, filepath.ToSlash(rel))
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("walk objects: %v", err)
+		}
+		return string(out) + "\n" + strings.Join(loose, "\n")
+	}
+
+	t.Run("refuses .env value in commit message without creating objects", func(t *testing.T) {
+		f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+		write(t, f.root, ".env", "API_KEY="+secretValue+"\n")
+		checkout(t, f)
+		write(t, f.root, "clean.txt", "hello\n")
+		run(t, f.root, "add", "clean.txt")
+
+		headBefore := gitHead(t, f.root)
+		objsBefore := listObjects(t, f.root)
+
+		res := f.call("devcouncil_git_commit", map[string]any{
+			"message": "fix bug using " + secretValue,
+		})
+		if !res.IsError || !res.Blocked || res.Rule != string(policy.RuleSecretPath) || res.Severity != string(policy.Hard) {
+			t.Fatalf("secret commit message was not refused: %+v", res)
+		}
+		if !strings.Contains(res.Text, "(commit message)") || strings.Contains(res.Text, "AUDITsecretVALUE") {
+			t.Errorf("refusal should name (commit message) and never echo the secret: %s", res.Text)
+		}
+		if after := gitHead(t, f.root); after != headBefore {
+			t.Fatalf("HEAD moved despite refusal: %s -> %s", headBefore, after)
+		}
+		if objsAfter := listObjects(t, f.root); objsAfter != objsBefore {
+			t.Fatalf("git objects were created despite refusal:\nbefore:\n%s\nafter:\n%s", objsBefore, objsAfter)
+		}
+	})
+
+	t.Run("refuses KnownSecret in allow_empty commit message without creating objects", func(t *testing.T) {
+		const runtimeToken = "tok-runtime-KNOWNsecretTOKEN99999" //nolint:gosec // test fixture
+		f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+		f.reg.deps.KnownSecret = func(s string) bool { return strings.Contains(s, runtimeToken) }
+		checkout(t, f)
+
+		headBefore := gitHead(t, f.root)
+		objsBefore := listObjects(t, f.root)
+
+		res := f.call("devcouncil_git_commit", map[string]any{
+			"message":     "empty with " + runtimeToken,
+			"allow_empty": true,
+		})
+		if !res.IsError || !res.Blocked || res.Rule != string(policy.RuleSecretPath) || res.Severity != string(policy.Hard) {
+			t.Fatalf("KnownSecret in commit message was not refused: %+v", res)
+		}
+		if strings.Contains(res.Text, runtimeToken) {
+			t.Errorf("refusal must not echo KnownSecret: %s", res.Text)
+		}
+		if after := gitHead(t, f.root); after != headBefore {
+			t.Fatalf("HEAD moved despite refusal: %s -> %s", headBefore, after)
+		}
+		if objsAfter := listObjects(t, f.root); objsAfter != objsBefore {
+			t.Fatalf("git objects were created despite refusal")
+		}
+	})
+
+	t.Run("allows clean commit message", func(t *testing.T) {
+		f := newFixtureWith(t, map[string]string{flags.HarnessPosture: flags.PostureDev})
+		write(t, f.root, ".env", "API_KEY="+secretValue+"\n")
+		checkout(t, f)
+		write(t, f.root, "clean.txt", "hello\n")
+		run(t, f.root, "add", "clean.txt")
+
+		res := f.call("devcouncil_git_commit", map[string]any{
+			"message": "add clean file",
+		})
+		if res.IsError {
+			t.Fatalf("clean commit was unexpectedly refused: %s", res.Text)
+		}
+	})
+}

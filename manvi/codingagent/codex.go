@@ -37,8 +37,8 @@ type Options struct {
 	// `agy acp --include-default-customizations=false`) that accept per-session
 	// MCP definitions during session creation and resumption.
 	McpServers []McpServer
-	// MaxTurns caps the number of agentic turns for managed Claude runs.
-	// Zero uses DefaultClaudeMaxTurns; values above MaxClaudeTurnsBound are rejected.
+	// MaxTurns caps the number of agentic turns for managed Claude and Codex runs.
+	// For Claude, zero uses DefaultClaudeMaxTurns and values above MaxClaudeTurnsBound are rejected.
 	MaxTurns int
 	// MaxBudgetUSD caps USD spend for managed Claude runs.
 	// Zero uses DefaultClaudeMaxBudgetUSD; values above MaxClaudeBudgetUSDBound are rejected.
@@ -48,11 +48,17 @@ type Options struct {
 	ExtraEnv []string
 	// Model optionally pins the LLM model for managed Claude (`--model`),
 	// Codex (`-c model=...` and `thread/start` `model`), and native "manvi"
-	// runs; BaseURL optionally pins the local LLM endpoint for "manvi". When
+	// runs; BaseURL optionally pins the local/custom LLM endpoint for "manvi",
+	// Claude (`ANTHROPIC_BASE_URL`), and Codex (`OPENAI_BASE_URL`). When
 	// empty, StartManvi discovers a runnable local server via local.Scan and
 	// capability probing, and Claude/Codex use their configured default model.
 	Model   string
 	BaseURL string
+	// Temperature, TopP, and Seed optionally forward sampling parameters to
+	// managed provider adapters that expose matching configuration knobs.
+	Temperature *float64
+	TopP        *float64
+	Seed        *int
 	// OnChildPGID, when set, is invoked when a managed worker spawns (active=true)
 	// or reaps (active=false) a child command process group (such as
 	// devcouncil_exec_command) so the host can register/unregister that PGID
@@ -424,17 +430,40 @@ func codexLaunchArgsForOptions(options Options) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	model := strings.TrimSpace(options.Model)
-	if model == "" {
+	if options.MaxTurns < 0 {
+		return nil, fmt.Errorf("managed Codex max_turns %d must be non-negative", options.MaxTurns)
+	}
+	var prefix []string
+	if model := strings.TrimSpace(options.Model); model != "" {
+		if !opaque(model) || strings.HasPrefix(model, "-") {
+			return nil, errors.New("managed Codex model must be a non-empty opaque identifier")
+		}
+		prefix = append(prefix, "-c", fmt.Sprintf("model=%s", codexTOMLString(model)))
+	}
+	if options.MaxTurns > 0 {
+		prefix = append(prefix, "-c", fmt.Sprintf("max_turns=%d", options.MaxTurns))
+	}
+	if len(prefix) == 0 {
 		return base, nil
 	}
-	if !opaque(model) || strings.HasPrefix(model, "-") {
-		return nil, errors.New("managed Codex model must be a non-empty opaque identifier")
-	}
-	args := make([]string, 0, len(base)+2)
-	args = append(args, "-c", fmt.Sprintf("model=%s", codexTOMLString(model)))
+	args := make([]string, 0, len(prefix)+len(base))
+	args = append(args, prefix...)
 	args = append(args, base...)
 	return args, nil
+}
+
+func codexExtraEnv(options Options) []string {
+	baseURL := strings.TrimSpace(options.BaseURL)
+	if baseURL == "" {
+		return options.ExtraEnv
+	}
+	out := append([]string(nil), options.ExtraEnv...)
+	for _, kv := range out {
+		if k, _, ok := strings.Cut(kv, "="); ok && strings.EqualFold(strings.TrimSpace(k), "OPENAI_BASE_URL") {
+			return out
+		}
+	}
+	return append(out, "OPENAI_BASE_URL="+baseURL)
 }
 func openCodex(ctx context.Context, options Options, args []string) (*Codex, error) {
 	s, err := startCodex(ctx, options, args)
@@ -471,7 +500,7 @@ func startCodex(ctx context.Context, options Options, args []string) (*Codex, er
 	if _, _, _, err := policy(options); err != nil {
 		return nil, beforeStart(err)
 	}
-	wire, err := startConnectionWithExtraEnv(ctx, program, args, cwd, options.ExtraEnv, validateCodexFrame)
+	wire, err := startConnectionWithExtraEnv(ctx, program, args, cwd, codexExtraEnv(options), validateCodexFrame)
 	if err != nil {
 		return nil, err
 	}

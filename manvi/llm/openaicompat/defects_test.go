@@ -2125,3 +2125,116 @@ func TestSynthesizeCallIDIncludesProcessHexNonceAndMonotonicCounter(t *testing.T
 		t.Fatalf("fallback id %q did not reuse process nonce %q with seq > %d", fbCalls[0].ID, nonce1, seq3)
 	}
 }
+
+func TestTypedParamRejectsNullOnNonNullableNumeric(t *testing.T) {
+	payload := `<tool_call><function=search><parameter=limit>null</parameter></function></tool_call>`
+	offered := []llm.ToolSchema{{
+		Name:        "search",
+		InputSchema: []byte(`{"type":"object","properties":{"limit":{"type":"integer"}}}`),
+	}}
+
+	_, calls, _, _ := extractFallbackToolCalls(payload, offered)
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 call, got %d", len(calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal(calls[0].Arguments, &args); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := args["limit"].(string); !ok || got != "null" {
+		t.Fatalf("limit = %#v, want conservative string \"null\"", args["limit"])
+	}
+}
+
+func TestParamTypesResolvesNullableCombinatorsAndRefs(t *testing.T) {
+	payload := `<tool_call><function=query>` +
+		`<parameter=limit>25</parameter>` +
+		`<parameter=exact>true</parameter>` +
+		`<parameter=filter>{"env":"prod"}</parameter>` +
+		`<parameter=empty>null</parameter>` +
+		`</function></tool_call>`
+	offered := []llm.ToolSchema{{
+		Name: "query",
+		InputSchema: []byte(`{
+			"$defs": {
+				"Filter": {"type": "object", "properties": {"env": {"type": "string"}}}
+			},
+			"type": "object",
+			"properties": {
+				"limit": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+				"exact": {"oneOf": [{"type": "boolean"}, {"type": "null"}]},
+				"filter": {"allOf": [{"$ref": "#/$defs/Filter"}]},
+				"empty": {"anyOf": [{"type": "integer"}, {"type": "null"}]}
+			}
+		}`),
+	}}
+
+	_, calls, _, _ := extractFallbackToolCalls(payload, offered)
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 call, got %d", len(calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal(calls[0].Arguments, &args); err != nil {
+		t.Fatal(err)
+	}
+	if args["limit"] != float64(25) {
+		t.Errorf("limit = %#v (%T), want 25", args["limit"], args["limit"])
+	}
+	if args["exact"] != true {
+		t.Errorf("exact = %#v (%T), want true", args["exact"], args["exact"])
+	}
+	if _, ok := args["filter"].(map[string]any); !ok {
+		t.Errorf("filter = %#v (%T), want object", args["filter"], args["filter"])
+	}
+	if v, ok := args["empty"]; !ok || v != nil {
+		t.Errorf("empty = %#v (ok=%v), want nil", v, ok)
+	}
+}
+
+func TestTypedParamNullAndAmbiguousGuardrails(t *testing.T) {
+	payload := `<tool_call><function=guard>` +
+		`<parameter=nullable_str>null</parameter>` +
+		`<parameter=type_arr_str>null</parameter>` +
+		`<parameter=non_null_num>null</parameter>` +
+		`<parameter=ambig_int>42</parameter>` +
+		`<parameter=ambig_null>null</parameter>` +
+		`<parameter=str_or_int>42</parameter>` +
+		`</function></tool_call>`
+	offered := []llm.ToolSchema{{
+		Name: "guard",
+		InputSchema: []byte(`{
+			"type": "object",
+			"properties": {
+				"nullable_str": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+				"type_arr_str": {"type": ["string", "null"]},
+				"non_null_num": {"type": "number"},
+				"ambig_int": {"anyOf": [{"type": "integer"}, {"type": "boolean"}, {"type": "null"}]},
+				"ambig_null": {"anyOf": [{"type": "integer"}, {"type": "boolean"}, {"type": "null"}]},
+				"str_or_int": {"type": ["string", "integer"]}
+			}
+		}`),
+	}}
+
+	_, calls, _, _ := extractFallbackToolCalls(payload, offered)
+	if len(calls) != 1 {
+		t.Fatalf("expected 1 call, got %d", len(calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal(calls[0].Arguments, &args); err != nil {
+		t.Fatal(err)
+	}
+	wantStrings := map[string]string{
+		"nullable_str": "null",
+		"type_arr_str": "null",
+		"non_null_num": "null",
+		"ambig_int":    "42",
+		"ambig_null":   "null",
+		"str_or_int":   "42",
+	}
+	for k, want := range wantStrings {
+		got, ok := args[k].(string)
+		if !ok || got != want {
+			t.Errorf("%s = %#v (%T), want string %q", k, args[k], args[k], want)
+		}
+	}
+}
