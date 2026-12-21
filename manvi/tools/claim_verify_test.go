@@ -685,6 +685,99 @@ func TestVerifyProseAndTelemetrySink(t *testing.T) {
 	}
 }
 
+func TestClaimVerifyBoundedRingBuffersAndResetTurn(t *testing.T) {
+	root := t.TempDir()
+	samplePath := filepath.Join(root, "app.go")
+	if err := os.WriteFile(samplePath, []byte("package app\n\nfunc Run() {}\n"), 0o644); err != nil {
+		t.Fatalf("write sample: %v", err)
+	}
+
+	reg := NewRegistry(bus.New())
+	cv, err := reg.EnableClaimVerify(root)
+	if err != nil || cv == nil {
+		t.Fatalf("EnableClaimVerify: cv=%v err=%v", cv, err)
+	}
+	cv.SetBufferCaps(3, 4)
+
+	if err := reg.Register(Tool{
+		Schema: llm.ToolSchema{Name: "devcouncil_read_file", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		Handler: func(_ context.Context, _ Call) Result {
+			return Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	// Turn 1: run 6 calls (each triggers 1 path_exists probe and 1 signed receipt).
+	for i := 1; i <= 6; i++ {
+		_ = reg.Run(context.Background(), Call{
+			ID:        llm.CallID("c" + string(rune('0'+i))),
+			Name:      "devcouncil_read_file",
+			Arguments: json.RawMessage(`{"path":"app.go"}`),
+		})
+	}
+
+	probes := cv.Probes()
+	receipts := cv.Receipts()
+	if len(probes) != 3 {
+		t.Fatalf("len(probes) = %d; want 3 (capped)", len(probes))
+	}
+	if len(receipts) != 4 {
+		t.Fatalf("len(receipts) = %d; want 4 (capped)", len(receipts))
+	}
+	// Ring buffer must keep the most recent receipts (c3..c6).
+	if receipts[0].CallID != "c3" || receipts[3].CallID != "c6" {
+		t.Fatalf("retained receipts = [%s..%s]; want [c3..c6]", receipts[0].CallID, receipts[3].CallID)
+	}
+	for _, r := range receipts {
+		if !cv.VerifyReceipt(r) {
+			t.Fatalf("retained receipt %s failed HMAC verification", r.CallID)
+		}
+	}
+
+	rep := cv.VerifyProse("I called `devcouncil_read_file` on `app.go` with no errors.")
+	if !rep.AdvisoryOnly {
+		t.Fatal("expected AdvisoryOnly=true")
+	}
+	if !rep.Truncated {
+		t.Fatalf("expected Truncated=true when buffer caps were exceeded, got %+v", rep)
+	}
+	if rep.DroppedProbes != 3 {
+		t.Fatalf("DroppedProbes = %d; want 3", rep.DroppedProbes)
+	}
+	if rep.DroppedReceipts != 2 {
+		t.Fatalf("DroppedReceipts = %d; want 2", rep.DroppedReceipts)
+	}
+
+	// ResetTurn must clear buffers and drop counters without invalidating the HMAC key.
+	cv.ResetTurn()
+	if got := len(cv.Probes()); got != 0 {
+		t.Fatalf("len(probes) after ResetTurn = %d; want 0", got)
+	}
+	if got := len(cv.Receipts()); got != 0 {
+		t.Fatalf("len(receipts) after ResetTurn = %d; want 0", got)
+	}
+
+	// Turn 2: run 2 calls and verify no leakage or truncation from turn 1.
+	for i := 1; i <= 2; i++ {
+		_ = reg.Run(context.Background(), Call{
+			ID:        llm.CallID("t2-" + string(rune('0'+i))),
+			Name:      "devcouncil_read_file",
+			Arguments: json.RawMessage(`{"path":"app.go"}`),
+		})
+	}
+	if got := len(cv.Receipts()); got != 2 {
+		t.Fatalf("turn 2 len(receipts) = %d; want 2", got)
+	}
+	rep2 := cv.VerifyProse("I called `devcouncil_read_file` on `app.go` twice with no errors.")
+	if rep2.Truncated || rep2.DroppedProbes != 0 || rep2.DroppedReceipts != 0 {
+		t.Fatalf("turn 2 unexpectedly reported truncation: %+v", rep2)
+	}
+	if rep2.Flagged {
+		t.Fatalf("turn 2 truthful prose unexpectedly flagged: %+v", rep2.Violations)
+	}
+}
+
 func BenchmarkExtractClaimsFromProse(b *testing.B) {
 	prose := "I called `devcouncil_read_file` on `internal/git/git.go` twice, patched `internal/git/git.go`, " +
 		"and ran `devcouncil_exec` once. I left `go.mod` untouched and completed cleanly with no errors."
