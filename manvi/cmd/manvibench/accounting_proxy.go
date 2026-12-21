@@ -1,0 +1,942 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	// maxProxyReqBodyBytes caps outbound LLM JSON request bodies inspected by
+	// the accounting proxy.
+	maxProxyReqBodyBytes = 32 << 20 // 32 MiB
+	// maxProxyNonStreamRespBytes caps non-streaming JSON responses buffered
+	// for telemetry extraction; streaming SSE responses are inspected line by
+	// line without buffering full bodies.
+	maxProxyNonStreamRespBytes = 16 << 20 // 16 MiB
+	// maxProxySSELineBytes caps a single SSE data line inspected in memory.
+	maxProxySSELineBytes = 4 << 20 // 4 MiB
+	proxyShutdownTimeout = 2 * time.Second
+)
+
+type llmEndpointKind int
+
+const (
+	llmEndpointNone llmEndpointKind = iota
+	llmEndpointOpenAIChat
+	llmEndpointOpenAIResponses
+	llmEndpointAnthropicMessages
+)
+
+type accountingProxyConfig struct {
+	UpstreamBaseURL string
+	MaxSteps        int
+	Temperature     *float64
+	Seed            *int
+	TopP            *float64
+}
+
+type accountingSnapshot struct {
+	Steps           int
+	ToolCalls       int
+	ToolErrors      int
+	PromptTokens    int
+	OutputTokens    int
+	SawPromptTokens bool
+	SawOutputTokens bool
+	MaxStepsHit     bool
+}
+
+// accountingProxy is an ephemeral loopback HTTP reverse proxy bound strictly to
+// 127.0.0.1:0 for a single benchmark episode. It observes OpenAI-compatible and
+// Anthropic-compatible LLM traffic to record exact wire-level token, step,
+// tool-call, and tool-error counts, normalizes sampling parameters, and
+// enforces a hard MaxSteps request cap.
+type accountingProxy struct {
+	cfg       accountingProxyConfig
+	upstream  *url.URL
+	listenURL string
+	ln        net.Listener
+	srv       *http.Server
+	transport *http.Transport
+
+	watchCancel  context.CancelFunc
+	serveDone    chan struct{}
+	watchDone    chan struct{}
+	shutdownOnce sync.Once
+	shutdownErr  error
+	closeOnce    sync.Once
+	closeErr     error
+
+	mu              sync.Mutex
+	steps           int
+	toolCalls       int
+	toolErrors      int
+	promptTokens    int
+	outputTokens    int
+	sawPromptTokens bool
+	sawOutputTokens bool
+	maxStepsHit     bool
+	seenToolResults map[string]struct{}
+}
+
+func startAccountingProxy(ctx context.Context, cfg accountingProxyConfig) (*accountingProxy, error) {
+	rawUpstream := strings.TrimSpace(cfg.UpstreamBaseURL)
+	if rawUpstream == "" {
+		return nil, errors.New("accounting proxy: upstream base URL is empty")
+	}
+	u, err := url.Parse(rawUpstream)
+	if err != nil {
+		return nil, fmt.Errorf("accounting proxy: parse upstream URL %q: %w", rawUpstream, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("accounting proxy: invalid upstream URL %q", rawUpstream)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, fmt.Errorf("accounting proxy: listen 127.0.0.1:0: %w", err)
+	}
+
+	// Preserve the upstream path prefix (e.g. "/v1") so peer CLIs appending
+	// "/chat/completions", "/responses", or "/messages" produce identical
+	// upstream request paths.
+	listenBase := &url.URL{
+		Scheme: "http",
+		Host:   ln.Addr().String(),
+		Path:   u.Path,
+	}
+
+	transport := &http.Transport{
+		Proxy:                 nil, // direct local loopback/upstream forwarding; never read proxy env
+		DialContext:           (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       30 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DisableCompression:    false,
+	}
+
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	p := &accountingProxy{
+		cfg:             cfg,
+		upstream:        u,
+		listenURL:       listenBase.String(),
+		ln:              ln,
+		transport:       transport,
+		watchCancel:     watchCancel,
+		serveDone:       make(chan struct{}),
+		watchDone:       make(chan struct{}),
+		seenToolResults: make(map[string]struct{}),
+	}
+	p.srv = &http.Server{
+		Handler:           p,
+		ReadHeaderTimeout: 30 * time.Second,
+	}
+
+	go func() {
+		defer close(p.serveDone)
+		_ = p.srv.Serve(ln)
+	}()
+
+	go func() {
+		defer close(p.watchDone)
+		<-watchCtx.Done()
+		// Tear down the listener on episode context cancellation.
+		_ = p.shutdownServer()
+	}()
+
+	return p, nil
+}
+
+func (p *accountingProxy) URL() string {
+	return p.listenURL
+}
+
+func (p *accountingProxy) shutdownServer() error {
+	p.shutdownOnce.Do(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), proxyShutdownTimeout)
+		defer cancel()
+		err := p.srv.Shutdown(shutCtx)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			_ = p.srv.Close()
+			p.shutdownErr = err
+		}
+	})
+	return p.shutdownErr
+}
+
+func (p *accountingProxy) Close() error {
+	p.closeOnce.Do(func() {
+		p.watchCancel()
+		p.closeErr = p.shutdownServer()
+		<-p.serveDone
+		<-p.watchDone
+		p.transport.CloseIdleConnections()
+	})
+	return p.closeErr
+}
+
+func (p *accountingProxy) Snapshot() accountingSnapshot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return accountingSnapshot{
+		Steps:           p.steps,
+		ToolCalls:       p.toolCalls,
+		ToolErrors:      p.toolErrors,
+		PromptTokens:    p.promptTokens,
+		OutputTokens:    p.outputTokens,
+		SawPromptTokens: p.sawPromptTokens,
+		SawOutputTokens: p.sawOutputTokens,
+		MaxStepsHit:     p.maxStepsHit,
+	}
+}
+
+// MergeInto applies observed proxy metrics onto out. When the proxy observed at
+// least one LLM request, wire-level step, tool-call, tool-error, and usage
+// counters populate out; usage fields remain *Missing if upstream omitted them.
+func (p *accountingProxy) MergeInto(out *DriverOutcome) {
+	if p == nil || out == nil {
+		return
+	}
+	snap := p.Snapshot()
+	if snap.Steps > 0 {
+		out.Steps = snap.Steps
+		out.StepsMissing = false
+		out.ToolCalls = snap.ToolCalls
+		out.ToolCallsMissing = false
+		out.ToolErrors = snap.ToolErrors
+		out.ToolErrorsMissing = false
+		if snap.SawPromptTokens {
+			out.PromptTokens = snap.PromptTokens
+			out.PromptTokensMissing = false
+		}
+		if snap.SawOutputTokens {
+			out.OutputTokens = snap.OutputTokens
+			out.OutputTokensMissing = false
+		}
+	}
+	if snap.MaxStepsHit {
+		out.Finished = false
+		out.StopReason = "max_steps"
+	}
+}
+
+// mergeFallbackOutcome fills only still-missing telemetry fields in dst from
+// src (used so stdout scraping in parseGenericCLIMetrics never overwrites exact
+// wire-level counters captured by the accounting proxy).
+func mergeFallbackOutcome(dst *DriverOutcome, src DriverOutcome) {
+	if dst.StepsMissing && !src.StepsMissing {
+		dst.Steps = src.Steps
+		dst.StepsMissing = false
+	}
+	if dst.ToolCallsMissing && !src.ToolCallsMissing {
+		dst.ToolCalls = src.ToolCalls
+		dst.ToolCallsMissing = false
+	}
+	if dst.ToolErrorsMissing && !src.ToolErrorsMissing {
+		dst.ToolErrors = src.ToolErrors
+		dst.ToolErrorsMissing = false
+	}
+	if dst.PromptTokensMissing && !src.PromptTokensMissing {
+		dst.PromptTokens = src.PromptTokens
+		dst.PromptTokensMissing = false
+	}
+	if dst.OutputTokensMissing && !src.OutputTokensMissing {
+		dst.OutputTokens = src.OutputTokens
+		dst.OutputTokensMissing = false
+	}
+	if dst.CostUSDMissing && !src.CostUSDMissing {
+		dst.CostUSD = src.CostUSD
+		dst.CostUSDMissing = false
+	}
+}
+
+func classifyLLMEndpoint(method, urlPath string) llmEndpointKind {
+	if !strings.EqualFold(method, http.MethodPost) {
+		return llmEndpointNone
+	}
+	clean := strings.TrimRight(strings.TrimSpace(urlPath), "/")
+	switch {
+	case strings.HasSuffix(clean, "/chat/completions"):
+		return llmEndpointOpenAIChat
+	case strings.HasSuffix(clean, "/responses"):
+		return llmEndpointOpenAIResponses
+	case strings.HasSuffix(clean, "/messages"):
+		return llmEndpointAnthropicMessages
+	default:
+		return llmEndpointNone
+	}
+}
+
+func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	kind := classifyLLMEndpoint(r.Method, r.URL.Path)
+
+	var (
+		outBody    io.Reader = r.Body
+		outBodyLen int64     = r.ContentLength
+	)
+
+	if kind != llmEndpointNone {
+		// Enforce MaxSteps atomically before forwarding to upstream.
+		p.mu.Lock()
+		if p.cfg.MaxSteps > 0 && p.steps >= p.cfg.MaxSteps {
+			p.maxStepsHit = true
+			p.mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"manvibench proxy: max_steps limit reached","type":"max_steps_exceeded","code":"max_steps_exceeded"}}`))
+			return
+		}
+		p.steps++
+		p.mu.Unlock()
+
+		rawReq, err := io.ReadAll(io.LimitReader(r.Body, maxProxyReqBodyBytes))
+		if err != nil {
+			http.Error(w, "accounting proxy: read request body: "+err.Error(), http.StatusBadRequest)
+			return
+		}
+		_ = r.Body.Close()
+
+		modified := p.inspectAndNormalizeRequest(kind, rawReq)
+		outBody = bytes.NewReader(modified)
+		outBodyLen = int64(len(modified))
+	}
+
+	targetURL := &url.URL{
+		Scheme:   p.upstream.Scheme,
+		Host:     p.upstream.Host,
+		Path:     r.URL.Path,
+		RawPath:  r.URL.RawPath,
+		RawQuery: r.URL.RawQuery,
+	}
+
+	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), outBody)
+	if err != nil {
+		http.Error(w, "accounting proxy: build upstream request: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	copyHeaders(outReq.Header, r.Header)
+	outReq.Host = p.upstream.Host
+	if kind != llmEndpointNone {
+		outReq.ContentLength = outBodyLen
+		outReq.Header.Del("Transfer-Encoding")
+		outReq.Header.Del("Content-Length")
+		// Let Go's Transport handle transparent decompression (or request
+		// uncompressed payloads) so our inspector always reads plain JSON/SSE.
+		outReq.Header.Del("Accept-Encoding")
+	}
+
+	resp, err := p.transport.RoundTrip(outReq)
+	if err != nil {
+		http.Error(w, "accounting proxy: upstream error: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	copyHeaders(w.Header(), resp.Header)
+	if resp.Uncompressed {
+		w.Header().Del("Content-Encoding")
+		w.Header().Del("Content-Length")
+	}
+	w.WriteHeader(resp.StatusCode)
+
+	if kind == llmEndpointNone || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		streamCopyWithFlush(w, resp.Body)
+		return
+	}
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if strings.Contains(ct, "text/event-stream") {
+		inspector := newSSEInspector(kind)
+		streamCopyWithInspector(w, resp.Body, inspector, true)
+		p.recordResponseMetrics(inspector.result())
+		return
+	}
+
+	// Non-streaming JSON response: copy to client while teeing a bounded
+	// buffer for usage/tool-call extraction. Avoid flushing before
+	// recordResponseMetrics completes so callers observing client EOF see
+	// updated counters immediately.
+	var capture bytes.Buffer
+	limit := &limitedBufferWriter{buf: &capture, limit: maxProxyNonStreamRespBytes}
+	streamCopyWithInspector(w, resp.Body, limit, false)
+	if capture.Len() > 0 {
+		res := parseNonStreamingResponse(kind, capture.Bytes())
+		p.recordResponseMetrics(res)
+	}
+}
+
+func (p *accountingProxy) inspectAndNormalizeRequest(kind llmEndpointKind, raw []byte) []byte {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return raw
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(trimmed, &payload); err != nil || payload == nil {
+		return raw
+	}
+
+	// 1. Inspect outbound conversation history for deduplicated tool errors.
+	p.countToolErrorsFromRequest(kind, payload)
+
+	// 2. Inject sampling parameters and stream_options.include_usage.
+	changed := false
+	if p.cfg.Temperature != nil {
+		payload["temperature"] = *p.cfg.Temperature
+		changed = true
+	}
+	if p.cfg.TopP != nil {
+		payload["top_p"] = *p.cfg.TopP
+		changed = true
+	}
+	if p.cfg.Seed != nil && (kind == llmEndpointOpenAIChat || kind == llmEndpointOpenAIResponses) {
+		payload["seed"] = *p.cfg.Seed
+		changed = true
+	}
+	if kind == llmEndpointOpenAIChat {
+		if stream, ok := payload["stream"].(bool); ok && stream {
+			so, _ := payload["stream_options"].(map[string]any)
+			if so == nil {
+				so = map[string]any{}
+			}
+			if inc, ok := so["include_usage"].(bool); !ok || !inc {
+				so["include_usage"] = true
+				payload["stream_options"] = so
+				changed = true
+			}
+		}
+	}
+
+	if !changed {
+		return raw
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return raw
+	}
+	return encoded
+}
+
+func (p *accountingProxy) countToolErrorsFromRequest(kind llmEndpointKind, payload map[string]any) {
+	newErrors := 0
+	mark := func(key string, isErr bool) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if _, seen := p.seenToolResults[key]; seen {
+			return
+		}
+		p.seenToolResults[key] = struct{}{}
+		if isErr {
+			newErrors++
+		}
+	}
+
+	switch kind {
+	case llmEndpointOpenAIChat:
+		msgs, _ := payload["messages"].([]any)
+		for i, item := range msgs {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			role, _ := m["role"].(string)
+			if !strings.EqualFold(role, "tool") {
+				continue
+			}
+			id, _ := m["tool_call_id"].(string)
+			key := toolResultKey("oai-chat", id, i, m["content"])
+			mark(key, isToolResultError(m, m["content"]))
+		}
+	case llmEndpointOpenAIResponses:
+		inputs, _ := payload["input"].([]any)
+		for i, item := range inputs {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ, _ := m["type"].(string)
+			if typ != "function_call_output" && typ != "tool_result" {
+				continue
+			}
+			id, _ := m["call_id"].(string)
+			if id == "" {
+				id, _ = m["id"].(string)
+			}
+			key := toolResultKey("oai-resp", id, i, m["output"])
+			mark(key, isToolResultError(m, m["output"]))
+		}
+	case llmEndpointAnthropicMessages:
+		msgs, _ := payload["messages"].([]any)
+		for i, item := range msgs {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			blocks, ok := m["content"].([]any)
+			if !ok {
+				continue
+			}
+			for j, b := range blocks {
+				bm, ok := b.(map[string]any)
+				if !ok {
+					continue
+				}
+				typ, _ := bm["type"].(string)
+				if typ != "tool_result" {
+					continue
+				}
+				id, _ := bm["tool_use_id"].(string)
+				key := toolResultKey("ant", id, i*1000+j, bm["content"])
+				mark(key, isToolResultError(bm, bm["content"]))
+			}
+		}
+	}
+
+	if newErrors > 0 {
+		p.mu.Lock()
+		p.toolErrors += newErrors
+		p.mu.Unlock()
+	}
+}
+
+func toolResultKey(prefix, id string, idx int, content any) string {
+	if strings.TrimSpace(id) != "" {
+		return prefix + ":" + id
+	}
+	raw, _ := json.Marshal(content)
+	sum := sha256.Sum256(raw)
+	return fmt.Sprintf("%s:%d:%s", prefix, idx, hex.EncodeToString(sum[:8]))
+}
+
+func isToolResultError(container map[string]any, content any) bool {
+	if hasErrorMarker(container) {
+		return true
+	}
+	switch v := content.(type) {
+	case string:
+		trimmed := strings.TrimSpace(v)
+		if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && obj != nil {
+				if hasErrorMarker(obj) {
+					return true
+				}
+			}
+		}
+	case map[string]any:
+		if hasErrorMarker(v) {
+			return true
+		}
+	case []any:
+		for _, elem := range v {
+			if em, ok := elem.(map[string]any); ok {
+				if isToolResultError(em, em["text"]) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasErrorMarker(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	if b, ok := m["is_error"].(bool); ok && b {
+		return true
+	}
+	if okVal, ok := m["ok"].(bool); ok && !okVal {
+		return true
+	}
+	if st, ok := m["status"].(string); ok {
+		switch strings.ToLower(strings.TrimSpace(st)) {
+		case "error", "failed", "denied":
+			return true
+		}
+	}
+	if errVal, exists := m["error"]; exists && errVal != nil {
+		switch ev := errVal.(type) {
+		case bool:
+			if ev {
+				return true
+			}
+		case string:
+			if strings.TrimSpace(ev) != "" {
+				return true
+			}
+		case map[string]any:
+			if len(ev) > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type responseMetrics struct {
+	promptTokens    int
+	outputTokens    int
+	sawPromptTokens bool
+	sawOutputTokens bool
+	toolCalls       int
+}
+
+func (p *accountingProxy) recordResponseMetrics(m responseMetrics) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if m.sawPromptTokens {
+		p.promptTokens += m.promptTokens
+		p.sawPromptTokens = true
+	}
+	if m.sawOutputTokens {
+		p.outputTokens += m.outputTokens
+		p.sawOutputTokens = true
+	}
+	p.toolCalls += m.toolCalls
+}
+
+func parseNonStreamingResponse(kind llmEndpointKind, raw []byte) responseMetrics {
+	var obj map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &obj); err != nil || obj == nil {
+		return responseMetrics{}
+	}
+	var res responseMetrics
+
+	if usage, ok := obj["usage"].(map[string]any); ok {
+		extractUsageMap(usage, &res)
+	}
+
+	switch kind {
+	case llmEndpointOpenAIChat:
+		choices, _ := obj["choices"].([]any)
+		for _, ch := range choices {
+			cm, ok := ch.(map[string]any)
+			if !ok {
+				continue
+			}
+			msg, ok := cm["message"].(map[string]any)
+			if !ok {
+				continue
+			}
+			if tcs, ok := msg["tool_calls"].([]any); ok {
+				res.toolCalls += len(tcs)
+			}
+			if fc, ok := msg["function_call"].(map[string]any); ok && len(fc) > 0 {
+				res.toolCalls++
+			}
+		}
+	case llmEndpointOpenAIResponses:
+		outputs, _ := obj["output"].([]any)
+		for _, item := range outputs {
+			im, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ, _ := im["type"].(string)
+			if typ == "function_call" || typ == "tool_call" || typ == "custom_tool_call" {
+				res.toolCalls++
+			}
+		}
+	case llmEndpointAnthropicMessages:
+		blocks, _ := obj["content"].([]any)
+		for _, b := range blocks {
+			bm, ok := b.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ, _ := bm["type"].(string)
+			if typ == "tool_use" || typ == "server_tool_use" {
+				res.toolCalls++
+			}
+		}
+	}
+
+	return res
+}
+
+func extractUsageMap(usage map[string]any, res *responseMetrics) {
+	if v, ok := intFromMap(usage, "prompt_tokens"); ok {
+		if !res.sawPromptTokens || v > res.promptTokens {
+			res.promptTokens = v
+		}
+		res.sawPromptTokens = true
+	} else if v, ok := intFromMap(usage, "input_tokens"); ok {
+		if !res.sawPromptTokens || v > res.promptTokens {
+			res.promptTokens = v
+		}
+		res.sawPromptTokens = true
+	}
+
+	if v, ok := intFromMap(usage, "completion_tokens"); ok {
+		if !res.sawOutputTokens || v > res.outputTokens {
+			res.outputTokens = v
+		}
+		res.sawOutputTokens = true
+	} else if v, ok := intFromMap(usage, "output_tokens"); ok {
+		if !res.sawOutputTokens || v > res.outputTokens {
+			res.outputTokens = v
+		}
+		res.sawOutputTokens = true
+	}
+}
+
+func intFromMap(m map[string]any, key string) (int, bool) {
+	v, exists := m[key]
+	if !exists || v == nil {
+		return 0, false
+	}
+	switch n := v.(type) {
+	case float64:
+		if n >= 0 {
+			return int(n), true
+		}
+	case int:
+		if n >= 0 {
+			return n, true
+		}
+	case int64:
+		if n >= 0 {
+			return int(n), true
+		}
+	case json.Number:
+		if i, err := n.Int64(); err == nil && i >= 0 {
+			return int(i), true
+		}
+	}
+	return 0, false
+}
+
+// sseInspector incrementally parses SSE "data:" lines as chunks stream through
+// without buffering the full response body in memory.
+type sseInspector struct {
+	kind          llmEndpointKind
+	lineBuf       bytes.Buffer
+	lineOverflow  bool
+	metrics       responseMetrics
+	seenToolCalls map[string]struct{}
+}
+
+func newSSEInspector(kind llmEndpointKind) *sseInspector {
+	return &sseInspector{
+		kind:          kind,
+		seenToolCalls: make(map[string]struct{}),
+	}
+}
+
+func (s *sseInspector) Write(p []byte) (int, error) {
+	remaining := p
+	for len(remaining) > 0 {
+		nl := bytes.IndexByte(remaining, '\n')
+		if nl < 0 {
+			s.appendLineBytes(remaining)
+			break
+		}
+		s.appendLineBytes(remaining[:nl])
+		s.flushLine()
+		remaining = remaining[nl+1:]
+	}
+	return len(p), nil
+}
+
+func (s *sseInspector) appendLineBytes(b []byte) {
+	if s.lineOverflow {
+		return
+	}
+	if s.lineBuf.Len()+len(b) > maxProxySSELineBytes {
+		s.lineOverflow = true
+		s.lineBuf.Reset()
+		return
+	}
+	_, _ = s.lineBuf.Write(b)
+}
+
+func (s *sseInspector) flushLine() {
+	if s.lineOverflow {
+		s.lineOverflow = false
+		s.lineBuf.Reset()
+		return
+	}
+	line := strings.TrimSpace(strings.TrimSuffix(s.lineBuf.String(), "\r"))
+	s.lineBuf.Reset()
+	if !strings.HasPrefix(line, "data:") {
+		return
+	}
+	data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if data == "" || data == "[DONE]" || !strings.HasPrefix(data, "{") {
+		return
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(data), &obj); err != nil || obj == nil {
+		return
+	}
+	s.inspectEvent(obj)
+}
+
+func (s *sseInspector) inspectEvent(obj map[string]any) {
+	if usage, ok := obj["usage"].(map[string]any); ok {
+		extractUsageMap(usage, &s.metrics)
+	}
+	switch s.kind {
+	case llmEndpointOpenAIChat:
+		choices, _ := obj["choices"].([]any)
+		for ci, ch := range choices {
+			cm, ok := ch.(map[string]any)
+			if !ok {
+				continue
+			}
+			choiceIdx := ci
+			if idx, ok := intFromMap(cm, "index"); ok {
+				choiceIdx = idx
+			}
+			delta, ok := cm["delta"].(map[string]any)
+			if !ok {
+				continue
+			}
+			if tcs, ok := delta["tool_calls"].([]any); ok {
+				for ti, tc := range tcs {
+					tcm, ok := tc.(map[string]any)
+					if !ok {
+						continue
+					}
+					tcIdx := ti
+					if idx, ok := intFromMap(tcm, "index"); ok {
+						tcIdx = idx
+					}
+					key := fmt.Sprintf("oai:%d:%d", choiceIdx, tcIdx)
+					s.recordToolCall(key)
+				}
+			}
+			if fc, ok := delta["function_call"].(map[string]any); ok && len(fc) > 0 {
+				s.recordToolCall(fmt.Sprintf("oai-fc:%d", choiceIdx))
+			}
+		}
+	case llmEndpointOpenAIResponses:
+		if respObj, ok := obj["response"].(map[string]any); ok {
+			if usage, ok := respObj["usage"].(map[string]any); ok {
+				extractUsageMap(usage, &s.metrics)
+			}
+		}
+		if item, ok := obj["item"].(map[string]any); ok {
+			typ, _ := item["type"].(string)
+			if typ == "function_call" || typ == "tool_call" || typ == "custom_tool_call" {
+				id, _ := item["id"].(string)
+				if id == "" {
+					if idx, ok := intFromMap(obj, "output_index"); ok {
+						id = fmt.Sprintf("idx-%d", idx)
+					}
+				}
+				if id != "" {
+					s.recordToolCall("resp:" + id)
+				}
+			}
+		}
+	case llmEndpointAnthropicMessages:
+		evType, _ := obj["type"].(string)
+		switch evType {
+		case "message_start":
+			if msg, ok := obj["message"].(map[string]any); ok {
+				if usage, ok := msg["usage"].(map[string]any); ok {
+					extractUsageMap(usage, &s.metrics)
+				}
+			}
+		case "content_block_start":
+			if cb, ok := obj["content_block"].(map[string]any); ok {
+				typ, _ := cb["type"].(string)
+				if typ == "tool_use" || typ == "server_tool_use" {
+					id, _ := cb["id"].(string)
+					if id == "" {
+						if idx, ok := intFromMap(obj, "index"); ok {
+							id = fmt.Sprintf("idx-%d", idx)
+						}
+					}
+					if id != "" {
+						s.recordToolCall("ant:" + id)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (s *sseInspector) recordToolCall(key string) {
+	if _, exists := s.seenToolCalls[key]; exists {
+		return
+	}
+	s.seenToolCalls[key] = struct{}{}
+	s.metrics.toolCalls++
+}
+
+func (s *sseInspector) result() responseMetrics {
+	if s.lineBuf.Len() > 0 {
+		s.flushLine()
+	}
+	return s.metrics
+}
+
+type limitedBufferWriter struct {
+	buf   *bytes.Buffer
+	limit int
+}
+
+func (l *limitedBufferWriter) Write(p []byte) (int, error) {
+	rem := l.limit - l.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = l.buf.Write(p[:rem])
+		} else {
+			_, _ = l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func streamCopyWithFlush(w http.ResponseWriter, src io.Reader) {
+	streamCopyWithInspector(w, src, nil, true)
+}
+
+func streamCopyWithInspector(w http.ResponseWriter, src io.Reader, inspector io.Writer, flush bool) {
+	var flusher http.Flusher
+	if flush {
+		flusher, _ = w.(http.Flusher)
+	}
+	buf := make([]byte, 32*1024)
+	for {
+		n, readErr := src.Read(buf)
+		if n > 0 {
+			chunk := buf[:n]
+			if inspector != nil {
+				_, _ = inspector.Write(chunk)
+			}
+			_, writeErr := w.Write(chunk)
+			if flusher != nil {
+				flusher.Flush()
+			}
+			if writeErr != nil {
+				return
+			}
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}
+
+func copyHeaders(dst, src http.Header) {
+	for k, vals := range src {
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
