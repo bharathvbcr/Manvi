@@ -5,8 +5,15 @@
 //
 //   - static keys, from the shared keys file (AWS_SHARED_CREDENTIALS_FILE,
 //     default ~/.aws/credentials) or from the profile in the config file;
-//   - IAM Identity Center (SSO), through the token `aws sso login` caches under
-//     ~/.aws/sso/cache and the portal's GetRoleCredentials call.
+//   - IAM Identity Center (SSO), through the AWS CLI:
+//     `aws configure export-credentials --profile NAME --format process`.
+//
+// SSO keys come from the CLI because only the CLI renews the sign-in. The
+// access token `aws sso login` caches lasts about an hour; the CLI replaces it
+// from the session's refresh token for as long as the Identity Center session
+// lasts (8 hours by default, up to 90 days), and rotates that refresh token as
+// it goes. Reading the cached token directly stopped working an hour after the
+// last CLI command, however long the session was.
 //
 // Every other kind (role_arn assume-role chains, credential_process, web
 // identity) is refused by name instead of being silently skipped, so a profile
@@ -14,8 +21,8 @@
 //
 // Keys are cached per profile for the whole process and fetched again five
 // minutes before they expire, so a long session keeps signing after the first
-// set lapses. The SSO token itself is never refreshed here: when it has
-// expired the error says to run `aws sso login`.
+// set lapses. When the session itself has ended the error says to run
+// `aws sso login`.
 package awsprofile
 
 import (
@@ -27,14 +34,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 	"weak"
+
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
 // EnvProfile is the variable that names the profile to use.
@@ -48,8 +56,17 @@ const refreshMargin = 5 * time.Minute
 // kilobytes, so anything larger is not one.
 const maxFileBytes = 1 << 20
 
-// maxPortalBytes bounds the GetRoleCredentials response body.
-const maxPortalBytes = 64 << 10
+// maxCLIOutput bounds what is kept of the CLI's standard output; the
+// credential JSON is well under a kilobyte. maxCLIStderr bounds the error text
+// quoted back.
+const (
+	maxCLIOutput = 64 << 10
+	maxCLIStderr = 4 << 10
+)
+
+// cliTimeout bounds one CLI run. Renewing the token and fetching role keys is
+// two HTTPS calls; a run that takes longer is stuck.
+const cliTimeout = 60 * time.Second
 
 // Keys is one set of SigV4 signing keys. Expires is zero for static keys.
 type Keys struct {
@@ -66,14 +83,11 @@ type Options struct {
 	ConfigFile string
 	// KeysFile defaults to AWS_SHARED_CREDENTIALS_FILE, then ~/.aws/credentials.
 	KeysFile string
-	// SSOCacheDir defaults to ~/.aws/sso/cache.
+	// SSOCacheDir defaults to ~/.aws/sso/cache. Only Check reads it.
 	SSOCacheDir string
-	// PortalURL returns the IAM Identity Center portal base URL for a region.
-	// Defaults to https://portal.sso.<region>.amazonaws.com.
-	PortalURL func(region string) string
-	// HTTPClient makes the GetRoleCredentials call. Defaults to a client with a
-	// 30-second timeout.
-	HTTPClient *http.Client
+	// CLI is the AWS CLI executable SSO keys are fetched with. Defaults to
+	// `aws` found on PATH.
+	CLI string
 	// Now defaults to time.Now.
 	Now func() time.Time
 }
@@ -244,8 +258,8 @@ func (s *Source) Keys(ctx context.Context) (Keys, error) {
 		s.mu.Unlock()
 		return k, nil
 	}
-	// The lock is held across the fetch so concurrent requests share one SSO
-	// call rather than each making their own.
+	// The lock is held across the fetch so concurrent requests share one CLI
+	// run rather than each starting their own.
 	defer s.mu.Unlock()
 	p, err := s.load()
 	if err != nil {
@@ -256,7 +270,7 @@ func (s *Source) Keys(ctx context.Context) (Keys, error) {
 	case p.static.AccessKeyID != "":
 		k = p.static
 	case p.sso != nil:
-		k, err = s.fetchSSO(ctx, *p.sso)
+		k, err = s.fetchSSO(ctx)
 		if err != nil {
 			return Keys{}, err
 		}
@@ -273,10 +287,13 @@ func (s *Source) Keys(ctx context.Context) (Keys, error) {
 	return k, nil
 }
 
-// Check reports, without any network call, whether the profile can yield
-// keys: static keys are present, or the SSO token `aws sso login` cached is
-// present and unexpired. `manvi providers` calls it so "ready" is a claim
-// about the profile and not only about the variable being set.
+// Check reports, without running anything or any network call, whether the
+// profile can yield keys: static keys are present, or the AWS CLI is installed
+// and the token `aws sso login` cached is either live or renewable from its
+// refresh token. `manvi providers` calls it so "ready" is a claim about the
+// profile and not only about the variable being set. Whether the Identity
+// Center session behind a refresh token is still open cannot be told offline;
+// the first request finds out.
 func (s *Source) Check() (string, error) {
 	p, err := s.load()
 	if err != nil {
@@ -285,11 +302,21 @@ func (s *Source) Check() (string, error) {
 	if p.static.AccessKeyID != "" {
 		return "static keys", nil
 	}
+	if _, err := s.cli(); err != nil {
+		return "", err
+	}
 	tok, err := s.readToken(*p.sso)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("SSO session %s, token valid until %s", p.sso.cacheKey, tok.expires.UTC().Format(time.RFC3339)), nil
+	exp := tok.expires.UTC().Format(time.RFC3339)
+	switch {
+	case s.now().Before(tok.expires):
+		return fmt.Sprintf("SSO session %s, token valid until %s", p.sso.cacheKey, exp), nil
+	case tok.refreshable:
+		return fmt.Sprintf("SSO session %s, access token expired at %s; the AWS CLI renews it while the sign-in session lasts", p.sso.cacheKey, exp), nil
+	}
+	return "", s.errorf("SSO session expired at %s; run `aws sso login --profile %s`", exp, s.profile)
 }
 
 func (s *Source) now() time.Time {
@@ -304,12 +331,10 @@ func (s *Source) errorf(format string, args ...any) error {
 }
 
 // ssoProfile is what an SSO profile names: the cache key its token is stored
-// under, the portal region, and the account and role to sign in as.
+// under. The region, account and role are checked present, so an incomplete
+// profile is reported by name, and are otherwise the CLI's to use.
 type ssoProfile struct {
-	cacheKey  string
-	region    string
-	accountID string
-	roleName  string
+	cacheKey string
 }
 
 type resolved struct {
@@ -370,26 +395,25 @@ func (s *Source) load() (resolved, error) {
 	}
 
 	accountID, roleName := sec["sso_account_id"], sec["sso_role_name"]
-	var sso ssoProfile
+	var (
+		sso    ssoProfile
+		region string
+	)
 	switch name := sec["sso_session"]; {
 	case name != "":
 		sess, ok := config["sso-session "+name]
 		if !ok {
 			return resolved{}, s.errorf("names sso_session %q, which %s does not define", name, configPath)
 		}
-		sso = ssoProfile{cacheKey: name, region: sess["sso_region"]}
+		sso, region = ssoProfile{cacheKey: name}, sess["sso_region"]
 	case sec["sso_start_url"] != "":
 		// The legacy form: the token is cached under the start URL.
-		sso = ssoProfile{cacheKey: sec["sso_start_url"], region: sec["sso_region"]}
+		sso, region = ssoProfile{cacheKey: sec["sso_start_url"]}, sec["sso_region"]
 	default:
 		return resolved{}, s.errorf("has no keys and no SSO settings in %s or %s", keysPath, configPath)
 	}
-	sso.accountID, sso.roleName = accountID, roleName
-	if sso.region == "" || sso.accountID == "" || sso.roleName == "" {
+	if region == "" || accountID == "" || roleName == "" {
 		return resolved{}, s.errorf("SSO settings are incomplete: sso_region, sso_account_id and sso_role_name are all required")
-	}
-	if !validRegion(sso.region) {
-		return resolved{}, s.errorf("sso_region %q is not an AWS region", sso.region)
 	}
 	return resolved{sso: &sso}, nil
 }
@@ -422,11 +446,13 @@ func (s *Source) path(explicit, env, base string) (string, error) {
 }
 
 type ssoToken struct {
-	accessToken string
 	expires     time.Time
+	refreshable bool
 }
 
-// readToken reads the token `aws sso login` cached for the profile's session.
+// readToken reads the token `aws sso login` cached for the profile's session:
+// when the access token expires, and whether a refresh token is there for the
+// CLI to renew it from. Neither token's value is kept.
 func (s *Source) readToken(p ssoProfile) (ssoToken, error) {
 	dir := s.opts.SSOCacheDir
 	if dir == "" {
@@ -446,20 +472,18 @@ func (s *Source) readToken(p ssoProfile) (ssoToken, error) {
 		return ssoToken{}, s.errorf("read cached SSO token: %w", err)
 	}
 	var cached struct {
-		AccessToken string `json:"accessToken"`
-		ExpiresAt   string `json:"expiresAt"`
+		AccessToken  string `json:"accessToken"`
+		RefreshToken string `json:"refreshToken"`
+		ExpiresAt    string `json:"expiresAt"`
 	}
 	if err := json.Unmarshal(raw, &cached); err != nil {
-		return ssoToken{}, s.errorf("cached SSO token is not JSON: %w", err)
+		return ssoToken{}, s.errorf("cached SSO token is not JSON")
 	}
 	expires, err := parseExpiry(cached.ExpiresAt)
 	if err != nil || cached.AccessToken == "" {
 		return ssoToken{}, s.errorf("cached SSO token is malformed; run `aws sso login --profile %s`", s.profile)
 	}
-	if !s.now().Before(expires) {
-		return ssoToken{}, s.errorf("SSO session expired at %s; run `aws sso login --profile %s`", expires.UTC().Format(time.RFC3339), s.profile)
-	}
-	return ssoToken{accessToken: cached.AccessToken, expires: expires}, nil
+	return ssoToken{expires: expires, refreshable: cached.RefreshToken != ""}, nil
 }
 
 // parseExpiry accepts the RFC 3339 form current CLIs write and the
@@ -472,67 +496,105 @@ func parseExpiry(v string) (time.Time, error) {
 	return time.Parse("2006-01-02T15:04:05UTC", v)
 }
 
-// fetchSSO exchanges the cached token for role keys through the portal's
-// GetRoleCredentials call.
-func (s *Source) fetchSSO(ctx context.Context, p ssoProfile) (Keys, error) {
-	tok, err := s.readToken(p)
+// cli resolves the AWS CLI executable. exec.LookPath refuses a match in the
+// current directory, so a checkout cannot plant an `aws` that is run instead.
+func (s *Source) cli() (string, error) {
+	name := s.opts.CLI
+	if name == "" {
+		name = "aws"
+	}
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return "", s.errorf("is an SSO profile, and SSO keys are fetched with the AWS CLI, which was not found (%w); install AWS CLI v2", err)
+	}
+	return path, nil
+}
+
+// fetchSSO runs `aws configure export-credentials` for the profile. The CLI
+// renews an expired access token from the cached refresh token before it
+// fetches role keys, which is what lets keys keep coming for the whole
+// Identity Center session rather than for an hour.
+func (s *Source) fetchSSO(ctx context.Context) (Keys, error) {
+	bin, err := s.cli()
 	if err != nil {
 		return Keys{}, err
 	}
-	base := fmt.Sprintf("https://portal.sso.%s.amazonaws.com", p.region)
-	if s.opts.PortalURL != nil {
-		base = s.opts.PortalURL(p.region)
-	}
-	q := url.Values{"account_id": {p.accountID}, "role_name": {p.roleName}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/federation/credentials?"+q.Encode(), nil)
+	configPath, err := s.path(s.opts.ConfigFile, "AWS_CONFIG_FILE", "config")
 	if err != nil {
-		return Keys{}, s.errorf("build GetRoleCredentials request: %w", err)
+		return Keys{}, err
 	}
-	req.Header.Set("x-amz-sso_bearer_token", tok.accessToken)
-	client := s.opts.HTTPClient
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
-	}
-	resp, err := client.Do(req)
+	keysPath, err := s.path(s.opts.KeysFile, "AWS_SHARED_CREDENTIALS_FILE", "credentials")
 	if err != nil {
-		return Keys{}, s.errorf("GetRoleCredentials: %w", err)
+		return Keys{}, err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxPortalBytes+1))
-	if err != nil {
-		return Keys{}, s.errorf("GetRoleCredentials: read response: %w", err)
+	ctx, cancel := context.WithTimeout(ctx, cliTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "configure", "export-credentials", "--profile", s.profile, "--format", "process")
+	// The operator's own tool acting for the operator: this process's
+	// environment without provider keys, reading the same files this Source
+	// read.
+	cmd.Env = append(childenv.Inherit(), "AWS_CONFIG_FILE="+configPath, "AWS_SHARED_CREDENTIALS_FILE="+keysPath)
+	stdout := &cappedBuffer{limit: maxCLIOutput}
+	stderr := &cappedBuffer{limit: maxCLIStderr}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return Keys{}, s.errorf("the AWS CLI did not return keys within %s: %w", cliTimeout, ctx.Err())
+		}
+		reason := strings.Join(strings.Fields(stderr.String()), " ")
+		if reason == "" {
+			reason = err.Error()
+		}
+		return Keys{}, s.errorf("the AWS CLI could not export keys (%s); if the sign-in session has ended, run `aws sso login --profile %s`", reason, s.profile)
 	}
-	if len(body) > maxPortalBytes {
-		return Keys{}, s.errorf("GetRoleCredentials: response exceeds %d bytes", maxPortalBytes)
+	if stdout.over {
+		return Keys{}, s.errorf("the AWS CLI's output exceeds %d bytes", maxCLIOutput)
 	}
-	switch {
-	case resp.StatusCode == http.StatusUnauthorized:
-		return Keys{}, s.errorf("the SSO portal refused the cached token (401); run `aws sso login --profile %s`", s.profile)
-	case resp.StatusCode != http.StatusOK:
-		return Keys{}, s.errorf("GetRoleCredentials returned HTTP %d for account %s role %s", resp.StatusCode, p.accountID, p.roleName)
-	}
+	// The output is never quoted back: it is the keys.
 	var out struct {
-		RoleCredentials struct {
-			AccessKeyID     string `json:"accessKeyId"`
-			SecretAccessKey string `json:"secretAccessKey"`
-			SessionToken    string `json:"sessionToken"`
-			Expiration      int64  `json:"expiration"`
-		} `json:"roleCredentials"`
+		AccessKeyID     string `json:"AccessKeyId"`
+		SecretAccessKey string `json:"SecretAccessKey"`
+		SessionToken    string `json:"SessionToken"`
+		Expiration      string `json:"Expiration"`
 	}
-	if err := json.Unmarshal(body, &out); err != nil {
-		return Keys{}, s.errorf("GetRoleCredentials: response is not JSON: %w", err)
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		return Keys{}, s.errorf("the AWS CLI's output is not the credential JSON export-credentials writes")
 	}
-	rc := out.RoleCredentials
-	if rc.AccessKeyID == "" || rc.SecretAccessKey == "" || rc.SessionToken == "" || rc.Expiration <= 0 {
-		return Keys{}, s.errorf("GetRoleCredentials returned incomplete role keys")
+	expires, err := parseExpiry(out.Expiration)
+	if out.AccessKeyID == "" || out.SecretAccessKey == "" || out.SessionToken == "" || err != nil {
+		return Keys{}, s.errorf("the AWS CLI returned incomplete role keys")
 	}
 	return Keys{
-		AccessKeyID:     rc.AccessKeyID,
-		SecretAccessKey: rc.SecretAccessKey,
-		SessionToken:    rc.SessionToken,
-		Expires:         time.UnixMilli(rc.Expiration),
+		AccessKeyID:     out.AccessKeyID,
+		SecretAccessKey: out.SecretAccessKey,
+		SessionToken:    out.SessionToken,
+		Expires:         expires,
 	}, nil
 }
+
+// cappedBuffer keeps the first limit bytes written to it and records that more
+// came. It accepts every write, so a child is never blocked on a full pipe.
+type cappedBuffer struct {
+	limit int
+	buf   []byte
+	over  bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if room := b.limit - len(b.buf); n > room {
+		b.over = true
+		p = p[:max(room, 0)]
+	}
+	b.buf = append(b.buf, p...)
+	// The whole write is reported taken, or os/exec fails the run on a short
+	// write instead of letting the caller see the overflow.
+	return n, nil
+}
+
+func (b *cappedBuffer) Bytes() []byte  { return b.buf }
+func (b *cappedBuffer) String() string { return string(b.buf) }
 
 // readINI parses an AWS shared config or keys file into sections of keys. A
 // missing file is an empty one, as it is for the AWS CLI.
@@ -597,18 +659,4 @@ func readBounded(path string) ([]byte, error) {
 		return nil, fmt.Errorf("%s exceeds %d bytes", path, maxFileBytes)
 	}
 	return raw, nil
-}
-
-// validRegion keeps the portal host built from sso_region a plain AWS region,
-// so a config value cannot point the bearer token at another host.
-func validRegion(region string) bool {
-	if len(region) < 4 || len(region) > 32 || strings.Count(region, "-") < 2 {
-		return false
-	}
-	for _, r := range region {
-		if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') {
-			return false
-		}
-	}
-	return !strings.HasPrefix(region, "-") && !strings.HasSuffix(region, "-")
 }
