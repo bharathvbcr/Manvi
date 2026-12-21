@@ -97,27 +97,27 @@ func TestPeerDriverCapabilityProbePassAndFailClosed(t *testing.T) {
 		},
 		{
 			name:         "opencode",
-			versionOut:   "opencode 0.9.1",
+			versionOut:   "opencode 1.19.6",
 			helpMatch:    `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			goodHelp:     "Usage: opencode run [options] -- <prompt>\n  --model <id>\n  --base-url <url>\n",
-			badHelp:      "Usage: opencode run [options] -- <prompt>\n  --model <id>\n",
-			missingToken: "--base-url",
+			goodHelp:     "Usage: opencode run [options] -- <prompt>\n  --model <id>\n",
+			badHelp:      "Usage: opencode run [options] -- <prompt>\n",
+			missingToken: "--model",
 		},
 		{
 			name:         "openhands",
 			versionOut:   "openhands 0.41.0",
 			helpMatch:    `[ "$1" = "--help" ]`,
-			goodHelp:     "Usage: openhands [options]\n  --headless\n  --model <id>\n  --base-url <url>\n  --task <prompt>\n",
-			badHelp:      "Usage: openhands [options]\n  --headless\n  --model <id>\n  --task <prompt>\n",
-			missingToken: "--base-url",
+			goodHelp:     "Usage: openhands [options]\n  --headless\n  --task <prompt>\n",
+			badHelp:      "Usage: openhands [options]\n  --headless\n",
+			missingToken: "--task",
 		},
 		{
 			name:         "swe-agent",
 			versionOut:   "sweagent 1.1.0",
 			helpMatch:    `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			goodHelp:     "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n",
-			badHelp:      "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --problem_statement.text <prompt>\n",
-			missingToken: "--agent.model.api_base",
+			goodHelp:     "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n  --env.repo.path <dir>\n",
+			badHelp:      "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n",
+			missingToken: "--env.repo.path",
 		},
 	}
 
@@ -200,23 +200,21 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 		{
 			name:      "opencode",
 			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			goodHelp:  "Usage: opencode run --model <id> --base-url <url> -- <prompt>\n",
-			wantArgs:  []string{"run", "--model", "qwen2.5-0.5b-instruct", "--base-url"},
+			goodHelp:  "Usage: opencode run --model <id> -- <prompt>\n",
+			wantArgs:  []string{"run", "--model", "local/qwen2.5-0.5b-instruct"},
 			wantEnv:   []string{"OPENAI_BASE_URL="},
-			urlFlag:   "--base-url",
 		},
 		{
 			name:      "openhands",
 			helpMatch: `[ "$1" = "--help" ]`,
-			goodHelp:  "Usage: openhands --headless --model <id> --base-url <url> --task <prompt>\n",
-			wantArgs:  []string{"--headless", "--model", "qwen2.5-0.5b-instruct", "--base-url"},
-			wantEnv:   []string{"LLM_BASE_URL=", "OPENAI_BASE_URL="},
-			urlFlag:   "--base-url",
+			goodHelp:  "Usage: openhands --headless --task <prompt>\n",
+			wantArgs:  []string{"--headless", "--task=Fix the bug in app.py"},
+			wantEnv:   []string{"LLM_BASE_URL=", "OPENAI_BASE_URL=", "LLM_MODEL=openai/qwen2.5-0.5b-instruct"},
 		},
 		{
 			name:      "swe-agent",
 			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			goodHelp:  "Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt>\n",
+			goodHelp:  "Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt> --env.repo.path <dir>\n",
 			wantArgs:  []string{"run", "--agent.model.name", "qwen2.5-0.5b-instruct", "--agent.model.api_base"},
 			wantEnv:   []string{"OPENAI_BASE_URL="},
 			urlFlag:   "--agent.model.api_base",
@@ -233,6 +231,8 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 					"printf '\\nENV_OPENAI_API_BASE=%s\\n' \"$OPENAI_API_BASE\"\n"+
 					"printf 'ENV_OPENAI_BASE_URL=%s\\n' \"$OPENAI_BASE_URL\"\n"+
 					"printf 'ENV_LLM_BASE_URL=%s\\n' \"$LLM_BASE_URL\"\n"+
+					"printf 'ENV_LLM_MODEL=%s\\n' \"$LLM_MODEL\"\n"+
+					"printf 'ENV_OPENCODE_CONFIG_CONTENT=%s\\n' \"$OPENCODE_CONFIG_CONTENT\"\n"+
 					"printf 'ENV_PI_OFFLINE=%s\\n' \"$PI_OFFLINE\"\n"+
 					"printf 'ENV_PI_CODING_AGENT_DIR=%s\\n' \"$PI_CODING_AGENT_DIR\"\n"+
 					"printf 'ENV_ANTHROPIC_API_KEY=%s\\n' \"$ANTHROPIC_API_KEY\"\n"+
@@ -246,9 +246,10 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 				t.Fatal(err)
 			}
 			privTmp := t.TempDir()
+			sandboxDir := t.TempDir()
 			out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
 				Task:          Task{Instruction: "Fix the bug in app.py"},
-				SandboxDir:    t.TempDir(),
+				SandboxDir:    sandboxDir,
 				PrivateTmpDir: privTmp,
 				Provider:      "local",
 				Model:         "qwen2.5-0.5b-instruct",
@@ -287,6 +288,39 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 				}
 				if !strings.Contains(out.RawOutput, wantLine) {
 					t.Errorf("%s env output missing %q:\n%s", tc.name, wantLine, out.RawOutput)
+				}
+			}
+			if tc.name == "opencode" {
+				if strings.Contains(out.RawOutput, "[--base-url]") {
+					t.Errorf("opencode must not pass --base-url CLI flag:\n%s", out.RawOutput)
+				}
+				var cfgLine string
+				for _, line := range strings.Split(out.RawOutput, "\n") {
+					if strings.HasPrefix(line, "ENV_OPENCODE_CONFIG_CONTENT=") {
+						cfgLine = strings.TrimPrefix(line, "ENV_OPENCODE_CONFIG_CONTENT=")
+						break
+					}
+				}
+				if cfgLine == "" {
+					t.Fatalf("opencode missing OPENCODE_CONFIG_CONTENT env:\n%s", out.RawOutput)
+				}
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(cfgLine), &parsed); err != nil {
+					t.Fatalf("opencode OPENCODE_CONFIG_CONTENT invalid JSON %q: %v", cfgLine, err)
+				}
+				if !strings.Contains(cfgLine, proxyURL) || !strings.Contains(cfgLine, "qwen2.5-0.5b-instruct") {
+					t.Errorf("opencode OPENCODE_CONFIG_CONTENT missing proxyURL %q or model: %s", proxyURL, cfgLine)
+				}
+			}
+			if tc.name == "openhands" {
+				if strings.Contains(out.RawOutput, "[--base-url]") || strings.Contains(out.RawOutput, "[--model]") {
+					t.Errorf("openhands must not pass --base-url or --model CLI flags:\n%s", out.RawOutput)
+				}
+			}
+			if tc.name == "swe-agent" {
+				wantRepoArg := "[--env.repo.path=" + sandboxDir + "]"
+				if !strings.Contains(out.RawOutput, wantRepoArg) {
+					t.Errorf("swe-agent missing %s:\n%s", wantRepoArg, out.RawOutput)
 				}
 			}
 			if tc.name == "pi" {
@@ -449,7 +483,7 @@ func TestPeerDriversForwardStructuredOutputAndSamplingFlagsWhenProbed(t *testing
 		{
 			name:      "opencode",
 			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			helpOut:   "Usage: opencode run [options] -- <prompt>\n  --model <id>\n  --base-url <url>\n  --format <fmt>\n  --max-steps <n>\n  --temperature <f>\n  --top-p <f>\n  --seed <n>\n",
+			helpOut:   "Usage: opencode run [options] -- <prompt>\n  --model <id>\n  --format <fmt>\n  --max-steps <n>\n  --temperature <f>\n  --top-p <f>\n  --seed <n>\n",
 			wantArgs:  []string{"run", "--format", "json", "--max-steps", "12", "--temperature", "0.2", "--top-p", "0.85", "--seed", "42"},
 			fixture: `{"type":"tool_use","part":{"type":"tool","tool":"bash","state":{"status":"completed"}}}
 {"type":"tool_use","part":{"type":"tool","tool":"edit","state":{"status":"error"}}}
@@ -480,7 +514,7 @@ func TestPeerDriversForwardStructuredOutputAndSamplingFlagsWhenProbed(t *testing
 		{
 			name:      "openhands",
 			helpMatch: `[ "$1" = "--help" ]`,
-			helpOut:   "Usage: openhands [options]\n  --headless\n  --model <id>\n  --base-url <url>\n  --task <prompt>\n  --json\n  --max-iterations <n>\n  --temperature <f>\n  --top-p <f>\n  --seed <n>\n",
+			helpOut:   "Usage: openhands [options]\n  --headless\n  --task <prompt>\n  --json\n  --max-iterations <n>\n  --temperature <f>\n  --top-p <f>\n  --seed <n>\n",
 			wantArgs:  []string{"--headless", "--json", "--max-iterations", "12", "--temperature", "0.2", "--top-p", "0.85", "--seed", "42"},
 			fixture: `{"type":"tool_call","name":"run"}
 {"type":"tool_result","name":"run","exit_code":1}
@@ -494,7 +528,7 @@ func TestPeerDriversForwardStructuredOutputAndSamplingFlagsWhenProbed(t *testing
 		{
 			name:      "swe-agent",
 			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			helpOut:   "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n  --output_format <fmt>\n  --agent.model.per_instance_call_limit <n>\n  --agent.model.temperature <f>\n  --agent.model.top_p <f>\n  --agent.model.seed <n>\n",
+			helpOut:   "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n  --env.repo.path <dir>\n  --output_format <fmt>\n  --agent.model.per_instance_call_limit <n>\n  --agent.model.temperature <f>\n  --agent.model.top_p <f>\n  --agent.model.seed <n>\n",
 			wantArgs:  []string{"run", "--output_format", "json", "--agent.model.per_instance_call_limit", "12", "--agent.model.temperature", "0.2", "--agent.model.top_p", "0.85", "--agent.model.seed", "42"},
 			fixture: `{"type":"tool_call","name":"bash"}
 {"type":"tool_result","status":"ok"}
@@ -592,5 +626,133 @@ func TestPeerDriversForwardStructuredOutputAndSamplingFlagsWhenProbed(t *testing
 				t.Errorf("%s ToolErrors=%d (missing=%v), want %d", tc.name, out.ToolErrors, out.ToolErrorsMissing, tc.wantErrs)
 			}
 		})
+	}
+}
+
+func TestResolvePeerCLIAllLocalPeersAndCredentialWithholding(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-withheld-resolve-peer")
+	t.Setenv("OPENAI_API_KEY", "sk-openai-withheld-resolve-peer")
+	t.Setenv("GEMINI_API_KEY", "gemini-withheld-resolve-peer")
+	t.Setenv("LOCAL_API_KEY", "local-withheld-resolve-peer")
+
+	endpoint := "http://127.0.0.1:8080/v1"
+	model := "qwen2.5-0.5b-instruct"
+	prompt := "Summarize app.py"
+	workspace := t.TempDir()
+
+	for _, peer := range []string{"manvi", "aider", "opencode", "pi", "openhands", "swe-agent"} {
+		t.Run(peer, func(t *testing.T) {
+			privTmp := t.TempDir()
+			var buf bytes.Buffer
+			err := runResolvePeerCLI([]string{
+				"--peer", peer,
+				"--endpoint", endpoint,
+				"--model", model,
+				"--workspace", workspace,
+				"--prompt", prompt,
+				"--private-tmp-dir", privTmp,
+			}, &buf)
+			if err != nil {
+				t.Fatalf("runResolvePeerCLI(%s): %v", peer, err)
+			}
+
+			var got ResolvedPeerCommand
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil {
+				t.Fatalf("unmarshal resolve-peer output for %s: %v\nraw=%s", peer, err, buf.String())
+			}
+			if got.Peer != peer {
+				t.Fatalf("peer = %q, want %q", got.Peer, peer)
+			}
+			if len(got.Argv) == 0 {
+				t.Fatalf("%s returned empty argv", peer)
+			}
+			// Verify no withheld credentials leaked into env.
+			for _, withheldKey := range []string{"ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "LOCAL_API_KEY"} {
+				if val, exists := got.Env[withheldKey]; exists {
+					t.Fatalf("%s leaked withheld env %s=%q", peer, withheldKey, val)
+				}
+			}
+
+			switch peer {
+			case "manvi":
+				if !slices.Contains(got.Argv, "run") || !slices.Contains(got.Argv, "--json") {
+					t.Errorf("manvi argv = %v, want run --json", got.Argv)
+				}
+				if got.Env["MANVI_LLM_LOCAL_BASE_URL"] != endpoint {
+					t.Errorf("manvi MANVI_LLM_LOCAL_BASE_URL = %q, want %q", got.Env["MANVI_LLM_LOCAL_BASE_URL"], endpoint)
+				}
+				if got.Env["MANVI_LLM_LOCAL_MODEL"] != model {
+					t.Errorf("manvi MANVI_LLM_LOCAL_MODEL = %q, want %q", got.Env["MANVI_LLM_LOCAL_MODEL"], model)
+				}
+			case "aider":
+				if !slices.Contains(got.Argv, "--openai-api-base") || !slices.Contains(got.Argv, "--yes-always") {
+					t.Errorf("aider argv = %v, missing expected flags", got.Argv)
+				}
+				if got.Env["OPENAI_BASE_URL"] != endpoint || got.Env["OPENAI_API_BASE"] != endpoint {
+					t.Errorf("aider endpoint env mismatch: %v", got.Env)
+				}
+			case "opencode":
+				if slices.Contains(got.Argv, "--base-url") {
+					t.Errorf("opencode argv must not include --base-url: %v", got.Argv)
+				}
+				if !slices.Contains(got.Argv, "local/"+model) {
+					t.Errorf("opencode argv missing local/%s: %v", model, got.Argv)
+				}
+				cfgStr := got.Env["OPENCODE_CONFIG_CONTENT"]
+				if cfgStr == "" {
+					t.Fatalf("opencode missing OPENCODE_CONFIG_CONTENT")
+				}
+				var cfg map[string]any
+				if err := json.Unmarshal([]byte(cfgStr), &cfg); err != nil {
+					t.Fatalf("opencode OPENCODE_CONFIG_CONTENT invalid JSON: %v", err)
+				}
+				if !strings.Contains(cfgStr, endpoint) || !strings.Contains(cfgStr, model) {
+					t.Errorf("opencode OPENCODE_CONFIG_CONTENT missing endpoint/model: %s", cfgStr)
+				}
+			case "pi":
+				if !slices.Contains(got.Argv, "--print") || !slices.Contains(got.Argv, "local") {
+					t.Errorf("pi argv missing --print / local: %v", got.Argv)
+				}
+				cfgDir := got.Env["PI_CODING_AGENT_DIR"]
+				wantCfgPath := filepath.Join(privTmp, "pi-agent", "models.json")
+				if cfgDir != filepath.Join(privTmp, "pi-agent") {
+					t.Errorf("pi PI_CODING_AGENT_DIR = %q, want %q", cfgDir, filepath.Join(privTmp, "pi-agent"))
+				}
+				if !slices.Contains(got.ConfigPaths, wantCfgPath) {
+					t.Errorf("pi config_paths = %v, want %q", got.ConfigPaths, wantCfgPath)
+				}
+				rawCfg, err := os.ReadFile(wantCfgPath)
+				if err != nil {
+					t.Fatalf("pi models.json not written at %s: %v", wantCfgPath, err)
+				}
+				if !strings.Contains(string(rawCfg), endpoint) || !strings.Contains(string(rawCfg), model) {
+					t.Errorf("pi models.json missing endpoint/model: %s", string(rawCfg))
+				}
+			case "openhands":
+				if !slices.Contains(got.Argv, "--headless") || !slices.Contains(got.Argv, "--task="+prompt) {
+					t.Errorf("openhands argv = %v, want --headless and --task", got.Argv)
+				}
+				if slices.Contains(got.Argv, "--base-url") || slices.Contains(got.Argv, "--model") {
+					t.Errorf("openhands argv must not include --base-url or --model: %v", got.Argv)
+				}
+				if got.Env["LLM_BASE_URL"] != endpoint || got.Env["LLM_MODEL"] != "openai/"+model {
+					t.Errorf("openhands env LLM_BASE_URL=%q LLM_MODEL=%q", got.Env["LLM_BASE_URL"], got.Env["LLM_MODEL"])
+				}
+			case "swe-agent":
+				wantRepo := "--env.repo.path=" + workspace
+				if !slices.Contains(got.Argv, wantRepo) {
+					t.Errorf("swe-agent argv missing %s: %v", wantRepo, got.Argv)
+				}
+				if !slices.Contains(got.Argv, "--agent.model.api_base") || !slices.Contains(got.Argv, endpoint) {
+					t.Errorf("swe-agent argv missing api_base: %v", got.Argv)
+				}
+			}
+		})
+	}
+
+	// Unknown peer must fail closed.
+	var errBuf bytes.Buffer
+	if err := runResolvePeerCLI([]string{"--peer", "unknown-peer", "--prompt", "hi"}, &errBuf); err == nil {
+		t.Fatal("expected error for unknown peer")
 	}
 }

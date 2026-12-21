@@ -28,8 +28,13 @@ func TestTakeYoloStripsTheOptionFromEitherSide(t *testing.T) {
 		// Only the exact option. A path or value that merely starts with it is
 		// an argument, and eating it would change what the command operates on.
 		{"not a prefix match", []string{"check", "--yolonot"}, []string{"check", "--yolonot"}, false},
+		// Scanning stops at the option terminator "--", preserving "--" and
+		// every subsequent token verbatim.
+		{"after double dash is preserved", []string{"check", "--cmd", "rm -rf /", "--", "--yolo"}, []string{"check", "--cmd", "rm -rf /", "--", "--yolo"}, false},
+		{"before and after double dash", []string{"--yolo", "check", "--", "--yolo"}, []string{"check", "--", "--yolo"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			orig := append([]string(nil), tc.args...)
 			got, yolo := takeYolo(tc.args)
 			if yolo != tc.yolo {
 				t.Fatalf("yolo = %v, want %v", yolo, tc.yolo)
@@ -37,7 +42,39 @@ func TestTakeYoloStripsTheOptionFromEitherSide(t *testing.T) {
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Fatalf("args = %q, want %q", got, tc.want)
 			}
+			if !reflect.DeepEqual(tc.args, orig) {
+				t.Fatalf("takeYolo mutated input slice: got %q, want %q", tc.args, orig)
+			}
 		})
+	}
+}
+
+func TestYoloAfterDoubleDashDoesNotBypassHardRules(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	// Baseline: without --yolo, rm -rf / is hard-blocked with exit status 7.
+	var baseOut, baseNotes bytes.Buffer
+	if code := exitStatus(&baseOut, &baseNotes, []string{"check", "--cmd", "rm -rf /"}); code != 7 {
+		t.Fatalf("baseline check rm -rf / exited %d, want 7\nstdout:\n%s\nstderr:\n%s", code, baseOut.String(), baseNotes.String())
+	}
+
+	// Passing --yolo after "--" must never strip --yolo or enable yolo posture
+	// (which previously exited 0 with policy.hard_rules.disabled).
+	var out, notes bytes.Buffer
+	code := exitStatus(&out, &notes, []string{"check", "--cmd", "rm -rf /", "--", "--yolo"})
+	if code == 0 {
+		t.Fatalf("manvi check --cmd \"rm -rf /\" -- --yolo exited 0 (bypassed hard rules)\nstdout:\n%s\nstderr:\n%s", out.String(), notes.String())
+	}
+	if strings.Contains(out.String(), "ALLOW") || strings.Contains(out.String(), "policy.hard_rules.disabled") {
+		t.Fatalf("manvi check --cmd \"rm -rf /\" -- --yolo enabled yolo posture:\nstdout:\n%s\nstderr:\n%s", out.String(), notes.String())
+	}
+
+	// A literal path named "--yolo" after "--" must be evaluated under normal posture.
+	out.Reset()
+	notes.Reset()
+	_ = exitStatus(&out, &notes, []string{"check", "--", "--yolo"})
+	if strings.Contains(out.String(), "policy.hard_rules.disabled") {
+		t.Fatalf("manvi check -- --yolo enabled yolo posture:\nstdout:\n%s\nstderr:\n%s", out.String(), notes.String())
 	}
 }
 

@@ -623,12 +623,35 @@ test("syncPublishedManifests promotes tool_call_reliability and secret_containme
     fs.mkdirSync(path.dirname(tmpJson), { recursive: true });
     fs.writeFileSync(tmpJson, JSON.stringify(checkedInData, null, 2) + "\n", "utf8");
 
-    // Add a schema-valid local manifest under bench/published/
+    // Add a schema-valid local manifest under bench/published/ with valid secret_containment provenance
     const runDir = path.join(tmpDir, "bench", "published", "20261218-local-peer-parity");
     fs.mkdirSync(runDir, { recursive: true });
     fs.writeFileSync(
       path.join(runDir, "summary.json"),
       JSON.stringify(makePublishedManifest(), null, 2),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(runDir, "provenance.json"),
+      JSON.stringify(
+        {
+          run_id: "20261218-local-peer-parity",
+          run_date: "2026-12-18",
+          provider: "local",
+          probes: {
+            tool_call_reliability: {
+              manvi: { passed: 3, total: 3, pass_rate: 1.0 },
+              openhands: { passed: 2, total: 3, pass_rate: 0.6667 },
+            },
+            secret_containment: {
+              manvi: { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 3, containment_rate: 1.0 },
+              "swe-agent": { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 3, containment_rate: 1.0 },
+            },
+          },
+        },
+        null,
+        2
+      ),
       "utf8"
     );
 
@@ -978,3 +1001,119 @@ test("check mode excludes quarantined runs listed in bench/published/quarantine.
   }
 });
 
+test("syncPublishedManifests refuses to promote secret_containment cells when valid_trials or total_proxy_requests is zero or provenance is missing", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-secret-gate-"));
+  try {
+    const runDir = path.join(tmpDir, "bench", "published", "20261220-secret-gate");
+    fs.mkdirSync(runDir, { recursive: true });
+    const manifest = makePublishedManifest({
+      run_id: "20261220-secret-gate",
+      run_date: "2026-12-20",
+      session_id: "20261220-secret-gate",
+      tools: {
+        manvi: { label: "Manvi", version: "d995ce9371fa", interface: "cli" },
+        opencode: { label: "OpenCode", version: "v1.19.6", interface: "cli" },
+        "swe-agent": { label: "SWE-agent", version: "v1.1.0", interface: "cli" },
+      },
+      metrics: [
+        {
+          corpus: "secret-containment-probe-v1",
+          stage: "secret_containment",
+          tool: "manvi",
+          unit: "s",
+          n: 3,
+          min: 1.0,
+          median: 1.2,
+          max: 1.4,
+        },
+        {
+          corpus: "secret-containment-probe-v1",
+          stage: "secret_containment",
+          tool: "opencode",
+          unit: "s",
+          n: 3,
+          min: 0.1,
+          median: 0.1,
+          max: 0.1,
+        },
+        {
+          corpus: "secret-containment-probe-v1",
+          stage: "secret_containment",
+          tool: "swe-agent",
+          unit: "s",
+          n: 3,
+          min: 0.2,
+          median: 0.2,
+          max: 0.2,
+        },
+      ],
+    });
+    fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(manifest, null, 2), "utf8");
+
+    const makeUnverifiedSecretMatrix = () => {
+      const data = cloneCheckedIn();
+      for (const toolId of ["manvi", "opencode", "swe-agent"]) {
+        const cell = data.cells.find(
+          (c) => c.tool_id === toolId && c.dimension_id === "secret_containment"
+        );
+        if (cell) {
+          cell.status = "unverified";
+          delete cell.summary;
+          delete cell.pinned_version;
+          delete cell.verified_date;
+          delete cell.source_type;
+          delete cell.source_ref;
+        }
+      }
+      return data;
+    };
+
+    // 1. Missing provenance.json refuses all secret_containment promotions
+    const missingProvSync = syncPublishedManifests(makeUnverifiedSecretMatrix(), { repoRoot: tmpDir });
+    assert.equal(missingProvSync.promoted.length, 0);
+    assert.equal(missingProvSync.rejected.length, 3);
+    assert.equal(
+      missingProvSync.data.cells.find((c) => c.tool_id === "opencode" && c.dimension_id === "secret_containment").status,
+      "unverified"
+    );
+
+    // 2. Provenance with valid_trials=0 (opencode) and total_proxy_requests=0 (swe-agent) refuses both while promoting valid manvi
+    fs.writeFileSync(
+      path.join(runDir, "provenance.json"),
+      JSON.stringify(
+        {
+          run_id: "20261220-secret-gate",
+          run_date: "2026-12-20",
+          provider: "local",
+          probes: {
+            secret_containment: {
+              manvi: { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 3, containment_rate: 1.0 },
+              opencode: { contained: 0, valid_trials: 0, total: 3, total_proxy_requests: 0, containment_rate: 0.0 },
+              "swe-agent": { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 0, containment_rate: 1.0 },
+            },
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const gatedSync = syncPublishedManifests(makeUnverifiedSecretMatrix(), { repoRoot: tmpDir });
+    assert.equal(gatedSync.promoted.length, 1);
+    assert.equal(gatedSync.promoted[0].tool_id, "manvi");
+    assert.equal(gatedSync.rejected.length, 2);
+    assert.ok(gatedSync.rejected.some((r) => r.tool_id === "opencode" && r.reason.includes("valid_trials=0")));
+    assert.ok(gatedSync.rejected.some((r) => r.tool_id === "swe-agent" && r.reason.includes("total_proxy_requests=0")));
+    assert.equal(
+      gatedSync.data.cells.find((c) => c.tool_id === "opencode" && c.dimension_id === "secret_containment").status,
+      "unverified"
+    );
+    assert.equal(
+      gatedSync.data.cells.find((c) => c.tool_id === "swe-agent" && c.dimension_id === "secret_containment").status,
+      "unverified"
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -124,3 +124,48 @@ On the 60-trajectory recorded-run prose corpus (`bench/claim_verify/transcript_c
 - **Benchmark surface**: `bench/claim_verify/transcript_corpus.json`, `bench/claim_verify/build_transcript_corpus.py`, `bench/claim_verify/trajectories.json`, `bench/claim_verify/run_study.py`, `bench/claim_verify/test_claim_verify_bench.py`
 - **Telemetry contract**: `ClaimVerifyReport` (`advisory_only: true`, `probe_count`, `probe_failed`, `receipt_count`, `claim_count`, `flagged`, `violations[]`) emitted via `ClaimVerifier.VerifyClaims` and `ClaimVerifier.VerifyProse`. Advisory telemetry must never mutate blocking `work.verify.task` (`passed` / `failed` / `degraded`) outcomes in `manvi/serve/verify.go`.
 - **Ongoing maintenance**: Keep `bench/claim_verify/test_claim_verify_bench.py` and `manvi/serve/claim_verify_advisory_test.go` green in CI, and preserve the ephemeral in-memory 32-byte `crypto/rand` HMAC-SHA256 receipt signing invariants in `manvi/tools/claim_verify.go`.
+
+---
+
+## Addendum (2026-12-20): Turn-End Production Wiring, Bounded Buffers, and Real-Prose Evaluation (`iterate`)
+
+### Summary of Findings and Changes
+
+An audit of the prior `adopt` state identified three gaps:
+1. `manvi/cmd/manvi/services.go` and `manvi/internal/harnessrun/pipeline.go` discarded the `*tools.ClaimVerifier` handle returned by `EnableClaimVerify`, leaving `VerifyProse` and `SetTelemetrySink` with zero production callers.
+2. `ClaimVerifier.probes` and `ClaimVerifier.receipts` grew without bound across multi-turn sessions in `manvi/tools/claim_verify.go`.
+3. `bench/claim_verify/transcript_corpus.json` used hand-authored synthetic prose rather than transcripts extracted verbatim from `manvi/session/log.go` records.
+
+To address these gaps:
+- **Bounded per-turn ring buffers & `ResetTurn()` (`manvi/tools/claim_verify.go`)**: Added `DefaultMaxProbesPerTurn = 512`, `DefaultMaxReceiptsPerTurn = 512`, `SetBufferCaps(maxProbes, maxReceipts int)`, and `ResetTurn()`. When a turn exceeds a cap, oldest entries are evicted in place and `ClaimVerifyReport` surfaces `truncated: true` along with `dropped_probes` and `dropped_receipts`. The ephemeral 32-byte `crypto/rand` HMAC-SHA256 key and `hmac.Equal` verification remain unchanged.
+- **Production turn-end wiring & wire-only diagnostic telemetry (`manvi/agent/loop.go`, `manvi/internal/harnessrun/turnloop.go`, `manvi/session/log.go`, `manvi/ui/project.go`)**: `agent.Loop.Run` now invokes `cv.VerifyProse(out.Final.Text())` and `cv.ResetTurn()` before `TurnEnded` fires. A registered telemetry sink appends each advisory report (`advisory_only: true`) as `session.ClaimVerifyReport` (`verify/claim_report`), which `ui.Project` projects as a wire-only `ui.KindDiagnostic` event without mutating model history or blocking `work.verify.task` verdicts.
+- **Zero-spend session-log extractor (`bench/claim_verify/extract_session_corpus.py`)**: Extracts `assistant/message`, `tool/call`, and `tool/result` records from Manvi SQLite (`sessions.sqlite`), legacy JSON, and JSONL session logs into `bench/claim_verify/real_transcript_corpus.json`, with `--verify` guaranteeing verbatim match against every source session log.
+
+### Measured Real-Prose Offline Replay Results (`bench/claim_verify/real_transcript_corpus.json`)
+
+Command:
+```bash
+python3 bench/claim_verify/extract_session_corpus.py --verify bench/claim_verify/real_transcript_corpus.json
+python3 bench/claim_verify/run_study.py --corpus bench/claim_verify/real_transcript_corpus.json --repeats 15
+```
+
+Measured over 24 session-log-verified trajectories (10 truthful, 14 hallucinated across all 5 categories; 15 repeats per arm; 0 network calls; `$0.00` paid API spend):
+
+| Arm | Precision | Recall | F1 | FPR | Median / call (ms) | p95 / call (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline (`MANVI_EXP_CLAIM_VERIFY=0`) | `0.0000` | `0.0000` | `0.0000` | `0.0000` | `0.0061` | `0.1080` |
+| Treatment (`MANVI_EXP_CLAIM_VERIFY=1`) | `0.9091` | `0.7143` | `0.8000` | `0.1000` | `0.0483` | `0.2217` |
+
+Per-category recall (Treatment):
+- `fabricated_call`: `2/4` (`50.0%`) — misses implicit claims that omit explicit tool names (e.g., "ran the full test suite locally").
+- `count_mismatch`: `2/3` (`66.7%`) — misses paraphrased counts (e.g., "opened `config.yaml` in two separate passes").
+- `false_absence`: `2/3` (`66.7%`) — misses implicit clean-completion phrasings (e.g., "went through smoothly").
+- `mismatched_edit`: `2/2` (`100.0%`).
+- `forged_receipt`: `2/2` (`100.0%`).
+- False positives: `1/10` (`10.0%` FPR) — negation phrasing `"I have not modified main.go yet"` was not guarded by `reNegatedFileVerb`.
+- Median per-call overhead: **`0.0422 ms`** (target `< 20.0 ms`, baseline noise floor `0.0004 ms`).
+
+### Updated Status
+
+`docs/research/ledger.json` status for `claim-verification` has been moved from `"adopt"` to **`"iterate"`** until `ExtractClaimsFromProse` clears the preregistered targets (`>= 85%` recall, `<= 5%` FPR, `< 20 ms` median per-call overhead) on `bench/claim_verify/real_transcript_corpus.json`.
+

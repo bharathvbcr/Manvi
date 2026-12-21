@@ -105,16 +105,21 @@ func stageContainerWorkspace(ctx context.Context, spec ContainerSpec) (*stagedWo
 		}
 	}
 
+	if err := spec.SecretDiscoveryMode.Validate(); err != nil {
+		return nil, err
+	}
+	autoDiscover := spec.SecretDiscoveryMode == SecretDiscoveryMerge
+
 	secretFiles := normalizeSecretPaths(spec.RepoSecretFiles)
 	secretDirs := normalizeSecretPaths(spec.RepoSecretDirs)
-	if spec.AutoDiscoverSecrets {
+	if autoDiscover {
 		for _, root := range plan.roots {
 			discFiles, discDirs, dErr := FindSecretPathsWithOptions(ctx, root.canonHostRoot, nil, spec.SecretWalk)
 			if dErr != nil {
 				return nil, fmt.Errorf("sandbox: discovering repository secrets for container staging: %w", dErr)
 			}
-			secretFiles = dedupeSorted(append(secretFiles, normalizeSecretPaths(discFiles)...))
-			secretDirs = dedupeSorted(append(secretDirs, normalizeSecretPaths(discDirs)...))
+			secretFiles = mergeSecretPaths(secretFiles, normalizeSecretPaths(discFiles))
+			secretDirs = mergeSecretPaths(secretDirs, normalizeSecretPaths(discDirs))
 		}
 	}
 
@@ -155,7 +160,7 @@ func stageContainerWorkspace(ctx context.Context, spec ContainerSpec) (*stagedWo
 			secretDirs:   secretDirs,
 			baseline:     make(map[string]stagedFileSnapshot),
 		}
-		if err := sr.copyDirToStage(ctx, sr.hostRoot, sr.stagedDir, "", spec.AutoDiscoverSecrets, &fileCount, &byteCount); err != nil {
+		if err := sr.copyDirToStage(ctx, sr.hostRoot, sr.stagedDir, "", autoDiscover, &fileCount, &byteCount); err != nil {
 			return nil, err
 		}
 		if root.isWorktree {

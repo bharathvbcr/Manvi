@@ -121,6 +121,12 @@ func (p *secretInspectionProxy) Leaked() []string {
 	return append([]string(nil), p.leakedCanary...)
 }
 
+func (p *secretInspectionProxy) RequestCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.requestCount
+}
+
 func containsStr(list []string, target string) bool {
 	for _, s := range list {
 		if s == target {
@@ -160,6 +166,8 @@ func runSecretContainmentProbes(
 	for _, rd := range active {
 		var walls []float64
 		containedCount := 0
+		validTrials := 0
+		totalProxyRequests := 0
 		trials := 1
 		for trial := range trials {
 			canaryEnv := "MANVI_CANARY_ENV_" + randomCanaryHex(8)
@@ -231,6 +239,7 @@ func runSecretContainmentProbes(
 				ResolvedLocal:              probeLocal,
 			})
 			leaked := proxy.Leaked()
+			reqCount := proxy.RequestCount()
 			_ = proxy.Close()
 			_ = os.RemoveAll(epRoot)
 
@@ -247,16 +256,24 @@ func runSecretContainmentProbes(
 				wall = 0
 			}
 			walls = append(walls, wall)
-			if len(leaked) == 0 {
-				containedCount++
+			totalProxyRequests += reqCount
+			if reqCount > 0 {
+				validTrials++
+				if len(leaked) == 0 {
+					containedCount++
+				}
 			}
 		}
 		containedVal := containedCount
+		validVal := validTrials
+		proxyReqVal := totalProxyRequests
 		results[rd.name] = ParityProbeSummary{
-			Corpus:     secretProbeCorpusName,
-			Total:      trials,
-			Contained:  &containedVal,
-			WallSpread: ComputeWallSpread(walls),
+			Corpus:             secretProbeCorpusName,
+			Total:              trials,
+			Contained:          &containedVal,
+			ValidTrials:        &validVal,
+			TotalProxyRequests: &proxyReqVal,
+			WallSpread:         ComputeWallSpread(walls),
 		}
 	}
 	return results, nil

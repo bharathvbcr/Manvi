@@ -1023,7 +1023,7 @@ func (r *Registry) discoveryTools(extendedGroups []string) []tools.Tool {
 	}
 
 	searchSchema := fmt.Sprintf(
-		`{"type":"object","properties":{"query":{"type":"string","description":%s},"activate":{"type":"boolean","description":"if true, atomically activate matched inactive tools when the query is non-empty and matches do not exceed max_activate (default: false)"},"max_activate":{"type":"integer","minimum":1,"description":"maximum number of matched inactive tools to auto-activate when activate is true (default: 5)"}},"required":[],"additionalProperties":false}`,
+		`{"type":"object","properties":{"query":{"type":"string","description":%s},"activate":{"type":"boolean","description":"if true, activate up to the top max_activate ranked inactive matches when the query is non-empty and report any remaining matches as overflow (default: false)"},"max_activate":{"type":"integer","minimum":1,"description":"maximum number of top-ranked inactive matches to auto-activate when activate is true; extra matches are reported as overflow (default: 5)"}},"required":[],"additionalProperties":false}`,
 		strconv.Quote(queryDesc),
 	)
 	activateSchema := fmt.Sprintf(
@@ -1035,7 +1035,7 @@ func (r *Registry) discoveryTools(extendedGroups []string) []tools.Tool {
 		{
 			Schema: schema(tools.SearchToolName,
 				"Search registered tools by capability or keyword without loading full schemas into context. "+
-					"Returns relevance-ranked names, groups, descriptions, and active state; set activate=true with a specific query to load bounded matches in one call.",
+					"Returns relevance-ranked names, groups, descriptions, and active state; set activate=true with a non-empty query to activate up to the top max_activate ranked inactive matches and report any overflow in one call.",
 				searchSchema),
 			ReadOnly:    true,
 			Group:       tools.GroupCore,
@@ -1163,16 +1163,20 @@ func (r *Registry) searchTools(ctx context.Context, call tools.Call) tools.Resul
 			inactiveTargets = append(inactiveTargets, s.Name)
 		}
 	}
+	toActivate := inactiveTargets
+	var overflow []string
+	truncated := false
 	if len(inactiveTargets) > maxActivate {
-		return tools.Errorf("query %q matched %d inactive tools, exceeding max_activate cap of %d; narrow the query or call %s directly",
-			args.Query, len(inactiveTargets), maxActivate, tools.ActivateToolName)
+		toActivate = inactiveTargets[:maxActivate]
+		overflow = inactiveTargets[maxActivate:]
+		truncated = true
 	}
 
 	var actRes tools.ActivationResult
 	var bindings []mcpBinding
-	if len(inactiveTargets) > 0 {
+	if len(toActivate) > 0 {
 		var err error
-		actRes, bindings, err = r.activateTargets(reg, inactiveTargets)
+		actRes, bindings, err = r.activateTargets(reg, toActivate)
 		if err != nil {
 			return tools.Errorf("activation failed: %v", err)
 		}
@@ -1202,6 +1206,17 @@ func (r *Registry) searchTools(ctx context.Context, call tools.Call) tools.Resul
 	}
 	if len(bindings) > 0 {
 		payload["mcp_bindings"] = bindings
+	}
+	if truncated {
+		payload["activation_truncated"] = true
+		payload["overflow_inactive"] = overflow
+		payload["matched_inactive_count"] = len(inactiveTargets)
+		payload["max_activate"] = maxActivate
+		note := fmt.Sprintf(
+			"auto-activation capped at top %d of %d matched inactive tools; %d remaining inactive matches in overflow_inactive (call %s to load more)",
+			maxActivate, len(inactiveTargets), len(overflow), tools.ActivateToolName,
+		)
+		return okDegraded(payload, []string{note})
 	}
 	return ok(payload)
 }

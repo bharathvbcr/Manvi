@@ -169,12 +169,24 @@ func prVerificationHasFailure(v PRReviewVerification) bool {
 	return false
 }
 
+// prDevMapImpactIncompleteOrFailed reports whether the DevMap blast is too
+// weak to justify skipping full review: it failed, or it was used but did not
+// place every changed line. "Placed" means more than Complete: a completeness
+// envelope that reports incomplete, any unattributed or unavailable changed
+// lines, and any coverage gap (low-confidence callers and the like) each mean
+// the impact list is a lower bound, so each one escalates.
 func prDevMapImpactIncompleteOrFailed(impact PRDevMapImpact) bool {
-	if impact.Status == PRDevMapImpactFailed {
+	switch impact.Status {
+	case PRDevMapImpactFailed:
 		return true
-	}
-	if impact.Status == PRDevMapImpactUsed && !impact.Complete {
-		return true
+	case PRDevMapImpactUsed:
+		if impact.CompletenessEnvelope != nil && !impact.CompletenessEnvelope.Complete {
+			return true
+		}
+		if !impact.Complete || impact.Unattributed > 0 || impact.Unavailable > 0 {
+			return true
+		}
+		return len(impact.CoverageGaps) > 0
 	}
 	return false
 }

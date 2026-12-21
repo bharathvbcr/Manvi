@@ -120,7 +120,7 @@ there, `agent.Loop` does not run, and the checkpoint never fires.
 ### 1b. Pre-Turn Baseline & Wire Resilience
 
 1. **Concurrent Pre-Turn Baseline & Diff Seeding**:
-   - The pre-turn baseline capture runs concurrently beside the first model request rather than delaying it, reducing time-to-first-token from ~50 ms to under 0.1 ms.
+   - The pre-turn baseline capture runs concurrently beside the first model request rather than delaying it, removing serial baseline capture from the time-to-first-token critical path.
    - The turn's first tool call waits for the baseline capture if still in flight.
    - Two new lifecycle events bracket this phase: `ToolsDispatching` before response tool calls run, and `TurnEnded` on every exit of a turn whose `TurnStarting` was published.
    - The end-of-turn diff seeds from the pre-turn baseline's index rather than re-walking the tree, while preserving racy-git modification timestamps.
@@ -415,9 +415,8 @@ the rest of the session. Recomputing compaction every step, with tiers that
 escalate as the turn grows, changed the prompt prefix on every step.
 
 **Compaction aims past the threshold, not at it.** A local server's KV cache is
-keyed on an unchanged token prefix: editing history invalidates it and costs a
-full re-prefill — 120s for a 14.7k-token prompt on a 4-bit 27B, against 1.5s
-warm. Landing exactly on the threshold re-triggers on the next tool result and
+keyed on an unchanged token prefix: editing history invalidates it and forces a
+full prompt re-prefill rather than reusing the warm KV cache. Landing exactly on the threshold re-triggers on the next tool result and
 pays that cost again, so compaction targets 70% of the threshold and becomes a
 rare event. Measured over a 12-step turn against a live server, this reduced
 full re-prefills from one per step to two per turn.

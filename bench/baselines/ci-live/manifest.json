@@ -47,5 +47,35 @@
       "max_malformed_rate_increase": 0.25
     }
   },
-  "notes": "Generated from a real loopback llama-server run via scripts/local-model-server.sh (zero paid spend). Raw transcripts are intentionally excluded from git and uploaded as CI workflow artifacts."
+  "notes": "Generated from a real loopback llama-server run via scripts/local-model-server.sh (zero paid spend). Raw transcripts are intentionally excluded from git and uploaded as CI workflow artifacts.",
+  "solvable_tier": {
+    "report_file": "local-solvable-baseline.json",
+    "tasks_dir": "bench/ci/solvable-tasks",
+    "tasks": [
+      "addfix",
+      "kvspec"
+    ],
+    "harnesses": [
+      "manvi"
+    ],
+    "repeat_count": 3,
+    "seed_base": 0,
+    "temperature": 0.2,
+    "core_tools_only": true,
+    "max_steps": 4,
+    "timeout_s": 45,
+    "local_probe_ctx": 16384,
+    "measured_pass_rate": 0.5,
+    "coverage_audit_skipped": false,
+    "recommended_gate_thresholds": {
+      "max_drop": 0.15,
+      "max_prompt_tokens_increase": 0.5,
+      "max_output_tokens_increase": 0.5,
+      "max_wall_s_increase": 1.0,
+      "max_wall_s_abs": 30.0,
+      "max_tool_errors_increase": 0.5,
+      "max_malformed_rate_increase": 0.25
+    },
+    "description": "Calibrated zero-spend CPU small-model slice on the SHA-pinned Qwen2.5-0.5B-Instruct Q4_K_M loopback llama-server achieving 50.0% pass rate (3/6 episodes) and non-skipped Monte-Carlo coverage auditing so pass-rate regression gating (--max-drop 0.15 without --allow-zero-pass-baseline) is mathematically active in nightly CI."
+  }
 }

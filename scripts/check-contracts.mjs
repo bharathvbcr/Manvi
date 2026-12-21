@@ -47,6 +47,21 @@ export function checkContracts(root = DEFAULT_ROOT) {
     errors.push("manvi/serve/contract_manifest.json differs from packages/shared-contracts/manifest.json");
   }
 
+  const pkgSchemaV1 = path.join(pkgDir, "schema-versions", "v1.json");
+  const embeddedSchemaV1 = path.join(root, "manvi", "serve", "schema_versions_v1.json");
+  if (!existsSync(embeddedSchemaV1)) {
+    errors.push(`missing ${embeddedSchemaV1}`);
+  } else if (readFileSync(embeddedSchemaV1, "utf8") !== readFileSync(pkgSchemaV1, "utf8")) {
+    errors.push("manvi/serve/schema_versions_v1.json differs from packages/shared-contracts/schema-versions/v1.json");
+  }
+
+  const repoSchemaV1 = path.join(root, "protocols", "schema-versions", "v1.json");
+  if (!existsSync(repoSchemaV1)) {
+    errors.push(`missing ${repoSchemaV1}`);
+  } else if (readFileSync(repoSchemaV1, "utf8") !== readFileSync(pkgSchemaV1, "utf8")) {
+    errors.push("protocols/schema-versions/v1.json differs from packages/shared-contracts/schema-versions/v1.json");
+  }
+
   const protocolPath = path.join(root, "manvi", "serve", "protocol.go");
   if (!existsSync(protocolPath)) {
     errors.push(`missing ${protocolPath}`);

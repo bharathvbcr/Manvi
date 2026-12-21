@@ -1316,40 +1316,169 @@ func TestSearchToolsSingleCallActivateAndGuardrails(t *testing.T) {
 		t.Fatalf("empty query auto-activate mutated active set: %d -> %d", beforeCount, len(f.pipe.ActiveSchemas()))
 	}
 
-	// Broad query exceeding max_activate cap must be refused with zero mutation.
+	// Invalid max_activate <= 0 must be refused with zero mutation.
+	badCapRes := f.call("devcouncil_search_tools", map[string]any{
+		"query":        "git",
+		"activate":     true,
+		"max_activate": 0,
+	})
+	if !badCapRes.IsError {
+		t.Fatalf("expected error for max_activate=0, got: %s", badCapRes.Text)
+	}
+	if len(f.pipe.ActiveSchemas()) != beforeCount {
+		t.Fatalf("invalid max_activate mutated active set: %d -> %d", beforeCount, len(f.pipe.ActiveSchemas()))
+	}
+
+	// Capture the relevance-ranked inactive matches before activation to verify
+	// that bounded auto-activation strictly follows ranking order.
+	preRes := f.call("devcouncil_search_tools", map[string]any{
+		"query": "git",
+	})
+	if preRes.IsError {
+		t.Fatalf("read-only git search failed: %s", preRes.Text)
+	}
+	var preOut struct {
+		Results []tools.ToolSummary `json:"results"`
+	}
+	if err := json.Unmarshal([]byte(preRes.Text), &preOut); err != nil {
+		t.Fatalf("decoding read-only git search: %v (%s)", err, preRes.Text)
+	}
+	var expectedInactive []string
+	for _, s := range preOut.Results {
+		if !s.Active {
+			expectedInactive = append(expectedInactive, s.Name)
+		}
+	}
+	if len(expectedInactive) < 2 {
+		t.Fatalf("expected at least 2 inactive git tools for truncation test, got %v", expectedInactive)
+	}
+
+	// Broad query exceeding max_activate activates the top-ranked inactive match
+	// and reports remaining inactive matches as overflow via okDegraded.
 	broadRes := f.call("devcouncil_search_tools", map[string]any{
 		"query":        "git",
 		"activate":     true,
 		"max_activate": 1,
 	})
-	if !broadRes.IsError {
-		t.Fatalf("expected cap refusal for broad query with max_activate=1, got: %s", broadRes.Text)
+	if broadRes.IsError {
+		t.Fatalf("expected bounded activation with overflow for broad query with max_activate=1, got error: %s", broadRes.Text)
 	}
-	if len(f.pipe.ActiveSchemas()) != beforeCount {
-		t.Fatalf("cap-refused auto-activate mutated active set: %d -> %d", beforeCount, len(f.pipe.ActiveSchemas()))
+	if len(broadRes.Degraded) == 0 {
+		t.Fatalf("expected Result.Degraded note when activation is truncated, got empty Degraded (payload: %s)", broadRes.Text)
 	}
 
-	// Narrow multi-word query with activate=true activates devcouncil_git_commit in one call.
-	res := f.call("devcouncil_search_tools", map[string]any{
+	var broadOut struct {
+		Count                int                 `json:"count"`
+		Results              []tools.ToolSummary `json:"results"`
+		Activated            []string            `json:"activated"`
+		Prerequisites        []string            `json:"prerequisites"`
+		ActiveCount          int                 `json:"active_count"`
+		ActivationTruncated  bool                `json:"activation_truncated"`
+		OverflowInactive     []string            `json:"overflow_inactive"`
+		MatchedInactiveCount int                 `json:"matched_inactive_count"`
+		MaxActivate          int                 `json:"max_activate"`
+		Degraded             []string            `json:"degraded"`
+	}
+	if err := json.Unmarshal([]byte(broadRes.Text), &broadOut); err != nil {
+		t.Fatalf("decoding truncated search-and-activate result: %v (%s)", err, broadRes.Text)
+	}
+	if !broadOut.ActivationTruncated {
+		t.Fatalf("expected activation_truncated=true, got false (%s)", broadRes.Text)
+	}
+	if broadOut.MaxActivate != 1 {
+		t.Fatalf("max_activate = %d, want 1", broadOut.MaxActivate)
+	}
+	if len(broadOut.Activated) != 1 || broadOut.Activated[0] != expectedInactive[0] {
+		t.Fatalf("activated = %v, want [%s]", broadOut.Activated, expectedInactive[0])
+	}
+	if len(broadOut.OverflowInactive) != len(expectedInactive)-1 {
+		t.Fatalf("overflow_inactive = %v, want %v", broadOut.OverflowInactive, expectedInactive[1:])
+	}
+	for i, name := range expectedInactive[1:] {
+		if broadOut.OverflowInactive[i] != name {
+			t.Fatalf("overflow_inactive[%d] = %q, want %q (full overflow=%v, expected=%v)", i, broadOut.OverflowInactive[i], name, broadOut.OverflowInactive, expectedInactive[1:])
+		}
+	}
+	if broadOut.MatchedInactiveCount != len(expectedInactive) {
+		t.Fatalf("matched_inactive_count = %d, want %d", broadOut.MatchedInactiveCount, len(expectedInactive))
+	}
+	if len(broadOut.Degraded) == 0 {
+		t.Fatalf("expected degraded note in payload, got %s", broadRes.Text)
+	}
+	if broadOut.Count == 0 || broadOut.Count != len(broadOut.Results) {
+		t.Fatalf("expected ranked results in truncated response, got count=%d len(results)=%d", broadOut.Count, len(broadOut.Results))
+	}
+	topActivated := broadOut.Activated[0]
+	if !f.pipe.IsActive(topActivated) {
+		t.Fatalf("expected top activated tool %q to be active in registry", topActivated)
+	}
+	if broadOut.ActiveCount != len(f.pipe.ActiveSchemas()) {
+		t.Fatalf("active_count = %d, want %d", broadOut.ActiveCount, len(f.pipe.ActiveSchemas()))
+	}
+
+	// Verify refreshed Active state in returned results matches the registry.
+	foundTopInResults := false
+	for _, s := range broadOut.Results {
+		if s.Name == topActivated {
+			foundTopInResults = true
+			if !s.Active {
+				t.Fatalf("expected activated tool %q to have active=true in results", topActivated)
+			}
+		}
+		if s.Active != f.pipe.IsActive(s.Name) {
+			t.Fatalf("result %q active=%v disagrees with registry IsActive=%v", s.Name, s.Active, f.pipe.IsActive(s.Name))
+		}
+	}
+	if !foundTopInResults {
+		t.Fatalf("activated tool %q missing from results: %+v", topActivated, broadOut.Results)
+	}
+
+	// An overflow target can be activated directly without another search.
+	overflowTarget := broadOut.OverflowInactive[0]
+	if overflowTarget == topActivated {
+		t.Fatalf("overflow_inactive contains already-activated tool %q", overflowTarget)
+	}
+	actOverflow := f.call("devcouncil_activate_tools", map[string]any{
+		"tools": []string{overflowTarget},
+	})
+	if actOverflow.IsError {
+		t.Fatalf("activating overflow tool %q failed: %s", overflowTarget, actOverflow.Text)
+	}
+	if !f.pipe.IsActive(overflowTarget) {
+		t.Fatalf("expected overflow tool %q to be active after devcouncil_activate_tools", overflowTarget)
+	}
+
+	// Narrow multi-word query with activate=true activates devcouncil_git_commit in one call
+	// without truncation or degraded notes.
+	fNarrow := newFixtureRunner(t, &recordingRunner{})
+	fNarrow.pipe.EnableDynamic()
+	res := fNarrow.call("devcouncil_search_tools", map[string]any{
 		"query":    "git commit",
 		"activate": true,
 	})
 	if res.IsError {
 		t.Fatalf("devcouncil_search_tools(git commit, activate=true) failed: %s", res.Text)
 	}
-	if !f.pipe.IsActive("devcouncil_git_commit") {
+	if len(res.Degraded) != 0 {
+		t.Fatalf("expected no degraded note for non-truncated activation, got: %v", res.Degraded)
+	}
+	if !fNarrow.pipe.IsActive("devcouncil_git_commit") {
 		t.Fatal("expected devcouncil_git_commit to be active after single-call search-and-activate")
 	}
 
 	var out struct {
-		Count         int                 `json:"count"`
-		Results       []tools.ToolSummary `json:"results"`
-		Activated     []string            `json:"activated"`
-		Prerequisites []string            `json:"prerequisites"`
-		ActiveCount   int                 `json:"active_count"`
+		Count               int                 `json:"count"`
+		Results             []tools.ToolSummary `json:"results"`
+		Activated           []string            `json:"activated"`
+		Prerequisites       []string            `json:"prerequisites"`
+		ActiveCount         int                 `json:"active_count"`
+		ActivationTruncated bool                `json:"activation_truncated"`
 	}
 	if err := json.Unmarshal([]byte(res.Text), &out); err != nil {
 		t.Fatalf("decoding search-and-activate result: %v (%s)", err, res.Text)
+	}
+	if out.ActivationTruncated {
+		t.Fatalf("expected activation_truncated=false for narrow query, got true")
 	}
 	if out.Count == 0 || out.Results[0].Name != "devcouncil_git_commit" || !out.Results[0].Active {
 		t.Fatalf("expected top result devcouncil_git_commit with active=true, got: %+v", out.Results)
@@ -1363,8 +1492,8 @@ func TestSearchToolsSingleCallActivateAndGuardrails(t *testing.T) {
 	if !foundCommit {
 		t.Fatalf("expected devcouncil_git_commit in activated list, got: %v", out.Activated)
 	}
-	if out.ActiveCount != len(f.pipe.ActiveSchemas()) {
-		t.Fatalf("active_count = %d, want %d", out.ActiveCount, len(f.pipe.ActiveSchemas()))
+	if out.ActiveCount != len(fNarrow.pipe.ActiveSchemas()) {
+		t.Fatalf("active_count = %d, want %d", out.ActiveCount, len(fNarrow.pipe.ActiveSchemas()))
 	}
 }
 

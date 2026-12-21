@@ -168,44 +168,68 @@ var errCheckBlocked = errors.New("blocked by policy")
 // loop against a rule that is never going to move.
 var errCheckHardBlocked = errors.New("blocked by a hard rule")
 
-func allow(ctx context.Context, out io.Writer, g *gate.Gate, args []string) error {
+type allowOptions struct {
+	cmdStr     string
+	targetPath string
+	reason     string
+	taskID     string
+}
+
+func parseAllowArgs(args []string) (allowOptions, error) {
 	usageErr := errors.New("usage: manvi allow (PATH | " + clidocs.AllowFlagCmd.Flag() + " " + clidocs.AllowFlagCmd.Value + ") " + clidocs.AllowFlagReason.Syntax(false) + " " + clidocs.AllowFlagTask.Syntax(false))
 	if len(args) == 0 {
-		return usageErr
+		return allowOptions{}, usageErr
 	}
 	parsed, positional, err := parseInterleavedFlags(args, clidocs.AllowFlags)
 	if err != nil {
-		return fmt.Errorf("%w\n%s", err, usageErr)
+		return allowOptions{}, fmt.Errorf("%w\n%s", err, usageErr)
 	}
 	reason := parsed[clidocs.AllowFlagReason.Name]
 	taskID := parsed[clidocs.AllowFlagTask.Name]
 	cmdStr, hasCmd := parsed[clidocs.AllowFlagCmd.Name]
 	if hasCmd && len(positional) > 0 {
-		return fmt.Errorf("cannot combine %s with a positional path\n%s", clidocs.AllowFlagCmd.Flag(), usageErr)
+		return allowOptions{}, fmt.Errorf("cannot combine %s with a positional path\n%s", clidocs.AllowFlagCmd.Flag(), usageErr)
 	}
 	if len(positional) > 1 {
-		return fmt.Errorf("unexpected extra argument %q\n%s", positional[1], usageErr)
+		return allowOptions{}, fmt.Errorf("unexpected extra argument %q\n%s", positional[1], usageErr)
 	}
 	if cmdStr == "" && len(positional) == 0 {
-		return usageErr
+		return allowOptions{}, usageErr
 	}
 	if strings.TrimSpace(reason) == "" {
 		// The reason is what makes an override reviewable. Without it there is
 		// nothing for a later reader to evaluate.
-		return errors.New("--reason is required: a grant nobody can review later is not worth recording")
+		return allowOptions{}, errors.New("--reason is required: a grant nobody can review later is not worth recording")
+	}
+	var targetPath string
+	if len(positional) == 1 {
+		targetPath = positional[0]
+	}
+	return allowOptions{
+		cmdStr:     cmdStr,
+		targetPath: targetPath,
+		reason:     reason,
+		taskID:     taskID,
+	}, nil
+}
+
+func allow(ctx context.Context, out io.Writer, g *gate.Gate, args []string) error {
+	opts, err := parseAllowArgs(args)
+	if err != nil {
+		return err
 	}
 
-	task, err := loadGateTask(ctx, taskID)
+	task, err := loadGateTask(ctx, opts.taskID)
 	if err != nil {
 		return err
 	}
 
 	var decision policy.Decision
-	if cmdStr != "" {
-		decision, err = g.EvaluateCommand(cmdStr, task)
+	if opts.cmdStr != "" {
+		decision, err = g.EvaluateCommand(opts.cmdStr, task)
 	} else {
 		cwd, _ := os.Getwd()
-		targetPath := resolveCLIPath(g.Root, cwd, positional[0])
+		targetPath := resolveCLIPath(g.Root, cwd, opts.targetPath)
 		decision, err = g.EvaluateWrite(targetPath, task, dc.OpWrite)
 	}
 	if err != nil {
@@ -218,7 +242,7 @@ func allow(ctx context.Context, out io.Writer, g *gate.Gate, args []string) erro
 	}
 
 	grant, err := g.RequestOverride(decision,
-		grants.Grantor{Authority: grants.Human, ID: env("USER", "operator")}, reason, "")
+		grants.Grantor{Authority: grants.Human, ID: env("USER", "operator")}, opts.reason, "")
 	if err != nil {
 		// A refusal here is the seam working: hard rules are never grantable.
 		return fmt.Errorf("refused: %w", err)

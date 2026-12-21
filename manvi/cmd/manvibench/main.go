@@ -27,6 +27,9 @@ func main() {
 }
 
 func runCLI(args []string) error {
+	if len(args) > 0 && args[0] == "resolve-peer" {
+		return runResolvePeerCLI(args[1:], os.Stdout)
+	}
 	fs := flag.NewFlagSet("manvibench", flag.ContinueOnError)
 	var (
 		benchRoot                  string

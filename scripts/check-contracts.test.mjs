@@ -21,7 +21,9 @@ describe("check-contracts (Manvi)", () => {
     try {
       cpSync(path.join(REPO_ROOT, "packages", "shared-contracts"), path.join(tmp, "packages", "shared-contracts"), { recursive: true });
       cpSync(path.join(REPO_ROOT, "contracts", "serve.ops.schema.json"), path.join(tmp, "contracts", "serve.ops.schema.json"));
+      cpSync(path.join(REPO_ROOT, "protocols", "schema-versions", "v1.json"), path.join(tmp, "protocols", "schema-versions", "v1.json"));
       cpSync(path.join(REPO_ROOT, "manvi", "serve", "contract_manifest.json"), path.join(tmp, "manvi", "serve", "contract_manifest.json"));
+      cpSync(path.join(REPO_ROOT, "manvi", "serve", "schema_versions_v1.json"), path.join(tmp, "manvi", "serve", "schema_versions_v1.json"));
       cpSync(path.join(REPO_ROOT, "manvi", "serve", "protocol.go"), path.join(tmp, "manvi", "serve", "protocol.go"));
       cpSync(path.join(REPO_ROOT, "manvi", "serve", "server.go"), path.join(tmp, "manvi", "serve", "server.go"));
       cpSync(path.join(REPO_ROOT, "manvi", "cmd", "manvi", "compat.go"), path.join(tmp, "manvi", "cmd", "manvi", "compat.go"));
@@ -44,7 +46,9 @@ describe("check-contracts (Manvi)", () => {
     try {
       cpSync(path.join(REPO_ROOT, "packages", "shared-contracts"), path.join(tmp, "packages", "shared-contracts"), { recursive: true });
       cpSync(path.join(REPO_ROOT, "contracts", "serve.ops.schema.json"), path.join(tmp, "contracts", "serve.ops.schema.json"));
+      cpSync(path.join(REPO_ROOT, "protocols", "schema-versions", "v1.json"), path.join(tmp, "protocols", "schema-versions", "v1.json"));
       cpSync(path.join(REPO_ROOT, "manvi", "serve", "contract_manifest.json"), path.join(tmp, "manvi", "serve", "contract_manifest.json"));
+      cpSync(path.join(REPO_ROOT, "manvi", "serve", "schema_versions_v1.json"), path.join(tmp, "manvi", "serve", "schema_versions_v1.json"));
       cpSync(path.join(REPO_ROOT, "manvi", "serve", "protocol.go"), path.join(tmp, "manvi", "serve", "protocol.go"));
       cpSync(path.join(REPO_ROOT, "manvi", "serve", "server.go"), path.join(tmp, "manvi", "serve", "server.go"));
       cpSync(path.join(REPO_ROOT, "manvi", "cmd", "manvi", "compat.go"), path.join(tmp, "manvi", "cmd", "manvi", "compat.go"));

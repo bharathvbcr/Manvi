@@ -14,6 +14,7 @@
  * Zero third-party dependencies (Node.js built-ins only).
  */
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -34,7 +35,32 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 const GENERATED_BEGIN_RE = /^\s*<!--\s*BEGIN GENERATED:\s*[^>]+-->/;
 const GENERATED_END_RE = /<!--\s*END GENERATED:\s*[^>]+-->/;
-const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
+const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})\s*([^\s`~]*)/;
+const LINTED_FENCE_LANGS = new Set(["text", "txt"]);
+const CLAIM_LINT_IGNORE_RE = /<!--\s*claim-lint-ignore\b([\s\S]*?)-->/gi;
+export const ALLOWED_SUPPRESSION_REASONS = new Set(["operational-timer"]);
+export const DOC_CLASSES = Object.freeze({
+  PUBLIC: "public",
+  HISTORICAL_FROZEN: "historical-frozen",
+  PREREGISTERED_RESEARCH: "preregistered-research",
+});
+const DOC_FILE_EXT_RE = /\.(?:md|html)$/i;
+const PUBLIC_DOC_ROOT_DIRS = new Set([
+  ".agents",
+  ".github",
+  "bench",
+  "changelog.d",
+  "contracts",
+  "crates",
+  "docs",
+  "manvi",
+  "native",
+  "packages",
+  "protocols",
+  "scripts",
+  "specs",
+]);
+const WALK_SKIP_DIRS = new Set([".git", "node_modules", "target", ".devcouncil"]);
 const TABLE_SEPARATOR_RE = /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/;
 const COMPETITOR_HEADER_RE =
   /\b(swe-agent|openhands|aider|claude\s*code|oh\s*my\s*pi|pi|kon|autogen|crewai|typical\s+agent\s+harnesses|interactive\s+coding\s+clis|competitor|comparator|other\s+harnesses)\b/i;
@@ -67,6 +93,94 @@ export const STATIC_CLAIM_LINT_DOCS = [
   "docs/04-visual-architecture-guide.html",
 ];
 
+/**
+ * Classify a repository-relative `.md` or `.html` path into an explicit
+ * documentation policy class:
+ *   - `historical-frozen`: `CHANGELOG.md`, `docs/archive/**`, `docs/releases/**`
+ *   - `preregistered-research`: `bench/paper/**`, `bench/published/**`,
+ *     `bench/tasks*\/**`, `bench/batching*\/**`, `bench/DESIGN.md`, `docs/research/**`
+ *   - `public`: root docs and known documentation trees (`.github/`, `docs/`,
+ *     `specs/`, `native/`, `bench/README.md`, etc.)
+ *   - `null`: unclassified path (reported as an error in `--check` mode)
+ *
+ * @param {string} relPath
+ * @returns {"public" | "historical-frozen" | "preregistered-research" | null}
+ */
+export function classifyDocPath(relPath) {
+  if (typeof relPath !== "string" || relPath.length === 0) return null;
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (normalized.startsWith("/") || normalized.split("/").includes("..")) {
+    return null;
+  }
+  if (!DOC_FILE_EXT_RE.test(normalized)) {
+    return null;
+  }
+
+  if (
+    normalized === "CHANGELOG.md" ||
+    normalized.startsWith("docs/archive/") ||
+    normalized.startsWith("docs/releases/")
+  ) {
+    return DOC_CLASSES.HISTORICAL_FROZEN;
+  }
+
+  if (
+    normalized === "bench/DESIGN.md" ||
+    normalized.startsWith("bench/paper/") ||
+    normalized.startsWith("bench/published/") ||
+    /^bench\/tasks[^/]*\//.test(normalized) ||
+    /^bench\/batching[^/]*\//.test(normalized) ||
+    normalized.startsWith("docs/research/")
+  ) {
+    return DOC_CLASSES.PREREGISTERED_RESEARCH;
+  }
+
+  const slashIdx = normalized.indexOf("/");
+  if (slashIdx === -1) {
+    return DOC_CLASSES.PUBLIC;
+  }
+  const topDir = normalized.slice(0, slashIdx);
+  if (PUBLIC_DOC_ROOT_DIRS.has(topDir)) {
+    return DOC_CLASSES.PUBLIC;
+  }
+  return null;
+}
+
+function walkDocFiles(rootDir, currentDir = rootDir, acc = []) {
+  const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (WALK_SKIP_DIRS.has(entry.name)) continue;
+      walkDocFiles(rootDir, path.join(currentDir, entry.name), acc);
+    } else if (entry.isFile() && DOC_FILE_EXT_RE.test(entry.name)) {
+      const rel = path.relative(rootDir, path.join(currentDir, entry.name)).replace(/\\/g, "/");
+      acc.push(rel);
+    }
+  }
+  return acc;
+}
+
+/**
+ * Enumerate all tracked `.md` and `.html` files in a git repository, or fall
+ * back to a deterministic directory walk for non-git fixture directories.
+ *
+ * @param {string} [repoRoot]
+ * @returns {string[]}
+ */
+export function discoverDocFiles(repoRoot = REPO_ROOT) {
+  if (fs.existsSync(path.join(repoRoot, ".git"))) {
+    const raw = execFileSync("git", ["ls-files", "-z", "--", "*.md", "*.html"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    return raw
+      .split("\0")
+      .filter((rel) => rel.length > 0 && DOC_FILE_EXT_RE.test(rel) && fs.existsSync(path.join(repoRoot, rel)))
+      .sort((a, b) => a.localeCompare(b));
+  }
+  return walkDocFiles(repoRoot).sort((a, b) => a.localeCompare(b));
+}
+
 function splitTableRow(line) {
   const trimmed = line.trim();
   if (!trimmed.includes("|")) return null;
@@ -90,7 +204,7 @@ export function validateComparisonClaims(content, relPath) {
   const active = new Array(lines.length).fill(false);
 
   let inGenerated = false;
-  /** @type {{ char: string, len: number } | null} */
+  /** @type {{ char: string, len: number, lintContents: boolean } | null} */
   let fence = null;
 
   for (let i = 0; i < lines.length; i += 1) {
@@ -105,6 +219,10 @@ export function validateComparisonClaims(content, relPath) {
       const closeRe = new RegExp(`^\\s*${fence.char}{${fence.len},}\\s*$`);
       if (closeRe.test(line)) {
         fence = null;
+        continue;
+      }
+      if (fence.lintContents) {
+        active[i] = true;
       }
       continue;
     }
@@ -116,7 +234,12 @@ export function validateComparisonClaims(content, relPath) {
     }
     const fenceMatch = FENCE_OPEN_RE.exec(line);
     if (fenceMatch) {
-      fence = { char: fenceMatch[1][0], len: fenceMatch[1].length };
+      const lang = (fenceMatch[2] ?? "").toLowerCase();
+      fence = {
+        char: fenceMatch[1][0],
+        len: fenceMatch[1].length,
+        lintContents: LINTED_FENCE_LANGS.has(lang),
+      };
       continue;
     }
     active[i] = true;
@@ -124,6 +247,41 @@ export function validateComparisonClaims(content, relPath) {
 
   /** @type {Array<{ file: string, line: number, rule: string, message: string }>} */
   const violations = [];
+  const suppressedPerfLines = new Set();
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!active[i]) continue;
+    const line = lines[i];
+    CLAIM_LINT_IGNORE_RE.lastIndex = 0;
+    let match;
+    let hasDirective = false;
+    let allValid = true;
+    while ((match = CLAIM_LINT_IGNORE_RE.exec(line)) !== null) {
+      hasDirective = true;
+      const raw = match[1].trim();
+      const reasonMatch = /^:\s*([a-z0-9-]+)$/i.exec(raw);
+      const reason = reasonMatch ? reasonMatch[1].toLowerCase() : "";
+      if (!reason || !ALLOWED_SUPPRESSION_REASONS.has(reason)) {
+        allValid = false;
+        violations.push({
+          file: relPath,
+          line: i + 1,
+          rule: "invalid-claim-lint-ignore",
+          message: `Invalid claim-lint-ignore directive (${raw ? JSON.stringify(raw) : "missing reason"}). Allowed reasons: ${[...ALLOWED_SUPPRESSION_REASONS].join(", ")}.`,
+        });
+      }
+    }
+    if (hasDirective && allValid) {
+      const remainder = line.replace(CLAIM_LINT_IGNORE_RE, "").trim();
+      if (remainder.length === 0) {
+        if (i + 1 < lines.length) {
+          suppressedPerfLines.add(i + 1);
+        }
+      } else {
+        suppressedPerfLines.add(i);
+      }
+    }
+  }
   /** @type {{ competitorCols: Array<{ index: number, header: string }> } | null} */
   let activeTable = null;
 
@@ -162,21 +320,23 @@ export function validateComparisonClaims(content, relPath) {
         const cells = splitTableRow(line) ?? [];
         for (const col of activeTable.competitorCols) {
           const cell = cells[col.index] ?? "";
-          const hasDatedSource = PUBLIC_URL_RE.test(cell) && INLINE_DATE_RE.test(cell);
+          const hasDatedSource =
+            (PUBLIC_URL_RE.test(cell) || BENCHMARK_MANIFEST_REF_RE.test(cell)) &&
+            INLINE_DATE_RE.test(cell);
           const hasUnverified = UNVERIFIED_MARKER_RE.test(cell);
           if (!hasDatedSource && !hasUnverified) {
             violations.push({
               file: relPath,
               line: i + 1,
               rule: "unsourced-competitor-claim",
-              message: `Competitor column "${col.header}" must cite a dated public URL (https://... + YYYY-MM-DD) or explicitly state "unverified".`,
+              message: `Competitor column "${col.header}" must cite a dated public URL (https://... + YYYY-MM-DD), a dated published benchmark manifest (bench/published/.../summary.json + YYYY-MM-DD), or explicitly state "unverified".`,
             });
           }
         }
       }
     }
 
-    if (!BENCHMARK_MANIFEST_REF_RE.test(line)) {
+    if (!suppressedPerfLines.has(i) && !BENCHMARK_MANIFEST_REF_RE.test(line)) {
       const claimLine = line.replace(HTML_NBSP_RE, " ");
       const isUiSafetyTimer = UI_SAFETY_TIMER_RE.test(claimLine) && !PERF_CONTEXT_RE.test(claimLine);
       if (ZERO_ALLOC_CLAIM_RE.test(claimLine)) {
@@ -755,13 +915,33 @@ export function run({ check = false, repoRoot = REPO_ROOT } = {}) {
   const drifted = results.filter((r) => r.changed);
 
   if (check) {
-    const violations = [
-      ...results.flatMap((r) => validateComparisonClaims(r.original, r.relPath)),
-      ...STATIC_CLAIM_LINT_DOCS.flatMap((relPath) => {
-        const content = fs.readFileSync(path.join(repoRoot, relPath), "utf8");
-        return validateComparisonClaims(content, relPath);
-      }),
-    ];
+    const targetContentByRel = new Map(results.map((r) => [r.relPath, r.original]));
+    const docFiles = discoverDocFiles(repoRoot);
+    const counts = {
+      [DOC_CLASSES.PUBLIC]: 0,
+      [DOC_CLASSES.HISTORICAL_FROZEN]: 0,
+      [DOC_CLASSES.PREREGISTERED_RESEARCH]: 0,
+    };
+    const violations = [];
+
+    for (const relPath of docFiles) {
+      const docClass = classifyDocPath(relPath);
+      if (docClass === null) {
+        violations.push({
+          file: relPath,
+          line: 1,
+          rule: "unclassified-doc-path",
+          message: `Documentation file "${relPath}" is not assigned to any doc-class policy (public, historical-frozen, or preregistered-research).`,
+        });
+        continue;
+      }
+      counts[docClass] += 1;
+      if (docClass !== DOC_CLASSES.PUBLIC) {
+        continue;
+      }
+      const content = targetContentByRel.get(relPath) ?? fs.readFileSync(path.join(repoRoot, relPath), "utf8");
+      violations.push(...validateComparisonClaims(content, relPath));
+    }
 
     if (drifted.length > 0 || violations.length > 0) {
       const parts = [];
@@ -780,6 +960,7 @@ export function run({ check = false, repoRoot = REPO_ROOT } = {}) {
         ok: false,
         drifted: drifted.map((r) => r.relPath),
         violations,
+        classified: counts,
         message: parts.join("\n\n"),
       };
     }
@@ -787,7 +968,8 @@ export function run({ check = false, repoRoot = REPO_ROOT } = {}) {
       ok: true,
       drifted: [],
       violations: [],
-      message: `All ${results.length} benchmark documentation files match committed artifacts.`,
+      classified: counts,
+      message: `All ${results.length} benchmark documentation files match committed artifacts; classified ${docFiles.length} doc files (${counts[DOC_CLASSES.PUBLIC]} public linted, ${counts[DOC_CLASSES.HISTORICAL_FROZEN]} historical-frozen skipped, ${counts[DOC_CLASSES.PREREGISTERED_RESEARCH]} preregistered-research skipped).`,
     };
   }
 

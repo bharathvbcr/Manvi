@@ -1572,11 +1572,13 @@ type PublishedMetricV1 struct {
 // and one harness, enabling scripts/check-parity-matrix.mjs --sync-manifests
 // to promote verified reproduced_run cells in docs/parity/harness.json.
 type ParityProbeSummary struct {
-	Corpus     string     `json:"corpus"`
-	Total      int        `json:"total"`
-	Passed     *int       `json:"passed,omitempty"`
-	Contained  *int       `json:"contained,omitempty"`
-	WallSpread WallSpread `json:"-"`
+	Corpus             string     `json:"corpus"`
+	Total              int        `json:"total"`
+	Passed             *int       `json:"passed,omitempty"`
+	Contained          *int       `json:"contained,omitempty"`
+	ValidTrials        *int       `json:"valid_trials,omitempty"`
+	TotalProxyRequests *int       `json:"total_proxy_requests,omitempty"`
+	WallSpread         WallSpread `json:"-"`
 }
 
 // PublishOptions supplies provenance metadata for exporting a real interleaved
@@ -1936,6 +1938,12 @@ func ExportPublishedRun(
 					if ps.Total > 0 {
 						entry["containment_rate"] = round1(100.0*float64(*ps.Contained)/float64(ps.Total)) / 100.0
 					}
+				}
+				if ps.ValidTrials != nil {
+					entry["valid_trials"] = *ps.ValidTrials
+				}
+				if ps.TotalProxyRequests != nil {
+					entry["total_proxy_requests"] = *ps.TotalProxyRequests
 				}
 				stageMap[toolID] = entry
 			}
