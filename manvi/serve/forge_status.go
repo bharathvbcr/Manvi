@@ -3,11 +3,16 @@ package serve
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/hosttelemetry"
 )
 
 const (
@@ -26,18 +31,21 @@ type ForgeStatus struct {
 	Reason         string
 	FetchedAt      time.Time
 	StaleOrMissing bool
+	SchemaError    bool
 }
 
 type forgeCachedProbe struct {
-	FetchedAt time.Time         `json:"fetched_at"`
-	Status    *forgeSpoolStatus `json:"status,omitempty"`
-	Error     string            `json:"error,omitempty"`
+	hosttelemetry.Envelope
+	FetchedAt time.Time      `json:"fetched_at"`
+	Status    jsontext.Value `json:"status,omitempty"`
+	Error     string         `json:"error,omitempty"`
 }
 
 // forgeSpoolStatus is forge-route's view of the Forge spool. Updated and
 // Slots are pointers/maps so a cache that leaves them out is told apart from
 // one that reports them: either missing makes Forge unavailable.
 type forgeSpoolStatus struct {
+	hosttelemetry.Envelope
 	Updated *time.Time       `json:"updated"`
 	Tier    string           `json:"tier"`
 	Reasons []string         `json:"reasons,omitempty"`
@@ -83,6 +91,21 @@ func forgeUnavailable(reason string, fetched time.Time, tier string) ForgeStatus
 	return ForgeStatus{Available: false, Reason: reason, FetchedAt: fetched, Tier: tier}
 }
 
+func sanitizeForgeCacheReadError(err error) string {
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "forge status cache missing"
+	case errors.Is(err, os.ErrPermission):
+		return "forge status cache permission denied"
+	case errors.Is(err, errHostStateTooLarge):
+		return "forge status cache exceeds size limit"
+	case errors.Is(err, errHostStateUntrusted), errors.Is(err, syscall.ELOOP):
+		return "forge status cache untrusted"
+	default:
+		return "forge status cache unreadable"
+	}
+}
+
 // ReadCachedForgeStatus reads forge-route's cached status JSON file and
 // evaluates whether Forge currently has available capacity. It never performs
 // network or SSH I/O. Because a healthy answer relaxes the memguard gate, the
@@ -103,13 +126,21 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	}
 	b, err := readTrustedLocalFile(path, maxForgeCacheBytes)
 	if err != nil {
-		st := forgeUnavailable(fmt.Sprintf("forge status cache unavailable: %v", err), time.Time{}, "")
+		st := forgeUnavailable(sanitizeForgeCacheReadError(err), time.Time{}, "")
 		st.StaleOrMissing = true
 		return st
 	}
 	var cp forgeCachedProbe
-	if err := json.Unmarshal(b, &cp); err != nil {
-		return forgeUnavailable("forge status cache unreadable", time.Time{}, "")
+	if err := hosttelemetry.DecodeEnvelope(b, hosttelemetry.KindForgeProbeCache, &cp); err != nil {
+		slog.Warn("serve: rejected forge status cache envelope", "path", path, "err", err)
+		msg := fmt.Sprintf("forge status cache invalid envelope: %v", err)
+		isSchemaErr := errors.Is(err, hosttelemetry.ErrUnsupportedVersion)
+		if isSchemaErr {
+			msg = fmt.Sprintf("%v: %v", ErrUnsupportedSchemaVersion, err)
+		}
+		st := forgeUnavailable(msg, time.Time{}, "")
+		st.SchemaError = isSchemaErr
+		return st
 	}
 	if cp.FetchedAt.IsZero() {
 		return forgeUnavailable("forge status cache missing fetched_at", time.Time{}, "")
@@ -125,10 +156,26 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	if e := strings.TrimSpace(cp.Error); e != "" {
 		return forgeUnavailable(e, cp.FetchedAt, "")
 	}
-	if cp.Status == nil {
+	rawStatus := strings.TrimSpace(string(cp.Status))
+	if rawStatus == "" || rawStatus == "null" {
 		return forgeUnavailable("no forge status in cache", cp.FetchedAt, "")
 	}
-	st := cp.Status
+	var st forgeSpoolStatus
+	if err := json.Unmarshal(cp.Status, &st); err != nil {
+		slog.Warn("serve: rejected forge status payload", "path", path, "err", err)
+		return forgeUnavailable(fmt.Sprintf("forge status unreadable: %v", err), cp.FetchedAt, "")
+	}
+	if st.SchemaVersion != hosttelemetry.SchemaVersion || st.Kind != hosttelemetry.KindForgeStatus {
+		slog.Warn("serve: rejected forge status envelope", "path", path, "schema_version", st.SchemaVersion, "kind", st.Kind)
+		msg := fmt.Sprintf("forge status invalid envelope (schema_version=%d kind=%q)", st.SchemaVersion, st.Kind)
+		isSchemaErr := st.SchemaVersion != hosttelemetry.SchemaVersion
+		if isSchemaErr {
+			msg = fmt.Sprintf("%v: forge status version %d (supported: %d)", ErrUnsupportedSchemaVersion, st.SchemaVersion, hosttelemetry.SchemaVersion)
+		}
+		res := forgeUnavailable(msg, cp.FetchedAt, "")
+		res.SchemaError = isSchemaErr
+		return res
+	}
 	tier := strings.ToLower(strings.TrimSpace(st.Tier))
 	switch {
 	case st.Updated == nil || st.Updated.IsZero():

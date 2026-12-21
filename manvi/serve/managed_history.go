@@ -26,24 +26,28 @@ type continueReceiptSnapshot struct {
 // once a job ends or is swept from r.jobs. It deliberately drops job.output,
 // callbacks, provider references, and other heavy state.
 type runHistoryEntry struct {
-	id                 string
-	recordedAt         time.Time
-	elem               *list.Element
-	hasCont            bool
-	turns              int
-	maxTurns           int
-	unresolved         bool
-	receipts           map[string]continueReceiptSnapshot
-	stalled            bool
-	noProgressSteps    int
-	repeated           bool
-	truncatedBySteps   bool
-	costUSD            float64
-	budgetExceeded     bool
-	resourceTier       ResourceTier
-	resourceDirectives []string
-	resourceHint       string
-	followUnkept       bool
+	id                       string
+	recordedAt               time.Time
+	elem                     *list.Element
+	hasCont                  bool
+	turns                    int
+	maxTurns                 int
+	unresolved               bool
+	lastRefusal              *ContinueRefusal
+	receipts                 map[string]continueReceiptSnapshot
+	stalled                  bool
+	noProgressSteps          int
+	repeated                 bool
+	truncatedBySteps         bool
+	costUSD                  float64
+	budgetExceeded           bool
+	resourceTier             ResourceTier
+	resourceDirectives       []string
+	resourceHint             string
+	resourceReasons          []string
+	resourceRecommendedFlags []string
+	forgeOffloadStatus       string
+	followUnkept             bool
 }
 
 func (r *ManagedRunner) nowTime() time.Time {
@@ -113,6 +117,14 @@ func snapshotJobHistory(job *managedJob) *runHistoryEntry {
 		entry.turns = c.turns
 		entry.maxTurns = 1 + c.max
 		entry.unresolved = c.unresolved
+		if c.lastRefusal != nil {
+			entry.lastRefusal = &ContinueRefusal{
+				RequestID: c.lastRefusalRequestID,
+				Code:      c.lastRefusal.Code,
+				Message:   c.lastRefusal.Message,
+				Retryable: c.lastRefusal.Retryable,
+			}
+		}
 		if len(c.receipts) > 0 {
 			entry.receipts = make(map[string]continueReceiptSnapshot, len(c.receipts))
 			for reqID, rc := range c.receipts {
@@ -150,6 +162,9 @@ func snapshotJobHistory(job *managedJob) *runHistoryEntry {
 		entry.resourceTier = snap.ResourceTier
 		entry.resourceDirectives = snap.ResourceDirectives
 		entry.resourceHint = snap.ResourceHint
+		entry.resourceReasons = snap.ResourceReasons
+		entry.resourceRecommendedFlags = snap.ResourceRecommendedFlags
+		entry.forgeOffloadStatus = snap.ForgeOffloadStatus
 	}
 	return entry
 }
@@ -273,6 +288,9 @@ func (h *runHistoryEntry) applyTelemetry(res *ManagedContinueResult) {
 	res.ResourceTier = h.resourceTier
 	res.ResourceDirectives = h.resourceDirectives
 	res.ResourceHint = h.resourceHint
+	res.ResourceReasons = h.resourceReasons
+	res.ResourceRecommendedFlags = h.resourceRecommendedFlags
+	res.ForgeOffloadStatus = h.forgeOffloadStatus
 }
 
 func (h *runHistoryEntry) continueStatus() (ManagedContinueResult, error) {
@@ -287,6 +305,10 @@ func (h *runHistoryEntry) continueStatus() (ManagedContinueResult, error) {
 		State:    state,
 		Turn:     h.turns,
 		MaxTurns: h.maxTurns,
+	}
+	if h.lastRefusal != nil {
+		copied := *h.lastRefusal
+		res.LastRefusal = &copied
 	}
 	h.applyTelemetry(&res)
 	return res, nil

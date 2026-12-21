@@ -703,13 +703,12 @@ func staleSuffix(status *devmap.Status) string {
 	return " — STALE, built before the current working tree"
 }
 
-// containmentDoctorOS and probeContainmentLauncher are seams so tests can
-// verify doctor's containment output across platforms and launcher states.
+// containmentDoctorOS, probeHostContainment, and probeAllowlistTransport are
+// seams so tests can verify doctor's containment output across platforms and
+// launcher states.
 var (
-	containmentDoctorOS      = func() string { return runtime.GOOS }
-	probeContainmentLauncher = func(ctx context.Context, _ string) error {
-		return sandbox.ProbeLauncher(ctx)
-	}
+	containmentDoctorOS     = func() string { return runtime.GOOS }
+	probeHostContainment    = sandbox.ProbeHostContainment
 	probeAllowlistTransport = func(ctx context.Context) error {
 		return sandbox.ProbeAllowlistTransport(ctx)
 	}
@@ -717,7 +716,7 @@ var (
 
 // reportExecContainment prints the effective containment mode, its origin, any
 // operator-allowlisted paths, and host launcher readiness for
-// /usr/bin/sandbox-exec or /usr/bin/bwrap.
+// /usr/bin/sandbox-exec, /usr/bin/bwrap, or Linux Landlock+seccomp fallback.
 func reportExecContainment(ctx context.Context, out io.Writer, reg *flags.Registry) {
 	goos := containmentDoctorOS()
 	mode, origin := effectiveExecContainmentForOS(reg, goos)
@@ -726,23 +725,53 @@ func reportExecContainment(ctx context.Context, out io.Writer, reg *flags.Regist
 		_, _ = fmt.Fprintf(out, "                  allow paths: %s\n", strings.Join(allowPaths, ", "))
 	}
 
-	reportLauncher := func(path string, active bool) {
-		if err := probeContainmentLauncher(ctx, path); err != nil {
-			if active {
-				_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v — contained shell and verify commands will be refused\n", err)
-			} else {
-				_, _ = fmt.Fprintf(out, "                  launcher UNAVAILABLE: %v\n", err)
-			}
-			return
-		}
-		_, _ = fmt.Fprintf(out, "                  launcher ready: %s\n", path)
-	}
 	reportAllowlistTransport := func() {
 		if err := probeAllowlistTransport(ctx); err != nil {
 			_, _ = fmt.Fprintf(out, "                  allowlist egress transport UNAVAILABLE: %v\n", err)
 			return
 		}
 		_, _ = fmt.Fprintf(out, "                  allowlist egress transport ready: %s\n", sandbox.PastaPath)
+	}
+	reportSeatbelt := func(active bool) {
+		probe := probeHostContainment(ctx)
+		if !probe.Available() {
+			if active {
+				_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v — contained shell and verify commands will be refused\n", probe.Err())
+			} else {
+				_, _ = fmt.Fprintf(out, "                  launcher UNAVAILABLE: %v\n", probe.Err())
+			}
+			return
+		}
+		path := probe.LauncherPath
+		if path == "" {
+			path = sandbox.SandboxExecPath
+		}
+		_, _ = fmt.Fprintf(out, "                  launcher ready: %s\n", path)
+	}
+	reportLinux := func(active bool) {
+		probe := probeHostContainment(ctx)
+		switch probe.Backend {
+		case sandbox.ContainmentBackendBwrap:
+			path := probe.LauncherPath
+			if path == "" {
+				path = sandbox.BwrapPath
+			}
+			_, _ = fmt.Fprintf(out, "                  launcher ready: %s\n", path)
+			reportAllowlistTransport()
+		case sandbox.ContainmentBackendLandlock:
+			_, _ = fmt.Fprintf(out, "                  launcher ready: linux landlock+seccomp fallback (ABI v%d)\n", probe.LandlockABI)
+			if probe.PrimaryErr != nil {
+				_, _ = fmt.Fprintf(out, "                  bwrap unavailable: %v\n", probe.PrimaryErr)
+			}
+			_, _ = fmt.Fprintf(out, "                  allowlist egress transport UNAVAILABLE: requires bwrap and pasta (landlock fallback supports open and deny-all egress only)\n")
+		default:
+			if active {
+				_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: %v — contained shell and verify commands will be refused\n", probe.Err())
+			} else {
+				_, _ = fmt.Fprintf(out, "                  launcher UNAVAILABLE: %v\n", probe.Err())
+			}
+			reportAllowlistTransport()
+		}
 	}
 
 	switch mode {
@@ -752,24 +781,22 @@ func reportExecContainment(ctx context.Context, out io.Writer, reg *flags.Regist
 				sandbox.SandboxExecPath, goos)
 			return
 		}
-		reportLauncher(sandbox.SandboxExecPath, true)
+		reportSeatbelt(true)
 	case execContainmentWorkspace:
 		switch goos {
 		case "darwin":
-			reportLauncher(sandbox.SandboxExecPath, true)
+			reportSeatbelt(true)
 		case "linux":
-			reportLauncher(sandbox.BwrapPath, true)
-			reportAllowlistTransport()
+			reportLinux(true)
 		default:
 			_, _ = fmt.Fprintf(out, "                  UNAVAILABLE: local OS containment is unsupported on %s — contained shell and verify commands will be refused\n", goos)
 		}
 	default:
 		switch goos {
 		case "darwin":
-			reportLauncher(sandbox.SandboxExecPath, false)
+			reportSeatbelt(false)
 		case "linux":
-			reportLauncher(sandbox.BwrapPath, false)
-			reportAllowlistTransport()
+			reportLinux(false)
 		default:
 			_, _ = fmt.Fprintf(out, "                  launcher UNAVAILABLE: no local OS containment launcher on %s\n", goos)
 		}

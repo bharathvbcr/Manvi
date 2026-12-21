@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "kind": "forge_probe_cache",
+  "fetched_at": "2026-12-15T09:59:58Z",
+  "status": {
+    "schema_version": 1,
+    "kind": "forge_status",
+    "updated": "2026-12-15T09:59:58Z",
+    "tier": "clear",
+    "slots_in_force": {
+      "heavy": 1,
+      "light": 1
+    },
+    "running": [],
+    "queue": []
+  }
+}

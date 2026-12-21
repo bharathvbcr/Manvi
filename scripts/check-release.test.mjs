@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, describe, it } from "node:test";
 import {
   NOTES_LIMIT,
+  actionTagProblems,
   assetProblems,
   changelogProblems,
   contractDiffProblems,
@@ -429,10 +430,7 @@ describe("in-tree Go modules", () => {
     }
     writeFileSync(path.join(root, "LICENSE"), readFileSync(path.join(REPO_ROOT, "LICENSE")));
     const src = path.join(REPO_ROOT, "hosttelemetry");
-    mkdirSync(path.join(root, "hosttelemetry"), { recursive: true });
-    for (const f of readdirSync(src)) {
-      writeFileSync(path.join(root, "hosttelemetry", f), readFileSync(path.join(src, f)));
-    }
+    cpSync(src, path.join(root, "hosttelemetry"), { recursive: true });
     return root;
   }
 
@@ -1135,5 +1133,34 @@ describe("changelog fragments and renderer", () => {
     git(["add", "changelog.d/002-migration.json"]);
     git(["commit", "-m", "add migration fragment"]);
     assert.deepEqual(contractDiffProblems(repo, { baseRef: "main" }), []);
+  });
+});
+
+describe("action.yml devcouncil-version default", () => {
+  it("matches DevCouncil published_tag in protocols/release-train/v1.json on this repository", () => {
+    assert.deepEqual(actionTagProblems(REPO_ROOT), []);
+  });
+
+  it("fails when action.yml diverges from published_tag in protocols/release-train/v1.json", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "manvi-action-tag-"));
+    tempDirs.push(dir);
+    mkdirSync(path.join(dir, "protocols", "release-train"), { recursive: true });
+    writeFileSync(
+      path.join(dir, "protocols", "release-train", "v1.json"),
+      JSON.stringify({ repositories: { DevCouncil: { published_tag: "v0.2.3", target_tag: "v0.2.5" } } }, null, 2) + "\n",
+    );
+    writeFileSync(
+      path.join(dir, "action.yml"),
+      'inputs:\n  devcouncil-version:\n    description: "Pinned DevCouncil release tag"\n    required: false\n    default: "v0.2.5"\n',
+    );
+    const problems = actionTagProblems(dir);
+    assert.equal(problems.length, 1, problems.join("\n"));
+    assert.match(problems[0], /v0\.2\.5.*v0\.2\.3/);
+
+    writeFileSync(
+      path.join(dir, "action.yml"),
+      'inputs:\n  devcouncil-version:\n    description: "Pinned DevCouncil release tag"\n    required: false\n    default: "v0.2.3"\n',
+    );
+    assert.deepEqual(actionTagProblems(dir), []);
   });
 });

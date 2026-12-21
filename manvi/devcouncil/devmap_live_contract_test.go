@@ -3,6 +3,7 @@ package devcouncil
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -485,9 +486,6 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 					t.Fatalf("allowed preview missing compute_base symbol: %s", res.Text)
 				}
 			case "ext_access", "ext_writers":
-				if len(res.Degraded) != 0 {
-					t.Fatalf("%s unexpectedly degraded (fallback?): %v\n%s", tc.name, res.Degraded, res.Text)
-				}
 				ansMap, ok := answer.(map[string]any)
 				if !ok {
 					t.Fatalf("%s answer is not a JSON object: %s", tc.name, res.Text)
@@ -496,6 +494,20 @@ func TestLiveDevmapCoreAndExtendedCodeQueries(t *testing.T) {
 					if _, exists := ansMap[field]; !exists {
 						t.Errorf("%s answer missing required field %q: %s", tc.name, field, res.Text)
 					}
+				}
+				// Hydrated access/writers reports (DevCouncil PR #773+) honestly count
+				// transitive non-access call edges as unrecorded_sites, which Manvi's
+				// completeness envelope surfaces as a single "<N> unrecorded site(s) in
+				// code graph" degradation. Still fail closed on any other degradation
+				// (such as a binary fallback).
+				unrecordedCount, _ := ansMap["unrecorded_sites"].(float64)
+				if unrecordedCount > 0 {
+					wantDegraded := []string{fmt.Sprintf("%d unrecorded site(s) in code graph", int(unrecordedCount))}
+					if !slices.Equal(res.Degraded, wantDegraded) {
+						t.Fatalf("%s degraded = %v, want %v\n%s", tc.name, res.Degraded, wantDegraded, res.Text)
+					}
+				} else if len(res.Degraded) != 0 {
+					t.Fatalf("%s unexpectedly degraded (fallback?): %v\n%s", tc.name, res.Degraded, res.Text)
 				}
 				if statusContract.HostContractVersion >= 3 {
 					switch ansMap["walk_incomplete"].(type) {

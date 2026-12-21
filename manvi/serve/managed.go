@@ -176,7 +176,11 @@ func (r *ManagedRunner) SetForgeStatusReader(fn func() ForgeStatus) {
 	}
 	r.mu.Lock()
 	r.forgeStatus = fn
+	steward := r.steward
 	r.mu.Unlock()
+	if steward != nil {
+		steward.SetForgeStatusSource(fn)
+	}
 }
 
 // SetMemguardClient attaches an optional memguard socket client to the runner.
@@ -196,6 +200,10 @@ func (r *ManagedRunner) SetMemguardClient(c *MemguardClient) {
 // pressure and swap_hot are an immediate refusal here, while the steward only
 // reaches severe after its hysteresis.
 func (r *ManagedRunner) memguardAdmission() *Error {
+	return r.memguardAdmissionFor(AdmissionOpLaunch)
+}
+
+func (r *ManagedRunner) memguardAdmissionFor(op AdmissionOperation) *Error {
 	r.mu.Lock()
 	mg := r.memguard
 	forgeReader := r.forgeStatus
@@ -208,7 +216,7 @@ func (r *ManagedRunner) memguardAdmission() *Error {
 	// Forge-aware admission relaxes this gate, so it takes its own opt-in on
 	// top of offload itself; with offload alone the gate is exactly main's.
 	if !ForgeOffloadEnabled() || !ForgePressureAdmitEnabled() {
-		return mg.AdmissionError()
+		return mg.AdmissionErrorFor(op)
 	}
 	var st ForgeStatus
 	if forgeReader != nil {
@@ -220,7 +228,7 @@ func (r *ManagedRunner) memguardAdmission() *Error {
 		}
 		st = ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge)
 	}
-	err := mg.AdmissionErrorWithForge(st.Available, st.Reason)
+	err := mg.AdmissionErrorWithForgeFor(op, st.Available, st.Reason)
 	if err != nil && refresher != nil && !st.Available && st.StaleOrMissing {
 		lvl, swapHot, connected := mg.PressureState()
 		if connected && lvl < memguardPressureCritical && (lvl >= memguardPressureWarning || swapHot) {
@@ -374,21 +382,33 @@ func (r *ManagedRunner) SetResourceSteward(steward *HostResourceSteward) {
 	}
 	r.mu.Lock()
 	r.steward = steward
+	forgeFn := r.forgeStatus
 	r.mu.Unlock()
+	if steward != nil && forgeFn != nil {
+		steward.SetForgeStatusSource(forgeFn)
+	}
 }
 
 func (r *ManagedRunner) checkResourceAdmission() *Error {
-	return r.ResourceSteward().CheckAdmission()
+	return r.checkResourceAdmissionFor(AdmissionOpLaunch)
+}
+
+func (r *ManagedRunner) checkResourceAdmissionFor(op AdmissionOperation) *Error {
+	return r.ResourceSteward().CheckAdmissionFor(op)
 }
 
 // checkPressureAdmission enforces the unified Forge-aware Mac pressure
 // admission gate across managed launches, continuations, and Mavi sessions.
 // It never runs synchronous SSH probes and must be called without holding job.mu.
 func (r *ManagedRunner) checkPressureAdmission() *Error {
-	if err := r.memguardAdmission(); err != nil {
+	return r.checkPressureAdmissionFor(AdmissionOpLaunch)
+}
+
+func (r *ManagedRunner) checkPressureAdmissionFor(op AdmissionOperation) *Error {
+	if err := r.memguardAdmissionFor(op); err != nil {
 		return err
 	}
-	return r.checkResourceAdmission()
+	return r.checkResourceAdmissionFor(op)
 }
 
 type managedRun struct {
@@ -1398,7 +1418,12 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return ManagedPrepared{}, errors.New("managed runner is closed")
+		return ManagedPrepared{}, &Error{
+			Code:      ErrClosed,
+			Message:   "managed runner is closed",
+			Retryable: false,
+			Reason:    ReasonRunnerClosed,
+		}
 	}
 	job := r.jobs[request.ID]
 	if job != nil {
@@ -1432,7 +1457,13 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		}
 		if active >= MaxManagedSessions {
 			r.mu.Unlock()
-			return ManagedPrepared{}, fmt.Errorf("%d managed sessions are already active, the most one machine supervises; finish or stop one first", MaxManagedSessions)
+			return ManagedPrepared{}, &Error{
+				Code:         ErrBusy,
+				Message:      fmt.Sprintf("%d managed sessions are already active, the most one machine supervises; finish or stop one first", MaxManagedSessions),
+				Retryable:    true,
+				Reason:       ReasonSessionCapReached,
+				RetryAfterMs: retryAfterSessionCapMs,
+			}
 		}
 		owner, err := managedOwnerID()
 		if err != nil {

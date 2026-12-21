@@ -1,0 +1,12 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "cli"
+  ],
+  "summary": "The `work.review.pr` request schema adds optional `lappi_mode` (`off`, `shadow`, `enforce`, `local-only`) for the extracted policy-driven `PRTriageRouter`. Additive only; legacy `disable_lappi` and `lappi_shadow` fields remain supported.",
+  "migration_steps": [
+    "Callers may pass `lappi_mode` (`off`, `shadow`, `enforce`, or `local-only`) on `work.review.pr` or `--lappi-mode` on `manvi review` (and `lappi-mode` on `action.yml`).",
+    "Existing callers using `disable_lappi` / `--no-lappi` or `lappi_shadow` / `--lappi-shadow` continue working without changes unless combined with a conflicting `lappi_mode`."
+  ]
+}

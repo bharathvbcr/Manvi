@@ -1,0 +1,350 @@
+# Live hosted + self-hosted GPU manvibench benchmark matrix and release gate.
+#
+# Security guardrail:
+# - NEVER triggered by pull_request (or pull_request_target). Self-hosted GPU
+#   runners only execute trusted code from protected branches, release tags,
+#   nightly schedules, or maintainer-approved workflow_dispatch runs.
+# - Local GPU sweeps enforce OS containment (bwrap, never --allow-uncontained),
+#   single-model residency (never --share-gpu), and pinned --seed values.
+# - Fails closed via scripts/release-bench-gate.sh (compare.py --strict-gate
+#   --fail-on-regression) against committed baselines in bench/ci/live-baselines/.
+# - Supports an auditable break-glass override ONLY for external provider
+#   outages (n_unserved > 0) with a required non-empty justification.
+name: bench-live
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: "Release tag being gated (for tagging and provenance)"
+        required: false
+        type: string
+        default: ""
+      hosted_provider:
+        description: "Hosted LLM provider for live sweep (anthropic, gemini, xai)"
+        required: false
+        type: string
+        default: "anthropic"
+      hosted_model:
+        description: "Hosted model ID to evaluate"
+        required: false
+        type: string
+        default: "claude-sonnet-4-6"
+      hosted_baseline:
+        description: "Committed hosted baseline JSON path"
+        required: false
+        type: string
+        default: "bench/ci/live-baselines/hosted-anthropic.json"
+      local_runtime:
+        description: "Local GPU server runtime (ollama, vllm, lm-studio)"
+        required: false
+        type: string
+        default: "ollama"
+      local_model:
+        description: "Local GPU model ID to evaluate"
+        required: false
+        type: string
+        default: "qwen3.8:27b"
+      local_baseline:
+        description: "Committed local GPU baseline JSON path"
+        required: false
+        type: string
+        default: "bench/ci/live-baselines/local-ollama.json"
+      repeat:
+        description: "Number of repeats per task (>= 2 for non-degenerate CIs)"
+        required: false
+        type: number
+        default: 3
+      seed:
+        description: "Pinned base RNG seed for local GPU repeats (repeat r uses seed + r)"
+        required: false
+        type: number
+        default: 0
+      break_glass_unserved_override:
+        description: "Auditable break-glass override when an external provider outage causes n_unserved > 0"
+        required: false
+        type: boolean
+        default: false
+      break_glass_reason:
+        description: "Required justification when break_glass_unserved_override is true"
+        required: false
+        type: string
+        default: ""
+  schedule:
+    # Nightly live sweep on main (off-peak UTC).
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+    inputs:
+      hosted_provider:
+        description: "Hosted LLM provider (anthropic, gemini, xai)"
+        required: false
+        type: choice
+        default: "anthropic"
+        options:
+          - anthropic
+          - gemini
+          - xai
+      hosted_model:
+        description: "Hosted model ID to evaluate"
+        required: false
+        type: string
+        default: "claude-sonnet-4-6"
+      hosted_baseline:
+        description: "Committed hosted baseline JSON path"
+        required: false
+        type: string
+        default: "bench/ci/live-baselines/hosted-anthropic.json"
+      local_runtime:
+        description: "Local GPU server runtime (ollama, vllm, lm-studio)"
+        required: false
+        type: choice
+        default: "ollama"
+        options:
+          - ollama
+          - vllm
+          - lm-studio
+      local_model:
+        description: "Local GPU model ID to evaluate"
+        required: false
+        type: string
+        default: "qwen3.8:27b"
+      local_baseline:
+        description: "Committed local GPU baseline JSON path"
+        required: false
+        type: string
+        default: "bench/ci/live-baselines/local-ollama.json"
+      repeat:
+        description: "Number of repeats per task (>= 2 for non-degenerate CIs)"
+        required: false
+        type: number
+        default: 3
+      seed:
+        description: "Pinned base RNG seed for local GPU repeats"
+        required: false
+        type: number
+        default: 0
+      update_baseline:
+        description: "Re-baseline affected files in bench/ci/live-baselines/ and open a PR"
+        required: false
+        type: boolean
+        default: false
+      break_glass_unserved_override:
+        description: "Auditable break-glass override when an external provider outage causes n_unserved > 0"
+        required: false
+        type: boolean
+        default: false
+      break_glass_reason:
+        description: "Required justification when break_glass_unserved_override is true"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bench-live-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  hosted-bench:
+    name: live bench (hosted ${{ inputs.hosted_provider || 'anthropic' }})
+    # Never run on untrusted forks.
+    if: github.event.repository.fork == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Module replacements
+        run: bash scripts/fetch-modules.sh
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: manvi/go.mod
+          cache-dependency-path: manvi/go.sum
+
+      - name: Install OS containment (bubblewrap)
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
+
+      - name: Run hosted multi-repeat manvibench sweep (all 19 tasks)
+        env:
+          HOSTED_PROVIDER: ${{ inputs.hosted_provider || 'anthropic' }}
+          HOSTED_MODEL: ${{ inputs.hosted_model || 'claude-sonnet-4-6' }}
+          BENCH_REPEAT: ${{ inputs.repeat || 3 }}
+          BENCH_TAG: live-hosted-${{ github.run_id }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p bench-live-out/hosted/results bench-live-out/hosted/work
+          (cd manvi && go run ./cmd/manvibench \
+            --bench-root "$PWD/../bench" \
+            --results-dir "$PWD/../bench-live-out/hosted/results" \
+            --work-dir "$PWD/../bench-live-out/hosted/work" \
+            --provider "$HOSTED_PROVIDER" \
+            --model "$HOSTED_MODEL" \
+            --config manvi \
+            --tag "$BENCH_TAG" \
+            --repeat "$BENCH_REPEAT" \
+            --max-steps 40 \
+            --timeout 10m)
+
+      - name: Evaluate hosted regression gate (fail closed)
+        if: inputs.update_baseline != true
+        env:
+          RESULTS_DIR: bench-live-out/hosted/results
+          BENCH_TAG: live-hosted-${{ github.run_id }}
+          BASELINE_PATH: ${{ inputs.hosted_baseline || 'bench/ci/live-baselines/hosted-anthropic.json' }}
+          GATE_JSON_OUT: bench-live-out/hosted/gate-report.json
+          BREAK_GLASS_UNSERVED_OVERRIDE: ${{ inputs.break_glass_unserved_override && 'true' || 'false' }}
+          BREAK_GLASS_REASON: ${{ inputs.break_glass_reason || '' }}
+          BREAK_GLASS_AUDIT_OUT: bench-live-out/hosted/break-glass-audit.json
+        run: bash scripts/release-bench-gate.sh
+
+      - name: Generate hosted baseline candidate
+        if: inputs.update_baseline == true
+        env:
+          MH_RESULTS: bench-live-out/hosted/results
+          BENCH_TAG: live-hosted-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 bench/compare.py \
+            --tag "$BENCH_TAG" \
+            --no-coverage-audit \
+            --json-out bench-live-out/hosted/baseline-candidate.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-live-hosted
+          path: bench-live-out/hosted
+          if-no-files-found: warn
+          retention-days: 14
+
+  local-gpu-bench:
+    name: live bench (local GPU ${{ inputs.local_runtime || 'ollama' }})
+    # Self-hosted GPU runners MUST NEVER execute untrusted fork code.
+    if: github.event.repository.fork == false
+    runs-on: [self-hosted, linux, gpu]
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Module replacements
+        run: bash scripts/fetch-modules.sh
+
+      - name: Preflight self-hosted GPU runner (OS containment, GPU, local runtime)
+        env:
+          LOCAL_RUNTIME: ${{ inputs.local_runtime || 'ollama' }}
+        run: bash scripts/setup-gpu-runner.sh --check --runtime "$LOCAL_RUNTIME"
+
+      - name: Run local GPU multi-repeat manvibench sweep (all 19 tasks, pinned seed, single-model residency)
+        env:
+          LOCAL_RUNTIME: ${{ inputs.local_runtime || 'ollama' }}
+          LOCAL_MODEL: ${{ inputs.local_model || 'qwen3.8:27b' }}
+          BENCH_REPEAT: ${{ inputs.repeat || 3 }}
+          BENCH_SEED: ${{ inputs.seed || 0 }}
+          BENCH_TAG: live-local-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p bench-live-out/local/results bench-live-out/local/work
+          (cd manvi && go run ./cmd/manvibench \
+            --bench-root "$PWD/../bench" \
+            --results-dir "$PWD/../bench-live-out/local/results" \
+            --work-dir "$PWD/../bench-live-out/local/work" \
+            --provider local \
+            --runtime "$LOCAL_RUNTIME" \
+            --model "$LOCAL_MODEL" \
+            --config manvi \
+            --tag "$BENCH_TAG" \
+            --repeat "$BENCH_REPEAT" \
+            --seed "$BENCH_SEED" \
+            --max-steps 40 \
+            --timeout 10m)
+
+      - name: Evaluate local GPU regression gate (fail closed, zero unseeded rows)
+        if: inputs.update_baseline != true
+        env:
+          RESULTS_DIR: bench-live-out/local/results
+          BENCH_TAG: live-local-${{ github.run_id }}
+          BASELINE_PATH: ${{ inputs.local_baseline || 'bench/ci/live-baselines/local-ollama.json' }}
+          GATE_JSON_OUT: bench-live-out/local/gate-report.json
+          REQUIRE_SEEDED: "1"
+          BREAK_GLASS_UNSERVED_OVERRIDE: ${{ inputs.break_glass_unserved_override && 'true' || 'false' }}
+          BREAK_GLASS_REASON: ${{ inputs.break_glass_reason || '' }}
+          BREAK_GLASS_AUDIT_OUT: bench-live-out/local/break-glass-audit.json
+        run: bash scripts/release-bench-gate.sh
+
+      - name: Generate local GPU baseline candidate
+        if: inputs.update_baseline == true
+        env:
+          MH_RESULTS: bench-live-out/local/results
+          BENCH_TAG: live-local-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          python3 bench/compare.py \
+            --tag "$BENCH_TAG" \
+            --no-coverage-audit \
+            --json-out bench-live-out/local/baseline-candidate.json
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-live-local
+          path: bench-live-out/local
+          if-no-files-found: warn
+          retention-days: 14
+
+  update-baselines:
+    name: open baseline update PR
+    needs: [hosted-bench, local-gpu-bench]
+    if: github.event_name == 'workflow_dispatch' && inputs.update_baseline == true && github.event.repository.fork == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bench-live-hosted
+          path: bench-live-out/hosted
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bench-live-local
+          path: bench-live-out/local
+
+      - name: Commit updated live baselines and open pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HOSTED_BASELINE: ${{ inputs.hosted_baseline || 'bench/ci/live-baselines/hosted-anthropic.json' }}
+          LOCAL_BASELINE: ${{ inputs.local_baseline || 'bench/ci/live-baselines/local-ollama.json' }}
+          RUN_ID: ${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cp bench-live-out/hosted/baseline-candidate.json "$HOSTED_BASELINE"
+          cp bench-live-out/local/baseline-candidate.json "$LOCAL_BASELINE"
+          branch="bench/update-live-baselines-${RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add "$HOSTED_BASELINE" "$LOCAL_BASELINE"
+          git commit -s -m "bench: update live manvibench baselines (run ${RUN_ID})"
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${REPOSITORY}.git" "HEAD:refs/heads/${branch}"
+          gh pr create \
+            --title "bench: update live manvibench baselines (run ${RUN_ID})" \
+            --body "Automated baseline refresh from live manvibench sweep: ${SERVER_URL}/${REPOSITORY}/actions/runs/${RUN_ID}" \
+            --head "$branch"

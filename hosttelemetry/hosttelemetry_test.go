@@ -1,6 +1,7 @@
 package hosttelemetry
 
 import (
+	"strconv"
 	"context"
 	"encoding/binary"
 	"os"
@@ -241,6 +242,68 @@ func TestGovernorHysteresisAndMissingSensorEscalation(t *testing.T) {
 	}
 }
 
+func TestGovernorEscalationCause(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+
+	t.Run("missing sensor triggers severe with sensor_unavailable cause", func(t *testing.T) {
+		gov := NewGovernor(DefaultTierPolicy())
+		miss := calmSnap(now)
+		miss.MemAvailMiB = nil
+
+		obs := gov.Observe(miss)
+		if obs.Tier != TierSevere {
+			t.Fatalf("tier=%q, want severe", obs.Tier)
+		}
+		if obs.Cause != EscalationCauseSensorUnavailable {
+			t.Fatalf("cause=%q, want %q", obs.Cause, EscalationCauseSensorUnavailable)
+		}
+
+		// Recovery samples keep TierSevere and sensor_unavailable until ExitSamples clear it.
+		for i := range 4 {
+			rec := gov.Observe(calmSnap(now))
+			if rec.Tier != TierSevere || rec.Cause != EscalationCauseSensorUnavailable {
+				t.Fatalf("recovery sample %d: tier=%q cause=%q, want severe/%q", i+1, rec.Tier, rec.Cause, EscalationCauseSensorUnavailable)
+			}
+		}
+		cleared := gov.Observe(calmSnap(now))
+		if cleared.Tier != TierClear || cleared.Cause != EscalationCauseNone {
+			t.Fatalf("5th recovery sample: tier=%q cause=%q, want clear/%q", cleared.Tier, cleared.Cause, EscalationCauseNone)
+		}
+	})
+
+	t.Run("real thresholds trigger severe with pressure cause", func(t *testing.T) {
+		gov := NewGovernor(DefaultTierPolicy())
+		sev := calmSnap(now)
+		sev.MemAvailMiB = Float64Ptr(512)
+
+		var obs Observation
+		for range DefaultEnterSamples {
+			obs = gov.Observe(sev)
+		}
+		if obs.Tier != TierSevere {
+			t.Fatalf("tier=%q, want severe", obs.Tier)
+		}
+		if obs.Cause != EscalationCausePressure {
+			t.Fatalf("cause=%q, want %q", obs.Cause, EscalationCausePressure)
+		}
+	})
+
+	t.Run("both missing sensor and severe threshold trigger mixed cause", func(t *testing.T) {
+		gov := NewGovernor(DefaultTierPolicy())
+		both := calmSnap(now)
+		both.MemAvailMiB = Float64Ptr(512)
+		both.DiskFreeGiB = nil
+
+		obs := gov.Observe(both)
+		if obs.Tier != TierSevere {
+			t.Fatalf("tier=%q, want severe", obs.Tier)
+		}
+		if obs.Cause != EscalationCauseMixed {
+			t.Fatalf("cause=%q, want %q", obs.Cause, EscalationCauseMixed)
+		}
+	})
+}
+
 func TestAtomicStateFileWriteReadStalenessAndSymlinkRejection(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "memguard")
 	statePath := filepath.Join(dir, "state.json")
@@ -319,5 +382,79 @@ func TestAtomicStateFileWriteReadStalenessAndSymlinkRejection(t *testing.T) {
 	}
 	if err := WriteSnapshotAtomic(filepath.Join(linkDir, "state.json"), snap); err == nil {
 		t.Fatal("expected WriteSnapshotAtomic to reject symlink directory")
+	}
+}
+
+func TestVersionedTierContractAndSnapshotRoundTrip(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "memguard")
+	statePath := filepath.Join(dir, "state.json")
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	snap := calmSnap(now)
+	snap.SchemaVersion = SnapshotSchemaVersion
+	snap.Tier = TierElevated
+	snap.RawTier = TierElevated
+	snap.Reasons = []string{"pressure_level=2 (elevated)"}
+
+	if !snap.HasDaemonTier() {
+		t.Fatal("expected HasDaemonTier() == true for v1 snapshot")
+	}
+	cloned := snap.Clone()
+	cloned.Reasons[0] = "mutated"
+	if snap.Reasons[0] != "pressure_level=2 (elevated)" {
+		t.Fatalf("Clone did not deep-copy Reasons: %v", snap.Reasons)
+	}
+
+	if err := WriteSnapshotAtomic(statePath, snap); err != nil {
+		t.Fatalf("WriteSnapshotAtomic: %v", err)
+	}
+	got, fresh, err := ReadSnapshotFresh(statePath, now.Add(time.Second), DefaultMaxAge)
+	if err != nil || !fresh {
+		t.Fatalf("ReadSnapshotFresh = (fresh=%v, err=%v), want fresh", fresh, err)
+	}
+	if !got.HasDaemonTier() || got.Tier != TierElevated || got.RawTier != TierElevated || !slices.Equal(got.Reasons, snap.Reasons) {
+		t.Fatalf("round-trip mismatch: got=%+v want tier=%q reasons=%v", got, TierElevated, snap.Reasons)
+	}
+
+	// Legacy v0 snapshot without tier remains backward-compatible.
+	legacy := calmSnap(now)
+	if legacy.HasDaemonTier() {
+		t.Fatal("expected HasDaemonTier() == false for legacy v0 snapshot")
+	}
+	if err := ValidateTierContract(0, "", ""); err != nil {
+		t.Fatalf("ValidateTierContract(v0) = %v, want nil", err)
+	}
+
+	// Unknown future schema version and invalid tier must fail loudly.
+	for _, tc := range []struct {
+		name    string
+		version int
+		tier    Tier
+		rawTier Tier
+	}{
+		{"future_version", SnapshotSchemaVersion + 1, TierElevated, TierElevated},
+		{"negative_version", -1, TierClear, TierClear},
+		{"v1_missing_tier", SnapshotSchemaVersion, "", TierClear},
+		{"v1_invalid_tier", SnapshotSchemaVersion, Tier("bogus"), TierClear},
+		{"v1_invalid_raw_tier", SnapshotSchemaVersion, TierClear, Tier("bogus")},
+	} {
+		if err := ValidateTierContract(tc.version, tc.tier, tc.rawTier); err == nil {
+			t.Errorf("%s: ValidateTierContract(%d, %q, %q) = nil, want error", tc.name, tc.version, tc.tier, tc.rawTier)
+		}
+	}
+
+	// WriteSnapshotAtomic and ReadSnapshotFresh both refuse an unknown schema_version loudly.
+	future := calmSnap(now)
+	future.SchemaVersion = SnapshotSchemaVersion + 1
+	future.Tier = TierSevere
+	if err := WriteSnapshotAtomic(statePath, future); err == nil {
+		t.Fatalf("WriteSnapshotAtomic(future) = nil, want error")
+	}
+	futureJSON := []byte(`{"schema_version":2,"kind":"host_snapshot","tier":"severe","sampled_at_unix_ms":` + strconv.FormatInt(now.UnixMilli(), 10) + `}`)
+	if err := os.WriteFile(statePath, futureJSON, 0o600); err != nil {
+		t.Fatalf("WriteFile(future): %v", err)
+	}
+	if _, fresh, err := ReadSnapshotFresh(statePath, now.Add(time.Second), DefaultMaxAge); err == nil || fresh {
+		t.Fatalf("ReadSnapshotFresh(future) = (fresh=%v, err=%v), want error", fresh, err)
 	}
 }

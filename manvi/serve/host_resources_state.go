@@ -2,12 +2,15 @@ package serve
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry"
@@ -25,19 +28,34 @@ const maxHostStateFileBytes = 64 << 10
 // space is always this steward's own statfs of DiskPath, whatever the
 // snapshot says, since the publisher measured a volume of its own choosing.
 func (s *HostResourceSteward) defaultSample(ctx context.Context) HostResourceSample {
+	sample, _ := s.sampleStateOrDirect(ctx)
+	return sample
+}
+
+func (s *HostResourceSteward) sampleStateOrDirect(ctx context.Context) (HostResourceSample, *hosttelemetry.HostSnapshot) {
 	s.mu.RLock()
 	mgSnapFn := s.memguardSnapshot
 	last := s.lastObservedMS
 	s.mu.RUnlock()
 	if mgSnapFn != nil {
-		if snap, ok := mgSnapFn(); ok && checkHostStateSampledAt(snap.SampledAtUnixMS, s.now(), s.cfg.StateMaxAge) == nil && snap.SampledAtUnixMS > last {
-			return s.withOwnDiskFree(SampleFromSnapshot(snap))
+		if snap, ok := mgSnapFn(); ok && hosttelemetry.ValidateTierContract(snap.SchemaVersion, snap.Tier, snap.RawTier) == nil && checkHostStateSampledAt(snap.SampledAtUnixMS, s.now(), s.cfg.StateMaxAge) == nil {
+			if snap.HasDaemonTier() {
+				cp := snap.Clone()
+				return s.withOwnDiskFree(SampleFromSnapshot(snap)), &cp
+			}
+			if snap.SampledAtUnixMS > last {
+				return s.withOwnDiskFree(SampleFromSnapshot(snap)), nil
+			}
 		}
 	}
 	if !s.cfg.DisableStateFile && s.cfg.StateFile != "" {
 		if snap, err := readHostStateSnapshot(s.cfg.StateFile, s.now(), s.cfg.StateMaxAge); err == nil {
+			if snap.HasDaemonTier() {
+				cp := snap.Clone()
+				return s.withOwnDiskFree(SampleFromSnapshot(snap)), &cp
+			}
 			if snap.SampledAtUnixMS > last {
-				return s.withOwnDiskFree(SampleFromSnapshot(snap))
+				return s.withOwnDiskFree(SampleFromSnapshot(snap)), nil
 			}
 		}
 	}
@@ -45,7 +63,7 @@ func (s *HostResourceSteward) defaultSample(ctx context.Context) HostResourceSam
 	if s.cfg.directSample != nil {
 		direct = s.cfg.directSample
 	}
-	return SampleFromSnapshot(direct(ctx, s.cfg.DiskPath))
+	return SampleFromSnapshot(direct(ctx, s.cfg.DiskPath)), nil
 }
 
 // withOwnDiskFree replaces a published snapshot's disk reading with a statfs
@@ -66,7 +84,35 @@ func (s *HostResourceSteward) withOwnDiskFree(sample HostResourceSample) HostRes
 }
 
 // errHostStateUntrusted marks a state file the steward refuses to read.
-var errHostStateUntrusted = errors.New("host state file is not trusted")
+var (
+	errHostStateUntrusted = errors.New("host state file is not trusted")
+	errHostStateTooLarge  = fmt.Errorf("%w: exceeds size limit", errHostStateUntrusted)
+)
+
+// ErrUnsupportedSchemaVersion marks a state.json or status.json file that
+// declares a schema version this build does not understand.
+var ErrUnsupportedSchemaVersion = errors.New("unsupported telemetry schema version")
+
+const supportedTelemetrySchemaVersion = 1
+
+type telemetryVersionEnvelope struct {
+	Version jsontext.Value `json:"version"`
+}
+
+func validateTelemetrySchemaVersion(raw jsontext.Value, kind string) error {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var v int
+	if err := jsonv2.Unmarshal(raw, &v); err != nil {
+		return fmt.Errorf("%w: %s has non-integer version %s (supported: %d)", ErrUnsupportedSchemaVersion, kind, trimmed, supportedTelemetrySchemaVersion)
+	}
+	if v != 0 && v != supportedTelemetrySchemaVersion {
+		return fmt.Errorf("%w: %s version %d (supported: %d)", ErrUnsupportedSchemaVersion, kind, v, supportedTelemetrySchemaVersion)
+	}
+	return nil
+}
 
 // readHostStateSnapshot reads memguard's published state file under the rules
 // the steward trusts it by. hosttelemetry.ReadSnapshotFresh is not used: it
@@ -84,8 +130,20 @@ func readHostStateSnapshot(path string, now time.Time, maxAge time.Duration) (ho
 		return hosttelemetry.HostSnapshot{}, err
 	}
 	var snap hosttelemetry.HostSnapshot
-	if err := json.Unmarshal(data, &snap); err != nil {
-		return hosttelemetry.HostSnapshot{}, fmt.Errorf("decode host state file %q: %w", path, err)
+	if err := hosttelemetry.DecodeEnvelope(data, hosttelemetry.KindHostSnapshot, &snap); err != nil {
+		var wrapped error
+		if errors.Is(err, hosttelemetry.ErrUnsupportedVersion) {
+			wrapped = fmt.Errorf("%w: decode host state file %q: %w", ErrUnsupportedSchemaVersion, path, err)
+		} else {
+			wrapped = fmt.Errorf("decode host state file %q: %w", path, err)
+		}
+		slog.Warn("serve: rejected host state file envelope", "path", path, "err", wrapped)
+		return hosttelemetry.HostSnapshot{}, wrapped
+	}
+	if snap.Tier != "" || snap.RawTier != "" {
+		if err := hosttelemetry.ValidateTierContract(snap.SchemaVersion, snap.Tier, snap.RawTier); err != nil {
+			return hosttelemetry.HostSnapshot{}, fmt.Errorf("%w: %v", errHostStateUntrusted, err)
+		}
 	}
 	return snap, checkHostStateSampledAt(snap.SampledAtUnixMS, now, maxAge)
 }
@@ -114,7 +172,7 @@ func readTrustedLocalFile(path string, limit int) ([]byte, error) {
 		return nil, err
 	}
 	if len(data) > limit {
-		return nil, fmt.Errorf("%w: %q exceeds %d bytes", errHostStateUntrusted, path, limit)
+		return nil, fmt.Errorf("%w: %q exceeds %d bytes", errHostStateTooLarge, path, limit)
 	}
 	return data, nil
 }

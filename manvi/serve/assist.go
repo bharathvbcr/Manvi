@@ -215,13 +215,23 @@ func (s *assistState) begin(r *EnhancementRunner, cancel context.CancelFunc, enf
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return 0, &Error{Code: ErrBusy, Retryable: true, Message: "the enhancement worker is busy or closed"}
+		return 0, &Error{
+			Code:      ErrClosed,
+			Retryable: false,
+			Message:   "the enhancement worker is closed",
+			Reason:    ReasonRunnerClosed,
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.inflight) >= maxAssistInFlight {
-		return 0, &Error{Code: ErrBusy, Retryable: true,
-			Message: fmt.Sprintf("%d assist calls are already in flight; retry when one finishes", maxAssistInFlight)}
+		return 0, &Error{
+			Code:         ErrBusy,
+			Retryable:    true,
+			Message:      fmt.Sprintf("%d assist calls are already in flight; retry when one finishes", maxAssistInFlight),
+			Reason:       ReasonAssistCapReached,
+			RetryAfterMs: retryAfterAssistCapMs,
+		}
 	}
 	if enforceBudget {
 		budget := s.budget.effective()
@@ -342,7 +352,12 @@ func (r *EnhancementRunner) assistDryRun(ctx context.Context, params AssistParam
 	closed := r.closed
 	r.mu.Unlock()
 	if closed {
-		return nil, &Error{Code: ErrBusy, Retryable: true, Message: "the enhancement worker is busy or closed"}
+		return nil, &Error{
+			Code:      ErrClosed,
+			Retryable: false,
+			Message:   "the enhancement worker is closed",
+			Reason:    ReasonRunnerClosed,
+		}
 	}
 	_, capability, err := r.resolveModel(ctx, selection.Provider, selection.Model, assistUnavailable)
 	if err != nil {

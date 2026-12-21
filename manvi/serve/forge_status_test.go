@@ -20,6 +20,22 @@ import (
 
 func writeForgeCacheFile(t *testing.T, dir string, payload any) string {
 	t.Helper()
+	if m, ok := payload.(map[string]any); ok {
+		if _, has := m["schema_version"]; !has {
+			m["schema_version"] = 1
+		}
+		if _, has := m["kind"]; !has {
+			m["kind"] = "forge_probe_cache"
+		}
+		if st, ok := m["status"].(map[string]any); ok {
+			if _, has := st["schema_version"]; !has {
+				st["schema_version"] = 1
+			}
+			if _, has := st["kind"]; !has {
+				st["kind"] = "forge_status"
+			}
+		}
+	}
 	b, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatal(err)
@@ -263,8 +279,8 @@ func TestForgeOffloadAloneLeavesMemguardAdmissionAsOnMain(t *testing.T) {
 		level      int
 		hot        bool
 	}{
-		{`{"type":"pressure","level":2,"swap_hot":false}`, "new managed runs are paused while host memory pressure is elevated (level=2); retry once pressure returns to normal", 2, false},
-		{`{"type":"pressure","level":4,"swap_hot":false}`, "new managed runs are paused while host memory pressure is elevated (level=4); retry once pressure returns to normal", 4, false},
+		{`{"type":"pressure","level":2,"swap_hot":false}`, "new managed runs are paused while host memory pressure is warning; retry once pressure returns to normal", 2, false},
+		{`{"type":"pressure","level":4,"swap_hot":false}`, "new managed runs are paused while host memory pressure is critical; retry once pressure returns to normal", 4, false},
 		{`{"type":"pressure","level":1,"swap_hot":true,"swap_frac":0.82,"swap_frac_limit":0.75}`, "new managed runs are paused while host swap usage is elevated (swap_frac=0.820, limit=0.750); retry once swap pressure clears", 1, true},
 		{`{"type":"pressure","level":1,"swap_hot":false}`, "", 1, false},
 	}

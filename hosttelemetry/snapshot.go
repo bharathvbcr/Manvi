@@ -7,9 +7,21 @@
 package hosttelemetry
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"slices"
 )
+
+// SnapshotSchemaVersion is the current wire/file contract version for
+// daemon-computed tier fields embedded in HostSnapshot and memguard IPC
+// events. Version 0 denotes legacy pre-tier payloads for backward-compatible
+// rollout; any version other than 0 or SnapshotSchemaVersion is refused loudly.
+const SnapshotSchemaVersion = 1
+
+// ErrUnsupportedSchemaVersion is returned when a consumer encounters a
+// HostSnapshot or IPC event carrying an unknown schema_version or invalid tier.
+var ErrUnsupportedSchemaVersion = errors.New("hosttelemetry: unsupported schema version")
 
 // Canonical sensor names reported in HostSnapshot.Missing and Reading.Name.
 const (
@@ -32,11 +44,50 @@ const (
 	bytesPerGiB = 1024.0 * 1024.0 * 1024.0
 )
 
+// ValidTier reports whether t is one of the canonical Tier values.
+func ValidTier(t Tier) bool {
+	return t == TierClear || t == TierElevated || t == TierSevere
+}
+
+// ValidateTierContract checks the schema_version and tier fields carried by a
+// HostSnapshot or memguard IPC event.
+//
+// Version 0 is accepted as a legacy pre-tier payload (backward-compatible
+// rollout) provided no invalid tier string is supplied. Version
+// SnapshotSchemaVersion requires a valid Tier (and valid RawTier if non-empty).
+// Any other version is refused loudly with ErrUnsupportedSchemaVersion.
+func ValidateTierContract(version int, tier, rawTier Tier) error {
+	switch version {
+	case 0:
+		if tier != "" && !ValidTier(tier) {
+			return fmt.Errorf("%w: invalid tier %q", ErrUnsupportedSchemaVersion, tier)
+		}
+		if rawTier != "" && !ValidTier(rawTier) {
+			return fmt.Errorf("%w: invalid raw_tier %q", ErrUnsupportedSchemaVersion, rawTier)
+		}
+		return nil
+	case SnapshotSchemaVersion:
+		if !ValidTier(tier) {
+			return fmt.Errorf("%w: schema_version %d requires valid tier, got %q", ErrUnsupportedSchemaVersion, version, tier)
+		}
+		if rawTier != "" && !ValidTier(rawTier) {
+			return fmt.Errorf("%w: schema_version %d has invalid raw_tier %q", ErrUnsupportedSchemaVersion, version, rawTier)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: got %d, supported [0, %d]", ErrUnsupportedSchemaVersion, version, SnapshotSchemaVersion)
+	}
+}
+
 // HostSnapshot is the canonical host telemetry reading shared across memguard,
 // Manvi, and forge-route. Any sensor that could not be read is left nil (never
 // zero) and named in Missing so callers never confuse an unreadable sensor with
 // a clear reading.
 type HostSnapshot struct {
+	Envelope
+	Tier            Tier     `json:"tier,omitempty"`
+	RawTier         Tier     `json:"raw_tier,omitempty"`
+	Reasons         []string `json:"reasons,omitempty"`
 	PressureLevel   *int     `json:"pressure_level,omitempty"`
 	Load1           *float64 `json:"load1,omitempty"`
 	Load1PerCPU     *float64 `json:"load1_per_cpu,omitempty"`
@@ -49,6 +100,12 @@ type HostSnapshot struct {
 	DiskFreeGiB     *float64 `json:"disk_free_gib,omitempty"`
 	Missing         []string `json:"missing,omitempty"`
 	SampledAtUnixMS int64    `json:"sampled_at_unix_ms,omitempty"`
+}
+
+// HasDaemonTier reports whether s carries a valid daemon-computed tier under
+// SnapshotSchemaVersion.
+func (s HostSnapshot) HasDaemonTier() bool {
+	return s.SchemaVersion == SnapshotSchemaVersion && ValidTier(s.Tier)
 }
 
 // SwapUsedMiB returns swap usage in MiB derived from SwapUsedBytes, or nil if
@@ -64,6 +121,10 @@ func (s HostSnapshot) SwapUsedMiB() *float64 {
 // Clone returns a deep copy of the snapshot.
 func (s HostSnapshot) Clone() HostSnapshot {
 	return HostSnapshot{
+		Envelope:        s.Envelope,
+		Tier:            s.Tier,
+		RawTier:         s.RawTier,
+		Reasons:         slices.Clone(s.Reasons),
 		PressureLevel:   cloneIntPtr(s.PressureLevel),
 		Load1:           cloneFloat64Ptr(s.Load1),
 		Load1PerCPU:     cloneFloat64Ptr(s.Load1PerCPU),

@@ -1,0 +1,149 @@
+package hosttelemetry
+
+import (
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// SchemaVersion is the current canonical version for state.json, status.json,
+// and cachedProbe JSON envelopes shared across memguard, Manvi, and forge-sched.
+const SchemaVersion = 1
+
+// Canonical envelope kinds for cross-repository JSON contracts.
+const (
+	KindHostSnapshot    = "host_snapshot"
+	KindForgeStatus     = "forge_status"
+	KindForgeProbeCache = "forge_probe_cache"
+)
+
+// Sentinel errors returned when decoding or validating a versioned envelope or
+// its backing file.
+var (
+	ErrUnsupportedVersion = errors.New("hosttelemetry: unsupported schema_version")
+	ErrUnexpectedKind     = errors.New("hosttelemetry: unexpected envelope kind")
+	ErrUnknownField       = errors.New("hosttelemetry: unknown JSON field")
+	ErrFutureTimestamp    = errors.New("hosttelemetry: timestamp is in the future")
+	ErrUntrustedFile      = errors.New("hosttelemetry: file is not trusted")
+)
+
+// Envelope is embedded in versioned cross-repository JSON payloads
+// (HostSnapshot, spool.Status, and router.cachedProbe) so every producer emits
+// schema_version and kind and every consumer fails closed on contract drift.
+type Envelope struct {
+	SchemaVersion int    `json:"schema_version"`
+	Kind          string `json:"kind"`
+}
+
+// EnvelopeTarget is implemented by any struct embedding Envelope.
+type EnvelopeTarget interface {
+	EnvelopeHeader() *Envelope
+}
+
+// EnvelopeHeader returns a pointer to the embedded Envelope header.
+func (e *Envelope) EnvelopeHeader() *Envelope { return e }
+
+// PrepareEnvelope stamps SchemaVersion (when zero) and Kind (when empty) on
+// target's embedded Envelope and verifies both match SchemaVersion and
+// expectedKind.
+func PrepareEnvelope(target EnvelopeTarget, expectedKind string) error {
+	if target == nil {
+		return errors.New("hosttelemetry: nil envelope target")
+	}
+	hdr := target.EnvelopeHeader()
+	if hdr == nil {
+		return errors.New("hosttelemetry: nil envelope header")
+	}
+	if hdr.SchemaVersion == 0 {
+		hdr.SchemaVersion = SchemaVersion
+	} else if hdr.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("%w: got %d, want %d", ErrUnsupportedVersion, hdr.SchemaVersion, SchemaVersion)
+	}
+	if expectedKind != "" {
+		if hdr.Kind == "" {
+			hdr.Kind = expectedKind
+		} else if hdr.Kind != expectedKind {
+			return fmt.Errorf("%w: got %q, want %q", ErrUnexpectedKind, hdr.Kind, expectedKind)
+		}
+	}
+	return nil
+}
+
+// MarshalEnvelope validates and stamps the embedded Envelope header and
+// marshals src to deterministic JSON using encoding/json/v2.
+func MarshalEnvelope(src EnvelopeTarget, expectedKind string) ([]byte, error) {
+	if err := PrepareEnvelope(src, expectedKind); err != nil {
+		return nil, err
+	}
+	return json.Marshal(src, json.Deterministic(true))
+}
+
+// DecodeEnvelope strictly decodes JSON bytes into dst using encoding/json/v2
+// with RejectUnknownMembers(true), then validates that schema_version equals
+// SchemaVersion and kind equals expectedKind (when non-empty).
+func DecodeEnvelope(data []byte, expectedKind string, dst EnvelopeTarget) error {
+	if dst == nil {
+		return errors.New("hosttelemetry: nil decode target")
+	}
+	if err := json.Unmarshal(data, dst, json.RejectUnknownMembers(true)); err != nil {
+		if isUnknownMemberErr(err) {
+			return fmt.Errorf("%w: %w", ErrUnknownField, err)
+		}
+		return err
+	}
+	hdr := dst.EnvelopeHeader()
+	if hdr == nil {
+		return errors.New("hosttelemetry: nil envelope header")
+	}
+	if hdr.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("%w: got %d, want %d", ErrUnsupportedVersion, hdr.SchemaVersion, SchemaVersion)
+	}
+	if expectedKind != "" && hdr.Kind != expectedKind {
+		return fmt.Errorf("%w: got %q, want %q", ErrUnexpectedKind, hdr.Kind, expectedKind)
+	}
+	return nil
+}
+
+func isUnknownMemberErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "unknown object member name") || strings.Contains(msg, "unknown field")
+}
+
+// ReadTrustedFile opens path without following a final symlink, verifies via
+// fstat that the opened file is a regular file owned by the current effective
+// UID and writable by neither group nor others, and reads up to maxBytes.
+func ReadTrustedFile(path string, maxBytes int) ([]byte, error) {
+	path = strings.TrimSpace(path)
+	if path == "" || strings.ContainsRune(path, '\x00') {
+		return nil, fmt.Errorf("%w: invalid path %q", ErrUntrustedFile, path)
+	}
+	path = filepath.Clean(path)
+	f, err := openTrustedFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if err := ValidateTrustedFileInfo(fi, os.Geteuid()); err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(io.LimitReader(f, int64(maxBytes)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxBytes {
+		return nil, fmt.Errorf("%w: %q exceeds %d bytes", ErrUntrustedFile, path, maxBytes)
+	}
+	return data, nil
+}

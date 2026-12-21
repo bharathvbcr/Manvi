@@ -350,12 +350,23 @@ func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Erro
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return nil, &Error{Code: ErrBusy, Message: "the scan runner is shutting down", Retryable: false}
+		return nil, &Error{
+			Code:      ErrClosed,
+			Message:   "the scan runner is shutting down",
+			Retryable: false,
+			Reason:    ReasonRunnerClosed,
+		}
 	}
 	if job := r.active[root]; job != nil {
 		defer r.mu.Unlock()
 		if job.view.Since != p.Since || job.view.MaxProposals != p.MaxProposals {
-			return nil, &Error{Code: ErrBusy, Message: "a scan of this root with different parameters is running; read it with work.scan.get or cancel it", Retryable: true}
+			return nil, &Error{
+				Code:         ErrBusy,
+				Message:      "a scan of this root with different parameters is running; read it with work.scan.get or cancel it",
+				Retryable:    true,
+				Reason:       ReasonScanRootBusy,
+				RetryAfterMs: retryAfterScanCapMs,
+			}
 		}
 		v := job.view.clone()
 		v.Joined = true
@@ -363,7 +374,13 @@ func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Erro
 	}
 	if len(r.active)+r.stopping >= scanMaxActive {
 		r.mu.Unlock()
-		return nil, &Error{Code: ErrBusy, Message: "too many scans are running", Retryable: true}
+		return nil, &Error{
+			Code:         ErrBusy,
+			Message:      "too many scans are running",
+			Retryable:    true,
+			Reason:       ReasonScanCapReached,
+			RetryAfterMs: retryAfterScanCapMs,
+		}
 	}
 	jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.deps.Deadline)
 	job := &scanJob{cancel: cancel, view: ScanView{

@@ -146,19 +146,19 @@ func TestDoctorReportsContainmentModeOriginAndLauncherReadiness(t *testing.T) {
 	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
 
 	oldOS := containmentDoctorOS
-	oldProbe := probeContainmentLauncher
+	oldProbe := probeHostContainment
 	t.Cleanup(func() {
 		containmentDoctorOS = oldOS
-		probeContainmentLauncher = oldProbe
+		probeHostContainment = oldProbe
 	})
 
 	// 1. Strict posture on Linux with /usr/bin/bwrap ready and an allow path.
 	containmentDoctorOS = func() string { return "linux" }
-	probeContainmentLauncher = func(_ context.Context, path string) error {
-		if path != sandbox.BwrapPath {
-			t.Errorf("probed %q on linux, want %q", path, sandbox.BwrapPath)
+	probeHostContainment = func(_ context.Context) sandbox.HostContainmentProbe {
+		return sandbox.HostContainmentProbe{
+			Backend:      sandbox.ContainmentBackendBwrap,
+			LauncherPath: sandbox.BwrapPath,
 		}
-		return nil
 	}
 	reg, err := newRegistry("")
 	if err != nil {
@@ -188,11 +188,11 @@ func TestDoctorReportsContainmentModeOriginAndLauncherReadiness(t *testing.T) {
 
 	// 2. Strict posture on darwin with /usr/bin/sandbox-exec unavailable.
 	containmentDoctorOS = func() string { return "darwin" }
-	probeContainmentLauncher = func(_ context.Context, path string) error {
-		if path != sandbox.SandboxExecPath {
-			t.Errorf("probed %q on darwin, want %q", path, sandbox.SandboxExecPath)
+	probeHostContainment = func(_ context.Context) sandbox.HostContainmentProbe {
+		return sandbox.HostContainmentProbe{
+			Backend:    sandbox.ContainmentBackendUnavailable,
+			PrimaryErr: errors.New("/usr/bin/sandbox-exec is missing"),
 		}
-		return errors.New("/usr/bin/sandbox-exec is missing")
 	}
 	out.Reset()
 	if err := doctor(t.Context(), &out, reg); err != nil {
@@ -211,22 +211,27 @@ func TestDoctorReportsContainmentModeOriginAndLauncherReadiness(t *testing.T) {
 
 // TestDoctorExecContainmentReportsLiveProbeFailure verifies that when the
 // launcher binary exists and is executable but its live execution probe fails
-// (e.g. unprivileged user namespaces blocked), reportExecContainment reports
-// UNAVAILABLE and never prints launcher ready.
+// (e.g. unprivileged user namespaces blocked) and Landlock is also unavailable,
+// reportExecContainment reports UNAVAILABLE with both bwrap and Landlock
+// details and never prints launcher ready.
 func TestDoctorExecContainmentReportsLiveProbeFailure(t *testing.T) {
 	isolatedUserConfig(t)
 	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
 
 	oldOS := containmentDoctorOS
-	oldProbe := probeContainmentLauncher
+	oldProbe := probeHostContainment
 	t.Cleanup(func() {
 		containmentDoctorOS = oldOS
-		probeContainmentLauncher = oldProbe
+		probeHostContainment = oldProbe
 	})
 
 	containmentDoctorOS = func() string { return "linux" }
-	probeContainmentLauncher = func(_ context.Context, path string) error {
-		return fmt.Errorf("sandbox: %s live probe failed: exit status 1: bwrap: setting up uid map: Permission denied", path)
+	probeHostContainment = func(_ context.Context) sandbox.HostContainmentProbe {
+		return sandbox.HostContainmentProbe{
+			Backend:     sandbox.ContainmentBackendUnavailable,
+			PrimaryErr:  fmt.Errorf("sandbox: %s live probe failed: exit status 1: bwrap: setting up uid map: Permission denied", sandbox.BwrapPath),
+			FallbackErr: sandbox.ErrLandlockUnsupported,
+		}
 	}
 
 	reg, err := newRegistry("")
@@ -240,30 +245,86 @@ func TestDoctorExecContainmentReportsLiveProbeFailure(t *testing.T) {
 	var out bytes.Buffer
 	reportExecContainment(t.Context(), &out, reg)
 	text := out.String()
-	if !strings.Contains(text, "UNAVAILABLE:") || !strings.Contains(text, "setting up uid map: Permission denied") {
-		t.Fatalf("reportExecContainment did not report live probe failure:\n%s", text)
+	for _, want := range []string{
+		"UNAVAILABLE:",
+		"setting up uid map: Permission denied",
+		sandbox.ErrLandlockUnsupported.Error(),
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("reportExecContainment missing %q:\n%s", want, text)
+		}
 	}
 	if strings.Contains(text, "launcher ready") {
 		t.Fatalf("reportExecContainment falsely reported launcher ready on live probe failure:\n%s", text)
 	}
 
-	// Verify the default probeContainmentLauncher delegates to sandbox.ProbeLauncher.
+	// Verify the default probeHostContainment delegates to sandbox.ProbeHostContainment.
 	containmentDoctorOS = oldOS
-	probeContainmentLauncher = oldProbe
+	probeHostContainment = oldProbe
 	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
-		liveErr := sandbox.ProbeLauncher(t.Context())
+		liveProbe := sandbox.ProbeHostContainment(t.Context())
 		out.Reset()
 		reportExecContainment(t.Context(), &out, reg)
 		text = out.String()
-		if liveErr != nil {
+		if !liveProbe.Available() {
 			if !strings.Contains(text, "UNAVAILABLE:") || strings.Contains(text, "launcher ready") {
-				t.Fatalf("default probeContainmentLauncher disagreed with sandbox.ProbeLauncher (%v):\n%s", liveErr, text)
+				t.Fatalf("default probeHostContainment disagreed with sandbox.ProbeHostContainment (%+v):\n%s", liveProbe, text)
 			}
 		} else {
 			if !strings.Contains(text, "launcher ready:") {
-				t.Fatalf("default probeContainmentLauncher did not report launcher ready when sandbox.ProbeLauncher succeeded:\n%s", text)
+				t.Fatalf("default probeHostContainment did not report launcher ready when sandbox.ProbeHostContainment succeeded (%+v):\n%s", liveProbe, text)
 			}
 		}
+	}
+}
+
+// TestDoctorExecContainmentReportsLinuxLandlockFallback verifies that when
+// bwrap fails on Linux but Landlock ABI >= 1 is available, reportExecContainment
+// reports Landlock fallback readiness (with ABI version, bwrap error note, and
+// allowlist egress note) rather than reporting the launcher as UNAVAILABLE.
+func TestDoctorExecContainmentReportsLinuxLandlockFallback(t *testing.T) {
+	isolatedUserConfig(t)
+	t.Setenv(flags.EnvKey(flags.LLMLocalBaseURL), "http://127.0.0.1:1/v1")
+
+	oldOS := containmentDoctorOS
+	oldProbe := probeHostContainment
+	t.Cleanup(func() {
+		containmentDoctorOS = oldOS
+		probeHostContainment = oldProbe
+	})
+
+	containmentDoctorOS = func() string { return "linux" }
+	probeHostContainment = func(_ context.Context) sandbox.HostContainmentProbe {
+		return sandbox.HostContainmentProbe{
+			Backend:     sandbox.ContainmentBackendLandlock,
+			LandlockABI: 3,
+			PrimaryErr:  fmt.Errorf("sandbox: %s live probe failed: exit status 1: bwrap: setting up uid map: Permission denied", sandbox.BwrapPath),
+		}
+	}
+
+	reg, err := newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Set(flags.Human, flags.HarnessPosture, flags.PostureStrict); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	reportExecContainment(t.Context(), &out, reg)
+	text := out.String()
+	for _, want := range []string{
+		"launcher ready: linux landlock+seccomp fallback (ABI v3)",
+		"bwrap unavailable:",
+		"setting up uid map: Permission denied",
+		"requires bwrap and pasta",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("reportExecContainment missing %q:\n%s", want, text)
+		}
+	}
+	if strings.Contains(text, "contained shell and verify commands will be refused") {
+		t.Fatalf("reportExecContainment falsely reported containment refused when Landlock fallback is ready:\n%s", text)
 	}
 }
 

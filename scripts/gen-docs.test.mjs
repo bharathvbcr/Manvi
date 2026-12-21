@@ -13,7 +13,7 @@ test("committed Manvi docs match vendored stack manifest deterministically", () 
   const manifest = loadStackManifest(REPO_ROOT);
   assert.equal(manifest.schemas.workbench_schema, 19);
   assert.equal(manifest.schemas.min_reader_schema_version, 30);
-  assert.equal(manifest.schemas.host_contract_version, 3);
+  assert.equal(manifest.schemas.host_contract_version, 4);
 
   const res = renderStackDocsForRoot({ root: REPO_ROOT, repoName: "Manvi" });
   assert.deepEqual(res.missingMarkers, []);
@@ -42,7 +42,7 @@ test("Manvi --check fails when host contract v2 or workbench_schema 17 is reintr
     const readmePath = path.join(tmp, "README.md");
     fs.writeFileSync(
       readmePath,
-      fs.readFileSync(readmePath, "utf8").replace("host contract v3", "host contract v2"),
+      fs.readFileSync(readmePath, "utf8").replace("host contract v4", "host contract v2"),
       "utf8",
     );
     assert.equal(runStackDocsCli(["--check", "--repo", "Manvi", "--root", tmp]), 1);

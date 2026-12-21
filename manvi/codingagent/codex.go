@@ -212,6 +212,18 @@ func boundText(s string, max int) string {
 	return s
 }
 
+// ResourceAdvisory carries a non-terminal host resource pressure escalation
+// notice surfaced mid-turn by the supervisor without terminating the turn.
+type ResourceAdvisory struct {
+	Tier                   string   `json:"tier"`
+	Codes                  []string `json:"codes,omitempty"`
+	Reasons                []string `json:"reasons,omitempty"`
+	RecommendedMaxParallel int      `json:"recommended_max_parallel,omitempty"`
+	RecommendedFlags       []string `json:"recommended_flags,omitempty"`
+	ForgeOffloadStatus     string   `json:"forge_offload_status,omitempty"`
+	Message                string   `json:"message,omitempty"`
+}
+
 // Event carries provider evidence. Status is turn completion, not task acceptance
 // or process termination. A resolved callback does not prove its tool succeeded.
 // Tools is the snapshot carried by this frame only; the host merges it by id.
@@ -226,6 +238,9 @@ type Event struct {
 	// awaiting a person.
 	CancelledID string
 	Tools       []Tool
+	// ResourceAdvisory carries a non-terminal mid-turn host pressure advisory
+	// injected by the supervisor on tier escalation.
+	ResourceAdvisory *ResourceAdvisory
 	// CostUSD carries the provider-reported cumulative turn cost in US dollars
 	// when reported on a completion frame (e.g. Claude Code's total_cost_usd).
 	CostUSD float64

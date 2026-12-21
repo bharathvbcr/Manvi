@@ -725,8 +725,9 @@ func sanitizeBlastGapText(s string) string {
 }
 
 // parsePRBlastExtras extracts walk_caveats and completeness_envelope directly
-// from raw `devmap blast --json` output without requiring a DevCouncil
-// dc/devmap.Blast schema change.
+// from raw `devmap blast --json` output using DevCouncil's canonical v2
+// DevMapCompletenessEnvelope decoder. Decode failures fail closed so an
+// unreadable completeness payload always becomes a coverage gap.
 func parsePRBlastExtras(raw []byte, knownUnattributed int) (incomplete bool, gaps []string) {
 	var doc struct {
 		WalkCaveats []struct {
@@ -734,20 +735,14 @@ func parsePRBlastExtras(raw []byte, knownUnattributed int) (incomplete bool, gap
 			Message   string `json:"message"`
 			SeedCount *int   `json:"seed_count"`
 		} `json:"walk_caveats"`
-		CompletenessEnvelope *struct {
-			Complete        bool     `json:"complete"`
-			WalkIncomplete  bool     `json:"walk_incomplete"`
-			Truncated       bool     `json:"truncated"`
-			Stale           bool     `json:"stale"`
-			DegradedReasons []string `json:"degraded_reasons"`
-			Unattributed    []struct {
-				Path   string `json:"path"`
-				Reason string `json:"reason"`
-			} `json:"unattributed"`
-		} `json:"completeness_envelope"`
+		CompletenessEnvelope *mapclient.DevMapCompletenessEnvelope `json:"completeness_envelope"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil {
-		return false, nil
+		msg := sanitizeBlastGapText(err.Error())
+		if msg == "" {
+			return true, []string{"completeness envelope decode failed"}
+		}
+		return true, []string{"completeness envelope decode failed: " + msg}
 	}
 	for _, wc := range doc.WalkCaveats {
 		kind := sanitizeBlastGapText(wc.Kind)
@@ -762,11 +757,15 @@ func parsePRBlastExtras(raw []byte, knownUnattributed int) (incomplete bool, gap
 		}
 	}
 	if env := doc.CompletenessEnvelope; env != nil {
-		if !env.Complete || env.WalkIncomplete || env.Truncated || env.Stale || len(env.DegradedReasons) > 0 || len(env.Unattributed) > 0 {
+		if !env.Complete || env.IsWalkIncomplete() || env.Truncated || env.Stale || len(env.DegradedReasons) > 0 || len(env.Unattributed) > 0 {
 			incomplete = true
 		}
-		if env.WalkIncomplete {
-			gaps = append(gaps, "completeness envelope: walk incomplete")
+		if env.IsWalkIncomplete() {
+			if reason := sanitizeBlastGapText(*env.WalkIncomplete); reason != "" {
+				gaps = append(gaps, "completeness envelope: walk incomplete: "+reason)
+			} else {
+				gaps = append(gaps, "completeness envelope: walk incomplete")
+			}
 		}
 		if env.Truncated {
 			gaps = append(gaps, "completeness envelope: truncated")

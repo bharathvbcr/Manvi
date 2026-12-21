@@ -87,6 +87,11 @@ var (
 	// managedIdleBudget is how long a parked run waits for its next message
 	// before it ends as completed. A variable so a test can shorten it.
 	managedIdleBudget = 10 * time.Minute
+	// managedPressureHoldBudget is the strict upper bound on how long a queued
+	// follow-up may remain held by host memory or resource pressure before
+	// expiring with an explicit refusal rather than silently consuming
+	// managedIdleBudget. A variable so a test can shorten it.
+	managedPressureHoldBudget = 5 * time.Minute
 	// managedPressureRecheck is how often a queued follow-up held back by host
 	// pressure asks admission again. A variable so a test can shorten it.
 	managedPressureRecheck = 5 * time.Second
@@ -175,12 +180,29 @@ type ManagedContinueResult struct {
 	// ResourceHint carries advisory guidance for active agents to lower
 	// concurrency during elevated or severe pressure without terminating turns.
 	ResourceHint string `json:"resource_hint,omitempty"`
+	// ResourceReasons lists the active steward threshold or missing-sensor
+	// causes behind the current resource tier.
+	ResourceReasons []string `json:"resource_reasons,omitempty"`
+	// ResourceRecommendedFlags lists concrete build/test parallelism flags
+	// recommended while host pressure is elevated or severe.
+	ResourceRecommendedFlags []string `json:"resource_recommended_flags,omitempty"`
+	// ForgeOffloadStatus summarizes Forge offload availability ("disabled",
+	// "available ...", or "unavailable: ...").
+	ForgeOffloadStatus string `json:"forge_offload_status,omitempty"`
 	// QueuedCount is how many follow-ups are currently queued waiting for delivery.
 	QueuedCount int `json:"queued_count,omitempty"`
 	// QueuedRequestIDs lists the request_ids of queued follow-ups in FIFO order.
 	QueuedRequestIDs []string `json:"queued_request_ids,omitempty"`
 	// QueuePaused reports that automatic queue delivery is paused after a refusal.
 	QueuePaused bool `json:"queue_paused,omitempty"`
+	// PressureHeld reports that queued follow-up delivery is currently held back
+	// by host memory or resource pressure admission gating.
+	PressureHeld bool `json:"pressure_held,omitempty"`
+	// HoldReason explains why queued follow-up delivery is currently held.
+	HoldReason string `json:"hold_reason,omitempty"`
+	// HoldDeadline is when the bounded pressure-hold budget expires, in Unix
+	// seconds, while PressureHeld is true.
+	HoldDeadline int64 `json:"hold_deadline,omitempty"`
 	// LastRefusal summarizes the refused queued follow-up that paused delivery.
 	LastRefusal *ContinueRefusal `json:"last_refusal,omitempty"`
 }
@@ -237,6 +259,9 @@ type continuation struct {
 	// queuePaused halts automatic draining of queued follow-ups after a queued
 	// follow-up is refused, until the host sends queue_action "resume" or "clear".
 	queuePaused          bool
+	pressureHeld         bool
+	holdReason           string
+	holdUntil            time.Time
 	lastRefusal          *Error
 	lastRefusalRequestID string
 	// queueWake signals a parked awaitContinuation loop when queue_action "resume"
@@ -325,6 +350,12 @@ func (j *managedJob) outputLimit() int {
 	return maxManagedOutput - reserve
 }
 
+func (c *continuation) clearPressureHold() {
+	c.pressureHeld = false
+	c.holdReason = ""
+	c.holdUntil = time.Time{}
+}
+
 // endContinuation closes the run to follow-ups for good and answers a request
 // that was claimed in the same instant. Called as the drive loop leaves.
 func (j *managedJob) endContinuation() {
@@ -335,6 +366,7 @@ func (j *managedJob) endContinuation() {
 		return
 	}
 	c.ended, c.parked, c.queuePaused = true, false, false
+	c.clearPressureHold()
 	select {
 	case req := <-c.requests:
 		req.receipt.finish(runEnded("the managed run ended before the follow-up was sent; nothing was sent"))
@@ -422,6 +454,9 @@ func (j *managedJob) applyTelemetry(res *ManagedContinueResult) {
 	res.ResourceTier = snap.ResourceTier
 	res.ResourceDirectives = snap.ResourceDirectives
 	res.ResourceHint = snap.ResourceHint
+	res.ResourceReasons = snap.ResourceReasons
+	res.ResourceRecommendedFlags = snap.ResourceRecommendedFlags
+	res.ForgeOffloadStatus = snap.ForgeOffloadStatus
 }
 
 func (j *managedJob) continueStatus() (ManagedContinueResult, error) {
@@ -444,7 +479,9 @@ func (j *managedJob) continueStatus() (ManagedContinueResult, error) {
 		res.State = "ended"
 	case c.parked:
 		res.State = "parked"
-		res.IdleDeadline = c.idleUntil.Unix()
+		if !c.idleUntil.IsZero() {
+			res.IdleDeadline = c.idleUntil.Unix()
+		}
 	default:
 		res.State = "running"
 	}
@@ -456,6 +493,13 @@ func (j *managedJob) continueStatus() (ManagedContinueResult, error) {
 		}
 	}
 	res.QueuePaused = c.queuePaused
+	if c.pressureHeld {
+		res.PressureHeld = true
+		res.HoldReason = c.holdReason
+		if !c.holdUntil.IsZero() {
+			res.HoldDeadline = c.holdUntil.Unix()
+		}
+	}
 	if c.lastRefusal != nil {
 		res.LastRefusal = &ContinueRefusal{
 			RequestID: c.lastRefusalRequestID,
@@ -498,11 +542,16 @@ func (j *managedJob) applyQueueAction(action string) (ManagedContinueResult, err
 		default:
 		}
 	case "clear":
+		c.clearPressureHold()
 		for _, req := range c.queued {
 			req.receipt.queued = false
 			req.receipt.finish(&Error{Code: ErrCancelled, Message: "the queued follow-up was cleared before it was sent; nothing was sent"})
 		}
 		c.queued = nil
+		select {
+		case c.queueWake <- struct{}{}:
+		default:
+		}
 	}
 	j.mu.Unlock()
 	return j.continueStatus()
@@ -515,7 +564,7 @@ func (j *managedJob) applyQueueAction(action string) (ManagedContinueResult, err
 func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, requestID, message, digest string, queueIfBusy bool) (ManagedContinueResult, error) {
 	// Evaluate pressure admission before taking job.mu to preserve r.mu -> job.mu
 	// lock ordering and avoid blocking under the job lock.
-	pressureErr := r.checkPressureAdmission()
+	pressureErr := r.checkPressureAdmissionFor(AdmissionOpContinue)
 	job.mu.Lock()
 	c := job.cont
 	if c == nil {
@@ -567,7 +616,12 @@ func (r *ManagedRunner) claimContinuation(ctx context.Context, job *managedJob, 
 		case pressureErr != nil:
 			refusal = pressureErr
 		case c.queuePaused:
-			refusal = &Error{Code: ErrBusy, Message: "the follow-up queue is paused after a refusal; send queue_action \"resume\" or \"clear\" first", Retryable: true}
+			refusal = &Error{
+				Code:      ErrBusy,
+				Message:   "the follow-up queue is paused after a refusal; send queue_action \"resume\" or \"clear\" first",
+				Retryable: false,
+				Reason:    ReasonQueuePaused,
+			}
 		case effectiveTurns+len(c.queued) >= 1+c.max:
 			// Before the in-flight check: a run on its last turn (or whose queued
 			// follow-ups already fill every remaining slot) has no turn left.
@@ -665,12 +719,62 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 		}
 		return false, false, err
 	}
+	idleRemaining := managedIdleBudget
 	var idle *time.Timer
 	var idleC <-chan time.Time
 	var idleDeadline time.Time
+	stopIdle := func(now time.Time) {
+		if idle != nil {
+			if !idle.Stop() {
+				select {
+				case <-idle.C:
+				default:
+				}
+			}
+			idle = nil
+			idleC = nil
+			if rem := idleDeadline.Sub(now); rem > 0 {
+				idleRemaining = rem
+			} else {
+				idleRemaining = 0
+			}
+		}
+	}
 	defer func() {
 		if idle != nil {
 			idle.Stop()
+		}
+	}()
+	holdRemaining := managedPressureHoldBudget
+	var hold *time.Timer
+	var holdC <-chan time.Time
+	var holdDeadline time.Time
+	var holdStartedAt time.Time
+	var lastHoldReason string
+	stopHold := func(now time.Time) {
+		if hold != nil {
+			if !hold.Stop() {
+				select {
+				case <-hold.C:
+				default:
+				}
+			}
+			hold = nil
+			holdC = nil
+			if !holdStartedAt.IsZero() {
+				if elapsed := now.Sub(holdStartedAt); elapsed > 0 {
+					holdRemaining -= elapsed
+				}
+				if holdRemaining < 0 {
+					holdRemaining = 0
+				}
+				holdStartedAt = time.Time{}
+			}
+		}
+	}
+	defer func() {
+		if hold != nil {
+			hold.Stop()
 		}
 	}()
 	// Nothing reads the provider while the run waits for a message, so its exit is
@@ -691,7 +795,8 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 		}
 		// Check pressure admission outside job.mu before dequeuing any queued
 		// follow-up so lock ordering remains r.mu -> job.mu.
-		pressureErr := r.checkPressureAdmission()
+		pressureErr := r.checkPressureAdmissionFor(AdmissionOpContinue)
+		now := time.Now()
 		var req *continueRequest
 		held := false
 		job.mu.Lock()
@@ -699,24 +804,32 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 			if pressureErr != nil {
 				// Held, not paused: queuePaused is cleared only by an explicit
 				// queue_action, so pausing here would strand the queue after a
-				// transient spike. The follow-up stays queued and admission is
-				// asked again after managedPressureRecheck; the idle budget still
-				// bounds the whole wait.
+				// transient spike. While held, pause managedIdleBudget and track
+				// hold time against the strict bounded managedPressureHoldBudget.
 				held = true
-				if idle == nil {
-					idleDeadline = time.Now().Add(managedIdleBudget)
-					idle = time.NewTimer(managedIdleBudget)
-					idleC = idle.C
+				stopIdle(now)
+				lastHoldReason = pressureErr.Message
+				if hold == nil {
+					holdStartedAt = now
+					holdDeadline = now.Add(holdRemaining)
+					hold = time.NewTimer(holdRemaining)
+					holdC = hold.C
 				}
-				c.parked, c.idleUntil = true, idleDeadline
+				c.parked = true
+				c.idleUntil = time.Time{}
+				c.pressureHeld = true
+				c.holdReason = pressureErr.Message
+				c.holdUntil = holdDeadline
 			} else {
+				stopHold(now)
+				c.clearPressureHold()
 				req = c.queued[0]
 				c.queued = c.queued[1:]
 				c.turns++
 				req.receipt.turn = c.turns
 				req.receipt.queued = false
 				req.prevLast = c.last
-				c.last = time.Now()
+				c.last = now
 				c.parked = false
 				select {
 				case <-c.queueWake:
@@ -724,9 +837,11 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 				}
 			}
 		} else {
+			stopHold(now)
+			c.clearPressureHold()
 			if idle == nil {
-				idleDeadline = time.Now().Add(managedIdleBudget)
-				idle = time.NewTimer(managedIdleBudget)
+				idleDeadline = now.Add(idleRemaining)
+				idle = time.NewTimer(idleRemaining)
 				idleC = idle.C
 			}
 			c.parked, c.idleUntil = true, idleDeadline
@@ -740,21 +855,38 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 				recheck.Reset(managedPressureRecheck)
 			}
 			recheckC = recheck.C
+		} else if recheck != nil {
+			if !recheck.Stop() {
+				select {
+				case <-recheck.C:
+				default:
+				}
+			}
 		}
 		if req == nil {
 			var woke bool
+			var holdExpired bool
 			select {
 			case req = <-c.requests:
 			case <-c.queueWake:
 				woke = true
 			case <-recheckC:
 				woke = true
+			case <-holdC:
+				holdExpired = true
 			case <-idleC:
 			case <-exited:
 				if job.ctx.Err() == nil {
 					return false, false, r.providerExitedWhileParked(job, c)
 				}
 			case <-job.ctx.Done():
+			}
+			if holdExpired {
+				stopHold(time.Now())
+				if r.expirePressureHold(job, c, lastHoldReason) {
+					return false, false, nil
+				}
+				continue
 			}
 			if woke {
 				continue
@@ -763,6 +895,7 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 				job.mu.Lock()
 				if c.parked {
 					c.parked, c.ended = false, true
+					c.clearPressureHold()
 					job.mu.Unlock()
 					return false, false, nil
 				}
@@ -789,6 +922,40 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 	}
 }
 
+// expirePressureHold terminates queued continuations with an explicit E_BUSY
+// expiration reason once managedPressureHoldBudget is exhausted, and ends the
+// parked run so the provider process is not kept alive indefinitely under
+// sustained host memory pressure.
+func (r *ManagedRunner) expirePressureHold(job *managedJob, c *continuation, holdReason string) bool {
+	job.mu.Lock()
+	c.clearPressureHold()
+	if len(c.queued) == 0 || c.ended || c.unresolved {
+		job.mu.Unlock()
+		return false
+	}
+	msg := fmt.Sprintf("queued follow-up expired after bounded pressure hold (%s)", managedPressureHoldBudget)
+	if trimmed := strings.TrimSpace(holdReason); trimmed != "" {
+		msg += ": " + trimmed
+	}
+	expErr := &Error{
+		Code:      ErrBusy,
+		Message:   msg,
+		Retryable: true,
+	}
+	c.lastRefusal = expErr
+	c.lastRefusalRequestID = c.queued[0].id
+	c.parked, c.ended, c.queuePaused = false, true, false
+	queued := c.queued
+	c.queued = nil
+	job.mu.Unlock()
+	for _, req := range queued {
+		req.receipt.queued = false
+		req.receipt.finish(expErr)
+	}
+	appendNote(job, fmt.Sprintf("\n[queued follow-up expired: %s]\n", expErr.Message))
+	return true
+}
+
 // providerExitedWhileParked ends a parked run whose provider process is gone.
 // The last turn did complete, but the run cannot take another and nobody asked
 // for it to end, so it is recorded as failed with the cause, not as the clean
@@ -799,6 +966,7 @@ func (r *ManagedRunner) providerExitedWhileParked(job *managedJob, c *continuati
 	appendNote(job, "\n[the provider process exited while the run was parked between turns; no further follow-up can be taken]\n")
 	job.mu.Lock()
 	c.parked, c.ended, c.queuePaused = false, true, false
+	c.clearPressureHold()
 	select {
 	case req := <-c.requests:
 		req.receipt.finish(runEnded("the provider process exited before the follow-up was sent; nothing was sent"))

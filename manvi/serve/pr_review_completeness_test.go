@@ -259,9 +259,9 @@ func TestPRBlastParsesWalkCaveatsCompletenessEnvelopeAndFormatsUnavailableKinds(
 			map[string]any{"kind": "seed_no_inbound", "message": "1 seed has no inbound edges", "seed_count": 1},
 		},
 		"completeness_envelope": map[string]any{
-			"schema_version":   1,
+			"schema_version":   mapclient.CompletenessEnvelopeSchemaVersion,
 			"complete":         false,
-			"walk_incomplete":  true,
+			"walk_incomplete":  "depth_cap_reached",
 			"truncated":        false,
 			"stale":            false,
 			"degraded_reasons": []string{"depth_cap_reached"},
@@ -282,8 +282,8 @@ func TestPRBlastParsesWalkCaveatsCompletenessEnvelopeAndFormatsUnavailableKinds(
 	if !strings.Contains(gapsJoined, "seed_no_inbound") || !strings.Contains(gapsJoined, "1 seed has no inbound edges") {
 		t.Fatalf("expected walk_caveats in CoverageGaps, got %v", view.report.CoverageGaps)
 	}
-	if !strings.Contains(gapsJoined, "depth_cap_reached") {
-		t.Fatalf("expected completeness_envelope degraded_reasons in CoverageGaps, got %v", view.report.CoverageGaps)
+	if !strings.Contains(gapsJoined, "walk incomplete") || !strings.Contains(gapsJoined, "depth_cap_reached") {
+		t.Fatalf("expected v2 completeness_envelope walk_incomplete reason and degraded_reasons in CoverageGaps, got %v", view.report.CoverageGaps)
 	}
 
 	var b strings.Builder
@@ -295,6 +295,124 @@ func TestPRBlastParsesWalkCaveatsCompletenessEnvelopeAndFormatsUnavailableKinds(
 	if !strings.Contains(section, "impact_incomplete") || !strings.Contains(section, "git_unavailable") {
 		t.Fatalf("writePRImpactSection must list unavailable kinds:\n%s", section)
 	}
+}
+
+func TestParsePRBlastExtrasV2StringV1BoolAndMalformedJSON(t *testing.T) {
+	t.Run("v2_string_walk_incomplete_preserves_caveats_and_sanitizes_secret_paths", func(t *testing.T) {
+		raw := []byte(`{
+			"walk_caveats": [
+				{"kind": "isolated_seeds", "message": "2 seeds had no callers", "seed_count": 2},
+				{"kind": "secret_check", "message": "skipped config/.env during walk"}
+			],
+			"completeness_envelope": {
+				"schema_version": 2,
+				"complete": false,
+				"walk_incomplete": "budget_capped_at config/.env",
+				"truncated": true,
+				"stale": false,
+				"degraded_reasons": ["blast_impact_incomplete"]
+			}
+		}`)
+		incomplete, gaps := parsePRBlastExtras(raw, 0)
+		if !incomplete {
+			t.Fatalf("expected incomplete=true for v2 string walk_incomplete payload, got false (gaps=%v)", gaps)
+		}
+		joined := strings.Join(gaps, "\n")
+		for _, want := range []string{
+			"walk caveat (isolated_seeds): 2 seeds had no callers",
+			"walk caveat (secret_check): skipped [WITHHELD_SECRET_PATH] during walk",
+			"completeness envelope: walk incomplete: [WITHHELD_SECRET_PATH]",
+			"completeness envelope: truncated",
+			"completeness envelope degraded: blast_impact_incomplete",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("gaps missing %q; got:\n%s", want, joined)
+			}
+		}
+		if strings.Contains(joined, ".env") {
+			t.Errorf("secret path leaked into CoverageGaps:\n%s", joined)
+		}
+	})
+
+	t.Run("v2_string_walk_incomplete_surfaces_reason_text", func(t *testing.T) {
+		raw := []byte(`{
+			"completeness_envelope": {
+				"schema_version": 2,
+				"complete": false,
+				"walk_incomplete": "depth_cap_reached",
+				"truncated": false,
+				"stale": false,
+				"degraded_reasons": []
+			}
+		}`)
+		incomplete, gaps := parsePRBlastExtras(raw, 0)
+		if !incomplete {
+			t.Fatalf("expected incomplete=true, got false (gaps=%v)", gaps)
+		}
+		joined := strings.Join(gaps, "\n")
+		if !strings.Contains(joined, "completeness envelope: walk incomplete: depth_cap_reached") {
+			t.Errorf("expected surfaced walk_incomplete reason, got:\n%s", joined)
+		}
+	})
+
+	t.Run("legacy_v1_bool_walk_incomplete_remains_supported", func(t *testing.T) {
+		raw := []byte(`{
+			"walk_caveats": [{"kind": "seed_no_inbound", "message": "1 seed isolated"}],
+			"completeness_envelope": {
+				"schema_version": 1,
+				"complete": false,
+				"walk_incomplete": true,
+				"truncated": false,
+				"stale": false,
+				"degraded_reasons": ["legacy_cap"]
+			}
+		}`)
+		incomplete, gaps := parsePRBlastExtras(raw, 0)
+		if !incomplete {
+			t.Fatalf("expected incomplete=true for v1 boolean payload, got false (gaps=%v)", gaps)
+		}
+		joined := strings.Join(gaps, "\n")
+		if !strings.Contains(joined, "walk caveat (seed_no_inbound): 1 seed isolated") {
+			t.Errorf("expected walk_caveats preserved, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "completeness envelope: walk incomplete") {
+			t.Errorf("expected walk incomplete gap, got:\n%s", joined)
+		}
+		if !strings.Contains(joined, "completeness envelope degraded: legacy_cap") {
+			t.Errorf("expected degraded reason preserved, got:\n%s", joined)
+		}
+	})
+
+	t.Run("malformed_json_fails_closed_with_decode_coverage_gap", func(t *testing.T) {
+		incomplete, gaps := parsePRBlastExtras([]byte(`{"completeness_envelope": {not-valid-json`), 0)
+		if !incomplete {
+			t.Fatalf("expected incomplete=true on malformed JSON, got false (gaps=%v)", gaps)
+		}
+		if len(gaps) == 0 {
+			t.Fatalf("expected decode-failure coverage gap on malformed JSON, got empty gaps")
+		}
+		joined := strings.ToLower(strings.Join(gaps, "\n"))
+		if !strings.Contains(joined, "decode") {
+			t.Errorf("expected decode failure gap, got %v", gaps)
+		}
+	})
+
+	t.Run("v2_boolean_walk_incomplete_fails_closed_on_schema_violation", func(t *testing.T) {
+		raw := []byte(`{
+			"completeness_envelope": {
+				"schema_version": 2,
+				"complete": false,
+				"walk_incomplete": true
+			}
+		}`)
+		incomplete, gaps := parsePRBlastExtras(raw, 0)
+		if !incomplete {
+			t.Fatalf("expected incomplete=true when v2 envelope uses boolean walk_incomplete, got false (gaps=%v)", gaps)
+		}
+		if len(gaps) == 0 {
+			t.Fatalf("expected decode-failure coverage gap on v2 boolean walk_incomplete, got empty gaps")
+		}
+	})
 }
 
 type fakePathScopedDeadClient struct {

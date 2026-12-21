@@ -63,6 +63,18 @@ type sockFprog struct {
 // landlockABIProbe allows tests to override kernel Landlock ABI detection.
 var landlockABIProbe = probeKernelLandlockABI
 
+// landlockVersionSyscall invokes SYS_LANDLOCK_CREATE_RULESET with
+// LANDLOCK_CREATE_RULESET_VERSION. Replaced only in tests.
+var landlockVersionSyscall = func() (int, syscall.Errno) {
+	abi, _, errno := unix.Syscall(
+		unix.SYS_LANDLOCK_CREATE_RULESET,
+		0,
+		0,
+		landlockCreateRulesetVersion,
+	)
+	return int(abi), errno
+}
+
 // ProbeLandlockABI reports the kernel's Landlock ABI version and whether
 // Landlock LSM is active.
 func ProbeLandlockABI() (int, bool) {
@@ -70,30 +82,11 @@ func ProbeLandlockABI() (int, bool) {
 }
 
 func probeKernelLandlockABI() (int, bool) {
-	lsmBytes, err := os.ReadFile("/sys/kernel/security/lsm")
-	if err != nil {
+	abi, errno := landlockVersionSyscall()
+	if errno != 0 || abi < 1 {
 		return 0, false
 	}
-	found := false
-	for _, entry := range strings.Split(strings.TrimSpace(string(lsmBytes)), ",") {
-		if strings.TrimSpace(entry) == "landlock" {
-			found = true
-			break
-		}
-	}
-	if !found {
-		return 0, false
-	}
-	abi, _, errno := unix.Syscall(
-		unix.SYS_LANDLOCK_CREATE_RULESET,
-		0,
-		0,
-		landlockCreateRulesetVersion,
-	)
-	if errno != 0 || int(abi) < 1 {
-		return 0, false
-	}
-	return int(abi), true
+	return abi, true
 }
 
 func landlockHandledFS(abi int) (readRights, writeRights, fileMask uint64) {

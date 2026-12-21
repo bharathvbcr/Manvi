@@ -476,6 +476,10 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		if err != nil {
 			return err
 		}
+		if memguardSocket != "" {
+			memguardClient = serve.NewMemguardClient(memguardSocket, notes)
+			managed.SetMemguardClient(memguardClient)
+		}
 		if creditAuthProvider != nil {
 			managed.SetCreditAuthorizerProvider(creditAuthProvider)
 		}
@@ -493,6 +497,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	}
 	if memguardClient != nil {
 		resourceSteward.SetMemguardStatusSource(memguardClient.Status)
+		resourceSteward.SetMemguardTierSource(memguardClient.TierState)
 		resourceSteward.SetMemguardSnapshotSource(memguardClient.LatestSnapshot)
 	}
 	options := serve.Options{
