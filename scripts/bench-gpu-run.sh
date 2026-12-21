@@ -378,7 +378,7 @@ PY
 compare_args=(
   --tag "$TAG"
   --reference-config manvi
-  "${peer_excludes[@]}"
+  ${peer_excludes[@]+"${peer_excludes[@]}"}
   --json-out "$GATE_JSON"
 )
 if [[ "$PROVIDER" != "local" ]]; then
