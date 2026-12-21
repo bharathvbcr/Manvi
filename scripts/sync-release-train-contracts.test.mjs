@@ -81,6 +81,19 @@ test("syncSharedContracts propagates bumped @bharathvbcr/shared-contracts across
         }),
       /expected contracts_manifest_digest/,
     );
+
+    // Verify fail-closed, with nothing written, when the golden vectors are
+    // missing upstream or package.json disagrees with the manifest.
+    const before = fs.readFileSync(path.join(consumer, "manvi/serve/contract_manifest.json"));
+    const goldenPath = path.join(upstream, "protocols/schema-versions/compat-golden-vectors.json");
+    const golden = fs.readFileSync(goldenPath);
+    fs.rmSync(goldenPath);
+    assert.throws(() => syncSharedContracts({ root: consumer, upstreamDir: upstream }), /missing protocols\/schema-versions\/compat-golden-vectors\.json/);
+    fs.writeFileSync(goldenPath, golden);
+    upPkg.version = "1.0.2";
+    fs.writeFileSync(upPkgPath, `${JSON.stringify(upPkg, null, 2)}\n`);
+    assert.throws(() => syncSharedContracts({ root: consumer, upstreamDir: upstream }), /package\.json version 1\.0\.2 differs/);
+    assert.deepEqual(fs.readFileSync(path.join(consumer, "manvi/serve/contract_manifest.json")), before);
   } finally {
     fs.rmSync(upstream, { recursive: true, force: true });
     fs.rmSync(consumer, { recursive: true, force: true });

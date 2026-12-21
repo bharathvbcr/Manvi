@@ -43,10 +43,10 @@ func resolveLiveDevCouncilBinary(t *testing.T, name, envKey string) string {
 }
 
 // TestDoctorLiveRealCompatAndCompanionBinaries exercises manvi doctor against
-// real compiled dc-compat, devmap, and dcstore binaries without stubbing
-// DC_COMPAT_BINARY. It verifies that Manvi's embedded contract manifest digest
-// matches the real dc-compat binary and that doctor reports healthy companion
-// verification.
+// real compiled dc-compat, devmap, and dcstore binaries. The real dc-compat is
+// named through DC_COMPAT_BINARY, the only way Manvi consults it, so every
+// verdict must pass both the in-process verifier and the real dc-compat, whose
+// reported manifest digest must match the one Manvi pins.
 func TestDoctorLiveRealCompatAndCompanionBinaries(t *testing.T) {
 	dcCompat := resolveLiveDevCouncilBinary(t, "dc-compat", "DC_LIVE_DC_COMPAT_BIN")
 	devmap := resolveLiveDevCouncilBinary(t, "devmap", "DC_LIVE_DEVMAP_BIN")
@@ -59,9 +59,9 @@ func TestDoctorLiveRealCompatAndCompanionBinaries(t *testing.T) {
 		t.Skipf("skipping live contract test (real dc-compat/devmap/dcstore binaries not found; set DC_LIVE_REQUIRE_BINARIES=1 to require)")
 	}
 
-	// Ensure DC_COMPAT_BINARY is unset so resolveCompatBinary finds the real
-	// dc-compat on PATH without any test stub.
-	t.Setenv(envCompatBinary, "")
+	// Name the real dc-compat explicitly: Manvi never looks dc-compat up on
+	// PATH, so this is what makes it a second, independent verifier here.
+	t.Setenv(envCompatBinary, dcCompat)
 	pathDirs := []string{
 		filepath.Dir(dcCompat),
 		filepath.Dir(devmap),

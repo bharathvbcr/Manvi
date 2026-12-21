@@ -12,6 +12,10 @@ import (
 //go:embed contract_manifest.json
 var embeddedContractManifest []byte
 
+// EmbeddedSchemaVersionsJSON is DevCouncil's schema-versions/v1.json, synced
+// byte-for-byte from packages/shared-contracts (scripts/check-contracts.mjs
+// enforces it). The in-process companion verifier reads its expectations here.
+//
 //go:embed schema_versions_v1.json
 var EmbeddedSchemaVersionsJSON []byte
 
@@ -30,12 +34,15 @@ var ContractPackageVersion string
 // contracts manifest embedded into this binary at build time.
 var ContractManifestDigest string
 
-// SchemaVersionsDigest is the canonical SHA-256 digest of the embedded
-// schema-versions/v1.json file, verified against contract_manifest.json at init.
+// SchemaVersionsDigest is the SHA-256 hex digest computed from the embedded
+// schema_versions_v1.json bytes. It is a measurement, not a pin: the companion
+// verifier compares it against CompatManifestDigest and refuses on mismatch.
 var SchemaVersionsDigest string
 
 // CompatManifestDigest is the pinned SHA-256 hex digest of
-// schema-versions/v1.json derived from the embedded contract manifest.
+// schema-versions/v1.json, taken from the `files` entry of the embedded
+// shared-contracts manifest (contract_manifest.json), never from the bytes it
+// pins.
 var CompatManifestDigest string
 
 func isSHA256Hex(s string) bool {
@@ -61,23 +68,19 @@ func init() {
 	if version == "" || digest == "" {
 		panic("serve: embedded contract_manifest.json must declare non-empty version and digest")
 	}
-	expectedV1Digest := strings.TrimSpace(m.Files["schema-versions/v1.json"])
-	if !isSHA256Hex(expectedV1Digest) {
-		panic(fmt.Sprintf("serve: embedded contract_manifest.json has invalid schema-versions/v1.json digest %q", expectedV1Digest))
+	compatDigest := strings.TrimSpace(m.Files["schema-versions/v1.json"])
+	if !isSHA256Hex(compatDigest) {
+		panic(fmt.Sprintf("serve: embedded contract_manifest.json has invalid schema-versions/v1.json digest %q", compatDigest))
 	}
 	sum := sha256.Sum256(EmbeddedSchemaVersionsJSON)
-	actualV1Digest := hex.EncodeToString(sum[:])
-	if actualV1Digest != expectedV1Digest {
-		panic(fmt.Sprintf("serve: embedded schema_versions_v1.json sha256=%s does not match contract_manifest.json=%s", actualV1Digest, expectedV1Digest))
-	}
+	SchemaVersionsDigest = hex.EncodeToString(sum[:])
 	if ContractPackageVersion == "" {
 		ContractPackageVersion = version
 	}
 	if ContractManifestDigest == "" {
 		ContractManifestDigest = digest
 	}
-	SchemaVersionsDigest = actualV1Digest
 	if CompatManifestDigest == "" {
-		CompatManifestDigest = actualV1Digest
+		CompatManifestDigest = compatDigest
 	}
 }

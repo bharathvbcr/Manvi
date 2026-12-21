@@ -3,13 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -17,15 +18,85 @@ import (
 )
 
 const (
+	// compatProtocolVersion is the pinned dc-compat JSON-on-stdio wire
+	// version, checked only when DC_COMPAT_BINARY names an external verifier.
+	compatProtocolVersion = 1
+
+	// envCompatBinary names an external DevCouncil dc-compat to consult in
+	// addition to the in-process verifier. It is never looked up on PATH.
 	envCompatBinary      = "DC_COMPAT_BINARY"
 	compatProbeBudget    = 5 * time.Second
 	compatProbeOutputCap = 512 * 1024
+	// compatProbeWaitDelay bounds how long a probe waits for its output pipes
+	// after the child exits or is killed, so a grandchild that inherited them
+	// cannot hold doctor past its deadline.
+	compatProbeWaitDelay = time.Second
+)
+
+// Named reasons the compatibility verifier refuses with. Each appears verbatim
+// in the refusal text so doctor output and logs say which check failed.
+const (
+	compatReasonManifestUnreadable     = "manifest_unreadable"
+	compatReasonManifestSchemaUnknown  = "manifest_schema_unknown"
+	compatReasonManifestDigestMismatch = "manifest_digest_mismatch"
+	compatReasonCompanionMissing       = "companion_missing"
+	compatReasonUnknownCompanion       = "unknown_companion"
+	compatReasonVerifierOverride       = "verifier_override_refused"
 )
 
 // compatManifestDigest is the pinned SHA-256 hex digest of
 // schema-versions/v1.json, derived at initialization time from the embedded
 // @bharathvbcr/shared-contracts manifest (manvi/serve/contract_manifest.json).
+// The embedded manifest bytes must hash to it before any verdict is trusted.
 var compatManifestDigest = serve.CompatManifestDigest
+
+// compatManifestJSON is the schema manifest the in-process verifier reads.
+// A variable rather than a direct reference so tests can substitute an
+// unreadable or tampered manifest and watch the verifier refuse.
+var compatManifestJSON = serve.EmbeddedSchemaVersionsJSON
+
+// compatRefusal is a verifier-level refusal: no verdict about the companion
+// can be trusted, so doctor reports it failed closed.
+type compatRefusal struct {
+	Reason string
+	Detail string
+}
+
+func (e *compatRefusal) Error() string {
+	return fmt.Sprintf("compatibility verifier refused (%s): %s", e.Reason, e.Detail)
+}
+
+func refuseCompat(reason, format string, args ...any) error {
+	return &compatRefusal{Reason: reason, Detail: fmt.Sprintf(format, args...)}
+}
+
+type compatVersionReply struct {
+	OK              bool   `json:"ok"`
+	ID              string `json:"id"`
+	Component       string `json:"component"`
+	Version         string `json:"version"`
+	ProtocolVersion int    `json:"protocol_version"`
+	ManifestDigest  string `json:"manifest_digest"`
+}
+
+type compatCheckRequest struct {
+	ProtocolVersion int                  `json:"protocol_version"`
+	TimeoutMS       int64                `json:"timeout_ms,omitempty"`
+	Binaries        []compatBinaryTarget `json:"binaries"`
+}
+
+type compatBinaryTarget struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type compatCheckResponse struct {
+	OK              bool                 `json:"ok"`
+	ProtocolVersion int                  `json:"protocol_version"`
+	ManifestDigest  string               `json:"manifest_digest"`
+	VerifierVersion string               `json:"verifier_version"`
+	Results         []compatBinaryResult `json:"results"`
+}
 
 var requiredDCGrepCapabilities = []string{
 	"fixed_strings",
@@ -82,15 +153,43 @@ func embeddedManifestDigest() string {
 	return serve.SchemaVersionsDigest
 }
 
-func parseEmbeddedManifestSchemas() (*manifestSchemas, error) {
-	return parseManifestSchemas(serve.EmbeddedSchemaVersionsJSON)
+// loadVerifiedManifest returns the schema expectations every verdict is
+// judged against, refusing by name when the embedded manifest is empty or
+// unparsable, does not hash to the pinned digest, or lacks a schema key this
+// verifier needs. The digest is checked before the bytes are parsed, so a
+// tampered manifest is never read.
+func loadVerifiedManifest() (*manifestSchemas, error) {
+	raw := compatManifestJSON
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, refuseCompat(compatReasonManifestUnreadable, "embedded schema-versions/v1.json is empty")
+	}
+	sum := sha256.Sum256(raw)
+	if got := hex.EncodeToString(sum[:]); got != compatManifestDigest {
+		return nil, refuseCompat(compatReasonManifestDigestMismatch,
+			"embedded schema-versions/v1.json sha256=%s does not match the digest %s pinned by the shared-contracts manifest; rebuild manvi from a synced checkout",
+			got, compatManifestDigest)
+	}
+	return parseManifestSchemas(raw)
 }
 
 func parseManifestSchemas(raw []byte) (*manifestSchemas, error) {
 	var top map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &top); err != nil {
-		return nil, fmt.Errorf("invalid embedded schema-versions manifest JSON: %w", err)
+	if err := json.Unmarshal(raw, &top); err != nil || top == nil {
+		if err == nil {
+			err = errors.New("not a JSON object")
+		}
+		return nil, refuseCompat(compatReasonManifestUnreadable, "schema-versions/v1.json is not valid JSON: %v", err)
 	}
+	m, err := readManifestSchemas(top)
+	if err != nil {
+		return nil, refuseCompat(compatReasonManifestSchemaUnknown, "%v", err)
+	}
+	return m, nil
+}
+
+// readManifestSchemas reads every expectation the verifier enforces; a key
+// that is absent or of the wrong type is a schema this verifier does not know.
+func readManifestSchemas(top map[string]json.RawMessage) (*manifestSchemas, error) {
 	getGroupField := func(group, key string) (json.RawMessage, error) {
 		rawGroup, ok := top[group]
 		if !ok {
@@ -410,6 +509,7 @@ func runJSONProbe(ctx context.Context, bin string, neutralDir string, args ...st
 
 	cmd := exec.CommandContext(probeCtx, bin, args...)
 	cmd.Dir = neutralDir
+	cmd.WaitDelay = compatProbeWaitDelay
 	stdout := &boundedBuffer{limit: compatProbeOutputCap}
 	stderr := &boundedBuffer{limit: compatProbeOutputCap}
 	cmd.Stdout = stdout
@@ -453,13 +553,60 @@ func runJSONProbe(ctx context.Context, bin string, neutralDir string, args ...st
 }
 
 // verifyCompanionBinary evaluates companion binary handshake compatibility
-// directly against the embedded @bharathvbcr/shared-contracts schema manifest
-// without requiring an external `dc-compat` binary on PATH.
+// in-process against the embedded @bharathvbcr/shared-contracts schema
+// manifest, after proving that manifest hashes to the pinned digest. No
+// dc-compat is looked up on PATH. When DC_COMPAT_BINARY names one, it is run as
+// well, under every check main applied to it, and its verdict can only withhold
+// trust: the companion is accepted only when both verifiers accept it, and when
+// dc-compat refuses, its verdict is the one reported.
+//
+// A non-nil error means no verdict could be trusted; a result with OK false is
+// a verdict against the companion. Both refuse.
 func verifyCompanionBinary(ctx context.Context, name, binaryPath string) (*compatBinaryResult, error) {
-	manifest, err := parseEmbeddedManifestSchemas()
+	manifest, err := loadVerifiedManifest()
 	if err != nil {
 		return nil, err
 	}
+	res := verifyCompanionInProcess(ctx, name, binaryPath, manifest)
+
+	override := strings.TrimSpace(os.Getenv(envCompatBinary))
+	if override == "" {
+		return res, nil
+	}
+	external, err := verifyViaDCCompat(ctx, override, name, binaryPath)
+	if err != nil {
+		return nil, refuseCompat(compatReasonVerifierOverride, "%s=%s: %v", envCompatBinary, override, err)
+	}
+	if !external.OK {
+		return external, nil
+	}
+	return res, nil
+}
+
+// resolveCompanionPath reports why a companion cannot be run before any probe
+// spawns it: no path, a path that does not exist or is a directory, or a bare
+// name that is not on PATH.
+func resolveCompanionPath(binaryPath string) error {
+	if strings.TrimSpace(binaryPath) == "" {
+		return errors.New("no binary path supplied")
+	}
+	if !strings.ContainsRune(binaryPath, os.PathSeparator) && !strings.ContainsRune(binaryPath, '/') {
+		if _, err := exec.LookPath(binaryPath); err != nil {
+			return fmt.Errorf("%q is not on PATH", binaryPath)
+		}
+		return nil
+	}
+	info, err := os.Stat(binaryPath)
+	if err != nil {
+		return fmt.Errorf("%s: %v", binaryPath, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%s is a directory", binaryPath)
+	}
+	return nil
+}
+
+func verifyCompanionInProcess(ctx context.Context, name, binaryPath string, manifest *manifestSchemas) *compatBinaryResult {
 	kind, ok := canonicalBinaryKind(name)
 	if !ok {
 		return &compatBinaryResult{
@@ -471,39 +618,132 @@ func verifyCompanionBinary(ctx context.Context, name, binaryPath string) (*compa
 			Reported:      map[string]any{},
 			Mismatches:    []compatFieldMismatch{},
 			MissingFields: []string{},
-			Detail:        fmt.Sprintf("unknown companion binary type %q", name),
+			Detail:        fmt.Sprintf("%s: unknown companion binary type %q", compatReasonUnknownCompanion, name),
 			Remediation:   "Pass a supported companion binary name (devmap, dcstore, dcverify, dcgrep, devcouncil, manvi-desktop, bank).",
-		}, nil
+		}
 	}
+	expected := expectedMapFor(kind, manifest)
 
-	if strings.TrimSpace(binaryPath) == "" {
-		return unavailableResult(name, binaryPath, expectedMapFor(kind, manifest), fmt.Sprintf("no binary path supplied for %s", name), remediationFor(kind)), nil
+	if err := resolveCompanionPath(binaryPath); err != nil {
+		return unavailableResult(name, binaryPath, expected, fmt.Sprintf("%s: %s binary cannot be run: %v", compatReasonCompanionMissing, name, err), remediationFor(kind))
 	}
 
 	neutralDir, err := os.MkdirTemp("", "dc-compat-probe-*")
 	if err != nil {
-		return nil, fmt.Errorf("failed to create neutral temp dir: %w", err)
+		return unavailableResult(name, binaryPath, expected, fmt.Sprintf("failed to create neutral temp dir: %v", err), remediationFor(kind))
 	}
 	defer func() { _ = os.RemoveAll(neutralDir) }()
 
 	switch kind {
 	case "devmap":
-		return checkDevMapCompat(ctx, name, binaryPath, manifest, neutralDir), nil
+		return checkDevMapCompat(ctx, name, binaryPath, manifest, neutralDir)
 	case "dcstore":
-		return checkDCStoreCompat(ctx, name, binaryPath, manifest, neutralDir), nil
+		return checkDCStoreCompat(ctx, name, binaryPath, manifest, neutralDir)
 	case "dcverify":
-		return checkDCVerifyCompat(ctx, name, binaryPath, manifest, neutralDir), nil
+		return checkDCVerifyCompat(ctx, name, binaryPath, manifest, neutralDir)
 	case "dcgrep":
-		return checkDCGrepCompat(ctx, name, binaryPath, manifest, neutralDir), nil
+		return checkDCGrepCompat(ctx, name, binaryPath, manifest, neutralDir)
 	case "devcouncil":
-		return checkDevCouncilCompat(ctx, name, binaryPath, manifest, neutralDir), nil
+		return checkDevCouncilCompat(ctx, name, binaryPath, manifest, neutralDir)
 	case "manvi-desktop":
-		return checkManviDesktopCompat(ctx, name, binaryPath, manifest, neutralDir), nil
+		return checkManviDesktopCompat(ctx, name, binaryPath, manifest, neutralDir)
 	case "bank":
-		return checkBankCompat(ctx, name, binaryPath, manifest, neutralDir), nil
+		return checkBankCompat(ctx, name, binaryPath, manifest, neutralDir)
 	default:
-		return unavailableResult(name, binaryPath, map[string]any{}, fmt.Sprintf("unsupported binary %q", name), remediationFor(kind)), nil
+		return unavailableResult(name, binaryPath, map[string]any{}, fmt.Sprintf("%s: unsupported binary %q", compatReasonUnknownCompanion, name), remediationFor(kind))
 	}
+}
+
+// runDCCompat runs the external verifier named by DC_COMPAT_BINARY in a
+// neutral directory under the probe budget and output cap.
+func runDCCompat(ctx context.Context, bin string, stdin []byte, args ...string) ([]byte, error) {
+	runCtx, cancel := context.WithTimeout(ctx, compatProbeBudget)
+	defer cancel()
+
+	cmd := exec.CommandContext(runCtx, bin, args...)
+	cmd.Dir = os.TempDir()
+	cmd.WaitDelay = compatProbeWaitDelay
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	stdout := &boundedBuffer{limit: compatProbeOutputCap}
+	stderr := &boundedBuffer{limit: compatProbeOutputCap}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	err := cmd.Run()
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		return nil, fmt.Errorf("`dc-compat %s` timed out after %s", strings.Join(args, " "), compatProbeBudget)
+	}
+	if stdout.overflow || stderr.overflow {
+		return nil, fmt.Errorf("`dc-compat %s` output exceeded %d byte cap", strings.Join(args, " "), compatProbeOutputCap)
+	}
+	if err != nil {
+		msg := strings.TrimSpace(stderr.buf.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.buf.String())
+		}
+		if msg == "" {
+			msg = err.Error()
+		}
+		return nil, fmt.Errorf("`dc-compat %s` failed: %s", strings.Join(args, " "), msg)
+	}
+	return bytes.TrimSpace(stdout.buf.Bytes()), nil
+}
+
+// verifyViaDCCompat applies every check main applied to a dc-compat verifier
+// (identity, wire protocol and manifest digest on `--version` and on the
+// response, exactly one result), and additionally requires that result to be
+// about the binary that was asked about.
+func verifyViaDCCompat(ctx context.Context, bin, name, binaryPath string) (*compatBinaryResult, error) {
+	raw, err := runDCCompat(ctx, bin, nil, "--version")
+	if err != nil {
+		return nil, err
+	}
+	var reply compatVersionReply
+	if err := json.Unmarshal(raw, &reply); err != nil {
+		return nil, fmt.Errorf("`dc-compat --version` returned invalid JSON: %v", err)
+	}
+	if !reply.OK || (reply.ID != "dc-compat" && reply.Component != "dc-compat") {
+		return nil, fmt.Errorf("`dc-compat --version` reported unexpected identity %q", reply.ID)
+	}
+	if reply.ProtocolVersion != compatProtocolVersion {
+		return nil, fmt.Errorf("stale `dc-compat` verifier: protocol_version=%d, expected=%d; update dc-compat", reply.ProtocolVersion, compatProtocolVersion)
+	}
+	if reply.ManifestDigest != compatManifestDigest {
+		return nil, fmt.Errorf("stale `dc-compat` verifier: manifest_digest=%q, expected=%q; update dc-compat to match DevCouncil v1.json", reply.ManifestDigest, compatManifestDigest)
+	}
+
+	reqBytes, err := json.Marshal(compatCheckRequest{
+		ProtocolVersion: compatProtocolVersion,
+		TimeoutMS:       int64(compatProbeBudget / time.Millisecond),
+		Binaries:        []compatBinaryTarget{{Name: name, Path: binaryPath}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("marshal dc-compat request: %w", err)
+	}
+	raw, err = runDCCompat(ctx, bin, reqBytes, "check")
+	if err != nil {
+		return nil, err
+	}
+	var resp compatCheckResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return nil, fmt.Errorf("`dc-compat check` returned invalid JSON: %v", err)
+	}
+	if resp.ProtocolVersion != compatProtocolVersion {
+		return nil, fmt.Errorf("stale `dc-compat` response: protocol_version=%d, expected=%d", resp.ProtocolVersion, compatProtocolVersion)
+	}
+	if resp.ManifestDigest != compatManifestDigest {
+		return nil, fmt.Errorf("stale `dc-compat` response: manifest_digest=%q, expected=%q", resp.ManifestDigest, compatManifestDigest)
+	}
+	if len(resp.Results) != 1 {
+		return nil, fmt.Errorf("`dc-compat check` returned %d results for %s (expected 1)", len(resp.Results), name)
+	}
+	got := resp.Results[0]
+	if got.Name != name || got.Path != binaryPath {
+		return nil, fmt.Errorf("`dc-compat check` answered for %s at %q, not %s at %q", got.Name, got.Path, name, binaryPath)
+	}
+	return &got, nil
 }
 
 func checkDevMapCompat(ctx context.Context, name, binPath string, m *manifestSchemas, neutralDir string) *compatBinaryResult {
@@ -896,6 +1136,3 @@ func formatCompatDiagnostics(res *compatBinaryResult) []string {
 	}
 	return lines
 }
-
-// Keep strconv referenced if needed for numeric formatting parity.
-var _ = strconv.FormatInt

@@ -40,6 +40,15 @@ func TestEmbeddedContractManifestMatchesSharedPackage(t *testing.T) {
 	if CompatManifestDigest != wantCompatDigest {
 		t.Fatalf("CompatManifestDigest = %q, want %q", CompatManifestDigest, wantCompatDigest)
 	}
+	if CompatManifestDigest != m.Files["schema-versions/v1.json"] {
+		t.Fatalf("CompatManifestDigest = %q is not the manifest's pinned schema-versions/v1.json digest %q", CompatManifestDigest, m.Files["schema-versions/v1.json"])
+	}
+	if !bytes.Equal(EmbeddedSchemaVersionsJSON, v1Bytes) {
+		t.Fatalf("manvi/serve/schema_versions_v1.json differs from %s", v1Path)
+	}
+	if SchemaVersionsDigest != CompatManifestDigest {
+		t.Fatalf("SchemaVersionsDigest = %q, want the pinned %q", SchemaVersionsDigest, CompatManifestDigest)
+	}
 }
 
 func TestHelloReportsContractVersionAndDigest(t *testing.T) {
