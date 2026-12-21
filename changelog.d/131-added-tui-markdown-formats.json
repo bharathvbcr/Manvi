@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "TUI replies draw more of Markdown: headings to level six, task lists, nested quotes and callouts, code blocks inside lists and quotes, tilde and longer fences, underscore emphasis, markup inside markup, multi-backtick code, images, footnotes, bare addresses, `<br>`, `<kbd>`, `<sub>`, `<sup>`, `<details>`, HTML entities and backslash escapes. A link to a file, or one whose label is a different address, shows where it goes."
+}

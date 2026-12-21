@@ -172,9 +172,20 @@ func TestMDLinesFitThePaneAndOnlyAFenceChangesState(t *testing.T) {
 		}
 		width := 8 + rng.Intn(120)
 		var st mdState
+		openRun := 0
 		for _, raw := range strings.Split(b.String(), "\n") {
 			wasCode := st.inCode
-			fence := strings.HasPrefix(strings.TrimSpace(raw), "```")
+			// A fence opens on three or more backticks with none after them, and
+			// closes on at least as many with nothing after them.
+			trimmed := strings.TrimSpace(raw)
+			info := strings.TrimLeft(trimmed, "`")
+			run := len(trimmed) - len(info)
+			fence := run >= 3 && !strings.Contains(info, "`")
+			if wasCode {
+				fence = run >= openRun && info == ""
+			} else if fence {
+				openRun = run
+			}
 			rows := st.line(nil, raw, th, width)
 			for _, r := range rows {
 				if r.Width() > width {
@@ -719,6 +730,13 @@ func TestInlineScannerLinearTime(t *testing.T) {
 		{"double_tildes", strings.Repeat("~~", 20000) + "x"},
 		{"nested_links_unclosed", strings.Repeat("[a](", 20000)},
 		{"nested_links_space", strings.Repeat("[a](", 20000) + " "},
+		{"underscores", strings.Repeat("_a ", 20000)},
+		{"tags", strings.Repeat("<b>", 20000)},
+		{"nested_tags", strings.Repeat("<b><i><u><s>", 5000) + "x</s></u></i></b>"},
+		{"addresses", strings.Repeat("https://a", 20000)},
+		{"backtick_runs", strings.Repeat("` `` ``` ```` ", 5000)},
+		{"dollars", strings.Repeat("$a ", 20000)},
+		{"math_opens", strings.Repeat(`\(`, 20000)},
 	} {
 		line, _, _ := scanInlineSpans(tc.s, th, base, true)
 		if len(line) == 0 {

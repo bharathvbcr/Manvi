@@ -19,39 +19,33 @@ type codeBlock struct {
 // extractCodeBlocks only inspects standalone commands outside fenced blocks.
 func extractCodeBlocks(text string) []codeBlock {
 	var blocks []codeBlock
-	inFence := false
-	lang := ""
+	var st mdState
 	var cur []string
 	lines := strings.Split(text, "\n")
 	fenceIndex := 0
 	for i := 0; i < len(lines); i++ {
 		raw := lines[i]
 		trimmed := strings.TrimSpace(raw)
-		if strings.HasPrefix(trimmed, "```") {
-			if !inFence {
-				inFence = true
-				lang = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(trimmed, "```")))
-				cur = cur[:0]
-			} else {
-				fenceIndex++
-				blocks = append(blocks, codeBlock{
-					Index: fenceIndex,
-					Lang:  lang,
-					Code:  strings.Join(cur, "\n"),
-				})
-				inFence = false
-				lang = ""
-				cur = cur[:0]
-			}
+		switch st.stepFence(raw) {
+		case fenceOpen:
+			cur = cur[:0]
+			continue
+		case fenceClose:
+			fenceIndex++
+			blocks = append(blocks, codeBlock{
+				Index: fenceIndex,
+				Lang:  st.lang,
+				Code:  strings.Join(cur, "\n"),
+			})
 			continue
 		}
-		if inFence {
-			cur = append(cur, raw)
+		if st.inCode {
+			cur = append(cur, st.dedent(raw))
 		} else if strings.HasPrefix(trimmed, "ssh ") && len(text) <= maxPasteBytes {
 			start := i
 			for i+1 < len(lines) {
 				next := strings.TrimSpace(lines[i+1])
-				if next == "" || strings.HasPrefix(next, "```") || strings.HasPrefix(next, "ssh ") {
+				if next == "" || st.fence(next) != fenceNone || strings.HasPrefix(next, "ssh ") {
 					break
 				}
 				i++
