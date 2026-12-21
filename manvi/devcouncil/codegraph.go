@@ -498,7 +498,7 @@ func extendedKindEnumJSON() string {
 // profiles where it is already short of options (see profile_test.go). Where
 // the extended tool is offered its own schema lists these kinds, and under
 // dynamic loading the agent loop answers a call to it with the activation hint.
-const extendedKindsElsewhere = "Extended operations (blast, suspects, clones, dead and others) are not kinds of this tool; " +
+const extendedKindsElsewhere = "Extended graph operations are not kinds of this tool; " +
 	"they run on a separate code-graph tool, offered only in some tool profiles"
 
 // codeKindValidationError returns an OnValidationError hook that detects when

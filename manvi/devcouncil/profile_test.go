@@ -5,6 +5,7 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -208,7 +209,14 @@ func TestTheCoreProfileHasARouteOutOfEveryRefusal(t *testing.T) {
 // the kinds devcouncil_code does run.
 func TestCodeGraphRoutingNamesOnlyToolsTheCoreProfileOffers(t *testing.T) {
 	f := newFixture(t)
-	f.reg.deps.Map = devmap.New(writeScript(t, t.TempDir(), "devmap", "exit 1\n"), f.root)
+	// The navigator only has to be reachable for the tools to be registered;
+	// nothing here runs it, because an extended kind is refused by the schema
+	// before the handler is reached.
+	devmapBin := filepath.Join(t.TempDir(), "devmap")
+	if err := os.WriteFile(devmapBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil { // #nosec G306 -- test executable
+		t.Fatal(err)
+	}
+	f.reg.deps.Map = devmap.New(devmapBin, f.root)
 	f.reopenSession()
 	core := coreNames(f)
 	every := allNames(f)
