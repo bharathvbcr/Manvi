@@ -660,6 +660,11 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		}
 		head := e.resultHead(th)
 		text := e.text()
+		if e.under || ev.Demoted != "" {
+			if bodyText, _, ok := ui.StripAdvisorySuffix(text); ok {
+				text = bodyText
+			}
+		}
 		// What a failed call printed is set in from the calls around it behind
 		// a rule in the failure colour. Flush with them and in the text colour,
 		// each line of it read as one more row of the transcript: a "FAIL" under
@@ -699,7 +704,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			if len(head) > 0 {
 				add(head.Truncate(body))
 			}
-			rows, hidden := e.preview(th, inner, plain)
+			rows, hidden := e.preview(text, th, inner, plain)
 			for _, l := range rows {
 				add(quote(l))
 			}
@@ -739,7 +744,51 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		if ev.Rule != "" && ev.Severity != "" {
 			note += " (" + ev.Severity + ")"
 		}
-		out = append(out, trailed(render.WrapText(ev.Text, body, th.Status(e.Status())), note, th, body)...)
+		if isAdvisoryDemotion(e) {
+			dot := "  " + g.Dot + " "
+			allowed := "allowed by " + ev.Demoted
+			st := th.Status(e.Status())
+			var hdr render.Line
+			switch {
+			case e.Folded:
+				hdr = render.Styled(g.Collapsed+" ", th.Subtle())
+				if note != "" {
+					hdr = hdr.Append(note, st).Append(dot, th.Subtle())
+				}
+				hdr = hdr.Append(allowed, th.Subtle())
+				out = append(out, hdr.Wrap(body)...)
+			case !e.Foldable:
+				if trimmed := strings.TrimSpace(ev.Text); trimmed != "" {
+					hdr = render.Styled(trimmed, st)
+					if note != "" {
+						hdr = hdr.Append(dot, th.Subtle()).Append(note, th.Subtle())
+					}
+					hdr = hdr.Append(dot, th.Subtle()).Append(allowed, th.Subtle())
+				} else {
+					if note != "" {
+						hdr = render.Styled(note, st).Append(dot, th.Subtle())
+					}
+					hdr = hdr.Append(allowed, th.Subtle())
+				}
+				out = append(out, hdr.Wrap(body)...)
+			default:
+				hdr = render.Styled(g.Expanded+" ", th.Subtle())
+				if note != "" {
+					hdr = hdr.Append(note, st).Append(dot, th.Subtle())
+				}
+				hdr = hdr.Append(allowed, th.Subtle())
+				out = append(out, hdr.Wrap(body)...)
+				if strings.TrimSpace(ev.Text) != "" {
+					addCapped(ev.Text, th.Muted())
+				}
+			}
+			break
+		}
+		shown, rest := capRendered(ev.Text)
+		out = append(out, trailed(render.WrapText(shown, body, th.Status(e.Status())), note, th, body)...)
+		if rest != "" {
+			addWrapped(omittedMarker(rest), th.Subtle())
+		}
 		if ev.Severity == "hard" {
 			addWrapped("this rule is never grantable; change the approach", th.Subtle())
 		}
@@ -821,7 +870,7 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 	addWrapped := func(text string, s render.Style) {
 		out = append(out, render.WrapText(text, body, s)...)
 	}
-	if ev.Demoted != "" {
+	if ev.Demoted != "" && !isAdvisoryDemotion(e) {
 		addWrapped(fmt.Sprintf("%s would have blocked this — allowed by %s", ev.Rule, ev.Demoted),
 			th.Status(StatusGranted))
 	}
@@ -899,8 +948,8 @@ func beyondPosture(posture string, weak []string) []string {
 // what came back, and one that failed keeps the head of what it printed.
 func (e *Entry) summarized() bool {
 	switch e.Event.Kind {
-	case ui.KindToolStart, ui.KindToolResult, ui.KindNotice, ui.KindReport:
-		// A notice, report, or foldable tool call folds its detail alone; see build.
+	case ui.KindToolStart, ui.KindToolResult, ui.KindNotice, ui.KindReport, ui.KindPolicy:
+		// A notice, report, policy notice, or foldable tool call folds its detail alone; see build.
 		return false
 	}
 	return e.Folded
@@ -1066,9 +1115,9 @@ const (
 // Only the head is laid out. The text handed to the wrapper is bounded by what
 // the preview can show, so a result that is one line of several megabytes costs
 // a few rows' worth of work rather than all of it.
-func (e *Entry) preview(th Theme, body int, plain render.Style) (rows []render.Line, hidden string) {
+func (e *Entry) preview(text string, th Theme, body int, plain render.Style) (rows []render.Line, hidden string) {
 	limit := previewErrLines
-	head, more, clipped := previewHead(e.text(), limit, body)
+	head, more, clipped := previewHead(text, limit, body)
 	rows = renderPre(head, th, body, plain)
 	if len(rows) > limit {
 		rows, clipped = rows[:limit], true

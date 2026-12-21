@@ -21,15 +21,16 @@ type workCapsule struct {
 	start int // first entry index in Scrollback.entries (inclusive)
 	end   int // last entry index (exclusive)
 
-	thoughts  int
-	reads     int
-	edits     int
-	runs      int
-	searches  int
-	other     int
-	added     int
-	removed   int
-	subagents []string
+	thoughts   int
+	reads      int
+	edits      int
+	runs       int
+	searches   int
+	other      int
+	advisories int
+	added      int
+	removed    int
+	subagents  []string
 
 	running      bool
 	runningLabel string
@@ -44,12 +45,28 @@ func isSafetyPinnedStatus(st StatusKind) bool {
 	return st == StatusBlock || st == StatusGranted || st == StatusDegraded || st == StatusWarn
 }
 
+// isAdvisoryDemotion reports whether e is a purely advisory/demoted policy
+// notice (Demoted set, no grant, no degraded checks, no weakened settings).
+// These are summarized as a count on the work capsule header rather than pinned
+// individually beneath collapsed work runs.
+func isAdvisoryDemotion(e *Entry) bool {
+	if e == nil || e.Event.Kind != ui.KindPolicy {
+		return false
+	}
+	ev := e.Event
+	return ev.Demoted != "" && ev.GrantID == "" && len(ev.Degraded) == 0 && len(ev.Weakened) == 0
+}
+
 // isEntryPinned reports whether an entry must remain visible even when its
 // enclosing work capsule is collapsed: safety/error outcomes and resolved
 // approval decisions (which keep StatusNeutral so answered questions are not
-// miscoloured as grants).
+// miscoloured as grants). Pure advisory demotions are counted on the capsule
+// header instead of pinning a row per command.
 func isEntryPinned(e *Entry) bool {
 	if e == nil || e.absorbed {
+		return false
+	}
+	if isAdvisoryDemotion(e) {
 		return false
 	}
 	if e.Event.Kind == ui.KindApprovalDone {
@@ -121,8 +138,11 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 
 		// Pin any entry with a non-routine safety/error outcome or resolved
 		// approval decision so collapsing can never hide a block, failure,
-		// grant, demotion, unrun check, or approval verdict.
-		if isEntryPinned(e) {
+		// grant, demotion, unrun check, or approval verdict. Pure advisory
+		// demotions are counted in the capsule header instead.
+		if isAdvisoryDemotion(e) && !e.absorbed {
+			cap.advisories++
+		} else if isEntryPinned(e) {
 			cap.pinned = append(cap.pinned, i)
 		}
 
@@ -252,6 +272,9 @@ func (c *workCapsule) headerLine(th Theme, width int, expanded bool) render.Line
 	dot := " " + g.Dot + " "
 	for _, p := range parts {
 		line = line.Append(dot, th.Subtle()).Append(p, th.Muted())
+	}
+	if c.advisories > 0 {
+		line = line.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d advisory", c.advisories), th.Status(StatusGranted))
 	}
 	if c.added > 0 || c.removed > 0 {
 		line = line.Append(" (", th.Subtle())

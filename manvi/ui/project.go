@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -128,6 +129,9 @@ func Project(e session.Event) []Event {
 		base.Kind = KindPolicy
 		base.CallID = string(data.ToolCallID)
 		base.Text = data.Reason
+		if extracted := PolicyDenialReason(data.Reason); extracted != "" {
+			base.Text = extracted
+		}
 		base.Rule = data.Rule
 		base.Severity = data.Severity
 		base.Tool = data.Tool
@@ -145,6 +149,11 @@ func Project(e session.Event) []Event {
 		base.Kind = KindPolicy
 		base.CallID = string(data.ToolCallID)
 		base.Text = data.Reason
+		if data.Demoted != "" {
+			if _, extracted, ok := StripAdvisorySuffix(data.Reason); ok {
+				base.Text = extracted
+			}
+		}
 		base.Rule = data.Rule
 		base.Severity = data.Severity
 		base.Tool = data.Tool
@@ -503,4 +512,88 @@ func finitePositive(v float64) float64 {
 		return v
 	}
 	return 0
+}
+
+// PolicyDenialReason extracts the human-readable reason from a structured
+// policy refusal JSON payload (as emitted by tools.RefuseJSON or legacy
+// session logs). Returns "" when text is not a policy refusal JSON object.
+func PolicyDenialReason(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return ""
+	}
+	var payload struct {
+		Reason  string `json:"reason"`
+		Message string `json:"message"`
+		Error   string `json:"error"`
+		Rule    string `json:"rule"`
+		Action  string `json:"action"`
+		Allowed *bool  `json:"allowed"`
+		Granted *bool  `json:"granted"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+		return ""
+	}
+	isRefusal := payload.Action != "" || payload.Rule != "" ||
+		payload.Allowed != nil || payload.Granted != nil ||
+		(payload.Error != "" && payload.Message != "")
+	if !isRefusal {
+		return ""
+	}
+	for _, s := range []string{payload.Reason, payload.Message, payload.Error} {
+		if s = strings.TrimSpace(s); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+const (
+	advisoryBlockedMarker = " would have blocked this: "
+	advisoryAllowedMarker = " — allowed by "
+)
+
+// StripAdvisorySuffix removes trailing `[<rule> would have blocked this:
+// <reason> — allowed by <demoted>]` notes appended to model-facing tool output
+// by policy annotation. It returns the remaining output body, the extracted
+// policy reason(s), and whether any advisory suffix was stripped.
+func StripAdvisorySuffix(text string) (body, reason string, stripped bool) {
+	cur := strings.TrimRight(text, "\n")
+	var reasons []string
+	for strings.HasSuffix(cur, "]") {
+		openIdx := strings.LastIndex(cur, "\n[")
+		bracketStart := openIdx + 1
+		if openIdx < 0 {
+			if !strings.HasPrefix(cur, "[") {
+				break
+			}
+			bracketStart = 0
+		}
+		inner := cur[bracketStart+1 : len(cur)-1]
+		blk := strings.Index(inner, advisoryBlockedMarker)
+		if blk <= 0 {
+			break
+		}
+		rest := inner[blk+len(advisoryBlockedMarker):]
+		allow := strings.LastIndex(rest, advisoryAllowedMarker)
+		if allow < 0 {
+			break
+		}
+		if r := strings.TrimSpace(rest[:allow]); r != "" {
+			reasons = append(reasons, r)
+		}
+		stripped = true
+		if openIdx < 0 {
+			cur = ""
+			break
+		}
+		cur = strings.TrimRight(cur[:openIdx], "\n")
+	}
+	if !stripped {
+		return text, "", false
+	}
+	for i, j := 0, len(reasons)-1; i < j; i, j = i+1, j-1 {
+		reasons[i], reasons[j] = reasons[j], reasons[i]
+	}
+	return cur, strings.Join(reasons, "; "), true
 }

@@ -334,7 +334,11 @@ func grantorID(by string) string {
 // from Rule and IsError, two fields that allowed results also set. See
 // tools.Result.Blocked.
 func (r *Registry) refusal(d policy.Decision) tools.Result {
-	return tools.RefuseJSON(string(d.Rule), string(d.Severity), r.decisionPayload(d))
+	res := tools.RefuseJSON(string(d.Rule), string(d.Severity), r.decisionPayload(d))
+	if strings.TrimSpace(d.Reason) != "" {
+		res.PolicyReason = d.Reason
+	}
+	return res
 }
 
 func annotate(result tools.Result, d policy.Decision) tools.Result {
@@ -344,6 +348,7 @@ func annotate(result tools.Result, d policy.Decision) tools.Result {
 	result.Blocked = d.Blocked()
 	result.Rule = string(d.Rule)
 	result.Severity = string(d.Severity)
+	result.PolicyReason = mergeQualificationField(result.PolicyReason, d.Reason)
 	result.GrantID = d.GrantID
 	result.GrantedBy = d.GrantedBy
 	result.Demoted = d.Demoted
@@ -382,6 +387,7 @@ func annotateAll(result tools.Result, decisions ...policy.Decision) tools.Result
 		}
 		result.Rule = mergeQualificationField(result.Rule, string(d.Rule))
 		result.Severity = mergeQualificationField(result.Severity, string(d.Severity))
+		result.PolicyReason = mergeQualificationField(result.PolicyReason, d.Reason)
 		if d.GrantID != "" {
 			if result.GrantID == "" {
 				result.GrantID = d.GrantID
