@@ -1,6 +1,7 @@
 package devcouncil
 
 import (
+	"context"
 	"encoding/json"
 	"go/ast"
 	"go/parser"
@@ -196,28 +197,67 @@ func TestTheCoreProfileHasARouteOutOfEveryRefusal(t *testing.T) {
 	}
 }
 
-// TestCodeGraphRoutingNamesOnlyToolsTheCoreProfileOffers is the same invariant
-// for the code graph, which the source scan above cannot judge: its fixture has
-// no navigator, so neither code-graph tool is registered there.
-//
-// With a navigator attached devcouncil_code is core, so its description and the
-// refusal it gives an extended kind reach a model running under
-// llm.local.core_tools_only. Neither may send that model to
-// devcouncil_code_extended (Extended) or devcouncil_activate_tools
-// (DynamicOnly), which that profile does not offer. The routing itself must
-// survive: the refusal still says the kind is an extended operation and lists
-// the kinds devcouncil_code does run.
-func TestCodeGraphRoutingNamesOnlyToolsTheCoreProfileOffers(t *testing.T) {
-	f := newFixture(t)
-	// The navigator only has to be reachable for the tools to be registered;
-	// nothing here runs it, because an extended kind is refused by the schema
-	// before the handler is reached.
+// attachNavigator gives the fixture a code-graph navigator, which is what
+// registers devcouncil_code (core) and devcouncil_code_extended (Extended). The
+// navigator only has to be reachable for the tools to be registered; nothing
+// here runs it, because an extended kind is refused by the schema before the
+// handler is reached.
+func attachNavigator(t *testing.T, f *fixture) {
+	t.Helper()
 	devmapBin := filepath.Join(t.TempDir(), "devmap")
 	if err := os.WriteFile(devmapBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil { // #nosec G306 -- test executable
 		t.Fatal(err)
 	}
 	f.reg.deps.Map = devmap.New(devmapBin, f.root)
 	f.reopenSession()
+}
+
+// offerOf is the offer a loop puts on a step whose request carried schemas:
+// activation widens the next request unless the profile is core-only, the same
+// rule agent.Loop applies (activationWidens).
+func offerOf(schemas []llm.ToolSchema, coreOnly bool) tools.Offer {
+	names := make([]string, 0, len(schemas))
+	for _, s := range schemas {
+		names = append(names, s.Name)
+	}
+	return tools.NewOffer(names, !coreOnly)
+}
+
+// refuseExtendedKind sends an extended kind to devcouncil_code on pipe, under
+// the offer ctx carries, and returns the refusal.
+func refuseExtendedKind(t *testing.T, ctx context.Context, pipe *tools.Registry, kind string) tools.Result {
+	t.Helper()
+	raw, err := json.Marshal(map[string]string{"kind": kind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := pipe.Run(ctx, tools.Call{ID: llm.CallID("route-" + kind), Name: "devcouncil_code", Arguments: raw})
+	if !res.IsError || !res.SchemaError {
+		t.Fatalf("devcouncil_code did not refuse extended kind %q as a schema error: %+v", kind, res)
+	}
+	if !strings.Contains(res.Text, "extended code-graph operation") || !strings.Contains(res.Text, joinKindsWithOr(coreCodeToolKinds())) {
+		t.Errorf("devcouncil_code's refusal of %q no longer routes: it must call the kind extended and list the core kinds: %s", kind, res.Text)
+	}
+	return res
+}
+
+// TestCodeGraphRoutingNamesOnlyToolsTheCoreProfileOffers is the same invariant
+// for the code graph, which the source scan above cannot judge: its fixture has
+// no navigator, so neither code-graph tool is registered there, and the names
+// of the tools a refusal routes to are taken from the step's offer at run time
+// rather than written as literals the scan could read.
+//
+// With a navigator attached devcouncil_code is core, so its description and the
+// refusal it gives an extended kind reach a model running under
+// llm.local.core_tools_only. Neither may send that model to
+// devcouncil_code_extended (Extended) or devcouncil_activate_tools
+// (DynamicOnly), which that profile does not offer — whether the call carries
+// the core profile's offer or, coming from outside the loop, no offer at all.
+// The routing itself must survive: the refusal still says the kind is an
+// extended operation and lists the kinds devcouncil_code does run.
+func TestCodeGraphRoutingNamesOnlyToolsTheCoreProfileOffers(t *testing.T) {
+	f := newFixture(t)
+	attachNavigator(t, f)
 	core := coreNames(f)
 	every := allNames(f)
 	if !core["devcouncil_code"] {
@@ -245,21 +285,125 @@ func TestCodeGraphRoutingNamesOnlyToolsTheCoreProfileOffers(t *testing.T) {
 		}
 	}
 
-	for _, kind := range extendedCodeToolKinds() {
-		raw, err := json.Marshal(map[string]string{"kind": kind})
-		if err != nil {
-			t.Fatal(err)
+	for _, ctx := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"no offer", t.Context()},
+		{"core offer", tools.WithOffer(t.Context(), offerOf(f.pipe.CoreSchemas(), true))},
+	} {
+		for _, kind := range extendedCodeToolKinds() {
+			res := refuseExtendedKind(t, ctx.ctx, f.pipe, kind)
+			if names := namesOutsideCore(res.Text); len(names) > 0 {
+				t.Errorf("%s: devcouncil_code's refusal of %q names %v, which the core profile does not offer: %s", ctx.name, kind, names, res.Text)
+			}
 		}
-		res := f.pipe.Run(t.Context(), tools.Call{ID: llm.CallID("route-" + kind), Name: "devcouncil_code", Arguments: raw})
-		if !res.IsError {
-			t.Fatalf("devcouncil_code ran extended kind %q: %s", kind, res.Text)
+	}
+}
+
+// TestCodeGraphRefusalNamesExactlyTheToolsEachProfileOffers drives
+// devcouncil_code's refusal of every extended kind through the three tool
+// profiles a session can run under, each built the way the turn loop builds it
+// (harnessrun.BuildTurnSurface, agent.Loop.schemas), and asserts exactly which
+// tool names the refusal carries:
+//
+//   - core_tools_only offers neither devcouncil_code_extended nor the
+//     activation tool, so the refusal names only devcouncil_code;
+//   - the full static set offers devcouncil_code_extended but never the
+//     DynamicOnly activation tool, so the refusal names the extended tool and
+//     not the activation tool;
+//   - dynamic loading offers the activation tool and leaves the extended tool
+//     inactive, so the refusal says to activate the extended tool through it;
+//     once activated, the extended tool is offered and is named on its own.
+func TestCodeGraphRefusalNamesExactlyTheToolsEachProfileOffers(t *testing.T) {
+	f := newFixture(t)
+	attachNavigator(t, f)
+	const (
+		code     = "devcouncil_code"
+		extended = "devcouncil_code_extended"
+	)
+
+	coreSurface := f.pipe.Subset(func(tl tools.Tool) bool {
+		return !tl.Extended && tl.Schema.Name != tools.SearchToolName && tl.Schema.Name != tools.ActivateToolName
+	})
+	coreSurface.SetDynamicMode(false)
+
+	fullSurface := f.pipe.Subset(func(tools.Tool) bool { return true })
+	fullSurface.SetDynamicMode(false)
+
+	dynamicSurface := f.pipe.Subset(func(tools.Tool) bool { return true })
+	dynamicSurface.SyncToolProfile(tools.ProfileMinimal)
+
+	activatedSurface := f.pipe.Subset(func(tools.Tool) bool { return true })
+	activatedSurface.SyncToolProfile(tools.ProfileMinimal)
+	if _, err := activatedSurface.Activate(extended); err != nil {
+		t.Fatalf("activating %s: %v", extended, err)
+	}
+
+	profiles := []struct {
+		name    string
+		surface *tools.Registry
+		offered []llm.ToolSchema
+		offer   tools.Offer
+		want    []string
+	}{
+		{name: "core_tools_only", surface: coreSurface, offered: coreSurface.CoreSchemas(), want: []string{code}},
+		{name: "full_static", surface: fullSurface, offered: fullSurface.ActiveSchemas(), want: []string{code, extended}},
+		{name: "dynamic_loading", surface: dynamicSurface, offered: dynamicSurface.ActiveSchemas(), want: []string{code, extended, tools.ActivateToolName}},
+		{name: "dynamic_loading_after_activation", surface: activatedSurface, offered: activatedSurface.ActiveSchemas(), want: []string{code, extended}},
+	}
+	for i := range profiles {
+		profiles[i].offer = offerOf(profiles[i].offered, profiles[i].name == "core_tools_only")
+	}
+
+	// The surfaces are what the profiles claim to be, so the assertions below
+	// are about routing and not about a fixture that drifted.
+	for _, p := range profiles {
+		offered := schemaNames(p.offered)
+		if !offered[code] {
+			t.Fatalf("%s: %s is not offered; it is core whenever a navigator is attached", p.name, code)
 		}
-		if names := namesOutsideCore(res.Text); len(names) > 0 {
-			t.Errorf("devcouncil_code's refusal of %q names %v, which the core profile does not offer: %s", kind, names, res.Text)
+	}
+	for _, check := range []struct {
+		profile string
+		offered map[string]bool
+		name    string
+		want    bool
+	}{
+		{"core_tools_only", schemaNames(profiles[0].offered), extended, false},
+		{"core_tools_only", schemaNames(profiles[0].offered), tools.ActivateToolName, false},
+		{"full_static", schemaNames(profiles[1].offered), extended, true},
+		{"full_static", schemaNames(profiles[1].offered), tools.ActivateToolName, false},
+		{"dynamic_loading", schemaNames(profiles[2].offered), extended, false},
+		{"dynamic_loading", schemaNames(profiles[2].offered), tools.ActivateToolName, true},
+		{"dynamic_loading_after_activation", schemaNames(profiles[3].offered), extended, true},
+	} {
+		if check.offered[check.name] != check.want {
+			t.Fatalf("%s offers %s = %v, want %v; the surface is not the profile this test means", check.profile, check.name, check.offered[check.name], check.want)
 		}
-		if !strings.Contains(res.Text, "extended code-graph operation") || !strings.Contains(res.Text, joinKindsWithOr(coreCodeToolKinds())) {
-			t.Errorf("devcouncil_code's refusal of %q no longer routes: it must call the kind extended and list the core kinds: %s", kind, res.Text)
-		}
+	}
+
+	for _, p := range profiles {
+		t.Run(p.name, func(t *testing.T) {
+			ctx := tools.WithOffer(t.Context(), p.offer)
+			want := slices.Clone(p.want)
+			sort.Strings(want)
+			for _, kind := range extendedCodeToolKinds() {
+				res := refuseExtendedKind(t, ctx, p.surface, kind)
+				got := toolNamesIn(res.Text)
+				sort.Strings(got)
+				got = slices.Compact(got)
+				if !slices.Equal(got, want) {
+					t.Errorf("refusal of %q names %v, want exactly %v: %s", kind, got, want, res.Text)
+				}
+				offered := schemaNames(p.offered)
+				for _, name := range got {
+					if !offered[name] && !(name == extended && p.offer.CanActivate()) {
+						t.Errorf("refusal of %q names %s, which %s neither offers nor can activate: %s", kind, name, p.name, res.Text)
+					}
+				}
+			}
+		})
 	}
 }
 

@@ -1,6 +1,7 @@
 package devcouncil
 
 import (
+	"context"
 	"encoding/json/v2"
 	"slices"
 	"strings"
@@ -60,37 +61,83 @@ func TestCodeToolValidationRouting(t *testing.T) {
 		t.Fatalf("register devcouncil_code_extended: %v", err)
 	}
 
-	t.Run("extended kinds sent to devcouncil_code point to devcouncil_code_extended and devcouncil_activate_tools", func(t *testing.T) {
-		for _, kind := range extendedCodeToolKinds() {
-			t.Run(kind, func(t *testing.T) {
-				args := map[string]any{"kind": kind}
-				if kind == "clones" {
-					args["file"] = "pkg/a.go"
-				}
-				raw, err := json.Marshal(args)
-				if err != nil {
-					t.Fatal(err)
-				}
-				res := reg.Run(t.Context(), tools.Call{
-					ID:        llm.CallID("ext-" + kind),
-					Name:      "devcouncil_code",
-					Arguments: raw,
+	// devcouncil_code is core, so its refusal of an extended kind reaches every
+	// profile, and the tools it may name are the ones the step offered: #848's
+	// hint (activate devcouncil_code_extended via devcouncil_activate_tools)
+	// under dynamic loading, the extended tool alone in the full static set,
+	// and neither under core_tools_only or from a caller outside the loop
+	// (TestCodeGraphRefusalNamesExactlyTheToolsEachProfileOffers drives the
+	// same rule through the profiles' real surfaces).
+	for _, profile := range []struct {
+		name         string
+		ctx          func(*testing.T) context.Context
+		wantExtended bool
+		wantActivate bool
+	}{
+		{
+			name: "dynamic loading",
+			ctx: func(t *testing.T) context.Context {
+				return tools.WithOffer(t.Context(), tools.NewOffer([]string{"devcouncil_code", tools.ActivateToolName}, true))
+			},
+			wantExtended: true, wantActivate: true,
+		},
+		{
+			name: "full static",
+			ctx: func(t *testing.T) context.Context {
+				return tools.WithOffer(t.Context(), tools.NewOffer([]string{"devcouncil_code", "devcouncil_code_extended"}, false))
+			},
+			wantExtended: true,
+		},
+		{
+			name: "core_tools_only",
+			ctx: func(t *testing.T) context.Context {
+				return tools.WithOffer(t.Context(), tools.NewOffer([]string{"devcouncil_code"}, false))
+			},
+		},
+		{
+			name: "no offer",
+			ctx:  func(t *testing.T) context.Context { return t.Context() },
+		},
+	} {
+		t.Run("extended kinds sent to devcouncil_code point to the tools "+profile.name+" offers", func(t *testing.T) {
+			for _, kind := range extendedCodeToolKinds() {
+				t.Run(kind, func(t *testing.T) {
+					args := map[string]any{"kind": kind}
+					if kind == "clones" {
+						args["file"] = "pkg/a.go"
+					}
+					raw, err := json.Marshal(args)
+					if err != nil {
+						t.Fatal(err)
+					}
+					res := reg.Run(profile.ctx(t), tools.Call{
+						ID:        llm.CallID("ext-" + kind),
+						Name:      "devcouncil_code",
+						Arguments: raw,
+					})
+					if !res.IsError || !res.SchemaError {
+						t.Fatalf("kind %q: expected IsError=true SchemaError=true, got %+v", kind, res)
+					}
+					if res.Blocked || res.Rule != "" {
+						t.Fatalf("kind %q: expected Blocked=false Rule=\"\", got %+v", kind, res)
+					}
+					if !strings.Contains(res.Text, "kind \""+kind+"\" is an extended code-graph operation") ||
+						!strings.Contains(res.Text, joinKindsWithOr(coreCodeToolKinds())) {
+						t.Errorf("kind %q: error %q does not route: it must call the kind extended and list the core kinds", kind, res.Text)
+					}
+					if got := strings.Contains(res.Text, "devcouncil_code_extended"); got != profile.wantExtended {
+						t.Errorf("kind %q: error %q names devcouncil_code_extended = %v, want %v", kind, res.Text, got, profile.wantExtended)
+					}
+					if got := strings.Contains(res.Text, "devcouncil_activate_tools"); got != profile.wantActivate {
+						t.Errorf("kind %q: error %q names devcouncil_activate_tools = %v, want %v", kind, res.Text, got, profile.wantActivate)
+					}
+					if !profile.wantExtended && !strings.Contains(res.Text, extendedKindsElsewhere) {
+						t.Errorf("kind %q: error %q names no tool and does not say where extended operations run", kind, res.Text)
+					}
 				})
-				if !res.IsError || !res.SchemaError {
-					t.Fatalf("kind %q: expected IsError=true SchemaError=true, got %+v", kind, res)
-				}
-				if res.Blocked || res.Rule != "" {
-					t.Fatalf("kind %q: expected Blocked=false Rule=\"\", got %+v", kind, res)
-				}
-				if !strings.Contains(res.Text, "devcouncil_code_extended") {
-					t.Errorf("kind %q: error %q missing devcouncil_code_extended hint", kind, res.Text)
-				}
-				if !strings.Contains(res.Text, "devcouncil_activate_tools") {
-					t.Errorf("kind %q: error %q missing devcouncil_activate_tools hint", kind, res.Text)
-				}
-			})
-		}
-	})
+			}
+		})
+	}
 
 	t.Run("core kinds sent to devcouncil_code_extended point to devcouncil_code", func(t *testing.T) {
 		for _, kind := range []string{"explore", "impact", "trace", "affected", "ask_evidence"} {
@@ -137,9 +184,12 @@ func TestCodeToolValidationRouting(t *testing.T) {
 			{"extended out-of-range depth", "devcouncil_code_extended", `{"kind":"routes","depth":99}`},
 			{"extended unknown field", "devcouncil_code_extended", `{"kind":"routes","bogus":true}`},
 		}
+		// Under dynamic loading, where the activation hint is allowed, it still
+		// belongs only to the kind-routing refusal.
+		dynamic := tools.NewOffer([]string{"devcouncil_code", tools.ActivateToolName}, true)
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				res := reg.Run(t.Context(), tools.Call{
+				res := reg.Run(tools.WithOffer(t.Context(), dynamic), tools.Call{
 					ID:        llm.CallID(tc.name),
 					Name:      tc.tool,
 					Arguments: []byte(tc.raw),
@@ -158,14 +208,24 @@ func TestCodeToolValidationRouting(t *testing.T) {
 	})
 }
 
+// devcouncil_code's description is built once, at registration, and the same
+// bytes reach every profile: only devcouncil_batch's description is projected
+// per profile, and in dynamic mode bootstrap schemas are kept byte-stable
+// across activations for the prompt cache. So the pointer to the extended
+// operations has to hold in the smallest profile, core_tools_only, which
+// offers neither devcouncil_code_extended nor devcouncil_activate_tools; it
+// names neither, and the refusal of an extended kind (which does see the
+// step's offer) is where the tools are named.
 func TestCodeToolDescriptionMentionsExtendedWithinBudget(t *testing.T) {
 	var r Registry
 	coreTool := r.codeTool()
-	if !strings.Contains(coreTool.Schema.Description, "devcouncil_code_extended") {
-		t.Errorf("devcouncil_code description %q missing devcouncil_code_extended pointer", coreTool.Schema.Description)
+	if !strings.Contains(coreTool.Schema.Description, extendedKindsElsewhere) {
+		t.Errorf("devcouncil_code description %q missing the pointer to extended operations", coreTool.Schema.Description)
 	}
-	if !strings.Contains(coreTool.Schema.Description, "devcouncil_activate_tools") {
-		t.Errorf("devcouncil_code description %q missing devcouncil_activate_tools pointer", coreTool.Schema.Description)
+	for _, absent := range []string{"devcouncil_code_extended", "devcouncil_activate_tools"} {
+		if strings.Contains(coreTool.Schema.Description, absent) {
+			t.Errorf("devcouncil_code description %q names %s, which the core profile does not offer", coreTool.Schema.Description, absent)
+		}
 	}
 	totalBytes := len(coreTool.Schema.Description) + len(coreTool.Schema.InputSchema)
 	if totalBytes >= 2379/2 {
@@ -198,22 +258,42 @@ func TestCoreCodeKindEnumHasOneSource(t *testing.T) {
 
 func TestCodeQueryForUsesDynamicCoreKindsWithoutHardcodedExtendedList(t *testing.T) {
 	wantCoreList := joinKindsWithOr(coreCodeToolKinds())
-	for _, kind := range []string{"routes", "clones", "repo_map", "dead", "no_such_kind"} {
-		t.Run(kind, func(t *testing.T) {
-			_, err := codeQueryFor(kind, "Foo", "", nil, 0, 0)
-			if err == nil {
-				t.Fatalf("codeQueryFor(%q) unexpectedly succeeded", kind)
-			}
-			msg := err.Error()
-			if !strings.Contains(msg, wantCoreList) {
-				t.Errorf("codeQueryFor(%q) error %q missing canonical core kinds %q", kind, msg, wantCoreList)
-			}
-			if !strings.Contains(msg, "devcouncil_code_extended") {
-				t.Errorf("codeQueryFor(%q) error %q missing devcouncil_code_extended pointer", kind, msg)
-			}
-			if strings.Contains(msg, "blast, suspects, skeleton") {
-				t.Errorf("codeQueryFor(%q) error %q still contains hardcoded 11-kind list", kind, msg)
-			}
-		})
+	// #848's pointer to devcouncil_code_extended holds wherever the model can
+	// reach that tool; where it cannot (core_tools_only, or no offer), the
+	// error names neither tool and says only where the operations live.
+	for _, route := range []struct {
+		name         string
+		route        extendedRoute
+		wantExtended bool
+		wantActivate bool
+	}{
+		{"dynamic loading", extendedActivatable, true, true},
+		{"full static", extendedOffered, true, false},
+		{"core_tools_only", extendedUnreachable, false, false},
+	} {
+		for _, kind := range []string{"routes", "clones", "repo_map", "dead", "no_such_kind"} {
+			t.Run(route.name+"/"+kind, func(t *testing.T) {
+				_, err := codeQueryFor(route.route, kind, "Foo", "", nil, 0, 0)
+				if err == nil {
+					t.Fatalf("codeQueryFor(%q) unexpectedly succeeded", kind)
+				}
+				msg := err.Error()
+				if !strings.Contains(msg, wantCoreList) {
+					t.Errorf("codeQueryFor(%q) error %q missing canonical core kinds %q", kind, msg, wantCoreList)
+				}
+				if got := strings.Contains(msg, "devcouncil_code_extended"); got != route.wantExtended {
+					t.Errorf("codeQueryFor(%q) error %q names devcouncil_code_extended = %v, want %v", kind, msg, got, route.wantExtended)
+				}
+				if got := strings.Contains(msg, "devcouncil_activate_tools"); got != route.wantActivate {
+					t.Errorf("codeQueryFor(%q) error %q names devcouncil_activate_tools = %v, want %v", kind, msg, got, route.wantActivate)
+				}
+				if !route.wantExtended && !strings.Contains(msg, extendedKindsElsewhere) {
+					t.Errorf("codeQueryFor(%q) error %q names no tool and does not say where extended operations run", kind, msg)
+				}
+				if strings.Contains(msg, "blast, suspects, skeleton") {
+					t.Errorf("codeQueryFor(%q) error %q still contains hardcoded 11-kind list", kind, msg)
+				}
+			})
+		}
 	}
 }

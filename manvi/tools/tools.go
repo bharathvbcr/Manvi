@@ -2289,6 +2289,66 @@ func DeferredShown(ctx context.Context) bool {
 	return v
 }
 
+type offerKey struct{}
+
+// Offer is what the agent loop's current step put in front of the model: the
+// names of the tools its request carried, and whether a call to
+// ActivateToolName in this step can put an activated tool into the next
+// request.
+//
+// A handler that names another tool in its answer — a routing hint after a
+// refusal — asks this rather than naming a tool the model may not have been
+// given. A name the model was not offered sends it to "unknown tool" at the
+// moment it is already stuck, and which tools are offered depends on the
+// profile (core_tools_only, dynamic loading, the full static set), which a
+// handler cannot see from its registration.
+//
+// No Offer in the context means the call did not come through the loop (a
+// test, a host-plane call), so what the model can call is unknown and the
+// handler names no other tool.
+type Offer struct {
+	names       map[string]struct{}
+	canActivate bool
+}
+
+// NewOffer records a step's offered tool names. canActivate says whether
+// activating a tool in this step would widen the next request; it holds only
+// when ActivateToolName is itself among names.
+func NewOffer(names []string, canActivate bool) Offer {
+	set := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		set[name] = struct{}{}
+	}
+	_, activationOffered := set[ActivateToolName]
+	return Offer{names: set, canActivate: canActivate && activationOffered}
+}
+
+// Offers reports whether the step's request carried name.
+func (o Offer) Offers(name string) bool {
+	_, ok := o.names[name]
+	return ok
+}
+
+// CanActivate reports whether ActivateToolName was offered and activating a
+// registered, inactive tool would put it in the next request.
+func (o Offer) CanActivate() bool {
+	return o.canActivate
+}
+
+// WithOffer attaches the step's offer to a tool call's context.
+func WithOffer(ctx context.Context, o Offer) context.Context {
+	return context.WithValue(ctx, offerKey{}, o)
+}
+
+// OfferFrom returns the offer attached to ctx, if any.
+func OfferFrom(ctx context.Context) (Offer, bool) {
+	if ctx == nil {
+		return Offer{}, false
+	}
+	o, ok := ctx.Value(offerKey{}).(Offer)
+	return o, ok
+}
+
 // Batchable reports whether name is registered and admitted inside a batch.
 func (r *Registry) Batchable(name string) bool {
 	r.mu.RLock()

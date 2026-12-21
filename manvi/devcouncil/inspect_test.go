@@ -173,7 +173,7 @@ func TestGraphAnswersWithholdSourceTheReadGateRefuses(t *testing.T) {
 }
 
 func TestCodeQueryArguments(t *testing.T) {
-	q, err := codeQueryFor("explore", " Loop ", "", nil, 0, 0)
+	q, err := codeQueryFor(extendedUnreachable, "explore", " Loop ", "", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +193,7 @@ func TestCodeQueryArguments(t *testing.T) {
 		{kind: "trace", query: "a"},
 		{kind: "affected"},
 	} {
-		if _, err := codeQueryFor(bad.kind, bad.query, bad.to, bad.targets, bad.depth, bad.budget); err == nil {
+		if _, err := codeQueryFor(extendedUnreachable, bad.kind, bad.query, bad.to, bad.targets, bad.depth, bad.budget); err == nil {
 			t.Errorf("%+v was accepted", bad)
 		}
 	}

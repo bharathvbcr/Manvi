@@ -506,3 +506,42 @@ func TestExtendedGroupsSorted(t *testing.T) {
 		t.Fatalf("ExtendedGroups() = %v, want %v", got, want)
 	}
 }
+
+// An Offer reaches the handler through the pipeline, and CanActivate holds only
+// when the activation tool is itself offered: a loop cannot claim activation
+// widens a request that does not carry the tool that activates.
+func TestOfferReachesTheHandlerAndActivationNeedsTheActivationTool(t *testing.T) {
+	var got Offer
+	var present bool
+	r, _ := registryWith(t, func(ctx context.Context, _ Call) Result {
+		got, present = OfferFrom(ctx)
+		return Result{Text: "ok"}
+	})
+
+	r.Run(t.Context(), Call{ID: "bare", Name: "probe", Arguments: json.RawMessage(`{}`)})
+	if present {
+		t.Fatalf("a call made without an offer saw one: %+v", got)
+	}
+
+	offer := NewOffer([]string{"probe", ActivateToolName}, true)
+	r.Run(WithOffer(t.Context(), offer), Call{ID: "offered", Name: "probe", Arguments: json.RawMessage(`{}`)})
+	if !present {
+		t.Fatal("the handler did not see the offer attached to its call")
+	}
+	if !got.Offers("probe") || !got.Offers(ActivateToolName) || got.Offers("absent") {
+		t.Errorf("offer membership is wrong: %+v", got)
+	}
+	if !got.CanActivate() {
+		t.Error("CanActivate is false with the activation tool offered and activation widening")
+	}
+
+	if NewOffer([]string{"probe"}, true).CanActivate() {
+		t.Error("CanActivate is true although the activation tool was not offered")
+	}
+	if NewOffer([]string{"probe", ActivateToolName}, false).CanActivate() {
+		t.Error("CanActivate is true although the loop said activation does not widen the request")
+	}
+	if _, ok := OfferFrom(nil); ok { //nolint:staticcheck // a nil context is what a stray caller passes
+		t.Error("OfferFrom(nil) reported an offer")
+	}
+}
