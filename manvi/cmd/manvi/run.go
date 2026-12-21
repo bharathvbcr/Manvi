@@ -781,79 +781,61 @@ func textOf(msg llm.Message) string {
 	return b.String()
 }
 
+// runFlagSpecs is the canonical option specification for `manvi run`, shared
+// by parseRunFlagLoop and pre-exec option scanning (scanApproveFD).
+var runFlagSpecs = []strictFlagSpec{
+	{name: "--help", aliases: []string{"-h"}},
+	{name: "--json"},
+	{name: "--quiet"},
+	{name: "--prompt", aliases: []string{"-p"}, takesValue: true},
+	{name: "--continue", aliases: []string{"-c"}},
+	{name: "--resume", takesValue: true},
+	{name: "--task", takesValue: true},
+	{name: "--max-steps", takesValue: true},
+	{name: "--timeout", takesValue: true},
+	{name: "--approve-fd", takesValue: true},
+	{name: "--image", takesValue: true, repeatable: true},
+	{name: "--chat-only"},
+}
+
 func parseRunFlagLoop(args []string, opts *runOptions) (imagePaths []string, positional []string, err error) {
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		next := func() (string, error) {
-			if i+1 >= len(args) {
-				return "", fmt.Errorf("%s needs a value", arg)
-			}
-			i++
-			return args[i], nil
-		}
-		var flagErr error
-		switch {
-		case arg == "-h" || arg == "--help":
-			return nil, nil, errUsage
-		case arg == "--json":
-			opts.asJSON = true
-		case arg == "--quiet":
-			opts.quiet = true
-		case arg == "-p" || arg == "--prompt":
-			opts.prompt, flagErr = next()
-		case arg == "-c" || arg == "--continue":
-			opts.continueLast = true
-		case arg == "--resume":
-			opts.resume, flagErr = next()
-		case arg == "--task":
-			opts.task, flagErr = next()
-		case arg == "--max-steps":
-			var raw string
-			if raw, flagErr = next(); flagErr == nil {
-				n, convErr := strconv.Atoi(raw)
-				if convErr != nil || n <= 0 {
-					return nil, nil, fmt.Errorf("--max-steps must be a positive integer, got %q", raw)
-				}
-				opts.maxSteps = n
-			}
-		case arg == "--timeout":
-			var raw string
-			if raw, flagErr = next(); flagErr == nil {
-				d, convErr := time.ParseDuration(raw)
-				if convErr != nil || d <= 0 {
-					return nil, nil, fmt.Errorf("--timeout must be a positive duration like 10m, got %q", raw)
-				}
-				opts.timeout = d
-			}
-		case arg == "--approve-fd":
-			var raw string
-			if raw, flagErr = next(); flagErr == nil {
-				n, convErr := parseApproveFDValue(raw)
-				if convErr != nil {
-					return nil, nil, convErr
-				}
-				opts.approveFD = n
-				opts.approveFDSet = true
-			}
-		case arg == "--image":
-			var path string
-			if path, flagErr = next(); flagErr == nil {
-				imagePaths = append(imagePaths, path)
-			}
-		case arg == "--chat-only":
-			opts.chatOnly = true
-		case strings.HasPrefix(arg, "-"):
-			// Refused rather than ignored: a mistyped flag that is silently
-			// dropped runs the turn with settings the caller did not choose.
-			return nil, nil, fmt.Errorf("unknown option %q (see: manvi run --help)", arg)
-		default:
-			positional = append(positional, arg)
-		}
-		if flagErr != nil {
-			return nil, nil, flagErr
-		}
+	parsed, err := parseStrictSpecArgs("run", args, runFlagSpecs)
+	if err != nil {
+		return nil, nil, err
 	}
-	return imagePaths, positional, nil
+	if parsed.bools["--help"] {
+		return nil, nil, errUsage
+	}
+	opts.asJSON = parsed.bools["--json"]
+	opts.quiet = parsed.bools["--quiet"]
+	opts.continueLast = parsed.bools["--continue"]
+	opts.chatOnly = parsed.bools["--chat-only"]
+	opts.prompt = parsed.values["--prompt"]
+	opts.resume = parsed.values["--resume"]
+	opts.task = parsed.values["--task"]
+	if raw, ok := parsed.values["--max-steps"]; ok {
+		n, convErr := strconv.Atoi(raw)
+		if convErr != nil || n <= 0 {
+			return nil, nil, fmt.Errorf("--max-steps must be a positive integer, got %q", raw)
+		}
+		opts.maxSteps = n
+	}
+	if raw, ok := parsed.values["--timeout"]; ok {
+		d, convErr := time.ParseDuration(raw)
+		if convErr != nil || d <= 0 {
+			return nil, nil, fmt.Errorf("--timeout must be a positive duration like 10m, got %q", raw)
+		}
+		opts.timeout = d
+	}
+	if raw, ok := parsed.values["--approve-fd"]; ok {
+		n, convErr := parseApproveFDValue(raw)
+		if convErr != nil {
+			return nil, nil, convErr
+		}
+		opts.approveFD = n
+		opts.approveFDSet = true
+	}
+	return parsed.multiValues["--image"], parsed.positional, nil
 }
 
 // parseRunArgs reads the prompt and options.
