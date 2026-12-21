@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "OCI container mount planning (`BuildContainerRunArgs`, `WrapContainerCommand`) now canonicalizes `WritableRoots` to skip entries equal to or inside `WorktreeRoot` (including symlink aliases), fails closed when a `WritableRoots` entry encloses `WorktreeRoot` or escapes via symlink, resolves secret overlays across every matching mount root, and binds `DenyWrite` paths inside `WorktreeRoot` from `stagedWorktreeRoot` (or keeps stripped secret paths hidden / fails closed) instead of mounting unstaged host directories."
+}

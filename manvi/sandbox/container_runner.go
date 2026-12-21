@@ -863,6 +863,27 @@ type containerMountPlan struct {
 	roots           []plannedContainerRoot
 }
 
+// hasUnsafeMountSeparator reports whether p contains a character that would
+// split an OCI --volume/--mount specification: any comma, or any colon other
+// than a Windows drive-letter colon at index 1 (e.g. C:\foo).
+func hasUnsafeMountSeparator(p string) bool {
+	if strings.ContainsRune(p, ',') {
+		return true
+	}
+	for i, r := range p {
+		if r != ':' {
+			continue
+		}
+		if i == 1 && len(p) >= 3 &&
+			((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) &&
+			(p[2] == '\\' || p[2] == '/') {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // planContainerMounts canonicalizes spec.WorktreeRoot and spec.WritableRoots,
 // collapses worktree subdirectories (and symlink aliases) into the worktree
 // root, deduplicates nested extra writable roots, and rejects parent-directory
@@ -919,12 +940,22 @@ func planContainerMounts(spec ContainerSpec) (*containerMountPlan, error) {
 		if trimmed == "" {
 			continue
 		}
-		if strings.ContainsAny(trimmed, "\x00\n\r") {
-			return nil, fmt.Errorf("sandbox: container writable root %q contains invalid control characters", rawExtra)
+		for _, r := range trimmed {
+			if r < 0x20 || r == 0x7f {
+				return nil, fmt.Errorf("sandbox: container writable root %q contains invalid control characters", rawExtra)
+			}
+		}
+		if hasUnsafeMountSeparator(trimmed) {
+			return nil, fmt.Errorf("sandbox: container writable root %q contains invalid mount separator", rawExtra)
 		}
 		cleanExtra := filepath.Clean(trimmed)
 		if !filepath.IsAbs(cleanExtra) {
 			return nil, fmt.Errorf("sandbox: container writable root %q must be an absolute path", rawExtra)
+		}
+		if info, lErr := os.Lstat(cleanExtra); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			if _, eErr := filepath.EvalSymlinks(cleanExtra); eErr != nil {
+				return nil, fmt.Errorf("sandbox: container writable root %q is an unresolvable symlink: %w", rawExtra, eErr)
+			}
 		}
 		canonExtra := resolveExistingPrefix(cleanExtra)
 
@@ -933,14 +964,25 @@ func planContainerMounts(spec ContainerSpec) (*containerMountPlan, error) {
 		if canonExtra == canonWorktree || isCleanedPathWithin(canonExtra, canonWorktree) {
 			continue
 		}
-		// Reject any writable root that encloses WorktreeRoot (parent-directory
-		// overlap would expose the unstaged host worktree and its secrets).
-		if isCleanedPathWithin(canonWorktree, canonExtra) {
+		// A path lexically inside WorktreeRoot whose canonical target lies
+		// outside it traverses a symlink out of the worktree; fail closed.
+		if isCleanedPathWithin(cleanExtra, cleanWorktree) {
+			return nil, fmt.Errorf("sandbox: refusing container writable root %q that traverses a symlink outside worktree root %q", rawExtra, spec.WorktreeRoot)
+		}
+		// Reject any writable root that encloses WorktreeRoot, canonically or
+		// lexically (parent-directory overlap would expose the unstaged host
+		// worktree and its secrets).
+		if isCleanedPathWithin(canonWorktree, canonExtra) ||
+			(cleanExtra != cleanWorktree && isCleanedPathWithin(cleanWorktree, cleanExtra)) {
 			return nil, fmt.Errorf("sandbox: container writable root %q encloses worktree root %q", rawExtra, spec.WorktreeRoot)
 		}
 		// Also skip if someone explicitly passed the staged worktree path itself.
 		if stagingActive && (canonExtra == wtRoot.canonMountSource || isCleanedPathWithin(canonExtra, wtRoot.canonMountSource)) {
 			continue
+		}
+		// Reject any writable root that encloses the staged workspace copy.
+		if stagingActive && isCleanedPathWithin(wtRoot.canonMountSource, canonExtra) {
+			return nil, fmt.Errorf("sandbox: refusing container writable root %q that encloses staged workspace %q", rawExtra, wtRoot.mountSource)
 		}
 		candidates = append(candidates, candidateExtra{
 			raw:   rawExtra,
@@ -1123,6 +1165,16 @@ func resolveContainerSecretPath(rawPath string, roots []plannedContainerRoot) (h
 			matched = true
 		} else if root.canonHostRoot != root.hostRoot {
 			if candidate, rErr := filepath.Rel(root.canonHostRoot, cleanPath); rErr == nil &&
+				candidate != "." && candidate != ".." && !strings.HasPrefix(candidate, ".."+string(filepath.Separator)) {
+				rel = candidate
+				matched = true
+			}
+		}
+		// A secret named through a different spelling of the same directory
+		// (a symlink alias collapsed by the planner) still maps by its
+		// canonical location.
+		if !matched && realPath != cleanPath {
+			if candidate, rErr := filepath.Rel(root.canonHostRoot, realPath); rErr == nil &&
 				candidate != "." && candidate != ".." && !strings.HasPrefix(candidate, ".."+string(filepath.Separator)) {
 				rel = candidate
 				matched = true
@@ -1477,8 +1529,19 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 						bindSrc = t.bindSource
 						stagedInfo, stErr := os.Lstat(bindSrc)
 						if errors.Is(stErr, os.ErrNotExist) {
-							// Path was excluded during staging (e.g. .git or a secret).
-							// Never bind-mount the raw host path; mask read-only instead.
+							// Path absent from the staged copy. Staging excludes .git
+							// metadata and secrets by design; mask those read-only and
+							// never bind-mount the raw host path. Any other absence is
+							// unexplained (for example created after staging), so fail
+							// closed rather than guess.
+							slashRel := filepath.ToSlash(t.rel)
+							excludedByDesign := isProtectedGitRel(slashRel) ||
+								isProtectedGitAbs(p, t.root.canonHostRoot, spec.GitDir, spec.GitCommonDir, spec.HooksPath) ||
+								isSecretRelPath(slashRel, info.IsDir()) ||
+								isSecretAbsPath(p, spec.RepoSecretFiles, spec.RepoSecretDirs)
+							if !excludedByDesign {
+								return nil, fmt.Errorf("sandbox: container backend cannot enforce deny_write path %q absent from staged workspace", p)
+							}
 							if info.IsDir() {
 								if !seenTmpfs[t.containerPath] {
 									denyTmpfsMounts = append(denyTmpfsMounts, t.containerPath+":ro")
@@ -1502,6 +1565,11 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 						}
 						if strings.ContainsAny(bindSrc, ":,") {
 							return nil, fmt.Errorf("sandbox: container staged deny_write path %q contains invalid mount separator", bindSrc)
+						}
+						// An intermediate symlink in the staged copy must not lead
+						// the read-only bind outside the staged mount source.
+						if evalStaged, eErr := filepath.EvalSymlinks(bindSrc); eErr != nil || !isCleanedPathWithin(evalStaged, t.root.canonMountSource) {
+							return nil, fmt.Errorf("sandbox: container staged deny_write path %q escapes staged workspace", bindSrc)
 						}
 					}
 
