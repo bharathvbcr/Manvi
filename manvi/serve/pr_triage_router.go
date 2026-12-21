@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -191,6 +192,123 @@ func prDevMapImpactIncompleteOrFailed(impact PRDevMapImpact) bool {
 	return false
 }
 
+// lappiModuleEvidence reuses the review's existing snapshot. Only fixed labels
+// and aggregates may cross this boundary, never names, paths or check output.
+// Affected tests are graph reachability, not evidence that a test passed.
+func lappiModuleEvidence(in PRTriageInput) string {
+	var b strings.Builder
+	gate := in.Gate
+	if in.Params.DisableDevCouncil {
+		gate = prgate.Report{}
+	}
+	outcome := "unknown"
+	switch gate.Outcome {
+	case prgate.OutcomeSuccess, prgate.OutcomeFailure, prgate.OutcomeError:
+		outcome = gate.Outcome
+	}
+	if in.Params.DisableDevCouncil {
+		b.WriteString("DevCouncil PRGate: disabled\n")
+	} else {
+		fmt.Fprintf(&b, "DevCouncil PRGate: outcome=%s blocking=%d advisory=%d broken_callers=%d degraded=%d sensitive_paths=%d dependency_paths=%d unscanned=%d\n",
+			outcome, gate.Summary.BlockingFindings, gate.Summary.AdvisoryFindings, gate.Summary.BreakingBrokenCallers,
+			len(gate.Degraded), len(gate.SensitivePaths), len(gate.DependencyPaths), len(gate.UnscannedPaths))
+	}
+	impact := in.DiffScope.Impact.report
+	if !in.Params.DisableDevMap && impact.Status == PRDevMapImpactUsed {
+		state := "complete"
+		if prDevMapImpactIncompleteOrFailed(impact) {
+			state = "incomplete"
+		}
+		fmt.Fprintf(&b, "DevMap: impact=%s depth=%d changed_symbols=%d callers=%d deeper=%d affected_tests=%d\n",
+			state, impact.Depth, impact.ChangedSymbols.Total, impact.DirectCallers.Total, impact.DeeperImpacted, impact.AffectedTests.Total)
+	} else {
+		b.WriteString("DevMap: impact=unavailable\n")
+	}
+	if in.Params.DisableDevCouncil {
+		return b.String()
+	}
+	var passed, failed, notRun int
+	tests := "unavailable"
+	for _, check := range in.Verification.Checks {
+		if check.Kind == PRCheckKindAffectedTests && tests != PRCheckFailed {
+			switch {
+			case check.Status == PRCheckFailed:
+				tests = PRCheckFailed
+			case check.Status != PRCheckPassed || tests == PRCheckNotRun:
+				tests = PRCheckNotRun
+			default:
+				tests = PRCheckPassed
+			}
+		}
+		switch check.Status {
+		case PRCheckPassed:
+			passed++
+		case PRCheckFailed:
+			failed++
+		default:
+			notRun++
+		}
+	}
+	fmt.Fprintf(&b, "Verification: passed=%d failed=%d not_run=%d affected_tests_run=%s coverage_measured=%t files_omitted=%d\n",
+		passed, failed, notRun, tests, gate.Coverage.Measured, len(in.DiffScope.FilesOmitted))
+	return b.String()
+}
+
+// Reference only new-side lines that survived both withholding and redaction.
+// Ordinals avoid reintroducing a scrubbed path through a second channel.
+func lappiModuleLocations(in PRTriageInput, safeDiff, scrubbedDiff string) string {
+	blast := in.DiffScope.Impact.blast
+	if in.Params.DisableDevMap || in.DiffScope.Impact.report.Status != PRDevMapImpactUsed {
+		blast = nil
+	}
+	if (blast == nil && (in.Params.DisableDevCouncil || len(in.Gate.Findings) == 0)) ||
+		len(safeDiff) > lappi.MaxContextBytes || len(scrubbedDiff) > lappi.MaxContextBytes {
+		return ""
+	}
+	anchors := prRedactedAnchors(prDiffAnchors(safeDiff), scrubbedDiff)
+	files := make(map[string]int)
+	for i, file := range splitPRDiff(scrubbedDiff) {
+		if _, duplicate := files[file.path]; duplicate {
+			delete(anchors, file.path)
+		}
+		files[file.path] = i + 1
+	}
+	var b strings.Builder
+	add := func(kind, path string, line int) bool {
+		if _, ok := anchors[path][line]; !ok || policy.SecretPathSpelling(path) {
+			return false
+		}
+		if b.Len() == 0 {
+			b.WriteString("Review anchors (1-based diff file order, new lines; examples only):\n")
+		}
+		fmt.Fprintf(&b, "%s file=%d line=%d\n", kind, files[path], line)
+		return true
+	}
+	if !in.Params.DisableDevCouncil {
+		shown := 0
+		for _, finding := range in.Gate.Findings {
+			if add("gate_finding", finding.Path, finding.Line) {
+				shown++
+				if shown == 4 {
+					break
+				}
+			}
+		}
+	}
+	if blast != nil {
+		shown := 0
+		for _, seed := range blast.Seeds {
+			if add("changed_symbol", seed.FilePath, seed.StartLine) {
+				shown++
+				if shown == 4 {
+					break
+				}
+			}
+		}
+	}
+	return b.String()
+}
+
 func (r *PRTriageRouter) evaluatePreconditions(
 	gate prgate.Report,
 	verification PRReviewVerification,
@@ -368,6 +486,12 @@ func (r *PRTriageRouter) Route(ctx context.Context, in PRTriageInput, cb PRTriag
 				scrubbedRepo, errReason = scrubField("repository", in.Params.Repository)
 			}
 		}
+		var evidence string
+		if errReason == "" {
+			summary := lappiModuleEvidence(in)
+			locations := lappiModuleLocations(in, safeDiff, scrubbedDiff)
+			evidence, errReason = scrubField("module evidence", summary+locations+"\n")
+		}
 		if errReason == "" {
 			recordID, idErr := lappi.NewRecordID()
 			if idErr != nil {
@@ -380,6 +504,11 @@ func (r *PRTriageRouter) Route(ctx context.Context, in PRTriageInput, cb PRTriag
 				Description: scrubbedDesc,
 				Diff:        []byte(scrubbedDiff),
 			})
+			// Preserve the complete redacted request near the wire limit. Never
+			// displace diff bytes or turn an oversized request into a partial one.
+			if len(evidence)+len(ctxBytes) <= lappi.MaxContextBytes {
+				ctxBytes = append([]byte(evidence), ctxBytes...)
+			}
 			req := lappi.NewPRTriageRequest(ctxBytes, recordID)
 
 			started := time.Now()
@@ -402,7 +531,10 @@ func (r *PRTriageRouter) Route(ctx context.Context, in PRTriageInput, cb PRTriag
 				Shadow:    r.Policy.RunInShadow,
 			}
 
-			if outcome.Pass {
+			// A compatibility adapter must not turn an abstention, conflicting
+			// decision, or expired exchange into permission to skip review.
+			if outcome.Pass && !outcome.Escalate && outcome.Reading == lappi.ModelAnswered &&
+				decision == lappi.PRTriageDecisionPass && lappiCtx.Err() == nil {
 				switch {
 				case r.Policy.RunInShadow:
 					fp.Status = PRLappiStatusPassed
