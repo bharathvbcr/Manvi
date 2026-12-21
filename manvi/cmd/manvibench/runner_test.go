@@ -1014,12 +1014,16 @@ func TestReplayDirEndToEndAndValidation(t *testing.T) {
 	}
 
 	// Validation: missing fixture for a selected task fails closed before running.
+	emptyReplayDir := filepath.Join(tmp, "empty-replay")
+	if err := os.MkdirAll(emptyReplayDir, 0o755); err != nil {
+		t.Fatalf("mkdir empty replay dir: %v", err)
+	}
 	_, err = Run(context.Background(), RunnerConfig{
 		BenchRoot:        benchRoot,
 		ResultsDir:       filepath.Join(tmp, "r3"),
 		WorkDir:          filepath.Join(tmp, "w3"),
 		Provider:         "replay",
-		ReplayDir:        replayDir,
+		ReplayDir:        emptyReplayDir,
 		Model:            "replay-ci-model",
 		Tasks:            []string{"perf"},
 		Repeat:           1,
