@@ -1,6 +1,7 @@
 package codingagent
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -91,18 +92,43 @@ func TestAppendGitConfigEnvAppendsWithoutClobbering(t *testing.T) {
 	}
 }
 
+const gitHooksEnvChildArg = "githooks-env-child"
+
+func isGitHooksEnvChild(args []string) bool {
+	return slices.Contains(args, gitHooksEnvChildArg)
+}
+
+func runGitHooksEnvChild() int {
+	payload := struct {
+		Count string `json:"count"`
+		Key   string `json:"key"`
+		Val   string `json:"val"`
+	}{
+		Count: os.Getenv("GIT_CONFIG_COUNT"),
+		Key:   os.Getenv("GIT_CONFIG_KEY_0"),
+		Val:   os.Getenv("GIT_CONFIG_VALUE_0"),
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(payload); err != nil {
+		return 2
+	}
+	return 0
+}
+
 func TestStartConnectionEnvWithHooksInjectsCoreHooksPathAfterScrub(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	hooksDir := filepath.Join(t.TempDir(), "waylode-hooks")
-	base := []string{
-		"PATH=" + os.Getenv("PATH"),
+	base := append(slices.Clone(os.Environ()),
 		"GIT_CONFIG_COUNT=1",
 		"GIT_CONFIG_KEY_0=core.hooksPath",
 		"GIT_CONFIG_VALUE_0=/stale/inherited/hooks",
-	}
+	)
 	c, err := startConnectionEnvWithHooks(
 		t.Context(),
-		"/bin/sh",
-		[]string{"-c", `printf '{"count":"%s","key":"%s","val":"%s"}\n' "$GIT_CONFIG_COUNT" "$GIT_CONFIG_KEY_0" "$GIT_CONFIG_VALUE_0"`},
+		bin,
+		[]string{gitHooksEnvChildArg},
 		t.TempDir(),
 		base,
 		hooksDir,
@@ -117,11 +143,18 @@ func TestStartConnectionEnvWithHooksInjectsCoreHooksPathAfterScrub(t *testing.T)
 	if !ok || frame.err != nil {
 		t.Fatalf("reading child frame: ok=%v err=%v", ok, frame.err)
 	}
-	got := string(frame.raw)
-	if !strings.Contains(got, `"count":"1"`) || !strings.Contains(got, `"key":"core.hooksPath"`) || !strings.Contains(got, hooksDir) {
-		t.Fatalf("child did not receive injected core.hooksPath: %s", got)
+	var got struct {
+		Count string `json:"count"`
+		Key   string `json:"key"`
+		Val   string `json:"val"`
 	}
-	if strings.Contains(got, "/stale/inherited/hooks") {
-		t.Fatalf("inherited GIT_CONFIG_* leaked into child: %s", got)
+	if err := json.Unmarshal(frame.raw, &got); err != nil {
+		t.Fatalf("unmarshal child frame %q: %v", string(frame.raw), err)
+	}
+	if got.Count != "1" || got.Key != "core.hooksPath" || got.Val != hooksDir {
+		t.Fatalf("child did not receive injected core.hooksPath: got=%+v want hooksDir=%q", got, hooksDir)
+	}
+	if got.Val == "/stale/inherited/hooks" {
+		t.Fatalf("inherited GIT_CONFIG_* leaked into child: %+v", got)
 	}
 }

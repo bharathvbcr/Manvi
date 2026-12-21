@@ -40,6 +40,9 @@ func TestMain(m *testing.M) {
 	if mode, ok := advW23ChildMode(os.Args[1:]); ok {
 		os.Exit(runAdvW23Child(mode))
 	}
+	if isGitHooksEnvChild(os.Args[1:]) {
+		os.Exit(runGitHooksEnvChild())
+	}
 	// A host-level test needs a native `claude` it can name in
 	// MANVI_CLAUDE_BINARY — a shell wrapper is refused before launch — so it
 	// links this test binary under "claude-fixture-<scenario>" (see

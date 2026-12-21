@@ -31,9 +31,17 @@ func TestParseManagedGitHooksPath(t *testing.T) {
 		t.Fatalf("parseManagedGitHooksPath(%q) = (%q, %v), want (%q, nil)", abs, got, perr, abs)
 	}
 
-	for _, bad := range []string{`123`, `"relative/hooks"`, `"/tmp/bad\nhooks"`, `"/tmp/bad\u0000hooks"`} {
-		if got, perr := parseManagedGitHooksPath(json.RawMessage(bad)); perr == nil {
-			t.Fatalf("parseManagedGitHooksPath(%s) = %q, want error", bad, got)
+	badNewline, err := json.Marshal(filepath.Join(t.TempDir(), "bad\nhooks"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badNul, err := json.Marshal(filepath.Join(t.TempDir(), "bad\x00hooks"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []json.RawMessage{json.RawMessage(`123`), json.RawMessage(`"relative/hooks"`), badNewline, badNul} {
+		if got, perr := parseManagedGitHooksPath(bad); perr == nil {
+			t.Fatalf("parseManagedGitHooksPath(%s) = %q, want error", string(bad), got)
 		}
 	}
 }
