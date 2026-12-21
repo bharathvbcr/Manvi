@@ -77,7 +77,7 @@ func TestCodeToolAdvertisesAll14DevmapKinds(t *testing.T) {
 	}
 
 	// ask_evidence validates cleanly through codeQueryFor.
-	q, err := codeQueryFor("ask_evidence", "how does auth work", "", nil, 0, 0)
+	q, err := codeQueryFor(extendedUnreachable, "ask_evidence", "how does auth work", "", nil, 0, 0)
 	if err != nil || q.Kind != devmap.QueryAskEvidence {
 		t.Fatalf("codeQueryFor(ask_evidence) = (%+v, %v)", q, err)
 	}

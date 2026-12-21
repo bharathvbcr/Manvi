@@ -2706,6 +2706,11 @@ func malformedRetryTools(malformed []llm.MalformedCall, schemaErrorTools []strin
 // admission, ToolCall logging, accounting, and ToolResult recording strictly
 // serial in original call order.
 func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.ToolCallBlock) (stepTally, error) {
+	// Every path below (a lone opaque call, a scheduled wave, a slot inside
+	// devcouncil_batch) derives its call context from this one, so each
+	// handler sees what this step offered and can route without naming a tool
+	// the model was not given.
+	ctx = tools.WithOffer(ctx, l.stepOffer())
 	var tally stepTally
 	single := l.singleLookup(calls)
 	if !single {
@@ -2886,19 +2891,8 @@ func (l *Loop) allows(name string) bool {
 // inactive writable tools must not receive an activation hint); otherwise the
 // hint would point at something the model cannot call.
 func (l *Loop) notOfferedText(name string) string {
-	if _, canActivate := l.offered[tools.ActivateToolName]; canActivate && !l.coreToolsOnly() && l.tools != nil {
-		var (
-			note string
-			ok   bool
-		)
-		if l.cfg.ReadOnly {
-			note, ok = l.tools.InactiveReadOnlyNote(name)
-		} else {
-			note, ok = l.tools.InactiveNote(name)
-		}
-		if ok {
-			return note
-		}
+	if note, ok := l.activationNote(name); ok {
+		return note
 	}
 	note := ""
 	if len(l.offered) == 0 {
@@ -2906,6 +2900,46 @@ func (l *Loop) notOfferedText(name string) string {
 	}
 	return fmt.Sprintf("tool %q was not offered in this step, so it was not run. Call only the tools currently available to you%s.",
 		boundField(name), note)
+}
+
+// activationWidens reports whether a call to the activation tool in this step
+// can put an activated tool into the next request: the step offered the
+// activation tool, and no core-only filter (static or turn-scoped) would drop
+// what it activates.
+func (l *Loop) activationWidens() bool {
+	_, offered := l.offered[tools.ActivateToolName]
+	return offered && !l.coreToolsOnly() && l.tools != nil
+}
+
+// activationNote is the registry's hint to activate name, and whether
+// activating it in this step would put it in the next request: the activation
+// tool was offered and widens the request, and name is registered and inactive
+// (and ReadOnly, in a read-only loop, which offers nothing else).
+func (l *Loop) activationNote(name string) (string, bool) {
+	if !l.activationWidens() {
+		return "", false
+	}
+	if l.cfg.ReadOnly {
+		return l.tools.InactiveReadOnlyNote(name)
+	}
+	return l.tools.InactiveNote(name)
+}
+
+// stepOffer is what this step put in front of the model, as a handler sees it
+// through tools.OfferFrom. It is read off l.offered, the request as finally
+// shaped, so a listener or a turn-scoped narrowing that withheld a tool
+// withheld it from every routing hint too, and a tool counts as activatable by
+// the same rule notOfferedText applies, so a hint to activate a tool is given
+// exactly where the loop would itself give it.
+func (l *Loop) stepOffer() tools.Offer {
+	names := make([]string, 0, len(l.offered))
+	for name := range l.offered {
+		names = append(names, name)
+	}
+	return tools.NewOffer(names, func(name string) bool {
+		_, ok := l.activationNote(name)
+		return ok
+	})
 }
 
 // recordCall records what the gate made of one top-level call, any grant it

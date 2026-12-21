@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`devcouncil_code`'s refusal of an extended kind now names only the tools the current step offers: under dynamic loading it says to activate `devcouncil_code_extended` via `devcouncil_activate_tools`, in the full static tool set it points at `devcouncil_code_extended` alone, and under `llm.local.core_tools_only` (which offers neither) it names no tool and says the operation runs on a separate code-graph tool. The agent loop passes each step's offered-tool set to tool handlers so routing hints cannot send a model to a tool it was not given. The tool's static description, shared by every profile, stays neutral."
+}

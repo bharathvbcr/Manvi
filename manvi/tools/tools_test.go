@@ -506,3 +506,49 @@ func TestExtendedGroupsSorted(t *testing.T) {
 		t.Fatalf("ExtendedGroups() = %v, want %v", got, want)
 	}
 }
+
+// An Offer reaches the handler through the pipeline, and CanActivate holds only
+// for a tool the step does not offer, when the activation tool is itself offered
+// and the loop says activating that tool widens the next request.
+func TestOfferReachesTheHandlerAndActivationNeedsTheActivationTool(t *testing.T) {
+	var got Offer
+	var present bool
+	r, _ := registryWith(t, func(ctx context.Context, _ Call) Result {
+		got, present = OfferFrom(ctx)
+		return Result{Text: "ok"}
+	})
+
+	r.Run(t.Context(), Call{ID: "bare", Name: "probe", Arguments: json.RawMessage(`{}`)})
+	if present {
+		t.Fatalf("a call made without an offer saw one: %+v", got)
+	}
+
+	activatable := func(name string) bool { return name == "dormant" }
+	offer := NewOffer([]string{"probe", ActivateToolName}, activatable)
+	r.Run(WithOffer(t.Context(), offer), Call{ID: "offered", Name: "probe", Arguments: json.RawMessage(`{}`)})
+	if !present {
+		t.Fatal("the handler did not see the offer attached to its call")
+	}
+	if !got.Offers("probe") || !got.Offers(ActivateToolName) || got.Offers("absent") {
+		t.Errorf("offer membership is wrong: %+v", got)
+	}
+	if !got.CanActivate("dormant") {
+		t.Error("CanActivate(dormant) is false with the activation tool offered and dormant activatable")
+	}
+	if got.CanActivate("elsewhere") {
+		t.Error("CanActivate(elsewhere) is true although the loop said activating it would not widen the request")
+	}
+
+	if NewOffer([]string{"probe"}, activatable).CanActivate("dormant") {
+		t.Error("CanActivate is true although the activation tool was not offered")
+	}
+	if NewOffer([]string{"probe", ActivateToolName}, nil).CanActivate("dormant") {
+		t.Error("CanActivate is true with no activatable predicate")
+	}
+	if NewOffer([]string{"probe", ActivateToolName}, func(string) bool { return true }).CanActivate("probe") {
+		t.Error("CanActivate is true for a tool the step already offers")
+	}
+	if _, ok := OfferFrom(nil); ok { //nolint:staticcheck // a nil context is what a stray caller passes
+		t.Error("OfferFrom(nil) reported an offer")
+	}
+}
