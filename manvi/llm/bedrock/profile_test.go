@@ -39,7 +39,7 @@ func writeProfileFiles(t *testing.T, config, keys string) {
 func TestAuthorizeRequestResolvesAWSProfileStaticKeys(t *testing.T) {
 	writeProfileFiles(t,
 		"[profile work]\nregion = us-east-2\n",
-		"[work]\naws_access_key_id = AKIAPROFILEKEY01\naws_secret_access_key = profile-secret-key-0123\n")
+		"[work]\naws_access_key_id = AKIAPROFILEKEY01\naws_secret_access_key = profile-secret-value\n")
 	t.Setenv("AWS_PROFILE", "work")
 
 	var gotAuth string
@@ -68,10 +68,10 @@ func TestAuthorizeRequestResolvesAWSProfileStaticKeys(t *testing.T) {
 // Keys set in the environment win over a profile, as they do for the AWS CLI
 // and SDKs, so setting AWS_PROFILE beside exported keys changes nothing.
 func TestEnvironmentKeysWinOverAWSProfile(t *testing.T) {
-	writeProfileFiles(t, "", "[work]\naws_access_key_id = AKIAPROFILEKEY01\naws_secret_access_key = profile-secret-key-0123\n")
+	writeProfileFiles(t, "", "[work]\naws_access_key_id = AKIAPROFILEKEY01\naws_secret_access_key = profile-secret-value\n")
 	t.Setenv("AWS_PROFILE", "work")
 	t.Setenv("AWS_ACCESS_KEY_ID", "AKIAENVKEY000001")
-	t.Setenv("AWS_SECRET_ACCESS_KEY", "env-secret-key-0123")
+	t.Setenv("AWS_SECRET_ACCESS_KEY", "env-secret-wins")
 
 	var gotAuth string
 	srv := bedrockSuccessServer(t, func(r *http.Request) { gotAuth = r.Header.Get("Authorization") })
