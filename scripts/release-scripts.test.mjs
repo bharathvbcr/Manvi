@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { after, describe, it } from "node:test";
 import { expectedBinaries, expectedSboms } from "./check-release.mjs";
 import { renderChangelog } from "./render-changelog.mjs";
+import { MANVI_OWNED_CONTRACTS } from "./pack-contracts-package.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 /** @type {string[]} */
@@ -699,15 +700,19 @@ describe("release-publish.sh dry run with contract assets", () => {
         `\tgithub.com/bharathvbcr/gusset v0.0.4-0.20261128170635-${gussetSha.slice(0, 12)}\n)\n`,
     );
 
-    const readmeBytes = Buffer.from("# contracts\n");
-    const schemaBytes = readFileSync(path.join(REPO_ROOT, "contracts", "serve.ops.schema.json"));
-    writeFileSync(path.join(root, "contracts", "README.md"), readmeBytes);
-    writeFileSync(path.join(root, "contracts", "serve.ops.schema.json"), schemaBytes);
     const sha = (buf) => createHash("sha256").update(buf).digest("hex");
-    writeFileSync(
-      path.join(root, "contracts", "CHECKSUMS"),
-      `${sha(readmeBytes)}  README.md\n${sha(schemaBytes)}  serve.ops.schema.json\n`,
-    );
+    const readmeBytes = Buffer.from("# contracts\n");
+    writeFileSync(path.join(root, "contracts", "README.md"), readmeBytes);
+    const checksumLines = [`${sha(readmeBytes)}  README.md`];
+    for (const rel of MANVI_OWNED_CONTRACTS) {
+      const dst = path.join(root, "contracts", rel);
+      mkdirSync(path.dirname(dst), { recursive: true });
+      const buf = readFileSync(path.join(REPO_ROOT, "contracts", rel));
+      writeFileSync(dst, buf);
+      checksumLines.push(`${sha(buf)}  ${rel}`);
+    }
+    const schemaBytes = readFileSync(path.join(REPO_ROOT, "contracts", "serve.ops.schema.json"));
+    writeFileSync(path.join(root, "contracts", "CHECKSUMS"), checksumLines.join("\n") + "\n");
 
     writeFileSync(path.join(root, "docs", "releases", `${tag}.md`), `# MANVI ${tag}\n\nCurated notes for ${tag}.\n`);
     const baseChangelog =
