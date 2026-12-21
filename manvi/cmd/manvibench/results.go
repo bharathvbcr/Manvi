@@ -54,6 +54,7 @@ type EpisodeRow struct {
 	StarvedServing           bool              `json:"starved_serving"`
 	Errors                   []string          `json:"errors,omitempty"`
 	Manvi                    ManviTelemetry    `json:"manvi"`
+	ParameterParity          *ParameterParity  `json:"parameter_parity,omitempty"`
 }
 
 // MarshalJSON writes null for steps, tool_calls, prompt_tokens, output_tokens,
@@ -83,6 +84,7 @@ func (r EpisodeRow) MarshalJSON() ([]byte, error) {
 		StarvedServing    bool               `json:"starved_serving"`
 		Errors            []string           `json:"errors,omitempty"`
 		Manvi             ManviTelemetry     `json:"manvi"`
+		ParameterParity   *ParameterParity   `json:"parameter_parity,omitempty"`
 	}
 	w := wireRow{
 		Task:              r.Task,
@@ -99,6 +101,7 @@ func (r EpisodeRow) MarshalJSON() ([]byte, error) {
 		StarvedServing:    r.StarvedServing,
 		Errors:            r.Errors,
 		Manvi:             r.Manvi,
+		ParameterParity:   r.ParameterParity,
 	}
 	if !r.StepsMissing {
 		v := r.Steps
@@ -157,6 +160,7 @@ func (r *EpisodeRow) UnmarshalJSON(data []byte) error {
 		StarvedServing    bool               `json:"starved_serving"`
 		Errors            []string           `json:"errors,omitempty"`
 		Manvi             ManviTelemetry     `json:"manvi"`
+		ParameterParity   *ParameterParity   `json:"parameter_parity,omitempty"`
 	}
 	var w wireRow
 	if err := json.Unmarshal(data, &w); err != nil {
@@ -184,6 +188,7 @@ func (r *EpisodeRow) UnmarshalJSON(data []byte) error {
 		StarvedServing:           w.StarvedServing,
 		Errors:                   w.Errors,
 		Manvi:                    w.Manvi,
+		ParameterParity:          w.ParameterParity,
 	}
 	if w.Steps != nil {
 		r.Steps = *w.Steps

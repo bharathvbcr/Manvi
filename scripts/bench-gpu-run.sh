@@ -313,12 +313,74 @@ if unserved_zero_turn:
 PY
 
 # Enforce the multi-metric regression gate (pass rate, prompt/output tokens,
-# wall_s, tool_errors) across Manvi AND all proxy-instrumented external peers.
-# Only non-local paid competitor harnesses (claude/codex outside --provider local)
-# are excluded because they do not traverse the local accounting proxy.
+# wall_s, tool_errors) across Manvi AND all external peers that emit complete
+# core telemetry (via the local accounting proxy or structured CLI output).
+# Manvi cells are never excluded; external peers lacking complete telemetry
+# (or absent from the baseline) are excluded rather than fabricating zeros.
+peer_excludes=()
+all_included_have_decoding_telemetry=1
+while IFS= read -r line; do
+  case "$line" in
+    EXCLUDE:*)
+      peer_excludes+=(--exclude "${line#EXCLUDE:}")
+      ;;
+    NO_DECODING_TELEMETRY)
+      all_included_have_decoding_telemetry=0
+      ;;
+  esac
+done < <(python3 - "$RESULTS_DIR" "$TAG" "$BASELINE" "$CAPTURE_BASELINE" <<'PY'
+import glob, json, os, sys
+
+results_dir, tag, baseline_path, capture_flag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+baseline_cells = None
+if not capture_flag and baseline_path and os.path.isfile(baseline_path):
+    try:
+        baseline_cells = set((json.load(open(baseline_path)).get("cells") or {}).keys())
+    except Exception:
+        baseline_cells = None
+
+def is_finite_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+def row_has_core_telemetry(row):
+    return all(is_finite_num(row.get(k)) for k in ("prompt_tokens", "output_tokens", "tool_calls", "tool_errors"))
+
+def row_has_decoding_telemetry(row):
+    return isinstance(row.get("tool_call_telemetry"), dict)
+
+any_included_missing_decoding = False
+for sp in sorted(glob.glob(os.path.join(results_dir, "*", "summary.json"))):
+    cell_dir = os.path.basename(os.path.dirname(sp))
+    if tag and not cell_dir.endswith("__" + tag):
+        continue
+    sdoc = json.load(open(sp))
+    cfg = sdoc.get("config") or {}
+    harness = str(cfg.get("harness") or cfg.get("name") or "").strip().lower()
+    rows = sdoc.get("rows") or []
+    is_manvi = harness in ("manvi", "manvi-cli")
+    if not is_manvi:
+        has_complete = bool(rows) and all(row_has_core_telemetry(r) for r in rows)
+        if not has_complete:
+            print(f"EXCLUDE:{cell_dir}")
+            continue
+        model = str(sdoc.get("model") or "")
+        cfg_name = str(cfg.get("name") or harness)
+        cell_key = f"{model}|{cfg_name}"
+        if baseline_cells is not None and cell_key not in baseline_cells:
+            print(f"EXCLUDE:{cell_dir}")
+            continue
+    if not rows or not all(row_has_decoding_telemetry(r) for r in rows):
+        any_included_missing_decoding = True
+
+if any_included_missing_decoding:
+    print("NO_DECODING_TELEMETRY")
+PY
+)
+
 compare_args=(
   --tag "$TAG"
   --reference-config manvi
+  ${peer_excludes[@]+"${peer_excludes[@]}"}
   --json-out "$GATE_JSON"
 )
 if [[ "$PROVIDER" != "local" ]]; then
@@ -357,6 +419,13 @@ if [[ -n "$BASELINE" && -f "$BASELINE" ]]; then
     --max-starved-fraction 0.0
     --fail-on-regression
   )
+  if (( all_included_have_decoding_telemetry == 1 )); then
+    compare_args+=(
+      --max-malformed-rate-increase "$MAX_MALFORMED_RATE_INC"
+      --max-fallback-rate-increase "$MAX_FALLBACK_RATE_INC"
+      --max-repair-rate-increase "$MAX_REPAIR_RATE_INC"
+    )
+  fi
   if (( ALLOW_SHORT_DRY_RUN == 1 )); then
     compare_args+=(--gate-profile replay)
   else

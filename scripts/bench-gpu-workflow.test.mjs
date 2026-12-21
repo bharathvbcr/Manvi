@@ -494,6 +494,65 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
         assert.ok(allPeersH2H.deltas[`mock-vllm-model|${peer}`], `head-to-head.json must include paired manvi vs ${peer} delta`);
       }
 
+      // 1c. A peer emitting complete token + tool-error telemetry (opencode --format json)
+      // is eligible for gate.json while a telemetry-less peer (aider stub without proxy call) stays excluded.
+      const opencodeTelBin = path.join(tmp, "opencode-telemetry");
+      writeFileSync(
+        opencodeTelBin,
+        "#!/usr/bin/env bash\n" +
+          "if [[ \"${1:-}\" == \"--version\" ]]; then echo 'opencode 1.19.6'; exit 0; fi\n" +
+          "if [[ \"${1:-}\" == \"run\" && \"${2:-}\" == \"--help\" ]]; then echo 'Usage: opencode run --model <id> --base-url <url> --format <fmt> --max-steps <n> -- <prompt>'; exit 0; fi\n" +
+          "echo '{\"type\":\"tool_use\",\"part\":{\"type\":\"tool\",\"tool\":\"read\",\"state\":{\"status\":\"completed\"}}}'\n" +
+          "echo '{\"type\":\"step_finish\",\"part\":{\"tokens\":{\"input\":180,\"output\":40},\"cost\":0.001}}'\n" +
+          "exit 0\n",
+      );
+      chmodSync(opencodeTelBin, 0o755);
+      const aiderNoTelBin = path.join(tmp, "aider-no-telemetry");
+      writeFileSync(
+        aiderNoTelBin,
+        "#!/usr/bin/env bash\n" +
+          "if [[ \"${1:-}\" == \"--version\" ]]; then echo 'aider 0.86.1'; exit 0; fi\n" +
+          "if [[ \"${1:-}\" == \"--help\" ]]; then echo 'usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG'; exit 0; fi\n" +
+          "echo 'aider no-telemetry stub done'\n" +
+          "exit 0\n",
+      );
+      chmodSync(aiderNoTelBin, 0o755);
+      const telPeerDir = path.join(tmp, "art-telemetry-peer");
+      const rTelPeer = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", vllmPass.baseURL,
+          "--repeat", "1",
+          "--seed", "0",
+          "--harnesses", "manvi,opencode,aider",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "2",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", telPeerDir,
+          "--capture-baseline",
+          "--allow-short-dry-run",
+          "--no-coverage-audit",
+          ...extraFlags,
+        ],
+        { env: { ...baseEnv, MANVIBENCH_OPENCODE_BIN: opencodeTelBin, MANVIBENCH_AIDER_BIN: aiderNoTelBin } },
+      );
+      assert.equal(rTelPeer.status, 0, `telemetry-peer capture failed:\n${rTelPeer.stdout}\n${rTelPeer.stderr}`);
+      const telGate = JSON.parse(readFileSync(path.join(telPeerDir, "gate.json"), "utf8"));
+      assert.ok(
+        telGate.cells["mock-vllm-model|opencode"],
+        "opencode cell with complete token and tool-error telemetry must be eligible for gate.json",
+      );
+      assert.equal(
+        telGate.cells["mock-vllm-model|aider"],
+        undefined,
+        "telemetry-less aider stub must remain excluded from gate.json",
+      );
+
       // 2. Passing gate run against captured baseline.
       const passDir = path.join(tmp, "art-pass");
       const rPass = await runAsync(
