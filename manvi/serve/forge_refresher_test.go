@@ -352,7 +352,9 @@ func TestForgeStatusRefresherSubprocessEnvAllowlistAndSSHAgentGating(t *testing.
 	}
 
 	// Create a real Unix socket owned by the current user outside repoRoot.
-	sockDir := t.TempDir()
+	// shortSocketDir, not t.TempDir(): this test's long name in a macOS
+	// $TMPDIR path overruns the 104-byte socket path limit.
+	sockDir := shortSocketDir(t, "manvi-ssh-*")
 	sockPath := filepath.Join(sockDir, "agent.sock")
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", sockPath)
 	if err != nil {
