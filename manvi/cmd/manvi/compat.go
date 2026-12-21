@@ -11,20 +11,23 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
 const (
 	// compatProtocolVersion is the pinned dc-compat JSON-on-stdio wire version.
 	compatProtocolVersion = 1
 
-	// compatManifestDigest is the pinned SHA-256 hex digest of
-	// DevCouncil/protocols/schema-versions/v1.json. Checked against dc-compat
-	// before trusting any compatibility verdict.
-	compatManifestDigest = "ee3246672e387a9030c032fd9ecfd7513fda33c9f3453fc416ee4ea96c4afee9"
-
 	envCompatBinary   = "DC_COMPAT_BINARY"
 	compatProbeBudget = 5 * time.Second
 )
+
+// compatManifestDigest is the pinned SHA-256 hex digest of
+// schema-versions/v1.json, derived at initialization time from the embedded
+// @bharathvbcr/shared-contracts manifest (manvi/serve/contract_manifest.json).
+// Checked against dc-compat before trusting any compatibility verdict.
+var compatManifestDigest = serve.CompatManifestDigest
 
 type compatVersionReply struct {
 	OK              bool   `json:"ok"`
