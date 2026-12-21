@@ -1,6 +1,7 @@
 package hosttelemetry
 
 import (
+	"strconv"
 	"context"
 	"encoding/binary"
 	"os"
@@ -442,12 +443,16 @@ func TestVersionedTierContractAndSnapshotRoundTrip(t *testing.T) {
 		}
 	}
 
-	// ReadSnapshotFresh refuses an unknown schema_version loudly.
+	// WriteSnapshotAtomic and ReadSnapshotFresh both refuse an unknown schema_version loudly.
 	future := calmSnap(now)
 	future.SchemaVersion = SnapshotSchemaVersion + 1
 	future.Tier = TierSevere
-	if err := WriteSnapshotAtomic(statePath, future); err != nil {
-		t.Fatalf("WriteSnapshotAtomic(future): %v", err)
+	if err := WriteSnapshotAtomic(statePath, future); err == nil {
+		t.Fatalf("WriteSnapshotAtomic(future) = nil, want error")
+	}
+	futureJSON := []byte(`{"schema_version":2,"kind":"host_snapshot","tier":"severe","sampled_at_unix_ms":` + strconv.FormatInt(now.UnixMilli(), 10) + `}`)
+	if err := os.WriteFile(statePath, futureJSON, 0o600); err != nil {
+		t.Fatalf("WriteFile(future): %v", err)
 	}
 	if _, fresh, err := ReadSnapshotFresh(statePath, now.Add(time.Second), DefaultMaxAge); err == nil || fresh {
 		t.Fatalf("ReadSnapshotFresh(future) = (fresh=%v, err=%v), want error", fresh, err)

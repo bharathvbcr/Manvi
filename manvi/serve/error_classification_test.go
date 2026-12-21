@@ -452,11 +452,11 @@ func TestAllBusyRefusalSourcesHaveDistinctReasonsAndBoundedRetryAfter(t *testing
 	hostErr := assertWireError(t, "host pressure", steward.CheckAdmission(), ErrBusy, true, ReasonHostPressureSevere, true)
 
 	mgPressure := &MemguardClient{connected: true, pressureLevel: memguardPressureWarning}
-	mgPressErrRaw, _ := mgPressure.admission()
+	mgPressErrRaw := mgPressure.AdmissionError()
 	mgPressErr := assertWireError(t, "memguard pressure", mgPressErrRaw, ErrBusy, true, ReasonMemguardPressure, true)
 
 	mgSwap := &MemguardClient{connected: true, pressureLevel: memguardPressureNormal, swapHot: true, swapFrac: 0.85, swapFracLimit: 0.50}
-	mgSwapErrRaw, _ := mgSwap.admission()
+	mgSwapErrRaw := mgSwap.AdmissionError()
 	mgSwapErr := assertWireError(t, "memguard swap", mgSwapErrRaw, ErrBusy, true, ReasonMemguardSwap, true)
 
 	allBusyReasons := []string{

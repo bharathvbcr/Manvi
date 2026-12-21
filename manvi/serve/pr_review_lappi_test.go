@@ -692,11 +692,29 @@ func TestPRReviewLappiFailClosedPreconditions(t *testing.T) {
 		},
 	}
 
+	runTriage := func(mod *PRReviewModule, params PRReviewParams, ds prDiffScope, g prgate.Report, v PRReviewVerification) (PRLappiFirstPass, bool) {
+		pol, err := ResolvePRTriagePolicy(params)
+		if err != nil {
+			t.Fatalf("ResolvePRTriagePolicy: %v", err)
+		}
+		dec, rErr := NewPRTriageRouter(pol, mod.Deps.LappiTriage).Route(context.Background(), PRTriageInput{
+			Params:       params,
+			DiffScope:    ds,
+			Gate:         g,
+			Verification: v,
+			Egress:       egress,
+		}, PRTriageCallbacks{})
+		if rErr != nil {
+			t.Fatalf("Route: %v", rErr)
+		}
+		return dec.FirstPass, dec.Route == PRTriageRouteFastPass
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			triager := &mockLappiTriager{}
 			mod := &PRReviewModule{Deps: PRReviewDeps{LappiTriage: triager}}
-			fp, fastPass := mod.runLappiFirstPass(context.Background(), egress, PRReviewParams{}, tc.diffScope, tc.gate, tc.verify)
+			fp, fastPass := runTriage(mod, PRReviewParams{}, tc.diffScope, tc.gate, tc.verify)
 			if fastPass {
 				t.Fatalf("expected fastPass=false for %s, got true (fp=%+v)", tc.name, fp)
 			}
@@ -715,7 +733,7 @@ func TestPRReviewLappiFailClosedPreconditions(t *testing.T) {
 	t.Run("all_preconditions_clean_allows_fast_pass", func(t *testing.T) {
 		triager := &mockLappiTriager{}
 		mod := &PRReviewModule{Deps: PRReviewDeps{LappiTriage: triager}}
-		fp, fastPass := mod.runLappiFirstPass(context.Background(), egress, PRReviewParams{}, cleanDiff, cleanGate, cleanVerify)
+		fp, fastPass := runTriage(mod, PRReviewParams{}, cleanDiff, cleanGate, cleanVerify)
 		if !fastPass || fp.Escalated || fp.Status != PRLappiStatusPassed {
 			t.Fatalf("expected clean fast-pass, got fastPass=%v fp=%+v", fastPass, fp)
 		}

@@ -138,8 +138,10 @@ func ReadSnapshotFresh(path string, now time.Time, maxAge time.Duration) (HostSn
 		slog.Warn("hosttelemetry: rejected state file envelope", "path", path, "err", wrapped)
 		return HostSnapshot{}, false, wrapped
 	}
-	if err := ValidateTierContract(snap.SchemaVersion, snap.Tier, snap.RawTier); err != nil {
-		return HostSnapshot{}, false, fmt.Errorf("hosttelemetry: state file %q: %w", path, err)
+	if snap.Tier != "" || snap.RawTier != "" {
+		if err := ValidateTierContract(snap.SchemaVersion, snap.Tier, snap.RawTier); err != nil {
+			return HostSnapshot{}, false, fmt.Errorf("hosttelemetry: state file %q: %w", path, err)
+		}
 	}
 	if snap.SampledAtUnixMS <= 0 {
 		return HostSnapshot{}, false, nil

@@ -739,7 +739,13 @@ func (s *HostResourceSteward) observeDaemonSnapshot(sample HostResourceSample, s
 		rawTier = snap.Tier
 	}
 	reasons := slices.Clone(snap.Reasons)
-	directives, codes, hint := directivesForTier(snap.Tier)
+	forgeStatus := s.readForgeOffloadStatus(s.now())
+	cleanReasons := sanitizeDirectiveReasons(reasons)
+	cause := EscalationCauseNone
+	if snap.Tier != ResourceTierClear {
+		cause = EscalationCausePressure
+	}
+	directives, codes, hint, recFlags := directivesForTier(snap.Tier, cause, cleanReasons, forgeStatus)
 
 	s.mu.Lock()
 	if sample.SampledAtUnixMS > s.lastObservedMS {
@@ -750,6 +756,7 @@ func (s *HostResourceSteward) observeDaemonSnapshot(sample HostResourceSample, s
 		Active:         true,
 		Tier:           snap.Tier,
 		RawTier:        rawTier,
+		Cause:          cause,
 		Sample:         sampleCopy,
 		Readings:       cls.Readings,
 		Reasons:        reasons,
@@ -757,11 +764,15 @@ func (s *HostResourceSteward) observeDaemonSnapshot(sample HostResourceSample, s
 		Directives:     directives,
 	}
 	dirs := HostResourceDirectivesResult{
-		Tier:             snap.Tier,
-		Directives:       directives,
-		Codes:            codes,
-		Hint:             hint,
-		PauseNewLaunches: snap.Tier == ResourceTierSevere,
+		Tier:               snap.Tier,
+		Cause:              cause,
+		Directives:         directives,
+		Codes:              codes,
+		Hint:               hint,
+		Reasons:            cleanReasons,
+		RecommendedFlags:   recFlags,
+		ForgeOffloadStatus: forgeStatus,
+		PauseNewLaunches:   snap.Tier == ResourceTierSevere,
 	}
 	s.status = status
 	s.dirs = dirs
@@ -847,21 +858,30 @@ func (s *HostResourceSteward) Status() HostResourceStatusResult {
 	s.mu.RUnlock()
 	out := cloneStatusResult(st)
 	if ts, ok := s.liveMemguardTier(); ok {
+		forgeStatus := s.readForgeOffloadStatus(s.now())
 		if ts.SchemaErr != "" {
-			dirs, _, _ := directivesForTier(ResourceTierSevere)
+			reasons := []string{"memguard_schema_error: " + ts.SchemaErr}
+			dirs, _, _, _ := directivesForTier(ResourceTierSevere, EscalationCauseSensorUnavailable, reasons, forgeStatus)
 			out.Tier = ResourceTierSevere
 			out.RawTier = ResourceTierSevere
-			out.Reasons = []string{"memguard_schema_error: " + ts.SchemaErr}
+			out.Cause = EscalationCauseSensorUnavailable
+			out.Reasons = reasons
 			out.Directives = dirs
 		} else {
 			rawTier := ts.RawTier
 			if rawTier == "" {
 				rawTier = ts.Tier
 			}
-			dirs, _, _ := directivesForTier(ts.Tier)
+			cause := EscalationCauseNone
+			if ts.Tier != ResourceTierClear {
+				cause = EscalationCausePressure
+			}
+			reasons := slices.Clone(ts.Reasons)
+			dirs, _, _, _ := directivesForTier(ts.Tier, cause, reasons, forgeStatus)
 			out.Tier = ts.Tier
 			out.RawTier = rawTier
-			out.Reasons = slices.Clone(ts.Reasons)
+			out.Cause = cause
+			out.Reasons = reasons
 			out.Directives = dirs
 		}
 	}
@@ -883,16 +903,28 @@ func (s *HostResourceSteward) Directives() HostResourceDirectivesResult {
 	}
 	if ts, ok := s.liveMemguardTier(); ok {
 		tier := ts.Tier
+		cause := EscalationCauseNone
+		reasons := slices.Clone(ts.Reasons)
 		if ts.SchemaErr != "" {
 			tier = ResourceTierSevere
+			cause = EscalationCauseSensorUnavailable
+			reasons = []string{"memguard_schema_error: " + ts.SchemaErr}
+		} else if tier != ResourceTierClear {
+			cause = EscalationCausePressure
 		}
-		dirs, codes, hint := directivesForTier(tier)
+		forgeStatus := s.readForgeOffloadStatus(s.now())
+		cleanReasons := sanitizeDirectiveReasons(reasons)
+		dirs, codes, hint, recFlags := directivesForTier(tier, cause, cleanReasons, forgeStatus)
 		return HostResourceDirectivesResult{
-			Tier:             tier,
-			Directives:       dirs,
-			Codes:            codes,
-			Hint:             hint,
-			PauseNewLaunches: tier == ResourceTierSevere,
+			Tier:               tier,
+			Cause:              cause,
+			Directives:         dirs,
+			Codes:              codes,
+			Hint:               hint,
+			Reasons:            cleanReasons,
+			RecommendedFlags:   recFlags,
+			ForgeOffloadStatus: forgeStatus,
+			PauseNewLaunches:   tier == ResourceTierSevere,
 		}
 	}
 	s.mu.RLock()
