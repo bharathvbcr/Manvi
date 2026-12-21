@@ -1,0 +1,250 @@
+{
+  "cells": {
+    "qwen2.5-0.5b-instruct|manvi": {
+      "role": "mid",
+      "n_repeats": 3,
+      "n": 6,
+      "n_usable": 6,
+      "n_starved": 0,
+      "n_unserved": 0,
+      "prompt_tokens": 27127,
+      "tool_calls": 6,
+      "tool_errors": 3,
+      "infra_errors": 0,
+      "tool_error_rate_per_episode": 0.5,
+      "tool_error_rate_per_call": 0.5,
+      "tool_call_telemetry": {
+        "malformed_calls": 0,
+        "fallback_parses": 0,
+        "arguments_repaired": 0,
+        "duplicate_ids_refused": 0,
+        "reasoning_reclassified": 0,
+        "prefill_disproved": 0,
+        "unknown_kinds": 0,
+        "unknown_tool_errors": 0,
+        "disabled_tool_errors": 0,
+        "invalid_arg_errors": 0,
+        "execution_errors": 3,
+        "panicked": 0,
+        "malformed_exhausted": false,
+        "malformed_exhausted_reason": "",
+        "tool_surface_narrowed": false,
+        "fallback_formats": {},
+        "malformed_reasons": {}
+      },
+      "malformed_rate_per_call": 0.0,
+      "fallback_rate_per_call": 0.0,
+      "repair_rate_per_call": 0.0,
+      "rates": {
+        "0": 0.5,
+        "1": 0.5,
+        "2": 0.5
+      },
+      "mean": 0.5,
+      "lo": 0.5,
+      "hi": 0.5,
+      "finished": 0,
+      "finish_rate": 0.0
+    }
+  },
+  "deltas": {},
+  "interaction": {
+    "_note": "need two models with manvi+comparator"
+  },
+  "per_task": {
+    "qwen2.5-0.5b-instruct|manvi": {
+      "addfix": {
+        "passed": 3,
+        "n": 3
+      },
+      "kvspec": {
+        "passed": 0,
+        "n": 3
+      }
+    }
+  },
+  "stops": {
+    "qwen2.5-0.5b-instruct|manvi": {
+      "end_turn": 4,
+      "loop_error": 2
+    }
+  },
+  "provenance": {
+    "qwen2.5-0.5b-instruct|manvi": {
+      "dirs": [
+        "qwen2.5-0.5b-instruct__manvi__nightly-solvable"
+      ],
+      "pooled": false,
+      "reps": [
+        0,
+        1,
+        2
+      ],
+      "rep_denominators": {
+        "0": 2,
+        "1": 2,
+        "2": 2
+      },
+      "ragged_reps": [],
+      "protocol": {
+        "concurrency": 1,
+        "containment": false,
+        "dcverify_gate": false,
+        "end_of_turn_check": false,
+        "env_api_endpoint": null,
+        "env_api_provider": null,
+        "env_client_node": "devbox",
+        "env_gpu": null,
+        "env_node": "devbox",
+        "env_ollama_version": null,
+        "env_platform": "linux/amd64",
+        "external_split_id": null,
+        "external_suite": null,
+        "external_suite_version": null,
+        "forwarded_env_names": null,
+        "local_base_url": "http://127.0.0.1:8080/v1",
+        "local_base_url_class": "loopback",
+        "local_runtime": "llama.cpp",
+        "local_server_version": "b13468",
+        "max_steps": 4,
+        "max_wall": 45,
+        "num_ctx": 32768,
+        "num_predict": 16384,
+        "post_turn_max_bounces": 0,
+        "protocol_schema_version": 4,
+        "provider_credentials_forwarded": false,
+        "reasoning_effort": null,
+        "repeat_count": 3,
+        "runner": "manvibench",
+        "schedule_mode": "rotate",
+        "schedule_seed": 0,
+        "share_gpu": false,
+        "shell_env": "scrubbed",
+        "strict_tool_decoding": false,
+        "task_set_digest": "e2616e17f4a781688da8c5f6a5ad1940dbc6ca640a37a60253fa53cadbed028b",
+        "temperature": 0.2,
+        "think": false,
+        "top_p": 0.95
+      },
+      "protocol_drift": [],
+      "protocol_drift_allowed": false
+    }
+  },
+  "interaction_paired": {
+    "_note": "need two models with manvi+comparator"
+  },
+  "degenerate_intervals": {
+    "cells:qwen2.5-0.5b-instruct|manvi": "no observed variance across 3 repeats (every repeat 0.5): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+  },
+  "cell_metrics": {
+    "qwen2.5-0.5b-instruct|manvi": {
+      "prompt_tokens": {
+        "n_repeats": 3,
+        "n_usable": 6,
+        "by_repeat": {
+          "0": 4060.5,
+          "1": 5441.5,
+          "2": 4061.5
+        },
+        "mean": 4521.166666666667,
+        "lo": 4060.5,
+        "hi": 5441.5
+      },
+      "output_tokens": {
+        "n_repeats": 3,
+        "n_usable": 6,
+        "by_repeat": {
+          "0": 87.5,
+          "1": 68.5,
+          "2": 50.5
+        },
+        "mean": 68.83333333333333,
+        "lo": 50.5,
+        "hi": 87.5
+      },
+      "wall_s": {
+        "n_repeats": 3,
+        "n_usable": 6,
+        "by_repeat": {
+          "0": 34.85,
+          "1": 21.05,
+          "2": 32.9
+        },
+        "mean": 29.600000000000005,
+        "lo": 21.05,
+        "hi": 34.85
+      },
+      "tool_errors": {
+        "n_repeats": 3,
+        "n_usable": 6,
+        "by_repeat": {
+          "0": 0.5,
+          "1": 0.5,
+          "2": 0.5
+        },
+        "mean": 0.5,
+        "lo": 0.5,
+        "hi": 0.5
+      }
+    }
+  },
+  "reference_config": "manvi",
+  "sensitivity": {
+    "_rule": "Preregistration \u00a77 dual report. `cells.*` is the primary analysis (serving errors scored as failures). This section re-estimates every cell, paired delta and confirmatory test with non-timeout `error:*` episodes removed (mh.stats.is_infra_failure: stop_reason error:*, no timeout named in the stop reason or error text, not already excluded as starved). `infra_failure_rate` is n_infra / n_usable. Errored episodes are NOT assumed failed: the final verifier runs after an error, so `n_infra_passed` of them passed and are removed with the rest. Same estimator, same weights rule, same \u0160id\u00e1k family as the primary analysis.",
+    "cells": {
+      "qwen2.5-0.5b-instruct|manvi": {
+        "n_usable": 6,
+        "n_infra": 0,
+        "n_infra_passed": 0,
+        "infra_failure_rate": 0.0,
+        "n_scored": 6,
+        "n_repeats": 3,
+        "rates": {
+          "0": 0.5,
+          "1": 0.5,
+          "2": 0.5
+        },
+        "mean": 0.5,
+        "lo": 0.5,
+        "hi": 0.5,
+        "primary_mean": 0.5,
+        "shift": 0.0,
+        "degenerate": "no observed variance across 3 repeats (every repeat 0.5): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      }
+    },
+    "deltas": {},
+    "confirmatory": {}
+  },
+  "unserved_cells": {},
+  "coverage": {
+    "nominal": 0.95,
+    "measured": 0.971,
+    "mc_stderr": 0.0023731413780051125,
+    "zero_width_fraction": 0.1508,
+    "trials": 5000,
+    "n_repeats": 3,
+    "n_tasks": 2,
+    "p": 0.5,
+    "n_boot": 10000,
+    "rng_seed": 20260824,
+    "distinct_samples": 10,
+    "note": "Monte-Carlo coverage of the percentile bootstrap against a known Binomial truth at this grid's cell shape. Measured well below nominal is the known small-n deficiency of the percentile method, not an implementation fault -- but an interval reported as 95% that covers less than that is a reader-facing error either way.",
+    "p_source": "median cell mean",
+    "cell_mean_range": [
+      0.5,
+      0.5
+    ]
+  },
+  "multiplicity": {
+    "n_intervals": 0,
+    "n_excluding_zero": 0,
+    "nominal_per_interval_coverage": 0.95,
+    "fwer_at_nominal_coverage": 0.0,
+    "sidak_alpha_for_fwer": 0.05,
+    "fwer_target": 0.05,
+    "correction_applied": false,
+    "note": "No multiplicity correction is applied to the reported intervals; these are the numbers needed to read them. With this many intervals, one excluding zero is the expected outcome under a global null, not a finding.",
+    "measured_per_interval_coverage": 0.971,
+    "fwer_at_measured_coverage": 0.0
+  }
+}

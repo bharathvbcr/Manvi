@@ -142,7 +142,7 @@ jobs:
         run: |
           set -euo pipefail
           out_root="$RUNNER_TEMP/bench-nightly"
-          mkdir -p "$out_root/results" "$out_root/work" "$out_root/artifacts"
+          mkdir -p "$out_root/results" "$out_root/work" "$out_root/results-solvable" "$out_root/work-solvable" "$out_root/artifacts"
           tasks_arg="${{ inputs.tasks }}"
           if [ -z "$tasks_arg" ]; then
             tasks_arg="classfix,parser"
@@ -169,8 +169,9 @@ jobs:
             --transcripts \
             --allow-uncontained)
 
-          # Full multi-harness comparison (manvi + aider) against committed baseline
-          # without --no-coverage-audit so bootstrap 95% CIs and interval coverage are reported.
+          # Full multi-harness comparison (manvi + aider) against frozen 0.5B wire-probe
+          # baseline. Passes --allow-zero-pass-baseline explicitly because the 0.5B probe
+          # scores 0.0% on classfix,parser and gates loopback wire, latency, and error budgets.
           MH_RESULTS="$out_root/results" python3 bench/compare.py \
             --tag nightly-live \
             --reference-config manvi \
@@ -179,6 +180,7 @@ jobs:
             --max-wall-s-increase 1.0 \
             --max-wall-s-abs 30.0 \
             --max-tool-errors-increase 0.5 \
+            --allow-zero-pass-baseline \
             --fail-on-regression \
             --json-out "$out_root/artifacts/nightly-live-report.json"
 
@@ -195,11 +197,53 @@ jobs:
             --max-wall-s-abs 30.0 \
             --max-tool-errors-increase 0.5 \
             --max-malformed-rate-increase 0.25 \
+            --allow-zero-pass-baseline \
             --fail-on-regression \
             --json-out "$out_root/artifacts/nightly-live-manvi-gate.json"
 
+          # Solvable zero-spend CPU live tier: calibrated small-model slice with 50.0%
+          # baseline pass rate (> 0.15 max_drop) and non-skipped Monte-Carlo coverage audit.
+          # Runs WITHOUT --allow-zero-pass-baseline so pass-rate regression gating is active.
+          (cd manvi && go run ./cmd/manvibench \
+            --bench-root "$GITHUB_WORKSPACE/bench" \
+            --tasks-dir "$GITHUB_WORKSPACE/bench/ci/solvable-tasks" \
+            --results-dir "$out_root/results-solvable" \
+            --work-dir "$out_root/work-solvable" \
+            --provider local \
+            --base-url http://127.0.0.1:8080/v1 \
+            --local-server-version "$LLAMA_CPP_VERSION" \
+            --model "$LOCAL_PROBE_MODEL_ALIAS" \
+            --config manvi \
+            --harnesses manvi \
+            --schedule rotate \
+            --tag nightly-solvable \
+            --tasks addfix,kvspec \
+            --repeat 3 \
+            --seed 0 \
+            --temperature 0.2 \
+            --core-tools-only \
+            --max-steps 4 \
+            --timeout 45s \
+            --transcripts \
+            --allow-uncontained)
+
+          MH_RESULTS="$out_root/results-solvable" python3 bench/compare.py \
+            --tag nightly-solvable \
+            --reference-config manvi \
+            --baseline bench/baselines/ci-live/local-solvable-baseline.json \
+            --max-drop 0.15 \
+            --max-prompt-tokens-increase 0.50 \
+            --max-output-tokens-increase 0.50 \
+            --max-wall-s-increase 1.0 \
+            --max-wall-s-abs 30.0 \
+            --max-tool-errors-increase 0.5 \
+            --max-malformed-rate-increase 0.25 \
+            --fail-on-regression \
+            --json-out "$out_root/artifacts/nightly-solvable-gate.json"
+
           # Collect summary JSONs and scrubbed transcripts for artifact upload.
           cp -R "$out_root/results" "$out_root/artifacts/results"
+          cp -R "$out_root/results-solvable" "$out_root/artifacts/results-solvable"
 
       - name: Save Go caches
         if: ${{ !cancelled() && steps.bench-live.outcome == 'success' && steps.go-cache.outputs.cache-hit != 'true' }}
@@ -222,10 +266,13 @@ jobs:
           path: |
             ${{ runner.temp }}/bench-nightly/artifacts/nightly-live-report.json
             ${{ runner.temp }}/bench-nightly/artifacts/nightly-live-manvi-gate.json
+            ${{ runner.temp }}/bench-nightly/artifacts/nightly-solvable-gate.json
             ${{ runner.temp }}/bench-nightly/artifacts/results/**/summary.json
             ${{ runner.temp }}/bench-nightly/artifacts/results/**/head_to_head.json
             ${{ runner.temp }}/bench-nightly/artifacts/results/**/report.md
             ${{ runner.temp }}/bench-nightly/artifacts/results/**/transcripts/**
+            ${{ runner.temp }}/bench-nightly/artifacts/results-solvable/**/summary.json
+            ${{ runner.temp }}/bench-nightly/artifacts/results-solvable/**/transcripts/**
           if-no-files-found: ignore
           retention-days: 14
 

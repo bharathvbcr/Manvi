@@ -908,6 +908,7 @@ def evaluate_regression_gate(
     ergonomics_baseline=None,
     require_ergonomics=False,
     ergonomics_thresholds=None,
+    allow_zero_pass_baseline=False,
 ):
     """Evaluate a compare.py report against a baseline report, failing closed.
 
@@ -985,6 +986,7 @@ def evaluate_regression_gate(
     baseline_drifts = []
     missing_baseline = []
     unmeasurable = []
+    unmeasurable_pass_rate_baseline = []
     regressed = []
     missing_baseline_metrics = []
     unmeasurable_metrics = []
@@ -1148,7 +1150,15 @@ def evaluate_regression_gate(
         drop_ci_lo = base_mean - cur_hi
         drop_ci_hi = base_mean - cur_lo
         threshold = base_mean - max_drop
-        pass_regressed = bool(drop_ci_lo > max_drop + eps)
+        pass_rate_baseline_unmeasurable = bool(base_mean <= max_drop + eps)
+        pass_rate_headroom_failed = bool(
+            pass_rate_baseline_unmeasurable and not allow_zero_pass_baseline
+        )
+        if pass_rate_headroom_failed:
+            unmeasurable_pass_rate_baseline.append(key)
+        pass_regressed = bool(
+            not pass_rate_baseline_unmeasurable and drop_ci_lo > max_drop + eps
+        )
 
         if is_dec_regressed and n_unserved == 0:
             decoding_regressed.append(key)
@@ -1194,6 +1204,8 @@ def evaluate_regression_gate(
                 regressed.append(key)
         elif is_dec_regressed:
             status = "decoding_regressed"
+        elif pass_rate_headroom_failed:
+            status = "unmeasurable_pass_rate_baseline"
         elif any_metric_missing or any_dec_missing:
             status = "missing_baseline_metric"
         elif any_metric_unmeasurable or any_dec_unmeasurable:
@@ -1215,6 +1227,10 @@ def evaluate_regression_gate(
             "status": status,
             "regressed": is_regressed,
             "pass_rate_regressed": pass_regressed,
+            "pass_rate_baseline_unmeasurable": pass_rate_baseline_unmeasurable,
+            "pass_rate_gating_disabled": bool(
+                allow_zero_pass_baseline and pass_rate_baseline_unmeasurable
+            ),
             "decoding_regressed": is_dec_regressed,
             "tool_call_decoding": dec_diag,
             "baseline_mean": base_mean,
@@ -1293,6 +1309,8 @@ def evaluate_regression_gate(
         _add_reason("degenerate_intervals")
     if unmeasurable:
         _add_reason("unmeasurable_cells")
+    if unmeasurable_pass_rate_baseline:
+        _add_reason("unmeasurable_pass_rate_baseline")
     if missing_baseline_metrics:
         _add_reason("missing_baseline_metrics")
     if unmeasurable_metrics:
@@ -1323,6 +1341,8 @@ def evaluate_regression_gate(
         "partial_cells_allowed": waive_missing_cells,
         "allow_dropped_cells": waive_missing_cells,
         "dropped_cells_allowed": waive_missing_cells and bool(coverage["dropped_baseline_cells"]),
+        "allow_zero_pass_baseline": bool(allow_zero_pass_baseline),
+        "zero_pass_baseline_allowed": bool(allow_zero_pass_baseline),
         "strict_degeneracy": bool(strict_degeneracy or effective_profile == "stochastic"),
         "tool_call_thresholds": {
             "max_malformed_rate_increase": thresholds["malformed"],
@@ -1354,6 +1374,7 @@ def evaluate_regression_gate(
         "protocol_drift_allowed": bool(allow_drift) and has_drift,
         "missing_baseline_cells": missing_baseline,
         "unmeasurable_cells": unmeasurable,
+        "unmeasurable_pass_rate_baseline_cells": unmeasurable_pass_rate_baseline,
         "regressed_cells": regressed,
         "pass_rate_regressed_cells": list(regressed),
         "decoding_regressed_cells": decoding_regressed,

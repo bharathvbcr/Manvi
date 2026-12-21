@@ -244,20 +244,27 @@ jobs:
           PAID_PROVIDER: ${{ inputs.paid_provider }}
           PAID_MODEL: ${{ inputs.paid_model }}
           PAID_HARNESSES: ${{ inputs.paid_harnesses }}
+          CAPTURE_BASELINE: ${{ inputs.capture_baseline == true && '1' || '0' }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
         run: |
           ARTIFACT_DIR="$RUNNER_TEMP/bench-paid-${PAID_PROVIDER}"
-          bash scripts/bench-gpu-run.sh \
-            --provider "$PAID_PROVIDER" \
-            --model "$PAID_MODEL" \
-            --repeat 5 \
-            --harnesses "$PAID_HARNESSES" \
-            --schedule rotate \
-            --allow-paid-spend \
-            --artifact-dir "$ARTIFACT_DIR" \
+          args=(
+            --provider "$PAID_PROVIDER"
+            --model "$PAID_MODEL"
+            --repeat 5
+            --harnesses "$PAID_HARNESSES"
+            --schedule rotate
+            --baseline "bench/baselines/hosted-live/${PAID_PROVIDER}.json"
+            --allow-paid-spend
+            --artifact-dir "$ARTIFACT_DIR"
             --manvibench-bin "$RUNNER_TEMP/bin/manvibench"
+          )
+          if [[ "$CAPTURE_BASELINE" == "1" ]]; then
+            args+=(--capture-baseline)
+          fi
+          bash scripts/bench-gpu-run.sh "${args[@]}"
 
       - name: Upload paid comparison gate JSON and scrubbed transcripts
         if: always()

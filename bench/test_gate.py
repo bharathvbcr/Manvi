@@ -358,6 +358,91 @@ check("paired ergonomics comparison regression fails closed",
       and eg_cmp_reg["regressed_metrics"] == ["wrong_tool_rate"],
       str(eg_cmp_reg))
 
+# ----------------------------------------------------------- fail-closed baseline headroom gate
+# Hidden pass-rate regression: bench/baselines/ci-live/local-live-baseline.json
+# scores 0.0% pass_rate across all episodes, so drop_ci_lo = base_mean - cur_hi
+# can never exceed max_drop (0.15). Before the fail-closed headroom gate,
+# evaluate_regression_gate silently passed a 0.0% baseline against max_drop=0.15.
+print("fail-closed baseline headroom gate (local-live-baseline.json / pass_rate vs max_drop)")
+zero_pass_base = _make_report(
+    cells={
+        "m|manvi": {
+            "n_repeats": 3,
+            "n": 6,
+            "n_usable": 6,
+            "n_starved": 0,
+            "n_unserved": 0,
+            "mean": 0.0,
+            "lo": 0.0,
+            "hi": 0.0,
+        },
+    },
+    per_task={
+        "m|manvi": {
+            "classfix": {"passed": 0, "n": 3},
+            "parser": {"passed": 0, "n": 3},
+        },
+    },
+)
+zero_pass_cur = copy.deepcopy(zero_pass_base)
+g_zero_fail = gate_mod.evaluate_regression_gate(zero_pass_cur, zero_pass_base, max_drop=0.15)
+check("evaluate_regression_gate fails closed with unmeasurable_pass_rate_baseline when base_mean=0.0 and max_drop=0.15",
+      g_zero_fail["passed"] is False
+      and "unmeasurable_pass_rate_baseline" in g_zero_fail["failure_reasons"]
+      and g_zero_fail["cells"]["m|manvi"]["status"] == "unmeasurable_pass_rate_baseline"
+      and g_zero_fail.get("zero_pass_baseline_allowed") is False,
+      str(g_zero_fail))
+
+g_zero_wire = gate_mod.evaluate_regression_gate(
+    zero_pass_cur, zero_pass_base, max_drop=0.15, allow_zero_pass_baseline=True
+)
+check("evaluate_regression_gate with allow_zero_pass_baseline=True passes wire checks and records zero_pass_baseline_allowed",
+      g_zero_wire["passed"] is True
+      and g_zero_wire.get("zero_pass_baseline_allowed") is True
+      and g_zero_wire["cells"]["m|manvi"].get("pass_rate_gating_disabled") is True,
+      str(g_zero_wire))
+
+# Boundary check: base_mean == max_drop has zero headroom; base_mean > max_drop is measurable.
+edge_base = copy.deepcopy(zero_pass_base)
+edge_base["cells"]["m|manvi"]["mean"] = 0.15
+edge_base["cells"]["m|manvi"]["lo"] = 0.05
+edge_base["cells"]["m|manvi"]["hi"] = 0.25
+g_edge_fail = gate_mod.evaluate_regression_gate(copy.deepcopy(edge_base), edge_base, max_drop=0.15)
+check("evaluate_regression_gate fails closed when base_mean == max_drop (zero pass_rate drop headroom)",
+      g_edge_fail["passed"] is False
+      and "unmeasurable_pass_rate_baseline" in g_edge_fail["failure_reasons"],
+      str(g_edge_fail))
+
+headroom_base = copy.deepcopy(zero_pass_base)
+headroom_base["cells"]["m|manvi"]["mean"] = 0.50
+headroom_base["cells"]["m|manvi"]["lo"] = 0.25
+headroom_base["cells"]["m|manvi"]["hi"] = 0.75
+g_headroom_ok = gate_mod.evaluate_regression_gate(copy.deepcopy(headroom_base), headroom_base, max_drop=0.15)
+check("evaluate_regression_gate passes when base_mean > max_drop (active pass_rate drop headroom)",
+      g_headroom_ok["passed"] is True
+      and "unmeasurable_pass_rate_baseline" not in g_headroom_ok["failure_reasons"],
+      str(g_headroom_ok))
+
+# Real frozen baseline file: bench/baselines/ci-live/local-live-baseline.json
+live_base_path = os.path.join(HERE, "baselines", "ci-live", "local-live-baseline.json")
+with open(live_base_path, encoding="utf-8") as f:
+    live_base_doc = json.load(f)
+g_live_hidden_reg = gate_mod.evaluate_regression_gate(
+    live_base_doc, live_base_doc, max_drop=0.15, allow_drift=True
+)
+check("local-live-baseline.json fails closed against max_drop=0.15 instead of silently masking pass_rate drops",
+      g_live_hidden_reg["passed"] is False
+      and g_live_hidden_reg["failure_reasons"] == ["unmeasurable_pass_rate_baseline"],
+      str(g_live_hidden_reg))
+g_live_wire_ok = gate_mod.evaluate_regression_gate(
+    live_base_doc, live_base_doc, max_drop=0.15, allow_drift=True, allow_zero_pass_baseline=True
+)
+check("local-live-baseline.json passes wire-probe mode when allow_zero_pass_baseline=True",
+      g_live_wire_ok["passed"] is True
+      and g_live_wire_ok.get("zero_pass_baseline_allowed") is True
+      and not g_live_wire_ok.get("unmeasurable_pass_rate_baseline_cells"),
+      str(g_live_wire_ok))
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
