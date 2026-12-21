@@ -1,0 +1,1387 @@
+{
+ "active_harnesses": [
+  "manvi",
+  "aider",
+  "opencode",
+  "pi"
+ ],
+ "config": {
+  "core_tools_only": true,
+  "dcverify_gate": false,
+  "devmap_mode": "off",
+  "devmap_sha256": "",
+  "effort": "",
+  "effort_ceiling": "",
+  "end_of_turn_check": false,
+  "harnesses": [
+   "manvi",
+   "aider",
+   "opencode",
+   "pi"
+  ],
+  "name": "manvi",
+  "post_turn_max_bounces": 0,
+  "provider": "local",
+  "runner": "manvibench"
+ },
+ "episodes": [
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "errors": [
+    "no searcher is configured, so no listing ran — this is not an empty repository. Build the analysis plane with `cargo build --release --manifest-path crates/Cargo.toml`, or set MANVI_GREP_BINARY to a"
+   ],
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 1,
+     "pre_step_count": 2,
+     "tools_dispatching_count": 1,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 2,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 1,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 432,
+   "passed": false,
+   "prompt_tokens": 5665,
+   "rep": 0,
+   "seed": null,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "classfix",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 1,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 1,
+   "tool_errors": 1,
+   "wall_s": 83.8
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "finished": true,
+   "harness": "manvi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 1,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 1
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 1,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": {},
+    "policy_rungs": {},
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 294,
+   "passed": false,
+   "prompt_tokens": 2657,
+   "rep": 1,
+   "seed": null,
+   "starved_serving": false,
+   "steps": 1,
+   "stop_reason": "end_turn",
+   "task": "classfix",
+   "tool_call_telemetry": {
+    "arguments_repaired": 0,
+    "disabled_tool_errors": 0,
+    "duplicate_ids_refused": 0,
+    "execution_errors": 0,
+    "fallback_parses": 0,
+    "invalid_arg_errors": 0,
+    "malformed_calls": 0,
+    "malformed_exhausted": false,
+    "panicked": 0,
+    "prefill_disproved": 0,
+    "reasoning_reclassified": 0,
+    "tool_surface_narrowed": false,
+    "unknown_kinds": 0,
+    "unknown_tool_errors": 0
+   },
+   "tool_calls": 0,
+   "tool_errors": 0,
+   "wall_s": 69.5
+  },
+  {
+   "cost_usd": null,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "finished": true,
+   "harness": "aider",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 0,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 0,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": null,
+    "policy_rungs": null,
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 52,
+   "parameter_parity": {
+    "forwarded": [
+     "base_url"
+    ],
+    "unsupported": [
+     "json_output",
+     "max_steps"
+    ]
+   },
+   "passed": false,
+   "prompt_tokens": 1926,
+   "rep": 0,
+   "seed": null,
+   "starved_serving": false,
+   "steps": 1,
+   "stop_reason": "end_turn",
+   "task": "classfix",
+   "tool_call_telemetry": null,
+   "tool_calls": 0,
+   "tool_errors": 0,
+   "wall_s": 55
+  },
+  {
+   "cost_usd": null,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "finished": true,
+   "harness": "aider",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 0,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 0,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": null,
+    "policy_rungs": null,
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 108,
+   "parameter_parity": {
+    "forwarded": [
+     "base_url"
+    ],
+    "unsupported": [
+     "json_output",
+     "max_steps"
+    ]
+   },
+   "passed": false,
+   "prompt_tokens": 3847,
+   "rep": 1,
+   "seed": null,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "classfix",
+   "tool_call_telemetry": null,
+   "tool_calls": 0,
+   "tool_errors": 0,
+   "wall_s": 75.1
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "errors": [
+    "exit status 1"
+   ],
+   "exit_code": 1,
+   "finished": false,
+   "harness": "opencode",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 0,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 0,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": null,
+    "policy_rungs": null,
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 408,
+   "parameter_parity": {
+    "forwarded": [
+     "base_url",
+     "json_output"
+    ],
+    "unsupported": [
+     "max_steps"
+    ]
+   },
+   "passed": false,
+   "prompt_tokens": 7703,
+   "rep": 0,
+   "seed": null,
+   "starved_serving": false,
+   "steps": 3,
+   "stop_reason": "exit_error",
+   "task": "classfix",
+   "tool_call_telemetry": null,
+   "tool_calls": 1,
+   "tool_errors": 0,
+   "wall_s": 178.9
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "finished": true,
+   "harness": "opencode",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 0,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 0,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": null,
+    "policy_rungs": null,
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 148,
+   "parameter_parity": {
+    "forwarded": [
+     "base_url",
+     "json_output"
+    ],
+    "unsupported": [
+     "max_steps"
+    ]
+   },
+   "passed": false,
+   "prompt_tokens": 7702,
+   "rep": 1,
+   "seed": null,
+   "starved_serving": false,
+   "steps": 2,
+   "stop_reason": "end_turn",
+   "task": "classfix",
+   "tool_call_telemetry": null,
+   "tool_calls": 0,
+   "tool_errors": 0,
+   "wall_s": 169.2
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "finished": true,
+   "harness": "pi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 0,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 0,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": null,
+    "policy_rungs": null,
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 592,
+   "parameter_parity": {
+    "forwarded": [
+     "base_url",
+     "json_output"
+    ],
+    "unsupported": [
+     "max_steps"
+    ]
+   },
+   "passed": false,
+   "prompt_tokens": 1627,
+   "rep": 0,
+   "seed": null,
+   "starved_serving": false,
+   "steps": 1,
+   "stop_reason": "end_turn",
+   "task": "classfix",
+   "tool_call_telemetry": null,
+   "tool_calls": 0,
+   "tool_errors": 0,
+   "wall_s": 72.7
+  },
+  {
+   "cost_usd": 0,
+   "devmap_invocations": 0,
+   "devmap_mode": "off",
+   "finished": true,
+   "harness": "pi",
+   "manvi": {
+    "bus": {
+     "dispatched_calls": 0,
+     "pre_step_count": 0,
+     "tools_dispatching_count": 0,
+     "turn_stopping_count": 0
+    },
+    "compactions": {
+     "context_overflows": 0,
+     "histories_evicted": 0,
+     "tool_results_compacted": 0
+    },
+    "effort": {
+     "from": "",
+     "raised": 0,
+     "to": ""
+    },
+    "loop": {
+     "bounces": 0,
+     "bounces_exhausted": false,
+     "budget_spent": 0,
+     "context_overflowed": false,
+     "decoding": {},
+     "denied": 0,
+     "final_empty": false,
+     "final_truncated": false,
+     "malformed": 0,
+     "malformed_exhausted": false,
+     "mutated": false,
+     "no_progress_steps": 0,
+     "panicked": 0,
+     "qualified": 0,
+     "repeated": 0,
+     "sensor_verdict": "",
+     "stalled": 0,
+     "tool_activations": 0,
+     "tool_deactivations": 0,
+     "tool_surface_narrowed": false,
+     "truncated_by_steps": false,
+     "truncated_by_tokens": false,
+     "wrote_count": 0
+    },
+    "policy_rules": null,
+    "policy_rungs": null,
+    "sub_agents": {
+     "cost_nano_usd": 0,
+     "invocations": 0,
+     "output_tokens": 0,
+     "prompt_tokens": 0,
+     "steps": 0
+    },
+    "tool_calls": {
+     "arguments_repaired": 0,
+     "disabled_tool_errors": 0,
+     "duplicate_ids_refused": 0,
+     "execution_errors": 0,
+     "fallback_parses": 0,
+     "invalid_arg_errors": 0,
+     "malformed_calls": 0,
+     "malformed_exhausted": false,
+     "panicked": 0,
+     "prefill_disproved": 0,
+     "reasoning_reclassified": 0,
+     "tool_surface_narrowed": false,
+     "unknown_kinds": 0,
+     "unknown_tool_errors": 0
+    }
+   },
+   "output_tokens": 419,
+   "parameter_parity": {
+    "forwarded": [
+     "base_url",
+     "json_output"
+    ],
+    "unsupported": [
+     "max_steps"
+    ]
+   },
+   "passed": false,
+   "prompt_tokens": 1627,
+   "rep": 1,
+   "seed": null,
+   "starved_serving": false,
+   "steps": 1,
+   "stop_reason": "end_turn",
+   "task": "classfix",
+   "tool_call_telemetry": null,
+   "tool_calls": 0,
+   "tool_errors": 0,
+   "wall_s": 49.3
+  }
+ ],
+ "execution_order": [
+  {
+   "task": "classfix",
+   "rep": 0,
+   "order": [
+    "manvi",
+    "aider",
+    "opencode",
+    "pi"
+   ]
+  },
+  {
+   "task": "classfix",
+   "rep": 1,
+   "order": [
+    "aider",
+    "opencode",
+    "pi",
+    "manvi"
+   ]
+  }
+ ],
+ "harness_dirs": {
+  "aider": "/tmp/clean-rerun-results/qwen2.5-1.5b-instruct__manvi__aider__local-qwen25-15b-clean",
+  "manvi": "/tmp/clean-rerun-results/qwen2.5-1.5b-instruct__manvi__manvi__local-qwen25-15b-clean",
+  "opencode": "/tmp/clean-rerun-results/qwen2.5-1.5b-instruct__manvi__opencode__local-qwen25-15b-clean",
+  "pi": "/tmp/clean-rerun-results/qwen2.5-1.5b-instruct__manvi__pi__local-qwen25-15b-clean"
+ },
+ "harnesses": [
+  {
+   "harness": "manvi",
+   "available": true,
+   "binary": "in-process",
+   "n": 2,
+   "n_usable": 2,
+   "n_starved": 0,
+   "n_repeats": 2,
+   "passed": 0,
+   "pass_rate": 0,
+   "pass_rate_ci": {
+    "mean": 0,
+    "lo": 0,
+    "hi": 0,
+    "n_repeats": 2,
+    "n_usable": 2,
+    "degenerate": "no observed variance across 2 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+   },
+   "min_of_n_wall_s": 69.5,
+   "wall_total_s": 153.3,
+   "wall_spread": {
+    "min": 69.5,
+    "q1": 73.08,
+    "median": 76.65,
+    "q3": 80.22,
+    "max": 83.8,
+    "iqr": 7.15,
+    "min_of_n": 69.5,
+    "count": 2
+   },
+   "tool_errors": 1,
+   "prompt_tokens": 8322,
+   "prompt_tokens_ci": {
+    "mean": 4161,
+    "lo": 2657,
+    "hi": 5665,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "output_tokens": 726,
+   "output_tokens_ci": {
+    "mean": 363,
+    "lo": 294,
+    "hi": 432,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "cost_usd": 0,
+   "per_task": {
+    "classfix": {
+     "task": "classfix",
+     "n": 2,
+     "passed": 0,
+     "pass_rate": 0,
+     "min_of_n_wall_s": 69.5,
+     "wall_spread": {
+      "min": 69.5,
+      "q1": 73.08,
+      "median": 76.65,
+      "q3": 80.22,
+      "max": 83.8,
+      "iqr": 7.15,
+      "min_of_n": 69.5,
+      "count": 2
+     },
+     "tool_errors": 1,
+     "prompt_tokens": 8322,
+     "output_tokens": 726,
+     "cost_usd": 0
+    }
+   }
+  },
+  {
+   "harness": "aider",
+   "available": true,
+   "binary": "/tmp/peer-tools/bin/aider",
+   "n": 2,
+   "n_usable": 2,
+   "n_starved": 0,
+   "n_repeats": 2,
+   "passed": 0,
+   "pass_rate": 0,
+   "pass_rate_ci": {
+    "mean": 0,
+    "lo": 0,
+    "hi": 0,
+    "n_repeats": 2,
+    "n_usable": 2,
+    "degenerate": "no observed variance across 2 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+   },
+   "min_of_n_wall_s": 55,
+   "wall_total_s": 130.1,
+   "wall_spread": {
+    "min": 55,
+    "q1": 60.03,
+    "median": 65.05,
+    "q3": 70.07,
+    "max": 75.1,
+    "iqr": 10.05,
+    "min_of_n": 55,
+    "count": 2
+   },
+   "tool_errors": 0,
+   "prompt_tokens": 5773,
+   "prompt_tokens_ci": {
+    "mean": 2886.5,
+    "lo": 1926,
+    "hi": 3847,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "output_tokens": 160,
+   "output_tokens_ci": {
+    "mean": 80,
+    "lo": 52,
+    "hi": 108,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "cost_usd": null,
+   "per_task": {
+    "classfix": {
+     "task": "classfix",
+     "n": 2,
+     "passed": 0,
+     "pass_rate": 0,
+     "min_of_n_wall_s": 55,
+     "wall_spread": {
+      "min": 55,
+      "q1": 60.03,
+      "median": 65.05,
+      "q3": 70.07,
+      "max": 75.1,
+      "iqr": 10.05,
+      "min_of_n": 55,
+      "count": 2
+     },
+     "tool_errors": 0,
+     "prompt_tokens": 5773,
+     "output_tokens": 160,
+     "cost_usd": null
+    }
+   }
+  },
+  {
+   "harness": "opencode",
+   "available": true,
+   "binary": "/tmp/peer-tools/bin/opencode",
+   "n": 2,
+   "n_usable": 2,
+   "n_starved": 0,
+   "n_repeats": 2,
+   "passed": 0,
+   "pass_rate": 0,
+   "pass_rate_ci": {
+    "mean": 0,
+    "lo": 0,
+    "hi": 0,
+    "n_repeats": 2,
+    "n_usable": 2,
+    "degenerate": "no observed variance across 2 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+   },
+   "min_of_n_wall_s": 169.2,
+   "wall_total_s": 348.1,
+   "wall_spread": {
+    "min": 169.2,
+    "q1": 171.63,
+    "median": 174.05,
+    "q3": 176.48,
+    "max": 178.9,
+    "iqr": 4.85,
+    "min_of_n": 169.2,
+    "count": 2
+   },
+   "tool_errors": 0,
+   "prompt_tokens": 15405,
+   "prompt_tokens_ci": {
+    "mean": 7702.5,
+    "lo": 7702,
+    "hi": 7703,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "output_tokens": 556,
+   "output_tokens_ci": {
+    "mean": 278,
+    "lo": 148,
+    "hi": 408,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "cost_usd": 0,
+   "per_task": {
+    "classfix": {
+     "task": "classfix",
+     "n": 2,
+     "passed": 0,
+     "pass_rate": 0,
+     "min_of_n_wall_s": 169.2,
+     "wall_spread": {
+      "min": 169.2,
+      "q1": 171.63,
+      "median": 174.05,
+      "q3": 176.48,
+      "max": 178.9,
+      "iqr": 4.85,
+      "min_of_n": 169.2,
+      "count": 2
+     },
+     "tool_errors": 0,
+     "prompt_tokens": 15405,
+     "output_tokens": 556,
+     "cost_usd": 0
+    }
+   }
+  },
+  {
+   "harness": "pi",
+   "available": true,
+   "binary": "/tmp/peer-tools/npm/node_modules/.bin/pi",
+   "n": 2,
+   "n_usable": 2,
+   "n_starved": 0,
+   "n_repeats": 2,
+   "passed": 0,
+   "pass_rate": 0,
+   "pass_rate_ci": {
+    "mean": 0,
+    "lo": 0,
+    "hi": 0,
+    "n_repeats": 2,
+    "n_usable": 2,
+    "degenerate": "no observed variance across 2 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+   },
+   "min_of_n_wall_s": 49.3,
+   "wall_total_s": 122,
+   "wall_spread": {
+    "min": 49.3,
+    "q1": 55.15,
+    "median": 61,
+    "q3": 66.85,
+    "max": 72.7,
+    "iqr": 11.7,
+    "min_of_n": 49.3,
+    "count": 2
+   },
+   "tool_errors": 0,
+   "prompt_tokens": 3254,
+   "prompt_tokens_ci": {
+    "mean": 1627,
+    "lo": 1627,
+    "hi": 1627,
+    "n_repeats": 2,
+    "n_usable": 2,
+    "degenerate": "no observed variance across 2 repeats (every repeat 1627): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+   },
+   "output_tokens": 1011,
+   "output_tokens_ci": {
+    "mean": 505.5,
+    "lo": 419,
+    "hi": 592,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "cost_usd": 0,
+   "per_task": {
+    "classfix": {
+     "task": "classfix",
+     "n": 2,
+     "passed": 0,
+     "pass_rate": 0,
+     "min_of_n_wall_s": 49.3,
+     "wall_spread": {
+      "min": 49.3,
+      "q1": 55.15,
+      "median": 61,
+      "q3": 66.85,
+      "max": 72.7,
+      "iqr": 11.7,
+      "min_of_n": 49.3,
+      "count": 2
+     },
+     "tool_errors": 0,
+     "prompt_tokens": 3254,
+     "output_tokens": 1011,
+     "cost_usd": 0
+    }
+   }
+  }
+ ],
+ "model": "qwen2.5-1.5b-instruct",
+ "n": 8,
+ "noise_floor": {
+  "n_repeats": 2,
+  "n_tasks": 1,
+  "total_episodes": 2,
+  "baseline_pass_rate": 0,
+  "single_episode_step": 0.5,
+  "min_detectable_delta_95": 0.98,
+  "note": "At 2 repeat(s) x 1 task(s) (2 episodes/arm), a single episode flip moves pass rate by 50.0 pp and the two-sided 95% noise floor is +/-98.0 pp; smaller differences are indistinguishable from sampling noise."
+ },
+ "outcomes": {
+  "episodes_kept": 0,
+  "episodes_written": 8,
+  "force": false,
+  "run": {
+   "active_harnesses": [
+    "manvi",
+    "aider",
+    "opencode",
+    "pi"
+   ],
+   "execution_order": [
+    {
+     "task": "classfix",
+     "rep": 0,
+     "order": [
+      "manvi",
+      "aider",
+      "opencode",
+      "pi"
+     ]
+    },
+    {
+     "task": "classfix",
+     "rep": 1,
+     "order": [
+      "aider",
+      "opencode",
+      "pi",
+      "manvi"
+     ]
+    }
+   ],
+   "rep_offset": 0,
+   "repeat": 2,
+   "runner": "manvibench",
+   "schedule_mode": "rotate",
+   "schedule_seed": 0,
+   "seed_base": null,
+   "started_at": "2026-12-21T07:04:42Z",
+   "tag": "local-qwen25-15b-clean"
+  }
+ },
+ "output_tokens": 2453,
+ "paired_deltas": [
+  {
+   "harness": "aider",
+   "reference": "manvi",
+   "n_repeats": 2,
+   "pass_rate_delta": {
+    "mean": 0,
+    "lo": 0,
+    "hi": 0,
+    "n_repeats": 2,
+    "n_usable": 2,
+    "degenerate": "no observed variance across 2 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+   },
+   "prompt_tokens_delta": {
+    "mean": 1274.5,
+    "lo": -1190,
+    "hi": 3739,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "output_tokens_delta": {
+    "mean": 283,
+    "lo": 186,
+    "hi": 380,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "wall_s_delta": {
+    "mean": 11.600000000000001,
+    "lo": -5.599999999999994,
+    "hi": 28.799999999999997,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "tool_errors_delta": {
+    "mean": 0.5,
+    "lo": 0,
+    "hi": 1,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "verdict": "degenerate"
+  },
+  {
+   "harness": "opencode",
+   "reference": "manvi",
+   "n_repeats": 2,
+   "pass_rate_delta": {
+    "mean": 0,
+    "lo": 0,
+    "hi": 0,
+    "n_repeats": 2,
+    "n_usable": 2,
+    "degenerate": "no observed variance across 2 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+   },
+   "prompt_tokens_delta": {
+    "mean": -3541.5,
+    "lo": -5045,
+    "hi": -2038,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "output_tokens_delta": {
+    "mean": 85,
+    "lo": 24,
+    "hi": 146,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "wall_s_delta": {
+    "mean": -97.4,
+    "lo": -99.69999999999999,
+    "hi": -95.10000000000001,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "tool_errors_delta": {
+    "mean": 0.5,
+    "lo": 0,
+    "hi": 1,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "verdict": "degenerate"
+  },
+  {
+   "harness": "pi",
+   "reference": "manvi",
+   "n_repeats": 2,
+   "pass_rate_delta": {
+    "mean": 0,
+    "lo": 0,
+    "hi": 0,
+    "n_repeats": 2,
+    "n_usable": 2,
+    "degenerate": "no observed variance across 2 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+   },
+   "prompt_tokens_delta": {
+    "mean": 2534,
+    "lo": 1030,
+    "hi": 4038,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "output_tokens_delta": {
+    "mean": -142.5,
+    "lo": -160,
+    "hi": -125,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "wall_s_delta": {
+    "mean": 15.649999999999999,
+    "lo": 11.099999999999994,
+    "hi": 20.200000000000003,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "tool_errors_delta": {
+    "mean": 0.5,
+    "lo": 0,
+    "hi": 1,
+    "n_repeats": 2,
+    "n_usable": 2
+   },
+   "verdict": "degenerate"
+  }
+ ],
+ "pass_rate": 0,
+ "passed": 0,
+ "protocol": {
+  "concurrency": 1,
+  "containment": false,
+  "dcverify_gate": false,
+  "end_of_turn_check": false,
+  "env_api_endpoint": null,
+  "env_api_provider": null,
+  "env_client_node": "devbox",
+  "env_gpu": null,
+  "env_node": "devbox",
+  "env_ollama_version": null,
+  "env_platform": "linux/amd64",
+  "external_split_id": null,
+  "external_suite": null,
+  "external_suite_version": null,
+  "forwarded_env_names": null,
+  "local_base_url": "http://127.0.0.1:8080/v1",
+  "local_base_url_class": "loopback",
+  "local_runtime": "llama.cpp",
+  "local_server_version": "llama.cpp b13468",
+  "max_steps": 500,
+  "max_wall": 300,
+  "num_ctx": 32768,
+  "num_predict": 16384,
+  "post_turn_max_bounces": 0,
+  "protocol_schema_version": 4,
+  "provider_credentials_forwarded": false,
+  "reasoning_effort": null,
+  "repeat_count": 2,
+  "runner": "manvibench",
+  "schedule_mode": "rotate",
+  "schedule_seed": 0,
+  "share_gpu": false,
+  "shell_env": "scrubbed",
+  "strict_tool_decoding": false,
+  "task_set_digest": "80fbfe96bdc6fb9e1f1aa15582f59784acf3a9647cd2234f4eb18609b6c7d21b",
+  "temperature": 0.7,
+  "think": false,
+  "top_p": 0.95
+ },
+ "reference_harness": "manvi",
+ "rep_offset": 0,
+ "repeat": 2,
+ "report_path": "/tmp/clean-rerun-results/qwen2.5-1.5b-instruct__manvi__local-qwen25-15b-clean/report.md",
+ "schedule_mode": "rotate",
+ "schedule_seed": 0,
+ "tool_errors": 1,
+ "unavailable_harnesses": null,
+ "wall_s": 753.5,
+ "wall_spread": {
+  "min": 49.3,
+  "q1": 65.88,
+  "median": 73.9,
+  "q3": 105.15,
+  "max": 178.9,
+  "iqr": 39.27,
+  "min_of_n": 49.3,
+  "count": 8
+ }
+}

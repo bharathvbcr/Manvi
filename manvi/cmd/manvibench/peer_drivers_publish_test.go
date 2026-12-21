@@ -372,7 +372,7 @@ func TestBuildAndExportPublishedSummaryV1(t *testing.T) {
 		Host:     "linux/amd64 (redacted-host)",
 		Model:    "qwen2.5-0.5b-instruct",
 		ToolVersions: map[string]string{
-			"manvi":     "git-abc123",
+			"manvi":     "git-abc1234",
 			"manvi-cli": "manvi 0.3.0",
 		},
 	})

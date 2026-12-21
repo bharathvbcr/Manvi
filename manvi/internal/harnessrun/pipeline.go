@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
@@ -32,6 +33,7 @@ type PipelineConfig struct {
 	Approver                  ui.Approver
 	SubAgent                  devcouncil.SubAgentRunner
 	WithholdBatch             bool
+	StandaloneTask            *dc.Task
 }
 
 // Pipeline holds the constructed gate, devcouncil native tool registry, and
@@ -133,6 +135,7 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		ExecContainmentAllowPaths: cfg.ExecContainmentAllowPaths,
 		ExecContainmentDenyPaths:  cfg.ExecContainmentDenyPaths,
 		ExecContainmentTmpDir:     cfg.ExecContainmentTmpDir,
+		StandaloneTask:            cfg.StandaloneTask,
 		KnownSecret: func(text string) bool {
 			return scrubber.Clean(text) != text
 		},

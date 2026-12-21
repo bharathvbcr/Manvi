@@ -180,7 +180,14 @@ type Deps struct {
 	// reads and launches work from. See docs/WORKBENCH.md, "Owner decisions of
 	// 2026-11-07".
 	Work *WorkBinding
+	// StandaloneTask, when set by an isolated harness such as manvibench,
+	// pre-checks out a synthetic task lease in the root session so verification
+	// and write-policy tools resolve without requiring an external dcstore
+	// process or a manual devcouncil_checkout_task call.
+	StandaloneTask *dc.Task
 }
+
+const standaloneLeaseToken = "standalone-lease"
 
 // Registry holds the tool set and the per-agent session.
 type Registry struct {
@@ -252,6 +259,9 @@ func New(deps Deps) (*Registry, error) {
 		deps.LeaseTTL = 15 * time.Minute
 	}
 	reg := &Registry{deps: deps, session: &Session{}}
+	if deps.StandaloneTask != nil && strings.TrimSpace(deps.StandaloneTask.ID) != "" {
+		reg.session.adopt(deps.StandaloneTask.ID, standaloneLeaseToken, defaultIdentity)
+	}
 	reg.ensureMCPInvalidationHook(deps.MCP)
 	return reg, nil
 }
@@ -939,6 +949,9 @@ func (r *Registry) authorisingTask(ctx context.Context, verb string) (*dc.Task, 
 	state := r.sessionFor(ctx).State()
 	if state.TaskID == "" || state.Token == "" {
 		return nil, nil
+	}
+	if r.deps.StandaloneTask != nil && state.TaskID == r.deps.StandaloneTask.ID && state.Token == standaloneLeaseToken {
+		return r.deps.StandaloneTask, nil
 	}
 	valid, err := r.deps.Store.Valid(ctx, state.TaskID, state.Token)
 	if err != nil {

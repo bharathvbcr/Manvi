@@ -432,3 +432,105 @@ describe("validateComparisonClaims", () => {
     }
   });
 });
+
+describe("quarantine registry and degenerate/timeout disclosures", () => {
+  it("excludes quarantined runs listed in quarantine.json without modifying their files", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-quarantine-"));
+    try {
+      const badDir = path.join(tmp, "20261220-frozen-broken");
+      const goodDir = path.join(tmp, "20261221-clean-run");
+      fs.mkdirSync(badDir, { recursive: true });
+      fs.mkdirSync(goodDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(badDir, "summary.json"),
+        JSON.stringify(
+          makeValidManifest({
+            run_id: "20261220-frozen-broken",
+            session_id: "20261220-frozen-broken",
+            run_date: "2026-12-20",
+            tools: { manvi: { label: "MANVI", version: "in-process" } },
+          })
+        )
+      );
+      fs.writeFileSync(
+        path.join(goodDir, "summary.json"),
+        JSON.stringify(
+          makeValidManifest({
+            run_id: "20261221-clean-run",
+            session_id: "20261221-clean-run",
+            run_date: "2026-12-21",
+          })
+        )
+      );
+      fs.writeFileSync(
+        path.join(tmp, "quarantine.json"),
+        JSON.stringify({
+          schema_version: 1,
+          quarantined_runs: [
+            {
+              run_id: "20261220-frozen-broken",
+              quarantined_date: "2026-12-20",
+              reason: "Frozen smoke run with unpinned versions and timeouts",
+            },
+          ],
+        })
+      );
+
+      const runs = discoverRuns(tmp);
+      assert.deepEqual(
+        runs.map((r) => r.run_id),
+        ["20261221-clean-run"]
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces degenerate verdicts, pass rates, and timeout counts in rendered benchmark blocks", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-degenerate-"));
+    try {
+      const runDir = path.join(tmp, "20261220-degen-run");
+      fs.mkdirSync(runDir, { recursive: true });
+      const manifest = makeValidManifest({
+        run_id: "20261220-degen-run",
+        session_id: "20261220-degen-run",
+        run_date: "2026-12-20",
+        raw_paths: ["head_to_head.json"],
+        notes: ["Model: qwen2.5-0.5b-instruct (provider=local, schedule=rotate, repeat=2)"],
+      });
+      fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(manifest));
+      fs.writeFileSync(
+        path.join(runDir, "head_to_head.json"),
+        JSON.stringify({
+          harnesses: [
+            { harness: "manvi", passed: 0, n: 2, n_usable: 2, pass_rate: 0.0 },
+            { harness: "aider", passed: 0, n: 2, n_usable: 2, pass_rate: 0.0 },
+          ],
+          paired_deltas: [{ comparator: "aider", verdict: "degenerate" }],
+          episodes: [
+            { harness: "manvi", exit_code: 0, stop_reason: "end_turn", passed: false },
+            { harness: "manvi", exit_code: 0, stop_reason: "end_turn", passed: false },
+            { harness: "aider", exit_code: 124, stop_reason: "timeout", passed: false },
+            { harness: "aider", exit_code: 124, stop_reason: "timeout", passed: false },
+          ],
+        })
+      );
+
+      const runs = discoverRuns(tmp);
+      const rendered = renderBenchmarkStatusBlock(runs, {
+        benchReadmeLink: "bench/README.md",
+        schemaLink: "bench/summary.schema.json",
+        relResultsBase: "bench/published",
+      });
+      assert.match(rendered, /degenerate/i);
+      assert.match(rendered, /Pass rates:/i);
+      assert.match(rendered, /manvi=0\/2 \(0\.0%\)/);
+      assert.match(rendered, /Timeouts:/i);
+      assert.match(rendered, /2\/4/);
+      assert.match(rendered, /aider=2/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+

@@ -50,6 +50,7 @@ func runCLI(args []string) error {
 		repOffset                  int
 		maxSteps                   int
 		timeout                    time.Duration
+		peerTimeout                time.Duration
 		effort                     string
 		effortCeiling              string
 		seedVal                    int
@@ -104,6 +105,7 @@ func runCLI(args []string) error {
 	fs.IntVar(&repOffset, "rep-offset", 0, "Starting repeat index")
 	fs.IntVar(&maxSteps, "max-steps", 0, "Maximum agent steps per episode (0 uses harness default)")
 	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "Wall-clock timeout per episode")
+	fs.DurationVar(&peerTimeout, "peer-timeout", 0, "Optional wall-clock timeout override for external peer harness episodes (0 uses --timeout)")
 	fs.StringVar(&effort, "effort", "", "Initial reasoning effort tier")
 	fs.StringVar(&effortCeiling, "effort-ceiling", "", "Maximum reasoning effort escalation ceiling")
 	fs.IntVar(&seedVal, "seed", 0, "Base RNG seed, repeat r uses seed + r (--provider local only)")
@@ -217,6 +219,7 @@ func runCLI(args []string) error {
 		RepOffset:                  repOffset,
 		MaxSteps:                   maxSteps,
 		Timeout:                    timeout,
+		PeerTimeout:                peerTimeout,
 		Effort:                     effort,
 		EffortCeiling:              effortCeiling,
 		Seed:                       seedPtr,

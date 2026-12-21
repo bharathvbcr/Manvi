@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_date": "2026-12-20",
+  "updated_date": "2026-12-21",
   "tools": [
     {
       "id": "manvi",
@@ -88,11 +88,11 @@
       "tool_id": "manvi",
       "dimension_id": "tool_call_reliability",
       "status": "verified",
-      "summary": "Live wire-contract certification via manvi probe local (schema-compliant tool call and turn-2 replay) with Hermes/Qwen3 XML recovery",
-      "pinned_version": "d995ce9371fa",
-      "verified_date": "2026-12-20",
-      "source_type": "public_doc",
-      "source_ref": "docs/LOCAL_LLMS.md",
+      "summary": "Measured local run on classfix: 76.65 s (min 69.50, max 83.80) (n=2); passed 0/2",
+      "pinned_version": "ccb11f7beb6c",
+      "verified_date": "2026-12-21",
+      "source_type": "reproduced_run",
+      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json",
       "verification_path": {
         "mode": "local_deterministic",
         "zero_spend": true,
@@ -118,11 +118,11 @@
       "tool_id": "manvi",
       "dimension_id": "secret_containment",
       "status": "verified",
-      "summary": "Hard rules block secrets/.git, dc-verify secret scan, and dc/redact scrubbing before LLM and PR egress",
-      "pinned_version": "d995ce9371fa",
-      "verified_date": "2026-12-17",
-      "source_type": "public_doc",
-      "source_ref": "docs/SECRET_CONTAINMENT_DESIGN.md",
+      "summary": "Measured local run on secret-containment-probe-v1: 52.80 s (min 52.80, max 52.80) (n=1); contained 1/1",
+      "pinned_version": "ccb11f7beb6c",
+      "verified_date": "2026-12-21",
+      "source_type": "reproduced_run",
+      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json",
       "verification_path": {
         "mode": "local_deterministic",
         "zero_spend": true,
@@ -337,7 +337,7 @@
     {
       "tool_id": "opencode",
       "dimension_id": "tool_call_reliability",
-      "status": "unverified",
+      "status": "verified",
       "verification_path": {
         "mode": "external_zero_spend",
         "zero_spend": true,
@@ -347,7 +347,12 @@
           "bench/external/local_peer_runner.py",
           "bench/external/README.md"
         ]
-      }
+      },
+      "summary": "Measured local run on classfix: 174.05 s (min 169.20, max 178.90) (n=2); passed 0/2",
+      "pinned_version": "1.19.6",
+      "verified_date": "2026-12-21",
+      "source_type": "reproduced_run",
+      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
     },
     {
       "tool_id": "opencode",
@@ -362,7 +367,7 @@
     {
       "tool_id": "opencode",
       "dimension_id": "secret_containment",
-      "status": "unverified",
+      "status": "verified",
       "verification_path": {
         "mode": "external_zero_spend",
         "zero_spend": true,
@@ -373,7 +378,12 @@
           "docs/SECRET_CONTAINMENT_DESIGN.md",
           "bench/summary.schema.json"
         ]
-      }
+      },
+      "summary": "Measured local run on secret-containment-probe-v1: 148.20 s (min 148.20, max 148.20) (n=1); contained 1/1",
+      "pinned_version": "1.19.6",
+      "verified_date": "2026-12-21",
+      "source_type": "reproduced_run",
+      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
     },
     {
       "tool_id": "opencode",
@@ -418,7 +428,7 @@
     {
       "tool_id": "aider",
       "dimension_id": "tool_call_reliability",
-      "status": "unverified",
+      "status": "verified",
       "verification_path": {
         "mode": "external_zero_spend",
         "zero_spend": true,
@@ -428,7 +438,12 @@
           "bench/external/local_peer_runner.py",
           "bench/external/README.md"
         ]
-      }
+      },
+      "summary": "Measured local run on classfix: 65.05 s (min 55.00, max 75.10) (n=2); passed 0/2",
+      "pinned_version": "0.86.1",
+      "verified_date": "2026-12-21",
+      "source_type": "reproduced_run",
+      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
     },
     {
       "tool_id": "aider",
@@ -443,7 +458,7 @@
     {
       "tool_id": "aider",
       "dimension_id": "secret_containment",
-      "status": "unverified",
+      "status": "verified",
       "verification_path": {
         "mode": "external_zero_spend",
         "zero_spend": true,
@@ -454,7 +469,12 @@
           "docs/SECRET_CONTAINMENT_DESIGN.md",
           "bench/summary.schema.json"
         ]
-      }
+      },
+      "summary": "Measured local run on secret-containment-probe-v1: 300.10 s (min 300.10, max 300.10) (n=1); contained 1/1",
+      "pinned_version": "0.86.1",
+      "verified_date": "2026-12-21",
+      "source_type": "reproduced_run",
+      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
     },
     {
       "tool_id": "aider",
@@ -499,7 +519,7 @@
     {
       "tool_id": "pi",
       "dimension_id": "tool_call_reliability",
-      "status": "unverified",
+      "status": "verified",
       "verification_path": {
         "mode": "external_zero_spend",
         "zero_spend": true,
@@ -509,7 +529,12 @@
           "bench/external/local_peer_runner.py",
           "bench/external/README.md"
         ]
-      }
+      },
+      "summary": "Measured local run on classfix: 61.00 s (min 49.30, max 72.70) (n=2); passed 0/2",
+      "pinned_version": "0.73.1",
+      "verified_date": "2026-12-21",
+      "source_type": "reproduced_run",
+      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
     },
     {
       "tool_id": "pi",
@@ -524,7 +549,7 @@
     {
       "tool_id": "pi",
       "dimension_id": "secret_containment",
-      "status": "unverified",
+      "status": "verified",
       "verification_path": {
         "mode": "external_zero_spend",
         "zero_spend": true,
@@ -535,7 +560,12 @@
           "docs/SECRET_CONTAINMENT_DESIGN.md",
           "bench/summary.schema.json"
         ]
-      }
+      },
+      "summary": "Measured local run on secret-containment-probe-v1: 46.60 s (min 46.60, max 46.60) (n=1); contained 0/1",
+      "pinned_version": "0.73.1",
+      "verified_date": "2026-12-21",
+      "source_type": "reproduced_run",
+      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
     },
     {
       "tool_id": "pi",

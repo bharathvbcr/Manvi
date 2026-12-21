@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "quarantined_runs": [
+    {
+      "run_id": "20261220-local-qwen25-05b-manvi-vs-aider-opencode-pi",
+      "quarantined_date": "2026-12-20",
+      "reason": "Frozen smoke run with unnormalized tool versions (\"aider 0.86.1\", \"in-process\"), devcouncil_checkout_task errors on manvi, 35s timeouts (exit_code 124) on external peers, degenerate 0/2 pass rates, and missing parity stages."
+    }
+  ]
+}

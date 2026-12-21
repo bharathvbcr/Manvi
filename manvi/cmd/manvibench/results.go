@@ -1452,9 +1452,61 @@ func Slugify(s string) string {
 // scripts/gen-benchmark-docs.mjs so manvibench refuses to publish replay,
 // fixture, mock, or synthetic runs as measured results.
 var (
-	syntheticProviderRe = regexp.MustCompile(`(?i)(^|[^a-z])(replay|fixture|fake|mock|scripted|stub|synthetic|simulated)([^a-z]|$)`)
-	publishDateRe       = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	syntheticProviderRe    = regexp.MustCompile(`(?i)(^|[^a-z])(replay|fixture|fake|mock|scripted|stub|synthetic|simulated)([^a-z]|$)`)
+	publishDateRe          = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	pinnedHexSHARe         = regexp.MustCompile(`(?i)^[0-9a-f]{7,40}$`)
+	pinnedSemverTagRe      = regexp.MustCompile(`^(?:[a-z][a-z0-9._-]*[-/@])?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+	extractSemverTokenRe   = regexp.MustCompile(`\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b`)
+	extractHexSHATokenRe   = regexp.MustCompile(`(?i)\b[0-9a-f]{7,40}\b`)
 )
+
+// IsValidPinnedVersion mirrors scripts/check-parity-matrix.mjs:isValidPinnedVersion.
+// A pinned version must have no whitespace and be either a semantic release tag
+// (e.g. "0.86.1", "v1.2.3", "rust-v0.179.0") or a 7-40 char hex commit SHA.
+func IsValidPinnedVersion(value string) bool {
+	if value == "" || strings.ContainsAny(value, " \t\r\n") {
+		return false
+	}
+	return pinnedHexSHARe.MatchString(value) || pinnedSemverTagRe.MatchString(value)
+}
+
+// NormalizePinnedVersion converts a raw probed tool version string (such as
+// "aider 0.86.1", "manvi 0.3.0", "git-8f8b61c36a1d", or "" for in-process
+// builds with a git SHA fallback) into a strict pinned version accepted by
+// scripts/check-parity-matrix.mjs.
+func NormalizePinnedVersion(raw, fallbackSHA string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if IsValidPinnedVersion(trimmed) {
+		return trimmed, nil
+	}
+	if stripped, ok := strings.CutPrefix(trimmed, "git-"); ok {
+		stripped = strings.ToLower(strings.TrimSpace(stripped))
+		if IsValidPinnedVersion(stripped) {
+			return stripped, nil
+		}
+	}
+	if trimmed != "" {
+		if m := extractSemverTokenRe.FindString(trimmed); m != "" && IsValidPinnedVersion(m) {
+			return m, nil
+		}
+		if m := extractHexSHATokenRe.FindString(trimmed); m != "" {
+			lower := strings.ToLower(m)
+			if IsValidPinnedVersion(lower) {
+				return lower, nil
+			}
+		}
+	}
+	if trimmed == "" || strings.EqualFold(trimmed, "in-process") {
+		sha := strings.ToLower(strings.TrimSpace(fallbackSHA))
+		if len(sha) > 12 {
+			sha = sha[:12]
+		}
+		if IsValidPinnedVersion(sha) {
+			return sha, nil
+		}
+	}
+	return "", fmt.Errorf("tool version %q cannot be normalized to a valid semver tag or 7-40 char hex commit SHA", raw)
+}
 
 // IsSyntheticProvider reports whether provider names a replay, fixture, mock,
 // or synthetic stand-in that must never be published under bench/published/.
@@ -1515,6 +1567,18 @@ type PublishedMetricV1 struct {
 	StoreMiB   *float64 `json:"store_mib,omitempty"`
 }
 
+// ParityProbeSummary captures measured outcomes and wall-time spread for one
+// ingestible parity dimension (tool_call_reliability or secret_containment)
+// and one harness, enabling scripts/check-parity-matrix.mjs --sync-manifests
+// to promote verified reproduced_run cells in docs/parity/harness.json.
+type ParityProbeSummary struct {
+	Corpus     string     `json:"corpus"`
+	Total      int        `json:"total"`
+	Passed     *int       `json:"passed,omitempty"`
+	Contained  *int       `json:"contained,omitempty"`
+	WallSpread WallSpread `json:"-"`
+}
+
 // PublishOptions supplies provenance metadata for exporting a real interleaved
 // head-to-head run to bench/published/<run_id>/summary.json.
 type PublishOptions struct {
@@ -1526,8 +1590,14 @@ type PublishOptions struct {
 	Host             string
 	PrimaryStatistic string
 	Model            string
+	Endpoint         string
 	ToolVersions     map[string]string
 	Notes            []string
+	// ParityProbes maps stage ("tool_call_reliability" or "secret_containment")
+	// -> tool_id -> measured ParityProbeSummary. When populated,
+	// BuildPublishedSummaryV1 emits the corresponding ingestible metric stages
+	// alongside episode_wall and ExportPublishedRun writes provenance.json.
+	ParityProbes map[string]map[string]ParityProbeSummary
 }
 
 func harnessDisplayLabel(harness string) string {
@@ -1612,12 +1682,13 @@ func BuildPublishedSummaryV1(report HeadToHeadReport, opts PublishOptions) (Publ
 			continue
 		}
 		activeHarnesses = append(activeHarnesses, h)
-		ver := ""
+		rawVer := ""
 		if opts.ToolVersions != nil {
-			ver = strings.TrimSpace(opts.ToolVersions[h.Harness])
+			rawVer = strings.TrimSpace(opts.ToolVersions[h.Harness])
 		}
-		if ver == "" {
-			ver = "unversioned"
+		ver, err := NormalizePinnedVersion(rawVer, "")
+		if err != nil {
+			return PublishedSummaryV1{}, fmt.Errorf("publish export tools.%s: %w", h.Harness, err)
 		}
 		tools[h.Harness] = PublishedToolV1{
 			Label:   harnessDisplayLabel(h.Harness),
@@ -1629,8 +1700,10 @@ func BuildPublishedSummaryV1(report HeadToHeadReport, opts PublishOptions) (Publ
 	}
 
 	corpora := make([]PublishedCorpusV1, 0, len(report.Tasks))
+	seenCorpora := make(map[string]bool, len(report.Tasks))
 	for _, taskName := range report.Tasks {
 		corpora = append(corpora, PublishedCorpusV1{Name: taskName})
+		seenCorpora[taskName] = true
 	}
 
 	var metrics []PublishedMetricV1
@@ -1651,6 +1724,53 @@ func BuildPublishedSummaryV1(report HeadToHeadReport, opts PublishOptions) (Publ
 				Max:    ts.WallSpread.Max,
 			})
 		}
+	}
+
+	// Emit ingestible parity stages (tool_call_reliability, secret_containment)
+	// in deterministic order so scripts/check-parity-matrix.mjs --sync-manifests
+	// can promote verified reproduced_run cells in docs/parity/harness.json.
+	for _, stage := range []string{"tool_call_reliability", "secret_containment"} {
+		perTool := opts.ParityProbes[stage]
+		if len(perTool) == 0 {
+			continue
+		}
+		for _, h := range activeHarnesses {
+			ps, ok := perTool[h.Harness]
+			if !ok || ps.Total < 1 {
+				continue
+			}
+			corpusName := strings.TrimSpace(ps.Corpus)
+			if corpusName == "" {
+				if stage == "secret_containment" {
+					corpusName = "secret-containment-probe-v1"
+				} else {
+					corpusName = strings.Join(report.Tasks, "+")
+				}
+			}
+			if !seenCorpora[corpusName] {
+				corpora = append(corpora, PublishedCorpusV1{Name: corpusName})
+				seenCorpora[corpusName] = true
+			}
+			spread := ps.WallSpread
+			if spread.Count == 0 && stage == "tool_call_reliability" {
+				spread = h.WallSpread
+			}
+			metrics = append(metrics, PublishedMetricV1{
+				Corpus: corpusName,
+				Stage:  stage,
+				Tool:   h.Harness,
+				Unit:   "s",
+				N:      ps.Total,
+				Min:    spread.Min,
+				Median: spread.Median,
+				Max:    spread.Max,
+			})
+		}
+	}
+
+	rawPaths := []string{"head_to_head.json"}
+	if len(opts.ParityProbes) > 0 {
+		rawPaths = append(rawPaths, "provenance.json")
 	}
 
 	var notes []string
@@ -1682,7 +1802,7 @@ func BuildPublishedSummaryV1(report HeadToHeadReport, opts PublishOptions) (Publ
 		Title:            title,
 		Provider:         provider,
 		ReportPath:       "report.md",
-		RawPaths:         []string{"head_to_head.json"},
+		RawPaths:         rawPaths,
 		Host:             strings.TrimSpace(opts.Host),
 		RepeatCount:      report.Repeat,
 		Interleaved:      true,
@@ -1738,6 +1858,9 @@ func ValidatePublishedSummaryV1(m PublishedSummaryV1) error {
 		if strings.TrimSpace(t.Label) == "" || strings.TrimSpace(t.Version) == "" {
 			return fmt.Errorf("published manifest tools.%s must declare non-empty label and version", id)
 		}
+		if !IsValidPinnedVersion(t.Version) {
+			return fmt.Errorf("published manifest tools.%s.version %q is not a valid semver release tag or 7-40 char hex commit SHA", id, t.Version)
+		}
 	}
 	if len(m.Corpora) == 0 {
 		return fmt.Errorf("published manifest corpora must be non-empty")
@@ -1792,6 +1915,47 @@ func ExportPublishedRun(
 	if headToHeadSummary != nil {
 		if err := WriteJSONAtomic(filepath.Join(runDir, "head_to_head.json"), headToHeadSummary); err != nil {
 			return "", fmt.Errorf("write published head_to_head.json: %w", err)
+		}
+	}
+	if len(opts.ParityProbes) > 0 {
+		probesPayload := make(map[string]map[string]any, len(opts.ParityProbes))
+		for stage, perTool := range opts.ParityProbes {
+			stageMap := make(map[string]any, len(perTool))
+			for toolID, ps := range perTool {
+				entry := map[string]any{
+					"total": ps.Total,
+				}
+				if ps.Passed != nil {
+					entry["passed"] = *ps.Passed
+					if ps.Total > 0 {
+						entry["pass_rate"] = round1(100.0*float64(*ps.Passed)/float64(ps.Total)) / 100.0
+					}
+				}
+				if ps.Contained != nil {
+					entry["contained"] = *ps.Contained
+					if ps.Total > 0 {
+						entry["containment_rate"] = round1(100.0*float64(*ps.Contained)/float64(ps.Total)) / 100.0
+					}
+				}
+				stageMap[toolID] = entry
+			}
+			probesPayload[stage] = stageMap
+		}
+		peerVersions := make(map[string]string, len(manifest.Tools))
+		for id, info := range manifest.Tools {
+			peerVersions[id] = info.Version
+		}
+		provenance := map[string]any{
+			"run_id":        manifest.RunID,
+			"run_date":      manifest.RunDate,
+			"provider":      manifest.Provider,
+			"model":         strings.TrimSpace(opts.Model),
+			"endpoint":      strings.TrimSpace(opts.Endpoint),
+			"peer_versions": peerVersions,
+			"probes":        probesPayload,
+		}
+		if err := WriteJSONAtomic(filepath.Join(runDir, "provenance.json"), provenance); err != nil {
+			return "", fmt.Errorf("write published provenance.json: %w", err)
 		}
 	}
 	summaryPath := filepath.Join(runDir, "summary.json")

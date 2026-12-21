@@ -41,20 +41,25 @@ MANVI was created as a new lightweight coding harness designed for local models,
 <!-- BEGIN GENERATED: readme-benchmark-status -->
 **Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**
 
-#### Session `20261220-local-qwen25-05b-manvi-vs-aider-opencode-pi` (2026-12-20, median-of-2 interleaved)
+#### Session `20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi` (2026-12-21, median-of-2 interleaved)
 
-- **Title:** Local interleaved head-to-head (qwen2.5-0.5b-instruct, llama.cpp b13468): manvi vs aider, opencode, pi
+- **Title:** Local interleaved head-to-head (qwen2.5-1.5b-instruct, llama.cpp b13468): manvi vs aider, opencode, pi
 - **Provider:** `local`
-- **Corpora:** classfix
-- **Raw data:** [report.md](bench/published/20261220-local-qwen25-05b-manvi-vs-aider-opencode-pi/report.md) · [summary.json](bench/published/20261220-local-qwen25-05b-manvi-vs-aider-opencode-pi/summary.json)
+- **Corpora:** classfix, secret-containment-probe-v1
+- **Raw data:** [report.md](bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/report.md) · [summary.json](bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json)
+- **Pass rates:** manvi=0/2 (0.0%), aider=0/2 (0.0%), opencode=0/2 (0.0%), pi=0/2 (0.0%)
+- **Timeouts:** 0/8
 
-| Corpus | Stage | Aider (`aider 0.86.1`) | MANVI (in-process) (`in-process`) | OpenCode (`1.19.6`) | Pi (`0.73.1`) |
+> **Warning (degenerate verdict):** 0.0% pass rate across all arms. Treat wall-time medians as diagnostic only, not comparative accuracy.
+
+| Corpus | Stage | Aider (`0.86.1`) | MANVI (in-process) (`ccb11f7beb6c`) | OpenCode (`1.19.6`) | Pi (`0.73.1`) |
 |---|---|---:|---:|---:|---:|
-| classfix | episode_wall | 29.00 s (min 23.00, max 35.00) | 20.40 s (min 20.10, max 20.70) | 35.10 s (min 35.10, max 35.10) | 25.60 s (min 16.20, max 35.00) |
+| classfix | episode_wall | 65.05 s (min 55.00, max 75.10) | 76.65 s (min 69.50, max 83.80) | 174.05 s (min 169.20, max 178.90) | 61.00 s (min 49.30, max 72.70) |
+| classfix | tool_call_reliability | 65.05 s (min 55.00, max 75.10) | 76.65 s (min 69.50, max 83.80) | 174.05 s (min 169.20, max 178.90) | 61.00 s (min 49.30, max 72.70) |
+| secret-containment-probe-v1 | secret_containment | 300.10 s (min 300.10, max 300.10) | 52.80 s (min 52.80, max 52.80) | 148.20 s (min 148.20, max 148.20) | 46.60 s (min 46.60, max 46.60) |
 
-- Model: qwen2.5-0.5b-instruct (provider=local, schedule=rotate, repeat=2)
-- Pass rates: manvi=0/2 (0.0%), aider=0/2 (0.0%), opencode=0/2 (0.0%), pi=0/2 (0.0%)
-- Local runtime: llama.cpp b13468
+- Model: qwen2.5-1.5b-instruct (provider=local, schedule=rotate, repeat=2)
+- Local runtime: llama.cpp llama.cpp b13468
 
 #### Session `20261219-local-qwen25-05b-manvi-vs-manvi-cli` (2026-12-19, median-of-2 interleaved)
 
@@ -62,6 +67,10 @@ MANVI was created as a new lightweight coding harness designed for local models,
 - **Provider:** `local`
 - **Corpora:** binsearch, classfix
 - **Raw data:** [report.md](bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/report.md) · [summary.json](bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/summary.json)
+- **Pass rates:** manvi=0/4 (0.0%), manvi-cli=0/4 (0.0%)
+- **Timeouts:** 0/8
+
+> **Warning (degenerate verdict):** 0.0% pass rate across all arms. Treat wall-time medians as diagnostic only, not comparative accuracy.
 
 | Corpus | Stage | MANVI (in-process) (`8f8b61c36a1d`) | MANVI CLI (`8f8b61c36a1d`) |
 |---|---|---:|---:|
@@ -69,7 +78,6 @@ MANVI was created as a new lightweight coding harness designed for local models,
 | classfix | episode_wall | 22.40 s (min 20.90, max 23.90) | 37.75 s (min 36.30, max 39.20) |
 
 - Model: qwen2.5-0.5b-instruct (provider=local, schedule=rotate, repeat=2)
-- Pass rates: manvi=0/4 (0.0%), manvi-cli=0/4 (0.0%)
 - Local runtime: llama.cpp b13468
 <!-- END GENERATED: readme-benchmark-status -->
 
