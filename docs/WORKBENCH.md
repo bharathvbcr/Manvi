@@ -1871,7 +1871,7 @@ go test -C manvi -run '^$' -bench '^BenchmarkWorkbenchProfileStress$' -benchtime
 | empty_status | 2923192 | 2.92 | 7.977 |
 | edit | 5102760 | 5.10 | 11.78 |
 
-One `store.compact {"keep_revisions":1,"limit":100000}` on that fixture took 517 ms and deleted 21 revisions (eligible 21, truncated false). Receipts deleted 0, events deleted 0. The printed edit sample is 20 iterations. The high-water mark after the edits was 100,131, which is the 100,110 seed events plus 21 committed edits; the benchmark's revision counter includes any extra invocation of that sub-benchmark. Vacuum was incremental (free pages 5, then 0).
+One `store.compact {"keep_revisions":1,"limit":100000}` on that fixture completed and deleted 21 revisions (eligible 21, truncated false). Receipts deleted 0, events deleted 0. The printed edit sample is 20 iterations. The high-water mark after the edits was 100,131, which is the 100,110 seed events plus 21 committed edits; the benchmark's revision counter includes any extra invocation of that sub-benchmark. Vacuum was incremental (free pages 5, then 0).
 
 The two fixtures commit the same number of mutations. Workspace list and search are slower on the 100,000-task fixture (one revision per task) than on the 10,000-task fixture (ten revisions per task).
 
