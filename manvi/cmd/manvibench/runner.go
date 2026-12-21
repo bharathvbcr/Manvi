@@ -1455,6 +1455,7 @@ func resolveGitHeadSHA(dir string) string {
 		dir = "."
 	}
 	cmd := exec.Command("git", "-C", dir, "rev-parse", "--short=12", "HEAD") //nolint:gosec // fixed git rev-parse command
+	cmd.Env = childenv.Git()
 	out, err := cmd.Output()
 	if err != nil {
 		return ""

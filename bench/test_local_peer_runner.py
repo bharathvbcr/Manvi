@@ -419,6 +419,11 @@ with tempfile.TemporaryDirectory(prefix="manvi-local-runner-test-") as tmp:
 
     harness_data = json.loads((fake_repo / "docs/parity/harness.json").read_text(encoding="utf-8"))
     for cell in harness_data["cells"]:
+        if cell.get("status") == "verified" and cell.get("source_type") == "reproduced_run":
+            # The matrix check reads the published run a cell cites, so the copy
+            # needs the real directory.
+            run = Path(cell["source_ref"].split("#")[0]).parent
+            shutil.copytree(REPO_ROOT / run, fake_repo / run, dirs_exist_ok=True)
         if cell.get("status") == "verified" and cell.get("source_type") == "public_doc":
             ref = cell["source_ref"]
             if not ref.startswith("https://"):

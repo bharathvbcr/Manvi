@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Doctor's schema probe, the Git version probe and manvibench's revision lookup no longer pass provider API keys to the programs they start. A PR gate report under a schema this build does not know counts as a check that did not run, so the review needs a human instead of trusting it. The environment variables and event fields added since the last release are documented, and `verify.sh` runs three bench suites it had been skipping."
+}

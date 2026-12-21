@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
 const (
@@ -73,8 +75,10 @@ func SupportsRelativeWorktreePaths(ctx context.Context) bool {
 		// The probe inherits the caller's working directory, which can be an
 		// agent-writable checkout, so it carries the same core.hooksPath and
 		// core.fsmonitor settings as every other host-side git child.
-		out, err := exec.CommandContext(probeCtx, "git", "--no-pager",
-			"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "--version").Output()
+		cmd := exec.CommandContext(probeCtx, "git", "--no-pager",
+			"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "--version")
+		cmd.Env = childenv.Git()
+		out, err := cmd.Output()
 		if err != nil {
 			return
 		}

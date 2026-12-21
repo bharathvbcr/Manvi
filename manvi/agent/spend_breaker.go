@@ -95,6 +95,18 @@ func resolveSpendConfigDir(override string) (dir string, explicit bool, err erro
 	return cfgDir, isExplicit, rerr
 }
 
+// readAbsEnv reads a variable that must hold an absolute path when it is set.
+func readAbsEnv(key string) (val string, isSet bool, err error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return "", false, nil
+	}
+	if !filepath.IsAbs(raw) {
+		return "", true, fmt.Errorf("%w: %s must be an absolute path (%q)", ErrSpendBreakerTripped, key, raw)
+	}
+	return filepath.Clean(raw), true, nil
+}
+
 // resolveSpendDirs returns the Waylode config directory (spend-breakers.json)
 // and durable state directory (spend-snapshot.json, spend-live.jsonl), matching
 // Waylode's PathLayout precedence:
@@ -110,17 +122,6 @@ func resolveSpendDirs(override string) (configDir, stateDir string, explicit boo
 		}
 		clean := filepath.Clean(trimmed)
 		return clean, clean, true, nil
-	}
-
-	readAbsEnv := func(key string) (val string, isSet bool, rerr error) {
-		raw := strings.TrimSpace(os.Getenv(key))
-		if raw == "" {
-			return "", false, nil
-		}
-		if !filepath.IsAbs(raw) {
-			return "", true, fmt.Errorf("%w: %s must be an absolute path (%q)", ErrSpendBreakerTripped, key, raw)
-		}
-		return filepath.Clean(raw), true, nil
 	}
 
 	waylodeHome, hasHome, err := readAbsEnv("WAYLODE_HOME")

@@ -266,6 +266,9 @@ func RunLandlockExec(args []string) error {
 	if err := ApplyLandlockAndSeccomp(policy); err != nil {
 		return err
 	}
+	// This process becomes the target, so its environment is the one the parent
+	// spawn site built with childenv. Filtering it again would drop a key that
+	// site forwarded on purpose (manvibench --forward-provider-credentials).
 	env := os.Environ()
 	if tmpDir := strings.TrimSpace(policy.TmpDir); tmpDir != "" {
 		env = setEnvVar(env, "TMPDIR", tmpDir)
