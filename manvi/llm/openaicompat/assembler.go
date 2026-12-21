@@ -196,9 +196,18 @@ func (a *callAssembler) apply(deltas []wireToolCall, allocBlock func() int) []ll
 			acc.id = a.idGen.next("local")
 			a.callBytes += len(acc.id)
 		}
-		if delta.Function.Name != "" && delta.Function.Name != acc.name {
-			acc.name += delta.Function.Name
-			a.callBytes += len(delta.Function.Name)
+		if delta.Function.Name != "" && !acc.started {
+			switch {
+			case delta.Function.Name == acc.name && (delta.ID != "" || delta.Type != "" || delta.Function.Arguments != ""):
+				// Repeated header metadata before the call starts: keep acc.name unchanged.
+			case acc.name != "" && len(delta.Function.Name) > len(acc.name) && strings.HasPrefix(delta.Function.Name, acc.name):
+				// Cumulative prefix update (e.g. "read" -> "read_file").
+				a.callBytes += len(delta.Function.Name) - len(acc.name)
+				acc.name = delta.Function.Name
+			default:
+				acc.name += delta.Function.Name
+				a.callBytes += len(delta.Function.Name)
+			}
 		}
 		if delta.Function.Arguments != "" {
 			if acc.state == callOpening {
