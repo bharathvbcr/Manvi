@@ -1381,12 +1381,8 @@ func (v *refViolation) leaked() bool {
 	return false
 }
 
-// withViolation makes the command's result the violation it caused. A finding
-// is path.secret. A set the guard could not scan is ruleRefUnscanned: the same
-// block (hard, is_error, no grant) with its own label and words, because "could
-// not scan" is not "carries a credential".
-func (v *refViolation) withViolation(res tools.Result) tools.Result {
-	rule, operation, reason := string(policy.RuleSecretPath), "shell_commit", v.leakReason()
+func (v *refViolation) describe() (rule, operation, reason string) {
+	rule, operation, reason = string(policy.RuleSecretPath), "shell_commit", v.leakReason()
 	if v.between {
 		operation = "ref_changed_between_calls"
 	}
@@ -1397,6 +1393,15 @@ func (v *refViolation) withViolation(res tools.Result) tools.Result {
 			operation = "ref_unscanned_between_calls"
 		}
 	}
+	return rule, operation, reason
+}
+
+// withViolation makes the command's result the violation it caused. A finding
+// is path.secret. A set the guard could not scan is ruleRefUnscanned: the same
+// block (hard, is_error, no grant) with its own label and words, because "could
+// not scan" is not "carries a credential".
+func (v *refViolation) withViolation(res tools.Result) tools.Result {
+	rule, operation, reason := v.describe()
 	payload := map[string]any{
 		"operation":            operation,
 		"rule":                 rule,
@@ -1413,20 +1418,74 @@ func (v *refViolation) withViolation(res tools.Result) tools.Result {
 	res.Blocked = true
 	res.Rule = rule
 	res.Severity = string(policy.Hard)
+	res.PolicyReason = reason
+	res.Demoted = ""
+	res.GrantID = ""
+	res.GrantedBy = ""
+	res.Widened = ""
+	return res
+}
+
+// withBetweenNotice prepends a between-calls report onto a result that already
+// carries this command's own violation, preserving the command's own block and
+// primary policy reason while still surfacing the external ref movement.
+func (v *refViolation) withBetweenNotice(res tools.Result) tools.Result {
+	rule, operation, reason := v.describe()
+	payload := map[string]any{
+		"operation":            operation,
+		"rule":                 rule,
+		"severity":             string(policy.Hard),
+		"reason":               reason,
+		"refs":                 v.refs,
+		"manual_intervention":  v.manual,
+		"notes":                v.notes,
+		"command_output_below": true,
+	}
+	data, _ := json.Marshal(payload)
+	res.Text = string(data) + "\n" + res.Text
+	return res
+}
+
+// withBetweenAdvisory reports an external between-calls ref change as a
+// non-blocking advisory under yolo posture when this command itself did not
+// move any leaking ref. The command's own exit status is preserved so an
+// unrelated sibling branch moving in another worktree does not falsely hard-block
+// an autonomous model loop, while still leaving a durable PolicyQualified record
+// with the real between-calls reason (replacing any stale command.no_lease text).
+func (v *refViolation) withBetweenAdvisory(res tools.Result) tools.Result {
+	rule, operation, reason := v.describe()
+	payload := map[string]any{
+		"operation":            operation,
+		"advisory":             true,
+		"action":               "continue",
+		"rule":                 rule,
+		"severity":             "advisory",
+		"reason":               reason,
+		"refs":                 v.refs,
+		"manual_intervention":  v.manual,
+		"notes":                v.notes,
+		"command_output_below": true,
+	}
+	data, _ := json.Marshal(payload)
+	res.Text = string(data) + "\n" + res.Text
+	res.Rule = rule
+	res.Severity = "advisory"
+	res.PolicyReason = reason
+	res.Demoted = mergeQualificationField(res.Demoted, operation+" (harness.posture=yolo)")
+	res.Degraded = append(res.Degraded, operation)
 	return res
 }
 
 func (v *refViolation) leakReason() string {
-	reason := "the command left commits that carry a credential reachable from a ref. A shell command is not a boundary the harness can read, so the refs are checked after it ran. "
 	if v.between {
-		reason = "a ref changed between agent calls, and the commits it gained carry a credential (see refs). " +
-			"This was not done by the command that just ran, and nothing was rolled back: the writer may be the operator, whose refs the harness never rewrites, or a process that outlived an earlier call. "
+		return "a ref changed between agent calls, and the commits it gained carry a credential (see refs). " +
+			"This was not done by the command that just ran, and nothing was rolled back: the writer may be the operator, whose refs the harness never rewrites, or another worktree or process that outlived an earlier call. " +
+			"Your command ran normally and its output is below. If you did not create those commits, continue your task without retrying this command or waiting for the operator; if an earlier background process of yours created them, inspect the refs named before pushing."
 	}
-	switch {
-	case v.between:
-	case v.manual:
+	reason := "the command left commits that carry a credential reachable from a ref. A shell command is not a boundary the harness can read, so the refs are checked after it ran. "
+	if v.manual {
 		reason += "MANUAL INTERVENTION NEEDED: the state below could not be settled automatically. "
-	default:
+	} else {
 		reason += "The refs named were restored to where they stood before the command; the files stay staged or in the working tree. "
 	}
 	return reason + "Use the devcouncil git commit tool, which refuses before committing."
@@ -1445,10 +1504,13 @@ func (v *refViolation) unscannedReason() string {
 		"Each ref's \"problem\" says why (a cap of " + fmt.Sprint(maxGuardCommits) + " commits, a timeout, or an unreadable repository). "
 	if v.between {
 		reason = "between agent calls, " + reason +
-			"This was not done by the command that just ran: the writer may be the operator, whose refs the harness never rewrites. "
+			"This was not done by the command that just ran: the writer may be the operator, whose refs the harness never rewrites, or another worktree. "
 	}
 	if v.manual {
 		reason += "MANUAL INTERVENTION NEEDED: inspect the refs named before relying on them. "
+	}
+	if v.between {
+		return reason + "Your command ran normally and its output is below. Continue your task unless you depend on the refs named; the operator will need to review those refs before relying on them."
 	}
 	return reason + "This blocks only the call that caused it: nothing here can scan a set this large, so the operator has to review the refs named (or the objects they reach) before relying on them, and remove them if they should not be there."
 }

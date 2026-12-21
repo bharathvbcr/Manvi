@@ -111,6 +111,7 @@ func (r *Registry) policyCheckCommand(ctx context.Context, call tools.Call) tool
 	if err != nil {
 		return unavailable("command policy decision", err)
 	}
+	decision = r.demoteYoloUnreadableCommand(decision)
 	return annotatePreview(ok(r.decisionPayload(decision)), decision)
 }
 

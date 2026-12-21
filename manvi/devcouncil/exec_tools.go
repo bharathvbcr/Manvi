@@ -40,6 +40,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	if err != nil {
 		return unavailable("command policy decision", err)
 	}
+	decision = r.demoteYoloUnreadableCommand(decision)
 
 	if decision.Blocked() {
 		escalated, ok := r.escalate(ctx, decision, args.Command)
@@ -184,7 +185,14 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		res = violation.withViolation(res)
 	}
 	if between != nil {
-		res = between.withViolation(res)
+		switch {
+		case violation != nil:
+			res = between.withBetweenNotice(res)
+		case r.postureIsYolo():
+			res = between.withBetweenAdvisory(res)
+		default:
+			res = between.withViolation(res)
+		}
 	}
 	if banner := advisory.banner(); banner != "" {
 		if res.Text == "" {
@@ -204,6 +212,30 @@ func formatExecTimeout(d time.Duration) string {
 		return fmt.Sprintf("%dm", d/time.Minute)
 	}
 	return d.String()
+}
+
+// demoteYoloUnreadableCommand demotes hard unreadable-command blocks
+// (command.directory_change, command.heredoc, command.substitution,
+// command.reparse, command.operand.unverifiable) when the session is in yolo
+// posture with policy.hard_rules effectively disabled. DevCouncil's CommandGate
+// skips git/secret/harness checks when !HardRules, but its syntax-opacity
+// checks (cd, heredocs, command substitution) still return hard denials even
+// under --yolo. When an operator explicitly pins policy.hard_rules=true, or in
+// strict/dev postures, the hard block stands unchanged.
+func (r *Registry) demoteYoloUnreadableCommand(d policy.Decision) policy.Decision {
+	if !d.Blocked() || !policy.IsUnreadableRule(d.Rule) || !r.postureIsYolo() {
+		return d
+	}
+	hardRules, _, err := flags.EffectiveHardRules(r.deps.Gate.Flags)
+	if err != nil || hardRules {
+		return d
+	}
+	d.Action = policy.Allow
+	d.Demoted = mergeQualificationField(d.Demoted, "policy.hard_rules=false (harness.posture="+flags.PostureYolo+")")
+	if !slices.Contains(d.Degraded, "policy.hard_rules.disabled") {
+		d.Degraded = append(d.Degraded, "policy.hard_rules.disabled")
+	}
+	return d
 }
 
 // commandResult is what the model is told about a command that ran.
