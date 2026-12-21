@@ -212,4 +212,8 @@ class TestManviTerminalBenchAgent(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    # verify.sh reads how many checks ran from the last line.
+    result = unittest.main(exit=False).result
+    failed = len(result.failures) + len(result.errors)
+    print(f"\n{result.testsRun - failed - len(result.skipped)} passed, {failed} failed")
+    sys.exit(0 if result.wasSuccessful() else 1)

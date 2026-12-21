@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
 func writeDoctorStub(t *testing.T, name, script string) string {
@@ -212,11 +215,38 @@ exit 1
 	}
 }
 
-func TestDoctorSchemaConstantsMatchCanonicalManifestWhenPresent(t *testing.T) {
-	manifestPath := filepath.Join("..", "..", "..", "..", "DevCouncil", "protocols", "schema-versions", "v1.json")
-	raw, err := os.ReadFile(manifestPath)
+// pinnedSchemaManifest reads DevCouncil's schema manifest at the commit
+// scripts/module-pins.txt pins. The sibling's working tree is often ahead of the
+// pin, and those are not the numbers this build is meant to match.
+func pinnedSchemaManifest(t *testing.T) []byte {
+	t.Helper()
+	root := filepath.Join("..", "..", "..")
+	sibling := filepath.Join(root, "..", "DevCouncil")
+	if _, err := os.Stat(filepath.Join(sibling, "protocols", "schema-versions", "v1.json")); err != nil {
+		t.Skipf("sibling DevCouncil manifest not present under %s", sibling)
+	}
+	pins, err := os.ReadFile(filepath.Join(root, "scripts", "module-pins.txt"))
 	if err != nil {
-		t.Skipf("sibling DevCouncil manifest not present at %s", manifestPath)
+		t.Fatal(err)
+	}
+	pin := regexp.MustCompile(`(?m)^DevCouncil\t\S+\t([0-9a-f]{40})\r?$`).FindSubmatch(pins)
+	if pin == nil {
+		t.Fatal("scripts/module-pins.txt does not pin DevCouncil to a full commit")
+	}
+	spec := string(pin[1]) + ":protocols/schema-versions/v1.json"
+	cmd := exec.CommandContext(t.Context(), "git", "-C", sibling, "cat-file", "-p", spec) //nolint:gosec // G204: literal git; the revision is this repository's own pin
+	cmd.Env = childenv.Git()
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("read %s from %s: %v; run scripts/fetch-modules.sh to put DevCouncil at the pin", spec, sibling, err)
+	}
+	return raw
+}
+
+func TestDoctorSchemaConstantsMatchPinnedManifestWhenPresent(t *testing.T) {
+	raw := pinnedSchemaManifest(t)
+	if !bytes.Equal(raw, compatManifestJSON) {
+		t.Error("the embedded schema manifest differs from DevCouncil's at the pinned commit")
 	}
 	var m struct {
 		DevMapStore struct {

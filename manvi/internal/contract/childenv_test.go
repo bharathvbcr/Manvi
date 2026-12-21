@@ -7,11 +7,12 @@ import (
 	"testing"
 )
 
-// allowedEnvironReads excuse an os.Environ() read that hands nothing to a
-// child. As with the other allowlists here, an entry that no longer matches a
+// allowedEnvironReads excuse an os.Environ() read that hands a child nothing
+// childenv did not already filter. As with the other allowlists here, an entry that no longer matches a
 // read fails the test.
 var allowedEnvironReads = map[string]string{
-	"cmd/manvi/main.go": "flags.StaleEnv and flags.RetiredEnv read the variable names to report renamed and retired settings; nothing is spawned with them",
+	"cmd/manvi/commands.go":     "flags.StaleEnv and flags.RetiredEnv read the variable names to report renamed and retired settings; nothing is spawned with them",
+	"sandbox/landlock_linux.go": "the __sandbox-exec launcher replaces itself with its target through syscall.Exec, so this is the environment the parent spawn site already built with childenv; that site is checked by this scan",
 }
 
 // TestNoChildInheritsThisProcessEnvironment is what `manvi version --json`
