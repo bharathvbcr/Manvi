@@ -327,6 +327,9 @@ func TestSSOFailuresNameTheFix(t *testing.T) {
 		{"session ended", func(t *testing.T, c *fakeCLI) {
 			c.write(t, "fail", "\nError when retrieving token from sso: Token has expired and refresh failed\n")
 		}, []string{"run `aws sso login --profile work`", "Token has expired and refresh failed"}},
+		{"CLI without export-credentials", func(t *testing.T, c *fakeCLI) {
+			c.write(t, "fail", "usage: aws [options] <command> <subcommand> [parameters]\naws: error: argument operation: Invalid choice, valid choices are:\n\nadd-model | get\nlist | set\n")
+		}, []string{"has no `configure export-credentials`", "install AWS CLI v2"}},
 		{"output is not JSON", func(t *testing.T, c *fakeCLI) {
 			c.write(t, "stdout", "AccessKeyId=ASIALEAKED SecretAccessKey=leaked-secret-zq9\n")
 		}, []string{"not the credential JSON"}},

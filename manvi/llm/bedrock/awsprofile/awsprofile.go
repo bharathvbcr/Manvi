@@ -542,6 +542,12 @@ func (s *Source) fetchSSO(ctx context.Context) (Keys, error) {
 		if ctx.Err() != nil {
 			return Keys{}, s.errorf("the AWS CLI did not return keys within %s: %w", cliTimeout, ctx.Err())
 		}
+		// AWS CLI v1, and a v2 old enough to predate the subcommand, answer
+		// with argparse's usage and a list of every valid choice: name the
+		// cause instead of quoting that.
+		if strings.Contains(stderr.String(), "Invalid choice") {
+			return Keys{}, s.errorf("the AWS CLI at %s has no `configure export-credentials`, which SSO keys are fetched with; install AWS CLI v2", bin)
+		}
 		reason := strings.Join(strings.Fields(stderr.String()), " ")
 		if reason == "" {
 			reason = err.Error()
