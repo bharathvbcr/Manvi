@@ -72,15 +72,20 @@ func stageContainerWorkspace(ctx context.Context, spec ContainerSpec) (*stagedWo
 		worktreeRoot = filepath.Clean(worktreeRoot)
 	}
 
+	if err := spec.SecretDiscoveryMode.Validate(); err != nil {
+		return nil, err
+	}
+	autoDiscover := spec.SecretDiscoveryMode == SecretDiscoveryMerge
+
 	secretFiles := normalizeSecretPaths(spec.RepoSecretFiles)
 	secretDirs := normalizeSecretPaths(spec.RepoSecretDirs)
-	if spec.AutoDiscoverSecrets {
+	if autoDiscover {
 		discFiles, discDirs, err := FindSecretPathsWithOptions(ctx, worktreeRoot, nil, spec.SecretWalk)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: discovering repository secrets for container staging: %w", err)
 		}
-		secretFiles = dedupeSorted(append(secretFiles, normalizeSecretPaths(discFiles)...))
-		secretDirs = dedupeSorted(append(secretDirs, normalizeSecretPaths(discDirs)...))
+		secretFiles = mergeSecretPaths(secretFiles, normalizeSecretPaths(discFiles))
+		secretDirs = mergeSecretPaths(secretDirs, normalizeSecretPaths(discDirs))
 	}
 
 	stagedDir, err := os.MkdirTemp("", "manvi-stage-*")
@@ -120,7 +125,7 @@ func stageContainerWorkspace(ctx context.Context, spec ContainerSpec) (*stagedWo
 
 	var fileCount int
 	var byteCount int64
-	if err := sw.copyDirToStage(ctx, worktreeRoot, stagedDir, "", spec.AutoDiscoverSecrets, &fileCount, &byteCount); err != nil {
+	if err := sw.copyDirToStage(ctx, worktreeRoot, stagedDir, "", autoDiscover, &fileCount, &byteCount); err != nil {
 		return nil, err
 	}
 

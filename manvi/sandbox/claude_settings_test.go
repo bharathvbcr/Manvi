@@ -71,9 +71,8 @@ func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) 
 	}
 
 	raw, err := BuildClaudeSandboxSettings(context.Background(), ClaudeSandboxConfig{
-		WorktreeRoot:        repoDir,
-		HomeDir:             homeDir,
-		AutoDiscoverSecrets: true,
+		WorktreeRoot: repoDir,
+		HomeDir:      homeDir,
 	}, nil)
 	if err != nil {
 		t.Fatalf("BuildClaudeSandboxSettings: %v", err)
@@ -148,5 +147,83 @@ func TestBuildClaudeSandboxSettings_PreservesRepoKeychainsSecrets(t *testing.T) 
 	})
 	if !slices.Contains(emptyHomeAssembled, keychainDir) {
 		t.Errorf("assembleClaudeDenyRead with empty HomeDir should keep %q: got=%v", keychainDir, emptyHomeAssembled)
+	}
+}
+
+func TestBuildClaudeSandboxSettings_SecretDiscoveryModeMergeAndExplicitOnly(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	homeDir := filepath.Join(base, "home")
+	repoDir := filepath.Join(base, "repo")
+	if err := os.MkdirAll(homeDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	envFile := filepath.Join(repoDir, ".env")
+	explicitFile := filepath.Join(repoDir, "custom-secret.txt")
+	if err := os.WriteFile(envFile, []byte("SECRET=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(explicitFile, []byte("EXPLICIT=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Zero-value SecretDiscoveryMode (SecretDiscoveryMerge) must discover .env
+	// even when explicit RepoSecretFiles are supplied.
+	rawMerge, err := BuildClaudeSandboxSettings(context.Background(), ClaudeSandboxConfig{
+		WorktreeRoot:    repoDir,
+		HomeDir:         homeDir,
+		RepoSecretFiles: []string{explicitFile},
+	}, nil)
+	if err != nil {
+		t.Fatalf("BuildClaudeSandboxSettings(merge): %v", err)
+	}
+	var parsedMerge ClaudeSettings
+	if err := json.Unmarshal(rawMerge, &parsedMerge); err != nil {
+		t.Fatalf("unmarshal merge settings: %v", err)
+	}
+	for _, want := range []string{envFile, explicitFile} {
+		if !slices.Contains(parsedMerge.Sandbox.Filesystem.DenyRead, want) {
+			t.Errorf("merge mode denyRead missing %q: got %v", want, parsedMerge.Sandbox.Filesystem.DenyRead)
+		}
+		wantRule := "Read(" + claudePermissionPathPattern(want) + ")"
+		if !slices.Contains(parsedMerge.Permissions.Deny, wantRule) {
+			t.Errorf("merge mode permissions.deny missing %q: got %v", wantRule, parsedMerge.Permissions.Deny)
+		}
+	}
+
+	// SecretDiscoveryExplicitOnly skips walking and enforces only explicit entries.
+	rawExplicit, err := BuildClaudeSandboxSettings(context.Background(), ClaudeSandboxConfig{
+		WorktreeRoot:        repoDir,
+		HomeDir:             homeDir,
+		RepoSecretFiles:     []string{explicitFile},
+		SecretDiscoveryMode: SecretDiscoveryExplicitOnly,
+	}, nil)
+	if err != nil {
+		t.Fatalf("BuildClaudeSandboxSettings(explicit_only): %v", err)
+	}
+	var parsedExplicit ClaudeSettings
+	if err := json.Unmarshal(rawExplicit, &parsedExplicit); err != nil {
+		t.Fatalf("unmarshal explicit_only settings: %v", err)
+	}
+	if !slices.Contains(parsedExplicit.Sandbox.Filesystem.DenyRead, explicitFile) {
+		t.Errorf("explicit_only denyRead missing %q: got %v", explicitFile, parsedExplicit.Sandbox.Filesystem.DenyRead)
+	}
+	if slices.Contains(parsedExplicit.Sandbox.Filesystem.DenyRead, envFile) {
+		t.Errorf("explicit_only denyRead unexpectedly discovered %q: got %v", envFile, parsedExplicit.Sandbox.Filesystem.DenyRead)
+	}
+
+	// Unknown SecretDiscoveryMode must fail closed with an explicit error.
+	if _, err := BuildClaudeSandboxSettings(context.Background(), ClaudeSandboxConfig{
+		WorktreeRoot:        repoDir,
+		HomeDir:             homeDir,
+		SecretDiscoveryMode: SecretDiscoveryMode("bogus"),
+	}, nil); err == nil {
+		t.Fatalf("expected error for unknown SecretDiscoveryMode")
 	}
 }

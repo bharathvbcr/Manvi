@@ -20,7 +20,7 @@ type ClaudeSandboxConfig struct {
 	HomeDir             string
 	RepoSecretFiles     []string
 	RepoSecretDirs      []string
-	AutoDiscoverSecrets bool
+	SecretDiscoveryMode SecretDiscoveryMode
 	SecretWalk          SecretWalkOptions
 	GitRepoRoot         string
 	GitDir              string
@@ -106,13 +106,16 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 		cfg.GitRepoRoot = cfg.WorktreeRoot
 	}
 
-	if cfg.AutoDiscoverSecrets && len(cfg.RepoSecretFiles) == 0 && len(cfg.RepoSecretDirs) == 0 {
+	if err := cfg.SecretDiscoveryMode.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.SecretDiscoveryMode == SecretDiscoveryMerge {
 		files, dirs, sErr := discoverWorkspaceSecrets(ctx, cfg.WorktreeRoot, cfg.GitRepoRoot, m, cfg.SecretWalk)
 		if sErr != nil {
 			return nil, sErr
 		}
-		cfg.RepoSecretFiles = files
-		cfg.RepoSecretDirs = dirs
+		cfg.RepoSecretFiles = mergeSecretPaths(cfg.RepoSecretFiles, files)
+		cfg.RepoSecretDirs = mergeSecretPaths(cfg.RepoSecretDirs, dirs)
 	}
 
 	filteredRead := assembleClaudeDenyRead(claudeDenyReadInputs{

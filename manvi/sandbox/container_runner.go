@@ -654,14 +654,16 @@ type ContainerSpec struct {
 	WorkspaceFolder        string
 	// RepoSecretFiles and RepoSecretDirs hold resolved secret paths under
 	// WorktreeRoot or WritableRoots to exclude from the staged container
-	// workspace and mask with read-only overlays. If empty and
-	// AutoDiscoverSecrets is true, WrapContainerCommand populates them using
-	// FindSecretPathsWithOptions.
+	// workspace and mask with read-only overlays. When SecretDiscoveryMode is
+	// SecretDiscoveryMerge (the zero value), WrapContainerCommand discovers
+	// secrets using FindSecretPathsWithOptions and merges them with any
+	// explicit entries.
 	RepoSecretFiles     []string
 	RepoSecretDirs      []string
-	AutoDiscoverSecrets bool
+	SecretDiscoveryMode SecretDiscoveryMode
 	// SecretWalk optionally configures secret-path discovery when
-	// AutoDiscoverSecrets is true. The zero value preserves default pruning.
+	// SecretDiscoveryMode is SecretDiscoveryMerge. The zero value preserves
+	// default pruning.
 	SecretWalk SecretWalkOptions
 
 	// secretFileMaskPath is an optional ephemeral empty host file created by
@@ -1259,28 +1261,30 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 		spec.WorktreeRoot = filepath.Clean(spec.WorktreeRoot)
 	}
 
-	if spec.AutoDiscoverSecrets && len(spec.RepoSecretFiles) == 0 && len(spec.RepoSecretDirs) == 0 {
+	if err := spec.SecretDiscoveryMode.Validate(); err != nil {
+		return nil, err
+	}
+	if spec.SecretDiscoveryMode == SecretDiscoveryMerge {
 		files, dirs, sErr := FindSecretPathsWithOptions(ctx, spec.WorktreeRoot, nil, spec.SecretWalk)
 		if sErr != nil {
 			return nil, sErr
 		}
 		if !spec.ReadOnly {
-			for _, extra := range dedupeSorted(spec.WritableRoots) {
-				if extra == "" || extra == spec.WorktreeRoot || isPathWithin(extra, spec.WorktreeRoot) {
-					continue
-				}
-				if info, statErr := os.Stat(extra); statErr == nil && info.IsDir() {
-					extraFiles, extraDirs, eErr := FindSecretPathsWithOptions(ctx, extra, nil, spec.SecretWalk)
-					if eErr != nil {
-						return nil, eErr
-					}
-					files = append(files, extraFiles...)
-					dirs = append(dirs, extraDirs...)
-				}
+			extraFiles, extraDirs, eErr := discoverExtraWritableRootSecrets(
+				ctx,
+				[]string{spec.WorktreeRoot},
+				spec.WritableRoots,
+				nil,
+				spec.SecretWalk,
+			)
+			if eErr != nil {
+				return nil, eErr
 			}
+			files = append(files, extraFiles...)
+			dirs = append(dirs, extraDirs...)
 		}
-		spec.RepoSecretFiles = files
-		spec.RepoSecretDirs = dirs
+		spec.RepoSecretFiles = mergeSecretPaths(spec.RepoSecretFiles, files)
+		spec.RepoSecretDirs = mergeSecretPaths(spec.RepoSecretDirs, dirs)
 	}
 
 	if spec.GitDir == "" && spec.GitCommonDir == "" {

@@ -430,12 +430,13 @@ func workspaceContainArgvWithCache(
 	// Linux bwrap mounts a private --tmpfs /tmp instead of bind-mounting the
 	// shared host /tmp directory.
 	return workspaceWrapCommand(ctx, sandbox.WorkspaceSpec{
-		Provider:        "shell",
-		WorktreeRoot:    root,
-		TmpDir:          strings.TrimSpace(tmpDir),
-		RepoSecretFiles: files,
-		RepoSecretDirs:  dirs,
-		DenyNetwork:     true,
+		Provider:            "shell",
+		WorktreeRoot:        root,
+		TmpDir:              strings.TrimSpace(tmpDir),
+		RepoSecretFiles:     files,
+		RepoSecretDirs:      dirs,
+		SecretDiscoveryMode: sandbox.SecretDiscoveryExplicitOnly,
+		DenyNetwork:         true,
 	}, argv)
 }
 
