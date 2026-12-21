@@ -1559,9 +1559,8 @@ func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string
 			return nil, Sandbox{}, sandbox.OwnerNone, err
 		}
 		settingsJSON, err := sandbox.BuildClaudeSandboxSettings(ctx, sandbox.ClaudeSandboxConfig{
-			WorktreeRoot:        cwd,
-			AutoDiscoverSecrets: true,
-			AllowedDomains:      parseAllowedDomainsEnv(),
+			WorktreeRoot:   cwd,
+			AllowedDomains: parseAllowedDomainsEnv(),
 		}, nil)
 		if err != nil {
 			return nil, Sandbox{}, sandbox.OwnerNone, err
