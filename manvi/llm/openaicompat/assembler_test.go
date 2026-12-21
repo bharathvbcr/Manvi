@@ -730,3 +730,80 @@ func TestCallAssemblerRepeatedFunctionNameDeduplication(t *testing.T) {
 		}
 	})
 }
+
+func TestCallAssemblerRepeatedInitialNameTokensAndCumulativePrefixes(t *testing.T) {
+	t.Run("pure name-only repeated initial token appends instead of dropping", func(t *testing.T) {
+		var a callAssembler
+		nextBlock := 0
+		alloc := func() int { b := nextBlock; nextBlock++; return b }
+
+		if ch := a.apply([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Name: "go"}}}, alloc); len(ch) != 0 {
+			t.Fatalf("expected no chunks before args, got %+v", ch)
+		}
+		if ch := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "go"}}}, alloc); len(ch) != 0 {
+			t.Fatalf("expected no chunks on repeated pure name token, got %+v", ch)
+		}
+		got := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Arguments: `{"x":1}`}}}, alloc)
+		if len(got) != 1 || got[0].Kind != llm.ChunkToolCallStart || got[0].ToolName != "gogo" {
+			t.Fatalf("start chunk = %+v, want ToolName=gogo", got)
+		}
+		if a.count() != 1 {
+			t.Fatalf("expected 1 accumulator, got %d", a.count())
+		}
+		wantBytes := transport.RetainedAccumulatorBytes + len("c1") + len("gogo") + len(`{"x":1}`)
+		if gotBytes := a.retainedBytes(); gotBytes != wantBytes {
+			t.Fatalf("retainedBytes() = %d, want %d", gotBytes, wantBytes)
+		}
+	})
+
+	t.Run("repeated initial token works after argument-before-name buffering", func(t *testing.T) {
+		var a callAssembler
+		nextBlock := 0
+		alloc := func() int { b := nextBlock; nextBlock++; return b }
+
+		if ch := a.apply([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Arguments: `{"a":`}}}, alloc); len(ch) != 0 {
+			t.Fatalf("emitted chunk before name arrived: %+v", ch)
+		}
+		if ch := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "ha"}}}, alloc); len(ch) != 0 {
+			t.Fatalf("emitted chunk before args resumed: %+v", ch)
+		}
+		if ch := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "ha"}}}, alloc); len(ch) != 0 {
+			t.Fatalf("emitted chunk on repeated name token before args resumed: %+v", ch)
+		}
+		start := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Arguments: `1}`}}}, alloc)
+		if len(start) != 1 || start[0].Kind != llm.ChunkToolCallStart || start[0].ToolName != "haha" {
+			t.Fatalf("start chunk = %+v, want ToolName=haha", start)
+		}
+		wantBytes := transport.RetainedAccumulatorBytes + len("c1") + len("haha") + len(`{"a":1}`)
+		if gotBytes := a.retainedBytes(); gotBytes != wantBytes {
+			t.Fatalf("retainedBytes() = %d, want %d", gotBytes, wantBytes)
+		}
+	})
+
+	t.Run("cumulative prefix name updates replace prefix and keep exact retainedBytes", func(t *testing.T) {
+		var a callAssembler
+		nextBlock := 0
+		alloc := func() int { b := nextBlock; nextBlock++; return b }
+
+		if ch := a.apply([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Name: "read"}}}, alloc); len(ch) != 0 {
+			t.Fatalf("expected no chunks before args, got %+v", ch)
+		}
+		if ch := a.apply([]wireToolCall{{Index: wireIndex(0), Function: wireCallFunc{Name: "read_"}}}, alloc); len(ch) != 0 {
+			t.Fatalf("expected no chunks on intermediate cumulative prefix, got %+v", ch)
+		}
+		if ch := a.apply([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Name: "read_file"}}}, alloc); len(ch) != 0 {
+			t.Fatalf("expected no chunks on full cumulative name, got %+v", ch)
+		}
+		got := a.apply([]wireToolCall{{Index: wireIndex(0), ID: "c1", Function: wireCallFunc{Name: "read_file", Arguments: `{"path":"a.go"}`}}}, alloc)
+		if len(got) != 1 || got[0].Kind != llm.ChunkToolCallStart || got[0].ToolName != "read_file" {
+			t.Fatalf("start chunk = %+v, want ToolName=read_file", got)
+		}
+		if a.count() != 1 {
+			t.Fatalf("expected 1 accumulator, got %d", a.count())
+		}
+		wantBytes := transport.RetainedAccumulatorBytes + len("c1") + len("read_file") + len(`{"path":"a.go"}`)
+		if gotBytes := a.retainedBytes(); gotBytes != wantBytes {
+			t.Fatalf("retainedBytes() = %d, want %d", gotBytes, wantBytes)
+		}
+	})
+}

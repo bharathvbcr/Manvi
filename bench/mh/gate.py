@@ -921,7 +921,7 @@ def evaluate_regression_gate(
       - optional transcript ergonomics gating (`_evaluate_ergonomics_gate`).
     """
     if gate_profile is None:
-        effective_profile = "stochastic" if strict_degeneracy else "replay"
+        effective_profile = "stochastic" if strict_degeneracy else DEFAULT_GATE_PROFILE
     else:
         if gate_profile not in GATE_PROFILES:
             raise ValueError(
@@ -972,7 +972,12 @@ def evaluate_regression_gate(
         allow_partial_cells=waive_missing_cells,
         allow_dropped_cells=waive_missing_cells,
     )
-    degeneracy = check_degeneracy(report, baseline=baseline, profile=effective_profile)
+    degeneracy_profile = (
+        "replay"
+        if (wire_probe_only and not strict_degeneracy)
+        else effective_profile
+    )
+    degeneracy = check_degeneracy(report, baseline=baseline, profile=degeneracy_profile)
 
     task_mismatch_cells = {x["cell"] for x in coverage["task_set_mismatches"]}
     dropped_tasks_map = coverage["dropped_tasks"]

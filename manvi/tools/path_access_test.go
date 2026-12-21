@@ -37,6 +37,12 @@ func TestPathsOverlap(t *testing.T) {
 		{"C:/abs.go", "pkg/a.go", true},
 		{"C:/../foo", "bar", true},
 		{"./C:foo", "bar", true},
+		{"foo.txt.", "foo.txt", true},
+		{"foo.txt:stream", "foo.txt", true},
+		{"foo.txt ", "foo.txt", true},
+		{"CONIN$", "foo.txt", true},
+		{"sub/COM\u00b2.txt", "sub/other.txt", true},
+		{`a\..\..\etc\passwd`, "pkg/a.go", true},
 	}
 	for _, tc := range tests {
 		if got := PathsOverlap(tc.a, tc.b); got != tc.want {
@@ -44,7 +50,10 @@ func TestPathsOverlap(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"C:foo", "c:foo", "c:sub/file.go", "C:", "C:/foo", `C:\foo`, `C:\abs.go`, "C:/abs.go", "C:/../foo", "./C:foo"} {
+	for _, bad := range []string{
+		"C:foo", "c:foo", "c:sub/file.go", "C:", "C:/foo", `C:\foo`, `C:\abs.go`, "C:/abs.go", "C:/../foo", "./C:foo",
+		"foo.txt.", "foo.txt:stream", "foo.txt ", "CONIN$", "CONOUT$", "CLOCK$", "COM0", "LPT0", "COM\u00b2", `a\..\..\etc\passwd`,
+	} {
 		if got, ok := cleanRelPath(bad); ok {
 			t.Errorf("cleanRelPath(%q) = (%q, true), want (_, false)", bad, got)
 		}

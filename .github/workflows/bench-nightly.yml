@@ -191,7 +191,7 @@ jobs:
             "${LOCAL_PROBE_MODEL_ALIAS}__manvi__manvi__nightly-live" \
             --tag nightly-live \
             --reference-config manvi \
-            --baseline bench/baselines/ci-live/local-live-baseline.json \
+            --baseline bench/baselines/ci-live/local-live-manvi-baseline.json \
             --wire-probe-only \
             --max-prompt-tokens-increase 0.50 \
             --max-output-tokens-increase 0.50 \
@@ -294,8 +294,53 @@ jobs:
               ;;
             codex)
               test -n "$OPENAI_API_KEY" || { echo "refusing: OPENAI_API_KEY secret is not configured for codex" >&2; exit 1; }
+              if [ "$PROVIDER" = "none" ]; then
+                echo "refusing: run_paid_competitor=codex requires an explicit run_hosted_provider (gemini, anthropic, or xai) for the manvi arm" >&2
+                exit 1
+              fi
               ;;
             none) ;;
+            *)
+              echo "unsupported paid competitor: $COMPETITOR" >&2
+              exit 2 ;;
+          esac
+
+      - name: Verify paid competitor CLI binary
+        if: inputs.run_paid_competitor != 'none'
+        env:
+          COMPETITOR: ${{ inputs.run_paid_competitor }}
+        run: |
+          set -euo pipefail
+          resolve_bin() {
+            local candidate="$1"
+            if [ -z "$candidate" ]; then
+              return 1
+            fi
+            if [ -x "$candidate" ]; then
+              printf '%s\n' "$candidate"
+              return 0
+            fi
+            command -v "$candidate" 2>/dev/null
+          }
+          case "$COMPETITOR" in
+            claude)
+              claude_bin="$(resolve_bin "${MANVIBENCH_CLAUDE_BIN:-${MANVI_CLAUDE_BINARY:-claude}}" || true)"
+              if [ -z "$claude_bin" ] || [ ! -x "$claude_bin" ]; then
+                echo "refusing: claude CLI binary not found (install claude on PATH or set MANVIBENCH_CLAUDE_BIN)" >&2
+                exit 1
+              fi
+              "$claude_bin" --version
+              echo "MANVIBENCH_CLAUDE_BIN=$claude_bin" >> "$GITHUB_ENV"
+              ;;
+            codex)
+              codex_bin="$(resolve_bin "${MANVIBENCH_CODEX_BIN:-codex}" || true)"
+              if [ -z "$codex_bin" ] || [ ! -x "$codex_bin" ]; then
+                echo "refusing: codex CLI binary not found (install codex on PATH or set MANVIBENCH_CODEX_BIN)" >&2
+                exit 1
+              fi
+              "$codex_bin" --version
+              echo "MANVIBENCH_CODEX_BIN=$codex_bin" >> "$GITHUB_ENV"
+              ;;
             *)
               echo "unsupported paid competitor: $COMPETITOR" >&2
               exit 2 ;;
@@ -324,7 +369,8 @@ jobs:
             if [ "$COMPETITOR" = "claude" ]; then
               provider="anthropic"
             else
-              provider="gemini"
+              echo "refusing: run_paid_competitor=$COMPETITOR requires an explicit run_hosted_provider (gemini, anthropic, or xai)" >&2
+              exit 1
             fi
           fi
           model="$HOSTED_MODEL"
@@ -333,6 +379,9 @@ jobs:
               gemini) model="gemini-2.5-flash" ;;
               anthropic) model="claude-sonnet-4-20250514" ;;
               xai) model="grok-3-mini" ;;
+              *)
+                echo "unsupported hosted provider: $provider" >&2
+                exit 2 ;;
             esac
           fi
           tasks_arg="$TASKS"
