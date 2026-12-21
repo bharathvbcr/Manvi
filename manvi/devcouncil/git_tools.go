@@ -840,24 +840,26 @@ func aliasedPaths(root string, paths []string) []string {
 // link defeats, and because the payload contract callers match on is the one
 // secretRefusal established; the reason says what actually happened.
 func aliasedRefusal(op string, aliased []string) tools.Result {
+	reason := "these paths are hard links or their link count could not be verified: their contents may be reachable under another " +
+		"name, which the secret-path check never examined, so committing them can put " +
+		"a credential into history under an innocent name. Break the link — copy the file and " +
+		"replace the original with the copy — and retry, or stage the other name instead so " +
+		"the check can see it."
 	payload := map[string]any{
 		"operation": op,
 		"paths":     aliased,
 		"rule":      string(policy.RuleSecretPath),
 		"severity":  string(policy.Hard),
-		"reason": "these paths are hard links or their link count could not be verified: their contents may be reachable under another " +
-			"name, which the secret-path check never examined, so committing them can put " +
-			"a credential into history under an innocent name. Break the link — copy the file and " +
-			"replace the original with the copy — and retry, or stage the other name instead so " +
-			"the check can see it.",
+		"reason":    reason,
 	}
 	data, _ := json.Marshal(payload)
 	return tools.Result{
-		Text:     string(data),
-		IsError:  true,
-		Blocked:  true,
-		Rule:     string(policy.RuleSecretPath),
-		Severity: string(policy.Hard),
+		Text:         string(data),
+		IsError:      true,
+		Blocked:      true,
+		Rule:         string(policy.RuleSecretPath),
+		Severity:     string(policy.Hard),
+		PolicyReason: reason,
 	}
 }
 
@@ -867,22 +869,24 @@ func aliasedRefusal(op string, aliased []string) tools.Result {
 // that cannot be undone locally, and demoting the check under yolo would make
 // the posture a way to leak rather than a way to proceed.
 func secretRefusal(op string, leaked []string) tools.Result {
+	reason := "these paths match the harness's secret-path patterns; committing them " +
+		"would put them in history. Move the values into configuration the repository " +
+		"does not track, add the paths to .gitignore, and retry without them."
 	payload := map[string]any{
 		"operation": op,
 		"paths":     leaked,
 		"rule":      string(policy.RuleSecretPath),
 		"severity":  string(policy.Hard),
-		"reason": "these paths match the harness's secret-path patterns; committing them " +
-			"would put them in history. Move the values into configuration the repository " +
-			"does not track, add the paths to .gitignore, and retry without them.",
+		"reason":    reason,
 	}
 	data, _ := json.Marshal(payload)
 	return tools.Result{
-		Text:     string(data),
-		IsError:  true,
-		Blocked:  true,
-		Rule:     string(policy.RuleSecretPath),
-		Severity: string(policy.Hard),
+		Text:         string(data),
+		IsError:      true,
+		Blocked:      true,
+		Rule:         string(policy.RuleSecretPath),
+		Severity:     string(policy.Hard),
+		PolicyReason: reason,
 	}
 }
 
