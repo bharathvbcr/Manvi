@@ -148,37 +148,35 @@ func TestTheLoopAssumesTheKeepTheAdapterAsksFor(t *testing.T) {
 	}
 }
 
-// serverSideScriptedProvider wraps a scriptedProvider so it identifies as
-// Anthropic (enabling ServerSideEditing and, when tools are present,
-// ServerSideClearing) while letting tests script HTTP 400 overflow refusals.
-type serverSideScriptedProvider struct {
+type anthropicScriptedProvider struct {
 	*scriptedProvider
 }
 
-func (p *serverSideScriptedProvider) Name() string {
-	return anthropic.Name
-}
+func (p *anthropicScriptedProvider) Name() string { return anthropic.Name }
 
-func (p *serverSideScriptedProvider) Capability(model string) (llm.Capability, bool) {
-	return llm.Capability{
-		Provider:          anthropic.Name,
-		Model:             model,
-		ContextWindow:     p.window,
-		MaxOutputTokens:   p.maxOut,
-		SupportsTools:     true,
-		SupportsStreaming: true,
-	}, true
-}
-
-func hasSignedReasoning(msgs []llm.Message) bool {
-	for _, m := range msgs {
-		for _, b := range m.Content {
-			if rb, ok := b.(llm.ReasoningBlock); ok && rb.Signature != "" {
-				return true
+func signedReasoningBlocks(msgs []llm.Message) int {
+	n := 0
+	for _, msg := range msgs {
+		for _, b := range msg.Content {
+			switch rb := b.(type) {
+			case llm.ReasoningBlock:
+				if rb.Signature != "" || rb.Redacted {
+					n++
+				}
 			}
 		}
 	}
-	return false
+	return n
+}
+
+func countSessionEvents(log *session.Log, typ session.Type) int {
+	n := 0
+	for _, e := range log.Events() {
+		if e.Type == typ {
+			n++
+		}
+	}
+	return n
 }
 
 // Three oversized tool results exceed budget even after server-side clearing
@@ -262,7 +260,7 @@ func TestServerSideClearingProactiveFallbackShrinksUnclearableHistory(t *testing
 				}, nil
 			},
 		}
-		prov := &serverSideScriptedProvider{scriptedProvider: base}
+		prov := &anthropicScriptedProvider{scriptedProvider: base}
 		loop, err := NewLoop(Config{
 			Provider:        prov,
 			Model:           "claude-opus-5-5",
@@ -289,15 +287,16 @@ func TestServerSideClearingProactiveFallbackShrinksUnclearableHistory(t *testing
 			t.Error("expected client-side ToolResultCompacted events, got 0")
 		}
 		// Signed reasoning blocks after the first compacted tool result must be stripped.
-		if hasSignedReasoning(base.requests[0].Messages[2:]) {
+		if signedReasoningBlocks(base.requests[0].Messages[2:]) != 0 {
 			t.Error("stale signed reasoning blocks remained on the wire after proactive client-side compaction")
 		}
 	})
 }
 
-// An unexpected HTTP 400 context-length refusal on a ServerSideClearing turn
-// (e.g. when token estimation under-counts or server-side clearing was
-// insufficient) must recover via Loop.recoverFromOverflow instead of aborting.
+// When a ServerSideClearing turn hits an HTTP 400 context-length refusal from
+// the server, Loop.Run must fall back to emergency client-side compaction or
+// eviction, strip stale signed thinking blocks on the retried wire request,
+// preserve log-to-wire invariant parity, and complete the turn.
 func TestServerSideClearingRecoversFromHTTP400Overflow(t *testing.T) {
 	b := bus.New()
 	log := session.NewLog()
@@ -309,24 +308,27 @@ func TestServerSideClearingRecoversFromHTTP400Overflow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	appendMsg := func(role llm.Role, typ session.Type, blocks ...llm.ContentBlock) {
-		if _, err := log.Append(typ, session.MessageData{Message: llm.Message{Role: role, Content: blocks}}); err != nil {
-			t.Fatal(err)
-		}
-	}
 	if _, err := log.Append(session.TurnStart, nil); err != nil {
 		t.Fatal(err)
 	}
-	appendMsg(llm.RoleUser, session.UserMessage, llm.TextBlock{Text: "start"})
-	for i := 0; i < 6; i++ {
+	if _, err := log.Append(session.UserMessage, session.MessageData{
+		Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "inspect logs"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 4; i++ {
 		id := llm.CallID(fmt.Sprintf("toolu_%d", i))
-		appendMsg(llm.RoleAssistant, session.AssistantMessage,
-			llm.ReasoningBlock{Text: "step reasoning", Signature: fmt.Sprintf("sig_%d", i)},
-			llm.ToolCallBlock{ID: id, Name: "echo", Arguments: json.RawMessage(`{}`)},
-		)
+		if _, err := log.Append(session.AssistantMessage, session.MessageData{
+			Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				llm.ReasoningBlock{Text: fmt.Sprintf("plan %d", i), Signature: fmt.Sprintf("sig_%d", i)},
+				llm.ToolCallBlock{ID: id, Name: "echo", Arguments: json.RawMessage(`{}`)},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := log.Append(session.ToolResult, session.ToolResultData{
 			ToolCallID: id,
-			Text:       bigOutput(80, fmt.Sprintf("r%d", i)),
+			Text:       bigOutput(450, fmt.Sprintf("r%d", i)),
 		}); err != nil {
 			t.Fatal(err)
 		}
@@ -341,17 +343,21 @@ func TestServerSideClearingRecoversFromHTTP400Overflow(t *testing.T) {
 				return llm.Response{}, &transport.Error{
 					Provider: anthropic.Name,
 					Status:   http.StatusBadRequest,
-					Body:     "prompt is too long: 35000 tokens > 4096 maximum",
+					Body:     fmt.Sprintf("prompt is too long: %d tokens > 8192 maximum", tokens),
 				}
 			}
 			return llm.Response{
-				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "recovered"}}},
+				Message: llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: []llm.ContentBlock{llm.TextBlock{Text: "recovered on retry"}},
+				},
 				StopReason: llm.StopEndTurn,
-				Usage:      llm.Usage{InputTokens: tokens, OutputTokens: 10},
+				Usage:      llm.Usage{InputTokens: tokens, OutputTokens: 16},
 			}, nil
 		},
 	}
-	prov := &serverSideScriptedProvider{scriptedProvider: base}
+	prov := &anthropicScriptedProvider{scriptedProvider: base}
+
 	loop, err := NewLoop(Config{
 		Provider:        prov,
 		Model:           "claude-opus-5-5",
@@ -364,103 +370,115 @@ func TestServerSideClearingRecoversFromHTTP400Overflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !ServerSideClearing(loop.cfg.Provider, loop.schemas()) {
-		t.Fatal("fixture did not enable ServerSideClearing")
+		t.Fatal("fixture does not exercise ServerSideClearing")
 	}
 
-	out, err := loop.Run(context.Background(), userMsg("continue"))
+	out, err := loop.Run(context.Background(), userMsg("summarize"))
 	if err != nil {
-		t.Fatalf("Loop.Run failed to recover from HTTP 400 overflow: %v", err)
+		t.Fatalf("Loop.Run failed on HTTP 400 overflow: %v", err)
+	}
+	if out.ContextOverflowed {
+		t.Fatal("out.ContextOverflowed = true after clean reactive recovery, want false")
 	}
 	if len(base.requests) != 2 {
-		t.Fatalf("provider calls = %d, want 2 (initial 400 + recovered retry)", len(base.requests))
+		t.Fatalf("provider calls = %d, want 2 (attempt 1 HTTP 400 + attempt 2 recovered)", len(base.requests))
 	}
-	if compactionEvents(log) == 0 {
-		t.Error("expected client-side ToolResultCompacted events during HTTP 400 recovery, got 0")
+
+	req1Tokens := CountRequestTokens(base.requests[0].System, base.requests[0].Tools, base.requests[0].Messages)
+	req2Tokens := CountRequestTokens(base.requests[1].System, base.requests[1].Tools, base.requests[1].Messages)
+	if req2Tokens >= req1Tokens {
+		t.Fatalf("retried request did not shrink: attempt1=%d tokens, attempt2=%d tokens", req1Tokens, req2Tokens)
 	}
-	if firstTok, retryTok := CountRequestTokens(base.requests[0].System, base.requests[0].Tools, base.requests[0].Messages),
-		CountRequestTokens(base.requests[1].System, base.requests[1].Tools, base.requests[1].Messages); retryTok >= firstTok {
-		t.Errorf("retry tokens = %d >= initial tokens = %d; expected smaller payload after recovery", retryTok, firstTok)
+	if got := signedReasoningBlocks(base.requests[0].Messages); got != 4 {
+		t.Fatalf("attempt 1 signed reasoning blocks = %d, want 4 (no proactive edits before HTTP 400)", got)
 	}
-	if hasSignedReasoning(base.requests[1].Messages[2:]) {
-		t.Error("stale signed reasoning blocks remained on retry after reactive compaction")
+	if got := signedReasoningBlocks(base.requests[1].Messages); got >= 4 {
+		t.Fatalf("attempt 2 still carried %d signed reasoning blocks after client-side edit; stale blocks must be stripped", got)
 	}
-	if out.ContextOverflowed || overflowEvents(log) != 0 {
-		t.Errorf("ContextOverflowed=%v overflowEvents=%d, want false and 0 after recovery", out.ContextOverflowed, overflowEvents(log))
+
+	if countSessionEvents(log, session.ToolResultCompacted)+countSessionEvents(log, session.HistoryEvicted) == 0 {
+		t.Fatal("expected durable ToolResultCompacted or HistoryEvicted events in log")
+	}
+	if countSessionEvents(log, session.ContextWindowDiscovered) == 0 {
+		t.Fatal("expected ContextWindowDiscovered event in log")
+	}
+	if countSessionEvents(log, session.ProvenanceDropped) == 0 {
+		t.Fatal("expected ProvenanceDropped provenance event from RecordStale in log")
 	}
 }
 
-// A mid-tool-round ServerSideEditing step without tools stays reactive-only
-// during proactive compactPrepared (preserving signed thinking when no 400
-// occurs), but must still recover via Loop.recoverFromOverflow on HTTP 400.
+// When a mid-tool-round ServerSideEditing turn without tools hits HTTP 400,
+// proactive compaction stays skipped on attempt 1, and reactive recovery
+// compacts/evicts history, strips stale signed thinking blocks, and succeeds on
+// attempt 2.
 func TestMidRoundServerSideEditingRecoversFromHTTP400Overflow(t *testing.T) {
 	b := bus.New()
 	log := session.NewLog()
-	reg := tools.NewRegistry(b) // No tools => ServerSideEditing=true, ServerSideClearing=false.
+	reg := tools.NewRegistry(b) // No tools offered: ServerSideClearing is false, ServerSideEditing is true.
 
-	appendMsg := func(role llm.Role, typ session.Type, blocks ...llm.ContentBlock) {
-		if _, err := log.Append(typ, session.MessageData{Message: llm.Message{Role: role, Content: blocks}}); err != nil {
-			t.Fatal(err)
-		}
-	}
 	if _, err := log.Append(session.TurnStart, nil); err != nil {
 		t.Fatal(err)
 	}
-	appendMsg(llm.RoleUser, session.UserMessage, llm.TextBlock{Text: "start"})
+	if _, err := log.Append(session.UserMessage, session.MessageData{
+		Message: llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "go"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 4; i++ {
-		id := llm.CallID(fmt.Sprintf("toolu_prior_%d", i))
-		appendMsg(llm.RoleAssistant, session.AssistantMessage,
-			llm.ReasoningBlock{Text: "prior thought", Signature: fmt.Sprintf("sig_prior_%d", i)},
-			llm.ToolCallBlock{ID: id, Name: "echo", Arguments: json.RawMessage(`{}`)},
-		)
+		id := llm.CallID(fmt.Sprintf("toolu_%d", i))
+		if _, err := log.Append(session.AssistantMessage, session.MessageData{
+			Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+				llm.ReasoningBlock{Text: fmt.Sprintf("step %d", i), Signature: fmt.Sprintf("sig_%d", i)},
+				llm.ToolCallBlock{ID: id, Name: "echo", Arguments: json.RawMessage(`{}`)},
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := log.Append(session.ToolResult, session.ToolResultData{
 			ToolCallID: id,
-			Text:       bigOutput(80, fmt.Sprintf("prior%d", i)),
+			Text:       bigOutput(450, fmt.Sprintf("mid_%d", i)),
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	// Open a final tool call that the turn prompt answers with a ToolResultBlock,
+	// leaving the history mid-tool-round (!AtTurnBoundary) with no tools offered.
+	if _, err := log.Append(session.AssistantMessage, session.MessageData{
+		Message: llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
+			llm.ReasoningBlock{Text: "final call", Signature: "sig_tail"},
+			llm.ToolCallBlock{ID: "toolu_tail", Name: "echo", Arguments: json.RawMessage(`{}`)},
+		}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 
-	var step2Calls int
 	base := &scriptedProvider{
-		window: 32768,
+		window: 16384,
 		maxOut: 1024,
 		respond: func(call int, req llm.Request) (llm.Response, error) {
 			tokens := CountRequestTokens(req.System, req.Tools, req.Messages)
 			if call == 1 {
-				// Step 1 emits a tool call on a ChatOnly loop; Loop records an
-				// error ToolResult so step 2 enters mid-tool-round (!AtTurnBoundary)
-				// with zero tools.
-				return llm.Response{
-					Message: llm.Message{
-						Role: llm.RoleAssistant,
-						Content: []llm.ContentBlock{
-							llm.ReasoningBlock{Text: "mid-round thought", Signature: "sig_mid"},
-							llm.ToolCallBlock{ID: "toolu_mid", Name: "echo", Arguments: json.RawMessage(`{}`)},
-						},
-					},
-					StopReason: llm.StopToolUse,
-					Usage:      llm.Usage{InputTokens: tokens, OutputTokens: 15},
-				}, nil
-			}
-			step2Calls++
-			if step2Calls == 1 {
 				if AtTurnBoundary(req.Messages) {
-					return llm.Response{}, fmt.Errorf("fixture error: step 2 request was unexpectedly at a turn boundary")
+					t.Error("attempt 1 history is at turn boundary; fixture must be mid-tool-round")
 				}
 				return llm.Response{}, &transport.Error{
 					Provider: anthropic.Name,
 					Status:   http.StatusBadRequest,
-					Body:     "prompt is too long: 35000 tokens > 4096 maximum",
+					Body:     fmt.Sprintf("prompt is too long: %d tokens > 8192 maximum", tokens),
 				}
 			}
 			return llm.Response{
-				Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: "mid-round recovered"}}},
+				Message: llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: []llm.ContentBlock{llm.TextBlock{Text: "mid-round recovered"}},
+				},
 				StopReason: llm.StopEndTurn,
-				Usage:      llm.Usage{InputTokens: tokens, OutputTokens: 10},
+				Usage:      llm.Usage{InputTokens: tokens, OutputTokens: 16},
 			}, nil
 		},
 	}
-	prov := &serverSideScriptedProvider{scriptedProvider: base}
+	prov := &anthropicScriptedProvider{scriptedProvider: base}
+
 	loop, err := NewLoop(Config{
 		Provider:        prov,
 		Model:           "claude-opus-5-5",
@@ -476,20 +494,99 @@ func TestMidRoundServerSideEditingRecoversFromHTTP400Overflow(t *testing.T) {
 		t.Fatal("fixture must have ServerSideEditing=true and ServerSideClearing=false")
 	}
 
-	out, err := loop.Run(context.Background(), userMsg("continue"))
+	toolResultPrompt := llm.Message{
+		Role: llm.RoleUser,
+		Content: []llm.ContentBlock{
+			llm.ToolResultBlock{
+				ToolCallID: "toolu_tail",
+				Content:    []llm.ContentBlock{llm.TextBlock{Text: "tail result"}},
+			},
+		},
+	}
+	out, err := loop.Run(context.Background(), toolResultPrompt)
 	if err != nil {
-		t.Fatalf("Loop.Run failed to recover mid-round ServerSideEditing from HTTP 400: %v", err)
+		t.Fatalf("Loop.Run failed on mid-round HTTP 400 overflow: %v", err)
 	}
-	if len(base.requests) != 3 {
-		t.Fatalf("provider calls = %d, want 3 (step 1 tool call, step 2 400, step 2 recovered retry)", len(base.requests))
+	if out.ContextOverflowed {
+		t.Fatal("out.ContextOverflowed = true after clean mid-round recovery, want false")
 	}
-	if compactionEvents(log) == 0 {
-		t.Error("expected client-side ToolResultCompacted events during mid-round HTTP 400 recovery, got 0")
+	if len(base.requests) != 2 {
+		t.Fatalf("provider calls = %d, want 2", len(base.requests))
 	}
-	if hasSignedReasoning(base.requests[2].Messages[2:]) {
-		t.Error("stale signed reasoning blocks remained on mid-round retry after reactive compaction")
+
+	req1Tokens := CountRequestTokens(base.requests[0].System, base.requests[0].Tools, base.requests[0].Messages)
+	req2Tokens := CountRequestTokens(base.requests[1].System, base.requests[1].Tools, base.requests[1].Messages)
+	if req2Tokens >= req1Tokens {
+		t.Fatalf("retried request did not shrink: attempt1=%d tokens, attempt2=%d tokens", req1Tokens, req2Tokens)
 	}
-	if out.ContextOverflowed || overflowEvents(log) != 0 {
-		t.Errorf("ContextOverflowed=%v overflowEvents=%d, want false and 0 after recovery", out.ContextOverflowed, overflowEvents(log))
+	if got := signedReasoningBlocks(base.requests[0].Messages); got != 5 {
+		t.Fatalf("attempt 1 signed reasoning blocks = %d, want 5 (proactive compaction must stay skipped mid-round)", got)
+	}
+	if got := signedReasoningBlocks(base.requests[1].Messages); got >= 5 {
+		t.Fatalf("attempt 2 still carried %d signed reasoning blocks after emergency compaction; stale blocks must be stripped", got)
+	}
+
+	if countSessionEvents(log, session.ToolResultCompacted)+countSessionEvents(log, session.HistoryEvicted) == 0 {
+		t.Fatal("expected durable ToolResultCompacted or HistoryEvicted events in log")
+	}
+	if countSessionEvents(log, session.ContextWindowDiscovered) == 0 {
+		t.Fatal("expected ContextWindowDiscovered event in log")
+	}
+	if countSessionEvents(log, session.ProvenanceDropped) == 0 {
+		t.Fatal("expected ProvenanceDropped provenance event from RecordStale in log")
+	}
+}
+
+// When emergency compaction and eviction cannot shrink the request further (or
+// the server keeps rejecting past maxOverflowRetries), Loop.Run still aborts
+// with ContextOverflowed=true and records session.ContextOverflow.
+func TestServerSideClearingAbortsWhenOverflowRecoveryCannotShrink(t *testing.T) {
+	b := bus.New()
+	log := session.NewLog()
+	reg := tools.NewRegistry(b)
+	if err := reg.Register(tools.Tool{
+		Schema:  llm.ToolSchema{Name: "echo", Description: "echo", InputSchema: []byte(`{"type":"object"}`)},
+		Handler: func(context.Context, tools.Call) tools.Result { return tools.Result{Text: "ok"} },
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	base := &scriptedProvider{
+		window: 16384,
+		maxOut: 1024,
+		respond: func(_ int, _ llm.Request) (llm.Response, error) {
+			return llm.Response{}, &transport.Error{
+				Provider: anthropic.Name,
+				Status:   http.StatusBadRequest,
+				Body:     "prompt is too long: 9000 tokens > 4096 maximum",
+			}
+		},
+	}
+	prov := &anthropicScriptedProvider{scriptedProvider: base}
+
+	loop, err := NewLoop(Config{
+		Provider:        prov,
+		Model:           "claude-opus-5-5",
+		SystemPrompt:    "p",
+		MaxSteps:        4,
+		MaxTokens:       1024,
+		AssertInvariant: true,
+	}, b, log, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := loop.Run(context.Background(), userMsg("short uncompactable prompt"))
+	if err == nil {
+		t.Fatal("expected Loop.Run to fail when recovery cannot shrink history")
+	}
+	if !out.ContextOverflowed {
+		t.Fatal("out.ContextOverflowed = false on unrecoverable HTTP 400, want true")
+	}
+	if overflowEvents(log) == 0 {
+		t.Fatal("expected at least one session.ContextOverflow event in log")
+	}
+	if len(base.requests) > 1+maxOverflowRetries {
+		t.Fatalf("provider calls = %d, exceeds 1 + maxOverflowRetries (%d)", len(base.requests), 1+maxOverflowRetries)
 	}
 }

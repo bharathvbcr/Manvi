@@ -266,5 +266,9 @@ func RunLandlockExec(args []string) error {
 	if err := ApplyLandlockAndSeccomp(policy); err != nil {
 		return err
 	}
-	return syscall.Exec(targetPath, targetArgs, os.Environ())
+	env := os.Environ()
+	if tmpDir := strings.TrimSpace(policy.TmpDir); tmpDir != "" {
+		env = setEnvVar(env, "TMPDIR", tmpDir)
+	}
+	return syscall.Exec(targetPath, targetArgs, env)
 }
