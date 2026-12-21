@@ -2023,10 +2023,22 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 
 		// A paused hosted-tool turn is not an answer. The history, which now ends
 		// on the paused message, is the continuation request; it goes out as a
-		// step of its own, so it is metered and journaled like any other.
-		if response.StopReason == llm.StopPause && len(calls) == 0 && pauses < maxPauses {
-			pauses++
-			continue
+		// step of its own, so it is metered and journaled like any other. Past
+		// maxPauses the turn ends on llm.StopPause rather than falling through
+		// into closeOrBounce.
+		if response.StopReason == llm.StopPause && len(calls) == 0 {
+			if pauses < maxPauses {
+				pauses++
+				continue
+			}
+			ran, err := l.finalCheck(ctx, &out, currentTurn)
+			if err != nil {
+				return out, err
+			}
+			if !ran {
+				l.markCheckpointMissed(&out)
+			}
+			break
 		}
 
 		if len(calls) == 0 {
