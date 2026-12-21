@@ -1,9 +1,13 @@
 package harnessrun
 
 import (
+	"context"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -120,14 +124,31 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 	awsprofile.Redact(scrubber)
 
 	storeDir := cfg.ExecContainmentTmpDir
+	ownStoreDir := ""
 	if storeDir == "" {
 		storeDir = os.TempDir()
+		if cfg.StandaloneTask != nil {
+			// A standalone task is seeded and leased in this store, so it cannot
+			// be the one every pipeline without a private directory shares: a
+			// second run would find the item already planned and the lease held.
+			dir, err := os.MkdirTemp(storeDir, "manvibench-store-")
+			if err != nil {
+				return nil, fmt.Errorf("harnessrun: private store directory: %w", err)
+			}
+			storeDir, ownStoreDir = dir, dir
+		}
 	}
+	removeOwnStoreDir := func() {
+		if ownStoreDir != "" {
+			_ = os.RemoveAll(ownStoreDir)
+		}
+	}
+	storeClient := store.New("dcstore", filepath.Join(storeDir, "manvibench-store.sqlite"))
 	native, err := devcouncil.New(devcouncil.Deps{
-		Store:                     store.New("dcstore", filepath.Join(storeDir, "manvibench-store.sqlite")),
+		Store:                     storeClient,
 		Gate:                      g,
 		Root:                      cfg.Root,
-		LeaseTTL:                  15 * time.Minute,
+		LeaseTTL:                  pipelineLeaseTTL,
 		Approver:                  cfg.Approver,
 		MCP:                       mcp.NewDisabledManager(cfg.Root, "manvibench disables MCP servers"),
 		SubagentRegistry:          agents.NewRegistry(),
@@ -138,7 +159,6 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		ExecContainmentAllowPaths: cfg.ExecContainmentAllowPaths,
 		ExecContainmentDenyPaths:  cfg.ExecContainmentDenyPaths,
 		ExecContainmentTmpDir:     cfg.ExecContainmentTmpDir,
-		StandaloneTask:            cfg.StandaloneTask,
 		KnownSecret: func(text string) bool {
 			return scrubber.Clean(text) != text
 		},
@@ -147,12 +167,14 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		},
 	})
 	if err != nil {
+		removeOwnStoreDir()
 		return nil, fmt.Errorf("harnessrun: build native tools: %w", err)
 	}
 	pipeline := tools.NewRegistry(bus.New())
 	cv, err := pipeline.EnableClaimVerify(cfg.Root)
 	if err != nil {
 		native.Close()
+		removeOwnStoreDir()
 		return nil, fmt.Errorf("harnessrun: enable claim verification: %w", err)
 	}
 	if cv != nil {
@@ -163,7 +185,18 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 	})
 	if err := native.Register(pipeline); err != nil {
 		native.Close()
+		removeOwnStoreDir()
 		return nil, fmt.Errorf("harnessrun: register native tools: %w", err)
+	}
+	releaseStandalone := func() {}
+	if cfg.StandaloneTask != nil {
+		release, err := adoptStandaloneLease(storeClient, native, cfg.StandaloneTask)
+		if err != nil {
+			native.Close()
+			removeOwnStoreDir()
+			return nil, fmt.Errorf("harnessrun: standalone task: %w", err)
+		}
+		releaseStandalone = release
 	}
 	return &Pipeline{
 		Gate:          g,
@@ -171,7 +204,89 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		Tools:         pipeline,
 		ClaimVerifier: cv,
 		Close: func() {
+			releaseStandalone()
 			native.Close()
+			removeOwnStoreDir()
 		},
 	}, nil
+}
+
+// pipelineLeaseTTL is how long a lease taken in a pipeline's store lasts
+// without renewal: the one devcouncil_checkout_task takes, and the standalone
+// task's.
+const pipelineLeaseTTL = 15 * time.Minute
+
+// standaloneStoreBound caps each store call made to set up or give back a
+// standalone task's lease. BuildPipeline and Close take no context, and a
+// store that stops answering must not hang the episode.
+const standaloneStoreBound = 30 * time.Second
+
+// adoptStandaloneLease plans task as an item of the pipeline's own store,
+// takes a real lease on it, and makes the native tools' root session hold that
+// lease. The lease is the store's, so every write and verification checks it
+// with the store, as they do a lease taken through devcouncil_checkout_task:
+// there is no token the tools accept without asking. The returned function
+// gives the lease back.
+func adoptStandaloneLease(client *store.Client, native *devcouncil.Registry, task *dc.Task) (func(), error) {
+	id := strings.TrimSpace(task.ID)
+	if id == "" {
+		return nil, errors.New("a standalone task needs an id")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), standaloneStoreBound)
+	defer cancel()
+
+	repoID, err := client.LocalRepository(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("store repository: %w", err)
+	}
+	title := strings.TrimSpace(task.Title)
+	if title == "" {
+		title = id
+	}
+	planned := task.PlannedFiles
+	if planned == nil {
+		planned = []dc.PlannedFile{}
+	}
+	forbidden := task.ForbiddenChanges
+	if forbidden == nil {
+		forbidden = []string{}
+	}
+	item, err := json.Marshal(map[string]any{
+		"request_id":            "seed-" + id,
+		"id":                    id,
+		"expected_revision":     0,
+		"title":                 title,
+		"status":                "ready",
+		"repository_ids":        []string{repoID},
+		"primary_repository_id": repoID,
+		"scope": map[string]any{
+			"planned_files":     planned,
+			"forbidden_changes": forbidden,
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("encoding task %s: %w", id, err)
+	}
+	if _, err := client.Workbench(ctx, "items.put", item); err != nil {
+		return nil, fmt.Errorf("planning task %s in the store: %w", id, err)
+	}
+	lease, err := client.Acquire(ctx, store.AcquireRequest{
+		TaskID: id, Owner: "manvibench", TTL: pipelineLeaseTTL,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("leasing task %s: %w", id, err)
+	}
+	if lease == nil || lease.Token == "" {
+		return nil, fmt.Errorf("leasing task %s: the store issued no token", id)
+	}
+	release := func() {
+		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), standaloneStoreBound)
+		defer releaseCancel()
+		_, _ = client.Release(releaseCtx, lease.TaskID, lease.Token)
+	}
+	if err := native.AdoptLease(ctx, lease.TaskID, lease.Token); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }

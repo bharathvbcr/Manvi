@@ -25,9 +25,6 @@ func (r *Registry) currentTask(ctx context.Context) (*dc.Task, error) {
 	if err := held(state); err != nil {
 		return nil, err
 	}
-	if r.deps.StandaloneTask != nil && state.TaskID == r.deps.StandaloneTask.ID && state.Token == standaloneLeaseToken {
-		return r.deps.StandaloneTask, nil
-	}
 	task, err := r.deps.Store.Task(ctx, state.TaskID)
 	if err != nil {
 		return nil, err
