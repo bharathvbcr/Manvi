@@ -3191,6 +3191,11 @@
           "type": "integer",
           "required": true
         },
+        "git_hooks_path": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "harness": {
           "type": "object",
           "required": false,

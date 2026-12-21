@@ -450,6 +450,9 @@ type managedJob struct {
 	// is the strictly attenuated child envelope injected into the provider env.
 	budgetEnvelope string
 	childEnvelope  string
+	// gitHooksPath is the optional host-materialized hooks shim directory
+	// injected into the child process via GIT_CONFIG_COUNT (core.hooksPath).
+	gitHooksPath string
 	// revisableHold is set by the finish of a run that ended through the run's own
 	// Close, so that a hold it takes may later revise the run (see reviseHeldRun).
 	// A run abandoned before it was active is recorded unresolved whatever Close
@@ -1173,6 +1176,11 @@ type ManagedPrepareParams struct {
 	// managed run. Optional; absent means host-native posture for backward
 	// compatibility with older hosts.
 	Isolation *sandbox.IsolationPolicy `json:"isolation,omitempty"`
+	// GitHooksPath is an optional absolute path to a host-materialized Git hooks
+	// shim directory (e.g. `<git-common-dir>/waylode-hooks`) injected into the
+	// managed child process via GIT_CONFIG_COUNT (`core.hooksPath`) without
+	// mutating repository config.
+	GitHooksPath string `json:"git_hooks_path,omitempty"`
 }
 
 // SetBudgetKey configures the per-profile HMAC key and requires a verified
@@ -1408,6 +1416,10 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 	if isoErr != nil {
 		return ManagedPrepared{}, isoErr
 	}
+	gitHooksPath, hooksErr := parseManagedGitHooksPath(fields["git_hooks_path"])
+	if hooksErr != nil {
+		return ManagedPrepared{}, hooksErr
+	}
 	var swept []*managedJob
 	defer func() {
 		for _, j := range swept {
@@ -1477,10 +1489,10 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		// The job outlives the request that prepared it, so it keeps the request's
 		// values and drops its cancellation.
 		jobCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Hour)
-		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue), maxTurns: maxTurns, maxBudgetUSD: maxBudgetUSD, stallLimit: stallLimit, budgetGroup: budgetGroup, budgetEnvelope: rawEnvelope, childEnvelope: childEnvelope, isolation: isolationPolicy}
+		job = &managedJob{id: request.ID, owner: owner, session: session, preparation: request, harnessRef: harnessRef, parentID: parentID, ctx: jobCtx, cancel: cancel, ready: make(chan struct{}), done: make(chan struct{}), initDone: make(chan struct{}), wake: make(chan struct{}, 1), phase: "preparing", callbacks: make(map[string]*managedCallback), maxContinue: maxContinue, cont: newContinuation(maxContinue), maxTurns: maxTurns, maxBudgetUSD: maxBudgetUSD, stallLimit: stallLimit, budgetGroup: budgetGroup, budgetEnvelope: rawEnvelope, childEnvelope: childEnvelope, isolation: isolationPolicy, gitHooksPath: gitHooksPath}
 		r.jobs[request.ID] = job
 		go r.prepare(jobCtx, job)
-	} else if job.preparation != request || job.harnessRef != harnessRef || job.parentID != parentID || job.maxContinue != maxContinue || job.maxTurns != maxTurns || job.maxBudgetUSD != maxBudgetUSD || job.stallLimit != stallLimit || job.budgetGroup != budgetGroup || !sameIsolationPolicy(job.isolation, isolationPolicy) {
+	} else if job.preparation != request || job.harnessRef != harnessRef || job.parentID != parentID || job.maxContinue != maxContinue || job.maxTurns != maxTurns || job.maxBudgetUSD != maxBudgetUSD || job.stallLimit != stallLimit || job.budgetGroup != budgetGroup || !sameIsolationPolicy(job.isolation, isolationPolicy) || job.gitHooksPath != gitHooksPath {
 		r.mu.Unlock()
 		return ManagedPrepared{}, errors.New("retry the original managed preparation request")
 	}
@@ -1509,6 +1521,27 @@ func (r *ManagedRunner) Prepare(ctx context.Context, raw json.RawMessage) (Manag
 		HarnessRecovery:    job.recovery,
 		EffectiveIsolation: job.effectiveIsolation,
 	}, nil
+}
+
+func parseManagedGitHooksPath(raw json.RawMessage) (string, *Error) {
+	if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return "", nil
+	}
+	var hooksPath string
+	if err := json.Unmarshal(raw, &hooksPath); err != nil {
+		return "", badRequest("git_hooks_path must be a string")
+	}
+	hooksPath = strings.TrimSpace(hooksPath)
+	if hooksPath == "" {
+		return "", nil
+	}
+	if strings.ContainsAny(hooksPath, "\x00\r\n") {
+		return "", badRequest("git_hooks_path must not contain control characters")
+	}
+	if !filepath.IsAbs(hooksPath) {
+		return "", badRequest("git_hooks_path must be an absolute path")
+	}
+	return hooksPath, nil
 }
 
 func parseManagedIsolation(raw json.RawMessage) (*sandbox.IsolationPolicy, *Error) {
@@ -1670,6 +1703,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			MaxTurns:          job.maxTurns,
 			MaxBudgetUSD:      job.maxBudgetUSD,
 			ExtraEnv:          extraEnv,
+			GitHooksPath:      job.gitHooksPath,
 			OnChildPGID:       func(pgid int, active bool) { r.jobChildPGID(job, pgid, active) },
 		})
 	}

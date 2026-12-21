@@ -89,7 +89,7 @@ func StartManvi(ctx context.Context, options Options) (*ManviSession, error) {
 	if program == "" || !filepath.IsAbs(program) {
 		return nil, beforeStart(fmt.Errorf("manvi managed session requires the absolute path of the manvi executable as Options.Program, got %q", program))
 	}
-	wire, err := startConnectionWithExtraEnv(ctx, program, []string{manviWorkerSubcommand}, opts.Cwd, opts.ExtraEnv, validateManviWorkerFrame)
+	wire, err := startConnectionWithExtraEnvAndHooks(ctx, program, []string{manviWorkerSubcommand}, opts.Cwd, opts.ExtraEnv, opts.GitHooksPath, validateManviWorkerFrame)
 	if err != nil {
 		return nil, err
 	}
