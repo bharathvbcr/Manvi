@@ -714,6 +714,9 @@ describe("release-publish.sh dry run with contract assets", () => {
     const schemaBytes = readFileSync(path.join(REPO_ROOT, "contracts", "serve.ops.schema.json"));
     writeFileSync(path.join(root, "contracts", "CHECKSUMS"), checksumLines.join("\n") + "\n");
 
+    mkdirSync(path.join(root, "protocols", "release-train"), { recursive: true });
+    copyFileSync(path.join(REPO_ROOT, "action.yml"), path.join(root, "action.yml"));
+    copyFileSync(path.join(REPO_ROOT, "protocols", "release-train", "v1.json"), path.join(root, "protocols", "release-train", "v1.json"));
     writeFileSync(path.join(root, "docs", "releases", `${tag}.md`), `# MANVI ${tag}\n\nCurated notes for ${tag}.\n`);
     const baseChangelog =
       "# Changelog\n\n## [Unreleased]\n\n" +
