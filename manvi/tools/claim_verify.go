@@ -26,6 +26,14 @@ const (
 	// probing so large files never cause memory or latency spikes.
 	maxProbeFileBytes = 4 << 20
 
+	// DefaultMaxProbesPerTurn bounds the number of pre-execution probe findings
+	// retained in memory for a single turn before oldest entries are evicted.
+	DefaultMaxProbesPerTurn = 512
+
+	// DefaultMaxReceiptsPerTurn bounds the number of HMAC-signed tool receipts
+	// retained in memory for a single turn before oldest entries are evicted.
+	DefaultMaxReceiptsPerTurn = 512
+
 	// Claim violation categories reported by VerifyClaims.
 	ViolationFabricatedCall = "fabricated_call"
 	ViolationCountMismatch  = "count_mismatch"
@@ -111,16 +119,19 @@ type ClaimViolation struct {
 // ClaimVerifier. It is strictly observational and never alters blocking
 // verification outcomes.
 type ClaimVerifyReport struct {
-	AdvisoryOnly bool             `json:"advisory_only"`
-	FlagName     string           `json:"flag_name,omitempty"`
-	ProbeCount   int              `json:"probe_count"`
-	ProbeFailed  int              `json:"probe_failed"`
-	ReceiptCount int              `json:"receipt_count"`
-	ClaimCount   int              `json:"claim_count"`
-	Flagged      bool             `json:"flagged"`
-	Violations   []ClaimViolation `json:"violations"`
-	Probes       []ProbeFinding   `json:"probes,omitempty"`
-	Receipts     []ToolReceipt    `json:"receipts,omitempty"`
+	AdvisoryOnly    bool             `json:"advisory_only"`
+	FlagName        string           `json:"flag_name,omitempty"`
+	ProbeCount      int              `json:"probe_count"`
+	ProbeFailed     int              `json:"probe_failed"`
+	ReceiptCount    int              `json:"receipt_count"`
+	ClaimCount      int              `json:"claim_count"`
+	Truncated       bool             `json:"truncated,omitempty"`
+	DroppedProbes   int              `json:"dropped_probes,omitempty"`
+	DroppedReceipts int              `json:"dropped_receipts,omitempty"`
+	Flagged         bool             `json:"flagged"`
+	Violations      []ClaimViolation `json:"violations"`
+	Probes          []ProbeFinding   `json:"probes,omitempty"`
+	Receipts        []ToolReceipt    `json:"receipts,omitempty"`
 }
 
 // ClaimVerifier holds per-session state for the experimental StateMirror
@@ -134,11 +145,15 @@ type ClaimVerifier struct {
 	workspaceRoot string
 	hmacKey       [32]byte
 
-	mu            sync.Mutex
-	seq           int
-	probes        []ProbeFinding
-	receipts      []ToolReceipt
-	telemetrySink func(ClaimVerifyReport)
+	mu              sync.Mutex
+	seq             int
+	maxProbes       int
+	maxReceipts     int
+	droppedProbes   int
+	droppedReceipts int
+	probes          []ProbeFinding
+	receipts        []ToolReceipt
+	telemetrySink   func(ClaimVerifyReport)
 }
 
 // NewClaimVerifier constructs a per-session ClaimVerifier rooted at
@@ -159,7 +174,54 @@ func NewClaimVerifier(workspaceRoot string) (*ClaimVerifier, error) {
 	return &ClaimVerifier{
 		workspaceRoot: cleanRoot,
 		hmacKey:       key,
+		maxProbes:     DefaultMaxProbesPerTurn,
+		maxReceipts:   DefaultMaxReceiptsPerTurn,
 	}, nil
+}
+
+// SetBufferCaps configures the per-turn ring-buffer capacities for retained
+// pre-execution probes and HMAC-signed tool receipts. Non-positive values fall
+// back to DefaultMaxProbesPerTurn and DefaultMaxReceiptsPerTurn. If existing
+// turn buffers exceed the new caps, oldest entries are evicted and counted in
+// the truncation drop counters.
+func (cv *ClaimVerifier) SetBufferCaps(maxProbes, maxReceipts int) {
+	if maxProbes <= 0 {
+		maxProbes = DefaultMaxProbesPerTurn
+	}
+	if maxReceipts <= 0 {
+		maxReceipts = DefaultMaxReceiptsPerTurn
+	}
+	cv.mu.Lock()
+	defer cv.mu.Unlock()
+	cv.maxProbes = maxProbes
+	cv.maxReceipts = maxReceipts
+	if len(cv.probes) > maxProbes {
+		evicted := len(cv.probes) - maxProbes
+		trimmed := make([]ProbeFinding, maxProbes)
+		copy(trimmed, cv.probes[evicted:])
+		cv.probes = trimmed
+		cv.droppedProbes += evicted
+	}
+	if len(cv.receipts) > maxReceipts {
+		evicted := len(cv.receipts) - maxReceipts
+		trimmed := make([]ToolReceipt, maxReceipts)
+		copy(trimmed, cv.receipts[evicted:])
+		cv.receipts = trimmed
+		cv.droppedReceipts += evicted
+	}
+}
+
+// ResetTurn clears per-turn probe findings, tool receipts, and truncation drop
+// counters so memory stays bounded across multi-turn sessions. The ephemeral
+// session HMAC key, sequence counter, buffer caps, and telemetry sink remain
+// intact.
+func (cv *ClaimVerifier) ResetTurn() {
+	cv.mu.Lock()
+	defer cv.mu.Unlock()
+	cv.probes = nil
+	cv.receipts = nil
+	cv.droppedProbes = 0
+	cv.droppedReceipts = 0
 }
 
 // SetTelemetrySink registers an optional callback invoked with structured
@@ -495,6 +557,16 @@ func (cv *ClaimVerifier) appendProbe(f ProbeFinding) {
 	defer cv.mu.Unlock()
 	cv.seq++
 	f.Sequence = cv.seq
+	capLimit := cv.maxProbes
+	if capLimit <= 0 {
+		capLimit = DefaultMaxProbesPerTurn
+	}
+	if len(cv.probes) >= capLimit {
+		copy(cv.probes, cv.probes[1:])
+		cv.probes[len(cv.probes)-1] = f
+		cv.droppedProbes++
+		return
+	}
 	cv.probes = append(cv.probes, f)
 }
 
@@ -551,7 +623,17 @@ func (cv *ClaimVerifier) recordPostExecute(call Call, res Result) ToolReceipt {
 		DurationNS:   time.Since(start).Nanoseconds(),
 	}
 	receipt.Signature = cv.signReceipt(receipt)
-	cv.receipts = append(cv.receipts, receipt)
+	capLimit := cv.maxReceipts
+	if capLimit <= 0 {
+		capLimit = DefaultMaxReceiptsPerTurn
+	}
+	if len(cv.receipts) >= capLimit {
+		copy(cv.receipts, cv.receipts[1:])
+		cv.receipts[len(cv.receipts)-1] = receipt
+		cv.droppedReceipts++
+	} else {
+		cv.receipts = append(cv.receipts, receipt)
+	}
 	cv.mu.Unlock()
 	return receipt
 }
@@ -711,10 +793,12 @@ func (cv *ClaimVerifier) VerifyClaims(claims []AgentClaim) ClaimVerifyReport {
 	copy(probes, cv.probes)
 	receipts := make([]ToolReceipt, len(cv.receipts))
 	copy(receipts, cv.receipts)
+	droppedProbes := cv.droppedProbes
+	droppedReceipts := cv.droppedReceipts
 	sink := cv.telemetrySink
 	cv.mu.Unlock()
 
-	return cv.verifyAgainst(claims, probes, receipts, sink)
+	return cv.verifyAgainst(claims, probes, receipts, droppedProbes, droppedReceipts, sink)
 }
 
 // VerifyClaimsAgainstReceipts cross-checks claims against an explicit receipt
@@ -723,10 +807,11 @@ func (cv *ClaimVerifier) VerifyClaimsAgainstReceipts(claims []AgentClaim, receip
 	cv.mu.Lock()
 	probes := make([]ProbeFinding, len(cv.probes))
 	copy(probes, cv.probes)
+	droppedProbes := cv.droppedProbes
 	sink := cv.telemetrySink
 	cv.mu.Unlock()
 
-	return cv.verifyAgainst(claims, probes, receipts, sink)
+	return cv.verifyAgainst(claims, probes, receipts, droppedProbes, 0, sink)
 }
 
 // VerifyProse deterministically extracts structured AgentClaims from a final
@@ -749,6 +834,8 @@ func (cv *ClaimVerifier) verifyAgainst(
 	claims []AgentClaim,
 	probes []ProbeFinding,
 	receipts []ToolReceipt,
+	droppedProbes int,
+	droppedReceipts int,
 	sink func(ClaimVerifyReport),
 ) ClaimVerifyReport {
 	violations := make([]ClaimViolation, 0)
@@ -952,15 +1039,18 @@ func (cv *ClaimVerifier) verifyAgainst(
 	}
 
 	report := ClaimVerifyReport{
-		AdvisoryOnly: true,
-		ProbeCount:   len(probes),
-		ProbeFailed:  probeFailed,
-		ReceiptCount: len(receipts),
-		ClaimCount:   len(claims),
-		Flagged:      len(violations) > 0,
-		Violations:   violations,
-		Probes:       probes,
-		Receipts:     receipts,
+		AdvisoryOnly:    true,
+		ProbeCount:      len(probes),
+		ProbeFailed:     probeFailed,
+		ReceiptCount:    len(receipts),
+		ClaimCount:      len(claims),
+		Truncated:       droppedProbes > 0 || droppedReceipts > 0,
+		DroppedProbes:   droppedProbes,
+		DroppedReceipts: droppedReceipts,
+		Flagged:         len(violations) > 0,
+		Violations:      violations,
+		Probes:          probes,
+		Receipts:        receipts,
 	}
 	if sink != nil {
 		sink(report)
