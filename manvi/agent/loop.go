@@ -885,15 +885,17 @@ func (l *Loop) toolResultCapBytesFor(ctx context.Context) int {
 // compact plans, records and re-derives. It returns the history to send.
 //
 // On a provider that binds thinking to the history before it, a request that
-// offers tools is shrunk by the server, so this plans nothing for it (see
-// ServerSideEditing in agent/compaction.go) and only reports when even the
-// server's clearing leaves the history over budget. A client-side rewrite of an
-// earlier result would invalidate every thinking block signed after it.
+// offers tools is shrunk by the server, so this skips client-side edits while
+// EstimateAfterServerClearingFor fits within budget.Threshold() (preserving
+// ephemeral prompt caches and signed thinking). When even maximum server-side
+// clearing cannot fit under budget, it falls through into client-side Tier 1,
+// 2, and 3 compaction and eviction, and prepareHistoryContext strips any
+// invalidated signed thinking blocks via log.StripStale.
 //
 // A request on such a provider that offers no tools gets no server-side
-// clearing, so it is compacted here, and only at a turn boundary: never while
-// the last message is a tool result. The edit is then followed by the strip in
-// assembleRequest.
+// clearing, so it is compacted proactively only at a turn boundary: never while
+// the last message is a tool result, unless forced reactively after an HTTP 400
+// context-length refusal in recoverFromOverflow.
 func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 	_, changed, err := l.compactPrepared(context.Background(), messages)
 	if err != nil {
@@ -906,32 +908,44 @@ func (l *Loop) compact(messages []llm.Message) ([]llm.Message, error) {
 }
 
 func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (preparedHistory, bool, error) {
+	return l.compactPreparedWithMode(ctx, messages, false)
+}
+
+func (l *Loop) compactPreparedWithMode(ctx context.Context, messages []llm.Message, forceClientCompaction bool) (preparedHistory, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	schemas := l.wireSchemas()
-	if ServerSideClearing(l.cfg.Provider, schemas) {
-		prep, err := l.prepareHistoryContext(ctx, messages)
-		if err != nil {
-			return preparedHistory{}, false, err
+	var cachedPrep preparedHistory
+	hasCachedPrep := false
+	if !forceClientCompaction {
+		if ServerSideClearing(l.cfg.Provider, schemas) {
+			prep, err := l.prepareHistoryContext(ctx, messages)
+			if err != nil {
+				return preparedHistory{}, false, err
+			}
+			if err := ctx.Err(); err != nil {
+				return preparedHistory{}, false, err
+			}
+			fits, err := l.fitsAfterServerClearing(ctx, prep.messages, schemas)
+			if err != nil {
+				return preparedHistory{}, false, err
+			}
+			if fits {
+				return prep, false, nil
+			}
+			cachedPrep = prep
+			hasCachedPrep = true
+		} else if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
+			prep, err := l.prepareHistoryContext(ctx, messages)
+			if err != nil {
+				return preparedHistory{}, false, err
+			}
+			if err := ctx.Err(); err != nil {
+				return preparedHistory{}, false, err
+			}
+			return prep, false, nil
 		}
-		if err := ctx.Err(); err != nil {
-			return preparedHistory{}, false, err
-		}
-		if err := l.reportServerSideOverflow(ctx, prep.messages, schemas); err != nil {
-			return preparedHistory{}, false, err
-		}
-		return prep, false, nil
-	}
-	if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
-		prep, err := l.prepareHistoryContext(ctx, messages)
-		if err != nil {
-			return preparedHistory{}, false, err
-		}
-		if err := ctx.Err(); err != nil {
-			return preparedHistory{}, false, err
-		}
-		return prep, false, nil
 	}
 	// The ledger of what is already compacted is read from the log, not held
 	// on the Loop. A Loop lasts one turn; the log lasts the session, and a
@@ -964,12 +978,17 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 		return preparedHistory{}, false, err
 	}
 
-	planned, err := l.prepareHistoryContext(ctx, plannedRaw)
-	if err != nil {
-		return preparedHistory{}, false, err
-	}
-	if err := ctx.Err(); err != nil {
-		return preparedHistory{}, false, err
+	var planned preparedHistory
+	if hasCachedPrep && holds {
+		planned = cachedPrep
+	} else {
+		planned, err = l.prepareHistoryContext(ctx, plannedRaw)
+		if err != nil {
+			return preparedHistory{}, false, err
+		}
+		if err := ctx.Err(); err != nil {
+			return preparedHistory{}, false, err
+		}
 	}
 
 	budget := l.budgetFor(ctx)
@@ -1059,17 +1078,11 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 // recoverFromOverflow updates the loop's effective runtime context ceiling
 // after a server context-length refusal (parsing an explicit limit from the
 // error body when available or inferring a safe ceiling below the failed
-// calibrated estimate), persists it to session.Log, and runs emergency tiered
-// compaction once.
+// calibrated estimate), persists it to session.Log, and runs forced client-side
+// tiered compaction and eviction (including on ServerSideClearing and mid-round
+// ServerSideEditing turns, where prepareHistoryContext then strips invalidated
+// signed thinking blocks).
 func (l *Loop) recoverFromOverflow(ctx context.Context, messages []llm.Message, overflowErr error) (preparedHistory, bool, error) {
-	schemas := l.wireSchemas()
-	if ServerSideClearing(l.cfg.Provider, schemas) {
-		return preparedHistory{}, false, nil
-	}
-	if ServerSideEditing(l.cfg.Provider) && !AtTurnBoundary(messages) {
-		return preparedHistory{}, false, nil
-	}
-
 	currentWindow := l.budgetFor(ctx).ContextWindow
 	if err := ctx.Err(); err != nil {
 		return preparedHistory{}, false, err
@@ -1117,7 +1130,7 @@ func (l *Loop) recoverFromOverflow(ctx context.Context, messages []llm.Message, 
 	if !hasParsedLimit || l.calib.Calibrated(l.lastEstimate) <= newThreshold {
 		l.calib.Tighten(l.lastEstimate, newThreshold)
 	}
-	return l.compactPrepared(ctx, messages)
+	return l.compactPreparedWithMode(ctx, messages, true)
 }
 
 // prepareHistory runs the wire-shaping history filters once: stripping stale
@@ -1281,30 +1294,34 @@ func (l *Loop) commitPendingShown() {
 	}
 }
 
-// reportServerSideOverflow records the overflow the server cannot fix. The
-// server clears old tool results at its trigger, so the history can only stay
-// over budget when what remains after clearing all but the most recent tool uses
-// is still over Manvi's own threshold. That is the same condition the
-// client-side planner reports as Insufficient, and it is recorded and flagged
-// the same way.
-func (l *Loop) reportServerSideOverflow(ctx context.Context, prepared []llm.Message, schemas []llm.ToolSchema) error {
+// fitsAfterServerClearing reports whether the prepared history fits within the
+// loop's budget either as-is or after maximum server-side tool-result clearing
+// (clearing all but the most recent serverKeepToolUses tool results). When it
+// returns false, compactPrepared falls through into client-side compaction and
+// eviction rather than sending an oversized request.
+func (l *Loop) fitsAfterServerClearing(ctx context.Context, prepared []llm.Message, schemas []llm.ToolSchema) (bool, error) {
 	budget := l.budgetFor(ctx)
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	textOnlyTools := llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, llm.Request{
+		Model: l.cfg.Model,
+		Tools: schemas,
+	})
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	target := CompactionTarget{
-		Provider: l.cfg.Provider,
-		Model:    l.cfg.Model,
-		TextOnlyToolHistory: llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, llm.Request{
-			Model: l.cfg.Model,
-			Tools: schemas,
-		}),
+		Provider:            l.cfg.Provider,
+		Model:               l.cfg.Model,
+		TextOnlyToolHistory: textOnlyTools,
 	}
-	if l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target) <= budget.Threshold() {
-		return nil
+	threshold := budget.Threshold()
+	if l.calib.Calibrated(l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target)) <= threshold {
+		return true, nil
 	}
-	after := estimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared, target, &l.tokenCache)
-	if after <= budget.Threshold() {
-		return nil
-	}
-	return l.reportOverflow(ctx, CompactionPlan{Before: after, After: after, Insufficient: true})
+	after := l.calib.Calibrated(estimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared, target, &l.tokenCache))
+	return after <= threshold, nil
 }
 
 // reportOverflow records that history still exceeds the window after
