@@ -229,20 +229,26 @@ func writeDenyUnixSocketSeccompFile(goarch string, spec WorkspaceSpec) (string, 
 }
 
 // pathIsWithin reports whether path is root or lies under it, comparing
-// cleaned absolute paths with symlinks resolved where they exist.
+// cleaned absolute paths both lexically and with symlinks resolved on the
+// longest existing ancestor prefix (so absent targets under symlinked parent
+// directories are still detected).
 func pathIsWithin(path, root string) bool {
-	resolve := func(p string) string {
+	if strings.TrimSpace(path) == "" || strings.TrimSpace(root) == "" {
+		return false
+	}
+	cleanAbs := func(p string) string {
 		if abs, err := filepath.Abs(p); err == nil {
 			p = abs
 		}
-		if real, err := filepath.EvalSymlinks(p); err == nil {
-			p = real
-		}
 		return filepath.Clean(p)
 	}
-	rel, err := filepath.Rel(resolve(root), resolve(path))
-	if err != nil {
-		return false
+	absPath := cleanAbs(path)
+	absRoot := cleanAbs(root)
+	if isCleanedPathWithin(absPath, absRoot) {
+		return true
 	}
-	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+	return isCleanedPathWithin(
+		filepath.Clean(resolveExistingPrefix(absPath)),
+		filepath.Clean(resolveExistingPrefix(absRoot)),
+	)
 }

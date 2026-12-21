@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -230,8 +229,8 @@ func annotateReuse(result tools.Result, report reuseReport) tools.Result {
 // guessing "new" on an unresolvable path would produce a note about a file
 // nobody can look at.
 func (r *Registry) createdPath(rawPath string) (string, bool) {
-	normalized, outside := policy.NormalizeRepoPath(r.deps.Root, rawPath)
-	if outside {
+	normalized, ok := normalizeContainedRepoPath(r.deps.Root, rawPath)
+	if !ok {
 		return "", false
 	}
 	present, _ := r.ExistingPaths([]string{normalized})
