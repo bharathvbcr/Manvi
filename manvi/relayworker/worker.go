@@ -544,10 +544,18 @@ func (w *Worker) ExecuteJob(ctx context.Context, job ReviewJob) ReviewCompletion
 		return comp
 	}
 
+	// A worker that prepares its own checkout never reviews a path the relay
+	// names: checkout_path is relay input, and honouring it would let a job
+	// point the review (and the excerpts it sends to the model) at any
+	// directory on this host. Only a worker with no preparer falls back to it.
 	checkoutPath := strings.TrimSpace(job.CheckoutPath)
 	var cleanup func()
-	if checkoutPath == "" && w.cfg.PrepareCheckout != nil {
-		p, fn, err := w.cfg.PrepareCheckout(ctx, job)
+	if w.cfg.PrepareCheckout != nil {
+		// Fetching an untrusted repository is bounded like the review itself,
+		// so a stalled remote cannot hold the worker (and its claim) forever.
+		prepCtx, prepCancel := context.WithTimeout(ctx, w.cfg.ReviewTimeout)
+		p, fn, err := w.cfg.PrepareCheckout(prepCtx, job)
+		prepCancel()
 		if err != nil {
 			comp.Error = fmt.Sprintf("prepare checkout: %v", err)
 			return comp

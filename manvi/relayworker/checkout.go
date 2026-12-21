@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
 const (
@@ -129,6 +130,16 @@ func NewCheckoutPreparer(cfg CheckoutConfig) (CheckoutPreparer, error) {
 		cleanup := func() {
 			_ = os.RemoveAll(checkoutDir)
 		}
+		// The review refuses a checkout_path that is or passes through a
+		// symlink, and the system temp dir often does (/var -> /private/var on
+		// macOS). Resolve the directory this function just created; the
+		// repository content inside it is never resolved.
+		resolved, err := filepath.EvalSymlinks(checkoutDir)
+		if err != nil {
+			cleanup()
+			return "", nil, fmt.Errorf("resolve temporary checkout dir: %w", err)
+		}
+		checkoutDir = resolved
 
 		if err := prepareShallowCheckout(ctx, checkoutDir, source, job.BaseSHA, job.HeadSHA, initialDepth, maxDepth, maxDeepen); err != nil {
 			cleanup()
@@ -224,6 +235,10 @@ func runSafeGit(ctx context.Context, dir string, args ...string) (string, error)
 		"-c", "protocol.ext.allow=never",
 		"-c", "protocol.version=2",
 		"-c", "credential.helper=",
+		// A symlink in an untrusted PR is checked out as a plain file holding
+		// its target, so reading the checkout can never follow it off-tree
+		// (to ~/.aws/credentials, say) and send what it finds to the model.
+		"-c", "core.symlinks=false",
 	}, args...)
 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
@@ -245,30 +260,19 @@ func runSafeGit(ctx context.Context, dir string, args ...string) (string, error)
 	return strings.TrimSpace(stdout.String()), nil
 }
 
+// sanitizedGitEnv is the environment for git against an untrusted
+// repository: the shared git allowlist (childenv.Git), so no provider key,
+// cloud credential, GitHub token or GIT_DIR/GIT_CONFIG_* steering from this
+// process reaches git or anything git starts, with prompts and askpass
+// helpers off and system and global config unread.
 func sanitizedGitEnv() []string {
-	blocked := map[string]bool{
-		"GITHUB_TOKEN":                    true,
-		"GH_TOKEN":                        true,
-		"DEVCOUNCIL_APP_PRIVATE_KEY_FILE": true,
-		"GIT_ASKPASS":                     true,
-		"SSH_ASKPASS":                     true,
-		"GIT_CONFIG_PARAMETERS":           true,
-		"GIT_CONFIG_COUNT":                true,
-	}
-	var env []string
-	for _, entry := range os.Environ() {
-		k, _, ok := strings.Cut(entry, "=")
-		if ok && blocked[k] {
-			continue
-		}
-		env = append(env, entry)
-	}
-	env = append(env,
+	return childenv.Git(
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_ASKPASS=",
+		"SSH_ASKPASS=",
 	)
-	return env
 }
 
 func validRepoSegment(s string) bool {

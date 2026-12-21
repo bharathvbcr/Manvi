@@ -170,8 +170,8 @@ func TestCheckoutPreparerMirrorAndCleanup(t *testing.T) {
 	}
 
 	var (
-		mu             sync.Mutex
-		preparedPaths  []string
+		mu            sync.Mutex
+		preparedPaths []string
 	)
 	wrappedPrep := func(ctx context.Context, job ReviewJob) (string, func(), error) {
 		p, fn, err := basePrep(ctx, job)
@@ -502,5 +502,157 @@ func TestWorkerCompletionPassesDevCouncilHandleReviewCallback(t *testing.T) {
 	}
 	if gh.updated[0].Status != "completed" {
 		t.Fatalf("expected completed check run, got %+v", gh.updated[0])
+	}
+}
+
+// A worker that prepares its own checkout must ignore a relay-supplied
+// checkout_path: the relay could otherwise aim the review at any directory on
+// the worker host.
+func TestWorkerWithPreparerIgnoresRelayCheckoutPath(t *testing.T) {
+	hostDir := t.TempDir()
+	var calls atomic.Int32
+	var sawDeadline atomic.Bool
+	prepare := func(ctx context.Context, _ ReviewJob) (string, func(), error) {
+		calls.Add(1)
+		_, ok := ctx.Deadline()
+		sawDeadline.Store(ok)
+		return "", nil, fmt.Errorf("preparer ran")
+	}
+	w, err := NewWorker(WorkerConfig{
+		Module:          &serve.PRReviewModule{Deps: serve.PRReviewDeps{RedactBinary: "/usr/local/bin/dcredact"}},
+		PrepareCheckout: prepare,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+	job := ReviewJob{
+		JobID:          "job-relay-path",
+		Owner:          "acme",
+		Repo:           "calc",
+		PullNumber:     7,
+		BaseSHA:        strings.Repeat("a", 40),
+		HeadSHA:        strings.Repeat("b", 40),
+		CheckoutPath:   hostDir,
+		BudgetEnvelope: BudgetEnvelope{MaxSpendNanoUSD: 500_000_000, EnvelopeToken: "gpbe_signed"},
+		EgressConsent:  EgressConsent{Approved: true, Provider: serve.PRReviewEndpointAWSBedrock},
+	}
+	comp := w.ExecuteJob(context.Background(), job)
+	if calls.Load() != 1 {
+		t.Fatalf("preparer calls = %d, want 1: a relay checkout_path must not bypass it", calls.Load())
+	}
+	if !strings.Contains(comp.Error, "prepare checkout: preparer ran") {
+		t.Fatalf("completion error = %q, want the preparer's failure", comp.Error)
+	}
+	if !sawDeadline.Load() {
+		t.Fatalf("preparer context has no deadline: an untrusted fetch must be bounded")
+	}
+}
+
+// The git child that fetches an untrusted repository inherits only the shared
+// git allowlist: no provider key, cloud credential, token or repository
+// steering from the worker's own environment.
+func TestSanitizedGitEnvWithholdsCredentialsAndSteering(t *testing.T) {
+	for _, name := range []string{
+		"ANTHROPIC_API_KEY", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "OPENAI_API_KEY",
+		"GITHUB_TOKEN", "GH_TOKEN", "DEVCOUNCIL_APP_PRIVATE_KEY_FILE",
+		"GIT_DIR", "GIT_WORK_TREE", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+	} {
+		t.Setenv(name, "canary-"+strings.ToLower(name))
+	}
+	t.Setenv("GIT_ASKPASS", "/usr/local/bin/askpass")
+	env := sanitizedGitEnv()
+	got := map[string]string{}
+	for _, entry := range env {
+		k, v, _ := strings.Cut(entry, "=")
+		if _, dup := got[k]; dup {
+			t.Fatalf("%s appears twice in the git environment", k)
+		}
+		got[k] = v
+		if strings.HasPrefix(v, "canary-") {
+			t.Fatalf("%s reached the git child", k)
+		}
+	}
+	for k, want := range map[string]string{
+		"GIT_TERMINAL_PROMPT": "0",
+		"GIT_CONFIG_NOSYSTEM": "1",
+		"GIT_CONFIG_GLOBAL":   "/dev/null",
+		"GIT_ASKPASS":         "",
+		"SSH_ASKPASS":         "",
+	} {
+		if got[k] != want {
+			t.Fatalf("%s = %q, want %q", k, got[k], want)
+		}
+	}
+}
+
+// A symlink in an untrusted PR is checked out as a plain file holding its
+// target, so nothing reading the checkout can follow it off-tree.
+func TestCheckoutPreparerChecksOutSymlinksAsPlainFiles(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not available")
+	}
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.WriteFile(outside, []byte("canary-outside-the-checkout\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workDir := t.TempDir()
+	mirrorRoot := t.TempDir()
+	bareDir := filepath.Join(mirrorRoot, "acme", "links.git")
+	if err := os.MkdirAll(filepath.Dir(bareDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = workDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(workDir, "README"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "base")
+	baseSHA := runGit("rev-parse", "HEAD")
+	if err := os.Symlink(outside, filepath.Join(workDir, "leak")); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "head")
+	headSHA := runGit("rev-parse", "HEAD")
+	runGit("clone", "--bare", workDir, bareDir)
+
+	prep, err := NewCheckoutPreparer(CheckoutConfig{MirrorRoot: mirrorRoot})
+	if err != nil {
+		t.Fatalf("NewCheckoutPreparer: %v", err)
+	}
+	dir, cleanup, err := prep(context.Background(), ReviewJob{
+		Owner: "acme", Repo: "links", PullNumber: 1, BaseSHA: baseSHA, HeadSHA: headSHA,
+	})
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	defer cleanup()
+	info, err := os.Lstat(filepath.Join(dir, "leak"))
+	if err != nil {
+		t.Fatalf("lstat leak: %v", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("leak was checked out as a symlink")
+	}
+	body, err := os.ReadFile(filepath.Join(dir, "leak"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "canary-outside-the-checkout") {
+		t.Fatalf("reading the checkout followed the symlink off-tree")
 	}
 }
