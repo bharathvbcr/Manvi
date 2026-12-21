@@ -280,3 +280,33 @@ func TestMCPCallToolSchemaAndValidationParityWithNativeTools(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPCallToolOuterValidationSetsSchemaError(t *testing.T) {
+	reg := &Registry{deps: Deps{Root: t.TempDir()}, session: &Session{}}
+	cases := []struct {
+		name string
+		raw  string
+	}{
+		{name: "malformed JSON", raw: `{"server_name":`},
+		{name: "missing server_name", raw: `{"tool_name":"search","arguments":{}}`},
+		{name: "missing tool_name", raw: `{"server_name":"demo","arguments":{}}`},
+		{name: "invalid server name", raw: `{"server_name":"../bad","tool_name":"search","arguments":{}}`},
+		{name: "invalid tool name", raw: `{"server_name":"demo","tool_name":"bad tool name!","arguments":{}}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := reg.mcpCallTool(context.Background(), tools.Call{
+				ID:        "outer-bad",
+				Name:      "mcp_call_tool",
+				Arguments: json.RawMessage(tc.raw),
+			})
+			if !res.IsError {
+				t.Fatalf("expected IsError=true for %s (%s), got %+v", tc.name, tc.raw, res)
+			}
+			if !res.SchemaError {
+				t.Fatalf("expected SchemaError=true for %s (%s), got %+v", tc.name, tc.raw, res)
+			}
+		})
+	}
+}
+

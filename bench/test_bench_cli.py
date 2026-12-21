@@ -408,6 +408,7 @@ def main():
             json.dump(regressed_cmp, f)
         p_pass = subprocess.run(
             [sys.executable, cmp_script, "--tag", "t1", "--baseline", cli_base_path,
+             "--gate-profile", "replay",
              "--ergonomics-json", pass_erg_path, "--require-ergonomics",
              "--fail-on-regression", "--no-coverage-audit"],
             capture_output=True, text=True, timeout=30, env=cli_env,
@@ -500,6 +501,7 @@ def main():
         r_erg_ok = subprocess.run(
             [sys.executable, cmp_script, "--tag", "ergtest",
              "--baseline", pass_base_json,
+             "--gate-profile", "replay",
              "--ergonomics-json", baseline_path,
              "--ergonomics-baseline", baseline_path,
              "--fail-on-regression", "--no-coverage-audit"],
@@ -592,7 +594,8 @@ def main():
 
         r_cli_ext_pass = subprocess.run(
             [sys.executable, cmp_script, "--tag", "ergtest", "--no-coverage-audit",
-             "--baseline", pass_base_json, "--fail-on-regression", "--require-ergonomics",
+             "--baseline", pass_base_json, "--gate-profile", "replay",
+             "--fail-on-regression", "--require-ergonomics",
              "--ergonomics-cli", stub_cand_pass, "--ergonomics-dir", tmp,
              "--ergonomics-baseline-json", baseline_path],
             env=env, capture_output=True, text=True, timeout=60,

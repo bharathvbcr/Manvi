@@ -1,0 +1,271 @@
+package tui
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+)
+
+func TestChromePolicySessionTabBarOwnsSessionCount(t *testing.T) {
+	a, _ := newTestApp()
+	a.AddSession("S2", "session two")
+	a.Current().Status.Posture = "strict"
+	a.Current().Status.Model = "claude-opus"
+
+	buf := drawAt(a, 120, 24)
+	frame := bufferString(buf)
+	if !a.Current().Status.TabBarVisible {
+		t.Fatal("expected App.Draw to set TabBarVisible=true with 2 sessions")
+	}
+	if !strings.Contains(frame, "1:session one") || !strings.Contains(frame, "2:session two") {
+		t.Fatalf("expected session tab bar in frame:\n%s", frame)
+	}
+	if strings.Contains(frame, "2 sessions") {
+		t.Fatalf("status bar duplicated '2 sessions' while session tab bar is visible:\n%s", frame)
+	}
+
+	// Standalone DrawStatusBar defaults TabBarVisible to false and keeps rendering "<N> sessions".
+	standalone := render.NewBuffer(120, 1)
+	DrawStatusBar(standalone, standalone.Bounds(), Dark(), Status{
+		Posture: "strict", Model: "claude-opus", Sessions: 3,
+	}, 0, nil, false)
+	if out := bufferString(standalone); !strings.Contains(out, "3 sessions") {
+		t.Fatalf("standalone DrawStatusBar omitted '3 sessions': %q", out)
+	}
+}
+
+func TestChromePolicyScrolledBackPillOwnsFooterHint(t *testing.T) {
+	a, _ := newTestApp()
+	a.Theme = unicodeDark()
+	v := a.Current()
+	for i := range 60 {
+		v.Apply(ui.Event{Kind: ui.KindNotice, Text: "line " + itoa(i)})
+	}
+	// Draw once so scrollback knows its height, then scroll up.
+	_ = drawAt(a, 100, 24)
+	v.Scroll.ScrollBy(-15)
+	if v.Scroll.Following() {
+		t.Fatal("expected scrollback to be scrolled back")
+	}
+
+	// Standard viewport: floating pill renders, footer omits duplicate hint.
+	wideFrame := bufferString(drawAt(a, 100, 24))
+	if v.latestPill.Empty() {
+		t.Fatal("expected floating ↓ latest pill on 100x24 viewport")
+	}
+	if !strings.Contains(wideFrame, "↓ latest") {
+		t.Fatalf("expected ↓ latest pill in frame:\n%s", wideFrame)
+	}
+	if strings.Contains(wideFrame, "scrolled back — G for latest") {
+		t.Fatalf("footer duplicated scrolled-back hint while floating pill is visible:\n%s", wideFrame)
+	}
+
+	// Narrow viewport (area.W < 24): floating pill cannot render, footer falls back.
+	narrowFrame := bufferString(drawAt(a, 22, 16))
+	if !v.latestPill.Empty() {
+		t.Fatalf("expected empty latestPill on 22-col viewport, got %+v", v.latestPill)
+	}
+	if !strings.Contains(narrowFrame, "scrolled back") {
+		t.Fatalf("expected footer scrolled-back fallback on narrow viewport:\n%s", narrowFrame)
+	}
+
+	// Short viewport (scrollback area.H < 4): floating pill cannot render, footer falls back.
+	shortFrame := bufferString(drawAt(a, 80, 7))
+	if !v.latestPill.Empty() {
+		t.Fatalf("expected empty latestPill on 80x7 viewport, got %+v", v.latestPill)
+	}
+	if !strings.Contains(shortFrame, "scrolled back — G for latest") {
+		t.Fatalf("expected footer scrolled-back fallback on short viewport:\n%s", shortFrame)
+	}
+}
+
+func TestChromePolicyQueuePausedSuppressionAndFallbacks(t *testing.T) {
+	t.Run("active_session_suppressed_when_queue_header_visible", func(t *testing.T) {
+		a, _ := newTestApp()
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		a.Current().Queue("follow up")
+		a.notice = ""
+		a.noticeKind = StatusNeutral
+
+		a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+		if !a.Current().QueuePaused() {
+			t.Fatal("expected queue to be paused")
+		}
+		if notice, _ := a.Notice(); notice != "" {
+			t.Fatalf("expected active-session queue-paused toast to be suppressed, got %q", notice)
+		}
+	})
+
+	t.Run("background_session_emits_warning_toast", func(t *testing.T) {
+		a, _ := newTestApp()
+		a.AddSession("S2", "session two") // S2 is now active
+		s1 := a.viewByID("S1")
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		s1.Queue("background follow up")
+		a.notice = ""
+		a.noticeKind = StatusNeutral
+
+		a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+		notice, kind := a.Notice()
+		if kind != StatusWarn || !strings.Contains(notice, "queue paused") {
+			t.Fatalf("background session queue pause: got (%q, %v), want StatusWarn with 'queue paused'", notice, kind)
+		}
+	})
+
+	t.Run("dashboard_mode_emits_warning_toast", func(t *testing.T) {
+		a, _ := newTestApp()
+		a.mode = ModeDashboard
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		a.Current().Queue("queued in dashboard")
+		a.notice = ""
+		a.noticeKind = StatusNeutral
+
+		a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+		notice, kind := a.Notice()
+		if kind != StatusWarn || !strings.Contains(notice, "queue paused") {
+			t.Fatalf("dashboard mode queue pause: got (%q, %v), want StatusWarn with 'queue paused'", notice, kind)
+		}
+	})
+
+	t.Run("stale_frame_avoidance_after_resize_to_short_viewport", func(t *testing.T) {
+		a, _ := newTestApp()
+		// Draw at standard size first so cached rects are from 100x30.
+		_ = drawAt(a, 100, 30)
+		// Resize to a short terminal WITHOUT calling Draw.
+		a.Dispatch(ActionResize{W: 80, H: 6})
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		a.Current().Queue("short viewport item")
+		a.notice = ""
+		a.noticeKind = StatusNeutral
+
+		a.Dispatch(ActionTurnEnded{SessionID: "S1", Canceled: true})
+		notice, kind := a.Notice()
+		if kind != StatusWarn || !strings.Contains(notice, "queue paused") {
+			t.Fatalf("short viewport queue pause after ActionResize (no Draw): got (%q, %v), want StatusWarn fallback", notice, kind)
+		}
+	})
+}
+
+func TestChromePolicySearchMatchSuppressionAndZeroMatchWarning(t *testing.T) {
+	a, _ := newTestApp()
+	v := a.Current()
+	v.Apply(ui.Event{Kind: ui.KindNotice, Text: "alpha needle beta"})
+	v.Apply(ui.Event{Kind: ui.KindNotice, Text: "second needle line"})
+	_ = drawAt(a, 100, 24)
+
+	// Open search overlay and submit a matching query.
+	key(a, "ctrl+f")
+	typeText(a, "needle")
+	a.notice = ""
+	key(a, "enter")
+
+	if v.Scroll.MatchCount() != 2 {
+		t.Fatalf("MatchCount = %d, want 2", v.Scroll.MatchCount())
+	}
+	if notice, _ := a.Notice(); notice != "" {
+		t.Fatalf("expected search match confirmation toast to be suppressed, got %q", notice)
+	}
+	frame := bufferString(drawAt(a, 100, 24))
+	if !strings.Contains(frame, v.Scroll.SearchStatus()) {
+		t.Fatalf("expected footer to render SearchStatus %q:\n%s", v.Scroll.SearchStatus(), frame)
+	}
+
+	// Next/Prev match jumps also suppress redundant info notices.
+	a.Dispatch(ActionRune{Runes: []rune{'n'}})
+	if notice, _ := a.Notice(); notice != "" {
+		t.Fatalf("expected CmdFindNext match toast to be suppressed, got %q", notice)
+	}
+	a.Dispatch(ActionRune{Runes: []rune{'N'}})
+	if notice, _ := a.Notice(); notice != "" {
+		t.Fatalf("expected CmdFindPrev match toast to be suppressed, got %q", notice)
+	}
+
+	// Zero-match search ALWAYS emits a StatusWarn diagnostic.
+	v.Scroll.ClearSearch()
+	key(a, "ctrl+f")
+	typeText(a, "nonexistent-token")
+	key(a, "enter")
+	notice, kind := a.Notice()
+	if kind != StatusWarn || !strings.Contains(notice, "no matches for: nonexistent-token") {
+		t.Fatalf("zero-match search: got (%q, %v), want StatusWarn", notice, kind)
+	}
+}
+
+func TestChromePolicyPasteChipSuppressionAndFallback(t *testing.T) {
+	a, _ := newTestApp()
+	big := strings.Repeat("x", 300)
+	a.notice = ""
+	a.Dispatch(ActionPaste{Text: big})
+
+	if !strings.Contains(a.Current().Prompt.RawValue(), "[pasted 300 chars") {
+		t.Fatalf("expected paste chip in prompt, got %q", a.Current().Prompt.RawValue())
+	}
+	if notice, _ := a.Notice(); notice != "" {
+		t.Fatalf("expected redundant paste info toast to be suppressed, got %q", notice)
+	}
+
+	// Fallback: when composer is hidden (e.g. ModeDashboard or reclaimed by approval on short viewport),
+	// TopicPaste emits its notice.
+	a.mode = ModeDashboard
+	a.emitNotice(TopicPaste, "pasted 300 chars", StatusInfo)
+	if notice, kind := a.Notice(); kind != StatusInfo || notice != "pasted 300 chars" {
+		t.Fatalf("fallback paste notice: got (%q, %v), want emitted info notice", notice, kind)
+	}
+}
+
+func TestChromePolicyInspectorToggleAndDiagnostics(t *testing.T) {
+	a, _ := newTestApp()
+	a.Dispatch(ActionResize{W: 130, H: 30})
+	v := a.Current()
+	a.notice = ""
+
+	// Wide drawer open & close suppress info notices.
+	key(a, "ctrl+b")
+	if !v.Inspector.Open || v.Inspector.modal {
+		t.Fatalf("expected drawer open at 130x30, open=%v modal=%v", v.Inspector.Open, v.Inspector.modal)
+	}
+	if notice, _ := a.Notice(); notice != "" {
+		t.Fatalf("expected drawer open info notice to be suppressed, got %q", notice)
+	}
+	key(a, "ctrl+b")
+	if v.Inspector.Open {
+		t.Fatal("expected drawer closed on second ctrl+b")
+	}
+	if notice, _ := a.Notice(); notice != "" {
+		t.Fatalf("expected drawer close info notice to be suppressed, got %q", notice)
+	}
+
+	// Short modal viewport (80x4 < 5 rows): modal cannot draw, so fallback notice emits.
+	a.Dispatch(ActionResize{W: 80, H: 4})
+	key(a, "ctrl+b")
+	if notice, kind := a.Notice(); kind != StatusInfo || !strings.Contains(notice, "modal") {
+		t.Fatalf("short modal viewport fallback: got (%q, %v), want emitted info notice", notice, kind)
+	}
+	// Close it before testing narrow reject.
+	key(a, "ctrl+b")
+
+	// Narrow terminal (< 28 cols) always emits StatusWarn rejection.
+	a.Dispatch(ActionResize{W: 24, H: 24})
+	a.notice = ""
+	key(a, "ctrl+b")
+	if v.Inspector.Open {
+		t.Fatal("expected inspector rejected below 28 cols")
+	}
+	if notice, kind := a.Notice(); kind != StatusWarn || !strings.Contains(notice, "too narrow") {
+		t.Fatalf("narrow inspector rejection: got (%q, %v), want StatusWarn", notice, kind)
+	}
+
+	// TopicDiagnostic and StatusBlock are never suppressed even when all chrome is visible.
+	a.Dispatch(ActionResize{W: 130, H: 30})
+	a.Current().Queue("item")
+	a.emitNotice(TopicDiagnostic, "diagnostic info", StatusInfo)
+	if notice, kind := a.Notice(); notice != "diagnostic info" || kind != StatusInfo {
+		t.Fatalf("TopicDiagnostic was suppressed: (%q, %v)", notice, kind)
+	}
+	a.emitNotice(TopicQueuePaused, "blocking error", StatusBlock)
+	if notice, kind := a.Notice(); notice != "blocking error" || kind != StatusBlock {
+		t.Fatalf("StatusBlock was suppressed: (%q, %v)", notice, kind)
+	}
+}

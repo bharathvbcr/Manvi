@@ -55,14 +55,14 @@ func TestForgeStatusRefresherWarmsCacheAndStopsOnClose(t *testing.T) {
 			n := probes.Add(1)
 			now := time.Now().UTC()
 			if failMode.Load() {
-				payload, _ := json.Marshal(map[string]any{
+				payload, _ := json.Marshal(stampForgeCacheEnvelope(map[string]any{
 					"fetched_at": now,
 					"error":      "forge unreachable over ssh (exit 255: box offline or booted into Windows)",
-				})
+				}))
 				_ = os.WriteFile(cachePath, payload, 0o600)
 				return errors.New("ssh exit 255")
 			}
-			payload, _ := json.Marshal(map[string]any{
+			payload, _ := json.Marshal(stampForgeCacheEnvelope(map[string]any{
 				"fetched_at": now,
 				"status": map[string]any{
 					"updated":        now,
@@ -70,7 +70,7 @@ func TestForgeStatusRefresherWarmsCacheAndStopsOnClose(t *testing.T) {
 					"slots_in_force": map[string]int{"heavy": 1, "light": 1},
 					"queue":          []any{},
 				},
-			})
+			}))
 			_ = os.WriteFile(cachePath, payload, 0o600)
 			if n == 1 {
 				select {
@@ -464,7 +464,7 @@ func TestManagedRunnerColdCacheWarningPressureTransitionsToAdmitted(t *testing.T
 	// Build a mock forge-route executable that handles --probe and atomically
 	// writes a valid 0600 status.json cache file.
 	mockBin := filepath.Join(t.TempDir(), "forge-route")
-	payload, err := json.Marshal(map[string]any{
+	payload, err := json.Marshal(stampForgeCacheEnvelope(map[string]any{
 		"fetched_at": time.Now().UTC(),
 		"status": map[string]any{
 			"updated":        time.Now().UTC(),
@@ -472,7 +472,7 @@ func TestManagedRunnerColdCacheWarningPressureTransitionsToAdmitted(t *testing.T
 			"slots_in_force": map[string]int{"heavy": 1, "light": 1},
 			"queue":          []any{},
 		},
-	})
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}

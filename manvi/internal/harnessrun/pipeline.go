@@ -38,10 +38,11 @@ type PipelineConfig struct {
 // Pipeline holds the constructed gate, devcouncil native tool registry, and
 // tools.Registry pipeline together with a Close teardown hook.
 type Pipeline struct {
-	Gate   *gate.Gate
-	Native *devcouncil.Registry
-	Tools  *tools.Registry
-	Close  func()
+	Gate          *gate.Gate
+	Native        *devcouncil.Registry
+	Tools         *tools.Registry
+	ClaimVerifier *tools.ClaimVerifier
+	Close         func()
 }
 
 // BuildFlagRegistry constructs a flags.Registry populated with the DevCouncil
@@ -146,9 +147,13 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		return nil, fmt.Errorf("harnessrun: build native tools: %w", err)
 	}
 	pipeline := tools.NewRegistry(bus.New())
-	if _, err := pipeline.EnableClaimVerify(cfg.Root); err != nil {
+	cv, err := pipeline.EnableClaimVerify(cfg.Root)
+	if err != nil {
 		native.Close()
 		return nil, fmt.Errorf("harnessrun: enable claim verification: %w", err)
+	}
+	if cv != nil {
+		cv.SetBufferCaps(tools.DefaultMaxProbesPerTurn, tools.DefaultMaxReceiptsPerTurn)
 	}
 	pipeline.SetScrubber(func(text string) string {
 		return scrubber.Clean(text)
@@ -158,9 +163,10 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		return nil, fmt.Errorf("harnessrun: register native tools: %w", err)
 	}
 	return &Pipeline{
-		Gate:   g,
-		Native: native,
-		Tools:  pipeline,
+		Gate:          g,
+		Native:        native,
+		Tools:         pipeline,
+		ClaimVerifier: cv,
 		Close: func() {
 			native.Close()
 		},

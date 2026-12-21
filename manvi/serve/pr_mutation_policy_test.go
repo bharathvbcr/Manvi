@@ -60,6 +60,17 @@ func TestPostureHostDoesNotDemoteRemotePRMutations(t *testing.T) {
 		"GH.EXE pr merge 12",
 		`'C:\Tools\GH.EXE' pr -R acme/gitpulse close 12`,
 		"/usr/bin/env -i -u GH_HOST -- gh.exe pr --repo acme/gitpulse merge 12",
+		// V2-27 through V2-33: bundled short flags, enqueuePullRequest, dotless GHE host, and mutating subcommands
+		"gh api -sX PUT repos/acme/gitpulse/pulls/1/merge",
+		`gh api -sf query='mutation { mergePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }' graphql`,
+		`gh api https://ghe/api/graphql -f query='mutation { enqueuePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		"gh pr edit 7 --title updated",
+		"gh pr reopen 7",
+		"gh pr review 7 --approve",
+		"gh pr ready 7",
+		"gh issue edit 7 --title updated",
+		"gh issue reopen 7",
+		"gh api -X POST repos/acme/gitpulse/pulls/7/reviews -f event=APPROVE",
 	} {
 		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
 			Command: cmd,
@@ -97,12 +108,14 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndRefusesTicketlessMutat
 		"gh pr --repo=acme/gitpulse list",
 		"env -u FOO gh pr view 7",
 		"gh pr list",
-		"gh pr create --title test --body body --base main --head feat",
-		"gh pr review 7 --approve",
+		"gh pr status",
+		"gh pr diff 7",
+		"gh pr checks 7",
 		"gh pr checkout 7",
 		`echo "gh pr merge 1"`,
 		"gh api repos/acme/gitpulse/pulls/7",
 		"gh api -X GET repos/acme/gitpulse/pulls/7",
+		"gh api -X HEAD repos/acme/gitpulse/pulls/7",
 		"gh api repos/acme/gitpulse/issues",
 		`gh api graphql -f query='query { viewer { login } }'`,
 	} {
@@ -111,6 +124,20 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndRefusesTicketlessMutat
 		}))[0])
 		if d.Action != policy.Allow {
 			t.Errorf("%q: action = %q rule = %q demoted = %q, want demoted allow", cmd, d.Action, d.Rule, d.Demoted)
+		}
+	}
+
+	// Non-read-only gh pr subcommands (such as create and review) are blocked
+	// as Hard denials by the read-only allowlist.
+	for _, cmd := range []string{
+		"gh pr create --title test --body body --base main --head feat",
+		"gh pr review 7 --approve",
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command: cmd,
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("%q: action = %q rule = %q severity = %q demoted = %q, want hard deny", cmd, d.Action, d.Rule, d.Severity, d.Demoted)
 		}
 	}
 
@@ -200,8 +227,8 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 		}
 	}
 
-	// DevCouncil's hard git-read/global-option rung refuses `git -c` even on a
-	// branch-pinned push so a command cannot inject arbitrary git config.
+	// Strict git -c config allowlist refuses unlisted config keys (such as
+	// user.name) directly at the branch-pinned push guard.
 	for _, cmd := range []string{
 		"git -c user.name=bot push origin refs/heads/" + pinned,
 		"env -u FOO git -c user.name=bot push origin refs/heads/" + pinned,
@@ -211,9 +238,9 @@ func TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHos
 			Command:           cmd,
 			AllowedPushBranch: pinned,
 		}))[0])
-		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandGitReadArgument {
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != RuleBranchPinnedPush {
 			t.Errorf("git -c push %q: got action=%q rule=%q severity=%q reason=%q, want hard %s",
-				cmd, d.Action, d.Rule, d.Severity, d.Reason, policy.RuleCommandGitReadArgument)
+				cmd, d.Action, d.Rule, d.Severity, d.Reason, RuleBranchPinnedPush)
 		}
 	}
 
@@ -321,30 +348,39 @@ func TestPostureHostBlocksNormalizedGitForcePushWithoutBranchPin(t *testing.T) {
 		}
 	}
 
-	// Non-force pushes and -o push options must not be misclassified as force pushes.
+	// Non-force pushes with allowlisted flags and allowlisted -c keys must not
+	// be misclassified as force pushes.
 	for _, cmd := range []string{
 		"git.exe push origin feat/ok",
-		"git.exe push -o +opt origin feat/ok",
-		"git.exe push -ofoo origin feat/ok",
-		"git push --no-force-with-lease origin feat/ok",
-		"git -c user.name=Bot push origin feat/ok",
+		"git.exe push -u origin feat/ok",
+		"git push --set-upstream --porcelain --dry-run -v -q origin feat/ok",
+		"git -c core.quotepath=false push origin feat/ok",
 	} {
 		if isForcePushCommand(cmd) {
 			t.Errorf("isForcePushCommand(%q) = true, want false", cmd)
 		}
 	}
 
-	// A non-alias git -c push is not a force push, so it must not be refused as
-	// one. It is still refused: DevCouncil's hard git-read/global-option rung
-	// denies `git -c` on every push (it can inject arbitrary git config), the
-	// same rung TestBranchPinnedPushPolicyBlocksUnsafeTargetsAndMergesAsHardUnderPostureHost
-	// pins for branch-pinned pushes.
-	const benignCmd = "git -c user.name=Bot push origin feat/ok"
+	// An allowlisted git -c push is permitted under PostureHost (soft
+	// command.remote_push demoted to allow), not refused as a force push.
+	const safeConfigCmd = "git -c core.quotepath=false push origin feat/ok"
 	if d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
-		Command: benignCmd,
-	}))[0]); d.Action != policy.Deny || d.Severity != policy.Hard || d.Rule != policy.RuleCommandGitReadArgument {
-		t.Errorf("%q: got action=%q rule=%q severity=%q reason=%q, want hard %s (not %s)",
-			benignCmd, d.Action, d.Rule, d.Severity, d.Reason, policy.RuleCommandGitReadArgument, policy.RuleCommandForcePush)
+		Command: safeConfigCmd,
+	}))[0]); d.Action != policy.Allow {
+		t.Errorf("%q: got action=%q rule=%q severity=%q reason=%q, want allow",
+			safeConfigCmd, d.Action, d.Rule, d.Severity, d.Reason)
+	}
+
+	// Unlisted git -c keys and unlisted push flags fail closed at the force-push guard.
+	for _, cmd := range []string{
+		"git -c user.name=Bot push origin feat/ok",
+		"git.exe push -o +opt origin feat/ok",
+		"git.exe push -ofoo origin feat/ok",
+		"git push --no-force-with-lease origin feat/ok",
+	} {
+		if !isForcePushCommand(cmd) {
+			t.Errorf("isForcePushCommand(%q) = false, want true", cmd)
+		}
 	}
 
 	// PostureHost.demote must never demote RuleCommandForcePush or soft denials targeting a force push.

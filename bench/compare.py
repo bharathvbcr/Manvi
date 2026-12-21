@@ -1650,9 +1650,19 @@ def _print_regression_gate(gate):
                      else "STRICT" if c.get("degeneracy_failed")
                      else "matched baseline")
             print(f"    {key} [{state}]: {why}")
+    if gate.get("wire_probe_only"):
+        print("\n  WIRE PROBE ONLY: pass-rate regression gating is disabled "
+              "(wall-time, token, tool-error, and tool-decoding gates remain active)")
     if gate["unmeasurable_cells"]:
         print("\n  UNMEASURABLE CELLS: "
               + ", ".join(gate["unmeasurable_cells"]))
+    if gate.get("unmeasurable_pass_rate_baseline_cells"):
+        print("\n  UNMEASURABLE PASS-RATE BASELINE (base_mean <= max_drop; "
+              "pass --wire-probe-only or --allow-zero-pass-baseline for wire-only probes): "
+              + ", ".join(gate["unmeasurable_pass_rate_baseline_cells"]))
+    elif gate.get("zero_pass_baseline_allowed") and not gate.get("wire_probe_only"):
+        print("\n  WIRE-PROBE MODE (--allow-zero-pass-baseline): pass-rate "
+              "regression gating disabled for cells with base_mean <= max_drop")
     if gate.get("missing_baseline_metrics"):
         print("\n  MISSING BASELINE METRICS: "
               + ", ".join(f"{x['cell']}:{x['metric']}"
@@ -1798,15 +1808,20 @@ def main():
                          "against a committed compare.py JSON report; records "
                          "results under the top-level `regression_gate` section.")
     ap.add_argument("--gate-profile", choices=GATE_PROFILES,
-                    default=None,
-                    help="regression gate strictness profile: 'stochastic' fails "
+                    default=DEFAULT_GATE_PROFILE,
+                    help="regression gate strictness profile (default: "
+                         f"'{DEFAULT_GATE_PROFILE}'): 'stochastic' fails "
                          "closed on all degenerate intervals; 'replay' permits "
                          "baseline-documented saturated intervals while still failing "
                          "on n_repeats < 2 or newly degenerate cells.")
-    ap.add_argument("--max-drop", type=float, default=0.0, metavar="FLOAT",
+    ap.add_argument("--max-drop", type=float, default=None, metavar="FLOAT",
                     help="maximum allowed pass-rate drop (fraction in [0.0, 1.0], "
                          "default 0.0) before a statistically confirmed drop fails "
                          "the regression gate.")
+    ap.add_argument("--wire-probe-only", action="store_true",
+                    help="explicitly scope regression gating to wire, tool-decoding, "
+                         "token, and latency probes without pass-rate regression "
+                         "gating (cannot be combined with --max-drop).")
     ap.add_argument("--max-prompt-tokens-increase", type=float, default=None,
                     metavar="FLOAT",
                     help="maximum allowed relative fractional increase in mean "
@@ -1858,6 +1873,11 @@ def main():
     ap.add_argument("--strict-degeneracy", action="store_true",
                     help="fail the regression gate on any degenerate cell interval, "
                          "even when the baseline cell was also degenerate.")
+    ap.add_argument("--allow-zero-pass-baseline", action="store_true",
+                    help="explicit wire-probe opt-in: allow baselines with "
+                         "base_mean <= max_drop without failing closed with "
+                         "unmeasurable_pass_rate_baseline. Recorded in "
+                         "regression_gate as zero_pass_baseline_allowed.")
     ap.add_argument("--fail-on-regression", action="store_true",
                     help="exit 1 when the regression gate fails (confirmed drop "
                          "beyond --max-drop, metric or tool-call decoding increase "
@@ -1918,7 +1938,11 @@ def main():
         print("--reference-config must be a non-empty config name",
               file=sys.stderr)
         raise SystemExit(2)
-    if not math.isfinite(args.max_drop) or not (0.0 <= args.max_drop <= 1.0):
+    if args.wire_probe_only and args.max_drop is not None:
+        print("--wire-probe-only cannot be combined with --max-drop", file=sys.stderr)
+        raise SystemExit(2)
+    max_drop = 0.0 if args.max_drop is None else args.max_drop
+    if not math.isfinite(max_drop) or not (0.0 <= max_drop <= 1.0):
         print("--max-drop must be a finite number in [0.0, 1.0]", file=sys.stderr)
         raise SystemExit(2)
     metric_thresholds = {}
@@ -2100,7 +2124,7 @@ def main():
     gate = None
     if baseline is not None:
         gate = evaluate_regression_gate(
-            report, baseline, max_drop=args.max_drop,
+            report, baseline, max_drop=max_drop,
             allow_drift=args.allow_drift,
             allow_partial_cells=args.allow_partial_cells,
             metric_thresholds=metric_thresholds,
@@ -2115,7 +2139,9 @@ def main():
             ergonomics=ergonomics,
             ergonomics_baseline=ergonomics_baseline,
             require_ergonomics=args.require_ergonomics,
-            ergonomics_thresholds=ergonomics_thresholds)
+            ergonomics_thresholds=ergonomics_thresholds,
+            allow_zero_pass_baseline=args.allow_zero_pass_baseline,
+            wire_probe_only=args.wire_probe_only)
         report["regression_gate"] = gate
         _print_regression_gate(gate)
     erg_gate = None

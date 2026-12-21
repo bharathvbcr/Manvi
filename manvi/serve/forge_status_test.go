@@ -18,23 +18,32 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
 
+// stampForgeCacheEnvelope fills in the v1 envelope (schema_version and kind)
+// on a probe-cache payload and its nested status, as forge-route writes them
+// (hosttelemetry testdata/contracts/cached_probe_v1.json). Fields the payload
+// already sets are kept, so a test can still write a wrong version or kind.
+func stampForgeCacheEnvelope(m map[string]any) map[string]any {
+	if _, has := m["schema_version"]; !has {
+		m["schema_version"] = 1
+	}
+	if _, has := m["kind"]; !has {
+		m["kind"] = "forge_probe_cache"
+	}
+	if st, ok := m["status"].(map[string]any); ok {
+		if _, has := st["schema_version"]; !has {
+			st["schema_version"] = 1
+		}
+		if _, has := st["kind"]; !has {
+			st["kind"] = "forge_status"
+		}
+	}
+	return m
+}
+
 func writeForgeCacheFile(t *testing.T, dir string, payload any) string {
 	t.Helper()
 	if m, ok := payload.(map[string]any); ok {
-		if _, has := m["schema_version"]; !has {
-			m["schema_version"] = 1
-		}
-		if _, has := m["kind"]; !has {
-			m["kind"] = "forge_probe_cache"
-		}
-		if st, ok := m["status"].(map[string]any); ok {
-			if _, has := st["schema_version"]; !has {
-				st["schema_version"] = 1
-			}
-			if _, has := st["kind"]; !has {
-				st["kind"] = "forge_status"
-			}
-		}
+		stampForgeCacheEnvelope(m)
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {

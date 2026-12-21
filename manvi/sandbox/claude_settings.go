@@ -20,7 +20,7 @@ type ClaudeSandboxConfig struct {
 	HomeDir             string
 	RepoSecretFiles     []string
 	RepoSecretDirs      []string
-	AutoDiscoverSecrets bool
+	SecretDiscoveryMode SecretDiscoveryMode
 	SecretWalk          SecretWalkOptions
 	GitRepoRoot         string
 	GitDir              string
@@ -106,13 +106,16 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 		cfg.GitRepoRoot = cfg.WorktreeRoot
 	}
 
-	if cfg.AutoDiscoverSecrets && len(cfg.RepoSecretFiles) == 0 && len(cfg.RepoSecretDirs) == 0 {
+	if err := cfg.SecretDiscoveryMode.Validate(); err != nil {
+		return nil, err
+	}
+	if cfg.SecretDiscoveryMode == SecretDiscoveryMerge {
 		files, dirs, sErr := discoverWorkspaceSecrets(ctx, cfg.WorktreeRoot, cfg.GitRepoRoot, m, cfg.SecretWalk)
 		if sErr != nil {
 			return nil, sErr
 		}
-		cfg.RepoSecretFiles = files
-		cfg.RepoSecretDirs = dirs
+		cfg.RepoSecretFiles = mergeSecretPaths(cfg.RepoSecretFiles, files)
+		cfg.RepoSecretDirs = mergeSecretPaths(cfg.RepoSecretDirs, dirs)
 	}
 
 	filteredRead := assembleClaudeDenyRead(claudeDenyReadInputs{
@@ -235,22 +238,24 @@ func buildClaudePermissionDenyRules(
 }
 
 func claudePermissionPathPattern(p string) string {
-	stripped := winpath.StripExtendedLengthPrefix(strings.TrimSpace(p))
+	stripped := winpath.StripNamespacePrefix(strings.TrimSpace(p))
 	if stripped == "" {
 		return ""
 	}
 	// Per https://code.claude.com/docs/en/permissions, on Windows paths are
 	// normalized to POSIX form before matching: C:\Users\alice (and its
-	// extended-length form \\?\C:\Users\alice) becomes /c/Users/alice, so the
-	// absolute rule for it is //c/Users/alice. Emitted as C:/Users/alice it had
-	// no leading slash, which the same table reads as relative to the current
-	// directory, so no deny rule matched the path it named.
+	// extended-length, Win32 device, or NT object manager forms such as
+	// \\?\C:\Users\alice, \\.\C:\Users\alice, or \??/C:/Users/alice) becomes
+	// /c/Users/alice, so the absolute rule for it is //c/Users/alice. Emitted
+	// as C:/Users/alice it had no leading slash, which the same table reads as
+	// relative to the current directory, so no deny rule matched the path it
+	// named.
 	if drive, rest, ok := winpath.SplitDrivePrefix(stripped); ok {
 		restNorm := strings.TrimRight(strings.ReplaceAll(rest, `\`, "/"), "/")
 		return "//" + strings.ToLower(string(drive)) + restNorm
 	}
 	norm := strings.TrimRight(filepath.ToSlash(stripped), "/")
-	if strings.HasPrefix(stripped, `\\`) {
+	if strings.HasPrefix(stripped, `\\`) || strings.HasPrefix(stripped, `//`) {
 		norm = strings.TrimRight(strings.ReplaceAll(stripped, `\`, "/"), "/")
 	}
 	if norm == "" {

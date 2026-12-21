@@ -2,6 +2,8 @@ package serve
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"os"
@@ -27,6 +29,25 @@ func TestEmbeddedContractManifestMatchesSharedPackage(t *testing.T) {
 	}
 	if ContractManifestDigest != m.Digest {
 		t.Fatalf("ContractManifestDigest = %q, want %q", ContractManifestDigest, m.Digest)
+	}
+	v1Path := filepath.Join("..", "..", "packages", "shared-contracts", "schema-versions", "v1.json")
+	v1Bytes, err := os.ReadFile(v1Path)
+	if err != nil {
+		t.Fatalf("read %s: %v", v1Path, err)
+	}
+	sum := sha256.Sum256(v1Bytes)
+	wantCompatDigest := hex.EncodeToString(sum[:])
+	if CompatManifestDigest != wantCompatDigest {
+		t.Fatalf("CompatManifestDigest = %q, want %q", CompatManifestDigest, wantCompatDigest)
+	}
+	if CompatManifestDigest != m.Files["schema-versions/v1.json"] {
+		t.Fatalf("CompatManifestDigest = %q is not the manifest's pinned schema-versions/v1.json digest %q", CompatManifestDigest, m.Files["schema-versions/v1.json"])
+	}
+	if !bytes.Equal(EmbeddedSchemaVersionsJSON, v1Bytes) {
+		t.Fatalf("manvi/serve/schema_versions_v1.json differs from %s", v1Path)
+	}
+	if SchemaVersionsDigest != CompatManifestDigest {
+		t.Fatalf("SchemaVersionsDigest = %q, want the pinned %q", SchemaVersionsDigest, CompatManifestDigest)
 	}
 }
 

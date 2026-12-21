@@ -597,6 +597,16 @@ func brokerMCPToolListMulti(servers []mcp.ServerTools, toolName string, includeS
 				})
 			}
 		}
+		if len(filtered) == 0 {
+			if len(servers) == 0 {
+				return tools.Errorf("tool %q not found: no MCP servers configured", toolName)
+			}
+			searched := make([]string, 0, len(servers))
+			for _, s := range servers {
+				searched = append(searched, s.Server)
+			}
+			return tools.Errorf("tool %q not found on any MCP server (searched: %s)", toolName, strings.Join(searched, ", "))
+		}
 	}
 
 	start, err := parseMCPCursor(cursor)
@@ -1123,20 +1133,25 @@ func (r *Registry) mcpCallTool(ctx context.Context, call tools.Call) tools.Resul
 		ToolName   string          `json:"tool_name"`
 		Arguments  json.RawMessage `json:"arguments"`
 	}
+	schemaErrorf := func(format string, a ...any) tools.Result {
+		res := tools.Errorf(format, a...)
+		res.SchemaError = true
+		return res
+	}
 	if err := decode(call, &args); err != nil {
-		return tools.Errorf("bad arguments: %v", err)
+		return schemaErrorf("bad arguments: %v", err)
 	}
 	if strings.TrimSpace(args.ServerName) == "" {
-		return tools.Errorf("server_name is required")
+		return schemaErrorf("server_name is required")
 	}
 	if strings.TrimSpace(args.ToolName) == "" {
-		return tools.Errorf("tool_name is required")
+		return schemaErrorf("tool_name is required")
 	}
 	if err := mcp.ValidateServerName(args.ServerName); err != nil {
-		return tools.Errorf("%v", err)
+		return schemaErrorf("%v", err)
 	}
 	if err := mcp.ValidateToolName(args.ToolName); err != nil {
-		return tools.Errorf("%v", err)
+		return schemaErrorf("%v", err)
 	}
 
 	toolArgs, err := decodeMCPCallArguments(args.Arguments)

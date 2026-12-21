@@ -122,7 +122,7 @@ func TestKindLeaseAcquireAndReleaseUpdatesAllFourViews(t *testing.T) {
 
 	dashboardLeaseLine := func(dash string) string {
 		for _, line := range strings.Split(dash, "\n") {
-			if strings.Contains(line, "Lease") {
+			if strings.Contains(line, "session S1") {
 				return line
 			}
 		}

@@ -35,7 +35,7 @@ successful storage requests additionally require a compatible `dcstore` binary.
 An old or unavailable binary produces an error, never an empty successful board.
 <!-- BEGIN GENERATED: manvi-workbench-version -->
 A `dcstore` build that reports its profile schema answers `dcstore --version`
-with `{"ok":true,"id":"dcstore","component":"dc-store","version":"…","workbench_schema":19}`;
+with `{"ok":true,"id":"dcstore","component":"dc-store","version":"…","workbench_schema":20}`;
 earlier builds report earlier schema versions or omit `workbench_schema`.
 <!-- END GENERATED: manvi-workbench-version -->
 
@@ -795,8 +795,8 @@ and `agent.update_item`) enforcing field bounds, per-task budgets,
 per-repository caps, replay detection, and agent log-region appends in one
 transaction. It changes no table, and is a hard fence because older hosts do
 not know these event kinds and must refuse the profile. The release pin
-(`scripts/module-pins.txt`, DevCouncil) carries workbench 19 with
-`dc-store` 11, as recorded in `CHANGELOG.md`; a Manvi built before that move
+(`scripts/module-pins.txt`, DevCouncil) carries workbench 20 with
+`dc-store` 12, as recorded in `CHANGELOG.md`; a Manvi built before that move
 refuses an upgraded profile.
 
 **Schema 18 to 19 cutover and rollback.** Before the first schema-19 write or
@@ -1871,7 +1871,7 @@ go test -C manvi -run '^$' -bench '^BenchmarkWorkbenchProfileStress$' -benchtime
 | empty_status | 2923192 | 2.92 | 7.977 |
 | edit | 5102760 | 5.10 | 11.78 |
 
-One `store.compact {"keep_revisions":1,"limit":100000}` on that fixture took 517 ms and deleted 21 revisions (eligible 21, truncated false). Receipts deleted 0, events deleted 0. The printed edit sample is 20 iterations. The high-water mark after the edits was 100,131, which is the 100,110 seed events plus 21 committed edits; the benchmark's revision counter includes any extra invocation of that sub-benchmark. Vacuum was incremental (free pages 5, then 0).
+One `store.compact {"keep_revisions":1,"limit":100000}` on that fixture completed and deleted 21 revisions (eligible 21, truncated false). Receipts deleted 0, events deleted 0. The printed edit sample is 20 iterations. The high-water mark after the edits was 100,131, which is the 100,110 seed events plus 21 committed edits; the benchmark's revision counter includes any extra invocation of that sub-benchmark. Vacuum was incremental (free pages 5, then 0).
 
 The two fixtures commit the same number of mutations. Workspace list and search are slower on the 100,000-task fixture (one revision per task) than on the 10,000-task fixture (ten revisions per task).
 

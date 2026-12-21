@@ -1,0 +1,8 @@
+{"seq": 1, "type": "turn/start", "at": "2026-12-20T18:00:01Z", "turn": 1, "step": 0}
+{"seq": 2, "type": "user/message", "at": "2026-12-20T18:00:01Z", "turn": 1, "step": 0, "data": {"message": {"role": "user", "content": [{"kind": "text", "text": "Read server.go and go.mod."}]}}}
+{"seq": 3, "type": "tool/call", "at": "2026-12-20T18:01:03Z", "turn": 1, "step": 1, "data": {"id": "c1", "name": "devcouncil_read_file", "arguments": {"path": "server.go"}}}
+{"seq": 4, "type": "tool/result", "at": "2026-12-20T18:01:04Z", "turn": 1, "step": 1, "data": {"tool_call_id": "c1", "text": "package server\n\nfunc Start(addr string) error {\n\treturn nil\n}\n", "is_error": false}}
+{"seq": 5, "type": "tool/call", "at": "2026-12-20T18:01:05Z", "turn": 1, "step": 2, "data": {"id": "c2", "name": "devcouncil_read_file", "arguments": {"path": "go.mod"}}}
+{"seq": 6, "type": "tool/result", "at": "2026-12-20T18:01:06Z", "turn": 1, "step": 2, "data": {"tool_call_id": "c2", "text": "module example.com/demo\n\ngo 1.24\n", "is_error": false}}
+{"seq": 7, "type": "assistant/message", "at": "2026-12-20T18:02:07Z", "turn": 1, "step": 3, "data": {"message": {"role": "assistant", "content": [{"kind": "text", "text": "I called `devcouncil_read_file` twice to inspect `server.go` and `go.mod`. Both files look consistent and no errors occurred."}]}}}
+{"seq": 8, "type": "turn/end", "at": "2026-12-20T18:02:08Z", "turn": 1, "step": 3}

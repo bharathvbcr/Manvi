@@ -128,14 +128,15 @@ func TestResponsiveLiveThoughtFallbackAndInspectorToggle(t *testing.T) {
 	}
 
 	// Pressing ctrl+b at 100 columns explicitly opens the modal overlay; a
-	// second ctrl+b closes it and keeps live reasoning visible.
+	// second ctrl+b closes it and keeps live reasoning visible. Both transitions
+	// are visible on screen so redundant info toasts are suppressed.
 	key(a, "ctrl+b")
-	if !v.Inspector.Open || !v.Inspector.modal || !strings.Contains(a.notice, "modal") {
-		t.Fatalf("first ctrl+b at 100 cols: open=%v modal=%v notice=%q, want modal open", v.Inspector.Open, v.Inspector.modal, a.notice)
+	if !v.Inspector.Open || !v.Inspector.modal || a.notice != "" {
+		t.Fatalf("first ctrl+b at 100 cols: open=%v modal=%v notice=%q, want modal open with suppressed notice", v.Inspector.Open, v.Inspector.modal, a.notice)
 	}
 	key(a, "ctrl+b")
-	if v.Inspector.Open || v.Inspector.modal || a.notice != "inspector closed" {
-		t.Fatalf("second ctrl+b at 100 cols: open=%v modal=%v notice=%q, want closed with \"inspector closed\"", v.Inspector.Open, v.Inspector.modal, a.notice)
+	if v.Inspector.Open || v.Inspector.modal || a.notice != "" {
+		t.Fatalf("second ctrl+b at 100 cols: open=%v modal=%v notice=%q, want closed with suppressed notice", v.Inspector.Open, v.Inspector.modal, a.notice)
 	}
 	buf = drawAt(a, 100, 24)
 	frame = bufferString(buf)

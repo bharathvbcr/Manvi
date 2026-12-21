@@ -1169,16 +1169,29 @@ func (r *Registry) Schemas() []llm.ToolSchema {
 // Extended or DynamicOnly, and projecting container tool descriptions to list
 // only core batchable lookups.
 func (r *Registry) CoreSchemas() []llm.ToolSchema {
+	return r.CoreSchemasWithPinned(nil)
+}
+
+// CoreSchemasWithPinned returns core schemas plus any explicitly pinned tool
+// names that still pass profile and dynamic-mode activity filters, sorted
+// deterministically and with container projection intact.
+func (r *Registry) CoreSchemasWithPinned(pinned []string) []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.coreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly })
+	return r.coreSchemasLocked(r.coreWithPinnedFilterLocked(false, pinnedNameSet(pinned)))
 }
 
 // CoreReadOnlySchemas is the intersection: core tools that cannot mutate.
 func (r *Registry) CoreReadOnlySchemas() []llm.ToolSchema {
+	return r.CoreReadOnlySchemasWithPinned(nil)
+}
+
+// CoreReadOnlySchemasWithPinned is the read-only counterpart of
+// CoreSchemasWithPinned: pinned tools that can mutate are still excluded.
+func (r *Registry) CoreReadOnlySchemasWithPinned(pinned []string) []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.coreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly && t.ReadOnly })
+	return r.coreSchemasLocked(r.coreWithPinnedFilterLocked(true, pinnedNameSet(pinned)))
 }
 
 // ActiveSchemas returns schemas of all active tools when dynamic mode is on
@@ -1223,12 +1236,20 @@ func (r *Registry) ActiveGroupSchemas(group string, coreOnly bool) []llm.ToolSch
 // ActiveCoreSchemas returns core active schemas, omitting DynamicOnly tools and
 // projecting container tool descriptions to list only core batchable lookups.
 func (r *Registry) ActiveCoreSchemas() []llm.ToolSchema {
+	return r.ActiveCoreSchemasWithPinned(nil)
+}
+
+// ActiveCoreSchemasWithPinned returns active core schemas plus any explicitly
+// pinned tool names that are active (in dynamic mode) or non-DynamicOnly (in
+// static mode), preserving deterministic ordering and container projection.
+func (r *Registry) ActiveCoreSchemasWithPinned(pinned []string) []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	filter := r.coreWithPinnedFilterLocked(false, pinnedNameSet(pinned))
 	if !r.dynamicMode {
-		return r.coreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly })
+		return r.coreSchemasLocked(filter)
 	}
-	return r.activeCoreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly })
+	return r.activeCoreSchemasLocked(filter)
 }
 
 // ActiveReadOnlySchemas returns read-only active schemas.
@@ -1245,12 +1266,53 @@ func (r *Registry) ActiveReadOnlySchemas() []llm.ToolSchema {
 // DynamicOnly tools and projecting container tool descriptions to list only
 // core batchable lookups.
 func (r *Registry) ActiveCoreReadOnlySchemas() []llm.ToolSchema {
+	return r.ActiveCoreReadOnlySchemasWithPinned(nil)
+}
+
+// ActiveCoreReadOnlySchemasWithPinned is the read-only counterpart of
+// ActiveCoreSchemasWithPinned: pinned tools that can mutate are still excluded.
+func (r *Registry) ActiveCoreReadOnlySchemasWithPinned(pinned []string) []llm.ToolSchema {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	filter := r.coreWithPinnedFilterLocked(true, pinnedNameSet(pinned))
 	if !r.dynamicMode {
-		return r.coreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly && t.ReadOnly })
+		return r.coreSchemasLocked(filter)
 	}
-	return r.activeCoreSchemasLocked(func(t Tool) bool { return !t.Extended && !t.DynamicOnly && t.ReadOnly })
+	return r.activeCoreSchemasLocked(filter)
+}
+
+func pinnedNameSet(pinned []string) map[string]struct{} {
+	if len(pinned) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(pinned))
+	for _, name := range pinned {
+		if name != "" {
+			set[name] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
+}
+
+func (r *Registry) coreWithPinnedFilterLocked(readOnly bool, pinned map[string]struct{}) func(Tool) bool {
+	return func(t Tool) bool {
+		if readOnly && !t.ReadOnly {
+			return false
+		}
+		if !t.Extended && !t.DynamicOnly {
+			return true
+		}
+		if _, ok := pinned[t.Schema.Name]; !ok {
+			return false
+		}
+		if r.dynamicMode {
+			return r.active[t.Schema.Name]
+		}
+		return !t.DynamicOnly
+	}
 }
 
 func (r *Registry) allowInProfileLocked(t Tool) bool {

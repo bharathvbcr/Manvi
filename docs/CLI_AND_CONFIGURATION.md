@@ -390,6 +390,17 @@ one JSON object (`{"ANTHROPIC_API_KEY":"..."}`, at most 16 KiB) on an inherited
 pipe descriptor named by `MANVI_CREDENTIAL_FD`; Manvi reads it once at start,
 keeps it in memory only, and exits non-zero without echoing it if it is malformed.
 `manvi account exec --no-fallback --credential-fd -- manvi ...` (or `anthropic-account exec ...`, the same code) does this.
+For per-VM ephemeral credential brokers on Unix, host launchers should prefer an
+inherited pre-connected Unix socketpair descriptor via `MANVI_CRED_BROKER_FD`
+(`>= 3`). Manvi sets `FD_CLOEXEC` on the inherited descriptor, verifies
+`FD_CLOEXEC` on the duplicated connection, closes the raw descriptor, and unsets
+all six `MANVI_CRED_BROKER_*` and `WAYLODE_CRED_BROKER_*` variables at startup
+so no child process inherits either the descriptor or the variables. Legacy
+filesystem socket-path handoff (`MANVI_CRED_BROKER_SOCKET` /
+`MANVI_CRED_BROKER_TOKEN` and their `WAYLODE_CRED_BROKER_*` aliases) is
+deprecated because same-UID children can dial a discovered filesystem socket;
+when both are set, `MANVI_CRED_BROKER_FD` takes precedence, and setting
+`MANVI_CRED_BROKER_FD_ONLY=1` rejects socket-path handoff altogether.
 `manvi/childenv` owns the rule, and `TestNoChildInheritsThisProcessEnvironment`
 fails on any production spawn site that does not assign an environment, or that
 reads `os.Environ()` outside that package.

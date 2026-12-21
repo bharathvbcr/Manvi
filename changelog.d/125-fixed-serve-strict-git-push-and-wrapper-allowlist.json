@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "serve"
+  ],
+  "summary": "manvi serve command policy now enforces strict allowlists for git global options (including --attr-source), git -c/--config-env keys on push, and git push flags, scans all preceding git global options for dynamic tokens, and unwraps setsid and xargs fail-closed with diagnostic refusal messages naming the rejected flag, config key, or wrapper."
+}

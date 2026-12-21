@@ -43,7 +43,8 @@ const (
 
 // CapabilitySpec describes a bounded CLI help probe that verifies an external
 // harness binary exposes required non-interactive, model, and local-endpoint
-// flags before any episode runs.
+// flags before any episode runs, and discovers optional structured telemetry,
+// step-ceiling, and sampling flags supported by the installed CLI version.
 type CapabilitySpec struct {
 	// HelpArgs are passed to the binary during Probe (e.g. {"run", "--help"}
 	// or {"--help"}). Defaults to {"--help"} when empty.
@@ -52,6 +53,35 @@ type CapabilitySpec struct {
 	// Each group is a list of acceptable aliases; at least one alias per group
 	// must match as a CLI flag token.
 	RequiredTokens [][]string
+	// OptionalTokens maps logical capability keys (e.g. "json_output",
+	// "max_steps", "temperature", "top_p", "seed") to ordered candidate CLI
+	// flag tokens. The first token in each slice that appears in help output is
+	// recorded in ProbedCapabilities.
+	OptionalTokens map[string][]string
+}
+
+// ProbedCapabilities holds optional CLI flags discovered from a binary's help
+// output during capability probing.
+type ProbedCapabilities struct {
+	Flags map[string]string `json:"flags,omitempty"`
+}
+
+// Flag returns the probed CLI flag token for a logical capability key.
+func (p ProbedCapabilities) Flag(capability string) (string, bool) {
+	if len(p.Flags) == 0 {
+		return "", false
+	}
+	v, ok := p.Flags[capability]
+	return v, ok && v != ""
+}
+
+// ParameterParity records which requested benchmark parameters (such as
+// json_output, max_steps, temperature, top_p, seed, base_url) were forwarded to
+// the harness versus dropped because the peer CLI does not expose a matching
+// flag or configuration field.
+type ParameterParity struct {
+	Forwarded   []string `json:"forwarded,omitempty"`
+	Unsupported []string `json:"unsupported,omitempty"`
 }
 
 // DriverProbe records whether a harness driver can run on the current host.
@@ -62,6 +92,8 @@ type DriverProbe struct {
 	// is stamped as protocol.harness_version on every episode it runs.
 	Version string `json:"version,omitempty"`
 	Reason  string `json:"reason,omitempty"`
+	// Capabilities records optional CLI flags discovered during help probing.
+	Capabilities map[string]string `json:"capabilities,omitempty"`
 }
 
 // EpisodeRequest describes a single isolated task episode to execute.
@@ -141,6 +173,9 @@ type DriverOutcome struct {
 	// local model-server timeout with zero generated output. External harness
 	// drivers leave this false so subprocess timeouts are always scored as failures.
 	StarvedServing bool
+	// ParameterParity discloses which requested episode parameters were
+	// forwarded to the harness versus unsupported by the harness CLI.
+	ParameterParity *ParameterParity
 }
 
 // newMissingDriverOutcome returns a DriverOutcome with all seven optional
@@ -227,6 +262,9 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 	case "codex":
 		return &CodexDriver{Binary: pick(os.Getenv("MANVIBENCH_CODEX_BIN"), "codex")}, nil
 	case "opencode":
+		// opencode-ai v1.19.6 configures custom local OpenAI-compatible
+		// endpoints via OPENCODE_CONFIG_CONTENT rather than a --base-url CLI
+		// flag.
 		return &GenericCLIDriver{
 			DriverName: "opencode",
 			Binary:     pick(os.Getenv("MANVIBENCH_OPENCODE_BIN"), "opencode"),
@@ -234,27 +272,44 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 				HelpArgs: []string{"run", "--help"},
 				RequiredTokens: [][]string{
 					{"--model", "-m"},
-					{"--base-url"},
+				},
+				OptionalTokens: map[string][]string{
+					"json_output": {"--format", "--output-format", "--json"},
+					"max_steps":   {"--max-steps", "--max-turns"},
+					"temperature": {"--temperature"},
+					"top_p":       {"--top-p"},
+					"seed":        {"--seed"},
 				},
 			},
-			BuildArgs: func(req EpisodeRequest, prompt string) []string {
+			BuildArgsWithCaps: func(req EpisodeRequest, prompt string, caps ProbedCapabilities) ([]string, *ParameterParity) {
 				args := []string{"run"}
+				baseURL := effectiveLocalBaseURL(req)
 				if req.Model != "" {
-					args = append(args, "--model", req.Model)
+					model := req.Model
+					if baseURL != "" && !strings.Contains(model, "/") {
+						model = "local/" + model
+					}
+					args = append(args, "--model", model)
 				}
-				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
-					args = append(args, "--base-url", baseURL)
-				}
-				return append(args, "--", prompt)
+				var parity *ParameterParity
+				args, parity = appendProbedPeerFlags(args, req, caps, nil)
+				return append(args, "--", prompt), parity
 			},
 			BuildEnv: func(req EpisodeRequest) []string {
 				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
-					return []string{"OPENAI_BASE_URL=" + baseURL}
+					env := []string{"OPENAI_BASE_URL=" + baseURL}
+					if cfgJSON, err := buildOpencodeConfigContent(baseURL, req.Model); err == nil && cfgJSON != "" {
+						env = append(env, "OPENCODE_CONFIG_CONTENT="+cfgJSON)
+					}
+					return env
 				}
 				return nil
 			},
 		}, nil
 	case "openhands":
+		// OpenHands headless mode receives local OpenAI-compatible endpoint and
+		// model wiring via LLM_BASE_URL and LLM_MODEL environment variables
+		// rather than --base-url / --model CLI flags.
 		return &GenericCLIDriver{
 			DriverName: "openhands",
 			Binary:     pick(os.Getenv("MANVIBENCH_OPENHANDS_BIN"), "openhands"),
@@ -262,29 +317,38 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 				HelpArgs: []string{"--help"},
 				RequiredTokens: [][]string{
 					{"--headless"},
-					{"--model"},
-					{"--base-url"},
-					{"--task"},
+					{"--task", "-t"},
+				},
+				OptionalTokens: map[string][]string{
+					"json_output": {"--json", "--output-format", "--format"},
+					"max_steps":   {"--max-iterations", "--max-steps"},
+					"temperature": {"--temperature", "--llm-temperature"},
+					"top_p":       {"--top-p", "--llm-top-p"},
+					"seed":        {"--seed", "--llm-seed"},
 				},
 			},
-			BuildArgs: func(req EpisodeRequest, prompt string) []string {
+			BuildArgsWithCaps: func(req EpisodeRequest, prompt string, caps ProbedCapabilities) ([]string, *ParameterParity) {
 				args := []string{"--headless"}
-				if req.Model != "" {
-					args = append(args, "--model", req.Model)
-				}
-				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
-					args = append(args, "--base-url", baseURL)
-				}
-				return append(args, "--task="+prompt)
+				var parity *ParameterParity
+				args, parity = appendProbedPeerFlags(args, req, caps, nil)
+				return append(args, "--task="+prompt), parity
 			},
 			BuildEnv: func(req EpisodeRequest) []string {
-				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
-					return []string{
-						"LLM_BASE_URL=" + baseURL,
-						"OPENAI_BASE_URL=" + baseURL,
-					}
+				baseURL := effectiveLocalBaseURL(req)
+				var env []string
+				if baseURL != "" {
+					env = append(env,
+						"LLM_BASE_URL="+baseURL,
+						"OPENAI_BASE_URL="+baseURL,
+					)
 				}
-				return nil
+				if model := strings.TrimSpace(req.Model); model != "" {
+					if baseURL != "" && !strings.Contains(model, "/") {
+						model = "openai/" + model
+					}
+					env = append(env, "LLM_MODEL="+model)
+				}
+				return env
 			},
 		}, nil
 	case "swe-agent":
@@ -297,9 +361,17 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 					{"--agent.model.name"},
 					{"--agent.model.api_base"},
 					{"--problem_statement.text"},
+					{"--env.repo.path"},
+				},
+				OptionalTokens: map[string][]string{
+					"json_output": {"--output_format", "--output-format", "--json"},
+					"max_steps":   {"--agent.model.per_instance_call_limit", "--max_steps", "--max-steps"},
+					"temperature": {"--agent.model.temperature", "--temperature"},
+					"top_p":       {"--agent.model.top_p", "--top-p"},
+					"seed":        {"--agent.model.seed", "--seed"},
 				},
 			},
-			BuildArgs: func(req EpisodeRequest, prompt string) []string {
+			BuildArgsWithCaps: func(req EpisodeRequest, prompt string, caps ProbedCapabilities) ([]string, *ParameterParity) {
 				args := []string{"run"}
 				if req.Model != "" {
 					args = append(args, "--agent.model.name", req.Model)
@@ -307,7 +379,12 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
 					args = append(args, "--agent.model.api_base", baseURL)
 				}
-				return append(args, "--problem_statement.text="+prompt)
+				if ws := strings.TrimSpace(req.SandboxDir); ws != "" {
+					args = append(args, "--env.repo.path="+ws)
+				}
+				var parity *ParameterParity
+				args, parity = appendProbedPeerFlags(args, req, caps, nil)
+				return append(args, "--problem_statement.text="+prompt), parity
 			},
 			BuildEnv: func(req EpisodeRequest) []string {
 				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
@@ -334,8 +411,15 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 					{"--openai-api-base"},
 					{"--message"},
 				},
+				OptionalTokens: map[string][]string{
+					"json_output": {"--json", "--output-format"},
+					"max_steps":   {"--max-steps", "--max-turns"},
+					"temperature": {"--temperature"},
+					"top_p":       {"--top-p"},
+					"seed":        {"--seed"},
+				},
 			},
-			BuildArgs: func(req EpisodeRequest, prompt string) []string {
+			BuildArgsWithCaps: func(req EpisodeRequest, prompt string, caps ProbedCapabilities) ([]string, *ParameterParity) {
 				args := []string{"--yes-always", "--no-auto-commits"}
 				baseURL := effectiveLocalBaseURL(req)
 				if baseURL != "" {
@@ -354,7 +438,9 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 					}
 					args = append(args, "--model", model)
 				}
-				return append(args, "--message="+prompt)
+				var parity *ParameterParity
+				args, parity = appendProbedPeerFlags(args, req, caps, nil)
+				return append(args, "--message="+prompt), parity
 			},
 			BuildEnv: func(req EpisodeRequest) []string {
 				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
@@ -373,9 +459,10 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 		}, nil
 	case "pi":
 		// Flags checked against @mariozechner/pi-coding-agent 0.73.1 --help:
-		// --print/-p, --provider, --model, --version/-v. Local OpenAI-compatible
-		// endpoints are configured via --provider local with an ephemeral
-		// models.json under PI_CODING_AGENT_DIR plus OPENAI_BASE_URL/OPENAI_API_BASE.
+		// --print/-p, --provider, --model, --mode, --version/-v. Local
+		// OpenAI-compatible endpoints are configured via --provider local with
+		// an ephemeral models.json under PI_CODING_AGENT_DIR plus
+		// OPENAI_BASE_URL/OPENAI_API_BASE.
 		return &GenericCLIDriver{
 			DriverName: "pi",
 			Binary:     pick(os.Getenv("MANVIBENCH_PI_BIN"), "pi"),
@@ -386,16 +473,34 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 					{"--provider"},
 					{"--model"},
 				},
+				OptionalTokens: map[string][]string{
+					"json_output": {"--mode", "--json", "--output-format"},
+					"max_steps":   {"--max-steps", "--max-turns"},
+					"temperature": {"--temperature"},
+					"top_p":       {"--top-p"},
+					"seed":        {"--seed"},
+				},
 			},
-			BuildArgs: func(req EpisodeRequest, prompt string) []string {
+			BuildArgsWithCaps: func(req EpisodeRequest, prompt string, caps ProbedCapabilities) ([]string, *ParameterParity) {
 				args := []string{"--print"}
-				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
+				baseURL := effectiveLocalBaseURL(req)
+				if baseURL != "" {
 					args = append(args, "--provider", "local")
 				}
 				if req.Model != "" {
 					args = append(args, "--model", req.Model)
 				}
-				return append(args, prompt)
+				var cfgForwarded map[string]bool
+				if baseURL != "" && strings.TrimSpace(req.PrivateTmpDir) != "" {
+					cfgForwarded = map[string]bool{
+						"temperature": true,
+						"top_p":       true,
+						"seed":        true,
+					}
+				}
+				var parity *ParameterParity
+				args, parity = appendProbedPeerFlags(args, req, caps, cfgForwarded)
+				return append(args, prompt), parity
 			},
 			BuildEnv: func(req EpisodeRequest) []string {
 				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
@@ -404,7 +509,7 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 						"OPENAI_BASE_URL=" + baseURL,
 						"PI_OFFLINE=1",
 					}
-					if cfgDir, err := writePiLocalConfig(req.PrivateTmpDir, baseURL, req.Model); err == nil && cfgDir != "" {
+					if cfgDir, err := writePiLocalConfig(req.PrivateTmpDir, baseURL, req.Model, req.Temperature, req.TopP, req.Seed); err == nil && cfgDir != "" {
 						env = append(env, "PI_CODING_AGENT_DIR="+cfgDir)
 					}
 					return env
@@ -1015,6 +1120,47 @@ func (d *ClaudeDriver) Probe(ctx context.Context) DriverProbe {
 	return probeBinary(ctx, d.Binary, "claude")
 }
 
+func claudeDriverOptions(bin, absSandbox string, req EpisodeRequest) (codingagent.Options, *ParameterParity) {
+	maxTurns := req.MaxSteps
+	if maxTurns > codingagent.MaxClaudeTurnsBound {
+		maxTurns = codingagent.MaxClaudeTurnsBound
+	}
+	baseURL := effectiveLocalBaseURL(req)
+	opts := codingagent.Options{
+		Provider:    "claude",
+		Program:     bin,
+		Cwd:         absSandbox,
+		Mode:        "preapproved",
+		MaxTurns:    maxTurns,
+		Model:       req.Model,
+		BaseURL:     baseURL,
+		Temperature: req.Temperature,
+		TopP:        req.TopP,
+		Seed:        req.Seed,
+	}
+	parity := &ParameterParity{
+		Forwarded: []string{"json_output"},
+	}
+	if req.MaxSteps > 0 {
+		parity.Forwarded = append(parity.Forwarded, "max_steps")
+	}
+	if baseURL != "" {
+		parity.Forwarded = append(parity.Forwarded, "base_url")
+	}
+	if req.Temperature != nil {
+		parity.Unsupported = append(parity.Unsupported, "temperature")
+	}
+	if req.TopP != nil {
+		parity.Unsupported = append(parity.Unsupported, "top_p")
+	}
+	if req.Seed != nil {
+		parity.Unsupported = append(parity.Unsupported, "seed")
+	}
+	slices.Sort(parity.Forwarded)
+	slices.Sort(parity.Unsupported)
+	return opts, parity
+}
+
 func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
 	bin, err := resolveBinary(d.Binary, "claude")
 	if err != nil {
@@ -1027,20 +1173,30 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 	epCtx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
 
-	maxTurns := req.MaxSteps
-	if maxTurns > codingagent.MaxClaudeTurnsBound {
-		maxTurns = codingagent.MaxClaudeTurnsBound
+	opts, parity := claudeDriverOptions(bin, absSandbox, req)
+
+	var (
+		proxy *accountingProxy
+	)
+	if upstream := effectiveLocalBaseURL(req); upstream != "" {
+		proxy, err = startAccountingProxy(epCtx, accountingProxyConfig{
+			UpstreamBaseURL: upstream,
+			MaxSteps:        req.MaxSteps,
+			Temperature:     req.Temperature,
+			Seed:            req.Seed,
+			TopP:            req.TopP,
+		})
+		if err != nil {
+			return DriverOutcome{}, fmt.Errorf("harness claude: %w", err)
+		}
+		defer func() { _ = proxy.Close() }()
+		proxyURL := proxy.URL()
+		opts.BaseURL = proxyURL
+		opts.ExtraEnv = []string{"ANTHROPIC_BASE_URL=" + proxyURL}
 	}
 
 	started := time.Now()
-	sess, err := codingagent.StartClaude(epCtx, codingagent.Options{
-		Provider: "claude",
-		Program:  bin,
-		Cwd:      absSandbox,
-		Mode:     "preapproved",
-		MaxTurns: maxTurns,
-		Model:    req.Model,
-	})
+	sess, err := codingagent.StartClaude(epCtx, opts)
 	if err != nil {
 		out := newMissingDriverOutcome()
 		out.WallS = round1(time.Since(started).Seconds())
@@ -1048,6 +1204,8 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		out.Finished = false
 		out.StopReason = "start_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		out.ParameterParity = parity
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 	defer func() { _, _ = sess.Close() }()
@@ -1060,6 +1218,8 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		out.Finished = false
 		out.StopReason = "init_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		out.ParameterParity = parity
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 
@@ -1071,10 +1231,18 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		out.Finished = false
 		out.StopReason = "turn_start_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		out.ParameterParity = parity
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 
-	return drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
+	out, err := drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
+	out.ParameterParity = parity
+	if err != nil {
+		return out, err
+	}
+	proxy.MergeInto(&out)
+	return out, nil
 }
 
 // CodexDriver reuses Manvi's managed codingagent.Codex adapter with
@@ -1091,6 +1259,43 @@ func (d *CodexDriver) Probe(ctx context.Context) DriverProbe {
 	return probeBinary(ctx, d.Binary, "codex")
 }
 
+func codexDriverOptions(bin, absSandbox string, req EpisodeRequest) (codingagent.Options, *ParameterParity) {
+	baseURL := effectiveLocalBaseURL(req)
+	opts := codingagent.Options{
+		Provider:    "codex",
+		Program:     bin,
+		Cwd:         absSandbox,
+		Mode:        "preapproved",
+		MaxTurns:    req.MaxSteps,
+		Model:       req.Model,
+		BaseURL:     baseURL,
+		Temperature: req.Temperature,
+		TopP:        req.TopP,
+		Seed:        req.Seed,
+	}
+	parity := &ParameterParity{
+		Forwarded: []string{"json_output"},
+	}
+	if req.MaxSteps > 0 {
+		parity.Forwarded = append(parity.Forwarded, "max_steps")
+	}
+	if baseURL != "" {
+		parity.Forwarded = append(parity.Forwarded, "base_url")
+	}
+	if req.Temperature != nil {
+		parity.Unsupported = append(parity.Unsupported, "temperature")
+	}
+	if req.TopP != nil {
+		parity.Unsupported = append(parity.Unsupported, "top_p")
+	}
+	if req.Seed != nil {
+		parity.Unsupported = append(parity.Unsupported, "seed")
+	}
+	slices.Sort(parity.Forwarded)
+	slices.Sort(parity.Unsupported)
+	return opts, parity
+}
+
 func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
 	bin, err := resolveBinary(d.Binary, "codex")
 	if err != nil {
@@ -1103,14 +1308,33 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 	epCtx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
 
+	opts, parity := codexDriverOptions(bin, absSandbox, req)
+
+	var (
+		proxy *accountingProxy
+	)
+	if upstream := effectiveLocalBaseURL(req); upstream != "" {
+		proxy, err = startAccountingProxy(epCtx, accountingProxyConfig{
+			UpstreamBaseURL: upstream,
+			MaxSteps:        req.MaxSteps,
+			Temperature:     req.Temperature,
+			Seed:            req.Seed,
+			TopP:            req.TopP,
+		})
+		if err != nil {
+			return DriverOutcome{}, fmt.Errorf("harness codex: %w", err)
+		}
+		defer func() { _ = proxy.Close() }()
+		proxyURL := proxy.URL()
+		opts.BaseURL = proxyURL
+		opts.ExtraEnv = []string{
+			"OPENAI_BASE_URL=" + proxyURL,
+			"OPENAI_API_BASE=" + proxyURL,
+		}
+	}
+
 	started := time.Now()
-	sess, err := codingagent.StartCodex(epCtx, codingagent.Options{
-		Provider: "codex",
-		Program:  bin,
-		Cwd:      absSandbox,
-		Mode:     "preapproved",
-		Model:    req.Model,
-	})
+	sess, err := codingagent.StartCodex(epCtx, opts)
 	if err != nil {
 		out := newMissingDriverOutcome()
 		out.WallS = round1(time.Since(started).Seconds())
@@ -1118,6 +1342,8 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 		out.Finished = false
 		out.StopReason = "start_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		out.ParameterParity = parity
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 	defer func() { _, _ = sess.Close() }()
@@ -1130,6 +1356,8 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 		out.Finished = false
 		out.StopReason = "init_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		out.ParameterParity = parity
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 
@@ -1141,10 +1369,18 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 		out.Finished = false
 		out.StopReason = "turn_start_error"
 		out.Errors = []string{truncateErr(err.Error())}
+		out.ParameterParity = parity
+		proxy.MergeInto(&out)
 		return out, nil
 	}
 
-	return drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
+	out, err := drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
+	out.ParameterParity = parity
+	if err != nil {
+		return out, err
+	}
+	proxy.MergeInto(&out)
+	return out, nil
 }
 
 func drainManagedSession(
@@ -1317,6 +1553,10 @@ type GenericCLIDriver struct {
 	DriverName string
 	Binary     string
 	BuildArgs  func(req EpisodeRequest, prompt string) []string
+	// BuildArgsWithCaps, when set, builds CLI arguments using the optional
+	// flags discovered by Capability probing and returns effective parameter
+	// parity metadata for the episode.
+	BuildArgsWithCaps func(req EpisodeRequest, prompt string, caps ProbedCapabilities) ([]string, *ParameterParity)
 	// BuildEnv optionally supplies non-credential environment overrides (such as
 	// local endpoint base URLs) layered on top of childenv.Inherit(). Any key
 	// listed in childenv.Withheld() is dropped so paid provider API keys are
@@ -1344,13 +1584,17 @@ func (d *GenericCLIDriver) Probe(ctx context.Context) DriverProbe {
 		return probe
 	}
 	if d.Capability != nil {
-		if err := probeCapabilities(ctx, probe.Binary, *d.Capability); err != nil {
+		caps, err := probeCapabilities(ctx, probe.Binary, *d.Capability)
+		if err != nil {
 			return DriverProbe{
 				Available: false,
 				Binary:    probe.Binary,
 				Version:   probe.Version,
 				Reason:    err.Error(),
 			}
+		}
+		if len(caps.Flags) > 0 {
+			probe.Capabilities = caps.Flags
 		}
 	}
 	return probe
@@ -1364,15 +1608,40 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 	if err != nil {
 		return DriverOutcome{}, err
 	}
+	var caps ProbedCapabilities
 	if d.Capability != nil {
-		if err := probeCapabilities(ctx, bin, *d.Capability); err != nil {
+		caps, err = probeCapabilities(ctx, bin, *d.Capability)
+		if err != nil {
 			return DriverOutcome{}, fmt.Errorf("harness %s: %w", d.DriverName, err)
 		}
 	}
-	prompt := buildExternalPrompt(req.Task)
-	var args []string
-	if d.BuildArgs != nil {
-		args = d.BuildArgs(req, prompt)
+	proxyReq := req
+	var proxy *accountingProxy
+	if upstream := effectiveLocalBaseURL(req); upstream != "" {
+		proxy, err = startAccountingProxy(ctx, accountingProxyConfig{
+			UpstreamBaseURL: upstream,
+			MaxSteps:        req.MaxSteps,
+			Temperature:     req.Temperature,
+			Seed:            req.Seed,
+			TopP:            req.TopP,
+		})
+		if err != nil {
+			return DriverOutcome{}, fmt.Errorf("harness %s: %w", d.DriverName, err)
+		}
+		defer func() { _ = proxy.Close() }()
+		proxyReq.BaseURL = proxy.URL()
+		proxyReq.ResolvedLocal.BaseURL = proxy.URL()
+	}
+
+	prompt := buildExternalPrompt(proxyReq.Task)
+	var (
+		args   []string
+		parity *ParameterParity
+	)
+	if d.BuildArgsWithCaps != nil {
+		args, parity = d.BuildArgsWithCaps(proxyReq, prompt, caps)
+	} else if d.BuildArgs != nil {
+		args = d.BuildArgs(proxyReq, prompt)
 	} else {
 		args = []string{prompt}
 	}
@@ -1383,11 +1652,14 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 	// childenv.Inherit() with withheld keys filtered out.
 	var env []string
 	if d.BuildEnv != nil {
-		if extra := d.BuildEnv(req); len(extra) > 0 {
+		if extra := d.BuildEnv(proxyReq); len(extra) > 0 {
 			env = mergeNonCredentialEnv(childenv.Inherit(), extra)
 		}
 	}
-	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
+	res := runSubprocessWithEnv(ctx, bin, args, proxyReq.SandboxDir, proxyReq.Timeout, env)
+	if proxy != nil {
+		_ = proxy.Close()
+	}
 	out := newMissingDriverOutcome()
 	out.WallS = res.wallS
 	out.ExitCode = res.exitCode
@@ -1395,20 +1667,89 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 	out.StopReason = res.stopReason
 	out.Model = req.Model
 	out.RawOutput = res.stdout
+	out.ParameterParity = parity
 	if res.errMsg != "" {
 		out.Errors = append(out.Errors, res.errMsg)
 	}
-	parseGenericCLIMetrics(res.stdout, res.stderr, &out)
+	proxy.MergeInto(&out)
+	parsed := newMissingDriverOutcome()
+	parseGenericCLIMetrics(res.stdout, res.stderr, &parsed)
+	mergeFallbackOutcome(&out, parsed)
 	return out, nil
 }
 
+// appendProbedPeerFlags appends probed optional telemetry, step-ceiling, and
+// sampling flags to args and returns a ParameterParity summary disclosing which
+// requested parameters were forwarded vs unsupported.
+func appendProbedPeerFlags(args []string, req EpisodeRequest, caps ProbedCapabilities, configForwarded map[string]bool) ([]string, *ParameterParity) {
+	parity := &ParameterParity{}
+	if effectiveLocalBaseURL(req) != "" {
+		parity.Forwarded = append(parity.Forwarded, "base_url")
+	}
+	if flag, ok := caps.Flag("json_output"); ok {
+		if flag == "--json" {
+			args = append(args, "--json")
+		} else {
+			args = append(args, flag, "json")
+		}
+		parity.Forwarded = append(parity.Forwarded, "json_output")
+	} else {
+		parity.Unsupported = append(parity.Unsupported, "json_output")
+	}
+	if req.MaxSteps > 0 {
+		if flag, ok := caps.Flag("max_steps"); ok {
+			args = append(args, flag, strconv.Itoa(req.MaxSteps))
+			parity.Forwarded = append(parity.Forwarded, "max_steps")
+		} else if configForwarded["max_steps"] {
+			parity.Forwarded = append(parity.Forwarded, "max_steps")
+		} else {
+			parity.Unsupported = append(parity.Unsupported, "max_steps")
+		}
+	}
+	if req.Temperature != nil {
+		if flag, ok := caps.Flag("temperature"); ok {
+			args = append(args, flag, strconv.FormatFloat(*req.Temperature, 'g', -1, 64))
+			parity.Forwarded = append(parity.Forwarded, "temperature")
+		} else if configForwarded["temperature"] {
+			parity.Forwarded = append(parity.Forwarded, "temperature")
+		} else {
+			parity.Unsupported = append(parity.Unsupported, "temperature")
+		}
+	}
+	if req.TopP != nil {
+		if flag, ok := caps.Flag("top_p"); ok {
+			args = append(args, flag, strconv.FormatFloat(*req.TopP, 'g', -1, 64))
+			parity.Forwarded = append(parity.Forwarded, "top_p")
+		} else if configForwarded["top_p"] {
+			parity.Forwarded = append(parity.Forwarded, "top_p")
+		} else {
+			parity.Unsupported = append(parity.Unsupported, "top_p")
+		}
+	}
+	if req.Seed != nil {
+		if flag, ok := caps.Flag("seed"); ok {
+			args = append(args, flag, strconv.Itoa(*req.Seed))
+			parity.Forwarded = append(parity.Forwarded, "seed")
+		} else if configForwarded["seed"] {
+			parity.Forwarded = append(parity.Forwarded, "seed")
+		} else {
+			parity.Unsupported = append(parity.Unsupported, "seed")
+		}
+	}
+	slices.Sort(parity.Forwarded)
+	slices.Sort(parity.Unsupported)
+	return args, parity
+}
+
 var (
-	aiderTokensRe = regexp.MustCompile(`(?i)tokens:\s*([0-9][0-9.,]*[km]?)\s+sent,\s*([0-9][0-9.,]*[km]?)\s+received`)
-	aiderCostRe   = regexp.MustCompile(`(?i)cost:[^\n]*\$([0-9]+(?:\.[0-9]+)?)\s+session`)
-	aiderMsgCost  = regexp.MustCompile(`(?i)cost:\s*\$([0-9]+(?:\.[0-9]+)?)`)
-	textPromptRe  = regexp.MustCompile(`(?i)(?:prompt|input)[ _]tokens\s*[:=]\s*([0-9][0-9.,]*[km]?)`)
-	textOutputRe  = regexp.MustCompile(`(?i)output[ _]tokens\s*[:=]\s*([0-9][0-9.,]*[km]?)`)
-	textStepsRe   = regexp.MustCompile(`(?i)\b(?:steps|turns|num_turns)\s*[:=]\s*([0-9]+)`)
+	aiderTokensRe    = regexp.MustCompile(`(?i)tokens:\s*([0-9][0-9.,]*[km]?)\s+sent,\s*([0-9][0-9.,]*[km]?)\s+received`)
+	aiderCostRe      = regexp.MustCompile(`(?i)cost:[^\n]*\$([0-9]+(?:\.[0-9]+)?)\s+session`)
+	aiderMsgCost     = regexp.MustCompile(`(?i)cost:\s*\$([0-9]+(?:\.[0-9]+)?)`)
+	textPromptRe     = regexp.MustCompile(`(?i)(?:prompt|input)[ _]tokens\s*[:=]\s*([0-9][0-9.,]*[km]?)`)
+	textOutputRe     = regexp.MustCompile(`(?i)output[ _]tokens\s*[:=]\s*([0-9][0-9.,]*[km]?)`)
+	textStepsRe      = regexp.MustCompile(`(?i)\b(?:steps|turns|num_turns)\s*[:=]\s*([0-9]+)`)
+	textToolCallsRe  = regexp.MustCompile(`(?i)\btool[ _]calls?\s*[:=]\s*([0-9]+)`)
+	textToolErrorsRe = regexp.MustCompile(`(?i)\btool[ _]errors?\s*[:=]\s*([0-9]+)`)
 )
 
 func parseScaledTokenCount(raw string) (int, bool) {
@@ -1432,10 +1773,11 @@ func parseScaledTokenCount(raw string) (int, bool) {
 	return int(v*mult + 0.5), true
 }
 
-// parseGenericCLIMetrics extracts available token, step, and cost telemetry
-// from stdout/stderr emitted by generic external CLIs (such as aider or pi).
-// Any metric not observed in the output remains marked *Missing so episode rows
-// distinguish unrecorded telemetry (JSON null) from a measured zero.
+// parseGenericCLIMetrics extracts available token, step, tool-call, tool-error,
+// and cost telemetry from stdout/stderr emitted by generic external CLIs (such
+// as aider, pi, opencode, openhands, or swe-agent). Any metric not observed in
+// the output remains marked *Missing so episode rows distinguish unrecorded
+// telemetry (JSON null) from a measured zero.
 func parseGenericCLIMetrics(stdout, stderr string, out *DriverOutcome) {
 	combined := stdout
 	if stderr != "" {
@@ -1448,7 +1790,22 @@ func parseGenericCLIMetrics(stdout, stderr string, out *DriverOutcome) {
 		return
 	}
 
-	// 1. Check for JSON/NDJSON telemetry lines.
+	// 1. Check for JSON/NDJSON telemetry lines, tracking both explicit summary
+	// fields and per-event tool/step/usage accumulators.
+	var (
+		evPromptTokens   int
+		evOutputTokens   int
+		evSteps          int
+		evToolCalls      int
+		evToolErrors     int
+		evCostUSD        float64
+		sawEvPrompt      bool
+		sawEvOutput      bool
+		sawEvSteps       bool
+		sawEvToolCalls   bool
+		sawEvToolResults bool
+		sawEvCost        bool
+	)
 	scanner := bufio.NewScanner(strings.NewReader(combined))
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -1460,10 +1817,105 @@ func parseGenericCLIMetrics(stdout, stderr string, out *DriverOutcome) {
 		if err := json.Unmarshal([]byte(line), &obj); err != nil {
 			continue
 		}
-		applyJSONMetrics(obj, out)
-		if usage, ok := obj["usage"].(map[string]any); ok {
-			applyJSONMetrics(usage, out)
+		evType := strings.ToLower(strings.TrimSpace(firstJSONString(obj, "type", "event", "kind")))
+
+		// Count tool-call and tool-error events in NDJSON streams.
+		switch evType {
+		case "tool_use", "tool_call", "tool_start", "tool_execution_start", "tool.call":
+			sawEvToolCalls = true
+			evToolCalls++
+			if part, ok := obj["part"].(map[string]any); ok {
+				if state, ok := part["state"].(map[string]any); ok {
+					st := strings.ToLower(strings.TrimSpace(asString(state["status"])))
+					if st != "" {
+						sawEvToolResults = true
+						if st == "error" || st == "failed" || st == "denied" {
+							evToolErrors++
+						}
+					}
+				}
+			}
+		case "tool_result", "tool_execution_end", "tool_end", "tool.result", "tool_error", "observation":
+			sawEvToolResults = true
+			if isJSONToolErrorEvent(obj, evType) {
+				evToolErrors++
+			}
 		}
+
+		// OpenAI-style assistant message with a tool_calls array.
+		if arr, ok := obj["tool_calls"].([]any); ok && len(arr) > 0 {
+			sawEvToolCalls = true
+			evToolCalls += len(arr)
+		}
+		if msg, ok := obj["message"].(map[string]any); ok {
+			if arr, ok := msg["tool_calls"].([]any); ok && len(arr) > 0 {
+				sawEvToolCalls = true
+				evToolCalls += len(arr)
+			}
+		}
+
+		// Accumulate per-step usage/cost events (e.g. opencode step_finish, pi message_end).
+		isStepEvent := evType == "step_finish" || evType == "turn_end"
+		if evType == "message_end" {
+			if msg, ok := obj["message"].(map[string]any); ok {
+				if strings.EqualFold(strings.TrimSpace(asString(msg["role"])), "assistant") {
+					isStepEvent = true
+				}
+			}
+		}
+		if isStepEvent {
+			sawEvSteps = true
+			evSteps++
+			if pt, ok := extractNestedInt(obj, "prompt_tokens", "input_tokens", "input", "tokens_sent"); ok {
+				evPromptTokens += pt
+				sawEvPrompt = true
+			}
+			if ot, ok := extractNestedInt(obj, "output_tokens", "completion_tokens", "output", "tokens_received"); ok {
+				evOutputTokens += ot
+				sawEvOutput = true
+			}
+			if c, ok := extractNestedCost(obj); ok {
+				evCostUSD += c
+				sawEvCost = true
+			}
+			continue
+		}
+
+		// Summary or standalone metric JSON objects.
+		applyJSONMetrics(obj, out)
+		for _, subKey := range []string{"usage", "tokens", "metrics", "stats", "info"} {
+			if sub, ok := obj[subKey].(map[string]any); ok {
+				applyJSONMetrics(sub, out)
+				if ms, ok := sub["model_stats"].(map[string]any); ok {
+					applyJSONMetrics(ms, out)
+				}
+			}
+		}
+	}
+
+	if out.PromptTokensMissing && sawEvPrompt {
+		out.PromptTokens = evPromptTokens
+		out.PromptTokensMissing = false
+	}
+	if out.OutputTokensMissing && sawEvOutput {
+		out.OutputTokens = evOutputTokens
+		out.OutputTokensMissing = false
+	}
+	if out.StepsMissing && sawEvSteps {
+		out.Steps = evSteps
+		out.StepsMissing = false
+	}
+	if out.ToolCallsMissing && sawEvToolCalls {
+		out.ToolCalls = evToolCalls
+		out.ToolCallsMissing = false
+	}
+	if out.ToolErrorsMissing && sawEvToolResults {
+		out.ToolErrors = evToolErrors
+		out.ToolErrorsMissing = false
+	}
+	if out.CostUSDMissing && sawEvCost {
+		out.CostUSD = evCostUSD
+		out.CostUSDMissing = false
 	}
 
 	// 2. Check for aider-style summary lines: "Tokens: 1.2k sent, 345 received. Cost: $0.01 message, $0.02 session."
@@ -1519,28 +1971,165 @@ func parseGenericCLIMetrics(stdout, stderr string, out *DriverOutcome) {
 			}
 		}
 	}
+	if out.ToolCallsMissing {
+		if m := textToolCallsRe.FindAllStringSubmatch(combined, -1); len(m) > 0 {
+			if tc, err := strconv.Atoi(m[len(m)-1][1]); err == nil && tc >= 0 {
+				out.ToolCalls = tc
+				out.ToolCallsMissing = false
+			}
+		}
+	}
+	if out.ToolErrorsMissing {
+		if m := textToolErrorsRe.FindAllStringSubmatch(combined, -1); len(m) > 0 {
+			if te, err := strconv.Atoi(m[len(m)-1][1]); err == nil && te >= 0 {
+				out.ToolErrors = te
+				out.ToolErrorsMissing = false
+			}
+		}
+	}
+}
+
+func firstJSONString(obj map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := obj[k].(string); ok && strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func isJSONToolErrorEvent(obj map[string]any, evType string) bool {
+	if evType == "tool_error" {
+		return true
+	}
+	for _, k := range []string{"isError", "is_error"} {
+		if b, ok := obj[k].(bool); ok && b {
+			return true
+		}
+	}
+	if errVal, ok := obj["error"]; ok && errVal != nil {
+		switch e := errVal.(type) {
+		case bool:
+			if e {
+				return true
+			}
+		case string:
+			if strings.TrimSpace(e) != "" {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	st := strings.ToLower(strings.TrimSpace(asString(obj["status"])))
+	if st == "error" || st == "failed" || st == "denied" {
+		return true
+	}
+	if ec, ok := obj["exit_code"]; ok && ec != nil {
+		if n, ok := asJSONInt(ec); ok && n != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func asJSONInt(v any) (int, bool) {
+	switch n := v.(type) {
+	case int:
+		return n, true
+	case int64:
+		return int(n), true
+	case float64:
+		if n == float64(int(n)) {
+			return int(n), true
+		}
+		return int(n), true
+	default:
+		return 0, false
+	}
+}
+
+func extractNestedInt(obj map[string]any, keys ...string) (int, bool) {
+	candidates := []map[string]any{obj}
+	for _, k := range []string{"usage", "tokens", "part", "message", "metrics", "stats", "info"} {
+		if sub, ok := obj[k].(map[string]any); ok {
+			candidates = append(candidates, sub)
+			for _, nested := range []string{"usage", "tokens", "model_stats"} {
+				if deep, ok := sub[nested].(map[string]any); ok {
+					candidates = append(candidates, deep)
+				}
+			}
+		}
+	}
+	for _, m := range candidates {
+		for _, k := range keys {
+			if v, ok := m[k]; ok && v != nil {
+				if n, ok := asJSONInt(v); ok && n >= 0 {
+					return n, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func extractNestedCost(obj map[string]any) (float64, bool) {
+	candidates := []map[string]any{obj}
+	for _, k := range []string{"usage", "part", "message", "metrics", "stats", "info"} {
+		if sub, ok := obj[k].(map[string]any); ok {
+			candidates = append(candidates, sub)
+			for _, nested := range []string{"usage", "model_stats"} {
+				if deep, ok := sub[nested].(map[string]any); ok {
+					candidates = append(candidates, deep)
+				}
+			}
+		}
+	}
+	for _, m := range candidates {
+		for _, k := range []string{"total_cost_usd", "cost_usd", "accumulated_cost", "instance_cost", "cost"} {
+			v, ok := m[k]
+			if !ok || v == nil {
+				continue
+			}
+			if c, ok := asFiniteFloat(v); ok && c >= 0 {
+				return c, true
+			}
+			if cm, ok := v.(map[string]any); ok {
+				if c, ok := asFiniteFloat(cm["total"]); ok && c >= 0 {
+					return c, true
+				}
+			}
+		}
+	}
+	return 0, false
 }
 
 func applyJSONMetrics(obj map[string]any, out *DriverOutcome) {
-	for _, key := range []string{"prompt_tokens", "input_tokens"} {
+	for _, key := range []string{"prompt_tokens", "input_tokens", "tokens_sent"} {
 		if v, ok := obj[key]; ok && v != nil {
-			out.PromptTokens = asInt(v)
-			out.PromptTokensMissing = false
+			if n, ok := asJSONInt(v); ok && n >= 0 {
+				out.PromptTokens = n
+				out.PromptTokensMissing = false
+			}
 		}
 	}
-	for _, key := range []string{"output_tokens", "completion_tokens"} {
+	for _, key := range []string{"output_tokens", "completion_tokens", "tokens_received"} {
 		if v, ok := obj[key]; ok && v != nil {
-			out.OutputTokens = asInt(v)
-			out.OutputTokensMissing = false
+			if n, ok := asJSONInt(v); ok && n >= 0 {
+				out.OutputTokens = n
+				out.OutputTokensMissing = false
+			}
 		}
 	}
-	for _, key := range []string{"steps", "num_turns", "turns"} {
+	for _, key := range []string{"steps", "num_turns", "turns", "api_calls", "iterations"} {
 		if v, ok := obj[key]; ok && v != nil {
-			out.Steps = asInt(v)
-			out.StepsMissing = false
+			if n, ok := asJSONInt(v); ok && n >= 0 {
+				out.Steps = n
+				out.StepsMissing = false
+			}
 		}
 	}
-	for _, key := range []string{"total_cost_usd", "cost_usd"} {
+	for _, key := range []string{"total_cost_usd", "cost_usd", "accumulated_cost", "instance_cost"} {
 		if v, ok := obj[key]; ok && v != nil {
 			if c, ok := asFiniteFloat(v); ok && c >= 0 {
 				if out.CostUSDMissing || c > out.CostUSD {
@@ -1551,12 +2140,16 @@ func applyJSONMetrics(obj map[string]any, out *DriverOutcome) {
 		}
 	}
 	if v, ok := obj["tool_calls"]; ok && v != nil {
-		out.ToolCalls = asInt(v)
-		out.ToolCallsMissing = false
+		if n, ok := asJSONInt(v); ok && n >= 0 {
+			out.ToolCalls = n
+			out.ToolCallsMissing = false
+		}
 	}
 	if v, ok := obj["tool_errors"]; ok && v != nil {
-		out.ToolErrors = asInt(v)
-		out.ToolErrorsMissing = false
+		if n, ok := asJSONInt(v); ok && n >= 0 {
+			out.ToolErrors = n
+			out.ToolErrorsMissing = false
+		}
 	}
 }
 
@@ -1810,10 +2403,50 @@ func effectiveLocalBaseURL(req EpisodeRequest) string {
 	return strings.TrimSpace(req.ResolvedLocal.BaseURL)
 }
 
+// buildOpencodeConfigContent returns the JSON payload for OPENCODE_CONFIG_CONTENT
+// configuring an OpenAI-compatible "local" provider pointing at baseURL so
+// opencode-ai v1.19.6+ targets the local endpoint without a --base-url CLI flag.
+func buildOpencodeConfigContent(baseURL, model string) (string, error) {
+	url := strings.TrimSpace(baseURL)
+	if url == "" {
+		return "", nil
+	}
+	modelID := strings.TrimSpace(model)
+	modelID = strings.TrimPrefix(modelID, "local/")
+	if modelID == "" {
+		modelID = "local"
+	}
+	payload := map[string]any{
+		"$schema": "https://opencode.ai/config.json",
+		"provider": map[string]any{
+			"local": map[string]any{
+				"npm":  "@ai-sdk/openai-compatible",
+				"name": "Local",
+				"options": map[string]any{
+					"baseURL": url,
+					"apiKey":  "local",
+				},
+				"models": map[string]any{
+					modelID: map[string]any{
+						"name": modelID,
+					},
+				},
+			},
+		},
+		"model": "local/" + modelID,
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
 // writePiLocalConfig writes an ephemeral models.json inside <privateTmpDir>/pi-agent
 // so @mariozechner/pi-coding-agent targets the local OpenAI-compatible endpoint
-// without requiring a manual ~/.pi/agent/models.json file or forwarding host keys.
-func writePiLocalConfig(privateTmpDir, baseURL, model string) (string, error) {
+// with matched sampling parameters without requiring a manual ~/.pi/agent/models.json
+// file or forwarding host keys.
+func writePiLocalConfig(privateTmpDir, baseURL, model string, temperature, topP *float64, seed *int) (string, error) {
 	root := strings.TrimSpace(privateTmpDir)
 	if root == "" {
 		return "", nil
@@ -1826,15 +2459,23 @@ func writePiLocalConfig(privateTmpDir, baseURL, model string) (string, error) {
 	if modelID == "" {
 		modelID = "local"
 	}
+	modelEntry := map[string]any{"id": modelID}
+	if temperature != nil {
+		modelEntry["temperature"] = *temperature
+	}
+	if topP != nil {
+		modelEntry["topP"] = *topP
+	}
+	if seed != nil {
+		modelEntry["seed"] = *seed
+	}
 	payload := map[string]any{
 		"providers": map[string]any{
 			"local": map[string]any{
 				"baseUrl": baseURL,
 				"api":     "openai-completions",
 				"apiKey":  "local",
-				"models": []map[string]any{
-					{"id": modelID},
-				},
+				"models":  []map[string]any{modelEntry},
 			},
 		},
 	}
@@ -1890,9 +2531,10 @@ func mergeNonCredentialEnv(base, extra []string) []string {
 }
 
 // probeCapabilities runs a bounded help command (<bin> <spec.HelpArgs...>) from
-// the system temp directory with the scrubbed child environment and verifies
-// that every required flag group appears in the help output.
-func probeCapabilities(ctx context.Context, bin string, spec CapabilitySpec) error {
+// the system temp directory with the scrubbed child environment, verifies that
+// every required flag group appears in the help output, and records any matched
+// optional capability flags in ProbedCapabilities.
+func probeCapabilities(ctx context.Context, bin string, spec CapabilitySpec) (ProbedCapabilities, error) {
 	helpArgs := spec.HelpArgs
 	if len(helpArgs) == 0 {
 		helpArgs = []string{"--help"}
@@ -1903,7 +2545,7 @@ func probeCapabilities(ctx context.Context, bin string, spec CapabilitySpec) err
 		if detail == "" {
 			detail = res.stopReason
 		}
-		return fmt.Errorf("capability probe %q %s failed (exit %d): %s",
+		return ProbedCapabilities{}, fmt.Errorf("capability probe %q %s failed (exit %d): %s",
 			bin, strings.Join(helpArgs, " "), res.exitCode, detail)
 	}
 	combined := res.stdout
@@ -1927,10 +2569,25 @@ func probeCapabilities(ctx context.Context, bin string, spec CapabilitySpec) err
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("capability probe %q %s missing required flags: %s",
+		return ProbedCapabilities{}, fmt.Errorf("capability probe %q %s missing required flags: %s",
 			bin, strings.Join(helpArgs, " "), strings.Join(missing, ", "))
 	}
-	return nil
+	var caps ProbedCapabilities
+	if len(spec.OptionalTokens) > 0 {
+		found := make(map[string]string, len(spec.OptionalTokens))
+		for key, candidates := range spec.OptionalTokens {
+			for _, tok := range candidates {
+				if containsFlagToken(combined, tok) {
+					found[key] = tok
+					break
+				}
+			}
+		}
+		if len(found) > 0 {
+			caps.Flags = found
+		}
+	}
+	return caps, nil
 }
 
 // containsFlagToken reports whether tok appears in helpText as a standalone CLI

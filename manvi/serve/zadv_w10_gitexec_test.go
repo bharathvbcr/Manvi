@@ -469,6 +469,7 @@ func TestAdvGitSpawnSitesAreTheKnownSet(t *testing.T) {
 		"serve/root.go":                 "error label only",
 		"serve/scan.go":                 "error label only",
 		"internal/contract/childenv.go": "contract metadata",
+		"gitversion/gitversion.go":      "carries hooksPath + fsmonitor (git --version probe)",
 	}
 	spawn := regexp.MustCompile(`(?:exec\.Command(?:Context)?\([^)]*|\{\s*|Run\([^)]*,\s*)"git"`)
 	root := ".."

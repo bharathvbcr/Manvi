@@ -26,6 +26,7 @@ REPLAY_DIR = os.path.join(HERE, "ci", "replay")
 REPLAY_BASELINE = os.path.join(HERE, "ci", "replay-baseline.json")
 LIVE_BASELINE_DIR = os.path.join(HERE, "baselines", "ci-live")
 LIVE_BASELINE_JSON = os.path.join(LIVE_BASELINE_DIR, "local-live-baseline.json")
+LIVE_MANVI_BASELINE_JSON = os.path.join(LIVE_BASELINE_DIR, "local-live-manvi-baseline.json")
 LIVE_MANIFEST_JSON = os.path.join(LIVE_BASELINE_DIR, "manifest.json")
 NIGHTLY_WORKFLOW = os.path.join(REPO_ROOT, ".github", "workflows", "bench-nightly.yml")
 VERIFY_WORKFLOW = os.path.join(REPO_ROOT, ".github", "workflows", "verify.yml")
@@ -206,6 +207,7 @@ def test_synthetic_regression_gate():
         r_ok = subprocess.run(
             [sys.executable, os.path.join(HERE, "compare.py"),
              "--tag", "cand", "--baseline", base_json,
+             "--gate-profile", "replay",
              "--max-drop", "0.0", "--max-tool-errors-increase", "0.0",
              "--fail-on-regression", "--no-coverage-audit"],
             capture_output=True, text=True, env=env, timeout=60,
@@ -253,6 +255,43 @@ def test_synthetic_regression_gate():
         check("raising tool errors fails --fail-on-regression with exit != 0",
               r_err.returncode != 0 and "metric_regression" in err_reasons,
               f"rc={r_err.returncode} reasons={err_reasons}")
+
+        # 4. --wire-probe-only cannot be combined with --max-drop (exit 2)
+        env["MH_RESULTS"] = cand_ok
+        r_wire_bad = subprocess.run(
+            [sys.executable, os.path.join(HERE, "compare.py"),
+             "--tag", "cand", "--baseline", base_json,
+             "--wire-probe-only", "--max-drop", "0.15",
+             "--fail-on-regression", "--no-coverage-audit"],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        check("--wire-probe-only combined with --max-drop exits 2",
+              r_wire_bad.returncode == 2, f"rc={r_wire_bad.returncode} stderr={r_wire_bad.stderr}")
+
+        # 5. --wire-probe-only ignores pass-rate drop while still failing on tool_errors regression
+        env["MH_RESULTS"] = cand_drop
+        wire_drop_out = os.path.join(tmp, "wire_drop.json")
+        r_wire_drop = subprocess.run(
+            [sys.executable, os.path.join(HERE, "compare.py"),
+             "--tag", "cand", "--baseline", base_json,
+             "--wire-probe-only", "--max-tool-errors-increase", "0.0",
+             "--fail-on-regression", "--no-coverage-audit",
+             "--json-out", wire_drop_out],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        check("--wire-probe-only allows pass-rate drop when resource metrics pass",
+              r_wire_drop.returncode == 0, f"rc={r_wire_drop.returncode} stderr={r_wire_drop.stderr}")
+
+        env["MH_RESULTS"] = cand_err
+        r_wire_err = subprocess.run(
+            [sys.executable, os.path.join(HERE, "compare.py"),
+             "--tag", "cand", "--baseline", base_json,
+             "--wire-probe-only", "--max-tool-errors-increase", "0.0",
+             "--fail-on-regression", "--no-coverage-audit"],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        check("--wire-probe-only still fails closed on tool_errors regression",
+              r_wire_err.returncode != 0, f"rc={r_wire_err.returncode}")
 
 
 def test_workflow_and_live_baseline_guardrails():
@@ -319,6 +358,19 @@ def test_workflow_and_live_baseline_guardrails():
           and "--fail-on-regression" in nightly_job
           and "bench/baselines/ci-live/" in nightly_job
           and "--no-coverage-audit" not in nightly_job)
+    check("nightly-live-local runs in explicit --wire-probe-only mode without misleading --max-drop",
+          "--wire-probe-only" in nightly_job
+          and "--max-drop" not in nightly_job)
+    check("nightly-live-local omits --allow-partial-cells and --allow-dropped-cells",
+          "--allow-partial-cells" not in nightly_job
+          and "--allow-dropped-cells" not in nightly_job)
+    nightly_baselines = re.findall(r"--baseline\s+(\S+)", nightly_job)
+    check("nightly-live-local points first gate to local-live-baseline.json and second gate to local-live-manvi-baseline.json",
+          nightly_baselines == [
+              "bench/baselines/ci-live/local-live-baseline.json",
+              "bench/baselines/ci-live/local-live-manvi-baseline.json",
+          ],
+          f"baselines={nightly_baselines}")
     check("nightly-live-local uploads summary JSON and transcripts as artifacts",
           "actions/upload-artifact@" in nightly_job and "transcripts" in nightly_job)
 
@@ -333,10 +385,24 @@ def test_workflow_and_live_baseline_guardrails():
           and "secrets.ANTHROPIC_API_KEY" in manual_job
           and "secrets.XAI_API_KEY" in manual_job
           and "secrets.OPENAI_API_KEY" in manual_job)
+    check("hosted-or-paid-manual rejects codex when run_hosted_provider=none instead of falling back to gemini",
+          'provider="gemini"' not in manual_job
+          and re.search(r"codex\).*?\"\$PROVIDER\"\s*=\s*\"none\".*?exit\s+1", manual_job, re.S) is not None,
+          "expected explicit rejection of codex with run_hosted_provider=none and no gemini fallback")
+    manvibench_idx = manual_job.find("go run ./cmd/manvibench")
+    claude_bin_idx = manual_job.find("MANVIBENCH_CLAUDE_BIN")
+    codex_bin_idx = manual_job.find("MANVIBENCH_CODEX_BIN")
+    check("hosted-or-paid-manual verifies claude and codex CLI binaries before running manvibench",
+          manvibench_idx > 0
+          and 0 <= claude_bin_idx < manvibench_idx
+          and 0 <= codex_bin_idx < manvibench_idx,
+          f"claude_idx={claude_bin_idx} codex_idx={codex_bin_idx} manvibench_idx={manvibench_idx}")
 
     # Committed live baseline invariants
     check("bench/baselines/ci-live/local-live-baseline.json exists",
           os.path.isfile(LIVE_BASELINE_JSON), LIVE_BASELINE_JSON)
+    check("bench/baselines/ci-live/local-live-manvi-baseline.json exists",
+          os.path.isfile(LIVE_MANVI_BASELINE_JSON), LIVE_MANVI_BASELINE_JSON)
     check("bench/baselines/ci-live/manifest.json exists",
           os.path.isfile(LIVE_MANIFEST_JSON), LIVE_MANIFEST_JSON)
     if os.path.isfile(LIVE_BASELINE_JSON) and os.path.isfile(LIVE_MANIFEST_JSON):
@@ -373,12 +439,285 @@ def test_workflow_and_live_baseline_guardrails():
               and isinstance(manifest.get("noise_floor"), dict)
               and (manifest.get("repeat_count") or 0) >= 3,
               str(manifest))
+        check("ci-live manifest records local-live-manvi-baseline.json",
+              manifest.get("manvi_report_file") == "local-live-manvi-baseline.json",
+              f"manvi_report_file={manifest.get('manvi_report_file')!r}")
+        if os.path.isfile(LIVE_MANVI_BASELINE_JSON):
+            manvi_base = json.load(open(LIVE_MANVI_BASELINE_JSON, encoding="utf-8"))
+            check("local-live-manvi-baseline.json defines only the manvi cell",
+                  list((manvi_base.get("cells") or {}).keys()) == [manvi_key],
+                  f"cells={list((manvi_base.get('cells') or {}).keys())}")
+            check("local-live-manvi-baseline.json matches local-live-baseline.json for all manvi sections",
+                  (manvi_base.get("cells") or {}).get(manvi_key) == cells.get(manvi_key)
+                  and (manvi_base.get("per_task") or {}).get(manvi_key) == (live.get("per_task") or {}).get(manvi_key)
+                  and (manvi_base.get("stops") or {}).get(manvi_key) == (live.get("stops") or {}).get(manvi_key)
+                  and (manvi_base.get("provenance") or {}).get(manvi_key) == provs.get(manvi_key)
+                  and (manvi_base.get("cell_metrics") or {}).get(manvi_key) == cell_metrics.get(manvi_key)
+                  and ((manvi_base.get("sensitivity") or {}).get("cells") or {}).get(manvi_key)
+                  == ((live.get("sensitivity") or {}).get("cells") or {}).get(manvi_key)
+                  and (manvi_base.get("degenerate_intervals") or {}).get(f"cells:{manvi_key}")
+                  == (live.get("degenerate_intervals") or {}).get(f"cells:{manvi_key}")
+                  and manvi_base.get("reference_config") == live.get("reference_config"),
+                  "manvi baseline drifted from local-live-baseline.json")
+
+
+def test_nightly_gate_commands_execute():
+    print("nightly compare.py --fail-on-regression gate execution")
+    if not (os.path.isfile(NIGHTLY_WORKFLOW) and os.path.isfile(LIVE_BASELINE_JSON)):
+        check("nightly workflow and live baseline present for execution test", False)
+        return
+
+    wf = _strip_yaml_comments(open(NIGHTLY_WORKFLOW, encoding="utf-8").read())
+    nightly_job = _split_jobs(wf).get("nightly-live-local", "")
+    baselines = re.findall(r"--baseline\s+(\S+)", nightly_job)
+    check("nightly-live-local defines two compare.py baseline invocations",
+          len(baselines) == 2, f"baselines={baselines}")
+    if len(baselines) != 2:
+        return
+
+    live = json.load(open(LIVE_BASELINE_JSON, encoding="utf-8"))
+    model = "qwen2.5-0.5b-instruct"
+    manvi_key = f"{model}|manvi"
+    aider_key = f"{model}|aider"
+    sys.path.insert(0, HERE)
+    from mh.pool import PROTOCOL_SCHEMA_VERSION, task_set_digest
+    tasks = ["classfix", "parser"]
+    manvi_proto = dict(((live.get("provenance") or {}).get(manvi_key) or {}).get("protocol") or {})
+    aider_proto = dict(((live.get("provenance") or {}).get(aider_key) or {}).get("protocol") or {})
+    for proto in (manvi_proto, aider_proto):
+        proto["protocol_schema_version"] = PROTOCOL_SCHEMA_VERSION
+        proto["task_set_digest"] = task_set_digest(tasks)
+        proto["repeat_count"] = 3
+
+    manvi_rows = []
+    aider_rows = []
+    for rep in range(3):
+        for task in tasks:
+            manvi_rows.append({
+                "task": task,
+                "rep": rep,
+                "seed": rep,
+                "passed": False,
+                "steps": 2,
+                "tool_calls": 2,
+                "tool_errors": 0,
+                "prompt_tokens": 4200,
+                "output_tokens": 60,
+                "wall_s": 20.0,
+                "stop_reason": "end_turn",
+            })
+            aider_rows.append({
+                "task": task,
+                "rep": rep,
+                "seed": rep,
+                "passed": False,
+                "steps": 1,
+                "tool_calls": 0,
+                "tool_errors": 0,
+                "prompt_tokens": None,
+                "output_tokens": None,
+                "wall_s": 6.5,
+                "stop_reason": "end_turn",
+            })
+
+    def _make_live_summary(config_name, rows, protocol):
+        return {
+            "model": model,
+            "config": {"name": config_name},
+            "tag": "nightly-live",
+            "n": len(rows),
+            "passed": 0,
+            "pass_rate": 0.0,
+            "wall_s": sum(r["wall_s"] for r in rows),
+            "prompt_tokens": sum(r["prompt_tokens"] for r in rows) if all(r["prompt_tokens"] is not None for r in rows) else None,
+            "output_tokens": sum(r["output_tokens"] for r in rows) if all(r["output_tokens"] is not None for r in rows) else None,
+            "tool_errors": sum(r["tool_errors"] for r in rows),
+            "protocol": protocol,
+            "rows": rows,
+        }
+
+    with tempfile.TemporaryDirectory(prefix="nightly-gate-exec-") as tmp:
+        res_dir = os.path.join(tmp, "results")
+        manvi_dir = os.path.join(res_dir, f"{model}__manvi__manvi__nightly-live")
+        aider_dir = os.path.join(res_dir, f"{model}__manvi__aider__nightly-live")
+        os.makedirs(manvi_dir, exist_ok=True)
+        os.makedirs(aider_dir, exist_ok=True)
+        with open(os.path.join(manvi_dir, "summary.json"), "w", encoding="utf-8") as f:
+            json.dump(_make_live_summary("manvi", manvi_rows, manvi_proto), f)
+        with open(os.path.join(aider_dir, "summary.json"), "w", encoding="utf-8") as f:
+            json.dump(_make_live_summary("aider", aider_rows, aider_proto), f)
+
+        env = os.environ.copy()
+        env["MH_RESULTS"] = res_dir
+
+        # 1. Multi-harness nightly gate (manvi + aider)
+        out1 = os.path.join(tmp, "nightly-live-report.json")
+        b1 = os.path.join(REPO_ROOT, baselines[0])
+        r1 = subprocess.run(
+            [sys.executable, os.path.join(HERE, "compare.py"),
+             "--tag", "nightly-live",
+             "--reference-config", "manvi",
+             "--baseline", b1,
+             "--wire-probe-only",
+             "--max-wall-s-increase", "1.0",
+             "--max-wall-s-abs", "30.0",
+             "--max-tool-errors-increase", "0.5",
+             "--fail-on-regression",
+             "--json-out", out1],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        check("nightly multi-harness compare.py gate passes against workflow baseline[0]",
+              r1.returncode == 0, f"rc={r1.returncode} stderr={r1.stderr.strip()}")
+
+        # 2. Manvi-only nightly gate (token & decoding budget)
+        out2 = os.path.join(tmp, "nightly-live-manvi-gate.json")
+        b2 = os.path.join(REPO_ROOT, baselines[1])
+        r2 = subprocess.run(
+            [sys.executable, os.path.join(HERE, "compare.py"),
+             f"{model}__manvi__manvi__nightly-live",
+             "--tag", "nightly-live",
+             "--reference-config", "manvi",
+             "--baseline", b2,
+             "--wire-probe-only",
+             "--max-prompt-tokens-increase", "0.50",
+             "--max-output-tokens-increase", "0.50",
+             "--max-wall-s-increase", "1.0",
+             "--max-wall-s-abs", "30.0",
+             "--max-tool-errors-increase", "0.5",
+             "--max-malformed-rate-increase", "0.25",
+             "--fail-on-regression",
+             "--json-out", out2],
+            capture_output=True, text=True, env=env, timeout=60,
+        )
+        gate2_reasons = []
+        if os.path.isfile(out2):
+            gate2_reasons = (json.load(open(out2, encoding="utf-8")).get("regression_gate") or {}).get("failure_reasons") or []
+        check("nightly manvi-only compare.py gate passes against workflow baseline[1]",
+              r2.returncode == 0, f"rc={r2.returncode} reasons={gate2_reasons} stderr={r2.stderr.strip()}")
+
+        # 3. Fail-closed check: prompt-token regression still trips the Manvi gate
+        reg_dir = os.path.join(tmp, "results_reg")
+        reg_manvi_dir = os.path.join(reg_dir, f"{model}__manvi__manvi__nightly-live")
+        os.makedirs(reg_manvi_dir, exist_ok=True)
+        reg_rows = [dict(r, prompt_tokens=10000) for r in manvi_rows]
+        with open(os.path.join(reg_manvi_dir, "summary.json"), "w", encoding="utf-8") as f:
+            json.dump(_make_live_summary("manvi", reg_rows, manvi_proto), f)
+        env_reg = os.environ.copy()
+        env_reg["MH_RESULTS"] = reg_dir
+        out_reg = os.path.join(tmp, "nightly-live-manvi-reg.json")
+        r_reg = subprocess.run(
+            [sys.executable, os.path.join(HERE, "compare.py"),
+             f"{model}__manvi__manvi__nightly-live",
+             "--tag", "nightly-live",
+             "--reference-config", "manvi",
+             "--baseline", b2,
+             "--wire-probe-only",
+             "--max-prompt-tokens-increase", "0.50",
+             "--max-output-tokens-increase", "0.50",
+             "--max-wall-s-increase", "1.0",
+             "--max-wall-s-abs", "30.0",
+             "--max-tool-errors-increase", "0.5",
+             "--max-malformed-rate-increase", "0.25",
+             "--fail-on-regression",
+             "--json-out", out_reg],
+            capture_output=True, text=True, env=env_reg, timeout=60,
+        )
+        reg_reasons = []
+        if os.path.isfile(out_reg):
+            reg_reasons = (json.load(open(out_reg, encoding="utf-8")).get("regression_gate") or {}).get("failure_reasons") or []
+        check("nightly manvi-only gate still fails closed on prompt-token regression",
+              r_reg.returncode != 0 and "metric_regression" in reg_reasons,
+              f"rc={r_reg.returncode} reasons={reg_reasons}")
+
+    # Every compare.py --baseline invocation across nightly-live-local and
+    # nightly-live-solvable must either explicitly pass --wire-probe-only /
+    # --allow-zero-pass-baseline (for 0.0% wire probes) OR use a committed
+    # baseline with mean > max_drop and non-skipped coverage audit.
+    wf_stripped = _strip_yaml_comments(open(NIGHTLY_WORKFLOW, encoding="utf-8").read())
+    jobs = _split_jobs(wf_stripped)
+    paid_pattern = re.compile(
+        r"--provider\s+(?:gemini|anthropic|xai)\b|--harnesses\s+[^\n]*\b(?:claude|codex)\b|"
+        r"GEMINI_API_KEY|ANTHROPIC_API_KEY|XAI_API_KEY|OPENAI_API_KEY"
+    )
+    solvable_job = jobs.get("nightly-live-solvable", "")
+    check("nightly-live-solvable job exists", bool(solvable_job), f"jobs={sorted(jobs)}")
+    check("nightly-live-solvable job references no paid providers, paid competitors, or API key secrets",
+          paid_pattern.search(solvable_job) is None, "found paid reference in nightly-live-solvable")
+    check("nightly-live-solvable omits --no-coverage-audit, --wire-probe-only, and --allow-zero-pass-baseline",
+          "--no-coverage-audit" not in solvable_job
+          and "--wire-probe-only" not in solvable_job
+          and "--allow-zero-pass-baseline" not in solvable_job)
+    compare_invocations = re.findall(
+        r"python3\s+bench/compare\.py(?:[^\n]*\\\n)*[^\n]*",
+        nightly_job + "\n" + solvable_job,
+    )
+    check("nightly jobs invoke bench/compare.py with --baseline at least twice (wire probe + solvable tier)",
+          len(compare_invocations) >= 2, f"found {len(compare_invocations)}")
+    has_active_solvable_gate = False
+    for idx, cmd in enumerate(compare_invocations):
+        m_base = re.search(r"--baseline\s+(\S+)", cmd)
+        m_drop = re.search(r"--max-drop\s+([0-9.]+)", cmd)
+        if not m_base:
+            continue
+        base_rel = m_base.group(1).strip("'\"")
+        base_abs = os.path.join(REPO_ROOT, base_rel)
+        max_drop = float(m_drop.group(1)) if m_drop else 0.0
+        wire_opt_in = ("--wire-probe-only" in cmd) or ("--allow-zero-pass-baseline" in cmd)
+        check(f"nightly compare.py[{idx}] baseline file exists ({base_rel})",
+              os.path.isfile(base_abs), base_abs)
+        if not os.path.isfile(base_abs):
+            continue
+        bdoc = json.load(open(base_abs, encoding="utf-8"))
+        bcells = bdoc.get("cells") or {}
+        bcov = bdoc.get("coverage") or {}
+        min_mean = min((c.get("mean") for c in bcells.values() if isinstance(c.get("mean"), (int, float))), default=0.0)
+        cov_active = bcov.get("skipped") is not True and bcov.get("measured") is not None
+        if wire_opt_in:
+            check(f"nightly compare.py[{idx}] explicitly opts into wire-probe mode ({base_rel})",
+                  True)
+        else:
+            check(f"nightly compare.py[{idx}] ({base_rel}) has mean > max_drop ({max_drop}) and coverage.skipped == false",
+                  min_mean > max_drop and cov_active,
+                  f"min_mean={min_mean} max_drop={max_drop} coverage={bcov}")
+            if min_mean > max_drop and cov_active:
+                has_active_solvable_gate = True
+    check("nightly workflow includes an active pass-rate regression gate (without --wire-probe-only / --allow-zero-pass-baseline)",
+          has_active_solvable_gate)
+
+    # Solvable CPU live baseline file and manifest entry invariants
+    solvable_json = os.path.join(LIVE_BASELINE_DIR, "local-solvable-baseline.json")
+    check("bench/baselines/ci-live/local-solvable-baseline.json exists",
+          os.path.isfile(solvable_json), solvable_json)
+    if os.path.isfile(solvable_json) and os.path.isfile(LIVE_MANIFEST_JSON):
+        solv = json.load(open(solvable_json, encoding="utf-8"))
+        manifest = json.load(open(LIVE_MANIFEST_JSON, encoding="utf-8"))
+        scells = solv.get("cells") or {}
+        scov = solv.get("coverage") or {}
+        smean = min((c.get("mean") for c in scells.values() if isinstance(c.get("mean"), (int, float))), default=0.0)
+        check("local-solvable-baseline.json achieves base_mean > 0.15 and coverage.skipped == false",
+              bool(scells) and smean > 0.15 and scov.get("skipped") is not True and scov.get("measured") is not None,
+              f"smean={smean} coverage={scov}")
+        sprovs = solv.get("provenance") or {}
+        check("local-solvable-baseline.json records loopback local llama.cpp provenance",
+              bool(sprovs) and all(
+                  (p.get("protocol") or {}).get("local_runtime") == "llama.cpp"
+                  and (p.get("protocol") or {}).get("local_base_url_class") == "loopback"
+                  for p in sprovs.values()
+              ),
+              str(sprovs))
+        stier = manifest.get("solvable_tier") or {}
+        check("ci-live manifest.json documents solvable_tier pointing to local-solvable-baseline.json",
+              stier.get("report_file") == "local-solvable-baseline.json"
+              and (stier.get("measured_pass_rate") or 0.0) > 0.15
+              and stier.get("coverage_audit_skipped") is False,
+              str(stier))
 
 
 def main():
     test_replay_fixture_and_baseline_coverage()
     test_synthetic_regression_gate()
     test_workflow_and_live_baseline_guardrails()
+    test_nightly_gate_commands_execute()
     print(f"\n{PASSED} passed, {FAILED} failed")
     if FAILED:
         sys.exit(1)

@@ -52,7 +52,7 @@ usage: scripts/bench-gpu-run.sh [options]
   --harnesses <csv>                       (default: manvi,aider; local peers: aider,pi,opencode,openhands,swe-agent)
   --schedule rotate|shuffle               (default: rotate)
   --tasks <csv>                           (default: all 19 tasks)
-  --baseline <path>                       (default: bench/baselines/gpu-live/<runtime>.json)
+  --baseline <path>                       (default: bench/baselines/gpu-live/<runtime>.json or hosted-live/<provider>.json)
   --artifact-dir <dir>                    (required; emits gate.json and scrubbed transcripts/)
   --tag <tag>                             (optional run tag)
   --max-steps <N>                         (default: 40)
@@ -173,6 +173,9 @@ case "$PROVIDER" in
         [[ -n "${XAI_API_KEY:-}" ]] || { echo "bench-gpu-run: XAI_API_KEY is required for --provider xai" >&2; exit 2; }
         ;;
     esac
+    if [[ -z "$BASELINE" ]]; then
+      BASELINE="$ROOT_DIR/bench/baselines/hosted-live/${PROVIDER}.json"
+    fi
     if [[ -z "$TAG" ]]; then
       TAG="paid-${PROVIDER}"
     fi
@@ -183,7 +186,7 @@ case "$PROVIDER" in
     ;;
 esac
 
-if (( CAPTURE_BASELINE == 0 )) && [[ "$PROVIDER" == "local" ]]; then
+if (( CAPTURE_BASELINE == 0 )); then
   if [[ ! -f "$BASELINE" ]]; then
     echo "bench-gpu-run: FAIL-CLOSED: baseline file not found: $BASELINE (capture initial baselines with --capture-baseline first)" >&2
     exit 1
@@ -263,6 +266,8 @@ h2h_args=(
 )
 if (( NO_COVERAGE_AUDIT == 1 )); then
   h2h_args+=(--no-coverage-audit)
+elif (( ALLOW_SHORT_DRY_RUN == 1 )); then
+  h2h_args+=(--coverage-trials 200)
 fi
 
 h2h_status=0
@@ -310,23 +315,87 @@ if unserved_zero_turn:
     raise SystemExit(1)
 PY
 
-# Enforce the full 8-metric white-box regression gate on Manvi cells (external
-# black-box competitor harnesses do not emit white-box prompt/output token or
-# tool-call decoding telemetry).
+# Enforce the multi-metric regression gate (pass rate, prompt/output tokens,
+# wall_s, tool_errors) across Manvi AND all external peers that emit complete
+# core telemetry (via the local accounting proxy or structured CLI output).
+# Manvi cells are never excluded; external peers lacking complete telemetry
+# (or absent from the baseline) are excluded rather than fabricating zeros.
+peer_excludes=()
+all_included_have_decoding_telemetry=1
+while IFS= read -r line; do
+  case "$line" in
+    EXCLUDE:*)
+      peer_excludes+=(--exclude "${line#EXCLUDE:}")
+      ;;
+    NO_DECODING_TELEMETRY)
+      all_included_have_decoding_telemetry=0
+      ;;
+  esac
+done < <(python3 - "$RESULTS_DIR" "$TAG" "$BASELINE" "$CAPTURE_BASELINE" <<'PY'
+import glob, json, os, sys
+
+results_dir, tag, baseline_path, capture_flag = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+baseline_cells = None
+if not capture_flag and baseline_path and os.path.isfile(baseline_path):
+    try:
+        baseline_cells = set((json.load(open(baseline_path)).get("cells") or {}).keys())
+    except Exception:
+        baseline_cells = None
+
+def is_finite_num(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+def row_has_core_telemetry(row):
+    return all(is_finite_num(row.get(k)) for k in ("prompt_tokens", "output_tokens", "tool_calls", "tool_errors"))
+
+def row_has_decoding_telemetry(row):
+    return isinstance(row.get("tool_call_telemetry"), dict)
+
+any_included_missing_decoding = False
+for sp in sorted(glob.glob(os.path.join(results_dir, "*", "summary.json"))):
+    cell_dir = os.path.basename(os.path.dirname(sp))
+    if tag and not cell_dir.endswith("__" + tag):
+        continue
+    sdoc = json.load(open(sp))
+    cfg = sdoc.get("config") or {}
+    harness = str(cfg.get("harness") or cfg.get("name") or "").strip().lower()
+    rows = sdoc.get("rows") or []
+    is_manvi = harness in ("manvi", "manvi-cli")
+    if not is_manvi:
+        has_complete = bool(rows) and all(row_has_core_telemetry(r) for r in rows)
+        if not has_complete:
+            print(f"EXCLUDE:{cell_dir}")
+            continue
+        model = str(sdoc.get("model") or "")
+        cfg_name = str(cfg.get("name") or harness)
+        cell_key = f"{model}|{cfg_name}"
+        if baseline_cells is not None and cell_key not in baseline_cells:
+            print(f"EXCLUDE:{cell_dir}")
+            continue
+    if not rows or not all(row_has_decoding_telemetry(r) for r in rows):
+        any_included_missing_decoding = True
+
+if any_included_missing_decoding:
+    print("NO_DECODING_TELEMETRY")
+PY
+)
+
 compare_args=(
   --tag "$TAG"
   --reference-config manvi
-  --exclude __aider__
-  --exclude __claude__
-  --exclude __codex__
-  --exclude __pi__
-  --exclude __opencode__
-  --exclude __openhands__
-  --exclude __swe-agent__
+  ${peer_excludes[@]+"${peer_excludes[@]}"}
   --json-out "$GATE_JSON"
 )
+if [[ "$PROVIDER" != "local" ]]; then
+  compare_args+=(
+    --exclude __claude__
+    --exclude __codex__
+  )
+fi
 if (( NO_COVERAGE_AUDIT == 1 )); then
   compare_args+=(--no-coverage-audit)
+elif (( ALLOW_SHORT_DRY_RUN == 1 )); then
+  compare_args+=(--coverage-trials 200)
 fi
 
 if (( CAPTURE_BASELINE == 1 )); then
@@ -336,6 +405,47 @@ if (( CAPTURE_BASELINE == 1 )); then
     echo "bench-gpu-run: compare.py baseline capture failed (exit ${cap_status})" >&2
     exit "$cap_status"
   fi
+  python3 - "$GATE_JSON" "$MAX_DROP" "$ALLOW_SHORT_DRY_RUN" <<'PY'
+import json, math, sys
+
+gate_path = sys.argv[1]
+max_drop = float(sys.argv[2])
+short_dry_run = sys.argv[3] == "1"
+doc = json.load(open(gate_path, encoding="utf-8"))
+cells = doc.get("cells") or {}
+errors = []
+
+if not cells:
+    errors.append("no Manvi cells present in candidate baseline")
+
+for k, c in sorted(cells.items()):
+    if (c.get("n_unserved") or 0) > 0:
+        errors.append(f"cell {k} has n_unserved={c['n_unserved']}")
+    if (c.get("n_starved") or 0) > 0:
+        errors.append(f"cell {k} has n_starved={c['n_starved']}")
+    if not short_dry_run:
+        mean = c.get("mean")
+        if not isinstance(mean, (int, float)) or isinstance(mean, bool) or not math.isfinite(mean):
+            errors.append(f"cell {k} has non-finite mean={mean!r}")
+        elif mean <= max_drop + 1e-12:
+            errors.append(
+                f"cell {k} has unmeasurable pass-rate headroom (mean={mean:.4f} <= max_drop={max_drop:.4f})"
+            )
+
+if not short_dry_run:
+    degen = doc.get("degenerate_intervals") or {}
+    if degen:
+        errors.append(f"degenerate_intervals is non-empty: {sorted(degen.keys())}")
+    cov = doc.get("coverage") or {}
+    if cov.get("skipped") is True:
+        errors.append(f"coverage.skipped is true ({cov.get('reason') or 'unknown reason'})")
+
+if errors:
+    print("bench-gpu-run: FAIL-CLOSED: candidate baseline rejected:", file=sys.stderr)
+    for err in errors:
+        print(f"  - {err}", file=sys.stderr)
+    raise SystemExit(1)
+PY
   cp "$GATE_JSON" "$ARTIFACT_DIR/baseline-candidate.json"
   echo "bench-gpu-run: wrote candidate baseline to $ARTIFACT_DIR/baseline-candidate.json"
   exit 0
@@ -350,14 +460,20 @@ if [[ -n "$BASELINE" && -f "$BASELINE" ]]; then
     --max-wall-s-increase "$MAX_WALL_S_INC"
     --max-wall-s-abs "$MAX_WALL_S_ABS"
     --max-tool-errors-increase "$MAX_TOOL_ERRORS_INC"
-    --max-malformed-rate-increase "$MAX_MALFORMED_RATE_INC"
-    --max-fallback-rate-increase "$MAX_FALLBACK_RATE_INC"
-    --max-repair-rate-increase "$MAX_REPAIR_RATE_INC"
     --max-starved-fraction 0.0
     --fail-on-regression
   )
+  if (( all_included_have_decoding_telemetry == 1 )); then
+    compare_args+=(
+      --max-malformed-rate-increase "$MAX_MALFORMED_RATE_INC"
+      --max-fallback-rate-increase "$MAX_FALLBACK_RATE_INC"
+      --max-repair-rate-increase "$MAX_REPAIR_RATE_INC"
+    )
+  fi
   if (( ALLOW_SHORT_DRY_RUN == 1 )); then
     compare_args+=(--gate-profile replay)
+  else
+    compare_args+=(--gate-profile stochastic)
   fi
 fi
 
@@ -367,4 +483,39 @@ MH_RESULTS="$RESULTS_DIR" python3 "$ROOT_DIR/bench/compare.py" "${compare_args[@
 if (( compare_status != 0 )); then
   echo "bench-gpu-run: compare.py regression/serving gate failed (exit ${compare_status})" >&2
   exit "$compare_status"
+fi
+
+# Enforce white-box tool-call decoding rates (malformed/fallback/repair) on
+# Manvi cells without weakening fail-closed telemetry rules in bench/mh/gate.py.
+if [[ -n "$BASELINE" && -f "$BASELINE" ]]; then
+  decoding_args=(
+    --tag "$TAG"
+    --reference-config manvi
+    --exclude __aider__
+    --exclude __claude__
+    --exclude __codex__
+    --exclude __pi__
+    --exclude __opencode__
+    --exclude __openhands__
+    --exclude __swe-agent__
+    --allow-dropped-cells
+    --baseline "$BASELINE"
+    --max-malformed-rate-increase "$MAX_MALFORMED_RATE_INC"
+    --max-fallback-rate-increase "$MAX_FALLBACK_RATE_INC"
+    --max-repair-rate-increase "$MAX_REPAIR_RATE_INC"
+    --fail-on-regression
+    --json-out "$ARTIFACT_DIR/manvi-decoding-gate.json"
+  )
+  if (( NO_COVERAGE_AUDIT == 1 )); then
+    decoding_args+=(--no-coverage-audit)
+  fi
+  if (( ALLOW_SHORT_DRY_RUN == 1 )); then
+    decoding_args+=(--gate-profile replay)
+  fi
+  decoding_status=0
+  MH_RESULTS="$RESULTS_DIR" python3 "$ROOT_DIR/bench/compare.py" "${decoding_args[@]}" || decoding_status=$?
+  if (( decoding_status != 0 )); then
+    echo "bench-gpu-run: compare.py white-box decoding gate failed (exit ${decoding_status})" >&2
+    exit "$decoding_status"
+  fi
 fi

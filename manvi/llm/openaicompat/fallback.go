@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/schemaval"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -68,7 +69,9 @@ func extractFallbackToolCalls(rawText string, tools []llm.ToolSchema) (string, [
 	return extractFallbackToolCallsWithIDs(rawText, tools, nil, "")
 }
 
-func extractFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idGen *callIDGenerator, stop llm.StopReason) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
+// extractTaggedFallbackToolCallsWithIDs recovers only explicit <tool_call>
+// blocks (Hermes JSON or Qwen XML) from rawText, skipping markdown fenced JSON.
+func extractTaggedFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idGen *callIDGenerator, stop llm.StopReason) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
 	trimmed := strings.TrimSpace(rawText)
 	if trimmed == "" {
 		return rawText, nil, nil, FallbackNone
@@ -94,6 +97,19 @@ func extractFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idG
 				})
 			}
 		}
+		return cleaned, blocks, malformed, format
+	}
+
+	return rawText, nil, nil, FallbackNone
+}
+
+func extractFallbackToolCallsWithIDs(rawText string, tools []llm.ToolSchema, idGen *callIDGenerator, stop llm.StopReason) (string, []llm.ToolCallBlock, []MalformedCall, FallbackFormat) {
+	trimmed := strings.TrimSpace(rawText)
+	if trimmed == "" {
+		return rawText, nil, nil, FallbackNone
+	}
+
+	if cleaned, blocks, malformed, format := extractTaggedFallbackToolCallsWithIDs(trimmed, tools, idGen, stop); len(blocks) > 0 || len(malformed) > 0 {
 		return cleaned, blocks, malformed, format
 	}
 
@@ -519,7 +535,7 @@ func parseXMLCalls(payload string, tools []llm.ToolSchema) ([]parsedCall, string
 // parameter left open is a response truncated mid-value, and the caller refuses
 // the whole call rather than dispatching a tool with the arguments that
 // happened to arrive first.
-func xmlParameters(body string, types map[string]string) (json.RawMessage, bool) {
+func xmlParameters(body string, types map[string]schemaval.PropertyType) (json.RawMessage, bool) {
 	const pOpen, pClose = "<parameter=", "</parameter>"
 
 	args := map[string]json.RawMessage{}
@@ -589,36 +605,16 @@ func trimSingleEdgeNewline(s string) string {
 // nested-XML form the template prescribes carries no types at all, so without
 // the schema every one of those is a coin flip that produces a wrong value
 // which looks like a right one.
-func paramTypes(tools []llm.ToolSchema, toolName string) map[string]string {
+func paramTypes(tools []llm.ToolSchema, toolName string) map[string]schemaval.PropertyType {
 	for _, t := range tools {
 		if t.Name != toolName {
 			continue
 		}
-		var schema struct {
-			Properties map[string]struct {
-				Type any `json:"type"`
-			} `json:"properties"`
-		}
-		if json.Unmarshal(t.InputSchema, &schema) != nil {
+		cs, err := schemaval.CompileInputSchema(t.Name, t.InputSchema)
+		if err != nil || cs == nil {
 			return nil
 		}
-		out := make(map[string]string, len(schema.Properties))
-		for name, prop := range schema.Properties {
-			switch v := prop.Type.(type) {
-			case string:
-				out[name] = v
-			case []any:
-				// A union such as ["string","null"]: take the first concrete
-				// type, which is what a caller would most likely mean.
-				for _, entry := range v {
-					if str, ok := entry.(string); ok && str != "null" {
-						out[name] = str
-						break
-					}
-				}
-			}
-		}
-		return out
+		return cs.PropertyTypes()
 	}
 	return nil
 }
@@ -629,7 +625,7 @@ func paramTypes(tools []llm.ToolSchema, toolName string) map[string]string {
 // string reaching a schema that wanted a number is a validation error the model
 // is told about and can correct, whereas a number reaching a schema that wanted
 // a string is accepted and silently wrong.
-func typedParam(value, declared string) json.RawMessage {
+func typedParam(value string, declared schemaval.PropertyType) json.RawMessage {
 	trimmed := strings.TrimSpace(value)
 	asString := func() json.RawMessage {
 		encoded, err := json.Marshal(value)
@@ -639,13 +635,17 @@ func typedParam(value, declared string) json.RawMessage {
 		return encoded
 	}
 
-	switch declared {
+	if trimmed == "null" && declared.Nullable && declared.Type != "string" {
+		return json.RawMessage("null")
+	}
+
+	switch declared.Type {
 	case "number", "integer":
 		if trimmed == "" {
 			return asString()
 		}
 		var n json.Number
-		if json.Unmarshal([]byte(trimmed), &n) == nil {
+		if json.Unmarshal([]byte(trimmed), &n) == nil && n != "" {
 			return json.RawMessage(trimmed)
 		}
 		return asString()
@@ -666,7 +666,7 @@ func typedParam(value, declared string) json.RawMessage {
 		// container from a scalar, and it has to agree with the declaration
 		// before the text is passed through as JSON.
 		open := byte('{')
-		if declared == "array" {
+		if declared.Type == "array" {
 			open = '['
 		}
 		if trimmed != "" && trimmed[0] == open && json.Valid([]byte(trimmed)) {

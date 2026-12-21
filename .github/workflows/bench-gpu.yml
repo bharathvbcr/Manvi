@@ -61,7 +61,7 @@ on:
           - gemini
           - xai
       paid_model:
-        description: 'Pinned model ID for paid comparison (used only when enable_paid_arms is true)'
+        description: 'Pinned model ID for paid comparison (defaults to bench/baselines/hosted-live/manifest.json)'
         type: string
         default: ''
       paid_harnesses:
@@ -73,6 +73,10 @@ on:
           - manvi,claude
           - manvi,codex
           - manvi
+      paid_max_episodes:
+        description: 'Maximum total episodes allowed for owner-approved paid run (tasks x repeats x harnesses)'
+        type: string
+        default: '190'
       owner_approval:
         description: 'Type APPROVE-PAID-BENCH to confirm paid API spend (used only when enable_paid_arms is true)'
         type: string
@@ -182,6 +186,14 @@ jobs:
             args+=(--capture-baseline)
           fi
           bash scripts/bench-gpu-run.sh "${args[@]}"
+          if [[ "$CAPTURE_BASELINE" == "1" ]]; then
+            python3 bench/capture_baselines.py \
+              --validate "$ARTIFACT_DIR/baseline-candidate.json" \
+              --head-to-head "$ARTIFACT_DIR/head-to-head.json" \
+              --runtime "$RUNTIME" \
+              --harnesses "${LOCAL_HARNESSES:-manvi,aider}" \
+              --gpu-manifest bench/baselines/gpu-live/manifest.json
+          fi
 
       - name: Upload gate JSON and scrubbed transcripts
         if: always() && steps.select.outputs.run == 'true'
@@ -203,7 +215,8 @@ jobs:
         env:
           OWNER_APPROVAL: ${{ inputs.owner_approval }}
           PAID_PROVIDER: ${{ inputs.paid_provider }}
-          PAID_MODEL: ${{ inputs.paid_model }}
+          PAID_HARNESSES: ${{ inputs.paid_harnesses }}
+          PAID_MAX_EPISODES: ${{ inputs.paid_max_episodes || '190' }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
@@ -212,8 +225,14 @@ jobs:
             echo "Refusing paid benchmark run: owner_approval must equal APPROVE-PAID-BENCH" >&2
             exit 1
           fi
-          if [[ -z "$PAID_MODEL" ]]; then
-            echo "Refusing paid benchmark run: paid_model input is required" >&2
+          if ! [[ "$PAID_MAX_EPISODES" =~ ^[0-9]+$ ]] || (( PAID_MAX_EPISODES < 1 || PAID_MAX_EPISODES > 190 )); then
+            echo "Refusing paid benchmark run: paid_max_episodes must be between 1 and 190 (got '$PAID_MAX_EPISODES')" >&2
+            exit 1
+          fi
+          IFS=',' read -r -a h_arr <<< "$PAID_HARNESSES"
+          planned_episodes=$(( 19 * 5 * ${#h_arr[@]} ))
+          if (( planned_episodes > PAID_MAX_EPISODES )); then
+            echo "Refusing paid benchmark run: planned episodes (${planned_episodes}) exceed paid_max_episodes (${PAID_MAX_EPISODES})" >&2
             exit 1
           fi
           case "$PAID_PROVIDER" in
@@ -244,20 +263,46 @@ jobs:
           PAID_PROVIDER: ${{ inputs.paid_provider }}
           PAID_MODEL: ${{ inputs.paid_model }}
           PAID_HARNESSES: ${{ inputs.paid_harnesses }}
+          PAID_MAX_EPISODES: ${{ inputs.paid_max_episodes || '190' }}
+          CAPTURE_BASELINE: ${{ inputs.capture_baseline == true && '1' || '0' }}
+          OWNER_APPROVAL: ${{ inputs.owner_approval }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           XAI_API_KEY: ${{ secrets.XAI_API_KEY }}
         run: |
+          MODEL="$PAID_MODEL"
+          if [[ -z "$MODEL" ]]; then
+            MODEL="$(python3 -c 'import json, sys; m = json.load(open("bench/baselines/hosted-live/manifest.json")); print(m["providers"][sys.argv[1]]["model"])' "$PAID_PROVIDER")"
+          fi
+          if [[ -z "$MODEL" ]]; then
+            echo "Refusing paid benchmark run: could not resolve model for $PAID_PROVIDER" >&2
+            exit 1
+          fi
           ARTIFACT_DIR="$RUNNER_TEMP/bench-paid-${PAID_PROVIDER}"
-          bash scripts/bench-gpu-run.sh \
-            --provider "$PAID_PROVIDER" \
-            --model "$PAID_MODEL" \
-            --repeat 5 \
-            --harnesses "$PAID_HARNESSES" \
-            --schedule rotate \
-            --allow-paid-spend \
-            --artifact-dir "$ARTIFACT_DIR" \
+          HOSTED_BASELINE="bench/baselines/hosted-live/${PAID_PROVIDER}.json"
+          args=(
+            --provider "$PAID_PROVIDER"
+            --model "$MODEL"
+            --repeat 5
+            --harnesses "$PAID_HARNESSES"
+            --schedule rotate
+            --allow-paid-spend
+            --baseline "$HOSTED_BASELINE"
+            --artifact-dir "$ARTIFACT_DIR"
             --manvibench-bin "$RUNNER_TEMP/bin/manvibench"
+          )
+          if [[ "$CAPTURE_BASELINE" == "1" ]]; then
+            args+=(--capture-baseline)
+          fi
+          bash scripts/bench-gpu-run.sh "${args[@]}"
+          if [[ "$CAPTURE_BASELINE" == "1" ]]; then
+            python3 bench/capture_baselines.py \
+              --validate "$ARTIFACT_DIR/baseline-candidate.json" \
+              --head-to-head "$ARTIFACT_DIR/head-to-head.json" \
+              --provider "$PAID_PROVIDER" \
+              --harnesses "$PAID_HARNESSES" \
+              --hosted-manifest bench/baselines/hosted-live/manifest.json
+          fi
 
       - name: Upload paid comparison gate JSON and scrubbed transcripts
         if: always()

@@ -292,6 +292,9 @@ func (v *AgentView) Apply(ev ui.Event) {
 			v.phase = "running " + ev.Tool
 		}
 	case ui.KindToolResult:
+		if ev.Model != "" {
+			v.Status.Model = ev.Model
+		}
 		v.clearWait()
 		v.phase = phaseWorking
 	}
@@ -660,15 +663,8 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	// drawer. Otherwise the session takes the terminal's whole width: the
 	// operator sized the window, and margins would only spend it.
 	var drawerRect render.Rect
-	if v.Inspector != nil && v.Inspector.Open && area.W >= inspectorMinWidth {
-		dw := area.W * 38 / 100
-		if dw < 40 {
-			dw = 40
-		}
-		if dw > 68 {
-			dw = 68
-		}
-		area, drawerRect = area.SplitRight(dw)
+	if v.Inspector != nil && v.Inspector.Open && canRenderInspectorDrawer(area.W) {
+		area, drawerRect = area.SplitRight(inspectorDrawerWidth(area.W))
 	}
 	// A fixed margin either side of the transcript and composer, so text does
 	// not run against the terminal's edges. It is the same at every width:
@@ -700,6 +696,10 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	var promptRect render.Rect
 	var caret render.Rect
 	fallbackInFooter := false
+	chrome := ChromeState{
+		TabBarVisible:    v.Status.TabBarVisible,
+		InspectorVisible: !drawerRect.Empty(),
+	}
 
 	if v.approval != nil {
 		v.approval.Index = 1
@@ -780,6 +780,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 					var queue render.Rect
 					area, queue = area.SplitBottom(qh)
 					v.drawQueue(b, queue, th)
+					chrome.QueueHeaderVisible = !queue.Empty() && queue.W > 2
 				}
 			}
 			if area.H > composerGapMinRows {
@@ -829,6 +830,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 			}
 			area, queue = area.SplitBottom(h + 1)
 			v.drawQueue(b, queue, th)
+			chrome.QueueHeaderVisible = !queue.Empty() && queue.W > 2
 		}
 
 		// spaced records that a blank row already separates the composer's stack
@@ -883,29 +885,26 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 
 	// Floating clickable "↓ latest" pill when the user has scrolled up.
 	v.latestPill = render.Rect{}
-	if !v.Scroll.Following() && area.H >= 4 && area.W >= 24 {
-		lbl := " ↓ latest "
-		if !th.Unicode {
-			lbl = " v latest "
-		}
+	if canRenderLatestPill(v.Scroll.Following(), area, th.Unicode) {
+		lbl := latestPillLabel(th.Unicode)
 		pw := render.StringWidth(lbl)
 		px := area.Right() - pw - 2
 		py := area.Bottom() - 1
-		if px >= area.X && py >= area.Y {
-			pillStyle := render.Style{Fg: th.Fg, Bg: th.BgRaised, Attrs: render.Bold}
-			if th.monochrome() {
-				pillStyle = render.Style{Attrs: render.Reverse}
-			}
-			v.latestPill = render.Rect{X: px, Y: py, W: pw, H: 1}
-			render.Styled(lbl, pillStyle).Draw(b, px, py)
+		pillStyle := render.Style{Fg: th.Fg, Bg: th.BgRaised, Attrs: render.Bold}
+		if th.monochrome() {
+			pillStyle = render.Style{Attrs: render.Reverse}
 		}
+		v.latestPill = render.Rect{X: px, Y: py, W: pw, H: 1}
+		render.Styled(lbl, pillStyle).Draw(b, px, py)
 	}
+	chrome.LatestPillVisible = !v.latestPill.Empty()
 
 	if v.Inspector != nil {
 		v.Inspector.Draw(b, drawerRect, th, v, v.Focus == CtxInspector)
 	}
 
 	if !promptRect.Empty() {
+		chrome.PromptVisible = true
 		promptCaret := v.drawPrompt(b, promptRect, th, tick, fxOn)
 		if v.approval == nil {
 			caret = promptCaret
@@ -920,10 +919,11 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	if n := v.PendingApprovals(); n > 0 {
 		extra = append(extra, itoa(n)+" more approval(s) waiting")
 	}
-	if !v.Scroll.Following() {
+	if !v.Scroll.Following() && !chrome.LatestPillVisible {
 		extra = append(extra, "scrolled back — G for latest")
 	}
 	if v.Scroll.SearchQuery() != "" {
+		chrome.SearchFooterVisible = !fallbackInFooter && !footer.Empty()
 		extra = append(extra, v.Scroll.SearchStatus()+" (n/N)")
 	}
 	v.Status.Multiline = v.Prompt.Multiline
@@ -994,7 +994,7 @@ func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th
 		if total > 1 {
 			text += " (" + itoa(total) + " waiting)"
 		}
-		text += " — resize taller to answer, or press esc to dismiss "
+		text += " " + g.Dash + " resize taller, or esc to dismiss "
 	} else {
 		text = " " + g.Warn + " approval pending"
 		if total > 1 {
@@ -1002,7 +1002,7 @@ func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th
 		} else if v.approval.Request.Rule != "" {
 			text += " (" + v.approval.Request.Rule + ")"
 		}
-		text += " — resize taller to review, or press esc to deny "
+		text += " " + g.Dash + " resize taller, or esc to deny "
 	}
 	// The strict banner has no row of its own at this height, and the strip
 	// can sit where the status strip would be. Ported from PR #389's fallback

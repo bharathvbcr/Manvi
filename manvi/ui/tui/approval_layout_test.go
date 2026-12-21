@@ -361,8 +361,9 @@ func TestTinyPaneBelow3RowsFallbackBannerAllowsGuardedEsc(t *testing.T) {
 	}
 }
 
-// The 'v expand diff' hint is shown in the footer only when the active card
-// carries a non-empty Request.Diff, and suppressed when Request.Diff is empty.
+// The inline 'v expand' / 'v collapse' hint is shown in the approval card
+// footer only when Request.Diff is non-empty, and the bottom status bar omits
+// duplicate CtxApproval action hints.
 func TestApprovalDiffHintSuppressedWhenDiffEmpty(t *testing.T) {
 	a, _ := newTestApp()
 	a.Dispatch(ActionApprovalRequest{
@@ -379,19 +380,152 @@ func TestApprovalDiffHintSuppressedWhenDiffEmpty(t *testing.T) {
 		Reply: make(chan ui.Decision, 1),
 	})
 	noDiffFrame := renderFullFrame(a, 120, 24)
-	if strings.Contains(noDiffFrame, "expand diff") {
-		t.Fatalf("footer advertised 'expand diff' when Request.Diff is empty:\n%s", noDiffFrame)
+	if strings.Contains(noDiffFrame, "v expand") || strings.Contains(noDiffFrame, "v collapse") || strings.Contains(noDiffFrame, "expand diff") {
+		t.Fatalf("frame advertised diff toggle when Request.Diff is empty:\n%s", noDiffFrame)
+	}
+	if !strings.Contains(noDiffFrame, "enter confirm") || !strings.Contains(noDiffFrame, "esc deny") {
+		t.Fatalf("inline card hints missing 'enter confirm' / 'esc deny':\n%s", noDiffFrame)
+	}
+	noDiffRows := strings.Split(noDiffFrame, "\n")
+	statusRow := noDiffRows[len(noDiffRows)-1]
+	if strings.Contains(statusRow, "enter confirm") || strings.Contains(statusRow, "esc deny") || strings.Contains(statusRow, "expand diff") {
+		t.Fatalf("status bar duplicated CtxApproval hints: %q", statusRow)
 	}
 
 	b, _ := newTestApp()
+	clk := newFakeClock(b)
 	b.Dispatch(ActionApprovalRequest{
 		SessionID: "S1",
 		Request:   diffRequest(12),
 		Reply:     make(chan ui.Decision, 1),
 	})
 	withDiffFrame := renderFullFrame(b, 120, 24)
-	if !strings.Contains(withDiffFrame, "expand diff") {
-		t.Fatalf("footer did not advertise 'expand diff' when Request.Diff is non-empty:\n%s", withDiffFrame)
+	if !strings.Contains(withDiffFrame, "v expand") {
+		t.Fatalf("inline card footer did not advertise 'v expand' when Request.Diff is non-empty:\n%s", withDiffFrame)
+	}
+	if strings.Contains(withDiffFrame, "[v expand]") || strings.Contains(withDiffFrame, "(press v to toggle)") || strings.Contains(withDiffFrame, "expand diff") {
+		t.Fatalf("duplicate diff toggle hints still present:\n%s", withDiffFrame)
+	}
+	withDiffRows := strings.Split(withDiffFrame, "\n")
+	withDiffStatus := withDiffRows[len(withDiffRows)-1]
+	if strings.Contains(withDiffStatus, "v expand") || strings.Contains(withDiffStatus, "expand diff") || strings.Contains(withDiffStatus, "enter confirm") || strings.Contains(withDiffStatus, "esc deny") {
+		t.Fatalf("status bar duplicated CtxApproval hints with diff: %q", withDiffStatus)
+	}
+
+	// Expanding the diff switches the inline hint from 'v expand' to 'v collapse'.
+	clk.advance(approvalQuiet + time.Millisecond)
+	b.Dispatch(ActionRune{Runes: []rune{'v'}})
+	expandedFrame := renderFullFrame(b, 120, 24)
+	if !strings.Contains(expandedFrame, "v collapse") {
+		t.Fatalf("inline card footer did not switch to 'v collapse' after expanding diff:\n%s", expandedFrame)
+	}
+	if strings.Contains(expandedFrame, "[v collapse]") {
+		t.Fatalf("diff header still contains duplicate '[v collapse]':\n%s", expandedFrame)
+	}
+}
+
+// At 100x30, a standard approval card uses 1 row of top-ruled header chrome
+// and 0 rows of bottom border or vertical padding, achieving >= 90% vertical
+// content share with no box borders and no duplicated key hints.
+func TestApprovalBandVerticalEfficiencyAndNoDuplicateHints(t *testing.T) {
+	a, _ := newTestApp()
+	a.Theme = Dark()
+	a.Theme.Unicode = true
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   diffRequest(12),
+		Reply:     make(chan ui.Decision, 1),
+	})
+
+	frame := renderFullFrame(a, 100, 30)
+	card := a.Current().Approval()
+	if card == nil {
+		t.Fatal("expected active approval card")
+	}
+	if card.cardRect.H < 10 {
+		t.Fatalf("expected card height >= 10 at 100x30, got %d\n%s", card.cardRect.H, frame)
+	}
+	contentRows := card.cardRect.H - 1 // 1-row top header rule, 0 bottom border/padding
+	share := float64(contentRows) / float64(card.cardRect.H)
+	if share < 0.90 {
+		t.Fatalf("vertical content share = %.2f%% (%d/%d), want >= 90%%\n%s",
+			share*100, contentRows, card.cardRect.H, frame)
+	}
+	// Card should not draw rounded box corners.
+	rows := strings.Split(frame, "\n")
+	cardTop := rows[card.cardRect.Y]
+	cardBottom := rows[card.cardRect.Bottom()-1]
+	if strings.ContainsAny(cardTop, "╭╮") || strings.ContainsAny(cardBottom, "╰╯") {
+		t.Fatalf("approval card still draws 4-sided box corners:\ntop=%q\nbottom=%q", cardTop, cardBottom)
+	}
+	if !strings.Contains(cardTop, "─") {
+		t.Fatalf("top header row missing horizontal rule: %q", cardTop)
+	}
+	// Inline hints appear once in the card bottom row, not in option labels or status bar.
+	if !strings.Contains(cardBottom, "enter confirm") || !strings.Contains(cardBottom, "esc deny") || !strings.Contains(cardBottom, "v expand") {
+		t.Fatalf("expected inline modal hints on card bottom row, got %q", cardBottom)
+	}
+	if strings.Contains(frame, "[esc]") || strings.Contains(frame, "[enter]") || strings.Contains(frame, "[esc/enter]") {
+		t.Fatalf("option labels still contain bracketed key hints:\n%s", frame)
+	}
+	statusRow := rows[len(rows)-1]
+	if !strings.Contains(statusRow, "tab focus") || !strings.Contains(statusRow, "ctrl+p commands") || !strings.Contains(statusRow, "F1 more") {
+		t.Fatalf("status bar missing global navigation hints: %q", statusRow)
+	}
+}
+
+// In monochrome / NoColor mode or when Unicode is disabled, the top header
+// rule draws visible ASCII '-' characters across the header row, and fxOn
+// modulates the top rule color in color themes.
+func TestApprovalBandASCIIAndPulseHeaderRule(t *testing.T) {
+	req := blockedRequest(true)
+	for _, tc := range []struct {
+		name string
+		th   Theme
+	}{
+		{"nocolor_unicode_true", func() Theme { th := NoColorTheme(); th.Unicode = true; return th }()},
+		{"dark_ascii", func() Theme { th := Dark(); th.Unicode = false; return th }()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			card := NewApprovalCard(req, make(chan ui.Decision, 1))
+			h := card.Height(tc.th, 80)
+			b := render.NewBuffer(80, h)
+			card.Draw(b, render.Rect{X: 0, Y: 0, W: 80, H: h}, tc.th, 0, false)
+			var top strings.Builder
+			for x := 0; x < 80; x++ {
+				top.WriteRune(b.Cell(x, 0).R)
+			}
+			if !strings.Contains(top.String(), "---") {
+				t.Fatalf("%s: expected ASCII '-' header rule, got %q", tc.name, top.String())
+			}
+		})
+	}
+
+	// Verify fxOn breathing pulse changes the top header rule color across ticks.
+	th := Dark()
+	th.Unicode = true
+	card := NewApprovalCard(req, make(chan ui.Decision, 1))
+	h := card.Height(th, 80)
+	b0 := render.NewBuffer(80, h)
+	b12 := render.NewBuffer(80, h)
+	card.Draw(b0, render.Rect{X: 0, Y: 0, W: 80, H: h}, th, 0, true)
+	card.Draw(b12, render.Rect{X: 0, Y: 0, W: 80, H: h}, th, 12, true)
+	if b0.Cell(0, 0).Style.Fg == b12.Cell(0, 0).Style.Fg {
+		t.Fatalf("expected fxOn pulse to modulate top header rule color between tick 0 and tick 12, both got %v",
+			b0.Cell(0, 0).Style.Fg)
+	}
+}
+
+// Multi-select questions show 'space tick' once in the inline hint row and do
+// not duplicate it as a separate prose instruction row.
+func TestApprovalMultiSelectInlineHint(t *testing.T) {
+	c := NewApprovalCard(questionRequest(true), make(chan ui.Decision, 1))
+	text := cardText(c)
+	if strings.Count(text, "space tick") != 1 {
+		t.Fatalf("expected 'space tick' once in multi-select question footer:\n%s", text)
+	}
+	if strings.Contains(text, "space ticks an option") {
+		t.Fatalf("legacy verbose multi-select prose still present:\n%s", text)
 	}
 }
 

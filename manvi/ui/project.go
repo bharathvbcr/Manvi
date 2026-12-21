@@ -421,6 +421,13 @@ func Project(e session.Event) []Event {
 		}
 		return diagnostic(e, base, data)
 
+	case session.ClaimVerifyReport:
+		var data json.RawMessage
+		if err := json.Unmarshal(e.Data, &data); err != nil {
+			return []Event{decodeFailure(e, err)}
+		}
+		return diagnostic(e, base, data)
+
 	case session.LeaseChanged:
 		var data session.LeaseChangedData
 		if err := json.Unmarshal(e.Data, &data); err != nil {

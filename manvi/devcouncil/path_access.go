@@ -3,10 +3,8 @@ package devcouncil
 import (
 	"bytes"
 	"encoding/json"
-	"path/filepath"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -24,19 +22,15 @@ func decodeJSONObject(raw []byte, dst any) bool {
 }
 
 // canonicalWriteRel resolves a write/patch/delete target path through the same
-// policy.NormalizeRepoPath logic used by writeFile, patchFile, and deleteFile.
-// Returns ("", false) when the path is empty, escapes the repository root, or
-// resolves to the root itself so callers fall back to an opaque barrier.
+// safe repository path normalization used by writeFile, patchFile, and deleteFile.
+// Returns ("", false) when the path is empty, unsafe, escapes the repository
+// root, or resolves to the root itself so callers fall back to an opaque barrier.
 func (r *Registry) canonicalWriteRel(p string) (string, bool) {
 	if r == nil || r.deps.Root == "" || strings.TrimSpace(p) == "" {
 		return "", false
 	}
-	normalized, outside := policy.NormalizeRepoPath(r.deps.Root, p)
-	if outside {
-		return "", false
-	}
-	rel := filepath.ToSlash(normalized)
-	if rel == "" || rel == "." {
+	rel, ok := normalizeContainedRepoPath(r.deps.Root, p)
+	if !ok || rel == "" || rel == "." {
 		return "", false
 	}
 	return rel, true

@@ -1251,6 +1251,15 @@ func (s *Scrollback) ToggleCapsule(startIdx int) bool {
 	return true
 }
 
+// SetStackWork sets compact stacked work capsules on or off, returning the
+// resulting StackWork value. Calling it with the current value is a no-op.
+func (s *Scrollback) SetStackWork(on bool) bool {
+	if s.StackWork == on {
+		return s.StackWork
+	}
+	return s.ToggleStackWork()
+}
+
 // ToggleStackWork switches between compact stacked work capsules and the full
 // verbose work stream (Ctrl+O), returning the new StackWork value.
 func (s *Scrollback) ToggleStackWork() bool {

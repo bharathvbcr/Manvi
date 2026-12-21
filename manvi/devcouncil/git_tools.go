@@ -484,8 +484,8 @@ func (r *Registry) gitStage(ctx context.Context, call tools.Call) tools.Result {
 
 	rel := make([]string, 0, len(args.Paths))
 	for _, p := range args.Paths {
-		normalized, outside := policy.NormalizeRepoPath(r.deps.Root, p)
-		if outside {
+		normalized, ok := normalizeContainedRepoPath(r.deps.Root, p)
+		if !ok {
 			return tools.Errorf("path %q does not resolve inside the repository", p)
 		}
 		rel = append(rel, normalized)
@@ -559,7 +559,7 @@ func (r *Registry) gitCommit(ctx context.Context, call tools.Call) tools.Result 
 
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
-	refusal, checkedTree, scanNotes := r.checkStagedForCommit(ctx)
+	refusal, checkedTree, scanNotes := r.checkStagedForCommitWithMessage(ctx, args.Message)
 	if refusal != nil {
 		return *refusal
 	}

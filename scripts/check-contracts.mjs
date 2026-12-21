@@ -47,6 +47,21 @@ export function checkContracts(root = DEFAULT_ROOT) {
     errors.push("manvi/serve/contract_manifest.json differs from packages/shared-contracts/manifest.json");
   }
 
+  const pkgSchemaV1 = path.join(pkgDir, "schema-versions", "v1.json");
+  const embeddedSchemaV1 = path.join(root, "manvi", "serve", "schema_versions_v1.json");
+  if (!existsSync(embeddedSchemaV1)) {
+    errors.push(`missing ${embeddedSchemaV1}`);
+  } else if (readFileSync(embeddedSchemaV1, "utf8") !== readFileSync(pkgSchemaV1, "utf8")) {
+    errors.push("manvi/serve/schema_versions_v1.json differs from packages/shared-contracts/schema-versions/v1.json");
+  }
+
+  const repoSchemaV1 = path.join(root, "protocols", "schema-versions", "v1.json");
+  if (!existsSync(repoSchemaV1)) {
+    errors.push(`missing ${repoSchemaV1}`);
+  } else if (readFileSync(repoSchemaV1, "utf8") !== readFileSync(pkgSchemaV1, "utf8")) {
+    errors.push("protocols/schema-versions/v1.json differs from packages/shared-contracts/schema-versions/v1.json");
+  }
+
   const protocolPath = path.join(root, "manvi", "serve", "protocol.go");
   if (!existsSync(protocolPath)) {
     errors.push(`missing ${protocolPath}`);
@@ -70,6 +85,21 @@ export function checkContracts(root = DEFAULT_ROOT) {
     }
     if (!serverSrc.includes("ContractManifestDigest:")) {
       errors.push("manvi/serve/server.go hello does not populate ContractManifestDigest");
+    }
+  }
+
+  const compatPath = path.join(root, "manvi", "cmd", "manvi", "compat.go");
+  if (!existsSync(compatPath)) {
+    errors.push(`missing ${compatPath}`);
+  } else {
+    const compatSrc = readFileSync(compatPath, "utf8");
+    if (!/\bvar\s+compatManifestDigest\s*=\s*serve\.CompatManifestDigest\b/.test(compatSrc)) {
+      errors.push(
+        "manvi/cmd/manvi/compat.go must derive compatManifestDigest from serve.CompatManifestDigest instead of hardcoding a hex digest",
+      );
+    }
+    if (/\bcompatManifestDigest\s*=\s*"[0-9a-fA-F]{64}"/.test(compatSrc)) {
+      errors.push("manvi/cmd/manvi/compat.go must not hardcode a 64-hex compatManifestDigest literal");
     }
   }
 

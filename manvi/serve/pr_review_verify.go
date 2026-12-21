@@ -203,11 +203,10 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 			DenyRawIPs: true,
 		}
 		wsSpec := sandbox.WorkspaceSpec{
-			WorktreeRoot:        root,
-			ReadOnly:            true,
-			AutoDiscoverSecrets: true,
-			EgressMode:          sandbox.EgressDenyAll,
-			EgressPolicy:        &egressPolicy,
+			WorktreeRoot: root,
+			ReadOnly:     true,
+			EgressMode:   sandbox.EgressDenyAll,
+			EgressPolicy: &egressPolicy,
 		}
 		wrapped, wrapErr := prVerifyWrapExec(runCtx, wsSpec, resolvedArgv)
 		if wrapErr != nil {

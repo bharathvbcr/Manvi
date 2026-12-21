@@ -21,16 +21,48 @@ describe("check-contracts (Manvi)", () => {
     try {
       cpSync(path.join(REPO_ROOT, "packages", "shared-contracts"), path.join(tmp, "packages", "shared-contracts"), { recursive: true });
       cpSync(path.join(REPO_ROOT, "contracts", "serve.ops.schema.json"), path.join(tmp, "contracts", "serve.ops.schema.json"));
+      cpSync(path.join(REPO_ROOT, "protocols", "schema-versions", "v1.json"), path.join(tmp, "protocols", "schema-versions", "v1.json"));
       cpSync(path.join(REPO_ROOT, "manvi", "serve", "contract_manifest.json"), path.join(tmp, "manvi", "serve", "contract_manifest.json"));
+      cpSync(path.join(REPO_ROOT, "manvi", "serve", "schema_versions_v1.json"), path.join(tmp, "manvi", "serve", "schema_versions_v1.json"));
       cpSync(path.join(REPO_ROOT, "manvi", "serve", "protocol.go"), path.join(tmp, "manvi", "serve", "protocol.go"));
       cpSync(path.join(REPO_ROOT, "manvi", "serve", "server.go"), path.join(tmp, "manvi", "serve", "server.go"));
+      cpSync(path.join(REPO_ROOT, "manvi", "cmd", "manvi", "compat.go"), path.join(tmp, "manvi", "cmd", "manvi", "compat.go"));
 
-      const drifted = readFileSync(path.join(tmp, "manvi", "serve", "contract_manifest.json"), "utf8").replace("1.0.0", "0.9.9");
-      writeFileSync(path.join(tmp, "manvi", "serve", "contract_manifest.json"), drifted, "utf8");
+      const manifestPath = path.join(tmp, "manvi", "serve", "contract_manifest.json");
+      const parsed = JSON.parse(readFileSync(manifestPath, "utf8"));
+      parsed.version = "0.9.9";
+      writeFileSync(manifestPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
 
       const res = checkContracts(tmp);
       assert.equal(res.ok, false);
       assert.ok(res.errors.some((e) => e.includes("contract_manifest.json differs")));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("fails when manvi/cmd/manvi/compat.go hardcodes a hex compatManifestDigest literal", () => {
+    const tmp = mkdtempSync(path.join(tmpdir(), "manvi-contracts-compat-test-"));
+    try {
+      cpSync(path.join(REPO_ROOT, "packages", "shared-contracts"), path.join(tmp, "packages", "shared-contracts"), { recursive: true });
+      cpSync(path.join(REPO_ROOT, "contracts", "serve.ops.schema.json"), path.join(tmp, "contracts", "serve.ops.schema.json"));
+      cpSync(path.join(REPO_ROOT, "protocols", "schema-versions", "v1.json"), path.join(tmp, "protocols", "schema-versions", "v1.json"));
+      cpSync(path.join(REPO_ROOT, "manvi", "serve", "contract_manifest.json"), path.join(tmp, "manvi", "serve", "contract_manifest.json"));
+      cpSync(path.join(REPO_ROOT, "manvi", "serve", "schema_versions_v1.json"), path.join(tmp, "manvi", "serve", "schema_versions_v1.json"));
+      cpSync(path.join(REPO_ROOT, "manvi", "serve", "protocol.go"), path.join(tmp, "manvi", "serve", "protocol.go"));
+      cpSync(path.join(REPO_ROOT, "manvi", "serve", "server.go"), path.join(tmp, "manvi", "serve", "server.go"));
+      cpSync(path.join(REPO_ROOT, "manvi", "cmd", "manvi", "compat.go"), path.join(tmp, "manvi", "cmd", "manvi", "compat.go"));
+
+      const compatPath = path.join(tmp, "manvi", "cmd", "manvi", "compat.go");
+      const bad = readFileSync(compatPath, "utf8").replace(
+        "var compatManifestDigest = serve.CompatManifestDigest",
+        `const compatManifestDigest = "${"a".repeat(64)}"`,
+      );
+      writeFileSync(compatPath, bad, "utf8");
+
+      const res = checkContracts(tmp);
+      assert.equal(res.ok, false);
+      assert.ok(res.errors.some((e) => e.includes("serve.CompatManifestDigest")));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

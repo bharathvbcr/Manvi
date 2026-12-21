@@ -26,11 +26,11 @@ func TestAdaptiveModalInspectorAt80x24AndNarrowReject(t *testing.T) {
 	// Ctrl+B at 80x24 opens modal Inspector overlay.
 	key(a, "ctrl+b")
 	v := a.Current()
-	if !v.Inspector.Open {
-		t.Fatal("ctrl+b did not open inspector at 80x24")
+	if !v.Inspector.Open || !v.Inspector.modal {
+		t.Fatalf("ctrl+b did not open modal inspector at 80x24: open=%v modal=%v", v.Inspector.Open, v.Inspector.modal)
 	}
-	if !strings.Contains(a.notice, "modal") {
-		t.Fatalf("expected modal notice at 80x24, got %q", a.notice)
+	if a.notice != "" {
+		t.Fatalf("expected suppressed modal info notice at 80x24, got %q", a.notice)
 	}
 	if a.Context() != CtxInspector {
 		t.Fatalf("expected CtxInspector context while modal inspector is open, got %v", a.Context())
@@ -82,8 +82,11 @@ func TestAdaptiveModalInspectorAt80x24AndNarrowReject(t *testing.T) {
 
 	// /inspector command also opens modal Inspector at 80x24.
 	a.runCommand("inspector", "")
-	if !v.Inspector.Open || !strings.Contains(a.notice, "modal") {
-		t.Fatalf("/inspector at 80x24 failed: open=%v notice=%q", v.Inspector.Open, a.notice)
+	if !v.Inspector.Open || !v.Inspector.modal {
+		t.Fatalf("/inspector at 80x24 failed: open=%v modal=%v", v.Inspector.Open, v.Inspector.modal)
+	}
+	if a.notice != "" {
+		t.Fatalf("expected suppressed /inspector info notice at 80x24, got %q", a.notice)
 	}
 	// Click outside modal dismisses it.
 	_ = drawAt(a, 80, 24)
@@ -148,5 +151,98 @@ func TestAdaptiveInspectorResizeAcross116Boundary(t *testing.T) {
 	_ = drawAt(a, 24, 24)
 	if v.Focus == CtxInspector {
 		t.Fatalf("v.Focus stranded on CtxInspector after shrinking to 24 cols")
+	}
+}
+
+func TestInspectorModalOmitsInnerDividerAndSubtitleAndPreservesDockedDivider(t *testing.T) {
+	a, _ := newTestApp()
+	a.Dispatch(ActionResize{W: 80, H: 24})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindReasoning,
+		Text: "modal reasoning line",
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind:      ui.KindToolStart,
+		CallID:    "c1",
+		Tool:      "patch_file",
+		Arguments: []byte(`{"path":"main.go","target_content":"old","replacement_content":"new"}`),
+	}})
+	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
+		Kind: ui.KindToolResult, CallID: "c1", Tool: "patch_file", Text: "ok",
+	}})
+
+	key(a, "ctrl+b")
+	v := a.Current()
+	if !v.Inspector.Open || !v.Inspector.modal {
+		t.Fatalf("expected modal inspector open at 80x24, open=%v modal=%v", v.Inspector.Open, v.Inspector.modal)
+	}
+
+	buf := drawAt(a, 80, 24)
+	fullFrame := bufferString(buf)
+	if strings.Contains(fullFrame, "Esc close") {
+		t.Fatalf("modal inspector frame should not include duplicate \"Esc close\" subtitle:\n%s", fullFrame)
+	}
+
+	g := a.Theme.Glyphs()
+	vbar := []rune(g.VBar)[0]
+	insRect := v.Inspector.rect
+	for y := insRect.Y; y < insRect.Bottom(); y++ {
+		if got := buf.Cell(insRect.X, y).R; got == vbar {
+			t.Fatalf("modal inspector drew redundant inner left divider %q at (%d,%d):\n%s", got, insRect.X, y, fullFrame)
+		}
+	}
+	if v.Inspector.tabRects[TabThink].X != insRect.X {
+		t.Fatalf("expected modal tab strip to start at insRect.X=%d (no left divider or extra left padding), got %d",
+			insRect.X, v.Inspector.tabRects[TabThink].X)
+	}
+
+	// Keyboard 'y' copy must still invoke Inspector.CopyContent across all four tabs.
+	for _, tab := range []InspectorTab{TabThink, TabSteps, TabDiffs, TabInfo} {
+		v.Inspector.SetTab(tab)
+		_ = drawAt(a, 80, 24)
+		effs := a.Dispatch(ActionRune{Runes: []rune{'y'}})
+		var copied bool
+		for _, e := range effs {
+			if c, ok := e.(EffectCopy); ok && c.Text != "" {
+				copied = true
+			}
+		}
+		if !copied {
+			t.Fatalf("keyboard 'y' did not emit non-empty EffectCopy on tab %v, got %#v", tab, effs)
+		}
+	}
+
+	// Click-to-close via [×] button rect still closes the modal.
+	_ = drawAt(a, 80, 24)
+	closeBtn := v.Inspector.closeBtn
+	if closeBtn.Empty() {
+		t.Fatal("expected non-empty closeBtn rect in modal inspector")
+	}
+	a.Dispatch(ActionClick{X: closeBtn.X, Y: closeBtn.Y, Button: 1})
+	if v.Inspector.Open || v.Inspector.modal {
+		t.Fatalf("clicking closeBtn %+v did not close modal inspector: open=%v modal=%v", closeBtn, v.Inspector.Open, v.Inspector.modal)
+	}
+
+	// Re-open in modal at 80 cols, then widen to 120 cols and verify docked divider returns.
+	key(a, "ctrl+b")
+	_ = drawAt(a, 80, 24)
+	a.notice = ""
+	a.Dispatch(ActionResize{W: 120, H: 24})
+	dockedBuf := drawAt(a, 120, 24)
+	if v.Inspector.modal {
+		t.Fatal("expected ins.modal=false after widening to 120 columns")
+	}
+	dockedRect := v.Inspector.rect
+	if dockedRect.Empty() {
+		t.Fatal("expected non-empty docked inspector rect at 120 columns")
+	}
+	for y := dockedRect.Y; y < dockedRect.Bottom(); y++ {
+		if got := dockedBuf.Cell(dockedRect.X, y).R; got != vbar {
+			t.Fatalf("docked inspector missing left divider %q at (%d,%d), got %q", vbar, dockedRect.X, y, got)
+		}
+	}
+	if v.Inspector.tabRects[TabThink].X != dockedRect.X+2 {
+		t.Fatalf("expected docked tab strip at dockedRect.X+2=%d (divider + left pad), got %d",
+			dockedRect.X+2, v.Inspector.tabRects[TabThink].X)
 	}
 }

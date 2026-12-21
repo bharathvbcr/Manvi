@@ -176,8 +176,8 @@ func resolveContainmentAllowPaths(root string, allowPaths []string) ([]string, e
 		if trimmed == "" {
 			continue
 		}
-		normalized, outside := policy.NormalizeRepoPath(root, trimmed)
-		if outside || normalized == "" {
+		normalized, ok := normalizeContainedRepoPath(root, trimmed)
+		if !ok || normalized == "" {
 			return nil, fmt.Errorf("containment allowlist path %q is outside repository root", raw)
 		}
 		if normalized == "." {
@@ -430,12 +430,13 @@ func workspaceContainArgvWithCache(
 	// Linux bwrap mounts a private --tmpfs /tmp instead of bind-mounting the
 	// shared host /tmp directory.
 	return workspaceWrapCommand(ctx, sandbox.WorkspaceSpec{
-		Provider:        "shell",
-		WorktreeRoot:    root,
-		TmpDir:          strings.TrimSpace(tmpDir),
-		RepoSecretFiles: files,
-		RepoSecretDirs:  dirs,
-		DenyNetwork:     true,
+		Provider:            "shell",
+		WorktreeRoot:        root,
+		TmpDir:              strings.TrimSpace(tmpDir),
+		RepoSecretFiles:     files,
+		RepoSecretDirs:      dirs,
+		SecretDiscoveryMode: sandbox.SecretDiscoveryExplicitOnly,
+		DenyNetwork:         true,
 	}, argv)
 }
 
