@@ -180,14 +180,7 @@ type Deps struct {
 	// reads and launches work from. See docs/WORKBENCH.md, "Owner decisions of
 	// 2026-11-07".
 	Work *WorkBinding
-	// StandaloneTask, when set by an isolated harness such as manvibench,
-	// pre-checks out a synthetic task lease in the root session so verification
-	// and write-policy tools resolve without requiring an external dcstore
-	// process or a manual devcouncil_checkout_task call.
-	StandaloneTask *dc.Task
 }
-
-const standaloneLeaseToken = "standalone-lease"
 
 // Registry holds the tool set and the per-agent session.
 type Registry struct {
@@ -259,9 +252,6 @@ func New(deps Deps) (*Registry, error) {
 		deps.LeaseTTL = 15 * time.Minute
 	}
 	reg := &Registry{deps: deps, session: &Session{}}
-	if deps.StandaloneTask != nil && strings.TrimSpace(deps.StandaloneTask.ID) != "" {
-		reg.session.adopt(deps.StandaloneTask.ID, standaloneLeaseToken, defaultIdentity)
-	}
 	reg.ensureMCPInvalidationHook(deps.MCP)
 	return reg, nil
 }
@@ -299,6 +289,27 @@ func (r *Registry) Session() SessionState { return r.session.State() }
 // RootSession is the top-level agent's session, from which a dispatched
 // sub-agent's own is derived.
 func (r *Registry) RootSession() *Session { return r.session }
+
+// AdoptLease makes the root session hold a lease its host acquired from the
+// store, as if the agent had checked the task out itself. The store is asked
+// first, and a lease it does not call valid is refused, so the session never
+// holds a token the store has not issued. Every later write and verification
+// still asks the store about the lease, as they do for one taken through
+// devcouncil_checkout_task: adopting a lease does not exempt it from that.
+func (r *Registry) AdoptLease(ctx context.Context, taskID, token string) error {
+	if strings.TrimSpace(taskID) == "" || strings.TrimSpace(token) == "" {
+		return errors.New("devcouncil: adopting a lease needs a task id and a token")
+	}
+	valid, err := r.deps.Store.Valid(ctx, taskID, token)
+	if err != nil {
+		return fmt.Errorf("devcouncil: checking the lease on %s: %w", taskID, err)
+	}
+	if !valid {
+		return fmt.Errorf("devcouncil: the store does not hold a valid lease on %s for this token", taskID)
+	}
+	r.session.adopt(taskID, token, defaultIdentity)
+	return nil
+}
 
 // Register installs every tool into the harness registry.
 //
@@ -949,9 +960,6 @@ func (r *Registry) authorisingTask(ctx context.Context, verb string) (*dc.Task, 
 	state := r.sessionFor(ctx).State()
 	if state.TaskID == "" || state.Token == "" {
 		return nil, nil
-	}
-	if r.deps.StandaloneTask != nil && state.TaskID == r.deps.StandaloneTask.ID && state.Token == standaloneLeaseToken {
-		return r.deps.StandaloneTask, nil
 	}
 	valid, err := r.deps.Store.Valid(ctx, state.TaskID, state.Token)
 	if err != nil {

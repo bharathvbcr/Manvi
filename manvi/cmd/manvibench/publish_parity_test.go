@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -177,6 +178,9 @@ func TestBuildAndExportPublishedSummaryV1EmitsParityStagesAndProvenance(t *testi
 }
 
 func TestManviInProcessStandaloneTaskAvoidsCheckoutError(t *testing.T) {
+	// The standalone task is planned and leased in a real store, which
+	// BuildPipeline runs by name.
+	t.Setenv("PATH", filepath.Dir(testsupport.DCStore(t))+string(os.PathListSeparator)+os.Getenv("PATH"))
 	sandboxDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(sandboxDir, "slug.py"), []byte("def slug(s):\n    return s\n"), 0o644); err != nil {
 		t.Fatal(err)
