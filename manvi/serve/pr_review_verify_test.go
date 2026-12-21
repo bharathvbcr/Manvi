@@ -679,6 +679,15 @@ func TestPRGateChecksHonourTheReportSchema(t *testing.T) {
 			t.Fatalf("%q: verdict = %q, want %q", schema, verdict, PRVerdictNeedsReview)
 		}
 	}
+	// An unknown schema may keep its checks elsewhere, so finding none is no pass.
+	if got := parsePRGateV2Checks([]byte(`{"schema":"devcouncil.pr_gate/v3"}`)); len(got) != 1 || got[0].ReasonCode != "unsupported_schema" {
+		t.Fatalf("unknown schema without checks = %+v, want one not_run check", got)
+	}
+	for _, r := range []prgate.Report{{}, {Schema: prgate.SchemaVersion}} {
+		if got := prGateChecksFromReport(r); len(got) != 0 {
+			t.Fatalf("report %q without checks = %+v, want none", r.Schema, got)
+		}
+	}
 }
 
 func TestPRGateV2ChecksConsumption(t *testing.T) {

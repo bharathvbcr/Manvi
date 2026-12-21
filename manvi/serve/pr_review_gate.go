@@ -181,8 +181,9 @@ type prGateCheckItem struct {
 const prGateV2Schema = "devcouncil.pr_gate/v2"
 
 // parsePRGateV2Checks returns the report's per-check statuses. Checks under a
-// schema this build does not know are not trusted and not dropped: they come
-// back as one not_run check, which holds the verdict at needs_review.
+// schema this build does not know are not trusted and not dropped, even when
+// none are found where this build looks: they come back as one not_run check,
+// which holds the verdict at needs_review.
 func parsePRGateV2Checks(raw []byte) []prGateCheckItem {
 	var envelope struct {
 		Schema string            `json:"schema"`
@@ -191,8 +192,8 @@ func parsePRGateV2Checks(raw []byte) []prGateCheckItem {
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return nil
 	}
-	if len(envelope.Checks) == 0 {
-		return nil
+	if envelope.Schema == "" && len(envelope.Checks) == 0 {
+		return nil // the zero Report: no gate ran
 	}
 	if envelope.Schema != prgate.SchemaVersion && envelope.Schema != prGateV2Schema {
 		return []prGateCheckItem{{Name: "pr_gate", Status: PRCheckNotRun, ReasonCode: "unsupported_schema"}}
