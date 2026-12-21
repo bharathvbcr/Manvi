@@ -263,6 +263,8 @@ h2h_args=(
 )
 if (( NO_COVERAGE_AUDIT == 1 )); then
   h2h_args+=(--no-coverage-audit)
+elif (( ALLOW_SHORT_DRY_RUN == 1 )); then
+  h2h_args+=(--coverage-trials 200)
 fi
 
 h2h_status=0
@@ -327,6 +329,8 @@ compare_args=(
 )
 if (( NO_COVERAGE_AUDIT == 1 )); then
   compare_args+=(--no-coverage-audit)
+elif (( ALLOW_SHORT_DRY_RUN == 1 )); then
+  compare_args+=(--coverage-trials 200)
 fi
 
 if (( CAPTURE_BASELINE == 1 )); then
@@ -358,6 +362,8 @@ if [[ -n "$BASELINE" && -f "$BASELINE" ]]; then
   )
   if (( ALLOW_SHORT_DRY_RUN == 1 )); then
     compare_args+=(--gate-profile replay)
+  else
+    compare_args+=(--gate-profile stochastic)
   fi
 fi
 

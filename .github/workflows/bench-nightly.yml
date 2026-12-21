@@ -5,8 +5,11 @@
 #    scripts/local-model-server.sh (Qwen2.5-0.5B-Instruct Q4_K_M on loopback)
 #    and runs `manvibench --provider local` across `manvi` and `aider` with 3
 #    seeded repeats (`--repeat 3 --seed 0 --temperature 0.2 --schedule rotate`),
-#    comparing against `bench/baselines/ci-live/local-live-baseline.json` via
-#    `bench/compare.py --fail-on-regression` (without `--no-coverage-audit`).
+#    comparing against the frozen `bench/baselines/ci-live/local-live-baseline.json`
+#    via `bench/compare.py --wire-probe-only --fail-on-regression` (without
+#    `--no-coverage-audit`). Because the 0.5B CPU model scores 0.0% pass rate,
+#    this job is scoped strictly to wire, tool-decoding, token, and latency
+#    regression checks; pass-rate gating runs on the dedicated GPU/hosted suite.
 #
 # 2. `hosted-or-paid-manual` NEVER runs on pull_request or schedule. It runs
 #    only on `workflow_dispatch` when the maintainer explicitly sets
@@ -169,13 +172,14 @@ jobs:
             --transcripts \
             --allow-uncontained)
 
-          # Full multi-harness comparison (manvi + aider) against committed baseline
-          # without --no-coverage-audit so bootstrap 95% CIs and interval coverage are reported.
+          # Wire, latency, and tool-error smoke probe (manvi + aider) against frozen
+          # 0.5B CPU baseline in explicit wire_probe_only mode (pass-rate gating lives
+          # on the dedicated self-hosted GPU / hosted-provider pipeline).
           MH_RESULTS="$out_root/results" python3 bench/compare.py \
             --tag nightly-live \
             --reference-config manvi \
             --baseline bench/baselines/ci-live/local-live-baseline.json \
-            --max-drop 0.15 \
+            --wire-probe-only \
             --max-wall-s-increase 1.0 \
             --max-wall-s-abs 30.0 \
             --max-tool-errors-increase 0.5 \
@@ -188,7 +192,7 @@ jobs:
             --tag nightly-live \
             --reference-config manvi \
             --baseline bench/baselines/ci-live/local-live-baseline.json \
-            --max-drop 0.15 \
+            --wire-probe-only \
             --max-prompt-tokens-increase 0.50 \
             --max-output-tokens-increase 0.50 \
             --max-wall-s-increase 1.0 \
