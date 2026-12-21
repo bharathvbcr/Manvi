@@ -573,8 +573,13 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		if effect := flags.DescribePosture(ev.Posture); effect.Relaxed {
 			// Restated every session rather than once. The posture changes what
 			// a clean run means, and an operator who has not seen it will read
-			// a green result as an enforced one.
-			addWrapped(effect.Notice, th.Status(StatusWarn))
+			// a green result as an enforced one. Under yolo, keep the banner to
+			// its single-line summary rather than a multi-line essay.
+			notice := effect.Notice
+			if ev.Posture == flags.PostureYolo && effect.Short != "" {
+				notice = effect.Short
+			}
+			addWrapped(notice, th.Status(StatusWarn))
 		}
 
 	case ui.KindTurnStart:
@@ -660,6 +665,11 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		}
 		head := e.resultHead(th)
 		text := e.text()
+		if e.under || ev.Demoted != "" {
+			if bodyText, _, ok := ui.StripAdvisorySuffix(text); ok {
+				text = bodyText
+			}
+		}
 		// What a failed call printed is set in from the calls around it behind
 		// a rule in the failure colour. Flush with them and in the text colour,
 		// each line of it read as one more row of the transcript: a "FAIL" under
@@ -699,7 +709,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			if len(head) > 0 {
 				add(head.Truncate(body))
 			}
-			rows, hidden := e.preview(th, inner, plain)
+			rows, hidden := e.preview(text, th, inner, plain)
 			for _, l := range rows {
 				add(quote(l))
 			}
@@ -739,7 +749,54 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		if ev.Rule != "" && ev.Severity != "" {
 			note += " (" + ev.Severity + ")"
 		}
-		out = append(out, trailed(render.WrapText(ev.Text, body, th.Status(e.Status())), note, th, body)...)
+		if isRoutinePosturePolicy(e) {
+			dot := "  " + g.Dot + " "
+			tail := "hard rules off (yolo)"
+			if ev.Demoted != "" {
+				tail = "allowed by " + ev.Demoted
+			}
+			st := th.Status(e.Status())
+			var hdr render.Line
+			switch {
+			case e.Folded:
+				hdr = render.Styled(g.Collapsed+" ", th.Subtle())
+				if note != "" {
+					hdr = hdr.Append(note, st).Append(dot, th.Subtle())
+				}
+				hdr = hdr.Append(tail, th.Subtle())
+				out = append(out, hdr.Wrap(body)...)
+			case !e.Foldable:
+				if trimmed := strings.TrimSpace(ev.Text); trimmed != "" {
+					hdr = render.Styled(trimmed, st)
+					if note != "" {
+						hdr = hdr.Append(dot, th.Subtle()).Append(note, th.Subtle())
+					}
+					hdr = hdr.Append(dot, th.Subtle()).Append(tail, th.Subtle())
+				} else {
+					if note != "" {
+						hdr = render.Styled(note, st).Append(dot, th.Subtle())
+					}
+					hdr = hdr.Append(tail, th.Subtle())
+				}
+				out = append(out, hdr.Wrap(body)...)
+			default:
+				hdr = render.Styled(g.Expanded+" ", th.Subtle())
+				if note != "" {
+					hdr = hdr.Append(note, st).Append(dot, th.Subtle())
+				}
+				hdr = hdr.Append(tail, th.Subtle())
+				out = append(out, hdr.Wrap(body)...)
+				if strings.TrimSpace(ev.Text) != "" {
+					addCapped(ev.Text, th.Muted())
+				}
+			}
+			break
+		}
+		shown, rest := capRendered(ev.Text)
+		out = append(out, trailed(render.WrapText(shown, body, th.Status(e.Status())), note, th, body)...)
+		if rest != "" {
+			addWrapped(omittedMarker(rest), th.Subtle())
+		}
 		if ev.Severity == "hard" {
 			addWrapped("this rule is never grantable; change the approach", th.Subtle())
 		}
@@ -821,7 +878,7 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 	addWrapped := func(text string, s render.Style) {
 		out = append(out, render.WrapText(text, body, s)...)
 	}
-	if ev.Demoted != "" {
+	if ev.Demoted != "" && !isRoutinePosturePolicy(e) {
 		addWrapped(fmt.Sprintf("%s would have blocked this — allowed by %s", ev.Rule, ev.Demoted),
 			th.Status(StatusGranted))
 	}
@@ -829,10 +886,22 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 		addWrapped(fmt.Sprintf("cleared by %s (%s) — not a clean pass", ev.GrantID, ev.GrantedBy),
 			th.Status(StatusGranted))
 	}
-	if len(ev.Degraded) > 0 {
+	if len(ev.Degraded) > 0 && !isStandingYoloDegraded(e) {
 		// Printing nothing here is what would make an unexamined result look
-		// examined, so it is never folded away and never truncated to a count.
-		out = append(out, qualList("checks that did not run", ev.Degraded, th, body, th.Status(StatusDegraded))...)
+		// examined, so it is never hidden. On folded notices/reports with
+		// multiple or verbose diagnostic caveats (such as background index
+		// builds), summarize the count on one row and reveal every item when
+		// unfolded.
+		if (ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport) && e.Folded && hasVerboseDegraded(ev.Degraded) {
+			unit := "caveats"
+			if len(ev.Degraded) == 1 {
+				unit = "caveat"
+			}
+			addWrapped(fmt.Sprintf("checks that did not run: %d %s (%s details)",
+				len(ev.Degraded), unit, th.Glyphs().Collapsed), th.Status(StatusDegraded))
+		} else {
+			out = append(out, qualList("checks that did not run", ev.Degraded, th, body, th.Status(StatusDegraded))...)
+		}
 	}
 	weak := ev.Weakened
 	if ev.Kind == ui.KindSessionStart {
@@ -899,8 +968,8 @@ func beyondPosture(posture string, weak []string) []string {
 // what came back, and one that failed keeps the head of what it printed.
 func (e *Entry) summarized() bool {
 	switch e.Event.Kind {
-	case ui.KindToolStart, ui.KindToolResult, ui.KindNotice, ui.KindReport:
-		// A notice, report, or foldable tool call folds its detail alone; see build.
+	case ui.KindToolStart, ui.KindToolResult, ui.KindNotice, ui.KindReport, ui.KindPolicy:
+		// A notice, report, policy notice, or foldable tool call folds its detail alone; see build.
 		return false
 	}
 	return e.Folded
@@ -1066,9 +1135,9 @@ const (
 // Only the head is laid out. The text handed to the wrapper is bounded by what
 // the preview can show, so a result that is one line of several megabytes costs
 // a few rows' worth of work rather than all of it.
-func (e *Entry) preview(th Theme, body int, plain render.Style) (rows []render.Line, hidden string) {
+func (e *Entry) preview(text string, th Theme, body int, plain render.Style) (rows []render.Line, hidden string) {
 	limit := previewErrLines
-	head, more, clipped := previewHead(e.text(), limit, body)
+	head, more, clipped := previewHead(text, limit, body)
 	rows = renderPre(head, th, body, plain)
 	if len(rows) > limit {
 		rows, clipped = rows[:limit], true

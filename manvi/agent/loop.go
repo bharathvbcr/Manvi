@@ -2761,9 +2761,13 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 			}
 		} else if result.Blocked {
 			out.Denied++
+			reason := result.PolicyReason
+			if reason == "" {
+				reason = result.Text
+			}
 			if _, err := l.appendEvent(session.PolicyDenied, session.DenialData{
 				ToolCallID: id, Tool: name,
-				Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
+				Rule: result.Rule, Severity: result.Severity, Reason: reason,
 			}); err != nil {
 				return err
 			}
@@ -2775,7 +2779,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 			out.Qualified++
 			if _, err := l.appendEvent(session.PolicyQualified, session.QualificationData{
 				ToolCallID: id, Tool: name,
-				Rule: result.Rule, Severity: result.Severity, Reason: result.Text,
+				Rule: result.Rule, Severity: result.Severity, Reason: result.PolicyReason,
 				Demoted: result.Demoted, Widened: result.Widened, Degraded: result.Degraded,
 			}); err != nil {
 				return err
@@ -2783,6 +2787,10 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		}
 	}
 	if len(result.Grants) > 0 {
+		grantReason := result.PolicyReason
+		if grantReason == "" {
+			grantReason = result.Text
+		}
 		for _, g := range result.Grants {
 			target := g.Target
 			if target == "" {
@@ -2794,15 +2802,19 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 			}
 			if _, err := l.appendEvent(session.GrantApplied, session.GrantData{
 				GrantID: g.GrantID, GrantedBy: g.GrantedBy,
-				Rule: rule, Target: target, Reason: result.Text,
+				Rule: rule, Target: target, Reason: grantReason,
 			}); err != nil {
 				return err
 			}
 		}
 	} else if result.GrantID != "" {
+		grantReason := result.PolicyReason
+		if grantReason == "" {
+			grantReason = result.Text
+		}
 		if _, err := l.appendEvent(session.GrantApplied, session.GrantData{
 			GrantID: result.GrantID, GrantedBy: result.GrantedBy,
-			Rule: result.Rule, Target: name, Reason: result.Text,
+			Rule: result.Rule, Target: name, Reason: grantReason,
 		}); err != nil {
 			return err
 		}
