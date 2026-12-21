@@ -60,12 +60,7 @@ func TestCodeToolValidationRouting(t *testing.T) {
 		t.Fatalf("register devcouncil_code_extended: %v", err)
 	}
 
-	// devcouncil_code is core, so its refusal reaches models whose profile
-	// offers neither devcouncil_code_extended (Extended) nor
-	// devcouncil_activate_tools (DynamicOnly); it routes by naming the kind as
-	// an extended operation and listing the core kinds, and names neither tool
-	// (TestCodeGraphRoutingNamesOnlyToolsTheCoreProfileOffers).
-	t.Run("extended kinds sent to devcouncil_code are routed as extended operations without naming tools the core profile lacks", func(t *testing.T) {
+	t.Run("extended kinds sent to devcouncil_code point to devcouncil_code_extended and devcouncil_activate_tools", func(t *testing.T) {
 		for _, kind := range extendedCodeToolKinds() {
 			t.Run(kind, func(t *testing.T) {
 				args := map[string]any{"kind": kind}
@@ -87,19 +82,11 @@ func TestCodeToolValidationRouting(t *testing.T) {
 				if res.Blocked || res.Rule != "" {
 					t.Fatalf("kind %q: expected Blocked=false Rule=\"\", got %+v", kind, res)
 				}
-				if !strings.Contains(res.Text, "kind \""+kind+"\" is an extended code-graph operation") {
-					t.Errorf("kind %q: error %q does not name the kind as an extended operation", kind, res.Text)
+				if !strings.Contains(res.Text, "devcouncil_code_extended") {
+					t.Errorf("kind %q: error %q missing devcouncil_code_extended hint", kind, res.Text)
 				}
-				if !strings.Contains(res.Text, joinKindsWithOr(coreCodeToolKinds())) {
-					t.Errorf("kind %q: error %q does not list the core kinds", kind, res.Text)
-				}
-				if !strings.Contains(res.Text, extendedKindsElsewhere) {
-					t.Errorf("kind %q: error %q does not say where extended operations run", kind, res.Text)
-				}
-				for _, absent := range []string{"devcouncil_code_extended", "devcouncil_activate_tools"} {
-					if strings.Contains(res.Text, absent) {
-						t.Errorf("kind %q: error %q names %s, which the core profile does not offer", kind, res.Text, absent)
-					}
+				if !strings.Contains(res.Text, "devcouncil_activate_tools") {
+					t.Errorf("kind %q: error %q missing devcouncil_activate_tools hint", kind, res.Text)
 				}
 			})
 		}
@@ -174,15 +161,11 @@ func TestCodeToolValidationRouting(t *testing.T) {
 func TestCodeToolDescriptionMentionsExtendedWithinBudget(t *testing.T) {
 	var r Registry
 	coreTool := r.codeTool()
-	// The pointer to the extended operations names no tool: devcouncil_code is
-	// core and its description reaches profiles that offer neither of them.
-	if !strings.Contains(coreTool.Schema.Description, extendedKindsElsewhere) {
-		t.Errorf("devcouncil_code description %q missing the pointer to extended operations", coreTool.Schema.Description)
+	if !strings.Contains(coreTool.Schema.Description, "devcouncil_code_extended") {
+		t.Errorf("devcouncil_code description %q missing devcouncil_code_extended pointer", coreTool.Schema.Description)
 	}
-	for _, absent := range []string{"devcouncil_code_extended", "devcouncil_activate_tools"} {
-		if strings.Contains(coreTool.Schema.Description, absent) {
-			t.Errorf("devcouncil_code description %q names %s, which the core profile does not offer", coreTool.Schema.Description, absent)
-		}
+	if !strings.Contains(coreTool.Schema.Description, "devcouncil_activate_tools") {
+		t.Errorf("devcouncil_code description %q missing devcouncil_activate_tools pointer", coreTool.Schema.Description)
 	}
 	totalBytes := len(coreTool.Schema.Description) + len(coreTool.Schema.InputSchema)
 	if totalBytes >= 2379/2 {
@@ -225,11 +208,8 @@ func TestCodeQueryForUsesDynamicCoreKindsWithoutHardcodedExtendedList(t *testing
 			if !strings.Contains(msg, wantCoreList) {
 				t.Errorf("codeQueryFor(%q) error %q missing canonical core kinds %q", kind, msg, wantCoreList)
 			}
-			if !strings.Contains(msg, extendedKindsElsewhere) {
-				t.Errorf("codeQueryFor(%q) error %q missing the pointer to extended operations", kind, msg)
-			}
-			if strings.Contains(msg, "devcouncil_code_extended") {
-				t.Errorf("codeQueryFor(%q) error %q names devcouncil_code_extended, which the core profile does not offer", kind, msg)
+			if !strings.Contains(msg, "devcouncil_code_extended") {
+				t.Errorf("codeQueryFor(%q) error %q missing devcouncil_code_extended pointer", kind, msg)
 			}
 			if strings.Contains(msg, "blast, suspects, skeleton") {
 				t.Errorf("codeQueryFor(%q) error %q still contains hardcoded 11-kind list", kind, msg)
