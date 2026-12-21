@@ -97,12 +97,14 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndRefusesTicketlessMutat
 		"gh pr --repo=acme/gitpulse list",
 		"env -u FOO gh pr view 7",
 		"gh pr list",
-		"gh pr create --title test --body body --base main --head feat",
-		"gh pr review 7 --approve",
+		"gh pr status",
+		"gh pr diff 7",
+		"gh pr checks 7",
 		"gh pr checkout 7",
 		`echo "gh pr merge 1"`,
 		"gh api repos/acme/gitpulse/pulls/7",
 		"gh api -X GET repos/acme/gitpulse/pulls/7",
+		"gh api -X HEAD repos/acme/gitpulse/pulls/7",
 		"gh api repos/acme/gitpulse/issues",
 		`gh api graphql -f query='query { viewer { login } }'`,
 	} {
@@ -111,6 +113,20 @@ func TestPostureHostStillDemotesNonMutatingGhPrCommandsAndRefusesTicketlessMutat
 		}))[0])
 		if d.Action != policy.Allow {
 			t.Errorf("%q: action = %q rule = %q demoted = %q, want demoted allow", cmd, d.Action, d.Rule, d.Demoted)
+		}
+	}
+
+	// Non-read-only gh pr subcommands (such as create and review) are blocked
+	// as Hard denials by the read-only allowlist.
+	for _, cmd := range []string{
+		"gh pr create --title test --body body --base main --head feat",
+		"gh pr review 7 --approve",
+	} {
+		d := decodeDecision(t, roundTrip(t, hostOpts(), commandCheckWith(t, CommandCheckParams{
+			Command: cmd,
+		}))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("%q: action = %q rule = %q severity = %q demoted = %q, want hard deny", cmd, d.Action, d.Rule, d.Severity, d.Demoted)
 		}
 	}
 
