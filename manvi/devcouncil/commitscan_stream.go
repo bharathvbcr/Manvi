@@ -122,8 +122,18 @@ type blobSink interface {
 }
 
 // batchItem is one object asked of cat-file, and the name it is reported under.
+// objType is the expected Git object type ("blob", "commit", or "tag"); empty
+// defaults to "blob".
 type batchItem struct {
 	id, label string
+	objType   string
+}
+
+func (i batchItem) expectedType() string {
+	if i.objType == "" {
+		return "blob"
+	}
+	return i.objType
 }
 
 // batchReader unframes `git cat-file --batch` output. It is the stdout writer of
@@ -225,12 +235,21 @@ func (b *batchReader) begin(header string) error {
 		return fmt.Errorf("git cat-file --batch answered more objects than were asked for: %q", header)
 	}
 	item := b.items[b.next]
+	wantType := item.expectedType()
+	switch wantType {
+	case "blob", "commit", "tag":
+	default:
+		return fmt.Errorf("git cat-file --batch: unsupported expected object type %q for %s (%s)", wantType, item.label, item.id)
+	}
 	fields := strings.Fields(header)
 	if len(fields) == 2 && fields[1] == "missing" {
-		return fmt.Errorf("the staged blob %s (%s) is not in the object store, so it was not scanned", item.label, item.id)
+		if wantType == "blob" {
+			return fmt.Errorf("the staged blob %s (%s) is not in the object store, so it was not scanned", item.label, item.id)
+		}
+		return fmt.Errorf("the %s object %s (%s) is not in the object store, so it was not scanned", wantType, item.label, item.id)
 	}
-	if len(fields) != 3 || fields[0] != item.id || fields[1] != "blob" {
-		return fmt.Errorf("git cat-file --batch answered %q for %s (%s), not a blob header", header, item.label, item.id)
+	if len(fields) != 3 || fields[0] != item.id || fields[1] != wantType {
+		return fmt.Errorf("git cat-file --batch answered %q for %s (%s), not a %s header", header, item.label, item.id, wantType)
 	}
 	size, err := strconv.ParseInt(fields[2], 10, 64)
 	if err != nil || size < 0 {

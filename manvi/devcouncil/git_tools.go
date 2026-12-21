@@ -559,7 +559,7 @@ func (r *Registry) gitCommit(ctx context.Context, call tools.Call) tools.Result 
 
 	ctx, cancel := context.WithTimeout(ctx, gitTimeout)
 	defer cancel()
-	refusal, checkedTree, scanNotes := r.checkStagedForCommit(ctx)
+	refusal, checkedTree, scanNotes := r.checkStagedForCommitWithMessage(ctx, args.Message)
 	if refusal != nil {
 		return *refusal
 	}
