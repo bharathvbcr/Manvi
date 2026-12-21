@@ -37,6 +37,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/gitversion"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
@@ -4440,6 +4441,9 @@ func checkPRReviewRepoPath(p string) error {
 	// returns; the encoder refuses it, and the whole response with it.
 	if !utf8.ValidString(p) {
 		return errors.New("repository path is not UTF-8")
+	}
+	if _, _, hasDrive := winpath.SplitDrivePrefix(p); hasDrive || winpath.IsDriveRelative(p) || winpath.HasUnsafePath(p) {
+		return errors.New("invalid repository path")
 	}
 	clean := filepath.ToSlash(filepath.Clean(p))
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {

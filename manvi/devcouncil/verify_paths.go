@@ -10,8 +10,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
 // This file is the check for a turn that holds no task lease.
@@ -335,8 +333,8 @@ func (r *Registry) partitionPaths(paths []string) (examined, skipped, omitted []
 			continue
 		}
 
-		normalized, outside := policy.NormalizeRepoPath(r.deps.Root, p)
-		if outside {
+		normalized, ok := normalizeContainedRepoPath(r.deps.Root, p)
+		if !ok {
 			// Reachable only with hard rules off. The gates read a repository
 			// diff, and a path outside the repository is not in one — so this
 			// is a gap in coverage, not a decision not to look.
@@ -599,8 +597,8 @@ func truncateOutput(s string) string {
 // package.
 func (r *Registry) ExistingPaths(paths []string) (present, missing []string) {
 	for _, p := range paths {
-		normalized, outside := policy.NormalizeRepoPath(r.deps.Root, p)
-		if outside {
+		normalized, ok := normalizeContainedRepoPath(r.deps.Root, p)
+		if !ok {
 			missing = append(missing, p)
 			continue
 		}

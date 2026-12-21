@@ -2118,8 +2118,10 @@ with tempfile.TemporaryDirectory(prefix="mh-pool-failclosed-gate-") as root:
           f"cells:{MODEL}|full" not in (fc_base_doc.get("degenerate_intervals") or {}),
           str(fc_base_doc.get("degenerate_intervals")))
 
-    # Baseline against itself passes and populates all required gate fields.
-    gate_self = cmp_mod.evaluate_regression_gate(fc_base_doc, fc_base_doc, max_drop=0.0)
+    # Baseline against itself passes under replay profile and populates all required gate fields.
+    gate_self = cmp_mod.evaluate_regression_gate(
+        fc_base_doc, fc_base_doc, max_drop=0.0, gate_profile="replay"
+    )
     check("baseline against itself passes and populates new gate fields",
           gate_self["passed"] is True
           and gate_self.get("dropped_baseline_cells") == []
@@ -2142,7 +2144,8 @@ with tempfile.TemporaryDirectory(prefix="mh-pool-failclosed-gate-") as root:
           and f"{MODEL}|baseline" in (gate_drop_cell.get("dropped_baseline_cells") or []),
           str(gate_drop_cell))
     gate_drop_cell_waived = cmp_mod.evaluate_regression_gate(
-        doc_drop_cell, fc_base_doc, max_drop=0.0, allow_dropped_cells=True
+        doc_drop_cell, fc_base_doc, max_drop=0.0, allow_dropped_cells=True,
+        gate_profile="replay",
     )
     check("dropped baseline cell passes when allow_dropped_cells=True and records waiver",
           gate_drop_cell_waived["passed"] is True
@@ -2202,16 +2205,20 @@ with tempfile.TemporaryDirectory(prefix="mh-pool-failclosed-gate-") as root:
     doc_new_degen.setdefault("degenerate_intervals", {})[f"cells:{MODEL}|full"] = (
         "no observed variance across 3 repeats"
     )
-    gate_new_degen = cmp_mod.evaluate_regression_gate(doc_new_degen, fc_base_doc, max_drop=0.0)
+    gate_new_degen = cmp_mod.evaluate_regression_gate(
+        doc_new_degen, fc_base_doc, max_drop=0.0, gate_profile="replay"
+    )
     check("newly degenerate interval fails closed with degenerate_intervals",
           gate_new_degen["passed"] is False
           and "degenerate_intervals" in (gate_new_degen.get("failure_reasons") or [])
           and f"{MODEL}|full" in (gate_new_degen.get("degenerate_cells") or []),
           str(gate_new_degen))
 
-    # 7. Strict degeneracy enforcement fails even when baseline was also degenerate.
+    # 7. Strict degeneracy enforcement fails even when baseline was also degenerate
+    #    and gate_profile="replay" was passed explicitly.
     gate_strict_degen = cmp_mod.evaluate_regression_gate(
-        fc_base_doc, fc_base_doc, max_drop=0.0, strict_degeneracy=True
+        fc_base_doc, fc_base_doc, max_drop=0.0, gate_profile="replay",
+        strict_degeneracy=True,
     )
     check("strict_degeneracy fails closed on baseline-matched degenerate cell",
           gate_strict_degen["passed"] is False

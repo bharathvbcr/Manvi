@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -646,9 +647,8 @@ func isRemotePRMutationCommand(command string) bool {
 }
 
 // clauseInvokesRemotePRMutation reports whether one shell command merges,
-// closes, or mutates a pull request on the remote: `gh pr merge`,
-// `gh pr close`, `gh issue close`, or a `gh api` call that does the same
-// through the REST or GraphQL surface.
+// closes, edits, reopens, reviews, or readies a remote pull request via
+// `gh pr`, `gh issue`, or a `gh api` call through the REST or GraphQL surface.
 func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 	unwrapped, unwrappedDyn, failClosedWrapper := unwrapCommandWrappers(tokens, dynamic)
 	if failClosedWrapper != "" {
@@ -697,7 +697,14 @@ func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 		if i < len(unwrapped) && unwrappedDyn[i] {
 			return true
 		}
-		return i < len(unwrapped) && (unwrapped[i] == "merge" || unwrapped[i] == "close")
+		if i >= len(unwrapped) {
+			return false
+		}
+		switch unwrapped[i] {
+		case "merge", "close", "edit", "reopen", "review", "ready":
+			return true
+		}
+		return false
 	case "issue":
 		i++
 		for i < len(unwrapped) && strings.HasPrefix(unwrapped[i], "-") {
@@ -713,7 +720,14 @@ func clauseInvokesRemotePRMutation(tokens []string, dynamic []bool) bool {
 		if i < len(unwrapped) && unwrappedDyn[i] {
 			return true
 		}
-		return i < len(unwrapped) && unwrapped[i] == "close"
+		if i >= len(unwrapped) {
+			return false
+		}
+		switch unwrapped[i] {
+		case "close", "edit", "reopen":
+			return true
+		}
+		return false
 	case "api":
 		if slices.Contains(unwrappedDyn[i+1:], true) {
 			return true
@@ -731,53 +745,45 @@ var ghAPIValueFlags = map[string]bool{
 	"--hostname": true, "-p": true, "--preview": true,
 }
 
-// pullMergePath and pullPath match the REST endpoints that merge or edit a pull
-// request (and the issue endpoint, which edits a pull request's state too).
+// pullMergePath, pullReviewPath, and pullEditPath match the REST endpoints
+// that merge, review, or edit a pull request (and the issue endpoint, which
+// edits a pull request's state too).
 var (
 	pullMergePath = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`(^|/)pulls/[^/]+/merge$`)
+	})
+	pullReviewPath = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(^|/)pulls/[^/]+/reviews(/|$)`)
 	})
 	pullEditPath = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`(^|/)(pulls|issues)/[^/]+$`)
 	})
 )
 
-// graphqlPRMutations are the GraphQL mutations that merge, close, update, or
-// queue the merge of a pull request. Matched case-insensitively against the
-// query text.
-var graphqlPRMutations = []string{"mergepullrequest", "closepullrequest", "enablepullrequestautomerge", "updatepullrequest"}
+// graphqlPRMutations are the GraphQL mutations that merge, close, reopen,
+// update, review, ready/draft-toggle, or queue the merge of a pull request.
+// Matched case-insensitively against the query text.
+var graphqlPRMutations = []string{
+	"mergepullrequest",
+	"closepullrequest",
+	"enablepullrequestautomerge",
+	"updatepullrequest",
+	"enqueuepullrequest",
+	"reopenpullrequest",
+	"addpullrequestreview",
+	"submitpullrequestreview",
+	"markpullrequestreadyforreview",
+	"convertpullrequesttodraft",
+}
 
 // ghAPIMutatesPullRequest decides, fail-closed, whether the arguments of a
-// `gh api` call merge or close a pull request. A body the policy cannot read
+// `gh api` call mutate a pull request. A body the policy cannot read
 // (`--input`, a `@file` field value) on a write-capable request counts as one.
 func ghAPIMutatesPullRequest(args []string) bool {
 	var method, endpoint string
 	var hasBody, unreadable bool
 	fields := map[string]string{}
-	for j := 0; j < len(args); j++ {
-		arg := args[j]
-		if arg == "--" {
-			continue
-		}
-		if !strings.HasPrefix(arg, "-") {
-			if endpoint == "" {
-				endpoint = arg
-			}
-			continue
-		}
-		name, value, hasValue := arg, "", false
-		switch {
-		case strings.HasPrefix(arg, "--"):
-			if k, v, ok := strings.Cut(arg, "="); ok {
-				name, value, hasValue = k, v, true
-			}
-		case len(arg) > 2 && ghAPIValueFlags[arg[:2]]:
-			name, value, hasValue = arg[:2], arg[2:], true
-		}
-		if !hasValue && ghAPIValueFlags[name] && j+1 < len(args) {
-			j++
-			value, hasValue = args[j], true
-		}
+	applyFlag := func(name, value string) {
 		switch name {
 		case "-X", "--method":
 			method = strings.ToUpper(strings.TrimSpace(value))
@@ -792,6 +798,49 @@ func ghAPIMutatesPullRequest(args []string) bool {
 			hasBody, unreadable = true, true
 		}
 	}
+	for j := 0; j < len(args); j++ {
+		arg := args[j]
+		if arg == "--" {
+			continue
+		}
+		if !strings.HasPrefix(arg, "-") {
+			if endpoint == "" {
+				endpoint = arg
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "--") {
+			name, value, hasValue := arg, "", false
+			if k, v, ok := strings.Cut(arg, "="); ok {
+				name, value, hasValue = k, v, true
+			}
+			if !hasValue && ghAPIValueFlags[name] && j+1 < len(args) {
+				j++
+				value = args[j]
+			}
+			applyFlag(name, value)
+			continue
+		}
+		// Parse short-flag clusters left-to-right per spf13/pflag rules:
+		// boolean short flags are skipped, and the first value flag consumes
+		// either the remaining characters in the token or the next token.
+		for idx, r := range arg[1:] {
+			name := "-" + string(r)
+			if !ghAPIValueFlags[name] {
+				continue
+			}
+			rest := arg[1+idx+len(string(r)):]
+			value := ""
+			if rest != "" {
+				value = rest
+			} else if j+1 < len(args) {
+				j++
+				value = args[j]
+			}
+			applyFlag(name, value)
+			break
+		}
+	}
 	if method == "" {
 		method = "GET"
 		if hasBody {
@@ -799,17 +848,31 @@ func ghAPIMutatesPullRequest(args []string) bool {
 		}
 	}
 	lowerEndpoint := strings.ToLower(endpoint)
-	switch {
-	case strings.HasPrefix(lowerEndpoint, "https://"):
-		endpoint = endpoint[len("https://"):]
-	case strings.HasPrefix(lowerEndpoint, "http://"):
-		endpoint = endpoint[len("http://"):]
-	}
-	if q := strings.IndexAny(endpoint, "?#"); q >= 0 {
-		endpoint = endpoint[:q]
-	}
-	if slash := strings.Index(endpoint, "/"); slash >= 0 && strings.Contains(endpoint[:slash], ".") {
-		endpoint = endpoint[slash:] // drop the host
+	if strings.HasPrefix(lowerEndpoint, "https://") || strings.HasPrefix(lowerEndpoint, "http://") {
+		if u, err := url.Parse(endpoint); err == nil {
+			endpoint = u.Path
+		} else {
+			if strings.HasPrefix(lowerEndpoint, "https://") {
+				endpoint = endpoint[len("https://"):]
+			} else {
+				endpoint = endpoint[len("http://"):]
+			}
+			if q := strings.IndexAny(endpoint, "?#"); q >= 0 {
+				endpoint = endpoint[:q]
+			}
+			if slash := strings.Index(endpoint, "/"); slash >= 0 {
+				endpoint = endpoint[slash:]
+			} else {
+				endpoint = ""
+			}
+		}
+	} else {
+		if q := strings.IndexAny(endpoint, "?#"); q >= 0 {
+			endpoint = endpoint[:q]
+		}
+		if slash := strings.Index(endpoint, "/"); slash >= 0 && strings.Contains(endpoint[:slash], ".") {
+			endpoint = endpoint[slash:] // drop the host
+		}
 	}
 	endpoint = strings.Trim(endpoint, "/")
 	if len(endpoint) >= len("api/v3/") && strings.EqualFold(endpoint[:len("api/v3/")], "api/v3/") {
@@ -832,6 +895,9 @@ func ghAPIMutatesPullRequest(args []string) bool {
 		return false
 	}
 	if pullMergePath().MatchString(endpoint) {
+		return true
+	}
+	if pullReviewPath().MatchString(endpoint) && method != "GET" && method != "HEAD" {
 		return true
 	}
 	if pullEditPath().MatchString(endpoint) && method != "GET" && method != "HEAD" {
@@ -971,117 +1037,48 @@ var (
 	}
 )
 
-// consumeXargsFlags strips leading GNU/BSD xargs flags and returns the wrapped
-// command tokens. Because xargs injects stdin items as dynamic runtime
-// arguments (or substitutes them into replace-str placeholders from -I/-J/-i/
-// --replace), any remaining command has placeholder-bearing tokens marked
-// dynamic and a trailing dynamic sentinel appended on cloned slices.
-func consumeXargsFlags(work []string, dyn []bool) ([]string, []bool, bool) {
-	replaceStr := ""
-	for len(work) > 0 {
-		if dyn[0] {
-			return nil, nil, true
-		}
-		arg := work[0]
+// xargsFlagsFailClosed reports whether consumed xargs option tokens contain
+// replacement flags (-I, -i, -J, --replace, --replace=*) or a value-taking
+// option missing its operand, all of which must fail closed.
+func xargsFlagsFailClosed(flags []string) bool {
+	for i := 0; i < len(flags); i++ {
+		arg := flags[i]
 		if arg == "--" {
-			work = work[1:]
-			dyn = dyn[1:]
-			break
-		}
-		if arg == "-" || !strings.HasPrefix(arg, "-") {
-			break
+			return false
 		}
 		if strings.HasPrefix(arg, "--") {
-			switch {
-			case arg == "--replace":
-				replaceStr = "{}"
-				work = work[1:]
-				dyn = dyn[1:]
-			case strings.HasPrefix(arg, "--replace="):
-				replaceStr = strings.TrimPrefix(arg, "--replace=")
-				work = work[1:]
-				dyn = dyn[1:]
-			case xargsLongValueFlags[arg]:
-				if len(work) < 2 {
-					return nil, nil, false
+			if arg == "--replace" || strings.HasPrefix(arg, "--replace=") {
+				return true
+			}
+			if xargsLongValueFlags[arg] {
+				if i+1 >= len(flags) {
+					return true
 				}
-				if dyn[1] {
-					return nil, nil, true
-				}
-				work = work[2:]
-				dyn = dyn[2:]
-			default:
-				work = work[1:]
-				dyn = dyn[1:]
+				i++
 			}
 			continue
 		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			return false
+		}
 		short := arg[1:]
-		consumed := false
 		for idx := 0; idx < len(short); idx++ {
-			switch short[idx] {
-			case 'I', 'J':
-				if idx+1 < len(short) {
-					replaceStr = short[idx+1:]
-					work = work[1:]
-					dyn = dyn[1:]
-				} else if len(work) >= 2 {
-					if dyn[1] {
-						return nil, nil, true
-					}
-					replaceStr = work[1]
-					work = work[2:]
-					dyn = dyn[2:]
-				} else {
-					return nil, nil, false
-				}
-				consumed = true
-			case 'i':
-				if idx+1 < len(short) {
-					replaceStr = short[idx+1:]
-					work = work[1:]
-					dyn = dyn[1:]
-					consumed = true
-				} else {
-					replaceStr = "{}"
-				}
-			case 'a', 'd', 'E', 'L', 'n', 'P', 'R', 'S':
-				if idx+1 < len(short) {
-					work = work[1:]
-					dyn = dyn[1:]
-				} else if len(work) >= 2 {
-					if dyn[1] {
-						return nil, nil, true
-					}
-					work = work[2:]
-					dyn = dyn[2:]
-				} else {
-					return nil, nil, false
-				}
-				consumed = true
+			ch := short[idx]
+			if ch == 'I' || ch == 'i' || ch == 'J' {
+				return true
 			}
-			if consumed {
+			if strings.IndexByte("adELnPsRS", ch) >= 0 {
+				if idx+1 == len(short) {
+					if i+1 >= len(flags) {
+						return true
+					}
+					i++
+				}
 				break
 			}
 		}
-		if !consumed {
-			work = work[1:]
-			dyn = dyn[1:]
-		}
 	}
-	if len(work) == 0 {
-		return nil, nil, false
-	}
-	outWork := append(slices.Clone(work), "")
-	outDyn := append(slices.Clone(dyn), true)
-	if replaceStr != "" {
-		for k := 0; k < len(work); k++ {
-			if strings.Contains(outWork[k], replaceStr) {
-				outDyn[k] = true
-			}
-		}
-	}
-	return outWork, outDyn, false
+	return false
 }
 
 // consumeRunnerFlags strips leading POSIX/GNU flags from work/dyn for a
@@ -1430,11 +1427,30 @@ func unwrapCommandWrappers(tokens []string, dynamic []bool) ([]string, []bool, s
 		case "xargs":
 			work = work[1:]
 			dyn = dyn[1:]
+			before := work
 			var fc bool
-			work, dyn, fc = consumeXargsFlags(work, dyn)
+			work, dyn, fc = consumeRunnerFlags(work, dyn, "adEIJLnPsRS", xargsLongValueFlags)
 			if fc {
 				return nil, nil, "xargs"
 			}
+			// Replacement flags (-I/-i/-J/--replace) splice stdin into arbitrary
+			// argument positions, and a value flag missing its operand cannot be
+			// read: both fail closed.
+			consumed := before[:len(before)-len(work)]
+			if xargsFlagsFailClosed(consumed) {
+				return nil, nil, "xargs"
+			}
+			if len(work) == 0 {
+				return nil, nil, ""
+			}
+			if dyn[0] {
+				return nil, nil, "xargs"
+			}
+			// xargs appends stdin-supplied arguments to the wrapped command at runtime;
+			// append a dynamic trailing marker so push/git/gh/sh guards fail closed
+			// when runtime arguments could alter the subcommand or push flags.
+			work = append(slices.Clone(work), "")
+			dyn = append(slices.Clone(dyn), true)
 			continue
 		default:
 			return work, dyn, ""
@@ -1528,9 +1544,35 @@ func parseGitConfigKey(kv string) (string, bool) {
 	return key, true
 }
 
-func isGitAliasConfig(kv string) bool {
-	key, ok := parseGitConfigKey(kv)
-	return ok && strings.HasPrefix(key, "alias.")
+// isBlockedGitPushConfig reports whether an inline `-c` or `--config-env`
+// key-value pair defines a git config key that can alias subcommands or mutate
+// push behavior (`alias.*`, `push.*`, `remote.*.push`, `remote.*.pushurl`,
+// `remote.*.mirror`, `url.*.pushInsteadOf`, `branch.*.pushRemote`).
+func isBlockedGitPushConfig(kv string) bool {
+	key, _, _ := strings.Cut(kv, "=")
+	k := strings.ToLower(strings.TrimSpace(key))
+	if strings.HasPrefix(k, "alias.") || strings.HasPrefix(k, "push.") {
+		return true
+	}
+	section, rest, ok := strings.Cut(k, ".")
+	if !ok {
+		return false
+	}
+	lastDot := strings.LastIndexByte(rest, '.')
+	if lastDot < 0 {
+		return false
+	}
+	varName := rest[lastDot+1:]
+	switch section {
+	case "remote":
+		return varName == "push" || varName == "pushurl" || varName == "mirror"
+	case "url":
+		return varName == "pushinsteadof"
+	case "branch":
+		return varName == "pushremote"
+	default:
+		return false
+	}
 }
 
 // parseGitGlobalOptions skips git top-level options before the subcommand and
@@ -1538,10 +1580,12 @@ func isGitAliasConfig(kv string) bool {
 //
 // In strict mode:
 //   - alwaysErr is non-empty for conditions that can disguise the subcommand
-//     itself: `alias.*` definitions, incomplete `-c` / `--config-env` /
-//     two-token global flags, or any global flag outside the explicit allowlist.
-//   - pushConfigErr is non-empty when `-c` or `--config-env` specifies a
-//     non-alias key outside safeGitConfigKeys; callers enforce it whenever the
+//     itself or rewrite push behaviour for any subcommand: `alias.*` and the
+//     push-mutating keys isBlockedGitPushConfig names, incomplete `-c` /
+//     `--config-env` / two-token global flags, or any global flag outside the
+//     explicit allowlist.
+//   - pushConfigErr is non-empty when `-c` or `--config-env` specifies any
+//     other key outside safeGitConfigKeys; callers enforce it whenever the
 //     resolved subcommand is `push` (leaving non-push subcommands like `log`
 //     or `diff` to their own gates).
 func parseGitGlobalOptions(tokens []string, strict bool) (int, string, string) {
@@ -1557,6 +1601,9 @@ func parseGitGlobalOptions(tokens []string, strict bool) (int, string, string) {
 		}
 		if strings.HasPrefix(key, "alias.") {
 			return fmt.Sprintf("git push policy blocks inline git alias %q", raw)
+		}
+		if isBlockedGitPushConfig(raw) {
+			return fmt.Sprintf("git push policy blocks inline git config %q", raw)
 		}
 		if !safeGitConfigKeys[key] && pushConfigErr == "" {
 			pushConfigErr = fmt.Sprintf("git push policy blocks unsupported git config key %q", key)

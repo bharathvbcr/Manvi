@@ -38,7 +38,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1494,28 +1493,18 @@ func (s *Claude) Respond(ctx context.Context, request Request, response Response
 	})
 }
 
-// claudeContainerMarkerPresent reports whether this process is running inside
-// an outer Linux/OCI container. Tests override this hook.
-var claudeContainerMarkerPresent = func() bool {
-	for _, marker := range []string{"/.dockerenv", "/run/.containerenv"} {
-		if _, err := os.Stat(marker); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
 // resolveClaudeIsolation resolves single-owner containment for Claude Code:
-//  1. Outer container (WAYLODE_ISOLATION_POSTURE=container, container
-//     WAYLODE_SANDBOX_OWNER, or container marker files): container owns
+//  1. Verified outer container (sandbox.DetectOuterContainer): container owns
 //     isolation; do not nest Claude's OS sandbox or Seatbelt.
 //  2. Claude's Bash sandbox (explicit --settings flag, lane-scoped settings
-//     injected for WAYLODE_ISOLATION_POSTURE=contained / MANVI_CLAUDE_SANDBOX=1,
-//     or active CLAUDE_CONFIG_DIR/settings.json with sandbox.enabled=true):
-//     Claude owns isolation; Seatbelt is never nested.
-//  3. Otherwise: uncontained ("none", NetworkAccess: true).
+//     injected via sandbox.ResolveEffectiveIsolation for
+//     WAYLODE_ISOLATION_POSTURE=contained / MANVI_CLAUDE_SANDBOX=1, or active
+//     CLAUDE_CONFIG_DIR/settings.json with sandbox.enabled=true): Claude owns
+//     isolation; Seatbelt is never nested.
+//  3. Otherwise: uncontained ("none", NetworkAccess: true), subject to
+//     monotonic containment enforcement in sandbox.ResolveEffectiveIsolation.
 func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string, seatOverrides envOverrides) ([]string, Sandbox, sandbox.SandboxOwner, error) {
-	if owner, ok := detectClaudeOuterContainer(); ok {
+	if owner, ok := sandbox.DetectOuterContainer(); ok {
 		sb := Sandbox{
 			Type:          "workspaceWrite",
 			NetworkAccess: os.Getenv("WAYLODE_EGRESS_MODE") != string(sandbox.EgressDenyAll),
@@ -1528,12 +1517,30 @@ func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string
 		return args, sb, owner, nil
 	}
 
+	parentPosture := sandbox.CurrentIsolationPosture()
+
 	if parsed, ok := parseClaudeSettingsFromArgs(args); ok && parsed.Sandbox.Enabled {
+		if !sandbox.CanSpawnChild(parentPosture, sandbox.PostureContained) {
+			return nil, Sandbox{}, sandbox.OwnerNone, fmt.Errorf("sandbox: monotonic containment refusal: parent posture %q cannot spawn child with posture %q",
+				parentPosture, sandbox.PostureContained)
+		}
 		return args, claudeSandboxFromSettings(cwd, mode, parsed), sandbox.OwnerProviderClaude, nil
 	}
 
-	if mode != "bypass" && (os.Getenv("WAYLODE_ISOLATION_POSTURE") == string(sandbox.PostureContained) || os.Getenv("MANVI_CLAUDE_SANDBOX") == "1") {
-		owner, err := sandbox.ResolveSandboxOwner("claude", sandbox.PostureContained, runtime.GOOS)
+	if os.Getenv("WAYLODE_ISOLATION_POSTURE") == string(sandbox.PostureContained) ||
+		os.Getenv("MANVI_CLAUDE_SANDBOX") == "1" ||
+		parentPosture != sandbox.PostureNative {
+		reqPosture := sandbox.PostureContained
+		if parentPosture == sandbox.PostureContainer {
+			reqPosture = sandbox.PostureContainer
+		}
+		eff, _, err := sandbox.ResolveEffectiveIsolation(ctx, sandbox.IsolationResolveRequest{
+			Provider: "claude",
+			Mode:     mode,
+			Policy: &sandbox.IsolationPolicy{
+				Posture: reqPosture,
+			},
+		})
 		if err != nil {
 			return nil, Sandbox{}, sandbox.OwnerNone, err
 		}
@@ -1550,7 +1557,7 @@ func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string
 			return nil, Sandbox{}, sandbox.OwnerNone, uErr
 		}
 		outArgs := append(append([]string(nil), args...), "--settings", string(settingsJSON))
-		return outArgs, claudeSandboxFromSettings(cwd, mode, parsed), owner, nil
+		return outArgs, claudeSandboxFromSettings(cwd, mode, parsed), eff.Owner, nil
 	}
 
 	if mode != "bypass" {
@@ -1559,28 +1566,17 @@ func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string
 		}
 	}
 
-	return args, Sandbox{Type: "none", NetworkAccess: true}, sandbox.OwnerNone, nil
-}
+	if _, _, err := sandbox.ResolveEffectiveIsolation(ctx, sandbox.IsolationResolveRequest{
+		Provider: "claude",
+		Mode:     mode,
+		Policy: &sandbox.IsolationPolicy{
+			Posture: sandbox.PostureNative,
+		},
+	}); err != nil {
+		return nil, Sandbox{}, sandbox.OwnerNone, err
+	}
 
-func detectClaudeOuterContainer() (sandbox.SandboxOwner, bool) {
-	switch sandbox.SandboxOwner(strings.TrimSpace(os.Getenv("WAYLODE_SANDBOX_OWNER"))) {
-	case sandbox.OwnerOCIContainer:
-		return sandbox.OwnerOCIContainer, true
-	case sandbox.OwnerAppleMicroVM:
-		return sandbox.OwnerAppleMicroVM, true
-	case sandbox.OwnerRemoteContainer:
-		return sandbox.OwnerRemoteContainer, true
-	}
-	if strings.TrimSpace(os.Getenv("WAYLODE_ISOLATION_POSTURE")) == string(sandbox.PostureContainer) {
-		if strings.TrimSpace(os.Getenv("WAYLODE_CONTAINER_RUNTIME")) == string(sandbox.RuntimeAppleContainer) {
-			return sandbox.OwnerAppleMicroVM, true
-		}
-		return sandbox.OwnerOCIContainer, true
-	}
-	if claudeContainerMarkerPresent() {
-		return sandbox.OwnerOCIContainer, true
-	}
-	return sandbox.OwnerNone, false
+	return args, Sandbox{Type: "none", NetworkAccess: true}, sandbox.OwnerNone, nil
 }
 
 func claudeSandboxFromSettings(cwd, mode string, parsed sandbox.ClaudeSettings) Sandbox {
