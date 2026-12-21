@@ -2,6 +2,7 @@ package devmapext
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -179,7 +180,7 @@ func TestValidateStatus(t *testing.T) {
 	}{
 		{"contract version 0", func(s *devmap.Status) { s.HostContractVersion = 0 }},
 		{"contract version 1 (stale v1)", func(s *devmap.Status) { s.HostContractVersion = 1 }},
-		{fmt.Sprintf("contract version %d (stale)", devmap.HostContractVersion-1), func(s *devmap.Status) { s.HostContractVersion = devmap.HostContractVersion - 1 }},
+		{fmt.Sprintf("contract version %d (stale)", devmap.MinSupportedHostContractVersion-1), func(s *devmap.Status) { s.HostContractVersion = devmap.MinSupportedHostContractVersion - 1 }},
 		{fmt.Sprintf("contract version %d (future)", devmap.HostContractVersion+1), func(s *devmap.Status) { s.HostContractVersion = devmap.HostContractVersion + 1 }},
 		{"reader not ready", func(s *devmap.Status) { s.ReaderReady = false }},
 		{"query not ready", func(s *devmap.Status) { s.QueryReady = false }},
@@ -199,6 +200,77 @@ func TestValidateStatus(t *testing.T) {
 	}
 	if err := ValidateStatus(nil, string(QuerySkeleton)); err == nil {
 		t.Fatal("ValidateStatus accepted a nil status")
+	}
+}
+
+func TestValidateStatusGoldenFixtures(t *testing.T) {
+	cases := []struct {
+		name          string
+		fixture       string
+		wantVersion   int
+		wantSupported bool
+	}{
+		{name: "v2_unsupported_too_old", fixture: "testdata/status_v2.json", wantVersion: 2, wantSupported: false},
+		{name: "v3_supported_min", fixture: "testdata/status_v3.json", wantVersion: 3, wantSupported: true},
+		{name: "v4_supported_current", fixture: "testdata/status_v4.json", wantVersion: 4, wantSupported: true},
+		{name: "v5_unsupported_too_new", fixture: "testdata/status_v5.json", wantVersion: 5, wantSupported: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := os.ReadFile(tc.fixture) // #nosec G304 -- static testdata fixture
+			if err != nil {
+				t.Fatalf("read fixture %s: %v", tc.fixture, err)
+			}
+			var st devmap.Status
+			if err := json.Unmarshal(raw, &st); err != nil {
+				t.Fatalf("unmarshal fixture %s: %v", tc.fixture, err)
+			}
+			if st.HostContractVersion != tc.wantVersion {
+				t.Fatalf("fixture %s host_contract_version = %d, want %d", tc.fixture, st.HostContractVersion, tc.wantVersion)
+			}
+			if got := statusQualifiesWarm(&st); got != tc.wantSupported {
+				t.Fatalf("statusQualifiesWarm(%s) = %t, want %t", tc.fixture, got, tc.wantSupported)
+			}
+			err = ValidateStatus(&st, string(QueryRoutes))
+			if tc.wantSupported {
+				if err != nil {
+					t.Fatalf("ValidateStatus(%s) unexpected error: %v", tc.fixture, err)
+				}
+			} else {
+				if err == nil || !strings.Contains(err.Error(), "unsupported") {
+					t.Fatalf("ValidateStatus(%s) = %v, want unsupported host contract error", tc.fixture, err)
+				}
+			}
+
+			if runtime.GOOS == "windows" {
+				return
+			}
+			dir := t.TempDir()
+			bin := filepath.Join(dir, "devmap")
+			fixtureCopy := filepath.Join(dir, "status.json")
+			if err := os.WriteFile(fixtureCopy, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/bin/sh\n" +
+				"sub=\"$1\"\n" +
+				"if [ \"$1\" = \"--json\" ]; then sub=\"$2\"; fi\n" +
+				"if [ \"$sub\" = \"status\" ]; then cat \"" + fixtureCopy + "\"; printf '\\n'; exit 0; fi\n" +
+				"printf '{\"routes\":[]}\\n'\n"
+			if err := os.WriteFile(bin, []byte(script), 0o700); err != nil { // #nosec G306 -- test executable
+				t.Fatal(err)
+			}
+			_, runErr := Run(context.Background(), devmap.New(bin, dir), Query{Kind: QueryRoutes})
+			if tc.wantSupported {
+				if runErr != nil {
+					t.Fatalf("cold Run(%s) unexpected error: %v", tc.fixture, runErr)
+				}
+			} else {
+				if runErr == nil || !strings.Contains(runErr.Error(), "unsupported") {
+					t.Fatalf("cold Run(%s) = %v, want unsupported host contract error", tc.fixture, runErr)
+				}
+			}
+		})
 	}
 }
 
