@@ -136,3 +136,106 @@ func TestCompactPolicyAndACommandWithoutOutput(t *testing.T) {
 		t.Fatal(view())
 	}
 }
+
+func TestDisclosureReturnsToCompactWork(t *testing.T) {
+	s := NewScrollback()
+	s.StackWork = true
+	th := unicodeDark()
+	for _, reason := range []string{"first decision", "second decision"} {
+		s.Append(ui.Event{Kind: ui.KindToolStart, Tool: "exec_command", Arguments: []byte(`{"command":"ssh -o ServerAliveInterval=30 user@host 'tail -f log'"}`)})
+		s.Append(ui.Event{Kind: ui.KindPolicy, Rule: "command.no_lease", Severity: "soft", Text: reason, Demoted: "policy.command.mode=off"})
+		s.Append(ui.Event{Kind: ui.KindToolResult, IsError: true, Text: "exit code 1 (took 1s)\ndetails from command"})
+	}
+	if !s.SetSearch("ServerAliveInterval", th) || s.selected != 2 || s.entries[2].Folded {
+		t.Fatal("command flags are unreachable by search")
+	}
+	if !s.SetSearch("second decision", th) || s.selected != 4 || !s.ToggleFold() || !s.stopSelectable(s.selected, s.selectedHeader) {
+		t.Fatal("closing grouped decisions left focus on a hidden entry")
+	}
+	if !s.ToggleCapsule(0) {
+		t.Fatal("could not close work")
+	}
+	if !s.ToggleCapsule(0) {
+		t.Fatal("could not reopen work")
+	}
+	text := strings.Join(renderAllRows(s, th, 90), "\n")
+	if strings.Contains(text, "details from command") || strings.Contains(text, "ServerAliveInterval") {
+		t.Fatal(text)
+	}
+}
+
+func TestCompactNarrowCountsAndFailure(t *testing.T) {
+	s := NewScrollback()
+	s.StackWork = true
+	s.Append(ui.Event{Kind: ui.KindPolicy, Degraded: []string{"policy.hard_rules.disabled"}})
+	s.Append(ui.Event{Kind: ui.KindPolicy, Demoted: "policy.command.mode=off", Rule: "command.no_lease"})
+	s.Append(ui.Event{Kind: ui.KindToolResult, Tool: "exec_command", IsError: true, Text: "[error] Permission denied\nprivate details"})
+	for _, w := range []int{24, 40, 72} {
+		got := strings.Join(strings.Fields(strings.Join(renderAllRows(s, unicodeDark(), w), " ")), " ")
+		for _, want := range []string{"1 unchecked", "1 advisory", "Permission denied"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("width %d missing %q in %q", w, want, got)
+			}
+		}
+	}
+}
+
+func TestCompactWorkMouseAndKeyboard(t *testing.T) {
+	a, _ := newTestApp()
+	v := a.Current()
+	s := v.Scroll
+	s.StackWork = true
+	for _, ev := range []ui.Event{
+		{Kind: ui.KindToolStart, Tool: "exec_command", Arguments: []byte(`{"command":"ssh -i test user@host 'tail -f log'"}`)},
+		{Kind: ui.KindPolicy, Rule: "command.no_lease", Severity: "soft", Demoted: "policy.command.mode=off"},
+		{Kind: ui.KindToolResult, Text: "exit code 0 (took 1s)\nlog details"},
+	} {
+		a.Dispatch(ActionEvent{SessionID: "S1", Event: ev})
+	}
+	click := func(header bool, idx int) {
+		drawAt(a, 90, 24)
+		for i, r := range s.layout {
+			if r.first && (r.capsuleStart >= 0) == header && r.entry == idx {
+				c := ActionClick{X: s.view.X + 2, Y: s.view.Y + s.pad + i - s.scroll, Button: 1}
+				a.Dispatch(c)
+				if !header {
+					a.Dispatch(c)
+				}
+				return
+			}
+		}
+		t.Fatalf("missing click target %d", idx)
+	}
+	click(true, 0)
+	click(false, 2)
+	if s.entries[2].Folded || s.selected != 2 || v.Focus != CtxScrollback {
+		t.Fatal("double-click did not open the command")
+	}
+	key(a, "enter")
+	if !s.entries[2].Folded {
+		t.Fatal("Enter did not close output")
+	}
+	key(a, "R")
+	if s.entries[2].Folded || s.entries[1].Folded {
+		t.Fatal("expand all")
+	}
+	key(a, "E")
+	if s.expandedCapsules[0] || !s.entries[2].Folded {
+		t.Fatal("collapse all")
+	}
+}
+
+func TestCompactHardPolicyDoesNotRepeatInstructions(t *testing.T) {
+	s := NewScrollback()
+	s.StackWork = true
+	s.Append(ui.Event{Kind: ui.KindPolicy, Rule: "path.secret", Severity: "hard", Text: "Shell commands require an active task lease. Acquire one with the devcouncil_checkout_task tool, or use the allowlisted read-only orientation commands."})
+	view := func() string { return strings.Join(renderAllRows(s, unicodeDark(), 90), "\n") }
+	got := view()
+	if !strings.Contains(got, "path.secret (hard)") || !strings.Contains(got, "never grantable") || strings.Contains(got, "Acquire one") {
+		t.Fatal(got)
+	}
+	s.selected = 0
+	if !s.ToggleFold() || !strings.Contains(view(), "devcouncil_checkout_task") {
+		t.Fatal("missing instructions")
+	}
+}

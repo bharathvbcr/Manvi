@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"strings"
@@ -31,10 +32,8 @@ func (e *Entry) group() workGroup {
 	if ev.Kind != ui.KindPolicy || ev.IsError || ev.GrantID != "" || len(ev.Weakened) > 0 || (ev.Severity != "" && ev.Severity != "soft") {
 		return workGroup{}
 	}
-	for _, check := range ev.Degraded {
-		if strings.TrimSpace(check) != "policy.hard_rules.disabled" {
-			return workGroup{}
-		}
+	if len(ev.Degraded) > 0 && !ui.IsOnlyHardRulesDisabled(ev.Degraded) {
+		return workGroup{}
 	}
 	if ev.Demoted == "" && (len(ev.Degraded) == 0 || ev.Rule != "") {
 		return workGroup{}
@@ -86,7 +85,7 @@ func (s *Scrollback) visibleWork(i int, expanded bool, count workCount) bool {
 func diagnosticTitle(text string) string {
 	line, _, _ := strings.Cut(text, "\n")
 	line = strings.TrimSpace(line)
-	if strings.HasPrefix(line, "[") {
+	if strings.HasPrefix(line, "[") && (len(line) > 128<<10 || jsontext.Value(line).IsValid()) {
 		return "Diagnostic details"
 	}
 	if !strings.HasPrefix(line, "{") {
@@ -130,6 +129,16 @@ func commandText(e *Entry) string {
 		}
 	}
 	return ""
+}
+
+// Search the actual command on the result row, including flags omitted
+// from the compact label. The paired call is immutable after insertion.
+func (e *Entry) searchCommand() string {
+	if e.lowerCommand == nil {
+		text := strings.ToLower(commandText(e))
+		e.lowerCommand = &text
+	}
+	return *e.lowerCommand
 }
 
 func commandLabel(cmd string) string {
@@ -216,10 +225,18 @@ func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) [
 		if label != "" {
 			label += " · "
 		}
-		lines := summary(label+diagnosticTitle(ev.Text), e.Status(), true)
+		// Keep the decision visible and leave follow-up instructions
+		// in the expanded reason. Do not split structured guard titles.
+		reason := diagnosticTitle(ev.Text)
+		if !strings.HasPrefix(strings.TrimSpace(ev.Text), "{") {
+			if first, _, ok := strings.Cut(reason, ". "); ok {
+				reason = first + "."
+			}
+		}
+		lines := summary(label+reason, e.Status(), true)
 		var notes []render.Line
 		if ev.Severity == "hard" {
-			notes = render.WrapText(neverGrantable, body, th.Subtle())
+			notes = render.WrapText(hardDenyLabel, body, th.Subtle())
 		}
 		for _, l := range e.qualify(notes, th, body) {
 			lines = append(lines, render.Styled(gutterPad, th.Base()).Concat(l))
