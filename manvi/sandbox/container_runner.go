@@ -15,7 +15,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 )
 
@@ -40,9 +42,17 @@ var ephemeralEnvFileSeq atomic.Uint64
 // workspace).
 var outerContainerMarkers = []string{"/.dockerenv", "/run/.containerenv"}
 
-// outerContainerMarkerPresent reports whether a container marker file exists as
-// a regular file at the filesystem root. Replaced only in tests.
-var outerContainerMarkerPresent = func() bool {
+// Linux initial (host) namespace inode numbers from include/linux/proc_ns.h.
+// A process running inside a container's private PID or cgroup namespace sees
+// a different inode from /proc/self/ns/{pid,cgroup}.
+const (
+	linuxInitPIDNSInode    = "pid:[4026531836]"    // PROC_PID_INIT_INO (0xEFFFFFFC)
+	linuxInitCgroupNSInode = "cgroup:[4026531835]" // PROC_CGROUP_INIT_INO (0xEFFFFFFB)
+)
+
+// rootContainerMarkerFilePresent reports whether an OCI runtime marker file
+// exists as a regular file (not a symlink or directory) at the filesystem root.
+func rootContainerMarkerFilePresent() bool {
 	for _, marker := range outerContainerMarkers {
 		if info, err := os.Lstat(marker); err == nil && info.Mode().IsRegular() {
 			return true
@@ -51,11 +61,128 @@ var outerContainerMarkerPresent = func() bool {
 	return false
 }
 
+// cgroupContentIndicatesContainer parses Linux /proc/1/cgroup or
+// /proc/self/cgroup content (handling both cgroup v1 `<id>:<controllers>:<path>`
+// and cgroup v2 `0::<path>` layouts) and reports whether any cgroup path names
+// a container runtime slice or hierarchy.
+func cgroupContentIndicatesContainer(content string) bool {
+	for line := range strings.SplitSeq(content, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		cgPath := strings.TrimSpace(parts[2])
+		if cgPath == "" || cgPath == "/" || cgPath == "/init.scope" {
+			continue
+		}
+		for seg := range strings.SplitSeq(cgPath, "/") {
+			seg = strings.ToLower(strings.TrimSpace(seg))
+			if seg == "" {
+				continue
+			}
+			switch seg {
+			case "docker", "podman", "libpod", "kubepods", "kubepods.slice", "containerd", "crio", "lxc", "buildkit":
+				return true
+			}
+			for _, prefix := range []string{
+				"docker-",
+				"podman-",
+				"libpod-",
+				"kubepods-",
+				"crio-",
+				"cri-containerd-",
+				"containerd-",
+				"lxc.",
+				"lxc-",
+			} {
+				if strings.HasPrefix(seg, prefix) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// parseNamespaceTargetIsNonInit reports whether a /proc/self/ns/<kind> readlink
+// target is well-formed (prefix + "<ino>]") and differs from the host's initial
+// namespace inode.
+func parseNamespaceTargetIsNonInit(target, prefix, initTarget string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" || !strings.HasPrefix(target, prefix) || !strings.HasSuffix(target, "]") {
+		return false
+	}
+	return target != initTarget
+}
+
+// checkOuterContainerBoundary verifies that a root container marker exists and,
+// on Linux, corroborates it with container cgroup (v1 or v2) or non-init
+// PID/cgroup namespace evidence so stale or planted marker files on a bare host
+// cannot bypass sandboxing. On non-Linux (e.g. macOS Apple microVM) where
+// /proc/1/cgroup does not exist, the root marker check is sufficient.
+func checkOuterContainerBoundary(
+	goos string,
+	markerPresent func() bool,
+	readFile func(string) ([]byte, error),
+	readlink func(string) (string, error),
+) bool {
+	if !markerPresent() {
+		return false
+	}
+	if goos != "linux" {
+		return true
+	}
+	for _, cgFile := range []string{"/proc/1/cgroup", "/proc/self/cgroup"} {
+		if data, err := readFile(cgFile); err == nil && cgroupContentIndicatesContainer(string(data)) {
+			return true
+		}
+	}
+	if target, err := readlink("/proc/self/ns/pid"); err == nil &&
+		parseNamespaceTargetIsNonInit(target, "pid:[", linuxInitPIDNSInode) {
+		return true
+	}
+	if target, err := readlink("/proc/self/ns/cgroup"); err == nil &&
+		parseNamespaceTargetIsNonInit(target, "cgroup:[", linuxInitCgroupNSInode) {
+		return true
+	}
+	return false
+}
+
+func defaultOuterContainerMarkerPresent() bool {
+	return checkOuterContainerBoundary(runtime.GOOS, rootContainerMarkerFilePresent, os.ReadFile, os.Readlink)
+}
+
+// outerContainerMarkerPresent reports whether this process is inside a verified
+// outer container boundary (root marker file, corroborated on Linux by cgroup
+// or PID/cgroup namespace evidence). Replaced only in tests.
+var outerContainerMarkerPresent = defaultOuterContainerMarkerPresent
+
+// StubOuterContainerMarkerForTest overrides outerContainerMarkerPresent for the
+// duration of a test and registers automatic restoration via t.Cleanup. It
+// panics if called outside `go test`.
+func StubOuterContainerMarkerForTest(t testing.TB, present bool) (restore func()) {
+	t.Helper()
+	if !testing.Testing() {
+		panic("sandbox: StubOuterContainerMarkerForTest called outside go test")
+	}
+	saved := outerContainerMarkerPresent
+	outerContainerMarkerPresent = func() bool { return present }
+	var once sync.Once
+	restore = func() { once.Do(func() { outerContainerMarkerPresent = saved }) }
+	t.Cleanup(restore)
+	return restore
+}
+
 // DetectOuterContainer reports whether this process is already running inside a
 // verified outer container boundary. A caller that gets true skips its own
 // wrapper, so the answer must not be one the process environment or the
 // workspace can produce on its own: it is true only when a runtime-written
-// marker exists at the filesystem root. The WAYLODE_* variables then say which
+// marker exists at the filesystem root (and on Linux is corroborated by cgroup
+// or PID/cgroup namespace evidence). The WAYLODE_* variables then say which
 // kind of boundary it is; by themselves they establish nothing.
 func DetectOuterContainer() (SandboxOwner, bool) {
 	if !outerContainerMarkerPresent() {
@@ -70,8 +197,11 @@ func DetectOuterContainer() (SandboxOwner, bool) {
 		return OwnerRemoteContainer, true
 	}
 	if strings.TrimSpace(os.Getenv("WAYLODE_ISOLATION_POSTURE")) == string(PostureContainer) {
-		if strings.TrimSpace(os.Getenv("WAYLODE_CONTAINER_RUNTIME")) == string(RuntimeAppleContainer) {
+		switch ContainerRuntimeKind(strings.TrimSpace(os.Getenv("WAYLODE_CONTAINER_RUNTIME"))) {
+		case RuntimeAppleContainer:
 			return OwnerAppleMicroVM, true
+		case RuntimeRemoteSSH:
+			return OwnerRemoteContainer, true
 		}
 		return OwnerOCIContainer, true
 	}
@@ -108,25 +238,45 @@ func pullNeverSupported(kind ContainerRuntimeKind) bool {
 var errNoContainerImage = errors.New("sandbox: container isolation requires an explicit image, " +
 	"digest-pinned (NAME@sha256:...) or already present locally; no default image is pulled")
 
+func isolationPostureRank(p IsolationPosture) int {
+	switch p {
+	case PostureNative:
+		return 1
+	case PostureContained:
+		return 2
+	case PostureContainer:
+		return 3
+	default:
+		return 0
+	}
+}
+
 // CurrentIsolationPosture returns the active containment posture of the current
 // process so monotonic containment (CanSpawnChild) can prevent contained or
-// container parents from spawning less-isolated children.
+// container parents from spawning less-isolated children. A verified outer
+// container boundary is never downgraded by environment variables, and
+// PostureContained / non-none owners are honored monotonically.
 func CurrentIsolationPosture() IsolationPosture {
 	if _, ok := DetectOuterContainer(); ok {
 		return PostureContainer
 	}
+	posture := PostureNative
 	if raw := IsolationPosture(strings.TrimSpace(os.Getenv("WAYLODE_ISOLATION_POSTURE"))); raw.Valid() {
-		return raw
-	}
-	if owner := SandboxOwner(strings.TrimSpace(os.Getenv("WAYLODE_SANDBOX_OWNER"))); owner.Valid() && owner != OwnerNone {
-		switch owner {
-		case OwnerOCIContainer, OwnerAppleMicroVM, OwnerRemoteContainer:
-			return PostureContainer
-		default:
-			return PostureContained
+		if isolationPostureRank(raw) > isolationPostureRank(posture) {
+			posture = raw
 		}
 	}
-	return PostureNative
+	if owner := SandboxOwner(strings.TrimSpace(os.Getenv("WAYLODE_SANDBOX_OWNER"))); owner.Valid() && owner != OwnerNone {
+		ownerPosture := PostureContained
+		switch owner {
+		case OwnerOCIContainer, OwnerAppleMicroVM, OwnerRemoteContainer:
+			ownerPosture = PostureContainer
+		}
+		if isolationPostureRank(ownerPosture) > isolationPostureRank(posture) {
+			posture = ownerPosture
+		}
+	}
+	return posture
 }
 
 // ContainerRuntimeProbe describes the availability of a local OCI container runtime.
