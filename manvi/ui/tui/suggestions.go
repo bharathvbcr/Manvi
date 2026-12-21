@@ -1,0 +1,268 @@
+package tui
+
+import (
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+	"mvdan.cc/sh/v3/syntax"
+)
+
+// Prefer the highlighted answer when revisiting the transcript. Never mine
+// tool output, reasoning or a previous answer when the newest has no commands.
+func suggestionSource(v *AgentView) *Entry {
+	if v.Focus == CtxScrollback {
+		if e := v.Scroll.Selected(); e != nil && e.Event.Kind == ui.KindText {
+			return e
+		}
+	}
+	return latestAnswer(v)
+}
+
+func latestAnswer(v *AgentView) *Entry {
+	entries := v.Scroll.Entries()
+	for i := len(entries) - 1; i >= 0; i-- {
+		switch entries[i].Event.Kind {
+		case ui.KindTurnStart:
+			return nil
+		case ui.KindText:
+			return entries[i]
+		}
+	}
+	return nil
+}
+
+// Only consider a complete SSH paragraph. Markdown exports can encode
+// indentation as a space entity and the continuation as three backslashes.
+// Decode those markers only when the export signature is present.
+func standaloneSSH(lines []string) string {
+	if len(lines) == 0 || len(lines) > 64 {
+		return ""
+	}
+	escaped := len(lines) > 1 && strings.HasSuffix(strings.TrimSuffix(lines[0], "\r"), strings.Repeat("\\", 3)) && strings.HasPrefix(lines[1], "&#x20;")
+	var b strings.Builder
+	for i, raw := range lines {
+		line := strings.TrimSuffix(raw, "\r")
+		if escaped {
+			if i > 0 && !strings.HasPrefix(line, "&#x20;") {
+				return ""
+			}
+			line = strings.TrimPrefix(line, "&#x20;")
+			line = strings.ReplaceAll(line, "\\~", "~")
+		}
+		line = strings.TrimLeft(line, " \t")
+		if i < len(lines)-1 {
+			suffix := " \\"
+			if escaped {
+				suffix += "\\\\"
+			}
+			if !strings.HasSuffix(line, suffix) {
+				return ""
+			}
+			line = strings.TrimSuffix(line, suffix)
+			// A continued quoted argument or escape is not a word boundary.
+			if strings.ContainsAny(line, "'\x22\\`") {
+				return ""
+			}
+		} else if strings.HasSuffix(line, "\\") {
+			return ""
+		}
+		if line == "" || b.Len()+len(line) > 32<<10 {
+			return ""
+		}
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
+// Bound parsing and filtering on the UI thread. Oversized replies can
+// still be copied through the existing whole-block menu.
+const maxSuggestions = 256
+
+func suggestionItems(e *Entry) []Item {
+	if e == nil || len(e.text()) > maxPasteBytes {
+		return nil
+	}
+	return commandsFromBlocks(extractCodeBlocks(e.text()))
+}
+
+func commandsFromBlocks(blocks []codeBlock) []Item {
+	var items []Item
+	budget := 128 << 10
+	for _, block := range blocks {
+		lang := syntax.LangBash
+		switch block.Lang {
+		case "bash", "shell":
+		case "sh":
+			lang = syntax.LangPOSIX
+		case "zsh":
+			lang = syntax.LangZsh
+		default:
+			continue
+		}
+		budget -= len(block.Code)
+		if budget < 0 {
+			return nil
+		}
+		code := strings.ReplaceAll(block.Code, "\r\n", "\n")
+		if len(code) > 32<<10 || !utf8.ValidString(code) || render.StripFormatRunes(code) != code ||
+			strings.ContainsFunc(code, func(r rune) bool { return r != '\n' && r != '\t' && unicode.IsControl(r) }) {
+			continue
+		}
+		file, err := syntax.NewParser(syntax.Variant(lang)).Parse(strings.NewReader(code), "")
+		if err != nil {
+			continue
+		}
+		if block.Index == 0 {
+			if item, ok := sshItem(file, code); ok {
+				if len(items) >= maxSuggestions {
+					return nil
+				}
+				items = append(items, item)
+			}
+			continue
+		}
+		// Slice original bytes, never pretty-print shell syntax. Keep here-docs
+		// together even when a terminator falls beyond the statement's End.
+		if len(file.Stmts) == 0 {
+			continue
+		}
+		// Semicolons and background operators can join dependent steps on a line.
+		grouped := strings.Contains(code, "<<")
+		for _, stmt := range file.Stmts {
+			if stmt.Semicolon.IsValid() {
+				grouped = true
+				break
+			}
+		}
+		if len(items) >= maxSuggestions {
+			return nil
+		}
+		if grouped {
+			items = append(items, commandItem(code))
+			continue
+		}
+		if len(file.Stmts) > maxSuggestions-len(items) {
+			return nil
+		}
+		for _, stmt := range file.Stmts {
+			start, end := stmt.Pos().Offset(), stmt.End().Offset()
+			if start >= end || end > uint(len(code)) {
+				continue
+			}
+			items = append(items, commandItem(code[start:end]))
+		}
+	}
+	return items
+}
+
+// In prose require one complete invocation with an explicit user@host.
+// Show the destination and remote action first. The preview, clipboard
+// and run draft retain every option and the original shell quoting.
+func sshItem(file *syntax.File, code string) (Item, bool) {
+	if len(file.Stmts) != 1 {
+		return Item{}, false
+	}
+	stmt := file.Stmts[0]
+	if stmt.Semicolon.IsValid() || len(stmt.Redirs) > 0 || int(stmt.End().Offset()) != len(code) {
+		return Item{}, false
+	}
+	call, ok := stmt.Cmd.(*syntax.CallExpr)
+	if !ok || len(call.Args) < 2 || call.Args[0].Lit() != "ssh" {
+		return Item{}, false
+	}
+	for _, arg := range call.Args[1:] {
+		user, host, found := strings.Cut(arg.Lit(), "@")
+		if found && user != "" && host != "" && !strings.HasPrefix(user, "-") {
+			item := commandItem(code)
+			if offset := int(arg.Pos().Offset()); offset > 4 && offset < len(code) {
+				item.Label = "ssh " + code[offset:]
+			}
+			return item, true
+		}
+	}
+	return Item{}, false
+}
+
+func commandItem(command string) Item {
+	return Item{Label: strings.Join(strings.Fields(command), " "), Value: command, Note: command, Status: StatusInfo}
+}
+
+// Long SSH invocations often differ only after a shared host and path.
+// Shorten only the list label. Search, preview, copy and draft keep the source.
+func (o *Overlay) suggestionLabel(index, width int, ellipsis string) string {
+	label := o.filtered[index].Label
+	if len(o.filtered) < 2 || render.StringWidth(label) <= width {
+		return label
+	}
+	cut := 0
+	for _, other := range []int{index - 1, index + 1} {
+		if other < 0 || other >= len(o.filtered) {
+			continue
+		}
+		peer := o.filtered[other].Label
+		for i := 0; i < len(label) && i < len(peer); i++ {
+			if peer[i] != label[i] {
+				break
+			}
+			if label[i] == ' ' || label[i] == '/' {
+				cut = max(cut, i+1)
+			}
+		}
+	}
+	if cut < 12 || cut >= len(label) {
+		return label
+	}
+	return ellipsis + " " + label[cut:]
+}
+
+// Short commands already visible in full need no duplicate below the
+// list. A multiline command keeps its original spacing in the preview.
+func (o *Overlay) commandPreviewHeight(width int) int {
+	item, ok := o.Selected()
+	if !ok {
+		return 0
+	}
+	if item.Label == item.Value && render.StringWidth(item.Label) <= width-5 {
+		return 0
+	}
+	return min(noteRows, len(render.WrapText(item.Value, max(8, width-4), render.Style{})))
+}
+
+func (a *App) openSuggestions(v *AgentView) {
+	items := suggestionItems(suggestionSource(v))
+	if len(items) == 0 {
+		a.setNotice("No shell commands · /copy for blocks", StatusInfo)
+		return
+	}
+	title := "Enter draft · Tab copy · Esc close"
+	if !v.Prompt.Empty() {
+		title = "Tab copy · Draft kept · Esc close"
+	}
+	a.overlay = NewOverlay(OverlaySuggestions, title, items, true)
+	a.overlay.query.Placeholder = "Filter commands"
+}
+
+func (a *App) draftSuggestion(command string) {
+	v := a.Current()
+	if v == nil || v.Closing() || v.Approval() != nil || a.mode != ModeSession {
+		a.setNotice("Cannot draft a command here", StatusWarn)
+		return
+	}
+	if !v.Prompt.Empty() {
+		a.setNotice("Draft kept · Alt+R then Tab to copy", StatusWarn)
+		return
+	}
+	v.Focus = CtxPrompt
+	v.Prompt.InsertString("Run this command:\n" + command)
+	send := "Enter"
+	if v.Prompt.Multiline {
+		send = "Ctrl+J"
+	}
+	a.setNotice("Review draft · "+send+" sends · Esc clears", StatusInfo)
+}

@@ -423,3 +423,140 @@ func TestACaveatNameCannotStartATranscriptLineOfItsOwn(t *testing.T) {
 		t.Fatalf("the caveat line itself is missing:\n%s", got)
 	}
 }
+
+func TestReadableSessionAndWarnings(t *testing.T) {
+	s := NewScrollback()
+	root := "/Users/guest/Code/devtools/Manvi/.gitpulse/worktrees/long-branch-name"
+	s.Append(ui.Event{Kind: ui.KindSessionStart, Posture: "yolo", WorkspaceRoot: root, GitBranch: "feat/long-branch-name", Model: "model"})
+	e := s.Entries()[0]
+	lines := e.Lines(Dark(), 80)
+	if !e.Foldable || !e.Folded || len(lines) > 4 || !strings.Contains(lineText(lines), "all gates off") || !strings.Contains(lineText(lines), "feat/long-branch-name") {
+		t.Errorf("startup should be compact with warning and branch:\n%s", lineText(lines))
+	}
+	s.SelectDelta(-1, Dark())
+	s.ToggleFold()
+	full := lineText(e.Lines(Dark(), 140))
+	if !strings.Contains(full, root) || !strings.Contains(full, "credential paths") {
+		t.Error("expanded disclosure lost details")
+	}
+	for _, ev := range []ui.Event{
+		{Kind: ui.KindPolicy, Text: "Granted", GrantID: "G7", GrantedBy: "operator"},
+		{Kind: ui.KindText, Text: "See [results](https://example.org)"},
+		{Kind: ui.KindReport, Text: "Review", Degraded: []string{"navigation unavailable", "walk incomplete"}},
+	} {
+		for _, l := range (&Entry{Event: ev}).Lines(Dark(), 80) {
+			for _, span := range l {
+				if span.Style.Attrs&render.Underline != 0 {
+					t.Errorf("unexpected underline on %q", span.Text)
+				}
+			}
+		}
+	}
+}
+
+func TestRelaxedFooterFitsChecks(t *testing.T) {
+	b := render.NewBuffer(80, 1)
+	DrawStrictBanner(b, b.Bounds(), Dark(), Status{Posture: "yolo", Degraded: []string{"one", "two"}})
+	row := rectString(b, b.Bounds())
+	for _, want := range []string{"not a strict run", "all gates off", "2 checks"} {
+		if !strings.Contains(row, want) {
+			t.Errorf("missing %q in %q", want, row)
+		}
+	}
+}
+
+const researchTable = `Research │ Technique │ Relevance
+────────────────────────────────────────────────────────────────
+DiT │ Weight-difference interpretation │ Understand learned changes
+DoRA │ Weight decomposition │ Separate magnitude and direction
+WiSE-FT │ Weight-space interpolation │ Recover robustness
+Model Soups │ Weight averaging │ Improve generalization
+Task Arithmetic │ Task-vector manipulation │ Control learned updates
+LoRA+ │ Asymmetric learning rates │ Improve adapter optimization
+PiSSA │ Principal-component initialization │ Improve adapter initialization
+TIES-Merging │ Resolve conflicting parameter updates │ Combine compatible candidates
+Tent │ Test-time entropy minimization │ Distribution adaptation`
+
+func TestResponsiveTables(t *testing.T) {
+	th := unicodeDark()
+	for _, input := range []string{researchTable, strings.ReplaceAll(researchTable, "\n", "\\\n"), "| Research | Technique | Relevance |\n| :--- | --- | ---: |\n| **DoRA** | Weight decomposition | Separate magnitude and direction |\n| 中文 | a\\|b | c |"} {
+		for _, width := range []int{32, 60, 100} {
+			rows := renderMarkdown(input, th, width, false)
+			text := lineText(rows)
+			for _, row := range rows {
+				if row.Width() > width {
+					t.Fatalf("overflow %d: %q", width, row.Text())
+				}
+			}
+			if !strings.Contains(text, "DoRA") || strings.Contains(text, "\\") {
+				t.Fatalf("lost content or leaked markup: %s", text)
+			}
+			if width == 32 {
+				if !strings.Contains(text, "Technique:") || !strings.Contains(text, "Relevance:") {
+					t.Fatalf("missing labels: %s", text)
+				}
+				continue
+			}
+			var positions [2]int
+			for i, row := range rows {
+				if i == 1 {
+					continue
+				}
+				parts := strings.Split(row.Text(), "│")
+				if len(parts) != 3 {
+					t.Fatalf("missing columns at %d: %s", width, text)
+				}
+				got := [2]int{render.StringWidth(parts[0]), render.StringWidth(parts[1])}
+				if i == 0 {
+					positions = got
+				} else if got != positions {
+					t.Fatalf("misaligned at %d: %s", width, text)
+				}
+			}
+		}
+	}
+}
+
+func TestTableStreamResize(t *testing.T) {
+	th := Dark()
+	e := &Entry{Event: ui.Event{Kind: ui.KindText}}
+	for _, r := range "Before\nA | B\n--- | ---\n短 | hello\nlong name | longer text\n\n" + researchTable + "\nAfter\n" {
+		e.Body.WriteRune(r)
+		for _, w := range []int{32, 72} {
+			got, n := e.streamRows(th, w, th.Glyphs())
+			want := renderMarkdown(e.text(), th, w, false)
+			for i := 0; i < n && i < len(want); i++ {
+				want[i] = e.finishRow(th, th.Glyphs(), w, i, want[i])
+			}
+			if lineText(got) != lineText(want) {
+				t.Fatalf("stream mismatch at %q", e.text())
+			}
+		}
+	}
+}
+
+func TestTableContextAndAlignment(t *testing.T) {
+	th := unicodeDark()
+	input := "Name | Score\n--- | ---:\na | 123\nb | 2"
+	got := lineText(renderMarkdown(input, th, 60, false))
+	if !strings.Contains(got, "b    │     2") {
+		t.Fatalf("right alignment: %q", got)
+	}
+	th.Unicode = false
+	ascii := lineText(renderMarkdown(input, th, 60, false))
+	if !strings.Contains(ascii, "b    |     2") || strings.Contains(ascii, "│") {
+		t.Fatal(ascii)
+	}
+	for _, raw := range []string{"cat data | sort\nnext paragraph", "A | B\n--- | invalid\nx | y"} {
+		if got := lineText(renderMarkdown(raw, th, 80, false)); got != raw+"\n" {
+			t.Fatalf("unexpected conversion: %q", got)
+		}
+	}
+	if got := lineText(renderMarkdown(input, th, 80, true)); got != input+"\n" {
+		t.Fatalf("tool output rewritten: %q", got)
+	}
+	fenced := lineText(renderMarkdown("```sh\n"+input+"\n```", th, 80, false))
+	if !strings.Contains(fenced, "--- | ---:") {
+		t.Fatal(fenced)
+	}
+}

@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"sync/atomic"
@@ -47,6 +48,114 @@ func cleanTriageInput() PRTriageInput {
 			},
 		},
 		Egress: newTestTriageEgress(),
+	}
+}
+
+func TestPRTriageModuleEvidence(t *testing.T) {
+	in := cleanTriageInput()
+	in.Params.Description = "Original description"
+	in.Gate.Summary.AdvisoryFindings = 2
+	in.Gate.Summary.BreakingBrokenCallers = 1
+	in.Gate.SensitivePaths = []string{"never-export-path"}
+	impact := &in.DiffScope.Impact.report
+	impact.Depth = 2
+	impact.DirectCallers.Total = 9
+	impact.AffectedTests.Total = 4
+	impact.CoverageGaps = []string{"never-export-gap"}
+	in.Verification.Checks = append(in.Verification.Checks,
+		PRVerificationCheck{Kind: PRCheckKindAffectedTests, Status: PRCheckNotRun, Reason: "never-export-reason"},
+		PRVerificationCheck{Kind: PRCheckKindRequiredCheck, Status: PRCheckFailed, OutputExcerpt: "never-export-log"})
+	triager := &mockLappiTriager{}
+	pol, _ := PRTriagePolicyForMode(PRTriageModeShadow)
+	dec, err := NewPRTriageRouter(pol, triager).Route(context.Background(), in, PRTriageCallbacks{})
+	if err != nil || dec.Route != PRTriageRouteEscalateLLM || triager.calls.Load() != 1 {
+		t.Fatalf("shadow route = %+v, err=%v", dec, err)
+	}
+	raw, decodeErr := base64.StdEncoding.DecodeString(triager.lastReq.ContextB64)
+	if decodeErr != nil || len(raw) != triager.lastReq.ContextLen {
+		t.Fatalf("context encoding: %v", decodeErr)
+	}
+	body := string(raw)
+	for _, want := range []string{"DevCouncil", "advisory=2", "broken_callers=1", "sensitive_paths=1", "impact=incomplete", "callers=9", "affected_tests=4", "passed=1 failed=1 not_run=1", "Original description"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %q in %q", want, body)
+		}
+	}
+	if strings.Contains(body, "never-export") || !strings.HasSuffix(body, in.DiffScope.DiffText) {
+		t.Fatal("module text leaked or diff altered")
+	}
+}
+
+func TestPRTriageEvidenceLocations(t *testing.T) {
+	in := cleanTriageInput()
+	in.Gate.Findings = []prgate.FindingItem{
+		{Path: "main.go", Line: 1, Message: "never-export-message"},
+		{Path: "main.go", Line: 98}, {Path: "other.go", Line: 1},
+	}
+	in.DiffScope.Impact.blast = &mapclient.Blast{Seeds: []mapclient.BlastSeed{
+		{FilePath: "main.go", StartLine: 1, EndLine: 3, QualifiedName: "never-export-name"},
+		{FilePath: "other.go", StartLine: 1, EndLine: 3},
+	}}
+	in.Verification.Checks = append(in.Verification.Checks, PRVerificationCheck{Kind: PRCheckKindAffectedTests, Status: PRCheckNotRun})
+	pol, _ := PRTriagePolicyForMode(PRTriageModeEnforce)
+	triager := &mockLappiTriager{}
+	_, err := NewPRTriageRouter(pol, triager).Route(context.Background(), in, PRTriageCallbacks{})
+	raw, decErr := base64.StdEncoding.DecodeString(triager.lastReq.ContextB64)
+	body := string(raw)
+	if err != nil || decErr != nil || strings.Count(body, "file=1 line=1") != 2 ||
+		!strings.Contains(body, "affected_tests_run=not_run") || strings.Contains(body, "never-export") || strings.Contains(body, "line=98") {
+		t.Fatalf("incorrect anchored evidence: %q err=%v decode=%v", body, err, decErr)
+	}
+}
+
+func TestPRTriageContradictoryRepliesEscalate(t *testing.T) {
+	pol, _ := PRTriagePolicyForMode(PRTriageModeEnforce)
+	for _, reply := range []lappi.PRTriageOutcome{
+		{Reading: lappi.ModelAbstained, Decision: lappi.PRTriageDecisionPass, Pass: true},
+		{Reading: lappi.ModelAnswered, Decision: lappi.PRTriageDecisionEscalate, Pass: true},
+		{Reading: lappi.ModelAnswered, Decision: lappi.PRTriageDecisionPass, Pass: true, Escalate: true},
+	} {
+		triager := &mockLappiTriager{callback: func(context.Context, lappi.Request) lappi.PRTriageOutcome { return reply }}
+		dec, err := NewPRTriageRouter(pol, triager).Route(context.Background(), cleanTriageInput(), PRTriageCallbacks{})
+		if err != nil || dec.Route != PRTriageRouteEscalateLLM || !dec.FirstPass.Escalated {
+			t.Fatalf("inconsistent reply %+v: decision=%+v err=%v", reply, dec, err)
+		}
+	}
+}
+
+func TestPRTriageLocationsRespectRedactionAndDisabledModules(t *testing.T) {
+	in := cleanTriageInput()
+	in.Gate.Findings = []prgate.FindingItem{{Path: "main.go", Line: 1}}
+	original := in.DiffScope.DiffText
+	if got := lappiModuleLocations(in, original+"+another\n", original); got != "" {
+		t.Fatalf("redaction changed line numbering: %q", got)
+	}
+	in.Params.DisableDevCouncil, in.Params.DisableDevMap = true, true
+	if got := lappiModuleLocations(in, original, original); got != "" {
+		t.Fatalf("disabled modules still sent anchors: %q", got)
+	}
+	if got := lappiModuleEvidence(in); strings.Contains(got, "outcome=success") || strings.Contains(got, "impact=complete") {
+		t.Fatalf("disabled modules reported success: %q", got)
+	}
+}
+
+func TestPRTriageEvidenceBudgetAndUnknowns(t *testing.T) {
+	in := cleanTriageInput()
+	in.DiffScope.Impact.report = PRDevMapImpact{Status: PRDevMapImpactFailed, Reason: "internal detail"}
+	in.Verification.Checks[0].Status = "unexpected"
+	evidence := lappiModuleEvidence(in)
+	if !strings.Contains(evidence, "impact=unavailable") || strings.Contains(evidence, "internal detail") ||
+		!strings.Contains(evidence, "passed=0 failed=0 not_run=1") {
+		t.Fatalf("unexpected evidence: %q", evidence)
+	}
+	in.Params = PRReviewParams{}
+	in.DiffScope.DiffText += strings.Repeat("+x\n", (lappi.MaxContextBytes-len(in.DiffScope.DiffText))/3)
+	pol, _ := PRTriagePolicyForMode(PRTriageModeShadow)
+	triager := &mockLappiTriager{}
+	_, err := NewPRTriageRouter(pol, triager).Route(context.Background(), in, PRTriageCallbacks{})
+	body, decodeErr := base64.StdEncoding.DecodeString(triager.lastReq.ContextB64)
+	if err != nil || decodeErr != nil || string(body) != in.DiffScope.DiffText {
+		t.Fatalf("full-budget diff changed: bytes=%d err=%v decode=%v", len(body), err, decodeErr)
 	}
 }
 

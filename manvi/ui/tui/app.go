@@ -221,6 +221,10 @@ func (a *App) showSession(idx int) {
 // leaveCurrent takes the current session's card off screen without changing
 // which session is current, as the dashboard does.
 func (a *App) leaveCurrent() {
+	// A suggested command belongs to the project whose reply supplied it.
+	if a.overlay != nil && a.overlay.Kind == OverlaySuggestions {
+		a.overlay = nil
+	}
 	if card := a.Current().Approval(); card != nil {
 		card.leave()
 	}
@@ -558,6 +562,7 @@ func (a *App) Dispatch(act Action) []Effect {
 
 	case ActionTurnStarted:
 		if v := a.viewByID(t.SessionID); v != nil && !v.Closing() {
+			v.suggestedCount = 0
 			v.BeginTurnUsage()
 			v.SetBusy(true, "working")
 			v.SetQueuePaused(false)
@@ -780,6 +785,7 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 		v.Apply(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: "turn cancelled"})
 	default:
 		v.outcome = outcomeDone
+		v.suggestedCount = len(suggestionItems(latestAnswer(v)))
 		v.SetQueuePaused(false)
 		// A follow-up typed during the turn goes now. It is sent rather than
 		// silently dropped, and it is sent one at a time so a queue of three does

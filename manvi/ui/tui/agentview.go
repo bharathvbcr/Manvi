@@ -34,7 +34,9 @@ type AgentView struct {
 	Status    Status
 
 	// Focus is CtxPrompt, CtxScrollback, or CtxInspector.
-	Focus Context
+	Focus          Context
+	suggestedCount int
+	modalOpen      bool
 
 	// approval is the card currently blocking, and pending is the queue behind
 	// it. Approvals are queued rather than stacked: two cards on screen at once
@@ -289,6 +291,7 @@ func (v *AgentView) Apply(ev ui.Event) {
 		v.clearWait()
 		v.phase = phaseThinking
 	case ui.KindText:
+		v.suggestedCount = 0
 		v.clearWait()
 		v.phase = phaseWriting
 	case ui.KindToolStart:
@@ -630,6 +633,9 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	// Rotate placeholder tip if empty
 	if v.Prompt.Empty() {
 		v.Prompt.Placeholder = Tip(tick / 50)
+		if v.modalOpen {
+			v.Prompt.Placeholder = ""
+		}
 	}
 
 	// Calculate stall duration and active wait state during busy turns
@@ -933,6 +939,19 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 	if v.Scroll.SearchQuery() != "" {
 		chrome.SearchFooterVisible = !fallbackInFooter && !footer.Empty()
 		extra = append(extra, v.Scroll.SearchStatus()+" (n/N)")
+	}
+	// A modal owns the keyboard. Keep session status but omit
+	// shortcuts for the composer underneath it.
+	if v.modalOpen && v.approval == nil && len(extra) == 0 {
+		DrawStatusBar(b, footer, th, v.Status, tick, spark, fxOn)
+		return caret
+	}
+	if ctx == CtxPrompt && v.suggestedCount > 0 && v.Prompt.Empty() && len(extra) == 0 {
+		if v.suggestedCount == 1 {
+			extra = append(extra, "alt+c copy   alt+r review")
+		} else {
+			extra = append(extra, "alt+r suggestions ("+itoa(v.suggestedCount)+")")
+		}
 	}
 	v.Status.Multiline = v.Prompt.Multiline
 	v.Status.ApprovalHasDiff = v.approval != nil && v.approval.Request.Diff != ""

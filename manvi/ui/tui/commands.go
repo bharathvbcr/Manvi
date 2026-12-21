@@ -72,6 +72,12 @@ var uiCommands = []CommandSpec{
 		Detail:    "Inspect, resume, edit, or clear queued follow-up prompts.",
 	},
 	{
+		Name:      "suggestions",
+		ArgPolicy: ArgsNone,
+		Summary:   "review suggested shell commands",
+		Detail:    "Alt+R reviews commands. Alt+C copies a single suggestion or opens the picker. Enter drafts a run request.",
+	},
+	{
 		Name:      "copy",
 		ArgPolicy: ArgsNone,
 		Summary:   "open smart copy menu",
@@ -440,6 +446,7 @@ func (a *App) runCommand(name, args string) []Effect {
 		stack := v.Scroll.StackWork
 		verbosity := v.Scroll.Verbosity
 		v.Scroll = NewScrollback()
+		v.suggestedCount = 0
 		v.Scroll.StackWork = stack
 		v.Scroll.Verbosity = verbosity
 		return nil
@@ -484,6 +491,9 @@ func (a *App) runCommand(name, args string) []Effect {
 		return nil
 	case "queue":
 		return a.runQueueCommand(v, args)
+	case "suggestions":
+		a.openSuggestions(v)
+		return nil
 	case "copy":
 		if ov := CopyOverlay(v); ov != nil {
 			a.overlay = ov

@@ -21,71 +21,34 @@ type workCapsule struct {
 	start int // first entry index in Scrollback.entries (inclusive)
 	end   int // last entry index (exclusive)
 
-	thoughts   int
-	reads      int
-	edits      int
-	runs       int
-	searches   int
-	other      int
-	advisories int
-	unchecked  int
-	added      int
-	removed    int
-	subagents  []string
+	thoughts  int
+	reads     int
+	edits     int
+	runs      int
+	searches  int
+	other     int
+	added     int
+	removed   int
+	subagents []string
 
 	running      bool
 	runningLabel string
 	duration     time.Duration
 
-	// pinned holds indices of entries whose status must remain visible even
-	// when the capsule is collapsed (blocks, failures, grants, degraded, warns).
-	pinned []int
+	groups                map[workGroup]workCount
+	unchecked, advisories int
 }
 
 func isSafetyPinnedStatus(st StatusKind) bool {
 	return st == StatusBlock || st == StatusGranted || st == StatusDegraded || st == StatusWarn
 }
 
-// isAdvisoryDemotion reports whether e is a purely advisory/demoted policy
-// notice (Demoted set, no grant, no degraded checks, no weakened settings).
-// These are summarized as a count on the work capsule header rather than pinned
-// individually beneath collapsed work runs.
-func isAdvisoryDemotion(e *Entry) bool {
-	if e == nil || e.Event.Kind != ui.KindPolicy {
-		return false
-	}
-	ev := e.Event
-	return ev.Demoted != "" && ev.GrantID == "" && len(ev.Degraded) == 0 && len(ev.Weakened) == 0
-}
-
-// isStandingYoloDegraded reports whether e is a policy qualification whose only
-// degraded marker is the standing yolo-posture policy.hard_rules.disabled flag
-// (with no grant and no weakened list). Under yolo, every read and command
-// carries this marker, so summarizing it on the capsule header avoids pinning
-// a row per tool call while keeping any unexpected degraded check pinned.
-func isStandingYoloDegraded(e *Entry) bool {
-	if e == nil || e.Event.Kind != ui.KindPolicy {
-		return false
-	}
-	ev := e.Event
-	return ev.GrantID == "" && len(ev.Weakened) == 0 && ui.IsOnlyHardRulesDisabled(ev.Degraded)
-}
-
-func isRoutinePosturePolicy(e *Entry) bool {
-	return isAdvisoryDemotion(e) || isStandingYoloDegraded(e)
-}
-
 // isEntryPinned reports whether an entry must remain visible even when its
 // enclosing work capsule is collapsed: safety/error outcomes and resolved
 // approval decisions (which keep StatusNeutral so answered questions are not
-// miscoloured as grants). Routine posture qualifications (advisory demotions
-// and standing yolo hard-rules-disabled notices) are counted on the capsule
-// header instead of pinning a row per tool call.
+// miscoloured as grants).
 func isEntryPinned(e *Entry) bool {
 	if e == nil || e.absorbed {
-		return false
-	}
-	if isRoutinePosturePolicy(e) {
 		return false
 	}
 	if e.Event.Kind == ui.KindApprovalDone {
@@ -155,16 +118,21 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 			cap.subagents = append(cap.subagents, ev.Agent)
 		}
 
-		// Pin any entry with a non-routine safety/error outcome or resolved
-		// approval decision so collapsing can never hide a block, failure,
-		// grant, demotion, unrun check, or approval verdict. Routine posture
-		// qualifications are counted in the capsule header instead.
-		if isStandingYoloDegraded(e) && !e.absorbed {
-			cap.unchecked++
-		} else if isAdvisoryDemotion(e) && !e.absorbed {
-			cap.advisories++
-		} else if isEntryPinned(e) {
-			cap.pinned = append(cap.pinned, i)
+		if group := e.group(); group != (workGroup{}) && !e.absorbed {
+			if cap.groups == nil {
+				cap.groups = make(map[workGroup]workCount)
+			}
+			count := cap.groups[group]
+			if count.total == 0 {
+				count.first = i
+			}
+			count.total++
+			cap.groups[group] = count
+			if group.unchecked {
+				cap.unchecked++
+			} else if group.demoted != "" {
+				cap.advisories++
+			}
 		}
 
 		switch ev.Kind {
@@ -292,14 +260,21 @@ func (c *workCapsule) headerLine(th Theme, width int, expanded, selected, hovere
 	}
 
 	dot := " " + g.Dot + " "
-	for _, p := range parts {
-		line = line.Append(dot, th.Subtle()).Append(p, th.Muted())
+	var warnings render.Line
+	if c.unchecked > 0 {
+		warnings = warnings.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d unchecked", c.unchecked), th.Status(StatusDegraded))
 	}
 	if c.advisories > 0 {
-		line = line.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d advisory", c.advisories), th.Status(StatusGranted))
+		warnings = warnings.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d advisory", c.advisories), th.Status(StatusGranted))
 	}
-	if c.unchecked > 0 {
-		line = line.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d unchecked", c.unchecked), th.Status(StatusDegraded))
+	for _, p := range parts {
+		if len(warnings) > 0 && line.Width()+render.StringWidth(dot+p)+warnings.Width() > width {
+			break
+		}
+		line = line.Append(dot, th.Subtle()).Append(p, th.Muted())
+	}
+	if len(warnings) > 0 {
+		line = line.Truncate(max(1, width-warnings.Width())).Concat(warnings)
 	}
 	if c.added > 0 || c.removed > 0 {
 		line = line.Append(" (", th.Subtle())

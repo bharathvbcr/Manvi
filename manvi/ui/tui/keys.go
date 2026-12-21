@@ -54,6 +54,8 @@ const (
 	CmdExpandAll
 	CmdCopy
 	CmdCopyMenu
+	CmdSuggestions
+	CmdCopySuggestion
 	CmdSearch
 	CmdFindNext
 	CmdFindPrev
@@ -89,6 +91,8 @@ const (
 	// Overlays.
 	CmdAccept
 	CmdComplete
+	CmdPreviewUp
+	CmdPreviewDown
 	CmdDismiss
 	CmdNextItem
 	CmdPrevItem
@@ -131,6 +135,8 @@ type Binding struct {
 // and implements it in another documents keys it does not have.
 var bindings = []Binding{
 	// Overlays first.
+	{Keys: []string{"shift+up"}, Cmd: CmdPreviewUp, Ctx: CtxOverlay, Label: "scroll preview up"},
+	{Keys: []string{"shift+down"}, Cmd: CmdPreviewDown, Ctx: CtxOverlay, Label: "scroll preview down"},
 	{Keys: []string{"esc", "ctrl+c"}, Cmd: CmdDismiss, Ctx: CtxOverlay, Label: "close", Hint: true},
 	{Keys: []string{"enter"}, Cmd: CmdAccept, Ctx: CtxOverlay, Label: "select", Hint: true},
 	{Keys: []string{"down", "ctrl+n"}, Cmd: CmdNextItem, Ctx: CtxOverlay, Label: "next"},
@@ -179,6 +185,11 @@ var bindings = []Binding{
 	{Keys: []string{"ctrl+u"}, Cmd: CmdDeleteToStart, Ctx: CtxTextEdit, Label: "delete to start"},
 	{Keys: []string{"ctrl+k"}, Cmd: CmdDeleteToEnd, Ctx: CtxTextEdit, Label: "delete to end"},
 	{Keys: []string{"ctrl+v"}, Cmd: CmdPasteClipboard, Ctx: CtxTextEdit, Label: "paste"},
+
+	{Keys: []string{"alt+c"}, Cmd: CmdCopySuggestion, Ctx: CtxPrompt, Label: "copy suggested command"},
+	{Keys: []string{"alt+c"}, Cmd: CmdCopySuggestion, Ctx: CtxScrollback, Label: "copy suggested command"},
+	{Keys: []string{"alt+r"}, Cmd: CmdSuggestions, Ctx: CtxPrompt, Label: "suggested commands"},
+	{Keys: []string{"alt+r"}, Cmd: CmdSuggestions, Ctx: CtxScrollback, Label: "suggested commands"},
 
 	// Scrollback.
 	{Keys: []string{"up", "k"}, Cmd: CmdSelectPrev, Ctx: CtxScrollback, Label: "prev entry", Hint: true},
@@ -479,6 +490,12 @@ func (a *App) key(binding string) []Effect {
 	case CmdToggleTranscriptVerbosity:
 		a.toggleTranscriptVerbosity()
 		return nil
+	case CmdSuggestions, CmdCopySuggestion:
+		fx := a.runCommand("suggestions", "")
+		if cmd == CmdCopySuggestion && a.overlay != nil && a.overlay.Kind == OverlaySuggestions && len(a.overlay.items) == 1 {
+			return a.complete()
+		}
+		return fx
 	case CmdCopyMenu:
 		if v := a.Current(); v != nil {
 			if ov := CopyOverlay(v); ov != nil {
@@ -576,6 +593,12 @@ func (a *App) key(binding string) []Effect {
 		return nil
 	case CmdMultiline:
 		a.toggleMultiline()
+		return nil
+	case CmdPreviewUp:
+		a.overlay.scrollPreview(-1)
+		return nil
+	case CmdPreviewDown:
+		a.overlay.scrollPreview(1)
 		return nil
 	case CmdAccept:
 		return a.accept()
@@ -890,6 +913,15 @@ func (a *App) moveSelection(delta int) {
 func (a *App) complete() []Effect {
 	if a.overlay == nil {
 		return nil
+	}
+	if a.overlay.Kind == OverlaySuggestions {
+		item, ok := a.overlay.Selected()
+		if !ok {
+			return nil
+		}
+		a.overlay = nil
+		a.setNotice("Copying command", StatusInfo)
+		return []Effect{EffectCopy{Text: item.Value}}
 	}
 	return a.acceptOverlay()
 }

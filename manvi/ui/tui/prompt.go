@@ -370,9 +370,7 @@ func (p *Prompt) saveUndo() {
 	if len(p.pastes) > 0 {
 		p.forgetAbsentPastes(string(p.runes))
 	}
-	if len(p.runes) == 0 && len(p.undoStack) == 0 {
-		return
-	}
+	// An empty buffer is the undo target for the first edit, including a whole draft.
 	var pastesCopy map[string]string
 	if len(p.pastes) > 0 {
 		pastesCopy = make(map[string]string, len(p.pastes))
@@ -591,7 +589,9 @@ func (p *Prompt) IndexAt(width, row, col int) int {
 		w := render.RuneWidth(rn)
 		if c+w > width {
 			if r == row {
-				return i
+				// The next rune belongs to the next row. Keep a click
+				// in the spare cell before a wide rune on this row.
+				return max(0, i-1)
 			}
 			r++
 			c = 0
@@ -673,46 +673,22 @@ func (p *Prompt) MoveStart() { p.cursor = 0 }
 // MoveBufferEnd goes to the end of the whole buffer.
 func (p *Prompt) MoveBufferEnd() { p.cursor = len(p.runes) }
 
-// MoveLine moves the cursor vertically by delta (-1 up, +1 down) across
-// explicit lines in a multi-line draft, preserving column offset where
-// possible. It returns false when already on the first (delta < 0) or last
-// (delta > 0) line so callers can fall back to history navigation.
+// MoveLine follows visual rows, including soft wraps. Before the first
+// paint only explicit line breaks are known. History owns the outer edges.
 func (p *Prompt) MoveLine(delta int) bool {
-	if delta == 0 || len(p.runes) == 0 {
+	if delta == 0 || p.Empty() {
 		return false
 	}
-	curStart := p.lineStart()
-	col := p.cursor - curStart
-	if delta < 0 {
-		if curStart == 0 {
-			return false
-		}
-		prevEnd := curStart - 1 // points at '\n'
-		prevStart := prevEnd
-		for prevStart > 0 && p.runes[prevStart-1] != '\n' {
-			prevStart--
-		}
-		target := prevStart + col
-		if target > prevEnd {
-			target = prevEnd
-		}
-		p.cursor = target
-		return true
+	width := p.view.Rect().W
+	if width < 1 {
+		width = len(p.runes)*2 + 1
 	}
-	curEnd := p.lineEnd()
-	if curEnd >= len(p.runes) {
+	lines, row, col := p.layout(width)
+	target := row + delta
+	if target < 0 || target >= len(lines) {
 		return false
 	}
-	nextStart := curEnd + 1
-	nextEnd := nextStart
-	for nextEnd < len(p.runes) && p.runes[nextEnd] != '\n' {
-		nextEnd++
-	}
-	target := nextStart + col
-	if target > nextEnd {
-		target = nextEnd
-	}
-	p.cursor = target
+	p.cursor = p.IndexAt(width, target, col)
 	return true
 }
 
@@ -883,10 +859,10 @@ func (p *Prompt) layout(width int) (lines []string, curRow, curCol int) {
 		cur.Reset()
 	}
 	for i, r := range p.runes {
-		if i == p.cursor {
-			curRow, curCol = row, col
-		}
 		if r == '\n' {
+			if i == p.cursor {
+				curRow, curCol = row, col
+			}
 			flush()
 			row++
 			col = 0
@@ -898,8 +874,17 @@ func (p *Prompt) layout(width int) (lines []string, curRow, curCol int) {
 			row++
 			col = 0
 		}
+		if i == p.cursor {
+			curRow, curCol = row, col
+		}
 		cur.WriteRune(r)
 		col += w
+	}
+	// A full final row needs a real insertion cell beyond its last rune.
+	if col == width {
+		flush()
+		row++
+		col = 0
 	}
 	if p.cursor >= len(p.runes) {
 		curRow, curCol = row, col
