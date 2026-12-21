@@ -80,7 +80,7 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
     "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
     "contract_digest": "9bc4a32a284043839edb238dc8925d1e2dba2cd7fc67904d39ce6f11d677a244",
-    "contract_manifest_digest": "c5b0578e0239c81641647ec485722632214cef39ae27b7a14bf355b039c8dbaf",
+    "contract_manifest_digest": "80a1d80306efaba51ec208e35f47060b7a39f93f2a4aca79ab38149904efe608",
     "contract_package_version": "1.0.0",
     "governance": {
       "active_grant_count": 0,
@@ -191,9 +191,15 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
       "GOOGLE_API_KEY",
       "GROK_API_KEY",
       "LOCAL_API_KEY",
+      "MANVI_CRED_BROKER_FD",
+      "MANVI_CRED_BROKER_SOCKET",
+      "MANVI_CRED_BROKER_TOKEN",
       "MANVI_LABS_SESSION_TOKEN",
       "MANVI_PR_REVIEW_SIGNING_KEY_FILE",
       "OPENAI_API_KEY",
+      "WAYLODE_CRED_BROKER_FD",
+      "WAYLODE_CRED_BROKER_SOCKET",
+      "WAYLODE_CRED_BROKER_TOKEN",
       "XAI_API_KEY"
     ],
     "withholds_provider_credentials": true
