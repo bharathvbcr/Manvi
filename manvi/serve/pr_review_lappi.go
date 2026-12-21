@@ -61,6 +61,66 @@ func prGateHasBlockers(gate prgate.Report) bool {
 	return gate.Outcome == prgate.OutcomeFailure || gate.Summary.BlockingFindings > 0
 }
 
+func verificationHasFailedCheck(verification PRReviewVerification) bool {
+	for _, chk := range verification.Checks {
+		if chk.Status == PRCheckFailed {
+			return true
+		}
+	}
+	return false
+}
+
+func devmapBlastIncomplete(impact PRDevMapImpact) bool {
+	switch impact.Status {
+	case PRDevMapImpactFailed:
+		return true
+	case PRDevMapImpactUsed:
+		if impact.CompletenessEnvelope != nil && !impact.CompletenessEnvelope.Complete {
+			return true
+		}
+		if !impact.Complete || impact.Unattributed > 0 || impact.Unavailable > 0 {
+			return true
+		}
+		if len(impact.CoverageGaps) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// lappiFailClosedReason evaluates all deterministic fail-closed preconditions
+// that forbid Lappi-PR fast-pass skipping and returns a distinct,
+// machine-readable escalation_reason when any precondition triggers.
+func lappiFailClosedReason(
+	diffScope prDiffScope,
+	gate prgate.Report,
+	verification PRReviewVerification,
+	withheldPaths []string,
+) string {
+	switch {
+	case prGateHasBlockers(gate):
+		return "pr_gate_blocking_failure"
+	case gate.Outcome == prgate.OutcomeError:
+		return "pr_gate_error"
+	case len(gate.Degraded) > 0:
+		return "pr_gate_degraded"
+	case len(gate.SensitivePaths) > 0:
+		return "sensitive_paths_touched"
+	case len(gate.DependencyPaths) > 0:
+		return "dependency_paths_touched"
+	case verificationHasFailedCheck(verification):
+		return "verification_check_failed"
+	case devmapBlastIncomplete(diffScope.Impact.report):
+		return "devmap_blast_incomplete"
+	case len(diffScope.FilesOmitted) > 0:
+		return "files_omitted"
+	case len(withheldPaths) > 0:
+		return "secret_paths_withheld"
+	default:
+		return ""
+	}
+}
+
 func lappiExchangeTimeout(timeoutMS int) time.Duration {
 	if timeoutMS <= 0 {
 		return lappi.MaxExchangeTimeout
@@ -81,6 +141,7 @@ func (m *PRReviewModule) runLappiFirstPass(
 	params PRReviewParams,
 	diffScope prDiffScope,
 	gate prgate.Report,
+	verification PRReviewVerification,
 ) (PRLappiFirstPass, bool) {
 	if params.DisableLappi {
 		return PRLappiFirstPass{
@@ -103,40 +164,23 @@ func (m *PRReviewModule) runLappiFirstPass(
 		}, false
 	}
 
-	// Enforce hard fail-closed preconditions before asking Lappi-PR when not
-	// running in shadow mode: a blocking PRGate finding or any omitted/truncated
-	// diff file can never fast-pass.
-	if !params.LappiShadow {
-		if prGateHasBlockers(gate) {
-			return PRLappiFirstPass{
-				Status:           PRLappiStatusEscalated,
-				Reading:          lappi.NotAsked.String(),
-				Decision:         lappi.PRTriageDecisionEscalate,
-				Escalated:        true,
-				EscalationReason: "pr_gate_blocking_failure",
-			}, false
-		}
-		if len(diffScope.FilesOmitted) > 0 {
-			return PRLappiFirstPass{
-				Status:           PRLappiStatusEscalated,
-				Reading:          lappi.NotAsked.String(),
-				Decision:         lappi.PRTriageDecisionEscalate,
-				Escalated:        true,
-				EscalationReason: "files_omitted",
-			}, false
-		}
-	}
-
 	// Withhold any secret-path sections (defense in depth on top of buildPRDiffScope).
 	safeDiff, withheldPaths := policy.WithholdSecretDiff(diffScope.DiffText)
-	if len(withheldPaths) > 0 && !params.LappiShadow {
-		return PRLappiFirstPass{
-			Status:           PRLappiStatusEscalated,
-			Reading:          lappi.NotAsked.String(),
-			Decision:         lappi.PRTriageDecisionEscalate,
-			Escalated:        true,
-			EscalationReason: "secret_paths_withheld",
-		}, false
+
+	// Enforce all deterministic fail-closed preconditions before asking Lappi-PR
+	// when not running in shadow mode: high-risk paths, degraded/errored gates,
+	// failed verification checks, incomplete blast, or omitted/withheld files
+	// can never fast-pass.
+	if !params.LappiShadow {
+		if reason := lappiFailClosedReason(diffScope, gate, verification, withheldPaths); reason != "" {
+			return PRLappiFirstPass{
+				Status:           PRLappiStatusEscalated,
+				Reading:          lappi.NotAsked.String(),
+				Decision:         lappi.PRTriageDecisionEscalate,
+				Escalated:        true,
+				EscalationReason: reason,
+			}, false
+		}
 	}
 
 	lappiTimeout := lappiExchangeTimeout(params.LappiTimeoutMS)
@@ -238,27 +282,21 @@ func (m *PRReviewModule) runLappiFirstPass(
 	}
 
 	if outcome.Pass {
-		switch {
-		case params.LappiShadow:
+		if params.LappiShadow {
 			fp.Status = PRLappiStatusPassed
 			fp.Escalated = true
 			fp.EscalationReason = "shadow_mode"
 			return fp, false
-		case prGateHasBlockers(gate):
-			fp.Status = PRLappiStatusEscalated
-			fp.Escalated = true
-			fp.EscalationReason = "pr_gate_blocking_failure"
-			return fp, false
-		case len(diffScope.FilesOmitted) > 0 || len(withheldPaths) > 0:
-			fp.Status = PRLappiStatusEscalated
-			fp.Escalated = true
-			fp.EscalationReason = "files_omitted"
-			return fp, false
-		default:
-			fp.Status = PRLappiStatusPassed
-			fp.Escalated = false
-			return fp, true
 		}
+		if reason := lappiFailClosedReason(diffScope, gate, verification, withheldPaths); reason != "" {
+			fp.Status = PRLappiStatusEscalated
+			fp.Escalated = true
+			fp.EscalationReason = reason
+			return fp, false
+		}
+		fp.Status = PRLappiStatusPassed
+		fp.Escalated = false
+		return fp, true
 	}
 
 	fp.Status = PRLappiStatusEscalated
