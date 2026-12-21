@@ -93,24 +93,9 @@ func parseTUIArgs(args []string) (tuiOptions, error) {
 }
 
 // runTUIWithEnv parses TUI arguments and answers help before loading config or
-// scaffolding the repository.
+// scaffolding the repository, via the shared staged command lifecycle.
 func runTUIWithEnv(env *dispatchEnv, args []string) error {
-	opts, err := parseTUIArgs(args)
-	if err != nil {
-		return err
-	}
-	if opts.showHelp {
-		_, err := fmt.Fprint(env.out, tuiUsage)
-		return err
-	}
-	reg, err := env.LoadRegistry()
-	if err != nil {
-		return err
-	}
-	if err := env.PrepareRepo(); err != nil {
-		return err
-	}
-	return runTUIOpts(reg, opts)
+	return dispatchTUI(env, args)
 }
 
 // runTUI starts the full-screen face.
