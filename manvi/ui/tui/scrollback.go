@@ -662,9 +662,20 @@ func foldable(ev ui.Event) bool {
 		}
 		return false
 	case ui.KindNotice, ui.KindReport:
-		// What folds is the detail, the evidence behind the headline; the
-		// headline and any qualification stay drawn either way. See Entry.build.
-		return strings.TrimSpace(ev.Detail) != ""
+		// What folds is the detail and verbose multi-item diagnostic caveats
+		// behind the headline; the headline and degraded status stay drawn.
+		return strings.TrimSpace(ev.Detail) != "" || hasVerboseDegraded(ev.Degraded)
+	}
+	return false
+}
+
+func hasVerboseDegraded(items []string) bool {
+	if len(items) > 1 {
+		return true
+	}
+	if len(items) == 1 {
+		s := strings.TrimSpace(items[0])
+		return strings.Contains(s, "\n") || len(s) > 120
 	}
 	return false
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -85,5 +86,19 @@ func TestThePickerShowsWhatTheGateObeys(t *testing.T) {
 		if s.Key == flags.PolicyFileMode && (s.Value != flags.ModeAdvisory || s.AtSafest) {
 			t.Errorf("default posture: %s = %s, at safest %v; want advisory and relaxed", s.Key, s.Value, s.AtSafest)
 		}
+	}
+}
+
+func TestPlanIndexRefreshFoldsLongErrorIntoDetail(t *testing.T) {
+	longErr := errors.New("repo map degraded: source tree differs from the indexed generation; rebuild or drain watcher edits; partial: call extraction did not cover the whole corpus: 0 file(s) failed to parse, 15 recovered by pattern")
+	plan := planIndexRefresh(nil, longErr, nil)
+	if !plan.Build || plan.Kind != ui.KindNotice {
+		t.Fatalf("plan = %+v, want Build=true Kind=KindNotice", plan)
+	}
+	if strings.Contains(plan.Text, "call extraction") {
+		t.Fatalf("long error leaked into headline Text: %q", plan.Text)
+	}
+	if !strings.Contains(plan.Detail, "call extraction") {
+		t.Fatalf("long error missing from foldable Detail: %q", plan.Detail)
 	}
 }

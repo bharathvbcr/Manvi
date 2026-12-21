@@ -573,8 +573,13 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		if effect := flags.DescribePosture(ev.Posture); effect.Relaxed {
 			// Restated every session rather than once. The posture changes what
 			// a clean run means, and an operator who has not seen it will read
-			// a green result as an enforced one.
-			addWrapped(effect.Notice, th.Status(StatusWarn))
+			// a green result as an enforced one. Under yolo, keep the banner to
+			// its single-line summary rather than a multi-line essay.
+			notice := effect.Notice
+			if ev.Posture == flags.PostureYolo && effect.Short != "" {
+				notice = effect.Short
+			}
+			addWrapped(notice, th.Status(StatusWarn))
 		}
 
 	case ui.KindTurnStart:
@@ -880,8 +885,20 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 	}
 	if len(ev.Degraded) > 0 {
 		// Printing nothing here is what would make an unexamined result look
-		// examined, so it is never folded away and never truncated to a count.
-		out = append(out, qualList("checks that did not run", ev.Degraded, th, body, th.Status(StatusDegraded))...)
+		// examined, so it is never hidden. On folded notices/reports with
+		// multiple or verbose diagnostic caveats (such as background index
+		// builds), summarize the count on one row and reveal every item when
+		// unfolded.
+		if (ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport) && e.Folded && hasVerboseDegraded(ev.Degraded) {
+			unit := "caveats"
+			if len(ev.Degraded) == 1 {
+				unit = "caveat"
+			}
+			addWrapped(fmt.Sprintf("checks that did not run: %d %s (%s details)",
+				len(ev.Degraded), unit, th.Glyphs().Collapsed), th.Status(StatusDegraded))
+		} else {
+			out = append(out, qualList("checks that did not run", ev.Degraded, th, body, th.Status(StatusDegraded))...)
+		}
 	}
 	weak := ev.Weakened
 	if ev.Kind == ui.KindSessionStart {

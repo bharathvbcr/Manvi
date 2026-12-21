@@ -295,9 +295,17 @@ type indexPlan struct {
 func planIndexRefresh(status *devmap.Status, err error, diverged []string) indexPlan {
 	switch {
 	case err != nil:
+		msg := strings.TrimSpace(err.Error())
+		text := "building the repository index in the background: " + msg
+		detail := ""
+		if strings.Contains(msg, "\n") || len(msg) > 80 {
+			text = "building the repository index in the background"
+			detail = msg
+		}
 		return indexPlan{
 			Build: true, Kind: ui.KindNotice,
-			Text:     "building the repository index in the background: " + err.Error(),
+			Text:     text,
+			Detail:   detail,
 			Degraded: []string{"navigation tools and the neighbour rule report unavailable until it lands"},
 		}
 	case status == nil:
