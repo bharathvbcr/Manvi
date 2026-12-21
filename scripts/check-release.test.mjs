@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { after, describe, it } from "node:test";
 import {
   NOTES_LIMIT,
+  actionTagProblems,
   assetProblems,
   changelogProblems,
   contractDiffProblems,
@@ -1135,5 +1136,34 @@ describe("changelog fragments and renderer", () => {
     git(["add", "changelog.d/002-migration.json"]);
     git(["commit", "-m", "add migration fragment"]);
     assert.deepEqual(contractDiffProblems(repo, { baseRef: "main" }), []);
+  });
+});
+
+describe("action.yml devcouncil-version default", () => {
+  it("matches DevCouncil published_tag in protocols/release-train/v1.json on this repository", () => {
+    assert.deepEqual(actionTagProblems(REPO_ROOT), []);
+  });
+
+  it("fails when action.yml diverges from published_tag in protocols/release-train/v1.json", () => {
+    const dir = mkdtempSync(path.join(tmpdir(), "manvi-action-tag-"));
+    tempDirs.push(dir);
+    mkdirSync(path.join(dir, "protocols", "release-train"), { recursive: true });
+    writeFileSync(
+      path.join(dir, "protocols", "release-train", "v1.json"),
+      JSON.stringify({ repositories: { DevCouncil: { published_tag: "v0.2.3", target_tag: "v0.2.5" } } }, null, 2) + "\n",
+    );
+    writeFileSync(
+      path.join(dir, "action.yml"),
+      'inputs:\n  devcouncil-version:\n    description: "Pinned DevCouncil release tag"\n    required: false\n    default: "v0.2.5"\n',
+    );
+    const problems = actionTagProblems(dir);
+    assert.equal(problems.length, 1, problems.join("\n"));
+    assert.match(problems[0], /v0\.2\.5.*v0\.2\.3/);
+
+    writeFileSync(
+      path.join(dir, "action.yml"),
+      'inputs:\n  devcouncil-version:\n    description: "Pinned DevCouncil release tag"\n    required: false\n    default: "v0.2.3"\n',
+    );
+    assert.deepEqual(actionTagProblems(dir), []);
   });
 });
