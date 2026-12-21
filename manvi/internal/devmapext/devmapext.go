@@ -417,12 +417,7 @@ func Args(root string, q Query) []string {
 // host-contract fields needed to qualify a query directly without spawning a
 // cold CLI `devmap --json status` process.
 func statusQualifiesWarm(status *devmap.Status) bool {
-	return status != nil &&
-		status.HostContractVersion == devmap.HostContractVersion &&
-		strings.TrimSpace(status.DBPath) != "" &&
-		status.GenerationID > 0 &&
-		status.ReaderReady &&
-		status.QueryReady
+	return devmap.QualifiesWarmStatus(status)
 }
 
 // qualifyStatus reads the index status the way dc/devmap.Client.Advanced does
@@ -432,7 +427,7 @@ func qualifyStatus(ctx context.Context, client *devmap.Client, kind string) (*de
 	if err != nil {
 		return nil, err
 	}
-	if !statusQualifiesWarm(status) && (status == nil || status.HostContractVersion != devmap.HostContractVersion || strings.TrimSpace(status.DBPath) == "") {
+	if !devmap.QualifiesWarmStatus(status) && (status == nil || !devmap.IsSupportedHostContractVersion(status.HostContractVersion) || strings.TrimSpace(status.DBPath) == "") {
 		// Warm MCP devmap_status omitted required host-contract fields;
 		// qualify against the CLI status endpoint.
 		cliStatus, cliErr := devmap.New(client.Binary, client.Root).Status(ctx)
@@ -453,22 +448,11 @@ func qualifyStatus(ctx context.Context, client *devmap.Client, kind string) (*de
 // or one that explicitly disables the kind's capability. A capability key that
 // is absent is not a refusal: older devmaps do not advertise the extended kinds.
 func ValidateStatus(status *devmap.Status, kind string) error {
-	if status == nil {
-		return errors.New("devmap returned no usable index status")
-	}
-	if status.HostContractVersion != devmap.HostContractVersion {
-		return fmt.Errorf(
-			"devmap host contract %d is unsupported; this build requires %d "+
-				"(rebuild devmap from DevCouncil or run `bash scripts/install.sh --with-components`)",
-			status.HostContractVersion, devmap.HostContractVersion)
-	}
-	if !status.ReaderReady || !status.QueryReady {
-		return fmt.Errorf("devmap query is not ready (schema_relation=%q reader_ready=%t query_ready=%t)",
-			status.SchemaRelation, status.ReaderReady, status.QueryReady)
-	}
-	if strings.TrimSpace(status.DBPath) == "" || status.GenerationID <= 0 {
-		return fmt.Errorf("devmap status lacks a concrete snapshot identity (db_path=%q generation_id=%d)",
-			status.DBPath, status.GenerationID)
+	if err := devmap.ValidateHostContractStatus(status); err != nil {
+		if status != nil && !devmap.IsSupportedHostContractVersion(status.HostContractVersion) {
+			return fmt.Errorf("%w (rebuild devmap from DevCouncil or run `bash scripts/install.sh --with-components`)", err)
+		}
+		return err
 	}
 	if raw, exists := status.Capabilities[kind]; exists {
 		if available, ok := raw.(bool); !ok || !available {
