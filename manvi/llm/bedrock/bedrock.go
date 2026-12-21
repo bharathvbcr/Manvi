@@ -29,6 +29,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 )
@@ -69,6 +70,10 @@ type Config struct {
 	// explicit Config overrides are not provided. When nil, New uses a
 	// default credentials.NewResolver().
 	Resolver *credentials.Resolver
+	// Profile turns a named AWS profile into SigV4 keys when no keys or
+	// bearer token were supplied otherwise. When nil, New uses the
+	// process-wide source for AWS_PROFILE, if it is set.
+	Profile *awsprofile.Source
 }
 
 // catalogue lists well-known Bedrock model IDs with their capabilities.
@@ -163,6 +168,7 @@ var catalogue = llm.Catalogue{
 	"moonshotai.kimi-k3":                       bedrockModel("moonshotai.kimi-k3", 1_000_000, 128_000, true, false),
 	"openai.gpt-6.2-sol":                       bedrockModel("openai.gpt-6.2-sol", 1_050_000, 128_000, true, false),
 	"openai.gpt-6-luna":                        bedrockModel("openai.gpt-6-luna", 1_050_000, 128_000, true, false),
+	"openai.gpt-6.3-astra":                     bedrockModel("openai.gpt-6.3-astra", 1_050_000, 130_000, true, false),
 	// Grok 4.7's card gives one 524,288-token window shared by prompt and
 	// output, so the output limit here is an upper bound the prompt eats into.
 	// Bedrock does not refuse an allowance that overruns the window with the
@@ -331,6 +337,7 @@ type Adapter struct {
 	endpoint string
 	resolve  func() (credentials.Secret, error)
 	resolver *credentials.Resolver
+	profile  *awsprofile.Source
 	cfg      Config
 	client   *transport.Client
 	now      func() time.Time
@@ -375,11 +382,16 @@ func New(cfg Config, resolve func() (credentials.Secret, error)) *Adapter {
 	if resolver == nil {
 		resolver = credentials.NewResolver()
 	}
+	profile := cfg.Profile
+	if profile == nil {
+		profile = awsprofile.FromEnv()
+	}
 	a := &Adapter{
 		region:   region,
 		endpoint: endpoint,
 		resolve:  resolve,
 		resolver: resolver,
+		profile:  profile,
 		cfg:      cfg,
 		client:   client,
 		now:      now,
@@ -566,8 +578,18 @@ func (a *Adapter) authorizeRequest(req *http.Request, payload []byte) error {
 		}
 	}
 
+	// 4. A named profile (AWS_PROFILE), last, as the AWS CLI orders it: keys in
+	// the environment win over a profile.
+	if (accessKey == "" || secretKey == "") && !hasExplicitSigV4 && a.profile != nil {
+		k, err := a.profile.Keys(req.Context())
+		if err != nil {
+			return fmt.Errorf("bedrock: %w", err)
+		}
+		accessKey, secretKey, sessionToken = k.AccessKeyID, k.SecretAccessKey, k.SessionToken
+	}
+
 	if accessKey == "" || secretKey == "" {
-		return errors.New("bedrock: missing AWS credentials (set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, or AWS_BEARER_TOKEN_BEDROCK)")
+		return errors.New("bedrock: missing AWS credentials (set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, AWS_BEARER_TOKEN_BEDROCK, or AWS_PROFILE)")
 	}
 	signSigV4(req, payload, accessKey, secretKey, sessionToken, a.region, "bedrock", a.now())
 	return nil

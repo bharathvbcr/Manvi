@@ -18,6 +18,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
 	"github.com/bharathvbcr/Manvi/manvi/llm/labs"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
@@ -526,6 +527,23 @@ type providerRow struct {
 	hint    string
 }
 
+// bedrockProfileCheck answers, for a Bedrock credential the resolver found as
+// AWS_PROFILE, whether the profile yields keys: static ones, or an unexpired
+// `aws sso login` token. AWS_PROFILE only names a profile, so its presence is
+// no answer. Checked offline, so neither report makes a network call. applies
+// is false for every other provider and source.
+func bedrockProfileCheck(provider, source string) (detail string, applies bool, err error) {
+	if provider != bedrock.Name || source != awsprofile.EnvProfile {
+		return "", false, nil
+	}
+	src := awsprofile.FromEnv()
+	if src == nil {
+		return "", false, nil
+	}
+	detail, err = src.Check()
+	return detail, true, err
+}
+
 // providerRows answers for every registered provider, ready ones first.
 func providerRows(ctx context.Context, reg *flags.Registry) []providerRow {
 	statuses := credentials.NewResolver().Statuses()
@@ -556,6 +574,13 @@ func providerRows(ctx context.Context, reg *flags.Registry) []providerRow {
 				// A key found by its presence (the Keychain's) was not read, so
 				// it has no length to report.
 				row.facts = []string{plural(status.Length, "char")}
+			}
+			if detail, applies, err := bedrockProfileCheck(status.Provider, status.Source); applies {
+				if err != nil {
+					row.state, row.facts = stateUnavailable, []string{err.Error()}
+				} else {
+					row.facts = append(row.facts, detail)
+				}
 			}
 			if status.Provider == anthropic.Name {
 				// Reported here because a workspace the API will refuse is the

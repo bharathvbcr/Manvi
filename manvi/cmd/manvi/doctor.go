@@ -309,6 +309,13 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		default:
 			_, _ = fmt.Fprintf(out, "  %-15s no credential — %s\n", status.Provider, status.Detail)
 		}
+		if detail, applies, err := bedrockProfileCheck(status.Provider, status.Source); applies {
+			if err != nil {
+				_, _ = fmt.Fprintf(out, "  %-15s UNUSABLE: %s\n", "", err)
+			} else {
+				_, _ = fmt.Fprintf(out, "  %-15s %s\n", "", detail)
+			}
+		}
 		if status.Provider == anthropic.Name {
 			if !status.Present {
 				if hint := anthropicAccountsHint(); hint != "" {
