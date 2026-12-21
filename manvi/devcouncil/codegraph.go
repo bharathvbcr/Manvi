@@ -53,7 +53,7 @@ func (r *Registry) codeTool() tools.Tool {
 				"and ask_evidence (ranked files+edges+tests for a behavior question). "+
 				"Every answer says what it left out (truncated, walk_incomplete, unresolved namesakes). "+
 				"Source can be older than the file; when they disagree, the file wins. "+
-				"For extended graph operations, activate devcouncil_code_extended via devcouncil_activate_tools.",
+				extendedKindsElsewhere+".",
 			`{"type":"object","properties":{`+
 				`"kind":{"type":"string","enum":`+coreKindEnumJSON()+`},`+
 				`"query":{"type":"string","description":"symbol, file, or behavior question"},`+
@@ -67,7 +67,7 @@ func (r *Registry) codeTool() tools.Tool {
 		// an agent should ask, so it is not something to discover and activate.
 		// With no navigator it stays Extended and the profiles drop it, which is
 		// the rule for a tool that cannot answer.
-		Extended: r.deps.Map == nil,
+		Extended:          r.deps.Map == nil,
 		Group:             tools.GroupNav,
 		Handler:           r.codeQuery,
 		OnValidationError: codeKindValidationError(false),
@@ -405,12 +405,12 @@ func codeQueryFor(kind, query, to string, targets []string, depth, budget int) (
 	if !isCoreCodeKind(kind) {
 		if isExtendedCodeToolKind(kind) {
 			return devmap.AdvancedQuery{}, fmt.Errorf(
-				"kind %q is an extended code-graph operation; use devcouncil_code_extended (core kinds are %s)",
-				kind, joinKindsWithOr(coreCodeToolKinds()))
+				"kind %q is an extended code-graph operation, not a core kind (core kinds are %s). %s.",
+				kind, joinKindsWithOr(coreCodeToolKinds()), extendedKindsElsewhere)
 		}
 		return devmap.AdvancedQuery{}, fmt.Errorf(
-			"kind must be one of %s (for extended operations, use devcouncil_code_extended); got %q",
-			joinKindsWithOr(coreCodeToolKinds()), kind)
+			"kind must be one of %s (%s); got %q",
+			joinKindsWithOr(coreCodeToolKinds()), extendedKindsElsewhere, kind)
 	}
 	if err := devmap.ValidateAdvancedQuery(q); err != nil {
 		return devmap.AdvancedQuery{}, err
@@ -489,10 +489,26 @@ func extendedKindEnumJSON() string {
 	return kindEnumJSON(extendedCodeToolKinds())
 }
 
+// extendedKindsElsewhere is what devcouncil_code says about the operations it
+// does not run. It names no tool, because devcouncil_code is core and every
+// profile offers it, while devcouncil_code_extended is Extended and the
+// activation tool is DynamicOnly: under llm.local.core_tools_only neither is
+// offered, and outside dynamic mode the activation tool is not either. A
+// sentence naming them would send the model to "unknown tool" in exactly the
+// profiles where it is already short of options (see profile_test.go). Where
+// the extended tool is offered its own schema lists these kinds, and under
+// dynamic loading the agent loop answers a call to it with the activation hint.
+const extendedKindsElsewhere = "Extended operations (blast, suspects, clones, dead and others) are not kinds of this tool; " +
+	"they run on a separate code-graph tool, offered only in some tool profiles"
+
 // codeKindValidationError returns an OnValidationError hook that detects when
 // an agent sends an extended kind to devcouncil_code or a core kind to
-// devcouncil_code_extended and returns an actionable routing hint while
-// preserving errRes for all other schema validation failures.
+// devcouncil_code_extended and returns a routing hint while preserving errRes
+// for all other schema validation failures. The hint from devcouncil_code names
+// no tool the core profile may lack (extendedKindsElsewhere); the hint from
+// devcouncil_code_extended names devcouncil_code, which is offered wherever
+// the extended tool is, since both exist only with a navigator attached and
+// devcouncil_code is then core.
 func codeKindValidationError(forExtended bool) func(context.Context, tools.Call, tools.Result) tools.Result {
 	return func(_ context.Context, call tools.Call, errRes tools.Result) tools.Result {
 		var args struct {
@@ -507,17 +523,16 @@ func codeKindValidationError(forExtended bool) func(context.Context, tools.Call,
 		}
 		if !forExtended && isExtendedCodeToolKind(kind) {
 			res := tools.Errorf(
-				"kind %q is an extended code-graph operation, not a core devcouncil_code kind (%s). "+
-					"Activate devcouncil_code_extended via devcouncil_activate_tools and call devcouncil_code_extended instead.",
-				kind, joinKindsWithOr(coreCodeToolKinds()))
+				"kind %q is an extended code-graph operation, not a core %s kind (%s). %s.",
+				kind, canonicalCodeTool, joinKindsWithOr(coreCodeToolKinds()), extendedKindsElsewhere)
 			res.SchemaError = true
 			return res
 		}
 		if forExtended && isCoreCodeKind(kind) {
 			res := tools.Errorf(
-				"kind %q is a core code-graph operation, not a devcouncil_code_extended kind. "+
-					"Call devcouncil_code instead.",
-				kind)
+				"kind %q is a core code-graph operation, not one of this tool's kinds. "+
+					"Call %s instead.",
+				kind, canonicalCodeTool)
 			res.SchemaError = true
 			return res
 		}

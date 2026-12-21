@@ -6,13 +6,16 @@ import (
 	"go/parser"
 	"go/token"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // The two invariants exercised in this file exist because `llm.local.
@@ -188,6 +191,66 @@ func TestTheCoreProfileHasARouteOutOfEveryRefusal(t *testing.T) {
 			}
 			t.Errorf("%s named %q, which the core profile does not offer: %s",
 				probe.tool, name, result.Text)
+		}
+	}
+}
+
+// TestCodeGraphRoutingNamesOnlyToolsTheCoreProfileOffers is the same invariant
+// for the code graph, which the source scan above cannot judge: its fixture has
+// no navigator, so neither code-graph tool is registered there.
+//
+// With a navigator attached devcouncil_code is core, so its description and the
+// refusal it gives an extended kind reach a model running under
+// llm.local.core_tools_only. Neither may send that model to
+// devcouncil_code_extended (Extended) or devcouncil_activate_tools
+// (DynamicOnly), which that profile does not offer. The routing itself must
+// survive: the refusal still says the kind is an extended operation and lists
+// the kinds devcouncil_code does run.
+func TestCodeGraphRoutingNamesOnlyToolsTheCoreProfileOffers(t *testing.T) {
+	f := newFixture(t)
+	f.reg.deps.Map = devmap.New(writeScript(t, t.TempDir(), "devmap", "exit 1\n"), f.root)
+	f.reopenSession()
+	core := coreNames(f)
+	every := allNames(f)
+	if !core["devcouncil_code"] {
+		t.Fatal("devcouncil_code is not core with a navigator attached; the fixture did not attach one")
+	}
+	if !slices.Contains(every, "devcouncil_code_extended") {
+		t.Fatal("devcouncil_code_extended is not registered with a navigator attached")
+	}
+	namesOutsideCore := func(text string) []string {
+		var out []string
+		for _, name := range every {
+			if !core[name] && strings.Contains(text, name) {
+				out = append(out, name)
+			}
+		}
+		return out
+	}
+
+	for _, s := range f.pipe.CoreSchemas() {
+		if s.Name != "devcouncil_code" {
+			continue
+		}
+		if names := namesOutsideCore(s.Description); len(names) > 0 {
+			t.Errorf("devcouncil_code's description names %v, which the core profile does not offer: %s", names, s.Description)
+		}
+	}
+
+	for _, kind := range extendedCodeToolKinds() {
+		raw, err := json.Marshal(map[string]string{"kind": kind})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res := f.pipe.Run(t.Context(), tools.Call{ID: llm.CallID("route-" + kind), Name: "devcouncil_code", Arguments: raw})
+		if !res.IsError {
+			t.Fatalf("devcouncil_code ran extended kind %q: %s", kind, res.Text)
+		}
+		if names := namesOutsideCore(res.Text); len(names) > 0 {
+			t.Errorf("devcouncil_code's refusal of %q names %v, which the core profile does not offer: %s", kind, names, res.Text)
+		}
+		if !strings.Contains(res.Text, "extended code-graph operation") || !strings.Contains(res.Text, joinKindsWithOr(coreCodeToolKinds())) {
+			t.Errorf("devcouncil_code's refusal of %q no longer routes: it must call the kind extended and list the core kinds: %s", kind, res.Text)
 		}
 	}
 }

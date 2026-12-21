@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`devcouncil_code` no longer sends a model to tools its profile may not offer: its description and its refusal of an extended kind (blast, suspects, clones, dead and others) now say the kind is an extended operation served by a separate code-graph tool, instead of naming `devcouncil_code_extended` and `devcouncil_activate_tools`, which `llm.local.core_tools_only` does not offer and which outside dynamic loading cannot be activated."
+}
