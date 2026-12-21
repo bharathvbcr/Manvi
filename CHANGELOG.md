@@ -257,6 +257,7 @@ under **Unreleased** in the same commit as the code.
 - [cli, serve] `manvi-review-worker` now wires a credential-isolated ephemeral shallow git checkout preparer (`--mirror-root` / `--git-clone-base-url`, invoking `git` with `-c core.hooksPath=/dev/null` and `-c protocol.file.allow=user` and cleaning up temporary checkouts on success and failure), reuses the shared `internal/prreview` factory for `NewProvider` (`aws_bedrock`, `anthropic_api`, `loopback`), `WarmDevmapPool`, `LappiTriage`, `CredentialsScrubber`, and `GrepBinary`, requires `--signing-key-file` / `MANVI_PR_REVIEW_SIGNING_KEY_FILE` fail-closed at startup without ephemeral key fallback, and closes `WarmDevmapPool` cleanly on `SIGINT`/`SIGTERM`.
 - [cli] `manvibench` in-process episodes no longer hold a synthetic task lease that the native tools accepted without asking the lease store: the standalone benchmark task is planned as an item of the episode's own `dcstore`, leased with a real token, and adopted through `Registry.AdoptLease`, so every write and verification checks that lease with the store and a released or expired lease is refused as `lease.invalid`.
 - [cli] A code block holding shorter fences is no longer cut at the first of them in the TUI, on screen or when copied.
+- [cli] Transcript search now reveals hidden command options in compact mode. Closing a work section folds open output and keeps keyboard focus on a visible row. Narrow panes preserve both warning counts, and bracketed error messages remain readable.
 
 ---
 

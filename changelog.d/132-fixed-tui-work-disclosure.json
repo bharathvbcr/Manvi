@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli"],
+  "summary": "Transcript search now reveals hidden command options in compact mode. Closing a work section folds open output and keeps keyboard focus on a visible row. Narrow panes preserve both warning counts, and bracketed error messages remain readable."
+}
