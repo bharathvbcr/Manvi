@@ -527,6 +527,10 @@ func TestBuildLandlockPolicyNeverAllowsSharedHostTmpDir_V2_11(t *testing.T) {
 	if err := os.Symlink("/tmp", tmpLink); err != nil {
 		t.Fatal(err)
 	}
+	realTmp, err := filepath.EvalSymlinks("/tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	for _, tc := range []struct {
 		name   string
@@ -534,6 +538,7 @@ func TestBuildLandlockPolicyNeverAllowsSharedHostTmpDir_V2_11(t *testing.T) {
 	}{
 		{"empty", ""},
 		{"slash-tmp", "/tmp"},
+		{"resolved-slash-tmp", realTmp},
 		{"os-tempdir", os.TempDir()},
 		{"symlink-to-tmp", tmpLink},
 	} {

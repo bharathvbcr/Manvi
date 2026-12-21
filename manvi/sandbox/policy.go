@@ -1188,17 +1188,18 @@ func BuildSeatbeltProfile(spec WorkspaceSpec) (string, error) {
 }
 
 // isSharedHostTmpDir reports whether tmpDir is empty or refers to the shared
-// host temporary directory (/tmp or os.TempDir()), which must be isolated via a
+// host temporary directory (/tmp or os.TempDir(), by either name when it is a
+// symlink: macOS's /tmp is /private/tmp), which must be isolated via a
 // private --tmpfs /tmp inside bwrap rather than bind-mounted from the host.
 func isSharedHostTmpDir(tmpDir string) bool {
 	if tmpDir == "" {
 		return true
 	}
 	cleaned := filepath.Clean(tmpDir)
-	if cleaned == "/tmp" {
-		return true
-	}
-	if hostTmp := os.TempDir(); hostTmp != "" {
+	for _, hostTmp := range []string{"/tmp", os.TempDir()} {
+		if hostTmp == "" {
+			continue
+		}
 		if cleaned == filepath.Clean(hostTmp) {
 			return true
 		}

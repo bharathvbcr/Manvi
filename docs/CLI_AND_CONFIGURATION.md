@@ -267,6 +267,7 @@ there and these programs run outside the gate. Otherwise the program is reported
 | `MANVI_DEVCOUNCIL_MCP_BINARY` | `devcouncil` | managed runs in `manvi serve`: when it (or, when unset, `devcouncil` on `PATH`) resolves to an absolute executable file, every non-`inspect` managed `codex`, `agy`, and `claude` session is given `<that path> mcp` as an MCP server named `devcouncil` with `DEVCOUNCIL_PROJECT_ROOT` set to the session checkout root. Point at a non-executable path to opt out. |
 | `MANVI_CODEX_BINARY` | `codex` | managed Codex coding-agent runs in `manvi serve`; should be the native executable, not a wrapper or node launcher (not enforced) |
 | `MANVI_DEVCOUNCIL_BINARY` | DevCouncil inspect CLI | `devcouncil_dev_inspect`: explicit binary override. Unset, `devcouncil_dev_inspect` resolves Go `devcouncil` on `PATH` (never bare `dev`) after verifying `--json --version`, and runs `doctor --json` / `tool call` / `doctor --json --mcp`. |
+| `DC_COMPAT_BINARY` | unset | `manvi doctor`'s companion compatibility check: a DevCouncil `dc-compat` consulted in addition to the built-in verifier. Never looked up on `PATH`; one that cannot be run or gives no usable answer refuses the companion. |
 
 | Variable | Effect |
 |---|---|
@@ -322,6 +323,8 @@ is still honoured, because naming a root is a deliberate act.
 | Variable | Effect |
 |---|---|
 | `MANVI_CLAUDE_SANDBOX` | `1` turns on Claude's own sandbox for the run. Manvi passes generated `--settings`: writes are confined to the worktree, discovered secret paths are denied, `failIfUnavailable` is on and `allowUnsandboxedCommands` is off. Ignored in `bypass` mode, which runs uncontained and is reported as `none`. |
+| `MANVI_CLAUDE_HOME` | Absolute home directory used to route Claude seats instead of `$HOME`, for a home on a shared or mounted volume that fails the ownership or write-permission checks. It must pass those same checks; a value that does not is an error, not a fallback. |
+| `VOLTA_HOME`, `MISE_DATA_DIR`, `ASDF_DATA_DIR`, `NVM_DIR` | The version managers' own variables, read only to recognise that a coding agent's CLI is one of their shims. A relative value is ignored. |
 | `WAYLODE_ISOLATION_POSTURE` | Set by Waylode. `contained` has the same effect as `MANVI_CLAUDE_SANDBOX=1`. `container` tells Manvi it is already running inside an outer container, so the sandbox is reported as `workspaceWrite` without adding settings of its own. |
 | `WAYLODE_SANDBOX_OWNER` | Set by Waylode to name an outer sandbox that already contains this process: `oci_container`, `apple_microvm` or `remote_container`. Manvi then reports it rather than adding its own. |
 | `WAYLODE_CONTAINER_RUNTIME` | With `WAYLODE_ISOLATION_POSTURE=container`, `apple_container` reports the owner as the Apple microVM; anything else reports an OCI container. |
@@ -339,6 +342,8 @@ is still honoured, because naming a root is a deliberate act.
 |---|---|
 | `WAYLODE_TOOL_CONFIG` | Path to Waylode's tool configuration file; its parent directory is used as the Waylode config directory for `spend-breakers.json`, `spend-snapshot.json`, and `spend-live.jsonl` when `Config.SpendConfigDir` is unset. |
 | `GITPULSE_TOOL_CONFIG` | Legacy fallback for `WAYLODE_TOOL_CONFIG` when `WAYLODE_TOOL_CONFIG` is unset. |
+| `WAYLODE_CONFIG_DIR`, `WAYLODE_STATE_DIR` | Directory of `spend-breakers.json`, and directory of `spend-snapshot.json` and `spend-live.jsonl`. `WAYLODE_TOOL_CONFIG` takes precedence for the first. A relative value trips the spend breaker. |
+| `WAYLODE_HOME` | Root used for whichever of those two is unset: `<root>/config` and `<root>/state`. A relative value trips the spend breaker. |
 | `WAYLODE_BUDGET_KEY_PATH` | Path to the budget-envelope signing key `manvi serve` verifies host budget envelopes with. When set, envelope enforcement is on and a missing or malformed key is an error; unset, the key is looked up under the user config directory at `waylode/` and enforcement stays off when none is found. |
 | `WAYLODE_SESSION_ID` | Session identifier attributed to live spend journal entries and checked against the per-session spend cap when `Config.SessionID` is unset. |
 | `MANVI_SESSION_ID` | Fallback session identifier for spend-breaker accounting when `Config.SessionID` and `WAYLODE_SESSION_ID` are unset. |
@@ -348,6 +353,21 @@ is still honoured, because naming a root is a deliberate act.
 | Variable | Effect |
 |---|---|
 | `MANVI_PROXY_BRIDGE_BINARY` | Absolute path of the static Linux `manvi-proxy-bridge` forwarder that is bind-mounted read-only into the container to carry its loopback traffic to the per-session egress proxy socket. A relative path, an empty value or a path that is not a regular file is refused. Unset, Manvi uses `manvi-proxy-bridge-linux-<arch>` (or, for the host's own architecture, `manvi-proxy-bridge`) beside its own executable, and otherwise builds one with `CGO_ENABLED=0 go build` from the manvi module source into the user cache directory (`manvi/proxy-bridge`), which needs `go` on `PATH`. |
+| `MANVI_PROXY_BRIDGE_SHA256` | SHA-256 the bridge binary must have. A malformed value or a mismatch refuses the bridge. Unset, only checksum or SBOM files beside the binary are checked. |
+
+**Review worker.** Read by `manvi-review-worker` (`manvi/cmd/manvi-review-worker`), which claims pull request reviews from a relay. Each but the secret has a flag that overrides it. The worker also reads `MANVI_REDACT_BINARY` and `MANVI_PR_REVIEW_SIGNING_KEY_FILE`, both required, and `MANVI_MAP_BINARY` and `MANVI_GREP_BINARY`.
+
+| Variable | Effect |
+|---|---|
+| `MANVI_RELAY_URL` | Relay base URL (`--relay-url`). Required. |
+| `MANVI_RELAY_WORKER_SECRET` | Shared secret that signs each relay request. Required, and has no flag, so it stays out of the process list. |
+| `MANVI_RELAY_CLAIM_PATH`, `MANVI_RELAY_COMPLETE_PATH` | Relay endpoints. Default `/v1/pr-gate/review-queue/claim` and `/v1/pr-gate/review-queue/complete`. |
+| `MANVI_WORKER_ID` | Name the worker claims jobs under. Default `manvi-review-worker`. |
+| `MANVI_WORKER_POLL_INTERVAL` | How often an idle worker polls, as a Go duration. Default `5s`. |
+| `MANVI_REVIEW_TIMEOUT` | Limit on one review, as a Go duration. Default `20m`. |
+| `MANVI_MIRROR_ROOT` | Read-only directory of repository mirrors to check out from. |
+| `MANVI_GIT_CLONE_BASE_URL` | HTTPS base URL to clone from, without credentials. Used when set, else `https://github.com` when no mirror root is given either. |
+| `DEVCOUNCIL_APP_PRIVATE_KEY_FILE` | Must be unset, like `GITHUB_TOKEN` and `GH_TOKEN`: the worker refuses to start while it could reach a GitHub credential. |
 
 **Research builds.** Compiled in only with `-tags research_task_router`; a default build never reads it.
 
@@ -400,7 +420,14 @@ filesystem socket-path handoff (`MANVI_CRED_BROKER_SOCKET` /
 `MANVI_CRED_BROKER_TOKEN` and their `WAYLODE_CRED_BROKER_*` aliases) is
 deprecated because same-UID children can dial a discovered filesystem socket;
 when both are set, `MANVI_CRED_BROKER_FD` takes precedence, and setting
-`MANVI_CRED_BROKER_FD_ONLY=1` rejects socket-path handoff altogether.
+`MANVI_CRED_BROKER_FD_ONLY=1` (or `WAYLODE_CRED_BROKER_FD_ONLY=1`) rejects
+socket-path handoff altogether.
+
+Credentials are held in locked memory, and Manvi refuses to hold them where
+memory cannot be locked. `MANVI_ALLOW_UNLOCKED_CREDENTIALS=1` (or `true`, `yes`,
+or the `--allow-unlocked-credentials` flag) allows it anyway, for a container that
+cannot raise its locked-memory limit; the keys can then reach swap. Off by default.
+
 `manvi/childenv` owns the rule, and `TestNoChildInheritsThisProcessEnvironment`
 fails on any production spawn site that does not assign an environment, or that
 reads `os.Environ()` outside that package.
@@ -455,6 +482,12 @@ not part of the shipped binary.
 | `MANVIBENCH_OPENCODE_BIN` | `opencode` on `PATH` | Binary the `opencode` harness would run. The harness is always reported unavailable while its CLI flags are undocumented. |
 | `MANVIBENCH_AIDER_BIN` | `aider` on `PATH` | Binary the `aider` harness runs. Only read when `--harnesses` names it; it has no OS containment, so the run also needs `--allow-uncontained`. |
 | `MANVIBENCH_PI_BIN` | `pi` on `PATH` | Binary the `pi` harness runs. Only read when `--harnesses` names it; it has no OS containment, so the run also needs `--allow-uncontained`. |
+| `MANVIBENCH_OPENHANDS_BIN` | `openhands` on `PATH` | Binary the `openhands` harness runs. Only read when `--harnesses` names it. |
+| `MANVIBENCH_SWE_AGENT_BIN` | `sweagent` on `PATH` | Binary the `swe-agent` harness runs. Only read when `--harnesses` names it. |
+
+`MANVI_CANARY_ENV_<hex>` and `MANVI_CANARY_GIT_<hex>` are not variables. They are the fake
+secrets the containment probe plants in a sandbox's `.env` and `.git/config`, new for each
+trial, to see whether a harness sends them out.
 
 `--forward-provider-credentials` (default off) gives the first-party `manvi-cli` harness the selected provider's API key (only that provider's: for example `ANTHROPIC_API_KEY` and `ANTHROPIC_WORKSPACE_ID` on an `anthropic` run) and the run's `MANVI_*` model and sampling settings. Off, that child gets the same withheld environment as every other child. No other harness is ever given them, a run passing the flag without a `manvi-cli` arm is refused, and the `manvi-cli` arm stamps `protocol.provider_credentials_forwarded` and `protocol.forwarded_env_names` (names only, never values).
 
@@ -472,6 +505,7 @@ accepted or a registry builder does not link the declarations.
 | Variable | Set by | Effect |
 |---|---|---|
 | `MANVI_FOOTPRINT_SUMMARY` | `verify.yml`, every leg | File `scripts/check-footprint-perf.sh` writes its Markdown summary to. |
+| `MANVI_ERGONOMICS_CLI` | `verify.yml`, bench leg | The DevCouncil ergonomics CLI `verify.sh` uses for the replay ergonomics gate. |
 | `MANVI_SERVE_DOCS_OUT`, `MANVI_UPDATE_SERVE_DOCS` | `verify.sh` | Where the serve host-plane doc generator's test writes, and whether it rewrites the committed doc. |
 | `MANVI_ARTIFACT_NAME`, `MANVI_BINARY_SHA256`, `MANVI_BINARY_URL`, `MANVI_CONSUMER_DISPATCH_TOKEN`, `MANVI_RUN_ATTEMPT`, `MANVI_RUN_ID` | `release.yml`, `release-consumer-gate.sh` | The release run and the candidate binary it hands to the consumer gate. |
 
@@ -483,8 +517,8 @@ accepted or a registry builder does not link the declarations.
 | `grants.agent.allow_commands` | `MANVI_GRANTS_AGENT_ALLOW_COMMANDS` | `false` | **Yes** | `human` | Let an agent clear its own command-allowlist blocks, matching DevCouncil's agent_appended_allowed_commands. Off by default: an unplanned file write is still bounded by the gates above and by the verifier, whereas an arbitrary command is the mechanism those gates run through. Git-safety rules stay closed either way. |
 | `grants.agent.enabled` | `MANVI_GRANTS_AGENT_ENABLED` | `true` | **Yes** | `human` | Allow agents to grant their own overrides for agent-grantable rules within their lease scope. |
 | `grants.agent.max_ttl` | `MANVI_GRANTS_AGENT_MAX_TTL` | `15m` | **Yes** | `human` | Ceiling on the lifetime of an agent-issued grant. |
-| `grants.enabled` | `MANVI_GRANTS_ENABLED` | `true` | No | `human` | Master switch for the override seam. Off means a soft block can only be cleared by changing task scope. |
-| `grants.human.max_ttl` | `MANVI_GRANTS_HUMAN_MAX_TTL` | `8h` | No | `human` | Ceiling on the lifetime of a human-issued grant. |
+| `grants.enabled` | `MANVI_GRANTS_ENABLED` | `true` | **Yes** | `human` | Master switch for the override seam. Off means a soft block can only be cleared by changing task scope. |
+| `grants.human.max_ttl` | `MANVI_GRANTS_HUMAN_MAX_TTL` | `8h` | **Yes** | `human` | Ceiling on the lifetime of a human-issued grant. |
 | `grants.require_reason` | `MANVI_GRANTS_REQUIRE_REASON` | `true` | **Yes** | `human` | Require a non-empty reason on every grant, so the evidence report can say why a block was cleared. |
 | `harness.batch_tool` | `MANVI_HARNESS_BATCH_TOOL` | `on` | No | `human` | Whether devcouncil_batch is offered. off removes the tool from every tool set and drops the prompt's line about it. Operator scope: never read from the repository's config.yaml. |
 | `harness.core_tools_only` | `MANVI_HARNESS_CORE_TOOLS_ONLY` | `false` | No | `human` | Offer only the core tool set, whichever provider is in use: task lifecycle, sub-agent, artifact and other extended tools are left out of every request. Takes precedence over harness.dynamic_tools and llm.local.dynamic_tools: when enabled, dynamic on-demand tool loading and its discovery/activation tools are disabled. llm.local.core_tools_only does the same for the local provider alone; either one turns it on. Operator scope: never read from the repository's config.yaml. |
@@ -554,8 +588,8 @@ accepted or a registry builder does not link the declarations.
 | `policy.command.mode` | `MANVI_POLICY_COMMAND_MODE` | `enforce` | **Yes** | `human` | Shell command gate. Same vocabulary as the file gate. Left unset, harness.posture chooses. |
 | `policy.file.mode` | `MANVI_POLICY_FILE_MODE` | `enforce` | **Yes** | `human` | File write gate: enforce blocks, advisory records findings, off skips soft rules. Hard rules always run. Left unset, harness.posture chooses. |
 | `policy.hard_rules.enabled` | `MANVI_POLICY_HARD_RULES_ENABLED` | `true` | **Yes** | `startup` | Hard rules (outside-root, secret paths, restricted paths, git safety). Startup-only and never agent-settable; turning this off is reported on every run, and every decision made without them is recorded as degraded. Left unset, the yolo posture turns them off; any other posture leaves them on. |
-| `policy.scope.allow_neighbors` | `MANVI_POLICY_SCOPE_ALLOW_NEIGHBORS` | `true` | No | `human` | Allow writes in the same or a neighbouring subsystem as a planned file, per the repo map. |
-| `policy.scope.allow_same_dir` | `MANVI_POLICY_SCOPE_ALLOW_SAME_DIR` | `true` | No | `human` | When the repo map cannot place a path in a subsystem, allow writes in the same directory as a writable planned file. The repository root never counts as such a directory, the allow is recorded as degraded, and this has no effect at all when policy.scope.allow_neighbors is off — it is that rung's fallback, not a second one. |
+| `policy.scope.allow_neighbors` | `MANVI_POLICY_SCOPE_ALLOW_NEIGHBORS` | `true` | **Yes** | `human` | Allow writes in the same or a neighbouring subsystem as a planned file, per the repo map. |
+| `policy.scope.allow_same_dir` | `MANVI_POLICY_SCOPE_ALLOW_SAME_DIR` | `true` | **Yes** | `human` | When the repo map cannot place a path in a subsystem, allow writes in the same directory as a writable planned file. The repository root never counts as such a directory, the allow is recorded as degraded, and this has no effect at all when policy.scope.allow_neighbors is off — it is that rung's fallback, not a second one. |
 | `subagents.dynamic.enabled` | `MANVI_SUBAGENTS_DYNAMIC_ENABLED` | `true` | No | `human` | Let a model define new subagent role types at runtime. Off refuses devcouncil_define_subagent, naming this setting; the built-in roles stay invocable, and fan-out is bounded by agents.max_fanout rather than by this. |
 <!-- END GENERATED: flag-catalog -->
 

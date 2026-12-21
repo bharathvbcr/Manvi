@@ -657,6 +657,30 @@ func TestAffectedTestsZeroPathsEmitsExplicitNotRunWithDistinctReasons(t *testing
 	}
 }
 
+// The checks raise a review's verdict, so a schema this build does not know must
+// neither be read as if it were known nor make every check disappear.
+func TestPRGateChecksHonourTheReportSchema(t *testing.T) {
+	report := func(schema string) []byte {
+		return []byte(`{"schema":"` + schema + `","checks":[{"name":"secret_scan","status":"failed"}]}`)
+	}
+	for _, schema := range []string{prgate.SchemaVersion, "devcouncil.pr_gate/v2"} {
+		if got := parsePRGateV2Checks(report(schema)); len(got) != 1 || got[0].Name != "secret_scan" || got[0].Status != PRCheckFailed {
+			t.Fatalf("%s: checks = %+v, want the failed secret_scan", schema, got)
+		}
+	}
+	for _, schema := range []string{"", "devcouncil.pr_gate/v3", "waylode.symbol_claims/v1"} {
+		checks := parsePRGateV2Checks(report(schema))
+		if len(checks) != 1 || checks[0].Status != PRCheckNotRun || checks[0].ReasonCode != "unsupported_schema" {
+			t.Fatalf("%q: checks = %+v, want one not_run check", schema, checks)
+		}
+		var verdict string
+		prVerdictApplyGateChecks(func(to, _ string) { verdict = to }, checks, prgate.OutcomeSuccess)
+		if verdict != PRVerdictNeedsReview {
+			t.Fatalf("%q: verdict = %q, want %q", schema, verdict, PRVerdictNeedsReview)
+		}
+	}
+}
+
 func TestPRGateV2ChecksConsumption(t *testing.T) {
 	v2JSON := []byte(`{
 		"schema": "devcouncil.pr_gate/v2",

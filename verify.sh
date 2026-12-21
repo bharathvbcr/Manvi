@@ -1784,6 +1784,7 @@ step "Bench — instrument, statistics and cell assembly"
 bench_ran=0
 for t in test_stats.py test_pool.py test_gate.py test_external.py test_runtime.py test_compute.py test_tools.py stress_test.py \
          test_gemini_wire.py test_cerebras_wire.py test_local_openai_wire.py test_audit.py selftest.py test_adv_b25.py test_adv_b26.py test_bench_cli.py test_ci_replay_coverage.py test_tool_call_taxonomy.py test_devmap_lift.py test_cloud_study.py paper/test_supplement.py \
+         test_local_peer_runner.py claim_verify/test_claim_verify_bench.py external/test_manvi_tb_agent.py \
          batching/test_batching.py batching2/test_batching2.py; do
   bench_out="$( (cd bench && python3 "$t") 2>&1 )" || { printf '%s\n' "$bench_out" >&2; fail "bench/$t"; }
   n="$(tail -1 <<<"$bench_out" | grep -oE '[0-9]+' | head -1 || true)"

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
 // Canonical schema expectations pinned to DevCouncil/protocols/schema-versions/v1.json.
@@ -58,6 +59,7 @@ func runBoundedSchemaProbe(ctx context.Context, binary string, args ...string) (
 
 	cmd := exec.CommandContext(probeCtx, binary, args...)
 	cmd.Dir = os.TempDir()
+	cmd.Env = childenv.Inherit()
 	stdout := &boundedBuffer{limit: doctorSchemaProbeOutputCap}
 	stderr := &boundedBuffer{limit: doctorSchemaProbeOutputCap}
 	cmd.Stdout = stdout
