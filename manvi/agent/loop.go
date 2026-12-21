@@ -26,7 +26,9 @@
 package agent
 
 import (
+	"bytes"
 	"context"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -414,7 +416,14 @@ func (r *repeatTracker) Reset() {
 }
 
 func repeatKey(name string, args []byte) string {
-	return name + ":" + string(args)
+	trimmed := bytes.TrimSpace(args)
+	if len(trimmed) > 0 {
+		v := jsontext.Value(bytes.Clone(trimmed))
+		if err := v.Canonicalize(jsontext.CanonicalizeRawInts(false)); err == nil {
+			return name + ":" + string(v)
+		}
+	}
+	return name + ":" + string(trimmed)
 }
 
 // count returns the current repeat count for (name, args) without mutating the
@@ -2525,7 +2534,8 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 // runCall runs one tool call, or refuses it through the unified admission gate,
 // and returns the result the model will be shown plus any fatal recording error.
 func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
-	if _, refusal, ok := l.admitCall(out, tally, scopeTopLevel, "", call.Name, call.Arguments); !ok {
+	normalizedArgs, refusal, ok := l.admitCall(out, tally, scopeTopLevel, "", call.Name, call.Arguments)
+	if !ok {
 		return tools.Result{IsError: true, Text: refusal}, nil
 	}
 
@@ -2575,7 +2585,7 @@ func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call
 	if result.SchemaError {
 		tally.schemaErrors++
 	}
-	l.account(out, tally, call.Name, call.Arguments, result)
+	l.account(out, tally, call.Name, normalizedArgs, result)
 	return result, nil
 }
 
