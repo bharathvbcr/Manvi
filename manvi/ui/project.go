@@ -153,6 +153,10 @@ func Project(e session.Event) []Event {
 			if _, extracted, ok := StripAdvisorySuffix(data.Reason); ok {
 				base.Text = extracted
 			}
+		} else if data.Rule == "" && data.Widened == "" && IsOnlyHardRulesDisabled(data.Degraded) {
+			// Legacy logs copied raw tool stdout (e.g., read_file contents) into
+			// PolicyQualified.Reason for yolo calls where hard rules were off.
+			base.Text = ""
 		}
 		base.Rule = data.Rule
 		base.Severity = data.Severity
@@ -549,9 +553,24 @@ func PolicyDenialReason(text string) string {
 }
 
 const (
-	advisoryBlockedMarker = " would have blocked this: "
-	advisoryAllowedMarker = " — allowed by "
+	advisoryBlockedMarker  = " would have blocked this: "
+	advisoryAllowedMarker  = " — allowed by "
+	hardRulesDisabledCheck = "policy.hard_rules.disabled"
 )
+
+// IsOnlyHardRulesDisabled reports whether degraded consists solely of the
+// standing yolo-posture hard-rules-disabled marker.
+func IsOnlyHardRulesDisabled(degraded []string) bool {
+	if len(degraded) == 0 {
+		return false
+	}
+	for _, item := range degraded {
+		if strings.TrimSpace(item) != hardRulesDisabledCheck {
+			return false
+		}
+	}
+	return true
+}
 
 // StripAdvisorySuffix removes trailing `[<rule> would have blocked this:
 // <reason> — allowed by <demoted>]` notes appended to model-facing tool output

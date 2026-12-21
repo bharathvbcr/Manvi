@@ -654,9 +654,12 @@ func foldable(ev ui.Event) bool {
 	case ui.KindText, ui.KindTurnStart:
 		return strings.Contains(ev.Text, "\n") || len(ev.Text) > 200
 	case ui.KindPolicy:
-		// Pure advisory demotions with long or multi-line reasons fold to one
-		// compact line; denials, grants, and degraded checks stay open.
-		if ev.Demoted != "" && ev.GrantID == "" && len(ev.Degraded) == 0 && len(ev.Weakened) == 0 {
+		// Routine posture qualifications (advisory demotions and standing yolo
+		// hard-rules-disabled notices) with long or multi-line reasons fold to
+		// one compact line; denials, grants, and unexpected degraded checks stay open.
+		if ev.GrantID == "" && len(ev.Weakened) == 0 &&
+			(ev.Demoted != "" || ui.IsOnlyHardRulesDisabled(ev.Degraded)) &&
+			(len(ev.Degraded) == 0 || ui.IsOnlyHardRulesDisabled(ev.Degraded)) {
 			trimmed := strings.TrimSpace(ev.Text)
 			return strings.Contains(trimmed, "\n") || len(trimmed) > 80
 		}

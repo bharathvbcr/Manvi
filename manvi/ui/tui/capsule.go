@@ -28,6 +28,7 @@ type workCapsule struct {
 	searches   int
 	other      int
 	advisories int
+	unchecked  int
 	added      int
 	removed    int
 	subagents  []string
@@ -57,16 +58,34 @@ func isAdvisoryDemotion(e *Entry) bool {
 	return ev.Demoted != "" && ev.GrantID == "" && len(ev.Degraded) == 0 && len(ev.Weakened) == 0
 }
 
+// isStandingYoloDegraded reports whether e is a policy qualification whose only
+// degraded marker is the standing yolo-posture policy.hard_rules.disabled flag
+// (with no grant and no weakened list). Under yolo, every read and command
+// carries this marker, so summarizing it on the capsule header avoids pinning
+// a row per tool call while keeping any unexpected degraded check pinned.
+func isStandingYoloDegraded(e *Entry) bool {
+	if e == nil || e.Event.Kind != ui.KindPolicy {
+		return false
+	}
+	ev := e.Event
+	return ev.GrantID == "" && len(ev.Weakened) == 0 && ui.IsOnlyHardRulesDisabled(ev.Degraded)
+}
+
+func isRoutinePosturePolicy(e *Entry) bool {
+	return isAdvisoryDemotion(e) || isStandingYoloDegraded(e)
+}
+
 // isEntryPinned reports whether an entry must remain visible even when its
 // enclosing work capsule is collapsed: safety/error outcomes and resolved
 // approval decisions (which keep StatusNeutral so answered questions are not
-// miscoloured as grants). Pure advisory demotions are counted on the capsule
-// header instead of pinning a row per command.
+// miscoloured as grants). Routine posture qualifications (advisory demotions
+// and standing yolo hard-rules-disabled notices) are counted on the capsule
+// header instead of pinning a row per tool call.
 func isEntryPinned(e *Entry) bool {
 	if e == nil || e.absorbed {
 		return false
 	}
-	if isAdvisoryDemotion(e) {
+	if isRoutinePosturePolicy(e) {
 		return false
 	}
 	if e.Event.Kind == ui.KindApprovalDone {
@@ -138,9 +157,11 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 
 		// Pin any entry with a non-routine safety/error outcome or resolved
 		// approval decision so collapsing can never hide a block, failure,
-		// grant, demotion, unrun check, or approval verdict. Pure advisory
-		// demotions are counted in the capsule header instead.
-		if isAdvisoryDemotion(e) && !e.absorbed {
+		// grant, demotion, unrun check, or approval verdict. Routine posture
+		// qualifications are counted in the capsule header instead.
+		if isStandingYoloDegraded(e) && !e.absorbed {
+			cap.unchecked++
+		} else if isAdvisoryDemotion(e) && !e.absorbed {
 			cap.advisories++
 		} else if isEntryPinned(e) {
 			cap.pinned = append(cap.pinned, i)
@@ -275,6 +296,9 @@ func (c *workCapsule) headerLine(th Theme, width int, expanded bool) render.Line
 	}
 	if c.advisories > 0 {
 		line = line.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d advisory", c.advisories), th.Status(StatusGranted))
+	}
+	if c.unchecked > 0 {
+		line = line.Append(dot, th.Subtle()).Append(fmt.Sprintf("%d unchecked", c.unchecked), th.Status(StatusDegraded))
 	}
 	if c.added > 0 || c.removed > 0 {
 		line = line.Append(" (", th.Subtle())

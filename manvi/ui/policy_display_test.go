@@ -65,3 +65,22 @@ func TestProjectPreservesPlainAndHostilePolicyReasons(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectStripsLegacyFileOutputFromYoloHardRulesDisabledQualification(t *testing.T) {
+	fileBody := "import torch\nfrom transformers import AutoModelForCausalLM\n"
+	got := Project(record(t, session.PolicyQualified, session.QualificationData{
+		ToolCallID: "call-read",
+		Tool:       "devcouncil_read_file",
+		Reason:     fileBody,
+		Degraded:   []string{"policy.hard_rules.disabled"},
+	}))
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
+	}
+	if got[0].Text != "" {
+		t.Fatalf("legacy yolo read_file stdout leaked into PolicyQualified Text: %q", got[0].Text)
+	}
+	if len(got[0].Degraded) != 1 || got[0].Degraded[0] != "policy.hard_rules.disabled" {
+		t.Fatalf("Degraded = %v, want [policy.hard_rules.disabled]", got[0].Degraded)
+	}
+}

@@ -749,9 +749,12 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		if ev.Rule != "" && ev.Severity != "" {
 			note += " (" + ev.Severity + ")"
 		}
-		if isAdvisoryDemotion(e) {
+		if isRoutinePosturePolicy(e) {
 			dot := "  " + g.Dot + " "
-			allowed := "allowed by " + ev.Demoted
+			tail := "hard rules off (yolo)"
+			if ev.Demoted != "" {
+				tail = "allowed by " + ev.Demoted
+			}
 			st := th.Status(e.Status())
 			var hdr render.Line
 			switch {
@@ -760,7 +763,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 				if note != "" {
 					hdr = hdr.Append(note, st).Append(dot, th.Subtle())
 				}
-				hdr = hdr.Append(allowed, th.Subtle())
+				hdr = hdr.Append(tail, th.Subtle())
 				out = append(out, hdr.Wrap(body)...)
 			case !e.Foldable:
 				if trimmed := strings.TrimSpace(ev.Text); trimmed != "" {
@@ -768,12 +771,12 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 					if note != "" {
 						hdr = hdr.Append(dot, th.Subtle()).Append(note, th.Subtle())
 					}
-					hdr = hdr.Append(dot, th.Subtle()).Append(allowed, th.Subtle())
+					hdr = hdr.Append(dot, th.Subtle()).Append(tail, th.Subtle())
 				} else {
 					if note != "" {
 						hdr = render.Styled(note, st).Append(dot, th.Subtle())
 					}
-					hdr = hdr.Append(allowed, th.Subtle())
+					hdr = hdr.Append(tail, th.Subtle())
 				}
 				out = append(out, hdr.Wrap(body)...)
 			default:
@@ -781,7 +784,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 				if note != "" {
 					hdr = hdr.Append(note, st).Append(dot, th.Subtle())
 				}
-				hdr = hdr.Append(allowed, th.Subtle())
+				hdr = hdr.Append(tail, th.Subtle())
 				out = append(out, hdr.Wrap(body)...)
 				if strings.TrimSpace(ev.Text) != "" {
 					addCapped(ev.Text, th.Muted())
@@ -875,7 +878,7 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 	addWrapped := func(text string, s render.Style) {
 		out = append(out, render.WrapText(text, body, s)...)
 	}
-	if ev.Demoted != "" && !isAdvisoryDemotion(e) {
+	if ev.Demoted != "" && !isRoutinePosturePolicy(e) {
 		addWrapped(fmt.Sprintf("%s would have blocked this — allowed by %s", ev.Rule, ev.Demoted),
 			th.Status(StatusGranted))
 	}
@@ -883,7 +886,7 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 		addWrapped(fmt.Sprintf("cleared by %s (%s) — not a clean pass", ev.GrantID, ev.GrantedBy),
 			th.Status(StatusGranted))
 	}
-	if len(ev.Degraded) > 0 {
+	if len(ev.Degraded) > 0 && !isStandingYoloDegraded(e) {
 		// Printing nothing here is what would make an unexamined result look
 		// examined, so it is never hidden. On folded notices/reports with
 		// multiple or verbose diagnostic caveats (such as background index

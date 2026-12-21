@@ -162,3 +162,84 @@ func TestKindPolicyCapsOversizedReason(t *testing.T) {
 		t.Fatalf("oversized KindPolicy reason was not capped:\nlen=%d", len(got))
 	}
 }
+
+func TestYoloHardRulesDisabledQualificationsCollapseIntoCapsuleNotPinned(t *testing.T) {
+	th := unicodeDark()
+	s := NewScrollback()
+	s.StackWork = true
+
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return b
+	}
+
+	const leaseReason = "Shell commands require an active task lease. Acquire one with the `devcouncil_checkout_task` tool, or use the allowlisted read-only orientation commands (`git status`, `git diff`, `dev map …`, `dev tool list`)."
+	const yoloDemoted = "policy.command.mode=off (harness.posture=yolo/env)"
+	yoloSuffix := "\n[command.no_lease would have blocked this: " + leaseReason + " — allowed by " + yoloDemoted + "]"
+
+	logEvents := []session.Event{
+		{Type: session.ToolCall, Data: mustJSON(session.ToolCallData{ID: "r1", Name: "devcouncil_read_file", Arguments: json.RawMessage(`{"path":"train.py"}`)})},
+		{Type: session.PolicyQualified, Data: mustJSON(session.QualificationData{ToolCallID: "r1", Tool: "devcouncil_read_file", Reason: "import torch\nfrom transformers import AutoModelForCausalLM\n", Degraded: []string{"policy.hard_rules.disabled"}})},
+		{Type: session.ToolResult, Data: mustJSON(session.ToolResultData{ToolCallID: "r1", Text: "import torch\nfrom transformers import AutoModelForCausalLM\n"})},
+
+		{Type: session.ToolCall, Data: mustJSON(session.ToolCallData{ID: "e1", Name: "devcouncil_exec_command", Arguments: json.RawMessage(`{"command":"tmux ls"}`)})},
+		{Type: session.PolicyQualified, Data: mustJSON(session.QualificationData{ToolCallID: "e1", Tool: "devcouncil_exec_command", Rule: "command.no_lease", Severity: "soft", Reason: "lappi: 1 windows" + yoloSuffix, Demoted: yoloDemoted, Degraded: []string{"policy.hard_rules.disabled"}})},
+		{Type: session.ToolResult, Data: mustJSON(session.ToolResultData{ToolCallID: "e1", Text: "lappi: 1 windows" + yoloSuffix})},
+	}
+
+	s.Append(ui.Event{Kind: ui.KindTurnStart, Text: "inspect training"})
+	for _, se := range logEvents {
+		for _, ev := range ui.Project(se) {
+			s.Append(ev)
+		}
+	}
+	s.Append(ui.Event{Kind: ui.KindText, Text: "Training is at step 2000."})
+
+	collapsed := strings.Join(renderAllRows(s, th, 100), "\n")
+	if !strings.Contains(collapsed, "2 unchecked") {
+		t.Fatalf("collapsed yolo capsule omitted unchecked count:\n%s", collapsed)
+	}
+	for _, forbidden := range []string{
+		"import torch",
+		"lappi: 1 windows",
+		"would have blocked this",
+		"policy.hard_rules.disabled",
+		"Shell commands require an active task lease",
+	} {
+		if strings.Contains(collapsed, forbidden) {
+			t.Fatalf("collapsed yolo transcript still contains bloat %q:\n%s", forbidden, collapsed)
+		}
+	}
+
+	// Expanding the capsule renders each yolo qualification as one compact row.
+	if !s.ToggleCapsule(1) {
+		t.Fatal("failed to expand yolo capsule")
+	}
+	expanded := strings.Join(renderAllRows(s, th, 120), "\n")
+	for _, forbidden := range []string{
+		"would have blocked this",
+		"checks that did not run: policy.hard_rules.disabled",
+		"Shell commands require an active task lease",
+	} {
+		if strings.Contains(expanded, forbidden) {
+			t.Fatalf("expanded yolo capsule still contains bloat %q:\n%s", forbidden, expanded)
+		}
+	}
+
+	// A real non-yolo degraded check (even combined with policy.hard_rules.disabled)
+	// MUST stay pinned beneath a collapsed capsule.
+	s2 := NewScrollback()
+	s2.StackWork = true
+	s2.Append(ui.Event{Kind: ui.KindTurnStart, Text: "check"})
+	s2.Append(ui.Event{Kind: ui.KindToolStart, Tool: "devcouncil_verify_task"})
+	s2.Append(ui.Event{Kind: ui.KindPolicy, Rule: "verify", Severity: "soft", Text: "verify skipped", Degraded: []string{"policy.hard_rules.disabled", "secret_scan"}})
+	s2.Append(ui.Event{Kind: ui.KindToolResult, Text: "ok"})
+	s2.Append(ui.Event{Kind: ui.KindText, Text: "done"})
+	pinned := strings.Join(renderAllRows(s2, th, 100), "\n")
+	if !strings.Contains(pinned, "secret_scan") {
+		t.Fatalf("real degraded check was not pinned:\n%s", pinned)
+	}
+}
