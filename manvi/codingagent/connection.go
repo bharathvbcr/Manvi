@@ -147,7 +147,11 @@ func startConnection(parent context.Context, program string, args []string, cwd 
 }
 
 func startConnectionWithExtraEnv(parent context.Context, program string, args []string, cwd string, extraEnv []string, validate func([]byte) error) (*connection, error) {
-	return startConnectionOverrides(parent, program, args, cwd, mergeExtraEnv(childenv.Inherit(), extraEnv), envOverrides{}, validate)
+	return startConnectionOverridesWithHooks(parent, program, args, cwd, mergeExtraEnv(childenv.Inherit(), extraEnv), envOverrides{}, "", validate)
+}
+
+func startConnectionWithExtraEnvAndHooks(parent context.Context, program string, args []string, cwd string, extraEnv []string, gitHooksPath string, validate func([]byte) error) (*connection, error) {
+	return startConnectionOverridesWithHooks(parent, program, args, cwd, mergeExtraEnv(childenv.Inherit(), extraEnv), envOverrides{}, gitHooksPath, validate)
 }
 
 func mergeExtraEnv(base []string, extra []string) []string {
@@ -173,10 +177,18 @@ func mergeExtraEnv(base []string, extra []string) []string {
 }
 
 func startConnectionOverrides(parent context.Context, program string, args []string, cwd string, baseEnv []string, overrides envOverrides, validate func([]byte) error) (*connection, error) {
-	return startConnectionEnv(parent, program, args, cwd, applyEnvOverrides(baseEnv, overrides), validate)
+	return startConnectionOverridesWithHooks(parent, program, args, cwd, baseEnv, overrides, "", validate)
+}
+
+func startConnectionOverridesWithHooks(parent context.Context, program string, args []string, cwd string, baseEnv []string, overrides envOverrides, gitHooksPath string, validate func([]byte) error) (*connection, error) {
+	return startConnectionEnvWithHooks(parent, program, args, cwd, applyEnvOverrides(baseEnv, overrides), gitHooksPath, validate)
 }
 
 func startConnectionEnv(parent context.Context, program string, args []string, cwd string, baseEnv []string, validate func([]byte) error) (*connection, error) {
+	return startConnectionEnvWithHooks(parent, program, args, cwd, baseEnv, "", validate)
+}
+
+func startConnectionEnvWithHooks(parent context.Context, program string, args []string, cwd string, baseEnv []string, gitHooksPath string, validate func([]byte) error) (*connection, error) {
 	if err := parent.Err(); err != nil {
 		return nil, beforeStart(err)
 	}
@@ -186,7 +198,11 @@ func startConnectionEnv(parent context.Context, program string, args []string, c
 	cmd.Dir = cwd
 	cmd.WaitDelay = 2 * time.Second
 	proc.ConfigureGroup(cmd)
-	cmd.Env = agentEnv(baseEnv, cwd)
+	env := agentEnv(baseEnv, cwd)
+	if hooksPath := strings.TrimSpace(gitHooksPath); hooksPath != "" {
+		env = appendGitConfigEnv(env, "core.hooksPath", hooksPath)
+	}
+	cmd.Env = env
 	cmd.Stderr = &limitedDiscard{remaining: 65536, fail: fail}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -347,6 +363,38 @@ func agentEnvKeyed(environ []string, cwd string, nameKey func(string) string) []
 		env = append(env, entry)
 	}
 	return append(env, "DEVCOUNCIL_ROOT="+cwd, "PWD="+cwd)
+}
+
+// appendGitConfigEnv appends a Git configuration key/value pair via Git's
+// GIT_CONFIG_COUNT / GIT_CONFIG_KEY_<n> / GIT_CONFIG_VALUE_<n> environment
+// mechanism without clobbering any existing GIT_CONFIG_* entries in environ.
+func appendGitConfigEnv(environ []string, key, value string) []string {
+	count := 0
+	countIdx := -1
+	for i, entry := range environ {
+		name, rawVal, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if childenv.Key(name) == "GIT_CONFIG_COUNT" {
+			countIdx = i
+			if parsed, err := strconv.Atoi(strings.TrimSpace(rawVal)); err == nil && parsed >= 0 {
+				count = parsed
+			}
+		}
+	}
+	out := slices.Clone(environ)
+	nextCount := fmt.Sprintf("GIT_CONFIG_COUNT=%d", count+1)
+	if countIdx >= 0 {
+		out[countIdx] = nextCount
+	} else {
+		out = append(out, nextCount)
+	}
+	out = append(out,
+		fmt.Sprintf("GIT_CONFIG_KEY_%d=%s", count, key),
+		fmt.Sprintf("GIT_CONFIG_VALUE_%d=%s", count, value),
+	)
+	return out
 }
 
 func (c *connection) read() {

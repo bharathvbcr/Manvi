@@ -63,3 +63,65 @@ func TestAgentEnvScrubsRepositoryRouting(t *testing.T) {
 		t.Fatalf("agentEnv = %q, want %q", got, want)
 	}
 }
+
+func TestAppendGitConfigEnvAppendsWithoutClobbering(t *testing.T) {
+	base := []string{"HOME=/home/u"}
+	got := appendGitConfigEnv(base, "core.hooksPath", "/repo/.git/waylode-hooks")
+	want := []string{
+		"HOME=/home/u",
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=core.hooksPath",
+		"GIT_CONFIG_VALUE_0=/repo/.git/waylode-hooks",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("appendGitConfigEnv(empty) = %q, want %q", got, want)
+	}
+
+	got2 := appendGitConfigEnv(got, "commit.gpgsign", "false")
+	want2 := []string{
+		"HOME=/home/u",
+		"GIT_CONFIG_COUNT=2",
+		"GIT_CONFIG_KEY_0=core.hooksPath",
+		"GIT_CONFIG_VALUE_0=/repo/.git/waylode-hooks",
+		"GIT_CONFIG_KEY_1=commit.gpgsign",
+		"GIT_CONFIG_VALUE_1=false",
+	}
+	if !slices.Equal(got2, want2) {
+		t.Fatalf("appendGitConfigEnv(existing) = %q, want %q", got2, want2)
+	}
+}
+
+func TestStartConnectionEnvWithHooksInjectsCoreHooksPathAfterScrub(t *testing.T) {
+	hooksDir := filepath.Join(t.TempDir(), "waylode-hooks")
+	base := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=core.hooksPath",
+		"GIT_CONFIG_VALUE_0=/stale/inherited/hooks",
+	}
+	c, err := startConnectionEnvWithHooks(
+		t.Context(),
+		"/bin/sh",
+		[]string{"-c", `printf '{"count":"%s","key":"%s","val":"%s"}\n' "$GIT_CONFIG_COUNT" "$GIT_CONFIG_KEY_0" "$GIT_CONFIG_VALUE_0"`},
+		t.TempDir(),
+		base,
+		hooksDir,
+		func([]byte) error { return nil },
+	)
+	if err != nil {
+		t.Fatalf("startConnectionEnvWithHooks: %v", err)
+	}
+	defer c.close()
+
+	frame, ok := <-c.frames
+	if !ok || frame.err != nil {
+		t.Fatalf("reading child frame: ok=%v err=%v", ok, frame.err)
+	}
+	got := string(frame.raw)
+	if !strings.Contains(got, `"count":"1"`) || !strings.Contains(got, `"key":"core.hooksPath"`) || !strings.Contains(got, hooksDir) {
+		t.Fatalf("child did not receive injected core.hooksPath: %s", got)
+	}
+	if strings.Contains(got, "/stale/inherited/hooks") {
+		t.Fatalf("inherited GIT_CONFIG_* leaked into child: %s", got)
+	}
+}

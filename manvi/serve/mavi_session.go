@@ -978,6 +978,7 @@ func (m MaviModule) Configure(r *Router) error {
 		"turn_and_budget_caps",
 		"mavi_session",
 		"mavi_fingerprint",
+		"git_hooks_path",
 	}
 	if steward := m.Managed.ResourceSteward(); steward != nil {
 		r.managedCapabilities = append(r.managedCapabilities, "host_resource_steward")

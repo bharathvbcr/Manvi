@@ -46,6 +46,10 @@ type Options struct {
 	// ExtraEnv appends or overrides environment variables on the spawned managed
 	// provider process (e.g. attenuated WAYLODE_BUDGET_ENVELOPE).
 	ExtraEnv []string
+	// GitHooksPath, when set, injects core.hooksPath into the child process via
+	// GIT_CONFIG_COUNT after agentEnv scrubs inherited GIT_CONFIG_* variables,
+	// enabling session-scoped pre-push collision hooks without mutating .git/config.
+	GitHooksPath string
 	// Model optionally pins the LLM model for managed Claude (`--model`),
 	// Codex (`-c model=...` and `thread/start` `model`), and native "manvi"
 	// runs; BaseURL optionally pins the local/custom LLM endpoint for "manvi",
@@ -500,7 +504,7 @@ func startCodex(ctx context.Context, options Options, args []string) (*Codex, er
 	if _, _, _, err := policy(options); err != nil {
 		return nil, beforeStart(err)
 	}
-	wire, err := startConnectionWithExtraEnv(ctx, program, args, cwd, codexExtraEnv(options), validateCodexFrame)
+	wire, err := startConnectionWithExtraEnvAndHooks(ctx, program, args, cwd, codexExtraEnv(options), options.GitHooksPath, validateCodexFrame)
 	if err != nil {
 		return nil, err
 	}
