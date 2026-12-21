@@ -595,6 +595,12 @@ runs:
           )" && SCRUB_OK="true" || SCRUB_OK="false"
         fi
 
+        if [ "$SCRUB_OK" != "true" ] || [ ! -s "$REVIEW_ARTIFACT" ]; then
+          echo "::error::manvi review action: dcredact egress scrubbing failed; failing closed and skipping inline review post"
+          VERDICT="error"
+          REVIEW_EXIT=1
+        fi
+
         LAPPI_FIRST_PASS_JSON="$(cat "$LAPPI_FIRST_PASS_OUT")"
         LAPPI_STATUS_VAL="$(cat "$LAPPI_STATUS_OUT")"
         echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
@@ -616,7 +622,6 @@ runs:
         fi
 
         if [ "$SCRUB_OK" != "true" ] || [ ! -s "$REVIEW_ARTIFACT" ]; then
-          echo "::error::manvi review action: dcredact egress scrubbing failed; failing closed and skipping inline review post"
           exit 0
         fi
 
