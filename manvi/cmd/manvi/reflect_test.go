@@ -93,6 +93,38 @@ func TestParseReflectArgs(t *testing.T) {
 	}
 }
 
+func TestReflectCommandWithEnvRejectsInvalidArgsBeforePrep(t *testing.T) {
+	unsetEnvForTest(t, "MANVI_HARNESS_INIT_ENABLED")
+	root := gitWorkTree(t)
+	t.Chdir(root)
+	before := readGitignore(t, root)
+
+	var out, notes bytes.Buffer
+	env := &dispatchEnv{
+		ctx:      t.Context(),
+		out:      &out,
+		notes:    &notes,
+		fullArgs: []string{"reflect", "--session=abc"},
+		lazyBoot: true,
+	}
+	err := reflectCommandWithEnv(env, []string{"--session=abc"})
+	if err == nil {
+		t.Fatal("reflectCommandWithEnv(--session=abc) returned nil, want error")
+	}
+	if out.Len() != 0 {
+		t.Errorf("unexpected stdout: %q", out.String())
+	}
+	if env.booted || env.prepared {
+		t.Errorf("reflectCommandWithEnv booted=%v prepared=%v on invalid args, want false/false", env.booted, env.prepared)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, ".devcouncil")); !os.IsNotExist(statErr) {
+		t.Errorf("reflectCommandWithEnv created .devcouncil on invalid arguments")
+	}
+	if after := readGitignore(t, root); !bytes.Equal(before, after) {
+		t.Errorf("reflectCommandWithEnv modified .gitignore on invalid arguments")
+	}
+}
+
 // reflectSession saves a session whose log plants the critic's verdict where
 // the harness puts it, and returns its id.
 func reflectSession(t *testing.T, repo string) string {

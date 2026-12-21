@@ -152,24 +152,6 @@ func runContext(timeout time.Duration) (context.Context, context.CancelFunc) {
 	}
 }
 
-func runHeadlessWithEnv(env *dispatchEnv, args []string) error {
-	opts, err := parseRunArgs(nil, args, os.Stdin)
-	if err != nil {
-		return err
-	}
-	reg, err := env.LoadRegistry()
-	if err != nil {
-		return err
-	}
-	if err := env.PrepareRepo(); err != nil {
-		return err
-	}
-	if opts.maxSteps == 0 {
-		opts.maxSteps = maxSteps(reg)
-	}
-	return runHeadlessOpts(env.out, env.notes, reg, opts)
-}
-
 func runHeadless(out, notes io.Writer, reg *flags.Registry, args []string) (err error) {
 	opts, err := parseRunArgs(reg, args, os.Stdin)
 	if err != nil {

@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 )
 
 // TestStrictSubcommandArgValidationRejectsUnknownFlagsAndExtraArgs verifies
@@ -332,4 +334,104 @@ func TestStrictValidationPreservesHelpAndGlobalFlags(t *testing.T) {
 			t.Errorf("stderr = %q, want --json", notes.String())
 		}
 	})
+}
+
+// TestStateKeepingCommandsLeaveCleanTreeOnInvalidArgs iterates over every
+// state-keeping command declared in clidocs.Commands() (Prepare != PrepareNever)
+// and verifies that invalid invocations exit 1, write nothing to stdout, emit
+// an error on stderr, and never create .devcouncil/ or modify .gitignore.
+func TestStateKeepingCommandsLeaveCleanTreeOnInvalidArgs(t *testing.T) {
+	unsetEnvForTest(t, "MANVI_HARNESS_INIT_ENABLED")
+
+	invalidInvocations := map[string][][]string{
+		"tui": {
+			{"tui", "--bad"},
+			{"--prompt", "hi", "--bad"},
+		},
+		"lease": {
+			{"lease"},
+			{"lease", "--bad"},
+			{"lease", "list", "--bad"},
+		},
+		"allow": {
+			{"allow"},
+			{"allow", "--bad"},
+			{"allow", "path"},
+			{"allow", "--cmd", "git status"},
+		},
+		"tool": {
+			{"tool"},
+			{"tool", "nonexistent"},
+			{"tool", "read_file", "--bad"},
+			{"tool", "read_file", "--json", "not-json"},
+		},
+		"reflect": {
+			{"reflect"},
+			{"reflect", "--session=abc"},
+			{"reflect", "--bad"},
+		},
+		"watch": {
+			{"watch", "--bad"},
+			{"watch", "extra"},
+		},
+		"run": {
+			{"run", "--bad"},
+			{"run", "--model", "x"},
+		},
+		"map": {
+			{"map", "--bad"},
+			{"map", "build", "--bad"},
+		},
+		"acp": {
+			{"acp", "--bad"},
+			{"acp", "extra"},
+			{"acp", "--stdio=false"},
+		},
+	}
+
+	stateKeeping := make(map[string]clidocs.CommandSpec)
+	for _, spec := range clidocs.Commands() {
+		if spec.Prepare == clidocs.PrepareNever {
+			continue
+		}
+		stateKeeping[spec.Name] = spec
+
+		cases := invalidInvocations[spec.Name]
+		if len(cases) == 0 {
+			t.Errorf("state-keeping command %q has no invalid-argument cases in invalidInvocations", spec.Name)
+			cases = [][]string{{spec.Name, "--definitely-not-a-valid-flag"}}
+		}
+		for _, args := range cases {
+			t.Run(strings.Join(args, " "), func(t *testing.T) {
+				root := gitWorkTree(t)
+				t.Chdir(root)
+				before := readGitignore(t, root)
+
+				var out, notes bytes.Buffer
+				code := exitStatus(&out, &notes, args)
+				if code != 1 {
+					t.Fatalf("manvi %s exited %d, want 1\nstdout:\n%s\nstderr:\n%s",
+						strings.Join(args, " "), code, out.String(), notes.String())
+				}
+				if out.Len() != 0 {
+					t.Errorf("manvi %s wrote unexpected stdout:\n%s", strings.Join(args, " "), out.String())
+				}
+				if notes.Len() == 0 {
+					t.Errorf("manvi %s wrote empty stderr on exit 1", strings.Join(args, " "))
+				}
+				if _, err := os.Stat(filepath.Join(root, ".devcouncil")); !os.IsNotExist(err) {
+					t.Errorf("manvi %s created .devcouncil on invalid arguments", strings.Join(args, " "))
+				}
+				if after := readGitignore(t, root); !bytes.Equal(before, after) {
+					t.Errorf("manvi %s modified .gitignore on invalid arguments:\n%s", strings.Join(args, " "), after)
+				}
+			})
+		}
+	}
+
+	for name := range invalidInvocations {
+		if _, ok := stateKeeping[name]; !ok {
+			t.Errorf("invalidInvocations lists %q, which is not a state-keeping command in clidocs.Commands()", name)
+		}
+	}
 }
