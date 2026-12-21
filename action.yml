@@ -28,9 +28,9 @@ inputs:
     required: false
     default: "bharathvbcr/Manvi"
   devcouncil-version:
-    description: "Pinned DevCouncil release tag (e.g. v0.2.3) for devmap, dcverify, and dcredact binaries"
+    description: "Pinned DevCouncil release tag (e.g. v0.2.5) for devmap, dcverify, and dcredact binaries"
     required: false
-    default: "v0.2.3"
+    default: "v0.2.5"
   devcouncil-sha256:
     description: "Expected 64-hex SHA-256 checksum of the downloaded DevCouncil release archive (required when binary-dir is unset)"
     required: false
@@ -63,20 +63,16 @@ inputs:
     description: "Optional path to coverage profile for dcverify diff coverage"
     required: false
     default: ""
-  no-lappi:
-    description: "Disable Lappi-PR first-pass triage (true|false; never read from untrusted PR tree)"
+  lappi-mode:
+    description: "Lappi-PR triage router policy mode: off, shadow, enforce, or local-only (never read from untrusted PR tree)"
     required: false
-    default: "false"
-  lappi-shadow:
-    description: "Run Lappi-PR first-pass triage in shadow mode alongside full review (true|false; never read from untrusted PR tree)"
-    required: false
-    default: "false"
+    default: "enforce"
   lappi-timeout:
-    description: "Per-exchange Lappi-PR timeout passed to manvi review (Go duration, e.g. 10s; never read from untrusted PR tree)"
+    description: "Optional per-exchange Lappi-PR timeout passed to manvi review (Go duration, e.g. 5s, max 10s; never read from untrusted PR tree)"
     required: false
     default: ""
   lappi-socket:
-    description: "Optional path to the Lappi Unix socket exported as LAPPI_SOCKET (must resolve outside GITHUB_WORKSPACE and repo under analysis; never read from untrusted PR tree)"
+    description: "Optional path to Lappi Unix domain socket strictly outside $GITHUB_WORKSPACE and repo under analysis (never read from untrusted PR tree)"
     required: false
     default: ""
   post-review:
@@ -108,8 +104,11 @@ outputs:
     description: "Whether the reviewed pull request is from a fork (true|false)"
     value: ${{ steps.review.outputs.is_fork }}
   lappi-first-pass:
-    description: "Compact JSON encoding of lappi_first_pass telemetry from manvi-review.json (empty if absent)"
+    description: "JSON-encoded Lappi-PR first-pass triage telemetry (lappi_first_pass from manvi review), or empty object if absent"
     value: ${{ steps.review.outputs.lappi_first_pass }}
+  lappi-status:
+    description: "Scalar Lappi-PR triage status: passed, escalated, shadow, skipped, or unknown"
+    value: ${{ steps.review.outputs.lappi_status }}
 
 runs:
   using: composite
@@ -197,7 +196,7 @@ runs:
             exit 64
           fi
           if ! [[ "$DEVCOUNCIL_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
-            echo "::error::manvi review action: devcouncil-version must be a pinned semver tag (e.g. v0.2.3)"
+            echo "::error::manvi review action: devcouncil-version must be a pinned semver tag (e.g. v0.2.5)"
             exit 64
           fi
           if ! [[ "$DEVCOUNCIL_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
@@ -281,9 +280,8 @@ runs:
         MAX_SPEND_USD: ${{ inputs.max-spend-usd }}
         TIMEOUT: ${{ inputs.timeout }}
         COVERAGE_IN: ${{ inputs.coverage }}
-        NO_LAPPI: ${{ inputs.no-lappi }}
-        LAPPI_SHADOW: ${{ inputs.lappi-shadow }}
-        LAPPI_TIMEOUT: ${{ inputs.lappi-timeout }}
+        LAPPI_MODE_IN: ${{ inputs.lappi-mode }}
+        LAPPI_TIMEOUT_IN: ${{ inputs.lappi-timeout }}
         LAPPI_SOCKET_IN: ${{ inputs.lappi-socket }}
         POST_REVIEW: ${{ inputs.post-review }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
@@ -309,41 +307,59 @@ runs:
           echo "::error::manvi review action: base-sha and head-sha must be 40-hex commit SHAs"
           echo "verdict=error" >> "$GITHUB_OUTPUT"
           echo "exit_code=1" >> "$GITHUB_OUTPUT"
-          echo "lappi_first_pass=" >> "$GITHUB_OUTPUT"
+          echo "lappi_first_pass={}" >> "$GITHUB_OUTPUT"
+          echo "lappi_status=unknown" >> "$GITHUB_OUTPUT"
           exit 0
         fi
 
-        # Configure optional LAPPI_SOCKET strictly outside the untrusted checkout.
+        LAPPI_MODE="${LAPPI_MODE_IN:-enforce}"
+        case "$LAPPI_MODE" in
+          off|shadow|enforce|local-only) ;;
+          *)
+            echo "::error::manvi review action: lappi-mode must be one of off, shadow, enforce, local-only (got '$LAPPI_MODE')"
+            echo "verdict=error" >> "$GITHUB_OUTPUT"
+            echo "exit_code=1" >> "$GITHUB_OUTPUT"
+            echo "lappi_first_pass={}" >> "$GITHUB_OUTPUT"
+            echo "lappi_status=unknown" >> "$GITHUB_OUTPUT"
+            exit 0
+            ;;
+        esac
+
         if [ -n "$LAPPI_SOCKET_IN" ]; then
           resolve_real_sock() {
             if command -v realpath >/dev/null 2>&1; then
               realpath -m "$1" 2>/dev/null || realpath "$1"
             else
               local dir base
-              dir="$(cd "$(dirname "$1")" && pwd -P)"
+              dir="$(cd "$(dirname "$1")" 2>/dev/null && pwd -P || dirname "$1")"
               base="$(basename "$1")"
               printf '%s/%s\n' "$dir" "$base"
             fi
           }
-          SOCK_REAL="$(resolve_real_sock "$LAPPI_SOCKET_IN")"
           WS_REAL="$(resolve_real_sock "$GITHUB_WORKSPACE")"
+          SOCK_REAL="$(resolve_real_sock "$LAPPI_SOCKET_IN")"
+          REPO_REAL=""
+          if [ -n "$REPO_DIR" ] && [ -d "$REPO_DIR" ]; then
+            REPO_REAL="$(resolve_real_sock "$REPO_DIR")"
+          fi
           case "$SOCK_REAL" in
             "$WS_REAL"|"$WS_REAL"/*)
-              echo "::error::manvi review action: lappi-socket '$LAPPI_SOCKET_IN' resolves inside GITHUB_WORKSPACE"
+              echo "::error::manvi review action: lappi-socket must resolve outside GITHUB_WORKSPACE"
               echo "verdict=error" >> "$GITHUB_OUTPUT"
               echo "exit_code=1" >> "$GITHUB_OUTPUT"
-              echo "lappi_first_pass=" >> "$GITHUB_OUTPUT"
+              echo "lappi_first_pass={}" >> "$GITHUB_OUTPUT"
+              echo "lappi_status=unknown" >> "$GITHUB_OUTPUT"
               exit 0
               ;;
           esac
-          if [ -n "$REPO_DIR" ] && [ -d "$REPO_DIR" ]; then
-            REPO_REAL="$(resolve_real_sock "$REPO_DIR")"
+          if [ -n "$REPO_REAL" ]; then
             case "$SOCK_REAL" in
               "$REPO_REAL"|"$REPO_REAL"/*)
-                echo "::error::manvi review action: lappi-socket '$LAPPI_SOCKET_IN' resolves inside repo under analysis"
+                echo "::error::manvi review action: lappi-socket must resolve outside repo under analysis"
                 echo "verdict=error" >> "$GITHUB_OUTPUT"
                 echo "exit_code=1" >> "$GITHUB_OUTPUT"
-                echo "lappi_first_pass=" >> "$GITHUB_OUTPUT"
+                echo "lappi_first_pass={}" >> "$GITHUB_OUTPUT"
+                echo "lappi_status=unknown" >> "$GITHUB_OUTPUT"
                 exit 0
                 ;;
             esac
@@ -390,14 +406,9 @@ runs:
         if [ -n "$COVERAGE_IN" ]; then
           cmd+=(--coverage "$COVERAGE_IN")
         fi
-        if [ "$NO_LAPPI" = "true" ]; then
-          cmd+=(--no-lappi)
-        fi
-        if [ "$LAPPI_SHADOW" = "true" ]; then
-          cmd+=(--lappi-shadow)
-        fi
-        if [ -n "$LAPPI_TIMEOUT" ]; then
-          cmd+=(--lappi-timeout "$LAPPI_TIMEOUT")
+        cmd+=(--lappi-mode "$LAPPI_MODE")
+        if [ -n "$LAPPI_TIMEOUT_IN" ]; then
+          cmd+=(--lappi-timeout "$LAPPI_TIMEOUT_IN")
         fi
 
         # Run manvi review (invoking work.review.pr with dcredact; no separate
@@ -433,18 +444,19 @@ runs:
         }
         EOF
 
-        # Extract verdict, lappi_first_pass telemetry, and build scrubbed
-        # devcouncil.pr_review/v1 artifact using dcredact fail-closed (never
-        # post unredacted review text).
+        # Extract verdict, Lappi-PR telemetry, and build scrubbed devcouncil.pr_review/v1
+        # artifact using dcredact fail-closed (never post unredacted review text).
         VERDICT="error"
         SCRUB_OK="false"
-        LAPPI_FIRST_PASS_FILE="$ART_DIR/lappi-first-pass.json"
-        rm -f "$LAPPI_FIRST_PASS_FILE"
+        LAPPI_FIRST_PASS_OUT="$ART_DIR/lappi-first-pass.json"
+        LAPPI_STATUS_OUT="$ART_DIR/lappi-status.txt"
+        printf '{}' > "$LAPPI_FIRST_PASS_OUT"
+        printf 'unknown' > "$LAPPI_STATUS_OUT"
         if [ -s "$REVIEW_JSON" ] && command -v python3 >/dev/null 2>&1; then
-          VERDICT="$(python3 - "$REVIEW_JSON" "$REVIEW_ARTIFACT" "$HEAD_SHA" "$BIN_DIR/dcredact" "$LAPPI_FIRST_PASS_FILE" <<'PYEOF'
+          VERDICT="$(python3 - "$REVIEW_JSON" "$REVIEW_ARTIFACT" "$HEAD_SHA" "$BIN_DIR/dcredact" "$META_JSON" "$LAPPI_MODE" "$LAPPI_FIRST_PASS_OUT" "$LAPPI_STATUS_OUT" <<'PYEOF'
         import json, os, re, subprocess, sys
 
-        review_path, artifact_path, head_sha, dcredact_bin, lappi_out_path = sys.argv[1:6]
+        review_path, artifact_path, head_sha, dcredact_bin, meta_path, lappi_mode, lappi_fp_path, lappi_status_path = sys.argv[1:9]
         try:
             with open(review_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -452,12 +464,42 @@ runs:
             print("error")
             sys.exit(0)
 
-        lappi_fp = data.get("lappi_first_pass")
-        if isinstance(lappi_fp, dict):
-            with open(lappi_out_path, "w", encoding="utf-8") as lf:
-                lf.write(json.dumps(lappi_fp, separators=(",", ":"), sort_keys=True))
-
         verdict = (data.get("verdict") or {}).get("recommendation") or "needs_review"
+
+        # Record Lappi-PR first-pass outputs and shadow telemetry summary in pr-gate-meta.json.
+        fp = data.get("lappi_first_pass")
+        if isinstance(fp, dict):
+            lappi_status = str(fp.get("status") or "unknown")
+            with open(lappi_fp_path, "w", encoding="utf-8") as out_fp:
+                json.dump(fp, out_fp, separators=(",", ":"), sort_keys=True)
+            with open(lappi_status_path, "w", encoding="utf-8") as out_st:
+                out_st.write(lappi_status)
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    meta_obj = json.load(mf)
+                summary_lappi = {
+                    "mode": lappi_mode,
+                    "status": lappi_status,
+                    "decision": str(fp.get("decision") or ""),
+                    "reading": str(fp.get("reading") or ""),
+                    "escalated": bool(fp.get("escalated", False)),
+                    "shadow": bool(fp.get("shadow", False)),
+                    "latency_ms": int(fp.get("latency_ms") or 0),
+                }
+                if fp.get("escalation_reason"):
+                    reason = str(fp.get("escalation_reason"))[:120]
+                    if re.fullmatch(r"[A-Za-z0-9_.:/-]+", reason):
+                        summary_lappi["escalation_reason"] = reason
+                if "missed_finding" in fp and fp["missed_finding"] is not None:
+                    summary_lappi["missed_finding"] = bool(fp["missed_finding"])
+                if "full_review_findings" in fp and fp["full_review_findings"] is not None:
+                    summary_lappi["full_review_findings"] = int(fp["full_review_findings"])
+                meta_obj["lappi"] = summary_lappi
+                with open(meta_path, "w", encoding="utf-8") as mf:
+                    json.dump(meta_obj, mf, indent=2)
+                    mf.write("\n")
+            except Exception:
+                pass
 
         def scrub_text(text):
             if not text:
@@ -553,17 +595,15 @@ runs:
           )" && SCRUB_OK="true" || SCRUB_OK="false"
         fi
 
-        LAPPI_FIRST_PASS=""
-        if [ -s "$LAPPI_FIRST_PASS_FILE" ]; then
-          LAPPI_FIRST_PASS="$(tr -d '\r\n' < "$LAPPI_FIRST_PASS_FILE")"
-        fi
-
+        LAPPI_FIRST_PASS_JSON="$(cat "$LAPPI_FIRST_PASS_OUT")"
+        LAPPI_STATUS_VAL="$(cat "$LAPPI_STATUS_OUT")"
         echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
         echo "exit_code=$REVIEW_EXIT" >> "$GITHUB_OUTPUT"
         echo "review_json=$REVIEW_JSON" >> "$GITHUB_OUTPUT"
         echo "review_artifact=$REVIEW_ARTIFACT" >> "$GITHUB_OUTPUT"
         echo "review_meta=$META_JSON" >> "$GITHUB_OUTPUT"
-        echo "lappi_first_pass=$LAPPI_FIRST_PASS" >> "$GITHUB_OUTPUT"
+        echo "lappi_first_pass=$LAPPI_FIRST_PASS_JSON" >> "$GITHUB_OUTPUT"
+        echo "lappi_status=$LAPPI_STATUS_VAL" >> "$GITHUB_OUTPUT"
 
         # Fork pull requests MUST skip all GitHub write API calls.
         if [ "$IS_FORK" = "true" ]; then

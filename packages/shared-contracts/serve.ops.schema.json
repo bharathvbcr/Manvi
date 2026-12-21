@@ -4426,6 +4426,17 @@
           "type": "string",
           "required": true
         },
+        "lappi_mode": {
+          "type": "string",
+          "required": false,
+          "omitempty": true,
+          "enum": [
+            "off",
+            "shadow",
+            "enforce",
+            "local-only"
+          ]
+        },
         "lappi_shadow": {
           "type": "boolean",
           "required": false,
