@@ -25,9 +25,9 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
-	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
@@ -816,60 +816,34 @@ func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg
 // The provider keeps whatever metering buildProvider put around it; the op
 // adds its per-review envelope inside that authority.
 func prReviewProviderFactory(reg *flags.Registry, scrubber *credentials.Scrubber) func(context.Context) (llm.Provider, string, error) {
-	return func(ctx context.Context) (llm.Provider, string, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, "", err
-		}
-		choice, err := prReviewProviderChoice(os.Getenv("MANVI_PR_REVIEW_PROVIDER"))
-		if err != nil {
-			return nil, "", err
-		}
-		var model string
-		switch choice {
-		case bedrock.Name:
-			return nil, "", nil
-		case anthropic.Name:
-			resolved, _, err := resolveModelFor(ctx, anthropic.Name, nil, reg)
+	return harnessrun.PRReviewProviderFactory(harnessrun.PRReviewProviderOptions{
+		Registry: reg,
+		Scrubber: scrubber,
+		Arm:      armScrubber,
+		Hooks: harnessrun.ProviderHooks{
+			AnthropicWorkspace:   anthropicWorkspace,
+			ArmAnthropicFallback: armAnthropicFallback,
+			ApplyWebSearch:       applyWebSearch,
+			MeterHosted:          meterHostedProvider,
+			ResolveLocalEndpoint: resolveLocalEndpoint,
+		},
+		ResolveAnthropicModel: func(ctx context.Context, r *flags.Registry) (string, error) {
+			resolved, _, err := resolveModelFor(ctx, anthropic.Name, nil, r)
 			if err != nil {
-				return nil, "", err
+				return "", err
 			}
-			model = resolved
-			if err := checkMainTierFor(reg, anthropic.Name, model); err != nil {
-				return nil, "", err
+			if err := checkMainTierFor(r, anthropic.Name, resolved); err != nil {
+				return "", err
 			}
-		case local.Name:
-			if envModel := strings.TrimSpace(os.Getenv("MANVI_MODEL")); envModel != "" {
-				model = envModel
-			} else {
-				m, _, err := reg.String(flags.LLMLocalModel)
-				if err != nil {
-					return nil, "", err
-				}
-				model = strings.TrimSpace(m)
-			}
-		}
-		credResolver := credentials.NewResolver()
-		armScrubber(scrubber, credResolver)
-		provider, err := buildProvider(ctx, choice, reg, credResolver, io.Discard, model)
-		armScrubber(scrubber, credResolver)
-		if err != nil {
-			return nil, "", err
-		}
-		return provider, model, nil
-	}
+			return resolved, nil
+		},
+	})
 }
 
 // prReviewProviderChoice reads MANVI_PR_REVIEW_PROVIDER's value: blank is
 // bedrock, and only bedrock, anthropic and local are accepted.
 func prReviewProviderChoice(raw string) (string, error) {
-	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
-	case "", bedrock.Name:
-		return bedrock.Name, nil
-	case anthropic.Name, local.Name:
-		return v, nil
-	default:
-		return "", fmt.Errorf("MANVI_PR_REVIEW_PROVIDER=%q: %w", raw, serve.ErrPRReviewProviderNotAllowed)
-	}
+	return harnessrun.PRReviewProviderChoice(raw)
 }
 
 // prReviewRedactionConfig returns (requireRedactBinary, allowBuiltinRedaction)

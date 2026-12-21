@@ -347,11 +347,11 @@ print(json.dumps({
 	}
 
 	var (
-		mu             sync.Mutex
-		claimed        bool
-		claimSigOK     bool
-		completeSigOK  bool
-		gotCompletion  *ReviewCompletion
+		mu            sync.Mutex
+		claimed       bool
+		claimSigOK    bool
+		completeSigOK bool
+		gotCompletion *ReviewCompletion
 	)
 	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -451,5 +451,160 @@ print(json.dumps({
 	}
 	if len(params.RequiredChecks) != 0 || params.AutoFix != nil {
 		t.Fatalf("expected RequiredChecks empty and AutoFix nil")
+	}
+}
+
+func TestWorkerExecuteJobWithRepoCacheLeaseCleanup(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 not installed")
+	}
+
+	archiveBytes, baseSHA, headSHA := buildTestGitRepoArchive(t)
+
+	const (
+		repoCacheSecret = "repocache_worker_hmac_test"
+		leaseToken      = "v1.test-lease-payload.test-sig"
+	)
+	var redeemCalls int
+	repoCacheSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != DefaultRepoCacheRedeemPath {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		if !VerifyRelaySignature(repoCacheSecret, r.Method, r.URL.Path, r.Header.Get(HeaderAppTimestamp), raw, r.Header.Get(HeaderAppSignature)) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		redeemCalls++
+		w.Header().Set("Content-Type", "application/gzip")
+		_, _ = w.Write(archiveBytes)
+	}))
+	defer repoCacheSrv.Close()
+
+	fakeRedact := filepath.Join(t.TempDir(), "dcredact")
+	fakeRedactScript := `#!/bin/sh
+python3 -c '
+import sys, json
+req = json.loads(sys.stdin.read())
+t = req["text"]
+print(json.dumps({
+    "ok": True,
+    "id": "dcredact",
+    "component": "dc-redact",
+    "schema_version": 1,
+    "redaction_ran": True,
+    "text": t,
+    "redacted_lines": 0,
+    "redacted_spans": 0,
+    "kinds": [],
+    "input_bytes": len(t.encode("utf-8")),
+    "output_bytes": len(t.encode("utf-8")),
+}))
+'
+`
+	if err := os.WriteFile(fakeRedact, []byte(fakeRedactScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Unix(1760000500, 0)
+	var budgetKey [32]byte
+	for i := range budgetKey {
+		budgetKey[i] = byte(i + 7)
+	}
+	envToken, err := serve.SignBudgetEnvelope(serve.BudgetEnvelopeClaims{
+		V:              1,
+		RootTaskID:     "pr-review-lease-99",
+		USDCeilingNano: 5_000_000_000,
+		ExpiresAtMs:    uint64(now.Add(1 * time.Hour).UnixMilli()),
+		Issuer:         "gitpulse-relay",
+	}, budgetKey)
+	if err != nil {
+		t.Fatalf("SignBudgetEnvelope: %v", err)
+	}
+
+	const keyID = "manvi-worker-lease-test"
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+
+	ephemeralRoot := t.TempDir()
+	cacheClient := &RepoCacheClient{
+		BaseURL:      repoCacheSrv.URL,
+		WorkerSecret: repoCacheSecret,
+		HTTPClient:   repoCacheSrv.Client(),
+		WorkDir:      ephemeralRoot,
+		Now:          func() time.Time { return now },
+	}
+	var preparedDir string
+	wrappedPreparer := func(ctx context.Context, job ReviewJob) (string, func(), error) {
+		dir, cleanup, err := cacheClient.PrepareCheckout(ctx, job)
+		preparedDir = dir
+		return dir, cleanup, err
+	}
+
+	provider := &fakeBedrockProvider{}
+	mod := &serve.PRReviewModule{
+		Deps: serve.PRReviewDeps{
+			NewBedrock:   func() llm.Provider { return provider },
+			RedactBinary: fakeRedact,
+			BudgetKey:    &budgetKey,
+			Now:          func() time.Time { return now },
+			SigningKeyID: keyID,
+			SigningKey:   priv,
+		},
+	}
+
+	worker, err := NewWorker(WorkerConfig{
+		Queue:           &HTTPRelayClient{BaseURL: "http://127.0.0.1:1", WorkerSecret: "unused"},
+		Module:          mod,
+		PrepareCheckout: wrappedPreparer,
+	})
+	if err != nil {
+		t.Fatalf("NewWorker: %v", err)
+	}
+
+	job := ReviewJob{
+		Schema:                 "devcouncil.pr_gate.review_dispatch/v1",
+		JobID:                  "job-lease-99",
+		InstallationID:         777,
+		CheckRunID:             999,
+		Owner:                  "acme",
+		Repo:                   "calc",
+		PullNumber:             99,
+		BaseSHA:                baseSHA,
+		HeadSHA:                headSHA,
+		Title:                  "Lease checkout review",
+		CheckoutLeaseToken:     leaseToken,
+		CheckoutLeaseExpiresAt: now.Add(20 * time.Minute).UTC().Format(time.RFC3339),
+		BudgetEnvelope: BudgetEnvelope{
+			MaxSpendNanoUSD: 5_000_000_000,
+			EnvelopeToken:   envToken,
+		},
+		EgressConsent: EgressConsent{
+			Approved: true,
+			Provider: serve.PRReviewEndpointAWSBedrock,
+		},
+	}
+
+	comp := worker.ExecuteJob(context.Background(), job)
+	if comp.Error != "" {
+		t.Fatalf("ExecuteJob unexpected error: %s", comp.Error)
+	}
+	if redeemCalls != 1 {
+		t.Fatalf("expected 1 repo-cache redeem call, got %d", redeemCalls)
+	}
+	if preparedDir == "" {
+		t.Fatalf("expected PrepareCheckout to return an ephemeral directory")
+	}
+	if _, err := os.Stat(preparedDir); !os.IsNotExist(err) {
+		t.Fatalf("expected ephemeral checkout directory %s to be deleted after ExecuteJob, stat err=%v", preparedDir, err)
+	}
+	if err := comp.ReviewRecord.Validate(); err != nil {
+		t.Fatalf("ReviewRecord.Validate failed: %v", err)
 	}
 }

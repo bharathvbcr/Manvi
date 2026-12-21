@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "`manvi-review-worker` now redeems short-lived, HMAC-signed checkout lease tokens from the sandboxed `devcouncil-repocache` service via `relayworker.RepoCacheClient` (`PrepareCheckout`), unpacks read-only checkouts (and optional `BaseSHA` `devmap.sqlite` snapshots) into ephemeral job directories that are deleted on cleanup, wires `NewProvider`, `Devmap`, `LappiTriage`, `CredentialsScrubber`, and `GrepBinary` through the shared `harnessrun.BuildPRReviewModule` factory, and requires `--signing-key-file` (`MANVI_PR_REVIEW_SIGNING_KEY_FILE`) fail-closed at startup so workers never fall back to ephemeral Ed25519 keys."
+}
