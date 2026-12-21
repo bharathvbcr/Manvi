@@ -805,7 +805,7 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 
 	for i := turnStart; i < len(entries); i++ {
 		e := entries[i]
-		if e.absorbed || !workEntry(e) {
+		if e.absorbed || !workEntry(e) || e.routinePolicy() {
 			continue
 		}
 		if e.Event.Agent != "" {
@@ -1158,6 +1158,7 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []r
 func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *AgentView, entries []*Entry) {
 	st := v.Status
 	var lines []render.Line
+	wrapW := max(r.W-1, 12)
 	kv := func(k, val string, valStyle render.Style) {
 		lines = append(lines, render.Styled(fmt.Sprintf("%-9s ", k), th.Subtle()).Append(val, valStyle))
 	}
@@ -1191,13 +1192,13 @@ func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *
 	if strict {
 		lines = append(lines, render.Styled("Strict run: all gates enforced", th.Muted()))
 	} else {
-		lines = append(lines, render.Styled("Non-strict: "+why, th.Status(StatusWarn)))
+		lines = append(lines, render.WrapText("Non-strict: "+why, wrapW, th.Status(StatusWarn))...)
 	}
 	if st.Grants > 0 {
 		lines = append(lines, render.Styled(fmt.Sprintf("Overrides: %d human grant(s)", st.Grants), th.Status(StatusGranted)))
 	}
-	if len(st.Degraded) > 0 {
-		lines = append(lines, render.Styled("Unrun checks: "+strings.Join(st.Degraded, ", "), th.Status(StatusDegraded)))
+	if deg := beyondPostureDegraded(st.Posture, st.Degraded); len(deg) > 0 {
+		lines = append(lines, render.WrapText("Unrun checks: "+strings.Join(deg, ", "), wrapW, th.Status(StatusDegraded))...)
 	}
 
 	// Latest usage cost breakdown from transcript if present.

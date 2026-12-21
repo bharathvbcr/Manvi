@@ -42,6 +42,12 @@ func (e *Entry) group() workGroup {
 	return workGroup{agent: ev.Agent, rule: ev.Rule, demoted: ev.Demoted, unchecked: len(ev.Degraded) > 0}
 }
 
+// routinePolicy reports a decision that only restates the session's posture.
+func (e *Entry) routinePolicy() bool {
+	g := e.group()
+	return g != (workGroup{}) && !g.failure
+}
+
 type workCount struct{ first, total int }
 
 // A paired result can carry its call when only decisions separated them.
@@ -185,7 +191,7 @@ func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) [
 		}
 		return rows
 	}
-	if group != (workGroup{}) && !group.failure {
+	if e.routinePolicy() {
 		label := group.rule
 		if label == "" {
 			label = "Hard rules off"
@@ -204,18 +210,18 @@ func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) [
 	switch ev.Kind {
 	case ui.KindPolicy:
 		label := ev.Rule
-		if ev.Severity == "hard" {
-			label += " (hard)"
+		if ev.Severity == "hard" || ev.Severity == "advisory" {
+			label += " (" + ev.Severity + ")"
 		}
 		if label != "" {
 			label += " · "
 		}
-		reason := diagnosticTitle(ev.Text)
-		if ev.Severity == "hard" && ev.Rule == "path.secret" && !strings.HasPrefix(strings.TrimSpace(ev.Text), "{") {
-			reason = "Protected path blocked"
+		lines := summary(label+diagnosticTitle(ev.Text), e.Status(), true)
+		var notes []render.Line
+		if ev.Severity == "hard" {
+			notes = render.WrapText(neverGrantable, body, th.Subtle())
 		}
-		lines := summary(label+reason, e.Status(), true)
-		for _, l := range e.qualify(nil, th, body) {
+		for _, l := range e.qualify(notes, th, body) {
 			lines = append(lines, render.Styled(gutterPad, th.Base()).Concat(l))
 		}
 		return lines

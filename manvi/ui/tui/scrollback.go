@@ -718,11 +718,17 @@ func (s *Scrollback) restates(call, end int, result ui.Event, under bool) bool {
 	if under && !result.IsError && confirms(s.entries[call].Event, text) {
 		return true
 	}
+	// A refusal reaches the model as a JSON record; its decision is drawn as the
+	// reason alone.
+	refusal := ""
+	if result.IsError {
+		refusal = strings.TrimSpace(ui.PolicyDenialReason(text))
+	}
 	for _, d := range s.entries[call+1 : end] {
 		if d.Event.Kind == ui.KindPolicy &&
 			d.Event.Agent == result.Agent &&
 			(result.CallID == "" || d.Event.CallID == "" || d.Event.CallID == result.CallID) &&
-			strings.TrimSpace(d.Event.Text) == text {
+			(strings.TrimSpace(d.Event.Text) == text || refusal != "" && strings.TrimSpace(d.Event.Text) == refusal) {
 			return true
 		}
 	}
@@ -755,11 +761,28 @@ func foldable(ev ui.Event) bool {
 	case ui.KindText, ui.KindTurnStart:
 		return strings.Contains(ev.Text, "\n") || len(ev.Text) > 200
 	case ui.KindNotice, ui.KindReport:
-		// What folds is the detail, the evidence behind the headline; the
-		// headline and any qualification stay drawn either way. See Entry.build.
-		return strings.TrimSpace(ev.Detail) != ""
+		// What folds is the detail and a long list of checks that did not run;
+		// the headline, and that checks did not run, stay drawn either way.
+		// See Entry.build and Entry.qualify.
+		return strings.TrimSpace(ev.Detail) != "" || verboseDegraded(visibleDegraded(ev))
 	}
 	return false
+}
+
+// visibleDegraded is what a row lists as not having run. The standing
+// hard-rules-disabled marker is left out when real caveats accompany it, so a
+// mixed list counts only the checks that are news.
+func visibleDegraded(ev ui.Event) []string {
+	if deg := withoutHardRulesMarker(ev.Degraded); len(deg) > 0 {
+		return deg
+	}
+	return ev.Degraded
+}
+
+// verboseDegraded reports whether a list of checks that did not run is long
+// enough to fold to a count.
+func verboseDegraded(items []string) bool {
+	return len(items) > 1 || len(items) == 1 && (strings.Contains(strings.TrimSpace(items[0]), "\n") || len(items[0]) > 120)
 }
 
 // gapBefore reports whether a blank row separates an entry from the one above.

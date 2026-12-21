@@ -112,7 +112,8 @@ func TestCompactGuardWithOutput(t *testing.T) {
 		s.StackWork = true
 		raw := `{"operation":"` + tc.op + `","rule":"path.secret","manual_intervention":true}` + "\nexit code 0 (took 40ms)\nmore output"
 		s.Append(ui.Event{Kind: ui.KindToolResult, Tool: "exec_command", IsError: true, Text: raw})
-		got := strings.Join(renderAllRows(s, unicodeDark(), 44), "\n")
+		// The title wraps at this width, so compare it with the wraps undone.
+		got := strings.Join(strings.Fields(strings.Join(renderAllRows(s, unicodeDark(), 44), " ")), " ")
 		if !strings.Contains(got, tc.want) || !strings.Contains(got, "manual") || strings.Contains(got, "more output") {
 			t.Fatal(got)
 		}

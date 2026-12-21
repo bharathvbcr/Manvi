@@ -129,8 +129,8 @@ func (s Status) StrictSummary() (bool, string) {
 	if weak := beyondPosture(s.Posture, s.Weakened); len(weak) > 0 {
 		reasons = append(reasons, count(len(weak), "safety flag")+" off default")
 	}
-	if len(s.Degraded) > 0 {
-		reasons = append(reasons, count(len(s.Degraded), "check")+" could not run")
+	if deg := beyondPostureDegraded(s.Posture, s.Degraded); len(deg) > 0 {
+		reasons = append(reasons, count(len(deg), "check")+" could not run")
 	}
 	if s.Grants > 0 {
 		reasons = append(reasons, count(s.Grants, "override")+" applied")
@@ -139,6 +139,28 @@ func (s Status) StrictSummary() (bool, string) {
 		return true, ""
 	}
 	return false, strings.Join(reasons, "; ")
+}
+
+// beyondPostureDegraded drops the standing hard-rules-disabled marker when the
+// session is in yolo posture, because the posture banner already states that
+// hard rules are off. Any other check that did not run is always kept, and so
+// is the marker itself under any other posture, where it is unexpected.
+func beyondPostureDegraded(posture string, degraded []string) []string {
+	if posture != flags.PostureYolo {
+		return degraded
+	}
+	return withoutHardRulesMarker(degraded)
+}
+
+// withoutHardRulesMarker returns degraded without policy.hard_rules.disabled.
+func withoutHardRulesMarker(degraded []string) []string {
+	out := make([]string, 0, len(degraded))
+	for _, d := range degraded {
+		if !ui.IsOnlyHardRulesDisabled([]string{d}) {
+			out = append(out, d)
+		}
+	}
+	return out
 }
 
 // DrawStatusBar paints the identity row: what is enforcing, which model, which

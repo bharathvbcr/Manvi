@@ -10,11 +10,13 @@ import (
 
 func TestYoloSessionStartUsesCompactSingleLineNotice(t *testing.T) {
 	th := unicodeDark()
-	e := &Entry{Event: ui.Event{
+	s := NewScrollback()
+	s.Append(ui.Event{
 		Kind:    ui.KindSessionStart,
 		Posture: flags.PostureYolo,
 		Model:   "claude-opus",
-	}}
+	})
+	e := s.Entries()[0]
 	got := lineText(e.Lines(th, 100))
 	if !strings.Contains(got, "yolo posture: all gates off, nothing contained") {
 		t.Fatalf("yolo banner missing compact posture warning:\n%s", got)
