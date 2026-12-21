@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -509,6 +510,7 @@ func runJSONProbe(ctx context.Context, bin string, neutralDir string, args ...st
 
 	cmd := exec.CommandContext(probeCtx, bin, args...)
 	cmd.Dir = neutralDir
+	cmd.Env = childenv.Inherit() // a version probe needs no provider credential
 	cmd.WaitDelay = compatProbeWaitDelay
 	stdout := &boundedBuffer{limit: compatProbeOutputCap}
 	stderr := &boundedBuffer{limit: compatProbeOutputCap}
@@ -662,6 +664,7 @@ func runDCCompat(ctx context.Context, bin string, stdin []byte, args ...string) 
 
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	cmd.Dir = os.TempDir()
+	cmd.Env = childenv.Inherit() // dc-compat needs no provider credential
 	cmd.WaitDelay = compatProbeWaitDelay
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
