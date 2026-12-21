@@ -45,6 +45,10 @@ type Status struct {
 	BusySecs  int
 	StallSecs int
 	Sessions  int
+	// TabBarVisible reports whether the top session tab strip is rendered for
+	// this frame, so DrawStatusBar omits its redundant "<N> sessions" segment.
+	// Standalone DrawStatusBar callers leave this false.
+	TabBarVisible bool
 	// Multiline reports whether the composer is in multiline mode (Enter inserts a newline).
 	Multiline bool
 	// ApprovalHasDiff reports whether the active approval card carries a non-empty
@@ -227,7 +231,7 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 		put(1, true, render.Styled(g.Granted+" "+itoa(st.Grants)+" granted",
 			strong))
 	}
-	if st.Sessions > 1 {
+	if st.Sessions > 1 && !st.TabBarVisible {
 		put(9, true, render.Styled(itoa(st.Sessions)+" sessions", base))
 	}
 

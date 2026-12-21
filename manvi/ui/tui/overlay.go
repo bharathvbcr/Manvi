@@ -467,8 +467,10 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 	}
 
 	if len(o.filtered) == 0 {
-		render.Styled("  no match", render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}).
-			DrawIn(b, render.Rect{X: inner.X, Y: inner.Y, W: inner.W, H: 1})
+		if !drewNote || !filterActive {
+			render.Styled("  no match", render.Style{Fg: th.FgSubtle, Bg: th.BgOverlay}).
+				DrawIn(b, render.Rect{X: inner.X, Y: inner.Y, W: inner.W, H: 1})
+		}
 		return caret
 	}
 
@@ -712,10 +714,10 @@ func SessionsOverlay(views []*AgentView, active int) *Overlay {
 // ThemeOverlay lists available color palettes.
 func ThemeOverlay(current string) *Overlay {
 	items := []Item{
-		{Label: "Dark", Detail: "GitHub Dark palette with Fold M crimson accent (default)", Value: "dark", Status: StatusPass},
-		{Label: "Light", Detail: "High-contrast light background theme", Value: "light", Status: StatusInfo},
-		{Label: "Plain", Detail: "Monochrome / NO_COLOR attribute-only fallback", Value: "plain", Status: StatusNeutral},
-		{Label: "Terminal", Detail: "Adaptive transparent background blending into host terminal", Value: "terminal", Status: StatusInfo},
+		{Label: "Dark", Detail: "dark with crimson accent (default)", Value: "dark", Status: StatusPass},
+		{Label: "Light", Detail: "high-contrast light background", Value: "light", Status: StatusInfo},
+		{Label: "Plain", Detail: "monochrome / NO_COLOR fallback", Value: "plain", Status: StatusNeutral},
+		{Label: "Terminal", Detail: "uses host terminal colors", Value: "terminal", Status: StatusInfo},
 	}
 	for i := range items {
 		if strings.EqualFold(items[i].Value, current) {
@@ -793,7 +795,7 @@ func SettingsOverlay(specs []SettingSpec) *Overlay {
 	// each row is tagged with the ones it belongs to in settingItem.
 	o.views = []string{settingViewChanged, settingViewSafety, settingViewStartup}
 	if o.query != nil {
-		o.query.Placeholder = "type to filter, or try: changed, safety, startup"
+		o.query.Placeholder = "filter, or: changed, safety, startup"
 	}
 	return o
 }
@@ -967,7 +969,7 @@ func settingItem(s SettingSpec, valueW int, changed bool) Item {
 func SearchOverlay(initial string) *Overlay {
 	o := NewOverlay(OverlaySearch, "search transcript", nil, true)
 	if o.query != nil {
-		o.query.Placeholder = "type query • enter jumps • n/N moves • esc closes"
+		o.query.Placeholder = "search query (enter jump, n/N)"
 		if initial != "" {
 			o.query.SetValue(initial)
 		}
@@ -1077,9 +1079,9 @@ func (a *App) acceptOverlay() []Effect {
 			if query != "" {
 				v.Scroll.SetSearch(query, a.Theme)
 				if v.Scroll.MatchCount() > 0 {
-					a.setNotice(v.Scroll.SearchStatus()+" (n/N jumps)", StatusInfo)
+					a.emitNotice(TopicSearchMatch, v.Scroll.SearchStatus()+" (n/N jumps)", StatusInfo)
 				} else {
-					a.setNotice("no matches for: "+query, StatusWarn)
+					a.emitNotice(TopicDiagnostic, "no matches for: "+query, StatusWarn)
 				}
 			} else {
 				v.Scroll.ClearSearch()

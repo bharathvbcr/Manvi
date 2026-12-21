@@ -1662,9 +1662,15 @@ func TestCancelledTurnPausesQueueAndRecordsNotice(t *testing.T) {
 	if last.Event.Kind != ui.KindNotice || last.Event.Text != "turn cancelled" {
 		t.Fatalf("last entry = (%v, %q), want (KindNotice, \"turn cancelled\")", last.Event.Kind, last.Event.Text)
 	}
-	notice, kind := a.Notice()
-	if kind != StatusWarn || !strings.Contains(notice, "/queue send") || !strings.Contains(notice, "/queue edit") || !strings.Contains(notice, "/queue clear") {
-		t.Fatalf("notice = %q (%v), want warning explaining /queue commands", notice, kind)
+	// On an active session with room for the queue panel, the paused warning and
+	// /queue commands are rendered directly in drawQueue's header and the
+	// duplicate StatusWarn toast is suppressed.
+	if notice, kind := a.Notice(); kind == StatusWarn && strings.Contains(notice, "queue paused") {
+		t.Fatalf("active-session queue-paused toast should be suppressed, got %q (%v)", notice, kind)
+	}
+	frame := bufferString(drawAt(a, 100, 30))
+	if !strings.Contains(frame, "queue paused — /queue send, /queue edit, or /queue clear") {
+		t.Fatalf("expected paused queue header in rendered frame:\n%s", frame)
 	}
 
 	// Starting a new turn clears the paused flag.

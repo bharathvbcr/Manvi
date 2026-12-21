@@ -257,8 +257,12 @@ type CommandSpec struct {
 	// ArgPolicy declares machine-checked argument validation enforced centrally
 	// during command dispatch. Zero value is ArgsCustom.
 	ArgPolicy ArgPolicy
-	// Summary is one line.
+	// Summary is a concise single-line row label (36 display columns or fewer)
+	// shown in inline completion and command palette rows.
 	Summary string
+	// Detail is optional extended guidance, shortcut chords, or caveats shown
+	// in the OverlayPalette note strip when this command is highlighted.
+	Detail string
 	// Mutating marks a command that changes state, so the palette can show it
 	// differently from a read-only inspection.
 	Mutating bool

@@ -739,17 +739,17 @@ func (a *App) scrollbackKey(v *AgentView, binding string, ctx Context) bool {
 		sb.SetFoldAll(false)
 	case CmdFindNext:
 		if sb.NextMatch(a.Theme) {
-			a.setNotice(sb.SearchStatus(), StatusInfo)
+			a.emitNotice(TopicSearchMatch, sb.SearchStatus(), StatusInfo)
 		} else if sb.SearchQuery() != "" {
-			a.setNotice("no matches for: "+sb.SearchQuery(), StatusWarn)
+			a.emitNotice(TopicDiagnostic, "no matches for: "+sb.SearchQuery(), StatusWarn)
 		} else {
 			a.setNotice("no active search — press ctrl+f to search", StatusInfo)
 		}
 	case CmdFindPrev:
 		if sb.PrevMatch(a.Theme) {
-			a.setNotice(sb.SearchStatus(), StatusInfo)
+			a.emitNotice(TopicSearchMatch, sb.SearchStatus(), StatusInfo)
 		} else if sb.SearchQuery() != "" {
-			a.setNotice("no matches for: "+sb.SearchQuery(), StatusWarn)
+			a.emitNotice(TopicDiagnostic, "no matches for: "+sb.SearchQuery(), StatusWarn)
 		} else {
 			a.setNotice("no active search — press ctrl+f to search", StatusInfo)
 		}
