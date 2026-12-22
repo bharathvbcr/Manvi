@@ -1262,7 +1262,7 @@ func (actionEditorDone) action() {}
 // copyToClipboard writes the selection to the clipboard.
 //
 // In a live local terminal (not over SSH), it runs the native OS clipboard
-// tool (pbcopy / wl-copy / xclip / xsel / clip.exe) off-loop so the UI never
+// tool (pbcopy / wl-copy / xclip / xsel) off-loop so the UI never
 // blocks and selections larger than osc52Limit are not overwritten by a
 // truncated OSC 52 sequence. When running remotely over SSH or when native
 // copy fails, it falls back to OSC 52 (wrapped in tmux/screen DCS passthrough

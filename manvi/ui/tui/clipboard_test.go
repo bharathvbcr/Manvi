@@ -266,7 +266,7 @@ func TestClipboardSSHRemoteDetection(t *testing.T) {
 }
 
 func TestClipboardResolveHardenedPATH(t *testing.T) {
-	allTools := []string{"pbcopy", "pbpaste", "wl-copy", "wl-paste", "xclip", "xsel", "clip.exe"}
+	allTools := []string{"pbcopy", "pbpaste", "wl-copy", "wl-paste", "xclip", "xsel"}
 
 	t.Run("disallowed binary names are rejected", func(t *testing.T) {
 		safeBin := t.TempDir()
@@ -533,75 +533,41 @@ func TestClipboardHeadlessLinuxSkipsX11AndWayland(t *testing.T) {
 	t.Chdir(workDir)
 
 	marker := filepath.Join(safeBin, "spawned")
-	for _, tool := range []string{"wl-copy", "wl-paste", "xclip", "xsel", "clip.exe"} {
+	for _, tool := range []string{"wl-copy", "wl-paste", "xclip", "xsel"} {
 		writeExecScript(t, filepath.Join(safeBin, tool), "#!/bin/sh\ntouch '"+marker+"'\nexit 0\n")
 	}
 
 	headlessEnv := envFromMap(map[string]string{"PATH": safeBin})
 	if _, err := writeNativeClipboard(context.Background(), "hello", headlessEnv); err == nil {
-		t.Fatal("writeNativeClipboard succeeded on headless Linux without display or WSL")
+		t.Fatal("writeNativeClipboard succeeded on headless Linux without display")
 	}
 	if _, err := readNativeClipboard(context.Background(), headlessEnv); err == nil {
 		t.Fatal("readNativeClipboard succeeded on headless Linux without display")
 	}
 	if _, err := os.Stat(marker); err == nil {
-		t.Fatal("headless Linux spawned a clipboard subprocess despite missing display/WSL env")
+		t.Fatal("headless Linux spawned a clipboard subprocess despite missing display env")
 	}
 }
 
-func TestClipboardWindowsAndWSLBackends(t *testing.T) {
-	winWrite := clipboardBackendsForOS("windows", true)
-	if len(winWrite) != 1 || winWrite[0].name != "clip.exe" {
-		t.Fatalf("windows write backends = %+v, want [clip.exe]", winWrite)
+// clip.exe reads its input in the console code page, so UTF-8 given to it
+// arrives garbled. Windows and WSL copy over OSC 52 alone.
+func TestClipboardNeverRunsClipExe(t *testing.T) {
+	for _, write := range []bool{true, false} {
+		if got := clipboardBackendsForOS("windows", write); len(got) != 0 {
+			t.Fatalf("windows backends (write=%v) = %+v, want none", write, got)
+		}
 	}
-	if winRead := clipboardBackendsForOS("windows", false); len(winRead) != 0 {
-		t.Fatalf("windows read backends = %+v, want nil", winRead)
+	safeBin := t.TempDir()
+	marker := filepath.Join(safeBin, "clip-ran")
+	writeExecScript(t, filepath.Join(safeBin, "clip.exe"), "#!/bin/sh\ntouch '"+marker+"'\n")
+	_, err := writeNativeClipboard(context.Background(), "naïve ✓", envFromMap(map[string]string{
+		"PATH": safeBin, "WSL_DISTRO_NAME": "Ubuntu",
+	}))
+	if runtime.GOOS == "linux" && err == nil {
+		t.Fatal("a WSL session with no display reported a native copy")
 	}
-	if !isAllowedClipboardTool("clip.exe") {
-		t.Fatal("clip.exe must be allowlisted")
-	}
-
-	if runtime.GOOS != "linux" {
-		return
-	}
-	for _, envKey := range []string{"WSL_DISTRO_NAME", "WSL_INTEROP"} {
-		t.Run(envKey, func(t *testing.T) {
-			workDir := t.TempDir()
-			safeBin := t.TempDir()
-			t.Chdir(workDir)
-			t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret-wsl")
-
-			plantedMarker := filepath.Join(workDir, "planted-clip-ran")
-			writeExecScript(t, filepath.Join(workDir, "clip.exe"), "#!/bin/sh\ntouch '"+plantedMarker+"'\nexit 0\n")
-
-			captured := filepath.Join(safeBin, "wsl-captured.txt")
-			leaked := filepath.Join(safeBin, "wsl-leaked.txt")
-			writeExecScript(t, filepath.Join(safeBin, "clip.exe"), "#!/bin/sh\n"+
-				"if [ -n \"$ANTHROPIC_API_KEY\" ]; then echo \"$ANTHROPIC_API_KEY\" > '"+leaked+"'; fi\n"+
-				"cat > '"+captured+"'\n")
-
-			pathEnv := strings.Join([]string{".", workDir, safeBin}, string(os.PathListSeparator))
-			backend, err := writeNativeClipboard(context.Background(), "wsl clip text", envFromMap(map[string]string{
-				"PATH": pathEnv,
-				envKey: "Ubuntu",
-			}))
-			if err != nil {
-				t.Fatalf("writeNativeClipboard under %s failed: %v", envKey, err)
-			}
-			if backend != "clip.exe" {
-				t.Fatalf("backend = %q, want clip.exe", backend)
-			}
-			got, err := os.ReadFile(captured) // #nosec G304 -- test fixture output under t.TempDir
-			if err != nil || string(got) != "wsl clip text" {
-				t.Fatalf("captured = %q (err=%v), want %q", string(got), err, "wsl clip text")
-			}
-			if _, err := os.Stat(plantedMarker); err == nil {
-				t.Fatal("planted CWD clip.exe was executed")
-			}
-			if _, err := os.Stat(leaked); err == nil {
-				t.Fatal("provider secret leaked to clip.exe")
-			}
-		})
+	if _, err := os.Stat(marker); err == nil || isAllowedClipboardTool("clip.exe") {
+		t.Fatal("clip.exe was run or is still allowed")
 	}
 }
 
