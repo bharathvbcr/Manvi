@@ -11,7 +11,7 @@ import (
 
 func fullThinkLinesReference(text string, th Theme, width int) []render.Line {
 	shown, rest := capRendered(text)
-	lines := render.WrapText(shown, width, th.Muted().With(render.Italic))
+	lines := renderReasoningMarkdown(shown, th, width, th.Muted().With(render.Italic))
 	if rest != "" {
 		lines = append(lines, render.WrapText(omittedMarker(rest), width, th.Subtle())...)
 	}
@@ -134,6 +134,50 @@ func TestIncrementalThinkWrapParity(t *testing.T) {
 		e.Body.WriteString("\nanother overflow line\n")
 		got = ins.cachedThinkLines(e, th, 32)
 		assertRenderLinesEqual(t, "further overflow", got, fullThinkLinesReference(e.text(), th, 32))
+	})
+
+	t.Run("markdown_blocks_and_fences_streaming_parity", func(t *testing.T) {
+		ins := NewInspector()
+		e := &Entry{Event: ui.Event{Kind: ui.KindReasoning}, live: true}
+		deltas := []string{
+			"### ",
+			"Investigating **root",
+			" cause**\n",
+			"- Check `entry.go`",
+			" and **mdState**\n",
+			"1. Verify `cachedThinkLines`\n",
+			"> Quoted **note**\n",
+			"```go\n",
+			"func x() {}\n",
+			"```\n",
+			"| ColA | ColB |\n",
+			"| --- | --- |\n",
+			"| `a` | **b** |\n",
+			"Trailing **bold**",
+		}
+		th := unicodeDark()
+		for step, d := range deltas {
+			e.Body.WriteString(d)
+			got := ins.cachedThinkLines(e, th, 40)
+			want := fullThinkLinesReference(e.text(), th, 40)
+			assertRenderLinesEqual(t, "md step "+itoa(step), got, want)
+		}
+		var rendered strings.Builder
+		for _, l := range ins.cachedThinkLines(e, th, 40) {
+			rendered.WriteString(l.Text())
+			rendered.WriteByte('\n')
+		}
+		out := rendered.String()
+		for _, raw := range []string{"###", "**", "`"} {
+			if strings.Contains(out, raw) {
+				t.Fatalf("TabThink output leaked raw Markdown marker %q:\n%s", raw, out)
+			}
+		}
+		for _, want := range []string{"Investigating root cause", "entry.go", "cachedThinkLines", "Quoted note", "Trailing bold"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("TabThink output missing %q:\n%s", want, out)
+			}
+		}
 	})
 }
 
