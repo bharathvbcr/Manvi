@@ -123,6 +123,7 @@ func TestAStreamedCredentialWithUnseenCharactersIsNotPrinted(t *testing.T) {
 		"a sk-made-\rup-0123456789 b",
 		"a sk-made-\u200d\ufe0fup-0123456789 b",
 		"a s\rk-made-\r\rup-012345678\r9 b",
+		"a s\u200dk-made-\r\u200dup-012345678\r9 b",
 	} {
 		for cut := range whole {
 			got := emitAll(watching(t, streamKey), false, text("", whole[:cut]), text("", whole[cut:]), Event{Kind: KindTurnEnd})
