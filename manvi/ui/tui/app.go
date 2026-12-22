@@ -86,12 +86,13 @@ type App struct {
 	tabRow      render.Rect
 	overlayRect render.Rect
 
-	// lastClick* support the double-click (fold toggle in the transcript);
+	// lastClick* support multi-click (gutter fold toggle, word/line selection);
 	// dragBar records that the press began on the scrollbar, so motion events
 	// drag the viewport until the release.
 	lastClick  time.Time
 	lastClickX int
 	lastClickY int
+	clickCount int
 	dragBar    bool
 
 	// series is the recent output-tokens-per-tick history feeding the status
@@ -467,6 +468,21 @@ func (a *App) Dispatch(act Action) []Effect {
 			v.retireWithdrawn()
 		}
 		a.tick++
+		if a.inspectorModalOpen() {
+			if a.Current().Inspector.TickDrag() {
+				a.tickMoved = true
+			}
+		} else if v := a.Current(); v != nil && a.overlay == nil && a.mode == ModeSession {
+			if card := v.Approval(); card != nil {
+				if card.TickDrag() {
+					a.tickMoved = true
+				}
+			} else if v.Inspector != nil && v.Inspector.TickDrag() {
+				a.tickMoved = true
+			} else if v.Scroll.TickDrag() {
+				a.tickMoved = true
+			}
+		}
 		if a.launchSplashUntil > 0 && !a.holdingLaunchSplash() {
 			if a.flushDeferredLaunch() {
 				a.tickMoved = true
@@ -693,18 +709,29 @@ func (a *App) Dispatch(act Action) []Effect {
 		// Whatever drag the press began ends here.
 		a.dragBar = false
 		if v := a.Current(); v != nil && t.Button == 1 {
-			if text := v.Scroll.EndDrag(); text != "" {
-				lines := strings.Count(text, "\n") + 1
-				unit := "line"
-				if lines != 1 {
-					unit = "lines"
-				}
-				return []Effect{EffectCopy{Text: text, Label: itoa(lines) + " " + unit}}
+			if card := v.Approval(); card != nil && card.Dragging() {
+				return a.copySelectionEffect(card.EndDrag())
 			}
+			if v.Inspector != nil && v.Inspector.Dragging() {
+				return a.copySelectionEffect(v.Inspector.EndDrag())
+			}
+			return a.copySelectionEffect(v.Scroll.EndDrag())
 		}
 		return nil
 	}
 	return nil
+}
+
+func (a *App) copySelectionEffect(text string) []Effect {
+	if text == "" {
+		return nil
+	}
+	lines := strings.Count(text, "\n") + 1
+	unit := "line"
+	if lines != 1 {
+		unit = "lines"
+	}
+	return []Effect{EffectCopy{Text: text, Label: itoa(lines) + " " + unit}}
 }
 
 // approvalInert reports whether an approval card owns the keyboard and has not
@@ -1267,7 +1294,9 @@ func (a *App) animating() bool {
 		return a.fxOn() || a.deferredLaunch != nil
 	}
 	for _, v := range a.views {
-		if v.Closing() || v.Status.Busy || v.Approval() != nil {
+		if v.Closing() || v.Status.Busy || v.Approval() != nil ||
+			v.Scroll.EdgeDragging() ||
+			(v.Inspector != nil && v.Inspector.EdgeDragging()) {
 			return true
 		}
 	}
