@@ -3,6 +3,7 @@ package tui
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -302,7 +303,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 		// A turn's end has nothing to draw: it was an entry with an empty body,
 		// which is a bullet on a row of its own after every turn. It still ends
 		// whatever was arriving, so a thought the turn stopped on is collapsed.
-		s.settleLast()
+		s.settleLastAt(ev.At)
 		return
 	}
 	// A model's thinking streams as a reply does, and for the same reason is
@@ -312,7 +313,10 @@ func (s *Scrollback) Append(ev ui.Event) {
 	if (ev.Kind == ui.KindText || ev.Kind == ui.KindReasoning) && len(s.entries) > 0 {
 		lastIdx := len(s.entries) - 1
 		last := s.entries[lastIdx]
-		if last.Event.Kind == ev.Kind && last.Event.Agent == ev.Agent {
+		if canCoalesceStream(last, ev) {
+			if ev.Kind == ui.KindReasoning && ev.ReasoningState == ui.ReasoningOmitted {
+				last.Event.ReasoningState = ui.ReasoningOmitted
+			}
 			held := last.Body.Len()
 			last.join(ev.Text)
 			s.bytes += last.Body.Len() - held
@@ -338,7 +342,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 	}
 
 	// Only the last entry grows, so whatever was last has stopped.
-	s.settleLast()
+	s.settleLastAt(ev.At)
 	// Only a following model operation establishes that a paragraph was
 	// progress. Never shorten a streaming or final reply, code or a table.
 	if n := len(s.entries); n > 0 && ev.Kind == ui.KindToolStart && !strings.HasPrefix(ev.Tool, "/") {
@@ -580,11 +584,41 @@ func (s *Scrollback) enforceBounds() {
 	s.sel.Clear()
 }
 
+// canCoalesceStream reports whether a streamed text or reasoning event should
+// append into last rather than open a new entry.
+func canCoalesceStream(last *Entry, ev ui.Event) bool {
+	if last.Event.Kind != ev.Kind || last.Event.Agent != ev.Agent {
+		return false
+	}
+	if ev.Kind != ui.KindReasoning {
+		return true
+	}
+	switch ev.ReasoningState {
+	case ui.ReasoningOmitted:
+		return last.Body.Len() == 0 && (last.Event.ReasoningState == ui.ReasoningStarted || last.Event.ReasoningState == ui.ReasoningOmitted)
+	case "":
+		return last.Event.ReasoningState != ui.ReasoningRedacted
+	default:
+		// A new started or redacted block opens a distinct reasoning step.
+		return false
+	}
+}
+
 // settleLast ends the newest entry's stream, and lays it out again when that
 // changed how it is drawn.
 func (s *Scrollback) settleLast() {
-	if n := len(s.entries); n > 0 && s.entries[n-1].settle() {
-		s.changed(n - 1)
+	s.settleLastAt(time.Time{})
+}
+
+func (s *Scrollback) settleLastAt(at time.Time) {
+	if n := len(s.entries); n > 0 {
+		last := s.entries[n-1]
+		if last.Event.Kind == ui.KindReasoning && last.live && !at.IsZero() && at.After(last.until) {
+			last.until = at
+		}
+		if last.settle() {
+			s.changed(n - 1)
+		}
 	}
 }
 

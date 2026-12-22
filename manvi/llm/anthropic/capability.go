@@ -174,6 +174,20 @@ const (
 	ThinkingDefault ThinkingMode = ""
 )
 
+// ThinkingDisplay controls whether adaptive thinking returns summarized
+// reasoning text or omits it from the stream.
+type ThinkingDisplay string
+
+const (
+	// ThinkingDisplayDefault resolves to ThinkingDisplaySummarized so reasoning
+	// progress is visible during long adaptive thinking phases.
+	ThinkingDisplayDefault ThinkingDisplay = ""
+	// ThinkingDisplaySummarized streams summarized reasoning text.
+	ThinkingDisplaySummarized ThinkingDisplay = "summarized"
+	// ThinkingDisplayOmitted omits reasoning text from the stream.
+	ThinkingDisplayOmitted ThinkingDisplay = "omitted"
+)
+
 // alwaysThinking lists models where reasoning cannot be turned off at all.
 //
 // Sonnet 5.5 belongs here too: it rejects {type: "disabled"} and turns thinking

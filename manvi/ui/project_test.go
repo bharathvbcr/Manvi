@@ -44,6 +44,20 @@ func TestProjectSeparatesReasoningFromText(t *testing.T) {
 	}
 }
 
+func TestProjectPreservesThinkingLifecycleChunks(t *testing.T) {
+	for _, state := range []llm.ReasoningState{llm.ReasoningStarted, llm.ReasoningOmitted, llm.ReasoningRedacted} {
+		got := Project(record(t, session.AssistantChunk,
+			llm.Chunk{Kind: llm.ChunkReasoning, ReasoningState: state}))
+		if len(got) != 1 || got[0].Kind != KindReasoning || got[0].Text != "" || got[0].ReasoningState != state {
+			t.Fatalf("state %q: got %#v", state, got)
+		}
+	}
+	// Plain empty reasoning chunks with no lifecycle state are still dropped.
+	if got := Project(record(t, session.AssistantChunk, llm.Chunk{Kind: llm.ChunkReasoning})); len(got) != 0 {
+		t.Fatalf("plain empty reasoning chunk projected to %#v, want nil", got)
+	}
+}
+
 func TestProjectCarriesPolicyDenials(t *testing.T) {
 	got := Project(record(t, session.PolicyDenied, session.DenialData{
 		Tool: "devcouncil_write_file", Rule: "secret.path",

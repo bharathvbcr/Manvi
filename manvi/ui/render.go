@@ -35,6 +35,7 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	}
 	e.Agent = clean(e.Agent)
 	e.Text = clean(e.Text)
+	e.ReasoningState = ReasoningState(clean(string(e.ReasoningState)))
 	e.Detail = clean(e.Detail)
 	e.CallID = clean(e.CallID)
 	e.Tool = clean(e.Tool)
@@ -426,6 +427,9 @@ func (r *Renderer) Emit(e Event) {
 	// of it, so a skipped kind from a child would still leave "[label] "
 	// dangling on the line. See Kind.WireOnly for why these are not rendered.
 	if e.Kind.WireOnly() {
+		return
+	}
+	if e.Kind == KindReasoning && e.Text == "" {
 		return
 	}
 
