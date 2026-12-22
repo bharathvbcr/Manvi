@@ -1100,13 +1100,13 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 	}
 	leftLbl := ""
 	selEdit := edits[idx].edit
-	switch {
-	case selEdit.Tool == "patch_file":
+	switch selEdit.Tool {
+	case "patch_file":
 		leftLbl = "snippet lines"
 		if selEdit.AllowMultiple {
 			leftLbl = "snippet lines · per match"
 		}
-	case selEdit.Tool == "delete_file":
+	case "delete_file":
 		leftLbl = "file deleted"
 	}
 	if leftLbl != "" {

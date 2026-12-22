@@ -192,10 +192,10 @@ func TestSkippedSubcommandHelpUnderBadConfigAndStaleEnv(t *testing.T) {
 			setup: func(t *testing.T, root string) {
 				t.Helper()
 				cfgDir := filepath.Join(root, ".devcouncil")
-				if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+				if err := os.MkdirAll(cfgDir, 0o750); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(filepath.Join(cfgDir, "config.yaml"), []byte("harness.init.enabled: not_a_bool\n"), 0o644); err != nil {
+				if err := os.WriteFile(filepath.Join(cfgDir, "config.yaml"), []byte("harness.init.enabled: not_a_bool\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			},

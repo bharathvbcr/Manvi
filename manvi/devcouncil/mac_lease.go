@@ -130,7 +130,7 @@ func (c macLeaseClient) do(ctx context.Context, req macLeaseRequest) (macLeaseRe
 		if ctx.Err() != nil {
 			return macLeaseResponse{}, ctx.Err()
 		}
-		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 			if _, hasDL := ctx.Deadline(); hasDL {
 				return macLeaseResponse{}, context.DeadlineExceeded
 			}
@@ -147,7 +147,7 @@ func (c macLeaseClient) do(ctx context.Context, req macLeaseRequest) (macLeaseRe
 		if ctx.Err() != nil {
 			return macLeaseResponse{}, ctx.Err()
 		}
-		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 			if _, hasDL := ctx.Deadline(); hasDL {
 				return macLeaseResponse{}, context.DeadlineExceeded
 			}

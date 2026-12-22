@@ -33,7 +33,7 @@ func TestStandaloneTaskLeaseIsValidatedByTheStore(t *testing.T) {
 		{"init", "-q"}, {"config", "user.email", "h@test"}, {"config", "user.name", "h"},
 		{"commit", "-q", "--allow-empty", "-m", "seed"},
 	} {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
 			testsupport.Unavailable(t, "git %v: %v %s", args, err, out)

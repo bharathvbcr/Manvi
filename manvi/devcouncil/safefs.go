@@ -329,7 +329,7 @@ func (c *verifiedChain) parent() *os.Root { return c.dirs[len(c.dirs)-1] }
 func (c *verifiedChain) Close() {
 	for _, d := range c.dirs {
 		if d != nil {
-			d.Close()
+			_ = d.Close()
 		}
 	}
 }
@@ -478,23 +478,23 @@ func (p *pinnedTarget) enterDir(parent *os.Root, i int, name, op string, create 
 	}
 	fi, err := next.Stat(".")
 	if err != nil {
-		next.Close()
+		_ = next.Close()
 		return nil, zero, fmt.Errorf("inspecting directory component %q of %q: %w", name, p.rel, err)
 	}
 	if !fi.IsDir() {
-		next.Close()
+		_ = next.Close()
 		return nil, zero, fmt.Errorf(
 			"refusing to %s %q: path component %q is not a directory", op, p.rel, name)
 	}
 	id, ok := identityOf(fi)
 	if !ok {
-		next.Close()
+		_ = next.Close()
 		return nil, zero, fmt.Errorf("platform cannot identify directories; refusing to %s %q", op, p.rel)
 	}
 	// The descriptor's own fstat — immune to any path game — must be the
 	// directory we verified a moment ago.
 	if !id.Equal(expected) {
-		next.Close()
+		_ = next.Close()
 		when := "between policy evaluation and open"
 		if !fromPin {
 			when = "between being created and being entered"
@@ -665,8 +665,12 @@ func writeAndClose(f *os.File, data []byte) error {
 // only if the name still denotes that file.
 func (p *pinnedTarget) discardCreated(chain *verifiedChain, leaf string, id componentIdentity) error {
 	li, err := chain.parent().Lstat(leaf)
-	if err != nil {
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil
+	}
+	if err != nil {
+		// Whether the partial file is still there is not known.
+		return &maybeChangedError{fmt.Errorf("inspecting the unfinished %q: %w", p.rel, err)}
 	}
 	if cur, ok := identityOf(li); !ok || !cur.Equal(id) {
 		return nil
