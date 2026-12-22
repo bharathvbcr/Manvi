@@ -433,7 +433,7 @@ func TestOverlayPaletteAndSettingsDynamicNoteSizing(t *testing.T) {
 	host := &paletteNoteHost{}
 	a := NewApp(Dark(), host)
 	a.Dispatch(ActionResize{W: 100, H: 24})
-	a.AddSession("S1", "session one")
+	_ = a.AddSession("S1", "session one")
 
 	key(a, "ctrl+p")
 	if a.overlay == nil || a.overlay.Kind != OverlayPalette {
@@ -453,8 +453,12 @@ func TestOverlayPaletteAndSettingsDynamicNoteSizing(t *testing.T) {
 	if got := a.overlay.list.Rect().H; got < 12 {
 		t.Errorf("OverlayPalette 100x24 list height = %d, want >= 12 (3+ more than 9)", got)
 	}
-	if a.overlay.list.Rect().Y != a.overlay.Query().view.Rect().Y+1 {
-		t.Errorf("blank spacer row still present: query.Y=%d list.Y=%d", a.overlay.Query().view.Rect().Y, a.overlay.list.Rect().Y)
+	q := a.overlay.Query()
+	if q == nil {
+		t.Fatal("OverlayPalette missing query input")
+	}
+	if a.overlay.list.Rect().Y != q.view.Rect().Y+1 {
+		t.Errorf("blank spacer row still present: query.Y=%d list.Y=%d", q.view.Rect().Y, a.overlay.list.Rect().Y)
 	}
 
 	// Highlighting /lease (short detail + alias) expands note strip to 2 rows (12 list rows).
@@ -510,15 +514,19 @@ func TestOverlayPaletteAndSettingsDynamicNoteSizing(t *testing.T) {
 	sh := &stubHost{settings: specs}
 	sa := NewApp(Dark(), sh)
 	sa.Dispatch(ActionResize{W: 100, H: 24})
-	sa.AddSession("S1", "session one")
+	_ = sa.AddSession("S1", "session one")
 	sa.openSettings()
 
 	drawAt(sa, 100, 24)
 	if got := sa.overlay.list.Rect().H; got < 12 {
 		t.Errorf("SettingsOverlay 100x24 list height = %d, want >= 12 (3+ more than 9)", got)
 	}
-	if sa.overlay.list.Rect().Y != sa.overlay.Query().view.Rect().Y+1 {
-		t.Errorf("SettingsOverlay blank spacer row present: query.Y=%d list.Y=%d", sa.overlay.Query().view.Rect().Y, sa.overlay.list.Rect().Y)
+	sq := sa.overlay.Query()
+	if sq == nil {
+		t.Fatal("SettingsOverlay missing query input")
+	}
+	if sa.overlay.list.Rect().Y != sq.view.Rect().Y+1 {
+		t.Errorf("SettingsOverlay blank spacer row present: query.Y=%d list.Y=%d", sq.view.Rect().Y, sa.overlay.list.Rect().Y)
 	}
 
 	// Selecting the long URL setting expands the note strip and keeps Shift+Down preview scrolling active.
