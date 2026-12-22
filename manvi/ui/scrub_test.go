@@ -26,6 +26,8 @@ func TestCleanText(t *testing.T) {
 		"plain":                                "plain",
 		"a " + key + " b":                      "a " + mark + " b",
 		"sk-ant-\r0123456789":                  mark,
+		"sk-ant-\r\u200d0123456789":            mark,
+		"sk-\rant-0123\u200d456789":            mark,
 		"s\u200dk-ant\ufe0f\u034f-0123456789!": mark + "!",
 		"sk-ant-\x1b0123456789":                `sk-ant-\e0123456789`,
 		mark + key + mark:                      mark + mark + mark,
@@ -49,6 +51,40 @@ func TestCleanText(t *testing.T) {
 	once := CleanText(own, text)
 	if got := CleanText(own, once); got != once || strings.Contains(strings.ReplaceAll(once, mark, ""), "redacted") {
 		t.Errorf("a key that is part of the mark: %q then %q", once, got)
+	}
+}
+
+// A character that vanishes must not hide a credential, whatever stands beside
+// it. One that is drawn as a marker breaks the value in plain sight; an unseen
+// one with it must not change that either.
+func TestCleanTextWithPairsInsideACredential(t *testing.T) {
+	const key, mark = "sk-ant-0123456789", credentials.Redacted
+	s := watching(t, key)
+	unseen := []string{
+		"\u200b", "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad", "\u200e", "\u200f", "\u061c",
+		"\u202a", "\u202c", "\u202e", "\u2066", "\u2069", "\ufe00", "\ufe0e", "\ufe0f", "\U000e0100", "\u034f",
+	}
+	for control, marker := range map[string]string{
+		"\r": "", "\b": `\b`, "\x1b": `\e`, "\x1b[31m": `\e[31m`, "\x1b]0;x\a": `\e]0;x\a`, "\x7f": `\x7f`, "\u009b": `\x9b`,
+	} {
+		for _, u := range unseen {
+			for _, in := range []string{
+				"sk-ant-" + control + u + "0123456789",
+				"sk-ant-" + u + control + "0123456789",
+				"sk-ant-" + u + control + u + "0123456789",
+				"sk-ant-" + control + u + control + "0123456789",
+				"sk-" + control + "ant-01" + u + "23456789",
+				"sk-" + u + "ant-01" + control + "23456789",
+			} {
+				got := CleanText(s, in)
+				if marker == "" && got != mark {
+					t.Errorf("%+q: got %+q, want %q", in, got, mark)
+				}
+				if strings.Contains(dropUnseen(got), key) || !strings.Contains(got, marker) {
+					t.Errorf("%+q: got %+q, want it marked with %q", in, got, marker)
+				}
+			}
+		}
 	}
 }
 

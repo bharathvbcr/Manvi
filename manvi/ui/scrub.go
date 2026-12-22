@@ -13,11 +13,15 @@ import (
 //
 // The scrub comes first because Sanitize expands a control character into a
 // visible marker, and a credential whose bytes were rewritten no longer matches
-// the value the scrubber watches. It comes again after because Sanitize also
-// deletes: a credential with a carriage return inside it matches only once that
-// is gone, and is whole from then on.
+// the value the scrubber watches. The carriage returns Sanitize would delete go
+// next, with a second scrub: a credential with one inside it matches only once
+// that is gone, and other unseen characters in it are still themselves, not yet
+// markers. It comes again last, for one that sanitizing itself spelled.
 func CleanText(s *credentials.Scrubber, text string) string {
 	scrubbed := ScrubText(s, text)
+	if strings.Contains(scrubbed, "\r") {
+		scrubbed = ScrubText(s, strings.ReplaceAll(scrubbed, "\r", ""))
+	}
 	clean := Sanitize(scrubbed)
 	if clean == scrubbed {
 		return clean
