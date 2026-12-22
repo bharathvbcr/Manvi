@@ -112,10 +112,12 @@ type inspectorCache struct {
 	thinkTheme   string
 	thinkUnicode bool
 	// thinkPrefix is the newline-terminated head of the reasoning text whose
-	// wrapped rows are already in thinkLines[:thinkPrefixCount], so a streamed
-	// delta only re-wraps the unterminated tail.
+	// rendered rows are already in thinkLines[:thinkPrefixCount], and thinkMD
+	// is the mdState checkpoint at the end of thinkPrefix so a streamed delta
+	// only re-renders the unterminated tail.
 	thinkPrefix      string
 	thinkPrefixCount int
+	thinkMD          mdState
 	thinkLines       []render.Line
 
 	diffEntry   int
@@ -333,11 +335,11 @@ func thoughtPlaceholder(e *Entry) string {
 	}
 }
 
-// thoughtsOf collects every reasoning entry from the transcript.
+// thoughtsOf collects every non-discarded reasoning entry from the transcript.
 func thoughtsOf(entries []*Entry) []*Entry {
 	var out []*Entry
 	for _, e := range entries {
-		if hasThoughtContent(e) {
+		if hasThoughtContent(e) && !e.discarded {
 			out = append(out, e)
 		}
 	}
@@ -793,27 +795,32 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 		return c.thinkLines
 	}
 	shown, rest := capRendered(cur.text())
-	committed, tail := "", shown
-	if nl := strings.LastIndexByte(shown, '\n'); nl >= 0 {
-		committed, tail = shown[:nl+1], shown[nl+1:]
-	}
+	textStyle := th.Muted().With(render.Italic)
 	if c.thinkEntry != cur ||
 		c.thinkWidth != width ||
 		c.thinkTheme != th.Name ||
 		c.thinkUnicode != th.Unicode ||
-		!strings.HasPrefix(committed, c.thinkPrefix) {
+		!strings.HasPrefix(shown, c.thinkPrefix) {
 		c.thinkPrefix = ""
 		c.thinkPrefixCount = 0
+		c.thinkMD = mdState{thought: true, plain: textStyle}
 		c.thinkLines = nil
 	}
-	textStyle := th.Muted().With(render.Italic)
-	if len(committed) > len(c.thinkPrefix) {
-		delta := committed[len(c.thinkPrefix) : len(committed)-1]
-		c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], render.WrapText(delta, width, textStyle)...)
-		c.thinkPrefix = committed
-		c.thinkPrefixCount = len(c.thinkLines)
+	var lines []render.Line
+	if shown == "" {
+		lines = []render.Line{}
+	} else {
+		if done := strings.LastIndexByte(shown, '\n') + 1; done > len(c.thinkPrefix) {
+			rows, consumed := c.thinkMD.blocks(nil, shown[len(c.thinkPrefix):done-1], th, width, true)
+			c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], rows...)
+			c.thinkPrefix = shown[:len(c.thinkPrefix)+consumed]
+			c.thinkPrefixCount = len(c.thinkLines)
+		}
+		tail := shown[len(c.thinkPrefix):]
+		md := c.thinkMD
+		tailLines, _ := md.blocks(nil, tail, th, width, false)
+		lines = append(c.thinkLines[:c.thinkPrefixCount], tailLines...)
 	}
-	lines := append(c.thinkLines[:c.thinkPrefixCount], render.WrapText(tail, width, textStyle)...)
 	if rest != "" {
 		lines = append(lines, render.WrapText(omittedMarker(rest), width, th.Subtle())...)
 	}
