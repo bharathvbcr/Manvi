@@ -1720,7 +1720,7 @@ func TestCancelledTurnPausesQueueAndRecordsNotice(t *testing.T) {
 		t.Fatalf("active-session queue-paused toast should be suppressed, got %q (%v)", notice, kind)
 	}
 	frame := bufferString(drawAt(a, 100, 30))
-	if !strings.Contains(frame, "queue paused — /queue send, /queue edit, or /queue clear") {
+	if !strings.Contains(frame, "queue paused: /queue send|edit|clear") {
 		t.Fatalf("expected paused queue header in rendered frame:\n%s", frame)
 	}
 
