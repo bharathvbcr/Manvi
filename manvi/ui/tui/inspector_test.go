@@ -207,4 +207,53 @@ func TestInspectorDiffsSingleFullFileWriteLabelAndNoInlineCopyButton(t *testing.
 	if !strings.Contains(frame, "Full-file write") {
 		t.Fatalf("TabDiffs missing cachedDiffLines full-file write notice:\n%s", frame)
 	}
+	if strings.Contains(frame, "─ diff ") || strings.Contains(frame, "- diff ") {
+		t.Fatalf("TabDiffs should not repeat hairline diff header:\n%s", frame)
+	}
+}
+
+func TestInspectorDiffsConsolidatesModeLabelAndSuppressesRepeatedHeader(t *testing.T) {
+	v := NewAgentView("S1", "session")
+	v.Apply(ui.Event{Kind: ui.KindSessionStart, Posture: "strict"})
+
+	patchArgs, _ := json.Marshal(map[string]any{
+		"path":                "pkg/foo.go",
+		"target_content":      "oldVal := 1\n",
+		"replacement_content": "newVal := 2\n",
+	})
+	v.Apply(ui.Event{Kind: ui.KindToolStart, CallID: "p1", Tool: "patch_file", Arguments: patchArgs})
+	v.Apply(ui.Event{Kind: ui.KindToolResult, CallID: "p1", Tool: "patch_file", Text: "ok"})
+
+	th := Dark()
+	th.Unicode = true
+	ins := NewInspector()
+	ins.Open = true
+	ins.Tab = TabDiffs
+
+	drawRect := render.Rect{X: 0, Y: 0, W: 70, H: 18}
+	buf := render.NewBuffer(70, 18)
+	ins.Draw(buf, drawRect, th, v, true)
+	frame := rectString(buf, drawRect)
+
+	if strings.Contains(frame, "─ diff ") {
+		t.Fatalf("TabDiffs repeated diff header rule:\n%s", frame)
+	}
+	// Mode label ("snippet lines") should be consolidated onto the selected file row,
+	// not rendered on its own standalone line.
+	foundConsolidated := false
+	for _, row := range strings.Split(frame, "\n") {
+		trimmed := strings.TrimSpace(row)
+		if trimmed == "snippet lines" {
+			t.Fatalf("TabDiffs still renders standalone mode label row:\n%s", frame)
+		}
+		if strings.Contains(row, "pkg/foo.go") && strings.Contains(row, "snippet lines") {
+			foundConsolidated = true
+		}
+	}
+	if !foundConsolidated {
+		t.Fatalf("TabDiffs did not consolidate 'snippet lines' into selected file row:\n%s", frame)
+	}
+	if !strings.Contains(frame, "- oldVal := 1") || !strings.Contains(frame, "+ newVal := 2") {
+		t.Fatalf("TabDiffs missing diff body lines:\n%s", frame)
+	}
 }

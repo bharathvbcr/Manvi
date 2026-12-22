@@ -191,30 +191,32 @@ func collectChangedSpans(toks []wordTok, matched []bool) []byteSpan {
 // th.Success / th.Danger on identifiers, punctuation, and spaces so diff
 // polarity remains clear across wrapped continuation rows while keywords,
 // strings, numbers, keys, and comments preserve syntax distinctions.
-func diffTokenStyle(tk tokenKind, diffKind byte, th Theme) render.Style {
+func diffTokenStyle(tk tokenKind, diffKind byte, th Theme, bg render.Color) render.Style {
+	code := codeTokenStyle(tk, th)
+	code.Bg = bg
 	if diffKind == ' ' {
-		return codeTokenStyle(tk, th)
+		return code
 	}
 	lineFg := th.Success
 	if diffKind == '-' {
 		lineFg = th.Danger
 	}
 	if th.monochrome() {
-		return codeTokenStyle(tk, th)
+		return code
 	}
 	switch tk {
 	case tokKeyword:
-		return render.Style{Fg: th.Info, Bg: th.Bg, Attrs: render.Bold}
+		return render.Style{Fg: th.Info, Bg: bg, Attrs: render.Bold}
 	case tokKey:
-		return render.Style{Fg: th.Info, Bg: th.Bg}
+		return render.Style{Fg: th.Info, Bg: bg}
 	case tokString:
-		return render.Style{Fg: th.FgMuted, Bg: th.Bg}
+		return render.Style{Fg: th.FgMuted, Bg: bg}
 	case tokNumber:
-		return render.Style{Fg: th.Accent, Bg: th.Bg}
+		return render.Style{Fg: th.Accent, Bg: bg}
 	case tokComment:
-		return render.Style{Fg: th.FgSubtle, Bg: th.Bg, Attrs: render.Italic}
+		return render.Style{Fg: th.FgSubtle, Bg: bg, Attrs: render.Italic}
 	default:
-		return render.Style{Fg: lineFg, Bg: th.Bg}
+		return render.Style{Fg: lineFg, Bg: bg}
 	}
 }
 
@@ -234,7 +236,7 @@ func intralineEmphasisStyle(base render.Style, diffKind byte, th Theme) render.S
 // renderDiffCodeLine lexes raw using lang and *st, applies diff-aware syntax
 // styling, and overlays intraline emphasis on any changed byte spans before
 // wrapping so emphasis persists across soft-wrapped continuation rows.
-func renderDiffCodeLine(raw string, lang string, diffKind byte, st *lexState, changed []byteSpan, th Theme) render.Line {
+func renderDiffCodeLine(raw string, lang string, diffKind byte, st *lexState, changed []byteSpan, th Theme, bg render.Color) render.Line {
 	if raw == "" {
 		return nil
 	}
@@ -251,7 +253,7 @@ func renderDiffCodeLine(raw string, lang string, diffKind byte, st *lexState, ch
 	ci := 0
 	for _, tk := range toks {
 		pos := tk.start
-		base := diffTokenStyle(tk.kind, diffKind, th)
+		base := diffTokenStyle(tk.kind, diffKind, th, bg)
 		for pos < tk.end {
 			for ci < len(changed) && changed[ci].end <= pos {
 				ci++
