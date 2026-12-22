@@ -610,6 +610,11 @@ func (a *App) Dispatch(act Action) []Effect {
 		}
 		return nil
 
+	case ActionCopyResult:
+		msg, status := formatCopyResultNotice(t)
+		a.setNotice(msg, status)
+		return nil
+
 	case ActionPaste:
 		if a.approvalInert() {
 			return nil
@@ -676,8 +681,7 @@ func (a *App) Dispatch(act Action) []Effect {
 				if lines != 1 {
 					unit = "lines"
 				}
-				a.setNotice("copied "+itoa(lines)+" "+unit+" ("+itoa(len(text))+" bytes)", StatusInfo)
-				return []Effect{EffectCopy{Text: text}}
+				return []Effect{EffectCopy{Text: text, Label: itoa(lines) + " " + unit}}
 			}
 		}
 		return nil

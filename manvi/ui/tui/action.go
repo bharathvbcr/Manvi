@@ -106,6 +106,16 @@ type (
 		Text      string
 		Status    StatusKind
 	}
+	// ActionCopyResult reports the outcome of an EffectCopy after the native
+	// clipboard tool or OSC 52 transport completes.
+	ActionCopyResult struct {
+		Label           string
+		Bytes           int
+		Backend         string
+		Truncated       bool
+		TmuxPassthrough bool
+		Err             error
+	}
 )
 
 func (ActionKey) action()             {}
@@ -126,6 +136,7 @@ func (ActionLiveUsage) action()       {}
 func (ActionTurnEnded) action()       {}
 func (ActionSessionAdded) action()    {}
 func (ActionNotice) action()          {}
+func (ActionCopyResult) action()      {}
 
 // Effect is work that must happen off the loop.
 //
@@ -162,7 +173,10 @@ type (
 	// EffectCloseSession ends one.
 	EffectCloseSession struct{ SessionID string }
 	// EffectCopy puts text on the system clipboard.
-	EffectCopy struct{ Text string }
+	EffectCopy struct {
+		Text  string
+		Label string
+	}
 	// EffectPasteClipboard reads text from the local system clipboard and
 	// delivers it back as an ActionPaste.
 	EffectPasteClipboard struct{}

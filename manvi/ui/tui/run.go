@@ -587,7 +587,7 @@ func (r *Runner) apply(ctx context.Context, act Action) {
 		}
 		return
 	case actionClipboardFallback:
-		r.emitOSC52(t.Text, os.Getenv)
+		r.emitOSC52(t.Text, t.Label, os.Getenv)
 		return
 	case actionEditorDone:
 		r.ttyPaused = false
@@ -1023,7 +1023,7 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 		}()
 
 	case EffectCopy:
-		r.copyToClipboard(ctx, t.Text)
+		r.copyToClipboard(ctx, t.Text, t.Label)
 
 	case EffectPasteClipboard:
 		go func() {
@@ -1218,13 +1218,16 @@ func (r *Runner) reportPanics() {
 	}
 }
 
-// osc52Limit bounds a clipboard write. Terminals cap the sequence and several
-// truncate silently, so the cap is applied here where it can be reported.
-const osc52Limit = 96 * 1024
+// osc52Limit bounds a raw UTF-8 clipboard write so base64 encoding plus OSC 52
+// framing fits within the common 100,000-byte terminal cap.
+const osc52Limit = 74994
 
 // actionClipboardFallback triggers OSC 52 on the UI loop when native OS
 // clipboard copy fails or is unavailable.
-type actionClipboardFallback struct{ Text string }
+type actionClipboardFallback struct {
+	Text  string
+	Label string
+}
 
 func (actionClipboardFallback) action() {}
 
@@ -1242,56 +1245,81 @@ func (actionEditorDone) action() {}
 // copyToClipboard writes the selection to the clipboard.
 //
 // In a live local terminal (not over SSH), it runs the native OS clipboard
-// tool (pbcopy / wl-copy / xclip / xsel) off-loop so the UI never blocks and
-// selections over 96KB are not overwritten by a truncated OSC 52 sequence. When
-// running remotely over SSH or when native copy fails, it falls back to OSC 52
-// (wrapped in tmux/screen DCS passthrough when nested).
-func (r *Runner) copyToClipboard(ctx context.Context, text string) {
-	r.copyToClipboardWith(ctx, text, os.Getenv, writeNativeClipboard)
+// tool (pbcopy / wl-copy / xclip / xsel / clip.exe) off-loop so the UI never
+// blocks and selections larger than osc52Limit are not overwritten by a
+// truncated OSC 52 sequence. When running remotely over SSH or when native
+// copy fails, it falls back to OSC 52 (wrapped in tmux/screen DCS passthrough
+// when nested).
+func (r *Runner) copyToClipboard(ctx context.Context, text, label string) {
+	r.copyToClipboardWith(ctx, text, label, os.Getenv, writeNativeClipboard)
 }
 
 func (r *Runner) copyToClipboardWith(
 	ctx context.Context,
-	text string,
+	text, label string,
 	getenv func(string) string,
 	writeNative func(context.Context, string, func(string) string) (string, error),
 ) {
 	if r.term == nil {
+		r.loopPost(ActionCopyResult{
+			Label: label,
+			Err:   errors.New("terminal unavailable"),
+		})
 		return
 	}
 	if !r.term.Started() || isRemoteSession(getenv) {
-		r.emitOSC52(text, getenv)
+		r.emitOSC52(text, label, getenv)
 		return
 	}
 	go func() {
-		if _, err := writeNative(ctx, text, getenv); err == nil {
+		if backend, err := writeNative(ctx, text, getenv); err == nil {
+			r.post(ActionCopyResult{
+				Label:   label,
+				Bytes:   len(text),
+				Backend: backend,
+			})
 			return
 		}
-		r.post(actionClipboardFallback{Text: text})
+		r.post(actionClipboardFallback{Text: text, Label: label})
 	}()
 }
 
-func (r *Runner) emitOSC52(text string, getenv func(string) string) {
-	if r.ttyPaused || r.term == nil {
+func (r *Runner) emitOSC52(text, label string, getenv func(string) string) {
+	if r.ttyPaused {
+		r.loopPost(ActionCopyResult{
+			Label:   label,
+			Backend: "osc52",
+			Err:     errors.New("terminal is paused"),
+		})
+		return
+	}
+	if r.term == nil || r.term.Out() == nil {
+		r.loopPost(ActionCopyResult{
+			Label:   label,
+			Backend: "osc52",
+			Err:     errors.New("terminal output unavailable"),
+		})
 		return
 	}
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	seq, truncated := osc52Sequence(text, getenv)
-	if out := r.term.Out(); out != nil { // Out is a true nil interface when the terminal has no file
-		_, _ = io.WriteString(out, seq)
-	}
-	// The painter believes it owns the screen, and this wrote past it.
-	if r.painter != nil {
-		r.painter.Invalidate()
-	}
-	if truncated {
-		r.loopPost(ActionNotice{
-			Text:   "copied the first 96KB — the selection was larger",
-			Status: StatusWarn,
+	seq, copiedBytes, truncated, tmuxPassthrough := osc52Encode(text, getenv)
+	if _, err := io.WriteString(r.term.Out(), seq); err != nil {
+		r.loopPost(ActionCopyResult{
+			Label:   label,
+			Backend: "osc52",
+			Err:     err,
 		})
+		return
 	}
+	r.loopPost(ActionCopyResult{
+		Label:           label,
+		Bytes:           copiedBytes,
+		Backend:         "osc52",
+		Truncated:       truncated,
+		TmuxPassthrough: tmuxPassthrough,
+	})
 }
 
 // newAppFor builds the App and tells it what the terminal can do.
