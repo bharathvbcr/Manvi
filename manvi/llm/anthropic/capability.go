@@ -182,6 +182,9 @@ var alwaysThinking = map[string]bool{
 	"claude-sonnet-5-5": true,
 }
 
+// served is the catalogue above and whatever a host declared (DeclareModel).
+var served = &llm.Served{Adapter: Name, Shipped: catalogue}
+
 // Capability returns the descriptor for a model, or false when this adapter
 // does not serve it. An unknown model is never given a permissive default.
 //
@@ -189,13 +192,18 @@ var alwaysThinking = map[string]bool{
 // checks, so the descriptor says so and a caller reads that rather than
 // learning it from the refusal.
 func Capability(model string) (llm.Capability, bool) {
-	c, ok := catalogue.Lookup(model)
+	c, ok := served.Lookup(model)
 	c.RejectsSampling = ok
 	return c, ok
 }
 
-// Models lists every model this adapter serves.
-func Models() []string { return catalogue.Models() }
+// DeclareModel adds a model a host read from the provider's own list to what
+// this adapter serves, for the life of the process. The shipped catalogue wins
+// for a model it lists (llm.Served).
+func DeclareModel(c llm.Capability) error { return served.Declare(c) }
+
+// Models lists every model this adapter serves, declared ones included.
+func Models() []string { return served.Models() }
 
 // ValidateThinking reports why a thinking configuration is not serviceable.
 //
@@ -232,7 +240,7 @@ var RemovedParameters = []string{"temperature", "top_p", "top_k"}
 // ValidateRequest checks an assembled request against everything this adapter
 // knows will fail, before it is sent.
 func ValidateRequest(req llm.Request, mode ThinkingMode) error {
-	if err := catalogue.Validate("anthropic", req); err != nil {
+	if err := served.Validate(req); err != nil {
 		return err
 	}
 	if req.Temperature != nil {

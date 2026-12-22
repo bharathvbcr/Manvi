@@ -210,16 +210,24 @@ var catalogue = llm.Catalogue{
 // through in the hope that the provider accepts it.
 var thinkingLevels = []string{"low", "medium", "high"}
 
+// served is the catalogue above and whatever a host declared (DeclareModel).
+var served = &llm.Served{Adapter: Name, Shipped: catalogue}
+
 // Capability returns the descriptor for a model, or false when this adapter
 // does not serve it.
-func Capability(model string) (llm.Capability, bool) { return catalogue.Lookup(model) }
+func Capability(model string) (llm.Capability, bool) { return served.Lookup(model) }
 
-// Models lists every model this adapter serves.
-func Models() []string { return catalogue.Models() }
+// DeclareModel adds a model a host read from the provider's own list to what
+// this adapter serves, for the life of the process. The shipped catalogue wins
+// for a model it lists (llm.Served).
+func DeclareModel(c llm.Capability) error { return served.Declare(c) }
+
+// Models lists every model this adapter serves, declared ones included.
+func Models() []string { return served.Models() }
 
 // ValidateRequest checks an assembled request before it is sent.
 func ValidateRequest(req llm.Request) error {
-	return catalogue.Validate("gemini", req)
+	return served.Validate(req)
 }
 
 // ReplayableOn reports whether adapter state produced by one model can be sent
