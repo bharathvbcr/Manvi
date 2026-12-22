@@ -269,6 +269,7 @@ under **Unreleased** in the same commit as the code.
 - [cli, serve] The host-load file Manvi hands to forge-route is written in the format forge-route and Manvi read. It lacked its `kind`, so every reader rejected it.
 - [cli, serve] A credential scrubber that is dropped without being closed gives its locked memory back, and running out of locked memory now frees unused credentials before a new one is refused. On Linux, where the default limit is 8 MiB, a long session could reach the limit with credentials nothing used any more.
 - [cli, serve] Setting `MANVI_BWRAP_PATH`, `MANVI_PASTA_PATH`, `MANVI_ALLOW_UNLOCKED_CREDENTIALS`, `MANVI_RELAY_URL`, `MANVI_RELAY_WORKER_SECRET`, `MANVI_MIRROR_ROOT` or `MANVI_GIT_CLONE_BASE_URL` no longer stops Manvi at startup as an unknown setting.
+- [cli] The TUI removes known credentials from the text it draws, not only from the text it receives. A reply that spelled one with markup, character references or invisible characters inside it, or that was streamed with one cut between two pieces, showed it in full. A credential with a carriage return inside it is now removed everywhere text is prepared for a terminal.
 
 ---
 
