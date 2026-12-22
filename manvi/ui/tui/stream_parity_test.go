@@ -123,7 +123,7 @@ func rs(cps ...rune) string { return string(cps) }
 
 func wholeLines(e *Entry, th Theme, width int) []render.Line {
 	fresh := &Entry{Event: e.Event, Folded: e.Folded, Foldable: e.Foldable, whole: true,
-		live: e.live, until: e.until, foldSet: e.foldSet,
+		live: e.live, until: e.until, foldSet: e.foldSet, secrets: e.secrets,
 		call: e.call, absorbed: e.absorbed, under: e.under, result: e.result}
 	fresh.Body.WriteString(e.Body.String())
 	return fresh.Lines(th, width)
