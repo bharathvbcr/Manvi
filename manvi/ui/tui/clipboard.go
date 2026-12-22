@@ -403,7 +403,7 @@ func parseClipboardImageBytes(data []byte, truncated bool) (*ui.ImageAttachment,
 	}
 	media, w, h, err := ui.ValidateImageBytes(data)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", errClipboardImageInvalid, err)
+		return nil, fmt.Errorf("%w: %w", errClipboardImageInvalid, err)
 	}
 	return &ui.ImageAttachment{
 		MediaType: media,

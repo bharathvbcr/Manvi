@@ -99,12 +99,15 @@ func TestAttachCommandAndActionPasteImageSubmit(t *testing.T) {
 	host := &stubHost{}
 	a := NewApp(PickThemeFor(render.TrueColor, true, false), host)
 	a.Theme.WorkspaceRoot = dir
-	a.AddSession("S1", "main")
+	v := a.AddSession("S1", "main")
+	if v == nil {
+		t.Fatal("expected session view")
+	}
 
 	// /attach with a non-image file shows a clear warning without crashing.
-	a.Current().Prompt.SetValue("/attach notes.txt")
+	v.Prompt.SetValue("/attach notes.txt")
 	a.Dispatch(ActionKey{Binding: "enter"})
-	if len(a.Current().Prompt.InspectImages()) != 0 {
+	if len(v.Prompt.InspectImages()) != 0 {
 		t.Fatal("non-image file was unexpectedly attached")
 	}
 	if !strings.Contains(a.notice, "cannot attach image") {
@@ -112,10 +115,10 @@ func TestAttachCommandAndActionPasteImageSubmit(t *testing.T) {
 	}
 
 	// /attach with a valid PNG adds an image chip.
-	a.Current().Prompt.SetValue("/attach bug.png")
+	v.Prompt.SetValue("/attach bug.png")
 	a.Dispatch(ActionKey{Binding: "enter"})
-	if len(a.Current().Prompt.InspectImages()) != 1 {
-		t.Fatalf("expected 1 image chip after /attach, got %d", len(a.Current().Prompt.InspectImages()))
+	if len(v.Prompt.InspectImages()) != 1 {
+		t.Fatalf("expected 1 image chip after /attach, got %d", len(v.Prompt.InspectImages()))
 	}
 
 	// Pasting another PNG via ActionPasteImage adds a second chip.
@@ -127,12 +130,12 @@ func TestAttachCommandAndActionPasteImageSubmit(t *testing.T) {
 		Source:    "clipboard.png",
 		Data:      pngBytes,
 	}})
-	if len(a.Current().Prompt.InspectImages()) != 2 {
-		t.Fatalf("expected 2 image chips after clipboard paste, got %d", len(a.Current().Prompt.InspectImages()))
+	if len(v.Prompt.InspectImages()) != 2 {
+		t.Fatalf("expected 2 image chips after clipboard paste, got %d", len(v.Prompt.InspectImages()))
 	}
 
 	// Submitting sends both llm.ImageBlock items in EffectSubmit.
-	a.Current().Prompt.InsertString("analyze these")
+	v.Prompt.InsertString("analyze these")
 	effects := a.Dispatch(ActionKey{Binding: "enter"})
 	if len(effects) != 1 {
 		t.Fatalf("got %d effects, want 1", len(effects))
@@ -182,8 +185,10 @@ func TestTranscriptMultimodalAndLocalMarkdownImages(t *testing.T) {
 
 	host := &stubHost{}
 	a := NewApp(th, host)
-	a.AddSession("S1", "main")
-	v := a.Current()
+	v := a.AddSession("S1", "main")
+	if v == nil {
+		t.Fatal("expected session view")
+	}
 
 	// Multimodal tool result displays text + metadata header + half-block + Kitty placement.
 	v.Apply(ui.Event{

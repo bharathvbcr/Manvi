@@ -218,6 +218,9 @@ func (p *Prompt) sortedImageChips() []string {
 }
 
 func (p *Prompt) forgetAbsentImages(text string) {
+	if p == nil {
+		return
+	}
 	for chip := range p.images {
 		if !strings.Contains(text, chip) {
 			delete(p.images, chip)

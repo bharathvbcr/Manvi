@@ -154,9 +154,9 @@ func sampleBoxColor(img image.Image, bounds image.Rectangle, dx, dy, dstW, dstH 
 			if a < 255 {
 				alpha := uint64(a)
 				inv := 255 - alpha
-				r = uint8((uint64(r)*alpha + uint64(bgR)*inv) / 255)
-				g = uint8((uint64(g)*alpha + uint64(bgG)*inv) / 255)
-				b = uint8((uint64(b)*alpha + uint64(bgB)*inv) / 255)
+				r = clampUint8((uint64(r)*alpha + uint64(bgR)*inv) / 255)
+				g = clampUint8((uint64(g)*alpha + uint64(bgG)*inv) / 255)
+				b = clampUint8((uint64(b)*alpha + uint64(bgB)*inv) / 255)
 			}
 			sumR += uint64(r)
 			sumG += uint64(g)
@@ -167,7 +167,14 @@ func sampleBoxColor(img image.Image, bounds image.Rectangle, dx, dy, dstW, dstH 
 	if count == 0 {
 		return RGB(bgR, bgG, bgB)
 	}
-	return RGB(uint8(sumR/count), uint8(sumG/count), uint8(sumB/count))
+	return RGB(clampUint8(sumR/count), clampUint8(sumG/count), clampUint8(sumB/count))
+}
+
+func clampUint8(v uint64) uint8 {
+	if v > 255 {
+		return 255
+	}
+	return byte(v)
 }
 
 func rgba8(c color.Color) (r, g, b, a uint8) {
@@ -176,12 +183,12 @@ func rgba8(c color.Color) (r, g, b, a uint8) {
 		return 0, 0, 0, 0
 	}
 	if a16 == 0xffff {
-		return uint8(r16 >> 8), uint8(g16 >> 8), uint8(b16 >> 8), 255
+		return clampUint8(uint64(r16 >> 8)), clampUint8(uint64(g16 >> 8)), clampUint8(uint64(b16 >> 8)), 255
 	}
 	// Un-premultiply so alpha compositing over terminal bg is accurate.
-	a = uint8(a16 >> 8)
-	r = uint8((r16 * 0xff) / a16)
-	g = uint8((g16 * 0xff) / a16)
-	b = uint8((b16 * 0xff) / a16)
+	a = clampUint8(uint64(a16 >> 8))
+	r = clampUint8(uint64((r16 * 0xff) / a16))
+	g = clampUint8(uint64((g16 * 0xff) / a16))
+	b = clampUint8(uint64((b16 * 0xff) / a16))
 	return r, g, b, a
 }
