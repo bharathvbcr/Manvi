@@ -507,6 +507,8 @@ accepted or a registry builder does not link the declarations.
 | `MANVI_FOOTPRINT_SUMMARY` | `verify.yml`, every leg | File `scripts/check-footprint-perf.sh` writes its Markdown summary to. |
 | `MANVI_ERGONOMICS_CLI` | `verify.yml`, bench leg | The DevCouncil ergonomics CLI `verify.sh` uses for the replay ergonomics gate. |
 | `MANVI_SERVE_DOCS_OUT`, `MANVI_UPDATE_SERVE_DOCS` | `verify.sh` | Where the serve host-plane doc generator's test writes, and whether it rewrites the committed doc. |
+| `MANVI_CONSUMER_DEVCOUNCIL`, `MANVI_CONSUMER_GITPULSE` | `scripts/check-consumers.sh` | Optional checkouts of those consumers to build against this tree (default: the sibling directory of that name). |
+| `MANVI_DIR` | `scripts/coherence-replay-ci.sh` | This checkout, handed to forge-sched's replay script. |
 | `MANVI_ARTIFACT_NAME`, `MANVI_BINARY_SHA256`, `MANVI_BINARY_URL`, `MANVI_CONSUMER_DISPATCH_TOKEN`, `MANVI_RUN_ATTEMPT`, `MANVI_RUN_ID` | `release.yml`, `release-consumer-gate.sh` | The release run and the candidate binary it hands to the consumer gate. |
 
 <!-- BEGIN GENERATED: flag-catalog -->
