@@ -269,3 +269,157 @@ func TestChromePolicyInspectorToggleAndDiagnostics(t *testing.T) {
 		t.Fatalf("StatusBlock was suppressed: (%q, %v)", notice, kind)
 	}
 }
+
+func TestChromePolicyQueueStatusSuppressionAndFallbacks(t *testing.T) {
+	t.Run("active_session_busy_submit_suppressed_when_queue_header_visible", func(t *testing.T) {
+		a, _ := newTestApp()
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		a.notice = ""
+		a.noticeKind = StatusNeutral
+
+		typeText(a, "queued follow up")
+		key(a, "enter")
+
+		if got := a.Current().Queued(); len(got) != 1 || got[0] != "queued follow up" {
+			t.Fatalf("queued prompts = %v, want [queued follow up]", got)
+		}
+		if notice, _ := a.Notice(); notice != "" {
+			t.Fatalf("expected active-session busy queue toast to be suppressed, got %q", notice)
+		}
+		frame := bufferString(drawAt(a, 100, 30))
+		if !strings.Contains(frame, "queued (sends after turn)") {
+			t.Fatalf("expected shortened busy queue header in frame:\n%s", frame)
+		}
+	})
+
+	t.Run("bare_queue_command_suppressed_when_queue_header_visible", func(t *testing.T) {
+		a, _ := newTestApp()
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		a.Current().Queue("first item")
+		a.notice = ""
+		a.noticeKind = StatusNeutral
+
+		typeText(a, "/queue")
+		key(a, "enter")
+		if notice, _ := a.Notice(); notice != "" {
+			t.Fatalf("expected bare /queue status toast to be suppressed while busy, got %q", notice)
+		}
+
+		// When paused while busy, bare /queue routes through TopicQueuePaused and is also suppressed.
+		a.Current().SetQueuePaused(true)
+		a.notice = ""
+		typeText(a, "/queue")
+		key(a, "enter")
+		if notice, _ := a.Notice(); notice != "" {
+			t.Fatalf("expected bare /queue paused toast to be suppressed when queue header is visible, got %q", notice)
+		}
+	})
+
+	t.Run("short_viewport_emits_fallback_queue_status", func(t *testing.T) {
+		a, _ := newTestApp()
+		_ = drawAt(a, 100, 30)
+		// Resize to a short terminal WITHOUT calling Draw.
+		a.Dispatch(ActionResize{W: 80, H: 6})
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		a.notice = ""
+		a.noticeKind = StatusNeutral
+
+		typeText(a, "short viewport follow up")
+		key(a, "enter")
+		notice, kind := a.Notice()
+		if kind != StatusInfo || !strings.Contains(notice, "queued") {
+			t.Fatalf("short viewport busy submit: got (%q, %v), want StatusInfo fallback", notice, kind)
+		}
+
+		// Bare /queue also emits fallback on short viewport.
+		a.notice = ""
+		typeText(a, "/queue")
+		key(a, "enter")
+		notice, kind = a.Notice()
+		if kind != StatusInfo || !strings.Contains(notice, "queued") {
+			t.Fatalf("short viewport bare /queue: got (%q, %v), want StatusInfo fallback", notice, kind)
+		}
+	})
+
+	t.Run("dashboard_mode_emits_fallback_queue_status", func(t *testing.T) {
+		a, _ := newTestApp()
+		a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+		a.Current().Queue("dashboard item")
+		a.mode = ModeDashboard
+		a.notice = ""
+		a.noticeKind = StatusNeutral
+
+		a.emitNotice(TopicQueueStatus, "1 queued", StatusInfo)
+		notice, kind := a.Notice()
+		if kind != StatusInfo || notice != "1 queued" {
+			t.Fatalf("dashboard mode TopicQueueStatus: got (%q, %v), want ('1 queued', StatusInfo)", notice, kind)
+		}
+	})
+
+	t.Run("diagnostics_warnings_and_blocks_never_suppressed", func(t *testing.T) {
+		a, _ := newTestApp()
+		a.Dispatch(ActionResize{W: 120, H: 30})
+		a.Current().Queue("item")
+
+		a.emitNotice(TopicQueueStatus, "queue warning", StatusWarn)
+		if notice, kind := a.Notice(); notice != "queue warning" || kind != StatusWarn {
+			t.Fatalf("TopicQueueStatus StatusWarn was suppressed: (%q, %v)", notice, kind)
+		}
+
+		a.emitNotice(TopicQueueStatus, "queue blocked", StatusBlock)
+		if notice, kind := a.Notice(); notice != "queue blocked" || kind != StatusBlock {
+			t.Fatalf("TopicQueueStatus StatusBlock was suppressed: (%q, %v)", notice, kind)
+		}
+
+		a.emitNotice(TopicDiagnostic, "diagnostic message", StatusInfo)
+		if notice, kind := a.Notice(); notice != "diagnostic message" || kind != StatusInfo {
+			t.Fatalf("TopicDiagnostic was suppressed: (%q, %v)", notice, kind)
+		}
+	})
+}
+
+func TestTrimmedToggleAndInspectorFallbackCopy(t *testing.T) {
+	a, _ := newTestApp()
+
+	a.setMultiline(true)
+	if notice, _ := a.Notice(); notice != "multiline on" {
+		t.Fatalf("setMultiline(true) notice = %q, want %q", notice, "multiline on")
+	}
+	a.setMultiline(false)
+	if notice, _ := a.Notice(); notice != "multiline off" {
+		t.Fatalf("setMultiline(false) notice = %q, want %q", notice, "multiline off")
+	}
+
+	a.setStackWork(true)
+	if notice, _ := a.Notice(); notice != "work: stacked" {
+		t.Fatalf("setStackWork(true) notice = %q, want %q", notice, "work: stacked")
+	}
+	a.setStackWork(false)
+	if notice, _ := a.Notice(); notice != "work: expanded" {
+		t.Fatalf("setStackWork(false) notice = %q, want %q", notice, "work: expanded")
+	}
+
+	a.setTranscriptVerbosity(true)
+	if notice, _ := a.Notice(); notice != "transcript: verbose" {
+		t.Fatalf("setTranscriptVerbosity(true) notice = %q, want %q", notice, "transcript: verbose")
+	}
+	a.setTranscriptVerbosity(false)
+	if notice, _ := a.Notice(); notice != "transcript: quiet" {
+		t.Fatalf("setTranscriptVerbosity(false) notice = %q, want %q", notice, "transcript: quiet")
+	}
+
+	// Short modal viewport fallback copy.
+	a.Dispatch(ActionResize{W: 80, H: 4})
+	a.setInspector(true)
+	if notice, _ := a.Notice(); notice != "inspector modal open" {
+		t.Fatalf("short modal setInspector(true) notice = %q, want %q", notice, "inspector modal open")
+	}
+
+	// Dashboard mode wide drawer fallback copy.
+	a.mode = ModeDashboard
+	a.Dispatch(ActionResize{W: 130, H: 30})
+	a.setInspector(true)
+	if notice, _ := a.Notice(); notice != "inspector open" {
+		t.Fatalf("wide fallback setInspector(true) notice = %q, want %q", notice, "inspector open")
+	}
+}
