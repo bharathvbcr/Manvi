@@ -149,6 +149,8 @@ python3 bench/claim_verify/extract_session_corpus.py --verify bench/claim_verify
 python3 bench/claim_verify/run_study.py --corpus bench/claim_verify/real_transcript_corpus.json --repeats 15
 ```
 
+The `multiturn-*.jsonl` logs in this corpus are synthetic: they were generated, not recorded from a run, and no model produced them. Their entries are marked `provenance.synthetic`.
+
 Measured over 24 session-log-verified trajectories (10 truthful, 14 hallucinated across all 5 categories; 15 repeats per arm; 0 network calls; `$0.00` paid API spend):
 
 | Arm | Precision | Recall | F1 | FPR | Median / call (ms) | p95 / call (ms) |

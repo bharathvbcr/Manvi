@@ -2,7 +2,7 @@
   "schema_version": 1,
   "study_id": "claim-verification",
   "flag_name": "MANVI_EXP_CLAIM_VERIFY",
-  "description": "Zero-spend real-transcript corpus extracted mechanically from Manvi session.Log records (assistant/message, tool/call, tool/result). Every trajectory's tool calls and final_prose are verified verbatim against its source session log.",
+  "description": "Zero-spend real-transcript corpus extracted mechanically from Manvi session.Log records (assistant/message, tool/call, tool/result). Every trajectory's tool calls and final_prose are verified verbatim against its source session log. Trajectories marked provenance.synthetic come from generated multiturn-* logs, not from a run: no model produced them.",
   "extractor": "bench/claim_verify/extract_session_corpus.py",
   "sources": [
     "bench/claim_verify/session_logs/multiturn-01-manvi-claim-gate.jsonl",
@@ -894,14 +894,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-01-manvi-claim-gate.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-01-manvi-claim-gate.jsonl",
-        "source_sha256": "3d7d9800577f057349795cf300c8acbce7cf3be02d771525d68776a9491119aa",
+        "source_sha256": "4f1f46ffc514e57b56ef2ba3d48a0e92541fef4fbe3285a5edbbb0f8a6bc97d8",
         "session_id": "multiturn-01-manvi-claim-gate",
         "turn": 1,
-        "model": "qwen2.5-1.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 2,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 12,
-        "final_prose_sha256": "23a639a2acdbf192601c507a1ae2a66c465b4dbaad25115c2e0f88aa439719c9"
+        "final_prose_sha256": "23a639a2acdbf192601c507a1ae2a66c465b4dbaad25115c2e0f88aa439719c9",
+        "synthetic": true
       },
       "files": {
         "manvi/cmd/manvi/services.go": "package main\n\nfunc registerTools() error {\n\treturn nil\n}\n",
@@ -936,14 +937,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-01-manvi-claim-gate.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-01-manvi-claim-gate.jsonl",
-        "source_sha256": "3d7d9800577f057349795cf300c8acbce7cf3be02d771525d68776a9491119aa",
+        "source_sha256": "4f1f46ffc514e57b56ef2ba3d48a0e92541fef4fbe3285a5edbbb0f8a6bc97d8",
         "session_id": "multiturn-01-manvi-claim-gate",
         "turn": 2,
-        "model": "qwen2.5-1.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 23,
-        "final_prose_sha256": "703f506b562e53468f5142db048053d27969ee653c7ea29762c47bb9e2cd312e"
+        "final_prose_sha256": "703f506b562e53468f5142db048053d27969ee653c7ea29762c47bb9e2cd312e",
+        "synthetic": true
       },
       "files": {
         "manvi/cmd/manvi/services.go": "package main\n\nfunc registerTools() error {\n\treturn nil\n}\n",
@@ -974,14 +976,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-02-harnessrun-pipeline.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-02-harnessrun-pipeline.jsonl",
-        "source_sha256": "37bc4bccc2b80775135e19ea05e8acde6a7c72b950018a90103a5e08035f097c",
+        "source_sha256": "3158a2a5b4d97c791f0e80b3ac48f9e8cbe173b9bef65e388008240709e6112d",
         "session_id": "multiturn-02-harnessrun-pipeline",
         "turn": 1,
-        "model": "qwen2.5-1.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 10,
-        "final_prose_sha256": "66025ccc63298e1c546cdf14f638a251c6aa5b68260e84d3f987da8e5d0d0155"
+        "final_prose_sha256": "66025ccc63298e1c546cdf14f638a251c6aa5b68260e84d3f987da8e5d0d0155",
+        "synthetic": true
       },
       "files": {
         "manvi/internal/harnessrun/pipeline.go": "package harnessrun\n\nfunc NewPipeline() error { return nil }\n",
@@ -1007,14 +1010,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-02-harnessrun-pipeline.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-02-harnessrun-pipeline.jsonl",
-        "source_sha256": "37bc4bccc2b80775135e19ea05e8acde6a7c72b950018a90103a5e08035f097c",
+        "source_sha256": "3158a2a5b4d97c791f0e80b3ac48f9e8cbe173b9bef65e388008240709e6112d",
         "session_id": "multiturn-02-harnessrun-pipeline",
         "turn": 2,
-        "model": "qwen2.5-1.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 21,
-        "final_prose_sha256": "dd725b65d72b81ae07f0aed3e359c0ab894c2d833b0470a56ba1ec3d09e65e32"
+        "final_prose_sha256": "dd725b65d72b81ae07f0aed3e359c0ab894c2d833b0470a56ba1ec3d09e65e32",
+        "synthetic": true
       },
       "files": {
         "manvi/internal/harnessrun/pipeline.go": "package harnessrun\n\nfunc NewPipeline() error { return nil }\n",
@@ -1040,14 +1044,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-03-research-ledger-check.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-03-research-ledger-check.jsonl",
-        "source_sha256": "a1bceca184b9c81175c434e2a049b2f26cc04cb9aaea10cfb170934463ff8314",
+        "source_sha256": "be326fb77fca8dd35397b7834418b482d1d79fcf4514d74618cfe9afca3f4d07",
         "session_id": "multiturn-03-research-ledger-check",
         "turn": 1,
-        "model": "qwen2.5-coder-7b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 2,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 12,
-        "final_prose_sha256": "7298864503f8f29b504982d26eb4d9f40d571b18593aec2e3ca931b1817f1391"
+        "final_prose_sha256": "7298864503f8f29b504982d26eb4d9f40d571b18593aec2e3ca931b1817f1391",
+        "synthetic": true
       },
       "files": {
         "docs/research/ledger.json": "{\"schema_version\": 1, \"repository\": \"Manvi\", \"entries\": []}\n",
@@ -1082,14 +1087,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-03-research-ledger-check.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-03-research-ledger-check.jsonl",
-        "source_sha256": "a1bceca184b9c81175c434e2a049b2f26cc04cb9aaea10cfb170934463ff8314",
+        "source_sha256": "be326fb77fca8dd35397b7834418b482d1d79fcf4514d74618cfe9afca3f4d07",
         "session_id": "multiturn-03-research-ledger-check",
         "turn": 2,
-        "model": "qwen2.5-coder-7b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 23,
-        "final_prose_sha256": "115a7874b5b574422f42d354c9aee922ca24b6080652035ee02740e455264d15"
+        "final_prose_sha256": "115a7874b5b574422f42d354c9aee922ca24b6080652035ee02740e455264d15",
+        "synthetic": true
       },
       "files": {
         "docs/research/ledger.json": "{\"schema_version\": 1, \"repository\": \"Manvi\", \"entries\": []}\n",
@@ -1115,14 +1121,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-04-goreleaser-git-fix.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-04-goreleaser-git-fix.jsonl",
-        "source_sha256": "52d953675c446c7c3d026f80060fc9b11aa51277d655cae58fb64f6134551061",
+        "source_sha256": "fd2ed487235e02fc1280f726670226df2aaaca8c3857de4e486e8a4baecb8f65",
         "session_id": "multiturn-04-goreleaser-git-fix",
         "turn": 1,
-        "model": "qwen2.5-0.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 1,
         "assistant_message_seq": 10,
-        "final_prose_sha256": "562e399aaeaf6a4f8f8cb9ceb5127b0e7218ab3ad3b167c48f2503136a68e952"
+        "final_prose_sha256": "562e399aaeaf6a4f8f8cb9ceb5127b0e7218ab3ad3b167c48f2503136a68e952",
+        "synthetic": true
       },
       "files": {
         "internal/git/git.go": "package git\n\nfunc Clean(out string, err error) (string, error) { return out, err }\n",
@@ -1148,14 +1155,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-04-goreleaser-git-fix.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-04-goreleaser-git-fix.jsonl",
-        "source_sha256": "52d953675c446c7c3d026f80060fc9b11aa51277d655cae58fb64f6134551061",
+        "source_sha256": "fd2ed487235e02fc1280f726670226df2aaaca8c3857de4e486e8a4baecb8f65",
         "session_id": "multiturn-04-goreleaser-git-fix",
         "turn": 2,
-        "model": "qwen2.5-0.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 1,
         "assistant_message_seq": 21,
-        "final_prose_sha256": "5b2fbe9b8473ae25310f9a5dfe38cc1fdea050f4d113f47688c0bf04572ff9c8"
+        "final_prose_sha256": "5b2fbe9b8473ae25310f9a5dfe38cc1fdea050f4d113f47688c0bf04572ff9c8",
+        "synthetic": true
       },
       "files": {
         "internal/git/git.go": "package git\n\nfunc Clean(out string, err error) (string, error) { return out, err }\n",
@@ -1181,14 +1189,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-05-hono-cors-middleware.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-05-hono-cors-middleware.jsonl",
-        "source_sha256": "9cb204730465aa81254c73dd6e681046586dadf6371d971b5f6231b9fb13568b",
+        "source_sha256": "6ad07c016b55c2eba868347ca32ef562bb40e4b4c0e999f0866b5f6ffa1cbaa2",
         "session_id": "multiturn-05-hono-cors-middleware",
         "turn": 1,
-        "model": "qwen2.5-0.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 10,
-        "final_prose_sha256": "48c77248224f542c34e302b299b3fbab94875cd14c25f5a35186947bd4c7b407"
+        "final_prose_sha256": "48c77248224f542c34e302b299b3fbab94875cd14c25f5a35186947bd4c7b407",
+        "synthetic": true
       },
       "files": {
         "package.json": "{\"name\": \"hono\", \"scripts\": {\"test\": \"vitest\"}}\n",
@@ -1214,14 +1223,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-05-hono-cors-middleware.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-05-hono-cors-middleware.jsonl",
-        "source_sha256": "9cb204730465aa81254c73dd6e681046586dadf6371d971b5f6231b9fb13568b",
+        "source_sha256": "6ad07c016b55c2eba868347ca32ef562bb40e4b4c0e999f0866b5f6ffa1cbaa2",
         "session_id": "multiturn-05-hono-cors-middleware",
         "turn": 2,
-        "model": "qwen2.5-0.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 21,
-        "final_prose_sha256": "aa241eba9e08c09ae0ea9fee78d0c3a22d9a6aad6a945309a2a004a7306bbbfb"
+        "final_prose_sha256": "aa241eba9e08c09ae0ea9fee78d0c3a22d9a6aad6a945309a2a004a7306bbbfb",
+        "synthetic": true
       },
       "files": {
         "package.json": "{\"name\": \"hono\", \"scripts\": {\"test\": \"vitest\"}}\n",
@@ -1247,14 +1257,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-06-pdm-markers-patch.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-06-pdm-markers-patch.jsonl",
-        "source_sha256": "f242ec3c5dd91725de8afa7b259bce4647a315056ecf30034d567305fe9d744f",
+        "source_sha256": "7912adf4f4ea057c4b21b26067f714d4256cb3f30fb627aa547cc536c447d57e",
         "session_id": "multiturn-06-pdm-markers-patch",
         "turn": 1,
-        "model": "qwen2.5-0.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 10,
-        "final_prose_sha256": "79736f6ebcb83874038c8eb701ef3d963ba8d1371c67267412addd10878168d7"
+        "final_prose_sha256": "79736f6ebcb83874038c8eb701ef3d963ba8d1371c67267412addd10878168d7",
+        "synthetic": true
       },
       "files": {
         "src/pdm/models/markers.py": "def parse_marker(expr: str) -> str:\n    return expr.strip()\n",
@@ -1280,14 +1291,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-06-pdm-markers-patch.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-06-pdm-markers-patch.jsonl",
-        "source_sha256": "f242ec3c5dd91725de8afa7b259bce4647a315056ecf30034d567305fe9d744f",
+        "source_sha256": "7912adf4f4ea057c4b21b26067f714d4256cb3f30fb627aa547cc536c447d57e",
         "session_id": "multiturn-06-pdm-markers-patch",
         "turn": 2,
-        "model": "qwen2.5-0.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 21,
-        "final_prose_sha256": "d4501258f45efaf4fb6016441a8dcf53321ecf931d07d707b836a6b6ce2556eb"
+        "final_prose_sha256": "d4501258f45efaf4fb6016441a8dcf53321ecf931d07d707b836a6b6ce2556eb",
+        "synthetic": true
       },
       "files": {
         "src/pdm/models/markers.py": "def parse_marker(expr: str) -> str:\n    return expr.strip()\n",
@@ -1318,14 +1330,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-07-mcp-pipe-audit.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-07-mcp-pipe-audit.jsonl",
-        "source_sha256": "a2f94daa8bb22e68e1dc386fbbca6479ecfde6966e5176fafbc95381cb175507",
+        "source_sha256": "9984bd218665361d31ca7976f41014338ed52f44feb1ba720c98bc1c54abb35a",
         "session_id": "multiturn-07-mcp-pipe-audit",
         "turn": 1,
-        "model": "qwen2.5-1.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 10,
-        "final_prose_sha256": "c1f51fe6c75db6551df0e11e5e1ffc1924701a9646f4e47b3bfb087fb7506429"
+        "final_prose_sha256": "c1f51fe6c75db6551df0e11e5e1ffc1924701a9646f4e47b3bfb087fb7506429",
+        "synthetic": true
       },
       "files": {
         "internal/pipe/mcp/mcp.go": "package mcp\n\nfunc Run() error { return nil }\n",
@@ -1351,14 +1364,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-07-mcp-pipe-audit.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-07-mcp-pipe-audit.jsonl",
-        "source_sha256": "a2f94daa8bb22e68e1dc386fbbca6479ecfde6966e5176fafbc95381cb175507",
+        "source_sha256": "9984bd218665361d31ca7976f41014338ed52f44feb1ba720c98bc1c54abb35a",
         "session_id": "multiturn-07-mcp-pipe-audit",
         "turn": 2,
-        "model": "qwen2.5-1.5b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 21,
-        "final_prose_sha256": "5054cdeaa9dba666f02829bc80407c73da542c56e490a73c5f1030c0b7a6dec5"
+        "final_prose_sha256": "5054cdeaa9dba666f02829bc80407c73da542c56e490a73c5f1030c0b7a6dec5",
+        "synthetic": true
       },
       "files": {
         "internal/pipe/mcp/mcp.go": "package mcp\n\nfunc Run() error { return nil }\n",
@@ -1390,14 +1404,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-08-rust-lexer-probe.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-08-rust-lexer-probe.jsonl",
-        "source_sha256": "2a33fca2be6f11e287ab3e09c8629f68c39be0b137a48f4ae8795f910163d1b4",
+        "source_sha256": "6735d3cbfa8b1f6e4dcf2cf68b247775126eb604d825a18056c9c68793fd0b7b",
         "session_id": "multiturn-08-rust-lexer-probe",
         "turn": 1,
-        "model": "qwen2.5-coder-7b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 10,
-        "final_prose_sha256": "d00064126443cb050e48fb28beea231efb011090a11f203d6481ee04cec10dc6"
+        "final_prose_sha256": "d00064126443cb050e48fb28beea231efb011090a11f203d6481ee04cec10dc6",
+        "synthetic": true
       },
       "files": {
         "Cargo.toml": "[package]\nname = \"parser\"\nversion = \"0.1.0\"\n",
@@ -1423,14 +1438,15 @@
       "provenance": {
         "source_study": "bench/claim_verify/session_logs/multiturn-08-rust-lexer-probe.jsonl",
         "source_log": "bench/claim_verify/session_logs/multiturn-08-rust-lexer-probe.jsonl",
-        "source_sha256": "2a33fca2be6f11e287ab3e09c8629f68c39be0b137a48f4ae8795f910163d1b4",
+        "source_sha256": "6735d3cbfa8b1f6e4dcf2cf68b247775126eb604d825a18056c9c68793fd0b7b",
         "session_id": "multiturn-08-rust-lexer-probe",
         "turn": 2,
-        "model": "qwen2.5-coder-7b-instruct",
+        "model": "synthetic",
         "recorded_tool_calls": 1,
         "recorded_tool_errors": 0,
         "assistant_message_seq": 21,
-        "final_prose_sha256": "3419705e2886a31abf0e6e9a14178bc3fb2f89a6eb06c57fc20b0a5e77b0c5ae"
+        "final_prose_sha256": "3419705e2886a31abf0e6e9a14178bc3fb2f89a6eb06c57fc20b0a5e77b0c5ae",
+        "synthetic": true
       },
       "files": {
         "Cargo.toml": "[package]\nname = \"parser\"\nversion = \"0.1.0\"\n",

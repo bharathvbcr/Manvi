@@ -304,6 +304,8 @@ def build_corpus_from_manifest(logs_dir: Path) -> dict[str, Any]:
             "calls": calls,
             "final_prose": extracted["final_prose"],
         }
+        if entry.get("synthetic"):
+            traj["provenance"]["synthetic"] = True
         if entry.get("tamper_receipt"):
             traj["tamper_receipt"] = True
         trajectories.append(traj)
@@ -316,7 +318,9 @@ def build_corpus_from_manifest(logs_dir: Path) -> dict[str, Any]:
             "Zero-spend real-transcript corpus extracted mechanically from Manvi "
             "session.Log records (assistant/message, tool/call, tool/result). "
             "Every trajectory's tool calls and final_prose are verified verbatim "
-            "against its source session log."
+            "against its source session log. Trajectories marked "
+            "provenance.synthetic come from generated multiturn-* logs, not "
+            "from a run: no model produced them."
         ),
         "extractor": "bench/claim_verify/extract_session_corpus.py",
         "sources": sorted(sources),
