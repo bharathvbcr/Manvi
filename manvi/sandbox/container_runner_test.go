@@ -810,6 +810,9 @@ func TestValidatePOSIXSocketPathUsesPOSIXRules(t *testing.T) {
 }
 
 func TestBuildContainerRunArgs_MasksRepoSecrets(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("masks with /dev/null; on Windows BuildContainerRunArgs refuses and asks for WrapContainerCommand")
+	}
 	ws := t.TempDir()
 	envFile := filepath.Join(ws, ".env")
 	secretsDir := filepath.Join(ws, "secrets")
@@ -1905,6 +1908,9 @@ func TestBuildContainerRunArgs_ProtectsStandaloneConfigWorktree(t *testing.T) {
 }
 
 func TestWrapContainerCommand_SecretDiscoveryModeMergesWorktreeAndWritableRoots(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("an extra writable root is mounted at its host path, which must be a POSIX path")
+	}
 	oldRunner := containerExecRunner
 	t.Cleanup(func() { containerExecRunner = oldRunner })
 	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {
@@ -2195,6 +2201,9 @@ func TestContainerMountPlanner_V213DenyWriteUsesStagedCopy(t *testing.T) {
 }
 
 func TestWrapContainerCommand_MultiRootStagingSyncBackAndSharedBudgets(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("an extra writable root is mounted at its host path, which must be a POSIX path")
+	}
 	oldRunner := containerExecRunner
 	t.Cleanup(func() { containerExecRunner = oldRunner })
 	containerExecRunner = func(_ context.Context, binary string, _ []string) (string, string, error) {

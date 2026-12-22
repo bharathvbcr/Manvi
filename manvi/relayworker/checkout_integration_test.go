@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -154,6 +155,9 @@ func TestCheckoutPreparerRejectsPathTraversalAndBadScheme(t *testing.T) {
 }
 
 func TestCheckoutPreparerMirrorAndCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in dcredact is a #!/bin/sh script, which Windows cannot start")
+	}
 	mirrorRoot, baseSHA, headSHA := createBareMirrorFixture(t, "acme", "calc")
 	fakeRedact := writeFakeDCRedact(t)
 	now := time.Unix(1760000500, 0)
@@ -254,6 +258,9 @@ func TestCheckoutPreparerMirrorAndCleanup(t *testing.T) {
 }
 
 func TestWorkerAnthropicAPIProviderRouting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in dcredact is a #!/bin/sh script, which Windows cannot start")
+	}
 	mirrorRoot, baseSHA, headSHA := createBareMirrorFixture(t, "acme", "calc")
 	fakeRedact := writeFakeDCRedact(t)
 	now := time.Unix(1760000500, 0)
@@ -400,6 +407,9 @@ func (f *fakeCallbackGitHubClient) QuerySiblingPRs(_ context.Context, _, _, _, _
 }
 
 func TestWorkerCompletionPassesDevCouncilHandleReviewCallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in dcredact is a #!/bin/sh script, which Windows cannot start")
+	}
 	mirrorRoot, baseSHA, headSHA := createBareMirrorFixture(t, "acme", "calc")
 	fakeRedact := writeFakeDCRedact(t)
 	now := time.Unix(1760000500, 0)

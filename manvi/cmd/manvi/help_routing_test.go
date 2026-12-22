@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -143,12 +144,17 @@ func TestSandboxChildHelpNotHijacked(t *testing.T) {
 		cliDetectSandboxOuterContainer = func() (sandbox.SandboxOwner, bool) { return sandbox.OwnerNone, false }
 		cliCurrentSandboxPosture = func() sandbox.IsolationPosture { return sandbox.PostureNative }
 
+		// Looked up rather than /bin/sh, so it is Git's sh on Windows.
+		sh, err := exec.LookPath("sh")
+		if err != nil {
+			t.Fatal(err)
+		}
 		var capturedArgv []string
 		cliWrapSandboxExec = func(_ context.Context, _ sandbox.WorkspaceSpec, argv []string) (*sandbox.WrappedCommand, error) {
 			capturedArgv = append([]string(nil), argv...)
 			// Substitute a harmless echo command so execution succeeds without
 			// depending on platform ls --help flag support.
-			return &sandbox.WrappedCommand{Argv: []string{"/bin/sh", "-c", "printf 'child-help-ok\n'"}}, nil
+			return &sandbox.WrappedCommand{Argv: []string{sh, "-c", "printf 'child-help-ok\n'"}}, nil
 		}
 
 		var out, notes bytes.Buffer

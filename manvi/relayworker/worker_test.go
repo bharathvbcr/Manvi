@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -217,12 +218,20 @@ func TestNewWorkerRequiresPinnedDCRedactAndEnforcesSecurityInvariants(t *testing
 }
 
 func TestWorkerProcessOneEndToEndWithSignedRecordAndBudgetEnvelope(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in dcredact is a #!/bin/sh script, which Windows cannot start")
+	}
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
 
 	// Build a minimal git repo with base..head commits.
-	repoDir := t.TempDir()
+	// checkout_path must be the resolved path, and macOS keeps its temp
+	// directory behind the /var symlink.
+	repoDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	runGit := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", args...)
@@ -347,11 +356,11 @@ print(json.dumps({
 	}
 
 	var (
-		mu             sync.Mutex
-		claimed        bool
-		claimSigOK     bool
-		completeSigOK  bool
-		gotCompletion  *ReviewCompletion
+		mu            sync.Mutex
+		claimed       bool
+		claimSigOK    bool
+		completeSigOK bool
+		gotCompletion *ReviewCompletion
 	)
 	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -154,10 +155,16 @@ func TestReviewCommandArgumentParsingAndSpendValidation(t *testing.T) {
 		t.Fatalf("expected error for --max-spend-nano-usd=-1, got %v", err)
 	}
 
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	sessDir := reviewSessionsDir()
-	if !filepath.IsAbs(sessDir) || !strings.HasSuffix(sessDir, filepath.Join("manvi", "review-sessions")) {
-		t.Fatalf("reviewSessionsDir() = %q, want absolute state path ending in manvi/review-sessions", sessDir)
+	state := t.TempDir()
+	wantDir := filepath.Join(state, "manvi", "review-sessions")
+	if runtime.GOOS == "windows" {
+		t.Setenv("LOCALAPPDATA", state)
+		wantDir = filepath.Join(state, "Manvi", "review-sessions")
+	} else {
+		t.Setenv("XDG_STATE_HOME", state)
+	}
+	if got := reviewSessionsDir(); got != wantDir {
+		t.Fatalf("reviewSessionsDir() = %q, want %q", got, wantDir)
 	}
 }
 
@@ -791,6 +798,9 @@ func writeFakePassingDCVerify(t *testing.T) string {
 }
 
 func TestReviewCommandRefreshDevMapIndex(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in dcverify is a #!/bin/sh script, which Windows cannot start")
+	}
 	repoDir, base, head := initReviewTestRepo(t)
 	resolvedRoot, err := filepath.EvalSymlinks(repoDir)
 	if err != nil {

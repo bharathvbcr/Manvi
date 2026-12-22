@@ -16,7 +16,12 @@ func TestProvisionWorktreeWritesRelativePointerAndSurvivesRelocation(t *testing.
 		t.Skip("installed git is older than 2.48")
 	}
 
-	outer := t.TempDir()
+	// The lease path comes back resolved, and the test moves its parent and
+	// follows the relative path, so both must be spelled the same way.
+	outer, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	oldParent := filepath.Join(outer, "mount-a")
 	newParent := filepath.Join(outer, "mount-b")
 	oldRepo := filepath.Join(oldParent, "repo")

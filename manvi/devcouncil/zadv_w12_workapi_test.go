@@ -499,7 +499,8 @@ func TestAdvWorkUpdateRejectsJSONTricks(t *testing.T) {
 	env.checkout("TASK-001")
 	rev := strconv.FormatInt(env.item("TASK-001").Revision, 10)
 	raws := []string{
-		`{"expected_revision":"` + rev + `","log":"x"}`, `{"Expected_Revision":` + rev + `,"log":"x"}`,
+		`{"expected_revision":"` + rev + `1","log":"x"}`, `{"expected_revision":"x","log":"x"}`,
+		`{"Expected_Revision":` + rev + `,"log":"x"}`,
 		`{"expected_revision":` + rev + `,"expected_revision":` + rev + `,"log":"x"}`,
 		`{"expected_revision":` + rev + `e0,"log":"x"}`, `{"expected_revision":` + rev + `.0,"log":"x"}`,
 		`{"expected_revision":` + rev + `,"tick":["0"]}`, `{"expected_revision":` + rev + `,"tick":[0.5]}`,
@@ -527,6 +528,12 @@ func TestAdvWorkUpdateRejectsJSONTricks(t *testing.T) {
 	}
 	if strconv.FormatInt(env.item("TASK-001").Revision, 10) != rev {
 		t.Error("a rejected call changed the task")
+	}
+	// A quoted integer is not a trick: tools.validateToolArgs reads it as the
+	// integer it spells before the tool runs, for every tool. So it is the current
+	// revision, and one that is not current is refused above.
+	if res := env.callRaw("work_update_own_item", `{"expected_revision":"`+rev+`","log":"x"}`); res.IsError {
+		t.Errorf("the current revision, quoted, was refused: %s", res.Text)
 	}
 	// A huge tick list is bounded by the region cap, not accepted.
 	env.seed("TK", `,"checklist":[{"text":"a","done":false}]`)

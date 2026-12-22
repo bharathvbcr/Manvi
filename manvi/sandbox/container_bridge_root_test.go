@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -120,6 +121,9 @@ func TestVerifyContainerProxyBridgeBinaryArchitectureAndStaticCheck(t *testing.T
 }
 
 func TestResolveContainerProxyBridgeBinaryDigestVerification(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the proxy bridge is supported on Linux hosts only, so its path must be a POSIX path")
+	}
 	t.Run("MANVI_PROXY_BRIDGE_SHA256 matches and rejects mismatch", func(t *testing.T) {
 		dir := t.TempDir()
 		bin, digest := writeFakeELF64(t, dir, "manvi-proxy-bridge-linux-amd64", elf.EM_X86_64, false)

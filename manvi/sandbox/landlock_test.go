@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -515,6 +516,9 @@ func TestBuildLandlockPolicyFailsClosedOnAbsentSymlinkedTarget_V2_10(t *testing.
 }
 
 func TestBuildLandlockPolicyNeverAllowsSharedHostTmpDir_V2_11(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Landlock is Linux-only and the shared directory under test is /tmp, which Windows does not have")
+	}
 	base := t.TempDir()
 	worktree := filepath.Join(base, "repo")
 	homeDir := filepath.Join(base, "home")
@@ -565,6 +569,9 @@ func TestBuildLandlockPolicyNeverAllowsSharedHostTmpDir_V2_11(t *testing.T) {
 }
 
 func TestWrapWithLandlockExecProvisionsAndCleansUpPrivateTmpDir_V2_11(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Landlock is Linux-only and the 0700 mode under test does not exist on Windows")
+	}
 	base := t.TempDir()
 	worktree := filepath.Join(base, "repo")
 	homeDir := filepath.Join(base, "home")
