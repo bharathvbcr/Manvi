@@ -869,8 +869,8 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			parityProbes["secret_containment"] = secMap
 		}
 		var publishNotes []string
-		if resolvedLocal.Runtime != "" || resolvedLocal.Version != "" {
-			publishNotes = append(publishNotes, fmt.Sprintf("Local runtime: %s %s", strings.TrimSpace(string(resolvedLocal.Runtime)), strings.TrimSpace(resolvedLocal.Version)))
+		if note := formatLocalRuntimeNote(string(resolvedLocal.Runtime), resolvedLocal.Version); note != "" {
+			publishNotes = append(publishNotes, note)
 		}
 		endpointForProv := strings.TrimSpace(resolvedLocal.BaseURL)
 		if endpointForProv == "" {
@@ -903,6 +903,29 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		Summary:              summary,
 		HeadToHead:           &report,
 	}, nil
+}
+
+// formatLocalRuntimeNote renders a clean "Local runtime: ..." publish note
+// without duplicating the runtime prefix when version already starts with it
+// (e.g. runtime="llama.cpp", version="llama.cpp b13468").
+func formatLocalRuntimeNote(runtimeName, version string) string {
+	rt := strings.TrimSpace(runtimeName)
+	ver := strings.TrimSpace(version)
+	if rt == "" && ver == "" {
+		return ""
+	}
+	if rt == "" {
+		return "Local runtime: " + ver
+	}
+	if ver == "" {
+		return "Local runtime: " + rt
+	}
+	lowerRT := strings.ToLower(rt)
+	lowerVer := strings.ToLower(ver)
+	if lowerVer == lowerRT || (strings.HasPrefix(lowerVer, lowerRT) && strings.ContainsAny(ver[len(rt):len(rt)+1], " /:-")) {
+		return "Local runtime: " + ver
+	}
+	return fmt.Sprintf("Local runtime: %s %s", rt, ver)
 }
 
 // resolveReferenceHarness chooses the baseline arm for head-to-head paired
