@@ -951,8 +951,8 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 		c.thinkPrefix = ""
 		c.thinkPrefixCount = 0
 		c.thinkMD = mdState{thought: true, plain: textStyle}
-		c.thinkLines = nil
-		c.thinkMeta = nil
+		c.thinkLines = []render.Line{}
+		c.thinkMeta = []rowMeta{}
 	}
 	var lines []render.Line
 	var meta []rowMeta

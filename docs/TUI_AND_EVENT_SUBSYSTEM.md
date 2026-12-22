@@ -55,6 +55,10 @@ type Event struct {
     // provider opens, omits, or redacts a reasoning block without text.
     ReasoningState ReasoningState `json:"reasoning_state,omitempty"`
     Detail         string         `json:"detail,omitempty"`
+    // DiscardsPartial is set on a retry notice when a failed stream attempt's
+    // partial output (such as incomplete reasoning) was discarded before
+    // retrying.
+    DiscardsPartial bool `json:"discards_partial,omitempty"`
 
     // Tool fields.
     CallID    string          `json:"call_id,omitempty"`
