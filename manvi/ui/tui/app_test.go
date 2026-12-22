@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -14,16 +15,20 @@ import (
 
 // stubHost records what the UI asked for without doing any of it.
 type stubHost struct {
-	submitted []string
-	commands  []string
-	closed    []string
-	newErr    error
-	seq       int
-	settings  []SettingSpec
+	submitted       []string
+	submittedImages [][]llm.ImageBlock
+	commands        []string
+	closed          []string
+	newErr          error
+	seq             int
+	settings        []SettingSpec
 }
 
-func (h *stubHost) Submit(ctx context.Context, sessionID, text string) error {
+func (h *stubHost) Submit(ctx context.Context, sessionID, text string, images ...llm.ImageBlock) error {
 	h.submitted = append(h.submitted, text)
+	if len(images) > 0 {
+		h.submittedImages = append(h.submittedImages, append([]llm.ImageBlock(nil), images...))
+	}
 	return nil
 }
 func (h *stubHost) Cancel(string) {}

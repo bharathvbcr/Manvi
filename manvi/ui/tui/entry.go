@@ -74,10 +74,13 @@ type Entry struct {
 	// not intermediate agent work to summarise.
 	operator bool
 
-	cacheWidth  int
-	cacheFolded bool
-	cacheTheme  string
-	cacheLines  []render.Line
+	cacheWidth     int
+	cacheFolded    bool
+	cacheTheme     string
+	cacheGraphics  render.GraphicsProtocol
+	cacheWorkspace string
+	cacheLines     []render.Line
+	imageSpans     []entryImageSpan
 
 	// stream keeps a growing reply's finished rows, so a delta re-renders the
 	// line it extended rather than the whole reply. Two slots, because a frame
@@ -409,11 +412,12 @@ func (e *Entry) Lines(th Theme, width int) []render.Line {
 		return []render.Line{}
 	}
 	if e.cacheLines != nil && e.cacheWidth == width &&
-		e.cacheFolded == e.Folded && e.cacheTheme == th.Name {
+		e.cacheFolded == e.Folded && e.cacheTheme == th.Name &&
+		e.cacheGraphics == th.Graphics && e.cacheWorkspace == th.WorkspaceRoot {
 		return e.cacheLines
 	}
 	lines := e.build(th, width)
-	e.cacheLines, e.cacheWidth, e.cacheFolded, e.cacheTheme = lines, width, e.Folded, th.Name
+	e.cacheLines, e.cacheWidth, e.cacheFolded, e.cacheTheme, e.cacheGraphics, e.cacheWorkspace = lines, width, e.Folded, th.Name, th.Graphics, th.WorkspaceRoot
 	return lines
 }
 
@@ -425,7 +429,8 @@ func (e *Entry) linesAt(th Theme, width int) []render.Line {
 		return []render.Line{}
 	}
 	if e.cacheLines != nil && e.cacheWidth == width &&
-		e.cacheFolded == e.Folded && e.cacheTheme == th.Name {
+		e.cacheFolded == e.Folded && e.cacheTheme == th.Name &&
+		e.cacheGraphics == th.Graphics && e.cacheWorkspace == th.WorkspaceRoot {
 		return e.cacheLines
 	}
 	return e.build(th, width)
@@ -492,6 +497,7 @@ var gutterPad = strings.Repeat(" ", gutter)
 
 func (e *Entry) build(th Theme, width int) []render.Line {
 	th.secrets = e.secrets
+	e.imageSpans = nil
 	g := th.Glyphs()
 	ev := e.Event
 	body := width - gutter
@@ -631,6 +637,17 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		if rest != "" {
 			addWrapped(omittedMarker(rest), th.Subtle())
 		}
+		for _, img := range ev.Images {
+			baseRow := len(out)
+			imgLines, span := renderImageAttachment(img, th, body, e.Folded)
+			for _, l := range imgLines {
+				add(l)
+			}
+			if span != nil {
+				span.StartRow += baseRow
+				e.imageSpans = append(e.imageSpans, *span)
+			}
+		}
 
 	case ui.KindHarnessMessage:
 		// Prefixed rather than merely styled. Colour alone is not a label: it
@@ -734,11 +751,16 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			oneRow = said != "" && head.Width() > bare && strings.HasSuffix(head.Text(), said)
 		}
 		switch {
-		case e.Folded && !ev.IsError, strings.TrimSpace(text) == "":
+		case e.Folded && !ev.IsError, strings.TrimSpace(text) == "" && len(ev.Images) == 0:
 			// A call that worked is one row: what was called and how much it
 			// printed. The output is a keypress away, and a transcript that
 			// showed the head of every file read had no room for the reply.
 			add(e.outcomeRow(head, text, th, body, plain))
+			if e.Folded && len(ev.Images) > 0 {
+				for _, img := range ev.Images {
+					add(formatImageHeader(img, th, true).Truncate(body))
+				}
+			}
 		case oneRow:
 			add(head)
 		case e.Folded:
@@ -753,6 +775,9 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			}
 			if hidden != "" {
 				add(quote(render.Styled(hidden, th.Subtle())))
+			}
+			for _, img := range ev.Images {
+				add(quote(formatImageHeader(img, th, true).Truncate(inner)))
 			}
 		default:
 			if len(head) > 0 {
@@ -771,16 +796,29 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 					}
 				}
 			}
-			shown, rest := capRendered(text)
-			if rest == "" {
-				// The line break a command's output ends with is not a row.
-				shown = strings.TrimRight(shown, "\n")
+			if strings.TrimSpace(text) != "" {
+				shown, rest := capRendered(text)
+				if rest == "" {
+					// The line break a command's output ends with is not a row.
+					shown = strings.TrimRight(shown, "\n")
+				}
+				for _, l := range renderPre(shown, th, inner, plain) {
+					add(quote(l))
+				}
+				if rest != "" {
+					addWrapped(omittedMarker(rest), th.Subtle())
+				}
 			}
-			for _, l := range renderPre(shown, th, inner, plain) {
-				add(quote(l))
-			}
-			if rest != "" {
-				addWrapped(omittedMarker(rest), th.Subtle())
+			for _, img := range ev.Images {
+				baseRow := len(out)
+				imgLines, span := renderImageAttachment(img, th, inner, false)
+				for _, l := range imgLines {
+					add(quote(l))
+				}
+				if span != nil {
+					span.StartRow += baseRow
+					e.imageSpans = append(e.imageSpans, *span)
+				}
 			}
 		}
 
@@ -2219,7 +2257,18 @@ func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []re
 	if st.pre {
 		return append(out, render.Styled(expandTabs(raw), st.plain).Wrap(width)...)
 	}
-	return append(out, wrapInline(raw, th, st.text(th), width)...)
+	out = append(out, wrapInline(raw, th, st.text(th), width)...)
+	if th.WorkspaceRoot != "" && strings.Contains(raw, "![") {
+		for _, att := range extractLocalMarkdownImages(raw, th.WorkspaceRoot) {
+			imgLines, _ := renderImageAttachment(att, th, width, false)
+			// inlineScan.image already rendered the metadata header inline;
+			// append the half-block preview rows beneath the paragraph line.
+			if len(imgLines) > 1 {
+				out = append(out, imgLines[1:]...)
+			}
+		}
+	}
+	return out
 }
 
 // headingText is a heading's text without its marks, the closing ones too.
