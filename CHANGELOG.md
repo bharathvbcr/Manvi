@@ -119,6 +119,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: Update any client parsing memguard E_BUSY refusal strings to expect `warning`/`critical` labels without raw `level=%d` and operation-specific wording for launches, continuations, and Mavi sessions.
 - [waylode, jarvis, cli, serve] Manvi builds against DevCouncil 51ca5a0c (was 8c321804). It brings DevCouncil #880: the dc-store schema moves from 11 to 12 and the workbench schema from 19 to 20 for task symbol scopes (`planned_symbols`, `agent_appended_symbols`), and `manvi doctor` now expects a `dcstore` reporting 12 / 20. The DevMap store schema (45) is unchanged.
   - Migration: Upgrade every `dcstore` binary that shares a workbench profile with Manvi to the DevCouncil 51ca5a0c build; a `dcstore` reporting dc-store 11 / workbench 19 now fails `manvi doctor`, and a Manvi built before this pin refuses an upgraded profile.
+- [waylode, cli, serve] Waylode can land branches, create worktrees, stash, undo and restore checkpoints again with Manvi installed. `policy.check.command` takes an optional `host_argv`: the exact words of a command the host built and runs itself, judged against a closed list. Path rules and allowlists still apply to it, and no agent route can send it. Separately, `git rm`, `checkout`, `restore`, `clean` and `mv` are now refused when a wildcard is aimed at a protected or credential path (`git rm -f -- '.e*'`), or when a broad pattern or a directory reaches one.
+  - Migration: The serve contract digest changes, so upgrade Waylode and Manvi together: a mismatched pair refuses to start and says which side to upgrade.
+  - Migration: Name the files where a wildcard is refused.
 
 ### Added
 

@@ -1954,6 +1954,19 @@ type CommandCheckParams struct {
 	// deletions, or `--all`/`--mirror`, denying all other push targets and
 	// remote PR merge/close commands as `policy.Hard`.
 	AllowedPushBranch string `json:"allowed_push_branch,omitempty"`
+	// HostArgv is the argv behind Command when the host built the command
+	// itself and is about to run it, program first. Setting it says "this is
+	// mine, not an agent's", and a host sets it for nothing else: not for a
+	// line somebody typed, an agent's tool call, or words a caller supplied.
+	//
+	// It is read only after the ordinary rules have refused Command, and only
+	// when it is word for word what Command says. It is then judged by
+	// DevCouncil's closed table of host commands (policy.EvaluateHostCommand).
+	// One that fits no shape changes nothing: the ordinary refusal stands. The
+	// credential, restricted, forbidden and org rules apply to every path it
+	// names, and enforce_allowlist, secret_gate and allowed_push_branch apply
+	// as they do without it.
+	HostArgv []string `json:"host_argv,omitempty"`
 }
 
 // SecretGateReport describes a secret-scan verdict produced by an external
@@ -2213,63 +2226,124 @@ func findCodeGraphArtifact(root string) (string, os.FileInfo) {
 	return "", nil
 }
 
-// checkCommand evaluates one command.
+// checkCommand evaluates one command: by the ordinary rules, and then, for a
+// command the host built itself that they refuse only for its form, by the
+// table of host commands.
 func (s *Server) checkCommand(p CommandCheckParams) (policy.Decision, *Error) {
-	// Root is optional on the wire; empty keeps the fail-closed behaviour in
-	// which no absolute path is treated as this tree's own dev CLI.
-	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
+	d, err := s.checkCommandLine(p)
+	if err != nil || len(p.HostArgv) == 0 || !d.Blocked() || !policy.HostCommandMayWaive(d.Rule) {
+		return d, err
+	}
+	if host, shape := s.checkHostCommand(p); shape != "" {
+		return host, nil
+	}
+	return d, nil
+}
 
-	// If an org policy bundle with allowed_commands is active for this session,
-	// enforce it fail-closed before any host allowlist or posture demotion so a
-	// caller cannot widen org policy by omitting enforce_allowlist or passing
-	// extra allowed_commands.
-	if bundle := s.getActiveBundle(); bundle != nil && len(bundle.Spec.AllowedCommands) > 0 {
-		bundleTask := &dc.Task{
-			ID:              "bundle:" + strings.TrimSpace(bundle.Spec.ID),
-			Title:           "org policy bundle " + bundle.Spec.Name,
-			AllowedCommands: bundle.Spec.AllowedCommands,
+// checkHostCommand judges p.HostArgv by the table of host commands. shape is
+// empty when it is not one, and the decision is then not an answer.
+//
+// The checks checkCommandLine makes besides the ladder are made again here
+// rather than inferred from the refusal that led here: that refusal is only the
+// first one the line met.
+func (s *Server) checkHostCommand(p CommandCheckParams) (d policy.Decision, shape string) {
+	if p.Root == "" {
+		return policy.Decision{}, ""
+	}
+	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
+	judge := func(path policy.HostPath) policy.Decision {
+		if path.Role == policy.HostPathWrite {
+			return s.evaluateHostWrite(p.Root, path.Path, path.Op, false, p.Scope)
 		}
-		bd := cmdGate.EvaluateCommand(p.Command, bundleTask)
-		if bd.Blocked() {
-			return bd, nil
+		verdict := policy.FileGate{
+			Root:                p.Root,
+			Subsystems:          s.subsystemsFor(p.Root),
+			HardRules:           s.hardRules,
+			OrgForbiddenChanges: s.activeOrgForbiddenChanges(),
+		}.EvaluateHostPath(path, p.Scope.task(path.Op))
+		s.recordDegraded(verdict.Degraded)
+		return verdict
+	}
+	if bundleTask := s.bundleTask(); bundleTask != nil {
+		if d, shape = cmdGate.EvaluateHostCommand(p.Command, p.HostArgv, bundleTask, judge); shape == "" || d.Blocked() {
+			return d, shape
 		}
 	}
+	scope, id := s.commandScope(p)
+	d, shape = cmdGate.EvaluateHostCommand(p.Command, p.HostArgv, scope, judge)
+	if shape == "" {
+		return d, ""
+	}
+	s.recordDegraded(d.Degraded)
+	if refusal, blocked := commandPreconditionRefusal(p, id); blocked {
+		return refusal, shape
+	}
+	// Only the allowlist refusal is the posture's to relax, and only where it
+	// relaxes it for any other command. The rule stays on the decision, and the
+	// reason it was relaxed names it a host action.
+	if d.Blocked() && d.Rule == policy.RuleCommandNotAllowed && !p.EnforceAllowlist && s.posture == PostureHost {
+		d.Action = policy.Allow
+		d.Demoted = "host action: " + shape
+	}
+	return d, shape
+}
 
-	// Under PostureDevCouncil a missing scope means no task lease, so pass nil
-	// to EvaluateCommand and let the ladder deny non-bootstrap commands with
-	// RuleCommandNoLease — matching policy.check.file's RuleNoTask behavior.
-	// Under PostureHost, carry the host's declared scope as a synthesised task
-	// so hosts without a DevCouncil task model can still supply allowlists or
-	// opt into enforce_allowlist without hitting RuleCommandNoLease.
-	var scope *dc.Task
-	var id string
-	if p.Scope != nil {
-		allowed := append(append([]string(nil), p.AllowedCommands...), p.Scope.AllowedCommands...)
-		id = p.Scope.TaskID
+// bundleTask is the active org policy bundle's allowed_commands as a task, or
+// nil when no active bundle lists any.
+func (s *Server) bundleTask() *dc.Task {
+	bundle := s.getActiveBundle()
+	if bundle == nil || len(bundle.Spec.AllowedCommands) == 0 {
+		return nil
+	}
+	return &dc.Task{
+		ID:              "bundle:" + strings.TrimSpace(bundle.Spec.ID),
+		Title:           "org policy bundle " + bundle.Spec.Name,
+		AllowedCommands: bundle.Spec.AllowedCommands,
+	}
+}
+
+// commandScope is the task a command is judged under, and its id.
+//
+// Under PostureDevCouncil a missing scope means no task lease, so the task is
+// nil and the ladder denies non-bootstrap commands with RuleCommandNoLease —
+// matching policy.check.file's RuleNoTask behavior. Under PostureHost, the
+// host's declared scope is carried as a synthesised task so hosts without a
+// DevCouncil task model can still supply allowlists or opt into
+// enforce_allowlist without hitting RuleCommandNoLease.
+func (s *Server) commandScope(p CommandCheckParams) (*dc.Task, string) {
+	switch {
+	case p.Scope != nil:
+		id := p.Scope.TaskID
 		if id == "" {
 			id = hostScopeID
 		}
-		scope = &dc.Task{
+		return &dc.Task{
 			ID:              id,
 			Title:           "embedding host scope",
-			AllowedCommands: allowed,
-		}
-	} else if s.posture != PostureDevCouncil {
-		id = hostScopeID
-		scope = &dc.Task{
-			ID:              id,
+			AllowedCommands: append(append([]string(nil), p.AllowedCommands...), p.Scope.AllowedCommands...),
+		}, id
+	case s.posture != PostureDevCouncil:
+		return &dc.Task{
+			ID:              hostScopeID,
 			Title:           "embedding host scope",
 			AllowedCommands: p.AllowedCommands,
-		}
+		}, hostScopeID
 	}
+	return nil, ""
+}
+
+// commandPreconditionRefusal is what the request itself rules out before any
+// ladder reads the line: a secret scan that did not come back clean, and a push
+// a branch-pinned lane may not make.
+func commandPreconditionRefusal(p CommandCheckParams, id string) (policy.Decision, bool) {
 	if p.SecretGate != nil {
 		if refusal, blocked := secretGateRefusal(p.Command, id, p.SecretGate); blocked {
-			return refusal, nil
+			return refusal, true
 		}
 	}
 	if strings.TrimSpace(p.AllowedPushBranch) != "" {
 		if refusal, blocked := branchPinnedPushRefusal(p.Command, p.AllowedPushBranch, id); blocked {
-			return refusal, nil
+			return refusal, true
 		}
 		// Autonomous PR/issue mutations are permanently blocked in branch-pinned auto-fix lanes.
 		if reason, blocked := remotePRMutationReason(p.Command); blocked {
@@ -2280,8 +2354,32 @@ func (s *Server) checkCommand(p CommandCheckParams) (policy.Decision, *Error) {
 				Reason:   reason,
 				Target:   p.Command,
 				TaskID:   id,
-			}, nil
+			}, true
 		}
+	}
+	return policy.Decision{}, false
+}
+
+// checkCommandLine evaluates one command line by the ordinary rules.
+func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error) {
+	// Root is optional on the wire; empty keeps the fail-closed behaviour in
+	// which no absolute path is treated as this tree's own dev CLI.
+	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
+
+	// If an org policy bundle with allowed_commands is active for this session,
+	// enforce it fail-closed before any host allowlist or posture demotion so a
+	// caller cannot widen org policy by omitting enforce_allowlist or passing
+	// extra allowed_commands.
+	if bundleTask := s.bundleTask(); bundleTask != nil {
+		bd := cmdGate.EvaluateCommand(p.Command, bundleTask)
+		if bd.Blocked() {
+			return bd, nil
+		}
+	}
+
+	scope, id := s.commandScope(p)
+	if refusal, blocked := commandPreconditionRefusal(p, id); blocked {
+		return refusal, nil
 	}
 	if s.hardRules {
 		if refusal, blocked := forcePushRefusal(p.Command, id); blocked {
