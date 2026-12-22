@@ -90,6 +90,7 @@ func TestRendererSkipsEmptyReasoningLifecycleEvents(t *testing.T) {
 		t.Fatalf("plain renderer emitted %q for textless reasoning lifecycle events, want empty", buf.String())
 	}
 	r.Emit(Event{Kind: KindReasoning, Text: "actual thought"})
+	r.Emit(Event{Kind: KindTurnEnd}) // deltas stream inline; the line closes with the stream
 	if !strings.Contains(buf.String(), "actual thought\n") {
 		t.Fatalf("plain renderer dropped non-empty reasoning: %q", buf.String())
 	}

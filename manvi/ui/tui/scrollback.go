@@ -318,7 +318,13 @@ func (s *Scrollback) Append(ev ui.Event) {
 		// A turn's end has nothing to draw: it was an entry with an empty body,
 		// which is a bullet on a row of its own after every turn. It still ends
 		// whatever was arriving, so a thought the turn stopped on is collapsed.
-		s.settleLastAt(ev.At)
+		// A thought whose deltas already measured it keeps that length; one
+		// that only ever announced itself lasts until the turn ends.
+		if n := len(s.entries); n > 0 && s.entries[n-1].until.After(s.entries[n-1].Event.At) {
+			s.settleLast()
+		} else {
+			s.settleLastAt(ev.At)
+		}
 		return
 	}
 	// A model's thinking streams as a reply does, and for the same reason is
