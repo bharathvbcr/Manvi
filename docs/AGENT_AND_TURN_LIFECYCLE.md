@@ -522,6 +522,30 @@ Front-of-log removal paths (inventory; `session/` and `cmd/manvi`):
 
 ---
 
+### Summarizing on request (`/compact`)
+
+Everything above is automatic and never writes prose. `/compact` in the TUI is
+the operator asking for more: `Loop.Summarize` (`manvi/agent/summarize.go`) sends
+the conversation to the session's own model, under the same system prompt and
+tools with tool calls off, and asks for a summary.
+
+The reply is recorded as one `context/history_evicted` event with
+`"summary": true` that covers every message in the log. The projection puts the
+summary where they stood, so the next request, a resume and the model-visible
+check all read the same history. The replaced messages stay in the log as
+evidence.
+
+- **It is all or nothing.** A reply that was cut off, refused, empty, a tool call
+  or no smaller than the conversation leaves the conversation as it was. Its cost
+  is still logged.
+- **Later evictions keep it.** The summary is the only copy of what it replaced,
+  so automatic eviction treats it like the opening task, and it is still
+  projected after retention has trimmed the turns it stands for. If retention
+  later trims the turn that wrote it, it goes with that turn.
+- **Signed reasoning starts again.** No reasoning signed before the summary is
+  replayed, so what follows it stays valid. Where a wire frame is sent, a frame
+  with `why: "summarized"` reopens it from the current prompt and tools.
+
 ## Related Documentation
 
 - [Documentation Index](README.md)

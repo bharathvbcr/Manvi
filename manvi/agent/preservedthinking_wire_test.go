@@ -177,13 +177,19 @@ func drivePreservedWith(t *testing.T, chatOnly bool, window int, name string, sc
 	defer mu.Unlock()
 	run.log = log
 	for _, raw := range run.raw {
-		var req wireRequest
-		if err := json.Unmarshal(raw, &req); err != nil {
-			t.Fatalf("request is not JSON: %v\n%s", err, raw)
-		}
-		run.requests = append(run.requests, req)
+		run.requests = append(run.requests, decodeWire(t, raw))
 	}
 	return run
+}
+
+// decodeWire reads the parts of a request body the checks compare.
+func decodeWire(t *testing.T, raw []byte) wireRequest {
+	t.Helper()
+	var req wireRequest
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatalf("request is not JSON: %v\n%s", err, raw)
+	}
+	return req
 }
 
 // signedBlock is one thinking or redacted_thinking block found in a request.

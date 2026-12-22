@@ -612,7 +612,7 @@ func TestToggleCapsuleRejectsNonCapsuleAndUpdateDragAutoscrolls(t *testing.T) {
 	}
 }
 
-func TestStackSlashCommandAndCompactAlias(t *testing.T) {
+func TestStackSlashCommand(t *testing.T) {
 	app := NewApp(Dark(), nil)
 	app.adaptiveWork = true
 	v := app.AddSession("s1", "test")
@@ -620,7 +620,8 @@ func TestStackSlashCommandAndCompactAlias(t *testing.T) {
 		t.Fatal("expected StackWork default true with adaptiveWork enabled")
 	}
 
-	// /stack must be advertised in uiCommands, not /compact.
+	// /stack is this package's; /compact is the host's, which summarizes the
+	// conversation, so it must not be listed here.
 	hasStack, hasCompact := false, false
 	for _, spec := range uiCommands {
 		if spec.Name == "stack" {
@@ -639,10 +640,9 @@ func TestStackSlashCommandAndCompactAlias(t *testing.T) {
 	if v.Scroll.StackWork {
 		t.Fatal("/stack did not toggle StackWork off")
 	}
-	// /compact hidden alias toggles back on.
-	app.runCommand("compact", "")
+	app.runCommand("stack", "")
 	if !v.Scroll.StackWork {
-		t.Fatal("/compact alias did not toggle StackWork on")
+		t.Fatal("second /stack did not toggle StackWork on")
 	}
 
 	// /edit must be advertised in uiCommands and emit EffectExternalEditor.

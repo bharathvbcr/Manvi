@@ -3769,7 +3769,16 @@ func (l *Loop) appendAssistantMessage(response llm.Response) error {
 
 // streamResponse sends the request, records every chunk as it arrives, and
 // returns the settled response the stream assembled.
-func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp llm.Response, retErr error) {
+func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (llm.Response, error) {
+	return l.stream(ctx, request, func(chunk llm.Chunk) error {
+		_, err := l.log.Append(session.AssistantChunk, chunk)
+		return err
+	})
+}
+
+// stream sends the request, hands every chunk to onChunk as it arrives, and
+// feeds the server's own prompt count back to the estimator.
+func (l *Loop) stream(ctx context.Context, request llm.Request, onChunk func(llm.Chunk) error) (resp llm.Response, retErr error) {
 	// Held so the server's own prompt_tokens can be compared against it below.
 	// The estimate is over the request as finally shaped, after every waterfall
 	// — comparing against anything else would be measuring a prompt that was
@@ -3812,7 +3821,7 @@ func (l *Loop) streamResponse(ctx context.Context, request llm.Request) (resp ll
 		if err != nil {
 			return partialResponse(stream), err
 		}
-		if _, err := l.log.Append(session.AssistantChunk, chunk); err != nil {
+		if err := onChunk(chunk); err != nil {
 			return partialResponse(stream), err
 		}
 	}

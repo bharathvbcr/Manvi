@@ -1,0 +1,7 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`/compact` in the terminal UI now summarizes the conversation: the session's model writes a summary that replaces the earlier messages in the context window, and the next prompt continues from it. It used to be an alias that toggled the stacked view; use `/stack` or `Ctrl+O` for that. A summary that is cut off, refused, empty or no smaller than the conversation is discarded and the conversation is kept."
+}

@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"sync"
 	"time"
@@ -493,6 +494,13 @@ type (
 		// Notice is the explicit harness message inserted in place of the
 		// evicted exchanges so the model knows earlier history was omitted.
 		Notice string `json:"notice"`
+		// Summary is true when Notice is a model-written summary that stands
+		// for the whole conversation before it, rather than a marker saying
+		// something was dropped. Such a record covers every message the log
+		// held (Append refuses one that does not), so nothing before it is
+		// still replayed: reasoning signed after it was signed behind the
+		// summary and stays valid.
+		Summary bool `json:"summary,omitempty"`
 	}
 )
 
@@ -647,6 +655,10 @@ type MessageSpan struct {
 	EvictedFromSeq    int
 	EvictedThroughSeq int
 	EvictedCount      int
+	// IsSummary is true when the notice is a summary of the conversation
+	// before it (EvictionData.Summary), which is the only copy of that history
+	// the model has.
+	IsSummary bool
 }
 
 // keyedCompaction is a compaction that names its result: the call id it was
@@ -1149,13 +1161,35 @@ func (l *Log) rebuildProjection() error {
 		})
 		wireEvents = append(wireEvents, wireEvent{kind: wireEventUser})
 		proj.evicted = true
+		if ev.Summary {
+			// Nothing signed before the summary is replayed, and what comes
+			// after it was signed behind it.
+			return
+		}
 		pos := len(proj.meta) - 1
 		if proj.suffixStart < 0 || pos < proj.suffixStart {
 			proj.suffixStart = pos
 		}
 	}
 
+	// emitSummariesBefore projects each summary whose whole range ends before
+	// seq and has not been projected yet. A notice is otherwise emitted where
+	// its first evicted message stood, and retention can have trimmed every one
+	// of those off the front of the file: a marker that something was dropped
+	// may go with them, a summary is the only copy of what it stands for.
+	emitSummariesBefore := func(seq int) {
+		for i, ev := range evictions {
+			if ev.Summary && ev.ThroughSeq < seq {
+				emitEvictionNotice(i)
+			}
+		}
+	}
+
 	for _, entry := range entries {
+		switch entry.typ {
+		case UserMessage, AssistantMessage, WireNotice, ToolResult:
+			emitSummariesBefore(entry.seq)
+		}
 		switch entry.typ {
 		case UserMessage, AssistantMessage:
 			if evIdx := evictionFor(entry.seq); evIdx >= 0 {
@@ -1309,6 +1343,8 @@ func (l *Log) rebuildProjection() error {
 		}
 	}
 
+	emitSummariesBefore(math.MaxInt)
+
 	proj.trimmed = 0
 	for proj.trimmed < len(proj.meta) && proj.meta[proj.trimmed].seq <= proj.through {
 		proj.trimmed++
@@ -1394,6 +1430,7 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 	var publicData json.RawMessage
 	var projected any
 	var compaction CompactionData
+	var summary *EvictionData
 	handledTyped := false
 
 	// Typed single-pass fast paths for ToolResultData and MessageData: scrub
@@ -1515,6 +1552,9 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 			if err := validateEviction(data); err != nil {
 				return Event{}, err
 			}
+			if data.Summary {
+				summary = &data
+			}
 		case ContextWindowDiscovered:
 			var data ContextWindowData
 			if err := json.Unmarshal(raw, &data); err != nil {
@@ -1561,6 +1601,12 @@ func (l *Log) Append(t Type, payload any) (Event, error) {
 	l.mu.Lock()
 	if t == ToolResultCompacted {
 		if err := l.checkCompactionLocked(compaction); err != nil {
+			l.mu.Unlock()
+			return Event{}, err
+		}
+	}
+	if summary != nil {
+		if err := l.checkSummaryLocked(*summary); err != nil {
 			l.mu.Unlock()
 			return Event{}, err
 		}
@@ -1681,6 +1727,21 @@ func (l *Log) checkCompactionLocked(c CompactionData) error {
 	gotID := l.entries[i].toolCallID
 	if gotID != c.ToolCallID {
 		return fmt.Errorf("session: compaction of call %q names result seq %d, which answers call %q", c.ToolCallID, c.ResultSeq, gotID)
+	}
+	return nil
+}
+
+// checkSummaryLocked refuses a summary that leaves a message of the log outside
+// its range: the projection treats a summary as the start of the history, so a
+// message it does not stand for would be replayed around it. Caller holds l.mu.
+func (l *Log) checkSummaryLocked(data EvictionData) error {
+	for _, entry := range l.entries {
+		switch entry.typ {
+		case UserMessage, AssistantMessage, WireNotice, ToolResult:
+			if entry.seq < data.FromSeq || entry.seq > data.ThroughSeq {
+				return fmt.Errorf("session: summary of [%d,%d] does not cover event %d", data.FromSeq, data.ThroughSeq, entry.seq)
+			}
+		}
 	}
 	return nil
 }
@@ -2432,6 +2493,7 @@ func (l *Log) DeriveMessageSpans() ([]MessageSpan, error) {
 				span.EvictedFromSeq = m.eviction.FromSeq
 				span.EvictedThroughSeq = m.eviction.ThroughSeq
 				span.EvictedCount = m.eviction.OmittedMessages
+				span.IsSummary = m.eviction.Summary
 			}
 			spans = append(spans, span)
 		}

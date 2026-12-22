@@ -473,6 +473,7 @@ func TestTUICommandArgsIncludeCheckAndAllowCmdFlag(t *testing.T) {
 		"lease":   true, // bare /lease defaults to list
 		"map":     true, // bare /map defaults to status
 		"version": true, // TUI /version rejects arguments
+		"compact": true, // acts on an open conversation; there is no CLI form
 	}
 	for _, c := range h.Commands() {
 		if tuiOverride[c.Name] {
