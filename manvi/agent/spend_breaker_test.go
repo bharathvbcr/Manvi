@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -334,7 +335,7 @@ func TestRecordSpendStepInATestLeavesTheRealJournalAlone(t *testing.T) {
 	if err := RecordSpendStep("", session, "", "test", llm.Usage{}, 1, 1, 1); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(filepath.Join(stateDir, spendLiveJournalFile))
+	raw, err := fs.ReadFile(os.DirFS(stateDir), spendLiveJournalFile)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
