@@ -199,8 +199,14 @@ func TestMDLinesFitThePaneAndOnlyAFenceChangesState(t *testing.T) {
 			if st.pre || st.diff {
 				t.Fatalf("seed %d: line %q of a reply set tool-output state", seed, raw)
 			}
-			if fence && len(rows) != 0 {
-				t.Fatalf("seed %d: fence line %q drew %d row(s)", seed, raw, len(rows))
+			if fence {
+				wantRows := 0
+				if !wasCode && normalizeLang(strings.TrimSpace(info)) != "" {
+					wantRows = 1
+				}
+				if len(rows) != wantRows {
+					t.Fatalf("seed %d: fence line %q drew %d row(s), want %d", seed, raw, len(rows), wantRows)
+				}
 			}
 			lines++
 		}

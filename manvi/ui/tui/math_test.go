@@ -135,7 +135,7 @@ func TestNotMathIsLeftAlone(t *testing.T) {
 		t.Errorf("escaped dollars drew %q", got)
 	}
 	fenced := mathRows("```tex\n\\[\nx^2\n\\]\n$$y$$\n```", unicodeTheme(), 80)
-	if fenced != "│ \\[\n│ x^2\n│ \\]\n│ $$y$$" {
+	if fenced != "┌ tex\n│ \\[\n│ x^2\n│ \\]\n│ $$y$$" {
 		t.Errorf("a code block was read as math:\n%s", fenced)
 	}
 }
