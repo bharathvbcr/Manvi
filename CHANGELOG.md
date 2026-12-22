@@ -263,6 +263,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] A code block holding shorter fences is no longer cut at the first of them in the TUI, on screen or when copied.
 - [cli] Transcript search now reveals hidden command options in compact mode. Closing a work section folds open output and keeps keyboard focus on a visible row. Narrow panes preserve both warning counts, and bracketed error messages remain readable.
 - [cli, serve] Hosted web search no longer invalidates earlier Claude thinking, which Opus 5.6 and Sonnet 5.6 refuse with a 400. A chat-only turn keeps the search tool declared under `tool_choice: none`, a paused search is replayed as it was sent, and turning search on or off strips the earlier signed reasoning. If the API still refuses a thinking block as bound to a different conversation, Manvi records it, strips the earlier reasoning and sends the request once more instead of failing on every later turn.
+- [cli] Terminal rendering now measures, stores, paints, and wraps text by UAX #29 extended grapheme clusters backed by generated Unicode 16.0 width and property tables, with zero new runtime dependencies. ZWJ emoji sequences, skin-tone modifiers, VS16 emoji, Regional Indicator flag pairs, and Unicode 14–16 wide emoji stay aligned at 2 columns across tables and panes, mixed Latin and CJK lines wrap at CJK character boundaries, and long paths wrap after `/`, `-`, or `?` without splitting multi-rune clusters.
 
 ---
 

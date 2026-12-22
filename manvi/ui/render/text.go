@@ -161,34 +161,83 @@ func (l Line) Wrap(width int) []Line {
 	var pending Line
 	pendingWidth := 0
 
+	// appendCoalesced appends a slice of span.Text to dst, extending the last
+	// Span in place when it comes from the immediately preceding byte range of
+	// the same span with the same style and link. This keeps CJK and path
+	// wrapping to one Span per wrapped row instead of one Span per token.
+	type spanTracker struct {
+		src string
+		end int
+	}
+	var curTrack, pendTrack spanTracker
+	appendTracked := func(dst Line, tr *spanTracker, span Span, start, end int) Line {
+		if start >= end {
+			return dst
+		}
+		if len(dst) > 0 && tr.src == span.Text && tr.end == start &&
+			dst[len(dst)-1].Link == span.Link && dst[len(dst)-1].Style.Equal(span.Style) {
+			prevLen := len(dst[len(dst)-1].Text)
+			dst[len(dst)-1].Text = span.Text[start-prevLen : end]
+			tr.end = end
+			return dst
+		}
+		tr.src = span.Text
+		tr.end = end
+		return append(dst, Span{Text: span.Text[start:end], Style: span.Style, Link: span.Link})
+	}
+
 	flushWord := func() {
-		cur = append(cur, pending...)
+		if len(pending) == 0 {
+			return
+		}
+		if len(cur) > 0 && len(pending) == 1 && curTrack.src == pendTrack.src &&
+			curTrack.end == pendTrack.end-len(pending[0].Text) &&
+			cur[len(cur)-1].Link == pending[0].Link && cur[len(cur)-1].Style.Equal(pending[0].Style) {
+			prevLen := len(cur[len(cur)-1].Text)
+			cur[len(cur)-1].Text = curTrack.src[curTrack.end-prevLen : pendTrack.end]
+			curTrack.end = pendTrack.end
+		} else {
+			cur = append(cur, pending...)
+			curTrack = pendTrack
+		}
 		curWidth += pendingWidth
 		pending = nil
 		pendingWidth = 0
+		pendTrack = spanTracker{}
 	}
 	breakLine := func() {
 		out = append(out, cur)
 		cur = nil
 		curWidth = 0
+		curTrack = spanTracker{}
 	}
 
 	for _, span := range l {
-		for _, word := range splitKeepSpace(span.Text) {
-			ww := StringWidth(word)
-			isSpace := strings.TrimSpace(word) == "" && word != ""
+		pos := 0
+		for pos < len(span.Text) {
+			tok, rest, kind := nextWrapToken(span.Text[pos:])
+			tokStart := pos
+			tokEnd := pos + len(tok)
+			pos = len(span.Text) - len(rest)
 
-			if isSpace {
+			ww := StringWidth(tok)
+
+			if kind == wrapTokSpace {
 				// Whitespace is a break opportunity: commit the pending word,
 				// then keep the space only if the line is not already full.
 				flushWord()
 				if curWidth+ww <= width {
-					cur = cur.AppendLink(word, span.Link, span.Style)
+					cur = appendTracked(cur, &curTrack, span, tokStart, tokEnd)
 					curWidth += ww
 				} else if curWidth > 0 {
 					breakLine()
 				}
 				continue
+			}
+
+			// A CJK token can break before itself as well as after itself.
+			if kind == wrapTokCJK {
+				flushWord()
 			}
 
 			// A word too long for any line is hard-broken.
@@ -197,16 +246,17 @@ func (l Line) Wrap(width int) []Line {
 				if curWidth > 0 {
 					breakLine()
 				}
-				// The width left in word is carried down rather than measured
+				// The width left in tok is carried down rather than measured
 				// again: StringWidth and TruncateWidth each read the whole of
 				// what remains, and on a word with no break in it — a base64
 				// blob, minified JSON — that made the loop the square of the
 				// word's length.
 				for ww > width {
-					cut, cutWidth := hardBreak(word, width)
-					cur = cur.AppendLink(word[:cut], span.Link, span.Style)
+					cut, cutWidth := hardBreak(tok, width)
+					cur = appendTracked(cur, &curTrack, span, tokStart, tokStart+cut)
 					breakLine()
-					word = word[cut:]
+					tok = tok[cut:]
+					tokStart += cut
 					ww -= cutWidth
 				}
 			}
@@ -217,14 +267,24 @@ func (l Line) Wrap(width int) []Line {
 					// at the margin.
 					held := pending
 					heldWidth := pendingWidth
-					pending, pendingWidth = nil, 0
+					heldTrack := pendTrack
+					pending, pendingWidth, pendTrack = nil, 0, spanTracker{}
 					breakLine()
-					pending, pendingWidth = held, heldWidth
+					pending, pendingWidth, pendTrack = held, heldWidth, heldTrack
 				}
 			}
-			if word != "" {
-				pending = pending.AppendLink(word, span.Link, span.Style)
-				pendingWidth += ww
+			if tok != "" {
+				if len(pending) == 0 && (kind == wrapTokCJK || kind == wrapTokBreakAfter) {
+					cur = appendTracked(cur, &curTrack, span, tokStart, tokEnd)
+					curWidth += ww
+				} else {
+					pending = appendTracked(pending, &pendTrack, span, tokStart, tokEnd)
+					pendingWidth += ww
+					// Soft break opportunity after CJK characters and path delimiters ('/', '-', '?').
+					if kind == wrapTokCJK || kind == wrapTokBreakAfter {
+						flushWord()
+					}
+				}
 			}
 		}
 	}
@@ -258,42 +318,108 @@ func hardBreak(word string, width int) (cut, cols int) {
 	return cut, cols
 }
 
-// scanCut is hardBreak's scan, and counts the runes it reads.
+// scanCut is hardBreak's scan, stepping by UAX #29 grapheme cluster so hard
+// breaks never split Regional Indicator flag pairs or multi-rune emoji, and
+// counting the runes it reads.
 func scanCut(word string, width int) (cut, cols, read int) {
-	for i, r := range word {
-		read++
-		rw := RuneWidth(r)
-		if cols+rw > width {
-			if i == 0 {
-				_, size := utf8.DecodeRuneInString(word)
-				return size, rw, read
+	pos := 0
+	for pos < len(word) {
+		cluster, _ := nextGrapheme(word[pos:])
+		read += clusterRuneCount(cluster)
+		cw := clusterWidth(cluster)
+		if cols+cw > width {
+			if pos == 0 {
+				return len(cluster), cw, read
 			}
-			return i, cols, read
+			return pos, cols, read
 		}
-		cols += rw
+		cols += cw
+		pos += len(cluster)
 	}
 	return len(word), cols, read
 }
 
-// splitKeepSpace splits text into words and the whitespace runs between them,
-// keeping both, so wrapping can preserve intentional spacing in tables and
-// indented output.
-func splitKeepSpace(text string) []string {
+type wrapTokenKind uint8
+
+const (
+	wrapTokWord wrapTokenKind = iota
+	wrapTokSpace
+	wrapTokCJK
+	wrapTokBreakAfter
+)
+
+// nextWrapToken returns the next grapheme-aware wrap token from text without
+// allocating. It preserves runs of spaces/tabs, yields individual CJK clusters
+// as breakable tokens, and ends word tokens after '/', '-', or '?'.
+func nextWrapToken(text string) (tok, rest string, kind wrapTokenKind) {
 	if text == "" {
-		return nil
+		return "", "", wrapTokWord
 	}
-	var out []string
-	start := 0
-	inSpace := text[0] == ' ' || text[0] == '\t'
-	for i := 0; i < len(text); i++ {
-		s := text[i] == ' ' || text[i] == '\t'
-		if s != inSpace {
-			out = append(out, text[start:i])
-			start = i
-			inSpace = s
+	if text[0] == ' ' || text[0] == '\t' {
+		i := 1
+		for i < len(text) && (text[i] == ' ' || text[i] == '\t') {
+			i++
+		}
+		return text[:i], text[i:], wrapTokSpace
+	}
+
+	pos := 0
+	for pos < len(text) {
+		b := text[pos]
+		if b == ' ' || b == '\t' {
+			return text[:pos], text[pos:], wrapTokWord
+		}
+		if b < utf8.RuneSelf && (pos+1 == len(text) || text[pos+1] < utf8.RuneSelf) {
+			pos++
+			if b == '/' || b == '-' || b == '?' {
+				return text[:pos], text[pos:], wrapTokBreakAfter
+			}
+			continue
+		}
+		cluster, _ := nextGrapheme(text[pos:])
+		r0, _ := utf8.DecodeRuneInString(cluster)
+		if isCJKBreakable(r0) {
+			if pos > 0 {
+				return text[:pos], text[pos:], wrapTokWord
+			}
+			end := pos + len(cluster)
+			return text[:end], text[end:], wrapTokCJK
+		}
+		pos += len(cluster)
+		if len(cluster) == 1 && (cluster[0] == '/' || cluster[0] == '-' || cluster[0] == '?') {
+			return text[:pos], text[pos:], wrapTokBreakAfter
 		}
 	}
-	return append(out, text[start:])
+	return text, "", wrapTokWord
+}
+
+// isCJKBreakable reports whether r is a CJK or fullwidth character that allows
+// line break opportunities before and after itself.
+func isCJKBreakable(r rune) bool {
+	if r < 0x2E80 {
+		return false
+	}
+	switch {
+	case r <= 0x33FF: // CJK radicals, Kangxi, Hiragana, Katakana, Bopomofo, Hangul Jamo, CJK symbols
+		return true
+	case r >= 0x3400 && r <= 0x4DBF: // CJK Unified Ideographs Extension A
+		return true
+	case r >= 0x4E00 && r <= 0xA4CF: // CJK Unified Ideographs + Yi
+		return true
+	case r >= 0xAC00 && r <= 0xD7AF: // Hangul Syllables
+		return true
+	case r >= 0xF900 && r <= 0xFAFF: // CJK Compatibility Ideographs
+		return true
+	case r >= 0xFE30 && r <= 0xFE4F: // CJK Compatibility Forms
+		return true
+	case r >= 0xFF01 && r <= 0xFF60: // Fullwidth Forms
+		return true
+	case r >= 0xFFE0 && r <= 0xFFE6: // Fullwidth Symbol Variants
+		return true
+	case r >= 0x20000 && r <= 0x3FFFD: // CJK Extensions B-I
+		return true
+	}
+	return false
 }
 
 func trimTrailingSpace(l Line) Line {
