@@ -82,7 +82,8 @@ func (s *Scrollback) visibleWork(i int, expanded bool, count workCount) bool {
 
 // Only trust the structured guard operation for the distinction between a
 // detected credential and a scan that could not run. Leave the raw event intact.
-func diagnosticTitle(text string) string {
+func (e *Entry) diagnosticTitle() string {
+	text := e.Event.Text
 	line, _, _ := strings.Cut(text, "\n")
 	line = strings.TrimSpace(line)
 	if strings.HasPrefix(line, "[") && (len(line) > 128<<10 || jsontext.Value(line).IsValid()) {
@@ -109,7 +110,8 @@ func diagnosticTitle(text string) string {
 		title = "Ref scan incomplete"
 	default:
 		if d.Reason != "" {
-			title = render.TruncateWidth(summaryBody(d.Reason, 120), 120, "…")
+			// Decoded here, after the event was cleaned as text.
+			title = render.TruncateWidth(summaryBody(ui.CleanText(e.secrets, d.Reason), 120), 120, "…")
 		}
 	}
 	if d.Manual {
@@ -239,7 +241,7 @@ func (e *Entry) workLinesWithMeta(th Theme, width int, expanded bool, count work
 		}
 		// Keep the decision visible and leave follow-up instructions
 		// in the expanded reason. Do not split structured guard titles.
-		reason := diagnosticTitle(ev.Text)
+		reason := e.diagnosticTitle()
 		if !strings.HasPrefix(strings.TrimSpace(ev.Text), "{") {
 			if first, _, ok := strings.Cut(reason, ". "); ok {
 				reason = first + "."
@@ -262,7 +264,7 @@ func (e *Entry) workLinesWithMeta(th Theme, width int, expanded bool, count work
 	case ui.KindToolResult:
 		cmd := commandText(e)
 		if ev.IsError {
-			label := diagnosticTitle(ev.Text)
+			label := e.diagnosticTitle()
 			if group.failure {
 				label, _, _ = strings.Cut(firstLine(ev.Text), " (took ")
 				if cmd != "" {

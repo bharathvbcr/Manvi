@@ -599,6 +599,36 @@
             "minimum": 1,
             "type": "integer"
           },
+          "cursor": {
+            "additionalProperties": false,
+            "description": "Optional pagination cursor returned in `blast_radius.next_cursor`. Requires `layers: true`.",
+            "properties": {
+              "after_symbol": {
+                "description": "Exclusive lower bound: resume strictly after this symbol within `depth`.",
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "depth": {
+                "description": "1-based depth band to resume from.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "generation_id": {
+                "description": "Store generation ID that produced this cursor; mismatched generations fail closed.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "page_limit": {
+                "description": "Maximum number of symbols to include per band on this page (defaults to 50).",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "depth"
+            ],
+            "type": "object"
+          },
           "depth": {
             "default": 3,
             "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
@@ -1352,6 +1382,36 @@
             "minimum": 1,
             "type": "integer"
           },
+          "cursor": {
+            "additionalProperties": false,
+            "description": "Optional pagination cursor returned in `blast_radius.next_cursor` to fetch the next page of depth-band symbols.",
+            "properties": {
+              "after_symbol": {
+                "description": "Exclusive lower bound: resume strictly after this symbol within `depth`.",
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "depth": {
+                "description": "1-based depth band to resume from.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "generation_id": {
+                "description": "Store generation ID that produced this cursor; mismatched generations fail closed.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "page_limit": {
+                "description": "Maximum number of symbols to include per band on this page (defaults to 50).",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "depth"
+            ],
+            "type": "object"
+          },
           "depth": {
             "default": 3,
             "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
@@ -1654,6 +1714,36 @@
             "minimum": 1,
             "type": "integer"
           },
+          "cursor": {
+            "additionalProperties": false,
+            "description": "Optional pagination cursor returned in `blast_radius.next_cursor` to fetch the next page of depth-band symbols.",
+            "properties": {
+              "after_symbol": {
+                "description": "Exclusive lower bound: resume strictly after this symbol within `depth`.",
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "depth": {
+                "description": "1-based depth band to resume from.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "generation_id": {
+                "description": "Store generation ID that produced this cursor; mismatched generations fail closed.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "page_limit": {
+                "description": "Maximum number of symbols to include per band on this page (defaults to 50).",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "depth"
+            ],
+            "type": "object"
+          },
           "depth": {
             "default": 3,
             "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
@@ -1765,6 +1855,36 @@
             "maximum": 100000,
             "minimum": 1,
             "type": "integer"
+          },
+          "cursor": {
+            "additionalProperties": false,
+            "description": "Optional pagination cursor returned in `next_cursor` to fetch the next page of impacted symbols.",
+            "properties": {
+              "after_symbol": {
+                "description": "Exclusive lower bound: resume strictly after this symbol within `depth`.",
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "depth": {
+                "description": "1-based depth band to resume from.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "generation_id": {
+                "description": "Store generation ID that produced this cursor; mismatched generations fail closed.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "page_limit": {
+                "description": "Maximum number of symbols to include per band on this page (defaults to 50).",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "depth"
+            ],
+            "type": "object"
           },
           "depth": {
             "default": 3,

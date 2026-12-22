@@ -2029,6 +2029,19 @@ func (s *Server) evaluateHostWrite(
 	internal bool,
 	scope *HostScope,
 ) policy.Decision {
+	return s.judgeHostWrite(root, op, scope, func(gate policy.FileGate, task *dc.Task) policy.Decision {
+		return gate.EvaluateFileChange(path, task, op, internal)
+	})
+}
+
+// judgeHostWrite asks judge about one write with the host's gate and scope, and
+// settles the answer for a host with no task model.
+func (s *Server) judgeHostWrite(
+	root string,
+	op dc.Operation,
+	scope *HostScope,
+	judge func(policy.FileGate, *dc.Task) policy.Decision,
+) policy.Decision {
 	task := scope.task(op)
 	fileGate := policy.FileGate{
 		Root:           root,
@@ -2043,7 +2056,7 @@ func (s *Server) evaluateHostWrite(
 		HardRules:           s.hardRules,
 		OrgForbiddenChanges: s.activeOrgForbiddenChanges(),
 	}
-	d := fileGate.EvaluateFileChange(path, task, op, internal)
+	d := judge(fileGate, task)
 	s.recordDegraded(d.Degraded)
 	if task != nil {
 		// The host declared a task model, so the demotion's own justification —
@@ -2253,7 +2266,9 @@ func (s *Server) checkHostCommand(p CommandCheckParams) (d policy.Decision, shap
 	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
 	judge := func(path policy.HostPath) policy.Decision {
 		if path.Role == policy.HostPathWrite {
-			return s.evaluateHostWrite(p.Root, path.Path, path.Op, false, p.Scope)
+			return s.judgeHostWrite(p.Root, path.Op, p.Scope, func(gate policy.FileGate, task *dc.Task) policy.Decision {
+				return gate.EvaluateHostPath(path, task)
+			})
 		}
 		verdict := policy.FileGate{
 			Root:                p.Root,
@@ -2264,13 +2279,30 @@ func (s *Server) checkHostCommand(p CommandCheckParams) (d policy.Decision, shap
 		s.recordDegraded(verdict.Degraded)
 		return verdict
 	}
+	// A bundle with commands of its own has the line judged twice, and the
+	// answer about a path is the same both times.
+	type asked struct {
+		path string
+		op   dc.Operation
+		role policy.HostPathRole
+	}
+	judged := map[asked]policy.Decision{}
+	judgeOnce := func(path policy.HostPath) policy.Decision {
+		key := asked{path.Path, path.Op, path.Role}
+		d, found := judged[key]
+		if !found {
+			d = judge(path)
+			judged[key] = d
+		}
+		return d
+	}
 	if bundleTask := s.bundleTask(); bundleTask != nil {
-		if d, shape = cmdGate.EvaluateHostCommand(p.Command, p.HostArgv, bundleTask, judge); shape == "" || d.Blocked() {
+		if d, shape = cmdGate.EvaluateHostCommand(p.Command, p.HostArgv, bundleTask, judgeOnce); shape == "" || d.Blocked() {
 			return d, shape
 		}
 	}
 	scope, id := s.commandScope(p)
-	d, shape = cmdGate.EvaluateHostCommand(p.Command, p.HostArgv, scope, judge)
+	d, shape = cmdGate.EvaluateHostCommand(p.Command, p.HostArgv, scope, judgeOnce)
 	if shape == "" {
 		return d, ""
 	}

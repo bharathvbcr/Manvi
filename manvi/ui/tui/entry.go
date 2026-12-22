@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -23,6 +24,8 @@ type Entry struct {
 	// Body accumulates streamed assistant text, which arrives as many events
 	// and is one entry.
 	Body strings.Builder
+	// secrets is the transcript's scrubber; see scrub.go.
+	secrets *credentials.Scrubber
 	// Folded hides the entry's detail, keeping its summary line.
 	Folded bool
 	// Foldable is false for entries with nothing to hide.
@@ -151,6 +154,9 @@ type openLine struct {
 	prefix string
 	rows   []render.Line
 	meta   []rowMeta
+	// drawn is the end of the text those rows were wrapped from, in which a
+	// credential that a later piece completes may begin.
+	drawn string
 }
 
 const (
@@ -498,6 +504,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 }
 
 func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
+	th.secrets = e.secrets
 	g := th.Glyphs()
 	ev := e.Event
 	body := width - gutter
@@ -1334,6 +1341,11 @@ func (e *Entry) openRowsWithMeta(sl *streamSlot, th Theme, body int, g Glyphs, o
 		return nil, nil, 0, false
 	}
 	parsed, spans, unresolved := scanInlineAfter(oc.prefix, tail, th, th.Base(), true)
+	// A line that spells a credential is scrubbed and laid out whole, as rows
+	// kept from it may hold the start of one.
+	if th.spells(oc.drawn + parsed.Text()) {
+		return nil, nil, 0, false
+	}
 	rows, rm := wrapLineMeta(parsed, body)
 	// A wrap that returns no rows has nothing to vouch for. A tail narrower
 	// than the pane is not trimmed, so its trailing blanks stay; after kept
@@ -1363,6 +1375,10 @@ func (e *Entry) openRowsWithMeta(sl *streamSlot, th Theme, body int, g Glyphs, o
 				m := rm[i]
 				m.chromeCols += gutter
 				oc.meta = append(oc.meta, m)
+			}
+			if th.secrets != nil {
+				kept, _, _ := scanInlineAfter(oc.prefix, tail[:cutRawPos], th, th.Base(), false)
+				oc.drawn = strings.Clone(th.lastDrawn(oc.drawn + kept.Text()))
 			}
 			oc.prefix = open[:len(oc.prefix)+cutRawPos]
 			rows = rows[commitRows:]

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -88,6 +89,9 @@ func sameTargetProvenanceModel(ev ui.Event) (string, bool) {
 // between. Every public method says which one it works in.
 type Scrollback struct {
 	entries []*Entry
+
+	// secrets is given to every entry; see scrub.go.
+	secrets *credentials.Scrubber
 
 	// scroll is the first visible row, counted from the top of the rendered
 	// transcript.
@@ -321,8 +325,9 @@ func (s *Scrollback) Append(ev ui.Event) {
 		lastIdx := len(s.entries) - 1
 		last := s.entries[lastIdx]
 		if last.Event.Kind == ev.Kind && last.Event.Agent == ev.Agent {
-			last.Body.WriteString(ev.Text)
-			s.bytes += len(ev.Text)
+			held := last.Body.Len()
+			last.join(ev.Text)
+			s.bytes += last.Body.Len() - held
 			if !ev.At.IsZero() {
 				last.until = ev.At
 			}
@@ -355,7 +360,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 			s.changed(n - 1)
 		}
 	}
-	e := &Entry{Event: ev, until: ev.At}
+	e := &Entry{Event: ev, until: ev.At, secrets: s.secrets}
 	if ev.Kind == ui.KindText || ev.Kind == ui.KindReasoning {
 		e.Body.WriteString(ev.Text)
 	}
@@ -1003,7 +1008,9 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 				if found {
 					lead += "."
 				}
-				head := render.Styled(th.Glyphs().Collapsed+" ", th.Subtle()).Concat(parseInlineSpans(lead, th, th.Muted()))
+				drawn := th
+				drawn.secrets = e.secrets
+				head := render.Styled(th.Glyphs().Collapsed+" ", th.Subtle()).Concat(parseInlineSpans(lead, drawn, th.Muted()))
 				lines = []render.Line{e.finishRow(th, th.Glyphs(), width, 0, head.Truncate(max(1, width-gutter)))}
 				meta = []rowMeta{{chromeCols: gutter}}
 			} else if s.StackWork && !verbose && workEntry(e) {
