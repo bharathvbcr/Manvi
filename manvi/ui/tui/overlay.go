@@ -38,6 +38,8 @@ const (
 	// OverlayCopy is the contextual smart copy picker (reply, code blocks, diffs, thinking).
 	OverlayCopy
 	OverlaySuggestions
+	// OverlayCommands is the unified searchable session shell command drawer.
+	OverlayCommands
 	// OverlayHistory is the fuzzy prompt history picker (Ctrl+R).
 	OverlayHistory
 )
@@ -209,6 +211,14 @@ func (o *Overlay) refilter() {
 		// subsequence. Keep literal matches in the order the reply gave them.
 		if o.Kind == OverlaySuggestions {
 			if strings.Contains(label, q) || strings.Contains(strings.ToLower(it.Value), q) {
+				sub = append(sub, it)
+			}
+			continue
+		}
+		if o.Kind == OverlayCommands {
+			if strings.Contains(label, q) ||
+				strings.Contains(strings.ToLower(it.Detail), q) ||
+				strings.Contains(strings.ToLower(it.Value), q) {
 				sub = append(sub, it)
 			}
 			continue
@@ -480,7 +490,7 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 	// terminal can still show a few rows of a long command.
 	room := inner.H - 1 - min(3, len(o.filtered))
 	rows := min(room, noteRows)
-	drewNote := o.notes && len(o.filtered) > 0 && (rows == noteRows || (o.Kind == OverlaySuggestions && rows > 0))
+	drewNote := o.notes && len(o.filtered) > 0 && (rows == noteRows || ((o.Kind == OverlaySuggestions || o.Kind == OverlayCommands) && rows > 0))
 	if drewNote {
 		var strip render.Rect
 		inner, strip = inner.SplitBottom(rows + 1)
@@ -616,7 +626,7 @@ func (o *Overlay) drawNote(b *render.Buffer, r render.Rect, th Theme) {
 	var rows []render.Line
 	for i, para := range strings.Split(item.Note, "\n") {
 		s := quiet
-		if i == 0 {
+		if i == 0 || o.Kind == OverlayCommands {
 			s = text
 		}
 		rows = append(rows, render.WrapText(para, max(r.W-2, 8), s)...)
@@ -1202,6 +1212,10 @@ func (a *App) acceptOverlay() []Effect {
 		a.overlay = nil
 		a.draftSuggestion(item.Value)
 		return nil
+	case OverlayCommands:
+		a.overlay = nil
+		a.setNotice("copied command ("+sizeLabel(len(item.Value))+")", StatusInfo)
+		return []Effect{EffectCopy{Text: item.Value}}
 	case OverlayCopy:
 		a.overlay = nil
 		a.setNotice("copied "+item.Label+" ("+sizeLabel(len(item.Value))+")", StatusInfo)

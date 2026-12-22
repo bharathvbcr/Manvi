@@ -56,6 +56,7 @@ const (
 	CmdCopyMenu
 	CmdSuggestions
 	CmdCopySuggestion
+	CmdCommands
 	CmdSearch
 	CmdFindNext
 	CmdFindPrev
@@ -154,6 +155,7 @@ var bindings = []Binding{
 	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxApproval, Label: "scroll card up"},
 	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxApproval, Label: "scroll card down"},
 	{Keys: []string{"v"}, Cmd: CmdToggleApprovalDiff, Ctx: CtxApproval, Label: "expand diff"},
+	{Keys: []string{"alt+x"}, Cmd: CmdCommands, Ctx: CtxApproval, Label: "shell commands"},
 	{Keys: []string{"enter"}, Cmd: CmdAccept, Ctx: CtxApproval, Label: "confirm"},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxApproval, Label: "deny"},
 
@@ -190,6 +192,8 @@ var bindings = []Binding{
 	{Keys: []string{"alt+c"}, Cmd: CmdCopySuggestion, Ctx: CtxScrollback, Label: "copy suggested command"},
 	{Keys: []string{"alt+r"}, Cmd: CmdSuggestions, Ctx: CtxPrompt, Label: "suggested commands"},
 	{Keys: []string{"alt+r"}, Cmd: CmdSuggestions, Ctx: CtxScrollback, Label: "suggested commands"},
+	{Keys: []string{"alt+x"}, Cmd: CmdCommands, Ctx: CtxPrompt, Label: "shell commands"},
+	{Keys: []string{"alt+x"}, Cmd: CmdCommands, Ctx: CtxScrollback, Label: "shell commands"},
 
 	// Scrollback.
 	{Keys: []string{"up", "k"}, Cmd: CmdSelectPrev, Ctx: CtxScrollback, Label: "prev entry", Hint: true},
@@ -496,6 +500,9 @@ func (a *App) key(binding string) []Effect {
 			return a.complete()
 		}
 		return fx
+	case CmdCommands:
+		a.openCommands(a.Current())
+		return nil
 	case CmdCopyMenu:
 		if v := a.Current(); v != nil {
 			if ov := CopyOverlay(v); ov != nil {
@@ -922,6 +929,19 @@ func (a *App) complete() []Effect {
 		a.overlay = nil
 		a.setNotice("Copying command", StatusInfo)
 		return []Effect{EffectCopy{Text: item.Value}}
+	}
+	if a.overlay.Kind == OverlayCommands {
+		if v := a.Current(); v == nil || v.Approval() != nil {
+			a.setNotice("Cannot draft while approval is active — Enter copies", StatusWarn)
+			return nil
+		}
+		item, ok := a.overlay.Selected()
+		if !ok {
+			return nil
+		}
+		a.overlay = nil
+		a.draftSuggestion(item.Value)
+		return nil
 	}
 	return a.acceptOverlay()
 }
