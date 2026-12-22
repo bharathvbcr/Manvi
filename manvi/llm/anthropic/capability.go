@@ -287,7 +287,10 @@ func validateRequest(req llm.Request, mode ThinkingMode, continuePaused bool) er
 // turns, and it removes reasoning the new model could have read (Claude Opus 5.5
 // reads Claude Sonnet 5.5's, and the other way round on the Claude API). It also
 // loses the reasoning on a switch back: no earlier model reads an Opus 5.6 or
-// Sonnet 5.6 block, but 5.6 reads its own again when the history still holds it.
+// Sonnet 5.6 block, but 5.6 reads its own again when the request still carries it
+// behind an unchanged prefix. Blocks behind a client-side edit (a compaction, an
+// eviction, a changed tool set) are gone by then: session.StripStale removes them
+// from every later request, whichever model it goes to.
 // So any two models are replayable, with one exception that is about the target and
 // not the switch: a model that does not reason is sent no thinking
 // configuration, and handing it history full of thinking blocks is not a case

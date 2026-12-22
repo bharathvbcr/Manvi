@@ -400,9 +400,9 @@ func staleSpans(events []Event, floor int) (spans, error) {
 			if err := json.Unmarshal(event.Data, &data); err != nil {
 				return spans{}, fmt.Errorf("session: event %d: %w", event.Seq, err)
 			}
-			if data.Why == WhyToolsAdded {
+			if data.boundary() {
 				// Every message before the frame was signed against a tool set
-				// that no longer exists.
+				// that no longer exists, or was refused by the provider.
 				flush()
 				leading = len(messages)
 			}

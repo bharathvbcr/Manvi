@@ -83,7 +83,7 @@ func (c *convo) turn(system, prompt string, tune func(*Config, *bus.Bus)) error 
 	b := bus.New()
 	cfg := Config{
 		Provider: anthropic.New(c.url, adaptertest.Secret("sk-FIXTURE-not-a-real-key")),
-		Model:    "claude-opus-5-5", SystemPrompt: system,
+		Model:    "claude-opus-5-6", SystemPrompt: system,
 		MaxSteps: 16, MaxTokens: 1024, AssertInvariant: true,
 	}
 	if tune != nil {

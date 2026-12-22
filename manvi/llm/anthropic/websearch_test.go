@@ -80,8 +80,14 @@ func TestWebSearchRidesOnlyOnRequestsThatCanCallTools(t *testing.T) {
 	}
 	none := request()
 	none.NoToolCalls = true
+	// The tool stays declared, because removing it would invalidate the thinking
+	// already in the conversation; tool_choice none is what forbids the call.
+	if body := sendOne(t, adapter, server, none); !strings.Contains(body, `"tool_choice":{"type":"none"}`) || !strings.Contains(body, WebSearchToolType) {
+		t.Errorf("a request that forbids tool calls must keep the tool under tool_choice none: %s", body)
+	}
+	none.Model = "claude-haiku-4-5" // not listed as supporting the tool
 	if body := sendOne(t, adapter, server, none); strings.Contains(body, "web_search") {
-		t.Errorf("a request that forbids tool calls gained network reach: %s", body)
+		t.Errorf("an unlisted model was sent the hosted tool: %s", body)
 	}
 	if adapter.MaxSearches(noTools) != 0 || adapter.MaxSearches(none) != 0 {
 		t.Errorf("the budget reserves searches the request cannot make")

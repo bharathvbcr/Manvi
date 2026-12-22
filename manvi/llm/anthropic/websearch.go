@@ -1,6 +1,7 @@
 package anthropic
 
 import (
+	"crypto/sha256"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
@@ -72,11 +73,32 @@ func (a *Adapter) SetWebSearch(maxUses int) error {
 	return nil
 }
 
-// searchActive reports whether the tool rides on req. Only a request that offers
-// tools and permits calling them gets it, so a summarisation or classification
-// call made through the same adapter never gains network reach.
+// searchActive reports whether the model may search in req. Only a request that
+// offers tools and permits calling them can, so a summarisation or
+// classification call made through the same adapter never gains network reach.
 func (a *Adapter) searchActive(req llm.Request) bool {
-	return a.webSearchMaxUses > 0 && len(req.Tools) > 0 && !req.NoToolCalls
+	return a.searchDeclared(req) && !req.NoToolCalls
+}
+
+// searchDeclared reports whether the tool is on req at all. A request that
+// forbids tool calls still declares it, under tool_choice none, because tools
+// and system are what a thinking block is bound to: leaving the tool and its
+// note out of one request invalidates every block already in the conversation
+// (platform.claude.com, preserved-thinking/change-tools-or-instructions: "set
+// tool_choice none, and keep tools as it was"). An unlisted model gets it on no
+// such request; where it could be called, searchTool refuses loudly.
+func (a *Adapter) searchDeclared(req llm.Request) bool {
+	return a.webSearchMaxUses > 0 && len(req.Tools) > 0 && (!req.NoToolCalls || webSearchModels[req.Model])
+}
+
+// HostedFrame answers llm.HostedFramer: the hosted search tool and the note that
+// joins the system prompt with it. The note goes in as a hash, so a build that
+// rewords it does not replay thinking produced under the old wording.
+func (a *Adapter) HostedFrame(req llm.Request) string {
+	if !a.searchDeclared(req) || !webSearchModels[req.Model] {
+		return ""
+	}
+	return fmt.Sprintf("%s:%d:%x", WebSearchToolType, a.webSearchMaxUses, sha256.Sum256([]byte(webSearchNote)))
 }
 
 // MaxSearches answers budget.SearchBounder.
@@ -98,7 +120,7 @@ type wireServerTool struct {
 // nothing. A refusal is an error rather than a silent omission: an operator who
 // turned search on and got none would conclude the model had nothing to look up.
 func (a *Adapter) searchTool(req llm.Request) (wireServerTool, bool, error) {
-	if !a.searchActive(req) {
+	if !a.searchDeclared(req) {
 		return wireServerTool{}, false, nil
 	}
 	if !webSearchModels[req.Model] {
@@ -307,7 +329,8 @@ func infoOf(b wireBlock) (rawInfo, bool) {
 
 // pairing enforces what the API requires of server blocks across a history: a
 // server_tool_use may be left without its result only while the turn is still
-// open, and a result needs a server_tool_use before it. A history that breaks
+// open or when the next response opened with that result, and a result needs a
+// server_tool_use before it. A history that breaks
 // either is a 400 on every later request, and a turn cancelled between a search
 // and its result produces exactly that.
 type pairing struct {
@@ -316,17 +339,14 @@ type pairing struct {
 
 // settle filters one assistant message's blocks. canLeaveOpen says the message
 // is followed by what the API accepts as the rest of an open turn: nothing (a
-// paused turn), or a user message holding only tool_result blocks.
-func (p *pairing) settle(blocks []wireBlock, canLeaveOpen bool) []wireBlock {
+// paused turn), or a user message holding only tool_result blocks. later is the
+// blocks of the assistant message that directly follows, if any: the
+// continuation of a paused turn, which answers the call the pause left open.
+func (p *pairing) settle(blocks []wireBlock, canLeaveOpen bool, later []wireBlock) []wireBlock {
 	if p.open == nil {
 		p.open = map[string]bool{}
 	}
-	resolved := map[string]bool{}
-	for _, b := range blocks {
-		if info, ok := infoOf(b); ok && info.Type == BlockWebSearchResult {
-			resolved[info.ToolUseID] = true
-		}
-	}
+	resolved, answered := resultIDs(blocks), resultIDs(later)
 	out := make([]wireBlock, 0, len(blocks))
 	for _, b := range blocks {
 		info, ok := infoOf(b)
@@ -336,7 +356,7 @@ func (p *pairing) settle(blocks []wireBlock, canLeaveOpen bool) []wireBlock {
 		case info.Type == BlockServerToolUse:
 			if resolved[info.ID] {
 				out = append(out, b)
-			} else if canLeaveOpen {
+			} else if canLeaveOpen || answered[info.ID] {
 				p.open[info.ID] = true
 				out = append(out, b)
 			}
@@ -350,6 +370,28 @@ func (p *pairing) settle(blocks []wireBlock, canLeaveOpen bool) []wireBlock {
 		}
 	}
 	return out
+}
+
+// resultIDs is the server_tool_use ids that blocks hold a result for.
+func resultIDs(blocks []wireBlock) map[string]bool {
+	ids := map[string]bool{}
+	for _, b := range blocks {
+		if info, ok := infoOf(b); ok && info.Type == BlockWebSearchResult {
+			ids[info.ToolUseID] = true
+		}
+	}
+	return ids
+}
+
+// continuation is the server blocks of the assistant message after msgs[i], as
+// they will be replayed; nil when the next message is not one, or no longer
+// matches what the provider sent.
+func continuation(msgs []llm.Message, i int) ([]wireBlock, error) {
+	if i+1 >= len(msgs) || msgs[i+1].Role != llm.RoleAssistant {
+		return nil, nil
+	}
+	blocks, _, err := replayServer(msgs[i+1])
+	return blocks, err
 }
 
 func hasUse(blocks []wireBlock, id string) bool {
