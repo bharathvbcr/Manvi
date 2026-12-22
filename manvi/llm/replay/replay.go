@@ -263,6 +263,7 @@ var (
 	_ budget.MaxTokensReporter       = (*Record)(nil)
 	_ budget.SearchBounder           = (*Record)(nil)
 	_ llm.ReasoningReplayer          = (*Record)(nil)
+	_ llm.HostedFramer               = (*Record)(nil)
 	_ llm.TextOnlyToolHistory        = (*Record)(nil)
 	_ llm.RequestTextOnlyToolHistory = (*Record)(nil)
 	_ llm.ContextCapabilityProvider  = (*Record)(nil)
@@ -355,6 +356,10 @@ func (r *Record) ReplayableOn(fromModel, toModel string) bool {
 	}
 	return fromModel == toModel
 }
+
+// HostedFrame forwards what the inner provider adds to a request's system prompt
+// and tools.
+func (r *Record) HostedFrame(req llm.Request) string { return llm.HostedFrameOf(r.inner, req) }
 
 // RequiresTextOnlyToolHistory forwards the inner provider's text-only tool
 // history rule.

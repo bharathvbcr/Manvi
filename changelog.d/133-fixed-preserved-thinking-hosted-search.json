@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Hosted web search no longer invalidates earlier Claude thinking, which Opus 5.6 and Sonnet 5.6 refuse with a 400. A chat-only turn keeps the search tool declared under `tool_choice: none`, a paused search is replayed as it was sent, and turning search on or off strips the earlier signed reasoning. If the API still refuses a thinking block as bound to a different conversation, Manvi records it, strips the earlier reasoning and sends the request once more instead of failing on every later turn."
+}

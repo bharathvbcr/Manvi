@@ -53,7 +53,19 @@ const (
 	WhyOpened     = "opened"
 	WhyToolsAdded = "tools_added"
 	WhyCarried    = "carried"
+	// WhyHostedChanged is a frame whose provider-hosted additions (Hosted)
+	// changed, and WhyThinkingRejected one recorded because the provider refused
+	// the conversation's thinking as bound to a different history. Both are
+	// boundaries, as WhyToolsAdded is.
+	WhyHostedChanged    = "hosted_changed"
+	WhyThinkingRejected = "thinking_rejected"
 )
+
+// boundary reports whether the signed reasoning recorded before the frame is
+// stale: it was produced under a different frame, or the provider said so.
+func (d FrameData) boundary() bool {
+	return d.Why == WhyToolsAdded || d.Why == WhyHostedChanged || d.Why == WhyThinkingRejected
+}
 
 const (
 	// WireFrame records the conversation's declared system prompt and tools.
@@ -68,12 +80,15 @@ type (
 	// the bytes sent are the same on every request. Added names the tools a
 	// WhyToolsAdded frame brought in. Through is set only on a WhyCarried frame:
 	// the sequence number of the last event in the file when retention trimmed it.
+	// Hosted identifies what the adapter adds to the two on its own, such as a
+	// provider-hosted tool (llm.HostedFrameOf), empty when it adds nothing.
 	FrameData struct {
 		System  string           `json:"system"`
 		Tools   []llm.ToolSchema `json:"tools,omitempty"`
 		Why     string           `json:"why"`
 		Added   []string         `json:"added,omitempty"`
 		Through int              `json:"through,omitempty"`
+		Hosted  string           `json:"hosted,omitempty"`
 	}
 	// NoticeData is one mid-conversation system message. Text is exactly what
 	// the model was sent, rendered once when the notice was recorded, so a
@@ -173,7 +188,7 @@ func (w *wireState) foldAssistant(sendable, staleEmptied bool) {
 }
 
 func (w *wireState) foldFrame(data FrameData) {
-	if data.Why == WhyToolsAdded {
+	if data.boundary() {
 		w.boundaries++
 	}
 	if data.Why == WhyCarried {

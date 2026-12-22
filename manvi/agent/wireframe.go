@@ -3,11 +3,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
@@ -120,6 +123,10 @@ func (l *Loop) settleFrameContext(ctx context.Context) error {
 //     replayed behind a prefix nobody can vouch for. Mid tool round it waits for
 //     the turn to end, as a growth does.
 //   - A frame, and wanted tools it lacks: a growth, at a turn boundary.
+//   - A frame whose provider-hosted additions differ from what this turn's
+//     requests will carry (hosted web search turned on or off, or its bound or
+//     wording changed): a boundary, at once. Unlike a missing tool it cannot
+//     wait, because the adapter sends the change either way.
 func (l *Loop) planFrame() (*session.FrameData, error) {
 	state := l.log.Wire()
 	wanted := l.declarableSchemas()
@@ -137,22 +144,38 @@ func (l *Loop) planFrame() (*session.FrameData, error) {
 		system = l.log.Scrubbed(l.cfg.SystemPrompt)
 	}
 	if !slices.ContainsFunc(history, func(m llm.Message) bool { return m.Role == llm.RoleAssistant }) {
-		return &session.FrameData{System: system, Tools: sortedTools(wanted), Why: session.WhyOpened}, nil
+		return &session.FrameData{
+			System: system, Tools: sortedTools(wanted), Why: session.WhyOpened, Hosted: l.hostedFrame(wanted),
+		}, nil
 	}
 	if !AtTurnBoundary(history) {
 		return nil, nil
 	}
 	return &session.FrameData{
 		System: system, Tools: sortedTools(wanted), Why: session.WhyToolsAdded, Added: toolNames(wanted),
+		Hosted: l.hostedFrame(wanted),
 	}, nil
 }
 
+// hostedFrame identifies what the provider adds to a request that declares tools.
+func (l *Loop) hostedFrame(tools []llm.ToolSchema) string {
+	return llm.HostedFrameOf(l.cfg.Provider, llm.Request{Model: l.cfg.Model, Tools: tools})
+}
+
 // growFrame is the frame that re-declares frame with the wanted tools it lacks,
-// at a turn boundary; nil when there is nothing to add or the turn is not over.
+// at a turn boundary, or with changed provider-hosted additions, at any time;
+// nil when nothing changed or a growth has to wait for the turn to end.
 func (l *Loop) growFrame(frame *session.FrameData, wanted []llm.ToolSchema) (*session.FrameData, error) {
+	var rehosted *session.FrameData
+	// The frame is read back from the log, so the comparison is in the log's
+	// scrubbed form: otherwise a scrubber that rewrote the value would make every
+	// turn look like a change and strip its reasoning.
+	if hosted := l.hostedFrame(frame.Tools); l.log.Scrubbed(hosted) != frame.Hosted {
+		rehosted = &session.FrameData{System: frame.System, Tools: frame.Tools, Why: session.WhyHostedChanged, Hosted: hosted}
+	}
 	added := undeclared(frame.Tools, wanted)
 	if len(added) == 0 {
-		return nil, nil
+		return rehosted, nil
 	}
 	history, err := l.log.DeriveMessagesView()
 	if err != nil {
@@ -161,13 +184,58 @@ func (l *Loop) growFrame(frame *session.FrameData, wanted []llm.ToolSchema) (*se
 	// Mid tool round the assistant turn awaiting its result keeps its signed
 	// reasoning, so the growth waits for the turn to end.
 	if !AtTurnBoundary(history) {
-		return nil, nil
+		return rehosted, nil
 	}
+	tools := sortedTools(append(slices.Clone(frame.Tools), added...))
 	return &session.FrameData{
 		System: frame.System,
-		Tools:  sortedTools(append(slices.Clone(frame.Tools), added...)),
+		Tools:  tools,
 		Why:    session.WhyToolsAdded, Added: toolNames(added),
+		Hosted: l.hostedFrame(tools),
 	}, nil
+}
+
+// thinkingRejectedText is the part of the provider's 400 that names a thinking
+// block whose prefix changed. The API gives the error no code of its own and
+// documents this sentence as the one to match (platform.claude.com,
+// preserved-thinking/fix-bound-to-a-different-conversation).
+const thinkingRejectedText = "The block is bound to a different conversation"
+
+func isThinkingRejected(err error) bool {
+	var te *transport.Error
+	return errors.As(err, &te) && te.Status == http.StatusBadRequest && strings.Contains(te.Body, thinkingRejectedText)
+}
+
+// recoverFromRejectedThinking records that the provider refused the signed
+// reasoning of request and prepares the history without it. ok is false when the
+// request held none, or this Loop sends no frame to record the refusal on: then
+// sending again would change nothing.
+//
+// It is the net under the rules above, for an edit they do not know about and
+// for logs an older build wrote. Left alone, the refused blocks stay in the
+// projection and every later turn fails the same way. The record is a boundary
+// in the log, so the loss is visible, happens once, and holds after a resume;
+// reasoning produced from here on is replayed as usual.
+func (l *Loop) recoverFromRejectedThinking(ctx context.Context, request llm.Request) (prepared preparedHistory, ok bool, err error) {
+	frame := l.frozenFrame()
+	if frame == nil || !slices.ContainsFunc(request.Messages, func(m llm.Message) bool {
+		_, n := llm.DropSignedReasoning(m)
+		return n > 0
+	}) {
+		return preparedHistory{}, false, nil
+	}
+	if _, err := l.log.Append(session.WireFrame, session.FrameData{
+		System: frame.System, Tools: frame.Tools, Why: session.WhyThinkingRejected, Hosted: frame.Hosted,
+	}); err != nil {
+		return preparedHistory{}, false, err
+	}
+	l.wire = l.log.Wire()
+	history, err := l.log.DeriveMessagesView()
+	if err != nil {
+		return preparedHistory{}, false, err
+	}
+	prepared, err = l.prepareHistoryContext(ctx, history)
+	return prepared, err == nil, err
 }
 
 // toolNames is the names of schemas, sorted.

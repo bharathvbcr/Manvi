@@ -151,11 +151,16 @@ var catalogue = llm.Catalogue{
 	// a request for exactly 128,000 is accepted.
 	//
 	// SupportsReasoning says whether this adapter can drive the model's
-	// reasoning through Request.Effort. The Claude 5.5 models reason
+	// reasoning through Request.Effort. The Claude 5.5 and 5.6 models reason
 	// adaptively and refuse the budget_tokens setting Effort is encoded as,
 	// and the other providers' models take no Effort here at all; claiming it
 	// would turn an Effort request into a 400 from Bedrock instead of a
 	// refusal before the call.
+	// Bedrock serves the 5.6 models through us. and global. profiles only, and
+	// Opus 5.6 only to an account with 30-day data retention turned on
+	// (platform.claude.com, Claude on Amazon Bedrock, read 2026-12-21).
+	"anthropic.claude-opus-5-6":                withoutSampling(bedrockModel("anthropic.claude-opus-5-6", 1_000_000, 128_000, true, false)),
+	"anthropic.claude-sonnet-5-6":              withoutSampling(bedrockModel("anthropic.claude-sonnet-5-6", 1_000_000, 128_000, true, false)),
 	"anthropic.claude-opus-5-5":                withoutSampling(bedrockModel("anthropic.claude-opus-5-5", 1_000_000, 128_000, true, false)),
 	"anthropic.claude-sonnet-5-5":              withoutSampling(bedrockModel("anthropic.claude-sonnet-5-5", 1_000_000, 128_000, true, false)),
 	"anthropic.claude-haiku-5-5":               withoutSampling(bedrockModel("anthropic.claude-haiku-5-5", 1_000_000, 128_000, true, false)),
@@ -182,10 +187,10 @@ var catalogue = llm.Catalogue{
 // A model that takes Effort accepts the levels the adapter encodes.
 // withoutSampling marks a model that refuses a pinned temperature, top_p or
 // top_k, so a caller that would pin one for a repeatable answer sends none.
-// Claude Opus 5.5 and Haiku 5.5 return 400 for non-default sampling; Sonnet
-// 5.5 is marked with them, because sending no temperature to a model that
-// would take one only gives up the pin, while sending one to a model that
-// refuses it fails every request.
+// Claude Opus 5.6, Sonnet 5.6, Opus 5.5 and Haiku 5.5 return 400 for
+// non-default sampling; Sonnet 5.5 is marked with them, because sending no
+// temperature to a model that would take one only gives up the pin, while
+// sending one to a model that refuses it fails every request.
 func withoutSampling(c llm.Capability) llm.Capability {
 	c.RejectsSampling = true
 	return c

@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`) can be selected on the Anthropic and Bedrock providers, with their limits, prices and, on the Anthropic provider, effort levels and hosted web search. On Bedrock use the `us.` or `global.` profile. Tier defaults are unchanged. Opus 5.6 requires 30-day data retention: an organization with zero data retention gets a 400 unless Anthropic has approved it."
+}
