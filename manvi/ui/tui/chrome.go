@@ -217,10 +217,8 @@ func (a *App) chromeStateFor(target *AgentView) ChromeState {
 		spaced := false
 		if target.Status.Busy && area.H > 4 {
 			area, _ = area.SplitBottom(1)
-			if !drawerVisible && target.Scroll != nil && target.Scroll.StackWork && area.H > 6 {
-				if target.liveThoughtPreview() != "" {
-					area, _ = area.SplitBottom(1)
-				}
+			if target.shouldShowLiveThoughtPreview(a.Theme, drawerVisible, area.H) {
+				area, _ = area.SplitBottom(1)
 			}
 			if area.H > 8 {
 				area, _ = area.SplitBottom(1)
