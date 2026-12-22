@@ -53,7 +53,9 @@ func executeScheduledSessionTurn(
 		return fmt.Errorf("build session %s: %w", sched.SessionID, err)
 	}
 	defer func() {
-		_ = s.release(context.Background())
+		releaseCtx, releaseCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer releaseCancel()
+		_ = s.release(releaseCtx)
 	}()
 
 	// Enforce replayResumedLeases semantics: a resumed daemon session never

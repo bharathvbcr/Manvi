@@ -43,9 +43,6 @@ func TestScheduleRunnerUnattendedExecutionAndIdleExitDeferral(t *testing.T) {
 		t.Fatalf("MkdirTemp: %v", err)
 	}
 	defer func() { _ = os.RemoveAll(sockDir) }()
-	if err := os.Chmod(sockDir, 0o700); err != nil {
-		t.Fatalf("Chmod: %v", err)
-	}
 	sockPath := filepath.Join(sockDir, "serve.sock")
 
 	srv, err := ListenSocket(ctx, SocketConfig{
@@ -65,7 +62,7 @@ func TestScheduleRunnerUnattendedExecutionAndIdleExitDeferral(t *testing.T) {
 	go func() { serveDone <- srv.Serve(ctx) }()
 
 	// Connect client 1, create a schedule 250ms in the future (> IdleExit 150ms), then disconnect!
-	conn1, err := net.Dial("unix", sockPath)
+	conn1, err := (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
 	if err != nil {
 		t.Fatalf("dial 1: %v", err)
 	}

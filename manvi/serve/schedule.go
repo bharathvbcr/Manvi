@@ -147,13 +147,13 @@ type ScheduleRunner struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 
-	mu         sync.Mutex
-	started    bool
-	closed     bool
-	active     map[string]*activeScheduleRun
-	approvals  map[string]*parkedApproval
-	runWG      sync.WaitGroup
-	loopDone   chan struct{}
+	mu        sync.Mutex
+	started   bool
+	closed    bool
+	active    map[string]*activeScheduleRun
+	approvals map[string]*parkedApproval
+	runWG     sync.WaitGroup
+	loopDone  chan struct{}
 }
 
 // ScheduleRunnerConfig configures NewScheduleRunner.
@@ -268,11 +268,15 @@ func (r *ScheduleRunner) ActiveCount() int {
 	r.mu.Lock()
 	live := len(r.active) + len(r.approvals)
 	closed := r.closed
+	baseCtx := r.ctx
 	r.mu.Unlock()
 	if closed {
 		return 0
 	}
-	pending, err := r.store.ListSchedules(context.Background(), sessstore.ScheduleFilter{
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	pending, err := r.store.ListSchedules(baseCtx, sessstore.ScheduleFilter{
 		Statuses: []sessstore.ScheduleStatus{
 			sessstore.SchedulePending,
 			sessstore.ScheduleRunning,
@@ -294,7 +298,13 @@ func (r *ScheduleRunner) StatusSnapshot() ([]SessionSchedule, []SessionApproval)
 	if r == nil {
 		return nil, nil
 	}
-	items, err := r.store.ListSchedules(context.Background(), sessstore.ScheduleFilter{
+	r.mu.Lock()
+	baseCtx := r.ctx
+	r.mu.Unlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	items, err := r.store.ListSchedules(baseCtx, sessstore.ScheduleFilter{
 		Statuses: []sessstore.ScheduleStatus{
 			sessstore.SchedulePending,
 			sessstore.ScheduleRunning,
@@ -337,9 +347,10 @@ func (r *ScheduleRunner) StopAll(ctx context.Context, wait time.Duration) (stopp
 		}
 		close(p.done)
 	}
+	cancelCtx := context.WithoutCancel(ctx)
 	for _, run := range runs {
 		run.cancel()
-		_, _, _ = r.store.CancelSchedule(context.Background(), run.sched.ID)
+		_, _, _ = r.store.CancelSchedule(cancelCtx, run.sched.ID)
 	}
 
 	deadline := time.NewTimer(wait)
@@ -577,12 +588,13 @@ func (r *ScheduleRunner) parkApproval(ctx context.Context, sched sessstore.Sched
 	r.approvals[aid] = entry
 	r.mu.Unlock()
 
-	_, _ = r.store.UpdateScheduleStatus(context.Background(), sched.ID, sessstore.ScheduleApprovalWaiting, "", aid)
+	statusCtx := context.WithoutCancel(ctx)
+	_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleApprovalWaiting, "", aid)
 
 	select {
 	case dec := <-entry.reply:
 		// Restore status to running while the turn continues.
-		_, _ = r.store.UpdateScheduleStatus(context.Background(), sched.ID, sessstore.ScheduleRunning, "", "")
+		_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleRunning, "", "")
 		return dec, nil
 	case <-ctx.Done():
 		r.mu.Lock()
@@ -698,21 +710,22 @@ func (r *ScheduleRunner) launch(sched sessstore.Schedule) {
 			r.mu.Unlock()
 		}()
 
+		statusCtx := context.WithoutCancel(runCtx)
 		if r.exec == nil {
-			_, _ = r.store.UpdateScheduleStatus(context.Background(), sched.ID, sessstore.ScheduleFailed, "no scheduled turn executor configured", "")
+			_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleFailed, "no scheduled turn executor configured", "")
 			return
 		}
 		err := r.exec(runCtx, sched, daemonApprover{runner: r, sched: sched})
 		if err != nil {
 			// Preserve cancelled status if explicitly cancelled.
-			cur, getErr := r.store.GetSchedule(context.Background(), sched.ID)
+			cur, getErr := r.store.GetSchedule(statusCtx, sched.ID)
 			if getErr == nil && cur.Status == sessstore.ScheduleCancelled {
 				return
 			}
-			_, _ = r.store.UpdateScheduleStatus(context.Background(), sched.ID, sessstore.ScheduleFailed, err.Error(), "")
+			_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleFailed, err.Error(), "")
 			return
 		}
-		_, _ = r.store.UpdateScheduleStatus(context.Background(), sched.ID, sessstore.ScheduleCompleted, "", "")
+		_, _ = r.store.UpdateScheduleStatus(statusCtx, sched.ID, sessstore.ScheduleCompleted, "", "")
 	}()
 }
 

@@ -3,16 +3,19 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"syscall"
+
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
 // spawnDetachedServeDaemon launches `manvi serve --listen <socketPath>` in its
 // own session (Setsid: true) so it outlives the TUI terminal process.
-func spawnDetachedServeDaemon(socketPath string) error {
+func spawnDetachedServeDaemon(ctx context.Context, socketPath string) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("locate manvi binary: %w", err)
@@ -27,7 +30,8 @@ func spawnDetachedServeDaemon(socketPath string) error {
 	}
 	defer func() { _ = devNull.Close() }()
 
-	cmd := exec.Command(exe, "serve", "--listen", socketPath) //nolint:gosec // spawns the current manvi executable with validated local socket path
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), exe, "serve", "--listen", socketPath) //nolint:gosec // spawns the current manvi executable with validated local socket path
+	cmd.Env = childenv.Inherit()
 	cmd.Stdin = devNull
 	cmd.Stdout = devNull
 	cmd.Stderr = devNull

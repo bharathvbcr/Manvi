@@ -205,7 +205,9 @@ func (h *harnessHost) syncDaemonOnce(ctx context.Context) {
 			defer close(done)
 			select {
 			case dec := <-reply:
-				_, _ = dc.DecideApproval(context.Background(), serve.SessionApprovalsDecideParams{
+				decCtx, decCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer decCancel()
+				_, _ = dc.DecideApproval(decCtx, serve.SessionApprovalsDecideParams{
 					ApprovalID: approvalID,
 					Allow:      dec.Allow,
 					Reason:     dec.Reason,
@@ -216,7 +218,7 @@ func (h *harnessHost) syncDaemonOnce(ctx context.Context) {
 				h.daemonMu.Lock()
 				delete(h.seenApprovals, approvalID)
 				h.daemonMu.Unlock()
-				h.syncDaemonOnce(context.Background())
+				h.syncDaemonOnce(decCtx)
 			case <-ctx.Done():
 				// TUI exited without deciding: leave parked fail-closed in the daemon.
 			}

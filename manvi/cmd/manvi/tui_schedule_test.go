@@ -169,7 +169,9 @@ func TestScheduleSlashCommandsAndDaemonApprovalRoundTrip(t *testing.T) {
 		t.Fatalf("ListenSocket: %v", err)
 	}
 
-	schedRunner.Start(ctx)
+	if err := schedRunner.Start(ctx); err != nil {
+		t.Fatalf("schedRunner.Start: %v", err)
+	}
 	t.Cleanup(func() { _ = schedRunner.Close() })
 
 	errCh := make(chan error, 1)

@@ -2,8 +2,11 @@
 
 package main
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
-func spawnDetachedServeDaemon(string) error {
+func spawnDetachedServeDaemon(context.Context, string) error {
 	return errors.New("detached unix-socket manvi serve daemon is only supported on Unix platforms")
 }

@@ -161,7 +161,7 @@ func (c *daemonClient) EnsureDaemon(ctx context.Context) error {
 	if _, err := c.Status(ctx); err == nil {
 		return nil
 	}
-	if err := spawnDetachedServeDaemon(c.socketPath); err != nil {
+	if err := spawnDetachedServeDaemon(ctx, c.socketPath); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(3 * time.Second)

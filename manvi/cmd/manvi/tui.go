@@ -753,11 +753,11 @@ type harnessHost struct {
 	// fields that test needs, and a nil resolver reached from a turn would be a
 	// panic in production code that no test covers.
 	// Daemon client and parked-approval deduplication for scheduled sessions.
-	daemonMu       sync.Mutex
-	daemon         *daemonClient
-	seenApprovals  map[string]bool
-	noDaemonSpawn  bool
-	credOnce sync.Once
+	daemonMu      sync.Mutex
+	daemon        *daemonClient
+	seenApprovals map[string]bool
+	noDaemonSpawn bool
+	credOnce      sync.Once
 	// resolver is this process's one credential resolver, and scrubber is the
 	// backstop armed from it. One of each, shared: a scrubber armed from a
 	// resolver that some other part of the process replaced is a backstop that

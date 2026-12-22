@@ -332,33 +332,35 @@ func (s *Store) ClaimDueSchedules(ctx context.Context, now time.Time, limit int)
 	}
 	defer func() { _ = conn.Close() }()
 
-	rows, err := conn.QueryContext(ctx, `
-		SELECT id, session_id, prompt, run_at, status, work_dir,
-		       created_at, updated_at, started_at, finished_at, last_error, approval_id
-		FROM schedules
-		WHERE status = ? AND run_at <= ?
-		ORDER BY run_at ASC, id ASC
-		LIMIT ?`, string(SchedulePending), nowStr, limit)
-	if err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
-		return nil, fmt.Errorf("session: query due schedules: %w", err)
-	}
-	var claimed []Schedule
-	for rows.Next() {
-		item, scanErr := scanSchedule(rows)
-		if scanErr != nil {
-			_ = rows.Close()
-			_, _ = conn.ExecContext(ctx, "ROLLBACK")
-			return nil, scanErr
+	claimed, err := func() ([]Schedule, error) {
+		rows, queryErr := conn.QueryContext(ctx, `
+			SELECT id, session_id, prompt, run_at, status, work_dir,
+			       created_at, updated_at, started_at, finished_at, last_error, approval_id
+			FROM schedules
+			WHERE status = ? AND run_at <= ?
+			ORDER BY run_at ASC, id ASC
+			LIMIT ?`, string(SchedulePending), nowStr, limit)
+		if queryErr != nil {
+			return nil, fmt.Errorf("session: query due schedules: %w", queryErr)
 		}
-		claimed = append(claimed, item)
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
+		defer func() { _ = rows.Close() }()
+		var out []Schedule
+		for rows.Next() {
+			item, scanErr := scanSchedule(rows)
+			if scanErr != nil {
+				return nil, scanErr
+			}
+			out = append(out, item)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			return nil, rowsErr
+		}
+		return out, nil
+	}()
+	if err != nil {
 		_, _ = conn.ExecContext(ctx, "ROLLBACK")
 		return nil, err
 	}
-	_ = rows.Close()
 
 	for i := range claimed {
 		_, err := conn.ExecContext(ctx, `
