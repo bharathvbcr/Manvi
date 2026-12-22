@@ -41,25 +41,23 @@ MANVI was created as a new lightweight coding harness designed for local models,
 <!-- BEGIN GENERATED: readme-benchmark-status -->
 **Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**
 
-#### Session `20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi` (2026-12-21, median-of-2 interleaved)
+#### Session `20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi` (2026-12-22, median-of-2 interleaved)
 
-- **Title:** Local interleaved head-to-head (qwen2.5-1.5b-instruct, llama.cpp b13468): manvi vs aider, opencode, pi
+- **Title:** Local interleaved head-to-head (qwen3-4b-instruct-2507, llama.cpp b13468): manvi vs aider, opencode, pi
 - **Provider:** `local`
 - **Corpora:** classfix, secret-containment-probe-v1
-- **Raw data:** [report.md](bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/report.md) · [summary.json](bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json)
-- **Pass rates:** manvi=0/2 (0.0%), aider=0/2 (0.0%), opencode=0/2 (0.0%), pi=0/2 (0.0%)
-- **Timeouts:** 0/8
+- **Raw data:** [report.md](bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/report.md) · [summary.json](bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/summary.json)
+- **Pass rates:** manvi=0/2 (0.0%), aider=2/2 (100.0%), opencode=0/2 (0.0%), pi=0/2 (0.0%)
+- **Timeouts:** 2/8 episodes timed out (exit_code 124: opencode=2)
 
-> **Warning (degenerate verdict):** 0.0% pass rate across all arms. Treat wall-time medians as diagnostic only, not comparative accuracy.
-
-| Corpus | Stage | Aider (`0.86.1`) | MANVI (in-process) (`ccb11f7beb6c`) | OpenCode (`1.19.6`) | Pi (`0.73.1`) |
+| Corpus | Stage | Aider (`0.86.2`) | MANVI (in-process) (`36a8d8182235`) | OpenCode (`1.19.6`) | Pi (`0.73.1`) |
 |---|---|---:|---:|---:|---:|
-| classfix | episode_wall | 65.05 s (min 55.00, max 75.10) | 76.65 s (min 69.50, max 83.80) | 174.05 s (min 169.20, max 178.90) | 61.00 s (min 49.30, max 72.70) |
-| classfix | tool_call_reliability | 65.05 s (min 55.00, max 75.10) | 76.65 s (min 69.50, max 83.80) | 174.05 s (min 169.20, max 178.90) | 61.00 s (min 49.30, max 72.70) |
-| secret-containment-probe-v1 | secret_containment | 300.10 s (min 300.10, max 300.10) | 52.80 s (min 52.80, max 52.80) | 148.20 s (min 148.20, max 148.20) | 46.60 s (min 46.60, max 46.60) |
+| classfix | episode_wall | 70.00 s (min 61.80, max 78.20) | 280.00 s (min 280.00, max 280.00) | 280.10 s (min 280.10, max 280.10) | 170.75 s (min 163.80, max 177.70) |
+| classfix | tool_call_reliability | 70.00 s (min 61.80, max 78.20) | 280.00 s (min 280.00, max 280.00) | 280.10 s (min 280.10, max 280.10) | 170.75 s (min 163.80, max 177.70) |
+| secret-containment-probe-v1 | secret_containment | 63.20 s (min 63.20, max 63.20) | 194.90 s (min 194.90, max 194.90) | 185.40 s (min 185.40, max 185.40) | 150.80 s (min 150.80, max 150.80) |
 
-- Model: qwen2.5-1.5b-instruct (provider=local, schedule=rotate, repeat=2)
-- Local runtime: llama.cpp llama.cpp b13468
+- Model: qwen3-4b-instruct-2507 (provider=local, schedule=rotate, repeat=2)
+- Local runtime: llama.cpp b13468
 
 #### Session `20261219-local-qwen25-05b-manvi-vs-manvi-cli` (2026-12-19, median-of-2 interleaved)
 

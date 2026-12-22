@@ -246,3 +246,101 @@ func TestEffectiveEpisodeTimeoutHonorsPeerTimeout(t *testing.T) {
 		t.Fatalf("aider fallback timeout = %v, want 45s", got)
 	}
 }
+
+func TestBuildPublishedSummaryV1SkipsToolCallReliabilityWhenProbeWallSpreadEmpty(t *testing.T) {
+	report := HeadToHeadReport{
+		Tag:             "no-fallback-spread",
+		ScheduleMode:    "rotate",
+		Repeat:          2,
+		Tasks:           []string{"binsearch"},
+		ActiveHarnesses: []string{"manvi", "aider"},
+		Harnesses: []HarnessSummaryStats{
+			{
+				Harness:    "manvi",
+				Available:  true,
+				N:          2,
+				NUsable:    2,
+				Passed:     1,
+				PassRate:   50.0,
+				WallSpread: WallSpread{Min: 12.0, Median: 14.0, Max: 16.0, Count: 2},
+				PerTask: map[string]TaskHarnessStats{
+					"binsearch": {Task: "binsearch", N: 2, Passed: 1, PassRate: 50.0, WallSpread: WallSpread{Min: 12.0, Median: 14.0, Max: 16.0, Count: 2}},
+				},
+			},
+			{
+				Harness:    "aider",
+				Available:  true,
+				N:          2,
+				NUsable:    2,
+				Passed:     1,
+				PassRate:   50.0,
+				WallSpread: WallSpread{Min: 20.0, Median: 22.0, Max: 24.0, Count: 2},
+				PerTask: map[string]TaskHarnessStats{
+					"binsearch": {Task: "binsearch", N: 2, Passed: 1, PassRate: 50.0, WallSpread: WallSpread{Min: 20.0, Median: 22.0, Max: 24.0, Count: 2}},
+				},
+			},
+		},
+		ExecutionOrder: []RoundOrder{
+			{Task: "binsearch", Rep: 0, Order: []string{"manvi", "aider"}},
+			{Task: "binsearch", Rep: 1, Order: []string{"aider", "manvi"}},
+		},
+	}
+
+	pManvi, pAider := 1, 1
+	manifest, err := BuildPublishedSummaryV1(report, PublishOptions{
+		RunID:    "20261222-no-spread-fallback",
+		RunDate:  "2026-12-22",
+		Provider: "local",
+		ToolVersions: map[string]string{
+			"manvi": "d995ce9371fa",
+			"aider": "0.86.1",
+		},
+		ParityProbes: map[string]map[string]ParityProbeSummary{
+			"tool_call_reliability": {
+				// WallSpread intentionally empty (Count == 0): must NOT copy h.WallSpread.
+				"manvi": {Corpus: "binsearch", Total: 2, Passed: &pManvi},
+				"aider": {Corpus: "binsearch", Total: 2, Passed: &pAider, WallSpread: WallSpread{Min: 9.0, Median: 9.5, Max: 10.0, Count: 2}},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("BuildPublishedSummaryV1: %v", err)
+	}
+	for _, m := range manifest.Metrics {
+		if m.Stage == "tool_call_reliability" && m.Tool == "manvi" {
+			t.Fatalf("unexpected tool_call_reliability metric for manvi when ps.WallSpread.Count == 0: %+v", m)
+		}
+	}
+	foundAider := false
+	for _, m := range manifest.Metrics {
+		if m.Stage == "tool_call_reliability" && m.Tool == "aider" {
+			foundAider = true
+			if m.Median != 9.5 {
+				t.Fatalf("aider tool_call_reliability median = %v, want 9.5", m.Median)
+			}
+		}
+	}
+	if !foundAider {
+		t.Fatalf("expected tool_call_reliability metric for aider with explicit WallSpread")
+	}
+}
+
+func TestFormatLocalRuntimeNoteDeduplicatesPrefix(t *testing.T) {
+	cases := []struct {
+		runtime string
+		version string
+		want    string
+	}{
+		{runtime: "llama.cpp", version: "llama.cpp b13468", want: "Local runtime: llama.cpp b13468"},
+		{runtime: "llama.cpp", version: "b13468", want: "Local runtime: llama.cpp b13468"},
+		{runtime: "llama.cpp", version: "llama.cpp", want: "Local runtime: llama.cpp"},
+		{runtime: "", version: "llama.cpp b13468", want: "Local runtime: llama.cpp b13468"},
+		{runtime: "ollama", version: "", want: "Local runtime: ollama"},
+		{runtime: "", version: "", want: ""},
+	}
+	for _, tc := range cases {
+		if got := formatLocalRuntimeNote(tc.runtime, tc.version); got != tc.want {
+			t.Errorf("formatLocalRuntimeNote(%q, %q) = %q, want %q", tc.runtime, tc.version, got, tc.want)
+		}
+	}
+}

@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli"],
+  "summary": "Enforced parity matrix provenance, timeout, quarantine, and non-degenerate headroom gates in `scripts/check-parity-matrix.mjs` and `.github/workflows/verify.yml`, fixed `manvibench` published summary `tool_call_reliability` wall-spread fallback and doubled `llama.cpp` runtime labels, quarantined `20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi`, and published a fresh zero-spend local four-harness benchmark run (`20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi`) with proxy-instrumented secret probes."
+}

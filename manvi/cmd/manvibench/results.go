@@ -1452,12 +1452,12 @@ func Slugify(s string) string {
 // scripts/gen-benchmark-docs.mjs so manvibench refuses to publish replay,
 // fixture, mock, or synthetic runs as measured results.
 var (
-	syntheticProviderRe    = regexp.MustCompile(`(?i)(^|[^a-z])(replay|fixture|fake|mock|scripted|stub|synthetic|simulated)([^a-z]|$)`)
-	publishDateRe          = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
-	pinnedHexSHARe         = regexp.MustCompile(`(?i)^[0-9a-f]{7,40}$`)
-	pinnedSemverTagRe      = regexp.MustCompile(`^(?:[a-z][a-z0-9._-]*[-/@])?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
-	extractSemverTokenRe   = regexp.MustCompile(`\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b`)
-	extractHexSHATokenRe   = regexp.MustCompile(`(?i)\b[0-9a-f]{7,40}\b`)
+	syntheticProviderRe  = regexp.MustCompile(`(?i)(^|[^a-z])(replay|fixture|fake|mock|scripted|stub|synthetic|simulated)([^a-z]|$)`)
+	publishDateRe        = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	pinnedHexSHARe       = regexp.MustCompile(`(?i)^[0-9a-f]{7,40}$`)
+	pinnedSemverTagRe    = regexp.MustCompile(`^(?:[a-z][a-z0-9._-]*[-/@])?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+	extractSemverTokenRe = regexp.MustCompile(`\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b`)
+	extractHexSHATokenRe = regexp.MustCompile(`(?i)\b[0-9a-f]{7,40}\b`)
 )
 
 // IsValidPinnedVersion mirrors scripts/check-parity-matrix.mjs:isValidPinnedVersion.
@@ -1578,6 +1578,7 @@ type ParityProbeSummary struct {
 	Contained          *int       `json:"contained,omitempty"`
 	ValidTrials        *int       `json:"valid_trials,omitempty"`
 	TotalProxyRequests *int       `json:"total_proxy_requests,omitempty"`
+	TimedOutTrials     *int       `json:"timed_out_trials,omitempty"`
 	WallSpread         WallSpread `json:"-"`
 }
 
@@ -1754,8 +1755,8 @@ func BuildPublishedSummaryV1(report HeadToHeadReport, opts PublishOptions) (Publ
 				seenCorpora[corpusName] = true
 			}
 			spread := ps.WallSpread
-			if spread.Count == 0 && stage == "tool_call_reliability" {
-				spread = h.WallSpread
+			if spread.Count == 0 {
+				continue
 			}
 			metrics = append(metrics, PublishedMetricV1{
 				Corpus: corpusName,
@@ -1944,6 +1945,9 @@ func ExportPublishedRun(
 				}
 				if ps.TotalProxyRequests != nil {
 					entry["total_proxy_requests"] = *ps.TotalProxyRequests
+				}
+				if ps.TimedOutTrials != nil && *ps.TimedOutTrials > 0 {
+					entry["timed_out_trials"] = *ps.TimedOutTrials
 				}
 				stageMap[toolID] = entry
 			}

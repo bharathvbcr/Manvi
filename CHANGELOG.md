@@ -263,6 +263,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] A code block holding shorter fences is no longer cut at the first of them in the TUI, on screen or when copied.
 - [cli] Transcript search now reveals hidden command options in compact mode. Closing a work section folds open output and keeps keyboard focus on a visible row. Narrow panes preserve both warning counts, and bracketed error messages remain readable.
 - [cli, serve] Hosted web search no longer invalidates earlier Claude thinking, which Opus 5.6 and Sonnet 5.6 refuse with a 400. A chat-only turn keeps the search tool declared under `tool_choice: none`, a paused search is replayed as it was sent, and turning search on or off strips the earlier signed reasoning. If the API still refuses a thinking block as bound to a different conversation, Manvi records it, strips the earlier reasoning and sends the request once more instead of failing on every later turn.
+- [cli] Enforced parity matrix provenance, timeout, quarantine, and non-degenerate headroom gates in `scripts/check-parity-matrix.mjs` and `.github/workflows/verify.yml`, fixed `manvibench` published summary `tool_call_reliability` wall-spread fallback and doubled `llama.cpp` runtime labels, quarantined `20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi`, and published a fresh zero-spend local four-harness benchmark run (`20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi`) with proxy-instrumented secret probes.
 
 ---
 
