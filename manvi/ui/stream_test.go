@@ -3,8 +3,10 @@ package ui
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/awnumar/memguard"
 
@@ -92,6 +94,44 @@ func TestAStreamedCredentialIsNotPrintedWhole(t *testing.T) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// The line renderer puts the pieces of a thought on one line, so a value cut
+// between two of them would stand there whole.
+func TestStreamedReasoningOnOneLineIsScrubbed(t *testing.T) {
+	const mark = credentials.Redacted
+	thought := func(agent, s string) Event { return Event{Kind: KindReasoning, Agent: agent, Text: s} }
+	before := func(n int) string { return strings.Repeat("x", n) }
+	for name, tc := range map[string]struct{ in, want string }{
+		"in a sentence":  {"The key is " + streamKey + ", so rotate it.", "The key is " + mark + ", so rotate it.\n"},
+		"at the end":     {"The key is " + streamKey, "The key is " + mark + "\n"},
+		"unseen inside":  {"a sk-made-\r\u200dup-0123456789 b", "a " + mark + " b\n"},
+		"up to the cap":  {before(maxReasoningRunes-len(mark)) + streamKey, before(maxReasoningRunes-len(mark)) + mark + "\n"},
+		"across the cap": {before(maxReasoningRunes-4) + streamKey + " more", before(maxReasoningRunes-4) + mark[:4] + reasoningTruncatedMarker + "\n"},
+	} {
+		for size := 1; size <= len(tc.in); size++ {
+			pieces := inPieces(tc.in, size)
+			if slices.ContainsFunc(pieces, func(p string) bool { return !utf8.ValidString(p) }) {
+				continue // An event is decoded JSON: it never ends inside a character.
+			}
+			var events []Event
+			for _, piece := range pieces {
+				events = append(events, thought("", piece))
+			}
+			if got := emitAll(watching(t, streamKey), false, append(events, Event{Kind: KindTurnEnd})...); got != tc.want {
+				t.Fatalf("%s, pieces of %d: got %q, want %q", name, size, got, tc.want)
+			}
+		}
+	}
+
+	for cut := 1; cut < len(streamKey); cut++ {
+		// Another agent's thought ends the line but not the wait for the value.
+		got := emitAll(watching(t, streamKey), false,
+			thought("", "key "+streamKey[:cut]), thought("child", "hm"), thought("", streamKey[cut:]+" done"), Event{Kind: KindTurnEnd})
+		if want := "key \n[child] hm\n" + mark + " done\n"; got != want {
+			t.Errorf("cut at %d around a child: got %q, want %q", cut, got, want)
 		}
 	}
 }
