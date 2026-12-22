@@ -573,6 +573,9 @@ func (r *Runner) clean(text string) string {
 // a string: the call sites are where this was missed in the first place, and a
 // new one added tomorrow would miss it again.
 func (r *Runner) apply(ctx context.Context, act Action) {
+	if r.app != nil {
+		r.app.setSecrets(r.cfg.Scrubber)
+	}
 	switch t := act.(type) {
 	case ActionFocus:
 		r.focused = t.In
