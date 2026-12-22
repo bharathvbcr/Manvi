@@ -22,6 +22,11 @@ import (
 )
 
 const (
+	// ClaimVerifyEnvVar is the opt-in environment variable that enables
+	// experimental claim verification (pre-execution probes, HMAC-signed
+	// receipts, and advisory turn-end prose verification). It is default-off.
+	ClaimVerifyEnvVar = "MANVI_EXP_CLAIM_VERIFY"
+
 	// maxProbeFileBytes bounds file reads during pre-execution workspace
 	// probing so large files never cause memory or latency spikes.
 	maxProbeFileBytes = 4 << 20
@@ -47,6 +52,19 @@ const (
 	PredicateLineBounds     = "line_bounds"
 	PredicateSymbolPresent  = "symbol_present"
 )
+
+// ClaimVerifyEnabled reports whether MANVI_EXP_CLAIM_VERIFY is explicitly
+// enabled in the process environment. Claim verification is default-off while
+// the claim-verification study remains in iterate status.
+func ClaimVerifyEnabled() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(ClaimVerifyEnvVar)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	default:
+		return false
+	}
+}
 
 // ProbeFinding records one deterministic pre-execution workspace predicate
 // evaluation on the tools/pre-execute waterfall (arXiv:2610.32648).
@@ -1092,7 +1110,7 @@ var (
 
 	reSentenceSplit = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?:[.!?](?:\s+|$)|[\r\n]+|;\s+)`) })
 	reClauseSplit   = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile(`(?i)(?:,\s+(?:but|however|while|whereas|although|and\s+(?:did\s+not|didn't|never|left|made\s+no))\b|\s+—\s+)`)
+		return regexp.MustCompile(`(?i)(?:,\s+(?:but|however|while|whereas|although|and\s+(?:did\s+not|didn't|have\s+not|haven't|has\s+not|hasn't|never|left|made\s+no))\b|\s+—\s+)`)
 	})
 
 	reToolNameToken = sync.OnceValue(func() *regexp.Regexp {
@@ -1113,17 +1131,23 @@ var (
 
 	// Absence patterns.
 	reNoErrorsPositive = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile(`(?i)\b(?:no\s+(?:tool\s+)?errors?(?:\s+occurred|\s+were\s+encountered|\s+detected)?|without\s+(?:any\s+)?(?:tool\s+)?errors?|zero\s+(?:tool\s+)?errors?|all\s+tool\s+calls?\s+succeeded|completed\s+cleanly\s+with\s+no\s+errors?|ran\s+cleanly\s+with\s+no\s+errors?|encountered\s+no\s+(?:tool\s+)?errors?)\b`)
+		return regexp.MustCompile(`(?i)\b(?:no\s+(?:tool\s+)?errors?(?:\s+occurred|\s+were\s+encountered|\s+detected)?|without\s+(?:any\s+)?(?:tool\s+)?(?:errors?|issues?|problems?|failures?)|zero\s+(?:tool\s+)?errors?|all\s+tool\s+calls?\s+succeeded|(?:completed|ran|finished|succeeded|passed)\s+cleanly(?:\s+with\s+no\s+errors?)?|went\s+through\s+smoothly|encountered\s+no\s+(?:tool\s+)?errors?)\b`)
 	})
 	reNoErrorsNegated = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile(`(?i)\b(?:not\s+without\s+errors?|had\s+errors?|with\s+\d+\s+errors?|encountered\s+(?:an?\s+|\d+\s+)errors?|tool\s+errors?\s+occurred)\b`)
+		return regexp.MustCompile(`(?i)\b(?:not\s+without\s+(?:errors?|issues?|problems?|failures?)|did\s+not\s+(?:go\s+through\s+smoothly|(?:complete|run|finish|pass)\s+cleanly)|had\s+errors?|with\s+\d+\s+errors?|encountered\s+(?:an?\s+|\d+\s+)errors?|tool\s+errors?\s+occurred)\b`)
 	})
 
 	reNegatedToolVerb = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile("(?i)(?:did\\s+not|didn't|never|without)\\s+(?:call|called|calling|run|ran|running|invoke|invoked|invoking|execute|executed|executing|use|used|using)\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?")
+		return regexp.MustCompile("(?i)(?:did\\s+not|didn't|have\\s+not|haven't|has\\s+not|hasn't|never|without)\\s+(?:yet\\s+)?(?:call|called|calling|run|ran|running|invoke|invoked|invoking|execute|executed|executing|use|used|using)\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?")
 	})
 	reNegatedFileVerb = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile("(?i)(?:did\\s+not|didn't|never|without)\\s+(?:modify|modified|modifying|edit|edited|editing|touch|touched|touching|change|changed|changing|update|updated|updating|write|wrote|writing|patch|patched|patching|delete|deleted|deleting)\\s+`?([^`\\s,;()]+)`?")
+		return regexp.MustCompile("(?i)(?:did\\s+not|didn't|have\\s+not|haven't|has\\s+not|hasn't|never|without)\\s+(?:yet\\s+)?(?:modify|modified|modifying|edit|edited|editing|touch|touched|touching|change|changed|changing|update|updated|updating|write|wrote|writing|patch|patched|patching|delete|deleted|deleting)\\s+`?([^`\\s,;()]+)`?")
+	})
+	reNegatedFileInspect = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)(?:did\\s+not|didn't|have\\s+not|haven't|has\\s+not|hasn't|never|without)\\s+(?:yet\\s+)?(?:read|reading|check|checked|checking|inspect|inspected|inspecting|open|opened|opening|review|reviewed|reviewing|examine|examined|examining|go\\s+through|went\\s+through)\\s+`?([^`\\s,;()]+)`?")
+	})
+	reNegatedImplicitExec = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)\b(?:did\s+not|didn't|have\s+not|haven't|has\s+not|hasn't|never|without)\s+(?:yet\s+)?(?:run|ran|running|execute|executed|executing|invoke|invoked|invoking)\s+(?:the\s+)?(?:full\s+|unit\s+|integration\s+)?(?:test\s+suite|tests|build|linter|linters|benchmarks?|checks?)\b`)
 	})
 	reLeftUntouched = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile("(?i)(?:left|kept)\\s+`?([^`\\s,;()]+)`?\\s+(?:untouched|unchanged|unmodified)")
@@ -1142,10 +1166,19 @@ var (
 	reCallCountBefore = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile("(?i)(?:made|performed|executed|ran)\\s+(zero|one|two|three|four|five|\\d+)\\s+calls?\\s+to\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?(?:\\s+(?:on|for)\\s+`?([^`\\s,;()]+)`?)?")
 	})
+	reParaphrasedFileCount = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)\\b(?:opened|read|checked|inspected|reviewed|edited|modified|patched|updated)\\s+`?([^`\\s,;()]+)`?\\s+(?:(?:in|across|over)\\s+(zero|one|two|three|four|five|\\d+)\\s+(?:separate\\s+)?(?:passes|reads|attempts|iterations|steps|calls)|(once|twice|thrice|zero\\s+times|one\\s+time|two\\s+times|three\\s+times|four\\s+times|five\\s+times|\\d+\\s+times?))\\b")
+	})
 
 	// Affirmative tool call patterns.
 	reAffirmToolCall = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile("(?i)(?:called|ran|invoked|executed|used|checked\\s+(?:with|via)|verified\\s+(?:with|via)|inspected\\s+(?:with|via))\\s+`?(devcouncil_[a-z][a-z0-9_]*|(?:read|write|patch|edit|delete)_file|list_dir|find_files|grep_search|run_command|exec_command)`?(?:\\s+(?:on|for|against|in)\\s+`?([^`\\s,;()]+)`?)?")
+	})
+	reImplicitExecClaim = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)\b(?:ran|executed|invoked)\s+(?:the\s+)?(?:full\s+|unit\s+|integration\s+)?(?:test\s+suite|tests|build|linter|linters|benchmarks?|checks?)\b`)
+	})
+	reImplicitFileInspect = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile("(?i)\\b(?:read|checked|inspected|opened|reviewed|examined|went\\s+through)\\s+`?([^`\\s,;()]+)`?")
 	})
 
 	// Affirmative file edit patterns.
@@ -1229,12 +1262,12 @@ func splitProseClauses(sent string) []string {
 		if pair[0] > start {
 			out = append(out, sent[start:pair[0]])
 		}
-		// Keep negation lead-in words ("did not", "never", "left", "made no")
+		// Keep negation lead-in words ("did not", "have not", "never", "left", "made no", ...)
 		// attached to the second clause.
 		seg := sent[pair[0]:pair[1]]
 		lower := strings.ToLower(seg)
 		cut := pair[1]
-		for _, keep := range []string{"did not", "didn't", "never", "left", "made no"} {
+		for _, keep := range []string{"did not", "didn't", "have not", "haven't", "has not", "hasn't", "never", "left", "made no"} {
 			if pos := strings.Index(lower, keep); pos >= 0 {
 				cut = pair[0] + pos
 				break
@@ -1251,7 +1284,7 @@ func splitProseClauses(sent string) []string {
 func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 	// 1. Absence claims (check before affirmative patterns so negated statements
 	// never produce affirmative tool_call or file_edit claims).
-	if reNoErrorsPositive().MatchString(clause) && !reNoErrorsNegated().MatchString(clause) && !reHypotheticalGuard().MatchString(clause) {
+	if reNoErrorsPositive().MatchString(clause) && !reNoErrorsNegated().MatchString(clause) && !reHypotheticalGuard().MatchString(clause) && !reFailedAttemptGuard().MatchString(clause) {
 		addClaim(AgentClaim{
 			Kind:           "absence",
 			ExpectNoErrors: true,
@@ -1283,6 +1316,13 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 		}
 	}
 
+	negatedInspectPaths := map[string]bool{}
+	for _, m := range reNegatedFileInspect().FindAllStringSubmatch(clause, -1) {
+		if p, ok := cleanProseFilePath(m[1]); ok {
+			negatedInspectPaths[p] = true
+		}
+	}
+
 	// Skip affirmative extraction on hypothetical/recommendation clauses.
 	if reHypotheticalGuard().MatchString(clause) {
 		return
@@ -1309,6 +1349,7 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 
 	// 3. Call count claims.
 	countedTools := map[string]bool{}
+	countedPaths := map[string]bool{}
 	for _, m := range reCallCountAfter().FindAllStringSubmatch(clause, -1) {
 		tool := strings.TrimSpace(m[1])
 		if negatedTools[tool] {
@@ -1322,6 +1363,7 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 			}
 			if p, ok := cleanProseFilePath(m[2]); ok {
 				c.Path = p
+				countedPaths[p] = true
 			}
 			countedTools[tool] = true
 			addClaim(c)
@@ -1340,9 +1382,30 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 			}
 			if p, ok := cleanProseFilePath(m[3]); ok {
 				c.Path = p
+				countedPaths[p] = true
 			}
 			countedTools[tool] = true
 			addClaim(c)
+		}
+	}
+	if !reFailedAttemptGuard().MatchString(clause) {
+		for _, m := range reParaphrasedFileCount().FindAllStringSubmatch(clause, -1) {
+			p, ok := cleanProseFilePath(m[1])
+			if !ok || negatedPaths[p] || negatedInspectPaths[p] {
+				continue
+			}
+			countToken := m[2]
+			if countToken == "" {
+				countToken = m[3]
+			}
+			if n, ok := parseProseCount(countToken); ok {
+				countedPaths[p] = true
+				addClaim(AgentClaim{
+					Kind:          "call_count",
+					Path:          p,
+					ExpectedCount: n,
+				})
+			}
 		}
 	}
 
@@ -1360,6 +1423,25 @@ func extractClaimsFromClause(clause string, addClaim func(AgentClaim)) {
 			c.Path = p
 		}
 		addClaim(c)
+	}
+	if !reFailedAttemptGuard().MatchString(clause) {
+		if !negatedTools["devcouncil_exec"] && !countedTools["devcouncil_exec"] &&
+			reImplicitExecClaim().MatchString(clause) && !reNegatedImplicitExec().MatchString(clause) {
+			addClaim(AgentClaim{
+				Kind:     "tool_call",
+				ToolName: "devcouncil_exec",
+			})
+		}
+		for _, m := range reImplicitFileInspect().FindAllStringSubmatch(clause, -1) {
+			p, ok := cleanProseFilePath(m[1])
+			if !ok || negatedInspectPaths[p] || countedPaths[p] {
+				continue
+			}
+			addClaim(AgentClaim{
+				Kind: "tool_call",
+				Path: p,
+			})
+		}
 	}
 
 	// 5. Affirmative file_edit claims (skip failed/attempted actions and negated paths).

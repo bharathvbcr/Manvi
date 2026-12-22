@@ -145,3 +145,59 @@ func TestNewTurnLoopWiresClaimVerifierDiagnosticTelemetry(t *testing.T) {
 		t.Fatalf("ReceiptCount = %d; want 1", found.ReceiptCount)
 	}
 }
+
+func TestNewTurnLoopSkipsClaimVerifyWhenVerifierNil(t *testing.T) {
+	t.Setenv(tools.ClaimVerifyEnvVar, "")
+	provider := replay.New(replay.Fixture{
+		Provider: "replay",
+		Capabilities: []llm.Capability{{
+			Provider:        "replay",
+			Model:           "m",
+			ContextWindow:   32768,
+			MaxOutputTokens: 4096,
+			SupportsTools:   true,
+		}},
+		Turns: []replay.Turn{
+			{
+				Message: llm.Message{
+					Role:    llm.RoleAssistant,
+					Content: []llm.ContentBlock{llm.TextBlock{Text: "I updated `ghost.go` with no errors."}},
+				},
+				StopReason: llm.StopEndTurn,
+				Usage:      llm.Usage{InputTokens: 10, OutputTokens: 5},
+			},
+		},
+	})
+	models := llm.NewRegistry()
+	if err := models.Register(provider); err != nil {
+		t.Fatal(err)
+	}
+
+	log := session.NewLog()
+	pipe := tools.NewRegistry(bus.New())
+	if pipe.ClaimVerifier() != nil {
+		t.Fatal("expected ClaimVerifier() == nil by default")
+	}
+
+	loop, err := NewTurnLoop(TurnFace{MaxSteps: 3}, TurnDeps{
+		Provider: provider,
+		Models:   models,
+		Model:    "m",
+		Log:      log,
+		Tools:    pipe,
+	})
+	if err != nil {
+		t.Fatalf("NewTurnLoop: %v", err)
+	}
+	if _, err := loop.Run(context.Background(), llm.Message{
+		Role:    llm.RoleUser,
+		Content: []llm.ContentBlock{llm.TextBlock{Text: "check app.go"}},
+	}); err != nil {
+		t.Fatalf("loop.Run: %v", err)
+	}
+	for _, ev := range log.Events() {
+		if ev.Type == session.ClaimVerifyReport {
+			t.Fatalf("unexpected verify/claim_report event when ClaimVerifier is nil: %+v", ev)
+		}
+	}
+}
