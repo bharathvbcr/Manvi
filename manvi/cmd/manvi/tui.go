@@ -1389,9 +1389,11 @@ func (h *harnessHost) Cancel(string) {}
 // for @-mention completion in the composer. Skips hidden/vendor/build trees
 // and bounds the walk so completion stays instantaneous on large repositories.
 func (h *harnessHost) Files(query string) []string {
-	root, err := os.Getwd()
-	if err != nil {
-		return nil //nolint:nilerr // file suggestions are best-effort: no working directory means no suggestions, and the prompt still works
+	// The same root ReadWorkspaceFile resolves against, so a suggestion made
+	// from a subdirectory names a file the viewer can open.
+	root := h.workspaceRoot()
+	if strings.TrimSpace(root) == "" {
+		return nil // suggestions are best-effort; the prompt still works
 	}
 	const maxFiles = 200
 	q := strings.ToLower(strings.TrimSpace(query))

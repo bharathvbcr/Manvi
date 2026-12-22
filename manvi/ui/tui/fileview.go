@@ -900,8 +900,18 @@ func (a *App) openFileView(path string, startLine int) []Effect {
 		a.setNotice("cannot view "+sanitizeHeaderPath(path)+": "+err.Error(), StatusWarn)
 		return nil
 	}
-	a.overlay = FileViewOverlay(res, startLine)
+	a.overlay = a.fileViewOverlay(res, startLine)
 	return nil
+}
+
+// fileViewOverlay removes watched credentials from what a host read before the
+// viewer draws or copies any of it.
+func (a *App) fileViewOverlay(res FileReadResult, startLine int) *Overlay {
+	res.Content = strings.ReplaceAll(res.Content, "\r\n", "\n")
+	res.Content = strings.ReplaceAll(res.Content, "\r", "\n")
+	res.Content = ui.CleanText(a.secrets, res.Content)
+	res.ArtifactMeta = ui.CleanText(a.secrets, res.ArtifactMeta)
+	return FileViewOverlay(res, startLine)
 }
 
 func (a *App) openArtifactView(name string) []Effect {
@@ -916,7 +926,7 @@ func (a *App) openArtifactView(name string) []Effect {
 		return nil
 	}
 	res.IsArtifact = true
-	a.overlay = FileViewOverlay(res, 1)
+	a.overlay = a.fileViewOverlay(res, 1)
 	return nil
 }
 
