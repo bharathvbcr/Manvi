@@ -1073,8 +1073,9 @@ func (v *AgentView) liveThoughtPreviewLine(th Theme) render.Line {
 	if text == "" {
 		return nil
 	}
-	th.secrets = last.secrets // see cachedThinkLinesWithMeta
-	rows := tailReasoningRows(text, th, 1024, th.Subtle().With(render.Italic), thoughtTail)
+	drawn := th
+	drawn.secrets = last.secrets
+	rows := tailReasoningRows(text, drawn, 1024, th.Subtle().With(render.Italic), thoughtTail)
 	for i := len(rows) - 1; i >= 0; i-- {
 		if strings.TrimSpace(rows[i].Text()) != "" {
 			return rows[i]
