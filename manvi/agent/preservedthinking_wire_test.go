@@ -166,7 +166,7 @@ func drivePreservedWith(t *testing.T, chatOnly bool, window int, name string, sc
 	}
 	provider := windowed{Provider: anthropic.New(srv.URL, adaptertest.Secret("sk-FIXTURE-not-a-real-key")), window: window, name: name}
 	loop, err := NewLoop(Config{
-		Provider: provider, Model: "claude-opus-5-5", SystemPrompt: "p",
+		Provider: provider, Model: "claude-opus-5-6", SystemPrompt: "p",
 		MaxSteps: 16, MaxTokens: 1024, AssertInvariant: true, ChatOnly: chatOnly,
 	}, b, log, reg)
 	if err != nil {

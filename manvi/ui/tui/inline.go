@@ -6,6 +6,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
@@ -24,6 +25,8 @@ const (
 	// a long paragraph out of the cache.
 	inlineWindow = 1024
 	inlineURLMax = 2048
+	// pathWindow is how far back an escape looks for the path it is part of.
+	pathWindow = 128
 	// inlineDepth bounds markup inside markup.
 	inlineDepth = 6
 	// maxTicks is the longest run of backticks read as a delimiter.
@@ -59,20 +62,21 @@ func parseInlineSpans(line string, th Theme, baseStyle render.Style) render.Line
 // byte offset where a future appended delta could close an open delimiter, or
 // len(line) if all delimiters are resolved or permanently literal.
 func scanInlineSpans(line string, th Theme, baseStyle render.Style, track bool) (res render.Line, spans []rawSpan, unresolved int) {
-	return scanInlineAfter(0, line, th, baseStyle, track)
+	return scanInlineAfter("", line, th, baseStyle, track)
 }
 
-// scanInlineAfter is scanInlineSpans for text that follows the byte prev on
-// the same line, or that starts the line when prev is 0.
-func scanInlineAfter(prev byte, line string, th Theme, baseStyle render.Style, track bool) (res render.Line, spans []rawSpan, unresolved int) {
+// scanInlineAfter is scanInlineSpans for text that follows prev on the same
+// line, or that starts the line when prev is empty.
+func scanInlineAfter(prev, line string, th Theme, baseStyle render.Style, track bool) (res render.Line, spans []rawSpan, unresolved int) {
 	s := inlineScan{line: line, prev: prev, th: th, base: baseStyle, track: track, unresolved: len(line)}
 	s.run()
 	return s.res, s.spans, s.unresolved
 }
 
 type inlineScan struct {
-	line  string
-	prev  byte
+	line string
+	// prev is the text ahead of line on the same line.
+	prev  string
 	th    Theme
 	base  render.Style
 	track bool
@@ -133,12 +137,16 @@ func (s *inlineScan) run() {
 // open records that text added to the line could change what starts at i.
 func (s *inlineScan) open(i int) { s.unresolved = min(s.unresolved, i) }
 
-// before is the byte ahead of i, or 0 at the start of the line.
+// before is the byte ahead of i, or 0 at the start of the line. i may be
+// negative, for a byte of prev.
 func (s *inlineScan) before(i int) byte {
-	if i == 0 {
-		return s.prev
+	if i > 0 {
+		return s.line[i-1]
 	}
-	return s.line[i-1]
+	if n := len(s.prev) + i; n > 0 {
+		return s.prev[n-1]
+	}
+	return 0
 }
 
 func (s *inlineScan) flush(end int) {
@@ -375,12 +383,48 @@ func (s *inlineScan) mathOrEscape(i int) int {
 		return s.emit(i, end, render.Styled(text, s.base))
 	}
 	// An escape of a character this renderer reads as markup. The others
-	// CommonMark allows stay: in this program "\." is likelier a regular
-	// expression, and "\[" math that did not parse.
-	if s.line[i] == '\\' && i+1 < len(s.line) && strings.IndexByte("*_`#<>|~$&!", s.line[i+1]) >= 0 {
+	// CommonMark allows stay: in this program "\." and "\|" are likelier a
+	// regular expression, and "\[" math that did not parse.
+	if s.line[i] == '\\' && i+1 < len(s.line) && strings.IndexByte("*_`#<>~$&!", s.line[i+1]) >= 0 {
+		if s.literalEscape(i) {
+			return i + 2
+		}
 		return s.emit(i, i+2, render.Styled(s.line[i+1:i+2], s.base))
 	}
 	return i + mathSkip(s.line[i:])
+}
+
+// literalEscape reports whether the backslash at i, ahead of a character of
+// markup, belongs to what is written rather than to Markdown: a path, a quoted
+// pattern, or the middle of a name, where showing it as written also keeps an
+// underscore-escaped key from being put together past the scrubber.
+func (s *inlineScan) literalEscape(i int) bool {
+	prev := s.before(i)
+	if prev != 0 && strings.IndexByte(`'"/^:\`, prev) >= 0 {
+		return true
+	}
+	if s.line[i+1] == '_' && isAlnum(prev) {
+		if i+2 == len(s.line) {
+			s.open(i)
+			return false
+		}
+		if isAlnum(s.line[i+2]) {
+			return true
+		}
+	}
+	// A path has a backslash ahead of a name, or after a drive.
+	next := byte(0)
+	for j := i; j > i-pathWindow; j-- {
+		c := s.before(j)
+		if c == 0 || c == ' ' || c == '\t' {
+			return false
+		}
+		if c == '\\' && (isLetter(next) || isDigit(next) || s.before(j-1) == ':') {
+			return true
+		}
+		next = c
+	}
+	return false
 }
 
 func isWebAddress(s string) bool {
@@ -390,9 +434,9 @@ func isWebAddress(s string) bool {
 func (s *inlineScan) linkStyle() render.Style { return s.th.Status(StatusInfo).With(render.Bold) }
 
 // linked is a link's label. A web address is left out, as the label reads as
-// the sentence was written, except when the label is itself an address and not
-// this one; any other target is shown, being mostly the path of a file the
-// reader would want.
+// the sentence was written, except when the label names a site or an address
+// and not this one; any other target is shown, being mostly the path of a file
+// the reader would want.
 //
 // An address is never made a terminal hyperlink: one written by a model could
 // show one destination and open another, which is what ui.Sanitize keeps out of
@@ -400,10 +444,71 @@ func (s *inlineScan) linkStyle() render.Style { return s.th.Status(StatusInfo).W
 func (s *inlineScan) linked(label render.Line, url string) render.Line {
 	text := label.Text()
 	said := url[0] == '#' || strings.Contains(text, strings.TrimSuffix(url, "/"))
-	if said || isWebAddress(url) && !strings.Contains(text, "://") && !strings.Contains(text, "www.") {
+	if said || isWebAddress(url) && !strings.Contains(text, "://") && !namesAnotherSite(text, url) {
 		return label
 	}
 	return label.Append(" ("+url+")", s.th.Muted())
+}
+
+// namesAnotherSite reports whether a label has a word that reads as an address
+// and is not where url goes. A file name can read as one too; showing its
+// address as well costs a few columns, and hiding a false one costs more.
+func namesAnotherSite(label, url string) bool {
+	_, rest, _ := strings.Cut(url, "://")
+	host := siteOf(rest)
+	rest = strings.TrimPrefix(strings.TrimSuffix(strings.ToLower(rest), "/"), "www.")
+	for _, word := range strings.FieldsFunc(label, func(r rune) bool { return unicode.IsSpace(r) || strings.ContainsRune("()[]<>,;\"'`|", r) }) {
+		word = strings.TrimRight(word, ".:!?/")
+		site := siteOf(word)
+		if !isSite(site) {
+			continue
+		}
+		word = strings.TrimPrefix(strings.ToLower(word), "www.")
+		if site != host || word != site && word != rest {
+			return true
+		}
+	}
+	return false
+}
+
+// siteOf is the host an address without its scheme goes to: what is ahead of
+// the path, after any user name, without a port.
+func siteOf(s string) string {
+	if n := strings.IndexAny(s, `/?#\`); n >= 0 {
+		s = s[:n]
+	}
+	s = s[strings.LastIndexByte(s, '@')+1:]
+	if n := strings.LastIndexByte(s, ':'); n > 0 && strings.Trim(s[n+1:], "0123456789") == "" {
+		s = s[:n]
+	}
+	s = strings.Map(func(r rune) rune {
+		if strings.ContainsRune("。．｡․", r) {
+			return '.'
+		}
+		return unicode.ToLower(r)
+	}, s)
+	return strings.TrimPrefix(strings.TrimSuffix(s, "."), "www.")
+}
+
+// isSite reports whether s has the form of a host name: parts joined by dots,
+// ending in a name of two letters or more, or four numbers.
+func isSite(s string) bool {
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	numbers := true
+	for _, p := range parts {
+		if p == "" || strings.ContainsFunc(p, func(r rune) bool { return r != '-' && r != '_' && !unicode.IsLetter(r) && !unicode.IsDigit(r) }) {
+			return false
+		}
+		numbers = numbers && strings.Trim(p, "0123456789") == ""
+	}
+	if numbers {
+		return len(parts) == 4
+	}
+	last := parts[len(parts)-1]
+	return utf8.RuneCountInString(last) >= 2 && !strings.ContainsAny(last[:1], "0123456789")
 }
 
 // linkTarget reads the address of a link from just past its "(": the address,
@@ -586,7 +691,7 @@ func (s *inlineScan) angle(i int) int {
 	text, end := body[:p], i+n+1+p+len(shut)
 	switch name {
 	case "code":
-		return s.emit(i, end, render.Styled(html.UnescapeString(text), s.th.Status(StatusInfo)))
+		return s.emit(i, end, render.Styled(decodeEntities(text), s.th.Status(StatusInfo)))
 	case "sub", "sup":
 		from, sign := subscripts, "_"
 		if name == "sup" {
@@ -602,29 +707,72 @@ func (s *inlineScan) angle(i int) int {
 	return s.emit(i, end, s.nested(text, s.base.With(attrs)))
 }
 
-// entity reads an HTML character reference that names one printable character.
+// entity reads an HTML character reference.
 func (s *inlineScan) entity(i int) int {
-	rest := s.line[i:]
-	n := 1
-	for n < len(rest) && n < 10 && (isAlnum(rest[n]) || rest[n] == '#') {
+	text, n, open := readEntity(s.line[i:])
+	if open {
+		s.open(i)
+	}
+	if text == "" {
+		return i + 1
+	}
+	return s.emit(i, i+n, render.Styled(text, s.base))
+}
+
+// readEntity reads the character reference s opens with: the character, and the
+// bytes it takes. text is empty when s is to be drawn as written, and open says
+// more text could change that.
+//
+// The reply was cleaned before it got here, so this is the one place a
+// character can enter a row unseen. One that draws nothing, reorders text or
+// controls a terminal stays a reference, as ui.Sanitize would have marked it.
+// So does a letter, a digit or the punctuation of a generated key, as the
+// scrubber knows a credential only by its own bytes. That narrows the gap and
+// does not close it: a password may hold any character, and markup that is
+// dropped from the middle of a value joins its parts just the same.
+func readEntity(s string) (text string, n int, open bool) {
+	n = 1
+	for n < len(s) && n < 10 && (isAlnum(s[n]) || s[n] == '#') {
 		n++
 	}
-	if n == len(rest) {
-		s.open(i)
-		return i + 1
+	if n == len(s) {
+		return "", 0, true
 	}
-	if rest[n] != ';' || n == 1 {
-		return i + 1
+	if s[n] != ';' || n == 1 {
+		return "", 0, false
 	}
-	text := html.UnescapeString(rest[:n+1])
+	n++
+	text = html.UnescapeString(s[:n])
 	r, size := utf8.DecodeRuneInString(text)
 	switch {
 	case r == 0xa0:
-		text = " "
-	case size != len(text) || r == utf8.RuneError || !unicode.IsPrint(r):
-		return i + 1
+		return " ", n, false
+	case size != len(text) || r == utf8.RuneError || !unicode.IsPrint(r) || ui.Sanitize(text) != text:
+		return "", 0, false
+	case r < utf8.RuneSelf && (isAlnum(byte(r)) || strings.ContainsRune("+-/=.~:", r)):
+		return "", 0, false
 	}
-	return s.emit(i, i+n+1, render.Styled(text, s.base))
+	return text, n, false
+}
+
+// decodeEntities is text with its character references read.
+func decodeEntities(text string) string {
+	if !strings.Contains(text, "&") {
+		return text
+	}
+	var b strings.Builder
+	for i := 0; i < len(text); {
+		if text[i] == '&' {
+			if c, n, _ := readEntity(text[i:]); c != "" {
+				b.WriteString(c)
+				i += n
+				continue
+			}
+		}
+		b.WriteByte(text[i])
+		i++
+	}
+	return b.String()
 }
 
 // address reads a bare http or https address. The punctuation after one ends

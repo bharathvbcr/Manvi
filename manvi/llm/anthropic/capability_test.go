@@ -36,7 +36,7 @@ func TestDisabledThinkingIsCappedAtHighEffort(t *testing.T) {
 
 func TestAlwaysThinkingModelRefusesDisabling(t *testing.T) {
 	// Each of these returns a 400 for {type: "disabled"} at every effort.
-	for _, model := range []string{"claude-fable-5", "claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5"} {
+	for _, model := range []string{"claude-fable-5", "claude-fable-5-1", "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5"} {
 		err := ValidateThinking(model, ThinkingDisabled, EffortLow)
 		if err == nil || !strings.Contains(err.Error(), "always reasons") {
 			t.Fatalf("%s: error = %v, want a refusal to disable reasoning", model, err)
@@ -49,7 +49,7 @@ func TestAlwaysThinkingModelRefusesDisabling(t *testing.T) {
 }
 
 func TestCurrentGenerationIsServed(t *testing.T) {
-	for _, model := range []string{"claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"} {
+	for _, model := range []string{"claude-fable-5-1", "claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"} {
 		c, ok := Capability(model)
 		if !ok {
 			t.Fatalf("%s is not in the catalogue", model)
@@ -91,14 +91,17 @@ func TestEveryServedModelIsPriced(t *testing.T) {
 // (platform.claude.com/docs/en/about-claude/pricing, read 2026-10-09) as
 // {input, 5m cache write, cache read, output} in $/MTok x 1000, so a change to
 // one is a deliberate edit rather than a typo. Sonnet 5.5's cache read is
-// $0.10 (0.05x); an earlier transcription from secondary notes said $0.20.
+// $0.10 (0.05x); an earlier transcription from secondary notes said $0.20. The
+// 5.6 rows are from each model's overview page, read 2026-12-21.
 func TestPublishedRates(t *testing.T) {
 	for model, want := range map[string][4]int64{
 		"claude-fable-5-1":  {10_000, 12_500, 250, 50_000},
 		"claude-fable-5":    {10_000, 12_500, 1_000, 50_000},
+		"claude-opus-5-6":   {4_000, 5_000, 200, 20_000},
 		"claude-opus-5-5":   {4_000, 5_000, 200, 20_000},
 		"claude-opus-5":     {5_000, 6_250, 500, 25_000},
 		"claude-opus-4-8":   {5_000, 6_250, 500, 25_000},
+		"claude-sonnet-5-6": {2_000, 2_500, 100, 10_000},
 		"claude-sonnet-5-5": {2_000, 2_500, 100, 10_000},
 		"claude-sonnet-5":   {2_000, 2_500, 200, 10_000},
 		"claude-haiku-5-5":  {100, 125, 10, 500},
@@ -297,7 +300,9 @@ func TestEveryCatalogueEntryIsSelfConsistent(t *testing.T) {
 // https://platform.claude.com/docs/en/about-claude/pricing on 2026-10-10.
 // Cache writes are the 5-minute rate. A budget that misprices a model either
 // refuses spend the account could afford or lets the cap be passed, so a
-// change here must be a change to that page, re-read and re-dated.
+// change here must be a change to that page, re-read and re-dated. The 5.6 rows
+// are from platform.claude.com/docs/en/models/opus-5-6/overview and
+// .../sonnet-5-6/overview, read 2026-12-21.
 func TestPricesMatchThePublishedTable(t *testing.T) {
 	type row struct{ input, cacheWrite, cacheRead, output int64 }
 	published := map[string]struct {
@@ -306,9 +311,11 @@ func TestPricesMatchThePublishedTable(t *testing.T) {
 	}{
 		"claude-fable-5-1":  {short: row{10_000, 12_500, 250, 50_000}},
 		"claude-fable-5":    {short: row{10_000, 12_500, 1_000, 50_000}},
+		"claude-opus-5-6":   {short: row{4_000, 5_000, 200, 20_000}},
 		"claude-opus-5-5":   {short: row{4_000, 5_000, 200, 20_000}},
 		"claude-opus-5":     {short: row{5_000, 6_250, 500, 25_000}},
 		"claude-opus-4-8":   {short: row{5_000, 6_250, 500, 25_000}},
+		"claude-sonnet-5-6": {short: row{2_000, 2_500, 100, 10_000}},
 		"claude-sonnet-5-5": {short: row{2_000, 2_500, 100, 10_000}},
 		"claude-sonnet-5":   {short: row{2_000, 2_500, 200, 10_000}},
 		"claude-haiku-5-5":  {short: row{100, 125, 10, 500}, long: row{500, 625, 50, 2_500}, longAbove: 100_000},

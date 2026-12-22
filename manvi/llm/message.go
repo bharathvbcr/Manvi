@@ -237,6 +237,24 @@ type ReasoningReplayer interface {
 	ReplayableOn(fromModel, toModel string) bool
 }
 
+// HostedFramer is implemented by an adapter that adds something of its own to
+// the system prompt or the tools of a request, such as a provider-hosted tool.
+// HostedFrame identifies what it adds to req, and is empty when it adds nothing:
+// two requests with equal answers get the same additions. A provider that binds
+// thinking to history binds these too, so the conversation records them beside
+// the tools it declared.
+type HostedFramer interface {
+	HostedFrame(req Request) string
+}
+
+// HostedFrameOf is p's HostedFrame, empty when p adds nothing.
+func HostedFrameOf(p Provider, req Request) string {
+	if f, ok := p.(HostedFramer); ok {
+		return f.HostedFrame(req)
+	}
+	return ""
+}
+
 // TextOnlyToolHistory is implemented by an adapter that can report whether a
 // target model requires historical tool calls and tool results to be lowered
 // into plain text blocks instead of native tool wire roles.

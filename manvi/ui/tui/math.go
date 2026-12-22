@@ -32,6 +32,11 @@ const (
 	// mathSmallMax is the longest script drawn in Unicode's small letters;
 	// a longer one is harder to read that way than set beside its base.
 	mathSmallMax = 4
+	// mathCells is the most cells in a grid, and mathArea the most columns by
+	// rows in a box. Both grow as the square of the source, and neither is near
+	// what a pane can show.
+	mathCells = 1024
+	mathArea  = 1 << 16
 )
 
 // mathClose is the offset of closer in s, or -1. A backslash takes the byte
@@ -71,7 +76,7 @@ func inlineMathAfter(prev byte, line string, i int, uni bool) (end int, text str
 		closer = `\)`
 	case strings.HasPrefix(rest, `\[`):
 		closer = `\]`
-	case rest[0] != '$' || isAlnum(prev):
+	case rest[0] != '$' || isAlnum(prev) || prev != 0 && strings.IndexByte(")]}", prev) >= 0:
 		return 0, "", false
 	case rest == "$":
 		return 0, "", true
@@ -93,40 +98,147 @@ func inlineMathAfter(prev byte, line string, i int, uni bool) (end int, text str
 	}
 	body = body[:at]
 	end = i + at + 2*len(closer)
-	if closer[0] == '$' && !dollarMath(body) {
+	if closer[0] == '$' {
+		if strings.TrimSpace(body) != body || !dollarMath(body) {
+			return 0, "", false
+		}
+	} else if sign, ok := readsAsMath(body); !ok || closer == `\]` && !sign || prev != 0 && (isAlnum(prev) || strings.IndexByte(`'"/^).\]}+?|`, prev) >= 0) {
+		// "\(" and "\[" are also how a regular expression groups and quotes a
+		// bracket, and "\[" how Markdown does.
 		return 0, "", false
 	}
-	if closer == "$" && end < len(line) && (isAlnum(line[end]) || line[end] == '$') {
-		return 0, "", false
+	// What follows the close can still make it a price, a variable or a
+	// regular expression.
+	after := line[end:]
+	if closer == "$$" {
+		after = " "
+	}
+	open = after == "" || closer == "$" && after == "."
+	if after != "" {
+		no := closer[0] == '\\' && strings.IndexByte(`\{/`, after[0]) >= 0 ||
+			closer == "$" && (isAlnum(after[0]) || strings.IndexByte("${(", after[0]) >= 0 || len(after) > 1 && after[0] == '.' && isDigit(after[1]))
+		if no {
+			return 0, "", false
+		}
 	}
 	text, ok := flatMath(body, uni)
 	if !ok {
 		return 0, "", false
 	}
-	// The byte after a closing "$" can still make it a price or a variable.
-	return end, text, closer == "$" && end == len(line)
+	return end, text, open
 }
 
 func isAlnum(c byte) bool { return isLetter(c) || c >= '0' && c <= '9' || c == '_' }
 
 func isLetter(c byte) bool { return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' }
 
-// dollarMath tells a formula between dollars from prose between two prices or
-// two shell variables: no blank inside either dollar, no code span, and, when
-// it holds blanks, an operator or no word longer than a letter.
+// dollarMath tells a formula between dollars from prose between two prices,
+// two shell variables or two process numbers: no code span, no shell or file
+// syntax at either end, and no two words side by side.
 func dollarMath(s string) bool {
-	if s == "" || strings.TrimSpace(s) != s || strings.Contains(s, "`") {
+	if s == "" || strings.Contains(s, "`") || s[0] == '{' && !strings.HasPrefix(s, `{\`) ||
+		strings.IndexByte(`/,:;?!@#%&*'"`, s[0]) >= 0 || s[0] == '.' && !(len(s) > 1 && isDigit(s[1])) {
 		return false
 	}
-	if !strings.ContainsAny(s, " \t") || strings.ContainsAny(s, `\^_=+<>`) {
-		return true
-	}
-	for i := 1; i < len(s); i++ {
-		if isLetter(s[i-1]) && isLetter(s[i]) {
+	switch n := len(s); s[n-1] {
+	case '/', ':', '"', '=', '-':
+		if n < 2 || s[n-2] != '^' && s[n-2] != '_' {
 			return false
 		}
 	}
-	return true
+	_, ok := readsAsMath(s)
+	return ok && !hasProse(s)
+}
+
+// readsAsMath reports whether s could be a formula and no regular expression or
+// name. sign says it has something only a formula would: a command, a script,
+// an operator. Without one it must have a letter or a digit, and no word: a
+// product of three variables is rarer than a name.
+func readsAsMath(s string) (sign, ok bool) {
+	for _, class := range []string{"[a-z", "[A-Z", "[0-9", "[^", "[:", ".*", ".+"} {
+		if strings.Contains(s, class) {
+			return false, false
+		}
+	}
+	longest := 2
+	if strings.ContainsAny(s, " \t") {
+		longest = 1
+	}
+	some, word, run := false, false, 0
+	for i, r := range s {
+		if unicode.IsLetter(r) {
+			run++
+			word = word || run > longest
+		} else {
+			run = 0
+		}
+		some = some || r > ' ' && (r >= utf8.RuneSelf || isAlnum(byte(r)))
+		switch r {
+		case '^', '=', '+', '<', '>':
+			sign = true
+		case '_':
+			// loss_t is a variable, MY_VAR a name.
+			sign = sign || letterRun(s[:i], -1) < 2 || letterRun(s[i+1:], 1) < 2
+		}
+	}
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] != '\\' {
+			continue
+		}
+		i++
+		if strings.IndexByte("wWdDsSbBnrt", s[i]) >= 0 && (i+1 == len(s) || !isLetter(s[i+1])) {
+			return false, false
+		}
+		sign = sign || isLetter(s[i]) || strings.IndexByte("{},;:! \\", s[i]) >= 0
+	}
+	return sign, some && (sign || !word)
+}
+
+// letterRun is how many letters s starts with, or ends with when step is -1.
+func letterRun(s string, step int) int {
+	n, i := 0, 0
+	if step < 0 {
+		i = len(s) - 1
+	}
+	for i >= 0 && i < len(s) && isLetter(s[i]) {
+		n, i = n+1, i+step
+	}
+	return n
+}
+
+// hasProse reports two words side by side outside any braces, which is a
+// sentence: TeX sets them as one.
+func hasProse(s string) bool {
+	level, words := 0, 0
+	for i := 0; i < len(s); {
+		switch c := s[i]; {
+		case c == '\\':
+			i++
+			n := letterRun(s[i:], 1)
+			i += max(n, 1)
+			words = 0
+			continue
+		case c == '{':
+			level++
+			words = 0
+		case c == '}':
+			level--
+			words = 0
+		case isLetter(c):
+			n := letterRun(s[i:], 1)
+			i += n
+			if n < 2 || level > 0 {
+				words = 0
+			} else if words++; words == 2 {
+				return true
+			}
+			continue
+		case c != ' ' && c != '\t' && c != ',':
+			words = 0
+		}
+		i++
+	}
+	return false
 }
 
 // mathText is s with every formula in it in its one-row form, for the text
@@ -198,8 +310,12 @@ func (st *mdState) readMath(lines []string, prefix bool) (src string, n int) {
 			if len(after) > 1 || strings.Trim(after, ".,;:") != "" {
 				return "", -1
 			}
-			b.WriteString(line[:at] + after)
-			return b.String(), n
+			b.WriteString(line[:at])
+			body := strings.TrimSpace(b.String())
+			if _, ok := readsAsMath(body); !ok || closer == "$$" && !dollarMath(body) {
+				return "", -1
+			}
+			return b.String() + after, n
 		}
 		b.WriteString(line + " ")
 		if n == mathBlockLines {
@@ -854,9 +970,15 @@ func (p *mathParser) join(items []mathBox, prev mathClass) mathBox {
 	case 1:
 		b := boxes[0]
 		b.class = mathOrd
+		if b.w*len(b.rows) > mathArea {
+			return p.fail()
+		}
 		return b
 	}
 	out := mathBeside(boxes, gaps)
+	if len(out.rows) > 1 && out.w*len(out.rows) > mathArea {
+		return p.fail()
+	}
 	out.bind = min(bind, bindProduct)
 	if digits || mathCall(boxes) {
 		out.bind = bindTight
@@ -1346,6 +1468,13 @@ func (p *mathParser) layout(env string, cells [][]mathBox) mathBox {
 	if len(cells) == 1 && len(cells[0]) == 1 {
 		return cells[0][0]
 	}
+	cols := 0
+	for _, row := range cells {
+		cols = max(cols, len(row))
+	}
+	if !p.flat && cols*len(cells) > mathCells {
+		return p.fail()
+	}
 	aligned := mathAligned(env)
 	if p.flat {
 		between, after := ", ", "; "
@@ -1375,6 +1504,13 @@ func (p *mathParser) layout(env string, cells [][]mathBox) mathBox {
 			}
 			widths[j] = max(widths[j], c.w)
 		}
+	}
+	total := 3 * cols
+	for _, w := range widths {
+		total += w
+	}
+	if total*len(cells) > mathArea {
+		return p.fail()
 	}
 	out := mathBox{bind: bindTight}
 	tall := false

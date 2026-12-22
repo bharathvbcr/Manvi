@@ -33,7 +33,7 @@ func TestMarkdownFormats(t *testing.T) {
 		{"both", "***both***", "both"},
 		{"nested", "**bold `code` [link](https://x.y) _it_**", "bold code link it"},
 		{"double backticks", "``a ` b`` and `x` and `` ` ``", "a ` b and x and `"},
-		{"escapes", "\\*not italic\\* \\_x\\_ \\# \\`tick\\` 5\\|6", "*not italic* _x_ # `tick` 5|6"},
+		{"escapes", "\\*not italic\\* \\_x\\_ \\# \\`tick\\` 5\\|6", "*not italic* _x_ # `tick` 5\\|6"},
 		{"backslashes that escape nothing", `C:\new \d+ \\srv`, `C:\new \d+ \\srv`},
 		{"tilde fence", "~~~python\nx = 1\n```\n~~~\nafter", "│ x = 1\n│ ```\nafter"},
 		{"longer fence", "````text\n```go\nx\n```\n````\nafter", "│ ```go\n│ x\n│ ```\nafter"},

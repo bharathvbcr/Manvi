@@ -119,6 +119,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: Update any client parsing memguard E_BUSY refusal strings to expect `warning`/`critical` labels without raw `level=%d` and operation-specific wording for launches, continuations, and Mavi sessions.
 - [waylode, jarvis, cli, serve] Manvi builds against DevCouncil 51ca5a0c (was 8c321804). It brings DevCouncil #880: the dc-store schema moves from 11 to 12 and the workbench schema from 19 to 20 for task symbol scopes (`planned_symbols`, `agent_appended_symbols`), and `manvi doctor` now expects a `dcstore` reporting 12 / 20. The DevMap store schema (45) is unchanged.
   - Migration: Upgrade every `dcstore` binary that shares a workbench profile with Manvi to the DevCouncil 51ca5a0c build; a `dcstore` reporting dc-store 11 / workbench 19 now fails `manvi doctor`, and a Manvi built before this pin refuses an upgraded profile.
+- [waylode, cli, serve] Waylode can land branches, create worktrees, stash, undo and restore checkpoints again with Manvi installed. `policy.check.command` takes an optional `host_argv`: the exact words of a command the host built and runs itself, judged against a closed list. Path rules and allowlists still apply to it, and no agent route can send it. Separately, `git rm`, `checkout`, `restore`, `clean` and `mv` are now refused when a wildcard is aimed at a protected or credential path (`git rm -f -- '.e*'`), or when a broad pattern or a directory reaches one.
+  - Migration: The serve contract digest changes, so upgrade Waylode and Manvi together: a mismatched pair refuses to start and says which side to upgrade.
+  - Migration: Name the files where a wildcard is refused.
 
 ### Added
 
@@ -158,6 +161,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] The TUI transcript has a verbosity policy: routine index and provenance notices are hidden in quiet mode and shown in verbose mode (Alt+V). `/verbose [on|off]` shows them on `on`, and `/quiet [on|off]` is its inverse with its own palette row: `/quiet on` hides them, `/quiet off` shows them, and either command bare flips the current mode.
 - [cli] TUI replies draw more of Markdown: headings to level six, task lists, nested quotes and callouts, code blocks inside lists and quotes, tilde and longer fences, underscore emphasis, markup inside markup, multi-backtick code, images, footnotes, bare addresses, `<br>`, `<kbd>`, `<sub>`, `<sup>`, `<details>`, HTML entities and backslash escapes. A link to a file, or one whose label is a different address, shows where it goes.
 - [cli] TUI replies draw LaTeX math. `\[…\]`, `$$…$$` and `math` fences are laid out in two dimensions (fractions, roots, limits, matrices, `cases`, `aligned`); `\(…\)` and `$…$` inside a sentence become one row. A formula wider than the pane wraps in its one-row form, terminals without Unicode get ASCII, and anything that does not parse, along with prices and shell variables, stays as written.
+- [cli, serve] Claude Opus 5.6 (`claude-opus-5-6`) and Claude Sonnet 5.6 (`claude-sonnet-5-6`) can be selected on the Anthropic and Bedrock providers, with their limits, prices and, on the Anthropic provider, effort levels and hosted web search. On Bedrock use the `us.` or `global.` profile. Tier defaults are unchanged. Opus 5.6 requires 30-day data retention: an organization with zero data retention gets a 400 unless Anthropic has approved it.
 - [waylode, serve] `manvi serve` now enforces telemetry schema version validation on `state.json` (`readHostStateSnapshot`) and Forge `status.json` (`ReadCachedForgeStatus`), failing loudly on unsupported future schema versions instead of silently falling back, and ships pinned golden coherence replay fixtures and `scripts/coherence-replay-ci.sh`.
 
 ### Changed
@@ -258,6 +262,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] `manvibench` in-process episodes no longer hold a synthetic task lease that the native tools accepted without asking the lease store: the standalone benchmark task is planned as an item of the episode's own `dcstore`, leased with a real token, and adopted through `Registry.AdoptLease`, so every write and verification checks that lease with the store and a released or expired lease is refused as `lease.invalid`.
 - [cli] A code block holding shorter fences is no longer cut at the first of them in the TUI, on screen or when copied.
 - [cli] Transcript search now reveals hidden command options in compact mode. Closing a work section folds open output and keeps keyboard focus on a visible row. Narrow panes preserve both warning counts, and bracketed error messages remain readable.
+- [cli, serve] Hosted web search no longer invalidates earlier Claude thinking, which Opus 5.6 and Sonnet 5.6 refuse with a 400. A chat-only turn keeps the search tool declared under `tool_choice: none`, a paused search is replayed as it was sent, and turning search on or off strips the earlier signed reasoning. If the API still refuses a thinking block as bound to a different conversation, Manvi records it, strips the earlier reasoning and sends the request once more instead of failing on every later turn.
 
 ---
 

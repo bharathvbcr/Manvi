@@ -756,6 +756,9 @@ describe("release-publish.sh dry run with contract assets", () => {
       encoding: "utf8",
       env: {
         ...process.env,
+        // Set on pull_request runs. The fixture is not a checkout, so there is no
+        // base to diff, and a release is not published from a pull request.
+        GITHUB_BASE_REF: "",
         RELEASE_TAG: tag,
         RELEASE_COMMIT: commit,
         RELEASE_DRY_RUN: "1",
