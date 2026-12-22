@@ -1,9 +1,8 @@
 package tui
 
 import (
-	"strings"
-
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
@@ -15,6 +14,11 @@ import (
 // renderer drops markup and decodes characters. The first is scrubbed where the
 // pieces are joined (Entry.join), the second where a line of markup becomes text
 // (Theme.scrub), before the line is wrapped and its text is in several rows.
+//
+// Three things are left. The start of a credential shows until its end arrives.
+// Where one watched value begins another, a piece that ends with the shorter has
+// it marked, and the rest of the longer shows. And one the scrubber learns later
+// stays in text already stored.
 //
 // The scrubber belongs to the transcript, which gives it to each entry, and an
 // entry lends it to the theme it draws with. A theme the operator picks later
@@ -33,8 +37,8 @@ func (th Theme) scrub(l render.Line) (render.Line, bool) {
 		return l, false
 	}
 	text := l.Text()
-	clean := th.secrets.Clean(text)
-	if text == "" || clean == text {
+	clean := ui.ScrubText(th.secrets, text)
+	if clean == text {
 		return l, false
 	}
 	return render.Styled(clean, l[0].Style), true
@@ -42,7 +46,7 @@ func (th Theme) scrub(l render.Line) (render.Line, bool) {
 
 // spells reports whether drawn text holds a credential.
 func (th Theme) spells(text string) bool {
-	return th.secrets != nil && text != "" && th.secrets.Clean(text) != text
+	return ui.ScrubText(th.secrets, text) != text
 }
 
 // lastDrawn is the end of text, as much as could begin a credential.
@@ -50,7 +54,7 @@ func (th Theme) lastDrawn(text string) string {
 	if th.secrets == nil {
 		return ""
 	}
-	return text[max(0, len(text)-max(scrubKeep, th.secrets.MaxLen())):]
+	return text[ui.ScrubReach(text, max(scrubKeep, th.secrets.MaxLen())):]
 }
 
 // join adds a piece of a streamed entry to its body. A credential cut between
@@ -63,13 +67,14 @@ func (e *Entry) join(piece string) {
 		return
 	}
 	body := e.Body.String()
-	seam := body[max(0, held-e.secrets.MaxLen()):]
-	if e.secrets.Clean(seam) == seam {
+	seam := body[ui.ScrubReach(body[:held], e.secrets.MaxLen()):]
+	if ui.ScrubText(e.secrets, seam) == seam {
 		return
 	}
-	body = strings.Clone(e.secrets.Clean(body))
-	e.Body.Reset()
-	e.Body.WriteString(body)
+	if clean := ui.ScrubText(e.secrets, body); clean != body {
+		e.Body.Reset()
+		e.Body.WriteString(clean)
+	}
 }
 
 // setSecrets gives the app the scrubber its transcripts draw through, those

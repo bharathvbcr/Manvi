@@ -553,15 +553,9 @@ func (r *Runner) syncTermSize(ctx context.Context, invalidate bool) {
 // clean prepares untrusted text for the frame: credential values removed,
 // terminal control sequences neutralised.
 //
-// Both, in that order, and never one without the other. The order matters
-// because Sanitize expands a control character into a visible marker, and a
-// credential whose bytes were rewritten first would no longer match the value
-// the scrubber watches.
+// Never one without the other; ui.CleanText says why in that order.
 func (r *Runner) clean(text string) string {
-	if r.cfg.Scrubber != nil {
-		text = r.cfg.Scrubber.Clean(text)
-	}
-	return ui.Sanitize(text)
+	return ui.CleanText(r.cfg.Scrubber, text)
 }
 
 // apply dispatches an action and runs whatever effects it asked for.

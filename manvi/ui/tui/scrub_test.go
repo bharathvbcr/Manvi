@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"encoding/json/v2"
 	"math/rand"
 	"reflect"
 	"strings"
@@ -201,5 +202,96 @@ func TestScrubbedRepliesStreamAsTheyRender(t *testing.T) {
 	}
 	if hits < 100 {
 		t.Errorf("only %d replies held the credential", hits)
+	}
+}
+
+// Cleaning an event drops carriage returns and leaves joiners, so a credential
+// with either inside it was not its own bytes when the scrubber looked, and read
+// as whole on screen or in a copy.
+func TestACredentialBrokenByUnseenCharactersIsScrubbed(t *testing.T) {
+	const secret = "sk-ant-0123456789abcdef"
+	for name, gap := range map[string]string{
+		"carriage return": "\r", "joiner": "\u200d", "non-joiner": "\u200c", "variation selector": "\ufe0f", "grapheme joiner": "\u034f",
+		"supplementary selector": "\U000e0100", "several": "\ufe0f\u034f\r\ufe0f",
+	} {
+		for at := 1; at < len(secret); at += 3 {
+			broken := secret[:at] + gap + secret[at:]
+			r := scrubbedRunner(t, secret)
+			send := func(ev ui.Event) { r.apply(context.Background(), ActionEvent{SessionID: "S1", Event: ev}) }
+			args, err := json.Marshal(map[string]string{"command": "curl " + broken})
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.testText(ui.KindText, "the key is "+broken+" and `"+broken+"`\n```sh\n"+broken+"\n```")
+			r.testText(ui.KindReasoning, "thinking of "+broken)
+			send(ui.Event{Kind: ui.KindToolStart, Tool: "exec_command", CallID: "c", Arguments: args})
+			send(ui.Event{Kind: ui.KindToolResult, Tool: "exec_command", CallID: "c", Text: "out " + broken + "\nmore"})
+			send(ui.Event{Kind: ui.KindError, Text: "failed with " + broken})
+			r.apply(context.Background(), ActionNotice{SessionID: "S1", Text: "stderr " + broken})
+			// The same reply, cut at every byte.
+			r.testText(ui.KindTurnStart, "again "+broken)
+			for i := range len(broken) {
+				r.testText(ui.KindText, broken[i:i+1])
+			}
+			for _, e := range r.app.Current().Scroll.entries {
+				e.Folded = false
+				drawn := lineText(e.Lines(r.app.Theme, 200))
+				for where, text := range map[string]string{"rows": drawn, "text": e.text(), "arguments": string(e.Event.Arguments), "summary": e.Summary(r.app.Theme, 200).Text()} {
+					if strings.Contains(unseen.Replace(text), secret) {
+						t.Fatalf("%s at %d: the %s of a %s hold the credential: %q", name, at, where, e.Event.Kind, text)
+					}
+				}
+			}
+		}
+	}
+	// A joiner that builds a character is left where it is.
+	r := scrubbedRunner(t, secret)
+	const family = "👨\u200d👩\u200d👧 ❤\ufe0f 1\ufe0f\u20e3 می\u200cخواهم " + "sk-\u200dant-0123456789abcdef"
+	r.testText(ui.KindText, family)
+	if got, want := r.app.Current().Scroll.entries[0].text(), "👨\u200d👩\u200d👧 ❤\ufe0f 1\ufe0f\u20e3 می\u200cخواهم "+credentials.Redacted; got != want {
+		t.Errorf("held %q, want %q", got, want)
+	}
+}
+
+var unseen = strings.NewReplacer("\r", "", "\u200d", "", "\u200c", "", "\ufe0f", "", "\u034f", "", "\U000e0100", "")
+
+// A guard's payload is decoded when it is summarized, after its event was
+// scrubbed as text.
+func TestADecodedReasonIsScrubbed(t *testing.T) {
+	const secret = "sk-ant-0123456789abcdef"
+	r := scrubbedRunner(t, secret)
+	r.app.Current().Scroll.StackWork = true
+	reason := `{"reason":"found sk-\u0061nt-0123456789abcdef \u001b[2J here","operation":"other"}`
+	r.apply(context.Background(), ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindPolicy, Rule: "x.y", Severity: "soft", Text: reason}})
+	r.apply(context.Background(), ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindToolStart, Tool: "t", CallID: "c"}})
+	r.apply(context.Background(), ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindToolResult, Tool: "t", CallID: "c", IsError: true, Text: reason}})
+	drawn := 0
+	for _, e := range r.app.Current().Scroll.entries {
+		for _, expanded := range []bool{false, true} {
+			e.Folded = !expanded
+			got := lineText(e.workLines(r.app.Theme, 200, expanded, workCount{}))
+			if strings.Contains(got, secret) || strings.Contains(got, "\x1b") {
+				t.Errorf("a %s drew %q", e.Event.Kind, got)
+			}
+			if strings.Contains(got, credentials.Redacted) {
+				drawn++
+			}
+		}
+	}
+	if drawn == 0 {
+		t.Error("no summary drew the reason")
+	}
+}
+
+// The mark must not itself be scrubbed, or every piece would wrap the last.
+func TestAMarkIsNotScrubbedAgain(t *testing.T) {
+	for _, secret := range []string{"redacted", "[redacted", "redacted]", "[redacted]"} {
+		r := scrubbedRunner(t, secret)
+		for range 400 {
+			r.testText(ui.KindText, "a redacted word, [redacted] too. ")
+		}
+		if n := r.app.Current().Scroll.entries[0].Body.Len(); n > 400*50 {
+			t.Errorf("watching %q, 13 KB of reply grew to %d bytes", secret, n)
+		}
 	}
 }
