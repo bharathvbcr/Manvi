@@ -79,8 +79,8 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
     "allow_same_dir": false,
     "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
-    "contract_digest": "e20706846c24aa6c9baf08972b1058df81a469fb2336c009ed7a3c0602210872",
-    "contract_manifest_digest": "dffca459e1f13d837b948f304c2b007b74f923a66f86cfc815ae937590a0292b",
+    "contract_digest": "31af3360e4e882b043c29bee038121267e30f9c753bff9ff958fc0c78d687e1d",
+    "contract_manifest_digest": "ce04aec57c91374f962fb8a2834c55d43a9f3fa6a2e97e14f14486d52c6d35fa",
     "contract_package_version": "1.1.0",
     "governance": {
       "active_grant_count": 0,
@@ -449,6 +449,7 @@ demotion.
 | `allowed_push_branch` | `string` | no | omitempty |
 | `command` | `string` | yes | — |
 | `enforce_allowlist` | `boolean` | no | omitempty |
+| `host_argv` | `string[]` | no | omitempty; nullable |
 | `root` | `string` | no | omitempty |
 | `scope` | `object` | no | omitempty; nullable |
 | `secret_gate` | `object` | no | omitempty; nullable |
