@@ -110,12 +110,6 @@ func (a *App) drawEmpty(b *render.Buffer, r render.Rect) {
 	if y := top + used + 1; y < r.Bottom() && hintText != "" {
 		hint.Truncate(r.W).Draw(b, r.X+(r.W-hint.Width())/2, y)
 	}
-	quick := render.Styled("Quick: ", th.Subtle()).
-		Append("/pull /push /issues /doctor /tools", th.Muted())
-	if y := top + used + 2; y < r.Bottom() && r.W >= 40 {
-		quick = quick.Truncate(r.W)
-		quick.Draw(b, r.X+(r.W-quick.Width())/2, y)
-	}
 }
 
 // drawInspectorModal paints the Inspector as a centered, framed overlay for
@@ -246,10 +240,7 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 		if w < 1 {
 			w = r.W
 		}
-		previewRows := noteRows
-		if o.Kind == OverlaySuggestions {
-			previewRows = o.commandPreviewHeight(w)
-		}
+		previewRows := o.noteHeight(w)
 		h := min(r.H, o.heightFor(len(o.filtered), maxH, previewRows))
 		x := r.X + (r.W-w)/2
 		// Pin the filter to its original row as matches narrow.

@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The TUI removes known credentials from the text it draws, not only from the text it receives. A reply that spelled one with markup, character references or invisible characters inside it, or that was streamed with one cut between two pieces, showed it in full. A credential with a carriage return inside it is now removed everywhere text is prepared for a terminal."
+}

@@ -20,6 +20,7 @@ type clipboardBackend struct {
 	name           string
 	args           []string
 	requireWayland bool
+	requireX11     bool
 }
 
 type limitedBuffer struct {
@@ -34,7 +35,10 @@ const (
 	clipboardTimeout = 2 * time.Second
 	// screenDCSChunkSize keeps each GNU screen DCS passthrough frame well below
 	// screen's ~768-byte DCS buffer cap.
-	screenDCSChunkSize       = 76
+	screenDCSChunkSize = 76
+	// osc52MaxEncodedBytes is the common 100,000-byte encoded OSC 52 cap
+	// enforced by terminals such as xterm, tmux, Alacritty, and iTerm2.
+	osc52MaxEncodedBytes     = 100000
 	clipboardTruncatedNotice = "[truncated to 1 MiB]"
 )
 
@@ -44,16 +48,16 @@ var (
 	}
 	linuxWriteBackends = []clipboardBackend{
 		{name: "wl-copy", requireWayland: true},
-		{name: "xclip", args: []string{"-selection", "clipboard"}},
-		{name: "xsel", args: []string{"--clipboard", "--input"}},
+		{name: "xclip", args: []string{"-selection", "clipboard"}, requireX11: true},
+		{name: "xsel", args: []string{"--clipboard", "--input"}, requireX11: true},
 	}
 	darwinReadBackends = []clipboardBackend{
 		{name: "pbpaste"},
 	}
 	linuxReadBackends = []clipboardBackend{
 		{name: "wl-paste", args: []string{"--no-newline"}, requireWayland: true},
-		{name: "xclip", args: []string{"-o", "-selection", "clipboard"}},
-		{name: "xsel", args: []string{"--clipboard", "--output"}},
+		{name: "xclip", args: []string{"-o", "-selection", "clipboard"}, requireX11: true},
+		{name: "xsel", args: []string{"--clipboard", "--output"}, requireX11: true},
 	}
 )
 
@@ -76,32 +80,58 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// osc52Sequence builds an OSC 52 clipboard write escape sequence for text.
-//
-// Inside tmux ($TMUX) or GNU screen ($STY), raw OSC 52 is intercepted by the
-// multiplexer unless wrapped in a Device Control String (DCS) passthrough
-// envelope. Note: tmux 3.3+ defaults `allow-passthrough` to off, so users must
-// enable `set -g allow-passthrough on` in tmux.conf for nested OSC 52 to reach
-// the outer terminal. Under GNU screen, payloads are split into small DCS
-// chunks so large copies never overflow screen's ~768-byte DCS limit.
-func osc52Sequence(text string, getenv func(string) string) (seq string, truncated bool) {
-	if len(text) > osc52Limit {
-		cut := osc52Limit
+// osc52RawLimit returns the maximum raw UTF-8 byte length that fits within
+// osc52MaxEncodedBytes (100,000 bytes) after base64 encoding and OSC 52 / DCS
+// framing for the active terminal environment.
+func osc52RawLimit(getenv func(string) string) int {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	const osc52Overhead = len("\x1b]52;c;") + len("\x07") // 8 bytes
+	switch {
+	case getenv("TMUX") != "":
+		// "\x1bPtmux;" (7) + doubled ESC (+1) + osc52Overhead (8) + "\x1b\\" (2) = 18 bytes.
+		const tmuxOverhead = len("\x1bPtmux;") + 1 + osc52Overhead + len("\x1b\\")
+		maxB64 := (osc52MaxEncodedBytes - tmuxOverhead) / 4 * 4
+		return min(osc52Limit, maxB64/4*3)
+	case getenv("STY") != "":
+		// Each screen DCS chunk wraps up to screenDCSChunkSize bytes with "\x1bP" + "\x1b\\" (+4 bytes).
+		const chunkFrame = screenDCSChunkSize + len("\x1bP") + len("\x1b\\")
+		fullChunks := osc52MaxEncodedBytes / chunkFrame
+		maxRawSeq := fullChunks * screenDCSChunkSize
+		if rem := osc52MaxEncodedBytes % chunkFrame; rem > len("\x1bP")+len("\x1b\\") {
+			maxRawSeq += rem - (len("\x1bP") + len("\x1b\\"))
+		}
+		maxB64 := (maxRawSeq - osc52Overhead) / 4 * 4
+		return min(osc52Limit, maxB64/4*3)
+	default:
+		return osc52Limit
+	}
+}
+
+// osc52Encode builds an OSC 52 clipboard write escape sequence for text and
+// reports the actual raw UTF-8 bytes encoded, whether truncation occurred, and
+// whether tmux DCS passthrough framing was used.
+func osc52Encode(text string, getenv func(string) string) (seq string, copiedBytes int, truncated bool, tmuxPassthrough bool) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	rawLimit := osc52RawLimit(getenv)
+	if len(text) > rawLimit {
+		cut := rawLimit
 		for cut > 0 && !utf8.RuneStart(text[cut]) {
 			cut--
 		}
 		text = text[:cut]
 		truncated = true
 	}
+	copiedBytes = len(text)
 	encoded := base64.StdEncoding.EncodeToString([]byte(text))
 	raw := "\x1b]52;c;" + encoded + "\x07"
-	if getenv == nil {
-		getenv = os.Getenv
-	}
 	switch {
 	case getenv("TMUX") != "":
 		// tmux DCS passthrough: ESC P tmux ; <payload with every ESC doubled> ESC \
-		return "\x1bPtmux;" + strings.ReplaceAll(raw, "\x1b", "\x1b\x1b") + "\x1b\\", truncated
+		return "\x1bPtmux;" + strings.ReplaceAll(raw, "\x1b", "\x1b\x1b") + "\x1b\\", copiedBytes, truncated, true
 	case getenv("STY") != "":
 		// GNU screen DCS passthrough: chunked ESC P <chunk> ESC \ frames.
 		var b strings.Builder
@@ -115,10 +145,56 @@ func osc52Sequence(text string, getenv func(string) string) (seq string, truncat
 			b.WriteString(raw[i:end])
 			b.WriteString("\x1b\\")
 		}
-		return b.String(), truncated
+		return b.String(), copiedBytes, truncated, false
 	default:
-		return raw, truncated
+		return raw, copiedBytes, truncated, false
 	}
+}
+
+// osc52Sequence builds an OSC 52 clipboard write escape sequence for text.
+//
+// Inside tmux ($TMUX) or GNU screen ($STY), raw OSC 52 is intercepted by the
+// multiplexer unless wrapped in a Device Control String (DCS) passthrough
+// envelope. Note: tmux 3.3+ defaults `allow-passthrough` to off, so users must
+// enable `set -g allow-passthrough on` in tmux.conf for nested OSC 52 to reach
+// the outer terminal. Under GNU screen, payloads are split into small DCS
+// chunks so large copies never overflow screen's ~768-byte DCS limit.
+func osc52Sequence(text string, getenv func(string) string) (seq string, truncated bool) {
+	seq, _, truncated, _ = osc52Encode(text, getenv)
+	return seq, truncated
+}
+
+// formatCopyResultNotice formats the status bar message and severity for an
+// ActionCopyResult.
+func formatCopyResultNotice(r ActionCopyResult) (string, StatusKind) {
+	if r.Err != nil {
+		if r.Label != "" {
+			return "copy " + r.Label + " failed: " + r.Err.Error(), StatusWarn
+		}
+		return "copy failed: " + r.Err.Error(), StatusWarn
+	}
+	var msg string
+	if r.Label != "" {
+		msg = "copied " + r.Label + " (" + sizeLabel(r.Bytes)
+		if r.Truncated {
+			msg += ", truncated to OSC 52 limit"
+		}
+		msg += ")"
+	} else {
+		msg = "copied " + sizeLabel(r.Bytes)
+		if r.Truncated {
+			msg += " (truncated to OSC 52 limit)"
+		}
+	}
+	status := StatusInfo
+	if r.Truncated {
+		status = StatusWarn
+	}
+	if r.TmuxPassthrough {
+		msg += " — if empty in tmux, enable allow-passthrough on"
+		status = StatusWarn
+	}
+	return msg, status
 }
 
 // isRemoteSession reports whether this terminal appears to be running over SSH.
@@ -126,7 +202,7 @@ func isRemoteSession(getenv func(string) string) bool {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	return getenv("SSH_TTY") != "" || getenv("SSH_CONNECTION") != ""
+	return getenv("SSH_TTY") != "" || getenv("SSH_CONNECTION") != "" || getenv("SSH_CLIENT") != ""
 }
 
 // isAllowedClipboardTool reports whether name is one of the audited local
@@ -154,7 +230,16 @@ func resolveClipboardBinary(name string, getenv func(string) string) (string, er
 }
 
 func clipboardBackends(write bool) []clipboardBackend {
-	switch runtime.GOOS {
+	return clipboardBackendsForOS(runtime.GOOS, write)
+}
+
+// clipboardBackendsForOS lists the native tools for goos, in order of
+// preference. Every write backend must take UTF-8 on stdin, because that is what
+// runClipboardWrite sends. Windows has none: clip.exe does not document its input
+// encoding, and decodes UTF-8 as the console code page, so accents arrive
+// damaged. A copy there, and in WSL without a display, goes out as OSC 52.
+func clipboardBackendsForOS(goos string, write bool) []clipboardBackend {
+	switch goos {
 	case "darwin":
 		if write {
 			return darwinWriteBackends
@@ -168,6 +253,16 @@ func clipboardBackends(write bool) []clipboardBackend {
 	default:
 		return nil
 	}
+}
+
+func backendEligible(b clipboardBackend, getenv func(string) string) bool {
+	if b.requireWayland && getenv("WAYLAND_DISPLAY") == "" {
+		return false
+	}
+	if b.requireX11 && getenv("DISPLAY") == "" {
+		return false
+	}
+	return true
 }
 
 func runClipboardWrite(ctx context.Context, path, text string, args ...string) error {
@@ -230,7 +325,7 @@ func writeNativeClipboard(ctx context.Context, text string, getenv func(string) 
 	defer cancel()
 
 	for _, b := range clipboardBackends(true) {
-		if b.requireWayland && getenv("WAYLAND_DISPLAY") == "" {
+		if !backendEligible(b, getenv) {
 			continue
 		}
 		binPath, err := resolveClipboardBinary(b.name, getenv)
@@ -257,7 +352,7 @@ func readNativeClipboard(ctx context.Context, getenv func(string) string) (strin
 	defer cancel()
 
 	for _, b := range clipboardBackends(false) {
-		if b.requireWayland && getenv("WAYLAND_DISPLAY") == "" {
+		if !backendEligible(b, getenv) {
 			continue
 		}
 		binPath, err := resolveClipboardBinary(b.name, getenv)

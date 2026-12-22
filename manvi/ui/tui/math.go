@@ -372,7 +372,12 @@ func drawMath(out []render.Line, raw, src string, th Theme, width int) (rows []r
 	if box.w <= width {
 		pad := strings.Repeat(" ", lead)
 		for _, r := range box.rows {
-			out = append(out, render.Styled(strings.TrimRight(pad+r, " "), th.Base()))
+			row, cut := th.scrub(render.Styled(strings.TrimRight(pad+r, " "), th.Base()))
+			if cut {
+				out = append(out, row.Wrap(width)...)
+				continue
+			}
+			out = append(out, row)
 		}
 		return out, true
 	}
@@ -381,7 +386,8 @@ func drawMath(out []render.Line, raw, src string, th Theme, width int) (rows []r
 		return out, false
 	}
 	for _, r := range strings.Split(flat.rows[0], "\n") {
-		out = append(out, render.Styled(r, th.Base()).Wrap(width)...)
+		row, _ := th.scrub(render.Styled(r, th.Base()))
+		out = append(out, row.Wrap(width)...)
 	}
 	return out, true
 }
