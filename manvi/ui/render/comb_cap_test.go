@@ -7,19 +7,21 @@ import (
 	"unicode/utf8"
 )
 
-// refCells lays text out the way SetString always has for text that stays under
-// the cap: a base rune in its cell, a wide one with a continuation, and every
-// zero-width mark appended to the cell on its left, or to the wide base when
-// that cell is a continuation. It is the oracle the capped
-// buffer must agree with wherever the cap is not reached.
+// refCells lays text out by UAX #29 grapheme cluster without the MaxCombPerCell
+// cap: each cluster occupies one base cell (R plus Comb) with a continuation
+// cell when cluster width is 2. It is the uncapped oracle the capped buffer
+// must agree with wherever the cap is not reached.
 func refCells(text string, w int) []Cell {
 	cells := make([]Cell, w)
 	for i := range cells {
 		cells[i] = Cell{R: ' '}
 	}
 	x := 0
-	for _, r := range text {
-		cw := RuneWidth(r)
+	for len(text) > 0 {
+		cluster, rest := nextGrapheme(text)
+		text = rest
+		r0, sz := utf8.DecodeRuneInString(cluster)
+		cw := clusterWidth(cluster)
 		switch {
 		case cw == 0:
 			if x-1 >= 0 && x-1 < w {
@@ -27,16 +29,16 @@ func refCells(text string, w int) []Cell {
 				if cells[i].R == 0 && i-1 >= 0 {
 					i--
 				}
-				cells[i].Comb += string(r)
+				cells[i].Comb += cluster
 			}
 		case x+cw > w:
 			return cells
 		case cw == 2:
-			cells[x] = Cell{R: r}
+			cells[x] = Cell{R: r0, Comb: cluster[sz:]}
 			cells[x+1] = Cell{R: 0}
 			x += 2
 		default:
-			cells[x] = Cell{R: r}
+			cells[x] = Cell{R: r0, Comb: cluster[sz:]}
 			x++
 		}
 	}

@@ -61,19 +61,24 @@ func TestAFormatRunRunsAreDroppedWhole(t *testing.T) {
 func TestEmojiSequencesKeepTheirFormatRunes(t *testing.T) {
 	b := NewBuffer(40, 1)
 	b.SetString(0, 0, "x👨\u200d👩\u200d👧y", Plain)
-	// The wide base carries the joiner, not its continuation cell, which the
-	// painter skips.
-	if c := b.Cell(1, 0); c.Comb != "\u200d" {
-		t.Fatalf("family ZWJ was dropped: cell 1 = %q+%q", c.R, c.Comb)
+	// The entire ZWJ family cluster lives in cell 1 with a continuation at cell 2.
+	if c := b.Cell(1, 0); c.R != '👨' || c.Comb != "\u200d👩\u200d👧" {
+		t.Fatalf("family ZWJ cluster was altered: cell 1 = %q+%q", c.R, c.Comb)
 	}
-	if c := b.Cell(3, 0); c.Comb != "\u200d" {
-		t.Fatalf("second ZWJ was dropped: cell 3 = %q+%q", c.R, c.Comb)
+	if !b.Cell(2, 0).IsContinuation() {
+		t.Fatalf("cell 2 = %+v, want continuation", b.Cell(2, 0))
+	}
+	if c := b.Cell(3, 0); c.R != 'y' {
+		t.Fatalf("cell 3 = %q, want 'y'", c.R)
 	}
 
 	b = NewBuffer(40, 1)
 	b.SetString(0, 0, "❤\ufe0f\u200d🔥", Plain)
-	if c := b.Cell(0, 0); c.Comb != "\ufe0f\u200d" {
+	if c := b.Cell(0, 0); c.R != '❤' || c.Comb != "\ufe0f\u200d🔥" {
 		t.Fatalf("heart VS16 ZWJ: cell 0 = %q+%q", c.R, c.Comb)
+	}
+	if !b.Cell(1, 0).IsContinuation() {
+		t.Fatalf("heart VS16 ZWJ: cell 1 = %+v, want continuation", b.Cell(1, 0))
 	}
 
 	flag := "🏴\U000e0067\U000e0062\U000e0065\U000e006e\U000e0067\U000e007f"
