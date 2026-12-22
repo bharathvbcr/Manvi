@@ -8,6 +8,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 // outcomeNotice is one thing worth saying about a finished turn.
@@ -16,8 +17,26 @@ import (
 // did, which is the distinction the faces render differently: a count is
 // information, a degradation is a warning.
 type outcomeNotice struct {
-	Text     string
-	Degraded []string
+	Text              string
+	Degraded          []string
+	QualificationKind ui.QualificationKind
+}
+
+// summaryQualificationKind returns the highest-severity QualificationKind
+// represented in o.QualifiedByKind. Unexpected degradations outrank grants,
+// which outrank standing posture demotions. Returns empty when o.Qualified was
+// not classified (fail-closed, never treated as routine posture-only).
+func summaryQualificationKind(o agent.Outcome) ui.QualificationKind {
+	if o.QualifiedByKind[agent.QualificationDegraded] > 0 {
+		return ui.QualificationDegraded
+	}
+	if o.QualifiedByKind[agent.QualificationGrant] > 0 {
+		return ui.QualificationGrant
+	}
+	if o.QualifiedByKind[agent.QualificationPosture] > 0 && o.QualifiedByKind[agent.QualificationPosture] == o.Qualified {
+		return ui.QualificationPosture
+	}
+	return ""
 }
 
 // outcomeNotices is the single answer to "what should be said about this
@@ -318,6 +337,7 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 		out = append(out, outcomeNotice{
 			Text: fmt.Sprintf("%d of %d tool call(s) were allowed but not on the rules alone",
 				o.Qualified, o.ToolCalls),
+			QualificationKind: summaryQualificationKind(o),
 		})
 	}
 	if o.Repeated > 0 || o.Stalled > 0 {

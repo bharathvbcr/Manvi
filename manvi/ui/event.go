@@ -18,6 +18,18 @@ package ui
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/session"
+)
+
+// QualificationKind classifies why an allowed tool call or turn summary was
+// qualified (allowed, but not on the rules alone).
+type QualificationKind = session.QualificationKind
+
+const (
+	QualificationPosture  = session.QualificationPosture
+	QualificationGrant    = session.QualificationGrant
+	QualificationDegraded = session.QualificationDegraded
 )
 
 // Kind classifies an event on the wire.
@@ -138,6 +150,11 @@ type Event struct {
 	GrantedBy string   `json:"granted_by,omitempty"`
 	Demoted   string   `json:"demoted,omitempty"`
 	Degraded  []string `json:"degraded,omitempty"`
+	// QualificationKind classifies why a policy decision, grant, or turn
+	// qualification report was qualified: standing posture demotion
+	// ("posture"), explicit grant/widening ("grant"), or unexpected degraded
+	// check ("degraded").
+	QualificationKind QualificationKind `json:"qualification_kind,omitempty"`
 	// Weakened names safety settings moved off their defaults. Kept apart from
 	// Degraded because they are different facts: a degraded check is one that
 	// could not run, a weakened setting is one deliberately relaxed. Merging

@@ -163,6 +163,45 @@ func withoutHardRulesMarker(degraded []string) []string {
 	return out
 }
 
+const maxDegradedSummaryItemWidth = 72
+
+// summarizeDegraded deduplicates, normalizes, and bounds a list of unrun checks
+// to at most limit concise items plus a "+N more" indicator so secondary panels
+// (Inspector Info, Dashboard preview) stay compact.
+func summarizeDegraded(items []string, limit int) string {
+	if limit <= 0 || len(items) == 0 {
+		return ""
+	}
+	seen := make(map[string]bool, len(items))
+	unique := make([]string, 0, len(items))
+	for _, raw := range items {
+		s := strings.TrimSpace(ui.OneLine(raw))
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		unique = append(unique, s)
+	}
+	if len(unique) == 0 {
+		return ""
+	}
+	shown := unique
+	extra := 0
+	if len(unique) > limit {
+		shown = unique[:limit]
+		extra = len(unique) - limit
+	}
+	concise := make([]string, len(shown))
+	for i, s := range shown {
+		concise[i] = render.TruncateWidth(s, maxDegradedSummaryItemWidth, "…")
+	}
+	out := strings.Join(concise, ", ")
+	if extra > 0 {
+		out += ", +" + itoa(extra) + " more"
+	}
+	return out
+}
+
 // DrawStatusBar paints the identity row: what is enforcing, which model, which
 // task, and what the session has spent.
 //

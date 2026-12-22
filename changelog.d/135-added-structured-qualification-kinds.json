@@ -1,0 +1,5 @@
+{
+  "kind": "added",
+  "consumers": ["cli"],
+  "summary": "Added structured QualificationKind classification (posture, grant, degraded) across agent outcomes, session logs, and ui.Event streams. TUI Quiet mode now suppresses routine posture-only qualification reports, collapses yolo-demoted syntax-opacity checks without contradictory never-grantable warnings, folds verbose degraded caveats on rule-bearing policy and tool result entries, and bounds unrun-check summaries in Inspector Info and Dashboard preview."
+}

@@ -45,6 +45,7 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.GrantedBy = clean(e.GrantedBy)
 	e.Demoted = clean(e.Demoted)
 	e.Degraded = cleanStrings(e.Degraded, clean)
+	e.QualificationKind = QualificationKind(clean(string(e.QualificationKind)))
 	e.Weakened = cleanStrings(e.Weakened, clean)
 	e.ApprovalID = clean(e.ApprovalID)
 	e.Choices = cleanStrings(e.Choices, clean)
