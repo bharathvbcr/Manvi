@@ -871,7 +871,7 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 				addWrapped(omittedMarker(rest), th.Subtle())
 			}
 		}
-		if ev.Severity == "hard" {
+		if ev.Severity == "hard" && ev.Demoted == "" {
 			addWrapped(neverGrantable, th.Subtle())
 		}
 
@@ -980,9 +980,10 @@ func (e *Entry) qualifyWithMeta(out []render.Line, meta []rowMeta, th Theme, bod
 	}
 	if deg := visibleDegraded(ev); len(deg) > 0 {
 		// Printing nothing here is what would make an unexamined result look
-		// examined, so it is never hidden. A folded notice, report or rule-less
-		// decision states how many checks did not run; unfolding names each.
-		folds := ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport || ev.Kind == ui.KindPolicy && ev.Rule == ""
+		// examined, so it is never hidden. A folded notice, report, policy
+		// decision, or tool result states how many checks did not run;
+		// unfolding names each.
+		folds := ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport || ev.Kind == ui.KindPolicy || ev.Kind == ui.KindToolResult
 		if folds && e.Folded && verboseDegraded(deg) {
 			unit := "caveats"
 			if len(deg) == 1 {

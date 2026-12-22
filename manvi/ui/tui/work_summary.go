@@ -29,7 +29,13 @@ func (e *Entry) group() workGroup {
 			return workGroup{agent: ev.Agent, failure: true}
 		}
 	}
-	if ev.Kind != ui.KindPolicy || ev.IsError || ev.GrantID != "" || len(ev.Weakened) > 0 || (ev.Severity != "" && ev.Severity != "soft") {
+	if ev.Kind != ui.KindPolicy || ev.IsError || ev.GrantID != "" || len(ev.Weakened) > 0 {
+		return workGroup{}
+	}
+	if ev.QualificationKind != "" && ev.QualificationKind != ui.QualificationPosture {
+		return workGroup{}
+	}
+	if ev.QualificationKind != ui.QualificationPosture && ev.Severity != "" && ev.Severity != "soft" {
 		return workGroup{}
 	}
 	if len(ev.Degraded) > 0 && !ui.IsOnlyHardRulesDisabled(ev.Degraded) {
@@ -250,7 +256,7 @@ func (e *Entry) workLinesWithMeta(th Theme, width int, expanded bool, count work
 		lines, meta := summary(label+reason, e.Status(), true)
 		notes := []render.Line{}
 		nmeta := []rowMeta{}
-		if ev.Severity == "hard" {
+		if ev.Severity == "hard" && ev.Demoted == "" {
 			notes, nmeta = wrapTextMeta(hardDenyLabel, body, th.Subtle())
 		}
 		qLines, qMeta := e.qualifyWithMeta(notes, nmeta, th, body)

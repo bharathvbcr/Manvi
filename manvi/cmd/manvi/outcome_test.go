@@ -257,6 +257,10 @@ func TestEveryOutcomeFieldIsClassified(t *testing.T) {
 	reportedVia := map[string]string{
 		"NoProgressSteps": "TruncatedBySteps",
 		"BudgetSpent":     "Repeated/Stalled",
+		// Breaks down Outcome.Qualified by QualificationKind (posture, grant,
+		// degraded) so the Qualified notice carries its semantic classification
+		// without emitting a second line.
+		"QualifiedByKind": "Qualified",
 		// Names which cap fired; the MalformedExhausted notice says "consecutive" or
 		// "per-turn total" from it and has no meaning without that flag.
 		"MalformedExhaustedReason": "MalformedExhausted",
@@ -382,5 +386,68 @@ func TestMalformedTotalExhaustedAndToolSurfaceNarrowedNotices(t *testing.T) {
 	}, 500)
 	if len(recovered) != 1 || len(recovered[0].Degraded) != 0 {
 		t.Fatalf("recovered narrowed notices = %+v, want single non-degraded notice", recovered)
+	}
+}
+
+func TestOutcomeNoticesTagQualificationKind(t *testing.T) {
+	cases := []struct {
+		name    string
+		outcome agent.Outcome
+		want    agent.QualificationKind
+	}{
+		{
+			name: "posture only",
+			outcome: agent.Outcome{
+				ToolCalls:       3,
+				Qualified:       2,
+				QualifiedByKind: map[agent.QualificationKind]int{agent.QualificationPosture: 2},
+			},
+			want: agent.QualificationPosture,
+		},
+		{
+			name: "posture plus grant promotes to grant",
+			outcome: agent.Outcome{
+				ToolCalls: 3,
+				Qualified: 3,
+				QualifiedByKind: map[agent.QualificationKind]int{
+					agent.QualificationPosture: 2,
+					agent.QualificationGrant:   1,
+				},
+			},
+			want: agent.QualificationGrant,
+		},
+		{
+			name: "posture plus grant plus degraded promotes to degraded",
+			outcome: agent.Outcome{
+				ToolCalls: 4,
+				Qualified: 4,
+				QualifiedByKind: map[agent.QualificationKind]int{
+					agent.QualificationPosture:  2,
+					agent.QualificationGrant:    1,
+					agent.QualificationDegraded: 1,
+				},
+			},
+			want: agent.QualificationDegraded,
+		},
+		{
+			name: "unclassified legacy outcome stays fail-closed empty",
+			outcome: agent.Outcome{
+				ToolCalls: 2,
+				Qualified: 1,
+			},
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := outcomeNotices(tc.outcome, 500)
+			if len(ns) != 1 {
+				t.Fatalf("notices = %+v, want 1", ns)
+			}
+			if ns[0].QualificationKind != tc.want {
+				t.Fatalf("QualificationKind = %q, want %q", ns[0].QualificationKind, tc.want)
+			}
+		})
 	}
 }

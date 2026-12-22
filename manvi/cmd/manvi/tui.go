@@ -2629,6 +2629,7 @@ func (h *harnessHost) reportTurn(sink ui.Sink, own devcouncil.SubAgentUsage, del
 		sink.Emit(ui.Event{
 			Kind: kind, At: time.Now().UTC(),
 			Text: n.Text, Degraded: n.Degraded,
+			QualificationKind: n.QualificationKind,
 		})
 	}
 }
