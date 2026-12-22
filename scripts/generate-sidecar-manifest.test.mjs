@@ -142,7 +142,7 @@ test("canonical DevCouncil generator signs 4 Unix MANVI targets, omits Windows, 
       schemaFile,
       JSON.stringify({
         devmap_store: { current_schema_version: 42 },
-        dc_store: { schema_version: 12, workbench_schema: 20 },
+        dc_store: { schema_version: 11, workbench_schema: 19 },
       }),
     );
 
@@ -161,8 +161,8 @@ test("canonical DevCouncil generator signs 4 Unix MANVI targets, omits Windows, 
     assert.equal(manifest.tool, "manvi");
     assert.equal(manifest.version, tag);
     assert.equal(manifest.devmap_store_schema, 42);
-    assert.equal(manifest.dc_store_schema, 12);
-    assert.equal(manifest.workbench_schema, 20);
+    assert.equal(manifest.dc_store_schema, 11);
+    assert.equal(manifest.workbench_schema, 19);
     assert.equal(manifest.assets.length, 4);
     assert.ok(
       manifest.assets.every((a) => a.format === "raw"),
@@ -245,7 +245,7 @@ test("canonicalSidecarManifestPayload includes workbench_schema and reproduces g
       schemaFile,
       JSON.stringify({
         devmap_store: { current_schema_version: 45 },
-        dc_store: { schema_version: 12, workbench_schema: 20 },
+        dc_store: { schema_version: 11, workbench_schema: 19 },
       }),
     );
     // Test-only Ed25519 seed (never used in production); matches Waylode Rust golden test.
@@ -260,13 +260,13 @@ test("canonicalSidecarManifestPayload includes workbench_schema and reproduces g
     const payloadText = generator.canonicalSidecarManifestPayload(manifest).toString("utf8");
     assert.ok(
       payloadText.startsWith(
-        "waylode-sidecar-manifest-v1\ntool=manvi\nversion=v0.1.0\ndevmap_store_schema=45\ndc_store_schema=12\nworkbench_schema=20\n",
+        "waylode-sidecar-manifest-v1\ntool=manvi\nversion=v0.1.0\ndevmap_store_schema=45\ndc_store_schema=11\nworkbench_schema=19\n",
       ),
       `unexpected canonical header:\n${payloadText}`,
     );
     assert.equal(
       manifest.signature,
-      "l8PyfvTBshO+j8fXIMxCVR9dGj90QyZPYjcQVA426wOjFog4oF4JO5SbhPDNLeTER2tE0yxNjU5S99Ibdm8PDg==",
+      "HInyLVvbh79fwW5EZ4Lnk9t2uUJ9CPB8BJ4q63ezvJ52ydhkY+y4yWMCeJ8dlslFFR9DAm/D+YRBR2Mg/n3oCw==",
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -358,7 +358,7 @@ test("canonical DevCouncil generator rejects malformed tags and signs valid semv
       schemaFile,
       JSON.stringify({
         devmap_store: { current_schema_version: 42 },
-        dc_store: { schema_version: 12, workbench_schema: 20 },
+        dc_store: { schema_version: 11, workbench_schema: 19 },
       }),
     );
     const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
