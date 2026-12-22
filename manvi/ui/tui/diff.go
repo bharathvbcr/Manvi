@@ -390,9 +390,14 @@ func formatUnifiedDiffText(ed fileEdit) string {
 // diff (when width >= 110 and both sides exist) or a crisp unified diff with
 // hairline file header, compact line numbers, and soft-wrapped continuation rows.
 func renderEditDiff(ed fileEdit, th Theme, width int, maxLines int) []render.Line {
+	lines, _ := renderEditDiffWithMeta(ed, th, width, maxLines)
+	return lines
+}
+
+func renderEditDiffWithMeta(ed fileEdit, th Theme, width int, maxLines int) ([]render.Line, []rowMeta) {
 	ops := computeLineDiff(ed.Before, ed.After)
 	if len(ops) == 0 && ed.Tool != "delete_file" {
-		return nil
+		return nil, nil
 	}
 	if width < 20 {
 		width = 20
@@ -420,14 +425,17 @@ func renderEditDiff(ed fileEdit, th Theme, width int, maxLines int) []render.Lin
 		hdr = hdr.Append(" "+strings.Repeat(headerBar, fill), render.Style{Fg: th.ruleColor(), Bg: th.Bg})
 	}
 	out := []render.Line{hdr.Truncate(width)}
+	meta := []rowMeta{{}}
 
 	rule := render.Styled(g.VBar+" ", render.Style{Fg: th.ruleColor(), Bg: th.Bg})
 	if len(ops) == 0 && ed.Tool == "delete_file" {
-		notice := render.WrapText("File deleted (no prior baseline in transcript)", max(1, width-rule.Width()), th.Subtle())
-		for _, n := range notice {
+		notice, nm := wrapTextMeta("File deleted (no prior baseline in transcript)", max(1, width-rule.Width()), th.Subtle())
+		addChromeMeta(nm, rule.Width())
+		for i, n := range notice {
 			out = append(out, rule.Concat(n))
+			meta = append(meta, nm[i])
 		}
-		return out
+		return out, meta
 	}
 
 	lineOffset := 0
@@ -437,8 +445,10 @@ func renderEditDiff(ed fileEdit, th Theme, width int, maxLines int) []render.Lin
 
 	// Side-by-side mode on wide viewports when there are both deletions and additions.
 	if width >= 110 && ed.Before != "" && ed.After != "" {
-		out = append(out, renderSideBySide(ops, lineOffset, th, width, maxLines)...)
-		return out
+		sideLines, sideMeta := renderSideBySideWithMeta(ops, lineOffset, th, width, maxLines)
+		out = append(out, sideLines...)
+		meta = append(meta, sideMeta...)
+		return out, meta
 	}
 
 	// Unified diff with compact old/new line numbers and soft-wrapped continuation rows.
@@ -496,10 +506,12 @@ func renderEditDiff(ed fileEdit, th Theme, width int, maxLines int) []render.Lin
 		}
 		firstPrefix := rule.Append(oldStr+" "+newStr+" ", gutterSt).Append(sign, st)
 		txt := expandTabs(op.text)
-		wrapped := render.Styled(txt, st).Wrap(codeW)
+		wrapped, wm := wrapLineMeta(render.Styled(txt, st), codeW)
 		if len(wrapped) == 0 {
 			wrapped = []render.Line{nil}
+			wm = []rowMeta{{}}
 		}
+		addChromeMeta(wm, prefixW)
 		for j, seg := range wrapped {
 			if maxLines > 0 && rendered >= maxLines {
 				omittedRows += (len(wrapped) - j) + (len(ops) - i - 1)
@@ -510,6 +522,7 @@ func renderEditDiff(ed fileEdit, th Theme, width int, maxLines int) []render.Lin
 			} else {
 				out = append(out, contPrefix.Concat(seg).Truncate(width))
 			}
+			meta = append(meta, wm[j])
 			rendered++
 		}
 		if omittedRows > 0 {
@@ -518,8 +531,9 @@ func renderEditDiff(ed fileEdit, th Theme, width int, maxLines int) []render.Lin
 	}
 	if omittedRows > 0 {
 		out = append(out, rule.Append(fmt.Sprintf("%s +%d more diff rows", g.Ellipsis, omittedRows), th.Subtle()).Truncate(width))
+		meta = append(meta, rowMeta{chromeCols: rule.Width()})
 	}
-	return out
+	return out, meta
 }
 
 // wrapSideCell formats and soft-wraps a single side-by-side diff cell so
@@ -545,6 +559,11 @@ func wrapSideCell(lineNum int, sign byte, text string, st, gutterSt render.Style
 
 // renderSideBySide pairs deleted and added runs side by side for wide terminals.
 func renderSideBySide(ops []diffOp, lineOffset int, th Theme, width int, maxLines int) []render.Line {
+	lines, _ := renderSideBySideWithMeta(ops, lineOffset, th, width, maxLines)
+	return lines
+}
+
+func renderSideBySideWithMeta(ops []diffOp, lineOffset int, th Theme, width int, maxLines int) ([]render.Line, []rowMeta) {
 	g := th.Glyphs()
 	sep := " │ "
 	if !th.Unicode {
@@ -651,10 +670,12 @@ func renderSideBySide(ops []diffOp, lineOffset int, th Theme, width int, maxLine
 		capOut = maxLines
 	}
 	out := make([]render.Line, 0, capOut+2)
+	meta := make([]rowMeta, 0, capOut+2)
 	out = append(out,
 		render.Styled("BEFORE", th.Subtle()).Pad(colW, th.Base()).
 			Concat(sepStyled).
 			Append("AFTER", th.Subtle()).Truncate(width))
+	meta = append(meta, rowMeta{})
 
 	rendered := 0
 	omittedRows := 0
@@ -693,6 +714,7 @@ func renderSideBySide(ops []diffOp, lineOffset int, th Theme, width int, maxLine
 				Concat(sepStyled).
 				Concat(ri.Truncate(colW))
 			out = append(out, row.Truncate(width))
+			meta = append(meta, rowMeta{chromeCols: numW + 3})
 			rendered++
 		}
 		if omittedRows > 0 {
@@ -701,6 +723,7 @@ func renderSideBySide(ops []diffOp, lineOffset int, th Theme, width int, maxLine
 	}
 	if omittedRows > 0 {
 		out = append(out, render.Styled(fmt.Sprintf("%s +%d more diff rows", g.Ellipsis, omittedRows), th.Subtle()).Truncate(width))
+		meta = append(meta, rowMeta{})
 	}
-	return out
+	return out, meta
 }

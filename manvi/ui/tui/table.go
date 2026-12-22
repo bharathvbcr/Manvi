@@ -12,6 +12,11 @@ import (
 // Never freeze a table's widths while another row could still arrive, or the
 // source of a formula while its close could.
 func (st *mdState) blocks(out []render.Line, text string, th Theme, width int, prefix bool) ([]render.Line, int) {
+	lines, _, consumed := st.blocksWithMeta(out, nil, text, th, width, prefix)
+	return lines, consumed
+}
+
+func (st *mdState) blocksWithMeta(out []render.Line, meta []rowMeta, text string, th Theme, width int, prefix bool) ([]render.Line, []rowMeta, int) {
 	lines := strings.Split(text, "\n")
 	consumed := 0
 	for len(lines) > 0 {
@@ -22,7 +27,11 @@ func (st *mdState) blocks(out []render.Line, text string, th Theme, width int, p
 		}
 		drawn := false
 		if n > 0 {
+			before := len(out)
 			out, drawn = drawMath(out, raw, src, th, width)
+			for i := before; i < len(out); i++ {
+				meta = append(meta, rowMeta{})
+			}
 		}
 		var rows [][]string
 		var align []string
@@ -34,16 +43,20 @@ func (st *mdState) blocks(out []render.Line, text string, th Theme, width int, p
 		if drawn {
 			// Its rows are in out.
 		} else if rows == nil {
-			out = st.line(out, raw, th, width)
+			out, meta = st.lineWithMeta(out, meta, raw, th, width)
 		} else {
+			before := len(out)
 			out = drawTable(out, rows, align, th, width)
+			for i := before; i < len(out); i++ {
+				meta = append(meta, rowMeta{})
+			}
 		}
 		for _, line := range lines[:n] {
 			consumed += len(line) + 1
 		}
 		lines = lines[n:]
 	}
-	return out, consumed
+	return out, meta, consumed
 }
 
 // readTable returns zero lines for a pending block, one for an ordinary
