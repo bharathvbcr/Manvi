@@ -355,6 +355,10 @@ func (v *AgentView) SetBusy(busy bool, label string) {
 		// bar and on the tab, until its first event arrived.
 		v.lastActivity = now
 		v.err = ""
+	} else if v.Scroll != nil {
+		// A turn transitioning to idle settles any live reasoning entry even
+		// when no KindTurnEnd event arrived.
+		v.Scroll.settleLast()
 	}
 }
 
@@ -894,19 +898,14 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 			st := v.Status
 			st.BusyLabel = v.activity()
 			DrawActivity(b, working, th, st, tick, fxOn)
-			// When the Inspector Drawer is not visible (closed or hidden because the
-			// terminal is narrower than inspectorMinWidth) and stacked mode is active,
-			// regenerate the active thinking trace in one compact line directly
-			// above the working row so it never floods the transcript.
-			if drawerRect.Empty() && v.Scroll.StackWork && area.H > 6 {
-				if thought := v.liveThoughtPreview(); thought != "" {
-					var thinkRow render.Rect
-					area, thinkRow = area.SplitBottom(1)
-					b.Fill(thinkRow, ' ', th.Base())
-					render.Styled("  "+th.Glyphs().Thought+" ", th.Subtle()).
-						Append(thought, th.Subtle().With(render.Italic)).
-						Truncate(thinkRow.W).Draw(b, thinkRow.X, thinkRow.Y)
-				}
+			// Render the compact single-line live thinking strip only when the
+			// live reasoning entry is hidden inside a collapsed work capsule and
+			// the Inspector is not visibly showing TabThink for it.
+			if strip, ok := v.liveThoughtStrip(th, !drawerRect.Empty(), area.H); ok {
+				var thinkRow render.Rect
+				area, thinkRow = area.SplitBottom(1)
+				b.Fill(thinkRow, ' ', th.Base())
+				strip.Truncate(thinkRow.W).Draw(b, thinkRow.X, thinkRow.Y)
 			}
 			if area.H > 8 {
 				// A blank row above it, where there is the height: the row is the
@@ -1013,25 +1012,83 @@ func sessionMargin(w int) int {
 // the row goes to the transcript.
 const composerGapMinRows = 10
 
-// liveThoughtPreview returns the newest non-empty line of a live reasoning
-// entry for the compact single-slot thinking strip above the working row.
-func (v *AgentView) liveThoughtPreview() string {
+// shouldShowLiveThoughtPreview reports whether the compact live thinking strip
+// should be drawn above the working row. Both AgentView.Draw and
+// App.visibleChrome call into this arbiter so transcript height and chrome
+// visibility stay in exact agreement.
+func (v *AgentView) shouldShowLiveThoughtPreview(th Theme, drawerVisible bool, areaH int) bool {
+	_, ok := v.liveThoughtStrip(th, drawerVisible, areaH)
+	return ok
+}
+
+// liveThoughtStrip returns the formatted single-line live thinking strip and
+// true when it should be displayed above the working row:
+//   - there is enough vertical room (areaH > 6),
+//   - the newest entry is a live KindReasoning entry hidden inside a collapsed
+//     work capsule (so step-1 live reasoning in scrollback is never duplicated),
+//   - the Inspector is not visibly showing TabThink for that live thought, and
+//   - there is non-empty formatted preview content.
+func (v *AgentView) liveThoughtStrip(th Theme, drawerVisible bool, areaH int) (render.Line, bool) {
+	if v == nil || v.Scroll == nil || areaH <= 6 {
+		return nil, false
+	}
 	entries := v.Scroll.Entries()
 	if len(entries) == 0 {
-		return ""
+		return nil, false
+	}
+	lastIdx := len(entries) - 1
+	last := entries[lastIdx]
+	if !v.Scroll.reasoningHiddenInCollapsedCapsule(lastIdx, last) {
+		return nil, false
+	}
+	if drawerVisible && v.Inspector != nil && v.Inspector.Tab == TabThink && v.Inspector.thoughtIdx < 0 {
+		return nil, false
+	}
+	preview := v.liveThoughtPreviewLine(th)
+	if len(preview) == 0 {
+		return nil, false
+	}
+	return render.Styled("  "+th.Glyphs().Thought+" ", th.Subtle()).Concat(preview), true
+}
+
+// liveThoughtPreviewLine returns the newest non-empty Markdown-formatted line
+// of a live reasoning entry for the compact single-slot thinking strip above
+// the working row.
+func (v *AgentView) liveThoughtPreviewLine(th Theme) render.Line {
+	if v == nil || v.Scroll == nil {
+		return nil
+	}
+	entries := v.Scroll.Entries()
+	if len(entries) == 0 {
+		return nil
 	}
 	last := entries[len(entries)-1]
 	if last.Event.Kind != ui.KindReasoning || !last.live {
-		return ""
+		return nil
 	}
 	text := strings.TrimSpace(last.text())
 	if text == "" {
+		return nil
+	}
+	drawn := th
+	drawn.secrets = last.secrets
+	rows := tailReasoningRows(text, drawn, 1024, th.Subtle().With(render.Italic), thoughtTail)
+	for i := len(rows) - 1; i >= 0; i-- {
+		if strings.TrimSpace(rows[i].Text()) != "" {
+			return rows[i]
+		}
+	}
+	return nil
+}
+
+// liveThoughtPreview returns the plain text of the compact single-slot
+// thinking preview strip, with Markdown markers stripped.
+func (v *AgentView) liveThoughtPreview() string {
+	line := v.liveThoughtPreviewLine(Dark())
+	if len(line) == 0 {
 		return ""
 	}
-	if i := strings.LastIndexByte(text, '\n'); i >= 0 {
-		text = strings.TrimSpace(text[i+1:])
-	}
-	return ui.OneLine(text)
+	return ui.OneLine(strings.TrimSpace(line.Text()))
 }
 
 func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th Theme) {

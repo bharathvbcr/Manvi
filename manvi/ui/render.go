@@ -351,7 +351,7 @@ func (r *Renderer) SetPalette(p Palette) {
 // safe prepares untrusted text for a terminal: credentials removed, control
 // sequences neutralised. Every path that writes content goes through it.
 func (r *Renderer) safe(text string) string {
-	return Sanitize(r.scrubber.Clean(text))
+	return CleanText(r.scrubber, text)
 }
 
 // bounded is safe for text that also has to fit a budget.

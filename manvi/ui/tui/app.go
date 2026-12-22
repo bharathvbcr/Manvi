@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
@@ -116,6 +117,9 @@ type App struct {
 	pending map[string][]ui.Event
 	dropped map[string]int
 	closed  map[string]bool
+
+	// secrets is what every transcript draws through; see setSecrets.
+	secrets *credentials.Scrubber
 }
 
 // Doublepress is the window for confirmations and the double-Escape binding.
@@ -235,6 +239,7 @@ func (a *App) leaveCurrent() {
 func (a *App) AddSession(id, title string) *AgentView {
 	delete(a.closed, id)
 	v := NewAgentView(id, title)
+	v.Scroll.setSecrets(a.secrets)
 	if a.adaptiveWork {
 		v.Scroll.StackWork = true
 		if a.width >= 132 && v.Inspector != nil {
@@ -791,6 +796,8 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	v.EndTurnUsage()
 	if !closing {
 		v.SetBusy(false, "")
+	} else if v.Scroll != nil {
+		v.Scroll.settleLast()
 	}
 	switch {
 	case t.Err != nil:

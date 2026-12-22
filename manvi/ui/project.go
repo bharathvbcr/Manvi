@@ -234,6 +234,7 @@ func Project(e session.Event) []Event {
 				data.Step, data.Attempt, data.Of)
 		}
 		base.Degraded = []string{"mid-stream failure from the provider"}
+		base.DiscardsPartial = true
 		return []Event{base}
 
 	case session.ProvenanceDropped:

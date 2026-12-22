@@ -50,8 +50,9 @@ type Event struct {
     // whose it is.
     Agent string `json:"agent,omitempty"`
 
-    Text   string `json:"text,omitempty"`
-    Detail string `json:"detail,omitempty"`
+    Text            string `json:"text,omitempty"`
+    Detail          string `json:"detail,omitempty"`
+    DiscardsPartial bool   `json:"discards_partial,omitempty"`
 
     // Tool fields.
     CallID    string          `json:"call_id,omitempty"`

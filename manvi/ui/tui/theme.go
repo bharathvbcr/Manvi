@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui/brand"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -36,6 +37,9 @@ import (
 // longer means what it did.
 type Theme struct {
 	Name string
+
+	// secrets is lent by the entry being drawn; see scrub.go.
+	secrets *credentials.Scrubber
 
 	// Profile is the colour depth this theme was resolved for.
 	//
