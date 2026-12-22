@@ -213,4 +213,3 @@ func TestCoreSchemasWithPinnedRespectsFiltersAndProjectsBatch(t *testing.T) {
 		t.Errorf("ActiveCoreReadOnlySchemasWithPinned dropped active read-only pinned tool devcouncil_search_tools: %v", gotDynRO)
 	}
 }
-

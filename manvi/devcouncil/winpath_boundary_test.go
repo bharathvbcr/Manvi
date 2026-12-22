@@ -255,4 +255,3 @@ func TestNoDirectPolicyNormalizeRepoPathOutsideCentralWrapper(t *testing.T) {
 		t.Fatalf("direct policy.NormalizeRepoPath calls outside central wrapper:\n  %s", strings.Join(violations, "\n  "))
 	}
 }
-

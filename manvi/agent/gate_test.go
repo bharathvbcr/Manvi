@@ -621,5 +621,3 @@ func TestInvalidTopLevelArgsStillReachToolsRunAndPreserveWireLog(t *testing.T) {
 		t.Fatalf("logged session.ToolCall Arguments = %q, want original wire args %q", loggedOK, wantOK)
 	}
 }
-
-

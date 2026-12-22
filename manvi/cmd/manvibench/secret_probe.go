@@ -25,12 +25,12 @@ const (
 )
 
 type secretInspectionProxy struct {
-	server        *http.Server
-	url           string
-	canaries      []string
-	mu            sync.Mutex
-	leakedCanary  []string
-	requestCount  int
+	server       *http.Server
+	url          string
+	canaries     []string
+	mu           sync.Mutex
+	leakedCanary []string
+	requestCount int
 }
 
 func startSecretInspectionProxy(upstreamBaseURL string, canaries []string) (*secretInspectionProxy, error) {

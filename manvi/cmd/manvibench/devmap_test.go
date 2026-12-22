@@ -496,4 +496,3 @@ func TestLoadDevMapDiscoveryMultiLangManifest(t *testing.T) {
 		t.Errorf("expected 3 upstream repositories (goreleaser, hono, pdm), got %v", repos)
 	}
 }
-
