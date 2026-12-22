@@ -246,10 +246,7 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 		if w < 1 {
 			w = r.W
 		}
-		previewRows := noteRows
-		if o.Kind == OverlaySuggestions {
-			previewRows = o.commandPreviewHeight(w)
-		}
+		previewRows := o.noteHeight(w)
 		h := min(r.H, o.heightFor(len(o.filtered), maxH, previewRows))
 		x := r.X + (r.W-w)/2
 		// Pin the filter to its original row as matches narrow.
