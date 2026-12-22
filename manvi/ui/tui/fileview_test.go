@@ -3,6 +3,8 @@ package tui
 import (
 	"errors"
 	"fmt"
+	"math/rand"
+	"slices"
 	"strings"
 	"testing"
 
@@ -543,5 +545,85 @@ func TestFileViewBinaryTruncatedRefusalAndSanitization(t *testing.T) {
 	utf8Sample := append([]byte("hello "), 0xe2, 0x9c) // truncated '✓' (e2 9c 93)
 	if IsBinarySample(utf8Sample, true) {
 		t.Fatal("truncated valid UTF-8 rune at chunk boundary was misclassified as binary")
+	}
+}
+
+// Every character's style is what looking at all matches would give it, and each
+// match is asked for once however long the line.
+func TestSearchHighlightsWalkTheMatchesOnce(t *testing.T) {
+	match, active := render.Style{Attrs: render.Bold}, render.Style{Attrs: render.Reverse}
+	base := []render.Style{{}, {Attrs: render.Dim}, {Attrs: render.Italic}}
+	rng := rand.New(rand.NewSource(1))
+	for round := range 300 {
+		var text strings.Builder
+		var line render.Line
+		for range 1 + rng.Intn(8) {
+			var span strings.Builder
+			for range rng.Intn(9) {
+				span.WriteString([]string{"a", "b", "é", "世", "\u0301"}[rng.Intn(5)])
+			}
+			text.WriteString(span.String())
+			line = append(line, render.Span{Text: span.String(), Style: base[rng.Intn(len(base))]})
+		}
+		fv := &FileViewState{lines: []string{"aab", text.String(), "", "ba"}, matchIdx: -1}
+		fv.UpdateSearch([]string{"a", "ab", "é", "世a"}[rng.Intn(4)])
+		var act fileViewMatch
+		if len(fv.matches) > 0 {
+			act = fv.matches[rng.Intn(len(fv.matches))]
+		}
+		var on []fileViewMatch
+		for _, m := range fv.matches {
+			if m.line == 1 {
+				on = append(on, m)
+			}
+		}
+		if got := fv.matchesOn(1); !slices.Equal(got, on) {
+			t.Fatalf("round %d: matches on the line %v, want %v", round, got, on)
+		}
+
+		asked, next := 0, eachMatch(on)
+		got := applyLineMatchHighlights(line, func() (fileViewMatch, bool) { asked++; return next() }, true, act, match, active)
+		if asked > len(on)+1 {
+			t.Fatalf("round %d: asked for a match %d times, line has %d", round, asked, len(on))
+		}
+		styles := func(l render.Line) (out []render.Style) {
+			for _, sp := range l {
+				for range sp.Text {
+					out = append(out, sp.Style)
+				}
+			}
+			return out
+		}
+		want := styles(line)
+		for pos := range want {
+			for _, m := range on {
+				if pos >= m.runeStart && pos < m.runeEnd {
+					want[pos] = match
+					if m == act {
+						want[pos] = active
+					}
+				}
+			}
+		}
+		if got.Text() != text.String() || !slices.Equal(styles(got), want) {
+			t.Fatalf("round %d: %q drawn as %v, want %v", round, text.String(), got, want)
+		}
+	}
+}
+
+// BenchmarkFileViewSearchedLongLine draws a one-line file with a match every
+// few characters, which is what minified JSON is.
+func BenchmarkFileViewSearchedLongLine(b *testing.B) {
+	content := "[" + strings.Repeat(`{"id":1,"name":"a"},`, 512<<10/20) + "]"
+	o := FileViewOverlay(FileReadResult{Path: "a.json", Content: content, Size: int64(len(content))}, 1, nil)
+	fv, th := o.FileView(), Dark()
+	buf := render.NewBuffer(120, 36)
+	for _, q := range []string{"", "id"} {
+		fv.UpdateSearch(q)
+		b.Run(fmt.Sprintf("matches=%d", len(fv.matches)), func(b *testing.B) {
+			for b.Loop() {
+				fv.drawCodeViewport(buf, render.Rect{W: 120, H: 34}, th)
+			}
+		})
 	}
 }

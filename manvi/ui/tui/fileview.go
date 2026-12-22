@@ -1,8 +1,10 @@
 package tui
 
 import (
+	"cmp"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -599,7 +601,6 @@ func (fv *FileViewState) drawCodeViewport(b *render.Buffer, r render.Rect, th Th
 		contentW = codeRect.W
 	}
 
-	// Pre-index matches on visible lines for O(1) lookup per row.
 	endIdx := min(fv.top+codeRect.H, len(fv.lines))
 	var activeMatch fileViewMatch
 	hasActiveMatch := fv.matchIdx >= 0 && fv.matchIdx < len(fv.matches)
@@ -634,18 +635,10 @@ func (fv *FileViewState) drawCodeViewport(b *render.Buffer, r render.Rect, th Th
 		styled = rebackgroundLine(styled, rowBg)
 
 		// Apply in-place search match highlights if any matches fall on this line.
-		if len(fv.matches) > 0 {
-			var lineMatches []fileViewMatch
-			for _, m := range fv.matches {
-				if m.line == lineIdx {
-					lineMatches = append(lineMatches, m)
-				}
-			}
-			if len(lineMatches) > 0 {
-				matchSt := render.Style{Fg: th.Fg, Bg: th.Selection, Attrs: render.Bold}
-				activeSt := render.Style{Fg: th.Bg, Bg: th.Status(StatusWarn).Fg, Attrs: render.Bold}
-				styled = applyLineMatchHighlights(styled, lineMatches, hasActiveMatch, activeMatch, matchSt, activeSt)
-			}
+		if lineMatches := fv.matchesOn(lineIdx); len(lineMatches) > 0 {
+			matchSt := render.Style{Fg: th.Fg, Bg: th.Selection, Attrs: render.Bold}
+			activeSt := render.Style{Fg: th.Bg, Bg: th.Status(StatusWarn).Fg, Attrs: render.Bold}
+			styled = applyLineMatchHighlights(styled, eachMatch(lineMatches), hasActiveMatch, activeMatch, matchSt, activeSt)
 		}
 
 		visible := sliceLineColumns(styled, fv.colOffset, contentW)
@@ -666,12 +659,33 @@ func rebackgroundLine(line render.Line, bg render.Color) render.Line {
 	return out
 }
 
-// applyLineMatchHighlights overlays search match styles onto an already
-// syntax-highlighted render.Line using rune offsets.
-func applyLineMatchHighlights(line render.Line, matches []fileViewMatch, hasActive bool, active fileViewMatch, matchSt, activeSt render.Style) render.Line {
-	if len(matches) == 0 {
-		return line
+// matchesOn is the matches on one line. They are in file order, so a row does
+// not have to look at those of every other.
+func (fv *FileViewState) matchesOn(line int) []fileViewMatch {
+	byLine := func(m fileViewMatch, line int) int { return cmp.Compare(m.line, line) }
+	from, _ := slices.BinarySearchFunc(fv.matches, line, byLine)
+	n, _ := slices.BinarySearchFunc(fv.matches[from:], line+1, byLine)
+	return fv.matches[from : from+n]
+}
+
+// eachMatch hands over matches one at a time.
+func eachMatch(matches []fileViewMatch) func() (fileViewMatch, bool) {
+	return func() (fileViewMatch, bool) {
+		if len(matches) == 0 {
+			return fileViewMatch{}, false
+		}
+		m := matches[0]
+		matches = matches[1:]
+		return m, true
 	}
+}
+
+// applyLineMatchHighlights overlays search match styles onto an already
+// syntax-highlighted render.Line using rune offsets. next hands over the line's
+// matches in order, each once: a minified file has tens of thousands on a line
+// as long, and comparing each character with all of them took seconds a frame.
+func applyLineMatchHighlights(line render.Line, next func() (fileViewMatch, bool), hasActive bool, active fileViewMatch, matchSt, activeSt render.Style) render.Line {
+	m, more := next()
 	var out render.Line
 	pos := 0
 	for _, sp := range line {
@@ -689,14 +703,13 @@ func applyLineMatchHighlights(line render.Line, matches []fileViewMatch, hasActi
 		}
 		for _, r := range runes {
 			st := sp.Style
-			for _, m := range matches {
-				if pos >= m.runeStart && pos < m.runeEnd {
-					if hasActive && m == active {
-						st = activeSt
-					} else {
-						st = matchSt
-					}
-					break
+			for more && pos >= m.runeEnd {
+				m, more = next()
+			}
+			if more && pos >= m.runeStart {
+				st = matchSt
+				if hasActive && m == active {
+					st = activeSt
 				}
 			}
 			if st != curStyle {
