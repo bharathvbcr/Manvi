@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -306,6 +307,16 @@ type Renderer struct {
 	// streaming tracks whether the last thing written was assistant text, so
 	// deltas concatenate on one line and a following event starts a new one.
 	streaming bool
+	// reasoningStreaming tracks whether the last thing written was a reasoning
+	// delta, so consecutive deltas concatenate under one dim span and a
+	// following non-reasoning event resets styling and closes the line.
+	reasoningStreaming bool
+	// reasoningRunes counts runes written in the active reasoning block toward
+	// maxReasoningRunes.
+	reasoningRunes int
+	// reasoningTruncated records whether the active reasoning block has already
+	// exceeded maxReasoningRunes and emitted its truncation marker.
+	reasoningTruncated bool
 	// writeErr holds the first write that did not land. A terminal that is a
 	// terminal never fails, but this face's output is also what a caller gets
 	// when they redirect it, and a run whose account of itself was cut short
@@ -357,6 +368,14 @@ func (r *Renderer) bounded(text string, n int) string {
 // fits an ordinary terminal and never cuts.
 const subjectWidth = 100
 
+// maxReasoningRunes caps each streamed reasoning block across all of its
+// deltas, and reasoningTruncatedMarker matches Truncate's suffix when a block
+// overflows after exhausting the budget.
+const (
+	maxReasoningRunes        = 400
+	reasoningTruncatedMarker = "… [truncated]"
+)
+
 // writeSubject writes what a decision is about, whole, through the layout every
 // face shares. The credential scrubber runs over the whole subject before it is
 // wrapped, so a value straddling a row boundary is still recognised.
@@ -381,12 +400,19 @@ func (r *Renderer) Err() error {
 	return r.writeErr
 }
 
-// endStream closes an in-progress assistant line before another kind of event
-// is written, so streamed text is never run together with a tool banner.
+// endStream closes an in-progress assistant or reasoning line before another
+// kind of event is written, so streamed text is never run together with a tool
+// banner and dim styling is always reset.
 func (r *Renderer) endStream() {
 	if r.streaming {
 		r.write("\n")
 		r.streaming = false
+	}
+	if r.reasoningStreaming {
+		r.write("%s\n", r.palette.Reset)
+		r.reasoningStreaming = false
+		r.reasoningRunes = 0
+		r.reasoningTruncated = false
 	}
 }
 
@@ -438,10 +464,39 @@ func (r *Renderer) Emit(e Event) {
 		r.write("\n%s▌ harness%s %s\n", p.Yellow, p.Reset, r.safe(e.Text))
 
 	case KindReasoning:
-		r.endStream()
-		r.write("%s%s%s\n", p.Dim, r.bounded(e.Text, 400), p.Reset)
+		if r.streaming {
+			r.endStream()
+		}
+		if r.reasoningTruncated {
+			break
+		}
+		clean := r.safe(e.Text)
+		if clean == "" {
+			break
+		}
+		if !r.reasoningStreaming {
+			r.write("%s", p.Dim)
+			r.reasoningStreaming = true
+		}
+		remaining := maxReasoningRunes - r.reasoningRunes
+		n := utf8.RuneCountInString(clean)
+		switch {
+		case remaining <= 0:
+			r.write("%s", reasoningTruncatedMarker)
+			r.reasoningTruncated = true
+		case n <= remaining:
+			r.write("%s", clean)
+			r.reasoningRunes += n
+		default:
+			r.write("%s", Truncate(clean, remaining))
+			r.reasoningRunes = maxReasoningRunes
+			r.reasoningTruncated = true
+		}
 
 	case KindText:
+		if r.reasoningStreaming {
+			r.endStream()
+		}
 		// Streamed: written without a newline so deltas concatenate.
 		r.write("%s", r.safe(e.Text))
 		r.streaming = true
