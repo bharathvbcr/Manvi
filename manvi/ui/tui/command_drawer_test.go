@@ -383,7 +383,9 @@ func TestCommandDrawerClearsOnSessionSwitch(t *testing.T) {
 	if a.overlay == nil || a.overlay.Kind != OverlayCommands {
 		t.Fatal("OverlayCommands did not open")
 	}
-	a.AddSession("S2", "second session")
+	if a.AddSession("S2", "second session") == nil {
+		t.Fatal("AddSession returned nil")
+	}
 	if a.overlay != nil {
 		t.Fatal("OverlayCommands leaked across session switch")
 	}
