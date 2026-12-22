@@ -1241,7 +1241,11 @@ func (a *App) acceptOverlay() []Effect {
 	case OverlayTheme:
 		a.overlay = nil
 		// Resolved against the terminal's capability, not the outgoing theme's.
+		// What the terminal and workspace lend the theme outlives the choice of
+		// colours.
+		graphics, root := a.Theme.Graphics, a.Theme.WorkspaceRoot
 		a.Theme = PickThemeByNameUnchecked(item.Value, a.Profile, a.Unicode)
+		a.Theme.Graphics, a.Theme.WorkspaceRoot = graphics, root
 		return nil
 	case OverlaySuggestions:
 		a.overlay = nil

@@ -1,7 +1,6 @@
 package render
 
 import (
-	"bytes"
 	"image"
 	"image/color"
 	_ "image/gif"
@@ -47,7 +46,7 @@ func DecodeAndRenderHalfBlock(data []byte, maxCols, maxRows int, profile Profile
 	if profile == NoColor || !unicode || len(data) == 0 || maxCols <= 0 || maxRows <= 0 {
 		return nil
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, err := decodeBounded(data)
 	if err != nil {
 		return nil
 	}
