@@ -324,7 +324,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 	if (ev.Kind == ui.KindText || ev.Kind == ui.KindReasoning) && len(s.entries) > 0 {
 		lastIdx := len(s.entries) - 1
 		last := s.entries[lastIdx]
-		if last.Event.Kind == ev.Kind && last.Event.Agent == ev.Agent {
+		if last.Event.Kind == ev.Kind && last.Event.Agent == ev.Agent && (ev.Kind != ui.KindReasoning || last.live) {
 			held := last.Body.Len()
 			last.join(ev.Text)
 			s.bytes += last.Body.Len() - held
@@ -351,6 +351,9 @@ func (s *Scrollback) Append(ev ui.Event) {
 
 	// Only the last entry grows, so whatever was last has stopped.
 	s.settleLast()
+	if ev.DiscardsPartial {
+		s.discardPartialReasoning(ev.Agent)
+	}
 	// Only a following model operation establishes that a paragraph was
 	// progress. Never shorten a streaming or final reply, code or a table.
 	if n := len(s.entries); n > 0 && ev.Kind == ui.KindToolStart && !strings.HasPrefix(ev.Tool, "/") {
@@ -616,6 +619,36 @@ func (s *Scrollback) enforceBounds() {
 func (s *Scrollback) settleLast() {
 	if n := len(s.entries); n > 0 && s.entries[n-1].settle() {
 		s.changed(n - 1)
+	}
+}
+
+// discardPartialReasoning marks the immediately preceding partial reasoning
+// entry for agent as discarded after a mid-stream retry. Scanning stops at any
+// completed step or turn boundary for that agent so earlier steps are never
+// affected, while skipping other agents' interleaved entries and partial text
+// from the same failed attempt.
+func (s *Scrollback) discardPartialReasoning(agent string) {
+	for i := len(s.entries) - 1; i >= 0; i-- {
+		e := s.entries[i]
+		if e.Event.Agent != agent {
+			continue
+		}
+		switch e.Event.Kind {
+		case ui.KindReasoning:
+			if !e.discarded {
+				e.discarded = true
+				e.settle()
+				e.Invalidate()
+				s.changed(i)
+			}
+			return
+		case ui.KindText:
+			// Partial text from the same failed stream attempt may follow its
+			// partial reasoning; keep scanning backward to find that reasoning.
+			continue
+		default:
+			return
+		}
 	}
 }
 

@@ -46,7 +46,7 @@ func (st *mdState) blocksWithMeta(out []render.Line, meta []rowMeta, text string
 			out, meta = st.lineWithMeta(out, meta, raw, th, width)
 		} else {
 			before := len(out)
-			out = drawTable(out, rows, align, th, width)
+			out = drawTable(out, rows, align, th, width, st.text(th), st.thought)
 			for i := before; i < len(out); i++ {
 				meta = append(meta, rowMeta{})
 			}
@@ -181,14 +181,18 @@ func tableDivider(line, sep string, n int) []string {
 	return parts
 }
 
-func drawTable(out []render.Line, rows [][]string, align []string, th Theme, width int) []render.Line {
+func drawTable(out []render.Line, rows [][]string, align []string, th Theme, width int, base render.Style, thought bool) []render.Line {
 	cols := len(align)
 	sizes := make([]int, cols)
 	grid := make([][][]render.Line, len(rows))
 	for i, row := range rows {
-		style := th.Base()
+		style := base
 		if i == 0 {
-			style = th.Strong()
+			if thought {
+				style = base.With(render.Bold)
+			} else {
+				style = th.Strong()
+			}
 		}
 		for j, c := range row {
 			var cell []render.Line

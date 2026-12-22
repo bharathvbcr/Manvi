@@ -34,6 +34,10 @@ type Entry struct {
 	// live marks a thought still arriving. It is drawn as its last few rows
 	// under a heading, and settle folds it to the heading alone.
 	live bool
+	// discarded marks an abandoned partial thought from a failed stream attempt
+	// that was retried; it is excluded from completed step counts in TabThink
+	// and work capsules.
+	discarded bool
 	// until is when the last piece of a streamed entry arrived, which with the
 	// event's own time is how long a thought took.
 	until time.Time
@@ -473,6 +477,9 @@ func (e *Entry) settle() bool {
 // took. The time comes from the events' own clocks, so it is the same on a
 // resumed session as it was live, and is left out when they carry none.
 func (e *Entry) thoughtLabel() string {
+	if e.discarded {
+		return "Thought (discarded)"
+	}
 	if e.live {
 		return "Thinking"
 	}
@@ -671,14 +678,19 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 			// Still arriving: the heading and the last few rows, so a long
 			// thought scrolls in place instead of pushing the transcript away.
 			add(render.Styled(e.thoughtLabel()+"…", th.Muted().With(render.Italic)))
-			tl, tm := tailRowsWithMeta(e.text(), body, quiet, thoughtTail)
+			tl, tm := tailReasoningRowsWithMeta(e.text(), th, body, quiet, thoughtTail)
 			addWithMeta(tl, tm)
 			break
 		}
 		add(render.Styled(e.thoughtLabel(), th.Muted()))
 		// Capped as a tool result is, and for the same reason: a model's
 		// thinking can run to megabytes, and unfolding it rendered every byte.
-		addCapped(e.text(), quiet)
+		shown, rest := capRendered(e.text())
+		rl, rm := renderReasoningMarkdownWithMeta(shown, th, body, quiet)
+		addWithMeta(rl, rm)
+		if rest != "" {
+			addWrapped(omittedMarker(rest), th.Subtle())
+		}
 
 	case ui.KindToolStart:
 		// A call still running. Once its result arrives this row is the
@@ -1218,18 +1230,14 @@ func previewHead(text string, limit, body int) (head string, more int, clipped b
 	return head, more, clipped
 }
 
-// tailRows is the last n rows of a thought still arriving.
+// tailSlice returns the bounded suffix of a live thought covering at most the
+// last n raw lines and at most tailSpan bytes.
 //
-// The layout starts at a line break, never partway into a line, so the rows
+// The slice starts at a line break, never partway into a line, so the rows
 // above the newest do not shift as text is added. A thought that is one long
 // paragraph has no break to start at; it starts at a fixed multiple of half the
 // span, which moves once per that much text instead of with every delta.
-func tailRows(text string, width int, s render.Style, n int) []render.Line {
-	rows, _ := tailRowsWithMeta(text, width, s, n)
-	return rows
-}
-
-func tailRowsWithMeta(text string, width int, s render.Style, n int) ([]render.Line, []rowMeta) {
+func tailSlice(text string, n int) string {
 	text = strings.TrimRight(text, " \t\n")
 	start := 0
 	for i, seen := len(text), 0; i > 0; {
@@ -1249,7 +1257,31 @@ func tailRowsWithMeta(text string, width int, s render.Style, n int) ([]render.L
 			start++
 		}
 	}
-	rows, meta := wrapTextMeta(text[start:], width, s)
+	return text[start:]
+}
+
+// tailRows is the last n rows of a thought still arriving, wrapped as plain text.
+func tailRows(text string, width int, s render.Style, n int) []render.Line {
+	rows := render.WrapText(tailSlice(text, n), width, s)
+	if len(rows) > n {
+		rows = rows[len(rows)-n:]
+	}
+	return rows
+}
+
+// tailReasoningRows is the last n rows of a live thought rendered through the
+// muted-italic Markdown pipeline within the bounded tailSlice window.
+func tailReasoningRows(text string, th Theme, width int, s render.Style, n int) []render.Line {
+	rows, _ := tailReasoningRowsWithMeta(text, th, width, s, n)
+	return rows
+}
+
+func tailReasoningRowsWithMeta(text string, th Theme, width int, s render.Style, n int) ([]render.Line, []rowMeta) {
+	slice := tailSlice(text, n)
+	if slice == "" {
+		return nil, nil
+	}
+	rows, meta := renderReasoningMarkdownWithMeta(slice, th, width, s)
 	if len(rows) > n {
 		rows = rows[len(rows)-n:]
 		meta = meta[len(meta)-n:]
@@ -1920,6 +1952,23 @@ func renderMarkdownWithMeta(text string, th Theme, width int, isToolResult bool)
 	return out, meta
 }
 
+// renderReasoningMarkdown lays out model thinking through mdState using a
+// muted italic base style so headings, emphasis, inline code, and lists format
+// cleanly without raw Markdown syntax markers.
+func renderReasoningMarkdown(text string, th Theme, width int, style render.Style) []render.Line {
+	out, _ := renderReasoningMarkdownWithMeta(text, th, width, style)
+	return out
+}
+
+func renderReasoningMarkdownWithMeta(text string, th Theme, width int, style render.Style) ([]render.Line, []rowMeta) {
+	if text == "" {
+		return []render.Line{}, []rowMeta{}
+	}
+	st := mdState{thought: true, plain: style}
+	out, meta, _ := st.blocksWithMeta([]render.Line{}, []rowMeta{}, text, th, width, false)
+	return out, meta
+}
+
 // renderPre lays out text a tool printed: every line as it was written, in the
 // plain style, with a diff coloured once it has shown itself to be one. Nothing
 // in it is read as markdown. A "#" opening a shell comment is not a heading and
@@ -1988,9 +2037,11 @@ type mdState struct {
 	// is replaced and never written through, as copies of a state share it.
 	quote *mdState
 	// quoteDepth is how many ">" the lines of that block carry, and quiet draws
-	// text as a quote's.
+	// text as a quote's. thought renders Markdown in muted italic style for
+	// KindReasoning using plain as the base text style.
 	quoteDepth int
 	quiet      bool
+	thought    bool
 
 	pre   bool
 	diff  bool
@@ -2119,6 +2170,12 @@ var alertLabels = map[string]struct {
 
 // text is the style of running text in this state.
 func (st *mdState) text(th Theme) render.Style {
+	if st.thought {
+		if st.plain != (render.Style{}) {
+			return st.plain
+		}
+		return th.Muted().With(render.Italic)
+	}
 	if st.quiet {
 		return th.Muted()
 	}
@@ -2130,7 +2187,7 @@ func (st *mdState) text(th Theme) render.Style {
 // kind would look past, so that the rest is never a quote again: a level of
 // recursion for each would copy the rows once a level.
 func (st *mdState) quotedWithMeta(out []render.Line, meta []rowMeta, trimmed string, th Theme, width int) ([]render.Line, []rowMeta) {
-	inner := mdState{quiet: true}
+	inner := mdState{quiet: true, thought: st.thought, plain: st.plain}
 	limit := len(trimmed)
 	if st.quote != nil {
 		inner = *st.quote
@@ -2267,18 +2324,31 @@ func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, t
 
 	case mdHeading1:
 		style := render.Style{Fg: th.Accent, Bg: th.Bg, Attrs: render.Bold}
+		if st.thought {
+			style = st.text(th).With(render.Bold)
+		}
 		rows, rm := wrapInlineMeta(headingText(raw), th, style, width)
 		return append(out, rows...), append(meta, rm...)
 	case mdHeading2:
-		rows, rm := wrapInlineMeta(headingText(raw), th, th.Strong(), width)
+		style := th.Strong()
+		if st.thought {
+			style = st.text(th).With(render.Bold)
+		}
+		rows, rm := wrapInlineMeta(headingText(raw), th, style, width)
 		return append(out, rows...), append(meta, rm...)
 	case mdHeading3:
 		style := render.Style{Fg: th.FgMuted, Bg: th.Bg, Attrs: render.Bold}
+		if st.thought {
+			style = st.text(th).With(render.Bold)
+		}
 		rows, rm := wrapInlineMeta(headingText(raw), th, style, width)
 		return append(out, rows...), append(meta, rm...)
 
 	case mdHeading4:
 		style := render.Style{Fg: th.FgMuted, Bg: th.Bg, Attrs: render.Italic}
+		if st.thought {
+			style = st.text(th)
+		}
 		rows, rm := wrapInlineMeta(headingText(raw), th, style, width)
 		return append(out, rows...), append(meta, rm...)
 
@@ -2350,7 +2420,7 @@ func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, t
 		return st.quotedWithMeta(out, meta, trimmed, th, width)
 
 	case mdTable:
-		rows := renderTableRow(trimmed, th, width)
+		rows := renderTableRow(trimmed, th, width, st.text(th))
 		for range rows {
 			meta = append(meta, rowMeta{})
 		}
@@ -2424,7 +2494,7 @@ func (st *mdState) codeRowsWithMeta(out []render.Line, meta []rowMeta, l render.
 // renderTableRow formats a single GFM pipe-table row cleanly, turning divider
 // rows (|---|---|) into crisp hairline rules and styling cell dividers in the
 // theme's rule colour while keeping line-local streaming parity.
-func renderTableRow(trimmed string, th Theme, width int) []render.Line {
+func renderTableRow(trimmed string, th Theme, width int, base render.Style) []render.Line {
 	inner := strings.TrimPrefix(strings.TrimSuffix(trimmed, "|"), "|")
 	cells := strings.Split(inner, "|")
 	ruleStyle := render.Style{Fg: th.ruleColor(), Bg: th.Bg}
@@ -2467,7 +2537,7 @@ func renderTableRow(trimmed string, th Theme, width int) []render.Line {
 		if idx > 0 {
 			line = line.Append(sep, ruleStyle)
 		}
-		line = line.Concat(parseInlineSpans(strings.TrimSpace(cell), th, th.Base()))
+		line = line.Concat(parseInlineSpans(strings.TrimSpace(cell), th, base))
 	}
 	return line.Wrap(width)
 }

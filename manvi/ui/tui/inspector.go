@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -115,15 +116,18 @@ type inspectorCache struct {
 	edits       []inspectorEdit
 
 	thinkEntry   *Entry
+	thinkSecrets *credentials.Scrubber
 	thinkLen     int
 	thinkWidth   int
 	thinkTheme   string
 	thinkUnicode bool
 	// thinkPrefix is the newline-terminated head of the reasoning text whose
-	// wrapped rows are already in thinkLines[:thinkPrefixCount], so a streamed
-	// delta only re-wraps the unterminated tail.
+	// rendered rows are already in thinkLines[:thinkPrefixCount], and thinkMD
+	// is the mdState checkpoint at the end of thinkPrefix so a streamed delta
+	// only re-renders the unterminated tail.
 	thinkPrefix      string
 	thinkPrefixCount int
+	thinkMD          mdState
 	thinkLines       []render.Line
 	thinkMeta        []rowMeta
 
@@ -316,11 +320,11 @@ func (ins *Inspector) ToggleFocusedAgent(entries []*Entry) {
 	ins.ToggleAgent(subOrder[ins.agentIdx])
 }
 
-// thoughtsOf collects every reasoning entry from the transcript.
+// thoughtsOf collects every non-discarded reasoning entry from the transcript.
 func thoughtsOf(entries []*Entry) []*Entry {
 	var out []*Entry
 	for _, e := range entries {
-		if e.Event.Kind == ui.KindReasoning && strings.TrimSpace(e.text()) != "" {
+		if e.Event.Kind == ui.KindReasoning && !e.discarded && strings.TrimSpace(e.text()) != "" {
 			out = append(out, e)
 		}
 	}
@@ -891,6 +895,7 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 	c := &ins.cache
 	textLen := len(cur.text())
 	if c.thinkEntry == cur &&
+		c.thinkSecrets == cur.secrets &&
 		c.thinkLen == textLen &&
 		c.thinkWidth == width &&
 		c.thinkTheme == th.Name &&
@@ -898,39 +903,57 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 		c.thinkLines != nil {
 		return c.thinkLines, c.thinkMeta
 	}
+	th.secrets = cur.secrets
 	shown, rest := capRendered(cur.text())
-	committed, tail := "", shown
-	if nl := strings.LastIndexByte(shown, '\n'); nl >= 0 {
-		committed, tail = shown[:nl+1], shown[nl+1:]
-	}
+	textStyle := th.Muted().With(render.Italic)
 	if c.thinkEntry != cur ||
+		c.thinkSecrets != cur.secrets ||
 		c.thinkWidth != width ||
 		c.thinkTheme != th.Name ||
 		c.thinkUnicode != th.Unicode ||
-		!strings.HasPrefix(committed, c.thinkPrefix) {
+		!strings.HasPrefix(shown, c.thinkPrefix) {
 		c.thinkPrefix = ""
 		c.thinkPrefixCount = 0
+		c.thinkMD = mdState{thought: true, plain: textStyle}
 		c.thinkLines = []render.Line{}
 		c.thinkMeta = []rowMeta{}
 	}
-	textStyle := th.Muted().With(render.Italic)
-	if len(committed) > len(c.thinkPrefix) {
-		delta := committed[len(c.thinkPrefix) : len(committed)-1]
-		dl, dm := wrapTextMeta(delta, width, textStyle)
-		c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], dl...)
-		c.thinkMeta = append(c.thinkMeta[:c.thinkPrefixCount], dm...)
-		c.thinkPrefix = committed
-		c.thinkPrefixCount = len(c.thinkLines)
+	var lines []render.Line
+	var meta []rowMeta
+	if shown == "" {
+		lines = []render.Line{}
+		meta = []rowMeta{}
+	} else {
+		if done := strings.LastIndexByte(shown, '\n') + 1; done > len(c.thinkPrefix) {
+			rows, rm, consumed := c.thinkMD.blocksWithMeta([]render.Line{}, []rowMeta{}, shown[len(c.thinkPrefix):done-1], th, width, true)
+			if c.thinkPrefixCount > 0 {
+				c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], rows...)
+				c.thinkMeta = append(c.thinkMeta[:c.thinkPrefixCount], rm...)
+			} else {
+				c.thinkLines = rows
+				c.thinkMeta = rm
+			}
+			c.thinkPrefix = shown[:len(c.thinkPrefix)+consumed]
+			c.thinkPrefixCount = len(c.thinkLines)
+		}
+		tail := shown[len(c.thinkPrefix):]
+		md := c.thinkMD
+		tailLines, tailMeta, _ := md.blocksWithMeta([]render.Line{}, []rowMeta{}, tail, th, width, false)
+		if c.thinkPrefixCount > 0 {
+			lines = append(c.thinkLines[:c.thinkPrefixCount], tailLines...)
+			meta = append(c.thinkMeta[:c.thinkPrefixCount], tailMeta...)
+		} else {
+			lines = tailLines
+			meta = tailMeta
+		}
 	}
-	tl, tm := wrapTextMeta(tail, width, textStyle)
-	lines := append(c.thinkLines[:c.thinkPrefixCount], tl...)
-	meta := append(c.thinkMeta[:c.thinkPrefixCount], tm...)
 	if rest != "" {
 		ol, om := wrapTextMeta(omittedMarker(rest), width, th.Subtle())
 		lines = append(lines, ol...)
 		meta = append(meta, om...)
 	}
 	c.thinkEntry = cur
+	c.thinkSecrets = cur.secrets
 	c.thinkLen = textLen
 	c.thinkWidth = width
 	c.thinkTheme = th.Name
