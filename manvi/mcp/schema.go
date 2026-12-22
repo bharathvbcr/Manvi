@@ -59,15 +59,19 @@ func (c *schemaCache) get(key schemaCacheKey) (schemaCacheEntry, bool) {
 	if !ok {
 		return schemaCacheEntry{}, false
 	}
+	node, ok := elem.Value.(*schemaCacheNode)
+	if !ok {
+		return schemaCacheEntry{}, false
+	}
 	c.order.MoveToFront(elem)
-	return elem.Value.(*schemaCacheNode).entry, true
+	return node.entry, true
 }
 
 func (c *schemaCache) put(key schemaCacheKey, entry schemaCacheEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if elem, ok := c.entries[key]; ok {
-		elem.Value.(*schemaCacheNode).entry = entry
+		elem.Value = &schemaCacheNode{key: key, entry: entry}
 		c.order.MoveToFront(elem)
 		return
 	}
@@ -78,9 +82,9 @@ func (c *schemaCache) put(key schemaCacheKey, entry schemaCacheEntry) {
 		if back == nil {
 			break
 		}
-		node := back.Value.(*schemaCacheNode)
-		delete(c.entries, node.key)
-		c.order.Remove(back)
+		if node, ok := c.order.Remove(back).(*schemaCacheNode); ok {
+			delete(c.entries, node.key)
+		}
 	}
 }
 

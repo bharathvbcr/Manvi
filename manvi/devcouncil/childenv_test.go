@@ -79,7 +79,7 @@ func TestTheShellAllowlistNamesNoProviderCredential(t *testing.T) {
 func TestSanitizedEnvPreservesWaylodeLeaseShimOnPATH(t *testing.T) {
 	shimDir := filepath.Join(t.TempDir(), "lease-bin")
 	// leaseShimDir only adds a directory that exists.
-	if err := os.Mkdir(shimDir, 0o755); err != nil {
+	if err := os.Mkdir(shimDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("MANVI_LEASE_SOCK", "")
@@ -134,7 +134,7 @@ func TestSanitizedEnvPreservesWaylodeLeaseShimOnPATH(t *testing.T) {
 func TestSanitizedEnvRefusesALeaseShimDirectoryTheAgentCouldControl(t *testing.T) {
 	root := t.TempDir()
 	inside := filepath.Join(root, "bin")
-	if err := os.Mkdir(inside, 0o755); err != nil {
+	if err := os.Mkdir(inside, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	outside := t.TempDir()
@@ -160,7 +160,7 @@ func TestSanitizedEnvRefusesALeaseShimDirectoryTheAgentCouldControl(t *testing.T
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.name == "a file, not a directory" {
-				if err := os.WriteFile(tc.value, []byte("x"), 0o644); err != nil {
+				if err := os.WriteFile(tc.value, []byte("x"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}

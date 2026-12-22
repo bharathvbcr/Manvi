@@ -16,7 +16,7 @@ import (
 func TestPRReviewLearningsLoadScopeHardSafetyAndPromptInjection(t *testing.T) {
 	root := t.TempDir()
 	dcDir := filepath.Join(root, ".devcouncil")
-	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+	if err := os.MkdirAll(dcDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	yamlBody := `version: 1
@@ -107,7 +107,7 @@ func TestPRReviewLearningsRejectsSymlinkEscapeAndEnforcesCaps(t *testing.T) {
 
 	root := t.TempDir()
 	dcDir := filepath.Join(root, ".devcouncil")
-	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+	if err := os.MkdirAll(dcDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outsideFile, filepath.Join(dcDir, "review_learnings.yaml")); err != nil {

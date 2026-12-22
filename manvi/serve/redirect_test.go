@@ -188,13 +188,13 @@ func TestHostPostureRefusesSiblingWorktreeMutations(t *testing.T) {
 	base := t.TempDir()
 	mainRoot := filepath.Join(base, "main")
 	siblingRoot := filepath.Join(base, "wt-sibling")
-	if err := os.MkdirAll(mainRoot, 0o755); err != nil {
+	if err := os.MkdirAll(mainRoot, 0o750); err != nil {
 		t.Fatal(err)
 	}
 
 	runGit := func(dir string, args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Test",
 			"GIT_AUTHOR_EMAIL=test@example.com",
@@ -207,7 +207,7 @@ func TestHostPostureRefusesSiblingWorktreeMutations(t *testing.T) {
 	}
 
 	runGit(mainRoot, "init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(mainRoot, "README.md"), []byte("init\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(mainRoot, "README.md"), []byte("init\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit(mainRoot, "add", "README.md")

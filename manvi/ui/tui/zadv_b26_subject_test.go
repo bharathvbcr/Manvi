@@ -193,7 +193,7 @@ func TestAdvB26SubjectMegabyteIsBounded(t *testing.T) {
 		t.Fatalf("the card builds %d rows for a 1 MB subject; unbounded", len(lines))
 	}
 	var worst int
-	for _, e := range a.Current().Scroll.Entries() {
+	for _, e := range currentView(t, a).Scroll.Entries() {
 		if n := len(e.Lines(a.Theme, 100)); n > worst {
 			worst = n
 		}
@@ -290,7 +290,7 @@ func TestAdvB26SubjectDoubleWithdrawRecordsOnce(t *testing.T) {
 	a.Current().Approval()
 	a.Current().PendingApprovals()
 	n := 0
-	for _, e := range a.Current().Scroll.Entries() {
+	for _, e := range currentView(t, a).Scroll.Entries() {
 		if e.Event.Kind == ui.KindApprovalDone && e.Event.Text == withdrawnText {
 			n++
 		}

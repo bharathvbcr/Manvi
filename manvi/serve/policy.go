@@ -735,6 +735,9 @@ func clauseRemotePRMutationReason(tokens []string, dynamic []bool) (string, bool
 	if len(unwrapped) == 0 {
 		return "", false
 	}
+	if len(unwrappedDyn) == 0 || len(unwrappedDyn) != len(unwrapped) {
+		return "shell command could not be statically verified as read-only", true
+	}
 	if unwrappedDyn[0] {
 		return "dynamic command name cannot be verified against gh read-only allowlist", true
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -323,6 +325,21 @@ func toolBinary(envKey, name string) string {
 		}
 	}
 	return name
+}
+
+func init() { awsprofile.LookCLI = lookAWSCLI }
+
+// lookAWSCLI finds the AWS CLI that fetches keys for an SSO profile. It follows
+// toolBinary's rule: a release build takes only a PATH entry the agent cannot
+// write, and a developer build takes what PATH names.
+func lookAWSCLI(name string) (string, error) {
+	if !releaseBuild() {
+		return exec.LookPath(name)
+	}
+	if p, ok := trustedLookPath(name); ok {
+		return p, nil
+	}
+	return "", fmt.Errorf("%s: %s", name, untrustedNote(name, unresolvedTool(name)))
 }
 
 // releaseSearch is the one list of places a release build looks for a program,

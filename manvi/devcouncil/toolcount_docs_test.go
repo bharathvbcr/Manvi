@@ -1,7 +1,6 @@
 package devcouncil
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -289,7 +288,7 @@ func readFile(t *testing.T, path string) string {
 	if err != nil {
 		t.Fatalf("read %s: %v", path, err)
 	}
-	return fmt.Sprintf("%s", b)
+	return string(b)
 }
 
 // agentSurfaceRegistry binds the work_* board tools to r, as the host does for

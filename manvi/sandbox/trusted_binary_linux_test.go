@@ -5,24 +5,26 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 func TestResolveTrustedSandboxBinaryFindsNixOSAndOperatorPaths(t *testing.T) {
 	root := t.TempDir()
 	emptyDir := filepath.Join(root, "usr-bin")
 	nixDir := filepath.Join(root, "run", "current-system", "sw", "bin")
-	if err := os.MkdirAll(emptyDir, 0o755); err != nil {
+	if err := os.MkdirAll(emptyDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(nixDir, 0o755); err != nil {
+	if err := os.MkdirAll(nixDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	nixBwrap := filepath.Join(nixDir, "bwrap")
-	if err := os.WriteFile(nixBwrap, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := execfiletest.WriteFile(nixBwrap, []byte("#!/bin/sh\nexit 0\n")); err != nil {
 		t.Fatal(err)
 	}
 	nixPasta := filepath.Join(nixDir, "pasta")
-	if err := os.WriteFile(nixPasta, []byte("#!/bin/sh\nexit 0\n"), 0o555); err != nil {
+	if err := execfiletest.WriteFile(nixPasta, []byte("#!/bin/sh\nexit 0\n")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -44,11 +46,11 @@ func TestResolveTrustedSandboxBinaryFindsNixOSAndOperatorPaths(t *testing.T) {
 
 	// Explicit operator-configured path takes precedence over searchDirs.
 	customDir := filepath.Join(root, "opt", "sandbox", "bin")
-	if err := os.MkdirAll(customDir, 0o755); err != nil {
+	if err := os.MkdirAll(customDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	customBwrap := filepath.Join(customDir, "bwrap-custom")
-	if err := os.WriteFile(customBwrap, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := execfiletest.WriteFile(customBwrap, []byte("#!/bin/sh\nexit 0\n")); err != nil {
 		t.Fatal(err)
 	}
 	gotCustom, err := ResolveTrustedSandboxBinary("bwrap", customBwrap, []string{nixDir})
@@ -65,7 +67,7 @@ func TestResolveTrustedSandboxBinaryRejectsUnsafeCandidatesAndIgnoresPATH(t *tes
 
 	// Directory candidate must be rejected.
 	dirCandidate := filepath.Join(root, "dir-case")
-	if err := os.MkdirAll(filepath.Join(dirCandidate, "bwrap"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dirCandidate, "bwrap"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ResolveTrustedSandboxBinary("bwrap", "", []string{dirCandidate}); err == nil || !strings.Contains(err.Error(), "directory") {
@@ -74,10 +76,10 @@ func TestResolveTrustedSandboxBinaryRejectsUnsafeCandidatesAndIgnoresPATH(t *tes
 
 	// Non-executable candidate must be rejected.
 	noExecDir := filepath.Join(root, "noexec-case")
-	if err := os.MkdirAll(noExecDir, 0o755); err != nil {
+	if err := os.MkdirAll(noExecDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(noExecDir, "bwrap"), []byte("#!/bin/sh\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(noExecDir, "bwrap"), []byte("#!/bin/sh\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ResolveTrustedSandboxBinary("bwrap", "", []string{noExecDir}); err == nil || !strings.Contains(err.Error(), "not an executable") {
@@ -94,7 +96,7 @@ func TestResolveTrustedSandboxBinaryRejectsUnsafeCandidatesAndIgnoresPATH(t *tes
 		{"other-writable", 0o757},
 	} {
 		d := filepath.Join(root, tc.name)
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 		p := filepath.Join(d, "bwrap")
@@ -120,15 +122,15 @@ func TestResolveTrustedSandboxBinaryRejectsUnsafeCandidatesAndIgnoresPATH(t *tes
 
 	// Ambient PATH must never be consulted.
 	pathDir := filepath.Join(root, "ambient-path")
-	if err := os.MkdirAll(pathDir, 0o755); err != nil {
+	if err := os.MkdirAll(pathDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(pathDir, "bwrap"), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := execfiletest.WriteFile(filepath.Join(pathDir, "bwrap"), []byte("#!/bin/sh\nexit 0\n")); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", pathDir)
 	emptyTrusted := filepath.Join(root, "empty-trusted")
-	if err := os.MkdirAll(emptyTrusted, 0o755); err != nil {
+	if err := os.MkdirAll(emptyTrusted, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := ResolveTrustedSandboxBinary("bwrap", "", []string{emptyTrusted}); err == nil {

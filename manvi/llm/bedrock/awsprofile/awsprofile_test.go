@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 var t0 = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
@@ -104,7 +105,7 @@ if [ -f "$d/fail" ]; then cat "$d/fail" >&2; exit 255; fi
 if [ -f "$d/stdout" ]; then cat "$d/stdout"; exit 0; fi
 printf '{"Version": 1, "AccessKeyId": "ASIAROLE%04d", "SecretAccessKey": "role-secret-%d", "SessionToken": "role-session-%d", "Expiration": "%s"}\n' "$n" "$n" "$n" "$(cat "$d/expires")"
 `
-	if err := os.WriteFile(c.path, []byte(script), 0o700); err != nil {
+	if err := execfiletest.WriteFile(c.path, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	c.expires(t, t0.Add(time.Hour))
@@ -381,7 +382,7 @@ func TestSSOProfileWithoutTheCLIIsUnusable(t *testing.T) {
 func TestCLIRunIsBoundedByTheContext(t *testing.T) {
 	f := newFixture(t, ssoConfig, "")
 	cli := newFakeCLI(t)
-	if err := os.WriteFile(cli.path, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700); err != nil {
+	if err := execfiletest.WriteFile(cli.path, []byte("#!/bin/sh\nexec sleep 30\n")); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)

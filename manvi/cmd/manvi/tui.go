@@ -2292,7 +2292,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	before := s.subMeter.ByModel()
 	s.liveUsage.start(s.subMeter.Total())
 
-	loop, err := newTurnLoop(turnFace{
+	loop, err := newTurnLoop(ctx, turnFace{
 		maxTokens: tuiMaxTokens(at.provider.Name()),
 		maxSteps:  maxSteps(h.reg),
 		readOnly:  h.isPlanMode(),
