@@ -321,10 +321,13 @@ func hintsFor(ctx Context, multiline bool) []Binding {
 }
 
 // hintsForStatus returns shortcut-bar entries for a context, dynamically
-// surfacing multiline prompt chords. Modal approval hints (enter, esc, v,
-// space) are rendered inline inside ApprovalCard rather than duplicated here.
+// surfacing multiline prompt chords. During CtxApproval, ApprovalCard owns all
+// modal keyboard hints and the footer shows only session status and notices.
 func hintsForStatus(ctx Context, multiline, approvalHasDiff bool) []Binding {
 	_ = approvalHasDiff
+	if ctx == CtxApproval {
+		return nil
+	}
 	var out []Binding
 	if ctx == CtxPrompt && multiline {
 		out = append(out,
@@ -844,7 +847,7 @@ func (a *App) history(delta int) []Effect {
 
 func (a *App) toggleFocus() []Effect {
 	v := a.Current()
-	if v == nil || a.mode != ModeSession || a.inspectorModalOpen() {
+	if v == nil || a.mode != ModeSession || a.inspectorModalOpen() || v.activeCard() != nil {
 		return nil
 	}
 	drawerVisible := v.Inspector != nil && v.Inspector.Open && !v.Inspector.rect.Empty()
