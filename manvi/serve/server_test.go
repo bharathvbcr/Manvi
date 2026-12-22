@@ -820,7 +820,7 @@ func TestCancellationEndsServeWhileStdinStaysOpen(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	cancel()
-	pw.Close() // a host that cancels may or may not close stdin; either ends it
+	_ = pw.Close() // a host that cancels may or may not close stdin; either ends it
 
 	select {
 	case err := <-done:

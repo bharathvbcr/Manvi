@@ -19,7 +19,7 @@ func TestBuildLandlockPolicyAllowsCleanWorktreeAndBlocksDenyAllSockets(t *testin
 	tmpDir := filepath.Join(base, "tmp")
 	homeDir := filepath.Join(base, "home")
 	for _, d := range []string{worktree, tmpDir, filepath.Join(homeDir, ".ssh")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -60,10 +60,10 @@ func TestBuildLandlockPolicyFailsClosedOnSecretOverlap(t *testing.T) {
 	worktree := filepath.Join(base, "repo")
 	tmpDir := filepath.Join(base, "tmp")
 	homeDir := filepath.Join(base, "home")
-	if err := os.MkdirAll(worktree, 0o755); err != nil {
+	if err := os.MkdirAll(worktree, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	envFile := filepath.Join(worktree, ".env")
@@ -160,7 +160,7 @@ func TestBuildDenyAllSocketsBPF(t *testing.T) {
 func TestPathIsWithinAbsentTargetUnderSymlinkedParent_V2_10(t *testing.T) {
 	base := t.TempDir()
 	realDir := filepath.Join(base, "real-repo")
-	if err := os.MkdirAll(realDir, 0o755); err != nil {
+	if err := os.MkdirAll(realDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	linkDir := filepath.Join(base, "link-repo")
@@ -189,7 +189,7 @@ func TestBuildLandlockPolicyFailsClosedOnDenyRead_V2_08(t *testing.T) {
 	tmpDir := filepath.Join(base, "tmp")
 	homeDir := filepath.Join(base, "home")
 	for _, d := range []string{subDir, tmpDir, homeDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -244,12 +244,12 @@ func TestBuildLandlockPolicyFailsClosedOnDenyWrite_V2_09(t *testing.T) {
 	tmpDir := filepath.Join(base, "tmp")
 	homeDir := filepath.Join(base, "home")
 	for _, d := range []string{cfgDir, tmpDir, homeDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
 	cfgFile := filepath.Join(cfgDir, "prod.yaml")
-	if err := os.WriteFile(cfgFile, []byte("prod: true\n"), 0o644); err != nil {
+	if err := os.WriteFile(cfgFile, []byte("prod: true\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -299,15 +299,15 @@ func TestBuildLandlockPolicyCarvesGitWorktreeAndProtectsGitAdmin_V2_09(t *testin
 	tmpDir := filepath.Join(base, "tmp")
 	homeDir := filepath.Join(base, "home")
 	for _, d := range []string{hooksDir, srcDir, tmpDir, homeDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
 	readmeFile := filepath.Join(worktree, "README.md")
-	if err := os.WriteFile(readmeFile, []byte("# repo\n"), 0o644); err != nil {
+	if err := os.WriteFile(readmeFile, []byte("# repo\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte("[core]\n\trepositoryformatversion = 0\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dotGit, "config"), []byte("[core]\n\trepositoryformatversion = 0\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -349,7 +349,7 @@ func TestBuildLandlockPolicyCarvesGitWorktreeAndProtectsGitAdmin_V2_09(t *testin
 
 	// Custom core.hooksPath inside a writable carved subdir (existing) -> fail closed.
 	customHooks := filepath.Join(srcDir, "hooks")
-	if err := os.MkdirAll(customHooks, 0o755); err != nil {
+	if err := os.MkdirAll(customHooks, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	_, err = BuildLandlockPolicy(WorkspaceSpec{
@@ -426,15 +426,15 @@ func TestBuildLandlockPolicyCarvesLinkedGitWorktree(t *testing.T) {
 	tmpDir := filepath.Join(base, "tmp")
 	homeDir := filepath.Join(base, "home")
 	for _, d := range []string{filepath.Join(mainGit, "hooks"), wtMeta, srcDir, tmpDir, homeDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(wtMeta, "commondir"), []byte("../..\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(wtMeta, "commondir"), []byte("../..\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	dotGitFile := filepath.Join(worktree, ".git")
-	if err := os.WriteFile(dotGitFile, []byte("gitdir: "+wtMeta+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(dotGitFile, []byte("gitdir: "+wtMeta+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -468,7 +468,7 @@ func TestBuildLandlockPolicyFailsClosedOnAbsentSymlinkedTarget_V2_10(t *testing.
 	tmpDir := filepath.Join(base, "tmp")
 	homeDir := filepath.Join(base, "home")
 	for _, d := range []string{realRepo, tmpDir, homeDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -523,7 +523,7 @@ func TestBuildLandlockPolicyNeverAllowsSharedHostTmpDir_V2_11(t *testing.T) {
 	worktree := filepath.Join(base, "repo")
 	homeDir := filepath.Join(base, "home")
 	for _, d := range []string{worktree, homeDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -576,7 +576,7 @@ func TestWrapWithLandlockExecProvisionsAndCleansUpPrivateTmpDir_V2_11(t *testing
 	worktree := filepath.Join(base, "repo")
 	homeDir := filepath.Join(base, "home")
 	for _, d := range []string{worktree, homeDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -650,13 +650,13 @@ func TestWrapWithLandlockExecCleansUpPrivateTmpDirOnPolicyError(t *testing.T) {
 	worktree := filepath.Join(base, "repo")
 	homeDir := filepath.Join(base, "home")
 	for _, d := range []string{worktree, homeDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// Point host TMPDIR at an isolated dir so we can verify no leak occurs on error.
 	probeTmpRoot := filepath.Join(base, "host-tmp")
-	if err := os.MkdirAll(probeTmpRoot, 0o755); err != nil {
+	if err := os.MkdirAll(probeTmpRoot, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("TMPDIR", probeTmpRoot)

@@ -8,7 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
@@ -17,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 func TestAccountingProxyOpenAINonStreamingAndSamplingInjection(t *testing.T) {
@@ -629,7 +630,7 @@ fetch(base + "/messages", {
 }).then((r) => r.text()).then(() => process.exit(1)).catch(() => process.exit(3));
 `
 		bin := filepath.Join(t.TempDir(), "fake-claude-proxy")
-		if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		if err := execfiletest.WriteFile(bin, []byte(script)); err != nil {
 			t.Fatalf("write fake claude: %v", err)
 		}
 		drv := &ClaudeDriver{Binary: bin}

@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 // A -trimpath build records a module-relative source path. Resolved against
@@ -23,7 +25,7 @@ func TestManviModuleRootRefusesARelativeSourcePath(t *testing.T) {
 	planted := filepath.Join(work, rel)
 	for _, f := range []string{"go.mod", filepath.Join("cmd", "manvi-proxy-bridge", "main.go")} {
 		p := filepath.Join(planted, f)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(p, []byte("planted"), 0o600); err != nil {
@@ -86,7 +88,7 @@ func writeFakeELF64(t *testing.T, dir, name string, machine elf.Machine, dynamic
 		buf = append(buf, pBuf[:]...)
 	}
 	p := filepath.Join(dir, name)
-	if err := os.WriteFile(p, buf, 0o755); err != nil {
+	if err := execfiletest.WriteFile(p, buf); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(buf)
@@ -99,7 +101,7 @@ func TestVerifyContainerProxyBridgeBinaryArchitectureAndStaticCheck(t *testing.T
 	arm64Static, _ := writeFakeELF64(t, dir, "bridge-arm64", elf.EM_AARCH64, false)
 	amd64Dynamic, _ := writeFakeELF64(t, dir, "bridge-dynamic", elf.EM_X86_64, true)
 	notELF := filepath.Join(dir, "not-elf")
-	if err := os.WriteFile(notELF, []byte("#!/bin/sh\necho hi\n"), 0o755); err != nil {
+	if err := execfiletest.WriteFile(notELF, []byte("#!/bin/sh\necho hi\n")); err != nil {
 		t.Fatal(err)
 	}
 

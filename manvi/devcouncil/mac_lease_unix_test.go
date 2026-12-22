@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -312,7 +313,7 @@ func TestMacLeaseAcquiredBeforeContainedCommandAndReleasedOnCompletionAndCrash(t
 	gateFile := filepath.Join(t.TempDir(), "continue")
 	verifyScript := filepath.Join(root, "verify.sh")
 	scriptBody := fmt.Sprintf("#!/bin/sh\ntouch %q\nwhile [ ! -f %q ]; do sleep 0.02; done\nexit 0\n", marker, gateFile)
-	if err := os.WriteFile(verifyScript, []byte(scriptBody), 0o755); err != nil {
+	if err := execfiletest.WriteFile(verifyScript, []byte(scriptBody)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -336,7 +337,7 @@ func TestMacLeaseAcquiredBeforeContainedCommandAndReleasedOnCompletionAndCrash(t
 		t.Fatalf("expected 1 active PID-bound heavy lease for manvi:verify, got %+v", st.Leases)
 	}
 
-	if err := os.WriteFile(gateFile, []byte("go"), 0o644); err != nil {
+	if err := os.WriteFile(gateFile, []byte("go"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	<-done
@@ -351,7 +352,7 @@ func TestMacLeaseAcquiredBeforeContainedCommandAndReleasedOnCompletionAndCrash(t
 
 	// Prove crash / orphan reaping: bind a lease to a child process, SIGKILL it without releasing,
 	// and verify the broker reaps the orphaned lease.
-	sleeper := exec.Command("sleep", "30")
+	sleeper := exec.CommandContext(t.Context(), "sleep", "30")
 	if err := sleeper.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -455,7 +456,7 @@ func TestMacLeaseFailsOpenOnAbsentBrokerAndFallsBackToWaylodeShim(t *testing.T) 
 
 	// Create a legacy WAYLODE_LEASE_BIN shim dir outside root.
 	shimDir := filepath.Join(t.TempDir(), "waylode-shims")
-	if err := os.Mkdir(shimDir, 0o755); err != nil {
+	if err := os.Mkdir(shimDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("WAYLODE_LEASE_BIN", shimDir)
@@ -671,7 +672,7 @@ func TestMacLeaseExecCommandCleansUpRefGuardOnAcquireFailure(t *testing.T) {
 		{"config", "user.name", "Test"},
 		{"commit", "--allow-empty", "-q", "-m", "init"},
 	} {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, string(out))

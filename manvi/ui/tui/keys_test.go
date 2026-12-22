@@ -178,7 +178,7 @@ func TestSharedTextEditLayerAndPaste(t *testing.T) {
 	}
 	typeText(a, "hello world")
 	key(a, "ctrl+w")
-	if got := a.Current().Prompt.Value(); got != "hello " {
+	if got := currentView(t, a).Prompt.Value(); got != "hello " {
 		t.Fatalf("ctrl+w in CtxPrompt left %q, want %q", got, "hello ")
 	}
 
@@ -203,7 +203,7 @@ func TestSharedTextEditLayerAndPaste(t *testing.T) {
 		}
 		typeText(a, "foo bar")
 		key(a, "ctrl+w")
-		if got := tc.ov.Query().Value(); got != "foo " {
+		if got := overlayQuery(t, tc.ov).Value(); got != "foo " {
 			t.Fatalf("ctrl+w in %s left %q, want %q", tc.name, got, "foo ")
 		}
 		a.overlay = nil
@@ -221,7 +221,7 @@ func TestSharedTextEditLayerAndPaste(t *testing.T) {
 
 	// 4. Approval reason prompt: inert card blocks Ctrl+V and edits; admitted card allows both.
 	raiseApproval(a, true)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 	// Before opening the reason prompt, textTarget() is nil so Ctrl+V is ignored.
 	if a.textTarget() != nil {
 		t.Fatal("approval card without active reason prompt should have nil textTarget")
@@ -244,7 +244,7 @@ func TestSharedTextEditLayerAndPaste(t *testing.T) {
 	}
 	typeText(a, "safe reason")
 	key(a, "ctrl+w")
-	if got := card.Prompt().Value(); got != "safe " {
+	if got := reasonEditor(t, card).Value(); got != "safe " {
 		t.Fatalf("ctrl+w in approval reason prompt left %q, want %q", got, "safe ")
 	}
 	// If the card leaves screen (becomes inert), Ctrl+V and edits are blocked by approvalInert().
@@ -253,11 +253,11 @@ func TestSharedTextEditLayerAndPaste(t *testing.T) {
 		t.Fatalf("inert approval reason prompt allowed ctrl+v: %#v", effects)
 	}
 	key(a, "backspace")
-	if got := card.Prompt().Value(); got != "safe " {
+	if got := reasonEditor(t, card).Value(); got != "safe " {
 		t.Fatalf("inert approval reason prompt allowed backspace: %q", got)
 	}
 	a.Dispatch(ActionPaste{Text: "blocked"})
-	if got := card.Prompt().Value(); got != "safe " {
+	if got := reasonEditor(t, card).Value(); got != "safe " {
 		t.Fatalf("inert approval reason prompt allowed ActionPaste: %q", got)
 	}
 }
@@ -337,7 +337,7 @@ func TestGlobalShortcutsWorkFromPromptRegardlessOfDraftState(t *testing.T) {
 
 	// Alt+Y yanks the killed word back.
 	key(a, "alt+y")
-	if got := a.Current().Prompt.Value(); got != "hello world" {
+	if got := currentView(t, a).Prompt.Value(); got != "hello world" {
 		t.Fatalf("alt+y yank produced %q, want %q", got, "hello world")
 	}
 
@@ -352,12 +352,12 @@ func TestGlobalShortcutsWorkFromPromptRegardlessOfDraftState(t *testing.T) {
 
 	// Ctrl+_ and Alt+U undo in CtxPrompt.
 	key(a, "ctrl+_")
-	if got := a.Current().Prompt.Value(); got != "hello " {
+	if got := currentView(t, a).Prompt.Value(); got != "hello " {
 		t.Fatalf("ctrl+_ undo produced %q, want %q", got, "hello ")
 	}
 	typeText(a, "again")
 	key(a, "alt+u")
-	if got := a.Current().Prompt.Value(); got == "hello again" {
+	if got := currentView(t, a).Prompt.Value(); got == "hello again" {
 		t.Fatalf("alt+u did not undo last edit: %q", got)
 	}
 
@@ -377,11 +377,11 @@ func TestGlobalShortcutsWorkFromPromptRegardlessOfDraftState(t *testing.T) {
 // CtxScrollback on confirm.
 func TestGlobalCtrlFSearchFromAnySessionPane(t *testing.T) {
 	a, _ := newTestApp()
-	a.Current().Apply(ui.Event{Kind: ui.KindText, Text: "needle in transcript"})
-	a.Current().Inspector.Open = true
+	currentView(t, a).Apply(ui.Event{Kind: ui.KindText, Text: "needle in transcript"})
+	currentView(t, a).Inspector.Open = true
 
 	for _, focus := range []Context{CtxPrompt, CtxScrollback, CtxInspector} {
-		a.Current().Focus = focus
+		currentView(t, a).Focus = focus
 		a.overlay = nil
 		key(a, "ctrl+f")
 		if a.overlay == nil || a.overlay.Kind != OverlaySearch {
@@ -393,10 +393,10 @@ func TestGlobalCtrlFSearchFromAnySessionPane(t *testing.T) {
 		if a.overlay != nil {
 			t.Fatalf("enter did not close SearchOverlay from %s", ctxName(focus))
 		}
-		if a.Current().Focus != CtxScrollback {
+		if currentView(t, a).Focus != CtxScrollback {
 			t.Fatalf("confirming search from %s left focus = %s, want transcript", ctxName(focus), ctxName(a.Current().Focus))
 		}
-		if a.Current().Scroll.MatchCount() == 0 {
+		if currentView(t, a).Scroll.MatchCount() == 0 {
 			t.Fatalf("search from %s found 0 matches for needle", ctxName(focus))
 		}
 	}

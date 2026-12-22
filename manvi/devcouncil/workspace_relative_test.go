@@ -25,13 +25,13 @@ func TestProvisionWorktreeWritesRelativePointerAndSurvivesRelocation(t *testing.
 	oldParent := filepath.Join(outer, "mount-a")
 	newParent := filepath.Join(outer, "mount-b")
 	oldRepo := filepath.Join(oldParent, "repo")
-	if err := os.MkdirAll(oldRepo, 0o755); err != nil {
+	if err := os.MkdirAll(oldRepo, 0o750); err != nil {
 		t.Fatal(err)
 	}
 
 	run := func(dir string, args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Test",
 			"GIT_AUTHOR_EMAIL=test@example.com",
@@ -46,7 +46,7 @@ func TestProvisionWorktreeWritesRelativePointerAndSurvivesRelocation(t *testing.
 	}
 
 	run(oldRepo, "init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(oldRepo, "README.md"), []byte("hi\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(oldRepo, "README.md"), []byte("hi\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	run(oldRepo, "add", "README.md")

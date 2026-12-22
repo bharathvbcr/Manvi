@@ -192,7 +192,9 @@ func TestCoreSchemasWithPinnedRespectsFiltersAndProjectsBatch(t *testing.T) {
 		t.Errorf("ActiveCoreSchemasWithPinned included unpinned DynamicOnly tool: %v", gotDynInactive)
 	}
 
-	r.Activate("mcp_call_tool")
+	if _, err := r.Activate("mcp_call_tool"); err != nil {
+		t.Fatal(err)
+	}
 	gotDynActive := names(r.ActiveCoreSchemasWithPinned([]string{"mcp_call_tool", "devcouncil_search_tools"}))
 	if !gotDynActive["mcp_call_tool"] {
 		t.Errorf("ActiveCoreSchemasWithPinned dropped active pinned tool mcp_call_tool: %v", gotDynActive)

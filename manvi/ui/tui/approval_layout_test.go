@@ -130,7 +130,7 @@ func TestApprovalCardBodyScrollingWithPgDnPgUpAndWheel(t *testing.T) {
 	// Expand diff so body overflows significantly.
 	a.Dispatch(ActionRune{Runes: []rune{'v'}})
 	topFrame := renderFullFrame(a, 80, 24)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 	if strings.Contains(topFrame, "+diff-added-line-35") {
 		t.Fatalf("setup: late diff line already visible before scrolling:\n%s", topFrame)
 	}
@@ -187,7 +187,7 @@ func TestApprovalCardClippedControlsDisarmAndWarn(t *testing.T) {
 	a, _ := newTestApp()
 	clk := newFakeClock(a)
 	reply := raiseApprovalCold(a, true)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 
 	// Draw card directly into a 90x2 box (below compact 3-row minimum).
 	b := render.NewBuffer(90, 2)

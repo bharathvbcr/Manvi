@@ -176,7 +176,7 @@ func mcpFidelityStub(t *testing.T) string {
 			return
 		}
 		bin := filepath.Join(dir, exeName("fidelity-stub"))
-		if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, src).CombinedOutput(); err != nil {
 			mcpFidelityStubErr = fmt.Errorf("building fidelity stub: %w\n%s", err, out)
 			return
 		}

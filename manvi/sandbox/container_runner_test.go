@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 func TestBuildContainerRunArgsInvariantsAndEgress(t *testing.T) {
@@ -176,7 +178,7 @@ func TestWrapContainerCommandNoSecretsOnArgvAndCleanup(t *testing.T) {
 		return "", "not found", errors.New("not found")
 	}
 	fakeBridge := filepath.Join(t.TempDir(), "manvi-proxy-bridge")
-	if err := os.WriteFile(fakeBridge, []byte("#!/bin/sh\n"), 0o755); err != nil {
+	if err := execfiletest.WriteFile(fakeBridge, []byte("#!/bin/sh\n")); err != nil {
 		t.Fatal(err)
 	}
 	containerProxyBridgeResolver = func(_ context.Context, _ string) (string, error) {
@@ -1075,7 +1077,7 @@ func TestWrapContainerCommand_AutoDiscoversSecrets(t *testing.T) {
 	if err := os.WriteFile(nestedEnv, []byte("NESTED=1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(normalFile, []byte("package main\n"), 0o644); err != nil {
+	if err := os.WriteFile(normalFile, []byte("package main\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1403,7 +1405,7 @@ func TestWrapContainerCommand_SyncBackRejectsUnsafeSymlinksAndProtectsGit(t *tes
 		t.Fatal(err)
 	}
 	preCommit := filepath.Join(gitHooks, "pre-commit")
-	if err := os.WriteFile(preCommit, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+	if err := execfiletest.WriteFile(preCommit, []byte("#!/bin/sh\nexit 0\n")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1439,7 +1441,7 @@ func TestWrapContainerCommand_SyncBackRejectsUnsafeSymlinksAndProtectsGit(t *tes
 	if err := os.MkdirAll(filepath.Join(stagedDir, ".git", "hooks"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(stagedDir, ".git", "hooks", "pre-commit"), []byte("#!/bin/sh\necho pwned\n"), 0o700); err != nil {
+	if err := execfiletest.WriteFile(filepath.Join(stagedDir, ".git", "hooks", "pre-commit"), []byte("#!/bin/sh\necho pwned\n")); err != nil {
 		t.Fatal(err)
 	}
 
