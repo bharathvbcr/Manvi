@@ -28,7 +28,7 @@ func TestAccountingProxyOpenAINonStreamingAndSamplingInjection(t *testing.T) {
 		gotQuery string
 	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		mu.Lock()
 		gotPath = r.URL.Path
 		gotQuery = r.URL.RawQuery
@@ -86,7 +86,7 @@ func TestAccountingProxyOpenAINonStreamingAndSamplingInjection(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
-	_, _ = io.ReadAll(resp.Body)
+	_, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -131,7 +131,7 @@ func TestAccountingProxyOpenAIStreamingAndToolErrorDeduplication(t *testing.T) {
 		upstreamCallCount int
 	)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
 
@@ -178,7 +178,7 @@ func TestAccountingProxyOpenAIStreamingAndToolErrorDeduplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("turn 1: %v", err)
 	}
-	_, _ = io.ReadAll(r1.Body)
+	_, _ = io.ReadAll(io.LimitReader(r1.Body, 1<<20))
 	_ = r1.Body.Close()
 
 	// Turn 2: history contains tool result with error status.
@@ -191,7 +191,7 @@ func TestAccountingProxyOpenAIStreamingAndToolErrorDeduplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("turn 2: %v", err)
 	}
-	_, _ = io.ReadAll(r2.Body)
+	_, _ = io.ReadAll(io.LimitReader(r2.Body, 1<<20))
 	_ = r2.Body.Close()
 
 	// Turn 3: repeats call_a error in history plus a new JSON error tool result call_b.
@@ -204,7 +204,7 @@ func TestAccountingProxyOpenAIStreamingAndToolErrorDeduplication(t *testing.T) {
 	if err != nil {
 		t.Fatalf("turn 3: %v", err)
 	}
-	_, _ = io.ReadAll(r3.Body)
+	_, _ = io.ReadAll(io.LimitReader(r3.Body, 1<<20))
 	_ = r3.Body.Close()
 
 	mu.Lock()
@@ -273,7 +273,7 @@ func TestAccountingProxyOpenAIResponsesAndAnthropicMessages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST /responses: %v", err)
 	}
-	_, _ = io.ReadAll(resp1.Body)
+	_, _ = io.ReadAll(io.LimitReader(resp1.Body, 1<<20))
 	_ = resp1.Body.Close()
 
 	// Anthropic /v1/messages SSE with a tool_result is_error:true in messages.
@@ -285,7 +285,7 @@ func TestAccountingProxyOpenAIResponsesAndAnthropicMessages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST /messages: %v", err)
 	}
-	_, _ = io.ReadAll(resp2.Body)
+	_, _ = io.ReadAll(io.LimitReader(resp2.Body, 1<<20))
 	_ = resp2.Body.Close()
 
 	snap := proxy.Snapshot()
@@ -345,7 +345,7 @@ func TestAccountingProxyMaxStepsCapAndMissingUsagePreserved(t *testing.T) {
 		if err != nil {
 			t.Fatalf("step %d: %v", i, err)
 		}
-		_, _ = io.ReadAll(resp.Body)
+		_, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("step %d status = %d, want 200", i, resp.StatusCode)
@@ -357,7 +357,7 @@ func TestAccountingProxyMaxStepsCapAndMissingUsagePreserved(t *testing.T) {
 	if err != nil {
 		t.Fatalf("step 3: %v", err)
 	}
-	_, _ = io.ReadAll(resp3.Body)
+	_, _ = io.ReadAll(io.LimitReader(resp3.Body, 1<<20))
 	_ = resp3.Body.Close()
 	if resp3.StatusCode != http.StatusTooManyRequests {
 		t.Fatalf("step 3 status = %d, want 429", resp3.StatusCode)
@@ -387,7 +387,7 @@ func TestGenericCLIDriversRouteThroughAccountingProxyWithPlainTextStdout(t *test
 	}
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		var body map[string]any
 		_ = json.Unmarshal(raw, &body)
 		msgs, _ := body["messages"].([]any)

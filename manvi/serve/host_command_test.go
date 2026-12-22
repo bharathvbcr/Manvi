@@ -197,9 +197,9 @@ func TestTheHostsPlainLinesNeedNoMarker(t *testing.T) {
 	root := t.TempDir()
 	host := Options{HardRules: true, Posture: PostureHost}
 	names := []string{"src/a b.rs", "docs/*.md", "nöté/名前.txt", "it's"}
-	literal := make([]string, len(names))
-	for i, name := range names {
-		literal[i] = ":(literal)" + name
+	literal := make([]string, 0, len(names)+124)
+	for _, name := range names {
+		literal = append(literal, ":(literal)"+name)
 	}
 	for i := range 124 {
 		names = append(names, fmt.Sprintf("src/file %d.rs", i))

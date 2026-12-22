@@ -363,7 +363,7 @@ print(json.dumps({
 		gotCompletion *ReviewCompletion
 	)
 	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		ok := VerifyRelaySignature(workerSecret, r.Method, r.URL.Path, r.Header.Get(HeaderAppTimestamp), raw, r.Header.Get(HeaderAppSignature))
 		switch r.URL.Path {
 		case DefaultClaimPath:

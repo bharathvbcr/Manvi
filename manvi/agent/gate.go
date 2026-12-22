@@ -196,7 +196,7 @@ func (l *Loop) normalizeAndValidateInnerArgs(name string, args jsontext.Value) (
 		if res != nil {
 			return args, res.Text
 		}
-		args = jsontext.Value(normalized)
+		args = normalized
 	}
 	return args, ""
 }
