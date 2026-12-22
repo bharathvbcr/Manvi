@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
@@ -122,6 +123,9 @@ type App struct {
 	// from the local manvi serve --listen daemon.
 	daemonSessions        []DaemonSessionSummary
 	daemonParkedApprovals int
+
+	// secrets is what every transcript draws through; see setSecrets.
+	secrets *credentials.Scrubber
 }
 
 // Doublepress is the window for confirmations and the double-Escape binding.
@@ -241,6 +245,7 @@ func (a *App) leaveCurrent() {
 func (a *App) AddSession(id, title string) *AgentView {
 	delete(a.closed, id)
 	v := NewAgentView(id, title)
+	v.Scroll.setSecrets(a.secrets)
 	if a.adaptiveWork {
 		v.Scroll.StackWork = true
 		if a.width >= 132 && v.Inspector != nil {
