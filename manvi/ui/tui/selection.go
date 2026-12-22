@@ -3,6 +3,7 @@ package tui
 import (
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -250,11 +251,14 @@ func wordSpanAt(text string, col, minCol int) (c0, c1 int, ok bool) {
 	}
 	var cells []cellRune
 	cur := 0
-	for _, r := range text {
-		w := render.RuneWidth(r)
+	for rest := text; rest != ""; {
+		var cluster string
+		cluster, rest = render.NextGrapheme(rest)
+		w := render.StringWidth(cluster)
 		if w <= 0 {
 			continue
 		}
+		r, _ := utf8.DecodeRuneInString(cluster)
 		cells = append(cells, cellRune{r: r, start: cur, end: cur + w - 1})
 		cur += w
 	}
@@ -292,17 +296,19 @@ func sliceColumns(s string, c0, c1 int) string {
 	}
 	var b strings.Builder
 	col := 0
-	for _, r := range s {
-		w := render.RuneWidth(r)
+	for rest := s; rest != ""; {
+		var cluster string
+		cluster, rest = render.NextGrapheme(rest)
+		w := render.StringWidth(cluster)
 		if w <= 0 {
 			if col > c0 && col <= c1+1 {
-				b.WriteRune(r)
+				b.WriteString(cluster)
 			}
 			continue
 		}
 		end := col + w - 1
 		if end >= c0 && col <= c1 {
-			b.WriteRune(r)
+			b.WriteString(cluster)
 		}
 		col += w
 		if col > c1 {
