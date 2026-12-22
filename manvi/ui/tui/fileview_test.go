@@ -50,11 +50,35 @@ func (h *fileViewTestHost) ReadArtifact(name string, _ int64) (FileReadResult, e
 	return FileReadResult{}, fmt.Errorf("artifact not found: %s", name)
 }
 
-func newFileViewTestApp(h *fileViewTestHost) *App {
+func newFileViewTestApp(t *testing.T, h *fileViewTestHost) *App {
+	t.Helper()
 	a := NewApp(Dark(), h)
 	a.Dispatch(ActionResize{W: 120, H: 36})
-	a.AddSession("S1", "session one")
+	if v := a.AddSession("S1", "session one"); v == nil {
+		t.Fatal("AddSession returned nil")
+	}
 	return a
+}
+
+func mustCurrentView(t *testing.T, a *App) *AgentView {
+	t.Helper()
+	v := a.Current()
+	if v == nil {
+		t.Fatal("App.Current returned nil")
+	}
+	return v
+}
+
+func mustFileView(t *testing.T, a *App) *FileViewState {
+	t.Helper()
+	if a.overlay == nil || a.overlay.Kind != OverlayFileView {
+		t.Fatalf("expected OverlayFileView, got %v (notice=%q)", a.overlay, a.notice)
+	}
+	fv := a.overlay.FileView()
+	if fv == nil {
+		t.Fatal("OverlayFileView has nil FileViewState")
+	}
+	return fv
 }
 
 func renderAppText(a *App, w, h int) (*render.Buffer, string) {
@@ -95,16 +119,13 @@ func TestFileViewSlashCommandAndLineJump(t *testing.T) {
 			},
 		},
 	}
-	a := newFileViewTestApp(h)
+	a := newFileViewTestApp(t, h)
 
 	// Open via /view PATH:LINE.
 	a.Current().Prompt.SetValue("/view manvi/ui/tui/overlay.go:42")
 	a.Dispatch(ActionKey{Binding: "enter"})
 
-	if a.overlay == nil || a.overlay.Kind != OverlayFileView {
-		t.Fatalf("expected OverlayFileView, got %v (notice=%q)", a.overlay, a.notice)
-	}
-	fv := a.overlay.FileView()
+	fv := mustFileView(t, a)
 	if fv.cursor != 41 {
 		t.Fatalf("cursor = %d, want 41 (line 42)", fv.cursor)
 	}
@@ -147,11 +168,9 @@ func TestFileViewSlashCommandAndLineJump(t *testing.T) {
 	}
 	a.Current().Prompt.SetValue("/open manvi/ui/tui/overlay.go")
 	a.Dispatch(ActionKey{Binding: "enter"})
-	if a.overlay == nil || a.overlay.Kind != OverlayFileView {
-		t.Fatalf("expected /open alias to open OverlayFileView, got %v", a.overlay)
-	}
-	if a.overlay.FileView().cursor != 0 {
-		t.Fatalf("expected cursor 0 when line omitted, got %d", a.overlay.FileView().cursor)
+	fv = mustFileView(t, a)
+	if fv.cursor != 0 {
+		t.Fatalf("expected cursor 0 when line omitted, got %d", fv.cursor)
 	}
 }
 
@@ -166,7 +185,7 @@ func TestFileViewSlashCompletion(t *testing.T) {
 			},
 		},
 	}
-	a := newFileViewTestApp(h)
+	a := newFileViewTestApp(t, h)
 
 	for _, r := range "/view over" {
 		a.Dispatch(ActionRune{Runes: []rune{r}})
@@ -206,12 +225,12 @@ func TestFileViewNavigationSearchJumpCopyDismiss(t *testing.T) {
 			"demo.go": {Path: "demo.go", Content: src, Size: int64(len(src))},
 		},
 	}
-	a := newFileViewTestApp(h)
+	a := newFileViewTestApp(t, h)
 	a.Current().Prompt.SetValue("/view demo.go")
 	a.Dispatch(ActionKey{Binding: "enter"})
 	renderAppText(a, 100, 24)
 
-	fv := a.overlay.FileView()
+	fv := mustFileView(t, a)
 
 	// Vertical navigation.
 	a.Dispatch(ActionRune{Runes: []rune{'j'}})
@@ -352,8 +371,8 @@ func TestFileViewDirectOpenFromScrollbackAndVerbosityPreserved(t *testing.T) {
 			"plan.md": {Path: "plan.md", Content: "# Plan\nstep 1\n", Size: 14, IsArtifact: true, ArtifactMeta: "rev 2"},
 		},
 	}
-	a := newFileViewTestApp(h)
-	v := a.Current()
+	a := newFileViewTestApp(t, h)
+	v := mustCurrentView(t, a)
 	v.Apply(ui.Event{
 		Kind:      ui.KindToolStart,
 		Tool:      "devcouncil_read_file",
@@ -390,11 +409,9 @@ func TestFileViewDirectOpenFromScrollbackAndVerbosityPreserved(t *testing.T) {
 	// Select the read_file KindToolResult entry (index 1) and press `o`.
 	v.Scroll.selected = 1
 	a.Dispatch(ActionRune{Runes: []rune{'o'}})
-	if a.overlay == nil || a.overlay.Kind != OverlayFileView {
-		t.Fatalf("expected o on read_file result to open OverlayFileView, got %v (notice=%q)", a.overlay, a.notice)
-	}
-	if a.overlay.FileView().Path != "src/app.go" || a.overlay.FileView().cursor != 1 {
-		t.Fatalf("unexpected file view state: path=%q cursor=%d", a.overlay.FileView().Path, a.overlay.FileView().cursor)
+	fv := mustFileView(t, a)
+	if fv.Path != "src/app.go" || fv.cursor != 1 {
+		t.Fatalf("unexpected file view state: path=%q cursor=%d", fv.Path, fv.cursor)
 	}
 	// Esc closes viewer and preserves CtxScrollback focus.
 	a.Dispatch(ActionKey{Binding: "esc"})
@@ -405,11 +422,9 @@ func TestFileViewDirectOpenFromScrollbackAndVerbosityPreserved(t *testing.T) {
 	// Select the create_artifact KindToolResult entry (index 3) and press `o`.
 	v.Scroll.selected = 3
 	a.Dispatch(ActionRune{Runes: []rune{'o'}})
-	if a.overlay == nil || a.overlay.Kind != OverlayFileView {
-		t.Fatalf("expected o on artifact entry to open OverlayFileView, got %v (notice=%q)", a.overlay, a.notice)
-	}
-	if !a.overlay.FileView().IsArtifact || a.overlay.FileView().Path != "plan.md" {
-		t.Fatalf("expected artifact plan.md, got %+v", a.overlay.FileView())
+	fv = mustFileView(t, a)
+	if !fv.IsArtifact || fv.Path != "plan.md" {
+		t.Fatalf("expected artifact plan.md, got %+v", fv)
 	}
 }
 
@@ -420,8 +435,8 @@ func TestFileViewDirectOpenFromInspectorTabDiffs(t *testing.T) {
 			"edited.go": {Path: "edited.go", Content: src, Size: int64(len(src))},
 		},
 	}
-	a := newFileViewTestApp(h)
-	v := a.Current()
+	a := newFileViewTestApp(t, h)
+	v := mustCurrentView(t, a)
 	v.Apply(ui.Event{
 		Kind:      ui.KindToolStart,
 		Tool:      "devcouncil_patch_file",
@@ -436,11 +451,9 @@ func TestFileViewDirectOpenFromInspectorTabDiffs(t *testing.T) {
 
 	// Press `v` in CtxInspector on TabDiffs.
 	a.Dispatch(ActionRune{Runes: []rune{'v'}})
-	if a.overlay == nil || a.overlay.Kind != OverlayFileView {
-		t.Fatalf("expected v in TabDiffs to open OverlayFileView, got %v (notice=%q)", a.overlay, a.notice)
-	}
-	if a.overlay.FileView().Path != "edited.go" || a.overlay.FileView().cursor != 17 {
-		t.Fatalf("expected edited.go at line 18 (cursor 17), got path=%q cursor=%d", a.overlay.FileView().Path, a.overlay.FileView().cursor)
+	fv := mustFileView(t, a)
+	if fv.Path != "edited.go" || fv.cursor != 17 {
+		t.Fatalf("expected edited.go at line 18 (cursor 17), got path=%q cursor=%d", fv.Path, fv.cursor)
 	}
 
 	// Pressing Esc returns focus to CtxInspector.
@@ -477,7 +490,7 @@ func TestFileViewBinaryTruncatedRefusalAndSanitization(t *testing.T) {
 			"../secret.txt": errors.New("refused: leaves the workspace"),
 		},
 	}
-	a := newFileViewTestApp(h)
+	a := newFileViewTestApp(t, h)
 
 	// Binary file displays metadata notice.
 	a.Current().Prompt.SetValue("/view bin.dat")
