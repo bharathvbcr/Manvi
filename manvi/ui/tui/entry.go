@@ -1267,11 +1267,7 @@ func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open stri
 	if strings.IndexFunc(tail, otherSpace) >= 0 {
 		return nil, 0, false
 	}
-	var prev byte
-	if n := len(oc.prefix); n > 0 {
-		prev = oc.prefix[n-1]
-	}
-	parsed, spans, unresolved := scanInlineAfter(prev, tail, th, th.Base(), true)
+	parsed, spans, unresolved := scanInlineAfter(oc.prefix, tail, th, th.Base(), true)
 	rows := parsed.Wrap(body)
 	// A wrap that returns no rows has nothing to vouch for. A tail narrower
 	// than the pane is not trimmed, so its trailing blanks stay; after kept
@@ -1328,7 +1324,7 @@ func findOpenCommit(tail string, parsed render.Line, spans []rawSpan, rows []ren
 			}
 			rowStart := pos
 			rowEnd := pos + len(t)
-			if i > 0 && rowEnd <= unresolved && cleanCut(tail, rowStart) {
+			if i > 0 && rowEnd < unresolved && cleanCut(tail, rowStart) {
 				commitRows = i
 				cutRawPos = rowStart
 			}
@@ -1432,7 +1428,7 @@ func findOpenCommit(tail string, parsed render.Line, spans []rawSpan, rows []ren
 		if !matched {
 			return 0, 0, false
 		}
-		if i > 0 && clean && endRaw <= unresolved {
+		if i > 0 && clean && endRaw < unresolved {
 			commitRows = i
 			cutRawPos = cutPos
 		}
@@ -1966,8 +1962,7 @@ func (st *mdState) kind(raw string) mdKind {
 		return mdRule
 	case strings.HasPrefix(trimmed, "* ") || strings.HasPrefix(trimmed, "- "):
 		return mdBullet
-	case strings.HasPrefix(trimmed, ">") && !strings.HasPrefix(trimmed, ">=") && !strings.HasPrefix(trimmed, ">>>"):
-		// A comparison and a Python prompt are not quotes.
+	case isQuote(trimmed):
 		return mdQuote
 	case isDetails(trimmed):
 		return mdHTML
@@ -1977,6 +1972,12 @@ func (st *mdState) kind(raw string) mdKind {
 		return mdOrdered
 	}
 	return mdParagraph
+}
+
+// isQuote reports a line of a block quote. A comparison and a Python prompt are
+// not one.
+func isQuote(trimmed string) bool {
+	return strings.HasPrefix(trimmed, ">") && !strings.HasPrefix(trimmed, ">=") && !strings.HasPrefix(trimmed, ">>>")
 }
 
 // isRule reports a thematic break: three or more of one of -, * and _, with or
@@ -2019,7 +2020,9 @@ func (st *mdState) text(th Theme) render.Style {
 }
 
 // quoted renders a line of a block quote: a bar for each level, then whatever
-// block the rest of the line is.
+// block the rest of the line is. Every mark is taken here, with whatever blanks
+// kind would look past, so that the rest is never a quote again: a level of
+// recursion for each would copy the rows once a level.
 func (st *mdState) quoted(out []render.Line, trimmed string, th Theme, width int) []render.Line {
 	inner := mdState{quiet: true}
 	limit := len(trimmed)
@@ -2028,12 +2031,13 @@ func (st *mdState) quoted(out []render.Line, trimmed string, th Theme, width int
 		limit = inner.quoteDepth
 	}
 	depth := 0
-	for depth < limit && strings.HasPrefix(trimmed, ">") {
-		trimmed = strings.TrimPrefix(trimmed[1:], " ")
-		depth++
-		if next := strings.TrimLeft(trimmed, " "); strings.HasPrefix(next, ">") && depth < limit {
-			trimmed = next
+	for next := trimmed; depth < limit && (isQuote(next) || inner.inCode && strings.HasPrefix(next, ">")); {
+		trimmed = next[1:]
+		if trimmed != "" && (trimmed[0] == ' ' || trimmed[0] == '\t') {
+			trimmed = trimmed[1:]
 		}
+		depth++
+		next = strings.TrimLeftFunc(trimmed, unicode.IsSpace)
 	}
 	// A pane has room for only so many bars.
 	shown := min(depth, max((width-8)/2, 0), 6)
