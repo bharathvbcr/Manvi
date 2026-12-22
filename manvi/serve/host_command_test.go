@@ -80,6 +80,10 @@ func TestAHostCommandIsAllowedOnlyWhenMarked(t *testing.T) {
 		{"read-tree", "-m", "-u", hostTestOID, hostTestOID2},
 		{"stash", "apply", "--index", hostTestOID},
 		{"update-ref", "--stdin"},
+		{"replay", "--ref-action=print", "--onto", hostTestOID, hostTestOID2 + "..refs/heads/feat/x"},
+		{"am", "--abort"},
+		{"am", "--continue"},
+		{"am", "--skip"},
 	} {
 		p := marked(root, argv...)
 		d := judgeCommand(t, host, p)
@@ -99,6 +103,10 @@ func TestAMarkerThatDoesNotFitChangesNothing(t *testing.T) {
 	host := Options{HardRules: true, Posture: PostureHost}
 	for _, p := range []CommandCheckParams{
 		marked(root, "stash", "clear"),
+		marked(root, "replay", "--onto", hostTestOID, hostTestOID2+"..refs/heads/feat/x"),
+		marked(root, "replay", "--ref-action=print", "--contained", "--onto", hostTestOID, hostTestOID2+"..refs/heads/feat/x"),
+		marked(root, "am", "--quit"),
+		marked(root, "am", "--continue", "patch.mbox"),
 		marked(root, "update-ref", "refs/tags/v1", hostTestOID),
 		marked(root, "push", "--force", "origin", "feature"),
 		marked(root, "push", "--force-with-lease", "--force-if-includes", "origin", "main"),
