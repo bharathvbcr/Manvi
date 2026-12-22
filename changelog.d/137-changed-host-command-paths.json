@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "The files and folders in a `host_argv` command are judged where they are on disk, links included, and an organization's or a task's forbidden list is read the same way for all of them. Deleting a folder that holds a listed file is refused, and so is restoring a checkpoint that would change one. `git read-tree --reset -u <commit>` and `git update-ref --no-deref HEAD <commit>` are accepted only in the checkouts Waylode tests landings in. One command that takes longer than ten seconds to check is refused. Commands without `host_argv` are judged as before."
+}
