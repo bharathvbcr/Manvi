@@ -521,7 +521,7 @@ func runParsedTool(ctx context.Context, out io.Writer, notes io.Writer, scrubber
 	// holding "\x1b[2J\x1b[1;1H" cleared the operator's screen and could redraw
 	// a prompt over it — the exact scenario Sanitize's doc names, on the one
 	// command that echoes untrusted bytes most directly.
-	text := ui.Sanitize(scrubber.Clean(result.Text))
+	text := ui.CleanText(scrubber, result.Text)
 
 	if result.IsError {
 		_, _ = fmt.Fprintln(out, text)
@@ -569,7 +569,7 @@ func preflightCLIMCPCall(ctx context.Context, out io.Writer, notes io.Writer, sc
 		Arguments: preflightArgs,
 	})
 	if preflight.IsError {
-		_, _ = fmt.Fprintln(out, ui.Sanitize(scrubber.Clean(preflight.Text)))
+		_, _ = fmt.Fprintln(out, ui.CleanText(scrubber, preflight.Text))
 		return errors.New("tool reported an error")
 	}
 	if preflight.GrantID != "" && notes != nil {
