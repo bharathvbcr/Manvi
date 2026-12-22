@@ -211,6 +211,7 @@ under **Unreleased** in the same commit as the code.
 - [cli, serve] Anthropic adaptive thinking requests now default to `display: "summarized"` (with opt-in support for `"omitted"`) and emit structured thinking lifecycle signals when `thinking` or `redacted_thinking` blocks open. The TUI enters the active `Thinking` phase and renders omitted and redacted reasoning steps with elapsed duration in the Think tab instead of showing an empty thinking trace.
 - [cli, serve] A release build takes the `aws` command for a Bedrock SSO profile only from a `PATH` directory the agent cannot write, as it already does for its other tools.
 - [cli] TUI overlays size their notes to the content, the settings picker no longer repeats its copy, and the help columns are aligned. (#888)
+- [waylode, serve] The files and folders in a `host_argv` command are judged where they are on disk, links included, and an organization's or a task's forbidden list is read the same way for all of them. Deleting a folder that holds a listed file is refused, and so is restoring a checkpoint that would change one. `git read-tree --reset -u <commit>` and `git update-ref --no-deref HEAD <commit>` are accepted only in the checkouts Waylode tests landings in. One command that takes longer than ten seconds to check is refused. Commands without `host_argv` are judged as before.
 
 ### Fixed
 
