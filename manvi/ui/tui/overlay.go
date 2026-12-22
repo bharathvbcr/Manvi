@@ -1253,8 +1253,7 @@ func (a *App) acceptOverlay() []Effect {
 		return nil
 	case OverlayCommands:
 		a.overlay = nil
-		a.setNotice("copied command ("+sizeLabel(len(item.Value))+")", StatusInfo)
-		return []Effect{EffectCopy{Text: item.Value}}
+		return []Effect{EffectCopy{Text: item.Value, Label: "command"}}
 	case OverlayCopy:
 		a.overlay = nil
 		return []Effect{EffectCopy{Text: item.Value, Label: item.Label}}
