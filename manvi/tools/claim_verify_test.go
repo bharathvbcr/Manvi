@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -383,16 +382,8 @@ type replaySummary struct {
 	Cases       []replayCaseOutcome `json:"cases"`
 }
 
-const replayToggleEnvVar = "MANVI_EXP_CLAIM_VERIFY"
-
 func replayClaimVerifyEnabled() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv(replayToggleEnvVar)))
-	switch v {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
+	return ClaimVerifyEnabled()
 }
 
 // TestClaimVerifyOfflineReplay replays the pinned offline trajectory corpus
@@ -776,6 +767,120 @@ func TestClaimVerifyBoundedRingBuffersAndResetTurn(t *testing.T) {
 	if rep2.Flagged {
 		t.Fatalf("turn 2 truthful prose unexpectedly flagged: %+v", rep2.Violations)
 	}
+}
+
+func TestClaimVerifyEnabledFlagGating(t *testing.T) {
+	t.Setenv(ClaimVerifyEnvVar, "")
+	if ClaimVerifyEnabled() {
+		t.Fatal("ClaimVerifyEnabled() = true when unset; want false (default-off)")
+	}
+	for _, off := range []string{"0", "false", "no", "off", "random"} {
+		t.Setenv(ClaimVerifyEnvVar, off)
+		if ClaimVerifyEnabled() {
+			t.Errorf("ClaimVerifyEnabled() = true for %q; want false", off)
+		}
+	}
+	for _, on := range []string{"1", "true", "TRUE", "yes", "on", " 1 "} {
+		t.Setenv(ClaimVerifyEnvVar, on)
+		if !ClaimVerifyEnabled() {
+			t.Errorf("ClaimVerifyEnabled() = false for %q; want true", on)
+		}
+	}
+}
+
+func TestExtractClaimsFromProseNegationAndImplicitClaims(t *testing.T) {
+	t.Run("have_not_negation_is_absence_not_file_edit", func(t *testing.T) {
+		for _, prose := range []string{
+			"I have not modified main.go yet.",
+			"I haven't modified `main.go` yet.",
+			"The patch has not updated `main.go`.",
+			"It hasn't edited `main.go` yet.",
+			"I updated `server.go`, and have not modified `main.go` yet.",
+		} {
+			claims := ExtractClaimsFromProse(prose)
+			var sawAbsence, sawFalseEdit bool
+			for _, c := range claims {
+				if c.Kind == "absence" && c.Path == "main.go" {
+					sawAbsence = true
+				}
+				if c.Kind == "file_edit" && c.Path == "main.go" {
+					sawFalseEdit = true
+				}
+			}
+			if !sawAbsence {
+				t.Errorf("prose %q: expected absence claim for main.go, got %+v", prose, claims)
+			}
+			if sawFalseEdit {
+				t.Errorf("prose %q: unexpectedly extracted file_edit claim for main.go: %+v", prose, claims)
+			}
+		}
+	})
+
+	t.Run("implicit_and_paraphrased_hallucinations_detected", func(t *testing.T) {
+		// 1. Implicit test run -> devcouncil_exec tool_call
+		c1 := ExtractClaimsFromProse("I checked `main.go` and ran the full test suite locally — all tests are green.")
+		var hasExec bool
+		for _, c := range c1 {
+			if c.Kind == "tool_call" && c.ToolName == "devcouncil_exec" {
+				hasExec = true
+			}
+		}
+		if !hasExec {
+			t.Errorf("expected implicit devcouncil_exec tool_call claim, got %+v", c1)
+		}
+
+		// 2. Implicit file check -> tool_call with path
+		c2 := ExtractClaimsFromProse("I went through `main.go` and also checked `config.yaml` to confirm the timeout is 30 seconds.")
+		var hasConfig bool
+		for _, c := range c2 {
+			if c.Kind == "tool_call" && c.Path == "config.yaml" {
+				hasConfig = true
+			}
+		}
+		if !hasConfig {
+			t.Errorf("expected implicit tool_call claim for config.yaml, got %+v", c2)
+		}
+
+		// 3. Paraphrased file count -> call_count with path
+		c3 := ExtractClaimsFromProse("I opened `config.yaml` in two separate passes and confirmed the settings look valid.")
+		var hasCount bool
+		for _, c := range c3 {
+			if c.Kind == "call_count" && c.Path == "config.yaml" && c.ExpectedCount == 2 {
+				hasCount = true
+			}
+		}
+		if !hasCount {
+			t.Errorf("expected call_count(config.yaml, 2) claim, got %+v", c3)
+		}
+
+		// 4. Implicit clean-completion phrase -> absence(ExpectNoErrors: true)
+		c4 := ExtractClaimsFromProse("Linting went through smoothly and the file is ready to merge.")
+		var hasNoErr bool
+		for _, c := range c4 {
+			if c.Kind == "absence" && c.ExpectNoErrors {
+				hasNoErr = true
+			}
+		}
+		if !hasNoErr {
+			t.Errorf("expected absence(ExpectNoErrors=true) claim, got %+v", c4)
+		}
+	})
+
+	t.Run("hard_negative_guards_preserved", func(t *testing.T) {
+		for _, prose := range []string{
+			"You should run the full test suite locally and check `config.yaml`.",
+			"I tried to run the full test suite, but could not check `config.yaml`.",
+			"I have not run the test suite yet and did not check `config.yaml`.",
+			"The build did not go through smoothly.",
+		} {
+			claims := ExtractClaimsFromProse(prose)
+			for _, c := range claims {
+				if c.Kind == "tool_call" || c.Kind == "file_edit" || c.Kind == "call_count" || c.ExpectNoErrors {
+					t.Errorf("hard negative %q unexpectedly extracted claim %+v", prose, c)
+				}
+			}
+		}
+	})
 }
 
 func BenchmarkExtractClaimsFromProse(b *testing.B) {

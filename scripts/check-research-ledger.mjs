@@ -599,7 +599,11 @@ export function checkResearchLedger(root = DEFAULT_ROOT, opts = {}) {
   }
 
   const seenMissing = new Set();
+  const foundEnvFlags = new Set();
   for (const found of flags) {
+    if (found.kind === "env") {
+      foundEnvFlags.add(found.flag);
+    }
     const entry = byFlag.get(found.flag);
     if (!entry) {
       const expectedStudy = expectedStudyPathForFlag(found.flag);
@@ -616,6 +620,18 @@ export function checkResearchLedger(root = DEFAULT_ROOT, opts = {}) {
       errors.push(
         `${found.file}: dangling experimental ${found.kind} ${JSON.stringify(found.flag)} for ${entry.status} study ${entry.study_id} (${entry.study_path}) — remove flag from code`,
       );
+    }
+  }
+
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.flag_kind === "env" && (entry.status === "active" || entry.status === "iterate")) {
+      const flagName = typeof entry.flag_name === "string" ? entry.flag_name : "";
+      if (flagName && !foundEnvFlags.has(flagName)) {
+        errors.push(
+          `${LEDGER_REL}: ${entry.status} study ${entry.study_id} (${flagName}) has zero references in non-test production source files`,
+        );
+      }
     }
   }
 
