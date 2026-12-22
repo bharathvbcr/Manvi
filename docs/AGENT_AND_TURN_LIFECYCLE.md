@@ -522,15 +522,45 @@ Front-of-log removal paths (inventory; `session/` and `cmd/manvi`):
 
 ---
 
-### Summarizing on request (`/compact`)
+### Summarizing the conversation (`/compact` and automatic)
 
-Everything above is automatic and never writes prose. `/compact` in the TUI is
-the operator asking for more: `Loop.Summarize` (`manvi/agent/summarize.go`) sends
-the conversation to the session's own model, under the same system prompt and
-tools with tool calls off, and asks for a summary.
+Everything above shortens or drops history. A summary replaces it: the
+conversation goes to the session's own model, under the same system prompt and
+tools with tool calls off, and the model writes what stands for it
+(`manvi/agent/summarize.go`). There are two ways in:
+
+- **`/compact`** in the TUI, between turns (`Loop.Summarize`).
+- **Automatically**, between two steps of a turn (`Loop.autoSummarize`), when
+  `harness.auto_compact` is on, which it is by default. It covers `manvi run`,
+  the TUI, ACP and sub-agents. `manvibench` leaves it off, so its figures hold no
+  summary requests.
+
+When the automatic one is due depends on what fills the window:
+
+- **The conversation does** (the messages since the last summary are at least
+  half the budget): once the request reaches 85% of the budget. That is short of
+  the whole on purpose, so the summary is written from full tool results.
+- **The system prompt and tools do**, as in a 32K local window with the full tool
+  set: only when shortening old tool results is no longer enough and whole
+  exchanges would be dropped, and the messages are at least an eighth of the
+  budget. Shortening is free and keeps the newest results whole, where the first
+  rule would ask for a summary every few steps.
+
+On a provider that clears old tool results itself, the size that counts is the
+one after that clearing. The fractions are design constants, not measurements.
+A window with under about 2,000 tokens left for the summary has exchanges
+dropped first, as before.
+
+It is one step of the turn, logged, priced and charged against `max_steps` like
+any other. A prompt nothing has answered yet stays as it was written, after the
+summary; one the turn is already working on is quoted in it, up to 8,000 bytes.
+The repeat and no-progress ledgers start again, so a file can be read again. A
+summary that fails is reported once, is not tried again that turn, and leaves the
+history to the shortening and eviction above.
 
 The reply is recorded as one `context/history_evicted` event with
-`"summary": true` that covers every message in the log. The projection puts the
+`"summary": true` (and `"auto": true` for an automatic one) that covers every
+message in the log but an unanswered prompt. The projection puts the
 summary where they stood, so the next request, a resume and the model-visible
 check all read the same history. The replaced messages stay in the log as
 evidence.

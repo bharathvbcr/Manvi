@@ -1024,6 +1024,8 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		maxSteps: maxSteps,
 		readOnly: planMode,
 		check:    buildACPSensor(native, sess.log, s.reg, spec.PostTurn),
+
+		autoCompact: autoCompact(s.reg),
 	}, turnDeps{
 		provider: env.provider, models: env.models, model: env.model,
 		effort: env.effort, effortCeiling: env.effortCeiling,

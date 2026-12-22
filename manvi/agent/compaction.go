@@ -69,9 +69,9 @@ import (
 //	protected tail (ProtectedTail messages)   the strategy's keep, in tool uses.
 //	headroom (CompactionHeadroomNum/Den)   the strategy's clear_at_least, so a
 //	    clear is skipped unless it buys that much and the cache write is worth it.
-//	summarisation   never automatic. /compact is the operator asking for it
-//	    (Loop.Summarize): the whole conversation is replaced, so no signed
-//	    block is left behind an edit. The server's threshold compaction
+//	summarisation   not an operation of this file. Loop.Summarize (/compact) and
+//	    autoSummarize, which runs before anything here is due, replace the whole
+//	    conversation, so no signed block is left behind an edit. The server's threshold compaction
 //	    (compact_20260112) is a different feature that the docs say not to
 //	    combine with this one.
 //

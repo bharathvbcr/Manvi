@@ -34,6 +34,7 @@ const (
 	ToolIdleTurnsKey = "harness.tool_idle_turns"
 	CoreToolsOnlyKey = "harness.core_tools_only"
 	DynamicToolsKey  = "harness.dynamic_tools"
+	AutoCompactKey   = "harness.auto_compact"
 	BatchToolKey     = "harness.batch_tool"
 	BatchToolOn      = "on"
 	BatchToolOff     = "off"
@@ -241,6 +242,13 @@ func HarnessFlagDefs() []flags.Def {
 			"local-provider alias. harness.core_tools_only (and llm.local.core_tools_only on the local provider) " +
 			"takes precedence over this setting and disables dynamic loading when enabled. " +
 			"Operator scope: never read from the repository's config.yaml.",
+	}, {
+		Key: AutoCompactKey, Kind: flags.KindBool, Default: "true", Mutable: flags.HumanOnly,
+		Description: "Summarize the conversation automatically when it has nearly filled the model's context window, " +
+			"as /compact does on request: the session's model writes a summary that replaces the earlier messages, at " +
+			"the cost of one model request. Applies to manvi run, the terminal UI, ACP and sub-agents, not to manvibench. false leaves a full " +
+			"window to shortening old tool results and then dropping the oldest exchanges, which is also what happens " +
+			"when a summary fails. Operator scope: never read from the repository's config.yaml.",
 	}, {
 		Key: BatchToolKey, Kind: flags.KindEnum, Default: BatchToolOn,
 		Values: []string{BatchToolOn, BatchToolOff}, Mutable: flags.HumanOnly,

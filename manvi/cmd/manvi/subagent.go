@@ -64,6 +64,7 @@ type subAgentConfig struct {
 	registry        *tools.Registry
 	coreToolsOnly   bool
 	assertInvariant bool
+	autoCompact     bool
 	systemPrompt    string
 	// sessionID is the parent face's session identifier so child turns
 	// accumulate spend under the same per-session spend breaker cap.
@@ -789,7 +790,8 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		// questions: this one stops the model wasting steps asking for tools
 		// that would come back "unknown", the registry subset above is what
 		// makes the answer "unknown" rather than "done".
-		readOnly: req.ReadOnly,
+		readOnly:    req.ReadOnly,
+		autoCompact: cfg.autoCompact,
 		// No end-of-turn check: the child's written paths come back through
 		// SubAgentResult.Wrote and the parent's check covers them.
 	}, turnDeps{

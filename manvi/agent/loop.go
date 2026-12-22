@@ -357,6 +357,11 @@ type Config struct {
 	// schema list is what stops the model from calling them. The zero value
 	// leaves tools on.
 	ChatOnly bool
+	// AutoSummarize has a turn summarize the conversation when it has nearly
+	// filled the window, before anything has to be dropped to make it fit (see
+	// autoSummarize). It costs a request, so a face opts in; left false, a full
+	// window is handled by shortening and eviction alone.
+	AutoSummarize bool
 	// AssertInvariant enables the model-visible-means-logged check before every
 	// dispatch. Mirrors flags.LogModelVisibleAssert.
 	AssertInvariant bool
@@ -571,6 +576,15 @@ type Loop struct {
 	sessionID   string
 	repoPath    string
 	currentTurn int
+	// prompt is what the current turn was asked, and promptSeq the event that
+	// recorded it: a summary made mid-turn quotes it.
+	prompt    llm.Message
+	promptSeq int
+	// autoSummaryOff stops autoSummarize for the rest of the turn, once a
+	// summary could not be used. Each attempt is a paid request.
+	autoSummaryOff bool
+	// summarizing is set while the request that asks for a summary is prepared.
+	summarizing bool
 	// pendingShown holds Result.OnShown callbacks from tool results recorded in
 	// the preceding step that have not yet been shown to the model. Compaction
 	// drops any entry whose result it shortens before the model sees it; step
@@ -997,15 +1011,6 @@ func (l *Loop) compactPreparedWithMode(ctx context.Context, messages []llm.Messa
 			return preparedHistory{}, false, err
 		}
 	}
-	already, err := l.log.CompactedCalls()
-	if err != nil {
-		return preparedHistory{}, false, err
-	}
-	done, err := l.log.CompactedResults()
-	if err != nil {
-		return preparedHistory{}, false, err
-	}
-
 	var planned preparedHistory
 	if hasCachedPrep && holds {
 		planned = cachedPrep
@@ -1023,19 +1028,14 @@ func (l *Loop) compactPreparedWithMode(ctx context.Context, messages []llm.Messa
 	if err := ctx.Err(); err != nil {
 		return preparedHistory{}, false, err
 	}
-	textOnlyTools := llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, llm.Request{
-		Model: l.cfg.Model,
-		Tools: schemas,
-	})
-	if err := ctx.Err(); err != nil {
+	target, err := l.budgetTarget(ctx, schemas)
+	if err != nil {
 		return preparedHistory{}, false, err
 	}
-	target := CompactionTarget{
-		Provider:            l.cfg.Provider,
-		Model:               l.cfg.Model,
-		TextOnlyToolHistory: textOnlyTools,
+	plan, err := l.planShortening(planned.messages, schemas, budget, target)
+	if err != nil {
+		return preparedHistory{}, false, err
 	}
-	plan := l.tokenCache.PlanCompactionFor(planned.messages, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...)
 	changed := false
 	if !plan.Empty() {
 		// Apply writes a ToolResultCompacted event per step, which *is* the ledger:
@@ -1054,6 +1054,12 @@ func (l *Loop) compactPreparedWithMode(ctx context.Context, messages []llm.Messa
 	// Tier 3 (durable exchange eviction): when Tier 1 and Tier 2 still leave
 	// history above budget.Threshold(), evict the oldest complete exchanges
 	// via a durable HistoryEvicted event before re-deriving.
+	//
+	// Not for a request that asks for a summary and has room as it is: that
+	// would drop exchanges the summary is about to stand for.
+	if plan.Insufficient && l.summarizing && plan.After <= budget.ContextWindow-budget.Overhead-minSummaryRoom {
+		plan.Insufficient = false
+	}
 	if plan.Insufficient {
 		spans, err := l.log.DeriveMessageSpans()
 		if err != nil {
@@ -1322,6 +1328,34 @@ func (l *Loop) commitPendingShown() {
 	}
 }
 
+// planShortening plans Tier 1 and Tier 2 over messages, reading what is already
+// shortened from the log. It changes nothing.
+func (l *Loop) planShortening(messages []llm.Message, schemas []llm.ToolSchema, budget Budget, target CompactionTarget) (CompactionPlan, error) {
+	already, err := l.log.CompactedCalls()
+	if err != nil {
+		return CompactionPlan{}, err
+	}
+	done, err := l.log.CompactedResults()
+	if err != nil {
+		return CompactionPlan{}, err
+	}
+	return l.tokenCache.PlanCompactionFor(messages, l.cfg.SystemPrompt, schemas, budget, already, &l.calib, target, done...), nil
+}
+
+// budgetTarget is what this loop's history is counted for when it is held
+// against the budget.
+func (l *Loop) budgetTarget(ctx context.Context, schemas []llm.ToolSchema) (CompactionTarget, error) {
+	textOnlyTools := llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, llm.Request{
+		Model: l.cfg.Model,
+		Tools: schemas,
+	})
+	return CompactionTarget{
+		Provider:            l.cfg.Provider,
+		Model:               l.cfg.Model,
+		TextOnlyToolHistory: textOnlyTools,
+	}, ctx.Err()
+}
+
 // fitsAfterServerClearing reports whether the prepared history fits within the
 // loop's budget either as-is or after maximum server-side tool-result clearing
 // (clearing all but the most recent serverKeepToolUses tool results). When it
@@ -1332,17 +1366,9 @@ func (l *Loop) fitsAfterServerClearing(ctx context.Context, prepared []llm.Messa
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	textOnlyTools := llm.RequiresTextOnlyToolHistoryForRequest(ctx, l.cfg.Provider, llm.Request{
-		Model: l.cfg.Model,
-		Tools: schemas,
-	})
-	if err := ctx.Err(); err != nil {
+	target, err := l.budgetTarget(ctx, schemas)
+	if err != nil {
 		return false, err
-	}
-	target := CompactionTarget{
-		Provider:            l.cfg.Provider,
-		Model:               l.cfg.Model,
-		TextOnlyToolHistory: textOnlyTools,
 	}
 	threshold := budget.Threshold()
 	if l.calib.Calibrated(l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared, target)) <= threshold {
@@ -1785,6 +1811,12 @@ type Outcome struct {
 	// its window — and that compaction can no longer save it — existed solely
 	// as a JSON blob nothing read.
 	ContextOverflowed bool
+	// AutoSummaries counts the times the conversation was replaced by a summary
+	// during the turn because the window was filling up.
+	AutoSummaries int
+	// AutoSummaryFailed is why such a summary could not be used, empty when none
+	// failed. The turn went on without it, shortening and evicting as needed.
+	AutoSummaryFailed string
 	// Panicked counts calls refused because a stage of the tool pipeline
 	// panicked. A defect in this harness rather than in the model or the
 	// server, and the only class of refusal that is nobody's decision.
@@ -1932,6 +1964,18 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 				l.markCheckpointMissed(&out)
 			}
 			break
+		}
+
+		// Before the step is projected, so the step runs on the summary. The
+		// summary is a step of this turn: numbered, logged and charged as one.
+		summarized, err := l.autoSummarize(ctx, &out)
+		if err != nil {
+			return l.endedByError(ctx, &out, err)
+		}
+		if summarized {
+			out.Steps = step
+			out.BudgetSpent++
+			continue
 		}
 
 		// Cleared per step, because both describe *the response that ended the
@@ -2349,6 +2393,7 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 	l.containerBreaker = newContainerBreaker()
 	l.serialLookups = 0
 	l.overflowed = false
+	l.autoSummaryOff = false
 	l.openCalls = nil
 	l.pendingShown = nil
 	turnEvent, err := l.log.Append(session.TurnStart, nil)
@@ -2384,10 +2429,11 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 			return 0, err
 		}
 	}
-	if _, err := l.log.Append(session.UserMessage,
-		session.MessageData{Message: prompt}); err != nil {
+	asked, err := l.log.Append(session.UserMessage, session.MessageData{Message: prompt})
+	if err != nil {
 		return 0, err
 	}
+	l.prompt, l.promptSeq = prompt, asked.Seq
 
 	l.effort = l.openingEffort()
 	return currentTurn, nil

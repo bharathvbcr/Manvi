@@ -60,10 +60,6 @@ type Pipeline struct {
 // defaults, Manvi harness extensions, environment variables, and optional
 // caller overrides.
 func BuildFlagRegistry(overrides map[string]string) (*flags.Registry, error) {
-	reg, err := flags.NewHarnessRegistry("")
-	if err != nil {
-		return nil, fmt.Errorf("init harness flag registry: %w", err)
-	}
 	extra := []flags.Def{
 		{
 			Key: CoreToolsOnlyKey, Kind: flags.KindBool, Default: "false", Mutable: flags.HumanOnly,
@@ -80,6 +76,10 @@ func BuildFlagRegistry(overrides map[string]string) (*flags.Registry, error) {
 			Description: "Enable dynamic on-demand tool loading.",
 		},
 		{
+			Key: AutoCompactKey, Kind: flags.KindBool, Default: "true", Mutable: flags.HumanOnly,
+			Description: "Summarize the conversation automatically when it nearly fills the context window.",
+		},
+		{
 			Key: ToolIdleTurnsKey, Kind: flags.KindInt, Default: "6", Mutable: flags.HumanOnly,
 			Description: "Turns after which unused extended tools are evicted (0 disables).",
 		},
@@ -91,6 +91,13 @@ func BuildFlagRegistry(overrides map[string]string) (*flags.Registry, error) {
 			Key: BedrockModelKey, Kind: flags.KindString, Default: "anthropic.claude-3-7-sonnet-20250219-v1:0", Mutable: flags.HumanOnly,
 			Description: "Default model ID for Bedrock.",
 		},
+	}
+	if err := DeclareFlagEnv(extra); err != nil {
+		return nil, err
+	}
+	reg, err := flags.NewHarnessRegistry("")
+	if err != nil {
+		return nil, fmt.Errorf("init harness flag registry: %w", err)
 	}
 	for _, def := range extra {
 		if _, exists := reg.Def(def.Key); !exists {
@@ -108,6 +115,18 @@ func BuildFlagRegistry(overrides map[string]string) (*flags.Registry, error) {
 		}
 	}
 	return reg, nil
+}
+
+// DeclareFlagEnv has flags.NewHarnessRegistry accept the environment variables of
+// defs, which are defined on the registry it returns. It reads the environment
+// first and refuses a MANVI_ name it does not know, so without this, setting such
+// a flag from the environment stops the process at startup.
+func DeclareFlagEnv(defs []flags.Def) error {
+	names := make([]string, len(defs))
+	for i, def := range defs {
+		names[i] = flags.EnvKey(def.Key)
+	}
+	return flags.DeclareRuntimeEnv(names...)
 }
 
 // BuildPipeline constructs the gate, devcouncil native tool surface, and

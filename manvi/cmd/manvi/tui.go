@@ -2353,6 +2353,8 @@ func (h *harnessHost) sessionLoop(ctx context.Context, s *tuiSession, sessionID 
 		maxTokens: tuiMaxTokens(at.provider.Name()),
 		maxSteps:  maxSteps(h.reg),
 		readOnly:  h.isPlanMode(),
+
+		autoCompact: autoCompact(h.reg),
 		check: &sensor{
 			native:  s.native,
 			log:     s.log,
@@ -2528,6 +2530,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			meter:           s.subMeter,
 			coreToolsOnly:   coreOnly,
 			assertInvariant: assertInvariant(h.reg),
+			autoCompact:     autoCompact(h.reg),
 			systemPrompt:    systemPrompt,
 			sessionID:       sessionID,
 			// The same sink this session's own events go to, so a child's gate

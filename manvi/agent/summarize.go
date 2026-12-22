@@ -9,6 +9,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // ErrNothingToSummarize is Summarize's answer for a conversation with no
@@ -34,10 +35,56 @@ Cover, in this order, leaving out a heading that has nothing under it:
 
 Report only what the conversation contains, and keep exact paths, identifiers, numbers and error text. Do not continue the work, do not call a tool, and reply with the summary alone.`
 
-// summaryNotice is the message that stands for the conversation.
-func summaryNotice(omitted int, summary string) string {
-	return fmt.Sprintf("[The conversation so far was compacted at the user's request: %d message(s) were replaced by the summary below. "+
-		"The full messages are no longer in context; read a file again before relying on its exact contents.]\n\n%s", omitted, summary)
+const (
+	// An automatic summary is due once the request has taken this share of the
+	// budget and the messages since the last summary are most of what fills it
+	// (autoSummaryRoomy, a divisor of the budget). It is short of the whole on
+	// purpose: at the budget itself results would be shortened to make room, and
+	// the model would be summarizing what was left of them.
+	autoSummaryNum   = 85
+	autoSummaryDen   = 100
+	autoSummaryRoomy = 2
+
+	// In a window mostly taken by the system prompt and tools that rule would
+	// ask for a summary every few steps, where shortening old results is free and
+	// keeps the newest whole. There it waits until shortening is not enough and
+	// whole exchanges would be dropped, and until the messages are at least this
+	// part of the budget: below that a summary frees too little to be worth it.
+	autoSummaryCramped = 8
+
+	// minSummaryRoom is the output, in tokens, a request for a summary must have
+	// left in the window to go out without dropping exchanges first.
+	minSummaryRoom = 2048
+
+	// maxQuotedPrompt bounds, in bytes, how much of the turn's prompt an
+	// automatic summary quotes.
+	maxQuotedPrompt = 8000
+)
+
+// summaryNotice is the message that stands for the conversation. why finishes
+// "was compacted".
+func summaryNotice(why string, omitted int, summary string) string {
+	return fmt.Sprintf("[The conversation so far was compacted %s: %d message(s) were replaced by the summary below. "+
+		"The full messages are no longer in context; read a file again before relying on its exact contents.]\n\n%s", why, omitted, summary)
+}
+
+// promptQuote restates the prompt of the turn in progress after a summary that
+// covers it, so the request is not left to the model's own account of it.
+func promptQuote(prompt llm.Message) string {
+	text, _ := tools.TruncateHeadTail(prompt.Text(), maxQuotedPrompt, func(lines, _ int) string {
+		return fmt.Sprintf("[%d line(s) of the request omitted]", lines)
+	})
+	images := 0
+	for _, b := range prompt.Content {
+		if _, ok := b.(llm.ImageBlock); ok {
+			images++
+		}
+	}
+	if images > 0 {
+		text = strings.TrimSpace(fmt.Sprintf("%s\n[%d image(s) came with it and are no longer in context]", text, images))
+	}
+	return "\n\n[The request being worked on, as it was given:]\n" + text +
+		"\n\n[The work is still in progress. Continue it from the summary.]"
 }
 
 // SummaryReport is what a Summarize did.
@@ -56,15 +103,9 @@ type SummaryReport struct {
 }
 
 // Summarize replaces the conversation with a summary written by this loop's own
-// model, and returns what that did and what it cost. It is /compact: nothing
-// calls it unless the operator asked.
-//
-// The conversation goes out as a turn would send it, with the same system prompt
-// and tools, so a provider's prompt cache still serves it and signed reasoning
-// is replayed behind the prefix it was signed under. Tool calls are off, and one
-// instruction follows. A history over budget is first compacted as any turn's
-// is. The llm/request waterfall does not run: its listeners shape the turns of
-// the conversation, and this request is about it.
+// model, and returns what that did and what it cost. It is /compact: the
+// operator asked for it, between turns. autoSummarize is the same thing done
+// inside a turn.
 //
 // The summary is recorded as one HistoryEvicted event over everything the log
 // holds, so the projection, a resume and the model-visible invariant all read it
@@ -84,13 +125,6 @@ func (l *Loop) Summarize(ctx context.Context) (report SummaryReport, out Outcome
 	if len(spans) == 0 || (len(spans) == 1 && spans[0].IsSummary) {
 		return report, out, ErrNothingToSummarize
 	}
-	for _, s := range spans {
-		if s.IsEvictionNotice {
-			report.Messages += s.EvictedCount
-		} else {
-			report.Messages++
-		}
-	}
 	if err := CheckSpendBreaker(l.cfg.SpendConfigDir, l.sessionID); err != nil {
 		return report, out, err
 	}
@@ -105,53 +139,204 @@ func (l *Loop) Summarize(ctx context.Context) (report SummaryReport, out Outcome
 	l.openCalls, l.pendingShown = nil, nil
 	defer l.closeOpenBoundaries()
 
-	request, before, err := l.summaryRequest(ctx)
+	report, err = l.summaryStep(ctx, &out, spans, 0, false, func(n int, summary string) string {
+		return summaryNotice("at the user's request", n, summary)
+	})
 	if err != nil {
-		return report, out, err
-	}
-	step, err := l.log.Append(session.StepStart, nil)
-	if err != nil {
-		return report, out, err
-	}
-	l.stepOpen, l.spent = true, session.StepEndData{NoResponse: true}
-
-	response, err := l.stream(ctx, request, func(llm.Chunk) error { return nil })
-	if hasUsage(response.Usage) || err == nil {
-		l.recordUsage(&out, step.Step, response.Usage)
-	}
-	if err != nil {
-		return report, out, err
-	}
-	if err := l.endStep(); err != nil {
-		return report, out, err
-	}
-	if report.Text, err = summaryText(request, response); err != nil {
-		return report, out, err
-	}
-
-	// Sized before anything is written, in the form the log will hold it.
-	notice := l.log.Scrubbed(summaryNotice(report.Messages, report.Text))
-	fixed := l.requestTokens(nil)
-	report.Request = l.requestTokens([]llm.Message{{
-		Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: notice}},
-	}})
-	report.Before, report.After = before-fixed, report.Request-fixed
-	if report.After >= report.Before {
-		return report, out, fmt.Errorf("the summary is no smaller than the conversation (about %d tokens against %d), so the conversation was kept",
-			report.After, report.Before)
-	}
-
-	// Through the step that wrote the summary: every message of the log is
-	// older than it, including one the projection leaves out.
-	if _, err := l.log.Append(session.HistoryEvicted, session.EvictionData{
-		FromSeq: 1, ThroughSeq: step.Seq, OmittedMessages: report.Messages, Notice: notice, Summary: true,
-	}); err != nil {
-		return report, out, err
-	}
-	if err := l.reopenFrame(); err != nil {
 		return report, out, err
 	}
 	return report, out, l.endTurn()
+}
+
+// autoSummarize replaces the conversation with a summary when it has nearly
+// filled the window, and reports whether it took a step of the turn to try.
+//
+// It runs between steps, when every call has its result. User messages nothing
+// has answered yet stay as they are, after the summary; a prompt the turn is
+// already working on is covered by it, and quoted.
+//
+// A summary that cannot be used never costs the turn: it is off until the next
+// one, and the history is shortened and evicted as it would have been. Only a
+// cancelled context or a log that refuses the step's end is an error.
+func (l *Loop) autoSummarize(ctx context.Context, out *Outcome) (stepped bool, err error) {
+	// The last step a turn may take is for the work, not for making room.
+	if !l.cfg.AutoSummarize || l.autoSummaryOff || len(l.openCalls) > 0 || out.BudgetSpent+1 >= l.cfg.MaxSteps {
+		return false, nil
+	}
+	spans, through, err := l.summaryDue(ctx)
+	if err != nil || len(spans) == 0 {
+		return false, err
+	}
+	if CheckSpendBreaker(l.cfg.SpendConfigDir, l.sessionID) != nil {
+		// The step that follows makes the same check and ends the turn on it.
+		return false, nil
+	}
+
+	_, err = l.summaryStep(ctx, out, spans, through, true, func(n int, summary string) string {
+		notice := summaryNotice("automatically because the context window was nearly full", n, summary)
+		if l.promptSeq <= through {
+			notice += promptQuote(l.prompt)
+		}
+		return notice
+	})
+	if l.stepOpen {
+		stepped = true
+		if endErr := l.endStep(); endErr != nil {
+			return stepped, errors.Join(err, endErr)
+		}
+	}
+	if ctx.Err() != nil {
+		return stepped, ctx.Err()
+	}
+	if err != nil {
+		l.autoSummaryOff = true
+		out.AutoSummaryFailed = boundField(err.Error())
+		return stepped, nil
+	}
+	out.AutoSummaries++
+	// What these remember having returned is no longer in front of the model, and
+	// the summary tells it to look again.
+	l.repeats.Reset()
+	clear(l.progress.seen)
+	l.pendingShown = nil
+	return true, nil
+}
+
+// summaryDue is the messages an automatic summary would stand for now and the
+// last event it covers, or none when it is not time for one.
+func (l *Loop) summaryDue(ctx context.Context) ([]session.MessageSpan, int, error) {
+	messages, err := l.log.DeriveMessagesView()
+	if err != nil {
+		return nil, 0, err
+	}
+	prepared, err := l.prepareHistoryContext(ctx, messages)
+	if err != nil {
+		return nil, 0, err
+	}
+	schemas := l.wireSchemas()
+	target, err := l.budgetTarget(ctx, schemas)
+	if err != nil {
+		return nil, 0, err
+	}
+	budget := l.budgetFor(ctx)
+	threshold := budget.Threshold()
+	mark := int(int64(threshold) * autoSummaryNum / autoSummaryDen)
+	if l.calib.Calibrated(l.tokenCache.CountRequestTokensFor(l.cfg.SystemPrompt, schemas, prepared.messages, target)) <= mark {
+		return nil, 0, nil
+	}
+	// A server that clears old tool results itself makes that room for free.
+	if ServerSideClearing(l.cfg.Provider, schemas) &&
+		l.calib.Calibrated(estimateAfterServerClearingFor(l.cfg.SystemPrompt, schemas, prepared.messages, target, &l.tokenCache)) <= mark {
+		return nil, 0, nil
+	}
+
+	through := l.log.SummaryBound()
+	spans, err := l.log.DeriveMessageSpans()
+	if err != nil {
+		return nil, 0, err
+	}
+	fresh := 0
+	covered := spans[:0]
+	for _, s := range spans {
+		if !s.IsEvictionNotice && s.FromSeq > through {
+			continue
+		}
+		covered = append(covered, s)
+		if !s.IsSummary {
+			fresh += countMessageBlocks(s.Message, target, nil)
+		}
+	}
+	switch fresh = l.calib.Calibrated(fresh); {
+	case fresh >= threshold/autoSummaryRoomy:
+		return covered, through, nil
+	case fresh < threshold/autoSummaryCramped:
+		return nil, 0, nil
+	}
+	plan, err := l.planShortening(prepared.messages, schemas, budget, target)
+	if err != nil || !plan.Insufficient {
+		return nil, 0, err
+	}
+	return covered, through, nil
+}
+
+// summaryStep asks for the summary in one step of the open turn and puts it in
+// place of covered, the messages up to the event through (0 for all of them).
+//
+// The conversation goes out as a turn would send it, with the same system prompt
+// and tools, so a provider's prompt cache still serves it and signed reasoning
+// is replayed behind the prefix it was signed under. Tool calls are off, and one
+// instruction follows. A history over budget has its tool results shortened as any
+// turn's has, and loses exchanges only if it would not fit the window without. The llm/request waterfall does not run: its listeners shape the turns of
+// the conversation, and this request is about it.
+//
+// An error leaves the conversation as it was. The step may still be open then,
+// for the caller to close.
+func (l *Loop) summaryStep(ctx context.Context, out *Outcome, covered []session.MessageSpan, through int, auto bool,
+	notice func(omitted int, summary string) string) (report SummaryReport, err error) {
+	for _, s := range covered {
+		if s.IsEvictionNotice {
+			report.Messages += s.EvictedCount
+		} else {
+			report.Messages++
+		}
+	}
+
+	step, err := l.log.Append(session.StepStart, session.StepStartData{Summarizing: true})
+	if err != nil {
+		return report, err
+	}
+	l.stepOpen, l.spent = true, session.StepEndData{NoResponse: true}
+	if through == 0 {
+		// Every message of the log is older than the step, including one the
+		// projection leaves out.
+		through = step.Seq
+	}
+
+	request, before, err := l.summaryRequest(ctx)
+	if err != nil {
+		return report, err
+	}
+	response, err := l.stream(ctx, request, func(llm.Chunk) error { return nil })
+	if hasUsage(response.Usage) || err == nil {
+		l.recordUsage(out, step.Step, response.Usage)
+	}
+	if err != nil {
+		return report, err
+	}
+	if report.Text, err = summaryText(request, response); err != nil {
+		return report, err
+	}
+
+	// Sized before anything is written, in the form the log will hold it.
+	text := l.log.Scrubbed(notice(report.Messages, report.Text))
+	after := []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: text}}}}
+	kept, err := l.log.DeriveMessageSpans()
+	if err != nil {
+		return report, err
+	}
+	for _, s := range kept {
+		if !s.IsEvictionNotice && s.FromSeq > through {
+			after = append(after, s.Message)
+		}
+	}
+	fixed := l.requestTokens(nil)
+	report.Request = l.requestTokens(after)
+	report.Before, report.After = before-fixed, report.Request-fixed
+	if report.After >= report.Before {
+		return report, fmt.Errorf("the summary is no smaller than the conversation (about %d tokens against %d), so the conversation was kept",
+			report.After, report.Before)
+	}
+
+	if _, err := l.log.Append(session.HistoryEvicted, session.EvictionData{
+		FromSeq: 1, ThroughSeq: through, OmittedMessages: report.Messages, Notice: text, Summary: true,
+		Auto: auto, BeforeTokens: report.Before, AfterTokens: report.After,
+	}); err != nil {
+		return report, err
+	}
+	if err := l.reopenFrame(); err != nil {
+		return report, err
+	}
+	return report, l.endStep()
 }
 
 // summaryRequest is the request that asks for the summary, and the estimated
@@ -165,7 +350,9 @@ func (l *Loop) summaryRequest(ctx context.Context) (llm.Request, int, error) {
 		return llm.Request{}, 0, err
 	}
 	before := l.requestTokens(messages)
+	l.summarizing = true
 	prepared, _, err := l.compactPrepared(ctx, messages)
+	l.summarizing = false
 	if err != nil {
 		return llm.Request{}, 0, err
 	}
@@ -268,9 +455,9 @@ func (l *Loop) reopenFrame() error {
 	if system == "" {
 		system = frame.System
 	}
-	tools := l.declarableSchemas()
+	declared := l.declarableSchemas()
 	if _, err := l.log.Append(session.WireFrame, session.FrameData{
-		System: system, Tools: sortedTools(tools), Why: session.WhySummarized, Hosted: l.hostedFrame(tools),
+		System: system, Tools: sortedTools(declared), Why: session.WhySummarized, Hosted: l.hostedFrame(declared),
 	}); err != nil {
 		return err
 	}

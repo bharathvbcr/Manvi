@@ -497,10 +497,25 @@ type (
 		// Summary is true when Notice is a model-written summary that stands
 		// for the whole conversation before it, rather than a marker saying
 		// something was dropped. Such a record covers every message the log
-		// held (Append refuses one that does not), so nothing before it is
-		// still replayed: reasoning signed after it was signed behind the
-		// summary and stays valid.
+		// held but user messages nothing had answered yet (Append refuses one
+		// that does not), so nothing before it is still replayed: reasoning
+		// signed after it was signed behind the summary and stays valid.
 		Summary bool `json:"summary,omitempty"`
+		// Auto is true for a summary the harness asked for because the window
+		// was filling up, and false for one the operator asked for.
+		Auto bool `json:"auto,omitempty"`
+		// BeforeTokens and AfterTokens are the estimated size of the
+		// conversation before and after a summary, without the system prompt
+		// and tools.
+		BeforeTokens int `json:"before_tokens,omitempty"`
+		AfterTokens  int `json:"after_tokens,omitempty"`
+	}
+
+	// StepStartData says what a step is for. Most steps carry none.
+	StepStartData struct {
+		// Summarizing marks a step that asks for a summary of the conversation
+		// rather than the next move in it.
+		Summarizing bool `json:"summarizing,omitempty"`
 	}
 )
 
@@ -1731,13 +1746,34 @@ func (l *Log) checkCompactionLocked(c CompactionData) error {
 	return nil
 }
 
+// SummaryBound is the sequence number of the last event an automatic summary has
+// to cover: everything up to the last thing that is not a user message. The user
+// messages after it are ones nothing has answered, and they can follow a summary
+// as they were written. It is 0 for a log with nothing but those.
+func (l *Log) SummaryBound() int {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	for i := len(l.entries) - 1; i >= 0; i-- {
+		switch l.entries[i].typ {
+		case AssistantMessage, WireNotice, ToolResult:
+			return l.entries[i].seq
+		}
+	}
+	return 0
+}
+
 // checkSummaryLocked refuses a summary that leaves a message of the log outside
 // its range: the projection treats a summary as the start of the history, so a
-// message it does not stand for would be replayed around it. Caller holds l.mu.
+// message it does not stand for would be replayed around it. A user message after
+// the range is the exception. Nothing was signed behind it, so it may follow the
+// summary (see SummaryBound). Caller holds l.mu.
 func (l *Log) checkSummaryLocked(data EvictionData) error {
 	for _, entry := range l.entries {
 		switch entry.typ {
 		case UserMessage, AssistantMessage, WireNotice, ToolResult:
+			if entry.typ == UserMessage && entry.seq > data.ThroughSeq {
+				continue
+			}
 			if entry.seq < data.FromSeq || entry.seq > data.ThroughSeq {
 				return fmt.Errorf("session: summary of [%d,%d] does not cover event %d", data.FromSeq, data.ThroughSeq, entry.seq)
 			}

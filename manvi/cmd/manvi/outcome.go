@@ -171,6 +171,14 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 				flags.LLMLocalMaxOutputTokens),
 		})
 	}
+	// The turn went on without it, but it was paid for, and what followed was
+	// shortened or dropped instead.
+	if o.AutoSummaryFailed != "" {
+		out = append(out, outcomeNotice{
+			Text: "the context window was nearly full and the automatic summary could not be used: " + o.AutoSummaryFailed +
+				" — /compact asks for one again, harness.auto_compact=false turns this off",
+		})
+	}
 	// History no longer fits and compaction has nothing left to give. Ahead of
 	// the compensations below because it predicts the next turn as much as it
 	// describes this one.

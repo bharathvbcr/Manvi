@@ -381,10 +381,37 @@ func Project(e session.Event) []Event {
 			Text:  "compacting context",
 		})
 
+	case session.StepStart:
+		var data session.StepStartData
+		if len(e.Data) > 0 {
+			if err := json.Unmarshal(e.Data, &data); err != nil {
+				return []Event{decodeFailure(e, err)}
+			}
+		}
+		if !data.Summarizing {
+			return nil
+		}
+		// Before the request, which streams nothing to show while it runs.
+		return []Event{{
+			Kind:  KindStatus,
+			At:    e.At,
+			Phase: "compacting",
+			Text:  "summarizing the conversation to free context",
+		}}
+
 	case session.HistoryEvicted:
 		var data session.EvictionData
 		if err := json.Unmarshal(e.Data, &data); err != nil {
 			return []Event{decodeFailure(e, err)}
+		}
+		if data.Summary && data.Auto {
+			// Said in the transcript, not only as a passing status: from here on
+			// the model works from the summary. /compact prints its own account.
+			base.Kind = KindNotice
+			base.Text = fmt.Sprintf("context was nearly full, so the conversation was summarized automatically: "+
+				"%d message(s), about %d tokens, are now about %d",
+				data.OmittedMessages, data.BeforeTokens, data.AfterTokens)
+			return append(diagnostic(e, base, data), base)
 		}
 		return append(diagnostic(e, base, data), Event{
 			Kind:  KindStatus,

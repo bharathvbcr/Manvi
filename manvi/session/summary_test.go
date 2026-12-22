@@ -144,3 +144,57 @@ func TestASummarizedFrameResetsWhatTheModelWasTold(t *testing.T) {
 		}
 	}
 }
+
+// TestAPromptNothingAnsweredMayFollowASummary: an automatic summary runs with
+// the next prompt already in the log. Nothing was signed behind it, so it stays
+// where it is, live and after a resume.
+func TestAPromptNothingAnsweredMayFollowASummary(t *testing.T) {
+	l := NewLog()
+	if got := l.SummaryBound(); got != 0 {
+		t.Errorf("SummaryBound of an empty log = %d", got)
+	}
+	appendMessage(t, l, UserMessage, llm.TextBlock{Text: "a"})
+	if got := l.SummaryBound(); got != 0 {
+		t.Errorf("SummaryBound with only a prompt = %d, want 0", got)
+	}
+	last := appendMessage(t, l, AssistantMessage, signed("old"), llm.TextBlock{Text: "b"})
+	appendMessage(t, l, UserMessage, llm.TextBlock{Text: "c"})
+	if got := l.SummaryBound(); got != last.Seq {
+		t.Fatalf("SummaryBound = %d, want the reply at %d", got, last.Seq)
+	}
+	mustAppend(t, l, HistoryEvicted, EvictionData{FromSeq: 1, ThroughSeq: last.Seq, OmittedMessages: 2, Notice: "s", Summary: true, Auto: true})
+	appendMessage(t, l, AssistantMessage, signed("new"), llm.TextBlock{Text: "d"})
+	restored, err := RestoreLog(l.Events())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, log := range map[string]*Log{"live": l, "restored": restored} {
+		if got := messageTexts(t, log); got != "s|c|d" {
+			t.Errorf("%s: history = %q, want s|c|d", name, got)
+		}
+		msgs, err := log.DeriveMessages()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, drops, err := log.StripStale(msgs); err != nil || len(drops) != 0 {
+			t.Errorf("%s: drops = %+v, err = %v", name, drops, err)
+		}
+	}
+}
+
+// TestASecretInASummaryIsScrubbedOnRestore: a summary is model-written text kept
+// outside any message, and it can repeat what the conversation held.
+func TestASecretInASummaryIsScrubbedOnRestore(t *testing.T) {
+	const secret = "hunter2-very-secret-value"
+	l := NewLog()
+	appendMessage(t, l, UserMessage, llm.TextBlock{Text: "a"})
+	last := appendMessage(t, l, AssistantMessage, llm.TextBlock{Text: "b"})
+	mustAppend(t, l, HistoryEvicted, EvictionData{FromSeq: 1, ThroughSeq: last.Seq, OmittedMessages: 2, Notice: "the key is " + secret, Summary: true})
+	restored, err := RestoreSensitiveLog(l.Events(), func(s string) string { return strings.ReplaceAll(s, secret, "[REDACTED]") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := messageTexts(t, restored); got != "the key is [REDACTED]" {
+		t.Errorf("history = %q", got)
+	}
+}

@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -122,5 +124,99 @@ func TestCompactRefusesArgumentsWithoutNamingAMissingCLICommand(t *testing.T) {
 	}
 	if text := transcript(sink); !strings.Contains(text, "/compact takes no arguments") || strings.Contains(text, "manvi compact") {
 		t.Fatalf("transcript = %q", text)
+	}
+}
+
+// TestAFullWindowIsSummarizedWithoutBeingAsked drives two prompts through the
+// host with a reply between them that nearly fills the window, with the setting
+// at its default and turned off.
+func TestAFullWindowIsSummarizedWithoutBeingAsked(t *testing.T) {
+	for _, tc := range []struct {
+		setting string
+		asked   int
+	}{{"", 3}, {"false", 2}} {
+		t.Run("auto_compact="+tc.setting, func(t *testing.T) {
+			say := func(text string) replay.Turn {
+				return replay.Turn{
+					Message:    llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock{Text: text}}},
+					StopReason: llm.StopEndTurn, Usage: llm.Usage{OutputTokens: 5},
+				}
+			}
+			p := replay.New(replay.Fixture{
+				Provider: "replay",
+				Capabilities: []llm.Capability{{
+					Provider: "replay", Model: "m", ContextWindow: 65536, MaxOutputTokens: 16384, SupportsTools: true, SupportsStreaming: true,
+				}},
+				Turns: []replay.Turn{say(strings.Repeat("a long answer about the parser. ", 7000)), say(compactSummaryText), say("continuing")},
+			})
+			h := tuiTurnHostWithProvider(t, p, "m", nil)
+			if tc.setting != "" {
+				if err := h.reg.Set(flags.Human, autoCompactKey, tc.setting); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sink := &capturingSink{}
+			h.sinks = func(string) ui.Sink { return sink }
+			for _, prompt := range []string{"port the parser", "go on"} {
+				if err := h.Submit(t.Context(), "S1", prompt); err != nil {
+					t.Fatalf("Submit %q: %v", prompt, err)
+				}
+			}
+			if got := len(p.Requests()); got != tc.asked {
+				t.Fatalf("the model was asked %d time(s), want %d", got, tc.asked)
+			}
+			if tc.asked == 3 {
+				last := p.Requests()[2]
+				if text := last.Messages[0].Text(); !strings.Contains(text, compactSummaryText) || !strings.Contains(text, "go on") || strings.Contains(text, "a long answer") {
+					t.Errorf("the turn went on with %.300q", text)
+				}
+			}
+		})
+	}
+}
+
+func TestTheRepositoryCannotSetAutoCompact(t *testing.T) {
+	matched := false
+	for _, rule := range operatorScopeRules {
+		if rule.matches(autoCompactKey) {
+			matched = true
+			if err := rule.refusal("config.yaml", []string{autoCompactKey}); !strings.Contains(err.Error(), "summary") {
+				t.Errorf("refusal = %v", err)
+			}
+			break
+		}
+	}
+	if !matched {
+		t.Error("harness.auto_compact is documented as operator scope and no rule holds it there")
+	}
+}
+
+// TestEveryManviSettingLoadsFromItsEnvironmentVariable: the registry reads the
+// environment before Manvi defines its own settings, and refused the variable of
+// one it had not been told about. MANVI_HARNESS_AUTO_COMPACT=false, the
+// documented way to turn this off, stopped the program at startup.
+func TestEveryManviSettingLoadsFromItsEnvironmentVariable(t *testing.T) {
+	for _, def := range harnessFlagDefs() {
+		t.Run(def.Key, func(t *testing.T) {
+			t.Setenv(flags.EnvKey(def.Key), def.Default)
+			if _, err := newRegistry(""); err != nil {
+				t.Errorf("newRegistry: %v", err)
+			}
+		})
+	}
+	t.Setenv("MANVI_HARNESS_AUTO_COMPACT", "false")
+	reg, err := newRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if autoCompact(reg) {
+		t.Error("MANVI_HARNESS_AUTO_COMPACT=false left automatic compaction on")
+	}
+	bench, err := harnessrun.BuildFlagRegistry(nil)
+	if err != nil {
+		t.Fatalf("the shared registry builder refused it: %v", err)
+	}
+	if autoCompact(bench) {
+		t.Error("the shared registry builder ignored it")
 	}
 }

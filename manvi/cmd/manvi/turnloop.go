@@ -33,6 +33,9 @@ type turnFace struct {
 	// chatOnly offers the model no tools. The zero value keeps a child
 	// tool-capable. A chat-only parent has no schemas, so it cannot spawn.
 	chatOnly bool
+	// autoCompact summarizes the conversation when it nearly fills the window;
+	// see autoCompact.
+	autoCompact bool
 }
 
 // turnDeps is what every face supplies the same way.
@@ -67,6 +70,7 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 		ReadOnly:       face.readOnly,
 		ChatOnly:       face.chatOnly,
 		EndOfTurnCheck: face.check != nil,
+		AutoCompact:    face.autoCompact,
 		AttachBus: func(loopBus *bus.Bus) error {
 			if err := attachSensor(loopBus, face.check); err != nil {
 				return fmt.Errorf("the end-of-turn check could not be attached: %w", err)
@@ -91,6 +95,13 @@ func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
 
 func stepPrice(provider llm.Provider, model string) func(llm.Usage) (int64, error) {
 	return harnessrun.StepPrice(provider, model)
+}
+
+// autoCompact reads harness.auto_compact. A registry that cannot answer, which
+// only one built without harnessFlagDefs can be, leaves it off: it spends money.
+func autoCompact(reg *flags.Registry) bool {
+	on, _, err := reg.Bool(autoCompactKey)
+	return err == nil && on
 }
 
 func maxSteps(reg *flags.Registry) int {
