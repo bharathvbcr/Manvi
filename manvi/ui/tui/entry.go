@@ -671,7 +671,6 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 				addWrapped(omittedMarker(rest), th.Subtle())
 			}
 		}
-		}
 
 	case ui.KindToolStart:
 		// A call still running. Once its result arrives this row is the

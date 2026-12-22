@@ -84,6 +84,8 @@ var uiCommands = []CommandSpec{
 		ArgPolicy: ArgsCustom,
 		Summary:   "view a workspace file or artifact",
 		Detail:    "Open a workspace file in the modal file viewer. Optional :LINE jumps to that line (alias: /open).",
+	},
+	{
 		Name:      "commands",
 		ArgPolicy: ArgsNone,
 		Summary:   "browse and copy shell commands",

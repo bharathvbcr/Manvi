@@ -179,7 +179,7 @@ func TestNewTurnLoopSkipsClaimVerifyWhenVerifierNil(t *testing.T) {
 		t.Fatal("expected ClaimVerifier() == nil by default")
 	}
 
-	loop, err := NewTurnLoop(TurnFace{MaxSteps: 3}, TurnDeps{
+	loop, err := NewTurnLoop(context.Background(), TurnFace{MaxSteps: 3}, TurnDeps{
 		Provider: provider,
 		Models:   models,
 		Model:    "m",

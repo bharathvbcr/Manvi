@@ -90,6 +90,7 @@ var catalogue = llm.Catalogue{
 
 // served is the catalogue above and whatever a host declared (DeclareModel).
 var served = &llm.Served{Adapter: Name, Shipped: catalogue}
+
 // prices are first-party xAI API rates in nano-USD per token ($1/MTok = 1000).
 var prices = map[string]budget.Prices{
 	"grok-4.6":                     flatPrice(3_000, 15_000, 750),
