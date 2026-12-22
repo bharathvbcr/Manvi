@@ -1,7 +1,5 @@
 package tui
 
-import "github.com/bharathvbcr/Manvi/manvi/ui"
-
 // Cmd is a bound command: what a key means once focus and mode are known.
 type Cmd int
 
@@ -944,9 +942,9 @@ func (a *App) setMultiline(on bool) {
 	}
 	v.Prompt.Multiline = on
 	if v.Prompt.Multiline {
-		a.setNotice("multiline "+ui.OnOff(true)+" — enter inserts a newline, alt+enter / ctrl+j sends", StatusInfo)
+		a.setNotice("multiline on", StatusInfo)
 	} else {
-		a.setNotice("multiline "+ui.OnOff(false)+" — enter sends, alt+enter inserts a newline", StatusInfo)
+		a.setNotice("multiline off", StatusInfo)
 	}
 }
 
@@ -964,10 +962,10 @@ func (a *App) setStackWork(on bool) {
 		return
 	}
 	if v.Scroll.SetStackWork(on) {
-		a.setNotice("work capsules stacked (Ctrl+O expands all)", StatusInfo)
+		a.setNotice("work: stacked", StatusInfo)
 		return
 	}
-	a.setNotice("full verbose work stream (Ctrl+O stacks capsules)", StatusInfo)
+	a.setNotice("work: expanded", StatusInfo)
 }
 
 func (a *App) toggleTranscriptVerbosity() {
@@ -988,10 +986,10 @@ func (a *App) setTranscriptVerbosity(verbose bool) {
 		target = VerbosityVerbose
 	}
 	if v.Scroll.SetVerbosity(target) == VerbosityVerbose {
-		a.setNotice("transcript verbosity: verbose (showing routine notices)", StatusInfo)
+		a.setNotice("transcript: verbose", StatusInfo)
 		return
 	}
-	a.setNotice("transcript verbosity: quiet (hiding routine notices)", StatusInfo)
+	a.setNotice("transcript: quiet", StatusInfo)
 }
 
 func (a *App) launchExternalEditor() []Effect {
