@@ -266,7 +266,7 @@ func TestClipboardSSHRemoteDetection(t *testing.T) {
 }
 
 func TestClipboardResolveHardenedPATH(t *testing.T) {
-	allTools := []string{"pbcopy", "pbpaste", "wl-copy", "wl-paste", "xclip", "xsel", "clip.exe"}
+	allTools := []string{"pbcopy", "pbpaste", "wl-copy", "wl-paste", "xclip", "xsel"}
 
 	t.Run("disallowed binary names are rejected", func(t *testing.T) {
 		safeBin := t.TempDir()
@@ -533,75 +533,86 @@ func TestClipboardHeadlessLinuxSkipsX11AndWayland(t *testing.T) {
 	t.Chdir(workDir)
 
 	marker := filepath.Join(safeBin, "spawned")
-	for _, tool := range []string{"wl-copy", "wl-paste", "xclip", "xsel", "clip.exe"} {
+	for _, tool := range []string{"wl-copy", "wl-paste", "xclip", "xsel"} {
 		writeExecScript(t, filepath.Join(safeBin, tool), "#!/bin/sh\ntouch '"+marker+"'\nexit 0\n")
 	}
 
 	headlessEnv := envFromMap(map[string]string{"PATH": safeBin})
 	if _, err := writeNativeClipboard(context.Background(), "hello", headlessEnv); err == nil {
-		t.Fatal("writeNativeClipboard succeeded on headless Linux without display or WSL")
+		t.Fatal("writeNativeClipboard succeeded on headless Linux without display")
 	}
 	if _, err := readNativeClipboard(context.Background(), headlessEnv); err == nil {
 		t.Fatal("readNativeClipboard succeeded on headless Linux without display")
 	}
 	if _, err := os.Stat(marker); err == nil {
-		t.Fatal("headless Linux spawned a clipboard subprocess despite missing display/WSL env")
+		t.Fatal("headless Linux spawned a clipboard subprocess despite missing display env")
 	}
 }
 
-func TestClipboardWindowsAndWSLBackends(t *testing.T) {
-	winWrite := clipboardBackendsForOS("windows", true)
-	if len(winWrite) != 1 || winWrite[0].name != "clip.exe" {
-		t.Fatalf("windows write backends = %+v, want [clip.exe]", winWrite)
-	}
-	if winRead := clipboardBackendsForOS("windows", false); len(winRead) != 0 {
-		t.Fatalf("windows read backends = %+v, want nil", winRead)
-	}
-	if !isAllowedClipboardTool("clip.exe") {
-		t.Fatal("clip.exe must be allowlisted")
-	}
-
-	if runtime.GOOS != "linux" {
-		return
-	}
-	for _, envKey := range []string{"WSL_DISTRO_NAME", "WSL_INTEROP"} {
-		t.Run(envKey, func(t *testing.T) {
-			workDir := t.TempDir()
-			safeBin := t.TempDir()
-			t.Chdir(workDir)
-			t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret-wsl")
-
-			plantedMarker := filepath.Join(workDir, "planted-clip-ran")
-			writeExecScript(t, filepath.Join(workDir, "clip.exe"), "#!/bin/sh\ntouch '"+plantedMarker+"'\nexit 0\n")
-
-			captured := filepath.Join(safeBin, "wsl-captured.txt")
-			leaked := filepath.Join(safeBin, "wsl-leaked.txt")
-			writeExecScript(t, filepath.Join(safeBin, "clip.exe"), "#!/bin/sh\n"+
-				"if [ -n \"$ANTHROPIC_API_KEY\" ]; then echo \"$ANTHROPIC_API_KEY\" > '"+leaked+"'; fi\n"+
-				"cat > '"+captured+"'\n")
-
-			pathEnv := strings.Join([]string{".", workDir, safeBin}, string(os.PathListSeparator))
-			backend, err := writeNativeClipboard(context.Background(), "wsl clip text", envFromMap(map[string]string{
-				"PATH": pathEnv,
-				envKey: "Ubuntu",
-			}))
-			if err != nil {
-				t.Fatalf("writeNativeClipboard under %s failed: %v", envKey, err)
-			}
-			if backend != "clip.exe" {
-				t.Fatalf("backend = %q, want clip.exe", backend)
-			}
-			got, err := os.ReadFile(captured) // #nosec G304 -- test fixture output under t.TempDir
-			if err != nil || string(got) != "wsl clip text" {
-				t.Fatalf("captured = %q (err=%v), want %q", string(got), err, "wsl clip text")
-			}
-			if _, err := os.Stat(plantedMarker); err == nil {
-				t.Fatal("planted CWD clip.exe was executed")
-			}
-			if _, err := os.Stat(leaked); err == nil {
-				t.Fatal("provider secret leaked to clip.exe")
+// Windows and WSL without a display have no native backend, so a copy there is
+// an OSC 52 write. clip.exe is the obvious candidate and must stay out: its
+// documentation names no input encoding, UTF-8 arrives as the console code page,
+// and a UTF-16 byte-order mark is reported to land on the clipboard as U+FEFF.
+// Either way the copy is damaged while the notice says it worked.
+func TestClipboardWindowsAndWSLHaveNoNativeBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name, goos string
+		env        map[string]string
+	}{
+		{"windows", "windows", nil},
+		{"wsl distro", "linux", map[string]string{"WSL_DISTRO_NAME": "Ubuntu"}},
+		{"wsl interop", "linux", map[string]string{"WSL_INTEROP": "/run/WSL/8_interop"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, write := range []bool{true, false} {
+				for _, b := range clipboardBackendsForOS(tc.goos, write) {
+					if backendEligible(b, envFromMap(tc.env)) {
+						t.Errorf("write=%v uses %q, want no native backend", write, b.name)
+					}
+				}
 			}
 		})
+	}
+	if isAllowedClipboardTool("clip.exe") {
+		t.Error("clip.exe is allowlisted; its input encoding is undocumented")
+	}
+	// WSLg provides a display, and its tools take UTF-8.
+	wslg := envFromMap(map[string]string{"WSL_DISTRO_NAME": "Ubuntu", "WAYLAND_DISPLAY": "wayland-0", "DISPLAY": ":0"})
+	var names []string
+	for _, b := range clipboardBackendsForOS("linux", true) {
+		if backendEligible(b, wslg) {
+			names = append(names, b.name)
+		}
+	}
+	if got := strings.Join(names, " "); got != "wl-copy xclip xsel" {
+		t.Errorf("WSLg write backends = %q, want the Linux tools", got)
+	}
+}
+
+// The bytes a copy sends, on both routes, are the UTF-8 of the text and nothing
+// more: no byte-order mark, no code page.
+func TestClipboardSendsExactUTF8(t *testing.T) {
+	const text = "caf\u00e9 \u2192 \u2713 \u65e5\u672c \U0001F600 na\u00efve\n"
+
+	seq, copied, truncated, _ := osc52Encode(text, envFromMap(map[string]string{"WSL_DISTRO_NAME": "Ubuntu"}))
+	payload := strings.TrimSuffix(strings.TrimPrefix(seq, "\x1b]52;c;"), "\x07")
+	got, err := base64.StdEncoding.DecodeString(payload)
+	if err != nil || string(got) != text || copied != len(text) || truncated {
+		t.Errorf("OSC 52 carries %q (%d bytes, truncated=%v, err=%v), want %q", got, copied, truncated, err, text)
+	}
+
+	if runtime.GOOS == "windows" {
+		return // no native backend there, and no /bin/sh for the fixture
+	}
+	dir := t.TempDir()
+	captured := filepath.Join(dir, "captured")
+	tool := writeExecScript(t, filepath.Join(dir, "tool"), "#!/bin/sh\ncat > '"+captured+"'\n")
+	if err := runClipboardWrite(context.Background(), tool, text); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(captured) // #nosec G304 -- written by the fixture under t.TempDir
+	if err != nil || string(raw) != text {
+		t.Errorf("native tool received %q (err=%v), want %q", raw, err, text)
 	}
 }
 

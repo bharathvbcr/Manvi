@@ -21,7 +21,6 @@ type clipboardBackend struct {
 	args           []string
 	requireWayland bool
 	requireX11     bool
-	requireWSL     bool
 }
 
 type limitedBuffer struct {
@@ -51,10 +50,6 @@ var (
 		{name: "wl-copy", requireWayland: true},
 		{name: "xclip", args: []string{"-selection", "clipboard"}, requireX11: true},
 		{name: "xsel", args: []string{"--clipboard", "--input"}, requireX11: true},
-		{name: "clip.exe", requireWSL: true},
-	}
-	windowsWriteBackends = []clipboardBackend{
-		{name: "clip.exe"},
 	}
 	darwinReadBackends = []clipboardBackend{
 		{name: "pbpaste"},
@@ -210,19 +205,11 @@ func isRemoteSession(getenv func(string) string) bool {
 	return getenv("SSH_TTY") != "" || getenv("SSH_CONNECTION") != "" || getenv("SSH_CLIENT") != ""
 }
 
-// isWSL reports whether this process is running inside Windows Subsystem for Linux.
-func isWSL(getenv func(string) string) bool {
-	if getenv == nil {
-		getenv = os.Getenv
-	}
-	return getenv("WSL_DISTRO_NAME") != "" || getenv("WSL_INTEROP") != ""
-}
-
 // isAllowedClipboardTool reports whether name is one of the audited local
 // clipboard executables.
 func isAllowedClipboardTool(name string) bool {
 	switch name {
-	case "pbcopy", "pbpaste", "wl-copy", "wl-paste", "xclip", "xsel", "clip.exe":
+	case "pbcopy", "pbpaste", "wl-copy", "wl-paste", "xclip", "xsel":
 		return true
 	default:
 		return false
@@ -246,6 +233,11 @@ func clipboardBackends(write bool) []clipboardBackend {
 	return clipboardBackendsForOS(runtime.GOOS, write)
 }
 
+// clipboardBackendsForOS lists the native tools for goos, in order of
+// preference. Every write backend must take UTF-8 on stdin, because that is what
+// runClipboardWrite sends. Windows has none: clip.exe does not document its input
+// encoding, and decodes UTF-8 as the console code page, so accents arrive
+// damaged. A copy there, and in WSL without a display, goes out as OSC 52.
 func clipboardBackendsForOS(goos string, write bool) []clipboardBackend {
 	switch goos {
 	case "darwin":
@@ -258,11 +250,6 @@ func clipboardBackendsForOS(goos string, write bool) []clipboardBackend {
 			return linuxWriteBackends
 		}
 		return linuxReadBackends
-	case "windows":
-		if write {
-			return windowsWriteBackends
-		}
-		return nil
 	default:
 		return nil
 	}
@@ -273,9 +260,6 @@ func backendEligible(b clipboardBackend, getenv func(string) string) bool {
 		return false
 	}
 	if b.requireX11 && getenv("DISPLAY") == "" {
-		return false
-	}
-	if b.requireWSL && !isWSL(getenv) {
 		return false
 	}
 	return true
