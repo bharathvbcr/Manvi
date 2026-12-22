@@ -60,6 +60,15 @@ func newFileViewTestApp(t *testing.T, h *fileViewTestHost) *App {
 	return a
 }
 
+func mustCurrentView(t *testing.T, a *App) *AgentView {
+	t.Helper()
+	v := a.Current()
+	if v == nil {
+		t.Fatal("App.Current returned nil")
+	}
+	return v
+}
+
 func mustFileView(t *testing.T, a *App) *FileViewState {
 	t.Helper()
 	if a.overlay == nil || a.overlay.Kind != OverlayFileView {
@@ -363,7 +372,7 @@ func TestFileViewDirectOpenFromScrollbackAndVerbosityPreserved(t *testing.T) {
 		},
 	}
 	a := newFileViewTestApp(t, h)
-	v := a.Current()
+	v := mustCurrentView(t, a)
 	v.Apply(ui.Event{
 		Kind:      ui.KindToolStart,
 		Tool:      "devcouncil_read_file",
@@ -427,7 +436,7 @@ func TestFileViewDirectOpenFromInspectorTabDiffs(t *testing.T) {
 		},
 	}
 	a := newFileViewTestApp(t, h)
-	v := a.Current()
+	v := mustCurrentView(t, a)
 	v.Apply(ui.Event{
 		Kind:      ui.KindToolStart,
 		Tool:      "devcouncil_patch_file",
