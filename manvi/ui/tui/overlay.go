@@ -1204,8 +1204,7 @@ func (a *App) acceptOverlay() []Effect {
 		return nil
 	case OverlayCopy:
 		a.overlay = nil
-		a.setNotice("copied "+item.Label+" ("+sizeLabel(len(item.Value))+")", StatusInfo)
-		return []Effect{EffectCopy{Text: item.Value}}
+		return []Effect{EffectCopy{Text: item.Value, Label: item.Label}}
 	case OverlayHistory:
 		a.overlay = nil
 		if v := a.Current(); v != nil {

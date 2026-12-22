@@ -263,6 +263,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] A code block holding shorter fences is no longer cut at the first of them in the TUI, on screen or when copied.
 - [cli] Transcript search now reveals hidden command options in compact mode. Closing a work section folds open output and keeps keyboard focus on a visible row. Narrow panes preserve both warning counts, and bracketed error messages remain readable.
 - [cli, serve] Hosted web search no longer invalidates earlier Claude thinking, which Opus 5.6 and Sonnet 5.6 refuse with a 400. A chat-only turn keeps the search tool declared under `tool_choice: none`, a paused search is replayed as it was sent, and turning search on or off strips the earlier signed reasoning. If the API still refuses a thinking block as bound to a different conversation, Manvi records it, strips the earlier reasoning and sends the request once more instead of failing on every later turn.
+- [cli] TUI clipboard copy notices now report actual native or OSC 52 outcomes asynchronously via ActionCopyResult instead of showing pre-execution confirmations. OSC 52 writes stay within 100,000 encoded bytes across direct, tmux, and GNU screen terminals, report write/paused errors and tmux passthrough caveats without invalidating the painter, and native clipboard detection now guards X11 with DISPLAY, detects SSH_CLIENT, and supports Windows and WSL clip.exe.
 
 ---
 

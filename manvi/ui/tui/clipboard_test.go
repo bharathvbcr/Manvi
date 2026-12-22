@@ -3,11 +3,15 @@ package tui
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"unicode/utf8"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 func envFromMap(vals map[string]string) func(string) string {
@@ -91,13 +95,17 @@ func TestOSC52SequenceModesAndTruncation(t *testing.T) {
 		}
 	})
 
-	t.Run("screen DCS splits 96KB payload into bounded chunks", func(t *testing.T) {
-		payload := strings.Repeat("S", osc52Limit)
-		seq, trunc := osc52Sequence(payload, envFromMap(map[string]string{
+	t.Run("screen DCS splits max payload into bounded chunks within 100KB", func(t *testing.T) {
+		screenEnv := envFromMap(map[string]string{
 			"STY": "1234.pts-0.host",
-		}))
+		})
+		payload := strings.Repeat("S", osc52RawLimit(screenEnv))
+		seq, trunc := osc52Sequence(payload, screenEnv)
 		if trunc {
-			t.Fatal("exact 96KB payload should not report truncated")
+			t.Fatal("exact screen raw-limit payload should not report truncated")
+		}
+		if len(seq) > osc52MaxEncodedBytes {
+			t.Fatalf("screen encoded len = %d, want <= %d", len(seq), osc52MaxEncodedBytes)
 		}
 		var assembled strings.Builder
 		rest := seq
@@ -120,7 +128,7 @@ func TestOSC52SequenceModesAndTruncation(t *testing.T) {
 			chunks++
 		}
 		if chunks < 2 {
-			t.Fatalf("expected multi-chunk screen DCS output for 96KB, got %d chunks", chunks)
+			t.Fatalf("expected multi-chunk screen DCS output, got %d chunks", chunks)
 		}
 		raw := assembled.String()
 		if !strings.HasPrefix(raw, "\x1b]52;c;") || !strings.HasSuffix(raw, "\x07") {
@@ -136,11 +144,14 @@ func TestOSC52SequenceModesAndTruncation(t *testing.T) {
 		}
 	})
 
-	t.Run("96KB exact boundary is not truncated", func(t *testing.T) {
+	t.Run("exact osc52Limit boundary is not truncated and fits 100000 bytes", func(t *testing.T) {
 		exact := strings.Repeat("a", osc52Limit)
 		seq, trunc := osc52Sequence(exact, envFromMap(nil))
 		if trunc {
 			t.Fatalf("exact %d byte payload reported truncated", osc52Limit)
+		}
+		if len(seq) > osc52MaxEncodedBytes {
+			t.Fatalf("encoded length = %d, want <= %d", len(seq), osc52MaxEncodedBytes)
 		}
 		want := "\x1b]52;c;" + base64.StdEncoding.EncodeToString([]byte(exact)) + "\x07"
 		if seq != want {
@@ -148,29 +159,68 @@ func TestOSC52SequenceModesAndTruncation(t *testing.T) {
 		}
 	})
 
-	t.Run("over 96KB truncates to 96KB", func(t *testing.T) {
-		over := strings.Repeat("b", osc52Limit+500)
-		seq, trunc := osc52Sequence(over, envFromMap(nil))
-		if !trunc {
-			t.Fatal("expected truncated=true for payload over 96KB")
+	t.Run("oversized payload stays <= 100000 encoded bytes across direct, tmux, and screen", func(t *testing.T) {
+		over := "x" + strings.Repeat("🚀", osc52Limit/4+100)
+		modes := []struct {
+			name string
+			env  map[string]string
+		}{
+			{name: "direct", env: nil},
+			{name: "tmux", env: map[string]string{"TMUX": "/tmp/tmux-1000/default,1,0"}},
+			{name: "screen", env: map[string]string{"STY": "1234.pts-0.host"}},
 		}
-		b64 := strings.TrimSuffix(strings.TrimPrefix(seq, "\x1b]52;c;"), "\x07")
-		decoded, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			t.Fatalf("invalid base64: %v", err)
-		}
-		if len(decoded) != osc52Limit {
-			t.Fatalf("decoded length = %d, want %d", len(decoded), osc52Limit)
+		for _, m := range modes {
+			t.Run(m.name, func(t *testing.T) {
+				seq, trunc := osc52Sequence(over, envFromMap(m.env))
+				if !trunc {
+					t.Fatal("expected truncated=true for oversized payload")
+				}
+				if len(seq) > osc52MaxEncodedBytes {
+					t.Fatalf("encoded length = %d, want <= %d", len(seq), osc52MaxEncodedBytes)
+				}
+				var raw string
+				switch m.name {
+				case "tmux":
+					inner := strings.TrimSuffix(strings.TrimPrefix(seq, "\x1bPtmux;"), "\x1b\\")
+					raw = strings.ReplaceAll(inner, "\x1b\x1b", "\x1b")
+				case "screen":
+					var b strings.Builder
+					for rest := seq; len(rest) > 0; {
+						rest = strings.TrimPrefix(rest, "\x1bP")
+						end := strings.Index(rest, "\x1b\\")
+						if end < 0 {
+							t.Fatal("missing screen DCS terminator")
+						}
+						b.WriteString(rest[:end])
+						rest = rest[end+2:]
+					}
+					raw = b.String()
+				default:
+					raw = seq
+				}
+				b64 := strings.TrimSuffix(strings.TrimPrefix(raw, "\x1b]52;c;"), "\x07")
+				decoded, err := base64.StdEncoding.DecodeString(b64)
+				if err != nil {
+					t.Fatalf("invalid base64: %v", err)
+				}
+				if !utf8.Valid(decoded) {
+					t.Fatal("truncated payload broke UTF-8 rune boundary")
+				}
+				if !strings.HasPrefix(over, string(decoded)) {
+					t.Fatal("truncated decoded output is not a valid prefix of input")
+				}
+			})
 		}
 	})
 
 	t.Run("multibyte UTF-8 truncation does not split rune", func(t *testing.T) {
-		// 4-byte emoji repeated past 96KB; 98304 is divisible by 4, so prefix
-		// with 1 ASCII byte so the limit lands mid-rune.
 		payload := "x" + strings.Repeat("🚀", osc52Limit/4+10)
 		seq, trunc := osc52Sequence(payload, envFromMap(nil))
 		if !trunc {
 			t.Fatal("expected truncated=true")
+		}
+		if len(seq) > osc52MaxEncodedBytes {
+			t.Fatalf("encoded length = %d, want <= %d", len(seq), osc52MaxEncodedBytes)
 		}
 		b64 := strings.TrimSuffix(strings.TrimPrefix(seq, "\x1b]52;c;"), "\x07")
 		decoded, err := base64.StdEncoding.DecodeString(b64)
@@ -195,6 +245,7 @@ func TestClipboardSSHRemoteDetection(t *testing.T) {
 		{name: "local", env: map[string]string{}, want: false},
 		{name: "SSH_TTY", env: map[string]string{"SSH_TTY": "/dev/pts/1"}, want: true},
 		{name: "SSH_CONNECTION", env: map[string]string{"SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22"}, want: true},
+		{name: "SSH_CLIENT", env: map[string]string{"SSH_CLIENT": "10.0.0.1 1234 22"}, want: true},
 		{name: "both", env: map[string]string{"SSH_TTY": "/dev/pts/1", "SSH_CONNECTION": "10.0.0.1 1 10.0.0.2 2"}, want: true},
 	}
 	for _, tc := range cases {
@@ -215,7 +266,7 @@ func TestClipboardSSHRemoteDetection(t *testing.T) {
 }
 
 func TestClipboardResolveHardenedPATH(t *testing.T) {
-	allTools := []string{"pbcopy", "pbpaste", "wl-copy", "wl-paste", "xclip", "xsel"}
+	allTools := []string{"pbcopy", "pbpaste", "wl-copy", "wl-paste", "xclip", "xsel", "clip.exe"}
 
 	t.Run("disallowed binary names are rejected", func(t *testing.T) {
 		safeBin := t.TempDir()
@@ -375,7 +426,11 @@ func TestClipboardNativeExecutionIgnoresPlantedCWDAndWithholdsProviderEnv(t *tes
 	}
 
 	pathEnv := strings.Join([]string{".", workDir, safeBin}, string(os.PathListSeparator))
-	backend, err := writeNativeClipboard(context.Background(), "copied text", envFromMap(map[string]string{"PATH": pathEnv}))
+	envMap := map[string]string{"PATH": pathEnv}
+	if runtime.GOOS == "linux" {
+		envMap["DISPLAY"] = ":0"
+	}
+	backend, err := writeNativeClipboard(context.Background(), "copied text", envFromMap(envMap))
 	if err != nil {
 		t.Fatalf("writeNativeClipboard failed: %v", err)
 	}
@@ -387,7 +442,7 @@ func TestClipboardNativeExecutionIgnoresPlantedCWDAndWithholdsProviderEnv(t *tes
 		t.Fatalf("captured = %q (err=%v), want %q", string(gotBytes), err, "copied text")
 	}
 
-	gotRead, err := readNativeClipboard(context.Background(), envFromMap(map[string]string{"PATH": pathEnv}))
+	gotRead, err := readNativeClipboard(context.Background(), envFromMap(envMap))
 	if err != nil || gotRead != "from-clipboard" {
 		t.Fatalf("readNativeClipboard = (%q, %v), want (%q, nil)", gotRead, err, "from-clipboard")
 	}
@@ -423,7 +478,11 @@ func TestClipboardNativeReadSanitizesAndCapsSize(t *testing.T) {
 	}
 	writeExecScript(t, filepath.Join(safeBin, readTool), "#!/bin/sh\ncat '"+fixture+"'\n")
 
-	got, err := readNativeClipboard(context.Background(), envFromMap(map[string]string{"PATH": safeBin}))
+	readEnv := map[string]string{"PATH": safeBin}
+	if runtime.GOOS == "linux" {
+		readEnv["DISPLAY"] = ":0"
+	}
+	got, err := readNativeClipboard(context.Background(), envFromMap(readEnv))
 	if err != nil {
 		t.Fatalf("readNativeClipboard failed: %v", err)
 	}
@@ -463,4 +522,182 @@ func bytesRepeat(b byte, n int) []byte {
 		out[i] = b
 	}
 	return out
+}
+
+func TestClipboardHeadlessLinuxSkipsX11AndWayland(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("headless Linux display guard test is Linux-specific")
+	}
+	workDir := t.TempDir()
+	safeBin := t.TempDir()
+	t.Chdir(workDir)
+
+	marker := filepath.Join(safeBin, "spawned")
+	for _, tool := range []string{"wl-copy", "wl-paste", "xclip", "xsel", "clip.exe"} {
+		writeExecScript(t, filepath.Join(safeBin, tool), "#!/bin/sh\ntouch '"+marker+"'\nexit 0\n")
+	}
+
+	headlessEnv := envFromMap(map[string]string{"PATH": safeBin})
+	if _, err := writeNativeClipboard(context.Background(), "hello", headlessEnv); err == nil {
+		t.Fatal("writeNativeClipboard succeeded on headless Linux without display or WSL")
+	}
+	if _, err := readNativeClipboard(context.Background(), headlessEnv); err == nil {
+		t.Fatal("readNativeClipboard succeeded on headless Linux without display")
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("headless Linux spawned a clipboard subprocess despite missing display/WSL env")
+	}
+}
+
+func TestClipboardWindowsAndWSLBackends(t *testing.T) {
+	winWrite := clipboardBackendsForOS("windows", true)
+	if len(winWrite) != 1 || winWrite[0].name != "clip.exe" {
+		t.Fatalf("windows write backends = %+v, want [clip.exe]", winWrite)
+	}
+	if winRead := clipboardBackendsForOS("windows", false); len(winRead) != 0 {
+		t.Fatalf("windows read backends = %+v, want nil", winRead)
+	}
+	if !isAllowedClipboardTool("clip.exe") {
+		t.Fatal("clip.exe must be allowlisted")
+	}
+
+	if runtime.GOOS != "linux" {
+		return
+	}
+	for _, envKey := range []string{"WSL_DISTRO_NAME", "WSL_INTEROP"} {
+		t.Run(envKey, func(t *testing.T) {
+			workDir := t.TempDir()
+			safeBin := t.TempDir()
+			t.Chdir(workDir)
+			t.Setenv("ANTHROPIC_API_KEY", "sk-ant-secret-wsl")
+
+			plantedMarker := filepath.Join(workDir, "planted-clip-ran")
+			writeExecScript(t, filepath.Join(workDir, "clip.exe"), "#!/bin/sh\ntouch '"+plantedMarker+"'\nexit 0\n")
+
+			captured := filepath.Join(safeBin, "wsl-captured.txt")
+			leaked := filepath.Join(safeBin, "wsl-leaked.txt")
+			writeExecScript(t, filepath.Join(safeBin, "clip.exe"), "#!/bin/sh\n"+
+				"if [ -n \"$ANTHROPIC_API_KEY\" ]; then echo \"$ANTHROPIC_API_KEY\" > '"+leaked+"'; fi\n"+
+				"cat > '"+captured+"'\n")
+
+			pathEnv := strings.Join([]string{".", workDir, safeBin}, string(os.PathListSeparator))
+			backend, err := writeNativeClipboard(context.Background(), "wsl clip text", envFromMap(map[string]string{
+				"PATH": pathEnv,
+				envKey: "Ubuntu",
+			}))
+			if err != nil {
+				t.Fatalf("writeNativeClipboard under %s failed: %v", envKey, err)
+			}
+			if backend != "clip.exe" {
+				t.Fatalf("backend = %q, want clip.exe", backend)
+			}
+			got, err := os.ReadFile(captured) // #nosec G304 -- test fixture output under t.TempDir
+			if err != nil || string(got) != "wsl clip text" {
+				t.Fatalf("captured = %q (err=%v), want %q", string(got), err, "wsl clip text")
+			}
+			if _, err := os.Stat(plantedMarker); err == nil {
+				t.Fatal("planted CWD clip.exe was executed")
+			}
+			if _, err := os.Stat(leaked); err == nil {
+				t.Fatal("provider secret leaked to clip.exe")
+			}
+		})
+	}
+}
+
+func TestAppActionCopyResultNoticesAndNoOptimisticCopyNotice(t *testing.T) {
+	t.Run("ActionCopyResult formats info, warn, and error without polluting transcript", func(t *testing.T) {
+		a, _ := newTestApp()
+		beforeEntries := len(a.Current().Scroll.Entries())
+
+		a.Dispatch(ActionCopyResult{Label: "selection", Bytes: 42, Backend: "pbcopy"})
+		if msg, kind := a.Notice(); kind != StatusInfo || msg != "copied selection (42 B)" {
+			t.Fatalf("clean copy notice = (%q, %v), want (%q, StatusInfo)", msg, kind, "copied selection (42 B)")
+		}
+		if got := len(a.Current().Scroll.Entries()); got != beforeEntries {
+			t.Fatalf("ActionCopyResult polluted transcript: entries %d -> %d", beforeEntries, got)
+		}
+
+		a.Dispatch(ActionCopyResult{Label: "selection", Bytes: osc52Limit, Backend: "osc52", Truncated: true})
+		if msg, kind := a.Notice(); kind != StatusWarn || !strings.Contains(msg, "truncated") {
+			t.Fatalf("truncated notice = (%q, %v), want StatusWarn mentioning truncated", msg, kind)
+		}
+
+		a.Dispatch(ActionCopyResult{Label: "command", Bytes: 12, Backend: "osc52", TmuxPassthrough: true})
+		if msg, kind := a.Notice(); kind != StatusWarn || !strings.Contains(msg, "allow-passthrough on") {
+			t.Fatalf("tmux notice = (%q, %v), want StatusWarn mentioning allow-passthrough on", msg, kind)
+		}
+
+		a.Dispatch(ActionCopyResult{Label: "command", Backend: "osc52", Err: errors.New("broken pipe")})
+		if msg, kind := a.Notice(); kind != StatusWarn || !strings.Contains(msg, "broken pipe") {
+			t.Fatalf("error notice = (%q, %v), want StatusWarn with error text", msg, kind)
+		}
+	})
+
+	t.Run("copy triggers emit EffectCopy with label and no pre-execution notice", func(t *testing.T) {
+		// Drag release
+		a, _ := newTestApp()
+		a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "line one\nline two"}})
+		drawAt(a, 80, 20)
+		sb := a.Current().Scroll
+		lastY := sb.view.Bottom() - 1
+		a.Dispatch(ActionClick{X: sb.view.X + 1, Y: lastY - 1, Button: 1})
+		a.Dispatch(ActionMotion{X: sb.view.X + 10, Y: lastY, Button: 1})
+		fx := a.Dispatch(ActionRelease{X: sb.view.X + 10, Y: lastY, Button: 1})
+		if len(fx) != 1 {
+			t.Fatalf("drag release effects = %#v, want 1 EffectCopy", fx)
+		}
+		if cp, ok := fx[0].(EffectCopy); !ok || cp.Label == "" {
+			t.Fatalf("drag release EffectCopy = %#v, want non-empty Label", fx[0])
+		}
+		if msg, _ := a.Notice(); msg != "" {
+			t.Fatalf("drag release set pre-execution notice %q", msg)
+		}
+
+		// Right-click on scrollback entry
+		a2, _ := newTestApp()
+		a2.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "copy me"}})
+		drawAt(a2, 80, 20)
+		sb2 := a2.Current().Scroll
+		fx = a2.Dispatch(ActionClick{X: sb2.view.X + 2, Y: sb2.view.Bottom() - 1, Button: 3})
+		if len(fx) != 1 {
+			t.Fatalf("right-click effects = %#v, want 1 EffectCopy", fx)
+		}
+		if _, ok := fx[0].(EffectCopy); !ok {
+			t.Fatalf("right-click effect = %T, want EffectCopy", fx[0])
+		}
+		if msg, _ := a2.Notice(); msg != "" {
+			t.Fatalf("right-click set pre-execution notice %q", msg)
+		}
+
+		// OverlayCopy
+		a3, _ := newTestApp()
+		a3.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "```sh\necho hi\n```"}})
+		a3.overlay = CopyOverlay(a3.Current())
+		fx = key(a3, "enter")
+		if len(fx) != 1 {
+			t.Fatalf("OverlayCopy effects = %#v, want 1 EffectCopy", fx)
+		}
+		if cp, ok := fx[0].(EffectCopy); !ok || cp.Label == "" {
+			t.Fatalf("OverlayCopy EffectCopy = %#v, want non-empty Label", fx[0])
+		}
+		if msg, _ := a3.Notice(); msg != "" {
+			t.Fatalf("OverlayCopy set pre-execution notice %q", msg)
+		}
+
+		// OverlaySuggestions copy (Tab)
+		a4, _ := newTestApp()
+		a4.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "```sh\necho hi\n```"}})
+		key(a4, "alt+r")
+		fx = key(a4, "tab")
+		if len(fx) != 1 {
+			t.Fatalf("OverlaySuggestions Tab effects = %#v, want 1 EffectCopy", fx)
+		}
+		if cp, ok := fx[0].(EffectCopy); !ok || cp.Label != "command" {
+			t.Fatalf("OverlaySuggestions EffectCopy = %#v, want Label=command", fx[0])
+		}
+		if msg, _ := a4.Notice(); msg != "" {
+			t.Fatalf("OverlaySuggestions set pre-execution notice %q", msg)
+		}
+	})
 }

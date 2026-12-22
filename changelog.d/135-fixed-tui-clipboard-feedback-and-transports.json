@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli"],
+  "summary": "TUI clipboard copy notices now report actual native or OSC 52 outcomes asynchronously via ActionCopyResult instead of showing pre-execution confirmations. OSC 52 writes stay within 100,000 encoded bytes across direct, tmux, and GNU screen terminals, report write/paused errors and tmux passthrough caveats without invalidating the painter, and native clipboard detection now guards X11 with DISPLAY, detects SSH_CLIENT, and supports Windows and WSL clip.exe."
+}

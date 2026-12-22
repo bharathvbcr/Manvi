@@ -620,17 +620,14 @@ func (a *App) key(binding string) []Effect {
 		if v := a.Current(); v != nil {
 			if ctx == CtxInspector && v.Inspector != nil {
 				if label, text := v.Inspector.CopyContent(v); text != "" {
-					a.setNotice("copied "+label+" ("+itoa(len(text))+" bytes)", StatusInfo)
-					return []Effect{EffectCopy{Text: text}}
+					return []Effect{EffectCopy{Text: text, Label: label}}
 				}
 				return nil
 			}
 			if drag := v.Scroll.DragSelectedText(); drag != "" {
-				a.setNotice("copied selection ("+itoa(len(drag))+" bytes)", StatusInfo)
-				return []Effect{EffectCopy{Text: drag}}
+				return []Effect{EffectCopy{Text: drag, Label: "selection"}}
 			}
 			if text := v.Scroll.SelectedText(); text != "" {
-				a.setNotice("copied "+itoa(len(text))+" bytes", StatusInfo)
 				return []Effect{EffectCopy{Text: text}}
 			}
 		}
@@ -920,8 +917,7 @@ func (a *App) complete() []Effect {
 			return nil
 		}
 		a.overlay = nil
-		a.setNotice("Copying command", StatusInfo)
-		return []Effect{EffectCopy{Text: item.Value}}
+		return []Effect{EffectCopy{Text: item.Value, Label: "command"}}
 	}
 	return a.acceptOverlay()
 }

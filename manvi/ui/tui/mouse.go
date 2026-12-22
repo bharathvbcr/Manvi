@@ -141,8 +141,7 @@ func (a *App) click(t ActionClick) []Effect {
 		}
 		if t.Button == 1 && v.Inspector.Contains(t.X, t.Y) {
 			if label, text := v.Inspector.Click(t.X, t.Y, v); text != "" {
-				a.setNotice("copied "+label+" ("+itoa(len(text))+" bytes)", StatusInfo)
-				return []Effect{EffectCopy{Text: text}}
+				return []Effect{EffectCopy{Text: text, Label: label}}
 			}
 			if !v.Inspector.Open && v.Focus == CtxInspector {
 				v.Focus = CtxPrompt
@@ -223,8 +222,7 @@ func (a *App) click(t ActionClick) []Effect {
 		v.Focus = CtxInspector
 		v.Scroll.ClearSelection()
 		if label, text := v.Inspector.Click(t.X, t.Y, v); text != "" {
-			a.setNotice("copied "+label+" ("+itoa(len(text))+" bytes)", StatusInfo)
-			return []Effect{EffectCopy{Text: text}}
+			return []Effect{EffectCopy{Text: text, Label: label}}
 		}
 		if !v.Inspector.Open && v.Focus == CtxInspector {
 			v.Focus = CtxPrompt
@@ -269,12 +267,10 @@ func (a *App) click(t ActionClick) []Effect {
 		if t.Button == 3 {
 			// Right-click copies active drag selection if any, else the entry under pointer.
 			if drag := v.Scroll.DragSelectedText(); drag != "" {
-				a.setNotice("copied selection ("+itoa(len(drag))+" bytes)", StatusInfo)
-				return []Effect{EffectCopy{Text: drag}}
+				return []Effect{EffectCopy{Text: drag, Label: "selection"}}
 			}
 			if v.Scroll.SelectAt(t.Y) {
 				if text := v.Scroll.SelectedText(); text != "" {
-					a.setNotice("copied "+itoa(len(text))+" bytes", StatusInfo)
 					return []Effect{EffectCopy{Text: text}}
 				}
 			}
