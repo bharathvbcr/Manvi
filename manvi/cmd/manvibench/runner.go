@@ -1020,6 +1020,7 @@ func runOneEpisodeWithDriver(
 		SubAgentOverride:           cfg.SubAgentOverride,
 		ResolvedLocal:              resolvedLocal,
 		DevMapEnabled:              devmapCfg.Mode == DevMapModeOn,
+		DevMapBin:                  devmapCfg.BinPath,
 		ExtraDenyPaths:             devmapDeny,
 		Gate:                       gate,
 	})

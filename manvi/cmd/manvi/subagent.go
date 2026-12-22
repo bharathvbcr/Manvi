@@ -166,6 +166,7 @@ type childPlacement struct {
 	model         string
 	effort        string
 	effortCeiling string
+	effortPlan    agent.EffortPlan
 	// notes are what the placement changed about the parent's configuration
 	// that the dispatching model should hear about.
 	notes []string
@@ -327,20 +328,20 @@ func (r *subAgentRunner) placeOnSpec(cfg *subAgentConfig, req devcouncil.SubAgen
 	if effort == "" && cfg.effort != "" && capability.Validate(llm.Request{Effort: cfg.effort}) == nil {
 		effort = cfg.effort
 	}
-	if provider.Name() == cfg.provider.Name() && spec.Model == cfg.model && effort == cfg.effort {
+	if !useMechanicalEffortPlan(req) && provider.Name() == cfg.provider.Name() && spec.Model == cfg.model && effort == cfg.effort {
 		return inherit, nil
 	}
 	// The one answer to what ceiling this tier inherits: startup checked the
 	// same plan for every tier, so a refusal here means the session changed
 	// under the profile, not that the profile was never checked.
-	plan, err := agent.PlanTierEffort(capability, effort, cfg.effortCeiling)
+	plan, baseEffort, effortCeiling, err := planChildTierEffort(capability, effort, cfg.effortCeiling, req.Mechanical)
 	if err != nil {
 		return childPlacement{}, fmt.Errorf("sub-agent %q cannot run: %s on %q: %w",
 			req.Label, what, spec.Model, err)
 	}
-	placed := childPlacement{provider: provider, model: spec.Model, effort: effort}
+	placed := childPlacement{provider: provider, model: spec.Model, effort: baseEffort, effortPlan: plan}
 	if plan.Escalates() {
-		placed.effortCeiling = cfg.effortCeiling
+		placed.effortCeiling = effortCeiling
 	}
 	return placed, nil
 }
@@ -375,9 +376,11 @@ func (p *childPlacement) carryEffort(capability llm.Capability) {
 
 // childTurn is one child placed and built, not yet run.
 type childTurn struct {
-	loop     *agent.Loop
-	provider llm.Provider
-	model    string
+	loop       *agent.Loop
+	provider   llm.Provider
+	model      string
+	effort     string
+	effortPlan agent.EffortPlan
 	// notes are what placement changed about the parent's configuration that
 	// the dispatching model should hear about.
 	notes   []string
@@ -422,12 +425,19 @@ func (r *subAgentRunner) RunSubAgent(ctx context.Context, req devcouncil.SubAgen
 type attemptResult struct {
 	result devcouncil.SubAgentResult
 	// evidence is empty unless the run showed a fact escalation acts on.
-	evidence string
+	evidence     string
+	outcome      agent.Outcome
+	placedEffort string
+	effortPlan   agent.EffortPlan
 }
 
 // attempt places, builds and runs one child on the tier its request names.
 func (r *subAgentRunner) attempt(ctx context.Context, cfg *subAgentConfig, req devcouncil.SubAgentRequest) (attemptResult, error) {
-	child, err := r.prepare(cfg, req)
+	return r.attemptWithEffort(ctx, cfg, req, "")
+}
+
+func (r *subAgentRunner) attemptWithEffort(ctx context.Context, cfg *subAgentConfig, req devcouncil.SubAgentRequest, effortOverride string) (attemptResult, error) {
+	child, err := r.prepareWithEffort(cfg, req, effortOverride)
 	if err != nil {
 		return attemptResult{}, err
 	}
@@ -468,7 +478,7 @@ func (r *subAgentRunner) attempt(ctx context.Context, cfg *subAgentConfig, req d
 		Wrote: outcome.Wrote, WroteTruncated: outcome.WroteTruncated,
 	}
 	if err != nil {
-		return attemptResult{result: result}, fmt.Errorf("sub-agent %q failed: %w", req.Label, err)
+		return attemptResult{result: result, outcome: outcome, placedEffort: child.effort, effortPlan: child.effortPlan}, fmt.Errorf("sub-agent %q failed: %w", req.Label, err)
 	}
 
 	summary := strings.TrimSpace(outcome.Final.Text())
@@ -478,7 +488,7 @@ func (r *subAgentRunner) attempt(ctx context.Context, cfg *subAgentConfig, req d
 		// to: a child that finished with nothing to say did not do the work its
 		// prompt described. Saying so here means the report names the child
 		// rather than leaving the caller to infer it from a blank field.
-		return attemptResult{result: result, evidence: evidence}, fmt.Errorf(
+		return attemptResult{result: result, evidence: evidence, outcome: outcome, placedEffort: child.effort, effortPlan: child.effortPlan}, fmt.Errorf(
 			"sub-agent %q ran %d step(s) and produced no answer", req.Label, outcome.Steps)
 	}
 	// Everything worth saying about the turn, from the one function that
@@ -511,7 +521,7 @@ func (r *subAgentRunner) attempt(ctx context.Context, cfg *subAgentConfig, req d
 	if evidence == "" && req.Verdict != "" && !result.Verdict.Judged {
 		evidence = "no verdict reached when one was asked for"
 	}
-	return attemptResult{result: result, evidence: evidence}, nil
+	return attemptResult{result: result, evidence: evidence, outcome: outcome, placedEffort: child.effort, effortPlan: child.effortPlan}, nil
 }
 
 // config takes the runner's configuration for one child, refusing a child no
@@ -574,6 +584,10 @@ func forwardChildEvents(sink ui.Sink, label string) func(session.Event) {
 // prepare builds one child's turn under cfg — its tool surface, its log, where
 // it runs and the loop it runs in — and sends nothing.
 func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentRequest) (childTurn, error) {
+	return r.prepareWithEffort(cfg, req, "")
+}
+
+func (r *subAgentRunner) prepareWithEffort(cfg *subAgentConfig, req devcouncil.SubAgentRequest, effortOverride string) (childTurn, error) {
 	// The two rules no role may touch. Composed as a function so the narrowed
 	// surface below is literally this one plus more removals — a role can only
 	// ever intersect with it, never union.
@@ -738,6 +752,10 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		}
 		return childTurn{}, err
 	}
+	if effortOverride != "" {
+		placed.effort = effortOverride
+		placed.effortCeiling = ""
+	}
 
 	// A child asked for a judgement is told, in its own prompt, the exact shape
 	// the judgement has to arrive in. The instruction and the reader are
@@ -817,6 +835,7 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 	}
 	return childTurn{
 		loop: loop, provider: placed.provider, model: placed.model,
+		effort: placed.effort, effortPlan: placed.effortPlan,
 		notes: placed.notes, cleanup: cleanup, verdictMarker: verdictMarker,
 	}, nil
 }
