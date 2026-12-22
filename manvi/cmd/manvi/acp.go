@@ -20,6 +20,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
@@ -524,6 +525,7 @@ func (s *acpServer) handleSessionPrompt(parentCtx context.Context, id json.RawMe
 		finishTurn := func() {
 			finishOnce.Do(func() {
 				cancel()
+				sess.sink.flush()
 				sess.sink.resetActiveTool()
 				sess.mu.Lock()
 				sess.busy = false
@@ -567,9 +569,30 @@ func (s *acpServer) handleSessionPrompt(parentCtx context.Context, id json.RawMe
 type acpSink struct {
 	server    *acpServer
 	sessionID string
-	mu        sync.Mutex
-	toolSeq   uint64
-	activeID  string
+	// streamMu covers stream and the sending of what it hands on, so that a
+	// child's event cannot overtake text released ahead of it.
+	streamMu sync.Mutex
+	// stream keeps the end of a reply back while it could begin a credential.
+	// The session log scrubbed each piece alone, so a value cut between two is
+	// still in them. A turn sets its scrubber.
+	stream   ui.Stream
+	mu       sync.Mutex
+	toolSeq  uint64
+	activeID string
+}
+
+// watch sets the scrubber the client's text goes through.
+func (k *acpSink) watch(s *credentials.Scrubber) {
+	k.streamMu.Lock()
+	defer k.streamMu.Unlock()
+	k.stream.Secrets = s
+}
+
+// flush sends text still kept back, for a turn that ended without saying so.
+func (k *acpSink) flush() {
+	k.streamMu.Lock()
+	defer k.streamMu.Unlock()
+	k.stream.End(k.send)
 }
 
 func (k *acpSink) resetActiveTool() {
@@ -642,6 +665,16 @@ func (k *acpSink) emitNotice(ev ui.Event) {
 }
 
 func (k *acpSink) Emit(ev ui.Event) {
+	k.streamMu.Lock()
+	defer k.streamMu.Unlock()
+	k.stream.Next(ev, k.send)
+}
+
+// send passes one event to the client. Callers hold k.streamMu.
+func (k *acpSink) send(ev ui.Event) {
+	if k.stream.Secrets != nil && (ev.Kind == ui.KindText || ev.Kind == ui.KindReasoning) {
+		ev.Text = k.stream.Secrets.Clean(ev.Text)
+	}
 	switch ev.Kind {
 	case ui.KindText:
 		if ev.Text == "" {
@@ -970,6 +1003,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 	if err != nil {
 		return acpTurnResult{}, err
 	}
+	sess.sink.watch(env.scrubber)
 	defer func() {
 		if native.Session().TaskID == "" {
 			return

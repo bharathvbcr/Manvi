@@ -300,6 +300,8 @@ type Renderer struct {
 	// the backstop behind the Secret type, for the case where a provider echoes
 	// a key back inside an error body.
 	scrubber *credentials.Scrubber
+	// stream keeps the end of a reply back while it could begin a credential.
+	stream Stream
 	// MaxToolResult bounds how much of a tool result is shown. A tool that
 	// returns a whole file would otherwise scroll the transcript away.
 	MaxToolResult int
@@ -322,7 +324,8 @@ func NewRenderer(out io.Writer, scrubber *credentials.Scrubber) *Renderer {
 	if scrubber == nil {
 		scrubber = credentials.NewScrubber()
 	}
-	return &Renderer{out: out, palette: palette, scrubber: scrubber, MaxToolResult: 2000}
+	return &Renderer{out: out, palette: palette, scrubber: scrubber,
+		stream: Stream{Secrets: scrubber}, MaxToolResult: 2000}
 }
 
 // SetPalette overrides colour selection, which is what makes rendering testable
@@ -394,14 +397,29 @@ func (r *Renderer) endStream() {
 func (r *Renderer) Emit(e Event) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	p := r.palette
 
-	// Before attribution, not in the switch below: the prefix is written ahead
-	// of it, so a skipped kind from a child would still leave "[label] "
-	// dangling on the line. See Kind.WireOnly for why these are not rendered.
-	if e.Kind.WireOnly() {
+	// Before attribution, not in draw's switch: the prefix is written ahead of
+	// it, so a skipped kind from a child would still leave "[label] " dangling
+	// on the line. See Kind.WireOnly for why these are not rendered. A status is
+	// the TUI's working row and has no line here. Skipped before the stream too:
+	// text on either side of an event that draws nothing is joined.
+	if e.Kind.WireOnly() || e.Kind == KindStatus {
 		return
 	}
+	r.stream.Next(e, r.draw)
+}
+
+// Flush writes text still kept back, for a caller whose run ended without
+// saying so.
+func (r *Renderer) Flush() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stream.End(r.draw)
+}
+
+// draw writes one event. Callers hold r.mu.
+func (r *Renderer) draw(e Event) {
+	p := r.palette
 
 	// Attribution first, on its own, so the line that follows is read as the
 	// child's. Event.Agent's doc states the condition this satisfies: two
@@ -618,6 +636,8 @@ type JSONSink struct {
 	// full disk or a closed pipe reads exactly like a run that ended there.
 	writeErr error
 	scrubber *credentials.Scrubber
+	// stream keeps the end of a reply back while it could begin a credential.
+	stream Stream
 }
 
 // NewJSONSink builds a JSON writer.
@@ -625,7 +645,7 @@ func NewJSONSink(out io.Writer, scrubber *credentials.Scrubber) *JSONSink {
 	if scrubber == nil {
 		scrubber = credentials.NewScrubber()
 	}
-	return &JSONSink{out: out, scrubber: scrubber}
+	return &JSONSink{out: out, scrubber: scrubber, stream: Stream{Secrets: scrubber}}
 }
 
 // Emit writes one event as a JSON line.
@@ -644,12 +664,28 @@ func NewJSONSink(out io.Writer, scrubber *credentials.Scrubber) *JSONSink {
 // this can fail need different answers, and an encoder reports them as one
 // error after the fact. A value that will not marshal is answered with a line
 // that says so; a writer that will not take the line is remembered for Err.
+//
+// The end of a piece of streamed text may be written with the next one instead;
+// see Stream. A consumer that joins the pieces reads the same text.
 func (s *JSONSink) Emit(e Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e.At.IsZero() {
 		e.At = time.Now().UTC()
 	}
+	s.stream.Next(e, s.writeLine)
+}
+
+// Flush writes text still kept back, for a caller whose run ended without
+// saying so.
+func (s *JSONSink) Flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stream.End(s.writeLine)
+}
+
+// writeLine cleans one event and writes it. Callers hold s.mu.
+func (s *JSONSink) writeLine(e Event) {
 	// CleanEvent, not two hand-picked fields: Text and Detail were scrubbed and
 	// the dozen beside them were not, so a key echoed back inside a provider
 	// error reached the transcript through Path, the tool call's Arguments,
