@@ -1082,6 +1082,23 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		if ed.AllowMultiple && (ed.Added > 0 || ed.Removed > 0) {
 			line = line.Append(" /match", render.Style{Fg: th.Subtle().Fg, Bg: bg})
 		}
+		if sel {
+			modeLbl := ""
+			switch {
+			case ed.Tool == "patch_file":
+				modeLbl = "snippet lines"
+				if ed.AllowMultiple {
+					modeLbl = "snippet lines " + g.Dot + " per match"
+				}
+			case ed.Tool == "delete_file":
+				modeLbl = "file deleted"
+			}
+			if modeLbl != "" {
+				modeSt := th.Subtle()
+				modeSt.Bg = bg
+				line = line.Append("  "+g.Dot+" "+modeLbl, modeSt)
+			}
+		}
 		line.Truncate(r.W).Draw(b, r.X, y)
 		ins.fileRects = append(ins.fileRects, inspectorItemRect{
 			idx:  k,
@@ -1097,24 +1114,6 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 
 	if y >= r.Bottom() {
 		return
-	}
-	leftLbl := ""
-	selEdit := edits[idx].edit
-	switch {
-	case selEdit.Tool == "patch_file":
-		leftLbl = "snippet lines"
-		if selEdit.AllowMultiple {
-			leftLbl = "snippet lines · per match"
-		}
-	case selEdit.Tool == "delete_file":
-		leftLbl = "file deleted"
-	}
-	if leftLbl != "" {
-		if y+1 >= r.Bottom() {
-			return
-		}
-		render.Styled(leftLbl, th.Subtle()).Truncate(r.W).Draw(b, r.X, y)
-		y++
 	}
 
 	diffRect := render.Rect{X: r.X, Y: y, W: r.W, H: r.Bottom() - y}
@@ -1143,7 +1142,10 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []r
 	if ed.Tool == "write_file" && !ed.HasBaseline {
 		lines = append(lines, render.WrapText("Full-file write — no prior baseline in transcript", max(1, width), th.Subtle())...)
 	}
-	lines = append(lines, renderEditDiff(ed, th, width, renderedMaxLines)...)
+	lines = append(lines, renderEditDiffWithOpts(ed, th, width, diffChromeOpts{
+		SuppressHeader: true,
+		MaxLines:       renderedMaxLines,
+	})...)
 	c.diffEntry = ie.edit.Entry
 	c.diffDropped = c.dropped
 	c.diffPending = ie.pending

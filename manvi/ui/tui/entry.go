@@ -663,7 +663,10 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			add(callLine(ev, th, callDone).Truncate(body))
 			if e.Foldable && !e.Folded {
 				if ed, ok := extractFileEdit(ev, 0); ok {
-					for _, l := range renderEditDiff(ed, th, body, renderedMaxLines) {
+					for _, l := range renderEditDiffWithOpts(ed, th, body, diffChromeOpts{
+						SuppressHeader: true,
+						MaxLines:       renderedMaxLines,
+					}) {
 						add(l)
 					}
 				}
@@ -737,7 +740,10 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			// appended navigator impact notes or reuse notes).
 			if !ev.IsError && e.call != nil {
 				if ed, ok := extractFileEdit(e.call.Event, 0); ok {
-					for _, l := range renderEditDiff(ed, th, inner, renderedMaxLines) {
+					for _, l := range renderEditDiffWithOpts(ed, th, inner, diffChromeOpts{
+						SuppressHeader: true,
+						MaxLines:       renderedMaxLines,
+					}) {
 						add(quote(l))
 					}
 				}

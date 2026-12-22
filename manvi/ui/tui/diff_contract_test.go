@@ -612,3 +612,63 @@ func TestDiffContractUnifiedMinWidthAndEmptyExport(t *testing.T) {
 		t.Fatalf("unified addition continuation row did not preserve Success color")
 	}
 }
+
+func TestDiffChromeSharedRendererOptions(t *testing.T) {
+	th := unicodeDark()
+	ed := fileEdit{
+		Path:    "shared.go",
+		Tool:    "patch_file",
+		Added:   1,
+		Removed: 1,
+		Before:  "a := 1\n",
+		After:   "a := 2\n",
+	}
+
+	// Default renderEditDiff emits the hairline header rule.
+	withHdr := renderEditDiff(ed, th, 60, 0)
+	if len(withHdr) < 3 || !strings.Contains(withHdr[0].Text(), "─ diff shared.go") {
+		t.Fatalf("renderEditDiff default should emit hairline header, got: %q", withHdr[0].Text())
+	}
+
+	// SuppressHeader omits the hairline header rule while preserving BgOverlay.
+	noHdr := renderEditDiffWithOpts(ed, th, 60, diffChromeOpts{
+		SuppressHeader: true,
+		Bg:             th.BgOverlay,
+	})
+	if len(noHdr) != len(withHdr)-1 {
+		t.Fatalf("SuppressHeader row count = %d, want %d", len(noHdr), len(withHdr)-1)
+	}
+	if strings.Contains(noHdr[0].Text(), "diff shared.go") {
+		t.Fatalf("SuppressHeader unexpectedly emitted header: %q", noHdr[0].Text())
+	}
+	for _, sp := range noHdr[0] {
+		if sp.Style.Bg != th.BgOverlay {
+			t.Fatalf("expected BgOverlay on suppressed diff span %q, got %v", sp.Text, sp.Style.Bg)
+		}
+	}
+
+	// renderUnifiedDiffPreview renders borderless hairline rule + line cap + no box corners.
+	raw := "@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n"
+	preview := renderUnifiedDiffPreview(raw, th, 50, diffChromeOpts{
+		HeaderLabel: "diff preview",
+		Bg:          th.BgOverlay,
+		MaxLines:    2,
+	})
+	if len(preview) != 4 { // 1 header + 2 capped lines + 1 omitted notice
+		t.Fatalf("renderUnifiedDiffPreview rows = %d, want 4", len(preview))
+	}
+	if !strings.Contains(preview[0].Text(), "─ diff preview") {
+		t.Fatalf("preview header = %q, want hairline '─ diff preview'", preview[0].Text())
+	}
+	if !strings.Contains(preview[3].Text(), "2 more diff lines") {
+		t.Fatalf("preview omitted notice = %q, want '2 more diff lines'", preview[3].Text())
+	}
+	for i, l := range preview {
+		if strings.ContainsAny(l.Text(), "╭╮╰╯┌┐└┘") {
+			t.Fatalf("preview row %d contains box corner: %q", i, l.Text())
+		}
+		if l.Width() > 50 {
+			t.Fatalf("preview row %d overflows width 50: %d", i, l.Width())
+		}
+	}
+}
