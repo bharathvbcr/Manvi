@@ -58,6 +58,7 @@ const webSearchNote = "\n\nThe web_search tool sends your query text to a third-
 var webSearchModels = map[string]bool{
 	"claude-fable-5-1": true, "claude-fable-5": true, "claude-opus-5-5": true, "claude-opus-5": true,
 	"claude-opus-4-8": true, "claude-sonnet-5-5": true, "claude-sonnet-5": true, "claude-haiku-5-5": true,
+	"claude-opus-5-6": true, "claude-sonnet-5-6": true,
 }
 
 // SetWebSearch turns the hosted web search tool on with at most maxUses

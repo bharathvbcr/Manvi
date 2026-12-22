@@ -41,7 +41,9 @@ const (
 // shared/platform-availability.md row "Mid-conversation system messages" (Opus
 // 5, Opus 5.5, Opus 4.8, Fable 5, Fable 5.1, Sonnet 5.5; not Sonnet 5) and
 // shared/model-migration.md, "Migrating to Claude Haiku 5.5" (supported, no beta
-// header). Claude Haiku 4.5 is in neither, so it is treated as unsupported.
+// header). Claude Haiku 4.5 is in neither, so it is treated as unsupported. Opus
+// 5.6 and Sonnet 5.6 are in the supportedModels of platform.claude.com's
+// mid-conversation-system-messages page (read 2026-12-21).
 //
 // catalogue is the verified model set. Context windows and output caps are the
 // documented figures; an unlisted model is unknown rather than assumed, so a
@@ -54,8 +56,22 @@ var catalogue = llm.Catalogue{
 		SupportsReasoning: true, MidConversationSystem: true,
 		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
 	},
+	"claude-opus-5-6": {
+		Provider: Name, Model: "claude-opus-5-6",
+		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
+		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
+		SupportsReasoning: true, MidConversationSystem: true,
+		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
+	},
 	"claude-opus-5-5": {
 		Provider: Name, Model: "claude-opus-5-5",
+		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
+		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
+		SupportsReasoning: true, MidConversationSystem: true,
+		EffortLevels: []string{EffortLow, EffortMedium, EffortHigh, EffortXHigh, EffortMax},
+	},
+	"claude-sonnet-5-6": {
+		Provider: Name, Model: "claude-sonnet-5-6",
 		ContextWindow: 1_000_000, MaxOutputTokens: 128_000,
 		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
 		SupportsReasoning: true, MidConversationSystem: true,
@@ -162,11 +178,14 @@ const (
 //
 // Sonnet 5.5 belongs here too: it rejects {type: "disabled"} and turns thinking
 // off only through a separate "between_tools" mode this adapter does not send.
+// Opus 5.6 and Sonnet 5.6 reject both.
 var alwaysThinking = map[string]bool{
 	"claude-fable-5":    true,
 	"claude-fable-5-1":  true,
 	"claude-opus-5-5":   true,
+	"claude-opus-5-6":   true,
 	"claude-sonnet-5-5": true,
+	"claude-sonnet-5-6": true,
 }
 
 // Capability returns the descriptor for a model, or false when this adapter
@@ -266,8 +285,10 @@ func validateRequest(req llm.Request, mode ThinkingMode, continuePaused bool) er
 //
 // Stripping on a switch is not neutral. It is a client-side edit of earlier
 // turns, and it removes reasoning the new model could have read (Claude Opus 5.5
-// reads Claude Sonnet 5.5's, and the other way round on the Claude API). So any
-// two models are replayable, with one exception that is about the target and
+// reads Claude Sonnet 5.5's, and the other way round on the Claude API). It also
+// loses the reasoning on a switch back: no earlier model reads an Opus 5.6 or
+// Sonnet 5.6 block, but 5.6 reads its own again when the history still holds it.
+// So any two models are replayable, with one exception that is about the target and
 // not the switch: a model that does not reason is sent no thinking
 // configuration, and handing it history full of thinking blocks is not a case
 // the docs cover, so it keeps getting history without them.

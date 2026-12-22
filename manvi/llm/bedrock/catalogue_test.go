@@ -16,15 +16,18 @@ import (
 // Limits from each model's Amazon Bedrock model card, Claude included, and
 // for Kimi K3, whose card has
 // no output ceiling, the limit Bedrock states when asked for more.
-// The Claude 5.5 models refuse a pinned temperature, so their capability says
+// The Claude 5.5 and 5.6 models refuse a pinned temperature, so their capability says
 // so and a caller that pins one for a repeatable answer sends none; the
 // earlier models take one.
-func TestClaude55RefusesPinnedSampling(t *testing.T) {
+func TestCurrentClaudeRefusesPinnedSampling(t *testing.T) {
 	for model, want := range map[string]bool{
-		"us.anthropic.claude-opus-5-5":   true,
-		"us.anthropic.claude-sonnet-5-5": true,
-		"us.anthropic.claude-haiku-5-5":  true,
-		"us.anthropic.claude-sonnet-4-6": false,
+		"global.anthropic.claude-opus-5-6": true,
+		"us.anthropic.claude-opus-5-6":     true,
+		"us.anthropic.claude-sonnet-5-6":   true,
+		"us.anthropic.claude-opus-5-5":     true,
+		"us.anthropic.claude-sonnet-5-5":   true,
+		"us.anthropic.claude-haiku-5-5":    true,
+		"us.anthropic.claude-sonnet-4-6":   false,
 	} {
 		got, ok := Capability(model)
 		if !ok || got.RejectsSampling != want {
@@ -38,6 +41,10 @@ func TestCatalogueLimitsAreTheModelCards(t *testing.T) {
 		model       string
 		window, out int
 	}{
+		{"us.anthropic.claude-opus-5-6", 1_000_000, 128_000},
+		{"global.anthropic.claude-opus-5-6", 1_000_000, 128_000},
+		{"us.anthropic.claude-sonnet-5-6", 1_000_000, 128_000},
+		{"global.anthropic.claude-sonnet-5-6", 1_000_000, 128_000},
 		{"us.anthropic.claude-opus-5-5", 1_000_000, 128_000},
 		{"us.anthropic.claude-sonnet-5-5", 1_000_000, 128_000},
 		{"us.anthropic.claude-haiku-5-5", 1_000_000, 128_000},
@@ -73,13 +80,17 @@ func TestCatalogueLimitsAreTheModelCards(t *testing.T) {
 // Rates from the AWS Pricing API for us-east-1 at the regional rate, which a
 // us. inference profile is billed: the global rate is lower, so metering at
 // it under-counts every geographic call. Flex is priced only where AWS lists
-// it; Claude on Bedrock lists none and refuses the flex tier.
+// it; Claude on Bedrock lists none and refuses the flex tier. The Claude 5.6
+// rows are from the AmazonBedrockFoundationModels price list for us-east-1
+// published 2026-12-21.
 func TestBedrockRatesAreTheRegionalPriceList(t *testing.T) {
 	cases := []struct {
 		model                 string
 		input, output         int64
 		flexInput, flexOutput int64
 	}{
+		{"us.anthropic.claude-opus-5-6", 4400, 22000, 0, 0},
+		{"us.anthropic.claude-sonnet-5-6", 2200, 11000, 0, 0},
 		{"us.anthropic.claude-opus-5-5", 4400, 22000, 0, 0},
 		{"us.anthropic.claude-sonnet-5-5", 2200, 11000, 0, 0},
 		{"us.anthropic.claude-haiku-5-5", 110, 550, 0, 0},

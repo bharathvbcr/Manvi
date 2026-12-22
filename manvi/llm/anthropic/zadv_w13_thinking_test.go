@@ -92,6 +92,7 @@ func TestAdvMidConversationSystemSupportMatchesTheDocs(t *testing.T) {
 	want := map[string]bool{
 		"claude-fable-5-1": true, "claude-fable-5": true, "claude-opus-5-5": true, "claude-opus-5": true,
 		"claude-opus-4-8": true, "claude-sonnet-5-5": true, "claude-haiku-5-5": true,
+		"claude-opus-5-6": true, "claude-sonnet-5-6": true,
 		"claude-sonnet-5": false, "claude-haiku-4-5": false,
 	}
 	for _, model := range Models() {

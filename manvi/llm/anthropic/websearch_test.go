@@ -297,3 +297,18 @@ func TestSearchRequestsAreChargedAndReserved(t *testing.T) {
 	}
 	var _ budget.SearchBounder = (*Adapter)(nil)
 }
+
+// Opus 5.6 and Sonnet 5.6 are in the web search page's supportedModels (read
+// 2026-12-21), so turning search on must not refuse them.
+func TestWebSearchRidesOnClaude56(t *testing.T) {
+	for _, model := range []string{"claude-opus-5-6", "claude-sonnet-5-6"} {
+		a := New("", nil)
+		if err := a.SetWebSearch(3); err != nil {
+			t.Fatal(err)
+		}
+		_, on, err := a.searchTool(llm.Request{Model: model, Tools: []llm.ToolSchema{{Name: "echo"}}})
+		if err != nil || !on {
+			t.Errorf("%s: search on = %v, err = %v", model, on, err)
+		}
+	}
+}
