@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -130,5 +131,34 @@ func TestHarnessHostReadArtifact(t *testing.T) {
 	// Escaping artifact name must be refused.
 	if _, err := h.ReadArtifact("../escape.md", 4096); err == nil {
 		t.Fatal("expected escaping artifact name to fail")
+	}
+}
+
+// A suggestion is a path the viewer and the agent's file tools resolve, and both
+// start at the workspace root, wherever in it the session was started.
+func TestHarnessHostSuggestsFilesTheViewerOpens(t *testing.T) {
+	ws := t.TempDir()
+	for name, content := range map[string]string{"notes.md": "root", "pkg/notes.md": "pkg", "pkg/sub/notes.md": "sub"} {
+		path := filepath.Join(ws, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := &harnessHost{workspaceRootOverride: ws}
+	want := []string{"notes.md", "pkg/notes.md", "pkg/sub/notes.md"}
+	for _, start := range []string{".", "pkg", "pkg/sub"} {
+		t.Chdir(filepath.Join(ws, start))
+		got := h.Files("notes")
+		if !slices.Equal(got, want) {
+			t.Errorf("started in %s: suggests %q, want %q", start, got, want)
+		}
+		for _, name := range got {
+			if res, err := h.ReadWorkspaceFile(name, 0); err != nil || res.Path != name {
+				t.Errorf("started in %s: %s opens %q, %v", start, name, res.Path, err)
+			}
+		}
 	}
 }

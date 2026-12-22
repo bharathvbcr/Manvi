@@ -1388,11 +1388,11 @@ func (h *harnessHost) Cancel(string) {}
 // Files implements tui.FileCompleter, supplying workspace-relative file paths
 // for @-mention completion in the composer. Skips hidden/vendor/build trees
 // and bounds the walk so completion stays instantaneous on large repositories.
+//
+// The paths start at the workspace root, as the viewer and the agent's file
+// tools read them from there and not from where the session was started.
 func (h *harnessHost) Files(query string) []string {
-	root, err := os.Getwd()
-	if err != nil {
-		return nil //nolint:nilerr // file suggestions are best-effort: no working directory means no suggestions, and the prompt still works
-	}
+	root := h.workspaceRoot()
 	const maxFiles = 200
 	q := strings.ToLower(strings.TrimSpace(query))
 	var out []string
