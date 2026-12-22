@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
 func TestPRDiffAnchorsHoldOnlyShownNewSideLines(t *testing.T) {
@@ -188,5 +190,90 @@ func TestPRRedactedAnchorsKeepOnlyFilesWhoseNumberingSurvived(t *testing.T) {
 	}
 	if _, ok := got["p.pem"]; ok {
 		t.Fatalf("p.pem's redaction joined lines, so its numbering cannot be trusted: %v", got["p.pem"])
+	}
+}
+
+func TestPRDiffAnchorsRelaxedPrefixesWhitespaceAndShortCitedQuotes(t *testing.T) {
+	diff := "diff --git a/retry.py b/retry.py\n--- a/retry.py\n+++ b/retry.py\n" +
+		"@@ -10,4 +10,5 @@ def wait_exponential(attempt):\n" +
+		" def wait_exponential(attempt):\n" + // 10
+		"-    return 2 ** attempt\n" +
+		"+    exp = 2 ** (attempt - 1)\n" + // 11
+		"+    if   exp   <   0:\n" + // 12
+		"+        return 0  # underflow guard\n" + // 13
+		"+    return exp\n" // 14
+	a := prDiffAnchors(diff)
+
+	cases := []struct {
+		name  string
+		line  int
+		quote string
+		want  int
+		ok    bool
+	}{
+		{"plus-prefixed quote", 11, "+    exp = 2 ** (attempt - 1)", 11, true},
+		{"numbered plus-prefixed quote", 11, "L11: +    exp = 2 ** (attempt - 1)", 11, true},
+		{"bare line number prefix quote", 11, "11: +    exp = 2 ** (attempt - 1)", 11, true},
+		{"pipe line number prefix quote", 11, "11 | exp = 2 ** (attempt - 1)", 11, true},
+		{"internal whitespace normalized", 12, "if exp < 0:", 12, true},
+		{"short quote unique on exact cited line", 13, "return 0", 13, true},
+		{"short quote on wrong cited line rejected", 10, "return 0", 0, false},
+		{"short quote ambiguous across lines rejected", 13, "return", 0, false},
+		{"short quote too short rejected", 11, "exp", 0, false},
+		{"removed line with plus prefix still rejected", 11, "+    return 2 ** attempt", 0, false},
+		{"empty quote after stripping prefix rejected", 11, "L11: +", 0, false},
+		{"multiline block with diff and line prefixes", 12, "L11: +    exp = 2 ** (attempt - 1)\nL12: +    if exp < 0:", 12, true},
+	}
+	for _, c := range cases {
+		got, ok := a.locate("retry.py", c.line, c.quote)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("%s: locate(%d, %q) = %d, %v; want %d, %v", c.name, c.line, c.quote, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestBuildIsolatedPersonaPromptRendersNumberedDiffLines(t *testing.T) {
+	rawDiff := "diff --git a/a.go b/a.go\nindex 1..2 100644\n--- a/a.go\n+++ b/a.go\n" +
+		"@@ -10,3 +10,3 @@ func A() {\n context\n-old\n+new\n tail\n"
+	scope := prDiffScope{DiffText: rawDiff}
+	prompt := buildIsolatedPersonaPrompt(PRReviewPersona{Persona: "p"}, prResolvedRubric{}, PRReviewParams{}, scope, prgate.Report{}, prContextView{}, "")
+
+	if scope.DiffText != rawDiff {
+		t.Fatalf("buildIsolatedPersonaPrompt mutated scope.DiffText")
+	}
+	for _, want := range []string{"L10:  context", "\n-old\n", "L11: +new", "L12:  tail"} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("prompt missing expected numbered diff line %q:\n%s", want, prompt)
+		}
+	}
+	if strings.Contains(prompt, "L10: -old") || strings.Contains(prompt, "L11: -old") {
+		t.Errorf("removed line should not carry a new-side line number:\n%s", prompt)
+	}
+	if !strings.Contains(prQuoteRequirement, "L42:") {
+		t.Errorf("prQuoteRequirement should explain the L<line>: numbered diff format: %q", prQuoteRequirement)
+	}
+}
+
+func TestPRReviewAnchorsBPrefixedPathsAndPlusPrefixedQuotes(t *testing.T) {
+	root, base, head1, _ := makeTestGitRepo(t)
+	mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+		if idx == 0 {
+			return `{"summary":"s","findings":[` +
+				`{"id":"f1","severity":"major","category":"correctness","confidence":"high","path":"b/a.go","line":3,"quote":"+func A() int { return 10 }","summary":"b-prefixed path and plus-prefixed quote"}]}`
+		}
+		return `{"summary":"s","findings":[` +
+			`{"id":"f2","severity":"nit","category":"maintainability","confidence":"medium","path":"./a.go","line":3,"quote":"return 10","summary":"short unique quote on exact cited line"}]}`
+	})
+	res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head1})
+	if len(res.UnanchoredFindings) != 0 {
+		t.Fatalf("expected 0 unanchored findings, got %v (record: %+v)", res.UnanchoredFindings, res.ReviewRecord.Findings)
+	}
+	if len(res.Comments) != 2 {
+		t.Fatalf("expected 2 anchored inline comments, got %+v", res.Comments)
+	}
+	for _, c := range res.Comments {
+		if c.Path != "a.go" || c.Line != 3 {
+			t.Errorf("comment = %+v, want Path=a.go Line=3", c)
+		}
 	}
 }
