@@ -910,8 +910,8 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 		!strings.HasPrefix(committed, c.thinkPrefix) {
 		c.thinkPrefix = ""
 		c.thinkPrefixCount = 0
-		c.thinkLines = nil
-		c.thinkMeta = nil
+		c.thinkLines = []render.Line{}
+		c.thinkMeta = []rowMeta{}
 	}
 	textStyle := th.Muted().With(render.Italic)
 	if len(committed) > len(c.thinkPrefix) {

@@ -12,7 +12,7 @@ import (
 // Never freeze a table's widths while another row could still arrive, or the
 // source of a formula while its close could.
 func (st *mdState) blocks(out []render.Line, text string, th Theme, width int, prefix bool) ([]render.Line, int) {
-	lines, _, consumed := st.blocksWithMeta(out, nil, text, th, width, prefix)
+	lines, _, consumed := st.blocksWithMeta(out, []rowMeta{}, text, th, width, prefix)
 	return lines, consumed
 }
 

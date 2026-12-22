@@ -246,8 +246,8 @@ func (e *Entry) workLinesWithMeta(th Theme, width int, expanded bool, count work
 			}
 		}
 		lines, meta := summary(label+reason, e.Status(), true)
-		var notes []render.Line
-		var nmeta []rowMeta
+		notes := []render.Line{}
+		nmeta := []rowMeta{}
 		if ev.Severity == "hard" {
 			notes, nmeta = wrapTextMeta(hardDenyLabel, body, th.Subtle())
 		}
