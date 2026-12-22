@@ -9,7 +9,7 @@ This document provides a complete reference for MANVI's command-line interface, 
 <!-- BEGIN GENERATED: cli-command-reference -->
 | Command | Syntax / Options | Description |
 |---|---|---|
-| **Interactive TUI** | `manvi` or `manvi tui [--prompt TEXT\|-p TEXT] [--resume ID] [--permission-mode MODE\|--mode MODE]` | Launch the modern full-screen Elm-loop TUI (tab strip, live theme switcher, session switcher, rich markdown & diff rendering). `--prompt` submits an opening prompt, `--resume` reopens a saved session by id, and `--permission-mode` sets the starting permission mode, so a host terminal tab can launch Manvi ready to work. |
+| **Interactive TUI** | `manvi` or `manvi tui [--prompt TEXT\|-p TEXT] [--resume ID\|-c\|--continue] [--permission-mode MODE\|--mode MODE]` | Launch the modern full-screen Elm-loop TUI (tab strip, live theme switcher, session switcher, rich markdown & diff rendering). `--prompt` submits an opening prompt, `--resume` reopens a saved session by id, `-c`/`--continue` resumes the most recent saved session, and `--permission-mode` sets the starting permission mode, so a host terminal tab can launch Manvi ready to work. |
 | **System Diagnostics** | `manvi doctor` | Validate active configuration, verify SQLite store reachability, and detect weakened security gates. Strictly read-only: never scaffolds `.devcouncil` or mutates `.gitignore`. |
 | **Gusset Engine Check** | `manvi gusset-check` | Prove the linked Rust policy glob engine is `dc-glob` on Gusset (or report pure-Go fallback under `CGO_ENABLED=0`). |
 | **Settings Inspection** | `manvi flags [--all]` | Display all configuration flags, active values, safety ratings, and origin layers. |

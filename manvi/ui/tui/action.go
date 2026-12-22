@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -106,6 +107,24 @@ type (
 		Text      string
 		Status    StatusKind
 	}
+	// DaemonSessionSummary describes a scheduled, running, completed, or
+	// approval-parked session reported by the local manvi serve daemon.
+	DaemonSessionSummary struct {
+		ScheduleID string
+		SessionID  string
+		ViewID     string
+		Prompt     string
+		Status     string // pending, running, approval_waiting, completed, failed, cancelled
+		RunAt      time.Time
+		ApprovalID string
+		LastError  string
+	}
+	// ActionDaemonSync updates the TUI with live schedule and approval state
+	// polled from the local manvi serve daemon.
+	ActionDaemonSync struct {
+		Sessions        []DaemonSessionSummary
+		ParkedApprovals int
+	}
 )
 
 func (ActionKey) action()             {}
@@ -126,6 +145,7 @@ func (ActionLiveUsage) action()       {}
 func (ActionTurnEnded) action()       {}
 func (ActionSessionAdded) action()    {}
 func (ActionNotice) action()          {}
+func (ActionDaemonSync) action()      {}
 
 // Effect is work that must happen off the loop.
 //
@@ -159,6 +179,8 @@ type (
 	}
 	// EffectNewSession asks the host for another session.
 	EffectNewSession struct{}
+	// EffectResumeSession asks the host to open and attach to a saved/daemon session.
+	EffectResumeSession struct{ StoreID string }
 	// EffectCloseSession ends one.
 	EffectCloseSession struct{ SessionID string }
 	// EffectCopy puts text on the system clipboard.
@@ -186,6 +208,7 @@ func (EffectForceStop) effect()      {}
 func (EffectCommand) effect()        {}
 func (EffectDecide) effect()         {}
 func (EffectNewSession) effect()     {}
+func (EffectResumeSession) effect()  {}
 func (EffectCloseSession) effect()   {}
 func (EffectCopy) effect()           {}
 func (EffectPasteClipboard) effect() {}
@@ -227,6 +250,12 @@ type Host interface {
 // paths for @-mention completion in the composer.
 type FileCompleter interface {
 	Files(query string) []string
+}
+
+// SessionResumer is an optional extension on Host that opens a saved or
+// daemon-tracked session into a new TUI tab.
+type SessionResumer interface {
+	ResumeSession(ctx context.Context, storeID string) (string, string, error)
 }
 
 // ArgPolicy declares how a slash command validates its argument list.

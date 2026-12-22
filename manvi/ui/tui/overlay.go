@@ -717,16 +717,24 @@ func HelpOverlay(cmds ...CommandSpec) *Overlay {
 
 // SessionsOverlay renders the active sessions list for quick switching.
 func SessionsOverlay(views []*AgentView, active int) *Overlay {
+	return SessionsOverlayWithDaemon(views, active, nil)
+}
+
+// SessionsOverlayWithDaemon renders open sessions alongside scheduled, running,
+// completed, and approval-parked sessions managed by the local manvi serve daemon.
+func SessionsOverlayWithDaemon(views []*AgentView, active int, daemon []DaemonSessionSummary) *Overlay {
 	var items []Item
 	now := time.Now()
+	openByViewID := make(map[string]bool, len(views))
 	for i, v := range views {
+		openByViewID[v.ID] = true
 		status := StatusPass
 		chip := "ready"
 		switch {
 		case v.Closing():
 			status = StatusWarn
 			chip = "closing"
-		case v.Approval() != nil:
+		case v.Approval() != nil || v.scheduledState == "approval_waiting":
 			status = StatusWarn
 			chip = "approval needed"
 		case v.Error() != "":
@@ -735,6 +743,16 @@ func SessionsOverlay(views []*AgentView, active int) *Overlay {
 		case v.Status.Busy:
 			status = StatusInfo
 			chip = "working: " + v.Status.BusyLabel
+		case v.scheduledState == "running":
+			status = StatusInfo
+			chip = "daemon running"
+		case v.scheduledState == "pending" && !v.scheduledUntil.IsZero():
+			status = StatusInfo
+			if rem := v.scheduledUntil.Sub(now); rem > 0 {
+				chip = "scheduled in " + formatCountdownShort(rem)
+			} else {
+				chip = "scheduled due"
+			}
 		}
 		parts := []string{chip}
 		if v.Status.Model != "" {
@@ -755,6 +773,57 @@ func SessionsOverlay(views []*AgentView, active int) *Overlay {
 			Detail:      strings.Join(parts, " "),
 			DetailParts: parts,
 			Value:       v.ID,
+			Status:      status,
+		})
+	}
+	for _, ds := range daemon {
+		if ds.ViewID != "" && openByViewID[ds.ViewID] {
+			continue
+		}
+		status := StatusInfo
+		chip := ds.Status
+		switch ds.Status {
+		case "pending":
+			if !ds.RunAt.IsZero() {
+				if rem := ds.RunAt.Sub(now); rem > 0 {
+					chip = "scheduled in " + formatCountdownShort(rem)
+				} else {
+					chip = "scheduled due"
+				}
+			} else {
+				chip = "scheduled"
+			}
+		case "running":
+			chip = "daemon running"
+		case "approval_waiting":
+			status = StatusWarn
+			chip = "approval parked"
+		case "completed":
+			status = StatusPass
+			chip = "scheduled done"
+		case "failed":
+			status = StatusBlock
+			chip = "scheduled failed"
+		case "cancelled":
+			status = StatusNeutral
+			chip = "cancelled"
+		}
+		parts := []string{chip}
+		if p := strings.TrimSpace(ds.Prompt); p != "" {
+			if len(p) > 40 {
+				p = p[:37] + "..."
+			}
+			parts = append(parts, p)
+		}
+		labelID := ds.SessionID
+		if len(labelID) > 12 {
+			labelID = labelID[:12]
+		}
+		items = append(items, Item{
+			Label:       fmt.Sprintf("[daemon] %s", labelID),
+			Detail:      strings.Join(parts, " "),
+			DetailParts: parts,
+			Value:       "resume:" + ds.SessionID,
 			Status:      status,
 		})
 	}
@@ -1187,6 +1256,9 @@ func (a *App) acceptOverlay() []Effect {
 		return a.armSetting(item.Value)
 	case OverlaySessions:
 		a.overlay = nil
+		if storeID, ok := strings.CutPrefix(item.Value, "resume:"); ok && storeID != "" {
+			return []Effect{EffectResumeSession{StoreID: storeID}}
+		}
 		for i, v := range a.views {
 			if v.ID == item.Value {
 				a.showSession(i)

@@ -70,6 +70,13 @@ type Status struct {
 	// StatelessReasoning names the provider/model when same-target provenance
 	// drops indicate a stateless reasoning adapter.
 	StatelessReasoning string
+
+	// ScheduledCount, NextScheduleIn, ScheduledState, and DaemonParkedApprovals
+	// reflect live daemon-managed scheduled session state.
+	ScheduledCount        int
+	NextScheduleIn        int
+	ScheduledState        string
+	DaemonParkedApprovals int
 }
 
 // compactIndexHealth extracts a short standing status label (e.g.
@@ -246,6 +253,13 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 	}
 	if st.StatelessReasoning != "" {
 		put(11, false, render.Styled("stateless reasoning", base))
+	}
+	if label := formatScheduleStatus(st); label != "" {
+		style := render.Style{Fg: th.Info, Bg: bg}
+		if st.DaemonParkedApprovals > 0 || st.ScheduledState == "approval_waiting" {
+			style = strong
+		}
+		put(4, false, render.Styled(label, style))
 	}
 
 	// Right-hand cluster: what the session has spent and leaned on.
