@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli"],
+  "summary": "Unified TUI thinking lifecycle transitions, live-thinking visibility arbitration, and muted-italic Markdown rendering across scrollback, TabThink, and the compact live preview strip. Settled thoughts no longer absorb new deltas, idle turns always settle live reasoning, mid-stream retries mark abandoned partial thoughts as discarded without polluting step counts, and reasoning renders Markdown headings, emphasis, inline code, and lists cleanly."
+}

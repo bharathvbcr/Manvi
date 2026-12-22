@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -97,6 +98,40 @@ func BenchmarkScrollbackStream(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkScrubbedStream is one unbroken 40KB reply in 20-byte deltas, a frame
+// every tenth, with and without credentials to scrub from what is drawn.
+func BenchmarkScrubbedStream(b *testing.B) {
+	const size = 40_000
+	for _, shape := range openLineShapes {
+		text := openLinePayload(shape, size)
+		for _, keys := range []int{0, 5} {
+			b.Run(shape+"/keys="+strconv.Itoa(keys), func(b *testing.B) {
+				var scrubber *credentials.Scrubber
+				if keys > 0 {
+					scrubber = credentials.NewScrubber()
+					defer scrubber.Close()
+				}
+				for i := range keys {
+					scrubber.Watch(credentials.NewSecret("sk-ant-benchmark-"+strings.Repeat(strconv.Itoa(i), 90), "K"))
+				}
+				th := Dark()
+				buf := render.NewBuffer(120, 40)
+				b.ReportAllocs()
+				for b.Loop() {
+					s := NewScrollback()
+					s.setSecrets(scrubber)
+					for pos := 0; pos < size; pos += 20 {
+						s.Append(ui.Event{Kind: ui.KindText, Text: text[pos : pos+20]})
+						if pos%200 == 180 {
+							s.Draw(buf, buf.Bounds(), th, true)
+						}
+					}
+				}
+			})
+		}
 	}
 }
 
