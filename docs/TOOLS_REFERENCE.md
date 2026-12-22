@@ -339,7 +339,8 @@ Not a Manvi tool: it does not appear in the tool tables or counts above.
 `llm.anthropic.web_search = on` (operator scope, default `off`) adds
 Anthropic's server-side `web_search_20250305` tool to a Messages request that
 already offers tools, with `max_uses` from `llm.anthropic.web_search_max_uses`
-(default 3). Anthropic runs the search; the harness never fetches anything.
+(default 3). A turn that forbids tool calls keeps the tool on the request under
+`tool_choice: none`, so it cannot search but earlier thinking stays valid. Anthropic runs the search; the harness never fetches anything.
 
 - **Security impact.** The query text is chosen by the model and reaches
   Anthropic and its search backend, so it is a path for repository content to

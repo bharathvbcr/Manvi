@@ -87,6 +87,7 @@ type scrubResult struct {
 var (
 	_ llm.Provider                   = (*Provider)(nil)
 	_ llm.ReasoningReplayer          = (*Provider)(nil)
+	_ llm.HostedFramer               = (*Provider)(nil)
 	_ llm.TextOnlyToolHistory        = (*Provider)(nil)
 	_ llm.RequestTextOnlyToolHistory = (*Provider)(nil)
 	_ llm.RuntimeContextProber       = (*Provider)(nil)
@@ -131,6 +132,14 @@ func (p *Provider) ReplayableOn(fromModel, toModel string) bool {
 		}
 	}
 	return fromModel == toModel
+}
+
+// HostedFrame forwards llm.HostedFramer to the inner provider.
+func (p *Provider) HostedFrame(req llm.Request) string {
+	if p == nil {
+		return ""
+	}
+	return llm.HostedFrameOf(p.Inner, req)
 }
 
 // RequiresTextOnlyToolHistory forwards llm.TextOnlyToolHistory to the inner

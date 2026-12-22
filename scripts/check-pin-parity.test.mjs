@@ -3,6 +3,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { checkGoToolchainRepo } from "./check-go-toolchain.mjs";
 import { checkManviParity } from "./check-pin-parity.mjs";
 
 function makeManviFixture(overrides = {}) {
@@ -19,7 +21,7 @@ function makeManviFixture(overrides = {}) {
   writeFileSync(
     path.join(dir, "manvi", "go.mod"),
     overrides.manviGoMod ??
-      "module github.com/bharathvbcr/Manvi/manvi\n\ngo 1.27.5\n\nrequire (\n" +
+      "module github.com/bharathvbcr/Manvi/manvi\n\ngo 1.27.0\n\ntoolchain go1.27.5\n\nrequire (\n" +
         "\tgithub.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261219150459-7a38ae6409e9\n" +
         "\tgithub.com/bharathvbcr/gusset v0.0.4-0.20261205023559-4bf426aeaa18\n)\n",
   );
@@ -31,6 +33,13 @@ function makeManviFixture(overrides = {}) {
 }
 
 describe("Manvi check-pin-parity", () => {
+  // Two gates read this file. When their defaults disagreed no go.mod could pass both.
+  it("accepts the go.mod this repository's toolchain policy requires", () => {
+    const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    assert.deepEqual(checkGoToolchainRepo(root).errors, []);
+    assert.deepEqual(checkManviParity({ root }).errors, []);
+  });
+
   it("passes when pins and toolchains are aligned", () => {
     const dir = makeManviFixture();
     try {

@@ -1954,6 +1954,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		}
 
 		var response llm.Response
+		thinkingRejected := false
 		for overflowRetries, stepStreamRetries := 0, 0; ; {
 			response, err = l.sendRequest(ctx, request)
 			if err == nil {
@@ -1991,6 +1992,23 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 					return l.endedByError(ctx, &out, err)
 				}
 				continue
+			}
+			// Once per step: a second refusal names something the strip did not
+			// fix, and is reported.
+			if isThinkingRejected(err) && !thinkingRejected {
+				thinkingRejected = true
+				nextPrepared, recovered, recoverErr := l.recoverFromRejectedThinking(ctx, request)
+				if recoverErr != nil {
+					return l.endedByError(ctx, &out, recoverErr)
+				}
+				if recovered {
+					prepared = nextPrepared
+					request, err = l.assembleRequest(ctx, prepared)
+					if err != nil {
+						return l.endedByError(ctx, &out, err)
+					}
+					continue
+				}
 			}
 			if isRetryableStreamError(ctx, err) &&
 				stepStreamRetries < l.cfg.MaxStreamRetriesPerStep &&

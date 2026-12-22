@@ -638,7 +638,11 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 				return nil, fmt.Errorf("anthropic: message %d: %w", i, err)
 			}
 			if replayed {
-				blocks = pairs.settle(blocks, openTurnMayFollow(req.Messages, i))
+				later, err := continuation(req.Messages, i)
+				if err != nil {
+					return nil, fmt.Errorf("anthropic: message %d: %w", i+1, err)
+				}
+				blocks = pairs.settle(blocks, openTurnMayFollow(req.Messages, i), later)
 				converted, keep = wireMessage{Role: string(msg.Role), Content: blocks}, len(blocks) > 0
 			}
 		}

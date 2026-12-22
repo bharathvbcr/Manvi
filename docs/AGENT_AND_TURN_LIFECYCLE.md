@@ -486,6 +486,8 @@ conversation that holds thinking blocks):
 | Loops with different `schemas()` over one log (`ReadOnly`, `ChatOnly`) | Fixed: same frame. `CoreToolsOnly` and dynamic activation are local-provider only, which binds nothing. |
 | Late tool registration (MCP server, skill) | Frame grows at the turn boundary and the earlier signed reasoning is stripped (recorded). Mid tool round it waits for the turn to end. |
 | A tool whose description or schema changed | Declared definition kept. |
+| Hosted web search (added by the adapter, `llm.HostedFramer`) | Recorded in the frame as `hosted`. A chat-only turn keeps the tool under `tool_choice: none`. Turning search on or off, or changing its bound or note, records a `hosted_changed` frame and strips the earlier signed reasoning. |
+| The provider still refuses a block (400, "bound to a different conversation") | A `thinking_rejected` frame is recorded, the earlier signed reasoning is stripped, and the request is sent once more. A second refusal in the same step ends the turn. |
 | Resume | Frame is read from the log. A log written before the frame existed adopts its last `system/prompt` and the current tools, with nothing stripped. |
 | Model switch | A target without system-message support is sent history without the notices and its own prompt. Not an edit for the target that never saw them. |
 | Sonnet 5 and Haiku 4.5 (no `MidConversationSystem`) | Not fixed: no append-only form for them in the docs; unchanged behaviour. |

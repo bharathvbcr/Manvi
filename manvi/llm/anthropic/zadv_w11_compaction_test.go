@@ -201,6 +201,12 @@ func TestAdvW11ReplayableOnMatrix(t *testing.T) {
 		{"claude-opus-5-5", "claude-opus-5-5", true},
 		{"claude-sonnet-5-5", "claude-opus-5-5", true},
 		{"claude-opus-5-5", "claude-opus-4-8", true},
+		{"claude-opus-5-5", "claude-opus-5-6", true},
+		{"claude-sonnet-5-6", "claude-opus-5-6", true},
+		// No earlier model reads a 5.6 block. It is still echoed: the API drops it
+		// unbilled, and a switch back to 5.6 needs the history it was signed on.
+		{"claude-opus-5-6", "claude-opus-5-5", true},
+		{"claude-opus-5-6", "claude-sonnet-5-6", true},
 		{"claude-opus-5-5", "claude-haiku-4-5", false}, // target does not reason
 		{"claude-opus-5-5", "not-a-model", false},      // unknown target
 		{"claude-opus-5-5", "", false},

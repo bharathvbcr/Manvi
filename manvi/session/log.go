@@ -787,7 +787,7 @@ func (l *Log) extendProjection(t Type, seq int, payload any) {
 		return
 	case WireFrame:
 		data, ok := payload.(FrameData)
-		if !ok || data.Why == WhyToolsAdded || data.Through > 0 {
+		if !ok || data.boundary() || data.Through > 0 {
 			l.proj.valid = false
 			return
 		}
@@ -1215,7 +1215,7 @@ func (l *Log) rebuildProjection() error {
 			if err := json.Unmarshal(dataOf(entry), &data); err != nil {
 				return fmt.Errorf("session: event %d: %w", entry.seq, err)
 			}
-			if data.Why == WhyToolsAdded {
+			if data.boundary() {
 				if len(proj.pending) > 0 {
 					dropped := 0
 					for i := len(proj.meta) - 1; i >= 0 && (proj.meta[i].notice || proj.meta[i].hollow); i-- {

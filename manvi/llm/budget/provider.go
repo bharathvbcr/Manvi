@@ -169,6 +169,10 @@ func (p *Provider) ReplayableOn(fromModel, toModel string) bool {
 	return fromModel == toModel
 }
 
+// HostedFrame forwards what the inner provider adds to a request's system prompt
+// and tools.
+func (p *Provider) HostedFrame(req llm.Request) string { return llm.HostedFrameOf(p.Inner, req) }
+
 // RequiresTextOnlyToolHistory forwards the inner provider's text-only tool
 // history rule, so metering a provider never changes how PrepareHistoryFor
 // lowers tool calls and results.

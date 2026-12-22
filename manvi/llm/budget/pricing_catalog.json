@@ -28,6 +28,19 @@
       "search_request": 10000000
     },
     {
+      "model_id": "claude-opus-5-6",
+      "provider": "anthropic",
+      "rates": {
+        "input": 4000,
+        "output": 20000,
+        "cache_write": 5000,
+        "cache_write_1h": 8000,
+        "cache_read": 200
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
       "model_id": "claude-opus-5-5",
       "provider": "anthropic",
       "rates": {
@@ -62,6 +75,19 @@
         "cache_write": 6250,
         "cache_write_1h": 10000,
         "cache_read": 500
+      },
+      "reasoning_in_output": true,
+      "search_request": 10000000
+    },
+    {
+      "model_id": "claude-sonnet-5-6",
+      "provider": "anthropic",
+      "rates": {
+        "input": 2000,
+        "output": 10000,
+        "cache_write": 2500,
+        "cache_write_1h": 4000,
+        "cache_read": 100
       },
       "reasoning_in_output": true,
       "search_request": 10000000
@@ -496,6 +522,18 @@
       "reasoning_in_output": true
     },
     {
+      "model_id": "anthropic.claude-opus-5-6",
+      "provider": "bedrock",
+      "rates": {
+        "input": 4400,
+        "output": 22000,
+        "cache_write": 5500,
+        "cache_write_1h": 8800,
+        "cache_read": 220
+      },
+      "reasoning_in_output": true
+    },
+    {
       "model_id": "anthropic.claude-opus-5-5",
       "provider": "bedrock",
       "rates": {
@@ -504,6 +542,18 @@
         "cache_write": 5500,
         "cache_write_1h": 8800,
         "cache_read": 220
+      },
+      "reasoning_in_output": true
+    },
+    {
+      "model_id": "anthropic.claude-sonnet-5-6",
+      "provider": "bedrock",
+      "rates": {
+        "input": 2200,
+        "output": 11000,
+        "cache_write": 2750,
+        "cache_write_1h": 4400,
+        "cache_read": 110
       },
       "reasoning_in_output": true
     },
