@@ -780,6 +780,8 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	v.EndTurnUsage()
 	if !closing {
 		v.SetBusy(false, "")
+	} else if v.Scroll != nil {
+		v.Scroll.settleLast()
 	}
 	switch {
 	case t.Err != nil:
