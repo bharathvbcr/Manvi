@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
-	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -369,10 +368,7 @@ func TestGenericCLIDriverParsesAiderAndJSONAndPreservesMissing(t *testing.T) {
 			t.Fatalf("expected all missing flags true when external CLI emits no telemetry, got %+v", out)
 		}
 
-		withCostBin := filepath.Join(tmp, "fake-with-cost")
-		if err := execfiletest.WriteFile(withCostBin, []byte("#!/bin/sh\necho 'Tokens: 200 sent, 50 received. Cost: $0.00 message, $0.00 session.'\n")); err != nil {
-			t.Fatal(err)
-		}
+		withCostBin := writeShFake(t, filepath.Join(tmp, "fake-with-cost"), "#!/bin/sh\necho 'Tokens: 200 sent, 50 received. Cost: $0.00 message, $0.00 session.'\n")
 		drvCost := &GenericCLIDriver{DriverName: "aider", Binary: withCostBin}
 		outCost, err := drvCost.RunEpisode(context.Background(), EpisodeRequest{
 			Task:       Task{Meta: TaskMeta{Name: "t"}, Instruction: "fix"},

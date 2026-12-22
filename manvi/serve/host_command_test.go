@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -54,6 +55,10 @@ func unmarked(p CommandCheckParams) CommandCheckParams {
 // the marker is refused outright, as it was before there was a marker.
 func TestAHostCommandIsAllowedOnlyWhenMarked(t *testing.T) {
 	root := t.TempDir()
+	wild := "c*.txt"
+	if runtime.GOOS == "windows" {
+		wild = "c[1].txt" // no Windows file name can hold a *, so the gate refuses one
+	}
 	host := Options{HardRules: true, Posture: PostureHost}
 	for _, argv := range [][]string{
 		{"worktree", "add", "-b", "feat/x", filepath.Join(filepath.Dir(root), "wt")},
@@ -74,7 +79,7 @@ func TestAHostCommandIsAllowedOnlyWhenMarked(t *testing.T) {
 		{"restore", "--source", hostTestOID, "--", ":(literal)a.txt"},
 		{"restore", "--source", hostTestOID + "^", "--", ":(literal)docs/[a] *.md"},
 		{"restore", "--", ":(literal)docs/[a] *.md"},
-		{"checkout", "--ours", "--", ":(literal)a b.txt", ":(literal)c*.txt"},
+		{"checkout", "--ours", "--", ":(literal)a b.txt", ":(literal)" + wild},
 		{"checkout", "--theirs", "--", ":(literal)a.txt"},
 		{"rm", "-f", "--", ":(literal)a.txt"},
 		{"clean", "-f", "-d", "-q", "--", ":(literal)a.txt"},

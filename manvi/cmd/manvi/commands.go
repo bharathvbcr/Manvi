@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
@@ -513,7 +514,7 @@ var cliCommandHandlers = map[string]*commandLifecycle{
 	},
 }
 
-var cliCommands = buildCLICommands()
+var cliCommands = sync.OnceValue(buildCLICommands)
 
 func buildCLICommands() []cliCommand {
 	specs := clidocs.Commands()
@@ -571,21 +572,21 @@ func runCommandLifecycle(env *dispatchEnv, spec clidocs.CommandSpec, h *commandL
 }
 
 func dispatchTUI(env *dispatchEnv, args []string) error {
-	for _, cmd := range cliCommands {
+	for _, cmd := range cliCommands() {
 		if cmd.spec.Name == "tui" && cmd.handler != nil {
 			return runCommandLifecycle(env, cmd.spec, cmd.handler, "tui", args)
 		}
 	}
-	return fmt.Errorf("unknown command %q\n\n%s", "tui", usage)
+	return fmt.Errorf("unknown command %q\n\n%s", "tui", usage())
 }
 
 func dispatchCommand(env *dispatchEnv, args []string) error {
-	for _, cmd := range cliCommands {
+	for _, cmd := range cliCommands() {
 		if cmd.spec.Matches(args[0]) && cmd.handler != nil {
 			return runCommandLifecycle(env, cmd.spec, cmd.handler, args[0], args[1:])
 		}
 	}
-	return fmt.Errorf("unknown command %q\n\n%s", args[0], usage)
+	return fmt.Errorf("unknown command %q\n\n%s", args[0], usage())
 }
 
 // stateOf is the value a command's validate or prePrepare step handed on. The
