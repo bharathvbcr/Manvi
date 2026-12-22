@@ -906,12 +906,9 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 					expanded := s.expandedCapsules[i]
 					hdrSelected := s.selected == i && s.selectedHeader
 					hdrHovered := s.hoverEntry == i
-					out = append(out, rowRef{
-						entry:        i,
-						line:         cap.headerLine(th, width, expanded, hdrSelected, hdrHovered, verbose),
-						first:        true,
-						capsuleStart: i,
-					})
+					for j, line := range cap.headerRows(th, width, expanded, hdrSelected, hdrHovered, verbose) {
+						out = append(out, rowRef{entry: i, line: line, first: j == 0, capsuleStart: i})
+					}
 					for k := i; k < end; k++ {
 						e := s.entries[k]
 						count := cap.groups[e.group()]
@@ -1412,6 +1409,15 @@ func (s *Scrollback) ToggleCapsule(startIdx int) bool {
 	}
 	open := !s.expandedCapsules[startIdx]
 	s.expandedCapsules[startIdx] = open
+	// A closed work section must not leak the last opened command output
+	// through a pinned warning, even when the detail came from search.
+	if !open && s.Verbosity == VerbosityQuiet {
+		for _, e := range s.entries[start:end] {
+			if e.Foldable && !e.live {
+				e.Folded = true
+			}
+		}
+	}
 	if !open && s.selected >= start && s.selected < end && !s.stopSelectable(s.selected, s.selectedHeader) {
 		s.selected = start
 		s.selectedHeader = true
@@ -1625,12 +1631,17 @@ func (s *Scrollback) ToggleFold() bool {
 				return s.ToggleCapsule(start)
 			}
 		}
-		if group != (workGroup{}) && !group.failure {
-			for _, other := range s.entries[start:end] {
-				if other != e && other.group() == group {
+		if e.routinePolicy() {
+			first := s.selected
+			for offset, other := range s.entries[start:end] {
+				if other != e && !other.absorbed && other.group() == group {
+					first = min(first, start+offset)
 					other.Folded = !e.Folded
 					other.foldSet = true
 				}
+			}
+			if !e.Folded {
+				s.selected = first
 			}
 			s.changed(start)
 		}
@@ -1727,7 +1738,10 @@ func (s *Scrollback) SetSearch(query string, th Theme) bool {
 	for i, e := range s.entries {
 		// A call drawn on its result's row or an entry hidden by Quiet
 		// verbosity has no visible row to jump to.
-		if !s.entryHidden(i) && strings.Contains(e.lowerText(), qLower) {
+		if s.entryHidden(i) {
+			continue
+		}
+		if strings.Contains(e.lowerText(), qLower) || (s.StackWork && s.Verbosity == VerbosityQuiet && e.call != nil && strings.Contains(e.searchCommand(), qLower)) {
 			s.matches = append(s.matches, i)
 		}
 	}
