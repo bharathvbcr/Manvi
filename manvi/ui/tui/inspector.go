@@ -928,6 +928,9 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 }
 
 func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) ([]render.Line, []rowMeta) {
+	// Rendering Markdown drops markup, which can spell a watched credential
+	// that the text did not, so the entry lends its scrubber as build does.
+	th.secrets = cur.secrets
 	c := &ins.cache
 	textLen := len(cur.text())
 	if c.thinkEntry == cur &&
