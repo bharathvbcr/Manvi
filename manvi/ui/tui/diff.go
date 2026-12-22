@@ -552,11 +552,13 @@ func computeOpIntralineSpans(ops []diffOp) [][]byteSpan {
 			i++
 			continue
 		}
-		var dels, adds []int
+		dels := make([]int, 0, 4)
+		adds := make([]int, 0, 4)
 		for i < len(ops) && ops[i].kind != ' ' {
-			if ops[i].kind == '-' {
+			switch ops[i].kind {
+			case '-':
 				dels = append(dels, i)
-			} else if ops[i].kind == '+' {
+			case '+':
 				adds = append(adds, i)
 			}
 			i++

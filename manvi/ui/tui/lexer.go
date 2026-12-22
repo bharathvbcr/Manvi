@@ -442,7 +442,7 @@ func lexLine(raw string, lang string, st lexState) ([]lexToken, lexState) {
 		return lexMarkdownLine(raw), lexState{}
 	}
 
-	var toks []lexToken
+	toks := make([]lexToken, 0, 16)
 	i := 0
 	n := len(raw)
 
@@ -729,7 +729,7 @@ func scanContinued(raw string, pos int, spec *langSpec, st lexState) (int, lexSt
 		if st.mode == lexTripleSingle {
 			quote = '\''
 		}
-		escape := !(spec.isTOML && quote == '\'')
+		escape := !spec.isTOML || quote != '\''
 		for i := pos; i < n; i++ {
 			if escape && raw[i] == '\\' && i+1 < n {
 				i++
@@ -919,7 +919,7 @@ func lexMarkdownLine(raw string) []lexToken {
 	for i < n && (raw[i] == ' ' || raw[i] == '\t') {
 		i++
 	}
-	var toks []lexToken
+	toks := make([]lexToken, 0, 8)
 	if i > 0 {
 		toks = appendTok(toks, 0, i, tokSpace)
 	}
