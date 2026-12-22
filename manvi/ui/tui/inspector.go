@@ -767,7 +767,7 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 		c.thinkPrefix = ""
 		c.thinkPrefixCount = 0
 		c.thinkMD = mdState{thought: true, plain: textStyle}
-		c.thinkLines = nil
+		c.thinkLines = []render.Line{}
 	}
 	var lines []render.Line
 	if shown == "" {
@@ -775,14 +775,22 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 	} else {
 		if done := strings.LastIndexByte(shown, '\n') + 1; done > len(c.thinkPrefix) {
 			rows, consumed := c.thinkMD.blocks(nil, shown[len(c.thinkPrefix):done-1], th, width, true)
-			c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], rows...)
+			if c.thinkPrefixCount > 0 {
+				c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], rows...)
+			} else {
+				c.thinkLines = rows
+			}
 			c.thinkPrefix = shown[:len(c.thinkPrefix)+consumed]
 			c.thinkPrefixCount = len(c.thinkLines)
 		}
 		tail := shown[len(c.thinkPrefix):]
 		md := c.thinkMD
 		tailLines, _ := md.blocks(nil, tail, th, width, false)
-		lines = append(c.thinkLines[:c.thinkPrefixCount], tailLines...)
+		if c.thinkPrefixCount > 0 {
+			lines = append(c.thinkLines[:c.thinkPrefixCount], tailLines...)
+		} else {
+			lines = tailLines
+		}
 	}
 	if rest != "" {
 		lines = append(lines, render.WrapText(omittedMarker(rest), width, th.Subtle())...)
