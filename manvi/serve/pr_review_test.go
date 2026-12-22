@@ -1665,3 +1665,45 @@ func TestPRReviewReportsLatencyAndIncludesAutoFixSpend(t *testing.T) {
 		t.Fatalf("expected ReviewNanoUSD=nil when auto-fix call fails, got %d", *resErr.Budget.ReviewNanoUSD)
 	}
 }
+
+func TestPRReviewSanitizesControlCharactersInFindingFields(t *testing.T) {
+	root, base, head1, _ := makeTestGitRepo(t)
+	mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+		if idx == 0 {
+			return `{"summary":"s","findings":[` +
+				`{"id":"f1","severity":"major","category":"correctness","confidence":"high","path":"a.go\u0007\u0000","line":3,"quote":"func A() int { return 10 }","summary":"underflow\u001b[31m in retry\r\n\u0008wait"}]}`
+		}
+		return `{"summary":"s","findings":[` +
+			`{"id":"f2","severity":"blocker","category":"correctness","confidence":"medium","path":"a.go\u0000","line":3,"quote":"func A() int { return 10 }","summary":"promoted\u0007 summary\tkept\nline2"}]}`
+	})
+	res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head1})
+	if err := res.ReviewRecord.Validate(); err != nil {
+		t.Fatalf("ReviewRecord.Validate() failed after sanitization: %v", err)
+	}
+	if len(res.ReviewRecord.Findings) == 0 {
+		t.Fatalf("expected at least 1 finding in ReviewRecord, got 0")
+	}
+	for i, f := range res.ReviewRecord.Findings {
+		for _, field := range []struct {
+			name string
+			val  string
+		}{
+			{"Location", f.Location},
+			{"Summary", f.Summary},
+			{"Persona", f.Persona},
+			{"Category", f.Category},
+			{"Confidence", f.Confidence},
+			{"Quote", f.Quote},
+		} {
+			for _, r := range field.val {
+				if r < 0x20 && r != '\n' && r != '\t' {
+					t.Errorf("findings[%d].%s still contains control rune %U: %q", i, field.name, r, field.val)
+				}
+			}
+		}
+		if strings.ContainsAny(f.Location, "\r\n\t\x00\x07\x1b") {
+			t.Errorf("findings[%d].Location not single-line sanitized: %q", i, f.Location)
+		}
+	}
+}
+
