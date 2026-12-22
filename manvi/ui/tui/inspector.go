@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -107,6 +108,7 @@ type inspectorCache struct {
 	edits       []inspectorEdit
 
 	thinkEntry   *Entry
+	thinkSecrets *credentials.Scrubber
 	thinkLen     int
 	thinkWidth   int
 	thinkTheme   string
@@ -750,6 +752,7 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 	c := &ins.cache
 	textLen := len(cur.text())
 	if c.thinkEntry == cur &&
+		c.thinkSecrets == cur.secrets &&
 		c.thinkLen == textLen &&
 		c.thinkWidth == width &&
 		c.thinkTheme == th.Name &&
@@ -757,9 +760,11 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 		c.thinkLines != nil {
 		return c.thinkLines
 	}
+	th.secrets = cur.secrets
 	shown, rest := capRendered(cur.text())
 	textStyle := th.Muted().With(render.Italic)
 	if c.thinkEntry != cur ||
+		c.thinkSecrets != cur.secrets ||
 		c.thinkWidth != width ||
 		c.thinkTheme != th.Name ||
 		c.thinkUnicode != th.Unicode ||
@@ -796,6 +801,7 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 		lines = append(lines, render.WrapText(omittedMarker(rest), width, th.Subtle())...)
 	}
 	c.thinkEntry = cur
+	c.thinkSecrets = cur.secrets
 	c.thinkLen = textLen
 	c.thinkWidth = width
 	c.thinkTheme = th.Name

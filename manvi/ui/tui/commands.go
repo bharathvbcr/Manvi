@@ -443,12 +443,8 @@ func (a *App) runCommand(name, args string) []Effect {
 	}
 	switch name {
 	case "clear", "cls":
-		stack := v.Scroll.StackWork
-		verbosity := v.Scroll.Verbosity
-		v.Scroll = NewScrollback()
+		v.Scroll = v.Scroll.cleared()
 		v.suggestedCount = 0
-		v.Scroll.StackWork = stack
-		v.Scroll.Verbosity = verbosity
 		return nil
 	case "inspector":
 		if toggleState != nil {
