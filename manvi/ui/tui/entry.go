@@ -647,7 +647,11 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		add(render.Styled(e.thoughtLabel(), th.Muted()))
 		// Capped as a tool result is, and for the same reason: a model's
 		// thinking can run to megabytes, and unfolding it rendered every byte.
-		addCapped(e.text(), quiet)
+		if placeholder := thoughtPlaceholder(e); placeholder != "" {
+			add(render.Styled(placeholder, quiet))
+		} else {
+			addCapped(e.text(), quiet)
+		}
 
 	case ui.KindToolStart:
 		// A call still running. Once its result arrives this row is the
