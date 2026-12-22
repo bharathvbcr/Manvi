@@ -1237,7 +1237,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				// Normalize path (stripping control characters, "./", and git
 				// diff "a/"/"b/" prefixes) before locating the finding in the
 				// diff anchors so diff-prefixed paths still anchor cleanly.
-				normPath := normalizePRFindingPath(f.Path)
+				normPath := normalizePRFindingPath(f.Path, anchors)
 				// The quote, not the reviewer's count, decides the line: the record
 				// and the inline comment both name where the quoted code is.
 				located, anchored := place.locate(normPath, f.Line, f.Quote)
@@ -4202,19 +4202,27 @@ func sanitizeReviewSingleLine(s string, maxLen int) string {
 	return truncateReviewText(b.String(), maxLen)
 }
 
-func normalizePRFindingPath(p string) string {
+// normalizePRFindingPath spells a reviewer's path the way the diff's anchors do.
+// An "a/" or "b/" is git's prefix only when the path as written is not in the
+// diff and the path without it is; a repository may have a directory so named.
+func normalizePRFindingPath(p string, anchors prAnchors) string {
 	p = sanitizeReviewSingleLine(p, 1024)
 	p = strings.ReplaceAll(p, "\\", "/")
 	for strings.HasPrefix(p, "./") {
 		p = strings.TrimPrefix(p, "./")
 	}
-	if strings.HasPrefix(p, "a/") {
-		p = strings.TrimPrefix(p, "a/")
-	} else if strings.HasPrefix(p, "b/") {
-		p = strings.TrimPrefix(p, "b/")
+	if _, ok := anchors[p]; ok {
+		return p
 	}
-	for strings.HasPrefix(p, "./") {
-		p = strings.TrimPrefix(p, "./")
+	stripped, found := strings.CutPrefix(p, "a/")
+	if !found {
+		stripped, found = strings.CutPrefix(p, "b/")
+	}
+	for strings.HasPrefix(stripped, "./") {
+		stripped = strings.TrimPrefix(stripped, "./")
+	}
+	if _, ok := anchors[stripped]; found && ok {
+		return stripped
 	}
 	return p
 }
