@@ -232,3 +232,100 @@ func TestSiblingProxyBridgeCandidatesIncludesReleaseName(t *testing.T) {
 		t.Fatalf("expected versioned sibling manvi-proxy-bridge-v0.0.5-linux-amd64 in %v", cands)
 	}
 }
+
+func TestResolveContainerProxyBridgeBinaryAliasAndPrecedence(t *testing.T) {
+	t.Run("MANVI_PROXY_BRIDGE_BIN resolves and verifies ELF and SHA-256 when canonical is unset", func(t *testing.T) {
+		dir := t.TempDir()
+		bin, digest := writeFakeELF64(t, dir, "manvi-proxy-bridge-linux-amd64", elf.EM_X86_64, false)
+		t.Setenv(proxyBridgeEnvVar, "")
+		t.Setenv(proxyBridgeAliasEnvVar, bin)
+		t.Setenv(proxyBridgeSHA256EnvVar, digest)
+
+		got, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64")
+		if err != nil || got != bin {
+			t.Fatalf("alias resolution failed: got=%q err=%v", got, err)
+		}
+
+		t.Setenv(proxyBridgeSHA256EnvVar, strings.Repeat("0", 64))
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64"); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+			t.Fatalf("mismatched digest via alias was not rejected: %v", err)
+		}
+	})
+
+	t.Run("MANVI_PROXY_BRIDGE_BINARY takes precedence over MANVI_PROXY_BRIDGE_BIN", func(t *testing.T) {
+		dir := t.TempDir()
+		canonical, _ := writeFakeELF64(t, dir, "bridge-canonical", elf.EM_X86_64, false)
+		alias, _ := writeFakeELF64(t, dir, "bridge-alias", elf.EM_X86_64, false)
+		t.Setenv(proxyBridgeEnvVar, canonical)
+		t.Setenv(proxyBridgeAliasEnvVar, alias)
+		t.Setenv(proxyBridgeSHA256EnvVar, "")
+
+		got, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64")
+		if err != nil || got != canonical {
+			t.Fatalf("canonical should win over alias: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("invalid MANVI_PROXY_BRIDGE_BINARY fails closed even when MANVI_PROXY_BRIDGE_BIN is valid", func(t *testing.T) {
+		dir := t.TempDir()
+		validAlias, _ := writeFakeELF64(t, dir, "bridge-alias", elf.EM_X86_64, false)
+		t.Setenv(proxyBridgeEnvVar, filepath.Join(dir, "missing-bridge"))
+		t.Setenv(proxyBridgeAliasEnvVar, validAlias)
+		t.Setenv(proxyBridgeSHA256EnvVar, "")
+
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64"); err == nil || !strings.Contains(err.Error(), proxyBridgeEnvVar) {
+			t.Fatalf("invalid canonical override must fail closed without falling back to alias: %v", err)
+		}
+
+		t.Setenv(proxyBridgeEnvVar, "relative/bridge")
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64"); err == nil || !strings.Contains(err.Error(), proxyBridgeEnvVar) {
+			t.Fatalf("relative canonical override must fail closed: %v", err)
+		}
+	})
+
+	t.Run("invalid MANVI_PROXY_BRIDGE_BIN fails closed even when WAYLODE_BIN_DIR has a valid binary", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFakeELF64(t, dir, "manvi-proxy-bridge-linux-amd64", elf.EM_X86_64, false)
+		t.Setenv(proxyBridgeEnvVar, "")
+		t.Setenv(proxyBridgeAliasEnvVar, filepath.Join(dir, "missing-alias"))
+		t.Setenv(waylodeBinDirEnvVar, dir)
+		t.Setenv(proxyBridgeSHA256EnvVar, "")
+
+		if _, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64"); err == nil || !strings.Contains(err.Error(), proxyBridgeAliasEnvVar) {
+			t.Fatalf("invalid alias override must fail closed: %v", err)
+		}
+	})
+}
+
+func TestResolveContainerProxyBridgeBinaryWaylodeBinDir(t *testing.T) {
+	t.Run("absolute WAYLODE_BIN_DIR resolves and verifies bridge binary", func(t *testing.T) {
+		dir := t.TempDir()
+		bin, digest := writeFakeELF64(t, dir, "manvi-proxy-bridge-linux-amd64", elf.EM_X86_64, false)
+		t.Setenv(proxyBridgeEnvVar, "")
+		t.Setenv(proxyBridgeAliasEnvVar, "")
+		t.Setenv(waylodeBinDirEnvVar, dir)
+		t.Setenv(proxyBridgeSHA256EnvVar, digest)
+
+		got, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64")
+		if err != nil || got != bin {
+			t.Fatalf("absolute WAYLODE_BIN_DIR failed: got=%q err=%v", got, err)
+		}
+	})
+
+	t.Run("relative WAYLODE_BIN_DIR is ignored", func(t *testing.T) {
+		work := t.TempDir()
+		relDir := filepath.Join(work, "rel-bin")
+		if err := os.MkdirAll(relDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFakeELF64(t, relDir, "manvi-proxy-bridge-linux-amd64", elf.EM_X86_64, false)
+		t.Chdir(work)
+		t.Setenv(proxyBridgeEnvVar, "")
+		t.Setenv(proxyBridgeAliasEnvVar, "")
+		t.Setenv(waylodeBinDirEnvVar, "./rel-bin")
+
+		if cands := waylodeBinDirProxyBridgeCandidates("amd64"); len(cands) != 0 {
+			t.Fatalf("relative WAYLODE_BIN_DIR must produce no candidates, got %v", cands)
+		}
+	})
+}

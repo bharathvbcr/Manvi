@@ -28,7 +28,9 @@ const (
 	containerProxyBridgePath = "/run/manvi-proxy/bridge"
 
 	proxyBridgeEnvVar       = "MANVI_PROXY_BRIDGE_BINARY"
+	proxyBridgeAliasEnvVar  = "MANVI_PROXY_BRIDGE_BIN"
 	proxyBridgeSHA256EnvVar = "MANVI_PROXY_BRIDGE_SHA256"
+	waylodeBinDirEnvVar     = "WAYLODE_BIN_DIR"
 
 	maxBridgeChecksumFileBytes = 1024 * 1024
 )
@@ -97,14 +99,22 @@ func resolveContainerProxyBridgeBinary(ctx context.Context, targetArch string) (
 		return "", err
 	}
 
-	// 1. Explicit override via MANVI_PROXY_BRIDGE_BINARY.
-	if override := strings.TrimSpace(os.Getenv(proxyBridgeEnvVar)); override != "" {
+	// 1. Explicit override via MANVI_PROXY_BRIDGE_BINARY (canonical) or
+	// MANVI_PROXY_BRIDGE_BIN (compatibility alias). If the canonical variable
+	// is set to an invalid path, fail closed without falling through.
+	overrideEnv := proxyBridgeEnvVar
+	override := strings.TrimSpace(os.Getenv(proxyBridgeEnvVar))
+	if override == "" {
+		overrideEnv = proxyBridgeAliasEnvVar
+		override = strings.TrimSpace(os.Getenv(proxyBridgeAliasEnvVar))
+	}
+	if override != "" {
 		clean, vErr := validateContainerBridgePath(override)
 		if vErr != nil {
-			return "", fmt.Errorf("sandbox: invalid %s: %w", proxyBridgeEnvVar, vErr)
+			return "", fmt.Errorf("sandbox: invalid %s: %w", overrideEnv, vErr)
 		}
 		if !isRegularFile(clean) {
-			return "", fmt.Errorf("sandbox: %s points to %q which is not a readable regular file", proxyBridgeEnvVar, clean)
+			return "", fmt.Errorf("sandbox: %s points to %q which is not a readable regular file", overrideEnv, clean)
 		}
 		if err := verifyContainerProxyBridgeBinary(clean, arch); err != nil {
 			return "", err
@@ -127,8 +137,36 @@ func resolveContainerProxyBridgeBinary(ctx context.Context, targetArch string) (
 		}
 	}
 
-	// 3. Build on-demand from the local manvi module source tree with CGO_ENABLED=0.
+	// 3. Relocated suite directory via validated absolute WAYLODE_BIN_DIR.
+	for _, cand := range waylodeBinDirProxyBridgeCandidates(arch) {
+		if isRegularFile(cand) {
+			if err := verifyContainerProxyBridgeBinary(cand, arch); err != nil {
+				return "", err
+			}
+			return cand, nil
+		}
+	}
+
+	// 4. Build on-demand from the local manvi module source tree with CGO_ENABLED=0.
 	return buildStaticLinuxProxyBridge(ctx, arch)
+}
+
+func waylodeBinDirProxyBridgeCandidates(arch string) []string {
+	raw := strings.TrimSpace(os.Getenv(waylodeBinDirEnvVar))
+	if raw == "" {
+		return nil
+	}
+	clean, err := validateContainerBridgePath(raw)
+	if err != nil {
+		return nil
+	}
+	candidates := []string{
+		filepath.Join(clean, "manvi-proxy-bridge-linux-"+arch),
+	}
+	if runtime.GOOS == "linux" && arch == runtime.GOARCH {
+		candidates = append(candidates, filepath.Join(clean, "manvi-proxy-bridge"))
+	}
+	return candidates
 }
 
 func siblingProxyBridgeCandidates(exePath, arch string) []string {

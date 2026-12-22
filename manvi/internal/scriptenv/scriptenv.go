@@ -60,6 +60,7 @@ var Names = []string{
 	"MANVI_EXP_TASK_ROUTER",                   // agents/research_task_router.go
 	"MANVI_WAYLODE_PR_ACTIVE",                 // internal/waylodepr/waylodepr.go
 	"MANVI_CLAUDE_HOME",                       // codingagent/claude_seat.go
+	"MANVI_PROXY_BRIDGE_BIN",                  // sandbox/container_bridge.go
 	"MANVI_PROXY_BRIDGE_SHA256",               // sandbox/container_bridge.go
 	"MANVI_CRED_BROKER_FD_ONLY",               // credentials/brokersource_unix.go
 }
