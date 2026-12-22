@@ -229,6 +229,39 @@ type FileCompleter interface {
 	Files(query string) []string
 }
 
+// DefaultFileViewMaxBytes caps a single file viewer load so oversized files
+// stay responsive and bounded in memory.
+const DefaultFileViewMaxBytes int64 = 512 << 10
+
+// FileReadResult is the bounded result of reading a workspace file or
+// DevCouncil artifact for display in OverlayFileView.
+type FileReadResult struct {
+	// Path is the workspace-relative path (or artifact name).
+	Path string
+	// Content is the bounded text content (empty when Binary is true).
+	Content string
+	// Size is the total file size in bytes.
+	Size int64
+	// Truncated reports whether Content was capped below Size.
+	Truncated bool
+	// Binary reports whether the file contains NUL bytes or non-UTF-8 binary
+	// data in its leading chunk.
+	Binary bool
+	// IsArtifact reports whether the document came from the DevCouncil artifact
+	// store rather than the workspace tree.
+	IsArtifact bool
+	// ArtifactMeta is optional metadata (such as revision or summary) shown in
+	// the file viewer header for artifacts.
+	ArtifactMeta string
+}
+
+// FileReader is an optional extension on Host that reads workspace files and
+// DevCouncil artifacts safely for OverlayFileView.
+type FileReader interface {
+	ReadWorkspaceFile(path string, maxBytes int64) (FileReadResult, error)
+	ReadArtifact(name string, maxBytes int64) (FileReadResult, error)
+}
+
 // ArgPolicy declares how a slash command validates its argument list.
 // The zero value (ArgsCustom) delegates validation to the command handler so
 // existing host stubs and custom-validated commands remain safe by default.

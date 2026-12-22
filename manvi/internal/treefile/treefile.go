@@ -369,8 +369,13 @@ const (
 // (O_NONBLOCK) and checks the handle, not a separate lstat: it must be a
 // regular file, within the link and size policy.
 func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
+	f, _, err := openRegularMode(root, name, o, false)
+	return f, err
+}
+
+func openRegularMode(root *os.Root, name string, o ReadOptions, allowTruncate bool) (*os.File, int64, error) {
 	if o.Limit <= 0 {
-		return nil, errors.New("treefile: a read needs a positive size limit")
+		return nil, 0, errors.New("treefile: a read needs a positive size limit")
 	}
 	for attempt := 0; ; {
 		f, err := safefile.OpenNoFollow(root, filepath.FromSlash(name), os.O_RDONLY, 0)
@@ -382,41 +387,41 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 			// and the look: that is a race, not a refusal, and the open is
 			// retried, and reported as a race if it keeps losing.
 			if !errors.Is(err, fs.ErrNotExist) {
-				return nil, openFailure(name, err)
+				return nil, 0, openFailure(name, err)
 			}
 			info, lerr := lookupName(root, name)
 			switch {
 			case errors.Is(lerr, fs.ErrNotExist):
-				return nil, err
+				return nil, 0, err
 			case lerr == nil && info.Mode().IsRegular():
 				if attempt < openRetries {
 					attempt++
 					continue
 				}
-				return nil, unstableOpenError(name)
+				return nil, 0, unstableOpenError(name)
 			case lerr == nil && info.Mode()&fs.ModeSymlink != 0:
-				return nil, refusal(name, "(a dangling symbolic link): "+err.Error())
+				return nil, 0, refusal(name, "(a dangling symbolic link): "+err.Error())
 			case lerr == nil:
-				return nil, refusal(name, "is not a regular file or a link it can follow: "+err.Error())
+				return nil, 0, refusal(name, "is not a regular file or a link it can follow: "+err.Error())
 			}
-			return nil, fmt.Errorf("%w (after open: %s)", openFailure(name, lerr), err.Error())
+			return nil, 0, fmt.Errorf("%w (after open: %s)", openFailure(name, lerr), err.Error())
 		}
 		info, err := f.Stat()
 		if err != nil {
-			return nil, errors.Join(fmt.Errorf("treefile: inspecting %q: %w", name, err), f.Close())
+			return nil, 0, errors.Join(fmt.Errorf("treefile: inspecting %q: %w", name, err), f.Close())
 		}
 		if !info.Mode().IsRegular() {
-			return nil, errors.Join(refusal(name, "is not a regular file"), f.Close())
+			return nil, 0, errors.Join(refusal(name, "is not a regular file"), f.Close())
 		}
 		if o.SingleLink {
 			beforeLinkCount()
 			n, err := handleLinkCount(f)
 			if err != nil {
-				return nil, errors.Join(fmt.Errorf("treefile: counting the links of %q: %w", name, cannotConfirm(err)), f.Close())
+				return nil, 0, errors.Join(fmt.Errorf("treefile: counting the links of %q: %w", name, cannotConfirm(err)), f.Close())
 			}
 			afterLinkCount()
 			if n > 1 {
-				return nil, errors.Join(refusal(name, fmt.Sprintf("has %d hard links, so it may be a file outside the tree", n)), f.Close())
+				return nil, 0, errors.Join(refusal(name, fmt.Sprintf("has %d hard links, so it may be a file outside the tree", n)), f.Close())
 			}
 			// A count of one is a fact about the file, not about the name: an
 			// attacker who unlinks the in-tree name of a file that is linked outside
@@ -426,29 +431,29 @@ func openRegular(root *os.Root, name string, o ReadOptions) (*os.File, error) {
 			// the open is retried.
 			verdict, err := confirmNamed(root, f, info, name)
 			if err != nil {
-				return nil, errors.Join(err, f.Close())
+				return nil, 0, errors.Join(err, f.Close())
 			}
 			switch verdict {
 			case nameIsHandle:
 			case nameGone:
-				return nil, errors.Join(fmt.Errorf("treefile: %q went away while it was being read: %w", name, fs.ErrNotExist), f.Close())
+				return nil, 0, errors.Join(fmt.Errorf("treefile: %q went away while it was being read: %w", name, fs.ErrNotExist), f.Close())
 			case nameReplaced:
 				if attempt < openRetries {
 					if err := f.Close(); err != nil {
-						return nil, fmt.Errorf("treefile: closing %q: %w", name, err)
+						return nil, 0, fmt.Errorf("treefile: closing %q: %w", name, err)
 					}
 					attempt++
 					continue
 				}
-				return nil, errors.Join(unstableOpenError(name), f.Close())
+				return nil, 0, errors.Join(unstableOpenError(name), f.Close())
 			default:
-				return nil, errors.Join(noVerdict(name, verdict), f.Close())
+				return nil, 0, errors.Join(noVerdict(name, verdict), f.Close())
 			}
 		}
-		if info.Size() > o.Limit {
-			return nil, errors.Join(fmt.Errorf("%w: %q is %d bytes, over the %d-byte limit: %w", ErrRefused, name, info.Size(), o.Limit, ErrTooLarge), f.Close())
+		if !allowTruncate && info.Size() > o.Limit {
+			return nil, 0, errors.Join(fmt.Errorf("%w: %q is %d bytes, over the %d-byte limit: %w", ErrRefused, name, info.Size(), o.Limit, ErrTooLarge), f.Close())
 		}
-		return f, nil
+		return f, info.Size(), nil
 	}
 }
 
@@ -698,4 +703,67 @@ func readOnce(root *os.Root, name string, o ReadOptions) (data []byte, verdict n
 		return nil, verdict, err
 	}
 	return data, nameIsHandle, nil
+}
+
+// ReadPrefix reads up to o.Limit bytes of the regular file name below root,
+// enforcing every containment, link, FIFO, and SingleLink check that ReadFile
+// enforces, without failing on files larger than o.Limit. When the file exceeds
+// o.Limit, truncated is true and totalSize reports the observed file size.
+func ReadPrefix(root *os.Root, name string, o ReadOptions) (data []byte, totalSize int64, truncated bool, err error) {
+	for attempt := 0; ; attempt++ {
+		data, totalSize, truncated, verdict, err := readOncePrefix(root, name, o)
+		switch {
+		case err != nil:
+			return nil, 0, false, err
+		case verdict == nameIsHandle:
+			return data, totalSize, truncated, nil
+		case verdict == nameGone:
+			return nil, 0, false, fmt.Errorf("treefile: %q went away while it was being read: %w", name, fs.ErrNotExist)
+		case verdict == nameReplaced && attempt < openRetries:
+			continue
+		case verdict == nameReplaced:
+			return nil, 0, false, unstableOpenError(name)
+		default:
+			return nil, 0, false, noVerdict(name, verdict)
+		}
+	}
+}
+
+func readOncePrefix(root *os.Root, name string, o ReadOptions) (data []byte, totalSize int64, truncated bool, verdict nameVerdict, err error) {
+	f, size, err := openRegularMode(root, name, o, true)
+	if err != nil {
+		return nil, 0, false, 0, err
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			data, err = nil, errors.Join(err, closeErr)
+		}
+	}()
+	data, err = io.ReadAll(io.LimitReader(f, o.Limit+1))
+	if err != nil {
+		return nil, 0, false, 0, fmt.Errorf("treefile: reading %q: %w", name, err)
+	}
+	if int64(len(data)) > o.Limit {
+		data = data[:o.Limit]
+		truncated = true
+	}
+	if size > o.Limit {
+		truncated = true
+	}
+	if int64(len(data)) > size {
+		size = int64(len(data))
+	}
+	afterRead()
+	if !o.SingleLink {
+		return data, size, truncated, nameIsHandle, nil
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, false, 0, fmt.Errorf("treefile: inspecting %q after reading it: %w", name, err)
+	}
+	verdict, err = confirmNamed(root, f, info, name)
+	if err != nil || verdict != nameIsHandle {
+		return nil, 0, false, verdict, err
+	}
+	return data, size, truncated, nameIsHandle, nil
 }

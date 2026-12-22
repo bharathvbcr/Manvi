@@ -57,6 +57,7 @@ const (
 	CmdSearch
 	CmdFindNext
 	CmdFindPrev
+	CmdOpenFile
 
 	// Inspector drawer.
 	CmdInspectorNextTab
@@ -208,6 +209,7 @@ var bindings = []Binding{
 	{Keys: []string{"R"}, Cmd: CmdExpandAll, Ctx: CtxScrollback, Label: "expand all"},
 	{Keys: []string{"y"}, Cmd: CmdCopy, Ctx: CtxScrollback, Label: "copy", Hint: true},
 	{Keys: []string{"Y"}, Cmd: CmdCopyMenu, Ctx: CtxScrollback, Label: "copy menu"},
+	{Keys: []string{"o"}, Cmd: CmdOpenFile, Ctx: CtxScrollback, Label: "open file"},
 	{Keys: []string{"i"}, Cmd: CmdToggleInspector, Ctx: CtxScrollback, Label: "inspector"},
 	{Keys: []string{"v"}, Cmd: CmdToggleTranscriptVerbosity, Ctx: CtxScrollback, Label: "verbose notices"},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxScrollback, Label: "back to prompt"},
@@ -222,6 +224,7 @@ var bindings = []Binding{
 	{Keys: []string{"left", "h"}, Cmd: CmdInspectorStepPrev, Ctx: CtxInspector, Label: "prev step"},
 	{Keys: []string{"right", "l"}, Cmd: CmdInspectorStepNext, Ctx: CtxInspector, Label: "next step"},
 	{Keys: []string{"e", "enter"}, Cmd: CmdToggleFold, Ctx: CtxInspector, Label: "fold", Hint: true},
+	{Keys: []string{"v"}, Cmd: CmdOpenFile, Ctx: CtxInspector, Label: "view file"},
 	{Keys: []string{"y"}, Cmd: CmdCopy, Ctx: CtxInspector, Label: "copy", Hint: true},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxInspector, Label: "back to prompt", Hint: true},
 
@@ -380,7 +383,11 @@ func (a *App) rune(t ActionRune) []Effect {
 		for _, r := range t.Runes {
 			p.Insert(r)
 		}
-		if a.overlay != nil && a.overlay.Searchable {
+		if a.overlay != nil && a.overlay.Kind == OverlayFileView {
+			if fv := a.overlay.FileView(); fv != nil && fv.mode == fileViewSearch {
+				fv.UpdateSearch(p.Value())
+			}
+		} else if a.overlay != nil && a.overlay.Searchable {
 			a.overlay.Refilter()
 		} else {
 			a.refreshCompletion()
@@ -399,6 +406,9 @@ func (a *App) rune(t ActionRune) []Effect {
 }
 
 func (a *App) key(binding string) []Effect {
+	if a.overlay != nil && a.overlay.Kind == OverlayFileView {
+		return a.fileViewKey(binding)
+	}
 	ctx := a.Context()
 
 	// Digits pick an approval option directly, which is the fastest safe answer
@@ -617,6 +627,18 @@ func (a *App) key(binding string) []Effect {
 		return a.clearDraft()
 	case CmdClearQueue:
 		return a.clearQueue()
+	case CmdOpenFile:
+		v := a.Current()
+		if v == nil {
+			return nil
+		}
+		if ctx == CtxInspector {
+			return a.openFromInspector(v)
+		}
+		if ctx == CtxScrollback {
+			return a.openFromScrollback(v)
+		}
+		return nil
 	case CmdCopy:
 		if v := a.Current(); v != nil {
 			if ctx == CtxInspector && v.Inspector != nil {

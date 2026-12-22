@@ -40,6 +40,8 @@ const (
 	OverlaySuggestions
 	// OverlayHistory is the fuzzy prompt history picker (Ctrl+R).
 	OverlayHistory
+	// OverlayFileView is the modal workspace file and artifact viewer.
+	OverlayFileView
 )
 
 // Item is one row in an overlay.
@@ -111,6 +113,8 @@ type Overlay struct {
 	lastQuery string
 	// views are the query words that select by Item.Tags instead of by text.
 	views []string
+	// fileView holds state when Kind == OverlayFileView.
+	fileView *FileViewState
 }
 
 // noteRows bounds the preview below the list. Command previews can use less.
@@ -140,6 +144,12 @@ func NewOverlay(kind OverlayKind, title string, items []Item, searchable bool) *
 // land in the dropdown instead of the prompt they are meant to be filtering —
 // which reads as the composer having stopped accepting input.
 func (o *Overlay) Query() *Prompt {
+	if o.Kind == OverlayFileView {
+		if o.fileView != nil && o.fileView.mode != fileViewNormal {
+			return o.fileView.input
+		}
+		return nil
+	}
 	if !o.Searchable {
 		return nil
 	}
@@ -458,6 +468,9 @@ func (o *Overlay) noteHeight(width int) int {
 
 // Draw paints the overlay, returning the caret position when it is searchable.
 func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
+	if o.Kind == OverlayFileView {
+		return o.drawFileView(b, r, th)
+	}
 	o.list.Reset()
 	if o.query != nil {
 		o.query.ResetViewport()

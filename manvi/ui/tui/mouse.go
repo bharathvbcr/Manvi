@@ -12,6 +12,12 @@ func (a *App) scroll(t ActionScroll) []Effect {
 	// wheel-dead on the empty startup screen — the one screen where the
 	// palette is the way forward.
 	if a.overlay != nil {
+		if a.overlay.Kind == OverlayFileView {
+			if fv := a.overlay.FileView(); fv != nil {
+				fv.ScrollBy(t.Delta)
+			}
+			return nil
+		}
 		if a.overlay.preview.Rect().Contains(t.X, t.Y) {
 			a.overlay.scrollPreview(t.Delta)
 			return nil
