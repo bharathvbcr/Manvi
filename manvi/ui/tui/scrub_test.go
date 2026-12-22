@@ -295,3 +295,49 @@ func TestAMarkIsNotScrubbedAgain(t *testing.T) {
 		}
 	}
 }
+
+// A live thought is also drawn outside its transcript entry: in the inspector's
+// tab and in the strip above the working row.
+func TestAThoughtIsScrubbedWhereverItIsDrawn(t *testing.T) {
+	const secret = "sk-ant-0123456789"
+	for name, src := range map[string]string{
+		"open line":     "the key is sk-**ant**-0123456789",
+		"finished line": "the key is sk-**ant**-0123456789\nand more",
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := scrubbedRunner(t, secret)
+			v := r.app.Current()
+			v.Scroll.StackWork = true
+			v.Inspector.Open = false
+			r.apply(context.Background(), ActionTurnStarted{SessionID: "S1"})
+			for _, ev := range []ui.Event{
+				{Kind: ui.KindTurnStart, Text: "go"},
+				{Kind: ui.KindToolStart, CallID: "c1", Tool: "read_file", Detail: "a.go"},
+				{Kind: ui.KindToolResult, CallID: "c1", Tool: "read_file", Text: "ok"},
+			} {
+				r.apply(context.Background(), ActionEvent{SessionID: "S1", Event: ev})
+			}
+			for i := range len(src) {
+				r.testText(ui.KindReasoning, src[i:i+1])
+				entries := v.Scroll.Entries()
+				var tab strings.Builder
+				for _, l := range v.Inspector.cachedThinkLines(entries[len(entries)-1], r.app.Theme, 80) {
+					tab.WriteString(l.Text() + "\n")
+				}
+				strip, _ := v.liveThoughtStrip(r.app.Theme, false, 20)
+				for face, got := range map[string]string{"tab": tab.String(), "strip": strip.Text(), "preview": v.liveThoughtPreview()} {
+					if strings.Contains(got, secret) {
+						t.Fatalf("%s after %d bytes: %q", face, i+1, got)
+					}
+				}
+				if i == strings.Index(src, "789")+2 {
+					for face, got := range map[string]string{"tab": tab.String(), "strip": strip.Text()} {
+						if !strings.Contains(got, credentials.Redacted) {
+							t.Errorf("%s does not show the mark: %q", face, got)
+						}
+					}
+				}
+			}
+		})
+	}
+}
