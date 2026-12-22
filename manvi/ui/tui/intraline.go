@@ -33,7 +33,7 @@ type wordTok struct {
 }
 
 func splitIntralineTokens(s string) []wordTok {
-	var out []wordTok
+	out := make([]wordTok, 0, 8)
 	n := len(s)
 	for i := 0; i < n; {
 		r, size := utf8.DecodeRuneInString(s[i:])
@@ -52,7 +52,7 @@ func splitIntralineTokens(s string) []wordTok {
 			j := i + size
 			for j < n {
 				nr, nsz := utf8.DecodeRuneInString(s[j:])
-				if nsz <= 0 || !(unicode.IsLetter(nr) || unicode.IsDigit(nr) || nr == '_') {
+				if nsz <= 0 || (!unicode.IsLetter(nr) && !unicode.IsDigit(nr) && nr != '_') {
 					break
 				}
 				j += nsz
@@ -172,7 +172,7 @@ func computeIntralineSpans(oldLine, newLine string) (oldChanged, newChanged []by
 }
 
 func collectChangedSpans(toks []wordTok, matched []bool) []byteSpan {
-	var spans []byteSpan
+	spans := make([]byteSpan, 0, 4)
 	for i, tk := range toks {
 		if matched[i] {
 			continue
@@ -260,7 +260,6 @@ func renderDiffCodeLine(raw string, lang string, diffKind byte, st *lexState, ch
 			}
 			if ci >= len(changed) || changed[ci].start >= tk.end {
 				line = line.Append(raw[pos:tk.end], base)
-				pos = tk.end
 				break
 			}
 			if pos < changed[ci].start {
