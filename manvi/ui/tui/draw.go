@@ -245,7 +245,7 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 			maxH = r.H
 		}
 		w := r.W * 2 / 3
-		if o.Kind == OverlaySettings || o.Kind == OverlaySuggestions {
+		if o.Kind == OverlaySettings || o.Kind == OverlaySuggestions || o.Kind == OverlayCommands {
 			// Four columns and a note strip: at two-thirds of a hundred
 			// columns the value column was the last thing on the row and the
 			// description was cut after its first few words.

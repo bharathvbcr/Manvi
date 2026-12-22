@@ -38,6 +38,8 @@ const (
 	// OverlayCopy is the contextual smart copy picker (reply, code blocks, diffs, thinking).
 	OverlayCopy
 	OverlaySuggestions
+	// OverlayCommands is the unified searchable session shell command drawer.
+	OverlayCommands
 	// OverlayHistory is the fuzzy prompt history picker (Ctrl+R).
 	OverlayHistory
 	// OverlayFileView is the modal workspace file and artifact viewer.
@@ -219,6 +221,14 @@ func (o *Overlay) refilter() {
 		// subsequence. Keep literal matches in the order the reply gave them.
 		if o.Kind == OverlaySuggestions {
 			if strings.Contains(label, q) || strings.Contains(strings.ToLower(it.Value), q) {
+				sub = append(sub, it)
+			}
+			continue
+		}
+		if o.Kind == OverlayCommands {
+			if strings.Contains(label, q) ||
+				strings.Contains(strings.ToLower(it.Detail), q) ||
+				strings.Contains(strings.ToLower(it.Value), q) {
 				sub = append(sub, it)
 			}
 			continue
@@ -504,7 +514,7 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 	want := o.noteHeight(r.W)
 	room := inner.H - 1 - min(3, len(o.filtered))
 	rows := min(room, want)
-	tooShort := o.Kind != OverlaySuggestions && (b.H < 10 || (r.H < 10 && len(o.filtered) > inner.H-(rows+1)))
+	tooShort := o.Kind != OverlaySuggestions && o.Kind != OverlayCommands && (b.H < 10 || (r.H < 10 && len(o.filtered) > inner.H-(rows+1)))
 	drewNote := want > 0 && len(o.filtered) > 0 && rows > 0 && !tooShort
 	if drewNote {
 		var strip render.Rect
@@ -641,7 +651,7 @@ func (o *Overlay) drawNote(b *render.Buffer, r render.Rect, th Theme) {
 	var rows []render.Line
 	for i, para := range strings.Split(item.Note, "\n") {
 		s := quiet
-		if i == 0 {
+		if i == 0 || o.Kind == OverlayCommands {
 			s = text
 		}
 		rows = append(rows, render.WrapText(para, max(r.W-2, 8), s)...)
@@ -1237,6 +1247,10 @@ func (a *App) acceptOverlay() []Effect {
 		a.overlay = nil
 		a.draftSuggestion(item.Value)
 		return nil
+	case OverlayCommands:
+		a.overlay = nil
+		a.setNotice("copied command ("+sizeLabel(len(item.Value))+")", StatusInfo)
+		return []Effect{EffectCopy{Text: item.Value}}
 	case OverlayCopy:
 		a.overlay = nil
 		return []Effect{EffectCopy{Text: item.Value, Label: item.Label}}
