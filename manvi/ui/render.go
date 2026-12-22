@@ -319,6 +319,9 @@ type Renderer struct {
 	// reasoningTruncated records whether the active reasoning block has already
 	// exceeded maxReasoningRunes and emitted its truncation marker.
 	reasoningTruncated bool
+	// lineAgent is whose event was written last, so that the parent's next piece
+	// does not go on under a child's label.
+	lineAgent string
 	// writeErr holds the first write that did not land. A terminal that is a
 	// terminal never fails, but this face's output is also what a caller gets
 	// when they redirect it, and a run whose account of itself was cut short
@@ -451,7 +454,12 @@ func (r *Renderer) draw(e Event) {
 	// child's. Event.Agent's doc states the condition this satisfies: two
 	// agents' evidence in one stream is only readable if each line says whose
 	// it is. Without it a fan-out's tool banners and gate decisions interleave
-	// into the parent's transcript looking like the parent's own.
+	// into the parent's transcript looking like the parent's own. The parent has
+	// no label, so its line has to be a new one after a child's.
+	if e.Agent != r.lineAgent {
+		r.endStream()
+		r.lineAgent = e.Agent
+	}
 	if e.Agent != "" {
 		r.endStream()
 		r.write("%s[%s]%s ", p.Dim, r.safe(e.Agent), p.Reset)

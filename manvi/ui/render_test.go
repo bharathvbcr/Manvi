@@ -481,6 +481,24 @@ func TestStreamedReasoningPreservesAgentAttribution(t *testing.T) {
 	}
 }
 
+// The parent's text has no label, so on a child's line it would read as the
+// child's.
+func TestTheParentDoesNotGoOnUnderAChildsLabel(t *testing.T) {
+	for _, child := range []Kind{KindText, KindReasoning} {
+		for _, parent := range []Kind{KindText, KindReasoning} {
+			r, buf := renderer(t)
+			r.Emit(Event{Kind: parent, Text: "one "})
+			r.Emit(Event{Kind: parent, Text: "two"})
+			r.Emit(Event{Kind: child, Agent: "kid", Text: "hm"})
+			r.Emit(Event{Kind: parent, Text: "three"})
+			r.Emit(Event{Kind: KindTurnEnd})
+			if got, want := buf.String(), "one two\n[kid] hm\nthree\n"; got != want {
+				t.Errorf("%s around a child's %s: got %q, want %q", parent, child, got, want)
+			}
+		}
+	}
+}
+
 // TestColourSurvivesADecoratedStdout.
 //
 // The composition root hands every command a stdout that remembers a failed
