@@ -399,6 +399,10 @@ func (f *fakeCallbackGitHubClient) QuerySiblingPRs(_ context.Context, _, _, _, _
 	return prgateapp.SiblingDiscoverySnapshot{}, nil
 }
 
+func (f *fakeCallbackGitHubClient) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, _ prgateapp.PullRequestReviewRequest) (*prgateapp.PullRequestReviewResponse, error) {
+	return &prgateapp.PullRequestReviewResponse{ID: 1}, nil
+}
+
 func TestWorkerCompletionPassesDevCouncilHandleReviewCallback(t *testing.T) {
 	mirrorRoot, baseSHA, headSHA := createBareMirrorFixture(t, "acme", "calc")
 	fakeRedact := writeFakeDCRedact(t)
