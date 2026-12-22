@@ -16,7 +16,7 @@ func TestHarnessHostReadWorkspaceFileContainmentAndBounds(t *testing.T) {
 	outside := t.TempDir()
 
 	// Normal nested file.
-	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(ws, "pkg"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(ws, "pkg", "hello.go"), []byte("package pkg\nfunc Hi() {}\n"), 0o600); err != nil {
