@@ -1706,4 +1706,3 @@ func TestPRReviewSanitizesControlCharactersInFindingFields(t *testing.T) {
 		}
 	}
 }
-
