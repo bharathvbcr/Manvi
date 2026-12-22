@@ -80,8 +80,8 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
     "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
     "contract_digest": "31af3360e4e882b043c29bee038121267e30f9c753bff9ff958fc0c78d687e1d",
-    "contract_manifest_digest": "ce04aec57c91374f962fb8a2834c55d43a9f3fa6a2e97e14f14486d52c6d35fa",
-    "contract_package_version": "1.1.0",
+    "contract_manifest_digest": "9a1bd6f6a9d62a665a6bccead75f8ecfe6b3b515a168ee157f5c3397b3c7a785",
+    "contract_package_version": "1.2.0",
     "governance": {
       "active_grant_count": 0,
       "degraded_checks": [],
