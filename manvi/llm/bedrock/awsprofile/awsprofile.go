@@ -496,14 +496,19 @@ func parseExpiry(v string) (time.Time, error) {
 	return time.Parse("2006-01-02T15:04:05UTC", v)
 }
 
-// cli resolves the AWS CLI executable. exec.LookPath refuses a match in the
-// current directory, so a checkout cannot plant an `aws` that is run instead.
+// LookCLI finds the AWS CLI when Options.CLI names none. The default refuses a
+// match in the current directory. A host that runs an agent replaces it with its
+// own rule for which PATH entries the agent cannot write, because the program
+// found here is handed the operator's AWS files.
+var LookCLI = exec.LookPath
+
+// cli resolves the AWS CLI executable.
 func (s *Source) cli() (string, error) {
-	name := s.opts.CLI
+	look, name := exec.LookPath, s.opts.CLI
 	if name == "" {
-		name = "aws"
+		look, name = LookCLI, "aws"
 	}
-	path, err := exec.LookPath(name)
+	path, err := look(name)
 	if err != nil {
 		return "", s.errorf("is an SSO profile, and SSO keys are fetched with the AWS CLI, which was not found (%w); install AWS CLI v2", err)
 	}

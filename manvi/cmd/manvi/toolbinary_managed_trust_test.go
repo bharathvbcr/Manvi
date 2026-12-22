@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 )
 
 // The managed coding agents (claude, agy) run on the host, outside the gate,
@@ -197,7 +198,7 @@ func TestADeveloperBuildStillSkipsAWrapperAndIgnoresTheAgentWritableFilter(t *te
 		t.Skip("POSIX shebang fixtures")
 	}
 	withoutSystemAgentInstalls(t)
-	root := t.TempDir()
+	root := resolvedTempDir(t)
 	advChdir(t, root)
 	t.Setenv("MANVI_PROJECT_ROOT", root)
 	t.Setenv("HOME", t.TempDir())
@@ -320,5 +321,23 @@ func TestInstalledClaudeVersionsOrderBySemverPrecedence(t *testing.T) {
 	slices.Reverse(got)
 	if strings.Join(got, " ") != strings.Join(ascending, " ") {
 		t.Fatalf("newest-first order reversed =\n%v\nwant\n%v", got, ascending)
+	}
+}
+
+// The AWS CLI is handed the operator's AWS files, so a release build never takes
+// one from a directory the agent can write, even one PATH names absolutely.
+func TestTheAWSCLIIsNotTakenFromAnAgentWritableDirectory(t *testing.T) {
+	root, _ := managedTrustWorkspace(t)
+	planted := filepath.Join(root, "bin")
+	writeExecFile(t, filepath.Join(planted, "aws"), []byte("#!/bin/sh\n"))
+	t.Setenv("PATH", planted)
+	if got, err := awsprofile.LookCLI("aws"); err == nil || !strings.Contains(err.Error(), "agent-writable") {
+		t.Fatalf("LookCLI = %q, %v; want a refusal naming the agent-writable directory", got, err)
+	}
+	trusted := resolvedTempDir(t)
+	writeExecFile(t, filepath.Join(trusted, "aws"), []byte("#!/bin/sh\n"))
+	t.Setenv("PATH", planted+string(os.PathListSeparator)+trusted)
+	if got, err := awsprofile.LookCLI("aws"); err != nil || got != filepath.Join(trusted, "aws") {
+		t.Fatalf("LookCLI = %q, %v; want the one outside the workspace", got, err)
 	}
 }
