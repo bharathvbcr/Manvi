@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -65,8 +66,12 @@ type FileViewState struct {
 
 // FileViewOverlay builds a modal file viewer overlay for res positioned at
 // startLine (1-based; values <= 1 open at the first line).
-func FileViewOverlay(res FileReadResult, startLine int) *Overlay {
-	cleanPath := sanitizeHeaderPath(res.Path)
+//
+// The host reads the file, so none of it came in as an event and was cleaned
+// there. The credentials secrets watches are taken out here, ahead of anything
+// that is drawn, searched or copied.
+func FileViewOverlay(res FileReadResult, startLine int, secrets *credentials.Scrubber) *Overlay {
+	cleanPath := sanitizeHeaderPath(ui.CleanText(secrets, res.Path))
 	if cleanPath == "" {
 		cleanPath = "(unnamed)"
 	}
@@ -82,15 +87,17 @@ func FileViewOverlay(res FileReadResult, startLine int) *Overlay {
 		Truncated:    res.Truncated,
 		Binary:       res.Binary,
 		IsArtifact:   res.IsArtifact,
-		ArtifactMeta: sanitizeHeaderPath(res.ArtifactMeta),
+		ArtifactMeta: sanitizeHeaderPath(ui.CleanText(secrets, res.ArtifactMeta)),
 		matchIdx:     -1,
 	}
 
 	if !res.Binary {
-		clean := strings.ToValidUTF8(res.Content, "")
+		// Scrubbed before the line endings change, for a value that holds some,
+		// and again by CleanText, for one that only this rewriting made whole.
+		clean := strings.ToValidUTF8(ui.ScrubText(secrets, res.Content), "")
 		clean = strings.ReplaceAll(clean, "\r\n", "\n")
 		clean = strings.ReplaceAll(clean, "\r", "\n")
-		clean = ui.Sanitize(clean)
+		clean = ui.CleanText(secrets, clean)
 		fv.rawContent = clean
 		if clean == "" {
 			fv.lines = nil
@@ -897,10 +904,10 @@ func (a *App) openFileView(path string, startLine int) []Effect {
 	}
 	res, err := fr.ReadWorkspaceFile(path, DefaultFileViewMaxBytes)
 	if err != nil {
-		a.setNotice("cannot view "+sanitizeHeaderPath(path)+": "+err.Error(), StatusWarn)
+		a.setNotice(ui.CleanText(a.secrets, "cannot view "+sanitizeHeaderPath(path)+": "+err.Error()), StatusWarn)
 		return nil
 	}
-	a.overlay = FileViewOverlay(res, startLine)
+	a.overlay = FileViewOverlay(res, startLine, a.secrets)
 	return nil
 }
 
@@ -912,11 +919,11 @@ func (a *App) openArtifactView(name string) []Effect {
 	}
 	res, err := fr.ReadArtifact(name, DefaultFileViewMaxBytes)
 	if err != nil {
-		a.setNotice("cannot view artifact "+sanitizeHeaderPath(name)+": "+err.Error(), StatusWarn)
+		a.setNotice(ui.CleanText(a.secrets, "cannot view artifact "+sanitizeHeaderPath(name)+": "+err.Error()), StatusWarn)
 		return nil
 	}
 	res.IsArtifact = true
-	a.overlay = FileViewOverlay(res, 1)
+	a.overlay = FileViewOverlay(res, 1, a.secrets)
 	return nil
 }
 
