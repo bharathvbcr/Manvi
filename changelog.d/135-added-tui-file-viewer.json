@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "A file viewer overlay in the TUI: `/view PATH[:LINE]` (alias `/open`), or `o` on a transcript entry, shows a workspace file or artifact with search, line copy (`y`) and whole-content copy (`Y`).",
+  "pr": 890
+}
