@@ -163,6 +163,21 @@ type Event struct {
     PrefillDisproved         int            `json:"prefill_disproved,omitempty"`
     UnknownKinds             int            `json:"unknown_kinds,omitempty"`
     Panicked                 int            `json:"panicked,omitempty"`
+
+    // Images carries multimodal image attachments associated with the event
+    // (such as user-attached images on KindTurnStart or images returned by tools
+    // on KindToolResult).
+    Images []ImageAttachment `json:"images,omitempty"`
+}
+
+type ImageAttachment struct {
+    MediaType string `json:"media_type"`
+    Width     int    `json:"width,omitempty"`
+    Height    int    `json:"height,omitempty"`
+    ByteSize  int    `json:"byte_size,omitempty"`
+    Alt       string `json:"alt,omitempty"`
+    Source    string `json:"source,omitempty"`
+    Data      []byte `json:"data,omitempty"`
 }
 
 type ModelUsage struct {

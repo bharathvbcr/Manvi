@@ -530,6 +530,9 @@ func (v *AgentView) Queue(text string) {
 // QueueContent adds a multimodal follow-up prompt (text and optional images)
 // to run when the current turn ends.
 func (v *AgentView) QueueContent(text string, images []llm.ImageBlock) {
+	if v == nil {
+		return
+	}
 	v.queued = append(v.queued, text)
 	v.queuedImages = append(v.queuedImages, images)
 }
