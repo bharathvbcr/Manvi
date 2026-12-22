@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -314,5 +315,49 @@ func TestSpendBreakerLinuxXDGSplitAndLegacyFallback(t *testing.T) {
 	}
 	if err := CheckSpendBreaker("", "sess-fresh"); err != nil {
 		t.Fatalf("expected stateDir snapshot ($0.50) to take precedence over legacy configDir, got %v", err)
+	}
+}
+
+// A test that names no Waylode folder must not touch the one belonging to
+// whoever runs the suite: these tests once wrote years of fake spend into it.
+func TestRecordSpendStepInATestLeavesTheRealJournalAlone(t *testing.T) {
+	clearWaylodeSpendEnv(t)
+	_, stateDir, explicit, err := resolveSpendDirs("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !inTestWithRealHome(explicit) {
+		t.Fatal("the default folder is not recognised as the real one")
+	}
+	session := "manvi-real-journal-probe-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	// Priced at the least that is recorded, in case the guard is broken.
+	if err := RecordSpendStep("", session, "", "test", llm.Usage{}, 1, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(stateDir, spendLiveJournalFile))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), session) {
+		t.Fatalf("the test wrote to the real journal in %s", stateDir)
+	}
+
+	// A test that moves its home gets the ordinary behaviour, in that home.
+	home := t.TempDir()
+	for _, key := range []string{"HOME", "USERPROFILE", "APPDATA", "XDG_CONFIG_HOME", "XDG_STATE_HOME"} {
+		t.Setenv(key, home)
+	}
+	_, stateDir, _, err = resolveSpendDirs("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := RecordSpendStep("", session, "", "test", llm.Usage{}, 1, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, spendLiveJournalFile)); err != nil {
+		t.Fatalf("no journal in the test's own home: %v", err)
 	}
 }

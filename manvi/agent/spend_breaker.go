@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -33,6 +34,33 @@ const (
 var ErrSpendBreakerTripped = errors.New("spend_breaker_tripped")
 
 var spendSessionSeq atomic.Uint64
+
+// startHome is the home folder the process started with.
+var startHome, _ = os.UserHomeDir()
+
+// inTestWithRealHome reports a `go test` binary that would use the Waylode
+// folder of whoever runs it. The tests price steps at will, so one that named no
+// folder of its own wrote fake spend into the real journal, and read the real
+// limits. Such a test records nothing and is held to no limit.
+func inTestWithRealHome(explicit bool) bool {
+	if explicit || !testing.Testing() {
+		return false
+	}
+	for _, key := range []string{"XDG_CONFIG_HOME", "XDG_STATE_HOME", "APPDATA"} {
+		if os.Getenv(key) != startEnv[key] {
+			return false
+		}
+	}
+	home, err := os.UserHomeDir()
+	return err == nil && home == startHome
+}
+
+// startEnv is what the other variables that move the default folder held then.
+var startEnv = map[string]string{
+	"XDG_CONFIG_HOME": os.Getenv("XDG_CONFIG_HOME"),
+	"XDG_STATE_HOME":  os.Getenv("XDG_STATE_HOME"),
+	"APPDATA":         os.Getenv("APPDATA"),
+}
 
 func nextManviSessionID() string {
 	for _, envKey := range []string{"WAYLODE_SESSION_ID", "MANVI_SESSION_ID"} {
@@ -271,6 +299,10 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 		return fmt.Errorf("%w: could not resolve Waylode config directory: %v", ErrSpendBreakerTripped, err)
 	}
 
+	if inTestWithRealHome(explicit) {
+		return nil
+	}
+
 	breakersPath := filepath.Join(configDir, spendBreakersFile)
 	cfg := defaultSpendBreakerConfig()
 	if raw, rerr := readBoundedFile(breakersPath, maxSpendConfigBytes); rerr != nil {
@@ -457,6 +489,9 @@ func RecordSpendStep(
 	configDir, stateDir, explicit, err := resolveSpendDirs(configDirOverride)
 	if err != nil {
 		return err
+	}
+	if inTestWithRealHome(explicit) {
+		return nil
 	}
 	if !explicit {
 		_, cerr := os.Stat(configDir)
