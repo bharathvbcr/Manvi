@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "TUI replies draw LaTeX math. `\\[…\\]`, `$$…$$` and `math` fences are laid out in two dimensions (fractions, roots, limits, matrices, `cases`, `aligned`); `\\(…\\)` and `$…$` inside a sentence become one row. A formula wider than the pane wraps in its one-row form, terminals without Unicode get ASCII, and anything that does not parse, along with prices and shell variables, stays as written."
+}

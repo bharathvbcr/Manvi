@@ -1694,17 +1694,14 @@ func (s *Scrollback) SelectedText() string {
 		return ""
 	}
 	raw := e.text()
-	first := strings.Index(raw, "```")
-	if first >= 0 {
-		afterFirst := raw[first+3:]
-		if nl := strings.IndexByte(afterFirst, '\n'); nl >= 0 {
-			rest := afterFirst[nl+1:]
-			if end := strings.Index(rest, "```"); end >= 0 {
-				if !strings.Contains(rest[end+3:], "```") {
-					return strings.TrimRight(rest[:end], "\r\n")
-				}
-			}
+	var fenced []codeBlock
+	for _, b := range extractCodeBlocks(raw) {
+		if b.Index > 0 {
+			fenced = append(fenced, b)
 		}
+	}
+	if len(fenced) == 1 {
+		return strings.TrimRight(fenced[0].Code, "\r\n")
 	}
 	return raw
 }
