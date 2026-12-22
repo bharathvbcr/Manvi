@@ -50,6 +50,11 @@ func Project(e session.Event) []Event {
 			base.Kind = KindTurnStart
 		}
 		base.Text = data.Message.Text()
+		for _, block := range data.Message.Content {
+			if img, ok := block.(llm.ImageBlock); ok {
+				base.Images = append(base.Images, ImageAttachmentFromBlock(img, "", ""))
+			}
+		}
 		return []Event{base}
 
 	case session.AssistantChunk:
@@ -117,7 +122,20 @@ func Project(e session.Event) []Event {
 		}
 		base.Kind = KindToolResult
 		base.CallID = string(data.ToolCallID)
-		base.Text = data.Text
+		if len(data.Content) > 0 {
+			var textParts strings.Builder
+			for _, block := range data.Content {
+				switch b := block.(type) {
+				case llm.TextBlock:
+					textParts.WriteString(b.Text)
+				case llm.ImageBlock:
+					base.Images = append(base.Images, ImageAttachmentFromBlock(b, "", ""))
+				}
+			}
+			base.Text = textParts.String()
+		} else {
+			base.Text = data.Text
+		}
 		base.IsError = data.IsError
 		return []Event{base}
 

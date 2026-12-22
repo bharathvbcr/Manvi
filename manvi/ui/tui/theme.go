@@ -89,6 +89,12 @@ type Theme struct {
 
 	// Unicode reports whether box drawing and block elements are safe.
 	Unicode bool
+	// Graphics reports the native terminal graphics protocol (Kitty, iTerm2,
+	// or none for half-block fallback).
+	Graphics render.GraphicsProtocol
+	// WorkspaceRoot is the verified local workspace root used to resolve local
+	// markdown image previews without fetching remote URLs.
+	WorkspaceRoot string
 }
 
 // Dark is the default. It is built around a near-black surface rather than pure

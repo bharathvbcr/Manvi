@@ -312,6 +312,10 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 	if light, known := r.term.MeasuredLightBackground(); known {
 		r.app.Theme = PickThemeFor(r.term.Profile(), r.term.Unicode(), light)
 	}
+	r.app.Theme.Graphics = r.term.Graphics()
+	if cwd, cwdErr := os.Getwd(); cwdErr == nil {
+		r.app.Theme.WorkspaceRoot = cwd
+	}
 	// Registered first so it runs last: the producers are released (done is
 	// closed) and the terminal is back before the wait, and a turn cancelled by
 	// quitting finishes persisting before Run returns, which is before the
@@ -355,6 +359,7 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 
 	w, h := r.term.Size()
 	r.painter = render.NewPainter(w, h, r.term.Profile())
+	r.painter.SetGraphics(r.term.Graphics())
 	r.painter.SetSynchronized(true)
 	// Through apply rather than straight to Dispatch, so apply is the only way
 	// an action reaches the app. A second door is a second place for the
@@ -886,7 +891,7 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 	switch t := e.(type) {
 	case EffectSubmit:
 		r.startTurn(ctx, t.SessionID, func(c context.Context) error {
-			return r.cfg.Host.Submit(c, t.SessionID, t.Text)
+			return r.cfg.Host.Submit(c, t.SessionID, t.Text, t.ImageBlocks()...)
 		})
 
 	case EffectCommand:
@@ -1030,12 +1035,24 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 
 	case EffectPasteClipboard:
 		go func() {
-			text, err := readNativeClipboard(ctx, os.Getenv)
-			if err != nil || text == "" {
+			payload, err := readNativeClipboardPayload(ctx, os.Getenv)
+			if err != nil {
+				if errors.Is(err, errClipboardImageInvalid) {
+					r.post(ActionNotice{Text: err.Error(), Status: StatusWarn})
+					return
+				}
 				r.post(ActionNotice{Text: "clipboard empty or unavailable — use terminal paste (Cmd+V)", Status: StatusWarn})
 				return
 			}
-			r.post(ActionPaste{Text: text})
+			if payload.Image != nil {
+				r.post(ActionPasteImage{Image: *payload.Image})
+				return
+			}
+			if payload.Text == "" {
+				r.post(ActionNotice{Text: "clipboard empty or unavailable — use terminal paste (Cmd+V)", Status: StatusWarn})
+				return
+			}
+			r.post(ActionPaste{Text: payload.Text})
 		}()
 
 	case EffectExternalEditor:

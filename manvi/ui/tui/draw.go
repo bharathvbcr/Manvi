@@ -11,6 +11,7 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 	w, h := b.W, b.H
 	a.width, a.height = w, h
 	full := render.Rect{X: 0, Y: 0, W: w, H: h}
+	b.ClearImages()
 	b.Fill(full, ' ', a.Theme.Base())
 	a.overlayRect = render.Rect{}
 
@@ -55,6 +56,7 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 
 	if a.inspectorModalOpen() {
 		a.drawInspectorModal(b, full)
+		b.ClearImagesInRect(a.overlayRect)
 		caret = render.Rect{}
 	}
 	if a.notice != "" {
@@ -66,6 +68,7 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		} else {
 			caret = render.Rect{}
 		}
+		b.ClearImagesInRect(a.overlayRect)
 	}
 	return caret
 }

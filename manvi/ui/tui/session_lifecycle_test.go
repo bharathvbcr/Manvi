@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/input"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -318,7 +319,7 @@ type closeSyncHost struct {
 	ignoreCtx          chan struct{}
 }
 
-func (h *closeSyncHost) Submit(ctx context.Context, _, _ string) error {
+func (h *closeSyncHost) Submit(ctx context.Context, _, _ string, _ ...llm.ImageBlock) error {
 	if h.ignoreCtx != nil {
 		<-h.ignoreCtx
 		return nil

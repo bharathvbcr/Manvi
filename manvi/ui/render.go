@@ -76,7 +76,22 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.MalformedExhaustedReason = clean(e.MalformedExhaustedReason)
 	e.MalformedReasons = cleanIntMapKeys(e.MalformedReasons, clean)
 	e.FallbackFormats = cleanIntMapKeys(e.FallbackFormats, clean)
+	e.Images = cleanImages(e.Images, clean)
 	return e
+}
+
+func cleanImages(in []ImageAttachment, clean func(string) string) []ImageAttachment {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]ImageAttachment, len(in))
+	for i, img := range in {
+		img.MediaType = clean(img.MediaType)
+		img.Alt = clean(img.Alt)
+		img.Source = clean(img.Source)
+		out[i] = img
+	}
+	return out
 }
 
 func cleanIntMapKeys(m map[string]int, clean func(string) string) map[string]int {

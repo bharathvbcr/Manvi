@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 type clipboardBackend struct {
@@ -37,6 +38,20 @@ const (
 	screenDCSChunkSize       = 76
 	clipboardTruncatedNotice = "[truncated to 1 MiB]"
 )
+
+var errClipboardImageInvalid = errors.New("clipboard image invalid")
+
+type clipboardPayload struct {
+	Text  string
+	Image *ui.ImageAttachment
+}
+
+var clipboardImageTypes = []string{
+	"image/png",
+	"image/jpeg",
+	"image/gif",
+	"image/webp",
+}
 
 var (
 	darwinWriteBackends = []clipboardBackend{
@@ -133,7 +148,7 @@ func isRemoteSession(getenv func(string) string) bool {
 // clipboard executables.
 func isAllowedClipboardTool(name string) bool {
 	switch name {
-	case "pbcopy", "pbpaste", "wl-copy", "wl-paste", "xclip", "xsel":
+	case "pbcopy", "pbpaste", "pngpaste", "osascript", "wl-copy", "wl-paste", "xclip", "xsel":
 		return true
 	default:
 		return false
@@ -272,4 +287,156 @@ func readNativeClipboard(ctx context.Context, getenv func(string) string) (strin
 		}
 	}
 	return "", errors.New("no native clipboard backend available")
+}
+
+// runClipboardReadBytes executes an audited clipboard command and reads raw
+// binary output capped at limit+1 bytes so oversized images are rejected cleanly.
+func runClipboardReadBytes(ctx context.Context, limit int, path string, args ...string) ([]byte, bool, error) {
+	out := &limitedBuffer{limit: limit}
+	cmd := exec.CommandContext(ctx, path, args...) // #nosec G204 -- path is resolved via resolveClipboardBinary from audited allow-list
+	cmd.Env = childenv.Inherit()
+	cmd.Stdout = out
+	if err := cmd.Run(); err != nil {
+		return nil, false, err
+	}
+	return out.buf.Bytes(), out.truncated, nil
+}
+
+// parseClipboardImageBytes validates raw clipboard image bytes against the
+// 8 MiB limit and sniffed PNG/JPEG/GIF/WebP media type rules.
+func parseClipboardImageBytes(data []byte, truncated bool) (*ui.ImageAttachment, error) {
+	if truncated || len(data) > ui.MaxImageBytes {
+		return nil, fmt.Errorf("%w: clipboard image exceeds 8 MiB limit", errClipboardImageInvalid)
+	}
+	if len(data) == 0 {
+		return nil, nil
+	}
+	media, w, h, err := ui.ValidateImageBytes(data)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errClipboardImageInvalid, err)
+	}
+	return &ui.ImageAttachment{
+		MediaType: media,
+		Width:     w,
+		Height:    h,
+		ByteSize:  len(data),
+		Source:    "clipboard." + strings.ToLower(ui.ShortMediaType(media)),
+		Data:      data,
+	}, nil
+}
+
+// selectClipboardImageType picks the first supported image MIME type advertised
+// in a newline-separated target list (from wl-paste --list-types or xclip -t TARGETS).
+func selectClipboardImageType(targetList string) string {
+	have := make(map[string]bool)
+	for _, line := range strings.Split(targetList, "\n") {
+		t := strings.ToLower(strings.TrimSpace(line))
+		if t != "" {
+			have[t] = true
+		}
+	}
+	for _, want := range clipboardImageTypes {
+		if have[want] {
+			return want
+		}
+	}
+	return ""
+}
+
+// readNativeClipboardImage attempts to read an image from the local OS
+// clipboard via audited utilities, bounded by clipboardTimeout and 8 MiB.
+func readNativeClipboardImage(ctx context.Context, getenv func(string) string) (*ui.ImageAttachment, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if isRemoteSession(getenv) {
+		return nil, errors.New("remote session")
+	}
+	tctx, cancel := context.WithTimeout(ctx, clipboardTimeout)
+	defer cancel()
+
+	switch runtime.GOOS {
+	case "linux":
+		if getenv("WAYLAND_DISPLAY") != "" {
+			if wlPaste, err := resolveClipboardBinary("wl-paste", getenv); err == nil {
+				if rawTargets, _, err := runClipboardReadBytes(tctx, 64<<10, wlPaste, "--list-types"); err == nil {
+					if mime := selectClipboardImageType(string(rawTargets)); mime != "" {
+						data, trunc, err := runClipboardReadBytes(tctx, ui.MaxImageBytes+1, wlPaste, "--no-newline", "--type", mime)
+						if err == nil {
+							return parseClipboardImageBytes(data, trunc)
+						}
+					}
+				}
+			}
+		}
+		if xclip, err := resolveClipboardBinary("xclip", getenv); err == nil {
+			if rawTargets, _, err := runClipboardReadBytes(tctx, 64<<10, xclip, "-selection", "clipboard", "-t", "TARGETS", "-o"); err == nil {
+				if mime := selectClipboardImageType(string(rawTargets)); mime != "" {
+					data, trunc, err := runClipboardReadBytes(tctx, ui.MaxImageBytes+1, xclip, "-selection", "clipboard", "-t", mime, "-o")
+					if err == nil {
+						return parseClipboardImageBytes(data, trunc)
+					}
+				}
+			}
+		}
+	case "darwin":
+		if pngpaste, err := resolveClipboardBinary("pngpaste", getenv); err == nil {
+			if data, trunc, err := runClipboardReadBytes(tctx, ui.MaxImageBytes+1, pngpaste, "-"); err == nil && len(data) > 0 {
+				return parseClipboardImageBytes(data, trunc)
+			}
+		}
+		if osascript, err := resolveClipboardBinary("osascript", getenv); err == nil {
+			// Check whether the macOS pasteboard currently holds PNG or JPEG data.
+			info, _, err := runClipboardReadBytes(tctx, 8<<10, osascript, "-e", "clipboard info")
+			if err == nil && (strings.Contains(string(info), "PNGf") || strings.Contains(string(info), "JPEG")) {
+				// Use JXA (ObjC NSPasteboard) to write PNG bytes directly to stdout as base64.
+				const jxa = `ObjC.import('AppKit'); ObjC.import('Foundation'); ` +
+					`var pb = $.NSPasteboard.generalPasteboard; ` +
+					`var d = pb.dataForType($.NSPasteboardTypePNG); ` +
+					`if (!d || d.isNil()) { var img = $.NSImage.alloc.initWithPasteboard(pb); if (img && !img.isNil()) { var tiff = img.TIFFRepresentation; if (tiff && !tiff.isNil()) { var rep = $.NSBitmapImageRep.imageRepWithData(tiff); if (rep && !rep.isNil()) { d = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({})); } } } } ` +
+					`if (d && !d.isNil()) { d.base64EncodedStringWithOptions(0).js; } else { ""; }`
+				b64Limit := base64.StdEncoding.EncodedLen(ui.MaxImageBytes+1) + 64
+				rawB64, trunc, err := runClipboardReadBytes(tctx, b64Limit, osascript, "-l", "JavaScript", "-e", jxa)
+				if err == nil {
+					if trunc {
+						return nil, fmt.Errorf("%w: clipboard image exceeds 8 MiB limit", errClipboardImageInvalid)
+					}
+					trimmed := strings.TrimSpace(string(rawB64))
+					if trimmed != "" {
+						decoded, decErr := base64.StdEncoding.DecodeString(trimmed)
+						if decErr == nil && len(decoded) > 0 {
+							return parseClipboardImageBytes(decoded, false)
+						}
+					}
+				}
+			}
+		}
+	}
+	return nil, nil
+}
+
+// readNativeClipboardPayload reads an image or plain text from the local OS
+// clipboard. When an image format is active (or when no text is present), image
+// bytes are preferred; otherwise plain text is returned.
+func readNativeClipboardPayload(ctx context.Context, getenv func(string) string) (clipboardPayload, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if isRemoteSession(getenv) {
+		return clipboardPayload{}, errors.New("remote session")
+	}
+	// Check for an active clipboard image first so copying a screenshot works
+	// even when the OS also places a filename or metadata string in text/plain.
+	img, imgErr := readNativeClipboardImage(ctx, getenv)
+	if imgErr != nil && errors.Is(imgErr, errClipboardImageInvalid) {
+		return clipboardPayload{}, imgErr
+	}
+	if img != nil {
+		return clipboardPayload{Image: img}, nil
+	}
+	text, err := readNativeClipboard(ctx, getenv)
+	if err != nil {
+		return clipboardPayload{}, err
+	}
+	return clipboardPayload{Text: text}, nil
 }
