@@ -17,7 +17,11 @@ func TestGraphemeBreakConformanceUnicode16(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open GraphemeBreakTest.txt: %v", err)
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("close GraphemeBreakTest.txt: %v", err)
+		}
+	}()
 
 	sc := bufio.NewScanner(f)
 	lineNo := 0
