@@ -534,7 +534,7 @@ func renderEditDiffWithMeta(ed fileEdit, th Theme, width int, maxLines int) ([]r
 func renderEditDiffWithOptsMeta(ed fileEdit, th Theme, width int, opts diffChromeOpts) ([]render.Line, []rowMeta) {
 	ops := computeLineDiff(ed.Before, ed.After)
 	if len(ops) == 0 && ed.Tool != "delete_file" {
-		return nil, nil
+		return []render.Line{}, []rowMeta{}
 	}
 	if width < 20 {
 		width = 20

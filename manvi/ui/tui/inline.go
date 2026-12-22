@@ -865,8 +865,8 @@ func wrapInlineMeta(text string, th Theme, style render.Style, width int) ([]ren
 	if len(parts) == 1 {
 		return wrapLineMeta(parseInlineSpans(text, th, style), width)
 	}
-	var out []render.Line
-	var meta []rowMeta
+	out := []render.Line{}
+	meta := []rowMeta{}
 	for _, p := range parts {
 		rows, rm := wrapLineMeta(parseInlineSpans(strings.TrimLeft(p, " "), th, style), width)
 		out = append(out, rows...)

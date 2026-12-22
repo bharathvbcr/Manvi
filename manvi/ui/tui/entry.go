@@ -419,7 +419,7 @@ func (e *Entry) Lines(th Theme, width int) []render.Line {
 func (e *Entry) linesAndMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 	if width <= 0 || e.absorbed {
 		// An absorbed call has no rows of its own: its result's row names it.
-		return []render.Line{}, nil
+		return []render.Line{}, []rowMeta{}
 	}
 	if e.cacheLines != nil && e.cacheWidth == width &&
 		e.cacheFolded == e.Folded && e.cacheTheme == th.Name &&
@@ -1375,7 +1375,7 @@ func (e *Entry) streamRows(th Theme, body int, g Glyphs) (out []render.Line, rea
 func (e *Entry) streamRowsWithMeta(th Theme, body int, g Glyphs) (out []render.Line, meta []rowMeta, ready int) {
 	text := e.text()
 	if text == "" {
-		return []render.Line{}, nil, 0
+		return []render.Line{}, []rowMeta{}, 0
 	}
 	sl := e.streamSlot(th.Name, body)
 	// The rows describe src; text that does not still begin with it is not
@@ -1385,7 +1385,7 @@ func (e *Entry) streamRowsWithMeta(th Theme, body int, g Glyphs) (out []render.L
 		*sl = streamSlot{body: body, theme: th.Name, used: true}
 	}
 	if done := strings.LastIndexByte(text, '\n') + 1; done > len(sl.src) {
-		rows, rm, consumed := sl.md.blocksWithMeta(nil, nil, text[len(sl.src):done-1], th, body, true)
+		rows, rm, consumed := sl.md.blocksWithMeta([]render.Line{}, []rowMeta{}, text[len(sl.src):done-1], th, body, true)
 		for i, l := range rows {
 			sl.rows = append(sl.rows, e.finishRow(th, g, body, len(sl.rows), l))
 			m := rm[i]
@@ -1892,13 +1892,13 @@ func renderMarkdown(text string, th Theme, width int, isToolResult bool) []rende
 
 func renderMarkdownWithMeta(text string, th Theme, width int, isToolResult bool) ([]render.Line, []rowMeta) {
 	if text == "" {
-		return []render.Line{}, nil
+		return []render.Line{}, []rowMeta{}
 	}
 	if isToolResult {
 		return renderPreWithMeta(text, th, width, th.Base())
 	}
 	var st mdState
-	out, meta, _ := st.blocksWithMeta(nil, nil, text, th, width, false)
+	out, meta, _ := st.blocksWithMeta([]render.Line{}, []rowMeta{}, text, th, width, false)
 	return out, meta
 }
 
@@ -1931,7 +1931,7 @@ func renderPre(text string, th Theme, width int, plain render.Style) []render.Li
 
 func renderPreWithMeta(text string, th Theme, width int, plain render.Style) ([]render.Line, []rowMeta) {
 	if text == "" {
-		return []render.Line{}, nil
+		return []render.Line{}, []rowMeta{}
 	}
 	out := []render.Line{}
 	meta := []rowMeta{}
@@ -2175,7 +2175,7 @@ func (st *mdState) quotedWithMeta(out []render.Line, meta []rowMeta, trimmed str
 		}
 		rows, rm = wrapLineMeta(render.Styled(mark+a.name, th.Status(a.status).With(render.Bold)), width-2*shown)
 	} else {
-		rows, rm = inner.lineWithMeta(nil, nil, trimmed, th, width-2*shown)
+		rows, rm = inner.lineWithMeta([]render.Line{}, []rowMeta{}, trimmed, th, width-2*shown)
 	}
 	st.quote = nil
 	if inner.inCode {
@@ -2243,7 +2243,7 @@ func (st *mdState) settled(raw string) bool {
 
 // line renders one raw line, without its break, appending its rows to out.
 func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []render.Line {
-	lines, _ := st.lineWithMeta(out, nil, raw, th, width)
+	lines, _ := st.lineWithMeta(out, []rowMeta{}, raw, th, width)
 	return lines
 }
 

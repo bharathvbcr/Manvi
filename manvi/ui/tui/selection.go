@@ -38,7 +38,7 @@ func addChromeMeta(meta []rowMeta, cols int) {
 func wrapLineMeta(l render.Line, width int) ([]render.Line, []rowMeta) {
 	rows := l.Wrap(width)
 	if len(rows) == 0 {
-		return nil, nil
+		return []render.Line{}, []rowMeta{}
 	}
 	meta := make([]rowMeta, len(rows))
 	if len(rows) == 1 {
@@ -68,10 +68,10 @@ func wrapLineMeta(l render.Line, width int) ([]render.Line, []rowMeta) {
 // softWrapped / softWrapSpace metadata for intra-paragraph wrapped rows.
 func wrapTextMeta(text string, width int, s render.Style) ([]render.Line, []rowMeta) {
 	if width <= 0 {
-		return nil, nil
+		return []render.Line{}, []rowMeta{}
 	}
-	var out []render.Line
-	var meta []rowMeta
+	out := []render.Line{}
+	meta := []rowMeta{}
 	for _, para := range strings.Split(text, "\n") {
 		if para == "" {
 			out = append(out, render.Styled("", s))
@@ -249,7 +249,7 @@ func wordSpanAt(text string, col, minCol int) (c0, c1 int, ok bool) {
 		start int
 		end   int
 	}
-	var cells []cellRune
+	cells := make([]cellRune, 0, len(text))
 	cur := 0
 	for rest := text; rest != ""; {
 		var cluster string
