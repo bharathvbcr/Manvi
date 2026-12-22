@@ -1,7 +1,5 @@
 package tui
 
-import "github.com/bharathvbcr/Manvi/manvi/ui"
-
 // Cmd is a bound command: what a key means once focus and mode are known.
 type Cmd int
 
@@ -321,10 +319,13 @@ func hintsFor(ctx Context, multiline bool) []Binding {
 }
 
 // hintsForStatus returns shortcut-bar entries for a context, dynamically
-// surfacing multiline prompt chords. Modal approval hints (enter, esc, v,
-// space) are rendered inline inside ApprovalCard rather than duplicated here.
+// surfacing multiline prompt chords. During CtxApproval, ApprovalCard owns all
+// modal keyboard hints and the footer shows only session status and notices.
 func hintsForStatus(ctx Context, multiline, approvalHasDiff bool) []Binding {
 	_ = approvalHasDiff
+	if ctx == CtxApproval {
+		return nil
+	}
 	var out []Binding
 	if ctx == CtxPrompt && multiline {
 		out = append(out,
@@ -841,7 +842,7 @@ func (a *App) history(delta int) []Effect {
 
 func (a *App) toggleFocus() []Effect {
 	v := a.Current()
-	if v == nil || a.mode != ModeSession || a.inspectorModalOpen() {
+	if v == nil || a.mode != ModeSession || a.inspectorModalOpen() || v.activeCard() != nil {
 		return nil
 	}
 	drawerVisible := v.Inspector != nil && v.Inspector.Open && !v.Inspector.rect.Empty()
@@ -937,9 +938,9 @@ func (a *App) setMultiline(on bool) {
 	}
 	v.Prompt.Multiline = on
 	if v.Prompt.Multiline {
-		a.setNotice("multiline "+ui.OnOff(true)+" — enter inserts a newline, alt+enter / ctrl+j sends", StatusInfo)
+		a.setNotice("multiline on", StatusInfo)
 	} else {
-		a.setNotice("multiline "+ui.OnOff(false)+" — enter sends, alt+enter inserts a newline", StatusInfo)
+		a.setNotice("multiline off", StatusInfo)
 	}
 }
 
@@ -957,10 +958,10 @@ func (a *App) setStackWork(on bool) {
 		return
 	}
 	if v.Scroll.SetStackWork(on) {
-		a.setNotice("work capsules stacked (Ctrl+O expands all)", StatusInfo)
+		a.setNotice("work: stacked", StatusInfo)
 		return
 	}
-	a.setNotice("full verbose work stream (Ctrl+O stacks capsules)", StatusInfo)
+	a.setNotice("work: expanded", StatusInfo)
 }
 
 func (a *App) toggleTranscriptVerbosity() {
@@ -981,10 +982,10 @@ func (a *App) setTranscriptVerbosity(verbose bool) {
 		target = VerbosityVerbose
 	}
 	if v.Scroll.SetVerbosity(target) == VerbosityVerbose {
-		a.setNotice("transcript verbosity: verbose (showing routine notices)", StatusInfo)
+		a.setNotice("transcript: verbose", StatusInfo)
 		return
 	}
-	a.setNotice("transcript verbosity: quiet (hiding routine notices)", StatusInfo)
+	a.setNotice("transcript: quiet", StatusInfo)
 }
 
 func (a *App) launchExternalEditor() []Effect {

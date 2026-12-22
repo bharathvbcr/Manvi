@@ -36,7 +36,7 @@ func (st *mdState) blocks(out []render.Line, text string, th Theme, width int, p
 		} else if rows == nil {
 			out = st.line(out, raw, th, width)
 		} else {
-			out = drawTable(out, rows, align, th, width)
+			out = drawTable(out, rows, align, th, width, st.text(th), st.thought)
 		}
 		for _, line := range lines[:n] {
 			consumed += len(line) + 1
@@ -168,14 +168,18 @@ func tableDivider(line, sep string, n int) []string {
 	return parts
 }
 
-func drawTable(out []render.Line, rows [][]string, align []string, th Theme, width int) []render.Line {
+func drawTable(out []render.Line, rows [][]string, align []string, th Theme, width int, base render.Style, thought bool) []render.Line {
 	cols := len(align)
 	sizes := make([]int, cols)
 	grid := make([][][]render.Line, len(rows))
 	for i, row := range rows {
-		style := th.Base()
+		style := base
 		if i == 0 {
-			style = th.Strong()
+			if thought {
+				style = base.With(render.Bold)
+			} else {
+				style = th.Strong()
+			}
 		}
 		for j, c := range row {
 			var cell []render.Line

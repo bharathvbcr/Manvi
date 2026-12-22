@@ -24,6 +24,7 @@ type NoticeTopic int
 const (
 	TopicDiagnostic NoticeTopic = iota
 	TopicQueuePaused
+	TopicQueueStatus
 	TopicSearchMatch
 	TopicPaste
 	TopicInspectorToggle
@@ -217,10 +218,8 @@ func (a *App) chromeStateFor(target *AgentView) ChromeState {
 		spaced := false
 		if target.Status.Busy && area.H > 4 {
 			area, _ = area.SplitBottom(1)
-			if !drawerVisible && target.Scroll != nil && target.Scroll.StackWork && area.H > 6 {
-				if target.liveThoughtPreview() != "" {
-					area, _ = area.SplitBottom(1)
-				}
+			if target.shouldShowLiveThoughtPreview(a.Theme, drawerVisible, area.H) {
+				area, _ = area.SplitBottom(1)
 			}
 			if area.H > 8 {
 				area, _ = area.SplitBottom(1)
@@ -256,6 +255,11 @@ func (a *App) shouldSuppressNotice(target *AgentView, topic NoticeTopic, kind St
 		// Active-session queue pauses are rendered directly in drawQueue's
 		// warning header with the exact /queue commands; background sessions
 		// and viewports too small for the queue panel still emit the toast.
+		return chrome.QueueHeaderVisible
+	case TopicQueueStatus:
+		if kind == StatusWarn {
+			return false
+		}
 		return chrome.QueueHeaderVisible
 	case TopicSearchMatch:
 		if kind == StatusWarn {
