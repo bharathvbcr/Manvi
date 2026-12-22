@@ -9,6 +9,7 @@ import (
 	"context"
 	"encoding/json"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -496,14 +497,16 @@ func TestAdvWorkCreateRejectsJSONTricks(t *testing.T) {
 
 func TestAdvWorkUpdateRejectsJSONTricks(t *testing.T) {
 	env := newWorkEnv(t, "run1")
-	env.checkout("TASK-001")
-	rev := strconv.FormatInt(env.item("TASK-001").Revision, 10)
+	// The task has a checklist, so a refused tick is refused for its own form.
+	env.seed("TK", `,"checklist":[{"text":"a","done":false}]`)
+	env.checkout("TK")
+	rev := strconv.FormatInt(env.item("TK").Revision, 10)
 	raws := []string{
 		`{"expected_revision":"` + rev + `1","log":"x"}`, `{"expected_revision":"x","log":"x"}`,
 		`{"Expected_Revision":` + rev + `,"log":"x"}`,
 		`{"expected_revision":` + rev + `,"expected_revision":` + rev + `,"log":"x"}`,
 		`{"expected_revision":` + rev + `e0,"log":"x"}`, `{"expected_revision":` + rev + `.0,"log":"x"}`,
-		`{"expected_revision":` + rev + `,"tick":["0"]}`, `{"expected_revision":` + rev + `,"tick":[0.5]}`,
+		`{"expected_revision":` + rev + `,"tick":[0.5]}`,
 		`{"expected_revision":` + rev + `,"tick":{"0":true}}`,
 		`{"expected_revision":` + rev + `,"status":"done"}`, `{"expected_revision":` + rev + `,"status":"DONE"}`,
 		`{"expected_revision":` + rev + `,"status":"Review"}`, `{"expected_revision":` + rev + `,"status":"review "}`,
@@ -516,7 +519,7 @@ func TestAdvWorkUpdateRejectsJSONTricks(t *testing.T) {
 		`{"expected_revision":` + rev + `,"acceptance_criteria":["x"],"log":"x"}`, `{"expected_revision":` + rev + `,"repository_ids":["other"],"log":"x"}`,
 		`{"expected_revision":0,"log":"x"}`, `{"expected_revision":-1,"log":"x"}`, `{"log":"x"}`, `{}`,
 		`{"expected_revision":` + rev + `,"tick":[-1]}`, `{"expected_revision":` + rev + `,"tick":[999999]}`,
-		`{"expected_revision":` + rev + `,"related_item_id":"TASK-001"}`,
+		`{"expected_revision":` + rev + `,"related_item_id":"TK"}`,
 		`{"expected_revision":` + rev + `,"related_item_id":"` + strings.Repeat("a", 129) + `"}`,
 	}
 	for _, raw := range raws {
@@ -525,24 +528,63 @@ func TestAdvWorkUpdateRejectsJSONTricks(t *testing.T) {
 		if !res.IsError || env.putCalls() != 0 {
 			t.Errorf("accepted %s: %s", raw, res.Text)
 		}
-	}
-	if strconv.FormatInt(env.item("TASK-001").Revision, 10) != rev {
-		t.Error("a rejected call changed the task")
-	}
-	// A quoted integer is not a trick: tools.validateToolArgs reads it as the
-	// integer it spells before the tool runs, for every tool. So it is the current
-	// revision, and one that is not current is refused above.
-	if res := env.callRaw("work_update_own_item", `{"expected_revision":"`+rev+`","log":"x"}`); res.IsError {
-		t.Errorf("the current revision, quoted, was refused: %s", res.Text)
+		if strconv.FormatInt(env.item("TK").Revision, 10) != rev {
+			t.Fatalf("the rejected call %s changed the task", raw)
+		}
 	}
 	// A huge tick list is bounded by the region cap, not accepted.
-	env.seed("TK", `,"checklist":[{"text":"a","done":false}]`)
-	env.success(env.call("devcouncil_release_task", map[string]any{}))
-	env.checkout("TK")
 	ticks := make([]int, 200000)
 	res := env.call("work_update_own_item", map[string]any{"expected_revision": env.item("TK").Revision, "tick": ticks})
 	if !res.IsError {
 		t.Errorf("200000 ticks accepted, region now %d bytes", len(env.item("TK").Logs))
+	}
+}
+
+// tools.validateToolArgs converts an argument to the type its schema names
+// before any tool runs. A converted form must do exactly what the plain one
+// does, so each is compared with it on a task of its own.
+func TestWorkUpdateTreatsAConvertedArgumentAsThePlainOne(t *testing.T) {
+	stamp := regexp.MustCompile(`\d{4}-\d\d-\d\dT[0-9:.]+Z?`)
+	update := func(t *testing.T, args string) map[string]string {
+		t.Helper()
+		env := newWorkEnv(t, "run1")
+		env.seed("TK", `,"checklist":[{"text":"a","done":false},{"text":"b","done":false}]`)
+		env.checkout("TK")
+		rev := strconv.FormatInt(env.item("TK").Revision, 10)
+		env.success(env.callRaw("work_update_own_item", strings.ReplaceAll(args, "REV", rev)))
+		item := env.rawItem("TK")
+		got := map[string]string{}
+		for _, field := range []string{"revision", "status", "checklist", "logs"} {
+			got[field] = stamp.ReplaceAllString(string(item[field]), "TIME")
+		}
+		if got["revision"] == rev {
+			t.Fatalf("%s changed nothing", args)
+		}
+		return got
+	}
+	for _, tt := range []struct {
+		plain     string
+		converted []string
+	}{
+		{`{"expected_revision":REV,"log":"x"}`, []string{
+			`{"expected_revision":"REV","log":"x"}`,
+			`{"expected_revision":" REV ","log":"x"}`,
+			`{"expected_revision":"REV.0","log":"x"}`,
+			`{"expected_revision":"REVe0","log":"x"}`,
+			`{"expected_revision":REV,"log":"x","tick":null}`,
+			`{"expected_revision":REV,"log":"x","status":null}`,
+		}},
+		{`{"expected_revision":REV,"tick":[1]}`, []string{
+			`{"expected_revision":REV,"tick":["1"]}`,
+			`{"expected_revision":REV,"tick":[" 1 "]}`,
+		}},
+	} {
+		want := update(t, tt.plain)
+		for _, args := range tt.converted {
+			if got := update(t, args); !maps.Equal(got, want) {
+				t.Errorf("%s left %v\nwant what %s leaves: %v", args, got, tt.plain, want)
+			}
+		}
 	}
 }
 
