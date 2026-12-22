@@ -471,10 +471,12 @@ func (a *App) Dispatch(act Action) []Effect {
 				a.tickMoved = true
 			}
 		}
-		if tip := a.tick / 50; tip != (a.tick-1)/50 {
-			// The composer's placeholder tip rotates every fifty ticks.
-			if v := a.Current(); v != nil && v.Prompt.Empty() {
-				a.tickMoved = true
+		if a.fxOn() {
+			if tip := a.tick / 50; tip != (a.tick-1)/50 {
+				// The composer's placeholder tip rotates every fifty ticks.
+				if v := a.Current(); v != nil && v.Prompt.Empty() {
+					a.tickMoved = true
+				}
 			}
 		}
 		if a.notice != "" && time.Since(a.noticeAt) > 6*time.Second {

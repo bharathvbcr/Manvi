@@ -632,9 +632,12 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 
 	// Rotate placeholder tip if empty
 	if v.Prompt.Empty() {
-		v.Prompt.Placeholder = Tip(tick / 50)
 		if v.modalOpen {
 			v.Prompt.Placeholder = ""
+		} else if fxOn {
+			v.Prompt.Placeholder = Tip(tick / 50)
+		} else {
+			v.Prompt.Placeholder = Tip(0)
 		}
 	}
 
