@@ -190,3 +190,104 @@ func TestPRRedactedAnchorsKeepOnlyFilesWhoseNumberingSurvived(t *testing.T) {
 		t.Fatalf("p.pem's redaction joined lines, so its numbering cannot be trusted: %v", got["p.pem"])
 	}
 }
+
+func TestPRDiffAnchorsLocateWhitespaceNormalizedFallback(t *testing.T) {
+	diff := "diff --git a/pkg/handler.go b/pkg/handler.go\n--- a/pkg/handler.go\n+++ b/pkg/handler.go\n" +
+		"@@ -10,0 +10,7 @@\n" +
+		"+\tif err := validateToken(req,   cfg); err != nil {\n" + // 10
+		"+\t\treturn fmt.Errorf(\"invalid token: %w\", err)\n" + // 11
+		"+\t}\n" + // 12
+		"+\tdup := computeHash(req.Body)\n" + // 13
+		"+\tdup := computeHash(req.Body)\n" + // 14
+		"+\treturn nil\n" // 15
+	a := prDiffAnchors(diff)
+
+	cases := []struct {
+		name  string
+		line  int
+		quote string
+		want  int
+		ok    bool
+	}{
+		{
+			name:  "leading diff plus and collapsed internal spaces",
+			line:  1,
+			quote: "+   if err := validateToken(req, cfg); err != nil {",
+			want:  10,
+			ok:    true,
+		},
+		{
+			name:  "indentation and tab-vs-space difference",
+			line:  11,
+			quote: "    return   fmt.Errorf(\"invalid token: %w\", err)",
+			want:  11,
+			ok:    true,
+		},
+		{
+			name:  "multiline block with diff plus markers and altered indentation",
+			line:  1,
+			quote: "+ if err := validateToken(req, cfg); err != nil {\n+ return fmt.Errorf(\"invalid token: %w\", err)",
+			want:  10,
+			ok:    true,
+		},
+		{
+			name:  "ambiguous whitespace-normalized quote stays unanchored",
+			line:  1,
+			quote: "+   dup  :=  computeHash(req.Body)",
+			want:  0,
+			ok:    false,
+		},
+		{
+			name:  "non-matching quote with valid line number stays unanchored",
+			line:  10,
+			quote: "if err := totallyDifferentFunction(req); err != nil {",
+			want:  0,
+			ok:    false,
+		},
+		{
+			name:  "short normalized quote stays unanchored",
+			line:  10,
+			quote: "+ err != nil",
+			want:  0,
+			ok:    false,
+		},
+	}
+	for _, c := range cases {
+		got, ok := a.locate("pkg/handler.go", c.line, c.quote)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("%s: locate(%d, %q) = (%d, %v), want (%d, %v)", c.name, c.line, c.quote, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestPRReviewNormalizesPathBeforeLocateAndSanitizesControlChars(t *testing.T) {
+	root, base, head1, _ := makeTestGitRepo(t)
+	mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+		if idx == 0 {
+			return `{"summary":"s","findings":[` +
+				`{"id":"rel","severity":"major","category":"correctness","path":"./a.go","line":1,"quote":"func A() int { return 10 }","summary":"normalized relative path"},` +
+				`{"id":"ctrl","severity":"nit","category":"style","path":"a.go\u0007\n","line":3,"quote":"func A() int { return 10 }","summary":"control char in path"}]}`
+		}
+		return `{"summary":"s","findings":[]}`
+	})
+	res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head1})
+
+	// "./a.go" must normalize to "a.go" before place.locate() and anchor cleanly.
+	if len(res.Comments) != 1 {
+		t.Fatalf("comments = %+v, want exactly 1 anchored comment", res.Comments)
+	}
+	if res.Comments[0].Path != "a.go" || res.Comments[0].Line != 3 {
+		t.Fatalf("comment = %+v, want Path=a.go Line=3", res.Comments[0])
+	}
+
+	// Control characters must be stripped from ReviewFinding.Location and the
+	// control-char finding must stay unanchored.
+	if len(res.UnanchoredFindings) != 1 {
+		t.Fatalf("unanchored = %v, want 1 unanchored control-char finding", res.UnanchoredFindings)
+	}
+	for _, rf := range res.ReviewRecord.Findings {
+		if strings.ContainsFunc(rf.Location, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			t.Fatalf("ReviewFinding.Location %q contains control characters", rf.Location)
+		}
+	}
+}

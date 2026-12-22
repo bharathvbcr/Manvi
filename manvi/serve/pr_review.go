@@ -1233,13 +1233,15 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				}
 			}
 			for _, f := range out.findings {
+				// Normalize path before anchoring and repo-path checks so relative
+				// prefixes (e.g. "./foo.go") or Windows separators match diff keys.
+				normPath := normalizePRFindingPath(f.Path)
 				// The quote, not the reviewer's count, decides the line: the record
 				// and the inline comment both name where the quoted code is.
-				located, anchored := place.locate(f.Path, f.Line, f.Quote)
+				located, anchored := place.locate(normPath, f.Line, f.Quote)
 				if anchored {
 					f.Line = located
 				}
-				normPath := normalizePRFindingPath(f.Path)
 				normCategory := strings.ToLower(strings.TrimSpace(f.Category))
 				quote := sanitizeReviewQuote(f.Quote, 1024)
 				// Duplicates are judged after the quote is resolved, by normalized
@@ -1277,11 +1279,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 						e.summary = f.Summary
 						rf.Summary = truncateReviewText(f.Summary, 1024)
 						e.line = f.Line
-						loc := f.Path
-						if f.Path != "" && f.Line > 0 {
-							loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
-						}
-						rf.Location = loc
+						rf.Location = sanitizePRFindingLocation(normPath, f.Line)
 						if quote != "" {
 							rf.Quote = quote
 						}
@@ -1298,7 +1296,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 						ic.Persona = mergedPersona
 						ic.Confidence = rf.Confidence
 						if promoted {
-							ic.Path = f.Path
+							ic.Path = normPath
 							ic.Line = f.Line
 							if quote != "" {
 								ic.Quote = quote
@@ -1311,10 +1309,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 					continue
 				}
 				fid := fmt.Sprintf("f-%d", len(recordFindings)+1)
-				loc := f.Path
-				if f.Path != "" && f.Line > 0 {
-					loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
-				}
+				loc := sanitizePRFindingLocation(normPath, f.Line)
 				var personasList []string
 				if f.Persona != "" {
 					personasList = []string{f.Persona}
@@ -1340,12 +1335,12 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 					personas: personasList,
 					summary:  f.Summary,
 				}
-				if !anchored || checkPRReviewRepoPath(f.Path) != nil {
+				if !anchored || checkPRReviewRepoPath(normPath) != nil {
 					unanchored = append(unanchored, fid)
 				} else {
 					entry.inline = len(inlineComments)
 					inlineComments = append(inlineComments, PRInlineComment{
-						Path:       f.Path,
+						Path:       normPath,
 						Line:       f.Line,
 						Side:       "RIGHT",
 						Severity:   string(f.Severity),
@@ -4158,6 +4153,24 @@ func normalizePRFindingPath(p string) string {
 		p = strings.TrimPrefix(p, "./")
 	}
 	return p
+}
+
+// sanitizePRFindingLocation strips ASCII control characters and invalid UTF-8
+// runes from a finding path before serializing it into ReviewFinding.Location.
+func sanitizePRFindingLocation(p string, line int) string {
+	var b strings.Builder
+	b.Grow(len(p))
+	for _, r := range p {
+		if r == utf8.RuneError || r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	clean := strings.TrimSpace(b.String())
+	if clean != "" && line > 0 {
+		return fmt.Sprintf("%s:%d", clean, line)
+	}
+	return clean
 }
 
 func absInt(x int) int {

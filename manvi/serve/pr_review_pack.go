@@ -555,10 +555,138 @@ func (a prAnchors) locate(path string, line int, quote string) (int, bool) {
 			tied = true
 		}
 	}
-	if bestDist < 0 || tied {
+	if bestDist < 0 {
+		return a.locateNormalized(path, line, q)
+	}
+	if tied {
 		return 0, false
 	}
 	return best, true
+}
+
+// normalizePRQuoteWhitespace collapses internal runs of whitespace into single
+// spaces after trimming outer whitespace.
+func normalizePRQuoteWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// stripPRDiffPrefix removes a single leading unified-diff added-line marker
+// ("+") from a quote line when the target diff line itself does not start with
+// "+".
+func stripPRDiffPrefix(q, target string) string {
+	if strings.HasPrefix(q, "+") && !strings.HasPrefix(target, "+") {
+		return strings.TrimSpace(q[1:])
+	}
+	return q
+}
+
+// holdsNormalized checks whether a single-line quote matches a shown new-side
+// line after stripping a leading diff "+" prefix and collapsing whitespace.
+// Like holds, it stays fail-closed against empty or overly short quotes.
+func (a prAnchors) holdsNormalized(path string, line int, quote string) bool {
+	text, ok := a[path][line]
+	if !ok || line <= 0 {
+		return false
+	}
+	t := normalizePRQuoteWhitespace(text)
+	q := normalizePRQuoteWhitespace(stripPRDiffPrefix(strings.TrimSpace(quote), t))
+	switch {
+	case q == "":
+		return false
+	case q == t:
+		return true
+	case utf8.RuneCountInString(q) < minPRQuoteRunes:
+		return false
+	default:
+		return strings.Contains(t, q)
+	}
+}
+
+// blockAtNormalized is the whitespace-normalized counterpart of blockAt.
+func (a prAnchors) blockAtNormalized(path string, n int, q []string) int {
+	lines := a[path]
+	cur := n
+	for i, rawWant := range q {
+		if i > 0 {
+			cur++
+			for {
+				t, ok := lines[cur]
+				if !ok {
+					return 0
+				}
+				if strings.TrimSpace(t) != "" {
+					break
+				}
+				cur++
+			}
+		}
+		text, ok := lines[cur]
+		if !ok {
+			return 0
+		}
+		t := normalizePRQuoteWhitespace(text)
+		want := normalizePRQuoteWhitespace(stripPRDiffPrefix(strings.TrimSpace(rawWant), t))
+		if want == "" {
+			return 0
+		}
+		switch {
+		case t == want:
+		case i == 0 && strings.HasSuffix(t, want):
+		case i == len(q)-1 && strings.HasPrefix(t, want):
+		default:
+			return 0
+		}
+	}
+	return cur
+}
+
+// locateNormalized is the fail-closed fallback for locate when exact matching
+// finds no line. It anchors only when the quote matches at the cited line or
+// uniquely matches a single shown line/block in the file after whitespace and
+// diff-prefix normalization; ambiguous or ungrounded quotes stay unanchored.
+func (a prAnchors) locateNormalized(path string, line int, q []string) (int, bool) {
+	if len(q) == 0 || len(q) > maxPRQuoteLines {
+		return 0, false
+	}
+	if len(q) == 1 {
+		if a.holdsNormalized(path, line, q[0]) {
+			return line, true
+		}
+	} else {
+		runes := 0
+		for _, l := range q {
+			norm := normalizePRQuoteWhitespace(strings.TrimPrefix(strings.TrimSpace(l), "+"))
+			runes += utf8.RuneCountInString(norm)
+		}
+		if runes < minPRQuoteRunes {
+			return 0, false
+		}
+	}
+	matchLine := 0
+	matchCount := 0
+	for n := range a[path] {
+		end := n
+		if len(q) == 1 {
+			if !a.holdsNormalized(path, n, q[0]) {
+				continue
+			}
+		} else if end = a.blockAtNormalized(path, n, q); end == 0 {
+			continue
+		}
+		at := n
+		if line >= n && line <= end {
+			at = line
+		}
+		matchLine = at
+		matchCount++
+		if matchCount > 1 {
+			return 0, false
+		}
+	}
+	if matchCount != 1 {
+		return 0, false
+	}
+	return matchLine, true
 }
 
 // maxPRQuoteLines bounds the block a quote may be; past it a quote is a paste
