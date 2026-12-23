@@ -68,6 +68,14 @@ func TestTheGitAllowlistNamesNoProviderCredential(t *testing.T) {
 	}
 }
 
+func TestTheAWSCLIAllowlistNamesNoProviderCredential(t *testing.T) {
+	for _, name := range slices.Concat(awsCLIAllowlist, awsCLIFolders) {
+		if slices.Contains(Withheld(), name) {
+			t.Errorf("%s is a provider credential and is on the AWS CLI allowlist", name)
+		}
+	}
+}
+
 func TestGitWithholdsProviderCredentialsAndKeepsWhatGitNeeds(t *testing.T) {
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-parent")
 	t.Setenv("ANTHROPIC_WORKSPACE_ID", "wrkspc_parent")

@@ -38,7 +38,7 @@ func TestSuggestedCommands(t *testing.T) {
 	}
 	typeText(a, "tail")
 	fx := key(a, "tab")
-	if len(fx) != 1 || fx[0] != (EffectCopy{Text: third}) {
+	if len(fx) != 1 || fx[0] != (EffectCopy{Text: third, Label: "command"}) {
 		t.Fatalf("copy = %#v", fx)
 	}
 }
@@ -195,7 +195,7 @@ func TestStandaloneMonitoringCommand(t *testing.T) {
 			}
 			typeText(a, "draft")
 			fx := key(a, "alt+c")
-			if len(fx) != 1 || fx[0] != (EffectCopy{Text: want}) || v.Prompt.Value() != "draft" {
+			if len(fx) != 1 || fx[0] != (EffectCopy{Text: want, Label: "command"}) || v.Prompt.Value() != "draft" {
 				t.Fatalf("expected exact shell command and intact draft, effects %v", fx)
 			}
 			v.Prompt.Clear()
@@ -235,7 +235,7 @@ func TestStandaloneCopyRequiresChoice(t *testing.T) {
 		t.Fatal("expected picker, no automatic copy")
 	}
 	key(a, "down")
-	if fx := key(a, "tab"); len(fx) != 1 || fx[0] != (EffectCopy{Text: "make test"}) {
+	if fx := key(a, "tab"); len(fx) != 1 || fx[0] != (EffectCopy{Text: "make test", Label: "command"}) {
 		t.Fatal("wrong copy order")
 	}
 }

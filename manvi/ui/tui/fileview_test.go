@@ -1,0 +1,631 @@
+package tui
+
+import (
+	"errors"
+	"fmt"
+	"math/rand"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
+)
+
+type fileViewTestHost struct {
+	stubHost
+	files     map[string]FileReadResult
+	fileErrs  map[string]error
+	artifacts map[string]FileReadResult
+	artErrs   map[string]error
+	fileList  []string
+}
+
+func (h *fileViewTestHost) Files(query string) []string {
+	q := strings.ToLower(strings.TrimSpace(query))
+	var out []string
+	for _, f := range h.fileList {
+		if q == "" || strings.Contains(strings.ToLower(f), q) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func (h *fileViewTestHost) ReadWorkspaceFile(path string, _ int64) (FileReadResult, error) {
+	if err, ok := h.fileErrs[path]; ok {
+		return FileReadResult{}, err
+	}
+	if res, ok := h.files[path]; ok {
+		return res, nil
+	}
+	return FileReadResult{}, fmt.Errorf("not found: %s", path)
+}
+
+func (h *fileViewTestHost) ReadArtifact(name string, _ int64) (FileReadResult, error) {
+	if err, ok := h.artErrs[name]; ok {
+		return FileReadResult{}, err
+	}
+	if res, ok := h.artifacts[name]; ok {
+		return res, nil
+	}
+	return FileReadResult{}, fmt.Errorf("artifact not found: %s", name)
+}
+
+func newFileViewTestApp(t *testing.T, h *fileViewTestHost) *App {
+	t.Helper()
+	a := NewApp(Dark(), h)
+	a.Dispatch(ActionResize{W: 120, H: 36})
+	if v := a.AddSession("S1", "session one"); v == nil {
+		t.Fatal("AddSession returned nil")
+	}
+	return a
+}
+
+func mustCurrentView(t *testing.T, a *App) *AgentView {
+	t.Helper()
+	v := a.Current()
+	if v == nil {
+		t.Fatal("App.Current returned nil")
+	}
+	return v
+}
+
+func mustFileView(t *testing.T, a *App) *FileViewState {
+	t.Helper()
+	if a.overlay == nil || a.overlay.Kind != OverlayFileView {
+		t.Fatalf("expected OverlayFileView, got %v (notice=%q)", a.overlay, a.notice)
+	}
+	fv := a.overlay.FileView()
+	if fv == nil {
+		t.Fatal("OverlayFileView has nil FileViewState")
+	}
+	return fv
+}
+
+func renderAppText(a *App, w, h int) (*render.Buffer, string) {
+	buf := render.NewBuffer(w, h)
+	a.Draw(buf)
+	var b strings.Builder
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			r := buf.Cell(x, y).R
+			if r == 0 {
+				r = ' '
+			}
+			b.WriteRune(r)
+		}
+		b.WriteByte('\n')
+	}
+	return buf, b.String()
+}
+
+func makeNumberedGoSource(n int) string {
+	var b strings.Builder
+	b.WriteString("package demo\n")
+	b.WriteString("// target comment alpha\n")
+	for i := 3; i <= n; i++ {
+		fmt.Fprintf(&b, "func fn%02d() string { return \"value-%02d-long-horizontal-token-XYZ\" }\n", i, i)
+	}
+	return b.String()
+}
+
+func TestFileViewSlashCommandAndLineJump(t *testing.T) {
+	src := makeNumberedGoSource(60)
+	h := &fileViewTestHost{
+		files: map[string]FileReadResult{
+			"manvi/ui/tui/overlay.go": {
+				Path:    "manvi/ui/tui/overlay.go",
+				Content: src,
+				Size:    int64(len(src)),
+			},
+		},
+	}
+	a := newFileViewTestApp(t, h)
+
+	// Open via /view PATH:LINE.
+	a.Current().Prompt.SetValue("/view manvi/ui/tui/overlay.go:42")
+	a.Dispatch(ActionKey{Binding: "enter"})
+
+	fv := mustFileView(t, a)
+	if fv.cursor != 41 {
+		t.Fatalf("cursor = %d, want 41 (line 42)", fv.cursor)
+	}
+	if fv.Lang != "go" {
+		t.Fatalf("Lang = %q, want go", fv.Lang)
+	}
+
+	buf, frame := renderAppText(a, 120, 36)
+	for _, want := range []string{"manvi/ui/tui/overlay.go", "go", "42", "fn42"} {
+		if !strings.Contains(frame, want) {
+			t.Fatalf("rendered OverlayFileView missing %q:\n%s", want, frame)
+		}
+	}
+
+	// Verify lexical syntax highlighting colored the `func` keyword with th.Info + Bold.
+	foundKeyword := false
+	for y := 0; y < buf.H; y++ {
+		for x := 0; x+4 < buf.W; x++ {
+			if buf.Cell(x, y).R == 'f' && buf.Cell(x+1, y).R == 'u' &&
+				buf.Cell(x+2, y).R == 'n' && buf.Cell(x+3, y).R == 'c' {
+				st := buf.Cell(x, y).Style
+				if st.Fg == a.Theme.Info && st.Attrs&render.Bold != 0 {
+					foundKeyword = true
+					break
+				}
+			}
+		}
+		if foundKeyword {
+			break
+		}
+	}
+	if !foundKeyword {
+		t.Fatal("expected Go keyword 'func' to be syntax-highlighted with Theme.Info+Bold")
+	}
+
+	// Dismiss with Esc, then reopen via /open alias.
+	a.Dispatch(ActionKey{Binding: "esc"})
+	if a.overlay != nil {
+		t.Fatal("expected Esc to dismiss OverlayFileView")
+	}
+	a.Current().Prompt.SetValue("/open manvi/ui/tui/overlay.go")
+	a.Dispatch(ActionKey{Binding: "enter"})
+	fv = mustFileView(t, a)
+	if fv.cursor != 0 {
+		t.Fatalf("expected cursor 0 when line omitted, got %d", fv.cursor)
+	}
+}
+
+func TestFileViewSlashCompletion(t *testing.T) {
+	h := &fileViewTestHost{
+		fileList: []string{"manvi/ui/tui/overlay.go", "manvi/ui/tui/commands.go"},
+		files: map[string]FileReadResult{
+			"manvi/ui/tui/overlay.go": {
+				Path:    "manvi/ui/tui/overlay.go",
+				Content: "package tui\n",
+				Size:    12,
+			},
+		},
+	}
+	a := newFileViewTestApp(t, h)
+
+	for _, r := range "/view over" {
+		a.Dispatch(ActionRune{Runes: []rune{r}})
+	}
+	if a.overlay == nil || a.overlay.Kind != OverlayComplete {
+		t.Fatalf("expected OverlayComplete for /view arg, got %v", a.overlay)
+	}
+	item, ok := a.overlay.Selected()
+	if !ok || item.Value != "manvi/ui/tui/overlay.go" {
+		t.Fatalf("expected overlay.go completion, got %+v (ok=%v)", item, ok)
+	}
+
+	// Tab completes into prompt without submitting so operator can append :LINE.
+	a.Dispatch(ActionKey{Binding: "tab"})
+	if a.overlay != nil {
+		t.Fatalf("expected Tab to close completion dropdown, got %v", a.overlay.Kind)
+	}
+	if got := a.Current().Prompt.Value(); got != "/view manvi/ui/tui/overlay.go " {
+		t.Fatalf("prompt after Tab = %q, want %q", got, "/view manvi/ui/tui/overlay.go ")
+	}
+
+	// Enter on a completion directly opens OverlayFileView.
+	a.Current().Prompt.Clear()
+	for _, r := range "/view over" {
+		a.Dispatch(ActionRune{Runes: []rune{r}})
+	}
+	a.Dispatch(ActionKey{Binding: "enter"})
+	if a.overlay == nil || a.overlay.Kind != OverlayFileView {
+		t.Fatalf("expected Enter on /view completion to open OverlayFileView, got %v", a.overlay)
+	}
+}
+
+func TestFileViewNavigationSearchJumpCopyDismiss(t *testing.T) {
+	src := makeNumberedGoSource(80)
+	h := &fileViewTestHost{
+		files: map[string]FileReadResult{
+			"demo.go": {Path: "demo.go", Content: src, Size: int64(len(src))},
+		},
+	}
+	a := newFileViewTestApp(t, h)
+	a.Current().Prompt.SetValue("/view demo.go")
+	a.Dispatch(ActionKey{Binding: "enter"})
+	renderAppText(a, 100, 24)
+
+	fv := mustFileView(t, a)
+
+	// Vertical navigation.
+	a.Dispatch(ActionRune{Runes: []rune{'j'}})
+	if fv.cursor != 1 {
+		t.Fatalf("after j: cursor=%d, want 1", fv.cursor)
+	}
+	a.Dispatch(ActionRune{Runes: []rune{'k'}})
+	if fv.cursor != 0 {
+		t.Fatalf("after k: cursor=%d, want 0", fv.cursor)
+	}
+	a.Dispatch(ActionKey{Binding: "pgdn"})
+	if fv.cursor == 0 {
+		t.Fatal("expected pgdn to advance cursor")
+	}
+	afterPgDn := fv.cursor
+	a.Dispatch(ActionKey{Binding: "pgup"})
+	if fv.cursor >= afterPgDn {
+		t.Fatalf("expected pgup to move up from %d, got %d", afterPgDn, fv.cursor)
+	}
+	a.Dispatch(ActionKey{Binding: "ctrl+d"})
+	afterHalf := fv.cursor
+	if afterHalf == 0 {
+		t.Fatal("expected ctrl+d to advance cursor")
+	}
+	a.Dispatch(ActionKey{Binding: "ctrl+u"})
+	if fv.cursor >= afterHalf {
+		t.Fatalf("expected ctrl+u to move up from %d, got %d", afterHalf, fv.cursor)
+	}
+	a.Dispatch(ActionRune{Runes: []rune{'G'}})
+	if fv.cursor != len(fv.lines)-1 {
+		t.Fatalf("after G: cursor=%d, want %d", fv.cursor, len(fv.lines)-1)
+	}
+	a.Dispatch(ActionRune{Runes: []rune{'g'}})
+	if fv.cursor != 0 {
+		t.Fatalf("after g: cursor=%d, want 0", fv.cursor)
+	}
+
+	// Horizontal pan.
+	a.Dispatch(ActionRune{Runes: []rune{'l'}})
+	if fv.colOffset != 4 {
+		t.Fatalf("after l: colOffset=%d, want 4", fv.colOffset)
+	}
+	a.Dispatch(ActionKey{Binding: "right"})
+	if fv.colOffset != 8 {
+		t.Fatalf("after right: colOffset=%d, want 8", fv.colOffset)
+	}
+	a.Dispatch(ActionRune{Runes: []rune{'h'}})
+	if fv.colOffset != 4 {
+		t.Fatalf("after h: colOffset=%d, want 4", fv.colOffset)
+	}
+	a.Dispatch(ActionKey{Binding: "left"})
+	if fv.colOffset != 0 {
+		t.Fatalf("after left: colOffset=%d, want 0", fv.colOffset)
+	}
+
+	// `/` incremental case-insensitive search + n/N stepping.
+	a.Dispatch(ActionRune{Runes: []rune{'/'}})
+	for _, r := range "VALUE-15" {
+		a.Dispatch(ActionRune{Runes: []rune{r}})
+	}
+	if len(fv.matches) != 1 || fv.matches[0].line != 14 {
+		t.Fatalf("incremental search for VALUE-15 got %+v, want line 14", fv.matches)
+	}
+	// Esc closes search prompt without dismissing viewer.
+	a.Dispatch(ActionKey{Binding: "esc"})
+	if a.overlay == nil || fv.mode != fileViewNormal {
+		t.Fatal("expected Esc in search prompt to return to viewer normal mode")
+	}
+
+	// Search for a token that appears on multiple lines, commit with Enter, step with n/N.
+	a.Dispatch(ActionRune{Runes: []rune{'/'}})
+	a.Dispatch(ActionKey{Binding: "ctrl+u"})
+	for _, r := range "xyz" {
+		a.Dispatch(ActionRune{Runes: []rune{r}})
+	}
+	a.Dispatch(ActionKey{Binding: "enter"})
+	if len(fv.matches) < 2 {
+		t.Fatalf("expected multiple matches for xyz, got %d", len(fv.matches))
+	}
+	firstIdx := fv.matchIdx
+	a.Dispatch(ActionRune{Runes: []rune{'n'}})
+	if fv.matchIdx != (firstIdx+1)%len(fv.matches) {
+		t.Fatalf("after n: matchIdx=%d, want %d", fv.matchIdx, (firstIdx+1)%len(fv.matches))
+	}
+	a.Dispatch(ActionRune{Runes: []rune{'N'}})
+	if fv.matchIdx != firstIdx {
+		t.Fatalf("after N: matchIdx=%d, want %d", fv.matchIdx, firstIdx)
+	}
+
+	// `:` jump-to-line prompt.
+	a.Dispatch(ActionRune{Runes: []rune{':'}})
+	for _, r := range "30" {
+		a.Dispatch(ActionRune{Runes: []rune{r}})
+	}
+	a.Dispatch(ActionKey{Binding: "enter"})
+	if fv.cursor != 29 {
+		t.Fatalf("after :30: cursor=%d, want 29", fv.cursor)
+	}
+
+	// `y` copies current line via EffectCopy. Neither key says it is copied: a
+	// clipboard may refuse, and only ActionCopyResult knows.
+	a.notice = ""
+	fx := a.Dispatch(ActionRune{Runes: []rune{'y'}})
+	if len(fx) != 1 {
+		t.Fatalf("expected 1 EffectCopy from y, got %v", fx)
+	}
+	cp, ok := fx[0].(EffectCopy)
+	if !ok || !strings.Contains(cp.Text, "fn30") || cp.Label != "line 30" || a.notice != "" {
+		t.Fatalf("unexpected EffectCopy payload: %+v, notice %q", fx[0], a.notice)
+	}
+
+	// `Y` copies full file via EffectCopy.
+	fx = a.Dispatch(ActionRune{Runes: []rune{'Y'}})
+	if len(fx) != 1 {
+		t.Fatalf("expected 1 EffectCopy from Y, got %v", fx)
+	}
+	cp, ok = fx[0].(EffectCopy)
+	if !ok || !strings.Contains(cp.Text, "package demo") || !strings.Contains(cp.Text, "fn80") || cp.Label != fv.Path || a.notice != "" {
+		t.Fatalf("unexpected full-file EffectCopy payload length=%d label=%q, notice %q", len(cp.Text), cp.Label, a.notice)
+	}
+
+	// Mouse wheel scrolls and `q` dismisses.
+	prevTop := fv.top
+	a.Dispatch(ActionScroll{X: 20, Y: 10, Delta: 3})
+	if fv.top == prevTop {
+		t.Fatal("expected mouse wheel to scroll OverlayFileView")
+	}
+	a.Dispatch(ActionRune{Runes: []rune{'q'}})
+	if a.overlay != nil {
+		t.Fatal("expected q to dismiss OverlayFileView")
+	}
+}
+
+func TestFileViewDirectOpenFromScrollbackAndVerbosityPreserved(t *testing.T) {
+	h := &fileViewTestHost{
+		files: map[string]FileReadResult{
+			"src/app.go": {Path: "src/app.go", Content: "line1\nline2\nline3\n", Size: 18},
+		},
+		artifacts: map[string]FileReadResult{
+			"plan.md": {Path: "plan.md", Content: "# Plan\nstep 1\n", Size: 14, IsArtifact: true, ArtifactMeta: "rev 2"},
+		},
+	}
+	a := newFileViewTestApp(t, h)
+	v := mustCurrentView(t, a)
+	v.Apply(ui.Event{
+		Kind:      ui.KindToolStart,
+		Tool:      "devcouncil_read_file",
+		CallID:    "c1",
+		Arguments: []byte(`{"path":"src/app.go","offset":2}`),
+	})
+	v.Apply(ui.Event{
+		Kind:   ui.KindToolResult,
+		Tool:   "devcouncil_read_file",
+		CallID: "c1",
+		Text:   "line1\nline2\nline3\n",
+	})
+	v.Apply(ui.Event{
+		Kind:      ui.KindToolStart,
+		Tool:      "devcouncil_create_artifact",
+		CallID:    "c2",
+		Arguments: []byte(`{"name":"plan.md"}`),
+	})
+	v.Apply(ui.Event{
+		Kind:   ui.KindToolResult,
+		Tool:   "devcouncil_create_artifact",
+		CallID: "c2",
+		Text:   "created plan.md",
+	})
+
+	// Focus scrollback and verify `v` still toggles verbosity.
+	v.Focus = CtxScrollback
+	beforeVerb := v.Scroll.Verbosity
+	a.Dispatch(ActionRune{Runes: []rune{'v'}})
+	if v.Scroll.Verbosity == beforeVerb {
+		t.Fatal("expected v in CtxScrollback to preserve CmdToggleTranscriptVerbosity")
+	}
+
+	// Select the read_file KindToolResult entry (index 1) and press `o`.
+	v.Scroll.selected = 1
+	a.Dispatch(ActionRune{Runes: []rune{'o'}})
+	fv := mustFileView(t, a)
+	if fv.Path != "src/app.go" || fv.cursor != 1 {
+		t.Fatalf("unexpected file view state: path=%q cursor=%d", fv.Path, fv.cursor)
+	}
+	// Esc closes viewer and preserves CtxScrollback focus.
+	a.Dispatch(ActionKey{Binding: "esc"})
+	if a.overlay != nil || v.Focus != CtxScrollback {
+		t.Fatalf("expected Esc to close viewer and keep CtxScrollback, overlay=%v focus=%v", a.overlay, v.Focus)
+	}
+
+	// Select the create_artifact KindToolResult entry (index 3) and press `o`.
+	v.Scroll.selected = 3
+	a.Dispatch(ActionRune{Runes: []rune{'o'}})
+	fv = mustFileView(t, a)
+	if !fv.IsArtifact || fv.Path != "plan.md" {
+		t.Fatalf("expected artifact plan.md, got %+v", fv)
+	}
+}
+
+func TestFileViewDirectOpenFromInspectorTabDiffs(t *testing.T) {
+	src := makeNumberedGoSource(40)
+	h := &fileViewTestHost{
+		files: map[string]FileReadResult{
+			"edited.go": {Path: "edited.go", Content: src, Size: int64(len(src))},
+		},
+	}
+	a := newFileViewTestApp(t, h)
+	v := mustCurrentView(t, a)
+	v.Apply(ui.Event{
+		Kind:      ui.KindToolStart,
+		Tool:      "devcouncil_patch_file",
+		CallID:    "p1",
+		Arguments: []byte(`{"path":"edited.go","start_line":18,"target_content":"old","replacement_content":"new"}`),
+	})
+	v.Apply(ui.Event{Kind: ui.KindToolResult, Tool: "devcouncil_patch_file", CallID: "p1", Text: "ok"})
+
+	v.Inspector.Open = true
+	v.Inspector.SetTab(TabDiffs)
+	v.Focus = CtxInspector
+
+	// Press `v` in CtxInspector on TabDiffs.
+	a.Dispatch(ActionRune{Runes: []rune{'v'}})
+	fv := mustFileView(t, a)
+	if fv.Path != "edited.go" || fv.cursor != 17 {
+		t.Fatalf("expected edited.go at line 18 (cursor 17), got path=%q cursor=%d", fv.Path, fv.cursor)
+	}
+
+	// Pressing Esc returns focus to CtxInspector.
+	a.Dispatch(ActionKey{Binding: "esc"})
+	if a.overlay != nil {
+		t.Fatal("expected Esc to close OverlayFileView")
+	}
+	if v.Focus != CtxInspector {
+		t.Fatalf("expected focus to remain CtxInspector, got %v", v.Focus)
+	}
+}
+
+func TestFileViewBinaryTruncatedRefusalAndSanitization(t *testing.T) {
+	h := &fileViewTestHost{
+		files: map[string]FileReadResult{
+			"bin.dat": {
+				Path:   "bin.dat",
+				Size:   4096,
+				Binary: true,
+			},
+			"big.log": {
+				Path:      "big.log",
+				Content:   "first line\nsecond line\n",
+				Size:      2 * 1024 * 1024,
+				Truncated: true,
+			},
+			"dirty.txt": {
+				Path:    "dirty\x1b[31m.txt",
+				Content: "hello \x1b[2Jworld\n",
+				Size:    16,
+			},
+		},
+		fileErrs: map[string]error{
+			"../secret.txt": errors.New("refused: leaves the workspace"),
+		},
+	}
+	a := newFileViewTestApp(t, h)
+
+	// Binary file displays metadata notice.
+	a.Current().Prompt.SetValue("/view bin.dat")
+	a.Dispatch(ActionKey{Binding: "enter"})
+	_, frame := renderAppText(a, 100, 24)
+	if !strings.Contains(frame, "Binary file") || !strings.Contains(frame, "4.0 KiB") {
+		t.Fatalf("expected binary metadata notice in frame:\n%s", frame)
+	}
+	a.Dispatch(ActionKey{Binding: "esc"})
+
+	// Truncated file displays truncation banner.
+	a.Current().Prompt.SetValue("/view big.log")
+	a.Dispatch(ActionKey{Binding: "enter"})
+	_, frame = renderAppText(a, 100, 24)
+	if !strings.Contains(frame, "Truncated:") || !strings.Contains(frame, "2.0 MiB") {
+		t.Fatalf("expected truncation banner in frame:\n%s", frame)
+	}
+	a.Dispatch(ActionKey{Binding: "esc"})
+
+	// Refusal shows inline warning notice and does not open viewer.
+	a.Current().Prompt.SetValue("/view ../secret.txt")
+	a.Dispatch(ActionKey{Binding: "enter"})
+	if a.overlay != nil {
+		t.Fatal("expected refused path not to open OverlayFileView")
+	}
+	msg, kind := a.Notice()
+	if kind != StatusWarn || !strings.Contains(msg, "refused") {
+		t.Fatalf("expected StatusWarn refusal notice, got (%q, %v)", msg, kind)
+	}
+
+	// Terminal control sequences are stripped before rendering.
+	a.Current().Prompt.SetValue("/view dirty.txt")
+	a.Dispatch(ActionKey{Binding: "enter"})
+	_, frame = renderAppText(a, 100, 24)
+	if strings.Contains(frame, "\x1b") {
+		t.Fatal("escape sequence leaked into rendered buffer")
+	}
+	if !strings.Contains(frame, `hello \e[2Jworld`) {
+		t.Fatalf("expected sanitized content 'hello \\e[2Jworld' in frame:\n%s", frame)
+	}
+
+	// Binary sample detection unit checks.
+	if !IsBinarySample([]byte("abc\x00def"), false) {
+		t.Fatal("expected NUL byte payload to be detected as binary")
+	}
+	if !IsBinarySample([]byte{0xff, 0xfe, 0xfd}, false) {
+		t.Fatal("expected invalid UTF-8 payload to be detected as binary")
+	}
+	// Truncated valid UTF-8 cut mid-rune must NOT be misclassified as binary.
+	utf8Sample := append([]byte("hello "), 0xe2, 0x9c) // truncated '✓' (e2 9c 93)
+	if IsBinarySample(utf8Sample, true) {
+		t.Fatal("truncated valid UTF-8 rune at chunk boundary was misclassified as binary")
+	}
+}
+
+// Every character's style is what looking at all matches would give it, and each
+// match is asked for once however long the line.
+func TestSearchHighlightsWalkTheMatchesOnce(t *testing.T) {
+	match, active := render.Style{Attrs: render.Bold}, render.Style{Attrs: render.Reverse}
+	base := []render.Style{{}, {Attrs: render.Dim}, {Attrs: render.Italic}}
+	rng := rand.New(rand.NewSource(1))
+	for round := range 300 {
+		var text strings.Builder
+		var line render.Line
+		for range 1 + rng.Intn(8) {
+			var span strings.Builder
+			for range rng.Intn(9) {
+				span.WriteString([]string{"a", "b", "é", "世", "\u0301"}[rng.Intn(5)])
+			}
+			text.WriteString(span.String())
+			line = append(line, render.Span{Text: span.String(), Style: base[rng.Intn(len(base))]})
+		}
+		fv := &FileViewState{lines: []string{"aab", text.String(), "", "ba"}, matchIdx: -1}
+		fv.UpdateSearch([]string{"a", "ab", "é", "世a"}[rng.Intn(4)])
+		var act fileViewMatch
+		if len(fv.matches) > 0 {
+			act = fv.matches[rng.Intn(len(fv.matches))]
+		}
+		var on []fileViewMatch
+		for _, m := range fv.matches {
+			if m.line == 1 {
+				on = append(on, m)
+			}
+		}
+		if got := fv.matchesOn(1); !slices.Equal(got, on) {
+			t.Fatalf("round %d: matches on the line %v, want %v", round, got, on)
+		}
+
+		asked, next := 0, eachMatch(on)
+		got := applyLineMatchHighlights(line, func() (fileViewMatch, bool) { asked++; return next() }, true, act, match, active)
+		if asked > len(on)+1 {
+			t.Fatalf("round %d: asked for a match %d times, line has %d", round, asked, len(on))
+		}
+		styles := func(l render.Line) (out []render.Style) {
+			for _, sp := range l {
+				for range sp.Text {
+					out = append(out, sp.Style)
+				}
+			}
+			return out
+		}
+		want := styles(line)
+		for pos := range want {
+			for _, m := range on {
+				if pos >= m.runeStart && pos < m.runeEnd {
+					want[pos] = match
+					if m == act {
+						want[pos] = active
+					}
+				}
+			}
+		}
+		if got.Text() != text.String() || !slices.Equal(styles(got), want) {
+			t.Fatalf("round %d: %q drawn as %v, want %v", round, text.String(), got, want)
+		}
+	}
+}
+
+// BenchmarkFileViewSearchedLongLine draws a one-line file with a match every
+// few characters, which is what minified JSON is.
+func BenchmarkFileViewSearchedLongLine(b *testing.B) {
+	content := "[" + strings.Repeat(`{"id":1,"name":"a"},`, 512<<10/20) + "]"
+	o := FileViewOverlay(FileReadResult{Path: "a.json", Content: content, Size: int64(len(content))}, 1, nil)
+	fv, th := o.FileView(), Dark()
+	buf := render.NewBuffer(120, 36)
+	for _, q := range []string{"", "id"} {
+		fv.UpdateSearch(q)
+		b.Run(fmt.Sprintf("matches=%d", len(fv.matches)), func(b *testing.B) {
+			for b.Loop() {
+				fv.drawCodeViewport(buf, render.Rect{W: 120, H: 34}, th)
+			}
+		})
+	}
+}

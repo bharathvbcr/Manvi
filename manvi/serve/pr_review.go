@@ -1003,6 +1003,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		recordFindings     []dc.ReviewFinding
 		inlineComments     []PRInlineComment
 		unanchored         []string
+		unreadablePaths    int
 		summaries          []string
 		totalInTok         int
 		totalOutTok        int
@@ -1187,6 +1188,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		redacted, scrubErr := egress.ScrubText(scrubCtx, diffScope.DiffText)
 		scrubCancel()
 		place := prPlacerAfterScrub(anchors, diffScope.DiffText, redacted, scrubErr)
+		changedPaths := diffScope.changedPaths()
 		// recordedFinding tracks each unique finding for normalized
 		// (anchored, path, line_window, category) deduplication so overlapping
 		// reports across personas merge cleanly while keeping the highest severity,
@@ -1234,14 +1236,23 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				}
 			}
 			for _, f := range out.findings {
+				path := prFindingPath(f.Path, changedPaths)
+				// A path that has to be cleaned to be recorded names no file for
+				// certain. Whatever the finding's severity, the code it is about was
+				// not examined, and that never counts as passed.
+				if sanitizeReviewSingleLine(f.Path, len(f.Path)) != f.Path {
+					unreadablePaths++
+				}
 				// The quote, not the reviewer's count, decides the line: the record
 				// and the inline comment both name where the quoted code is.
-				located, anchored := place.locate(f.Path, f.Line, f.Quote)
+				located, anchored := place.locate(path, f.Line, f.Quote)
 				if anchored {
 					f.Line = located
 				}
-				normPath := normalizePRFindingPath(f.Path)
-				normCategory := strings.ToLower(strings.TrimSpace(f.Category))
+				cleanSummary := sanitizeReviewText(f.Summary, 1024)
+				cleanPersona := sanitizeReviewSingleLine(f.Persona, 256)
+				normCategory := sanitizeReviewSingleLine(strings.ToLower(strings.TrimSpace(f.Category)), 256)
+				cleanConfidence := sanitizeReviewSingleLine(strings.ToLower(strings.TrimSpace(f.Confidence)), 32)
 				quote := sanitizeReviewQuote(f.Quote, 1024)
 				// Duplicates are judged after the quote is resolved, by normalized
 				// (anchored, path, line_window, category): an unanchored report is
@@ -1251,7 +1262,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				dupIdx := -1
 				for idx := range recorded {
 					e := &recorded[idx]
-					if e.anchored != anchored || e.path != normPath || e.category != normCategory {
+					if e.anchored != anchored || e.path != path || e.category != normCategory {
 						continue
 					}
 					if normCategory != "" {
@@ -1266,29 +1277,29 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				}
 				if dupIdx >= 0 {
 					e := &recorded[dupIdx]
-					if f.Persona != "" && !slices.Contains(e.personas, f.Persona) {
-						e.personas = append(e.personas, f.Persona)
+					if cleanPersona != "" && !slices.Contains(e.personas, cleanPersona) {
+						e.personas = append(e.personas, cleanPersona)
 					}
-					mergedPersona := strings.Join(e.personas, ", ")
+					mergedPersona := sanitizeReviewSingleLine(strings.Join(e.personas, ", "), 1024)
 					rf := &recordFindings[e.record]
 					rf.Persona = mergedPersona
 					promoted := severityRank[f.Severity] > severityRank[rf.Severity]
 					if promoted {
 						rf.Severity = f.Severity
 						e.summary = f.Summary
-						rf.Summary = truncateReviewText(f.Summary, 1024)
+						rf.Summary = cleanSummary
 						e.line = f.Line
-						loc := f.Path
-						if f.Path != "" && f.Line > 0 {
-							loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
+						loc := path
+						if path != "" && f.Line > 0 {
+							loc = fmt.Sprintf("%s:%d", path, f.Line)
 						}
-						rf.Location = loc
+						rf.Location = sanitizeReviewSingleLine(loc, 1024)
 						if quote != "" {
 							rf.Quote = quote
 						}
 					}
-					if confidenceRank[f.Confidence] > confidenceRank[rf.Confidence] {
-						rf.Confidence = f.Confidence
+					if confidenceRank[cleanConfidence] > confidenceRank[rf.Confidence] {
+						rf.Confidence = cleanConfidence
 					}
 					if rf.Quote == "" && quote != "" {
 						rf.Quote = quote
@@ -1299,7 +1310,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 						ic.Persona = mergedPersona
 						ic.Confidence = rf.Confidence
 						if promoted {
-							ic.Path = f.Path
+							ic.Path = path
 							ic.Line = f.Line
 							if quote != "" {
 								ic.Quote = quote
@@ -1312,49 +1323,49 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 					continue
 				}
 				fid := fmt.Sprintf("f-%d", len(recordFindings)+1)
-				loc := f.Path
-				if f.Path != "" && f.Line > 0 {
-					loc = fmt.Sprintf("%s:%d", f.Path, f.Line)
+				loc := path
+				if path != "" && f.Line > 0 {
+					loc = fmt.Sprintf("%s:%d", path, f.Line)
 				}
 				var personasList []string
-				if f.Persona != "" {
-					personasList = []string{f.Persona}
+				if cleanPersona != "" {
+					personasList = []string{cleanPersona}
 				}
 				recordFindings = append(recordFindings, dc.ReviewFinding{
 					ID:         fid,
 					Severity:   f.Severity,
-					Summary:    truncateReviewText(f.Summary, 1024),
-					Location:   loc,
+					Summary:    cleanSummary,
+					Location:   sanitizeReviewSingleLine(loc, 1024),
 					Quote:      quote,
-					Persona:    f.Persona,
+					Persona:    cleanPersona,
 					Category:   normCategory,
-					Confidence: f.Confidence,
+					Confidence: cleanConfidence,
 					Resolution: dc.ResolutionOpen,
 				})
 				entry := recordedFinding{
 					record:   len(recordFindings) - 1,
 					inline:   -1,
 					anchored: anchored,
-					path:     normPath,
+					path:     path,
 					line:     f.Line,
 					category: normCategory,
 					personas: personasList,
 					summary:  f.Summary,
 				}
-				if !anchored || checkPRReviewRepoPath(f.Path) != nil {
+				if !anchored || checkPRReviewRepoPath(path) != nil {
 					unanchored = append(unanchored, fid)
 				} else {
 					entry.inline = len(inlineComments)
 					inlineComments = append(inlineComments, PRInlineComment{
-						Path:       f.Path,
+						Path:       path,
 						Line:       f.Line,
 						Side:       "RIGHT",
 						Severity:   string(f.Severity),
-						Persona:    f.Persona,
+						Persona:    cleanPersona,
 						Quote:      quote,
 						Category:   normCategory,
-						Confidence: f.Confidence,
-						Body:       fmt.Sprintf("**[%s · %s]** %s", f.Persona, f.Severity, f.Summary),
+						Confidence: cleanConfidence,
+						Body:       fmt.Sprintf("**[%s · %s]** %s", cleanPersona, f.Severity, f.Summary),
 					})
 				}
 				recorded = append(recorded, entry)
@@ -1406,15 +1417,15 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
 	verdict := prVerdict(gate, completedCount, totalReviewers, recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks, &diffScope.Impact.report, &prContext.report)
+	if unreadablePaths > 0 {
+		verdict.needsReview(fmt.Sprintf("%d finding(s) name a path that could not be read", unreadablePaths))
+	}
 	if lappiLocalNeedsReview {
-		if verdict.Recommendation == PRVerdictNoConcerns {
-			verdict.Recommendation = PRVerdictNeedsReview
-		}
 		reason := strings.TrimSpace(lappiFP.EscalationReason)
 		if reason == "" {
 			reason = "local_only_escalation"
 		}
-		verdict.DecidedBy = append(verdict.DecidedBy, "lappi-pr local-only triage escalated: "+reason)
+		verdict.needsReview("lappi-pr local-only triage escalated: " + reason)
 	}
 	recordVerdict := reviewRecordVerdict(verdict, recordFindings)
 	if !lappiFastPass && !lappiLocalNeedsReview && isoProbe != dc.IsolationPassed {
@@ -1640,6 +1651,22 @@ type prDiffScope struct {
 	// refused are the changed paths the review could not use; every repack
 	// keeps them among the omissions.
 	refused []PRFileOmission
+}
+
+// changedPaths is every file the pull request changed that the review knows of:
+// those shown, and those only named to the reviewers or left out.
+func (s prDiffScope) changedPaths() map[string]bool {
+	out := make(map[string]bool, len(s.FilesReviewed)+len(s.FilesOmitted)+len(s.FilesSkipped))
+	for _, p := range s.FilesReviewed {
+		out[p] = true
+	}
+	for _, o := range s.FilesOmitted {
+		out[o.Path] = true
+	}
+	for _, p := range s.FilesSkipped {
+		out[p] = true
+	}
+	return out
 }
 
 // repacked is the scope with its diff packed to budget bytes.
@@ -2957,7 +2984,8 @@ func parsePersonaResponse(persona, raw string) (string, []personaFinding, error)
 		// An entry with no summary is a finding the reviewer meant to report
 		// and did not state. Dropping it would count the reply as fewer
 		// findings than it holds, or as a clean review; the reply is refused.
-		if strings.TrimSpace(f.Summary) == "" {
+		summary := sanitizeReviewText(f.Summary, 4096)
+		if summary == "" {
 			return truncateReviewText(strings.TrimSpace(raw), 512), nil, fmt.Errorf("finding %d has no summary", i+1)
 		}
 		var sev dc.FindingSeverity
@@ -2980,14 +3008,14 @@ func parsePersonaResponse(persona, raw string) (string, []personaFinding, error)
 			return truncateReviewText(strings.TrimSpace(raw), 512), nil, fmt.Errorf("finding %d has invalid category: %w", i+1, err)
 		}
 		out = append(out, personaFinding{
-			ID:         strings.TrimSpace(f.ID),
+			ID:         sanitizeReviewSingleLine(f.ID, 128),
 			Severity:   sev,
 			Path:       strings.TrimSpace(f.Path),
 			Line:       f.Line,
 			Quote:      f.Quote,
-			Summary:    strings.TrimSpace(f.Summary),
-			Persona:    persona,
-			Category:   cat,
+			Summary:    summary,
+			Persona:    sanitizeReviewSingleLine(persona, 256),
+			Category:   sanitizeReviewSingleLine(cat, 256),
 			Confidence: conf,
 		})
 	}
@@ -4156,11 +4184,60 @@ func sanitizeReviewQuote(s string, maxLen int) string {
 	return b.String()
 }
 
-func normalizePRFindingPath(p string) string {
+// sanitizeReviewText strips control characters forbidden by
+// dc.ReviewRecord.Validate (runes below 0x20 other than '\n' and '\t') and
+// invalid UTF-8, trims surrounding whitespace, and bounds byte length on a
+// UTF-8 rune boundary.
+func sanitizeReviewText(s string, maxLen int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == utf8.RuneError {
+			continue
+		}
+		if r < 0x20 && r != '\n' && r != '\t' {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return truncateReviewText(b.String(), maxLen)
+}
+
+// sanitizeReviewSingleLine strips all ASCII control characters (< 0x20 and
+// 0x7f) and invalid UTF-8 from single-line finding fields (Path, Location,
+// Persona, Category, Confidence), trims whitespace, and bounds byte length on
+// a UTF-8 rune boundary.
+func sanitizeReviewSingleLine(s string, maxLen int) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == utf8.RuneError {
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return truncateReviewText(b.String(), maxLen)
+}
+
+// prFindingPath is the file a reviewer's path names. A changed file is named by
+// its own path, so a path is taken as written when the pull request changed it.
+// Only one that names no changed file is read as "./x", as x with Windows
+// separators, or as a diff header's "a/x" or "b/x", and the header's prefix is
+// taken off only when what is left is a changed file.
+func prFindingPath(p string, changed map[string]bool) string {
 	p = strings.TrimSpace(p)
+	if changed[p] {
+		return p
+	}
 	p = strings.ReplaceAll(p, "\\", "/")
 	for strings.HasPrefix(p, "./") {
 		p = strings.TrimPrefix(p, "./")
+	}
+	if !changed[p] && (strings.HasPrefix(p, "a/") || strings.HasPrefix(p, "b/")) && changed[p[2:]] {
+		return p[2:]
 	}
 	return p
 }

@@ -62,8 +62,10 @@ func (st *mdState) stepFence(raw string) fenceStep {
 		st.inCode, st.nest = true, 0
 		st.mark, st.run, st.lang = fenceRun(trimmed)
 		st.indent = len(raw) - len(strings.TrimLeft(raw, " \t"))
+		st.lex = lexState{}
 	case fenceClose:
 		st.inCode = false
+		st.lex = lexState{}
 	case fenceNest:
 		st.nest++
 	case fenceUnnest:
