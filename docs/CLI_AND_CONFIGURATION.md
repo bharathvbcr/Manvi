@@ -384,11 +384,13 @@ is still honoured, because naming a root is a deliberate act.
 | `MANVI_EXP_TASK_ROUTER` | `1` turns on the Study 003 task-aware DevMap router and selective fan-out prototype (`manvi/agents/research_task_router.go`, `docs/research/task-router.md`, `docs/research/003-task-aware-routing-and-selective-fanout.md`). Any other value, or unset, keeps the static `Route`. |
 
 **Terminal and display.** Conventions of the terminal, not of this harness, except
-`MANVI_FX`, `MANVI_TERM_TITLE` and `MANVI_TERM_PROGRESS`.
+`MANVI_FX`, `MANVI_GRAPHICS`, `MANVI_GRAPHICS_PASSTHROUGH`, `MANVI_TERM_TITLE` and `MANVI_TERM_PROGRESS`.
 
 | Variable | Effect |
 |---|---|
 | `MANVI_FX` | `off`, `0`, `false`, `no` or `disabled` turns ambient animation off. Anything else leaves it on. |
+| `MANVI_GRAPHICS` | Overrides native terminal inline image protocol detection in `manvi tui`: `kitty` selects the Kitty Graphics Protocol, `iterm2` (or `iterm`) selects iTerm2 OSC 1337, and `none`, `off`, `false`, `0` or `halfblock` forces the pure-Go half-block cell fallback. Unset auto-detects Kitty, Ghostty, WezTerm, and iTerm2 when writing to a direct TTY without `NO_COLOR`. |
+| `MANVI_GRAPHICS_PASSTHROUGH` | `1`, `true`, `on` or `yes` (case-insensitive) allows native Kitty/iTerm2 graphics sequences inside `tmux` (`TMUX` set) or GNU screen (`STY` set). Unset or any other value falls back to half-block cell rendering inside terminal multiplexers. |
 | `MANVI_TERM_TITLE` | `off` (or `0`, `false`, `no`, `disabled`) keeps the one static tab title, `manvi`. `on` (or `1`, `true`, `yes`, `enabled`) lets the title follow the run even where it is held back by default. Unset, `manvi tui` changes the title when the agent's state changes (thinking, running a tool, needs approval, no progress, failed, done) and puts the plain title back on exit and on suspend. The title leads with the mark, `▞▚▞▚`, or the letter `M` where block characters are not used, then the state, then the session; nothing in it animates. It stays static inside GNU screen (`STY` set), on the Linux console (`TERM=linux`) and when `TERM` is `dumb` or empty. |
 | `MANVI_TERM_PROGRESS` | `on` sends the terminal's progress indicator (OSC 9;4) to any terminal, `off` to none. Unset, it is sent only to terminals known to draw it: Windows Terminal (`WT_SESSION` set), ConEmu (`ConEmuANSI=ON`) and Ghostty 1.2.0 or later (`TERM_PROGRAM=ghostty` with `TERM_PROGRAM_VERSION`), and never inside tmux (`TMUX` set) or GNU screen. Other terminals draw it too; some read the same sequence as "post a notification", which is why they are not on by default. The indicator is indeterminate while a turn runs, paused while one waits for approval or has made no progress for 30 seconds, an error after a failed turn, and cleared otherwise. It is never a percentage. |
 | `NO_COLOR` | Any value, set at all, turns colour off. It outranks every capability check. |

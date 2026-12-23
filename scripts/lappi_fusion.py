@@ -3,7 +3,7 @@ import json
 import time
 import joblib
 import numpy as np
-from lappi_structrank import OUT, SIDES, diff, features, metrics
+from lappi_structrank import OUT, SIDES, features, metrics
 from lappi_blend import WORK, calibration, measure
 
 CPU = WORK / 'cpu_half'

@@ -311,6 +311,9 @@ func (p *Painter) Flush(out io.Writer, cur Cursor) error {
 	p.full = false
 	p.painted = true
 	p.lastCursor = cur
+	if out == nil {
+		return nil
+	}
 	_, err := out.Write(b.Bytes())
 	return err
 }

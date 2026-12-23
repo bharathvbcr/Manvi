@@ -43,6 +43,9 @@ func (st *mdState) blocks(out []render.Line, text string, th Theme, width int, p
 		}
 		lines = lines[n:]
 	}
+	if out == nil {
+		return []render.Line{}, consumed
+	}
 	return out, consumed
 }
 
