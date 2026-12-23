@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"net"
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -38,12 +37,7 @@ func TestScheduleRunnerUnattendedExecutionAndIdleExitDeferral(t *testing.T) {
 	}
 	defer func() { _ = runner.Close() }()
 
-	sockDir, err := os.MkdirTemp("/tmp", "mvsched-")
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	defer func() { _ = os.RemoveAll(sockDir) }()
-	sockPath := filepath.Join(sockDir, "serve.sock")
+	sockPath := filepath.Join(socketTestDir(t), "serve.sock")
 
 	srv, err := ListenSocket(ctx, SocketConfig{
 		Path:      sockPath,

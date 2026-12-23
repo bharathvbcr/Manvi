@@ -5,6 +5,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -102,6 +103,9 @@ func TestParseScheduleWhen(t *testing.T) {
 }
 
 func TestScheduleSlashCommandsAndDaemonApprovalRoundTrip(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("socket-served mode needs peer credentials, which only darwin and linux provide")
+	}
 	dir, err := os.MkdirTemp("/tmp", "mvsched-")
 	if err != nil {
 		t.Fatal(err)
