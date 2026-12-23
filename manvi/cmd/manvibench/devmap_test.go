@@ -144,6 +144,7 @@ func TestLoadExternalMultiLanguageFixturesAndRejectUnpinned(t *testing.T) {
 
 func TestEndToEndPairedDevMapOnAndOffExternalFixtures(t *testing.T) {
 	useTestDCStore(t)
+	skipWithoutHiddenTestChecker(t, "")
 	benchRoot := repoBenchRoot(t)
 	tasksDir := filepath.Join(benchRoot, "tasks-devmap")
 	tmp := t.TempDir()

@@ -255,7 +255,7 @@ func TestCheckStatusMapsEveryDecisionShape(t *testing.T) {
 // about is one no script will check for.
 func TestTheUsageTextDocumentsTheBlockedStatuses(t *testing.T) {
 	for _, want := range []string{"6", "7", "manvi check"} {
-		if !strings.Contains(usage, want) {
+		if !strings.Contains(usage(), want) {
 			t.Fatalf("the usage text does not mention %q", want)
 		}
 	}
