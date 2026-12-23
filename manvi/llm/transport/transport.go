@@ -112,6 +112,25 @@ func (e *Error) Error() string {
 
 func (e *Error) Unwrap() error { return e.Err }
 
+// RetryAfter returns the server-supplied Retry-After duration if the response
+// carried one, or 0 when absent or unparseable.
+func (e *Error) RetryAfter() time.Duration {
+	if e == nil || e.retryHint == "" {
+		return 0
+	}
+	return retryAfter(e)
+}
+
+// WithRetryHint returns a copy of e carrying raw as its Retry-After hint.
+func (e *Error) WithRetryHint(raw string) *Error {
+	if e == nil {
+		return nil
+	}
+	cp := *e
+	cp.retryHint = raw
+	return &cp
+}
+
 // Retryable reports whether this failure could succeed on a retry.
 //
 // A transport-level failure (Status 0) is retryable because it is usually a

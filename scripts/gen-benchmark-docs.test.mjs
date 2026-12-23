@@ -536,6 +536,39 @@ describe("quarantine registry and degenerate/timeout disclosures", () => {
   });
 });
 
+describe("runs that did not finish and repeated stages", () => {
+  it("names error stops apart from timeouts, and a stage that repeats episode_wall", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-unfinished-"));
+    try {
+      const runDir = path.join(tmp, "20261222-error-stop");
+      fs.mkdirSync(runDir, { recursive: true });
+      const wall = (stage) => ({ corpus: "classfix", stage, tool: "manvi", unit: "s", n: 2, min: 280, median: 280, max: 280 });
+      const manifest = makeValidManifest({
+        run_id: "20261222-error-stop",
+        session_id: "20261222-error-stop",
+        run_date: "2026-12-22",
+        raw_paths: ["head_to_head.json"],
+        tools: { manvi: { label: "MANVI", version: "0.3.0" } },
+        corpora: [{ name: "classfix" }],
+        metrics: [wall("episode_wall"), wall("tool_call_reliability")],
+      });
+      fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(manifest));
+      const episode = { harness: "manvi", task: "classfix", exit_code: 1, stop_reason: "loop_error", wall_s: 280, passed: false };
+      fs.writeFileSync(path.join(runDir, "head_to_head.json"), JSON.stringify({ episodes: [episode, episode] }));
+
+      const rendered = renderBenchmarkStatusBlock(discoverRuns(tmp), {
+        benchReadmeLink: "bench/README.md",
+        schemaLink: "bench/summary.schema.json",
+        relResultsBase: "bench/published",
+      });
+      assert.match(rendered, /Ended by an error:\*\* manvi 2\/2 episodes ended as loop_error at 280\.00 s/);
+      assert.match(rendered, /tool_call_reliability\*\* on classfix repeats the episode_wall seconds/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("repo-wide doc classification and policy enforcement", () => {
   it("classifies public, historical-frozen, preregistered-research, and rejects unclassified paths", () => {
     assert.equal(classifyDocPath("README.md"), "public");

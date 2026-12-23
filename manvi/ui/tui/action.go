@@ -2,7 +2,9 @@ package tui
 
 import (
 	"context"
+	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -23,6 +25,8 @@ type (
 	ActionRune struct{ Runes []rune }
 	// ActionPaste is pasted text.
 	ActionPaste struct{ Text string }
+	// ActionPasteImage is a pasted image from the OS clipboard.
+	ActionPasteImage struct{ Image ui.ImageAttachment }
 	// ActionResize is a new terminal size.
 	ActionResize struct{ W, H int }
 	// ActionClick is a pointer press. Button follows input.MouseButton:
@@ -106,6 +110,24 @@ type (
 		Text      string
 		Status    StatusKind
 	}
+	// DaemonSessionSummary describes a scheduled, running, completed, or
+	// approval-parked session reported by the local manvi serve daemon.
+	DaemonSessionSummary struct {
+		ScheduleID string
+		SessionID  string
+		ViewID     string
+		Prompt     string
+		Status     string // pending, running, approval_waiting, completed, failed, cancelled
+		RunAt      time.Time
+		ApprovalID string
+		LastError  string
+	}
+	// ActionDaemonSync updates the TUI with live schedule and approval state
+	// polled from the local manvi serve daemon.
+	ActionDaemonSync struct {
+		Sessions        []DaemonSessionSummary
+		ParkedApprovals int
+	}
 	// ActionCopyResult reports the outcome of an EffectCopy after the native
 	// clipboard tool or OSC 52 transport completes.
 	ActionCopyResult struct {
@@ -121,6 +143,7 @@ type (
 func (ActionKey) action()             {}
 func (ActionRune) action()            {}
 func (ActionPaste) action()           {}
+func (ActionPasteImage) action()      {}
 func (ActionResize) action()          {}
 func (ActionClick) action()           {}
 func (ActionRelease) action()         {}
@@ -136,6 +159,7 @@ func (ActionLiveUsage) action()       {}
 func (ActionTurnEnded) action()       {}
 func (ActionSessionAdded) action()    {}
 func (ActionNotice) action()          {}
+func (ActionDaemonSync) action()      {}
 func (ActionCopyResult) action()      {}
 
 // Effect is work that must happen off the loop.
@@ -145,12 +169,36 @@ func (ActionCopyResult) action()      {}
 // dispatcher that called the harness directly could not be tested without one.
 type Effect interface{ effect() }
 
+// ImageList holds optional multimodal image blocks on EffectSubmit while
+// keeping EffectSubmit comparable with == / != when no images are attached.
+type ImageList struct {
+	Blocks []llm.ImageBlock
+}
+
+// NewImageList returns nil when blocks is empty so text-only EffectSubmit
+// values compare equal to struct literals omitting Images.
+func NewImageList(blocks []llm.ImageBlock) *ImageList {
+	if len(blocks) == 0 {
+		return nil
+	}
+	return &ImageList{Blocks: blocks}
+}
+
+// ImageBlocks returns the image blocks carried by an EffectSubmit.
+func (e EffectSubmit) ImageBlocks() []llm.ImageBlock {
+	if e.Images == nil {
+		return nil
+	}
+	return e.Images.Blocks
+}
+
 // The effects.
 type (
-	// EffectSubmit sends a prompt to a session.
+	// EffectSubmit sends a prompt (and optional multimodal image blocks) to a session.
 	EffectSubmit struct {
 		SessionID string
 		Text      string
+		Images    *ImageList
 	}
 	// EffectCancel stops a session's running turn.
 	EffectCancel struct{ SessionID string }
@@ -170,6 +218,8 @@ type (
 	}
 	// EffectNewSession asks the host for another session.
 	EffectNewSession struct{}
+	// EffectResumeSession asks the host to open and attach to a saved/daemon session.
+	EffectResumeSession struct{ StoreID string }
 	// EffectCloseSession ends one.
 	EffectCloseSession struct{ SessionID string }
 	// EffectCopy puts text on the system clipboard.
@@ -200,6 +250,7 @@ func (EffectForceStop) effect()      {}
 func (EffectCommand) effect()        {}
 func (EffectDecide) effect()         {}
 func (EffectNewSession) effect()     {}
+func (EffectResumeSession) effect()  {}
 func (EffectCloseSession) effect()   {}
 func (EffectCopy) effect()           {}
 func (EffectPasteClipboard) effect() {}
@@ -215,9 +266,10 @@ func (EffectQuit) effect()           {}
 // Submit, and the TUI renders that error, rather than either package pretending
 // a turn ran.
 type Host interface {
-	// Submit runs a turn. Events are delivered to the sink the host was built
-	// with; the returned error ends the turn.
-	Submit(ctx context.Context, sessionID, text string) error
+	// Submit runs a turn with text and optional multimodal image attachments.
+	// Events are delivered to the sink the host was built with; the returned
+	// error ends the turn.
+	Submit(ctx context.Context, sessionID, text string, images ...llm.ImageBlock) error
 	// Cancel stops a running turn. It must be safe to call when nothing runs.
 	Cancel(sessionID string)
 	// Command runs a named harness command — the same code paths the CLI
@@ -241,6 +293,12 @@ type Host interface {
 // paths for @-mention completion in the composer.
 type FileCompleter interface {
 	Files(query string) []string
+}
+
+// SessionResumer is an optional extension on Host that opens a saved or
+// daemon-tracked session into a new TUI tab.
+type SessionResumer interface {
+	ResumeSession(ctx context.Context, storeID string) (string, string, error)
 }
 
 // DefaultFileViewMaxBytes caps a single file viewer load so oversized files

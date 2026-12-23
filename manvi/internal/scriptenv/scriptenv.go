@@ -51,6 +51,7 @@ var Names = []string{
 	"MANVI_HOST_RESOURCE_DISK_PATH",           // cmd/manvi/serve_host_resource.go
 	"MANVI_HOST_RESOURCE_STATE_FILE",          // cmd/manvi/serve_host_resource.go
 	"MANVI_MEMGUARD_SOCKET",                   // cmd/manvi/serve.go
+	"MANVI_SERVE_SOCKET",                      // cmd/manvi/serve_client.go
 	"MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION", // cmd/manvi/serve.go
 	"MANVI_PR_REVIEW_ALLOW_EGRESS",            // cmd/manvi/review.go
 	"MANVI_PR_REVIEW_PROVIDER",                // cmd/manvi/serve.go
@@ -76,6 +77,8 @@ var Names = []string{
 	"MANVI_RELAY_WORKER_SECRET",               // cmd/manvi-review-worker/main.go
 	"MANVI_MIRROR_ROOT",                       // cmd/manvi-review-worker/main.go
 	"MANVI_GIT_CLONE_BASE_URL",                // cmd/manvi-review-worker/main.go
+	"MANVI_GRAPHICS",                          // ui/term/terminal.go
+	"MANVI_GRAPHICS_PASSTHROUGH",              // ui/term/terminal.go
 }
 
 func init() {

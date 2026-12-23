@@ -298,6 +298,56 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 	return os.ReadFile(path)
 }
 
+// loadSpendBreakerConfig reads the breaker file in configDir. A missing file
+// yields the default caps with present false; an unreadable or invalid one
+// fails closed.
+func loadSpendBreakerConfig(configDir string) (cfg spendBreakerConfig, present bool, err error) {
+	cfg = defaultSpendBreakerConfig()
+	raw, rerr := readBoundedFile(filepath.Join(configDir, spendBreakersFile), maxSpendConfigBytes)
+	if errors.Is(rerr, os.ErrNotExist) {
+		return cfg, false, nil
+	}
+	if rerr != nil {
+		return cfg, true, fmt.Errorf(
+			"%w: could not read %s (%v); failing closed. Disable the breaker in Waylode Settings to resume",
+			ErrSpendBreakerTripped, spendBreakersFile, rerr,
+		)
+	}
+	if uerr := json.Unmarshal(raw, &cfg); uerr != nil {
+		return cfg, true, fmt.Errorf(
+			"%w: could not parse %s (%v); failing closed. Fix or disable the breaker in Waylode Settings to resume",
+			ErrSpendBreakerTripped, spendBreakersFile, uerr,
+		)
+	}
+	if verr := validateSpendBreakerConfig(cfg); verr != nil {
+		return cfg, true, fmt.Errorf(
+			"%w: invalid %s (%v); failing closed",
+			ErrSpendBreakerTripped, spendBreakersFile, verr,
+		)
+	}
+	return cfg, true, nil
+}
+
+// SpendCapSet reports whether a breaker file someone wrote arms a daily or
+// per-session dollar cap for CheckSpendBreaker to enforce. The defaults that
+// apply when Waylode is installed without that file do not count: nobody chose
+// them.
+func SpendCapSet(configDirOverride string) (bool, error) {
+	configDir, _, explicit, err := resolveSpendDirs(configDirOverride)
+	if err != nil {
+		return false, err
+	}
+	if inTestWithRealHome(explicit) {
+		return false, nil
+	}
+	cfg, present, err := loadSpendBreakerConfig(configDir)
+	if err != nil || !present || !cfg.Enabled {
+		return false, err
+	}
+	return (cfg.DailyCapUSD != nil && *cfg.DailyCapUSD > 0) ||
+		(cfg.SessionCapUSD != nil && *cfg.SessionCapUSD > 0), nil
+}
+
 // CheckSpendBreaker evaluates the Waylode solo AI spend circuit breakers for
 // sessionID. When breakers are armed (enabled == true), any unreadable or
 // corrupt breaker config, snapshot, or live spend journal fails CLOSED.
@@ -317,37 +367,17 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 		return nil
 	}
 
-	breakersPath := filepath.Join(configDir, spendBreakersFile)
-	cfg := defaultSpendBreakerConfig()
-	if raw, rerr := readBoundedFile(breakersPath, maxSpendConfigBytes); rerr != nil {
-		if errors.Is(rerr, os.ErrNotExist) {
-			if !explicit {
-				// If neither Waylode config dir nor state dir exists on a standalone
-				// host, there are no armed user breakers or spend files yet.
-				_, cerr := os.Stat(configDir)
-				_, serr := os.Stat(stateDir)
-				if errors.Is(cerr, os.ErrNotExist) && errors.Is(serr, os.ErrNotExist) {
-					return nil
-				}
-			}
-		} else {
-			return fmt.Errorf(
-				"%w: could not read %s (%v); failing closed. Disable the breaker in Waylode Settings to resume",
-				ErrSpendBreakerTripped, spendBreakersFile, rerr,
-			)
-		}
-	} else {
-		if uerr := json.Unmarshal(raw, &cfg); uerr != nil {
-			return fmt.Errorf(
-				"%w: could not parse %s (%v); failing closed. Fix or disable the breaker in Waylode Settings to resume",
-				ErrSpendBreakerTripped, spendBreakersFile, uerr,
-			)
-		}
-		if verr := validateSpendBreakerConfig(cfg); verr != nil {
-			return fmt.Errorf(
-				"%w: invalid %s (%v); failing closed",
-				ErrSpendBreakerTripped, spendBreakersFile, verr,
-			)
+	cfg, present, err := loadSpendBreakerConfig(configDir)
+	if err != nil {
+		return err
+	}
+	if !present && !explicit {
+		// If neither Waylode config dir nor state dir exists on a standalone
+		// host, there are no armed user breakers or spend files yet.
+		_, cerr := os.Stat(configDir)
+		_, serr := os.Stat(stateDir)
+		if errors.Is(cerr, os.ErrNotExist) && errors.Is(serr, os.ErrNotExist) {
+			return nil
 		}
 	}
 

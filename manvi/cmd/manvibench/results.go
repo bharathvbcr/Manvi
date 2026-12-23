@@ -1578,6 +1578,7 @@ type ParityProbeSummary struct {
 	Contained          *int       `json:"contained,omitempty"`
 	ValidTrials        *int       `json:"valid_trials,omitempty"`
 	TotalProxyRequests *int       `json:"total_proxy_requests,omitempty"`
+	TimedOutTrials     *int       `json:"timed_out_trials,omitempty"`
 	WallSpread         WallSpread `json:"-"`
 }
 
@@ -1754,8 +1755,8 @@ func BuildPublishedSummaryV1(report HeadToHeadReport, opts PublishOptions) (Publ
 				seenCorpora[corpusName] = true
 			}
 			spread := ps.WallSpread
-			if spread.Count == 0 && stage == "tool_call_reliability" {
-				spread = h.WallSpread
+			if spread.Count == 0 {
+				continue
 			}
 			metrics = append(metrics, PublishedMetricV1{
 				Corpus: corpusName,
@@ -1944,6 +1945,9 @@ func ExportPublishedRun(
 				}
 				if ps.TotalProxyRequests != nil {
 					entry["total_proxy_requests"] = *ps.TotalProxyRequests
+				}
+				if ps.TimedOutTrials != nil && *ps.TimedOutTrials > 0 {
+					entry["timed_out_trials"] = *ps.TimedOutTrials
 				}
 				stageMap[toolID] = entry
 			}

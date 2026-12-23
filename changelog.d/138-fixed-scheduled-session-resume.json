@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Scheduled session wake-ups run under the permission mode recorded when they were scheduled (never wider than the daemon's own), only in their own workspace and only for a session that still exists, and fail the schedule when the turn cannot be saved. Wake-ups of one session run one at a time, and the scheduler no longer spins on a due schedule it has not claimed. A schedule with no recorded permission mode is refused: schedule it again.",
+  "pr": 903
+}

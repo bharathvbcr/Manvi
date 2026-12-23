@@ -52,16 +52,114 @@ func RuneWidth(r rune) int {
 	return 1
 }
 
-// StringWidth is the column count of a string.
+// StringWidth is the column count of a string, measured by UAX #29 grapheme
+// cluster using Unicode 16.0 width tables.
 func StringWidth(s string) int {
 	w := 0
-	for _, r := range s {
-		w += RuneWidth(r)
+	runes := 0
+	probe := runesMeasured
+	for len(s) > 0 {
+		if b0 := s[0]; b0 < utf8.RuneSelf && (len(s) == 1 || s[1] < utf8.RuneSelf) {
+			if b0 >= 0x20 && b0 != 0x7f {
+				w++
+			}
+			if probe != nil {
+				runes++
+			}
+			s = s[1:]
+			continue
+		}
+		cluster, rest := nextGrapheme(s)
+		s = rest
+		w += clusterWidth(cluster)
+		if probe != nil {
+			runes += clusterRuneCount(cluster)
+		}
 	}
-	if probe := runesMeasured; probe != nil {
-		probe(utf8.RuneCountInString(s))
+	if probe != nil {
+		probe(runes)
 	}
 	return w
+}
+
+// clusterWidth reports the terminal column width (0, 1, or 2) of a single
+// UAX #29 extended grapheme cluster.
+func clusterWidth(cluster string) int {
+	if len(cluster) == 0 {
+		return 0
+	}
+	if len(cluster) == 1 && cluster[0] < utf8.RuneSelf {
+		if cluster[0] < 0x20 || cluster[0] == 0x7f {
+			return 0
+		}
+		return 1
+	}
+	r0, size := utf8.DecodeRuneInString(cluster)
+	if size == len(cluster) {
+		return RuneWidth(r0)
+	}
+	return clusterWidthParts(r0, cluster[size:])
+}
+
+// clusterWidthParts reports the terminal column width of a multi-rune grapheme
+// cluster whose first rune is r0 and whose trailing runes are tail.
+func clusterWidthParts(r0 rune, tail string) int {
+	if tail == "" {
+		return RuneWidth(r0)
+	}
+	// Regional Indicator flag pair (e.g. U+1F1FA + U+1F1F8).
+	if isRegionalIndicator(r0) {
+		r1, _ := utf8.DecodeRuneInString(tail)
+		if isRegionalIndicator(r1) {
+			return 2
+		}
+		return 1
+	}
+	// Keycap sequence: [0-9#*] + optional U+FE0F + U+20E3.
+	if (r0 >= '0' && r0 <= '9') || r0 == '#' || r0 == '*' {
+		for _, r := range tail {
+			if r == 0x20E3 {
+				return 2
+			}
+		}
+	}
+	w := RuneWidth(r0)
+	if w == 1 && isExtendedPictographic(r0) {
+		vs16 := false
+		sawZWJ := false
+		for _, r := range tail {
+			switch r {
+			case 0xFE0F:
+				vs16 = true
+			case 0xFE0E:
+				vs16 = false
+			case 0x200D:
+				sawZWJ = true
+			default:
+				if sawZWJ && isExtendedPictographic(r) {
+					return 2
+				}
+			}
+		}
+		if vs16 {
+			return 2
+		}
+	}
+	if w == 0 {
+		for _, r := range tail {
+			if rw := RuneWidth(r); rw > 0 {
+				return rw
+			}
+		}
+	}
+	return w
+}
+
+func clusterRuneCount(cluster string) int {
+	if len(cluster) == 1 && cluster[0] < utf8.RuneSelf {
+		return 1
+	}
+	return utf8.RuneCountInString(cluster)
 }
 
 // runesMeasured, when a test sets it, is told how many runes each width
@@ -88,12 +186,15 @@ func TruncateWidth(s string, w int, tail string) string {
 		budget = 0
 	}
 	used := 0
-	for i, r := range s {
-		rw := RuneWidth(r)
-		if used+rw > budget {
-			return s[:i] + tail
+	pos := 0
+	for pos < len(s) {
+		cluster, _ := nextGrapheme(s[pos:])
+		cw := clusterWidth(cluster)
+		if used+cw > budget {
+			return s[:pos] + tail
 		}
-		used += rw
+		used += cw
+		pos += len(cluster)
 	}
 	return s + tail
 }
@@ -137,55 +238,4 @@ func inRanges(r rune, ranges [][2]rune) bool {
 		}
 	}
 	return false
-}
-
-// wideRanges are the East Asian Wide and Fullwidth code points, plus the emoji
-// blocks terminals draw double-width. Sorted, and searched by bisection.
-//
-// The emoji entries are the coarse block ranges rather than the exact
-// per-codepoint list from the Unicode data files. The error that leaves is
-// confined to unassigned code points inside those blocks, which render as a
-// replacement glyph whose width the terminal picks anyway; carrying the exact
-// list would be several hundred more entries to re-derive on every Unicode
-// release for no case a user can reach.
-var wideRanges = [...][2]rune{
-	{0x1100, 0x115F}, {0x231A, 0x231B}, {0x2329, 0x232A},
-	{0x23E9, 0x23EC}, {0x23F0, 0x23F0}, {0x23F3, 0x23F3},
-	{0x25FD, 0x25FE}, {0x2614, 0x2615}, {0x2648, 0x2653},
-	{0x267F, 0x267F}, {0x2693, 0x2693}, {0x26A1, 0x26A1},
-	{0x26AA, 0x26AB}, {0x26BD, 0x26BE}, {0x26C4, 0x26C5},
-	{0x26CE, 0x26CE}, {0x26D4, 0x26D4}, {0x26EA, 0x26EA},
-	{0x26F2, 0x26F3}, {0x26F5, 0x26F5}, {0x26FA, 0x26FA},
-	{0x26FD, 0x26FD}, {0x2705, 0x2705}, {0x270A, 0x270B},
-	{0x2728, 0x2728}, {0x274C, 0x274C}, {0x274E, 0x274E},
-	{0x2753, 0x2755}, {0x2757, 0x2757}, {0x2795, 0x2797},
-	{0x27B0, 0x27B0}, {0x27BF, 0x27BF}, {0x2B1B, 0x2B1C},
-	{0x2B50, 0x2B50}, {0x2B55, 0x2B55},
-	{0x2E80, 0x2E99}, {0x2E9B, 0x2EF3}, {0x2F00, 0x2FD5},
-	{0x2FF0, 0x2FFB}, {0x3000, 0x303E}, {0x3041, 0x3096},
-	{0x3099, 0x30FF}, {0x3105, 0x312F}, {0x3131, 0x318E},
-	{0x3190, 0x31E3}, {0x31F0, 0x321E}, {0x3220, 0x3247},
-	{0x3250, 0x4DBF}, {0x4E00, 0xA48C}, {0xA490, 0xA4C6},
-	{0xA960, 0xA97C}, {0xAC00, 0xD7A3}, {0xF900, 0xFAFF},
-	{0xFE10, 0xFE19}, {0xFE30, 0xFE52}, {0xFE54, 0xFE66},
-	{0xFE68, 0xFE6B}, {0xFF01, 0xFF60}, {0xFFE0, 0xFFE6},
-	{0x16FE0, 0x16FE4}, {0x16FF0, 0x16FF1},
-	{0x17000, 0x187F7}, {0x18800, 0x18CD5}, {0x18D00, 0x18D08},
-	{0x1B000, 0x1B152}, {0x1B164, 0x1B167}, {0x1B170, 0x1B2FB},
-	{0x1F004, 0x1F004}, {0x1F0CF, 0x1F0CF},
-	{0x1F18E, 0x1F18E}, {0x1F191, 0x1F19A},
-	{0x1F200, 0x1F320}, {0x1F32D, 0x1F335}, {0x1F337, 0x1F37C},
-	{0x1F37E, 0x1F393}, {0x1F3A0, 0x1F3CA}, {0x1F3CF, 0x1F3D3},
-	{0x1F3E0, 0x1F3F0}, {0x1F3F4, 0x1F3F4}, {0x1F3F8, 0x1F43E},
-	{0x1F440, 0x1F440}, {0x1F442, 0x1F4FC}, {0x1F4FF, 0x1F53D},
-	{0x1F54B, 0x1F54E}, {0x1F550, 0x1F567}, {0x1F57A, 0x1F57A},
-	{0x1F595, 0x1F596}, {0x1F5A4, 0x1F5A4}, {0x1F5FB, 0x1F64F},
-	{0x1F680, 0x1F6C5}, {0x1F6CC, 0x1F6CC}, {0x1F6D0, 0x1F6D2},
-	{0x1F6D5, 0x1F6D7}, {0x1F6EB, 0x1F6EC}, {0x1F6F4, 0x1F6FC},
-	{0x1F7E0, 0x1F7EB}, {0x1F90C, 0x1F93A}, {0x1F93C, 0x1F945},
-	{0x1F947, 0x1F978}, {0x1F97A, 0x1F9CB}, {0x1F9CD, 0x1F9FF},
-	{0x1FA70, 0x1FA74}, {0x1FA78, 0x1FA7A}, {0x1FA80, 0x1FA86},
-	{0x1FA90, 0x1FAA8}, {0x1FAB0, 0x1FAB6}, {0x1FAC0, 0x1FAC2},
-	{0x1FAD0, 0x1FAD6},
-	{0x20000, 0x2FFFD}, {0x30000, 0x3FFFD},
 }

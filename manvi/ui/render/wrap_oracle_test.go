@@ -39,11 +39,14 @@ func wrapQuadratic(l Line, width int) []Line {
 	}
 
 	for _, span := range l {
-		for _, word := range splitKeepSpace(span.Text) {
+		rest := span.Text
+		for len(rest) > 0 {
+			var word string
+			var kind wrapTokenKind
+			word, rest, kind = nextWrapToken(rest)
 			ww := StringWidth(word)
-			isSpace := strings.TrimSpace(word) == "" && word != ""
 
-			if isSpace {
+			if kind == wrapTokSpace {
 				flushWord()
 				if curWidth+ww <= width {
 					cur = cur.Append(word, span.Style)
@@ -54,6 +57,10 @@ func wrapQuadratic(l Line, width int) []Line {
 				continue
 			}
 
+			if kind == wrapTokCJK {
+				flushWord()
+			}
+
 			if pendingWidth+ww > width {
 				flushWord()
 				if curWidth > 0 {
@@ -62,8 +69,7 @@ func wrapQuadratic(l Line, width int) []Line {
 				for StringWidth(word) > width {
 					head := TruncateWidth(word, width, "")
 					if head == "" {
-						_, size := utf8.DecodeRuneInString(word)
-						head = word[:size]
+						head, _ = nextGrapheme(word)
 					}
 					cur = cur.Append(head, span.Style)
 					breakLine()
@@ -85,6 +91,9 @@ func wrapQuadratic(l Line, width int) []Line {
 				pending = pending.Append(word, span.Style)
 				pendingWidth += ww
 			}
+			if kind == wrapTokCJK || kind == wrapTokBreakAfter {
+				flushWord()
+			}
 		}
 	}
 	flushWord()
@@ -92,7 +101,22 @@ func wrapQuadratic(l Line, width int) []Line {
 		out = append(out, cur)
 	}
 	for i := range out {
-		out[i] = trimTrailingSpace(out[i])
+		out[i] = coalesceSpans(trimTrailingSpace(out[i]))
+	}
+	return out
+}
+
+func coalesceSpans(l Line) Line {
+	if len(l) <= 1 {
+		return l
+	}
+	out := make(Line, 0, len(l))
+	for _, s := range l {
+		if len(out) > 0 && out[len(out)-1].Link == s.Link && out[len(out)-1].Style.Equal(s.Style) {
+			out[len(out)-1].Text += s.Text
+			continue
+		}
+		out = append(out, s)
 	}
 	return out
 }
@@ -145,6 +169,12 @@ func TestWrapMatchesTheQuadraticOracle(t *testing.T) {
 				width = 1 + rng.Intn(12)
 			}
 			got, want := l.Wrap(width), wrapQuadratic(l, width)
+			for j := range got {
+				got[j] = coalesceSpans(got[j])
+			}
+			for j := range want {
+				want[j] = coalesceSpans(want[j])
+			}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("seed %d case %d width %d: rows differ\n line: %q\n  got: %v\n want: %v", seed, i, width, l.Text(), got, want)
 			}
@@ -182,7 +212,7 @@ func TestWrapOfAHugeWordReadsEachRuneAFewTimes(t *testing.T) {
 		}
 		return reads
 	}
-	for _, unit := range []string{"abcdefgh", "界"} {
+	for _, unit := range []string{"abcdefgh", "\U0001F600"} {
 		text := strings.Repeat(unit, 20_000/len(unit))
 		n := utf8.RuneCountInString(text)
 		bound := 4*n + 64

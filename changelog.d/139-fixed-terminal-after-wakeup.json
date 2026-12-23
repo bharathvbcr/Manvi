@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "A terminal left open on a session that a scheduled wake-up advanced now reloads the saved session before running the next prompt, instead of running it on the old history and failing to save it. If the session cannot be reloaded the prompt is not sent and stays in the composer.",
+  "pr": 903
+}

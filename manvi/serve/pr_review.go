@@ -831,6 +831,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				baseProvider = bedrock.New(bedrock.Config{HeaderTimeout: -1}, nil)
 				defaultModel = bedrock.DefaultModel
 			}
+			if baseProvider == nil {
+				return &Error{Code: ErrInternal, Message: "configure PR review provider: no provider was built"}
+			}
 			return m.validatePRReviewEgressConsent(endpointClass, params)
 		},
 		SetupPersonasAndBudget: func() *Error {
@@ -993,6 +996,15 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	})
 	if triageErr != nil {
 		return zero, triageErr
+	}
+	// The triage callbacks build the provider and its ledger. Both are read
+	// below, so a run that has neither is an error here rather than a panic.
+	// The other routes call no model and so never build one.
+	if baseProvider == nil && triageDecision.Route == PRTriageRouteEscalateLLM {
+		return zero, &Error{Code: ErrInternal, Message: "configure PR review provider: no provider was built"}
+	}
+	if meteredProvider != nil && ledger == nil {
+		return zero, &Error{Code: ErrInternal, Message: "configure PR review budget: no ledger was opened"}
 	}
 	lappiFP := triageDecision.FirstPass
 	lappiFastPass := triageDecision.Route == PRTriageRouteFastPass

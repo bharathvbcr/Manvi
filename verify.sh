@@ -1820,7 +1820,11 @@ step "Bench — offline manvibench replay regression gate"
 replay_tmp="$(mktemp -d "${TMPDIR:-/tmp}/manvibench-replay.XXXXXX")"
 replay_root="$PWD"
 replay_status=0
-(cd manvi && go run ./cmd/manvibench \
+# The manvi arm leases its tasks through dcstore. It runs the one these sources
+# build: an installed copy may be another version, and CI has none.
+(cd crates && cargo build -q -p dc-store --bin dcstore) || fail "building dcstore for the replay sweep"
+replay_bin="$(cd "$RUST_DEBUG" && pwd)"
+(cd manvi && PATH="$replay_bin:$PATH" go run ./cmd/manvibench \
   --bench-root "$replay_root/bench" \
   --results-dir "$replay_tmp/results" \
   --work-dir "$replay_tmp/work" \

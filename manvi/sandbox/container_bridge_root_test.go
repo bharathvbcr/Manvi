@@ -240,6 +240,9 @@ func TestSiblingProxyBridgeCandidatesIncludesReleaseName(t *testing.T) {
 }
 
 func TestResolveContainerProxyBridgeBinaryAliasAndPrecedence(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the proxy bridge is supported on Linux hosts only, so its path must be a POSIX path")
+	}
 	t.Run("MANVI_PROXY_BRIDGE_BIN resolves and verifies ELF and SHA-256 when canonical is unset", func(t *testing.T) {
 		dir := t.TempDir()
 		bin, digest := writeFakeELF64(t, dir, "manvi-proxy-bridge-linux-amd64", elf.EM_X86_64, false)
@@ -311,6 +314,9 @@ func TestResolveContainerProxyBridgeBinaryAliasAndPrecedence(t *testing.T) {
 }
 
 func TestResolveContainerProxyBridgeBinaryWaylodeBinDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the proxy bridge is supported on Linux hosts only, so its path must be a POSIX path")
+	}
 	t.Run("absolute WAYLODE_BIN_DIR resolves and verifies bridge binary", func(t *testing.T) {
 		dir := t.TempDir()
 		bin, digest := writeFakeELF64(t, dir, "manvi-proxy-bridge-linux-amd64", elf.EM_X86_64, false)
@@ -346,6 +352,9 @@ func TestResolveContainerProxyBridgeBinaryWaylodeBinDir(t *testing.T) {
 // The agent can write its workspace, so a variable that points in there would
 // let it choose the program that carries its own traffic out of the sandbox.
 func TestResolveContainerProxyBridgeBinaryRefusesTheWorkspace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the proxy bridge is supported on Linux hosts only, so its path must be a POSIX path")
+	}
 	workspace, outside := t.TempDir(), t.TempDir()
 	const name = "manvi-proxy-bridge-linux-amd64"
 	inside, digest := writeFakeELF64(t, workspace, name, elf.EM_X86_64, false)

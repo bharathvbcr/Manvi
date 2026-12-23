@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The TUI no longer repeats a queue notice when the queue panel already shows it, and the queue header and inspector toggle notices are shorter.",
+  "pr": 887
+}

@@ -2,11 +2,14 @@ package tui
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
@@ -17,6 +20,7 @@ const maxPasteBytes = 1 << 20
 type undoSnapshot struct {
 	runes  []rune
 	pastes map[string]string
+	images map[string]ImageChip
 }
 
 // Prompt is the composer: a text editor with history, word motion, and the
@@ -57,6 +61,10 @@ type Prompt struct {
 	// submit, or a later edit); that label is then a dead chip, plain text that
 	// submits as itself, and not another paste's text under the first one's name.
 	pasteSeq int
+	// images tracks removable image attachment chips currently present in the
+	// composer buffer, modeled on pastes.
+	images   map[string]ImageChip
+	imageSeq int
 	// Multiline makes Enter insert a newline instead of submitting.
 	Multiline bool
 	// Placeholder is shown when the buffer is empty.
@@ -74,6 +82,18 @@ type PasteChip struct {
 	Lines     int
 	Chars     int
 	Truncated bool
+}
+
+// ImageChip describes an active removable image attachment chip currently
+// present in the composer buffer.
+type ImageChip struct {
+	Label     string
+	MediaType string
+	Width     int
+	Height    int
+	ByteSize  int
+	Source    string
+	Data      []byte
 }
 
 // Rotating placeholder tips for feature discovery.
@@ -178,6 +198,162 @@ func (p *Prompt) forgetAbsentPastes(text string) {
 	if len(p.pastes) == 0 {
 		p.pastes = nil
 	}
+}
+
+func (p *Prompt) sortedImageChips() []string {
+	if len(p.images) == 0 {
+		return nil
+	}
+	chips := make([]string, 0, len(p.images))
+	for chip := range p.images {
+		chips = append(chips, chip)
+	}
+	sort.Slice(chips, func(i, j int) bool {
+		if len(chips[i]) != len(chips[j]) {
+			return len(chips[i]) > len(chips[j])
+		}
+		return chips[i] < chips[j]
+	})
+	return chips
+}
+
+func (p *Prompt) forgetAbsentImages(text string) {
+	if p == nil {
+		return
+	}
+	for chip := range p.images {
+		if !strings.Contains(text, chip) {
+			delete(p.images, chip)
+		}
+	}
+	if len(p.images) == 0 {
+		p.images = nil
+	}
+}
+
+// InspectImages returns the active image chips currently present in the
+// composer buffer, in left-to-right appearance order.
+func (p *Prompt) InspectImages() []ImageChip {
+	out := []ImageChip{}
+	chips := p.sortedImageChips()
+	if len(chips) == 0 {
+		return out
+	}
+	s := string(p.runes)
+	for i := 0; i < len(s); {
+		if s[i] == '[' {
+			if chip := matchChip(s[i:], chips); chip != "" {
+				out = append(out, p.images[chip])
+				i += len(chip)
+				continue
+			}
+		}
+		i++
+	}
+	return out
+}
+
+// InsertImage validates att, enforces the 4-image per-turn cap and 8 MiB size
+// limit, inserts a removable image chip at the cursor, and returns its label.
+func (p *Prompt) InsertImage(att ui.ImageAttachment) (string, error) {
+	media, w, h, err := ui.ValidateImageBytes(att.Data)
+	if err != nil {
+		return "", err
+	}
+	p.forgetAbsentImages(string(p.runes))
+	if len(p.images) >= ui.MaxImagesPerTurn {
+		return "", fmt.Errorf("at most %d images per turn", ui.MaxImagesPerTurn)
+	}
+	if p.images == nil {
+		p.images = make(map[string]ImageChip)
+	}
+	if w > 0 {
+		att.Width = w
+	}
+	if h > 0 {
+		att.Height = h
+	}
+	att.MediaType = media
+	att.ByteSize = len(att.Data)
+
+	p.imageSeq++
+	name := filepath.Base(att.Source)
+	if name == "" || name == "." || name == "/" {
+		name = "clipboard." + strings.ToLower(ui.ShortMediaType(media))
+	}
+	dims := ""
+	if att.Width > 0 && att.Height > 0 {
+		dims = fmt.Sprintf(" · %dx%d", att.Width, att.Height)
+	}
+	label := fmt.Sprintf("[image: %s%s · %s #%d]", name, dims, ui.FormatByteSize(att.ByteSize), p.imageSeq)
+
+	// Add a separating space if needed so adjacent chips stay readable.
+	insert := label + " "
+	if p.cursor > 0 && !unicode.IsSpace(p.runes[p.cursor-1]) {
+		insert = " " + insert
+	}
+	p.InsertString(insert)
+	p.images[label] = ImageChip{
+		Label:     label,
+		MediaType: media,
+		Width:     att.Width,
+		Height:    att.Height,
+		ByteSize:  att.ByteSize,
+		Source:    att.Source,
+		Data:      att.Data,
+	}
+	return label, nil
+}
+
+// RemoveImage removes an active image chip from the buffer by label.
+func (p *Prompt) RemoveImage(label string) bool {
+	if _, ok := p.images[label]; !ok {
+		return false
+	}
+	s := string(p.runes)
+	idx := strings.Index(s, label)
+	if idx < 0 {
+		delete(p.images, label)
+		return false
+	}
+	p.saveUndo()
+	updated := strings.Replace(s, label, "", 1)
+	p.runes = []rune(updated)
+	if p.cursor > len(p.runes) {
+		p.cursor = len(p.runes)
+	}
+	delete(p.images, label)
+	if len(p.images) == 0 {
+		p.images = nil
+	}
+	return true
+}
+
+// stripImageChips removes active image chip labels from s and collects their
+// llm.ImageBlock payloads in left-to-right appearance order.
+func (p *Prompt) stripImageChips(s string) (string, []llm.ImageBlock) {
+	chips := p.sortedImageChips()
+	if len(chips) == 0 {
+		return s, nil
+	}
+	var b strings.Builder
+	var blocks []llm.ImageBlock
+	for i := 0; i < len(s); {
+		if s[i] == '[' {
+			if chip := matchChip(s[i:], chips); chip != "" {
+				ic := p.images[chip]
+				blocks = append(blocks, llm.ImageBlock{
+					MediaType: ic.MediaType,
+					Data:      ic.Data,
+				})
+				i += len(chip)
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return strings.TrimSpace(b.String()), blocks
 }
 
 // RawValue returns the literal runes in the buffer without expanding paste chips.
@@ -344,6 +520,7 @@ func (p *Prompt) SetValue(s string) {
 		p.view.Reset()
 	}
 	p.forgetAbsentPastes(s)
+	p.forgetAbsentImages(s)
 }
 
 // Clear empties the buffer and stops history browsing.
@@ -358,8 +535,10 @@ func (p *Prompt) Clear() {
 	// the next prompt that merely mentions the chip's words, which re-sends
 	// whatever was pasted, a credential included.
 	p.pastes = nil
+	p.images = nil
 	for i := range p.undoStack {
 		p.undoStack[i].pastes = nil
+		p.undoStack[i].images = nil
 	}
 }
 
@@ -370,6 +549,9 @@ func (p *Prompt) saveUndo() {
 	if len(p.pastes) > 0 {
 		p.forgetAbsentPastes(string(p.runes))
 	}
+	if len(p.images) > 0 {
+		p.forgetAbsentImages(string(p.runes))
+	}
 	// An empty buffer is the undo target for the first edit, including a whole draft.
 	var pastesCopy map[string]string
 	if len(p.pastes) > 0 {
@@ -378,9 +560,17 @@ func (p *Prompt) saveUndo() {
 			pastesCopy[k] = v
 		}
 	}
+	var imagesCopy map[string]ImageChip
+	if len(p.images) > 0 {
+		imagesCopy = make(map[string]ImageChip, len(p.images))
+		for k, v := range p.images {
+			imagesCopy[k] = v
+		}
+	}
 	snapshot := undoSnapshot{
 		runes:  append([]rune(nil), p.runes...),
 		pastes: pastesCopy,
+		images: imagesCopy,
 	}
 	p.undoStack = append(p.undoStack, snapshot)
 	if len(p.undoStack) > 50 {
@@ -413,6 +603,14 @@ func (p *Prompt) Undo() bool {
 		}
 	} else {
 		p.pastes = nil
+	}
+	if len(prev.images) > 0 {
+		p.images = make(map[string]ImageChip, len(prev.images))
+		for k, v := range prev.images {
+			p.images[k] = v
+		}
+	} else {
+		p.images = nil
 	}
 	if p.cursor > len(p.runes) {
 		p.cursor = len(p.runes)
@@ -568,40 +766,45 @@ func (p *Prompt) IndexAt(width, row, col int) int {
 	if row < 0 || col < 0 {
 		return 0
 	}
-	r, c := 0, 0
-	for i := 0; i <= len(p.runes); i++ {
-		// The caret sits before rune i, at column c of row r.
+	r, c, prev := 0, 0, 0
+	rest := string(p.runes)
+	for i := 0; ; {
+		// The caret sits before the cluster at rune i, at column c of row r.
 		if r == row && c >= col {
 			return i
 		}
-		if i == len(p.runes) {
+		if rest == "" {
 			break
 		}
-		rn := p.runes[i]
-		if rn == '\n' {
+		var cluster string
+		cluster, rest = render.NextGrapheme(rest)
+		n := utf8.RuneCountInString(cluster)
+		if strings.HasSuffix(cluster, "\n") {
 			if r == row {
 				return i
 			}
 			r++
 			c = 0
+			prev, i = i, i+n
 			continue
 		}
-		w := render.RuneWidth(rn)
+		w := render.StringWidth(cluster)
 		if c+w > width {
 			if r == row {
-				// The next rune belongs to the next row. Keep a click
-				// in the spare cell before a wide rune on this row.
-				return max(0, i-1)
+				// This cluster belongs to the next row. Keep a click
+				// in the spare cell before a wide one on this row.
+				return prev
 			}
 			r++
 			c = 0
-			// The wrapped rune opens the next row: column 0 of that row
-			// is before it, so a click there lands on it, not past it.
+			// The wrapped cluster opens the next row: column 0 of that
+			// row is before it, so a click there lands on it, not past it.
 			if r == row && c >= col {
 				return i
 			}
 		}
 		c += w
+		prev, i = i, i+n
 	}
 	return len(p.runes)
 }
@@ -727,18 +930,44 @@ func isWordBoundary(r rune) bool {
 
 // Submit records the text in history and clears the buffer.
 func (p *Prompt) Submit() string {
-	text := strings.TrimRight(p.Value(), " \t\n")
-	if text == "" {
+	text, _ := p.SubmitContent()
+	return text
+}
+
+// SubmitContent extracts the prompt text (with paste chips expanded and image
+// chips stripped) alongside all active image attachments in appearance order,
+// records non-empty text in history, and clears the buffer.
+func (p *Prompt) SubmitContent() (string, []llm.ImageBlock) {
+	raw := string(p.runes)
+	p.forgetAbsentPastes(raw)
+	p.forgetAbsentImages(raw)
+	stripped, images := p.stripImageChips(raw)
+	expanded, _ := p.expand(stripped)
+	text := strings.TrimRight(expanded, " \t\n")
+	if text == "" && len(images) == 0 {
 		p.Clear()
-		return ""
+		return "", nil
 	}
-	// Consecutive duplicates are not recorded. History exists to recall
-	// something typed a while ago, and a run of identical retries buries it.
-	if len(p.history) == 0 || p.history[len(p.history)-1] != text {
+	if text != "" && (len(p.history) == 0 || p.history[len(p.history)-1] != text) {
 		p.history = append(p.history, text)
 	}
 	p.Clear()
-	return text
+	return text, images
+}
+
+// RemoveTrigger deletes an active completion trigger (e.g. "@foo") so it can
+// be replaced by an image chip.
+func (p *Prompt) RemoveTrigger(t Trigger) {
+	if t.Kind == 0 || t.Start < 0 || t.Start > len(p.runes) {
+		return
+	}
+	end := t.Start + 1 + len([]rune(t.Query))
+	if end > len(p.runes) {
+		end = len(p.runes)
+	}
+	p.saveUndo()
+	p.runes = append(p.runes[:t.Start], p.runes[end:]...)
+	p.cursor = t.Start
 }
 
 // HistoryPrev walks backward through submissions.
@@ -871,9 +1100,16 @@ func (p *Prompt) layout(width int) (lines []string, curRow, curCol int) {
 		lines = append(lines, cur.String())
 		cur.Reset()
 	}
-	for i, r := range p.runes {
-		if r == '\n' {
-			if i == p.cursor {
+	rest := string(p.runes)
+	for i := 0; rest != ""; {
+		var cluster string
+		cluster, rest = render.NextGrapheme(rest)
+		start := i
+		i += utf8.RuneCountInString(cluster)
+		// A caret inside a cluster is drawn at the cluster's cell.
+		atCursor := p.cursor >= start && p.cursor < i
+		if strings.HasSuffix(cluster, "\n") {
+			if atCursor {
 				curRow, curCol = row, col
 			}
 			flush()
@@ -881,16 +1117,16 @@ func (p *Prompt) layout(width int) (lines []string, curRow, curCol int) {
 			col = 0
 			continue
 		}
-		w := render.RuneWidth(r)
+		w := render.StringWidth(cluster)
 		if col+w > width {
 			flush()
 			row++
 			col = 0
 		}
-		if i == p.cursor {
+		if atCursor {
 			curRow, curCol = row, col
 		}
-		cur.WriteRune(r)
+		cur.WriteString(cluster)
 		col += w
 	}
 	// A full final row needs a real insertion cell beyond its last rune.

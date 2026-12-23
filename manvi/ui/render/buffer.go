@@ -155,6 +155,7 @@ type Buffer struct {
 	cells     []Cell
 	links     []string
 	linkIndex map[string]uint16
+	images    []ImagePlacement
 }
 
 // NewBuffer allocates a blank buffer.
@@ -206,6 +207,49 @@ func (b *Buffer) Clear(s Style) {
 	}
 	b.links = b.links[:0]
 	clear(b.linkIndex)
+	b.images = b.images[:0]
+}
+
+// ClearImages removes all native image placements queued for the current frame.
+func (b *Buffer) ClearImages() {
+	b.images = b.images[:0]
+}
+
+// AddImage registers a native image placement for the current frame if its
+// entire cell rectangle lies within the buffer's bounds. Out-of-bounds or
+// empty placements are skipped so native graphics never bleed outside the screen.
+func (b *Buffer) AddImage(p ImagePlacement) {
+	if p.Cols <= 0 || p.Rows <= 0 || len(p.Data) == 0 {
+		return
+	}
+	if p.X < 0 || p.Y < 0 || p.X+p.Cols > b.W || p.Y+p.Rows > b.H {
+		return
+	}
+	if p.ID == 0 {
+		p.ID = ImageContentID(p.Data)
+	}
+	b.images = append(b.images, p)
+}
+
+// Images returns the native image placements queued for the current frame.
+func (b *Buffer) Images() []ImagePlacement {
+	return b.images
+}
+
+// ClearImagesInRect drops any queued native image placement that intersects r
+// so modal overlays, approval cards, and notices are never occluded by native
+// terminal graphics layers.
+func (b *Buffer) ClearImagesInRect(r Rect) {
+	if len(b.images) == 0 || r.Empty() {
+		return
+	}
+	kept := b.images[:0]
+	for _, img := range b.images {
+		if !rectsOverlap(img.Rect(), r) {
+			kept = append(kept, img)
+		}
+	}
+	b.images = kept
 }
 
 // RegisterLink validates and interns url for the current frame, returning its
@@ -513,7 +557,19 @@ func (b *Buffer) SetRuneLinked(x, y int, r rune, s Style, linkID uint16) int {
 func formatMarkAllowed(r, base rune, comb string) bool {
 	switch {
 	case r == 0x200C || r == 0x200D:
-		if strings.ContainsRune(comb, 0x200C) || strings.ContainsRune(comb, 0x200D) {
+		if idx := strings.LastIndexAny(comb, "\u200c\u200d"); idx >= 0 {
+			if r != 0x200D {
+				return false
+			}
+			// Inside a single-cell ZWJ emoji cluster (e.g. 👨‍👩‍👧), allow a
+			// subsequent ZWJ only if another pictograph appeared after the
+			// previous joiner — never consecutive joiners.
+			_, jsz := utf8.DecodeRuneInString(comb[idx:])
+			for _, c := range comb[idx+jsz:] {
+				if isPictographic(c) {
+					return true
+				}
+			}
 			return false
 		}
 		if r == 0x200D && isPictographic(base) {
@@ -566,13 +622,98 @@ func (b *Buffer) SetString(x, y int, text string, s Style) int {
 }
 
 // SetStringLinked writes a string carrying linkID left to right and returns the columns consumed.
+// Each UAX #29 grapheme cluster is stored in one base cell (R plus Comb) with
+// a continuation cell at x+1 when the cluster's width is 2.
 func (b *Buffer) SetStringLinked(x, y int, text string, s Style, linkID uint16) int {
+	if y < 0 || y >= b.H {
+		return 0
+	}
 	used := 0
-	for _, r := range text {
+	for len(text) > 0 {
+		// ASCII fast path: single printable ASCII byte followed by ASCII or end.
+		if b0 := text[0]; b0 < utf8.RuneSelf && (len(text) == 1 || text[1] < utf8.RuneSelf) {
+			text = text[1:]
+			if b0 < 0x20 || b0 == 0x7f {
+				continue
+			}
+			if x+used >= b.W {
+				break
+			}
+			if x+used >= 0 {
+				b.cells[y*b.W+x+used] = Cell{R: rune(b0), Style: s, LinkID: linkID}
+			}
+			used++
+			continue
+		}
+
+		cluster, rest := nextGrapheme(text)
+		text = rest
+
+		var base rune
+		hasBase := false
+		var combBuf [4 * MaxCombPerCell]byte
+		combBytes := 0
+		combRunes := 0
+
+		for _, r := range cluster {
+			if r < 0x20 || unicode.IsControl(r) {
+				continue
+			}
+			if !hasBase {
+				if unicode.Is(unicode.Cf, r) || RuneWidth(r) == 0 {
+					// Leading combining or format mark with no base in this cluster:
+					// delegate to SetRuneLinked so it attaches to the preceding cell
+					// if allowed, or is dropped if disallowed.
+					b.SetRuneLinked(x+used, y, r, s, linkID)
+					continue
+				}
+				base = r
+				hasBase = true
+				continue
+			}
+			if unicode.Is(unicode.Cf, r) {
+				if combRunes >= MaxCombPerCell || !formatMarkAllowed(r, base, string(combBuf[:combBytes])) {
+					continue
+				}
+			}
+			if combRunes < MaxCombPerCell {
+				combBytes += utf8.EncodeRune(combBuf[combBytes:], r)
+				combRunes++
+			}
+		}
+
+		if !hasBase {
+			continue
+		}
 		if x+used >= b.W {
 			break
 		}
-		used += b.SetRuneLinked(x+used, y, r, s, linkID)
+
+		comb := ""
+		if combBytes > 0 {
+			comb = string(combBuf[:combBytes])
+		}
+		w := clusterWidthParts(base, comb)
+		if w < 1 {
+			w = 1
+		}
+		if x+used < 0 {
+			used += w
+			continue
+		}
+		if w == 2 {
+			if x+used+1 >= b.W {
+				b.cells[y*b.W+x+used] = Cell{R: ' ', Style: s, LinkID: linkID}
+				used++
+				break
+			}
+			b.cells[y*b.W+x+used] = Cell{R: base, Comb: comb, Style: s, LinkID: linkID}
+			b.cells[y*b.W+x+used+1] = Cell{R: 0, Style: s, LinkID: linkID}
+			used += 2
+			continue
+		}
+		b.cells[y*b.W+x+used] = Cell{R: base, Comb: comb, Style: s, LinkID: linkID}
+		used++
 	}
 	return used
 }

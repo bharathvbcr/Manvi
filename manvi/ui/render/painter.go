@@ -50,10 +50,43 @@ type Painter struct {
 	// synchronized wraps non-empty frames in DEC 2026 synchronized output
 	// (\x1b[?2026h ... \x1b[?2026l) so terminals that support it avoid tearing.
 	synchronized bool
+
+	// graphics selects native inline image emission (Kitty APC or iTerm2 OSC
+	// 1337), and activeImages tracks the placements currently believed to be on
+	// screen so stale placements are cleared on scroll, resize, redraw, or exit.
+	graphics     GraphicsProtocol
+	activeImages []ImagePlacement
 }
 
 // SetSynchronized enables or disables DEC 2026 synchronized output wrapping.
 func (p *Painter) SetSynchronized(on bool) { p.synchronized = on }
+
+// SetGraphics configures the native terminal graphics protocol and forces a
+// repaint so placements match the new protocol.
+func (p *Painter) SetGraphics(g GraphicsProtocol) {
+	if p.graphics == g {
+		return
+	}
+	p.graphics = g
+	p.Invalidate()
+}
+
+// Graphics reports the native graphics protocol currently configured.
+func (p *Painter) Graphics() GraphicsProtocol { return p.graphics }
+
+// ClearImages emits an immediate cleanup sequence for any active native
+// placements and forgets them.
+func (p *Painter) ClearImages(out io.Writer) error {
+	if len(p.activeImages) == 0 {
+		return nil
+	}
+	p.activeImages = p.activeImages[:0]
+	if p.graphics == GraphicsKitty && out != nil {
+		_, err := io.WriteString(out, KittyClearAll)
+		return err
+	}
+	return nil
+}
 
 // NewPainter builds a painter for a screen of the given size.
 func NewPainter(w, h int, p Profile) *Painter {
@@ -118,6 +151,29 @@ func (p *Painter) Flush(out io.Writer, cur Cursor) error {
 	p.styleSet = false
 	p.curLink = 0
 
+	// Determine whether native image placements changed compared to the last
+	// flushed frame. Stale placements must be cleared before painting new ones
+	// so scroll, resize, and redraw never leave ghost images behind.
+	var wantImages []ImagePlacement
+	if p.graphics != GraphicsNone && p.profile != NoColor {
+		wantImages = p.cur.images
+	}
+	imagesChanged := p.full || !sameImagePlacements(wantImages, p.activeImages)
+	if imagesChanged {
+		switch p.graphics {
+		case GraphicsKitty:
+			if len(p.activeImages) > 0 || p.full && len(wantImages) > 0 {
+				b.WriteString(KittyClearAll)
+			}
+		case GraphicsITerm2:
+			// Dirty every cell previously covered by an iTerm2 image so the
+			// cell diff below overwrites stale image cells with current text.
+			for _, old := range p.activeImages {
+				p.dirtyPrevRect(old.Rect())
+			}
+		}
+	}
+
 	// Position is tracked so a run that continues where the last one ended
 	// needs no cursor move. On text-heavy frames most runs do.
 	lastX, lastY := -1, -1
@@ -175,12 +231,10 @@ func (p *Painter) Flush(out io.Writer, cur Cursor) error {
 				}
 				b.WriteString(cell.Comb)
 				p.prev.storeCell(col, y, cell)
-				w := RuneWidth(cell.R)
-				if w == 2 && col+1 < p.cur.W {
+				w := 1
+				if col+1 < p.cur.W && p.cur.Cell(col+1, y).IsContinuation() {
+					w = 2
 					p.prev.storeCell(col+1, y, p.cur.Cell(col+1, y))
-				}
-				if w < 1 {
-					w = 1
 				}
 				col += w
 			}
@@ -202,6 +256,29 @@ func (p *Painter) Flush(out io.Writer, cur Cursor) error {
 	if p.styleSet {
 		b.WriteString("\x1b[0m")
 		p.styleSet = false
+	}
+
+	// Emit native inline image placements after cell updates and SGR reset so
+	// graphics sit cleanly on their reserved rectangles without inheriting SGR.
+	if imagesChanged && len(wantImages) > 0 {
+		for _, img := range wantImages {
+			var seq string
+			switch p.graphics {
+			case GraphicsKitty:
+				seq = EncodeKittyImage(img)
+			case GraphicsITerm2:
+				seq = EncodeITerm2Image(img)
+			}
+			if seq == "" {
+				continue
+			}
+			b.WriteString("\x1b[")
+			b.WriteString(strconv.Itoa(img.Y + 1))
+			b.WriteByte(';')
+			b.WriteString(strconv.Itoa(img.X + 1))
+			b.WriteByte('H')
+			b.WriteString(seq)
+		}
 	}
 	// Measured before the cursor block, which always writes when the caret is
 	// visible and would otherwise mask an idle frame.
@@ -228,11 +305,35 @@ func (p *Painter) Flush(out io.Writer, cur Cursor) error {
 	}
 
 	p.prev.links = append(p.prev.links[:0], p.cur.links...)
+	p.activeImages = append(p.activeImages[:0], wantImages...)
 	p.full = false
 	p.painted = true
 	p.lastCursor = cur
 	_, err := out.Write(b.Bytes())
 	return err
+}
+
+func sameImagePlacements(a, b []ImagePlacement) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if !a[i].EqualGeometry(b[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Painter) dirtyPrevRect(r Rect) {
+	if p.prev == nil || r.Empty() {
+		return
+	}
+	for y := max(0, r.Y); y < min(p.prev.H, r.Bottom()); y++ {
+		for x := max(0, r.X); x < min(p.prev.W, r.Right()); x++ {
+			p.prev.storeCell(x, y, Cell{R: -1})
+		}
+	}
 }
 
 // same reports whether a cell is already correct on screen.

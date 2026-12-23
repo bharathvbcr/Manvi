@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -59,5 +60,30 @@ func TestManagerCloseAllCancelsDetachedFlightAndReapsChild(t *testing.T) {
 
 	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("child pid %d still alive after CloseAll returned (kill(0) err = %v)", pid, err)
+	}
+}
+
+// A server that never answers initialize is reported with how long it was
+// given, as a timed-out call is; a caller that gave up first is not.
+func TestStartupTimeoutNamesItsDuration(t *testing.T) {
+	m := NewManager(t.TempDir())
+	defer m.CloseAll()
+	if err := m.RegisterServer(ServerConfig{
+		Name:    "mute",
+		Command: "/bin/sleep",
+		Args:    []string{"30"},
+		Timeout: 100 * time.Millisecond,
+	}); err != nil {
+		t.Fatalf("RegisterServer: %v", err)
+	}
+	_, err := m.CallTool(t.Context(), "mute", "ping", nil)
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "timed out after 100ms") {
+		t.Fatalf("CallTool on a server that never starts = %v, want a deadline error naming 100ms", err)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := m.CallTool(canceled, "mute", "ping", nil); err == nil || strings.Contains(err.Error(), "timed out after") {
+		t.Fatalf("CallTool with a canceled caller = %v, want an error that does not blame the server", err)
 	}
 }

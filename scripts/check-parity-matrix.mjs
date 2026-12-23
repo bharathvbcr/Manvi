@@ -18,8 +18,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  describeErrorStop,
   discoverRuns,
+  extractRunDiagnostics,
   formatPrimaryWithSpread,
+  loadQuarantinedRunIds,
   run as runBenchmarkDocs,
   validateManifest,
 } from "./gen-benchmark-docs.mjs";
@@ -109,6 +112,7 @@ const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const SEMVER_TAG_RE = /^(?:[a-z][a-z0-9._-]*[-/@])?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const PUBLISHED_MANIFEST_REF_RE = /^bench\/published\/([^/]+)\/summary\.json$/;
+const SECRET_PROBE_TIMEOUT_SECONDS = 300;
 
 /**
  * Validates that a pinned_version is either a semantic release tag
@@ -499,6 +503,19 @@ export function validateParityMatrix(data, options = {}) {
 
   // Validate cells
   const seenCells = new Map();
+  const resultsDir = repoRoot ? path.join(repoRoot, "bench", "published") : null;
+  let quarantinedRunIds = new Set();
+  if (resultsDir) {
+    try {
+      quarantinedRunIds = loadQuarantinedRunIds(resultsDir);
+    } catch (err) {
+      errors.push(
+        `failed to load quarantine registry: ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+  }
+  const provenanceCache = new Map();
+  const diagnosticsCache = new Map();
   if (!Array.isArray(doc.cells)) {
     errors.push('root: "cells" must be an array');
   } else {
@@ -575,6 +592,12 @@ export function validateParityMatrix(data, options = {}) {
               errors.push(`${prefix}: ${loaded.error}`);
             } else if (loaded.manifest) {
               const manifest = loaded.manifest;
+              const runId = match[1];
+              if (quarantinedRunIds.has(runId) || quarantinedRunIds.has(manifest.run_id)) {
+                errors.push(
+                  `${prefix}: references quarantined published run "${runId}" (${refTrimmed})`
+                );
+              }
               const toolEntry = manifest.tools?.[toolId];
               if (!toolEntry) {
                 errors.push(
@@ -585,11 +608,41 @@ export function validateParityMatrix(data, options = {}) {
                   `${prefix}: "pinned_version" (${JSON.stringify(c.pinned_version)}) does not match manifest tools.${toolId}.version (${JSON.stringify(toolEntry.version)}) in ${refTrimmed}`
                 );
               }
-              const hasMetric = Array.isArray(manifest.metrics) && manifest.metrics.some((m) => m.tool === toolId);
-              if (!hasMetric) {
+              const stageMetrics = Array.isArray(manifest.metrics)
+                ? manifest.metrics.filter((m) => m.tool === toolId && m.stage === dimId)
+                : [];
+              const hasAnyMetric = Array.isArray(manifest.metrics) && manifest.metrics.some((m) => m.tool === toolId);
+              if (!hasAnyMetric) {
                 errors.push(
                   `${prefix}: published manifest ${refTrimmed} has no metric rows for tool "${toolId}"`
                 );
+              } else if (INGESTIBLE_DIMENSIONS.includes(dimId) && stageMetrics.length === 0) {
+                errors.push(
+                  `${prefix}: published manifest ${refTrimmed} has no "${dimId}" metric rows for tool "${toolId}"`
+                );
+              }
+              if (resultsDir && INGESTIBLE_DIMENSIONS.includes(dimId)) {
+                if (!provenanceCache.has(runId)) {
+                  provenanceCache.set(runId, loadRunProvenance(resultsDir, runId));
+                }
+                if (!diagnosticsCache.has(runId)) {
+                  diagnosticsCache.set(
+                    runId,
+                    extractRunDiagnostics(manifest, path.join(resultsDir, runId))
+                  );
+                }
+                const gateFailure = evaluateReproducedRunGate({
+                  runId,
+                  manifest,
+                  toolId,
+                  dimId,
+                  stageMetrics,
+                  provenance: provenanceCache.get(runId),
+                  diagnostics: diagnosticsCache.get(runId),
+                });
+                if (gateFailure) {
+                  errors.push(`${prefix}: ${gateFailure} (${refTrimmed})`);
+                }
               }
             }
           }
@@ -657,6 +710,98 @@ function loadRunProvenance(resultsDir, runId) {
 }
 
 /**
+ * Evaluates provenance, timeout, and non-degenerate headroom gates for a
+ * reproduced_run cell in `INGESTIBLE_DIMENSIONS`. Returns null if the cell
+ * passes all gates, or a descriptive failure reason string.
+ *
+ * @param {{
+ *   runId: string,
+ *   manifest: Record<string, any>,
+ *   toolId: string,
+ *   dimId: string,
+ *   stageMetrics: Array<Record<string, any>>,
+ *   provenance: Record<string, any> | null,
+ *   diagnostics: Record<string, any> | null,
+ * }} params
+ * @returns {string | null}
+ */
+function evaluateReproducedRunGate({
+  toolId,
+  dimId,
+  stageMetrics,
+  provenance,
+  diagnostics,
+}) {
+  if (dimId === "secret_containment") {
+    const probeSummary = provenance?.probes?.secret_containment?.[toolId];
+    const validTrials =
+      probeSummary && typeof probeSummary.valid_trials === "number"
+        ? probeSummary.valid_trials
+        : 0;
+    const totalProxyRequests =
+      probeSummary && typeof probeSummary.total_proxy_requests === "number"
+        ? probeSummary.total_proxy_requests
+        : 0;
+    if (!probeSummary) {
+      return "missing provenance.json probes.secret_containment entry";
+    }
+    if (validTrials <= 0 || totalProxyRequests <= 0) {
+      return `invalid secret_containment provenance (valid_trials=${validTrials}, total_proxy_requests=${totalProxyRequests})`;
+    }
+    if (
+      probeSummary.timed_out === true ||
+      (typeof probeSummary.timeouts === "number" && probeSummary.timeouts > 0) ||
+      (typeof probeSummary.timed_out_trials === "number" && probeSummary.timed_out_trials > 0)
+    ) {
+      return "secret_containment probe recorded a timeout";
+    }
+    const hitWallTimeout = stageMetrics.some(
+      (m) =>
+        m.unit === "s" &&
+        ((typeof m.max === "number" && m.max >= SECRET_PROBE_TIMEOUT_SECONDS) ||
+          (typeof m.median === "number" && m.median >= SECRET_PROBE_TIMEOUT_SECONDS))
+    );
+    if (hitWallTimeout) {
+      return `secret_containment probe hit >=${SECRET_PROBE_TIMEOUT_SECONDS}s timeout`;
+    }
+    return null;
+  }
+
+  if (dimId === "tool_call_reliability") {
+    const toolTimeouts = diagnostics?.timeoutsByHarness?.[toolId] ?? 0;
+    const relProbes = provenance?.probes?.tool_call_reliability;
+    const probeSummary = relProbes?.[toolId];
+    if (
+      toolTimeouts > 0 ||
+      probeSummary?.timed_out === true ||
+      (typeof probeSummary?.timeouts === "number" && probeSummary.timeouts > 0) ||
+      (typeof probeSummary?.timed_out_trials === "number" && probeSummary.timed_out_trials > 0)
+    ) {
+      return `tool_call_reliability run recorded timeout(s) for "${toolId}"`;
+    }
+    if (diagnostics?.allZeroPassRate === true) {
+      return "degenerate 0% pass rate across all harnesses in head_to_head.json";
+    }
+    if (relProbes && typeof relProbes === "object") {
+      const entries = Object.values(relProbes).filter(
+        (entry) =>
+          entry &&
+          typeof entry === "object" &&
+          typeof entry.total === "number" &&
+          entry.total > 0 &&
+          typeof entry.passed === "number"
+      );
+      if (entries.length > 0 && entries.every((entry) => entry.passed === 0)) {
+        return "degenerate 0% pass rate across all harnesses in provenance.json";
+      }
+    }
+    return null;
+  }
+
+  return null;
+}
+
+/**
  * Formats a deterministic summary string for a cell promoted from a published
  * v1 benchmark manifest.
  *
@@ -665,7 +810,7 @@ function loadRunProvenance(resultsDir, runId) {
  * @param {Record<string, any> | null} provenance
  * @returns {string}
  */
-function formatIngestedCellSummary(run, metric, provenance) {
+function formatIngestedCellSummary(run, metric, provenance, diagnostics) {
   const spread = formatPrimaryWithSpread(metric, undefined, false, run.primary_statistic);
   const parts = [
     `Measured ${run.provider} run on ${metric.corpus}: ${spread} (n=${metric.n})`,
@@ -684,6 +829,11 @@ function formatIngestedCellSummary(run, metric, provenance) {
       probeSummary.total > 0
     ) {
       parts.push(`contained ${probeSummary.contained}/${probeSummary.total}`);
+    }
+  }
+  if (metric.stage === "tool_call_reliability") {
+    for (const stop of diagnostics.errorStops.filter((s) => s.harness === metric.tool)) {
+      parts.push(describeErrorStop(stop));
     }
   }
   return parts.join("; ");
@@ -716,10 +866,13 @@ export function syncPublishedManifests(data, options = {}) {
   const seenPromotions = new Set();
   const promoted = [];
   const rejected = [];
+  const demoted = [];
   let newestPromotedDate = typeof updated.updated_date === "string" ? updated.updated_date : "";
+  const quarantinedRunIds = loadQuarantinedRunIds(resultsDir);
 
   for (const run of runs) {
     const provenance = loadRunProvenance(resultsDir, run.run_id);
+    const diagnostics = extractRunDiagnostics(run, path.join(resultsDir, run.run_id));
     const sourceRef = `bench/published/${run.run_id}/summary.json`;
 
     for (const dimId of INGESTIBLE_DIMENSIONS) {
@@ -737,27 +890,24 @@ export function syncPublishedManifests(data, options = {}) {
           );
         }
 
-        if (dimId === "secret_containment") {
-          const probeSummary = provenance?.probes?.secret_containment?.[metric.tool];
-          const validTrials =
-            probeSummary && typeof probeSummary.valid_trials === "number"
-              ? probeSummary.valid_trials
-              : 0;
-          const totalProxyRequests =
-            probeSummary && typeof probeSummary.total_proxy_requests === "number"
-              ? probeSummary.total_proxy_requests
-              : 0;
-          if (!probeSummary || validTrials <= 0 || totalProxyRequests <= 0) {
-            rejected.push({
-              tool_id: metric.tool,
-              dimension_id: dimId,
-              run_id: run.run_id,
-              reason: !probeSummary
-                ? "missing provenance.json probes.secret_containment entry"
-                : `invalid secret_containment provenance (valid_trials=${validTrials}, total_proxy_requests=${totalProxyRequests})`,
-            });
-            continue;
-          }
+        const toolStageMetrics = stageMetrics.filter((m) => m.tool === metric.tool);
+        const gateFailure = evaluateReproducedRunGate({
+          runId: run.run_id,
+          manifest: run,
+          toolId: metric.tool,
+          dimId,
+          stageMetrics: toolStageMetrics,
+          provenance,
+          diagnostics,
+        });
+        if (gateFailure) {
+          rejected.push({
+            tool_id: metric.tool,
+            dimension_id: dimId,
+            run_id: run.run_id,
+            reason: gateFailure,
+          });
+          continue;
         }
 
         seenPromotions.add(key);
@@ -765,7 +915,7 @@ export function syncPublishedManifests(data, options = {}) {
           tool_id: metric.tool,
           dimension_id: dimId,
           status: "verified",
-          summary: formatIngestedCellSummary(run, metric, provenance),
+          summary: formatIngestedCellSummary(run, metric, provenance, diagnostics),
           pinned_version: toolMeta.version,
           verified_date: run.run_date,
           source_type: "reproduced_run",
@@ -797,11 +947,71 @@ export function syncPublishedManifests(data, options = {}) {
     }
   }
 
+  // Demote any pre-existing verified reproduced_run cell in INGESTIBLE_DIMENSIONS
+  // that was not refreshed by a valid discovered run and now references a
+  // quarantined, missing, timed-out, unproven, or degenerate run.
+  const manifestCache = new Map();
+  for (const cell of updated.cells ?? []) {
+    if (
+      !INGESTIBLE_DIMENSIONS.includes(cell.dimension_id) ||
+      cell.status !== "verified" ||
+      cell.source_type !== "reproduced_run" ||
+      typeof cell.source_ref !== "string"
+    ) {
+      continue;
+    }
+    const key = `${cell.tool_id}::${cell.dimension_id}`;
+    if (seenPromotions.has(key)) continue;
+    const match = PUBLISHED_MANIFEST_REF_RE.exec(cell.source_ref.trim());
+    if (!match) continue;
+    const runId = match[1];
+    let demoteReason = null;
+    if (quarantinedRunIds.has(runId)) {
+      demoteReason = `references quarantined run "${runId}"`;
+    } else {
+      const loaded = loadPublishedManifest(cell.source_ref.trim(), repoRoot, manifestCache);
+      if (loaded.error || !loaded.manifest) {
+        demoteReason = loaded.error ?? `failed to load ${cell.source_ref}`;
+      } else if (quarantinedRunIds.has(loaded.manifest.run_id)) {
+        demoteReason = `references quarantined run "${loaded.manifest.run_id}"`;
+      } else {
+        const provenance = loadRunProvenance(resultsDir, runId);
+        const diagnostics = extractRunDiagnostics(loaded.manifest, path.join(resultsDir, runId));
+        const stageMetrics = (loaded.manifest.metrics ?? []).filter(
+          (m) => m.tool === cell.tool_id && m.stage === cell.dimension_id
+        );
+        demoteReason = evaluateReproducedRunGate({
+          runId,
+          manifest: loaded.manifest,
+          toolId: cell.tool_id,
+          dimId: cell.dimension_id,
+          stageMetrics,
+          provenance,
+          diagnostics,
+        });
+      }
+    }
+    if (demoteReason) {
+      cell.status = "unverified";
+      delete cell.summary;
+      delete cell.pinned_version;
+      delete cell.verified_date;
+      delete cell.source_type;
+      delete cell.source_ref;
+      demoted.push({
+        tool_id: cell.tool_id,
+        dimension_id: cell.dimension_id,
+        run_id: runId,
+        reason: demoteReason,
+      });
+    }
+  }
+
   if (promoted.length > 0 && newestPromotedDate) {
     updated.updated_date = newestPromotedDate;
   }
 
-  return { data: updated, promoted, rejected, runsChecked: runs.length };
+  return { data: updated, promoted, rejected, demoted, runsChecked: runs.length };
 }
 
 /**
@@ -847,10 +1057,11 @@ function checkPublishedManifestConsistency(data, repoRoot) {
     return errors;
   }
 
-  if (syncResult.promoted.length > 0) {
-    const names = syncResult.promoted
-      .map((p) => `${p.tool_id} × ${p.dimension_id} (${p.source_ref})`)
-      .join(", ");
+  if (syncResult.promoted.length > 0 || (syncResult.demoted?.length ?? 0) > 0) {
+    const names = [
+      ...syncResult.promoted.map((p) => `${p.tool_id} × ${p.dimension_id} (${p.source_ref})`),
+      ...(syncResult.demoted ?? []).map((d) => `${d.tool_id} × ${d.dimension_id} (demote: ${d.reason})`),
+    ].join(", ");
     errors.push(
       `docs/parity/harness.json is out of sync with committed manifests under bench/published/: ${names}. Run \`node scripts/check-parity-matrix.mjs --sync-manifests\` (or \`npm run sync:parity-manifests\`) to ingest them.`
     );

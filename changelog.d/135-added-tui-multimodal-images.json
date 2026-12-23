@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "TUI multimodal image support: attach images with `/attach <path>`, `@` file completion, or clipboard image paste (`wl-paste`, `xclip`, `pngpaste`, `osascript`) as removable composer chips with content-sniffed PNG/JPEG/GIF/WebP validation (up to 4 images per turn, 8 MiB each); project `session.UserMessage` and `session.ToolResult` images through `ui.Event`; and render transcript and local workspace Markdown images natively via Kitty Graphics Protocol or iTerm2 OSC 1337 (with multiplexer gating and exit/suspend/scroll/resize cleanup) or pure-Go half-block (`▀`) fallback with foldable metadata headers."
+}

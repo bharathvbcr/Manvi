@@ -349,9 +349,16 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Del("Content-Encoding")
 		w.Header().Del("Content-Length")
 	}
+	metered := kind != llmEndpointNone && resp.StatusCode >= 200 && resp.StatusCode < 300
+	if metered {
+		// With a length, a client sees the end of the body at its last byte,
+		// before the counts below are recorded. Without one, the body ends when
+		// this handler returns.
+		w.Header().Del("Content-Length")
+	}
 	w.WriteHeader(resp.StatusCode)
 
-	if kind == llmEndpointNone || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if !metered {
 		streamCopyWithFlush(w, resp.Body)
 		return
 	}
@@ -365,9 +372,7 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Non-streaming JSON response: copy to client while teeing a bounded
-	// buffer for usage/tool-call extraction. Avoid flushing before
-	// recordResponseMetrics completes so callers observing client EOF see
-	// updated counters immediately.
+	// buffer for usage/tool-call extraction.
 	var capture bytes.Buffer
 	limit := &limitedBufferWriter{buf: &capture, limit: maxProxyNonStreamRespBytes}
 	streamCopyWithInspector(w, resp.Body, limit, false)

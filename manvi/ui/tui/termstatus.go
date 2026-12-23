@@ -70,6 +70,7 @@ const (
 	tabIdle tabState = iota
 	tabDone
 	tabCanceled
+	tabScheduled
 	tabRunning
 	tabStalled
 	tabFailed
@@ -79,7 +80,7 @@ const (
 // tabState reports the session's state and the words for it.
 func (v *AgentView) tabState(now time.Time) (tabState, string) {
 	switch {
-	case v.Approval() != nil:
+	case v.Approval() != nil || v.scheduledState == "approval_waiting":
 		return tabApproval, "needs approval"
 	case v.Status.Busy:
 		if v.expectedWaitActive(now) {
@@ -93,6 +94,14 @@ func (v *AgentView) tabState(now time.Time) (tabState, string) {
 			return tabRunning, v.phase
 		}
 		return tabRunning, phaseWorking
+	case v.scheduledState == "running":
+		return tabRunning, "scheduled turn"
+	case v.scheduledState == "pending" && !v.scheduledUntil.IsZero():
+		rem := v.scheduledUntil.Sub(now)
+		if rem > 0 {
+			return tabScheduled, "scheduled " + formatCountdownShort(rem)
+		}
+		return tabScheduled, "scheduled due"
 	case v.outcome == outcomeFailed:
 		return tabFailed, "failed"
 	case v.outcome == outcomeCanceled:

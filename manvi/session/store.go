@@ -170,9 +170,17 @@ type Store struct {
 	knownCreatedAt map[string]time.Time
 
 	// Test seams; nil in production.
+	Now        func() time.Time
 	afterList  func()
 	beforeRead func()
 	writeStep  func(step string)
+}
+
+func (s *Store) clock() time.Time {
+	if s != nil && s.Now != nil {
+		return s.Now()
+	}
+	return time.Now()
 }
 
 // NewStore returns a store over dir. The directory and database are created on

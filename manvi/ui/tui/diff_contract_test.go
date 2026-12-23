@@ -566,6 +566,9 @@ func TestDiffContractMaxLinesCountsVisualRowsAndCapsEntryAndInspector(t *testing
 		t.Fatalf("expected 1 inspector edit, got %d", len(eds))
 	}
 	insLines := ins.cachedDiffLines(eds[0], th, 68)
+	if len(insLines) == 0 {
+		t.Fatal("Inspector.cachedDiffLines rendered nothing")
+	}
 	if len(insLines) > renderedMaxLines+5 {
 		t.Fatalf("Inspector.cachedDiffLines rendered %d rows for 2500-line write, want <= %d", len(insLines), renderedMaxLines+5)
 	}

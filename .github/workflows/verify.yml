@@ -105,6 +105,7 @@ jobs:
             tools: ~/go/bin
           - leg: bench
             go: true
+            cargo: crates/target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -375,6 +376,15 @@ jobs:
         run: |
           node scripts/gen-docs.mjs --check
           node --test scripts/gen-docs.test.mjs
+
+      # Offline parity matrix and benchmark docs gate: fails on unproven
+      # secret_containment probes, timed-out trials, quarantined runs,
+      # degenerate 0%-pass runs, or Markdown drift.
+      - name: Parity matrix and benchmark docs check
+        if: matrix.leg == 'checks'
+        run: |
+          npm run check:parity-matrix
+          npm run check:benchmark-docs
 
       # Standalone black-box NDJSON wire smoke against the compiled manvi binary,
       # independent of the Jarvis consumer checkout in the checks leg.

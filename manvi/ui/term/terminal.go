@@ -45,19 +45,21 @@ type Terminal struct {
 	// started again is not left deaf to resizes.
 	stop chan struct{}
 
-	profile render.Profile
-	unicode bool
+	profile  render.Profile
+	unicode  bool
+	graphics render.GraphicsProtocol
 	// bgLight and bgKnown are the polarity the host terminal reported for its
 	// background when Start asked (OSC 11). bgKnown is false when it was not
 	// asked or did not answer in time.
 	bgLight, bgKnown bool
-	// mouse, motion, paste, focus, and kitty record what was enabled, so
-	// teardown disables exactly what setup turned on.
-	mouse  bool
-	motion bool
-	paste  bool
-	focus  bool
-	kitty  bool
+	// mouse, motion, paste, focus, kitty, and kittyGraphics record what was
+	// enabled, so teardown disables and clears exactly what setup turned on.
+	mouse         bool
+	motion        bool
+	paste         bool
+	focus         bool
+	kitty         bool
+	kittyGraphics bool
 
 	// status is the title and progress indicator this run has written, so
 	// both can be taken back. See status.go.
@@ -74,6 +76,7 @@ func New(in, out *os.File) *Terminal {
 	}
 	t.profile = detectProfile(out)
 	t.unicode = detectUnicode()
+	t.graphics = detectGraphics(out, t.profile, os.Getenv)
 	return t
 }
 
@@ -106,6 +109,14 @@ func (t *Terminal) Profile() render.Profile { return t.profile }
 
 // Unicode reports whether box-drawing and block glyphs are safe to use.
 func (t *Terminal) Unicode() bool { return t.unicode }
+
+// Graphics reports the native inline image protocol supported by this terminal.
+func (t *Terminal) Graphics() render.GraphicsProtocol {
+	if t == nil {
+		return render.GraphicsNone
+	}
+	return t.graphics
+}
 
 // MeasuredLightBackground reports whether the host terminal said its
 // background is light, and whether it said anything at all. It is only known
@@ -232,6 +243,7 @@ func (t *Terminal) Start(opts Options) error {
 	t.paste = opts.BracketedPaste
 	t.focus = opts.Focus
 	t.kitty = opts.KittyKeyboard
+	t.kittyGraphics = t.graphics == render.GraphicsKitty
 	b.WriteString(t.enableModesLocked())
 	b.WriteString("\x1b[?25l") // hide the cursor; the painter places it
 	if _, err := io.WriteString(t.out, b.String()); err != nil {
@@ -350,8 +362,11 @@ func (t *Terminal) restoreLocked() error {
 	}
 
 	var b strings.Builder
+	if t.kittyGraphics {
+		b.WriteString(render.KittyClearAll)
+	}
 	b.WriteString(t.disableModesLocked())
-	t.kitty, t.focus, t.paste, t.motion, t.mouse = false, false, false, false, false
+	t.kitty, t.focus, t.paste, t.motion, t.mouse, t.kittyGraphics = false, false, false, false, false, false
 	b.WriteString("\x1b[0m")     // drop any style the last frame left set
 	b.WriteString("\x1b[?25h")   // show the cursor again
 	b.WriteString("\x1b[?1049l") // leave the alternate screen
@@ -408,27 +423,33 @@ func (t *Terminal) Resumed() <-chan struct{} { return t.suspended }
 // ttyModeSnapshot records the active terminal modes across a temporary yield
 // (Ctrl+Z suspend or an external interactive process).
 type ttyModeSnapshot struct {
-	saved  *state
-	mouse  bool
-	motion bool
-	paste  bool
-	focus  bool
-	kitty  bool
+	saved         *state
+	mouse         bool
+	motion        bool
+	paste         bool
+	focus         bool
+	kitty         bool
+	kittyGraphics bool
 }
 
 func (t *Terminal) snapshotLocked() ttyModeSnapshot {
 	return ttyModeSnapshot{
-		saved:  t.saved,
-		mouse:  t.mouse,
-		motion: t.motion,
-		paste:  t.paste,
-		focus:  t.focus,
-		kitty:  t.kitty,
+		saved:         t.saved,
+		mouse:         t.mouse,
+		motion:        t.motion,
+		paste:         t.paste,
+		focus:         t.focus,
+		kitty:         t.kitty,
+		kittyGraphics: t.kittyGraphics,
 	}
 }
 
 func leaveTTY(out io.Writer, fd uintptr, snap ttyModeSnapshot, settle string) error {
-	_, _ = io.WriteString(out, modesOff(snap)+"\x1b[0m\x1b[?25h\x1b[?1049l"+settle)
+	clearGraphics := ""
+	if snap.kittyGraphics {
+		clearGraphics = render.KittyClearAll
+	}
+	_, _ = io.WriteString(out, clearGraphics+modesOff(snap)+"\x1b[0m\x1b[?25h\x1b[?1049l"+settle)
 	return setState(fd, snap.saved)
 }
 
@@ -653,6 +674,70 @@ func DetectProfile(out *os.File) render.Profile { return detectProfile(out) }
 
 // DetectUnicode reports whether block elements are safe, for the same reason.
 func DetectUnicode() bool { return detectUnicode() }
+
+// DetectGraphics reports the native inline image protocol supported by out,
+// gated on direct TTY or explicit multiplexer passthrough.
+func DetectGraphics(out *os.File) render.GraphicsProtocol {
+	return detectGraphics(out, detectProfile(out), os.Getenv)
+}
+
+// detectGraphics resolves native inline image protocol support from the
+// terminal environment. It refuses non-TTY outputs and NoColor mode, and
+// disables native protocols inside tmux or GNU screen unless explicit
+// multiplexer passthrough is enabled.
+func detectGraphics(out *os.File, profile render.Profile, getenv func(string) string) render.GraphicsProtocol {
+	if profile == render.NoColor || !isTTY(out) {
+		return render.GraphicsNone
+	}
+	return detectGraphicsEnv(getenv)
+}
+
+// detectGraphicsEnv resolves native graphics protocol from environment
+// variables alone (split out for deterministic unit testing without a tty).
+func detectGraphicsEnv(getenv func(string) string) render.GraphicsProtocol {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if getenv("NO_COLOR") != "" {
+		return render.GraphicsNone
+	}
+	if override := strings.ToLower(strings.TrimSpace(getenv("MANVI_GRAPHICS"))); override != "" {
+		switch override {
+		case "none", "off", "false", "0", "halfblock":
+			return render.GraphicsNone
+		case "kitty":
+			return render.GraphicsKitty
+		case "iterm2", "iterm":
+			return render.GraphicsITerm2
+		}
+	}
+	// Inside tmux or GNU screen, native graphics escape sequences are
+	// intercepted or corrupted unless explicit passthrough is enabled.
+	if getenv("TMUX") != "" || getenv("STY") != "" {
+		pt := strings.ToLower(strings.TrimSpace(getenv("MANVI_GRAPHICS_PASSTHROUGH")))
+		if pt != "1" && pt != "true" && pt != "on" && pt != "yes" {
+			return render.GraphicsNone
+		}
+	}
+	term := strings.ToLower(strings.TrimSpace(getenv("TERM")))
+	termProg := strings.ToLower(strings.TrimSpace(getenv("TERM_PROGRAM")))
+	lcTerm := strings.ToLower(strings.TrimSpace(getenv("LC_TERMINAL")))
+
+	// Kitty Graphics Protocol: Kitty, Ghostty, WezTerm.
+	if getenv("KITTY_WINDOW_ID") != "" ||
+		term == "xterm-kitty" ||
+		strings.Contains(term, "kitty") ||
+		termProg == "kitty" ||
+		termProg == "ghostty" ||
+		termProg == "wezterm" {
+		return render.GraphicsKitty
+	}
+	// iTerm2 Inline Images Protocol (OSC 1337).
+	if termProg == "iterm.app" || lcTerm == "iterm2" || getenv("ITERM_SESSION_ID") != "" {
+		return render.GraphicsITerm2
+	}
+	return render.GraphicsNone
+}
 
 // DetectLightBackground reports whether COLORFGBG indicates a light terminal
 // background. It inspects only the environment with zero terminal I/O and

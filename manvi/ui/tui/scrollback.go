@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -185,7 +187,10 @@ type Scrollback struct {
 	// expandedCapsules records capsule start indices opened by the operator.
 	expandedCapsules map[int]bool
 	// sel holds an active cell-level mouse drag selection in layout-row space.
-	sel TextSelection
+	sel        TextSelection
+	selShifted bool
+	dragX      int
+	dragY      int
 	// hoverEntry is the entry currently under the mouse pointer, or -1.
 	hoverEntry int
 
@@ -216,6 +221,15 @@ type rowRef struct {
 	// capsuleStart is the start entry index of a workCapsule header row, or -1
 	// for normal rows.
 	capsuleStart int
+	// softWrapped marks a continuation row produced by soft-wrapping the
+	// preceding logical source line (no hard newline between rows[r-1] and rows[r]).
+	softWrapped bool
+	// softWrapSpace records that wrapping consumed a whitespace separator
+	// between rows[r-1] and rows[r], so rejoining them should restore a space.
+	softWrapSpace bool
+	// chromeCols is the leading display-column width of visual chrome on this
+	// row (gutter, vertical rules, blockquote bars, diff line numbers/signs).
+	chromeCols int
 }
 
 // layoutSlot is the flattened row index at one width and theme.
@@ -266,6 +280,9 @@ func eventBytes(ev ui.Event) int {
 		for _, item := range list {
 			n += len(item)
 		}
+	}
+	for _, img := range ev.Images {
+		n += len(img.Data) + len(img.MediaType) + len(img.Alt) + len(img.Source)
 	}
 	return n
 }
@@ -437,7 +454,9 @@ func (s *Scrollback) Append(ev ui.Event) {
 		if !e.Foldable && commandText(e) != "" {
 			e.Foldable = true
 		}
-		e.Folded = e.Foldable && !isSlashCommand(e)
+		// Tool results carrying images open unfolded by default so screenshots
+		// are immediately visible while remaining foldable with Enter/Space.
+		e.Folded = e.Foldable && !isSlashCommand(e) && len(ev.Images) == 0
 	}
 	idx := len(s.entries)
 	if !isNonSuppressible(ev) {
@@ -506,6 +525,23 @@ func (s *Scrollback) enforceBounds() {
 		} else {
 			s.layout = nil
 		}
+		if s.sel.Active || s.sel.Dragging {
+			if droppedRows > 0 {
+				if s.sel.AnchorRow < droppedRows || s.sel.EndRow < droppedRows || len(s.layout) == 0 {
+					s.sel.Clear()
+					s.selShifted = false
+				} else {
+					s.sel.AnchorRow -= droppedRows
+					s.sel.EndRow -= droppedRows
+					if s.sel.AnchorRow >= len(s.layout) || s.sel.EndRow >= len(s.layout) {
+						s.sel.Clear()
+						s.selShifted = false
+					} else {
+						s.selShifted = true
+					}
+				}
+			}
+		}
 		if !s.follow {
 			s.scroll -= droppedRows
 			if prevDropped == 0 {
@@ -515,6 +551,9 @@ func (s *Scrollback) enforceBounds() {
 				s.scroll = 0
 			}
 		}
+	} else if s.sel.Active || s.sel.Dragging {
+		s.sel.Clear()
+		s.selShifted = false
 	}
 	s.entries = append([]*Entry(nil), s.entries[drop:]...)
 	s.bytes = held
@@ -598,7 +637,6 @@ func (s *Scrollback) enforceBounds() {
 		}
 		s.openByAgent = shifted
 	}
-	s.sel.Clear()
 }
 
 // canCoalesceStream reports whether a streamed text or reasoning event should
@@ -871,9 +909,9 @@ func foldable(ev ui.Event) bool {
 		// Whatever it printed: a result is drawn as one row, so even a single
 		// line of output can be more than the row shows. A result with verbose
 		// degraded caveats is also foldable so those caveats collapse to a count.
-		return strings.TrimSpace(ev.Text) != "" || verboseDegraded(visibleDegraded(ev))
+		return strings.TrimSpace(ev.Text) != "" || len(ev.Images) > 0 || verboseDegraded(visibleDegraded(ev))
 	case ui.KindText, ui.KindTurnStart:
-		return strings.Contains(ev.Text, "\n") || len(ev.Text) > 200
+		return strings.Contains(ev.Text, "\n") || len(ev.Text) > 200 || len(ev.Images) > 0
 	case ui.KindNotice, ui.KindReport:
 		// What folds is the detail and a long list of checks that did not run;
 		// the headline, and that checks did not run, stay drawn either way.
@@ -991,7 +1029,7 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 		for keep > 0 && slot.rows[keep-1].entry >= slot.valid {
 			keep--
 		}
-		if (s.sel.Active || s.sel.Dragging) && (s.viewW == 0 || width == s.viewW) {
+		if (s.sel.Active || s.sel.Dragging) && (s.viewW == 0 || width == s.viewW) && !s.selShifted {
 			_, _, r1, _ := s.sel.Bounds()
 			if keep <= r1 {
 				s.sel.Clear()
@@ -1006,6 +1044,25 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 			above--
 		}
 		verbose := s.Verbosity == VerbosityVerbose
+		appendEntryRows := func(entryIdx int, lines []render.Line, meta []rowMeta) {
+			for j, l := range lines {
+				var m rowMeta
+				if j < len(meta) {
+					m = meta[j]
+				} else {
+					m.chromeCols = gutter
+				}
+				out = append(out, rowRef{
+					entry:         entryIdx,
+					line:          l,
+					first:         j == 0,
+					capsuleStart:  -1,
+					softWrapped:   m.softWrapped,
+					softWrapSpace: m.softWrapSpace,
+					chromeCols:    m.chromeCols,
+				})
+			}
+		}
 		for i := slot.valid; i < len(s.entries); i++ {
 			if s.StackWork && workEntry(s.entries[i]) {
 				end := i + 1
@@ -1021,7 +1078,7 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 					hdrSelected := s.selected == i && s.selectedHeader
 					hdrHovered := s.hoverEntry == i
 					for j, line := range cap.headerRows(th, width, expanded, hdrSelected, hdrHovered, verbose) {
-						out = append(out, rowRef{entry: i, line: line, first: j == 0, capsuleStart: i})
+						out = append(out, rowRef{entry: i, line: line, first: j == 0, capsuleStart: i, chromeCols: gutter})
 					}
 					for k := i; k < end; k++ {
 						e := s.entries[k]
@@ -1030,14 +1087,13 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 							continue
 						}
 						var lines []render.Line
+						var meta []rowMeta
 						if verbose {
-							lines = e.Lines(th, width)
+							lines, meta = e.linesAndMeta(th, width)
 						} else {
-							lines = e.workLines(th, width, expanded, count)
+							lines, meta = e.workLinesWithMeta(th, width, expanded, count)
 						}
-						for j, l := range lines {
-							out = append(out, rowRef{entry: k, line: l, first: j == 0, capsuleStart: -1})
-						}
+						appendEntryRows(k, lines, meta)
 					}
 					above = end - 1
 					for above >= i && s.entries[above].absorbed {
@@ -1062,6 +1118,7 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 			}
 			e := s.entries[i]
 			var lines []render.Line
+			var meta []rowMeta
 			if s.compactProgress(e) {
 				lead, _, found := strings.Cut(strings.TrimSpace(e.text()), ". ")
 				if found {
@@ -1071,17 +1128,25 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 				drawn.secrets = e.secrets
 				head := render.Styled(th.Glyphs().Collapsed+" ", th.Subtle()).Concat(parseInlineSpans(lead, drawn, th.Muted()))
 				lines = []render.Line{e.finishRow(th, th.Glyphs(), width, 0, head.Truncate(max(1, width-gutter)))}
+				meta = []rowMeta{{chromeCols: gutter}}
 			} else if s.StackWork && !verbose && workEntry(e) {
-				lines = e.workLines(th, width, true, workCount{})
+				lines, meta = e.workLinesWithMeta(th, width, true, workCount{})
 			} else {
-				lines = e.Lines(th, width)
+				lines, meta = e.linesAndMeta(th, width)
 			}
-			for j, l := range lines {
-				out = append(out, rowRef{entry: i, line: l, first: j == 0, capsuleStart: -1})
-			}
+			appendEntryRows(i, lines, meta)
 			above = i
 		}
 		slot.rows, slot.valid = out, len(s.entries)
+		if s.selShifted && (s.viewW == 0 || width == s.viewW) {
+			s.selShifted = false
+			if s.sel.Active || s.sel.Dragging {
+				r0, _, r1, _ := s.sel.Bounds()
+				if r0 < 0 || r1 >= len(out) {
+					s.sel.Clear()
+				}
+			}
+		}
 	}
 	s.layout = slot.rows
 	return slot.rows
@@ -1619,8 +1684,11 @@ func (s *Scrollback) BeginDrag(x, y int) bool {
 	row, ok := s.RowAt(y)
 	if !ok {
 		s.sel.Clear()
+		s.selShifted = false
 		return false
 	}
+	s.dragX, s.dragY = x, y
+	s.selShifted = false
 	s.sel.Begin(row, s.ColAt(x))
 	return true
 }
@@ -1631,6 +1699,7 @@ func (s *Scrollback) UpdateDrag(x, y int) bool {
 	if !s.sel.Dragging {
 		return false
 	}
+	s.dragX, s.dragY = x, y
 	row, ok := s.RowAt(y)
 	if !ok {
 		if len(s.layout) == 0 {
@@ -1660,6 +1729,84 @@ func (s *Scrollback) UpdateDrag(x, y int) bool {
 		}
 	}
 	return s.sel.Update(row, s.ColAt(x))
+}
+
+// EdgeDragging reports whether a drag selection is currently held past the top
+// or bottom edge of the viewport and needs tick-driven autoscroll.
+func (s *Scrollback) EdgeDragging() bool {
+	return s.sel.Dragging && !s.view.Empty() && (s.dragY < s.view.Y || s.dragY >= s.view.Bottom())
+}
+
+// TickDrag advances edge autoscroll by one row per tick while the pointer is
+// held past the top or bottom edge of the viewport.
+func (s *Scrollback) TickDrag() bool {
+	if !s.EdgeDragging() || len(s.layout) == 0 {
+		return false
+	}
+	prevScroll := s.scroll
+	prevEndRow, prevEndCol := s.sel.EndRow, s.sel.EndCol
+	s.UpdateDrag(s.dragX, s.dragY)
+	return s.scroll != prevScroll || s.sel.EndRow != prevEndRow || s.sel.EndCol != prevEndCol
+}
+
+// SelectWordAt selects the word or file-path token under screen point (x, y).
+func (s *Scrollback) SelectWordAt(x, y int) bool {
+	row, ok := s.RowAt(y)
+	if !ok || s.layout[row].gap {
+		s.sel.Clear()
+		return false
+	}
+	text := s.layout[row].line.Text()
+	col := s.ColAt(x)
+	c0, c1, found := wordSpanAt(text, col, s.layout[row].chromeCols)
+	if !found {
+		s.sel.Clear()
+		return false
+	}
+	s.selShifted = false
+	s.sel = TextSelection{
+		Active:    true,
+		Dragging:  false,
+		AnchorRow: row,
+		AnchorCol: c0,
+		EndRow:    row,
+		EndCol:    c1,
+	}
+	return true
+}
+
+// SelectLogicalLineAt selects the full unwrapped logical line containing screen
+// point (x, y), spanning across any soft-wrapped continuation rows.
+func (s *Scrollback) SelectLogicalLineAt(x, y int) bool {
+	row, ok := s.RowAt(y)
+	if !ok || s.layout[row].gap {
+		s.sel.Clear()
+		return false
+	}
+	startRow := row
+	for startRow > 0 && s.layout[startRow].softWrapped && !s.layout[startRow-1].gap {
+		startRow--
+	}
+	endRow := row
+	for endRow+1 < len(s.layout) && s.layout[endRow+1].softWrapped && !s.layout[endRow+1].gap {
+		endRow++
+	}
+	startCol := s.layout[startRow].chromeCols
+	endText := strings.TrimRight(s.layout[endRow].line.Text(), " ")
+	endCol := render.StringWidth(endText) - 1
+	if endCol < startCol {
+		endCol = startCol
+	}
+	s.selShifted = false
+	s.sel = TextSelection{
+		Active:    true,
+		Dragging:  false,
+		AnchorRow: startRow,
+		AnchorCol: startCol,
+		EndRow:    endRow,
+		EndCol:    endCol,
+	}
+	return true
 }
 
 // EndDrag completes a drag and returns the extracted plain text if a non-empty
@@ -2031,6 +2178,10 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			start = 0
 		}
 	}
+	// Track the first screen row of each visible entry so native graphics
+	// placements (Kitty/iTerm2) can be anchored strictly inside body.
+	entryStartScreenY := map[int]int{}
+	entryStartRowOffset := map[int]int{}
 	for i := start; i < len(rows) && row < r.H; i++ {
 		if rows[i].gap {
 			// Blank, and left out of the selection and search tints: a
@@ -2041,6 +2192,16 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 		}
 		line := rows[i].line
 		y := body.Y + row
+		if rows[i].capsuleStart < 0 {
+			if _, seen := entryStartScreenY[rows[i].entry]; !seen {
+				offset := 0
+				for j := i - 1; j >= 0 && rows[j].entry == rows[i].entry && !rows[j].gap && rows[j].capsuleStart < 0; j-- {
+					offset++
+				}
+				entryStartScreenY[rows[i].entry] = y
+				entryStartRowOffset[rows[i].entry] = offset
+			}
+		}
 		line.Truncate(body.W).Draw(b, body.X, y)
 		if s.searchQuery != "" && s.isMatch(rows[i].entry) && rows[i].capsuleStart < 0 && !s.rowSelected(rows[i]) {
 			// A lighter wash of the selection's own colour for the other
@@ -2067,6 +2228,41 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			th.HighlightDragSpan(b, band)
 		}
 		row++
+	}
+
+	if th.Graphics != render.GraphicsNone && th.Profile != render.NoColor {
+		// In entry order, so the same frame always emits the same bytes.
+		for _, eIdx := range slices.Sorted(maps.Keys(entryStartScreenY)) {
+			firstY := entryStartScreenY[eIdx]
+			if eIdx < 0 || eIdx >= len(s.entries) {
+				continue
+			}
+			ent := s.entries[eIdx]
+			if ent.Folded || len(ent.imageSpans) == 0 {
+				continue
+			}
+			entryOriginY := firstY - entryStartRowOffset[eIdx]
+			for _, sp := range ent.imageSpans {
+				imgY := entryOriginY + sp.StartRow
+				imgX := body.X + gutter
+				// Only emit native graphics when the entire placement fits
+				// strictly inside the transcript viewport; partially scrolled
+				// images fall back seamlessly to the half-block rows already
+				// drawn in the buffer.
+				if imgY >= body.Y && imgY+sp.Rows <= body.Bottom() &&
+					imgX >= body.X && imgX+sp.Cols <= body.Right() {
+					b.AddImage(render.ImagePlacement{
+						ID:        render.ImageContentID(sp.Attachment.Data),
+						X:         imgX,
+						Y:         imgY,
+						Cols:      sp.Cols,
+						Rows:      sp.Rows,
+						MediaType: sp.Attachment.MediaType,
+						Data:      sp.Attachment.Data,
+					})
+				}
+			}
+		}
 	}
 
 	if scrollable {

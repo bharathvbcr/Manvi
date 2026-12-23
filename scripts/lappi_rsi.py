@@ -122,7 +122,10 @@ def run(data, incumbent, out, model, verify):
 
 class AdapterModel:
     """Single-GPU causal LM with a standard PEFT LoRA adapter."""
-    def __init__(self, base):
+    def __init__(self, base, *, max_new_tokens=512):
+        if not 1 <= max_new_tokens <= 512:
+            raise ValueError('Invalid generation budget')
+        self.max_new_tokens = max_new_tokens
         import torch
         from transformers import AutoModelForCausalLM, AutoTokenizer
         from peft import PeftModel
@@ -159,7 +162,7 @@ class AdapterModel:
         opts = dict(temperature=0.7, top_p=0.95) if count > 1 else {}
         with self.torch.inference_mode():
             tokens = model.generate(input_ids=ids, attention_mask=self.torch.ones_like(ids),
-                                    max_new_tokens=512, do_sample=count > 1,
+                                    max_new_tokens=self.max_new_tokens, do_sample=count > 1,
                                     num_return_sequences=count, **opts)
         return self.tokenizer.batch_decode(tokens[:, ids.shape[1]:], skip_special_tokens=True)
 
