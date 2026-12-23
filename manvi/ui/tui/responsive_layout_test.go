@@ -26,32 +26,98 @@ func TestResponsiveSessionTabBar(t *testing.T) {
 	}
 
 	cases := []struct {
-		name        string
-		width       int
-		active      int
-		approvalIdx int
-		wantHints   bool
+		name             string
+		width            int
+		active           int
+		approvalIdx      int
+		titles           []string
+		wantFullTitles   bool
+		wantNewButton    bool
+		wantHints        bool
+		wantFullHints    bool
+		wantCompactHints bool
 	}{
-		{name: "40cols_active0_hiddenApprovalEnd", width: 40, active: 0, approvalIdx: 4, wantHints: false},
-		{name: "40cols_active2_hiddenApprovalStart", width: 40, active: 2, approvalIdx: 0, wantHints: false},
-		{name: "40cols_active4_hiddenApprovalStart", width: 40, active: 4, approvalIdx: 0, wantHints: false},
-		{name: "50cols_active3_hiddenApprovalEnd", width: 50, active: 3, approvalIdx: 0, wantHints: false},
-		{name: "70cols_active4_noHints", width: 70, active: 4, approvalIdx: 0, wantHints: false},
-		{name: "132cols_wide_withHints", width: 132, active: 2, approvalIdx: -1, wantHints: true},
+		{name: "40cols_active0_hiddenApprovalEnd", width: 40, active: 0, approvalIdx: 4},
+		{name: "40cols_active2_hiddenApprovalStart", width: 40, active: 2, approvalIdx: 0},
+		{name: "40cols_active4_hiddenApprovalStart", width: 40, active: 4, approvalIdx: 0},
+		{name: "50cols_active3_hiddenApprovalEnd", width: 50, active: 3, approvalIdx: 0},
+		{name: "70cols_active4_noHints", width: 70, active: 4, approvalIdx: 0},
+		{
+			name:           "80cols_3sessions_prioritizeTabsOverHints",
+			width:          80,
+			active:         1,
+			approvalIdx:    -1,
+			titles:         []string{"auth-refactor", "billing-api", "search-index"},
+			wantFullTitles: true,
+			wantNewButton:  true,
+		},
+		{
+			name:           "100cols_3longSessions_prioritizeTabsOverHints",
+			width:          100,
+			active:         1,
+			approvalIdx:    -1,
+			titles:         []string{"session-long-title-1", "session-long-title-2", "session-long-title-3"},
+			wantFullTitles: true,
+			wantNewButton:  true,
+		},
+		{
+			name:             "100cols_3sessions_compactHintsFallback",
+			width:            100,
+			active:           0,
+			approvalIdx:      -1,
+			titles:           []string{"auth-refactor", "billing-api", "search-idx"},
+			wantFullTitles:   true,
+			wantNewButton:    true,
+			wantHints:        true,
+			wantCompactHints: true,
+		},
+		{
+			name:        "132cols_5longSessions_noHintCrowding",
+			width:       132,
+			active:      2,
+			approvalIdx: -1,
+		},
+		{
+			name:           "132cols_wide_withHints",
+			width:          132,
+			active:         1,
+			approvalIdx:    -1,
+			titles:         []string{"auth-refactor", "billing-api", "search-index"},
+			wantFullTitles: true,
+			wantNewButton:  true,
+			wantHints:      true,
+			wantFullHints:  true,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			views := makeViews(tc.approvalIdx)
+			var views []*AgentView
+			if len(tc.titles) > 0 {
+				views = make([]*AgentView, len(tc.titles))
+				for i, title := range tc.titles {
+					views[i] = NewAgentView("S"+itoa(i+1), title)
+				}
+			} else {
+				views = makeViews(tc.approvalIdx)
+			}
 			b := render.NewBuffer(tc.width, 1)
 			refs := DrawSessionTabBar(b, b.Bounds(), th, views, tc.active, 0)
 			row := bufferString(b)
 
 			var activeRef *TabRef
+			hasNewButton := false
+			maxRefRight := 0
 			for i := range refs {
-				if !refs[i].IsNewButton && refs[i].SessionIndex == tc.active {
+				if refs[i].Rect.Right() > maxRefRight {
+					maxRefRight = refs[i].Rect.Right()
+				}
+				if refs[i].IsNewButton {
+					hasNewButton = true
+					continue
+				}
+				if refs[i].SessionIndex == tc.active {
 					activeRef = &refs[i]
-					break
 				}
 			}
 			if activeRef == nil {
@@ -65,6 +131,18 @@ func TestResponsiveSessionTabBar(t *testing.T) {
 			wantPrefix := itoa(tc.active+1) + ":"
 			if !strings.Contains(row, wantPrefix) {
 				t.Fatalf("width=%d active=%d: row %q missing active prefix %q", tc.width, tc.active, row, wantPrefix)
+			}
+
+			if tc.wantFullTitles {
+				for i, v := range views {
+					want := itoa(i+1) + ":" + v.Title
+					if !strings.Contains(row, want) {
+						t.Fatalf("width=%d: expected untruncated title %q in %q", tc.width, want, row)
+					}
+				}
+			}
+			if tc.wantNewButton && !hasNewButton {
+				t.Fatalf("width=%d: expected '+ New' button in TabRefs %+v (row=%q)", tc.width, refs, row)
 			}
 
 			// At 40 columns with long titles, active title should be truncated cleanly.
@@ -89,11 +167,24 @@ func TestResponsiveSessionTabBar(t *testing.T) {
 			}
 
 			hasHints := strings.Contains(row, "ctrl+t next")
-			if tc.width <= 70 && hasHints {
-				t.Fatalf("width=%d: hints must not render at <= 70 cols: %q", tc.width, row)
+			if tc.wantHints != hasHints {
+				t.Fatalf("width=%d: hasHints=%v, want %v (row=%q)", tc.width, hasHints, tc.wantHints, row)
 			}
-			if tc.wantHints && !hasHints {
-				t.Fatalf("width=%d: expected hints on wide bar: %q", tc.width, row)
+			if tc.wantFullHints {
+				if !strings.Contains(row, "ctrl+t next") || !strings.Contains(row, "ctrl+s switch") || !strings.Contains(row, "ctrl+g all") {
+					t.Fatalf("width=%d: expected full hint strip in %q", tc.width, row)
+				}
+			}
+			if tc.wantCompactHints {
+				if !strings.Contains(row, "ctrl+t next") || !strings.Contains(row, "ctrl+s switch") || strings.Contains(row, "ctrl+g all") {
+					t.Fatalf("width=%d: expected compact hint strip without 'ctrl+g all' in %q", tc.width, row)
+				}
+			}
+			if hasHints {
+				hintCol := render.StringWidth(row[:strings.Index(row, "ctrl+t next")])
+				if hintCol < maxRefRight+2 {
+					t.Fatalf("width=%d: hint starts at col %d, overlapping or too close to last tab end %d (row=%q)", tc.width, hintCol, maxRefRight, row)
+				}
 			}
 		})
 	}
@@ -102,7 +193,7 @@ func TestResponsiveSessionTabBar(t *testing.T) {
 func TestResponsiveLiveThoughtFallbackAndInspectorToggle(t *testing.T) {
 	a, _ := newTestApp()
 	a.Theme = unicodeDark()
-	v := a.Current()
+	v := currentView(t, a)
 	v.Scroll.StackWork = true
 	v.Inspector.Open = true
 

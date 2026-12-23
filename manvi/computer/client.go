@@ -7,15 +7,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"io"
 	"os"
 	"os/exec"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
 // brokerStderr is where a broker's stderr goes when a diagnostic sink has been
@@ -215,7 +216,7 @@ func Start(ctx context.Context, binary string) (*Client, error) {
 	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		in.Close()
+		_ = in.Close()
 		return nil, err
 	}
 	// Child stderr is deliberately not forwarded to evidence or model logs. It
@@ -226,7 +227,7 @@ func Start(ctx context.Context, binary string) (*Client, error) {
 		cmd.Stderr = *w
 	}
 	if err := cmd.Start(); err != nil {
-		in.Close()
+		_ = in.Close()
 		return nil, err
 	}
 	c := &Client{cmd: cmd, in: in, write: make(chan struct{}, 1), pending: map[string]chan pendingResult{}, done: make(chan struct{})}

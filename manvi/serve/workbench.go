@@ -416,8 +416,8 @@ func workbenchHostError(dependency string, err error) *Error {
 }
 
 func registerBudgetOps(r *Router, managed *ManagedRunner) error {
-	if err := RegisterTypedRaw[BudgetRegisterParams, BudgetGroupStatus](r, OpBudgetRegister, func(_ context.Context, raw json.RawMessage) (any, *Error) {
-		return managed.BudgetRegister(raw)
+	if err := RegisterTypedRaw[BudgetRegisterParams, BudgetGroupStatus](r, OpBudgetRegister, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.BudgetRegister(ctx, raw)
 	}); err != nil {
 		return err
 	}
@@ -426,13 +426,13 @@ func registerBudgetOps(r *Router, managed *ManagedRunner) error {
 	}); err != nil {
 		return err
 	}
-	if err := RegisterTypedRaw[BudgetRecordParams, BudgetGroupStatus](r, OpBudgetRecord, func(_ context.Context, raw json.RawMessage) (any, *Error) {
-		return managed.BudgetRecord(raw)
+	if err := RegisterTypedRaw[BudgetRecordParams, BudgetGroupStatus](r, OpBudgetRecord, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		return managed.BudgetRecord(ctx, raw)
 	}); err != nil {
 		return err
 	}
-	return RegisterTypedRaw[BudgetReleaseParams, okResult](r, OpBudgetRelease, func(_ context.Context, raw json.RawMessage) (any, *Error) {
-		if err := managed.BudgetRelease(raw); err != nil {
+	return RegisterTypedRaw[BudgetReleaseParams, okResult](r, OpBudgetRelease, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
+		if err := managed.BudgetRelease(ctx, raw); err != nil {
 			return nil, err
 		}
 		return okResult{OK: true}, nil

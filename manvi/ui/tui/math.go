@@ -2,6 +2,7 @@ package tui
 
 import (
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -372,7 +373,12 @@ func drawMath(out []render.Line, raw, src string, th Theme, width int) (rows []r
 	if box.w <= width {
 		pad := strings.Repeat(" ", lead)
 		for _, r := range box.rows {
-			out = append(out, render.Styled(strings.TrimRight(pad+r, " "), th.Base()))
+			row, cut := th.scrub(render.Styled(strings.TrimRight(pad+r, " "), th.Base()))
+			if cut {
+				out = append(out, row.Wrap(width)...)
+				continue
+			}
+			out = append(out, row)
 		}
 		return out, true
 	}
@@ -381,7 +387,8 @@ func drawMath(out []render.Line, raw, src string, th Theme, width int) (rows []r
 		return out, false
 	}
 	for _, r := range strings.Split(flat.rows[0], "\n") {
-		out = append(out, render.Styled(r, th.Base()).Wrap(width)...)
+		row, _ := th.scrub(render.Styled(r, th.Base()))
+		out = append(out, row.Wrap(width)...)
 	}
 	return out, true
 }
@@ -1131,7 +1138,7 @@ func (p *mathParser) command() mathBox {
 	case "(", ")", "[", "]":
 		return p.fail()
 	}
-	if sym, ok := mathSymbols[name]; ok {
+	if sym, ok := mathSymbols()[name]; ok {
 		ascii := sym.ascii
 		if ascii == "" {
 			ascii = name
@@ -1339,7 +1346,7 @@ func (p *mathParser) delim() string {
 		return string(r)
 	}
 	name := p.name()
-	sym, ok := mathSymbols[name]
+	sym, ok := mathSymbols()[name]
 	if !ok || name == "" {
 		p.bad = true
 		return ""
@@ -1572,7 +1579,7 @@ type mathSymbol struct {
 	limits bool
 }
 
-var mathSymbols = buildMathSymbols()
+var mathSymbols = sync.OnceValue(buildMathSymbols)
 
 func buildMathSymbols() map[string]mathSymbol {
 	out := map[string]mathSymbol{}

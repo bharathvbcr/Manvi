@@ -443,12 +443,8 @@ func (a *App) runCommand(name, args string) []Effect {
 	}
 	switch name {
 	case "clear", "cls":
-		stack := v.Scroll.StackWork
-		verbosity := v.Scroll.Verbosity
-		v.Scroll = NewScrollback()
+		v.Scroll = v.Scroll.cleared()
 		v.suggestedCount = 0
-		v.Scroll.StackWork = stack
-		v.Scroll.Verbosity = verbosity
 		return nil
 	case "inspector":
 		if toggleState != nil {
@@ -577,10 +573,10 @@ func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
 			return nil
 		}
 		if v.QueuePaused() {
-			a.setNotice("queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusInfo)
+			a.emitNotice(TopicQueuePaused, "queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusInfo)
 			return nil
 		}
-		a.setNotice(itoa(len(v.queued))+" queued — /queue send, /queue edit, or /queue clear", StatusInfo)
+		a.emitNotice(TopicQueueStatus, itoa(len(v.queued))+" queued — /queue send, /queue edit, or /queue clear", StatusInfo)
 		return nil
 
 	default:

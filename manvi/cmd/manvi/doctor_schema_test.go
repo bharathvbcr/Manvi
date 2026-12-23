@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 func writeDoctorStub(t *testing.T, name, script string) string {
@@ -23,7 +24,7 @@ func writeDoctorStub(t *testing.T, name, script string) string {
 		t.Skip("POSIX shell stub requires unix")
 	}
 	path := filepath.Join(t.TempDir(), name)
-	if err := os.WriteFile(path, []byte(script), 0o700); err != nil {
+	if err := execfiletest.WriteFile(path, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	return path

@@ -1020,7 +1020,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 		maxSteps = n
 	}
 
-	loop, err := newTurnLoop(turnFace{
+	loop, err := newTurnLoop(ctx, turnFace{
 		maxSteps: maxSteps,
 		readOnly: planMode,
 		check:    buildACPSensor(native, sess.log, s.reg, spec.PostTurn),

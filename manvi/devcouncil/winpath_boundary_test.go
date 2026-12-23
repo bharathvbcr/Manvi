@@ -134,7 +134,7 @@ func TestDevCouncilBoundariesRefuseWindowsAliasesAndReservedDevices(t *testing.T
 		for _, args := range [][]string{
 			{"init", "-q"}, {"config", "user.email", "t@test"}, {"config", "user.name", "t"},
 		} {
-			cmd := exec.Command("git", args...)
+			cmd := exec.CommandContext(t.Context(), "git", args...)
 			cmd.Dir = root
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("git %v: %v %s", args, err, out)
@@ -255,4 +255,3 @@ func TestNoDirectPolicyNormalizeRepoPathOutsideCentralWrapper(t *testing.T) {
 		t.Fatalf("direct policy.NormalizeRepoPath calls outside central wrapper:\n  %s", strings.Join(violations, "\n  "))
 	}
 }
-

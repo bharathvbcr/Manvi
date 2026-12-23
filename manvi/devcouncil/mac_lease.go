@@ -130,7 +130,7 @@ func (c macLeaseClient) do(ctx context.Context, req macLeaseRequest) (macLeaseRe
 		if ctx.Err() != nil {
 			return macLeaseResponse{}, ctx.Err()
 		}
-		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 			if _, hasDL := ctx.Deadline(); hasDL {
 				return macLeaseResponse{}, context.DeadlineExceeded
 			}
@@ -147,7 +147,7 @@ func (c macLeaseClient) do(ctx context.Context, req macLeaseRequest) (macLeaseRe
 		if ctx.Err() != nil {
 			return macLeaseResponse{}, ctx.Err()
 		}
-		if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
 			if _, hasDL := ctx.Deadline(); hasDL {
 				return macLeaseResponse{}, context.DeadlineExceeded
 			}
@@ -205,26 +205,26 @@ func validateMacLeaseSockPath(sock, root string) error {
 }
 
 var (
-	reGoTest      = regexp.MustCompile(`\bgo\s+test\b`)
-	reGoBuild     = regexp.MustCompile(`\bgo\s+build\b`)
-	reCargoBuild  = regexp.MustCompile(`\bcargo\s+build\b`)
-	reCargoClippy = regexp.MustCompile(`\bcargo\s+clippy\b`)
+	reGoTest      = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgo\s+test\b`) })
+	reGoBuild     = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgo\s+build\b`) })
+	reCargoBuild  = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bcargo\s+build\b`) })
+	reCargoClippy = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bcargo\s+clippy\b`) })
 )
 
 // macLeaseClass selects "heavy" for full builds/tests and "light" for narrow or
 // quick commands, independently of forge-route offload eligibility.
 func macLeaseClass(command string) string {
-	if reCargoBuild.MatchString(command) {
+	if reCargoBuild().MatchString(command) {
 		return "heavy"
 	}
-	if reGoBuild.MatchString(command) && (strings.Contains(command, "./...") || strings.Contains(command, "-race")) {
+	if reGoBuild().MatchString(command) && (strings.Contains(command, "./...") || strings.Contains(command, "-race")) {
 		return "heavy"
 	}
 	if looksOffloadableCommand(command) {
-		if reCargoClippy.MatchString(command) {
+		if reCargoClippy().MatchString(command) {
 			return "light"
 		}
-		if reGoTest.MatchString(command) && !strings.Contains(command, "-race") && !strings.Contains(command, "./...") {
+		if reGoTest().MatchString(command) && !strings.Contains(command, "-race") && !strings.Contains(command, "./...") {
 			return "light"
 		}
 		return "heavy"

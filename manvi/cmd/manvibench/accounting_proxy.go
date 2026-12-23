@@ -284,7 +284,7 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var (
 		outBody    io.Reader = r.Body
-		outBodyLen int64     = r.ContentLength
+		outBodyLen           = r.ContentLength
 	)
 
 	if kind != llmEndpointNone {

@@ -2169,7 +2169,7 @@ func FormatLeaf(ve *ValidationError, cs *CompiledSchema) string {
 			noun = "fields"
 		}
 		allowed := AllowedKeysAt(cs, ve.SchemaLocation)
-		suffix := ""
+		var suffix string
 		if len(allowed) > 0 {
 			suffix = fmt.Sprintf(" (allowed: %s)", strings.Join(allowed, ", "))
 		} else {

@@ -115,7 +115,7 @@ func TestLoadPRReviewSigningKeyFromEnv(t *testing.T) {
 			t.Fatalf("GenerateSigningKey: %v", err)
 		}
 		keyPath := filepath.Join(t.TempDir(), "loose.key.json")
-		if err := os.WriteFile(keyPath, keyBytes, 0o644); err != nil {
+		if err := os.WriteFile(keyPath, keyBytes, 0o600); err != nil {
 			t.Fatalf("write key: %v", err)
 		}
 		if err := os.Chmod(keyPath, 0o644); err != nil {

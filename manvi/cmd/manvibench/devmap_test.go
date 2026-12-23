@@ -85,10 +85,10 @@ func TestControlArmIsolationStripsDevMapArtifacts(t *testing.T) {
 	tmp := t.TempDir()
 	for _, rel := range []string{".devmap/index.json", ".devcouncil/config.yaml", "AGENTS.md", "CLAUDE.md", ".mcp.json"} {
 		p := filepath.Join(tmp, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(p, []byte("stale"), 0o644); err != nil {
+		if err := os.WriteFile(p, []byte("stale"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -132,11 +132,11 @@ func TestLoadExternalMultiLanguageFixturesAndRejectUnpinned(t *testing.T) {
 	// repository tasks load only from --manifest.
 	badDir := t.TempDir()
 	badTask := filepath.Join(badDir, "bad-unpinned")
-	if err := os.MkdirAll(filepath.Join(badTask, "setup"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(badTask, "setup"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(filepath.Join(badTask, "TASK.md"), []byte("task"), 0o644)
-	_ = os.WriteFile(filepath.Join(badTask, "task.json"), []byte(`{"name":"bad-unpinned","kind":"python","hidden":"h.py","repo":{"url":"https://example.com/r","commit":"main"}}`), 0o644)
+	_ = os.WriteFile(filepath.Join(badTask, "TASK.md"), []byte("task"), 0o600)
+	_ = os.WriteFile(filepath.Join(badTask, "task.json"), []byte(`{"name":"bad-unpinned","kind":"python","hidden":"h.py","repo":{"url":"https://example.com/r","commit":"main"}}`), 0o600)
 	if _, err := LoadTasks(badDir, nil); err == nil {
 		t.Fatal("expected a tasks-directory task declaring repo.commit='main' to be rejected")
 	}
@@ -144,13 +144,14 @@ func TestLoadExternalMultiLanguageFixturesAndRejectUnpinned(t *testing.T) {
 
 func TestEndToEndPairedDevMapOnAndOffExternalFixtures(t *testing.T) {
 	useTestDCStore(t)
+	skipWithoutHiddenTestChecker(t, "")
 	benchRoot := repoBenchRoot(t)
 	tasksDir := filepath.Join(benchRoot, "tasks-devmap")
 	tmp := t.TempDir()
 	resultsDir := filepath.Join(tmp, "results")
 	workDir := filepath.Join(tmp, "work")
 	binDir := filepath.Join(tmp, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
+	if err := os.MkdirAll(binDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	fakeDevMap, fakeSHA := writeFakeDevMapBin(t, binDir)
@@ -496,4 +497,3 @@ func TestLoadDevMapDiscoveryMultiLangManifest(t *testing.T) {
 		t.Errorf("expected 3 upstream repositories (goreleaser, hono, pdm), got %v", repos)
 	}
 }
-

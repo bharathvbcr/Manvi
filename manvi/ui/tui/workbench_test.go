@@ -94,7 +94,7 @@ func TestDragSelectionExtractsCleanTextAndCopiesOnRelease(t *testing.T) {
 	})
 	drawAt(a, 80, 20)
 
-	sb := a.Current().Scroll
+	sb := currentView(t, a).Scroll
 	lastY := sb.view.Bottom() - 1
 	prevY := lastY - 1
 
@@ -153,7 +153,7 @@ func TestInspectorDrawerTabsThinkingStepsDiffsAndInfo(t *testing.T) {
 	// Toggle inspector open with Ctrl+B and draw wide enough for split pane.
 	a.Dispatch(ActionResize{W: 160, H: 30})
 	key(a, "ctrl+b")
-	if !a.Current().Inspector.Open {
+	if !currentView(t, a).Inspector.Open {
 		t.Fatal("ctrl+b did not open inspector")
 	}
 	buf := drawAt(a, 160, 30)
@@ -163,7 +163,7 @@ func TestInspectorDrawerTabsThinkingStepsDiffsAndInfo(t *testing.T) {
 	}
 
 	// Switch to Diffs tab and verify synthesized diff renders.
-	a.Current().Inspector.SetTab(TabDiffs)
+	currentView(t, a).Inspector.SetTab(TabDiffs)
 	diffFrame := bufferString(drawAt(a, 160, 30))
 	if !strings.Contains(diffFrame, "foo.go") || !strings.Contains(diffFrame, "a := 2") {
 		t.Fatalf("Diffs tab did not render synthesized edit diff:\n%s", diffFrame)
@@ -173,19 +173,19 @@ func TestInspectorDrawerTabsThinkingStepsDiffsAndInfo(t *testing.T) {
 	// auto-opening the modal overlay.
 	a.Dispatch(ActionResize{W: 80, H: 24})
 	narrow := drawAt(a, 80, 24)
-	if !a.overlayRect.Empty() || !a.Current().Inspector.rect.Empty() {
+	if !a.overlayRect.Empty() || !currentView(t, a).Inspector.rect.Empty() {
 		t.Fatalf("shrinking from 160 to 80 cols must not auto-open modal, overlay=%+v rect=%+v", a.overlayRect, a.Current().Inspector.rect)
 	}
 	// Explicitly pressing Ctrl+B at 80 columns opens the centered modal overlay.
 	key(a, "ctrl+b")
 	narrow = drawAt(a, 80, 24)
-	if a.overlayRect.Empty() || a.Current().Inspector.rect.Empty() {
+	if a.overlayRect.Empty() || currentView(t, a).Inspector.rect.Empty() {
 		t.Fatalf("explicit ctrl+b should render modal overlay on 80-col terminal, overlay=%+v rect=%+v", a.overlayRect, a.Current().Inspector.rect)
 	}
 	// Below 28 columns it cannot fit even as a modal overlay.
 	a.Dispatch(ActionResize{W: 24, H: 24})
 	_ = drawAt(a, 24, 24)
-	if !a.Current().Inspector.rect.Empty() {
+	if !currentView(t, a).Inspector.rect.Empty() {
 		t.Fatalf("inspector should stay hidden below 28 cols, rect=%+v", a.Current().Inspector.rect)
 	}
 	_ = narrow
@@ -238,14 +238,14 @@ func TestAtMentionFileCompletionWorks(t *testing.T) {
 		t.Fatalf("expected approval.go match, got %+v (ok=%v)", item, ok)
 	}
 	key(a, "tab")
-	if got := a.Current().Prompt.Value(); got != "check @manvi/ui/tui/approval.go " {
+	if got := currentView(t, a).Prompt.Value(); got != "check @manvi/ui/tui/approval.go " {
 		t.Fatalf("prompt after @ completion = %q", got)
 	}
 }
 
 func TestMultilinePromptUpDownMovesLinesBeforeHistory(t *testing.T) {
 	a, _ := newTestApp()
-	p := a.Current().Prompt
+	p := currentView(t, a).Prompt
 	p.SetValue("older prompt")
 	p.Submit()
 
@@ -401,13 +401,13 @@ func TestInspectorDiffsLinksHonestyAndSanitization(t *testing.T) {
 	}})
 
 	// editsOf (used by CopyOverlay/keys) must exclude the pending edit.
-	applied := editsOf(a.Current().Scroll.Entries())
+	applied := editsOf(currentView(t, a).Scroll.Entries())
 	if len(applied) != 2 {
 		t.Fatalf("editsOf returned %d edits, want 2 (excluding pending)", len(applied))
 	}
 
-	a.Current().Inspector.Toggle()
-	a.Current().Inspector.SetTab(TabDiffs)
+	currentView(t, a).Inspector.Toggle()
+	currentView(t, a).Inspector.SetTab(TabDiffs)
 	p := render.NewPainter(160, 32, render.TrueColor)
 	a.Draw(p.Buffer())
 	var wire bytes.Buffer
@@ -415,7 +415,7 @@ func TestInspectorDiffsLinksHonestyAndSanitization(t *testing.T) {
 		t.Fatalf("flush: %v", err)
 	}
 	wireStr := wire.String()
-	frame := rectString(p.Buffer(), a.Current().Inspector.rect)
+	frame := rectString(p.Buffer(), currentView(t, a).Inspector.rect)
 
 	if !strings.Contains(frame, "pending.go (pending)") {
 		t.Fatalf("pending edit not marked as pending:\n%s", frame)
@@ -480,7 +480,7 @@ func TestInspectorStepsCollapsibleSubagentsPreservePinnedOutcomes(t *testing.T) 
 		Kind: ui.KindToolResult, Agent: "builder", Tool: "write_file", Text: "wrote beta.go",
 	}})
 
-	ins := a.Current().Inspector
+	ins := currentView(t, a).Inspector
 	ins.Toggle()
 	ins.SetTab(TabSteps)
 	buf := drawAt(a, 160, 32)
@@ -611,11 +611,11 @@ func TestInspectorKeyboardDiffSteppingVisitsPendingEdits(t *testing.T) {
 		Arguments: []byte(`{"path":"pending.go","target_content":"oldP","replacement_content":"newP"}`),
 	}})
 
-	ins := a.Current().Inspector
+	ins := currentView(t, a).Inspector
 	ins.Toggle()
 	ins.SetTab(TabDiffs)
 	drawAt(a, 160, 32)
-	a.Current().Focus = CtxInspector
+	currentView(t, a).Focus = CtxInspector
 
 	// Initially at latest edit (pending.go).
 	frame := rectString(drawAt(a, 160, 32), ins.rect)
@@ -675,11 +675,11 @@ func TestInspectorStepsKeyboardNavigationAndFolding(t *testing.T) {
 		Kind: ui.KindToolResult, Agent: "builder", Tool: "write_file", Text: "wrote beta.go",
 	}})
 
-	ins := a.Current().Inspector
+	ins := currentView(t, a).Inspector
 	ins.Toggle()
 	ins.SetTab(TabSteps)
 	drawAt(a, 160, 32)
-	a.Current().Focus = CtxInspector
+	currentView(t, a).Focus = CtxInspector
 
 	// Fold focused sub-agent ([reader]) with 'e': routine row hides, failed row stays pinned.
 	key(a, "e")
@@ -737,11 +737,11 @@ func TestInspectorLiveThinkScrollPausesAndResumesFollow(t *testing.T) {
 		Kind: ui.KindReasoning, Text: sb.String(),
 	}})
 
-	ins := a.Current().Inspector
+	ins := currentView(t, a).Inspector
 	ins.Toggle()
 	ins.SetTab(TabThink)
 	frame := rectString(drawAt(a, 160, 20), ins.rect)
-	a.Current().Focus = CtxInspector
+	currentView(t, a).Focus = CtxInspector
 
 	if !ins.followThink {
 		t.Fatal("followThink should default to true")
@@ -824,7 +824,7 @@ func TestInspectorLiveThinkSingleRowScrollAndStepBackToLatest(t *testing.T) {
 		Kind: ui.KindReasoning, Text: step2.String(),
 	}})
 
-	ins := a.Current().Inspector
+	ins := currentView(t, a).Inspector
 	ins.Toggle()
 	ins.SetTab(TabThink)
 	drawAt(a, 160, 20)

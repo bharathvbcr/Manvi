@@ -28,7 +28,7 @@ func runPythonStatsFixture(t *testing.T, script string) []byte {
 	if err != nil {
 		t.Fatalf("resolve bench dir: %v", err)
 	}
-	cmd := exec.Command(py, "-c", script)
+	cmd := exec.CommandContext(t.Context(), py, "-c", script)
 	cmd.Dir = benchDir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -389,7 +389,7 @@ print(json.dumps({"pass": [clean(m), clean(lo), clean(hi)],
                   "prompt": [clean(pt["mean"]), clean(pt["lo"]), clean(pt["hi"])],
                   "n_usable": pt["n_usable"]}))
 `
-	cmd := exec.Command(py, "-c", script)
+	cmd := exec.CommandContext(t.Context(), py, "-c", script)
 	cmd.Dir = repoBenchRoot(t)
 	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
 	cmd.Stdin = strings.NewReader(string(payload))

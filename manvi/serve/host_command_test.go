@@ -7,7 +7,10 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -52,6 +55,10 @@ func unmarked(p CommandCheckParams) CommandCheckParams {
 // the marker is refused outright, as it was before there was a marker.
 func TestAHostCommandIsAllowedOnlyWhenMarked(t *testing.T) {
 	root := t.TempDir()
+	wild := "c*.txt"
+	if runtime.GOOS == "windows" {
+		wild = "c[1].txt" // no Windows file name can hold a *, so the gate refuses one
+	}
 	host := Options{HardRules: true, Posture: PostureHost}
 	for _, argv := range [][]string{
 		{"worktree", "add", "-b", "feat/x", filepath.Join(filepath.Dir(root), "wt")},
@@ -72,7 +79,7 @@ func TestAHostCommandIsAllowedOnlyWhenMarked(t *testing.T) {
 		{"restore", "--source", hostTestOID, "--", ":(literal)a.txt"},
 		{"restore", "--source", hostTestOID + "^", "--", ":(literal)docs/[a] *.md"},
 		{"restore", "--", ":(literal)docs/[a] *.md"},
-		{"checkout", "--ours", "--", ":(literal)a b.txt", ":(literal)c*.txt"},
+		{"checkout", "--ours", "--", ":(literal)a b.txt", ":(literal)" + wild},
 		{"checkout", "--theirs", "--", ":(literal)a.txt"},
 		{"rm", "-f", "--", ":(literal)a.txt"},
 		{"clean", "-f", "-d", "-q", "--", ":(literal)a.txt"},
@@ -80,6 +87,10 @@ func TestAHostCommandIsAllowedOnlyWhenMarked(t *testing.T) {
 		{"read-tree", "-m", "-u", hostTestOID, hostTestOID2},
 		{"stash", "apply", "--index", hostTestOID},
 		{"update-ref", "--stdin"},
+		{"replay", "--ref-action=print", "--onto", hostTestOID, hostTestOID2 + "..refs/heads/feat/x"},
+		{"am", "--abort"},
+		{"am", "--continue"},
+		{"am", "--skip"},
 	} {
 		p := marked(root, argv...)
 		d := judgeCommand(t, host, p)
@@ -99,6 +110,10 @@ func TestAMarkerThatDoesNotFitChangesNothing(t *testing.T) {
 	host := Options{HardRules: true, Posture: PostureHost}
 	for _, p := range []CommandCheckParams{
 		marked(root, "stash", "clear"),
+		marked(root, "replay", "--onto", hostTestOID, hostTestOID2+"..refs/heads/feat/x"),
+		marked(root, "replay", "--ref-action=print", "--contained", "--onto", hostTestOID, hostTestOID2+"..refs/heads/feat/x"),
+		marked(root, "am", "--quit"),
+		marked(root, "am", "--continue", "patch.mbox"),
 		marked(root, "update-ref", "refs/tags/v1", hostTestOID),
 		marked(root, "push", "--force", "origin", "feature"),
 		marked(root, "push", "--force-with-lease", "--force-if-includes", "origin", "main"),
@@ -197,9 +212,9 @@ func TestTheHostsPlainLinesNeedNoMarker(t *testing.T) {
 	root := t.TempDir()
 	host := Options{HardRules: true, Posture: PostureHost}
 	names := []string{"src/a b.rs", "docs/*.md", "nöté/名前.txt", "it's"}
-	literal := make([]string, len(names))
-	for i, name := range names {
-		literal[i] = ":(literal)" + name
+	literal := make([]string, 0, len(names)+124)
+	for _, name := range names {
+		literal = append(literal, ":(literal)"+name)
 	}
 	for i := range 124 {
 		names = append(names, fmt.Sprintf("src/file %d.rs", i))
@@ -316,6 +331,142 @@ func TestAHostCommandMeetsTheOrgBundle(t *testing.T) {
 	}
 	if d := decodeDecision(t, responses[3]); d.Action != policy.Deny || d.Rule != policy.RuleOrgForbiddenChange {
 		t.Errorf("a path the bundle forbids: %+v", d)
+	}
+}
+
+// A bundle that forbids the directory landings are tested in stops the checkout
+// there, however it spells the directory and whichever checkout asks.
+func TestTheOrgBundleOutranksTheVerifyCheckout(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, linked := filepath.Join(base, "repo"), filepath.Join(base, "linked")
+	for _, args := range [][]string{
+		{"init", "-q", "-b", "main", root},
+		{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "x"},
+		{"-C", root, "worktree", "add", "-q", "--detach", linked},
+	} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %q: %v: %s", args, err, out)
+		}
+	}
+	add := []string{"worktree", "add", "--detach",
+		filepath.Join(root, ".git", "gitpulse", "verify-scratch", "worktree"), hostTestOID}
+	for _, tt := range []struct {
+		forbidden string
+		refused   bool
+	}{
+		{"infra/**", false},
+		{"**/.git/**", true},
+		{".git/gitpulse/**", true},
+		{filepath.ToSlash(root) + "/.git/**", true},
+		{filepath.ToSlash(base) + "/**", true},
+	} {
+		list, err := json.Marshal([]string{tt.forbidden})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle := `{"execution_policy":{"id":"ent","name":"Ent","version":"1.0.0","forbidden_changes":` + string(list) + `}}`
+		sum, sig := signPolicyBundleForTest(t, priv, "sp", 1, bundle)
+		apply, err := json.Marshal(PolicyBundleVerifyAndApplyParams{SpaceID: "sp", Version: 1, SignerDeviceID: "d",
+			PinnedPublicKeyB64: base64.StdEncoding.EncodeToString(pub), SignatureB64: sig, SHA256: sum, BundleJSON: bundle})
+		if err != nil {
+			t.Fatal(err)
+		}
+		responses := roundTrip(t, Options{HardRules: true, Posture: PostureHost},
+			Request{ID: "0", Op: OpPolicyBundleVerifyAndApply, Params: apply},
+			commandCheckWith(t, marked(root, add...)), commandCheckWith(t, marked(linked, add...)))
+		if !responses[0].OK {
+			t.Fatalf("%s: %+v", tt.forbidden, responses[0].Error)
+		}
+		for i, asked := range []string{root, linked} {
+			d := decodeDecision(t, responses[i+1])
+			if refused := d.Rule == policy.RuleOrgForbiddenChange && d.Severity == policy.Hard; refused != tt.refused || d.Blocked() != tt.refused {
+				t.Errorf("%s from %s: %+v", tt.forbidden, asked, d)
+			}
+		}
+	}
+}
+
+// The org bundle's list is read the same way for a file a host command writes,
+// for a folder that holds a listed file, and for a restored checkpoint. A bundle
+// that also allows commands has the line judged twice, with the same answers.
+func TestTheOrgBundleCoversEveryFileAHostCommandWrites(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	git := func(args ...string) {
+		t.Helper()
+		args = append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid"}, args...)
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %q: %v: %s", args, err, out)
+		}
+	}
+	const checkpoint = "refs/gitpulse/turns/claude/s1/1"
+	git("init", "-q", "-b", "main")
+	git("commit", "-q", "--allow-empty", "-m", "saved")
+	git("update-ref", checkpoint, "HEAD")
+	if err := os.Mkdir(filepath.Join(root, "infra"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "infra", "k"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-A")
+	git("commit", "-q", "-m", "later")
+	commands := [][]string{
+		{"restore", "--source", hostTestOID, "--", ":(literal)infra/k"},
+		{"rm", "-r", "-q", "--", ":(literal)infra"},
+		{"clean", "-f", "-d", "-q", "--", ":(literal)infra"},
+		{"read-tree", "--reset", "-u", checkpoint},
+	}
+	for _, tt := range []struct {
+		forbidden string
+		allowed   string
+		refused   bool
+	}{
+		{"infra/k", "", true},
+		{"infra/k", `"allowed_commands":["git *"],`, true},
+		{"**/k", "", true},
+		{filepath.ToSlash(root) + "/infra/**", "", true},
+		{"docs/**", "", false},
+		{"docs/**", `"allowed_commands":["git *"],`, false},
+	} {
+		list, err := json.Marshal([]string{tt.forbidden})
+		if err != nil {
+			t.Fatal(err)
+		}
+		bundle := `{"execution_policy":{"id":"ent","name":"Ent","version":"1.0.0",` + tt.allowed + `"forbidden_changes":` + string(list) + `}}`
+		sum, sig := signPolicyBundleForTest(t, priv, "sp", 1, bundle)
+		apply, err := json.Marshal(PolicyBundleVerifyAndApplyParams{SpaceID: "sp", Version: 1, SignerDeviceID: "d",
+			PinnedPublicKeyB64: base64.StdEncoding.EncodeToString(pub), SignatureB64: sig, SHA256: sum, BundleJSON: bundle})
+		if err != nil {
+			t.Fatal(err)
+		}
+		requests := []Request{{ID: "0", Op: OpPolicyBundleVerifyAndApply, Params: apply}}
+		for _, command := range commands {
+			requests = append(requests, commandCheckWith(t, marked(root, command...)))
+		}
+		responses := roundTrip(t, Options{HardRules: true, Posture: PostureHost}, requests...)
+		if !responses[0].OK {
+			t.Fatalf("%s: %+v", tt.forbidden, responses[0].Error)
+		}
+		for i, command := range commands {
+			d := decodeDecision(t, responses[i+1])
+			if refused := d.Rule == policy.RuleOrgForbiddenChange && d.Severity == policy.Hard; refused != tt.refused || d.Blocked() != tt.refused {
+				t.Errorf("%s with %q: %+v", tt.forbidden, command, d)
+			}
+		}
 	}
 }
 
