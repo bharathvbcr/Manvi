@@ -2,7 +2,6 @@ package tui
 
 import (
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
@@ -350,8 +349,8 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	}
 	lines = append(lines, postureLine)
 
-	if deg := beyondPostureDegraded(st.Posture, st.Degraded); len(deg) > 0 {
-		lines = append(lines, render.WrapText("Unrun: "+strings.Join(deg, ", "), pane.W, th.Status(StatusDegraded))...)
+	if summary := summarizeDegraded(beyondPostureDegraded(st.Posture, st.Degraded), 2); summary != "" {
+		lines = append(lines, render.WrapText("Unrun: "+summary, pane.W, th.Status(StatusDegraded))...)
 	}
 
 	lines = append(lines, render.Line{})

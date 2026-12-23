@@ -1611,6 +1611,54 @@ func (s *Scrubber) MaxLen() int {
 	return s.values[0].Size()
 }
 
+// SafeCut is the greatest offset, no more than limit, at which text can be cut
+// when more is still to come: no watched value lies across it, and none that
+// further text could complete begins before it. A caller that passes a stream on
+// as it arrives keeps what follows the cut. Cleaning the parts then finds what
+// cleaning the whole would.
+//
+// It answers with an offset and never a value. An unarmed scrubber has nothing
+// to look for and answers limit; Clean is what withholds its text.
+func (s *Scrubber) SafeCut(text string, limit int) int {
+	s.mu.RLock()
+	values, unarmed := s.values, s.unarmed
+	s.mu.RUnlock()
+	if unarmed != nil {
+		return limit
+	}
+	cut := limit
+	for _, v := range values {
+		needle := v.String()
+		if needle == "" {
+			// Wiped by memguard, which Clean records and reports.
+			return limit
+		}
+		for at := max(0, len(text)-len(needle)+1); at < cut; at++ {
+			if strings.HasPrefix(needle, text[at:]) {
+				cut = at
+				break
+			}
+		}
+	}
+	// Moving the cut to the start of one value can put it inside another.
+	for moved := true; moved; {
+		moved = false
+		for _, v := range values {
+			needle := v.String()
+			if needle == "" {
+				return limit
+			}
+			for at := max(0, cut-len(needle)+1); at < cut; at++ {
+				if strings.HasPrefix(text[at:], needle) {
+					cut, moved = at, true
+					break
+				}
+			}
+		}
+	}
+	return cut
+}
+
 // Count reports how many distinct values are being scrubbed, so a run report
 // can say the backstop is armed without describing what it holds.
 func (s *Scrubber) Count() int {

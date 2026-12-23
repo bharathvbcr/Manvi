@@ -28,7 +28,9 @@ const (
 	containerProxyBridgePath = "/run/manvi-proxy/bridge"
 
 	proxyBridgeEnvVar       = "MANVI_PROXY_BRIDGE_BINARY"
+	proxyBridgeAliasEnvVar  = "MANVI_PROXY_BRIDGE_BIN"
 	proxyBridgeSHA256EnvVar = "MANVI_PROXY_BRIDGE_SHA256"
+	waylodeBinDirEnvVar     = "WAYLODE_BIN_DIR"
 
 	maxBridgeChecksumFileBytes = 1024 * 1024
 )
@@ -91,20 +93,40 @@ func isRegularFile(p string) bool {
 // to be a statically linked Linux ELF matching targetArch and, when a digest is
 // configured via MANVI_PROXY_BRIDGE_SHA256 or a sibling checksum/SBOM file, to
 // match its SHA-256 digest.
-func resolveContainerProxyBridgeBinary(ctx context.Context, targetArch string) (string, error) {
+//
+// A path taken from the environment is refused when it leads into one of
+// agentRoots, the directories the agent can write: what lies there is the
+// agent's choice, not the operator's.
+func resolveContainerProxyBridgeBinary(ctx context.Context, targetArch string, agentRoots ...string) (string, error) {
 	arch, err := supportedLinuxBridgeArch(targetArch)
 	if err != nil {
 		return "", err
 	}
 
-	// 1. Explicit override via MANVI_PROXY_BRIDGE_BINARY.
-	if override := strings.TrimSpace(os.Getenv(proxyBridgeEnvVar)); override != "" {
+	// 1. Explicit override via MANVI_PROXY_BRIDGE_BINARY (canonical) or
+	// MANVI_PROXY_BRIDGE_BIN (compatibility alias). An invalid path fails closed
+	// without falling through. Two different paths are refused: Waylode's doctor
+	// has read them in the other order, and would have approved the file that is
+	// not used.
+	overrideEnv := proxyBridgeEnvVar
+	override := strings.TrimSpace(os.Getenv(proxyBridgeEnvVar))
+	alias := strings.TrimSpace(os.Getenv(proxyBridgeAliasEnvVar))
+	switch {
+	case override == "":
+		overrideEnv, override = proxyBridgeAliasEnvVar, alias
+	case alias != "" && path.Clean(alias) != path.Clean(override):
+		return "", fmt.Errorf("sandbox: %s (%s) and %s (%s) name different files; unset one of them", proxyBridgeEnvVar, override, proxyBridgeAliasEnvVar, alias)
+	}
+	if override != "" {
 		clean, vErr := validateContainerBridgePath(override)
 		if vErr != nil {
-			return "", fmt.Errorf("sandbox: invalid %s: %w", proxyBridgeEnvVar, vErr)
+			return "", fmt.Errorf("sandbox: invalid %s: %w", overrideEnv, vErr)
+		}
+		if err := refuseBridgeInAgentRoots(overrideEnv, clean, agentRoots); err != nil {
+			return "", err
 		}
 		if !isRegularFile(clean) {
-			return "", fmt.Errorf("sandbox: %s points to %q which is not a readable regular file", proxyBridgeEnvVar, clean)
+			return "", fmt.Errorf("sandbox: %s points to %q which is not a readable regular file", overrideEnv, clean)
 		}
 		if err := verifyContainerProxyBridgeBinary(clean, arch); err != nil {
 			return "", err
@@ -127,8 +149,54 @@ func resolveContainerProxyBridgeBinary(ctx context.Context, targetArch string) (
 		}
 	}
 
-	// 3. Build on-demand from the local manvi module source tree with CGO_ENABLED=0.
+	// 3. Relocated suite directory via validated absolute WAYLODE_BIN_DIR.
+	for _, cand := range waylodeBinDirProxyBridgeCandidates(arch) {
+		if isRegularFile(cand) {
+			if err := refuseBridgeInAgentRoots(waylodeBinDirEnvVar, cand, agentRoots); err != nil {
+				return "", err
+			}
+			if err := verifyContainerProxyBridgeBinary(cand, arch); err != nil {
+				return "", err
+			}
+			return cand, nil
+		}
+	}
+
+	// 4. Build on-demand from the local manvi module source tree with CGO_ENABLED=0.
 	return buildStaticLinuxProxyBridge(ctx, arch)
+}
+
+func refuseBridgeInAgentRoots(envVar, bridge string, agentRoots []string) error {
+	for _, root := range agentRoots {
+		if isPathWithin(bridge, root) {
+			return fmt.Errorf("sandbox: %s leads to %q, inside %q, which the agent can write; use a proxy bridge outside the workspace", envVar, bridge, root)
+		}
+	}
+	return nil
+}
+
+// containerAgentRoots are the directories of spec the agent can write, and the
+// repository they belong to.
+func containerAgentRoots(spec ContainerSpec) []string {
+	return append([]string{spec.WorktreeRoot, spec.GitRepoRoot}, spec.WritableRoots...)
+}
+
+func waylodeBinDirProxyBridgeCandidates(arch string) []string {
+	raw := strings.TrimSpace(os.Getenv(waylodeBinDirEnvVar))
+	if raw == "" {
+		return nil
+	}
+	clean, err := validateContainerBridgePath(raw)
+	if err != nil {
+		return nil
+	}
+	candidates := []string{
+		filepath.Join(clean, "manvi-proxy-bridge-linux-"+arch),
+	}
+	if runtime.GOOS == "linux" && arch == runtime.GOARCH {
+		candidates = append(candidates, filepath.Join(clean, "manvi-proxy-bridge"))
+	}
+	return candidates
 }
 
 func siblingProxyBridgeCandidates(exePath, arch string) []string {

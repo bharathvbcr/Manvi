@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -34,6 +35,7 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	}
 	e.Agent = clean(e.Agent)
 	e.Text = clean(e.Text)
+	e.ReasoningState = ReasoningState(clean(string(e.ReasoningState)))
 	e.Detail = clean(e.Detail)
 	e.CallID = clean(e.CallID)
 	e.Tool = clean(e.Tool)
@@ -45,6 +47,7 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.GrantedBy = clean(e.GrantedBy)
 	e.Demoted = clean(e.Demoted)
 	e.Degraded = cleanStrings(e.Degraded, clean)
+	e.QualificationKind = QualificationKind(clean(string(e.QualificationKind)))
 	e.Weakened = cleanStrings(e.Weakened, clean)
 	e.ApprovalID = clean(e.ApprovalID)
 	e.Choices = cleanStrings(e.Choices, clean)
@@ -300,12 +303,27 @@ type Renderer struct {
 	// the backstop behind the Secret type, for the case where a provider echoes
 	// a key back inside an error body.
 	scrubber *credentials.Scrubber
+	// stream keeps the end of a reply back while it could begin a credential.
+	stream Stream
 	// MaxToolResult bounds how much of a tool result is shown. A tool that
 	// returns a whole file would otherwise scroll the transcript away.
 	MaxToolResult int
 	// streaming tracks whether the last thing written was assistant text, so
 	// deltas concatenate on one line and a following event starts a new one.
 	streaming bool
+	// reasoningStreaming tracks whether the last thing written was a reasoning
+	// delta, so consecutive deltas concatenate under one dim span and a
+	// following non-reasoning event resets styling and closes the line.
+	reasoningStreaming bool
+	// reasoningRunes counts runes written in the active reasoning block toward
+	// maxReasoningRunes.
+	reasoningRunes int
+	// reasoningTruncated records whether the active reasoning block has already
+	// exceeded maxReasoningRunes and emitted its truncation marker.
+	reasoningTruncated bool
+	// lineAgent is whose event was written last, so that the parent's next piece
+	// does not go on under a child's label.
+	lineAgent string
 	// writeErr holds the first write that did not land. A terminal that is a
 	// terminal never fails, but this face's output is also what a caller gets
 	// when they redirect it, and a run whose account of itself was cut short
@@ -322,7 +340,8 @@ func NewRenderer(out io.Writer, scrubber *credentials.Scrubber) *Renderer {
 	if scrubber == nil {
 		scrubber = credentials.NewScrubber()
 	}
-	return &Renderer{out: out, palette: palette, scrubber: scrubber, MaxToolResult: 2000}
+	return &Renderer{out: out, palette: palette, scrubber: scrubber,
+		stream: Stream{Secrets: scrubber}, MaxToolResult: 2000}
 }
 
 // SetPalette overrides colour selection, which is what makes rendering testable
@@ -357,6 +376,14 @@ func (r *Renderer) bounded(text string, n int) string {
 // fits an ordinary terminal and never cuts.
 const subjectWidth = 100
 
+// maxReasoningRunes caps each streamed reasoning block across all of its
+// deltas, and reasoningTruncatedMarker matches Truncate's suffix when a block
+// overflows after exhausting the budget.
+const (
+	maxReasoningRunes        = 400
+	reasoningTruncatedMarker = "… [truncated]"
+)
+
 // writeSubject writes what a decision is about, whole, through the layout every
 // face shares. The credential scrubber runs over the whole subject before it is
 // wrapped, so a value straddling a row boundary is still recognised.
@@ -381,12 +408,19 @@ func (r *Renderer) Err() error {
 	return r.writeErr
 }
 
-// endStream closes an in-progress assistant line before another kind of event
-// is written, so streamed text is never run together with a tool banner.
+// endStream closes an in-progress assistant or reasoning line before another
+// kind of event is written, so streamed text is never run together with a tool
+// banner and dim styling is always reset.
 func (r *Renderer) endStream() {
 	if r.streaming {
 		r.write("\n")
 		r.streaming = false
+	}
+	if r.reasoningStreaming {
+		r.write("%s\n", r.palette.Reset)
+		r.reasoningStreaming = false
+		r.reasoningRunes = 0
+		r.reasoningTruncated = false
 	}
 }
 
@@ -394,12 +428,32 @@ func (r *Renderer) endStream() {
 func (r *Renderer) Emit(e Event) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	// Before attribution, not in draw's switch: the prefix is written ahead of
+	// it, so a skipped kind from a child would still leave "[label] " dangling
+	// on the line. See Kind.WireOnly for why these are not rendered. A status is
+	// the TUI's working row and has no line here. Skipped before the stream too:
+	// text on either side of an event that draws nothing is joined.
+	if e.Kind.WireOnly() || e.Kind == KindStatus {
+		return
+	}
+	r.stream.Next(e, r.draw)
+}
+
+// Flush writes text still kept back, for a caller whose run ended without
+// saying so.
+func (r *Renderer) Flush() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stream.End(r.draw)
+}
+
+// draw writes one event. Callers hold r.mu.
+func (r *Renderer) draw(e Event) {
 	p := r.palette
 
-	// Before attribution, not in the switch below: the prefix is written ahead
-	// of it, so a skipped kind from a child would still leave "[label] "
-	// dangling on the line. See Kind.WireOnly for why these are not rendered.
-	if e.Kind.WireOnly() {
+	// Before attribution, which would leave a label with nothing after it.
+	if drawsNoText(e) {
 		return
 	}
 
@@ -407,7 +461,12 @@ func (r *Renderer) Emit(e Event) {
 	// child's. Event.Agent's doc states the condition this satisfies: two
 	// agents' evidence in one stream is only readable if each line says whose
 	// it is. Without it a fan-out's tool banners and gate decisions interleave
-	// into the parent's transcript looking like the parent's own.
+	// into the parent's transcript looking like the parent's own. The parent has
+	// no label, so its line has to be a new one after a child's.
+	if e.Agent != r.lineAgent {
+		r.endStream()
+		r.lineAgent = e.Agent
+	}
 	if e.Agent != "" {
 		r.endStream()
 		r.write("%s[%s]%s ", p.Dim, r.safe(e.Agent), p.Reset)
@@ -438,10 +497,36 @@ func (r *Renderer) Emit(e Event) {
 		r.write("\n%s▌ harness%s %s\n", p.Yellow, p.Reset, r.safe(e.Text))
 
 	case KindReasoning:
-		r.endStream()
-		r.write("%s%s%s\n", p.Dim, r.bounded(e.Text, 400), p.Reset)
+		if r.streaming {
+			r.endStream()
+		}
+		if r.reasoningTruncated {
+			break
+		}
+		clean := r.safe(e.Text)
+		if !r.reasoningStreaming {
+			r.write("%s", p.Dim)
+			r.reasoningStreaming = true
+		}
+		remaining := maxReasoningRunes - r.reasoningRunes
+		n := utf8.RuneCountInString(clean)
+		switch {
+		case remaining <= 0:
+			r.write("%s", reasoningTruncatedMarker)
+			r.reasoningTruncated = true
+		case n <= remaining:
+			r.write("%s", clean)
+			r.reasoningRunes += n
+		default:
+			r.write("%s", Truncate(clean, remaining))
+			r.reasoningRunes = maxReasoningRunes
+			r.reasoningTruncated = true
+		}
 
 	case KindText:
+		if r.reasoningStreaming {
+			r.endStream()
+		}
 		// Streamed: written without a newline so deltas concatenate.
 		r.write("%s", r.safe(e.Text))
 		r.streaming = true
@@ -520,7 +605,7 @@ func (r *Renderer) Emit(e Event) {
 func (r *Renderer) writePolicy(e Event) {
 	p := r.palette
 	switch {
-	case e.Severity == "hard":
+	case IsHardRule(e.Severity):
 		r.write("%s  ⛔ %s%s %s%s%s\n", p.Red, r.safe(e.Text), p.Reset,
 			p.Dim, r.safe(e.Rule), p.Reset)
 		r.write("      %sthis rule is never grantable; change the approach%s\n", p.Dim, p.Reset)
@@ -618,6 +703,8 @@ type JSONSink struct {
 	// full disk or a closed pipe reads exactly like a run that ended there.
 	writeErr error
 	scrubber *credentials.Scrubber
+	// stream keeps the end of a reply back while it could begin a credential.
+	stream Stream
 }
 
 // NewJSONSink builds a JSON writer.
@@ -625,7 +712,7 @@ func NewJSONSink(out io.Writer, scrubber *credentials.Scrubber) *JSONSink {
 	if scrubber == nil {
 		scrubber = credentials.NewScrubber()
 	}
-	return &JSONSink{out: out, scrubber: scrubber}
+	return &JSONSink{out: out, scrubber: scrubber, stream: Stream{Secrets: scrubber}}
 }
 
 // Emit writes one event as a JSON line.
@@ -644,12 +731,28 @@ func NewJSONSink(out io.Writer, scrubber *credentials.Scrubber) *JSONSink {
 // this can fail need different answers, and an encoder reports them as one
 // error after the fact. A value that will not marshal is answered with a line
 // that says so; a writer that will not take the line is remembered for Err.
+//
+// The end of a piece of streamed text may be written with the next one instead;
+// see Stream. A consumer that joins the pieces reads the same text.
 func (s *JSONSink) Emit(e Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if e.At.IsZero() {
 		e.At = time.Now().UTC()
 	}
+	s.stream.Next(e, s.writeLine)
+}
+
+// Flush writes text still kept back, for a caller whose run ended without
+// saying so.
+func (s *JSONSink) Flush() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stream.End(s.writeLine)
+}
+
+// writeLine cleans one event and writes it. Callers hold s.mu.
+func (s *JSONSink) writeLine(e Event) {
 	// CleanEvent, not two hand-picked fields: Text and Detail were scrubbed and
 	// the dozen beside them were not, so a key echoed back inside a provider
 	// error reached the transcript through Path, the tool call's Arguments,

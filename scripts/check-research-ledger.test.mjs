@@ -315,4 +315,57 @@ describe("Manvi check-research-ledger", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("fails when an iterate or active env flag has zero references in non-test production sources", () => {
+    const entries = [
+      {
+        study_id: "claim-verification",
+        repository: "Manvi",
+        flag_name: "MANVI_EXP_CLAIM_VERIFY",
+        flag_kind: "env",
+        status: "iterate",
+        hypothesis_summary: "Verify agent claims against signed receipts.",
+        owning_loop: "manvi-verify",
+        study_path: "docs/research/claim-verification.md",
+      },
+    ];
+    const dir = makeFixture(entries);
+    try {
+      writeFileSync(path.join(dir, "docs", "research", "claim-verification.md"), validStudyMarkdown());
+      mkdirSync(path.join(dir, "manvi", "tools"), { recursive: true });
+      // Reference only in a _test.go file must still fail.
+      writeFileSync(
+        path.join(dir, "manvi", "tools", "claim_verify_test.go"),
+        'package tools\nimport "os"\nfunc f() bool { return os.Getenv("MANVI_EXP_CLAIM_VERIFY") == "1" }\n',
+      );
+      const missingIterate = checkResearchLedger(dir);
+      assert.ok(
+        missingIterate.errors.some(
+          (e) => e.includes("MANVI_EXP_CLAIM_VERIFY") && e.includes("zero references in non-test production source files"),
+        ),
+      );
+
+      // Same for status: "active".
+      entries[0].status = "active";
+      writeFileSync(
+        path.join(dir, "docs", "research", "ledger.json"),
+        JSON.stringify({ schema_version: 1, repository: "Manvi", entries }, null, 2),
+      );
+      const missingActive = checkResearchLedger(dir);
+      assert.ok(
+        missingActive.errors.some(
+          (e) => e.includes("MANVI_EXP_CLAIM_VERIFY") && e.includes("zero references in non-test production source files"),
+        ),
+      );
+
+      // Adding a non-test production Go reference makes it pass.
+      writeFileSync(
+        path.join(dir, "manvi", "tools", "claim_verify.go"),
+        'package tools\nimport "os"\nfunc ClaimVerifyEnabled() bool { return os.Getenv("MANVI_EXP_CLAIM_VERIFY") == "1" }\n',
+      );
+      assert.deepEqual(checkResearchLedger(dir).errors, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
