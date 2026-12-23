@@ -86,6 +86,12 @@ var uiCommands = []CommandSpec{
 		Detail:    "Open a workspace file in the modal file viewer. Optional :LINE jumps to that line (alias: /open).",
 	},
 	{
+		Name:      "commands",
+		ArgPolicy: ArgsNone,
+		Summary:   "browse and copy shell commands",
+		Detail:    "Search and copy pending approval, executed tool, and suggested shell commands (Alt+X). Enter copies; Tab drafts.",
+	},
+	{
 		Name:      "copy",
 		ArgPolicy: ArgsNone,
 		Summary:   "open smart copy menu",
@@ -499,6 +505,9 @@ func (a *App) runCommand(name, args string) []Effect {
 		return a.runQueueCommand(v, args)
 	case "suggestions":
 		a.openSuggestions(v)
+		return nil
+	case "commands":
+		a.openCommands(v)
 		return nil
 	case "copy":
 		if ov := CopyOverlay(v); ov != nil {

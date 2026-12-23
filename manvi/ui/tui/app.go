@@ -225,8 +225,8 @@ func (a *App) showSession(idx int) {
 // leaveCurrent takes the current session's card off screen without changing
 // which session is current, as the dashboard does.
 func (a *App) leaveCurrent() {
-	// A suggested command belongs to the project whose reply supplied it.
-	if a.overlay != nil && a.overlay.Kind == OverlaySuggestions {
+	// Session-scoped command overlays belong to the session that supplied them.
+	if a.overlay != nil && a.overlay.listsCommands() {
 		a.overlay = nil
 	}
 	if card := a.Current().Approval(); card != nil {
