@@ -99,6 +99,9 @@ func TestDegradedChecksAreNotHiddenByFolding(t *testing.T) {
 		Folded:   true,
 	}
 	lines := e.Lines(th, 80)
+	if len(lines) == 0 {
+		t.Fatal("a folded entry rendered nothing")
+	}
 	// The result's one row, and the qualification under it.
 	if len(lines) > 2 {
 		t.Fatalf("a folded entry rendered %d lines of a 40-line result", len(lines))
