@@ -438,12 +438,13 @@ func (r *Registry) invokeSubagents(ctx context.Context, call tools.Call) tools.R
 	// names are reported, so a caller can tell "the role I named" from "a role
 	// this harness has never heard of".
 	var unknownTypes []string
+	hints := r.collectTaskRouterHints(ctx, roles, nil)
 	requests := make([]SubAgentRequest, 0, len(args.Subagents))
 	for i, s := range args.Subagents {
 		if roles[i].Unknown {
 			unknownTypes = append(unknownTypes, s.TypeName)
 		}
-		req := invokeChildRequest(s, roles[i], tiers[i], len(args.Subagents))
+		req := invokeChildRequest(s, roles[i], tiers[i], len(args.Subagents), hints)
 		req.Member = members[i]
 		requests = append(requests, req)
 	}
@@ -479,15 +480,13 @@ func ApplyRole(req *SubAgentRequest, def agents.Definition, callerReadOnly bool)
 // placement, already checked against the role's ceiling, or empty; width is how
 // many children this dispatch holds. Built before the fan-out runs so the
 // runner can admit every child against a spend cap before any starts.
-func invokeChildRequest(s invokeRequest, role resolvedRole, tier agents.Tier, width int) SubAgentRequest {
-	req := SubAgentRequest{Label: s.Role, Prompt: s.Prompt}
+func invokeChildRequest(s invokeRequest, role resolvedRole, tier agents.Tier, width int, hints taskRouterHints) SubAgentRequest {
+	def := role.routeDef()
+	req := SubAgentRequest{Label: s.Role, Prompt: s.Prompt, Role: def}
 	role.apply(&req)
 	// The router decides the tier from the role and the dispatch; a caller's
 	// own placement, already held to the role's ceiling, replaces it.
-	req.Tier = agents.Route(role.routeDef(), req.ReadOnly, false, width)
-	if tier != "" {
-		req.Tier = tier
-	}
+	routeChildWithTaskRouter(&req, def, tier, width, hints)
 
 	return req
 }
@@ -958,6 +957,16 @@ type SubAgentRequest struct {
 	// parent's model. A ModelSpec that names a placement wins over it, because
 	// only an operator can write one.
 	Tier agents.Tier
+	// Role is the resolved role definition used for routing and ceiling
+	// enforcement during optional task-router escalation.
+	Role agents.Definition
+	// Mechanical is true when the research_task_router routed a low-blast,
+	// test-covered write child cheap-first to TierLite. Always false in
+	// default builds.
+	Mechanical bool
+	// FanoutN is the selective fan-out candidate width (1 or 2) chosen by
+	// research_task_router. Always 0 in default builds.
+	FanoutN int
 	// Member, when set, is the operator's team member the dispatching model
 	// chose for this child. Its tier is already in Tier and was held to the
 	// role's ceiling; the runner resolves where the member runs from the
@@ -1356,8 +1365,13 @@ func (r *Registry) spawnSubagents(ctx context.Context, call tools.Call) tools.Re
 			unknownTypes = append(unknownTypes, role.Name)
 		}
 	}
+	readOnlyFlags := make([]bool, len(args.Tasks))
 	for i, t := range args.Tasks {
-		requests = append(requests, spawnChildRequest(t, rolesOf[i], len(args.Tasks)))
+		readOnlyFlags[i] = t.ReadOnly
+	}
+	hints := r.collectTaskRouterHints(ctx, rolesOf, readOnlyFlags)
+	for i, t := range args.Tasks {
+		requests = append(requests, spawnChildRequest(t, rolesOf[i], len(args.Tasks), hints))
 	}
 	placements = append(placements, teamPlacements(runner, requests)...)
 	return r.runFanout(ctx, bounds, fanout{
@@ -1386,13 +1400,14 @@ func (r *Registry) spawnSubagents(ctx context.Context, call tools.Call) tools.Re
 // many children this dispatch holds, which the router reads. Built before the
 // fan-out runs so the runner can admit every child against a spend cap before
 // any of them starts.
-func spawnChildRequest(t spawnRequest, role resolvedRole, width int) SubAgentRequest {
+func spawnChildRequest(t spawnRequest, role resolvedRole, width int, hints taskRouterHints) SubAgentRequest {
 	// A task may name a role, which is what lets one fan-out put a planner on
 	// one model and its workers on another. A task that names none keeps the
 	// placement this tool has always had: the parent's.
-	req := SubAgentRequest{Label: t.Label, Prompt: t.Prompt, TaskID: t.TaskID, ReadOnly: t.ReadOnly}
+	def := role.routeDef()
+	req := SubAgentRequest{Label: t.Label, Prompt: t.Prompt, TaskID: t.TaskID, ReadOnly: t.ReadOnly, Role: def}
 	role.apply(&req)
-	req.Tier = agents.Route(role.routeDef(), req.ReadOnly, false, width)
+	routeChildWithTaskRouter(&req, def, "", width, hints)
 	return req
 }
 
