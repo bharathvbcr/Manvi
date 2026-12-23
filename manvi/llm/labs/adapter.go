@@ -261,7 +261,7 @@ func (a *Adapter) ProbeHealth(ctx context.Context) error {
 // returns a streaming reader. Prompt bodies are serialized directly into the
 // request stream and never written to disk or logged.
 func (a *Adapter) Stream(ctx context.Context, req llm.Request) (llm.Stream, error) {
-	if err := catalogue.Validate(Name, req); err != nil {
+	if err := catalogue().Validate(Name, req); err != nil {
 		return nil, err
 	}
 	if req.Temperature != nil {

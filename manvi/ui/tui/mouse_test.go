@@ -50,12 +50,12 @@ func TestPaletteAnswersClicks(t *testing.T) {
 	if len(effects) != 0 {
 		t.Fatalf("accepting ran a command that needs an argument: %#v", effects)
 	}
-	if got := a.Current().Prompt.Value(); got != "/check " {
+	if got := currentView(t, a).Prompt.Value(); got != "/check " {
 		t.Fatalf("prompt = %q, want /check waiting for its argument", got)
 	}
 
 	// A command with no arguments runs from the same two clicks.
-	a.Current().Prompt.Clear()
+	currentView(t, a).Prompt.Clear()
 	key(a, "ctrl+p")
 	drawAt(a, 100, 30)
 	// One click, not two: row 0 is already the highlighted row, and a click on
@@ -167,7 +167,7 @@ func TestApprovalCardAnswersClicks(t *testing.T) {
 	a, _ := newTestApp()
 	reply := raiseApproval(a, true)
 	drawAt(a, 100, 30)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 	if len(card.optionRows) != 2 {
 		t.Fatalf("the card recorded %d option rows", len(card.optionRows))
 	}
@@ -196,7 +196,7 @@ func TestApprovalClickMovesBeforeItConfirms(t *testing.T) {
 	a, _ := newTestApp()
 	raiseApproval(a, true)
 	drawAt(a, 100, 30)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 	allow := card.optionRows[1]
 
 	// First click on the unhighlighted row: moves, decides nothing.
@@ -234,7 +234,7 @@ func TestClicksDoNotReachBehindAnApprovalCard(t *testing.T) {
 
 	// A click on the transcript region, far above the card, selects nothing.
 	a.Dispatch(ActionClick{X: 5, Y: 2, Button: 1})
-	if a.Current().Scroll.Selected() != nil {
+	if currentView(t, a).Scroll.Selected() != nil {
 		t.Fatal("a click reached the transcript behind the modal card")
 	}
 	if a.Current().Approval() == nil {
@@ -282,7 +282,7 @@ func TestPromptClickPositionsTheCaret(t *testing.T) {
 	a, _ := newTestApp()
 	typeText(a, "hello world")
 	drawAt(a, 100, 30)
-	v := a.Current()
+	v := currentView(t, a)
 	if v.promptRect.Empty() {
 		t.Fatal("the composer recorded no geometry")
 	}
@@ -311,7 +311,7 @@ func TestRightClickCopiesTheEntryUnderIt(t *testing.T) {
 	}
 	drawAt(a, 80, 20)
 
-	sb := a.Current().Scroll
+	sb := currentView(t, a).Scroll
 	row := sb.view.Bottom() - 1 // the newest entry, bottom-aligned
 	effects := a.Dispatch(ActionClick{X: 4, Y: row, Button: 3})
 	if len(effects) != 1 {
@@ -328,7 +328,7 @@ func TestDoubleClickFoldsTheEntry(t *testing.T) {
 	addEntries(a, 3)
 	drawAt(a, 80, 20)
 
-	sb := a.Current().Scroll
+	sb := currentView(t, a).Scroll
 	row := sb.view.Bottom() - 1
 	a.Dispatch(ActionClick{X: 4, Y: row, Button: 1})
 	sel := sb.Selected()
@@ -350,7 +350,7 @@ func TestScrollbarDragScrollsTheTranscript(t *testing.T) {
 	}
 	drawAt(a, 80, 20)
 
-	sb := a.Current().Scroll
+	sb := currentView(t, a).Scroll
 	bar := sb.ScrollbarCol()
 	if bar < 0 {
 		t.Fatal("a 200-row transcript in 20 rows drew no scrollbar")
@@ -543,7 +543,7 @@ func TestScrolledApprovalReasonClickPlacesCaretOnVisibleWrappedLine(t *testing.T
 	a, _ := newTestApp()
 	raiseApproval(a, true)
 	drawAt(a, 100, 30)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 	allow := card.optionRows[1]
 
 	// Move highlight to Allow and enter the reason stage.

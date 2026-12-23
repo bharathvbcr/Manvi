@@ -228,7 +228,7 @@ func (l *Loop) dispatchSingleOpaque(ctx context.Context, out *Outcome, tally *st
 //
 // Disjoint reads and disjoint mutations below RepeatLimit remain in the same
 // wave so non-conflicting operations continue to overlap on the worker pool.
-func (l *Loop) callNeedsNewWave(call llm.ToolCallBlock, waveMutationAccess []tools.PathAccess) bool {
+func (l *Loop) callNeedsNewWave(ctx context.Context, call llm.ToolCallBlock, waveMutationAccess []tools.PathAccess) bool {
 	if l.repeats.count(call.Name, l.normalizeTopLevelArgs(call.Name, call.Arguments)) >= RepeatLimit {
 		return true
 	}
@@ -245,7 +245,7 @@ func (l *Loop) callNeedsNewWave(call llm.ToolCallBlock, waveMutationAccess []too
 			if refusal != "" || item.Tool == "" || item.Tool == tools.BatchToolName {
 				continue
 			}
-			if l.tools == nil || !l.tools.Has(item.Tool) || !l.tools.Batchable(item.Tool) || !l.allows(item.Tool) {
+			if l.tools == nil || !l.tools.Has(item.Tool) || !l.tools.Batchable(item.Tool) || !l.allows(ctx, item.Tool) {
 				continue
 			}
 			normalized, normRefusal := l.normalizeAndValidateInnerArgs(item.Tool, item.Args)
@@ -339,12 +339,12 @@ func (l *Loop) dispatchWave(ctx context.Context, out *Outcome, tally *stepTally,
 	// any call that follows an admitted mutation and needs fresh repeat state
 	// or conflicts with an earlier mutation in this wave.
 	for i, call := range calls {
-		if i > 0 && waveHasMutation && l.callNeedsNewWave(call, waveMutationAccess) {
+		if i > 0 && waveHasMutation && l.callNeedsNewWave(ctx, call, waveMutationAccess) {
 			break
 		}
 		entries = append(entries, segmentEntry{call: call})
 		entry := &entries[len(entries)-1]
-		normalizedArgs, refusal, ok := l.admitCall(out, tally, scopeTopLevel, "", call.Name, call.Arguments)
+		normalizedArgs, refusal, ok := l.admitCall(ctx, out, tally, scopeTopLevel, "", call.Name, call.Arguments)
 		if !ok {
 			entry.refusal = refusal
 			continue

@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -145,7 +146,7 @@ func TestSubdirectoryWorkspacePathsInEnvironmentAndSharedAnchor(t *testing.T) {
 	})
 	for _, want := range []string{
 		"repository root",
-		"/workspace/repo",
+		filepath.FromSlash("/workspace/repo"),
 		"pkg/sub",
 		"resolve against the repository root unless absolute",
 	} {

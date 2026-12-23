@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -147,6 +148,27 @@ func CheckLockedMemoryPreflight(pages int) error {
 	return nil
 }
 
+// reclaimAttempts and reclaimPause bound the wait in probeAfterReclaim.
+const (
+	reclaimAttempts = 3
+	reclaimPause    = 5 * time.Millisecond
+)
+
+// probeAfterReclaim is lockedMemoryProbe, tried again after a collection. A
+// secret or scrubber that is no longer reachable gives its pages back in a
+// runtime cleanup, and locked pages are outside the Go heap: running out of them
+// does not make the collector run. Without this, the limit could be reached
+// entirely by secrets nothing holds any more.
+func probeAfterReclaim(pages int) error {
+	err := lockedMemoryProbe(pages)
+	for i := 0; err != nil && i < reclaimAttempts; i++ {
+		runtime.GC()
+		time.Sleep(reclaimPause) // cleanups run on their own goroutine
+		err = lockedMemoryProbe(pages)
+	}
+	return err
+}
+
 func formatLockedMemoryError(pages int, cause error) error {
 	if hint := lockedMemoryRemediation(); hint != "" {
 		return fmt.Errorf("%w: %d page(s) could not be locked: %w (%s)", ErrLockedMemory, pages, cause, hint)
@@ -166,7 +188,7 @@ func guarded[T any](pages int, op func() T, discard func(T)) (T, error) {
 	case <-deadline.C:
 		return zero, fmt.Errorf("%w: waited %s for another memguard call to return", ErrLockedMemory, memguardBound)
 	}
-	if err := lockedMemoryProbe(pages); err != nil {
+	if err := probeAfterReclaim(pages); err != nil {
 		<-memguardSlot
 		return zero, formatLockedMemoryError(pages, err)
 	}

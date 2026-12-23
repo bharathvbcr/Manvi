@@ -183,7 +183,7 @@ func TestOverlayPaletteNoteStripAndShortTerminalFallback(t *testing.T) {
 	// Close palette and verify /global and /leases resolve and execute via knownCommand.
 	key(a, "esc")
 	for _, alias := range []string{"global", "leases"} {
-		a.Current().Prompt.Clear()
+		currentView(t, a).Prompt.Clear()
 		typeText(a, "/"+alias)
 		effects := key(a, "enter")
 		if len(effects) != 1 {
@@ -234,7 +234,7 @@ func TestOverlayCompleteStaysNoteFreeAndFileDetailEmpty(t *testing.T) {
 		t.Fatal("OverlayComplete for '/' must remain note-free")
 	}
 
-	a.Current().Prompt.Clear()
+	currentView(t, a).Prompt.Clear()
 	typeText(a, "@over")
 	if a.overlay == nil || a.overlay.Kind != OverlayComplete {
 		t.Fatalf("typing '@over' did not open OverlayComplete: %+v", a.overlay)
@@ -287,20 +287,20 @@ func TestOverlayFieldAndFilterSpacing(t *testing.T) {
 		if strings.Contains(rectString(b, a.overlayRect), "no match") || a.overlayRect.H != 3 {
 			t.Errorf("redundant rows:\n%s", rectString(b, a.overlayRect))
 		}
-		field := o.Query().view.Rect()
+		field := overlayQuery(t, o).view.Rect()
 		a.Dispatch(ActionClick{X: field.X + 2, Y: field.Y, Button: 1})
 		typeText(a, "X")
-		if o.Query().Value() != "abXcdef" {
-			t.Errorf("query ignored pointer: %q", o.Query().Value())
+		if overlayQuery(t, o).Value() != "abXcdef" {
+			t.Errorf("query ignored pointer: %q", overlayQuery(t, o).Value())
 		}
 	}
 	key(a, "esc")
 	key(a, "ctrl+p")
 	drawAt(a, 98, 30)
-	before := a.overlay.Query().view.Rect()
+	before := overlayQuery(t, a.overlay).view.Rect()
 	typeText(a, "suggestions")
 	drawAt(a, 98, 30)
-	if after := a.overlay.Query().view.Rect(); after.Y != before.Y {
+	if after := overlayQuery(t, a.overlay).view.Rect(); after.Y != before.Y {
 		t.Errorf("query jumped %d to %d", before.Y, after.Y)
 	}
 }
@@ -349,7 +349,7 @@ func TestPreviewKeysStayOnCommand(t *testing.T) {
 
 func TestModalHidesInactiveShortcuts(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 	v.suggestedCount = 2
 	v.Status.Posture = "strict"
 	a.overlay = SearchOverlay("")

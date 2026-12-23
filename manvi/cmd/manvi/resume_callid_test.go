@@ -125,7 +125,7 @@ func TestConsecutiveResumeProcessesMintDistinctSessionScopedCallIDs(t *testing.T
 		t.Fatalf("openSession (process 1): %v", err)
 	}
 	p1, reg1 := makeProvider()
-	loop1, err := newTurnLoop(turnFace{maxSteps: 10}, turnDeps{
+	loop1, err := newTurnLoop(t.Context(), turnFace{maxSteps: 10}, turnDeps{
 		provider:  p1,
 		models:    reg1,
 		model:     "qwen",
@@ -157,7 +157,7 @@ func TestConsecutiveResumeProcessesMintDistinctSessionScopedCallIDs(t *testing.T
 		t.Fatalf("resumedID = %q, want %q", resumedID, sessionID)
 	}
 	p2, reg2 := makeProvider()
-	loop2, err := newTurnLoop(turnFace{maxSteps: 10}, turnDeps{
+	loop2, err := newTurnLoop(t.Context(), turnFace{maxSteps: 10}, turnDeps{
 		provider:  p2,
 		models:    reg2,
 		model:     "qwen",

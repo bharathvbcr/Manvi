@@ -193,7 +193,7 @@ func TestResponsiveSessionTabBar(t *testing.T) {
 func TestResponsiveLiveThoughtFallbackAndInspectorToggle(t *testing.T) {
 	a, _ := newTestApp()
 	a.Theme = unicodeDark()
-	v := a.Current()
+	v := currentView(t, a)
 	v.Scroll.StackWork = true
 	v.Inspector.Open = true
 

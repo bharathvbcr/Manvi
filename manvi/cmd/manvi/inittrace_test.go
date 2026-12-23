@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,7 +24,10 @@ func TestStartupInitTraceBudget(t *testing.T) {
 	}
 
 	binPath := filepath.Join(t.TempDir(), "manvi")
-	build := exec.Command("go", "build", "-trimpath", "-ldflags", "-s -w", "-o", binPath, ".")
+	if runtime.GOOS == "windows" {
+		binPath += ".exe"
+	}
+	build := exec.CommandContext(t.Context(), "go", "build", "-trimpath", "-ldflags", "-s -w", "-o", binPath, ".")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build manvi: %v\n%s", err, out)
@@ -42,7 +46,7 @@ func TestStartupInitTraceBudget(t *testing.T) {
 	)
 
 	for run := 0; run < runs; run++ {
-		cmd := exec.Command(binPath, "version")
+		cmd := exec.CommandContext(t.Context(), binPath, "version")
 		cmd.Env = append(os.Environ(),
 			"GODEBUG=inittrace=1",
 			"MANVI_HARNESS_INIT_ENABLED=false",

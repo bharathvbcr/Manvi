@@ -91,10 +91,10 @@ func TestChoosingASettingArmsTheCommandRatherThanSettingIt(t *testing.T) {
 	if effects := key(a, "enter"); len(effects) != 0 {
 		t.Fatalf("choosing a setting changed something on its own: %#v", effects)
 	}
-	if got := a.Current().Prompt.Value(); got != "/flags set policy.file.mode " {
+	if got := currentView(t, a).Prompt.Value(); got != "/flags set policy.file.mode " {
 		t.Fatalf("prompt = %q, want the set command waiting for a value", got)
 	}
-	if a.Current().Focus != CtxPrompt {
+	if currentView(t, a).Focus != CtxPrompt {
 		t.Fatal("the composer was armed but focus was left elsewhere")
 	}
 	notice, kind := a.Notice()
@@ -128,7 +128,7 @@ func TestChoosingAStartupSettingSaysWhyNothingHappened(t *testing.T) {
 	if effects := key(a, "enter"); len(effects) != 0 {
 		t.Fatalf("choosing a startup setting produced %#v", effects)
 	}
-	if !a.Current().Prompt.Empty() {
+	if !currentView(t, a).Prompt.Empty() {
 		t.Fatalf("the composer was armed with a command that cannot succeed: %q", a.Current().Prompt.Value())
 	}
 	notice, kind := a.Notice()
@@ -144,7 +144,7 @@ func TestSettingsPickerDoesNotClobberADraft(t *testing.T) {
 	a.openSettings()
 	typeText(a, "policy.file.mode")
 	key(a, "enter")
-	if got := a.Current().Prompt.Value(); got != "half a thought" {
+	if got := currentView(t, a).Prompt.Value(); got != "half a thought" {
 		t.Fatalf("prompt = %q, want the draft untouched", got)
 	}
 	if notice, kind := a.Notice(); !strings.Contains(notice, "draft") || kind != StatusWarn {
@@ -280,7 +280,7 @@ func TestSettingsPickerScrollsToTheSelection(t *testing.T) {
 // not become strict retroactively because the flag was put back.
 func TestTighteningASettingUpdatesThePostureButKeepsTheRecord(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 
 	v.Apply(ui.Event{Kind: ui.KindSessionStart, Posture: "dev", Model: "m"})
 	v.Apply(ui.Event{

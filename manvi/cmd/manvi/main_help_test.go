@@ -174,7 +174,7 @@ func TestServeAndNonLeadingHelpLeaveTreeUntouched(t *testing.T) {
 			t.Run("read-only/"+strings.Join(tc.args, "_"), func(t *testing.T) {
 				withClosedStdin(t)
 				roDir := filepath.Join(t.TempDir(), "ro")
-				if err := os.Mkdir(roDir, 0o755); err != nil {
+				if err := os.Mkdir(roDir, 0o750); err != nil {
 					t.Fatal(err)
 				}
 				if err := os.Chmod(roDir, 0o555); err != nil {
@@ -210,7 +210,7 @@ func TestServeAndNonLeadingHelpLeaveTreeUntouched(t *testing.T) {
 			t.Setenv(logDirEnv, logDir)
 
 			roDir := filepath.Join(t.TempDir(), "ro")
-			if err := os.Mkdir(roDir, 0o755); err != nil {
+			if err := os.Mkdir(roDir, 0o750); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Chmod(roDir, 0o555); err != nil {

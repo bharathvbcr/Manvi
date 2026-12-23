@@ -191,7 +191,7 @@ func TestAdvW17ResumeWithChangedPromptOverPreFrameLog(t *testing.T) {
 	advRegister(t, c.reg, "echo")
 	loop := c.loopOver("new prompt")
 	user := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "resume"}}}
-	draft := loop.Draft(user)
+	draft := loop.Draft(t.Context(), user)
 	if _, err := loop.Run(context.Background(), user); err != nil {
 		t.Fatal(err)
 	}
@@ -238,7 +238,7 @@ func TestAdvW17DraftMatchesTheRequestSent(t *testing.T) {
 		c := newConvo(t, w17Script(2), nil)
 		advRegister(t, c.reg, "echo", "b")
 		loop := c.loopOver("p")
-		draft := loop.Draft(user)
+		draft := loop.Draft(t.Context(), user)
 		if _, err := loop.Run(context.Background(), user); err != nil {
 			t.Fatal(err)
 		}
@@ -258,7 +258,7 @@ func TestAdvW17DraftMatchesTheRequestSent(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		draft := loop.Draft(user)
+		draft := loop.Draft(t.Context(), user)
 		if _, err := loop.Run(context.Background(), user); err != nil {
 			t.Fatal(err)
 		}
@@ -270,7 +270,7 @@ func TestAdvW17DraftMatchesTheRequestSent(t *testing.T) {
 		c := newConvo(t, w17Script(2), log)
 		advRegister(t, c.reg, "echo", "b")
 		loop := c.loopOver("p")
-		draft := loop.Draft(user)
+		draft := loop.Draft(t.Context(), user)
 		if _, err := loop.Run(context.Background(), user); err != nil {
 			t.Fatal(err)
 		}
@@ -285,7 +285,7 @@ func TestAdvW17DraftFieldsAgainstTheWire(t *testing.T) {
 	advRegister(t, c.reg, "echo")
 	loop := c.loopOver("p")
 	user := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "x"}}}
-	draft := loop.Draft(user)
+	draft := loop.Draft(t.Context(), user)
 	if _, err := loop.Run(context.Background(), user); err != nil {
 		t.Fatal(err)
 	}
@@ -315,7 +315,7 @@ func TestAdvW17BreakDraftSystemIsTheScrubbedOneTheRequestCarries(t *testing.T) {
 	advRegister(t, c.reg, "echo")
 	loop := c.loopOver("use key " + secret + " when asked")
 	user := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "x"}}}
-	draft := loop.Draft(user)
+	draft := loop.Draft(t.Context(), user)
 	if _, err := loop.Run(context.Background(), user); err != nil {
 		t.Fatal(err)
 	}
@@ -347,7 +347,7 @@ func TestAdvW17DraftWhileATurnRuns(t *testing.T) {
 				case <-stop:
 					return
 				default:
-					_ = loop.Draft(user)
+					_ = loop.Draft(t.Context(), user)
 				}
 			}
 		}()

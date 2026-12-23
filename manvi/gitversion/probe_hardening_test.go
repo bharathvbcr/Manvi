@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 // The `git --version` probe runs from whatever directory the caller is in,
@@ -21,7 +23,7 @@ func TestVersionProbeCarriesHooksPathAndFSMonitor(t *testing.T) {
 	dir := t.TempDir()
 	argsFile := filepath.Join(dir, "args")
 	stub := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + argsFile + "'\necho 'git version 2.50.0'\n"
-	if err := os.WriteFile(filepath.Join(dir, "git"), []byte(stub), 0o700); err != nil {
+	if err := execfiletest.WriteFile(filepath.Join(dir, "git"), []byte(stub)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)

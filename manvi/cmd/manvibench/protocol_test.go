@@ -289,7 +289,7 @@ func TestStrictToolDecodingFlagAndEnvVarBlockPooling(t *testing.T) {
 
 	// 4. Verify bench/compare.py refuses to pool baseline with either constrained cell.
 	for _, pair := range []string{"base,flag", "base,env"} {
-		cmd := exec.Command("python3", filepath.Join(benchRoot, "compare.py"), "--tag", pair, "--no-coverage-audit")
+		cmd := exec.CommandContext(t.Context(), "python3", filepath.Join(benchRoot, "compare.py"), "--tag", pair, "--no-coverage-audit")
 		cmd.Env = append(os.Environ(), "MH_RESULTS="+resultsDir)
 		out, err := cmd.CombinedOutput()
 		if err == nil {
@@ -301,7 +301,7 @@ func TestStrictToolDecodingFlagAndEnvVarBlockPooling(t *testing.T) {
 	}
 
 	// 5. Verify flag and env constrained cells pool cleanly together.
-	cmd := exec.Command("python3", filepath.Join(benchRoot, "compare.py"), "--tag", "flag,env", "--no-coverage-audit")
+	cmd := exec.CommandContext(t.Context(), "python3", filepath.Join(benchRoot, "compare.py"), "--tag", "flag,env", "--no-coverage-audit")
 	cmd.Env = append(os.Environ(), "MH_RESULTS="+resultsDir)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("compare.py refused to pool two matching constrained cells:\n%s\nerr: %v", string(out), err)
@@ -422,7 +422,7 @@ func TestManifestRunStampsExternalSuiteProvenance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 

@@ -145,6 +145,9 @@ func TestAdvRelativeOperatorPathIsNotLeftRelative(t *testing.T) {
 func TestAdvEveryManviBuildScriptStampsTheVersion(t *testing.T) {
 	root := filepath.Join("..", "..", "..")
 	var unstamped []string
+	// ./cmd/manvi itself: ./cmd/manvibench and the other commands beside it have
+	// no stampedVersion to set.
+	buildsManvi := regexp.MustCompile(`cmd/manvi(?:[^A-Za-z0-9_-]|$)`)
 	scan := func(path string) {
 		if filepath.Base(path) == ".dev-build.sh" {
 			return
@@ -154,7 +157,7 @@ func TestAdvEveryManviBuildScriptStampsTheVersion(t *testing.T) {
 			return
 		}
 		text := string(raw)
-		if strings.Contains(text, "cmd/manvi") && regexp.MustCompile(`go\s+(-C\s+\S+\s+)?build`).MatchString(text) &&
+		if buildsManvi.MatchString(text) && regexp.MustCompile(`go\s+(-C\s+\S+\s+)?build`).MatchString(text) &&
 			!strings.Contains(text, "stampedVersion") {
 			unstamped = append(unstamped, path)
 		}
@@ -177,28 +180,30 @@ var advResolverCall = regexp.MustCompile(`exec\.LookPath\b|"crates", "target"|"r
 // resolver is a new trust decision and must be added here on purpose.
 func TestAdvToolResolverSweepRatchet(t *testing.T) {
 	allowed := map[string]string{
-		"cmd/manvi/toolbinary.go":         "the resolver",
-		"cmd/manvi/main.go":               "usage text only",
-		"cmd/manvi/serve.go":              "",
-		"codingagent/claude.go":           "LookPath of toolBinary output, requires absolute",
-		"codingagent/codex.go":            "LookPath of toolBinary output",
-		"codingagent/agy.go":              "LookPath of toolBinary output, requires absolute",
-		"devcouncil/workspace.go":         "LookPath of the configured DevmapBinary",
-		"devcouncil/navigate.go":          "LookPath of the configured devmap binary only to probe availability for CodeMapConfigured(); nothing is executed from its result",
-		"internal/devmapext/devmapext.go": "LookPath of the configured devmap binary only to key the probe cache on the file that runs; nothing is started from its result",
-		"devcouncil/devbridge.go":         "operator-pinned env only",
-		"internal/waylodepr/waylodepr.go": "LookPath of MANVI_WAYLODE_WORKTREE_BINARY or waylode-worktree, for both the devcouncil_pr_* tools and the pr.* serve operations; the result must be absolute before exec, so cmd.Dir (the agent-writable root) cannot redirect it, and a process already underneath a waylode-worktree pr call (MANVI_WAYLODE_PR_ACTIVE) refuses before resolving anything",
-		"serve/verify_checks.go":          "LookPath of the configured VerifierBinary",
-		"serve/pr_review_verify.go":       "LookPath of a PR review required check's or affected-test runner's bare argv[0]; the result is made absolute, symlinks are resolved, and it is refused unless it is an executable regular file outside the reviewed checkout (E_BAD_REQUEST for a required check); it runs only when the host opted in, inside OS containment with network denied",
-		"anthropicaccount/cli.go":         "lookPath injection for exec, the one implementation behind manvi account and cmd/anthropic-account",
-		"internal/contract/env.go":        "comment",
-		"sandbox/container_bridge.go":     "the static Linux proxy-bridge for container allowlist egress: MANVI_PROXY_BRIDGE_BINARY must be absolute and a regular file; else os.Executable (symlinks resolved) names a sibling manvi-proxy-bridge[-linux-<arch>] that must be a regular file; else LookPath of the fixed name go (Go's LookPath refuses a current-directory result) builds the bridge into the user cache from the manvi source tree runtime.Caller names, only when that path is absolute (a -trimpath build records a relative one, which is refused rather than read against the agent-writable working directory). The binary is bind-mounted read-only into the container and is never run on the host",
-		"sandbox/container_runner.go":     "LookPath of a fixed container CLI name (docker, podman, container), only for a container posture an operator or an authorized declaration opted into; Go's LookPath refuses a result in the current directory, so a relative PATH entry cannot make the workspace's own file the runtime",
-		"sandbox/landlock.go":             "os.Executable resolves the currently running manvi binary solely to re-exec its internal __sandbox-exec Landlock + seccomp-bpf pre-exec launcher",
-		"sandbox/landlock_linux.go":       "exec.LookPath inside __sandbox-exec resolves argv[0] of the already-validated target command before syscall.Exec; Go's LookPath refuses relative current-directory results unless explicitly specified",
-		"ui/tui/trustedtool.go":           "hardened LookPath over absolute non-CWD/non-workspace PATH entries for audited clipboard tools and external $VISUAL/$EDITOR",
-		"cmd/manvibench/drivers.go":       "LookPath of a benchmark harness binary named only by --harnesses (or its MANVIBENCH_<NAME>_BIN override); the result must be absolute and answer --version before it runs, and the dev-only bench runner is not in the shipped binary",
-		"cmd/manvibench/devmap.go":        "LookPath of the fixed name devmap, only under --devmap-mode=on with no --devmap-bin: the result is made absolute, must be a regular executable file, is hashed, and is refused on a mismatch with --devmap-sha256; the digest is recorded as devmap_sha256 in every episode. The second LookPath only names a host devmap for the control arm's deny list and never runs it",
+		"cmd/manvi/toolbinary.go":              "the resolver",
+		"cmd/manvi/main.go":                    "usage text only",
+		"cmd/manvi/serve.go":                   "",
+		"cmd/manvi/compat.go":                  "LookPath of toolBinary output, only to report a bare name that is not on PATH before probing it; nothing is started from its result",
+		"llm/bedrock/awsprofile/awsprofile.go": "the AWS CLI for an SSO profile: cmd/manvi installs lookAWSCLI, so a release build takes only a PATH entry outside the agent's reach; other hosts get Go's LookPath, which refuses a current-directory result",
+		"codingagent/claude.go":                "LookPath of toolBinary output, requires absolute",
+		"codingagent/codex.go":                 "LookPath of toolBinary output",
+		"codingagent/agy.go":                   "LookPath of toolBinary output, requires absolute",
+		"devcouncil/workspace.go":              "LookPath of the configured DevmapBinary",
+		"devcouncil/navigate.go":               "LookPath of the configured devmap binary only to probe availability for CodeMapConfigured(); nothing is executed from its result",
+		"internal/devmapext/devmapext.go":      "LookPath of the configured devmap binary only to key the probe cache on the file that runs; nothing is started from its result",
+		"devcouncil/devbridge.go":              "operator-pinned env only",
+		"internal/waylodepr/waylodepr.go":      "LookPath of MANVI_WAYLODE_WORKTREE_BINARY or waylode-worktree, for both the devcouncil_pr_* tools and the pr.* serve operations; the result must be absolute before exec, so cmd.Dir (the agent-writable root) cannot redirect it, and a process already underneath a waylode-worktree pr call (MANVI_WAYLODE_PR_ACTIVE) refuses before resolving anything",
+		"serve/verify_checks.go":               "LookPath of the configured VerifierBinary",
+		"serve/pr_review_verify.go":            "LookPath of a PR review required check's or affected-test runner's bare argv[0]; the result is made absolute, symlinks are resolved, and it is refused unless it is an executable regular file outside the reviewed checkout (E_BAD_REQUEST for a required check); it runs only when the host opted in, inside OS containment with network denied",
+		"anthropicaccount/cli.go":              "lookPath injection for exec, the one implementation behind manvi account and cmd/anthropic-account",
+		"internal/contract/env.go":             "comment",
+		"sandbox/container_bridge.go":          "the static Linux proxy-bridge for container allowlist egress: MANVI_PROXY_BRIDGE_BINARY must be absolute and a regular file; else os.Executable (symlinks resolved) names a sibling manvi-proxy-bridge[-linux-<arch>] that must be a regular file; else LookPath of the fixed name go (Go's LookPath refuses a current-directory result) builds the bridge into the user cache from the manvi source tree runtime.Caller names, only when that path is absolute (a -trimpath build records a relative one, which is refused rather than read against the agent-writable working directory). The binary is bind-mounted read-only into the container and is never run on the host",
+		"sandbox/container_runner.go":          "LookPath of a fixed container CLI name (docker, podman, container), only for a container posture an operator or an authorized declaration opted into; Go's LookPath refuses a result in the current directory, so a relative PATH entry cannot make the workspace's own file the runtime",
+		"sandbox/landlock.go":                  "os.Executable resolves the currently running manvi binary solely to re-exec its internal __sandbox-exec Landlock + seccomp-bpf pre-exec launcher",
+		"sandbox/landlock_linux.go":            "exec.LookPath inside __sandbox-exec resolves argv[0] of the already-validated target command before syscall.Exec; Go's LookPath refuses relative current-directory results unless explicitly specified",
+		"ui/tui/trustedtool.go":                "hardened LookPath over absolute non-CWD/non-workspace PATH entries for audited clipboard tools and external $VISUAL/$EDITOR",
+		"cmd/manvibench/drivers.go":            "LookPath of a benchmark harness binary named only by --harnesses (or its MANVIBENCH_<NAME>_BIN override); the result must be absolute and answer --version before it runs, and the dev-only bench runner is not in the shipped binary",
+		"cmd/manvibench/devmap.go":             "LookPath of the fixed name devmap, only under --devmap-mode=on with no --devmap-bin: the result is made absolute, must be a regular executable file, is hashed, and is refused on a mismatch with --devmap-sha256; the digest is recorded as devmap_sha256 in every episode. The second LookPath only names a host devmap for the control arm's deny list and never runs it",
 	}
 	var found []string
 	err := filepath.WalkDir(filepath.Join("..", ".."), func(path string, d os.DirEntry, err error) error {

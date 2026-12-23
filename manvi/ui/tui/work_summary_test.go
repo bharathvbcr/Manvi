@@ -182,7 +182,7 @@ func TestCompactNarrowCountsAndFailure(t *testing.T) {
 
 func TestCompactWorkMouseAndKeyboard(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 	s := v.Scroll
 	s.StackWork = true
 	for _, ev := range []ui.Event{

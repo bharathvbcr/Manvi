@@ -50,7 +50,7 @@ func renderCLICommandReference() string {
 	var b strings.Builder
 	b.WriteString("| Command | Syntax / Options | Description |\n")
 	b.WriteString("|---|---|---|\n")
-	for _, cmd := range commands {
+	for _, cmd := range commands() {
 		for _, row := range cmd.DocRows {
 			fmt.Fprintf(&b, "| **%s** | %s | %s |\n",
 				row.Title,
@@ -130,7 +130,7 @@ func renderRepoAutoPreparation() string {
 	var readOnly []string
 
 	prepares = append(prepares, "the bare `manvi` face")
-	for _, c := range commands {
+	for _, c := range commands() {
 		label := formatCommandLabel(c)
 		switch c.Prepare {
 		case PrepareAlways, PrepareWithArg:
