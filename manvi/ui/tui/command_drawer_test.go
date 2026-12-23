@@ -2,6 +2,7 @@ package tui
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -76,7 +77,7 @@ func TestCommandDrawerAggregationNewestFirstAndCopy(t *testing.T) {
 	if a.overlay != nil {
 		t.Fatal("overlay remained open after Enter")
 	}
-	if len(fx) != 1 || fx[0] != (EffectCopy{Text: longMultilineExecuted}) {
+	if len(fx) != 1 || fx[0] != (EffectCopy{Text: longMultilineExecuted, Label: "command"}) {
 		t.Fatalf("Enter effects = %#v, want exact untruncated EffectCopy", fx)
 	}
 
@@ -237,7 +238,7 @@ func TestCommandDrawerApprovalPinningQuietGateAndEscSafety(t *testing.T) {
 			if a.overlay != nil {
 				t.Fatal("Enter did not close OverlayCommands")
 			}
-			if len(fx) != 1 || fx[0] != (EffectCopy{Text: pendingCmd}) {
+			if len(fx) != 1 || fx[0] != (EffectCopy{Text: pendingCmd, Label: "command"}) {
 				t.Fatalf("Enter copy effects = %#v, want EffectCopy(%q)", fx, pendingCmd)
 			}
 			if v.Approval() == nil {
@@ -419,5 +420,66 @@ func TestCommandDrawerBoundsOnLongTranscript(t *testing.T) {
 	items2 := sessionCommandItems(v2)
 	if len(items2) == 0 || items2[0].Value != "echo newest-cmd" {
 		t.Fatalf("newer command lost when older transcript exceeded budget: got %d items", len(items2))
+	}
+}
+
+// Enter says nothing until the copy has an outcome: the clipboard tool may be
+// missing or the terminal may refuse, and only ActionCopyResult knows.
+func TestCommandDrawerReportsTheCopyResultNotTheKeyPress(t *testing.T) {
+	a, _ := newTestApp()
+	a.Current().Scroll.Append(toolStartEvent("shell", "c1", map[string]any{"command": "git status"}))
+	key(a, "alt+x")
+	before, _ := a.Notice()
+	fx := key(a, "enter")
+	if len(fx) != 1 {
+		t.Fatalf("Enter effects = %#v, want one copy", fx)
+	}
+	if msg, _ := a.Notice(); msg != before {
+		t.Errorf("Enter announced %q before the copy ran", msg)
+	}
+	cp, ok := fx[0].(EffectCopy)
+	if !ok || cp.Label != "command" {
+		t.Fatalf("effect = %#v, want a copy labelled command", fx[0])
+	}
+	a.Dispatch(ActionCopyResult{Label: cp.Label, Err: errors.New("no clipboard")})
+	if msg, kind := a.Notice(); kind != StatusWarn || msg != "copy command failed: no clipboard" {
+		t.Errorf("failed copy notice = (%q, %v), want the failure", msg, kind)
+	}
+}
+
+// The preview takes the rows the highlighted command needs: none when its row
+// already shows all of it, and what is left of a short terminal otherwise.
+func TestCommandDrawerPreviewIsSizedToTheCommand(t *testing.T) {
+	open := func(w, h int, cmds ...string) (*App, string) {
+		a, _ := newTestApp()
+		for i, c := range cmds {
+			a.Current().Scroll.Append(toolStartEvent("shell", fmt.Sprintf("c%d", i), map[string]any{"command": c}))
+		}
+		key(a, "alt+x")
+		b := drawAt(a, w, h)
+		return a, rectString(b, a.overlayRect)
+	}
+
+	a, text := open(100, 24, "git status")
+	if got := a.overlay.noteHeight(a.overlayRect.W); got != 0 || !a.overlay.preview.Rect().Empty() {
+		t.Errorf("a command shown whole in its row is repeated below it (height %d):\n%s", got, text)
+	}
+
+	a, text = open(100, 24, "one\ntwo\nthree")
+	if got := a.overlay.noteHeight(a.overlayRect.W); got != 3 || !strings.Contains(text, "three") {
+		t.Errorf("three-line command: preview height %d, want 3:\n%s", got, text)
+	}
+
+	// Every width around the point where the row stops holding the command:
+	// all of it is on screen somewhere, in the row or in the preview.
+	for n := 60; n <= 90; n++ {
+		cmd := strings.Repeat("x", n-1) + "Z"
+		if a, text = open(100, 24, cmd); !strings.Contains(text, "Z") {
+			t.Errorf("the end of a %d-column command is nowhere (preview height %d):\n%s", n, a.overlay.noteHeight(a.overlayRect.W), text)
+		}
+	}
+
+	if a, text = open(100, 9, "one\ntwo\nthree"); a.overlay.preview.Rect().Empty() {
+		t.Errorf("a short terminal shows none of a multi-line command:\n%s", text)
 	}
 }

@@ -354,7 +354,12 @@ func (o *Overlay) commandPreviewHeight(width int) int {
 	if !ok {
 		return 0
 	}
-	if item.Label == item.Value && render.StringWidth(item.Label) <= width-5 {
+	shown, room := item.Label, width-5
+	if o.Kind == OverlayCommands {
+		// The command is the row's detail, after the source tag's column.
+		shown, room = item.Detail, room-commandTagAlign-2
+	}
+	if shown == item.Value && render.StringWidth(shown) <= room {
 		return 0
 	}
 	return min(noteRows, len(render.WrapText(item.Value, max(8, width-4), render.Style{})))
