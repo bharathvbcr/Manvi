@@ -45,6 +45,7 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.GrantedBy = clean(e.GrantedBy)
 	e.Demoted = clean(e.Demoted)
 	e.Degraded = cleanStrings(e.Degraded, clean)
+	e.QualificationKind = QualificationKind(clean(string(e.QualificationKind)))
 	e.Weakened = cleanStrings(e.Weakened, clean)
 	e.ApprovalID = clean(e.ApprovalID)
 	e.Choices = cleanStrings(e.Choices, clean)
@@ -538,7 +539,7 @@ func (r *Renderer) draw(e Event) {
 func (r *Renderer) writePolicy(e Event) {
 	p := r.palette
 	switch {
-	case e.Severity == "hard":
+	case IsHardRule(e.Severity):
 		r.write("%s  ⛔ %s%s %s%s%s\n", p.Red, r.safe(e.Text), p.Reset,
 			p.Dim, r.safe(e.Rule), p.Reset)
 		r.write("      %sthis rule is never grantable; change the approach%s\n", p.Dim, p.Reset)

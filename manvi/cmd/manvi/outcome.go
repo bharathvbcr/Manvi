@@ -8,6 +8,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 // outcomeNotice is one thing worth saying about a finished turn.
@@ -16,8 +17,29 @@ import (
 // did, which is the distinction the faces render differently: a count is
 // information, a degradation is a warning.
 type outcomeNotice struct {
-	Text     string
-	Degraded []string
+	Text              string
+	Degraded          []string
+	QualificationKind ui.QualificationKind
+}
+
+// summaryQualificationKind returns the highest-severity QualificationKind
+// represented in o.QualifiedByKind. Hard rules outrank unexpected degradations,
+// which outrank grants. Only when a mode the user chose accounts for every
+// qualified call is the summary posture; one unclassified call leaves it empty.
+func summaryQualificationKind(o agent.Outcome) ui.QualificationKind {
+	if o.QualifiedByKind[agent.QualificationHardRule] > 0 {
+		return ui.QualificationHardRule
+	}
+	if o.QualifiedByKind[agent.QualificationDegraded] > 0 {
+		return ui.QualificationDegraded
+	}
+	if o.QualifiedByKind[agent.QualificationGrant] > 0 {
+		return ui.QualificationGrant
+	}
+	if o.QualifiedByKind[agent.QualificationPosture] > 0 && o.QualifiedByKind[agent.QualificationPosture] == o.Qualified {
+		return ui.QualificationPosture
+	}
+	return ""
 }
 
 // outcomeNotices is the single answer to "what should be said about this
@@ -315,9 +337,21 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 		})
 	}
 	if o.Qualified > 0 {
+		text := fmt.Sprintf("%d of %d tool call(s) were allowed but not on the rules alone",
+			o.Qualified, o.ToolCalls)
+		if hard := o.QualifiedByKind[agent.QualificationHardRule]; hard > 0 {
+			text += fmt.Sprintf("; %d went against a hard rule, which is never grantable", hard)
+		}
+		if o.HardRulesOff > 0 {
+			some, them := "", "these calls"
+			if o.HardRulesOff < o.Qualified {
+				some, them = fmt.Sprintf(" for %d of them", o.HardRulesOff), "those"
+			}
+			text += "; hard rules were off" + some + ", so Manvi did not check whether one would have refused " + them
+		}
 		out = append(out, outcomeNotice{
-			Text: fmt.Sprintf("%d of %d tool call(s) were allowed but not on the rules alone",
-				o.Qualified, o.ToolCalls),
+			Text:              text,
+			QualificationKind: summaryQualificationKind(o),
 		})
 	}
 	if o.Repeated > 0 || o.Stalled > 0 {

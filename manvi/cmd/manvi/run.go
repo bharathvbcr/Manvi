@@ -446,6 +446,7 @@ func runHeadlessOpts(out, notes io.Writer, reg *flags.Registry, opts runOptions)
 		sink.Emit(ui.Event{
 			Kind: ui.KindReport, At: time.Now().UTC(),
 			Text: n.Text, Degraded: n.Degraded,
+			QualificationKind: n.QualificationKind,
 		})
 		if len(n.Degraded) > 0 {
 			_, _ = fmt.Fprintf(notes, "manvi: %s\n", n.Text)

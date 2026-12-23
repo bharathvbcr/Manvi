@@ -230,7 +230,7 @@ func (e *Entry) Status() StatusKind {
 	case ui.KindError:
 		return StatusBlock
 	case ui.KindPolicy:
-		if ev.Severity == "hard" {
+		if ui.IsHardRule(ev.Severity) {
 			return StatusBlock
 		}
 		return StatusWarn
@@ -794,8 +794,13 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 				addWrapped(omittedMarker(rest), th.Subtle())
 			}
 		}
-		if ev.Severity == "hard" {
-			addWrapped(neverGrantable, th.Subtle())
+		if ui.IsHardRule(ev.Severity) {
+			label := neverGrantable
+			if ev.Demoted != "" {
+				// It ran, so there is no approach left to change.
+				label = hardDenyLabel
+			}
+			addWrapped(label, th.Subtle())
 		}
 
 	case ui.KindApproval:
@@ -886,9 +891,10 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 	}
 	if deg := visibleDegraded(ev); len(deg) > 0 {
 		// Printing nothing here is what would make an unexamined result look
-		// examined, so it is never hidden. A folded notice, report or rule-less
-		// decision states how many checks did not run; unfolding names each.
-		folds := ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport || ev.Kind == ui.KindPolicy && ev.Rule == ""
+		// examined, so it is never hidden. A folded notice, report, policy
+		// decision, or tool result states how many checks did not run;
+		// unfolding names each.
+		folds := ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport || ev.Kind == ui.KindPolicy || ev.Kind == ui.KindToolResult
 		if folds && e.Folded && verboseDegraded(deg) {
 			unit := "caveats"
 			if len(deg) == 1 {

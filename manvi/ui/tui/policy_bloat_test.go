@@ -501,3 +501,276 @@ func TestInspectorStepsSkipsRoutinePostureAndInfoWrapsUnrun(t *testing.T) {
 		}
 	}
 }
+
+func TestYoloDemotedHardSyntaxOpacityStaysVisibleAndNeverGrantable(t *testing.T) {
+	th := unicodeDark()
+	s := NewScrollback()
+	s.StackWork = true
+
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		return b
+	}
+
+	const yoloHardDemoted = "policy.hard_rules=false (harness.posture=yolo)"
+	const heredocReason = "command contains a heredoc whose body cannot be statically verified"
+	const hardDenialReason = "awk is handed a path outside the repository"
+
+	logEvents := []session.Event{
+		{Type: session.ToolCall, Data: mustJSON(session.ToolCallData{ID: "c1", Name: "devcouncil_exec_command", Arguments: json.RawMessage(`{"command":"cat <<'EOF'\nhi\nEOF"}`)})},
+		{Type: session.PolicyQualified, Data: mustJSON(session.QualificationData{
+			ToolCallID:        "c1",
+			Tool:              "devcouncil_exec_command",
+			Rule:              "command.heredoc",
+			Severity:          "hard",
+			Reason:            heredocReason,
+			Demoted:           yoloHardDemoted,
+			Degraded:          []string{"policy.hard_rules.disabled"},
+			QualificationKind: ui.QualificationHardRule,
+		})},
+		{Type: session.ToolResult, Data: mustJSON(session.ToolResultData{ToolCallID: "c1", Text: "exit code 0 (took 5ms)\nhi"})},
+
+		{Type: session.ToolCall, Data: mustJSON(session.ToolCallData{ID: "c2", Name: "devcouncil_exec_command", Arguments: json.RawMessage(`{"command":"awk '/foo/'"}`)})},
+		{Type: session.PolicyDenied, Data: mustJSON(session.DenialData{
+			ToolCallID: "c2",
+			Tool:       "devcouncil_exec_command",
+			Rule:       "command.operand.unverifiable",
+			Severity:   "hard",
+			Reason:     hardDenialReason,
+		})},
+		{Type: session.ToolResult, Data: mustJSON(session.ToolResultData{ToolCallID: "c2", IsError: true, Text: hardDenialReason})},
+	}
+
+	v := NewAgentView("S1", "session")
+	v.Apply(ui.Event{Kind: ui.KindSessionStart, Posture: flags.PostureYolo, Model: "claude-sonnet"})
+	v.Apply(ui.Event{Kind: ui.KindTurnStart, Text: "run script"})
+	s.Append(ui.Event{Kind: ui.KindTurnStart, Text: "run script"})
+	for _, se := range logEvents {
+		for _, ev := range ui.Project(se) {
+			s.Append(ev)
+			v.Apply(ev)
+		}
+	}
+	s.Append(ui.Event{Kind: ui.KindText, Text: "Done."})
+
+	// Neither the call yolo let through nor the refused one is routine: both keep
+	// their row, and both say that no grant clears the rule.
+	collapsed := strings.Join(renderAllRows(s, th, 100), "\n")
+	for _, want := range []string{"command.heredoc (hard)", "command.operand.unverifiable (hard)"} {
+		if !strings.Contains(collapsed, want) {
+			t.Errorf("collapsed transcript lost %q:\n%s", want, collapsed)
+		}
+	}
+	if got := strings.Count(collapsed, hardDenyLabel); got != 2 {
+		t.Errorf("collapsed transcript says %q %d times, want 2:\n%s", hardDenyLabel, got, collapsed)
+	}
+
+	// Unfolded, the allowed call also says what let it through, and no longer
+	// asks for another approach: it ran.
+	for _, e := range s.entries {
+		if e.Event.Kind != ui.KindPolicy || e.Event.Rule != "command.heredoc" {
+			continue
+		}
+		e.Folded = false
+		e.Invalidate()
+		open := strings.Join(strings.Fields(strings.Join(rowsOf(e, th, 100), " ")), " ")
+		if !strings.Contains(open, hardDenyLabel) || !strings.Contains(open, "allowed by "+yoloHardDemoted) || strings.Contains(open, "change the approach") {
+			t.Errorf("unfolded: %s", open)
+		}
+	}
+
+	ins := NewInspector()
+	ins.Open = true
+	ins.Tab = TabSteps
+	stepsRect := render.Rect{X: 0, Y: 0, W: 70, H: 20}
+	stepsBuf := render.NewBuffer(70, 20)
+	ins.Draw(stepsBuf, stepsRect, th, v, true)
+	stepsFrame := rectString(stepsBuf, stepsRect)
+	for _, want := range []string{"command.heredoc", "command.operand.unverifiable"} {
+		if !strings.Contains(stepsFrame, want) {
+			t.Errorf("Inspector Steps lost %q:\n%s", want, stepsFrame)
+		}
+	}
+}
+
+func TestQuietModeHidesPostureOnlyQualificationReportsOnly(t *testing.T) {
+	th := unicodeDark()
+	s := NewScrollback()
+	s.Verbosity = VerbosityQuiet
+
+	s.Append(ui.Event{
+		Kind:              ui.KindReport,
+		Text:              "2 of 2 tool call(s) were allowed but not on the rules alone",
+		QualificationKind: ui.QualificationPosture,
+	})
+	s.Append(ui.Event{
+		Kind:              ui.KindReport,
+		Text:              "1 of 2 tool call(s) were allowed via grant",
+		QualificationKind: ui.QualificationGrant,
+	})
+	s.Append(ui.Event{
+		Kind:              ui.KindReport,
+		Text:              "1 of 2 tool call(s) were allowed with degraded checks",
+		QualificationKind: ui.QualificationDegraded,
+	})
+
+	quietOut := strings.Join(renderAllRows(s, th, 100), "\n")
+	if strings.Contains(quietOut, "2 of 2 tool call(s)") {
+		t.Fatalf("VerbosityQuiet showed posture-only qualification report:\n%s", quietOut)
+	}
+	for _, want := range []string{"allowed via grant", "allowed with degraded checks"} {
+		if !strings.Contains(quietOut, want) {
+			t.Fatalf("VerbosityQuiet hid non-posture report %q:\n%s", want, quietOut)
+		}
+	}
+
+	s.SetVerbosity(VerbosityVerbose)
+	verboseOut := strings.Join(renderAllRows(s, th, 100), "\n")
+	if !strings.Contains(verboseOut, "2 of 2 tool call(s)") {
+		t.Fatalf("VerbosityVerbose did not reveal posture-only qualification report:\n%s", verboseOut)
+	}
+}
+
+func TestRuleBearingPolicyAndToolResultFoldVerboseDegradedCaveats(t *testing.T) {
+	th := unicodeDark()
+	s := NewScrollback()
+	s.StackWork = true
+
+	caveats := []string{
+		"code graph answer truncated",
+		"code graph walk incomplete",
+		"code graph index is stale",
+	}
+
+	s.Append(ui.Event{Kind: ui.KindTurnStart, Text: "audit"})
+	s.Append(ui.Event{Kind: ui.KindToolStart, CallID: "c1", Tool: "devcouncil_verify_task"})
+	s.Append(ui.Event{
+		Kind:              ui.KindPolicy,
+		CallID:            "c1",
+		Rule:              "verify.check",
+		Severity:          "soft",
+		Text:              "verification degraded",
+		Degraded:          caveats,
+		QualificationKind: ui.QualificationDegraded,
+	})
+	s.Append(ui.Event{
+		Kind:     ui.KindToolResult,
+		CallID:   "c1",
+		Tool:     "devcouncil_verify_task",
+		Text:     "",
+		Degraded: caveats,
+	})
+	s.Append(ui.Event{Kind: ui.KindText, Text: "Done."})
+
+	collapsed := strings.Join(renderAllRows(s, th, 100), "\n")
+	if c := strings.Count(collapsed, "checks that did not run: 3 caveats"); c < 2 {
+		t.Fatalf("expected both folded rule-bearing KindPolicy and KindToolResult to fold 3 caveats, got count=%d:\n%s", c, collapsed)
+	}
+	for _, c := range caveats {
+		if strings.Contains(collapsed, c) {
+			t.Fatalf("collapsed transcript dumped raw caveat %q:\n%s", c, collapsed)
+		}
+	}
+
+	// Both entries must be foldable and expand to show all caveats on ToggleFold.
+	for _, kind := range []ui.Kind{ui.KindPolicy, ui.KindToolResult} {
+		idx := -1
+		for i, e := range s.entries {
+			if e.Event.Kind == kind {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			t.Fatalf("missing %s entry", kind)
+		}
+		s.selected = idx
+		s.selectedHeader = false
+		if !s.ToggleFold() {
+			t.Fatalf("%s entry with verbose degraded caveats should be foldable", kind)
+		}
+		unfolded := strings.Join(rowsOf(s.entries[idx], th, 100), "\n")
+		for _, c := range caveats {
+			if !strings.Contains(unfolded, c) {
+				t.Fatalf("unfolded %s missing caveat %q:\n%s", kind, c, unfolded)
+			}
+		}
+	}
+}
+
+func TestInspectorInfoAndDashboardPreviewBoundUnrunChecks(t *testing.T) {
+	v := NewAgentView("S1", "session")
+	v.Apply(ui.Event{
+		Kind:    ui.KindSessionStart,
+		Posture: flags.PostureYolo,
+		Model:   "claude-sonnet",
+		Degraded: []string{
+			"policy.hard_rules.disabled",
+			"code graph index is stale",
+			"code graph index is stale",
+			"code graph walk incomplete",
+			"secret_scan unavailable",
+			"repo map unavailable",
+			"verify_task skipped",
+		},
+	})
+	v.Apply(ui.Event{
+		Kind:         ui.KindUsage,
+		InputTokens:  1200,
+		OutputTokens: 400,
+		Text:         "claude-sonnet: $0.02",
+	})
+	v.PushApproval(&ApprovalCard{
+		Request: ui.Request{
+			ID:       "A-1",
+			Rule:     "scope.unplanned",
+			Severity: "soft",
+			Path:     "main.go",
+			Reason:   "outside plan",
+		},
+	})
+
+	th := unicodeDark()
+
+	// Inspector Info must cap to 2 concise items + "+3 more" and keep Last Turn Usage visible.
+	ins := NewInspector()
+	ins.Open = true
+	ins.Tab = TabInfo
+	infoRect := render.Rect{X: 0, Y: 0, W: 44, H: 20}
+	infoBuf := render.NewBuffer(44, 20)
+	ins.Draw(infoBuf, infoRect, th, v, true)
+	infoFrame := rectString(infoBuf, infoRect)
+	infoNorm := strings.Join(strings.Fields(strings.ReplaceAll(infoFrame, "│", " ")), " ")
+	for _, want := range []string{"code graph index is stale", "code graph walk incomplete", "+3 more", "Last Turn Usage"} {
+		if !strings.Contains(infoNorm, want) {
+			t.Fatalf("Inspector Info missing %q:\n%s", want, infoFrame)
+		}
+	}
+	for _, hidden := range []string{"secret_scan unavailable", "repo map unavailable", "verify_task skipped"} {
+		if strings.Contains(infoNorm, hidden) {
+			t.Fatalf("Inspector Info leaked uncapped caveat %q:\n%s", hidden, infoFrame)
+		}
+	}
+
+	// Dashboard preview must also cap to 2 concise items + "+3 more" and keep Pending Approval visible.
+	var dash Dashboard
+	dashW := dashboardMinSplitWidth + 20
+	dashRect := render.Rect{X: 0, Y: 0, W: dashW, H: 18}
+	dashBuf := render.NewBuffer(dashW, 18)
+	dash.Draw(dashBuf, dashRect, th, []*AgentView{v}, "S1", 0, false)
+	dashFrame := rectString(dashBuf, dashRect)
+	dashNorm := strings.Join(strings.Fields(strings.ReplaceAll(dashFrame, "│", " ")), " ")
+	for _, want := range []string{"code graph index is stale", "code graph walk incomplete", "+3 more", "Pending Approval"} {
+		if !strings.Contains(dashNorm, want) {
+			t.Fatalf("Dashboard preview missing %q:\n%s", want, dashFrame)
+		}
+	}
+	for _, hidden := range []string{"secret_scan unavailable", "repo map unavailable", "verify_task skipped"} {
+		if strings.Contains(dashNorm, hidden) {
+			t.Fatalf("Dashboard preview leaked uncapped caveat %q:\n%s", hidden, dashFrame)
+		}
+	}
+}

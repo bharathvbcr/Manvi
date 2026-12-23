@@ -1220,8 +1220,8 @@ func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *
 	if st.Grants > 0 {
 		lines = append(lines, render.Styled(fmt.Sprintf("Overrides: %d human grant(s)", st.Grants), th.Status(StatusGranted)))
 	}
-	if deg := beyondPostureDegraded(st.Posture, st.Degraded); len(deg) > 0 {
-		lines = append(lines, render.WrapText("Unrun checks: "+strings.Join(deg, ", "), wrapW, th.Status(StatusDegraded))...)
+	if summary := summarizeDegraded(beyondPostureDegraded(st.Posture, st.Degraded), 2); summary != "" {
+		lines = append(lines, render.WrapText("Unrun checks: "+summary, wrapW, th.Status(StatusDegraded))...)
 	}
 
 	// Latest usage cost breakdown from transcript if present.

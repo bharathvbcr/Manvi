@@ -69,10 +69,11 @@ type Event struct {
     Grantable  bool     `json:"grantable,omitempty"`
     GrantID    string   `json:"grant_id,omitempty"`
     GrantedBy  string   `json:"granted_by,omitempty"`
-    Demoted    string   `json:"demoted,omitempty"`
-    Degraded   []string `json:"degraded,omitempty"`
-    Weakened   []string `json:"weakened,omitempty"`
-    ApprovalID string   `json:"approval_id,omitempty"`
+    Demoted           string            `json:"demoted,omitempty"`
+    Degraded          []string          `json:"degraded,omitempty"`
+    QualificationKind QualificationKind `json:"qualification_kind,omitempty"` // "posture", "grant", "degraded" or "hard_rule"; absent when not classified
+    Weakened          []string          `json:"weakened,omitempty"`
+    ApprovalID        string            `json:"approval_id,omitempty"`
     // Set on approval.request when the request is a question.
     Choices     []string `json:"choices,omitempty"`
     MultiSelect bool     `json:"multi_select,omitempty"`

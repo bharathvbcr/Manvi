@@ -57,6 +57,13 @@ func isRoutineIndexReport(ev ui.Event) bool {
 	return strings.HasPrefix(ev.Text, "repository index current")
 }
 
+// isRoutineQualificationReport reports whether ev is a posture-only end-of-turn
+// qualification report that can be suppressed in Quiet mode: every call in it was
+// allowed by a mode the user chose. Verbose mode shows it.
+func isRoutineQualificationReport(ev ui.Event) bool {
+	return !isNonSuppressible(ev) && ev.Kind == ui.KindReport && ev.QualificationKind == ui.QualificationPosture
+}
+
 const (
 	provenanceReplayMid    = " replayed without their reasoning: "
 	provenanceReplaySuffix = " has no way to carry its own back"
@@ -423,7 +430,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 	}
 	idx := len(s.entries)
 	if !isNonSuppressible(ev) {
-		if isRoutineIndexReport(ev) {
+		if isRoutineIndexReport(ev) || isRoutineQualificationReport(ev) {
 			e.quietHidden = true
 		} else if model, ok := sameTargetProvenanceModel(ev); ok {
 			if s.seenProvenance == nil {
@@ -794,8 +801,9 @@ func foldable(ev ui.Event) bool {
 		return true
 	case ui.KindToolResult:
 		// Whatever it printed: a result is drawn as one row, so even a single
-		// line of output can be more than the row shows.
-		return strings.TrimSpace(ev.Text) != ""
+		// line of output can be more than the row shows. A result with verbose
+		// degraded caveats is also foldable so those caveats collapse to a count.
+		return strings.TrimSpace(ev.Text) != "" || verboseDegraded(visibleDegraded(ev))
 	case ui.KindText, ui.KindTurnStart:
 		return strings.Contains(ev.Text, "\n") || len(ev.Text) > 200
 	case ui.KindNotice, ui.KindReport:
