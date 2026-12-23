@@ -585,10 +585,10 @@ func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
 			return nil
 		}
 		if v.QueuePaused() {
-			a.setNotice("queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusInfo)
+			a.emitNotice(TopicQueuePaused, "queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusInfo)
 			return nil
 		}
-		a.setNotice(itoa(len(v.queued))+" queued — /queue send, /queue edit, or /queue clear", StatusInfo)
+		a.emitNotice(TopicQueueStatus, itoa(len(v.queued))+" queued — /queue send, /queue edit, or /queue clear", StatusInfo)
 		return nil
 
 	default:

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -60,8 +61,8 @@ type turnSurface struct {
 
 // newTurnLoop builds the agent loop for one turn of any face via the shared
 // harnessrun.NewTurnLoop owner.
-func newTurnLoop(face turnFace, deps turnDeps) (*agent.Loop, error) {
-	return harnessrun.NewTurnLoop(harnessrun.TurnFace{
+func newTurnLoop(ctx context.Context, face turnFace, deps turnDeps) (*agent.Loop, error) {
+	return harnessrun.NewTurnLoop(ctx, harnessrun.TurnFace{
 		MaxTokens:      face.maxTokens,
 		MaxSteps:       face.maxSteps,
 		ReadOnly:       face.readOnly,

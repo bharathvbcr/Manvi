@@ -185,7 +185,7 @@ func TestPRReviewEgressScrubsAllResultSurfacesAndPersistedRecord(t *testing.T) {
 	}
 	signerRoot := t.TempDir()
 	signerDir := filepath.Join(signerRoot, ".devcouncil")
-	if err := os.MkdirAll(signerDir, 0o755); err != nil {
+	if err := os.MkdirAll(signerDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(signerDir, "review_signers.json"), []byte(`{"signers":[`+signerLine+`]}`), 0o600); err != nil {

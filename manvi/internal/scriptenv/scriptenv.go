@@ -38,6 +38,11 @@ var Names = []string{
 	"MANVI_CONSUMER_DISPATCH_TOKEN",
 	"MANVI_RUN_ATTEMPT",
 	"MANVI_RUN_ID",
+	// check-consumers.sh: the sibling checkouts it builds against this tree.
+	"MANVI_CONSUMER_DEVCOUNCIL",
+	"MANVI_CONSUMER_GITPULSE",
+	// coherence-replay-ci.sh: this checkout, for forge-sched's replay script.
+	"MANVI_DIR",
 
 	// Read by the module itself (TestEveryVariableTheModuleReadsIsAcceptedByTheRegistry
 	// finds each read). Undeclared, setting one stopped Manvi at startup: Waylode
@@ -62,6 +67,15 @@ var Names = []string{
 	"MANVI_CLAUDE_HOME",                       // codingagent/claude_seat.go
 	"MANVI_PROXY_BRIDGE_SHA256",               // sandbox/container_bridge.go
 	"MANVI_CRED_BROKER_FD_ONLY",               // credentials/brokersource_unix.go
+	"MANVI_ALLOW_UNLOCKED_CREDENTIALS",        // credentials/credentials.go
+	"MANVI_BWRAP_PATH",                        // sandbox/policy.go
+	"MANVI_PASTA_PATH",                        // sandbox/policy.go
+	"MANVI_RELAY_URL",                         // cmd/manvi-review-worker/main.go
+	"MANVI_RELAY_WORKER_SECRET",               // cmd/manvi-review-worker/main.go
+	"MANVI_MIRROR_ROOT",                       // cmd/manvi-review-worker/main.go
+	"MANVI_GIT_CLONE_BASE_URL",                // cmd/manvi-review-worker/main.go
+	"MANVI_GRAPHICS",                          // ui/term/terminal.go
+	"MANVI_GRAPHICS_PASSTHROUGH",              // ui/term/terminal.go
 }
 
 func init() {

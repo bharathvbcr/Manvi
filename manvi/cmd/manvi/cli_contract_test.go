@@ -49,7 +49,7 @@ func TestCLIVersionSchemaMatchesGoTypeAndRealOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	if os.Getenv("MANVI_UPDATE_CONTRACT") == "1" {
-		if err := os.WriteFile(cliVersionSchemaPath, want, 0o644); err != nil {
+		if err := os.WriteFile(cliVersionSchemaPath, want, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -98,7 +98,7 @@ func TestCLIUseSchemaMatchesGoTypeAndRealOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	if os.Getenv("MANVI_UPDATE_CONTRACT") == "1" {
-		if err := os.WriteFile(cliUseSchemaPath, want, 0o644); err != nil {
+		if err := os.WriteFile(cliUseSchemaPath, want, 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}

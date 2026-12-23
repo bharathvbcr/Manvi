@@ -525,9 +525,10 @@ func ComputeNoiseFloor(nRepeats, nTasks int, harnesses []HarnessSummaryStats) *N
 			continue
 		}
 		rates = append(rates, *h.PassRateCI.Mean)
-		if h.Harness == "manvi" {
+		switch h.Harness {
+		case "manvi":
 			baselineP = *h.PassRateCI.Mean
-		} else if h.Harness == "manvi-cli" {
+		case "manvi-cli":
 			manviCLIP = *h.PassRateCI.Mean
 		}
 	}

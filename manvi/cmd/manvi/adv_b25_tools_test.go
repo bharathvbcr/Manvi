@@ -333,7 +333,7 @@ func TestAdvB25ToolsBrokenStdoutIsNotZero(t *testing.T) {
 
 // The help's 'manvi tool' exit section, the docs section and the code agree.
 func TestAdvB25ToolsHelpAndDocsExitSectionsMatch(t *testing.T) {
-	_, helpBlock, ok := strings.Cut(usage, "Exit status of 'manvi tool")
+	_, helpBlock, ok := strings.Cut(usage(), "Exit status of 'manvi tool")
 	if !ok {
 		t.Fatal("no help section")
 	}

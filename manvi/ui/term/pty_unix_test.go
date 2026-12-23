@@ -499,7 +499,11 @@ func TestSuspendHandsTheTerminalBackAndTakesItAgain(t *testing.T) {
 	if err := term.Start(Options{AltScreen: true, Mouse: true, BracketedPaste: true}); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { term.Stop() })
+	t.Cleanup(func() {
+		if err := term.Stop(); err != nil {
+			t.Errorf("restoring the terminal: %v", err)
+		}
+	})
 
 	raw := termiosOf(t, slave)
 	if raw.Lflag&syscall.ECHO != 0 {

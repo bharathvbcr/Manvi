@@ -449,7 +449,7 @@ func assignPRLearningsLine(e *prLearningEntry, seen map[string]bool, line string
 	}
 	val, err := parsePRLearningsScalar(raw)
 	if err != nil {
-		return fmt.Errorf("%s: %v", key, err)
+		return fmt.Errorf("%s: %w", key, err)
 	}
 	switch key {
 	case "id":
@@ -490,7 +490,7 @@ func parsePRLearningsScalar(raw string) (string, error) {
 		}
 		v, err := strconv.Unquote(raw)
 		if err != nil {
-			return "", fmt.Errorf("double-quoted value: %v", err)
+			return "", fmt.Errorf("double-quoted value: %w", err)
 		}
 		return v, nil
 	case raw[0] == '\'':

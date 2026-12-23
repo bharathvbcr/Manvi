@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 func TestForgeStatusRefresherWarmsCacheAndStopsOnClose(t *testing.T) {
@@ -184,11 +186,11 @@ func TestForgeStatusRefresherExponentialBackoffAndReset(t *testing.T) {
 func TestForgeStatusRefresherStrictOptInAndBinaryValidation(t *testing.T) {
 	root := t.TempDir()
 	validBin := filepath.Join(t.TempDir(), "forge-route")
-	if err := os.WriteFile(validBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := execfiletest.WriteFile(validBin, []byte("#!/bin/sh\nexit 0\n")); err != nil {
 		t.Fatal(err)
 	}
 	inRepoBin := filepath.Join(root, "forge-route")
-	if err := os.WriteFile(inRepoBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	if err := execfiletest.WriteFile(inRepoBin, []byte("#!/bin/sh\nexit 0\n")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -236,7 +238,7 @@ func TestForgeStatusRefresherStrictOptInAndBinaryValidation(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), "probed")
 		script := "#!/bin/sh\necho \"$*\" > " + marker + "\nexit 0\n"
 		probeBin := filepath.Join(t.TempDir(), "forge-route")
-		if err := os.WriteFile(probeBin, []byte(script), 0o755); err != nil {
+		if err := execfiletest.WriteFile(probeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")

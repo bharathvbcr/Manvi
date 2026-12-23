@@ -43,7 +43,7 @@ func TestProvisionWorktreeUsesRelativeGitdirOnGit248Plus(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	repo := filepath.Join(tmp, "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
+	if err := os.MkdirAll(repo, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	run := func(dir string, args ...string) {
@@ -57,7 +57,7 @@ func TestProvisionWorktreeUsesRelativeGitdirOnGit248Plus(t *testing.T) {
 	run(repo, "init", "-q")
 	run(repo, "config", "user.name", "Test")
 	run(repo, "config", "user.email", "test@example.com")
-	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hello\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	run(repo, "add", "README.md")

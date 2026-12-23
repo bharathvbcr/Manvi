@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -33,6 +34,33 @@ const (
 var ErrSpendBreakerTripped = errors.New("spend_breaker_tripped")
 
 var spendSessionSeq atomic.Uint64
+
+// startHome is the home folder the process started with.
+var startHome, _ = os.UserHomeDir()
+
+// inTestWithRealHome reports a `go test` binary that would use the Waylode
+// folder of whoever runs it. The tests price steps at will, so one that named no
+// folder of its own wrote fake spend into the real journal, and read the real
+// limits. Such a test records nothing and is held to no limit.
+func inTestWithRealHome(explicit bool) bool {
+	if explicit || !testing.Testing() {
+		return false
+	}
+	for _, key := range []string{"XDG_CONFIG_HOME", "XDG_STATE_HOME", "APPDATA"} {
+		if os.Getenv(key) != startEnv[key] {
+			return false
+		}
+	}
+	home, err := os.UserHomeDir()
+	return err == nil && home == startHome
+}
+
+// startEnv is what the other variables that move the default folder held then.
+var startEnv = map[string]string{
+	"XDG_CONFIG_HOME": os.Getenv("XDG_CONFIG_HOME"),
+	"XDG_STATE_HOME":  os.Getenv("XDG_STATE_HOME"),
+	"APPDATA":         os.Getenv("APPDATA"),
+}
 
 func nextManviSessionID() string {
 	for _, envKey := range []string{"WAYLODE_SESSION_ID", "MANVI_SESSION_ID"} {
@@ -180,30 +208,44 @@ func resolveSpendDirs(override string) (configDir, stateDir string, explicit boo
 	return configDir, stateDir, explicit, nil
 }
 
+// spendHomeDir is the home directory, or an error naming what could not be
+// resolved. A home that is set but blank is an error of its own: there is no
+// underlying one to report.
+func spendHomeDir(what string) (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve %s directory: %w", what, err)
+	}
+	if strings.TrimSpace(home) == "" {
+		return "", fmt.Errorf("cannot resolve %s directory: it is blank", what)
+	}
+	return home, nil
+}
+
 func platformWaylodeConfigDir() (string, error) {
 	switch runtime.GOOS {
 	case "darwin":
-		home, herr := os.UserHomeDir()
-		if herr != nil || strings.TrimSpace(home) == "" {
-			return "", fmt.Errorf("cannot resolve home directory: %v", herr)
+		home, err := spendHomeDir("home")
+		if err != nil {
+			return "", err
 		}
 		return filepath.Join(home, "Library", "Application Support", "Waylode"), nil
 	case "windows":
 		if appdata := strings.TrimSpace(os.Getenv("APPDATA")); appdata != "" && filepath.IsAbs(appdata) {
 			return filepath.Join(appdata, "Waylode"), nil
 		}
-		home, herr := os.UserHomeDir()
-		if herr != nil || strings.TrimSpace(home) == "" {
-			return "", fmt.Errorf("cannot resolve APPDATA/home directory: %v", herr)
+		home, err := spendHomeDir("APPDATA/home")
+		if err != nil {
+			return "", err
 		}
 		return filepath.Join(home, "AppData", "Roaming", "Waylode"), nil
 	default:
 		if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" && filepath.IsAbs(xdg) {
 			return filepath.Join(xdg, "waylode"), nil
 		}
-		home, herr := os.UserHomeDir()
-		if herr != nil || strings.TrimSpace(home) == "" {
-			return "", fmt.Errorf("cannot resolve XDG/home directory: %v", herr)
+		home, err := spendHomeDir("XDG/home")
+		if err != nil {
+			return "", err
 		}
 		return filepath.Join(home, ".config", "waylode"), nil
 	}
@@ -217,9 +259,9 @@ func platformWaylodeStateDir() (string, error) {
 		if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" && filepath.IsAbs(xdg) {
 			return filepath.Join(xdg, "waylode"), nil
 		}
-		home, herr := os.UserHomeDir()
-		if herr != nil || strings.TrimSpace(home) == "" {
-			return "", fmt.Errorf("cannot resolve XDG/home directory: %v", herr)
+		home, err := spendHomeDir("XDG/home")
+		if err != nil {
+			return "", err
 		}
 		return filepath.Join(home, ".local", "state", "waylode"), nil
 	}
@@ -268,7 +310,11 @@ func CheckSpendBreaker(configDirOverride, sessionID string) error {
 		}
 		// Default platform dir could not be resolved; fail closed so a broken
 		// environment cannot silently waive armed breakers.
-		return fmt.Errorf("%w: could not resolve Waylode config directory: %v", ErrSpendBreakerTripped, err)
+		return fmt.Errorf("%w: could not resolve Waylode config directory: %w", ErrSpendBreakerTripped, err)
+	}
+
+	if inTestWithRealHome(explicit) {
+		return nil
 	}
 
 	breakersPath := filepath.Join(configDir, spendBreakersFile)
@@ -458,6 +504,9 @@ func RecordSpendStep(
 	if err != nil {
 		return err
 	}
+	if inTestWithRealHome(explicit) {
+		return nil
+	}
 	if !explicit {
 		_, cerr := os.Stat(configDir)
 		_, serr := os.Stat(stateDir)
@@ -500,9 +549,10 @@ func RecordSpendStep(
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = f.Write(line)
-	return err
+	_, werr := f.Write(line)
+	// A close that fails can mean the line never reached the disk, and the
+	// breaker counts spend from this file.
+	return errors.Join(werr, f.Close())
 }
 
 func nonNegUint64(v int) uint64 {

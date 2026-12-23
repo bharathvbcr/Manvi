@@ -39,7 +39,7 @@ func TestBlockedNativeWriteCannotIgnoreCancellation(t *testing.T) {
 			t.Fatal("cancelled write returned success")
 		}
 	case <-time.After(safetyTimeout):
-		p.Close()
+		_ = p.Close()
 		<-returned
 		t.Fatal("blocked write ignored cancellation")
 	}
@@ -68,7 +68,7 @@ func pipedClient(t *testing.T, reply func(op string) string) (*Client, *[]string
 			}
 		}
 	}()
-	t.Cleanup(func() { respW.Close(); reqR.Close() })
+	t.Cleanup(func() { _ = respW.Close(); _ = reqR.Close() })
 	return c, &ops
 }
 

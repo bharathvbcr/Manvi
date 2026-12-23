@@ -78,6 +78,57 @@ func newTestApp() (*App, *stubHost) {
 	return a, host
 }
 
+// currentView is the active session. A test that needs one and has none ends
+// here, where the missing session is named, not at whatever it reads next.
+func currentView(t *testing.T, a *App) *AgentView {
+	t.Helper()
+	v := a.Current()
+	if v == nil {
+		t.Fatal("no session is active")
+	}
+	return v
+}
+
+// viewNamed is the session with this id.
+func viewNamed(t *testing.T, a *App, id string) *AgentView {
+	t.Helper()
+	v := a.viewByID(id)
+	if v == nil {
+		t.Fatalf("no session has the id %q", id)
+	}
+	return v
+}
+
+// currentCard is the approval card blocking the active session.
+func currentCard(t *testing.T, a *App) *ApprovalCard {
+	t.Helper()
+	c := currentView(t, a).Approval()
+	if c == nil {
+		t.Fatal("the active session has no approval card")
+	}
+	return c
+}
+
+// reasonEditor is the card's reason prompt, which exists only at that stage.
+func reasonEditor(t *testing.T, c *ApprovalCard) *Prompt {
+	t.Helper()
+	p := c.Prompt()
+	if p == nil {
+		t.Fatal("the approval card is not at its reason stage")
+	}
+	return p
+}
+
+// overlayQuery is the overlay's own query editor.
+func overlayQuery(t *testing.T, o *Overlay) *Prompt {
+	t.Helper()
+	q := o.Query()
+	if q == nil {
+		t.Fatal("the overlay has no query editor")
+	}
+	return q
+}
+
 // effectsOf runs a key and returns what it asked for.
 func key(a *App, binding string) []Effect { return a.Dispatch(ActionKey{Binding: binding}) }
 
@@ -515,7 +566,7 @@ func TestOverflowingTheHoldBufferIsReportedNotSilent(t *testing.T) {
 	}
 	a.Dispatch(ActionSessionAdded{ID: "S9", Title: "late"})
 
-	v := a.Current()
+	v := currentView(t, a)
 	if v.Scroll.Len() != maxHeld+1 {
 		t.Fatalf("%d entries, want %d held plus one report", v.Scroll.Len(), maxHeld)
 	}
@@ -537,7 +588,7 @@ func TestDashboardOpensAndSelects(t *testing.T) {
 	}
 	a.dashboard.Select(0)
 	key(a, "enter")
-	if a.mode != ModeSession || a.Current().ID != "S1" {
+	if a.mode != ModeSession || currentView(t, a).ID != "S1" {
 		t.Fatalf("opening from the dashboard landed on %v/%s", a.mode, a.Current().ID)
 	}
 }
@@ -607,7 +658,7 @@ func TestGrantsAndDegradedChecksAccumulateOnTheStatus(t *testing.T) {
 	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
 		Kind: ui.KindToolResult, Text: "verified", Degraded: []string{"secret_scan"},
 	}})
-	st := a.Current().Status
+	st := currentView(t, a).Status
 	if st.Grants != 1 {
 		t.Fatalf("grants = %d", st.Grants)
 	}
@@ -653,7 +704,7 @@ func TestFrameShowsTheStrictWarningPersistently(t *testing.T) {
 	// A banner in the transcript scrolls away; the fact does not stop being
 	// true when it does.
 	a, _ := newTestApp()
-	a.Current().Status.Posture = "dev"
+	currentView(t, a).Status.Posture = "dev"
 	rows := screen(a, 90, 24)
 	if !contains2(rows, "not a strict run") {
 		t.Fatalf("the strict warning is missing from the frame:\n%s", strings.Join(rows, "\n"))
@@ -672,7 +723,7 @@ func TestFrameNeverOverflowsItsWidth(t *testing.T) {
 	// Overflow wraps in the terminal, which shifts every row below it and
 	// desynchronises the painter's model of the screen.
 	a, _ := newTestApp()
-	a.Current().Status = Status{
+	currentView(t, a).Status = Status{
 		Posture: "dev", Model: "a-very-long-model-identifier-indeed",
 		TaskID: "TASK-0001", Grants: 3, Degraded: []string{"secret_scan", "diff_coverage"},
 	}
@@ -725,7 +776,7 @@ func TestClickSelectsTheEntryUnderIt(t *testing.T) {
 	b := render.NewBuffer(80, 20)
 	a.Draw(b)
 
-	sb := a.Current().Scroll
+	sb := currentView(t, a).Scroll
 	if sb.Viewport() == 0 {
 		t.Fatal("the transcript reported no geometry after a draw")
 	}
@@ -735,7 +786,7 @@ func TestClickSelectsTheEntryUnderIt(t *testing.T) {
 	// find that same entry's text on that row of the frame.
 	row := sb.view.Bottom() - 1
 	a.Dispatch(ActionClick{X: 4, Y: row})
-	if a.Current().Focus != CtxScrollback {
+	if currentView(t, a).Focus != CtxScrollback {
 		t.Fatal("clicking the transcript did not move focus to it")
 	}
 	selected := sb.Selected()
@@ -758,7 +809,7 @@ func TestClickIsNotFooledByPanesBetweenTheTranscriptAndTheComposer(t *testing.T)
 	// row off the top, and a queue pane takes rows off the bottom. A hit test
 	// that only knows about the composer treats those rows as transcript.
 	a, _ := newTestApp()
-	a.Current().Status.Posture = "dev"
+	currentView(t, a).Status.Posture = "dev"
 	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
 	for i := 0; i < 8; i++ {
 		a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{
@@ -772,21 +823,21 @@ func TestClickIsNotFooledByPanesBetweenTheTranscriptAndTheComposer(t *testing.T)
 
 	b := render.NewBuffer(80, 20)
 	a.Draw(b)
-	sb := a.Current().Scroll
+	sb := currentView(t, a).Scroll
 	if len(a.Current().Queued()) != 2 {
 		t.Fatalf("fixture did not queue: %v", a.Current().Queued())
 	}
 
 	// A row inside the queue pane is below the transcript and must not select.
 	queueRow := sb.view.Bottom()
-	a.Current().Focus = CtxPrompt
+	currentView(t, a).Focus = CtxPrompt
 	sb.SelectNone()
 	a.Dispatch(ActionClick{X: 4, Y: queueRow})
 	if sb.Selected() != nil {
 		t.Fatalf("a click on row %d (below the transcript, which ends at %d) selected an entry",
 			queueRow, sb.view.Bottom()-1)
 	}
-	if a.Current().Focus != CtxPrompt {
+	if currentView(t, a).Focus != CtxPrompt {
 		t.Fatal("a click outside the transcript moved focus into it")
 	}
 }
@@ -798,10 +849,10 @@ func TestClickBelowTheTranscriptFocusesTheComposer(t *testing.T) {
 	a.Draw(b)
 
 	a.Dispatch(ActionClick{X: 4, Y: 19})
-	if a.Current().Focus != CtxPrompt {
+	if currentView(t, a).Focus != CtxPrompt {
 		t.Fatal("clicking the composer area did not focus it")
 	}
-	if a.Current().Scroll.Selected() != nil {
+	if currentView(t, a).Scroll.Selected() != nil {
 		t.Fatal("focusing the composer left a transcript selection behind")
 	}
 }
@@ -822,7 +873,7 @@ func TestATransientNoticeNeverCoversTheStrictBanner(t *testing.T) {
 	// statement that this run's results are not strict, which has nowhere else
 	// to be read.
 	a, _ := newTestApp()
-	a.Current().Status.Posture = "dev"
+	currentView(t, a).Status.Posture = "dev"
 	a.setNotice("press again to quit", StatusInfo)
 
 	rows := screen(a, 110, 24)
@@ -876,7 +927,7 @@ func TestEveryApprovalOptionIsActuallyDrawn(t *testing.T) {
 	// of its answers invisible is worse than no control.
 	a, _ := newTestApp()
 	raiseApproval(a, true)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 
 	rows := cardFrame(t, a, 90, 40)
 	for i, opt := range card.options() {
@@ -921,7 +972,7 @@ func TestATruncatedCardSaysSoRatherThanHidingAnOption(t *testing.T) {
 	// truncation and disarms rather than clipping options silently.
 	a, _ := newTestApp()
 	raiseApproval(a, true)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 
 	b := render.NewBuffer(90, 8)
 	card.Draw(b, render.Rect{X: 0, Y: 0, W: 90, H: 8}, a.Theme, 0, false)
@@ -958,7 +1009,7 @@ func TestAStrayNoticeLandsInTheTranscriptNotJustOnTheBar(t *testing.T) {
 	a.Dispatch(ActionNotice{Text: "the grant ledger could not be written: read-only file system",
 		Status: StatusBlock})
 
-	v := a.Current()
+	v := currentView(t, a)
 	if v.Scroll.Len() != 1 {
 		t.Fatalf("%d transcript entries, want the notice", v.Scroll.Len())
 	}
@@ -1430,7 +1481,7 @@ func TestAutocompleteBackspacing(t *testing.T) {
 	}
 	key(a, "backspace")
 	key(a, "backspace")
-	if got := a.Current().Prompt.Value(); got != "/do" {
+	if got := currentView(t, a).Prompt.Value(); got != "/do" {
 		t.Fatalf("prompt = %q, want /do", got)
 	}
 	if a.overlay == nil || a.overlay.Empty() {
@@ -1481,10 +1532,10 @@ func TestPaletteArmsACommandThatTakesArguments(t *testing.T) {
 	if len(effects) != 0 {
 		t.Fatalf("the palette ran /allow with no reason: %#v", effects)
 	}
-	if got := a.Current().Prompt.Value(); got != "/allow " {
+	if got := currentView(t, a).Prompt.Value(); got != "/allow " {
 		t.Fatalf("prompt = %q, want /allow waiting for its arguments", got)
 	}
-	if a.Current().Focus != CtxPrompt {
+	if currentView(t, a).Focus != CtxPrompt {
 		t.Fatal("the composer was armed but focus was left elsewhere")
 	}
 	if notice, _ := a.Notice(); !strings.Contains(notice, "PATH") {
@@ -1516,7 +1567,7 @@ func TestPaletteDoesNotClobberADraft(t *testing.T) {
 	if effects := key(a, "enter"); len(effects) != 0 {
 		t.Fatalf("accepting produced %#v", effects)
 	}
-	if got := a.Current().Prompt.Value(); got != "half a thought" {
+	if got := currentView(t, a).Prompt.Value(); got != "half a thought" {
 		t.Fatalf("prompt = %q, want the draft untouched", got)
 	}
 	notice, kind := a.Notice()
@@ -1535,7 +1586,7 @@ func TestApprovalReasonEditorBackspaceAndEditing(t *testing.T) {
 	key(a, "backspace")
 	key(a, "backspace")
 	key(a, "backspace")
-	if got := a.Current().Approval().Prompt().Value(); got != "safe change " {
+	if got := reasonEditor(t, currentCard(t, a)).Value(); got != "safe change " {
 		t.Fatalf("reason prompt = %q, want 'safe change '", got)
 	}
 }
@@ -1552,12 +1603,12 @@ func TestBuiltinSlashCommands(t *testing.T) {
 
 	// /clear resets scrollback
 	addEntries(a, 3)
-	if a.Current().Scroll.Len() == 0 {
+	if currentView(t, a).Scroll.Len() == 0 {
 		t.Fatal("scrollback should have entries")
 	}
 	typeText(a, "/clear")
 	key(a, "enter")
-	if a.Current().Scroll.Len() != 0 {
+	if currentView(t, a).Scroll.Len() != 0 {
 		t.Fatal("/clear did not reset scrollback")
 	}
 
@@ -1615,7 +1666,7 @@ func TestUIAnsweredCommandsStillWorkDuringATurn(t *testing.T) {
 
 	typeText(a, "/clear")
 	key(a, "enter")
-	if a.Current().Scroll.Len() != 0 {
+	if currentView(t, a).Scroll.Len() != 0 {
 		t.Fatal("/clear was refused during a turn")
 	}
 }
@@ -1627,12 +1678,12 @@ func TestTheCommandRefusalNamesEveryHostCommand(t *testing.T) {
 	a, host := newTestApp()
 	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
 	for _, spec := range host.Commands() {
-		a.Current().Prompt.Clear()
+		currentView(t, a).Prompt.Clear()
 		typeText(a, "/"+spec.Name)
 		// Arm the composer first for the ones that take arguments, so what is
 		// being tested is the busy guard and not the missing argument.
 		if spec.Args != "" {
-			a.Current().Prompt.SetValue("/" + spec.Name + " x")
+			currentView(t, a).Prompt.SetValue("/" + spec.Name + " x")
 		}
 		if effects := key(a, "enter"); len(effects) != 0 {
 			t.Errorf("/%s started a turn while one was running: %#v", spec.Name, effects)
@@ -1674,7 +1725,7 @@ func TestCancelledTurnPausesQueueAndRecordsNotice(t *testing.T) {
 		t.Fatalf("active-session queue-paused toast should be suppressed, got %q (%v)", notice, kind)
 	}
 	frame := bufferString(drawAt(a, 100, 30))
-	if !strings.Contains(frame, "queue paused — /queue send, /queue edit, or /queue clear") {
+	if !strings.Contains(frame, "queue paused: /queue send|edit|clear") {
 		t.Fatalf("expected paused queue header in rendered frame:\n%s", frame)
 	}
 

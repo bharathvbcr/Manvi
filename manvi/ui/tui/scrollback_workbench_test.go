@@ -184,7 +184,7 @@ func TestExpandedCapsuleFirstEntryUnfoldAndSingleRowHighlight(t *testing.T) {
 
 func TestExpandedCapsuleFirstEntryDoubleClickUnfolds(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 	v.Scroll.StackWork = true
 	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindTurnStart, Text: "inspect"}})
 	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindReasoning, Text: "line1\nline2\nline3"}})
