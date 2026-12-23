@@ -4,5 +4,5 @@
     "waylode",
     "serve"
   ],
-  "summary": "Waylode can move a worktree (`git worktree move <from> <to>`), repair worktrees (`git worktree repair [<path>…]`) and clear the stash (`git stash clear`) with Manvi installed. All three are allowed only as `host_argv`, without options; the same commands from an agent are still refused. Only a linked worktree of the repository that asks is moved, to a place where nothing is yet, and a repair that would change another repository's worktree is refused."
+  "summary": "Waylode can move a worktree (`git worktree move <from> <to>`), repair worktrees (`git worktree repair [<path>…]`), clear the stash (`git stash clear`) and put a saved stash entry back on the list (`git stash store -m <message> <commit id>`) with Manvi installed. All of them are allowed only as `host_argv`, in exactly these forms; the same commands from an agent are still refused. Only a linked worktree of the repository that asks is moved, to a place where nothing is yet, and a repair that would change another repository's worktree is refused."
 }

@@ -92,6 +92,7 @@ func TestAHostCommandIsAllowedOnlyWhenMarked(t *testing.T) {
 		{"am", "--continue"},
 		{"am", "--skip"},
 		{"stash", "clear"},
+		{"stash", "store", "-m", "On main: it's $(half) done", hostTestOID},
 	} {
 		p := marked(root, argv...)
 		d := judgeCommand(t, host, p)
@@ -113,6 +114,14 @@ func TestAMarkerThatDoesNotFitChangesNothing(t *testing.T) {
 		marked(root, "stash", "clear", "stash@{0}"),
 		marked(root, "stash", "clear", "--"),
 		marked(root, "-c", "core.hooksPath=/dev/null", "stash", "clear"),
+		marked(root, "stash", "store", hostTestOID),
+		marked(root, "stash", "store", "-q", "-m", "x", hostTestOID),
+		marked(root, "stash", "store", hostTestOID, "-m", "x"),
+		marked(root, "stash", "store", "-m", "x", hostTestOID, hostTestOID2),
+		marked(root, "stash", "store", "-m", "x", hostTestOID[:12]),
+		marked(root, "stash", "store", "-m", "x", "stash@{0}"),
+		marked(root, "stash", "store", "-m", "x", "main"),
+		marked(root, "-c", "core.hooksPath=/dev/null", "stash", "store", "-m", "x", hostTestOID),
 		marked(root, "worktree", "move", "--force", "/tmp/x", "/tmp/y"),
 		marked(root, "worktree", "move", "/tmp/x"),
 		marked(root, "worktree", "move", "x", "y"),
@@ -138,6 +147,8 @@ func TestAMarkerThatDoesNotFitChangesNothing(t *testing.T) {
 		{Command: "GIT_COMMON_DIR=/x git worktree repair", Root: root, HostArgv: []string{"git", "worktree", "repair"}},
 		{Command: "git stash clear; git stash clear", Root: root, HostArgv: []string{"git", "stash", "clear"}},
 		{Command: "git stash clear", HostArgv: []string{"git", "stash", "clear"}},
+		{Command: "GIT_DIR=/x git stash store -m x " + hostTestOID, Root: root, HostArgv: []string{"git", "stash", "store", "-m", "x", hostTestOID}},
+		{Command: "git stash store -m x " + hostTestOID, Root: root, HostArgv: []string{"git", "stash", "store", "-m", "x", hostTestOID2}},
 		{Command: "sh -c 'git stash create'", Root: root, HostArgv: []string{"git", "stash", "create"}},
 		{Command: "git stash create", Root: root, HostArgv: []string{"git stash create"}},
 		{Command: "git stash create", HostArgv: []string{"git", "stash", "create"}},
