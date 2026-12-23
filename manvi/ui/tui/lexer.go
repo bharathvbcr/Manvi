@@ -3,6 +3,7 @@ package tui
 import (
 	"path/filepath"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -78,175 +79,181 @@ func wordSet(words ...string) map[string]bool {
 	return m
 }
 
-var langSpecs = map[string]*langSpec{
-	"go": {
-		keywords: wordSet(
-			"break", "case", "chan", "const", "continue", "default", "defer",
-			"else", "fallthrough", "for", "func", "go", "goto", "if", "import",
-			"interface", "map", "package", "range", "return", "select", "struct",
-			"switch", "type", "var", "true", "false", "nil", "iota",
-		),
-		slashComment: true,
-		blockComment: true,
-		backtickRaw:  true,
-		charLiteral:  true,
-	},
-	"python": {
-		keywords: wordSet(
-			"False", "None", "True", "and", "as", "assert", "async", "await",
-			"break", "class", "continue", "def", "del", "elif", "else", "except",
-			"finally", "for", "from", "global", "if", "import", "in", "is",
-			"lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
-			"while", "with", "yield", "match", "case",
-		),
-		hashComment:    true,
-		tripleQuotes:   true,
-		singleQuoteStr: true,
-	},
-	"rust": {
-		keywords: wordSet(
-			"as", "async", "await", "break", "const", "continue", "crate", "dyn",
-			"else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
-			"let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
-			"self", "Self", "static", "struct", "super", "trait", "true", "type",
-			"unsafe", "use", "where", "while",
-		),
-		slashComment:       true,
-		blockComment:       true,
-		nestedBlockComment: true,
-		charLiteral:        true,
-		rustLifetimes:      true,
-		rustAttr:           true,
-	},
-	"javascript": {
-		keywords: wordSet(
-			"async", "await", "break", "case", "catch", "class", "const", "continue",
-			"debugger", "default", "delete", "do", "else", "export", "extends",
-			"false", "finally", "for", "from", "function", "if", "import", "in",
-			"instanceof", "let", "new", "null", "of", "return", "static", "super",
-			"switch", "this", "throw", "true", "try", "typeof", "undefined", "var",
-			"void", "while", "with", "yield",
-		),
-		slashComment:   true,
-		blockComment:   true,
-		backtickRaw:    true,
-		backtickEscape: true,
-		singleQuoteStr: true,
-	},
-	"typescript": {
-		keywords: wordSet(
-			"abstract", "any", "as", "async", "await", "boolean", "break", "case",
-			"catch", "class", "const", "continue", "debugger", "declare", "default",
-			"delete", "do", "else", "enum", "export", "extends", "false", "finally",
-			"for", "from", "function", "if", "implements", "import", "in", "infer",
-			"instanceof", "interface", "is", "keyof", "let", "module", "namespace",
-			"never", "new", "null", "number", "object", "of", "override", "private",
-			"protected", "public", "readonly", "return", "satisfies", "static",
-			"string", "super", "switch", "symbol", "this", "throw", "true", "try",
-			"type", "typeof", "undefined", "unique", "unknown", "var", "void",
-			"while", "with", "yield",
-		),
-		slashComment:   true,
-		blockComment:   true,
-		backtickRaw:    true,
-		backtickEscape: true,
-		singleQuoteStr: true,
-	},
-	"c": {
-		keywords: wordSet(
-			"auto", "break", "case", "char", "const", "continue", "default", "do",
-			"double", "else", "enum", "extern", "float", "for", "goto", "if",
-			"inline", "int", "long", "register", "restrict", "return", "short",
-			"signed", "sizeof", "static", "struct", "switch", "typedef", "union",
-			"unsigned", "void", "volatile", "while", "bool", "true", "false", "NULL",
-		),
-		slashComment: true,
-		blockComment: true,
-		charLiteral:  true,
-		preprocessor: true,
-	},
-	"cpp": {
-		keywords: wordSet(
-			"alignas", "alignof", "auto", "bool", "break", "case", "catch", "char",
-			"class", "concept", "const", "consteval", "constexpr", "constinit",
-			"continue", "co_await", "co_return", "co_yield", "decltype", "default",
-			"delete", "do", "double", "else", "enum", "explicit", "export", "extern",
-			"false", "float", "for", "friend", "goto", "if", "inline", "int", "long",
-			"mutable", "namespace", "new", "noexcept", "nullptr", "operator",
-			"override", "private", "protected", "public", "requires", "return",
-			"short", "signed", "sizeof", "static", "static_assert", "struct",
-			"switch", "template", "this", "throw", "true", "try", "typedef",
-			"typename", "union", "unsigned", "using", "virtual", "void", "volatile",
-			"while",
-		),
-		slashComment: true,
-		blockComment: true,
-		charLiteral:  true,
-		preprocessor: true,
-	},
-	"java": {
-		keywords: wordSet(
-			"abstract", "assert", "boolean", "break", "byte", "case", "catch",
-			"char", "class", "continue", "default", "do", "double", "else", "enum",
-			"extends", "false", "final", "finally", "float", "for", "if",
-			"implements", "import", "instanceof", "int", "interface", "long",
-			"native", "new", "null", "package", "private", "protected", "public",
-			"record", "return", "sealed", "short", "static", "super", "switch",
-			"synchronized", "this", "throw", "throws", "transient", "true", "try",
-			"var", "void", "volatile", "while", "yield",
-		),
-		slashComment: true,
-		blockComment: true,
-		charLiteral:  true,
-	},
-	"bash": {
-		keywords: wordSet(
-			"if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while",
-			"until", "case", "esac", "function", "select", "return", "exit", "break",
-			"continue", "export", "local", "readonly", "declare", "typeset", "unset",
-			"shift", "trap", "set", "source", "true", "false",
-		),
-		hashComment:    true,
-		hashAtBoundary: true,
-		singleQuoteStr: true,
-	},
-	"sql": {
-		keywords: wordSet(
-			"select", "from", "where", "insert", "into", "values", "update", "set",
-			"delete", "create", "alter", "drop", "table", "index", "view", "join",
-			"inner", "left", "right", "full", "outer", "cross", "on", "as", "and",
-			"or", "not", "in", "is", "null", "true", "false", "group", "by", "order",
-			"having", "limit", "offset", "distinct", "union", "all", "case", "when",
-			"then", "else", "end", "exists", "between", "like", "primary", "key",
-			"foreign", "references", "default", "constraint", "begin", "commit",
-			"rollback", "transaction", "with", "returning", "asc", "desc",
-		),
-		caseInsensitive: true,
-		dashComment:     true,
-		blockComment:    true,
-		singleQuoteStr:  true,
-	},
-	"json": {
-		keywords: wordSet("true", "false", "null"),
-		isJSON:   true,
-	},
-	"yaml": {
-		keywords:       wordSet("true", "false", "null", "yes", "no"),
-		hashComment:    true,
-		hashAtBoundary: true,
-		singleQuoteStr: true,
-		isYAML:         true,
-	},
-	"toml": {
-		keywords:       wordSet("true", "false"),
-		hashComment:    true,
-		tripleQuotes:   true,
-		singleQuoteStr: true,
-		isTOML:         true,
-	},
-	"markdown": {
-		isMarkdown: true,
-	},
+// langSpecs is built the first time code is highlighted, so that starting the
+// program does not pay for it.
+var langSpecs = sync.OnceValue(buildLangSpecs)
+
+func buildLangSpecs() map[string]*langSpec {
+	return map[string]*langSpec{
+		"go": {
+			keywords: wordSet(
+				"break", "case", "chan", "const", "continue", "default", "defer",
+				"else", "fallthrough", "for", "func", "go", "goto", "if", "import",
+				"interface", "map", "package", "range", "return", "select", "struct",
+				"switch", "type", "var", "true", "false", "nil", "iota",
+			),
+			slashComment: true,
+			blockComment: true,
+			backtickRaw:  true,
+			charLiteral:  true,
+		},
+		"python": {
+			keywords: wordSet(
+				"False", "None", "True", "and", "as", "assert", "async", "await",
+				"break", "class", "continue", "def", "del", "elif", "else", "except",
+				"finally", "for", "from", "global", "if", "import", "in", "is",
+				"lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+				"while", "with", "yield", "match", "case",
+			),
+			hashComment:    true,
+			tripleQuotes:   true,
+			singleQuoteStr: true,
+		},
+		"rust": {
+			keywords: wordSet(
+				"as", "async", "await", "break", "const", "continue", "crate", "dyn",
+				"else", "enum", "extern", "false", "fn", "for", "if", "impl", "in",
+				"let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+				"self", "Self", "static", "struct", "super", "trait", "true", "type",
+				"unsafe", "use", "where", "while",
+			),
+			slashComment:       true,
+			blockComment:       true,
+			nestedBlockComment: true,
+			charLiteral:        true,
+			rustLifetimes:      true,
+			rustAttr:           true,
+		},
+		"javascript": {
+			keywords: wordSet(
+				"async", "await", "break", "case", "catch", "class", "const", "continue",
+				"debugger", "default", "delete", "do", "else", "export", "extends",
+				"false", "finally", "for", "from", "function", "if", "import", "in",
+				"instanceof", "let", "new", "null", "of", "return", "static", "super",
+				"switch", "this", "throw", "true", "try", "typeof", "undefined", "var",
+				"void", "while", "with", "yield",
+			),
+			slashComment:   true,
+			blockComment:   true,
+			backtickRaw:    true,
+			backtickEscape: true,
+			singleQuoteStr: true,
+		},
+		"typescript": {
+			keywords: wordSet(
+				"abstract", "any", "as", "async", "await", "boolean", "break", "case",
+				"catch", "class", "const", "continue", "debugger", "declare", "default",
+				"delete", "do", "else", "enum", "export", "extends", "false", "finally",
+				"for", "from", "function", "if", "implements", "import", "in", "infer",
+				"instanceof", "interface", "is", "keyof", "let", "module", "namespace",
+				"never", "new", "null", "number", "object", "of", "override", "private",
+				"protected", "public", "readonly", "return", "satisfies", "static",
+				"string", "super", "switch", "symbol", "this", "throw", "true", "try",
+				"type", "typeof", "undefined", "unique", "unknown", "var", "void",
+				"while", "with", "yield",
+			),
+			slashComment:   true,
+			blockComment:   true,
+			backtickRaw:    true,
+			backtickEscape: true,
+			singleQuoteStr: true,
+		},
+		"c": {
+			keywords: wordSet(
+				"auto", "break", "case", "char", "const", "continue", "default", "do",
+				"double", "else", "enum", "extern", "float", "for", "goto", "if",
+				"inline", "int", "long", "register", "restrict", "return", "short",
+				"signed", "sizeof", "static", "struct", "switch", "typedef", "union",
+				"unsigned", "void", "volatile", "while", "bool", "true", "false", "NULL",
+			),
+			slashComment: true,
+			blockComment: true,
+			charLiteral:  true,
+			preprocessor: true,
+		},
+		"cpp": {
+			keywords: wordSet(
+				"alignas", "alignof", "auto", "bool", "break", "case", "catch", "char",
+				"class", "concept", "const", "consteval", "constexpr", "constinit",
+				"continue", "co_await", "co_return", "co_yield", "decltype", "default",
+				"delete", "do", "double", "else", "enum", "explicit", "export", "extern",
+				"false", "float", "for", "friend", "goto", "if", "inline", "int", "long",
+				"mutable", "namespace", "new", "noexcept", "nullptr", "operator",
+				"override", "private", "protected", "public", "requires", "return",
+				"short", "signed", "sizeof", "static", "static_assert", "struct",
+				"switch", "template", "this", "throw", "true", "try", "typedef",
+				"typename", "union", "unsigned", "using", "virtual", "void", "volatile",
+				"while",
+			),
+			slashComment: true,
+			blockComment: true,
+			charLiteral:  true,
+			preprocessor: true,
+		},
+		"java": {
+			keywords: wordSet(
+				"abstract", "assert", "boolean", "break", "byte", "case", "catch",
+				"char", "class", "continue", "default", "do", "double", "else", "enum",
+				"extends", "false", "final", "finally", "float", "for", "if",
+				"implements", "import", "instanceof", "int", "interface", "long",
+				"native", "new", "null", "package", "private", "protected", "public",
+				"record", "return", "sealed", "short", "static", "super", "switch",
+				"synchronized", "this", "throw", "throws", "transient", "true", "try",
+				"var", "void", "volatile", "while", "yield",
+			),
+			slashComment: true,
+			blockComment: true,
+			charLiteral:  true,
+		},
+		"bash": {
+			keywords: wordSet(
+				"if", "then", "else", "elif", "fi", "for", "in", "do", "done", "while",
+				"until", "case", "esac", "function", "select", "return", "exit", "break",
+				"continue", "export", "local", "readonly", "declare", "typeset", "unset",
+				"shift", "trap", "set", "source", "true", "false",
+			),
+			hashComment:    true,
+			hashAtBoundary: true,
+			singleQuoteStr: true,
+		},
+		"sql": {
+			keywords: wordSet(
+				"select", "from", "where", "insert", "into", "values", "update", "set",
+				"delete", "create", "alter", "drop", "table", "index", "view", "join",
+				"inner", "left", "right", "full", "outer", "cross", "on", "as", "and",
+				"or", "not", "in", "is", "null", "true", "false", "group", "by", "order",
+				"having", "limit", "offset", "distinct", "union", "all", "case", "when",
+				"then", "else", "end", "exists", "between", "like", "primary", "key",
+				"foreign", "references", "default", "constraint", "begin", "commit",
+				"rollback", "transaction", "with", "returning", "asc", "desc",
+			),
+			caseInsensitive: true,
+			dashComment:     true,
+			blockComment:    true,
+			singleQuoteStr:  true,
+		},
+		"json": {
+			keywords: wordSet("true", "false", "null"),
+			isJSON:   true,
+		},
+		"yaml": {
+			keywords:       wordSet("true", "false", "null", "yes", "no"),
+			hashComment:    true,
+			hashAtBoundary: true,
+			singleQuoteStr: true,
+			isYAML:         true,
+		},
+		"toml": {
+			keywords:       wordSet("true", "false"),
+			hashComment:    true,
+			tripleQuotes:   true,
+			singleQuoteStr: true,
+			isTOML:         true,
+		},
+		"markdown": {
+			isMarkdown: true,
+		},
+	}
 }
 
 // normalizeLang extracts the primary language identifier from a code fence info
@@ -305,7 +312,7 @@ func langFromPath(path string) string {
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
 	if ext != "" {
 		if norm := normalizeLang(ext); norm != "" {
-			if _, ok := langSpecs[norm]; ok {
+			if _, ok := langSpecs()[norm]; ok {
 				return norm
 			}
 		}
@@ -432,7 +439,7 @@ func lexLine(raw string, lang string, st lexState) ([]lexToken, lexState) {
 	if raw == "" {
 		return nil, st
 	}
-	spec := langSpecs[normalizeLang(lang)]
+	spec := langSpecs()[normalizeLang(lang)]
 	if spec == nil {
 		// Unknown or unlabeled fence: render safely with no cross-language
 		// keyword or comment assumptions.
