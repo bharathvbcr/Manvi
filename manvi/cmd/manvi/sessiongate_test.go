@@ -135,7 +135,7 @@ func TestSessionSlashCheckAndAllowLoadStoredTaskScope(t *testing.T) {
 
 	runSlash := func(name string, args ...string) (string, error) {
 		var out bytes.Buffer
-		_, err := slashCommands[name](t.Context(), commandEnv{session: s, name: name, out: &out}, args)
+		_, err := slashCommands()[name](t.Context(), commandEnv{session: s, name: name, out: &out}, args)
 		return out.String(), err
 	}
 

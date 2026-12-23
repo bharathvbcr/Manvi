@@ -401,7 +401,7 @@ func TestMonochromeDashboardSelectionDistinctFromActive(t *testing.T) {
 	b := render.NewBuffer(100, 20)
 	d.Draw(b, b.Bounds(), th, views, "s1", 0, false)
 
-	var activeRow, selectedRow int = -1, -1
+	activeRow, selectedRow := -1, -1
 	for y := 0; y < b.H; y++ {
 		txt := bufRowText(b, y)
 		if strings.Contains(txt, "active-session") {
@@ -444,7 +444,7 @@ func TestMonochromeScrollbackHighlights(t *testing.T) {
 	b := render.NewBuffer(80, 20)
 	s.Draw(b, b.Bounds(), th, true)
 
-	var selectedY, matchY, dragY int = -1, -1, -1
+	selectedY, matchY, dragY := -1, -1, -1
 	for y := 0; y < b.H; y++ {
 		txt := bufRowText(b, y)
 		switch {

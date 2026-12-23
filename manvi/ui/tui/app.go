@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
@@ -115,6 +116,9 @@ type App struct {
 	pending map[string][]ui.Event
 	dropped map[string]int
 	closed  map[string]bool
+
+	// secrets is what every transcript draws through; see setSecrets.
+	secrets *credentials.Scrubber
 }
 
 // Doublepress is the window for confirmations and the double-Escape binding.
@@ -234,6 +238,7 @@ func (a *App) leaveCurrent() {
 func (a *App) AddSession(id, title string) *AgentView {
 	delete(a.closed, id)
 	v := NewAgentView(id, title)
+	v.Scroll.setSecrets(a.secrets)
 	if a.adaptiveWork {
 		v.Scroll.StackWork = true
 		if a.width >= 132 && v.Inspector != nil {
@@ -367,14 +372,14 @@ func (a *App) setInspector(open bool) {
 			v.Inspector.followThink = true
 		}
 		v.Focus = CtxInspector
-		a.emitNotice(TopicInspectorToggle, "inspector open in modal overlay (Esc or Ctrl+B to close)", StatusInfo)
+		a.emitNotice(TopicInspectorToggle, "inspector modal open", StatusInfo)
 		return
 	}
 	if !v.Inspector.Open {
 		v.Inspector.Toggle()
 	}
 	v.Inspector.modal = false
-	a.emitNotice(TopicInspectorToggle, "inspector open (Ctrl+B to toggle)", StatusInfo)
+	a.emitNotice(TopicInspectorToggle, "inspector open", StatusInfo)
 }
 
 // Context is where keys are currently being resolved.
@@ -466,10 +471,12 @@ func (a *App) Dispatch(act Action) []Effect {
 				a.tickMoved = true
 			}
 		}
-		if tip := a.tick / 50; tip != (a.tick-1)/50 {
-			// The composer's placeholder tip rotates every fifty ticks.
-			if v := a.Current(); v != nil && v.Prompt.Empty() {
-				a.tickMoved = true
+		if a.fxOn() {
+			if tip := a.tick / 50; tip != (a.tick-1)/50 {
+				// The composer's placeholder tip rotates every fifty ticks.
+				if v := a.Current(); v != nil && v.Prompt.Empty() {
+					a.tickMoved = true
+				}
 			}
 		}
 		if a.notice != "" && time.Since(a.noticeAt) > 6*time.Second {
@@ -775,6 +782,8 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	v.EndTurnUsage()
 	if !closing {
 		v.SetBusy(false, "")
+	} else if v.Scroll != nil {
+		v.Scroll.settleLast()
 	}
 	switch {
 	case t.Err != nil:
@@ -1188,7 +1197,7 @@ func (a *App) forceSubmit() []Effect {
 		// interleave their writes into one session log, and the log is the only
 		// thing the model's history is projected from.
 		v.Queue(text)
-		a.setNotice("queued — sends when this turn ends", StatusInfo)
+		a.emitNotice(TopicQueueStatus, "queued — sends when this turn ends", StatusInfo)
 		return nil
 	}
 	return []Effect{EffectSubmit{SessionID: v.ID, Text: text}}

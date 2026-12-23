@@ -16,7 +16,7 @@ import (
 func TestMemguardClientSurvivesRegisterDuringDisconnect(t *testing.T) {
 	dir := shortSocketDir(t, "manvi-mgr-*")
 	sock := filepath.Join(dir, "mg.sock")
-	ln, err := net.Listen("unix", sock)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}

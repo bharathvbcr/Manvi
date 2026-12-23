@@ -88,7 +88,7 @@ func TestTypeAheadRightAfterThePaintIsDropped(t *testing.T) {
 	if d, ok := answered(reply); ok || grantsIn(effects) || len(effects) != 0 {
 		t.Fatalf("type-ahead after the paint reached the card: %+v %v", d, effects)
 	}
-	if card := a.Current().Approval(); card.stage != stageChoose || card.reason.Value() != "" {
+	if card := currentCard(t, a); card.stage != stageChoose || card.reason.Value() != "" {
 		t.Fatalf("type-ahead moved the card: stage=%v reason=%q", card.stage, card.reason.Value())
 	}
 }
@@ -105,7 +105,7 @@ func TestABurstOfTypingStaysDroppedAndAPauseOpensTheCard(t *testing.T) {
 		clk.advance(100 * time.Millisecond)
 		typeText(a, "2")
 	}
-	if _, ok := answered(reply); ok || a.Current().Approval().stage != stageChoose {
+	if _, ok := answered(reply); ok || currentCard(t, a).stage != stageChoose {
 		t.Fatal("a sustained burst reached the card")
 	}
 
@@ -113,7 +113,7 @@ func TestABurstOfTypingStaysDroppedAndAPauseOpensTheCard(t *testing.T) {
 	if effects := a.Dispatch(ActionRune{Runes: []rune{'2'}}); len(effects) != 0 {
 		t.Fatalf("selecting allow-once produced effects before a reason: %#v", effects)
 	}
-	if a.Current().Approval().stage != stageReason {
+	if currentCard(t, a).stage != stageReason {
 		t.Fatal("a deliberate key after a pause did not reach the card")
 	}
 	typeText(a, "reviewed the diff")
@@ -159,7 +159,7 @@ func TestAnAdmittedCardStaysOpen(t *testing.T) {
 	key(a, "down")
 	typeText(a, "x")
 	key(a, "backspace")
-	if !a.Current().Approval().armed {
+	if !currentCard(t, a).armed {
 		t.Fatal("the card did not latch open")
 	}
 }
@@ -217,7 +217,7 @@ func TestAClickInsideTheQuietPeriodIsDropped(t *testing.T) {
 	clk := newFakeClock(a)
 	reply := raiseApprovalCold(a, true)
 	drawAt(a, 100, 30)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 	deny := card.optionRows[0]
 
 	clk.advance(50 * time.Millisecond)
@@ -279,7 +279,7 @@ func TestAHighlightMovingClickOnAnInertCardIsDropped(t *testing.T) {
 	clk := newFakeClock(a)
 	raiseApprovalCold(a, true)
 	drawAt(a, 100, 30)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 	allow := card.optionRows[1]
 
 	clk.advance(20 * time.Millisecond)
@@ -303,7 +303,7 @@ func TestOnlyTheLeftButtonOperatesTheCard(t *testing.T) {
 		reply := raiseApprovalCold(a, true)
 		drawAt(a, 100, 30)
 		clk.advance(2 * approvalQuiet)
-		card := a.Current().Approval()
+		card := currentCard(t, a)
 		deny := card.optionRows[0]
 		if effects := a.Dispatch(ActionClick{X: deny.X + 3, Y: deny.Y, Button: button}); len(effects) != 0 {
 			t.Fatalf("button %d answered the card: %#v", button, effects)
@@ -319,7 +319,7 @@ func TestOnlyTheLeftButtonOperatesTheCard(t *testing.T) {
 	a.Dispatch(ActionApprovalRequest{SessionID: "S1", Request: questionRequestFor("red", "green"), Reply: reply})
 	drawAt(a, 100, 30)
 	clk.advance(2 * approvalQuiet)
-	row := a.Current().Approval().optionRows[0]
+	row := currentCard(t, a).optionRows[0]
 	if effects := a.Dispatch(ActionClick{X: row.X + 3, Y: row.Y, Button: 2}); len(effects) != 0 {
 		t.Fatalf("a middle click answered a question with its first choice: %#v", effects)
 	}

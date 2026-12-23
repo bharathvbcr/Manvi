@@ -125,7 +125,7 @@ func buildCLIMCPStub(t *testing.T) string {
 			name += ".exe"
 		}
 		bin := filepath.Join(dir, name)
-		if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, src).CombinedOutput(); err != nil {
 			cliMCPStubErr = fmt.Errorf("building cli mcp stub: %w\n%s", err, out)
 			return
 		}

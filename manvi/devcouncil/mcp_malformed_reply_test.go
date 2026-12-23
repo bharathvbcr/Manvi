@@ -90,7 +90,7 @@ func mcpMalformedStub(t *testing.T) string {
 			return
 		}
 		bin := filepath.Join(mcpMalformedStubDir, exeName("malformed-stub"))
-		if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, src).CombinedOutput(); err != nil {
 			mcpMalformedStubErr = fmt.Errorf("building MCP malformed stub: %w\n%s", err, out)
 			return
 		}

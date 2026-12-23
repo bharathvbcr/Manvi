@@ -188,7 +188,7 @@ func TestATurnOnALongIdleSessionDoesNotOpenStalled(t *testing.T) {
 	a.Dispatch(ActionTurnEnded{SessionID: "S1"})
 	a.Dispatch(ActionKey{Binding: "down"})
 
-	v := a.Current()
+	v := currentView(t, a)
 	v.lastActivity = time.Now().Add(-time.Minute)
 
 	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
@@ -223,7 +223,7 @@ func TestTabDoesNotChangeWhileTheStateDoesNot(t *testing.T) {
 func TestOneTabSpeaksForTheMostUrgentSession(t *testing.T) {
 	a := newTabApp()
 	_ = a.AddSession("S2", "session two") // now on screen
-	if a.Current().ID != "S2" {
+	if currentView(t, a).ID != "S2" {
 		t.Fatalf("the session on screen is %s, want S2", a.Current().ID)
 	}
 	wantTab(t, a, "session two", term.ProgressNone)

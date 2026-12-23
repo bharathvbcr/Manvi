@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/agents"
@@ -39,7 +40,9 @@ const (
 	MaxPostTurnBounces = 2
 )
 
-var toolName = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+var toolName = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
+})
 
 // Env is what a spec is judged against: the provider whose prompt it joins, the
 // section names that prompt already owns, and its token budget.
@@ -185,7 +188,7 @@ func (s Spec) Validate(env Env) Problems {
 		}
 		toolSeen := map[string]bool{}
 		for _, t := range r.AllowedTools {
-			if !toolName.MatchString(t) || len(t) > 128 {
+			if !toolName().MatchString(t) || len(t) > 128 {
 				add(f, "role %q allowed_tools has %s, which is not a tool name", r.Name, QuoteName(t))
 			} else if toolSeen[t] {
 				add(f, "role %q allowed_tools lists %q twice", r.Name, t)

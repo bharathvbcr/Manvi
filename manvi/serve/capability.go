@@ -207,7 +207,7 @@ func probeWith(ctx context.Context, adapter *local.Adapter, cfg local.Config, p 
 	}
 
 	dims := adapter.Dimensions(ctx, p.Model)
-	cap, _ := adapter.Capability(p.Model)
+	cap, _ := adapter.CapabilityContext(ctx, p.Model)
 	// A declared window is the server's answer only when the operator asked
 	// for the declaration; otherwise it is what a probe that got nothing back
 	// falls to, and see above for why that is not kept.

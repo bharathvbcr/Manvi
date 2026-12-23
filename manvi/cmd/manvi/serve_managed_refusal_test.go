@@ -63,17 +63,9 @@ func managedProviderFixture(t *testing.T, provider, scenario string) string {
 		// refuses a script before launch, because the CLI a script starts
 		// reports a process the host did not. The codingagent test binary
 		// becomes the protocol child when invoked as claude-fixture-<scenario>.
-		link := filepath.Join(t.TempDir(), "claude-fixture-"+scenario)
-		if err := os.Symlink(providerFixtureBin, link); err != nil {
-			t.Fatal(err)
-		}
-		return link
+		return linkProviderFixture(t, "claude-fixture-"+scenario)
 	case "agy":
-		link := filepath.Join(t.TempDir(), "agy-fixture-"+scenario)
-		if err := os.Symlink(providerFixtureBin, link); err != nil {
-			t.Fatal(err)
-		}
-		return link
+		return linkProviderFixture(t, "agy-fixture-"+scenario)
 	case "codex":
 		// The Codex child reads its scenario from the last argument.
 		line = fmt.Sprintf(`exec '%s' '-test.run=^TestProtocolChild$' -- "$@" 'codex-fixture:%s'`, providerFixtureBin, scenario)
@@ -92,6 +84,20 @@ func managedProviderFixture(t *testing.T, provider, scenario string) string {
 	return wrapper
 }
 
+// linkProviderFixture gives the fixture binary a second name. The binary picks
+// its protocol child from the name it was started under, and the adapters start
+// the program with every symlink resolved, so the name has to be a hard link: a
+// symlink's name never reaches the child.
+func linkProviderFixture(t *testing.T, name string) string {
+	t.Helper()
+	link := filepath.Join(filepath.Dir(providerFixtureBin), name)
+	if err := os.Link(providerFixtureBin, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(link) })
+	return link
+}
+
 // TestServeRecordsARefusedProviderCallbackAsTheRunsVisibleReason drives one
 // managed run per provider through `manvi serve --workbench-db` — the same
 // NDJSON ops GitPulse sends — against a provider that asks for something the
@@ -100,7 +106,7 @@ func managedProviderFixture(t *testing.T, provider, scenario string) string {
 // no idea that the agent was waiting on them.
 func TestServeRecordsARefusedProviderCallbackAsTheRunsVisibleReason(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("the provider fixtures are a symlink to the test binary and sh wrappers, which Windows cannot launch as a provider executable")
+		t.Skip("the provider fixtures are a link to the test binary and sh wrappers, which Windows cannot launch as a provider executable")
 	}
 	for _, tc := range []struct {
 		provider, scenario, want string

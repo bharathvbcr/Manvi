@@ -50,7 +50,10 @@ if [ -z "$manvi_go_version" ]; then
 	exit 1
 fi
 
-check_go_version_parity() {
+# manvi/go.mod states a language floor (go 1.27.0) and pins its own toolchain
+# separately. A consumer may declare that floor or anything newer. One that
+# declares less cannot require this module, so that is what is refused.
+check_go_version_floor() {
 	local label="$1"
 	local go_mod="$2"
 	local other_version
@@ -59,26 +62,43 @@ check_go_version_parity() {
 		echo "check-consumers: could not read go directive from $label ($go_mod)" >&2
 		exit 1
 	fi
-	if [ "$other_version" != "$manvi_go_version" ]; then
-		echo "check-consumers: Go version mismatch: manvi/go.mod declares go $manvi_go_version, but $label ($go_mod) declares go $other_version" >&2
+	if [ "$(printf '%s\n%s\n' "$manvi_go_version" "$other_version" | sort -V | head -n 1)" != "$manvi_go_version" ]; then
+		echo "check-consumers: $label ($go_mod) declares go $other_version, below the go $manvi_go_version manvi/go.mod requires" >&2
 		exit 1
 	fi
-	echo "check-consumers: Go version parity OK ($label: go $other_version)"
+	echo "check-consumers: Go version OK ($label: go $other_version, manvi: go $manvi_go_version)"
 }
 
-check_go_version_parity "Jarvis" "$jarvis/go.mod"
+# newest_go <go.mod>: the higher of its go line and manvi's, which is the least
+# a go.work using both may declare.
+newest_go() {
+	printf '%s\n%s\n' "$manvi_go_version" "$(awk '/^go /{print $2; exit}' "$1")" | sort -V | tail -n 1
+}
+
+# DevCouncil's go.mod requires gusset at the placeholder v0.0.0 and replaces it
+# with its sibling checkout. Only a main module's replaces count, and a workspace
+# loads the whole module graph, so without this line Go tries to download a
+# version that does not exist. It is answered with the commit manvi/go.mod pins.
+gusset_version=$(awk '$1 == "github.com/bharathvbcr/gusset" {print $2; exit}' "$root/manvi/go.mod")
+gusset_replace=""
+if [ -n "$gusset_version" ]; then
+	gusset_replace="replace github.com/bharathvbcr/gusset v0.0.0 => github.com/bharathvbcr/gusset $gusset_version"
+fi
+
+check_go_version_floor "Jarvis" "$jarvis/go.mod"
 
 if [ -f "$devcouncil/backend/go_orchestrator/go.mod" ]; then
-	check_go_version_parity "DevCouncil" "$devcouncil/backend/go_orchestrator/go.mod"
+	check_go_version_floor "DevCouncil" "$devcouncil/backend/go_orchestrator/go.mod"
 fi
 
 if [ -f "$gitpulse/go/go.mod" ]; then
-	check_go_version_parity "GitPulse" "$gitpulse/go/go.mod"
+	check_go_version_floor "GitPulse" "$gitpulse/go/go.mod"
 fi
 
 {
-	echo "go $manvi_go_version"
+	echo "go $(newest_go "$jarvis/go.mod")"
 	printf 'use (\n\t%s\n\t%s\n)\n' "$root/manvi" "$jarvis"
+	echo "$gusset_replace"
 	if [ -n "${MANVI_CONSUMER_REPLACES:-}" ]; then
 		cat "$MANVI_CONSUMER_REPLACES"
 	fi
@@ -95,14 +115,15 @@ fi
 # 2. Optional Vani consumer check hook when a Vani checkout is present.
 if [ -f "$vani/go.mod" ]; then
 	vani=$(cd "$vani" && pwd)
-	check_go_version_parity "Vani" "$vani/go.mod"
+	check_go_version_floor "Vani" "$vani/go.mod"
 	if [ -n "${MANVI_CONSUMER_VANI_CMD:-}" ]; then
 		echo "check-consumers: Vani ($vani) custom hook"
 		(cd "$vani" && bash -c "$MANVI_CONSUMER_VANI_CMD")
 	else
 		{
-			echo "go $manvi_go_version"
+			echo "go $(newest_go "$vani/go.mod")"
 			printf 'use (\n\t%s\n\t%s\n)\n' "$root/manvi" "$vani"
+			echo "$gusset_replace"
 			if [ -n "${MANVI_CONSUMER_REPLACES:-}" ]; then
 				cat "$MANVI_CONSUMER_REPLACES"
 			fi

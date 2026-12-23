@@ -146,7 +146,7 @@ func preflightStreamWithClock(resp *http.Response, provider string, wait time.Du
 		}
 		return &Error{Provider: provider, Err: &ErrStalled{Idle: wait, BeforeFirstToken: true}}
 	}
-	defer settle()
+	defer func() { _ = settle() }()
 
 	var seen bytes.Buffer
 	reader := &io.LimitedReader{R: resp.Body, N: preflightLimit}

@@ -676,7 +676,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 		})
 	}
 
-	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
+	loop, err := harnessrun.NewTurnLoop(ctx, harnessrun.TurnFace{
 		MaxSteps:       req.MaxSteps,
 		EndOfTurnCheck: req.Gate.active,
 		AttachBus: func(loopBus *bus.Bus) error {

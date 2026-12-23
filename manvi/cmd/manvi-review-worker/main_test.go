@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
@@ -36,7 +37,7 @@ func writeTestSigningKey(t *testing.T, dir, keyID string) (string, ed25519.Priva
 func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 	tmp := t.TempDir()
 	fakeRedact := filepath.Join(tmp, "dcredact")
-	if err := os.WriteFile(fakeRedact, []byte("#!/bin/sh\ncat\n"), 0o755); err != nil {
+	if err := execfiletest.WriteFile(fakeRedact, []byte("#!/bin/sh\ncat\n")); err != nil {
 		t.Fatal(err)
 	}
 	signingKeyPath, priv := writeTestSigningKey(t, tmp, "manvi-worker-test-key")

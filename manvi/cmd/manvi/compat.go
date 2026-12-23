@@ -527,7 +527,7 @@ func runJSONProbe(ctx context.Context, bin string, neutralDir string, args ...st
 	if err != nil {
 		detail := strings.TrimSpace(stderr.buf.String())
 		if detail == "" {
-			return nil, fmt.Errorf("`%s %s` failed: %v", bin, strings.Join(args, " "), err)
+			return nil, fmt.Errorf("`%s %s` failed: %w", bin, strings.Join(args, " "), err)
 		}
 		if len(detail) > 240 {
 			detail = detail[:240]
@@ -600,7 +600,7 @@ func resolveCompanionPath(binaryPath string) error {
 	}
 	info, err := os.Stat(binaryPath)
 	if err != nil {
-		return fmt.Errorf("%s: %v", binaryPath, err)
+		return fmt.Errorf("%s: %w", binaryPath, err)
 	}
 	if info.IsDir() {
 		return fmt.Errorf("%s is a directory", binaryPath)
@@ -705,7 +705,7 @@ func verifyViaDCCompat(ctx context.Context, bin, name, binaryPath string) (*comp
 	}
 	var reply compatVersionReply
 	if err := json.Unmarshal(raw, &reply); err != nil {
-		return nil, fmt.Errorf("`dc-compat --version` returned invalid JSON: %v", err)
+		return nil, fmt.Errorf("`dc-compat --version` returned invalid JSON: %w", err)
 	}
 	if !reply.OK || (reply.ID != "dc-compat" && reply.Component != "dc-compat") {
 		return nil, fmt.Errorf("`dc-compat --version` reported unexpected identity %q", reply.ID)
@@ -731,7 +731,7 @@ func verifyViaDCCompat(ctx context.Context, bin, name, binaryPath string) (*comp
 	}
 	var resp compatCheckResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, fmt.Errorf("`dc-compat check` returned invalid JSON: %v", err)
+		return nil, fmt.Errorf("`dc-compat check` returned invalid JSON: %w", err)
 	}
 	if resp.ProtocolVersion != compatProtocolVersion {
 		return nil, fmt.Errorf("stale `dc-compat` response: protocol_version=%d, expected=%d", resp.ProtocolVersion, compatProtocolVersion)

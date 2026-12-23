@@ -236,7 +236,9 @@ func (p *BudgetPool) hydrate(ctx context.Context) error {
 	return nil
 }
 
-func (p *BudgetPool) persistRecordLocked(rec budgetPoolRecord) *Error {
+// persistRecordLocked keeps its caller's values but not its cancellation: spend
+// that happened is recorded even when the run that spent it is ending.
+func (p *BudgetPool) persistRecordLocked(ctx context.Context, rec budgetPoolRecord) *Error {
 	if p.store == nil {
 		return nil
 	}
@@ -246,7 +248,7 @@ func (p *BudgetPool) persistRecordLocked(rec budgetPoolRecord) *Error {
 	if err != nil {
 		return &Error{Code: ErrInternal, Message: fmt.Sprintf("encode budget pool record: %v", err)}
 	}
-	callCtx, cancel := context.WithTimeout(context.Background(), budgetPoolStoreTimeout)
+	callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budgetPoolStoreTimeout)
 	defer cancel()
 	if _, err := p.store.EvidenceAppend(callCtx, BudgetPoolEvidenceType, BudgetPoolEvidenceTaskID, "", "", raw); err != nil {
 		return &Error{Code: ErrInternal, Message: fmt.Sprintf("persist budget pool record in dc-store: %v", err)}
@@ -255,7 +257,7 @@ func (p *BudgetPool) persistRecordLocked(rec budgetPoolRecord) *Error {
 }
 
 // Register creates or updates a budget group with the given dollar cap.
-func (p *BudgetPool) Register(groupID string, maxUSD float64) (BudgetGroupStatus, *Error) {
+func (p *BudgetPool) Register(ctx context.Context, groupID string, maxUSD float64) (BudgetGroupStatus, *Error) {
 	if !managedID(groupID) {
 		return BudgetGroupStatus{}, badRequest("budget group_id must be a valid identifier")
 	}
@@ -280,7 +282,7 @@ func (p *BudgetPool) Register(groupID string, maxUSD float64) (BudgetGroupStatus
 		g.maxBudgetUSD = maxUSD
 		g.exhausted = g.spentUSD >= g.maxBudgetUSD
 	}
-	if perr := p.persistRecordLocked(budgetPoolRecord{
+	if perr := p.persistRecordLocked(ctx, budgetPoolRecord{
 		Action:       "register",
 		GroupID:      groupID,
 		MaxBudgetUSD: g.maxBudgetUSD,
@@ -323,7 +325,7 @@ func (p *BudgetPool) Status(groupID string) (BudgetGroupStatus, *Error) {
 }
 
 // Release removes a budget group and cancels any lanes still registered on it.
-func (p *BudgetPool) Release(groupID string) *Error {
+func (p *BudgetPool) Release(ctx context.Context, groupID string) *Error {
 	if !managedID(groupID) {
 		return badRequest("budget group_id must be a valid identifier")
 	}
@@ -331,7 +333,7 @@ func (p *BudgetPool) Release(groupID string) *Error {
 	g := p.groups[groupID]
 	var toCancel []context.CancelFunc
 	if g != nil {
-		if perr := p.persistRecordLocked(budgetPoolRecord{
+		if perr := p.persistRecordLocked(ctx, budgetPoolRecord{
 			Action:  "release",
 			GroupID: groupID,
 		}); perr != nil {
@@ -405,7 +407,7 @@ func (p *BudgetPool) DetachRun(groupID, runID string) {
 // RecordSpend adds deltaUSD to groupID. If aggregate spend reaches or exceeds
 // max_budget_usd, the group is marked exhausted and every attached lane's
 // cancel func is invoked outside the pool lock.
-func (p *BudgetPool) RecordSpend(groupID, _ string, deltaUSD float64) (BudgetGroupStatus, bool, *Error) {
+func (p *BudgetPool) RecordSpend(ctx context.Context, groupID, _ string, deltaUSD float64) (BudgetGroupStatus, bool, *Error) {
 	if p == nil || groupID == "" {
 		return BudgetGroupStatus{}, false, nil
 	}
@@ -426,7 +428,7 @@ func (p *BudgetPool) RecordSpend(groupID, _ string, deltaUSD float64) (BudgetGro
 		g.exhausted = true
 		tripped = true
 	}
-	if perr := p.persistRecordLocked(budgetPoolRecord{
+	if perr := p.persistRecordLocked(ctx, budgetPoolRecord{
 		Action:       "spend",
 		GroupID:      groupID,
 		MaxBudgetUSD: g.maxBudgetUSD,
@@ -467,12 +469,12 @@ func drainCancels(g *budgetGroup) []context.CancelFunc {
 
 // Wire handlers on ManagedRunner so WorkbenchModule can register them cleanly.
 
-func (r *ManagedRunner) BudgetRegister(raw json.RawMessage) (BudgetGroupStatus, *Error) {
+func (r *ManagedRunner) BudgetRegister(ctx context.Context, raw json.RawMessage) (BudgetGroupStatus, *Error) {
 	var in BudgetRegisterParams
 	if e := decodeParams(raw, OpBudgetRegister, &in); e != nil {
 		return BudgetGroupStatus{}, e
 	}
-	return r.budgetPool().Register(in.GroupID, in.MaxBudgetUSD)
+	return r.budgetPool().Register(ctx, in.GroupID, in.MaxBudgetUSD)
 }
 
 func (r *ManagedRunner) BudgetStatus(raw json.RawMessage) (BudgetGroupStatus, *Error) {
@@ -483,19 +485,19 @@ func (r *ManagedRunner) BudgetStatus(raw json.RawMessage) (BudgetGroupStatus, *E
 	return r.budgetPool().Status(in.GroupID)
 }
 
-func (r *ManagedRunner) BudgetRecord(raw json.RawMessage) (BudgetGroupStatus, *Error) {
+func (r *ManagedRunner) BudgetRecord(ctx context.Context, raw json.RawMessage) (BudgetGroupStatus, *Error) {
 	var in BudgetRecordParams
 	if e := decodeParams(raw, OpBudgetRecord, &in); e != nil {
 		return BudgetGroupStatus{}, e
 	}
-	st, _, err := r.budgetPool().RecordSpend(in.GroupID, in.RunID, in.CostUSD)
+	st, _, err := r.budgetPool().RecordSpend(ctx, in.GroupID, in.RunID, in.CostUSD)
 	return st, err
 }
 
-func (r *ManagedRunner) BudgetRelease(raw json.RawMessage) *Error {
+func (r *ManagedRunner) BudgetRelease(ctx context.Context, raw json.RawMessage) *Error {
 	var in BudgetReleaseParams
 	if e := decodeParams(raw, OpBudgetRelease, &in); e != nil {
 		return e
 	}
-	return r.budgetPool().Release(in.GroupID)
+	return r.budgetPool().Release(ctx, in.GroupID)
 }

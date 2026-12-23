@@ -24,7 +24,7 @@ import (
 func buildManviBinaryForWorkerTest(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "manvi-test-bin")
-	cmd := exec.Command("go", "build", "-o", bin, "../cmd/manvi")
+	cmd := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "../cmd/manvi")
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
