@@ -370,17 +370,16 @@ func summaryBody(text string, width int) string {
 	}
 	line = strings.TrimLeftFunc(line, unicode.IsSpace)
 	used := 0
-	for i, r := range line {
-		if r == '\t' {
-			r = ' '
+	for pos := 0; pos < len(line); {
+		cluster, _ := render.NextGrapheme(line[pos:])
+		cw := 1
+		if cluster != "\t" {
+			cw = render.StringWidth(cluster)
 		}
-		if used += render.RuneWidth(r); used <= width {
+		end := pos + len(cluster)
+		pos = end
+		if used += cw; used <= width {
 			continue
-		}
-		end := i + utf8.RuneLen(r)
-		if r == utf8.RuneError {
-			_, end = utf8.DecodeRuneInString(line[i:])
-			end += i
 		}
 		rest := line[end:]
 		if !more && strings.IndexFunc(rest, func(r rune) bool { return !unicode.IsSpace(r) }) < 0 {
