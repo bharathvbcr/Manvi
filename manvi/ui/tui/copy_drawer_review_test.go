@@ -74,7 +74,7 @@ func TestDrawerAndViewerCopiesClaimNothingBeforeTheCopy(t *testing.T) {
 
 	for _, binding := range []string{"y", "Y"} {
 		a, _ = newTestApp()
-		a.overlay = a.fileViewOverlay(FileReadResult{Path: "a.txt", Content: "one\ntwo\n"}, 1)
+		a.overlay = FileViewOverlay(FileReadResult{Path: "a.txt", Content: "one\ntwo\n"}, 1, a.secrets)
 		check(a, key(a, binding))
 	}
 }
