@@ -136,7 +136,9 @@ type Event struct {
 	// Text is the human-readable body.
 	Text string `json:"text,omitempty"`
 	// ReasoningState carries lifecycle state for KindReasoning events when the
-	// provider opens, omits, or redacts a reasoning block without text.
+	// provider opens, omits, or redacts a reasoning block without text. It is a
+	// progress signal, not a block boundary: the last characters of the text
+	// before it may follow it.
 	ReasoningState ReasoningState `json:"reasoning_state,omitempty"`
 	// Detail is secondary text. On a tool call it is a path, a model name or a
 	// duration beside the call; on a notice or report it is the evidence
