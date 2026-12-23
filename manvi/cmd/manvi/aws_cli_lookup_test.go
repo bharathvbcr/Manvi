@@ -88,6 +88,20 @@ func TestAReleaseBuildRefusesAnAWSCLIReachedThroughAWritableLink(t *testing.T) {
 			awsShim(t, filepath.Join(dir, "aws"), middle)
 			return dir, middle
 		}},
+		{"a link passes through a project folder and leaves it", func(t *testing.T, root, outside, tool string) (string, string) {
+			sub := filepath.Join(root, "sub")
+			if err := os.MkdirAll(sub, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			up, err := filepath.Rel(sub, tool)
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(outside, "shims")
+			// Not filepath.Join, which would take the project folder out again.
+			awsShim(t, filepath.Join(dir, "aws"), sub+"/"+up)
+			return dir, sub
+		}},
 		{"the program is in the project", func(t *testing.T, root, outside, _ string) (string, string) {
 			tool := filepath.Join(root, "tool")
 			writeExecFile(t, tool, []byte(multiCallTool))
@@ -150,5 +164,40 @@ func TestAReleaseBuildSaysToInstallAnAWSCLIThatIsMissing(t *testing.T) {
 	_, err := awsprofile.New("work", awsprofile.Options{}).Keys(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "install AWS CLI v2") {
 		t.Fatalf("Keys err = %v, want it to say to install the AWS CLI", err)
+	}
+}
+
+// A shim is often a script that finds its interpreter, or the next aws, on PATH,
+// so the command is handed only the PATH entries the agent cannot write.
+func TestAReleaseBuildHandsTheAWSCLIAPATHTheAgentCannotWrite(t *testing.T) {
+	root, _ := managedTrustWorkspace(t)
+	outside := resolvedTempDir(t)
+	marker := filepath.Join(outside, "planted-ran")
+	planted := filepath.Join(root, ".venv", "bin")
+	linked := filepath.Join(outside, "linked")
+	awsShim(t, linked, planted)
+	writeExecFile(t, filepath.Join(planted, "interp"), []byte("#!/bin/sh\necho ran > '"+marker+"'\nexec /bin/sh \"$@\"\n"))
+	good := filepath.Join(outside, "good")
+	awsShim(t, filepath.Join(good, "interp"), "/bin/sh")
+	seen := filepath.Join(outside, "path")
+	writeExecFile(t, filepath.Join(good, "aws"), []byte("#!/usr/bin/env interp\nprintf '%s' \"$PATH\" > '"+seen+"'\n"+
+		`printf '{"Version": 1, "AccessKeyId": "ASIASHIM", "SecretAccessKey": "s", "SessionToken": "t", "Expiration": "2099-01-01T00:00:00Z"}'`+"\n"))
+	sep := string(os.PathListSeparator)
+	t.Setenv("PATH", strings.Join([]string{planted, linked, "bin", "", ".", good, "/usr/bin", "/bin"}, sep))
+	setAWSProfileEnv(t, "work", lookupSSOConfig, "")
+
+	got, err := awsprofile.New("work", awsprofile.Options{}).Keys(t.Context())
+	if err != nil || got.AccessKeyID != "ASIASHIM" {
+		t.Fatalf("Keys = %q, %v; want the keys the aws command returns", got.AccessKeyID, err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("an interpreter planted in the project ran on the host")
+	}
+	path, err := os.ReadFile(seen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.Join([]string{good, "/usr/bin", "/bin"}, sep); string(path) != want {
+		t.Errorf("the command's PATH = %q, want %q", path, want)
 	}
 }

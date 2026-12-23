@@ -327,7 +327,7 @@ func toolBinary(envKey, name string) string {
 	return name
 }
 
-func init() { awsprofile.LookCLI = lookAWSCLI }
+func init() { awsprofile.LookCLI, awsprofile.KeepPATHEntry = lookAWSCLI, keepAWSPATHEntry }
 
 // lookAWSCLI finds the AWS CLI that fetches keys for an SSO profile. A developer
 // build takes what PATH names. A release build takes the first PATH entry the
@@ -363,11 +363,24 @@ func lookAWSCLI(name string) (string, error) {
 	return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
 }
 
+// keepAWSPATHEntry reports whether the AWS CLI may be handed dir on its PATH. A
+// shim is often a script that finds its interpreter there, or the next aws, so a
+// release build leaves out what the agent can write, or what cannot be checked.
+func keepAWSPATHEntry(dir string) bool {
+	if !releaseBuild() {
+		return true
+	}
+	at, err := agentWritableHop(dir)
+	return err == nil && at == ""
+}
+
 // maxLinkHops bounds the links followed for one path, as the kernel does.
 const maxLinkHops = 40
 
-// agentWritableHop follows path one link at a time and returns the first link, or
-// the file at the end, that the agent can change, or "" when there is none. It is
+// agentWritableHop follows path one link at a time and returns the first link, a
+// folder it leaves through "..", or the file at the end, that the agent can
+// change, or "" when there is none. A folder passed on the way down needs no check
+// of its own: what follows it is inside it. It is
 // what makes running a path safe without resolving it first: a link the agent can
 // retarget between the check and the run is refused wherever it is on the way.
 func agentWritableHop(path string) (string, error) {
@@ -384,6 +397,9 @@ func agentWritableHop(path string) (string, error) {
 		case ".":
 			continue
 		case "..":
+			if agentWritable(at) {
+				return at, nil
+			}
 			at = filepath.Dir(at)
 			continue
 		}

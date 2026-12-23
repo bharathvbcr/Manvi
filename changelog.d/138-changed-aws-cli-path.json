@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "The AWS CLI that fetches keys for a Bedrock SSO profile is handed only the absolute `PATH` entries, and in a release build only those the agent cannot write, so a script standing in for `aws` cannot start an interpreter from the project. `~` and a relative `AWS_CA_BUNDLE` keep their meaning, and `aws sso login` is suggested only when the failure is about the sign-in."
+}
