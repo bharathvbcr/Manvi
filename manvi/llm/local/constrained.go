@@ -945,11 +945,18 @@ func (b *gbnfBuilder) compileSchema(hint string, node map[string]any, depth int)
 
 	for _, comb := range []string{"anyOf", "oneOf"} {
 		if rawList, ok := node[comb]; ok {
-			list := rawList.([]any)
+			list, ok := rawList.([]any)
+			if !ok {
+				return "", fmt.Errorf("%w: %s is not a list", errUnsupportedSchema, comb)
+			}
 			alts := make([]string, 0, len(list))
 			for i, elem := range list {
 				subHint := fmt.Sprintf("%s-%s-%d", hint, comb, i)
-				expr, err := b.compileSchema(subHint, elem.(map[string]any), depth+1)
+				variant, ok := elem.(map[string]any)
+				if !ok {
+					return "", fmt.Errorf("%w: non-object %s variant", errUnsupportedSchema, comb)
+				}
+				expr, err := b.compileSchema(subHint, variant, depth+1)
 				if err != nil {
 					return "", err
 				}
@@ -1016,7 +1023,11 @@ func (b *gbnfBuilder) compileTyped(hint, typ string, node map[string]any, depth 
 func (b *gbnfBuilder) compileArray(hint string, node map[string]any, depth int) (string, error) {
 	itemExpr := "json-value"
 	if itemsRaw, ok := node["items"]; ok {
-		expr, err := b.compileSchema(hint+"-item", itemsRaw.(map[string]any), depth+1)
+		items, ok := itemsRaw.(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("%w: tuple/non-object items", errUnsupportedSchema)
+		}
+		expr, err := b.compileSchema(hint+"-item", items, depth+1)
 		if err != nil {
 			return "", err
 		}
@@ -1129,7 +1140,11 @@ func (b *gbnfBuilder) compileObject(hint string, node map[string]any, depth int)
 	compilePropRule := func(key string) (string, error) {
 		var valExpr string
 		if rawChild, ok := props[key]; ok {
-			expr, err := b.compileSchema(hint+"-val", rawChild.(map[string]any), depth+1)
+			child, ok := rawChild.(map[string]any)
+			if !ok {
+				return "", fmt.Errorf("%w: non-object schema for property %q", errUnsupportedSchema, key)
+			}
+			expr, err := b.compileSchema(hint+"-val", child, depth+1)
 			if err != nil {
 				return "", err
 			}

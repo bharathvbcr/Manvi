@@ -162,13 +162,11 @@ func (r *Registry) apply(p Plugin) error {
 	dispose, err := p.Apply(cx)
 	if err != nil {
 		// Roll back partial effects from the failed Apply.
-		unwind(cx.effects)
-		return err
+		return errors.Join(err, unwind(cx.effects))
 	}
 	for _, key := range p.Provides() {
 		if _, ok := r.services[key]; !ok {
-			unwind(cx.effects)
-			return fmt.Errorf("declared service %q was never provided", key)
+			return errors.Join(fmt.Errorf("declared service %q was never provided", key), unwind(cx.effects))
 		}
 	}
 	r.order = append(r.order, loaded{

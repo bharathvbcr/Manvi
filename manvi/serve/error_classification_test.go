@@ -42,15 +42,26 @@ func (s stubCreditAuthorizer) AuthorizeSpend(context.Context, RelayCreditAuthReq
 	return s.res, s.err
 }
 
-func assertWireError(t *testing.T, label string, err error, wantCode string, wantRetryable bool, wantReason string, wantRetryAfter bool) *Error {
+func assertWireError(t *testing.T, label string, err error, wantCode string, wantRetryable bool, wantReason string, wantRetryAfter bool) {
+	t.Helper()
+	assertWireFields(t, label, wireError(t, label, err), wantCode, wantRetryable, wantReason, wantRetryAfter)
+}
+
+// wireError is err as the host sends it.
+func wireError(t *testing.T, label string, err error) *Error {
 	t.Helper()
 	if err == nil {
-		t.Fatalf("%s: got nil error, want %s (reason=%q)", label, wantCode, wantReason)
+		t.Fatalf("%s: got nil error, want one", label)
 	}
 	wire := workbenchHostError(label, err)
 	if wire == nil {
 		t.Fatalf("%s: workbenchHostError returned nil for %v", label, err)
 	}
+	return wire
+}
+
+func assertWireFields(t *testing.T, label string, wire *Error, wantCode string, wantRetryable bool, wantReason string, wantRetryAfter bool) {
+	t.Helper()
 	if wire.Code != wantCode {
 		t.Errorf("%s: code = %q, want %q (err=%+v)", label, wire.Code, wantCode, wire)
 	}
@@ -67,7 +78,6 @@ func assertWireError(t *testing.T, label string, err error, wantCode string, wan
 	} else if wire.RetryAfterMs != 0 {
 		t.Errorf("%s: retry_after_ms = %d, want 0 (omitted for non-retryable)", label, wire.RetryAfterMs)
 	}
-	return wire
 }
 
 func TestErrorWireJSONOmitEmpty(t *testing.T) {
@@ -138,7 +148,8 @@ func TestManagedRunnerPrepareBudgetAndStoreErrors(t *testing.T) {
 			"budget_envelope":   badTok,
 		})
 		_, err := r.Prepare(context.Background(), raw)
-		wire := assertWireError(t, "invalid envelope", err, ErrBudgetRefused, false, ReasonBudgetEnvelopeInvalid, false)
+		wire := wireError(t, "invalid envelope", err)
+		assertWireFields(t, "invalid envelope", wire, ErrBudgetRefused, false, ReasonBudgetEnvelopeInvalid, false)
 		if strings.Contains(wire.Message, badTok) {
 			t.Fatalf("raw budget envelope leaked in wire message: %q", wire.Message)
 		}
@@ -427,7 +438,8 @@ func TestClaimContinuationQueuePausedIsNonRetryable(t *testing.T) {
 	r.jobs[job.id] = job
 
 	_, err := r.claimContinuation(context.Background(), job, "req-paused", "next turn", "digest-paused", true)
-	wire := assertWireError(t, "queue paused", err, ErrBusy, false, ReasonQueuePaused, false)
+	wire := wireError(t, "queue paused", err)
+	assertWireFields(t, "queue paused", wire, ErrBusy, false, ReasonQueuePaused, false)
 	raw, mErr := json.Marshal(wire)
 	if mErr != nil {
 		t.Fatal(mErr)
@@ -441,7 +453,8 @@ func TestAllBusyRefusalSourcesHaveDistinctReasonsAndBoundedRetryAfter(t *testing
 	// Collect errors from the remaining E_BUSY sources (lanes, host_resources, memguard pressure & swap)
 	// and verify distinct reasons and bounded retry_after_ms across all E_BUSY refusal sources.
 	laneResp := busy(Request{ID: "lane-1"}, "chat")
-	laneErr := assertWireError(t, "lane busy", laneResp.Error, ErrBusy, true, ReasonLaneQueueFull, true)
+	laneErr := wireError(t, "lane busy", laneResp.Error)
+	assertWireFields(t, "lane busy", laneErr, ErrBusy, true, ReasonLaneQueueFull, true)
 
 	steward := &HostResourceSteward{
 		status: HostResourceStatusResult{
@@ -449,15 +462,18 @@ func TestAllBusyRefusalSourcesHaveDistinctReasonsAndBoundedRetryAfter(t *testing
 			Reasons: []string{"cpu load elevated"},
 		},
 	}
-	hostErr := assertWireError(t, "host pressure", steward.CheckAdmission(), ErrBusy, true, ReasonHostPressureSevere, true)
+	hostErr := wireError(t, "host pressure", steward.CheckAdmission())
+	assertWireFields(t, "host pressure", hostErr, ErrBusy, true, ReasonHostPressureSevere, true)
 
 	mgPressure := &MemguardClient{connected: true, pressureLevel: memguardPressureWarning}
 	mgPressErrRaw := mgPressure.AdmissionError()
-	mgPressErr := assertWireError(t, "memguard pressure", mgPressErrRaw, ErrBusy, true, ReasonMemguardPressure, true)
+	mgPressErr := wireError(t, "memguard pressure", mgPressErrRaw)
+	assertWireFields(t, "memguard pressure", mgPressErr, ErrBusy, true, ReasonMemguardPressure, true)
 
 	mgSwap := &MemguardClient{connected: true, pressureLevel: memguardPressureNormal, swapHot: true, swapFrac: 0.85, swapFracLimit: 0.50}
 	mgSwapErrRaw := mgSwap.AdmissionError()
-	mgSwapErr := assertWireError(t, "memguard swap", mgSwapErrRaw, ErrBusy, true, ReasonMemguardSwap, true)
+	mgSwapErr := wireError(t, "memguard swap", mgSwapErrRaw)
+	assertWireFields(t, "memguard swap", mgSwapErr, ErrBusy, true, ReasonMemguardSwap, true)
 
 	allBusyReasons := []string{
 		laneErr.Reason,

@@ -5,7 +5,6 @@ package devcouncil
 import (
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -17,9 +16,6 @@ import (
 // subprocess lowers RLIMIT_FSIZE below the replacement's size, so the write
 // fails after some bytes have gone out.
 func TestAWriteThatFailsPartWayLeavesTheOriginal(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("RLIMIT_FSIZE is not available on windows")
-	}
 	if dir := os.Getenv("MANVI_FSIZE_CHILD_DIR"); dir != "" {
 		// Only the soft limit is lowered, and only around the write: a coverage
 		// build writes its data when the child exits, and under the limit that

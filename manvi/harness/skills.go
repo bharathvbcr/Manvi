@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
@@ -74,11 +75,13 @@ const (
 // skillName is the shape a skill directory name must have. It is also the
 // traversal defence for the name the model passes to the loader tool: nothing
 // that matches can contain a separator, a dot, or a non-ASCII rune.
-var skillName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+var skillName = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+})
 
 // ValidSkillName reports whether name may name a skill directory.
 func ValidSkillName(name string) bool {
-	return len(name) <= MaxSkillNameLen && skillName.MatchString(name)
+	return len(name) <= MaxSkillNameLen && skillName().MatchString(name)
 }
 
 const badNameReason = "directory name must match [a-z0-9][a-z0-9_-]* and be at most 64 characters"

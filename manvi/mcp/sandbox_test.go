@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -43,7 +44,7 @@ while IFS= read -r line; do
   esac
 done
 `
-	if err := os.WriteFile(serverScript, []byte(scriptBody), 0o700); err != nil {
+	if err := execfiletest.WriteFile(serverScript, []byte(scriptBody)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -162,7 +163,7 @@ func TestMCPSandboxEgressAllowlistStartsAndClosesProxy(t *testing.T) {
 	}
 	root := t.TempDir()
 	serverScript := filepath.Join(root, "noop-mcp.sh")
-	if err := os.WriteFile(serverScript, []byte("#!/bin/sh\nread line\n"), 0o700); err != nil {
+	if err := execfiletest.WriteFile(serverScript, []byte("#!/bin/sh\nread line\n")); err != nil {
 		t.Fatal(err)
 	}
 

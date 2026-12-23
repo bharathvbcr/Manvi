@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["cli"],
+  "summary": "TUI diffs look the same in the inspector, the transcript and the approval card: no box around them, and no second header where the row above already names the file. A shortened diff in the approval card still says how many more lines it has."
+}

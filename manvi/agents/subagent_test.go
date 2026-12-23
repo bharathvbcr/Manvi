@@ -56,7 +56,9 @@ func TestInstanceManager(t *testing.T) {
 		},
 	}
 
-	mgr.Register(inst)
+	if err := mgr.Register(inst); err != nil {
+		t.Fatal(err)
+	}
 
 	got, ok := mgr.Get("conv-123")
 	if !ok || got.Type != "builder" {

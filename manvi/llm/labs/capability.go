@@ -9,6 +9,8 @@
 package labs
 
 import (
+	"sync"
+
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
@@ -55,61 +57,66 @@ const (
 
 // catalogue enumerates the Bedrock Claude models served by the sandboxed Labs
 // VM metered proxy. Unknown models are rejected before any request leaves the
-// process.
-var catalogue = llm.Catalogue{
-	"us.anthropic.claude-sonnet-4-5-20250929-v1:0": {
-		Provider: Name, Model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
-		ContextWindow: 200_000, MaxOutputTokens: 64_000,
-		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, RejectsSampling: true,
-		EffortLevels: []string{effortLow, effortMedium, effortHigh, effortMax},
-	},
-	"anthropic.claude-sonnet-4-5-20250929-v1:0": {
-		Provider: Name, Model: "anthropic.claude-sonnet-4-5-20250929-v1:0",
-		ContextWindow: 200_000, MaxOutputTokens: 64_000,
-		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, RejectsSampling: true,
-		EffortLevels: []string{effortLow, effortMedium, effortHigh, effortMax},
-	},
-	"us.anthropic.claude-haiku-4-5-20251001-v1:0": {
-		Provider: Name, Model: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-		ContextWindow: 200_000, MaxOutputTokens: 64_000,
-		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: false, RejectsSampling: true,
-	},
-	"anthropic.claude-haiku-4-5-20251001-v1:0": {
-		Provider: Name, Model: "anthropic.claude-haiku-4-5-20251001-v1:0",
-		ContextWindow: 200_000, MaxOutputTokens: 64_000,
-		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: false, RejectsSampling: true,
-	},
-	"us.anthropic.claude-opus-4-5-20251101-v1:0": {
-		Provider: Name, Model: "us.anthropic.claude-opus-4-5-20251101-v1:0",
-		ContextWindow: 200_000, MaxOutputTokens: 64_000,
-		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, RejectsSampling: true,
-		EffortLevels: []string{effortLow, effortMedium, effortHigh, effortMax},
-	},
-	"anthropic.claude-opus-4-5-20251101-v1:0": {
-		Provider: Name, Model: "anthropic.claude-opus-4-5-20251101-v1:0",
-		ContextWindow: 200_000, MaxOutputTokens: 64_000,
-		SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
-		SupportsReasoning: true, RejectsSampling: true,
-		EffortLevels: []string{effortLow, effortMedium, effortHigh, effortMax},
-	},
-}
+// process. Built on first use: most runs never reach
+// Labs, and startup has an allocation budget.
+var catalogue = sync.OnceValue(func() llm.Catalogue {
+	return llm.Catalogue{
+		"us.anthropic.claude-sonnet-4-5-20250929-v1:0": {
+			Provider: Name, Model: "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+			ContextWindow: 200_000, MaxOutputTokens: 64_000,
+			SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
+			SupportsReasoning: true, RejectsSampling: true,
+			EffortLevels: []string{effortLow, effortMedium, effortHigh, effortMax},
+		},
+		"anthropic.claude-sonnet-4-5-20250929-v1:0": {
+			Provider: Name, Model: "anthropic.claude-sonnet-4-5-20250929-v1:0",
+			ContextWindow: 200_000, MaxOutputTokens: 64_000,
+			SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
+			SupportsReasoning: true, RejectsSampling: true,
+			EffortLevels: []string{effortLow, effortMedium, effortHigh, effortMax},
+		},
+		"us.anthropic.claude-haiku-4-5-20251001-v1:0": {
+			Provider: Name, Model: "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+			ContextWindow: 200_000, MaxOutputTokens: 64_000,
+			SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
+			SupportsReasoning: false, RejectsSampling: true,
+		},
+		"anthropic.claude-haiku-4-5-20251001-v1:0": {
+			Provider: Name, Model: "anthropic.claude-haiku-4-5-20251001-v1:0",
+			ContextWindow: 200_000, MaxOutputTokens: 64_000,
+			SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
+			SupportsReasoning: false, RejectsSampling: true,
+		},
+		"us.anthropic.claude-opus-4-5-20251101-v1:0": {
+			Provider: Name, Model: "us.anthropic.claude-opus-4-5-20251101-v1:0",
+			ContextWindow: 200_000, MaxOutputTokens: 64_000,
+			SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
+			SupportsReasoning: true, RejectsSampling: true,
+			EffortLevels: []string{effortLow, effortMedium, effortHigh, effortMax},
+		},
+		"anthropic.claude-opus-4-5-20251101-v1:0": {
+			Provider: Name, Model: "anthropic.claude-opus-4-5-20251101-v1:0",
+			ContextWindow: 200_000, MaxOutputTokens: 64_000,
+			SupportsTools: true, SupportsStreaming: true, SupportsImages: true,
+			SupportsReasoning: true, RejectsSampling: true,
+			EffortLevels: []string{effortLow, effortMedium, effortHigh, effortMax},
+		},
+	}
+})
 
 // prices holds Bedrock on-demand rates in nano-USD per token ($1/MTok = 1000).
 // Authoritative enforcement lives in the VM proxy + Waylode central credit
 // ledger; these mirror the proxy's pricing for local reporting and estimates.
-var prices = map[string]budget.Prices{
-	"us.anthropic.claude-sonnet-4-5-20250929-v1:0": flatPrice(3_000, 15_000, 300),
-	"anthropic.claude-sonnet-4-5-20250929-v1:0":    flatPrice(3_000, 15_000, 300),
-	"us.anthropic.claude-haiku-4-5-20251001-v1:0":  flatPrice(1_000, 5_000, 100),
-	"anthropic.claude-haiku-4-5-20251001-v1:0":     flatPrice(1_000, 5_000, 100),
-	"us.anthropic.claude-opus-4-5-20251101-v1:0":   flatPrice(5_000, 25_000, 500),
-	"anthropic.claude-opus-4-5-20251101-v1:0":      flatPrice(5_000, 25_000, 500),
-}
+var prices = sync.OnceValue(func() map[string]budget.Prices {
+	return map[string]budget.Prices{
+		"us.anthropic.claude-sonnet-4-5-20250929-v1:0": flatPrice(3_000, 15_000, 300),
+		"anthropic.claude-sonnet-4-5-20250929-v1:0":    flatPrice(3_000, 15_000, 300),
+		"us.anthropic.claude-haiku-4-5-20251001-v1:0":  flatPrice(1_000, 5_000, 100),
+		"anthropic.claude-haiku-4-5-20251001-v1:0":     flatPrice(1_000, 5_000, 100),
+		"us.anthropic.claude-opus-4-5-20251101-v1:0":   flatPrice(5_000, 25_000, 500),
+		"anthropic.claude-opus-4-5-20251101-v1:0":      flatPrice(5_000, 25_000, 500),
+	}
+})
 
 func flatPrice(input, output, cacheRead int64) budget.Prices {
 	cw := input * 5 / 4
@@ -144,16 +151,16 @@ func flatPrice(input, output, cacheRead int64) budget.Prices {
 
 // Capability returns the descriptor for a catalogued Bedrock model.
 func Capability(model string) (llm.Capability, bool) {
-	return catalogue.Lookup(model)
+	return catalogue().Lookup(model)
 }
 
 // Models returns the sorted list of models served by the labs-vm adapter.
 func Models() []string {
-	return catalogue.Models()
+	return catalogue().Models()
 }
 
 // PriceOf returns the nano-USD pricing for a catalogued model.
 func PriceOf(model string) (budget.Prices, bool) {
-	p, ok := prices[model]
+	p, ok := prices()[model]
 	return p, ok
 }

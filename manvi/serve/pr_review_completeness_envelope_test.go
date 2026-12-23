@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -249,7 +250,7 @@ func TestPRDevMapImpactCompletenessEnvelopeWalkCaveatsAndUnavailableKinds(t *tes
 	base := "1111111111111111111111111111111111111111"
 	head := "2222222222222222222222222222222222222222"
 	raw := `{
-		"repository": {"root": "` + root + `"},
+		"repository": {"root": ` + strconv.Quote(root) + `},
 		"change": "` + base + `..` + head + `",
 		"complete": false,
 		"changed_files": [{"path": "a.go", "status": {"kind": "modified"}}],

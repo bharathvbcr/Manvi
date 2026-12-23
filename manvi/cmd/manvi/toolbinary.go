@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
+	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -323,6 +325,117 @@ func toolBinary(envKey, name string) string {
 		}
 	}
 	return name
+}
+
+func init() { awsprofile.LookCLI, awsprofile.KeepPath = lookAWSCLI, keepAWSPath }
+
+// lookAWSCLI finds the AWS CLI that fetches keys for an SSO profile. A developer
+// build takes what PATH names. A release build takes the first PATH entry the
+// agent cannot change, and returns the entry itself rather than what it links to:
+// a program many commands link to, as mise and snap have, goes by the name it is
+// run under, and run under its own name `configure` is a task a repository can
+// define.
+func lookAWSCLI(name string) (string, error) {
+	if !releaseBuild() {
+		return exec.LookPath(name)
+	}
+	var refused error
+	p, ok := lookPathWhere(name, func(p string) (string, bool) {
+		at, err := agentWritableHop(p)
+		if err == nil && at == "" {
+			return p, true
+		}
+		if refused == nil {
+			if err != nil {
+				refused = fmt.Errorf("%s was not used, because where it leads could not be checked: %w", p, err)
+			} else {
+				refused = fmt.Errorf("%s was not used, because the agent can write %s (it is in the project or the folder Manvi was started in, or below it); put one outside on PATH, or start Manvi in another folder", p, at)
+			}
+		}
+		return "", false
+	})
+	switch {
+	case ok:
+		return p, nil
+	case refused != nil:
+		return "", refused
+	}
+	return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
+}
+
+// keepAWSPath reports whether the AWS CLI may be handed path to find programs
+// through. A shim is often a script that finds its interpreter there, or the next
+// aws, so a release build leaves out what the agent can write, or what cannot be
+// checked.
+func keepAWSPath(path string) bool {
+	if !releaseBuild() {
+		return true
+	}
+	at, err := agentWritableHop(path)
+	return err == nil && at == ""
+}
+
+// maxLinkHops bounds the links followed for one path, as the kernel does.
+const maxLinkHops = 40
+
+// agentWritableHop follows path one link at a time and returns the first link, a
+// folder it leaves through "..", or the file at the end, that the agent can
+// change, or "" when there is none. A folder passed on the way down needs no check
+// of its own: what follows it is inside it. It is
+// what makes running a path safe without resolving it first: a link the agent can
+// retarget between the check and the run is refused wherever it is on the way.
+func agentWritableHop(path string) (string, error) {
+	sep := string(filepath.Separator)
+	split := func(p string) (root string, rest []string) {
+		vol := filepath.VolumeName(p)
+		return vol + sep, strings.FieldsFunc(filepath.ToSlash(p[len(vol):]), func(r rune) bool { return r == '/' })
+	}
+	at, rest := split(path)
+	for hops := 0; len(rest) > 0; {
+		name := rest[0]
+		rest = rest[1:]
+		switch name {
+		case ".":
+			continue
+		case "..":
+			if agentWritable(at) {
+				return at, nil
+			}
+			at = filepath.Dir(at)
+			continue
+		}
+		next := filepath.Join(at, name)
+		info, err := os.Lstat(next)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			at = next
+			continue
+		}
+		if agentWritable(at) {
+			return next, nil
+		}
+		if hops++; hops > maxLinkHops {
+			return "", fmt.Errorf("%s: more than %d links", path, maxLinkHops)
+		}
+		target, err := os.Readlink(next)
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			var parts []string
+			at, parts = split(target)
+			rest = append(parts, rest...)
+			continue
+		}
+		_, parts := split(target)
+		rest = append(parts, rest...)
+	}
+	if agentWritable(at) {
+		return at, nil
+	}
+	return "", nil
 }
 
 // releaseSearch is the one list of places a release build looks for a program,

@@ -105,12 +105,12 @@ func TestMaviFingerprintRepoAndNonRepo(t *testing.T) {
 
 	// Initialize a git repository with tracked, modified, deleted, and untracked files.
 	repo := filepath.Join(dir, "repo")
-	if err := os.MkdirAll(repo, 0o755); err != nil {
+	if err := os.MkdirAll(repo, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	git := func(args ...string) {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"}, args...)...)
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"}, args...)...)
 		cmd.Dir = repo
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v\n%s", args, err, out)
@@ -221,7 +221,7 @@ func TestMaviSocketSessionSurvivesReconnectAndPreservesApproval(t *testing.T) {
 	}
 
 	// Client 1 starts a Mavi session, triggers an approval request, and disconnects.
-	c1, err := net.Dial("unix", sockPath)
+	c1, err := (&net.Dialer{}).DialContext(t.Context(), "unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,7 +257,7 @@ func TestMaviSocketSessionSurvivesReconnectAndPreservesApproval(t *testing.T) {
 	}
 
 	// Client 2 reconnects, calls serve.status, sees sess-remote-1 alive, and answers req-42.
-	c2, err := net.Dial("unix", sockPath)
+	c2, err := (&net.Dialer{}).DialContext(t.Context(), "unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
 	}

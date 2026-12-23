@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 var t0 = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
@@ -104,7 +105,7 @@ if [ -f "$d/fail" ]; then cat "$d/fail" >&2; exit 255; fi
 if [ -f "$d/stdout" ]; then cat "$d/stdout"; exit 0; fi
 printf '{"Version": 1, "AccessKeyId": "ASIAROLE%04d", "SecretAccessKey": "role-secret-%d", "SessionToken": "role-session-%d", "Expiration": "%s"}\n' "$n" "$n" "$n" "$(cat "$d/expires")"
 `
-	if err := os.WriteFile(c.path, []byte(script), 0o700); err != nil {
+	if err := execfiletest.WriteFile(c.path, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	c.expires(t, t0.Add(time.Hour))
@@ -381,7 +382,7 @@ func TestSSOProfileWithoutTheCLIIsUnusable(t *testing.T) {
 func TestCLIRunIsBoundedByTheContext(t *testing.T) {
 	f := newFixture(t, ssoConfig, "")
 	cli := newFakeCLI(t)
-	if err := os.WriteFile(cli.path, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700); err != nil {
+	if err := execfiletest.WriteFile(cli.path, []byte("#!/bin/sh\nexec sleep 30\n")); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -524,5 +525,84 @@ func TestLegacyExpiryFormatParses(t *testing.T) {
 	got, err := parseExpiry("2020-06-17T10:02:08UTC")
 	if err != nil || !got.Equal(time.Date(2020, 6, 17, 10, 2, 8, 0, time.UTC)) {
 		t.Fatalf("parseExpiry = %v, %v", got, err)
+	}
+}
+
+// The CLI runs in the root folder, never where Manvi is working: a tool that
+// reads its settings from the current folder would read the project's. A
+// relative config path still means what it meant to Manvi.
+func TestTheCLIRunsAwayFromTheWorkingFolder(t *testing.T) {
+	f := newFixture(t, ssoConfig, "")
+	cli := newFakeCLI(t)
+	if err := execfiletest.WriteFile(cli.path, []byte("#!/bin/sh\npwd -P > '"+cli.dir+"/pwd'\nprintf '%s' \"$PWD\" > '"+cli.dir+"/pwdvar'\ncat \"$AWS_CONFIG_FILE\" > '"+cli.dir+"/config'\nexit 1\n")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Dir(f.config))
+	src := New("work", Options{ConfigFile: filepath.Base(f.config), KeysFile: f.keys, SSOCacheDir: f.cache, CLI: cli.path, Now: func() time.Time { return t0 }})
+	if _, err := src.Keys(t.Context()); err == nil {
+		t.Fatal("Keys succeeded from a CLI that failed")
+	}
+	if got := strings.TrimSpace(cli.read(t, "pwd")); got != "/" {
+		t.Errorf("the CLI ran in %q, want /", got)
+	}
+	if got := cli.read(t, "pwdvar"); got != "/" {
+		t.Errorf("the CLI was told PWD=%q, want /", got)
+	}
+	if got := cli.read(t, "config"); got != ssoConfig {
+		t.Errorf("the CLI read %q through AWS_CONFIG_FILE, want the profile's config", got)
+	}
+}
+
+// The CLI is run in another folder, so the paths it is handed must still mean
+// what the operator wrote: ~ is their home, as the AWS CLI reads it, and a
+// relative CA bundle is beside where they started Manvi.
+func TestPathsHandedToTheCLIKeepTheirMeaning(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(home, "aws.conf"), []byte(ssoConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	t.Chdir(work)
+	work, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := newFakeCLI(t)
+	if err := execfiletest.WriteFile(cli.path, []byte("#!/bin/sh\nprintf '%s|%s|%s' \"$AWS_CONFIG_FILE\" \"$AWS_SHARED_CREDENTIALS_FILE\" \"$AWS_CA_BUNDLE\" > '"+cli.dir+"/paths'\nexit 1\n")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_CONFIG_FILE", "~/aws.conf")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "~/keys")
+	t.Setenv("AWS_CA_BUNDLE", "ca.pem")
+	if _, err := New("work", Options{CLI: cli.path}).Keys(t.Context()); err == nil {
+		t.Fatal("Keys succeeded from a CLI that failed")
+	}
+	want := strings.Join([]string{filepath.Join(home, "aws.conf"), filepath.Join(home, "keys"), filepath.Join(work, "ca.pem")}, "|")
+	if got := cli.read(t, "paths"); got != want {
+		t.Errorf("the CLI was handed %q, want %q", got, want)
+	}
+}
+
+// Signing in again does not help when a version manager's shim has no version
+// to run, so only a failure about the sign-in suggests it.
+func TestOnlyASignInFailureSuggestsSigningIn(t *testing.T) {
+	for _, tt := range []struct {
+		stderr string
+		login  bool
+	}{
+		{"Error when retrieving token from sso: Token has expired and refresh failed", true},
+		{"The SSO session associated with this profile has expired or is otherwise invalid.", true},
+		{"mise ERROR No version is set for shim: aws", false},
+		{"No version is set for command aws. Consider adding one of the following versions in your config file", false},
+		{"pyenv: aws: command not found", false},
+	} {
+		f := newFixture(t, ssoConfig, "")
+		cli := newFakeCLI(t)
+		cli.write(t, "fail", tt.stderr)
+		_, err := f.source("work", cli, func() time.Time { return t0 }).Keys(t.Context())
+		if err == nil || !strings.Contains(err.Error(), tt.stderr) || strings.Contains(err.Error(), "aws sso login") != tt.login {
+			t.Errorf("%q: err = %v; want it quoted, and `aws sso login` suggested = %v", tt.stderr, err, tt.login)
+		}
 	}
 }

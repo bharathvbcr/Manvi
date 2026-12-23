@@ -121,7 +121,7 @@ func TestEpisodeRowStarvedServingJSONRoundTrip(t *testing.T) {
 func TestExternalDriversTimeoutNeverEmitServingStarvation(t *testing.T) {
 	tmp := t.TempDir()
 	sandbox := filepath.Join(tmp, "sandbox")
-	if err := os.MkdirAll(sandbox, 0o755); err != nil {
+	if err := os.MkdirAll(sandbox, 0o750); err != nil {
 		t.Fatalf("mkdir sandbox: %v", err)
 	}
 	hangBin := filepath.Join(tmp, "hang-cli")
@@ -246,7 +246,7 @@ func TestInProcessDriverStarvedServingClassification(t *testing.T) {
 			tmp := t.TempDir()
 			sandbox := filepath.Join(tmp, "sandbox")
 			privTmp := filepath.Join(tmp, "tmp")
-			if err := os.MkdirAll(sandbox, 0o755); err != nil {
+			if err := os.MkdirAll(sandbox, 0o750); err != nil {
 				t.Fatalf("mkdir sandbox: %v", err)
 			}
 			if err := os.MkdirAll(privTmp, 0o700); err != nil {
@@ -426,7 +426,7 @@ from mh.runtime import is_starved_episode
 cases = json.load(sys.stdin)
 print(json.dumps({c["name"]: bool(is_starved_episode(c["row"])) for c in cases}))
 `
-	cmd := exec.Command(py, "-c", script)
+	cmd := exec.CommandContext(t.Context(), py, "-c", script)
 	cmd.Dir = repoBenchRoot(t)
 	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
 	cmd.Stdin = strings.NewReader(string(payload))

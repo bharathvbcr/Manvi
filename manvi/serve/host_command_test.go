@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -54,6 +55,10 @@ func unmarked(p CommandCheckParams) CommandCheckParams {
 // the marker is refused outright, as it was before there was a marker.
 func TestAHostCommandIsAllowedOnlyWhenMarked(t *testing.T) {
 	root := t.TempDir()
+	wild := "c*.txt"
+	if runtime.GOOS == "windows" {
+		wild = "c[1].txt" // no Windows file name can hold a *, so the gate refuses one
+	}
 	host := Options{HardRules: true, Posture: PostureHost}
 	for _, argv := range [][]string{
 		{"worktree", "add", "-b", "feat/x", filepath.Join(filepath.Dir(root), "wt")},
@@ -74,7 +79,7 @@ func TestAHostCommandIsAllowedOnlyWhenMarked(t *testing.T) {
 		{"restore", "--source", hostTestOID, "--", ":(literal)a.txt"},
 		{"restore", "--source", hostTestOID + "^", "--", ":(literal)docs/[a] *.md"},
 		{"restore", "--", ":(literal)docs/[a] *.md"},
-		{"checkout", "--ours", "--", ":(literal)a b.txt", ":(literal)c*.txt"},
+		{"checkout", "--ours", "--", ":(literal)a b.txt", ":(literal)" + wild},
 		{"checkout", "--theirs", "--", ":(literal)a.txt"},
 		{"rm", "-f", "--", ":(literal)a.txt"},
 		{"clean", "-f", "-d", "-q", "--", ":(literal)a.txt"},
@@ -207,9 +212,9 @@ func TestTheHostsPlainLinesNeedNoMarker(t *testing.T) {
 	root := t.TempDir()
 	host := Options{HardRules: true, Posture: PostureHost}
 	names := []string{"src/a b.rs", "docs/*.md", "nöté/名前.txt", "it's"}
-	literal := make([]string, len(names))
-	for i, name := range names {
-		literal[i] = ":(literal)" + name
+	literal := make([]string, 0, len(names)+124)
+	for _, name := range names {
+		literal = append(literal, ":(literal)"+name)
 	}
 	for i := range 124 {
 		names = append(names, fmt.Sprintf("src/file %d.rs", i))

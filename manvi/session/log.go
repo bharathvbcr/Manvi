@@ -387,14 +387,15 @@ type (
 	// a flag: DenialData has nowhere to put them, so a resumed session could
 	// see the rule but never learn what let the call through.
 	QualificationData struct {
-		ToolCallID llm.CallID `json:"tool_call_id"`
-		Tool       string     `json:"tool"`
-		Rule       string     `json:"rule"`
-		Severity   string     `json:"severity"`
-		Reason     string     `json:"reason"`
-		Demoted    string     `json:"demoted,omitempty"`
-		Widened    string     `json:"widened,omitempty"`
-		Degraded   []string   `json:"degraded,omitempty"`
+		ToolCallID        llm.CallID        `json:"tool_call_id"`
+		Tool              string            `json:"tool"`
+		Rule              string            `json:"rule"`
+		Severity          string            `json:"severity"`
+		Reason            string            `json:"reason"`
+		Demoted           string            `json:"demoted,omitempty"`
+		Widened           string            `json:"widened,omitempty"`
+		Degraded          []string          `json:"degraded,omitempty"`
+		QualificationKind QualificationKind `json:"qualification_kind,omitempty"`
 	}
 	// GrantData records an override that cleared a block.
 	GrantData struct {

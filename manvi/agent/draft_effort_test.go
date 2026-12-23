@@ -29,7 +29,7 @@ func TestDraftCarriesTheTierTheNextTurnsFirstRequestSends(t *testing.T) {
 	}
 
 	next := userMessage("second task")
-	draft := h.loop.Draft(next)
+	draft := h.loop.Draft(t.Context(), next)
 	before := len(h.provider.Requests())
 	if _, err := h.loop.Run(context.Background(), next); err != nil {
 		t.Fatal(err)

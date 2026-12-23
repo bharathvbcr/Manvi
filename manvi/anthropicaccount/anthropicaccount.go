@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -45,7 +46,7 @@ const (
 	maxKeyBytes = 512
 )
 
-var accountName = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+var accountName = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^[A-Za-z0-9._-]+$`) })
 
 type Account struct {
 	Name      string `json:"name"`
@@ -109,7 +110,7 @@ func ParseRegistry(data []byte) ([]Account, error) {
 		if len(fields) > 2 {
 			return nil, fmt.Errorf("line %d: want \"<name> [workspace]\", got %d fields", i+1, len(fields))
 		}
-		if !accountName.MatchString(fields[0]) {
+		if !accountName().MatchString(fields[0]) {
 			return nil, fmt.Errorf("line %d: account name %q is not letters, digits, '.', '_' or '-'", i+1, fields[0])
 		}
 		if seen[fields[0]] {
@@ -161,7 +162,7 @@ func Choose(accounts []Account, flagName, envName, dir, home string, withFallbac
 	if name == "" {
 		name, source = accounts[0].Name, "default"
 	}
-	if !accountName.MatchString(name) {
+	if !accountName().MatchString(name) {
 		return Selection{}, fmt.Errorf("account name %q (from %s) is not letters, digits, '.', '_' or '-'", name, source)
 	}
 	sel := Selection{Source: source}

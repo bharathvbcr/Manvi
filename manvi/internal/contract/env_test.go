@@ -40,6 +40,7 @@ var knownDynamicEnvReads = map[string]string{
 	"mcp/manager.go k":                      "the same EnvPassthrough names, read by Manager.SecretValues only to hand their values to the scrubber so a server echoing its token is redacted; nothing is configured by them",
 	"cmd/manvi/main.go dcgrep.BinaryEnv":    "a constant in DevCouncil's dc/dcgrep package (MANVI_GREP_BINARY), outside this module, so the scan cannot read it; documented in the binaries table",
 	"cmd/manvibench/drivers.go name":        "the loop over scopedProviderEnvNames: a fixed literal list of the selected provider's credential names (each documented in the provider tables), forwarded only to manvibench's manvi-cli child and only under --forward-provider-credentials (default off), never interpreted by the harness",
+	"childenv/childenv.go name":             "allowlistedEnv's loop over gitAllowlist, awsCLIAllowlist and awsCLIFolders: fixed literal lists in that file, forwarded to a git or AWS CLI child and never interpreted by the harness",
 	"credentials/brokersource_unix.go name": "firstNonEmptyEnv's loop over the MANVI_CRED_BROKER_* and WAYLODE_CRED_BROKER_* constants its callers in that file pass; documented with the credential broker",
 }
 

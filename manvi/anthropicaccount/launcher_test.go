@@ -80,7 +80,7 @@ func newHarness(t *testing.T, registry string) *harness {
 
 func write(t *testing.T, path, body string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
@@ -223,7 +223,7 @@ func TestSelectionOrder(t *testing.T) {
 	h := newHarness(t, "main\nalt wrkspc_01Alt\n")
 	repo := filepath.Join(h.home, "Code", "proj")
 	sub := filepath.Join(repo, "pkg", "deep")
-	if err := os.MkdirAll(sub, 0o755); err != nil {
+	if err := os.MkdirAll(sub, 0o750); err != nil {
 		t.Fatal(err)
 	}
 
@@ -262,7 +262,7 @@ func TestMarkerInHomeIsIgnored(t *testing.T) {
 	h := newHarness(t, "main\nalt\n")
 	write(t, filepath.Join(h.home, MarkerName), "alt\n")
 	dir := filepath.Join(h.home, "Code")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if code := h.run(dir, "which", "--json"); code != 0 {

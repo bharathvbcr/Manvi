@@ -1035,14 +1035,14 @@ func writeProxyError(conn net.Conn, status int, body string) error {
 
 func (d *deadlineConn) Read(b []byte) (int, error) {
 	if d.idleTimeout > 0 {
-		_ = d.Conn.SetReadDeadline(time.Now().Add(d.idleTimeout))
+		_ = d.SetReadDeadline(time.Now().Add(d.idleTimeout))
 	}
 	return d.Conn.Read(b)
 }
 
 func (d *deadlineConn) Write(b []byte) (int, error) {
 	if d.idleTimeout > 0 {
-		_ = d.Conn.SetWriteDeadline(time.Now().Add(d.idleTimeout))
+		_ = d.SetWriteDeadline(time.Now().Add(d.idleTimeout))
 	}
 	return d.Conn.Write(b)
 }

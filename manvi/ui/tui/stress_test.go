@@ -82,11 +82,11 @@ func TestRandomInputNeverPanicsAndNeverStartsATurnDuringOne(t *testing.T) {
 			// The runner's own bookkeeping, mirrored: a turn ends, and the App
 			// is told, which is what clears Status.Busy.
 			if busy && rng.Intn(6) == 0 {
-				a.Dispatch(ActionTurnEnded{SessionID: a.Current().ID})
+				a.Dispatch(ActionTurnEnded{SessionID: currentView(t, a).ID})
 				busy = false
 			}
 			if busy {
-				a.Dispatch(ActionTurnStarted{SessionID: a.Current().ID})
+				a.Dispatch(ActionTurnStarted{SessionID: currentView(t, a).ID})
 			}
 			if a.Quitting() {
 				break
@@ -126,7 +126,7 @@ func TestChoosingInTheSettingsPickerNeverEmitsAnEffect(t *testing.T) {
 
 		for step := 0; step < 1500; step++ {
 			inPicker := a.overlay != nil && a.overlay.Kind == OverlaySettings
-			before := a.Current().Prompt.Value()
+			before := currentView(t, a).Prompt.Value()
 
 			var effects []Effect
 			if rng.Intn(4) == 0 {
@@ -141,7 +141,7 @@ func TestChoosingInTheSettingsPickerNeverEmitsAnEffect(t *testing.T) {
 				if len(effects) != 0 {
 					t.Fatalf("seed %d step %d: acting in the settings picker produced %#v", seed, step, effects)
 				}
-				now := a.Current().Prompt.Value()
+				now := currentView(t, a).Prompt.Value()
 				// Either the draft is untouched, or the composer holds a set
 				// command with no value filled in. The picker never chooses a
 				// value; that is what keeps it from being a second way to move
@@ -155,7 +155,7 @@ func TestChoosingInTheSettingsPickerNeverEmitsAnEffect(t *testing.T) {
 			}
 
 			if a.overlay == nil && rng.Intn(3) == 0 {
-				a.Current().Prompt.Clear()
+				currentView(t, a).Prompt.Clear()
 				a.openSettings()
 			}
 		}
@@ -184,7 +184,7 @@ func TestOverlayInvariantsHoldUnderRandomNavigation(t *testing.T) {
 		case 2:
 			o.SetFilter(strings.Repeat("k", rng.Intn(9)))
 		case 3:
-			o.Query().SetValue(string(rune('a' + rng.Intn(26))))
+			overlayQuery(t, o).SetValue(string(rune('a' + rng.Intn(26))))
 			o.Refilter()
 		default:
 			o.HoverAt(rng.Intn(50), rng.Intn(50))

@@ -97,7 +97,7 @@ func TestNewTurnLoopInvokesAttachBusHook(t *testing.T) {
 
 	preSteps := 0
 	stoppings := 0
-	loop, err := NewTurnLoop(TurnFace{
+	loop, err := NewTurnLoop(t.Context(), TurnFace{
 		MaxSteps: 5,
 		AttachBus: func(b *bus.Bus) error {
 			if _, err := bus.OnWaterfall(b, func(e agent.PreStep, next bus.Next[agent.PreStep]) agent.PreStep {
@@ -378,7 +378,7 @@ func TestNewTurnLoopDrainsInboxBeforeCompaction(t *testing.T) {
 	inbox <- parentSteering
 
 	pipe := tools.NewRegistry(bus.New())
-	loop, err := NewTurnLoop(TurnFace{
+	loop, err := NewTurnLoop(t.Context(), TurnFace{
 		MaxSteps:  4,
 		MaxTokens: 1024,
 	}, TurnDeps{
@@ -496,7 +496,7 @@ func TestNewTurnLoopInboxDrainsFIFOAndPreparesOnce(t *testing.T) {
 	close(inbox)
 
 	pipe := tools.NewRegistry(bus.New())
-	loop, err := NewTurnLoop(TurnFace{
+	loop, err := NewTurnLoop(t.Context(), TurnFace{
 		MaxSteps:  4,
 		MaxTokens: 1024,
 	}, TurnDeps{
@@ -578,7 +578,7 @@ func TestNewTurnLoopEmptyInboxPreservesAttachBusOrder(t *testing.T) {
 	inbox := make(chan string, 1) // empty
 	var attachBusPreStepCount int
 	pipe := tools.NewRegistry(bus.New())
-	loop, err := NewTurnLoop(TurnFace{
+	loop, err := NewTurnLoop(t.Context(), TurnFace{
 		MaxSteps:  4,
 		MaxTokens: 1024,
 		AttachBus: func(b *bus.Bus) error {
@@ -615,7 +615,7 @@ func TestNewTurnLoopFailureWithInboxReturnsError(t *testing.T) {
 	inbox <- "pending"
 
 	// Missing Model causes agent.NewLoop to fail after inbox attachment.
-	if _, err := NewTurnLoop(TurnFace{MaxSteps: 4}, TurnDeps{
+	if _, err := NewTurnLoop(t.Context(), TurnFace{MaxSteps: 4}, TurnDeps{
 		Log:   session.NewLog(),
 		Tools: tools.NewRegistry(bus.New()),
 		Inbox: inbox,
@@ -624,7 +624,7 @@ func TestNewTurnLoopFailureWithInboxReturnsError(t *testing.T) {
 	}
 
 	// Nil log with non-nil inbox must fail during inbox attachment.
-	if _, err := NewTurnLoop(TurnFace{MaxSteps: 4}, TurnDeps{
+	if _, err := NewTurnLoop(t.Context(), TurnFace{MaxSteps: 4}, TurnDeps{
 		Tools: tools.NewRegistry(bus.New()),
 		Inbox: inbox,
 	}); err == nil {
@@ -642,7 +642,7 @@ func TestNewTurnLoopFailureWithInboxReturnsError(t *testing.T) {
 		}},
 	})
 	attachErr := errors.New("sensor failed")
-	if _, err := NewTurnLoop(TurnFace{
+	if _, err := NewTurnLoop(t.Context(), TurnFace{
 		MaxSteps: 4,
 		AttachBus: func(*bus.Bus) error {
 			return attachErr
