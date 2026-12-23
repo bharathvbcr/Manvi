@@ -175,6 +175,17 @@ func TestContextOverflowIsReported(t *testing.T) {
 	}
 }
 
+// TestAFailedAutomaticSummaryIsReported: the turn went on, but a request was
+// paid for and history was shortened or dropped where a summary was meant to be.
+func TestAFailedAutomaticSummaryIsReported(t *testing.T) {
+	got := noticeText(outcomeNotices(agent.Outcome{AutoSummaryFailed: "it was cut off", Steps: 4}, 500))
+	for _, want := range []string{"it was cut off", "/compact", autoCompactKey} {
+		if !strings.Contains(got, want) {
+			t.Errorf("notice lacks %q:\n%s", want, got)
+		}
+	}
+}
+
 // TestTerminalStopReasonsAreReported. A refusal and an unmappable stop look
 // identical to a completed turn on every other field: text arrived, no tool
 // calls, nothing truncated, nothing empty. Outcome.StopReason was set every
@@ -251,6 +262,8 @@ func TestEveryOutcomeFieldIsClassified(t *testing.T) {
 			"an operator needs a notice for",
 		"UnpricedSteps": "rendered on the usage event, where it turns the cost into a lower bound " +
 			"(\"at least $X\") or into \"unpriced\" rather than $0.00; see costText",
+		"AutoSummaries": "each one is announced in the transcript where it happened, as the notice ui.Project " +
+			"makes of its history_evicted event; a count at the end would say it twice",
 	}
 	// Fields whose notice fires from a different field being set. Listing them
 	// keeps the map honest rather than letting them fall into `silent`.

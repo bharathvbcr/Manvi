@@ -816,7 +816,8 @@ func (h *harnessHost) closeSessionStore() error {
 	return err
 }
 
-// Commands lists the slash commands, which are the CLI subcommands.
+// Commands lists the slash commands, which are the CLI subcommands, plus
+// /compact, which acts on an open conversation and so has no CLI form.
 //
 // Same names, same arguments, same code. A TUI with its own parallel command
 // implementations is a second surface to keep in step, and the two diverge on
@@ -1653,6 +1654,18 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 		},
 		{
 			spec: tui.CommandSpec{
+				Name:      "compact",
+				ArgPolicy: tui.ArgsNone,
+				Summary:   "summarize conversation, free context",
+				Detail:    "Have the model summarize the conversation and continue from the summary. The transcript on screen stays.",
+				Mutating:  true,
+			},
+			handler: func(ctx context.Context, env commandEnv, _ []string) (string, error) {
+				return "", env.host.compactCommand(ctx, env.session, env.sessionID, env.out)
+			},
+		},
+		{
+			spec: tui.CommandSpec{
 				Name:    "flags",
 				Args:    clidocs.FormatCommandArgs("flags"),
 				Summary: "inspect or change harness settings",
@@ -1998,6 +2011,11 @@ func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, 
 		return "", nil
 	}
 	if entry.spec.ArgPolicy == tui.ArgsNone {
+		if _, cli := clidocs.LookupCommand(name); !cli && len(fields) > 0 {
+			// requireNoArgs points at 'manvi NAME --help', which only a command
+			// the CLI also has can answer.
+			return "", fmt.Errorf("/%s takes no arguments", name)
+		}
 		if err := requireNoArgs(name, fields); err != nil {
 			return "", err
 		}
@@ -2390,15 +2408,6 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string, images
 		return err
 	}
 	defer s.endTurn()
-	if s.attachment().provider == nil {
-		if err := h.attachProvider(ctx, s); err != nil {
-			// Returned rather than swallowed. A harness that accepts a prompt
-			// and quietly does nothing because it has no credential is worse
-			// than one that refuses: the operator waits for a reply that was
-			// never going to come.
-			return err
-		}
-	}
 	// A panic in the turn is recovered by the runner and reported as an error,
 	// which leaves the terminal intact; it must not also lose the log. The log
 	// is enqueued and flushed synchronously here on the way past and the panic
@@ -2411,15 +2420,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string, images
 		}
 	}()
 
-	// One snapshot for the whole turn. Reading the fields individually would
-	// let a settings change land between two of them and start a turn with a
-	// provider from before it and a model from after.
-	at := s.attachment()
-	if at.provider == nil {
-		return errors.New("no model provider is attached to this session")
-	}
-
-	systemPrompt, postTurn, turnTools, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
+	loop, at, err := h.sessionLoop(ctx, s, sessionID)
 	if err != nil {
 		return err
 	}
@@ -2429,43 +2430,8 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string, images
 	before := s.subMeter.ByModel()
 	s.liveUsage.start(s.subMeter.Total())
 
-	loop, err := newTurnLoop(ctx, turnFace{
-		maxTokens: tuiMaxTokens(at.provider.Name()),
-		maxSteps:  maxSteps(h.reg),
-		readOnly:  h.isPlanMode(),
-		check: &sensor{
-			native:  s.native,
-			log:     s.log,
-			flags:   h.reg,
-			policy:  postTurnPolicyFromSpec(postTurn, h.reg),
-			command: operatorVerifyCommand(),
-		},
-	}, turnDeps{
-		provider: at.provider, models: at.registry, model: at.model,
-		effort: at.effort, effortCeiling: at.effortCeiling,
-		systemPrompt:    systemPrompt,
-		coreToolsOnly:   coreOnly,
-		assertInvariant: assertInvariant(h.reg),
-		sessionID:       sessionID,
-		log:             s.log, tools: turnTools,
-	})
-	if err != nil {
-		return err
-	}
-
 	sink := h.sinkFor(sessionID)
-	runCtx := transport.WithRetryObserver(ctx, func(_ context.Context, info transport.RetryInfo) {
-		sink.Emit(ui.Event{
-			Kind:        ui.KindStatus,
-			At:          time.Now().UTC(),
-			Phase:       "retrying",
-			Attempt:     info.Attempt,
-			MaxAttempts: info.MaxAttempts,
-			HTTPStatus:  info.Status,
-			WaitMillis:  info.Delay.Milliseconds(),
-			Text:        fmt.Sprintf("retrying (attempt %d/%d)", info.Attempt, info.MaxAttempts),
-		})
-	})
+	runCtx := withRetryStatus(ctx, sink)
 
 	content := make([]llm.ContentBlock, 0, 1+len(images))
 	if text != "" || len(images) == 0 {
@@ -2487,17 +2453,7 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string, images
 	// said "headless and TUI sessions persist". Only the headless path ever
 	// called Save: closing the window discarded the whole conversation, and the
 	// resume that the CLI advertises had no counterpart here.
-	persistErr := h.persist(s)
-
-	if persistErr != nil {
-		// Reported, never silent. A session that is not being written to disk
-		// looks exactly like one that is, right up to the moment someone needs
-		// it back.
-		sink.Emit(ui.Event{
-			Kind: ui.KindNotice, At: time.Now().UTC(),
-			Text: "this session is not being saved: " + persistErr.Error(),
-		})
-	}
+	h.persistOrSay(s, sink)
 	own := turnUsage(at.provider, at.model, outcome)
 	delegated := s.subMeter.Since(before)
 	if err != nil {
@@ -2508,6 +2464,128 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string, images
 	}
 	h.reportTurn(sink, own, delegated, outcome)
 	return nil
+}
+
+// sessionLoop builds the loop for one request of this session, attaching a
+// provider first if the session has none, and returns it with the provider
+// snapshot it was built from. A turn and /compact both come through here, so the
+// summary is asked for under the same model, prompt and tools the next turn uses.
+func (h *harnessHost) sessionLoop(ctx context.Context, s *tuiSession, sessionID string) (*agent.Loop, attached, error) {
+	if s.attachment().provider == nil {
+		if err := h.attachProvider(ctx, s); err != nil {
+			// Returned rather than swallowed. A harness that accepts a prompt
+			// and quietly does nothing because it has no credential is worse
+			// than one that refuses: the operator waits for a reply that was
+			// never going to come.
+			return nil, attached{}, err
+		}
+	}
+	// One snapshot for the whole turn. Reading the fields individually would
+	// let a settings change land between two of them and start a turn with a
+	// provider from before it and a model from after.
+	at := s.attachment()
+	if at.provider == nil {
+		return nil, attached{}, errors.New("no model provider is attached to this session")
+	}
+
+	systemPrompt, postTurn, turnTools, coreOnly, err := h.prepareTurn(ctx, s, sessionID, at)
+	if err != nil {
+		return nil, attached{}, err
+	}
+
+	loop, err := newTurnLoop(ctx, turnFace{
+		maxTokens: tuiMaxTokens(at.provider.Name()),
+		maxSteps:  maxSteps(h.reg),
+		readOnly:  h.isPlanMode(),
+
+		autoCompact: autoCompact(h.reg),
+		check: &sensor{
+			native:  s.native,
+			log:     s.log,
+			flags:   h.reg,
+			policy:  postTurnPolicyFromSpec(postTurn, h.reg),
+			command: operatorVerifyCommand(),
+		},
+	}, turnDeps{
+		provider: at.provider, models: at.registry, model: at.model,
+		effort: at.effort, effortCeiling: at.effortCeiling,
+		systemPrompt:    systemPrompt,
+		coreToolsOnly:   coreOnly,
+		assertInvariant: assertInvariant(h.reg),
+		sessionID:       sessionID,
+		log:             s.log, tools: turnTools,
+	})
+	if err != nil {
+		return nil, attached{}, err
+	}
+	return loop, at, nil
+}
+
+// withRetryStatus reports each transport retry made under the returned context
+// as a status on sink.
+func withRetryStatus(ctx context.Context, sink ui.Sink) context.Context {
+	return transport.WithRetryObserver(ctx, func(_ context.Context, info transport.RetryInfo) {
+		sink.Emit(ui.Event{
+			Kind:        ui.KindStatus,
+			At:          time.Now().UTC(),
+			Phase:       "retrying",
+			Attempt:     info.Attempt,
+			MaxAttempts: info.MaxAttempts,
+			HTTPStatus:  info.Status,
+			WaitMillis:  info.Delay.Milliseconds(),
+			Text:        fmt.Sprintf("retrying (attempt %d/%d)", info.Attempt, info.MaxAttempts),
+		})
+	})
+}
+
+// compactCommand is /compact: the session's own model summarizes the
+// conversation, and the summary takes its place in the context window.
+func (h *harnessHost) compactCommand(ctx context.Context, s *tuiSession, sessionID string, out io.Writer) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Answered before a provider is attached, so an empty session needs no
+	// credential to be told there is nothing to do.
+	if s.log == nil {
+		return agent.ErrNothingToSummarize
+	}
+	history, err := s.log.DeriveMessagesView()
+	if err != nil {
+		return err
+	}
+	if len(history) == 0 {
+		return agent.ErrNothingToSummarize
+	}
+	loop, at, err := h.sessionLoop(ctx, s, sessionID)
+	if err != nil {
+		return err
+	}
+	sink := h.sinkFor(sessionID)
+	report, outcome, err := loop.Summarize(withRetryStatus(ctx, sink))
+	// Reported and saved whether or not a summary came back: a reply that was
+	// refused was still paid for, and its cost is in the log.
+	if own := turnUsage(at.provider, at.model, outcome); own.Any() {
+		sink.Emit(usageEvent(own, nil))
+	}
+	h.persistOrSay(s, sink)
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "compacted %d message(s): about %d tokens of conversation are now %d; a request is about %d with the prompt and tools\n\n%s\n",
+		report.Messages, report.Before, report.After, report.Request, report.Text)
+	return nil
+}
+
+// persistOrSay persists the session and reports a failure to sink, never
+// silently. A session that is not being written to disk looks exactly like one
+// that is, right up to the moment someone needs it back.
+func (h *harnessHost) persistOrSay(s *tuiSession, sink ui.Sink) {
+	if err := h.persist(s); err != nil {
+		sink.Emit(ui.Event{
+			Kind: ui.KindNotice, At: time.Now().UTC(),
+			Text: "this session is not being saved: " + err.Error(),
+		})
+	}
 }
 
 func (h *harnessHost) isPlanMode() bool {
@@ -2596,6 +2674,7 @@ func (h *harnessHost) prepareTurn(ctx context.Context, s *tuiSession, sessionID 
 			meter:           s.subMeter,
 			coreToolsOnly:   coreOnly,
 			assertInvariant: assertInvariant(h.reg),
+			autoCompact:     autoCompact(h.reg),
 			systemPrompt:    systemPrompt,
 			sessionID:       sessionID,
 			// The same sink this session's own events go to, so a child's gate

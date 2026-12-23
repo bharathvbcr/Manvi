@@ -30,6 +30,9 @@ const (
 	CoreToolsOnlyKey = "harness.core_tools_only"
 	// DynamicToolsKey is the boolean alias for dynamic tool loading.
 	DynamicToolsKey = "harness.dynamic_tools"
+	// AutoCompactKey has an agent turn summarize the conversation when it has
+	// nearly filled the context window.
+	AutoCompactKey = "harness.auto_compact"
 	// BedrockRegionKey configures the AWS Bedrock region.
 	BedrockRegionKey = "llm.bedrock.region"
 	// BedrockModelKey configures the AWS Bedrock model ID.
@@ -60,6 +63,10 @@ type TurnFace struct {
 	// AttachBus). Only a sub-agent runs without one: its written paths return
 	// to the parent, whose check covers them.
 	EndOfTurnCheck bool
+	// AutoCompact summarizes the conversation when it has nearly filled the
+	// window (agent.Config.AutoSummarize). A face that measures turns leaves it
+	// off, so a summary request never appears in its figures.
+	AutoCompact bool
 	// AttachBus, when non-nil, registers face-specific listeners (such as an
 	// end-of-turn sensor or telemetry observers) onto the exact bus owned by
 	// the loop.
@@ -177,6 +184,7 @@ func NewTurnLoop(ctx context.Context, face TurnFace, deps TurnDeps) (*agent.Loop
 		ReadOnly:        face.ReadOnly,
 		ChatOnly:        face.ChatOnly,
 		EndOfTurnCheck:  face.EndOfTurnCheck,
+		AutoSummarize:   face.AutoCompact,
 		CoreToolsOnly:   deps.CoreToolsOnly,
 		AssertInvariant: deps.AssertInvariant,
 		SessionID:       deps.SessionID,

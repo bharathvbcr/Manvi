@@ -138,6 +138,7 @@ const (
 	coreToolsOnlyKey = "harness.core_tools_only"
 	dynamicToolsKey  = "harness.dynamic_tools"
 	batchToolKey     = "harness.batch_tool"
+	autoCompactKey   = "harness.auto_compact"
 )
 
 // Values of batchToolKey.
