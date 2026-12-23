@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 )
@@ -114,12 +115,12 @@ func TestResolveDriversAndSandboxOwnership(t *testing.T) {
 func createTestGitRepo(t *testing.T) (repoDir string, commit1 string, commit2 string) {
 	t.Helper()
 	repoDir = filepath.Join(t.TempDir(), "upstream-repo")
-	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+	if err := os.MkdirAll(repoDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	git := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = repoDir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Bench Test",
@@ -135,10 +136,10 @@ func createTestGitRepo(t *testing.T) (repoDir string, commit1 string, commit2 st
 	}
 
 	git("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(repoDir, "calc.py"), []byte("def add(a, b):\n    return a - b\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, "calc.py"), []byte("def add(a, b):\n    return a - b\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(repoDir, "test_calc.py"), []byte("from calc import add\nassert add(2, 3) == 5, f'got {add(2, 3)}'\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, "test_calc.py"), []byte("from calc import add\nassert add(2, 3) == 5, f'got {add(2, 3)}'\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	git("add", ".")
@@ -146,7 +147,7 @@ func createTestGitRepo(t *testing.T) (repoDir string, commit1 string, commit2 st
 	commit1 = git("rev-parse", "HEAD")
 
 	// Commit 2 fixes the bug; pinning commit1 must NOT see commit2.
-	if err := os.WriteFile(filepath.Join(repoDir, "calc.py"), []byte("def add(a, b):\n    return a + b\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, "calc.py"), []byte("def add(a, b):\n    return a + b\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	git("add", ".")
@@ -175,7 +176,7 @@ func TestPinnedPublicRepoMaterialiseAndVerify(t *testing.T) {
 		},
 	}
 	raw, _ := json.MarshalIndent(manifest, "", "  ")
-	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -193,7 +194,7 @@ func TestPinnedPublicRepoMaterialiseAndVerify(t *testing.T) {
 	}
 
 	// Verify pinned commit1 was checked out (buggy add -> verify fails).
-	headOut, err := exec.Command("git", "-C", sandboxDir, "rev-parse", "HEAD").CombinedOutput()
+	headOut, err := exec.CommandContext(t.Context(), "git", "-C", sandboxDir, "rev-parse", "HEAD").CombinedOutput()
 	if err != nil {
 		t.Fatalf("git rev-parse HEAD: %v", err)
 	}
@@ -202,7 +203,7 @@ func TestPinnedPublicRepoMaterialiseAndVerify(t *testing.T) {
 	}
 
 	// Verify origin remote was stripped.
-	remOut, _ := exec.Command("git", "-C", sandboxDir, "remote").CombinedOutput()
+	remOut, _ := exec.CommandContext(t.Context(), "git", "-C", sandboxDir, "remote").CombinedOutput()
 	if strings.TrimSpace(string(remOut)) != "" {
 		t.Fatalf("expected origin remote to be stripped, got %q", strings.TrimSpace(string(remOut)))
 	}
@@ -216,7 +217,7 @@ func TestPinnedPublicRepoMaterialiseAndVerify(t *testing.T) {
 	}
 
 	// Apply fix and re-verify.
-	if err := os.WriteFile(filepath.Join(sandboxDir, "calc.py"), []byte("def add(a, b):\n    return a + b\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(sandboxDir, "calc.py"), []byte("def add(a, b):\n    return a + b\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	resPass, err := VerifyTaskCommand(context.Background(), tasks[0], sandboxDir)
@@ -262,7 +263,7 @@ func (m *recordingMockDriver) RunEpisode(_ context.Context, req EpisodeRequest) 
 		m.mu.Unlock()
 	}
 	if m.fixFile {
-		if err := os.WriteFile(filepath.Join(req.SandboxDir, "calc.py"), []byte("def add(a, b):\n    return a + b\n"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(req.SandboxDir, "calc.py"), []byte("def add(a, b):\n    return a + b\n"), 0o600); err != nil {
 			return DriverOutcome{}, err
 		}
 	}
@@ -291,7 +292,7 @@ func TestUnavailableHarnessesSkippedAndRecorded(t *testing.T) {
 			VerifyCommand: []string{"python3", "test_calc.py"},
 		}},
 	})
-	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -401,7 +402,7 @@ func TestInterleavedHeadToHeadEndToEndWithManviAndCLI(t *testing.T) {
 			VerifyCommand: []string{"python3", "test_calc.py"},
 		}},
 	})
-	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -429,7 +430,7 @@ def add(a, b):
 EOF
 echo "fixed calc.py"
 `
-	if err := os.WriteFile(mockBin, []byte(mockScript), 0o755); err != nil {
+	if err := execfiletest.WriteFile(mockBin, []byte(mockScript)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-should-be-withheld")
@@ -667,7 +668,7 @@ func TestHeadToHeadManviCLIVsCodexReferenceArmAndPairedDeltas(t *testing.T) {
 			VerifyCommand: []string{"python3", "test_calc.py"},
 		}},
 	})
-	if err := os.WriteFile(manifestPath, raw, 0o644); err != nil {
+	if err := os.WriteFile(manifestPath, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 

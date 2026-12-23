@@ -256,7 +256,7 @@ func TestDialerRechecksTheAddress(t *testing.T) {
 // listener that actually exists — so this cannot pass because the connection
 // happened to fail.
 func TestDialerRefusesABlockedAddressItCouldHaveReached(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -267,7 +267,7 @@ func TestDialerRefusesABlockedAddressItCouldHaveReached(t *testing.T) {
 			if err != nil {
 				return
 			}
-			conn.Close()
+			_ = conn.Close()
 		}
 	}()
 

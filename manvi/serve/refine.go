@@ -292,12 +292,12 @@ func (r *EnhancementRunner) refine(ctx context.Context, request refineRequest, s
 	}
 	result, err := r.refineProposal(ctx, request, task, selection, devmap)
 	if err != nil {
-		if settleErr := r.settleRefinement(id, nil, err); settleErr != nil {
+		if settleErr := r.settleRefinement(ctx, id, nil, err); settleErr != nil {
 			log.Printf("refinement %s: could not record its failure: %s", id, r.errorText(settleErr))
 		}
 		return nil, err
 	}
-	if err := r.settleRefinement(id, result, nil); err != nil {
+	if err := r.settleRefinement(ctx, id, result, nil); err != nil {
 		return nil, err
 	}
 	result.EnhancementID = id
@@ -339,8 +339,8 @@ func (r *EnhancementRunner) reserveRefinement(ctx context.Context, task refineTa
 // settleRefinement completes the reserved proposal with the finished result,
 // or with the failure that ended it. It runs on its own deadline: the request
 // that was cancelled or timed out must still be able to release the slot.
-func (r *EnhancementRunner) settleRefinement(id string, result *RefineResult, failure error) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (r *EnhancementRunner) settleRefinement(ctx context.Context, id string, result *RefineResult, failure error) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	requestID, err := generationID()
 	if err != nil {

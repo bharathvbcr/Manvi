@@ -208,7 +208,7 @@ func TestVerbositySelectionHitTestAndSearchAlignment(t *testing.T) {
 
 func TestVerbosityCommandAndShortcutToggle(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 	if v.Scroll.Verbosity != VerbosityQuiet {
 		t.Fatalf("initial verbosity = %v, want Quiet", v.Scroll.Verbosity)
 	}

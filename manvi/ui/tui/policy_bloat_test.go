@@ -106,7 +106,7 @@ func TestAdvisoryDemotionCollapsesIntoCapsuleHeaderAndSingleCompactLine(t *testi
 	}
 
 	// Unfolding an individual advisory Policy entry reveals its full reason.
-	var advIdx int = -1
+	advIdx := -1
 	for i, e := range s.entries {
 		if e.Event.Kind == ui.KindPolicy && e.Event.Rule == "command.no_lease" {
 			advIdx = i

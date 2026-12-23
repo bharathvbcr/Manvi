@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 )
 
 func liveCompatRequired() bool {
@@ -114,8 +115,7 @@ func TestLiveCompatEntrypointDCStore(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), liveDevmapTestTimeout)
 	defer cancel()
 
-	client := store.New(storeBin, dbPath)
-	defer client.Close()
+	client := storeguard.NewClient(t, storeBin, dbPath)
 
 	// Touch the store to initialize the SQLite schema, then verify health and ready RPCs.
 	if _, err := client.ActiveLeases(ctx); err != nil {

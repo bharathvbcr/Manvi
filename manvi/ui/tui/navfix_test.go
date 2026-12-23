@@ -61,7 +61,7 @@ func TestANonLeftClickConfirmsNothing(t *testing.T) {
 		if a.overlay.Sel() != 0 {
 			t.Fatalf("button %d moved the highlight to %d", button, a.overlay.Sel())
 		}
-		if !a.Current().Prompt.Empty() {
+		if !currentView(t, a).Prompt.Empty() {
 			t.Fatalf("button %d armed the composer with %q", button, a.Current().Prompt.Value())
 		}
 	}
@@ -101,13 +101,13 @@ func TestTheApprovalCardIsModalForTheWheel(t *testing.T) {
 		t.Fatal("the approval request raised no card")
 	}
 	at := card.option
-	followed := a.Current().Scroll.Following()
+	followed := currentView(t, a).Scroll.Following()
 
 	a.Dispatch(ActionScroll{X: 50, Y: 10, Delta: 3})
 	if card.option == at {
 		t.Fatal("the wheel did not reach the card's options")
 	}
-	if a.Current().Scroll.Following() != followed {
+	if currentView(t, a).Scroll.Following() != followed {
 		t.Fatal("the wheel scrolled the transcript behind the modal card")
 	}
 	a.Dispatch(ActionScroll{X: 50, Y: 10, Delta: -3})
@@ -310,7 +310,7 @@ func TestTheWheelOverTheSessionStripCyclesSessions(t *testing.T) {
 	}
 
 	// Over the transcript the wheel must not cycle sessions.
-	sb := a.Current().Scroll
+	sb := currentView(t, a).Scroll
 	a.Dispatch(ActionScroll{X: sb.view.X + 1, Y: sb.view.Y + 1, Delta: 3})
 	if a.active != first {
 		t.Fatal("the wheel over the transcript cycled sessions")
@@ -457,7 +457,7 @@ func TestPageKeysReachTheTranscriptUnchanged(t *testing.T) {
 	addEntries(a, 40)
 	drawAt(a, 100, 30)
 	key(a, "tab") // transcript focus
-	sb := a.Current().Scroll
+	sb := currentView(t, a).Scroll
 
 	key(a, "pgup")
 	if sb.Following() {

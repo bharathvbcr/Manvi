@@ -427,7 +427,7 @@ type attemptResult struct {
 
 // attempt places, builds and runs one child on the tier its request names.
 func (r *subAgentRunner) attempt(ctx context.Context, cfg *subAgentConfig, req devcouncil.SubAgentRequest) (attemptResult, error) {
-	child, err := r.prepare(cfg, req)
+	child, err := r.prepare(ctx, cfg, req)
 	if err != nil {
 		return attemptResult{}, err
 	}
@@ -573,7 +573,7 @@ func forwardChildEvents(sink ui.Sink, label string) func(session.Event) {
 
 // prepare builds one child's turn under cfg — its tool surface, its log, where
 // it runs and the loop it runs in — and sends nothing.
-func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentRequest) (childTurn, error) {
+func (r *subAgentRunner) prepare(ctx context.Context, cfg *subAgentConfig, req devcouncil.SubAgentRequest) (childTurn, error) {
 	// The two rules no role may touch. Composed as a function so the narrowed
 	// surface below is literally this one plus more removals — a role can only
 	// ever intersect with it, never union.
@@ -781,7 +781,7 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 		}
 	}
 
-	loop, err := newTurnLoop(turnFace{
+	loop, err := newTurnLoop(ctx, turnFace{
 		maxSteps:  maxSubAgentSteps,
 		maxTokens: req.MaxTokens,
 		// ReadOnly narrows the schemas the child is offered to match the
@@ -829,7 +829,7 @@ func (r *subAgentRunner) prepare(cfg *subAgentConfig, req devcouncil.SubAgentReq
 // reserves nothing here. That is not treating it as free: the same refusal —
 // the same placement error, the same unpriced model — ends that child on its
 // first request, before anything is sent, and it reports the reason itself.
-func (r *subAgentRunner) AdmitSubAgents(reqs []devcouncil.SubAgentRequest) (agents.Budget, []int64, error) {
+func (r *subAgentRunner) AdmitSubAgents(ctx context.Context, reqs []devcouncil.SubAgentRequest) (agents.Budget, []int64, error) {
 	reserves := make([]int64, len(reqs))
 	var ledger *budget.Ledger
 	for i, req := range reqs {
@@ -848,11 +848,11 @@ func (r *subAgentRunner) AdmitSubAgents(reqs []devcouncil.SubAgentRequest) (agen
 		if !ok || metered.Ledger == nil {
 			continue
 		}
-		child, err := r.prepare(cfg, req)
+		child, err := r.prepare(ctx, cfg, req)
 		if err != nil {
 			continue
 		}
-		draft := child.loop.Draft(llm.Message{
+		draft := child.loop.Draft(ctx, llm.Message{
 			Role:    llm.RoleUser,
 			Content: []llm.ContentBlock{llm.TextBlock{Text: req.Prompt}},
 		})

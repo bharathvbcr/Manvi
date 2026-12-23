@@ -18,7 +18,7 @@ import (
 
 func TestNewTurnLoopWiresClaimVerifierDiagnosticTelemetry(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "app.go"), []byte("package app\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "app.go"), []byte("package app\n"), 0o600); err != nil {
 		t.Fatalf("write fixture: %v", err)
 	}
 
@@ -80,7 +80,7 @@ func TestNewTurnLoopWiresClaimVerifierDiagnosticTelemetry(t *testing.T) {
 	}
 
 	turnEndedFired := false
-	loop, err := NewTurnLoop(TurnFace{
+	loop, err := NewTurnLoop(t.Context(), TurnFace{
 		MaxSteps: 5,
 		AttachBus: func(b *bus.Bus) error {
 			_, err := bus.OnSerial(b, func(_ context.Context, _ *agent.TurnEnded) error {

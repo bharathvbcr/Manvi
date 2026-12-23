@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2311,7 +2312,7 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 		}
 		return nil
 	})
-	loop, loopErr := agent.NewLoop(agent.Config{
+	loop, loopErr := agent.NewLoopContext(runCtx, agent.Config{
 		Provider:        probe,
 		Model:           persona.Model,
 		SystemPrompt:    req.System,
@@ -3238,7 +3239,11 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		res.SkippedReason = fmt.Sprintf("create isolated worktree dir: %v", err)
 		return res, usage.InputTokens, usage.OutputTokens
 	}
-	defer os.RemoveAll(wtParent)
+	defer func() {
+		if err := os.RemoveAll(wtParent); err != nil {
+			log.Printf("auto-fix worktree %s was not removed: %v", wtParent, err)
+		}
+	}()
 	wtDir := filepath.Join(wtParent, "wt")
 	wtAddArgs := []string{"worktree", "add"}
 	if gitversion.SupportsRelativeWorktreePaths(ctx) {

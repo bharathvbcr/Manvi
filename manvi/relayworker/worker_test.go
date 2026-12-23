@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
@@ -217,15 +219,23 @@ func TestNewWorkerRequiresPinnedDCRedactAndEnforcesSecurityInvariants(t *testing
 }
 
 func TestWorkerProcessOneEndToEndWithSignedRecordAndBudgetEnvelope(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in dcredact is a #!/bin/sh script, which Windows cannot start")
+	}
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
 
 	// Build a minimal git repo with base..head commits.
-	repoDir := t.TempDir()
+	// checkout_path must be the resolved path, and macOS keeps its temp
+	// directory behind the /var symlink.
+	repoDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	runGit := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = repoDir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Test",
@@ -240,14 +250,14 @@ func TestWorkerProcessOneEndToEndWithSignedRecordAndBudgetEnvelope(t *testing.T)
 		return strings.TrimSpace(string(out))
 	}
 	runGit("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(repoDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", ".")
 	runGit("commit", "-m", "base")
 	baseSHA := runGit("rev-parse", "HEAD")
 
-	if err := os.WriteFile(filepath.Join(repoDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b + 0 }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b + 0 }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", ".")
@@ -277,7 +287,7 @@ print(json.dumps({
 }))
 '
 `
-	if err := os.WriteFile(fakeRedact, []byte(fakeRedactScript), 0o755); err != nil {
+	if err := execfiletest.WriteFile(fakeRedact, []byte(fakeRedactScript)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -304,7 +314,7 @@ print(json.dumps({
 		t.Fatalf("generate ed25519 key: %v", err)
 	}
 	signersRoot := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(signersRoot, ".devcouncil"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(signersRoot, ".devcouncil"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	signersJSON := `{"signers":[{"key_id":"` + keyID + `","public_key":"` + base64.StdEncoding.EncodeToString(pub) + `"}]}`
@@ -347,14 +357,14 @@ print(json.dumps({
 	}
 
 	var (
-		mu             sync.Mutex
-		claimed        bool
-		claimSigOK     bool
-		completeSigOK  bool
-		gotCompletion  *ReviewCompletion
+		mu            sync.Mutex
+		claimed       bool
+		claimSigOK    bool
+		completeSigOK bool
+		gotCompletion *ReviewCompletion
 	)
 	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		raw, _ := io.ReadAll(r.Body)
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 		ok := VerifyRelaySignature(workerSecret, r.Method, r.URL.Path, r.Header.Get(HeaderAppTimestamp), raw, r.Header.Get(HeaderAppSignature))
 		switch r.URL.Path {
 		case DefaultClaimPath:

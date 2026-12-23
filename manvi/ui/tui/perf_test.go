@@ -847,7 +847,7 @@ func TestInspectorStreamingTextPreservesDataAndDiffCaches(t *testing.T) {
 		Kind: ui.KindText, Text: "Streaming reply: ",
 	}})
 
-	ins := a.Current().Inspector
+	ins := currentView(t, a).Inspector
 	ins.Toggle()
 	ins.SetTab(TabDiffs)
 	drawAt(a, 160, 30)

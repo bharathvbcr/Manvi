@@ -53,11 +53,11 @@ func TestPathWithinRejectsUnresolvedModeIrregular(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
 	junction := filepath.Join(outside, "junction")
-	if err := os.Mkdir(junction, 0o755); err != nil {
+	if err := os.Mkdir(junction, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	child := filepath.Join(junction, "bin")
-	if err := os.Mkdir(child, 0o755); err != nil {
+	if err := os.Mkdir(child, 0o750); err != nil {
 		t.Fatal(err)
 	}
 

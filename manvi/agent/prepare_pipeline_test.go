@@ -280,7 +280,7 @@ func TestUnifiedPipelineServerSideClearingPreparesOncePerStep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !ServerSideClearing(loop.cfg.Provider, loop.wireSchemas()) {
+	if !ServerSideClearing(loop.cfg.Provider, loop.wireSchemas(t.Context())) {
 		t.Fatal("expected ServerSideClearing for anthropic with tools")
 	}
 

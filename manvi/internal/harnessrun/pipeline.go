@@ -149,6 +149,12 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		}
 	}
 	storeClient := store.New("dcstore", filepath.Join(storeDir, "manvibench-store.sqlite"))
+	// The pipeline owns this client: native.Close does not close it, and an open
+	// one keeps a dcstore child alive with the database file held.
+	closeStore := func() {
+		storeClient.Close()
+		removeOwnStoreDir()
+	}
 	native, err := devcouncil.New(devcouncil.Deps{
 		Store:                     storeClient,
 		Gate:                      g,
@@ -172,14 +178,14 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		},
 	})
 	if err != nil {
-		removeOwnStoreDir()
+		closeStore()
 		return nil, fmt.Errorf("harnessrun: build native tools: %w", err)
 	}
 	pipeline := tools.NewRegistry(bus.New())
 	cv, err := pipeline.EnableClaimVerify(cfg.Root)
 	if err != nil {
 		native.Close()
-		removeOwnStoreDir()
+		closeStore()
 		return nil, fmt.Errorf("harnessrun: enable claim verification: %w", err)
 	}
 	if cv != nil {
@@ -190,7 +196,7 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 	})
 	if err := native.Register(pipeline); err != nil {
 		native.Close()
-		removeOwnStoreDir()
+		closeStore()
 		return nil, fmt.Errorf("harnessrun: register native tools: %w", err)
 	}
 	releaseStandalone := func() {}
@@ -198,7 +204,7 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		release, err := adoptStandaloneLease(storeClient, native, cfg.StandaloneTask, max(cfg.StandaloneLeaseTTL, pipelineLeaseTTL))
 		if err != nil {
 			native.Close()
-			removeOwnStoreDir()
+			closeStore()
 			return nil, fmt.Errorf("harnessrun: standalone task: %w", err)
 		}
 		releaseStandalone = release
@@ -211,7 +217,7 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		Close: func() {
 			releaseStandalone()
 			native.Close()
-			removeOwnStoreDir()
+			closeStore()
 		},
 	}, nil
 }

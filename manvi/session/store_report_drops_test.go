@@ -11,7 +11,7 @@ func dropCreatedAt(t *testing.T, s *Store, id string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE sessions SET created_at = '' WHERE id = ?`, id); err != nil {
+	if _, err := db.ExecContext(t.Context(), `UPDATE sessions SET created_at = '' WHERE id = ?`, id); err != nil {
 		t.Fatal(err)
 	}
 }

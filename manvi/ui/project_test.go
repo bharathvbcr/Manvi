@@ -531,6 +531,9 @@ func TestProjectStreamRetriedNotice(t *testing.T) {
 	if len(got[0].Degraded) == 0 || !got[0].Qualified() {
 		t.Errorf("stream retry notice should be marked degraded: %#v", got[0])
 	}
+	if !got[0].DiscardsPartial {
+		t.Errorf("stream retry notice should set DiscardsPartial=true: %#v", got[0])
+	}
 
 	bad := session.Event{Seq: 3, Type: session.StreamRetried, Data: json.RawMessage(`{"step":`)}
 	if got := Project(bad); len(got) != 1 || got[0].Kind != KindError {

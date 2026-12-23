@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -33,7 +33,7 @@ func TestStandaloneTaskLeaseIsValidatedByTheStore(t *testing.T) {
 		{"init", "-q"}, {"config", "user.email", "h@test"}, {"config", "user.name", "h"},
 		{"commit", "-q", "--allow-empty", "-m", "seed"},
 	} {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
 			testsupport.Unavailable(t, "git %v: %v %s", args, err, out)
@@ -72,7 +72,7 @@ func TestStandaloneTaskLeaseIsValidatedByTheStore(t *testing.T) {
 	if state.TaskID != "bench-lease" {
 		t.Fatalf("session holds task %q, want bench-lease", state.TaskID)
 	}
-	client := store.New(storeBin, filepath.Join(tmp, "manvibench-store.sqlite"))
+	client := storeguard.NewClient(t, storeBin, filepath.Join(tmp, "manvibench-store.sqlite"))
 	valid, err := client.Valid(ctx, state.TaskID, state.Token)
 	if err != nil || !valid {
 		t.Fatalf("the session holds a lease the store did not issue: valid=%v err=%v", valid, err)
@@ -110,4 +110,27 @@ func TestStandaloneTaskLeaseIsValidatedByTheStore(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(root, "after.txt")); !os.IsNotExist(err) {
 		t.Fatalf("after.txt was written on a released lease (stat err %v)", err)
 	}
+}
+
+// Close ends the dcstore the pipeline started. It used to leave it running, one
+// for every episode, and on Windows the live child kept the episode's directory
+// from being removed.
+func TestAClosedPipelineLeavesNoStoreRunning(t *testing.T) {
+	storeBin := testsupport.DCStore(t)
+	t.Setenv("PATH", filepath.Dir(storeBin)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	reg, err := BuildFlagRegistry(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeguard.NoNewChildren(t, func() {
+		pipe, err := BuildPipeline(PipelineConfig{
+			Flags: reg, Root: t.TempDir(), ExecContainment: devcouncil.ContainmentOff,
+			ExecContainmentTmpDir: t.TempDir(),
+			StandaloneTask:        &dc.Task{ID: "bench-close", Title: "close"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pipe.Close()
+	})
 }

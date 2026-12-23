@@ -6,15 +6,16 @@ import (
 	"testing"
 )
 
-// failProbeOnCall makes the n-th locked-memory probe from now fail, and every
-// other one behave as it does in production.
+// failProbeOnCall makes the allocation whose first locked-memory probe is the
+// n-th from now fail: that probe and the ones made after a collection. Every
+// other probe behaves as it does in production.
 func failProbeOnCall(t *testing.T, n int) {
 	t.Helper()
 	saved := lockedMemoryProbe
 	calls := 0
 	lockedMemoryProbe = func(pages int) error {
 		calls++
-		if calls == n {
+		if calls >= n && calls <= n+reclaimAttempts {
 			return errors.New("injected: no locked memory")
 		}
 		return saved(pages)
