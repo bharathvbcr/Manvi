@@ -499,6 +499,33 @@ func TestTheParentDoesNotGoOnUnderAChildsLabel(t *testing.T) {
 	}
 }
 
+// A child's thought with no text draws nothing, its label included, and leaves
+// the line it came in the middle of as it was.
+func TestAnEmptyThoughtLeavesNoLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []Event
+		want   string
+	}{
+		{"between the parent's thoughts", []Event{
+			{Kind: KindReasoning, Text: "one "}, {Kind: KindReasoning, Agent: "kid"}, {Kind: KindReasoning, Text: "two"},
+		}, "one two\n"},
+		{"before the parent's text", []Event{{Kind: KindReasoning, Agent: "kid"}, {Kind: KindText, Text: "hi"}}, "hi\n"},
+		{"before the child's own", []Event{
+			{Kind: KindReasoning, Agent: "kid"}, {Kind: KindReasoning, Agent: "kid", Text: "hm"},
+		}, "[kid] hm\n"},
+		{"only a carriage return", []Event{{Kind: KindReasoning, Agent: "kid", Text: "\r"}, {Kind: KindText, Text: "hi"}}, "hi\n"},
+	} {
+		r, buf := renderer(t)
+		for _, e := range append(tc.events, Event{Kind: KindTurnEnd}) {
+			r.Emit(e)
+		}
+		if got := buf.String(); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // TestColourSurvivesADecoratedStdout.
 //
 // The composition root hands every command a stdout that remembers a failed

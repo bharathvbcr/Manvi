@@ -450,6 +450,11 @@ func (r *Renderer) Flush() {
 func (r *Renderer) draw(e Event) {
 	p := r.palette
 
+	// Before attribution, which would leave a label with nothing after it.
+	if e.Kind == KindReasoning && r.safe(e.Text) == "" {
+		return
+	}
+
 	// Attribution first, on its own, so the line that follows is read as the
 	// child's. Event.Agent's doc states the condition this satisfies: two
 	// agents' evidence in one stream is only readable if each line says whose
@@ -497,9 +502,6 @@ func (r *Renderer) draw(e Event) {
 			break
 		}
 		clean := r.safe(e.Text)
-		if clean == "" {
-			break
-		}
 		if !r.reasoningStreaming {
 			r.write("%s", p.Dim)
 			r.reasoningStreaming = true
