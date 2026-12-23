@@ -162,7 +162,7 @@ func runBenchChildAttempt(
 	meter *SubAgentMeter,
 ) (devcouncil.SubAgentResult, agent.Outcome, error) {
 	childLog := session.NewLog()
-	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
+	loop, err := harnessrun.NewTurnLoop(ctx, harnessrun.TurnFace{
 		MaxSteps: maxBenchSubAgentSteps,
 	}, harnessrun.TurnDeps{
 		Provider:        placed.provider,
