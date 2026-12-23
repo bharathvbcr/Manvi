@@ -88,6 +88,8 @@ var catalogue = llm.Catalogue{
 	},
 }
 
+// served is the catalogue above and whatever a host declared (DeclareModel).
+var served = &llm.Served{Adapter: Name, Shipped: catalogue}
 // prices are first-party xAI API rates in nano-USD per token ($1/MTok = 1000).
 var prices = map[string]budget.Prices{
 	"grok-4.6":                     flatPrice(3_000, 15_000, 750),
@@ -112,14 +114,19 @@ func PriceOf(model string) (budget.Prices, bool) {
 
 // Capability returns the descriptor for a model, or false when this adapter
 // does not serve it.
-func Capability(model string) (llm.Capability, bool) { return catalogue.Lookup(model) }
+func Capability(model string) (llm.Capability, bool) { return served.Lookup(model) }
 
-// Models lists every model this adapter serves.
-func Models() []string { return catalogue.Models() }
+// DeclareModel adds a model a host read from the provider's own list to what
+// this adapter serves, for the life of the process. The shipped catalogue wins
+// for a model it lists (llm.Served).
+func DeclareModel(c llm.Capability) error { return served.Declare(c) }
+
+// Models lists every model this adapter serves, declared ones included.
+func Models() []string { return served.Models() }
 
 // ValidateRequest checks an assembled request before it is sent.
 func ValidateRequest(req llm.Request) error {
-	return catalogue.Validate("xai", req)
+	return served.Validate(req)
 }
 
 // ReplayableOn reports whether adapter state produced by one model can be sent
