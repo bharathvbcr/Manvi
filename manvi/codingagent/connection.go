@@ -215,9 +215,9 @@ func startConnectionEnvWithHooks(parent context.Context, program string, args []
 	cmd.Stdout = output
 	if err = cmd.Start(); err != nil {
 		cancel()
-		stdin.Close()
-		stdout.Close()
-		output.Close()
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = output.Close()
 		return nil, beforeStart(fmt.Errorf("start managed provider: %w", err))
 	}
 	c := &connection{ctx: ctx, cancel: cancel, fail: fail, cmd: cmd, stdin: stdin, stdout: stdout, pid: cmd.Process.Pid, frames: make(chan wireRead, 64), done: make(chan struct{}), validate: validate}
@@ -225,7 +225,7 @@ func startConnectionEnvWithHooks(parent context.Context, program string, args []
 	go func() {
 		c.waitErr = cmd.Wait()
 		c.sweepGroup()
-		output.Close()
+		_ = output.Close()
 		close(c.done)
 	}()
 	return c, nil
@@ -724,7 +724,11 @@ func (c *connection) close() (Exit, error) {
 	// The cancellation lands before the pipes are closed, so a write that fails
 	// because stdin was closed finds the connection already cancelled and reports
 	// the cancel (an interrupted run), never "file already closed" (a failed one).
-	c.closeOnce.Do(func() { c.cancel(); c.stdin.Close(); c.stdout.Close() })
+	c.closeOnce.Do(func() {
+		c.cancel()
+		_ = c.stdin.Close()
+		_ = c.stdout.Close()
+	})
 	reaped := time.NewTimer(reapBudget)
 	defer reaped.Stop()
 	select {

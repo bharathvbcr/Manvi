@@ -24,11 +24,11 @@ func TestSuggestedCommands(t *testing.T) {
 		t.Fatal("want three selectable commands")
 	}
 	key(a, "down")
-	if fx := key(a, "enter"); len(fx) != 0 || a.Current().Prompt.Value() != "Run this command:\n"+second {
+	if fx := key(a, "enter"); len(fx) != 0 || currentView(t, a).Prompt.Value() != "Run this command:\n"+second {
 		t.Fatalf("draft = %q, effects %v", a.Current().Prompt.Value(), fx)
 	}
 	key(a, "ctrl+_")
-	if !a.Current().Prompt.Empty() {
+	if !currentView(t, a).Prompt.Empty() {
 		t.Fatal("undo left draft")
 	}
 	typeText(a, "/suggestions")
@@ -45,13 +45,13 @@ func TestSuggestedCommands(t *testing.T) {
 
 func TestSuggestedCommandsKeepDraft(t *testing.T) {
 	a, _ := newTestApp()
-	a.Current().Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```sh\necho hello\n```"})
+	currentView(t, a).Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```sh\necho hello\n```"})
 	typeText(a, "keep me")
 	key(a, "alt+r")
 	if a.overlay == nil {
 		t.Fatal("no picker")
 	}
-	if fx := key(a, "enter"); len(fx) != 0 || a.Current().Prompt.Value() != "keep me" {
+	if fx := key(a, "enter"); len(fx) != 0 || currentView(t, a).Prompt.Value() != "keep me" {
 		t.Fatal("draft overwritten or submitted")
 	}
 }
@@ -61,7 +61,7 @@ func TestSuggestedCommandsNarrowMouseReview(t *testing.T) {
 	const prefix = "ssh training-host 'cd project && python3 scripts/"
 	const first = prefix + "mine.py --input data'"
 	const second = prefix + "train.py --input data'"
-	a.Current().Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```bash\n" + first + "\n" + second + "\n```"})
+	currentView(t, a).Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```bash\n" + first + "\n" + second + "\n```"})
 	key(a, "alt+r")
 	b := drawAt(a, 46, 14)
 	if a.overlay == nil {
@@ -74,14 +74,14 @@ func TestSuggestedCommandsNarrowMouseReview(t *testing.T) {
 	}
 	click := ActionClick{X: r.X + 2, Y: r.Y + 1, Button: 1}
 	a.Dispatch(click)
-	if a.overlay == nil || !a.Current().Prompt.Empty() {
+	if a.overlay == nil || !currentView(t, a).Prompt.Empty() {
 		t.Fatal("first click should only highlight")
 	}
 	b = drawAt(a, 46, 14)
 	if !strings.Contains(rectString(b, a.overlayRect), "ssh training-host") {
 		t.Error("missing original command preview")
 	}
-	if fx := a.Dispatch(click); len(fx) != 0 || a.Current().Prompt.Value() != "Run this command:\n"+second {
+	if fx := a.Dispatch(click); len(fx) != 0 || currentView(t, a).Prompt.Value() != "Run this command:\n"+second {
 		t.Fatalf("mouse selection %q, effects %v", a.Current().Prompt.Value(), fx)
 	}
 }
@@ -126,7 +126,7 @@ func TestSuggestionBoundaries(t *testing.T) {
 
 func TestSuggestedCommandsStayInSession(t *testing.T) {
 	a, _ := newTestApp()
-	a.Current().Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```bash\nmake test\n```"})
+	currentView(t, a).Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```bash\nmake test\n```"})
 	key(a, "alt+r")
 	if a.overlay == nil {
 		t.Fatal("picker missing")
@@ -139,7 +139,7 @@ func TestSuggestedCommandsStayInSession(t *testing.T) {
 
 func TestSuggestedCommandsRevisitAndEdit(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 	v.Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```sh\nmake test\n```"})
 	v.Scroll.Append(ui.Event{Kind: ui.KindTurnStart, Text: "new question"})
 	v.Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```python\nprint(1)\n```\n```sh\nunfinished"})
@@ -170,7 +170,7 @@ func TestSuggestedCommandsRevisitAndEdit(t *testing.T) {
 
 func TestSuggestionFilterMatchesLiteralCommandText(t *testing.T) {
 	a, _ := newTestApp()
-	a.Current().Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```bash\nssh host 'echo training_data/pool'\nssh host 'train_dpo --input data'\n```"})
+	currentView(t, a).Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```bash\nssh host 'echo training_data/pool'\nssh host 'train_dpo --input data'\n```"})
 	key(a, "alt+r")
 	typeText(a, "train_dpo")
 	if a.overlay == nil || len(a.overlay.filtered) != 1 || a.overlay.filtered[0].Value != "ssh host 'train_dpo --input data'" {
@@ -221,7 +221,7 @@ func TestStandaloneMonitoringCommand(t *testing.T) {
 func TestStandaloneCommandsDoNotGuess(t *testing.T) {
 	for _, body := range []string{"ssh is a useful tool", "ssh -i key \\", "ssh user@host 'unterminated", "ssh user@host; echo extra", "ssh user@host \\\n\nNext paragraph", "ssh user@host \\\n  'cd ~/work'\nmore prose", "```text\nssh user@host\n```", "ssh user@host\x1b[31m", "ssh user@host \\\n  'multi\nline'"} {
 		a, _ := newTestApp()
-		a.Current().Scroll.Append(ui.Event{Kind: ui.KindText, Text: body})
+		currentView(t, a).Scroll.Append(ui.Event{Kind: ui.KindText, Text: body})
 		if fx := key(a, "alt+c"); len(fx) != 0 || a.overlay != nil {
 			t.Errorf("suggested ambiguous input %q", body)
 		}
@@ -230,7 +230,7 @@ func TestStandaloneCommandsDoNotGuess(t *testing.T) {
 
 func TestStandaloneCopyRequiresChoice(t *testing.T) {
 	a, _ := newTestApp()
-	a.Current().Scroll.Append(ui.Event{Kind: ui.KindText, Text: "ssh admin@host 'pwd'\n\n```sh\nmake test\n```"})
+	currentView(t, a).Scroll.Append(ui.Event{Kind: ui.KindText, Text: "ssh admin@host 'pwd'\n\n```sh\nmake test\n```"})
 	if fx := key(a, "alt+c"); len(fx) != 0 || a.overlay == nil || len(a.overlay.items) != 2 {
 		t.Fatal("expected picker, no automatic copy")
 	}
@@ -242,7 +242,7 @@ func TestStandaloneCopyRequiresChoice(t *testing.T) {
 
 func TestStandaloneSSHLabelsAndCopyMenu(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 	v.Scroll.Append(ui.Event{Kind: ui.KindText, Text: "ssh -i key user@host 'tail -f one.log'\nssh -i key user@host 'tail -f two.log'\n\n```bash\npwd\n```"})
 	key(a, "alt+r")
 	if a.overlay == nil || len(a.overlay.items) != 3 {

@@ -111,7 +111,7 @@ func TestHelpNamesEachExitStatusOfManviTool(t *testing.T) {
 	t.Setenv("MANVI_HARNESS_INIT_ENABLED", "false")
 	t.Setenv("MANVI_PROJECT_ROOT", e2eRepo(t))
 
-	_, block, ok := strings.Cut(usage, "Exit status of 'manvi tool")
+	_, block, ok := strings.Cut(usage(), "Exit status of 'manvi tool")
 	if !ok {
 		t.Fatal("the help has no 'Exit status of manvi tool' section")
 	}

@@ -79,7 +79,7 @@ func BuildProvider(
 
 	switch name {
 	case anthropic.Name:
-		workspace := ""
+		var workspace string
 		if hooks.AnthropicWorkspace != nil {
 			workspace = hooks.AnthropicWorkspace(anthropic.Name)
 		} else {

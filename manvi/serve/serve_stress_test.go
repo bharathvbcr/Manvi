@@ -38,7 +38,7 @@ func TestServeHammerOversizedLinesThenCancel(t *testing.T) {
 		t.Fatalf("only %d of 10 oversized frames were refused before timeout", got)
 	}
 	cancel()
-	pw.Close()
+	_ = pw.Close()
 	select {
 	case err := <-done:
 		if err != nil {

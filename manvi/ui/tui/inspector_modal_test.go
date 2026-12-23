@@ -25,7 +25,7 @@ func TestAdaptiveModalInspectorAt80x24AndNarrowReject(t *testing.T) {
 
 	// Ctrl+B at 80x24 opens modal Inspector overlay.
 	key(a, "ctrl+b")
-	v := a.Current()
+	v := currentView(t, a)
 	if !v.Inspector.Open || !v.Inspector.modal {
 		t.Fatalf("ctrl+b did not open modal inspector at 80x24: open=%v modal=%v", v.Inspector.Open, v.Inspector.modal)
 	}
@@ -115,7 +115,7 @@ func TestAdaptiveInspectorResizeAcross116Boundary(t *testing.T) {
 	}})
 
 	key(a, "ctrl+b")
-	v := a.Current()
+	v := currentView(t, a)
 	v.Inspector.SetTab(TabThink)
 	_ = drawAt(a, 80, 24)
 	// Scrolling up off the live tail stops the Think tab following the stream,
@@ -172,7 +172,7 @@ func TestInspectorModalOmitsInnerDividerAndSubtitleAndPreservesDockedDivider(t *
 	}})
 
 	key(a, "ctrl+b")
-	v := a.Current()
+	v := currentView(t, a)
 	if !v.Inspector.Open || !v.Inspector.modal {
 		t.Fatalf("expected modal inspector open at 80x24, open=%v modal=%v", v.Inspector.Open, v.Inspector.modal)
 	}

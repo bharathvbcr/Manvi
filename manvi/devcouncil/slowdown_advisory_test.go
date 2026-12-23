@@ -13,6 +13,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -24,17 +25,17 @@ func newAdvisoryExecRegistry(t *testing.T, fakeBin string, snapFn func() (Pressu
 		{"config", "user.email", "test@example.com"},
 		{"config", "user.name", "Test"},
 	} {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v %s", args, err, out)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(root, "seed.txt"), []byte("seed\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "seed.txt"), []byte("seed\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"add", "."}, {"commit", "-qm", "seed"}} {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v %s", args, err, out)
@@ -121,7 +122,7 @@ func TestExecCommandReportsClampingAndForgeFallbackInTextAndDegraded(t *testing.
 	t.Run("forge exit 78 fallback and local clamping both surface sanitized single-line advisories", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-fb")
 		script := "#!/bin/sh\necho 'forge-route: local (forge tier is severe token=dummy-secret-val)' >&2\necho 'second raw subprocess log line' >&2\nexit 78\n"
-		if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")

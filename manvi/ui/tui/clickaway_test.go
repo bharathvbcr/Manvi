@@ -17,7 +17,7 @@ func twoSessions(t *testing.T, req ui.Request) (*App, *fakeClock, chan ui.Decisi
 	clk := newFakeClock(a)
 	drawAt(a, 100, 30)
 	clickTab(t, a, 0)
-	if a.Current().ID != "S1" {
+	if currentView(t, a).ID != "S1" {
 		t.Fatalf("setup: current is %q", a.Current().ID)
 	}
 	reply := make(chan ui.Decision, 1)
@@ -80,7 +80,7 @@ func afterReturn(t *testing.T, a *App, clk *fakeClock, reply chan ui.Decision, d
 func TestClickAwayAndBackDropsTheFirstKeyOnAQuestion(t *testing.T) {
 	a, clk, reply := twoSessions(t, questionRequestFor("red", "blue"))
 	clickTab(t, a, 1)
-	if a.Current().ID != "S2" {
+	if currentView(t, a).ID != "S2" {
 		t.Fatalf("the tab click left %q current", a.Current().ID)
 	}
 	clk.advance(time.Second)
@@ -118,7 +118,7 @@ func TestSessionCycleAndBackDropsTheFirstKey(t *testing.T) {
 	a.cycleSession(1)
 	clk.advance(time.Second)
 	a.cycleSession(-1)
-	if a.Current().ID != "S1" {
+	if currentView(t, a).ID != "S1" {
 		t.Fatalf("cycling left %q current", a.Current().ID)
 	}
 	afterReturn(t, a, clk, reply, '2')

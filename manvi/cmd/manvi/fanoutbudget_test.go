@@ -220,7 +220,7 @@ func TestAdmissionSizesEachMeteredChildFromTheCapItDrawsOn(t *testing.T) {
 		{Label: "b", Prompt: strings.Repeat("a longer instruction ", 2000)},
 		{Label: "c", Prompt: " "}, // refused by the runner itself; reserves nothing
 	}
-	capb, reserves, err := r.AdmitSubAgents(reqs)
+	capb, reserves, err := r.AdmitSubAgents(t.Context(), reqs)
 	if err != nil || capb == nil {
 		t.Fatalf("AdmitSubAgents = %v, %v; want the ledger the children draw on", capb, err)
 	}
@@ -321,14 +321,14 @@ func TestAWideFanOutUnderAWorstCaseCapRunsToCompletion(t *testing.T) {
 		reqs[i] = devcouncil.SubAgentRequest{Label: "c" + string(rune('0'+i)), Prompt: "look at it"}
 	}
 	probe, _ := build(1_000_000_000_000_000)
-	_, reserves, err := probe.AdmitSubAgents(reqs)
+	_, reserves, err := probe.AdmitSubAgents(t.Context(), reqs)
 	if err != nil || reserves[0] <= 0 {
 		t.Fatalf("sizing a child: %v, %v", reserves, err)
 	}
 	limit := reserves[0]*3 + reserves[0]/2
 	runner, ledger := build(limit)
 
-	capb, reserves, err := runner.AdmitSubAgents(reqs)
+	capb, reserves, err := runner.AdmitSubAgents(t.Context(), reqs)
 	if err != nil {
 		t.Fatal(err)
 	}

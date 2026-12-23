@@ -45,19 +45,25 @@ func TestAdvB31OpsPermanentlyDownServerProbeLoadIsBounded(t *testing.T) {
 
 	const model = "m"
 	a.Dimensions(context.Background(), model)
-	perRound := hits.Load()
-	if perRound == 0 {
+	seen := hits.Load()
+	if seen == 0 {
 		t.Fatal("the probe never reached the server")
 	}
+	// Rounds that probed are counted, not connections: one probe retries a
+	// dropped connection as often as its timeout allows, which varies by machine.
+	probed := 1
 	const rounds = 30 // 30 expiries of unprobedRetry+1s: five simulated minutes
 	for range rounds {
 		now = now.Add(unprobedRetry + time.Second)
 		a.Dimensions(context.Background(), model)
+		if n := hits.Load(); n > seen {
+			seen = n
+			probed++
+		}
 	}
-	total := hits.Load()
-	if total >= perRound*(rounds+1)/2 {
-		t.Fatalf("%d connections over %d rounds (%d per round): a permanently down server is probed every %s with no backoff",
-			total, rounds+1, perRound, unprobedRetry)
+	if probed >= (rounds+1)/2 {
+		t.Fatalf("%d of %d rounds probed: a permanently down server is probed every %s with no backoff",
+			probed, rounds+1, unprobedRetry)
 	}
 }
 

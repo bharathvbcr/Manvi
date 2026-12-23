@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/artifacts"
@@ -33,7 +34,7 @@ const (
 	MaxSlugLen    = 48
 )
 
-var libraryPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+var libraryPattern = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`) })
 
 // ValidateLibrary refuses a library name that is anything but one plain path
 // component of lowercase letters, digits, underscore and hyphen. The library is
@@ -42,7 +43,7 @@ var libraryPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
 // name with a separator, a dot-dot or a leading dot is how a lesson would land
 // outside lessons/.
 func ValidateLibrary(library string) error {
-	if library == "" || len(library) > MaxLibraryLen || !libraryPattern.MatchString(library) {
+	if library == "" || len(library) > MaxLibraryLen || !libraryPattern().MatchString(library) {
 		return fmt.Errorf("lessons: library %q is not allowed: use 1-%d characters from a-z, 0-9, _ and -, "+
 			"starting with a letter or digit", library, MaxLibraryLen)
 	}

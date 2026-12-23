@@ -116,7 +116,7 @@ func verifySandboxWithArgs(
 		return VerifyResult{}, fmt.Errorf("read verify stderr: %w", errErr)
 	}
 	if waitErr != nil {
-		return VerifyResult{}, fmt.Errorf("python3 -m mh.bench verify failed (%v): %s",
+		return VerifyResult{}, fmt.Errorf("python3 -m mh.bench verify failed (%w): %s",
 			waitErr, strings.TrimSpace(stderrBuf.String()))
 	}
 

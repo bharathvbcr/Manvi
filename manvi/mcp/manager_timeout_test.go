@@ -120,7 +120,7 @@ func buildTimeoutStub(t *testing.T) string {
 			return
 		}
 		bin := filepath.Join(dir, exeName("timeout-stub"))
-		if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, src).CombinedOutput(); err != nil {
 			timeoutStubErr = fmt.Errorf("building timeout stub: %w\n%s", err, out)
 			return
 		}

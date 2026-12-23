@@ -92,10 +92,7 @@ func findProjectRootFrom(startDir string) string {
 
 	// 1. Primary pass: look for .devcouncil or .git (including worktrees and submodules where .git is a file).
 	cur := absStart
-	for {
-		if isSharedRootOf(cur, shared) {
-			break
-		}
+	for !isSharedRootOf(cur, shared) {
 		devcouncilPath := filepath.Join(cur, ".devcouncil")
 		if info, err := os.Stat(devcouncilPath); err == nil && info.IsDir() {
 			return cur
@@ -114,10 +111,7 @@ func findProjectRootFrom(startDir string) string {
 	// 2. Secondary pass: look for workspace / build manifests.
 	markers := []string{"go.work", "go.mod", "Cargo.toml", "package.json", "pyproject.toml"}
 	cur = absStart
-	for {
-		if isSharedRootOf(cur, shared) {
-			break
-		}
+	for !isSharedRootOf(cur, shared) {
 		for _, marker := range markers {
 			markerPath := filepath.Join(cur, marker)
 			if info, err := os.Stat(markerPath); err == nil && !info.IsDir() {

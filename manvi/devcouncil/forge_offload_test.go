@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/hosttelemetry"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -126,7 +127,7 @@ fi
 echo "remote offload ok: $*"
 exit 0
 `
-	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -154,7 +155,7 @@ exit 0
 
 	// 3) Offloaded job exit code is preserved (non-zero).
 	fakeBinFail := filepath.Join(t.TempDir(), "forge-route-fail")
-	if err := os.WriteFile(fakeBinFail, []byte("#!/usr/bin/env bash\necho 'remote fail'\nexit 3\n"), 0o755); err != nil {
+	if err := execfiletest.WriteFile(fakeBinFail, []byte("#!/usr/bin/env bash\necho 'remote fail'\nexit 3\n")); err != nil {
 		t.Fatal(err)
 	}
 	regFail := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBinFail}}
@@ -165,7 +166,7 @@ exit 0
 
 	// 4) Exit 78 requests clean local fallback.
 	fakeBinFallback := filepath.Join(t.TempDir(), "forge-route-fallback")
-	if err := os.WriteFile(fakeBinFallback, []byte("#!/usr/bin/env bash\necho 'forge unreachable' >&2\nexit 78\n"), 0o755); err != nil {
+	if err := execfiletest.WriteFile(fakeBinFallback, []byte("#!/usr/bin/env bash\necho 'forge unreachable' >&2\nexit 78\n")); err != nil {
 		t.Fatal(err)
 	}
 	regFB := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBinFallback}}
@@ -190,10 +191,10 @@ func TestForgeOffloadIsStrictlyOptIn(t *testing.T) {
 	}
 	writeFake := func(t *testing.T, path string) {
 		t.Helper()
-		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, []byte("#!/bin/sh\necho offloaded\nexit 0\n"), 0o755); err != nil {
+		if err := execfiletest.WriteFile(path, []byte("#!/bin/sh\necho offloaded\nexit 0\n")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -271,7 +272,7 @@ printf 'LEGACY=%s\n' "${FORGE_ROUTE_PRESSURE_STATE:-}"
 printf 'SECRET=%s\n' "${ANTHROPIC_API_KEY:-}"
 exit 0
 `
-	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -590,7 +591,7 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 		for _, args := range [][]string{
 			{"init", "-q"}, {"config", "user.email", "h@test"}, {"config", "user.name", "h"},
 		} {
-			cmd := exec.Command("git", args...)
+			cmd := exec.CommandContext(t.Context(), "git", args...)
 			cmd.Dir = root
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("git %v: %v %s", args, err, out)
@@ -600,7 +601,7 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, args := range [][]string{{"add", "."}, {"commit", "-qm", "seed"}} {
-			cmd := exec.Command("git", args...)
+			cmd := exec.CommandContext(t.Context(), "git", args...)
 			cmd.Dir = root
 			if out, err := cmd.CombinedOutput(); err != nil {
 				t.Fatalf("git %v: %v %s", args, err, out)
@@ -643,7 +644,7 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 
 	t.Run("execCommand enforces configurable offload timeout and reports active duration", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-slow")
-		if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\necho starting-offload\nsleep 10\n"), 0o755); err != nil {
+		if err := execfiletest.WriteFile(fakeBin, []byte("#!/bin/sh\necho starting-offload\nsleep 10\n")); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -662,7 +663,7 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 	t.Run("invalid env timeout fails loud before anything runs, only for offloaded commands", func(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), "ran")
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-marker")
-		if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\ntouch "+marker+"\n"), 0o755); err != nil {
+		if err := execfiletest.WriteFile(fakeBin, []byte("#!/bin/sh\ntouch "+marker+"\n")); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -685,7 +686,7 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 
 	t.Run("Deps.ForgeOffloadTimeout overrides env in execCommand", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-slow2")
-		if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nsleep 10\n"), 0o755); err != nil {
+		if err := execfiletest.WriteFile(fakeBin, []byte("#!/bin/sh\nsleep 10\n")); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")

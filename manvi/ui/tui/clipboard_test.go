@@ -608,13 +608,13 @@ func TestClipboardWindowsAndWSLBackends(t *testing.T) {
 func TestAppActionCopyResultNoticesAndNoOptimisticCopyNotice(t *testing.T) {
 	t.Run("ActionCopyResult formats info, warn, and error without polluting transcript", func(t *testing.T) {
 		a, _ := newTestApp()
-		beforeEntries := len(a.Current().Scroll.Entries())
+		beforeEntries := len(currentView(t, a).Scroll.Entries())
 
 		a.Dispatch(ActionCopyResult{Label: "selection", Bytes: 42, Backend: "pbcopy"})
 		if msg, kind := a.Notice(); kind != StatusInfo || msg != "copied selection (42 B)" {
 			t.Fatalf("clean copy notice = (%q, %v), want (%q, StatusInfo)", msg, kind, "copied selection (42 B)")
 		}
-		if got := len(a.Current().Scroll.Entries()); got != beforeEntries {
+		if got := len(currentView(t, a).Scroll.Entries()); got != beforeEntries {
 			t.Fatalf("ActionCopyResult polluted transcript: entries %d -> %d", beforeEntries, got)
 		}
 
@@ -639,7 +639,7 @@ func TestAppActionCopyResultNoticesAndNoOptimisticCopyNotice(t *testing.T) {
 		a, _ := newTestApp()
 		a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "line one\nline two"}})
 		drawAt(a, 80, 20)
-		sb := a.Current().Scroll
+		sb := currentView(t, a).Scroll
 		lastY := sb.view.Bottom() - 1
 		a.Dispatch(ActionClick{X: sb.view.X + 1, Y: lastY - 1, Button: 1})
 		a.Dispatch(ActionMotion{X: sb.view.X + 10, Y: lastY, Button: 1})
@@ -658,7 +658,7 @@ func TestAppActionCopyResultNoticesAndNoOptimisticCopyNotice(t *testing.T) {
 		a2, _ := newTestApp()
 		a2.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "copy me"}})
 		drawAt(a2, 80, 20)
-		sb2 := a2.Current().Scroll
+		sb2 := currentView(t, a2).Scroll
 		fx = a2.Dispatch(ActionClick{X: sb2.view.X + 2, Y: sb2.view.Bottom() - 1, Button: 3})
 		if len(fx) != 1 {
 			t.Fatalf("right-click effects = %#v, want 1 EffectCopy", fx)
@@ -673,7 +673,7 @@ func TestAppActionCopyResultNoticesAndNoOptimisticCopyNotice(t *testing.T) {
 		// OverlayCopy
 		a3, _ := newTestApp()
 		a3.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindText, Text: "```sh\necho hi\n```"}})
-		a3.overlay = CopyOverlay(a3.Current())
+		a3.overlay = CopyOverlay(currentView(t, a3))
 		fx = key(a3, "enter")
 		if len(fx) != 1 {
 			t.Fatalf("OverlayCopy effects = %#v, want 1 EffectCopy", fx)

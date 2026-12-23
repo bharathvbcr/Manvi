@@ -221,7 +221,7 @@ func TestProjectInstructionsAreTheWorkingDirectorysUnderTheProjectRoot(t *testin
 		t.Helper()
 		root = realRoot(t)
 		sub = filepath.Join(root, "pkg", "deep")
-		if err := os.MkdirAll(sub, 0o755); err != nil {
+		if err := os.MkdirAll(sub, 0o750); err != nil {
 			t.Fatal(err)
 		}
 		return root, sub

@@ -413,9 +413,6 @@ func newClientWithContext(ctx context.Context, cfg ServerConfig) (*Client, error
 	if cfg.Command == "" {
 		return nil, errors.New("mcp: server command is required")
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
 
 	parentPosture := currentSandboxPosture()
 

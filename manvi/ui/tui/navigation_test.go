@@ -70,14 +70,14 @@ func TestTypingIsUnaffectedByTranscriptKeysWhileTheComposerHasFocus(t *testing.T
 	typeText(a, "implement the parser")
 
 	key(a, "ctrl+u")
-	if got := a.Current().Prompt.Value(); got != "" {
+	if got := currentView(t, a).Prompt.Value(); got != "" {
 		t.Fatalf("ctrl+u in the composer left %q; it must delete to the start of the line", got)
 	}
 
 	typeText(a, "second draft")
 	key(a, "tab") // to the transcript
 	key(a, "ctrl+u")
-	if got := a.Current().Prompt.Value(); got != "second draft" {
+	if got := currentView(t, a).Prompt.Value(); got != "second draft" {
 		t.Fatalf("ctrl+u in the transcript destroyed the draft: %q", got)
 	}
 }
@@ -86,7 +86,7 @@ func TestTypingIsUnaffectedByTranscriptKeysWhileTheComposerHasFocus(t *testing.T
 // dispatcher, which is the path an actual keystroke takes.
 func TestPromptEditingKeysReachThePrompt(t *testing.T) {
 	a, _ := newTestApp()
-	p := a.Current().Prompt
+	p := currentView(t, a).Prompt
 
 	typeText(a, "alpha beta gamma")
 	key(a, "home")
@@ -129,15 +129,15 @@ func TestHistoryIsReachableOnlyFromTheComposer(t *testing.T) {
 	key(a, "enter")
 
 	key(a, "up")
-	if got := a.Current().Prompt.Value(); got != "second message" {
+	if got := currentView(t, a).Prompt.Value(); got != "second message" {
 		t.Fatalf("history up = %q, want the most recent submission", got)
 	}
 	key(a, "up")
-	if got := a.Current().Prompt.Value(); got != "first message" {
+	if got := currentView(t, a).Prompt.Value(); got != "first message" {
 		t.Fatalf("second history up = %q", got)
 	}
 	key(a, "down")
-	if got := a.Current().Prompt.Value(); got != "second message" {
+	if got := currentView(t, a).Prompt.Value(); got != "second message" {
 		t.Fatalf("history down = %q", got)
 	}
 
@@ -146,7 +146,7 @@ func TestHistoryIsReachableOnlyFromTheComposer(t *testing.T) {
 	typeText(a, "in progress")
 	key(a, "tab")
 	key(a, "up")
-	if got := a.Current().Prompt.Value(); got != "in progress" {
+	if got := currentView(t, a).Prompt.Value(); got != "in progress" {
 		t.Fatalf("history fired from the transcript and replaced the draft: %q", got)
 	}
 }
@@ -159,7 +159,7 @@ func TestScrollbackNavigationMovesTheViewport(t *testing.T) {
 	// the transcript's own height from the last frame.
 	screen(a, 100, 30)
 	key(a, "tab")
-	sb := a.Current().Scroll
+	sb := currentView(t, a).Scroll
 
 	if !sb.Following() {
 		t.Fatal("a fresh transcript should be following the tail")
@@ -205,7 +205,7 @@ func TestFoldingIsReversibleAndAppliesToEverything(t *testing.T) {
 	screen(a, 100, 30)
 	key(a, "tab")
 
-	sb := a.Current().Scroll
+	sb := currentView(t, a).Scroll
 	foldable := 0
 	for _, e := range sb.Entries() {
 		if e.Foldable {

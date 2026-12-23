@@ -10,6 +10,8 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 // TestRigorWireParityDisallowUnknownFields runs the real v2 dcverify binary
@@ -172,7 +174,7 @@ func TestRigorValidateAndSchemaMismatchErrors(t *testing.T) {
 		t.Helper()
 		p := filepath.Join(t.TempDir(), "fake-dcverify.sh")
 		body := "#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '" + replyJSON + "'\n"
-		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+		if err := execfiletest.WriteFile(p, []byte(body)); err != nil {
 			t.Fatal(err)
 		}
 		return p
