@@ -298,6 +298,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] A terminal left open on a session that a scheduled wake-up advanced now reloads the saved session before running the next prompt, instead of running it on the old history and failing to save it. If the session cannot be reloaded the prompt is not sent and stays in the composer. (#903)
 - [serve] work.review.pr ties more findings to their line. When no shown line holds a quote as given, differences in white space and a copied line number or "+" are forgiven, if the quote then fits exactly one place in the file; a quote of removed code is not placed. A diff header's "a/" or "b/" is taken off a path only when that leads to a changed file and the path as written does not. A blocker placed this way asks for changes instead of a person's review. Control characters in a finding are removed instead of failing the whole review; if its path held any, the review asks for a person.
 - [cli] `manvi run` writes a streamed thought on one line, up to 400 characters, where it used to start a new line for every piece. A known credential cut between two pieces is removed from it, also when an empty thought or reply comes between them. When the main agent goes on after a sub-agent, its text starts a new line and no longer reads as the sub-agent's, and a sub-agent's thought without text leaves no label.
+- [cli, serve] An MCP server that times out while starting is reported with how long it was given, as a timed-out call already was.
 
 ---
 
