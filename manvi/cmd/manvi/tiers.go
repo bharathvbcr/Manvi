@@ -14,6 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	_ "github.com/bharathvbcr/Manvi/manvi/internal/scriptenv" // the scripts' MANVI_* variables; see the package doc
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
@@ -96,6 +97,9 @@ func tierFlagDefs() []flags.Def {
 // keys defined when it runs.
 func newRegistry(repoConfig string) (*flags.Registry, error) {
 	if err := refuseRepositoryOperatorKeys(repoConfig); err != nil {
+		return nil, err
+	}
+	if err := harnessrun.DeclareFlagEnv(harnessFlagDefs()); err != nil {
 		return nil, err
 	}
 	reg, err := flags.NewHarnessRegistry(repoConfig)
@@ -244,6 +248,15 @@ var operatorScopeRules = []operatorScopeRule{
 				"and this file ships with a clone and can be written by an agent under a relaxed posture. "+
 				"Remove those lines; set %s with %s or 'manvi flags set %s VALUE'",
 				path, strings.Join(keys, ", "), keys[0], flags.EnvKey(keys[0]), keys[0])
+		},
+	},
+	{
+		matches: func(key string) bool { return key == autoCompactKey },
+		refusal: func(path string, keys []string) error {
+			return fmt.Errorf("%s sets %s, which is operator scope: it decides whether a long turn pays for a summary "+
+				"or loses its oldest exchanges, and this file ships with a clone and can be written by an agent under a "+
+				"relaxed posture. Remove that line; set it with %s or 'manvi flags set %s VALUE'",
+				path, autoCompactKey, flags.EnvKey(autoCompactKey), autoCompactKey)
 		},
 	},
 	{

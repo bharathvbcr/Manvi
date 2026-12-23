@@ -99,6 +99,7 @@ func TestSlashCommandsHonorPreCancelledContext(t *testing.T) {
 		{name: "lease", args: []string{"list"}, wantCanceled: true},
 		{name: "leases", wantCanceled: true},
 		{name: "tool", args: []string{"block_on_ctx"}, wantCanceled: false}, // callTool returns "tool reported an error" after tool observes ctx.Err()
+		{name: "compact", wantCanceled: true},
 		{name: "budget", wantCanceled: false},
 		{name: "local", wantCanceled: false},
 		{name: "flags", wantCanceled: false},

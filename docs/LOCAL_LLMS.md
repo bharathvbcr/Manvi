@@ -125,7 +125,7 @@ If the server exposes no runtime window, MANVI falls back to `llm.local.context_
 ### 4. Prefix-Cache-Preserving Compaction
 Local server inference throughput relies heavily on prompt-prefix KV cache reuse. Rewriting history on every turn invalidates the KV cache, triggering a full prompt re-prefill.
 
-MANVI records one-way compactions in the session log and projects them deterministically so that the token prefix **only ever grows**, preserving KV prefix cache reuse across warm turns.
+MANVI records one-way compactions in the session log and projects them deterministically so that the token prefix grows forward between compactions, preserving KV prefix cache reuse across warm turns. A compaction, and a summary of the conversation (`harness.auto_compact`, on by default), does replace part of the prefix, so the request after one is prefilled again. The request that asks for a summary keeps the prefix and reuses the cache. With a small window most of which goes to the prompt and tools, old results are shortened first and a summary is written only when exchanges would otherwise be dropped.
 
 ### 5. Self-Calibrating Token Budget
 Token estimators can diverge from model tokenizers (e.g. ~25% high on Qwen, up to 58% on structured JSON tool outputs). MANVI reads the exact `prompt_tokens` returned by the server on each response and self-calibrates its estimation over successive steps. Tool schemas are explicitly budgeted (measured ~1,755 tokens on the earlier 44-tool surface; scales with the current 58-tool surface).

@@ -59,6 +59,12 @@ const (
 	// boundaries, as WhyToolsAdded is.
 	WhyHostedChanged    = "hosted_changed"
 	WhyThinkingRejected = "thinking_rejected"
+	// WhySummarized is a frame opened afresh behind a summary that replaced the
+	// whole conversation (EvictionData.Summary). It is not a boundary, because
+	// no reasoning signed under the old frame is replayed. It does reset what
+	// the model was told: the notices went with the messages they sat between,
+	// so the frame's own prompt and tools are what the model now holds.
+	WhySummarized = "summarized"
 )
 
 // boundary reports whether the signed reasoning recorded before the frame is
@@ -194,8 +200,11 @@ func (w *wireState) foldFrame(data FrameData) {
 	if data.Why == WhyCarried {
 		w.through = max(w.through, data.Through)
 	}
-	if w.Frame == nil {
+	if w.Frame == nil || data.Why == WhySummarized {
 		w.Delivered = data.System
+	}
+	if data.Why == WhySummarized {
+		w.Told, w.awaiting = nil, nil
 	}
 	frame := data
 	frame.Tools = slices.Clone(frame.Tools)
