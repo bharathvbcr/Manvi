@@ -192,14 +192,18 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		return nil, fmt.Errorf("harnessrun: build native tools: %w", err)
 	}
 	pipeline := tools.NewRegistry(bus.New())
-	cv, err := pipeline.EnableClaimVerify(cfg.Root)
-	if err != nil {
-		native.Close()
-		closeStore()
-		return nil, fmt.Errorf("harnessrun: enable claim verification: %w", err)
-	}
-	if cv != nil {
-		cv.SetBufferCaps(tools.DefaultMaxProbesPerTurn, tools.DefaultMaxReceiptsPerTurn)
+	var cv *tools.ClaimVerifier
+	if tools.ClaimVerifyEnabled() {
+		var err error
+		cv, err = pipeline.EnableClaimVerify(cfg.Root)
+		if err != nil {
+			native.Close()
+			closeStore()
+			return nil, fmt.Errorf("harnessrun: enable claim verification: %w", err)
+		}
+		if cv != nil {
+			cv.SetBufferCaps(tools.DefaultMaxProbesPerTurn, tools.DefaultMaxReceiptsPerTurn)
+		}
 	}
 	pipeline.SetScrubber(func(text string) string {
 		return scrubber.Clean(text)

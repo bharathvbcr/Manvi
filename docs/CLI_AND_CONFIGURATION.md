@@ -371,6 +371,12 @@ is still honoured, because naming a root is a deliberate act.
 | `MANVI_GIT_CLONE_BASE_URL` | HTTPS base URL to clone from, without credentials. Used when set, else `https://github.com` when no mirror root is given either. |
 | `DEVCOUNCIL_APP_PRIVATE_KEY_FILE` | Must be unset, like `GITHUB_TOKEN` and `GH_TOKEN`: the worker refuses to start while it could reach a GitHub credential. |
 
+**Claim check (experiment).** Off by default.
+
+| Variable | Effect |
+|---|---|
+| `MANVI_EXP_CLAIM_VERIFY` | `1`, `true`, `yes` or `on` (case-insensitive) compares what the agent says it did at the end of a turn with the tool calls Manvi recorded in that turn, and writes the result to the session log. It is advisory: it never blocks a call or changes a verification result. Any other value, or unset, leaves it off. See `docs/research/claim-verification.md`. |
+
 **Research builds.** Compiled in only with `-tags research_task_router`; a default build never reads it.
 
 | Variable | Effect |
