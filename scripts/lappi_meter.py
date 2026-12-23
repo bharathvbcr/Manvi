@@ -1,7 +1,6 @@
 """Bounded local telemetry. Does not stop the instance or assume a rental price."""
 from datetime import datetime, timezone
 import json
-from pathlib import Path
 import re
 import subprocess
 import time
