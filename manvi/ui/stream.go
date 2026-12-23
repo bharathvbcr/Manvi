@@ -2,6 +2,7 @@ package ui
 
 import (
 	"sort"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -48,6 +49,13 @@ func (s *Stream) Next(e Event, emit func(Event)) {
 		if held.Agent != e.Agent {
 			continue
 		}
+		if drawsNoText(e) && (e.Text == "" || held.Kind != e.Kind) {
+			// Nothing of it comes between the text ahead and the text after, so
+			// that ahead still waits. The event goes on by itself, as it may say
+			// something else, and so may arrive before the text that waits.
+			emit(e)
+			return
+		}
 		s.open = append(s.open[:i], s.open[i+1:]...)
 		if held.Kind == e.Kind {
 			e.Text = held.Text + e.Text
@@ -68,6 +76,12 @@ func (s *Stream) Next(e Event, emit func(Event)) {
 		}
 	}
 	emit(e)
+}
+
+// drawsNoText reports a piece of a reply or a thought that has nothing to show:
+// no text, or only carriage returns, which a face drops.
+func drawsNoText(e Event) bool {
+	return (e.Kind == KindText || e.Kind == KindReasoning) && strings.Trim(e.Text, "\r") == ""
 }
 
 // End hands on everything kept, when no more text is coming.
