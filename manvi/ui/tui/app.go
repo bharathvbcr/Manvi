@@ -862,6 +862,10 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	case t.Err != nil:
 		v.outcome = outcomeFailed
 		v.Apply(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: t.Err.Error()})
+		var refused *InputRefusedError
+		if errors.As(t.Err, &refused) {
+			v.restoreInput(refused)
+		}
 		var te *transport.Error
 		if errors.As(t.Err, &te) {
 			if ra := te.RetryAfter(); ra > transport.DefaultMaxRetryAfter {

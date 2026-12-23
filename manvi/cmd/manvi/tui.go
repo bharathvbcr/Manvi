@@ -2455,6 +2455,11 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string, images
 		}
 	}()
 
+	// Before anything is built on the log: a wake-up may have advanced it.
+	if err := h.reloadIfAdvanced(s, h.sinkFor(sessionID)); err != nil {
+		return &tui.InputRefusedError{Text: text, Images: images, Err: err}
+	}
+
 	loop, at, err := h.sessionLoop(ctx, s, sessionID)
 	if err != nil {
 		return err
@@ -2581,6 +2586,9 @@ func (h *harnessHost) compactCommand(ctx context.Context, s *tuiSession, session
 	}
 	// Answered before a provider is attached, so an empty session needs no
 	// credential to be told there is nothing to do.
+	if err := h.reloadIfAdvanced(s, h.sinkFor(sessionID)); err != nil {
+		return err
+	}
 	if s.log == nil {
 		return agent.ErrNothingToSummarize
 	}
