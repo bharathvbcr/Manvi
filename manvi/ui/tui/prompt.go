@@ -771,6 +771,10 @@ func (p *Prompt) HistoryNext() bool {
 // History exposes the recorded submissions for the history panel.
 func (p *Prompt) History() []string { return p.history }
 
+// triggerFileArg is the internal Trigger.Kind for /view and /open file-path
+// argument completion, which replaces the path token without a leading sigil.
+const triggerFileArg rune = 'F'
+
 // Trigger describes an in-progress completion.
 type Trigger struct {
 	// Kind is '/' for a slash command or '@' for a file reference; zero for none.
@@ -794,6 +798,11 @@ func (p *Prompt) ActiveTrigger() Trigger {
 		upto := string(p.runes[1:p.cursor])
 		if !strings.ContainsAny(upto, " \n") {
 			return Trigger{Kind: '/', Query: upto, Start: 0}
+		}
+		if cmd, rest, ok := strings.Cut(upto, " "); ok && (cmd == "view" || cmd == "open") {
+			if !strings.ContainsAny(rest, " \n:") {
+				return Trigger{Kind: triggerFileArg, Query: rest, Start: 1 + len([]rune(cmd)) + 1}
+			}
 		}
 	}
 	for i := p.cursor - 1; i >= 0; i-- {
@@ -842,7 +851,11 @@ func (p *Prompt) ApplyCompletion(t Trigger, value string) {
 		// The completion supplies its own trailing space; a line break stays.
 		tail = tail[1:]
 	}
-	inserted := []rune(string(t.Kind) + value + " ")
+	prefix := string(t.Kind)
+	if t.Kind == triggerFileArg {
+		prefix = ""
+	}
+	inserted := []rune(prefix + value + " ")
 	p.runes = append(append(head, inserted...), tail...)
 	p.cursor = t.Start + len(inserted)
 }

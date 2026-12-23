@@ -625,7 +625,11 @@ func (a *App) Dispatch(act Action) []Effect {
 				clean, _ := sanitizePasteText(t.Text)
 				p.InsertString(clean)
 			}
-			if a.overlay != nil && a.overlay.Searchable {
+			if a.overlay != nil && a.overlay.Kind == OverlayFileView {
+				if fv := a.overlay.FileView(); fv != nil && fv.mode == fileViewSearch {
+					fv.UpdateSearch(p.Value())
+				}
+			} else if a.overlay != nil && a.overlay.Searchable {
 				a.overlay.Refilter()
 			} else {
 				a.refreshCompletion()
@@ -895,6 +899,9 @@ func (a *App) accept() []Effect {
 				}
 			}
 			a.overlay = nil
+			if o.Trigger.Kind == triggerFileArg && ok {
+				return a.forceSubmit()
+			}
 			if o.Trigger.Kind != '/' || !ok {
 				return nil
 			}
@@ -928,6 +935,12 @@ func (a *App) accept() []Effect {
 // dismiss is Escape, resolved against whatever is on top.
 func (a *App) dismiss() []Effect {
 	if a.overlay != nil {
+		if a.overlay.Kind == OverlayFileView {
+			if fv := a.overlay.FileView(); fv != nil && fv.mode != fileViewNormal {
+				fv.CancelPrompt()
+				return nil
+			}
+		}
 		a.overlay = nil
 		return nil
 	}
