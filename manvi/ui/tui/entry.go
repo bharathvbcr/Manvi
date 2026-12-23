@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
@@ -23,6 +24,8 @@ type Entry struct {
 	// Body accumulates streamed assistant text, which arrives as many events
 	// and is one entry.
 	Body strings.Builder
+	// secrets is the transcript's scrubber; see scrub.go.
+	secrets *credentials.Scrubber
 	// Folded hides the entry's detail, keeping its summary line.
 	Folded bool
 	// Foldable is false for entries with nothing to hide.
@@ -31,6 +34,10 @@ type Entry struct {
 	// live marks a thought still arriving. It is drawn as its last few rows
 	// under a heading, and settle folds it to the heading alone.
 	live bool
+	// discarded marks an abandoned partial thought from a failed stream attempt
+	// that was retried; it is excluded from completed step counts in TabThink
+	// and work capsules.
+	discarded bool
 	// until is when the last piece of a streamed entry arrived, which with the
 	// event's own time is how long a thought took.
 	until time.Time
@@ -148,6 +155,9 @@ type openLine struct {
 	// same memory, which the comparison notices before reading a byte.
 	prefix string
 	rows   []render.Line
+	// drawn is the end of the text those rows were wrapped from, in which a
+	// credential that a later piece completes may begin.
+	drawn string
 }
 
 const (
@@ -220,7 +230,7 @@ func (e *Entry) Status() StatusKind {
 	case ui.KindError:
 		return StatusBlock
 	case ui.KindPolicy:
-		if ev.Severity == "hard" {
+		if ui.IsHardRule(ev.Severity) {
 			return StatusBlock
 		}
 		return StatusWarn
@@ -453,6 +463,9 @@ func (e *Entry) settle() bool {
 // took. The time comes from the events' own clocks, so it is the same on a
 // resumed session as it was live, and is left out when they carry none.
 func (e *Entry) thoughtLabel() string {
+	if e.discarded {
+		return "Thought (discarded)"
+	}
 	if e.live {
 		return "Thinking"
 	}
@@ -479,6 +492,7 @@ const compactRootWidth = 48
 var gutterPad = strings.Repeat(" ", gutter)
 
 func (e *Entry) build(th Theme, width int) []render.Line {
+	th.secrets = e.secrets
 	g := th.Glyphs()
 	ev := e.Event
 	body := width - gutter
@@ -639,7 +653,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			// Still arriving: the heading and the last few rows, so a long
 			// thought scrolls in place instead of pushing the transcript away.
 			add(render.Styled(e.thoughtLabel()+"…", th.Muted().With(render.Italic)))
-			for _, l := range tailRows(e.text(), body, quiet, thoughtTail) {
+			for _, l := range tailReasoningRows(e.text(), th, body, quiet, thoughtTail) {
 				add(l)
 			}
 			break
@@ -647,7 +661,17 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		add(render.Styled(e.thoughtLabel(), th.Muted()))
 		// Capped as a tool result is, and for the same reason: a model's
 		// thinking can run to megabytes, and unfolding it rendered every byte.
-		addCapped(e.text(), quiet)
+		if placeholder := thoughtPlaceholder(e); placeholder != "" {
+			add(render.Styled(placeholder, quiet))
+		} else {
+			shown, rest := capRendered(e.text())
+			for _, l := range renderReasoningMarkdown(shown, th, body, quiet) {
+				add(l)
+			}
+			if rest != "" {
+				addWrapped(omittedMarker(rest), th.Subtle())
+			}
+		}
 
 	case ui.KindToolStart:
 		// A call still running. Once its result arrives this row is the
@@ -663,7 +687,10 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			add(callLine(ev, th, callDone).Truncate(body))
 			if e.Foldable && !e.Folded {
 				if ed, ok := extractFileEdit(ev, 0); ok {
-					for _, l := range renderEditDiff(ed, th, body, renderedMaxLines) {
+					for _, l := range renderEditDiffWithOpts(ed, th, body, diffChromeOpts{
+						SuppressHeader: true,
+						MaxLines:       renderedMaxLines,
+					}) {
 						add(l)
 					}
 				}
@@ -737,7 +764,10 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			// appended navigator impact notes or reuse notes).
 			if !ev.IsError && e.call != nil {
 				if ed, ok := extractFileEdit(e.call.Event, 0); ok {
-					for _, l := range renderEditDiff(ed, th, inner, renderedMaxLines) {
+					for _, l := range renderEditDiffWithOpts(ed, th, inner, diffChromeOpts{
+						SuppressHeader: true,
+						MaxLines:       renderedMaxLines,
+					}) {
 						add(quote(l))
 					}
 				}
@@ -768,8 +798,13 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 				addWrapped(omittedMarker(rest), th.Subtle())
 			}
 		}
-		if ev.Severity == "hard" {
-			addWrapped(neverGrantable, th.Subtle())
+		if ui.IsHardRule(ev.Severity) {
+			label := neverGrantable
+			if ev.Demoted != "" {
+				// It ran, so there is no approach left to change.
+				label = hardDenyLabel
+			}
+			addWrapped(label, th.Subtle())
 		}
 
 	case ui.KindApproval:
@@ -860,9 +895,10 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 	}
 	if deg := visibleDegraded(ev); len(deg) > 0 {
 		// Printing nothing here is what would make an unexamined result look
-		// examined, so it is never hidden. A folded notice, report or rule-less
-		// decision states how many checks did not run; unfolding names each.
-		folds := ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport || ev.Kind == ui.KindPolicy && ev.Rule == ""
+		// examined, so it is never hidden. A folded notice, report, policy
+		// decision, or tool result states how many checks did not run;
+		// unfolding names each.
+		folds := ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport || ev.Kind == ui.KindPolicy || ev.Kind == ui.KindToolResult
 		if folds && e.Folded && verboseDegraded(deg) {
 			unit := "caveats"
 			if len(deg) == 1 {
@@ -1155,13 +1191,14 @@ func previewHead(text string, limit, body int) (head string, more int, clipped b
 	return head, more, clipped
 }
 
-// tailRows is the last n rows of a thought still arriving.
+// tailSlice returns the bounded suffix of a live thought covering at most the
+// last n raw lines and at most tailSpan bytes.
 //
-// The layout starts at a line break, never partway into a line, so the rows
+// The slice starts at a line break, never partway into a line, so the rows
 // above the newest do not shift as text is added. A thought that is one long
 // paragraph has no break to start at; it starts at a fixed multiple of half the
 // span, which moves once per that much text instead of with every delta.
-func tailRows(text string, width int, s render.Style, n int) []render.Line {
+func tailSlice(text string, n int) string {
 	text = strings.TrimRight(text, " \t\n")
 	start := 0
 	for i, seen := len(text), 0; i > 0; {
@@ -1181,7 +1218,26 @@ func tailRows(text string, width int, s render.Style, n int) []render.Line {
 			start++
 		}
 	}
-	rows := render.WrapText(text[start:], width, s)
+	return text[start:]
+}
+
+// tailRows is the last n rows of a thought still arriving, wrapped as plain text.
+func tailRows(text string, width int, s render.Style, n int) []render.Line {
+	rows := render.WrapText(tailSlice(text, n), width, s)
+	if len(rows) > n {
+		rows = rows[len(rows)-n:]
+	}
+	return rows
+}
+
+// tailReasoningRows is the last n rows of a live thought rendered through the
+// muted-italic Markdown pipeline within the bounded tailSlice window.
+func tailReasoningRows(text string, th Theme, width int, s render.Style, n int) []render.Line {
+	slice := tailSlice(text, n)
+	if slice == "" {
+		return nil
+	}
+	rows := renderReasoningMarkdown(slice, th, width, s)
 	if len(rows) > n {
 		rows = rows[len(rows)-n:]
 	}
@@ -1268,6 +1324,11 @@ func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open stri
 		return nil, 0, false
 	}
 	parsed, spans, unresolved := scanInlineAfter(oc.prefix, tail, th, th.Base(), true)
+	// A line that spells a credential is scrubbed and laid out whole, as rows
+	// kept from it may hold the start of one.
+	if th.spells(oc.drawn + parsed.Text()) {
+		return nil, 0, false
+	}
 	rows := parsed.Wrap(body)
 	// A wrap that returns no rows has nothing to vouch for. A tail narrower
 	// than the pane is not trimmed, so its trailing blanks stay; after kept
@@ -1288,6 +1349,10 @@ func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open stri
 		if commitRows > 1 {
 			for _, r := range rows[:commitRows] {
 				oc.rows = append(oc.rows, e.finishRow(th, g, body, oc.base+len(oc.rows), r))
+			}
+			if th.secrets != nil {
+				kept, _, _ := scanInlineAfter(oc.prefix, tail[:cutRawPos], th, th.Base(), false)
+				oc.drawn = strings.Clone(th.lastDrawn(oc.drawn + kept.Text()))
 			}
 			oc.prefix = open[:len(oc.prefix)+cutRawPos]
 			rows = rows[commitRows:]
@@ -1702,112 +1767,6 @@ func (e *Entry) Age(now time.Time) time.Duration {
 	return now.Sub(e.Event.At)
 }
 
-var codeKeywords = map[string]bool{
-	"func": true, "type": true, "struct": true, "interface": true, "package": true,
-	"import": true, "return": true, "if": true, "else": true, "for": true,
-	"range": true, "switch": true, "case": true, "break": true, "continue": true,
-	"const": true, "var": true, "let": true, "mut": true, "fn": true,
-	"impl": true, "pub": true, "use": true, "def": true, "class": true,
-	"self": true, "async": true, "await": true, "select": true, "from": true,
-	"where": true, "insert": true, "update": true, "delete": true, "match": true,
-	"nil": true, "null": true, "true": true, "false": true, "go": true, "defer": true,
-	"chan": true, "map": true, "default": true, "enum": true, "trait": true,
-	"export": true, "function": true, "extends": true, "implements": true, "try": true,
-	"catch": true, "finally": true, "throw": true, "yield": true, "with": true,
-	"SELECT": true, "FROM": true, "WHERE": true, "INSERT": true, "UPDATE": true,
-	"DELETE": true, "JOIN": true, "CREATE": true, "TABLE": true, "GROUP": true, "ORDER": true,
-}
-
-// highlightCodeLine performs a single-pass lexical highlight over raw so
-// keywords, strings, inline comments, and numbers all highlight cleanly on the
-// same line instead of strings suppressing keyword highlighting.
-func highlightCodeLine(raw string, th Theme, lang string) render.Line {
-	commentStyle := render.Style{Fg: th.FgSubtle, Bg: th.Bg, Attrs: render.Italic}
-	trimmed := strings.TrimSpace(raw)
-	if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") ||
-		strings.HasPrefix(trimmed, "--") || strings.HasPrefix(trimmed, "/*") {
-		return render.Styled(raw, commentStyle)
-	}
-
-	strStyle := render.Style{Fg: th.FgMuted, Bg: th.Bg}
-	kwStyle := render.Style{Fg: th.Info, Bg: th.Bg, Attrs: render.Bold}
-	identStyle := render.Style{Fg: th.Fg, Bg: th.Bg}
-	punctStyle := render.Style{Fg: th.FgMuted, Bg: th.Bg}
-
-	hashComment := lang == "python" || lang == "py" || lang == "bash" || lang == "sh" || lang == "shell" || lang == "yaml" || lang == "yml" || lang == "toml"
-	dashComment := lang == "sql"
-
-	var line render.Line
-	runes := []rune(raw)
-	for i := 0; i < len(runes); {
-		r := runes[i]
-		// Inline comments to end of line.
-		if (r == '/' && i+1 < len(runes) && runes[i+1] == '/') ||
-			(hashComment && r == '#') ||
-			(dashComment && r == '-' && i+1 < len(runes) && runes[i+1] == '-') {
-			line = line.Append(string(runes[i:]), commentStyle)
-			break
-		}
-		// Quoted strings (with backslash escape handling).
-		if r == '"' || r == '\'' || r == '`' {
-			quote := r
-			j := i + 1
-			for j < len(runes) {
-				if runes[j] == '\\' && quote != '`' && j+1 < len(runes) {
-					j += 2
-					continue
-				}
-				if runes[j] == quote {
-					j++
-					break
-				}
-				j++
-			}
-			line = line.Append(string(runes[i:j]), strStyle)
-			i = j
-			continue
-		}
-		// Identifiers and keywords.
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' {
-			j := i + 1
-			for j < len(runes) && ((runes[j] >= 'a' && runes[j] <= 'z') || (runes[j] >= 'A' && runes[j] <= 'Z') || (runes[j] >= '0' && runes[j] <= '9') || runes[j] == '_') {
-				j++
-			}
-			w := string(runes[i:j])
-			if codeKeywords[w] {
-				line = line.Append(w, kwStyle)
-			} else {
-				line = line.Append(w, identStyle)
-			}
-			i = j
-			continue
-		}
-		// Numeric literals.
-		if r >= '0' && r <= '9' {
-			j := i + 1
-			for j < len(runes) && ((runes[j] >= '0' && runes[j] <= '9') || runes[j] == '.' || runes[j] == '_' || runes[j] == 'x' || (runes[j] >= 'a' && runes[j] <= 'f') || (runes[j] >= 'A' && runes[j] <= 'F')) {
-				j++
-			}
-			line = line.Append(string(runes[i:j]), identStyle)
-			i = j
-			continue
-		}
-		// Whitespace / punctuation runs.
-		j := i + 1
-		for j < len(runes) {
-			nr := runes[j]
-			if (nr >= 'a' && nr <= 'z') || (nr >= 'A' && nr <= 'Z') || (nr >= '0' && nr <= '9') ||
-				nr == '_' || nr == '"' || nr == '\'' || nr == '`' || nr == '/' || nr == '#' || nr == '-' {
-				break
-			}
-			j++
-		}
-		line = line.Append(string(runes[i:j]), punctStyle)
-		i = j
-	}
-	return line
-}
-
 func renderMarkdown(text string, th Theme, width int, isToolResult bool) []render.Line {
 	if text == "" {
 		return []render.Line{}
@@ -1816,6 +1775,18 @@ func renderMarkdown(text string, th Theme, width int, isToolResult bool) []rende
 		return renderPre(text, th, width, th.Base())
 	}
 	var st mdState
+	out, _ := st.blocks(nil, text, th, width, false)
+	return out
+}
+
+// renderReasoningMarkdown lays out model thinking through mdState using a
+// muted italic base style so headings, emphasis, inline code, and lists format
+// cleanly without raw Markdown syntax markers.
+func renderReasoningMarkdown(text string, th Theme, width int, style render.Style) []render.Line {
+	if text == "" {
+		return []render.Line{}
+	}
+	st := mdState{thought: true, plain: style}
 	out, _ := st.blocks(nil, text, th, width, false)
 	return out
 }
@@ -1877,14 +1848,18 @@ type mdState struct {
 	run    int
 	indent int
 	nest   int
+	// lex carries value-type tokenizer state across lines inside a code fence.
+	lex lexState
 
 	// quote is the state inside a block quote while a fence is open there. It
 	// is replaced and never written through, as copies of a state share it.
 	quote *mdState
 	// quoteDepth is how many ">" the lines of that block carry, and quiet draws
-	// text as a quote's.
+	// text as a quote's. thought renders Markdown in muted italic style for
+	// KindReasoning using plain as the base text style.
 	quoteDepth int
 	quiet      bool
+	thought    bool
 
 	pre   bool
 	diff  bool
@@ -2013,6 +1988,12 @@ var alertLabels = map[string]struct {
 
 // text is the style of running text in this state.
 func (st *mdState) text(th Theme) render.Style {
+	if st.thought {
+		if st.plain != (render.Style{}) {
+			return st.plain
+		}
+		return th.Muted().With(render.Italic)
+	}
 	if st.quiet {
 		return th.Muted()
 	}
@@ -2024,7 +2005,7 @@ func (st *mdState) text(th Theme) render.Style {
 // kind would look past, so that the rest is never a quote again: a level of
 // recursion for each would copy the rows once a level.
 func (st *mdState) quoted(out []render.Line, trimmed string, th Theme, width int) []render.Line {
-	inner := mdState{quiet: true}
+	inner := mdState{quiet: true, thought: st.thought, plain: st.plain}
 	limit := len(trimmed)
 	if st.quote != nil {
 		inner = *st.quote
@@ -2128,15 +2109,20 @@ func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []re
 	}
 	switch k {
 	case mdFence:
-		// A fence draws nothing itself. The block it opens is told from the
-		// prose around it by its surface and the rule down its left edge, which
-		// say the same thing as a box did in two rows fewer.
-		st.stepFence(raw)
+		// A labeled opening fence renders a compact language header aligned
+		// with the block's left rule; unlabeled fences and closing fences emit
+		// no extra chrome.
+		step := st.stepFence(raw)
+		if step == fenceOpen {
+			if label := normalizeLang(st.lang); label != "" {
+				return st.codeHeaderRow(out, label, th, width)
+			}
+		}
 		return out
 
 	case mdCode:
 		st.stepFence(raw)
-		return st.codeRows(out, highlightCodeLine(expandTabs(st.dedent(raw)), th, st.lang), th, width)
+		return st.codeRows(out, highlightCodeLineState(expandTabs(st.dedent(raw)), th, st.lang, &st.lex), th, width)
 
 	case mdDiffHeader, mdHunk, mdAdded, mdRemoved:
 		if st.inCode {
@@ -2147,15 +2133,28 @@ func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []re
 
 	case mdHeading1:
 		style := render.Style{Fg: th.Accent, Bg: th.Bg, Attrs: render.Bold}
+		if st.thought {
+			style = st.text(th).With(render.Bold)
+		}
 		return append(out, wrapInline(headingText(raw), th, style, width)...)
 	case mdHeading2:
-		return append(out, wrapInline(headingText(raw), th, th.Strong(), width)...)
+		style := th.Strong()
+		if st.thought {
+			style = st.text(th).With(render.Bold)
+		}
+		return append(out, wrapInline(headingText(raw), th, style, width)...)
 	case mdHeading3:
 		style := render.Style{Fg: th.FgMuted, Bg: th.Bg, Attrs: render.Bold}
+		if st.thought {
+			style = st.text(th).With(render.Bold)
+		}
 		return append(out, wrapInline(headingText(raw), th, style, width)...)
 
 	case mdHeading4:
 		style := render.Style{Fg: th.FgMuted, Bg: th.Bg, Attrs: render.Italic}
+		if st.thought {
+			style = st.text(th)
+		}
 		return append(out, wrapInline(headingText(raw), th, style, width)...)
 
 	case mdHTML:
@@ -2221,7 +2220,7 @@ func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []re
 		return st.quoted(out, trimmed, th, width)
 
 	case mdTable:
-		return append(out, renderTableRow(trimmed, th, width)...)
+		return append(out, renderTableRow(trimmed, th, width, st.text(th))...)
 	}
 
 	if st.pre {
@@ -2258,6 +2257,17 @@ func taskBox(item string, th Theme) (box, rest string, ok bool) {
 	return box, strings.TrimSpace(item[4:]), true
 }
 
+// codeHeaderRow renders a compact single-row language label aligned with the
+// left rule of codeRows on the transcript's own ground.
+func (st *mdState) codeHeaderRow(out []render.Line, label string, th Theme, width int) []render.Line {
+	rule := render.Styled(th.Glyphs().BoxTopLeft+" ", render.Style{Fg: th.ruleColor(), Bg: th.Bg})
+	if pad := min(st.indent, 8); pad > 0 && width >= pad+16 {
+		rule = render.Styled(strings.Repeat(" ", pad), th.Base()).Concat(rule)
+	}
+	row := rule.Append(label, th.Subtle())
+	return append(out, row.Pad(width, render.Style{Bg: th.Bg}).Truncate(width))
+}
+
 // codeRows appends a line of a code block: a rule, then the line, wrapped when
 // it is longer than the pane. It was cut at the edge, which ended a long line
 // in an ellipsis and left its end unreadable at any width. The rule is what
@@ -2285,7 +2295,7 @@ func (st *mdState) codeRows(out []render.Line, l render.Line, th Theme, width in
 // renderTableRow formats a single GFM pipe-table row cleanly, turning divider
 // rows (|---|---|) into crisp hairline rules and styling cell dividers in the
 // theme's rule colour while keeping line-local streaming parity.
-func renderTableRow(trimmed string, th Theme, width int) []render.Line {
+func renderTableRow(trimmed string, th Theme, width int, base render.Style) []render.Line {
 	inner := strings.TrimPrefix(strings.TrimSuffix(trimmed, "|"), "|")
 	cells := strings.Split(inner, "|")
 	ruleStyle := render.Style{Fg: th.ruleColor(), Bg: th.Bg}
@@ -2328,7 +2338,7 @@ func renderTableRow(trimmed string, th Theme, width int) []render.Line {
 		if idx > 0 {
 			line = line.Append(sep, ruleStyle)
 		}
-		line = line.Concat(parseInlineSpans(strings.TrimSpace(cell), th, th.Base()))
+		line = line.Concat(parseInlineSpans(strings.TrimSpace(cell), th, base))
 	}
 	return line.Wrap(width)
 }

@@ -149,6 +149,18 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           (cd manvi && go build -o "$RUNNER_TEMP/bin/manvibench" ./cmd/manvibench)
+          # The manvi harness plans and leases each task in a dcstore it runs by
+          # name. Built from the pin, outside ../DevCouncil: this runner keeps its
+          # workspace, and fetch-modules.sh refuses to move a checkout to a new pin.
+          pin="$(awk -F '\t' '$1 == "DevCouncil" { print $3 }' scripts/module-pins.txt)"
+          src="$RUNNER_TEMP/devcouncil-dcstore"
+          rm -rf "$src" && mkdir -p "$src"
+          git -C "$src" init --quiet
+          git -C "$src" fetch --quiet --depth 1 https://github.com/bharathvbcr/DevCouncil.git "$pin"
+          git -C "$src" checkout --quiet --detach FETCH_HEAD
+          (cd "$src/rust" && cargo build --locked -p dc-store --bin dcstore --target-dir "$RUNNER_TEMP/dcstore-target")
+          install -m 0755 "$RUNNER_TEMP/dcstore-target/debug/dcstore" "$RUNNER_TEMP/bin/dcstore"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Run 19-task GPU benchmark sweep and regression gate
         if: steps.select.outputs.run == 'true'
@@ -257,6 +269,18 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           (cd manvi && go build -o "$RUNNER_TEMP/bin/manvibench" ./cmd/manvibench)
+          # The manvi harness plans and leases each task in a dcstore it runs by
+          # name. Built from the pin, outside ../DevCouncil: this runner keeps its
+          # workspace, and fetch-modules.sh refuses to move a checkout to a new pin.
+          pin="$(awk -F '\t' '$1 == "DevCouncil" { print $3 }' scripts/module-pins.txt)"
+          src="$RUNNER_TEMP/devcouncil-dcstore"
+          rm -rf "$src" && mkdir -p "$src"
+          git -C "$src" init --quiet
+          git -C "$src" fetch --quiet --depth 1 https://github.com/bharathvbcr/DevCouncil.git "$pin"
+          git -C "$src" checkout --quiet --detach FETCH_HEAD
+          (cd "$src/rust" && cargo build --locked -p dc-store --bin dcstore --target-dir "$RUNNER_TEMP/dcstore-target")
+          install -m 0755 "$RUNNER_TEMP/dcstore-target/debug/dcstore" "$RUNNER_TEMP/bin/dcstore"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Run owner-approved paid benchmark comparison
         env:

@@ -81,7 +81,7 @@ func runBoundedSchemaProbe(ctx context.Context, binary string, args ...string) (
 			msg = msg[:200]
 		}
 		if msg != "" {
-			return nil, fmt.Errorf("%s %s failed: %v (%s)", binary, strings.Join(args, " "), err, msg)
+			return nil, fmt.Errorf("%s %s failed: %w (%s)", binary, strings.Join(args, " "), err, msg)
 		}
 		return nil, fmt.Errorf("%s %s failed: %w", binary, strings.Join(args, " "), err)
 	}

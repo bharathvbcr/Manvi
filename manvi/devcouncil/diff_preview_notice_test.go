@@ -35,7 +35,7 @@ func seedLines(t *testing.T, root, rel string, n int) string {
 	for i := 1; i <= n; i++ {
 		fmt.Fprintf(&sb, "line-%05d %s\n", i, strings.Repeat("x", 88))
 	}
-	if err := os.WriteFile(filepath.Join(root, rel), []byte(sb.String()), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, rel), []byte(sb.String()), 0o600); err != nil {
 		t.Fatalf("seed %s: %v", rel, err)
 	}
 	return sb.String()

@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
+	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -22,6 +23,7 @@ type benchSubAgentConfig struct {
 	model           string
 	effort          string
 	effortCeiling   string
+	tiers           agents.TierProfile
 	coreToolsOnly   bool
 	assertInvariant bool
 	systemPrompt    string
@@ -110,8 +112,12 @@ func (r *meteredSubAgentRunner) RunSubAgent(ctx context.Context, req devcouncil.
 		childCtx = devcouncil.WithSession(ctx, cfg.native.RootSession().NewChildSession(req.Leases))
 	}
 
+	if res, err, handled := r.runWithTaskRouter(childCtx, cfg, req, childTools, meter); handled {
+		return res, err
+	}
+
 	childLog := session.NewLog()
-	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
+	loop, err := harnessrun.NewTurnLoop(ctx, harnessrun.TurnFace{
 		MaxSteps: maxBenchSubAgentSteps,
 	}, harnessrun.TurnDeps{
 		Provider:        cfg.provider,

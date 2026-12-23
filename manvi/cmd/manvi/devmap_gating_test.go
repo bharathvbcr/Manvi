@@ -1,11 +1,11 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -18,7 +18,7 @@ func stubDevmapForTest(t *testing.T) string {
 		content = "@echo off\r\nexit /b 0\r\n"
 	}
 	p := filepath.Join(t.TempDir(), name)
-	if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+	if err := execfiletest.WriteFile(p, []byte(content)); err != nil {
 		t.Fatalf("write fake devmap: %v", err)
 	}
 	t.Setenv("MANVI_MAP_BINARY", p)

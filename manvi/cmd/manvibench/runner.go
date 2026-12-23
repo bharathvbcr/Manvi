@@ -1020,6 +1020,7 @@ func runOneEpisodeWithDriver(
 		SubAgentOverride:           cfg.SubAgentOverride,
 		ResolvedLocal:              resolvedLocal,
 		DevMapEnabled:              devmapCfg.Mode == DevMapModeOn,
+		DevMapBin:                  devmapCfg.BinPath,
 		ExtraDenyPaths:             devmapDeny,
 		Gate:                       gate,
 	})
@@ -1048,7 +1049,7 @@ func runOneEpisodeWithDriver(
 	}
 
 	passed := false
-	verifyOutput := ""
+	var verifyOutput string
 	var verifyRecord map[string]any
 	errSamples := driverOut.Errors
 	if verifyErr != nil {

@@ -44,6 +44,20 @@ func TestProjectSeparatesReasoningFromText(t *testing.T) {
 	}
 }
 
+func TestProjectPreservesThinkingLifecycleChunks(t *testing.T) {
+	for _, state := range []llm.ReasoningState{llm.ReasoningStarted, llm.ReasoningOmitted, llm.ReasoningRedacted} {
+		got := Project(record(t, session.AssistantChunk,
+			llm.Chunk{Kind: llm.ChunkReasoning, ReasoningState: state}))
+		if len(got) != 1 || got[0].Kind != KindReasoning || got[0].Text != "" || got[0].ReasoningState != state {
+			t.Fatalf("state %q: got %#v", state, got)
+		}
+	}
+	// Plain empty reasoning chunks with no lifecycle state are still dropped.
+	if got := Project(record(t, session.AssistantChunk, llm.Chunk{Kind: llm.ChunkReasoning})); len(got) != 0 {
+		t.Fatalf("plain empty reasoning chunk projected to %#v, want nil", got)
+	}
+}
+
 func TestProjectCarriesPolicyDenials(t *testing.T) {
 	got := Project(record(t, session.PolicyDenied, session.DenialData{
 		Tool: "devcouncil_write_file", Rule: "secret.path",
@@ -531,9 +545,105 @@ func TestProjectStreamRetriedNotice(t *testing.T) {
 	if len(got[0].Degraded) == 0 || !got[0].Qualified() {
 		t.Errorf("stream retry notice should be marked degraded: %#v", got[0])
 	}
+	if !got[0].DiscardsPartial {
+		t.Errorf("stream retry notice should set DiscardsPartial=true: %#v", got[0])
+	}
 
 	bad := session.Event{Seq: 3, Type: session.StreamRetried, Data: json.RawMessage(`{"step":`)}
 	if got := Project(bad); len(got) != 1 || got[0].Kind != KindError {
 		t.Fatalf("corrupt StreamRetried projected to %#v, want single KindError", got)
+	}
+}
+
+func TestProjectPopulatesQualificationKindAndOmitemptyJSON(t *testing.T) {
+	cases := []struct {
+		name string
+		ev   session.Event
+		want QualificationKind
+	}{
+		{
+			name: "legacy yolo demoted hard syntax-opacity",
+			ev: record(t, session.PolicyQualified, session.QualificationData{
+				ToolCallID: "c1",
+				Tool:       "devcouncil_exec_command",
+				Rule:       "command.heredoc",
+				Severity:   "hard",
+				Reason:     "heredoc body",
+				Demoted:    "policy.hard_rules=false (harness.posture=yolo)",
+				Degraded:   []string{"policy.hard_rules.disabled"},
+			}),
+			want: QualificationHardRule,
+		},
+		{
+			name: "legacy mode the user chose",
+			ev: record(t, session.PolicyQualified, session.QualificationData{
+				ToolCallID: "c2",
+				Tool:       "devcouncil_read_file",
+				Severity:   "soft",
+				Demoted:    "policy.command.mode=advisory (harness.posture=dev/env)",
+			}),
+			want: QualificationPosture,
+		},
+		{
+			name: "legacy widened scope",
+			ev: record(t, session.PolicyQualified, session.QualificationData{
+				ToolCallID: "c3",
+				Tool:       "devcouncil_write_file",
+				Rule:       "scope.unplanned",
+				Severity:   "soft",
+				Widened:    "internal/helper.go",
+			}),
+			want: QualificationGrant,
+		},
+		{
+			name: "unexpected degraded check alongside yolo marker",
+			ev: record(t, session.PolicyQualified, session.QualificationData{
+				ToolCallID: "c4",
+				Tool:       "devcouncil_verify_task",
+				Rule:       "verify.check",
+				Severity:   "soft",
+				Demoted:    "policy.hard_rules=false (harness.posture=yolo)",
+				Degraded:   []string{"policy.hard_rules.disabled", "secret_scan"},
+			}),
+			want: QualificationDegraded,
+		},
+		{
+			name: "explicit grant applied event",
+			ev: record(t, session.GrantApplied, session.GrantData{
+				GrantID:   "G-1",
+				GrantedBy: "human",
+				Rule:      "scope.unplanned",
+				Target:    "devcouncil_write_file",
+			}),
+			want: QualificationGrant,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Project(tc.ev)
+			if len(got) != 1 {
+				t.Fatalf("got %d events, want 1", len(got))
+			}
+			if got[0].QualificationKind != tc.want {
+				t.Fatalf("QualificationKind = %q, want %q", got[0].QualificationKind, tc.want)
+			}
+			raw, err := json.Marshal(got[0])
+			if err != nil {
+				t.Fatalf("marshal: %v", err)
+			}
+			if !strings.Contains(string(raw), `"qualification_kind":"`+string(tc.want)+`"`) {
+				t.Fatalf("marshaled event missing qualification_kind %q: %s", tc.want, raw)
+			}
+		})
+	}
+
+	// Unqualified event must omit qualification_kind from JSON (additive omitempty).
+	plain, err := json.Marshal(Event{Kind: KindText, Text: "hello"})
+	if err != nil {
+		t.Fatalf("marshal plain event: %v", err)
+	}
+	if strings.Contains(string(plain), "qualification_kind") {
+		t.Fatalf("unqualified event should omit qualification_kind: %s", plain)
 	}
 }

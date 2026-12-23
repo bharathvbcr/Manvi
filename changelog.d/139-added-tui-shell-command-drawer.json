@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The TUI now includes a unified shell command drawer (`/commands` or `Alt+X`) that aggregates pending approval commands, executed tool commands, and normalized Markdown shell snippets newest-first with source tags (`approval`, `executed`, `suggested`), tag/substring filtering, and a scrollable multi-line preview. `Enter` copies the exact untruncated command; `Tab` drafts it into the composer when no approval card is active; opening from an armed approval card pins the pending command in read-only mode and resets the card's 400ms quiet gate. Markdown command extraction now accepts extended fence info strings (`bash title=...`, `console`, `shell-session`) and strips leading `$ ` and `# ` prompts while preserving heredocs and shell variables."
+}

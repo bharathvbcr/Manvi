@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "The host-load file Manvi hands to forge-route is written in the format forge-route and Manvi read. It lacked its `kind`, so every reader rejected it."
+}

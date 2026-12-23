@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 // uncontainedMockDriver is an available harness that, like aider and pi,
@@ -82,7 +84,7 @@ func TestOpencodeFailsClosedWhenBinaryLacksVersionOrFlags(t *testing.T) {
 func writeScript(t *testing.T, name, body string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), name)
-	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+	if err := execfiletest.WriteFile(p, []byte("#!/bin/sh\n"+body)); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -154,7 +156,7 @@ func TestOnlyNamedHarnessesRun(t *testing.T) {
 		// A competitor CLI on PATH must not be pulled into the run.
 		bin := t.TempDir()
 		for _, name := range []string{"aider", "pi", "claude", "codex"} {
-			if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\necho 1.0\n"), 0o755); err != nil {
+			if err := execfiletest.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\necho 1.0\n")); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -184,7 +186,7 @@ func writeRepoManifest(t *testing.T, repoDir, commit string) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(p, raw, 0o644); err != nil {
+	if err := os.WriteFile(p, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -224,11 +226,11 @@ func TestRepoTasksNeedNetworkCloneAndUncontainedGrading(t *testing.T) {
 
 func TestTasksDirRefusesRepoTasks(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "remote-task")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	meta := `{"name":"remote-task","prompt":"x","repo":{"url":"https://example.invalid/r.git","commit":"0123456789abcdef0123456789abcdef01234567"}}`
-	if err := os.WriteFile(filepath.Join(dir, "task.json"), []byte(meta), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "task.json"), []byte(meta), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := loadOneTask(dir); err == nil || !strings.Contains(err.Error(), "--manifest") {

@@ -875,7 +875,7 @@ func (l *Loop) toolResultCapBytes() int {
 func (l *Loop) toolResultCapBytesFor(ctx context.Context) int {
 	budget := l.budgetFor(ctx)
 	threshold := budget.Threshold()
-	staticTokens := l.tokenCache.SystemTokens(l.cfg.SystemPrompt) + l.tokenCache.ToolTokens(l.wireSchemas())
+	staticTokens := l.tokenCache.SystemTokens(l.cfg.SystemPrompt) + l.tokenCache.ToolTokens(l.wireSchemas(ctx))
 	remainingTokens := threshold - l.calib.Calibrated(staticTokens)
 	if remainingTokens < 0 {
 		remainingTokens = 0
@@ -940,10 +940,7 @@ func (l *Loop) compactPrepared(ctx context.Context, messages []llm.Message) (pre
 }
 
 func (l *Loop) compactPreparedWithMode(ctx context.Context, messages []llm.Message, forceClientSide bool) (preparedHistory, bool, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	schemas := l.wireSchemas()
+	schemas := l.wireSchemas(ctx)
 	var cachedPrep preparedHistory
 	hasCachedPrep := false
 	if !forceClientSide {
@@ -1174,9 +1171,6 @@ func (l *Loop) prepareHistory(messages []llm.Message) (preparedHistory, error) {
 }
 
 func (l *Loop) prepareHistoryContext(ctx context.Context, messages []llm.Message) (preparedHistory, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	// A log written by a build that compacted client-side still holds edits,
 	// and the projection replays them. Where thinking is bound to the history
 	// that is a 400 on every block signed behind an edit, so those blocks go
@@ -1184,8 +1178,8 @@ func (l *Loop) prepareHistoryContext(ctx context.Context, messages []llm.Message
 	// Settle the wire frame first when it has not yet opened (for example when
 	// openTurn deferred a pre-frame log mid tool round until the new user
 	// message landed), so StripStale sees any frame boundary it records.
-	if l.wire.Frame == nil && l.freezesContext(ctx) {
-		if err := l.settleFrameContext(ctx); err != nil {
+	if l.wire.Frame == nil && l.freezes(ctx) {
+		if err := l.settleFrame(ctx); err != nil {
 			return preparedHistory{}, err
 		}
 	}
@@ -1203,7 +1197,7 @@ func (l *Loop) prepareHistoryContext(ctx context.Context, messages []llm.Message
 	// messages still holds the notices an earlier target was sent. Those are
 	// addressed to the provider that took them, and a target that cannot carry
 	// one gets the history without it.
-	if !l.freezesContext(ctx) {
+	if !l.freezes(ctx) {
 		messages = withoutSystemMessages(messages)
 	}
 
@@ -1689,6 +1683,17 @@ func (l *Loop) declarableSchemas() []llm.ToolSchema {
 	}
 }
 
+// QualificationKind classifies why an allowed tool call or turn summary was
+// qualified (allowed, but not on the rules alone).
+type QualificationKind = session.QualificationKind
+
+const (
+	QualificationPosture  = session.QualificationPosture
+	QualificationGrant    = session.QualificationGrant
+	QualificationDegraded = session.QualificationDegraded
+	QualificationHardRule = session.QualificationHardRule
+)
+
 // Outcome summarises a completed turn.
 type Outcome struct {
 	Steps      int
@@ -1719,6 +1724,13 @@ type Outcome struct {
 	// effects landed. Folding them together reported a yolo run, in which
 	// nothing is refused, as one in which every write was.
 	Qualified int
+	// QualifiedByKind breaks down Qualified by semantic QualificationKind
+	// (posture, grant, degraded) so downstream faces can distinguish standing
+	// posture demotions from human grants and unexpected degraded checks.
+	QualifiedByKind map[QualificationKind]int
+	// HardRulesOff is how many qualified calls ran while the hard rules were
+	// off, without one being known to object: nobody checked.
+	HardRulesOff int
 	// Repeated is how many calls were refused for being verbatim repeats. It is
 	// reported rather than folded into Denied: a policy refusal and a model
 	// going in circles are different problems with different fixes.
@@ -2375,7 +2387,7 @@ func (l *Loop) openTurn(ctx context.Context, prompt llm.Message) (int, error) {
 	}
 	// Before the prompt event below: the frame of a conversation that predates
 	// it is the prompt that event last recorded.
-	if err := l.settleFrame(); err != nil {
+	if err := l.settleFrame(ctx); err != nil {
 		return 0, err
 	}
 	if l.cfg.SystemPrompt != "" && l.log.SystemPrompt() != l.log.Scrubbed(l.cfg.SystemPrompt) {
@@ -2756,7 +2768,7 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 		if _, err := l.log.Append(session.SerialLookupObserved, session.SerialLookupData{
 			Tool:         calls[0].Name,
 			Consecutive:  l.serialLookups,
-			BatchOffered: l.allows(tools.BatchToolName),
+			BatchOffered: l.allows(ctx, tools.BatchToolName),
 		}); err != nil {
 			return tally, err
 		}
@@ -2767,7 +2779,7 @@ func (l *Loop) dispatchCalls(ctx context.Context, out *Outcome, calls []llm.Tool
 // runCall runs one tool call, or refuses it through the unified admission gate,
 // and returns the result the model will be shown plus any fatal recording error.
 func (l *Loop) runCall(ctx context.Context, out *Outcome, tally *stepTally, call llm.ToolCallBlock) (tools.Result, error) {
-	normalizedArgs, refusal, ok := l.admitCall(out, tally, scopeTopLevel, "", call.Name, call.Arguments)
+	normalizedArgs, refusal, ok := l.admitCall(ctx, out, tally, scopeTopLevel, "", call.Name, call.Arguments)
 	if !ok {
 		return tools.Result{IsError: true, Text: refusal}, nil
 	}
@@ -2878,7 +2890,7 @@ func schemaNames(schemas []llm.ToolSchema) map[string]struct{} {
 // chat-only run selects nothing, and a read-only or core-only loop selects only
 // what it would have offered anyway. A name the request's candidates already
 // held but a listener withheld stays refused.
-func (l *Loop) allows(name string) bool {
+func (l *Loop) allows(ctx context.Context, name string) bool {
 	if l.offered == nil {
 		return false
 	}
@@ -2890,7 +2902,7 @@ func (l *Loop) allows(name string) bool {
 	}
 	// A tool the conversation never declared cannot be called: the model was
 	// not shown it, so a call to it is not an activate-then-use response.
-	if !l.declares(name) {
+	if !l.declares(ctx, name) {
 		return false
 	}
 	for _, s := range l.schemas() {
@@ -3015,6 +3027,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		if _, err := l.appendEvent(session.PolicyQualified, session.QualificationData{
 			ToolCallID: id, Tool: name,
 			Reason: result.Text, Degraded: result.Degraded,
+			QualificationKind: QualificationDegraded,
 		}); err != nil {
 			return err
 		}
@@ -3051,10 +3064,21 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		// excluding fully blocked calls that also carry Degraded notes.
 		if !result.Blocked && result.Qualified() {
 			out.Qualified++
+			kind := session.ClassifyQualification(result.Severity, result.Demoted, result.Widened, result.GrantID, len(result.Grants) > 0, result.Degraded)
+			if kind != "" {
+				if out.QualifiedByKind == nil {
+					out.QualifiedByKind = make(map[QualificationKind]int)
+				}
+				out.QualifiedByKind[kind]++
+			}
+			if kind != QualificationHardRule && session.HardRulesOff(result.Degraded) {
+				out.HardRulesOff++
+			}
 			if _, err := l.appendEvent(session.PolicyQualified, session.QualificationData{
 				ToolCallID: id, Tool: name,
 				Rule: result.Rule, Severity: result.Severity, Reason: result.PolicyReason,
 				Demoted: result.Demoted, Widened: result.Widened, Degraded: result.Degraded,
+				QualificationKind: kind,
 			}); err != nil {
 				return err
 			}
@@ -3618,13 +3642,10 @@ func (l *Loop) sendRequest(ctx context.Context, request llm.Request) (llm.Respon
 // history, records stale/provenance drops once, shapes it through the
 // llm/request waterfall, and checks it before anything goes on the wire.
 func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (llm.Request, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	schemas := l.schemas()
 	if l.wire.Frame == nil {
 		// A request assembled outside a turn (Run settles the frame first).
-		if err := l.settleFrame(); err != nil {
+		if err := l.settleFrame(ctx); err != nil {
 			return llm.Request{}, err
 		}
 	}
@@ -3668,7 +3689,7 @@ func (l *Loop) assembleRequest(ctx context.Context, prepared preparedHistory) (l
 	// the model may run, and the set enforced must be the set that goes out.
 	// Where the conversation's wire frame is sent, the shaped tools only decide
 	// what is offered; the tools on the wire are the declared set.
-	request, l.offered, err = l.freezeRequest(request)
+	request, l.offered, err = l.freezeRequest(ctx, request)
 	if err != nil {
 		return llm.Request{}, err
 	}
@@ -3732,9 +3753,9 @@ func (l *Loop) openingEffort() string { return l.cfg.Effort }
 // rule), because that is what the request carries: sizing from this Loop's own
 // prompt and tool set would size a request nobody sends. It does not predict the
 // mid-conversation notice a differing prompt appends.
-func (l *Loop) Draft(user llm.Message) llm.Request {
+func (l *Loop) Draft(ctx context.Context, user llm.Message) llm.Request {
 	request := l.newRequest([]llm.Message{user}, l.schemas(), l.openingEffort())
-	if system, tools, ok := l.draftFrame(); ok {
+	if system, tools, ok := l.draftFrame(ctx); ok {
 		request.System, request.Tools = system, tools
 	}
 	return request

@@ -387,10 +387,12 @@ func TestWriteSurvivesSwapRacingTheWriteItself(t *testing.T) {
 					return
 				default:
 				}
-				os.RemoveAll(target)
-				os.Symlink(outside, target)
-				os.Remove(target)
-				os.Mkdir(target, 0o750)
+				// The writer races these, so any of them may fail; the next
+				// lap swaps again.
+				_ = os.RemoveAll(target)
+				_ = os.Symlink(outside, target)
+				_ = os.Remove(target)
+				_ = os.Mkdir(target, 0o750)
 			}
 		}()
 		// Stand in for the approval delay: the attacker is already swapping

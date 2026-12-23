@@ -17,7 +17,7 @@ import (
 
 func TestTurnEndClaimVerificationEmitsDiagnosticAndResetsBeforeTurnEnded(t *testing.T) {
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "main.go"), []byte("package main\n"), 0o600); err != nil {
 		t.Fatalf("write fixture: %v", err)
 	}
 
@@ -134,5 +134,64 @@ func TestTurnEndClaimVerificationEmitsDiagnosticAndResetsBeforeTurnEnded(t *test
 	// Turn 2 report: advisory only, clean (not flagged), 1 receipt (not 2: turn 1 was reset).
 	if !diagReports[1].AdvisoryOnly || diagReports[1].Flagged || diagReports[1].ReceiptCount != 1 {
 		t.Fatalf("unexpected turn 2 report (buffers should reset between turns): %+v", diagReports[1])
+	}
+}
+
+func TestTurnEndClaimVerificationSkippedWhenVerifierNil(t *testing.T) {
+	t.Setenv(tools.ClaimVerifyEnvVar, "")
+	b := bus.New()
+	log := session.NewLog()
+	reg := tools.NewRegistry(b)
+	if reg.ClaimVerifier() != nil {
+		t.Fatal("expected ClaimVerifier() to be nil when MANVI_EXP_CLAIM_VERIFY is unset")
+	}
+
+	if err := reg.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "devcouncil_read_file",
+			InputSchema: json.RawMessage(`{"type":"object"}`),
+		},
+		Handler: func(_ context.Context, _ tools.Call) tools.Result {
+			return tools.Result{Text: "package main\n"}
+		},
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	provider := replay.New(replay.Fixture{
+		Provider: "replay",
+		Capabilities: []llm.Capability{{
+			Provider:        "replay",
+			Model:           "test-model",
+			ContextWindow:   32768,
+			MaxOutputTokens: 4096,
+			SupportsTools:   true,
+		}},
+		Turns: []replay.Turn{
+			toolTurn("call-1", "devcouncil_read_file", `{"path":"main.go"}`),
+			textTurn("I updated `fabricated.go` and ran `devcouncil_exec` with no errors."),
+		},
+	})
+
+	loop, err := NewLoop(Config{
+		Provider:        provider,
+		Model:           "test-model",
+		SystemPrompt:    "you are a builder",
+		MaxSteps:        8,
+		MaxTokens:       1024,
+		AssertInvariant: true,
+	}, b, log, reg)
+	if err != nil {
+		t.Fatalf("NewLoop: %v", err)
+	}
+
+	if _, err := loop.Run(context.Background(), userMsg("turn 1")); err != nil {
+		t.Fatalf("loop.Run: %v", err)
+	}
+
+	for _, ev := range log.Events() {
+		if ev.Type == session.ClaimVerifyReport {
+			t.Fatalf("unexpected verify/claim_report event emitted when ClaimVerifier is nil: %+v", ev)
+		}
 	}
 }

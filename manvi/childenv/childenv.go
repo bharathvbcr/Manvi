@@ -18,9 +18,9 @@
 //
 // Two shapes, because the children answer two different questions:
 //
-//   - Git is built from an allowlist. Git needs very little, and everything it
-//     needs can be named. A name not on the list does not reach it, so a
-//     credential invented tomorrow is withheld today.
+//   - Git and AWSCLI are built from an allowlist. Each needs very little, and
+//     everything it needs can be named. A name not on the list does not reach it,
+//     so a credential invented tomorrow is withheld today.
 //
 //   - Inherit is this process's environment with Withheld removed. It is for
 //     children that are the operator's own tools acting for the operator — a
@@ -175,16 +175,22 @@ func Git(extra ...string) []string {
 }
 
 func gitEnv(fold bool, extra []string) []string {
+	return allowlistedEnv(gitAllowlist, nil, fold, extra)
+}
+
+// allowlistedEnv is the names on allow that are set here, leaving out those keep
+// refuses (nil keeps all), then extra as Git describes it.
+func allowlistedEnv(allow []string, keep func(name, value string) bool, fold bool, extra []string) []string {
 	override := map[string]bool{}
 	for _, entry := range extra {
 		override[envKey(entryName(entry), fold)] = true
 	}
-	env := make([]string, 0, len(gitAllowlist)+len(extra))
-	for _, name := range gitAllowlist {
+	env := make([]string, 0, len(allow)+len(extra))
+	for _, name := range allow {
 		if override[envKey(name, fold)] {
 			continue
 		}
-		if value, ok := os.LookupEnv(name); ok {
+		if value, ok := os.LookupEnv(name); ok && (keep == nil || keep(name, value)) {
 			env = append(env, name+"="+value)
 		}
 	}
@@ -217,4 +223,42 @@ var gitAllowlist = []string{
 	// unix, where looking them up finds nothing, so this needs no build tag.
 	"SystemRoot", "SystemDrive", "windir", "COMSPEC", "PATHEXT",
 	"USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramData",
+}
+
+// AWSCLI is the environment for the AWS CLI: the names on awsCLIAllowlist that are
+// set here, then extra, as for Git. The CLI is a Python program, and `aws` is often
+// a version manager's shell script, so an inherited PYTHONPATH or BASH_ENV that
+// points into a repository runs a file from it, with the operator's AWS files at
+// hand. A folder in awsCLIFolders is passed on only when keep accepts it.
+func AWSCLI(keep func(dir string) bool, extra ...string) []string {
+	return allowlistedEnv(slices.Concat(awsCLIAllowlist, awsCLIFolders), func(name, value string) bool {
+		return !slices.Contains(awsCLIFolders, name) || keep(value)
+	}, foldEnvNames, extra)
+}
+
+// awsCLIAllowlist is the complete set of names the AWS CLI inherits as they are.
+// Of the variables it documents
+// (docs.aws.amazon.com/cli/latest/userguide/cli-configure-envvars.html) these are
+// the ones that decide how it reaches the SSO endpoints. Left out are keys and
+// roles, since the profile is named on the command line, and those that name
+// something to run or load: AWS_PAGER, AWS_DATA_PATH, AWS_CLI_HISTORY_FILE and
+// AWS_CLI_AUTO_PROMPT. Its file paths and PATH are the caller's to pass in extra.
+var awsCLIAllowlist = []string{
+	"HOME", "USER", "LOGNAME",
+	"TMPDIR", "TMP", "TEMP", "LANG", "LANGUAGE", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "TZ", "TERM",
+	"AWS_REGION", "AWS_DEFAULT_REGION", "AWS_USE_FIPS_ENDPOINT", "AWS_USE_DUALSTACK_ENDPOINT",
+	"AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_SSO", "AWS_ENDPOINT_URL_SSO_OIDC", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS",
+	"AWS_MAX_ATTEMPTS", "AWS_RETRY_MODE", "AWS_CLI_FILE_ENCODING", "AWS_SDK_UA_APP_ID",
+	"http_proxy", "https_proxy", "all_proxy", "no_proxy",
+	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+	"SystemRoot", "SystemDrive", "windir", "COMSPEC", "PATHEXT",
+	"USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramData",
+}
+
+// awsCLIFolders names where a version manager standing in for aws keeps its
+// installs and settings. Each decides which program runs.
+var awsCLIFolders = []string{
+	"XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+	"MISE_DATA_DIR", "MISE_CONFIG_DIR", "MISE_CACHE_DIR", "MISE_STATE_DIR", "MISE_GLOBAL_CONFIG_FILE",
+	"ASDF_DIR", "ASDF_DATA_DIR", "ASDF_CONFIG_FILE", "PYENV_ROOT",
 }

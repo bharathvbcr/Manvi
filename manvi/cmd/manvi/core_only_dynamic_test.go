@@ -248,8 +248,13 @@ func TestTUISwitchFromDynamicToCoreOnlyResetsPipelineAndEmitsNotice(t *testing.T
 	// Submit hands each turn's session save to a background writer under the
 	// repository's .devcouncil/sessions, and the TUI drains it with Flush on
 	// shutdown. Drain it here too, before the repository's TempDir is removed,
-	// or the removal races a save still writing into it.
-	t.Cleanup(h.Flush)
+	// or the removal races a save still writing into it. Closing the store as
+	// well lets Windows remove the database file.
+	t.Cleanup(func() {
+		if err := h.closeSessionStore(); err != nil {
+			t.Errorf("close the session store: %v", err)
+		}
+	})
 
 	// Turn 1: explicit local dynamic_tools=true -> dynamic mode enabled on turn registry.
 	if err := h.Submit(context.Background(), "S1", "first"); err != nil {

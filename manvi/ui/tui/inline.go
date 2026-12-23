@@ -51,6 +51,7 @@ type rawSpan struct {
 
 func parseInlineSpans(line string, th Theme, baseStyle render.Style) render.Line {
 	res, _, _ := scanInlineSpans(line, th, baseStyle, false)
+	res, _ = th.scrub(res)
 	return res
 }
 

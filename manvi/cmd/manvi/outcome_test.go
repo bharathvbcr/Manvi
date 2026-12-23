@@ -257,6 +257,12 @@ func TestEveryOutcomeFieldIsClassified(t *testing.T) {
 	reportedVia := map[string]string{
 		"NoProgressSteps": "TruncatedBySteps",
 		"BudgetSpent":     "Repeated/Stalled",
+		// Breaks down Outcome.Qualified by QualificationKind (posture, grant,
+		// degraded) so the Qualified notice carries its semantic classification
+		// without emitting a second line.
+		"QualifiedByKind": "Qualified",
+		// Adds to the Qualified notice that hard rules did not run.
+		"HardRulesOff": "Qualified",
 		// Names which cap fired; the MalformedExhausted notice says "consecutive" or
 		// "per-turn total" from it and has no meaning without that flag.
 		"MalformedExhaustedReason": "MalformedExhausted",
@@ -382,5 +388,121 @@ func TestMalformedTotalExhaustedAndToolSurfaceNarrowedNotices(t *testing.T) {
 	}, 500)
 	if len(recovered) != 1 || len(recovered[0].Degraded) != 0 {
 		t.Fatalf("recovered narrowed notices = %+v, want single non-degraded notice", recovered)
+	}
+}
+
+func TestOutcomeNoticesTagQualificationKind(t *testing.T) {
+	cases := []struct {
+		name    string
+		outcome agent.Outcome
+		want    agent.QualificationKind
+	}{
+		{
+			name: "posture only",
+			outcome: agent.Outcome{
+				ToolCalls:       3,
+				Qualified:       2,
+				QualifiedByKind: map[agent.QualificationKind]int{agent.QualificationPosture: 2},
+			},
+			want: agent.QualificationPosture,
+		},
+		{
+			name: "posture plus grant promotes to grant",
+			outcome: agent.Outcome{
+				ToolCalls: 3,
+				Qualified: 3,
+				QualifiedByKind: map[agent.QualificationKind]int{
+					agent.QualificationPosture: 2,
+					agent.QualificationGrant:   1,
+				},
+			},
+			want: agent.QualificationGrant,
+		},
+		{
+			name: "posture plus grant plus degraded promotes to degraded",
+			outcome: agent.Outcome{
+				ToolCalls: 4,
+				Qualified: 4,
+				QualifiedByKind: map[agent.QualificationKind]int{
+					agent.QualificationPosture:  2,
+					agent.QualificationGrant:    1,
+					agent.QualificationDegraded: 1,
+				},
+			},
+			want: agent.QualificationDegraded,
+		},
+		{
+			name: "a hard rule outranks everything",
+			outcome: agent.Outcome{
+				ToolCalls: 4,
+				Qualified: 4,
+				QualifiedByKind: map[agent.QualificationKind]int{
+					agent.QualificationPosture:  1,
+					agent.QualificationGrant:    1,
+					agent.QualificationDegraded: 1,
+					agent.QualificationHardRule: 1,
+				},
+			},
+			want: agent.QualificationHardRule,
+		},
+		{
+			name: "one unclassified call keeps the notice",
+			outcome: agent.Outcome{
+				ToolCalls:       3,
+				Qualified:       2,
+				QualifiedByKind: map[agent.QualificationKind]int{agent.QualificationPosture: 1},
+			},
+			want: "",
+		},
+		{
+			name: "unclassified legacy outcome stays fail-closed empty",
+			outcome: agent.Outcome{
+				ToolCalls: 2,
+				Qualified: 1,
+			},
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := outcomeNotices(tc.outcome, 500)
+			if len(ns) != 1 {
+				t.Fatalf("notices = %+v, want 1", ns)
+			}
+			if ns[0].QualificationKind != tc.want {
+				t.Fatalf("QualificationKind = %q, want %q", ns[0].QualificationKind, tc.want)
+			}
+			hard := tc.want == agent.QualificationHardRule
+			if got := strings.Contains(ns[0].Text, "1 went against a hard rule, which is never grantable"); got != hard {
+				t.Errorf("closing line names the hard rule = %t, want %t: %q", got, hard, ns[0].Text)
+			}
+		})
+	}
+}
+
+// With the hard rules off Manvi does not know whether one would have refused a
+// call, and the line after the turn says so.
+func TestOutcomeNoticeSaysHardRulesWereOff(t *testing.T) {
+	const all = "; hard rules were off, so Manvi did not check whether one would have refused these calls"
+	for _, tc := range []struct {
+		name string
+		o    agent.Outcome
+		want string
+	}{
+		{"every call", agent.Outcome{ToolCalls: 3, Qualified: 3, HardRulesOff: 3}, "3 of 3 tool call(s) were allowed but not on the rules alone" + all},
+		{"some calls", agent.Outcome{ToolCalls: 3, Qualified: 3, HardRulesOff: 2, QualifiedByKind: map[agent.QualificationKind]int{agent.QualificationHardRule: 1}},
+			"3 of 3 tool call(s) were allowed but not on the rules alone; 1 went against a hard rule, which is never grantable; hard rules were off for 2 of them, so Manvi did not check whether one would have refused those"},
+		{"hard rules on", agent.Outcome{ToolCalls: 3, Qualified: 1, QualifiedByKind: map[agent.QualificationKind]int{agent.QualificationPosture: 1}}, "1 of 3 tool call(s) were allowed but not on the rules alone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := outcomeNotices(tc.o, 500)
+			if len(ns) != 1 || ns[0].Text != tc.want {
+				t.Fatalf("notices = %+v, want %q", ns, tc.want)
+			}
+			if off := tc.o.HardRulesOff > 0; off && ns[0].QualificationKind == agent.QualificationPosture {
+				t.Error("counted as routine although hard rules were off")
+			}
+		})
 	}
 }

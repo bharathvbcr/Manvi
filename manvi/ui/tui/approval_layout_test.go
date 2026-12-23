@@ -130,7 +130,7 @@ func TestApprovalCardBodyScrollingWithPgDnPgUpAndWheel(t *testing.T) {
 	// Expand diff so body overflows significantly.
 	a.Dispatch(ActionRune{Runes: []rune{'v'}})
 	topFrame := renderFullFrame(a, 80, 24)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 	if strings.Contains(topFrame, "+diff-added-line-35") {
 		t.Fatalf("setup: late diff line already visible before scrolling:\n%s", topFrame)
 	}
@@ -187,7 +187,7 @@ func TestApprovalCardClippedControlsDisarmAndWarn(t *testing.T) {
 	a, _ := newTestApp()
 	clk := newFakeClock(a)
 	reply := raiseApprovalCold(a, true)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 
 	// Draw card directly into a 90x2 box (below compact 3-row minimum).
 	b := render.NewBuffer(90, 2)
@@ -451,12 +451,14 @@ func TestApprovalBandVerticalEfficiencyAndNoDuplicateHints(t *testing.T) {
 		t.Fatalf("vertical content share = %.2f%% (%d/%d), want >= 90%%\n%s",
 			share*100, contentRows, card.cardRect.H, frame)
 	}
-	// Card should not draw rounded box corners.
+	// Card (including its inner diff preview) must not draw box corners anywhere.
 	rows := strings.Split(frame, "\n")
 	cardTop := rows[card.cardRect.Y]
 	cardBottom := rows[card.cardRect.Bottom()-1]
-	if strings.ContainsAny(cardTop, "╭╮") || strings.ContainsAny(cardBottom, "╰╯") {
-		t.Fatalf("approval card still draws 4-sided box corners:\ntop=%q\nbottom=%q", cardTop, cardBottom)
+	for y := card.cardRect.Y; y < card.cardRect.Bottom(); y++ {
+		if strings.ContainsAny(rows[y], "╭╮╰╯┌┐└┘") {
+			t.Fatalf("approval card row %d draws box corner glyphs: %q\n%s", y, rows[y], frame)
+		}
 	}
 	if !strings.Contains(cardTop, "─") {
 		t.Fatalf("top header row missing horizontal rule: %q", cardTop)
@@ -469,8 +471,233 @@ func TestApprovalBandVerticalEfficiencyAndNoDuplicateHints(t *testing.T) {
 		t.Fatalf("option labels still contain bracketed key hints:\n%s", frame)
 	}
 	statusRow := rows[len(rows)-1]
-	if !strings.Contains(statusRow, "tab focus") || !strings.Contains(statusRow, "ctrl+p commands") || !strings.Contains(statusRow, "F1 more") {
-		t.Fatalf("status bar missing global navigation hints: %q", statusRow)
+	for _, forbidden := range []string{"tab focus", "ctrl+p commands", "F1 more"} {
+		if strings.Contains(statusRow, forbidden) {
+			t.Fatalf("approval status bar must omit global shortcut hint %q: %q", forbidden, statusRow)
+		}
+	}
+	if strings.TrimSpace(statusRow) == "" {
+		t.Fatalf("approval status bar should still render session status: %q", statusRow)
+	}
+}
+
+// During an active approval card, urgent extra notices (such as queued
+// approvals) still render in the bottom footer alongside session status while
+// global shortcut hints stay omitted.
+func TestApprovalFooterPreservesPendingNoticeWithoutGlobalHints(t *testing.T) {
+	a, _ := newTestApp()
+	a.Theme = Dark()
+	a.Theme.Unicode = true
+	a.Current().Status.Posture = "supervised"
+	a.Current().Status.Model = "claude-sonnet"
+
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   diffRequest(8),
+		Reply:     make(chan ui.Decision, 1),
+	})
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   blockedRequest(true),
+		Reply:     make(chan ui.Decision, 1),
+	})
+
+	frame := renderFullFrame(a, 100, 30)
+	rows := strings.Split(frame, "\n")
+	statusRow := rows[len(rows)-1]
+	if !strings.Contains(statusRow, "1 more approval(s) waiting") {
+		t.Fatalf("approval footer missing pending-approval notice: %q", statusRow)
+	}
+	if !strings.Contains(statusRow, "supervised") {
+		t.Fatalf("approval footer missing session status posture: %q", statusRow)
+	}
+	for _, forbidden := range []string{"tab focus", "ctrl+p commands", "F1 more"} {
+		if strings.Contains(statusRow, forbidden) {
+			t.Fatalf("approval footer with extra notice must omit global hint %q: %q", forbidden, statusRow)
+		}
+	}
+}
+
+// Pressing tab during an active approval card does not mutate hidden focus or
+// transcript selection, while ctrl+p and F1 still open their global overlays.
+func TestTabDuringApprovalDoesNotMutateFocusWhileOverlaysWork(t *testing.T) {
+	a, _ := newTestApp()
+	clk := newFakeClock(a)
+	v := a.Current()
+	a.Dispatch(ActionEvent{
+		SessionID: "S1",
+		Event:     ui.Event{Kind: ui.KindText, Text: "assistant response"},
+	})
+	_ = renderFullFrame(a, 100, 30)
+
+	if v.Focus != CtxPrompt {
+		t.Fatalf("initial Focus = %v, want CtxPrompt", v.Focus)
+	}
+	if v.Scroll.selected != -1 {
+		t.Fatalf("initial Scroll.selected = %d, want -1", v.Scroll.selected)
+	}
+
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   blockedRequest(true),
+		Reply:     make(chan ui.Decision, 1),
+	})
+	if a.Context() != CtxApproval {
+		t.Fatalf("Context() = %v, want CtxApproval", a.Context())
+	}
+	// Render the card and advance past approvalQuiet so keys actually reach
+	// command dispatch rather than being swallowed by the quiet gate.
+	_ = renderFullFrame(a, 100, 30)
+	clk.advance(approvalQuiet + time.Millisecond)
+
+	a.Dispatch(ActionKey{Binding: "tab"})
+	if v.Focus != CtxPrompt {
+		t.Fatalf("tab during approval mutated Focus to %v, want CtxPrompt", v.Focus)
+	}
+	if v.Scroll.selected != -1 {
+		t.Fatalf("tab during approval mutated Scroll.selected to %d, want -1", v.Scroll.selected)
+	}
+
+	a.Dispatch(ActionKey{Binding: "ctrl+p"})
+	if a.overlay == nil || a.overlay.Kind != OverlayPalette {
+		t.Fatalf("ctrl+p during approval did not open command palette overlay: %+v", a.overlay)
+	}
+
+	b, _ := newTestApp()
+	clkB := newFakeClock(b)
+	b.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   blockedRequest(true),
+		Reply:     make(chan ui.Decision, 1),
+	})
+	_ = renderFullFrame(b, 100, 30)
+	clkB.advance(approvalQuiet + time.Millisecond)
+
+	b.Dispatch(ActionKey{Binding: "f1"})
+	if b.overlay == nil || b.overlay.Kind != OverlayHelp {
+		t.Fatalf("f1 during approval did not open help overlay: %+v", b.overlay)
+	}
+}
+
+// ApprovalCard diff previews use the shared borderless hairline rule over
+// BgOverlay with zero box corners, zero blank spacer rows, clear +/-/@@ styling,
+// and 8/40 line caps across dark, light, monochrome, and ASCII themes.
+func TestApprovalCardBorderlessDiffThemesAndCaps(t *testing.T) {
+	req := ui.Request{
+		ID:        "APPROVAL-THEMES",
+		Rule:      "policy.file.scope",
+		Severity:  "soft",
+		Subject:   "path",
+		Path:      "manvi/ui/tui/diff.go",
+		Reason:    "unify diff chrome",
+		Grantable: true,
+		Diff: strings.Join([]string{
+			"@@ -1,3 +1,3 @@",
+			" ctx := 1",
+			"-oldLine := 1",
+			"+newLine := 2",
+			"+line04",
+			"+line05",
+			"+line06",
+			"+line07",
+			"+line08",
+			"+line09",
+			"+line10",
+		}, "\n"),
+	}
+
+	themes := []struct {
+		name     string
+		th       Theme
+		wantRule string
+		wantVBar string
+		hasColor bool
+	}{
+		{"dark_unicode", func() Theme { th := Dark(); th.Unicode = true; return th }(), "─ diff preview ", "│ ", true},
+		{"light_unicode", func() Theme { th := Light(); th.Unicode = true; return th }(), "─ diff preview ", "│ ", true},
+		{"mono_unicode", func() Theme { th := NoColorTheme(); th.Unicode = true; return th }(), "─ diff preview ", "│ ", false},
+		{"dark_ascii", func() Theme { th := Dark(); th.Unicode = false; return th }(), "- diff preview ", "| ", true},
+	}
+
+	for _, tc := range themes {
+		t.Run(tc.name, func(t *testing.T) {
+			card := NewApprovalCard(req, make(chan ui.Decision, 1))
+			lay := card.layout(tc.th, 78)
+
+			// Verify no blank spacer rows in body and no box corner glyphs anywhere.
+			foundRule := false
+			foundAdd := false
+			foundDel := false
+			foundHunk := false
+			foundOmitted := false
+			for i, l := range lay.body {
+				txt := l.Text()
+				if strings.TrimSpace(txt) == "" {
+					t.Fatalf("%s: unexpected blank spacer row at body[%d]", tc.name, i)
+				}
+				if strings.ContainsAny(txt, "╭╮╰╯┌┐└┘") {
+					t.Fatalf("%s: body[%d] contains box corner: %q", tc.name, i, txt)
+				}
+				if !tc.th.Unicode && (strings.HasPrefix(txt, "+-") || strings.HasPrefix(txt, "+ ")) {
+					t.Fatalf("%s: ASCII body[%d] still draws box corner: %q", tc.name, i, txt)
+				}
+				if strings.Contains(txt, tc.wantRule) {
+					foundRule = true
+				}
+				if strings.Contains(txt, "3 more diff lines") {
+					foundOmitted = true
+				}
+				for _, sp := range l {
+					if sp.Style.Bg != tc.th.BgOverlay {
+						t.Fatalf("%s: body[%d] span %q Bg=%v, want BgOverlay=%v", tc.name, i, sp.Text, sp.Style.Bg, tc.th.BgOverlay)
+					}
+					if strings.Contains(sp.Text, "+newLine := 2") {
+						foundAdd = true
+						if tc.hasColor && sp.Style.Fg != tc.th.Success {
+							t.Fatalf("%s: added line Fg=%v, want Success=%v", tc.name, sp.Style.Fg, tc.th.Success)
+						}
+					}
+					if strings.Contains(sp.Text, "-oldLine := 1") {
+						foundDel = true
+						if tc.hasColor && sp.Style.Fg != tc.th.Danger {
+							t.Fatalf("%s: deleted line Fg=%v, want Danger=%v", tc.name, sp.Style.Fg, tc.th.Danger)
+						}
+					}
+					if strings.Contains(sp.Text, "@@ -1,3 +1,3 @@") {
+						foundHunk = true
+						if sp.Style.Attrs&render.Bold == 0 {
+							t.Fatalf("%s: hunk header missing Bold attr", tc.name)
+						}
+						if tc.hasColor && sp.Style.Fg != tc.th.Info {
+							t.Fatalf("%s: hunk header Fg=%v, want Info=%v", tc.name, sp.Style.Fg, tc.th.Info)
+						}
+					}
+				}
+			}
+			if !foundRule {
+				t.Fatalf("%s: missing hairline diff preview rule %q", tc.name, tc.wantRule)
+			}
+			if !foundAdd || !foundDel || !foundHunk {
+				t.Fatalf("%s: missing styled diff lines add=%v del=%v hunk=%v", tc.name, foundAdd, foundDel, foundHunk)
+			}
+			if !foundOmitted {
+				t.Fatalf("%s: collapsed cap (8) did not emit omitted line count", tc.name)
+			}
+
+			// Verify expanded cap (40) shows all 11 lines without omitted marker and caps >40 lines.
+			bigCard := NewApprovalCard(diffRequest(45), make(chan ui.Decision, 1))
+			bigCard.diffExpanded = true
+			bigLay := bigCard.layout(tc.th, 78)
+			foundBigOmitted := false
+			for _, l := range bigLay.body {
+				if strings.Contains(l.Text(), "6 more diff lines") {
+					foundBigOmitted = true
+				}
+			}
+			if !foundBigOmitted {
+				t.Fatalf("%s: expanded cap (40) did not cap 46-line diff with 6 omitted lines", tc.name)
+			}
+		})
 	}
 }
 

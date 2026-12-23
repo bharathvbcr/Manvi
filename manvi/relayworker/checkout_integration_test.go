@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgateapp"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/internal/prreview"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
@@ -34,13 +36,13 @@ func createBareMirrorFixture(t *testing.T, owner, repo string) (mirrorRoot, base
 	workDir := t.TempDir()
 	mirrorRoot = t.TempDir()
 	bareDir := filepath.Join(mirrorRoot, owner, repo+".git")
-	if err := os.MkdirAll(filepath.Dir(bareDir), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(bareDir), 0o750); err != nil {
 		t.Fatal(err)
 	}
 
 	runGit := func(dir string, args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Test",
@@ -56,14 +58,14 @@ func createBareMirrorFixture(t *testing.T, owner, repo string) (mirrorRoot, base
 	}
 
 	runGit(workDir, "init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(workDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(workDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit(workDir, "add", ".")
 	runGit(workDir, "commit", "-m", "base")
 	baseSHA = runGit(workDir, "rev-parse", "HEAD")
 
-	if err := os.WriteFile(filepath.Join(workDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b + 1 }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(workDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b + 1 }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit(workDir, "add", ".")
@@ -98,7 +100,7 @@ print(json.dumps({
 }))
 '
 `
-	if err := os.WriteFile(fakeRedact, []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(fakeRedact, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	return fakeRedact
@@ -154,6 +156,9 @@ func TestCheckoutPreparerRejectsPathTraversalAndBadScheme(t *testing.T) {
 }
 
 func TestCheckoutPreparerMirrorAndCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in dcredact is a #!/bin/sh script, which Windows cannot start")
+	}
 	mirrorRoot, baseSHA, headSHA := createBareMirrorFixture(t, "acme", "calc")
 	fakeRedact := writeFakeDCRedact(t)
 	now := time.Unix(1760000500, 0)
@@ -254,6 +259,9 @@ func TestCheckoutPreparerMirrorAndCleanup(t *testing.T) {
 }
 
 func TestWorkerAnthropicAPIProviderRouting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in dcredact is a #!/bin/sh script, which Windows cannot start")
+	}
 	mirrorRoot, baseSHA, headSHA := createBareMirrorFixture(t, "acme", "calc")
 	fakeRedact := writeFakeDCRedact(t)
 	now := time.Unix(1760000500, 0)
@@ -404,6 +412,9 @@ func (f *fakeCallbackGitHubClient) CreatePullRequestReview(_ context.Context, _,
 }
 
 func TestWorkerCompletionPassesDevCouncilHandleReviewCallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in dcredact is a #!/bin/sh script, which Windows cannot start")
+	}
 	mirrorRoot, baseSHA, headSHA := createBareMirrorFixture(t, "acme", "calc")
 	fakeRedact := writeFakeDCRedact(t)
 	now := time.Unix(1760000500, 0)
@@ -602,12 +613,12 @@ func TestCheckoutPreparerChecksOutSymlinksAsPlainFiles(t *testing.T) {
 	workDir := t.TempDir()
 	mirrorRoot := t.TempDir()
 	bareDir := filepath.Join(mirrorRoot, "acme", "links.git")
-	if err := os.MkdirAll(filepath.Dir(bareDir), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(bareDir), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	runGit := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = workDir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
@@ -620,7 +631,7 @@ func TestCheckoutPreparerChecksOutSymlinksAsPlainFiles(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	runGit("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(workDir, "README"), []byte("base\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(workDir, "README"), []byte("base\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", ".")

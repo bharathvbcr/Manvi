@@ -46,7 +46,9 @@ func flakyServer(t *testing.T, failures int32, body string) (*httptest.Server, *
 			if end > len(out) {
 				end = len(out)
 			}
-			w.Write([]byte(out[i:end]))
+			if _, err := w.Write([]byte(out[i:end])); err != nil {
+				return // the client has what it wanted and hung up
+			}
 			flusher.Flush()
 		}
 	}))

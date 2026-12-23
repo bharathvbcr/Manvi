@@ -228,7 +228,9 @@ func TestToolResultsBecomeOneMessageEach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adaptertest.Drain(stream)
+	if _, _, err := adaptertest.Drain(stream); err != nil {
+		t.Fatal(err)
+	}
 
 	var body struct {
 		Messages []struct {

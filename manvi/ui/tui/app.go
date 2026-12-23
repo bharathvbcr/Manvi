@@ -4,6 +4,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
@@ -115,6 +116,9 @@ type App struct {
 	pending map[string][]ui.Event
 	dropped map[string]int
 	closed  map[string]bool
+
+	// secrets is what every transcript draws through; see setSecrets.
+	secrets *credentials.Scrubber
 }
 
 // Doublepress is the window for confirmations and the double-Escape binding.
@@ -221,8 +225,8 @@ func (a *App) showSession(idx int) {
 // leaveCurrent takes the current session's card off screen without changing
 // which session is current, as the dashboard does.
 func (a *App) leaveCurrent() {
-	// A suggested command belongs to the project whose reply supplied it.
-	if a.overlay != nil && a.overlay.Kind == OverlaySuggestions {
+	// Session-scoped command overlays belong to the session that supplied them.
+	if a.overlay != nil && a.overlay.listsCommands() {
 		a.overlay = nil
 	}
 	if card := a.Current().Approval(); card != nil {
@@ -234,6 +238,7 @@ func (a *App) leaveCurrent() {
 func (a *App) AddSession(id, title string) *AgentView {
 	delete(a.closed, id)
 	v := NewAgentView(id, title)
+	v.Scroll.setSecrets(a.secrets)
 	if a.adaptiveWork {
 		v.Scroll.StackWork = true
 		if a.width >= 132 && v.Inspector != nil {
@@ -367,14 +372,14 @@ func (a *App) setInspector(open bool) {
 			v.Inspector.followThink = true
 		}
 		v.Focus = CtxInspector
-		a.emitNotice(TopicInspectorToggle, "inspector open in modal overlay (Esc or Ctrl+B to close)", StatusInfo)
+		a.emitNotice(TopicInspectorToggle, "inspector modal open", StatusInfo)
 		return
 	}
 	if !v.Inspector.Open {
 		v.Inspector.Toggle()
 	}
 	v.Inspector.modal = false
-	a.emitNotice(TopicInspectorToggle, "inspector open (Ctrl+B to toggle)", StatusInfo)
+	a.emitNotice(TopicInspectorToggle, "inspector open", StatusInfo)
 }
 
 // Context is where keys are currently being resolved.
@@ -466,10 +471,12 @@ func (a *App) Dispatch(act Action) []Effect {
 				a.tickMoved = true
 			}
 		}
-		if tip := a.tick / 50; tip != (a.tick-1)/50 {
-			// The composer's placeholder tip rotates every fifty ticks.
-			if v := a.Current(); v != nil && v.Prompt.Empty() {
-				a.tickMoved = true
+		if a.fxOn() {
+			if tip := a.tick / 50; tip != (a.tick-1)/50 {
+				// The composer's placeholder tip rotates every fifty ticks.
+				if v := a.Current(); v != nil && v.Prompt.Empty() {
+					a.tickMoved = true
+				}
 			}
 		}
 		if a.notice != "" && time.Since(a.noticeAt) > 6*time.Second {
@@ -605,6 +612,11 @@ func (a *App) Dispatch(act Action) []Effect {
 		}
 		return nil
 
+	case ActionCopyResult:
+		msg, status := formatCopyResultNotice(t)
+		a.setNotice(msg, status)
+		return nil
+
 	case ActionPaste:
 		if a.approvalInert() {
 			return nil
@@ -618,7 +630,11 @@ func (a *App) Dispatch(act Action) []Effect {
 				clean, _ := sanitizePasteText(t.Text)
 				p.InsertString(clean)
 			}
-			if a.overlay != nil && a.overlay.Searchable {
+			if a.overlay != nil && a.overlay.Kind == OverlayFileView {
+				if fv := a.overlay.FileView(); fv != nil && fv.mode == fileViewSearch {
+					fv.UpdateSearch(p.Value())
+				}
+			} else if a.overlay != nil && a.overlay.Searchable {
 				a.overlay.Refilter()
 			} else {
 				a.refreshCompletion()
@@ -667,8 +683,7 @@ func (a *App) Dispatch(act Action) []Effect {
 				if lines != 1 {
 					unit = "lines"
 				}
-				a.setNotice("copied "+itoa(lines)+" "+unit+" ("+itoa(len(text))+" bytes)", StatusInfo)
-				return []Effect{EffectCopy{Text: text}}
+				return []Effect{EffectCopy{Text: text, Label: itoa(lines) + " " + unit}}
 			}
 		}
 		return nil
@@ -775,6 +790,8 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	v.EndTurnUsage()
 	if !closing {
 		v.SetBusy(false, "")
+	} else if v.Scroll != nil {
+		v.Scroll.settleLast()
 	}
 	switch {
 	case t.Err != nil:
@@ -886,6 +903,9 @@ func (a *App) accept() []Effect {
 				}
 			}
 			a.overlay = nil
+			if o.Trigger.Kind == triggerFileArg && ok {
+				return a.forceSubmit()
+			}
 			if o.Trigger.Kind != '/' || !ok {
 				return nil
 			}
@@ -919,6 +939,12 @@ func (a *App) accept() []Effect {
 // dismiss is Escape, resolved against whatever is on top.
 func (a *App) dismiss() []Effect {
 	if a.overlay != nil {
+		if a.overlay.Kind == OverlayFileView {
+			if fv := a.overlay.FileView(); fv != nil && fv.mode != fileViewNormal {
+				fv.CancelPrompt()
+				return nil
+			}
+		}
 		a.overlay = nil
 		return nil
 	}
@@ -1188,7 +1214,7 @@ func (a *App) forceSubmit() []Effect {
 		// interleave their writes into one session log, and the log is the only
 		// thing the model's history is projected from.
 		v.Queue(text)
-		a.setNotice("queued — sends when this turn ends", StatusInfo)
+		a.emitNotice(TopicQueueStatus, "queued — sends when this turn ends", StatusInfo)
 		return nil
 	}
 	return []Effect{EffectSubmit{SessionID: v.ID, Text: text}}

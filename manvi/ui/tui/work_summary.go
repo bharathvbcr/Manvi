@@ -29,7 +29,13 @@ func (e *Entry) group() workGroup {
 			return workGroup{agent: ev.Agent, failure: true}
 		}
 	}
-	if ev.Kind != ui.KindPolicy || ev.IsError || ev.GrantID != "" || len(ev.Weakened) > 0 || (ev.Severity != "" && ev.Severity != "soft") {
+	if ev.Kind != ui.KindPolicy || ev.IsError || ev.GrantID != "" || len(ev.Weakened) > 0 {
+		return workGroup{}
+	}
+	if ev.QualificationKind != "" && ev.QualificationKind != ui.QualificationPosture {
+		return workGroup{}
+	}
+	if ev.Severity != "" && ev.Severity != "soft" {
 		return workGroup{}
 	}
 	if len(ev.Degraded) > 0 && !ui.IsOnlyHardRulesDisabled(ev.Degraded) {
@@ -82,7 +88,8 @@ func (s *Scrollback) visibleWork(i int, expanded bool, count workCount) bool {
 
 // Only trust the structured guard operation for the distinction between a
 // detected credential and a scan that could not run. Leave the raw event intact.
-func diagnosticTitle(text string) string {
+func (e *Entry) diagnosticTitle() string {
+	text := e.Event.Text
 	line, _, _ := strings.Cut(text, "\n")
 	line = strings.TrimSpace(line)
 	if strings.HasPrefix(line, "[") && (len(line) > 128<<10 || jsontext.Value(line).IsValid()) {
@@ -109,7 +116,8 @@ func diagnosticTitle(text string) string {
 		title = "Ref scan incomplete"
 	default:
 		if d.Reason != "" {
-			title = render.TruncateWidth(summaryBody(d.Reason, 120), 120, "…")
+			// Decoded here, after the event was cleaned as text.
+			title = render.TruncateWidth(summaryBody(ui.CleanText(e.secrets, d.Reason), 120), 120, "…")
 		}
 	}
 	if d.Manual {
@@ -219,7 +227,7 @@ func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) [
 	switch ev.Kind {
 	case ui.KindPolicy:
 		label := ev.Rule
-		if ev.Severity == "hard" || ev.Severity == "advisory" {
+		if ui.IsHardRule(ev.Severity) || ev.Severity == "advisory" {
 			label += " (" + ev.Severity + ")"
 		}
 		if label != "" {
@@ -227,7 +235,7 @@ func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) [
 		}
 		// Keep the decision visible and leave follow-up instructions
 		// in the expanded reason. Do not split structured guard titles.
-		reason := diagnosticTitle(ev.Text)
+		reason := e.diagnosticTitle()
 		if !strings.HasPrefix(strings.TrimSpace(ev.Text), "{") {
 			if first, _, ok := strings.Cut(reason, ". "); ok {
 				reason = first + "."
@@ -235,7 +243,7 @@ func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) [
 		}
 		lines := summary(label+reason, e.Status(), true)
 		var notes []render.Line
-		if ev.Severity == "hard" {
+		if ui.IsHardRule(ev.Severity) {
 			notes = render.WrapText(hardDenyLabel, body, th.Subtle())
 		}
 		for _, l := range e.qualify(notes, th, body) {
@@ -245,7 +253,7 @@ func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) [
 	case ui.KindToolResult:
 		cmd := commandText(e)
 		if ev.IsError {
-			label := diagnosticTitle(ev.Text)
+			label := e.diagnosticTitle()
 			if group.failure {
 				label, _, _ = strings.Cut(firstLine(ev.Text), " (took ")
 				if cmd != "" {

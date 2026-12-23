@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -41,7 +42,7 @@ func stubDevmap(tb testing.TB, status string, delay time.Duration) (*Registry, f
 		"  *) echo '{\"items\":[{\"file_path\":\"a.go\",\"symbol_name\":\"A\",\"kind\":\"func\"}],\"hidden\":0}';;\n" +
 		"esac\n"
 	path := filepath.Join(dir, "devmap")
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(path, []byte(script)); err != nil {
 		tb.Fatal(err)
 	}
 	reg := &Registry{deps: Deps{Root: dir, Map: devmap.New(path, dir)}, session: &Session{}}

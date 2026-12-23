@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["cli", "serve"],
+  "summary": "The experimental check that compares what the agent says it did with the recorded tool calls is now off by default. `MANVI_EXP_CLAIM_VERIFY=1` turns it on. It now also recognises sentences such as \"I ran the tests\" or \"I checked main.go\"."
+}

@@ -260,7 +260,7 @@ func w17Rewrite(t *testing.T, s *Store, id string, count json.Number) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.Exec(`UPDATE sessions SET trimmed_turns = ? WHERE id = ?`, val, id); err != nil {
+	if _, err := db.ExecContext(t.Context(), `UPDATE sessions SET trimmed_turns = ? WHERE id = ?`, val, id); err != nil {
 		t.Fatal(err)
 	}
 }

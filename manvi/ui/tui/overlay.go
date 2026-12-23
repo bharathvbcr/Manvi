@@ -38,8 +38,12 @@ const (
 	// OverlayCopy is the contextual smart copy picker (reply, code blocks, diffs, thinking).
 	OverlayCopy
 	OverlaySuggestions
+	// OverlayCommands is the unified searchable session shell command drawer.
+	OverlayCommands
 	// OverlayHistory is the fuzzy prompt history picker (Ctrl+R).
 	OverlayHistory
+	// OverlayFileView is the modal workspace file and artifact viewer.
+	OverlayFileView
 )
 
 // Item is one row in an overlay.
@@ -111,6 +115,8 @@ type Overlay struct {
 	lastQuery string
 	// views are the query words that select by Item.Tags instead of by text.
 	views []string
+	// fileView holds state when Kind == OverlayFileView.
+	fileView *FileViewState
 }
 
 // noteRows bounds the preview below the list. Command previews can use less.
@@ -140,6 +146,12 @@ func NewOverlay(kind OverlayKind, title string, items []Item, searchable bool) *
 // land in the dropdown instead of the prompt they are meant to be filtering —
 // which reads as the composer having stopped accepting input.
 func (o *Overlay) Query() *Prompt {
+	if o.Kind == OverlayFileView {
+		if o.fileView != nil && o.fileView.mode != fileViewNormal {
+			return o.fileView.input
+		}
+		return nil
+	}
 	if !o.Searchable {
 		return nil
 	}
@@ -209,6 +221,14 @@ func (o *Overlay) refilter() {
 		// subsequence. Keep literal matches in the order the reply gave them.
 		if o.Kind == OverlaySuggestions {
 			if strings.Contains(label, q) || strings.Contains(strings.ToLower(it.Value), q) {
+				sub = append(sub, it)
+			}
+			continue
+		}
+		if o.Kind == OverlayCommands {
+			if strings.Contains(label, q) ||
+				strings.Contains(strings.ToLower(it.Detail), q) ||
+				strings.Contains(strings.ToLower(it.Value), q) {
 				sub = append(sub, it)
 			}
 			continue
@@ -415,6 +435,11 @@ func (o *Overlay) Height(max int) int {
 	return o.heightFor(len(o.filtered), max, noteRows)
 }
 
+// listsCommands reports an overlay whose rows are shell commands of one session.
+func (o *Overlay) listsCommands() bool {
+	return o.Kind == OverlaySuggestions || o.Kind == OverlayCommands
+}
+
 func (o *Overlay) fieldOnly() bool { return o.Kind == OverlaySearch || o.Kind == OverlayRename }
 
 func (o *Overlay) heightFor(count, max, previewRows int) int {
@@ -422,10 +447,8 @@ func (o *Overlay) heightFor(count, max, previewRows int) int {
 		return 3
 	}
 	h := count + 2 // frame
-	if o.Kind == OverlaySuggestions {
+	if o.Searchable {
 		h++
-	} else if o.Searchable {
-		h += 2
 	}
 	if count == 0 {
 		h++
@@ -442,8 +465,27 @@ func (o *Overlay) heightFor(count, max, previewRows int) int {
 	return h
 }
 
+// noteHeight returns the number of body rows the selected item's note needs at
+// outer modal width, bounded by noteRows, or 0 when no note should be shown.
+func (o *Overlay) noteHeight(width int) int {
+	if !o.notes {
+		return 0
+	}
+	if o.listsCommands() {
+		return o.commandPreviewHeight(width)
+	}
+	item, ok := o.Selected()
+	if !ok || item.Note == "" {
+		return 0
+	}
+	return min(noteRows, len(render.WrapText(item.Note, max(width-4, 8), render.Style{})))
+}
+
 // Draw paints the overlay, returning the caret position when it is searchable.
 func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
+	if o.Kind == OverlayFileView {
+		return o.drawFileView(b, r, th)
+	}
 	o.list.Reset()
 	if o.query != nil {
 		o.query.ResetViewport()
@@ -469,18 +511,16 @@ func (o *Overlay) Draw(b *render.Buffer, r render.Rect, th Theme) render.Rect {
 		if o.fieldOnly() {
 			return caret
 		}
-		padTop := 2
-		if inner.H <= 4 || o.Kind == OverlaySuggestions {
-			padTop = 1
-		}
-		inner = inner.Pad(padTop, 0, 0, 0)
+		inner = inner.Pad(1, 0, 0, 0)
 	}
 
 	// Keep the list usable before spending rows on a preview. A short
 	// terminal can still show a few rows of a long command.
+	want := o.noteHeight(r.W)
 	room := inner.H - 1 - min(3, len(o.filtered))
-	rows := min(room, noteRows)
-	drewNote := o.notes && len(o.filtered) > 0 && (rows == noteRows || (o.Kind == OverlaySuggestions && rows > 0))
+	rows := min(room, want)
+	tooShort := !o.listsCommands() && (b.H < 10 || (r.H < 10 && len(o.filtered) > inner.H-(rows+1)))
+	drewNote := want > 0 && len(o.filtered) > 0 && rows > 0 && !tooShort
 	if drewNote {
 		var strip render.Rect
 		inner, strip = inner.SplitBottom(rows + 1)
@@ -616,7 +656,7 @@ func (o *Overlay) drawNote(b *render.Buffer, r render.Rect, th Theme) {
 	var rows []render.Line
 	for i, para := range strings.Split(item.Note, "\n") {
 		s := quiet
-		if i == 0 {
+		if i == 0 || o.Kind == OverlayCommands {
 			s = text
 		}
 		rows = append(rows, render.WrapText(para, max(r.W-2, 8), s)...)
@@ -712,7 +752,15 @@ func HelpOverlay(cmds ...CommandSpec) *Overlay {
 			})
 		}
 	}
-	return NewOverlay(OverlayHelp, "keyboard shortcuts", items, true)
+	labelW := 0
+	for _, it := range items {
+		if !it.Header {
+			labelW = max(labelW, render.StringWidth(it.Label))
+		}
+	}
+	o := NewOverlay(OverlayHelp, "keyboard shortcuts", items, true)
+	o.Align = min(labelW, 28)
+	return o
 }
 
 // SessionsOverlay renders the active sessions list for quick switching.
@@ -955,9 +1003,9 @@ func settingItem(s SettingSpec, valueW int, changed bool) Item {
 		detail += "  " + s.Mutable + "-only"
 	}
 
-	// The note answers what the row is cut too short to: what the setting
-	// does, what it may be set to, how far it is from safe, and what Enter
-	// will do with it.
+	// The note answers what the row does not already show: what the setting
+	// does, any untruncated value or error diagnostic, posture provenance,
+	// legal choices, safety status, and what Enter will do with it.
 	// Each paragraph is one line of its own: a newline inside a value or a
 	// description would otherwise start a paragraph and push the last one,
 	// what Enter does, out of the strip.
@@ -965,26 +1013,23 @@ func settingItem(s SettingSpec, valueW int, changed bool) Item {
 	if summary == "" {
 		summary = s.Key + " has no description"
 	}
-	// Three paragraphs, each its own row where it fits: what it does; what it
-	// is now and may be; how safe it is and what Enter does. One run of facts
-	// joined by semicolons was cut off at the end of the strip, and the end
-	// was what Enter would do — so that part is kept short enough to fit.
-	now := "now " + ui.OneLine(s.Value)
+	var meta []string
 	switch {
 	case s.Origin == settingOriginError:
 		// The value is the lookup's failure, and says so itself.
-		now = ui.OneLine(s.Value)
-	case changed:
-		now += ", changed from default by " + s.Origin
-	case s.Origin == string(flags.OriginDefault):
-		now += " (default)"
-	default:
-		// Derived from a posture nobody moved: the default, and which
-		// setting decided it.
-		now += " (default, from " + s.Origin + ")"
+		meta = append(meta, ui.OneLine(s.Value))
+	case render.StringWidth(s.Value) > valueW:
+		meta = append(meta, "value: "+ui.OneLine(s.Value))
+	}
+	if strings.HasPrefix(s.Origin, postureKey) {
+		if !changed {
+			meta = append(meta, "default, from "+s.Origin)
+		} else {
+			meta = append(meta, "from "+s.Origin)
+		}
 	}
 	if len(s.Choices) > 0 {
-		now += "; one of: " + ui.OneLine(strings.Join(s.Choices, ", "))
+		meta = append(meta, "one of: "+ui.OneLine(strings.Join(s.Choices, ", ")))
 	}
 	var tags []string
 	if changed {
@@ -1003,14 +1048,19 @@ func settingItem(s SettingSpec, valueW int, changed bool) Item {
 	case s.Safety:
 		how = append(how, "safety setting at its safest value")
 	}
-	if s.Mutable == "startup" {
-		how = append(how, "set at startup, cannot be moved from here")
-	} else {
+	if s.Mutable == "human" {
 		how = append(how, "enter fills in /flags set "+s.Key)
+	}
+	noteParts := []string{summary}
+	if len(meta) > 0 {
+		noteParts = append(noteParts, strings.Join(meta, "; "))
+	}
+	if len(how) > 0 {
+		noteParts = append(noteParts, strings.Join(how, "; "))
 	}
 	return Item{
 		Label: settingLabel(s), Detail: detail, Value: s.Key, Status: status,
-		Note: summary + "\n" + now + "\n" + strings.Join(how, "; "),
+		Note: strings.Join(noteParts, "\n"),
 		Tags: tags,
 	}
 }
@@ -1202,10 +1252,12 @@ func (a *App) acceptOverlay() []Effect {
 		a.overlay = nil
 		a.draftSuggestion(item.Value)
 		return nil
+	case OverlayCommands:
+		a.overlay = nil
+		return []Effect{EffectCopy{Text: item.Value, Label: "command"}}
 	case OverlayCopy:
 		a.overlay = nil
-		a.setNotice("copied "+item.Label+" ("+sizeLabel(len(item.Value))+")", StatusInfo)
-		return []Effect{EffectCopy{Text: item.Value}}
+		return []Effect{EffectCopy{Text: item.Value, Label: item.Label}}
 	case OverlayHistory:
 		a.overlay = nil
 		if v := a.Current(); v != nil {

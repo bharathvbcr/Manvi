@@ -50,8 +50,14 @@ type Event struct {
     // whose it is.
     Agent string `json:"agent,omitempty"`
 
-    Text   string `json:"text,omitempty"`
-    Detail string `json:"detail,omitempty"`
+    Text string `json:"text,omitempty"`
+    // ReasoningState carries lifecycle state for KindReasoning events when the
+    // provider opens, omits, or redacts a reasoning block without text. It is a
+    // progress signal, not a block boundary: the last characters of the text
+    // before it may follow it.
+    ReasoningState  ReasoningState `json:"reasoning_state,omitempty"`
+    Detail          string         `json:"detail,omitempty"`
+    DiscardsPartial bool           `json:"discards_partial,omitempty"`
 
     // Tool fields.
     CallID    string          `json:"call_id,omitempty"`
@@ -68,10 +74,11 @@ type Event struct {
     Grantable  bool     `json:"grantable,omitempty"`
     GrantID    string   `json:"grant_id,omitempty"`
     GrantedBy  string   `json:"granted_by,omitempty"`
-    Demoted    string   `json:"demoted,omitempty"`
-    Degraded   []string `json:"degraded,omitempty"`
-    Weakened   []string `json:"weakened,omitempty"`
-    ApprovalID string   `json:"approval_id,omitempty"`
+    Demoted           string            `json:"demoted,omitempty"`
+    Degraded          []string          `json:"degraded,omitempty"`
+    QualificationKind QualificationKind `json:"qualification_kind,omitempty"` // "posture", "grant", "degraded" or "hard_rule"; absent when not classified
+    Weakened          []string          `json:"weakened,omitempty"`
+    ApprovalID        string            `json:"approval_id,omitempty"`
     // Set on approval.request when the request is a question.
     Choices     []string `json:"choices,omitempty"`
     MultiSelect bool     `json:"multi_select,omitempty"`
@@ -351,7 +358,7 @@ flowchart TB
 13. **Cell Drag-to-Select, Smart Copy Menu (`Y` / `/copy`) & Clipboard Output**:
    - **Cell Drag-to-Select (`selection.go`)**: Left-dragging across the transcript tracks selection in layout-row coordinates (surviving scrollback movement), strips the 3-column left gutter and leading code-block rules (`│ `), trims trailing spaces, and copies on mouse release.
    - **Smart Copy Menu (`Y` in transcript, `/copy`)**: Searchable overlay (`CopyOverlay`) offering active drag selection, selected transcript entry, full last assistant reply, each fenced code block individually (`Code block #N (lang)`), last edit diff, and latest thinking trace.
-   - **Local + DCS-Wrapped OSC 52 Clipboard (`clipboard.go`, `run.go`)**: In local sessions (not over SSH), writes the full untruncated text off-loop via native OS tools (`pbcopy`, `wl-copy`, `xclip`, `xsel`) so large copies are never truncated or stall the UI loop. Over SSH (`SSH_TTY` / `SSH_CONNECTION`) or when native copy fails, falls back to OSC 52 (capped at 96 KB) wrapped automatically in tmux (`$TMUX`: `\x1bPtmux;\x1b...\x1b\\`) or GNU screen (`$STY`: `\x1bP...\x1b\\`) DCS passthrough. Inside tmux 3.3+, ensure `set -g allow-passthrough on` is enabled in `~/.tmux.conf` so DCS-wrapped OSC 52 reaches the host terminal.
+   - **Local + DCS-Wrapped OSC 52 Clipboard (`clipboard.go`, `run.go`)**: In local sessions (not over SSH), writes the full untruncated text off-loop via native OS tools (`pbcopy`, `wl-copy`, `xclip`, `xsel`) so large copies are never truncated or stall the UI loop. Over SSH (`SSH_TTY` / `SSH_CONNECTION` / `SSH_CLIENT`), when native copy fails, or where there is no native tool (Windows, and WSL without a display), falls back to OSC 52 (capped at about 73 KB of text, 100,000 bytes encoded) wrapped automatically in tmux (`$TMUX`: `\x1bPtmux;\x1b...\x1b\\`) or GNU screen (`$STY`: `\x1bP...\x1b\\`) DCS passthrough. Inside tmux 3.3+, ensure `set -g allow-passthrough on` is enabled in `~/.tmux.conf` so DCS-wrapped OSC 52 reaches the host terminal.
 14. **Clean Signal Shutdown & Crash Resilience**:
    - Stop signals (`SIGTERM`, `SIGHUP`, `SIGINT`) follow the clean quit pathway: the alternate screen is exited, mouse reporting and bracketed paste are disabled, the tty is restored to cooked mode, running turns are cancelled and waited for, and held task leases are released before exit with status 1 (`stopped by <signal>`).
    - Panics on turn goroutines are caught and converted to transcript errors, persisting the session log and writing stack traces to stderr only after the terminal is restored. Any open tool calls left by an interrupted turn receive explicit error results so that durable session logs never hold orphan `tool_use` entries.

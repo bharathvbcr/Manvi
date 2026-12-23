@@ -78,6 +78,20 @@ var uiCommands = []CommandSpec{
 		Detail:    "Alt+R reviews commands. Alt+C copies a single suggestion or opens the picker. Enter drafts a run request.",
 	},
 	{
+		Name:      "view",
+		Aliases:   []string{"open"},
+		Args:      "PATH[:LINE]",
+		ArgPolicy: ArgsCustom,
+		Summary:   "view a workspace file or artifact",
+		Detail:    "Open a workspace file in the modal file viewer. Optional :LINE jumps to that line (alias: /open).",
+	},
+	{
+		Name:      "commands",
+		ArgPolicy: ArgsNone,
+		Summary:   "browse and copy shell commands",
+		Detail:    "Search and copy pending approval, executed tool, and suggested shell commands (Alt+X). Enter copies; Tab drafts.",
+	},
+	{
 		Name:      "copy",
 		ArgPolicy: ArgsNone,
 		Summary:   "open smart copy menu",
@@ -430,6 +444,8 @@ func (a *App) runCommand(name, args string) []Effect {
 		return nil
 	case "settings":
 		return a.openSettings()
+	case "view", "open":
+		return a.runViewCommand(args)
 	}
 
 	v := a.Current()
@@ -443,12 +459,8 @@ func (a *App) runCommand(name, args string) []Effect {
 	}
 	switch name {
 	case "clear", "cls":
-		stack := v.Scroll.StackWork
-		verbosity := v.Scroll.Verbosity
-		v.Scroll = NewScrollback()
+		v.Scroll = v.Scroll.cleared()
 		v.suggestedCount = 0
-		v.Scroll.StackWork = stack
-		v.Scroll.Verbosity = verbosity
 		return nil
 	case "inspector":
 		if toggleState != nil {
@@ -493,6 +505,9 @@ func (a *App) runCommand(name, args string) []Effect {
 		return a.runQueueCommand(v, args)
 	case "suggestions":
 		a.openSuggestions(v)
+		return nil
+	case "commands":
+		a.openCommands(v)
 		return nil
 	case "copy":
 		if ov := CopyOverlay(v); ov != nil {
@@ -577,10 +592,10 @@ func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
 			return nil
 		}
 		if v.QueuePaused() {
-			a.setNotice("queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusInfo)
+			a.emitNotice(TopicQueuePaused, "queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusInfo)
 			return nil
 		}
-		a.setNotice(itoa(len(v.queued))+" queued — /queue send, /queue edit, or /queue clear", StatusInfo)
+		a.emitNotice(TopicQueueStatus, itoa(len(v.queued))+" queued — /queue send, /queue edit, or /queue clear", StatusInfo)
 		return nil
 
 	default:
@@ -688,7 +703,7 @@ func (a *App) refreshCompletion() {
 			return
 		}
 		a.overlay = o
-	case '@':
+	case '@', triggerFileArg:
 		fc, ok := a.Host.(FileCompleter)
 		if !ok {
 			if a.overlay != nil && a.overlay.Kind == OverlayComplete {

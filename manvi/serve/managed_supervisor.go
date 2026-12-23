@@ -395,7 +395,7 @@ func (s *supervisedSession) Next(ctx context.Context) (codingagent.Event, error)
 			return adv, nil
 		}
 	}
-	if tripErr := s.inspect(e); tripErr != nil {
+	if tripErr := s.inspect(ctx, e); tripErr != nil {
 		if s.cfg.Cancel != nil {
 			s.cfg.Cancel()
 		}
@@ -404,7 +404,7 @@ func (s *supervisedSession) Next(ctx context.Context) (codingagent.Event, error)
 	return e, nil
 }
 
-func (s *supervisedSession) inspect(e codingagent.Event) error {
+func (s *supervisedSession) inspect(ctx context.Context, e codingagent.Event) error {
 	s.mu.Lock()
 	var (
 		tripErr    error
@@ -497,7 +497,7 @@ func (s *supervisedSession) inspect(e codingagent.Event) error {
 
 	// 3. Report spend delta to the shared budget pool outside s.mu.
 	if pool != nil && groupID != "" && deltaSpend > 0 {
-		st, tripped, _ := pool.RecordSpend(groupID, runID, deltaSpend)
+		st, tripped, _ := pool.RecordSpend(ctx, groupID, runID, deltaSpend)
 		if tripped && tripErr == nil {
 			s.mu.Lock()
 			s.telemetry.BudgetExceeded = true

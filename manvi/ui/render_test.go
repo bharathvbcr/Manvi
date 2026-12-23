@@ -75,6 +75,27 @@ func TestCredentialsAreScrubbedFromRenderedText(t *testing.T) {
 	}
 }
 
+func TestRendererSkipsEmptyReasoningLifecycleEvents(t *testing.T) {
+	r, buf := renderer(t)
+	for _, ev := range []Event{
+		{Kind: KindReasoning, ReasoningState: ReasoningStarted},
+		{Kind: KindReasoning, ReasoningState: ReasoningOmitted},
+		{Kind: KindReasoning, ReasoningState: ReasoningRedacted},
+		{Kind: KindReasoning, Agent: "worker-1", ReasoningState: ReasoningStarted},
+		{Kind: KindReasoning, Agent: "worker-1", ReasoningState: ReasoningRedacted},
+	} {
+		r.Emit(ev)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("plain renderer emitted %q for textless reasoning lifecycle events, want empty", buf.String())
+	}
+	r.Emit(Event{Kind: KindReasoning, Text: "actual thought"})
+	r.Emit(Event{Kind: KindTurnEnd}) // Its line stays open for the next piece until then.
+	if !strings.Contains(buf.String(), "actual thought\n") {
+		t.Fatalf("plain renderer dropped non-empty reasoning: %q", buf.String())
+	}
+}
+
 // TestADemotedAllowIsRenderedAsQualified: under the dev posture a write
 // succeeds even though a rule fired, and a transcript that shows only the
 // success teaches the operator the wrong thing.
@@ -343,6 +364,190 @@ func TestStreamedTextDoesNotRunIntoTheNextEvent(t *testing.T) {
 	}
 }
 
+// TestStreamedReasoningJoinsDeltasWithSharedDimStyle verifies that consecutive
+// KindReasoning deltas stream inline under one shared dim span and close
+// cleanly before KindText, KindToolStart, and KindTurnEnd, and that KindText
+// closes before a following KindReasoning block.
+func TestStreamedReasoningJoinsDeltasWithSharedDimStyle(t *testing.T) {
+	p := ColorPalette()
+
+	t.Run("transition_to_text", func(t *testing.T) {
+		var buf bytes.Buffer
+		r := NewRenderer(&buf, nil)
+		r.SetPalette(p)
+
+		r.Emit(Event{Kind: KindReasoning, Text: ""})
+		r.Emit(Event{Kind: KindReasoning, Text: "Check "})
+		r.Emit(Event{Kind: KindReasoning, Text: "render.go "})
+		r.Emit(Event{Kind: KindReasoning, Text: "first."})
+		r.Emit(Event{Kind: KindText, Text: "Done."})
+		r.Emit(Event{Kind: KindTurnEnd})
+
+		want := p.Dim + "Check render.go first." + p.Reset + "\nDone.\n"
+		if got := buf.String(); got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("transition_to_tool_start", func(t *testing.T) {
+		var buf bytes.Buffer
+		r := NewRenderer(&buf, nil)
+		r.SetPalette(p)
+
+		r.Emit(Event{Kind: KindReasoning, Text: "Need to "})
+		r.Emit(Event{Kind: KindReasoning, Text: "read the file."})
+		r.Emit(Event{Kind: KindToolStart, Tool: "read_file", Detail: "a.go"})
+
+		wantPrefix := p.Dim + "Need to read the file." + p.Reset + "\n"
+		if got := buf.String(); !strings.HasPrefix(got, wantPrefix) {
+			t.Fatalf("reasoning block did not close cleanly before tool start:\ngot:  %q\nwant prefix: %q", got, wantPrefix)
+		}
+	})
+
+	t.Run("transition_to_turn_end_and_text_to_reasoning", func(t *testing.T) {
+		var buf bytes.Buffer
+		r := NewRenderer(&buf, nil)
+		r.SetPalette(p)
+
+		r.Emit(Event{Kind: KindText, Text: "Working"})
+		r.Emit(Event{Kind: KindReasoning, Text: "Thinking "})
+		r.Emit(Event{Kind: KindReasoning, Text: "more."})
+		r.Emit(Event{Kind: KindTurnEnd})
+
+		want := "Working\n" + p.Dim + "Thinking more." + p.Reset + "\n"
+		if got := buf.String(); got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+}
+
+// TestStreamedReasoningCumulativeRuneCap verifies the 400-rune cumulative cap
+// across streamed reasoning deltas, including the exact-400 boundary, multi-byte
+// UTF-8 runes, dropping subsequent deltas, and resetting the budget after a
+// non-reasoning event.
+func TestStreamedReasoningCumulativeRuneCap(t *testing.T) {
+	p := ColorPalette()
+
+	t.Run("overflow_mid_delta", func(t *testing.T) {
+		var buf bytes.Buffer
+		r := NewRenderer(&buf, nil)
+		r.SetPalette(p)
+
+		r.Emit(Event{Kind: KindReasoning, Text: strings.Repeat("a", 250)})
+		r.Emit(Event{Kind: KindReasoning, Text: strings.Repeat("b", 200)})
+		r.Emit(Event{Kind: KindReasoning, Text: "dropped-tail"})
+		r.Emit(Event{Kind: KindTurnEnd})
+
+		want := p.Dim + strings.Repeat("a", 250) + strings.Repeat("b", 150) + "… [truncated]" + p.Reset + "\n"
+		if got := buf.String(); got != want {
+			t.Fatalf("cumulative cap mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+
+	t.Run("exact_cap_then_extra_delta", func(t *testing.T) {
+		var buf bytes.Buffer
+		r := NewRenderer(&buf, nil)
+		r.SetPalette(p)
+
+		r.Emit(Event{Kind: KindReasoning, Text: strings.Repeat("é", 400)})
+		// An empty delta after hitting 400 runes must not trigger truncation.
+		r.Emit(Event{Kind: KindReasoning, Text: ""})
+		if strings.Contains(buf.String(), "[truncated]") {
+			t.Fatalf("empty delta after exact 400 runes emitted truncation marker: %q", buf.String())
+		}
+		// A non-empty delta past 400 runes emits the truncation marker once.
+		r.Emit(Event{Kind: KindReasoning, Text: "more"})
+		r.Emit(Event{Kind: KindReasoning, Text: "even-more"})
+		r.Emit(Event{Kind: KindTurnEnd})
+
+		want := p.Dim + strings.Repeat("é", 400) + "… [truncated]" + p.Reset + "\n"
+		if got := buf.String(); got != want {
+			t.Fatalf("exact-cap overflow mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+
+	t.Run("fresh_budget_on_next_block", func(t *testing.T) {
+		r, buf := renderer(t)
+
+		r.Emit(Event{Kind: KindReasoning, Text: strings.Repeat("x", 450)})
+		r.Emit(Event{Kind: KindTurnEnd})
+		r.Emit(Event{Kind: KindReasoning, Text: "fresh "})
+		r.Emit(Event{Kind: KindReasoning, Text: "block"})
+		r.Emit(Event{Kind: KindTurnEnd})
+
+		want := strings.Repeat("x", 400) + "… [truncated]\nfresh block\n"
+		if got := buf.String(); got != want {
+			t.Fatalf("second reasoning block did not reset budget:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+}
+
+// TestStreamedReasoningPreservesAgentAttribution verifies that a child-agent
+// event closes an active parent reasoning stream before printing its prefix.
+func TestStreamedReasoningPreservesAgentAttribution(t *testing.T) {
+	p := ColorPalette()
+	var buf bytes.Buffer
+	r := NewRenderer(&buf, nil)
+	r.SetPalette(p)
+
+	r.Emit(Event{Kind: KindReasoning, Text: "parent "})
+	r.Emit(Event{Kind: KindReasoning, Text: "thought"})
+	r.Emit(Event{Kind: KindReasoning, Agent: "worker-1", Text: "child thought"})
+	r.Emit(Event{Kind: KindTurnEnd})
+
+	want := p.Dim + "parent thought" + p.Reset + "\n" +
+		p.Dim + "[worker-1]" + p.Reset + " " + p.Dim + "child thought" + p.Reset + "\n"
+	if got := buf.String(); got != want {
+		t.Fatalf("agent attribution mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+// The parent's text has no label, so on a child's line it would read as the
+// child's.
+func TestTheParentDoesNotGoOnUnderAChildsLabel(t *testing.T) {
+	for _, child := range []Kind{KindText, KindReasoning} {
+		for _, parent := range []Kind{KindText, KindReasoning} {
+			r, buf := renderer(t)
+			r.Emit(Event{Kind: parent, Text: "one "})
+			r.Emit(Event{Kind: parent, Text: "two"})
+			r.Emit(Event{Kind: child, Agent: "kid", Text: "hm"})
+			r.Emit(Event{Kind: parent, Text: "three"})
+			r.Emit(Event{Kind: KindTurnEnd})
+			if got, want := buf.String(), "one two\n[kid] hm\nthree\n"; got != want {
+				t.Errorf("%s around a child's %s: got %q, want %q", parent, child, got, want)
+			}
+		}
+	}
+}
+
+// A child's thought with no text draws nothing, its label included, and leaves
+// the line it came in the middle of as it was.
+func TestAnEmptyThoughtLeavesNoLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []Event
+		want   string
+	}{
+		{"between the parent's thoughts", []Event{
+			{Kind: KindReasoning, Text: "one "}, {Kind: KindReasoning, Agent: "kid"}, {Kind: KindReasoning, Text: "two"},
+		}, "one two\n"},
+		{"before the parent's text", []Event{{Kind: KindReasoning, Agent: "kid"}, {Kind: KindText, Text: "hi"}}, "hi\n"},
+		{"before the child's own", []Event{
+			{Kind: KindReasoning, Agent: "kid"}, {Kind: KindReasoning, Agent: "kid", Text: "hm"},
+		}, "[kid] hm\n"},
+		{"an empty reply", []Event{{Kind: KindText, Agent: "kid"}, {Kind: KindText, Text: "hi"}}, "hi\n"},
+		{"only a carriage return", []Event{{Kind: KindReasoning, Agent: "kid", Text: "\r"}, {Kind: KindText, Text: "hi"}}, "hi\n"},
+	} {
+		r, buf := renderer(t)
+		for _, e := range append(tc.events, Event{Kind: KindTurnEnd}) {
+			r.Emit(e)
+		}
+		if got := buf.String(); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
 // TestColourSurvivesADecoratedStdout.
 //
 // The composition root hands every command a stdout that remembers a failed
@@ -356,13 +561,11 @@ func TestColourSurvivesADecoratedStdout(t *testing.T) {
 	// ran — on a CI runner, which is every run that matters here. What
 	// ShouldColor actually asks is whether the far end is a character device,
 	// and /dev/null is one on every platform this builds for.
-	saved, had := os.LookupEnv("NO_COLOR")
-	os.Unsetenv("NO_COLOR")
-	t.Cleanup(func() {
-		if had {
-			os.Setenv("NO_COLOR", saved)
-		}
-	})
+	// Setenv first, so the variable is put back as it was when the test ends.
+	t.Setenv("NO_COLOR", "")
+	if err := os.Unsetenv("NO_COLOR"); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("TERM", "xterm-256color")
 
 	device, err := os.Open(os.DevNull)

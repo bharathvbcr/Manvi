@@ -66,11 +66,7 @@ import (
 // Everything else keeps sending what the Loop assembled.
 
 // freezes reports whether this Loop sends the conversation's wire frame.
-func (l *Loop) freezes() bool {
-	return l.freezesContext(context.Background())
-}
-
-func (l *Loop) freezesContext(ctx context.Context) bool {
+func (l *Loop) freezes(ctx context.Context) bool {
 	if !ServerSideEditing(l.cfg.Provider) {
 		return false
 	}
@@ -84,13 +80,9 @@ func (l *Loop) freezesContext(ctx context.Context) bool {
 // event, because the frame of a conversation that predates it is the prompt that
 // event last recorded: that is what was sent, and its blocks were signed under
 // it.
-func (l *Loop) settleFrame() error {
-	return l.settleFrameContext(context.Background())
-}
-
-func (l *Loop) settleFrameContext(ctx context.Context) error {
+func (l *Loop) settleFrame(ctx context.Context) error {
 	l.wire = session.WireState{}
-	if !l.freezesContext(ctx) {
+	if !l.freezes(ctx) {
 		return nil
 	}
 	next, err := l.planFrame()
@@ -217,7 +209,7 @@ func isThinkingRejected(err error) bool {
 // in the log, so the loss is visible, happens once, and holds after a resume;
 // reasoning produced from here on is replayed as usual.
 func (l *Loop) recoverFromRejectedThinking(ctx context.Context, request llm.Request) (prepared preparedHistory, ok bool, err error) {
-	frame := l.frozenFrame()
+	frame := l.frozenFrame(ctx)
 	if frame == nil || !slices.ContainsFunc(request.Messages, func(m llm.Message) bool {
 		_, n := llm.DropSignedReasoning(m)
 		return n > 0
@@ -259,8 +251,8 @@ func toolNames(schemas []llm.ToolSchema) []string {
 // system prompt, and the frame's tools together with the Loop's own. That
 // over-estimates, which a spend cap answers by admitting fewer children, never
 // more.
-func (l *Loop) draftFrame() (system string, tools []llm.ToolSchema, ok bool) {
-	if !l.freezes() {
+func (l *Loop) draftFrame(ctx context.Context) (system string, tools []llm.ToolSchema, ok bool) {
+	if !l.freezes(ctx) {
 		return "", nil, false
 	}
 	next, err := l.planFrame()
@@ -285,8 +277,8 @@ func (l *Loop) draftFrame() (system string, tools []llm.ToolSchema, ok bool) {
 }
 
 // frozenFrame is the conversation's frame when this Loop sends it.
-func (l *Loop) frozenFrame() *session.FrameData {
-	if l.wire.Frame == nil || !l.freezes() {
+func (l *Loop) frozenFrame(ctx context.Context) *session.FrameData {
+	if l.wire.Frame == nil || !l.freezes(ctx) {
 		return nil
 	}
 	return l.wire.Frame
@@ -294,8 +286,8 @@ func (l *Loop) frozenFrame() *session.FrameData {
 
 // wireSchemas is the tool set the request will carry, which is what server-side
 // clearing and the size estimate must be asked about.
-func (l *Loop) wireSchemas() []llm.ToolSchema {
-	if f := l.frozenFrame(); f != nil {
+func (l *Loop) wireSchemas(ctx context.Context) []llm.ToolSchema {
+	if f := l.frozenFrame(ctx); f != nil {
 		return f.Tools
 	}
 	return l.schemas()
@@ -303,8 +295,8 @@ func (l *Loop) wireSchemas() []llm.ToolSchema {
 
 // declares reports whether name is in the conversation's declared tool set. A
 // Loop that sends no frame declares nothing of its own, so it allows everything.
-func (l *Loop) declares(name string) bool {
-	f := l.frozenFrame()
+func (l *Loop) declares(ctx context.Context, name string) bool {
+	f := l.frozenFrame(ctx)
 	if f == nil {
 		return true
 	}
@@ -328,8 +320,8 @@ func (l *Loop) declares(name string) bool {
 // told, and top-level system cannot carry it, so it is delivered like any other
 // prompt change. The reason to deliver rather than refuse is that the edit is
 // the listener's intent and the notice is the append-only form of it.
-func (l *Loop) freezeRequest(request llm.Request) (llm.Request, map[string]struct{}, error) {
-	frame := l.frozenFrame()
+func (l *Loop) freezeRequest(ctx context.Context, request llm.Request) (llm.Request, map[string]struct{}, error) {
+	frame := l.frozenFrame(ctx)
 	if frame == nil {
 		return request, schemaNames(request.Tools), nil
 	}
