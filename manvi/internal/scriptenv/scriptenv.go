@@ -72,6 +72,8 @@ var Names = []string{
 	"MANVI_ALLOW_UNLOCKED_CREDENTIALS",        // credentials/credentials.go
 	"MANVI_BWRAP_PATH",                        // sandbox/policy.go
 	"MANVI_PASTA_PATH",                        // sandbox/policy.go
+	"MANVI_GRAPHICS",                          // ui/term/terminal.go
+	"MANVI_GRAPHICS_PASSTHROUGH",              // ui/term/terminal.go
 	"MANVI_RELAY_URL",                         // cmd/manvi-review-worker/main.go
 	"MANVI_RELAY_WORKER_SECRET",               // cmd/manvi-review-worker/main.go
 	"MANVI_MIRROR_ROOT",                       // cmd/manvi-review-worker/main.go

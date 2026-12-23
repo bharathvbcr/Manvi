@@ -377,14 +377,23 @@ is still honoured, because naming a root is a deliberate act.
 |---|---|
 | `MANVI_EXP_TASK_ROUTER` | `1` turns on the Study 003 task-aware DevMap router and selective fan-out prototype (`manvi/agents/research_task_router.go`, `docs/research/task-router.md`, `docs/research/003-task-aware-routing-and-selective-fanout.md`). Any other value, or unset, keeps the static `Route`. |
 
+**Claim verification.** A default-off experiment.
+
+| Variable | Effect |
+|---|---|
+| `MANVI_EXP_CLAIM_VERIFY` | `1`, `true`, `yes` or `on` (case-insensitive) turns on deterministic workspace predicate checks before a tool runs (`manvi/tools/claim_verify.go`, `docs/research/claim-verification.md`). Any other value, or unset, leaves them off. |
+
 **Terminal and display.** Conventions of the terminal, not of this harness, except
-`MANVI_FX`, `MANVI_TERM_TITLE` and `MANVI_TERM_PROGRESS`.
+`MANVI_FX`, `MANVI_TERM_TITLE`, `MANVI_TERM_PROGRESS`, `MANVI_GRAPHICS` and
+`MANVI_GRAPHICS_PASSTHROUGH`.
 
 | Variable | Effect |
 |---|---|
 | `MANVI_FX` | `off`, `0`, `false`, `no` or `disabled` turns ambient animation off. Anything else leaves it on. |
 | `MANVI_TERM_TITLE` | `off` (or `0`, `false`, `no`, `disabled`) keeps the one static tab title, `manvi`. `on` (or `1`, `true`, `yes`, `enabled`) lets the title follow the run even where it is held back by default. Unset, `manvi tui` changes the title when the agent's state changes (thinking, running a tool, needs approval, no progress, failed, done) and puts the plain title back on exit and on suspend. The title leads with the mark, `▞▚▞▚`, or the letter `M` where block characters are not used, then the state, then the session; nothing in it animates. It stays static inside GNU screen (`STY` set), on the Linux console (`TERM=linux`) and when `TERM` is `dumb` or empty. |
 | `MANVI_TERM_PROGRESS` | `on` sends the terminal's progress indicator (OSC 9;4) to any terminal, `off` to none. Unset, it is sent only to terminals known to draw it: Windows Terminal (`WT_SESSION` set), ConEmu (`ConEmuANSI=ON`) and Ghostty 1.2.0 or later (`TERM_PROGRAM=ghostty` with `TERM_PROGRAM_VERSION`), and never inside tmux (`TMUX` set) or GNU screen. Other terminals draw it too; some read the same sequence as "post a notification", which is why they are not on by default. The indicator is indeterminate while a turn runs, paused while one waits for approval or has made no progress for 30 seconds, an error after a failed turn, and cleared otherwise. It is never a percentage. |
+| `MANVI_GRAPHICS` | `kitty` or `iterm2` (or `iterm`) selects that inline image protocol. `none`, `off`, `false`, `0` or `halfblock` turns native graphics off. Unset or anything else, the terminal is detected. `NO_COLOR` outranks it. |
+| `MANVI_GRAPHICS_PASSTHROUGH` | `1`, `true`, `on` or `yes` allows native graphics inside tmux or GNU screen, which otherwise turn them off. |
 | `NO_COLOR` | Any value, set at all, turns colour off. It outranks every capability check. |
 | `TERM` | `dumb` or empty turns colour off; a name containing `256`, `truecolor` or `direct` selects the colour depth. |
 | `COLORFGBG` | The `fg;bg` colour pair some terminals export (for example `0;15`). Its last field decides whether the terminal background counts as light, which picks the light palette. Unset or unparseable means dark; no terminal query is made. |
