@@ -515,16 +515,20 @@ func parseExpiry(v string) (time.Time, error) {
 // only when there is no AWS CLI, so one that is refused is not reported missing.
 var LookCLI = exec.LookPath
 
-// KeepPATHEntry reports whether the AWS CLI may be handed this absolute PATH
-// entry. A host that runs an agent replaces it along with LookCLI.
-var KeepPATHEntry = func(string) bool { return true }
+// KeepPath reports whether the AWS CLI may be handed this absolute path to find
+// programs through: a PATH entry, or a version manager's folder or settings file. A
+// host that runs an agent replaces it along with LookCLI.
+var KeepPath = func(string) bool { return true }
 
-// childPATH is PATH for the AWS CLI: the entries KeepPATHEntry keeps. A relative
-// or empty entry is always left out, since the CLI runs in another folder.
+// keepFolder is KeepPath with a relative or empty path always left out, since the
+// CLI runs in another folder.
+func keepFolder(dir string) bool { return filepath.IsAbs(dir) && KeepPath(dir) }
+
+// childPATH is PATH for the AWS CLI: the entries keepFolder keeps.
 func childPATH() string {
 	var kept []string
 	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		if filepath.IsAbs(dir) && KeepPATHEntry(dir) {
+		if keepFolder(dir) {
 			kept = append(kept, dir)
 		}
 	}
@@ -583,21 +587,22 @@ func (s *Source) fetchSSO(ctx context.Context) (Keys, error) {
 	ctx, cancel := context.WithTimeout(ctx, cliTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "configure", "export-credentials", "--profile", s.profile, "--format", "process")
-	// The operator's own tool acting for the operator: this process's
-	// environment without provider keys, reading the same files this Source
-	// read.
-	//
-	// It runs in the root folder. A version manager standing in for aws reads
-	// settings from the current folder and those above it, and Manvi's current
-	// folder is a repository's.
+	// It runs in the root folder, with a short list of variables. A version manager
+	// standing in for aws reads settings from the current folder and those above
+	// it, and Manvi's current folder is a repository's.
 	cmd.Dir = filepath.VolumeName(bin) + string(filepath.Separator)
-	cmd.Env = append(childenv.Inherit(), "AWS_CONFIG_FILE="+configPath, "AWS_SHARED_CREDENTIALS_FILE="+keysPath, "PWD="+cmd.Dir, "PATH="+childPATH())
-	if ca := os.Getenv("AWS_CA_BUNDLE"); ca != "" {
-		if ca, err = s.path(ca, "AWS_CA_BUNDLE", ""); err != nil {
+	env := []string{"AWS_CONFIG_FILE=" + configPath, "AWS_SHARED_CREDENTIALS_FILE=" + keysPath, "AWS_PAGER=", "PWD=" + cmd.Dir, "PATH=" + childPATH()}
+	for _, name := range []string{"AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
+		if os.Getenv(name) == "" {
+			continue
+		}
+		ca, err := s.path("", name, "")
+		if err != nil {
 			return Keys{}, err
 		}
-		cmd.Env = append(cmd.Env, "AWS_CA_BUNDLE="+ca)
+		env = append(env, name+"="+ca)
 	}
+	cmd.Env = childenv.AWSCLI(keepFolder, env...)
 	stdout := &cappedBuffer{limit: maxCLIOutput}
 	stderr := &cappedBuffer{limit: maxCLIStderr}
 	cmd.Stdout, cmd.Stderr = stdout, stderr

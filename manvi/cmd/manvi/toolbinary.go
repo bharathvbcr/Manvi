@@ -327,7 +327,7 @@ func toolBinary(envKey, name string) string {
 	return name
 }
 
-func init() { awsprofile.LookCLI, awsprofile.KeepPATHEntry = lookAWSCLI, keepAWSPATHEntry }
+func init() { awsprofile.LookCLI, awsprofile.KeepPath = lookAWSCLI, keepAWSPath }
 
 // lookAWSCLI finds the AWS CLI that fetches keys for an SSO profile. A developer
 // build takes what PATH names. A release build takes the first PATH entry the
@@ -363,14 +363,15 @@ func lookAWSCLI(name string) (string, error) {
 	return "", &exec.Error{Name: name, Err: exec.ErrNotFound}
 }
 
-// keepAWSPATHEntry reports whether the AWS CLI may be handed dir on its PATH. A
-// shim is often a script that finds its interpreter there, or the next aws, so a
-// release build leaves out what the agent can write, or what cannot be checked.
-func keepAWSPATHEntry(dir string) bool {
+// keepAWSPath reports whether the AWS CLI may be handed path to find programs
+// through. A shim is often a script that finds its interpreter there, or the next
+// aws, so a release build leaves out what the agent can write, or what cannot be
+// checked.
+func keepAWSPath(path string) bool {
 	if !releaseBuild() {
 		return true
 	}
-	at, err := agentWritableHop(dir)
+	at, err := agentWritableHop(path)
 	return err == nil && at == ""
 }
 
