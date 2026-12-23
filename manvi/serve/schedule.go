@@ -156,7 +156,6 @@ type ScheduleRunner struct {
 	now      func() time.Time
 	wakeCh   chan struct{}
 	stopOnce sync.Once
-	ctx      context.Context
 	cancel   context.CancelFunc
 
 	mu        sync.Mutex
@@ -209,20 +208,18 @@ func (r *ScheduleRunner) Start(parent context.Context) error {
 		r.mu.Unlock()
 		return nil
 	}
-	if parent == nil {
-		parent = context.Background()
-	}
-	r.ctx, r.cancel = context.WithCancel(parent)
+	ctx, cancel := context.WithCancel(parent)
+	r.cancel = cancel
 	r.started = true
 	r.mu.Unlock()
 
-	if n, err := r.store.RecoverInterruptedSchedules(r.ctx); err != nil {
+	if n, err := r.store.RecoverInterruptedSchedules(ctx); err != nil {
 		r.logf("recover interrupted schedules: %v", err)
 	} else if n > 0 {
 		r.logf("recovered %d interrupted scheduled session(s) from previous run", n)
 	}
 
-	go r.dispatchLoop()
+	go r.dispatchLoop(ctx)
 	r.poke()
 	return nil
 }
@@ -273,22 +270,18 @@ func (r *ScheduleRunner) Close() error {
 // ActiveCount returns the number of pending, running, or approval-waiting
 // schedules so SocketServer's --idle-exit keeps the daemon alive while
 // scheduled work remains.
-func (r *ScheduleRunner) ActiveCount() int {
+func (r *ScheduleRunner) ActiveCount(ctx context.Context) int {
 	if r == nil {
 		return 0
 	}
 	r.mu.Lock()
 	live := len(r.active) + len(r.approvals)
 	closed := r.closed
-	baseCtx := r.ctx
 	r.mu.Unlock()
 	if closed {
 		return 0
 	}
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	pending, err := r.store.ListSchedules(baseCtx, sessstore.ScheduleFilter{
+	pending, err := r.store.ListSchedules(ctx, sessstore.ScheduleFilter{
 		Statuses: []sessstore.ScheduleStatus{
 			sessstore.SchedulePending,
 			sessstore.ScheduleRunning,
@@ -306,17 +299,11 @@ func (r *ScheduleRunner) ActiveCount() int {
 
 // StatusSnapshot returns active scheduled sessions and parked approvals for
 // serve.status.
-func (r *ScheduleRunner) StatusSnapshot() ([]SessionSchedule, []SessionApproval) {
+func (r *ScheduleRunner) StatusSnapshot(ctx context.Context) ([]SessionSchedule, []SessionApproval) {
 	if r == nil {
 		return nil, nil
 	}
-	r.mu.Lock()
-	baseCtx := r.ctx
-	r.mu.Unlock()
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	items, err := r.store.ListSchedules(baseCtx, sessstore.ScheduleFilter{
+	items, err := r.store.ListSchedules(ctx, sessstore.ScheduleFilter{
 		Statuses: []sessstore.ScheduleStatus{
 			sessstore.SchedulePending,
 			sessstore.ScheduleRunning,
@@ -631,7 +618,7 @@ func (r *ScheduleRunner) poke() {
 // scheduleRetryDelay is the wait after a due schedule could not be claimed.
 const scheduleRetryDelay = time.Second
 
-func (r *ScheduleRunner) dispatchLoop() {
+func (r *ScheduleRunner) dispatchLoop(ctx context.Context) {
 	defer close(r.loopDone)
 	var timer *time.Timer
 	stopTimer := func() {
@@ -648,19 +635,19 @@ func (r *ScheduleRunner) dispatchLoop() {
 	defer stopTimer()
 
 	for {
-		if r.ctx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
 		now := r.now().UTC()
-		claimed, err := r.store.ClaimDueSchedules(r.ctx, now, 4)
-		if err != nil && r.ctx.Err() == nil {
+		claimed, err := r.store.ClaimDueSchedules(ctx, now, 4)
+		if err != nil && ctx.Err() == nil {
 			r.logf("claim due schedules: %v", err)
 		}
 		for _, sched := range claimed {
-			r.launch(sched)
+			r.launch(ctx, sched)
 		}
 
-		nextWait := r.nextWakeDelay(now)
+		nextWait := r.nextWakeDelay(ctx, now)
 		stopTimer()
 		var timerCh <-chan time.Time
 		if nextWait > 0 {
@@ -679,7 +666,7 @@ func (r *ScheduleRunner) dispatchLoop() {
 		}
 
 		select {
-		case <-r.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-r.wakeCh:
 		case <-timerCh:
@@ -689,8 +676,8 @@ func (r *ScheduleRunner) dispatchLoop() {
 
 // nextWakeDelay returns the duration until the earliest pending schedule,
 // 0 if one is already due, or -1 if no pending schedules exist.
-func (r *ScheduleRunner) nextWakeDelay(now time.Time) time.Duration {
-	pending, err := r.store.ListSchedules(r.ctx, sessstore.ScheduleFilter{
+func (r *ScheduleRunner) nextWakeDelay(ctx context.Context, now time.Time) time.Duration {
+	pending, err := r.store.ListSchedules(ctx, sessstore.ScheduleFilter{
 		Statuses: []sessstore.ScheduleStatus{sessstore.SchedulePending},
 	})
 	if err != nil || len(pending) == 0 {
@@ -708,8 +695,8 @@ func (r *ScheduleRunner) nextWakeDelay(now time.Time) time.Duration {
 	return d
 }
 
-func (r *ScheduleRunner) launch(sched sessstore.Schedule) {
-	runCtx, cancel := context.WithCancel(r.ctx)
+func (r *ScheduleRunner) launch(ctx context.Context, sched sessstore.Schedule) {
+	runCtx, cancel := context.WithCancel(ctx)
 	run := &activeScheduleRun{
 		sched:  sched,
 		cancel: cancel,

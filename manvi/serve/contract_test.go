@@ -155,7 +155,7 @@ var contractFieldOptional = map[fieldKey]bool{
 // the ops it registers.
 type noServerControl struct{}
 
-func (noServerControl) Status() ServeStatusResult { return ServeStatusResult{} }
+func (noServerControl) Status(ctx context.Context) ServeStatusResult { return ServeStatusResult{} }
 func (noServerControl) StopAll(context.Context, time.Duration) ServeStopAllResult {
 	return ServeStopAllResult{}
 }

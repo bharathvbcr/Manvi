@@ -394,9 +394,9 @@ func (s *SocketServer) Path() string { return s.path }
 func (s *SocketServer) OwnerID() string { return s.owner }
 
 // Status implements ServerControl for a controlling connection.
-func (s *SocketServer) Status() ServeStatusResult { return s.status(true) }
+func (s *SocketServer) Status(ctx context.Context) ServeStatusResult { return s.status(ctx, true) }
 
-func (s *SocketServer) status(controller bool) ServeStatusResult {
+func (s *SocketServer) status(ctx context.Context, controller bool) ServeStatusResult {
 	s.mu.Lock()
 	hasCtrl := s.ctrl != nil
 	state := ControllerStateNone
@@ -409,7 +409,7 @@ func (s *SocketServer) status(controller bool) ServeStatusResult {
 	}
 	waiting := len(s.queue)
 	s.mu.Unlock()
-	scheds, approvals := s.cfg.Scheduler.StatusSnapshot()
+	scheds, approvals := s.cfg.Scheduler.StatusSnapshot(ctx)
 	return ServeStatusResult{
 		Protocol:          ProtocolVersion,
 		OwnerID:           s.owner,
@@ -481,11 +481,11 @@ func (s *SocketServer) Close() error {
 	return errors.Join(closeErr, s.cleanup())
 }
 
-func (s *SocketServer) backgroundActivity() int {
+func (s *SocketServer) backgroundActivity(ctx context.Context) int {
 	if s.cfg.BackgroundActivity != nil {
-		return s.cfg.BackgroundActivity() + s.cfg.Scheduler.ActiveCount()
+		return s.cfg.BackgroundActivity() + s.cfg.Scheduler.ActiveCount(ctx)
 	}
-	return s.cfg.Managed.ActiveCount() + s.cfg.Scheduler.ActiveCount()
+	return s.cfg.Managed.ActiveCount() + s.cfg.Scheduler.ActiveCount(ctx)
 }
 
 func (s *SocketServer) acceptLoop(ctx context.Context) error {
@@ -545,7 +545,7 @@ func (s *SocketServer) watchIdle(ctx context.Context, stop context.CancelCauseFu
 		}
 		// Background work is counted before the lock: new work is started by a
 		// client, which holds a connection or advances connSeq/lastActivity.
-		active := s.backgroundActivity()
+		active := s.backgroundActivity(ctx)
 		s.mu.Lock()
 		now := time.Now()
 		idle := len(s.conns) == 0 && active == 0
@@ -905,7 +905,7 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 					continue
 				}
 			}
-			if !s.replyResult(conn, req.ID, s.status(false)) {
+			if !s.replyResult(conn, req.ID, s.status(ctx, false)) {
 				return nil, nil
 			}
 		case OpSessionScheduleList:

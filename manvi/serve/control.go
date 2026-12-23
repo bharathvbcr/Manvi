@@ -29,7 +29,7 @@ const defaultStopAllWait = 5 * time.Second
 // ServerControl is what a long-lived server offers its controlling client.
 type ServerControl interface {
 	// Status reports the server's identity and its live jobs.
-	Status() ServeStatusResult
+	Status(ctx context.Context) ServeStatusResult
 	// StopAll cancels every live managed job and waits, up to wait, for them to end.
 	StopAll(ctx context.Context, wait time.Duration) ServeStopAllResult
 }
@@ -165,8 +165,8 @@ func (m ControlModule) Configure(r *Router) error {
 	if nilInterface(m.Control) {
 		return errNoServerControl
 	}
-	if err := RegisterTyped[NoParams, ServeStatusResult](r, OpServeStatus, func(context.Context, NoParams) (ServeStatusResult, *Error) {
-		return m.Control.Status(), nil
+	if err := RegisterTyped[NoParams, ServeStatusResult](r, OpServeStatus, func(ctx context.Context, _ NoParams) (ServeStatusResult, *Error) {
+		return m.Control.Status(ctx), nil
 	}); err != nil {
 		return err
 	}

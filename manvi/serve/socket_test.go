@@ -1258,7 +1258,7 @@ func TestSocketHandoverQueuePromotesInFIFOOrder(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 
 	// Idle state reports controller_state="none", has_controller=false, waiting_clients=0.
-	idle := h.srv.status(false)
+	idle := h.srv.status(t.Context(), false)
 	if idle.HasController || idle.ControllerState != ControllerStateNone || idle.WaitingClients != 0 {
 		t.Fatalf("idle status: %+v", idle)
 	}
@@ -1312,7 +1312,7 @@ func TestSocketHandoverQueuePromotesInFIFOOrder(t *testing.T) {
 	// C disconnects -> back to idle.
 	c.close()
 	h.awaitNoController()
-	idleAgain := h.srv.status(false)
+	idleAgain := h.srv.status(t.Context(), false)
 	if idleAgain.HasController || idleAgain.ControllerState != ControllerStateNone || idleAgain.WaitingClients != 0 {
 		t.Fatalf("idle status after all clients left: %+v", idleAgain)
 	}
@@ -1715,7 +1715,7 @@ func TestSocketServeWaitingReplyWriteFailureDequeuesWaiter(t *testing.T) {
 				t.Fatalf("serveWaiting returned (%v, %v), want (nil, nil)", ctrl, stream)
 			}
 
-			st := h.srv.status(false)
+			st := h.srv.status(t.Context(), false)
 			if st.WaitingClients != 0 {
 				t.Fatalf("WaitingClients = %d after failed reply write, want 0", st.WaitingClients)
 			}
@@ -1784,7 +1784,7 @@ func TestSocketServeWaitingReplyWriteFailureReleasesPromotedController(t *testin
 			t.Fatal("promoted controller done channel was not closed after serveWaiting exited")
 		}
 
-		st := h.srv.status(false)
+		st := h.srv.status(t.Context(), false)
 		if st.HasController || st.WaitingClients != 0 {
 			t.Fatalf("status after failed promoted write = %+v, want idle", st)
 		}
@@ -1833,7 +1833,7 @@ func TestSocketServeWaitingReplyWriteFailureReleasesPromotedController(t *testin
 			t.Fatal("takeover controller done channel was not closed after reply write failed")
 		}
 
-		st := h.srv.status(false)
+		st := h.srv.status(t.Context(), false)
 		if st.HasController || st.WaitingClients != 0 {
 			t.Fatalf("status after failed takeover reply = %+v, want idle", st)
 		}
@@ -1872,7 +1872,7 @@ func TestSocketServeWaitingReplyWriteFailureReleasesPromotedController(t *testin
 		if ctrl != nil || stream != nil {
 			t.Fatalf("serveWaiting returned (%v, %v), want (nil, nil)", ctrl, stream)
 		}
-		if st := h.srv.status(false); st.WaitingClients != 0 {
+		if st := h.srv.status(t.Context(), false); st.WaitingClients != 0 {
 			t.Fatalf("WaitingClients = %d after SetReadDeadline failure, want 0", st.WaitingClients)
 		}
 	})

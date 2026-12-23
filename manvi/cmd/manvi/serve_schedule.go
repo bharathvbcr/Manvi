@@ -64,7 +64,7 @@ func executeScheduledSessionTurn(
 	}
 
 	viewID := "D-" + sched.ID
-	s, err := newSessionStateWithLog(runReg, viewID, sched.SessionID, loadedLog, approver)
+	s, err := newSessionStateWithLog(runReg, viewID, sched.SessionID, loadedLog, approver) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
 	if err != nil {
 		return fmt.Errorf("build session %s: %w", sched.SessionID, err)
 	}
@@ -93,7 +93,7 @@ func executeScheduledSessionTurn(
 		sinks:       func(string) ui.Sink { return discardSink },
 		initialOpts: tuiOptions{},
 		// Nobody watches this face, so a failed save fails the schedule.
-		saveSession: func(st *session.Store, id string, log *session.Log) (session.SaveReport, error) {
+		saveSession: func(st *session.Store, id string, log *session.Log) (session.SaveReport, error) { //nolint:contextcheck // a canceled turn must still be saved, so the save does not take the turn's context
 			report, err := st.Save(id, log)
 			if err != nil {
 				saveMu.Lock()

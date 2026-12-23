@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -13,9 +14,12 @@ import (
 // on the old history and its save is refused. The caller holds s's turn.
 //
 // An error means the input must not run: what it did could not be saved.
-func (h *harnessHost) reloadIfAdvanced(s *tuiSession, sink ui.Sink) error {
+func (h *harnessHost) reloadIfAdvanced(ctx context.Context, s *tuiSession, sink ui.Sink) error {
 	if s.storeID == "" || s.log == nil {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	// A save still queued is this terminal's own write, not somebody else's.
 	h.flushSession(s)

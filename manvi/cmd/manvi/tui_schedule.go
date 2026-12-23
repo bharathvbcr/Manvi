@@ -256,7 +256,7 @@ func (h *harnessHost) scheduleCreateCommand(ctx context.Context, sessionID strin
 	}
 	// Persist & flush current session log so sessions.sqlite has the latest state
 	// before the detached daemon resumes it.
-	if err := h.persist(s); err != nil {
+	if err := h.persist(s); err != nil { //nolint:contextcheck // the queued save outlives this command and must not be canceled with it
 		return fmt.Errorf("persist session before scheduling: %w", err)
 	}
 	h.flushSession(s)
