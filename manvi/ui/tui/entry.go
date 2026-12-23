@@ -1952,15 +1952,17 @@ func expandTabs(s string) string {
 	}
 	var b strings.Builder
 	col := 0
-	for _, r := range s {
-		if r == '\t' {
+	for rest := s; rest != ""; {
+		var cluster string
+		cluster, rest = render.NextGrapheme(rest)
+		if cluster == "\t" {
 			n := 4 - col%4
 			b.WriteString("    "[:n])
 			col += n
 			continue
 		}
-		b.WriteRune(r)
-		col += render.RuneWidth(r)
+		b.WriteString(cluster)
+		col += render.StringWidth(cluster)
 	}
 	return b.String()
 }

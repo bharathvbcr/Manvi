@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -2229,7 +2231,9 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 	}
 
 	if th.Graphics != render.GraphicsNone && th.Profile != render.NoColor {
-		for eIdx, firstY := range entryStartScreenY {
+		// In entry order, so the same frame always emits the same bytes.
+		for _, eIdx := range slices.Sorted(maps.Keys(entryStartScreenY)) {
+			firstY := entryStartScreenY[eIdx]
 			if eIdx < 0 || eIdx >= len(s.entries) {
 				continue
 			}

@@ -563,13 +563,19 @@ func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
 			a.setNotice("/queue edit — draft kept; press esc to clear", StatusWarn)
 			return nil
 		}
-		next, ok := v.PopNextQueued()
+		next, images, ok := v.DequeueContent()
 		if !ok {
 			a.setNotice("queue is empty", StatusInfo)
 			return nil
 		}
 		v.Focus = CtxPrompt
 		v.Prompt.SetValue(next)
+		for _, img := range images {
+			if _, err := v.Prompt.InsertImage(ui.ImageAttachment{MediaType: img.MediaType, Data: img.Data}); err != nil {
+				a.setNotice("/queue edit: an attached image was dropped: "+err.Error(), StatusWarn)
+				return nil
+			}
+		}
 		a.setNotice("loaded next queued prompt into composer", StatusInfo)
 		return nil
 
