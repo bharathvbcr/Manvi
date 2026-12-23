@@ -181,7 +181,7 @@ func TestWrapContainerCommandNoSecretsOnArgvAndCleanup(t *testing.T) {
 	if err := execfiletest.WriteFile(fakeBridge, []byte("#!/bin/sh\n")); err != nil {
 		t.Fatal(err)
 	}
-	containerProxyBridgeResolver = func(_ context.Context, _ string) (string, error) {
+	containerProxyBridgeResolver = func(context.Context, string, ...string) (string, error) {
 		return fakeBridge, nil
 	}
 

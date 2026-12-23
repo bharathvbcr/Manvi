@@ -258,7 +258,7 @@ func TestResolveContainerProxyBridgeBinaryAliasAndPrecedence(t *testing.T) {
 		}
 	})
 
-	t.Run("MANVI_PROXY_BRIDGE_BINARY takes precedence over MANVI_PROXY_BRIDGE_BIN", func(t *testing.T) {
+	t.Run("both variables may name the same file, never two", func(t *testing.T) {
 		dir := t.TempDir()
 		canonical, _ := writeFakeELF64(t, dir, "bridge-canonical", elf.EM_X86_64, false)
 		alias, _ := writeFakeELF64(t, dir, "bridge-alias", elf.EM_X86_64, false)
@@ -266,9 +266,16 @@ func TestResolveContainerProxyBridgeBinaryAliasAndPrecedence(t *testing.T) {
 		t.Setenv(proxyBridgeAliasEnvVar, alias)
 		t.Setenv(proxyBridgeSHA256EnvVar, "")
 
+		_, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64")
+		if err == nil || !strings.Contains(err.Error(), canonical) || !strings.Contains(err.Error(), alias) ||
+			!strings.Contains(err.Error(), proxyBridgeEnvVar+" ") || !strings.Contains(err.Error(), proxyBridgeAliasEnvVar+" ") {
+			t.Fatalf("two different files: err=%v, want a refusal naming both variables and both paths", err)
+		}
+
+		t.Setenv(proxyBridgeAliasEnvVar, dir+"/./bridge-canonical")
 		got, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64")
 		if err != nil || got != canonical {
-			t.Fatalf("canonical should win over alias: got=%q err=%v", got, err)
+			t.Fatalf("the same file twice: got=%q err=%v", got, err)
 		}
 	})
 
@@ -334,4 +341,47 @@ func TestResolveContainerProxyBridgeBinaryWaylodeBinDir(t *testing.T) {
 			t.Fatalf("relative WAYLODE_BIN_DIR must produce no candidates, got %v", cands)
 		}
 	})
+}
+
+// The agent can write its workspace, so a variable that points in there would
+// let it choose the program that carries its own traffic out of the sandbox.
+func TestResolveContainerProxyBridgeBinaryRefusesTheWorkspace(t *testing.T) {
+	workspace, outside := t.TempDir(), t.TempDir()
+	const name = "manvi-proxy-bridge-linux-amd64"
+	inside, digest := writeFakeELF64(t, workspace, name, elf.EM_X86_64, false)
+	good, _ := writeFakeELF64(t, outside, name, elf.EM_X86_64, false)
+	link := filepath.Join(outside, "link")
+	if err := os.Symlink(inside, link); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(outside, "linkdir")
+	if err := os.Symlink(workspace, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, env, value string }{
+		{"canonical", proxyBridgeEnvVar, inside},
+		{"alias", proxyBridgeAliasEnvVar, inside},
+		{"suite directory", waylodeBinDirEnvVar, workspace},
+		{"link into the workspace", proxyBridgeAliasEnvVar, link},
+		{"suite directory linked into the workspace", waylodeBinDirEnvVar, linkDir},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, env := range []string{proxyBridgeEnvVar, proxyBridgeAliasEnvVar, waylodeBinDirEnvVar} {
+				t.Setenv(env, "")
+			}
+			t.Setenv(tc.env, tc.value)
+			t.Setenv(proxyBridgeSHA256EnvVar, digest)
+			got, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64", "", workspace)
+			if err == nil || !strings.Contains(err.Error(), tc.env) || !strings.Contains(err.Error(), workspace) {
+				t.Errorf("got=%q err=%v, want a refusal naming %s and the workspace", got, err, tc.env)
+			}
+		})
+	}
+	t.Setenv(proxyBridgeSHA256EnvVar, "")
+	t.Setenv(waylodeBinDirEnvVar, "")
+	t.Setenv(proxyBridgeAliasEnvVar, "")
+	t.Setenv(proxyBridgeEnvVar, good)
+	if got, err := resolveContainerProxyBridgeBinary(context.Background(), "amd64", workspace); err != nil || got != good {
+		t.Errorf("outside the workspace: got=%q err=%v", got, err)
+	}
 }
