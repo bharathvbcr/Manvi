@@ -575,10 +575,50 @@ func TestInterruptedThinkingIsNotCalledOmitted(t *testing.T) {
 	if got := thoughtPlaceholder(s.Entries()[0]); got == "" || strings.Contains(got, "omitted") {
 		t.Errorf("placeholder = %q, want one that does not blame the provider", got)
 	}
+}
 
-	// The next turn's thought is a step of its own, whatever state it opens with.
-	s.Append(ui.Event{Kind: ui.KindReasoning, ReasoningState: ui.ReasoningOmitted})
-	if got := len(thoughtsOf(s.Entries())); got != 2 {
-		t.Errorf("steps = %d, want 2", got)
+// Rows of other work can come between a block's start and what it held. The
+// thought is still one step, and what is said about it stays true.
+func TestThoughtInterruptedByAnotherRowStaysOneStep(t *testing.T) {
+	started := ui.Event{Kind: ui.KindReasoning, ReasoningState: ui.ReasoningStarted}
+	omitted := ui.Event{Kind: ui.KindReasoning, ReasoningState: ui.ReasoningOmitted}
+	notice := ui.Event{Kind: ui.KindNotice, Text: "index refreshed"}
+	helper := ui.Event{Kind: ui.KindToolStart, Agent: "helper", CallID: "c", Tool: "read_file"}
+	text := func(s string) ui.Event { return ui.Event{Kind: ui.KindReasoning, Text: s} }
+	for _, tc := range []struct {
+		name        string
+		events      []ui.Event
+		text        string
+		placeholder string
+	}{
+		{"nothing came", []ui.Event{started, notice, omitted}, "", "Thinking trace omitted by provider."},
+		{"nothing came, a helper worked", []ui.Event{started, helper, notice, omitted}, "", "Thinking trace omitted by provider."},
+		{"the text came after", []ui.Event{started, notice, text("Checking the diff.")}, "Checking the diff.", ""},
+		{"an omitted after the text", []ui.Event{started, text("Checking the diff."), notice, omitted}, "Checking the diff.", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewScrollback()
+			s.Append(ui.Event{Kind: ui.KindTurnStart, Text: "go"})
+			for _, ev := range tc.events {
+				s.Append(ev)
+			}
+			s.Append(ui.Event{Kind: ui.KindText, Text: "Done."})
+			thoughts := thoughtsOf(s.Entries())
+			if len(thoughts) != 1 {
+				t.Fatalf("steps = %d, want 1", len(thoughts))
+			}
+			if got := thoughts[0]; got.text() != tc.text || thoughtPlaceholder(got) != tc.placeholder {
+				t.Errorf("step = %q / %q, want %q / %q", got.text(), thoughtPlaceholder(got), tc.text, tc.placeholder)
+			}
+		})
+	}
+
+	// An earlier turn's thought that was cut off is not this one.
+	s := NewScrollback()
+	s.Append(started)
+	s.Append(ui.Event{Kind: ui.KindTurnStart, Text: "again"})
+	s.Append(omitted)
+	if got := thoughtPlaceholder(s.Entries()[0]); strings.Contains(got, "omitted") {
+		t.Errorf("an earlier turn's thought became %q", got)
 	}
 }

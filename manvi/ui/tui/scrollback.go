@@ -341,6 +341,13 @@ func (s *Scrollback) Append(ev ui.Event) {
 		}
 	}
 
+	if ev.Kind == ui.KindReasoning && ev.ReasoningState != ui.ReasoningStarted && ev.ReasoningState != ui.ReasoningRedacted {
+		s.resolveStartedThought(ev)
+		if ev.ReasoningState == ui.ReasoningOmitted {
+			return
+		}
+	}
+
 	// Only the last entry grows, so whatever was last has stopped.
 	s.settleLastAt(ev.At)
 	if ev.DiscardsPartial {
@@ -606,6 +613,31 @@ func canCoalesceStream(last *Entry, ev ui.Event) bool {
 	default:
 		// A new started or redacted block opens a distinct reasoning step.
 		return false
+	}
+}
+
+// resolveStartedThought says what became of a thought that opened without text
+// and was then followed by rows of other work: ev belongs to it, but can no
+// longer join it. Either it held nothing, or its text is about to get an entry
+// of its own and the empty one is no step.
+func (s *Scrollback) resolveStartedThought(ev ui.Event) {
+	for i := len(s.entries) - 1; i >= 0; i-- {
+		e := s.entries[i]
+		if e.Event.Kind == ui.KindTurnStart {
+			return
+		}
+		if e.Event.Kind != ui.KindReasoning || e.Event.Agent != ev.Agent {
+			continue
+		}
+		if !e.discarded && e.Body.Len() == 0 && e.Event.ReasoningState == ui.ReasoningStarted {
+			e.Event.ReasoningState = ev.ReasoningState
+			if ev.At.After(e.until) {
+				e.until = ev.At
+			}
+			e.Invalidate()
+			s.changed(i)
+		}
+		return
 	}
 }
 
