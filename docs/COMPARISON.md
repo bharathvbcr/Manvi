@@ -21,6 +21,8 @@ For a named, version-pinned, source-cited capability matrix comparing **Manvi** 
 - **Raw data:** [report.md](../bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/report.md) · [summary.json](../bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/summary.json)
 - **Pass rates:** manvi=0/2 (0.0%), aider=2/2 (100.0%), opencode=0/2 (0.0%), pi=0/2 (0.0%)
 - **Timeouts:** 2/8 episodes timed out (exit_code 124: opencode=2)
+- **Ended by an error:** manvi 2/2 episodes ended as loop_error at 280.00 s. These runs did not finish their work and are not in the timeout count, so their wall time is where they stopped, not the time to an answer.
+- **tool_call_reliability** on classfix repeats the episode_wall seconds; it is not a second measurement. What the probe adds is the pass count.
 
 | Corpus | Stage | Aider (`0.86.2`) | MANVI (in-process) (`36a8d8182235`) | OpenCode (`1.19.6`) | Pi (`0.73.1`) |
 |---|---|---:|---:|---:|---:|
@@ -39,6 +41,7 @@ For a named, version-pinned, source-cited capability matrix comparing **Manvi** 
 - **Raw data:** [report.md](../bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/report.md) · [summary.json](../bench/published/20261219-local-qwen25-05b-manvi-vs-manvi-cli/summary.json)
 - **Pass rates:** manvi=0/4 (0.0%), manvi-cli=0/4 (0.0%)
 - **Timeouts:** 0/8
+- **Ended by an error:** manvi-cli 1/4 episodes ended as exit_error at 36.70 s. These runs did not finish their work and are not in the timeout count, so their wall time is where they stopped, not the time to an answer.
 
 > **Warning (degenerate verdict):** 0.0% pass rate across all arms. Treat wall-time medians as diagnostic only, not comparative accuracy.
 

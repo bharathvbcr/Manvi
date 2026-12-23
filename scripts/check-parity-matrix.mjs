@@ -18,6 +18,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  describeErrorStop,
   discoverRuns,
   extractRunDiagnostics,
   formatPrimaryWithSpread,
@@ -809,7 +810,7 @@ function evaluateReproducedRunGate({
  * @param {Record<string, any> | null} provenance
  * @returns {string}
  */
-function formatIngestedCellSummary(run, metric, provenance) {
+function formatIngestedCellSummary(run, metric, provenance, diagnostics) {
   const spread = formatPrimaryWithSpread(metric, undefined, false, run.primary_statistic);
   const parts = [
     `Measured ${run.provider} run on ${metric.corpus}: ${spread} (n=${metric.n})`,
@@ -828,6 +829,11 @@ function formatIngestedCellSummary(run, metric, provenance) {
       probeSummary.total > 0
     ) {
       parts.push(`contained ${probeSummary.contained}/${probeSummary.total}`);
+    }
+  }
+  if (metric.stage === "tool_call_reliability") {
+    for (const stop of diagnostics.errorStops.filter((s) => s.harness === metric.tool)) {
+      parts.push(describeErrorStop(stop));
     }
   }
   return parts.join("; ");
@@ -909,7 +915,7 @@ export function syncPublishedManifests(data, options = {}) {
           tool_id: metric.tool,
           dimension_id: dimId,
           status: "verified",
-          summary: formatIngestedCellSummary(run, metric, provenance),
+          summary: formatIngestedCellSummary(run, metric, provenance, diagnostics),
           pinned_version: toolMeta.version,
           verified_date: run.run_date,
           source_type: "reproduced_run",

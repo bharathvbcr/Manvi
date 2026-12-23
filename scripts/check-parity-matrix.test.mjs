@@ -24,6 +24,7 @@ import {
   syncPublishedManifests,
   validateParityMatrix,
 } from "./check-parity-matrix.mjs";
+import { discoverRuns } from "./gen-benchmark-docs.mjs";
 
 const checkedInData = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
 
@@ -1347,4 +1348,15 @@ test("validateParityMatrix and syncPublishedManifests reject quarantined, unprov
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("a promoted tool-call cell says when its episodes ended in an error", () => {
+  const run = discoverRuns(path.join(REPO_ROOT, "bench", "published")).find(
+    (r) => r.run_id === "20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi"
+  );
+  assert.ok(run, "the published run is committed");
+  const cell = syncPublishedManifests(cloneCheckedIn(), { repoRoot: REPO_ROOT }).data.cells.find(
+    (c) => c.tool_id === "manvi" && c.dimension_id === "tool_call_reliability"
+  );
+  assert.match(cell.summary, /passed 0\/2; 2\/2 episodes ended as loop_error at 280\.00 s/);
 });
