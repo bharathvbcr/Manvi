@@ -117,7 +117,7 @@ func (r *meteredSubAgentRunner) RunSubAgent(ctx context.Context, req devcouncil.
 	}
 
 	childLog := session.NewLog()
-	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
+	loop, err := harnessrun.NewTurnLoop(ctx, harnessrun.TurnFace{
 		MaxSteps: maxBenchSubAgentSteps,
 	}, harnessrun.TurnDeps{
 		Provider:        cfg.provider,

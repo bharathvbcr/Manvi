@@ -83,9 +83,6 @@ func createIsolatedStageDir() (string, error) {
 // symlink targeting a secret or out-of-tree path, and .git metadata. It fails
 // closed on any error and removes all staging directories before returning.
 func stageContainerWorkspace(ctx context.Context, spec ContainerSpec) (*stagedWorkspace, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("sandbox: staging container workspace: %w", err)
 	}

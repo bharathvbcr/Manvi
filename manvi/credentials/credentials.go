@@ -1235,10 +1235,22 @@ type scrubEntry struct {
 	unlocked []byte
 }
 
+// newLockedScrubEntry holds a frozen buffer for as long as the entry is
+// reachable. memguard keeps every buffer in a global list, so without the
+// cleanup a scrubber dropped without Close kept its pages locked for the life
+// of the process, and RLIMIT_MEMLOCK (8 MiB by default on Linux) ran out.
+func newLockedScrubEntry(buf *memguard.LockedBuffer) *scrubEntry {
+	e := &scrubEntry{locked: buf}
+	runtime.AddCleanup(e, func(b *memguard.LockedBuffer) { b.Destroy() }, buf)
+	return e
+}
+
 func (e *scrubEntry) equalTo(raw []byte) bool {
 	if e == nil {
 		return false
 	}
+	// The entry's cleanup frees the buffer, so the entry must outlive the read.
+	defer runtime.KeepAlive(e)
 	if e.unlocked != nil {
 		return subtle.ConstantTimeCompare(e.unlocked, raw) == 1
 	}
@@ -1249,6 +1261,7 @@ func (e *scrubEntry) Size() int {
 	if e == nil {
 		return 0
 	}
+	defer runtime.KeepAlive(e)
 	if e.unlocked != nil {
 		return len(e.unlocked)
 	}
@@ -1258,6 +1271,9 @@ func (e *scrubEntry) Size() int {
 	return 0
 }
 
+// String returns the watched value. For a locked entry the string points into
+// the locked page, so the caller must keep the entry reachable (see Clean) until
+// it has finished with the string.
 func (e *scrubEntry) String() string {
 	if e == nil {
 		return ""
@@ -1369,7 +1385,7 @@ func (s *Scrubber) Watch(secret Secret) {
 		} else {
 			buf.Copy(raw)
 			buf.Freeze()
-			entry = &scrubEntry{locked: buf}
+			entry = newLockedScrubEntry(buf)
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -1573,6 +1589,9 @@ func (s *Scrubber) Clean(text string) string {
 		}
 		text = strings.ReplaceAll(text, needle, Redacted)
 	}
+	// Each needle points into its entry's locked page, which is freed once the
+	// entry is unreachable.
+	runtime.KeepAlive(values)
 	return text
 }
 

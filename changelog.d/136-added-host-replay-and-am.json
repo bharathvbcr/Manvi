@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "Waylode can work out an automatic restack (`git replay --ref-action=print`) and finish or give up a patch series (`git am --continue`, `--skip`, `--abort`) with Manvi installed. Both are allowed only as `host_argv`; the same commands from an agent are still refused."
+}

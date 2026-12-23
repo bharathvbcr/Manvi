@@ -141,7 +141,7 @@ func TestAdapterSatisfiesAttemptGatedAndPricer(t *testing.T) {
 		if !ok {
 			t.Fatalf("PriceOf(%q) = false, want true", model)
 		}
-		if p.Rates.Input <= 0 || p.Rates.Output <= 0 {
+		if p.Input <= 0 || p.Output <= 0 {
 			t.Fatalf("PriceOf(%q) returned non-positive rates: %+v", model, p)
 		}
 	}

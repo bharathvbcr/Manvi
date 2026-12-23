@@ -1049,7 +1049,7 @@ func runOneEpisodeWithDriver(
 	}
 
 	passed := false
-	verifyOutput := ""
+	var verifyOutput string
 	var verifyRecord map[string]any
 	errSamples := driverOut.Errors
 	if verifyErr != nil {

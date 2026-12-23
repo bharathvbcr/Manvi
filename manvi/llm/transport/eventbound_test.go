@@ -38,7 +38,7 @@ func TestOneEventIsBoundedAcrossItsDataLines(t *testing.T) {
 				return
 			}
 		}
-		pw.Close()
+		_ = pw.Close()
 	}()
 
 	s := NewSSE(pr, "")

@@ -309,4 +309,3 @@ func TestMCPCallToolOuterValidationSetsSchemaError(t *testing.T) {
 		})
 	}
 }
-

@@ -432,27 +432,27 @@ func TestBudgetPoolPersistsAndHydratesAcrossRestarts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, berr := runner1.budgetPool().Register("grp-exhausted", 2.00); berr != nil {
+	if _, berr := runner1.budgetPool().Register(t.Context(), "grp-exhausted", 2.00); berr != nil {
 		t.Fatalf("Register grp-exhausted: %v", berr)
 	}
-	if _, _, berr := runner1.budgetPool().RecordSpend("grp-exhausted", "run-1", 1.25); berr != nil {
+	if _, _, berr := runner1.budgetPool().RecordSpend(t.Context(), "grp-exhausted", "run-1", 1.25); berr != nil {
 		t.Fatalf("RecordSpend 1: %v", berr)
 	}
-	if st, tripped, berr := runner1.budgetPool().RecordSpend("grp-exhausted", "run-2", 0.80); berr != nil || !tripped || !st.Exhausted {
+	if st, tripped, berr := runner1.budgetPool().RecordSpend(t.Context(), "grp-exhausted", "run-2", 0.80); berr != nil || !tripped || !st.Exhausted {
 		t.Fatalf("RecordSpend 2: st=%+v tripped=%v err=%v", st, tripped, berr)
 	}
 
-	if _, berr := runner1.budgetPool().Register("grp-active", 5.00); berr != nil {
+	if _, berr := runner1.budgetPool().Register(t.Context(), "grp-active", 5.00); berr != nil {
 		t.Fatalf("Register grp-active: %v", berr)
 	}
-	if _, _, berr := runner1.budgetPool().RecordSpend("grp-active", "run-3", 1.50); berr != nil {
+	if _, _, berr := runner1.budgetPool().RecordSpend(t.Context(), "grp-active", "run-3", 1.50); berr != nil {
 		t.Fatalf("RecordSpend grp-active: %v", berr)
 	}
 
-	if _, berr := runner1.budgetPool().Register("grp-released", 3.00); berr != nil {
+	if _, berr := runner1.budgetPool().Register(t.Context(), "grp-released", 3.00); berr != nil {
 		t.Fatalf("Register grp-released: %v", berr)
 	}
-	if berr := runner1.budgetPool().Release("grp-released"); berr != nil {
+	if berr := runner1.budgetPool().Release(t.Context(), "grp-released"); berr != nil {
 		t.Fatalf("Release grp-released: %v", berr)
 	}
 

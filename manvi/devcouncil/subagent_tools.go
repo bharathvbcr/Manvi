@@ -1257,7 +1257,7 @@ type SubAgentAdmitter interface {
 	// first request is expected to reserve against it, in the order given. A
 	// child the cap does not meter reserves zero; a nil Budget means none of
 	// them is metered. An error refuses the whole fan-out.
-	AdmitSubAgents(reqs []SubAgentRequest) (agents.Budget, []int64, error)
+	AdmitSubAgents(ctx context.Context, reqs []SubAgentRequest) (agents.Budget, []int64, error)
 }
 
 // spawnRequest is one entry of devcouncil_spawn_subagents' tasks array.
@@ -1595,7 +1595,7 @@ func (r *Registry) runFanout(ctx context.Context, bounds agents.Bounds, f fanout
 		tasks = append(tasks, f.task(i, req))
 	}
 	if admitter, ok := f.runner.(SubAgentAdmitter); ok {
-		budget, reserves, err := admitter.AdmitSubAgents(f.requests)
+		budget, reserves, err := admitter.AdmitSubAgents(ctx, f.requests)
 		if err != nil {
 			return tools.Errorf("%s: the children could not be admitted against the spend cap, so none was started: %v",
 				f.runFailure, err)

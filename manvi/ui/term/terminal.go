@@ -15,10 +15,10 @@ package term
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -382,11 +382,11 @@ func (t *Terminal) restoreLocked() error {
 func (t *Terminal) Size() (int, int) {
 	w, h, err := size(t.out.Fd())
 	if err != nil || w <= 0 || h <= 0 {
-		if env := os.Getenv("COLUMNS"); env != "" {
-			fmt.Sscanf(env, "%d", &w)
+		if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("COLUMNS"))); err == nil {
+			w = n
 		}
-		if env := os.Getenv("LINES"); env != "" {
-			fmt.Sscanf(env, "%d", &h)
+		if n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("LINES"))); err == nil {
+			h = n
 		}
 	}
 	if w <= 0 {

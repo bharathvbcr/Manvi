@@ -735,7 +735,7 @@ func TestExternalHarnessLocalResidencyLeaseAndVersionAttestation(t *testing.T) {
 		var ran []string
 		tmp := t.TempDir()
 		resultsDir := filepath.Join(tmp, "results")
-		if err := os.MkdirAll(resultsDir, 0o755); err != nil {
+		if err := os.MkdirAll(resultsDir, 0o750); err != nil {
 			t.Fatal(err)
 		}
 		otherPID := os.Getppid()

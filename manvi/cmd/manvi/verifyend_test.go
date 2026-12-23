@@ -203,7 +203,7 @@ func TestNewTurnLoopArmsTheLoopOnlyWhenACheckIsAttached(t *testing.T) {
 			if tc.attached {
 				face.check = &sensor{native: v, log: log}
 			}
-			loop, err := newTurnLoop(face, turnDeps{
+			loop, err := newTurnLoop(t.Context(), face, turnDeps{
 				provider: replay.New(replay.Fixture{
 					Provider: "replay",
 					Capabilities: []llm.Capability{{

@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "A credential scrubber that is dropped without being closed gives its locked memory back, and running out of locked memory now frees unused credentials before a new one is refused. On Linux, where the default limit is 8 MiB, a long session could reach the limit with credentials nothing used any more."
+}

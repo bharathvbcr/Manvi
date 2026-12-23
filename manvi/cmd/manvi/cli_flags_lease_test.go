@@ -12,6 +12,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 func TestParseInterleavedFlags(t *testing.T) {
@@ -242,7 +243,7 @@ done
 printf '{"ok":false,"error":"unexpected command"}\n'
 exit 1
 `
-	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+	if err := execfiletest.WriteFile(stub, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	if argsLog != "" {

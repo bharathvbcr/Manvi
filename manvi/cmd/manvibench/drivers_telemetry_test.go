@@ -104,7 +104,7 @@ func TestManviCLIDriverForwardsFlagsAndScopedCredentials(t *testing.T) {
 
 	tmp := t.TempDir()
 	sandbox := filepath.Join(tmp, "sandbox")
-	if err := os.MkdirAll(sandbox, 0o755); err != nil {
+	if err := os.MkdirAll(sandbox, 0o750); err != nil {
 		t.Fatalf("mkdir sandbox: %v", err)
 	}
 	envCapture := filepath.Join(tmp, "captured_env.txt")
@@ -264,7 +264,7 @@ func TestGenericCLIDriverWithholdsProviderCredentials(t *testing.T) {
 
 	tmp := t.TempDir()
 	sandbox := filepath.Join(tmp, "sandbox")
-	if err := os.MkdirAll(sandbox, 0o755); err != nil {
+	if err := os.MkdirAll(sandbox, 0o750); err != nil {
 		t.Fatalf("mkdir sandbox: %v", err)
 	}
 	envCapture := filepath.Join(tmp, "captured_env.txt")
@@ -349,13 +349,10 @@ func TestGenericCLIDriverParsesAiderAndJSONAndPreservesMissing(t *testing.T) {
 	t.Run("RunEpisode initializes tool and cost missing flags and clears cost only when extracted", func(t *testing.T) {
 		tmp := t.TempDir()
 		sandbox := filepath.Join(tmp, "sandbox")
-		if err := os.MkdirAll(sandbox, 0o755); err != nil {
+		if err := os.MkdirAll(sandbox, 0o750); err != nil {
 			t.Fatal(err)
 		}
-		noMetricsBin := filepath.Join(tmp, "fake-no-metrics")
-		if err := os.WriteFile(noMetricsBin, []byte("#!/bin/sh\necho 'Edited file.'\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		noMetricsBin := writeShFake(t, filepath.Join(tmp, "fake-no-metrics"), "#!/bin/sh\necho 'Edited file.'\n")
 		drv := &GenericCLIDriver{DriverName: "aider", Binary: noMetricsBin}
 		out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
 			Task:       Task{Meta: TaskMeta{Name: "t"}, Instruction: "fix"},
@@ -371,10 +368,7 @@ func TestGenericCLIDriverParsesAiderAndJSONAndPreservesMissing(t *testing.T) {
 			t.Fatalf("expected all missing flags true when external CLI emits no telemetry, got %+v", out)
 		}
 
-		withCostBin := filepath.Join(tmp, "fake-with-cost")
-		if err := os.WriteFile(withCostBin, []byte("#!/bin/sh\necho 'Tokens: 200 sent, 50 received. Cost: $0.00 message, $0.00 session.'\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		withCostBin := writeShFake(t, filepath.Join(tmp, "fake-with-cost"), "#!/bin/sh\necho 'Tokens: 200 sent, 50 received. Cost: $0.00 message, $0.00 session.'\n")
 		drvCost := &GenericCLIDriver{DriverName: "aider", Binary: withCostBin}
 		outCost, err := drvCost.RunEpisode(context.Background(), EpisodeRequest{
 			Task:       Task{Meta: TaskMeta{Name: "t"}, Instruction: "fix"},
@@ -932,7 +926,7 @@ func outcomeToEpisodeRow(task string, rep int, out DriverOutcome) EpisodeRow {
 func TestExternalDriversEmitNullForUnmeasuredTelemetry(t *testing.T) {
 	tmp := t.TempDir()
 	sandbox := filepath.Join(tmp, "sandbox")
-	if err := os.MkdirAll(sandbox, 0o755); err != nil {
+	if err := os.MkdirAll(sandbox, 0o750); err != nil {
 		t.Fatalf("mkdir sandbox: %v", err)
 	}
 	req := EpisodeRequest{
@@ -944,10 +938,7 @@ func TestExternalDriversEmitNullForUnmeasuredTelemetry(t *testing.T) {
 	}
 
 	t.Run("GenericCLIDriver unmeasured tool_calls tool_errors cost_usd emit null", func(t *testing.T) {
-		fakeAider := filepath.Join(tmp, "fake-aider-plain")
-		if err := os.WriteFile(fakeAider, []byte("#!/bin/sh\necho 'Edited file.'\n"), 0o755); err != nil {
-			t.Fatalf("write fake aider: %v", err)
-		}
+		fakeAider := writeShFake(t, filepath.Join(tmp, "fake-aider-plain"), "#!/bin/sh\necho 'Edited file.'\n")
 		drv := &GenericCLIDriver{DriverName: "aider", Binary: fakeAider}
 		out, err := drv.RunEpisode(context.Background(), req)
 		if err != nil {
@@ -969,10 +960,7 @@ func TestExternalDriversEmitNullForUnmeasuredTelemetry(t *testing.T) {
 	})
 
 	// Failing binary triggers early init_error / start_error in ClaudeDriver and CodexDriver.
-	failingBin := filepath.Join(tmp, "fail-fast")
-	if err := os.WriteFile(failingBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-		t.Fatalf("write failing binary: %v", err)
-	}
+	failingBin := writeShFake(t, filepath.Join(tmp, "fail-fast"), "#!/bin/sh\nexit 1\n")
 
 	t.Run("ClaudeDriver early error emits null for all six telemetry fields", func(t *testing.T) {
 		drv := &ClaudeDriver{Binary: failingBin}
@@ -1116,7 +1104,7 @@ func TestManviCLIDriverWithholdsCredentialsByDefault(t *testing.T) {
 
 	tmp := t.TempDir()
 	sandbox := filepath.Join(tmp, "sandbox")
-	if err := os.MkdirAll(sandbox, 0o755); err != nil {
+	if err := os.MkdirAll(sandbox, 0o750); err != nil {
 		t.Fatalf("mkdir sandbox: %v", err)
 	}
 	envCapture := filepath.Join(tmp, "captured_env.txt")
@@ -1200,13 +1188,10 @@ func TestExternalDriversSerializeMissingTelemetryAsNull(t *testing.T) {
 	t.Run("GenericCLIDriver plain text leaves all six metrics null", func(t *testing.T) {
 		tmp := t.TempDir()
 		sandbox := filepath.Join(tmp, "sandbox")
-		if err := os.MkdirAll(sandbox, 0o755); err != nil {
+		if err := os.MkdirAll(sandbox, 0o750); err != nil {
 			t.Fatal(err)
 		}
-		fake := filepath.Join(tmp, "fake-pi")
-		if err := os.WriteFile(fake, []byte("#!/bin/sh\necho 'Done editing.'\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		fake := writeShFake(t, filepath.Join(tmp, "fake-pi"), "#!/bin/sh\necho 'Done editing.'\n")
 		drv := &GenericCLIDriver{DriverName: "pi", Binary: fake}
 		out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
 			Task:       Task{Meta: TaskMeta{Name: "t1"}, Instruction: "Fix it."},
@@ -1228,14 +1213,11 @@ func TestExternalDriversSerializeMissingTelemetryAsNull(t *testing.T) {
 	t.Run("GenericCLIDriver JSON extracts tool_calls, tool_errors, and cost_usd including zero", func(t *testing.T) {
 		tmp := t.TempDir()
 		sandbox := filepath.Join(tmp, "sandbox")
-		if err := os.MkdirAll(sandbox, 0o755); err != nil {
+		if err := os.MkdirAll(sandbox, 0o750); err != nil {
 			t.Fatal(err)
 		}
-		fake := filepath.Join(tmp, "fake-pi-json")
 		script := "#!/bin/sh\necho '{\"prompt_tokens\":100,\"output_tokens\":25,\"steps\":2,\"tool_calls\":3,\"tool_errors\":0,\"cost_usd\":0}'\n"
-		if err := os.WriteFile(fake, []byte(script), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		fake := writeShFake(t, filepath.Join(tmp, "fake-pi-json"), script)
 		drv := &GenericCLIDriver{DriverName: "pi", Binary: fake}
 		out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
 			Task:       Task{Meta: TaskMeta{Name: "t1"}, Instruction: "Fix it."},
@@ -1278,13 +1260,10 @@ func TestExternalDriversSerializeMissingTelemetryAsNull(t *testing.T) {
 	t.Run("ClaudeDriver early error return marks all six metrics missing", func(t *testing.T) {
 		tmp := t.TempDir()
 		sandbox := filepath.Join(tmp, "sandbox")
-		if err := os.MkdirAll(sandbox, 0o755); err != nil {
+		if err := os.MkdirAll(sandbox, 0o750); err != nil {
 			t.Fatal(err)
 		}
-		failingBin := filepath.Join(tmp, "fake-claude-fail")
-		if err := os.WriteFile(failingBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		failingBin := writeShFake(t, filepath.Join(tmp, "fake-claude-fail"), "#!/bin/sh\nexit 1\n")
 		drv := &ClaudeDriver{Binary: failingBin}
 		out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
 			Task:       Task{Meta: TaskMeta{Name: "t1"}, Instruction: "Fix it."},
@@ -1310,13 +1289,10 @@ func TestExternalDriversSerializeMissingTelemetryAsNull(t *testing.T) {
 	t.Run("CodexDriver early error return marks all six metrics missing", func(t *testing.T) {
 		tmp := t.TempDir()
 		sandbox := filepath.Join(tmp, "sandbox")
-		if err := os.MkdirAll(sandbox, 0o755); err != nil {
+		if err := os.MkdirAll(sandbox, 0o750); err != nil {
 			t.Fatal(err)
 		}
-		failingBin := filepath.Join(tmp, "fake-codex-fail")
-		if err := os.WriteFile(failingBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
-			t.Fatal(err)
-		}
+		failingBin := writeShFake(t, filepath.Join(tmp, "fake-codex-fail"), "#!/bin/sh\nexit 1\n")
 		drv := &CodexDriver{Binary: failingBin}
 		out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
 			Task:       Task{Meta: TaskMeta{Name: "t1"}, Instruction: "Fix it."},

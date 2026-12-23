@@ -165,12 +165,14 @@ func (p *proxy) note(format string, args ...any) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	_, _ = fmt.Fprintf(p.capture, format, args...)
-	p.capture.Sync()
+	if err := p.capture.Sync(); err != nil {
+		log.Printf("capture not synced to disk: %v", err)
+	}
 }
 
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxProxyRequestBytes+1))
-	r.Body.Close()
+	_ = r.Body.Close()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return

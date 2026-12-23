@@ -154,7 +154,7 @@ func startMockMemguardServer(t *testing.T) *mockMemguardServer {
 	t.Helper()
 	dir := shortSocketDir(t, "manvi-mg-*")
 	sockPath := filepath.Join(dir, "memguard.sock")
-	ln, err := net.Listen("unix", sockPath)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sockPath)
 	if err != nil {
 		t.Fatal(err)
 	}

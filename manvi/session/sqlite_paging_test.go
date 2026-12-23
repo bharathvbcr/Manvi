@@ -251,7 +251,7 @@ func TestSQLiteConflictAndTamperDetection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		res, err := db.Exec(`
+		res, err := db.ExecContext(t.Context(), `
 			UPDATE events
 			SET data = CAST(REPLACE(CAST(data AS TEXT), 'original payload', 'tampered payload') AS BLOB)
 			WHERE session_id = ? AND type = ?`, id, string(ToolResult))

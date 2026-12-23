@@ -625,9 +625,7 @@ func prTraces(ctx context.Context, client DevmapClient, scope prDiffScope) (PRDe
 		part.Status = PRDevMapImpactFailed
 		part.Reason = truncateReviewText("traces could not be read for "+strings.Join(failures, "; "), maxPRImpactReasonBytes)
 	} else if len(failures) > 0 {
-		for _, f := range failures {
-			part.CoverageGaps = append(part.CoverageGaps, f)
-		}
+		part.CoverageGaps = append(part.CoverageGaps, failures...)
 	}
 	return part, out
 }
@@ -872,9 +870,7 @@ func prSuspects(ctx context.Context, b prReviewBlaster, root string, scope prDif
 		part.Status = PRDevMapImpactFailed
 		part.Reason = truncateReviewText("suspects could not be read for "+strings.Join(failures, "; "), maxPRImpactReasonBytes)
 	} else if len(failures) > 0 {
-		for _, f := range failures {
-			part.CoverageGaps = append(part.CoverageGaps, f)
-		}
+		part.CoverageGaps = append(part.CoverageGaps, failures...)
 	}
 	return part, out
 }
