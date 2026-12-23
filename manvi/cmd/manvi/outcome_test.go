@@ -261,6 +261,8 @@ func TestEveryOutcomeFieldIsClassified(t *testing.T) {
 		// degraded) so the Qualified notice carries its semantic classification
 		// without emitting a second line.
 		"QualifiedByKind": "Qualified",
+		// Adds to the Qualified notice that hard rules did not run.
+		"HardRulesOff": "Qualified",
 		// Names which cap fired; the MalformedExhausted notice says "consecutive" or
 		// "per-turn total" from it and has no meaning without that flag.
 		"MalformedExhaustedReason": "MalformedExhausted",
@@ -474,6 +476,32 @@ func TestOutcomeNoticesTagQualificationKind(t *testing.T) {
 			hard := tc.want == agent.QualificationHardRule
 			if got := strings.Contains(ns[0].Text, "1 went against a hard rule, which is never grantable"); got != hard {
 				t.Errorf("closing line names the hard rule = %t, want %t: %q", got, hard, ns[0].Text)
+			}
+		})
+	}
+}
+
+// With the hard rules off Manvi does not know whether one would have refused a
+// call, and the line after the turn says so.
+func TestOutcomeNoticeSaysHardRulesWereOff(t *testing.T) {
+	const all = "; hard rules were off, so Manvi did not check whether one would have refused these calls"
+	for _, tc := range []struct {
+		name string
+		o    agent.Outcome
+		want string
+	}{
+		{"every call", agent.Outcome{ToolCalls: 3, Qualified: 3, HardRulesOff: 3}, "3 of 3 tool call(s) were allowed but not on the rules alone" + all},
+		{"some calls", agent.Outcome{ToolCalls: 3, Qualified: 3, HardRulesOff: 2, QualifiedByKind: map[agent.QualificationKind]int{agent.QualificationHardRule: 1}},
+			"3 of 3 tool call(s) were allowed but not on the rules alone; 1 went against a hard rule, which is never grantable; hard rules were off for 2 of them, so Manvi did not check whether one would have refused those"},
+		{"hard rules on", agent.Outcome{ToolCalls: 3, Qualified: 1, QualifiedByKind: map[agent.QualificationKind]int{agent.QualificationPosture: 1}}, "1 of 3 tool call(s) were allowed but not on the rules alone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := outcomeNotices(tc.o, 500)
+			if len(ns) != 1 || ns[0].Text != tc.want {
+				t.Fatalf("notices = %+v, want %q", ns, tc.want)
+			}
+			if off := tc.o.HardRulesOff > 0; off && ns[0].QualificationKind == agent.QualificationPosture {
+				t.Error("counted as routine although hard rules were off")
 			}
 		})
 	}

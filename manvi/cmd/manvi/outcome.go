@@ -342,6 +342,13 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 		if hard := o.QualifiedByKind[agent.QualificationHardRule]; hard > 0 {
 			text += fmt.Sprintf("; %d went against a hard rule, which is never grantable", hard)
 		}
+		if o.HardRulesOff > 0 {
+			some, them := "", "these calls"
+			if o.HardRulesOff < o.Qualified {
+				some, them = fmt.Sprintf(" for %d of them", o.HardRulesOff), "those"
+			}
+			text += "; hard rules were off" + some + ", so Manvi did not check whether one would have refused " + them
+		}
 		out = append(out, outcomeNotice{
 			Text:              text,
 			QualificationKind: summaryQualificationKind(o),

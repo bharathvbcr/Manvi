@@ -1728,6 +1728,9 @@ type Outcome struct {
 	// (posture, grant, degraded) so downstream faces can distinguish standing
 	// posture demotions from human grants and unexpected degraded checks.
 	QualifiedByKind map[QualificationKind]int
+	// HardRulesOff is how many qualified calls ran while the hard rules were
+	// off, without one being known to object: nobody checked.
+	HardRulesOff int
 	// Repeated is how many calls were refused for being verbatim repeats. It is
 	// reported rather than folded into Denied: a policy refusal and a model
 	// going in circles are different problems with different fixes.
@@ -3067,6 +3070,9 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 					out.QualifiedByKind = make(map[QualificationKind]int)
 				}
 				out.QualifiedByKind[kind]++
+			}
+			if kind != QualificationHardRule && session.HardRulesOff(result.Degraded) {
+				out.HardRulesOff++
 			}
 			if _, err := l.appendEvent(session.PolicyQualified, session.QualificationData{
 				ToolCallID: id, Tool: name,

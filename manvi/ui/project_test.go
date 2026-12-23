@@ -561,11 +561,12 @@ func TestProjectPopulatesQualificationKindAndOmitemptyJSON(t *testing.T) {
 			want: QualificationHardRule,
 		},
 		{
-			name: "legacy yolo hard_rules.disabled only",
+			name: "legacy mode the user chose",
 			ev: record(t, session.PolicyQualified, session.QualificationData{
 				ToolCallID: "c2",
 				Tool:       "devcouncil_read_file",
-				Degraded:   []string{"policy.hard_rules.disabled"},
+				Severity:   "soft",
+				Demoted:    "policy.command.mode=advisory (harness.posture=dev/env)",
 			}),
 			want: QualificationPosture,
 		},

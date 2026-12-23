@@ -15,7 +15,8 @@ import (
 )
 
 // Every kind of qualified call, in every mode, on every face. Only a call
-// allowed by a mode the user chose may go without a reminder after the turn.
+// allowed by a mode the user chose, with the hard rules still running, may go
+// without a reminder after the turn.
 // What a hard rule objected to says "never grantable" everywhere.
 func TestEveryQualificationInEveryMode(t *testing.T) {
 	const never = "never grantable"
@@ -82,7 +83,7 @@ func TestEveryQualificationInEveryMode(t *testing.T) {
 					report := ui.Event{Kind: ui.KindReport, Text: "closing line", QualificationKind: events[0].QualificationKind}
 					s.Append(report)
 					hidden := !strings.Contains(strings.Join(renderAllRows(s, unicodeDark(), 100), "\n"), "closing line")
-					if want := call.soft && mode.chosen && verbosity == VerbosityQuiet; hidden != want {
+					if want := call.soft && mode.chosen && !mode.hardOff && verbosity == VerbosityQuiet; hidden != want {
 						t.Errorf("verbosity %d: closing line hidden = %t, want %t (kind %q)", verbosity, hidden, want, report.QualificationKind)
 					}
 				}
@@ -111,5 +112,16 @@ func TestEveryQualificationInEveryMode(t *testing.T) {
 				t.Errorf("banner does not name the mode %q:\n%s", mode.posture, got)
 			}
 		})
+	}
+}
+
+// The line after a turn can be long, and its end is what says that hard rules
+// were off: a narrow window must not cut it.
+func TestLineAfterTheTurnIsNotCut(t *testing.T) {
+	s := NewScrollback()
+	s.Append(ui.Event{Kind: ui.KindReport, Text: "5 of 5 tool call(s) were allowed but not on the rules alone; hard rules were off, so Manvi did not check whether one would have refused these calls"})
+	got := strings.Join(strings.Fields(strings.Join(renderAllRows(s, unicodeDark(), 60), " ")), " ")
+	if !strings.Contains(got, "would have refused these calls") {
+		t.Errorf("cut: %q", got)
 	}
 }

@@ -79,6 +79,10 @@ func TestOutcomeTracksQualifiedByKindAndPersistsOnSessionLog(t *testing.T) {
 		t.Fatalf("QualifiedByKind[degraded] = %d, want 1 (full map: %+v)", got, out.QualifiedByKind)
 	}
 
+	if out.HardRulesOff != 2 {
+		t.Errorf("HardRulesOff = %d, want 2: the granted and the degraded call; the hard rule is known", out.HardRulesOff)
+	}
+
 	gotKinds := map[llm.CallID]QualificationKind{}
 	for _, ev := range h.log.Events() {
 		if ev.Type != session.PolicyQualified {
