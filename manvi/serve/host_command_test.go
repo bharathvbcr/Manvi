@@ -91,6 +91,7 @@ func TestAHostCommandIsAllowedOnlyWhenMarked(t *testing.T) {
 		{"am", "--abort"},
 		{"am", "--continue"},
 		{"am", "--skip"},
+		{"stash", "clear"},
 	} {
 		p := marked(root, argv...)
 		d := judgeCommand(t, host, p)
@@ -109,7 +110,14 @@ func TestAMarkerThatDoesNotFitChangesNothing(t *testing.T) {
 	root := t.TempDir()
 	host := Options{HardRules: true, Posture: PostureHost}
 	for _, p := range []CommandCheckParams{
-		marked(root, "stash", "clear"),
+		marked(root, "stash", "clear", "stash@{0}"),
+		marked(root, "stash", "clear", "--"),
+		marked(root, "-c", "core.hooksPath=/dev/null", "stash", "clear"),
+		marked(root, "worktree", "move", "--force", "/tmp/x", "/tmp/y"),
+		marked(root, "worktree", "move", "/tmp/x"),
+		marked(root, "worktree", "move", "x", "y"),
+		marked(root, "worktree", "repair", "--relative-paths"),
+		marked(root, "worktree", "repair", "."),
 		marked(root, "replay", "--onto", hostTestOID, hostTestOID2+"..refs/heads/feat/x"),
 		marked(root, "replay", "--ref-action=print", "--contained", "--onto", hostTestOID, hostTestOID2+"..refs/heads/feat/x"),
 		marked(root, "am", "--quit"),
@@ -126,6 +134,10 @@ func TestAMarkerThatDoesNotFitChangesNothing(t *testing.T) {
 		{Command: "git stash create; rm -rf /", Root: root, HostArgv: []string{"git", "stash", "create"}},
 		{Command: "git stash create > .env", Root: root, HostArgv: []string{"git", "stash", "create"}},
 		{Command: "GIT_DIR=/x git stash create", Root: root, HostArgv: []string{"git", "stash", "create"}},
+		{Command: "GIT_DIR=/x git stash clear", Root: root, HostArgv: []string{"git", "stash", "clear"}},
+		{Command: "GIT_COMMON_DIR=/x git worktree repair", Root: root, HostArgv: []string{"git", "worktree", "repair"}},
+		{Command: "git stash clear; git stash clear", Root: root, HostArgv: []string{"git", "stash", "clear"}},
+		{Command: "git stash clear", HostArgv: []string{"git", "stash", "clear"}},
 		{Command: "sh -c 'git stash create'", Root: root, HostArgv: []string{"git", "stash", "create"}},
 		{Command: "git stash create", Root: root, HostArgv: []string{"git stash create"}},
 		{Command: "git stash create", HostArgv: []string{"git", "stash", "create"}},
@@ -134,6 +146,61 @@ func TestAMarkerThatDoesNotFitChangesNothing(t *testing.T) {
 		if got.Action != want.Action || got.Rule != want.Rule || got.Severity != want.Severity ||
 			got.Reason != want.Reason || got.Demoted != want.Demoted {
 			t.Errorf("%s: marked %+v, unmarked %+v", p.Command, got, want)
+		}
+	}
+}
+
+// A worktree is moved and repaired in a real repository, since what is on disk
+// decides. The line without the marker is refused whatever is there.
+func TestAHostMovesAndRepairsOnlyItsOwnWorktrees(t *testing.T) {
+	host := Options{HardRules: true, Posture: PostureHost}
+	repository := func() (root, linked string) {
+		base, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, linked = filepath.Join(base, "repo"), filepath.Join(base, "linked")
+		for _, args := range [][]string{
+			{"init", "-q", "-b", "main", root},
+			{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "x"},
+			{"-C", root, "worktree", "add", "-q", "--detach", linked},
+		} {
+			if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+				t.Fatalf("git %q: %v: %s", args, err, out)
+			}
+		}
+		return root, linked
+	}
+	root, linked := repository()
+	stranger, strangers := repository()
+	base := filepath.Dir(root)
+	free, there := filepath.Join(base, "moved"), filepath.Join(base, "there")
+	if err := os.Mkdir(there, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		argv    []string
+		allowed bool
+	}{
+		{[]string{"worktree", "move", linked, free}, true},
+		{[]string{"worktree", "repair"}, true},
+		{[]string{"worktree", "repair", linked}, true},
+		{[]string{"worktree", "move", root, free}, false},
+		{[]string{"worktree", "move", strangers, free}, false},
+		{[]string{"worktree", "move", linked, there}, false},
+		{[]string{"worktree", "move", linked, filepath.Join(root, ".git", "x")}, false},
+		{[]string{"worktree", "move", linked, filepath.Join(root, ".devcouncil", "x")}, false},
+		{[]string{"worktree", "repair", strangers}, false},
+		{[]string{"worktree", "repair", stranger}, false},
+		{[]string{"worktree", "repair", linked, strangers}, false},
+	} {
+		p := marked(root, tt.argv...)
+		d := judgeCommand(t, host, p)
+		if !strings.HasPrefix(d.Reason, "Host command (") || d.Blocked() == tt.allowed || d.Blocked() && d.Severity != policy.Hard {
+			t.Errorf("%s: marked: %+v, want allowed=%v", p.Command, d, tt.allowed)
+		}
+		if d := judgeCommand(t, host, unmarked(p)); d.Action != policy.Deny || d.Severity != policy.Hard {
+			t.Errorf("%s: unmarked: %+v", p.Command, d)
 		}
 	}
 }

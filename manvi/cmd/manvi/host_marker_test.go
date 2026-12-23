@@ -30,6 +30,7 @@ func TestCheckCannotClaimAHostCommand(t *testing.T) {
 	for _, command := range []string{
 		"git stash create", "git update-ref refs/heads/main HEAD",
 		"git push --force-with-lease --force-if-includes origin feature",
+		"git stash clear", "git worktree repair", "git worktree move /w/a /w/b",
 		"git worktree remove --force /w/a", "git rm -f -- ':(literal)src/a.go'",
 	} {
 		var out strings.Builder
