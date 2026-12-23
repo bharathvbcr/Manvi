@@ -348,15 +348,13 @@ func TestAdvW21FetchOfManyBranchesStaysAllowed(t *testing.T) {
 // type. A GIT_EDITOR or GIT_SEQUENCE_EDITOR assignment in the command text is
 // refused (the editor is a program git runs), and so is every subcommand outside
 // its closed allowlist: bisect, stash, worktree, gc, pack-refs and reflog among
-// those below. So the editors are set in the environment the shell tool
-// inherits instead of typed ahead of each command; the allowlisted operations
+// those below. The shell tool passes no GIT_EDITOR or EDITOR on to the command
+// either, so the fixture repository's own config names an editor that exits at
+// once: git would otherwise open vi, which waits forever on Windows. The allowlisted operations
 // are typed as before and must pass the ref guard; and the others must be
 // refused by the policy when typed, and must still pass the ref guard when they
 // run from a script, which the policy sees as one plain command.
 func TestAdvW21LegitimateGitOperationsStayAllowed(t *testing.T) {
-	t.Setenv("GIT_EDITOR", "true")
-	t.Setenv("EDITOR", "true")
-	t.Setenv("GIT_SEQUENCE_EDITOR", "true")
 	for _, linked := range []bool{false, true} {
 		name := "main_root"
 		if linked {
@@ -366,6 +364,8 @@ func TestAdvW21LegitimateGitOperationsStayAllowed(t *testing.T) {
 			f := shellCommitFixture(t, false)
 			root, tip := f.root, "main"
 			run(t, root, "commit", "-qm", "base")
+			run(t, root, "config", "core.editor", "true")
+			run(t, root, "config", "sequence.editor", "true")
 			if linked {
 				root = filepath.Join(filepath.Dir(f.root), "wt-adv-legit")
 				run(t, f.root, "worktree", "add", "-q", "-b", "lane", root)

@@ -406,6 +406,14 @@ func writePRGateSection(b *strings.Builder, r prgate.Report) {
 	}
 }
 
+// needsReview keeps the verdict from passing, for the reason why.
+func (v *PRReviewVerdict) needsReview(why string) {
+	if v.Recommendation == PRVerdictNoConcerns {
+		v.Recommendation = PRVerdictNeedsReview
+	}
+	v.DecidedBy = append(v.DecidedBy, why)
+}
+
 // prVerdict combines the gate, the reviewers and the review's own coverage.
 // The deterministic facts set a floor that no reviewer can lift: a check that
 // did not run counts against the pull request, never for it.

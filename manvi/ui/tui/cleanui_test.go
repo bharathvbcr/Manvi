@@ -868,7 +868,8 @@ func TestMarkdownConstructs(t *testing.T) {
 	eq("a numbered item keeps its number", text("12. twelfth item here", 14), []string{"12. twelfth", "    item here"})
 	eq("a quote takes a rule", text("> quoted words", 30), []string{"│ quoted words"})
 	eq("a rule", text("---", 10), []string{strings.Repeat("─", 10)})
-	eq("a fence draws no rows of its own", text("```go\nx := 1\n```", 30), []string{"│ x := 1"})
+	eq("a labeled fence draws a compact header row", text("```go\nx := 1\n```", 30), []string{"┌ go", "│ x := 1"})
+	eq("an unlabeled fence draws no header row", text("```\nx := 1\n```", 30), []string{"│ x := 1"})
 	eq("a long code line wraps", text("```\naaaa bbbb cccc dddd\n```", 12), []string{"│ aaaa bbbb", "│ cccc dddd"})
 	eq("a plus is prose", text("+ not a diff", 30), []string{"+ not a diff"})
 
@@ -877,10 +878,10 @@ func TestMarkdownConstructs(t *testing.T) {
 	if rows == nil {
 		t.Fatal("a diff fence drew no rows")
 	}
-	if len(rows) < 3 {
-		t.Fatalf("a diff fence drew %d rows, want 3", len(rows))
+	if len(rows) < 4 {
+		t.Fatalf("a diff fence drew %d rows, want 4", len(rows))
 	}
-	if rows[0][1].Style.Fg != th.Danger || rows[1][1].Style.Fg != th.Success || rows[2][1].Style.Fg == th.Success {
+	if rows[1][1].Style.Fg != th.Danger || rows[2][1].Style.Fg != th.Success || rows[3][1].Style.Fg == th.Success {
 		t.Errorf("a diff fence is not coloured as a diff: %+v", rows)
 	}
 	// Code is set apart by the rule in front of it, on the transcript's own
@@ -1215,9 +1216,9 @@ func TestTheFrameKeepsToItsPalette(t *testing.T) {
 
 		// A turn that has gone quiet, a search with matches, and a second
 		// session blocked on the operator.
-		a.Current().lastActivity = time.Now().Add(-time.Minute)
+		currentView(t, a).lastActivity = time.Now().Add(-time.Minute)
 		a.Current().SetBusy(true, "working")
-		a.Current().Scroll.SetSearch("the", th)
+		currentView(t, a).Scroll.SetSearch("the", th)
 		check("stalled, searching")
 		_ = a.AddSession("S2", "second")
 		a.Dispatch(ActionApprovalRequest{SessionID: "S2", Request: blockedRequest(true), Reply: make(chan ui.Decision, 1)})
@@ -1539,7 +1540,7 @@ func TestTheFooterKeepsWhatMatters(t *testing.T) {
 // a passing message at the top of the screen cannot cover it.
 func TestTheNotStrictRowSitsAboveTheComposer(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 	v.Status.Posture, v.Status.Grants = "strict", 1
 	const w, h = 100, 24
 	a.Dispatch(ActionResize{W: w, H: h})
@@ -1614,7 +1615,7 @@ func TestRoutineRowsShareOneQuietMark(t *testing.T) {
 func TestAShortTerminalKeepsTheNotStrictRow(t *testing.T) {
 	for _, h := range []int{2, 3, 4, 6, 10} {
 		a, _ := newTestApp()
-		a.Current().Status.Posture, a.Current().Status.Grants = "strict", 1
+		currentView(t, a).Status.Posture, currentView(t, a).Status.Grants = "strict", 1
 		a.Dispatch(ActionResize{W: 80, H: h})
 		rows := screen(a, 80, h)
 		if !strings.Contains(strings.Join(rows, "\n"), "not a strict run") {

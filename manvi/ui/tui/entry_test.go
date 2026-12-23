@@ -140,15 +140,20 @@ func TestSessionStartOmitsStaticQuickGuideAndEmptyScreenShowsIt(t *testing.T) {
 		t.Errorf("KindSessionStart must retain posture and model:\n%s", got)
 	}
 
-	// Empty-session guidance still advertises the quick commands and palette.
+	// Empty-session guidance shows valid shortcuts and omits session-only slash hints.
 	a := NewApp(Dark(), nil)
 	a.fx = false
 	buf := render.NewBuffer(100, 24)
 	a.Draw(buf)
 	empty := rectString(buf, render.Rect{X: 0, Y: 0, W: 100, H: 24})
-	for _, want := range []string{"Quick:", "/pull", "/push", "/issues", "/doctor", "/tools", "ctrl+p"} {
+	for _, want := range []string{"ctrl+n", "ctrl+p", "ctrl+q"} {
 		if !strings.Contains(empty, want) {
 			t.Errorf("empty-session guidance omitted %q:\n%s", want, empty)
+		}
+	}
+	for _, unwanted := range []string{"Quick:", "/pull", "/push", "/issues", "/doctor", "/tools"} {
+		if strings.Contains(empty, unwanted) {
+			t.Errorf("empty-session guidance must not render session-only hint %q:\n%s", unwanted, empty)
 		}
 	}
 }

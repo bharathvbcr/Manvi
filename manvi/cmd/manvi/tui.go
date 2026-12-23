@@ -26,6 +26,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -736,6 +737,8 @@ type harnessHost struct {
 	// event a command or a turn reports goes nowhere, so what the transcript
 	// would have said could not be asserted at all. Nil means ask the runner.
 	sinks func(sessionID string) ui.Sink
+	// workspaceRootOverride pins the workspace root in tests without chdir.
+	workspaceRootOverride string
 
 	// credOnce guards the two fields below, which are built on first use rather
 	// than in a constructor: a harnessHost assembled by a test sets only the
@@ -820,8 +823,8 @@ func (h *harnessHost) closeSessionStore() error {
 // implementations is a second surface to keep in step, and the two diverge on
 // the first fix applied to only one.
 func (h *harnessHost) Commands() []tui.CommandSpec {
-	specs := make([]tui.CommandSpec, len(hostSlashCommands))
-	for i, cmd := range hostSlashCommands {
+	specs := make([]tui.CommandSpec, len(hostSlashCommands()))
+	for i, cmd := range hostSlashCommands() {
 		specs[i] = cmd.spec
 	}
 	return specs
@@ -1386,11 +1389,11 @@ func (h *harnessHost) Cancel(string) {}
 // Files implements tui.FileCompleter, supplying workspace-relative file paths
 // for @-mention completion in the composer. Skips hidden/vendor/build trees
 // and bounds the walk so completion stays instantaneous on large repositories.
+//
+// The paths start at the workspace root, as the viewer and the agent's file
+// tools read them from there and not from where the session was started.
 func (h *harnessHost) Files(query string) []string {
-	root, err := os.Getwd()
-	if err != nil {
-		return nil //nolint:nilerr // file suggestions are best-effort: no working directory means no suggestions, and the prompt still works
-	}
+	root := h.workspaceRoot()
 	const maxFiles = 200
 	q := strings.ToLower(strings.TrimSpace(query))
 	var out []string
@@ -1419,6 +1422,133 @@ func (h *harnessHost) Files(query string) []string {
 		return nil
 	})
 	return out
+}
+
+func (h *harnessHost) workspaceRoot() string {
+	if h != nil && strings.TrimSpace(h.workspaceRootOverride) != "" {
+		return h.workspaceRootOverride
+	}
+	return projectRoot()
+}
+
+// ReadWorkspaceFile implements tui.FileReader, performing workspace-bounded,
+// symlink-safe, FIFO-safe, hardlink-safe, size-capped reads through treefile.
+func (h *harnessHost) ReadWorkspaceFile(reqPath string, maxBytes int64) (tui.FileReadResult, error) {
+	wsRoot := h.workspaceRoot()
+	if strings.TrimSpace(wsRoot) == "" {
+		return tui.FileReadResult{}, errors.New("workspace root is unavailable")
+	}
+	if maxBytes <= 0 {
+		maxBytes = tui.DefaultFileViewMaxBytes
+	}
+	raw := strings.TrimSpace(reqPath)
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return tui.FileReadResult{}, fmt.Errorf("%w: invalid file path", treefile.ErrRefused)
+	}
+
+	var rel string
+	if filepath.IsAbs(raw) {
+		r, err := filepath.Rel(wsRoot, raw)
+		if err != nil || r == "." || !filepath.IsLocal(r) {
+			return tui.FileReadResult{}, fmt.Errorf("%w: %q is outside the workspace", treefile.ErrRefused, raw)
+		}
+		rel = r
+	} else {
+		cleaned := filepath.Clean(filepath.FromSlash(raw))
+		if cleaned == "." || !filepath.IsLocal(cleaned) {
+			return tui.FileReadResult{}, fmt.Errorf("%w: %q leaves the workspace", treefile.ErrRefused, raw)
+		}
+		rel = cleaned
+	}
+
+	dir := filepath.Dir(rel)
+	leaf := filepath.Base(rel)
+	var (
+		parent *os.Root
+		err    error
+	)
+	if dir == "." {
+		parent, err = treefile.Open(wsRoot)
+	} else {
+		parent, err = treefile.OpenDir(wsRoot, dir, 0)
+	}
+	if err != nil {
+		return tui.FileReadResult{}, err
+	}
+	defer func() { _ = parent.Close() }()
+
+	data, totalSize, truncated, err := treefile.ReadPrefix(parent, leaf, treefile.ReadOptions{
+		Limit:      maxBytes,
+		SingleLink: true,
+	})
+	if err != nil {
+		return tui.FileReadResult{}, err
+	}
+
+	displayPath := filepath.ToSlash(rel)
+	if tui.IsBinarySample(data, truncated) {
+		return tui.FileReadResult{
+			Path:   displayPath,
+			Size:   totalSize,
+			Binary: true,
+		}, nil
+	}
+	return tui.FileReadResult{
+		Path:      displayPath,
+		Content:   string(data),
+		Size:      totalSize,
+		Truncated: truncated,
+	}, nil
+}
+
+// ReadArtifact implements tui.FileReader for DevCouncil artifacts, reading
+// through the existing artifact containment store.
+func (h *harnessHost) ReadArtifact(name string, maxBytes int64) (tui.FileReadResult, error) {
+	if maxBytes <= 0 {
+		maxBytes = tui.DefaultFileViewMaxBytes
+	}
+	store, err := newArtifactStoreFor(h.workspaceRoot())
+	if err != nil {
+		return tui.FileReadResult{}, err
+	}
+	art, err := store.Get(name)
+	if err != nil {
+		return tui.FileReadResult{}, err
+	}
+	raw := []byte(art.Content)
+	totalSize := int64(len(raw))
+	truncated := false
+	if totalSize > maxBytes {
+		raw = raw[:maxBytes]
+		truncated = true
+	}
+	meta := ""
+	if art.Revision > 0 {
+		meta = fmt.Sprintf("rev %d", art.Revision)
+	}
+	if summary := strings.TrimSpace(art.Metadata.Summary); summary != "" {
+		if meta != "" {
+			meta += " · "
+		}
+		meta += summary
+	}
+	if tui.IsBinarySample(raw, truncated) {
+		return tui.FileReadResult{
+			Path:         art.Name,
+			Size:         totalSize,
+			Binary:       true,
+			IsArtifact:   true,
+			ArtifactMeta: meta,
+		}, nil
+	}
+	return tui.FileReadResult{
+		Path:         art.Name,
+		Content:      string(raw),
+		Size:         totalSize,
+		Truncated:    truncated,
+		IsArtifact:   true,
+		ArtifactMeta: meta,
+	}, nil
 }
 
 // Command runs a harness command, with its output going to the session's
@@ -1508,318 +1638,320 @@ type hostSlashCommand struct {
 // hostSlashCommands is the single ordered source of truth for host-handled TUI
 // slash commands. UI-local commands (help, clear, quit, etc.) live solely in
 // manvi/ui/tui's uiCommands table.
-var hostSlashCommands = []hostSlashCommand{
-	{
-		spec: tui.CommandSpec{
-			Name:      "doctor",
-			Args:      clidocs.FormatCommandArgs("doctor"),
-			ArgPolicy: tui.ArgsNone,
-			Summary:   "check config, store, and gates",
-			Detail:    "Inspect configuration, store reachability, and weakened gates.",
+var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
+	return []hostSlashCommand{
+		{
+			spec: tui.CommandSpec{
+				Name:      "doctor",
+				Args:      clidocs.FormatCommandArgs("doctor"),
+				ArgPolicy: tui.ArgsNone,
+				Summary:   "check config, store, and gates",
+				Detail:    "Inspect configuration, store reachability, and weakened gates.",
+			},
+			handler: func(ctx context.Context, env commandEnv, _ []string) (string, error) {
+				return "", doctor(ctx, env.out, env.host.reg)
+			},
 		},
-		handler: func(ctx context.Context, env commandEnv, _ []string) (string, error) {
-			return "", doctor(ctx, env.out, env.host.reg)
+		{
+			spec: tui.CommandSpec{
+				Name:      "compact",
+				ArgPolicy: tui.ArgsNone,
+				Summary:   "summarize conversation, free context",
+				Detail:    "Have the model summarize the conversation and continue from the summary. The transcript on screen stays.",
+				Mutating:  true,
+			},
+			handler: func(ctx context.Context, env commandEnv, _ []string) (string, error) {
+				return "", env.host.compactCommand(ctx, env.session, env.sessionID, env.out)
+			},
 		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:      "compact",
-			ArgPolicy: tui.ArgsNone,
-			Summary:   "summarize conversation, free context",
-			Detail:    "Have the model summarize the conversation and continue from the summary. The transcript on screen stays.",
-			Mutating:  true,
+		{
+			spec: tui.CommandSpec{
+				Name:    "flags",
+				Args:    clidocs.FormatCommandArgs("flags"),
+				Summary: "inspect or change harness settings",
+				Detail:  "List settings, their values, where each came from, and how to move one.",
+			},
+			handler: func(_ context.Context, env commandEnv, args []string) (string, error) {
+				if err := env.host.refuseFlagMoveDuringATurn(env.sessionID, args); err != nil {
+					return "", err
+				}
+				return flagsCommand(env.out, env.host.reg, args, surfaceSession)
+			},
 		},
-		handler: func(ctx context.Context, env commandEnv, _ []string) (string, error) {
-			return "", env.host.compactCommand(ctx, env.session, env.sessionID, env.out)
+		{
+			spec: tui.CommandSpec{
+				Name:      "providers",
+				Args:      clidocs.FormatCommandArgs("providers"),
+				ArgPolicy: tui.ArgsNone,
+				Summary:   "list model providers and status",
+				Detail:    "Show model backends and whether each one is usable.",
+			},
+			handler: func(ctx context.Context, env commandEnv, _ []string) (string, error) {
+				return "", showProviders(ctx, env.out, env.host.reg)
+			},
 		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:    "flags",
-			Args:    clidocs.FormatCommandArgs("flags"),
-			Summary: "inspect or change harness settings",
-			Detail:  "List settings, their values, where each came from, and how to move one.",
+		{
+			spec: tui.CommandSpec{
+				Name:      "agents",
+				Args:      clidocs.FormatCommandArgs("agents"),
+				ArgPolicy: tui.ArgsNone,
+				Summary:   "show sub-agent roles and tiers",
+				Detail:    "Show sub-agent roles, the tier each runs on, and that tier's model.",
+			},
+			handler: func(_ context.Context, env commandEnv, _ []string) (string, error) {
+				return "", showAgents(env.out, env.host.reg)
+			},
 		},
-		handler: func(_ context.Context, env commandEnv, args []string) (string, error) {
-			if err := env.host.refuseFlagMoveDuringATurn(env.sessionID, args); err != nil {
-				return "", err
-			}
-			return flagsCommand(env.out, env.host.reg, args, surfaceSession)
+		{
+			spec: tui.CommandSpec{
+				Name:    "budget",
+				Args:    clidocs.FormatCommandArgs("budget"),
+				Summary: "show hosted provider spend vs budget",
+				Detail:  "Show hosted provider spend against MANVI_BUDGET_DAILY_USD and MANVI_BUDGET_RUN_USD.",
+			},
+			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
+				return "", budgetCommand(ctx, env.out, args)
+			},
 		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:      "providers",
-			Args:      clidocs.FormatCommandArgs("providers"),
-			ArgPolicy: tui.ArgsNone,
-			Summary:   "list model providers and status",
-			Detail:    "Show model backends and whether each one is usable.",
+		{
+			spec: tui.CommandSpec{
+				Name:    "local",
+				Args:    clidocs.FormatCommandArgs("local"),
+				Summary: "find local model servers",
+				Detail:  "Discover local model servers and what models they serve.",
+			},
+			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
+				return "", showLocal(ctx, env.out, env.host.reg, args)
+			},
 		},
-		handler: func(ctx context.Context, env commandEnv, _ []string) (string, error) {
-			return "", showProviders(ctx, env.out, env.host.reg)
+		{
+			spec: tui.CommandSpec{
+				Name:     "use",
+				Aliases:  []string{"global"},
+				Args:     clidocs.FormatCommandArgs("use"),
+				Summary:  "switch cloud or local model server",
+				Detail:   "Run on the cloud or on a local model server, for this and every new manvi.",
+				Mutating: true,
+			},
+			handler: handleUseSlashCommand,
 		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:      "agents",
-			Args:      clidocs.FormatCommandArgs("agents"),
-			ArgPolicy: tui.ArgsNone,
-			Summary:   "show sub-agent roles and tiers",
-			Detail:    "Show sub-agent roles, the tier each runs on, and that tier's model.",
+		{
+			spec: tui.CommandSpec{
+				Name:      "tiers",
+				Args:      clidocs.FormatCommandArgs("tiers"),
+				ArgPolicy: tui.ArgsNone,
+				Summary:   "show agent tier models and origins",
+				Detail:    "Show which model each agent tier runs, and where each value came from.",
+			},
+			handler: func(_ context.Context, env commandEnv, _ []string) (string, error) {
+				return "", showTiers(env.out, env.host.reg)
+			},
 		},
-		handler: func(_ context.Context, env commandEnv, _ []string) (string, error) {
-			return "", showAgents(env.out, env.host.reg)
-		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:    "budget",
-			Args:    clidocs.FormatCommandArgs("budget"),
-			Summary: "show hosted provider spend vs budget",
-			Detail:  "Show hosted provider spend against MANVI_BUDGET_DAILY_USD and MANVI_BUDGET_RUN_USD.",
-		},
-		handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-			return "", budgetCommand(ctx, env.out, args)
-		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:    "local",
-			Args:    clidocs.FormatCommandArgs("local"),
-			Summary: "find local model servers",
-			Detail:  "Discover local model servers and what models they serve.",
-		},
-		handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-			return "", showLocal(ctx, env.out, env.host.reg, args)
-		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:     "use",
-			Aliases:  []string{"global"},
-			Args:     clidocs.FormatCommandArgs("use"),
-			Summary:  "switch cloud or local model server",
-			Detail:   "Run on the cloud or on a local model server, for this and every new manvi.",
-			Mutating: true,
-		},
-		handler: handleUseSlashCommand,
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:      "tiers",
-			Args:      clidocs.FormatCommandArgs("tiers"),
-			ArgPolicy: tui.ArgsNone,
-			Summary:   "show agent tier models and origins",
-			Detail:    "Show which model each agent tier runs, and where each value came from.",
-		},
-		handler: func(_ context.Context, env commandEnv, _ []string) (string, error) {
-			return "", showTiers(env.out, env.host.reg)
-		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:      "version",
-			ArgPolicy: tui.ArgsNone,
-			Summary:   "show build version", // TUI /version rejects arguments; CLI flags run from a shell
-			Detail:    "Show which build this is.",
-		},
-		handler: func(_ context.Context, env commandEnv, _ []string) (string, error) {
-			writeVersion(env.out)
-			return "", nil
-		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:     "pull",
-			Args:     clidocs.FormatCommandArgs("pull"),
-			Summary:  "fast-forward current git branch",
-			Detail:   "Fast-forward the current branch; refuses a dirty tree.",
-			Mutating: true,
-		},
-		handler: handleIdleQuickActionSlashCommand,
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:     "push",
-			Args:     clidocs.FormatCommandArgs("push"),
-			Summary:  "push current branch to upstream",
-			Detail:   "Push the current branch to its configured upstream.",
-			Mutating: true,
-		},
-		handler: handleIdleQuickActionSlashCommand,
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:    "issues",
-			Args:    clidocs.FormatCommandArgs("issues"),
-			Summary: "list open GitHub issues",
-			Detail:  "Report open GitHub issues, newest activity first.",
-		},
-		handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-			return "", runQuickAction(ctx, env.out, projectRoot(), env.name, args, osQuickCommandRunner{})
-		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:    "tools",
-			Args:    clidocs.FormatCommandArgs("tools"),
-			Summary: "list native DevCouncil tools",
-			Detail:  "List the native DevCouncil tools an agent can call.",
-		},
-		handler: func(_ context.Context, env commandEnv, args []string) (string, error) {
-			return "", toolsCommand(env.out, env.host.reg, args) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
-		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:    "lease",
-			Aliases: []string{"leases"},
-			Args:    "[list|acquire|release]", // bare /lease defaults to list
-			Summary: "manage active leases",
-			Detail:  "List, acquire, or release active leases in the store.",
-		},
-		handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-			if env.name == "leases" {
-				return "", lease(ctx, env.out, append([]string{"list"}, args...))
-			}
-			if len(args) == 0 {
-				return "", lease(ctx, env.out, []string{"list"})
-			}
-			return "", lease(ctx, env.out, args)
-		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:    "check",
-			Args:    clidocs.FormatCommandArgs("check"),
-			Summary: "evaluate write or cmd vs policy",
-			Detail:  "Evaluate a write or command against policy, and say why.",
-		},
-		handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-			// The session's own gate, so what this reports is what will
-			// actually decide the session's next write.
-			err := check(ctx, env.out, env.session.gate, args)
-			if errors.Is(err, errCheckBlocked) || errors.Is(err, errCheckHardBlocked) {
-				// A block is this command's answer, not its failure. On the CLI
-				// it is a non-zero exit status because a script has nothing else
-				// to read; here the decision is already in the transcript above,
-				// and reporting it a second time as an error would tell the
-				// operator the command did not run.
+		{
+			spec: tui.CommandSpec{
+				Name:      "version",
+				ArgPolicy: tui.ArgsNone,
+				Summary:   "show build version", // TUI /version rejects arguments; CLI flags run from a shell
+				Detail:    "Show which build this is.",
+			},
+			handler: func(_ context.Context, env commandEnv, _ []string) (string, error) {
+				writeVersion(env.out)
 				return "", nil
-			}
-			return "", err
+			},
 		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:     "allow",
-			Args:     clidocs.FormatCommandArgs("allow"),
-			Summary:  "record a human policy override",
-			Detail:   "Record a human override for a blocked path or command.",
-			Mutating: true,
+		{
+			spec: tui.CommandSpec{
+				Name:     "pull",
+				Args:     clidocs.FormatCommandArgs("pull"),
+				Summary:  "fast-forward current git branch",
+				Detail:   "Fast-forward the current branch; refuses a dirty tree.",
+				Mutating: true,
+			},
+			handler: handleIdleQuickActionSlashCommand,
 		},
-		handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-			return "", allow(ctx, env.out, env.session.gate, args)
+		{
+			spec: tui.CommandSpec{
+				Name:     "push",
+				Args:     clidocs.FormatCommandArgs("push"),
+				Summary:  "push current branch to upstream",
+				Detail:   "Push the current branch to its configured upstream.",
+				Mutating: true,
+			},
+			handler: handleIdleQuickActionSlashCommand,
 		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:     "tool",
-			Args:     clidocs.FormatCommandArgs("tool"),
-			Summary:  "call a native tool directly",
-			Mutating: true,
+		{
+			spec: tui.CommandSpec{
+				Name:    "issues",
+				Args:    clidocs.FormatCommandArgs("issues"),
+				Summary: "list open GitHub issues",
+				Detail:  "Report open GitHub issues, newest activity first.",
+			},
+			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
+				return "", runQuickAction(ctx, env.out, projectRoot(), env.name, args, osQuickCommandRunner{})
+			},
 		},
-		handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-			// The session's own pipeline: it carries this session's lease, and
-			// its approval seam, so a blocked write raises a card here rather
-			// than being refused by a registry nobody is watching.
-			_, scrubber := env.host.creds()
-			return "", callTool(ctx, env.out, env.out, scrubber, env.session.pipeline, args)
+		{
+			spec: tui.CommandSpec{
+				Name:    "tools",
+				Args:    clidocs.FormatCommandArgs("tools"),
+				Summary: "list native DevCouncil tools",
+				Detail:  "List the native DevCouncil tools an agent can call.",
+			},
+			handler: func(_ context.Context, env commandEnv, args []string) (string, error) {
+				return "", toolsCommand(env.out, env.host.reg, args) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+			},
 		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:    "map",
-			Args:    "[status|build|rebuild]", // bare /map defaults to status
-			Summary: "manage repository navigation index",
-			Detail:  "Repository index for navigation and the neighbour rule.",
+		{
+			spec: tui.CommandSpec{
+				Name:    "lease",
+				Aliases: []string{"leases"},
+				Args:    "[list|acquire|release]", // bare /lease defaults to list
+				Summary: "manage active leases",
+				Detail:  "List, acquire, or release active leases in the store.",
+			},
+			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
+				if env.name == "leases" {
+					return "", lease(ctx, env.out, append([]string{"list"}, args...))
+				}
+				if len(args) == 0 {
+					return "", lease(ctx, env.out, []string{"list"})
+				}
+				return "", lease(ctx, env.out, args)
+			},
 		},
-		handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-			return "", mapCommand(ctx, env.out, env.host.reg, args)
+		{
+			spec: tui.CommandSpec{
+				Name:    "check",
+				Args:    clidocs.FormatCommandArgs("check"),
+				Summary: "evaluate write or cmd vs policy",
+				Detail:  "Evaluate a write or command against policy, and say why.",
+			},
+			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
+				// The session's own gate, so what this reports is what will
+				// actually decide the session's next write.
+				err := check(ctx, env.out, env.session.gate, args)
+				if errors.Is(err, errCheckBlocked) || errors.Is(err, errCheckHardBlocked) {
+					// A block is this command's answer, not its failure. On the CLI
+					// it is a non-zero exit status because a script has nothing else
+					// to read; here the decision is already in the transcript above,
+					// and reporting it a second time as an error would tell the
+					// operator the command did not run.
+					return "", nil
+				}
+				return "", err
+			},
 		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:    "probe",
-			Args:    clidocs.FormatCommandArgs("probe"),
-			Summary: "test a live provider request",
-			Detail:  "Test a real live request against a provider.",
+		{
+			spec: tui.CommandSpec{
+				Name:     "allow",
+				Args:     clidocs.FormatCommandArgs("allow"),
+				Summary:  "record a human policy override",
+				Detail:   "Record a human override for a blocked path or command.",
+				Mutating: true,
+			},
+			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
+				return "", allow(ctx, env.out, env.session.gate, args)
+			},
 		},
-		handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-			return "", probe(ctx, env.out, env.host.reg, args)
+		{
+			spec: tui.CommandSpec{
+				Name:     "tool",
+				Args:     clidocs.FormatCommandArgs("tool"),
+				Summary:  "call a native tool directly",
+				Mutating: true,
+			},
+			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
+				// The session's own pipeline: it carries this session's lease, and
+				// its approval seam, so a blocked write raises a card here rather
+				// than being refused by a registry nobody is watching.
+				_, scrubber := env.host.creds()
+				return "", callTool(ctx, env.out, env.out, scrubber, env.session.pipeline, args)
+			},
 		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:    "reflect",
-			Args:    clidocs.FormatCommandArgs("reflect"),
-			Summary: "turn session into lesson artifact",
-			Detail:  "Turn a finished session into a lesson artifact.",
+		{
+			spec: tui.CommandSpec{
+				Name:    "map",
+				Args:    "[status|build|rebuild]", // bare /map defaults to status
+				Summary: "manage repository navigation index",
+				Detail:  "Repository index for navigation and the neighbour rule.",
+			},
+			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
+				return "", mapCommand(ctx, env.out, env.host.reg, args)
+			},
 		},
-		handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
-			return "", reflectCommand(ctx, env.out, env.out, env.host.reg, args)
+		{
+			spec: tui.CommandSpec{
+				Name:    "probe",
+				Args:    clidocs.FormatCommandArgs("probe"),
+				Summary: "test a live provider request",
+				Detail:  "Test a real live request against a provider.",
+			},
+			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
+				return "", probe(ctx, env.out, env.host.reg, args)
+			},
 		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:      "gusset-check",
-			Args:      clidocs.FormatCommandArgs("gusset-check"),
-			ArgPolicy: tui.ArgsNone,
-			Summary:   "verify linked Rust Gusset engine",
-			Detail:    "Verify the linked Rust Gusset engine.",
+		{
+			spec: tui.CommandSpec{
+				Name:    "reflect",
+				Args:    clidocs.FormatCommandArgs("reflect"),
+				Summary: "turn session into lesson artifact",
+				Detail:  "Turn a finished session into a lesson artifact.",
+			},
+			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
+				return "", reflectCommand(ctx, env.out, env.out, env.host.reg, args)
+			},
 		},
-		handler: func(_ context.Context, env commandEnv, _ []string) (string, error) {
-			return "", gussetCheck(env.out) //nolint:contextcheck // a bounded local probe that sets its own deadline; the session context has nothing to cancel in it
+		{
+			spec: tui.CommandSpec{
+				Name:      "gusset-check",
+				Args:      clidocs.FormatCommandArgs("gusset-check"),
+				ArgPolicy: tui.ArgsNone,
+				Summary:   "verify linked Rust Gusset engine",
+				Detail:    "Verify the linked Rust Gusset engine.",
+			},
+			handler: func(_ context.Context, env commandEnv, _ []string) (string, error) {
+				return "", gussetCheck(env.out) //nolint:contextcheck // a bounded local probe that sets its own deadline; the session context has nothing to cancel in it
+			},
 		},
-	},
-	{
-		spec: tui.CommandSpec{
-			Name:    "logo",
-			Args:    clidocs.FormatCommandArgs("logo"),
-			Summary: "show DevCouncil harness logo",
-			Detail:  "Show the DevCouncil harness logo mark.",
+		{
+			spec: tui.CommandSpec{
+				Name:    "logo",
+				Args:    clidocs.FormatCommandArgs("logo"),
+				Summary: "show DevCouncil harness logo",
+				Detail:  "Show the DevCouncil harness logo mark.",
+			},
+			handler: func(_ context.Context, env commandEnv, args []string) (string, error) {
+				return "", showLogoBlocks(env.out, logoWidth(), args)
+			},
 		},
-		handler: func(_ context.Context, env commandEnv, args []string) (string, error) {
-			return "", showLogoBlocks(env.out, logoWidth(), args)
-		},
-	},
-}
+	}
+})
 
 // slashCommands is the unified context-first dispatch map derived from
 // hostSlashCommands. Every registered command receives the turn ctx
 // unconditionally so Ctrl+C and Runner.shutdownTurns can abort running commands
 // and withdraw open approval cards without waiting for turnDrainTimeout.
-var slashCommands = func() map[string]slashCommandHandler {
-	m := make(map[string]slashCommandHandler, len(hostSlashCommands))
-	for _, cmd := range hostSlashCommands {
+var slashCommands = sync.OnceValue(func() map[string]slashCommandHandler {
+	m := make(map[string]slashCommandHandler, len(hostSlashCommands()))
+	for _, cmd := range hostSlashCommands() {
 		m[cmd.spec.Name] = cmd.handler
 		for _, alias := range cmd.spec.Aliases {
 			m[alias] = cmd.handler
 		}
 	}
 	return m
-}()
+})
 
-var hostSlashCommandsByName = func() map[string]hostSlashCommand {
-	m := make(map[string]hostSlashCommand, len(hostSlashCommands))
-	for _, cmd := range hostSlashCommands {
+var hostSlashCommandsByName = sync.OnceValue(func() map[string]hostSlashCommand {
+	m := make(map[string]hostSlashCommand, len(hostSlashCommands()))
+	for _, cmd := range hostSlashCommands() {
 		m[cmd.spec.Name] = cmd
 		for _, alias := range cmd.spec.Aliases {
 			m[alias] = cmd
 		}
 	}
 	return m
-}()
+})
 
 func handleUseSlashCommand(_ context.Context, env commandEnv, args []string) (string, error) {
 	return env.host.useCommand(env.sessionID, env.out, args)
@@ -1866,7 +1998,7 @@ func (h *harnessHost) formatSlashCommandUsage(name string) string {
 // returns the flag a `/flags set` moved, or "".
 func (h *harnessHost) runCommand(ctx context.Context, s *tuiSession, sessionID, name string,
 	fields []string, out *bytes.Buffer) (string, error) {
-	entry, ok := hostSlashCommandsByName[name]
+	entry, ok := hostSlashCommandsByName()[name]
 	if !ok {
 		return "", fmt.Errorf("unknown command %q", name)
 	}
@@ -2349,7 +2481,7 @@ func (h *harnessHost) sessionLoop(ctx context.Context, s *tuiSession, sessionID 
 		return nil, attached{}, err
 	}
 
-	loop, err := newTurnLoop(turnFace{
+	loop, err := newTurnLoop(ctx, turnFace{
 		maxTokens: tuiMaxTokens(at.provider.Name()),
 		maxSteps:  maxSteps(h.reg),
 		readOnly:  h.isPlanMode(),
@@ -2564,6 +2696,7 @@ func (h *harnessHost) reportTurn(sink ui.Sink, own devcouncil.SubAgentUsage, del
 		sink.Emit(ui.Event{
 			Kind: kind, At: time.Now().UTC(),
 			Text: n.Text, Degraded: n.Degraded,
+			QualificationKind: n.QualificationKind,
 		})
 	}
 }

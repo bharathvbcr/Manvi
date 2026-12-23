@@ -146,15 +146,15 @@ func TestDiffContractUnifiedFormatHeadersAndApplyCheck(t *testing.T) {
 
 	// Validate with real git apply --check and patch --dry-run when available.
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "multi.txt"), []byte(beforeMulti), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "multi.txt"), []byte(beforeMulti), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "obsolete.txt"), []byte("gone1\ngone2\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "obsolete.txt"), []byte("gone1\ngone2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	if gitBin, err := exec.LookPath("git"); err == nil {
-		initCmd := exec.Command(gitBin, "init", "-q")
+		initCmd := exec.CommandContext(t.Context(), gitBin, "init", "-q")
 		initCmd.Dir = dir
 		if out, err := initCmd.CombinedOutput(); err != nil {
 			t.Fatalf("git init failed: %v\n%s", err, out)
@@ -164,7 +164,7 @@ func TestDiffContractUnifiedFormatHeadersAndApplyCheck(t *testing.T) {
 			"multi":  multiDiff,
 			"delete": deleteDiff,
 		} {
-			cmd := exec.Command(gitBin, "apply", "--check", "-")
+			cmd := exec.CommandContext(t.Context(), gitBin, "apply", "--check", "-")
 			cmd.Dir = dir
 			cmd.Stdin = strings.NewReader(patchText)
 			if out, err := cmd.CombinedOutput(); err != nil {
@@ -179,7 +179,7 @@ func TestDiffContractUnifiedFormatHeadersAndApplyCheck(t *testing.T) {
 			"multi":  multiDiff,
 			"delete": deleteDiff,
 		} {
-			cmd := exec.Command(patchBin, "--dry-run", "-p1")
+			cmd := exec.CommandContext(t.Context(), patchBin, "--dry-run", "-p1")
 			cmd.Dir = dir
 			cmd.Stdin = strings.NewReader(patchText)
 			if out, err := cmd.CombinedOutput(); err != nil {
@@ -610,5 +610,94 @@ func TestDiffContractUnifiedMinWidthAndEmptyExport(t *testing.T) {
 	}
 	if !addContStyled {
 		t.Fatalf("unified addition continuation row did not preserve Success color")
+	}
+}
+
+func TestDiffChromeSharedRendererOptions(t *testing.T) {
+	th := unicodeDark()
+	ed := fileEdit{
+		Path:    "shared.go",
+		Tool:    "patch_file",
+		Added:   1,
+		Removed: 1,
+		Before:  "a := 1\n",
+		After:   "a := 2\n",
+	}
+
+	// Default renderEditDiff emits the hairline header rule.
+	withHdr := renderEditDiff(ed, th, 60, 0)
+	if len(withHdr) < 3 || !strings.Contains(withHdr[0].Text(), "─ diff shared.go") {
+		t.Fatalf("renderEditDiff default should emit hairline header, got: %q", withHdr[0].Text())
+	}
+
+	// SuppressHeader omits the hairline header rule while preserving BgOverlay.
+	noHdr := renderEditDiffWithOpts(ed, th, 60, diffChromeOpts{
+		SuppressHeader: true,
+		Bg:             th.BgOverlay,
+	})
+	if len(noHdr) != len(withHdr)-1 {
+		t.Fatalf("SuppressHeader row count = %d, want %d", len(noHdr), len(withHdr)-1)
+	}
+	if strings.Contains(noHdr[0].Text(), "diff shared.go") {
+		t.Fatalf("SuppressHeader unexpectedly emitted header: %q", noHdr[0].Text())
+	}
+	for _, sp := range noHdr[0] {
+		if sp.Style.Bg != th.BgOverlay {
+			t.Fatalf("expected BgOverlay on suppressed diff span %q, got %v", sp.Text, sp.Style.Bg)
+		}
+	}
+
+	// renderUnifiedDiffPreview renders borderless hairline rule + line cap + no box corners.
+	raw := "@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n"
+	preview := renderUnifiedDiffPreview(raw, th, 50, diffChromeOpts{
+		HeaderLabel: "diff preview",
+		Bg:          th.BgOverlay,
+		MaxLines:    2,
+	})
+	if len(preview) != 4 { // 1 header + 2 capped lines + 1 omitted notice
+		t.Fatalf("renderUnifiedDiffPreview rows = %d, want 4", len(preview))
+	}
+	if !strings.Contains(preview[0].Text(), "─ diff preview") {
+		t.Fatalf("preview header = %q, want hairline '─ diff preview'", preview[0].Text())
+	}
+	if !strings.Contains(preview[3].Text(), "2 more diff lines") {
+		t.Fatalf("preview omitted notice = %q, want '2 more diff lines'", preview[3].Text())
+	}
+	for i, l := range preview {
+		if strings.ContainsAny(l.Text(), "╭╮╰╯┌┐└┘") {
+			t.Fatalf("preview row %d contains box corner: %q", i, l.Text())
+		}
+		if l.Width() > 50 {
+			t.Fatalf("preview row %d overflows width 50: %d", i, l.Width())
+		}
+	}
+}
+
+// A diff drawn on another surface is highlighted and stays on that surface: the
+// background option reaches the code itself, not only the chrome around it, in
+// the unified layout and the side-by-side one.
+func TestDiffBackgroundOptionReachesHighlightedCode(t *testing.T) {
+	th := unicodeDark()
+	ed := fileEdit{
+		Path: "shared.go", Tool: "patch_file", Added: 1, Removed: 1,
+		Before: "func f() int {\n\treturn 1 // was \"one\"\n}\n",
+		After:  "func f() int {\n\treturn 2 // now \"two\"\n}\n",
+	}
+	for _, width := range []int{60, 120} {
+		lines := renderEditDiffWithOpts(ed, th, width, diffChromeOpts{Bg: th.BgOverlay, MaxLines: 40})
+		keyword := false
+		for i, l := range lines {
+			for _, sp := range l {
+				if sp.Style.Bg != th.BgOverlay {
+					t.Errorf("width %d row %d: %q is drawn on %v, not the overlay ground", width, i, sp.Text, sp.Style.Bg)
+				}
+				if sp.Text == "return" && sp.Style.Fg == th.Info && sp.Style.Attrs&render.Bold != 0 {
+					keyword = true
+				}
+			}
+		}
+		if !keyword {
+			t.Errorf("width %d: the keyword lost its colour", width)
+		}
 	}
 }

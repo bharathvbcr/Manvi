@@ -1,7 +1,7 @@
 package tui
 
 import (
-	"strings"
+	"slices"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
@@ -349,8 +349,8 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	}
 	lines = append(lines, postureLine)
 
-	if deg := beyondPostureDegraded(st.Posture, st.Degraded); len(deg) > 0 {
-		lines = append(lines, render.WrapText("Unrun: "+strings.Join(deg, ", "), pane.W, th.Status(StatusDegraded))...)
+	if summary := summarizeDegraded(beyondPostureDegraded(st.Posture, st.Degraded), 2); summary != "" {
+		lines = append(lines, render.WrapText("Unrun: "+summary, pane.W, th.Status(StatusDegraded))...)
 	}
 
 	lines = append(lines, render.Line{})
@@ -456,11 +456,13 @@ func recentTranscriptLines(v *AgentView, th Theme, width, limit int) []render.Li
 			continue
 		}
 		lines := e.linesAt(th, width)
-		for j := len(lines) - 1; j >= 0 && len(collected) < limit; j-- {
-			if len(lines[j]) == 0 {
-				continue
+		for _, line := range slices.Backward(lines) {
+			if len(collected) >= limit {
+				break
 			}
-			collected = append(collected, lines[j])
+			if len(line) > 0 {
+				collected = append(collected, line)
+			}
 		}
 	}
 	for l, r := 0, len(collected)-1; l < r; l, r = l+1, r-1 {

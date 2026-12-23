@@ -88,6 +88,9 @@ func nextTier(profile agents.TierProfile, from agents.Tier) (agents.Tier, bool) 
 // added to the summary: not escalating must never change what a child reports.
 func (r *subAgentRunner) escalate(ctx context.Context, cfg *subAgentConfig, req devcouncil.SubAgentRequest,
 	first attemptResult, firstErr error) (devcouncil.SubAgentResult, error) {
+	if res, err, handled := r.escalateWithTaskRouter(ctx, cfg, req, first, firstErr); handled {
+		return res, err
+	}
 	declined := func(why string) (devcouncil.SubAgentResult, error) {
 		if firstErr == nil && first.result.Summary != "" {
 			first.result.Summary = devcouncil.AppendSubAgentNote(first.result.Summary,

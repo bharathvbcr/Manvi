@@ -26,7 +26,7 @@ func TestSlashCommandRegistryMatchesAdvertisedCommands(t *testing.T) {
 	}
 	host := &harnessHost{reg: reg}
 	for _, spec := range host.Commands() {
-		handler, ok := slashCommands[spec.Name]
+		handler, ok := slashCommands()[spec.Name]
 		if !ok || handler == nil {
 			t.Errorf("advertised slash command %q is missing from slashCommands registry", spec.Name)
 		}

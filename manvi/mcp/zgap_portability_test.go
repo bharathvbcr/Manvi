@@ -31,7 +31,7 @@ func TestTheMCPPackageBuildsOffUnix(t *testing.T) {
 		{"linux", "arm64"},
 	} {
 		t.Run(target.goos+"/"+target.goarch, func(t *testing.T) {
-			cmd := exec.Command("go", "build", "-o", os.DevNull, ".")
+			cmd := exec.CommandContext(t.Context(), "go", "build", "-o", os.DevNull, ".")
 			cmd.Env = append(os.Environ(),
 				"GOOS="+target.goos, "GOARCH="+target.goarch, "CGO_ENABLED=0")
 			if out, err := cmd.CombinedOutput(); err != nil {

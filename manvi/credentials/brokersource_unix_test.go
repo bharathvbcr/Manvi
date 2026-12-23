@@ -36,7 +36,7 @@ func startFakeBroker(t *testing.T, expectedToken string, providers map[string]ma
 		t.Fatalf("mkdir runDir: %v", err)
 	}
 	sockPath := filepath.Join(runDir, "broker.sock")
-	ln, err := net.Listen("unix", sockPath)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sockPath)
 	if err != nil {
 		_ = os.RemoveAll(dir)
 		t.Fatalf("listen unix: %v", err)

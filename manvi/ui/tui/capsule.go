@@ -137,6 +137,9 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 
 		switch ev.Kind {
 		case ui.KindReasoning:
+			if e.discarded {
+				break
+			}
 			cap.thoughts++
 			if e.live {
 				cap.running = true

@@ -19,6 +19,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -276,7 +277,7 @@ out = {
 print(json.dumps(out))
 ' "$INPUT"
 `
-	if err := os.WriteFile(fakeDCRedact, []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(fakeDCRedact, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 

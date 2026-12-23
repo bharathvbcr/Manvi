@@ -163,6 +163,45 @@ func withoutHardRulesMarker(degraded []string) []string {
 	return out
 }
 
+const maxDegradedSummaryItemWidth = 72
+
+// summarizeDegraded deduplicates, normalizes, and bounds a list of unrun checks
+// to at most limit concise items plus a "+N more" indicator so secondary panels
+// (Inspector Info, Dashboard preview) stay compact.
+func summarizeDegraded(items []string, limit int) string {
+	if limit <= 0 || len(items) == 0 {
+		return ""
+	}
+	seen := make(map[string]bool, len(items))
+	unique := make([]string, 0, len(items))
+	for _, raw := range items {
+		s := strings.TrimSpace(ui.OneLine(raw))
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		unique = append(unique, s)
+	}
+	if len(unique) == 0 {
+		return ""
+	}
+	shown := unique
+	extra := 0
+	if len(unique) > limit {
+		shown = unique[:limit]
+		extra = len(unique) - limit
+	}
+	concise := make([]string, len(shown))
+	for i, s := range shown {
+		concise[i] = render.TruncateWidth(s, maxDegradedSummaryItemWidth, "…")
+	}
+	out := strings.Join(concise, ", ")
+	if extra > 0 {
+		out += ", +" + itoa(extra) + " more"
+	}
+	return out
+}
+
 // DrawStatusBar paints the identity row: what is enforcing, which model, which
 // task, and what the session has spent.
 //
@@ -575,7 +614,9 @@ func shortcutLine(th Theme, ctx Context, multiline, approvalHasDiff bool, width 
 	}
 	// Always, not only when the row ran out: the row names the keys of the
 	// moment and never all of them, so the way to the rest is part of it.
-	if r.W > 25 {
+	// During CtxApproval, ApprovalCard owns all keyboard hints and the footer
+	// is reserved for session status and urgent notices.
+	if ctx != CtxApproval && r.W > 25 {
 		more := render.Styled("   ", sep).Append("F1", keyStyle).Append(" more", labelStyle)
 		if line.Width()+more.Width() <= r.W {
 			line = line.Concat(more)
@@ -649,17 +690,8 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 		active = len(views) - 1
 	}
 
-	// Right side hints are only shown on terminals wider than 70 columns.
-	dot := "  " + g.Dot + "  "
-	right := render.Styled("ctrl+t next"+dot+"ctrl+s switch"+dot+"ctrl+g all", render.Style{Fg: th.FgSubtle, Bg: bg})
-	rightW := right.Width()
-
 	usableW := r.W - 2 // 1 col left margin + 1 col right margin
-	hintReserve := 0
-	if r.W > 70 && usableW-(rightW+2) >= 24 {
-		hintReserve = rightW + 2
-	}
-	tabBudget := usableW - hintReserve
+	tabBudget := usableW
 
 	type tabSpec struct {
 		badge      string
@@ -887,11 +919,7 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 
 	// "+ New" tab button
 	newW := 7
-	newLimit := r.Right() - 1
-	if hintReserve > 0 {
-		newLimit = r.Right() - hintReserve
-	}
-	if curX+newW <= newLimit {
+	if curX+newW <= r.Right()-1 {
 		newRect := render.Rect{X: curX, Y: r.Y, W: newW, H: 1}
 		render.Styled(" + ", render.Style{Fg: th.Accent, Bg: bg, Attrs: render.Bold}).
 			Append("New ", render.Style{Fg: th.FgSubtle, Bg: bg}).Draw(b, curX, r.Y)
@@ -899,9 +927,20 @@ func DrawSessionTabBar(b *render.Buffer, r render.Rect, th Theme, views []*Agent
 		curX += newW + 1
 	}
 
-	// Right side hints, written as the shortcut bar writes its own.
-	if r.W > 70 && r.Right()-rightW-1 >= curX {
-		right.Draw(b, r.Right()-rightW-1, r.Y)
+	// Right side hints are drawn only from leftover width after tabs and "+ New"
+	// when no tabs are hidden, with at least a 2-column gap after curX.
+	if hidden == 0 {
+		dot := "  " + g.Dot + "  "
+		hintStyle := render.Style{Fg: th.FgSubtle, Bg: bg}
+		fullHint := render.Styled("ctrl+t next"+dot+"ctrl+s switch"+dot+"ctrl+g all", hintStyle)
+		compactHint := render.Styled("ctrl+t next"+dot+"ctrl+s switch", hintStyle)
+		leftover := r.Right() - 1 - curX
+		switch {
+		case leftover >= fullHint.Width()+2:
+			fullHint.Draw(b, r.Right()-fullHint.Width()-1, r.Y)
+		case leftover >= compactHint.Width()+2:
+			compactHint.Draw(b, r.Right()-compactHint.Width()-1, r.Y)
+		}
 	}
 
 	return tabs

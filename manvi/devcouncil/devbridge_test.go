@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 // The bridge is tested against a fake CLI, not a live DevCouncil binary: what
@@ -25,7 +27,7 @@ func writeFakeCLI(t *testing.T, dir, output string, exitCode int) string {
 	path := filepath.Join(dir, "fake-devcouncil")
 	script := "#!/bin/sh\necho \"$@\" > " + filepath.Join(dir, "args.txt") + "\n" +
 		"cat <<'EOF'\n" + output + "\nEOF\nexit " + itoa(exitCode) + "\n"
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(path, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -82,7 +84,9 @@ func TestDevInspectScopesGapsAndForcesDeterministicCheck(t *testing.T) {
 		t.Errorf("gap scoping not passed through: %q", args)
 	}
 
-	os.Remove(filepath.Join(dir, "args.txt"))
+	if err := os.Remove(filepath.Join(dir, "args.txt")); err != nil {
+		t.Fatal(err)
+	}
 	f.call("devcouncil_dev_inspect", map[string]any{"section": "check"})
 	args, _ = os.ReadFile(filepath.Join(dir, "args.txt"))
 	// The LLM audit costs money and needs keys; the tool runs the evidence
@@ -152,10 +156,10 @@ func TestDevInspectDoesNotCallPATHDevOrDevcouncil(t *testing.T) {
 	inspectMarker := filepath.Join(dir, "inspect-ran")
 	devScript := "#!/bin/sh\necho ran > " + devMarker + "\necho '{}'\n"
 	decoyDevcouncil := "#!/bin/sh\nif [ \"$1\" != \"--json\" ] || [ \"$2\" != \"--version\" ]; then echo ran > " + inspectMarker + "; fi\necho '{}'\n"
-	if err := os.WriteFile(filepath.Join(dir, "dev"), []byte(devScript), 0o755); err != nil {
+	if err := execfiletest.WriteFile(filepath.Join(dir, "dev"), []byte(devScript)); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "devcouncil"), []byte(decoyDevcouncil), 0o755); err != nil {
+	if err := execfiletest.WriteFile(filepath.Join(dir, "devcouncil"), []byte(decoyDevcouncil)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
@@ -194,7 +198,7 @@ fi
 printf '%s\n' "$@" > ` + argsFile + `
 echo '{"ok":true,"gate_mode":"enforce"}'
 `
-	if err := os.WriteFile(filepath.Join(dir, "devcouncil"), []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(filepath.Join(dir, "devcouncil"), []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
@@ -295,7 +299,7 @@ func writeTruncatingCLI(t *testing.T, dir string) string {
 	t.Helper()
 	path := filepath.Join(dir, "fake-truncating")
 	script := "#!/bin/sh\nhead -c " + itoa(maxGitOutputBytes+4096) + " /dev/zero | tr '\\0' x\n"
-	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(path, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	return path

@@ -140,12 +140,12 @@ func TestExactMatchBeatsPrefixInSlashCompletion(t *testing.T) {
 	if effects := key(a, "enter"); len(effects) != 0 {
 		t.Fatalf("/tool+Enter ran %#v instead of arming required args", effects)
 	}
-	if got := a.Current().Prompt.Value(); got != "/tool " {
+	if got := currentView(t, a).Prompt.Value(); got != "/tool " {
 		t.Fatalf("prompt = %q, want \"/tool \"", got)
 	}
 
 	// /lease must select "lease" (not "leases").
-	a.Current().Prompt.Clear()
+	currentView(t, a).Prompt.Clear()
 	typeText(a, "/lease")
 	item, ok = a.overlay.Selected()
 	if !ok || item.Value != "lease" {
@@ -179,7 +179,7 @@ func TestSlashCompletionNeverHijacksViaDetailSubstrings(t *testing.T) {
 	}
 
 	// Ctrl+P palette SHOULD still search descriptions so operators can discover commands.
-	a.Current().Prompt.Clear()
+	currentView(t, a).Prompt.Clear()
 	key(a, "ctrl+p")
 	typeText(a, "backends")
 	if a.overlay == nil || a.overlay.Empty() {
@@ -270,7 +270,7 @@ func TestQuitSlashCommandIdleVsBusy(t *testing.T) {
 // full as it was. It is the host's command now, and /stack alone moves the view.
 func TestCompactReachesTheHostAndLeavesTheViewAlone(t *testing.T) {
 	a := newSlashTestApp()
-	before := a.Current().Scroll.StackWork
+	before := currentView(t, a).Scroll.StackWork
 	effects := a.runCommand("compact", "")
 	if len(effects) != 1 {
 		t.Fatalf("/compact produced %#v, want one EffectCommand", effects)
@@ -278,7 +278,7 @@ func TestCompactReachesTheHostAndLeavesTheViewAlone(t *testing.T) {
 	if cmd, ok := effects[0].(EffectCommand); !ok || cmd.Name != "compact" {
 		t.Fatalf("/compact produced %#v, want EffectCommand{compact}", effects[0])
 	}
-	if a.Current().Scroll.StackWork != before {
+	if currentView(t, a).Scroll.StackWork != before {
 		t.Fatal("/compact moved the stacked view")
 	}
 	if spec, ok := uiCommandSpec("compact"); ok {
@@ -293,12 +293,12 @@ func TestCompactReachesTheHostAndLeavesTheViewAlone(t *testing.T) {
 
 func TestStackToggleAndClearPreservesStackWork(t *testing.T) {
 	a := newSlashTestApp()
-	a.Current().Scroll.StackWork = true
+	currentView(t, a).Scroll.StackWork = true
 
 	// /stack must resolve with a non-nil Host and toggle StackWork.
 	typeText(a, "/stack")
 	key(a, "enter")
-	if a.Current().Scroll.StackWork {
+	if currentView(t, a).Scroll.StackWork {
 		t.Fatal("/stack did not toggle StackWork off")
 	}
 	if notice, kind := a.Notice(); kind == StatusWarn || strings.Contains(notice, "no command") {
@@ -308,16 +308,16 @@ func TestStackToggleAndClearPreservesStackWork(t *testing.T) {
 	// Toggle back on, add entries, run /clear, verify StackWork stays true.
 	typeText(a, "/stack")
 	key(a, "enter")
-	if !a.Current().Scroll.StackWork {
+	if !currentView(t, a).Scroll.StackWork {
 		t.Fatal("second /stack did not toggle StackWork back on")
 	}
 	mustCurrent(a).Apply(ui.Event{Kind: ui.KindNotice, Text: "entry"})
 	typeText(a, "/clear")
 	key(a, "enter")
-	if a.Current().Scroll.Len() != 0 {
+	if currentView(t, a).Scroll.Len() != 0 {
 		t.Fatal("/clear did not clear scrollback")
 	}
-	if !a.Current().Scroll.StackWork {
+	if !currentView(t, a).Scroll.StackWork {
 		t.Fatal("/clear silently disabled StackWork")
 	}
 }

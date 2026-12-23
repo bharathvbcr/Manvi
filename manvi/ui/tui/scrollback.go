@@ -3,6 +3,7 @@ package tui
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -55,6 +56,13 @@ func isRoutineIndexReport(ev ui.Event) bool {
 		return false
 	}
 	return strings.HasPrefix(ev.Text, "repository index current")
+}
+
+// isRoutineQualificationReport reports whether ev is a posture-only end-of-turn
+// qualification report that can be suppressed in Quiet mode: every call in it was
+// allowed by a mode the user chose. Verbose mode shows it.
+func isRoutineQualificationReport(ev ui.Event) bool {
+	return !isNonSuppressible(ev) && ev.Kind == ui.KindReport && ev.QualificationKind == ui.QualificationPosture
 }
 
 const (
@@ -302,7 +310,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 		// A turn's end has nothing to draw: it was an entry with an empty body,
 		// which is a bullet on a row of its own after every turn. It still ends
 		// whatever was arriving, so a thought the turn stopped on is collapsed.
-		s.settleLast()
+		s.settleLastAt(ev.At)
 		return
 	}
 	// A model's thinking streams as a reply does, and for the same reason is
@@ -312,7 +320,10 @@ func (s *Scrollback) Append(ev ui.Event) {
 	if (ev.Kind == ui.KindText || ev.Kind == ui.KindReasoning) && len(s.entries) > 0 {
 		lastIdx := len(s.entries) - 1
 		last := s.entries[lastIdx]
-		if last.Event.Kind == ev.Kind && last.Event.Agent == ev.Agent {
+		if canCoalesceStream(last, ev) {
+			if ev.Kind == ui.KindReasoning && ev.ReasoningState == ui.ReasoningOmitted && last.Body.Len() == 0 {
+				last.Event.ReasoningState = ui.ReasoningOmitted
+			}
 			held := last.Body.Len()
 			last.join(ev.Text)
 			s.bytes += last.Body.Len() - held
@@ -337,8 +348,18 @@ func (s *Scrollback) Append(ev ui.Event) {
 		}
 	}
 
+	if ev.Kind == ui.KindReasoning && ev.ReasoningState != ui.ReasoningStarted && ev.ReasoningState != ui.ReasoningRedacted {
+		s.resolveStartedThought(ev)
+		if ev.ReasoningState == ui.ReasoningOmitted {
+			return
+		}
+	}
+
 	// Only the last entry grows, so whatever was last has stopped.
-	s.settleLast()
+	s.settleLastAt(ev.At)
+	if ev.DiscardsPartial {
+		s.discardPartialReasoning(ev.Agent)
+	}
 	// Only a following model operation establishes that a paragraph was
 	// progress. Never shorten a streaming or final reply, code or a table.
 	if n := len(s.entries); n > 0 && ev.Kind == ui.KindToolStart && !strings.HasPrefix(ev.Tool, "/") {
@@ -420,7 +441,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 	}
 	idx := len(s.entries)
 	if !isNonSuppressible(ev) {
-		if isRoutineIndexReport(ev) {
+		if isRoutineIndexReport(ev) || isRoutineQualificationReport(ev) {
 			e.quietHidden = true
 		} else if model, ok := sameTargetProvenanceModel(ev); ok {
 			if s.seenProvenance == nil {
@@ -580,11 +601,98 @@ func (s *Scrollback) enforceBounds() {
 	s.sel.Clear()
 }
 
+// canCoalesceStream reports whether a streamed text or reasoning event should
+// append into last rather than open a new entry.
+func canCoalesceStream(last *Entry, ev ui.Event) bool {
+	if last.Event.Kind != ev.Kind || last.Event.Agent != ev.Agent {
+		return false
+	}
+	if ev.Kind != ui.KindReasoning {
+		return true
+	}
+	if !last.live {
+		return false
+	}
+	switch ev.ReasoningState {
+	case ui.ReasoningOmitted, "":
+		// Omitted describes the block that is arriving and is no step of its own.
+		return last.Event.ReasoningState != ui.ReasoningRedacted
+	default:
+		// A new started or redacted block opens a distinct reasoning step.
+		return false
+	}
+}
+
+// resolveStartedThought says what became of a thought that opened without text
+// and was then followed by rows of other work: ev belongs to it, but can no
+// longer join it. Either it held nothing, or its text is about to get an entry
+// of its own and the empty one is no step.
+func (s *Scrollback) resolveStartedThought(ev ui.Event) {
+	for i := len(s.entries) - 1; i >= 0; i-- {
+		e := s.entries[i]
+		if e.Event.Kind == ui.KindTurnStart {
+			return
+		}
+		if e.Event.Kind != ui.KindReasoning || e.Event.Agent != ev.Agent {
+			continue
+		}
+		if !e.discarded && e.Body.Len() == 0 && e.Event.ReasoningState == ui.ReasoningStarted {
+			e.Event.ReasoningState = ev.ReasoningState
+			if ev.At.After(e.until) {
+				e.until = ev.At
+			}
+			e.Invalidate()
+			s.changed(i)
+		}
+		return
+	}
+}
+
 // settleLast ends the newest entry's stream, and lays it out again when that
 // changed how it is drawn.
 func (s *Scrollback) settleLast() {
-	if n := len(s.entries); n > 0 && s.entries[n-1].settle() {
-		s.changed(n - 1)
+	s.settleLastAt(time.Time{})
+}
+
+func (s *Scrollback) settleLastAt(at time.Time) {
+	if n := len(s.entries); n > 0 {
+		last := s.entries[n-1]
+		if last.Event.Kind == ui.KindReasoning && last.live && last.Body.Len() == 0 && last.Event.ReasoningState != "" && !at.IsZero() && at.After(last.until) {
+			last.until = at
+		}
+		if last.settle() {
+			s.changed(n - 1)
+		}
+	}
+}
+
+// discardPartialReasoning marks the immediately preceding partial reasoning
+// entry for agent as discarded after a mid-stream retry. Scanning stops at any
+// completed step or turn boundary for that agent so earlier steps are never
+// affected, while skipping other agents' interleaved entries and partial text
+// from the same failed attempt.
+func (s *Scrollback) discardPartialReasoning(agent string) {
+	for i := len(s.entries) - 1; i >= 0; i-- {
+		e := s.entries[i]
+		if e.Event.Agent != agent {
+			continue
+		}
+		switch e.Event.Kind {
+		case ui.KindReasoning:
+			if !e.discarded {
+				e.discarded = true
+				e.settle()
+				e.Invalidate()
+				s.changed(i)
+			}
+			return
+		case ui.KindText:
+			// Partial text from the same failed stream attempt may follow its
+			// partial reasoning; keep scanning backward to find that reasoning.
+			continue
+		default:
+			return
+		}
 	}
 }
 
@@ -761,8 +869,9 @@ func foldable(ev ui.Event) bool {
 		return true
 	case ui.KindToolResult:
 		// Whatever it printed: a result is drawn as one row, so even a single
-		// line of output can be more than the row shows.
-		return strings.TrimSpace(ev.Text) != ""
+		// line of output can be more than the row shows. A result with verbose
+		// degraded caveats is also foldable so those caveats collapse to a count.
+		return strings.TrimSpace(ev.Text) != "" || verboseDegraded(visibleDegraded(ev))
 	case ui.KindText, ui.KindTurnStart:
 		return strings.Contains(ev.Text, "\n") || len(ev.Text) > 200
 	case ui.KindNotice, ui.KindReport:

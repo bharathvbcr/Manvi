@@ -16,6 +16,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 )
@@ -57,7 +58,7 @@ fi
 printf '{"ok":true,"schema_version":2,"files":1,"in_scope":["searchlib.py"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}\n'
 `
 	p := filepath.Join(t.TempDir(), "dcverify-standin")
-	if err := os.WriteFile(p, []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(p, []byte(script)); err != nil {
 		t.Fatalf("write stand-in dcverify: %v", err)
 	}
 	return p, false
@@ -558,9 +559,9 @@ func overlayTree(src, dst string) error {
 		}
 		target := filepath.Join(dst, rel)
 		if d.IsDir() {
-			return os.MkdirAll(target, 0o755)
+			return os.MkdirAll(target, 0o750)
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 			return err
 		}
 		return copyFile(path, target)
@@ -845,7 +846,7 @@ func TestReplayDecodingRegressionGate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := t.TempDir()
 			mutReplayDir := filepath.Join(tmp, "replay")
-			if err := os.MkdirAll(mutReplayDir, 0o755); err != nil {
+			if err := os.MkdirAll(mutReplayDir, 0o750); err != nil {
 				t.Fatalf("mkdir replay: %v", err)
 			}
 			var fx replay.Fixture
@@ -857,7 +858,7 @@ func TestReplayDecodingRegressionGate(t *testing.T) {
 			if err != nil {
 				t.Fatalf("marshal mutated fixture: %v", err)
 			}
-			if err := os.WriteFile(filepath.Join(mutReplayDir, "binsearch.json"), mutRaw, 0o644); err != nil {
+			if err := os.WriteFile(filepath.Join(mutReplayDir, "binsearch.json"), mutRaw, 0o600); err != nil {
 				t.Fatalf("write mutated fixture: %v", err)
 			}
 

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // The plugin kernel existed, was tested, and was called by nothing. Booting
@@ -106,5 +107,22 @@ func stubLLMRegistry(t *testing.T) *llm.Registry {
 func TestProvideLLMRefusesANilRegistry(t *testing.T) {
 	if _, err := (*harnessCore)(nil).provideLLM(nil); err == nil {
 		t.Fatal("a nil registry was accepted; the session would have no provider to resolve a turn against")
+	}
+}
+
+func TestBootHarnessCoreChecksClaimsOnlyWhenAsked(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for value, want := range map[string]bool{"": false, "0": false, "1": true} {
+		t.Run("value "+value, func(t *testing.T) {
+			t.Setenv(tools.ClaimVerifyEnvVar, value)
+			core, err := bootHarnessCore(newTestRegistry(t), t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = core.plugins.Close() })
+			if got := core.tools.ClaimVerifier() != nil; got != want {
+				t.Errorf("claim check on = %t, want %t", got, want)
+			}
+		})
 	}
 }

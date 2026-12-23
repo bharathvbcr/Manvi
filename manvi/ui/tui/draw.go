@@ -110,12 +110,6 @@ func (a *App) drawEmpty(b *render.Buffer, r render.Rect) {
 	if y := top + used + 1; y < r.Bottom() && hintText != "" {
 		hint.Truncate(r.W).Draw(b, r.X+(r.W-hint.Width())/2, y)
 	}
-	quick := render.Styled("Quick: ", th.Subtle()).
-		Append("/pull /push /issues /doctor /tools", th.Muted())
-	if y := top + used + 2; y < r.Bottom() && r.W >= 40 {
-		quick = quick.Truncate(r.W)
-		quick.Draw(b, r.X+(r.W-quick.Width())/2, y)
-	}
 }
 
 // drawInspectorModal paints the Inspector as a centered, framed overlay for
@@ -218,6 +212,26 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 			y = r.Y
 		}
 		a.overlayRect = render.Rect{X: r.X + 2, Y: y, W: w, H: h}
+	case OverlayFileView:
+		w := r.W - 4
+		if w < 1 {
+			w = r.W
+		}
+		h := r.H - 4
+		if r.H <= 10 {
+			h = r.H
+		} else if r.H <= 14 {
+			h = r.H - 2
+		}
+		if h < 3 {
+			h = r.H
+		}
+		x := r.X + (r.W-w)/2
+		y := r.Y + (r.H-h)/2
+		a.overlayRect = render.Rect{X: x, Y: y, W: w, H: h}
+		if x-r.X <= 5 && a.Current() != nil && a.Current().Approval() == nil {
+			b.Fill(render.Rect{X: r.X, Y: y, W: r.W, H: h}, ' ', a.Theme.Base())
+		}
 	default:
 		vMargin := 6
 		switch {
@@ -231,7 +245,7 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 			maxH = r.H
 		}
 		w := r.W * 2 / 3
-		if o.Kind == OverlaySettings || o.Kind == OverlaySuggestions {
+		if o.Kind == OverlaySettings || o.listsCommands() {
 			// Four columns and a note strip: at two-thirds of a hundred
 			// columns the value column was the last thing on the row and the
 			// description was cut after its first few words.
@@ -246,10 +260,7 @@ func (a *App) drawOverlay(b *render.Buffer, r render.Rect) render.Rect {
 		if w < 1 {
 			w = r.W
 		}
-		previewRows := noteRows
-		if o.Kind == OverlaySuggestions {
-			previewRows = o.commandPreviewHeight(w)
-		}
+		previewRows := o.noteHeight(w)
 		h := min(r.H, o.heightFor(len(o.filtered), maxH, previewRows))
 		x := r.X + (r.W-w)/2
 		// Pin the filter to its original row as matches narrow.

@@ -339,7 +339,7 @@ func TestWaitingSocketIngressValidation(t *testing.T) {
 	}
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 	// First client becomes controller so the second client enters the waiting loop in socket.go.
-	ctrlConn, err := net.Dial("unix", h.srv.Path())
+	ctrlConn, err := (&net.Dialer{}).DialContext(t.Context(), "unix", h.srv.Path())
 	if err != nil {
 		t.Fatalf("dial controller: %v", err)
 	}
@@ -352,7 +352,7 @@ func TestWaitingSocketIngressValidation(t *testing.T) {
 		t.Fatalf("controller hello scan: %v", ctrlScan.Err())
 	}
 
-	waitConn, err := net.Dial("unix", h.srv.Path())
+	waitConn, err := (&net.Dialer{}).DialContext(t.Context(), "unix", h.srv.Path())
 	if err != nil {
 		t.Fatalf("dial waiter: %v", err)
 	}
@@ -755,7 +755,7 @@ func (typedContractModule) Configure(r *Router) error {
 		if p.Target == "" {
 			return typedContractResult{}, badRequest("test.typed_strict requires a target")
 		}
-		return typedContractResult{Target: p.Target}, nil
+		return typedContractResult(p), nil
 	})
 }
 

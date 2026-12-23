@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -66,12 +67,12 @@ func (b *containerBreaker) reset() {
 //
 // It returns the normalized arguments to execute with, a refusal message when
 // rejected, and whether the call is admitted.
-func (l *Loop) admitCall(out *Outcome, tally *stepTally, scope callScope, where, name string, args []byte) ([]byte, string, bool) {
-	normalized, refusal, _, ok := l.admitCallDetailed(out, tally, scope, where, name, args)
+func (l *Loop) admitCall(ctx context.Context, out *Outcome, tally *stepTally, scope callScope, where, name string, args []byte) ([]byte, string, bool) {
+	normalized, refusal, _, ok := l.admitCallDetailed(ctx, out, tally, scope, where, name, args)
 	return normalized, refusal, ok
 }
 
-func (l *Loop) admitCallDetailed(out *Outcome, tally *stepTally, scope callScope, where, name string, args []byte) ([]byte, string, bool, bool) {
+func (l *Loop) admitCallDetailed(ctx context.Context, out *Outcome, tally *stepTally, scope callScope, where, name string, args []byte) ([]byte, string, bool, bool) {
 	if scope == scopeBatchInner {
 		switch {
 		case name == "":
@@ -81,7 +82,7 @@ func (l *Loop) admitCallDetailed(out *Outcome, tally *stepTally, scope callScope
 		case l.tools == nil || !l.tools.Has(name):
 			// A model that read a short name somewhere sends it here; saying "not
 			// batchable" sent it off to make every lookup on its own.
-			if full := "devcouncil_" + name; l.tools != nil && l.tools.Batchable(full) && l.allows(full) {
+			if full := "devcouncil_" + name; l.tools != nil && l.tools.Batchable(full) && l.allows(ctx, full) {
 				return args, fmt.Sprintf("no tool is named %s; the lookup is %s", boundField(name), full), false, false
 			}
 			return args, fmt.Sprintf("no tool is named %s", boundField(name)), false, false
@@ -94,7 +95,7 @@ func (l *Loop) admitCallDetailed(out *Outcome, tally *stepTally, scope callScope
 	// Circling is set only when the model names an unoffered tool again: the
 	// first mistake is a mistake, while re-naming a tool it was just told was
 	// not offered is the turn going round.
-	if !l.allows(name) {
+	if !l.allows(ctx, name) {
 		if l.repeats.seen(name, args) > 1 && tally != nil {
 			tally.circling = true
 		}
@@ -196,7 +197,7 @@ func (l *Loop) normalizeAndValidateInnerArgs(name string, args jsontext.Value) (
 		if res != nil {
 			return args, res.Text
 		}
-		args = jsontext.Value(normalized)
+		args = normalized
 	}
 	return args, ""
 }

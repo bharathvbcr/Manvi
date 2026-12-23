@@ -48,7 +48,7 @@ func scrubPRReviewFindingsAndComments(
 		if err != nil {
 			return nil, nil, err
 		}
-		recordFindings[i].Summary = truncateReviewText(summary, 1024)
+		recordFindings[i].Summary = sanitizeReviewText(summary, 1024)
 
 		if recordFindings[i].Quote != "" {
 			quote, err := scrubPRReviewText(ctx, scrubber, "review finding quote", recordFindings[i].Quote)

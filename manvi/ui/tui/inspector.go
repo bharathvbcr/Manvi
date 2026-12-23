@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -107,15 +108,18 @@ type inspectorCache struct {
 	edits       []inspectorEdit
 
 	thinkEntry   *Entry
+	thinkSecrets *credentials.Scrubber
 	thinkLen     int
 	thinkWidth   int
 	thinkTheme   string
 	thinkUnicode bool
 	// thinkPrefix is the newline-terminated head of the reasoning text whose
-	// wrapped rows are already in thinkLines[:thinkPrefixCount], so a streamed
-	// delta only re-wraps the unterminated tail.
+	// rendered rows are already in thinkLines[:thinkPrefixCount], and thinkMD
+	// is the mdState checkpoint at the end of thinkPrefix so a streamed delta
+	// only re-renders the unterminated tail.
 	thinkPrefix      string
 	thinkPrefixCount int
+	thinkMD          mdState
 	thinkLines       []render.Line
 
 	diffEntry   int
@@ -301,11 +305,44 @@ func (ins *Inspector) ToggleFocusedAgent(entries []*Entry) {
 	ins.ToggleAgent(subOrder[ins.agentIdx])
 }
 
-// thoughtsOf collects every reasoning entry from the transcript.
+func hasThoughtContent(e *Entry) bool {
+	if e == nil || e.Event.Kind != ui.KindReasoning || e.discarded {
+		return false
+	}
+	return strings.TrimSpace(e.text()) != "" || e.Event.ReasoningState != ""
+}
+
+func thoughtPlaceholder(e *Entry) string {
+	if e == nil || e.Event.Kind != ui.KindReasoning || strings.TrimSpace(e.text()) != "" {
+		return ""
+	}
+	switch e.Event.ReasoningState {
+	case ui.ReasoningRedacted:
+		if e.live {
+			return "Thinking (redacted by provider)…"
+		}
+		return "Thinking trace redacted by provider."
+	case ui.ReasoningOmitted:
+		if e.live {
+			return "Thinking (trace omitted by provider)…"
+		}
+		return "Thinking trace omitted by provider."
+	case ui.ReasoningStarted:
+		if e.live {
+			return "Thinking…"
+		}
+		// Its end never came: the stream broke off or was stopped.
+		return "Thinking was cut off before any trace arrived."
+	default:
+		return ""
+	}
+}
+
+// thoughtsOf collects every non-discarded reasoning entry from the transcript.
 func thoughtsOf(entries []*Entry) []*Entry {
 	var out []*Entry
 	for _, e := range entries {
-		if e.Event.Kind == ui.KindReasoning && strings.TrimSpace(e.text()) != "" {
+		if hasThoughtContent(e) {
 			out = append(out, e)
 		}
 	}
@@ -458,7 +495,7 @@ func (ins *Inspector) cachedData(v *AgentView, entries []*Entry) ([]*Entry, []in
 				c.lastTextLen = lastTextLen
 				return c.thoughts, c.edits
 			}
-			if strings.TrimSpace(last.text()) != "" {
+			if hasThoughtContent(last) {
 				c.thoughts = append(c.thoughts, last)
 			}
 			c.lastTextLen = lastTextLen
@@ -729,7 +766,12 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 		return
 	}
 
-	lines := ins.cachedThinkLines(cur, th, body.W)
+	var lines []render.Line
+	if placeholder := thoughtPlaceholder(cur); placeholder != "" {
+		lines = render.WrapText(placeholder, body.W, th.Subtle().With(render.Italic))
+	} else {
+		lines = ins.cachedThinkLines(cur, th, body.W)
+	}
 	maxOff := len(lines) - body.H
 	if maxOff < 0 {
 		maxOff = 0
@@ -748,6 +790,7 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 	c := &ins.cache
 	textLen := len(cur.text())
 	if c.thinkEntry == cur &&
+		c.thinkSecrets == cur.secrets &&
 		c.thinkLen == textLen &&
 		c.thinkWidth == width &&
 		c.thinkTheme == th.Name &&
@@ -755,32 +798,48 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 		c.thinkLines != nil {
 		return c.thinkLines
 	}
+	th.secrets = cur.secrets
 	shown, rest := capRendered(cur.text())
-	committed, tail := "", shown
-	if nl := strings.LastIndexByte(shown, '\n'); nl >= 0 {
-		committed, tail = shown[:nl+1], shown[nl+1:]
-	}
+	textStyle := th.Muted().With(render.Italic)
 	if c.thinkEntry != cur ||
+		c.thinkSecrets != cur.secrets ||
 		c.thinkWidth != width ||
 		c.thinkTheme != th.Name ||
 		c.thinkUnicode != th.Unicode ||
-		!strings.HasPrefix(committed, c.thinkPrefix) {
+		!strings.HasPrefix(shown, c.thinkPrefix) {
 		c.thinkPrefix = ""
 		c.thinkPrefixCount = 0
-		c.thinkLines = nil
+		c.thinkMD = mdState{thought: true, plain: textStyle}
+		c.thinkLines = []render.Line{}
 	}
-	textStyle := th.Muted().With(render.Italic)
-	if len(committed) > len(c.thinkPrefix) {
-		delta := committed[len(c.thinkPrefix) : len(committed)-1]
-		c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], render.WrapText(delta, width, textStyle)...)
-		c.thinkPrefix = committed
-		c.thinkPrefixCount = len(c.thinkLines)
+	var lines []render.Line
+	if shown == "" {
+		lines = []render.Line{}
+	} else {
+		if done := strings.LastIndexByte(shown, '\n') + 1; done > len(c.thinkPrefix) {
+			rows, consumed := c.thinkMD.blocks(nil, shown[len(c.thinkPrefix):done-1], th, width, true)
+			if c.thinkPrefixCount > 0 {
+				c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], rows...)
+			} else {
+				c.thinkLines = rows
+			}
+			c.thinkPrefix = shown[:len(c.thinkPrefix)+consumed]
+			c.thinkPrefixCount = len(c.thinkLines)
+		}
+		tail := shown[len(c.thinkPrefix):]
+		md := c.thinkMD
+		tailLines, _ := md.blocks(nil, tail, th, width, false)
+		if c.thinkPrefixCount > 0 {
+			lines = append(c.thinkLines[:c.thinkPrefixCount], tailLines...)
+		} else {
+			lines = tailLines
+		}
 	}
-	lines := append(c.thinkLines[:c.thinkPrefixCount], render.WrapText(tail, width, textStyle)...)
 	if rest != "" {
 		lines = append(lines, render.WrapText(omittedMarker(rest), width, th.Subtle())...)
 	}
 	c.thinkEntry = cur
+	c.thinkSecrets = cur.secrets
 	c.thinkLen = textLen
 	c.thinkWidth = width
 	c.thinkTheme = th.Name
@@ -1082,6 +1141,23 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		if ed.AllowMultiple && (ed.Added > 0 || ed.Removed > 0) {
 			line = line.Append(" /match", render.Style{Fg: th.Subtle().Fg, Bg: bg})
 		}
+		if sel {
+			modeLbl := ""
+			switch {
+			case ed.Tool == "patch_file":
+				modeLbl = "snippet lines"
+				if ed.AllowMultiple {
+					modeLbl = "snippet lines " + g.Dot + " per match"
+				}
+			case ed.Tool == "delete_file":
+				modeLbl = "file deleted"
+			}
+			if modeLbl != "" {
+				modeSt := th.Subtle()
+				modeSt.Bg = bg
+				line = line.Append("  "+g.Dot+" "+modeLbl, modeSt)
+			}
+		}
 		line.Truncate(r.W).Draw(b, r.X, y)
 		ins.fileRects = append(ins.fileRects, inspectorItemRect{
 			idx:  k,
@@ -1097,24 +1173,6 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 
 	if y >= r.Bottom() {
 		return
-	}
-	leftLbl := ""
-	selEdit := edits[idx].edit
-	switch {
-	case selEdit.Tool == "patch_file":
-		leftLbl = "snippet lines"
-		if selEdit.AllowMultiple {
-			leftLbl = "snippet lines · per match"
-		}
-	case selEdit.Tool == "delete_file":
-		leftLbl = "file deleted"
-	}
-	if leftLbl != "" {
-		if y+1 >= r.Bottom() {
-			return
-		}
-		render.Styled(leftLbl, th.Subtle()).Truncate(r.W).Draw(b, r.X, y)
-		y++
 	}
 
 	diffRect := render.Rect{X: r.X, Y: y, W: r.W, H: r.Bottom() - y}
@@ -1143,7 +1201,10 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []r
 	if ed.Tool == "write_file" && !ed.HasBaseline {
 		lines = append(lines, render.WrapText("Full-file write — no prior baseline in transcript", max(1, width), th.Subtle())...)
 	}
-	lines = append(lines, renderEditDiff(ed, th, width, renderedMaxLines)...)
+	lines = append(lines, renderEditDiffWithOpts(ed, th, width, diffChromeOpts{
+		SuppressHeader: true,
+		MaxLines:       renderedMaxLines,
+	})...)
 	c.diffEntry = ie.edit.Entry
 	c.diffDropped = c.dropped
 	c.diffPending = ie.pending
@@ -1197,8 +1258,8 @@ func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *
 	if st.Grants > 0 {
 		lines = append(lines, render.Styled(fmt.Sprintf("Overrides: %d human grant(s)", st.Grants), th.Status(StatusGranted)))
 	}
-	if deg := beyondPostureDegraded(st.Posture, st.Degraded); len(deg) > 0 {
-		lines = append(lines, render.WrapText("Unrun checks: "+strings.Join(deg, ", "), wrapW, th.Status(StatusDegraded))...)
+	if summary := summarizeDegraded(beyondPostureDegraded(st.Posture, st.Degraded), 2); summary != "" {
+		lines = append(lines, render.WrapText("Unrun checks: "+summary, wrapW, th.Status(StatusDegraded))...)
 	}
 
 	// Latest usage cost breakdown from transcript if present.

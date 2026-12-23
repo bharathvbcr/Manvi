@@ -313,7 +313,7 @@ func TestAdvW16DeveloperBuildResolvesNativeInstallPastAWrapperOnlyPATH(t *testin
 	root := t.TempDir()
 	advChdir(t, root)
 	t.Setenv("MANVI_PROJECT_ROOT", root)
-	home := t.TempDir()
+	home := resolvedTempDir(t)
 	t.Setenv("HOME", home)
 	t.Setenv("XDG_DATA_HOME", "")
 	t.Setenv("MANVI_CLAUDE_BINARY", "")

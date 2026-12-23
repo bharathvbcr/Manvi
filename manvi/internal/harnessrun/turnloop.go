@@ -4,6 +4,7 @@
 package harnessrun
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -158,7 +159,7 @@ func attachInboxConsumer(loopBus *bus.Bus, inbox <-chan string, log inboxLog) (b
 // logged. A harness that silently ran without its end-of-turn check would
 // report every turn as finished, which is the exact condition the check was
 // built to make impossible.
-func NewTurnLoop(face TurnFace, deps TurnDeps) (*agent.Loop, error) {
+func NewTurnLoop(ctx context.Context, face TurnFace, deps TurnDeps) (*agent.Loop, error) {
 	loopBus := bus.New()
 	var disposeInbox bus.Dispose
 	if deps.Inbox != nil {
@@ -171,7 +172,7 @@ func NewTurnLoop(face TurnFace, deps TurnDeps) (*agent.Loop, error) {
 			return nil, fmt.Errorf("the sub-agent inbox consumer could not be attached: %w", err)
 		}
 	}
-	loop, err := agent.NewLoop(agent.Config{
+	loop, err := agent.NewLoopContext(ctx, agent.Config{
 		Provider:        deps.Provider,
 		Registry:        deps.Models,
 		Model:           deps.Model,

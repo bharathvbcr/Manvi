@@ -213,7 +213,7 @@ func (l *Loop) summaryDue(ctx context.Context) ([]session.MessageSpan, int, erro
 	if err != nil {
 		return nil, 0, err
 	}
-	schemas := l.wireSchemas()
+	schemas := l.wireSchemas(ctx)
 	target, err := l.budgetTarget(ctx, schemas)
 	if err != nil {
 		return nil, 0, err
@@ -319,8 +319,8 @@ func (l *Loop) summaryStep(ctx context.Context, out *Outcome, covered []session.
 			after = append(after, s.Message)
 		}
 	}
-	fixed := l.requestTokens(nil)
-	report.Request = l.requestTokens(after)
+	fixed := l.requestTokens(ctx, nil)
+	report.Request = l.requestTokens(ctx, after)
 	report.Before, report.After = before-fixed, report.Request-fixed
 	if report.After >= report.Before {
 		return report, fmt.Errorf("the summary is no smaller than the conversation (about %d tokens against %d), so the conversation was kept",
@@ -333,7 +333,7 @@ func (l *Loop) summaryStep(ctx context.Context, out *Outcome, covered []session.
 	}); err != nil {
 		return report, err
 	}
-	if err := l.reopenFrame(); err != nil {
+	if err := l.reopenFrame(ctx); err != nil {
 		return report, err
 	}
 	return report, l.endStep()
@@ -342,14 +342,14 @@ func (l *Loop) summaryStep(ctx context.Context, out *Outcome, covered []session.
 // summaryRequest is the request that asks for the summary, and the estimated
 // size of a request carrying the conversation as it stands.
 func (l *Loop) summaryRequest(ctx context.Context) (llm.Request, int, error) {
-	if err := l.settleFrameContext(ctx); err != nil {
+	if err := l.settleFrame(ctx); err != nil {
 		return llm.Request{}, 0, err
 	}
 	messages, err := l.log.DeriveMessagesView()
 	if err != nil {
 		return llm.Request{}, 0, err
 	}
-	before := l.requestTokens(messages)
+	before := l.requestTokens(ctx, messages)
 	l.summarizing = true
 	prepared, _, err := l.compactPrepared(ctx, messages)
 	l.summarizing = false
@@ -363,7 +363,7 @@ func (l *Loop) summaryRequest(ctx context.Context) (llm.Request, int, error) {
 	}
 
 	request := l.newRequest(prepared.messages, l.schemas(), l.openingEffort())
-	if frame := l.frozenFrame(); frame != nil {
+	if frame := l.frozenFrame(ctx); frame != nil {
 		request.System, request.Tools = frame.System, frame.Tools
 	}
 	request.NoToolCalls = true
@@ -406,17 +406,17 @@ func (l *Loop) summaryMaxTokens(ctx context.Context, request llm.Request) int {
 		limit = min(limit, c.MaxOutputTokens)
 	}
 	budget := l.budgetFor(ctx)
-	limit = min(limit, budget.ContextWindow-budget.Overhead-l.requestTokens(request.Messages))
+	limit = min(limit, budget.ContextWindow-budget.Overhead-l.requestTokens(ctx, request.Messages))
 	return max(limit, l.cfg.MaxTokens)
 }
 
 // requestTokens estimates a request of this conversation carrying messages.
-func (l *Loop) requestTokens(messages []llm.Message) int {
+func (l *Loop) requestTokens(ctx context.Context, messages []llm.Message) int {
 	system := l.cfg.SystemPrompt
-	if frame := l.frozenFrame(); frame != nil {
+	if frame := l.frozenFrame(ctx); frame != nil {
 		system = frame.System
 	}
-	return l.calib.Calibrated(countRequestTokensFor(system, l.wireSchemas(), messages,
+	return l.calib.Calibrated(countRequestTokensFor(system, l.wireSchemas(ctx), messages,
 		CompactionTarget{Provider: l.cfg.Provider, Model: l.cfg.Model}, nil))
 }
 
@@ -446,8 +446,8 @@ func summaryText(request llm.Request, response llm.Response) (string, error) {
 // reopenFrame starts the wire frame again behind the summary, from the prompt and
 // tools this loop holds now. The notices that had moved the model on from the old
 // frame's prompt went with the conversation.
-func (l *Loop) reopenFrame() error {
-	frame := l.frozenFrame()
+func (l *Loop) reopenFrame(ctx context.Context) error {
+	frame := l.frozenFrame(ctx)
 	if frame == nil {
 		return nil
 	}

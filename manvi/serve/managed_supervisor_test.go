@@ -258,7 +258,7 @@ func containsAll(s string, subs ...string) bool {
 
 func TestBudgetPoolHaltsAllLanesAndRefusesAdmission(t *testing.T) {
 	pool := NewBudgetPool()
-	st, err := pool.Register("wave-1", 1.00)
+	st, err := pool.Register(t.Context(), "wave-1", 1.00)
 	if err != nil {
 		t.Fatalf("register failed: %v", err)
 	}
@@ -347,7 +347,7 @@ func TestMaviSessionSupervisorAndInlineApproval(t *testing.T) {
 	t.Cleanup(func() { _ = runner.Close() })
 
 	// Register a budget group and start a Mavi session in it.
-	if _, berr := runner.BudgetRegister(json.RawMessage(`{"group_id":"mavi-grp-1","max_budget_usd":2.0}`)); berr != nil {
+	if _, berr := runner.BudgetRegister(t.Context(), json.RawMessage(`{"group_id":"mavi-grp-1","max_budget_usd":2.0}`)); berr != nil {
 		t.Fatalf("BudgetRegister: %v", berr)
 	}
 	startRes, serr := runner.MaviStart(context.Background(), json.RawMessage(`{

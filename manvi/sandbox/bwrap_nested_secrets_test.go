@@ -20,11 +20,11 @@ func TestBwrapNestedSecretPathsAreCoveredByTheOuterMask(t *testing.T) {
 	inner := filepath.Join(outer, "tasks")
 	innerFile := filepath.Join(outer, "mh", "tools.py")
 	for _, d := range []string{worktree, inner, filepath.Dir(innerFile)} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(innerFile, []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(innerFile, []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	spec := WorkspaceSpec{
@@ -63,7 +63,7 @@ func TestBwrapNestedSecretPathsAreCoveredByTheOuterMask(t *testing.T) {
 	}
 	probe := append([]string{bwrap}, args...)
 	probe = append(probe, "--", "/bin/sh", "-c", "test ! -e "+innerFile)
-	out, rerr := exec.Command(probe[0], probe[1:]...).CombinedOutput()
+	out, rerr := exec.CommandContext(t.Context(), probe[0], probe[1:]...).CombinedOutput()
 	if rerr != nil && strings.Contains(string(out), "Read-only file system") {
 		t.Fatalf("bwrap refused the nested masks: %v: %s", rerr, out)
 	}
