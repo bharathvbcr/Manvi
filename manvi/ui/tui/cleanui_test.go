@@ -1215,9 +1215,9 @@ func TestTheFrameKeepsToItsPalette(t *testing.T) {
 
 		// A turn that has gone quiet, a search with matches, and a second
 		// session blocked on the operator.
-		a.Current().lastActivity = time.Now().Add(-time.Minute)
+		currentView(t, a).lastActivity = time.Now().Add(-time.Minute)
 		a.Current().SetBusy(true, "working")
-		a.Current().Scroll.SetSearch("the", th)
+		currentView(t, a).Scroll.SetSearch("the", th)
 		check("stalled, searching")
 		_ = a.AddSession("S2", "second")
 		a.Dispatch(ActionApprovalRequest{SessionID: "S2", Request: blockedRequest(true), Reply: make(chan ui.Decision, 1)})
@@ -1539,7 +1539,7 @@ func TestTheFooterKeepsWhatMatters(t *testing.T) {
 // a passing message at the top of the screen cannot cover it.
 func TestTheNotStrictRowSitsAboveTheComposer(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 	v.Status.Posture, v.Status.Grants = "strict", 1
 	const w, h = 100, 24
 	a.Dispatch(ActionResize{W: w, H: h})
@@ -1614,7 +1614,7 @@ func TestRoutineRowsShareOneQuietMark(t *testing.T) {
 func TestAShortTerminalKeepsTheNotStrictRow(t *testing.T) {
 	for _, h := range []int{2, 3, 4, 6, 10} {
 		a, _ := newTestApp()
-		a.Current().Status.Posture, a.Current().Status.Grants = "strict", 1
+		currentView(t, a).Status.Posture, currentView(t, a).Status.Grants = "strict", 1
 		a.Dispatch(ActionResize{W: 80, H: h})
 		rows := screen(a, 80, h)
 		if !strings.Contains(strings.Join(rows, "\n"), "not a strict run") {

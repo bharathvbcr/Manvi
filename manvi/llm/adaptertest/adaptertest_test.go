@@ -32,7 +32,9 @@ func TestServerRecordsConcurrentRequests(t *testing.T) {
 				return
 			}
 			defer resp.Body.Close()
-			io.Copy(io.Discard, resp.Body)
+			if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+				t.Error(err)
+			}
 			// Read while other requests are still being recorded.
 			s.Requests()
 			s.Headers()
@@ -67,7 +69,9 @@ func TestRequestsCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	got := s.Requests()
 	got[0] = "clobbered"

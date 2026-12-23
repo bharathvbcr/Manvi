@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 var t0 = time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
@@ -104,7 +105,7 @@ if [ -f "$d/fail" ]; then cat "$d/fail" >&2; exit 255; fi
 if [ -f "$d/stdout" ]; then cat "$d/stdout"; exit 0; fi
 printf '{"Version": 1, "AccessKeyId": "ASIAROLE%04d", "SecretAccessKey": "role-secret-%d", "SessionToken": "role-session-%d", "Expiration": "%s"}\n' "$n" "$n" "$n" "$(cat "$d/expires")"
 `
-	if err := os.WriteFile(c.path, []byte(script), 0o700); err != nil {
+	if err := execfiletest.WriteFile(c.path, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	c.expires(t, t0.Add(time.Hour))
@@ -381,7 +382,7 @@ func TestSSOProfileWithoutTheCLIIsUnusable(t *testing.T) {
 func TestCLIRunIsBoundedByTheContext(t *testing.T) {
 	f := newFixture(t, ssoConfig, "")
 	cli := newFakeCLI(t)
-	if err := os.WriteFile(cli.path, []byte("#!/bin/sh\nexec sleep 30\n"), 0o700); err != nil {
+	if err := execfiletest.WriteFile(cli.path, []byte("#!/bin/sh\nexec sleep 30\n")); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -524,5 +525,30 @@ func TestLegacyExpiryFormatParses(t *testing.T) {
 	got, err := parseExpiry("2020-06-17T10:02:08UTC")
 	if err != nil || !got.Equal(time.Date(2020, 6, 17, 10, 2, 8, 0, time.UTC)) {
 		t.Fatalf("parseExpiry = %v, %v", got, err)
+	}
+}
+
+// The CLI runs in the root folder, never where Manvi is working: a tool that
+// reads its settings from the current folder would read the project's. A
+// relative config path still means what it meant to Manvi.
+func TestTheCLIRunsAwayFromTheWorkingFolder(t *testing.T) {
+	f := newFixture(t, ssoConfig, "")
+	cli := newFakeCLI(t)
+	if err := execfiletest.WriteFile(cli.path, []byte("#!/bin/sh\npwd -P > '"+cli.dir+"/pwd'\nprintf '%s' \"$PWD\" > '"+cli.dir+"/pwdvar'\ncat \"$AWS_CONFIG_FILE\" > '"+cli.dir+"/config'\nexit 1\n")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Dir(f.config))
+	src := New("work", Options{ConfigFile: filepath.Base(f.config), KeysFile: f.keys, SSOCacheDir: f.cache, CLI: cli.path, Now: func() time.Time { return t0 }})
+	if _, err := src.Keys(t.Context()); err == nil {
+		t.Fatal("Keys succeeded from a CLI that failed")
+	}
+	if got := strings.TrimSpace(cli.read(t, "pwd")); got != "/" {
+		t.Errorf("the CLI ran in %q, want /", got)
+	}
+	if got := cli.read(t, "pwdvar"); got != "/" {
+		t.Errorf("the CLI was told PWD=%q, want /", got)
+	}
+	if got := cli.read(t, "config"); got != ssoConfig {
+		t.Errorf("the CLI read %q through AWS_CONFIG_FILE, want the profile's config", got)
 	}
 }

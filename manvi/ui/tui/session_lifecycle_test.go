@@ -28,7 +28,7 @@ func TestCancelDuringTurnWithQueuedPromptsDoesNotAutoSubmit(t *testing.T) {
 	if eff := key(a, "enter"); len(eff) != 0 {
 		t.Fatalf("second queued prompt unexpectedly submitted: %#v", eff)
 	}
-	v := a.Current()
+	v := currentView(t, a)
 	if len(v.Queued()) != 2 {
 		t.Fatalf("queued count = %d, want 2", len(v.Queued()))
 	}
@@ -67,7 +67,7 @@ func TestCancelDuringTurnWithQueuedPromptsDoesNotAutoSubmit(t *testing.T) {
 func TestFailedTurnDoesNotAutoSubmitQueuedPrompts(t *testing.T) {
 	a, _ := newTestApp()
 	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
-	v := a.Current()
+	v := currentView(t, a)
 	v.Queue("queued after failure")
 
 	effects := a.Dispatch(ActionTurnEnded{SessionID: "S1", Err: errors.New("provider error")})
@@ -134,7 +134,7 @@ func TestStartTurnSetsCanceledFlagOnContextCanceled(t *testing.T) {
 
 func TestClearQueueMethodAndKeyBinding(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 	v.Queue("one")
 	v.Queue("two")
 	if n := v.ClearQueue(); n != 2 {
@@ -192,7 +192,7 @@ func TestCtrlCDismissesOverlayWithoutClearingDraft(t *testing.T) {
 	if a.overlay != nil {
 		t.Fatal("ctrl+c did not dismiss overlay")
 	}
-	if got := a.Current().Prompt.Value(); got != "keep this draft" {
+	if got := currentView(t, a).Prompt.Value(); got != "keep this draft" {
 		t.Fatalf("draft = %q, want %q", got, "keep this draft")
 	}
 }
@@ -620,7 +620,7 @@ func TestClosingLifecycleStateDashboardChipAndGuards(t *testing.T) {
 	a.Dispatch(ActionResize{W: 120, H: 30})
 	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
 
-	s1 := a.viewByID("S1")
+	s1 := viewNamed(t, a, "S1")
 	s1.Queue("queued follow-up")
 
 	// Block S1 on two approval cards (one active, one queued behind it).

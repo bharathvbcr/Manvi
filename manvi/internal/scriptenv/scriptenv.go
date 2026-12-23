@@ -38,6 +38,11 @@ var Names = []string{
 	"MANVI_CONSUMER_DISPATCH_TOKEN",
 	"MANVI_RUN_ATTEMPT",
 	"MANVI_RUN_ID",
+	// check-consumers.sh: the sibling checkouts it builds against this tree.
+	"MANVI_CONSUMER_DEVCOUNCIL",
+	"MANVI_CONSUMER_GITPULSE",
+	// coherence-replay-ci.sh: this checkout, for forge-sched's replay script.
+	"MANVI_DIR",
 
 	// Read by the module itself (TestEveryVariableTheModuleReadsIsAcceptedByTheRegistry
 	// finds each read). Undeclared, setting one stopped Manvi at startup: Waylode
@@ -46,6 +51,7 @@ var Names = []string{
 	"MANVI_HOST_RESOURCE_DISK_PATH",           // cmd/manvi/serve_host_resource.go
 	"MANVI_HOST_RESOURCE_STATE_FILE",          // cmd/manvi/serve_host_resource.go
 	"MANVI_MEMGUARD_SOCKET",                   // cmd/manvi/serve.go
+	"MANVI_SERVE_SOCKET",                      // cmd/manvi/serve_client.go
 	"MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION", // cmd/manvi/serve.go
 	"MANVI_PR_REVIEW_ALLOW_EGRESS",            // cmd/manvi/review.go
 	"MANVI_PR_REVIEW_PROVIDER",                // cmd/manvi/serve.go
@@ -62,6 +68,13 @@ var Names = []string{
 	"MANVI_CLAUDE_HOME",                       // codingagent/claude_seat.go
 	"MANVI_PROXY_BRIDGE_SHA256",               // sandbox/container_bridge.go
 	"MANVI_CRED_BROKER_FD_ONLY",               // credentials/brokersource_unix.go
+	"MANVI_ALLOW_UNLOCKED_CREDENTIALS",        // credentials/credentials.go
+	"MANVI_BWRAP_PATH",                        // sandbox/policy.go
+	"MANVI_PASTA_PATH",                        // sandbox/policy.go
+	"MANVI_RELAY_URL",                         // cmd/manvi-review-worker/main.go
+	"MANVI_RELAY_WORKER_SECRET",               // cmd/manvi-review-worker/main.go
+	"MANVI_MIRROR_ROOT",                       // cmd/manvi-review-worker/main.go
+	"MANVI_GIT_CLONE_BASE_URL",                // cmd/manvi-review-worker/main.go
 }
 
 func init() {

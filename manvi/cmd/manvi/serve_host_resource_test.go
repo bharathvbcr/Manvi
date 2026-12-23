@@ -33,7 +33,7 @@ func TestServeHostResourceEnvAndFlagOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseHostResourceEnv: %v", err)
 	}
-	if cfg.StateFile != stateEnv || cfg.DiskPath != "/tmp" || cfg.PollInterval != 3*time.Second || cfg.StateMaxAge != 8*time.Second {
+	if cfg.StateFile != stateEnv || cfg.DiskPath != filepath.Clean("/tmp") || cfg.PollInterval != 3*time.Second || cfg.StateMaxAge != 8*time.Second {
 		t.Fatalf("unexpected env cfg: %+v", cfg)
 	}
 	if cfg.EnterSamples != 4 || cfg.ExitSamples != 6 || cfg.Thresholds.MemAvailElevatedMiB != 4096 || cfg.Thresholds.MemAvailSevereMiB != 1536 {

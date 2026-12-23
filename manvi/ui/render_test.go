@@ -356,13 +356,11 @@ func TestColourSurvivesADecoratedStdout(t *testing.T) {
 	// ran — on a CI runner, which is every run that matters here. What
 	// ShouldColor actually asks is whether the far end is a character device,
 	// and /dev/null is one on every platform this builds for.
-	saved, had := os.LookupEnv("NO_COLOR")
-	os.Unsetenv("NO_COLOR")
-	t.Cleanup(func() {
-		if had {
-			os.Setenv("NO_COLOR", saved)
-		}
-	})
+	// Setenv first, so the variable is put back as it was when the test ends.
+	t.Setenv("NO_COLOR", "")
+	if err := os.Unsetenv("NO_COLOR"); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("TERM", "xterm-256color")
 
 	device, err := os.Open(os.DevNull)

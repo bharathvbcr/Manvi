@@ -112,7 +112,7 @@ thing under .devcouncil/ meant to be committed; the environment still wins
 over it for a single run. 'manvi flags' shows where each value came from.
 `
 
-var usage = clidocs.FormatUsage(usageHeader, usageFooter)
+var usage = sync.OnceValue(func() string { return clidocs.FormatUsage(usageHeader, usageFooter) })
 
 // processExitFns holds teardown work registered by the surfaces that own
 // child processes, drained when run() returns. A slice under a mutex rather
@@ -375,7 +375,7 @@ func run(out, notes io.Writer, args []string) error {
 	args, _ = takeAllowUnlockedCredentials(args)
 
 	if len(args) > 0 && (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
-		_, _ = fmt.Fprint(out, usage)
+		_, _ = fmt.Fprint(out, usage())
 		return nil
 	}
 

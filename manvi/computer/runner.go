@@ -1110,10 +1110,11 @@ func observedValue(opts RunOptions, outputs map[string]workflow.Value, command w
 	}
 	typ := "string"
 	currency := ""
-	if command.Step.Kind == "extract" {
+	switch command.Step.Kind {
+	case "extract":
 		typ = command.Step.OutputType
 		currency = command.Step.Currency
-	} else if command.Step.Kind == "assert" || command.Step.Kind == "branch" || command.Step.Kind == "wait" {
+	case "assert", "branch", "wait":
 		if command.Step.Predicate.Op != "exists" {
 			expected, err := workflow.Resolve(command.Step.Predicate.Expected, opts.Inputs, outputs)
 			if err != nil {

@@ -21,7 +21,7 @@ func advThree(t *testing.T, req ui.Request) (*App, *fakeClock, chan ui.Decision)
 	clk := newFakeClock(a)
 	drawAt(a, 100, 30)
 	clickTab(t, a, 1)
-	if a.Current().ID != "S2" {
+	if currentView(t, a).ID != "S2" {
 		t.Fatalf("setup: current is %q", a.Current().ID)
 	}
 	reply := make(chan ui.Decision, 1)
@@ -112,14 +112,14 @@ func TestAdvRemoveSessionBelowActiveLeavesTheOldCardOpen(t *testing.T) {
 	// S2's card is painted and quiet has passed; a stray wheel notch arms it.
 	a.Dispatch(ActionScroll{X: 1, Y: 1, Delta: 1})
 	a.RemoveSession("S1")
-	if a.Current().ID != "S2" {
+	if currentView(t, a).ID != "S2" {
 		t.Fatalf("setup: removing a lower session changed the view on screen to %q", a.Current().ID)
 	}
 	clk.advance(time.Second)
 	a.cycleSession(1)
 	clk.advance(time.Second)
 	a.cycleSession(-1)
-	if a.Current().ID != "S2" {
+	if currentView(t, a).ID != "S2" {
 		t.Fatalf("setup: cycling reached %q", a.Current().ID)
 	}
 	drawAt(a, 100, 30)
@@ -232,7 +232,7 @@ func TestAdvMotionAndReleaseDoNotConsumeTheReturnedDrop(t *testing.T) {
 	a.Dispatch(ActionMotion{X: 5, Y: 5})
 	a.Dispatch(ActionRelease{})
 	effects := a.Dispatch(ActionRune{Runes: []rune{'1'}})
-	if advDecided(effects, reply) || a.Current().Approval().stage != stageChoose {
+	if advDecided(effects, reply) || currentCard(t, a).stage != stageChoose {
 		t.Fatalf("motion/release let the first key act: %+v", effects)
 	}
 }
@@ -246,7 +246,7 @@ func TestAdvClickOnReturnedCardOptionIsDroppedAndDoubleClickDoesNotAnswer(t *tes
 	clickTab(t, a, 0)
 	drawAt(a, 100, 30)
 	clk.advance(approvalQuiet + time.Millisecond)
-	card := a.Current().Approval()
+	card := currentCard(t, a)
 	if len(card.optionRows) == 0 {
 		t.Fatal("setup: no option rows")
 	}
@@ -270,12 +270,12 @@ func TestAdvPasteOfDigitsAfterReturnIsDroppedAndNeverAnswers(t *testing.T) {
 	drawAt(a, 100, 30)
 	clk.advance(approvalQuiet + time.Millisecond)
 	effects := a.Dispatch(ActionPaste{Text: "2\n"})
-	if advDecided(effects, reply) || a.Current().Approval().stage != stageChoose {
+	if advDecided(effects, reply) || currentCard(t, a).stage != stageChoose {
 		t.Fatalf("a paste after return acted on the card: %+v", effects)
 	}
 	// The paste consumed the drop and restarted quiet; a digit now is dropped.
 	effects = a.Dispatch(ActionRune{Runes: []rune{'2'}})
-	if advDecided(effects, reply) || a.Current().Approval().stage != stageChoose {
+	if advDecided(effects, reply) || currentCard(t, a).stage != stageChoose {
 		t.Fatalf("a digit right after the paste acted: %+v", effects)
 	}
 }
@@ -287,12 +287,12 @@ func TestAdvPasteIntoArmedCardAtChooseStageDoesNothing(t *testing.T) {
 	a.Dispatch(ActionKey{Binding: "down"}) // arms
 	clk.advance(time.Millisecond)
 	effects := a.Dispatch(ActionPaste{Text: "2\n1\n2\n"})
-	if advDecided(effects, reply) || a.Current().Approval().stage != stageChoose {
+	if advDecided(effects, reply) || currentCard(t, a).stage != stageChoose {
 		t.Fatalf("a paste acted on an armed card at the choose stage: %+v stage=%v", effects, a.Current().Approval().stage)
 	}
 	// A multi-rune "digits" chunk is not a digit binding.
 	effects = a.Dispatch(ActionRune{Runes: []rune{'1', '2'}})
-	if advDecided(effects, reply) || a.Current().Approval().stage != stageChoose {
+	if advDecided(effects, reply) || currentCard(t, a).stage != stageChoose {
 		t.Fatalf("a multi-rune chunk acted: %+v", effects)
 	}
 }

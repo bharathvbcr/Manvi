@@ -37,7 +37,7 @@ func TestAFileLeftByACrashedWriteIsNotListed(t *testing.T) {
 	if _, err := store.Create("a.md", "x", Metadata{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".a.md.0123456789abcdef.tmp"), []byte("half"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".a.md.0123456789abcdef.tmp"), []byte("half"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	arts, err := store.List()

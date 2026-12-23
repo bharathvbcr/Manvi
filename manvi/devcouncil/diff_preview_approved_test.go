@@ -42,10 +42,10 @@ func TestApprovedFileEscalationsCarryADiffAndStillApply(t *testing.T) {
 		approver := &recordingApprover{decision: ui.Decision{Allow: true, Reason: "reviewed patch", By: "human"}}
 		f := newFixture(t).withApprover(approver)
 		target := filepath.Join(f.root, "internal", "existing.go")
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(target, []byte("package calc\n\nfunc Old() int { return 1 }\n"), 0o644); err != nil {
+		if err := os.WriteFile(target, []byte("package calc\n\nfunc Old() int { return 1 }\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
@@ -76,10 +76,10 @@ func TestApprovedFileEscalationsCarryADiffAndStillApply(t *testing.T) {
 		approver := &recordingApprover{decision: ui.Decision{Allow: true, Reason: "reviewed delete", By: "human"}}
 		f := newFixture(t).withApprover(approver)
 		target := filepath.Join(f.root, "internal", "obsolete.go")
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(target, []byte("package calc\n\nfunc Gone() {}\n"), 0o644); err != nil {
+		if err := os.WriteFile(target, []byte("package calc\n\nfunc Gone() {}\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})

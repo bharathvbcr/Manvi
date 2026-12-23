@@ -817,8 +817,8 @@ func capContentToBytes(toolName string, content llm.Content, maxBytes int) (llm.
 			if keepWhole[idx] {
 				continue
 			}
-			tb := content[ci].(llm.TextBlock)
-			if len(tb.Text) <= share {
+			tb, ok := content[ci].(llm.TextBlock)
+			if ok && len(tb.Text) <= share {
 				keepWhole[idx] = true
 				remBudget -= len(tb.Text)
 				remCount--
@@ -841,7 +841,10 @@ func capContentToBytes(toolName string, content llm.Content, maxBytes int) (llm.
 		if remCount > 0 {
 			share = remBudget / remCount
 		}
-		tb := content[ci].(llm.TextBlock)
+		tb, ok := content[ci].(llm.TextBlock)
+		if !ok {
+			continue
+		}
 		capped, did := CapTextToBytes(toolName, tb.Text, share)
 		if did {
 			truncated = true

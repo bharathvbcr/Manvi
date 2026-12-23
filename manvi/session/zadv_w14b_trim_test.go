@@ -491,11 +491,11 @@ func readFileOf(t *testing.T, s *Store, id string) ([]byte, error) {
 		trimmedTurns int
 		oversizeInt  int
 	)
-	if err := db.QueryRow(`SELECT created_at, updated_at, turns, trimmed_turns, oversize FROM sessions WHERE id = ?`, id).
+	if err := db.QueryRowContext(t.Context(), `SELECT created_at, updated_at, turns, trimmed_turns, oversize FROM sessions WHERE id = ?`, id).
 		Scan(&createdStr, &updatedStr, &turns, &trimmedTurns, &oversizeInt); err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(`SELECT seq, type, at, turn, step, data FROM events WHERE session_id = ? ORDER BY seq ASC`, id)
+	rows, err := db.QueryContext(t.Context(), `SELECT seq, type, at, turn, step, data FROM events WHERE session_id = ? ORDER BY seq ASC`, id)
 	if err != nil {
 		return nil, err
 	}
