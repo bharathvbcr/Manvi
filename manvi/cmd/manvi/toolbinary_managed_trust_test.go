@@ -331,8 +331,8 @@ func TestTheAWSCLIIsNotTakenFromAnAgentWritableDirectory(t *testing.T) {
 	planted := filepath.Join(root, "bin")
 	writeExecFile(t, filepath.Join(planted, "aws"), []byte("#!/bin/sh\n"))
 	t.Setenv("PATH", planted)
-	if got, err := awsprofile.LookCLI("aws"); err == nil || !strings.Contains(err.Error(), "agent-writable") {
-		t.Fatalf("LookCLI = %q, %v; want a refusal naming the agent-writable directory", got, err)
+	if got, err := awsprofile.LookCLI("aws"); err == nil || !strings.Contains(err.Error(), "the agent can write") {
+		t.Fatalf("LookCLI = %q, %v; want a refusal saying the agent can write it", got, err)
 	}
 	trusted := resolvedTempDir(t)
 	writeExecFile(t, filepath.Join(trusted, "aws"), []byte("#!/bin/sh\n"))

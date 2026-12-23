@@ -430,13 +430,18 @@ func staticKeys(sec map[string]string) (Keys, bool, error) {
 }
 
 // path resolves an explicit option, then the environment override, then the
-// default under ~/.aws.
+// default under ~/.aws. It is absolute, because the CLI that is handed it runs in
+// another folder.
 func (s *Source) path(explicit, env, base string) (string, error) {
-	if explicit != "" {
-		return explicit, nil
-	}
-	if v := strings.TrimSpace(os.Getenv(env)); v != "" {
-		return v, nil
+	for _, v := range []string{explicit, strings.TrimSpace(os.Getenv(env))} {
+		if v == "" {
+			continue
+		}
+		abs, err := filepath.Abs(v)
+		if err != nil {
+			return "", s.errorf("locate %s: %w", v, err)
+		}
+		return abs, nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -499,7 +504,8 @@ func parseExpiry(v string) (time.Time, error) {
 // LookCLI finds the AWS CLI when Options.CLI names none. The default refuses a
 // match in the current directory. A host that runs an agent replaces it with its
 // own rule for which PATH entries the agent cannot write, because the program
-// found here is handed the operator's AWS files.
+// found here is handed the operator's AWS files. The error wraps exec.ErrNotFound
+// only when there is no AWS CLI, so one that is refused is not reported missing.
 var LookCLI = exec.LookPath
 
 // cli resolves the AWS CLI executable.
@@ -509,8 +515,15 @@ func (s *Source) cli() (string, error) {
 		look, name = LookCLI, "aws"
 	}
 	path, err := look(name)
-	if err != nil {
+	switch {
+	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist):
 		return "", s.errorf("is an SSO profile, and SSO keys are fetched with the AWS CLI, which was not found (%w); install AWS CLI v2", err)
+	case err != nil:
+		return "", s.errorf("is an SSO profile, and SSO keys are fetched with the AWS CLI: %w", err)
+	}
+	// Absolute, because it is run in another folder.
+	if path, err = filepath.Abs(path); err != nil {
+		return "", s.errorf("locate the AWS CLI: %w", err)
 	}
 	return path, nil
 }
@@ -538,7 +551,12 @@ func (s *Source) fetchSSO(ctx context.Context) (Keys, error) {
 	// The operator's own tool acting for the operator: this process's
 	// environment without provider keys, reading the same files this Source
 	// read.
-	cmd.Env = append(childenv.Inherit(), "AWS_CONFIG_FILE="+configPath, "AWS_SHARED_CREDENTIALS_FILE="+keysPath)
+	//
+	// It runs in the root folder. A version manager standing in for aws reads
+	// settings from the current folder and those above it, and Manvi's current
+	// folder is a repository's.
+	cmd.Dir = filepath.VolumeName(bin) + string(filepath.Separator)
+	cmd.Env = append(childenv.Inherit(), "AWS_CONFIG_FILE="+configPath, "AWS_SHARED_CREDENTIALS_FILE="+keysPath, "PWD="+cmd.Dir)
 	stdout := &cappedBuffer{limit: maxCLIOutput}
 	stderr := &cappedBuffer{limit: maxCLIStderr}
 	cmd.Stdout, cmd.Stderr = stdout, stderr

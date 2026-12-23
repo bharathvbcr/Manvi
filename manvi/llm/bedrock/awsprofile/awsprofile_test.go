@@ -527,3 +527,28 @@ func TestLegacyExpiryFormatParses(t *testing.T) {
 		t.Fatalf("parseExpiry = %v, %v", got, err)
 	}
 }
+
+// The CLI runs in the root folder, never where Manvi is working: a tool that
+// reads its settings from the current folder would read the project's. A
+// relative config path still means what it meant to Manvi.
+func TestTheCLIRunsAwayFromTheWorkingFolder(t *testing.T) {
+	f := newFixture(t, ssoConfig, "")
+	cli := newFakeCLI(t)
+	if err := execfiletest.WriteFile(cli.path, []byte("#!/bin/sh\npwd -P > '"+cli.dir+"/pwd'\nprintf '%s' \"$PWD\" > '"+cli.dir+"/pwdvar'\ncat \"$AWS_CONFIG_FILE\" > '"+cli.dir+"/config'\nexit 1\n")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Dir(f.config))
+	src := New("work", Options{ConfigFile: filepath.Base(f.config), KeysFile: f.keys, SSOCacheDir: f.cache, CLI: cli.path, Now: func() time.Time { return t0 }})
+	if _, err := src.Keys(t.Context()); err == nil {
+		t.Fatal("Keys succeeded from a CLI that failed")
+	}
+	if got := strings.TrimSpace(cli.read(t, "pwd")); got != "/" {
+		t.Errorf("the CLI ran in %q, want /", got)
+	}
+	if got := cli.read(t, "pwdvar"); got != "/" {
+		t.Errorf("the CLI was told PWD=%q, want /", got)
+	}
+	if got := cli.read(t, "config"); got != ssoConfig {
+		t.Errorf("the CLI read %q through AWS_CONFIG_FILE, want the profile's config", got)
+	}
+}
