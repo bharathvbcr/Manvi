@@ -93,6 +93,7 @@ func TestAHostCommandIsAllowedOnlyWhenMarked(t *testing.T) {
 		{"am", "--skip"},
 		{"update-ref", "--no-deref", "-d", "refs/stash", hostTestOID},
 		{"stash", "store", "-m", "On main: it's $(half) done", hostTestOID},
+		{"stash", "push", "--staged", "-m", "--all: it's $(half) done"},
 	} {
 		p := marked(root, argv...)
 		d := judgeCommand(t, host, p)
@@ -121,6 +122,13 @@ func TestAMarkerThatDoesNotFitChangesNothing(t *testing.T) {
 		marked(root, "-c", "core.hooksPath=/dev/null", "update-ref", "--no-deref", "-d", "refs/stash", hostTestOID),
 		marked(root, "stash", "clear", "--"),
 		marked(root, "-c", "core.hooksPath=/dev/null", "stash", "clear"),
+		marked(root, "stash", "push", "--staged"),
+		marked(root, "stash", "push", "-m", "x", "--staged"),
+		marked(root, "stash", "push", "--staged", "-u", "-m", "x"),
+		marked(root, "stash", "push", "--staged", "--keep-index", "-m", "x"),
+		marked(root, "stash", "push", "--staged", "-m", "x", "--", ":(literal)a.txt"),
+		marked(root, "stash", "push", "--staged", "-m", "x", "--pathspec-from-file=x"),
+		marked(root, "-c", "core.hooksPath=/dev/null", "stash", "push", "--staged", "-m", "x"),
 		marked(root, "stash", "store", hostTestOID),
 		marked(root, "stash", "store", "-q", "-m", "x", hostTestOID),
 		marked(root, "stash", "store", hostTestOID, "-m", "x"),
@@ -157,6 +165,8 @@ func TestAMarkerThatDoesNotFitChangesNothing(t *testing.T) {
 		{Command: "git update-ref --no-deref -d refs/stash " + hostTestOID, HostArgv: []string{"git", "update-ref", "--no-deref", "-d", "refs/stash", hostTestOID}},
 		{Command: "git update-ref --no-deref -d refs/stash " + hostTestOID, Root: root, HostArgv: []string{"git", "update-ref", "--no-deref", "-d", "refs/stash", hostTestOID2}},
 		{Command: "GIT_DIR=/x git update-ref --no-deref -d refs/stash " + hostTestOID, Root: root, HostArgv: []string{"git", "update-ref", "--no-deref", "-d", "refs/stash", hostTestOID}},
+		{Command: "GIT_DIR=/x git stash push --staged -m x", Root: root, HostArgv: []string{"git", "stash", "push", "--staged", "-m", "x"}},
+		{Command: "git stash push --staged -m x", Root: root, HostArgv: []string{"git", "stash", "push", "--staged", "-m", "y"}},
 		{Command: "GIT_DIR=/x git stash store -m x " + hostTestOID, Root: root, HostArgv: []string{"git", "stash", "store", "-m", "x", hostTestOID}},
 		{Command: "git stash store -m x " + hostTestOID, Root: root, HostArgv: []string{"git", "stash", "store", "-m", "x", hostTestOID2}},
 		{Command: "sh -c 'git stash create'", Root: root, HostArgv: []string{"git", "stash", "create"}},
