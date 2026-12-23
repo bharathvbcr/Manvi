@@ -287,6 +287,13 @@ func beginImmediate(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
 	return conn, nil
 }
 
+// rollback ends conn's open transaction even when ctx is already cancelled. A
+// ROLLBACK sent on a cancelled context never runs, and closing conn would then
+// return it to the pool with the transaction, and its write lock, still open.
+func rollback(ctx context.Context, conn *sql.Conn) {
+	_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+}
+
 // eventRowChecksum computes a canonical SHA-256 digest over every column of an
 // event row so any in-place tampering of payload or metadata is caught on read.
 func eventRowChecksum(sessionID string, seq int, typ Type, at string, turn, step int, data []byte) string {

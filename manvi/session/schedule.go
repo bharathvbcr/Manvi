@@ -139,11 +139,11 @@ func (s *Store) CreateSchedule(ctx context.Context, sched Schedule) (Schedule, e
 		sched.ApprovalID,
 	)
 	if err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return Schedule{}, fmt.Errorf("session: insert schedule %s: %w", sched.ID, err)
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return Schedule{}, fmt.Errorf("session: commit schedule %s: %w", sched.ID, err)
 	}
 	return sched, nil
@@ -294,14 +294,14 @@ func (s *Store) CancelSchedule(ctx context.Context, idOrPrefix string) (Schedule
 		FROM schedules WHERE id = ?`, existing.ID)
 	cur, err := scanSchedule(row)
 	if err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		if errors.Is(err, sql.ErrNoRows) {
 			return Schedule{}, false, ErrScheduleNotFound
 		}
 		return Schedule{}, false, err
 	}
 	if cur.Status != SchedulePending && cur.Status != ScheduleRunning && cur.Status != ScheduleApprovalWaiting {
-		_, _ = conn.ExecContext(ctx, "COMMIT")
+		rollback(ctx, conn)
 		return cur, false, nil
 	}
 	now := s.clock().UTC()
@@ -313,11 +313,11 @@ func (s *Store) CancelSchedule(ctx context.Context, idOrPrefix string) (Schedule
 		string(ScheduleCancelled), nowStr, nowStr, cur.ID,
 	)
 	if err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return Schedule{}, false, fmt.Errorf("session: cancel schedule %s: %w", cur.ID, err)
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return Schedule{}, false, fmt.Errorf("session: commit cancel schedule %s: %w", cur.ID, err)
 	}
 	cur.Status = ScheduleCancelled
@@ -381,7 +381,7 @@ func (s *Store) ClaimDueSchedules(ctx context.Context, now time.Time, limit int)
 		return out, nil
 	}()
 	if err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return nil, err
 	}
 
@@ -393,7 +393,7 @@ func (s *Store) ClaimDueSchedules(ctx context.Context, now time.Time, limit int)
 			string(ScheduleRunning), nowStr, nowStr, claimed[i].ID, string(SchedulePending),
 		)
 		if err != nil {
-			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+			rollback(ctx, conn)
 			return nil, fmt.Errorf("session: claim schedule %s: %w", claimed[i].ID, err)
 		}
 		claimed[i].Status = ScheduleRunning
@@ -405,7 +405,7 @@ func (s *Store) ClaimDueSchedules(ctx context.Context, now time.Time, limit int)
 	}
 
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return nil, fmt.Errorf("session: commit claim due schedules: %w", err)
 	}
 	return claimed, nil
@@ -438,12 +438,12 @@ func (s *Store) UpdateScheduleStatus(ctx context.Context, id string, status Sche
 		string(status), nowStr, finishedStr, finishedStr, lastErr, approvalID, id,
 	)
 	if err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return Schedule{}, fmt.Errorf("session: update schedule %s: %w", id, err)
 	}
 	affected, _ := res.RowsAffected()
 	if affected == 0 {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return Schedule{}, ErrScheduleNotFound
 	}
 	row := conn.QueryRowContext(ctx, `
@@ -452,11 +452,11 @@ func (s *Store) UpdateScheduleStatus(ctx context.Context, id string, status Sche
 		FROM schedules WHERE id = ?`, id)
 	updated, err := scanSchedule(row)
 	if err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return Schedule{}, err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return Schedule{}, fmt.Errorf("session: commit schedule %s: %w", id, err)
 	}
 	return updated, nil
@@ -493,12 +493,12 @@ func (s *Store) RecoverInterruptedSchedules(ctx context.Context) (int, error) {
 		string(ScheduleRunning), string(ScheduleApprovalWaiting),
 	)
 	if err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return 0, fmt.Errorf("session: recover interrupted schedules: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		rollback(ctx, conn)
 		return 0, fmt.Errorf("session: commit recover schedules: %w", err)
 	}
 	return int(n), nil

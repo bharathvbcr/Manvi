@@ -108,3 +108,37 @@ func TestSchedulePersistAcrossReopenAndClaim(t *testing.T) {
 		t.Fatalf("GetSchedule missing err = %v, want ErrScheduleNotFound", err)
 	}
 }
+
+// The store pools one connection, so a transaction left open by a cancelled
+// call would fail every later write.
+func TestScheduleCancelledMidTransactionRollsBack(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	st := NewStore(t.TempDir())
+	st.Now = func() time.Time { return now }
+	defer func() { _ = st.Close() }()
+
+	sched, err := st.CreateSchedule(context.Background(), Schedule{
+		SessionID: "sess-1", Prompt: "p", RunAt: now.Add(time.Minute), WorkDir: "/repo",
+	})
+	if err != nil {
+		t.Fatalf("CreateSchedule: %v", err)
+	}
+
+	// UpdateScheduleStatus reads the clock after BEGIN IMMEDIATE.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	st.Now = func() time.Time { cancel(); return now }
+	if _, err := st.UpdateScheduleStatus(ctx, sched.ID, ScheduleRunning, "", ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled update: got %v, want context.Canceled", err)
+	}
+
+	st.Now = func() time.Time { return now }
+	got, err := st.UpdateScheduleStatus(context.Background(), sched.ID, ScheduleRunning, "", "")
+	if err != nil {
+		t.Fatalf("update after a cancelled one: %v", err)
+	}
+	if got.Status != ScheduleRunning {
+		t.Fatalf("status = %s, want %s", got.Status, ScheduleRunning)
+	}
+}
