@@ -146,15 +146,15 @@ func TestDiffContractUnifiedFormatHeadersAndApplyCheck(t *testing.T) {
 
 	// Validate with real git apply --check and patch --dry-run when available.
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "multi.txt"), []byte(beforeMulti), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "multi.txt"), []byte(beforeMulti), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "obsolete.txt"), []byte("gone1\ngone2\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "obsolete.txt"), []byte("gone1\ngone2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
 	if gitBin, err := exec.LookPath("git"); err == nil {
-		initCmd := exec.Command(gitBin, "init", "-q")
+		initCmd := exec.CommandContext(t.Context(), gitBin, "init", "-q")
 		initCmd.Dir = dir
 		if out, err := initCmd.CombinedOutput(); err != nil {
 			t.Fatalf("git init failed: %v\n%s", err, out)
@@ -164,7 +164,7 @@ func TestDiffContractUnifiedFormatHeadersAndApplyCheck(t *testing.T) {
 			"multi":  multiDiff,
 			"delete": deleteDiff,
 		} {
-			cmd := exec.Command(gitBin, "apply", "--check", "-")
+			cmd := exec.CommandContext(t.Context(), gitBin, "apply", "--check", "-")
 			cmd.Dir = dir
 			cmd.Stdin = strings.NewReader(patchText)
 			if out, err := cmd.CombinedOutput(); err != nil {
@@ -179,7 +179,7 @@ func TestDiffContractUnifiedFormatHeadersAndApplyCheck(t *testing.T) {
 			"multi":  multiDiff,
 			"delete": deleteDiff,
 		} {
-			cmd := exec.Command(patchBin, "--dry-run", "-p1")
+			cmd := exec.CommandContext(t.Context(), patchBin, "--dry-run", "-p1")
 			cmd.Dir = dir
 			cmd.Stdin = strings.NewReader(patchText)
 			if out, err := cmd.CombinedOutput(); err != nil {

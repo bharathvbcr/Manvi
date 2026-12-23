@@ -128,10 +128,11 @@ func (c *continuation) observeEnvelope(kind string, envelope *continuationEnvelo
 		// The documented nested form carries content fragments inside step.
 		if ev.Step != nil {
 			for _, part := range ev.Step.Content {
-				if part.Type == DeltaText {
+				switch part.Type {
+				case DeltaText:
 					s.text.WriteString(part.Text)
 					c.bytes += len(part.Text)
-				} else if part.Type == DeltaThought {
+				case DeltaThought:
 					v := part.Thought
 					if v == "" {
 						v = part.Text
@@ -314,8 +315,9 @@ func stripThoughtSummary(raw json.RawMessage) (json.RawMessage, error) {
 		return raw, nil
 	}
 	var fields map[string]json.RawMessage
-	if json.Unmarshal(raw, &fields) != nil {
-		return raw, nil
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		// Returning raw here would replay the summary this is meant to remove.
+		return nil, fmt.Errorf("reading a thought step's fields: %w", err)
 	}
 	if !deleteThoughtSummaryFields(fields) {
 		return raw, nil

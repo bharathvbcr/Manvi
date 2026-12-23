@@ -16,17 +16,22 @@ func TestProvisionWorktreeWritesRelativePointerAndSurvivesRelocation(t *testing.
 		t.Skip("installed git is older than 2.48")
 	}
 
-	outer := t.TempDir()
+	// The lease path comes back resolved, and the test moves its parent and
+	// follows the relative path, so both must be spelled the same way.
+	outer, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	oldParent := filepath.Join(outer, "mount-a")
 	newParent := filepath.Join(outer, "mount-b")
 	oldRepo := filepath.Join(oldParent, "repo")
-	if err := os.MkdirAll(oldRepo, 0o755); err != nil {
+	if err := os.MkdirAll(oldRepo, 0o750); err != nil {
 		t.Fatal(err)
 	}
 
 	run := func(dir string, args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd := exec.CommandContext(t.Context(), "git", append([]string{"-C", dir}, args...)...)
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Test",
 			"GIT_AUTHOR_EMAIL=test@example.com",
@@ -41,7 +46,7 @@ func TestProvisionWorktreeWritesRelativePointerAndSurvivesRelocation(t *testing.
 	}
 
 	run(oldRepo, "init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(oldRepo, "README.md"), []byte("hi\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(oldRepo, "README.md"), []byte("hi\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	run(oldRepo, "add", "README.md")

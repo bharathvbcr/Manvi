@@ -86,7 +86,7 @@ func mcpStub(t *testing.T) string {
 			return
 		}
 		bin := filepath.Join(mcpStubDir, exeName("stub"))
-		if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, src).CombinedOutput(); err != nil {
 			mcpStubErr = fmt.Errorf("building the MCP stub: %w\n%s", err, out)
 			return
 		}

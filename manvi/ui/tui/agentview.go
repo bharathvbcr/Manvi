@@ -636,9 +636,12 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 
 	// Rotate placeholder tip if empty
 	if v.Prompt.Empty() {
-		v.Prompt.Placeholder = Tip(tick / 50)
 		if v.modalOpen {
 			v.Prompt.Placeholder = ""
+		} else if fxOn {
+			v.Prompt.Placeholder = Tip(tick / 50)
+		} else {
+			v.Prompt.Placeholder = Tip(0)
 		}
 	}
 
@@ -1104,10 +1107,10 @@ func (v *AgentView) drawQueue(b *render.Buffer, r render.Rect, th Theme) {
 	}
 	b.Fill(r, ' ', th.Base())
 	g := th.Glyphs()
-	header := "queued while busy — sent when this turn ends"
+	header := "queued (sends after turn)"
 	headerStyle := th.Subtle()
 	if v.queuePaused {
-		header = "queue paused — /queue send, /queue edit, or /queue clear"
+		header = "queue paused: /queue send|edit|clear"
 		headerStyle = th.Status(StatusWarn)
 	}
 	render.Styled(header, headerStyle).

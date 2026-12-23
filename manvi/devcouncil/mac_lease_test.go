@@ -150,7 +150,7 @@ func TestMacLeaseClassClassification(t *testing.T) {
 
 func TestMacLeaseSanitizedEnvAndForgeRouteEnvOmitWaylodeShimWhenBrokerActive(t *testing.T) {
 	shimDir := filepath.Join(t.TempDir(), "lease-bin")
-	if err := os.Mkdir(shimDir, 0o755); err != nil {
+	if err := os.Mkdir(shimDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	workDir := t.TempDir()

@@ -470,10 +470,15 @@ test("consumers: a Jarvis that no longer builds against this checkout fails the 
   assert.match(run.out, /Jarvis no longer builds or vets against this checkout/);
 });
 
-test("consumers: a Jarvis with a mismatched Go patch version fails the gate", () => {
-  const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis("1.27.4") });
+test("consumers: a Jarvis below Manvi's Go language floor fails the gate", () => {
+  const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis("1.26.9") });
   assert.notEqual(run.status, 0, run.out);
-  assert.match(run.out, /Go version mismatch/);
+  assert.match(run.out, /below the go \S+ manvi\/go\.mod requires/);
+});
+
+test("consumers: a Jarvis on a newer Go patch than Manvi's floor passes", () => {
+  const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis("1.27.99") });
+  assert.equal(run.status, 0, run.out);
 });
 
 test("consumers: control — a Jarvis that builds and vets passes and says what it covered", () => {

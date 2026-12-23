@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "A release build takes the `aws` command for a Bedrock SSO profile only from a `PATH` directory the agent cannot write, as it already does for its other tools. The command is run in the root folder, so a version manager standing in for `aws` does not read the project's settings."
+}

@@ -29,7 +29,7 @@ func TestEscalationDiffPreviewForWritePatchAndDelete(t *testing.T) {
 	// Create an unplanned file outside TASK-001's planned files (src/calc.go)
 	// so write, patch, and delete are blocked by scope.unplanned and escalated.
 	unplanned := filepath.Join(f.root, "notes.txt")
-	if err := os.WriteFile(unplanned, []byte("alpha\nbeta\ngamma\n"), 0o644); err != nil {
+	if err := os.WriteFile(unplanned, []byte("alpha\nbeta\ngamma\n"), 0o600); err != nil {
 		t.Fatalf("seed notes.txt: %v", err)
 	}
 

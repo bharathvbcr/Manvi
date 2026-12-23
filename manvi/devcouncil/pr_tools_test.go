@@ -1,12 +1,12 @@
 package devcouncil
 
 import (
-	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/internal/waylodepr"
 )
 
@@ -49,7 +49,7 @@ func TestPRToolsAreRegisteredAndFailClosedOnExecute(t *testing.T) {
 	// With a mock waylode-worktree script, devcouncil_pr_cluster delegates cleanly.
 	script := filepath.Join(t.TempDir(), "fake-waylode-worktree.sh")
 	body := "#!/bin/sh\necho '{\"ok\":true,\"clusters\":[],\"args\":\"'$*'\" }'\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+	if err := execfiletest.WriteFile(script, []byte(body)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(waylodepr.EnvBinary, script)
