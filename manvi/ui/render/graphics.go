@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/base64"
 	"hash/fnv"
-	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	"image/png"
@@ -174,7 +173,7 @@ func ensurePNG(mediaType string, data []byte) []byte {
 	if mediaType == "image/png" || (len(data) >= 8 && string(data[:8]) == "\x89PNG\r\n\x1a\n") {
 		return data
 	}
-	img, _, err := image.Decode(bytes.NewReader(data))
+	img, err := decodeBounded(data)
 	if err != nil {
 		return nil
 	}
