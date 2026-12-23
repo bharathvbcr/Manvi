@@ -515,9 +515,56 @@ func TestPRReviewPathPrefixIsTakenOffOnlyTowardsAChangedFile(t *testing.T) {
 
 // Cleaning a reply must not make one valid that was refused: a refused reviewer
 // asks for a person, an accepted nit does not.
-func TestParsePersonaResponseStillRefusesADirtyConfidence(t *testing.T) {
-	reply := `{"summary":"s","findings":[{"id":"f","severity":"nit","category":"style","confidence":"hi\u0007gh","path":"a.go","line":1,"quote":"x","summary":"s"}]}`
-	if _, got, err := parsePersonaResponse("p", reply); err == nil {
-		t.Errorf("accepted %+v, want the reply refused", got)
+func TestParsePersonaResponseStillRefusesADirtyVerdictField(t *testing.T) {
+	for _, tc := range []struct{ name, severity, confidence string }{
+		{"severity", `ni\u0007t`, "high"},
+		{"severity of control characters only", `\u0007`, "high"},
+		{"confidence", "nit", `hi\u0007gh`},
+		{"confidence of control characters only", "nit", `\u0007`},
+	} {
+		reply := `{"summary":"s","findings":[{"id":"f","severity":"` + tc.severity + `","category":"style","confidence":"` + tc.confidence +
+			`","path":"a.go","line":1,"quote":"x","summary":"s"}]}`
+		if _, got, err := parsePersonaResponse("p", reply); err == nil {
+			t.Errorf("%s: accepted %+v, want the reply refused", tc.name, got)
+		}
+	}
+}
+
+// A path that had to be cleaned names no file for certain, so what the finding
+// is about was not examined. That never counts as passed, not even for a nit.
+func TestPRReviewFindingWithAnUnreadablePathNeedsReview(t *testing.T) {
+	root, base, _, head := makeTestGitRepo(t)
+	verdict := func(path string) *PRReviewVerdict {
+		t.Helper()
+		mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+			if idx > 0 {
+				return `{"summary":"s","findings":[]}`
+			}
+			return `{"summary":"s","findings":[{"id":"f","severity":"nit","category":"style","confidence":"high","path":"` + path +
+				`","line":3,"quote":"func A() int { return 10 }","summary":"small"}]}`
+		})
+		return reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head}).Verdict
+	}
+	clean := verdict("a.go")
+	for _, path := range []string{`a.go\u0007`, `\u0000a.go`, `a\u007f.go`, `a\n.go`, `\u0007`} {
+		got := verdict(path)
+		if got.Recommendation != PRVerdictNeedsReview {
+			t.Errorf("path %q: recommendation = %q, want %q", path, got.Recommendation, PRVerdictNeedsReview)
+		}
+		if len(got.DecidedBy) != len(clean.DecidedBy)+1 || !strings.Contains(strings.Join(got.DecidedBy, "\n"), "path that could not be read") {
+			t.Errorf("path %q: decided by %q, want the path named as well as %q", path, got.DecidedBy, clean.DecidedBy)
+		}
+	}
+	// The gate cannot pass without its verifier binary, so the step from a pass
+	// is checked on the verdict itself.
+	for from, want := range map[string]string{
+		PRVerdictNoConcerns:      PRVerdictNeedsReview,
+		PRVerdictNeedsReview:     PRVerdictNeedsReview,
+		PRVerdictChangesRequired: PRVerdictChangesRequired,
+	} {
+		v := PRReviewVerdict{Recommendation: from}
+		if v.needsReview("why"); v.Recommendation != want || len(v.DecidedBy) != 1 {
+			t.Errorf("needsReview from %q = %+v, want %q", from, v, want)
+		}
 	}
 }

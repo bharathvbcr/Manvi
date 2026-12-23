@@ -1002,6 +1002,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		recordFindings     []dc.ReviewFinding
 		inlineComments     []PRInlineComment
 		unanchored         []string
+		unreadablePaths    int
 		summaries          []string
 		totalInTok         int
 		totalOutTok        int
@@ -1235,6 +1236,12 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			}
 			for _, f := range out.findings {
 				path := prFindingPath(f.Path, changedPaths)
+				// A path that has to be cleaned to be recorded names no file for
+				// certain. Whatever the finding's severity, the code it is about was
+				// not examined, and that never counts as passed.
+				if sanitizeReviewSingleLine(f.Path, len(f.Path)) != f.Path {
+					unreadablePaths++
+				}
 				// The quote, not the reviewer's count, decides the line: the record
 				// and the inline comment both name where the quoted code is.
 				located, anchored := place.locate(path, f.Line, f.Quote)
@@ -1409,15 +1416,15 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		criterionSHA256 = hex.EncodeToString(critSum[:])
 	}
 	verdict := prVerdict(gate, completedCount, totalReviewers, recordFindings, prReviewIncomplete(diffScope.FilesOmitted), unanchored, reviewersAtCap, diffScope.IncrementalFromSHA, len(diffScope.FilesSkipped), verification.Checks, &diffScope.Impact.report, &prContext.report)
+	if unreadablePaths > 0 {
+		verdict.needsReview(fmt.Sprintf("%d finding(s) name a path that could not be read", unreadablePaths))
+	}
 	if lappiLocalNeedsReview {
-		if verdict.Recommendation == PRVerdictNoConcerns {
-			verdict.Recommendation = PRVerdictNeedsReview
-		}
 		reason := strings.TrimSpace(lappiFP.EscalationReason)
 		if reason == "" {
 			reason = "local_only_escalation"
 		}
-		verdict.DecidedBy = append(verdict.DecidedBy, "lappi-pr local-only triage escalated: "+reason)
+		verdict.needsReview("lappi-pr local-only triage escalated: " + reason)
 	}
 	recordVerdict := reviewRecordVerdict(verdict, recordFindings)
 	if !lappiFastPass && !lappiLocalNeedsReview && isoProbe != dc.IsolationPassed {
