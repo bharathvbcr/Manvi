@@ -963,6 +963,7 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 	var meta []rowMeta
 	if shown == "" {
 		lines = []render.Line{}
+		meta = []rowMeta{}
 	} else {
 		if done := strings.LastIndexByte(shown, '\n') + 1; done > len(c.thinkPrefix) {
 			rows, rm, consumed := c.thinkMD.blocksWithMeta(nil, nil, shown[len(c.thinkPrefix):done-1], th, width, true)
