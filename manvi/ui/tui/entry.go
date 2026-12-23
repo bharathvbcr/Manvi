@@ -230,7 +230,7 @@ func (e *Entry) Status() StatusKind {
 	case ui.KindError:
 		return StatusBlock
 	case ui.KindPolicy:
-		if ev.Severity == "hard" {
+		if ui.IsHardRule(ev.Severity) {
 			return StatusBlock
 		}
 		return StatusWarn
@@ -788,8 +788,13 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 				addWrapped(omittedMarker(rest), th.Subtle())
 			}
 		}
-		if ev.Severity == "hard" && ev.Demoted == "" {
-			addWrapped(neverGrantable, th.Subtle())
+		if ui.IsHardRule(ev.Severity) {
+			label := neverGrantable
+			if ev.Demoted != "" {
+				// It ran, so there is no approach left to change.
+				label = hardDenyLabel
+			}
+			addWrapped(label, th.Subtle())
 		}
 
 	case ui.KindApproval:

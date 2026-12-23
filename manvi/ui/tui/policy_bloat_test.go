@@ -502,7 +502,7 @@ func TestInspectorStepsSkipsRoutinePostureAndInfoWrapsUnrun(t *testing.T) {
 	}
 }
 
-func TestYoloDemotedHardSyntaxOpacityCollapsesWithoutNeverGrantable(t *testing.T) {
+func TestYoloDemotedHardSyntaxOpacityStaysVisibleAndNeverGrantable(t *testing.T) {
 	th := unicodeDark()
 	s := NewScrollback()
 	s.StackWork = true
@@ -529,7 +529,7 @@ func TestYoloDemotedHardSyntaxOpacityCollapsesWithoutNeverGrantable(t *testing.T
 			Reason:            heredocReason,
 			Demoted:           yoloHardDemoted,
 			Degraded:          []string{"policy.hard_rules.disabled"},
-			QualificationKind: ui.QualificationPosture,
+			QualificationKind: ui.QualificationHardRule,
 		})},
 		{Type: session.ToolResult, Data: mustJSON(session.ToolResultData{ToolCallID: "c1", Text: "exit code 0 (took 5ms)\nhi"})},
 
@@ -556,59 +556,32 @@ func TestYoloDemotedHardSyntaxOpacityCollapsesWithoutNeverGrantable(t *testing.T
 	}
 	s.Append(ui.Event{Kind: ui.KindText, Text: "Done."})
 
-	// Collapsed capsule: yolo-demoted hard heredoc collapses into unchecked counter;
-	// real non-demoted hard denial stays pinned and keeps never-grantable warning.
+	// Neither the call yolo let through nor the refused one is routine: both keep
+	// their row, and both say that no grant clears the rule.
 	collapsed := strings.Join(renderAllRows(s, th, 100), "\n")
-	if !strings.Contains(collapsed, "1 unchecked") {
-		t.Fatalf("collapsed capsule missing unchecked count for yolo-demoted hard rule:\n%s", collapsed)
-	}
-	if strings.Contains(collapsed, "command.heredoc") {
-		t.Fatalf("yolo-demoted hard rule stayed pinned below collapsed capsule:\n%s", collapsed)
-	}
-	if !strings.Contains(collapsed, "command.operand.unverifiable (hard)") || !strings.Contains(collapsed, "this rule is never grantable") {
-		t.Fatalf("real non-demoted hard denial lost pinned row or never-grantable warning:\n%s", collapsed)
-	}
-
-	// Unfolding the yolo-demoted hard entry must NOT print "this rule is never grantable".
-	var heredocIdx = -1
-	for i, e := range s.entries {
-		if e.Event.Kind == ui.KindPolicy && e.Event.Rule == "command.heredoc" {
-			heredocIdx = i
-			break
+	for _, want := range []string{"command.heredoc (hard)", "command.operand.unverifiable (hard)"} {
+		if !strings.Contains(collapsed, want) {
+			t.Errorf("collapsed transcript lost %q:\n%s", want, collapsed)
 		}
 	}
-	if heredocIdx < 0 {
-		t.Fatal("missing command.heredoc entry")
-	}
-	s.entries[heredocIdx].Folded = false
-	s.entries[heredocIdx].Invalidate()
-	unfolded := strings.Join(strings.Fields(strings.Join(rowsOf(s.entries[heredocIdx], th, 100), " ")), " ")
-	if strings.Contains(unfolded, "this rule is never grantable") {
-		t.Fatalf("unfolded yolo-demoted hard rule printed contradictory never-grantable warning:\n%s", unfolded)
-	}
-	if !strings.Contains(unfolded, "allowed by "+yoloHardDemoted) {
-		t.Fatalf("unfolded yolo-demoted hard rule missing demotion explanation:\n%s", unfolded)
+	if got := strings.Count(collapsed, hardDenyLabel); got != 2 {
+		t.Errorf("collapsed transcript says %q %d times, want 2:\n%s", hardDenyLabel, got, collapsed)
 	}
 
-	// Even when rendered directly via foldedSummary (non-routine fallback), demoted
-	// hard rules must not print hardDenyLabel.
-	demotedHardEntry := &Entry{
-		Event: ui.Event{
-			Kind:     ui.KindPolicy,
-			Rule:     "command.heredoc",
-			Severity: "hard",
-			Text:     heredocReason,
-			Demoted:  yoloHardDemoted,
-		},
-		Foldable: true,
-		Folded:   true,
-	}
-	summaryRendered := strings.Join(linesText(demotedHardEntry.workLines(th, 100, false, workCount{})), "\n")
-	if strings.Contains(summaryRendered, "this rule is never grantable") {
-		t.Fatalf("foldedSummary of demoted hard rule printed never-grantable warning:\n%s", summaryRendered)
+	// Unfolded, the allowed call also says what let it through, and no longer
+	// asks for another approach: it ran.
+	for _, e := range s.entries {
+		if e.Event.Kind != ui.KindPolicy || e.Event.Rule != "command.heredoc" {
+			continue
+		}
+		e.Folded = false
+		e.Invalidate()
+		open := strings.Join(strings.Fields(strings.Join(rowsOf(e, th, 100), " ")), " ")
+		if !strings.Contains(open, hardDenyLabel) || !strings.Contains(open, "allowed by "+yoloHardDemoted) || strings.Contains(open, "change the approach") {
+			t.Errorf("unfolded: %s", open)
+		}
 	}
 
-	// Inspector Steps must omit the yolo-demoted hard entry while keeping the real denial.
 	ins := NewInspector()
 	ins.Open = true
 	ins.Tab = TabSteps
@@ -616,11 +589,10 @@ func TestYoloDemotedHardSyntaxOpacityCollapsesWithoutNeverGrantable(t *testing.T
 	stepsBuf := render.NewBuffer(70, 20)
 	ins.Draw(stepsBuf, stepsRect, th, v, true)
 	stepsFrame := rectString(stepsBuf, stepsRect)
-	if strings.Contains(stepsFrame, "command.heredoc") {
-		t.Fatalf("Inspector Steps included yolo-demoted hard entry:\n%s", stepsFrame)
-	}
-	if !strings.Contains(stepsFrame, "command.operand.unverifiable") {
-		t.Fatalf("Inspector Steps omitted real hard denial:\n%s", stepsFrame)
+	for _, want := range []string{"command.heredoc", "command.operand.unverifiable"} {
+		if !strings.Contains(stepsFrame, want) {
+			t.Errorf("Inspector Steps lost %q:\n%s", want, stepsFrame)
+		}
 	}
 }
 
@@ -801,12 +773,4 @@ func TestInspectorInfoAndDashboardPreviewBoundUnrunChecks(t *testing.T) {
 			t.Fatalf("Dashboard preview leaked uncapped caveat %q:\n%s", hidden, dashFrame)
 		}
 	}
-}
-
-func linesText(lines []render.Line) []string {
-	out := make([]string, len(lines))
-	for i, l := range lines {
-		out[i] = l.Text()
-	}
-	return out
 }

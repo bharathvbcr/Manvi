@@ -58,8 +58,8 @@ func isRoutineIndexReport(ev ui.Event) bool {
 }
 
 // isRoutineQualificationReport reports whether ev is a posture-only end-of-turn
-// qualification report that can be suppressed in Quiet mode while remaining
-// visible in Verbose mode or whenever a grant or unexpected degradation occurred.
+// qualification report that can be suppressed in Quiet mode: every call in it was
+// allowed by a mode the user chose. Verbose mode shows it.
 func isRoutineQualificationReport(ev ui.Event) bool {
 	return !isNonSuppressible(ev) && ev.Kind == ui.KindReport && ev.QualificationKind == ui.QualificationPosture
 }

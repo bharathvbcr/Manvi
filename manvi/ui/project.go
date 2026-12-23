@@ -165,7 +165,7 @@ func Project(e session.Event) []Event {
 		base.Degraded = data.Degraded
 		base.QualificationKind = data.QualificationKind
 		if base.QualificationKind == "" {
-			base.QualificationKind = session.ClassifyQualification(data.Demoted, data.Widened, "", false, data.Degraded)
+			base.QualificationKind = session.ClassifyQualification(data.Severity, data.Demoted, data.Widened, "", false, data.Degraded)
 		}
 		return []Event{base}
 
@@ -569,6 +569,11 @@ const (
 	advisoryBlockedMarker = " would have blocked this: "
 	advisoryAllowedMarker = " — allowed by "
 )
+
+// IsHardRule reports whether severity names a hard rule.
+func IsHardRule(severity string) bool {
+	return session.IsHardRule(severity)
+}
 
 // IsOnlyHardRulesDisabled reports whether degraded consists solely of the
 // standing yolo-posture hard-rules-disabled marker.

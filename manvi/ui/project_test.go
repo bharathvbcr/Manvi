@@ -558,7 +558,7 @@ func TestProjectPopulatesQualificationKindAndOmitemptyJSON(t *testing.T) {
 				Demoted:    "policy.hard_rules=false (harness.posture=yolo)",
 				Degraded:   []string{"policy.hard_rules.disabled"},
 			}),
-			want: QualificationPosture,
+			want: QualificationHardRule,
 		},
 		{
 			name: "legacy yolo hard_rules.disabled only",

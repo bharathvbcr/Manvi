@@ -34,7 +34,7 @@ func TestOutcomeTracksQualifiedByKindAndPersistsOnSessionLog(t *testing.T) {
 		Text:     "ok",
 		Rule:     "command.no_lease",
 		Severity: "soft",
-		Demoted:  "policy.command.mode=advisory (harness.posture=dev/default)",
+		Demoted:  "policy.command.mode=advisory (harness.posture=dev/override)",
 	})
 	register("posture_yolo_hard", tools.Result{
 		Text:     "ok",
@@ -66,8 +66,11 @@ func TestOutcomeTracksQualifiedByKindAndPersistsOnSessionLog(t *testing.T) {
 	if out.Qualified != 4 {
 		t.Fatalf("Outcome.Qualified = %d, want 4", out.Qualified)
 	}
-	if got := out.QualifiedByKind[QualificationPosture]; got != 2 {
-		t.Fatalf("QualifiedByKind[posture] = %d, want 2 (full map: %+v)", got, out.QualifiedByKind)
+	if got := out.QualifiedByKind[QualificationHardRule]; got != 1 {
+		t.Fatalf("QualifiedByKind[hard_rule] = %d, want 1 (full map: %+v)", got, out.QualifiedByKind)
+	}
+	if got := out.QualifiedByKind[QualificationPosture]; got != 1 {
+		t.Fatalf("QualifiedByKind[posture] = %d, want 1 (full map: %+v)", got, out.QualifiedByKind)
 	}
 	if got := out.QualifiedByKind[QualificationGrant]; got != 1 {
 		t.Fatalf("QualifiedByKind[grant] = %d, want 1 (full map: %+v)", got, out.QualifiedByKind)
@@ -89,7 +92,7 @@ func TestOutcomeTracksQualifiedByKindAndPersistsOnSessionLog(t *testing.T) {
 	}
 	wantKinds := map[llm.CallID]QualificationKind{
 		"c-posture-soft":      QualificationPosture,
-		"c-posture-yolo-hard": QualificationPosture,
+		"c-posture-yolo-hard": QualificationHardRule,
 		"c-grant":             QualificationGrant,
 		"c-degraded":          QualificationDegraded,
 	}

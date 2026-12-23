@@ -521,7 +521,7 @@ func (r *Renderer) Emit(e Event) {
 func (r *Renderer) writePolicy(e Event) {
 	p := r.palette
 	switch {
-	case e.Severity == "hard":
+	case IsHardRule(e.Severity):
 		r.write("%s  ⛔ %s%s %s%s%s\n", p.Red, r.safe(e.Text), p.Reset,
 			p.Dim, r.safe(e.Rule), p.Reset)
 		r.write("      %sthis rule is never grantable; change the approach%s\n", p.Dim, p.Reset)

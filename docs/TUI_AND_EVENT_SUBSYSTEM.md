@@ -71,7 +71,7 @@ type Event struct {
     GrantedBy  string   `json:"granted_by,omitempty"`
     Demoted           string            `json:"demoted,omitempty"`
     Degraded          []string          `json:"degraded,omitempty"`
-    QualificationKind QualificationKind `json:"qualification_kind,omitempty"` // "posture", "grant", or "degraded"
+    QualificationKind QualificationKind `json:"qualification_kind,omitempty"` // "posture", "grant", "degraded" or "hard_rule"; absent when not classified
     Weakened          []string          `json:"weakened,omitempty"`
     ApprovalID        string            `json:"approval_id,omitempty"`
     // Set on approval.request when the request is a question.

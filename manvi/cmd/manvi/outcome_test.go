@@ -430,6 +430,29 @@ func TestOutcomeNoticesTagQualificationKind(t *testing.T) {
 			want: agent.QualificationDegraded,
 		},
 		{
+			name: "a hard rule outranks everything",
+			outcome: agent.Outcome{
+				ToolCalls: 4,
+				Qualified: 4,
+				QualifiedByKind: map[agent.QualificationKind]int{
+					agent.QualificationPosture:  1,
+					agent.QualificationGrant:    1,
+					agent.QualificationDegraded: 1,
+					agent.QualificationHardRule: 1,
+				},
+			},
+			want: agent.QualificationHardRule,
+		},
+		{
+			name: "one unclassified call keeps the notice",
+			outcome: agent.Outcome{
+				ToolCalls:       3,
+				Qualified:       2,
+				QualifiedByKind: map[agent.QualificationKind]int{agent.QualificationPosture: 1},
+			},
+			want: "",
+		},
+		{
 			name: "unclassified legacy outcome stays fail-closed empty",
 			outcome: agent.Outcome{
 				ToolCalls: 2,
@@ -447,6 +470,10 @@ func TestOutcomeNoticesTagQualificationKind(t *testing.T) {
 			}
 			if ns[0].QualificationKind != tc.want {
 				t.Fatalf("QualificationKind = %q, want %q", ns[0].QualificationKind, tc.want)
+			}
+			hard := tc.want == agent.QualificationHardRule
+			if got := strings.Contains(ns[0].Text, "1 went against a hard rule, which is never grantable"); got != hard {
+				t.Errorf("closing line names the hard rule = %t, want %t: %q", got, hard, ns[0].Text)
 			}
 		})
 	}

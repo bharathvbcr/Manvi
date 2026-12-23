@@ -30,6 +30,7 @@ const (
 	QualificationPosture  = session.QualificationPosture
 	QualificationGrant    = session.QualificationGrant
 	QualificationDegraded = session.QualificationDegraded
+	QualificationHardRule = session.QualificationHardRule
 )
 
 // Kind classifies an event on the wire.
@@ -155,9 +156,10 @@ type Event struct {
 	Demoted   string   `json:"demoted,omitempty"`
 	Degraded  []string `json:"degraded,omitempty"`
 	// QualificationKind classifies why a policy decision, grant, or turn
-	// qualification report was qualified: standing posture demotion
-	// ("posture"), explicit grant/widening ("grant"), or unexpected degraded
-	// check ("degraded").
+	// qualification report was qualified: a mode the user chose ("posture"),
+	// explicit grant/widening ("grant"), unexpected degraded check ("degraded")
+	// or a hard rule a mode switched off ("hard_rule"). Absent means it was not
+	// classified, and a face must show it.
 	QualificationKind QualificationKind `json:"qualification_kind,omitempty"`
 	// Weakened names safety settings moved off their defaults. Kept apart from
 	// Degraded because they are different facts: a degraded check is one that

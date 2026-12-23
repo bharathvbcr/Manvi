@@ -1691,6 +1691,7 @@ const (
 	QualificationPosture  = session.QualificationPosture
 	QualificationGrant    = session.QualificationGrant
 	QualificationDegraded = session.QualificationDegraded
+	QualificationHardRule = session.QualificationHardRule
 )
 
 // Outcome summarises a completed turn.
@@ -3060,7 +3061,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		// excluding fully blocked calls that also carry Degraded notes.
 		if !result.Blocked && result.Qualified() {
 			out.Qualified++
-			kind := session.ClassifyQualification(result.Demoted, result.Widened, result.GrantID, len(result.Grants) > 0, result.Degraded)
+			kind := session.ClassifyQualification(result.Severity, result.Demoted, result.Widened, result.GrantID, len(result.Grants) > 0, result.Degraded)
 			if kind != "" {
 				if out.QualifiedByKind == nil {
 					out.QualifiedByKind = make(map[QualificationKind]int)

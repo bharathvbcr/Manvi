@@ -1,0 +1,5 @@
+{
+  "kind": "added",
+  "consumers": ["cli", "waylode"],
+  "summary": "Allowed tool calls now record why the rules alone did not allow them (`qualification_kind`: `posture`, `grant`, `degraded` or `hard_rule`). In the quiet view, the reminder after a turn is left out when every such call was allowed by a mode you chose yourself. It stays for the default mode, for a mode set in the repository's config file, and for anything not classified. A call that went against a hard rule keeps its own row and says \"never grantable\", also in the line after the turn. Long lists of checks that did not run are shortened to a count."
+}
