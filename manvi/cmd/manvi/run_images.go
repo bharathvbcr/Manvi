@@ -54,7 +54,7 @@ func loadRunImage(path string) (block llm.ImageBlock, err error) {
 	if err := refuseImagePath(path); err != nil {
 		return llm.ImageBlock{}, fmt.Errorf("--image %s: %w", path, err)
 	}
-	if named, statErr := os.Stat(path); statErr == nil && !imageSourceAllowed(named.Mode()) {
+	if named, statErr := os.Stat(path); statErr == nil && !imageSourceAllowed(named.Mode()) { // #nosec G703 -- the operator names the --image file; this only checks its kind.
 		return llm.ImageBlock{}, notRegularImage(path, named.Mode())
 	}
 	f, err := openRunImage(path)
