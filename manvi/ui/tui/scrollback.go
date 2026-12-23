@@ -647,6 +647,9 @@ func canCoalesceStream(last *Entry, ev ui.Event) bool {
 	if ev.Kind != ui.KindReasoning {
 		return true
 	}
+	if !last.live {
+		return false
+	}
 	switch ev.ReasoningState {
 	case ui.ReasoningOmitted:
 		return last.Body.Len() == 0 && (last.Event.ReasoningState == ui.ReasoningStarted || last.Event.ReasoningState == ui.ReasoningOmitted)
@@ -667,7 +670,7 @@ func (s *Scrollback) settleLast() {
 func (s *Scrollback) settleLastAt(at time.Time) {
 	if n := len(s.entries); n > 0 {
 		last := s.entries[n-1]
-		if last.Event.Kind == ui.KindReasoning && last.live && !at.IsZero() && at.After(last.until) {
+		if last.Event.Kind == ui.KindReasoning && last.live && last.Body.Len() == 0 && last.Event.ReasoningState != "" && !at.IsZero() && at.After(last.until) {
 			last.until = at
 		}
 		if last.settle() {

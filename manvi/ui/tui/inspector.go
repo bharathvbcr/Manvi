@@ -321,7 +321,7 @@ func (ins *Inspector) ToggleFocusedAgent(entries []*Entry) {
 }
 
 func hasThoughtContent(e *Entry) bool {
-	if e == nil || e.Event.Kind != ui.KindReasoning {
+	if e == nil || e.Event.Kind != ui.KindReasoning || e.discarded {
 		return false
 	}
 	return strings.TrimSpace(e.text()) != "" || e.Event.ReasoningState != ""
