@@ -24,6 +24,9 @@ func toolStartEvent(tool, callID string, args map[string]any) ui.Event {
 // appendRan records a call that has finished: only such a command is listed as
 // executed.
 func appendRan(v *AgentView, start ui.Event) {
+	if v == nil {
+		panic("appendRan: no current session")
+	}
 	v.Scroll.Append(start)
 	v.Scroll.Append(ui.Event{Kind: ui.KindToolResult, Tool: start.Tool, CallID: start.CallID, Text: "ok"})
 }
