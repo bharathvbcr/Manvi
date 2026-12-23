@@ -47,6 +47,22 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_session_turn ON events(session_id, turn, seq);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC, id ASC);
+CREATE TABLE IF NOT EXISTS schedules (
+	id          TEXT PRIMARY KEY,
+	session_id  TEXT NOT NULL,
+	prompt      TEXT NOT NULL,
+	run_at      TEXT NOT NULL,
+	status      TEXT NOT NULL,
+	work_dir    TEXT NOT NULL DEFAULT '',
+	created_at  TEXT NOT NULL,
+	updated_at  TEXT NOT NULL,
+	started_at  TEXT NOT NULL DEFAULT '',
+	finished_at TEXT NOT NULL DEFAULT '',
+	last_error  TEXT NOT NULL DEFAULT '',
+	approval_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_schedules_status_run_at ON schedules(status, run_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_schedules_session_id ON schedules(session_id, created_at DESC, id ASC);
 `
 
 func (s *Store) dbPath() string {
@@ -140,10 +156,10 @@ func (s *Store) openDB(create bool) (*sql.DB, error) {
 	db.SetMaxIdleConns(1)
 
 	pragmas := []string{
+		"PRAGMA busy_timeout=5000",
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA synchronous=FULL",
 		"PRAGMA foreign_keys=ON",
-		"PRAGMA busy_timeout=5000",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {

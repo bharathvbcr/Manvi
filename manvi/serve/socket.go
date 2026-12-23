@@ -137,6 +137,9 @@ type SocketConfig struct {
 	// Managed is the runner whose jobs keep the server alive and which
 	// serve.status and serve.stop_all report on. Nil for a server that hosts none.
 	Managed *ManagedRunner
+	// Scheduler is the session schedule runner whose pending/active wake-ups
+	// keep the server alive and which serve.status and serve.stop_all report on.
+	Scheduler *ScheduleRunner
 	// BackgroundActivity, when set, returns the number of active background
 	// operations (managed jobs, reapers, armed follow-up queues, verifications,
 	// scans, or enhancements) that should keep the server alive. When nil, the
@@ -406,24 +409,32 @@ func (s *SocketServer) status(controller bool) ServeStatusResult {
 	}
 	waiting := len(s.queue)
 	s.mu.Unlock()
+	scheds, approvals := s.cfg.Scheduler.StatusSnapshot()
 	return ServeStatusResult{
-		Protocol:         ProtocolVersion,
-		OwnerID:          s.owner,
-		ProcessID:        s.pid,
-		Controller:       controller,
-		HasController:    hasCtrl,
-		ControllerState:  state,
-		WaitingClients:   waiting,
-		Jobs:             s.cfg.Managed.Jobs(),
-		ArmedFollows:     s.cfg.Managed.ArmedFollows(),
-		BlockedCheckouts: s.cfg.Managed.BlockedCheckouts(),
-		IdleExitMS:       s.cfg.IdleExit.Milliseconds(),
+		Protocol:          ProtocolVersion,
+		OwnerID:           s.owner,
+		ProcessID:         s.pid,
+		Controller:        controller,
+		HasController:     hasCtrl,
+		ControllerState:   state,
+		WaitingClients:    waiting,
+		Jobs:              s.cfg.Managed.Jobs(),
+		ArmedFollows:      s.cfg.Managed.ArmedFollows(),
+		BlockedCheckouts:  s.cfg.Managed.BlockedCheckouts(),
+		ScheduledSessions: scheds,
+		PendingApprovals:  approvals,
+		IdleExitMS:        s.cfg.IdleExit.Milliseconds(),
 	}
 }
 
 // StopAll implements ServerControl.
 func (s *SocketServer) StopAll(ctx context.Context, wait time.Duration) ServeStopAllResult {
 	stopped, pending := s.cfg.Managed.StopAll(ctx, wait)
+	if s.cfg.Scheduler != nil {
+		sStopped, sPending := s.cfg.Scheduler.StopAll(ctx, wait)
+		stopped = append(stopped, sStopped...)
+		pending = append(pending, sPending...)
+	}
 	return ServeStopAllResult{Stopped: stopped, Pending: pending}
 }
 
@@ -472,9 +483,9 @@ func (s *SocketServer) Close() error {
 
 func (s *SocketServer) backgroundActivity() int {
 	if s.cfg.BackgroundActivity != nil {
-		return s.cfg.BackgroundActivity()
+		return s.cfg.BackgroundActivity() + s.cfg.Scheduler.ActiveCount()
 	}
-	return s.cfg.Managed.ActiveCount()
+	return s.cfg.Managed.ActiveCount() + s.cfg.Scheduler.ActiveCount()
 }
 
 func (s *SocketServer) acceptLoop(ctx context.Context) error {
@@ -895,6 +906,59 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 				}
 			}
 			if !s.replyResult(conn, req.ID, s.status(false)) {
+				return nil, nil
+			}
+		case OpSessionScheduleList:
+			if s.cfg.Scheduler == nil {
+				if !s.reply(conn, Response{ID: req.ID, Error: &Error{
+					Code:      ErrControllerBusy,
+					Retryable: true,
+					Message:   "another client controls this server: reconnect when it has gone, or send " + OpServeTakeover + " to replace it",
+				}}) {
+					return nil, nil
+				}
+				continue
+			}
+			var p SessionScheduleListParams
+			if len(req.Params) > 0 {
+				if err := decodeParams(req.Params, req.Op, &p); err != nil {
+					if !s.reply(conn, Response{ID: req.ID, Error: err}) {
+						return nil, nil
+					}
+					continue
+				}
+			}
+			scheds, e := s.cfg.Scheduler.List(ctx, p)
+			if e != nil {
+				if !s.reply(conn, Response{ID: req.ID, Error: e}) {
+					return nil, nil
+				}
+				continue
+			}
+			if !s.replyResult(conn, req.ID, SessionScheduleListResult{Schedules: scheds}) {
+				return nil, nil
+			}
+		case OpSessionApprovalsList:
+			if s.cfg.Scheduler == nil {
+				if !s.reply(conn, Response{ID: req.ID, Error: &Error{
+					Code:      ErrControllerBusy,
+					Retryable: true,
+					Message:   "another client controls this server: reconnect when it has gone, or send " + OpServeTakeover + " to replace it",
+				}}) {
+					return nil, nil
+				}
+				continue
+			}
+			var p SessionApprovalsListParams
+			if len(req.Params) > 0 {
+				if err := decodeParams(req.Params, req.Op, &p); err != nil {
+					if !s.reply(conn, Response{ID: req.ID, Error: err}) {
+						return nil, nil
+					}
+					continue
+				}
+			}
+			if !s.replyResult(conn, req.ID, SessionApprovalsListResult{Approvals: s.cfg.Scheduler.ListApprovals(p.SessionID)}) {
 				return nil, nil
 			}
 		case OpServeTakeover:

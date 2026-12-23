@@ -53,7 +53,9 @@ func laneFor(op string) string {
 		OpServeCancel, OpVerifyCancel, OpScanGet, OpScanCancel,
 		OpBudgetRegister, OpBudgetStatus, OpBudgetRecord, OpBudgetRelease,
 		OpMaviStop, OpMaviInterrupt,
-		OpHostResourcesStatus, OpHostResourcesDirectives:
+		OpHostResourcesStatus, OpHostResourcesDirectives,
+		OpSessionScheduleCreate, OpSessionScheduleList, OpSessionScheduleCancel,
+		OpSessionApprovalsList, OpSessionApprovalsDecide:
 		// serve.status only reads, serve.takeover on a controlling connection
 		// only says it already controls, and cancel/status ops for in-flight
 		// work must never queue behind a slow lane.

@@ -45,6 +45,7 @@ Usage:
 Flags:
   --prompt TEXT              Initial prompt to submit once the TUI opens
   -p TEXT                    Short alias for --prompt
+  -c, --continue             Resume the most recent saved session
   --resume ID                Resume a saved session by id or unique prefix
   --permission-mode MODE     Starting permission mode (plan, ask, auto, full-access)
   --mode MODE                Alias for --permission-mode
@@ -54,6 +55,7 @@ Flags:
 type tuiOptions struct {
 	prompt         string
 	resume         string
+	continueLast   bool
 	permissionMode string
 	showHelp       bool
 }
@@ -66,6 +68,8 @@ func parseTUIArgs(args []string) (tuiOptions, error) {
 	fs.SetOutput(io.Discard)
 	prompt := fs.String("prompt", "", "initial prompt to submit once the TUI opens")
 	promptShort := fs.String("p", "", "short alias for --prompt")
+	cont := fs.Bool("continue", false, "resume the most recent saved session")
+	contShort := fs.Bool("c", false, "short alias for --continue")
 	resume := fs.String("resume", "", "resume a saved session by id or unique prefix")
 	permMode := fs.String("permission-mode", "", "permission mode hint (plan, ask, auto, full-access)")
 	mode := fs.String("mode", "", "alias for --permission-mode")
@@ -82,13 +86,19 @@ func parseTUIArgs(args []string) (tuiOptions, error) {
 	if p == "" && fs.NArg() > 0 {
 		p = strings.TrimSpace(strings.Join(fs.Args(), " "))
 	}
+	continueLast := *cont || *contShort
+	resumeID := strings.TrimSpace(*resume)
+	if continueLast && resumeID != "" {
+		return tuiOptions{}, errors.New("manvi tui: -c/--continue and --resume cannot be used together")
+	}
 	pm, err := resolvePermissionModeFlags(*permMode, *mode)
 	if err != nil {
 		return tuiOptions{}, fmt.Errorf("manvi tui: %w", err)
 	}
 	return tuiOptions{
 		prompt:         p,
-		resume:         strings.TrimSpace(*resume),
+		resume:         resumeID,
+		continueLast:   continueLast,
 		permissionMode: pm,
 	}, nil
 }
@@ -177,6 +187,7 @@ func runTUIOpts(reg *flags.Registry, opts tuiOptions) error {
 		defer close(refreshDone)
 		host.refreshIndexInBackground(ctx)
 	}()
+	host.startDaemonPoller(ctx)
 
 	if opts.prompt != "" {
 		go func() {
@@ -744,7 +755,12 @@ type harnessHost struct {
 	// than in a constructor: a harnessHost assembled by a test sets only the
 	// fields that test needs, and a nil resolver reached from a turn would be a
 	// panic in production code that no test covers.
-	credOnce sync.Once
+	// Daemon client and parked-approval deduplication for scheduled sessions.
+	daemonMu      sync.Mutex
+	daemon        *daemonClient
+	seenApprovals map[string]bool
+	noDaemonSpawn bool
+	credOnce      sync.Once
 	// resolver is this process's one credential resolver, and scrubber is the
 	// backstop armed from it. One of each, shared: a scrubber armed from a
 	// resolver that some other part of the process replaced is a backstop that
@@ -1074,9 +1090,19 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 		err        error
 	)
 	var resumeRef string
+	var continueLatest bool
 	h.resumedOnce.Do(func() {
 		resumeRef = h.initialOpts.resume
+		continueLatest = h.initialOpts.continueLast
 	})
+	if continueLatest {
+		st := h.sessionStore()
+		latest, latestErr := st.Latest()
+		if latestErr != nil {
+			return "", "", fmt.Errorf("--continue: %w", latestErr)
+		}
+		resumeRef = latest
+	}
 	if resumeRef != "" {
 		st := h.sessionStore()
 		resolvedID, loadErr := st.Resolve(resumeRef)
@@ -1912,6 +1938,15 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 			handler: func(_ context.Context, env commandEnv, _ []string) (string, error) {
 				return "", gussetCheck(env.out) //nolint:contextcheck // a bounded local probe that sets its own deadline; the session context has nothing to cancel in it
 			},
+		},
+		{
+			spec: tui.CommandSpec{
+				Name:    "schedule",
+				Args:    "<delay|at> [prompt] | list | cancel [id]",
+				Summary: "schedule unattended session resume via daemon",
+				Detail:  "Schedule a follow-up turn in the detached manvi serve daemon, list pending schedules, or cancel one.",
+			},
+			handler: handleScheduleSlashCommand,
 		},
 		{
 			spec: tui.CommandSpec{
