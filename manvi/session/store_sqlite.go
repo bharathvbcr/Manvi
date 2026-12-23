@@ -47,6 +47,24 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS idx_events_session_turn ON events(session_id, turn, seq);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at DESC, id ASC);
+CREATE TABLE IF NOT EXISTS schedules (
+	id          TEXT PRIMARY KEY,
+	session_id  TEXT NOT NULL,
+	prompt      TEXT NOT NULL,
+	run_at      TEXT NOT NULL,
+	status      TEXT NOT NULL,
+	work_dir    TEXT NOT NULL DEFAULT '',
+	permission_mode   TEXT NOT NULL DEFAULT '',
+	weakened_settings TEXT NOT NULL DEFAULT '',
+	created_at  TEXT NOT NULL,
+	updated_at  TEXT NOT NULL,
+	started_at  TEXT NOT NULL DEFAULT '',
+	finished_at TEXT NOT NULL DEFAULT '',
+	last_error  TEXT NOT NULL DEFAULT '',
+	approval_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_schedules_status_run_at ON schedules(status, run_at ASC, id ASC);
+CREATE INDEX IF NOT EXISTS idx_schedules_session_id ON schedules(session_id, created_at DESC, id ASC);
 `
 
 func (s *Store) dbPath() string {
@@ -80,6 +98,26 @@ func checkRegularOrNotExist(dir, base string) error {
 func (s *Store) verifyDBFileSafety() error {
 	for _, base := range []string{sqliteDBName, sqliteDBName + "-wal", sqliteDBName + "-shm"} {
 		if err := checkRegularOrNotExist(s.dir, base); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addScheduleColumns adds the posture columns to a schedules table written
+// without them. Its rows get empty values, so they are refused rather than run.
+func addScheduleColumns(db *sql.DB) error {
+	for _, column := range []string{"permission_mode", "weakened_settings"} {
+		var tables, present int
+		if err := db.QueryRow(`SELECT
+			(SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schedules'),
+			(SELECT COUNT(*) FROM pragma_table_info('schedules') WHERE name=?)`, column).Scan(&tables, &present); err != nil {
+			return err
+		}
+		if tables == 0 || present != 0 {
+			continue
+		}
+		if _, err := db.Exec("ALTER TABLE schedules ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err
 		}
 	}
@@ -140,10 +178,10 @@ func (s *Store) openDB(create bool) (*sql.DB, error) {
 	db.SetMaxIdleConns(1)
 
 	pragmas := []string{
+		"PRAGMA busy_timeout=5000",
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA synchronous=FULL",
 		"PRAGMA foreign_keys=ON",
-		"PRAGMA busy_timeout=5000",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -185,6 +223,10 @@ func (s *Store) openDB(create bool) (*sql.DB, error) {
 			}
 			return nil, fmt.Errorf("session: inspecting %s: %w", dbFile, err)
 		}
+	}
+	if err := addScheduleColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("session: upgrading schedules in %s: %w", dbFile, err)
 	}
 	s.db = db
 	return db, nil
@@ -243,6 +285,13 @@ func beginImmediate(ctx context.Context, db *sql.DB) (*sql.Conn, error) {
 		return nil, err
 	}
 	return conn, nil
+}
+
+// rollback ends conn's open transaction even when ctx is already cancelled. A
+// ROLLBACK sent on a cancelled context never runs, and closing conn would then
+// return it to the pool with the transaction, and its write lock, still open.
+func rollback(ctx context.Context, conn *sql.Conn) {
+	_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 }
 
 // eventRowChecksum computes a canonical SHA-256 digest over every column of an

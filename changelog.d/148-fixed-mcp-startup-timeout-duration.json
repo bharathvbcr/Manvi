@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "An MCP server that times out while starting is reported with how long it was given, as a timed-out call already was."
+}

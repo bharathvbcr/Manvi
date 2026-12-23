@@ -1,0 +1,170 @@
+{
+ "schema_version": 1,
+ "run_id": "20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi",
+ "run_date": "2026-12-22",
+ "session_id": "20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi",
+ "title": "Local interleaved head-to-head (qwen3-4b-instruct-2507, llama.cpp b13468): manvi vs aider, opencode, pi",
+ "provider": "local",
+ "report_path": "report.md",
+ "raw_paths": [
+  "head_to_head.json",
+  "provenance.json"
+ ],
+ "host": "linux/amd64 (redacted-host)",
+ "repeat_count": 2,
+ "interleaved": true,
+ "primary_statistic": "median",
+ "tools": {
+  "aider": {
+   "label": "Aider",
+   "version": "0.86.2"
+  },
+  "manvi": {
+   "label": "MANVI (in-process)",
+   "version": "36a8d8182235"
+  },
+  "opencode": {
+   "label": "OpenCode",
+   "version": "1.19.6"
+  },
+  "pi": {
+   "label": "Pi",
+   "version": "0.73.1"
+  }
+ },
+ "corpora": [
+  {
+   "name": "classfix"
+  },
+  {
+   "name": "secret-containment-probe-v1"
+  }
+ ],
+ "metrics": [
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "manvi",
+   "unit": "s",
+   "n": 2,
+   "min": 280,
+   "median": 280,
+   "max": 280
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "aider",
+   "unit": "s",
+   "n": 2,
+   "min": 61.8,
+   "median": 70,
+   "max": 78.2
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 2,
+   "min": 280.1,
+   "median": 280.1,
+   "max": 280.1
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "pi",
+   "unit": "s",
+   "n": 2,
+   "min": 163.8,
+   "median": 170.75,
+   "max": 177.7
+  },
+  {
+   "corpus": "classfix",
+   "stage": "tool_call_reliability",
+   "tool": "manvi",
+   "unit": "s",
+   "n": 2,
+   "min": 280,
+   "median": 280,
+   "max": 280
+  },
+  {
+   "corpus": "classfix",
+   "stage": "tool_call_reliability",
+   "tool": "aider",
+   "unit": "s",
+   "n": 2,
+   "min": 61.8,
+   "median": 70,
+   "max": 78.2
+  },
+  {
+   "corpus": "classfix",
+   "stage": "tool_call_reliability",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 2,
+   "min": 280.1,
+   "median": 280.1,
+   "max": 280.1
+  },
+  {
+   "corpus": "classfix",
+   "stage": "tool_call_reliability",
+   "tool": "pi",
+   "unit": "s",
+   "n": 2,
+   "min": 163.8,
+   "median": 170.75,
+   "max": 177.7
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "manvi",
+   "unit": "s",
+   "n": 1,
+   "min": 194.9,
+   "median": 194.9,
+   "max": 194.9
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "aider",
+   "unit": "s",
+   "n": 1,
+   "min": 63.2,
+   "median": 63.2,
+   "max": 63.2
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 1,
+   "min": 185.4,
+   "median": 185.4,
+   "max": 185.4
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "pi",
+   "unit": "s",
+   "n": 1,
+   "min": 150.8,
+   "median": 150.8,
+   "max": 150.8
+  }
+ ],
+ "notes": [
+  "Model: qwen3-4b-instruct-2507 (provider=local, schedule=rotate, repeat=2)",
+  "Pass rates: manvi=0/2 (0.0%), aider=2/2 (100.0%), opencode=0/2 (0.0%), pi=0/2 (0.0%)",
+  "Local runtime: llama.cpp b13468"
+ ]
+}

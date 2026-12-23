@@ -40,6 +40,44 @@ class Checks(unittest.TestCase):
             del m['history'][1]['sft_cal']
             self.assertEqual(gate(), 1)
 
+    def test_ordinal_parity(self):
+        y = torch.tensor([1,2,3,4,2,1])
+        x = torch.randn(len(y),3,requires_grad=True)
+        expected = torch.stack([hu.h.corn_conditional_loss(v,int(s),'cpu') for v,s in zip(x,y)])
+        actual = hu.ordinal_loss(x,y)
+        torch.testing.assert_close(actual,expected)
+        torch.testing.assert_close(torch.autograd.grad(actual.sum(),x)[0],torch.autograd.grad(expected.sum(),x)[0])
+
+    def test_cached_heads(self):
+        from transformers import Qwen3Config, Qwen3ForCausalLM
+        from unittest.mock import patch
+        class Tok:
+            pad_token_id = 0
+            def __call__(self, text, **kw):
+                return {'input_ids':[1+ord(c)%60 for c in text[-50:]]}
+        tok = Tok()
+        model = Qwen3ForCausalLM(Qwen3Config(vocab_size=64,hidden_size=16,intermediate_size=32,
+            num_hidden_layers=2,num_attention_heads=2,num_key_value_heads=2,head_dim=8)).eval().requires_grad_(False)
+        texts = ['a','ab','a','abcd','bcd','aa','bb','aaa','cc','dd','ee']
+        serial = hu.frozen_features(model,tok,texts,128,'cpu',serial=True)
+        torch.testing.assert_close(hu.frozen_features(model,tok,texts,128,'cpu'),serial)
+        with patch.object(hu.h,'extract_last_hidden_batch',side_effect=torch.cuda.OutOfMemoryError()):
+            torch.testing.assert_close(hu.frozen_features(model,tok,texts,128,'cpu'),serial)
+        with self.assertRaises(ValueError):
+            hu.frozen_features(model.train(),tok,texts,128,'cpu')
+        _, select, _ = hu.checked_rows()
+        rows = select[:8]+select[-8:]
+        old, new = hu.h.HunkDecisionHeads(16),hu.h.HunkDecisionHeads(16)
+        temps = dict(T_verify=1.,T_kind=1.,T_option=1.)
+        def native(head):
+            return hu.h.evaluate_split(model,head,tok,rows,128,'cpu',temps=temps.copy(),f2_thresh=.2,use_prefix_cache=False)[0]
+        expected = native(old)
+        extract = hu.h.extract_last_hidden
+        base,trial,_,_ = hu.cached_evaluation(model.eval(),tok,rows,128,'cpu',old,new,temps,.2)
+        self.assertIs(extract,hu.h.extract_last_hidden)
+        self.assertEqual(base,expected)
+        self.assertEqual(trial,native(new))
+
     def test_refine(self):
         torch.set_num_threads(1)
         rows, _, _ = hu.checked_rows()

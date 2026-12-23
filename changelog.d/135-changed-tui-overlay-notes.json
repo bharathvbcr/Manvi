@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "TUI overlays size their notes to the content, the settings picker no longer repeats its copy, and the help columns are aligned.",
+  "pr": 888
+}

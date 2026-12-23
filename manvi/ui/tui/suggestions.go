@@ -213,6 +213,51 @@ func stripShellPrompts(code string, stripRoot bool) string {
 	return strings.Join(lines, "\n")
 }
 
+// sessionCommands keeps what was typed in a terminal transcript: each
+// prompted line with the lines that continue it. Every other line is something
+// the terminal printed. It reports false when no line carries a prompt.
+func sessionCommands(code string) (string, bool) {
+	var typed, open []string
+	var delim string
+	var stripTabs, continued, found bool
+	for _, line := range strings.Split(code, "\n") {
+		text, prompted := strings.CutPrefix(strings.TrimLeft(line, " \t"), "$ ")
+		if !prompted {
+			text, prompted = strings.CutPrefix(strings.TrimLeft(line, " \t"), "# ")
+		}
+		switch {
+		case delim != "":
+			text = strings.TrimPrefix(line, "> ")
+			end := text
+			if stripTabs {
+				end = strings.TrimLeft(end, "\t")
+			}
+			if end == delim {
+				delim = ""
+			}
+		case continued:
+			text = strings.TrimPrefix(line, "> ")
+		case !prompted:
+			continue
+		default:
+			found = true
+			open = open[:0]
+		}
+		typed = append(typed, text)
+		if delim == "" {
+			open = append(open, text)
+			if d, tabs := heredocDelimiter(text); d != "" {
+				delim, stripTabs, continued = d, tabs, false
+				continue
+			}
+			_, err := syntax.NewParser().Parse(strings.NewReader(strings.Join(open, "\n")), "")
+			slashes := len(text) - len(strings.TrimRight(text, "\\"))
+			continued = slashes%2 == 1 || syntax.IsIncomplete(err)
+		}
+	}
+	return strings.Join(typed, "\n"), found
+}
+
 func commandsFromBlocksBudgeted(blocks []codeBlock, budget *int, limit int) (items []Item, overflow bool) {
 	for _, block := range blocks {
 		lang := syntax.LangBash
@@ -238,7 +283,11 @@ func commandsFromBlocksBudgeted(blocks []codeBlock, budget *int, limit int) (ite
 			continue
 		}
 		if block.Index > 0 {
-			code = stripShellPrompts(code, stripRoot)
+			if session, ok := sessionCommands(code); stripRoot && ok {
+				code = session
+			} else {
+				code = stripShellPrompts(code, stripRoot)
+			}
 		}
 		file, err := syntax.NewParser(syntax.Variant(lang)).Parse(strings.NewReader(code), "")
 		if err != nil {

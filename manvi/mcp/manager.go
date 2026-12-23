@@ -1929,10 +1929,14 @@ func (m *Manager) connect(ctx context.Context, name string, cfg ServerConfig) (*
 		return nil, fmt.Errorf("mcp: connecting to %s: %w", name, err)
 	}
 
-	initCtx, cancel := context.WithTimeout(ctx, startupTimeout(cfg))
+	timeout := startupTimeout(cfg)
+	initCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	if _, err := client.Initialize(initCtx); err != nil {
 		_ = client.Close()
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			err = fmt.Errorf("timed out after %s: %w", timeout, err)
+		}
 		return nil, fmt.Errorf("mcp: initializing %s: %w", name, err)
 	}
 

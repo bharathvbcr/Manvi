@@ -32,7 +32,9 @@ def freeze(model):
 
 def train():
     digest = hashlib.sha256(NATIVE.read_bytes()).hexdigest()
-    if digest == '6f7f7fcdec34cb64a61e5728cad487d58beec4692d69b15af2c4aaea11a23558':
+    # Audited second revision only adds per-epoch adapter/chain snapshots.
+    if digest in ('6f7f7fcdec34cb64a61e5728cad487d58beec4692d69b15af2c4aaea11a23558',
+                  'f0f51396517e8c71366861f8207df8640f87ca1c6278e0d95211991231be4649'):
         helper = NATIVE.with_name('lappi_dora_cache.py')
         if hashlib.sha256(helper.read_bytes()).hexdigest() != '7aca51aa8a724d7a7156ac0ddda06d6260112cf6bb41c3f07eda37ea99034f22':
             raise RuntimeError('Cache implementation changed')

@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Generated benchmark docs now say when runs ended in an error, with the wall time they stopped at, and when a tool_call_reliability row repeats the episode_wall seconds."
+}

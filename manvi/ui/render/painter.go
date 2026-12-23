@@ -231,12 +231,10 @@ func (p *Painter) Flush(out io.Writer, cur Cursor) error {
 				}
 				b.WriteString(cell.Comb)
 				p.prev.storeCell(col, y, cell)
-				w := RuneWidth(cell.R)
-				if w == 2 && col+1 < p.cur.W {
+				w := 1
+				if col+1 < p.cur.W && p.cur.Cell(col+1, y).IsContinuation() {
+					w = 2
 					p.prev.storeCell(col+1, y, p.cur.Cell(col+1, y))
-				}
-				if w < 1 {
-					w = 1
 				}
 				col += w
 			}

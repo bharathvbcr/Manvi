@@ -31,25 +31,24 @@ func newAdvScreen(w int) *advScreen {
 }
 
 func (s *advScreen) feed(out string) {
-	rs := []rune(out)
-	for i := 0; i < len(rs); i++ {
-		r := rs[i]
-		if r == 0x1b {
+	for i := 0; i < len(out); {
+		if out[i] == 0x1b {
 			s.esc++
-			if i+1 >= len(rs) || rs[i+1] != '[' {
+			if i+1 >= len(out) || out[i+1] != '[' {
 				s.stray++
+				i++
 				continue
 			}
 			j := i + 2
-			for j < len(rs) && (rs[j] < 0x40 || rs[j] > 0x7e) {
+			for j < len(out) && (out[j] < 0x40 || out[j] > 0x7e) {
 				j++
 			}
-			if j >= len(rs) {
+			if j >= len(out) {
 				s.stray++
 				return
 			}
-			params := string(rs[i+2 : j])
-			switch rs[j] {
+			params := out[i+2 : j]
+			switch out[j] {
 			case 'H':
 				s.moves++
 				if k := strings.IndexByte(params, ';'); k >= 0 {
@@ -65,13 +64,15 @@ func (s *advScreen) feed(out string) {
 					s.cells[c] = " "
 				}
 			}
-			i = j
+			i = j + 1
 			continue
 		}
-		w := RuneWidth(r)
+		cluster, _ := nextGrapheme(out[i:])
+		i += len(cluster)
+		w := clusterWidth(cluster)
 		if w == 0 {
 			if s.last >= 0 {
-				s.cells[s.last] += string(r)
+				s.cells[s.last] += cluster
 			}
 			continue
 		}
@@ -80,7 +81,7 @@ func (s *advScreen) feed(out string) {
 			s.col += w
 			continue
 		}
-		s.cells[s.col] = string(r)
+		s.cells[s.col] = cluster
 		if w == 2 {
 			s.cells[s.col+1] = ""
 		}
@@ -246,15 +247,18 @@ func TestAdvB30WideBaseAttachBounds(t *testing.T) {
 	if b.Cell(1, 0).Comb != "" || b.Cell(2, 0).Comb != "" {
 		t.Errorf("mark leaked onto the continuation or the next cell: %q %q", b.Cell(1, 0).Comb, b.Cell(2, 0).Comb)
 	}
-	// buffer 2 wide: column 2 is out of bounds.
+	// buffer 2 wide: a wide cluster fits in columns 0..1, while SetRune at column 2 is out of bounds.
 	b2 := NewBuffer(2, 1)
 	b2.Clear(Plain)
 	b2.SetString(0, 0, "\u6f22\u0301", Plain)
-	if got := b2.Cell(0, 0).Comb; got != "" {
-		t.Errorf("W=2: a mark past the right edge attached: %q", got)
+	if got := b2.Cell(0, 0).Comb; got != "\u0301" {
+		t.Errorf("W=2: wide cluster combining mark was dropped: %q", got)
 	}
-	if n := b2.SetRune(2, 0, 0x0301, Plain); n != 0 || b2.Cell(0, 0).Comb != "" {
-		t.Errorf("W=2: SetRune(2) = %d, Comb %q", n, b2.Cell(0, 0).Comb)
+	b2b := NewBuffer(2, 1)
+	b2b.Clear(Plain)
+	b2b.SetString(0, 0, "\u6f22", Plain)
+	if n := b2b.SetRune(2, 0, 0x0301, Plain); n != 0 || b2b.Cell(0, 0).Comb != "" {
+		t.Errorf("W=2: SetRune(2) = %d, Comb %q", n, b2b.Cell(0, 0).Comb)
 	}
 	// a buffer whose cells were never written (R == 0 everywhere): nothing to attach to, no panic, no mark kept.
 	for _, x := range []int{0, 1, 2, 3} {

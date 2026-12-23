@@ -286,6 +286,11 @@ func TestAccountingProxyOpenAIResponsesAndAnthropicMessages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("POST /messages: %v", err)
 	}
+	// The upstream reply is short enough to carry a length. Passed on, it would
+	// let a client finish reading before the proxy has counted the reply.
+	if resp2.ContentLength != -1 {
+		t.Errorf("ContentLength = %d, want -1: the body must end only once the reply is counted", resp2.ContentLength)
+	}
 	_, _ = io.ReadAll(io.LimitReader(resp2.Body, 1<<20))
 	_ = resp2.Body.Close()
 

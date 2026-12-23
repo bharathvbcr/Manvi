@@ -8,7 +8,11 @@ from unittest.mock import patch
 import peft
 import torch
 import transformers
-import train_dpo_hard_errors as trainer
+looped = sys.argv[1:] == ['--looped']
+if looped:
+    import train_lappi_looped as trainer
+else:
+    import train_dpo_hard_errors as trainer
 
 
 torch.set_num_threads(2)
@@ -17,7 +21,7 @@ with tempfile.TemporaryDirectory() as tmp:
     root = Path(tmp)
     base, adapter, out = root / 'base', root / 'adapter', root / 'out'
     model = transformers.Qwen3ForCausalLM(transformers.Qwen3Config(
-        vocab_size=32, hidden_size=32, intermediate_size=64, num_hidden_layers=1,
+        vocab_size=32, hidden_size=32, intermediate_size=64, num_hidden_layers=36 if looped else 1,
         num_attention_heads=2, num_key_value_heads=2, head_dim=16, eos_token_id=2, pad_token_id=0))
     model.save_pretrained(base)
     peft.get_peft_model(model, peft.LoraConfig(r=2, target_modules=['q_proj'],

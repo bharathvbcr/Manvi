@@ -159,29 +159,36 @@ func commandLabel(cmd string) string {
 }
 
 func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) []render.Line {
+	lines, _ := e.workLinesWithMeta(th, width, expanded, count)
+	return lines
+}
+
+func (e *Entry) workLinesWithMeta(th Theme, width int, expanded bool, count workCount) ([]render.Line, []rowMeta) {
 	ev := e.Event
 	body := max(1, width-gutter)
 	g := th.Glyphs()
-	summary := func(text string, status StatusKind, wrap bool) []render.Line {
+	summary := func(text string, status StatusKind, wrap bool) ([]render.Line, []rowMeta) {
 		if e.Foldable {
 			text = g.Collapsed + " " + text
 		}
 		style := th.Status(status)
 		rows := []render.Line{render.Styled(text, style).Truncate(body)}
+		meta := []rowMeta{{}}
 		if wrap {
-			rows = render.WrapText(text, body, style)
+			rows, meta = wrapTextMeta(text, body, style)
 		}
 		for i, l := range rows {
 			rows[i] = e.finishRow(th, g, body, i, l)
+			meta[i].chromeCols += gutter
 		}
-		return rows
+		return rows, meta
 	}
 	group := e.group()
 	if !expanded && group.failure && count.total > 1 {
 		return summary(fmt.Sprintf("%d commands failed", count.total), StatusBlock, true)
 	}
 	if !e.Folded {
-		rows := e.Lines(th, width)
+		rows, meta := e.linesAndMeta(th, width)
 		if ev.Kind == ui.KindToolResult && e.call != nil {
 			// The raw command replaces its truncated head on expansion.
 			if cmd := commandText(e); cmd != "" {
@@ -190,23 +197,28 @@ func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) [
 				if ev.IsError {
 					label = "Failed · "
 				}
-				details := renderPre(label+shown, th, body, th.Base())
+				details, dmeta := renderPreWithMeta(label+shown, th, body, th.Base())
 				if rest != "" {
-					details = append(details, render.WrapText(omittedMarker(rest), body, th.Subtle())...)
+					ol, om := wrapTextMeta(omittedMarker(rest), body, th.Subtle())
+					details = append(details, ol...)
+					dmeta = append(dmeta, om...)
 				}
 				for i, l := range details {
 					details[i] = e.finishRow(th, g, body, i, l)
+					dmeta[i].chromeCols += gutter
 				}
 				if !e.under && len(rows) > 0 {
 					rows = rows[1:]
+					meta = meta[1:]
 				}
-				return append(details, rows...)
+				return append(details, rows...), append(dmeta, meta...)
 			}
 			if e.under && e.call.combinedStart() {
-				return append([]render.Line{e.finishRow(th, g, body, 0, callLine(e.call.Event, th, callDone).Truncate(body))}, rows...)
+				head := e.finishRow(th, g, body, 0, callLine(e.call.Event, th, callDone).Truncate(body))
+				return append([]render.Line{head}, rows...), append([]rowMeta{{chromeCols: gutter}}, meta...)
 			}
 		}
-		return rows
+		return rows, meta
 	}
 	if e.routinePolicy() {
 		label := group.rule
@@ -222,7 +234,7 @@ func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) [
 		return summary(label, e.Status(), false)
 	}
 	if ev.Qualified() && ev.Kind != ui.KindPolicy {
-		return e.Lines(th, width)
+		return e.linesAndMeta(th, width)
 	}
 	switch ev.Kind {
 	case ui.KindPolicy:
@@ -241,15 +253,20 @@ func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) [
 				reason = first + "."
 			}
 		}
-		lines := summary(label+reason, e.Status(), true)
+		lines, meta := summary(label+reason, e.Status(), true)
 		var notes []render.Line
+		var nmeta []rowMeta
 		if ui.IsHardRule(ev.Severity) {
-			notes = render.WrapText(hardDenyLabel, body, th.Subtle())
+			notes, nmeta = wrapTextMeta(hardDenyLabel, body, th.Subtle())
 		}
-		for _, l := range e.qualify(notes, th, body) {
+		qLines, qMeta := e.qualifyWithMeta(notes, nmeta, th, body)
+		for i, l := range qLines {
 			lines = append(lines, render.Styled(gutterPad, th.Base()).Concat(l))
+			m := qMeta[i]
+			m.chromeCols += gutter
+			meta = append(meta, m)
 		}
-		return lines
+		return lines, meta
 	case ui.KindToolResult:
 		cmd := commandText(e)
 		if ev.IsError {
@@ -272,5 +289,5 @@ func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) [
 			return summary("Used "+ev.Tool, StatusNeutral, false)
 		}
 	}
-	return e.Lines(th, width)
+	return e.linesAndMeta(th, width)
 }

@@ -766,40 +766,45 @@ func (p *Prompt) IndexAt(width, row, col int) int {
 	if row < 0 || col < 0 {
 		return 0
 	}
-	r, c := 0, 0
-	for i := 0; i <= len(p.runes); i++ {
-		// The caret sits before rune i, at column c of row r.
+	r, c, prev := 0, 0, 0
+	rest := string(p.runes)
+	for i := 0; ; {
+		// The caret sits before the cluster at rune i, at column c of row r.
 		if r == row && c >= col {
 			return i
 		}
-		if i == len(p.runes) {
+		if rest == "" {
 			break
 		}
-		rn := p.runes[i]
-		if rn == '\n' {
+		var cluster string
+		cluster, rest = render.NextGrapheme(rest)
+		n := utf8.RuneCountInString(cluster)
+		if strings.HasSuffix(cluster, "\n") {
 			if r == row {
 				return i
 			}
 			r++
 			c = 0
+			prev, i = i, i+n
 			continue
 		}
-		w := render.RuneWidth(rn)
+		w := render.StringWidth(cluster)
 		if c+w > width {
 			if r == row {
-				// The next rune belongs to the next row. Keep a click
-				// in the spare cell before a wide rune on this row.
-				return max(0, i-1)
+				// This cluster belongs to the next row. Keep a click
+				// in the spare cell before a wide one on this row.
+				return prev
 			}
 			r++
 			c = 0
-			// The wrapped rune opens the next row: column 0 of that row
-			// is before it, so a click there lands on it, not past it.
+			// The wrapped cluster opens the next row: column 0 of that
+			// row is before it, so a click there lands on it, not past it.
 			if r == row && c >= col {
 				return i
 			}
 		}
 		c += w
+		prev, i = i, i+n
 	}
 	return len(p.runes)
 }
@@ -1095,9 +1100,16 @@ func (p *Prompt) layout(width int) (lines []string, curRow, curCol int) {
 		lines = append(lines, cur.String())
 		cur.Reset()
 	}
-	for i, r := range p.runes {
-		if r == '\n' {
-			if i == p.cursor {
+	rest := string(p.runes)
+	for i := 0; rest != ""; {
+		var cluster string
+		cluster, rest = render.NextGrapheme(rest)
+		start := i
+		i += utf8.RuneCountInString(cluster)
+		// A caret inside a cluster is drawn at the cluster's cell.
+		atCursor := p.cursor >= start && p.cursor < i
+		if strings.HasSuffix(cluster, "\n") {
+			if atCursor {
 				curRow, curCol = row, col
 			}
 			flush()
@@ -1105,16 +1117,16 @@ func (p *Prompt) layout(width int) (lines []string, curRow, curCol int) {
 			col = 0
 			continue
 		}
-		w := render.RuneWidth(r)
+		w := render.StringWidth(cluster)
 		if col+w > width {
 			flush()
 			row++
 			col = 0
 		}
-		if i == p.cursor {
+		if atCursor {
 			curRow, curCol = row, col
 		}
-		cur.WriteRune(r)
+		cur.WriteString(cluster)
 		col += w
 	}
 	// A full final row needs a real insertion cell beyond its last rune.

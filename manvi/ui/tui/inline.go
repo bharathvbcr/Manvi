@@ -856,15 +856,23 @@ func splitBreaks(line string) []string {
 
 // wrapInline lays out a line's text: its markup, its breaks, and the wrap.
 func wrapInline(text string, th Theme, style render.Style, width int) []render.Line {
+	lines, _ := wrapInlineMeta(text, th, style, width)
+	return lines
+}
+
+func wrapInlineMeta(text string, th Theme, style render.Style, width int) ([]render.Line, []rowMeta) {
 	parts := splitBreaks(text)
 	if len(parts) == 1 {
-		return parseInlineSpans(text, th, style).Wrap(width)
+		return wrapLineMeta(parseInlineSpans(text, th, style), width)
 	}
-	var out []render.Line
+	out := []render.Line{}
+	meta := []rowMeta{}
 	for _, p := range parts {
-		out = append(out, parseInlineSpans(strings.TrimLeft(p, " "), th, style).Wrap(width)...)
+		rows, rm := wrapLineMeta(parseInlineSpans(strings.TrimLeft(p, " "), th, style), width)
+		out = append(out, rows...)
+		meta = append(meta, rm...)
 	}
-	return out
+	return out, meta
 }
 
 // cleanCut reports whether text can be cut at pos and its end scanned alone: a

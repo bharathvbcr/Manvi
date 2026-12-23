@@ -155,7 +155,7 @@ var contractFieldOptional = map[fieldKey]bool{
 // the ops it registers.
 type noServerControl struct{}
 
-func (noServerControl) Status() ServeStatusResult { return ServeStatusResult{} }
+func (noServerControl) Status(ctx context.Context) ServeStatusResult { return ServeStatusResult{} }
 func (noServerControl) StopAll(context.Context, time.Duration) ServeStopAllResult {
 	return ServeStopAllResult{}
 }
@@ -422,6 +422,7 @@ func currentContract(t *testing.T) serveContract {
 		WorkbenchModule{Client: client, Runner: runner, Managed: managed, Scan: scan, Verify: verify, Configuration: &EnhancementConfiguration{}, LegacyCRUDProxy: true},
 		HarnessModule{Resolver: &HarnessResolver{Reserved: func(string) []string { return nil }}},
 		ControlModule{Control: noServerControl{}},
+		ScheduleModule{Runner: &ScheduleRunner{}},
 		PRModule{Workbench: client},
 		&PRReviewModule{},
 	}}
@@ -1788,6 +1789,7 @@ func TestServeContractUnknownRequestFieldsMatchRuntime(t *testing.T) {
 			},
 			HarnessModule{Resolver: harnessResolver},
 			ControlModule{Control: noServerControl{}},
+			ScheduleModule{Runner: &ScheduleRunner{}},
 			PRModule{Workbench: client},
 			&PRReviewModule{},
 		},
