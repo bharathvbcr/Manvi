@@ -359,8 +359,14 @@ func TestSafetyRowsAreMarkedWithoutColour(t *testing.T) {
 	if !strings.HasPrefix(safest.Label, "+ ") {
 		t.Errorf("safest safety row = %q, want a non-colour mark", safest.Label)
 	}
-	if !strings.Contains(changed.Note, "changed from default by override") {
-		t.Errorf("note = %q, want it to say the value was changed and by what", changed.Note)
+	if !strings.Contains(changed.Detail, "advisory") || !strings.Contains(changed.Detail, "(override)") {
+		t.Errorf("changed detail = %q, want value and override origin", changed.Detail)
+	}
+	if !strings.Contains(changed.Note, "relaxed safety setting") {
+		t.Errorf("changed note = %q, want relaxed safety warning", changed.Note)
+	}
+	if !strings.Contains(safest.Detail, "(default)") {
+		t.Errorf("safest detail = %q, want default origin", safest.Detail)
 	}
 	if strings.Contains(safest.Note, "changed from default") {
 		t.Errorf("a default value was described as changed: %q", safest.Note)
@@ -409,10 +415,17 @@ func TestTheNoteSaysWhatEnterDoesInFull(t *testing.T) {
 	a, _ := newTestApp()
 	a.openSettings()
 	typeText(a, "policy.file.mode")
+	it, ok := a.overlay.Selected()
+	if !ok {
+		t.Fatal("policy.file.mode not selected")
+	}
+	if !strings.Contains(it.Detail, "advisory") || !strings.Contains(it.Detail, "(override)") {
+		t.Errorf("detail = %q, want untruncated value and origin", it.Detail)
+	}
 	got := bufferText(drawAt(a, 100, 30))
-	for _, want := range []string{"now advisory, changed from default by override", "enter fills in /flags set policy.file.mode"} {
+	for _, want := range []string{"advisory", "(override)", "relaxed safety setting", "enter fills in /flags set policy.file.mode"} {
 		if !strings.Contains(got, want) {
-			t.Errorf("the note strip is missing %q whole:\n%s", want, got)
+			t.Errorf("the rendered settings modal is missing %q whole:\n%s", want, got)
 		}
 	}
 }

@@ -528,6 +528,7 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 		width = 20
 	}
 	bg := diffBg(th, opts)
+	th.Bg = bg // the highlighter draws code on the theme's own ground
 	g := th.Glyphs()
 	subtle := diffSubtleStyle(th, bg)
 	maxLines := opts.MaxLines
@@ -572,9 +573,11 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 		lineOffset = ed.StartLine - 1
 	}
 
+	lang := langFromPath(ed.Path)
+
 	// Side-by-side mode on wide viewports when there are both deletions and additions.
 	if width >= 110 && ed.Before != "" && ed.After != "" {
-		out = append(out, renderSideBySide(ops, lineOffset, th, bg, width, maxLines)...)
+		out = append(out, renderSideBySide(ops, lineOffset, lang, th, bg, width, maxLines)...)
 		return out
 	}
 
@@ -606,6 +609,11 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 		codeW = 1
 	}
 
+	// Precompute intraline changed spans for paired '-' and '+' lines in
+	// contiguous change runs up to scanLimit.
+	intraline := computeOpIntralineSpans(ops[:scanLimit])
+
+	var oldLex, newLex lexState
 	rendered := 0
 	omittedRows := 0
 	for i, op := range ops {
@@ -613,7 +621,7 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 			omittedRows += len(ops) - i
 			break
 		}
-		st := diffLineStyle(op.kind, th, bg)
+		signSt := diffLineStyle(op.kind, th, bg)
 		sign := "  "
 		switch op.kind {
 		case '+':
@@ -629,9 +637,23 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 		if (op.kind == ' ' || op.kind == '+') && op.newN > 0 {
 			newStr = fmt.Sprintf("%*d", numW, op.newN+lineOffset)
 		}
-		firstPrefix := rule.Append(oldStr+" "+newStr+" ", gutterSt).Append(sign, st)
+		firstPrefix := rule.Append(oldStr+" "+newStr+" ", gutterSt).Append(sign, signSt)
 		txt := expandTabs(op.text)
-		wrapped := render.Styled(txt, st).Wrap(codeW)
+		var changed []byteSpan
+		if i < len(intraline) {
+			changed = intraline[i]
+		}
+		var styled render.Line
+		switch op.kind {
+		case '-':
+			styled = renderDiffCodeLine(txt, lang, '-', &oldLex, changed, th)
+		case '+':
+			styled = renderDiffCodeLine(txt, lang, '+', &newLex, changed, th)
+		default:
+			styled = renderDiffCodeLine(txt, lang, ' ', &oldLex, nil, th)
+			_, newLex = lexLine(txt, lang, newLex)
+		}
+		wrapped := styled.Wrap(codeW)
 		if len(wrapped) == 0 {
 			wrapped = []render.Line{nil}
 		}
@@ -657,16 +679,51 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 	return out
 }
 
+// computeOpIntralineSpans pairs contiguous '-' and '+' runs in ops and returns
+// per-op changed byte spans (indexed by op position, computed on tab-expanded text).
+func computeOpIntralineSpans(ops []diffOp) [][]byteSpan {
+	out := make([][]byteSpan, len(ops))
+	for i := 0; i < len(ops); {
+		if ops[i].kind == ' ' {
+			i++
+			continue
+		}
+		dels := make([]int, 0, 4)
+		adds := make([]int, 0, 4)
+		for i < len(ops) && ops[i].kind != ' ' {
+			switch ops[i].kind {
+			case '-':
+				dels = append(dels, i)
+			case '+':
+				adds = append(adds, i)
+			}
+			i++
+		}
+		n := len(dels)
+		if len(adds) < n {
+			n = len(adds)
+		}
+		for k := 0; k < n; k++ {
+			oldTxt := expandTabs(ops[dels[k]].text)
+			newTxt := expandTabs(ops[adds[k]].text)
+			oldSpans, newSpans := computeIntralineSpans(oldTxt, newTxt)
+			out[dels[k]] = oldSpans
+			out[adds[k]] = newSpans
+		}
+	}
+	return out
+}
+
 // wrapSideCell formats and soft-wraps a single side-by-side diff cell so
 // continuation rows carry a blank gutter matching the line-number and sign prefix.
-func wrapSideCell(lineNum int, sign byte, text string, st, gutterSt render.Style, numW, codeW, colW int) []render.Line {
+func wrapSideCell(lineNum int, sign byte, code render.Line, signSt, gutterSt render.Style, numW, codeW, colW int) []render.Line {
 	numStr := strings.Repeat(" ", numW)
 	if lineNum > 0 {
 		numStr = fmt.Sprintf("%*d", numW, lineNum)
 	}
-	firstPrefix := render.Styled(numStr+" ", gutterSt).Append(string(sign)+" ", st)
+	firstPrefix := render.Styled(numStr+" ", gutterSt).Append(string(sign)+" ", signSt)
 	contPrefix := render.Styled(strings.Repeat(" ", numW+3), gutterSt)
-	wrapped := render.Styled(expandTabs(text), st).Wrap(codeW)
+	wrapped := code.Wrap(codeW)
 	if len(wrapped) == 0 {
 		return []render.Line{firstPrefix.Truncate(colW)}
 	}
@@ -679,7 +736,7 @@ func wrapSideCell(lineNum int, sign byte, text string, st, gutterSt render.Style
 }
 
 // renderSideBySide pairs deleted and added runs side by side for wide terminals.
-func renderSideBySide(ops []diffOp, lineOffset int, th Theme, bg render.Color, width int, maxLines int) []render.Line {
+func renderSideBySide(ops []diffOp, lineOffset int, lang string, th Theme, bg render.Color, width int, maxLines int) []render.Line {
 	g := th.Glyphs()
 	sep := " │ "
 	if !th.Unicode {
@@ -792,6 +849,7 @@ func renderSideBySide(ops []diffOp, lineOffset int, th Theme, bg render.Color, w
 			Concat(sepStyled).
 			Append("AFTER", gutterSt).Truncate(width))
 
+	var oldLex, newLex lexState
 	rendered := 0
 	omittedRows := 0
 	for idx, p := range pairs {
@@ -799,12 +857,25 @@ func renderSideBySide(ops []diffOp, lineOffset int, th Theme, bg render.Color, w
 			omittedRows += len(pairs) - idx
 			break
 		}
-		var leftRows, rightRows []render.Line
+		var leftTxt, rightTxt string
 		if p.left.present {
-			leftRows = wrapSideCell(p.left.lineNum, p.left.sign, p.left.text, p.left.st, gutterSt, numW, codeW, colW)
+			leftTxt = expandTabs(p.left.text)
 		}
 		if p.right.present {
-			rightRows = wrapSideCell(p.right.lineNum, p.right.sign, p.right.text, p.right.st, gutterSt, numW, codeW, colW)
+			rightTxt = expandTabs(p.right.text)
+		}
+		var leftChanged, rightChanged []byteSpan
+		if p.left.present && p.right.present && p.left.sign == '-' && p.right.sign == '+' {
+			leftChanged, rightChanged = computeIntralineSpans(leftTxt, rightTxt)
+		}
+		var leftRows, rightRows []render.Line
+		if p.left.present {
+			leftCode := renderDiffCodeLine(leftTxt, lang, p.left.sign, &oldLex, leftChanged, th)
+			leftRows = wrapSideCell(p.left.lineNum, p.left.sign, leftCode, p.left.st, gutterSt, numW, codeW, colW)
+		}
+		if p.right.present {
+			rightCode := renderDiffCodeLine(rightTxt, lang, p.right.sign, &newLex, rightChanged, th)
+			rightRows = wrapSideCell(p.right.lineNum, p.right.sign, rightCode, p.right.st, gutterSt, numW, codeW, colW)
 		}
 		h := len(leftRows)
 		if len(rightRows) > h {

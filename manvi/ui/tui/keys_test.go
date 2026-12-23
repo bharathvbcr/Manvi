@@ -492,3 +492,61 @@ func TestDashboardCtrlXDoesNotShadowGlobalHelp(t *testing.T) {
 		t.Fatalf("f1 in CtxDashboard = %v, want CmdHelp", got)
 	}
 }
+
+func TestHelpOverlayAlignsColumns(t *testing.T) {
+	ov := HelpOverlay()
+	if ov.Align <= 0 || ov.Align > 28 {
+		t.Fatalf("HelpOverlay.Align = %d, want in (0, 28]", ov.Align)
+	}
+
+	for _, tc := range []struct {
+		name string
+		w, h int
+	}{
+		{name: "100x30", w: 100, h: 30},
+		{name: "60x20", w: 60, h: 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := newTestApp()
+			key(a, "f1")
+			if a.overlay == nil || a.overlay.Kind != OverlayHelp {
+				t.Fatalf("f1 did not open HelpOverlay")
+			}
+			b := drawAt(a, tc.w, tc.h)
+			listRect := a.overlay.list.Rect()
+			if listRect.Empty() {
+				t.Fatalf("HelpOverlay listRect empty at %dx%d", tc.w, tc.h)
+			}
+			top := a.overlay.list.Top()
+			maxPadLabel := min(a.overlay.Align, listRect.W/2)
+			wantCol := -1
+			checked := 0
+			for i := 0; i < listRect.H && top+i < len(a.overlay.filtered); i++ {
+				it := a.overlay.filtered[top+i]
+				if it.Header || it.Detail == "" || render.StringWidth(it.Label) > maxPadLabel {
+					continue
+				}
+				rowText := rectString(b, render.Rect{X: listRect.X, Y: listRect.Y + i, W: listRect.W, H: 1})
+				// Match the start of the description (or its first word when truncated on narrow boxes).
+				probe := it.Detail
+				if len(probe) > 8 {
+					probe = probe[:8]
+				}
+				idx := strings.Index(rowText, probe)
+				if idx < 0 {
+					t.Fatalf("row %d (%q / %q) missing description probe %q in %q", i, it.Label, it.Detail, probe, rowText)
+				}
+				col := render.StringWidth(rowText[:idx])
+				if wantCol < 0 {
+					wantCol = col
+				} else if col != wantCol {
+					t.Errorf("row %d (%q) description starts at col %d, want %d (row=%q)", i, it.Label, col, wantCol, rowText)
+				}
+				checked++
+			}
+			if checked < 2 {
+				t.Fatalf("checked only %d aligned rows at %dx%d, want >= 2", checked, tc.w, tc.h)
+			}
+		})
+	}
+}

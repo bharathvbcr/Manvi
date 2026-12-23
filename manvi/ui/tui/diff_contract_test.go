@@ -672,3 +672,32 @@ func TestDiffChromeSharedRendererOptions(t *testing.T) {
 		}
 	}
 }
+
+// A diff drawn on another surface is highlighted and stays on that surface: the
+// background option reaches the code itself, not only the chrome around it, in
+// the unified layout and the side-by-side one.
+func TestDiffBackgroundOptionReachesHighlightedCode(t *testing.T) {
+	th := unicodeDark()
+	ed := fileEdit{
+		Path: "shared.go", Tool: "patch_file", Added: 1, Removed: 1,
+		Before: "func f() int {\n\treturn 1 // was \"one\"\n}\n",
+		After:  "func f() int {\n\treturn 2 // now \"two\"\n}\n",
+	}
+	for _, width := range []int{60, 120} {
+		lines := renderEditDiffWithOpts(ed, th, width, diffChromeOpts{Bg: th.BgOverlay, MaxLines: 40})
+		keyword := false
+		for i, l := range lines {
+			for _, sp := range l {
+				if sp.Style.Bg != th.BgOverlay {
+					t.Errorf("width %d row %d: %q is drawn on %v, not the overlay ground", width, i, sp.Text, sp.Style.Bg)
+				}
+				if sp.Text == "return" && sp.Style.Fg == th.Info && sp.Style.Attrs&render.Bold != 0 {
+					keyword = true
+				}
+			}
+		}
+		if !keyword {
+			t.Errorf("width %d: the keyword lost its colour", width)
+		}
+	}
+}

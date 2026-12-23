@@ -471,8 +471,111 @@ func TestApprovalBandVerticalEfficiencyAndNoDuplicateHints(t *testing.T) {
 		t.Fatalf("option labels still contain bracketed key hints:\n%s", frame)
 	}
 	statusRow := rows[len(rows)-1]
-	if !strings.Contains(statusRow, "tab focus") || !strings.Contains(statusRow, "ctrl+p commands") || !strings.Contains(statusRow, "F1 more") {
-		t.Fatalf("status bar missing global navigation hints: %q", statusRow)
+	for _, forbidden := range []string{"tab focus", "ctrl+p commands", "F1 more"} {
+		if strings.Contains(statusRow, forbidden) {
+			t.Fatalf("approval status bar must omit global shortcut hint %q: %q", forbidden, statusRow)
+		}
+	}
+	if strings.TrimSpace(statusRow) == "" {
+		t.Fatalf("approval status bar should still render session status: %q", statusRow)
+	}
+}
+
+// During an active approval card, urgent extra notices (such as queued
+// approvals) still render in the bottom footer alongside session status while
+// global shortcut hints stay omitted.
+func TestApprovalFooterPreservesPendingNoticeWithoutGlobalHints(t *testing.T) {
+	a, _ := newTestApp()
+	a.Theme = Dark()
+	a.Theme.Unicode = true
+	a.Current().Status.Posture = "supervised"
+	a.Current().Status.Model = "claude-sonnet"
+
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   diffRequest(8),
+		Reply:     make(chan ui.Decision, 1),
+	})
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   blockedRequest(true),
+		Reply:     make(chan ui.Decision, 1),
+	})
+
+	frame := renderFullFrame(a, 100, 30)
+	rows := strings.Split(frame, "\n")
+	statusRow := rows[len(rows)-1]
+	if !strings.Contains(statusRow, "1 more approval(s) waiting") {
+		t.Fatalf("approval footer missing pending-approval notice: %q", statusRow)
+	}
+	if !strings.Contains(statusRow, "supervised") {
+		t.Fatalf("approval footer missing session status posture: %q", statusRow)
+	}
+	for _, forbidden := range []string{"tab focus", "ctrl+p commands", "F1 more"} {
+		if strings.Contains(statusRow, forbidden) {
+			t.Fatalf("approval footer with extra notice must omit global hint %q: %q", forbidden, statusRow)
+		}
+	}
+}
+
+// Pressing tab during an active approval card does not mutate hidden focus or
+// transcript selection, while ctrl+p and F1 still open their global overlays.
+func TestTabDuringApprovalDoesNotMutateFocusWhileOverlaysWork(t *testing.T) {
+	a, _ := newTestApp()
+	clk := newFakeClock(a)
+	v := a.Current()
+	a.Dispatch(ActionEvent{
+		SessionID: "S1",
+		Event:     ui.Event{Kind: ui.KindText, Text: "assistant response"},
+	})
+	_ = renderFullFrame(a, 100, 30)
+
+	if v.Focus != CtxPrompt {
+		t.Fatalf("initial Focus = %v, want CtxPrompt", v.Focus)
+	}
+	if v.Scroll.selected != -1 {
+		t.Fatalf("initial Scroll.selected = %d, want -1", v.Scroll.selected)
+	}
+
+	a.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   blockedRequest(true),
+		Reply:     make(chan ui.Decision, 1),
+	})
+	if a.Context() != CtxApproval {
+		t.Fatalf("Context() = %v, want CtxApproval", a.Context())
+	}
+	// Render the card and advance past approvalQuiet so keys actually reach
+	// command dispatch rather than being swallowed by the quiet gate.
+	_ = renderFullFrame(a, 100, 30)
+	clk.advance(approvalQuiet + time.Millisecond)
+
+	a.Dispatch(ActionKey{Binding: "tab"})
+	if v.Focus != CtxPrompt {
+		t.Fatalf("tab during approval mutated Focus to %v, want CtxPrompt", v.Focus)
+	}
+	if v.Scroll.selected != -1 {
+		t.Fatalf("tab during approval mutated Scroll.selected to %d, want -1", v.Scroll.selected)
+	}
+
+	a.Dispatch(ActionKey{Binding: "ctrl+p"})
+	if a.overlay == nil || a.overlay.Kind != OverlayPalette {
+		t.Fatalf("ctrl+p during approval did not open command palette overlay: %+v", a.overlay)
+	}
+
+	b, _ := newTestApp()
+	clkB := newFakeClock(b)
+	b.Dispatch(ActionApprovalRequest{
+		SessionID: "S1",
+		Request:   blockedRequest(true),
+		Reply:     make(chan ui.Decision, 1),
+	})
+	_ = renderFullFrame(b, 100, 30)
+	clkB.advance(approvalQuiet + time.Millisecond)
+
+	b.Dispatch(ActionKey{Binding: "f1"})
+	if b.overlay == nil || b.overlay.Kind != OverlayHelp {
+		t.Fatalf("f1 during approval did not open help overlay: %+v", b.overlay)
 	}
 }
 
