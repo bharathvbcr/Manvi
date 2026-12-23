@@ -2,14 +2,12 @@
 import hashlib
 import json
 import os
-from pathlib import Path
-import random
 import time
 import torch
 from torch.nn import functional as F
 from safetensors.torch import save_file,load_file
 from lappi_tenh_data import DIR
-from lappi_q38_pilot import load,save,ROOT
+from lappi_q38_pilot import load,save
 from lappi_q38_queue import idle,gpu
 
 

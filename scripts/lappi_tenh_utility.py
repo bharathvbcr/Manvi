@@ -1,6 +1,5 @@
 """Mixed 27B independent patch utilities. No answer letters or generated text. Shadow only."""
 from collections import defaultdict
-import json
 import random
 import sys
 import time

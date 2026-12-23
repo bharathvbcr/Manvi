@@ -1,10 +1,8 @@
 """One-shot experiment manager. No child may outlive the fixed UTC window."""
 import datetime as dt
 import fcntl
-import hashlib
 import json
 import os
-from pathlib import Path
 import shutil
 import signal
 import subprocess
