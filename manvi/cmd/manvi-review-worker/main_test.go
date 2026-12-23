@@ -174,7 +174,7 @@ func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 	}
 
 	// Embedded credentials in --repo-cache-url must fail closed.
-	if _, err := buildWorkerFromEnv(workerCLIConfig{
+	if _, err := buildWorkerFromEnv(workerCLIConfig{ // #nosec G101 -- made-up credentials; the test checks they are refused
 		relayURL:       "https://relay.example.com",
 		dcredactBin:    fakeRedact,
 		signingKeyFile: signingKeyPath,

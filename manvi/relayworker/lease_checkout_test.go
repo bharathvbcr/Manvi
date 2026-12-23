@@ -6,7 +6,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
-	"net/http/cgi"
+	"net/http/cgi" // #nosec G504 -- loopback test server; httpoxy was fixed in Go 1.6.3
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -39,7 +39,7 @@ func startPrivateGitHTTPFixture(t *testing.T, expectedToken string) (cloneURL, b
 	workDir := t.TempDir()
 	runGit := func(dir string, args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		cmd := exec.Command("git", args...) // #nosec G204 -- fixed git binary, arguments from this test
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Test",
@@ -57,14 +57,14 @@ func startPrivateGitHTTPFixture(t *testing.T, expectedToken string) (cloneURL, b
 	}
 
 	runGit(workDir, "init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(workDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(workDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit(workDir, "add", ".")
 	runGit(workDir, "commit", "-m", "base")
 	baseSHA = runGit(workDir, "rev-parse", "HEAD")
 
-	if err := os.WriteFile(filepath.Join(workDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b + 2 }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(workDir, "calc.go"), []byte("package calc\n\nfunc Add(a, b int) int { return a + b + 2 }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit(workDir, "add", ".")
@@ -108,7 +108,7 @@ func startPrivateGitHTTPFixture(t *testing.T, expectedToken string) (cloneURL, b
 func TestClaimJobPreservesCheckoutLeaseFields(t *testing.T) {
 	now := time.Unix(1760000100, 0).UTC()
 	expiresAt := now.Add(15 * time.Minute).Format(time.RFC3339)
-	const wantToken = "lease-token-v1.payload.sig"
+	const wantToken = "lease-token-v1.payload.sig" // #nosec G101 -- made-up token for this test
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -146,7 +146,7 @@ func TestClaimJobPreservesCheckoutLeaseFields(t *testing.T) {
 }
 
 func TestCheckoutPreparerRedeemsLeaseWithoutGitFetch(t *testing.T) {
-	const installToken = "ghs_private_repo_token_never_on_worker"
+	const installToken = "ghs_private_repo_token_never_on_worker" // #nosec G101 -- made-up token for this test
 	cloneURL, baseSHA, headSHA, _ := startPrivateGitHTTPFixture(t, installToken)
 
 	mirrors, err := repocache.NewRepoCacheManager(repocache.RepoCacheConfig{
@@ -262,7 +262,7 @@ func TestCheckoutPreparerRedeemsLeaseWithoutGitFetch(t *testing.T) {
 	if err != nil || gotHead != headSHA {
 		t.Fatalf("checkout HEAD = %q (err=%v), want %q", gotHead, err, headSHA)
 	}
-	gotSnap, err := os.ReadFile(filepath.Join(checkoutDir, ".devcouncil", repocache.SnapshotStoreFileName))
+	gotSnap, err := os.ReadFile(filepath.Join(checkoutDir, ".devcouncil", repocache.SnapshotStoreFileName)) // #nosec G304 -- file in the checkout this test created
 	if err != nil {
 		t.Fatalf("expected preserved DevMap snapshot: %v", err)
 	}
@@ -358,7 +358,7 @@ func TestCheckoutPreparerLeaseFailsClosedWithoutRepoCacheConfig(t *testing.T) {
 }
 
 func TestCheckoutPreparerLeaseRejectsMismatchedHeadAndMissingBase(t *testing.T) {
-	const installToken = "ghs_mismatch_test"
+	const installToken = "ghs_mismatch_test" // #nosec G101 -- made-up token for this test
 	cloneURL, baseSHA, headSHA, _ := startPrivateGitHTTPFixture(t, installToken)
 
 	mirrors, err := repocache.NewRepoCacheManager(repocache.RepoCacheConfig{

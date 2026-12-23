@@ -125,6 +125,9 @@ under **Unreleased** in the same commit as the code.
 - [waylode, serve] The serve contract gains five optional operations, `session.schedule.create`, `session.schedule.list`, `session.schedule.cancel`, `session.approvals.list` and `session.approvals.decide`, and `serve.status` gains the optional `scheduled_sessions` and `pending_approvals` lists. Every change is an addition. The contract digest changes, and the shared-contracts package is now 1.2.0. (#912)
   - Migration: Hosts that keep a copy of the serve contract, or compare its digest: take shared-contracts 1.2.0 from the same Manvi version.
   - Migration: Hosts that do not schedule sessions need no other change: treat the new operations as optional, and ignore the new `serve.status` lists when they are absent.
+- [waylode, jarvis, cli, serve] Manvi builds against DevCouncil 1d72e391 (was d4791ff8). It adds the `devcouncil/repocache` package that checkout lease redemption uses, including its fix to never follow a redirect. The DevMap extraction schema moves from 146 to 147 and the resolution reuse epoch from 39 to 41, and `manvi doctor` now expects a `devmap` reporting both. The dc-store (12), workbench (20) and DevMap store (45) schemas are unchanged. The serve contract gains one optional field, `cycle_break_edge`, on pull request DevMap merge-queue entries, so its digest changes.
+  - Migration: Upgrade the `devmap` binary used with Manvi to the DevCouncil 1d72e391 build; one reporting extraction schema 146 or resolution epoch 39 now fails `manvi doctor`.
+  - Migration: Re-vendor `contracts/serve.ops.schema.json` into Waylode; its digest changed, and the new field is optional.
 
 ### Added
 

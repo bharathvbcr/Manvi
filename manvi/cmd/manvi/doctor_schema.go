@@ -22,8 +22,8 @@ const (
 	expectedDevMapStoreSchema          = 45
 	expectedDevMapCodeGraphSchema      = 2
 	expectedDevMapCSRGraphVersion      = 2
-	expectedDevMapExtractionSchema     = "146"
-	expectedDevMapResolutionReuseEpoch = "39"
+	expectedDevMapExtractionSchema     = "147"
+	expectedDevMapResolutionReuseEpoch = "41"
 
 	doctorSchemaProbeTimeout   = 5 * time.Second
 	doctorSchemaProbeOutputCap = 256 * 1024
