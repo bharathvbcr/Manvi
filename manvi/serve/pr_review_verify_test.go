@@ -14,6 +14,7 @@ import (
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -46,7 +47,7 @@ func TestPRReviewVerificationAffectedTestsAndRequiredChecks(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.com/test\n\ngo 1.24\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(root, "pkg"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "pkg"), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "pkg", "a_test.go"), []byte("package pkg\n"), 0o600); err != nil {
@@ -188,7 +189,7 @@ func TestResolveExternalVerifyBinaryRefusesCheckoutLocal(t *testing.T) {
 		t.Fatal(err)
 	}
 	localBin := filepath.Join(root, "evil.sh")
-	if err := os.WriteFile(localBin, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+	if err := execfiletest.WriteFile(localBin, []byte("#!/bin/sh\nexit 0\n")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := resolveExternalVerifyBinary(root, localBin); err == nil {
@@ -354,7 +355,7 @@ func TestPRReviewRequiredCheckArgvZeroIsResolvedOutsideTheCheckout(t *testing.T)
 func writeVerifyFixture(t *testing.T, root, rel, content string) {
 	t.Helper()
 	abs := filepath.Join(root, filepath.FromSlash(rel))
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(abs, []byte(content), 0o600); err != nil {

@@ -2,6 +2,7 @@ package tui
 
 import (
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -1137,7 +1138,7 @@ func (p *mathParser) command() mathBox {
 	case "(", ")", "[", "]":
 		return p.fail()
 	}
-	if sym, ok := mathSymbols[name]; ok {
+	if sym, ok := mathSymbols()[name]; ok {
 		ascii := sym.ascii
 		if ascii == "" {
 			ascii = name
@@ -1345,7 +1346,7 @@ func (p *mathParser) delim() string {
 		return string(r)
 	}
 	name := p.name()
-	sym, ok := mathSymbols[name]
+	sym, ok := mathSymbols()[name]
 	if !ok || name == "" {
 		p.bad = true
 		return ""
@@ -1578,7 +1579,7 @@ type mathSymbol struct {
 	limits bool
 }
 
-var mathSymbols = buildMathSymbols()
+var mathSymbols = sync.OnceValue(buildMathSymbols)
 
 func buildMathSymbols() map[string]mathSymbol {
 	out := map[string]mathSymbol{}

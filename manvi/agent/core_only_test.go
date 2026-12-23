@@ -121,7 +121,7 @@ func TestCoreOnlyLoopSchemasOmitDiscoveryExtendedAndFilterContainers(t *testing.
 					if _, offered := byName[lookup]; !offered {
 						t.Errorf("%s advertised %q which is not in offered schemas", tc.where, lookup)
 					}
-					if _, refusal := l.admitInner(tc.where, lookup, nil); refusal != "" {
+					if _, refusal := l.admitInner(t.Context(), tc.where, lookup, nil); refusal != "" {
 						t.Errorf("%s advertised %q but admitInner refused it: %s", tc.where, lookup, refusal)
 					}
 				}
@@ -185,7 +185,7 @@ func TestReadOnlyDynamicNotOfferedTextReturnsInactiveNoteForReadOnlyToolsOnly(t 
 		}
 
 		// Inner batch refusal via admitInner (admitCall -> notOfferedText).
-		_, refusal := l.admitInner("a batch", "devcouncil_graph_query", nil)
+		_, refusal := l.admitInner(t.Context(), "a batch", "devcouncil_graph_query", nil)
 		if refusal != msg {
 			t.Fatalf("admitInner refusal = %q, want %q", refusal, msg)
 		}

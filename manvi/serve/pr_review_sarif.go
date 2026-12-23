@@ -69,7 +69,7 @@ func prSARIFInputInfo(rootResolved, p string) (os.FileInfo, error) {
 	}
 	info, err := os.Lstat(p)
 	if err != nil {
-		return nil, fmt.Errorf("%q cannot be read: %v", p, err)
+		return nil, fmt.Errorf("%q cannot be read: %w", p, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return nil, fmt.Errorf("%q is a symlink", p)
@@ -79,7 +79,7 @@ func prSARIFInputInfo(rootResolved, p string) (os.FileInfo, error) {
 	}
 	resolved, err := filepath.EvalSymlinks(p)
 	if err != nil {
-		return nil, fmt.Errorf("%q cannot be resolved: %v", p, err)
+		return nil, fmt.Errorf("%q cannot be resolved: %w", p, err)
 	}
 	if rel, err := filepath.Rel(rootResolved, resolved); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return nil, fmt.Errorf("%q resolves inside checkout_path; SARIF inputs must come from outside the reviewed checkout", p)

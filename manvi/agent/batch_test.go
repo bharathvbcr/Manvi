@@ -1098,13 +1098,13 @@ func TestBatchSchemaValidationCompositeSchemas(t *testing.T) {
 			h.loop.offered = map[string]struct{}{"complex": {}}
 			h.loop.candidates = h.loop.offered
 
-			if _, refusal := h.loop.admitInner("a batch", "complex", []byte(tc.invalidArgs)); refusal == "" {
+			if _, refusal := h.loop.admitInner(t.Context(), "a batch", "complex", []byte(tc.invalidArgs)); refusal == "" {
 				t.Fatalf("expected composite schema to reject invalid args %s", tc.invalidArgs)
 			}
-			if _, refusal := h.loop.admitInner("a batch", "complex", []byte(tc.validArgs)); refusal != "" {
+			if _, refusal := h.loop.admitInner(t.Context(), "a batch", "complex", []byte(tc.validArgs)); refusal != "" {
 				t.Fatalf("expected composite schema to admit valid args %s, got refusal: %s", tc.validArgs, refusal)
 			}
-			if _, refusal := h.loop.admitInner("a batch", "complex", []byte(`null`)); refusal == "" {
+			if _, refusal := h.loop.admitInner(t.Context(), "a batch", "complex", []byte(`null`)); refusal == "" {
 				t.Fatalf("expected non-object args to be refused")
 			}
 		})

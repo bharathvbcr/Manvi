@@ -9,8 +9,11 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 // A -trimpath build records a module-relative source path. Resolved against
@@ -22,7 +25,7 @@ func TestManviModuleRootRefusesARelativeSourcePath(t *testing.T) {
 	planted := filepath.Join(work, rel)
 	for _, f := range []string{"go.mod", filepath.Join("cmd", "manvi-proxy-bridge", "main.go")} {
 		p := filepath.Join(planted, f)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(p, []byte("planted"), 0o600); err != nil {
@@ -85,7 +88,7 @@ func writeFakeELF64(t *testing.T, dir, name string, machine elf.Machine, dynamic
 		buf = append(buf, pBuf[:]...)
 	}
 	p := filepath.Join(dir, name)
-	if err := os.WriteFile(p, buf, 0o755); err != nil {
+	if err := execfiletest.WriteFile(p, buf); err != nil {
 		t.Fatal(err)
 	}
 	sum := sha256.Sum256(buf)
@@ -98,7 +101,7 @@ func TestVerifyContainerProxyBridgeBinaryArchitectureAndStaticCheck(t *testing.T
 	arm64Static, _ := writeFakeELF64(t, dir, "bridge-arm64", elf.EM_AARCH64, false)
 	amd64Dynamic, _ := writeFakeELF64(t, dir, "bridge-dynamic", elf.EM_X86_64, true)
 	notELF := filepath.Join(dir, "not-elf")
-	if err := os.WriteFile(notELF, []byte("#!/bin/sh\necho hi\n"), 0o755); err != nil {
+	if err := execfiletest.WriteFile(notELF, []byte("#!/bin/sh\necho hi\n")); err != nil {
 		t.Fatal(err)
 	}
 
@@ -120,6 +123,9 @@ func TestVerifyContainerProxyBridgeBinaryArchitectureAndStaticCheck(t *testing.T
 }
 
 func TestResolveContainerProxyBridgeBinaryDigestVerification(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the proxy bridge is supported on Linux hosts only, so its path must be a POSIX path")
+	}
 	t.Run("MANVI_PROXY_BRIDGE_SHA256 matches and rejects mismatch", func(t *testing.T) {
 		dir := t.TempDir()
 		bin, digest := writeFakeELF64(t, dir, "manvi-proxy-bridge-linux-amd64", elf.EM_X86_64, false)

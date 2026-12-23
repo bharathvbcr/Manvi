@@ -58,6 +58,30 @@ test("bench-gpu.yml triggers only on schedule and workflow_dispatch, never pull_
   assert.doesNotMatch(WORKFLOW, /:\s*write\b/, "workflow must not request write permissions");
 });
 
+// The in-process harness plans and leases its task in a real dcstore, which it
+// runs by name. Built as verify.sh builds it, once.
+let builtDcstoreDir;
+function dcstoreDir() {
+  if (!builtDcstoreDir) {
+    const crates = path.join(ROOT, "crates");
+    const build = spawnSync("cargo", ["build", "-q", "-p", "dc-store", "--bin", "dcstore"], { cwd: crates, encoding: "utf8" });
+    assert.equal(build.status, 0, `building dcstore failed: ${build.error ?? ""}\n${build.stderr}`);
+    builtDcstoreDir = path.join(path.resolve(crates, process.env.CARGO_TARGET_DIR || "target"), "debug");
+  }
+  return builtDcstoreDir;
+}
+
+test("bench-gpu.yml puts a pinned dcstore beside manvibench in every job that runs it", () => {
+  const jobs = WORKFLOW.split("- name: Build manvibench").slice(1);
+  assert.equal(jobs.length, 2);
+  for (const job of jobs) {
+    const build = job.slice(0, job.indexOf("- name: Run "));
+    assert.match(build, /scripts\/module-pins\.txt/);
+    assert.match(build, /cargo build [^\n]*-p dc-store --bin dcstore/);
+    assert.match(build, /RUNNER_TEMP\/bin" >> "\$GITHUB_PATH"/);
+  }
+});
+
 test("bench-gpu.yml pins every GitHub Action to a 40-char commit SHA", () => {
   const usesLines = [...WORKFLOW.matchAll(/uses:\s*(\S+)/g)].map((m) => m[1]);
   assert.ok(usesLines.length >= 6, `expected pinned actions in bench-gpu.yml, found ${usesLines.length}`);
@@ -446,8 +470,12 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
 
     const hasBwrap = spawnSync("which", ["bwrap"]).status === 0;
     const extraFlags = hasBwrap ? [] : ["--allow-uncontained"];
+    // manvibench refuses a peer that applies no OS containment. The peers here are
+    // this test's own stubs, so runs that name one use the test-only opt-out.
+    const peerFlags = ["--allow-uncontained"];
     const baseEnv = {
       ...process.env,
+      PATH: `${dcstoreDir()}${path.delimiter}${process.env.PATH}`,
       MANVIBENCH_AIDER_BIN: aiderBin,
       MANVIBENCH_PI_BIN: piBin,
       MANVIBENCH_OPENCODE_BIN: opencodeBin,
@@ -479,7 +507,7 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
           "--capture-baseline",
           "--allow-short-dry-run",
           "--no-coverage-audit",
-          ...extraFlags,
+          ...peerFlags,
         ],
         { env: baseEnv },
       );
@@ -535,7 +563,7 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
           "--capture-baseline",
           "--allow-short-dry-run",
           "--no-coverage-audit",
-          ...extraFlags,
+          ...peerFlags,
         ],
         { env: baseEnv },
       );
@@ -598,7 +626,7 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
           "--capture-baseline",
           "--allow-short-dry-run",
           "--no-coverage-audit",
-          ...extraFlags,
+          ...peerFlags,
         ],
         { env: { ...baseEnv, MANVIBENCH_OPENCODE_BIN: opencodeTelBin, MANVIBENCH_AIDER_BIN: aiderNoTelBin } },
       );
@@ -635,7 +663,7 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
           "--artifact-dir", passDir,
           "--allow-short-dry-run",
           "--no-coverage-audit",
-          ...extraFlags,
+          ...peerFlags,
         ],
         { env: baseEnv },
       );
@@ -676,7 +704,7 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
             "--artifact-dir", regDir,
             "--allow-short-dry-run",
             "--no-coverage-audit",
-            ...extraFlags,
+            ...peerFlags,
           ],
           { env: baseEnv },
         );
@@ -1219,8 +1247,12 @@ test("bench/capture_baselines.py handles status, sequential GPU capture, zero-pa
 
     const hasBwrap = spawnSync("which", ["bwrap"]).status === 0;
     const extraFlags = hasBwrap ? [] : ["--allow-uncontained"];
+    // manvibench refuses a peer that applies no OS containment. The peers here are
+    // this test's own stubs, so runs that name one use the test-only opt-out.
+    const peerFlags = ["--allow-uncontained"];
     const env = {
       ...process.env,
+      PATH: `${dcstoreDir()}${path.delimiter}${process.env.PATH}`,
       MANVIBENCH_AIDER_BIN: aiderBin,
       ...(hasBwrap ? {} : { MH_UNCONTAINED_SHELL: "1" }),
     };
@@ -1309,7 +1341,7 @@ test("bench/capture_baselines.py handles status, sequential GPU capture, zero-pa
           "--output-dir", outDir,
           "--allow-short-dry-run",
           "--json",
-          ...extraFlags,
+          ...peerFlags,
         ],
         { env },
       );

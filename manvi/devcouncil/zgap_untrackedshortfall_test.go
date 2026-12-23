@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 // An untracked file that was listed but could not be rendered is not in the
@@ -61,7 +63,7 @@ func TestAnExpiredDeadlineMidFanOutIsCountedInTheNotes(t *testing.T) {
 	shim := t.TempDir()
 	// Only the per-file render hangs; listing and the tracked diff are real.
 	script := "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"--no-index\" ]; then exec sleep 60; fi; done\nexec " + realGit + " \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(shim, "git"), []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(filepath.Join(shim, "git"), []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))

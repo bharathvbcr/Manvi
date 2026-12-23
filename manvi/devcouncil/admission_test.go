@@ -44,7 +44,7 @@ type cappedRunner struct {
 	ran    atomic.Int32
 }
 
-func (r *cappedRunner) AdmitSubAgents(reqs []SubAgentRequest) (agents.Budget, []int64, error) {
+func (r *cappedRunner) AdmitSubAgents(_ context.Context, reqs []SubAgentRequest) (agents.Budget, []int64, error) {
 	reserves := make([]int64, len(reqs))
 	for i := range reserves {
 		reserves[i] = 30

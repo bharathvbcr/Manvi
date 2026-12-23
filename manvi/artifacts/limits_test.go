@@ -173,7 +173,7 @@ func TestSidecarsOmitContentAndStaySmallAtMaxArtifactBytes(t *testing.T) {
 
 func TestLegacySidecarWithEmbeddedContentReadsAndMigratesOnUpdate(t *testing.T) {
 	store, dir := newTestStore(t)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 

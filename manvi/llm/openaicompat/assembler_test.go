@@ -370,7 +370,7 @@ func FuzzCallAssemblerInvariants(f *testing.F) {
 				if !started[ch.BlockIndex] {
 					t.Fatalf("ChunkToolCallDelta before ChunkToolCallStart for block %d", ch.BlockIndex)
 				}
-				emittedArgs[ch.BlockIndex].WriteString(ch.ArgumentsRaw)
+				_, _ = emittedArgs[ch.BlockIndex].WriteString(ch.ArgumentsRaw)
 			}
 		}
 

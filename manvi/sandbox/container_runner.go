@@ -725,7 +725,7 @@ func parseBindMountSpec(mount string) (src, dst string, readonly bool) {
 	if len(parts) < 2 {
 		return "", "", false
 	}
-	idx := 0
+	var idx int
 	if len(parts[0]) == 1 && ((parts[0][0] >= 'A' && parts[0][0] <= 'Z') || (parts[0][0] >= 'a' && parts[0][0] <= 'z')) && len(parts) >= 3 {
 		src = parts[0] + ":" + parts[1]
 		idx = 2

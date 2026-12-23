@@ -46,7 +46,7 @@ func (r *Registry) policyCheck(ctx context.Context, call tools.Call) tools.Resul
 	if strings.TrimSpace(args.Path) == "" {
 		return tools.Errorf("path is required")
 	}
-	op := dc.OpWrite
+	var op dc.Operation
 	switch args.Operation {
 	case "", "modify":
 		op = dc.OpWrite

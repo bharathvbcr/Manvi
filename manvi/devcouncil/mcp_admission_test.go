@@ -159,7 +159,7 @@ func buildMCPAdmissionStub(t *testing.T) string {
 			return
 		}
 		bin := filepath.Join(dir, exeName("admission-stub"))
-		if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, src).CombinedOutput(); err != nil {
 			mcpAdmissionStubErr = fmt.Errorf("building admission stub: %w\n%s", err, out)
 			return
 		}

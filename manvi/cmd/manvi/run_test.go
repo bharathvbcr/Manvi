@@ -397,6 +397,10 @@ func TestResumeRefusesACorruptSession(t *testing.T) {
 	var notes bytes.Buffer
 
 	id := seedSession(t, store, "abcdef0123456789", "first")
+	// Windows will not overwrite a database that is still open.
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
 	entries, err := os.ReadDir(sessionsDir())
 	if err != nil {
 		t.Fatal(err)
