@@ -1923,7 +1923,7 @@ func (c *Client) PostStream(
 			}
 			// The body is spent either way: the callback has read into it, and
 			// a retry issues a fresh request rather than resuming this one.
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			failure = rejected
 		}
 		if err := c.finishAttempt(finish, resp, failure, attempt); err != nil {

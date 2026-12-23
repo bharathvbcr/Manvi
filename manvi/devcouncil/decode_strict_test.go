@@ -77,10 +77,10 @@ func TestWriteFileStrictDecodeAndRequiredContent(t *testing.T) {
 
 	target := filepath.Join(f.root, "src", "calc.go")
 	original := "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(target, []byte(original), 0o644); err != nil {
+	if err := os.WriteFile(target, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	// Read the file first so overwrite guard is satisfied if a bad write ever got past validation.
@@ -142,10 +142,10 @@ func TestPatchFileStrictDecodeAndRequiredReplacement(t *testing.T) {
 
 	target := filepath.Join(f.root, "src", "calc.go")
 	original := "package calc\n\nfunc Keep() {}\nfunc Drop() {}\n"
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(target, []byte(original), 0o644); err != nil {
+	if err := os.WriteFile(target, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -198,10 +198,10 @@ func TestHandlersRejectAliasedKeysAndMissingRequiredFields(t *testing.T) {
 	f := newFixture(t)
 
 	// Ensure a file exists for readFile tests.
-	if err := os.MkdirAll(filepath.Join(f.root, "src"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(f.root, "src"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(f.root, "src", "calc.go"), []byte("package calc\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(f.root, "src", "calc.go"), []byte("package calc\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 

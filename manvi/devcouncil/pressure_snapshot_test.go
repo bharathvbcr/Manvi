@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -77,6 +78,13 @@ func TestForgeRouteNeverPassesThroughAnInheritedPressureState(t *testing.T) {
 	env := forgeRouteEnvWithPressure(dir, &snap)
 	if n, v := count(env, "FORGE_ROUTE_PRESSURE_STATE"); n != 0 {
 		t.Fatalf("deprecated FORGE_ROUTE_PRESSURE_STATE must not be injected: occurrences=%d value=%q", n, v)
+	}
+	if runtime.GOOS == "windows" {
+		// A state file is trusted by its Unix owner and mode, so none is offered.
+		if _, v := count(env, "FORGE_ROUTE_STATE_FILE"); v != "" {
+			t.Fatalf("a state file nothing here can validate was offered: %q", v)
+		}
+		return
 	}
 	n, statePath := count(env, "FORGE_ROUTE_STATE_FILE")
 	if n != 1 || statePath == "" {

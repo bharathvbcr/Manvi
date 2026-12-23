@@ -13,6 +13,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -362,7 +363,7 @@ done
 printf '{"ok":false,"error":"database is locked"}\n'
 exit 1
 `, store.SchemaVersion, expectedDCStoreWorkbenchSchema, store.SchemaVersion)
-	if err := os.WriteFile(stub, []byte(script), 0o700); err != nil {
+	if err := execfiletest.WriteFile(stub, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("MANVI_STORE_BINARY", stub)

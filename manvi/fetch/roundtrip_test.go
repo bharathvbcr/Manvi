@@ -126,7 +126,9 @@ func TestRoundTripRejectsNonSuccess(t *testing.T) {
 func TestRoundTripRefusesBinary(t *testing.T) {
 	_, c := serve(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
-		w.Write([]byte{0x89, 'P', 'N', 'G'})
+		if _, err := w.Write([]byte{0x89, 'P', 'N', 'G'}); err != nil {
+			t.Errorf("writing the response: %v", err)
+		}
 	})
 	if _, err := fetchPath(t, c, "/logo.png"); err == nil ||
 		!strings.Contains(err.Error(), "not a text document") {

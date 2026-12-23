@@ -224,7 +224,7 @@ func hostileStub(t *testing.T) string {
 			return
 		}
 		bin := filepath.Join(stubDir, exeName("hostile"))
-		build := exec.Command("go", "build", "-o", bin, src)
+		build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, src)
 		if out, err := build.CombinedOutput(); err != nil {
 			stubErr = fmt.Errorf("building the hostile stub: %w\n%s", err, out)
 			return

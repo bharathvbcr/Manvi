@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -29,7 +30,7 @@ func makeExecutableStub(t *testing.T, dir, name string) string {
 	if runtime.GOOS == "windows" {
 		content = "@echo off\r\nexit /b 0\r\n"
 	}
-	if err := os.WriteFile(p, []byte(content), 0o755); err != nil {
+	if err := execfiletest.WriteFile(p, []byte(content)); err != nil {
 		t.Fatalf("write stub %s: %v", p, err)
 	}
 	return p
@@ -66,7 +67,7 @@ func TestCodeMapConfiguredProbesAvailabilityAndDisableSentinels(t *testing.T) {
 			t.Skip("unix execute bit check")
 		}
 		nonExec := filepath.Join(t.TempDir(), "devmap")
-		if err := os.WriteFile(nonExec, []byte("#!/bin/sh\n"), 0o644); err != nil {
+		if err := os.WriteFile(nonExec, []byte("#!/bin/sh\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		r := &Registry{deps: Deps{Root: t.TempDir(), Map: devmap.New(nonExec, t.TempDir())}}

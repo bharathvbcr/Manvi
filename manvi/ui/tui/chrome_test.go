@@ -11,12 +11,12 @@ import (
 func TestChromePolicySessionTabBarOwnsSessionCount(t *testing.T) {
 	a, _ := newTestApp()
 	a.AddSession("S2", "session two")
-	a.Current().Status.Posture = "strict"
-	a.Current().Status.Model = "claude-opus"
+	currentView(t, a).Status.Posture = "strict"
+	currentView(t, a).Status.Model = "claude-opus"
 
 	buf := drawAt(a, 120, 24)
 	frame := bufferString(buf)
-	if !a.Current().Status.TabBarVisible {
+	if !currentView(t, a).Status.TabBarVisible {
 		t.Fatal("expected App.Draw to set TabBarVisible=true with 2 sessions")
 	}
 	if !strings.Contains(frame, "1:session one") || !strings.Contains(frame, "2:session two") {
@@ -39,7 +39,7 @@ func TestChromePolicySessionTabBarOwnsSessionCount(t *testing.T) {
 func TestChromePolicyScrolledBackPillOwnsFooterHint(t *testing.T) {
 	a, _ := newTestApp()
 	a.Theme = unicodeDark()
-	v := a.Current()
+	v := currentView(t, a)
 	for i := range 60 {
 		v.Apply(ui.Event{Kind: ui.KindNotice, Text: "line " + itoa(i)})
 	}
@@ -150,7 +150,7 @@ func TestChromePolicyQueuePausedSuppressionAndFallbacks(t *testing.T) {
 
 func TestChromePolicySearchMatchSuppressionAndZeroMatchWarning(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 	v.Apply(ui.Event{Kind: ui.KindNotice, Text: "alpha needle beta"})
 	v.Apply(ui.Event{Kind: ui.KindNotice, Text: "second needle line"})
 	_ = drawAt(a, 100, 24)
@@ -199,7 +199,7 @@ func TestChromePolicyPasteChipSuppressionAndFallback(t *testing.T) {
 	a.notice = ""
 	a.Dispatch(ActionPaste{Text: big})
 
-	if !strings.Contains(a.Current().Prompt.RawValue(), "[pasted 300 chars") {
+	if !strings.Contains(currentView(t, a).Prompt.RawValue(), "[pasted 300 chars") {
 		t.Fatalf("expected paste chip in prompt, got %q", a.Current().Prompt.RawValue())
 	}
 	if notice, _ := a.Notice(); notice != "" {
@@ -259,7 +259,7 @@ func TestChromePolicyInspectorToggleAndDiagnostics(t *testing.T) {
 
 	// TopicDiagnostic and StatusBlock are never suppressed even when all chrome is visible.
 	a.Dispatch(ActionResize{W: 130, H: 30})
-	a.Current().Queue("item")
+	currentView(t, a).Queue("item")
 	a.emitNotice(TopicDiagnostic, "diagnostic info", StatusInfo)
 	if notice, kind := a.Notice(); notice != "diagnostic info" || kind != StatusInfo {
 		t.Fatalf("TopicDiagnostic was suppressed: (%q, %v)", notice, kind)

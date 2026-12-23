@@ -17,7 +17,7 @@ func TestPRModuleDelegatesLocalOpsAndFailsClosedOnExecute(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command("git", "init", root).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(t.Context(), "git", "init", root).CombinedOutput(); err != nil {
 		t.Fatalf("git init: %v (%s)", err, out)
 	}
 	var recorded [][]string

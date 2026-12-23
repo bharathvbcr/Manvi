@@ -168,7 +168,7 @@ func TestCachedSaveFallsBackToReadCurrentOnExternalModification(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := db.Exec(`UPDATE sessions SET generation = generation + 1 WHERE id = ?`, id); err != nil {
+		if _, err := db.ExecContext(t.Context(), `UPDATE sessions SET generation = generation + 1 WHERE id = ?`, id); err != nil {
 			t.Fatal(err)
 		}
 

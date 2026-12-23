@@ -107,7 +107,7 @@ func tuiTurnHostWithProvider(t *testing.T, p llm.Provider, model string, set map
 		provider: p, registry: models, model: model,
 	}
 	h := &harnessHost{reg: reg, sessions: map[string]*tuiSession{"S1": s}}
-	t.Cleanup(h.Flush)
+	t.Cleanup(func() { _ = h.closeSessionStore() }) // flushes first
 	return h
 }
 

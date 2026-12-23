@@ -341,7 +341,7 @@ func WriteJSONAtomic(path string, v any) error {
 		return err
 	}
 	dir := filepath.Dir(absPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	prefix := ".tmp-episode-"
@@ -1291,7 +1291,7 @@ func WriteHeadToHeadReport(outdir string, report HeadToHeadReport) (string, erro
 		return "", err
 	}
 	dir := filepath.Dir(absPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", err
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-report-*.md")
@@ -1909,7 +1909,7 @@ func ExportPublishedRun(
 		return "", err
 	}
 	runDir := filepath.Join(publishDir, manifest.RunID)
-	if err := os.MkdirAll(runDir, 0o755); err != nil {
+	if err := os.MkdirAll(runDir, 0o750); err != nil {
 		return "", fmt.Errorf("create publish dir %q: %w", runDir, err)
 	}
 	if _, err := WriteHeadToHeadReport(runDir, report); err != nil {

@@ -22,6 +22,18 @@ func fakeMachO() []byte {
 	return []byte{0xfe, 0xed, 0xfa, 0xcf, 0x00, 0x00, 0x00, 0x00}
 }
 
+// resolvedTempDir is t.TempDir with symlinks resolved. toolBinary returns the
+// resolved path of a managed agent, because that is the file it inspected, and
+// macOS keeps its temp directory behind the /var symlink.
+func resolvedTempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func claudeTestName() string {
 	if runtime.GOOS == "windows" {
 		return "claude.exe"
@@ -33,9 +45,9 @@ func TestToolBinarySkipsShellWrapperForLaunchableClaudeOnLaterPATH(t *testing.T)
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shebang wrapper test")
 	}
-	firstDir := t.TempDir()
-	secondDir := t.TempDir()
-	homeDir := t.TempDir()
+	firstDir := resolvedTempDir(t)
+	secondDir := resolvedTempDir(t)
+	homeDir := resolvedTempDir(t)
 
 	wrapper := filepath.Join(firstDir, claudeTestName())
 	realBin := filepath.Join(secondDir, claudeTestName())
@@ -57,8 +69,8 @@ func TestToolBinaryFallsBackToHighestSemverNativeClaudeInstallPastWrapper(t *tes
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shebang wrapper test")
 	}
-	pathDir := t.TempDir()
-	homeDir := t.TempDir()
+	pathDir := resolvedTempDir(t)
+	homeDir := resolvedTempDir(t)
 
 	wrapper := filepath.Join(pathDir, claudeTestName())
 	writeExecFile(t, wrapper, []byte("#!/usr/bin/env bash\nexec ~/.claude-bin/claude \"$@\"\n"))
@@ -125,8 +137,8 @@ func TestToolBinaryResolvesLocalBinAgyPastWrapperAndUnderMinimalGUIPATH(t *testi
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX shebang wrapper test")
 	}
-	pathDir := t.TempDir()
-	homeDir := t.TempDir()
+	pathDir := resolvedTempDir(t)
+	homeDir := resolvedTempDir(t)
 
 	// PATH carries an Electron shell wrapper (like /Applications/Antigravity.app/.../bin/agy),
 	// while `agy install` placed the native Mach-O binary at ~/.local/bin/agy.
@@ -144,7 +156,7 @@ func TestToolBinaryResolvesLocalBinAgyPastWrapperAndUnderMinimalGUIPATH(t *testi
 	}
 
 	// Minimal macOS GUI PATH (no agy on PATH at all) still resolves ~/.local/bin/agy.
-	emptyDir := t.TempDir()
+	emptyDir := resolvedTempDir(t)
 	t.Setenv("PATH", emptyDir)
 	if got := toolBinary("MANVI_AGY_BINARY", "agy"); got != localBinAgy {
 		t.Fatalf("toolBinary under minimal GUI PATH chose %q, want %q", got, localBinAgy)
