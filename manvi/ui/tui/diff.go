@@ -468,9 +468,14 @@ func diffHairlineRule(label render.Line, th Theme, width int, bg render.Color) r
 // as ApprovalCard's Request.Diff) using the shared borderless hairline rule
 // and diff line styling, with single-row width truncation and no bottom border.
 func renderUnifiedDiffPreview(diff string, th Theme, width int, opts diffChromeOpts) []render.Line {
+	lines, _ := renderUnifiedDiffPreviewWithMeta(diff, th, width, opts)
+	return lines
+}
+
+func renderUnifiedDiffPreviewWithMeta(diff string, th Theme, width int, opts diffChromeOpts) ([]render.Line, []rowMeta) {
 	trimmed := strings.TrimRight(diff, "\n")
 	if trimmed == "" {
-		return nil
+		return nil, nil
 	}
 	if width < 4 {
 		width = 4
@@ -479,7 +484,8 @@ func renderUnifiedDiffPreview(diff string, th Theme, width int, opts diffChromeO
 	g := th.Glyphs()
 	subtle := diffSubtleStyle(th, bg)
 	rule := render.Styled(g.VBar+" ", diffRuleStyle(th, bg))
-	codeW := max(1, width-rule.Width())
+	ruleW := rule.Width()
+	codeW := max(1, width-ruleW)
 
 	diffLines := strings.Split(trimmed, "\n")
 	capOut := len(diffLines)
@@ -487,6 +493,7 @@ func renderUnifiedDiffPreview(diff string, th Theme, width int, opts diffChromeO
 		capOut = opts.MaxLines + 1
 	}
 	out := make([]render.Line, 0, capOut+1)
+	meta := make([]rowMeta, 0, capOut+1)
 	if !opts.SuppressHeader {
 		labelText := opts.HeaderLabel
 		if labelText == "" {
@@ -494,17 +501,20 @@ func renderUnifiedDiffPreview(diff string, th Theme, width int, opts diffChromeO
 		}
 		label := render.Styled(labelText, render.Style{Fg: th.Info, Bg: bg, Attrs: render.Bold})
 		out = append(out, diffHairlineRule(label, th, width, bg))
+		meta = append(meta, rowMeta{})
 	}
 	for idx, dl := range diffLines {
 		if opts.MaxLines > 0 && idx >= opts.MaxLines {
 			omitted := fmt.Sprintf("%s %d more diff lines", g.Ellipsis, len(diffLines)-opts.MaxLines)
 			out = append(out, rule.Append(omitted, subtle).Truncate(width))
+			meta = append(meta, rowMeta{chromeCols: ruleW})
 			break
 		}
 		st := diffUnifiedLineStyle(dl, th, bg)
 		out = append(out, rule.Append(render.TruncateWidth(expandTabs(dl), codeW, g.Ellipsis), st))
+		meta = append(meta, rowMeta{chromeCols: ruleW})
 	}
-	return out
+	return out, meta
 }
 
 // renderEditDiff renders a fileEdit as either a clean side-by-side Before/After
@@ -516,13 +526,24 @@ func renderEditDiff(ed fileEdit, th Theme, width int, maxLines int) []render.Lin
 	})
 }
 
+func renderEditDiffWithMeta(ed fileEdit, th Theme, width int, maxLines int) ([]render.Line, []rowMeta) {
+	return renderEditDiffWithOptsMeta(ed, th, width, diffChromeOpts{
+		MaxLines: maxLines,
+	})
+}
+
 // renderEditDiffWithOpts renders a structured fileEdit using the shared
 // borderless diff chrome configuration (optional header suppression, custom
 // hairline label, surface background, and visual-row cap).
 func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpts) []render.Line {
+	lines, _ := renderEditDiffWithOptsMeta(ed, th, width, opts)
+	return lines
+}
+
+func renderEditDiffWithOptsMeta(ed fileEdit, th Theme, width int, opts diffChromeOpts) ([]render.Line, []rowMeta) {
 	ops := computeLineDiff(ed.Before, ed.After)
 	if len(ops) == 0 && ed.Tool != "delete_file" {
-		return nil
+		return []render.Line{}, []rowMeta{}
 	}
 	if width < 20 {
 		width = 20
@@ -534,10 +555,12 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 	maxLines := opts.MaxLines
 
 	var out []render.Line
+	var meta []rowMeta
 	if !opts.SuppressHeader {
 		if opts.HeaderLabel != "" {
 			label := render.Styled(opts.HeaderLabel, render.Style{Fg: th.Info, Bg: bg, Attrs: render.Bold})
 			out = append(out, diffHairlineRule(label, th, width, bg))
+			meta = append(meta, rowMeta{})
 		} else {
 			infoSt := th.Status(StatusInfo)
 			infoSt.Bg = bg
@@ -556,16 +579,19 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 				label = label.Append(" /match", subtle)
 			}
 			out = append(out, diffHairlineRule(label, th, width, bg))
+			meta = append(meta, rowMeta{})
 		}
 	}
 
 	rule := render.Styled(g.VBar+" ", diffRuleStyle(th, bg))
 	if len(ops) == 0 && ed.Tool == "delete_file" {
-		notice := render.WrapText("File deleted (no prior baseline in transcript)", max(1, width-rule.Width()), subtle)
-		for _, n := range notice {
+		notice, nm := wrapTextMeta("File deleted (no prior baseline in transcript)", max(1, width-rule.Width()), subtle)
+		addChromeMeta(nm, rule.Width())
+		for i, n := range notice {
 			out = append(out, rule.Concat(n))
+			meta = append(meta, nm[i])
 		}
-		return out
+		return out, meta
 	}
 
 	lineOffset := 0
@@ -577,8 +603,10 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 
 	// Side-by-side mode on wide viewports when there are both deletions and additions.
 	if width >= 110 && ed.Before != "" && ed.After != "" {
-		out = append(out, renderSideBySide(ops, lineOffset, lang, th, bg, width, maxLines)...)
-		return out
+		sideLines, sideMeta := renderSideBySideWithMeta(ops, lineOffset, lang, th, bg, width, maxLines)
+		out = append(out, sideLines...)
+		meta = append(meta, sideMeta...)
+		return out, meta
 	}
 
 	// Unified diff with compact old/new line numbers and soft-wrapped continuation rows.
@@ -653,10 +681,12 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 			styled = renderDiffCodeLine(txt, lang, ' ', &oldLex, nil, th)
 			_, newLex = lexLine(txt, lang, newLex)
 		}
-		wrapped := styled.Wrap(codeW)
+		wrapped, wm := wrapLineMeta(styled, codeW)
 		if len(wrapped) == 0 {
 			wrapped = []render.Line{nil}
+			wm = []rowMeta{{}}
 		}
+		addChromeMeta(wm, prefixW)
 		for j, seg := range wrapped {
 			if maxLines > 0 && rendered >= maxLines {
 				omittedRows += (len(wrapped) - j) + (len(ops) - i - 1)
@@ -667,6 +697,7 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 			} else {
 				out = append(out, contPrefix.Concat(seg).Truncate(width))
 			}
+			meta = append(meta, wm[j])
 			rendered++
 		}
 		if omittedRows > 0 {
@@ -675,8 +706,9 @@ func renderEditDiffWithOpts(ed fileEdit, th Theme, width int, opts diffChromeOpt
 	}
 	if omittedRows > 0 {
 		out = append(out, rule.Append(fmt.Sprintf("%s +%d more diff rows", g.Ellipsis, omittedRows), subtle).Truncate(width))
+		meta = append(meta, rowMeta{chromeCols: rule.Width()})
 	}
-	return out
+	return out, meta
 }
 
 // computeOpIntralineSpans pairs contiguous '-' and '+' runs in ops and returns
@@ -737,6 +769,11 @@ func wrapSideCell(lineNum int, sign byte, code render.Line, signSt, gutterSt ren
 
 // renderSideBySide pairs deleted and added runs side by side for wide terminals.
 func renderSideBySide(ops []diffOp, lineOffset int, lang string, th Theme, bg render.Color, width int, maxLines int) []render.Line {
+	lines, _ := renderSideBySideWithMeta(ops, lineOffset, lang, th, bg, width, maxLines)
+	return lines
+}
+
+func renderSideBySideWithMeta(ops []diffOp, lineOffset int, lang string, th Theme, bg render.Color, width int, maxLines int) ([]render.Line, []rowMeta) {
 	g := th.Glyphs()
 	sep := " │ "
 	if !th.Unicode {
@@ -844,10 +881,12 @@ func renderSideBySide(ops []diffOp, lineOffset int, lang string, th Theme, bg re
 		capOut = maxLines
 	}
 	out := make([]render.Line, 0, capOut+2)
+	meta := make([]rowMeta, 0, capOut+2)
 	out = append(out,
 		render.Styled("BEFORE", gutterSt).Pad(colW, baseSt).
 			Concat(sepStyled).
 			Append("AFTER", gutterSt).Truncate(width))
+	meta = append(meta, rowMeta{})
 
 	var oldLex, newLex lexState
 	rendered := 0
@@ -900,6 +939,7 @@ func renderSideBySide(ops []diffOp, lineOffset int, lang string, th Theme, bg re
 				Concat(sepStyled).
 				Concat(ri.Truncate(colW))
 			out = append(out, row.Truncate(width))
+			meta = append(meta, rowMeta{chromeCols: numW + 3})
 			rendered++
 		}
 		if omittedRows > 0 {
@@ -908,6 +948,7 @@ func renderSideBySide(ops []diffOp, lineOffset int, lang string, th Theme, bg re
 	}
 	if omittedRows > 0 {
 		out = append(out, render.Styled(fmt.Sprintf("%s +%d more diff rows", g.Ellipsis, omittedRows), gutterSt).Truncate(width))
+		meta = append(meta, rowMeta{})
 	}
-	return out
+	return out, meta
 }
