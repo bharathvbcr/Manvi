@@ -273,6 +273,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] TUI composer placeholder tip rotation and 50-tick idle repaints are now gated behind the motion flag (MANVI_FX=off and Plain/NoColor themes stay static), and the empty screen no longer displays session-only Quick slash-command hints.
 - [cli] The TUI removes known credentials from the text it draws, not only from the text it receives. A reply that spelled one with markup, character references or invisible characters inside it, or that was streamed with one cut between two pieces, showed it in full. A credential with a carriage return inside it is now removed everywhere text is prepared for a terminal.
 - [cli] Unified TUI thinking lifecycle transitions, live-thinking visibility arbitration, and muted-italic Markdown rendering across scrollback, TabThink, and the compact live preview strip. Settled thoughts no longer absorb new deltas, idle turns always settle live reasoning, mid-stream retries mark abandoned partial thoughts as discarded without polluting step counts, and reasoning renders Markdown headings, emphasis, inline code, and lists cleanly.
+- [waylode, cli] A known credential that a model streamed in pieces is now removed from what `manvi run`, `manvi run --json` and `manvi acp` write. Each piece was searched alone, so one cut between two pieces was printed in full. The end of a piece now waits for the next one while it could be the start of a credential, so in the JSON and ACP streams a few characters may arrive one event later. The joined text is otherwise the same.
 
 ---
 
