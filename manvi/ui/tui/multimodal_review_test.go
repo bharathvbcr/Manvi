@@ -13,9 +13,13 @@ func TestImagePlacementsFollowTranscriptOrder(t *testing.T) {
 	th.Graphics = render.GraphicsKitty
 	a := NewApp(th, &stubHost{})
 	a.AddSession("S1", "main")
+	v := a.Current()
+	if v == nil {
+		t.Fatal("no current session")
+	}
 	for i := range 4 {
 		data := makeMultimodalTestPNG(t, 6+i, 2)
-		a.Current().Apply(ui.Event{Kind: ui.KindToolResult, Text: "shot", Images: []ui.ImageAttachment{
+		v.Apply(ui.Event{Kind: ui.KindToolResult, Text: "shot", Images: []ui.ImageAttachment{
 			{MediaType: "image/png", Width: 6 + i, Height: 2, ByteSize: len(data), Data: data},
 		}})
 	}
@@ -37,6 +41,9 @@ func TestImagePlacementsFollowTranscriptOrder(t *testing.T) {
 func TestQueueEditKeepsTheImages(t *testing.T) {
 	a, _ := newTestApp()
 	v := a.Current()
+	if v == nil {
+		t.Fatal("no current session")
+	}
 	data := makeMultimodalTestPNG(t, 8, 8)
 	v.QueueContent("look at this", []llm.ImageBlock{{MediaType: "image/png", Data: data}})
 	a.runQueueCommand(v, "edit")

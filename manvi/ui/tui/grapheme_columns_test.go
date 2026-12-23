@@ -27,7 +27,7 @@ func TestCaretAndCopyColumnsCountGraphemeClusters(t *testing.T) {
 		if got := p.IndexAt(20, 0, 2); got != n {
 			t.Errorf("click after %q gives index %d, want %d", g, got, n)
 		}
-		if lines, _, _ := p.layout(3); lines[0] != g+"a" {
+		if lines, _, _ := p.layout(3); len(lines) == 0 || lines[0] != g+"a" {
 			t.Errorf("wrapped %q as %q", g, lines)
 		}
 
