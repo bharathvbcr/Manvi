@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The benchmark's accounting proxy counts a model reply before its client can finish reading it. A short reply that carried a length could end the client's read first, so the tokens and tool calls of the last reply could be missing from the result.",
+  "pr": 912
+}

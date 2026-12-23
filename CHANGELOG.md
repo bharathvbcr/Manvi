@@ -122,6 +122,9 @@ under **Unreleased** in the same commit as the code.
 - [waylode, cli, serve] Waylode can land branches, create worktrees, stash, undo and restore checkpoints again with Manvi installed. `policy.check.command` takes an optional `host_argv`: the exact words of a command the host built and runs itself, judged against a closed list. Path rules and allowlists still apply to it, and no agent route can send it. Separately, `git rm`, `checkout`, `restore`, `clean` and `mv` are now refused when a wildcard is aimed at a protected or credential path (`git rm -f -- '.e*'`), or when a broad pattern or a directory reaches one.
   - Migration: The serve contract digest changes, so upgrade Waylode and Manvi together: a mismatched pair refuses to start and says which side to upgrade.
   - Migration: Name the files where a wildcard is refused.
+- [waylode, serve] The serve contract gains five optional operations, `session.schedule.create`, `session.schedule.list`, `session.schedule.cancel`, `session.approvals.list` and `session.approvals.decide`, and `serve.status` gains the optional `scheduled_sessions` and `pending_approvals` lists. Every change is an addition. The contract digest changes, and the shared-contracts package is now 1.2.0. (#912)
+  - Migration: Hosts that keep a copy of the serve contract, or compare its digest: take shared-contracts 1.2.0 from the same Manvi version.
+  - Migration: Hosts that do not schedule sessions need no other change: treat the new operations as optional, and ignore the new `serve.status` lists when they are absent.
 
 ### Added
 
@@ -299,6 +302,7 @@ under **Unreleased** in the same commit as the code.
 - [serve] work.review.pr ties more findings to their line. When no shown line holds a quote as given, differences in white space and a copied line number or "+" are forgiven, if the quote then fits exactly one place in the file; a quote of removed code is not placed. A diff header's "a/" or "b/" is taken off a path only when that leads to a changed file and the path as written does not. A blocker placed this way asks for changes instead of a person's review. Control characters in a finding are removed instead of failing the whole review; if its path held any, the review asks for a person.
 - [cli] `manvi run` writes a streamed thought on one line, up to 400 characters, where it used to start a new line for every piece. A known credential cut between two pieces is removed from it, also when an empty thought or reply comes between them. When the main agent goes on after a sub-agent, its text starts a new line and no longer reads as the sub-agent's, and a sub-agent's thought without text leaves no label.
 - [cli, serve] An MCP server that times out while starting is reported with how long it was given, as a timed-out call already was.
+- [cli] The benchmark's accounting proxy counts a model reply before its client can finish reading it. A short reply that carried a length could end the client's read first, so the tokens and tool calls of the last reply could be missing from the result. (#912)
 
 ---
 
