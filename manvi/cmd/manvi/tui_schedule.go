@@ -47,7 +47,7 @@ func (h *harnessHost) ResumeSession(ctx context.Context, storeID string) (string
 	if err != nil {
 		return "", "", fmt.Errorf("resume %q: %w", ref, err)
 	}
-	loaded, _, err := st.Load(resolvedID)
+	loaded, _, err := st.Load(resolvedID) //nolint:contextcheck // session.Store.Load does not accept a context
 	if err != nil {
 		return "", "", fmt.Errorf("resume %q: %w", ref, err)
 	}
@@ -256,7 +256,7 @@ func (h *harnessHost) scheduleCreateCommand(ctx context.Context, sessionID strin
 	}
 	// Persist & flush current session log so sessions.sqlite has the latest state
 	// before the detached daemon resumes it.
-	if err := h.persist(s); err != nil {
+	if err := h.persist(s); err != nil { //nolint:contextcheck // harnessHost.persist does not accept a context
 		return fmt.Errorf("persist session before scheduling: %w", err)
 	}
 	h.flushSession(s)

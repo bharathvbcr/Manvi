@@ -192,13 +192,13 @@ func (r *ScheduleRunner) Start(parent context.Context) error {
 	if r == nil {
 		return nil
 	}
+	if parent == nil {
+		return errors.New("schedule runner: parent context is nil")
+	}
 	r.mu.Lock()
 	if r.started || r.closed {
 		r.mu.Unlock()
 		return nil
-	}
-	if parent == nil {
-		parent = context.Background()
 	}
 	r.ctx, r.cancel = context.WithCancel(parent)
 	r.started = true
@@ -266,17 +266,26 @@ func (r *ScheduleRunner) ActiveCount() int {
 		return 0
 	}
 	r.mu.Lock()
+	baseCtx := r.ctx
+	r.mu.Unlock()
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	return r.activeCount(baseCtx)
+}
+
+func (r *ScheduleRunner) activeCount(ctx context.Context) int {
+	if r == nil {
+		return 0
+	}
+	r.mu.Lock()
 	live := len(r.active) + len(r.approvals)
 	closed := r.closed
-	baseCtx := r.ctx
 	r.mu.Unlock()
 	if closed {
 		return 0
 	}
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	pending, err := r.store.ListSchedules(baseCtx, sessstore.ScheduleFilter{
+	pending, err := r.store.ListSchedules(ctx, sessstore.ScheduleFilter{
 		Statuses: []sessstore.ScheduleStatus{
 			sessstore.SchedulePending,
 			sessstore.ScheduleRunning,
@@ -304,7 +313,14 @@ func (r *ScheduleRunner) StatusSnapshot() ([]SessionSchedule, []SessionApproval)
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
-	items, err := r.store.ListSchedules(baseCtx, sessstore.ScheduleFilter{
+	return r.statusSnapshot(baseCtx)
+}
+
+func (r *ScheduleRunner) statusSnapshot(ctx context.Context) ([]SessionSchedule, []SessionApproval) {
+	if r == nil {
+		return nil, nil
+	}
+	items, err := r.store.ListSchedules(ctx, sessstore.ScheduleFilter{
 		Statuses: []sessstore.ScheduleStatus{
 			sessstore.SchedulePending,
 			sessstore.ScheduleRunning,

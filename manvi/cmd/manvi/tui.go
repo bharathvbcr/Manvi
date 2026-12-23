@@ -1943,7 +1943,7 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 			spec: tui.CommandSpec{
 				Name:    "schedule",
 				Args:    "<delay|at> [prompt] | list | cancel [id]",
-				Summary: "schedule unattended session resume via daemon",
+				Summary: "schedule session resume via daemon",
 				Detail:  "Schedule a follow-up turn in the detached manvi serve daemon, list pending schedules, or cancel one.",
 			},
 			handler: handleScheduleSlashCommand,

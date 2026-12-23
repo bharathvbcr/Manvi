@@ -36,7 +36,7 @@ func executeScheduledSessionTurn(
 		return errors.New("daemon scheduled turn: session store is nil")
 	}
 	var loadedLog *session.Log
-	loaded, _, err := store.Load(sched.SessionID)
+	loaded, _, err := store.Load(sched.SessionID) //nolint:contextcheck // session.Store.Load does not accept a context
 	if err != nil {
 		var notFound *session.NotFoundError
 		if !errors.As(err, &notFound) {
@@ -48,7 +48,7 @@ func executeScheduledSessionTurn(
 	}
 
 	viewID := "D-" + sched.ID
-	s, err := newSessionStateWithLog(reg, viewID, sched.SessionID, loadedLog, approver)
+	s, err := newSessionStateWithLog(reg, viewID, sched.SessionID, loadedLog, approver) //nolint:contextcheck // newSessionStateWithLog does not accept a context
 	if err != nil {
 		return fmt.Errorf("build session %s: %w", sched.SessionID, err)
 	}

@@ -183,6 +183,7 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"cmd/manvi/toolbinary.go":              "the resolver",
 		"cmd/manvi/main.go":                    "usage text only",
 		"cmd/manvi/serve.go":                   "",
+		"cmd/manvi/serve_spawn_unix.go":        "os.Executable resolves the currently running manvi binary solely to spawn a detached manvi serve --listen <socketPath> daemon with childenv.Inherit() and Setsid: true",
 		"cmd/manvi/compat.go":                  "LookPath of toolBinary output, only to report a bare name that is not on PATH before probing it; nothing is started from its result",
 		"llm/bedrock/awsprofile/awsprofile.go": "the AWS CLI for an SSO profile: cmd/manvi installs lookAWSCLI, so a release build takes only a PATH entry outside the agent's reach; other hosts get Go's LookPath, which refuses a current-directory result",
 		"codingagent/claude.go":                "LookPath of toolBinary output, requires absolute",
