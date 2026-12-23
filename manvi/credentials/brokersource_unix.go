@@ -289,6 +289,9 @@ func InstallBrokerFallbackFromEnv() (bool, error) {
 	if !configured || err != nil {
 		return configured, err
 	}
+	if client == nil {
+		return true, errors.New("credential broker: configured, but no client was built")
+	}
 	if err := CheckLockedMemoryPreflight(1); err != nil {
 		_ = client.Close()
 		return true, err
