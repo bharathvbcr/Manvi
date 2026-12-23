@@ -2,6 +2,7 @@ package anthropic
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -222,5 +223,53 @@ data: {"type":"message_stop"}
 		if !strings.Contains(body, want) {
 			t.Errorf("replayed request missing %s:\n%s", want, body)
 		}
+	}
+}
+
+// An empty thinking_delta only keeps the connection open while Claude thinks: it
+// comes before the summary, between its pieces and after it. Only a block that
+// ends without text had none.
+func TestEmptyThinkingDeltaDoesNotMeanOmitted(t *testing.T) {
+	const start = `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`
+	const sig = `{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"S"}}`
+	const stop = `{"type":"content_block_stop","index":0}`
+	delta := func(text string) string {
+		return `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"` + text + `"}}`
+	}
+	started := llm.Chunk{Kind: llm.ChunkReasoning, ReasoningState: llm.ReasoningStarted}
+	text := func(s string) llm.Chunk { return llm.Chunk{Kind: llm.ChunkReasoning, Text: s} }
+	omitted := llm.Chunk{Kind: llm.ChunkReasoning, ReasoningState: llm.ReasoningOmitted}
+	for _, tc := range []struct {
+		name   string
+		events []string
+		want   []llm.Chunk
+	}{
+		{"before the summary", []string{start, delta(""), delta(""), delta("plan"), sig, stop}, []llm.Chunk{started, text("plan")}},
+		{"between its pieces and after it", []string{start, delta("a"), delta(""), delta("b"), delta(""), sig, stop}, []llm.Chunk{started, text("a"), text("b")}},
+		{"no summary", []string{start, delta(""), delta(""), sig, stop}, []llm.Chunk{started, omitted}},
+		{"no summary and no delta", []string{start, sig, stop}, []llm.Chunk{started, omitted}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := append([]string{`{"type":"message_start","message":{"usage":{"input_tokens":5}}}`}, tc.events...)
+			events = append(events, `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}`, `{"type":"message_stop"}`)
+			adapter, _ := adapterFor(t, "data: "+strings.Join(events, "\n\ndata: ")+"\n\n")
+			s, err := adapter.Stream(adaptertest.Ctx(), request())
+			if err != nil {
+				t.Fatal(err)
+			}
+			chunks, _, err := adaptertest.Drain(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []llm.Chunk
+			for _, c := range chunks {
+				if c.Kind == llm.ChunkReasoning {
+					got = append(got, c)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("chunks = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }

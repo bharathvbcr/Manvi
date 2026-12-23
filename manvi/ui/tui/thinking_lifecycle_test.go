@@ -533,3 +533,52 @@ func TestReasoningMarkdownRenderingAllSurfaces(t *testing.T) {
 		t.Fatalf("liveThoughtStrip = %q, want formatted text %q", stripText, "Check bold and code")
 	}
 }
+
+// One block of thinking is one step, wherever an "omitted" arrives in it, and
+// text that did come is never called omitted.
+func TestOmittedStateNeverSplitsOrHidesAThought(t *testing.T) {
+	t0 := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	omitted := ui.Event{Kind: ui.KindReasoning, ReasoningState: ui.ReasoningOmitted}
+	text := func(s string) ui.Event { return ui.Event{Kind: ui.KindReasoning, Text: s} }
+	started := ui.Event{Kind: ui.KindReasoning, ReasoningState: ui.ReasoningStarted}
+	for _, tc := range []struct {
+		name   string
+		events []ui.Event
+		want   string
+	}{
+		{"after the text", []ui.Event{started, text("Checking "), text("the diff."), omitted}, "Checking the diff."},
+		{"between two pieces", []ui.Event{started, text("Checking "), omitted, text("the diff.")}, "Checking the diff."},
+		{"before the text", []ui.Event{started, omitted, text("Checking the diff.")}, "Checking the diff."},
+		{"text without a start", []ui.Event{text("Checking the diff."), omitted}, "Checking the diff."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewScrollback()
+			for i, ev := range tc.events {
+				ev.At = t0.Add(time.Duration(i) * time.Second)
+				s.Append(ev)
+			}
+			s.Append(ui.Event{Kind: ui.KindText, At: t0.Add(9 * time.Second), Text: "Done."})
+			thoughts := thoughtsOf(s.Entries())
+			if len(thoughts) != 1 || thoughts[0].text() != tc.want || thoughtPlaceholder(thoughts[0]) != "" {
+				t.Fatalf("thoughts = %d, want one step %q", len(thoughts), tc.want)
+			}
+		})
+	}
+}
+
+// A block that was cut off, by an error or by the user, is not one the provider
+// left empty.
+func TestInterruptedThinkingIsNotCalledOmitted(t *testing.T) {
+	s := NewScrollback()
+	s.Append(ui.Event{Kind: ui.KindReasoning, ReasoningState: ui.ReasoningStarted})
+	s.Append(ui.Event{Kind: ui.KindTurnEnd})
+	if got := thoughtPlaceholder(s.Entries()[0]); got == "" || strings.Contains(got, "omitted") {
+		t.Errorf("placeholder = %q, want one that does not blame the provider", got)
+	}
+
+	// The next turn's thought is a step of its own, whatever state it opens with.
+	s.Append(ui.Event{Kind: ui.KindReasoning, ReasoningState: ui.ReasoningOmitted})
+	if got := len(thoughtsOf(s.Entries())); got != 2 {
+		t.Errorf("steps = %d, want 2", got)
+	}
+}

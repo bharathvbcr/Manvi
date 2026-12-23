@@ -241,7 +241,7 @@ type ReasoningState string
 const (
 	// ReasoningStarted marks that a reasoning block opened.
 	ReasoningStarted ReasoningState = "started"
-	// ReasoningOmitted marks that the provider omitted reasoning text.
+	// ReasoningOmitted marks a reasoning block that ended without any text.
 	ReasoningOmitted ReasoningState = "omitted"
 	// ReasoningRedacted marks a provider-redacted reasoning block.
 	ReasoningRedacted ReasoningState = "redacted"

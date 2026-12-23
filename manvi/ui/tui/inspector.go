@@ -331,7 +331,8 @@ func thoughtPlaceholder(e *Entry) string {
 		if e.live {
 			return "Thinking…"
 		}
-		return "Thinking trace omitted by provider."
+		// Its end never came: the stream broke off or was stopped.
+		return "Thinking was cut off before any trace arrived."
 	default:
 		return ""
 	}

@@ -1088,11 +1088,12 @@ func (s *stream) apply(ev wireEvent) (llm.Chunk, bool, error) {
 		case DeltaThinking:
 			acc.text.WriteString(ev.Delta.Thinking)
 			s.retained += len(ev.Delta.Thinking)
-			chunk := llm.Chunk{Kind: llm.ChunkReasoning, BlockIndex: ev.Index, Text: ev.Delta.Thinking}
 			if ev.Delta.Thinking == "" {
-				chunk.ReasoningState = llm.ReasoningOmitted
+				// Sent to keep the connection open, also in a block whose text is
+				// still to come. Whether there was any is known when it ends.
+				return llm.Chunk{}, false, nil
 			}
-			return chunk, true, nil
+			return llm.Chunk{Kind: llm.ChunkReasoning, BlockIndex: ev.Index, Text: ev.Delta.Thinking}, true, nil
 		case DeltaSignature:
 			// The signature is what makes a thinking block replayable. It is
 			// accumulated but not surfaced as a chunk: it is not content. It is
@@ -1145,6 +1146,13 @@ func (s *stream) apply(ev wireEvent) (llm.Chunk, bool, error) {
 	case EventContentBlockStop:
 		if acc := s.blocks[ev.Index]; acc != nil {
 			acc.sealed = true
+			if acc.kind == BlockThinking && acc.text.Len() == 0 {
+				return llm.Chunk{
+					Kind:           llm.ChunkReasoning,
+					BlockIndex:     ev.Index,
+					ReasoningState: llm.ReasoningOmitted,
+				}, true, nil
+			}
 		}
 		return llm.Chunk{}, false, nil
 

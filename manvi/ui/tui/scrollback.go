@@ -314,7 +314,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 		lastIdx := len(s.entries) - 1
 		last := s.entries[lastIdx]
 		if canCoalesceStream(last, ev) {
-			if ev.Kind == ui.KindReasoning && ev.ReasoningState == ui.ReasoningOmitted {
+			if ev.Kind == ui.KindReasoning && ev.ReasoningState == ui.ReasoningOmitted && last.Body.Len() == 0 {
 				last.Event.ReasoningState = ui.ReasoningOmitted
 			}
 			held := last.Body.Len()
@@ -600,9 +600,8 @@ func canCoalesceStream(last *Entry, ev ui.Event) bool {
 		return false
 	}
 	switch ev.ReasoningState {
-	case ui.ReasoningOmitted:
-		return last.Body.Len() == 0 && (last.Event.ReasoningState == ui.ReasoningStarted || last.Event.ReasoningState == ui.ReasoningOmitted)
-	case "":
+	case ui.ReasoningOmitted, "":
+		// Omitted describes the block that is arriving and is no step of its own.
 		return last.Event.ReasoningState != ui.ReasoningRedacted
 	default:
 		// A new started or redacted block opens a distinct reasoning step.
