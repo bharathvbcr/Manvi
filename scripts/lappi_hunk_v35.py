@@ -46,6 +46,63 @@ def group_scores(rows, logits, temp):
                 severity_mae=sum(s / count for count, _, s in groups.values()) / n)
 
 
+def ordinal_loss(logits, severity):
+    """Per-row CORN loss, averaging only thresholds the row reaches."""
+    steps = torch.arange(logits.shape[1], device=logits.device)[None,:]
+    active = steps < severity[:,None]
+    target = (steps+1 < severity[:,None]).to(logits.dtype)
+    loss = torch.nn.functional.binary_cross_entropy_with_logits(logits,target,reduction='none')
+    return (active*loss).sum(1)/active.sum(1).clamp_min(1)
+
+
+def frozen_features(model, tok, texts, length, device, budget=8192, serial=False):
+    """Deduplicate exact token sequences, bound padding and restore original order."""
+    if model.training or any(p.requires_grad for p in model.parameters()):
+        raise ValueError('feature sharing requires frozen eval model')
+    indices = {}
+    for i,text in enumerate(texts):
+        key = tuple(h.tokenize_clipped(tok,text,length))
+        if not key or len(key)>budget:
+            raise ValueError('invalid token count')
+        indices.setdefault(key,[]).append(i)
+    seqs = sorted(indices,key=len,reverse=True)
+    pad = tok.pad_token_id if tok.pad_token_id is not None else 0
+    result = None
+    offset = 0
+    cap = 1 if serial else 8
+    checked = False
+    with torch.no_grad():
+        while offset<len(seqs):
+            batch = seqs[offset:offset+min(cap,budget//len(seqs[offset]))]
+            if len(batch)>1:
+                try:
+                    values = h.extract_last_hidden_batch(model,batch,pad,device).cpu()
+                except torch.cuda.OutOfMemoryError:
+                    cap = max(1,len(batch)//2)
+                    torch.cuda.empty_cache()
+                    continue
+            if len(batch)==1 or not checked:
+                reference = torch.stack([h.extract_last_hidden(model,torch.tensor([s],device=device))[0].cpu()
+                                         for s in batch])
+                if len(batch)>1:
+                    checked = True
+                    if not torch.allclose(values,reference,rtol=1e-3,atol=1e-3):
+                        print('Batch parity outside tolerance; using serial features',flush=True)
+                        cap = 1
+                values = reference
+            if not torch.isfinite(values).all():
+                raise FloatingPointError('invalid feature')
+            if result is None:
+                result = torch.empty(len(texts),values.shape[-1])
+            for key,value in zip(batch,values,strict=True):
+                result[indices[key]] = value
+            offset += len(batch)
+    if result is None:
+        raise ValueError('no examples')
+    print('Frozen train features:',len(texts),'unique:',len(seqs),'final batch cap:',cap,flush=True)
+    return result
+
+
 def refine(heads, features, rows, verify_temp=1.0):
     # Frozen verify/option outputs. Emphasize rare classes and the incumbent's errors.
     kind = torch.tensor([h.KIND_TO_IDX[r['gold_kind']] for r in rows])
@@ -74,8 +131,7 @@ def refine(heads, features, rows, verify_temp=1.0):
         loss = (torch.nn.functional.cross_entropy(logits, kind[batch], reduction='none') * weights[0][batch]).mean()
         real = sev[batch] > 0
         if real.any():
-            losses = torch.stack([h.corn_conditional_loss(x, int(y), 'cpu')
-                                  for x, y in zip(ordinal[real], sev[batch][real])])
+            losses = ordinal_loss(ordinal[real], sev[batch][real])
             loss = loss + (losses * weights[1][batch][real]).mean()
         opt.zero_grad()
         loss.backward()
@@ -148,6 +204,51 @@ def eligible(base, new):
                  or new['severity_exact_acc'] >= base['severity_exact_acc'] + .01))
 
 
+def cached_evaluation(model, tok, rows, length, device, old, new, temps, threshold):
+    """Reuse exact full-sequence features across frozen heads in this single-process job."""
+    from unittest.mock import patch
+    if model.training or any(p.requires_grad for p in model.parameters()):
+        raise ValueError('evaluation requires a frozen backbone')
+    extract = h.extract_last_hidden
+    cache = {}
+    hits = 0
+
+    def cached(net, input_ids, past_key_values=None, use_cache=False, prefix_len=0):
+        nonlocal hits
+        if net is not model or net.training or past_key_values is not None or use_cache or prefix_len:
+            raise ValueError('unexpected cached evaluation request')
+        key = tuple(input_ids[0].tolist())
+        if key not in cache:
+            if len(cache)>=len(rows)*5 or input_ids.shape[0]!=1:
+                raise ValueError('unexpected feature count')
+            cache[key] = extract(net,input_ids)[0].detach().clone()
+        else:
+            hits += 1
+        return cache[key],None
+
+    def evaluate(head):
+        return h.evaluate_split(model, head.to(device), tok, rows, length, device, temps=dict(temps),
+                                f2_thresh=threshold, use_prefix_cache=False)[0]
+
+    before, after = [], []
+    with torch.inference_mode(), patch.object(h,'extract_last_hidden',cached):
+        baseline = evaluate(old)
+        model.eval()
+        old.eval()
+        new.to(device).eval()
+        for row in rows:
+            ids = h.tokenize_clipped(tok,row['context'],length)
+            x = cached(model,torch.tensor([ids],device=device))[0]
+            for head, outputs in ((old,before),(new,after)):
+                v,k,s = head.forward_hunk(x)
+                outputs.append((float(v),k.tolist(),s.tolist()))
+        temps['T_kind'] = h.fit_temperature_1d([k for _,k,_ in after],
+                                              [h.KIND_TO_IDX[r['gold_kind']] for r in rows])
+        trial = evaluate(new)
+    print('Frozen evaluation forwards:',len(cache),'reused:',hits,flush=True)
+    return baseline, trial, before, after
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', action='store_true')
@@ -178,23 +279,14 @@ def main():
     model = PeftModel.from_pretrained(base, SOURCE).eval().requires_grad_(False)
     old = h.HunkDecisionHeads(cfg['hidden_size'])
     old.load_state_dict(torch.load(SOURCE / 'heads.pt', weights_only=True, map_location='cpu'))
-    features = torch.empty(len(train), cfg['hidden_size'])
-    with torch.no_grad():
-        for i, row in enumerate(train):
-            ids = h.tokenize_clipped(tok, row['context'], length)
-            features[i].copy_(h.extract_last_hidden(model, torch.tensor([ids], device='cuda'))[0])
-            if i % 100 == 0:
-                print('feature', i, flush=True)
-    # Reuse the frozen backbone's train features to compare inexpensive head variants.
-    # Keep a deterministic 1/4 claim-blind variant separate from the native update.
+    # Batch training examples only. Keep all evaluation calls on the canonical serial path.
+    indices = torch.randperm(len(train), generator=torch.Generator().manual_seed(42))[:len(train)//4]
+    texts = [r['context'] for r in train]+[blind_context(train[i]) for i in indices.tolist()]
+    encoded = frozen_features(model,tok,texts,length,'cuda')
+    features = encoded[:len(train)]
     blind_train = features.clone()
-    select_x = torch.empty(len(select), cfg['hidden_size'])
-    with torch.no_grad():
-        for dest, rows, indices in [(blind_train, train, torch.randperm(len(train), generator=torch.Generator().manual_seed(42))[:len(train)//4].tolist()),
-                                    (select_x, select, range(len(select)))]:
-            for i in indices:
-                ids = h.tokenize_clipped(tok, blind_context(rows[i]), length)
-                dest[i].copy_(h.extract_last_hidden(model, torch.tensor([ids], device='cuda'))[0])
+    blind_train[indices] = encoded[len(train):]
+    select_x = frozen_features(model,tok,[blind_context(r) for r in select],length,'cuda',budget=length,serial=True)
     temps = dict(cfg['temperatures'])
     tv = temps['T_verify']
     new, hard = refine(old, features, train, tv)
@@ -217,27 +309,10 @@ def main():
         raise ValueError('head parity failed')
     new.load_state_dict(saved)
 
-    def evaluate(heads, rows, temps):
-        return h.evaluate_split(model, heads.to('cuda'), tok, rows, length, 'cuda', temps=temps,
-                                f2_thresh=cfg['verify_f2_thresh'], use_prefix_cache=False)[0]
-
-    baseline = evaluate(old, select, cfg['temperatures'])
-    # Keep verifier calibration fixed: cal_select and cal_conf share groups.
-    before, after = [], []
-    model.eval()
-    new.to('cuda')
-    with torch.no_grad():
-        for row in select:
-            ids = h.tokenize_clipped(tok, row['context'], length)
-            x = h.extract_last_hidden(model, torch.tensor([ids], device='cuda'))[0]
-            for head, outputs in ((old, before), (new, after)):
-                v, k, s = head.forward_hunk(x)
-                outputs.append((float(v), k.tolist(), s.tolist()))
+    baseline, trial, before, after = cached_evaluation(model, tok, select, length, 'cuda', old, new,
+                                                       temps, cfg['verify_f2_thresh'])
     a = group_scores(select, before, temps['T_verify'])
     b = group_scores(select, after, temps['T_verify'])
-    temps['T_kind'] = h.fit_temperature_1d([k for _, k, _ in after],
-                                          [h.KIND_TO_IDX[r['gold_kind']] for r in select])
-    trial = evaluate(new, select, temps)
     routes = [routing_errors(select, [max(range(len(k)), key=k.__getitem__) for _, k, _ in outputs])
               for outputs in (before, after)]
     ok = (routing_guard(*routes) and blind_guard(original_metrics, chosen_metrics)

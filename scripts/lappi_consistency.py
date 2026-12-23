@@ -37,14 +37,14 @@ def groups(paths):
     return keys
 
 
-def preflight():
+def preflight(command=None):
     train = groups([DATA / 'train.jsonl', DATA / 'sft_rsi_train.jsonl'])
     cal = groups([DATA / 'calibration.jsonl', ROOT / 'calibration.jsonl'])
     test = groups([DATA / 'test.jsonl', *(ROOT / f'test_{s}.jsonl' for s in ('owner', 'owner_strict', 'mswe_pairs', 'r1'))])
     if train & (cal | test) or cal & test:
         raise ValueError('cross-split group overlap')
     print('Disjoint groups train/cal/test:', len(train), len(cal), len(test), flush=True)
-    subprocess.run(TRAIN + ['--dry-run'], check=True, timeout=90, env=dict(os.environ, CUDA_VISIBLE_DEVICES=''))
+    subprocess.run((TRAIN if command is None else command) + ['--dry-run'], check=True, timeout=90, env=dict(os.environ, CUDA_VISIBLE_DEVICES=''))
 
 
 def eligible(status):
