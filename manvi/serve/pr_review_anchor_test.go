@@ -1,10 +1,14 @@
 package serve
 
 import (
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
@@ -232,25 +236,47 @@ func TestPRDiffAnchorsRelaxedPrefixesWhitespaceAndShortCitedQuotes(t *testing.T)
 	}
 }
 
-func TestBuildIsolatedPersonaPromptRendersNumberedDiffLines(t *testing.T) {
-	rawDiff := "diff --git a/a.go b/a.go\nindex 1..2 100644\n--- a/a.go\n+++ b/a.go\n" +
-		"@@ -10,3 +10,3 @@ func A() {\n context\n-old\n+new\n tail\n"
-	scope := prDiffScope{DiffText: rawDiff}
-	prompt := buildIsolatedPersonaPrompt(PRReviewPersona{Persona: "p"}, prResolvedRubric{}, PRReviewParams{}, scope, prgate.Report{}, prContextView{}, "")
-
-	if scope.DiffText != rawDiff {
-		t.Fatalf("buildIsolatedPersonaPrompt mutated scope.DiffText")
-	}
-	for _, want := range []string{"L10:  context", "\n-old\n", "L11: +new", "L12:  tail"} {
-		if !strings.Contains(prompt, want) {
-			t.Errorf("prompt missing expected numbered diff line %q:\n%s", want, prompt)
+// The diff goes into the prompt byte for byte. The redactor looks for a key and
+// its value with only white space between them, across lines too; a line number
+// put between the two is taken for the value, and the secret is sent. It would
+// also make the text the reviewers read differ from the copy their quotes are
+// placed against.
+func TestPRReviewPromptCarriesTheDiffExactlyAsRedactionExpectsIt(t *testing.T) {
+	const secret = "hunter2hunter2hunter2"
+	for _, tc := range []struct {
+		name  string
+		lines []string
+	}{
+		{"one line", []string{"password: " + secret}},
+		{"two lines", []string{"password:", "  " + secret}},
+		{"two lines, quoted", []string{"password =", "  \"" + secret + "\""}},
+		{"flag", []string{"run --password " + secret}},
+		{"flag, two lines", []string{"run --password", "  " + secret}},
+		{"header", []string{"Authorization: Bearer " + secret}},
+		{"header, two lines", []string{"Authorization:", "  Bearer " + secret}},
+		{"key block", []string{"-----BEGIN PRIVATE KEY-----", secret, "-----END PRIVATE KEY-----"}},
+	} {
+		diff := "diff --git a/c.yml b/c.yml\n--- a/c.yml\n+++ b/c.yml\n@@ -1,9 +1,10 @@\n top\n " +
+			strings.Join(tc.lines, "\n ") + "\n+tail\n"
+		prompt := buildIsolatedPersonaPrompt(PRReviewPersona{Persona: "p"}, prResolvedRubric{}, PRReviewParams{}, prDiffScope{DiffText: diff}, prgate.Report{}, prContextView{}, "")
+		if !strings.HasSuffix(prompt, diff) {
+			t.Errorf("%s: the prompt does not carry the diff unchanged", tc.name)
 		}
-	}
-	if strings.Contains(prompt, "L10: -old") || strings.Contains(prompt, "L11: -old") {
-		t.Errorf("removed line should not carry a new-side line number:\n%s", prompt)
-	}
-	if !strings.Contains(prQuoteRequirement, "L42:") {
-		t.Errorf("prQuoteRequirement should explain the L<line>: numbered diff format: %q", prQuoteRequirement)
+		scrubber := &dcredact.Scrubber{}
+		want, err := scrubber.Scrub(t.Context(), diff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sent, err := scrubber.Scrub(t.Context(), prompt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(sent, secret) {
+			t.Errorf("%s: the secret is sent to the reviewer", tc.name)
+		}
+		if !strings.HasSuffix(sent, want) {
+			t.Errorf("%s: the reviewer reads another text than the one quotes are placed against", tc.name)
+		}
 	}
 }
 
@@ -275,5 +301,223 @@ func TestPRReviewAnchorsBPrefixedPathsAndPlusPrefixedQuotes(t *testing.T) {
 		if c.Path != "a.go" || c.Line != 3 {
 			t.Errorf("comment = %+v, want Path=a.go Line=3", c)
 		}
+	}
+}
+
+func TestPRDiffAnchorsLocateWhitespaceNormalizedFallback(t *testing.T) {
+	diff := "diff --git a/pkg/handler.go b/pkg/handler.go\n--- a/pkg/handler.go\n+++ b/pkg/handler.go\n" +
+		"@@ -10,0 +10,7 @@\n" +
+		"+\tif err := validateToken(req,   cfg); err != nil {\n" + // 10
+		"+\t\treturn fmt.Errorf(\"invalid token: %w\", err)\n" + // 11
+		"+\t}\n" + // 12
+		"+\tdup := computeHash(req.Body)\n" + // 13
+		"+\tdup := computeHash(req.Body)\n" + // 14
+		"+\treturn nil\n" // 15
+	a := prDiffAnchors(diff)
+
+	cases := []struct {
+		name  string
+		line  int
+		quote string
+		want  int
+		ok    bool
+	}{
+		{
+			name:  "leading diff plus and collapsed internal spaces",
+			line:  1,
+			quote: "+   if err := validateToken(req, cfg); err != nil {",
+			want:  10,
+			ok:    true,
+		},
+		{
+			name:  "indentation and tab-vs-space difference",
+			line:  11,
+			quote: "    return   fmt.Errorf(\"invalid token: %w\", err)",
+			want:  11,
+			ok:    true,
+		},
+		{
+			name:  "multiline block with diff plus markers and altered indentation",
+			line:  1,
+			quote: "+ if err := validateToken(req, cfg); err != nil {\n+ return fmt.Errorf(\"invalid token: %w\", err)",
+			want:  10,
+			ok:    true,
+		},
+		{
+			name:  "ambiguous whitespace-normalized quote stays unanchored",
+			line:  1,
+			quote: "+   dup  :=  computeHash(req.Body)",
+			want:  0,
+			ok:    false,
+		},
+		{
+			name:  "non-matching quote with valid line number stays unanchored",
+			line:  10,
+			quote: "if err := totallyDifferentFunction(req); err != nil {",
+			want:  0,
+			ok:    false,
+		},
+		{
+			name:  "short normalized quote stays unanchored",
+			line:  10,
+			quote: "+ err != nil",
+			want:  0,
+			ok:    false,
+		},
+	}
+	for _, c := range cases {
+		got, ok := a.locate("pkg/handler.go", c.line, c.quote)
+		if ok != c.ok || (ok && got != c.want) {
+			t.Errorf("%s: locate(%d, %q) = (%d, %v), want (%d, %v)", c.name, c.line, c.quote, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// A quote is looked for exactly as given first. Only when no line holds it is
+// white space or a diff marker forgiven, so forgiving never moves a finding
+// away from the line its quote names, and never makes that line ambiguous.
+func TestPRDiffAnchorsExactMatchWinsOverALooseOne(t *testing.T) {
+	a := prDiffAnchors("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -10,0 +10,6 @@\n" +
+		"+\tcall(alpha, beta)\n" + // 10
+		"+\tother()\n" + // 11
+		"+\tcall(alpha,  beta)\n" + // 12
+		"+\t+ call(gamma, delta)\n" + // 13
+		"+\tcall(gamma, delta)\n" + // 14
+		"+\tlast()\n") // 15
+	for _, tc := range []struct {
+		name  string
+		line  int
+		quote string
+		want  int
+	}{
+		{"a nearer loose match does not take it", 40, "call(alpha, beta)", 10},
+		{"a loose match as near does not make it a tie", 11, "call(alpha, beta)", 10},
+		{"the other spelling is the other line", 1, "call(alpha,  beta)", 12},
+		{"a plus sign that is code is not a marker", 14, "+ call(gamma, delta)", 13},
+	} {
+		if got, ok := a.locate("a.go", tc.line, tc.quote); !ok || got != tc.want {
+			t.Errorf("%s: locate(%d, %q) = %d, %v; want %d", tc.name, tc.line, tc.quote, got, ok, tc.want)
+		}
+	}
+}
+
+// A quote of removed code proves nothing about the new version, even where the
+// same words stand in it. A loose match several lines hold gives up as well,
+// also when one of them is the cited line.
+func TestPRDiffAnchorsRemovedOrAmbiguousQuotesStayUnanchored(t *testing.T) {
+	a := prDiffAnchors("diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -10,3 +10,5 @@\n" +
+		"-\treturn limit.Check(user)\n" +
+		"+\tif strict {\n" + // 10
+		"+\t\treturn limit.Check(user)\n" + // 11
+		"+\t}\n" + // 12
+		"+\tsum := hash(req,  body)\n" + // 13
+		"+\tsum := hash(req,   body)\n") // 14
+	for _, tc := range []struct {
+		name  string
+		line  int
+		quote string
+	}{
+		{"removed line", 11, "-\treturn limit.Check(user)"},
+		{"removed line, other spacing", 11, "- return  limit.Check(user)"},
+		{"numbered removed line", 11, "L11: - return limit.Check(user)"},
+		{"removed line in a block", 11, "+ if strict {\n- return limit.Check(user)"},
+		{"loose match on two lines", 1, "sum := hash(req, body)"},
+		{"loose match on two lines, one of them cited", 13, "sum := hash(req, body)"},
+	} {
+		if got, ok := a.locate("a.go", tc.line, tc.quote); ok {
+			t.Errorf("%s: locate(%d, %q) = %d, want no line", tc.name, tc.line, tc.quote, got)
+		}
+	}
+}
+
+// A path is the one the reviewer wrote when the pull request changed that file.
+// A diff's a/ or b/ is taken off only when that leads to a changed file and the
+// path as written does not.
+func TestPRReviewPathPrefixIsTakenOffOnlyTowardsAChangedFile(t *testing.T) {
+	const old, changed = "package x\n\nfunc F() int { return 1 }\n", "package x\n\nfunc F() int { return 10 }\n"
+	for _, tc := range []struct {
+		name  string
+		files map[string]string // at the head; "" deletes the file
+		path  string
+		want  string // the comment's path; "" for none
+	}{
+		{"a real folder b, alone in the diff", map[string]string{"b/x.go": changed}, "b/x.go", "b/x.go"},
+		{"a real folder a, with a namesake above it", map[string]string{"a/x.go": changed, "x.go": changed}, "a/x.go", "a/x.go"},
+		{"a diff prefix", map[string]string{"x.go": changed}, "b/x.go", "x.go"},
+		{"a diff prefix before a real folder b", map[string]string{"b/x.go": changed}, "b/b/x.go", "b/x.go"},
+		{"a deleted file is not its namesake", map[string]string{"b/x.go": "", "x.go": changed}, "b/x.go", ""},
+		{"a control character does not name a file", map[string]string{"x.go": changed}, "x\u0007.go", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			write := func(name, body string) {
+				t.Helper()
+				full := filepath.Join(root, filepath.FromSlash(name))
+				if body == "" {
+					if err := os.Remove(full); err != nil {
+						t.Fatal(err)
+					}
+					return
+				}
+				if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			gitIn(t, root, "init", "--quiet")
+			for _, name := range []string{"x.go", "a/x.go", "b/x.go"} {
+				write(name, old)
+			}
+			gitIn(t, root, "add", ".")
+			gitIn(t, root, "commit", "-m", "base")
+			base := gitIn(t, root, "rev-parse", "HEAD")
+			for name, body := range tc.files {
+				write(name, body)
+			}
+			gitIn(t, root, "add", "-A")
+			gitIn(t, root, "commit", "-m", "change")
+			head := gitIn(t, root, "rev-parse", "HEAD")
+
+			path, err := json.Marshal(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mod := moduleAnswering(t, func(int) string { return "end_turn" }, func(idx int) string {
+				if idx > 0 {
+					return `{"summary":"s","findings":[]}`
+				}
+				return `{"summary":"s","findings":[{"id":"f","severity":"blocker","category":"correctness","confidence":"high","path":` + string(path) +
+					`,"line":3,"quote":"func F() int { return 10 }","summary":"wrong"}]}`
+			})
+			res := reviewOutcome(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
+			got := ""
+			for _, c := range res.Comments {
+				got += c.Path
+			}
+			if got != tc.want {
+				t.Errorf("comment on %q, want %q", got, tc.want)
+			}
+			want := PRVerdictChangesRequired
+			if tc.want == "" {
+				want = PRVerdictNeedsReview
+			}
+			if res.Verdict.Recommendation != want {
+				t.Errorf("recommendation = %q, want %q", res.Verdict.Recommendation, want)
+			}
+		})
+	}
+}
+
+// Cleaning a reply must not make one valid that was refused: a refused reviewer
+// asks for a person, an accepted nit does not.
+func TestParsePersonaResponseStillRefusesADirtyConfidence(t *testing.T) {
+	reply := `{"summary":"s","findings":[{"id":"f","severity":"nit","category":"style","confidence":"hi\u0007gh","path":"a.go","line":1,"quote":"x","summary":"s"}]}`
+	if _, got, err := parsePersonaResponse("p", reply); err == nil {
+		t.Errorf("accepted %+v, want the reply refused", got)
 	}
 }
