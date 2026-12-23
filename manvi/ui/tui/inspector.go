@@ -965,6 +965,11 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 	} else {
 		if done := strings.LastIndexByte(shown, '\n') + 1; done > len(c.thinkPrefix) {
 			rows, rm, consumed := c.thinkMD.blocksWithMeta([]render.Line{}, []rowMeta{}, shown[len(c.thinkPrefix):done-1], th, width, true)
+			if rows == nil {
+				// No rows and an empty list are the same cache; the slices of it
+				// below need a list.
+				rows = []render.Line{}
+			}
 			if c.thinkPrefixCount > 0 {
 				c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], rows...)
 				c.thinkMeta = append(c.thinkMeta[:c.thinkPrefixCount], rm...)

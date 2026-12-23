@@ -494,3 +494,29 @@ func TestPRReviewLocalIsBoundedByTheContextWindowAndReportedUnpriced(t *testing.
 		t.Fatalf("provider = %+v, want local / %s", res.Provider, PRReviewEndpointLoopback)
 	}
 }
+
+// A host dependency that builds no provider is refused, not dereferenced.
+func TestPRReviewRefusesAProviderThatWasNotBuilt(t *testing.T) {
+	repo, baseSHA, head1SHA, _ := makeTestGitRepo(t)
+	mod := &PRReviewModule{
+		Deps: PRReviewDeps{
+			NewBedrock:            func() llm.Provider { return nil },
+			AllowBuiltinRedaction: true,
+		},
+		noGateRigor: true,
+	}
+	raw, err := json.Marshal(PRReviewParams{
+		CheckoutPath:   repo,
+		BaseSHA:        baseSHA,
+		HeadSHA:        head1SHA,
+		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		EgressConsent:  &PRReviewEgressConsent{Approved: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rpcErr := mod.handleReviewPR(t.Context(), raw)
+	if rpcErr == nil || rpcErr.Code != ErrInternal || !strings.Contains(rpcErr.Message, "no provider was built") {
+		t.Fatalf("handleReviewPR = %+v, want an internal error naming the missing provider", rpcErr)
+	}
+}

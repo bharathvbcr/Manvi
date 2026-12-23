@@ -486,11 +486,11 @@ func (a *App) Dispatch(act Action) []Effect {
 			}
 		}
 		a.tick++
-		if a.inspectorModalOpen() {
-			if a.Current().Inspector.TickDrag() {
+		if v := a.Current(); v != nil && a.inspectorModalOpen() {
+			if v.Inspector.TickDrag() {
 				a.tickMoved = true
 			}
-		} else if v := a.Current(); v != nil && a.overlay == nil && a.mode == ModeSession {
+		} else if v != nil && a.overlay == nil && a.mode == ModeSession {
 			if card := v.Approval(); card != nil {
 				if card.TickDrag() {
 					a.tickMoved = true
@@ -1097,7 +1097,7 @@ func (a *App) dismiss() []Effect {
 		return nil
 	}
 	v := a.Current()
-	if a.inspectorModalOpen() {
+	if v != nil && a.inspectorModalOpen() {
 		v.Inspector.Open = false
 		v.Inspector.modal = false
 		if v.Focus == CtxInspector {

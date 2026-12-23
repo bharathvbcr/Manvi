@@ -350,6 +350,9 @@ func TestSelectionInspectorDockedAndModal(t *testing.T) {
 func TestInspectorCopyButtonEmitsEffectCopy(t *testing.T) {
 	a, _ := newTestApp()
 	v := a.Current()
+	if v == nil {
+		t.Fatal("the test app has no current session")
+	}
 	v.Apply(ui.Event{Kind: ui.KindReasoning, Text: "thought payload for copy button"})
 	v.Apply(ui.Event{
 		Kind:      ui.KindToolStart,
