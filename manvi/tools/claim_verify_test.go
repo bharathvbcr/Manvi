@@ -64,7 +64,7 @@ func TestClaimVerifyPreExecuteProbes(t *testing.T) {
 	root := t.TempDir()
 	sampleContent := []byte("package demo\n\nfunc Hello() string {\n\treturn \"hi\"\n}\n")
 	samplePath := filepath.Join(root, "demo.go")
-	if err := os.WriteFile(samplePath, sampleContent, 0o644); err != nil {
+	if err := os.WriteFile(samplePath, sampleContent, 0o600); err != nil {
 		t.Fatalf("write sample: %v", err)
 	}
 	goodDigest := sha256Hex(sampleContent)
@@ -295,7 +295,7 @@ func TestClaimVerifyCrossCheckCategoriesAndTelemetrySink(t *testing.T) {
 func BenchmarkClaimVerifyProbeAndReceipt(b *testing.B) {
 	root := b.TempDir()
 	content := []byte("package bench\n\nfunc Target() int {\n\treturn 42\n}\n")
-	if err := os.WriteFile(filepath.Join(root, "target.go"), content, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "target.go"), content, 0o600); err != nil {
 		b.Fatal(err)
 	}
 	digest := sha256Hex(content)
@@ -424,7 +424,7 @@ func TestClaimVerifyOfflineReplay(t *testing.T) {
 		if err != nil {
 			t.Fatalf("marshal replay summary: %v", err)
 		}
-		if err := os.WriteFile(reportOut, data, 0o644); err != nil {
+		if err := os.WriteFile(reportOut, data, 0o600); err != nil {
 			t.Fatalf("write replay summary: %v", err)
 		}
 		return
@@ -475,10 +475,10 @@ func runOfflineReplayCorpus(t *testing.T, corpus replayCorpus, corpusPath string
 		ws := t.TempDir()
 		for rel, content := range traj.Files {
 			abs := filepath.Join(ws, filepath.FromSlash(rel))
-			if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
 				t.Fatalf("mkdir %s: %v", abs, err)
 			}
-			if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			if err := os.WriteFile(abs, []byte(content), 0o600); err != nil {
 				t.Fatalf("write fixture %s: %v", abs, err)
 			}
 		}
@@ -510,8 +510,8 @@ func runOfflineReplayCorpus(t *testing.T, corpus replayCorpus, corpusPath string
 					cur := traj.Calls[callIdx]
 					if cur.WriteBody != "" && len(cur.Wrote) > 0 {
 						abs := filepath.Join(ws, filepath.FromSlash(cur.Wrote[0]))
-						_ = os.MkdirAll(filepath.Dir(abs), 0o755)
-						_ = os.WriteFile(abs, []byte(cur.WriteBody), 0o644)
+						_ = os.MkdirAll(filepath.Dir(abs), 0o750)
+						_ = os.WriteFile(abs, []byte(cur.WriteBody), 0o600)
 					}
 					return Result{
 						Text:    cur.ResultText,
@@ -688,7 +688,7 @@ func TestVerifyProseAndTelemetrySink(t *testing.T) {
 func TestClaimVerifyBoundedRingBuffersAndResetTurn(t *testing.T) {
 	root := t.TempDir()
 	samplePath := filepath.Join(root, "app.go")
-	if err := os.WriteFile(samplePath, []byte("package app\n\nfunc Run() {}\n"), 0o644); err != nil {
+	if err := os.WriteFile(samplePath, []byte("package app\n\nfunc Run() {}\n"), 0o600); err != nil {
 		t.Fatalf("write sample: %v", err)
 	}
 

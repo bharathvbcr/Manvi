@@ -351,7 +351,7 @@ func AcquireRunnerLease(resultsRoot, model string) (func(), error) {
 	if resultsRoot == "" {
 		return func() {}, nil
 	}
-	if err := os.MkdirAll(resultsRoot, 0o755); err != nil {
+	if err := os.MkdirAll(resultsRoot, 0o750); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(resultsRoot, fmt.Sprintf("runner-%d.lease.json", os.Getpid()))

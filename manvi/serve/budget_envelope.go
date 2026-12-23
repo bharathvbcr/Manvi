@@ -154,23 +154,11 @@ func (a *HostRelayCreditAuthorizer) AuthorizeSpend(ctx context.Context, req Rela
 	defer cancel()
 
 	var res BudgetAuthorizeCreditResult
-	err := a.rpc.Call(callCtx, OpHostBudgetAuthorizeCredit, BudgetAuthorizeCreditParams{
-		RootTaskID:        req.RootTaskID,
-		Kind:              req.Kind,
-		RequestID:         req.RequestID,
-		ConsumedSpendNano: req.ConsumedSpendNano,
-		EstimatedCostNano: req.EstimatedCostNano,
-		USDCeilingNano:    req.USDCeilingNano,
-	}, &res)
+	err := a.rpc.Call(callCtx, OpHostBudgetAuthorizeCredit, BudgetAuthorizeCreditParams(req), &res)
 	if err != nil {
 		return RelayCreditAuthResult{}, err
 	}
-	return RelayCreditAuthResult{
-		Allowed:                  res.Allowed,
-		AuthorizedUSDCeilingNano: res.AuthorizedUSDCeilingNano,
-		ReasonCode:               res.ReasonCode,
-		Message:                  res.Message,
-	}, nil
+	return RelayCreditAuthResult(res), nil
 }
 
 type rootTaskLockEntry struct {

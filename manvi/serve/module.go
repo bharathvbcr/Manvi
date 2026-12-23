@@ -201,7 +201,10 @@ func RegisterTyped[Req, Resp any](r *Router, name string, handler func(context.C
 		case noParams:
 			// Parameterless op: invoke with zero NoParams.
 		case rawParams:
-			req = any(raw).(Req)
+			// Req is json.RawMessage here, so &req is a pointer to one.
+			if p, ok := any(&req).(*json.RawMessage); ok {
+				*p = raw
+			}
 		default:
 			if cfg.emptyParamsErrMsg != "" && len(bytes.TrimSpace(raw)) == 0 {
 				return nil, badRequest("%s", cfg.emptyParamsErrMsg)

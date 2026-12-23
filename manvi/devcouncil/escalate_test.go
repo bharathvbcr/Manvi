@@ -458,7 +458,7 @@ func TestExecCommandRefusesSiblingWorktreeResetHard(t *testing.T) {
 	f.payload("devcouncil_checkout_task", map[string]string{"task_id": "TASK-001"})
 
 	siblingRoot := filepath.Join(t.TempDir(), "wt-sibling")
-	cmd := exec.Command("git", "-C", f.root, "worktree", "add", "-b", "feat-sib", siblingRoot)
+	cmd := exec.CommandContext(t.Context(), "git", "-C", f.root, "worktree", "add", "-b", "feat-sib", siblingRoot)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git worktree add: %v\n%s", err, out)
 	}

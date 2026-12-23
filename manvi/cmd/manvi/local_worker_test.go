@@ -13,7 +13,7 @@ import (
 // _local-worker is an internal re-exec target: no usage text, command help or
 // clidocs entry names it.
 func TestLocalWorkerStaysOutOfHelpAndClidocs(t *testing.T) {
-	if strings.Contains(usage, localWorkerCommand) {
+	if strings.Contains(usage(), localWorkerCommand) {
 		t.Fatalf("usage text names %s", localWorkerCommand)
 	}
 	if lines := clidocs.FormatCommandUsage(localWorkerCommand); lines != "" {

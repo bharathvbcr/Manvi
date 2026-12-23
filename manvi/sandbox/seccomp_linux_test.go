@@ -124,7 +124,7 @@ func TestDenyUnixSocketBPFKernelEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(exe, "-test.run=^TestDenyUnixSocketBPFKernelEnforcement$") // #nosec G204 -- re-execs current test binary
+	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestDenyUnixSocketBPFKernelEnforcement$") // #nosec G204 -- re-execs current test binary
 	cmd.Env = append(os.Environ(), "MANVI_TEST_SECCOMP_CHILD=1")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("seccomp child failed: %v\n%s", err, out)

@@ -63,7 +63,7 @@ func TestDraftSizesFromTheFrameTheTurnWillSend(t *testing.T) {
 	user := llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: "two"}}}
 	loop := c.loopOver("second prompt")
 	before := c.log.Len()
-	draft := loop.Draft(user)
+	draft := loop.Draft(t.Context(), user)
 	if got := c.log.Len(); got != before {
 		t.Fatalf("Draft recorded %d event(s); it must record nothing", got-before)
 	}
@@ -97,7 +97,7 @@ func TestDraftSizesFromTheFrameTheTurnWillSend(t *testing.T) {
 func TestDraftWithoutAFrameKeepsTheLoopsOwnPromptAndTools(t *testing.T) {
 	h := build(t, costTurns(), nil)
 	registerRead(t, h)
-	req := h.loop.Draft(userMsg("go"))
+	req := h.loop.Draft(t.Context(), userMsg("go"))
 	if req.System != "you are a builder" || len(req.Tools) != 1 || req.Tools[0].Name != "read" {
 		t.Fatalf("draft = system %q tools %+v", req.System, req.Tools)
 	}

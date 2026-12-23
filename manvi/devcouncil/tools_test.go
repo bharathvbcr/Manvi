@@ -64,7 +64,7 @@ func newFixtureFull(t testing.TB, settings map[string]string, runner SubAgentRun
 	for _, args := range [][]string{
 		{"init", "-q"}, {"config", "user.email", "h@test"}, {"config", "user.name", "h"},
 	} {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
 			testsupport.Unavailable(t, "git is required to exercise the diff and verify path: %v %s", err, out)
@@ -74,7 +74,7 @@ func newFixtureFull(t testing.TB, settings map[string]string, runner SubAgentRun
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"add", "."}, {"commit", "-qm", "seed"}} {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...)
 		cmd.Dir = root
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v: %v %s", args, err, out)

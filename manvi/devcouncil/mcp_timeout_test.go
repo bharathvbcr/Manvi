@@ -75,7 +75,7 @@ func buildMCPStallStub(t *testing.T) string {
 			return
 		}
 		bin := filepath.Join(dir, exeName("stall-stub"))
-		if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, src).CombinedOutput(); err != nil {
 			mcpStallStubErr = fmt.Errorf("building stall MCP stub: %w\n%s", err, out)
 			return
 		}
