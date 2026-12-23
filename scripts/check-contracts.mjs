@@ -12,7 +12,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { verifyManifest } from "../packages/shared-contracts/index.mjs";
+import { verifyManifest, verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -61,6 +61,11 @@ export function checkContracts(root = DEFAULT_ROOT) {
   } else if (readFileSync(repoSchemaV1, "utf8") !== readFileSync(pkgSchemaV1, "utf8")) {
     errors.push("protocols/schema-versions/v1.json differs from packages/shared-contracts/schema-versions/v1.json");
   }
+
+  const releaseTrainResult = verifyReleaseTrainManifest(pkgDir, {
+    repoReleaseTrainPath: path.join(root, "protocols", "release-train", "v1.json"),
+  });
+  errors.push(...releaseTrainResult.errors);
 
   const protocolPath = path.join(root, "manvi", "serve", "protocol.go");
   if (!existsSync(protocolPath)) {

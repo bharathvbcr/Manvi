@@ -54,13 +54,16 @@ test("syncSharedContracts propagates bumped @bharathvbcr/shared-contracts across
       expectedVersion: "1.0.1",
       expectedManifestDigest: upMan.digest,
       expectedSchemaVersionsDigest: upMan.files["schema-versions/v1.json"],
+      expectedReleaseTrainDigest: upMan.files["release-train/v1.json"],
     });
 
     assert.equal(res.ok, true);
     assert.equal(res.version, "1.0.1");
     assert.equal(res.digest, upMan.digest);
+    assert.equal(res.release_train_digest, upMan.files["release-train/v1.json"]);
     assert.ok(res.updated.includes("packages/shared-contracts/manifest.json"));
     assert.ok(res.updated.includes("manvi/serve/contract_manifest.json"));
+    assert.ok(res.updated.includes("protocols/release-train/v1.json"));
 
     assert.equal(
       fs.readFileSync(path.join(consumer, "manvi/serve/contract_manifest.json"), "utf8"),
@@ -69,6 +72,10 @@ test("syncSharedContracts propagates bumped @bharathvbcr/shared-contracts across
     assert.equal(
       sha256Hex(fs.readFileSync(path.join(consumer, "manvi/serve/schema_versions_v1.json"))),
       upMan.files["schema-versions/v1.json"],
+    );
+    assert.equal(
+      sha256Hex(fs.readFileSync(path.join(consumer, "protocols/release-train/v1.json"))),
+      upMan.files["release-train/v1.json"],
     );
 
     // Verify fail-closed on digest mismatch.
