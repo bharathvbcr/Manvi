@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -29,18 +30,24 @@ var ErrScheduleNotFound = errors.New("session: schedule not found")
 // Schedule is a durable record in sessions.sqlite requesting that a saved
 // session be resumed and driven with Prompt at or after RunAt.
 type Schedule struct {
-	ID         string         `json:"id"`
-	SessionID  string         `json:"session_id"`
-	Prompt     string         `json:"prompt"`
-	RunAt      time.Time      `json:"run_at"`
-	Status     ScheduleStatus `json:"status"`
-	WorkDir    string         `json:"work_dir,omitempty"`
-	CreatedAt  time.Time      `json:"created_at"`
-	UpdatedAt  time.Time      `json:"updated_at"`
-	StartedAt  *time.Time     `json:"started_at,omitempty"`
-	FinishedAt *time.Time     `json:"finished_at,omitempty"`
-	LastError  string         `json:"last_error,omitempty"`
-	ApprovalID string         `json:"approval_id,omitempty"`
+	ID        string         `json:"id"`
+	SessionID string         `json:"session_id"`
+	Prompt    string         `json:"prompt"`
+	RunAt     time.Time      `json:"run_at"`
+	Status    ScheduleStatus `json:"status"`
+	WorkDir   string         `json:"work_dir,omitempty"`
+	// PermissionMode is the permission mode the session had when it was
+	// scheduled. A wake-up without a readable one does not run.
+	PermissionMode string `json:"permission_mode,omitempty"`
+	// WeakenedSettings lists the safety settings that were off their safest
+	// value at that time, as key=value.
+	WeakenedSettings []string   `json:"weakened_settings,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+	StartedAt        *time.Time `json:"started_at,omitempty"`
+	FinishedAt       *time.Time `json:"finished_at,omitempty"`
+	LastError        string     `json:"last_error,omitempty"`
+	ApprovalID       string     `json:"approval_id,omitempty"`
 }
 
 // ScheduleFilter narrows ListSchedules results.
@@ -57,6 +64,11 @@ func NewScheduleID() (string, error) {
 	}
 	return "sched-" + hex.EncodeToString(raw[:]), nil
 }
+
+// scheduleRunAtLayout is fixed width so that run_at sorts and compares as a
+// string in time order. RFC3339Nano trims trailing zeros, which sorts a whole
+// second after the fractions within it.
+const scheduleRunAtLayout = "2006-01-02T15:04:05.000000000Z07:00"
 
 // CreateSchedule inserts a new pending schedule into sessions.sqlite inside a
 // BEGIN IMMEDIATE transaction so concurrent daemon and TUI writers serialize
@@ -87,6 +99,15 @@ func (s *Store) CreateSchedule(ctx context.Context, sched Schedule) (Schedule, e
 	}
 	sched.UpdatedAt = now
 
+	weakened := ""
+	if len(sched.WeakenedSettings) > 0 {
+		encoded, err := json.Marshal(sched.WeakenedSettings)
+		if err != nil {
+			return Schedule{}, fmt.Errorf("session: encoding schedule posture: %w", err)
+		}
+		weakened = string(encoded)
+	}
+
 	db, err := s.openDB(true)
 	if err != nil {
 		return Schedule{}, err
@@ -99,15 +120,17 @@ func (s *Store) CreateSchedule(ctx context.Context, sched Schedule) (Schedule, e
 
 	_, err = conn.ExecContext(ctx, `
 		INSERT INTO schedules (
-			id, session_id, prompt, run_at, status, work_dir,
+			id, session_id, prompt, run_at, status, work_dir, permission_mode, weakened_settings,
 			created_at, updated_at, started_at, finished_at, last_error, approval_id
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		sched.ID,
 		sched.SessionID,
 		sched.Prompt,
-		sched.RunAt.Format(time.RFC3339Nano),
+		sched.RunAt.Format(scheduleRunAtLayout),
 		string(sched.Status),
 		sched.WorkDir,
+		sched.PermissionMode,
+		weakened,
 		sched.CreatedAt.Format(time.RFC3339Nano),
 		sched.UpdatedAt.Format(time.RFC3339Nano),
 		formatOptTime(sched.StartedAt),
@@ -144,7 +167,7 @@ func (s *Store) GetSchedule(ctx context.Context, idOrPrefix string) (Schedule, e
 		return Schedule{}, ErrScheduleNotFound
 	}
 	row := db.QueryRowContext(ctx, `
-		SELECT id, session_id, prompt, run_at, status, work_dir,
+		SELECT id, session_id, prompt, run_at, status, work_dir, permission_mode, weakened_settings,
 		       created_at, updated_at, started_at, finished_at, last_error, approval_id
 		FROM schedules WHERE id = ?`, ref)
 	sched, err := scanSchedule(row)
@@ -156,7 +179,7 @@ func (s *Store) GetSchedule(ctx context.Context, idOrPrefix string) (Schedule, e
 	}
 	// Prefix lookup for ergonomic /schedule cancel <prefix>.
 	rows, err := db.QueryContext(ctx, `
-		SELECT id, session_id, prompt, run_at, status, work_dir,
+		SELECT id, session_id, prompt, run_at, status, work_dir, permission_mode, weakened_settings,
 		       created_at, updated_at, started_at, finished_at, last_error, approval_id
 		FROM schedules WHERE id LIKE ? ORDER BY id ASC LIMIT 5`, escapeLikePrefix(ref)+"%")
 	if err != nil {
@@ -205,7 +228,7 @@ func (s *Store) ListSchedules(ctx context.Context, filter ScheduleFilter) ([]Sch
 	}
 
 	var q strings.Builder
-	q.WriteString(`SELECT id, session_id, prompt, run_at, status, work_dir,
+	q.WriteString(`SELECT id, session_id, prompt, run_at, status, work_dir, permission_mode, weakened_settings,
 		created_at, updated_at, started_at, finished_at, last_error, approval_id
 		FROM schedules`)
 	var conds []string
@@ -266,7 +289,7 @@ func (s *Store) CancelSchedule(ctx context.Context, idOrPrefix string) (Schedule
 	defer func() { _ = conn.Close() }()
 
 	row := conn.QueryRowContext(ctx, `
-		SELECT id, session_id, prompt, run_at, status, work_dir,
+		SELECT id, session_id, prompt, run_at, status, work_dir, permission_mode, weakened_settings,
 		       created_at, updated_at, started_at, finished_at, last_error, approval_id
 		FROM schedules WHERE id = ?`, existing.ID)
 	cur, err := scanSchedule(row)
@@ -334,12 +357,12 @@ func (s *Store) ClaimDueSchedules(ctx context.Context, now time.Time, limit int)
 
 	claimed, err := func() ([]Schedule, error) {
 		rows, queryErr := conn.QueryContext(ctx, `
-			SELECT id, session_id, prompt, run_at, status, work_dir,
+			SELECT id, session_id, prompt, run_at, status, work_dir, permission_mode, weakened_settings,
 			       created_at, updated_at, started_at, finished_at, last_error, approval_id
 			FROM schedules
 			WHERE status = ? AND run_at <= ?
 			ORDER BY run_at ASC, id ASC
-			LIMIT ?`, string(SchedulePending), nowStr, limit)
+			LIMIT ?`, string(SchedulePending), nowUTC.Format(scheduleRunAtLayout), limit)
 		if queryErr != nil {
 			return nil, fmt.Errorf("session: query due schedules: %w", queryErr)
 		}
@@ -424,7 +447,7 @@ func (s *Store) UpdateScheduleStatus(ctx context.Context, id string, status Sche
 		return Schedule{}, ErrScheduleNotFound
 	}
 	row := conn.QueryRowContext(ctx, `
-		SELECT id, session_id, prompt, run_at, status, work_dir,
+		SELECT id, session_id, prompt, run_at, status, work_dir, permission_mode, weakened_settings,
 		       created_at, updated_at, started_at, finished_at, last_error, approval_id
 		FROM schedules WHERE id = ?`, id)
 	updated, err := scanSchedule(row)
@@ -506,6 +529,7 @@ func scanSchedule(row scheduleScanner) (Schedule, error) {
 		updatedStr  string
 		startedStr  string
 		finishedStr string
+		weakenedStr string
 	)
 	if err := row.Scan(
 		&sched.ID,
@@ -514,6 +538,8 @@ func scanSchedule(row scheduleScanner) (Schedule, error) {
 		&runAtStr,
 		&statusStr,
 		&sched.WorkDir,
+		&sched.PermissionMode,
+		&weakenedStr,
 		&createdStr,
 		&updatedStr,
 		&startedStr,
@@ -524,6 +550,10 @@ func scanSchedule(row scheduleScanner) (Schedule, error) {
 		return Schedule{}, err
 	}
 	sched.Status = ScheduleStatus(statusStr)
+	if weakenedStr != "" && json.Unmarshal([]byte(weakenedStr), &sched.WeakenedSettings) != nil {
+		// An unreadable posture is no posture: the executor refuses to run it.
+		sched.PermissionMode, sched.WeakenedSettings = "", nil
+	}
 	if t, err := time.Parse(time.RFC3339Nano, runAtStr); err == nil {
 		sched.RunAt = t.UTC()
 	}

@@ -18,18 +18,24 @@ import (
 
 // SessionSchedule is the wire representation of a scheduled session wake-up.
 type SessionSchedule struct {
-	ID         string `json:"id"`
-	SessionID  string `json:"session_id"`
-	Prompt     string `json:"prompt"`
-	RunAt      string `json:"run_at"`
-	Status     string `json:"status"`
-	WorkDir    string `json:"work_dir,omitempty"`
-	CreatedAt  string `json:"created_at"`
-	UpdatedAt  string `json:"updated_at"`
-	StartedAt  string `json:"started_at,omitempty"`
-	FinishedAt string `json:"finished_at,omitempty"`
-	LastError  string `json:"last_error,omitempty"`
-	ApprovalID string `json:"approval_id,omitempty"`
+	ID        string `json:"id"`
+	SessionID string `json:"session_id"`
+	Prompt    string `json:"prompt"`
+	RunAt     string `json:"run_at"`
+	Status    string `json:"status"`
+	WorkDir   string `json:"work_dir,omitempty"`
+	// PermissionMode is plan, ask, auto or full-access, as the session had it
+	// when scheduled. A wake-up without it does not run.
+	PermissionMode string `json:"permission_mode,omitempty"`
+	// WeakenedSettings lists the safety settings then off their safest value,
+	// as key=value. The daemon refuses to run with any other one weakened.
+	WeakenedSettings []string `json:"weakened_settings,omitempty"`
+	CreatedAt        string   `json:"created_at"`
+	UpdatedAt        string   `json:"updated_at"`
+	StartedAt        string   `json:"started_at,omitempty"`
+	FinishedAt       string   `json:"finished_at,omitempty"`
+	LastError        string   `json:"last_error,omitempty"`
+	ApprovalID       string   `json:"approval_id,omitempty"`
 }
 
 // SessionScheduleCreateParams is session.schedule.create's request.
@@ -45,6 +51,12 @@ type SessionScheduleCreateParams struct {
 	DelayMS int64 `json:"delay_ms,omitempty"`
 	// WorkDir is the workspace root for the scheduled session.
 	WorkDir string `json:"work_dir,omitempty"`
+	// PermissionMode is plan, ask, auto or full-access, as the session had it
+	// when scheduled. A wake-up without it does not run.
+	PermissionMode string `json:"permission_mode,omitempty"`
+	// WeakenedSettings lists the safety settings then off their safest value,
+	// as key=value. The daemon refuses to run with any other one weakened.
+	WeakenedSettings []string `json:"weakened_settings,omitempty"`
 }
 
 // SessionScheduleResult is session.schedule.create's answer.
@@ -404,6 +416,9 @@ func (r *ScheduleRunner) Create(ctx context.Context, p SessionScheduleCreatePara
 		RunAt:     runAt,
 		Status:    sessstore.SchedulePending,
 		WorkDir:   strings.TrimSpace(p.WorkDir),
+
+		PermissionMode:   strings.TrimSpace(p.PermissionMode),
+		WeakenedSettings: p.WeakenedSettings,
 	})
 	if err != nil {
 		return SessionSchedule{}, &Error{Code: ErrStoreError, Message: err.Error()}
@@ -613,6 +628,9 @@ func (r *ScheduleRunner) poke() {
 	}
 }
 
+// scheduleRetryDelay is the wait after a due schedule could not be claimed.
+const scheduleRetryDelay = time.Second
+
 func (r *ScheduleRunner) dispatchLoop() {
 	defer close(r.loopDone)
 	var timer *time.Timer
@@ -649,8 +667,15 @@ func (r *ScheduleRunner) dispatchLoop() {
 			timer = time.NewTimer(nextWait)
 			timerCh = timer.C
 		} else if nextWait == 0 {
-			// Another schedule is already due; loop immediately.
-			continue
+			// More is due than one claim took: go again while claims make
+			// progress.
+			if len(claimed) > 0 {
+				continue
+			}
+			// Due but not claimable (a failed or missed claim): wait, so the
+			// loop cannot spin on it.
+			timer = time.NewTimer(scheduleRetryDelay)
+			timerCh = timer.C
 		}
 
 		select {
@@ -735,16 +760,19 @@ func (r *ScheduleRunner) logf(format string, args ...any) {
 
 func wireSchedule(s sessstore.Schedule) SessionSchedule {
 	out := SessionSchedule{
-		ID:         s.ID,
-		SessionID:  s.SessionID,
-		Prompt:     s.Prompt,
-		RunAt:      s.RunAt.UTC().Format(time.RFC3339Nano),
-		Status:     string(s.Status),
-		WorkDir:    s.WorkDir,
-		CreatedAt:  s.CreatedAt.UTC().Format(time.RFC3339Nano),
-		UpdatedAt:  s.UpdatedAt.UTC().Format(time.RFC3339Nano),
-		LastError:  s.LastError,
-		ApprovalID: s.ApprovalID,
+		ID:        s.ID,
+		SessionID: s.SessionID,
+		Prompt:    s.Prompt,
+		RunAt:     s.RunAt.UTC().Format(time.RFC3339Nano),
+		Status:    string(s.Status),
+		WorkDir:   s.WorkDir,
+
+		PermissionMode:   s.PermissionMode,
+		WeakenedSettings: s.WeakenedSettings,
+		CreatedAt:        s.CreatedAt.UTC().Format(time.RFC3339Nano),
+		UpdatedAt:        s.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		LastError:        s.LastError,
+		ApprovalID:       s.ApprovalID,
 	}
 	if s.StartedAt != nil && !s.StartedAt.IsZero() {
 		out.StartedAt = s.StartedAt.UTC().Format(time.RFC3339Nano)

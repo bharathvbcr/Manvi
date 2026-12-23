@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS schedules (
 	run_at      TEXT NOT NULL,
 	status      TEXT NOT NULL,
 	work_dir    TEXT NOT NULL DEFAULT '',
+	permission_mode   TEXT NOT NULL DEFAULT '',
+	weakened_settings TEXT NOT NULL DEFAULT '',
 	created_at  TEXT NOT NULL,
 	updated_at  TEXT NOT NULL,
 	started_at  TEXT NOT NULL DEFAULT '',
@@ -96,6 +98,26 @@ func checkRegularOrNotExist(dir, base string) error {
 func (s *Store) verifyDBFileSafety() error {
 	for _, base := range []string{sqliteDBName, sqliteDBName + "-wal", sqliteDBName + "-shm"} {
 		if err := checkRegularOrNotExist(s.dir, base); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addScheduleColumns adds the posture columns to a schedules table written
+// without them. Its rows get empty values, so they are refused rather than run.
+func addScheduleColumns(db *sql.DB) error {
+	for _, column := range []string{"permission_mode", "weakened_settings"} {
+		var tables, present int
+		if err := db.QueryRow(`SELECT
+			(SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schedules'),
+			(SELECT COUNT(*) FROM pragma_table_info('schedules') WHERE name=?)`, column).Scan(&tables, &present); err != nil {
+			return err
+		}
+		if tables == 0 || present != 0 {
+			continue
+		}
+		if _, err := db.Exec("ALTER TABLE schedules ADD COLUMN " + column + " TEXT NOT NULL DEFAULT ''"); err != nil {
 			return err
 		}
 	}
@@ -201,6 +223,10 @@ func (s *Store) openDB(create bool) (*sql.DB, error) {
 			}
 			return nil, fmt.Errorf("session: inspecting %s: %w", dbFile, err)
 		}
+	}
+	if err := addScheduleColumns(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("session: upgrading schedules in %s: %w", dbFile, err)
 	}
 	s.db = db
 	return db, nil

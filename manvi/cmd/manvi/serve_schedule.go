@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -35,20 +37,34 @@ func executeScheduledSessionTurn(
 	if store == nil {
 		return errors.New("daemon scheduled turn: session store is nil")
 	}
-	var loadedLog *session.Log
-	loaded, _, err := store.Load(sched.SessionID)
+	if err := checkScheduledWorkspace(sched.WorkDir); err != nil {
+		return err
+	}
+	runReg, plan, err := scheduledRegistry(reg, sched)
+	if err != nil {
+		return err
+	}
+	unlock, err := lockScheduledSession(ctx, filepath.Join(store.Dir(), sched.SessionID))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	// A store of this turn's own: a Store remembers the generation it last saw
+	// per session, so one shared between turns cannot detect that another wrote.
+	runStore := session.NewStore(store.Dir())
+	defer func() { _ = runStore.Close() }()
+	loadedLog, _, err := runStore.Load(sched.SessionID)
 	if err != nil {
 		var notFound *session.NotFoundError
-		if !errors.As(err, &notFound) {
-			return fmt.Errorf("load session %s: %w", sched.SessionID, err)
+		if errors.As(err, &notFound) {
+			return fmt.Errorf("session %s no longer exists; nothing was run", sched.SessionID)
 		}
-		loadedLog = newSessionLog()
-	} else {
-		loadedLog = loaded
+		return fmt.Errorf("load session %s: %w", sched.SessionID, err)
 	}
 
 	viewID := "D-" + sched.ID
-	s, err := newSessionStateWithLog(reg, viewID, sched.SessionID, loadedLog, approver)
+	s, err := newSessionStateWithLog(runReg, viewID, sched.SessionID, loadedLog, approver)
 	if err != nil {
 		return fmt.Errorf("build session %s: %w", sched.SessionID, err)
 	}
@@ -67,12 +83,28 @@ func executeScheduledSessionTurn(
 	}
 	replayResumedLeases(discardSink, s.log.Events(), held)
 
+	var saveMu sync.Mutex
+	var saveErr error
 	host := &harnessHost{
-		reg:      reg,
-		sessions: map[string]*tuiSession{viewID: s},
-		store:    store,
-		storeDir: sessionsDir(),
-		sinks:    func(string) ui.Sink { return discardSink },
+		reg:         runReg,
+		sessions:    map[string]*tuiSession{viewID: s},
+		store:       runStore,
+		storeDir:    sessionsDir(),
+		sinks:       func(string) ui.Sink { return discardSink },
+		initialOpts: tuiOptions{},
+		// Nobody watches this face, so a failed save fails the schedule.
+		saveSession: func(st *session.Store, id string, log *session.Log) (session.SaveReport, error) {
+			report, err := st.Save(id, log)
+			if err != nil {
+				saveMu.Lock()
+				saveErr = err
+				saveMu.Unlock()
+			}
+			return report, err
+		},
+	}
+	if plan {
+		host.initialOpts.permissionMode = permissionModePlan
 	}
 	defer host.Flush()
 
@@ -81,6 +113,11 @@ func executeScheduledSessionTurn(
 	}
 	runErr := host.Submit(ctx, viewID, sched.Prompt)
 	host.Flush()
+	saveMu.Lock()
+	if saveErr != nil {
+		runErr = errors.Join(runErr, fmt.Errorf("the turn was not saved to session %s: %w", sched.SessionID, saveErr))
+	}
+	saveMu.Unlock()
 	if runErr != nil && notes != nil {
 		_, _ = fmt.Fprintf(notes, "manvi serve: scheduled session %s failed after %s: %v\n", sched.SessionID, time.Now().UTC().Format(time.RFC3339), runErr)
 	}

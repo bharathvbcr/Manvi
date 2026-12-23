@@ -9582,6 +9582,11 @@
                 "required": false,
                 "omitempty": true
               },
+              "permission_mode": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
               "prompt": {
                 "type": "string",
                 "required": true
@@ -9606,6 +9611,16 @@
               "updated_at": {
                 "type": "string",
                 "required": true
+              },
+              "weakened_settings": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
               },
               "work_dir": {
                 "type": "string",
@@ -9855,6 +9870,11 @@
               "required": false,
               "omitempty": true
             },
+            "permission_mode": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
             "prompt": {
               "type": "string",
               "required": true
@@ -9880,6 +9900,16 @@
               "type": "string",
               "required": true
             },
+            "weakened_settings": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
             "work_dir": {
               "type": "string",
               "required": false,
@@ -9898,6 +9928,11 @@
           "required": false,
           "omitempty": true
         },
+        "permission_mode": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "prompt": {
           "type": "string",
           "required": false,
@@ -9911,6 +9946,16 @@
         "session_id": {
           "type": "string",
           "required": true
+        },
+        "weakened_settings": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
         },
         "work_dir": {
           "type": "string",
@@ -9970,6 +10015,11 @@
                 "required": false,
                 "omitempty": true
               },
+              "permission_mode": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
               "prompt": {
                 "type": "string",
                 "required": true
@@ -9994,6 +10044,16 @@
               "updated_at": {
                 "type": "string",
                 "required": true
+              },
+              "weakened_settings": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
               },
               "work_dir": {
                 "type": "string",
@@ -10036,6 +10096,11 @@
               "required": false,
               "omitempty": true
             },
+            "permission_mode": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
             "prompt": {
               "type": "string",
               "required": true
@@ -10060,6 +10125,16 @@
             "updated_at": {
               "type": "string",
               "required": true
+            },
+            "weakened_settings": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
             },
             "work_dir": {
               "type": "string",

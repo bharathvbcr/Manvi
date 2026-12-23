@@ -272,6 +272,9 @@ func (h *harnessHost) scheduleCreateCommand(ctx context.Context, sessionID strin
 				Prompt:    prompt,
 				RunAt:     runAt.UTC().Format(time.RFC3339),
 				WorkDir:   projectRoot(),
+
+				PermissionMode:   h.scheduledMode(),
+				WeakenedSettings: weakenedSettings(h.reg),
 			}); createErr == nil {
 				created = res
 				daemonRegistered = true
@@ -286,6 +289,9 @@ func (h *harnessHost) scheduleCreateCommand(ctx context.Context, sessionID strin
 		Prompt:    prompt,
 		RunAt:     runAt.UTC().Format(time.RFC3339),
 		WorkDir:   projectRoot(),
+
+		PermissionMode:   h.scheduledMode(),
+		WeakenedSettings: weakenedSettings(h.reg),
 	}); createErr == nil {
 		created = res
 		daemonRegistered = true
@@ -300,6 +306,9 @@ func (h *harnessHost) scheduleCreateCommand(ctx context.Context, sessionID strin
 			RunAt:     runAt.UTC(),
 			Status:    session.SchedulePending,
 			WorkDir:   projectRoot(),
+
+			PermissionMode:   h.scheduledMode(),
+			WeakenedSettings: weakenedSettings(h.reg),
 		})
 		if storeErr != nil {
 			return storeErr
