@@ -49,15 +49,18 @@ func TestEditDiffWithImpactAndReuseNotes(t *testing.T) {
 			t.Fatal("ToggleFold returned false for patch_file result")
 		}
 		unfolded := strings.Join(renderAllRows(s, th, 100), "\n")
-		diffIdx := strings.Index(unfolded, "diff ui/reader.go")
+		if strings.Contains(unfolded, "diff ui/reader.go") {
+			t.Fatalf("unfolded transcript should not repeat diff header:\n%s", unfolded)
+		}
+		headIdx := strings.Index(unfolded, "Edited ui/reader.go  +1  -1")
 		oldIdx := strings.Index(unfolded, "- oldVal := 1")
 		newIdx := strings.Index(unfolded, "+ newVal := 2")
 		confirmIdx := strings.Index(unfolded, "patched ui/reader.go (12 bytes)")
 		impactIdx := strings.Index(unfolded, "impact: 2 callers in ui/tui/entry.go")
-		if diffIdx < 0 || oldIdx < 0 || newIdx < 0 || confirmIdx < 0 || impactIdx < 0 {
+		if headIdx < 0 || oldIdx < 0 || newIdx < 0 || confirmIdx < 0 || impactIdx < 0 {
 			t.Fatalf("missing expected diff or note content in unfolded output:\n%s", unfolded)
 		}
-		if !(diffIdx < oldIdx && oldIdx < newIdx && newIdx < confirmIdx && confirmIdx < impactIdx) {
+		if !(headIdx < oldIdx && oldIdx < newIdx && newIdx < confirmIdx && confirmIdx < impactIdx) {
 			t.Fatalf("diff must appear above raw confirmation and impact note:\n%s", unfolded)
 		}
 	})
@@ -85,14 +88,17 @@ func TestEditDiffWithImpactAndReuseNotes(t *testing.T) {
 			t.Fatal("ToggleFold returned false for write_file result")
 		}
 		unfolded := strings.Join(renderAllRows(s, th, 100), "\n")
-		diffIdx := strings.Index(unfolded, "diff ui/helper.go")
+		if strings.Contains(unfolded, "diff ui/helper.go") {
+			t.Fatalf("unfolded transcript should not repeat diff header:\n%s", unfolded)
+		}
+		headIdx := strings.Index(unfolded, "Wrote ui/helper.go  +3")
 		addIdx := strings.Index(unfolded, "+ func Helper() {}")
 		wroteIdx := strings.Index(unfolded, "wrote ui/helper.go (29 bytes)")
 		reuseIdx := strings.Index(unfolded, "reuse: similar helper exists in ui/util.go")
-		if diffIdx < 0 || addIdx < 0 || wroteIdx < 0 || reuseIdx < 0 {
+		if headIdx < 0 || addIdx < 0 || wroteIdx < 0 || reuseIdx < 0 {
 			t.Fatalf("missing expected diff or reuse note in unfolded output:\n%s", unfolded)
 		}
-		if !(diffIdx < addIdx && addIdx < wroteIdx && wroteIdx < reuseIdx) {
+		if !(headIdx < addIdx && addIdx < wroteIdx && wroteIdx < reuseIdx) {
 			t.Fatalf("diff must appear above raw tool text and reuse note:\n%s", unfolded)
 		}
 	})
@@ -167,7 +173,10 @@ func TestEditDiffUnderInterveningDecisionsVisibleResult(t *testing.T) {
 			if strings.Count(all, "Edited a.go") != 1 {
 				t.Fatalf("call header was duplicated in transcript:\n%s", all)
 			}
-			for _, want := range []string{"diff a.go", "- before", "+ after", "patched a.go (6 bytes)", "G-7"} {
+			if strings.Contains(all, "diff a.go") {
+				t.Fatalf("unfolded transcript should not repeat diff header:\n%s", all)
+			}
+			for _, want := range []string{"- before", "+ after", "patched a.go (6 bytes)", "G-7"} {
 				if !strings.Contains(all, want) {
 					t.Fatalf("missing %q in unfolded transcript:\n%s", want, all)
 				}
@@ -211,7 +220,10 @@ func TestEditDiffUnderInterveningDecisionsVisibleResult(t *testing.T) {
 			if strings.Count(all, "Wrote b.go") != 1 {
 				t.Fatalf("call header was duplicated in transcript:\n%s", all)
 			}
-			for _, want := range []string{"diff b.go", "+ package b", "wrote b.go (10 bytes)", "impact: 1 caller in main.go"} {
+			if strings.Contains(all, "diff b.go") {
+				t.Fatalf("unfolded transcript should not repeat diff header:\n%s", all)
+			}
+			for _, want := range []string{"+ package b", "wrote b.go (10 bytes)", "impact: 1 caller in main.go"} {
 				if !strings.Contains(all, want) {
 					t.Fatalf("missing %q in unfolded transcript:\n%s", want, all)
 				}
@@ -288,7 +300,10 @@ func TestEditDiffUnderInterveningDecisionsAbsorbedResult(t *testing.T) {
 				t.Fatal("ToggleFold returned false on foldable KindToolStart")
 			}
 			unfolded := strings.Join(renderAllRows(s, th, 100), "\n")
-			for _, want := range []string{tc.header, "diff ", tc.diffHit} {
+			if strings.Contains(unfolded, "─ diff ") {
+				t.Fatalf("unfolded KindToolStart should not repeat diff header:\n%s", unfolded)
+			}
+			for _, want := range []string{tc.header, th.Glyphs().VBar + " ", tc.diffHit} {
 				if !strings.Contains(unfolded, want) {
 					t.Fatalf("unfolded KindToolStart missing %q:\n%s", want, unfolded)
 				}
@@ -473,9 +488,12 @@ func TestResumedSessionReplayRendersEditDiffs(t *testing.T) {
 	s.ToggleFold()
 
 	all := strings.Join(renderAllRows(s, th, 100), "\n")
+	if strings.Contains(all, "diff a.go") || strings.Contains(all, "diff b.go") {
+		t.Fatalf("replayed transcript should not repeat diff headers:\n%s", all)
+	}
 	for _, want := range []string{
-		"diff a.go", "- old1", "+ new1",
-		"diff b.go", "+ package b", "impact: 0 callers",
+		"Edited a.go", "- old1", "+ new1",
+		"Wrote b.go", "+ package b", "impact: 0 callers",
 	} {
 		if !strings.Contains(all, want) {
 			t.Fatalf("replayed transcript missing %q:\n%s", want, all)

@@ -54,9 +54,11 @@ const (
 	CmdCopyMenu
 	CmdSuggestions
 	CmdCopySuggestion
+	CmdCommands
 	CmdSearch
 	CmdFindNext
 	CmdFindPrev
+	CmdOpenFile
 
 	// Inspector drawer.
 	CmdInspectorNextTab
@@ -152,6 +154,7 @@ var bindings = []Binding{
 	{Keys: []string{"pgup"}, Cmd: CmdPageUp, Ctx: CtxApproval, Label: "scroll card up"},
 	{Keys: []string{"pgdn"}, Cmd: CmdPageDown, Ctx: CtxApproval, Label: "scroll card down"},
 	{Keys: []string{"v"}, Cmd: CmdToggleApprovalDiff, Ctx: CtxApproval, Label: "expand diff"},
+	{Keys: []string{"alt+x"}, Cmd: CmdCommands, Ctx: CtxApproval, Label: "shell commands"},
 	{Keys: []string{"enter"}, Cmd: CmdAccept, Ctx: CtxApproval, Label: "confirm"},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxApproval, Label: "deny"},
 
@@ -188,6 +191,8 @@ var bindings = []Binding{
 	{Keys: []string{"alt+c"}, Cmd: CmdCopySuggestion, Ctx: CtxScrollback, Label: "copy suggested command"},
 	{Keys: []string{"alt+r"}, Cmd: CmdSuggestions, Ctx: CtxPrompt, Label: "suggested commands"},
 	{Keys: []string{"alt+r"}, Cmd: CmdSuggestions, Ctx: CtxScrollback, Label: "suggested commands"},
+	{Keys: []string{"alt+x"}, Cmd: CmdCommands, Ctx: CtxPrompt, Label: "shell commands"},
+	{Keys: []string{"alt+x"}, Cmd: CmdCommands, Ctx: CtxScrollback, Label: "shell commands"},
 
 	// Scrollback.
 	{Keys: []string{"up", "k"}, Cmd: CmdSelectPrev, Ctx: CtxScrollback, Label: "prev entry", Hint: true},
@@ -208,6 +213,7 @@ var bindings = []Binding{
 	{Keys: []string{"R"}, Cmd: CmdExpandAll, Ctx: CtxScrollback, Label: "expand all"},
 	{Keys: []string{"y"}, Cmd: CmdCopy, Ctx: CtxScrollback, Label: "copy", Hint: true},
 	{Keys: []string{"Y"}, Cmd: CmdCopyMenu, Ctx: CtxScrollback, Label: "copy menu"},
+	{Keys: []string{"o"}, Cmd: CmdOpenFile, Ctx: CtxScrollback, Label: "open file"},
 	{Keys: []string{"i"}, Cmd: CmdToggleInspector, Ctx: CtxScrollback, Label: "inspector"},
 	{Keys: []string{"v"}, Cmd: CmdToggleTranscriptVerbosity, Ctx: CtxScrollback, Label: "verbose notices"},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxScrollback, Label: "back to prompt"},
@@ -222,6 +228,7 @@ var bindings = []Binding{
 	{Keys: []string{"left", "h"}, Cmd: CmdInspectorStepPrev, Ctx: CtxInspector, Label: "prev step"},
 	{Keys: []string{"right", "l"}, Cmd: CmdInspectorStepNext, Ctx: CtxInspector, Label: "next step"},
 	{Keys: []string{"e", "enter"}, Cmd: CmdToggleFold, Ctx: CtxInspector, Label: "fold", Hint: true},
+	{Keys: []string{"v"}, Cmd: CmdOpenFile, Ctx: CtxInspector, Label: "view file"},
 	{Keys: []string{"y"}, Cmd: CmdCopy, Ctx: CtxInspector, Label: "copy", Hint: true},
 	{Keys: []string{"esc"}, Cmd: CmdDismiss, Ctx: CtxInspector, Label: "back to prompt", Hint: true},
 
@@ -380,7 +387,11 @@ func (a *App) rune(t ActionRune) []Effect {
 		for _, r := range t.Runes {
 			p.Insert(r)
 		}
-		if a.overlay != nil && a.overlay.Searchable {
+		if a.overlay != nil && a.overlay.Kind == OverlayFileView {
+			if fv := a.overlay.FileView(); fv != nil && fv.mode == fileViewSearch {
+				fv.UpdateSearch(p.Value())
+			}
+		} else if a.overlay != nil && a.overlay.Searchable {
 			a.overlay.Refilter()
 		} else {
 			a.refreshCompletion()
@@ -399,6 +410,9 @@ func (a *App) rune(t ActionRune) []Effect {
 }
 
 func (a *App) key(binding string) []Effect {
+	if a.overlay != nil && a.overlay.Kind == OverlayFileView {
+		return a.fileViewKey(binding)
+	}
 	ctx := a.Context()
 
 	// Digits pick an approval option directly, which is the fastest safe answer
@@ -497,6 +511,9 @@ func (a *App) key(binding string) []Effect {
 			return a.complete()
 		}
 		return fx
+	case CmdCommands:
+		a.openCommands(a.Current())
+		return nil
 	case CmdCopyMenu:
 		if v := a.Current(); v != nil {
 			if ov := CopyOverlay(v); ov != nil {
@@ -617,21 +634,30 @@ func (a *App) key(binding string) []Effect {
 		return a.clearDraft()
 	case CmdClearQueue:
 		return a.clearQueue()
+	case CmdOpenFile:
+		v := a.Current()
+		if v == nil {
+			return nil
+		}
+		if ctx == CtxInspector {
+			return a.openFromInspector(v)
+		}
+		if ctx == CtxScrollback {
+			return a.openFromScrollback(v)
+		}
+		return nil
 	case CmdCopy:
 		if v := a.Current(); v != nil {
 			if ctx == CtxInspector && v.Inspector != nil {
 				if label, text := v.Inspector.CopyContent(v); text != "" {
-					a.setNotice("copied "+label+" ("+itoa(len(text))+" bytes)", StatusInfo)
-					return []Effect{EffectCopy{Text: text}}
+					return []Effect{EffectCopy{Text: text, Label: label}}
 				}
 				return nil
 			}
 			if drag := v.Scroll.DragSelectedText(); drag != "" {
-				a.setNotice("copied selection ("+itoa(len(drag))+" bytes)", StatusInfo)
-				return []Effect{EffectCopy{Text: drag}}
+				return []Effect{EffectCopy{Text: drag, Label: "selection"}}
 			}
 			if text := v.Scroll.SelectedText(); text != "" {
-				a.setNotice("copied "+itoa(len(text))+" bytes", StatusInfo)
 				return []Effect{EffectCopy{Text: text}}
 			}
 		}
@@ -921,8 +947,20 @@ func (a *App) complete() []Effect {
 			return nil
 		}
 		a.overlay = nil
-		a.setNotice("Copying command", StatusInfo)
-		return []Effect{EffectCopy{Text: item.Value}}
+		return []Effect{EffectCopy{Text: item.Value, Label: "command"}}
+	}
+	if a.overlay.Kind == OverlayCommands {
+		if v := a.Current(); v == nil || v.Approval() != nil {
+			a.setNotice("Cannot draft while approval is active — Enter copies", StatusWarn)
+			return nil
+		}
+		item, ok := a.overlay.Selected()
+		if !ok {
+			return nil
+		}
+		a.overlay = nil
+		a.draftSuggestion(item.Value)
+		return nil
 	}
 	return a.acceptOverlay()
 }

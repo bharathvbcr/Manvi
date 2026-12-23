@@ -431,11 +431,18 @@ func staticKeys(sec map[string]string) (Keys, bool, error) {
 
 // path resolves an explicit option, then the environment override, then the
 // default under ~/.aws. It is absolute, because the CLI that is handed it runs in
-// another folder.
+// another folder. A leading ~ is the home directory, as the AWS CLI reads it.
 func (s *Source) path(explicit, env, base string) (string, error) {
 	for _, v := range []string{explicit, strings.TrimSpace(os.Getenv(env))} {
 		if v == "" {
 			continue
+		}
+		if v == "~" || strings.HasPrefix(v, "~/") || strings.HasPrefix(v, "~"+string(filepath.Separator)) {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return "", s.errorf("locate %s: %w", v, err)
+			}
+			v = filepath.Join(home, v[1:])
 		}
 		abs, err := filepath.Abs(v)
 		if err != nil {
@@ -508,6 +515,38 @@ func parseExpiry(v string) (time.Time, error) {
 // only when there is no AWS CLI, so one that is refused is not reported missing.
 var LookCLI = exec.LookPath
 
+// KeepPath reports whether the AWS CLI may be handed this absolute path to find
+// programs through: a PATH entry, or a version manager's folder or settings file. A
+// host that runs an agent replaces it along with LookCLI.
+var KeepPath = func(string) bool { return true }
+
+// keepFolder is KeepPath with a relative or empty path always left out, since the
+// CLI runs in another folder.
+func keepFolder(dir string) bool { return filepath.IsAbs(dir) && KeepPath(dir) }
+
+// childPATH is PATH for the AWS CLI: the entries keepFolder keeps.
+func childPATH() string {
+	var kept []string
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if keepFolder(dir) {
+			kept = append(kept, dir)
+		}
+	}
+	return strings.Join(kept, string(os.PathListSeparator))
+}
+
+// aboutSignIn reports whether the CLI's own reason is about the SSO sign-in, the
+// one failure signing in again can fix.
+func aboutSignIn(reason string) bool {
+	reason = strings.ToLower(reason)
+	for _, word := range []string{"sso", "token", "expired"} {
+		if strings.Contains(reason, word) {
+			return true
+		}
+	}
+	return false
+}
+
 // cli resolves the AWS CLI executable.
 func (s *Source) cli() (string, error) {
 	look, name := exec.LookPath, s.opts.CLI
@@ -548,15 +587,22 @@ func (s *Source) fetchSSO(ctx context.Context) (Keys, error) {
 	ctx, cancel := context.WithTimeout(ctx, cliTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, bin, "configure", "export-credentials", "--profile", s.profile, "--format", "process")
-	// The operator's own tool acting for the operator: this process's
-	// environment without provider keys, reading the same files this Source
-	// read.
-	//
-	// It runs in the root folder. A version manager standing in for aws reads
-	// settings from the current folder and those above it, and Manvi's current
-	// folder is a repository's.
+	// It runs in the root folder, with a short list of variables. A version manager
+	// standing in for aws reads settings from the current folder and those above
+	// it, and Manvi's current folder is a repository's.
 	cmd.Dir = filepath.VolumeName(bin) + string(filepath.Separator)
-	cmd.Env = append(childenv.Inherit(), "AWS_CONFIG_FILE="+configPath, "AWS_SHARED_CREDENTIALS_FILE="+keysPath, "PWD="+cmd.Dir)
+	env := []string{"AWS_CONFIG_FILE=" + configPath, "AWS_SHARED_CREDENTIALS_FILE=" + keysPath, "AWS_PAGER=", "PWD=" + cmd.Dir, "PATH=" + childPATH()}
+	for _, name := range []string{"AWS_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "SSL_CERT_FILE", "SSL_CERT_DIR"} {
+		if os.Getenv(name) == "" {
+			continue
+		}
+		ca, err := s.path("", name, "")
+		if err != nil {
+			return Keys{}, err
+		}
+		env = append(env, name+"="+ca)
+	}
+	cmd.Env = childenv.AWSCLI(keepFolder, env...)
 	stdout := &cappedBuffer{limit: maxCLIOutput}
 	stderr := &cappedBuffer{limit: maxCLIStderr}
 	cmd.Stdout, cmd.Stderr = stdout, stderr
@@ -574,6 +620,9 @@ func (s *Source) fetchSSO(ctx context.Context) (Keys, error) {
 		reason := strings.Join(strings.Fields(stderr.String()), " ")
 		if reason == "" {
 			reason = err.Error()
+		}
+		if !aboutSignIn(reason) {
+			return Keys{}, s.errorf("the AWS CLI at %s could not export keys (%s); it was run in %s, where no project's settings or tool versions apply", bin, reason, cmd.Dir)
 		}
 		return Keys{}, s.errorf("the AWS CLI could not export keys (%s); if the sign-in session has ended, run `aws sso login --profile %s`", reason, s.profile)
 	}

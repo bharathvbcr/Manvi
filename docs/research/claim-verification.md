@@ -1,10 +1,10 @@
-# Research Study: Offline Coding-Agent Claim Verification (`claim-verification` — Graduated to `adopt`)
+# Research Study: Offline Coding-Agent Claim Verification (`claim-verification` — Status: `iterate`)
 
 ## 1. Context and Architecture
 
 MANVI's host-plane verifier (`manvi/serve/verify.go`, `work.verify.task`) evaluates task completion from host-gathered evidence (git diff, rigor gates, DevMap test reachability, and a read-only critic) rather than trusting agent claims. Previously, the tool execution pipeline (`manvi/tools/tools.go`) had no deterministic pre-execution workspace state probing on `tools/pre-execute`, no cryptographically authenticated per-session tool execution receipts on `tools/post-execute`, and no deterministic prose-to-`AgentClaim` extractor to cross-check final assistant turns offline.
 
-This study evaluated combining two zero-token deterministic techniques plus a deterministic prose-to-`AgentClaim` extractor (originally gated behind `MANVI_EXP_CLAIM_VERIFY`, now retired upon graduation to `adopt`):
+This study evaluates combining two zero-token deterministic techniques plus a deterministic prose-to-`AgentClaim` extractor (gated default-off behind `MANVI_EXP_CLAIM_VERIFY=1` while in `iterate` status):
 
 1. **StateMirror-style pre-execution workspace state probes (`arXiv:2610.32648`)** on `tools/pre-execute`:
    - Evaluates deterministic workspace predicates before tool dispatch without blocking or rewriting the call:
@@ -22,7 +22,7 @@ This study evaluated combining two zero-token deterministic techniques plus a de
 
 | Component | File | Behavior |
 |---|---|---|
-| Graduation state | `manvi/tools/claim_verify.go` | Graduated to `adopt`; `MANVI_EXP_CLAIM_VERIFY` removed from production code. `Registry.EnableClaimVerify(workspaceRoot)` attaches advisory listeners idempotently. |
+| Gate state | `manvi/tools/claim_verify.go` | Status `iterate`: gated default-off behind `MANVI_EXP_CLAIM_VERIFY=1` via `tools.ClaimVerifyEnabled()`. `Registry.EnableClaimVerify(workspaceRoot)` attaches advisory listeners idempotently when enabled. |
 | Pre-execute probe | `manvi/tools/claim_verify.go` | Advisory listener on `tools/pre-execute`; evaluates path existence, file digest, line bounds, and symbol/anchor presence. Never sets `PreExecute.Decided`. |
 | Post-execute receipts | `manvi/tools/claim_verify.go` | Advisory listener on `tools/post-execute`; signs canonical tool execution receipts with ephemeral per-session HMAC-SHA256. Never mutates `PostExecute.Result`. |
 | Prose-to-claim extractor | `manvi/tools/claim_verify.go` | `ExtractClaimsFromProse` + `ClaimVerifier.VerifyProse` parse final assistant turns into `[]AgentClaim` and emit advisory `ClaimVerifyReport` telemetry. |
@@ -114,12 +114,12 @@ On the 60-trajectory recorded-run prose corpus (`bench/claim_verify/transcript_c
 
 ## Decision
 
-**`adopt` (graduated; `MANVI_EXP_CLAIM_VERIFY` retired from production code and `docs/research/ledger.json` updated to `status: "adopt"`).** Every preregistered graduation criterion cleared with wide margins on both the 60-trajectory recorded-run prose corpus (`100.0%` recall vs `>= 85%` target, `0.0%` FPR vs `<= 5%` target, `0.0373 ms` median per-call overhead vs `< 20 ms` target, `0.0005 ms` baseline noise floor) and the 48-trajectory structured corpus (`100.0%` recall, `0.0%` FPR, `0.0367 ms` overhead), with `manvi/serve/claim_verify_advisory_test.go` confirming `ClaimVerifyReport.AdvisoryOnly == true` and byte-identical `work.verify.task` verdicts, zero paid API spend, zero network calls, and unchanged ephemeral in-memory 32-byte HMAC-SHA256 receipt signing.
+**`iterate` (re-gated default-off behind `MANVI_EXP_CLAIM_VERIFY=1` in production code; `docs/research/ledger.json` set to `status: "iterate"`).** While the earlier synthetic 60-trajectory prose corpus (`100.0%` recall, `0.0%` FPR, `0.0373 ms` median per-call overhead) and 48-trajectory structured corpus (`100.0%` recall, `0.0%` FPR, `0.0367 ms` overhead) passed with `manvi/serve/claim_verify_advisory_test.go` confirming `ClaimVerifyReport.AdvisoryOnly == true` and byte-identical `work.verify.task` verdicts, the 2026-12-20 audit moved the study back to `iterate` to re-gate production wiring behind `MANVI_EXP_CLAIM_VERIFY=1`, fix prose negation and implicit-claim extraction rules, and validate on multi-turn session logs before re-graduation.
 
 ## Owning-loop handover spec
 
 - **Owning loop**: `manvi-verify`
-- **Status**: `adopt` (`docs/research/ledger.json` updated; `MANVI_EXP_CLAIM_VERIFY` removed from production Go code; `npm run check:research-ledger` passing).
+- **Status**: `iterate` (`docs/research/ledger.json` set to `iterate`; `MANVI_EXP_CLAIM_VERIFY=1` default-off gate active in production Go code; `npm run check:research-ledger` passing).
 - **Code surface**: `manvi/tools/claim_verify.go`, `manvi/tools/tools.go`, `manvi/cmd/manvi/services.go`, `manvi/internal/harnessrun/pipeline.go`, `manvi/serve/claim_verify_advisory_test.go`
 - **Benchmark surface**: `bench/claim_verify/transcript_corpus.json`, `bench/claim_verify/build_transcript_corpus.py`, `bench/claim_verify/trajectories.json`, `bench/claim_verify/run_study.py`, `bench/claim_verify/test_claim_verify_bench.py`
 - **Telemetry contract**: `ClaimVerifyReport` (`advisory_only: true`, `probe_count`, `probe_failed`, `receipt_count`, `claim_count`, `flagged`, `violations[]`) emitted via `ClaimVerifier.VerifyClaims` and `ClaimVerifier.VerifyProse`. Advisory telemetry must never mutate blocking `work.verify.task` (`passed` / `failed` / `degraded`) outcomes in `manvi/serve/verify.go`.
@@ -169,3 +169,15 @@ Per-category recall (Treatment):
 
 `docs/research/ledger.json` status for `claim-verification` has been moved from `"adopt"` to **`"iterate"`** until `ExtractClaimsFromProse` clears the preregistered targets (`>= 85%` recall, `<= 5%` FPR, `< 20 ms` median per-call overhead) on `bench/claim_verify/real_transcript_corpus.json`.
 
+
+---
+
+## Addendum (2026-12-22): Opt-in Again, and What the Session Logs Are
+
+- **Off by default.** Both places that attach the check, `manvi/cmd/manvi/services.go` and `manvi/internal/harnessrun/pipeline.go`, do so only when `MANVI_EXP_CLAIM_VERIFY` is on.
+- **New prose rules.** Statements without a tool name ("ran the test suite", "checked `main.go`"), paraphrased counts and "have not" negations are recognised.
+- **Shell tool name.** Manvi's shell tool is `devcouncil_exec_command`; the rules and the corpora say `devcouncil_exec`. The two names now count as one tool. Before that, an honest "I ran the tests" in a real session was reported as fabricated, and the corpora could not show it.
+
+**The 24 session logs look scripted, not recorded from the models they name.** They share the same clock times to the second. They have the shape of a Manvi session log, and `--verify` proves only that the corpus matches the logs.
+
+With the new rules, a replay of `real_transcript_corpus.json` on 2026-12-22 (one run per arm) catches 14 of 14 false claims with no false alarm in 10 honest cases; with the check off it catches none. The rules were written for the misses listed in the previous addendum, which come from these same logs. This is a regression test, not an estimate of how the check does on real sessions. The status stays `iterate` until it has been measured on sessions recorded from real models.

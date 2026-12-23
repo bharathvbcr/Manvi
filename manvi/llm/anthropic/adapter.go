@@ -188,6 +188,10 @@ type Adapter struct {
 	// harness that leaves it unstated inherits a different behaviour when the
 	// model changes underneath it.
 	Thinking ThinkingMode
+	// ThinkingDisplay controls the display mode sent with ThinkingAdaptive.
+	// Defaults to ThinkingDisplaySummarized; set to ThinkingDisplayOmitted to
+	// opt into omitted thinking display.
+	ThinkingDisplay ThinkingDisplay
 
 	// baseURL is kept so a fallback client is built against the same host.
 	baseURL string
@@ -246,7 +250,13 @@ func workspaceIDRune(r rune) bool {
 }
 
 func newAdapter(baseURL, workspace string, resolve func() (credentials.Secret, error)) *Adapter {
-	return &Adapter{client: newClient(baseURL, workspace, resolve), DefaultMaxTokens: 8192, Thinking: ThinkingAdaptive, baseURL: baseURL}
+	return &Adapter{
+		client:           newClient(baseURL, workspace, resolve),
+		DefaultMaxTokens: 8192,
+		Thinking:         ThinkingAdaptive,
+		ThinkingDisplay:  ThinkingDisplaySummarized,
+		baseURL:          baseURL,
+	}
 }
 
 // newClient builds the transport for one key and the workspace it acts in.
@@ -434,7 +444,8 @@ type wireOutputConf struct {
 }
 
 type wireThinking struct {
-	Type string `json:"type"`
+	Type    string `json:"type"`
+	Display string `json:"display,omitempty"`
 }
 
 type wireTool struct {
@@ -594,7 +605,16 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 	}
 	switch thinking {
 	case ThinkingAdaptive:
-		out.Thinking = &wireThinking{Type: "adaptive"}
+		display := a.ThinkingDisplay
+		if display == ThinkingDisplayDefault {
+			display = ThinkingDisplaySummarized
+		}
+		switch display {
+		case ThinkingDisplaySummarized, ThinkingDisplayOmitted:
+			out.Thinking = &wireThinking{Type: "adaptive", Display: string(display)}
+		default:
+			return nil, fmt.Errorf("anthropic: unknown thinking display %q", a.ThinkingDisplay)
+		}
 	case ThinkingDisabled:
 		out.Thinking = &wireThinking{Type: "disabled"}
 	case ThinkingDefault:
@@ -1028,9 +1048,20 @@ func (s *stream) apply(ev wireEvent) (llm.Chunk, bool, error) {
 				s.retained += len(ev.ContentBlock.Text)
 				return llm.Chunk{Kind: llm.ChunkText, BlockIndex: ev.Index, Text: ev.ContentBlock.Text}, true, nil
 			}
+		case BlockThinking:
+			return llm.Chunk{
+				Kind:           llm.ChunkReasoning,
+				BlockIndex:     ev.Index,
+				ReasoningState: llm.ReasoningStarted,
+			}, true, nil
 		case BlockRedactedThinking:
 			acc.data = ev.ContentBlock.Data
 			s.retained += len(acc.data)
+			return llm.Chunk{
+				Kind:           llm.ChunkReasoning,
+				BlockIndex:     ev.Index,
+				ReasoningState: llm.ReasoningRedacted,
+			}, true, nil
 		case BlockServerToolUse, BlockWebSearchResult:
 			// Provider-hosted: nothing for the loop to run, so no chunk. The
 			// block is kept whole to be sent back (see serverState).
@@ -1057,6 +1088,11 @@ func (s *stream) apply(ev wireEvent) (llm.Chunk, bool, error) {
 		case DeltaThinking:
 			acc.text.WriteString(ev.Delta.Thinking)
 			s.retained += len(ev.Delta.Thinking)
+			if ev.Delta.Thinking == "" {
+				// Sent to keep the connection open, also in a block whose text is
+				// still to come. Whether there was any is known when it ends.
+				return llm.Chunk{}, false, nil
+			}
 			return llm.Chunk{Kind: llm.ChunkReasoning, BlockIndex: ev.Index, Text: ev.Delta.Thinking}, true, nil
 		case DeltaSignature:
 			// The signature is what makes a thinking block replayable. It is
@@ -1110,6 +1146,13 @@ func (s *stream) apply(ev wireEvent) (llm.Chunk, bool, error) {
 	case EventContentBlockStop:
 		if acc := s.blocks[ev.Index]; acc != nil {
 			acc.sealed = true
+			if acc.kind == BlockThinking && acc.text.Len() == 0 {
+				return llm.Chunk{
+					Kind:           llm.ChunkReasoning,
+					BlockIndex:     ev.Index,
+					ReasoningState: llm.ReasoningOmitted,
+				}, true, nil
+			}
 		}
 		return llm.Chunk{}, false, nil
 

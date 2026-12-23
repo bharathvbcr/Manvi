@@ -92,12 +92,135 @@ func suggestionItems(e *Entry) []Item {
 }
 
 func commandsFromBlocks(blocks []codeBlock) []Item {
-	var items []Item
 	budget := 128 << 10
+	items, overflow := commandsFromBlocksBudgeted(blocks, &budget, maxSuggestions)
+	if overflow {
+		return nil
+	}
+	return items
+}
+
+// fenceLangToken extracts the leading lowercase language token from a fenced
+// code block's info string (e.g. `bash title="deploy"` -> `bash`).
+func fenceLangToken(info string) string {
+	info = strings.TrimSpace(info)
+	if i := strings.IndexAny(info, " \t"); i >= 0 {
+		info = info[:i]
+	}
+	return strings.ToLower(info)
+}
+
+// heredocDelimiter returns the delimiter word if line opens a heredoc
+// (`<<EOF`, `<<'EOF'`, `<<"EOF"`, `<<-EOF`), ignoring here-strings (`<<<`).
+func heredocDelimiter(line string) (delim string, stripTabs bool) {
+	for i := 0; i < len(line); i++ {
+		if line[i] != '<' {
+			continue
+		}
+		if i+1 >= len(line) || line[i+1] != '<' {
+			continue
+		}
+		// Ignore here-strings (`<<<`).
+		if i+2 < len(line) && line[i+2] == '<' {
+			for i < len(line) && line[i] == '<' {
+				i++
+			}
+			continue
+		}
+		j := i + 2
+		if j < len(line) && line[j] == '-' {
+			stripTabs = true
+			j++
+		}
+		for j < len(line) && (line[j] == ' ' || line[j] == '\t') {
+			j++
+		}
+		if j >= len(line) {
+			return "", false
+		}
+		switch line[j] {
+		case '\'', '"':
+			quote := line[j]
+			j++
+			start := j
+			for j < len(line) && line[j] != quote {
+				j++
+			}
+			if j > start && j < len(line) {
+				return line[start:j], stripTabs
+			}
+		case '\\':
+			j++
+			start := j
+			for j < len(line) && !strings.ContainsRune(" \t;&|<>()", rune(line[j])) {
+				j++
+			}
+			if j > start {
+				return line[start:j], stripTabs
+			}
+		default:
+			start := j
+			for j < len(line) && !strings.ContainsRune(" \t;&|<>()'\"", rune(line[j])) {
+				j++
+			}
+			if j > start {
+				return line[start:j], stripTabs
+			}
+		}
+		return "", false
+	}
+	return "", false
+}
+
+// stripShellPrompts removes leading "$ " prompts (and "# " root prompts when
+// stripRoot is true) from command lines while leaving heredoc bodies and shell
+// variables ($HOME, ${VAR}, $(cmd)) intact.
+func stripShellPrompts(code string, stripRoot bool) string {
+	lines := strings.Split(code, "\n")
+	var heredocDelim string
+	var heredocStripTabs bool
+	changed := false
+	for i, line := range lines {
+		if heredocDelim != "" {
+			check := line
+			if heredocStripTabs {
+				check = strings.TrimLeft(check, "\t")
+			}
+			if check == heredocDelim {
+				heredocDelim = ""
+				heredocStripTabs = false
+			}
+			continue
+		}
+		trimmed := strings.TrimLeft(line, " \t")
+		if rest, ok := strings.CutPrefix(trimmed, "$ "); ok {
+			lines[i] = rest
+			changed = true
+		} else if stripRoot {
+			if rest, ok := strings.CutPrefix(trimmed, "# "); ok {
+				lines[i] = rest
+				changed = true
+			}
+		}
+		if delim, stripTabs := heredocDelimiter(lines[i]); delim != "" {
+			heredocDelim = delim
+			heredocStripTabs = stripTabs
+		}
+	}
+	if !changed {
+		return code
+	}
+	return strings.Join(lines, "\n")
+}
+
+func commandsFromBlocksBudgeted(blocks []codeBlock, budget *int, limit int) (items []Item, overflow bool) {
 	for _, block := range blocks {
 		lang := syntax.LangBash
-		switch block.Lang {
+		stripRoot := false
+		switch fenceLangToken(block.Lang) {
 		case "bash", "shell":
+		case "console", "shell-session":
+			stripRoot = true
 		case "sh":
 			lang = syntax.LangPOSIX
 		case "zsh":
@@ -105,14 +228,17 @@ func commandsFromBlocks(blocks []codeBlock) []Item {
 		default:
 			continue
 		}
-		budget -= len(block.Code)
-		if budget < 0 {
-			return nil
+		*budget -= len(block.Code)
+		if *budget < 0 {
+			return items, true
 		}
 		code := strings.ReplaceAll(block.Code, "\r\n", "\n")
 		if len(code) > 32<<10 || !utf8.ValidString(code) || render.StripFormatRunes(code) != code ||
 			strings.ContainsFunc(code, func(r rune) bool { return r != '\n' && r != '\t' && unicode.IsControl(r) }) {
 			continue
+		}
+		if block.Index > 0 {
+			code = stripShellPrompts(code, stripRoot)
 		}
 		file, err := syntax.NewParser(syntax.Variant(lang)).Parse(strings.NewReader(code), "")
 		if err != nil {
@@ -120,8 +246,8 @@ func commandsFromBlocks(blocks []codeBlock) []Item {
 		}
 		if block.Index == 0 {
 			if item, ok := sshItem(file, code); ok {
-				if len(items) >= maxSuggestions {
-					return nil
+				if len(items) >= limit {
+					return items, true
 				}
 				items = append(items, item)
 			}
@@ -140,15 +266,15 @@ func commandsFromBlocks(blocks []codeBlock) []Item {
 				break
 			}
 		}
-		if len(items) >= maxSuggestions {
-			return nil
+		if len(items) >= limit {
+			return items, true
 		}
 		if grouped {
 			items = append(items, commandItem(code))
 			continue
 		}
-		if len(file.Stmts) > maxSuggestions-len(items) {
-			return nil
+		if len(file.Stmts) > limit-len(items) {
+			return items, true
 		}
 		for _, stmt := range file.Stmts {
 			start, end := stmt.Pos().Offset(), stmt.End().Offset()
@@ -158,7 +284,7 @@ func commandsFromBlocks(blocks []codeBlock) []Item {
 			items = append(items, commandItem(code[start:end]))
 		}
 	}
-	return items
+	return items, false
 }
 
 // In prose require one complete invocation with an explicit user@host.
@@ -228,7 +354,12 @@ func (o *Overlay) commandPreviewHeight(width int) int {
 	if !ok {
 		return 0
 	}
-	if item.Label == item.Value && render.StringWidth(item.Label) <= width-5 {
+	shown, room := item.Label, width-5
+	if o.Kind == OverlayCommands {
+		// The command is the row's detail, after the source tag's column.
+		shown, room = item.Detail, room-commandTagAlign-2
+	}
+	if shown == item.Value && render.StringWidth(shown) <= room {
 		return 0
 	}
 	return min(noteRows, len(render.WrapText(item.Value, max(8, width-4), render.Style{})))

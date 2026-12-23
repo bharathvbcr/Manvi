@@ -1250,7 +1250,7 @@ func buildContainerRunArgsForOS(kind ContainerRuntimeKind, spec ContainerSpec, e
 		}
 		bridgePath := strings.TrimSpace(spec.ProxyBridgePath)
 		if bridgePath == "" {
-			resolved, rErr := containerProxyBridgeResolver(context.Background(), runtime.GOARCH)
+			resolved, rErr := containerProxyBridgeResolver(context.Background(), runtime.GOARCH, containerAgentRoots(spec)...)
 			if rErr != nil {
 				return nil, fmt.Errorf("sandbox: container allowlist egress requires a static Linux proxy bridge binary: %w", rErr)
 			}
@@ -1804,7 +1804,7 @@ func WrapContainerCommand(ctx context.Context, spec ContainerSpec, argv []string
 			return nil, fmt.Errorf("sandbox: container allowlist egress requires a valid ProxySocketPath: %w", sErr)
 		}
 		if strings.TrimSpace(spec.ProxyBridgePath) == "" {
-			bridgePath, bErr := containerProxyBridgeResolver(ctx, runtime.GOARCH)
+			bridgePath, bErr := containerProxyBridgeResolver(ctx, runtime.GOARCH, containerAgentRoots(spec)...)
 			if bErr != nil {
 				return nil, fmt.Errorf("sandbox: container allowlist egress requires a static Linux proxy bridge binary: %w", bErr)
 			}

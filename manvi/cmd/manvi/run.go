@@ -402,6 +402,11 @@ func runHeadlessOpts(out, notes io.Writer, reg *flags.Registry, opts runOptions)
 		Role:    llm.RoleUser,
 		Content: userContent(opts.prompt, opts.images),
 	})
+	// The end of the turn releases what the face kept of the reply. A log that
+	// refused that record would leave it unwritten.
+	if face, ok := sink.(interface{ Flush() }); ok {
+		face.Flush()
+	}
 	turnEvents := log.Events()
 	if appendedFrom < len(turnEvents) {
 		turnEvents = turnEvents[appendedFrom:]
@@ -441,6 +446,7 @@ func runHeadlessOpts(out, notes io.Writer, reg *flags.Registry, opts runOptions)
 		sink.Emit(ui.Event{
 			Kind: ui.KindReport, At: time.Now().UTC(),
 			Text: n.Text, Degraded: n.Degraded,
+			QualificationKind: n.QualificationKind,
 		})
 		if len(n.Degraded) > 0 {
 			_, _ = fmt.Fprintf(notes, "manvi: %s\n", n.Text)

@@ -609,7 +609,6 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 
 	res := approvalLayout{reasonRow: -1, subjectLast: -1}
 	addBody := func(l render.Line) { res.body = append(res.body, l) }
-	blankBody := func() { res.body = append(res.body, nil) }
 	addFooter := func(l render.Line) { res.footer = append(res.footer, l) }
 	blankFooter := func() { res.footer = append(res.footer, nil) }
 
@@ -644,39 +643,23 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 	if c.Request.TaskID != "" {
 		addBody(render.Styled(padLabel("task"), muted).Append(c.Request.TaskID, strong))
 	}
-	if len(res.body) > 0 {
-		blankBody()
-	}
 	for _, l := range render.WrapText(c.Request.Reason, width, bodyStyle) {
 		addBody(l)
 	}
 
-	// Syntax-colored diff preview for file writes and edits.
+	// Syntax-colored borderless diff preview for file writes and edits.
 	if c.Request.Diff != "" {
-		blankBody()
-		diffLines := strings.Split(c.Request.Diff, "\n")
 		maxDiff := 8
 		if c.diffExpanded {
 			maxDiff = 40
 		}
-		addBody(render.Styled(g.BoxTopLeft+g.HBar+" diff preview", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}))
-		for idx, dl := range diffLines {
-			if idx >= maxDiff {
-				addBody(render.Styled(fmt.Sprintf("%s %s %d more diff lines", g.VBar, g.Ellipsis, len(diffLines)-maxDiff), muted))
-				break
-			}
-			st := muted
-			switch {
-			case strings.HasPrefix(dl, "+") && len(dl) > 1 && dl[1] != '+':
-				st = render.Style{Fg: th.Success, Bg: th.BgOverlay}
-			case strings.HasPrefix(dl, "-") && len(dl) > 1 && dl[1] != '-':
-				st = render.Style{Fg: th.Danger, Bg: th.BgOverlay}
-			case strings.HasPrefix(dl, "@@"):
-				st = render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}
-			}
-			addBody(render.Styled(g.VBar+" ", muted).Append(render.TruncateWidth(dl, width-3, g.Ellipsis), st))
+		for _, l := range renderUnifiedDiffPreview(c.Request.Diff, th, width, diffChromeOpts{
+			HeaderLabel: "diff preview",
+			Bg:          th.BgOverlay,
+			MaxLines:    maxDiff,
+		}) {
+			addBody(l)
 		}
-		addBody(render.Styled(g.BoxBottomLeft+g.HBar, muted))
 	}
 
 	// Pinned action footer: clickable choices, multi-select hint, reason
