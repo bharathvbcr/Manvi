@@ -208,6 +208,7 @@ under **Unreleased** in the same commit as the code.
 - [cli, serve] A release build takes the `aws` command for a Bedrock SSO profile only from a `PATH` directory the agent cannot write, as it already does for its other tools. The command is run in the root folder, so a version manager standing in for `aws` does not read the project's settings.
 - [waylode, serve] The files and folders in a `host_argv` command are judged where they are on disk, links included, and an organization's or a task's forbidden list is read the same way for all of them. Deleting a folder that holds a listed file is refused, and so is restoring a checkpoint that would change one. `git read-tree --reset -u <commit>` and `git update-ref --no-deref HEAD <commit>` are accepted only in the checkouts Waylode tests landings in. One command that takes longer than ten seconds to check is refused. Commands without `host_argv` are judged as before.
 - [cli] TUI code blocks and diffs use one line lexer that keeps multi-line strings and comments across lines and covers more languages. Labelled code blocks show their language in a header, and changed lines in a diff mark the words that differ. The language table is built on first use, so it adds nothing to start-up.
+- [cli] TUI diffs look the same in the inspector, the transcript and the approval card: no box around them, and no second header where the row above already names the file. A shortened diff in the approval card still says how many more lines it has.
 
 ### Fixed
 
