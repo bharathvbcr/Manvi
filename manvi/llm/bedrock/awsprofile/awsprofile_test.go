@@ -552,3 +552,57 @@ func TestTheCLIRunsAwayFromTheWorkingFolder(t *testing.T) {
 		t.Errorf("the CLI read %q through AWS_CONFIG_FILE, want the profile's config", got)
 	}
 }
+
+// The CLI is run in another folder, so the paths it is handed must still mean
+// what the operator wrote: ~ is their home, as the AWS CLI reads it, and a
+// relative CA bundle is beside where they started Manvi.
+func TestPathsHandedToTheCLIKeepTheirMeaning(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(home, "aws.conf"), []byte(ssoConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	t.Chdir(work)
+	work, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cli := newFakeCLI(t)
+	if err := execfiletest.WriteFile(cli.path, []byte("#!/bin/sh\nprintf '%s|%s|%s' \"$AWS_CONFIG_FILE\" \"$AWS_SHARED_CREDENTIALS_FILE\" \"$AWS_CA_BUNDLE\" > '"+cli.dir+"/paths'\nexit 1\n")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AWS_CONFIG_FILE", "~/aws.conf")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "~/keys")
+	t.Setenv("AWS_CA_BUNDLE", "ca.pem")
+	if _, err := New("work", Options{CLI: cli.path}).Keys(t.Context()); err == nil {
+		t.Fatal("Keys succeeded from a CLI that failed")
+	}
+	want := strings.Join([]string{filepath.Join(home, "aws.conf"), filepath.Join(home, "keys"), filepath.Join(work, "ca.pem")}, "|")
+	if got := cli.read(t, "paths"); got != want {
+		t.Errorf("the CLI was handed %q, want %q", got, want)
+	}
+}
+
+// Signing in again does not help when a version manager's shim has no version
+// to run, so only a failure about the sign-in suggests it.
+func TestOnlyASignInFailureSuggestsSigningIn(t *testing.T) {
+	for _, tt := range []struct {
+		stderr string
+		login  bool
+	}{
+		{"Error when retrieving token from sso: Token has expired and refresh failed", true},
+		{"The SSO session associated with this profile has expired or is otherwise invalid.", true},
+		{"mise ERROR No version is set for shim: aws", false},
+		{"No version is set for command aws. Consider adding one of the following versions in your config file", false},
+		{"pyenv: aws: command not found", false},
+	} {
+		f := newFixture(t, ssoConfig, "")
+		cli := newFakeCLI(t)
+		cli.write(t, "fail", tt.stderr)
+		_, err := f.source("work", cli, func() time.Time { return t0 }).Keys(t.Context())
+		if err == nil || !strings.Contains(err.Error(), tt.stderr) || strings.Contains(err.Error(), "aws sso login") != tt.login {
+			t.Errorf("%q: err = %v; want it quoted, and `aws sso login` suggested = %v", tt.stderr, err, tt.login)
+		}
+	}
+}
