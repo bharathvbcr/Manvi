@@ -136,6 +136,53 @@ func TestStreamedReasoningOnOneLineIsScrubbed(t *testing.T) {
 	}
 }
 
+// An event that puts nothing on the terminal line, whatever its kind, must not
+// release the first half of a value to the line its second half goes on.
+func TestAnEventThatDrawsNothingDoesNotReleaseAValue(t *testing.T) {
+	kinds := []Kind{
+		KindSessionStart, KindTurnStart, KindTurnEnd, KindHarnessMessage, KindText, KindReasoning, KindToolStart,
+		KindToolResult, KindApproval, KindApprovalDone, KindPolicy, KindLease, KindUsage, KindStepUsage, KindReport,
+		KindVerifyReport, KindDiagnostic, KindStatus, KindError, KindNotice, KindRunSummary,
+	}
+	for _, streamed := range []Kind{KindText, KindReasoning} {
+		for _, kind := range kinds {
+			for _, between := range []string{"", "\r", "\r\r"} {
+				for cut := 1; cut < len(streamKey); cut++ {
+					events := []Event{
+						{Kind: streamed, Text: "k " + streamKey[:cut]}, {Kind: kind, Text: between},
+						{Kind: streamed, Text: streamKey[cut:] + " z"}, {Kind: KindTurnEnd},
+					}
+					if got := emitAll(watching(t, streamKey), false, events...); strings.Contains(got, streamKey) {
+						t.Fatalf("%s around %s %q, cut at %d: %q", streamed, kind, between, cut, got)
+					}
+				}
+			}
+		}
+	}
+}
+
+// An empty piece ends no reply either for a consumer that joins the pieces of
+// each kind, and is itself still passed on.
+func TestAnEmptyPieceDoesNotReleaseAValue(t *testing.T) {
+	for _, tc := range []struct {
+		streamed, between Kind
+		text              string
+	}{
+		{KindText, KindReasoning, ""}, {KindText, KindReasoning, "\r"}, {KindText, KindText, ""},
+		{KindReasoning, KindText, ""}, {KindReasoning, KindText, "\r"}, {KindReasoning, KindReasoning, ""},
+	} {
+		for cut := 1; cut < len(streamKey); cut++ {
+			out := bytes.NewBufferString(emitAll(watching(t, streamKey), true,
+				Event{Kind: tc.streamed, Text: "k " + streamKey[:cut]}, Event{Kind: tc.between, Text: tc.text, CallID: "itself"},
+				Event{Kind: tc.streamed, Text: streamKey[cut:] + " z"}, Event{Kind: KindTurnEnd}))
+			passedOn := strings.Count(out.String(), `"itself"`)
+			if got := joinJSON(out, tc.streamed, ""); got != "k "+credentials.Redacted+" z" || passedOn != 1 {
+				t.Fatalf("%s around %s %q, cut at %d: %q, passed on %d times", tc.streamed, tc.between, tc.text, cut, got, passedOn)
+			}
+		}
+	}
+}
+
 // emitAll sends events through a face and returns what it wrote.
 func emitAll(s *credentials.Scrubber, asJSON bool, events ...Event) string {
 	var out bytes.Buffer
@@ -200,7 +247,11 @@ func TestTextThatWaitedKeepsItsPlace(t *testing.T) {
 		if !strings.HasPrefix(got, "ends sk-made\n") {
 			t.Errorf("%s: %q", next, got)
 		}
-		lines := strings.Split(strings.TrimSpace(emitAll(s, true, text("", "ends sk-made"), Event{Kind: next})), "\n")
+		e := Event{Kind: next}
+		if next == KindReasoning {
+			e.Text = "zz" // One without text ends nothing; see below.
+		}
+		lines := strings.Split(strings.TrimSpace(emitAll(s, true, text("", "ends sk-made"), e)), "\n")
 		var kinds, joined string
 		for _, line := range lines {
 			var e Event
@@ -211,7 +262,9 @@ func TestTextThatWaitedKeepsItsPlace(t *testing.T) {
 				t.Errorf("%s: line %s", next, line)
 			}
 			kinds += string(e.Kind) + " "
-			joined += e.Text
+			if e.Kind == KindText {
+				joined += e.Text
+			}
 		}
 		if joined != "ends sk-made" || !strings.HasSuffix(kinds, " "+string(next)+" ") || strings.Count(kinds, string(next)) != 1 {
 			t.Errorf("%s: %q from %s", next, joined, kinds)

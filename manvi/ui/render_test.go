@@ -514,6 +514,7 @@ func TestAnEmptyThoughtLeavesNoLabel(t *testing.T) {
 		{"before the child's own", []Event{
 			{Kind: KindReasoning, Agent: "kid"}, {Kind: KindReasoning, Agent: "kid", Text: "hm"},
 		}, "[kid] hm\n"},
+		{"an empty reply", []Event{{Kind: KindText, Agent: "kid"}, {Kind: KindText, Text: "hi"}}, "hi\n"},
 		{"only a carriage return", []Event{{Kind: KindReasoning, Agent: "kid", Text: "\r"}, {Kind: KindText, Text: "hi"}}, "hi\n"},
 	} {
 		r, buf := renderer(t)

@@ -451,7 +451,7 @@ func (r *Renderer) draw(e Event) {
 	p := r.palette
 
 	// Before attribution, which would leave a label with nothing after it.
-	if e.Kind == KindReasoning && r.safe(e.Text) == "" {
+	if drawsNoText(e) {
 		return
 	}
 

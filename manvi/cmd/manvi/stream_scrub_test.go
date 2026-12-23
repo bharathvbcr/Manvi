@@ -226,3 +226,49 @@ func TestACPReleasesTextThatWaited(t *testing.T) {
 		})
 	}
 }
+
+// A thought without text sends the client nothing, so the reply on either side
+// of it is one text there.
+func TestACPDoesNotReleaseAValueAtAnEmptyThought(t *testing.T) {
+	watching := credentials.NewScrubber()
+	t.Cleanup(watching.Close)
+	watching.WatchValue(streamedToken, "TEST")
+	for _, tc := range []struct {
+		streamed, between ui.Kind
+		update            string
+	}{
+		{ui.KindText, ui.KindReasoning, "agent_message_chunk"},
+		{ui.KindReasoning, ui.KindText, "agent_thought_chunk"},
+		{ui.KindReasoning, ui.KindReasoning, "agent_thought_chunk"},
+	} {
+		for cut := 1; cut < len(streamedToken); cut++ {
+			var out bytes.Buffer
+			sink := &acpSink{server: newACPServer(strings.NewReader(""), &out, io.Discard, nil, acpOptions{stdio: true}), sessionID: "s"}
+			sink.watch(watching)
+			sink.Emit(ui.Event{Kind: tc.streamed, Text: "k " + streamedToken[:cut]})
+			sink.Emit(ui.Event{Kind: tc.between})
+			sink.Emit(ui.Event{Kind: tc.streamed, Text: streamedToken[cut:] + " z"})
+			sink.Emit(ui.Event{Kind: ui.KindTurnEnd})
+			var got strings.Builder
+			for line := range strings.Lines(out.String()) {
+				var frame struct {
+					Params struct {
+						Update struct {
+							SessionUpdate string `json:"sessionUpdate"`
+							Content       struct{ Text string }
+						}
+					}
+				}
+				if err := json.Unmarshal([]byte(line), &frame); err != nil {
+					t.Fatal(err)
+				}
+				if frame.Params.Update.SessionUpdate == tc.update {
+					got.WriteString(frame.Params.Update.Content.Text)
+				}
+			}
+			if got.String() != "k "+credentials.Redacted+" z" {
+				t.Fatalf("%s around %s, cut at %d: %q", tc.streamed, tc.between, cut, got.String())
+			}
+		}
+	}
+}
