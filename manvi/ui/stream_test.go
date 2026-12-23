@@ -183,6 +183,30 @@ func TestAnEmptyPieceDoesNotReleaseAValue(t *testing.T) {
 	}
 }
 
+// A thought without text reports a state. The state reaches a consumer once and
+// as it was, and neither it nor its order lets a value through.
+func TestAReasoningStateDoesNotReleaseAValue(t *testing.T) {
+	for _, state := range []ReasoningState{ReasoningStarted, ReasoningOmitted, ReasoningRedacted} {
+		for _, streamed := range []Kind{KindText, KindReasoning} {
+			for cut := 1; cut < len(streamKey); cut++ {
+				events := []Event{
+					{Kind: streamed, Text: "k " + streamKey[:cut]}, {Kind: KindReasoning, ReasoningState: state},
+					{Kind: streamed, Text: streamKey[cut:] + " z"}, {Kind: KindTurnEnd},
+				}
+				want := "k " + credentials.Redacted + " z"
+				if got := emitAll(watching(t, streamKey), false, events...); got != want+"\n" {
+					t.Fatalf("line: %s around %s, cut at %d: %q", streamed, state, cut, got)
+				}
+				out := bytes.NewBufferString(emitAll(watching(t, streamKey), true, events...))
+				states := strings.Count(out.String(), `"reasoning_state":"`+string(state)+`"`)
+				if got := joinJSON(out, streamed, ""); got != want || states != 1 {
+					t.Fatalf("json: %s around %s, cut at %d: %q with the state %d times", streamed, state, cut, got, states)
+				}
+			}
+		}
+	}
+}
+
 // emitAll sends events through a face and returns what it wrote.
 func emitAll(s *credentials.Scrubber, asJSON bool, events ...Event) string {
 	var out bytes.Buffer

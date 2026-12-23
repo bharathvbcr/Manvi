@@ -235,18 +235,21 @@ func TestACPDoesNotReleaseAValueAtAnEmptyThought(t *testing.T) {
 	watching.WatchValue(streamedToken, "TEST")
 	for _, tc := range []struct {
 		streamed, between ui.Kind
+		state             ui.ReasoningState
 		update            string
 	}{
-		{ui.KindText, ui.KindReasoning, "agent_message_chunk"},
-		{ui.KindReasoning, ui.KindText, "agent_thought_chunk"},
-		{ui.KindReasoning, ui.KindReasoning, "agent_thought_chunk"},
+		{ui.KindText, ui.KindReasoning, "", "agent_message_chunk"},
+		{ui.KindText, ui.KindReasoning, ui.ReasoningStarted, "agent_message_chunk"},
+		{ui.KindReasoning, ui.KindText, "", "agent_thought_chunk"},
+		{ui.KindReasoning, ui.KindReasoning, "", "agent_thought_chunk"},
+		{ui.KindReasoning, ui.KindReasoning, ui.ReasoningOmitted, "agent_thought_chunk"},
 	} {
 		for cut := 1; cut < len(streamedToken); cut++ {
 			var out bytes.Buffer
 			sink := &acpSink{server: newACPServer(strings.NewReader(""), &out, io.Discard, nil, acpOptions{stdio: true}), sessionID: "s"}
 			sink.watch(watching)
 			sink.Emit(ui.Event{Kind: tc.streamed, Text: "k " + streamedToken[:cut]})
-			sink.Emit(ui.Event{Kind: tc.between})
+			sink.Emit(ui.Event{Kind: tc.between, ReasoningState: tc.state})
 			sink.Emit(ui.Event{Kind: tc.streamed, Text: streamedToken[cut:] + " z"})
 			sink.Emit(ui.Event{Kind: ui.KindTurnEnd})
 			var got strings.Builder
