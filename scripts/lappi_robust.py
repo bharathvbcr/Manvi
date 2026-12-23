@@ -4,7 +4,7 @@ import time
 import numpy as np
 from sklearn.metrics import roc_auc_score, average_precision_score, log_loss
 from lappi_structrank import (OUT, ROOT, SIDES, GroupKFold, ExtraTreesClassifier, HistGradientBoostingClassifier,
-                              LogisticRegression, diff, features, groups, load_jsonl, json, joblib, read, metrics)
+                              LogisticRegression, diff, features, groups, load_jsonl, json, joblib, metrics)
 from lappi_blend import calibration
 
 
