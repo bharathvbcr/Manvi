@@ -266,5 +266,5 @@ func cleanQuickOutput(text string) string {
 	text = scrubber.Clean(text)
 	text = remoteUserinfoPattern().ReplaceAllString(text, `${1}[redacted]@`)
 	text = githubTokenPattern().ReplaceAllString(text, credentials.Redacted)
-	return ui.Sanitize(text)
+	return ui.CleanText(scrubber, text)
 }
