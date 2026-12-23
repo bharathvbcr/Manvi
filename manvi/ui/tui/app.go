@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -85,12 +86,13 @@ type App struct {
 	tabRow      render.Rect
 	overlayRect render.Rect
 
-	// lastClick* support the double-click (fold toggle in the transcript);
+	// lastClick* support multi-click (gutter fold toggle, word/line selection);
 	// dragBar records that the press began on the scrollbar, so motion events
 	// drag the viewport until the release.
 	lastClick  time.Time
 	lastClickX int
 	lastClickY int
+	clickCount int
 	dragBar    bool
 
 	// series is the recent output-tokens-per-tick history feeding the status
@@ -438,7 +440,7 @@ func (a *App) textTarget() *Prompt {
 // Dispatch folds an action into state and returns the effects to run.
 func (a *App) Dispatch(act Action) []Effect {
 	switch act.(type) {
-	case ActionKey, ActionRune, ActionPaste, ActionClick, ActionScroll:
+	case ActionKey, ActionRune, ActionPaste, ActionPasteImage, ActionClick, ActionScroll:
 		if a.consumeAfterWithdrawal(act) {
 			return nil
 		}
@@ -466,6 +468,21 @@ func (a *App) Dispatch(act Action) []Effect {
 			v.retireWithdrawn()
 		}
 		a.tick++
+		if a.inspectorModalOpen() {
+			if a.Current().Inspector.TickDrag() {
+				a.tickMoved = true
+			}
+		} else if v := a.Current(); v != nil && a.overlay == nil && a.mode == ModeSession {
+			if card := v.Approval(); card != nil {
+				if card.TickDrag() {
+					a.tickMoved = true
+				}
+			} else if v.Inspector != nil && v.Inspector.TickDrag() {
+				a.tickMoved = true
+			} else if v.Scroll.TickDrag() {
+				a.tickMoved = true
+			}
+		}
 		if a.launchSplashUntil > 0 && !a.holdingLaunchSplash() {
 			if a.flushDeferredLaunch() {
 				a.tickMoved = true
@@ -642,6 +659,21 @@ func (a *App) Dispatch(act Action) []Effect {
 		}
 		return nil
 
+	case ActionPasteImage:
+		if a.approvalInert() {
+			return nil
+		}
+		if v := a.Current(); v != nil && v.Focus == CtxPrompt && v.Approval() == nil {
+			chip, err := v.Prompt.InsertImage(t.Image)
+			if err != nil {
+				a.setNotice("cannot attach image: "+err.Error(), StatusWarn)
+				return nil
+			}
+			a.emitNotice(TopicPaste, "attached "+chip, StatusInfo)
+			a.refreshCompletion()
+		}
+		return nil
+
 	case ActionRune:
 		if a.approvalInert() {
 			if len(t.Runes) == 1 && t.Runes[0] >= '1' && t.Runes[0] <= '9' {
@@ -677,18 +709,29 @@ func (a *App) Dispatch(act Action) []Effect {
 		// Whatever drag the press began ends here.
 		a.dragBar = false
 		if v := a.Current(); v != nil && t.Button == 1 {
-			if text := v.Scroll.EndDrag(); text != "" {
-				lines := strings.Count(text, "\n") + 1
-				unit := "line"
-				if lines != 1 {
-					unit = "lines"
-				}
-				return []Effect{EffectCopy{Text: text, Label: itoa(lines) + " " + unit}}
+			if card := v.Approval(); card != nil && card.Dragging() {
+				return a.copySelectionEffect(card.EndDrag())
 			}
+			if v.Inspector != nil && v.Inspector.Dragging() {
+				return a.copySelectionEffect(v.Inspector.EndDrag())
+			}
+			return a.copySelectionEffect(v.Scroll.EndDrag())
 		}
 		return nil
 	}
 	return nil
+}
+
+func (a *App) copySelectionEffect(text string) []Effect {
+	if text == "" {
+		return nil
+	}
+	lines := strings.Count(text, "\n") + 1
+	unit := "line"
+	if lines != 1 {
+		unit = "lines"
+	}
+	return []Effect{EffectCopy{Text: text, Label: itoa(lines) + " " + unit}}
 }
 
 // approvalInert reports whether an approval card owns the keyboard and has not
@@ -807,8 +850,8 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 		// A follow-up typed during the turn goes now. It is sent rather than
 		// silently dropped, and it is sent one at a time so a queue of three does
 		// not start three concurrent turns on one session.
-		if next, ok := v.Dequeue(); ok && !closing {
-			return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+		if next, imgs, ok := v.DequeueContent(); ok && !closing {
+			return []Effect{EffectSubmit{SessionID: v.ID, Text: next, Images: NewImageList(imgs)}}
 		}
 		return nil
 	}
@@ -899,7 +942,26 @@ func (a *App) accept() []Effect {
 			}
 			if ok {
 				if v := a.Current(); v != nil {
-					v.Prompt.ApplyCompletion(o.Trigger, item.Value)
+					if o.Trigger.Kind == '@' && ui.HasImageExtension(item.Value) {
+						path := item.Value
+						if !filepath.IsAbs(path) && a.Theme.WorkspaceRoot != "" {
+							path = filepath.Join(a.Theme.WorkspaceRoot, path)
+						}
+						if att, err := ui.LoadImageFile(path); err == nil {
+							att.Source = item.Value
+							v.Prompt.RemoveTrigger(o.Trigger)
+							if chip, insErr := v.Prompt.InsertImage(att); insErr != nil {
+								a.setNotice("cannot attach image: "+insErr.Error(), StatusWarn)
+							} else {
+								a.emitNotice(TopicPaste, "attached "+chip, StatusInfo)
+							}
+						} else {
+							a.setNotice("cannot attach "+item.Value+": "+err.Error(), StatusWarn)
+							v.Prompt.ApplyCompletion(o.Trigger, item.Value)
+						}
+					} else {
+						v.Prompt.ApplyCompletion(o.Trigger, item.Value)
+					}
 				}
 			}
 			a.overlay = nil
@@ -1201,11 +1263,11 @@ func (a *App) forceSubmit() []Effect {
 			return nil
 		}
 	}
-	text := v.Prompt.Submit()
-	if text == "" {
+	text, images := v.Prompt.SubmitContent()
+	if text == "" && len(images) == 0 {
 		return nil
 	}
-	if strings.HasPrefix(text, "/") {
+	if strings.HasPrefix(text, "/") && len(images) == 0 {
 		name, args, _ := strings.Cut(strings.TrimPrefix(text, "/"), " ")
 		return a.runCommand(name, args)
 	}
@@ -1213,11 +1275,11 @@ func (a *App) forceSubmit() []Effect {
 		// Queued rather than started. Two concurrent turns on one session would
 		// interleave their writes into one session log, and the log is the only
 		// thing the model's history is projected from.
-		v.Queue(text)
+		v.QueueContent(text, images)
 		a.emitNotice(TopicQueueStatus, "queued — sends when this turn ends", StatusInfo)
 		return nil
 	}
-	return []Effect{EffectSubmit{SessionID: v.ID, Text: text}}
+	return []Effect{EffectSubmit{SessionID: v.ID, Text: text, Images: NewImageList(images)}}
 }
 
 // animating reports whether a frame drawn one tick later would differ from
@@ -1232,7 +1294,9 @@ func (a *App) animating() bool {
 		return a.fxOn() || a.deferredLaunch != nil
 	}
 	for _, v := range a.views {
-		if v.Closing() || v.Status.Busy || v.Approval() != nil {
+		if v.Closing() || v.Status.Busy || v.Approval() != nil ||
+			v.Scroll.EdgeDragging() ||
+			(v.Inspector != nil && v.Inspector.EdgeDragging()) {
 			return true
 		}
 	}

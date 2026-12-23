@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -79,7 +80,33 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	e.MalformedExhaustedReason = clean(e.MalformedExhaustedReason)
 	e.MalformedReasons = cleanIntMapKeys(e.MalformedReasons, clean)
 	e.FallbackFormats = cleanIntMapKeys(e.FallbackFormats, clean)
+	e.Images = cleanImages(e.Images, clean)
 	return e
+}
+
+func cleanImages(in []ImageAttachment, clean func(string) string) []ImageAttachment {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]ImageAttachment, len(in))
+	for i, img := range in {
+		img.MediaType = clean(img.MediaType)
+		img.Alt = clean(img.Alt)
+		img.Source = clean(img.Source)
+		out[i] = img
+	}
+	return out
+}
+
+func withoutImageData(in []ImageAttachment) []ImageAttachment {
+	if len(in) == 0 {
+		return in
+	}
+	out := slices.Clone(in)
+	for i := range out {
+		out[i].Data = nil
+	}
+	return out
 }
 
 func cleanIntMapKeys(m map[string]int, clean func(string) string) map[string]int {
@@ -760,6 +787,9 @@ func (s *JSONSink) writeLine(e Event) {
 	// terminal faces call, which is what stops the two disagreeing about what
 	// counts as a credential.
 	e = CleanEvent(e, s.scrubber.Clean)
+	// The line describes an image; its bytes are for drawing, and a line per
+	// attachment of megabytes of base64 is not a transcript.
+	e.Images = withoutImageData(e.Images)
 
 	line, err := json.Marshal(e)
 	if err != nil {

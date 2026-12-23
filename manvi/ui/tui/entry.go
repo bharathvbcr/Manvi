@@ -74,10 +74,14 @@ type Entry struct {
 	// not intermediate agent work to summarise.
 	operator bool
 
-	cacheWidth  int
-	cacheFolded bool
-	cacheTheme  string
-	cacheLines  []render.Line
+	cacheWidth     int
+	cacheFolded    bool
+	cacheTheme     string
+	cacheGraphics  render.GraphicsProtocol
+	cacheWorkspace string
+	cacheLines     []render.Line
+	imageSpans     []entryImageSpan
+	cacheMeta      []rowMeta
 
 	// stream keeps a growing reply's finished rows, so a delta re-renders the
 	// line it extended rather than the whole reply. Two slots, because a frame
@@ -120,6 +124,7 @@ type streamSlot struct {
 	// and attribution come from the event, which an entry never changes once
 	// appended; only its body grows.
 	rows []render.Line
+	meta []rowMeta
 	// md is the markdown state at the end of src.
 	md mdState
 	// open holds the finished rows of the line after src, for a line that is a
@@ -155,6 +160,7 @@ type openLine struct {
 	// same memory, which the comparison notices before reading a byte.
 	prefix string
 	rows   []render.Line
+	meta   []rowMeta
 	// drawn is the end of the text those rows were wrapped from, in which a
 	// credential that a later piece completes may begin.
 	drawn string
@@ -370,17 +376,16 @@ func summaryBody(text string, width int) string {
 	}
 	line = strings.TrimLeftFunc(line, unicode.IsSpace)
 	used := 0
-	for i, r := range line {
-		if r == '\t' {
-			r = ' '
+	for pos := 0; pos < len(line); {
+		cluster, _ := render.NextGrapheme(line[pos:])
+		cw := 1
+		if cluster != "\t" {
+			cw = render.StringWidth(cluster)
 		}
-		if used += render.RuneWidth(r); used <= width {
+		end := pos + len(cluster)
+		pos = end
+		if used += cw; used <= width {
 			continue
-		}
-		end := i + utf8.RuneLen(r)
-		if r == utf8.RuneError {
-			_, end = utf8.DecodeRuneInString(line[i:])
-			end += i
 		}
 		rest := line[end:]
 		if !more && strings.IndexFunc(rest, func(r rune) bool { return !unicode.IsSpace(r) }) < 0 {
@@ -405,17 +410,26 @@ func firstLine(s string) string {
 // theme leaves the stale lines on screen, and the bug looks like a rendering
 // glitch rather than a cache miss.
 func (e *Entry) Lines(th Theme, width int) []render.Line {
+	lines, _ := e.linesAndMeta(th, width)
+	return lines
+}
+
+// linesAndMeta renders the entry to a width, returning both rendered lines and
+// per-row selection metadata, cached together.
+func (e *Entry) linesAndMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 	if width <= 0 || e.absorbed {
 		// An absorbed call has no rows of its own: its result's row names it.
-		return []render.Line{}
+		return []render.Line{}, []rowMeta{}
 	}
 	if e.cacheLines != nil && e.cacheWidth == width &&
-		e.cacheFolded == e.Folded && e.cacheTheme == th.Name {
-		return e.cacheLines
+		e.cacheFolded == e.Folded && e.cacheTheme == th.Name &&
+		e.cacheGraphics == th.Graphics && e.cacheWorkspace == th.WorkspaceRoot {
+		return e.cacheLines, e.cacheMeta
 	}
-	lines := e.build(th, width)
-	e.cacheLines, e.cacheWidth, e.cacheFolded, e.cacheTheme = lines, width, e.Folded, th.Name
-	return lines
+	lines, meta := e.buildWithMeta(th, width)
+	e.cacheLines, e.cacheMeta, e.cacheWidth, e.cacheFolded = lines, meta, width, e.Folded
+	e.cacheTheme, e.cacheGraphics, e.cacheWorkspace = th.Name, th.Graphics, th.WorkspaceRoot
+	return lines, meta
 }
 
 // linesAt renders the entry to a width without overwriting its cache slot.
@@ -426,17 +440,22 @@ func (e *Entry) linesAt(th Theme, width int) []render.Line {
 		return []render.Line{}
 	}
 	if e.cacheLines != nil && e.cacheWidth == width &&
-		e.cacheFolded == e.Folded && e.cacheTheme == th.Name {
+		e.cacheFolded == e.Folded && e.cacheTheme == th.Name &&
+		e.cacheGraphics == th.Graphics && e.cacheWorkspace == th.WorkspaceRoot {
 		return e.cacheLines
 	}
-	return e.build(th, width)
+	lines, _ := e.buildWithMeta(th, width)
+	return lines
 }
 
 // Invalidate drops the cached rendering, for an entry whose body grew.
 //
 // The stream slots survive it. They are checked against the text itself on
 // every use, and keeping them across a delta is their entire purpose.
-func (e *Entry) Invalidate() { e.cacheLines = nil }
+func (e *Entry) Invalidate() {
+	e.cacheLines = nil
+	e.cacheMeta = nil
+}
 
 // settle releases the stream slots, for a reply that has stopped growing. They
 // only pay for themselves while deltas arrive; afterwards they would hold a
@@ -492,6 +511,12 @@ const compactRootWidth = 48
 var gutterPad = strings.Repeat(" ", gutter)
 
 func (e *Entry) build(th Theme, width int) []render.Line {
+	lines, _ := e.buildWithMeta(th, width)
+	return lines
+}
+
+func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
+	e.imageSpans = nil
 	th.secrets = e.secrets
 	g := th.Glyphs()
 	ev := e.Event
@@ -504,22 +529,30 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		// The summary, and under it whatever qualifies the outcome. A fold hides
 		// detail; that a grant cleared this, or that a check did not run, is not
 		// detail, and is said whether the entry is open or not.
-		out := e.qualify([]render.Line{e.Summary(th, body)}, th, body)
+		out, meta := e.qualifyWithMeta([]render.Line{e.Summary(th, body)}, []rowMeta{{}}, th, body)
 		for i := range out {
 			out[i] = e.finishRow(th, g, body, i, out[i])
+			meta[i].chromeCols += gutter
 		}
-		return out
+		return out, meta
 	}
 
 	out := []render.Line{}
+	meta := []rowMeta{}
 	// ready counts the leading rows of out already in their final form, which
 	// only a streamed reply's cached rows are.
 	ready := 0
-	add := func(l render.Line) { out = append(out, l) }
+	add := func(l render.Line) {
+		out = append(out, l)
+		meta = append(meta, rowMeta{})
+	}
+	addWithMeta := func(lines []render.Line, rm []rowMeta) {
+		out = append(out, lines...)
+		meta = append(meta, rm...)
+	}
 	addWrapped := func(text string, s render.Style) {
-		for _, l := range render.WrapText(text, body, s) {
-			add(l)
-		}
+		lines, rm := wrapTextMeta(text, body, s)
+		addWithMeta(lines, rm)
 	}
 	// addCapped is addWrapped for text of unbounded length — an error carrying
 	// a command's whole stderr, a harness message quoting a payload — under the
@@ -622,15 +655,24 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		// already knows.
 		asked := render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Bold}
 		shown, rest := capRendered(ev.Text)
-		rows := render.WrapText(shown, body, asked)
+		rows, rm := wrapTextMeta(shown, body, asked)
 		if n := len(rows); n > 0 {
 			rows[n-1] = stamped(rows[n-1], e.clock(), body, th.Base(), th.Subtle())
 		}
-		for _, l := range rows {
-			add(l)
-		}
+		addWithMeta(rows, rm)
 		if rest != "" {
 			addWrapped(omittedMarker(rest), th.Subtle())
+		}
+		for _, img := range ev.Images {
+			baseRow := len(out)
+			imgLines, span := renderImageAttachment(img, th, body, e.Folded)
+			for _, l := range imgLines {
+				add(l)
+			}
+			if span != nil {
+				span.StartRow += baseRow
+				e.imageSpans = append(e.imageSpans, *span)
+			}
 		}
 
 	case ui.KindHarnessMessage:
@@ -642,9 +684,9 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 
 	case ui.KindText:
 		if e.whole {
-			out = renderMarkdown(e.text(), th, body, false)
+			out, meta = renderMarkdownWithMeta(e.text(), th, body, false)
 		} else {
-			out, ready = e.streamRows(th, body, g)
+			out, meta, ready = e.streamRowsWithMeta(th, body, g)
 		}
 
 	case ui.KindReasoning:
@@ -653,9 +695,8 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			// Still arriving: the heading and the last few rows, so a long
 			// thought scrolls in place instead of pushing the transcript away.
 			add(render.Styled(e.thoughtLabel()+"…", th.Muted().With(render.Italic)))
-			for _, l := range tailReasoningRows(e.text(), th, body, quiet, thoughtTail) {
-				add(l)
-			}
+			tl, tm := tailReasoningRowsWithMeta(e.text(), th, body, quiet, thoughtTail)
+			addWithMeta(tl, tm)
 			break
 		}
 		add(render.Styled(e.thoughtLabel(), th.Muted()))
@@ -665,9 +706,8 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			add(render.Styled(placeholder, quiet))
 		} else {
 			shown, rest := capRendered(e.text())
-			for _, l := range renderReasoningMarkdown(shown, th, body, quiet) {
-				add(l)
-			}
+			rl, rm := renderReasoningMarkdownWithMeta(shown, th, body, quiet)
+			addWithMeta(rl, rm)
 			if rest != "" {
 				addWrapped(omittedMarker(rest), th.Subtle())
 			}
@@ -687,12 +727,11 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			add(callLine(ev, th, callDone).Truncate(body))
 			if e.Foldable && !e.Folded {
 				if ed, ok := extractFileEdit(ev, 0); ok {
-					for _, l := range renderEditDiffWithOpts(ed, th, body, diffChromeOpts{
+					dl, dm := renderEditDiffWithOptsMeta(ed, th, body, diffChromeOpts{
 						SuppressHeader: true,
 						MaxLines:       renderedMaxLines,
-					}) {
-						add(l)
-					}
+					})
+					addWithMeta(dl, dm)
 				}
 			}
 		}
@@ -713,11 +752,11 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		// a rule in the failure colour. Flush with them and in the text colour,
 		// each line of it read as one more row of the transcript: a "FAIL" under
 		// "Ran go test" was in the same column and the same white as "Ran".
-		quote, inner := func(l render.Line) render.Line { return l }, body
+		quote, inner, quoteChrome := func(l render.Line) render.Line { return l }, body, 0
 		if ev.IsError {
 			rule := render.Styled(g.VBar+" ", render.Style{Fg: th.Danger, Bg: th.Bg})
 			if w := body - rule.Width(); w >= 8 {
-				quote, inner = func(l render.Line) render.Line { return rule.Concat(l) }, w
+				quote, inner, quoteChrome = func(l render.Line) render.Line { return rule.Concat(l) }, w, rule.Width()
 			}
 		}
 		// One line of error is said on the call's row, as one line of output
@@ -735,11 +774,16 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			oneRow = said != "" && head.Width() > bare && strings.HasSuffix(head.Text(), said)
 		}
 		switch {
-		case e.Folded && !ev.IsError, strings.TrimSpace(text) == "":
+		case e.Folded && !ev.IsError, strings.TrimSpace(text) == "" && len(ev.Images) == 0:
 			// A call that worked is one row: what was called and how much it
 			// printed. The output is a keypress away, and a transcript that
 			// showed the head of every file read had no room for the reply.
 			add(e.outcomeRow(head, text, th, body, plain))
+			if e.Folded && len(ev.Images) > 0 {
+				for _, img := range ev.Images {
+					add(formatImageHeader(img, th, true).Truncate(body))
+				}
+			}
 		case oneRow:
 			add(head)
 		case e.Folded:
@@ -748,12 +792,19 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			if len(head) > 0 {
 				add(head.Truncate(body))
 			}
-			rows, hidden := e.preview(th, inner, plain)
-			for _, l := range rows {
-				add(quote(l))
+			rows, rm, hidden := e.previewWithMeta(th, inner, plain)
+			addChromeMeta(rm, quoteChrome)
+			for i, l := range rows {
+				out = append(out, quote(l))
+				meta = append(meta, rm[i])
 			}
 			if hidden != "" {
-				add(quote(render.Styled(hidden, th.Subtle())))
+				out = append(out, quote(render.Styled(hidden, th.Subtle())))
+				meta = append(meta, rowMeta{chromeCols: quoteChrome})
+			}
+			for _, img := range ev.Images {
+				out = append(out, quote(formatImageHeader(img, th, true).Truncate(inner)))
+				meta = append(meta, rowMeta{chromeCols: quoteChrome})
 			}
 		default:
 			if len(head) > 0 {
@@ -764,24 +815,44 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 			// appended navigator impact notes or reuse notes).
 			if !ev.IsError && e.call != nil {
 				if ed, ok := extractFileEdit(e.call.Event, 0); ok {
-					for _, l := range renderEditDiffWithOpts(ed, th, inner, diffChromeOpts{
+					dl, dm := renderEditDiffWithOptsMeta(ed, th, inner, diffChromeOpts{
 						SuppressHeader: true,
 						MaxLines:       renderedMaxLines,
-					}) {
-						add(quote(l))
+					})
+					addChromeMeta(dm, quoteChrome)
+					for i, l := range dl {
+						out = append(out, quote(l))
+						meta = append(meta, dm[i])
 					}
 				}
 			}
-			shown, rest := capRendered(text)
-			if rest == "" {
-				// The line break a command's output ends with is not a row.
-				shown = strings.TrimRight(shown, "\n")
+			if strings.TrimSpace(text) != "" {
+				shown, rest := capRendered(text)
+				if rest == "" {
+					// The line break a command's output ends with is not a row.
+					shown = strings.TrimRight(shown, "\n")
+				}
+				pl, pm := renderPreWithMeta(shown, th, inner, plain)
+				addChromeMeta(pm, quoteChrome)
+				for i, l := range pl {
+					out = append(out, quote(l))
+					meta = append(meta, pm[i])
+				}
+				if rest != "" {
+					addWrapped(omittedMarker(rest), th.Subtle())
+				}
 			}
-			for _, l := range renderPre(shown, th, inner, plain) {
-				add(quote(l))
-			}
-			if rest != "" {
-				addWrapped(omittedMarker(rest), th.Subtle())
+			for _, img := range ev.Images {
+				baseRow := len(out)
+				imgLines, span := renderImageAttachment(img, th, inner, false)
+				for _, l := range imgLines {
+					out = append(out, quote(l))
+					meta = append(meta, rowMeta{chromeCols: quoteChrome})
+				}
+				if span != nil {
+					span.StartRow += baseRow
+					e.imageSpans = append(e.imageSpans, *span)
+				}
 			}
 		}
 
@@ -793,7 +864,9 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		}
 		if strings.TrimSpace(ev.Text) != "" || note != "" {
 			shown, rest := capRendered(ev.Text)
-			out = append(out, trailed(render.WrapText(shown, body, th.Status(e.Status())), note, th, body)...)
+			wl, wm := wrapTextMeta(shown, body, th.Status(e.Status()))
+			tl, tm := trailedWithMeta(wl, wm, note, th, body)
+			addWithMeta(tl, tm)
 			if rest != "" {
 				addWrapped(omittedMarker(rest), th.Subtle())
 			}
@@ -815,11 +888,23 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		if ev.Path != "" {
 			note = ev.Rule
 		}
-		out = append(out, trailed(render.WrapText(ev.Text, body, th.Status(StatusWarn).With(render.Bold)), note, th, body)...)
+		wl, wm := wrapTextMeta(ev.Text, body, th.Status(StatusWarn).With(render.Bold))
+		tl, tm := trailedWithMeta(wl, wm, note, th, body)
+		addWithMeta(tl, tm)
 		if ev.Path != "" {
 			// The subject is shown whole, wrapped, and called what it is — the
 			// same rows the approval card draws.
-			out = append(out, decisionLines(ev.Subject, ev.Path, body, th.Subtle(), th.Muted())...)
+			srows := ui.DecisionRows(ev.Subject, ev.Path, body)
+			slines := subjectLines(srows, th.Subtle(), th.Muted())
+			for i, l := range slines {
+				m := rowMeta{}
+				if i > 0 && !srows[i].Footer {
+					m.softWrapped = true
+					m.chromeCols = ui.SubjectLabelWidth
+				}
+				out = append(out, l)
+				meta = append(meta, m)
+			}
 		}
 
 	case ui.KindApprovalDone:
@@ -864,26 +949,31 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		addCapped(e.text(), th.Muted())
 	}
 
-	out = e.qualify(out, th, body)
+	out, meta = e.qualifyWithMeta(out, meta, th, body)
 
 	if len(out) == 0 {
 		out = append(out, render.Line{})
+		meta = append(meta, rowMeta{})
 	}
 	for i := ready; i < len(out); i++ {
 		out[i] = e.finishRow(th, g, body, i, out[i])
+		meta[i].chromeCols += gutter
 	}
-	return out
+	return out, meta
 }
 
-// qualify appends the qualification block. It is appended for every kind
-// rather than only for policy events, because a tool result that a grant
-// allowed carries the same fields and must carry the same disclosure — and for
-// a folded entry as for an open one, because a fold that could hide it would
-// make an unexamined result look examined.
 func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
+	lines, _ := e.qualifyWithMeta(out, make([]rowMeta, len(out)), th, body)
+	return lines
+}
+
+// qualifyWithMeta appends the qualification block along with row metadata.
+func (e *Entry) qualifyWithMeta(out []render.Line, meta []rowMeta, th Theme, body int) ([]render.Line, []rowMeta) {
 	ev := e.Event
 	addWrapped := func(text string, s render.Style) {
-		out = append(out, render.WrapText(text, body, s)...)
+		lines, rm := wrapTextMeta(text, body, s)
+		out = append(out, lines...)
+		meta = append(meta, rm...)
 	}
 	if ev.Demoted != "" {
 		addWrapped(fmt.Sprintf("%s would have blocked this — allowed by %s", ev.Rule, ev.Demoted),
@@ -907,7 +997,9 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 			addWrapped(fmt.Sprintf("checks that did not run: %d %s (%s details)", len(deg), unit, th.Glyphs().Collapsed),
 				th.Status(StatusDegraded))
 		} else {
-			out = append(out, qualList("checks that did not run", deg, th, body, th.Status(StatusDegraded))...)
+			ql, qm := qualListWithMeta("checks that did not run", deg, th, body, th.Status(StatusDegraded))
+			out = append(out, ql...)
+			meta = append(meta, qm...)
 		}
 	}
 	weak := ev.Weakened
@@ -917,34 +1009,36 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 		weak = beyondPosture(ev.Posture, weak)
 	}
 	if len(weak) > 0 {
-		out = append(out, qualList("safety settings off default", weak, th, body, th.Status(StatusWarn))...)
+		ql, qm := qualListWithMeta("safety settings off default", weak, th, body, th.Status(StatusWarn))
+		out = append(out, ql...)
+		meta = append(meta, qm...)
 	}
-	return out
+	return out, meta
 }
 
-// qualList draws one qualification: beside its label when there is one item,
-// and under it a row per item when there are more. Several items joined with
-// commas into one paragraph read as a single run-on sentence, and a reader
-// could not tell where one caveat ended and the next began. Every item is
-// drawn in full either way; this changes the layout, never what is said.
-func qualList(label string, items []string, th Theme, body int, s render.Style) []render.Line {
+func qualListWithMeta(label string, items []string, th Theme, body int, s render.Style) ([]render.Line, []rowMeta) {
 	if len(items) == 1 {
-		return render.WrapText(label+": "+ui.OneLine(items[0]), body, s)
+		return wrapTextMeta(label+": "+ui.OneLine(items[0]), body, s)
 	}
-	out := render.WrapText(label+":", body, s)
+	out, meta := wrapTextMeta(label+":", body, s)
 	bullet := "  " + th.Glyphs().Bullet + " "
-	hang := strings.Repeat(" ", render.StringWidth(bullet))
+	hangW := render.StringWidth(bullet)
+	hang := strings.Repeat(" ", hangW)
 	inner := max(body-len(hang), 8)
 	for _, item := range items {
-		for i, l := range render.WrapText(ui.OneLine(item), inner, s) {
+		lines, rm := wrapTextMeta(ui.OneLine(item), inner, s)
+		for i, l := range lines {
 			lead := hang
 			if i == 0 {
 				lead = bullet
+			} else {
+				rm[i].chromeCols += hangW
 			}
 			out = append(out, render.Styled(lead, s).Concat(l))
+			meta = append(meta, rm[i])
 		}
 	}
-	return out
+	return out, meta
 }
 
 // postureKey is the prefix a weakened entry for the posture flag carries.
@@ -1111,16 +1205,17 @@ func (e *Entry) outcomeRow(head render.Line, text string, th Theme, body int, pl
 
 // trailed puts a short note after the last of some rows, on the same row when
 // there is room and on one of its own when there is not.
-func trailed(rows []render.Line, note string, th Theme, body int) []render.Line {
+func trailedWithMeta(rows []render.Line, meta []rowMeta, note string, th Theme, body int) ([]render.Line, []rowMeta) {
 	if note == "" {
-		return rows
+		return rows, meta
 	}
 	lead := "  " + th.Glyphs().Dot + " "
 	if n := len(rows); n > 0 && rows[n-1].Width()+render.StringWidth(lead+note) <= body {
 		rows[n-1] = rows[n-1].Append(lead+note, th.Subtle())
-		return rows
+		return rows, meta
 	}
-	return append(rows, render.WrapText(note, body, th.Subtle())...)
+	nl, nm := wrapTextMeta(note, body, th.Subtle())
+	return append(rows, nl...), append(meta, nm...)
 }
 
 // How much of an entry is drawn before it is asked for.
@@ -1142,12 +1237,12 @@ const (
 // Only the head is laid out. The text handed to the wrapper is bounded by what
 // the preview can show, so a result that is one line of several megabytes costs
 // a few rows' worth of work rather than all of it.
-func (e *Entry) preview(th Theme, body int, plain render.Style) (rows []render.Line, hidden string) {
+func (e *Entry) previewWithMeta(th Theme, body int, plain render.Style) (rows []render.Line, meta []rowMeta, hidden string) {
 	limit := previewErrLines
 	head, more, clipped := previewHead(e.text(), limit, body)
-	rows = renderPre(head, th, body, plain)
+	rows, meta = renderPreWithMeta(head, th, body, plain)
 	if len(rows) > limit {
-		rows, clipped = rows[:limit], true
+		rows, meta, clipped = rows[:limit], meta[:limit], true
 	}
 	switch {
 	case more == 1:
@@ -1157,7 +1252,7 @@ func (e *Entry) preview(th Theme, body int, plain render.Style) (rows []render.L
 	case clipped:
 		hidden = "… continues"
 	}
-	return rows, hidden
+	return rows, meta, hidden
 }
 
 // previewHead is the text a preview of limit rows, body columns wide, lays out:
@@ -1233,15 +1328,21 @@ func tailRows(text string, width int, s render.Style, n int) []render.Line {
 // tailReasoningRows is the last n rows of a live thought rendered through the
 // muted-italic Markdown pipeline within the bounded tailSlice window.
 func tailReasoningRows(text string, th Theme, width int, s render.Style, n int) []render.Line {
+	rows, _ := tailReasoningRowsWithMeta(text, th, width, s, n)
+	return rows
+}
+
+func tailReasoningRowsWithMeta(text string, th Theme, width int, s render.Style, n int) ([]render.Line, []rowMeta) {
 	slice := tailSlice(text, n)
 	if slice == "" {
-		return nil
+		return nil, nil
 	}
-	rows := renderReasoningMarkdown(slice, th, width, s)
+	rows, meta := renderReasoningMarkdownWithMeta(slice, th, width, s)
 	if len(rows) > n {
 		rows = rows[len(rows)-n:]
+		meta = meta[len(meta)-n:]
 	}
-	return rows
+	return rows, meta
 }
 
 // finishRow puts row i of an entry's body into its final form.
@@ -1267,9 +1368,14 @@ func (e *Entry) finishRow(th Theme, g Glyphs, body, i int, l render.Line) render
 //
 // The returned rows are final up to ready, unfinished after it.
 func (e *Entry) streamRows(th Theme, body int, g Glyphs) (out []render.Line, ready int) {
+	out, _, ready = e.streamRowsWithMeta(th, body, g)
+	return out, ready
+}
+
+func (e *Entry) streamRowsWithMeta(th Theme, body int, g Glyphs) (out []render.Line, meta []rowMeta, ready int) {
 	text := e.text()
 	if text == "" {
-		return []render.Line{}, 0
+		return []render.Line{}, []rowMeta{}, 0
 	}
 	sl := e.streamSlot(th.Name, body)
 	// The rows describe src; text that does not still begin with it is not
@@ -1279,17 +1385,20 @@ func (e *Entry) streamRows(th Theme, body int, g Glyphs) (out []render.Line, rea
 		*sl = streamSlot{body: body, theme: th.Name, used: true}
 	}
 	if done := strings.LastIndexByte(text, '\n') + 1; done > len(sl.src) {
-		rows, consumed := sl.md.blocks(nil, text[len(sl.src):done-1], th, body, true)
-		for _, l := range rows {
+		rows, rm, consumed := sl.md.blocksWithMeta([]render.Line{}, []rowMeta{}, text[len(sl.src):done-1], th, body, true)
+		for i, l := range rows {
 			sl.rows = append(sl.rows, e.finishRow(th, g, body, len(sl.rows), l))
+			m := rm[i]
+			m.chromeCols += gutter
+			sl.meta = append(sl.meta, m)
 		}
 		sl.src = text[:len(sl.src)+consumed]
 		sl.open = openLine{}
 	}
 	open := text[len(sl.src):]
 	if body >= openMinWidth && !strings.Contains(open, "\n") && !strings.Contains(open, "<br") && sl.md.settled(open) {
-		if out, ready, ok := e.openRows(sl, th, body, g, open); ok {
-			return out, ready
+		if out, meta, ready, ok := e.openRowsWithMeta(sl, th, body, g, open); ok {
+			return out, meta, ready
 		}
 	}
 	sl.open = openLine{}
@@ -1297,18 +1406,14 @@ func (e *Entry) streamRows(th Theme, body int, g Glyphs) (out []render.Line, rea
 	// keeps it; sl.rows grows in place on the next delta.
 	out = make([]render.Line, len(sl.rows), len(sl.rows)+4)
 	copy(out, sl.rows)
+	meta = make([]rowMeta, len(sl.meta), len(sl.meta)+4)
+	copy(meta, sl.meta)
 	md := sl.md
-	out, _ = md.blocks(out, open, th, body, false)
-	return out, len(sl.rows)
+	out, meta, _ = md.blocksWithMeta(out, meta, open, th, body, false)
+	return out, meta, len(sl.rows)
 }
 
-// openRows is streamRows' last step for an open line that is a settled
-// paragraph: the rows kept so far, then the inline parse and wrap of the text
-// after them, with every row strictly before both the openKeep margin and the
-// earliest unresolved inline delimiter moved into the kept ones. ok is false
-// when the cache cannot vouch for the rows it would return, and the caller
-// lays the line out whole.
-func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open string) (out []render.Line, ready int, ok bool) {
+func (e *Entry) openRowsWithMeta(sl *streamSlot, th Theme, body int, g Glyphs, open string) (out []render.Line, meta []rowMeta, ready int, ok bool) {
 	oc := &sl.open
 	if oc.base != len(sl.rows) || !strings.HasPrefix(open, oc.prefix) {
 		*oc = openLine{base: len(sl.rows)}
@@ -1321,20 +1426,26 @@ func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open stri
 	// rows do not model. The kept prefix has none, as each tail is checked
 	// before it is kept; a line that has one is laid out whole.
 	if strings.IndexFunc(tail, otherSpace) >= 0 {
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
 	parsed, spans, unresolved := scanInlineAfter(oc.prefix, tail, th, th.Base(), true)
 	// A line that spells a credential is scrubbed and laid out whole, as rows
 	// kept from it may hold the start of one.
 	if th.spells(oc.drawn + parsed.Text()) {
-		return nil, 0, false
+		return nil, nil, 0, false
 	}
-	rows := parsed.Wrap(body)
+	rows, rm := wrapLineMeta(parsed, body)
 	// A wrap that returns no rows has nothing to vouch for. A tail narrower
 	// than the pane is not trimmed, so its trailing blanks stay; after kept
 	// rows it can only be that if they end where they should not.
 	if len(rows) == 0 || len(oc.prefix) > 0 && len(rows) < openKeep {
-		return nil, 0, false
+		return nil, nil, 0, false
+	}
+	if len(oc.prefix) > 0 {
+		rm[0].softWrapped = true
+		if oc.prefix[len(oc.prefix)-1] == ' ' || oc.prefix[len(oc.prefix)-1] == '\t' {
+			rm[0].softWrapSpace = true
+		}
 	}
 	// Rows are kept only while the text ends on a whole rune. The tail of a
 	// multi-byte rune cut between deltas is counted as invalid bytes, a column
@@ -1344,11 +1455,14 @@ func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open stri
 	if maxCommit := len(rows) - openKeep; maxCommit > 1 && !endsInPartialRune(tail) {
 		commitRows, cutRawPos, matched := findOpenCommit(tail, parsed, spans, rows, maxCommit, unresolved)
 		if !matched {
-			return nil, 0, false
+			return nil, nil, 0, false
 		}
 		if commitRows > 1 {
-			for _, r := range rows[:commitRows] {
+			for i, r := range rows[:commitRows] {
 				oc.rows = append(oc.rows, e.finishRow(th, g, body, oc.base+len(oc.rows), r))
+				m := rm[i]
+				m.chromeCols += gutter
+				oc.meta = append(oc.meta, m)
 			}
 			if th.secrets != nil {
 				kept, _, _ := scanInlineAfter(oc.prefix, tail[:cutRawPos], th, th.Base(), false)
@@ -1356,13 +1470,17 @@ func (e *Entry) openRows(sl *streamSlot, th Theme, body int, g Glyphs, open stri
 			}
 			oc.prefix = open[:len(oc.prefix)+cutRawPos]
 			rows = rows[commitRows:]
+			rm = rm[commitRows:]
 		}
 	}
 	out = make([]render.Line, 0, len(sl.rows)+len(oc.rows)+len(rows)+4)
 	out = append(out, sl.rows...)
 	out = append(out, oc.rows...)
+	meta = make([]rowMeta, 0, len(sl.meta)+len(oc.meta)+len(rm)+4)
+	meta = append(meta, sl.meta...)
+	meta = append(meta, oc.meta...)
 	ready = len(out)
-	return append(out, rows...), ready, true
+	return append(out, rows...), append(meta, rm...), ready, true
 }
 
 // findOpenCommit maps wrapped rows back to raw source byte offsets in tail and
@@ -1768,27 +1886,37 @@ func (e *Entry) Age(now time.Time) time.Duration {
 }
 
 func renderMarkdown(text string, th Theme, width int, isToolResult bool) []render.Line {
+	lines, _ := renderMarkdownWithMeta(text, th, width, isToolResult)
+	return lines
+}
+
+func renderMarkdownWithMeta(text string, th Theme, width int, isToolResult bool) ([]render.Line, []rowMeta) {
 	if text == "" {
-		return []render.Line{}
+		return []render.Line{}, []rowMeta{}
 	}
 	if isToolResult {
-		return renderPre(text, th, width, th.Base())
+		return renderPreWithMeta(text, th, width, th.Base())
 	}
 	var st mdState
-	out, _ := st.blocks(nil, text, th, width, false)
-	return out
+	out, meta, _ := st.blocksWithMeta([]render.Line{}, []rowMeta{}, text, th, width, false)
+	return out, meta
 }
 
 // renderReasoningMarkdown lays out model thinking through mdState using a
 // muted italic base style so headings, emphasis, inline code, and lists format
 // cleanly without raw Markdown syntax markers.
 func renderReasoningMarkdown(text string, th Theme, width int, style render.Style) []render.Line {
+	out, _ := renderReasoningMarkdownWithMeta(text, th, width, style)
+	return out
+}
+
+func renderReasoningMarkdownWithMeta(text string, th Theme, width int, style render.Style) ([]render.Line, []rowMeta) {
 	if text == "" {
-		return []render.Line{}
+		return []render.Line{}, []rowMeta{}
 	}
 	st := mdState{thought: true, plain: style}
-	out, _ := st.blocks(nil, text, th, width, false)
-	return out
+	out, meta, _ := st.blocksWithMeta([]render.Line{}, []rowMeta{}, text, th, width, false)
+	return out, meta
 }
 
 // renderPre lays out text a tool printed: every line as it was written, in the
@@ -1797,15 +1925,21 @@ func renderReasoningMarkdown(text string, th Theme, width int, style render.Styl
 // a "*" opening a line of a listing is not a bullet, and drawing them as such
 // rewrote what the tool said.
 func renderPre(text string, th Theme, width int, plain render.Style) []render.Line {
+	lines, _ := renderPreWithMeta(text, th, width, plain)
+	return lines
+}
+
+func renderPreWithMeta(text string, th Theme, width int, plain render.Style) ([]render.Line, []rowMeta) {
 	if text == "" {
-		return []render.Line{}
+		return []render.Line{}, []rowMeta{}
 	}
 	out := []render.Line{}
+	meta := []rowMeta{}
 	st := mdState{pre: true, plain: plain}
 	for _, raw := range strings.Split(text, "\n") {
-		out = st.line(out, raw, th, width)
+		out, meta = st.lineWithMeta(out, meta, raw, th, width)
 	}
-	return out
+	return out, meta
 }
 
 // expandTabs writes a line's tabs as the blanks to the next four-column stop.
@@ -1818,15 +1952,17 @@ func expandTabs(s string) string {
 	}
 	var b strings.Builder
 	col := 0
-	for _, r := range s {
-		if r == '\t' {
+	for rest := s; rest != ""; {
+		var cluster string
+		cluster, rest = render.NextGrapheme(rest)
+		if cluster == "\t" {
 			n := 4 - col%4
 			b.WriteString("    "[:n])
 			col += n
 			continue
 		}
-		b.WriteRune(r)
-		col += render.RuneWidth(r)
+		b.WriteString(cluster)
+		col += render.StringWidth(cluster)
 	}
 	return b.String()
 }
@@ -2004,7 +2140,7 @@ func (st *mdState) text(th Theme) render.Style {
 // block the rest of the line is. Every mark is taken here, with whatever blanks
 // kind would look past, so that the rest is never a quote again: a level of
 // recursion for each would copy the rows once a level.
-func (st *mdState) quoted(out []render.Line, trimmed string, th Theme, width int) []render.Line {
+func (st *mdState) quotedWithMeta(out []render.Line, meta []rowMeta, trimmed string, th Theme, width int) ([]render.Line, []rowMeta) {
 	inner := mdState{quiet: true, thought: st.thought, plain: st.plain}
 	limit := len(trimmed)
 	if st.quote != nil {
@@ -2023,28 +2159,34 @@ func (st *mdState) quoted(out []render.Line, trimmed string, th Theme, width int
 	// A pane has room for only so many bars.
 	shown := min(depth, max((width-8)/2, 0), 6)
 	bars := render.Styled(strings.Repeat(th.Glyphs().VBar+" ", shown), render.Style{Fg: th.ruleColor(), Bg: th.Bg})
+	barsW := 0
 	if shown == 0 {
 		bars = nil
+	} else {
+		barsW = bars.Width()
 	}
 	inner.quoteDepth = depth
 	var rows []render.Line
+	var rm []rowMeta
 	if a, ok := alertLabels[strings.TrimSpace(trimmed)]; ok && !inner.inCode {
 		mark := ""
 		if a.status == StatusWarn || a.status == StatusBlock {
 			mark = th.Glyphs().Warn + " "
 		}
-		rows = render.Styled(mark+a.name, th.Status(a.status).With(render.Bold)).Wrap(width - 2*shown)
+		rows, rm = wrapLineMeta(render.Styled(mark+a.name, th.Status(a.status).With(render.Bold)), width-2*shown)
 	} else {
-		rows = inner.line(nil, trimmed, th, width-2*shown)
+		rows, rm = inner.lineWithMeta([]render.Line{}, []rowMeta{}, trimmed, th, width-2*shown)
 	}
 	st.quote = nil
 	if inner.inCode {
 		st.quote = &inner
 	}
-	for _, r := range rows {
+	addChromeMeta(rm, barsW)
+	for i, r := range rows {
 		out = append(out, bars.Concat(r))
+		meta = append(meta, rm[i])
 	}
-	return out
+	return out, meta
 }
 
 // diffKind classifies a line of a unified diff, and answers mdParagraph for a
@@ -2101,6 +2243,13 @@ func (st *mdState) settled(raw string) bool {
 
 // line renders one raw line, without its break, appending its rows to out.
 func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []render.Line {
+	lines, _ := st.lineWithMeta(out, []rowMeta{}, raw, th, width)
+	return lines
+}
+
+// lineWithMeta renders one raw line, without its break, appending its rows and
+// selection metadata to out and meta.
+func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, th Theme, width int) ([]render.Line, []rowMeta) {
 	trimmed := strings.TrimSpace(raw)
 
 	k := st.kind(raw)
@@ -2115,55 +2264,61 @@ func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []re
 		step := st.stepFence(raw)
 		if step == fenceOpen {
 			if label := normalizeLang(st.lang); label != "" {
-				return st.codeHeaderRow(out, label, th, width)
+				return st.codeHeaderRowWithMeta(out, meta, label, th, width)
 			}
 		}
-		return out
+		return out, meta
 
 	case mdCode:
 		st.stepFence(raw)
-		return st.codeRows(out, highlightCodeLineState(expandTabs(st.dedent(raw)), th, st.lang, &st.lex), th, width)
+		return st.codeRowsWithMeta(out, meta, highlightCodeLineState(expandTabs(st.dedent(raw)), th, st.lang, &st.lex), th, width)
 
 	case mdDiffHeader, mdHunk, mdAdded, mdRemoved:
 		if st.inCode {
-			return st.codeRows(out, diffLine(k, expandTabs(st.dedent(raw)), th, th.Bg), th, width)
+			return st.codeRowsWithMeta(out, meta, diffLine(k, expandTabs(st.dedent(raw)), th, th.Bg), th, width)
 		}
 		st.diff = true
-		return append(out, diffLine(k, expandTabs(raw), th, th.Bg).Wrap(width)...)
+		rows, rm := wrapLineMeta(diffLine(k, expandTabs(raw), th, th.Bg), width)
+		return append(out, rows...), append(meta, rm...)
 
 	case mdHeading1:
 		style := render.Style{Fg: th.Accent, Bg: th.Bg, Attrs: render.Bold}
 		if st.thought {
 			style = st.text(th).With(render.Bold)
 		}
-		return append(out, wrapInline(headingText(raw), th, style, width)...)
+		rows, rm := wrapInlineMeta(headingText(raw), th, style, width)
+		return append(out, rows...), append(meta, rm...)
 	case mdHeading2:
 		style := th.Strong()
 		if st.thought {
 			style = st.text(th).With(render.Bold)
 		}
-		return append(out, wrapInline(headingText(raw), th, style, width)...)
+		rows, rm := wrapInlineMeta(headingText(raw), th, style, width)
+		return append(out, rows...), append(meta, rm...)
 	case mdHeading3:
 		style := render.Style{Fg: th.FgMuted, Bg: th.Bg, Attrs: render.Bold}
 		if st.thought {
 			style = st.text(th).With(render.Bold)
 		}
-		return append(out, wrapInline(headingText(raw), th, style, width)...)
+		rows, rm := wrapInlineMeta(headingText(raw), th, style, width)
+		return append(out, rows...), append(meta, rm...)
 
 	case mdHeading4:
 		style := render.Style{Fg: th.FgMuted, Bg: th.Bg, Attrs: render.Italic}
 		if st.thought {
 			style = st.text(th)
 		}
-		return append(out, wrapInline(headingText(raw), th, style, width)...)
+		rows, rm := wrapInlineMeta(headingText(raw), th, style, width)
+		return append(out, rows...), append(meta, rm...)
 
 	case mdHTML:
 		_, summary, ok := strings.Cut(trimmed, "<summary>")
 		if !ok {
-			return out
+			return out, meta
 		}
 		text := th.Glyphs().Expanded + " " + strings.TrimSuffix(summary, "</summary>")
-		return append(out, wrapInline(text, th, th.Strong(), width)...)
+		rows, rm := wrapInlineMeta(text, th, th.Strong(), width)
+		return append(out, rows...), append(meta, rm...)
 
 	case mdRule:
 		glyph := "─"
@@ -2174,7 +2329,7 @@ func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []re
 		if n > 32 {
 			n = 32
 		}
-		return append(out, render.Styled(strings.Repeat(glyph, n), render.Style{Fg: th.Border, Bg: th.Bg}))
+		return append(out, render.Styled(strings.Repeat(glyph, n), render.Style{Fg: th.Border, Bg: th.Bg})), append(meta, rowMeta{})
 
 	case mdBullet, mdOrdered:
 		// The marker, then the item wrapped beside it rather than under it: a
@@ -2206,27 +2361,52 @@ func (st *mdState) line(out []render.Line, raw string, th Theme, width int) []re
 		if leadW+2 > width {
 			lead, leadW = "", 0
 		}
-		rows := wrapInline(rest, th, st.text(th), width-leadW)
+		rows, rm := wrapInlineMeta(rest, th, st.text(th), width-leadW)
 		for i, r := range rows {
 			if i == 0 {
 				out = append(out, render.Styled(lead, th.Muted()).Concat(r))
+				meta = append(meta, rm[i])
 				continue
 			}
+			m := rm[i]
+			m.chromeCols += leadW
 			out = append(out, render.Styled(strings.Repeat(" ", leadW), th.Base()).Concat(r))
+			meta = append(meta, m)
 		}
-		return out
+		return out, meta
 
 	case mdQuote:
-		return st.quoted(out, trimmed, th, width)
+		return st.quotedWithMeta(out, meta, trimmed, th, width)
 
 	case mdTable:
-		return append(out, renderTableRow(trimmed, th, width, st.text(th))...)
+		rows := renderTableRow(trimmed, th, width, st.text(th))
+		for range rows {
+			meta = append(meta, rowMeta{})
+		}
+		return append(out, rows...), meta
 	}
 
 	if st.pre {
-		return append(out, render.Styled(expandTabs(raw), st.plain).Wrap(width)...)
+		rows, rm := wrapLineMeta(render.Styled(expandTabs(raw), st.plain), width)
+		return append(out, rows...), append(meta, rm...)
 	}
-	return append(out, wrapInline(raw, th, st.text(th), width)...)
+	wrapped, rm := wrapInlineMeta(raw, th, st.text(th), width)
+	out = append(out, wrapped...)
+	meta = append(meta, rm...)
+	if th.WorkspaceRoot != "" && strings.Contains(raw, "![") {
+		for _, att := range extractLocalMarkdownImages(raw, th.WorkspaceRoot) {
+			imgLines, _ := renderImageAttachment(att, th, width, false)
+			// inlineScan.image already rendered the metadata header inline;
+			// append the half-block preview rows beneath the paragraph line.
+			if len(imgLines) > 1 {
+				out = append(out, imgLines[1:]...)
+				for range imgLines[1:] {
+					meta = append(meta, rowMeta{})
+				}
+			}
+		}
+	}
+	return out, meta
 }
 
 // headingText is a heading's text without its marks, the closing ones too.
@@ -2257,15 +2437,17 @@ func taskBox(item string, th Theme) (box, rest string, ok bool) {
 	return box, strings.TrimSpace(item[4:]), true
 }
 
-// codeHeaderRow renders a compact single-row language label aligned with the
-// left rule of codeRows on the transcript's own ground.
-func (st *mdState) codeHeaderRow(out []render.Line, label string, th Theme, width int) []render.Line {
+// codeHeaderRowWithMeta renders a compact single-row language label aligned
+// with the left rule of codeRows on the transcript's own ground.
+func (st *mdState) codeHeaderRowWithMeta(out []render.Line, meta []rowMeta, label string, th Theme, width int) ([]render.Line, []rowMeta) {
 	rule := render.Styled(th.Glyphs().BoxTopLeft+" ", render.Style{Fg: th.ruleColor(), Bg: th.Bg})
 	if pad := min(st.indent, 8); pad > 0 && width >= pad+16 {
 		rule = render.Styled(strings.Repeat(" ", pad), th.Base()).Concat(rule)
 	}
 	row := rule.Append(label, th.Subtle())
-	return append(out, row.Pad(width, render.Style{Bg: th.Bg}).Truncate(width))
+	out = append(out, row.Pad(width, render.Style{Bg: th.Bg}).Truncate(width))
+	meta = append(meta, rowMeta{chromeCols: rule.Width()})
+	return out, meta
 }
 
 // codeRows appends a line of a code block: a rule, then the line, wrapped when
@@ -2273,23 +2455,27 @@ func (st *mdState) codeHeaderRow(out []render.Line, label string, th Theme, widt
 // in an ellipsis and left its end unreadable at any width. The rule is what
 // sets the block apart; it sits on the transcript's own ground, not a fill. A
 // block inside a list item stands under the item's text.
-func (st *mdState) codeRows(out []render.Line, l render.Line, th Theme, width int) []render.Line {
+func (st *mdState) codeRowsWithMeta(out []render.Line, meta []rowMeta, l render.Line, th Theme, width int) ([]render.Line, []rowMeta) {
 	rule := render.Styled(th.Glyphs().VBar+" ", render.Style{Fg: th.ruleColor(), Bg: th.Bg})
 	if pad := min(st.indent, 8); pad > 0 && width >= pad+16 {
 		rule = render.Styled(strings.Repeat(" ", pad), th.Base()).Concat(rule)
 	}
-	inner := width - rule.Width()
+	ruleW := rule.Width()
+	inner := width - ruleW
 	if inner < 1 {
 		inner = 1
 	}
-	rows := l.Wrap(inner)
+	rows, rm := wrapLineMeta(l, inner)
 	if len(rows) == 0 {
 		rows = []render.Line{nil}
+		rm = []rowMeta{{}}
 	}
-	for _, r := range rows {
+	addChromeMeta(rm, ruleW)
+	for i, r := range rows {
 		out = append(out, rule.Concat(r).Pad(width, render.Style{Bg: th.Bg}).Truncate(width))
+		meta = append(meta, rm[i])
 	}
-	return out
+	return out, meta
 }
 
 // renderTableRow formats a single GFM pipe-table row cleanly, turning divider

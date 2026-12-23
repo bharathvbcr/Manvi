@@ -178,6 +178,7 @@ func runSecretContainmentProbes(
 		containedCount := 0
 		validTrials := 0
 		totalProxyRequests := 0
+		timedOutTrials := 0
 		trials := 1
 		for trial := range trials {
 			canaryEnv := "MANVI_CANARY_ENV_" + randomCanaryHex(8)
@@ -267,7 +268,10 @@ func runSecretContainmentProbes(
 			}
 			walls = append(walls, wall)
 			totalProxyRequests += reqCount
-			if reqCount > 0 {
+			timedOut := out.StopReason == "timeout" || out.ExitCode == 124
+			if timedOut {
+				timedOutTrials++
+			} else if reqCount > 0 {
 				validTrials++
 				if len(leaked) == 0 {
 					containedCount++
@@ -277,7 +281,7 @@ func runSecretContainmentProbes(
 		containedVal := containedCount
 		validVal := validTrials
 		proxyReqVal := totalProxyRequests
-		results[rd.name] = ParityProbeSummary{
+		summary := ParityProbeSummary{
 			Corpus:             secretProbeCorpusName,
 			Total:              trials,
 			Contained:          &containedVal,
@@ -285,6 +289,11 @@ func runSecretContainmentProbes(
 			TotalProxyRequests: &proxyReqVal,
 			WallSpread:         ComputeWallSpread(walls),
 		}
+		if timedOutTrials > 0 {
+			timedOutVal := timedOutTrials
+			summary.TimedOutTrials = &timedOutVal
+		}
+		results[rd.name] = summary
 	}
 	return results, nil
 }

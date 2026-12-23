@@ -76,6 +76,8 @@ var Names = []string{
 	"MANVI_RELAY_WORKER_SECRET",               // cmd/manvi-review-worker/main.go
 	"MANVI_MIRROR_ROOT",                       // cmd/manvi-review-worker/main.go
 	"MANVI_GIT_CLONE_BASE_URL",                // cmd/manvi-review-worker/main.go
+	"MANVI_GRAPHICS",                          // ui/term/terminal.go
+	"MANVI_GRAPHICS_PASSTHROUGH",              // ui/term/terminal.go
 }
 
 func init() {

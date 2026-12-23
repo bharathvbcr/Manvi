@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -23,6 +24,8 @@ type (
 	ActionRune struct{ Runes []rune }
 	// ActionPaste is pasted text.
 	ActionPaste struct{ Text string }
+	// ActionPasteImage is a pasted image from the OS clipboard.
+	ActionPasteImage struct{ Image ui.ImageAttachment }
 	// ActionResize is a new terminal size.
 	ActionResize struct{ W, H int }
 	// ActionClick is a pointer press. Button follows input.MouseButton:
@@ -121,6 +124,7 @@ type (
 func (ActionKey) action()             {}
 func (ActionRune) action()            {}
 func (ActionPaste) action()           {}
+func (ActionPasteImage) action()      {}
 func (ActionResize) action()          {}
 func (ActionClick) action()           {}
 func (ActionRelease) action()         {}
@@ -145,12 +149,36 @@ func (ActionCopyResult) action()      {}
 // dispatcher that called the harness directly could not be tested without one.
 type Effect interface{ effect() }
 
+// ImageList holds optional multimodal image blocks on EffectSubmit while
+// keeping EffectSubmit comparable with == / != when no images are attached.
+type ImageList struct {
+	Blocks []llm.ImageBlock
+}
+
+// NewImageList returns nil when blocks is empty so text-only EffectSubmit
+// values compare equal to struct literals omitting Images.
+func NewImageList(blocks []llm.ImageBlock) *ImageList {
+	if len(blocks) == 0 {
+		return nil
+	}
+	return &ImageList{Blocks: blocks}
+}
+
+// ImageBlocks returns the image blocks carried by an EffectSubmit.
+func (e EffectSubmit) ImageBlocks() []llm.ImageBlock {
+	if e.Images == nil {
+		return nil
+	}
+	return e.Images.Blocks
+}
+
 // The effects.
 type (
-	// EffectSubmit sends a prompt to a session.
+	// EffectSubmit sends a prompt (and optional multimodal image blocks) to a session.
 	EffectSubmit struct {
 		SessionID string
 		Text      string
+		Images    *ImageList
 	}
 	// EffectCancel stops a session's running turn.
 	EffectCancel struct{ SessionID string }
@@ -215,9 +243,10 @@ func (EffectQuit) effect()           {}
 // Submit, and the TUI renders that error, rather than either package pretending
 // a turn ran.
 type Host interface {
-	// Submit runs a turn. Events are delivered to the sink the host was built
-	// with; the returned error ends the turn.
-	Submit(ctx context.Context, sessionID, text string) error
+	// Submit runs a turn with text and optional multimodal image attachments.
+	// Events are delivered to the sink the host was built with; the returned
+	// error ends the turn.
+	Submit(ctx context.Context, sessionID, text string, images ...llm.ImageBlock) error
 	// Cancel stops a running turn. It must be safe to call when nothing runs.
 	Cancel(sessionID string)
 	// Command runs a named harness command — the same code paths the CLI

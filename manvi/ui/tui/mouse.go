@@ -208,6 +208,14 @@ func (a *App) click(t ActionClick) []Effect {
 	// keyboard: until it is answered, clicks belong to it and to nothing
 	// behind it.
 	if card := v.Approval(); card != nil {
+		// Left-button drag inside the approval card body selects text for
+		// inspection without ever admitting, confirming, or denying the
+		// pending decision.
+		if t.Button == 1 && card.InBody(t.X, t.Y) {
+			card.BeginDrag(t.X, t.Y)
+			return nil
+		}
+		card.ClearSelection()
 		// The left button only, as the overlays take it: a confirmation that a
 		// middle or right press can trigger is one the ledger cannot tell from
 		// a deliberate one. A press outside the card does nothing to it. One
@@ -249,6 +257,9 @@ func (a *App) click(t ActionClick) []Effect {
 		v.Focus = CtxPrompt
 		v.Scroll.SelectNone()
 		v.Scroll.ClearSelection()
+		if v.Inspector != nil {
+			v.Inspector.ClearSelection()
+		}
 		if idx, ok := v.Prompt.IndexAtPoint(t.X, t.Y); ok {
 			v.Prompt.SetCursor(idx)
 		}
@@ -270,6 +281,9 @@ func (a *App) click(t ActionClick) []Effect {
 	// arithmetic, and the one in a click handler is the one that goes stale.
 	if v.Scroll.Contains(t.X, t.Y) {
 		v.Focus = CtxScrollback
+		if v.Inspector != nil {
+			v.Inspector.ClearSelection()
+		}
 		if t.Button == 3 {
 			// Right-click copies active drag selection if any, else the entry under pointer.
 			if drag := v.Scroll.DragSelectedText(); drag != "" {
@@ -288,14 +302,37 @@ func (a *App) click(t ActionClick) []Effect {
 				v.Scroll.SelectAt(t.Y)
 				v.Scroll.ClearSelection()
 				v.Scroll.ToggleCapsule(capStart)
+				a.clickCount = 0
 				return nil
 			}
-			if t.Button == 1 {
-				v.Scroll.BeginDrag(t.X, t.Y)
+			clicks := a.registerClick(t.X, t.Y)
+			col := v.Scroll.ColAt(t.X)
+			if col < gutter {
+				if v.Scroll.SelectAt(t.Y) && clicks >= 2 {
+					v.Scroll.ClearSelection()
+					v.Scroll.ToggleFold()
+					a.clickCount = 0
+					return nil
+				}
+				if t.Button == 1 {
+					v.Scroll.BeginDrag(t.X, t.Y)
+				}
+				return nil
 			}
-			if v.Scroll.SelectAt(t.Y) && a.doubleClick(t.X, t.Y) {
-				v.Scroll.ClearSelection()
-				v.Scroll.ToggleFold()
+			v.Scroll.SelectAt(t.Y)
+			if t.Button == 1 {
+				switch (clicks - 1) % 3 {
+				case 0:
+					v.Scroll.BeginDrag(t.X, t.Y)
+				case 1:
+					if !v.Scroll.SelectWordAt(t.X, t.Y) {
+						v.Scroll.BeginDrag(t.X, t.Y)
+					}
+				case 2:
+					if !v.Scroll.SelectLogicalLineAt(t.X, t.Y) {
+						v.Scroll.BeginDrag(t.X, t.Y)
+					}
+				}
 			}
 		}
 		return nil
@@ -304,6 +341,9 @@ func (a *App) click(t ActionClick) []Effect {
 	v.Focus = CtxPrompt
 	v.Scroll.SelectNone()
 	v.Scroll.ClearSelection()
+	if v.Inspector != nil {
+		v.Inspector.ClearSelection()
+	}
 	return nil
 }
 
@@ -317,7 +357,21 @@ func (a *App) motion(t ActionMotion) []Effect {
 		return nil
 	}
 	if t.Button == 1 {
-		if v := a.Current(); v != nil && a.overlay == nil && a.mode == ModeSession && v.Approval() == nil {
+		if a.inspectorModalOpen() {
+			a.Current().Inspector.UpdateDrag(t.X, t.Y)
+			return nil
+		}
+		if v := a.Current(); v != nil && a.overlay == nil && a.mode == ModeSession {
+			if card := v.Approval(); card != nil {
+				if card.Dragging() {
+					card.UpdateDrag(t.X, t.Y)
+				}
+				return nil
+			}
+			if v.Inspector != nil && v.Inspector.Dragging() {
+				v.Inspector.UpdateDrag(t.X, t.Y)
+				return nil
+			}
 			v.Scroll.UpdateDrag(t.X, t.Y)
 		}
 		return nil
@@ -348,11 +402,24 @@ func scrollFraction(y int, view render.Rect) float64 {
 	return float64(y-view.Y) / float64(view.H-1)
 }
 
+// registerClick tracks consecutive clicks at the same cell within DoublePress
+// and returns the 1-based click count (1 = single, 2 = double, 3 = triple).
+func (a *App) registerClick(x, y int) int {
+	now := time.Now()
+	if a.now != nil {
+		now = a.now()
+	}
+	if x == a.lastClickX && y == a.lastClickY && now.Sub(a.lastClick) < DoublePress {
+		a.clickCount++
+	} else {
+		a.clickCount = 1
+	}
+	a.lastClick, a.lastClickX, a.lastClickY = now, x, y
+	return a.clickCount
+}
+
 // doubleClick reports whether this press is the second at the same cell
 // within the confirmation window, and records it either way.
 func (a *App) doubleClick(x, y int) bool {
-	now := time.Now()
-	again := x == a.lastClickX && y == a.lastClickY && now.Sub(a.lastClick) < DoublePress
-	a.lastClick, a.lastClickX, a.lastClickY = now, x, y
-	return again
+	return a.registerClick(x, y) >= 2
 }

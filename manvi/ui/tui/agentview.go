@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -50,8 +51,9 @@ type AgentView struct {
 	retiredSincePaint bool
 
 	// queued holds follow-up prompts typed while a turn was running.
-	queued      []string
-	queuePaused bool
+	queued       []string
+	queuedImages [][]llm.ImageBlock
+	queuePaused  bool
 
 	// phase is what the running turn was last seen doing, and outcome how the
 	// last turn ended, until the operator has seen it. Both are for the
@@ -525,19 +527,42 @@ func (v *AgentView) PendingApprovals() int {
 }
 
 // Queue adds a follow-up to run when the current turn ends.
-func (v *AgentView) Queue(text string) { v.queued = append(v.queued, text) }
+func (v *AgentView) Queue(text string) {
+	v.QueueContent(text, nil)
+}
 
-// Dequeue takes the next queued follow-up.
+// QueueContent adds a multimodal follow-up prompt (text and optional images)
+// to run when the current turn ends.
+func (v *AgentView) QueueContent(text string, images []llm.ImageBlock) {
+	if v == nil {
+		return
+	}
+	v.queued = append(v.queued, text)
+	v.queuedImages = append(v.queuedImages, images)
+}
+
+// Dequeue takes the next queued follow-up text.
 func (v *AgentView) Dequeue() (string, bool) {
+	text, _, ok := v.DequeueContent()
+	return text, ok
+}
+
+// DequeueContent takes the next queued follow-up prompt and its images.
+func (v *AgentView) DequeueContent() (string, []llm.ImageBlock, bool) {
 	if v == nil || len(v.queued) == 0 {
-		return "", false
+		return "", nil, false
 	}
 	next := v.queued[0]
 	v.queued = v.queued[1:]
+	var imgs []llm.ImageBlock
+	if len(v.queuedImages) > 0 {
+		imgs = v.queuedImages[0]
+		v.queuedImages = v.queuedImages[1:]
+	}
 	if len(v.queued) == 0 {
 		v.queuePaused = false
 	}
-	return next, true
+	return next, imgs, true
 }
 
 // PopNextQueued removes and returns the next queued follow-up prompt.
@@ -552,6 +577,7 @@ func (v *AgentView) ClearQueue() int {
 	}
 	n := len(v.queued)
 	v.queued = nil
+	v.queuedImages = nil
 	v.queuePaused = false
 	return n
 }
@@ -841,6 +867,14 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 			DrawStrictBanner(b, banner, th, v.Status)
 		}
 
+		// Compact image attachment preview strip directly above the composer
+		// when the operator has pasted or attached images to the current draft.
+		if chips := v.Prompt.InspectImages(); len(chips) > 0 && area.H > 3 {
+			var strip render.Rect
+			area, strip = area.SplitBottom(1)
+			v.drawImageChipStrip(b, strip, th, chips)
+		}
+
 		// Queued follow-ups sit directly above the composer, where they explain why
 		// typing while busy did not send.
 		if len(v.queued) > 0 && area.H > 4 {
@@ -1099,6 +1133,30 @@ func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th
 		text += "· " + g.Warn + " not a strict run: " + why + " "
 	}
 	render.Styled(text, st).Truncate(r.W).Draw(b, r.X, r.Y)
+}
+
+func (v *AgentView) drawImageChipStrip(b *render.Buffer, r render.Rect, th Theme, chips []ImageChip) {
+	if r.Empty() || len(chips) == 0 {
+		return
+	}
+	b.Fill(r, ' ', th.Base())
+	badge := "img"
+	if th.Unicode {
+		badge = "▣"
+	}
+	line := render.Styled(fmt.Sprintf("%s %d/%d attached: ", badge, len(chips), ui.MaxImagesPerTurn), th.Status(StatusInfo))
+	for i, c := range chips {
+		if i > 0 {
+			line = line.Append("  ", th.Subtle())
+		}
+		summary := ui.ShortMediaType(c.MediaType)
+		if c.Width > 0 && c.Height > 0 {
+			summary += fmt.Sprintf(" %dx%d", c.Width, c.Height)
+		}
+		summary += " " + ui.FormatByteSize(c.ByteSize)
+		line = line.Append(summary, th.Muted())
+	}
+	line.Truncate(r.W).Draw(b, r.X, r.Y)
 }
 
 func (v *AgentView) drawQueue(b *render.Buffer, r render.Rect, th Theme) {

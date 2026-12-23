@@ -21,6 +21,13 @@ func toolStartEvent(tool, callID string, args map[string]any) ui.Event {
 	}
 }
 
+// appendRan records a call that has finished: only such a command is listed as
+// executed.
+func appendRan(v *AgentView, start ui.Event) {
+	v.Scroll.Append(start)
+	v.Scroll.Append(ui.Event{Kind: ui.KindToolResult, Tool: start.Tool, CallID: start.CallID, Text: "ok"})
+}
+
 func TestCommandDrawerAggregationNewestFirstAndCopy(t *testing.T) {
 	a, _ := newTestApp()
 	v := a.Current()
@@ -33,7 +40,7 @@ func TestCommandDrawerAggregationNewestFirstAndCopy(t *testing.T) {
 	newerSuggested := "make verify"
 
 	v.Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```bash\n" + olderSuggested + "\n```"})
-	v.Scroll.Append(toolStartEvent("shell", "c1", map[string]any{"cmd": olderExecuted}))
+	appendRan(v, toolStartEvent("shell", "c1", map[string]any{"cmd": olderExecuted}))
 	v.Scroll.Append(toolStartEvent("shell", "c2", map[string]any{"command": longMultilineExecuted}))
 	// Absorbed tool result must not clobber the KindToolStart command arguments.
 	v.Scroll.Append(ui.Event{Kind: ui.KindToolResult, Tool: "shell", CallID: "c2", Text: "ok\n"})
@@ -97,7 +104,7 @@ func TestCommandDrawerAggregationNewestFirstAndCopy(t *testing.T) {
 func TestCommandDrawerTabDraftsAndRespectsExistingDraft(t *testing.T) {
 	a, _ := newTestApp()
 	v := a.Current()
-	v.Scroll.Append(toolStartEvent("shell", "c1", map[string]any{"command": "go test ./ui/tui"}))
+	appendRan(v, toolStartEvent("shell", "c1", map[string]any{"command": "go test ./ui/tui"}))
 
 	key(a, "alt+x")
 	if a.overlay == nil || a.overlay.Kind != OverlayCommands {
@@ -160,7 +167,7 @@ func TestCommandDrawerApprovalPinningQuietGateAndEscSafety(t *testing.T) {
 			a.now = func() time.Time { return now }
 
 			v := a.Current()
-			v.Scroll.Append(toolStartEvent("shell", "c1", map[string]any{"command": "git status"}))
+			appendRan(v, toolStartEvent("shell", "c1", map[string]any{"command": "git status"}))
 
 			reply := make(chan ui.Decision, 1)
 			a.Dispatch(ActionApprovalRequest{
@@ -260,7 +267,7 @@ func TestCommandDrawerFilterByTagAndSubstringAndPreviewScroll(t *testing.T) {
 	v := a.Current()
 	multiLine := "line1_alpha\nline2_beta\nline3_gamma\nline4_delta\nline5_tail_marker"
 	v.Scroll.Append(ui.Event{Kind: ui.KindText, Text: "```bash\necho executed_word_in_suggested\n```"})
-	v.Scroll.Append(toolStartEvent("shell", "c1", map[string]any{"command": multiLine}))
+	appendRan(v, toolStartEvent("shell", "c1", map[string]any{"command": multiLine}))
 	a.Dispatch(ActionApprovalRequest{
 		SessionID: v.ID,
 		Request: ui.Request{
@@ -379,7 +386,7 @@ func TestExtendedFenceInfoAndPromptStripping(t *testing.T) {
 
 func TestCommandDrawerClearsOnSessionSwitch(t *testing.T) {
 	a, _ := newTestApp()
-	a.Current().Scroll.Append(toolStartEvent("shell", "c1", map[string]any{"command": "ls -la"}))
+	appendRan(a.Current(), toolStartEvent("shell", "c1", map[string]any{"command": "ls -la"}))
 	key(a, "alt+x")
 	if a.overlay == nil || a.overlay.Kind != OverlayCommands {
 		t.Fatal("OverlayCommands did not open")
@@ -396,7 +403,7 @@ func TestCommandDrawerBoundsOnLongTranscript(t *testing.T) {
 	a, _ := newTestApp()
 	v := a.Current()
 	for i := 0; i < maxSuggestions+40; i++ {
-		v.Scroll.Append(toolStartEvent("shell", fmt.Sprintf("c%d", i), map[string]any{
+		appendRan(v, toolStartEvent("shell", fmt.Sprintf("c%d", i), map[string]any{
 			"command": fmt.Sprintf("echo step-%03d", i),
 		}))
 	}
@@ -416,7 +423,7 @@ func TestCommandDrawerBoundsOnLongTranscript(t *testing.T) {
 	for i := 0; i < 6; i++ {
 		v2.Scroll.Append(ui.Event{Kind: ui.KindText, Text: bigBlock})
 	}
-	v2.Scroll.Append(toolStartEvent("shell", "newest", map[string]any{"command": "echo newest-cmd"}))
+	appendRan(v2, toolStartEvent("shell", "newest", map[string]any{"command": "echo newest-cmd"}))
 	items2 := sessionCommandItems(v2)
 	if len(items2) == 0 || items2[0].Value != "echo newest-cmd" {
 		t.Fatalf("newer command lost when older transcript exceeded budget: got %d items", len(items2))
@@ -427,7 +434,7 @@ func TestCommandDrawerBoundsOnLongTranscript(t *testing.T) {
 // missing or the terminal may refuse, and only ActionCopyResult knows.
 func TestCommandDrawerReportsTheCopyResultNotTheKeyPress(t *testing.T) {
 	a, _ := newTestApp()
-	a.Current().Scroll.Append(toolStartEvent("shell", "c1", map[string]any{"command": "git status"}))
+	appendRan(a.Current(), toolStartEvent("shell", "c1", map[string]any{"command": "git status"}))
 	key(a, "alt+x")
 	before, _ := a.Notice()
 	fx := key(a, "enter")
@@ -453,7 +460,7 @@ func TestCommandDrawerPreviewIsSizedToTheCommand(t *testing.T) {
 	open := func(w, h int, cmds ...string) (*App, string) {
 		a, _ := newTestApp()
 		for i, c := range cmds {
-			a.Current().Scroll.Append(toolStartEvent("shell", fmt.Sprintf("c%d", i), map[string]any{"command": c}))
+			appendRan(a.Current(), toolStartEvent("shell", fmt.Sprintf("c%d", i), map[string]any{"command": c}))
 		}
 		key(a, "alt+x")
 		b := drawAt(a, w, h)
