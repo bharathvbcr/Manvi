@@ -332,14 +332,16 @@ func TestFileViewNavigationSearchJumpCopyDismiss(t *testing.T) {
 		t.Fatalf("after :30: cursor=%d, want 29", fv.cursor)
 	}
 
-	// `y` copies current line via EffectCopy.
+	// `y` copies current line via EffectCopy. Neither key says it is copied: a
+	// clipboard may refuse, and only ActionCopyResult knows.
+	a.notice = ""
 	fx := a.Dispatch(ActionRune{Runes: []rune{'y'}})
 	if len(fx) != 1 {
 		t.Fatalf("expected 1 EffectCopy from y, got %v", fx)
 	}
 	cp, ok := fx[0].(EffectCopy)
-	if !ok || !strings.Contains(cp.Text, "fn30") {
-		t.Fatalf("unexpected EffectCopy payload: %+v", fx[0])
+	if !ok || !strings.Contains(cp.Text, "fn30") || cp.Label != "line 30" || a.notice != "" {
+		t.Fatalf("unexpected EffectCopy payload: %+v, notice %q", fx[0], a.notice)
 	}
 
 	// `Y` copies full file via EffectCopy.
@@ -348,8 +350,8 @@ func TestFileViewNavigationSearchJumpCopyDismiss(t *testing.T) {
 		t.Fatalf("expected 1 EffectCopy from Y, got %v", fx)
 	}
 	cp, ok = fx[0].(EffectCopy)
-	if !ok || !strings.Contains(cp.Text, "package demo") || !strings.Contains(cp.Text, "fn80") {
-		t.Fatalf("unexpected full-file EffectCopy payload length=%d", len(cp.Text))
+	if !ok || !strings.Contains(cp.Text, "package demo") || !strings.Contains(cp.Text, "fn80") || cp.Label != fv.Path || a.notice != "" {
+		t.Fatalf("unexpected full-file EffectCopy payload length=%d label=%q, notice %q", len(cp.Text), cp.Label, a.notice)
 	}
 
 	// Mouse wheel scrolls and `q` dismisses.

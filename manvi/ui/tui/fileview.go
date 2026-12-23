@@ -1137,13 +1137,11 @@ func (a *App) fileViewKey(binding string) []Effect {
 		}
 	case "y":
 		if text, lineNo := fv.CurrentLineText(); lineNo > 0 {
-			a.setNotice(fmt.Sprintf("copied line %d (%d bytes)", lineNo, len(text)), StatusInfo)
-			return []Effect{EffectCopy{Text: text}}
+			return []Effect{EffectCopy{Text: text, Label: fmt.Sprintf("line %d", lineNo)}}
 		}
 	case "Y":
 		if text := fv.FullText(); text != "" {
-			a.setNotice(fmt.Sprintf("copied %s (%s)", fv.Path, fileSizeLabel(int64(len(text)))), StatusInfo)
-			return []Effect{EffectCopy{Text: text}}
+			return []Effect{EffectCopy{Text: text, Label: fv.Path}}
 		}
 	}
 	return nil
