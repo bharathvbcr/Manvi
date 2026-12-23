@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Automatic compaction: when a conversation has nearly filled the context window, the session's model summarizes it and the turn goes on from the summary, instead of old results being shortened and the oldest exchanges dropped. It works in the middle of a long turn, says so in the transcript, and costs one model request. It is on by default for `manvi run`, the terminal UI, ACP and sub-agents; set `harness.auto_compact=false` to turn it off."
+}

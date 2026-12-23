@@ -69,8 +69,11 @@ import (
 //	protected tail (ProtectedTail messages)   the strategy's keep, in tool uses.
 //	headroom (CompactionHeadroomNum/Den)   the strategy's clear_at_least, so a
 //	    clear is skipped unless it buys that much and the cache write is worth it.
-//	summarisation   Manvi has none; threshold compaction (compact_20260112) is a
-//	    different feature that the docs say not to combine with this one.
+//	summarisation   not an operation of this file. Loop.Summarize (/compact) and
+//	    autoSummarize, which runs before anything here is due, replace the whole
+//	    conversation, so no signed block is left behind an edit. The server's threshold compaction
+//	    (compact_20260112) is a different feature that the docs say not to
+//	    combine with this one.
 //
 // A client-side edit that is still present on such a conversation is made safe
 // by stripping, not by avoiding it: session.Log.StripStaleReasoning removes
@@ -1699,7 +1702,8 @@ func (p EvictionPlan) Apply(log *session.Log) error {
 // compaction still leave history above budget.Threshold().
 //
 // It preserves:
-//   - the opening user task (first user message),
+//   - the opening user task (first user message), or the summary that stands
+//     for it once /compact has replaced the conversation,
 //   - the latest active turn prompt (last non-tool-result user message), and
 //   - the newest complete exchange (never splitting a tool call from its
 //     matching tool result).
@@ -1769,7 +1773,7 @@ func planEvictionFor(
 	// Identify protected anchor units: opening user task, latest active turn
 	// prompt, and newest complete exchange.
 	openingUnit := -1
-	if spans[0].Message.Role == llm.RoleUser && !spans[0].IsEvictionNotice {
+	if spans[0].Message.Role == llm.RoleUser && (!spans[0].IsEvictionNotice || spans[0].IsSummary) {
 		openingUnit = 0
 	}
 	latestPromptUnit := -1

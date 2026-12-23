@@ -1177,7 +1177,7 @@ var schemaKeys = collectSchemaKeys(
 	SystemPromptData{}, NullResponseData{}, StreamRetryData{}, VerifyReportData{}, PromptAssembledData{}, StepEndData{},
 	ToolActivationData{}, ToolDeactivationData{}, LeaseChangedData{},
 	MessageData{}, ToolCallData{}, ToolResultData{}, DenialData{}, QualificationData{}, GrantData{},
-	DropData{}, CompactionData{}, MalformedCallData{}, MalformedRecoveryData{}, DecodingData{}, ContextWindowData{}, OverflowData{},
+	DropData{}, CompactionData{}, EvictionData{}, StepStartData{}, MalformedCallData{}, MalformedRecoveryData{}, DecodingData{}, ContextWindowData{}, OverflowData{},
 	FrameData{}, NoticeData{}, llm.ToolSchema{},
 	llm.TextBlock{}, llm.ReasoningBlock{}, llm.ImageBlock{}, llm.ToolCallBlock{}, llm.ToolResultBlock{},
 	llm.AssistantProvenance{}, llm.Drop{}, llm.Usage{},

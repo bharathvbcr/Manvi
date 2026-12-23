@@ -77,6 +77,7 @@ func TestHarnessKeysMatchTheSharedOwner(t *testing.T) {
 		{toolIdleTurnsKey, harnessrun.ToolIdleTurnsKey},
 		{coreToolsOnlyKey, harnessrun.CoreToolsOnlyKey},
 		{dynamicToolsKey, harnessrun.DynamicToolsKey},
+		{autoCompactKey, harnessrun.AutoCompactKey},
 		{bedrockRegionKey, harnessrun.BedrockRegionKey},
 		{bedrockModelKey, harnessrun.BedrockModelKey},
 	} {

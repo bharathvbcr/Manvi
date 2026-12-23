@@ -35,7 +35,6 @@ var uiCommands = []CommandSpec{
 	},
 	{
 		Name:      "stack",
-		Aliases:   []string{"compact"},
 		Args:      "[on|off]",
 		ArgPolicy: ArgsToggleOnOff,
 		Summary:   "toggle stacked work capsules",
@@ -46,7 +45,7 @@ var uiCommands = []CommandSpec{
 		Detail:  "Show or hide routine index and provenance notices in the transcript (Alt+V)."},
 	// /quiet is the same switch seen from the other side, so it has its own
 	// row rather than an alias: an alias is a second spelling of a command
-	// (compact for stack), and its usage line is the command's own, so
+	// (cls for clear), and its usage line is the command's own, so
 	// "/quiet on" would have read as "/verbose on". Here on means quiet.
 	{Name: "quiet", Args: "[on|off]", ArgPolicy: ArgsToggleOnOff,
 		Summary: "hide routine transcript notices",
@@ -469,7 +468,7 @@ func (a *App) runCommand(name, args string) []Effect {
 			a.toggleInspector()
 		}
 		return nil
-	case "stack", "compact":
+	case "stack":
 		if toggleState != nil {
 			a.setStackWork(*toggleState)
 		} else {

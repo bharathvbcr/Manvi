@@ -474,6 +474,7 @@ func TestTUICommandArgsIncludeCheckAndAllowCmdFlag(t *testing.T) {
 		"map":      true, // bare /map defaults to status
 		"schedule": true, // TUI-only scheduled session resumption via manvi serve daemon
 		"version":  true, // TUI /version rejects arguments
+		"compact":  true, // acts on an open conversation; there is no CLI form
 	}
 	for _, c := range h.Commands() {
 		if tuiOverride[c.Name] {
