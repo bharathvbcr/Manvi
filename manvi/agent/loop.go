@@ -1683,6 +1683,17 @@ func (l *Loop) declarableSchemas() []llm.ToolSchema {
 	}
 }
 
+// QualificationKind classifies why an allowed tool call or turn summary was
+// qualified (allowed, but not on the rules alone).
+type QualificationKind = session.QualificationKind
+
+const (
+	QualificationPosture  = session.QualificationPosture
+	QualificationGrant    = session.QualificationGrant
+	QualificationDegraded = session.QualificationDegraded
+	QualificationHardRule = session.QualificationHardRule
+)
+
 // Outcome summarises a completed turn.
 type Outcome struct {
 	Steps      int
@@ -1713,6 +1724,13 @@ type Outcome struct {
 	// effects landed. Folding them together reported a yolo run, in which
 	// nothing is refused, as one in which every write was.
 	Qualified int
+	// QualifiedByKind breaks down Qualified by semantic QualificationKind
+	// (posture, grant, degraded) so downstream faces can distinguish standing
+	// posture demotions from human grants and unexpected degraded checks.
+	QualifiedByKind map[QualificationKind]int
+	// HardRulesOff is how many qualified calls ran while the hard rules were
+	// off, without one being known to object: nobody checked.
+	HardRulesOff int
 	// Repeated is how many calls were refused for being verbatim repeats. It is
 	// reported rather than folded into Denied: a policy refusal and a model
 	// going in circles are different problems with different fixes.
@@ -3009,6 +3027,7 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		if _, err := l.appendEvent(session.PolicyQualified, session.QualificationData{
 			ToolCallID: id, Tool: name,
 			Reason: result.Text, Degraded: result.Degraded,
+			QualificationKind: QualificationDegraded,
 		}); err != nil {
 			return err
 		}
@@ -3045,10 +3064,21 @@ func (l *Loop) recordPolicy(out *Outcome, id llm.CallID, name string, result too
 		// excluding fully blocked calls that also carry Degraded notes.
 		if !result.Blocked && result.Qualified() {
 			out.Qualified++
+			kind := session.ClassifyQualification(result.Severity, result.Demoted, result.Widened, result.GrantID, len(result.Grants) > 0, result.Degraded)
+			if kind != "" {
+				if out.QualifiedByKind == nil {
+					out.QualifiedByKind = make(map[QualificationKind]int)
+				}
+				out.QualifiedByKind[kind]++
+			}
+			if kind != QualificationHardRule && session.HardRulesOff(result.Degraded) {
+				out.HardRulesOff++
+			}
 			if _, err := l.appendEvent(session.PolicyQualified, session.QualificationData{
 				ToolCallID: id, Tool: name,
 				Rule: result.Rule, Severity: result.Severity, Reason: result.PolicyReason,
 				Demoted: result.Demoted, Widened: result.Widened, Degraded: result.Degraded,
+				QualificationKind: kind,
 			}); err != nil {
 				return err
 			}

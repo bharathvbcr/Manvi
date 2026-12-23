@@ -313,3 +313,13 @@ func TestEveryVariableTheModuleReadsIsAcceptedByTheRegistry(t *testing.T) {
 			len(unknown), strings.Join(unknown, "\n  "))
 	}
 }
+
+func TestProxyBridgeAliasAcceptedByRegistry(t *testing.T) {
+	reg, err := flags.NewHarnessRegistry("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.ValidateEnv([]string{"MANVI_PROXY_BRIDGE_BIN=/usr/local/bin/manvi-proxy-bridge"}); err != nil {
+		t.Fatalf("MANVI_PROXY_BRIDGE_BIN must be accepted by ValidateEnv: %v", err)
+	}
+}

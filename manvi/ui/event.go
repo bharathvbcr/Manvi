@@ -18,6 +18,20 @@ package ui
 import (
 	"encoding/json"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/session"
+)
+
+// QualificationKind classifies why an allowed tool call or turn summary was
+// qualified (allowed, but not on the rules alone).
+type QualificationKind = session.QualificationKind
+
+const (
+	QualificationPosture  = session.QualificationPosture
+	QualificationGrant    = session.QualificationGrant
+	QualificationDegraded = session.QualificationDegraded
+	QualificationHardRule = session.QualificationHardRule
 )
 
 // Kind classifies an event on the wire.
@@ -72,6 +86,16 @@ const (
 	KindRunSummary Kind = "run.summary"
 )
 
+// ReasoningState describes the lifecycle state of a KindReasoning event when
+// reasoning text is absent or still arriving.
+type ReasoningState = llm.ReasoningState
+
+const (
+	ReasoningStarted  = llm.ReasoningStarted
+	ReasoningOmitted  = llm.ReasoningOmitted
+	ReasoningRedacted = llm.ReasoningRedacted
+)
+
 // RunSummarySchemaVersion is the current schema_version emitted on KindRunSummary.
 const RunSummarySchemaVersion = 1
 
@@ -111,6 +135,11 @@ type Event struct {
 
 	// Text is the human-readable body.
 	Text string `json:"text,omitempty"`
+	// ReasoningState carries lifecycle state for KindReasoning events when the
+	// provider opens, omits, or redacts a reasoning block without text. It is a
+	// progress signal, not a block boundary: the last characters of the text
+	// before it may follow it.
+	ReasoningState ReasoningState `json:"reasoning_state,omitempty"`
 	// Detail is secondary text. On a tool call it is a path, a model name or a
 	// duration beside the call; on a notice or report it is the evidence
 	// behind the headline, a paragraph per line, which the TUI opens folded.
@@ -142,6 +171,12 @@ type Event struct {
 	GrantedBy string   `json:"granted_by,omitempty"`
 	Demoted   string   `json:"demoted,omitempty"`
 	Degraded  []string `json:"degraded,omitempty"`
+	// QualificationKind classifies why a policy decision, grant, or turn
+	// qualification report was qualified: a mode the user chose ("posture"),
+	// explicit grant/widening ("grant"), unexpected degraded check ("degraded")
+	// or a hard rule a mode switched off ("hard_rule"). Absent means it was not
+	// classified, and a face must show it.
+	QualificationKind QualificationKind `json:"qualification_kind,omitempty"`
 	// Weakened names safety settings moved off their defaults. Kept apart from
 	// Degraded because they are different facts: a degraded check is one that
 	// could not run, a weakened setting is one deliberately relaxed. Merging

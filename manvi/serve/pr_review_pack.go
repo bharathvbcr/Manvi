@@ -469,6 +469,11 @@ func prHunkNewStart(header string) int {
 // quote of `}` or `return` is in half the lines of a file and proves nothing.
 const minPRQuoteRunes = 12
 
+// minCitedPRQuoteRunes is how long a shorter partial quote must be to count
+// where two things agree: it stands on the very line the finding cites, and on
+// no other shown line of the file.
+const minCitedPRQuoteRunes = 4
+
 // holds reports whether a finding points at a shown new-side line and quotes
 // it as shown (whitespace at the ends ignored): the whole line, or a part of it
 // long enough to identify it. The prompt asks every finding for its quote, so
@@ -511,6 +516,10 @@ func (a prAnchors) holds(path string, line int, quote string) bool {
 // its line, every other must be its whole line, and together they must be long
 // enough to identify anything. The finding keeps its cited line when the
 // block spans it, and otherwise moves to the block's first line.
+//
+// Only a quote no shown line holds as given is looked for loosely; see
+// locateLoose. So forgiving a slip in the quote never moves a finding off the
+// line its exact words are on, and never makes that line ambiguous.
 func (a prAnchors) locate(path string, line int, quote string) (int, bool) {
 	q := prQuoteLines(quote)
 	switch {
@@ -529,6 +538,10 @@ func (a prAnchors) locate(path string, line int, quote string) (int, bool) {
 			return 0, false
 		}
 	}
+	exact := func(i int, text string) bool {
+		t := strings.TrimSpace(text)
+		return t == q[i] || i == 0 && strings.HasSuffix(t, q[i]) || i == len(q)-1 && strings.HasPrefix(t, q[i])
+	}
 	best, bestDist, tied := 0, -1, false
 	for n := range a[path] {
 		end := n
@@ -536,7 +549,7 @@ func (a prAnchors) locate(path string, line int, quote string) (int, bool) {
 			if !a.holds(path, n, q[0]) {
 				continue
 			}
-		} else if end = a.blockAt(path, n, q); end == 0 {
+		} else if end = a.blockAt(path, n, len(q), exact); end == 0 {
 			continue
 		}
 		at, d := n, 0
@@ -555,10 +568,109 @@ func (a prAnchors) locate(path string, line int, quote string) (int, bool) {
 			tied = true
 		}
 	}
-	if bestDist < 0 || tied {
+	if tied {
 		return 0, false
 	}
+	if bestDist < 0 {
+		return a.locateLoose(path, line, q)
+	}
 	return best, true
+}
+
+// locateLoose places a quote no shown line holds as given. It accepts a short
+// piece of the cited line that is on no other line, and otherwise forgives what
+// reviewers get wrong in copying: white space inside the line, and a line
+// number or the added-line marker in front of it. A quote matched that way is
+// weaker evidence, so it must fit exactly one place in the file; fitting
+// several it proves nothing, whichever of them the finding cites.
+//
+// A leading "-" is never forgiven. It marks removed code, and the same words on
+// a new line are other code.
+func (a prAnchors) locateLoose(path string, line int, q []string) (int, bool) {
+	if len(q) == 1 && utf8.RuneCountInString(q[0]) >= minCitedPRQuoteRunes {
+		on, cited := 0, false
+		for n, text := range a[path] {
+			if strings.Contains(text, q[0]) {
+				on++
+				cited = cited || n == line
+			}
+		}
+		if cited && on == 1 {
+			return line, true
+		}
+	}
+
+	// Each line as given and without what stands in front of it: a leading "+"
+	// can be code.
+	var want [][2]string
+	runes := 0
+	for _, l := range q {
+		if bare := collapsePRWhitespace(stripPRQuotePrefix(l)); bare != "" {
+			want = append(want, [2]string{collapsePRWhitespace(l), bare})
+			runes += utf8.RuneCountInString(bare)
+		}
+	}
+	if len(want) == 0 || len(want) > 1 && runes < minPRQuoteRunes {
+		return 0, false
+	}
+	match := func(i int, text string) bool {
+		t := collapsePRWhitespace(text)
+		for _, w := range want[i] {
+			switch {
+			case t == w:
+				return true
+			case len(want) == 1:
+				if utf8.RuneCountInString(w) >= minPRQuoteRunes && strings.Contains(t, w) {
+					return true
+				}
+			case i == 0 && strings.HasSuffix(t, w), i == len(want)-1 && strings.HasPrefix(t, w):
+				return true
+			}
+		}
+		return false
+	}
+	found := 0
+	for n := range a[path] {
+		end := a.blockAt(path, n, len(want), match)
+		if end == 0 {
+			continue
+		}
+		if found != 0 {
+			return 0, false
+		}
+		found = n
+		if line >= n && line <= end {
+			found = line
+		}
+	}
+	return found, found != 0
+}
+
+// collapsePRWhitespace trims s and makes every run of white space in it one
+// space.
+func collapsePRWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// stripPRQuotePrefix takes off a line number a reviewer wrote in front of a
+// quoted line ("L42:", "42:", "42 |") and then one added-line marker.
+func stripPRQuotePrefix(line string) string {
+	s := strings.TrimSpace(line)
+	rest := strings.TrimLeft(s, "Ll")
+	hasL := len(s)-len(rest) == 1
+	digits := len(rest) - len(strings.TrimLeft(rest, "0123456789"))
+	if digits > 0 && (hasL || len(rest) == len(s)) {
+		after := strings.TrimLeft(rest[digits:], " \t")
+		if code, ok := strings.CutPrefix(after, "|"); ok {
+			s = strings.TrimSpace(code)
+		} else if code, ok := strings.CutPrefix(after, ":"); ok {
+			// "8080:80" is code; a bare number is a prefix only when set apart.
+			if hasL || code == "" || strings.ContainsRune(" \t+", rune(code[0])) {
+				s = strings.TrimSpace(code)
+			}
+		}
+	}
+	return strings.TrimSpace(strings.TrimPrefix(s, "+"))
 }
 
 // maxPRQuoteLines bounds the block a quote may be; past it a quote is a paste
@@ -577,12 +689,13 @@ func prQuoteLines(quote string) []string {
 	return out
 }
 
-// blockAt is the last shown line of the block q starting at shown line n, or 0
-// when q does not run from there. See locate for what a block must match.
-func (a prAnchors) blockAt(path string, n int, q []string) int {
+// blockAt is the last shown line of a block of count lines starting at shown
+// line n, or 0 when match does not hold for each from there on. Blank shown
+// lines between them are skipped.
+func (a prAnchors) blockAt(path string, n, count int, match func(i int, text string) bool) int {
 	lines := a[path]
 	cur := n
-	for i, want := range q {
+	for i := range count {
 		if i > 0 {
 			cur++
 			for {
@@ -597,15 +710,7 @@ func (a prAnchors) blockAt(path string, n int, q []string) int {
 			}
 		}
 		text, ok := lines[cur]
-		if !ok {
-			return 0
-		}
-		t := strings.TrimSpace(text)
-		switch {
-		case t == want:
-		case i == 0 && strings.HasSuffix(t, want):
-		case i == len(q)-1 && strings.HasPrefix(t, want):
-		default:
+		if !ok || !match(i, text) {
 			return 0
 		}
 	}

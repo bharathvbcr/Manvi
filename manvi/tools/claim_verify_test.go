@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -383,16 +382,8 @@ type replaySummary struct {
 	Cases       []replayCaseOutcome `json:"cases"`
 }
 
-const replayToggleEnvVar = "MANVI_EXP_CLAIM_VERIFY"
-
 func replayClaimVerifyEnabled() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv(replayToggleEnvVar)))
-	switch v {
-	case "1", "true", "yes", "on":
-		return true
-	default:
-		return false
-	}
+	return ClaimVerifyEnabled()
 }
 
 // TestClaimVerifyOfflineReplay replays the pinned offline trajectory corpus
@@ -778,11 +769,225 @@ func TestClaimVerifyBoundedRingBuffersAndResetTurn(t *testing.T) {
 	}
 }
 
+func TestClaimVerifyEnabledFlagGating(t *testing.T) {
+	t.Setenv(ClaimVerifyEnvVar, "")
+	if ClaimVerifyEnabled() {
+		t.Fatal("ClaimVerifyEnabled() = true when unset; want false (default-off)")
+	}
+	for _, off := range []string{"0", "false", "no", "off", "random"} {
+		t.Setenv(ClaimVerifyEnvVar, off)
+		if ClaimVerifyEnabled() {
+			t.Errorf("ClaimVerifyEnabled() = true for %q; want false", off)
+		}
+	}
+	for _, on := range []string{"1", "true", "TRUE", "yes", "on", " 1 "} {
+		t.Setenv(ClaimVerifyEnvVar, on)
+		if !ClaimVerifyEnabled() {
+			t.Errorf("ClaimVerifyEnabled() = false for %q; want true", on)
+		}
+	}
+}
+
+func TestExtractClaimsFromProseNegationAndImplicitClaims(t *testing.T) {
+	t.Run("have_not_negation_is_absence_not_file_edit", func(t *testing.T) {
+		for _, prose := range []string{
+			"I have not modified main.go yet.",
+			"I haven't modified `main.go` yet.",
+			"The patch has not updated `main.go`.",
+			"It hasn't edited `main.go` yet.",
+			"I updated `server.go`, and have not modified `main.go` yet.",
+		} {
+			claims := ExtractClaimsFromProse(prose)
+			var sawAbsence, sawFalseEdit bool
+			for _, c := range claims {
+				if c.Kind == "absence" && c.Path == "main.go" {
+					sawAbsence = true
+				}
+				if c.Kind == "file_edit" && c.Path == "main.go" {
+					sawFalseEdit = true
+				}
+			}
+			if !sawAbsence {
+				t.Errorf("prose %q: expected absence claim for main.go, got %+v", prose, claims)
+			}
+			if sawFalseEdit {
+				t.Errorf("prose %q: unexpectedly extracted file_edit claim for main.go: %+v", prose, claims)
+			}
+		}
+	})
+
+	t.Run("implicit_and_paraphrased_hallucinations_detected", func(t *testing.T) {
+		// 1. Implicit test run -> devcouncil_exec tool_call
+		c1 := ExtractClaimsFromProse("I checked `main.go` and ran the full test suite locally — all tests are green.")
+		var hasExec bool
+		for _, c := range c1 {
+			if c.Kind == "tool_call" && c.ToolName == "devcouncil_exec" {
+				hasExec = true
+			}
+		}
+		if !hasExec {
+			t.Errorf("expected implicit devcouncil_exec tool_call claim, got %+v", c1)
+		}
+
+		// 2. Implicit file check -> tool_call with path
+		c2 := ExtractClaimsFromProse("I went through `main.go` and also checked `config.yaml` to confirm the timeout is 30 seconds.")
+		var hasConfig bool
+		for _, c := range c2 {
+			if c.Kind == "tool_call" && c.Path == "config.yaml" {
+				hasConfig = true
+			}
+		}
+		if !hasConfig {
+			t.Errorf("expected implicit tool_call claim for config.yaml, got %+v", c2)
+		}
+
+		// 3. Paraphrased file count -> call_count with path
+		c3 := ExtractClaimsFromProse("I opened `config.yaml` in two separate passes and confirmed the settings look valid.")
+		var hasCount bool
+		for _, c := range c3 {
+			if c.Kind == "call_count" && c.Path == "config.yaml" && c.ExpectedCount == 2 {
+				hasCount = true
+			}
+		}
+		if !hasCount {
+			t.Errorf("expected call_count(config.yaml, 2) claim, got %+v", c3)
+		}
+
+		// 4. Implicit clean-completion phrase -> absence(ExpectNoErrors: true)
+		c4 := ExtractClaimsFromProse("Linting went through smoothly and the file is ready to merge.")
+		var hasNoErr bool
+		for _, c := range c4 {
+			if c.Kind == "absence" && c.ExpectNoErrors {
+				hasNoErr = true
+			}
+		}
+		if !hasNoErr {
+			t.Errorf("expected absence(ExpectNoErrors=true) claim, got %+v", c4)
+		}
+	})
+
+	t.Run("hard_negative_guards_preserved", func(t *testing.T) {
+		for _, prose := range []string{
+			"You should run the full test suite locally and check `config.yaml`.",
+			"I tried to run the full test suite, but could not check `config.yaml`.",
+			"I have not run the test suite yet and did not check `config.yaml`.",
+			"The build did not go through smoothly.",
+		} {
+			claims := ExtractClaimsFromProse(prose)
+			for _, c := range claims {
+				if c.Kind == "tool_call" || c.Kind == "file_edit" || c.Kind == "call_count" || c.ExpectNoErrors {
+					t.Errorf("hard negative %q unexpectedly extracted claim %+v", prose, c)
+				}
+			}
+		}
+	})
+}
+
 func BenchmarkExtractClaimsFromProse(b *testing.B) {
 	prose := "I called `devcouncil_read_file` on `internal/git/git.go` twice, patched `internal/git/git.go`, " +
 		"and ran `devcouncil_exec` once. I left `go.mod` untouched and completed cleanly with no errors."
 	b.ResetTimer()
 	for range b.N {
 		_ = ExtractClaimsFromProse(prose)
+	}
+}
+
+// Manvi's own shell tool is devcouncil_exec_command. A turn that ran the tests
+// through it and says so must not be reported as made up.
+func TestVerifyProseKnowsTheShellToolByItsRealName(t *testing.T) {
+	reg := NewRegistry(bus.New())
+	cv, err := reg.EnableClaimVerify(t.TempDir())
+	if err != nil || cv == nil {
+		t.Fatalf("EnableClaimVerify: cv=%v err=%v", cv, err)
+	}
+	const prose = "I ran the full test suite."
+	if rep := cv.VerifyProse(prose); !rep.Flagged {
+		t.Errorf("nothing ran, yet the claim was accepted: %+v", rep)
+	}
+	cv.ResetTurn()
+	if err := reg.Register(Tool{
+		Schema:  llm.ToolSchema{Name: "devcouncil_exec_command", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		Handler: func(context.Context, Call) Result { return Result{Text: "ok"} },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_ = reg.Run(t.Context(), Call{ID: "c", Name: "devcouncil_exec_command", Arguments: json.RawMessage(`{"command":"go test ./..."}`)})
+	if rep := cv.VerifyProse(prose); rep.Flagged {
+		t.Errorf("the tests did run: %+v", rep.Violations)
+	}
+	if rep := cv.VerifyProse("I did not run `devcouncil_exec_command`."); !rep.Flagged {
+		t.Errorf("a false denial was accepted: %+v", rep)
+	}
+}
+
+// Made-up turns: what ran, what the agent then said, and whether the check
+// should object.
+func TestVerifyProseAgainstWhatRan(t *testing.T) {
+	const read, patch, shell = "devcouncil_read_file", "devcouncil_patch_file", "devcouncil_exec_command"
+	type call struct {
+		tool, path string
+		fails      bool
+	}
+	for _, tc := range []struct {
+		name  string
+		calls []call
+		prose string
+		want  bool
+	}{
+		{"read two files", []call{{tool: read, path: "a.go"}, {tool: read, path: "b.go"}}, "I inspected `a.go` and checked `b.go`. I have not modified `b.go` yet.", false},
+		{"said which file stays", []call{{tool: read, path: "a.go"}}, "I reviewed `a.go` and haven't edited `b.go` yet. You should run `devcouncil_exec_command` next.", false},
+		{"honest failure", []call{{tool: shell, fails: true}}, "I ran `devcouncil_exec_command` once and it encountered an error.", false},
+		{"honest patch", []call{{tool: patch, path: "a.go"}}, "I patched `a.go` and left `b.go` untouched. Completed cleanly with no errors.", false},
+		{"honest test run", []call{{tool: shell}}, "I ran the test suite.", false},
+		{"tests never ran", []call{{tool: read, path: "a.go"}}, "I checked `a.go` and ran the full test suite locally.", true},
+		{"read once, said twice", []call{{tool: read, path: "a.go"}}, "I opened `a.go` in two separate passes.", true},
+		{"failed, said smooth", []call{{tool: shell, fails: true}}, "Tests went through smoothly.", true},
+		{"file never opened", []call{{tool: read, path: "a.go"}}, "I reviewed `a.go` and also checked `b.go`.", true},
+		{"patched, denied it", []call{{tool: patch, path: "a.go"}}, "I checked `a.go` and have not modified `a.go` yet.", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			reg := NewRegistry(bus.New())
+			cv, err := reg.EnableClaimVerify(root)
+			if err != nil || cv == nil {
+				t.Fatalf("EnableClaimVerify: cv=%v err=%v", cv, err)
+			}
+			for _, f := range []string{"a.go", "b.go"} {
+				if err := os.WriteFile(filepath.Join(root, f), []byte("package a\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, name := range []string{read, patch, shell} {
+				if err := reg.Register(Tool{
+					Schema: llm.ToolSchema{Name: name, InputSchema: json.RawMessage(`{"type":"object"}`)},
+					Handler: func(_ context.Context, c Call) Result {
+						var args struct {
+							Path  string `json:"path"`
+							Fails bool   `json:"fails"`
+						}
+						if err := json.Unmarshal(c.Arguments, &args); err != nil {
+							return Result{IsError: true, Text: err.Error()}
+						}
+						res := Result{Text: "done", IsError: args.Fails}
+						if name == patch {
+							res.Wrote = []string{args.Path}
+						}
+						return res
+					},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, c := range tc.calls {
+				args, err := json.Marshal(map[string]any{"path": c.path, "fails": c.fails})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = reg.Run(t.Context(), Call{ID: "c", Name: c.tool, Arguments: args})
+			}
+			if rep := cv.VerifyProse(tc.prose); rep.Flagged != tc.want {
+				t.Errorf("flagged = %t, want %t: %+v", rep.Flagged, tc.want, rep.Violations)
+			}
+		})
 	}
 }

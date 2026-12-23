@@ -1,0 +1,5 @@
+{
+  "kind": "added",
+  "consumers": ["waylode", "cli", "serve"],
+  "summary": "Manvi accepts `MANVI_PROXY_BRIDGE_BIN` as another name for `MANVI_PROXY_BRIDGE_BINARY`, and looks for the container proxy bridge in an absolute `WAYLODE_BIN_DIR` before it builds one. If both variables are set and name different files, or if any of the three leads into the workspace, the bridge is refused with a message that says which."
+}

@@ -26,6 +26,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -736,6 +737,8 @@ type harnessHost struct {
 	// event a command or a turn reports goes nowhere, so what the transcript
 	// would have said could not be asserted at all. Nil means ask the runner.
 	sinks func(sessionID string) ui.Sink
+	// workspaceRootOverride pins the workspace root in tests without chdir.
+	workspaceRootOverride string
 
 	// credOnce guards the two fields below, which are built on first use rather
 	// than in a constructor: a harnessHost assembled by a test sets only the
@@ -1385,11 +1388,11 @@ func (h *harnessHost) Cancel(string) {}
 // Files implements tui.FileCompleter, supplying workspace-relative file paths
 // for @-mention completion in the composer. Skips hidden/vendor/build trees
 // and bounds the walk so completion stays instantaneous on large repositories.
+//
+// The paths start at the workspace root, as the viewer and the agent's file
+// tools read them from there and not from where the session was started.
 func (h *harnessHost) Files(query string) []string {
-	root, err := os.Getwd()
-	if err != nil {
-		return nil //nolint:nilerr // file suggestions are best-effort: no working directory means no suggestions, and the prompt still works
-	}
+	root := h.workspaceRoot()
 	const maxFiles = 200
 	q := strings.ToLower(strings.TrimSpace(query))
 	var out []string
@@ -1418,6 +1421,133 @@ func (h *harnessHost) Files(query string) []string {
 		return nil
 	})
 	return out
+}
+
+func (h *harnessHost) workspaceRoot() string {
+	if h != nil && strings.TrimSpace(h.workspaceRootOverride) != "" {
+		return h.workspaceRootOverride
+	}
+	return projectRoot()
+}
+
+// ReadWorkspaceFile implements tui.FileReader, performing workspace-bounded,
+// symlink-safe, FIFO-safe, hardlink-safe, size-capped reads through treefile.
+func (h *harnessHost) ReadWorkspaceFile(reqPath string, maxBytes int64) (tui.FileReadResult, error) {
+	wsRoot := h.workspaceRoot()
+	if strings.TrimSpace(wsRoot) == "" {
+		return tui.FileReadResult{}, errors.New("workspace root is unavailable")
+	}
+	if maxBytes <= 0 {
+		maxBytes = tui.DefaultFileViewMaxBytes
+	}
+	raw := strings.TrimSpace(reqPath)
+	if raw == "" || strings.ContainsRune(raw, 0) {
+		return tui.FileReadResult{}, fmt.Errorf("%w: invalid file path", treefile.ErrRefused)
+	}
+
+	var rel string
+	if filepath.IsAbs(raw) {
+		r, err := filepath.Rel(wsRoot, raw)
+		if err != nil || r == "." || !filepath.IsLocal(r) {
+			return tui.FileReadResult{}, fmt.Errorf("%w: %q is outside the workspace", treefile.ErrRefused, raw)
+		}
+		rel = r
+	} else {
+		cleaned := filepath.Clean(filepath.FromSlash(raw))
+		if cleaned == "." || !filepath.IsLocal(cleaned) {
+			return tui.FileReadResult{}, fmt.Errorf("%w: %q leaves the workspace", treefile.ErrRefused, raw)
+		}
+		rel = cleaned
+	}
+
+	dir := filepath.Dir(rel)
+	leaf := filepath.Base(rel)
+	var (
+		parent *os.Root
+		err    error
+	)
+	if dir == "." {
+		parent, err = treefile.Open(wsRoot)
+	} else {
+		parent, err = treefile.OpenDir(wsRoot, dir, 0)
+	}
+	if err != nil {
+		return tui.FileReadResult{}, err
+	}
+	defer func() { _ = parent.Close() }()
+
+	data, totalSize, truncated, err := treefile.ReadPrefix(parent, leaf, treefile.ReadOptions{
+		Limit:      maxBytes,
+		SingleLink: true,
+	})
+	if err != nil {
+		return tui.FileReadResult{}, err
+	}
+
+	displayPath := filepath.ToSlash(rel)
+	if tui.IsBinarySample(data, truncated) {
+		return tui.FileReadResult{
+			Path:   displayPath,
+			Size:   totalSize,
+			Binary: true,
+		}, nil
+	}
+	return tui.FileReadResult{
+		Path:      displayPath,
+		Content:   string(data),
+		Size:      totalSize,
+		Truncated: truncated,
+	}, nil
+}
+
+// ReadArtifact implements tui.FileReader for DevCouncil artifacts, reading
+// through the existing artifact containment store.
+func (h *harnessHost) ReadArtifact(name string, maxBytes int64) (tui.FileReadResult, error) {
+	if maxBytes <= 0 {
+		maxBytes = tui.DefaultFileViewMaxBytes
+	}
+	store, err := newArtifactStoreFor(h.workspaceRoot())
+	if err != nil {
+		return tui.FileReadResult{}, err
+	}
+	art, err := store.Get(name)
+	if err != nil {
+		return tui.FileReadResult{}, err
+	}
+	raw := []byte(art.Content)
+	totalSize := int64(len(raw))
+	truncated := false
+	if totalSize > maxBytes {
+		raw = raw[:maxBytes]
+		truncated = true
+	}
+	meta := ""
+	if art.Revision > 0 {
+		meta = fmt.Sprintf("rev %d", art.Revision)
+	}
+	if summary := strings.TrimSpace(art.Metadata.Summary); summary != "" {
+		if meta != "" {
+			meta += " · "
+		}
+		meta += summary
+	}
+	if tui.IsBinarySample(raw, truncated) {
+		return tui.FileReadResult{
+			Path:         art.Name,
+			Size:         totalSize,
+			Binary:       true,
+			IsArtifact:   true,
+			ArtifactMeta: meta,
+		}, nil
+	}
+	return tui.FileReadResult{
+		Path:         art.Name,
+		Content:      string(raw),
+		Size:         totalSize,
+		Truncated:    truncated,
+		IsArtifact:   true,
+		ArtifactMeta: meta,
+	}, nil
 }
 
 // Command runs a harness command, with its output going to the session's
@@ -2499,6 +2629,7 @@ func (h *harnessHost) reportTurn(sink ui.Sink, own devcouncil.SubAgentUsage, del
 		sink.Emit(ui.Event{
 			Kind: kind, At: time.Now().UTC(),
 			Text: n.Text, Degraded: n.Degraded,
+			QualificationKind: n.QualificationKind,
 		})
 	}
 }

@@ -71,11 +71,12 @@ func Project(e session.Event) []Event {
 			base.Text = chunk.Text
 			return []Event{base}
 		case llm.ChunkReasoning:
-			if chunk.Text == "" {
+			if chunk.Text == "" && chunk.ReasoningState == "" {
 				return nil
 			}
 			base.Kind = KindReasoning
 			base.Text = chunk.Text
+			base.ReasoningState = chunk.ReasoningState
 			return []Event{base}
 		case llm.ChunkToolCallStart:
 			// Deliberately not projected. session.ToolCall is logged for the
@@ -181,6 +182,10 @@ func Project(e session.Event) []Event {
 		base.Tool = data.Tool
 		base.Demoted = data.Demoted
 		base.Degraded = data.Degraded
+		base.QualificationKind = data.QualificationKind
+		if base.QualificationKind == "" {
+			base.QualificationKind = session.ClassifyQualification(data.Severity, data.Demoted, data.Widened, "", false, data.Degraded)
+		}
 		return []Event{base}
 
 	case session.GrantApplied:
@@ -196,6 +201,7 @@ func Project(e session.Event) []Event {
 		base.Rule = data.Rule
 		base.GrantID = data.GrantID
 		base.GrantedBy = data.GrantedBy
+		base.QualificationKind = QualificationGrant
 		return []Event{base}
 
 	case session.NullResponseRetried:
@@ -579,23 +585,19 @@ func PolicyDenialReason(text string) string {
 }
 
 const (
-	advisoryBlockedMarker  = " would have blocked this: "
-	advisoryAllowedMarker  = " — allowed by "
-	hardRulesDisabledCheck = "policy.hard_rules.disabled"
+	advisoryBlockedMarker = " would have blocked this: "
+	advisoryAllowedMarker = " — allowed by "
 )
+
+// IsHardRule reports whether severity names a hard rule.
+func IsHardRule(severity string) bool {
+	return session.IsHardRule(severity)
+}
 
 // IsOnlyHardRulesDisabled reports whether degraded consists solely of the
 // standing yolo-posture hard-rules-disabled marker.
 func IsOnlyHardRulesDisabled(degraded []string) bool {
-	if len(degraded) == 0 {
-		return false
-	}
-	for _, item := range degraded {
-		if strings.TrimSpace(item) != hardRulesDisabledCheck {
-			return false
-		}
-	}
-	return true
+	return session.IsOnlyHardRulesDisabled(degraded)
 }
 
 // StripAdvisorySuffix removes trailing `[<rule> would have blocked this:

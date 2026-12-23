@@ -451,12 +451,14 @@ func TestApprovalBandVerticalEfficiencyAndNoDuplicateHints(t *testing.T) {
 		t.Fatalf("vertical content share = %.2f%% (%d/%d), want >= 90%%\n%s",
 			share*100, contentRows, card.cardRect.H, frame)
 	}
-	// Card should not draw rounded box corners.
+	// Card (including its inner diff preview) must not draw box corners anywhere.
 	rows := strings.Split(frame, "\n")
 	cardTop := rows[card.cardRect.Y]
 	cardBottom := rows[card.cardRect.Bottom()-1]
-	if strings.ContainsAny(cardTop, "╭╮") || strings.ContainsAny(cardBottom, "╰╯") {
-		t.Fatalf("approval card still draws 4-sided box corners:\ntop=%q\nbottom=%q", cardTop, cardBottom)
+	for y := card.cardRect.Y; y < card.cardRect.Bottom(); y++ {
+		if strings.ContainsAny(rows[y], "╭╮╰╯┌┐└┘") {
+			t.Fatalf("approval card row %d draws box corner glyphs: %q\n%s", y, rows[y], frame)
+		}
 	}
 	if !strings.Contains(cardTop, "─") {
 		t.Fatalf("top header row missing horizontal rule: %q", cardTop)
@@ -574,6 +576,128 @@ func TestTabDuringApprovalDoesNotMutateFocusWhileOverlaysWork(t *testing.T) {
 	b.Dispatch(ActionKey{Binding: "f1"})
 	if b.overlay == nil || b.overlay.Kind != OverlayHelp {
 		t.Fatalf("f1 during approval did not open help overlay: %+v", b.overlay)
+	}
+}
+
+// ApprovalCard diff previews use the shared borderless hairline rule over
+// BgOverlay with zero box corners, zero blank spacer rows, clear +/-/@@ styling,
+// and 8/40 line caps across dark, light, monochrome, and ASCII themes.
+func TestApprovalCardBorderlessDiffThemesAndCaps(t *testing.T) {
+	req := ui.Request{
+		ID:        "APPROVAL-THEMES",
+		Rule:      "policy.file.scope",
+		Severity:  "soft",
+		Subject:   "path",
+		Path:      "manvi/ui/tui/diff.go",
+		Reason:    "unify diff chrome",
+		Grantable: true,
+		Diff: strings.Join([]string{
+			"@@ -1,3 +1,3 @@",
+			" ctx := 1",
+			"-oldLine := 1",
+			"+newLine := 2",
+			"+line04",
+			"+line05",
+			"+line06",
+			"+line07",
+			"+line08",
+			"+line09",
+			"+line10",
+		}, "\n"),
+	}
+
+	themes := []struct {
+		name     string
+		th       Theme
+		wantRule string
+		wantVBar string
+		hasColor bool
+	}{
+		{"dark_unicode", func() Theme { th := Dark(); th.Unicode = true; return th }(), "─ diff preview ", "│ ", true},
+		{"light_unicode", func() Theme { th := Light(); th.Unicode = true; return th }(), "─ diff preview ", "│ ", true},
+		{"mono_unicode", func() Theme { th := NoColorTheme(); th.Unicode = true; return th }(), "─ diff preview ", "│ ", false},
+		{"dark_ascii", func() Theme { th := Dark(); th.Unicode = false; return th }(), "- diff preview ", "| ", true},
+	}
+
+	for _, tc := range themes {
+		t.Run(tc.name, func(t *testing.T) {
+			card := NewApprovalCard(req, make(chan ui.Decision, 1))
+			lay := card.layout(tc.th, 78)
+
+			// Verify no blank spacer rows in body and no box corner glyphs anywhere.
+			foundRule := false
+			foundAdd := false
+			foundDel := false
+			foundHunk := false
+			foundOmitted := false
+			for i, l := range lay.body {
+				txt := l.Text()
+				if strings.TrimSpace(txt) == "" {
+					t.Fatalf("%s: unexpected blank spacer row at body[%d]", tc.name, i)
+				}
+				if strings.ContainsAny(txt, "╭╮╰╯┌┐└┘") {
+					t.Fatalf("%s: body[%d] contains box corner: %q", tc.name, i, txt)
+				}
+				if !tc.th.Unicode && (strings.HasPrefix(txt, "+-") || strings.HasPrefix(txt, "+ ")) {
+					t.Fatalf("%s: ASCII body[%d] still draws box corner: %q", tc.name, i, txt)
+				}
+				if strings.Contains(txt, tc.wantRule) {
+					foundRule = true
+				}
+				if strings.Contains(txt, "3 more diff lines") {
+					foundOmitted = true
+				}
+				for _, sp := range l {
+					if sp.Style.Bg != tc.th.BgOverlay {
+						t.Fatalf("%s: body[%d] span %q Bg=%v, want BgOverlay=%v", tc.name, i, sp.Text, sp.Style.Bg, tc.th.BgOverlay)
+					}
+					if strings.Contains(sp.Text, "+newLine := 2") {
+						foundAdd = true
+						if tc.hasColor && sp.Style.Fg != tc.th.Success {
+							t.Fatalf("%s: added line Fg=%v, want Success=%v", tc.name, sp.Style.Fg, tc.th.Success)
+						}
+					}
+					if strings.Contains(sp.Text, "-oldLine := 1") {
+						foundDel = true
+						if tc.hasColor && sp.Style.Fg != tc.th.Danger {
+							t.Fatalf("%s: deleted line Fg=%v, want Danger=%v", tc.name, sp.Style.Fg, tc.th.Danger)
+						}
+					}
+					if strings.Contains(sp.Text, "@@ -1,3 +1,3 @@") {
+						foundHunk = true
+						if sp.Style.Attrs&render.Bold == 0 {
+							t.Fatalf("%s: hunk header missing Bold attr", tc.name)
+						}
+						if tc.hasColor && sp.Style.Fg != tc.th.Info {
+							t.Fatalf("%s: hunk header Fg=%v, want Info=%v", tc.name, sp.Style.Fg, tc.th.Info)
+						}
+					}
+				}
+			}
+			if !foundRule {
+				t.Fatalf("%s: missing hairline diff preview rule %q", tc.name, tc.wantRule)
+			}
+			if !foundAdd || !foundDel || !foundHunk {
+				t.Fatalf("%s: missing styled diff lines add=%v del=%v hunk=%v", tc.name, foundAdd, foundDel, foundHunk)
+			}
+			if !foundOmitted {
+				t.Fatalf("%s: collapsed cap (8) did not emit omitted line count", tc.name)
+			}
+
+			// Verify expanded cap (40) shows all 11 lines without omitted marker and caps >40 lines.
+			bigCard := NewApprovalCard(diffRequest(45), make(chan ui.Decision, 1))
+			bigCard.diffExpanded = true
+			bigLay := bigCard.layout(tc.th, 78)
+			foundBigOmitted := false
+			for _, l := range bigLay.body {
+				if strings.Contains(l.Text(), "6 more diff lines") {
+					foundBigOmitted = true
+				}
+			}
+			if !foundBigOmitted {
+				t.Fatalf("%s: expanded cap (40) did not cap 46-line diff with 6 omitted lines", tc.name)
+			}
+		})
 	}
 }
 
