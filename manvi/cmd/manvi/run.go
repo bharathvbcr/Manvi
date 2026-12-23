@@ -367,6 +367,8 @@ func runHeadlessOpts(out, notes io.Writer, reg *flags.Registry, opts runOptions)
 	loop, err := newTurnLoop(ctx, turnFace{
 		maxSteps: opts.maxSteps,
 		chatOnly: opts.chatOnly,
+
+		autoCompact: autoCompact(reg),
 		check: &sensor{
 			native: native, log: log, flags: reg,
 			policy:  postTurnPolicyFromSpec(spec.PostTurn, reg),

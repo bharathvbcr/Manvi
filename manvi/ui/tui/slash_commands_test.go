@@ -21,6 +21,7 @@ type slashTestHost struct {
 func (h *slashTestHost) Commands() []CommandSpec {
 	return []CommandSpec{
 		{Name: "doctor", Summary: "configuration, store reachability, and weakened gates"},
+		{Name: "compact", ArgPolicy: ArgsNone, Summary: "summarize the conversation to free context"},
 		{Name: "flags", Args: "[--all] | set KEY VALUE", Summary: "settings, their values, and how to move one"},
 		{Name: "providers", Summary: "model backends and whether each one is usable"},
 		{Name: "local", Args: "[--resolve] [--timeout DURATION]", Summary: "find local model servers"},
@@ -263,25 +264,52 @@ func TestQuitSlashCommandIdleVsBusy(t *testing.T) {
 	}
 }
 
-func TestCompactAliasAndClearPreservesStackWork(t *testing.T) {
+// TestCompactReachesTheHostAndLeavesTheViewAlone: /compact was the first name of
+// the stacked-view toggle and stayed on as its alias after the rename to /stack,
+// so typing it folded the transcript on screen and left the model's context as
+// full as it was. It is the host's command now, and /stack alone moves the view.
+func TestCompactReachesTheHostAndLeavesTheViewAlone(t *testing.T) {
+	a := newSlashTestApp()
+	before := currentView(t, a).Scroll.StackWork
+	effects := a.runCommand("compact", "")
+	if len(effects) != 1 {
+		t.Fatalf("/compact produced %#v, want one EffectCommand", effects)
+	}
+	if cmd, ok := effects[0].(EffectCommand); !ok || cmd.Name != "compact" {
+		t.Fatalf("/compact produced %#v, want EffectCommand{compact}", effects[0])
+	}
+	if currentView(t, a).Scroll.StackWork != before {
+		t.Fatal("/compact moved the stacked view")
+	}
+	if spec, ok := uiCommandSpec("compact"); ok {
+		t.Fatalf("the UI still answers /compact itself, as /%s", spec.Name)
+	}
+
+	a.Dispatch(ActionTurnStarted{SessionID: "S1"})
+	if effects := a.runCommand("compact", ""); len(effects) != 0 {
+		t.Fatalf("/compact during a turn produced %#v, want it refused", effects)
+	}
+}
+
+func TestStackToggleAndClearPreservesStackWork(t *testing.T) {
 	a := newSlashTestApp()
 	currentView(t, a).Scroll.StackWork = true
 
-	// /compact alias must resolve with a non-nil Host and toggle StackWork.
-	typeText(a, "/compact")
+	// /stack must resolve with a non-nil Host and toggle StackWork.
+	typeText(a, "/stack")
 	key(a, "enter")
 	if currentView(t, a).Scroll.StackWork {
-		t.Fatal("/compact did not toggle StackWork off")
+		t.Fatal("/stack did not toggle StackWork off")
 	}
 	if notice, kind := a.Notice(); kind == StatusWarn || strings.Contains(notice, "no command") {
-		t.Fatalf("/compact was rejected: %q (%v)", notice, kind)
+		t.Fatalf("/stack was rejected: %q (%v)", notice, kind)
 	}
 
 	// Toggle back on, add entries, run /clear, verify StackWork stays true.
-	typeText(a, "/compact")
+	typeText(a, "/stack")
 	key(a, "enter")
 	if !currentView(t, a).Scroll.StackWork {
-		t.Fatal("second /compact did not toggle StackWork back on")
+		t.Fatal("second /stack did not toggle StackWork back on")
 	}
 	mustCurrent(a).Apply(ui.Event{Kind: ui.KindNotice, Text: "entry"})
 	typeText(a, "/clear")
@@ -515,12 +543,6 @@ func TestToggleUICommandsExplicitOnOffBareHelpAndInvalid(t *testing.T) {
 		},
 		{
 			invoked:   "stack",
-			canonical: "stack",
-			state:     func(a *App) bool { return a.Current().Scroll.StackWork },
-			reset:     func(a *App, v bool) { a.Current().Scroll.StackWork = v },
-		},
-		{
-			invoked:   "compact",
 			canonical: "stack",
 			state:     func(a *App) bool { return a.Current().Scroll.StackWork },
 			reset:     func(a *App, v bool) { a.Current().Scroll.StackWork = v },
