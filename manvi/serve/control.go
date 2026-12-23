@@ -124,6 +124,12 @@ type ServeStatusResult struct {
 	// BlockedCheckouts lists checkouts held for an unconfirmed process exit or
 	// blocked by a failed harness restore.
 	BlockedCheckouts []ServeBlockedCheckout `json:"blocked_checkouts,omitempty"`
+	// ScheduledSessions lists active (pending, running, or approval_waiting)
+	// scheduled session wake-ups managed by the daemon.
+	ScheduledSessions []SessionSchedule `json:"scheduled_sessions,omitempty"`
+	// PendingApprovals lists gated approval requests currently parked by
+	// unattended scheduled session turns awaiting an attached operator.
+	PendingApprovals []SessionApproval `json:"pending_approvals,omitempty"`
 	// IdleExitMS is how long the server waits with no client and no job before it
 	// exits, in milliseconds.
 	IdleExitMS int64 `json:"idle_exit_ms"`

@@ -83,6 +83,11 @@ type AgentView struct {
 	waitUntil       time.Time
 	waitAttempt     int
 	waitMaxAttempts int
+	// scheduledState and scheduledUntil track a daemon-scheduled wake-up for
+	// this session so the status bar, tab title, and session switcher reflect
+	// live countdowns.
+	scheduledState string
+	scheduledUntil time.Time
 	// now supplies the current time; nil defaults to time.Now.
 	now func() time.Time
 	// err is the last turn error, shown until the next turn starts.
@@ -116,6 +121,63 @@ func (v *AgentView) clearWait() {
 	v.waitUntil = time.Time{}
 	v.waitAttempt = 0
 	v.waitMaxAttempts = 0
+}
+
+// SetScheduled updates this view's daemon-scheduled state and target wake time.
+func (v *AgentView) SetScheduled(state string, until time.Time) {
+	v.scheduledState = state
+	v.scheduledUntil = until
+	v.Status.ScheduledState = state
+	if state == "pending" && !until.IsZero() {
+		rem := int(until.Sub(v.clock()).Seconds())
+		if rem < 0 {
+			rem = 0
+		}
+		v.Status.NextScheduleIn = rem
+	} else {
+		v.Status.NextScheduleIn = 0
+	}
+}
+
+func formatCountdownShort(d time.Duration) string {
+	if d <= 0 {
+		return "0s"
+	}
+	secs := int(d.Round(time.Second).Seconds())
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	mins := secs / 60
+	remS := secs % 60
+	if mins < 60 {
+		if remS == 0 {
+			return fmt.Sprintf("%dm", mins)
+		}
+		return fmt.Sprintf("%dm%ds", mins, remS)
+	}
+	hrs := mins / 60
+	remM := mins % 60
+	if remM == 0 {
+		return fmt.Sprintf("%dh", hrs)
+	}
+	return fmt.Sprintf("%dh%dm", hrs, remM)
+}
+
+func formatScheduleStatus(st Status) string {
+	switch {
+	case st.DaemonParkedApprovals > 0:
+		return fmt.Sprintf("daemon: %d approval", st.DaemonParkedApprovals)
+	case st.ScheduledState == "approval_waiting":
+		return "sched: approval"
+	case st.ScheduledState == "running":
+		return "sched: running"
+	case st.NextScheduleIn > 0:
+		return "sched " + formatCountdownShort(time.Duration(st.NextScheduleIn)*time.Second)
+	case st.ScheduledCount > 0:
+		return fmt.Sprintf("%d scheduled", st.ScheduledCount)
+	default:
+		return ""
+	}
 }
 
 func (v *AgentView) expectedWaitActive(now time.Time) bool {

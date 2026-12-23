@@ -940,6 +940,21 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 			r.post(ActionSessionAdded{ID: id, Title: title})
 		}()
 
+	case EffectResumeSession:
+		go func() {
+			resumer, ok := r.cfg.Host.(SessionResumer)
+			if !ok {
+				r.post(ActionNotice{Text: "host does not support resuming saved sessions in-TUI", Status: StatusWarn})
+				return
+			}
+			id, title, err := resumer.ResumeSession(ctx, t.StoreID)
+			if err != nil {
+				r.post(ActionNotice{Text: "could not resume session: " + err.Error(), Status: StatusBlock})
+				return
+			}
+			r.post(ActionSessionAdded{ID: id, Title: title})
+		}()
+
 	case EffectCloseSession:
 		r.mu.Lock()
 		sc := r.coordinatorLocked(t.SessionID)

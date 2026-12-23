@@ -1,11 +1,13 @@
 package tui
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
 	"github.com/bharathvbcr/Manvi/manvi/ui/logo"
@@ -118,6 +120,11 @@ type App struct {
 	pending map[string][]ui.Event
 	dropped map[string]int
 	closed  map[string]bool
+
+	// daemonSessions and daemonParkedApprovals hold the latest snapshot polled
+	// from the local manvi serve --listen daemon.
+	daemonSessions        []DaemonSessionSummary
+	daemonParkedApprovals int
 
 	// secrets is what every transcript draws through; see setSecrets.
 	secrets *credentials.Scrubber
@@ -464,8 +471,19 @@ func (a *App) Dispatch(act Action) []Effect {
 		a.tickMoved = a.animating()
 		// A card whose caller has gone is retired here, on the update path, in
 		// every session and not only the one on screen.
+		now := a.now()
 		for _, v := range a.views {
 			v.retireWithdrawn()
+			if v.scheduledState == "pending" && !v.scheduledUntil.IsZero() {
+				rem := int(v.scheduledUntil.Sub(now).Seconds())
+				if rem < 0 {
+					rem = 0
+				}
+				if v.Status.NextScheduleIn != rem {
+					v.Status.NextScheduleIn = rem
+					a.tickMoved = true
+				}
+			}
 		}
 		a.tick++
 		if v := a.Current(); v != nil && a.inspectorModalOpen() {
@@ -604,6 +622,10 @@ func (a *App) Dispatch(act Action) []Effect {
 
 	case ActionApprovalRequest:
 		return a.approvalRequested(t)
+
+	case ActionDaemonSync:
+		a.applyDaemonSync(t)
+		return nil
 
 	case ActionNotice:
 		a.setNotice(t.Text, t.Status)
@@ -840,6 +862,19 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	case t.Err != nil:
 		v.outcome = outcomeFailed
 		v.Apply(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: t.Err.Error()})
+		var refused *InputRefusedError
+		if errors.As(t.Err, &refused) {
+			v.restoreInput(refused)
+		}
+		var te *transport.Error
+		if errors.As(t.Err, &te) {
+			if ra := te.RetryAfter(); ra > transport.DefaultMaxRetryAfter {
+				dur := formatCountdownShort(ra)
+				msg := "rate limit exceeds 60s inline retry ceiling (reset in " + dur + ") — run /schedule " + dur + " continue to resume automatically via daemon"
+				v.Apply(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: msg})
+				a.setNotice(msg, StatusWarn)
+			}
+		}
 	case t.Canceled:
 		v.outcome = outcomeCanceled
 		v.Apply(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: "turn cancelled"})
@@ -863,6 +898,61 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 		a.emitNoticeFor(v, TopicQueuePaused, "queue paused ("+itoa(len(v.queued))+" waiting) — /queue send, /queue edit, or /queue clear", StatusWarn)
 	}
 	return nil
+}
+
+func (a *App) applyDaemonSync(t ActionDaemonSync) {
+	a.daemonSessions = append([]DaemonSessionSummary(nil), t.Sessions...)
+	a.daemonParkedApprovals = t.ParkedApprovals
+
+	byView := make(map[string]DaemonSessionSummary, len(t.Sessions))
+	activeCount := 0
+	var earliest time.Time
+	for _, s := range t.Sessions {
+		if s.Status == "pending" || s.Status == "running" || s.Status == "approval_waiting" {
+			activeCount++
+		}
+		if s.Status == "pending" && !s.RunAt.IsZero() && (earliest.IsZero() || s.RunAt.Before(earliest)) {
+			earliest = s.RunAt
+		}
+		if s.ViewID != "" {
+			if prev, ok := byView[s.ViewID]; !ok || daemonStatusPriority(s.Status) > daemonStatusPriority(prev.Status) {
+				byView[s.ViewID] = s
+			}
+		}
+	}
+
+	now := a.now()
+	for _, v := range a.views {
+		v.Status.ScheduledCount = activeCount
+		v.Status.DaemonParkedApprovals = t.ParkedApprovals
+		if ds, ok := byView[v.ID]; ok && (ds.Status == "pending" || ds.Status == "running" || ds.Status == "approval_waiting") {
+			v.SetScheduled(ds.Status, ds.RunAt)
+		} else {
+			v.SetScheduled("", time.Time{})
+			if !earliest.IsZero() {
+				rem := int(earliest.Sub(now).Seconds())
+				if rem < 0 {
+					rem = 0
+				}
+				v.Status.NextScheduleIn = rem
+			}
+		}
+	}
+}
+
+func daemonStatusPriority(status string) int {
+	switch status {
+	case "approval_waiting":
+		return 4
+	case "running":
+		return 3
+	case "pending":
+		return 2
+	case "failed":
+		return 1
+	default:
+		return 0
+	}
 }
 
 func (a *App) approvalRequested(t ActionApprovalRequest) []Effect {
