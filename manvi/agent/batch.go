@@ -226,7 +226,7 @@ func (l *Loop) prepareBatch(ctx context.Context, out *Outcome, tally *stepTally,
 			slot.schemaInvalid = true
 			continue
 		}
-		slot.refusal = l.admitBatchItem(out, tally, slot)
+		slot.refusal = l.admitBatchItem(ctx, out, tally, slot)
 	}
 
 	remaining := maxBatchBytes
@@ -402,8 +402,8 @@ func (l *Loop) singleLookup(calls []llm.ToolCallBlock) bool {
 }
 
 // admitBatchItem returns why one inner call may not run, or "" when it may.
-func (l *Loop) admitBatchItem(out *Outcome, tally *stepTally, slot *batchSlot) string {
-	args, refusal, schemaInvalid, ok := l.admitCallDetailed(out, tally, scopeBatchInner, "a batch", slot.item.Tool, []byte(slot.item.Args))
+func (l *Loop) admitBatchItem(ctx context.Context, out *Outcome, tally *stepTally, slot *batchSlot) string {
+	args, refusal, schemaInvalid, ok := l.admitCallDetailed(ctx, out, tally, scopeBatchInner, "a batch", slot.item.Tool, []byte(slot.item.Args))
 	if !ok {
 		slot.schemaInvalid = schemaInvalid
 		return refusal
@@ -434,8 +434,8 @@ func (l *Loop) admitBatchItem(out *Outcome, tally *stepTally, slot *batchSlot) s
 
 // admitInner delegates to the unified admitCall gate for direct unit tests
 // that inspect inner-call admission without a full step tally.
-func (l *Loop) admitInner(where, name string, args jsontext.Value) (jsontext.Value, string) {
-	normalized, refusal, _ := l.admitCall(nil, nil, scopeBatchInner, where, name, []byte(args))
+func (l *Loop) admitInner(ctx context.Context, where, name string, args jsontext.Value) (jsontext.Value, string) {
+	normalized, refusal, _ := l.admitCall(ctx, nil, nil, scopeBatchInner, where, name, []byte(args))
 	return jsontext.Value(normalized), refusal
 }
 

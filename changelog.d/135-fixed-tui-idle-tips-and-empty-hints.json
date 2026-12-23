@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli"],
+  "summary": "TUI composer placeholder tip rotation and 50-tick idle repaints are now gated behind the motion flag (MANVI_FX=off and Plain/NoColor themes stay static), and the empty screen no longer displays session-only Quick slash-command hints."
+}

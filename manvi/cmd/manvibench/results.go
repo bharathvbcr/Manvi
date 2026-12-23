@@ -341,7 +341,7 @@ func WriteJSONAtomic(path string, v any) error {
 		return err
 	}
 	dir := filepath.Dir(absPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	prefix := ".tmp-episode-"
@@ -1291,7 +1291,7 @@ func WriteHeadToHeadReport(outdir string, report HeadToHeadReport) (string, erro
 		return "", err
 	}
 	dir := filepath.Dir(absPath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return "", err
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-report-*.md")
@@ -1452,12 +1452,12 @@ func Slugify(s string) string {
 // scripts/gen-benchmark-docs.mjs so manvibench refuses to publish replay,
 // fixture, mock, or synthetic runs as measured results.
 var (
-	syntheticProviderRe    = regexp.MustCompile(`(?i)(^|[^a-z])(replay|fixture|fake|mock|scripted|stub|synthetic|simulated)([^a-z]|$)`)
-	publishDateRe          = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
-	pinnedHexSHARe         = regexp.MustCompile(`(?i)^[0-9a-f]{7,40}$`)
-	pinnedSemverTagRe      = regexp.MustCompile(`^(?:[a-z][a-z0-9._-]*[-/@])?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
-	extractSemverTokenRe   = regexp.MustCompile(`\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b`)
-	extractHexSHATokenRe   = regexp.MustCompile(`(?i)\b[0-9a-f]{7,40}\b`)
+	syntheticProviderRe  = regexp.MustCompile(`(?i)(^|[^a-z])(replay|fixture|fake|mock|scripted|stub|synthetic|simulated)([^a-z]|$)`)
+	publishDateRe        = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	pinnedHexSHARe       = regexp.MustCompile(`(?i)^[0-9a-f]{7,40}$`)
+	pinnedSemverTagRe    = regexp.MustCompile(`^(?:[a-z][a-z0-9._-]*[-/@])?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
+	extractSemverTokenRe = regexp.MustCompile(`\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b`)
+	extractHexSHATokenRe = regexp.MustCompile(`(?i)\b[0-9a-f]{7,40}\b`)
 )
 
 // IsValidPinnedVersion mirrors scripts/check-parity-matrix.mjs:isValidPinnedVersion.
@@ -1908,7 +1908,7 @@ func ExportPublishedRun(
 		return "", err
 	}
 	runDir := filepath.Join(publishDir, manifest.RunID)
-	if err := os.MkdirAll(runDir, 0o755); err != nil {
+	if err := os.MkdirAll(runDir, 0o750); err != nil {
 		return "", fmt.Errorf("create publish dir %q: %w", runDir, err)
 	}
 	if _, err := WriteHeadToHeadReport(runDir, report); err != nil {

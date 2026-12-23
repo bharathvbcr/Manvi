@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -271,7 +272,7 @@ func TestDevInspectProbeCachedAndMovedOutOfGroupCore(t *testing.T) {
 		"  exit 0\n" +
 		"fi\n" +
 		"echo '{\"status\":\"ok\"}'\n"
-	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(binPath, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv(devInspectEnvBinary, binPath)

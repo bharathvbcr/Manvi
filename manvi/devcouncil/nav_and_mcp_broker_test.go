@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -125,7 +126,7 @@ case "$*" in
   *) echo '{"ok":true}' ;;
 esac
 `
-	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
 		t.Fatalf("write fake devmap: %v", err)
 	}
 	r.deps.Root = root

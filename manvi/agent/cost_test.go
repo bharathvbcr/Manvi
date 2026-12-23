@@ -257,7 +257,7 @@ func TestDraftIsTheFirstRequestTheTurnWouldSend(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	req := h.loop.Draft(userMsg("go"))
+	req := h.loop.Draft(t.Context(), userMsg("go"))
 	if req.Model != "test-model" || req.System != "you are a builder" || req.MaxTokens != 1024 {
 		t.Errorf("draft = %+v; want the loop's model, system prompt and output bound", req)
 	}

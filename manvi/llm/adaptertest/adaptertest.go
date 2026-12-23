@@ -129,7 +129,9 @@ func NewStatusServer(t *testing.T, status int, body string) *Server {
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.record(t, r)
 		w.WriteHeader(status)
-		io.WriteString(w, body)
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Errorf("writing the status body: %v", err)
+		}
 	}))
 	t.Cleanup(s.Close)
 	return s

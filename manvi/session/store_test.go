@@ -194,7 +194,7 @@ func TestLoadRejectsACorruptFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res, err := db.Exec(`UPDATE events SET data = CAST(REPLACE(CAST(data AS TEXT), 'the file says hello', 'the file says hellp') AS BLOB) WHERE session_id = ? AND CAST(data AS TEXT) LIKE '%the file says hello%'`, id)
+	res, err := db.ExecContext(t.Context(), `UPDATE events SET data = CAST(REPLACE(CAST(data AS TEXT), 'the file says hello', 'the file says hellp') AS BLOB) WHERE session_id = ? AND CAST(data AS TEXT) LIKE '%the file says hello%'`, id)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -658,7 +658,7 @@ func TestSupersededGenerationsAreRemoved(t *testing.T) {
 		t.Fatal(err)
 	}
 	var count, gen int
-	if err := db.QueryRow(`SELECT COUNT(*), COALESCE(MAX(generation), 0) FROM sessions WHERE id = ?`, id).Scan(&count, &gen); err != nil {
+	if err := db.QueryRowContext(t.Context(), `SELECT COUNT(*), COALESCE(MAX(generation), 0) FROM sessions WHERE id = ?`, id).Scan(&count, &gen); err != nil {
 		t.Fatal(err)
 	}
 	if count != 1 || gen != 4 {

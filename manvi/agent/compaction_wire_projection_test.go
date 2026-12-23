@@ -451,7 +451,7 @@ func TestReportServerSideOverflowIgnoresNonReplayableForeignReasoning(t *testing
 		t.Fatal(err)
 	}
 
-	if !ServerSideClearing(loop.cfg.Provider, loop.wireSchemas()) {
+	if !ServerSideClearing(loop.cfg.Provider, loop.wireSchemas(t.Context())) {
 		t.Fatal("expected server-side clearing path for Anthropic with tools")
 	}
 
@@ -493,7 +493,7 @@ func TestReportServerSideOverflowIgnoresNonReplayableForeignReasoning(t *testing
 
 	// Confirm the fixture actually exercises the bug: unstripped history exceeds
 	// threshold even after EstimateAfterServerClearing.
-	if got := EstimateAfterServerClearing(loop.cfg.SystemPrompt, loop.wireSchemas(), msgs); got <= loop.Budget().Threshold() {
+	if got := EstimateAfterServerClearing(loop.cfg.SystemPrompt, loop.wireSchemas(t.Context()), msgs); got <= loop.Budget().Threshold() {
 		t.Fatalf("unstripped EstimateAfterServerClearing = %d <= threshold %d; fixture would not exercise projection",
 			got, loop.Budget().Threshold())
 	}

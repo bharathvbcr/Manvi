@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Setting `MANVI_BWRAP_PATH`, `MANVI_PASTA_PATH`, `MANVI_ALLOW_UNLOCKED_CREDENTIALS`, `MANVI_RELAY_URL`, `MANVI_RELAY_WORKER_SECRET`, `MANVI_MIRROR_ROOT` or `MANVI_GIT_CLONE_BASE_URL` no longer stops Manvi at startup as an unknown setting."
+}

@@ -103,7 +103,7 @@ func mcpHardeningStub(t *testing.T) string {
 			return
 		}
 		bin := filepath.Join(mcpHardeningStubDir, exeName("hardening-stub"))
-		if out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", bin, src).CombinedOutput(); err != nil {
 			mcpHardeningStubErr = fmt.Errorf("building MCP hardening stub: %w\n%s", err, out)
 			return
 		}
