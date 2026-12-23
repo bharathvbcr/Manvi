@@ -1,8 +1,11 @@
 package tui
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 // uiCommands are the commands this package answers itself, with no harness
@@ -50,6 +53,13 @@ var uiCommands = []CommandSpec{
 	{Name: "quiet", Args: "[on|off]", ArgPolicy: ArgsToggleOnOff,
 		Summary: "hide routine transcript notices",
 		Detail:  "Hide (on) or show (off) routine index and provenance notices; the inverse of /verbose (Alt+V)."},
+	{
+		Name:      "attach",
+		Args:      "PATH",
+		ArgPolicy: ArgsCustom,
+		Summary:   "attach an image file to the prompt",
+		Detail:    "Attach a PNG, JPEG, GIF, or WebP image (up to 4 images, 8 MiB each) to the current prompt.",
+	},
 	{
 		Name:      "edit",
 		ArgPolicy: ArgsNone,
@@ -491,6 +501,8 @@ func (a *App) runCommand(name, args string) []Effect {
 			a.toggleTranscriptVerbosity()
 		}
 		return nil
+	case "attach":
+		return a.runAttachCommand(v, args)
 	case "edit":
 		return a.launchExternalEditor()
 	case "multiline":
@@ -572,11 +584,11 @@ func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
 			a.setNotice("queue resumed — sends when this turn ends", StatusInfo)
 			return nil
 		}
-		next, ok := v.Dequeue()
+		next, imgs, ok := v.DequeueContent()
 		if !ok {
 			return nil
 		}
-		return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+		return []Effect{EffectSubmit{SessionID: v.ID, Text: next, Images: NewImageList(imgs)}}
 
 	case "":
 		if len(v.queued) == 0 {
@@ -585,8 +597,8 @@ func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
 		}
 		if v.QueuePaused() && !v.Status.Busy {
 			v.SetQueuePaused(false)
-			if next, ok := v.Dequeue(); ok {
-				return []Effect{EffectSubmit{SessionID: v.ID, Text: next}}
+			if next, imgs, ok := v.DequeueContent(); ok {
+				return []Effect{EffectSubmit{SessionID: v.ID, Text: next, Images: NewImageList(imgs)}}
 			}
 			return nil
 		}
@@ -601,6 +613,37 @@ func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
 		a.setNotice("usage: /queue [send | edit | clear]", StatusWarn)
 		return nil
 	}
+}
+
+func (a *App) runAttachCommand(v *AgentView, args string) []Effect {
+	rawPath := strings.TrimSpace(args)
+	if rawPath == "" {
+		a.setNotice("usage: /attach PATH — attach a PNG, JPEG, GIF, or WebP image", StatusWarn)
+		return nil
+	}
+	// Strip surrounding quotes if the operator quoted a path with spaces.
+	if len(rawPath) >= 2 && ((rawPath[0] == '"' && rawPath[len(rawPath)-1] == '"') ||
+		(rawPath[0] == '\'' && rawPath[len(rawPath)-1] == '\'')) {
+		rawPath = rawPath[1 : len(rawPath)-1]
+	}
+	resolved := rawPath
+	if !filepath.IsAbs(resolved) && a.Theme.WorkspaceRoot != "" {
+		resolved = filepath.Join(a.Theme.WorkspaceRoot, resolved)
+	}
+	att, err := ui.LoadImageFile(resolved)
+	if err != nil {
+		a.setNotice("cannot attach image: "+err.Error(), StatusWarn)
+		return nil
+	}
+	att.Source = rawPath
+	chip, err := v.Prompt.InsertImage(att)
+	if err != nil {
+		a.setNotice("cannot attach image: "+err.Error(), StatusWarn)
+		return nil
+	}
+	v.Focus = CtxPrompt
+	a.emitNotice(TopicPaste, "attached "+chip, StatusInfo)
+	return nil
 }
 
 func paletteNote(spec CommandSpec) string {
@@ -719,7 +762,11 @@ func (a *App) refreshCompletion() {
 		}
 		items := make([]Item, 0, len(files))
 		for _, f := range files {
-			items = append(items, Item{Label: f, Value: f, Status: StatusInfo})
+			detail := ""
+			if ui.HasImageExtension(f) {
+				detail = "image"
+			}
+			items = append(items, Item{Label: f, Detail: detail, Value: f, Status: StatusInfo})
 		}
 		o := NewOverlay(OverlayComplete, "files", items, false)
 		o.Trigger = trigger

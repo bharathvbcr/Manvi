@@ -155,6 +155,7 @@ type Buffer struct {
 	cells     []Cell
 	links     []string
 	linkIndex map[string]uint16
+	images    []ImagePlacement
 }
 
 // NewBuffer allocates a blank buffer.
@@ -206,6 +207,49 @@ func (b *Buffer) Clear(s Style) {
 	}
 	b.links = b.links[:0]
 	clear(b.linkIndex)
+	b.images = b.images[:0]
+}
+
+// ClearImages removes all native image placements queued for the current frame.
+func (b *Buffer) ClearImages() {
+	b.images = b.images[:0]
+}
+
+// AddImage registers a native image placement for the current frame if its
+// entire cell rectangle lies within the buffer's bounds. Out-of-bounds or
+// empty placements are skipped so native graphics never bleed outside the screen.
+func (b *Buffer) AddImage(p ImagePlacement) {
+	if p.Cols <= 0 || p.Rows <= 0 || len(p.Data) == 0 {
+		return
+	}
+	if p.X < 0 || p.Y < 0 || p.X+p.Cols > b.W || p.Y+p.Rows > b.H {
+		return
+	}
+	if p.ID == 0 {
+		p.ID = ImageContentID(p.Data)
+	}
+	b.images = append(b.images, p)
+}
+
+// Images returns the native image placements queued for the current frame.
+func (b *Buffer) Images() []ImagePlacement {
+	return b.images
+}
+
+// ClearImagesInRect drops any queued native image placement that intersects r
+// so modal overlays, approval cards, and notices are never occluded by native
+// terminal graphics layers.
+func (b *Buffer) ClearImagesInRect(r Rect) {
+	if len(b.images) == 0 || r.Empty() {
+		return
+	}
+	kept := b.images[:0]
+	for _, img := range b.images {
+		if !rectsOverlap(img.Rect(), r) {
+			kept = append(kept, img)
+		}
+	}
+	b.images = kept
 }
 
 // RegisterLink validates and interns url for the current frame, returning its

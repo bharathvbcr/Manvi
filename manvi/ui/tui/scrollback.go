@@ -279,6 +279,9 @@ func eventBytes(ev ui.Event) int {
 			n += len(item)
 		}
 	}
+	for _, img := range ev.Images {
+		n += len(img.Data) + len(img.MediaType) + len(img.Alt) + len(img.Source)
+	}
 	return n
 }
 
@@ -449,7 +452,9 @@ func (s *Scrollback) Append(ev ui.Event) {
 		if !e.Foldable && commandText(e) != "" {
 			e.Foldable = true
 		}
-		e.Folded = e.Foldable && !isSlashCommand(e)
+		// Tool results carrying images open unfolded by default so screenshots
+		// are immediately visible while remaining foldable with Enter/Space.
+		e.Folded = e.Foldable && !isSlashCommand(e) && len(ev.Images) == 0
 	}
 	idx := len(s.entries)
 	if !isNonSuppressible(ev) {
@@ -902,9 +907,9 @@ func foldable(ev ui.Event) bool {
 		// Whatever it printed: a result is drawn as one row, so even a single
 		// line of output can be more than the row shows. A result with verbose
 		// degraded caveats is also foldable so those caveats collapse to a count.
-		return strings.TrimSpace(ev.Text) != "" || verboseDegraded(visibleDegraded(ev))
+		return strings.TrimSpace(ev.Text) != "" || len(ev.Images) > 0 || verboseDegraded(visibleDegraded(ev))
 	case ui.KindText, ui.KindTurnStart:
-		return strings.Contains(ev.Text, "\n") || len(ev.Text) > 200
+		return strings.Contains(ev.Text, "\n") || len(ev.Text) > 200 || len(ev.Images) > 0
 	case ui.KindNotice, ui.KindReport:
 		// What folds is the detail and a long list of checks that did not run;
 		// the headline, and that checks did not run, stay drawn either way.
@@ -2171,6 +2176,10 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			start = 0
 		}
 	}
+	// Track the first screen row of each visible entry so native graphics
+	// placements (Kitty/iTerm2) can be anchored strictly inside body.
+	entryStartScreenY := map[int]int{}
+	entryStartRowOffset := map[int]int{}
 	for i := start; i < len(rows) && row < r.H; i++ {
 		if rows[i].gap {
 			// Blank, and left out of the selection and search tints: a
@@ -2181,6 +2190,16 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 		}
 		line := rows[i].line
 		y := body.Y + row
+		if rows[i].capsuleStart < 0 {
+			if _, seen := entryStartScreenY[rows[i].entry]; !seen {
+				offset := 0
+				for j := i - 1; j >= 0 && rows[j].entry == rows[i].entry && !rows[j].gap && rows[j].capsuleStart < 0; j-- {
+					offset++
+				}
+				entryStartScreenY[rows[i].entry] = y
+				entryStartRowOffset[rows[i].entry] = offset
+			}
+		}
 		line.Truncate(body.W).Draw(b, body.X, y)
 		if s.searchQuery != "" && s.isMatch(rows[i].entry) && rows[i].capsuleStart < 0 && !s.rowSelected(rows[i]) {
 			// A lighter wash of the selection's own colour for the other
@@ -2207,6 +2226,39 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			th.HighlightDragSpan(b, band)
 		}
 		row++
+	}
+
+	if th.Graphics != render.GraphicsNone && th.Profile != render.NoColor {
+		for eIdx, firstY := range entryStartScreenY {
+			if eIdx < 0 || eIdx >= len(s.entries) {
+				continue
+			}
+			ent := s.entries[eIdx]
+			if ent.Folded || len(ent.imageSpans) == 0 {
+				continue
+			}
+			entryOriginY := firstY - entryStartRowOffset[eIdx]
+			for _, sp := range ent.imageSpans {
+				imgY := entryOriginY + sp.StartRow
+				imgX := body.X + gutter
+				// Only emit native graphics when the entire placement fits
+				// strictly inside the transcript viewport; partially scrolled
+				// images fall back seamlessly to the half-block rows already
+				// drawn in the buffer.
+				if imgY >= body.Y && imgY+sp.Rows <= body.Bottom() &&
+					imgX >= body.X && imgX+sp.Cols <= body.Right() {
+					b.AddImage(render.ImagePlacement{
+						ID:        render.ImageContentID(sp.Attachment.Data),
+						X:         imgX,
+						Y:         imgY,
+						Cols:      sp.Cols,
+						Rows:      sp.Rows,
+						MediaType: sp.Attachment.MediaType,
+						Data:      sp.Attachment.Data,
+					})
+				}
+			}
+		}
 	}
 
 	if scrollable {

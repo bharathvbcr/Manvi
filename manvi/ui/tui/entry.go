@@ -74,11 +74,14 @@ type Entry struct {
 	// not intermediate agent work to summarise.
 	operator bool
 
-	cacheWidth  int
-	cacheFolded bool
-	cacheTheme  string
-	cacheLines  []render.Line
-	cacheMeta   []rowMeta
+	cacheWidth     int
+	cacheFolded    bool
+	cacheTheme     string
+	cacheGraphics  render.GraphicsProtocol
+	cacheWorkspace string
+	cacheLines     []render.Line
+	imageSpans     []entryImageSpan
+	cacheMeta      []rowMeta
 
 	// stream keeps a growing reply's finished rows, so a delta re-renders the
 	// line it extended rather than the whole reply. Two slots, because a frame
@@ -419,11 +422,13 @@ func (e *Entry) linesAndMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 		return []render.Line{}, []rowMeta{}
 	}
 	if e.cacheLines != nil && e.cacheWidth == width &&
-		e.cacheFolded == e.Folded && e.cacheTheme == th.Name {
+		e.cacheFolded == e.Folded && e.cacheTheme == th.Name &&
+		e.cacheGraphics == th.Graphics && e.cacheWorkspace == th.WorkspaceRoot {
 		return e.cacheLines, e.cacheMeta
 	}
 	lines, meta := e.buildWithMeta(th, width)
-	e.cacheLines, e.cacheMeta, e.cacheWidth, e.cacheFolded, e.cacheTheme = lines, meta, width, e.Folded, th.Name
+	e.cacheLines, e.cacheMeta, e.cacheWidth, e.cacheFolded = lines, meta, width, e.Folded
+	e.cacheTheme, e.cacheGraphics, e.cacheWorkspace = th.Name, th.Graphics, th.WorkspaceRoot
 	return lines, meta
 }
 
@@ -435,7 +440,8 @@ func (e *Entry) linesAt(th Theme, width int) []render.Line {
 		return []render.Line{}
 	}
 	if e.cacheLines != nil && e.cacheWidth == width &&
-		e.cacheFolded == e.Folded && e.cacheTheme == th.Name {
+		e.cacheFolded == e.Folded && e.cacheTheme == th.Name &&
+		e.cacheGraphics == th.Graphics && e.cacheWorkspace == th.WorkspaceRoot {
 		return e.cacheLines
 	}
 	lines, _ := e.buildWithMeta(th, width)
@@ -510,6 +516,7 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 }
 
 func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
+	e.imageSpans = nil
 	th.secrets = e.secrets
 	g := th.Glyphs()
 	ev := e.Event
@@ -656,6 +663,17 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 		if rest != "" {
 			addWrapped(omittedMarker(rest), th.Subtle())
 		}
+		for _, img := range ev.Images {
+			baseRow := len(out)
+			imgLines, span := renderImageAttachment(img, th, body, e.Folded)
+			for _, l := range imgLines {
+				add(l)
+			}
+			if span != nil {
+				span.StartRow += baseRow
+				e.imageSpans = append(e.imageSpans, *span)
+			}
+		}
 
 	case ui.KindHarnessMessage:
 		// Prefixed rather than merely styled. Colour alone is not a label: it
@@ -756,11 +774,16 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 			oneRow = said != "" && head.Width() > bare && strings.HasSuffix(head.Text(), said)
 		}
 		switch {
-		case e.Folded && !ev.IsError, strings.TrimSpace(text) == "":
+		case e.Folded && !ev.IsError, strings.TrimSpace(text) == "" && len(ev.Images) == 0:
 			// A call that worked is one row: what was called and how much it
 			// printed. The output is a keypress away, and a transcript that
 			// showed the head of every file read had no room for the reply.
 			add(e.outcomeRow(head, text, th, body, plain))
+			if e.Folded && len(ev.Images) > 0 {
+				for _, img := range ev.Images {
+					add(formatImageHeader(img, th, true).Truncate(body))
+				}
+			}
 		case oneRow:
 			add(head)
 		case e.Folded:
@@ -777,6 +800,10 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 			}
 			if hidden != "" {
 				out = append(out, quote(render.Styled(hidden, th.Subtle())))
+				meta = append(meta, rowMeta{chromeCols: quoteChrome})
+			}
+			for _, img := range ev.Images {
+				out = append(out, quote(formatImageHeader(img, th, true).Truncate(inner)))
 				meta = append(meta, rowMeta{chromeCols: quoteChrome})
 			}
 		default:
@@ -799,19 +826,33 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 					}
 				}
 			}
-			shown, rest := capRendered(text)
-			if rest == "" {
-				// The line break a command's output ends with is not a row.
-				shown = strings.TrimRight(shown, "\n")
+			if strings.TrimSpace(text) != "" {
+				shown, rest := capRendered(text)
+				if rest == "" {
+					// The line break a command's output ends with is not a row.
+					shown = strings.TrimRight(shown, "\n")
+				}
+				pl, pm := renderPreWithMeta(shown, th, inner, plain)
+				addChromeMeta(pm, quoteChrome)
+				for i, l := range pl {
+					out = append(out, quote(l))
+					meta = append(meta, pm[i])
+				}
+				if rest != "" {
+					addWrapped(omittedMarker(rest), th.Subtle())
+				}
 			}
-			pl, pm := renderPreWithMeta(shown, th, inner, plain)
-			addChromeMeta(pm, quoteChrome)
-			for i, l := range pl {
-				out = append(out, quote(l))
-				meta = append(meta, pm[i])
-			}
-			if rest != "" {
-				addWrapped(omittedMarker(rest), th.Subtle())
+			for _, img := range ev.Images {
+				baseRow := len(out)
+				imgLines, span := renderImageAttachment(img, th, inner, false)
+				for _, l := range imgLines {
+					out = append(out, quote(l))
+					meta = append(meta, rowMeta{chromeCols: quoteChrome})
+				}
+				if span != nil {
+					span.StartRow += baseRow
+					e.imageSpans = append(e.imageSpans, *span)
+				}
 			}
 		}
 
@@ -2347,8 +2388,23 @@ func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, t
 		rows, rm := wrapLineMeta(render.Styled(expandTabs(raw), st.plain), width)
 		return append(out, rows...), append(meta, rm...)
 	}
-	rows, rm := wrapInlineMeta(raw, th, st.text(th), width)
-	return append(out, rows...), append(meta, rm...)
+	wrapped, rm := wrapInlineMeta(raw, th, st.text(th), width)
+	out = append(out, wrapped...)
+	meta = append(meta, rm...)
+	if th.WorkspaceRoot != "" && strings.Contains(raw, "![") {
+		for _, att := range extractLocalMarkdownImages(raw, th.WorkspaceRoot) {
+			imgLines, _ := renderImageAttachment(att, th, width, false)
+			// inlineScan.image already rendered the metadata header inline;
+			// append the half-block preview rows beneath the paragraph line.
+			if len(imgLines) > 1 {
+				out = append(out, imgLines[1:]...)
+				for range imgLines[1:] {
+					meta = append(meta, rowMeta{})
+				}
+			}
+		}
+	}
+	return out, meta
 }
 
 // headingText is a heading's text without its marks, the closing ones too.

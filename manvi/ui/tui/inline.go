@@ -640,6 +640,15 @@ func (s *inlineScan) image(i int) int {
 	if end == 0 {
 		return i + 1
 	}
+	// Verified local workspace images render an inline preview block right
+	// below the paragraph; remote URLs are never fetched and stay clickable
+	// links.
+	if !isRemoteImageURL(url) && s.th.WorkspaceRoot != "" {
+		if att, err := ui.LoadWorkspaceImage(s.th.WorkspaceRoot, url); err == nil {
+			att.Alt = label
+			return s.emit(i, end, formatImageHeader(att, s.th, false))
+		}
+	}
 	text := "[image]"
 	if label != "" {
 		text = "[image: " + label + "]"

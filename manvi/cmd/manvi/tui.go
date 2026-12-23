@@ -2393,8 +2393,13 @@ func splitArgs(s string) ([]string, error) {
 	return args, nil
 }
 
-// Submit runs one turn.
-func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error {
+// Submit runs one turn with text and optional multimodal image attachments.
+func (h *harnessHost) Submit(ctx context.Context, sessionID, text string, images ...llm.ImageBlock) error {
+	if len(images) > 0 {
+		if err := ui.ValidateImages(images); err != nil {
+			return err
+		}
+	}
 	s, err := h.session(sessionID)
 	if err != nil {
 		return err
@@ -2428,9 +2433,16 @@ func (h *harnessHost) Submit(ctx context.Context, sessionID, text string) error 
 	sink := h.sinkFor(sessionID)
 	runCtx := withRetryStatus(ctx, sink)
 
+	content := make([]llm.ContentBlock, 0, 1+len(images))
+	if text != "" || len(images) == 0 {
+		content = append(content, llm.TextBlock{Text: text})
+	}
+	for _, img := range images {
+		content = append(content, img)
+	}
 	outcome, err := loop.Run(runCtx, llm.Message{
 		Role:    llm.RoleUser,
-		Content: []llm.ContentBlock{llm.TextBlock{Text: text}},
+		Content: content,
 	})
 	// Persisted whether or not the turn succeeded, and before the error is
 	// returned. A turn that failed part-way still produced a log, and that log

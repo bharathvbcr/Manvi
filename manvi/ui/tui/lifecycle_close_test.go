@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -22,7 +23,7 @@ type closeLifecycleHost struct {
 	runner       *Runner
 }
 
-func (h *closeLifecycleHost) Submit(ctx context.Context, _, _ string) error {
+func (h *closeLifecycleHost) Submit(ctx context.Context, _, _ string, _ ...llm.ImageBlock) error {
 	if h.ignoreCtx != nil {
 		<-h.ignoreCtx
 		return nil
