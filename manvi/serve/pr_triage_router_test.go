@@ -71,7 +71,7 @@ func TestPRTriageCurriculumFixtures(t *testing.T) {
 			input.Range.ChangedFiles = []string{"main.go"}
 			blast.ChangedFiles = []mapclient.BlastChangedFile{{Path: "main.go", Status: "modified"}}
 			input.Range.Status = "verified"
-			input.Range.Passed = true
+			input.Range.Passed = input.Range.Status == "verified"
 			key := "normal/" + status
 			if sensitive {
 				input.Range.SensitiveFiles = []string{"main.go"}

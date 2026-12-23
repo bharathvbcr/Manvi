@@ -2,12 +2,11 @@
 from collections import defaultdict
 import json
 import random
-import sys
 import time
 import torch
 from torch.nn import functional as F
 from lappi_q38_pilot import (OUT,build,validate,target,tasks,compute,load,specialists,loop,
-                              save,save_file,load_file,ROOT)
+                              save,save_file,load_file)
 
 DEST=OUT/'paired'
 

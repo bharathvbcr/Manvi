@@ -1,6 +1,5 @@
 """Independent, bounded evaluator for the synthetic arithmetic fixture grammar only."""
 import ast
-from collections import Counter
 import json
 import operator
 import random
