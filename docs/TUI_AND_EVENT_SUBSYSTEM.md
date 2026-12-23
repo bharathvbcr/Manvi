@@ -50,9 +50,12 @@ type Event struct {
     // whose it is.
     Agent string `json:"agent,omitempty"`
 
-    Text            string `json:"text,omitempty"`
-    Detail          string `json:"detail,omitempty"`
-    DiscardsPartial bool   `json:"discards_partial,omitempty"`
+    Text string `json:"text,omitempty"`
+    // ReasoningState carries lifecycle state for KindReasoning events when the
+    // provider opens, omits, or redacts a reasoning block without text.
+    ReasoningState  ReasoningState `json:"reasoning_state,omitempty"`
+    Detail          string         `json:"detail,omitempty"`
+    DiscardsPartial bool           `json:"discards_partial,omitempty"`
 
     // Tool fields.
     CallID    string          `json:"call_id,omitempty"`

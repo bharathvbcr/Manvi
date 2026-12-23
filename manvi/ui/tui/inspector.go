@@ -305,11 +305,44 @@ func (ins *Inspector) ToggleFocusedAgent(entries []*Entry) {
 	ins.ToggleAgent(subOrder[ins.agentIdx])
 }
 
+func hasThoughtContent(e *Entry) bool {
+	if e == nil || e.Event.Kind != ui.KindReasoning || e.discarded {
+		return false
+	}
+	return strings.TrimSpace(e.text()) != "" || e.Event.ReasoningState != ""
+}
+
+func thoughtPlaceholder(e *Entry) string {
+	if e == nil || e.Event.Kind != ui.KindReasoning || strings.TrimSpace(e.text()) != "" {
+		return ""
+	}
+	switch e.Event.ReasoningState {
+	case ui.ReasoningRedacted:
+		if e.live {
+			return "Thinking (redacted by provider)…"
+		}
+		return "Thinking trace redacted by provider."
+	case ui.ReasoningOmitted:
+		if e.live {
+			return "Thinking (trace omitted by provider)…"
+		}
+		return "Thinking trace omitted by provider."
+	case ui.ReasoningStarted:
+		if e.live {
+			return "Thinking…"
+		}
+		// Its end never came: the stream broke off or was stopped.
+		return "Thinking was cut off before any trace arrived."
+	default:
+		return ""
+	}
+}
+
 // thoughtsOf collects every non-discarded reasoning entry from the transcript.
 func thoughtsOf(entries []*Entry) []*Entry {
 	var out []*Entry
 	for _, e := range entries {
-		if e.Event.Kind == ui.KindReasoning && !e.discarded && strings.TrimSpace(e.text()) != "" {
+		if hasThoughtContent(e) {
 			out = append(out, e)
 		}
 	}
@@ -462,7 +495,7 @@ func (ins *Inspector) cachedData(v *AgentView, entries []*Entry) ([]*Entry, []in
 				c.lastTextLen = lastTextLen
 				return c.thoughts, c.edits
 			}
-			if strings.TrimSpace(last.text()) != "" {
+			if hasThoughtContent(last) {
 				c.thoughts = append(c.thoughts, last)
 			}
 			c.lastTextLen = lastTextLen
@@ -733,7 +766,12 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 		return
 	}
 
-	lines := ins.cachedThinkLines(cur, th, body.W)
+	var lines []render.Line
+	if placeholder := thoughtPlaceholder(cur); placeholder != "" {
+		lines = render.WrapText(placeholder, body.W, th.Subtle().With(render.Italic))
+	} else {
+		lines = ins.cachedThinkLines(cur, th, body.W)
+	}
 	maxOff := len(lines) - body.H
 	if maxOff < 0 {
 		maxOff = 0

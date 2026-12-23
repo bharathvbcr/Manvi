@@ -75,6 +75,26 @@ func TestCredentialsAreScrubbedFromRenderedText(t *testing.T) {
 	}
 }
 
+func TestRendererSkipsEmptyReasoningLifecycleEvents(t *testing.T) {
+	r, buf := renderer(t)
+	for _, ev := range []Event{
+		{Kind: KindReasoning, ReasoningState: ReasoningStarted},
+		{Kind: KindReasoning, ReasoningState: ReasoningOmitted},
+		{Kind: KindReasoning, ReasoningState: ReasoningRedacted},
+		{Kind: KindReasoning, Agent: "worker-1", ReasoningState: ReasoningStarted},
+		{Kind: KindReasoning, Agent: "worker-1", ReasoningState: ReasoningRedacted},
+	} {
+		r.Emit(ev)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("plain renderer emitted %q for textless reasoning lifecycle events, want empty", buf.String())
+	}
+	r.Emit(Event{Kind: KindReasoning, Text: "actual thought"})
+	if !strings.Contains(buf.String(), "actual thought\n") {
+		t.Fatalf("plain renderer dropped non-empty reasoning: %q", buf.String())
+	}
+}
+
 // TestADemotedAllowIsRenderedAsQualified: under the dev posture a write
 // succeeds even though a rule fired, and a transcript that shows only the
 // success teaches the operator the wrong thing.

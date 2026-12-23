@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
 
@@ -85,6 +86,16 @@ const (
 	KindRunSummary Kind = "run.summary"
 )
 
+// ReasoningState describes the lifecycle state of a KindReasoning event when
+// reasoning text is absent or still arriving.
+type ReasoningState = llm.ReasoningState
+
+const (
+	ReasoningStarted  = llm.ReasoningStarted
+	ReasoningOmitted  = llm.ReasoningOmitted
+	ReasoningRedacted = llm.ReasoningRedacted
+)
+
 // RunSummarySchemaVersion is the current schema_version emitted on KindRunSummary.
 const RunSummarySchemaVersion = 1
 
@@ -124,6 +135,9 @@ type Event struct {
 
 	// Text is the human-readable body.
 	Text string `json:"text,omitempty"`
+	// ReasoningState carries lifecycle state for KindReasoning events when the
+	// provider opens, omits, or redacts a reasoning block without text.
+	ReasoningState ReasoningState `json:"reasoning_state,omitempty"`
 	// Detail is secondary text. On a tool call it is a path, a model name or a
 	// duration beside the call; on a notice or report it is the evidence
 	// behind the headline, a paragraph per line, which the TUI opens folded.

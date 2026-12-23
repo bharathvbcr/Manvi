@@ -66,11 +66,12 @@ func Project(e session.Event) []Event {
 			base.Text = chunk.Text
 			return []Event{base}
 		case llm.ChunkReasoning:
-			if chunk.Text == "" {
+			if chunk.Text == "" && chunk.ReasoningState == "" {
 				return nil
 			}
 			base.Kind = KindReasoning
 			base.Text = chunk.Text
+			base.ReasoningState = chunk.ReasoningState
 			return []Event{base}
 		case llm.ChunkToolCallStart:
 			// Deliberately not projected. session.ToolCall is logged for the

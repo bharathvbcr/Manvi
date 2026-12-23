@@ -34,6 +34,7 @@ func CleanEvent(e Event, clean func(string) string) Event {
 	}
 	e.Agent = clean(e.Agent)
 	e.Text = clean(e.Text)
+	e.ReasoningState = ReasoningState(clean(string(e.ReasoningState)))
 	e.Detail = clean(e.Detail)
 	e.CallID = clean(e.CallID)
 	e.Tool = clean(e.Tool)
@@ -402,9 +403,10 @@ func (r *Renderer) Emit(e Event) {
 	// Before attribution, not in draw's switch: the prefix is written ahead of
 	// it, so a skipped kind from a child would still leave "[label] " dangling
 	// on the line. See Kind.WireOnly for why these are not rendered. A status is
-	// the TUI's working row and has no line here. Skipped before the stream too:
-	// text on either side of an event that draws nothing is joined.
-	if e.Kind.WireOnly() || e.Kind == KindStatus {
+	// the TUI's working row and has no line here, and neither has a thought
+	// without text. Skipped before the stream too: text on either side of an
+	// event that draws nothing is joined.
+	if e.Kind.WireOnly() || e.Kind == KindStatus || e.Kind == KindReasoning && e.Text == "" {
 		return
 	}
 	r.stream.Next(e, r.draw)

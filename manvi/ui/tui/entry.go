@@ -661,12 +661,16 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 		add(render.Styled(e.thoughtLabel(), th.Muted()))
 		// Capped as a tool result is, and for the same reason: a model's
 		// thinking can run to megabytes, and unfolding it rendered every byte.
-		shown, rest := capRendered(e.text())
-		for _, l := range renderReasoningMarkdown(shown, th, body, quiet) {
-			add(l)
-		}
-		if rest != "" {
-			addWrapped(omittedMarker(rest), th.Subtle())
+		if placeholder := thoughtPlaceholder(e); placeholder != "" {
+			add(render.Styled(placeholder, quiet))
+		} else {
+			shown, rest := capRendered(e.text())
+			for _, l := range renderReasoningMarkdown(shown, th, body, quiet) {
+				add(l)
+			}
+			if rest != "" {
+				addWrapped(omittedMarker(rest), th.Subtle())
+			}
 		}
 
 	case ui.KindToolStart:
