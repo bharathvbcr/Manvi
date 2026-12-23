@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Failures that were dropped are now reported: a plugin that fails to start and cannot be fully undone, a write that may have left a partial file behind, and live spend that did not reach the disk."
+}

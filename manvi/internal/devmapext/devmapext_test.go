@@ -858,6 +858,9 @@ func TestQueryRepoMapValidateAndArgs(t *testing.T) {
 }
 
 func TestDeadForPathsArgsAndExecution(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in devmap is a #!/bin/sh script, which Windows cannot start")
+	}
 	args, err := DeadForPathsArgs("/repo", []string{"pkg/a.go", "pkg/b.go"}, 1500)
 	if err != nil {
 		t.Fatalf("DeadForPathsArgs failed: %v", err)

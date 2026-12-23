@@ -32,7 +32,7 @@ func TestContainmentProfilesDenyTasksGitAndEnvOnDarwinAndLinux(t *testing.T) {
 	privateTmp := filepath.Join(tmp, "episode-tmp")
 
 	for _, dir := range []string{taskDir, dotGit, sandboxDir, privateTmp} {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -109,7 +109,7 @@ func TestPipelineToolsCannotReadHiddenTestOrWriteOutsideSandbox(t *testing.T) {
 	sandboxDir := filepath.Join(tmp, "sandbox")
 	privateTmp := filepath.Join(tmp, "privtmp")
 	outsideFile := filepath.Join(tmp, "outside-escape.txt")
-	if err := os.MkdirAll(sandboxDir, 0o755); err != nil {
+	if err := os.MkdirAll(sandboxDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(privateTmp, 0o700); err != nil {

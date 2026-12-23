@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 	"github.com/bharathvbcr/Manvi/manvi/ui/term"
 )
 
@@ -435,7 +436,7 @@ func TestCopyToClipboardAvoidsTruncatingLocalAndFallsBack(t *testing.T) {
 	ctx := context.Background()
 	largeText := strings.Repeat("a", osc52Limit+100)
 
-	t.Run("remote session emits OSC 52 and warns above 96KB", func(t *testing.T) {
+	t.Run("remote session emits OSC 52 and warns when truncated", func(t *testing.T) {
 		f, err := os.CreateTemp(t.TempDir(), "notatty")
 		if err != nil {
 			t.Fatal(err)
@@ -449,7 +450,7 @@ func TestCopyToClipboardAvoidsTruncatingLocalAndFallsBack(t *testing.T) {
 			actions: make(chan Action, 16),
 			done:    make(chan struct{}),
 		}
-		r.copyToClipboardWith(ctx, largeText, func(k string) string {
+		r.copyToClipboardWith(ctx, largeText, "selection", func(k string) string {
 			if k == "SSH_TTY" {
 				return "/dev/pts/0"
 			}
@@ -460,12 +461,12 @@ func TestCopyToClipboardAvoidsTruncatingLocalAndFallsBack(t *testing.T) {
 		})
 		drainRunnerActions(ctx, r)
 		notice, kind := app.Notice()
-		if kind != StatusWarn || !strings.Contains(notice, "96KB") {
-			t.Fatalf("notice = (%q, %v), want 96KB truncation warning", notice, kind)
+		if kind != StatusWarn || !strings.Contains(notice, "truncated") {
+			t.Fatalf("notice = (%q, %v), want StatusWarn truncation notice", notice, kind)
 		}
 	})
 
-	t.Run("ttyPaused suppresses OSC 52 writes", func(t *testing.T) {
+	t.Run("ttyPaused suppresses OSC 52 writes and reports warning", func(t *testing.T) {
 		f, err := os.CreateTemp(t.TempDir(), "out")
 		if err != nil {
 			t.Fatal(err)
@@ -480,7 +481,7 @@ func TestCopyToClipboardAvoidsTruncatingLocalAndFallsBack(t *testing.T) {
 			done:      make(chan struct{}),
 			ttyPaused: true,
 		}
-		r.emitOSC52("secret", func(string) string { return "" })
+		r.emitOSC52("secret", "selection", func(string) string { return "" })
 		info, err := f.Stat()
 		if err != nil {
 			t.Fatal(err)
@@ -488,9 +489,109 @@ func TestCopyToClipboardAvoidsTruncatingLocalAndFallsBack(t *testing.T) {
 		if info.Size() != 0 {
 			t.Fatalf("emitOSC52 wrote %d bytes while ttyPaused=true", info.Size())
 		}
+		drainRunnerActions(ctx, r)
+		notice, kind := app.Notice()
+		if kind != StatusWarn || !strings.Contains(notice, "paused") {
+			t.Fatalf("notice = (%q, %v), want StatusWarn mentioning paused", notice, kind)
+		}
 	})
 
-	t.Run("fallback action posts warning when >96KB and unpaused", func(t *testing.T) {
+	t.Run("nil terminal or output reports warning via ActionCopyResult", func(t *testing.T) {
+		app, _ := newTestApp()
+		r := &Runner{
+			app:     app,
+			term:    nil,
+			actions: make(chan Action, 16),
+			done:    make(chan struct{}),
+		}
+		r.copyToClipboardWith(ctx, "hello", "selection", func(string) string { return "" }, nil)
+		drainRunnerActions(ctx, r)
+		notice, kind := app.Notice()
+		if kind != StatusWarn || !strings.Contains(notice, "failed") {
+			t.Fatalf("nil term notice = (%q, %v), want StatusWarn failure", notice, kind)
+		}
+
+		app2, _ := newTestApp()
+		r2 := &Runner{
+			app:     app2,
+			term:    term.New(nil, nil),
+			actions: make(chan Action, 16),
+			done:    make(chan struct{}),
+		}
+		r2.emitOSC52("hello", "selection", func(string) string { return "" })
+		drainRunnerActions(ctx, r2)
+		notice2, kind2 := app2.Notice()
+		if kind2 != StatusWarn || !strings.Contains(notice2, "failed") {
+			t.Fatalf("nil out notice = (%q, %v), want StatusWarn failure", notice2, kind2)
+		}
+	})
+
+	t.Run("write error on OSC 52 output reports StatusWarn", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "closed")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		app, _ := newTestApp()
+		r := &Runner{
+			app:     app,
+			term:    term.New(f, f),
+			actions: make(chan Action, 16),
+			done:    make(chan struct{}),
+		}
+		r.emitOSC52("hello", "command", func(string) string { return "" })
+		drainRunnerActions(ctx, r)
+		notice, kind := app.Notice()
+		if kind != StatusWarn || !strings.Contains(notice, "copy command failed:") {
+			t.Fatalf("notice = (%q, %v), want StatusWarn with write error", notice, kind)
+		}
+	})
+
+	t.Run("tmux OSC 52 reports allow-passthrough hint without invalidating painter", func(t *testing.T) {
+		f, err := os.CreateTemp(t.TempDir(), "out")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = f.Close() }()
+
+		var paintBuf bytes.Buffer
+		painter := render.NewPainter(10, 2, render.NoColor)
+		if err := painter.Flush(&paintBuf, render.Cursor{}); err != nil {
+			t.Fatal(err)
+		}
+		paintBuf.Reset()
+
+		app, _ := newTestApp()
+		r := &Runner{
+			app:     app,
+			term:    term.New(f, f),
+			painter: painter,
+			actions: make(chan Action, 16),
+			done:    make(chan struct{}),
+		}
+		r.emitOSC52("hello", "command", func(k string) string {
+			if k == "TMUX" {
+				return "/tmp/tmux-1000/default,1,0"
+			}
+			return ""
+		})
+		drainRunnerActions(ctx, r)
+		notice, kind := app.Notice()
+		if kind != StatusWarn || !strings.Contains(notice, "allow-passthrough on") {
+			t.Fatalf("notice = (%q, %v), want StatusWarn mentioning allow-passthrough on", notice, kind)
+		}
+
+		// Flushing an unchanged buffer must emit nothing if emitOSC52 did not invalidate the painter.
+		if err := painter.Flush(&paintBuf, render.Cursor{}); err != nil {
+			t.Fatal(err)
+		}
+		if paintBuf.Len() != 0 {
+			t.Fatalf("emitOSC52 invalidated painter: identical flush emitted %d bytes", paintBuf.Len())
+		}
+	})
+
+	t.Run("fallback action posts warning when truncated and unpaused", func(t *testing.T) {
 		// The fallback reads the process environment, as it does in a real
 		// session, and inside tmux or GNU screen it wraps the sequence in a DCS
 		// passthrough envelope. The suite run from a tmux pane therefore failed
@@ -512,7 +613,7 @@ func TestCopyToClipboardAvoidsTruncatingLocalAndFallsBack(t *testing.T) {
 			done:    make(chan struct{}),
 		}
 		go func() {
-			r.post(actionClipboardFallback{Text: largeText})
+			r.post(actionClipboardFallback{Text: largeText, Label: "selection"})
 		}()
 		select {
 		case act := <-r.actions:
@@ -528,9 +629,12 @@ func TestCopyToClipboardAvoidsTruncatingLocalAndFallsBack(t *testing.T) {
 		if !strings.HasPrefix(string(data), "\x1b]52;c;") {
 			t.Fatalf("expected OSC 52 write on fallback, got %q", string(data))
 		}
+		if len(data) > osc52MaxEncodedBytes {
+			t.Fatalf("fallback OSC 52 sequence length = %d, want <= %d", len(data), osc52MaxEncodedBytes)
+		}
 		notice, kind := app.Notice()
-		if kind != StatusWarn || !strings.Contains(notice, "96KB") {
-			t.Fatalf("notice = (%q, %v), want 96KB truncation warning", notice, kind)
+		if kind != StatusWarn || !strings.Contains(notice, "truncated") {
+			t.Fatalf("notice = (%q, %v), want StatusWarn truncation warning", notice, kind)
 		}
 	})
 }

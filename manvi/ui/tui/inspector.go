@@ -320,11 +320,44 @@ func (ins *Inspector) ToggleFocusedAgent(entries []*Entry) {
 	ins.ToggleAgent(subOrder[ins.agentIdx])
 }
 
+func hasThoughtContent(e *Entry) bool {
+	if e == nil || e.Event.Kind != ui.KindReasoning || e.discarded {
+		return false
+	}
+	return strings.TrimSpace(e.text()) != "" || e.Event.ReasoningState != ""
+}
+
+func thoughtPlaceholder(e *Entry) string {
+	if e == nil || e.Event.Kind != ui.KindReasoning || strings.TrimSpace(e.text()) != "" {
+		return ""
+	}
+	switch e.Event.ReasoningState {
+	case ui.ReasoningRedacted:
+		if e.live {
+			return "Thinking (redacted by provider)…"
+		}
+		return "Thinking trace redacted by provider."
+	case ui.ReasoningOmitted:
+		if e.live {
+			return "Thinking (trace omitted by provider)…"
+		}
+		return "Thinking trace omitted by provider."
+	case ui.ReasoningStarted:
+		if e.live {
+			return "Thinking…"
+		}
+		// Its end never came: the stream broke off or was stopped.
+		return "Thinking was cut off before any trace arrived."
+	default:
+		return ""
+	}
+}
+
 // thoughtsOf collects every non-discarded reasoning entry from the transcript.
 func thoughtsOf(entries []*Entry) []*Entry {
 	var out []*Entry
 	for _, e := range entries {
-		if e.Event.Kind == ui.KindReasoning && !e.discarded && strings.TrimSpace(e.text()) != "" {
+		if hasThoughtContent(e) {
 			out = append(out, e)
 		}
 	}
@@ -477,7 +510,7 @@ func (ins *Inspector) cachedData(v *AgentView, entries []*Entry) ([]*Entry, []in
 				c.lastTextLen = lastTextLen
 				return c.thoughts, c.edits
 			}
-			if strings.TrimSpace(last.text()) != "" {
+			if hasThoughtContent(last) {
 				c.thoughts = append(c.thoughts, last)
 			}
 			c.lastTextLen = lastTextLen
@@ -871,7 +904,13 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 		return
 	}
 
-	lines, meta := ins.cachedThinkLinesWithMeta(cur, th, body.W)
+	var lines []render.Line
+	var meta []rowMeta
+	if placeholder := thoughtPlaceholder(cur); placeholder != "" {
+		lines, meta = wrapTextMeta(placeholder, body.W, th.Subtle().With(render.Italic))
+	} else {
+		lines, meta = ins.cachedThinkLinesWithMeta(cur, th, body.W)
+	}
 	maxOff := len(lines) - body.H
 	if maxOff < 0 {
 		maxOff = 0
@@ -1256,6 +1295,23 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 		if ed.AllowMultiple && (ed.Added > 0 || ed.Removed > 0) {
 			line = line.Append(" /match", render.Style{Fg: th.Subtle().Fg, Bg: bg})
 		}
+		if sel {
+			modeLbl := ""
+			switch {
+			case ed.Tool == "patch_file":
+				modeLbl = "snippet lines"
+				if ed.AllowMultiple {
+					modeLbl = "snippet lines " + g.Dot + " per match"
+				}
+			case ed.Tool == "delete_file":
+				modeLbl = "file deleted"
+			}
+			if modeLbl != "" {
+				modeSt := th.Subtle()
+				modeSt.Bg = bg
+				line = line.Append("  "+g.Dot+" "+modeLbl, modeSt)
+			}
+		}
 		line.Truncate(r.W).Draw(b, r.X, y)
 		ins.fileRects = append(ins.fileRects, inspectorItemRect{
 			idx:  k,
@@ -1271,24 +1327,6 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 
 	if y >= r.Bottom() {
 		return
-	}
-	leftLbl := ""
-	selEdit := edits[idx].edit
-	switch {
-	case selEdit.Tool == "patch_file":
-		leftLbl = "snippet lines"
-		if selEdit.AllowMultiple {
-			leftLbl = "snippet lines · per match"
-		}
-	case selEdit.Tool == "delete_file":
-		leftLbl = "file deleted"
-	}
-	if leftLbl != "" {
-		if y+1 >= r.Bottom() {
-			return
-		}
-		render.Styled(leftLbl, th.Subtle()).Truncate(r.W).Draw(b, r.X, y)
-		y++
 	}
 
 	diffRect := render.Rect{X: r.X, Y: y, W: r.W, H: r.Bottom() - y}
@@ -1326,7 +1364,10 @@ func (ins *Inspector) cachedDiffLinesWithMeta(ie inspectorEdit, th Theme, width 
 		lines = append(lines, wl...)
 		meta = append(meta, wm...)
 	}
-	dl, dm := renderEditDiffWithMeta(ed, th, width, renderedMaxLines)
+	dl, dm := renderEditDiffWithOptsMeta(ed, th, width, diffChromeOpts{
+		SuppressHeader: true,
+		MaxLines:       renderedMaxLines,
+	})
 	lines = append(lines, dl...)
 	meta = append(meta, dm...)
 	c.diffEntry = ie.edit.Entry
@@ -1383,8 +1424,8 @@ func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *
 	if st.Grants > 0 {
 		lines = append(lines, render.Styled(fmt.Sprintf("Overrides: %d human grant(s)", st.Grants), th.Status(StatusGranted)))
 	}
-	if deg := beyondPostureDegraded(st.Posture, st.Degraded); len(deg) > 0 {
-		lines = append(lines, render.WrapText("Unrun checks: "+strings.Join(deg, ", "), wrapW, th.Status(StatusDegraded))...)
+	if summary := summarizeDegraded(beyondPostureDegraded(st.Posture, st.Degraded), 2); summary != "" {
+		lines = append(lines, render.WrapText("Unrun checks: "+summary, wrapW, th.Status(StatusDegraded))...)
 	}
 
 	// Latest usage cost breakdown from transcript if present.

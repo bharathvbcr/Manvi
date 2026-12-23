@@ -234,12 +234,27 @@ const (
 	ChunkDone          ChunkKind = "done"
 )
 
+// ReasoningState carries lifecycle metadata for a ChunkReasoning event when
+// reasoning text is absent or has not yet streamed.
+type ReasoningState string
+
+const (
+	// ReasoningStarted marks that a reasoning block opened.
+	ReasoningStarted ReasoningState = "started"
+	// ReasoningOmitted marks a reasoning block that ended without any text.
+	ReasoningOmitted ReasoningState = "omitted"
+	// ReasoningRedacted marks a provider-redacted reasoning block.
+	ReasoningRedacted ReasoningState = "redacted"
+)
+
 // Chunk is one streaming event in neutral terms.
 type Chunk struct {
 	Kind ChunkKind `json:"kind"`
 	// BlockIndex groups chunks belonging to the same content block.
 	BlockIndex int    `json:"block_index"`
 	Text       string `json:"text,omitempty"`
+	// ReasoningState carries lifecycle metadata for ChunkReasoning events.
+	ReasoningState ReasoningState `json:"reasoning_state,omitempty"`
 	// ToolCall fields, for the tool-call chunk kinds.
 	ToolCallID   CallID `json:"tool_call_id,omitempty"`
 	ToolName     string `json:"tool_name,omitempty"`

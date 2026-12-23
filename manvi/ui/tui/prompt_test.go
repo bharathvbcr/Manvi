@@ -199,11 +199,11 @@ func TestSubmitTrimsAndClears(t *testing.T) {
 
 func TestWrappedDraftCaretAndHistory(t *testing.T) {
 	a, _ := newTestApp()
-	p := a.Current().Prompt
+	p := currentView(t, a).Prompt
 	p.SetValue("older")
 	p.Submit()
 	drawAt(a, 48, 16)
-	width := a.Current().promptRect.W
+	width := currentView(t, a).promptRect.W
 	draft := strings.Repeat("a", width) + "新b"
 	p.SetValue(draft)
 	drawAt(a, 48, 16)

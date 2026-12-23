@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["cli"],
+  "summary": "TUI code blocks and diffs use one line lexer that keeps multi-line strings and comments across lines and covers more languages. Labelled code blocks show their language in a header, and changed lines in a diff mark the words that differ. The language table is built on first use, so it adds nothing to start-up."
+}

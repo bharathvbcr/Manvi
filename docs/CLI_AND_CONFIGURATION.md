@@ -207,7 +207,7 @@ held in the harness's credential store ahead of the environment outranks all of 
 | `XAI_API_KEY`, `GROK_API_KEY` | `xai` | In that order. |
 | `GEMINI_API_KEY`, `GOOGLE_API_KEY` | `gemini` | In that order. A Google Cloud console API key; the same `x-goog-api-key` header either way. |
 | `LOCAL_API_KEY`, `OPENAI_API_KEY` | `local` | Optional: a local server that checks no key needs none. `OPENAI_API_KEY` is honoured only for a base URL on this machine, so a key set for another vendor's service is never sent to an arbitrary host. |
-| `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`), `AWS_PROFILE` | `bedrock` | Optional, for Amazon Bedrock Runtime (`manvi use bedrock`). A bearer token, or SigV4 access keys, or a named profile. Keys in the environment win over `AWS_PROFILE`. A profile is read from `~/.aws/config` and `~/.aws/credentials` (or `AWS_CONFIG_FILE` / `AWS_SHARED_CREDENTIALS_FILE`): static keys, or an IAM Identity Center (SSO) profile, whose role keys Manvi gets from the AWS CLI (`aws configure export-credentials --profile NAME --format process`, so AWS CLI v2 must be on `PATH`) and gets again before they expire. The CLI renews the hourly access token from the cached refresh token, so keys keep coming for as long as the Identity Center session lasts (its user interactive session duration: 8 hours by default, up to 90 days), not only for the hour after `aws sso login`. Assume-role (`role_arn`), `credential_process` and web-identity profiles are refused by name; export their keys with `aws configure export-credentials --profile NAME --format env`. `manvi providers` reports Bedrock ready on a profile only when it can yield keys, without running the CLI or a network call: static keys, or the CLI installed and a cached token that is live or renewable. Whether the session behind a renewable token is still open is found out on the first request. The region comes from `llm.bedrock.region`, else `AWS_REGION`, else `AWS_DEFAULT_REGION`. Bedrock requests do not pass the transport admission gate, so with a spend cap or the host budget active they are refused rather than run outside the ledger. |
+| `AWS_BEARER_TOKEN_BEDROCK`, `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`), `AWS_PROFILE` | `bedrock` | Optional, for Amazon Bedrock Runtime (`manvi use bedrock`). A bearer token, or SigV4 access keys, or a named profile. Keys in the environment win over `AWS_PROFILE`. A profile is read from `~/.aws/config` and `~/.aws/credentials` (or `AWS_CONFIG_FILE` / `AWS_SHARED_CREDENTIALS_FILE`): static keys, or an IAM Identity Center (SSO) profile, whose role keys Manvi gets from the AWS CLI (`aws configure export-credentials --profile NAME --format process`, so AWS CLI v2 must be on `PATH`) and gets again before they expire. Manvi runs it outside the project with a short list of variables, so if mise or asdf provides `aws`, set a global version of the AWS CLI: a project's version file, or a variable such as `MISE_AWS_CLI_VERSION`, does not apply. The proxy variables reach it, and so do `AWS_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE` and `SSL_CERT_DIR`, with a relative path read from the folder Manvi was started in. The CLI renews the hourly access token from the cached refresh token, so keys keep coming for as long as the Identity Center session lasts (its user interactive session duration: 8 hours by default, up to 90 days), not only for the hour after `aws sso login`. Assume-role (`role_arn`), `credential_process` and web-identity profiles are refused by name; export their keys with `aws configure export-credentials --profile NAME --format env`. `manvi providers` reports Bedrock ready on a profile only when it can yield keys, without running the CLI or a network call: static keys, or the CLI installed and a cached token that is live or renewable. Whether the session behind a renewable token is still open is found out on the first request. The region comes from `llm.bedrock.region`, else `AWS_REGION`, else `AWS_DEFAULT_REGION`. Bedrock requests do not pass the transport admission gate, so with a spend cap or the host budget active they are refused rather than run outside the ledger. |
 | `MANVI_LABS_SESSION_TOKEN` | `labs-vm` | Required relay-signed session token forwarded as `X-Waylode-Labs-Token` over the local Waylode sandboxed Labs VM Bedrock proxy Unix domain socket. Every metered `labs-vm` request fails closed before dialing the socket when it is unset, empty or whitespace. The socket's group permissions still gate access as well. |
 | `GH_TOKEN`, `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN` | none | Never sent anywhere by the harness. They are read so the output scrubber of the quick-action commands can redact their values from what a command prints. |
 
@@ -352,7 +352,9 @@ is still honoured, because naming a root is a deliberate act.
 
 | Variable | Effect |
 |---|---|
-| `MANVI_PROXY_BRIDGE_BINARY` | Absolute path of the static Linux `manvi-proxy-bridge` forwarder that is bind-mounted read-only into the container to carry its loopback traffic to the per-session egress proxy socket. A relative path, an empty value or a path that is not a regular file is refused. Unset, Manvi uses `manvi-proxy-bridge-linux-<arch>` (or, for the host's own architecture, `manvi-proxy-bridge`) beside its own executable, and otherwise builds one with `CGO_ENABLED=0 go build` from the manvi module source into the user cache directory (`manvi/proxy-bridge`), which needs `go` on `PATH`. |
+| `MANVI_PROXY_BRIDGE_BINARY` | Canonical absolute path of the static Linux `manvi-proxy-bridge` forwarder that is bind-mounted read-only into the container to carry its loopback traffic to the per-session egress proxy socket. A relative path, a path containing a NUL byte, a path that is not a regular file, or one that leads into the workspace or another directory the agent can write fails closed without falling back to `MANVI_PROXY_BRIDGE_BIN` or sibling binaries. Unset, Manvi checks `MANVI_PROXY_BRIDGE_BIN`, then `manvi-proxy-bridge-linux-<arch>` (or, for the host's own architecture, `manvi-proxy-bridge`) beside its own executable, then an absolute `WAYLODE_BIN_DIR`, and otherwise builds one with `CGO_ENABLED=0 go build` from the manvi module source into the user cache directory (`manvi/proxy-bridge`), which needs `go` on `PATH`. |
+| `MANVI_PROXY_BRIDGE_BIN` | Compatibility alias for `MANVI_PROXY_BRIDGE_BINARY`. Used when `MANVI_PROXY_BRIDGE_BINARY` is unset, with the same checks. If both are set and name different files, Manvi refuses and says so. |
+| `WAYLODE_BIN_DIR` | Optional absolute directory of a relocated Waylode binary suite searched for `manvi-proxy-bridge-linux-<arch>` (or `manvi-proxy-bridge` for the host architecture) after executable siblings and before on-demand compilation. Relative values are ignored; a bridge found inside the workspace is refused. |
 | `MANVI_PROXY_BRIDGE_SHA256` | SHA-256 the bridge binary must have. A malformed value or a mismatch refuses the bridge. Unset, only checksum or SBOM files beside the binary are checked. |
 
 **Review worker.** Read by `manvi-review-worker` (`manvi/cmd/manvi-review-worker`), which claims pull request reviews from a relay. Each but the secret has a flag that overrides it. The worker also reads `MANVI_REDACT_BINARY` and `MANVI_PR_REVIEW_SIGNING_KEY_FILE`, both required, and `MANVI_MAP_BINARY` and `MANVI_GREP_BINARY`.
@@ -368,6 +370,12 @@ is still honoured, because naming a root is a deliberate act.
 | `MANVI_MIRROR_ROOT` | Read-only directory of repository mirrors to check out from. |
 | `MANVI_GIT_CLONE_BASE_URL` | HTTPS base URL to clone from, without credentials. Used when set, else `https://github.com` when no mirror root is given either. |
 | `DEVCOUNCIL_APP_PRIVATE_KEY_FILE` | Must be unset, like `GITHUB_TOKEN` and `GH_TOKEN`: the worker refuses to start while it could reach a GitHub credential. |
+
+**Claim check (experiment).** Off by default.
+
+| Variable | Effect |
+|---|---|
+| `MANVI_EXP_CLAIM_VERIFY` | `1`, `true`, `yes` or `on` (case-insensitive) compares what the agent says it did at the end of a turn with the tool calls Manvi recorded in that turn, and writes the result to the session log. It is advisory: it never blocks a call or changes a verification result. Any other value, or unset, leaves it off. See `docs/research/claim-verification.md`. |
 
 **Research builds.** Compiled in only with `-tags research_task_router`; a default build never reads it.
 
@@ -451,6 +459,12 @@ reads `os.Environ()` outside that package.
   agent socket and askpass, GPG, and proxies. A repository's hooks, filters and
   fsmonitor run with that, and a parent's `GIT_DIR` or `GIT_INDEX_FILE` no longer
   steers Manvi's own git.
+- The AWS CLI, run to fetch keys for a Bedrock SSO profile, receives only the names
+  on `awsCLIAllowlist` and `awsCLIFolders` (`manvi/childenv/childenv.go`) and the
+  paths Manvi sets for it: home, locale, temp, proxies, certificate bundles, and the
+  AWS settings that decide how it reaches the sign-in service. Its `PATH` keeps only
+  absolute entries. A release build also leaves out `PATH` entries and version
+  manager folders the agent can write.
 - The operator's own tools — managed Codex and Claude agents and the `claude
   --version` probe, the desktop broker, the verifier, the `devcouncil` CLI, and
   `pull`/`push`/`issues` — inherit this process's environment with the withheld
@@ -507,6 +521,8 @@ accepted or a registry builder does not link the declarations.
 | `MANVI_FOOTPRINT_SUMMARY` | `verify.yml`, every leg | File `scripts/check-footprint-perf.sh` writes its Markdown summary to. |
 | `MANVI_ERGONOMICS_CLI` | `verify.yml`, bench leg | The DevCouncil ergonomics CLI `verify.sh` uses for the replay ergonomics gate. |
 | `MANVI_SERVE_DOCS_OUT`, `MANVI_UPDATE_SERVE_DOCS` | `verify.sh` | Where the serve host-plane doc generator's test writes, and whether it rewrites the committed doc. |
+| `MANVI_CONSUMER_DEVCOUNCIL`, `MANVI_CONSUMER_GITPULSE` | `scripts/check-consumers.sh` | Optional checkouts of those consumers to build against this tree (default: the sibling directory of that name). |
+| `MANVI_DIR` | `scripts/coherence-replay-ci.sh` | This checkout, handed to forge-sched's replay script. |
 | `MANVI_ARTIFACT_NAME`, `MANVI_BINARY_SHA256`, `MANVI_BINARY_URL`, `MANVI_CONSUMER_DISPATCH_TOKEN`, `MANVI_RUN_ATTEMPT`, `MANVI_RUN_ID` | `release.yml`, `release-consumer-gate.sh` | The release run and the candidate binary it hands to the consumer gate. |
 
 <!-- BEGIN GENERATED: flag-catalog -->

@@ -39,7 +39,7 @@ func learningsReviewRepo(t *testing.T, baseLearnings, headLearnings string) (roo
 	write := func(rel, body string) {
 		t.Helper()
 		p := filepath.Join(root, rel)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {

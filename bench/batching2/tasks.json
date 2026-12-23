@@ -161,7 +161,7 @@
      "verify": [
       [
        "manvi/agent/loop.go",
-       "BatchOffered:\\s+l\\.allows\\(tools\\.BatchToolName\\)"
+       "BatchOffered:\\s+l\\.allows\\(ctx, tools\\.BatchToolName\\)"
       ]
      ]
     },

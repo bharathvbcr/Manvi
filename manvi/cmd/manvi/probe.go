@@ -299,7 +299,7 @@ func probeProvider(ctx context.Context, out io.Writer, provider llm.Provider, na
 				},
 			},
 		}
-		prepared, _ := llm.PrepareHistoryFor(history, provider, model)
+		prepared, _ := llm.PrepareHistoryForContext(ctx, history, provider, model)
 		req2 := req
 		req2.Messages = prepared
 

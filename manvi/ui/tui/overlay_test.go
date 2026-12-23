@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
@@ -182,7 +183,7 @@ func TestOverlayPaletteNoteStripAndShortTerminalFallback(t *testing.T) {
 	// Close palette and verify /global and /leases resolve and execute via knownCommand.
 	key(a, "esc")
 	for _, alias := range []string{"global", "leases"} {
-		a.Current().Prompt.Clear()
+		currentView(t, a).Prompt.Clear()
 		typeText(a, "/"+alias)
 		effects := key(a, "enter")
 		if len(effects) != 1 {
@@ -233,7 +234,7 @@ func TestOverlayCompleteStaysNoteFreeAndFileDetailEmpty(t *testing.T) {
 		t.Fatal("OverlayComplete for '/' must remain note-free")
 	}
 
-	a.Current().Prompt.Clear()
+	currentView(t, a).Prompt.Clear()
 	typeText(a, "@over")
 	if a.overlay == nil || a.overlay.Kind != OverlayComplete {
 		t.Fatalf("typing '@over' did not open OverlayComplete: %+v", a.overlay)
@@ -286,20 +287,20 @@ func TestOverlayFieldAndFilterSpacing(t *testing.T) {
 		if strings.Contains(rectString(b, a.overlayRect), "no match") || a.overlayRect.H != 3 {
 			t.Errorf("redundant rows:\n%s", rectString(b, a.overlayRect))
 		}
-		field := o.Query().view.Rect()
+		field := overlayQuery(t, o).view.Rect()
 		a.Dispatch(ActionClick{X: field.X + 2, Y: field.Y, Button: 1})
 		typeText(a, "X")
-		if o.Query().Value() != "abXcdef" {
-			t.Errorf("query ignored pointer: %q", o.Query().Value())
+		if overlayQuery(t, o).Value() != "abXcdef" {
+			t.Errorf("query ignored pointer: %q", overlayQuery(t, o).Value())
 		}
 	}
 	key(a, "esc")
 	key(a, "ctrl+p")
 	drawAt(a, 98, 30)
-	before := a.overlay.Query().view.Rect()
+	before := overlayQuery(t, a.overlay).view.Rect()
 	typeText(a, "suggestions")
 	drawAt(a, 98, 30)
-	if after := a.overlay.Query().view.Rect(); after.Y != before.Y {
+	if after := overlayQuery(t, a.overlay).view.Rect(); after.Y != before.Y {
 		t.Errorf("query jumped %d to %d", before.Y, after.Y)
 	}
 }
@@ -348,7 +349,7 @@ func TestPreviewKeysStayOnCommand(t *testing.T) {
 
 func TestModalHidesInactiveShortcuts(t *testing.T) {
 	a, _ := newTestApp()
-	v := a.Current()
+	v := currentView(t, a)
 	v.suggestedCount = 2
 	v.Status.Posture = "strict"
 	a.overlay = SearchOverlay("")
@@ -361,5 +362,190 @@ func TestModalHidesInactiveShortcuts(t *testing.T) {
 	b = drawAt(a, 86, 20)
 	if !strings.Contains(bufRowText(b, b.H-1), "alt+r") {
 		t.Fatal("hints not restored")
+	}
+}
+
+func TestCopyOverlayCollapsesNoteStripForNonSSHItems(t *testing.T) {
+	a, _ := newTestApp()
+	v := a.Current()
+	sshCmd := "ssh -i ~/.ssh/id_ed25519 user@example.com 'tail -f /var/log/manvi/worker-alpha.log'"
+	v.Scroll.Append(ui.Event{
+		Kind: ui.KindText,
+		Text: sshCmd + "\n\n```go\nfmt.Println(\"hello\")\n```",
+	})
+
+	ov := CopyOverlay(v)
+	if ov == nil {
+		t.Fatal("CopyOverlay returned nil")
+	}
+	if !ov.notes {
+		t.Fatal("CopyOverlay with SSH command should enable notes")
+	}
+	a.overlay = ov
+
+	// First item is "Last reply" (non-SSH, empty Note): note strip must collapse completely.
+	it, ok := ov.Selected()
+	if !ok || it.Note != "" {
+		t.Fatalf("initial CopyOverlay selection = (%+v, %v), want non-SSH item with empty Note", it, ok)
+	}
+	b := drawAt(a, 100, 24)
+	if got := ov.noteHeight(a.overlayRect.W); got != 0 {
+		t.Errorf("non-SSH noteHeight = %d, want 0", got)
+	}
+	if !ov.preview.Rect().Empty() {
+		t.Errorf("non-SSH item unexpectedly drew preview strip: %+v", ov.preview.Rect())
+	}
+	innerText := rectString(b, a.overlayRect.Pad(1, 1, 1, 1))
+	hbar := strings.Repeat(a.Theme.Glyphs().HBar, 4)
+	if strings.Contains(innerText, hbar) {
+		t.Errorf("non-SSH CopyOverlay unexpectedly rendered a note divider:\n%s", rectString(b, a.overlayRect))
+	}
+
+	// Highlighting the SSH item reveals the wrapped command preview.
+	sshIdx := -1
+	for i, row := range ov.filtered {
+		if row.Label == "SSH" {
+			sshIdx = i
+			break
+		}
+	}
+	if sshIdx < 0 {
+		t.Fatalf("CopyOverlay missing SSH item: %+v", ov.filtered)
+	}
+	for ov.Sel() != sshIdx {
+		key(a, "down")
+	}
+	b = drawAt(a, 100, 24)
+	if got := ov.noteHeight(a.overlayRect.W); got == 0 {
+		t.Errorf("SSH noteHeight = 0, want > 0")
+	}
+	if ov.preview.Rect().Empty() {
+		t.Errorf("SSH item did not draw preview strip:\n%s", rectString(b, a.overlayRect))
+	}
+	if got := rectString(b, ov.preview.Rect()); !strings.Contains(got, "worker-alpha.log") {
+		t.Errorf("SSH preview strip missing command text:\n%s", got)
+	}
+}
+
+func TestOverlayPaletteAndSettingsDynamicNoteSizing(t *testing.T) {
+	// OverlayPalette on 100x24: 1-line notes use 1 note body row + 1 divider + 1 search + 2 frame = 5 chrome rows,
+	// leaving 13 list rows (up from 9).
+	host := &paletteNoteHost{}
+	a := NewApp(Dark(), host)
+	a.Dispatch(ActionResize{W: 100, H: 24})
+	_ = a.AddSession("S1", "session one")
+
+	key(a, "ctrl+p")
+	if a.overlay == nil || a.overlay.Kind != OverlayPalette {
+		t.Fatalf("ctrl+p did not open OverlayPalette")
+	}
+	// Move to a command with a 1-line note (e.g. /sessions).
+	for i, it := range a.overlay.filtered {
+		if it.Value == "sessions" {
+			a.overlay.sel = i
+			break
+		}
+	}
+	drawAt(a, 100, 24)
+	if got := a.overlay.noteHeight(a.overlayRect.W); got != 1 {
+		t.Errorf("/sessions noteHeight = %d, want 1", got)
+	}
+	if got := a.overlay.list.Rect().H; got < 12 {
+		t.Errorf("OverlayPalette 100x24 list height = %d, want >= 12 (3+ more than 9)", got)
+	}
+	q := a.overlay.Query()
+	if q == nil {
+		t.Fatal("OverlayPalette missing query input")
+	}
+	if a.overlay.list.Rect().Y != q.view.Rect().Y+1 {
+		t.Errorf("blank spacer row still present: query.Y=%d list.Y=%d", q.view.Rect().Y, a.overlay.list.Rect().Y)
+	}
+
+	// Highlighting /lease (short detail + alias) expands note strip to 2 rows (12 list rows).
+	for i, it := range a.overlay.filtered {
+		if it.Value == "lease" {
+			a.overlay.sel = i
+			break
+		}
+	}
+	drawAt(a, 100, 24)
+	if got := a.overlay.noteHeight(a.overlayRect.W); got != 2 {
+		t.Errorf("/lease noteHeight = %d, want 2", got)
+	}
+	if got := a.overlay.list.Rect().H; got < 12 {
+		t.Errorf("OverlayPalette /lease 100x24 list height = %d, want >= 12", got)
+	}
+
+	// Highlighting /use (wrapped detail + alias) expands note strip to 3 rows (11 list rows).
+	for i, it := range a.overlay.filtered {
+		if it.Value == "use" {
+			a.overlay.sel = i
+			break
+		}
+	}
+	drawAt(a, 100, 24)
+	if got := a.overlay.noteHeight(a.overlayRect.W); got != 3 {
+		t.Errorf("/use noteHeight = %d, want 3", got)
+	}
+	if got := a.overlay.list.Rect().H; got != 11 {
+		t.Errorf("OverlayPalette /use 100x24 list height = %d, want 11", got)
+	}
+
+	// SettingsOverlay on 100x24 with 20 ordinary untruncated settings: >= 12 list rows (up from 9).
+	specs := make([]SettingSpec, 0, 22)
+	for i := range 20 {
+		specs = append(specs, SettingSpec{
+			Key:     fmt.Sprintf("ns.opt_%02d", i),
+			Value:   "true",
+			Origin:  "default",
+			Mutable: "human",
+			Summary: fmt.Sprintf("option %d summary", i),
+		})
+	}
+	longURL := "http://127.0.0.1:11434/v1/" + strings.Repeat("segment/", 20) + "endpoint"
+	specs = append(specs, SettingSpec{
+		Key:     "ns.long_url",
+		Value:   longURL,
+		Origin:  "config",
+		Mutable: "human",
+		Summary: "long endpoint URL setting with a wrapped description that exceeds four rows when combined with the full value and choices",
+		Choices: []string{"alpha", "beta", "gamma", "delta", "epsilon"},
+	})
+	sh := &stubHost{settings: specs}
+	sa := NewApp(Dark(), sh)
+	sa.Dispatch(ActionResize{W: 100, H: 24})
+	_ = sa.AddSession("S1", "session one")
+	sa.openSettings()
+
+	drawAt(sa, 100, 24)
+	if got := sa.overlay.list.Rect().H; got < 12 {
+		t.Errorf("SettingsOverlay 100x24 list height = %d, want >= 12 (3+ more than 9)", got)
+	}
+	sq := sa.overlay.Query()
+	if sq == nil {
+		t.Fatal("SettingsOverlay missing query input")
+	}
+	if sa.overlay.list.Rect().Y != sq.view.Rect().Y+1 {
+		t.Errorf("SettingsOverlay blank spacer row present: query.Y=%d list.Y=%d", sq.view.Rect().Y, sa.overlay.list.Rect().Y)
+	}
+
+	// Selecting the long URL setting expands the note strip and keeps Shift+Down preview scrolling active.
+	for i, it := range sa.overlay.filtered {
+		if it.Value == "ns.long_url" {
+			sa.overlay.sel = i
+			break
+		}
+	}
+	drawAt(sa, 100, 24)
+	if got := sa.overlay.noteHeight(sa.overlayRect.W); got != noteRows {
+		t.Errorf("long URL noteHeight = %d, want %d", got, noteRows)
+	}
+	if sa.overlay.preview.Count() <= noteRows {
+		t.Fatalf("expected long URL note to wrap past %d rows, got %d", noteRows, sa.overlay.preview.Count())
+	}
+	key(sa, "shift+down")
+	drawAt(sa, 100, 24)
+	if sa.overlay.preview.Top() == 0 {
+		t.Error("Shift+Down did not scroll wrapped settings note preview")
 	}
 }

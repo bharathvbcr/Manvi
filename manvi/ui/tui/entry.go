@@ -233,7 +233,7 @@ func (e *Entry) Status() StatusKind {
 	case ui.KindError:
 		return StatusBlock
 	case ui.KindPolicy:
-		if ev.Severity == "hard" {
+		if ui.IsHardRule(ev.Severity) {
 			return StatusBlock
 		}
 		return StatusWarn
@@ -685,11 +685,15 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 		add(render.Styled(e.thoughtLabel(), th.Muted()))
 		// Capped as a tool result is, and for the same reason: a model's
 		// thinking can run to megabytes, and unfolding it rendered every byte.
-		shown, rest := capRendered(e.text())
-		rl, rm := renderReasoningMarkdownWithMeta(shown, th, body, quiet)
-		addWithMeta(rl, rm)
-		if rest != "" {
-			addWrapped(omittedMarker(rest), th.Subtle())
+		if placeholder := thoughtPlaceholder(e); placeholder != "" {
+			add(render.Styled(placeholder, quiet))
+		} else {
+			shown, rest := capRendered(e.text())
+			rl, rm := renderReasoningMarkdownWithMeta(shown, th, body, quiet)
+			addWithMeta(rl, rm)
+			if rest != "" {
+				addWrapped(omittedMarker(rest), th.Subtle())
+			}
 		}
 
 	case ui.KindToolStart:
@@ -706,7 +710,10 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 			add(callLine(ev, th, callDone).Truncate(body))
 			if e.Foldable && !e.Folded {
 				if ed, ok := extractFileEdit(ev, 0); ok {
-					dl, dm := renderEditDiffWithMeta(ed, th, body, renderedMaxLines)
+					dl, dm := renderEditDiffWithOptsMeta(ed, th, body, diffChromeOpts{
+						SuppressHeader: true,
+						MaxLines:       renderedMaxLines,
+					})
 					addWithMeta(dl, dm)
 				}
 			}
@@ -782,7 +789,10 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 			// appended navigator impact notes or reuse notes).
 			if !ev.IsError && e.call != nil {
 				if ed, ok := extractFileEdit(e.call.Event, 0); ok {
-					dl, dm := renderEditDiffWithMeta(ed, th, inner, renderedMaxLines)
+					dl, dm := renderEditDiffWithOptsMeta(ed, th, inner, diffChromeOpts{
+						SuppressHeader: true,
+						MaxLines:       renderedMaxLines,
+					})
 					addChromeMeta(dm, quoteChrome)
 					for i, l := range dl {
 						out = append(out, quote(l))
@@ -821,8 +831,13 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 				addWrapped(omittedMarker(rest), th.Subtle())
 			}
 		}
-		if ev.Severity == "hard" {
-			addWrapped(neverGrantable, th.Subtle())
+		if ui.IsHardRule(ev.Severity) {
+			label := neverGrantable
+			if ev.Demoted != "" {
+				// It ran, so there is no approach left to change.
+				label = hardDenyLabel
+			}
+			addWrapped(label, th.Subtle())
 		}
 
 	case ui.KindApproval:
@@ -930,9 +945,10 @@ func (e *Entry) qualifyWithMeta(out []render.Line, meta []rowMeta, th Theme, bod
 	}
 	if deg := visibleDegraded(ev); len(deg) > 0 {
 		// Printing nothing here is what would make an unexamined result look
-		// examined, so it is never hidden. A folded notice, report or rule-less
-		// decision states how many checks did not run; unfolding names each.
-		folds := ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport || ev.Kind == ui.KindPolicy && ev.Rule == ""
+		// examined, so it is never hidden. A folded notice, report, policy
+		// decision, or tool result states how many checks did not run;
+		// unfolding names each.
+		folds := ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport || ev.Kind == ui.KindPolicy || ev.Kind == ui.KindToolResult
 		if folds && e.Folded && verboseDegraded(deg) {
 			unit := "caveats"
 			if len(deg) == 1 {
@@ -1829,112 +1845,6 @@ func (e *Entry) Age(now time.Time) time.Duration {
 	return now.Sub(e.Event.At)
 }
 
-var codeKeywords = map[string]bool{
-	"func": true, "type": true, "struct": true, "interface": true, "package": true,
-	"import": true, "return": true, "if": true, "else": true, "for": true,
-	"range": true, "switch": true, "case": true, "break": true, "continue": true,
-	"const": true, "var": true, "let": true, "mut": true, "fn": true,
-	"impl": true, "pub": true, "use": true, "def": true, "class": true,
-	"self": true, "async": true, "await": true, "select": true, "from": true,
-	"where": true, "insert": true, "update": true, "delete": true, "match": true,
-	"nil": true, "null": true, "true": true, "false": true, "go": true, "defer": true,
-	"chan": true, "map": true, "default": true, "enum": true, "trait": true,
-	"export": true, "function": true, "extends": true, "implements": true, "try": true,
-	"catch": true, "finally": true, "throw": true, "yield": true, "with": true,
-	"SELECT": true, "FROM": true, "WHERE": true, "INSERT": true, "UPDATE": true,
-	"DELETE": true, "JOIN": true, "CREATE": true, "TABLE": true, "GROUP": true, "ORDER": true,
-}
-
-// highlightCodeLine performs a single-pass lexical highlight over raw so
-// keywords, strings, inline comments, and numbers all highlight cleanly on the
-// same line instead of strings suppressing keyword highlighting.
-func highlightCodeLine(raw string, th Theme, lang string) render.Line {
-	commentStyle := render.Style{Fg: th.FgSubtle, Bg: th.Bg, Attrs: render.Italic}
-	trimmed := strings.TrimSpace(raw)
-	if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#") ||
-		strings.HasPrefix(trimmed, "--") || strings.HasPrefix(trimmed, "/*") {
-		return render.Styled(raw, commentStyle)
-	}
-
-	strStyle := render.Style{Fg: th.FgMuted, Bg: th.Bg}
-	kwStyle := render.Style{Fg: th.Info, Bg: th.Bg, Attrs: render.Bold}
-	identStyle := render.Style{Fg: th.Fg, Bg: th.Bg}
-	punctStyle := render.Style{Fg: th.FgMuted, Bg: th.Bg}
-
-	hashComment := lang == "python" || lang == "py" || lang == "bash" || lang == "sh" || lang == "shell" || lang == "yaml" || lang == "yml" || lang == "toml"
-	dashComment := lang == "sql"
-
-	var line render.Line
-	runes := []rune(raw)
-	for i := 0; i < len(runes); {
-		r := runes[i]
-		// Inline comments to end of line.
-		if (r == '/' && i+1 < len(runes) && runes[i+1] == '/') ||
-			(hashComment && r == '#') ||
-			(dashComment && r == '-' && i+1 < len(runes) && runes[i+1] == '-') {
-			line = line.Append(string(runes[i:]), commentStyle)
-			break
-		}
-		// Quoted strings (with backslash escape handling).
-		if r == '"' || r == '\'' || r == '`' {
-			quote := r
-			j := i + 1
-			for j < len(runes) {
-				if runes[j] == '\\' && quote != '`' && j+1 < len(runes) {
-					j += 2
-					continue
-				}
-				if runes[j] == quote {
-					j++
-					break
-				}
-				j++
-			}
-			line = line.Append(string(runes[i:j]), strStyle)
-			i = j
-			continue
-		}
-		// Identifiers and keywords.
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' {
-			j := i + 1
-			for j < len(runes) && ((runes[j] >= 'a' && runes[j] <= 'z') || (runes[j] >= 'A' && runes[j] <= 'Z') || (runes[j] >= '0' && runes[j] <= '9') || runes[j] == '_') {
-				j++
-			}
-			w := string(runes[i:j])
-			if codeKeywords[w] {
-				line = line.Append(w, kwStyle)
-			} else {
-				line = line.Append(w, identStyle)
-			}
-			i = j
-			continue
-		}
-		// Numeric literals.
-		if r >= '0' && r <= '9' {
-			j := i + 1
-			for j < len(runes) && ((runes[j] >= '0' && runes[j] <= '9') || runes[j] == '.' || runes[j] == '_' || runes[j] == 'x' || (runes[j] >= 'a' && runes[j] <= 'f') || (runes[j] >= 'A' && runes[j] <= 'F')) {
-				j++
-			}
-			line = line.Append(string(runes[i:j]), identStyle)
-			i = j
-			continue
-		}
-		// Whitespace / punctuation runs.
-		j := i + 1
-		for j < len(runes) {
-			nr := runes[j]
-			if (nr >= 'a' && nr <= 'z') || (nr >= 'A' && nr <= 'Z') || (nr >= '0' && nr <= '9') ||
-				nr == '_' || nr == '"' || nr == '\'' || nr == '`' || nr == '/' || nr == '#' || nr == '-' {
-				break
-			}
-			j++
-		}
-		line = line.Append(string(runes[i:j]), punctStyle)
-		i = j
-	}
-	return line
-}
-
 func renderMarkdown(text string, th Theme, width int, isToolResult bool) []render.Line {
 	lines, _ := renderMarkdownWithMeta(text, th, width, isToolResult)
 	return lines
@@ -2032,6 +1942,8 @@ type mdState struct {
 	run    int
 	indent int
 	nest   int
+	// lex carries value-type tokenizer state across lines inside a code fence.
+	lex lexState
 
 	// quote is the state inside a block quote while a fence is open there. It
 	// is replaced and never written through, as copies of a state share it.
@@ -2304,15 +2216,20 @@ func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, t
 	}
 	switch k {
 	case mdFence:
-		// A fence draws nothing itself. The block it opens is told from the
-		// prose around it by its surface and the rule down its left edge, which
-		// say the same thing as a box did in two rows fewer.
-		st.stepFence(raw)
+		// A labeled opening fence renders a compact language header aligned
+		// with the block's left rule; unlabeled fences and closing fences emit
+		// no extra chrome.
+		step := st.stepFence(raw)
+		if step == fenceOpen {
+			if label := normalizeLang(st.lang); label != "" {
+				return st.codeHeaderRowWithMeta(out, meta, label, th, width)
+			}
+		}
 		return out, meta
 
 	case mdCode:
 		st.stepFence(raw)
-		return st.codeRowsWithMeta(out, meta, highlightCodeLine(expandTabs(st.dedent(raw)), th, st.lang), th, width)
+		return st.codeRowsWithMeta(out, meta, highlightCodeLineState(expandTabs(st.dedent(raw)), th, st.lang, &st.lex), th, width)
 
 	case mdDiffHeader, mdHunk, mdAdded, mdRemoved:
 		if st.inCode {
@@ -2461,6 +2378,19 @@ func taskBox(item string, th Theme) (box, rest string, ok bool) {
 		box = strings.ToLower(item[:3])
 	}
 	return box, strings.TrimSpace(item[4:]), true
+}
+
+// codeHeaderRowWithMeta renders a compact single-row language label aligned
+// with the left rule of codeRows on the transcript's own ground.
+func (st *mdState) codeHeaderRowWithMeta(out []render.Line, meta []rowMeta, label string, th Theme, width int) ([]render.Line, []rowMeta) {
+	rule := render.Styled(th.Glyphs().BoxTopLeft+" ", render.Style{Fg: th.ruleColor(), Bg: th.Bg})
+	if pad := min(st.indent, 8); pad > 0 && width >= pad+16 {
+		rule = render.Styled(strings.Repeat(" ", pad), th.Base()).Concat(rule)
+	}
+	row := rule.Append(label, th.Subtle())
+	out = append(out, row.Pad(width, render.Style{Bg: th.Bg}).Truncate(width))
+	meta = append(meta, rowMeta{chromeCols: rule.Width()})
+	return out, meta
 }
 
 // codeRows appends a line of a code block: a rule, then the line, wrapped when

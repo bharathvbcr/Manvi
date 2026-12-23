@@ -139,6 +139,7 @@ type EpisodeRequest struct {
 	// index (--devmap-mode=on); ExtraDenyPaths are further paths its OS
 	// containment denies (the control arm's host devmap binaries).
 	DevMapEnabled  bool
+	DevMapBin      string
 	ExtraDenyPaths []string
 	// Gate arms the in-process agent's end-of-turn verification sensor.
 	Gate episodeGate
@@ -572,6 +573,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	pipeline, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
 		Flags:                    req.Flags,
 		Root:                     req.SandboxDir,
+		DevMapBin:                taskRouterDevMapBin(req),
 		ExecContainment:          containmentMode,
 		ExecContainmentDenyPaths: denyPaths,
 		ExecContainmentTmpDir:    req.PrivateTmpDir,
@@ -666,6 +668,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 			model:           env.Model,
 			effort:          env.Effort,
 			effortCeiling:   env.EffortCeiling,
+			tiers:           taskRouterTierProfile(env.Provider, env.Model),
 			coreToolsOnly:   coreOnly,
 			assertInvariant: harnessrun.AssertInvariant(req.Flags),
 			systemPrompt:    systemPrompt,
@@ -676,7 +679,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 		})
 	}
 
-	loop, err := harnessrun.NewTurnLoop(harnessrun.TurnFace{
+	loop, err := harnessrun.NewTurnLoop(ctx, harnessrun.TurnFace{
 		MaxSteps:       req.MaxSteps,
 		EndOfTurnCheck: req.Gate.active,
 		AttachBus: func(loopBus *bus.Bus) error {

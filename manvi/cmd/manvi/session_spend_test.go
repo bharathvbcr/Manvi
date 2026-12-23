@@ -112,7 +112,7 @@ func TestMultiTurnAndSubAgentSessionSpendBreaker(t *testing.T) {
 	reg := tools.NewRegistry(bus.New())
 
 	// Turn 1 (parent face: CLI / TUI / ACP all use newTurnLoop with turnDeps.sessionID).
-	loop1, err := newTurnLoop(turnFace{maxSteps: 4}, turnDeps{
+	loop1, err := newTurnLoop(t.Context(), turnFace{maxSteps: 4}, turnDeps{
 		provider:  prov,
 		models:    models,
 		model:     "stub-model",
@@ -176,7 +176,7 @@ func TestMultiTurnAndSubAgentSessionSpendBreaker(t *testing.T) {
 	}
 
 	// Turn 2 on the same session must trip ErrSpendBreakerTripped ($0.06 >= $0.05).
-	loop2, err := newTurnLoop(turnFace{maxSteps: 4}, turnDeps{
+	loop2, err := newTurnLoop(t.Context(), turnFace{maxSteps: 4}, turnDeps{
 		provider:  prov,
 		models:    models,
 		model:     "stub-model",
@@ -250,7 +250,7 @@ func TestBedrockBudgetCapAndSpendLiveJournal(t *testing.T) {
 
 	const model = "us.anthropic.claude-3-7-sonnet-20250219-v1:0"
 	const sid = "sess-bedrock-metered"
-	loop, err := newTurnLoop(turnFace{maxSteps: 4}, turnDeps{
+	loop, err := newTurnLoop(t.Context(), turnFace{maxSteps: 4}, turnDeps{
 		provider:  metered,
 		models:    models,
 		model:     model,

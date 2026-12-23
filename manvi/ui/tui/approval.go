@@ -622,10 +622,6 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 		res.body = append(res.body, l)
 		res.bodyMeta = append(res.bodyMeta, m)
 	}
-	blankBody := func() {
-		res.body = append(res.body, nil)
-		res.bodyMeta = append(res.bodyMeta, rowMeta{})
-	}
 	addFooter := func(l render.Line) { res.footer = append(res.footer, l) }
 	blankFooter := func() { res.footer = append(res.footer, nil) }
 
@@ -665,41 +661,25 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 	if c.Request.TaskID != "" {
 		addBody(render.Styled(padLabel("task"), muted).Append(c.Request.TaskID, strong))
 	}
-	if len(res.body) > 0 {
-		blankBody()
-	}
 	rl, rm := wrapTextMeta(c.Request.Reason, width, bodyStyle)
 	for i, l := range rl {
 		addBodyMeta(l, rm[i])
 	}
 
-	// Syntax-colored diff preview for file writes and edits.
+	// Syntax-colored borderless diff preview for file writes and edits.
 	if c.Request.Diff != "" {
-		blankBody()
-		diffLines := strings.Split(c.Request.Diff, "\n")
 		maxDiff := 8
 		if c.diffExpanded {
 			maxDiff = 40
 		}
-		ruleChrome := render.StringWidth(g.VBar + " ")
-		addBody(render.Styled(g.BoxTopLeft+g.HBar+" diff preview", render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}))
-		for idx, dl := range diffLines {
-			if idx >= maxDiff {
-				addBodyMeta(render.Styled(fmt.Sprintf("%s %s %d more diff lines", g.VBar, g.Ellipsis, len(diffLines)-maxDiff), muted), rowMeta{chromeCols: ruleChrome})
-				break
-			}
-			st := muted
-			switch {
-			case strings.HasPrefix(dl, "+") && len(dl) > 1 && dl[1] != '+':
-				st = render.Style{Fg: th.Success, Bg: th.BgOverlay}
-			case strings.HasPrefix(dl, "-") && len(dl) > 1 && dl[1] != '-':
-				st = render.Style{Fg: th.Danger, Bg: th.BgOverlay}
-			case strings.HasPrefix(dl, "@@"):
-				st = render.Style{Fg: th.Info, Bg: th.BgOverlay, Attrs: render.Bold}
-			}
-			addBodyMeta(render.Styled(g.VBar+" ", muted).Append(render.TruncateWidth(dl, width-3, g.Ellipsis), st), rowMeta{chromeCols: ruleChrome})
+		dl, dm := renderUnifiedDiffPreviewWithMeta(c.Request.Diff, th, width, diffChromeOpts{
+			HeaderLabel: "diff preview",
+			Bg:          th.BgOverlay,
+			MaxLines:    maxDiff,
+		})
+		for i, l := range dl {
+			addBodyMeta(l, dm[i])
 		}
-		addBody(render.Styled(g.BoxBottomLeft+g.HBar, muted))
 	}
 
 	// Pinned action footer: clickable choices, multi-select hint, reason

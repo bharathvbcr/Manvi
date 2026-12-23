@@ -12,6 +12,12 @@ func (a *App) scroll(t ActionScroll) []Effect {
 	// wheel-dead on the empty startup screen — the one screen where the
 	// palette is the way forward.
 	if a.overlay != nil {
+		if a.overlay.Kind == OverlayFileView {
+			if fv := a.overlay.FileView(); fv != nil {
+				fv.ScrollBy(t.Delta)
+			}
+			return nil
+		}
 		if a.overlay.preview.Rect().Contains(t.X, t.Y) {
 			a.overlay.scrollPreview(t.Delta)
 			return nil
@@ -141,8 +147,7 @@ func (a *App) click(t ActionClick) []Effect {
 		}
 		if t.Button == 1 && v.Inspector.Contains(t.X, t.Y) {
 			if label, text := v.Inspector.Click(t.X, t.Y, v); text != "" {
-				a.setNotice("copied "+label+" ("+itoa(len(text))+" bytes)", StatusInfo)
-				return []Effect{EffectCopy{Text: text}}
+				return []Effect{EffectCopy{Text: text, Label: label}}
 			}
 			if !v.Inspector.Open && v.Focus == CtxInspector {
 				v.Focus = CtxPrompt
@@ -231,8 +236,7 @@ func (a *App) click(t ActionClick) []Effect {
 		v.Focus = CtxInspector
 		v.Scroll.ClearSelection()
 		if label, text := v.Inspector.Click(t.X, t.Y, v); text != "" {
-			a.setNotice("copied "+label+" ("+itoa(len(text))+" bytes)", StatusInfo)
-			return []Effect{EffectCopy{Text: text}}
+			return []Effect{EffectCopy{Text: text, Label: label}}
 		}
 		if !v.Inspector.Open && v.Focus == CtxInspector {
 			v.Focus = CtxPrompt
@@ -283,12 +287,10 @@ func (a *App) click(t ActionClick) []Effect {
 		if t.Button == 3 {
 			// Right-click copies active drag selection if any, else the entry under pointer.
 			if drag := v.Scroll.DragSelectedText(); drag != "" {
-				a.setNotice("copied selection ("+itoa(len(drag))+" bytes)", StatusInfo)
-				return []Effect{EffectCopy{Text: drag}}
+				return []Effect{EffectCopy{Text: drag, Label: "selection"}}
 			}
 			if v.Scroll.SelectAt(t.Y) {
 				if text := v.Scroll.SelectedText(); text != "" {
-					a.setNotice("copied "+itoa(len(text))+" bytes", StatusInfo)
 					return []Effect{EffectCopy{Text: text}}
 				}
 			}

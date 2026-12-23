@@ -173,7 +173,7 @@ func TestTheDashboardDoesNotSayJustNowAgo(t *testing.T) {
 	mustCurrent(a).Apply(ui.Event{Kind: ui.KindNotice, Text: "something happened"})
 	// Dated ahead of the clock, so the age is under a second however long the
 	// test takes to reach the draw.
-	a.Current().lastActivity = time.Now().Add(time.Hour)
+	currentView(t, a).lastActivity = time.Now().Add(time.Hour)
 	key(a, "ctrl+g")
 	rows := screen(a, 100, 24)
 	if !contains2(rows, "just now") {
