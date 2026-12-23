@@ -771,6 +771,23 @@ provider (`anthropic`, `gemini`, and `xai`), including hosted providers a tier
 or team member names, against the same shared ledger. Children on `local` are
 explicitly zero-cost and remain unblocked under active USD caps.
 
+**Scheduled wake-ups need a dollar limit.** A turn `manvi serve` runs from a
+schedule has nobody watching it, so on a hosted model it starts only if a limit
+applies to it, checked in the daemon's own environment when it fires, before any
+request:
+
+- one of `MANVI_BUDGET_DAILY_USD`, `MANVI_BUDGET_RUN_USD` or
+  `MANVI_ANTHROPIC_BUDGET_USD`, with a usable value and ledger; or
+- a Waylode `spend-breakers.json` that is enabled with a daily or per-session
+  cap, for a model that has a price. The default caps Waylode applies without
+  that file do not count.
+
+A host budget authority (`MANVI_HOST_BUDGET_RPC`) replaces the ledger caps and
+states no limit `manvi` can see, so it does not count by itself. A refused
+wake-up is kept and shown as failed, naming what to set, and `/schedule` warns
+when the wake-up would be refused. Local models need no limit, and turns you run
+yourself are unaffected.
+
 **Team.** `llm.tier.roster` (`MANVI_LLM_TIER_ROSTER`, default empty) names the
 operator's team: comma-separated `name=tier:provider/model[@effort]` entries.
 

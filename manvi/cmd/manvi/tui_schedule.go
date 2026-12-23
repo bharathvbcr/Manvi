@@ -322,6 +322,7 @@ func (h *harnessHost) scheduleCreateCommand(ctx context.Context, sessionID strin
 		}
 	}
 
+	warning := h.unattendedCapWarning(ctx, s)
 	if w, ok := out.(interface{ Write([]byte) (int, error) }); ok {
 		mode := "persisted to sessions.sqlite"
 		if daemonRegistered {
@@ -331,6 +332,9 @@ func (h *harnessHost) scheduleCreateCommand(ctx context.Context, sessionID strin
 		}
 		_, _ = fmt.Fprintf(w, "scheduled %s for %s (%s)\n  session: %s\n  prompt:  %s\n",
 			created.ID, runAt.Local().Format("2006-01-02 15:04:05 MST"), mode, s.storeID, prompt)
+		if warning != "" {
+			_, _ = fmt.Fprintf(w, "  %s\n", warning)
+		}
 	}
 	h.syncDaemonOnce(ctx)
 	return nil

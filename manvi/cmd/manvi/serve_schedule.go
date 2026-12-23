@@ -111,6 +111,15 @@ func executeScheduledSessionTurn(
 	if notes != nil {
 		_, _ = fmt.Fprintf(notes, "manvi serve: waking scheduled session %s (schedule %s)\n", sched.SessionID, sched.ID)
 	}
+	// Before any request: an unattended turn needs a dollar limit.
+	if s.attachment().provider == nil {
+		if err := host.attachProvider(ctx, s); err != nil {
+			return err
+		}
+	}
+	if err := requireDollarCap(ctx, s.attachment()); err != nil {
+		return fmt.Errorf("scheduled wake-up not run: %w", err)
+	}
 	runErr := host.Submit(ctx, viewID, sched.Prompt)
 	host.Flush()
 	saveMu.Lock()
