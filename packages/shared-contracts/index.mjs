@@ -148,8 +148,14 @@ export function verifyReleaseTrainManifest(pkgDirOrOpts = PACKAGE_DIR, extraOpts
       errors.push(`missing ${opts.repoReleaseTrainPath}`);
     } else if (!existsSync(pkgTrainPath)) {
       errors.push(`missing ${pkgTrainPath}`);
-    } else if (readFileSync(opts.repoReleaseTrainPath, "utf8") !== readFileSync(pkgTrainPath, "utf8")) {
-      errors.push("protocols/release-train/v1.json differs from packages/shared-contracts/release-train/v1.json");
+    } else {
+      try {
+        if (readFileSync(opts.repoReleaseTrainPath, "utf8") !== readFileSync(pkgTrainPath, "utf8")) {
+          errors.push("protocols/release-train/v1.json differs from packages/shared-contracts/release-train/v1.json");
+        }
+      } catch (err) {
+        errors.push(`release-train/v1.json copies could not be compared (${err instanceof Error ? err.message : String(err)})`);
+      }
     }
   }
 

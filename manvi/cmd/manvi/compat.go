@@ -26,12 +26,21 @@ const (
 	// envCompatBinary names an external DevCouncil dc-compat to consult in
 	// addition to the in-process verifier. It is never looked up on PATH.
 	envCompatBinary      = "DC_COMPAT_BINARY"
-	compatProbeBudget    = 5 * time.Second
 	compatProbeOutputCap = 512 * 1024
 	// compatProbeWaitDelay bounds how long a probe waits for its output pipes
 	// after the child exits or is killed, so a grandchild that inherited them
 	// cannot hold doctor past its deadline.
 	compatProbeWaitDelay = time.Second
+)
+
+// Time budgets for doctor's companion checks. Variables only so the live
+// contract tests can allow for debug builds on a loaded CI runner; nothing
+// outside tests assigns them.
+var (
+	// compatProbeBudget bounds one companion probe, or one dc-compat run.
+	compatProbeBudget = 5 * time.Second
+	// doctorProbeGroupBudget bounds doctor's companion probes taken together.
+	doctorProbeGroupBudget = 10 * time.Second
 )
 
 // Named reasons the compatibility verifier refuses with. Each appears verbatim
