@@ -127,6 +127,8 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that do not schedule sessions need no other change: treat the new operations as optional, and ignore the new `serve.status` lists when they are absent.
 - [waylode, jarvis, cli, serve] The DevCouncil pin moves to a build with DevMap extraction schema 148 and resolution epoch 43. `manvi doctor` reports an older `devmap` as incompatible. A merge queue edge in `manvi serve` can now carry `cycle_break_edge`.
   - Migration: Reinstall `devmap` and the other DevCouncil tools from the pinned commit, then rebuild each repository index with `devmap build --manifest`.
+- [cli, serve] `manvi-review-worker` now redeems the `checkout_lease_token` on a review job instead of ignoring it. A job that carries one fails when `MANVI_REPO_CACHE_URL` or `MANVI_REPO_CACHE_WORKER_SECRET` is not set; it does not fall back to a clone. Jobs without a token are unchanged.
+  - Migration: If the DevCouncil app that sends your review jobs has a repo cache configured, set `MANVI_REPO_CACHE_URL` and `MANVI_REPO_CACHE_WORKER_SECRET` on every review worker before upgrading it.
 
 ### Added
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -90,6 +91,8 @@ type CheckoutConfig struct {
 //     `-c submodule.recurse=false`, `-c protocol.file.allow=user`,
 //     `-c protocol.ext.allow=never`, `-c credential.helper=`, and
 //     `-c core.symlinks=false`.
+//   - Replaces the config of a redeemed repository before running git in it,
+//     and never lets git fetch missing objects on its own.
 //   - Always removes the temporary checkout directory on error or via cleanup.
 func NewCheckoutPreparer(cfg CheckoutConfig) (CheckoutPreparer, error) {
 	mirrorRoot := strings.TrimSpace(cfg.MirrorRoot)
@@ -199,6 +202,10 @@ func NewCheckoutPreparer(cfg CheckoutConfig) (CheckoutPreparer, error) {
 				cleanup()
 				return "", nil, fmt.Errorf("redeem checkout lease: %w", err)
 			}
+			if err := neutralizeRedeemedGitDir(checkoutDir); err != nil {
+				cleanup()
+				return "", nil, fmt.Errorf("redeemed checkout: %w", err)
+			}
 			if err := verifyRedeemedCheckout(ctx, checkoutDir, job.BaseSHA, job.HeadSHA); err != nil {
 				cleanup()
 				return "", nil, err
@@ -242,6 +249,65 @@ func createTempCheckoutDir(tempDir string) (string, func(), error) {
 		return "", nil, fmt.Errorf("resolve temporary checkout dir: %w", err)
 	}
 	return resolved, cleanup, nil
+}
+
+// redeemedGitConfig is the whole config of a redeemed repository. Leases carry
+// SHA-1 commit IDs, so no repository extension is needed.
+const redeemedGitConfig = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tsymlinks = false\n"
+
+// neutralizeRedeemedGitDir makes the .git directory of an extracted archive
+// safe to run git in. The archive is the repo cache's word, and a repository's
+// own config can name programs for git to start (a promisor remote's
+// uploadpack, a filter, a diff driver), so the config is replaced rather than
+// filtered. It must run before the first git command.
+//
+// What would send git to another repository or another config is refused: a
+// .git that is not a directory, commondir, config.worktree, object alternates,
+// and any repository nested in the working tree, whose config git reads when
+// the index lists it as a submodule.
+func neutralizeRedeemedGitDir(checkoutDir string) error {
+	gitDir := filepath.Join(checkoutDir, ".git")
+	info, err := os.Lstat(gitDir)
+	if err != nil {
+		return fmt.Errorf("inspect .git: %w", err)
+	}
+	if !info.IsDir() {
+		return errors.New(".git is not a directory")
+	}
+	for _, rel := range []string{"commondir", "config.worktree", "objects/info/alternates", "objects/info/http-alternates"} {
+		switch _, err := os.Lstat(filepath.Join(gitDir, filepath.FromSlash(rel))); {
+		case err == nil:
+			return fmt.Errorf(".git/%s is not allowed", rel)
+		case !errors.Is(err, fs.ErrNotExist):
+			return fmt.Errorf("inspect .git/%s: %w", rel, err)
+		}
+	}
+	err = filepath.WalkDir(checkoutDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == gitDir {
+			return filepath.SkipDir
+		}
+		if strings.EqualFold(d.Name(), ".git") {
+			return errors.New("a nested .git is not allowed")
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := os.RemoveAll(filepath.Join(gitDir, "hooks")); err != nil {
+		return fmt.Errorf("remove .git/hooks: %w", err)
+	}
+	config := filepath.Join(gitDir, "config")
+	if err := os.RemoveAll(config); err != nil {
+		return fmt.Errorf("remove .git/config: %w", err)
+	}
+	if err := os.WriteFile(config, []byte(redeemedGitConfig), 0o600); err != nil {
+		return fmt.Errorf("write .git/config: %w", err)
+	}
+	return nil
 }
 
 func verifyRedeemedCheckout(ctx context.Context, checkoutDir, baseSHA, headSHA string) error {
@@ -380,6 +446,7 @@ func runSafeGit(ctx context.Context, dir string, args ...string) (string, error)
 func sanitizedGitEnv() []string {
 	return childenv.Git(
 		"GIT_TERMINAL_PROMPT=0",
+		"GIT_NO_LAZY_FETCH=1",
 		"GIT_CONFIG_NOSYSTEM=1",
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_ASKPASS=",
