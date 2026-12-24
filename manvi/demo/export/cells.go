@@ -121,7 +121,7 @@ func (r run) text() string {
 
 // rowRuns splits a row into runs of equal style that cover every column.
 func rowRuns(b *render.Buffer, y int) []run {
-	var runs []run
+	runs := make([]run, 0, 1)
 	for x := 0; x < b.W; {
 		c := b.Cell(x, y)
 		g := glyph{x: x, w: 1, text: " "}

@@ -574,7 +574,8 @@ func saveDrive(s *studio.Studio, steps []spec.Step, name string, o demoOptions) 
 // demoPlay records at this terminal's size, then shows the frames in real time.
 func demoPlay(ctx context.Context, base studio.Options, tour spec.Tour) (err error) {
 	t := term.New(os.Stdin, os.Stdout)
-	if !t.IsTerminal() {
+	out := t.Out()
+	if out == nil || !t.IsTerminal() {
 		return errors.New("manvi demo play needs an interactive terminal; 'manvi demo record' writes files instead")
 	}
 	cols, rows := t.Size()
@@ -594,7 +595,7 @@ func demoPlay(ctx context.Context, base studio.Options, tour spec.Tour) (err err
 	keys := input.NewReader(os.Stdin)
 	go keys.Run()
 	defer keys.Close()
-	return playFrames(ctx, t.Out(), t.Profile(), rec, keys.Events())
+	return playFrames(ctx, out, t.Profile(), rec, keys.Events())
 }
 
 // playFrames repaints each frame through a painter of its own, because the
