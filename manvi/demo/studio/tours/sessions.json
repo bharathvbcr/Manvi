@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "id": "sessions",
+  "title": "Sessions",
+  "summary": "Several sessions at once, and the ones a daemon runs for you.",
+  "cols": 120,
+  "rows": 34,
+  "theme": "dark",
+  "steps": [
+    {"do":"caption","text":"Each session has its own transcript."},
+    {"do":"goto","segment":"view:session"},
+    {"do":"wait","ms":3000},
+    {"do":"caption","text":"The dashboard shows what every session is doing."},
+    {"do":"goto","segment":"view:dashboard"},
+    {"do":"wait","ms":5000},
+    {"do":"mark","name":"dashboard"},
+    {"do":"caption","text":"Rename one so you can find it."},
+    {"do":"goto","segment":"overlay:rename"},
+    {"do":"wait","ms":3500},
+    {"do":"mark","name":"rename"},
+    {"do":"caption","text":"Switch between them, or resume one a daemon holds."},
+    {"do":"goto","segment":"view:daemon"},
+    {"do":"wait","ms":4500},
+    {"do":"mark","name":"switcher"},
+    {"do":"caption","text":"Prompts sent while a turn runs wait their turn."},
+    {"do":"goto","segment":"view:queue"},
+    {"do":"wait","ms":4000},
+    {"do":"mark","name":"queue"}
+  ]
+}

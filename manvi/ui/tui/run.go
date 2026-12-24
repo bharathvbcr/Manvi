@@ -118,7 +118,7 @@ func New(cfg Config) (*Runner, error) {
 	return &Runner{
 		cfg:      cfg,
 		term:     t,
-		app:      newAppFor(th, cfg.Host, t),
+		app:      newAppFor(th, cfg.Host, t.Profile(), t.Unicode()),
 		actions:  make(chan Action, 512),
 		sessions: map[string]*sessionCoordinator{},
 		done:     make(chan struct{}),
@@ -139,9 +139,7 @@ func New(cfg Config) (*Runner, error) {
 // missed.
 func (r *Runner) Sink(sessionID string) ui.Sink {
 	return ui.SinkFunc(func(e ui.Event) {
-		if e.At.IsZero() {
-			e.At = time.Now().UTC()
-		}
+		e = stampedEvent(e, time.Now())
 		// A blocking send is deliberate while the runner is live: dropping an
 		// event would leave a transcript that is missing something that
 		// happened. It cannot deadlock the loop, because the loop never blocks
@@ -150,6 +148,14 @@ func (r *Runner) Sink(sessionID string) ui.Sink {
 		// parking its goroutine on a queue nobody will ever read.
 		r.post(ActionEvent{SessionID: sessionID, Event: e})
 	})
+}
+
+// stampedEvent gives an event that carries no time the time it was seen.
+func stampedEvent(e ui.Event, now time.Time) ui.Event {
+	if e.At.IsZero() {
+		e.At = now.UTC()
+	}
+	return e
 }
 
 // Approver returns an approval seam bound to a session.
@@ -300,7 +306,6 @@ const (
 
 // Run drives the UI until the operator quits or ctx is cancelled.
 func (r *Runner) Run(ctx context.Context) (err error) {
-	r.app.adaptiveWork = true
 	if err := r.term.Start(term.Options{
 		AltScreen: true, Mouse: true, Motion: true, BracketedPaste: true, Focus: true, KittyKeyboard: true, Title: r.cfg.Title,
 	}); err != nil {
@@ -358,9 +363,7 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 	defer restoreStderr()
 
 	w, h := r.term.Size()
-	r.painter = render.NewPainter(w, h, r.term.Profile())
-	r.painter.SetGraphics(r.term.Graphics())
-	r.painter.SetSynchronized(true)
+	r.painter = newFramePainter(w, h, r.term.Profile(), r.term.Graphics())
 	// Through apply rather than straight to Dispatch, so apply is the only way
 	// an action reaches the app. A second door is a second place for the
 	// cleaning that happens there to be skipped.
@@ -392,10 +395,7 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 		lastDraw  = time.Now()
 		frameWait <-chan time.Time
 		frameT    *time.Timer
-		// lastMotion coalesces the pointer stream: any-motion tracking can
-		// deliver the same cell repeatedly, and a motion that crossed nothing
-		// is not worth a dispatch or a frame.
-		lastMotionX, lastMotionY, lastMotionB = -1, -1, -1
+		decoder   inputDecoder
 	)
 	armFrame := func(d time.Duration) {
 		if frameT != nil {
@@ -421,13 +421,7 @@ func (r *Runner) Run(ctx context.Context) (err error) {
 			return true, e.Err
 		}
 		moved := false
-		for _, act := range actionsFor(ev) {
-			if m, ok := act.(ActionMotion); ok {
-				if m.X == lastMotionX && m.Y == lastMotionY && m.Button == lastMotionB {
-					continue
-				}
-				lastMotionX, lastMotionY, lastMotionB = m.X, m.Y, m.Button
-			}
+		for _, act := range decoder.actions(ev) {
 			r.apply(ctx, act)
 			moved = true
 		}
@@ -555,14 +549,6 @@ func (r *Runner) syncTermSize(ctx context.Context, invalidate bool) {
 	}
 }
 
-// clean prepares untrusted text for the frame: credential values removed,
-// terminal control sequences neutralised.
-//
-// Never one without the other; ui.CleanText says why in that order.
-func (r *Runner) clean(text string) string {
-	return ui.CleanText(r.cfg.Scrubber, text)
-}
-
 // apply dispatches an action and runs whatever effects it asked for.
 //
 // Everything the loop shows enters through here — the harness's event sink, the
@@ -572,25 +558,9 @@ func (r *Runner) clean(text string) string {
 // a string: the call sites are where this was missed in the first place, and a
 // new one added tomorrow would miss it again.
 func (r *Runner) apply(ctx context.Context, act Action) {
-	if r.app != nil {
-		r.app.setSecrets(r.cfg.Scrubber)
-	}
 	switch t := act.(type) {
 	case ActionFocus:
 		r.focused = t.In
-	case ActionSetDraft:
-		if r.app != nil {
-			v := r.app.viewByID(t.SessionID)
-			if v == nil && t.SessionID == "" {
-				v = r.app.Current()
-			}
-			if v != nil {
-				v.Focus = CtxPrompt
-				v.Prompt.SetValue(t.Text)
-				r.app.refreshCompletion()
-			}
-		}
-		return
 	case actionClipboardFallback:
 		r.emitOSC52(t.Text, t.Label, os.Getenv)
 		return
@@ -628,7 +598,7 @@ func (r *Runner) apply(ctx context.Context, act Action) {
 			}
 		}
 	}
-	for _, e := range r.app.Dispatch(cleanAction(act, r.clean)) {
+	for _, e := range r.app.admit(r.cfg.Scrubber, act) {
 		r.runEffect(ctx, e)
 	}
 	r.drainLocal(ctx)
@@ -701,16 +671,30 @@ func cleanError(err error, clean func(string) string) error {
 	return cleanedError{err: err, text: cleaned}
 }
 
-func (r *Runner) draw() error {
-	if r.ttyPaused {
-		return nil
-	}
-	caret := r.app.Draw(r.painter.Buffer())
+// newFramePainter builds the painter a frame goes through.
+func newFramePainter(w, h int, profile render.Profile, graphics render.GraphicsProtocol) *render.Painter {
+	p := render.NewPainter(w, h, profile)
+	p.SetGraphics(graphics)
+	p.SetSynchronized(true)
+	return p
+}
+
+// flushFrame draws the app, writes what changed to out, and returns where the
+// caret was left.
+func flushFrame(a *App, p *render.Painter, out io.Writer) (render.Cursor, error) {
+	caret := a.Draw(p.Buffer())
 	cursor := render.Cursor{}
 	if caret.W > 0 {
 		cursor = render.Cursor{X: caret.X, Y: caret.Y, Visible: true}
 	}
-	if err := r.painter.Flush(r.term.Out(), cursor); err != nil {
+	return cursor, p.Flush(out, cursor)
+}
+
+func (r *Runner) draw() error {
+	if r.ttyPaused {
+		return nil
+	}
+	if _, err := flushFrame(r.app, r.painter, r.term.Out()); err != nil {
 		return err
 	}
 	// The tab follows the frame. Asked on every frame and written only when
@@ -836,6 +820,29 @@ func (r *Runner) restoreStderr() {
 	os.Stderr = saved
 	// Closing ends the reader goroutine.
 	_ = writer.Close()
+}
+
+// inputDecoder turns terminal events into actions and coalesces the pointer
+// stream: any-motion tracking can deliver the same cell repeatedly, and a
+// motion that crossed nothing is not worth a dispatch or a frame.
+type inputDecoder struct {
+	last  ActionMotion
+	moved bool
+}
+
+func (d *inputDecoder) actions(ev input.Event) []Action {
+	acts := actionsFor(ev)
+	kept := acts[:0]
+	for _, act := range acts {
+		if m, ok := act.(ActionMotion); ok {
+			if d.moved && m == d.last {
+				continue
+			}
+			d.last, d.moved = m, true
+		}
+		kept = append(kept, act)
+	}
+	return kept
 }
 
 // actionsFor maps a terminal event onto the action vocabulary.
@@ -1354,15 +1361,17 @@ func (r *Runner) emitOSC52(text, label string, getenv func(string) string) {
 	})
 }
 
-// newAppFor builds the App and tells it what the terminal can do.
+// newAppFor builds the App for a session someone watches, live or on a Stage,
+// and tells it what the terminal can do.
 //
 // The capability is asked of the terminal rather than read back off the theme,
 // because the plain theme reports NoColor whatever the terminal supports — so a
 // user who tried plain once would be stuck with a colourless dark theme after
 // switching back.
-func newAppFor(th Theme, host Host, t *term.Terminal) *App {
+func newAppFor(th Theme, host Host, profile render.Profile, unicode bool) *App {
 	a := NewApp(th, host)
-	a.Profile = t.Profile()
-	a.Unicode = t.Unicode()
+	a.Profile = profile
+	a.Unicode = unicode
+	a.adaptiveWork = true
 	return a
 }

@@ -8,7 +8,7 @@ import (
 
 // Scrubbing what is drawn.
 //
-// Runner.clean takes credentials out of every event on its way in, by looking
+// App.admit takes credentials out of every event on its way in, by looking
 // for their own bytes. Two things happen after it that can put one together
 // that no event held: a streamed reply is joined from its pieces, and the
 // renderer drops markup and decodes characters. The first is scrubbed where the
@@ -107,5 +107,6 @@ func (s *Scrollback) setSecrets(c *credentials.Scrubber) {
 func (s *Scrollback) cleared() *Scrollback {
 	out := NewScrollback()
 	out.StackWork, out.Verbosity, out.secrets = s.StackWork, s.Verbosity, s.secrets
+	out.zone = s.zone
 	return out
 }

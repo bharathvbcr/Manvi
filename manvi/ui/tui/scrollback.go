@@ -102,6 +102,8 @@ type Scrollback struct {
 
 	// secrets is given to every entry; see scrub.go.
 	secrets *credentials.Scrubber
+	// zone is given to every entry; see Entry.zone.
+	zone *time.Location
 
 	// scroll is the first visible row, counted from the top of the rendered
 	// transcript.
@@ -386,7 +388,7 @@ func (s *Scrollback) Append(ev ui.Event) {
 			s.changed(n - 1)
 		}
 	}
-	e := &Entry{Event: ev, until: ev.At, secrets: s.secrets}
+	e := &Entry{Event: ev, until: ev.At, secrets: s.secrets, zone: s.zone}
 	if ev.Kind == ui.KindText || ev.Kind == ui.KindReasoning {
 		e.Body.WriteString(ev.Text)
 	}

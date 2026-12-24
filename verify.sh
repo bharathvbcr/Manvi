@@ -1492,6 +1492,14 @@ else
   notcovered 'node/bun not on PATH — HTML docs accessibility was not checked'
 fi
 
+step "Demo Studio — video renderer unit tests"
+if have node; then
+  node --test scripts/demo/render-video.test.mjs || fail "demo video renderer unit tests failed (scripts/demo/render-video.test.mjs)"
+  printf '    covered: argument, tool-lookup and player checks; no video is rendered here\n'
+else
+  notcovered 'node not on PATH — the demo video renderer was not tested'
+fi
+
 step "Docs — hardening ledger carries valid release tag metadata"
 if have node; then
   node --test scripts/check-hardening-ledger.test.mjs || fail "hardening ledger contract unit tests failed"

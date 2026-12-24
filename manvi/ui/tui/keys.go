@@ -479,7 +479,7 @@ func (a *App) key(binding string) []Effect {
 			a.setNotice("no open sessions — ctrl+n to open one", StatusInfo)
 			return nil
 		}
-		a.overlay = SessionsOverlayWithDaemon(a.views, a.active, a.daemonSessions)
+		a.overlay = a.sessionsOverlay()
 		return nil
 	case CmdTheme:
 		a.overlay = ThemeOverlay(a.Theme.Name)

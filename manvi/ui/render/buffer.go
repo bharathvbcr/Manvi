@@ -1,6 +1,8 @@
 package render
 
 import (
+	"maps"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -173,6 +175,26 @@ func NewBuffer(w, h int) *Buffer {
 
 // Bounds is the whole buffer as a rect.
 func (b *Buffer) Bounds() Rect { return Rect{0, 0, b.W, b.H} }
+
+// Clone is an independent copy: nothing drawn into either afterwards shows in
+// the other, link table and image bytes included.
+func (b *Buffer) Clone() *Buffer {
+	if b == nil {
+		return nil
+	}
+	out := &Buffer{
+		W: b.W, H: b.H,
+		cells:     slices.Clone(b.cells),
+		links:     slices.Clone(b.links),
+		linkIndex: maps.Clone(b.linkIndex),
+		images:    slices.Clone(b.images),
+	}
+	for i := range out.images {
+		out.images[i].Data = slices.Clone(out.images[i].Data)
+		out.images[i].PNGData = slices.Clone(out.images[i].PNGData)
+	}
+	return out
+}
 
 // Resize reshapes the buffer, discarding contents.
 //
