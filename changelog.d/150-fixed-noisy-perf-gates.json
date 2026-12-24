@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Two performance checks no longer fail at random on a busy CI machine. A benchmark over its allocation ceiling is measured again in up to five fresh processes, and the startup-time test takes up to 20 runs; each is judged on its lowest result. No limit changed."
+}
