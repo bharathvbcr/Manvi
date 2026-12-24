@@ -175,7 +175,7 @@ func TestReplaceFileDoesNotFollowASymlink(t *testing.T) {
 	if err := replaceFile(link, []byte("new")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := os.ReadFile(victim); err != nil || string(got) != "keep" {
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "keep" { // #nosec G304 -- a file this test wrote.
 		t.Fatalf("the symlink's target now holds %q (%v)", got, err)
 	}
 }
@@ -258,7 +258,7 @@ func TestDemoDriveSavesTheSizeItBeganAt(t *testing.T) {
 	if _, err := runDemo(t, in, "drive", "--out", dir); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "sized.tour.json"))
+	raw, err := os.ReadFile(filepath.Join(dir, "sized.tour.json")) // #nosec G304 -- the tour this test saved.
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -609,7 +609,11 @@ func TestInputDecoderDropsARepeatedMotion(t *testing.T) {
 	var got []int
 	for _, x := range []int{0, 0, 1, 1, 0} {
 		for _, act := range d.actions(at(x)) {
-			got = append(got, act.(ActionMotion).X)
+			motion, ok := act.(ActionMotion)
+			if !ok {
+				t.Fatalf("a motion decoded to %T", act)
+			}
+			got = append(got, motion.X)
 		}
 	}
 	if !slices.Equal(got, []int{0, 1, 0}) {
@@ -646,7 +650,7 @@ func TestNothingReadsTheWallClockDirectly(t *testing.T) {
 			continue
 		}
 		scanned++
-		src, err := os.ReadFile(name)
+		src, err := os.ReadFile(name) // #nosec G304 -- a source file of this package, from the glob above.
 		if err != nil {
 			t.Fatal(err)
 		}
