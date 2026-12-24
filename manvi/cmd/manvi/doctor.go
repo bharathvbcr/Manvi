@@ -207,7 +207,7 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		},
 	})
 
-	probeCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, doctorProbeGroupBudget)
 	defer cancel()
 	if stateRefusal != nil {
 		// Nothing below this point is allowed to open, create or write a file

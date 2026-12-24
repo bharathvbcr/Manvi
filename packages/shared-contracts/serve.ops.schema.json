@@ -6781,6 +6781,11 @@
                         "type": "integer",
                         "required": true
                       },
+                      "cycle_break_edge": {
+                        "type": "boolean",
+                        "required": false,
+                        "omitempty": true
+                      },
                       "dependency_direction": {
                         "type": "string",
                         "required": false,
