@@ -903,7 +903,10 @@ func readPipedPrompt(stdin *os.File) (string, error) {
 	}
 	info, err := stdin.Stat()
 	if err != nil {
-		return "", nil
+		// This runs only when no prompt was given any other way, so the run
+		// fails either way; saying why beats "needs a prompt … on stdin" to a
+		// caller who did pipe one.
+		return "", fmt.Errorf("reading the prompt from stdin: %w", err)
 	}
 	if info.Mode()&os.ModeCharDevice != 0 {
 		return "", nil

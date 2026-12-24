@@ -186,7 +186,11 @@ forcetypeassert 165
 # failed the Ubuntu job by one. Do not lower this number from a darwin-only
 # recount that still includes those lines.
 gosec 573
-nilerr 6
+# nilerr 6 -> 0 (2026-12-24): two defects fixed (gemini stripThoughtSummary,
+# readPipedPrompt), four deliberate nil returns marked //nolint:nilerr with the
+# reason. Measured 0 on GOOS=linux CGO_ENABLED=0 and 1 and GOOS=darwin
+# CGO_ENABLED=0.
+nilerr 0
 noctx 99
 staticcheck 81
 wastedassign 11

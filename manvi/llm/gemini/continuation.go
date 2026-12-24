@@ -310,14 +310,29 @@ func (c *continuation) steps(dropped *droppedCalls) ([]json.RawMessage, error) {
 // fields. Non-thought steps and thought steps without a summary are returned
 // unchanged.
 func stripThoughtSummary(raw json.RawMessage) (json.RawMessage, error) {
-	var step struct{ Type string }
-	if json.Unmarshal(raw, &step) != nil || step.Type != StepThought {
+	// Only an object has fields to strip. These steps were decoded from the
+	// provider's own reply, so anything else is a JSON value that is not a
+	// step this can call a thought, and it replays as it came.
+	if !isJSONObject(raw) {
 		return raw, nil
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
 		// Returning raw here would replay the summary this is meant to remove.
-		return nil, fmt.Errorf("reading a thought step's fields: %w", err)
+		return nil, fmt.Errorf("reading a step's fields: %w", err)
+	}
+	// A step is a thought if either reading of its type says so: the one the
+	// streamed path applies to the same fields (isThoughtStep, which prefers
+	// the exact "type" key), or encoding/json's own, which takes the last key
+	// that matches "type" in any case and keeps what it read when a later
+	// value fails to decode. The two disagree only on an object that repeats
+	// its type, and on that object a summary either reading would remove is
+	// removed: kept, it would sit in opaque replay state the session's privacy
+	// scrubber never reads.
+	var step struct{ Type string }
+	_ = json.Unmarshal(raw, &step) // a type that is not a string leaves step.Type as far as it was read
+	if !isThoughtStep(fields) && step.Type != StepThought {
+		return raw, nil
 	}
 	if !deleteThoughtSummaryFields(fields) {
 		return raw, nil

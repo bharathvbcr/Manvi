@@ -1699,7 +1699,7 @@ func TestFindSecretPathsParityWithOddAndUnicodeNames(t *testing.T) {
 			target, lErr := filepath.EvalSymlinks(path)
 			if lErr != nil {
 				wantFiles[path] = true
-				return nil
+				return nil //nolint:nilerr // mirrors resolveSecretSymlink: a dangling link is denied by name
 			}
 			info, sErr := os.Stat(target)
 			if sErr != nil {
