@@ -215,6 +215,8 @@ under **Unreleased** in the same commit as the code.
 - [cli] TUI diffs look the same in the inspector, the transcript and the approval card: no box around them, and no second header where the row above already names the file. A shortened diff in the approval card still says how many more lines it has.
 - [cli, serve] The experimental check that compares what the agent says it did with the recorded tool calls is now off by default. `MANVI_EXP_CLAIM_VERIFY=1` turns it on. It now also recognises sentences such as "I ran the tests" or "I checked main.go".
 - [waylode, cli, serve] Manvi now asks Anthropic for a summary of Claude's thinking and shows it; the summary is also kept in the session log. Billing is the same, and the answer can start a little later. While Claude thinks, the TUI says so even when no text arrives, and a step whose thinking was omitted or redacted says that. `assistant.reasoning` events may now carry a `reasoning_state` (`started`, `omitted` or `redacted`) and no text. Bedrock is unchanged.
+- [waylode, cli, serve] Manvi judges a command in brackets like the command alone, and refuses `git push --mirror` and `--prune` like a forced push.
+- [waylode, cli, serve] Common spellings of zsh file patterns that run a command are refused; patterns such as `!(node_modules)` work as before.
 
 ### Fixed
 

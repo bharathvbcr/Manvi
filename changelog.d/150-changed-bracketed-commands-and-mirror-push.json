@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "waylode",
+    "cli",
+    "serve"
+  ],
+  "summary": "Manvi judges a command in brackets like the command alone, and refuses `git push --mirror` and `--prune` like a forced push."
+}

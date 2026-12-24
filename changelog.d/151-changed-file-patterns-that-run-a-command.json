@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "waylode",
+    "cli",
+    "serve"
+  ],
+  "summary": "Common spellings of zsh file patterns that run a command are refused; patterns such as `!(node_modules)` work as before."
+}
