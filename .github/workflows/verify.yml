@@ -231,6 +231,13 @@ jobs:
           devmap_dir="$(cd ../DevCouncil/rust && pwd)/target/debug"
           (cd ../DevCouncil/rust && cargo build -p devmap-cli --bin devmap)
           test -x "$devmap_dir/devmap"
+          # The live compatibility tests skip without these, and the gap guard
+          # fails the leg on a skip it does not expect.
+          if [[ '${{ matrix.leg }}' == go-test ]]; then
+            (cd ../DevCouncil/rust && cargo build -p dc-compat -p dc-store -p dc-verify -p dc-grep \
+              --bin dc-compat --bin dcstore --bin dcverify --bin dcgrep)
+            for bin in dc-compat dcstore dcverify dcgrep; do test -x "$devmap_dir/$bin"; done
+          fi
           echo "MANVI_MAP_BINARY=$devmap_dir/devmap" >> "$GITHUB_ENV"
           echo "$devmap_dir" >> "$GITHUB_PATH"
           "$devmap_dir/devmap" --version
@@ -889,6 +896,13 @@ jobs:
           devmap_dir="$(cd ../DevCouncil/rust && pwd)/target/debug"
           (cd ../DevCouncil/rust && cargo build -p devmap-cli --bin devmap)
           test -x "$devmap_dir/devmap"
+          # The live compatibility tests skip without these, and the gap guard
+          # fails the leg on a skip it does not expect.
+          if [[ '${{ matrix.leg }}' == go-test ]]; then
+            (cd ../DevCouncil/rust && cargo build -p dc-compat -p dc-store -p dc-verify -p dc-grep \
+              --bin dc-compat --bin dcstore --bin dcverify --bin dcgrep)
+            for bin in dc-compat dcstore dcverify dcgrep; do test -x "$devmap_dir/$bin"; done
+          fi
           echo "MANVI_MAP_BINARY=$devmap_dir/devmap" >> "$GITHUB_ENV"
           echo "$devmap_dir" >> "$GITHUB_PATH"
           "$devmap_dir/devmap" --version
