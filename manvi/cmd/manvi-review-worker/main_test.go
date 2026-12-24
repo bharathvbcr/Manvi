@@ -159,6 +159,48 @@ func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 	if err := worker.Close(); err != nil {
 		t.Fatalf("worker.Close: %v", err)
 	}
+
+	// Non-HTTPS non-loopback --repo-cache-url must fail closed.
+	if _, err := buildWorkerFromEnv(workerCLIConfig{
+		relayURL:       "https://relay.example.com",
+		dcredactBin:    fakeRedact,
+		signingKeyFile: signingKeyPath,
+		repoCacheURL:   "http://repocache.example.com",
+	}, envMap(map[string]string{
+		"MANVI_RELAY_WORKER_SECRET":      "secret",
+		"MANVI_REPO_CACHE_WORKER_SECRET": "cache-secret",
+	})); err == nil {
+		t.Fatalf("expected fail-closed error for non-loopback http:// --repo-cache-url")
+	}
+
+	// Embedded credentials in --repo-cache-url must fail closed.
+	if _, err := buildWorkerFromEnv(workerCLIConfig{ // #nosec G101 -- made-up credentials; the test checks they are refused
+		relayURL:       "https://relay.example.com",
+		dcredactBin:    fakeRedact,
+		signingKeyFile: signingKeyPath,
+		repoCacheURL:   "https://user:pass@repocache.example.com",
+	}, envMap(map[string]string{
+		"MANVI_RELAY_WORKER_SECRET":      "secret",
+		"MANVI_REPO_CACHE_WORKER_SECRET": "cache-secret",
+	})); err == nil {
+		t.Fatalf("expected fail-closed error for credentialed --repo-cache-url")
+	}
+
+	// Valid repo-cache HTTPS URL + secret succeeds.
+	rcWorker, err := buildWorkerFromEnv(workerCLIConfig{
+		relayURL:            "https://relay.example.com",
+		dcredactBin:         fakeRedact,
+		signingKeyFile:      signingKeyPath,
+		repoCacheURL:        "https://repocache.example.com",
+		repoCacheRedeemPath: "/v1/repo-cache/redeem",
+	}, envMap(map[string]string{
+		"MANVI_RELAY_WORKER_SECRET":      "secret",
+		"MANVI_REPO_CACHE_WORKER_SECRET": "cache-secret",
+	}))
+	if err != nil {
+		t.Fatalf("expected valid repo-cache config to succeed, got %v", err)
+	}
+	_ = rcWorker.Close()
 }
 
 // shortLappiSocketPath returns a socket path under a short directory. A
