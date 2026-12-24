@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "A scheduled wake-up on a hosted model now runs only under a dollar limit: a MANVI_BUDGET_* cap where manvi serve runs, or an armed Waylode spend cap. Without one the schedule is marked failed, naming the variable to set, before any model request, and /schedule warns about it. Local models are unaffected.",
+  "pr": 903
+}

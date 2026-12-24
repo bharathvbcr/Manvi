@@ -169,7 +169,7 @@ func (l *Loop) autoSummarize(ctx context.Context, out *Outcome) (stepped bool, e
 	}
 	if CheckSpendBreaker(l.cfg.SpendConfigDir, l.sessionID) != nil {
 		// The step that follows makes the same check and ends the turn on it.
-		return false, nil
+		return false, nil //nolint:nilerr // the refusal is reported by the next step, not lost
 	}
 
 	_, err = l.summaryStep(ctx, out, spans, through, true, func(n int, summary string) string {

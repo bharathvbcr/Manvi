@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -48,6 +49,61 @@ func cleanTriageInput() PRTriageInput {
 			},
 		},
 		Egress: newTestTriageEgress(),
+	}
+}
+
+// Render only synthetic fixtures, never a user's repo, through the actual gate and triage path.
+func TestPRTriageCurriculumFixtures(t *testing.T) {
+	head := strings.Repeat("1", 40)
+	fixtures := map[string]string{}
+	for _, sensitive := range []bool{false, true} {
+		for _, status := range []string{PRCheckPassed, PRCheckNotRun, PRCheckFailed} {
+			in := cleanTriageInput()
+			in.Verification.Checks = []PRVerificationCheck{{Kind: PRCheckKindAffectedTests, Status: status}}
+			in.DiffScope.Impact.report.Depth = 2
+			in.DiffScope.Impact.report.DirectCallers.Total = 1
+			in.DiffScope.Impact.report.AffectedTests.Total = 1
+			in.DiffScope.Impact.report.ChangedSymbols.Total = 1
+			blast := &mapclient.Blast{Complete: true, Change: strings.Repeat("2", 40) + ".." + head,
+				Seeds: []mapclient.BlastSeed{{FilePath: "main.go", QualifiedName: "compute", StartLine: 1, EndLine: 1}},
+				Tests: []mapclient.BlastTest{{Path: "main_test.go", Distance: 2}}}
+			input := prgate.EvalInput{Mode: prGateMode, HeadSHA: head, Blast: blast}
+			input.Range.ChangedFiles = []string{"main.go"}
+			blast.ChangedFiles = []mapclient.BlastChangedFile{{Path: "main.go", Status: "modified"}}
+			input.Range.Status = "verified"
+			input.Range.Passed = input.Range.Status == "verified"
+			key := "normal/" + status
+			if sensitive {
+				input.Range.SensitiveFiles = []string{"main.go"}
+				key = "sensitive/" + status
+			}
+			in.Gate = prgate.Evaluate(input)
+			if in.Gate.Outcome != prgate.OutcomeSuccess {
+				t.Fatalf("fixture gate: %s", in.Gate.ErrorCode)
+			}
+			pol, _ := PRTriagePolicyForMode(PRTriageModeShadow)
+			triager := &mockLappiTriager{}
+			dec, err := NewPRTriageRouter(pol, triager).Route(context.Background(), in, PRTriageCallbacks{})
+			if err != nil || dec.Route != PRTriageRouteEscalateLLM || triager.calls.Load() != 1 {
+				t.Fatalf("fixture %s: %v", key, err)
+			}
+			raw, decodeErr := base64.StdEncoding.DecodeString(triager.lastReq.ContextB64)
+			summary, _, ok := strings.Cut(string(raw), "\n\n")
+			if decodeErr != nil || !ok || !strings.Contains(summary, "affected_tests_run="+status) || strings.Contains(summary, "sensitive_paths=1") != sensitive || strings.Contains(summary, "main.go") {
+				t.Fatalf("unexpected evidence %q", summary)
+			}
+			fixtures[key] = summary + "\n"
+		}
+	}
+	if path := os.Getenv("LAPPI_SYNTHETIC_FIXTURES"); path != "" {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if err := json.NewEncoder(f).Encode(fixtures); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 

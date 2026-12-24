@@ -29,7 +29,7 @@ const defaultStopAllWait = 5 * time.Second
 // ServerControl is what a long-lived server offers its controlling client.
 type ServerControl interface {
 	// Status reports the server's identity and its live jobs.
-	Status() ServeStatusResult
+	Status(ctx context.Context) ServeStatusResult
 	// StopAll cancels every live managed job and waits, up to wait, for them to end.
 	StopAll(ctx context.Context, wait time.Duration) ServeStopAllResult
 }
@@ -124,6 +124,12 @@ type ServeStatusResult struct {
 	// BlockedCheckouts lists checkouts held for an unconfirmed process exit or
 	// blocked by a failed harness restore.
 	BlockedCheckouts []ServeBlockedCheckout `json:"blocked_checkouts,omitempty"`
+	// ScheduledSessions lists active (pending, running, or approval_waiting)
+	// scheduled session wake-ups managed by the daemon.
+	ScheduledSessions []SessionSchedule `json:"scheduled_sessions,omitempty"`
+	// PendingApprovals lists gated approval requests currently parked by
+	// unattended scheduled session turns awaiting an attached operator.
+	PendingApprovals []SessionApproval `json:"pending_approvals,omitempty"`
 	// IdleExitMS is how long the server waits with no client and no job before it
 	// exits, in milliseconds.
 	IdleExitMS int64 `json:"idle_exit_ms"`
@@ -159,8 +165,8 @@ func (m ControlModule) Configure(r *Router) error {
 	if nilInterface(m.Control) {
 		return errNoServerControl
 	}
-	if err := RegisterTyped[NoParams, ServeStatusResult](r, OpServeStatus, func(context.Context, NoParams) (ServeStatusResult, *Error) {
-		return m.Control.Status(), nil
+	if err := RegisterTyped[NoParams, ServeStatusResult](r, OpServeStatus, func(ctx context.Context, _ NoParams) (ServeStatusResult, *Error) {
+		return m.Control.Status(ctx), nil
 	}); err != nil {
 		return err
 	}

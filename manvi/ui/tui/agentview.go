@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -50,8 +51,9 @@ type AgentView struct {
 	retiredSincePaint bool
 
 	// queued holds follow-up prompts typed while a turn was running.
-	queued      []string
-	queuePaused bool
+	queued       []string
+	queuedImages [][]llm.ImageBlock
+	queuePaused  bool
 
 	// phase is what the running turn was last seen doing, and outcome how the
 	// last turn ended, until the operator has seen it. Both are for the
@@ -81,6 +83,11 @@ type AgentView struct {
 	waitUntil       time.Time
 	waitAttempt     int
 	waitMaxAttempts int
+	// scheduledState and scheduledUntil track a daemon-scheduled wake-up for
+	// this session so the status bar, tab title, and session switcher reflect
+	// live countdowns.
+	scheduledState string
+	scheduledUntil time.Time
 	// now supplies the current time; nil defaults to time.Now.
 	now func() time.Time
 	// err is the last turn error, shown until the next turn starts.
@@ -114,6 +121,63 @@ func (v *AgentView) clearWait() {
 	v.waitUntil = time.Time{}
 	v.waitAttempt = 0
 	v.waitMaxAttempts = 0
+}
+
+// SetScheduled updates this view's daemon-scheduled state and target wake time.
+func (v *AgentView) SetScheduled(state string, until time.Time) {
+	v.scheduledState = state
+	v.scheduledUntil = until
+	v.Status.ScheduledState = state
+	if state == "pending" && !until.IsZero() {
+		rem := int(until.Sub(v.clock()).Seconds())
+		if rem < 0 {
+			rem = 0
+		}
+		v.Status.NextScheduleIn = rem
+	} else {
+		v.Status.NextScheduleIn = 0
+	}
+}
+
+func formatCountdownShort(d time.Duration) string {
+	if d <= 0 {
+		return "0s"
+	}
+	secs := int(d.Round(time.Second).Seconds())
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	mins := secs / 60
+	remS := secs % 60
+	if mins < 60 {
+		if remS == 0 {
+			return fmt.Sprintf("%dm", mins)
+		}
+		return fmt.Sprintf("%dm%ds", mins, remS)
+	}
+	hrs := mins / 60
+	remM := mins % 60
+	if remM == 0 {
+		return fmt.Sprintf("%dh", hrs)
+	}
+	return fmt.Sprintf("%dh%dm", hrs, remM)
+}
+
+func formatScheduleStatus(st Status) string {
+	switch {
+	case st.DaemonParkedApprovals > 0:
+		return fmt.Sprintf("daemon: %d approval", st.DaemonParkedApprovals)
+	case st.ScheduledState == "approval_waiting":
+		return "sched: approval"
+	case st.ScheduledState == "running":
+		return "sched: running"
+	case st.NextScheduleIn > 0:
+		return "sched " + formatCountdownShort(time.Duration(st.NextScheduleIn)*time.Second)
+	case st.ScheduledCount > 0:
+		return fmt.Sprintf("%d scheduled", st.ScheduledCount)
+	default:
+		return ""
+	}
 }
 
 func (v *AgentView) expectedWaitActive(now time.Time) bool {
@@ -525,19 +589,42 @@ func (v *AgentView) PendingApprovals() int {
 }
 
 // Queue adds a follow-up to run when the current turn ends.
-func (v *AgentView) Queue(text string) { v.queued = append(v.queued, text) }
+func (v *AgentView) Queue(text string) {
+	v.QueueContent(text, nil)
+}
 
-// Dequeue takes the next queued follow-up.
+// QueueContent adds a multimodal follow-up prompt (text and optional images)
+// to run when the current turn ends.
+func (v *AgentView) QueueContent(text string, images []llm.ImageBlock) {
+	if v == nil {
+		return
+	}
+	v.queued = append(v.queued, text)
+	v.queuedImages = append(v.queuedImages, images)
+}
+
+// Dequeue takes the next queued follow-up text.
 func (v *AgentView) Dequeue() (string, bool) {
+	text, _, ok := v.DequeueContent()
+	return text, ok
+}
+
+// DequeueContent takes the next queued follow-up prompt and its images.
+func (v *AgentView) DequeueContent() (string, []llm.ImageBlock, bool) {
 	if v == nil || len(v.queued) == 0 {
-		return "", false
+		return "", nil, false
 	}
 	next := v.queued[0]
 	v.queued = v.queued[1:]
+	var imgs []llm.ImageBlock
+	if len(v.queuedImages) > 0 {
+		imgs = v.queuedImages[0]
+		v.queuedImages = v.queuedImages[1:]
+	}
 	if len(v.queued) == 0 {
 		v.queuePaused = false
 	}
-	return next, true
+	return next, imgs, true
 }
 
 // PopNextQueued removes and returns the next queued follow-up prompt.
@@ -552,6 +639,7 @@ func (v *AgentView) ClearQueue() int {
 	}
 	n := len(v.queued)
 	v.queued = nil
+	v.queuedImages = nil
 	v.queuePaused = false
 	return n
 }
@@ -841,6 +929,14 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 			DrawStrictBanner(b, banner, th, v.Status)
 		}
 
+		// Compact image attachment preview strip directly above the composer
+		// when the operator has pasted or attached images to the current draft.
+		if chips := v.Prompt.InspectImages(); len(chips) > 0 && area.H > 3 {
+			var strip render.Rect
+			area, strip = area.SplitBottom(1)
+			v.drawImageChipStrip(b, strip, th, chips)
+		}
+
 		// Queued follow-ups sit directly above the composer, where they explain why
 		// typing while busy did not send.
 		if len(v.queued) > 0 && area.H > 4 {
@@ -1042,6 +1138,9 @@ func (v *AgentView) liveThoughtPreviewLine(th Theme) render.Line {
 	drawn := th
 	drawn.secrets = last.secrets
 	rows := tailReasoningRows(text, drawn, 1024, th.Subtle().With(render.Italic), thoughtTail)
+	if len(rows) == 0 {
+		return nil
+	}
 	for i := len(rows) - 1; i >= 0; i-- {
 		if strings.TrimSpace(rows[i].Text()) != "" {
 			return rows[i]
@@ -1099,6 +1198,30 @@ func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th
 		text += "· " + g.Warn + " not a strict run: " + why + " "
 	}
 	render.Styled(text, st).Truncate(r.W).Draw(b, r.X, r.Y)
+}
+
+func (v *AgentView) drawImageChipStrip(b *render.Buffer, r render.Rect, th Theme, chips []ImageChip) {
+	if r.Empty() || len(chips) == 0 {
+		return
+	}
+	b.Fill(r, ' ', th.Base())
+	badge := "img"
+	if th.Unicode {
+		badge = "▣"
+	}
+	line := render.Styled(fmt.Sprintf("%s %d/%d attached: ", badge, len(chips), ui.MaxImagesPerTurn), th.Status(StatusInfo))
+	for i, c := range chips {
+		if i > 0 {
+			line = line.Append("  ", th.Subtle())
+		}
+		summary := ui.ShortMediaType(c.MediaType)
+		if c.Width > 0 && c.Height > 0 {
+			summary += fmt.Sprintf(" %dx%d", c.Width, c.Height)
+		}
+		summary += " " + ui.FormatByteSize(c.ByteSize)
+		line = line.Append(summary, th.Muted())
+	}
+	line.Truncate(r.W).Draw(b, r.X, r.Y)
 }
 
 func (v *AgentView) drawQueue(b *render.Buffer, r render.Rect, th Theme) {

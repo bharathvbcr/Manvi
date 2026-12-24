@@ -13,7 +13,7 @@ from sklearn.model_selection import GroupKFold
 from sklearn.linear_model import LogisticRegression
 from lappi_structrank import ROOT, OUT, diff, features, groups, load_jsonl
 sys.path.insert(0, str(Path('tools/pipeline/v3').resolve()))
-from schema import split_diff_by_file, file_priority, diff_sha256, MAX_CONTEXT_CHARS
+from schema import split_diff_by_file, file_priority, diff_sha256
 
 DEST = OUT/'dual'
 

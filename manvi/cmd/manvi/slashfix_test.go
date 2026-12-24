@@ -470,10 +470,11 @@ func TestTUICommandArgsIncludeCheckAndAllowCmdFlag(t *testing.T) {
 	// Every CLI-backed command without an intentional TUI-specific override
 	// must stay synchronized with clidocs.
 	tuiOverride := map[string]bool{
-		"lease":   true, // bare /lease defaults to list
-		"map":     true, // bare /map defaults to status
-		"version": true, // TUI /version rejects arguments
-		"compact": true, // acts on an open conversation; there is no CLI form
+		"lease":    true, // bare /lease defaults to list
+		"map":      true, // bare /map defaults to status
+		"schedule": true, // TUI-only scheduled session resumption via manvi serve daemon
+		"version":  true, // TUI /version rejects arguments
+		"compact":  true, // acts on an open conversation; there is no CLI form
 	}
 	for _, c := range h.Commands() {
 		if tuiOverride[c.Name] {

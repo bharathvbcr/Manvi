@@ -415,11 +415,11 @@ func resolveCLIPath(root, cwd, target string) string {
 	fromRoot := filepath.Join(root, target)
 
 	// If it exists in cwd, the operator meant the file in front of them.
-	if _, err := os.Stat(fromCwd); err == nil {
+	if _, err := os.Stat(fromCwd); err == nil { // #nosec G703 -- existence check on a path the operator typed; nothing is opened here.
 		return fromCwd
 	}
 	// If it exists in root, the operator gave a repo-relative path.
-	if _, err := os.Stat(fromRoot); err == nil {
+	if _, err := os.Stat(fromRoot); err == nil { // #nosec G703 -- existence check on a path the operator typed; nothing is opened here.
 		return fromRoot
 	}
 
@@ -429,7 +429,7 @@ func resolveCLIPath(root, cwd, target string) string {
 	segments := strings.Split(filepath.ToSlash(cleanedTarget), "/")
 	if len(segments) > 1 {
 		firstDir := filepath.Join(root, segments[0])
-		if info, err := os.Stat(firstDir); err == nil && info.IsDir() {
+		if info, err := os.Stat(firstDir); err == nil && info.IsDir() { // #nosec G703 -- existence check on a path the operator typed; nothing is opened here.
 			return fromRoot
 		}
 	}

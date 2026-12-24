@@ -149,6 +149,11 @@ type ApprovalCard struct {
 	bodyTop           int
 	bodyViewH         int
 	bodyTotal         int
+	bodyWidth         int
+	bodyRows          []rowRef
+	sel               TextSelection
+	dragX             int
+	dragY             int
 	subjectOverflow   bool
 	subjectHidden     bool
 	subjectEndPainted bool
@@ -588,6 +593,7 @@ func (c *ApprovalCard) accent(th Theme) render.Color {
 // an ApprovalCard at a given inner width.
 type approvalLayout struct {
 	body            []render.Line
+	bodyMeta        []rowMeta
 	footer          []render.Line
 	reasonRow       int // index within footer of the stageReason editor, or -1
 	subjectLast     int // index within body of the final subject row, or -1
@@ -608,7 +614,14 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 	bodyStyle := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
 
 	res := approvalLayout{reasonRow: -1, subjectLast: -1}
-	addBody := func(l render.Line) { res.body = append(res.body, l) }
+	addBody := func(l render.Line) {
+		res.body = append(res.body, l)
+		res.bodyMeta = append(res.bodyMeta, rowMeta{})
+	}
+	addBodyMeta := func(l render.Line, m rowMeta) {
+		res.body = append(res.body, l)
+		res.bodyMeta = append(res.bodyMeta, m)
+	}
 	addFooter := func(l render.Line) { res.footer = append(res.footer, l) }
 	blankFooter := func() { res.footer = append(res.footer, nil) }
 
@@ -629,8 +642,13 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 		rows := subjectLines(subjectRows, muted, strong)
 		c.subjectHidden = hidden
 		res.subjectRowCount = len(rows)
-		for _, l := range rows {
-			addBody(l)
+		for i, l := range rows {
+			m := rowMeta{}
+			if i > 0 && !subjectRows[i].Footer {
+				m.softWrapped = true
+				m.chromeCols = ui.SubjectLabelWidth
+			}
+			addBodyMeta(l, m)
 		}
 		if len(rows) > 0 {
 			res.subjectLast = len(res.body) - 1
@@ -643,8 +661,9 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 	if c.Request.TaskID != "" {
 		addBody(render.Styled(padLabel("task"), muted).Append(c.Request.TaskID, strong))
 	}
-	for _, l := range render.WrapText(c.Request.Reason, width, bodyStyle) {
-		addBody(l)
+	rl, rm := wrapTextMeta(c.Request.Reason, width, bodyStyle)
+	for i, l := range rl {
+		addBodyMeta(l, rm[i])
 	}
 
 	// Syntax-colored borderless diff preview for file writes and edits.
@@ -653,12 +672,13 @@ func (c *ApprovalCard) layout(th Theme, width int) approvalLayout {
 		if c.diffExpanded {
 			maxDiff = 40
 		}
-		for _, l := range renderUnifiedDiffPreview(c.Request.Diff, th, width, diffChromeOpts{
+		dl, dm := renderUnifiedDiffPreviewWithMeta(c.Request.Diff, th, width, diffChromeOpts{
 			HeaderLabel: "diff preview",
 			Bg:          th.BgOverlay,
 			MaxLines:    maxDiff,
-		}) {
-			addBody(l)
+		})
+		for i, l := range dl {
+			addBodyMeta(l, dm[i])
 		}
 	}
 
@@ -947,6 +967,24 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 	}
 	c.bodyViewH = bodyViewH
 	c.bodyTotal = totalBody
+	if c.bodyWidth > 0 && inner.W != c.bodyWidth {
+		c.sel.Clear()
+	}
+	c.bodyWidth = inner.W
+	c.bodyRows = make([]rowRef, len(lay.body))
+	for i, l := range lay.body {
+		var m rowMeta
+		if i < len(lay.bodyMeta) {
+			m = lay.bodyMeta[i]
+		}
+		c.bodyRows[i] = rowRef{
+			line:          l,
+			capsuleStart:  -1,
+			softWrapped:   m.softWrapped,
+			softWrapSpace: m.softWrapSpace,
+			chromeCols:    m.chromeCols,
+		}
+	}
 	if availBody > 0 {
 		c.bodyRect = render.Rect{X: inner.X, Y: inner.Y, W: inner.W, H: availBody}
 	}
@@ -955,6 +993,9 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 		idx := c.bodyTop + row
 		y := inner.Y + row
 		lay.body[idx].Truncate(inner.W).Draw(b, inner.X, y)
+		if c0, c1, ok := c.sel.RowSpan(idx, inner.W); ok {
+			th.HighlightDragSpan(b, render.Rect{X: inner.X + c0, Y: y, W: c1 - c0 + 1, H: 1})
+		}
 		if !c.isQuestion() && idx == lay.subjectLast {
 			// The last row of the subject actually painted inside the visible
 			// body viewport: nothing an allow would cover is still hidden.
@@ -1019,6 +1060,114 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 		return render.Rect{}
 	}
 	return caret
+}
+
+// InBody reports whether screen point (x, y) lies inside the painted body
+// content rows of the approval card (excluding the footer options and overflow
+// indicator).
+func (c *ApprovalCard) InBody(x, y int) bool {
+	if c == nil || c.bodyViewH <= 0 || c.bodyRect.Empty() {
+		return false
+	}
+	return x >= c.bodyRect.X && x < c.bodyRect.Right() &&
+		y >= c.bodyRect.Y && y < c.bodyRect.Y+c.bodyViewH
+}
+
+// ClearSelection drops any active body drag selection on the card.
+func (c *ApprovalCard) ClearSelection() { c.sel.Clear() }
+
+// Dragging reports whether a body drag selection is currently in progress.
+func (c *ApprovalCard) Dragging() bool { return c.sel.Dragging }
+
+// DragSelectedText returns the currently selected text in the card body.
+func (c *ApprovalCard) DragSelectedText() string {
+	if !c.sel.Active {
+		return ""
+	}
+	return c.sel.Extract(c.bodyRows)
+}
+
+// BeginDrag starts a cell-level selection inside the approval card body.
+func (c *ApprovalCard) BeginDrag(x, y int) bool {
+	if !c.InBody(x, y) {
+		c.sel.Clear()
+		return false
+	}
+	row := c.bodyTop + (y - c.bodyRect.Y)
+	if row < 0 || row >= len(c.bodyRows) {
+		c.sel.Clear()
+		return false
+	}
+	col := x - c.bodyRect.X
+	if col < 0 {
+		col = 0
+	}
+	if c.bodyWidth > 0 && col >= c.bodyWidth {
+		col = c.bodyWidth - 1
+	}
+	c.dragX, c.dragY = x, y
+	c.sel.Begin(row, col)
+	return true
+}
+
+// UpdateDrag extends an in-progress body drag selection, autoscrolling when
+// dragged past the top or bottom edge of the body viewport.
+func (c *ApprovalCard) UpdateDrag(x, y int) bool {
+	if !c.sel.Dragging || c.bodyViewH <= 0 || len(c.bodyRows) == 0 {
+		return false
+	}
+	c.dragX, c.dragY = x, y
+	var row int
+	switch {
+	case y < c.bodyRect.Y:
+		c.ScrollBody(-1)
+		row = c.bodyTop
+	case y >= c.bodyRect.Y+c.bodyViewH:
+		c.ScrollBody(1)
+		row = c.bodyTop + c.bodyViewH - 1
+	default:
+		row = c.bodyTop + (y - c.bodyRect.Y)
+	}
+	if row < 0 {
+		row = 0
+	}
+	if row >= len(c.bodyRows) {
+		row = len(c.bodyRows) - 1
+	}
+	col := x - c.bodyRect.X
+	if col < 0 {
+		col = 0
+	}
+	if c.bodyWidth > 0 && col >= c.bodyWidth {
+		col = c.bodyWidth - 1
+	}
+	return c.sel.Update(row, col)
+}
+
+// EdgeDragging reports whether a body drag selection is held past the top or
+// bottom edge of the approval card body viewport.
+func (c *ApprovalCard) EdgeDragging() bool {
+	return c.sel.Dragging && c.bodyViewH > 0 && !c.bodyRect.Empty() &&
+		(c.dragY < c.bodyRect.Y || c.dragY >= c.bodyRect.Y+c.bodyViewH)
+}
+
+// TickDrag advances body edge autoscroll by one row per tick while dragging.
+func (c *ApprovalCard) TickDrag() bool {
+	if !c.EdgeDragging() || len(c.bodyRows) == 0 {
+		return false
+	}
+	prevTop := c.bodyTop
+	prevEndRow, prevEndCol := c.sel.EndRow, c.sel.EndCol
+	c.UpdateDrag(c.dragX, c.dragY)
+	return c.bodyTop != prevTop || c.sel.EndRow != prevEndRow || c.sel.EndCol != prevEndCol
+}
+
+// EndDrag finishes an approval card body drag and returns the extracted text.
+func (c *ApprovalCard) EndDrag() string {
+	if !c.sel.End() {
+		return ""
+	}
+	return c.sel.Extract(c.bodyRows)
 }
 
 // Click routes a pointer press on the card, reporting (accept, handled).

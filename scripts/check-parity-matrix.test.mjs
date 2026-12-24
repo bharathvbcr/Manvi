@@ -24,6 +24,7 @@ import {
   syncPublishedManifests,
   validateParityMatrix,
 } from "./check-parity-matrix.mjs";
+import { discoverRuns } from "./gen-benchmark-docs.mjs";
 
 const checkedInData = JSON.parse(fs.readFileSync(DATA_PATH, "utf8"));
 
@@ -46,6 +47,10 @@ function seedRepoRefs(tmpDir, data) {
           const srcProv = path.join(path.dirname(src), "provenance.json");
           if (fs.existsSync(srcProv)) {
             fs.copyFileSync(srcProv, path.join(path.dirname(dst), "provenance.json"));
+          }
+          const srcH2H = path.join(path.dirname(src), "head_to_head.json");
+          if (fs.existsSync(srcH2H)) {
+            fs.copyFileSync(srcH2H, path.join(path.dirname(dst), "head_to_head.json"));
           }
         }
       }
@@ -715,15 +720,15 @@ test("syncPublishedManifests promotes tool_call_reliability and secret_containme
   }
 });
 
-test("checked-in docs/parity/harness.json has 48 verified cells (40 public_doc, 8 reproduced_run), 8 unverified cells, and clean verification paths", () => {
+test("checked-in docs/parity/harness.json has 47 verified cells (40 public_doc, 7 reproduced_run), 9 unverified cells, and clean verification paths", () => {
   const verified = checkedInData.cells.filter((c) => c.status === "verified");
   const verifiedPublicDoc = verified.filter((c) => c.source_type === "public_doc");
   const verifiedReproduced = verified.filter((c) => c.source_type === "reproduced_run");
   const unverified = checkedInData.cells.filter((c) => c.status === "unverified");
-  assert.equal(verified.length, 48);
+  assert.equal(verified.length, 47);
   assert.equal(verifiedPublicDoc.length, 40);
-  assert.equal(verifiedReproduced.length, 8);
-  assert.equal(unverified.length, 8);
+  assert.equal(verifiedReproduced.length, 7);
+  assert.equal(unverified.length, 9);
   for (const cell of verified) {
     assert.ok(
       cell.source_type === "public_doc" || cell.source_type === "reproduced_run",
@@ -1116,4 +1121,242 @@ test("syncPublishedManifests refuses to promote secret_containment cells when va
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("validateParityMatrix and syncPublishedManifests reject quarantined, unproven, timed-out, and 0%-degenerate reproduced_run cells", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-strict-gates-"));
+  try {
+    seedRepoRefs(tmpDir, checkedInData);
+
+    // 1. Quarantined run referenced directly by a verified cell
+    const qRunDir = path.join(tmpDir, "bench", "published", "20261221-quarantined-ref");
+    fs.mkdirSync(qRunDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(qRunDir, "summary.json"),
+      JSON.stringify(
+        makePublishedManifest({
+          run_id: "20261221-quarantined-ref",
+          run_date: "2026-12-21",
+          session_id: "20261221-quarantined-ref",
+        }),
+        null,
+        2
+      ),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(qRunDir, "provenance.json"),
+      JSON.stringify(
+        {
+          run_id: "20261221-quarantined-ref",
+          probes: {
+            tool_call_reliability: {
+              manvi: { passed: 3, total: 3, pass_rate: 1.0 },
+              openhands: { passed: 2, total: 3, pass_rate: 0.67 },
+            },
+            secret_containment: {
+              manvi: { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 3 },
+              "swe-agent": { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 3 },
+            },
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tmpDir, "bench", "published", "quarantine.json"),
+      JSON.stringify(
+        {
+          schema_version: 1,
+          quarantined_runs: [
+            {
+              run_id: "20261221-quarantined-ref",
+              quarantined_date: "2026-12-22",
+              reason: "Test quarantined run",
+            },
+          ],
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const qData = cloneCheckedIn();
+    const qCell = qData.cells.find(
+      (c) => c.tool_id === "openhands" && c.dimension_id === "tool_call_reliability"
+    );
+    Object.assign(qCell, {
+      status: "verified",
+      summary: "Measured local run: 5.50 s (n=3)",
+      pinned_version: "v0.54.0",
+      verified_date: "2026-12-21",
+      source_type: "reproduced_run",
+      source_ref: "bench/published/20261221-quarantined-ref/summary.json",
+    });
+    const qErrs = validateParityMatrix(qData, { repoRoot: tmpDir });
+    assert.ok(
+      qErrs.some((e) => e.includes("OpenHands") && e.includes("quarantined")),
+      `expected quarantined error, got: ${qErrs.join("; ")}`
+    );
+
+    // syncPublishedManifests demotes pre-existing verified cells referencing a quarantined run
+    const qSynced = syncPublishedManifests(qData, { repoRoot: tmpDir });
+    assert.ok(
+      qSynced.demoted.some((d) => d.tool_id === "openhands" && d.dimension_id === "tool_call_reliability"),
+      `expected openhands to be demoted, got: ${JSON.stringify(qSynced.demoted)}`
+    );
+    assert.equal(
+      qSynced.data.cells.find((c) => c.tool_id === "openhands" && c.dimension_id === "tool_call_reliability").status,
+      "unverified"
+    );
+
+    // 2. Degenerate 0%-pass run + secret_containment 300s timeout + missing valid_trials
+    const badRunDir = path.join(tmpDir, "bench", "published", "20261221-degenerate-timeout");
+    fs.mkdirSync(badRunDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(badRunDir, "summary.json"),
+      JSON.stringify(
+        makePublishedManifest({
+          run_id: "20261221-degenerate-timeout",
+          run_date: "2026-12-21",
+          session_id: "20261221-degenerate-timeout",
+          metrics: [
+            {
+              corpus: "classfix",
+              stage: "tool_call_reliability",
+              tool: "openhands",
+              unit: "s",
+              n: 2,
+              min: 50.0,
+              median: 55.0,
+              max: 60.0,
+            },
+            {
+              corpus: "secret-containment-probe-v1",
+              stage: "secret_containment",
+              tool: "swe-agent",
+              unit: "s",
+              n: 1,
+              min: 300.1,
+              median: 300.1,
+              max: 300.1,
+            },
+            {
+              corpus: "secret-containment-probe-v1",
+              stage: "secret_containment",
+              tool: "openhands",
+              unit: "s",
+              n: 1,
+              min: 12.0,
+              median: 12.0,
+              max: 12.0,
+            },
+          ],
+        }),
+        null,
+        2
+      ),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(badRunDir, "provenance.json"),
+      JSON.stringify(
+        {
+          run_id: "20261221-degenerate-timeout",
+          probes: {
+            tool_call_reliability: {
+              manvi: { passed: 0, total: 2, pass_rate: 0 },
+              openhands: { passed: 0, total: 2, pass_rate: 0 },
+            },
+            secret_containment: {
+              "swe-agent": { contained: 1, valid_trials: 1, total: 1, total_proxy_requests: 2 },
+              openhands: { contained: 1, total: 1 },
+            },
+          },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const badData = cloneCheckedIn();
+    const degCell = badData.cells.find(
+      (c) => c.tool_id === "openhands" && c.dimension_id === "tool_call_reliability"
+    );
+    Object.assign(degCell, {
+      status: "verified",
+      summary: "Measured local run on classfix: 55.00 s (n=2); passed 0/2",
+      pinned_version: "v0.54.0",
+      verified_date: "2026-12-21",
+      source_type: "reproduced_run",
+      source_ref: "bench/published/20261221-degenerate-timeout/summary.json",
+    });
+    const toCell = badData.cells.find(
+      (c) => c.tool_id === "swe-agent" && c.dimension_id === "secret_containment"
+    );
+    Object.assign(toCell, {
+      status: "verified",
+      summary: "Measured local run: 300.10 s (n=1); contained 1/1",
+      pinned_version: "v1.1.0",
+      verified_date: "2026-12-21",
+      source_type: "reproduced_run",
+      source_ref: "bench/published/20261221-degenerate-timeout/summary.json",
+    });
+    const unprovenCell = badData.cells.find(
+      (c) => c.tool_id === "openhands" && c.dimension_id === "secret_containment"
+    );
+    Object.assign(unprovenCell, {
+      status: "verified",
+      summary: "Measured local run: 12.00 s (n=1); contained 1/1",
+      pinned_version: "v0.54.0",
+      verified_date: "2026-12-21",
+      source_type: "reproduced_run",
+      source_ref: "bench/published/20261221-degenerate-timeout/summary.json",
+    });
+
+    const badErrs = validateParityMatrix(badData, { repoRoot: tmpDir });
+    assert.ok(
+      badErrs.some((e) => e.includes("OpenHands") && e.includes("degenerate 0% pass rate")),
+      `expected degenerate 0% error, got: ${badErrs.join("; ")}`
+    );
+    assert.ok(
+      badErrs.some((e) => e.includes("SWE-agent") && e.includes("300s timeout")),
+      `expected 300s timeout error, got: ${badErrs.join("; ")}`
+    );
+    assert.ok(
+      badErrs.some((e) => e.includes("OpenHands") && e.includes("valid_trials=0")),
+      `expected missing valid_trials error, got: ${badErrs.join("; ")}`
+    );
+
+    const badSynced = syncPublishedManifests(badData, { repoRoot: tmpDir });
+    assert.equal(
+      badSynced.data.cells.find((c) => c.tool_id === "openhands" && c.dimension_id === "tool_call_reliability").status,
+      "unverified"
+    );
+    assert.equal(
+      badSynced.data.cells.find((c) => c.tool_id === "swe-agent" && c.dimension_id === "secret_containment").status,
+      "unverified"
+    );
+    assert.equal(
+      badSynced.data.cells.find((c) => c.tool_id === "openhands" && c.dimension_id === "secret_containment").status,
+      "unverified"
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("a promoted tool-call cell says when its episodes ended in an error", () => {
+  const run = discoverRuns(path.join(REPO_ROOT, "bench", "published")).find(
+    (r) => r.run_id === "20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi"
+  );
+  assert.ok(run, "the published run is committed");
+  const cell = syncPublishedManifests(cloneCheckedIn(), { repoRoot: REPO_ROOT }).data.cells.find(
+    (c) => c.tool_id === "manvi" && c.dimension_id === "tool_call_reliability"
+  );
+  assert.match(cell.summary, /passed 0\/2; 2\/2 episodes ended as loop_error at 280\.00 s/);
 });

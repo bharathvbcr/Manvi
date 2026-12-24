@@ -250,6 +250,7 @@ func TestMaviSocketSessionSurvivesReconnectAndPreservesApproval(t *testing.T) {
 	}
 	// Simulate SSH disconnect!
 	_ = c1.Close()
+	awaitDisconnectSeen(t, srv)
 
 	// Verify ActiveCount keeps the daemon alive while disconnected.
 	if managed.ActiveCount() < 1 {

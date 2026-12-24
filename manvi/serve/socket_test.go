@@ -150,6 +150,21 @@ func (h *socketHarness) awaitNoController() {
 	waitFor(h.t, "the controller slot to free", func() bool { return !h.srv.hasController() })
 }
 
+// awaitDisconnectSeen waits until the server has read the end of a closed
+// controller's stream. It does that some time after close returns, and until
+// then a new client is told E_CONTROLLER_BUSY by design, so a test that expects
+// the next client to be held or served must wait for this first. The slot being
+// free already counts: the old controller may have been served out by the time
+// this looks.
+func awaitDisconnectSeen(t *testing.T, srv *SocketServer) {
+	t.Helper()
+	waitFor(t, "the server to see the controller disconnect", func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.ctrl == nil || srv.ctrl.disconnectDraining
+	})
+}
+
 func (h *socketHarness) dial() *socketClient {
 	h.t.Helper()
 	return dialSocket(h.t, h.srv.Path())
@@ -712,8 +727,7 @@ func TestSocketNewClientAfterTheControllerDisconnectedIsServedWithoutATakeover(t
 // client promotes automatically once draining finishes.
 func TestSocketSlotIsFreeOnlyOnceTheOldControllersRequestsAreOver(t *testing.T) {
 	// Long enough that a loaded host still sees the draining state before the
-	// grace runs out: the server notices A's close asynchronously, so the status
-	// below may first say "active" and has to wait for "draining".
+	// grace runs out.
 	setForTest(t, &disconnectGrace, 2*time.Second)
 	mod := newHoldModule()
 	h := startSocketServer(t, SocketConfig{Options: Options{Modules: []Module{mod}}})
@@ -721,15 +735,12 @@ func TestSocketSlotIsFreeOnlyOnceTheOldControllersRequestsAreOver(t *testing.T) 
 	a.send("test.hold", nil)
 	mod.awaitEntered(t)
 	a.close()
+	awaitDisconnectSeen(t, h.srv)
 
 	b := h.dial()
 	// While A is draining in disconnectGrace, B can inspect status immediately
 	// and sees the controller draining without cancelling A early.
 	status := socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
-	for deadline := time.Now().Add(disconnectGrace / 2); status.ControllerState == ControllerStateActive && time.Now().Before(deadline); {
-		time.Sleep(5 * time.Millisecond)
-		status = socketResult[ServeStatusResult](t, b.call(OpServeStatus, nil))
-	}
 	if status.Controller || !status.HasController || status.ControllerState != ControllerStateDraining || status.WaitingClients != 1 {
 		t.Fatalf("status during disconnectGrace: %+v", status)
 	}
@@ -1247,7 +1258,7 @@ func TestSocketHandoverQueuePromotesInFIFOOrder(t *testing.T) {
 	h := startSocketServer(t, SocketConfig{Options: hostOpts()})
 
 	// Idle state reports controller_state="none", has_controller=false, waiting_clients=0.
-	idle := h.srv.status(false)
+	idle := h.srv.status(t.Context(), false)
 	if idle.HasController || idle.ControllerState != ControllerStateNone || idle.WaitingClients != 0 {
 		t.Fatalf("idle status: %+v", idle)
 	}
@@ -1301,7 +1312,7 @@ func TestSocketHandoverQueuePromotesInFIFOOrder(t *testing.T) {
 	// C disconnects -> back to idle.
 	c.close()
 	h.awaitNoController()
-	idleAgain := h.srv.status(false)
+	idleAgain := h.srv.status(t.Context(), false)
 	if idleAgain.HasController || idleAgain.ControllerState != ControllerStateNone || idleAgain.WaitingClients != 0 {
 		t.Fatalf("idle status after all clients left: %+v", idleAgain)
 	}
@@ -1382,6 +1393,7 @@ func TestSocketZeroCrossConnectionResponseLeakage(t *testing.T) {
 	a.send("test.hold", nil)
 	mod.awaitEntered(t)
 	a.close()
+	awaitDisconnectSeen(t, h.srv)
 
 	b := h.dial()
 	// B sends hello during disconnectGrace and promotes after A's lane drains.
@@ -1703,7 +1715,7 @@ func TestSocketServeWaitingReplyWriteFailureDequeuesWaiter(t *testing.T) {
 				t.Fatalf("serveWaiting returned (%v, %v), want (nil, nil)", ctrl, stream)
 			}
 
-			st := h.srv.status(false)
+			st := h.srv.status(t.Context(), false)
 			if st.WaitingClients != 0 {
 				t.Fatalf("WaitingClients = %d after failed reply write, want 0", st.WaitingClients)
 			}
@@ -1772,7 +1784,7 @@ func TestSocketServeWaitingReplyWriteFailureReleasesPromotedController(t *testin
 			t.Fatal("promoted controller done channel was not closed after serveWaiting exited")
 		}
 
-		st := h.srv.status(false)
+		st := h.srv.status(t.Context(), false)
 		if st.HasController || st.WaitingClients != 0 {
 			t.Fatalf("status after failed promoted write = %+v, want idle", st)
 		}
@@ -1821,7 +1833,7 @@ func TestSocketServeWaitingReplyWriteFailureReleasesPromotedController(t *testin
 			t.Fatal("takeover controller done channel was not closed after reply write failed")
 		}
 
-		st := h.srv.status(false)
+		st := h.srv.status(t.Context(), false)
 		if st.HasController || st.WaitingClients != 0 {
 			t.Fatalf("status after failed takeover reply = %+v, want idle", st)
 		}
@@ -1860,7 +1872,7 @@ func TestSocketServeWaitingReplyWriteFailureReleasesPromotedController(t *testin
 		if ctrl != nil || stream != nil {
 			t.Fatalf("serveWaiting returned (%v, %v), want (nil, nil)", ctrl, stream)
 		}
-		if st := h.srv.status(false); st.WaitingClients != 0 {
+		if st := h.srv.status(t.Context(), false); st.WaitingClients != 0 {
 			t.Fatalf("WaitingClients = %d after SetReadDeadline failure, want 0", st.WaitingClients)
 		}
 	})

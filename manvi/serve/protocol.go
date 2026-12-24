@@ -290,6 +290,20 @@ const (
 	// OpHostResourcesDirectives returns the embedded host resource steward's
 	// active tier, directive codes, and concurrency throttle hints inline.
 	OpHostResourcesDirectives = "host.resources.directives"
+	// OpSessionScheduleCreate persists and registers a scheduled session wake-up
+	// in sessions.sqlite and wakes the daemon timer loop.
+	OpSessionScheduleCreate = "session.schedule.create"
+	// OpSessionScheduleList returns scheduled session wake-ups from sessions.sqlite.
+	OpSessionScheduleList = "session.schedule.list"
+	// OpSessionScheduleCancel cancels a pending or active scheduled session wake-up
+	// atomically in sessions.sqlite and in the daemon timer loop.
+	OpSessionScheduleCancel = "session.schedule.cancel"
+	// OpSessionApprovalsList returns approval requests currently parked by
+	// unattended scheduled session turns awaiting an attached operator.
+	OpSessionApprovalsList = "session.approvals.list"
+	// OpSessionApprovalsDecide delivers an operator's allow/deny decision to a
+	// parked scheduled session approval request.
+	OpSessionApprovalsDecide = "session.approvals.decide"
 )
 
 // ServeCancelParams is serve.cancel's request.

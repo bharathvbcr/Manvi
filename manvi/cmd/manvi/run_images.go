@@ -5,17 +5,17 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"net/http"
 	"os"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 const (
-	maxRunImages  = 4
-	maxImageBytes = 8 << 20
+	maxRunImages  = ui.MaxImagesPerTurn
+	maxImageBytes = ui.MaxImageBytes
 )
 
 // loadRunImages reads every --image path. The count and the size are refused
@@ -54,7 +54,7 @@ func loadRunImage(path string) (block llm.ImageBlock, err error) {
 	if err := refuseImagePath(path); err != nil {
 		return llm.ImageBlock{}, fmt.Errorf("--image %s: %w", path, err)
 	}
-	if named, statErr := os.Stat(path); statErr == nil && !imageSourceAllowed(named.Mode()) {
+	if named, statErr := os.Stat(path); statErr == nil && !imageSourceAllowed(named.Mode()) { // #nosec G703 -- the operator names the --image file; this only checks its kind.
 		return llm.ImageBlock{}, notRegularImage(path, named.Mode())
 	}
 	f, err := openRunImage(path)
@@ -137,14 +137,5 @@ func notRegularImage(path string, mode fs.FileMode) error {
 // recognises, without a parameter. Anything else, including image/bmp, is
 // refused: the extension is not consulted.
 func sniffedImageType(data []byte) (string, bool) {
-	ct := http.DetectContentType(data)
-	if i := strings.IndexByte(ct, ';'); i >= 0 {
-		ct = strings.TrimSpace(ct[:i])
-	}
-	switch ct {
-	case "image/png", "image/jpeg", "image/gif", "image/webp":
-		return ct, true
-	default:
-		return ct, false
-	}
+	return ui.SniffImageMediaType(data)
 }

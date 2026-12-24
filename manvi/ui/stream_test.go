@@ -68,6 +68,9 @@ const (
 
 func TestAStreamedCredentialIsNotPrintedWhole(t *testing.T) {
 	keys := []string{streamKey, streamLoopKey, streamLongKey, streamTailKey}
+	// One scrubber for every case: each watched value holds a page of locked
+	// memory until the test ends, and one per case passes Linux's usual 8 MiB.
+	s := watching(t, keys...)
 	for _, f := range streamFaces {
 		for _, key := range keys {
 			for _, text := range []string{
@@ -77,7 +80,6 @@ func TestAStreamedCredentialIsNotPrintedWhole(t *testing.T) {
 				"ask s sk-made abcd-mad " + key + " sk-made-up-",
 			} {
 				for size := 1; size <= len(text); size++ {
-					s := watching(t, keys...)
 					sink, read := f.emit(s)
 					for _, piece := range inPieces(text, size) {
 						sink.Emit(Event{Kind: KindText, Text: piece})
@@ -104,6 +106,7 @@ func TestStreamedReasoningOnOneLineIsScrubbed(t *testing.T) {
 	const mark = credentials.Redacted
 	thought := func(agent, s string) Event { return Event{Kind: KindReasoning, Agent: agent, Text: s} }
 	before := func(n int) string { return strings.Repeat("x", n) }
+	scrubber := watching(t, streamKey) // One for every case, to stay under the locked memory limit.
 	for name, tc := range map[string]struct{ in, want string }{
 		"in a sentence":  {"The key is " + streamKey + ", so rotate it.", "The key is " + mark + ", so rotate it.\n"},
 		"at the end":     {"The key is " + streamKey, "The key is " + mark + "\n"},
@@ -120,7 +123,7 @@ func TestStreamedReasoningOnOneLineIsScrubbed(t *testing.T) {
 			for _, piece := range pieces {
 				events = append(events, thought("", piece))
 			}
-			if got := emitAll(watching(t, streamKey), false, append(events, Event{Kind: KindTurnEnd})...); got != tc.want {
+			if got := emitAll(scrubber, false, append(events, Event{Kind: KindTurnEnd})...); got != tc.want {
 				t.Fatalf("%s, pieces of %d: got %q, want %q", name, size, got, tc.want)
 			}
 		}

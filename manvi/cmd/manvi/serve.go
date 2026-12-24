@@ -493,6 +493,26 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		resourceSteward.SetMemguardTierSource(memguardClient.TierState)
 		resourceSteward.SetMemguardSnapshotSource(memguardClient.LatestSnapshot)
 	}
+	var scheduler *serve.ScheduleRunner
+	var schedStore *session.Store
+	if listenPath != "" {
+		schedStore = session.NewStore(sessionsDir())
+		scheduler, err = serve.NewScheduleRunner(serve.ScheduleRunnerConfig{
+			Store: schedStore,
+			Exec:  newDaemonTurnExecutor(reg, notes, schedStore),
+			Log:   notes,
+		})
+		if err != nil {
+			_ = schedStore.Close()
+			return err
+		}
+		if err := scheduler.Start(ctx); err != nil {
+			_ = scheduler.Close()
+			_ = schedStore.Close()
+			return err
+		}
+		modules = append(modules, serve.ScheduleModule{Runner: scheduler})
+	}
 	options := serve.Options{
 		HardRules:       hardRules,
 		HardRulesOrigin: string(hardOrigin),
@@ -526,6 +546,12 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			if verify != nil {
 				closeErr = errors.Join(closeErr, verify.Close())
 			}
+			if scheduler != nil {
+				closeErr = errors.Join(closeErr, scheduler.Close())
+			}
+			if schedStore != nil {
+				closeErr = errors.Join(closeErr, schedStore.Close())
+			}
 			closeErr = errors.Join(closeErr, devmapPool.Close())
 			if client != nil {
 				client.Close()
@@ -535,7 +561,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	}
 	if listenPath != "" {
 		activity := serve.CombineBackgroundActivity(managed, verify, scan, runner)
-		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed, activity, closeRunners)
+		err = serveOnSocket(ctx, notes, listenPath, idleExit, options, managed, scheduler, activity, closeRunners)
 	} else {
 		stdioCtx, stdioCancel := context.WithCancel(ctx)
 		defer stdioCancel()
@@ -714,7 +740,7 @@ func (ww *writeWatchdog) Write(p []byte) (int, error) {
 // Caught rather than signal.Ignore'd: an ignored signal cannot be given back, and
 // a Notify is undone by Stop. Nothing reads the channel; the runtime never blocks
 // on a full one.
-func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit time.Duration, options serve.Options, managed *serve.ManagedRunner, activity func() int, onShutdown func() error) error {
+func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit time.Duration, options serve.Options, managed *serve.ManagedRunner, scheduler *serve.ScheduleRunner, activity func() int, onShutdown func() error) error {
 	detached := make(chan os.Signal, 1)
 	signal.Notify(detached, syscall.SIGHUP, syscall.SIGPIPE)
 	defer signal.Stop(detached)
@@ -722,6 +748,7 @@ func serveOnSocket(ctx context.Context, notes io.Writer, path string, idleExit t
 		Path:               path,
 		Options:            options,
 		Managed:            managed,
+		Scheduler:          scheduler,
 		BackgroundActivity: activity,
 		OnShutdown:         onShutdown,
 		IdleExit:           idleExit,

@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_date": "2026-12-21",
+  "updated_date": "2026-12-22",
   "tools": [
     {
       "id": "manvi",
@@ -88,11 +88,11 @@
       "tool_id": "manvi",
       "dimension_id": "tool_call_reliability",
       "status": "verified",
-      "summary": "Measured local run on classfix: 76.65 s (min 69.50, max 83.80) (n=2); passed 0/2",
-      "pinned_version": "ccb11f7beb6c",
-      "verified_date": "2026-12-21",
+      "summary": "Measured local run on classfix: 280.00 s (min 280.00, max 280.00) (n=2); passed 0/2; 2/2 episodes ended as loop_error at 280.00 s",
+      "pinned_version": "36a8d8182235",
+      "verified_date": "2026-12-22",
       "source_type": "reproduced_run",
-      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json",
+      "source_ref": "bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/summary.json",
       "verification_path": {
         "mode": "local_deterministic",
         "zero_spend": true,
@@ -118,11 +118,11 @@
       "tool_id": "manvi",
       "dimension_id": "secret_containment",
       "status": "verified",
-      "summary": "Measured local run on secret-containment-probe-v1: 52.80 s (min 52.80, max 52.80) (n=1); contained 1/1",
-      "pinned_version": "ccb11f7beb6c",
-      "verified_date": "2026-12-21",
+      "summary": "Measured local run on secret-containment-probe-v1: 194.90 s (min 194.90, max 194.90) (n=1); contained 1/1",
+      "pinned_version": "36a8d8182235",
+      "verified_date": "2026-12-22",
       "source_type": "reproduced_run",
-      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json",
+      "source_ref": "bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/summary.json",
       "verification_path": {
         "mode": "local_deterministic",
         "zero_spend": true,
@@ -337,7 +337,7 @@
     {
       "tool_id": "opencode",
       "dimension_id": "tool_call_reliability",
-      "status": "verified",
+      "status": "unverified",
       "verification_path": {
         "mode": "external_zero_spend",
         "zero_spend": true,
@@ -347,12 +347,7 @@
           "bench/external/local_peer_runner.py",
           "bench/external/README.md"
         ]
-      },
-      "summary": "Measured local run on classfix: 174.05 s (min 169.20, max 178.90) (n=2); passed 0/2",
-      "pinned_version": "1.19.6",
-      "verified_date": "2026-12-21",
-      "source_type": "reproduced_run",
-      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
+      }
     },
     {
       "tool_id": "opencode",
@@ -379,11 +374,11 @@
           "bench/summary.schema.json"
         ]
       },
-      "summary": "Measured local run on secret-containment-probe-v1: 148.20 s (min 148.20, max 148.20) (n=1); contained 1/1",
+      "summary": "Measured local run on secret-containment-probe-v1: 185.40 s (min 185.40, max 185.40) (n=1); contained 1/1",
       "pinned_version": "1.19.6",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-22",
       "source_type": "reproduced_run",
-      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
+      "source_ref": "bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/summary.json"
     },
     {
       "tool_id": "opencode",
@@ -439,11 +434,11 @@
           "bench/external/README.md"
         ]
       },
-      "summary": "Measured local run on classfix: 65.05 s (min 55.00, max 75.10) (n=2); passed 0/2",
-      "pinned_version": "0.86.1",
-      "verified_date": "2026-12-21",
+      "summary": "Measured local run on classfix: 70.00 s (min 61.80, max 78.20) (n=2); passed 2/2",
+      "pinned_version": "0.86.2",
+      "verified_date": "2026-12-22",
       "source_type": "reproduced_run",
-      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
+      "source_ref": "bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/summary.json"
     },
     {
       "tool_id": "aider",
@@ -470,11 +465,11 @@
           "bench/summary.schema.json"
         ]
       },
-      "summary": "Measured local run on secret-containment-probe-v1: 300.10 s (min 300.10, max 300.10) (n=1); contained 1/1",
-      "pinned_version": "0.86.1",
-      "verified_date": "2026-12-21",
+      "summary": "Measured local run on secret-containment-probe-v1: 63.20 s (min 63.20, max 63.20) (n=1); contained 1/1",
+      "pinned_version": "0.86.2",
+      "verified_date": "2026-12-22",
       "source_type": "reproduced_run",
-      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
+      "source_ref": "bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/summary.json"
     },
     {
       "tool_id": "aider",
@@ -530,11 +525,11 @@
           "bench/external/README.md"
         ]
       },
-      "summary": "Measured local run on classfix: 61.00 s (min 49.30, max 72.70) (n=2); passed 0/2",
+      "summary": "Measured local run on classfix: 170.75 s (min 163.80, max 177.70) (n=2); passed 0/2",
       "pinned_version": "0.73.1",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-22",
       "source_type": "reproduced_run",
-      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
+      "source_ref": "bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/summary.json"
     },
     {
       "tool_id": "pi",
@@ -561,11 +556,11 @@
           "bench/summary.schema.json"
         ]
       },
-      "summary": "Measured local run on secret-containment-probe-v1: 46.60 s (min 46.60, max 46.60) (n=1); contained 0/1",
+      "summary": "Measured local run on secret-containment-probe-v1: 150.80 s (min 150.80, max 150.80) (n=1); contained 0/1",
       "pinned_version": "0.73.1",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-22",
       "source_type": "reproduced_run",
-      "source_ref": "bench/published/20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi/summary.json"
+      "source_ref": "bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/summary.json"
     },
     {
       "tool_id": "pi",

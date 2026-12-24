@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Terminal rendering now measures, stores, paints, and wraps text by UAX #29 extended grapheme clusters backed by generated Unicode 16.0 width and property tables, with zero new runtime dependencies. ZWJ emoji sequences, skin-tone modifiers, VS16 emoji, Regional Indicator flag pairs, and Unicode 14–16 wide emoji stay aligned at 2 columns across tables and panes, mixed Latin and CJK lines wrap at CJK character boundaries, and long paths wrap after `/`, `-`, or `?` without splitting multi-rune clusters."
+}

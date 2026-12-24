@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "TUI: images above 8,000,000 pixels are no longer fully decoded, image placements follow entry order, `/queue edit` keeps attachments, a theme change keeps the graphics protocol and workspace root, and `--json` lines describe images without their bytes. Caret, click and copy columns count grapheme clusters. The command drawer tags as executed only commands that ran, and a `console` transcript offers its prompted lines rather than the program output."
+}

@@ -69,14 +69,22 @@ type Inspector struct {
 	collapsedAgents map[string]bool
 
 	// Recorded geometry from the last Draw pass for mouse hit-testing.
-	rect       render.Rect
-	tabRects   [inspectorTabCount]render.Rect
-	prevBtn    render.Rect
-	nextBtn    render.Rect
-	closeBtn   render.Rect
-	fileRects  []inspectorItemRect
-	agentRects []inspectorAgentRect
-	cache      inspectorCache
+	rect         render.Rect
+	tabRects     [inspectorTabCount]render.Rect
+	prevBtn      render.Rect
+	nextBtn      render.Rect
+	copyBtn      render.Rect
+	closeBtn     render.Rect
+	bodyRect     render.Rect
+	bodyRows     []rowRef
+	bodyScroll   int
+	bodyContentW int
+	sel          TextSelection
+	dragX        int
+	dragY        int
+	fileRects    []inspectorItemRect
+	agentRects   []inspectorAgentRect
+	cache        inspectorCache
 }
 
 type inspectorItemRect struct {
@@ -121,6 +129,7 @@ type inspectorCache struct {
 	thinkPrefixCount int
 	thinkMD          mdState
 	thinkLines       []render.Line
+	thinkMeta        []rowMeta
 
 	diffEntry   int
 	diffDropped int
@@ -130,6 +139,7 @@ type inspectorCache struct {
 	diffTheme   string
 	diffUnicode bool
 	diffLines   []render.Line
+	diffMeta    []rowMeta
 }
 
 // NewInspector creates a closed inspector following the latest thought/diff.
@@ -150,6 +160,7 @@ func (ins *Inspector) Toggle() {
 	}
 	ins.scroll = 0
 	ins.followThink = true
+	ins.sel.Clear()
 }
 
 // SetTab switches the active inspector tab and resets its scroll offset.
@@ -160,6 +171,7 @@ func (ins *Inspector) SetTab(tab InspectorTab) {
 	ins.Tab = tab
 	ins.scroll = 0
 	ins.followThink = true
+	ins.sel.Clear()
 }
 
 // NextTab cycles to the next or previous tab.
@@ -168,6 +180,7 @@ func (ins *Inspector) NextTab(delta int) {
 	ins.Tab = InspectorTab((int(ins.Tab) + delta + n) % n)
 	ins.scroll = 0
 	ins.followThink = true
+	ins.sel.Clear()
 }
 
 // ScrollBy scrolls the drawer body by delta rows.
@@ -213,6 +226,7 @@ func (ins *Inspector) StepThought(delta int, total int) {
 	}
 	ins.scroll = 0
 	ins.followThink = ins.thoughtIdx < 0
+	ins.sel.Clear()
 }
 
 // StepDiff moves between file edits in TabDiffs.
@@ -233,6 +247,7 @@ func (ins *Inspector) StepDiff(delta int, total int) {
 	}
 	if next != cur {
 		ins.scroll = 0
+		ins.sel.Clear()
 	}
 	if next >= total-1 {
 		ins.diffIdx = -1
@@ -575,6 +590,108 @@ func (ins *Inspector) ToggleAgent(agent string) {
 	ins.collapsedAgents[agent] = !ins.collapsedAgents[agent]
 }
 
+// ClearSelection clears any active drag selection in the inspector body.
+func (ins *Inspector) ClearSelection() { ins.sel.Clear() }
+
+// Dragging reports whether a pointer drag selection is currently in progress.
+func (ins *Inspector) Dragging() bool { return ins.sel.Dragging }
+
+// DragSelectedText returns the currently drag-selected text inside the
+// inspector body, or empty if none.
+func (ins *Inspector) DragSelectedText() string {
+	if !ins.sel.Active {
+		return ""
+	}
+	return ins.sel.Extract(ins.bodyRows)
+}
+
+// BeginDrag starts a cell-level text selection inside the inspector body.
+func (ins *Inspector) BeginDrag(x, y int) bool {
+	if ins.bodyRect.Empty() || !ins.bodyRect.Contains(x, y) {
+		ins.sel.Clear()
+		return false
+	}
+	row := ins.bodyScroll + (y - ins.bodyRect.Y)
+	if row < 0 || row >= len(ins.bodyRows) {
+		ins.sel.Clear()
+		return false
+	}
+	col := x - ins.bodyRect.X
+	if col < 0 {
+		col = 0
+	}
+	if ins.bodyContentW > 0 && col >= ins.bodyContentW {
+		col = ins.bodyContentW - 1
+	}
+	ins.dragX, ins.dragY = x, y
+	ins.sel.Begin(row, col)
+	return true
+}
+
+// UpdateDrag extends a cell-level selection inside the inspector body,
+// autoscrolling when dragged past the top or bottom edge.
+func (ins *Inspector) UpdateDrag(x, y int) bool {
+	if !ins.sel.Dragging || ins.bodyRect.Empty() || len(ins.bodyRows) == 0 {
+		return false
+	}
+	ins.dragX, ins.dragY = x, y
+	var row int
+	switch {
+	case y < ins.bodyRect.Y:
+		ins.ScrollBy(-1)
+		row = ins.scroll
+	case y >= ins.bodyRect.Bottom():
+		ins.ScrollBy(1)
+		maxOff := max(0, len(ins.bodyRows)-ins.bodyRect.H)
+		if ins.scroll > maxOff {
+			ins.scroll = maxOff
+		}
+		row = ins.scroll + ins.bodyRect.H - 1
+	default:
+		row = ins.bodyScroll + (y - ins.bodyRect.Y)
+	}
+	if row < 0 {
+		row = 0
+	}
+	if row >= len(ins.bodyRows) {
+		row = len(ins.bodyRows) - 1
+	}
+	col := x - ins.bodyRect.X
+	if col < 0 {
+		col = 0
+	}
+	if ins.bodyContentW > 0 && col >= ins.bodyContentW {
+		col = ins.bodyContentW - 1
+	}
+	return ins.sel.Update(row, col)
+}
+
+// EdgeDragging reports whether a drag selection is currently held past the top
+// or bottom edge of the inspector body viewport.
+func (ins *Inspector) EdgeDragging() bool {
+	return ins.sel.Dragging && !ins.bodyRect.Empty() && (ins.dragY < ins.bodyRect.Y || ins.dragY >= ins.bodyRect.Bottom())
+}
+
+// TickDrag advances edge autoscroll by one row per tick while dragging past the
+// inspector body viewport edge.
+func (ins *Inspector) TickDrag() bool {
+	if !ins.EdgeDragging() || len(ins.bodyRows) == 0 {
+		return false
+	}
+	prevScroll := ins.scroll
+	prevEndRow, prevEndCol := ins.sel.EndRow, ins.sel.EndCol
+	ins.UpdateDrag(ins.dragX, ins.dragY)
+	return ins.scroll != prevScroll || ins.sel.EndRow != prevEndRow || ins.sel.EndCol != prevEndCol
+}
+
+// EndDrag finishes an inspector body drag and returns the extracted plain text.
+func (ins *Inspector) EndDrag() string {
+	if !ins.sel.End() {
+		return ""
+	}
+	return ins.sel.Extract(ins.bodyRows)
+}
+
 // Click handles a left click inside the drawer and returns any copy text if
 // the copy button was pressed.
 func (ins *Inspector) Click(x, y int, v *AgentView) (copiedLabel, copiedText string) {
@@ -584,7 +701,12 @@ func (ins *Inspector) Click(x, y int, v *AgentView) (copiedLabel, copiedText str
 	if !ins.closeBtn.Empty() && ins.closeBtn.Contains(x, y) {
 		ins.Open = false
 		ins.modal = false
+		ins.sel.Clear()
 		return "", ""
+	}
+	if !ins.copyBtn.Empty() && ins.copyBtn.Contains(x, y) && v != nil {
+		ins.sel.Clear()
+		return ins.CopyContent(v)
 	}
 	for t := InspectorTab(0); t < inspectorTabCount; t++ {
 		if ins.tabRects[t].Contains(x, y) {
@@ -604,6 +726,7 @@ func (ins *Inspector) Click(x, y int, v *AgentView) (copiedLabel, copiedText str
 		if fr.rect.Contains(x, y) {
 			ins.diffIdx = fr.idx
 			ins.scroll = 0
+			ins.sel.Clear()
 			return "", ""
 		}
 	}
@@ -611,9 +734,11 @@ func (ins *Inspector) Click(x, y int, v *AgentView) (copiedLabel, copiedText str
 		if ar.rect.Contains(x, y) {
 			ins.agentIdx = ar.idx
 			ins.ToggleAgent(ar.agent)
+			ins.sel.Clear()
 			return "", ""
 		}
 	}
+	ins.BeginDrag(x, y)
 	return "", ""
 }
 
@@ -622,7 +747,10 @@ func (ins *Inspector) Draw(b *render.Buffer, r render.Rect, th Theme, v *AgentVi
 	ins.rect = render.Rect{}
 	ins.prevBtn = render.Rect{}
 	ins.nextBtn = render.Rect{}
+	ins.copyBtn = render.Rect{}
 	ins.closeBtn = render.Rect{}
+	ins.bodyRect = render.Rect{}
+	ins.bodyRows = nil
 	ins.fileRects = ins.fileRects[:0]
 	ins.agentRects = ins.agentRects[:0]
 	for i := range ins.tabRects {
@@ -695,9 +823,19 @@ func (ins *Inspector) Draw(b *render.Buffer, r render.Rect, th Theme, v *AgentVi
 
 	closeLbl := "[" + g.Close + "]"
 	closeW := render.StringWidth(closeLbl)
-	if tabRow.Right()-closeW >= cx {
-		render.Styled(closeLbl, th.Subtle()).Draw(b, tabRow.Right()-closeW, tabRow.Y)
-		ins.closeBtn = render.Rect{X: tabRow.Right() - closeW, Y: tabRow.Y, W: closeW, H: 1}
+	closeX := tabRow.Right() - closeW
+	if closeX >= cx {
+		render.Styled(closeLbl, th.Subtle()).Draw(b, closeX, tabRow.Y)
+		ins.closeBtn = render.Rect{X: closeX, Y: tabRow.Y, W: closeW, H: 1}
+		for _, copyLbl := range []string{"[copy]", "[c]"} {
+			copyW := render.StringWidth(copyLbl)
+			copyX := closeX - 1 - copyW
+			if copyX >= cx {
+				render.Styled(copyLbl, th.Subtle()).Draw(b, copyX, tabRow.Y)
+				ins.copyBtn = render.Rect{X: copyX, Y: tabRow.Y, W: copyW, H: 1}
+				break
+			}
+		}
 	}
 
 	render.Styled(strings.Repeat(g.HBar, sepRow.W), render.Style{Fg: th.ruleColor(), Bg: th.Bg}).
@@ -767,10 +905,11 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 	}
 
 	var lines []render.Line
+	var meta []rowMeta
 	if placeholder := thoughtPlaceholder(cur); placeholder != "" {
-		lines = render.WrapText(placeholder, body.W, th.Subtle().With(render.Italic))
+		lines, meta = wrapTextMeta(placeholder, body.W, th.Subtle().With(render.Italic))
 	} else {
-		lines = ins.cachedThinkLines(cur, th, body.W)
+		lines, meta = ins.cachedThinkLinesWithMeta(cur, th, body.W)
 	}
 	maxOff := len(lines) - body.H
 	if maxOff < 0 {
@@ -783,10 +922,15 @@ func (ins *Inspector) drawThinkTab(b *render.Buffer, r render.Rect, th Theme, th
 		start = maxOff
 		ins.scroll = maxOff
 	}
-	ins.drawLines(b, body, th, lines, start)
+	ins.drawLinesWithMeta(b, body, th, lines, meta, start)
 }
 
 func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render.Line {
+	lines, _ := ins.cachedThinkLinesWithMeta(cur, th, width)
+	return lines
+}
+
+func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) ([]render.Line, []rowMeta) {
 	c := &ins.cache
 	textLen := len(cur.text())
 	if c.thinkEntry == cur &&
@@ -796,7 +940,7 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 		c.thinkTheme == th.Name &&
 		c.thinkUnicode == th.Unicode &&
 		c.thinkLines != nil {
-		return c.thinkLines
+		return c.thinkLines, c.thinkMeta
 	}
 	th.secrets = cur.secrets
 	shown, rest := capRendered(cur.text())
@@ -811,32 +955,46 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 		c.thinkPrefixCount = 0
 		c.thinkMD = mdState{thought: true, plain: textStyle}
 		c.thinkLines = []render.Line{}
+		c.thinkMeta = []rowMeta{}
 	}
 	var lines []render.Line
+	var meta []rowMeta
 	if shown == "" {
 		lines = []render.Line{}
+		meta = []rowMeta{}
 	} else {
 		if done := strings.LastIndexByte(shown, '\n') + 1; done > len(c.thinkPrefix) {
-			rows, consumed := c.thinkMD.blocks(nil, shown[len(c.thinkPrefix):done-1], th, width, true)
+			rows, rm, consumed := c.thinkMD.blocksWithMeta([]render.Line{}, []rowMeta{}, shown[len(c.thinkPrefix):done-1], th, width, true)
+			if rows == nil {
+				// No rows and an empty list are the same cache; the slices of it
+				// below need a list.
+				rows = []render.Line{}
+			}
 			if c.thinkPrefixCount > 0 {
 				c.thinkLines = append(c.thinkLines[:c.thinkPrefixCount], rows...)
+				c.thinkMeta = append(c.thinkMeta[:c.thinkPrefixCount], rm...)
 			} else {
 				c.thinkLines = rows
+				c.thinkMeta = rm
 			}
 			c.thinkPrefix = shown[:len(c.thinkPrefix)+consumed]
 			c.thinkPrefixCount = len(c.thinkLines)
 		}
 		tail := shown[len(c.thinkPrefix):]
 		md := c.thinkMD
-		tailLines, _ := md.blocks(nil, tail, th, width, false)
+		tailLines, tailMeta, _ := md.blocksWithMeta([]render.Line{}, []rowMeta{}, tail, th, width, false)
 		if c.thinkPrefixCount > 0 {
 			lines = append(c.thinkLines[:c.thinkPrefixCount], tailLines...)
+			meta = append(c.thinkMeta[:c.thinkPrefixCount], tailMeta...)
 		} else {
 			lines = tailLines
+			meta = tailMeta
 		}
 	}
 	if rest != "" {
-		lines = append(lines, render.WrapText(omittedMarker(rest), width, th.Subtle())...)
+		ol, om := wrapTextMeta(omittedMarker(rest), width, th.Subtle())
+		lines = append(lines, ol...)
+		meta = append(meta, om...)
 	}
 	c.thinkEntry = cur
 	c.thinkSecrets = cur.secrets
@@ -845,7 +1003,8 @@ func (ins *Inspector) cachedThinkLines(cur *Entry, th Theme, width int) []render
 	c.thinkTheme = th.Name
 	c.thinkUnicode = th.Unicode
 	c.thinkLines = lines
-	return lines
+	c.thinkMeta = meta
+	return lines, meta
 }
 
 func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, entries []*Entry) {
@@ -1176,11 +1335,16 @@ func (ins *Inspector) drawDiffsTab(b *render.Buffer, r render.Rect, th Theme, ed
 	}
 
 	diffRect := render.Rect{X: r.X, Y: y, W: r.W, H: r.Bottom() - y}
-	diffLines := ins.cachedDiffLines(edits[idx], th, diffRect.W)
-	ins.drawLines(b, diffRect, th, diffLines, ins.scroll)
+	diffLines, diffMeta := ins.cachedDiffLinesWithMeta(edits[idx], th, diffRect.W)
+	ins.drawLinesWithMeta(b, diffRect, th, diffLines, diffMeta, ins.scroll)
 }
 
 func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []render.Line {
+	lines, _ := ins.cachedDiffLinesWithMeta(ie, th, width)
+	return lines
+}
+
+func (ins *Inspector) cachedDiffLinesWithMeta(ie inspectorEdit, th Theme, width int) ([]render.Line, []rowMeta) {
 	c := &ins.cache
 	if c.diffEntry == ie.edit.Entry &&
 		c.diffDropped == c.dropped &&
@@ -1190,21 +1354,27 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []r
 		c.diffTheme == th.Name &&
 		c.diffUnicode == th.Unicode &&
 		c.diffLines != nil {
-		return c.diffLines
+		return c.diffLines, c.diffMeta
 	}
 	ed := ie.edit
 	ed.Path = sanitizeHeaderPath(ed.Path)
 	var lines []render.Line
+	var meta []rowMeta
 	if ie.pending {
 		lines = append(lines, render.Styled("Pending approval "+th.Glyphs().Dash+" proposed diff (not yet applied)", th.Status(StatusWarn)))
+		meta = append(meta, rowMeta{})
 	}
 	if ed.Tool == "write_file" && !ed.HasBaseline {
-		lines = append(lines, render.WrapText("Full-file write — no prior baseline in transcript", max(1, width), th.Subtle())...)
+		wl, wm := wrapTextMeta("Full-file write — no prior baseline in transcript", max(1, width), th.Subtle())
+		lines = append(lines, wl...)
+		meta = append(meta, wm...)
 	}
-	lines = append(lines, renderEditDiffWithOpts(ed, th, width, diffChromeOpts{
+	dl, dm := renderEditDiffWithOptsMeta(ed, th, width, diffChromeOpts{
 		SuppressHeader: true,
 		MaxLines:       renderedMaxLines,
-	})...)
+	})
+	lines = append(lines, dl...)
+	meta = append(meta, dm...)
 	c.diffEntry = ie.edit.Entry
 	c.diffDropped = c.dropped
 	c.diffPending = ie.pending
@@ -1213,7 +1383,8 @@ func (ins *Inspector) cachedDiffLines(ie inspectorEdit, th Theme, width int) []r
 	c.diffTheme = th.Name
 	c.diffUnicode = th.Unicode
 	c.diffLines = lines
-	return lines
+	c.diffMeta = meta
+	return lines, meta
 }
 
 func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *AgentView, entries []*Entry) {
@@ -1280,6 +1451,10 @@ func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *
 }
 
 func (ins *Inspector) drawLines(b *render.Buffer, r render.Rect, th Theme, lines []render.Line, start int) int {
+	return ins.drawLinesWithMeta(b, r, th, lines, nil, start)
+}
+
+func (ins *Inspector) drawLinesWithMeta(b *render.Buffer, r render.Rect, th Theme, lines []render.Line, meta []rowMeta, start int) int {
 	if r.Empty() || len(lines) == 0 {
 		return 0
 	}
@@ -1300,8 +1475,34 @@ func (ins *Inspector) drawLines(b *render.Buffer, r render.Rect, th Theme, lines
 	if overflow {
 		contentW = r.W - 1
 	}
+	if ins.bodyContentW > 0 && contentW != ins.bodyContentW {
+		ins.sel.Clear()
+	}
+	rows := make([]rowRef, len(lines))
+	for i, l := range lines {
+		var m rowMeta
+		if i < len(meta) {
+			m = meta[i]
+		}
+		rows[i] = rowRef{
+			line:          l,
+			capsuleStart:  -1,
+			softWrapped:   m.softWrapped,
+			softWrapSpace: m.softWrapSpace,
+			chromeCols:    m.chromeCols,
+		}
+	}
+	ins.bodyRect = render.Rect{X: r.X, Y: r.Y, W: contentW, H: r.H}
+	ins.bodyRows = rows
+	ins.bodyScroll = start
+	ins.bodyContentW = contentW
+
 	for row := 0; row < r.H && start+row < len(lines); row++ {
-		lines[start+row].Truncate(contentW).Draw(b, r.X, r.Y+row)
+		idx := start + row
+		lines[idx].Truncate(contentW).Draw(b, r.X, r.Y+row)
+		if c0, c1, ok := ins.sel.RowSpan(idx, contentW); ok {
+			th.HighlightDragSpan(b, render.Rect{X: r.X + c0, Y: r.Y + row, W: c1 - c0 + 1, H: 1})
+		}
 	}
 	if overflow {
 		drawScrollbar(b, render.Rect{X: r.Right() - 1, Y: r.Y, W: 1, H: r.H}, start, r.H, len(lines), th)

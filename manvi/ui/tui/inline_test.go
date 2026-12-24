@@ -76,6 +76,9 @@ func TestInlineStylesAndAddresses(t *testing.T) {
 		}
 	}
 	// An address a model wrote is never made a terminal hyperlink.
+	if len(rows) == 0 {
+		t.Fatal("nothing was rendered")
+	}
 	all := rows[0].Text()
 	for _, want := range []string{"docs https://c.d/e."} {
 		if !strings.Contains(all, want) {

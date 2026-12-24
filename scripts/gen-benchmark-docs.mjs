@@ -564,6 +564,59 @@ export function loadQuarantinedRunIds(resultsDir = RESULTS_DIR) {
 }
 
 /**
+ * Group the episodes that ended in an error (any stop_reason ending in
+ * "_error"), per harness and reason, out of that harness's episodes. A timeout
+ * is counted separately, and end_turn or a step limit is not an error.
+ *
+ * @param {Array<any>} episodes
+ */
+function summarizeErrorStops(episodes) {
+  const totals = {};
+  const groups = new Map();
+  for (const ep of episodes) {
+    if (!ep || typeof ep !== "object" || typeof ep.harness !== "string") continue;
+    totals[ep.harness] = (totals[ep.harness] ?? 0) + 1;
+    const reason = ep.stop_reason;
+    if (typeof reason !== "string" || !reason.endsWith("_error")) continue;
+    const key = `${ep.harness} ${reason}`;
+    const group = groups.get(key) ?? { harness: ep.harness, reason, count: 0, walls: [] };
+    group.count += 1;
+    if (typeof ep.wall_s === "number") group.walls.push(ep.wall_s);
+    groups.set(key, group);
+  }
+  return [...groups.values()]
+    .map((group) => ({ ...group, total: totals[group.harness] }))
+    .sort((a, b) => a.harness.localeCompare(b.harness) || a.reason.localeCompare(b.reason));
+}
+
+/** "2/2 episodes ended as loop_error at 280.00 s" */
+export function describeErrorStop({ count, total, reason, walls }) {
+  let at = "";
+  if (walls.length === count) {
+    const low = Math.min(...walls).toFixed(2);
+    const high = Math.max(...walls).toFixed(2);
+    at = low === high ? ` at ${low} s` : ` at ${low} to ${high} s`;
+  }
+  return `${count}/${total} episodes ended as ${reason}${at}`;
+}
+
+/** Corpora whose tool_call_reliability timings are the episode_wall timings. */
+function corporaRepeatingEpisodeWall(run) {
+  const timings = (corpus, stage) =>
+    run.metrics
+      .filter((m) => m.corpus === corpus && m.stage === stage)
+      .map((m) => JSON.stringify([m.tool, m.unit, m.n, m.min, m.median, m.max]))
+      .sort()
+      .join();
+  return run.corpora
+    .map((c) => c.name)
+    .filter((name) => {
+      const probe = timings(name, "tool_call_reliability");
+      return probe !== "" && probe === timings(name, "episode_wall");
+    });
+}
+
+/**
  * Extract pass rates, timeout counts, and degenerate verdicts from sibling
  * head_to_head.json / provenance.json artifacts in `runDir`.
  *
@@ -580,6 +633,7 @@ export function extractRunDiagnostics(run, runDir) {
     degenerateComparators: [],
     allZeroPassRate: false,
     hasHeadToHead: false,
+    errorStops: [],
   };
   if (!runDir || !fs.existsSync(runDir)) return diag;
 
@@ -634,6 +688,7 @@ export function extractRunDiagnostics(run, runDir) {
               diag.timeoutsByHarness[harness] = (diag.timeoutsByHarness[harness] ?? 0) + 1;
             }
           }
+          diag.errorStops = summarizeErrorStops(h2h.episodes);
         }
       }
     } catch {
@@ -723,6 +778,12 @@ function renderSessionTable(run, relResultsBase) {
     } else if (diag.totalEpisodes > 0) {
       lines.push(`- **Timeouts:** 0/${diag.totalEpisodes}`);
     }
+    if (diag.errorStops.length > 0) {
+      const stops = diag.errorStops.map((stop) => `${stop.harness} ${describeErrorStop(stop)}`).join("; ");
+      lines.push(
+        `- **Ended by an error:** ${stops}. These runs did not finish their work and are not in the timeout count, so their wall time is where they stopped, not the time to an answer.`
+      );
+    }
     if (diag.degenerateComparators.length > 0 || diag.allZeroPassRate) {
       const reasons = [];
       if (diag.degenerateComparators.length > 0) {
@@ -739,6 +800,12 @@ function renderSessionTable(run, relResultsBase) {
         `> **Warning (degenerate verdict):** ${reasons.join("; ")}. Treat wall-time medians as diagnostic only, not comparative accuracy.`
       );
     }
+  }
+
+  for (const corpus of corporaRepeatingEpisodeWall(run)) {
+    lines.push(
+      `- **tool_call_reliability** on ${corpus} repeats the episode_wall seconds; it is not a second measurement. What the probe adds is the pass count.`
+    );
   }
 
   lines.push(

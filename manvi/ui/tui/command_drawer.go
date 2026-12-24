@@ -53,6 +53,14 @@ func toolCommand(ev ui.Event) string {
 	return ""
 }
 
+// ran reports whether a call's command is known to have executed: its result
+// is in and is either a success or the command's own exit status. A call that
+// is waiting, running or refused has no such result.
+func ran(call *Entry) bool {
+	r := call.result
+	return r != nil && (!r.Event.IsError || strings.HasPrefix(r.Event.Text, "exit code "))
+}
+
 func drawerCommandItem(tag, display, raw string, status StatusKind) Item {
 	if display == "" {
 		display = strings.Join(strings.Fields(raw), " ")
@@ -107,6 +115,9 @@ func sessionCommandItems(v *AgentView) []Item {
 		e := entries[i]
 		switch e.Event.Kind {
 		case ui.KindToolStart:
+			if !ran(e) {
+				continue
+			}
 			cmd := toolCommand(e.Event)
 			if cmd == "" {
 				continue
