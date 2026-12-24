@@ -39,6 +39,7 @@ func run(m *testing.M) int {
 	manvi = filepath.Join(dir, exeName("manvi"))
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	// #nosec G204 -- the literal go tool, building this module into a temporary directory.
 	if out, err := exec.CommandContext(ctx, "go", "build", "-o", manvi, "github.com/bharathvbcr/Manvi/manvi/cmd/manvi").CombinedOutput(); err != nil {
 		fmt.Fprintf(os.Stderr, "building manvi: %v\n%s", err, out)
 		return 1
@@ -173,6 +174,7 @@ func script(t *testing.T, body string) *Workspace {
 		t.Skip("the stand-in binary is a POSIX shell script")
 	}
 	path := filepath.Join(t.TempDir(), "fake")
+	// #nosec G306 -- the stand-in program must be executable; it is written under t.TempDir().
 	if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}

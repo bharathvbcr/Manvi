@@ -360,7 +360,7 @@ func recordingHash(t *testing.T, rec spec.Recording) [32]byte {
 	var cells maphash.Hash
 	cells.SetSeed(hashSeed)
 	for _, f := range rec.Frames {
-		fmt.Fprintf(h, "%d %+v %q %d\n", f.At, f.Cursor, f.Caption, len(f.ANSI))
+		_, _ = fmt.Fprintf(h, "%d %+v %q %d\n", f.At, f.Cursor, f.Caption, len(f.ANSI))
 		h.Write(f.ANSI)
 		for y := range f.Buffer.H {
 			for x := range f.Buffer.W {
@@ -368,7 +368,7 @@ func recordingHash(t *testing.T, rec spec.Recording) [32]byte {
 			}
 		}
 	}
-	fmt.Fprintf(h, "%d\n", cells.Sum64())
+	_, _ = fmt.Fprintf(h, "%d\n", cells.Sum64())
 	rest, err := json.Marshal([]any{rec.Receipts, fmt.Sprintf("%+v %d", rec.Marks, rec.Duration)}, json.Deterministic(true))
 	if err != nil {
 		t.Fatal(err)

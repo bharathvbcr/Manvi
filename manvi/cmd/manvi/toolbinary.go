@@ -587,7 +587,7 @@ func workspaceBuildDirs() []string {
 // candidate — returning either would turn a clear "not found" into a confusing
 // "permission denied" much later.
 func isExecutableFile(path string) bool {
-	info, err := os.Stat(path)
+	info, err := os.Stat(path) // #nosec G703 -- checks whether a candidate could run; nothing is opened here.
 	return err == nil && execfile.Runnable(path, info)
 }
 
@@ -601,7 +601,7 @@ func executablePath(path string) string {
 		return path
 	}
 	for _, ext := range execfile.Extensions() {
-		if _, err := os.Stat(path + ext); err == nil {
+		if _, err := os.Stat(path + ext); err == nil { // #nosec G703 -- existence check on a candidate; nothing is opened here.
 			return path + ext
 		}
 	}

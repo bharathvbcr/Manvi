@@ -119,6 +119,16 @@ func TestWriteErrorsAreReturned(t *testing.T) {
 	}
 }
 
+// as is a checked type assertion on decoded JSON.
+func as[T any](t *testing.T, v any) T {
+	t.Helper()
+	got, ok := v.(T)
+	if !ok {
+		t.Fatalf("decoded value %v is a %T, want %T", v, v, got)
+	}
+	return got
+}
+
 func TestCast(t *testing.T) {
 	rec := sample(t)
 	var out bytes.Buffer
@@ -141,7 +151,7 @@ func TestCast(t *testing.T) {
 		if err := json.Unmarshal([]byte(line), &ev); err != nil || len(ev) != 3 {
 			t.Fatalf("event %q: %v", line, err)
 		}
-		at, code, data := ev[0].(float64), ev[1].(string), ev[2].(string)
+		at, code, data := as[float64](t, ev[0]), as[string](t, ev[1]), as[string](t, ev[2])
 		if at < last {
 			t.Fatalf("time goes back at %q", line)
 		}
@@ -361,12 +371,12 @@ func replay(t *testing.T, d decoded, ms int64) ([][]cell, []int, string) {
 			rows = make([][]cell, f.Size[1])
 		}
 		for _, r := range f.Rows {
-			y := int(r[0].(float64))
+			y := int(as[float64](t, r[0]))
 			rows[y] = nil
-			for _, raw := range r[1].([]any) {
-				run := raw.([]any)
-				s := d.Styles[int(run[0].(float64))]
-				style := s[0].(string) + s[1].(string) + strconv.Itoa(int(s[2].(float64)))
+			for _, raw := range as[[]any](t, r[1]) {
+				run := as[[]any](t, raw)
+				s := d.Styles[int(as[float64](t, run[0]))]
+				style := as[string](t, s[0]) + as[string](t, s[1]) + strconv.Itoa(int(as[float64](t, s[2])))
 				var cells []string
 				switch v := run[1].(type) {
 				case string:
@@ -375,7 +385,7 @@ func replay(t *testing.T, d decoded, ms int64) ([][]cell, []int, string) {
 					}
 				case []any:
 					for _, c := range v {
-						cells = append(cells, c.(string))
+						cells = append(cells, as[string](t, c))
 					}
 				}
 				for _, c := range cells {

@@ -65,7 +65,7 @@ func NewWorkspace(ctx context.Context, binary string, find Finder) (*Workspace, 
 	if err != nil {
 		return nil, fmt.Errorf("manvi binary: %w", err)
 	}
-	info, err := os.Stat(binary)
+	info, err := os.Stat(binary) // #nosec G703 -- checks the kind of the running manvi; nothing is opened here.
 	if err != nil {
 		return nil, fmt.Errorf("manvi binary: %w", err)
 	}
@@ -358,6 +358,7 @@ func (c *capped) Write(p []byte) (int, error) {
 func (w *Workspace) exec(ctx context.Context, program string, args, env []string) (Result, error) {
 	ctx, cancel := context.WithTimeout(ctx, w.timeout)
 	defer cancel()
+	// #nosec G204 -- program is this manvi or the git the caller's resolver chose; args come from the fixed command table.
 	cmd := exec.CommandContext(ctx, program, args...)
 	cmd.Dir = w.repo
 	cmd.Env = env
