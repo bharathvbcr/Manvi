@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 )
@@ -42,6 +43,17 @@ func resolveLiveDevCouncilBinary(t *testing.T, name, envKey string) string {
 	return ""
 }
 
+// allowSlowLiveProbes raises doctor's time budgets for one test. The live tests
+// check what real binaries report, not how fast an unoptimized build answers on
+// a loaded runner: a debug devmap went past the 5s budget on macOS CI. 30s is
+// the longest probe timeout dc-compat accepts.
+func allowSlowLiveProbes(t *testing.T) {
+	t.Helper()
+	probe, group := compatProbeBudget, doctorProbeGroupBudget
+	compatProbeBudget, doctorProbeGroupBudget = 30*time.Second, 2*time.Minute
+	t.Cleanup(func() { compatProbeBudget, doctorProbeGroupBudget = probe, group })
+}
+
 // TestDoctorLiveRealCompatAndCompanionBinaries exercises manvi doctor against
 // real compiled dc-compat, devmap, and dcstore binaries. The real dc-compat is
 // named through DC_COMPAT_BINARY, the only way Manvi consults it, so every
@@ -58,6 +70,8 @@ func TestDoctorLiveRealCompatAndCompanionBinaries(t *testing.T) {
 		}
 		t.Skipf("skipping live contract test (real dc-compat/devmap/dcstore binaries not found; set DC_LIVE_REQUIRE_BINARIES=1 to require)")
 	}
+
+	allowSlowLiveProbes(t)
 
 	// Name the real dc-compat explicitly: Manvi never looks dc-compat up on
 	// PATH, so this is what makes it a second, independent verifier here.
