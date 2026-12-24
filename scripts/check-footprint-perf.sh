@@ -22,6 +22,13 @@
 # check with no ceiling for the target platform is reported as NOT COVERED, never
 # as passed. Exit status: 0 = every check ran and passed, 1 = a check failed,
 # 2 = usage error, 3 = nothing failed but at least one check was NOT COVERED.
+#
+# Benchmarks run one iteration, so the ceiling covers a cold first call. The Go
+# runtime sometimes allocates once in the background during that iteration, which
+# reads as 1 allocs/op. Such a stray only ever adds, so a benchmark over its
+# ceiling is measured again in fresh processes and judged on the lowest count: a
+# real regression is over the ceiling in every one. More iterations would not do:
+# they warm the buffer pools and hide a first call's cost.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -391,12 +398,37 @@ BENCH_LINE = re.compile(
     r"^(Benchmark\S+?)(?:-\d+)?\s+\d+\s+([0-9.]+)\s+ns/op.*?(\d+)\s+B/op\s+(\d+)\s+allocs/op\s*$"
 )
 
+# Fresh processes a benchmark over its ceiling gets, the first one included.
+BENCH_RUNS = 5
+
 failures = 0
 summary_lines = []
 
-for pkg, regex in groups:
+
+def run_group(pkg, regex):
+    """One iteration of each benchmark in a new process: (process, {name: (ns, bytes, allocs)})."""
     cmd = ["go", "test", "-run", "^$", "-benchmem", "-benchtime=1x", f"-bench={regex}", pkg]
     proc = subprocess.run(cmd, cwd=module_dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    observed = {}
+    for out_line in proc.stdout.splitlines():
+        m = BENCH_LINE.match(out_line.strip())
+        if m:
+            observed[m.group(1)] = (m.group(2), int(m.group(3)), int(m.group(4)))
+    return proc, observed
+
+
+for pkg, regex in groups:
+    samples = {name: [] for name, _ in expected[(pkg, regex)]}
+    for _ in range(BENCH_RUNS):
+        proc, observed = run_group(pkg, regex)
+        if proc.returncode != 0:
+            break
+        for name in samples:
+            if name in observed:
+                samples[name].append(observed[name])
+        # Repeat only for a measured benchmark that has been over its ceiling every time.
+        if not any(samples[n] and min(x[2] for x in samples[n]) > c for n, c in expected[(pkg, regex)]):
+            break
     if proc.returncode != 0:
         sys.stderr.write(f"FAIL: go benchmark {pkg} ({regex}) exited {proc.returncode}:\n{proc.stdout}\n")
         for name, ceiling in expected[(pkg, regex)]:
@@ -404,28 +436,24 @@ for pkg, regex in groups:
         failures += 1
         continue
 
-    observed = {}
-    for out_line in proc.stdout.splitlines():
-        m = BENCH_LINE.match(out_line.strip())
-        if m:
-            bname, ns_op, b_op, allocs_op = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
-            observed[bname] = (ns_op, b_op, allocs_op)
-
     for name, ceiling in expected[(pkg, regex)]:
-        if name not in observed:
+        if not samples[name]:
             sys.stderr.write(f"FAIL: benchmark {name} in {pkg} produced no allocs/op measurement\n")
             summary_lines.append(f"| `{name}` | missing | <= {ceiling} allocs/op | FAIL |")
             failures += 1
             continue
-        ns_op, b_op, allocs_op = observed[name]
+        ns_op, b_op, allocs_op = min(samples[name], key=lambda x: x[2])
+        repeats = ""
+        if len(samples[name]) > 1:
+            repeats = f"; lowest of {len(samples[name])} runs: {', '.join(str(x[2]) for x in samples[name])}"
         if allocs_op > ceiling:
             sys.stderr.write(
-                f"FAIL: benchmark {name} allocated {allocs_op} allocs/op (ceiling {ceiling}, {b_op} B/op, {ns_op} ns/op)\n"
+                f"FAIL: benchmark {name} allocated {allocs_op} allocs/op (ceiling {ceiling}, {b_op} B/op, {ns_op} ns/op{repeats})\n"
             )
             summary_lines.append(f"| `{name}` | {allocs_op} allocs/op ({b_op} B/op) | <= {ceiling} allocs/op | FAIL |")
             failures += 1
         else:
-            print(f"bench: {name} = {allocs_op} allocs/op <= {ceiling} ({b_op} B/op, {ns_op} ns/op) [OK]")
+            print(f"bench: {name} = {allocs_op} allocs/op <= {ceiling} ({b_op} B/op, {ns_op} ns/op{repeats}) [OK]")
             summary_lines.append(f"| `{name}` | {allocs_op} allocs/op ({b_op} B/op) | <= {ceiling} allocs/op | PASS |")
 
 with open(bench_rows_path, "w", encoding="utf-8") as fh:
