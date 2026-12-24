@@ -179,9 +179,6 @@ func (b *Buffer) Bounds() Rect { return Rect{0, 0, b.W, b.H} }
 // Clone is an independent copy: nothing drawn into either afterwards shows in
 // the other, link table and image bytes included.
 func (b *Buffer) Clone() *Buffer {
-	if b == nil {
-		return nil
-	}
 	out := &Buffer{
 		W: b.W, H: b.H,
 		cells:     slices.Clone(b.cells),

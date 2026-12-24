@@ -43,10 +43,7 @@ func TestBufferCloneSharesNothing(t *testing.T) {
 	}
 }
 
-func TestBufferCloneOfNothing(t *testing.T) {
-	if (*Buffer)(nil).Clone() != nil {
-		t.Fatal("a nil buffer cloned to something")
-	}
+func TestBufferCloneOfAnEmptyBuffer(t *testing.T) {
 	c := NewBuffer(0, 0).Clone()
 	if c.W != 0 || c.H != 0 {
 		t.Fatalf("clone is %dx%d", c.W, c.H)

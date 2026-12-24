@@ -208,7 +208,8 @@ type element struct {
 func parseSVG(t *testing.T, raw []byte) []*element {
 	t.Helper()
 	d := xml.NewDecoder(bytes.NewReader(raw))
-	var all, open []*element
+	var all []*element
+	open := []*element{}
 	for {
 		token, err := d.Token()
 		if errors.Is(err, io.EOF) {
@@ -261,8 +262,8 @@ func TestSVG(t *testing.T) {
 		t.Fatal("caller text became markup")
 	}
 	// A wide rune is centred on its two columns, and what follows it keeps its column.
-	if texts["漢"] == nil || texts["漢"].attrs["x"] != "10" || texts["字"].attrs["x"] != "30" {
-		t.Errorf("wide runes misplaced: %+v %+v", texts["漢"], texts["字"])
+	if first, second := texts["漢"], texts["字"]; first == nil || second == nil || first.attrs["x"] != "10" || second.attrs["x"] != "30" {
+		t.Errorf("wide runes misplaced: %+v %+v", first, second)
 	}
 	if e := texts["x"]; e == nil || e.attrs["x"] != "40" || e.attrs["font-weight"] != "bold" || e.attrs["font-style"] != "italic" || e.attrs["fill"] != "#0a141e" {
 		t.Errorf("styled text after wide runes: %+v", e)
@@ -360,7 +361,7 @@ func expected(pal palette, b *render.Buffer) [][]cell {
 
 func replay(t *testing.T, d decoded, ms int64) ([][]cell, []int, string) {
 	t.Helper()
-	var rows [][]cell
+	rows := [][]cell{}
 	var cur []int
 	caption := ""
 	for _, f := range d.Frames {
