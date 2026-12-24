@@ -29,7 +29,7 @@ step and resend it; never carry on as if it had worked.
 
 ## Rules
 
-- Keep captions short and factual. Leave each screen up for at least 1500 ms.
+- Keep captions short and factual. Leave each screen up long enough to read.
 - TUI and Labs segments are scripted data. Do not present their numbers, people
   or results as real, and keep the Labs label in anything published.
 - CLI segments (`cli:*`) are the binary's real output.
