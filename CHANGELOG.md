@@ -125,6 +125,8 @@ under **Unreleased** in the same commit as the code.
 - [waylode, serve] The serve contract gains five optional operations, `session.schedule.create`, `session.schedule.list`, `session.schedule.cancel`, `session.approvals.list` and `session.approvals.decide`, and `serve.status` gains the optional `scheduled_sessions` and `pending_approvals` lists. Every change is an addition. The contract digest changes, and the shared-contracts package is now 1.2.0. (#912)
   - Migration: Hosts that keep a copy of the serve contract, or compare its digest: take shared-contracts 1.2.0 from the same Manvi version.
   - Migration: Hosts that do not schedule sessions need no other change: treat the new operations as optional, and ignore the new `serve.status` lists when they are absent.
+- [waylode, jarvis, cli, serve] The DevCouncil pin moves to a build with DevMap extraction schema 148 and resolution epoch 43. `manvi doctor` reports an older `devmap` as incompatible. A merge queue edge in `manvi serve` can now carry `cycle_break_edge`.
+  - Migration: Reinstall `devmap` and the other DevCouncil tools from the pinned commit, then rebuild each repository index with `devmap build --manifest`.
 
 ### Added
 
