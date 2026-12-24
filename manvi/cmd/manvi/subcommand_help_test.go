@@ -17,6 +17,7 @@ func TestEveryCommandAnswersHelp(t *testing.T) {
 		"doctor", "gusset-check", "lease", "check", "allow", "tool",
 		"providers", "agents", "budget", "tiers", "local", "pull", "push",
 		"issues", "watch", "tui", "map", "probe", "logo", "version",
+		"demo",
 	} {
 		for _, flag := range []string{"--help", "-h"} {
 			var out, notes bytes.Buffer

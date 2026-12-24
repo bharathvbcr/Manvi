@@ -1,8 +1,6 @@
 package tui
 
 import (
-	"time"
-
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
@@ -405,10 +403,7 @@ func scrollFraction(y int, view render.Rect) float64 {
 // registerClick tracks consecutive clicks at the same cell within DoublePress
 // and returns the 1-based click count (1 = single, 2 = double, 3 = triple).
 func (a *App) registerClick(x, y int) int {
-	now := time.Now()
-	if a.now != nil {
-		now = a.now()
-	}
+	now := a.clock()
 	if x == a.lastClickX && y == a.lastClickY && now.Sub(a.lastClick) < DoublePress {
 		a.clickCount++
 	} else {

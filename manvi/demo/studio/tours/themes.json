@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "id": "themes",
+  "title": "Themes",
+  "summary": "The same session in all four palettes.",
+  "cols": 120,
+  "rows": 34,
+  "theme": "dark",
+  "steps": [
+    {"do":"caption","text":"Dark."},
+    {"do":"goto","segment":"view:theme-dark"},
+    {"do":"wait","ms":3500},
+    {"do":"mark","name":"dark"},
+    {"do":"caption","text":"Light."},
+    {"do":"goto","segment":"view:theme-light"},
+    {"do":"wait","ms":3500},
+    {"do":"mark","name":"light"},
+    {"do":"caption","text":"Terminal: your terminal’s own colours."},
+    {"do":"goto","segment":"view:theme-terminal"},
+    {"do":"wait","ms":3500},
+    {"do":"mark","name":"terminal"},
+    {"do":"caption","text":"Plain: no colour at all."},
+    {"do":"goto","segment":"view:theme-plain"},
+    {"do":"wait","ms":3500},
+    {"do":"mark","name":"plain"},
+    {"do":"caption","text":"Ctrl+Y opens the picker."},
+    {"do":"goto","segment":"overlay:theme"},
+    {"do":"wait","ms":3500},
+    {"do":"mark","name":"picker"}
+  ]
+}

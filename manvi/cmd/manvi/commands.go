@@ -505,6 +505,15 @@ var cliCommandHandlers = map[string]*commandLifecycle{
 			return logsCommand(env.out, args)
 		},
 	},
+	"demo": {
+		// No registry: a recording must not depend on, or show, the settings
+		// of whoever made it.
+		skipDefaultHelp: true,
+		skipRegistry:    true,
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, args []string, _ any) error {
+			return demoCommand(env.ctx, os.Stdin, env.out, env.notes, args)
+		},
+	},
 	"sandbox": {
 		skipDefaultHelp: true,
 		skipRegistry:    true,

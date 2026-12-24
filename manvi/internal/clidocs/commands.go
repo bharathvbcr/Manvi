@@ -534,6 +534,22 @@ var commands = sync.OnceValue(func() []CommandSpec {
 			Prepare: PrepareNever,
 		},
 		{
+			Name: "demo",
+			UsageLines: []string{
+				"  manvi demo <segments|tours|check|play|shoot|record|drive>",
+				"                                    Show and record every part of the app over fictional data;",
+				"                                    'drive' lets an agent do it step by step over NDJSON",
+			},
+			DocRows: []CommandDocRow{
+				{
+					Title:       "Demo Studio",
+					Syntax:      "`manvi demo <segments\\|tours\\|check\\|play\\|shoot\\|record\\|drive>`",
+					Description: "Control and record the TUI and the offline CLI for demos. The TUI is the real one, driven headlessly on a virtual clock against a fictional host, so it reads no session, credential or setting of yours and reaches no network. `segments` lists everything that can be shown, `record` writes an asciicast, a self-contained HTML player, SVG stills and text, and `drive` answers one step per line on stdin with a receipt and the screen. See [Demo Studio](DEMO_STUDIO.md).",
+				},
+			},
+			Prepare: PrepareNever,
+		},
+		{
 			Name: "logs",
 			UsageLines: []string{
 				"  manvi logs [--path] [--tail N] [--json]  Where 'manvi serve' keeps its durable, redacted, 7-day log; print it",

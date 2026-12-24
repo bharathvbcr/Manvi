@@ -97,8 +97,8 @@ type ApprovalCard struct {
 	Index int
 	Total int
 
-	// clock reads the time for the activation gate; the app supplies its own
-	// so a test can move it.
+	// clock reads the time for the activation gate and the waiting time shown;
+	// the app supplies its own, and nil is the wall clock.
 	clock func() time.Time
 	// painted is whether the card has been drawn where the operator could see
 	// it, and quietFrom is when the activation gate's quiet period began: the
@@ -265,7 +265,7 @@ const (
 func NewApprovalCard(req ui.Request, reply chan ui.Decision) *ApprovalCard {
 	p := NewPrompt()
 	p.Placeholder = "reason for allowing"
-	c := &ApprovalCard{Request: req, Reply: reply, reason: p, arrived: time.Now(), Index: 1, Total: 1}
+	c := &ApprovalCard{Request: req, Reply: reply, reason: p, arrived: clockOr(nil), Index: 1, Total: 1}
 	if !req.IsQuestion() {
 		// Unread until a frame has shown the end: a card that was never laid out
 		// must not be allowable.
@@ -323,10 +323,7 @@ func (c *ApprovalCard) leave() {
 }
 
 func (c *ApprovalCard) now() time.Time {
-	if c.clock != nil {
-		return c.clock()
-	}
-	return time.Now()
+	return clockOr(c.clock)
 }
 
 // wheel decides whether a wheel notch may move the highlight. A notch is input
@@ -841,13 +838,13 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 	if c.Total > 1 {
 		title = " " + g.Warn + " approval " + itoa(c.Index) + " of " + itoa(c.Total) + " "
 	}
-	waiting := " blocked " + shortDuration(time.Since(c.arrived)) + " "
+	waiting := " blocked " + shortDuration(c.now().Sub(c.arrived)) + " "
 	if c.isQuestion() {
 		title = " ? the model is asking "
 		if c.Total > 1 {
 			title = " ? question " + itoa(c.Index) + " of " + itoa(c.Total) + " "
 		}
-		waiting = " waiting " + shortDuration(time.Since(c.arrived)) + " "
+		waiting = " waiting " + shortDuration(c.now().Sub(c.arrived)) + " "
 	}
 
 	fill := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
@@ -1319,7 +1316,7 @@ func (a *App) acceptApproval() []Effect {
 	}
 	v.PopApproval()
 	v.Apply(ui.Event{
-		Kind: ui.KindApprovalDone, At: time.Now().UTC(),
+		Kind: ui.KindApprovalDone, At: a.clock().UTC(),
 		ApprovalID: card.Request.ID, Rule: card.Request.Rule, Path: card.Request.Path,
 		Subject: card.Request.Subject, Text: decisionText(decision),
 	})

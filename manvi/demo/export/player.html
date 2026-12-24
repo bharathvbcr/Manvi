@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{{CSP}}">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{TITLE}}</title>
+<style>{{CSS}}</style>
+</head>
+<body>
+<main>
+<h1>{{TITLE}}</h1>
+<canvas id="screen" role="img" aria-label="Terminal screen">A recording of a terminal. The screen's text follows.</canvas>
+<pre id="text" class="hidden-text" aria-label="Screen text"></pre>
+<p id="caption" aria-live="polite"></p>
+<div id="controls" role="group" aria-label="Playback">
+<button id="play" type="button" aria-pressed="false" aria-label="Play">Play</button>
+<input id="scrub" type="range" min="0" step="1" value="0" aria-label="Position">
+<output id="time" for="scrub">0:00</output>
+</div>
+<nav id="chapters" aria-label="Chapters"><ol></ol></nav>
+<p id="help">Space or K plays and pauses. Left and Right move one second, with Shift five. [ and ] move by chapter. Home and End jump to the ends.</p>
+</main>
+<script type="application/json" id="demo-data">{{DATA}}</script>
+<script>{{JS}}</script>
+</body>
+</html>

@@ -32,6 +32,8 @@ type Dashboard struct {
 	// the one that goes stale.
 	view    viewport
 	preview dashboardPreviewCache
+	// now is the app's clock, lent before each draw; nil is the wall clock.
+	now func() time.Time
 }
 
 type dashboardPreviewCache struct {
@@ -197,7 +199,7 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 	}
 	body := listArea.Pad(1, 1, 1, 1)
 
-	now := time.Now()
+	now := clockOr(d.now)
 
 	// The window follows the selection, so a fleet wider than the screen
 	// stays navigable: without it the highlight — and the session Enter
