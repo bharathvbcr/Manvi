@@ -84,8 +84,15 @@ test("the macos verdict CI produced is fully expected", () => {
   // (the two legacy timeout tests under ft-efcc471a now run). The
   // two case-fold defect records (ft-8b005379) are gone: the aliasing is refused
   // and their tests run; the one skip that remains is the treefile test that needs
-  // a case-sensitive volume, which APFS is not.
+  // a case-sensitive volume, which APFS is not. Five Linux-only tests join them,
+  // from run 51601266035, the first macOS go-test leg to reach this check since
+  // they were added.
   const skips = [
+    "github.com/bharathvbcr/Manvi/manvi/agent.TestSpendBreakerLinuxXDGSplitAndLegacyFallback",
+    "github.com/bharathvbcr/Manvi/manvi/sandbox.TestBwrapWorkspaceIsolationLive",
+    "github.com/bharathvbcr/Manvi/manvi/sandbox.TestBwrapAbsentGitAdminPathsLive",
+    "github.com/bharathvbcr/Manvi/manvi/sandbox.TestLinuxBwrapNetnsProxyBridgeLive",
+    "github.com/bharathvbcr/Manvi/manvi/ui/tui.TestClipboardHeadlessLinuxSkipsX11AndWayland",
     "github.com/bharathvbcr/Manvi/manvi/ui/input.TestAdvReadBoundaryInsideStartMarkerWithGapPastEscapeDelay",
     "github.com/bharathvbcr/Manvi/manvi/cmd/manvi.TestZAdvUserConfigViaXDGInsideRepo",
     "github.com/bharathvbcr/Manvi/manvi/codingagent.TestInstalledCodexHandshakeWithoutModelTurn",

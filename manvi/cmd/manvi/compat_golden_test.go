@@ -164,6 +164,8 @@ func TestLiveCompanionBinariesVerifyWithoutDCCompat(t *testing.T) {
 		t.Skip("live devmap/dcstore binaries not built; set MANVI_LIVE_DEVMAP_BIN / MANVI_LIVE_DCSTORE_BIN")
 	}
 
+	allowSlowLiveProbes(t)
+
 	// Confirm no dc-compat binary is needed on PATH.
 	t.Setenv("PATH", t.TempDir())
 

@@ -1,0 +1,6 @@
+{
+  "kind": "migration",
+  "consumers": ["cli", "serve", "waylode", "jarvis"],
+  "summary": "The DevCouncil pin moves to a build with DevMap extraction schema 148 and resolution epoch 43. `manvi doctor` reports an older `devmap` as incompatible. A merge queue edge in `manvi serve` can now carry `cycle_break_edge`.",
+  "migration_steps": ["Reinstall `devmap` and the other DevCouncil tools from the pinned commit, then rebuild each repository index with `devmap build --manifest`."]
+}
