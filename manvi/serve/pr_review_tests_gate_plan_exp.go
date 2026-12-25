@@ -36,7 +36,7 @@ func planAffectedTestsGate(root string, changed, reached []string, whole bool) (
 		case testplan.LangPython, testplan.LangTypeScript, testplan.LangSwift:
 			ok = p.project(lang, file, whole)
 		default:
-			p.otherFile(file)
+			ok = p.otherFile(file)
 		}
 		if !ok {
 			unplaced = append(unplaced, file)
@@ -232,8 +232,10 @@ func (p *gatePlan) project(lang, file string, force bool) bool {
 }
 
 // otherFile is for what is not source: a manifest, a fixture, a document. The
-// build or a test may read it, so every project around it runs in full.
-func (p *gatePlan) otherFile(file string) {
+// build or a test may read it, so every project around it runs in full. It is
+// false for source in a language whose tests cannot be run here, because the
+// projects around it passing says nothing about it.
+func (p *gatePlan) otherFile(file string) bool {
 	if dir, ok := nearestFile(p.root, path.Dir(file), "go.mod"); ok {
 		p.packages.all(dir)
 	}
@@ -246,7 +248,14 @@ func (p *gatePlan) otherFile(file string) {
 			break
 		}
 	}
-	p.project(testplan.LangTypeScript, file, true)
+	node := p.project(testplan.LangTypeScript, file, true)
+	switch strings.ToLower(path.Ext(file)) {
+	case ".js", ".jsx", ".mjs", ".cjs", ".vue", ".svelte":
+		return node
+	case ".java", ".kt", ".scala", ".rb", ".php", ".cs", ".ex", ".dart":
+		return false
+	}
+	return true
 }
 
 func sortedNames[V any](m map[string]V) []string {

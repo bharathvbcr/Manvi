@@ -7,12 +7,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 func gateTree(t *testing.T, files map[string]string) string {
@@ -95,6 +98,12 @@ func TestAffectedTestsGatePlansTheChangedUnitAndItsDependents(t *testing.T) {
 			[]string{"fix/x/src/lib.rs"},
 			nil,
 			[]string{".> cargo test --workspace"}, nil,
+		},
+		{
+			"source nobody can test is said not to run", map[string]string{"go.mod": "module m\n", "a.go": "package m\n", "web/package.json": `{"scripts":{"test":"mocha"}}`},
+			[]string{"web/app.js", "Main.java"},
+			nil,
+			[]string{".> go test -count=1 ./..."}, []string{"web/app.js", "Main.java"},
 		},
 		{"a manifest runs the workspace", rust, []string{"crates/alone/Cargo.toml"}, nil, []string{".> cargo test --locked --workspace"}, nil},
 		{"a package, its importers, and tests importing those", gomod, []string{"a/a.go"}, nil, []string{".> go test -count=1 ./a ./b ./c ./cmd", "nested> go test -count=1 ./y"}, nil},
@@ -229,7 +238,7 @@ func TestA(t *testing.T) {
 	if b, err := os.ReadFile("deps/lib.txt"); err != nil || string(b) != "lib" {
 		t.Fatalf("dependencies: %q %v", b, err)
 	}
-	for _, p := range []string{".env", ".git/config", "node_modules/pkg/.env", "/tmp/manvi-aside/0/node_modules/pkg/.env"} {
+	for _, p := range []string{".env", ".git/config", "node_modules/pkg/.env", "/tmp/manvi-aside/node_modules/pkg/.env"} {
 		if b, _ := os.ReadFile(p); len(b) > 0 {
 			t.Fatalf("%s is readable", p)
 		}
@@ -282,7 +291,8 @@ func TestTestsRanNeedsATest(t *testing.T) {
 		want            bool
 	}{
 		{"cargo", "running 0 tests\n\ntest result: ok. 0 passed", false},
-		{"cargo", "running 0 tests\nrunning 1 test\n", true},
+		{"cargo", "running 1 test\ntest result: ok. 0 passed; 0 failed; 1 ignored", false},
+		{"cargo", "test result: ok. 0 passed\n\ntest result: ok. 1 passed; 0 failed", true},
 		{"go", "?   \tm/integ\t[no test files]\n", false},
 		{"go", "ok  \tm/a\t0.004s [no tests to run]\n", false},
 		{"go", "?   \tm/integ\t[no test files]\nok  \tm/a\t0.004s\n", true},
@@ -295,5 +305,62 @@ func TestTestsRanNeedsATest(t *testing.T) {
 		if got := testsRan(tc.program, tc.output); got != tc.want {
 			t.Errorf("%s %q: %v, want %v", tc.program, tc.output, got, tc.want)
 		}
+	}
+}
+
+func TestAffectedTestsGateNotReadyNeedsTheToolsOwnWords(t *testing.T) {
+	t.Parallel()
+	for out, want := range map[string]bool{
+		"error: failed to get `x` as a dependency of package `y`\n\nCaused by:\n  failed to download\n":  true,
+		"error: cannot update the lock file /r/Cargo.lock because --locked was passed to prevent this\n": true,
+		"error[E0308]: mismatched types\n3 |     a.expect(\"failed to get the value\");\n":               false,
+	} {
+		if got := cargoNotReady.MatchString(out); got != want {
+			t.Errorf("cargo %q: %v", out, got)
+		}
+	}
+	if !goNotReady.MatchString("a.go:2:8: mkdir /root/go/pkg/mod/cache/download/example.com: read-only file system") || goNotReady.MatchString("open out/r.txt: read-only file system") {
+		t.Error("go: a missing module is told from a test's own write")
+	}
+}
+
+// The auto-fix case: the files come from a worktree and are shown in place of
+// the checkout, and the command can see neither the worktree nor its secrets.
+func TestAffectedTestsGateRunsAFixWithoutShowingItsWorktree(t *testing.T) {
+	if sandbox.ProbeHostContainment(t.Context()).Backend != sandbox.ContainmentBackendBwrap {
+		t.Log("NOT COVERED: bubblewrap cannot start here")
+		return
+	}
+	base, err := os.MkdirTemp(".", "atg-fix-") // not under /tmp, which the sandbox hides anyway
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	base, err = filepath.Abs(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repo, wt := filepath.Join(base, "repo"), filepath.Join(base, "wt")
+	files := map[string]string{"go.mod": "module m\n\ngo 1.21\n", "a.go": "package m\n\nconst V = 1\n", ".env": "TOKEN=x", "gone/x.txt": "x", "z.txt": "",
+		"a_test.go": "package m\n\nimport (\"os\"; \"testing\")\n\nfunc TestV(t *testing.T) {\n\tif V != 2 { t.Fatal(V) }\n\tif _, err := os.ReadFile(" + strconv.Quote(filepath.Join(wt, ".env")) + "); err == nil { t.Fatal(\"read the secret\") }\n}\n"}
+	for name, text := range files {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(repo, name)), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, name), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A", "-f"}, {"-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"}, {"worktree", "add", "-q", "--detach", wt}} {
+		if out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	if err := errors.Join(os.WriteFile(filepath.Join(wt, "a.go"), []byte("package m\n\nconst V = 2\n"), 0o600),
+		os.RemoveAll(filepath.Join(wt, "gone")), os.WriteFile(filepath.Join(wt, "gone"), nil, 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	if res := affectedTestsGateRunner(wt, repo)(t.Context(), wt, []string{"go", "test", "-count=1", "."}, 4*time.Minute); res.ExitCode != 0 || res.Err != nil {
+		t.Fatalf("exit %d (%v): %s", res.ExitCode, res.Err, res.Output)
 	}
 }

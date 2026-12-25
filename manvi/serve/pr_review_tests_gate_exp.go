@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -57,6 +58,7 @@ func affectedTestsGateBuildEnv() []string {
 		"GOCACHE=" + affectedTestsGateScratch + "/go-build",
 		"CARGO_TARGET_DIR=" + affectedTestsGateScratch + "/target",
 		"CARGO_INCREMENTAL=0",
+		"TMPDIR=/tmp", "TMP=/tmp", "TEMP=/tmp", // the host's may not be writable here
 		"CARGO_PROFILE_DEV_DEBUG=0", // the directory is memory-backed
 	}
 }
@@ -100,13 +102,27 @@ var (
 	errNoTestRan = errors.New("the command ran no test")
 
 	ansiCodes     = regexp.MustCompile("\x1b\\[[0-9;]*m")
-	ranCargo      = regexp.MustCompile(`(?m)^running [1-9]\d* tests?`)
+	ranCargo      = regexp.MustCompile(`(?m)^test result: ok\. [1-9]\d* passed`)
 	ranGo         = regexp.MustCompile(`(?m)^ok\s+\S+\s+[\d.]+s(?:\s+coverage: .*)?\s*$`)
 	ranPytest     = regexp.MustCompile(`(?m)\b[1-9]\d* passed\b`)
 	ranNode       = regexp.MustCompile(`(?m)^\s*Tests:?\s.*\b[1-9]\d* passed|^(?:#|ℹ) pass [1-9]`)
-	cargoNotReady = regexp.MustCompile(`(?m)failed to (?:download|get|fetch|load source)|[Cc]ould not resolve host|because --locked was passed|attempting to make an HTTP request, but --offline`)
-	goNotReady    = regexp.MustCompile(`(?m)module lookup disabled|\.lock: read-only file system|dial tcp|no such host`)
+	cargoNotReady = regexp.MustCompile(`(?m)^(?:error: | +)[^|\n]*(?:failed to (?:download|get|fetch|load source)|[Cc]ould not resolve host|--locked was passed|attempting to make an HTTP request, but --offline)`)
+	goNotReady    = regexp.MustCompile(`(?m)module lookup disabled|/mod/\S*: read-only file system|dial tcp|no such host`)
 )
+
+// runsTests reports whether a command is a test runner's. A required check may
+// be any other program, whose exit status is all there is to read.
+func runsTests(program string, argv []string) bool {
+	switch program {
+	case "cargo", "go":
+		return len(argv) > 1 && argv[1] == "test"
+	case "node":
+		return slices.Contains(argv, "--test")
+	case "sh":
+		return slices.Contains(argv, affectedTestsGateLocalBin)
+	}
+	return program == "pytest"
+}
 
 // testsRan reports whether the output of a command that exited 0 shows a test.
 func testsRan(program, output string) bool {
@@ -200,12 +216,18 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 		cmd.Dir = at
 		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), affectedTestsGateBuildEnv()...)
 		archive, writer := io.Pipe()
-		go func() { writer.CloseWithError(writeCopyArchive(writer, root, names)) }()
+		copied := make(chan error, 1)
+		go func() {
+			err := writeCopyArchive(writer, root, names)
+			writer.CloseWithError(err)
+			copied <- err
+		}()
 		cmd.Stdin = archive
 		var buf bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &buf, &buf
 		err, timedOut := proc.RunBounded(runCtx, cmd.Run)
 		_ = archive.Close()
+		copyErr := <-copied
 		output := buf.String()
 		res := PRVerifyCmdResult{Output: truncateReviewText(output, maxPRVerifyOutputExcerpt), DurationMS: time.Since(start).Milliseconds(), TimedOut: timedOut, Err: err}
 		program := strings.TrimSuffix(filepath.Base(argv[0]), ".exe")
@@ -216,6 +238,8 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 			}
 		}
 		switch {
+		case copyErr != nil && !errors.Is(copyErr, io.ErrClosedPipe): // tar takes a stream cut between two files for a whole one
+			res.ExitCode, res.Err = -1, copyErr
 		case res.ExitCode == affectedTestsGateCopyFailed:
 			res.ExitCode, res.Err = -1, fmt.Errorf("the tests could not be started: %s", res.Output)
 		case program == "pytest" && res.ExitCode == 5: // pytest's own status for "no tests collected"
@@ -224,7 +248,7 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 			res.ExitCode, res.Err = -1, errors.New("a module's dependencies are not installed, and the sandbox has no network")
 		case program == "cargo" && res.ExitCode == 101 && cargoNotReady.MatchString(output) && !strings.Contains(output, "test result: "):
 			res.ExitCode, res.Err = -1, errors.New("the dependencies are not installed or not locked, and the sandbox has no network")
-		case res.ExitCode == 0 && err == nil && !testsRan(program, output):
+		case res.ExitCode == 0 && err == nil && runsTests(program, argv) && !testsRan(program, output):
 			res.ExitCode, res.Err = -1, errNoTestRan
 		}
 		return res
@@ -249,7 +273,7 @@ func writeCopyArchive(w io.Writer, root string, names []string) error {
 	out := tar.NewWriter(w)
 	add := func(name string) error {
 		info, err := dir.Lstat(name)
-		if errors.Is(err, fs.ErrNotExist) {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			return nil // tracked, and deleted by the change
 		}
 		if err != nil {
@@ -296,10 +320,15 @@ func writeCopyArchive(w io.Writer, root string, names []string) error {
 // ignores there, which is where dependencies are installed. Links are never
 // bound, since one could point at something the sandbox masks.
 func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.PrivateCopy, error) {
-	files, err := scanGit(ctx, root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	files, err := scanGit(ctx, root, "ls-files", "-z", "--cached", "--recurse-submodules")
 	if err != nil {
 		return nil, nil, err
 	}
+	untracked, err := scanGit(ctx, root, "ls-files", "-z", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, nil, err
+	}
+	files = append(files, untracked...)
 	ignored, err := scanGit(ctx, at, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
 	if err != nil {
 		return nil, nil, err
@@ -322,10 +351,16 @@ func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.P
 		if rel == "" || seen[rel] || secret(rel) || strings.HasPrefix(rel, ".devmap/") {
 			continue
 		}
+		if _, err := os.Lstat(filepath.Join(at, filepath.FromSlash(rel), ".git")); err == nil && root != at {
+			return nil, nil, fmt.Errorf("the submodule %s is not checked out beside the patch", rel)
+		}
 		seen[rel] = true
 		names = append(names, rel)
 	}
 	out := &sandbox.PrivateCopy{}
+	if root != at {
+		out.Hide = []string{root}
+	}
 	for rel := range strings.SplitSeq(".git\x00"+string(ignored), "\x00") {
 		rel = strings.TrimSuffix(rel, "/")
 		switch path.Base(rel) {
@@ -392,13 +427,21 @@ func (m *PRReviewModule) verifyAutoFixTestsGate(ctx context.Context, checkout, w
 		}
 		runner = affectedTestsGateRunner(wtDir, checkout)
 	}
+	var refused, undecided error
 	for _, tc := range runAffectedTestsGate(ctx, wtDir, changed, reached, true, runner) {
 		notes = append(notes, fmt.Sprintf("%s:%s", tc.Name, tc.Status))
-		if tc.Status != PRCheckPassed {
-			return strings.Join(notes, ", "), fmt.Errorf("affected test check %s %s: %s", tc.Name, tc.Status, tc.Reason)
+		why := fmt.Errorf("affected test check %s %s: %s", tc.Name, tc.Status, tc.Reason)
+		switch {
+		case tc.Status == PRCheckFailed && refused == nil:
+			refused = why
+		case tc.Status != PRCheckPassed && tc.Status != PRCheckFailed && undecided == nil:
+			undecided = why
 		}
 	}
-	return strings.Join(notes, ", "), nil
+	if refused == nil {
+		refused = undecided
+	}
+	return strings.Join(notes, ", "), refused
 }
 
 // prChangedPaths lists the files that differ between two commits.

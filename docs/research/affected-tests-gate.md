@@ -199,7 +199,14 @@ The hypotheses, limits, seed and repositories are unchanged.
 - An auto-fix check that says it could not decide (`degraded`, `incomplete`,
   `unavailable`, `unverified`) counts as undecided, as `not_run` already did. A red
   that no test caused is counted apart.
-- The analysis refuses to adopt when any change has no verdict.
+- The analysis refuses to adopt when any change has no verdict, or any planned
+  change no truth.
+- A gate is not usable when it is undecided on more than 20% of all broken changes,
+  reverts included, or of the harmless ones. The rule said "broken", and the code
+  had counted only mutants.
+- A harmless change whose first run failed and second passed counts towards the
+  void rule.
+- An auto-fix that an earlier check stopped is charged for no test files.
 - `hono` is left out of the prototype's tuning run. It is red on its unchanged tree
   here, and its hanging `workerd` tests made one change take up to half an hour.
 - `flagged_open` (Manvi with DevCouncil's `DEVMAP_EXP_TEST_SELECTION=1`) is
@@ -223,7 +230,7 @@ Designed on the tuning repositories and committed before any gate ran on a
 held-out change. It is off unless `MANVI_EXP_AFFECTED_TESTS_GATE=1`.
 
 *What runs.* A changed Rust or Go file selects its crate or package and everything
-that depends on it, read from the manifests and import lines without running
+in its workspace that depends on it, read from the manifests and import lines without running
 anything, plus whatever DevMap reached. In Go this crosses into other modules of
 the checkout that build against the changed one. A crate its workspace excludes
 runs by itself, and one the reader cannot place runs the whole workspace. A changed
@@ -242,7 +249,8 @@ editable installs resolve. `cargo` keeps its own name instead of being resolved 
 `rustup`. Without bubblewrap the check is reported as not run.
 
 *What nothing means.* A command that exits 0 passes only if its output shows that a
-test ran. No planned command, no test run, or dependencies that are not installed is
+test ran. An error while copying the files,
+no planned command, no test run, or dependencies that are not installed is
 `not_run`. A fix is verified only when every planned command ran a test and passed.
 
 **Security impact, for the owner to review before any adoption.** The network stays
@@ -259,7 +267,8 @@ denied, Unix sockets stay denied, and no host path becomes writable. What change
   on the file it resolves to, that it lies outside the checkout.
 - `/bin/sh` and `tar` run inside the sandbox before the command, and the names of
   the files to copy come from `git ls-files` on the host.
-- `USER` and `XDG_RUNTIME_DIR` are set.
+- `USER`, `XDG_RUNTIME_DIR` and `TMPDIR` are set.
+- When an auto-fix is checked, its worktree on the host is hidden from the command.
 
 A second review, on tuning repositories and toy projects, found errors in the first
 version, all fixed before the version that is scored. They included planned commands
@@ -274,3 +283,16 @@ A crate that builds only with features another member turns on fails when it is
 tested without that member, and a crate name shared with a dependency is ambiguous
 to cargo. A Go module of the checkout whose dependencies are not installed leaves
 the check undecided.
+
+Known limits, shown on toy projects by a third review, before the version that is
+scored:
+
+- A Rust crate outside the changed crate's workspace that uses it by path is not
+  tested, so a break there passes. Go does follow such uses.
+- A file the sandbox withholds as a secret is missing for the tests too. A suite
+  that reads a tracked `*.key` or `*.pem` fixture is red, and the reason does not
+  name the file.
+- What git ignores is shown read-only. A test that rewrites an ignored file left by
+  an earlier run fails.
+- Go packages whose every test skipped, and Node files without a test, count as
+  tested, because the default output does not tell.

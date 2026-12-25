@@ -558,10 +558,10 @@ type GitBoundary struct {
 	PointerFile  bool
 }
 
-// PrivateCopyAside is where the i-th Aside directory appears. Its last element
-// is kept, because tools look for a directory called node_modules.
+// PrivateCopyAside is where the i-th Aside directory appears. Its place in the
+// checkout is kept, because Node looks for node_modules in every parent.
 func (c *PrivateCopy) PrivateCopyAside(i int) string {
-	return fmt.Sprintf("/tmp/manvi-aside/%d/%s", i, filepath.Base(c.Aside[i]))
+	return filepath.Join("/tmp/manvi-aside", filepath.FromSlash(c.Aside[i]))
 }
 
 // shownAt is where a path under WorktreeRoot appears inside the sandbox, so that
@@ -587,6 +587,9 @@ type PrivateCopy struct {
 	// PrivateCopyAside(i) instead, for a tool that must be able to add entries
 	// to the directory itself.
 	Aside []string
+	// Hide lists absolute directories the command must not see at all, such as
+	// the place the copied files come from.
+	Hide []string
 }
 
 // WorkspaceSpec configures OS-level workspace containment for sandbox-less
@@ -1299,6 +1302,9 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 		}
 	}
 	if spec.ReadOnly && spec.PrivateCopy != nil {
+		for _, dir := range spec.PrivateCopy.Hide {
+			args = append(args, "--tmpfs", dir)
+		}
 		args = append(args, "--tmpfs", spec.WorktreeRoot)
 		for _, rel := range spec.PrivateCopy.Keep {
 			kept := filepath.Join(spec.WorktreeRoot, filepath.FromSlash(rel))

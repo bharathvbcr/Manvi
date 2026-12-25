@@ -45,11 +45,13 @@ class Share:
                 return set(self.tests)
             names = {argv[i + 1] for i, a in enumerate(argv) if a == "-p"}
             return {t for t in self.tests if self.owner[t] in names}
+        valued = ("--project", "--exclude", "--config", "--root", "-p")
+        argv = [a for i, a in enumerate(argv) if i == 0 or argv[i - 1] not in valued or self.lang == "go"]
         args = [a for a in argv[2 if self.lang == "go" else 1:] if not a.startswith("-") and a != "no:cacheprovider"]
         here = pathlib.PurePosixPath(cwd)
         if self.lang == "go":
             if "./..." in args:
-                return set(self.tests)
+                return {t for t in self.tests if here in pathlib.PurePosixPath(t).parents}
             dirs = {str(here / a) if a.startswith(".") else (a[len(self.module):].strip("/") or ".") for a in args}
             return {t for t in self.tests if str(pathlib.PurePosixPath(t).parent) in dirs}
         paths = [str(here / a) for a in args if a not in ("--no-install", "vitest", "run")]
@@ -82,6 +84,21 @@ def red_anyway(got, arm):
     return bool(red) and set(red) <= set((got["on_clean"] or {}).get("red", []))
 
 
+def reached_tests(got):
+    """An auto-fix check that an earlier check stopped ran no test."""
+    return got["fix"] == "pass" or got["fix_error"].startswith("affected test check")
+
+
+def no_test_red(got):
+    return got["fix"] == "fail" and not any(c["arm"] == "fix" and c["exit"] > 0 for c in got["runs"])
+
+
+def usable(rows, gate):
+    """Undecided on at most 20% of broken (mutants and reverts) and of harmless changes."""
+    part = [line(gate, [r for r in rows if r["executed"] and r["broken"] == b], False) for b in (True, False)]
+    return all(p and p["undecided_rate"] <= .20 for p in part)
+
+
 def load(repo):
     data, root = replay.WORK / "data" / repo["name"], replay.WORK / "repos" / repo["name"]
     ran = json.loads((data / "clean.json").read_text())["runs"][0]["files"]
@@ -90,7 +107,7 @@ def load(repo):
     gate_root = replay.WORK / "copies" / f"{repo['name']}-gate"
     bad = {}
     if (data / "clean-commands.jsonl").exists():
-        bad = {r["key"]: r["exit"] != 0 for r in map(json.loads, (data / "clean-commands.jsonl").read_text().splitlines())}
+        bad = {r["key"]: r["exit"] > 0 for r in map(json.loads, (data / "clean-commands.jsonl").read_text().splitlines())}
     rows, group = [], together([json.loads(line) for line in (data / "gates.jsonl").read_text().splitlines()])
     path, proto = data / "prototype.jsonl", {}
     if path.exists():
@@ -99,7 +116,7 @@ def load(repo):
         r = {"id": x["id"], "repo": repo["name"], "kind": x["kind"], "how": x.get("how"), "broken": x["broken"], "executed": x["executed"],
              "cluster": group[x["id"]], "paths": x["paths"], "v": {}, "share": {}, "ms": {}, "empty": not x["manvi"]["paths"], "complete": x["manvi"]["complete"],
              "over_cap": len(x["manvi"]["paths"]) > SHIPPED_CAP}
-        red = {replay.command_key(c, gate_root): bad.get(replay.command_key(c, gate_root)) for c in x["runs"] if c["exit"]}
+        red = {replay.command_key(c, gate_root): bad.get(replay.command_key(c, gate_root)) for c in x["runs"] if c["exit"] > 0}
         r["red_when_clean"] = sorted(k for k, v in red.items() if v)
         r["unchecked"] = sorted(k for k, v in red.items() if v is None)
         m, f = x["manvi"], x["manvi_flagged"]
@@ -118,9 +135,9 @@ def load(repo):
                 return bool(hit) and all(red[k] for k in hit)
 
             r["hollow"] = {"tests_open": real(m["commands"], m["dirs"]), "flagged_open": real(f["commands"], f["dirs"]), "package": real(x["package"]["commands"], ["."])}
-            r["hollow"]["fix_open"] = r["hollow"]["tests_open"]
+            r["hollow"]["fix_open"] = r["hollow"]["tests_open"] and reached_tests(m["open"])
             r["hollow"].update(tests_sandboxed=red_anyway(m["sandboxed"], "tests"), fix_sandboxed=red_anyway(m["sandboxed"], "fix"))
-            r["no_test_red"] = m["sandboxed"]["fix"] == "fail" and not any(c["arm"] == "fix" and c["exit"] > 0 for c in m["sandboxed"]["runs"])
+            r["no_test_red"] = {"fix_open": m["open"]["fix"] == "fail" and not reached_tests(m["open"]), "fix_sandboxed": no_test_red(m["sandboxed"])}
             again = m["sandboxed"].get("again") or {}
             r["once"] = {"tests_sandboxed": again.get("tests", "fail") != "fail", "fix_sandboxed": again.get("fix", "fail") != "fail"}
             r["flaky_open"] = sum(c["exit"] != 0 and c.get("again") == 0 for c in x["runs"])
@@ -128,7 +145,7 @@ def load(repo):
                 r["hollow"]["dctestselect"] = real(x["dctestselect"]["commands"], ["."] * len(x["dctestselect"]["commands"]))
         if share:
             r["share"].update(tests_open=share.of(m["commands"], m["dirs"]), flagged_open=share.of(f["commands"], f["dirs"]), package=share.of(x["package"]["commands"], ["."]), full=1.0)
-            r["share"].update(tests_sandboxed=r["share"]["tests_open"], fix_open=r["share"]["tests_open"], fix_sandboxed=r["share"]["tests_open"], fix_default=0.0, fix_serve=0.0)
+            r["share"].update(tests_sandboxed=r["share"]["tests_open"], **{f"fix_{a}": r["share"]["tests_open"] if x["executed"] and reached_tests(m[a]) else 0.0 for a in ("open", "sandboxed")}, fix_default=0.0, fix_serve=0.0)
             if "dctestselect" in x:
                 r["share"]["dctestselect"] = share.of(x["dctestselect"]["commands"], ["."] * len(x["dctestselect"]["commands"]))
         if x["id"] in proto:
@@ -141,7 +158,7 @@ def load(repo):
                 r["once"][name] = again.get(arm, "fail") != "fail"
                 if share:
                     r["share"][name] = share.of(new[arm]["commands"], new[arm]["dirs"])
-            r["ms"]["tests_prototype"] = got["ms"]
+            r["ms"]["tests_prototype"], r["no_test_red"]["fix_prototype"] = got["ms"], no_test_red(got)
         r["dct_full"] = x.get("dctestselect", {}).get("full")
         rows.append(r)
     return rows
@@ -219,16 +236,16 @@ def judge(rows):
         if not b or not h:
             continue
         per = {n: line(g, [r for r in harmless if r["repo"] == n], False) for n in sorted({r["repo"] for r in harmless})}
-        usable = max(b["undecided_rate"], h["undecided_rate"]) <= .20
+        fit = usable(rows, g)
         always_red = [n for n, x in per.items() if x and x["fail_rate"] > .5]
         h1 = "refuted" if b["pass_rate"] > .05 else "no credit" if h["fail_rate"] > .5 else "unresolved" if b["pass_ci"][1] > .05 else "supported"
         h2 = "refuted" if h["fail_rate"] > .02 else "unresolved" if h["fail_ci"][1] > .02 else "supported"
         mine = [r for r in mutants if g in r["v"]]
         p = line("package", mine)
-        h3 = "n/a" if g in ("fix_serve",) else "refuted" if p["pass_rate"] <= b["pass_rate"] and p["share"] <= b["share"] else "not claimed" if not usable or h1 == "no credit" else "supported"
-        out[g] = {"usable": usable, "red_on_most_harmless_changes_in": always_red, "H1": h1, "H2": h2, "H3": h3,
+        h3 = "n/a" if g in ("fix_serve",) else "refuted" if p["pass_rate"] <= b["pass_rate"] and p["share"] <= b["share"] else "not claimed" if not fit or h1 == "no credit" else "supported"
+        out[g] = {"usable": fit, "red_on_most_harmless_changes_in": always_red, "H1": h1, "H2": h2, "H3": h3,
                   "package_on_the_same_changes": {k: p[k] for k in ("n", "pass_rate", "caught_rate", "share", "median_s")}}
-        print(f"{g:16} usable={usable!s:5} H1={h1:10} H2={h2:10} H3={h3:11} package on the same {p['n']}: passed {100 * p['pass_rate']:.1f}% share {p['share']:.2f}"
+        print(f"{g:16} usable={fit!s:5} H1={h1:10} H2={h2:10} H3={h3:11} package on the same {p['n']}: passed {100 * p['pass_rate']:.1f}% share {p['share']:.2f}"
               f" (gate {100 * b['pass_rate']:.1f}%, {b['share']:.2f})  red on most harmless changes in: {always_red or '-'}")
     return out
 
@@ -239,6 +256,10 @@ def missing(repos):
     for repo in repos:
         data = replay.WORK / "data" / repo["name"]
         want = replay.expected(repo) if (data / "harmless-truth.jsonl").exists() else {"(harmless changes not run)"}
+        planned = {f["id"] for name in ("faults", "harmless") if (data / f"{name}.json").exists() for f in json.loads((data / f"{name}.json").read_text())}
+        known = {json.loads(line)["id"] for p in [*data.glob("truth-*.jsonl"), *data.glob("harmless-truth.jsonl")] for line in p.read_text().splitlines()}
+        if planned - known:
+            out[f"{repo['name']} truth"] = sorted(planned - known)
         for name in ("gates", "prototype"):
             path = data / f"{name}.jsonl"
             have = {json.loads(line)["id"] for line in path.read_text().splitlines()} if path.exists() else set()
@@ -256,7 +277,8 @@ def adoption(rows, gaps):
         if not (m and h):
             continue
         parts = {"missed at most 5%": m["pass_rate"] <= .05, "false alarms at most 2%": h["fail_rate"] <= .02,
-                 "undecided at most 20%": max(m["undecided_rate"], h["undecided_rate"]) <= .20, "reverts do not contradict": r is not None and (r["pass_rate"] <= .05 or r["pass_ci"][0] <= .05), "every change has a verdict": not gaps}
+                 "undecided at most 20%": max(m["undecided_rate"], h["undecided_rate"]) <= .20 and usable(rows, g),
+                 "reverts do not contradict": r is not None and (r["pass_rate"] <= .05 or r["pass_ci"][0] <= .05), "every change has a verdict": not gaps}
         out[g] = dict(parts, adopt=all(parts.values()))
         print(g, out[g])
     return out
@@ -272,6 +294,9 @@ def truth_quality(repos):
         rows = [r for r in rows if r["id"] in ids]
         first = [r for r in rows if r["failing_tests"] or r["unconfirmed_tests"] or r["status"].startswith("unconfirmable")]
         lost = [r for r in first if not r["failing_tests"]]
+        path = data / "harmless-truth.jsonl"
+        again = [r for r in map(json.loads, path.read_text().splitlines()) if r["reruns"]] if path.exists() else []
+        first, lost = first + again, lost + [r for r in again if r["harmless"]]
         out[repo["name"]] = {"changes_failing_first": len(first), "none_repeated": len(lost), "tests_first": sum(r["failing_tests"] + r["unconfirmed_tests"] for r in rows),
                              "tests_not_repeated": sum(r["unconfirmed_tests"] for r in rows), "placebo_failing": sum(r["kind"] == "placebo" and bool(r["failing_files"]) for r in rows),
                              "status": dict(collections.Counter("usable" if r["status"] == "ok" and r["failing_files"] else "no failing test" if r["status"] == "ok" else r["status"]
@@ -312,7 +337,7 @@ def main():
     planned = [r for r in rows if r["broken"]]
     print("\nbroken changes with an empty Manvi list:", sum(r["empty"] for r in planned), "of", len(planned), "| over the path cap:", sum(r["over_cap"] for r in planned),
           "| blast complete:", sum(r["complete"] for r in planned), "| dctestselect sent to the full suite:", sum(bool(r["dct_full"]) for r in planned), "of",
-          sum(r["dct_full"] is not None for r in planned), "| sandboxed fixes red without a red test:", sum(bool(r.get("no_test_red")) for r in rows), "| red commands not checked on the clean tree:", sum(bool(r["unchecked"]) for r in rows),
+          sum(r["dct_full"] is not None for r in planned), "| fixes red without a red test:", {g: sum(r.get("no_test_red", {}).get(g, False) for r in rows) for g in ("fix_open", "fix_sandboxed", "fix_prototype")}, "| red commands not checked on the clean tree:", sum(bool(r["unchecked"]) for r in rows),
           "| open failures on harmless changes that did not repeat:", sum(r.get("flaky_open", 0) for r in rows if not r["broken"]))
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps({"summary": out, "rows": rows}, indent=1))

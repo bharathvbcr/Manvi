@@ -286,6 +286,8 @@ def fix_verdict(verified, error, summary):
     in the summary, depending on the check."""
     if verified:
         return "pass"
+    if re.match(r"affected test check \S+ failed: |devmap preview .* detected \d+ broken call", error):
+        return "fail"      # whatever another check says it could not decide
     said = f"{error} {summary}"
     return "undecided" if any(w in said for w in ("not_run", "disabled", "degraded", "incomplete", "unavailable", "unverified")) else "fail"
 
