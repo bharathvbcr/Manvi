@@ -18,6 +18,24 @@ func fullThinkLinesReference(text string, th Theme, width int) []render.Line {
 	return lines
 }
 
+// liveThinkLinesReference is the same for a live thought, which past the cap is
+// drawn from where the tab's window starts.
+func liveThinkLinesReference(t *testing.T, ins *Inspector, text string, th Theme, width int) []render.Line {
+	t.Helper()
+	start := ins.cache.thinkStart
+	if _, rest := capRendered(text); (rest != "") != (start > 0) {
+		t.Fatalf("%d bytes are drawn from byte %d", len(text), start)
+	}
+	if _, rest := capRendered(text[start:]); rest != "" {
+		t.Fatalf("%d bytes are drawn from byte %d, which is over the cap", len(text), start)
+	}
+	lines := renderReasoningMarkdown(text[start:], th, width, th.Muted().With(render.Italic))
+	if start > 0 {
+		lines = append(render.WrapText(earlierMarker(text[:start]), width, th.Subtle()), lines...)
+	}
+	return lines
+}
+
 func assertRenderLinesEqual(t *testing.T, label string, got, want []render.Line) {
 	t.Helper()
 	if len(got) != len(want) {
@@ -86,7 +104,7 @@ func TestIncrementalThinkWrapParity(t *testing.T) {
 		for i := 0; i < 18; i++ {                  // 72,000 bytes > 64 KiB
 			e.Body.WriteString(chunk)
 			got := ins.cachedThinkLines(e, th, 40)
-			want := fullThinkLinesReference(e.text(), th, 40)
+			want := liveThinkLinesReference(t, ins, e.text(), th, 40)
 			assertRenderLinesEqual(t, "single-line chunk "+itoa(i), got, want)
 		}
 	})
@@ -103,7 +121,7 @@ func TestIncrementalThinkWrapParity(t *testing.T) {
 				e.Body.WriteByte('\n')
 			}
 			got := ins.cachedThinkLines(e, th, 28)
-			want := fullThinkLinesReference(e.text(), th, 28)
+			want := liveThinkLinesReference(t, ins, e.text(), th, 28)
 			assertRenderLinesEqual(t, "unicode step "+itoa(i), got, want)
 		}
 	})
@@ -117,23 +135,23 @@ func TestIncrementalThinkWrapParity(t *testing.T) {
 			e.Body.WriteString("L" + itoa(i) + "\n")
 		}
 		got := ins.cachedThinkLines(e, th, 32)
-		assertRenderLinesEqual(t, "before 2000th newline", got, fullThinkLinesReference(e.text(), th, 32))
+		assertRenderLinesEqual(t, "before 2000th newline", got, liveThinkLinesReference(t, ins, e.text(), th, 32))
 
 		// Add the 2000th line ending with the 2000th newline (cut == len(text)-1 special case).
 		e.Body.WriteString("L1999\n")
 		got = ins.cachedThinkLines(e, th, 32)
-		assertRenderLinesEqual(t, "at 2000th newline", got, fullThinkLinesReference(e.text(), th, 32))
+		assertRenderLinesEqual(t, "at 2000th newline", got, liveThinkLinesReference(t, ins, e.text(), th, 32))
 
-		// Adding one more byte causes capRendered's shown to drop the trailing newline
-		// and emit an omission marker; prefix cache must invalidate cleanly.
+		// Adding one more byte moves the window off the head of the text and puts
+		// a marker there; prefix cache must invalidate cleanly.
 		e.Body.WriteString("overflow-line")
 		got = ins.cachedThinkLines(e, th, 32)
-		assertRenderLinesEqual(t, "after 2000th newline overflow", got, fullThinkLinesReference(e.text(), th, 32))
+		assertRenderLinesEqual(t, "after 2000th newline overflow", got, liveThinkLinesReference(t, ins, e.text(), th, 32))
 
-		// Further deltas past the cap update only the omission marker.
+		// Further deltas past the cap extend the window.
 		e.Body.WriteString("\nanother overflow line\n")
 		got = ins.cachedThinkLines(e, th, 32)
-		assertRenderLinesEqual(t, "further overflow", got, fullThinkLinesReference(e.text(), th, 32))
+		assertRenderLinesEqual(t, "further overflow", got, liveThinkLinesReference(t, ins, e.text(), th, 32))
 	})
 
 	t.Run("markdown_blocks_and_fences_streaming_parity", func(t *testing.T) {

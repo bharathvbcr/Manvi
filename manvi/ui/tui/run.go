@@ -157,6 +157,9 @@ func (r *Runner) Approver(sessionID string) ui.Approver {
 	return &Approver{SessionID: sessionID, Actions: r.actions, Done: r.done}
 }
 
+// Stopped is closed when the run ends and nothing reads actions any more.
+func (r *Runner) Stopped() <-chan struct{} { return r.done }
+
 // Send injects an action from outside the loop.
 func (r *Runner) Send(a Action) { r.post(a) }
 
@@ -613,7 +616,10 @@ func (r *Runner) apply(ctx context.Context, act Action) {
 		r.loopPost(ActionSetDraft{SessionID: t.SessionID, Text: clean})
 		return
 	case ActionApprovalRequest:
-		if !r.focused && !r.ttyPaused {
+		// A parked request no view can show yet is sent again: say it once, when
+		// there is a card to answer.
+		shown := t.Unanswered == nil || (r.app != nil && r.app.viewByID(t.SessionID) != nil)
+		if shown && !r.focused && !r.ttyPaused {
 			r.term.Notify("MANVI: Approval Required", t.Request.Rule+" ("+t.Request.SubjectLabel()+")")
 		}
 	case ActionTurnEnded:
@@ -650,10 +656,25 @@ func cleanAction(act Action, clean func(string) string) Action {
 		t.Request = ui.CleanRequest(t.Request, clean)
 		return t
 
+	case ActionDaemonSync:
+		// Prompts and errors out of the store: a wake-up's error quotes
+		// whatever the provider or a command said.
+		sessions := make([]DaemonSessionSummary, len(t.Sessions))
+		for i, s := range t.Sessions {
+			s.Prompt, s.LastError = clean(s.Prompt), clean(s.LastError)
+			sessions[i] = s
+		}
+		t.Sessions = sessions
+		return t
+
 	case ActionNotice:
 		// Captured stderr arrives this way, which means a subprocess's own
 		// output — not the harness's — is in Text.
 		t.Text = clean(t.Text)
+		return t
+
+	case ActionToolArguments:
+		t.Tool = clean(t.Tool)
 		return t
 
 	case ActionSessionAdded:
@@ -927,6 +948,12 @@ func (r *Runner) runEffect(ctx context.Context, e Effect) {
 		// The channel is buffered by the sender, so this never blocks the loop.
 		select {
 		case t.Reply <- t.Decision:
+		default:
+		}
+
+	case EffectLeaveParked:
+		select {
+		case t.Unanswered <- struct{}{}:
 		default:
 		}
 

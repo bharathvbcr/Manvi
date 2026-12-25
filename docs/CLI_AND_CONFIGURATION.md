@@ -393,11 +393,11 @@ A finished review is submitted for up to 3 minutes, over at most 8 attempts, whi
 | Variable | Effect |
 |---|---|
 | `MANVI_FX` | `off`, `0`, `false`, `no` or `disabled` turns ambient animation off. Anything else leaves it on. |
-| `MANVI_SERVE_SOCKET` | Override the default unix-socket path (`<state-dir>/serve.sock`) that `manvi tui` dials (and auto-spawns `manvi serve --listen` on) for scheduled session resumption and parked-approval sync. |
+| `MANVI_SERVE_SOCKET` | Override the default unix-socket path (`<state-dir>/serve.sock`) that `manvi tui` dials (and auto-spawns `manvi serve --listen` on) for scheduled session resumption and parked-approval sync. A daemon started this way writes its stderr to `<state-dir>/serve.log`, emptied at each start. |
 | `MANVI_TERM_TITLE` | `off` (or `0`, `false`, `no`, `disabled`) keeps the one static tab title, `manvi`. `on` (or `1`, `true`, `yes`, `enabled`) lets the title follow the run even where it is held back by default. Unset, `manvi tui` changes the title when the agent's state changes (thinking, running a tool, needs approval, no progress, failed, done) and puts the plain title back on exit and on suspend. The title leads with the mark, `▞▚▞▚`, or the letter `M` where block characters are not used, then the state, then the session; nothing in it animates. It stays static inside GNU screen (`STY` set), on the Linux console (`TERM=linux`) and when `TERM` is `dumb` or empty. |
 | `MANVI_TERM_PROGRESS` | `on` sends the terminal's progress indicator (OSC 9;4) to any terminal, `off` to none. Unset, it is sent only to terminals known to draw it: Windows Terminal (`WT_SESSION` set), ConEmu (`ConEmuANSI=ON`) and Ghostty 1.2.0 or later (`TERM_PROGRAM=ghostty` with `TERM_PROGRAM_VERSION`), and never inside tmux (`TMUX` set) or GNU screen. Other terminals draw it too; some read the same sequence as "post a notification", which is why they are not on by default. The indicator is indeterminate while a turn runs, paused while one waits for approval or has made no progress for 30 seconds, an error after a failed turn, and cleared otherwise. It is never a percentage. |
 | `MANVI_GRAPHICS` | `kitty` or `iterm2` (or `iterm`) selects that inline image protocol. `none`, `off`, `false`, `0` or `halfblock` turns native graphics off. Unset or anything else, the terminal is detected. `NO_COLOR` outranks it. |
-| `MANVI_GRAPHICS_PASSTHROUGH` | `1`, `true`, `on` or `yes` allows native graphics inside tmux or GNU screen, which otherwise turn them off. |
+| `MANVI_GRAPHICS_PASSTHROUGH` | `1`, `true`, `on` or `yes` allows native graphics inside tmux or GNU screen, which otherwise turn them off. The sequences are sent as they are, not wrapped for a multiplexer, so tmux drops them and pictures stay in half-blocks. |
 | `NO_COLOR` | Any value, set at all, turns colour off. It outranks every capability check. |
 | `TERM` | `dumb` or empty turns colour off; a name containing `256`, `truecolor` or `direct` selects the colour depth. |
 | `COLORFGBG` | The `fg;bg` colour pair some terminals export (for example `0;15`). Its last field decides whether the terminal background counts as light, which picks the light palette. Unset or unparseable means dark; no terminal query is made. |
@@ -790,6 +790,12 @@ states no limit `manvi` can see, so it does not count by itself. A refused
 wake-up is kept and shown as failed, naming what to set, and `/schedule` warns
 when the wake-up would be refused. Local models need no limit, and turns you run
 yourself are unaffected.
+
+The daemon also needs the provider's key. One that `/schedule` starts is given none
+from the environment, so a wake-up on a provider whose key is only there fails, and
+`/schedule` warns. Start `manvi serve --listen <socket>` by hand in the project, from
+a shell that has the key, to run those. A key in the macOS Keychain is found by the
+daemon itself, and a local server that asks for no key needs none.
 
 **Team.** `llm.tier.roster` (`MANVI_LLM_TIER_ROSTER`, default empty) names the
 operator's team: comma-separated `name=tier:provider/model[@effort]` entries.

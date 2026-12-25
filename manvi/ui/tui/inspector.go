@@ -121,6 +121,10 @@ type inspectorCache struct {
 	thinkWidth   int
 	thinkTheme   string
 	thinkUnicode bool
+	// thinkStart is where in the text the rows begin, which is past its head
+	// only for a live thought over the cap; see liveWindowStart.
+	thinkStart int
+	thinkLive  bool
 	// thinkPrefix is the newline-terminated head of the reasoning text whose
 	// rendered rows are already in thinkLines[:thinkPrefixCount], and thinkMD
 	// is the mdState checkpoint at the end of thinkPrefix so a streamed delta
@@ -936,26 +940,48 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 	if c.thinkEntry == cur &&
 		c.thinkSecrets == cur.secrets &&
 		c.thinkLen == textLen &&
+		c.thinkLive == cur.live &&
 		c.thinkWidth == width &&
 		c.thinkTheme == th.Name &&
 		c.thinkUnicode == th.Unicode &&
 		c.thinkLines != nil {
 		return c.thinkLines, c.thinkMeta
 	}
-	th.secrets = cur.secrets
-	shown, rest := capRendered(cur.text())
+	th.secrets, th.images = cur.secrets, cur.pictures()
+	// A live thought is followed at its newest text and loses its head past the
+	// cap; a finished one is read from its start and loses its end.
+	text, start := cur.text(), 0
+	var shown, rest string
+	if cur.live {
+		if c.thinkEntry == cur && c.thinkSecrets == cur.secrets {
+			start = c.thinkStart
+		}
+		start = liveWindowStart(text, start)
+		shown = text[start:]
+	} else {
+		shown, rest = capRendered(text)
+	}
+	moved := c.thinkEntry == cur && c.thinkStart != start
+	heldRows := len(c.thinkLines)
 	textStyle := th.Muted().With(render.Italic)
 	if c.thinkEntry != cur ||
 		c.thinkSecrets != cur.secrets ||
 		c.thinkWidth != width ||
 		c.thinkTheme != th.Name ||
 		c.thinkUnicode != th.Unicode ||
+		moved ||
 		!strings.HasPrefix(shown, c.thinkPrefix) {
 		c.thinkPrefix = ""
 		c.thinkPrefixCount = 0
-		c.thinkMD = mdState{thought: true, plain: textStyle}
+		c.thinkMD = mdState{}
 		c.thinkLines = []render.Line{}
 		c.thinkMeta = []rowMeta{}
+		if start > 0 {
+			c.thinkMD = cur.fences.at(text, start)
+			c.thinkLines, c.thinkMeta = wrapTextMeta(earlierMarker(text[:start]), width, th.Subtle())
+			c.thinkPrefixCount = len(c.thinkLines)
+		}
+		c.thinkMD.thought, c.thinkMD.plain = true, textStyle
 	}
 	var lines []render.Line
 	var meta []rowMeta
@@ -996,12 +1022,29 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 		lines = append(lines, ol...)
 		meta = append(meta, om...)
 	}
+	if moved {
+		switch {
+		case !cur.live && ins.followThink:
+			// It settled while followed: stay at the end of what is drawn.
+			ins.scroll = len(lines)
+		case cur.live && !ins.followThink && c.thinkWidth == width:
+			// The head of the window went. Keep the rows the reader is on: what
+			// was drawn before is laid out from the new start to count them.
+			_, head := wrapTextMeta(earlierMarker(text[:start]), width, th.Subtle())
+			md := cur.fences.at(text, start)
+			md.thought, md.plain = true, textStyle
+			held, _, _ := md.blocksWithMeta([]render.Line{}, []rowMeta{}, text[start:max(start, min(c.thinkLen, len(text)))], th, width, false)
+			ins.scroll = max(ins.scroll-(heldRows-len(head)-len(held)), 0)
+		}
+	}
 	c.thinkEntry = cur
 	c.thinkSecrets = cur.secrets
 	c.thinkLen = textLen
 	c.thinkWidth = width
 	c.thinkTheme = th.Name
 	c.thinkUnicode = th.Unicode
+	c.thinkStart = start
+	c.thinkLive = cur.live
 	c.thinkLines = lines
 	c.thinkMeta = meta
 	return lines, meta
@@ -1020,6 +1063,27 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 	var lines []render.Line
 	subagents := map[string][]*Entry{}
 	var subOrder []string
+	// The same missing check, said again by a later call, is counted on the
+	// row that said it first, as in the transcript.
+	first, total := map[workGroup]*Entry{}, map[workGroup]int{}
+	for _, e := range entries[turnStart:] {
+		if group := e.group(); group.degraded != "" {
+			if total[group]++; first[group] == nil {
+				first[group] = e
+			}
+		}
+	}
+	repeated := func(e *Entry) bool {
+		said := first[e.group()]
+		return said != nil && said != e
+	}
+	summary := func(e *Entry, width int) render.Line {
+		suffix := ""
+		if n := total[e.group()]; n > 1 {
+			suffix = fmt.Sprintf(" ×%d", n)
+		}
+		return e.Summary(th, max(1, width-render.StringWidth(suffix))).Append(suffix, th.Status(e.Status()))
+	}
 
 	for i := turnStart; i < len(entries); i++ {
 		e := entries[i]
@@ -1033,12 +1097,17 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 			subagents[e.Event.Agent] = append(subagents[e.Event.Agent], e)
 			continue
 		}
-		row := e.Summary(th, r.W-2)
+		if repeated(e) {
+			continue
+		}
+		lead := e.marker(th.Glyphs()) + " "
+		room := r.W - render.StringWidth(lead)
+		row := summary(e, room)
 		switch e.Event.Kind {
 		case ui.KindToolResult:
 			head := e.resultHead(th)
 			if len(head) > 0 {
-				row = e.outcomeRow(head, e.text(), th, r.W-2, th.Muted())
+				row = e.outcomeRow(head, e.text(), th, room, th.Muted())
 			}
 		case ui.KindToolStart:
 			state := callRunning
@@ -1051,8 +1120,7 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 			}
 			row = callLine(e.Event, th, state)
 		}
-		mark := e.marker(th.Glyphs())
-		lines = append(lines, render.Styled(mark+" ", th.Status(e.Status())).Concat(row).Truncate(r.W))
+		lines = append(lines, render.Styled(lead, th.Status(e.Status())).Concat(row).Truncate(r.W))
 	}
 
 	type agentRow struct {
@@ -1137,8 +1205,12 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 				visible = pinned
 			}
 			for _, ce := range visible {
-				sub := ce.Summary(th, r.W-4)
-				lines = append(lines, render.Styled("  "+ce.marker(g)+" ", th.Status(ce.Status())).Concat(sub).Truncate(r.W))
+				if repeated(ce) {
+					continue
+				}
+				lead := "  " + ce.marker(g) + " "
+				sub := summary(ce, r.W-render.StringWidth(lead))
+				lines = append(lines, render.Styled(lead, th.Status(ce.Status())).Concat(sub).Truncate(r.W))
 			}
 		}
 	}
@@ -1429,8 +1501,12 @@ func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *
 	if st.Grants > 0 {
 		lines = append(lines, render.Styled(fmt.Sprintf("Overrides: %d human grant(s)", st.Grants), th.Status(StatusGranted)))
 	}
-	if summary := summarizeDegraded(beyondPostureDegraded(st.Posture, st.Degraded), 2); summary != "" {
+	unrun, outcomes := ui.SplitDegraded(beyondPostureDegraded(st.Posture, st.Degraded))
+	if summary := summarizeDegraded(unrun, 2); summary != "" {
 		lines = append(lines, render.WrapText("Unrun checks: "+summary, wrapW, th.Status(StatusDegraded))...)
+	}
+	if summary := summarizeDegraded(outcomes, 2); summary != "" {
+		lines = append(lines, render.WrapText("Not clean: "+summary, wrapW, th.Status(StatusDegraded))...)
 	}
 
 	// Latest usage cost breakdown from transcript if present.
@@ -1489,7 +1565,10 @@ func (ins *Inspector) drawLinesWithMeta(b *render.Buffer, r render.Rect, th Them
 			capsuleStart:  -1,
 			softWrapped:   m.softWrapped,
 			softWrapSpace: m.softWrapSpace,
+			wrapSpaces:    m.wrapSpaces,
 			chromeCols:    m.chromeCols,
+			chrome:        m.chrome,
+			split:         m.split,
 		}
 	}
 	ins.bodyRect = render.Rect{X: r.X, Y: r.Y, W: contentW, H: r.H}
@@ -1500,7 +1579,7 @@ func (ins *Inspector) drawLinesWithMeta(b *render.Buffer, r render.Rect, th Them
 	for row := 0; row < r.H && start+row < len(lines); row++ {
 		idx := start + row
 		lines[idx].Truncate(contentW).Draw(b, r.X, r.Y+row)
-		if c0, c1, ok := ins.sel.RowSpan(idx, contentW); ok {
+		if c0, c1, ok := ins.sel.RowSpan(rows, idx, contentW); ok {
 			th.HighlightDragSpan(b, render.Rect{X: r.X + c0, Y: r.Y + row, W: c1 - c0 + 1, H: 1})
 		}
 	}

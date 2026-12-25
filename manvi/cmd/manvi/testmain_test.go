@@ -21,6 +21,11 @@ var projectRootOverrides = []string{"MANVI_PROJECT_ROOT", "MANVI_ROOT", "DEVCOUN
 // from. A test that wants an override sets it with t.Setenv, which restores
 // the cleared state afterwards.
 func TestMain(m *testing.M) {
+	// A TUI under test starts its schedule daemon by running its own binary,
+	// which is this one.
+	if len(os.Args) > 1 && os.Args[1] == "serve" {
+		os.Exit(exitStatus(os.Stdout, os.Stderr, os.Args[1:]))
+	}
 	for _, key := range projectRootOverrides {
 		if err := os.Unsetenv(key); err != nil {
 			panic("clearing " + key + ": " + err.Error())

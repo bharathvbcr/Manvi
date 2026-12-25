@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`/attach` reads a `file://` URL on Windows, where it was refused as an invalid file name."
+}

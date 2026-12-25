@@ -159,7 +159,7 @@ func TestStep1LiveThinkingNoDuplicatePreview(t *testing.T) {
 	if !strings.Contains(frame, "Thinking") {
 		t.Fatalf("step 1 live reasoning should show Thinking heading in scrollback:\n%s", frame)
 	}
-	if v.shouldShowLiveThoughtPreview(a.Theme, false, 20) {
+	if v.shouldShowLiveThoughtPreview(a.Theme, false, 80, 20) {
 		t.Fatal("step 1 live reasoning should not trigger compact liveThoughtPreview strip")
 	}
 }
@@ -186,7 +186,7 @@ func TestStep2PlusLiveThoughtVisibilityArbiter(t *testing.T) {
 		if count := strings.Count(frame, "step2-live-marker"); count != 1 {
 			t.Fatalf("closed inspector: expected 1 live preview strip, got %d:\n%s", count, frame)
 		}
-		if !v.shouldShowLiveThoughtPreview(a.Theme, false, 20) {
+		if !v.shouldShowLiveThoughtPreview(a.Theme, false, 80, 20) {
 			t.Fatal("expected arbiter=true when inspector is closed on step 2+")
 		}
 	})
@@ -218,7 +218,7 @@ func TestStep2PlusLiveThoughtVisibilityArbiter(t *testing.T) {
 			if count := strings.Count(frame, "step2-live-marker"); count != 1 {
 				t.Fatalf("inspector open on %s: expected 1 live preview strip, got %d:\n%s", tc.name, count, frame)
 			}
-			if !v.shouldShowLiveThoughtPreview(a.Theme, true, 20) {
+			if !v.shouldShowLiveThoughtPreview(a.Theme, true, 80, 20) {
 				t.Fatalf("expected arbiter=true when inspector is open on %s", tc.name)
 			}
 			// Verify chromeStateFor agrees with AgentView.Draw at exact height boundary.
@@ -246,7 +246,7 @@ func TestStep2PlusLiveThoughtVisibilityArbiter(t *testing.T) {
 		if strings.Contains(mainFrame, "step2-live-marker") {
 			t.Fatalf("main pane duplicated live thought while TabThink was visibly open:\n%s", mainFrame)
 		}
-		if v.shouldShowLiveThoughtPreview(a.Theme, true, 20) {
+		if v.shouldShowLiveThoughtPreview(a.Theme, true, 80, 20) {
 			t.Fatal("expected arbiter=false when TabThink is visibly showing live thought")
 		}
 		// Verify chromeStateFor agrees with AgentView.Draw at exact height boundary.
@@ -268,7 +268,7 @@ func TestStep2PlusLiveThoughtVisibilityArbiter(t *testing.T) {
 			v.Scroll.expandedCapsules = map[int]bool{}
 		}
 		v.Scroll.expandedCapsules[start] = true
-		if v.shouldShowLiveThoughtPreview(a.Theme, false, 20) {
+		if v.shouldShowLiveThoughtPreview(a.Theme, false, 80, 20) {
 			t.Fatal("expected arbiter=false when enclosing work capsule is expanded")
 		}
 	})
@@ -519,7 +519,7 @@ func TestReasoningMarkdownRenderingAllSurfaces(t *testing.T) {
 	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindToolResult, CallID: "c1", Tool: "read_file", Text: "ok"}})
 	a.Dispatch(ActionEvent{SessionID: "S1", Event: ui.Event{Kind: ui.KindReasoning, Text: "### Check **bold** and `code`"}})
 
-	strip, ok := v.liveThoughtStrip(th, false, 20)
+	strip, ok := v.liveThoughtStrip(th, false, 80, 20)
 	if !ok {
 		t.Fatal("expected liveThoughtStrip to render on step 2+ collapsed capsule")
 	}
