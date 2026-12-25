@@ -165,12 +165,16 @@ type Event struct {
 	// Path is a shell command line, and empty or "path" when it is a file path.
 	// It is additive and optional, so a consumer that predates it reads the same
 	// event it always did.
-	Subject   string   `json:"subject,omitempty"`
-	Grantable bool     `json:"grantable,omitempty"`
-	GrantID   string   `json:"grant_id,omitempty"`
-	GrantedBy string   `json:"granted_by,omitempty"`
-	Demoted   string   `json:"demoted,omitempty"`
-	Degraded  []string `json:"degraded,omitempty"`
+	Subject   string `json:"subject,omitempty"`
+	Grantable bool   `json:"grantable,omitempty"`
+	GrantID   string `json:"grant_id,omitempty"`
+	GrantedBy string `json:"granted_by,omitempty"`
+	// EarlierGrants is how many overrides are in the turns this event stands in
+	// for: a terminal that opens a long session on its last turns still counts
+	// them all. It is for the terminal only and is never on the wire.
+	EarlierGrants int      `json:"-"`
+	Demoted       string   `json:"demoted,omitempty"`
+	Degraded      []string `json:"degraded,omitempty"`
 	// QualificationKind classifies why a policy decision, grant, or turn
 	// qualification report was qualified: a mode the user chose ("posture"),
 	// explicit grant/widening ("grant"), unexpected degraded check ("degraded")
@@ -319,7 +323,7 @@ type ModelUsage struct {
 // Qualified reports whether an outcome was reached by something other than the
 // rules passing.
 func (e Event) Qualified() bool {
-	return e.GrantID != "" || e.Demoted != "" || len(e.Degraded) > 0 || len(e.Weakened) > 0
+	return e.GrantID != "" || e.EarlierGrants > 0 || e.Demoted != "" || len(e.Degraded) > 0 || len(e.Weakened) > 0
 }
 
 // Sink consumes events. The terminal renderer and the JSON writer are both

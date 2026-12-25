@@ -176,8 +176,12 @@ func TestMDLinesFitThePaneAndOnlyAFenceChangesState(t *testing.T) {
 		for _, raw := range strings.Split(b.String(), "\n") {
 			wasCode := st.inCode
 			// A fence opens on three or more backticks with none after them, and
-			// closes on at least as many with nothing after them.
+			// closes on at least as many with nothing after them. One can open
+			// beside a list marker.
 			trimmed := strings.TrimSpace(raw)
+			if !wasCode {
+				trimmed = trimmed[markerLen(trimmed):]
+			}
 			info := strings.TrimLeft(trimmed, "`")
 			run := len(trimmed) - len(info)
 			fence := run >= 3 && !strings.Contains(info, "`")
@@ -201,7 +205,7 @@ func TestMDLinesFitThePaneAndOnlyAFenceChangesState(t *testing.T) {
 			}
 			if fence {
 				wantRows := 0
-				if !wasCode && normalizeLang(strings.TrimSpace(info)) != "" {
+				if !wasCode && (normalizeLang(strings.TrimSpace(info)) != "" || trimmed != strings.TrimSpace(raw)) {
 					wantRows = 1
 				}
 				if len(rows) != wantRows {
@@ -748,5 +752,75 @@ func TestInlineScannerLinearTime(t *testing.T) {
 		if len(line) == 0 {
 			t.Fatalf("%s: unexpected empty output", tc.name)
 		}
+	}
+}
+
+// An indented line keeps its finished rows as one at the margin does, whether
+// it is set in under an item or is code, and draws what a whole render draws.
+func TestIndentedOpenLineKeepsItsRows(t *testing.T) {
+	th := unicodeDark()
+	for name, head := range map[string]string{
+		"item": "- item\n  ", "nested": "- item\n\n    ", "tab": "- item\n\t", "code": "It:\n\n    ",
+		"deep": "- item\n             ", "deep code": "It:\n\n             ", "alone": "  ", "deep tabs": "- item\n\t\t\t",
+	} {
+		for _, width := range []int{12, 17, 40, 80} {
+			for _, agent := range []string{"", "child"} {
+				e := &Entry{Event: ui.Event{Kind: ui.KindText, Agent: agent}}
+				text := head + "the first words of it " + strings.Repeat("and more words --no-verify, 界界 a/path/of-it **with  ** `code` ", 12) +
+					strings.Repeat("0123456789", 30) + " end\n  and *one* more"
+				most := 0
+				for pos := 0; pos < len(text); pos += 7 {
+					e.Body.WriteString(text[pos:min(pos+7, len(text))])
+					e.Invalidate()
+					got, gotMeta := e.linesAndMeta(th, width)
+					ref := &Entry{Event: e.Event, whole: true}
+					ref.Body.WriteString(e.Body.String())
+					want, wantMeta := ref.linesAndMeta(th, width)
+					if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(gotMeta, wantMeta) {
+						t.Fatalf("%s at %d, after %d bytes:\n got:\n%s\nwant:\n%s", name, width, e.Body.Len(), lineText(got), lineText(want))
+					}
+					kept, _ := openCached(e, th, width)
+					most = max(most, kept)
+				}
+				// Blanks that leave the first word no room are a row of their own,
+				// and nothing is kept after one.
+				if most < 5 && (width >= 40 || !strings.HasPrefix(name, "deep")) {
+					t.Errorf("%s at %d: at most %d rows were kept", name, width, most)
+				}
+			}
+		}
+	}
+}
+
+// Random indented lines, with every construct that ends or bypasses the cache.
+func TestRandomIndentedOpenLinesMatchAWholeRender(t *testing.T) {
+	th := Dark()
+	kept := 0
+	for seed := int64(1); seed <= 60; seed++ {
+		// #nosec G404 -- seeded fixture data: reproducing a run is the point, secrecy is not.
+		rng := rand.New(rand.NewSource(seed))
+		text := []string{"", "- a\n", "It:\n\n", "- a\n\n"}[rng.Intn(4)] + strings.Repeat([]string{" ", " ", "\t"}[rng.Intn(3)], 1+rng.Intn(12)) +
+			growOpenLine(rng, 120, 25*rng.Intn(3), rng.Intn(4) == 0)
+		width := 11 + rng.Intn(70)
+		e := &Entry{Event: ui.Event{Kind: ui.KindText}}
+		for pos := 0; pos < len(text); {
+			n := min(1+rng.Intn(40), len(text)-pos)
+			e.Body.WriteString(text[pos : pos+n])
+			pos += n
+			e.Invalidate()
+			got, gotMeta := e.linesAndMeta(th, width)
+			ref := &Entry{Event: e.Event, whole: true}
+			ref.Body.WriteString(e.Body.String())
+			want, wantMeta := ref.linesAndMeta(th, width)
+			if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(gotMeta, wantMeta) {
+				t.Fatalf("seed %d at %d, after %q:\n got:\n%s\nwant:\n%s", seed, width, e.Body.String(), lineText(got), lineText(want))
+			}
+			if c, ok := openCached(e, th, width); ok {
+				kept += c
+			}
+		}
+	}
+	if kept == 0 {
+		t.Error("no row was kept, so nothing was checked")
 	}
 }

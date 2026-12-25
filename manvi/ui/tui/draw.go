@@ -69,6 +69,9 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 			caret = render.Rect{}
 		}
 		b.ClearImagesInRect(a.overlayRect)
+		if fv := a.overlay.FileView(); fv != nil && fv.placed != nil {
+			b.AddImage(*fv.placed)
+		}
 	}
 	return caret
 }
@@ -176,7 +179,9 @@ func (a *App) drawNotice(b *render.Buffer, r render.Rect) {
 	if x < r.X {
 		x = r.X
 	}
-	b.Fill(render.Rect{X: x, Y: y, W: w, H: 1}, ' ', style)
+	row := render.Rect{X: x, Y: y, W: w, H: 1}
+	b.ClearImagesInRect(row)
+	b.Fill(row, ' ', style)
 	render.Styled(text, style).Truncate(w).Draw(b, x, y)
 }
 

@@ -3,6 +3,7 @@ package render
 import (
 	"io"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -348,9 +349,52 @@ const (
 	wrapTokBreakAfter
 )
 
+// flagMax is how much of a word that opens like a flag is kept from ending a
+// row at a '-'. No real one is longer, and with a bound a cut in a long word
+// need look no further back (CutsFlag).
+const flagMax = 64
+
+// opensFlag reports whether text starts with a '-', quoted or bracketed or not.
+func opensFlag(text string) bool {
+	for range 3 {
+		r, n := utf8.DecodeRuneInString(text)
+		if !strings.ContainsRune("\"'`([{<“‘«", r) {
+			break
+		}
+		text = text[n:]
+	}
+	return strings.HasPrefix(text, "-")
+}
+
+// CutsFlag reports whether text from pos on could wrap in other places by
+// itself than it does as a part of text, for want of knowing whether the word
+// it is in opened like a flag. It errs towards yes.
+func CutsFlag(text string, pos int) bool {
+	blank := func(b byte) bool { return b == ' ' || b == '\t' }
+	if pos <= 0 || pos >= len(text) || blank(text[pos-1]) {
+		return false
+	}
+	if opensFlag(text[pos:]) {
+		return true
+	}
+	for i := pos - 1; i >= 0 && i > pos-flagMax && !blank(text[i]); i-- {
+		// A wrap token starts here only at the start, or after one of these.
+		if i > 0 && !blank(text[i-1]) && !isWrapDelimiter(text[i-1]) && text[i-1] < utf8.RuneSelf {
+			continue
+		}
+		if opensFlag(text[i:]) {
+			return true
+		}
+	}
+	return false
+}
+
 // nextWrapToken returns the next grapheme-aware wrap token from text without
 // allocating. It preserves runs of spaces/tabs, yields individual CJK clusters
-// as breakable tokens, and ends word tokens after '/', '-', or '?'.
+// as breakable tokens, and ends word tokens after a run of '/', '-', or '?'
+// that follows a letter or a digit. One that does not is part of what comes
+// after it: a flag, a signed number, a root, the scheme of an address. Nor does
+// a '-' further into a flag end one.
 func nextWrapToken(text string) (tok, rest string, kind wrapTokenKind) {
 	if text == "" {
 		return "", "", wrapTokWord
@@ -364,6 +408,13 @@ func nextWrapToken(text string) (tok, rest string, kind wrapTokenKind) {
 	}
 
 	pos := 0
+	// joins is whether the last character ahead of the delimiters at pos is a
+	// letter or a digit.
+	joins := false
+	flag := opensFlag(text)
+	ends := func(b byte) bool {
+		return joins && (pos == len(text) || !isWrapDelimiter(text[pos])) && !(flag && b == '-' && pos <= flagMax)
+	}
 	for pos < len(text) {
 		b := text[pos]
 		if b == ' ' || b == '\t' {
@@ -371,7 +422,9 @@ func nextWrapToken(text string) (tok, rest string, kind wrapTokenKind) {
 		}
 		if b < utf8.RuneSelf && (pos+1 == len(text) || text[pos+1] < utf8.RuneSelf) {
 			pos++
-			if b == '/' || b == '-' || b == '?' {
+			if !isWrapDelimiter(b) {
+				joins = b >= '0' && b <= '9' || b|0x20 >= 'a' && b|0x20 <= 'z'
+			} else if ends(b) {
 				return text[:pos], text[pos:], wrapTokBreakAfter
 			}
 			continue
@@ -386,12 +439,16 @@ func nextWrapToken(text string) (tok, rest string, kind wrapTokenKind) {
 			return text[:end], text[end:], wrapTokCJK
 		}
 		pos += len(cluster)
-		if len(cluster) == 1 && (cluster[0] == '/' || cluster[0] == '-' || cluster[0] == '?') {
+		if len(cluster) != 1 || !isWrapDelimiter(cluster[0]) {
+			joins = unicode.IsLetter(r0) || unicode.IsDigit(r0)
+		} else if ends(cluster[0]) {
 			return text[:pos], text[pos:], wrapTokBreakAfter
 		}
 	}
 	return text, "", wrapTokWord
 }
+
+func isWrapDelimiter(b byte) bool { return b == '/' || b == '-' || b == '?' }
 
 // isCJKBreakable reports whether r is a CJK or fullwidth character that allows
 // line break opportunities before and after itself.

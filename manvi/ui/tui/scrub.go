@@ -61,6 +61,7 @@ func (th Theme) lastDrawn(text string) string {
 // two pieces is in neither of them, so the seam is searched too: only as far
 // back as one can reach, as the body ahead of that was searched before.
 func (e *Entry) join(piece string) {
+	e.settled = false
 	held := e.Body.Len()
 	e.Body.WriteString(piece)
 	if e.secrets == nil || held == 0 || piece == "" {

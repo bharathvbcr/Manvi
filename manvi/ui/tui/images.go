@@ -17,10 +17,19 @@ const (
 	imagePreviewMaxRows = 14
 )
 
-// entryImageSpan records the row span within an Entry's rendered lines where a
-// native graphics placement can be anchored when fully visible in the viewport.
+// Reading an image file and decoding it are what drawing one costs. They are
+// variables so that a test can count them.
+var (
+	loadImageFile  = ui.LoadImageFile
+	decodeHalfRows = render.DecodeAndRenderHalfBlock
+)
+
+// entryImageSpan is a picture among the rows of its attachment, which a native
+// graphics placement can cover when they are all in the viewport. StartRow is
+// the first of them, past the header.
 type entryImageSpan struct {
 	StartRow   int
+	ID         uint32
 	Cols       int
 	Rows       int
 	Attachment ui.ImageAttachment
@@ -57,6 +66,12 @@ func formatImageHeader(att ui.ImageAttachment, th Theme, folded bool) render.Lin
 		parts = append(parts, label)
 	}
 
+	if !folded && len(att.Data) > 0 {
+		if why := noPreviewReason(att, th); why != "" {
+			parts = append(parts, why)
+		}
+	}
+
 	line := render.Styled(badge+" ", th.Status(StatusInfo))
 	line = line.Append(strings.Join(parts, " "+g.Dot+" "), th.Muted())
 	if folded {
@@ -65,29 +80,57 @@ func formatImageHeader(att ui.ImageAttachment, th Theme, folded bool) render.Lin
 	return line
 }
 
+// noPreviewReason says why an image's format or size leaves its header without a
+// picture under it, or returns "" when neither does. A terminal without colour
+// draws no picture at all, and no single image is told so.
+func noPreviewReason(att ui.ImageAttachment, th Theme) string {
+	switch {
+	case th.Profile == render.NoColor, render.CanShowImage(th.Graphics, att.MediaType, att.Width, att.Height):
+		return ""
+	case att.MediaType == "image/webp":
+		return "no preview: WebP"
+	case att.Width > 0 && att.Height > 0 && !render.CanDecodeSize(att.Width, att.Height):
+		return "no preview: over 8 MP"
+	}
+	return ""
+}
+
 // renderImageAttachment renders one image attachment as a metadata header row
-// followed by half-block preview rows (or reserved blank rows when native
-// graphics are active and the format is e.g. WebP). When folded is true, only
-// the metadata header row is emitted.
+// followed by half-block preview rows, or by reserved blank rows when only the
+// terminal itself can draw the picture (WebP on iTerm2, a locale without
+// half-blocks). When neither can, the header stands alone and says why. When
+// folded is true, only the metadata header row is emitted.
 func renderImageAttachment(att ui.ImageAttachment, th Theme, bodyWidth int, folded bool) ([]render.Line, *entryImageSpan) {
+	return renderImageWithin(att, th, bodyWidth, imagePreviewMaxCols, imagePreviewMaxRows, folded)
+}
+
+// renderImageWithin is renderImageAttachment with the picture's size bound given.
+func renderImageWithin(att ui.ImageAttachment, th Theme, bodyWidth, maxCols, maxRows int, folded bool) ([]render.Line, *entryImageSpan) {
 	header := formatImageHeader(att, th, folded).Truncate(bodyWidth)
 	if folded || len(att.Data) == 0 {
 		return []render.Line{header}, nil
 	}
-	maxCols := min(bodyWidth, imagePreviewMaxCols)
-	if maxCols < 4 {
+	maxCols = min(bodyWidth, maxCols)
+	if maxCols < 4 || maxRows < 1 {
 		return []render.Line{header}, nil
 	}
 
 	// Render pure-Go half-block fallback rows (returns nil in NoColor or non-Unicode).
-	hb := render.DecodeAndRenderHalfBlock(att.Data, maxCols, imagePreviewMaxRows, th.Profile, th.Unicode, th.Bg)
+	hb := decodeHalfRows(att.Data, maxCols, maxRows, th.Profile, th.Unicode, th.Bg)
+	if len(hb) == 0 && th.Unicode && th.Profile != render.NoColor && att.MediaType != "image/webp" &&
+		(att.Width <= 0 || att.Height <= 0 || render.CanDecodeSize(att.Width, att.Height)) {
+		// Small enough and of a type read here, so its bytes are at fault. The
+		// terminal would refuse them too, and quietly.
+		header = formatImageHeader(att, th, folded).Append(" "+th.Glyphs().Dot+" no preview: cannot decode", th.Muted())
+		return []render.Line{header.Truncate(bodyWidth)}, nil
+	}
 
 	cols, rows := 0, 0
 	if len(hb) > 0 {
 		cols = hb[0].Width()
 		rows = len(hb)
-	} else if att.Width > 0 && att.Height > 0 {
-		cols, rows = render.ImageCellSize(att.Width, att.Height, maxCols, imagePreviewMaxRows)
+	} else if att.Width > 0 && att.Height > 0 && render.CanShowImage(th.Graphics, att.MediaType, att.Width, att.Height) {
+		cols, rows = render.ImageCellSize(att.Width, att.Height, maxCols, maxRows)
 	}
 
 	out := make([]render.Line, 0, 1+rows)
@@ -107,6 +150,7 @@ func renderImageAttachment(att ui.ImageAttachment, th Theme, bodyWidth int, fold
 		}
 		return out, &entryImageSpan{
 			StartRow:   1,
+			ID:         render.ImageContentID(att.Data),
 			Cols:       cols,
 			Rows:       rows,
 			Attachment: att,
@@ -118,14 +162,30 @@ func renderImageAttachment(att ui.ImageAttachment, th Theme, bodyWidth int, fold
 	return out, nil
 }
 
+// imageRowMeta is the metadata of row i of an attachment's rows, set in by
+// chrome columns: the picture is named on the row it starts at.
+func imageRowMeta(span *entryImageSpan, i, chrome int) rowMeta {
+	m := rowMeta{chromeCols: chrome}
+	if span != nil && i == span.StartRow {
+		m.image = span
+	}
+	return m
+}
+
+// localImage is an image a Markdown line names, and its alt text.
+type localImage struct {
+	*cachedImage
+	alt string
+}
+
 // extractLocalMarkdownImages scans a single markdown line for `![alt](target)`
 // image references pointing to verified local workspace files. Remote URLs
 // (http://, https://, data:, etc.) are never fetched and are skipped.
-func extractLocalMarkdownImages(raw, workspaceRoot string) []ui.ImageAttachment {
-	if workspaceRoot == "" || !strings.Contains(raw, "![") {
+func extractLocalMarkdownImages(raw string, th Theme) []localImage {
+	if th.WorkspaceRoot == "" || !strings.Contains(raw, "![") {
 		return nil
 	}
-	var out []ui.ImageAttachment
+	var out []localImage
 	for i := 0; i < len(raw); {
 		idx := strings.Index(raw[i:], "![")
 		if idx < 0 {
@@ -155,9 +215,8 @@ func extractLocalMarkdownImages(raw, workspaceRoot string) []ui.ImageAttachment 
 			target = target[:sp]
 		}
 		target = strings.Trim(target, "<>")
-		if att, err := ui.LoadWorkspaceImage(workspaceRoot, target); err == nil {
-			att.Alt = alt
-			out = append(out, att)
+		if img, err := th.images.load(th.WorkspaceRoot, target); err == nil {
+			out = append(out, localImage{img, alt})
 		}
 		i = urlEnd + 1
 	}

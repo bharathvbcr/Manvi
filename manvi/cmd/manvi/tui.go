@@ -756,9 +756,13 @@ type harnessHost struct {
 	// fields that test needs, and a nil resolver reached from a turn would be a
 	// panic in production code that no test covers.
 	// Daemon client and parked-approval deduplication for scheduled sessions.
-	daemonMu      sync.Mutex
-	daemon        *daemonClient
-	seenApprovals map[string]bool
+	daemonMu sync.Mutex
+	daemon   *daemonClient
+	// syncMu runs one daemon poll at a time and guards approvalCards, the parked
+	// approvals this terminal has put to its operator. With polls in order, one
+	// begun before an answer can never bring that answer's card back.
+	syncMu        sync.Mutex
+	approvalCards map[string]*approvalCard
 	noDaemonSpawn bool
 	credOnce      sync.Once
 	// resolver is this process's one credential resolver, and scrubber is the
@@ -989,6 +993,50 @@ func (u *liveTurnUsage) totalsLocked(subNow devcouncil.SubAgentUsage) (int, int)
 	return u.parentIn + subIn, u.parentOut + subOut
 }
 
+// toolArgsEvery is how often a call whose arguments are still streaming is
+// reported. The terminal needs to know only that bytes arrive.
+const toolArgsEvery = time.Second
+
+// toolArgsWatch reports the arguments of a call while the model writes them.
+// ui.Project leaves those chunks out, as the call is logged whole a moment later
+// and would be drawn twice; without this a long one reads as a stalled turn.
+type toolArgsWatch struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+// action is the report chunk event e calls for: one for every start, and for
+// deltas no more than one in toolArgsEvery.
+func (w *toolArgsWatch) action(id string, e session.Event) (tui.ActionToolArguments, bool) {
+	// Most chunks are text. They are told apart from the raw bytes, which costs
+	// a scan of one piece; the decoded kind is what decides.
+	start := bytes.Contains(e.Data, []byte(llm.ChunkToolCallStart))
+	if !start && !bytes.Contains(e.Data, []byte(llm.ChunkToolCallDelta)) {
+		return tui.ActionToolArguments{}, false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !start && e.At.Sub(w.last) < toolArgsEvery {
+		return tui.ActionToolArguments{}, false
+	}
+	var chunk llm.Chunk
+	if err := json.Unmarshal(e.Data, &chunk); err != nil {
+		// The projection of the same event says so in the transcript.
+		return tui.ActionToolArguments{}, false
+	}
+	switch chunk.Kind {
+	case llm.ChunkToolCallStart:
+	case llm.ChunkToolCallDelta:
+		if e.At.Sub(w.last) < toolArgsEvery {
+			return tui.ActionToolArguments{}, false
+		}
+	default:
+		return tui.ActionToolArguments{}, false
+	}
+	w.last = e.At
+	return tui.ActionToolArguments{SessionID: id, At: e.At, Tool: chunk.ToolName}, true
+}
+
 func attachLiveUsageObserver(s *tuiSession, post func(tui.Action)) {
 	if s == nil || post == nil {
 		return
@@ -997,8 +1045,13 @@ func attachLiveUsageObserver(s *tuiSession, post func(tui.Action)) {
 		s.liveUsage = &liveTurnUsage{}
 	}
 	if s.log != nil {
+		var toolArgs toolArgsWatch
 		s.log.Observe(func(e session.Event) {
 			switch e.Type {
+			case session.AssistantChunk:
+				if a, ok := toolArgs.action(s.id, e); ok {
+					post(a)
+				}
 			case session.TurnStart:
 				s.liveUsage.start(s.subMeter.Total())
 			case session.StepEnd:
@@ -1150,8 +1203,16 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	h.mu.Lock()
 	h.sessions[id] = s
 	h.mu.Unlock()
+	h.announceSession(s, sink, resumedLog)
+	// Last: an initial prompt starts on this, and its events belong after the
+	// banner and the replayed transcript.
 	h.announceOnce.Do(func() { h.firstSession <- s.id })
+	return s.id, s.title, nil
+}
 
+// announceSession emits what a new tab opens with: the banner, the MCP and model
+// notices and, for a resumed session, its saved transcript.
+func (h *harnessHost) announceSession(s *tuiSession, sink ui.Sink, resumedLog *session.Log) {
 	posture, _, _ := h.reg.String(flags.HarnessPosture)
 	if h.isPlanMode() {
 		posture = permissionModePlan
@@ -1207,9 +1268,8 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 		if s.native != nil {
 			held = s.native.Session().TaskID
 		}
-		replayResumedLeases(sink, resumedLog.Events(), held)
+		replayResumedLog(sink, resumedLog.Events(), held)
 	}
-	return s.id, s.title, nil
 }
 
 // resolveGitBranch reads the repository's current branch name directly from
@@ -1296,6 +1356,12 @@ func replayResumedLeases(sink ui.Sink, events []session.Event, held string) {
 			}
 		}
 	}
+	settleResumedLease(sink, shown, held)
+}
+
+// settleResumedLease states the lease this session holds when the replayed
+// history ended on another.
+func settleResumedLease(sink ui.Sink, shown, held string) {
 	if shown == held {
 		return
 	}
@@ -1476,7 +1542,10 @@ func (h *harnessHost) ReadWorkspaceFile(reqPath string, maxBytes int64) (tui.Fil
 	if filepath.IsAbs(raw) {
 		r, err := filepath.Rel(wsRoot, raw)
 		if err != nil || r == "." || !filepath.IsLocal(r) {
-			return tui.FileReadResult{}, fmt.Errorf("%w: %q is outside the workspace", treefile.ErrRefused, raw)
+			// The workspace may be named through a link to it.
+			if r = belowAlias(wsRoot, raw); r == "" {
+				return tui.FileReadResult{}, fmt.Errorf("%w: %q is outside the workspace", treefile.ErrRefused, raw)
+			}
 		}
 		rel = r
 	} else {
@@ -1512,19 +1581,65 @@ func (h *harnessHost) ReadWorkspaceFile(reqPath string, maxBytes int64) (tui.Fil
 	}
 
 	displayPath := filepath.ToSlash(rel)
-	if tui.IsBinarySample(data, truncated) {
-		return tui.FileReadResult{
+	binary := tui.IsBinarySample(data, truncated)
+	if binary || !tui.IsUTF8(data, truncated) {
+		if text, ok := tui.DecodeLatin1(data); ok {
+			return tui.FileReadResult{
+				Path:      displayPath,
+				Content:   text,
+				Size:      totalSize,
+				Read:      int64(len(data)),
+				Truncated: truncated,
+				Encoding:  "Latin-1",
+			}, nil
+		}
+	}
+	if binary {
+		res := tui.FileReadResult{
 			Path:   displayPath,
 			Size:   totalSize,
 			Binary: true,
-		}, nil
+		}
+		if _, ok := ui.SniffImageMediaType(data); ok && totalSize <= ui.MaxImageBytes {
+			if truncated {
+				if data, err = treefile.ReadFile(parent, leaf, treefile.ReadOptions{Limit: ui.MaxImageBytes, SingleLink: true}); err != nil {
+					return tui.FileReadResult{}, err
+				}
+			}
+			res.Image = data
+		}
+		return res, nil
 	}
 	return tui.FileReadResult{
 		Path:      displayPath,
 		Content:   string(data),
 		Size:      totalSize,
+		Read:      int64(len(data)),
 		Truncated: truncated,
 	}, nil
+}
+
+// belowAlias is the path of abs below the workspace, when one of the directories
+// leading to it is the workspace itself under another name, or "" otherwise. The
+// outermost is taken, and only the root is matched: a link further down is left
+// in the result for the read to refuse.
+func belowAlias(wsRoot, abs string) string {
+	root, err := os.Stat(wsRoot)
+	if err != nil {
+		return ""
+	}
+	rel := ""
+	abs = filepath.Clean(abs)
+	for dir := filepath.Dir(abs); ; dir = filepath.Dir(dir) {
+		if info, statErr := os.Stat(dir); statErr == nil && os.SameFile(info, root) {
+			if r, relErr := filepath.Rel(dir, abs); relErr == nil && r != "." && filepath.IsLocal(r) {
+				rel = r
+			}
+		}
+		if dir == filepath.Dir(dir) {
+			return rel
+		}
+	}
 }
 
 // ReadArtifact implements tui.FileReader for DevCouncil artifacts, reading
@@ -1571,6 +1686,7 @@ func (h *harnessHost) ReadArtifact(name string, maxBytes int64) (tui.FileReadRes
 		Path:         art.Name,
 		Content:      string(raw),
 		Size:         totalSize,
+		Read:         int64(len(raw)),
 		Truncated:    truncated,
 		IsArtifact:   true,
 		ArtifactMeta: meta,
@@ -2744,15 +2860,20 @@ func (h *harnessHost) reportTurn(sink ui.Sink, own devcouncil.SubAgentUsage, del
 	// subset and silently omitted repeats, stalls, malformed calls and every
 	// decoding compensation.
 	for _, n := range outcomeNotices(outcome, maxSteps(h.reg)) {
-		kind := ui.KindReport
-		if len(n.Degraded) > 0 {
-			kind = ui.KindNotice
-		}
-		sink.Emit(ui.Event{
-			Kind: kind, At: time.Now().UTC(),
-			Text: n.Text, Degraded: n.Degraded,
-			QualificationKind: n.QualificationKind,
-		})
+		sink.Emit(outcomeEvent(n, time.Now().UTC()))
+	}
+}
+
+// outcomeEvent is one outcome notice as the transcript draws it.
+func outcomeEvent(n outcomeNotice, at time.Time) ui.Event {
+	kind := ui.KindReport
+	if len(n.Degraded) > 0 {
+		kind = ui.KindNotice
+	}
+	return ui.Event{
+		Kind: kind, At: at,
+		Text: n.Text, Degraded: n.Degraded,
+		QualificationKind: n.QualificationKind,
 	}
 }
 

@@ -139,6 +139,8 @@ type ApprovalCard struct {
 	// done is closed when the caller blocked on this card stops waiting, so the
 	// card is withdrawn rather than left to take an answer nobody will read.
 	done <-chan struct{}
+	// unanswered is ActionApprovalRequest.Unanswered.
+	unanswered chan struct{}
 
 	// Unified vertical body scroll state. bodyTop is the first visible row of
 	// the card body; bodyViewH and bodyTotal record the last drawn viewport and
@@ -180,6 +182,9 @@ func (c *ApprovalCard) withdrawn() bool {
 
 // withdrawnText is what the transcript records for a card whose caller left.
 const withdrawnText = "withdrawn: cancelled before an answer"
+
+// leftParkedText is what it records for a daemon's card whose session closed.
+const leftParkedText = "not answered here: still waiting in the daemon"
 
 // SubjectUnread reports that the subject is longer than the card shows and its
 // end has not yet been on screen. The allow option is not armed until it has.
@@ -982,7 +987,10 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 			capsuleStart:  -1,
 			softWrapped:   m.softWrapped,
 			softWrapSpace: m.softWrapSpace,
+			wrapSpaces:    m.wrapSpaces,
 			chromeCols:    m.chromeCols,
+			chrome:        m.chrome,
+			split:         m.split,
 		}
 	}
 	if availBody > 0 {
@@ -993,7 +1001,7 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 		idx := c.bodyTop + row
 		y := inner.Y + row
 		lay.body[idx].Truncate(inner.W).Draw(b, inner.X, y)
-		if c0, c1, ok := c.sel.RowSpan(idx, inner.W); ok {
+		if c0, c1, ok := c.sel.RowSpan(c.bodyRows, idx, inner.W); ok {
 			th.HighlightDragSpan(b, render.Rect{X: inner.X + c0, Y: y, W: c1 - c0 + 1, H: 1})
 		}
 		if !c.isQuestion() && idx == lay.subjectLast {

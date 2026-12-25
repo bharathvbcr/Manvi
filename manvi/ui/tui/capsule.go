@@ -128,7 +128,7 @@ func buildWorkCapsule(entries []*Entry, start, end int) workCapsule {
 			}
 			count.total++
 			cap.groups[group] = count
-			if group.unchecked {
+			if group.unchecked || group.degraded != "" {
 				cap.unchecked++
 			} else if group.demoted != "" {
 				cap.advisories++

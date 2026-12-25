@@ -1174,7 +1174,7 @@ func opaqueKey(blockKind string, path []string, key string) bool {
 // its unexported block type owns.
 var schemaKeys = collectSchemaKeys(
 	[]string{"kind", "role", "content", "provenance"},
-	SystemPromptData{}, NullResponseData{}, StreamRetryData{}, VerifyReportData{}, PromptAssembledData{}, StepEndData{},
+	SystemPromptData{}, NullResponseData{}, StreamRetryData{}, VerifyReportData{}, PromptAssembledData{}, StepEndData{}, TurnEndData{},
 	ToolActivationData{}, ToolDeactivationData{}, LeaseChangedData{},
 	MessageData{}, ToolCallData{}, ToolResultData{}, DenialData{}, QualificationData{}, GrantData{},
 	DropData{}, CompactionData{}, EvictionData{}, StepStartData{}, MalformedCallData{}, MalformedRecoveryData{}, DecodingData{}, ContextWindowData{}, OverflowData{},

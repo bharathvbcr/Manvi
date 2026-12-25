@@ -665,11 +665,13 @@ func (r *Renderer) writeQualification(e Event) {
 	r.writeCaveats(e)
 }
 
-// writeCaveats names checks that did not run and safety settings relaxed for
-// this run. Printing nothing here is what would make an unexamined result look
-// examined.
+// writeCaveats names checks that did not run, outcomes that are not clean and
+// safety settings relaxed for this run. Printing nothing here is what would
+// make an unexamined result look examined.
 func (r *Renderer) writeCaveats(e Event) {
-	r.writeNames(r.palette.Dim, "checks that did not run", e.Degraded)
+	unrun, outcomes := SplitDegraded(e.Degraded)
+	r.writeNames(r.palette.Dim, UnrunLabel, unrun)
+	r.writeNames(r.palette.Dim, NotCleanLabel, outcomes)
 	r.writeNames(r.palette.Yellow, "safety settings off default", e.Weakened)
 }
 

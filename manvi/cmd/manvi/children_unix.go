@@ -61,6 +61,10 @@ func trustedPS() (string, bool) {
 // running under this process has an owner that is going to end it. A child that
 // leads a group is killed with the group, so what it spawned goes too.
 //
+// The one exception is the `manvi serve` daemon this process started for a
+// scheduled wake-up (serveDaemons). It has an owner, itself: it is there to run
+// what is due once the terminal is gone, and exits when it has nothing to do.
+//
 // Without a trusted ps there is no sweep, and that is reported; it is never
 // replaced by one found on PATH. Each child is checked to still be this
 // process's own immediately before it is killed, because one listed a moment
@@ -151,7 +155,13 @@ func endLeftoverChildren() string {
 // still holds its pid and with it the group number, so such a group is ours and
 // cannot have been handed to a stranger. A zombie that does not lead a group
 // belongs to a group that is not its own, and is left alone.
+//
+// The live serve daemon is no leftover. One that has died is a zombie like any
+// other, and what it left in its group is ended.
 func needsEnding(r childRow) bool {
+	if !r.zombie && r.pgid == r.pid && serveDaemons.has(r.pid) {
+		return false
+	}
 	return !r.zombie || r.liveMembers
 }
 

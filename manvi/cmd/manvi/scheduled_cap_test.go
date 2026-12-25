@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 )
 
 // scheduledOnAModel records a wake-up from a local session, then makes the
@@ -123,6 +125,102 @@ func TestScheduleWarnsWhenTheWakeUpWouldBeRefused(t *testing.T) {
 	for _, want := range []string{"scheduled ", "would be refused", envBudgetDaily} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("/schedule output lacks %q:\n%s", want, out.String())
+		}
+	}
+}
+
+// The daemon /schedule starts never gets a provider key from the environment, so
+// a wake-up that needs one is warned about, by the variable's name only.
+func TestScheduleWarnsAboutAKeyTheDaemonWillNotHave(t *testing.T) {
+	const key = "fixture-xai-key"
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want string // the variable named, "" for no warning
+	}{
+		{name: "hosted key in the environment", env: map[string]string{
+			"MANVI_LLM_PROVIDER_DEFAULT": "xai", "MANVI_MODEL": "grok-4.3", "XAI_API_KEY": "", "GROK_API_KEY": key}, want: "GROK_API_KEY"},
+		{name: "local server with no key"},
+		{name: "local server with a key", env: map[string]string{"LOCAL_API_KEY": key}, want: "LOCAL_API_KEY"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, _, _ := scheduledOnAModel(t, "local")
+			for _, k := range []string{"LOCAL_API_KEY", "OPENAI_API_KEY"} {
+				t.Setenv(k, "")
+			}
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			s, err := r.host.session("S1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.detach()
+			r.host.reg = scheduledTestRegistry(t)
+			var out bytes.Buffer
+			if _, err := handleScheduleSlashCommand(t.Context(), commandEnv{host: r.host, sessionID: "S1", out: &out}, []string{"10m", "later"}); err != nil {
+				t.Fatalf("/schedule: %v", err)
+			}
+			got := out.String()
+			if !strings.Contains(got, "scheduled ") {
+				t.Errorf("nothing was scheduled:\n%s", got)
+			}
+			if tc.want == "" {
+				if strings.Contains(got, "API_KEY") {
+					t.Errorf("a keyless wake-up is warned about:\n%s", got)
+				}
+				return
+			}
+			for _, want := range []string{tc.want, "manvi serve --listen", "unless"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("/schedule output lacks %q:\n%s", want, got)
+				}
+			}
+			if strings.Contains(got, key) {
+				t.Errorf("/schedule printed the key:\n%s", got)
+			}
+		})
+	}
+}
+
+// What is said depends on what can be known: a store the daemon reads needs no
+// warning, a daemon this terminal started surely lacks the key, and one that was
+// already running may have been given it.
+func TestWakeUpKeyWarningClaimsOnlyWhatIsKnown(t *testing.T) {
+	const socket = "/run/my dir/serve.sock"
+	inEnv := credentials.NewSecret("fixture-xai-key", "XAI_API_KEY")
+	onFD := credentials.NewSecret("fixture-xai-key", "credential fd")
+	for _, tc := range []struct {
+		name            string
+		provider        string
+		secret          credentials.Secret
+		daemonHas, ours bool
+		want, not       []string
+	}{
+		{"none held", "local", credentials.Secret{}, false, true, nil, nil},
+		{"in a store the daemon reads", "anthropic", inEnv, true, true, nil, nil},
+		{"daemon started here", "xai", inEnv, false, true,
+			[]string{"this wake-up will fail:", "XAI_API_KEY", "manvi serve --listen '" + socket + "'"}, []string{"unless"}},
+		{"daemon already running", "xai", inEnv, false, false,
+			[]string{"will fail unless", "XAI_API_KEY", "manvi serve --listen '" + socket + "'"}, []string{"will fail:"}},
+		{"local servers may not check", "local", credentials.NewSecret("fixture-xai-key", "LOCAL_API_KEY"), false, true,
+			[]string{"may fail", "LOCAL_API_KEY"}, []string{"will fail"}},
+		{"handed over by a host", "xai", onFD, false, false,
+			[]string{"will fail unless", "XAI_API_KEY"}, []string{"credential fd in its environment"}},
+	} {
+		got := wakeUpKeyWarning(tc.provider, tc.secret, tc.daemonHas, tc.ours, socket)
+		if len(tc.want) == 0 && got != "" {
+			t.Errorf("%s: %q", tc.name, got)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(got, w) {
+				t.Errorf("%s: %q lacks %q", tc.name, got, w)
+			}
+		}
+		for _, w := range append(tc.not, "fixture-xai-key") {
+			if strings.Contains(got, w) {
+				t.Errorf("%s: %q says %q", tc.name, got, w)
+			}
 		}
 	}
 }

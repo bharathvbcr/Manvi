@@ -41,6 +41,35 @@ func (g GraphicsProtocol) String() string {
 // image data, with q=2 (quiet) so the terminal emits no unsolicited responses.
 const KittyClearAll = "\x1b_Ga=d,d=A,q=2\x1b\\"
 
+// kittyClearPlacements takes every placement down and keeps the image data, so
+// kittyPlace can put a picture back without its pixels being sent again.
+const kittyClearPlacements = "\x1b_Ga=d,d=a,q=2\x1b\\"
+
+// kittyPlace places an image the terminal already holds at the cursor, without
+// moving it. nth tells apart the copies of one image on a screen.
+func kittyPlace(p ImagePlacement, nth int) string {
+	return "\x1b_Ga=p,i=" + strconv.FormatUint(uint64(p.ID), 10) + ",p=" + strconv.Itoa(nth) +
+		",c=" + strconv.Itoa(p.Cols) + ",r=" + strconv.Itoa(p.Rows) + ",C=1,q=2\x1b\\"
+}
+
+// CanShowImage reports whether a terminal speaking g draws an image of this
+// type and pixel size itself. iTerm2 takes the file as it is. Kitty takes PNG,
+// and a JPEG or GIF only when it is small enough to be converted to one.
+func CanShowImage(g GraphicsProtocol, mediaType string, w, h int) bool {
+	switch g {
+	case GraphicsITerm2:
+		return true
+	case GraphicsKitty:
+		switch mediaType {
+		case "image/png":
+			return true
+		case "image/jpeg", "image/gif":
+			return CanDecodeSize(w, h)
+		}
+	}
+	return false
+}
+
 // KittyDeleteID returns a Kitty Graphics APC sequence that deletes a specific
 // image ID and its placements quietly.
 func KittyDeleteID(id uint32) string {
