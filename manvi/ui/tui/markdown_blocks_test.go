@@ -63,6 +63,14 @@ func TestFenceOnListMarkerLineOpensABlock(t *testing.T) {
 		"- ```patch\n one\n-old\n```\n":                             " one\n-old",
 		"1. ```diff\n    one\n   -old\n   ```\n":                    " one\n-old",
 		"\t- ```diff\n\t   one\n\t  -old\n\t  ```\n":                " one\n-old",
+		// A body set in by one indent for every item, short of the marker's text.
+		"1. ```diff\n  @@ -1,2 +1,2 @@\n   ctx\n  -old\n  +new\n  ```\n": "@@ -1,2 +1,2 @@\n ctx\n-old\n+new",
+		"10. ```diff\n   -old\n   +new\n    ctx\n   ```\n":               "-old\n+new\n ctx",
+		"1. ```patch\n diff --git a/x b/x\n --- a/x\n -old\n ```\n":      "diff --git a/x b/x\n--- a/x\n-old",
+		// One blank is the sign column's, and the line may hold a dash of its own.
+		"1. ```diff\n - item\n-old\n```\n":  " - item\n-old",
+		"1. ```diff\n  ctx\n-old\n```\n":    "  ctx\n-old",
+		"1. ```diff\n @@n = 1\n-old\n```\n": " @@n = 1\n-old",
 	} {
 		if b := extractCodeBlocks(src); len(b) != 1 || b[0].Code != want {
 			t.Errorf("%q: code blocks = %+v, want one holding %q", src, b, want)
@@ -70,6 +78,18 @@ func TestFenceOnListMarkerLineOpensABlock(t *testing.T) {
 	}
 	if got, want := drawnRows("1. ```diff\n@@ -1 +1 @@\n a\n```", 60), "1. ┌ diff\n   │ @@ -1 +1 @@\n   │  a"; got != want {
 		t.Errorf("diff at the margin: got:\n%s\nwant:\n%s", got, want)
+	}
+	th := unicodeDark()
+	for sign, fg := range map[string]render.Color{"-old": th.Danger, "+new": th.Success} {
+		found := false
+		for _, row := range renderMarkdown("1. ```diff\n  -old\n  +new\n  ```", th, 60, false) {
+			for _, sp := range row {
+				found = found || sp.Text == sign && sp.Style.Fg == fg
+			}
+		}
+		if !found {
+			t.Errorf("%q is not drawn in its colour", sign)
+		}
 	}
 }
 

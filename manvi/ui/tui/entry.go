@@ -89,6 +89,11 @@ type Entry struct {
 	stream     [2]streamSlot
 	streamLast int
 
+	// images keeps the pictures a growing entry names; see pictures. settled is
+	// whether it has stopped growing.
+	images  imageCache
+	settled bool
+
 	// fences is where a thought's code blocks open and close, for the parts of
 	// it that are drawn from the middle while it is live.
 	fences fenceTrack
@@ -465,16 +470,18 @@ func (e *Entry) Invalidate() {
 	e.cacheMeta = nil
 }
 
-// settle releases the stream slots, for a reply that has stopped growing. They
-// only pay for themselves while deltas arrive; afterwards they would hold a
-// second index of the reply's rows, and a slot at a width the pane has left,
-// for nothing — a later fold or resize renders the whole reply once either way.
+// settle releases the stream slots and the pictures kept beside them, for a
+// reply that has stopped growing. They only pay for themselves while deltas
+// arrive; afterwards they would hold a second index of the reply's rows, and a
+// slot at a width the pane has left, for nothing — a later fold or resize
+// renders the whole reply once either way.
 //
 // A thought that has stopped is also folded to its heading, unless the operator
 // has set its fold themselves. It reports whether that changed what the entry
 // draws, so the caller can lay it out again.
 func (e *Entry) settle() bool {
 	e.stream = [2]streamSlot{}
+	e.images, e.settled = imageCache{}, true
 	if !e.live {
 		return false
 	}
@@ -1353,6 +1360,7 @@ func (e *Entry) tailReasoningRows(th Theme, width int, s render.Style, n int) ([
 	if slice == "" {
 		return nil, nil
 	}
+	th.images = e.pictures()
 	st := e.fences.at(e.text(), start)
 	st.thought, st.plain = true, s
 	rows, meta, _ := st.blocksWithMeta([]render.Line{}, []rowMeta{}, slice, th, width, false)
@@ -1395,6 +1403,7 @@ func (e *Entry) streamRowsWithMeta(th Theme, body int, g Glyphs) (out []render.L
 	if text == "" {
 		return []render.Line{}, []rowMeta{}, 0
 	}
+	th.images = e.pictures()
 	sl := e.streamSlot(th.Name, body)
 	// The rows describe src; text that does not still begin with it is not
 	// the text they were made from. An unchanged prefix of a builder's buffer
@@ -2612,14 +2621,14 @@ func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, t
 		meta[from].chromeCols = 0
 	}
 	if th.WorkspaceRoot != "" && strings.Contains(raw, "![") {
-		for _, att := range extractLocalMarkdownImages(raw, th.WorkspaceRoot) {
-			imgLines, span := renderImageAttachment(att, th, width, false)
+		for _, img := range extractLocalMarkdownImages(raw, th) {
 			// inlineScan.image already rendered the metadata header inline;
 			// append the half-block preview rows beneath the paragraph line.
-			if len(imgLines) > 1 {
-				out = append(out, imgLines[1:]...)
+			rows, span := th.images.preview(img.cachedImage, img.alt, th, width)
+			if len(rows) > 0 {
+				out = append(out, rows...)
 				meta = append(meta, rowMeta{image: span})
-				for range imgLines[2:] {
+				for range rows[1:] {
 					meta = append(meta, rowMeta{})
 				}
 			}

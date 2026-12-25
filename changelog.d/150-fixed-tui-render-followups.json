@@ -3,5 +3,5 @@
   "consumers": [
     "cli"
   ],
-  "summary": "Replies in the terminal UI draw more Markdown as it was meant. A code fence beside a list marker (`` 1. ```bash ``) opens a code block instead of turning the rest of the reply into code. Wrapped lines no longer split flags such as `--no-verify`, negative numbers or `https://`. Text, tables and quotes inside a list item keep its indentation. A table keeps its columns after a row with too many or too few cells. Code blocks made by indentation keep their asterisks and underscores. Bold and italic text can be nested, and the backslash of a line break is no longer shown."
+  "summary": "Replies in the terminal UI draw more Markdown as it was meant. A code fence beside a list marker (`` 1. ```bash ``) opens a code block instead of turning the rest of the reply into code, and a diff in one keeps its colours and copies without the list's indentation. Wrapped lines no longer split flags such as `--no-verify`, negative numbers or `https://`. Text, tables and quotes inside a list item keep its indentation. A table keeps its columns after a row with too many or too few cells. Code blocks made by indentation keep their asterisks and underscores. Bold and italic text can be nested, and the backslash of a line break is no longer shown."
 }
