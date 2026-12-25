@@ -65,7 +65,7 @@ func TestTheExitSweepLeavesOnlyTheServeDaemon(t *testing.T) {
 // its group is a leftover like any other.
 func TestTheExitSweepEndsWhatADeadDaemonLeft(t *testing.T) {
 	daemon := spawnStandInDaemon(t, "sleep 300 </dev/null >/dev/null 2>&1 &\necho $! > \"$PIDFILE.member\"\necho $$ > \"$PIDFILE\"")
-	raw, err := os.ReadFile(os.Getenv("PIDFILE") + ".member")
+	raw, err := os.ReadFile(os.Getenv("PIDFILE") + ".member") //nolint:gosec // the path this test put in PIDFILE, under t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}

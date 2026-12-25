@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -67,7 +68,7 @@ func TestEmphasisResolvedIsResolvedForGood(t *testing.T) {
 				if spans == nil && j >= unresolved || spans != nil && !spans[i].styled && spans[i].rawStart+j >= unresolved {
 					return b.String(), unresolved
 				}
-				b.WriteString(string(c) + string(rune('0'+int(sp.Style.Attrs))))
+				b.WriteString(string(c) + strconv.Itoa(int(sp.Style.Attrs)))
 			}
 		}
 		return b.String(), unresolved

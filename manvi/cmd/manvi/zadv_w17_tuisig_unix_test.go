@@ -94,7 +94,7 @@ func zadvAlive(t *testing.T, pid int) bool {
 	if syscall.Kill(pid, 0) != nil {
 		return false
 	}
-	out, err := exec.CommandContext(t.Context(), "/bin/ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output() // #nosec G204 -- literal.
+	out, err := exec.CommandContext(t.Context(), "/bin/ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output() // #nosec G204 G702 -- a fixed program and an integer pid.
 	return err == nil && !strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
 }
 

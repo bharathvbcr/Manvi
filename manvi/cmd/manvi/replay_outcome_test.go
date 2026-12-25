@@ -122,9 +122,9 @@ func TestAnEarlierFailedTurnIsNotTheTabsError(t *testing.T) {
 // The whole path: a provider that refuses the request, the save, the resume. The
 // provider's own words are not saved.
 func TestAFailedTurnIsStillFailedWhenResumed(t *testing.T) {
-	const secretish = "body text the provider sent"
+	const providerBody = "body text the provider sent"
 	rig := newScheduledRig(t, permissionModeAsk, sayDone)
-	t.Setenv("MANVI_LLM_LOCAL_BASE_URL", refusingServer(t, secretish))
+	t.Setenv("MANVI_LLM_LOCAL_BASE_URL", refusingServer(t, providerBody))
 	rig.host.reg = scheduledTestRegistry(t)
 	if err := rig.host.Submit(t.Context(), "S1", "boom now"); err == nil {
 		t.Fatal("the turn did not fail")
@@ -143,7 +143,7 @@ func TestAFailedTurnIsStillFailedWhenResumed(t *testing.T) {
 		t.Errorf("the resumed turn does not say it failed:\n%s", text)
 	}
 	for _, e := range loaded.Events() {
-		if e.Type == session.TurnEnd && strings.Contains(string(e.Data), secretish) {
+		if e.Type == session.TurnEnd && strings.Contains(string(e.Data), providerBody) {
 			t.Errorf("turn/end holds the provider's error body: %s", e.Data)
 		}
 	}
