@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
@@ -363,7 +364,9 @@ func (c *prReviewChain) complete(kind PRReviewKind, impact PRDevMapImpact) bool 
 // prSettledReason matches the reasons in an earlier verdict that this run
 // decides afresh for the whole pull request: the gate, the checks, the paths
 // that changed, and the findings, which are carried one by one.
-var prSettledReason = regexp.MustCompile(`^(devcouncil pr-gate |pr-gate check |verification check |not verified: |\d+ sensitive path\(s\) |\d+ dependency manifest\(s\) |\d+ (blocker|major) finding\(s\) from the reviewers$|chained review since )`)
+var prSettledReason = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^(devcouncil pr-gate |pr-gate check |verification check |not verified: |\d+ sensitive path\(s\) |\d+ dependency manifest\(s\) |\d+ (blocker|major) finding\(s\) from the reviewers$|chained review since )`)
+})
 
 // decide adds the chain's own part to a verdict. A complete chain only says what
 // it rests on. What made the earlier review ask for a person and is not settled
@@ -377,7 +380,7 @@ func (c *prReviewChain) decide(v *PRReviewVerdict, complete bool, kind PRReviewK
 			c.report.PriorHeadSHA, skipped, c.report.CarriedFindings, c.report.Depth))
 		for _, why := range c.prior.Attestation.Verdict.DecidedBy {
 			switch {
-			case prSettledReason.MatchString(why):
+			case prSettledReason().MatchString(why):
 			case strings.HasPrefix(why, prEarlierReasonPrefix):
 				v.needsReview(why)
 			default:
