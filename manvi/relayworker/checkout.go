@@ -5,13 +5,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/repocache"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
@@ -42,6 +45,27 @@ type CheckoutConfig struct {
 	// (must be https:// or loopback http:// in tests). When both MirrorRoot and
 	// CloneBaseURL are empty, DefaultCloneBaseURL is used.
 	CloneBaseURL string
+	// RepoCacheURL is an optional base URL for `devcouncil-repocache`
+	// (must be https:// or loopback http:// in tests, without embedded
+	// credentials). Required whenever a claimed job carries a
+	// `checkout_lease_token`.
+	RepoCacheURL string
+	// RepoCacheRedeemPath overrides `repocache.DefaultRedeemPath` when non-empty.
+	RepoCacheRedeemPath string
+	// RepoCacheWorkerSecret is the HMAC secret shared with `devcouncil-repocache`
+	// for authenticating `/v1/repo-cache/redeem` requests.
+	RepoCacheWorkerSecret string
+	// RepoCacheHTTPClient optionally overrides the HTTP client used to redeem
+	// checkout leases.
+	RepoCacheHTTPClient *http.Client
+	// RepoCacheNow optionally overrides the clock used for HMAC timestamps.
+	RepoCacheNow func() time.Time
+	// RepoCacheDevMapVersion optionally requests a matching BaseSHA DevMap
+	// snapshot when redeeming a checkout lease.
+	RepoCacheDevMapVersion string
+	// RepoCacheSchemaVersion optionally requests a matching BaseSHA DevMap
+	// snapshot schema version when redeeming a checkout lease.
+	RepoCacheSchemaVersion int
 	// TempDir is an optional parent directory for ephemeral checkouts.
 	// Defaults to os.TempDir().
 	TempDir string
@@ -54,14 +78,18 @@ type CheckoutConfig struct {
 }
 
 // NewCheckoutPreparer returns a CheckoutPreparer that creates an ephemeral
-// read-only shallow git checkout at job.HeadSHA with job.BaseSHA fetched from
+// read-only git checkout at job.HeadSHA with job.BaseSHA reachable. When
+// `job.CheckoutLeaseToken` is present, it redeems a read-only checkout archive
+// from `devcouncil-repocache` fail-closed (never falling back to MirrorRoot or
+// unauthenticated CloneBaseURL). Otherwise it prepares a shallow checkout from
 // a configured read-only mirror root or unauthenticated remote source.
 //
 // Security invariants:
 //   - Never uses GitHub installation tokens or interactive credential helpers.
 //   - Invokes git with `-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`,
 //     `-c submodule.recurse=false`, `-c protocol.file.allow=user`,
-//     `-c protocol.ext.allow=never`, and `-c credential.helper=`.
+//     `-c protocol.ext.allow=never`, `-c credential.helper=`, and
+//     `-c core.symlinks=false`.
 //   - Always removes the temporary checkout directory on error or via cleanup.
 func NewCheckoutPreparer(cfg CheckoutConfig) (CheckoutPreparer, error) {
 	mirrorRoot := strings.TrimSpace(cfg.MirrorRoot)
@@ -94,6 +122,36 @@ func NewCheckoutPreparer(cfg CheckoutConfig) (CheckoutPreparer, error) {
 		cloneBase = strings.TrimRight(cloneBase, "/")
 	}
 
+	repoCacheURL := strings.TrimSpace(cfg.RepoCacheURL)
+	if repoCacheURL != "" {
+		u, err := url.Parse(repoCacheURL)
+		if err != nil || u.Scheme == "" || u.Host == "" {
+			return nil, fmt.Errorf("invalid repo-cache URL %q", repoCacheURL)
+		}
+		if u.User != nil {
+			return nil, fmt.Errorf("repo-cache URL %q must not contain embedded credentials", repoCacheURL)
+		}
+		if u.Scheme != "https" && !prgate.IsLoopbackHTTPURL(repoCacheURL) {
+			return nil, fmt.Errorf("repo-cache URL %q must use https://", repoCacheURL)
+		}
+		repoCacheURL = strings.TrimRight(repoCacheURL, "/")
+	}
+	repoCacheRedeemPath := strings.TrimSpace(cfg.RepoCacheRedeemPath)
+	repoCacheWorkerSecret := strings.TrimSpace(cfg.RepoCacheWorkerSecret)
+	repoCacheDevMapVersion := strings.TrimSpace(cfg.RepoCacheDevMapVersion)
+	repoCacheSchemaVersion := cfg.RepoCacheSchemaVersion
+
+	var redeemClient *repocache.WorkerClient
+	if repoCacheURL != "" && repoCacheWorkerSecret != "" {
+		redeemClient = &repocache.WorkerClient{
+			BaseURL:      repoCacheURL,
+			RedeemPath:   repoCacheRedeemPath,
+			WorkerSecret: repoCacheWorkerSecret,
+			HTTPClient:   cfg.RepoCacheHTTPClient,
+			Now:          cfg.RepoCacheNow,
+		}
+	}
+
 	tempDir := strings.TrimSpace(cfg.TempDir)
 	initialDepth := cfg.InitialFetchDepth
 	if initialDepth <= 0 {
@@ -118,28 +176,45 @@ func NewCheckoutPreparer(cfg CheckoutConfig) (CheckoutPreparer, error) {
 			return "", nil, errors.New("checkout requires 40-hex base_sha and head_sha")
 		}
 
+		leaseToken := strings.TrimSpace(job.CheckoutLeaseToken)
+		if leaseToken != "" {
+			if redeemClient == nil {
+				return "", nil, errors.New("job includes checkout_lease_token but repo-cache URL or MANVI_REPO_CACHE_WORKER_SECRET is not configured (fail-closed)")
+			}
+			checkoutDir, cleanup, err := createTempCheckoutDir(tempDir)
+			if err != nil {
+				return "", nil, err
+			}
+			if _, err := redeemClient.RedeemCheckout(ctx, repocache.RedeemCheckoutRequest{
+				LeaseToken:      leaseToken,
+				InstallationID:  job.InstallationID,
+				Owner:           owner,
+				Repo:            repo,
+				BaseSHA:         job.BaseSHA,
+				HeadSHA:         job.HeadSHA,
+				IncludeSnapshot: true,
+				DevMapVersion:   repoCacheDevMapVersion,
+				SchemaVersion:   repoCacheSchemaVersion,
+			}, checkoutDir); err != nil {
+				cleanup()
+				return "", nil, fmt.Errorf("redeem checkout lease: %w", err)
+			}
+			if err := verifyRedeemedCheckout(ctx, checkoutDir, job.BaseSHA, job.HeadSHA); err != nil {
+				cleanup()
+				return "", nil, err
+			}
+			return checkoutDir, cleanup, nil
+		}
+
 		source, err := resolveCheckoutSource(mirrorRoot, cloneBase, owner, repo)
 		if err != nil {
 			return "", nil, err
 		}
 
-		checkoutDir, err := os.MkdirTemp(tempDir, "manvi-pr-checkout-*")
+		checkoutDir, cleanup, err := createTempCheckoutDir(tempDir)
 		if err != nil {
-			return "", nil, fmt.Errorf("create temporary checkout dir: %w", err)
+			return "", nil, err
 		}
-		cleanup := func() {
-			_ = os.RemoveAll(checkoutDir)
-		}
-		// The review refuses a checkout_path that is or passes through a
-		// symlink, and the system temp dir often does (/var -> /private/var on
-		// macOS). Resolve the directory this function just created; the
-		// repository content inside it is never resolved.
-		resolved, err := filepath.EvalSymlinks(checkoutDir)
-		if err != nil {
-			cleanup()
-			return "", nil, fmt.Errorf("resolve temporary checkout dir: %w", err)
-		}
-		checkoutDir = resolved
 
 		if err := prepareShallowCheckout(ctx, checkoutDir, source, job.BaseSHA, job.HeadSHA, initialDepth, maxDepth, maxDeepen); err != nil {
 			cleanup()
@@ -147,6 +222,43 @@ func NewCheckoutPreparer(cfg CheckoutConfig) (CheckoutPreparer, error) {
 		}
 		return checkoutDir, cleanup, nil
 	}, nil
+}
+
+func createTempCheckoutDir(tempDir string) (string, func(), error) {
+	checkoutDir, err := os.MkdirTemp(tempDir, "manvi-pr-checkout-*")
+	if err != nil {
+		return "", nil, fmt.Errorf("create temporary checkout dir: %w", err)
+	}
+	cleanup := func() {
+		_ = os.RemoveAll(checkoutDir)
+	}
+	// The review refuses a checkout_path that is or passes through a
+	// symlink, and the system temp dir often does (/var -> /private/var on
+	// macOS). Resolve the directory this function just created; the
+	// repository content inside it is never resolved.
+	resolved, err := filepath.EvalSymlinks(checkoutDir)
+	if err != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("resolve temporary checkout dir: %w", err)
+	}
+	return resolved, cleanup, nil
+}
+
+func verifyRedeemedCheckout(ctx context.Context, checkoutDir, baseSHA, headSHA string) error {
+	gotHead, err := runSafeGit(ctx, checkoutDir, "rev-parse", "--verify", "HEAD^{commit}")
+	if err != nil {
+		return fmt.Errorf("verify redeemed checkout HEAD: %w", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(gotHead), strings.TrimSpace(headSHA)) {
+		return fmt.Errorf("redeemed checkout HEAD %q does not match expected head_sha %q", gotHead, headSHA)
+	}
+	if _, err := runSafeGit(ctx, checkoutDir, "cat-file", "-e", baseSHA+"^{commit}"); err != nil {
+		return fmt.Errorf("redeemed checkout missing base_sha %s: %w", baseSHA, err)
+	}
+	if _, err := runSafeGit(ctx, checkoutDir, "merge-base", "--end-of-options", baseSHA, headSHA); err != nil {
+		return fmt.Errorf("redeemed checkout cannot resolve merge-base for %s..%s: %w", baseSHA, headSHA, err)
+	}
+	return nil
 }
 
 func resolveCheckoutSource(mirrorRoot, cloneBase, owner, repo string) (string, error) {

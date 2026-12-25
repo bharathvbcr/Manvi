@@ -1,0 +1,14 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "Manvi builds against DevCouncil 1d72e391 (was d4791ff8). It adds the `devcouncil/repocache` package that checkout lease redemption uses, including its fix to never follow a redirect. The DevMap extraction schema moves from 146 to 147 and the resolution reuse epoch from 39 to 41, and `manvi doctor` now expects a `devmap` reporting both. The dc-store (12), workbench (20) and DevMap store (45) schemas are unchanged. The serve contract gains one optional field, `cycle_break_edge`, on pull request DevMap merge-queue entries, so its digest changes.",
+  "migration_steps": [
+    "Upgrade the `devmap` binary used with Manvi to the DevCouncil 1d72e391 build; one reporting extraction schema 146 or resolution epoch 39 now fails `manvi doctor`.",
+    "Re-vendor `contracts/serve.ops.schema.json` into Waylode; its digest changed, and the new field is optional."
+  ]
+}

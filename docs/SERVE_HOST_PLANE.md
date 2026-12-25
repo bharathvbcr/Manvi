@@ -196,6 +196,8 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
       "MANVI_CRED_BROKER_TOKEN",
       "MANVI_LABS_SESSION_TOKEN",
       "MANVI_PR_REVIEW_SIGNING_KEY_FILE",
+      "MANVI_RELAY_WORKER_SECRET",
+      "MANVI_REPO_CACHE_WORKER_SECRET",
       "OPENAI_API_KEY",
       "WAYLODE_CRED_BROKER_FD",
       "WAYLODE_CRED_BROKER_SOCKET",

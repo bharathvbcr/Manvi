@@ -395,10 +395,6 @@ func (f *fakeCallbackGitHubClient) UpdateCheckRun(_ context.Context, _, _, _ str
 	return &prgateapp.CheckRunResponse{ID: id}, nil
 }
 
-func (f *fakeCallbackGitHubClient) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, _ prgateapp.PullRequestReviewRequest) (*prgateapp.PullRequestReviewResponse, error) {
-	return &prgateapp.PullRequestReviewResponse{}, nil
-}
-
 func (f *fakeCallbackGitHubClient) ListOpenPullRequests(_ context.Context, _, _, _, _ string, _ int) ([]prgateapp.OpenPullRequest, error) {
 	return nil, nil
 }
@@ -409,6 +405,10 @@ func (f *fakeCallbackGitHubClient) ListPullRequestFiles(_ context.Context, _, _,
 
 func (f *fakeCallbackGitHubClient) QuerySiblingPRs(_ context.Context, _, _, _, _ string, _, _ int) (prgateapp.SiblingDiscoverySnapshot, error) {
 	return prgateapp.SiblingDiscoverySnapshot{}, nil
+}
+
+func (f *fakeCallbackGitHubClient) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, _ prgateapp.PullRequestReviewRequest) (*prgateapp.PullRequestReviewResponse, error) {
+	return &prgateapp.PullRequestReviewResponse{ID: 1}, nil
 }
 
 func TestWorkerCompletionPassesDevCouncilHandleReviewCallback(t *testing.T) {

@@ -50,7 +50,7 @@ printf '{"ok":true,"store":"dc-store","schema_version":%d,"exclusion_index":"ver
 `, expectedDCStoreSchemaVersion, expectedDCStoreWorkbenchSchema-1, expectedDCStoreSchemaVersion))
 	devmapStub := writeCompatScript(t, stubDir, "devmap", `
 if [ "$1" = "doctor" ]; then
-  printf '{"version":"0.2.4","expected_schema_version":45,"code_graph_schema_version":2,"csr_graph_version":1,"extraction_schema_version":"146","host_contract_version":4}\n'
+  printf '{"version":"0.2.4","expected_schema_version":45,"code_graph_schema_version":2,"csr_graph_version":1,"extraction_schema_version":"147","host_contract_version":4}\n'
   exit 0
 fi
 printf '{"generation_id":1,"node_count":10,"edge_count":5}\n'
