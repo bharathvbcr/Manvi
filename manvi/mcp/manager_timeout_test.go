@@ -86,7 +86,7 @@ func main() {
 				fmt.Fprintln(os.Stdout, string(payload))
 			}
 		case "delayed":
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(3 * time.Second)
 			payload, _ := json.Marshal(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      id,
@@ -355,10 +355,11 @@ func TestLongerCallerDeadlineIsCappedByServerTimeout(t *testing.T) {
 		Name:    "delayed",
 		Command: stub,
 		Args:    []string{"delayed"},
-		Timeout: 50 * time.Millisecond,
+		// Starting the server is held to it too, so it must outlast a slow start.
+		Timeout: time.Second,
 	}
 
-	// The server takes 150ms (> 50ms cfg.Timeout); the caller allows 2s.
+	// The server takes 3s (> 1s cfg.Timeout); the caller allows 10s.
 	t.Run("direct client", func(t *testing.T) {
 		client, err := NewClient(cfg)
 		if err != nil {
@@ -366,17 +367,17 @@ func TestLongerCallerDeadlineIsCappedByServerTimeout(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = client.Close() })
 
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
 		start := time.Now()
 		_, err = client.CallTool(ctx, "slow_op", map[string]any{})
 		elapsed := time.Since(start)
 		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("direct Client.CallTool err = %v, want context.DeadlineExceeded from the 50ms ceiling", err)
+			t.Fatalf("direct Client.CallTool err = %v, want context.DeadlineExceeded from the 1s ceiling", err)
 		}
-		if elapsed >= 1500*time.Millisecond {
-			t.Errorf("direct Client.CallTool took %s; the 50ms ceiling must cap the 2s caller deadline", elapsed)
+		if elapsed >= 2900*time.Millisecond {
+			t.Errorf("direct Client.CallTool took %s; the 1s ceiling must cap the 10s caller deadline", elapsed)
 		}
 	})
 
@@ -392,7 +393,7 @@ func TestLongerCallerDeadlineIsCappedByServerTimeout(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
 		start := time.Now()
@@ -401,11 +402,11 @@ func TestLongerCallerDeadlineIsCappedByServerTimeout(t *testing.T) {
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("Manager.CallTool err = %v, want context.DeadlineExceeded", err)
 		}
-		if !strings.Contains(err.Error(), "timed out after 50ms") {
+		if !strings.Contains(err.Error(), "timed out after 1s") {
 			t.Errorf("expected server timeout annotation in error, got %q", err.Error())
 		}
-		if elapsed >= 1500*time.Millisecond {
-			t.Errorf("Manager.CallTool took %s; the 50ms budget must cap the 2s caller deadline", elapsed)
+		if elapsed >= 2900*time.Millisecond {
+			t.Errorf("Manager.CallTool took %s; the 1s budget must cap the 10s caller deadline", elapsed)
 		}
 	})
 }

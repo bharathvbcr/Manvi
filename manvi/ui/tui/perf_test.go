@@ -564,6 +564,9 @@ func TestAStreamedReplyRendersAsAWholeOne(t *testing.T) {
 		for step, d := range randomReply(rng, 20+rng.Intn(80)) {
 			ev.Text = d
 			s.Append(ev)
+			if len(s.entries) == 0 {
+				continue // blank text ahead of the reply opens no entry
+			}
 			e := s.entries[0]
 			switch op := rng.Intn(100); {
 			case op < 5:

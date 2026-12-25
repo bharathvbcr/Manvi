@@ -1,7 +1,12 @@
 package tui
 
 import (
+	"errors"
+	"io/fs"
+	"net/url"
+	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -628,15 +633,23 @@ func (a *App) runAttachCommand(v *AgentView, args string) []Effect {
 		return nil
 	}
 	// Strip surrounding quotes if the operator quoted a path with spaces.
-	if len(rawPath) >= 2 && ((rawPath[0] == '"' && rawPath[len(rawPath)-1] == '"') ||
-		(rawPath[0] == '\'' && rawPath[len(rawPath)-1] == '\'')) {
-		rawPath = rawPath[1 : len(rawPath)-1]
+	rawPath = unquoteArg(rawPath)
+	load := func(path string) (ui.ImageAttachment, error) {
+		if !filepath.IsAbs(path) && a.Theme.WorkspaceRoot != "" {
+			path = filepath.Join(a.Theme.WorkspaceRoot, path)
+		}
+		return ui.LoadImageFile(path)
 	}
-	resolved := rawPath
-	if !filepath.IsAbs(resolved) && a.Theme.WorkspaceRoot != "" {
-		resolved = filepath.Join(a.Theme.WorkspaceRoot, resolved)
+	// As typed first, so a file whose name holds a "~" or a backslash is found.
+	// Windows allows no colon in a name, so there it refuses a file:// URL
+	// instead of saying that no such file exists.
+	att, err := load(rawPath)
+	if isURL := len(rawPath) > 7 && strings.EqualFold(rawPath[:7], "file://"); errors.Is(err, fs.ErrNotExist) || err != nil && isURL {
+		if meant := shellPath(rawPath); meant != rawPath {
+			rawPath = meant
+			att, err = load(rawPath)
+		}
 	}
-	att, err := ui.LoadImageFile(resolved)
 	if err != nil {
 		a.setNotice("cannot attach image: "+err.Error(), StatusWarn)
 		return nil
@@ -650,6 +663,40 @@ func (a *App) runAttachCommand(v *AgentView, args string) []Effect {
 	v.Focus = CtxPrompt
 	a.emitNotice(TopicPaste, "attached "+chip, StatusInfo)
 	return nil
+}
+
+// shellPath reads a path the way a shell or a file manager writes one, which is
+// how a terminal types a file that is dropped on it: a file:// URL, a "~" for
+// the home directory, blanks behind backslashes.
+func shellPath(raw string) string {
+	if len(raw) > 7 && strings.EqualFold(raw[:7], "file://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Path == "" || u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			return raw
+		}
+		if p := u.Path; runtime.GOOS == "windows" && len(p) > 2 && p[2] == ':' {
+			return filepath.FromSlash(p[1:])
+		}
+		return u.Path
+	}
+	rest, inHome := strings.CutPrefix(raw, "~/")
+	if runtime.GOOS != "windows" && strings.Contains(rest, "\\") {
+		var b strings.Builder
+		for i := 0; i < len(rest); i++ {
+			if rest[i] == '\\' && i+1 < len(rest) {
+				i++
+			}
+			b.WriteByte(rest[i])
+		}
+		rest = b.String()
+	}
+	if inHome {
+		if home, err := os.UserHomeDir(); err == nil {
+			return filepath.Join(home, rest)
+		}
+		return raw
+	}
+	return rest
 }
 
 func paletteNote(spec CommandSpec) string {

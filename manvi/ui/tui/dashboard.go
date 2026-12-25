@@ -4,6 +4,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/fx"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -293,8 +294,13 @@ func (d *Dashboard) Draw(b *render.Buffer, r render.Rect, th Theme, views []*Age
 			meta = meta.Append(g.Granted+" "+itoa(v.Status.Grants)+" granted  ",
 				rowStyle(render.Style{Fg: th.Fg, Bg: th.Bg, Attrs: render.Bold}))
 		}
-		if deg := beyondPostureDegraded(v.Status.Posture, v.Status.Degraded); len(deg) > 0 {
-			meta = meta.Append(g.Degraded+" "+itoa(len(deg))+" unrun  ",
+		unrun, outcomes := ui.SplitDegraded(beyondPostureDegraded(v.Status.Posture, v.Status.Degraded))
+		if len(unrun) > 0 {
+			meta = meta.Append(g.Degraded+" "+itoa(len(unrun))+" unrun  ",
+				rowStyle(th.Status(StatusDegraded)))
+		}
+		if len(outcomes) > 0 {
+			meta = meta.Append(g.Degraded+" "+itoa(len(outcomes))+" not clean  ",
 				rowStyle(th.Status(StatusDegraded)))
 		}
 		if !v.Activity().IsZero() {
@@ -349,8 +355,12 @@ func (d *Dashboard) drawPreview(b *render.Buffer, r render.Rect, th Theme, v *Ag
 	}
 	lines = append(lines, postureLine)
 
-	if summary := summarizeDegraded(beyondPostureDegraded(st.Posture, st.Degraded), 2); summary != "" {
+	unrun, outcomes := ui.SplitDegraded(beyondPostureDegraded(st.Posture, st.Degraded))
+	if summary := summarizeDegraded(unrun, 2); summary != "" {
 		lines = append(lines, render.WrapText("Unrun: "+summary, pane.W, th.Status(StatusDegraded))...)
+	}
+	if summary := summarizeDegraded(outcomes, 2); summary != "" {
+		lines = append(lines, render.WrapText("Not clean: "+summary, pane.W, th.Status(StatusDegraded))...)
 	}
 
 	lines = append(lines, render.Line{})

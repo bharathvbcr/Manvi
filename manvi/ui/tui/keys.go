@@ -652,6 +652,7 @@ func (a *App) key(binding string) []Effect {
 				if label, text := v.Inspector.CopyContent(v); text != "" {
 					return []Effect{EffectCopy{Text: text, Label: label}}
 				}
+				a.setNotice("nothing to copy in this tab", StatusWarn)
 				return nil
 			}
 			if drag := v.Scroll.DragSelectedText(); drag != "" {
@@ -660,6 +661,7 @@ func (a *App) key(binding string) []Effect {
 			if text := v.Scroll.SelectedText(); text != "" {
 				return []Effect{EffectCopy{Text: text}}
 			}
+			a.noticeNothingToCopy(v)
 		}
 		return nil
 	case CmdHistoryPrev:
