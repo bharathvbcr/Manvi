@@ -115,7 +115,24 @@ func TestManagedFollowCursorStreamingDeltasAndHierarchy(t *testing.T) {
 	if len(res2.Events) != 1 || res2.Events[0].Status != "completed" {
 		t.Fatalf("expected completed event, got %+v", res2.Events)
 	}
-	if !res2.Ended || res2.NextSeq != 4 {
-		t.Fatalf("expected Ended=true NextSeq=4, got Ended=%v NextSeq=%d", res2.Ended, res2.NextSeq)
+	if res2.NextSeq != 4 {
+		t.Fatalf("NextSeq = %d, want 4", res2.NextSeq)
+	}
+
+	// The event can be read before the job closes. A client then follows on from
+	// its cursor, and is told of the end without being sent an event twice.
+	if !res2.Ended {
+		raw3, _ := json.Marshal(managedFollowParams{
+			ID:       job.id,
+			AfterSeq: &res2.NextSeq,
+			WaitMS:   10_000,
+		})
+		res3, err := runner.Follow(raw3)
+		if err != nil {
+			t.Fatalf("Follow(after_seq=4): %v", err)
+		}
+		if !res3.Ended || res3.NextSeq != 4 || len(res3.Events) != 0 {
+			t.Fatalf("expected Ended=true NextSeq=4 and no events, got %+v", res3)
+		}
 	}
 }

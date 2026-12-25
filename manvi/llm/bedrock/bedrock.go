@@ -159,15 +159,20 @@ var catalogue = llm.Catalogue{
 	// Bedrock serves the 5.6 models through us. and global. profiles only, and
 	// Opus 5.6 only to an account with 30-day data retention turned on
 	// (platform.claude.com, Claude on Amazon Bedrock, read 2026-12-21).
-	"anthropic.claude-opus-5-6":                withoutSampling(bedrockModel("anthropic.claude-opus-5-6", 1_000_000, 128_000, true, false)),
-	"anthropic.claude-sonnet-5-6":              withoutSampling(bedrockModel("anthropic.claude-sonnet-5-6", 1_000_000, 128_000, true, false)),
-	"anthropic.claude-opus-5-5":                withoutSampling(bedrockModel("anthropic.claude-opus-5-5", 1_000_000, 128_000, true, false)),
-	"anthropic.claude-sonnet-5-5":              withoutSampling(bedrockModel("anthropic.claude-sonnet-5-5", 1_000_000, 128_000, true, false)),
-	"anthropic.claude-haiku-5-5":               withoutSampling(bedrockModel("anthropic.claude-haiku-5-5", 1_000_000, 128_000, true, false)),
-	"anthropic.claude-opus-4-6-v1":             bedrockModel("anthropic.claude-opus-4-6-v1", 1_000_000, 128_000, true, true),
-	"anthropic.claude-sonnet-4-6":              bedrockModel("anthropic.claude-sonnet-4-6", 1_000_000, 64_000, true, true),
-	"anthropic.claude-haiku-4-5-20251001-v1:0": bedrockModel("anthropic.claude-haiku-4-5-20251001-v1:0", 200_000, 64_000, true, true),
-	"amazon.ergo-1.0":                          bedrockModel("amazon.ergo-1.0", 1_000_000, 131_072, false, false),
+	//
+	// withPromptCache is set only where Bedrock's prompt-caching page gives the
+	// model a minimum for explicit cache points through Converse (read
+	// 2026-12-25). An entry without it is either named there as taking none or
+	// not named at all, and its requests carry none.
+	"anthropic.claude-opus-5-6":                withPromptCache(withoutSampling(bedrockModel("anthropic.claude-opus-5-6", 1_000_000, 128_000, true, false)), 512, true),
+	"anthropic.claude-sonnet-5-6":              withPromptCache(withoutSampling(bedrockModel("anthropic.claude-sonnet-5-6", 1_000_000, 128_000, true, false)), 512, true),
+	"anthropic.claude-opus-5-5":                withPromptCache(withoutSampling(bedrockModel("anthropic.claude-opus-5-5", 1_000_000, 128_000, true, false)), 512, true),
+	"anthropic.claude-sonnet-5-5":              withPromptCache(withoutSampling(bedrockModel("anthropic.claude-sonnet-5-5", 1_000_000, 128_000, true, false)), 512, true),
+	"anthropic.claude-haiku-5-5":               withPromptCache(withoutSampling(bedrockModel("anthropic.claude-haiku-5-5", 1_000_000, 128_000, true, false)), 512, true),
+	"anthropic.claude-opus-4-6-v1":             withPromptCache(bedrockModel("anthropic.claude-opus-4-6-v1", 1_000_000, 128_000, true, true), 4096, true),
+	"anthropic.claude-sonnet-4-6":              withPromptCache(bedrockModel("anthropic.claude-sonnet-4-6", 1_000_000, 64_000, true, true), 1024, true),
+	"anthropic.claude-haiku-4-5-20251001-v1:0": withPromptCache(bedrockModel("anthropic.claude-haiku-4-5-20251001-v1:0", 200_000, 64_000, true, true), 4096, true),
+	"amazon.ergo-1.0":                          withPromptCache(bedrockModel("amazon.ergo-1.0", 1_000_000, 131_072, false, false), 1024, false),
 	"deepseek.v3.2":                            bedrockModel("deepseek.v3.2", 164_000, 8_000, false, false),
 	"qwen.qwen3-coder-next":                    bedrockModel("qwen.qwen3-coder-next", 256_000, 16_000, false, false),
 	"moonshotai.kimi-k3":                       bedrockModel("moonshotai.kimi-k3", 1_000_000, 128_000, true, false),

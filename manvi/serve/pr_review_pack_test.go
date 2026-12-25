@@ -44,7 +44,7 @@ func TestPackPRDiffNamesWhatDidNotFit(t *testing.T) {
 	big := fileDiff("big.go", strings.Repeat("+line\n", 200))
 	seeded := fileDiff("seeded.go", strings.Repeat("+x\n", 20))
 	budget := len(small) + len(seeded) + 10
-	p := packPRDiff([][]prDiffFile{splitPRDiff(big + small + seeded)}, []string{""}, map[string]int{"seeded.go": 2}, budget)
+	p := packPRDiff([][]prDiffFile{splitPRDiff(big + small + seeded)}, []string{""}, map[string]int{"seeded.go": 2}, nil, budget)
 	if !slices.Equal(p.shown, []string{"seeded.go", "small.go"}) {
 		t.Fatalf("shown = %v", p.shown)
 	}
@@ -64,7 +64,7 @@ func TestPackPRDiffNamesWhatDidNotFit(t *testing.T) {
 func TestPackPRDiffPrefersFilesHoldingChangedSymbols(t *testing.T) {
 	small := fileDiff("small.go", "-a\n+b\n")
 	seeded := fileDiff("seeded.go", strings.Repeat("+x\n", 20))
-	p := packPRDiff([][]prDiffFile{splitPRDiff(small + seeded)}, []string{""}, map[string]int{"seeded.go": 1}, len(seeded)+1)
+	p := packPRDiff([][]prDiffFile{splitPRDiff(small + seeded)}, []string{""}, map[string]int{"seeded.go": 1}, nil, len(seeded)+1)
 	if !slices.Equal(p.shown, []string{"seeded.go"}) {
 		t.Fatalf("shown = %v", p.shown)
 	}
@@ -72,7 +72,7 @@ func TestPackPRDiffPrefersFilesHoldingChangedSymbols(t *testing.T) {
 
 func TestPackPRDiffTruncatesOnlyALoneOversizedFileAndSaysSo(t *testing.T) {
 	big := fileDiff("big.go", strings.Repeat("+line\n", 50)) + "@@ -9 +9 @@\n" + strings.Repeat("+tail\n", 50)
-	p := packPRDiff([][]prDiffFile{splitPRDiff(big)}, []string{""}, nil, len(big)/2)
+	p := packPRDiff([][]prDiffFile{splitPRDiff(big)}, []string{""}, nil, nil, len(big)/2)
 	if !slices.Equal(p.shown, []string{"big.go"}) || !slices.Equal(p.omissions, []PRFileOmission{{Path: "big.go", Reason: PROmitTruncated}}) {
 		t.Fatalf("shown=%v omissions=%+v", p.shown, p.omissions)
 	}
@@ -88,7 +88,7 @@ func TestPackPRDiffTruncatesOnlyALoneOversizedFileAndSaysSo(t *testing.T) {
 // not reduced to its header with nothing to review.
 func TestPackPRDiffCutsASingleHunkFileAtALine(t *testing.T) {
 	big := fileDiff("new.go", strings.Repeat("+code\n", 400))
-	p := packPRDiff([][]prDiffFile{splitPRDiff(big)}, []string{""}, nil, 600)
+	p := packPRDiff([][]prDiffFile{splitPRDiff(big)}, []string{""}, nil, nil, 600)
 	if !strings.Contains(p.text, "+code\n") || len(p.text) > 600 {
 		t.Fatalf("len=%d text:\n%s", len(p.text), p.text)
 	}
@@ -103,7 +103,7 @@ func TestPackPRDiffCutsASingleHunkFileAtALine(t *testing.T) {
 func TestPackPRDiffSkipsAnOversizedFileAndPacksTheRest(t *testing.T) {
 	huge := fileDiff("huge.go", strings.Repeat("+x\n", 1000))
 	small := fileDiff("small.go", "-a\n+b\n")
-	p := packPRDiff([][]prDiffFile{splitPRDiff(huge + small)}, []string{""}, map[string]int{"huge.go": 9}, len(small)+50)
+	p := packPRDiff([][]prDiffFile{splitPRDiff(huge + small)}, []string{""}, map[string]int{"huge.go": 9}, nil, len(small)+50)
 	if !slices.Equal(p.shown, []string{"small.go"}) || !slices.Equal(p.omissions, []PRFileOmission{{Path: "huge.go", Reason: PROmitBudget}}) {
 		t.Fatalf("shown=%v omissions=%+v", p.shown, p.omissions)
 	}
@@ -113,7 +113,7 @@ func TestPackPRDiffNamesBinaryDeletedAndLockfiles(t *testing.T) {
 	diff := fileDiff("a.go", "-x\n+y\n") + fileDiff("go.sum", "+h1:abc\n") +
 		"diff --git a/img.png b/img.png\nindex 1..2 100644\nBinary files a/img.png and b/img.png differ\n" +
 		"diff --git a/old.go b/old.go\ndeleted file mode 100644\n--- a/old.go\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n"
-	p := packPRDiff([][]prDiffFile{splitPRDiff(diff)}, []string{""}, nil, 1<<20)
+	p := packPRDiff([][]prDiffFile{splitPRDiff(diff)}, []string{""}, nil, nil, 1<<20)
 	want := []PRFileOmission{{"go.sum", PROmitLockfile}, {"img.png", PROmitBinary}, {"old.go", PROmitDeleted}}
 	if !slices.Equal(p.shown, []string{"a.go"}) || !slices.Equal(p.omissions, want) {
 		t.Fatalf("shown=%v omissions=%+v", p.shown, p.omissions)

@@ -81,6 +81,8 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a coding-agen
   `manvi-desktop` broker protocol.
 - [**Terminal UI & Event Subsystem**](TUI_AND_EVENT_SUBSYSTEM.md)  
   Modern full-screen Elm-loop TUI, multi-session tab strip, dynamic live theme switcher (`/theme`, `Ctrl+Y`), session modal (`Ctrl+S`), syntax highlighting, damage-diffed painter (per-tick allocation overhead is unverified in committed benchmarks), and keybindings.
+- [**Pull Request Review in GitHub Actions**](PR_REVIEW_ACTION.md)  
+  Running `manvi review` on pull requests with no model, a local model or your own key, what each is worth, and what still needs a release.
 - [**CLI & Configuration Reference**](CLI_AND_CONFIGURATION.md)  
   Complete CLI subcommand reference, exit codes (`0` through `5`, `10` and `11` for `manvi run`, `6`/`7` for `manvi check`, `8`/`9` for `manvi --version --check`), full flag catalogue, mutability scopes (`human` vs `startup`), `.devcouncil/config.yaml` schema, and posture matrix.
 - [**DevCouncil Native Tool Suite Reference**](TOOLS_REFERENCE.md)  

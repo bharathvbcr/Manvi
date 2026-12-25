@@ -140,6 +140,9 @@ func buildWorkerFromEnv(cfg workerCLIConfig, getenv func(string) string) (*relay
 		PollInterval:    cfg.pollInterval,
 		ReviewTimeout:   cfg.reviewTimeout,
 		Cleanup:         cleanup,
+		Logf: func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "manvi-review-worker: "+format+"\n", args...)
+		},
 	})
 	if err != nil {
 		cleanup()
@@ -183,6 +186,9 @@ func run(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// The first signal lets a finished review be delivered, which can take
+	// minutes while the relay is down. A second one ends the process at once.
+	context.AfterFunc(ctx, stop)
 
 	fmt.Fprintf(os.Stderr, "manvi-review-worker: polling %s\n", cfg.relayURL)
 	if err := worker.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {

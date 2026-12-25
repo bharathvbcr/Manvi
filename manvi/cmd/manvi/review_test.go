@@ -572,6 +572,131 @@ func makeReviewTestBlastJSON(t *testing.T, root, since, head string) string {
 	return string(raw)
 }
 
+// localReviewCLIProvider is a loopback model server: no consent, no prices.
+type localReviewCLIProvider struct{ fakeReviewCLIProvider }
+
+func (*localReviewCLIProvider) Name() string    { return "local" }
+func (*localReviewCLIProvider) BaseURL() string { return "http://127.0.0.1:11434/v1" }
+
+// --verify-findings reaches the engine and its result reaches the reader. The
+// fake model streams no text, so what is shown is that the check failed and the
+// finding stands.
+func TestReviewCommandVerifyFindingsFlag(t *testing.T) {
+	repoDir, base, head := initReviewTestRepo(t)
+	reply := `{"summary":"found","findings":[{"id":"x","severity":"major","category":"correctness","confidence":"high","path":"main.go","line":3,"quote":"func Foo() int { return 2 }","summary":"Foo is wrong"}]}`
+	run := func(t *testing.T, extra ...string) string {
+		t.Helper()
+		mod := &serve.PRReviewModule{Deps: serve.PRReviewDeps{
+			NewProvider: func(context.Context) (llm.Provider, string, error) {
+				return &localReviewCLIProvider{fakeReviewCLIProvider{reply: reply}}, "fake-model", nil
+			},
+			AllowBuiltinRedaction: true,
+			NewSessionLog:         newSessionLog,
+			SessionStore:          sessiontest.NewStore(t, t.TempDir()),
+		}}
+		var out, notes bytes.Buffer
+		err := reviewCommandWithModule(context.Background(), &out, &notes, nil, append([]string{
+			"--checkout", repoDir, "--base", base, "--head", head, "--no-devmap",
+		}, extra...), mod)
+		if got := statusFor(err, &notes); got != 11 && got != 10 {
+			t.Fatalf("statusFor(%v) = %d\n%s", err, got, out.String())
+		}
+		return out.String()
+	}
+	if out := run(t); strings.Contains(out, "Second check") {
+		t.Fatalf("a check nobody asked for is reported:\n%s", out)
+	}
+	out := run(t, "--verify-findings")
+	for _, w := range []string{"Second check of blocker and major findings (advice only): failed (", "\n  - f-1 main.go:3: inconclusive (not checked)\n", "[major] main.go:3"} {
+		if !strings.Contains(out, w) {
+			t.Fatalf("output lacks %q:\n%s", w, out)
+		}
+	}
+	if !strings.Contains(reviewUsage, "--verify-findings") {
+		t.Fatal("help does not list --verify-findings")
+	}
+}
+
+// A prior review the command cannot read or rely on never stops the review: it
+// is a full one that says why, on stderr too when the file itself was no good.
+func TestReviewCommandPriorReviewFlag(t *testing.T) {
+	repoDir, base, head := initReviewTestRepo(t)
+	outside := t.TempDir()
+	write := func(path, body string) string {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	run := func(t *testing.T, extra ...string) (serve.PRReviewResult, string, string) {
+		t.Helper()
+		mod := &serve.PRReviewModule{Deps: serve.PRReviewDeps{
+			NewProvider: func(context.Context) (llm.Provider, string, error) {
+				return &localReviewCLIProvider{fakeReviewCLIProvider{reply: `{"summary":"ok","findings":[]}`}}, "fake-model", nil
+			},
+			AllowBuiltinRedaction: true,
+			NewSessionLog:         newSessionLog,
+			SessionStore:          sessiontest.NewStore(t, t.TempDir()),
+		}}
+		var out, notes bytes.Buffer
+		err := reviewCommandWithModule(context.Background(), &out, &notes, nil, append([]string{
+			"--checkout", repoDir, "--base", base, "--head", head, "--no-devmap", "--json",
+		}, extra...), mod)
+		if got := statusFor(err, &notes); got != 11 && got != 10 {
+			t.Fatalf("statusFor(%v) = %d\n%s", err, got, out.String())
+		}
+		var res serve.PRReviewResult
+		if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+			t.Fatal(err)
+		}
+		return res, notes.String(), out.String()
+	}
+
+	res, notes, earlier := run(t)
+	if res.ReviewChain != nil || strings.Contains(notes, "prior-review") {
+		t.Fatalf("a prior review nobody gave is reported: %+v\n%s", res.ReviewChain, notes)
+	}
+	link := filepath.Join(outside, "link.json")
+	if err := os.Symlink(write(filepath.Join(repoDir, "inside.json"), earlier), link); err != nil {
+		link = filepath.Join(repoDir, "inside.json") // a host that makes no symlinks
+	}
+	for _, c := range []struct{ name, path, why string }{
+		{"missing", filepath.Join(outside, "none.json"), "not there"},
+		{"in the checkout", filepath.Join(repoDir, "inside.json"), "inside the checkout"},
+		{"a link into the checkout", link, "inside the checkout"},
+		{"not a file", outside, "not a regular file"},
+		{"not JSON", write(filepath.Join(outside, "cut.json"), earlier[:len(earlier)/2]), "not the JSON output"},
+		{"too large", write(filepath.Join(outside, "big.json"), earlier+strings.Repeat(" ", maxPriorReviewBytes)), "over 2 MiB"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			res, notes, _ := run(t, "--prior-review", c.path)
+			if res.ReviewChain == nil || res.ReviewChain.Used || !strings.Contains(res.ReviewChain.FallbackReason, c.why) {
+				t.Fatalf("review_chain = %+v, want a full review because it is %q", res.ReviewChain, c.why)
+			}
+			if !strings.Contains(notes, "--prior-review was not used") || !strings.Contains(notes, c.why) || res.IncrementalFromSHA != "" {
+				t.Fatalf("notes = %q, incremental from %q", notes, res.IncrementalFromSHA)
+			}
+			// It is written before anyone knows whether a reviewer will run.
+			if strings.Contains(notes, "full review") {
+				t.Fatalf("the note promises a full review: %q", notes)
+			}
+		})
+	}
+
+	// A readable one reaches the engine, which finds it has no key to check it.
+	res, notes, _ = run(t, "--prior-review", write(filepath.Join(outside, "earlier.json"), earlier))
+	if res.ReviewChain == nil || !strings.Contains(res.ReviewChain.FallbackReason, "signing key") || strings.Contains(notes, "prior-review") {
+		t.Fatalf("review_chain = %+v, notes %q", res.ReviewChain, notes)
+	}
+	if !strings.Contains(reviewUsage, "--prior-review") {
+		t.Fatal("help does not list --prior-review")
+	}
+	if strings.Contains(reviewUsage, "the review is a full one and") {
+		t.Fatal("help promises a full review whenever the prior one is not used")
+	}
+}
+
 func TestReviewCommandRefreshDevMapIndexFlag(t *testing.T) {
 	repoDir, base, head := initReviewTestRepo(t)
 	resolvedRoot, err := filepath.EvalSymlinks(repoDir)

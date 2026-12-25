@@ -45,7 +45,9 @@ type fakeFullPRDevmap struct {
 
 func (f *fakeFullPRDevmap) Extended(ctx context.Context, q devmapext.Query) (mapclient.AdvancedResult, error) {
 	if q.Kind == devmapext.QueryBlast && len(f.blastSeq) > 0 {
+		f.mu.Lock()
 		f.queries = append(f.queries, q)
+		f.mu.Unlock()
 		idx := f.blastIdx
 		if idx >= len(f.blastSeq) {
 			idx = len(f.blastSeq) - 1

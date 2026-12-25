@@ -31,6 +31,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -410,7 +411,11 @@ func (c *HTTPRelayClient) SubmitCompletion(ctx context.Context, completion Revie
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64*1024))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("submit review completion failed (HTTP %d)", resp.StatusCode)
+		return &RelayStatusError{
+			Op:         "submit review completion",
+			StatusCode: resp.StatusCode,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+		}
 	}
 	return nil
 }
@@ -428,6 +433,9 @@ type WorkerConfig struct {
 	PollInterval    time.Duration
 	ReviewTimeout   time.Duration
 	Cleanup         func()
+	// Logf receives one line for each relay failure the worker retries, gives
+	// up on, or would otherwise pass over. Nil is log.Printf.
+	Logf func(format string, args ...any)
 }
 
 // Worker claims metered `work.review.pr` jobs from `gitpulse-relay`, runs
@@ -480,6 +488,9 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 	}
 	if cfg.ReviewTimeout <= 0 {
 		cfg.ReviewTimeout = DefaultReviewTimeout
+	}
+	if cfg.Logf == nil {
+		cfg.Logf = log.Printf
 	}
 
 	// Enforce immutable security invariants on PRReviewModule.Deps:
@@ -575,6 +586,10 @@ func (w *Worker) ExecuteJob(ctx context.Context, job ReviewJob) ReviewCompletion
 	defer cancel()
 
 	params := BuildPRReviewParams(job, checkoutPath)
+	// Building the DevMap index writes into the checkout, so it is asked for
+	// only in one this worker prepared. Without a preparer the path came from
+	// the relay, and a build would write into a directory the relay chose.
+	params.RefreshDevMapIndex = w.cfg.PrepareCheckout != nil
 	res, reviewErr := w.cfg.Module.RunPRReview(reviewCtx, params)
 	if reviewErr != nil {
 		comp.Error = reviewErr.Message
@@ -594,8 +609,9 @@ func (w *Worker) ExecuteJob(ctx context.Context, job ReviewJob) ReviewCompletion
 }
 
 // ProcessOne claims at most one job from the relay queue, executes
-// `work.review.pr`, and submits the completion. Returns (true, nil) if a job
-// was processed, or (false, nil) if the queue was empty.
+// `work.review.pr`, and submits the completion, retrying a relay that may
+// recover. Returns (true, nil) if a job was processed, or (false, nil) if the
+// queue was empty. Cancelling ctx stops the review but not the submission.
 func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 	if w.cfg.Queue == nil {
 		return false, errors.New("relay queue is not configured")
@@ -605,14 +621,13 @@ func (w *Worker) ProcessOne(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	comp := w.ExecuteJob(ctx, *job)
-	if err := w.cfg.Queue.SubmitCompletion(ctx, comp); err != nil {
-		return true, err
-	}
-	return true, nil
+	return true, w.submitCompletion(ctx, comp)
 }
 
-// Run polls `gitpulse-relay` until ctx is cancelled.
+// Run polls `gitpulse-relay` until ctx is cancelled. A job in hand then still
+// has its completion submitted before Run returns, within submitDeadline.
 func (w *Worker) Run(ctx context.Context) error {
+	lastClaimErr := ""
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -622,6 +637,12 @@ func (w *Worker) Run(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			// submitCompletion logs its own failures. A failed claim repeats
+			// every poll while the relay is down, so it is logged when it changes.
+			if !processed && err.Error() != lastClaimErr {
+				lastClaimErr = err.Error()
+				w.cfg.Logf("claim from the relay failed, still polling: %v", err)
+			}
 			// Back off briefly on transient relay errors.
 			select {
 			case <-ctx.Done():
@@ -630,6 +651,7 @@ func (w *Worker) Run(ctx context.Context) error {
 			}
 			continue
 		}
+		lastClaimErr = ""
 		if processed {
 			continue
 		}

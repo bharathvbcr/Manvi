@@ -708,6 +708,14 @@ func isUnsupportedAdvancedQueryError(detail string) bool {
 	return strings.Contains(strings.ToLower(detail), "unsupported advanced query")
 }
 
+// IsIndexNotReady reports whether err is DevMap saying it has no index it can
+// answer from: none was built yet, or its schema is not one this devmap reads.
+// The pinned DevCouncil returns no typed error for it, only this text, so the
+// match lives here and nowhere else.
+func IsIndexNotReady(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "devmap query is not ready")
+}
+
 func shouldFallbackToExtendedCLI(kind devmap.QueryKind, err error) bool {
 	if err == nil {
 		return false
@@ -715,7 +723,7 @@ func shouldFallbackToExtendedCLI(kind devmap.QueryKind, err error) bool {
 	msg := err.Error()
 	if strings.Contains(msg, "index changed during") ||
 		strings.Contains(msg, "host contract") ||
-		strings.Contains(msg, "query is not ready") ||
+		IsIndexNotReady(err) ||
 		strings.Contains(msg, "exceeded") {
 		return false
 	}

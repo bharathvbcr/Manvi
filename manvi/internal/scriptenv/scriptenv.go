@@ -56,6 +56,7 @@ var Names = []string{
 	"MANVI_PR_REVIEW_ALLOW_EGRESS",            // cmd/manvi/review.go
 	"MANVI_PR_REVIEW_PROVIDER",                // cmd/manvi/serve.go
 	"MANVI_PR_REVIEW_SIGNING_KEY_FILE",        // cmd/manvi/serve.go
+	"MANVI_REVIEW_PROGRESS_FILE",              // cmd/manvi/review_progress.go
 	"MANVI_LABS_PROXY_SOCKET",                 // cmd/manvibench/protocol.go
 	"MANVI_FORGE_OFFLOAD",                     // devcouncil/forge_offload.go
 	"MANVI_FORGE_OFFLOAD_SSH_AGENT",           // devcouncil/forge_offload.go
