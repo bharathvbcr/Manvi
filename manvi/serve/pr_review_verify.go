@@ -468,6 +468,20 @@ func affectedTestsZeroPathsReason(blast *mapclient.Blast) string {
 	return "devmap blast complete; zero affected test paths discovered"
 }
 
+// autoFixTestsUnavailable says why no affected test can vouch for an auto-fix,
+// or returns "" when testPaths can. Most blasts are incomplete, because the walk
+// stops at its depth cap, so an incomplete one that names tests is enough. One
+// that did not read the change is not, whatever tests the caller added.
+func autoFixTestsUnavailable(blast *mapclient.Blast, testPaths []string) string {
+	if blast != nil && slices.ContainsFunc(blast.Unavailable, func(u mapclient.BlastUnavailable) bool { return u.Kind == "change_unreadable" }) {
+		return "no affected test can verify a fix: devmap could not read the change"
+	}
+	if len(testPaths) == 0 {
+		return "no affected test can verify a fix: " + affectedTestsZeroPathsReason(blast)
+	}
+	return ""
+}
+
 func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string, runner PRVerifyCmdRunner) []PRVerificationCheck {
 	var checks []PRVerificationCheck
 	if len(testPaths) > maxPRAffectedTestPaths {
