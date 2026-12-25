@@ -337,5 +337,6 @@ the same file. Every empty list on the tuning repositories was asked for again a
 DevMap's real answer.
 
 The fault also shows how the shipped gate behaves when DevMap cannot read a change:
-the auto-fix check called the fix verified on 123 of 123 broken mutants, with no
-test run and no notice.
+the auto-fix check called the fix verified on 123 of 123 broken mutants with no test
+run, and its result does not mention it. The review's own test check does say
+`not_run`, and its DevMap report is marked incomplete.
