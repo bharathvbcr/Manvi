@@ -333,6 +333,13 @@ type FileReadResult struct {
 	// ArtifactMeta is optional metadata (such as revision or summary) shown in
 	// the file viewer header for artifacts.
 	ArtifactMeta string
+	// Image is the whole file, for a Binary workspace file that is a PNG, JPEG,
+	// GIF or WebP within ui.MaxImageBytes. It comes from the same verified read
+	// as the rest of the result, so the viewer never opens a path itself.
+	Image []byte
+	// Encoding names the encoding Content was converted from, and is empty for
+	// UTF-8.
+	Encoding string
 }
 
 // FileReader is an optional extension on Host that reads workspace files and

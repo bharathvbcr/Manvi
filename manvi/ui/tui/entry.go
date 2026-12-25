@@ -451,7 +451,10 @@ func (e *Entry) linesAt(th Theme, width int) []render.Line {
 		e.cacheGraphics == th.Graphics && e.cacheWorkspace == th.WorkspaceRoot {
 		return e.cacheLines
 	}
+	// The placements belong with the lines in the cache slot.
+	spans := e.imageSpans
 	lines, _ := e.buildWithMeta(th, width)
+	e.imageSpans = spans
 	return lines
 }
 
@@ -859,6 +862,7 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 				}
 				if span != nil {
 					span.StartRow += baseRow
+					span.Col = quoteChrome
 					e.imageSpans = append(e.imageSpans, *span)
 				}
 			}
@@ -966,6 +970,15 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 	for i := ready; i < len(out); i++ {
 		out[i] = e.finishRow(th, g, body, i, out[i])
 		meta[i].chromeCols += gutter
+	}
+	if th.Graphics != render.GraphicsNone {
+		for i, m := range meta {
+			if m.image != nil {
+				span := *m.image
+				span.StartRow, span.Col = i, m.chromeCols-gutter
+				e.imageSpans = append(e.imageSpans, span)
+			}
+		}
 	}
 	return out, meta
 }
@@ -2560,12 +2573,13 @@ func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, t
 	}
 	if th.WorkspaceRoot != "" && strings.Contains(raw, "![") {
 		for _, att := range extractLocalMarkdownImages(raw, th.WorkspaceRoot) {
-			imgLines, _ := renderImageAttachment(att, th, width, false)
+			imgLines, span := renderImageAttachment(att, th, width, false)
 			// inlineScan.image already rendered the metadata header inline;
 			// append the half-block preview rows beneath the paragraph line.
 			if len(imgLines) > 1 {
 				out = append(out, imgLines[1:]...)
-				for range imgLines[1:] {
+				meta = append(meta, rowMeta{image: span})
+				for range imgLines[2:] {
 					meta = append(meta, rowMeta{})
 				}
 			}

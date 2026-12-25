@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The file viewer opens images as pictures, reads Latin-1 text, and accepts locations as compilers print them (file.go:12:5, file.go#L12). Its first Page Down scrolls, Space pages, a search pans to its match and starts fresh each time, and the footer always shows how to close it. A line past the end, and a copy of a file loaded only in part, now say so. An image that cannot be previewed gives the reason instead of a blank block, Markdown images use the terminal's own graphics, scrolling an image in Kitty no longer sends it again, and selecting one in iTerm2 no longer paints over it. /attach accepts ~/, backslash-escaped and file:// paths."
+}

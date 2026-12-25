@@ -2,7 +2,9 @@ package tui
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -40,6 +42,13 @@ type FileViewState struct {
 	Binary       bool
 	IsArtifact   bool
 	ArtifactMeta string
+	Encoding     string
+
+	// image is a binary file that is a picture. preview holds its rows at the
+	// size last drawn, and placed is where this frame puts it natively.
+	image   *ui.ImageAttachment
+	preview filePreview
+	placed  *render.ImagePlacement
 
 	// rawContent is the sanitized text copied by Y (full file copy).
 	rawContent string
@@ -55,6 +64,10 @@ type FileViewState struct {
 	colOffset int
 	viewH     int
 	viewW     int
+	// codeW is the width of the text beside the line numbers, and maxW that of
+	// the longest line.
+	codeW int
+	maxW  int
 
 	// mode and input drive the `/` search and `:` jump-to-line mini-prompts.
 	mode  fileViewMode
@@ -64,6 +77,15 @@ type FileViewState struct {
 	searchQuery string
 	matches     []fileViewMatch
 	matchIdx    int
+}
+
+// filePreview is an image file's rows, drawn for one size, theme and terminal.
+type filePreview struct {
+	w, h     int
+	theme    string
+	graphics render.GraphicsProtocol
+	rows     []render.Line
+	span     *entryImageSpan
 }
 
 // FileViewOverlay builds a modal file viewer overlay for res positioned at
@@ -90,7 +112,15 @@ func FileViewOverlay(res FileReadResult, startLine int, secrets *credentials.Scr
 		Binary:       res.Binary,
 		IsArtifact:   res.IsArtifact,
 		ArtifactMeta: sanitizeHeaderPath(ui.CleanText(secrets, res.ArtifactMeta)),
+		Encoding:     res.Encoding,
 		matchIdx:     -1,
+	}
+
+	if res.Binary && len(res.Image) > 0 {
+		if media, w, h, err := ui.ValidateImageBytes(res.Image); err == nil {
+			fv.image = &ui.ImageAttachment{MediaType: media, Width: w, Height: h, Data: res.Image}
+			fv.Lang = strings.ToLower(ui.ShortMediaType(media))
+		}
 	}
 
 	if !res.Binary {
@@ -114,6 +144,7 @@ func FileViewOverlay(res FileReadResult, startLine int, secrets *credentials.Scr
 			fv.lines = make([]string, len(parts))
 			for i, l := range parts {
 				fv.lines[i] = expandTabs(l)
+				fv.maxW = max(fv.maxW, runeColumns(fv.lines[i]))
 			}
 		}
 		if startLine > 1 && len(fv.lines) > 0 {
@@ -158,6 +189,22 @@ func (fv *FileViewState) JumpToLine(line int) {
 	}
 	fv.cursor = idx
 	fv.centerCursor()
+}
+
+// pastEnd says that a 1-based line is after the last one here, or returns "".
+func (fv *FileViewState) pastEnd(line int) string {
+	n := len(fv.lines)
+	switch {
+	case fv.Binary || line <= max(n, 1):
+		return ""
+	case fv.Truncated:
+		return fmt.Sprintf("line %d is past the loaded part of this truncated file — showing line %d", line, n)
+	case n == 0:
+		return "the file is empty"
+	case n == 1:
+		return "the file has 1 line — showing it"
+	}
+	return fmt.Sprintf("the file has %d lines — showing line %d", n, n)
 }
 
 func (fv *FileViewState) centerCursor() {
@@ -226,6 +273,14 @@ func (fv *FileViewState) MoveCursor(delta int) {
 	fv.ensureCursorVisible()
 }
 
+// PageBy moves the page and the active line together, so the first press scrolls
+// too. At either end of the file the line goes on to the last one.
+func (fv *FileViewState) PageBy(delta int) {
+	fv.top += delta
+	fv.clampScroll()
+	fv.MoveCursor(delta)
+}
+
 // ScrollBy shifts the viewport by delta lines (used by mouse wheel).
 func (fv *FileViewState) ScrollBy(delta int) {
 	if len(fv.lines) == 0 || delta == 0 {
@@ -258,22 +313,21 @@ func (fv *FileViewState) PageStep() int {
 	return 16
 }
 
-// Pan shifts the horizontal column offset by delta columns.
+// Pan shifts the horizontal column offset by delta columns, no further than the
+// last column of the longest line.
 func (fv *FileViewState) Pan(delta int) {
-	fv.colOffset += delta
+	fv.colOffset = min(fv.colOffset+delta, fv.maxW-1)
 	if fv.colOffset < 0 {
 		fv.colOffset = 0
 	}
 }
 
-// BeginSearch opens the `/` incremental search mini-prompt.
+// BeginSearch opens the `/` incremental search mini-prompt on a new query. The
+// last one stands until something is typed.
 func (fv *FileViewState) BeginSearch() {
 	fv.mode = fileViewSearch
 	fv.input = NewPrompt()
 	fv.input.Placeholder = "search (case-insensitive)"
-	if fv.searchQuery != "" {
-		fv.input.SetValue(fv.searchQuery)
-	}
 }
 
 // BeginJump opens the `:` jump-to-line mini-prompt.
@@ -327,8 +381,45 @@ func (fv *FileViewState) UpdateSearch(query string) {
 			break
 		}
 	}
-	fv.cursor = fv.matches[fv.matchIdx].line
+	fv.showMatch()
+}
+
+// showMatch makes the active match's line the current one and pans to it when
+// it is off to either side.
+func (fv *FileViewState) showMatch() {
+	m := fv.matches[fv.matchIdx]
+	fv.cursor = m.line
 	fv.centerCursor()
+	if fv.codeW <= 0 {
+		return
+	}
+	// The match counts runes of the line in lower case, which has as many.
+	line := []rune(fv.lines[m.line])
+	to := min(m.runeEnd, len(line))
+	from := min(m.runeStart, to)
+	start := runeColumns(string(line[:from]))
+	end := start + runeColumns(string(line[from:to]))
+	switch {
+	case start >= fv.colOffset && end <= fv.colOffset+fv.codeW:
+	case end <= fv.codeW:
+		fv.colOffset = 0
+	default:
+		// With what comes before it, as far as the match leaves room.
+		fv.colOffset = start - max(0, min(fv.codeW/3, fv.codeW-(end-start)))
+	}
+}
+
+// runeColumns is the width of s as sliceLineColumns counts it, a rune at a time.
+func runeColumns(s string) int {
+	n := 0
+	for _, r := range s {
+		if r >= ' ' && r < 0x7f {
+			n++
+			continue
+		}
+		n += max(0, render.StringWidth(string(r)))
+	}
+	return n
 }
 
 func matchRunesAt(haystack, needle []rune, pos int) bool {
@@ -351,8 +442,7 @@ func (fv *FileViewState) StepMatch(delta int) bool {
 	} else {
 		fv.matchIdx = wrap(fv.matchIdx+delta, len(fv.matches))
 	}
-	fv.cursor = fv.matches[fv.matchIdx].line
-	fv.centerCursor()
+	fv.showMatch()
 	return true
 }
 
@@ -385,6 +475,9 @@ func (fv *FileViewState) CommitPrompt() (notice string, status StatusKind) {
 			return "invalid line number: " + val, StatusWarn
 		}
 		fv.JumpToLine(n)
+		if past := fv.pastEnd(n); past != "" {
+			return past, StatusWarn
+		}
 		return fmt.Sprintf("jumped to line %d", fv.cursor+1), StatusInfo
 	}
 	return "", StatusNeutral
@@ -429,6 +522,7 @@ func (o *Overlay) drawFileView(b *render.Buffer, r render.Rect, th Theme) render
 	if fv == nil {
 		return render.Rect{}
 	}
+	fv.placed = nil
 	fill := render.Style{Fg: th.Fg, Bg: th.BgOverlay}
 	box := render.Box{
 		Border: borderFor(th),
@@ -483,12 +577,19 @@ func (o *Overlay) drawFileView(b *render.Buffer, r render.Rect, th Theme) render
 		}
 		if !fv.Binary && len(fv.lines) > 0 {
 			endLine := min(fv.top+fv.viewH, len(fv.lines))
-			hdr = hdr.Append(fmt.Sprintf("%sL%d-%d/%d (line %d)", sep, fv.top+1, endLine, len(fv.lines), fv.cursor+1), hdrSubtle)
+			more := ""
+			if fv.Truncated {
+				more = "+"
+			}
+			hdr = hdr.Append(fmt.Sprintf("%sL%d-%d/%d%s (line %d)", sep, fv.top+1, endLine, len(fv.lines), more, fv.cursor+1), hdrSubtle)
 		} else if !fv.Binary {
 			hdr = hdr.Append(sep+"empty file", hdrSubtle)
 		}
 		if fv.Lang != "" {
 			hdr = hdr.Append(sep+fv.Lang, hdrAccent)
+		}
+		if fv.Encoding != "" {
+			hdr = hdr.Append(sep+fv.Encoding, hdrSubtle)
 		}
 		hdr = hdr.Append(sep+fileSizeLabel(fv.Size), hdrSubtle)
 		if fv.colOffset > 0 {
@@ -509,7 +610,9 @@ func (o *Overlay) drawFileView(b *render.Buffer, r render.Rect, th Theme) render
 	if !bodyRect.Empty() {
 		switch {
 		case fv.Binary:
-			fv.drawBinaryNotice(b, bodyRect, th)
+			if !fv.drawImage(b, bodyRect, th) {
+				fv.drawBinaryNotice(b, bodyRect, th)
+			}
 		case len(fv.lines) == 0:
 			render.Styled("  (empty file)", quiet).Truncate(bodyRect.W).Draw(b, bodyRect.X, bodyRect.Y)
 		default:
@@ -528,7 +631,7 @@ func (o *Overlay) drawFileView(b *render.Buffer, r render.Rect, th Theme) render
 			b.Fill(footerRect, ' ', render.Style{Fg: th.Fg, Bg: th.BgInset})
 			render.Styled(" "+prefix, render.Style{Fg: th.Accent, Bg: th.BgInset, Attrs: render.Bold}).Draw(b, footerRect.X, footerRect.Y)
 			rightMeta := ""
-			if fv.mode == fileViewSearch && fv.searchQuery != "" {
+			if fv.mode == fileViewSearch && fv.searchQuery != "" && fv.input.Value() != "" {
 				rightMeta = " " + fv.SearchStatus() + " "
 			}
 			metaW := render.StringWidth(rightMeta)
@@ -545,13 +648,13 @@ func (o *Overlay) drawFileView(b *render.Buffer, r render.Rect, th Theme) render
 			}
 		} else {
 			b.Fill(footerRect, ' ', hdrBg)
-			var hint string
-			if fv.Binary {
-				hint = " Esc/q close"
-			} else {
-				hint = " j/k scroll  h/l pan  / search  n/N match  : line  y copy line  Y copy file  Esc/q close"
+			// The way out comes first, as the row is cut at its end.
+			hint := " Esc/q close"
+			if !fv.Binary {
 				if fv.searchQuery != "" {
-					hint = fmt.Sprintf(" /%s (%s)  n/N next/prev  : line  y copy  Esc/q close", fv.searchQuery, fv.SearchStatus())
+					hint += fmt.Sprintf("  /%s (%s)  n/N next/prev  : line  y copy", fv.searchQuery, fv.SearchStatus())
+				} else {
+					hint += "  j/k scroll  / search  : line  y/Y copy line/file  h/l pan  n/N match"
 				}
 			}
 			render.Styled(hint, hdrSubtle).Truncate(footerRect.W).Draw(b, footerRect.X, footerRect.Y)
@@ -559,6 +662,49 @@ func (o *Overlay) drawFileView(b *render.Buffer, r render.Rect, th Theme) render
 	}
 
 	return caret
+}
+
+// drawImage draws a picture file and its header, and reports whether it could.
+// The rows are kept for the next frame, as making them decodes the image.
+func (fv *FileViewState) drawImage(b *render.Buffer, r render.Rect, th Theme) bool {
+	if fv.image == nil {
+		return false
+	}
+	p := &fv.preview
+	if p.rows == nil || p.w != r.W || p.h != r.H || p.theme != th.Name || p.graphics != th.Graphics {
+		th.Bg = th.BgOverlay
+		*p = filePreview{w: r.W, h: r.H, theme: th.Name, graphics: th.Graphics}
+		p.rows, p.span = renderImageWithin(*fv.image, th, r.W-2, r.W-2, r.H-1, false)
+	}
+	if len(p.rows) < 2 {
+		return false
+	}
+	for i, l := range p.rows {
+		l.DrawIn(b, render.Rect{X: r.X + 1, Y: r.Y + i, W: r.W - 1, H: 1})
+	}
+	if p.span != nil {
+		fv.placed = &render.ImagePlacement{
+			ID: p.span.ID, X: r.X + 1, Y: r.Y + p.span.StartRow, Cols: p.span.Cols, Rows: p.span.Rows,
+			MediaType: fv.image.MediaType, Data: fv.image.Data,
+		}
+	}
+	return true
+}
+
+// imageNote is what a picture file that is not drawn is, and why it is not. It
+// is empty for a file that is no picture.
+func (fv *FileViewState) imageNote() string {
+	switch {
+	case fv.image != nil && len(fv.preview.rows) > 0:
+		note := fv.preview.rows[0].Text()
+		if !strings.Contains(note, "no preview") {
+			note += ", no preview in this terminal"
+		}
+		return note
+	case fv.image == nil && !fv.IsArtifact && fv.Size > ui.MaxImageBytes && ui.HasImageExtension(fv.Path):
+		return "no preview: over the " + fileSizeLabel(ui.MaxImageBytes) + " limit"
+	}
+	return ""
 }
 
 func (fv *FileViewState) drawBinaryNotice(b *render.Buffer, r render.Rect, th Theme) {
@@ -572,6 +718,9 @@ func (fv *FileViewState) drawBinaryNotice(b *render.Buffer, r render.Rect, th Th
 		render.Styled("  Path:  ", subtle).Append(fv.Path, textSt),
 		render.Styled("  Size:  ", subtle).Append(fileSizeLabel(fv.Size)+" ("+groupDigits(int(fv.Size))+" bytes)", textSt),
 		render.Styled("  Type:  ", subtle).Append("binary (detected NUL byte or non-UTF-8 payload)", textSt),
+	}
+	if note := fv.imageNote(); note != "" {
+		rows = append(rows, render.Styled("  Image: ", subtle).Append(note, textSt))
 	}
 	for i, l := range rows {
 		if i >= r.H {
@@ -600,6 +749,7 @@ func (fv *FileViewState) drawCodeViewport(b *render.Buffer, r render.Rect, th Th
 		gutterW = 0
 		contentW = codeRect.W
 	}
+	fv.codeW = contentW
 
 	endIdx := min(fv.top+codeRect.H, len(fv.lines))
 	var activeMatch fileViewMatch
@@ -867,27 +1017,79 @@ func trimIncompleteUTF8Tail(b []byte) []byte {
 	return b
 }
 
+// DecodeLatin1 converts data that is not UTF-8 but reads as Latin-1 (ISO 8859-1)
+// text. Any byte is a character there, so it only answers for what looks like
+// writing: no control bytes, mostly ASCII, no byte order mark, and nothing that
+// is a character in UTF-8, which would make it that with a damaged byte in it.
+func DecodeLatin1(data []byte) (text string, ok bool) {
+	if utf8.Valid(data) || strings.HasPrefix(string(data[:min(2, len(data))]), "\xff\xfe") ||
+		strings.HasPrefix(string(data[:min(2, len(data))]), "\xfe\xff") {
+		return "", false
+	}
+	var b strings.Builder
+	b.Grow(len(data) + len(data)/8)
+	high := 0
+	for i, c := range data {
+		switch {
+		case c == '\t', c == '\n', c == '\r', c == '\f', c >= ' ' && c < 0x7f:
+		case c >= 0xa0:
+			high++
+			if r, n := utf8.DecodeRune(data[i:]); r != utf8.RuneError && n > 1 {
+				return "", false
+			}
+		default:
+			return "", false
+		}
+		b.WriteRune(rune(c))
+	}
+	if high*10 > len(data)*3 {
+		return "", false
+	}
+	return b.String(), true
+}
+
 // parseViewTarget parses a `/view PATH[:LINE]` argument string into path and
-// 1-based line number (0 when omitted).
+// 1-based line number (0 when omitted). It takes the ways a compiler, a linter,
+// grep -n and a link to a forge write one: PATH:LINE:COLUMN, a colon left at the
+// end, and PATH#LLINE.
 func parseViewTarget(raw string) (path string, line int, err error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", 0, fmt.Errorf("usage: /view PATH[:LINE]")
 	}
-	// Strip matching surrounding quotes if provided.
-	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
-		s = s[1 : len(s)-1]
-	}
-	if idx := strings.LastIndex(s, ":"); idx > 0 {
-		// Avoid splitting a Windows drive prefix like "C:\foo".
-		suffix := s[idx+1:]
-		if suffix != "" && allASCII(suffix) {
-			if n, convErr := strconv.Atoi(suffix); convErr == nil && n > 0 {
-				return s[:idx], n, nil
-			}
+	s = unquoteArg(s)
+	loc := strings.TrimSuffix(s, ":")
+	if rest, n, ok := cutNumber(loc, ":"); ok {
+		if file, ln, ok := cutNumber(rest, ":"); ok && ln > 0 {
+			return file, ln, nil
+		}
+		if n > 0 {
+			return rest, n, nil
 		}
 	}
+	if file, n, ok := cutNumber(s, "#L"); ok && n > 0 {
+		return file, n, nil
+	}
 	return s, 0, nil
+}
+
+// unquoteArg strips matching surrounding quotes.
+func unquoteArg(s string) string {
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
+}
+
+// cutNumber splits a number off the end of s, after sep. A Windows drive prefix
+// like "C:\foo" has none there.
+func cutNumber(s, sep string) (rest string, n int, ok bool) {
+	idx := strings.LastIndex(s, sep)
+	if idx <= 0 || !allASCII(s[idx+len(sep):]) {
+		return s, 0, false
+	}
+	n, err := strconv.Atoi(s[idx+len(sep):])
+	return s[:idx], n, err == nil
 }
 
 func allASCII(s string) bool {
@@ -906,21 +1108,57 @@ func (a *App) runViewCommand(args string) []Effect {
 		a.setNotice(err.Error(), StatusWarn)
 		return nil
 	}
-	return a.openFileView(path, line)
+	// A file's own name can end like a location: what was split off is put back
+	// a number at a time when nothing has the shorter name.
+	arg := unquoteArg(strings.TrimSpace(args))
+	targets := []viewTarget{{path, line}}
+	if rest, n, ok := cutNumber(strings.TrimSuffix(arg, ":"), ":"); ok && n > 0 && rest != path {
+		targets = append(targets, viewTarget{rest, n})
+	}
+	if arg != path {
+		targets = append(targets, viewTarget{arg, 0})
+	}
+	return a.openFirstFile(targets)
+}
+
+// viewTarget is a file to view and the 1-based line to open it at.
+type viewTarget struct {
+	path string
+	line int
 }
 
 func (a *App) openFileView(path string, startLine int) []Effect {
+	return a.openFirstFile([]viewTarget{{path, startLine}})
+}
+
+// openFirstFile opens the first of targets that exists. When none does, or one
+// cannot be read, it is the first that is reported.
+func (a *App) openFirstFile(targets []viewTarget) []Effect {
 	fr, ok := a.Host.(FileReader)
 	if !ok {
 		a.setNotice("file viewer is unavailable in this host", StatusWarn)
 		return nil
 	}
+	path, startLine := targets[0].path, targets[0].line
 	res, err := fr.ReadWorkspaceFile(path, DefaultFileViewMaxBytes)
+	for _, t := range targets[1:] {
+		if !errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		if other, otherErr := fr.ReadWorkspaceFile(t.path, DefaultFileViewMaxBytes); otherErr == nil {
+			res, err, startLine = other, nil, t.line
+		}
+	}
 	if err != nil {
 		a.setNotice(ui.CleanText(a.secrets, "cannot view "+sanitizeHeaderPath(path)+": "+err.Error()), StatusWarn)
 		return nil
 	}
 	a.overlay = FileViewOverlay(res, startLine, a.secrets)
+	if fv := a.overlay.FileView(); fv != nil {
+		if past := fv.pastEnd(startLine); past != "" {
+			a.setNotice(past, StatusWarn)
+		}
+	}
 	return nil
 }
 
@@ -1085,14 +1323,14 @@ func (a *App) fileViewKey(binding string) []Effect {
 		fv.MoveCursor(1)
 	case "k", "up", "ctrl+p":
 		fv.MoveCursor(-1)
-	case "pgdn":
-		fv.MoveCursor(fv.PageStep())
+	case "pgdn", "space", " ":
+		fv.PageBy(fv.PageStep())
 	case "pgup":
-		fv.MoveCursor(-fv.PageStep())
+		fv.PageBy(-fv.PageStep())
 	case "ctrl+d":
-		fv.MoveCursor(max(1, fv.PageStep()/2))
+		fv.PageBy(max(1, fv.PageStep()/2))
 	case "ctrl+u":
-		fv.MoveCursor(-max(1, fv.PageStep()/2))
+		fv.PageBy(-max(1, fv.PageStep()/2))
 	case "g", "home":
 		fv.JumpToLine(1)
 	case "G", "end":
@@ -1141,7 +1379,11 @@ func (a *App) fileViewKey(binding string) []Effect {
 		}
 	case "Y":
 		if text := fv.FullText(); text != "" {
-			return []Effect{EffectCopy{Text: text, Label: fv.Path}}
+			label := fv.Path
+			if fv.Truncated {
+				label = "first part of " + fv.Path + ", truncated from " + fileSizeLabel(fv.Size)
+			}
+			return []Effect{EffectCopy{Text: text, Label: label}}
 		}
 	}
 	return nil

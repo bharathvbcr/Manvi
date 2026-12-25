@@ -21,6 +21,9 @@ type rowMeta struct {
 	// (transcript gutter, vertical rules, blockquote bars, diff line numbers,
 	// list hanging indent, etc.).
 	chromeCols int
+	// image is the picture a reply shows from this row down, on the first of
+	// its rows. chromeCols is then the column it starts at.
+	image *entryImageSpan
 }
 
 // addChromeMeta shifts chromeCols on every metadata entry by cols.
