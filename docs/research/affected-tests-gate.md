@@ -292,6 +292,10 @@ scored:
 - A file the sandbox withholds as a secret is missing for the tests too. A suite
   that reads a tracked `*.key` or `*.pem` fixture is red, and the reason does not
   name the file.
+  Tuning then showed it on `chi`, whose HTTPS test reads a tracked certificate: the
+  prototype is red there on all five harmless changes. It was left as it is, before
+  any held-out result. Showing the file would weaken a mask, and reading such a red
+  as undecided is a change to verdicts that the hypothesis does not allow for.
 - What git ignores is shown read-only. A test that rewrites an ignored file left by
   an earlier run fails.
 - Go packages whose every test skipped, and Node files without a test, count as
