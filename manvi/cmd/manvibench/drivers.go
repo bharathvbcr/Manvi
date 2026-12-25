@@ -1625,6 +1625,8 @@ type GenericCLIDriver struct {
 	// defensively before RunEpisode) to verify required non-interactive, model,
 	// and local-endpoint CLI flags before executing an episode.
 	Capability *CapabilitySpec
+	// probed holds what Capability found, so that a run asks once.
+	probed *ProbedCapabilities
 	// NeedsGitRepo commits the task files to a new repository in the sandbox
 	// first, for a peer that refuses to start without one.
 	NeedsGitRepo bool
@@ -1655,6 +1657,7 @@ func (d *GenericCLIDriver) Probe(ctx context.Context) DriverProbe {
 				Reason:    err.Error(),
 			}
 		}
+		d.probed = &caps
 		if len(caps.Flags) > 0 {
 			probe.Capabilities = caps.Flags
 		}
@@ -1671,7 +1674,9 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		return DriverOutcome{}, err
 	}
 	var caps ProbedCapabilities
-	if d.Capability != nil {
+	if d.probed != nil {
+		caps = *d.probed
+	} else if d.Capability != nil {
 		caps, err = probeCapabilities(ctx, bin, *d.Capability)
 		if err != nil {
 			return DriverOutcome{}, fmt.Errorf("harness %s: %w", d.DriverName, err)

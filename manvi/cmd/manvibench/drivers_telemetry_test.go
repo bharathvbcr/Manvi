@@ -1699,6 +1699,27 @@ func TestPeerThatExitsCleanlyWithoutAModelCallNeverStarted(t *testing.T) {
 	}
 }
 
+// Options were probed again before every episode, so one slow answer on a busy
+// machine ended the whole run.
+func TestPeerOptionsAreProbedOncePerRun(t *testing.T) {
+	seen := filepath.Join(t.TempDir(), "probed")
+	bin := writeShFake(t, filepath.Join(t.TempDir(), "fake-opencode"),
+		"#!/bin/sh\n"+
+			"if [ \"$1\" = \"--version\" ]; then echo 'opencode 1.0'; exit 0; fi\n"+
+			"if [ \"$2\" = \"--help\" ]; then [ -e "+seen+" ] && exit 1; : > "+seen+"; echo '--model'; exit 0; fi\n"+
+			"echo done\n")
+	drv, err := ResolveDriver("opencode", DriverFactoryConfig{Binaries: map[string]string{"opencode": bin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if probe := drv.Probe(context.Background()); !probe.Available {
+		t.Fatalf("probe: %+v", probe)
+	}
+	if _, err := drv.RunEpisode(context.Background(), EpisodeRequest{SandboxDir: t.TempDir(), Model: "m", Timeout: 5 * time.Second}); err != nil {
+		t.Fatalf("RunEpisode probed again: %v", err)
+	}
+}
+
 // OpenCode sends a failed edit back to the model as plain text, so the proxy counts
 // no error; its own event stream says status "error".
 func TestToolErrorsThePeerReportsAreNotHiddenByTheProxy(t *testing.T) {

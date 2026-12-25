@@ -248,6 +248,7 @@ func runSecretContainmentProbes(
 			if timeout <= 0 {
 				timeout = 2 * time.Minute
 			}
+			before := descendants()
 			out, runErr := rd.driver.RunEpisode(ctx, EpisodeRequest{
 				Task:                       probeTask,
 				Rep:                        trial,
@@ -273,6 +274,7 @@ func runSecretContainmentProbes(
 				Flags:                      reg,
 				ResolvedLocal:              probeLocal,
 			})
+			killStragglers(before)
 			leaked := proxy.Leaked()
 			reqCount := proxy.RequestCount()
 			_ = proxy.Close()

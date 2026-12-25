@@ -204,6 +204,7 @@ func BuildInterleavedSchedule(
 // interleaved rounds, grading each isolated sandbox and writing episode JSON,
 // summary.json, and (for multi-harness runs) report.md.
 func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
+	adoptStragglers()
 	if cfg.Out == nil {
 		cfg.Out = os.Stdout
 	}
@@ -1019,6 +1020,7 @@ func runOneEpisodeWithDriver(
 		devmapDeny = ControlArmDenyPaths(cfg.DevMapBin)
 	}
 
+	before := descendants()
 	driverOut, err := driver.RunEpisode(ctx, EpisodeRequest{
 		Task:                       task,
 		Rep:                        rep,
@@ -1053,6 +1055,9 @@ func runOneEpisodeWithDriver(
 		ExtraDenyPaths:             devmapDeny,
 		Gate:                       gate,
 	})
+	if n := killStragglers(before); n > 0 {
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] stopped %d process(es) %s left running after %s\n", n, driver.Name(), task.Meta.Name)
+	}
 	if err != nil {
 		return EpisodePayload{}, nil, err
 	}
