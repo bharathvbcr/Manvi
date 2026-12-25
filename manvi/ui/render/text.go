@@ -3,6 +3,7 @@ package render
 import (
 	"io"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -350,7 +351,9 @@ const (
 
 // nextWrapToken returns the next grapheme-aware wrap token from text without
 // allocating. It preserves runs of spaces/tabs, yields individual CJK clusters
-// as breakable tokens, and ends word tokens after '/', '-', or '?'.
+// as breakable tokens, and ends word tokens after a run of '/', '-', or '?'
+// that follows a letter or a digit. One that does not is part of what comes
+// after it: a flag, a signed number, a root, the scheme of an address.
 func nextWrapToken(text string) (tok, rest string, kind wrapTokenKind) {
 	if text == "" {
 		return "", "", wrapTokWord
@@ -364,6 +367,9 @@ func nextWrapToken(text string) (tok, rest string, kind wrapTokenKind) {
 	}
 
 	pos := 0
+	// joins is whether the last character ahead of the delimiters at pos is a
+	// letter or a digit.
+	joins := false
 	for pos < len(text) {
 		b := text[pos]
 		if b == ' ' || b == '\t' {
@@ -371,7 +377,9 @@ func nextWrapToken(text string) (tok, rest string, kind wrapTokenKind) {
 		}
 		if b < utf8.RuneSelf && (pos+1 == len(text) || text[pos+1] < utf8.RuneSelf) {
 			pos++
-			if b == '/' || b == '-' || b == '?' {
+			if !isWrapDelimiter(b) {
+				joins = b >= '0' && b <= '9' || b|0x20 >= 'a' && b|0x20 <= 'z'
+			} else if joins && (pos == len(text) || !isWrapDelimiter(text[pos])) {
 				return text[:pos], text[pos:], wrapTokBreakAfter
 			}
 			continue
@@ -386,12 +394,16 @@ func nextWrapToken(text string) (tok, rest string, kind wrapTokenKind) {
 			return text[:end], text[end:], wrapTokCJK
 		}
 		pos += len(cluster)
-		if len(cluster) == 1 && (cluster[0] == '/' || cluster[0] == '-' || cluster[0] == '?') {
+		if len(cluster) != 1 || !isWrapDelimiter(cluster[0]) {
+			joins = unicode.IsLetter(r0) || unicode.IsDigit(r0)
+		} else if joins && (pos == len(text) || !isWrapDelimiter(text[pos])) {
 			return text[:pos], text[pos:], wrapTokBreakAfter
 		}
 	}
 	return text, "", wrapTokWord
 }
+
+func isWrapDelimiter(b byte) bool { return b == '/' || b == '-' || b == '?' }
 
 // isCJKBreakable reports whether r is a CJK or fullwidth character that allows
 // line break opportunities before and after itself.

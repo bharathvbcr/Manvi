@@ -1967,8 +1967,9 @@ func expandTabs(s string) string {
 	return b.String()
 }
 
-// mdState carries fence state across completed blocks. The block scanner
-// keeps a possible table header pending until it can see the divider.
+// mdState carries fence state across completed blocks, and what an indented
+// line needs of the lines ahead of it. The block scanner keeps a possible table
+// header pending until it can see the divider.
 //
 // The two fields after those are set only for text a tool printed (renderPre),
 // which no stream cache is kept for: pre turns markdown off, and diff records
@@ -1984,6 +1985,16 @@ type mdState struct {
 	run    int
 	indent int
 	nest   int
+	// strip is how many blanks of indentation a line of the block loses, and
+	// beside that the fence opened beside a list marker and no code has come
+	// yet, which decides strip.
+	strip  int
+	beside bool
+
+	// inList is whether a list item is open. blank and code are whether the
+	// line before was blank, or was drawn as indented code. See note.
+	inList, blank, code bool
+
 	// lex carries value-type tokenizer state across lines inside a code fence.
 	lex lexState
 
@@ -2231,14 +2242,100 @@ func orderedMarker(s string) int {
 // leading "\[", "$$" or "<details" a block when its close does. A
 // fence, which is a state and not a kind, is excluded by inCode. Inline markup
 // is handled incrementally inside openRows via span checkpointing.
+//
+// An indented line is not settled: its rows are set in, or are code, which
+// openRows does not model.
 func (st *mdState) settled(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	return !st.inCode &&
+		raw != "" && raw[0] != ' ' && raw[0] != '\t' &&
 		len(trimmed) >= mdPrefixSpan &&
 		!strings.HasPrefix(trimmed, "|") &&
 		!opensMath(raw) &&
 		!opensDetails(raw) &&
 		st.kind(raw) == mdParagraph
+}
+
+// indentCols is how many columns of blanks a line starts with.
+func indentCols(raw string) int {
+	return render.StringWidth(expandTabs(raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))]))
+}
+
+// hangCols is how far the rows of an indented line are set in, up to a point a
+// narrow pane can afford: none when that would leave fewer than room columns.
+func hangCols(raw string, width, room int) int {
+	if pad := min(indentCols(raw), 8); pad+room <= width {
+		return pad
+	}
+	return 0
+}
+
+// setIn appends rows set in by pad columns, which a copy leaves out.
+func setIn(out []render.Line, meta []rowMeta, rows []render.Line, rm []rowMeta, pad int, th Theme) ([]render.Line, []rowMeta) {
+	if pad == 0 {
+		return append(out, rows...), append(meta, rm...)
+	}
+	lead := render.Styled(strings.Repeat(" ", pad), th.Base())
+	for i, r := range rows {
+		m := rm[i]
+		if len(r) > 0 {
+			r = lead.Concat(r)
+			m.chromeCols += pad
+		}
+		out, meta = append(out, r), append(meta, m)
+	}
+	return out, meta
+}
+
+// indentedCode reports whether a line kind calls text is a line of a code block
+// made by indentation alone. In a list such a line is the item's own text. A
+// thought is excluded, as its preview starts partway in and cannot tell.
+func (st *mdState) indentedCode(raw string) bool {
+	return !st.pre && !st.thought && !st.inCode && !st.inList && (st.blank || st.code) &&
+		strings.TrimSpace(raw) != "" && indentCols(raw) >= 4
+}
+
+// note records what a line of kind k leaves for the ones after it. It is called
+// ahead of the line's own change to the fence state.
+func (st *mdState) note(raw string, k mdKind, code bool) {
+	if st.inCode || st.pre {
+		return
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		st.blank, st.code = true, false
+		return
+	}
+	indented := raw[0] == ' ' || raw[0] == '\t'
+	switch {
+	case st.code && !st.inList && indented && indentCols(raw) >= 4:
+		// A line of the code above, whatever it looks like.
+		code = true
+	case k == mdBullet, k == mdOrdered, k == mdFence && markerLen(trimmed) > 0:
+		st.inList = true
+	case !indented && (k != mdParagraph || st.blank):
+		// Text right under an item, with no blank line between, is still its.
+		st.inList = false
+	}
+	st.blank, st.code = false, code
+}
+
+// dropBreak is a line that has ended without the backslash that says it breaks
+// there. One after a blank continues a shell command, and one in a word with
+// another, or after a drive, is part of a path.
+func (st *mdState) dropBreak(raw string) string {
+	if !strings.HasSuffix(raw, "\\") {
+		return raw
+	}
+	if k := st.kind(raw); k != mdParagraph && k != mdBullet && k != mdOrdered || st.indentedCode(raw) {
+		return raw
+	}
+	cut := raw[:len(raw)-1]
+	word := cut[strings.LastIndexAny(cut, " \t")+1:]
+	if word == "" || strings.Contains(word, "\\") || strings.HasSuffix(word, ":") {
+		return raw
+	}
+	return cut
 }
 
 // line renders one raw line, without its break, appending its rows to out.
@@ -2256,6 +2353,11 @@ func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, t
 	if k != mdQuote {
 		st.quote = nil
 	}
+	code := (k == mdParagraph || k == mdTable) && st.indentedCode(raw)
+	if code {
+		k = mdParagraph
+	}
+	st.note(raw, k, code)
 	switch k {
 	case mdFence:
 		// A labeled opening fence renders a compact language header aligned
@@ -2263,8 +2365,8 @@ func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, t
 		// no extra chrome.
 		step := st.stepFence(raw)
 		if step == fenceOpen {
-			if label := normalizeLang(st.lang); label != "" {
-				return st.codeHeaderRowWithMeta(out, meta, label, th, width)
+			if label := normalizeLang(st.lang); label != "" || st.beside {
+				return st.codeHeaderRowWithMeta(out, meta, label, raw, th, width)
 			}
 		}
 		return out, meta
@@ -2275,6 +2377,7 @@ func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, t
 
 	case mdDiffHeader, mdHunk, mdAdded, mdRemoved:
 		if st.inCode {
+			st.stepFence(raw)
 			return st.codeRowsWithMeta(out, meta, diffLine(k, expandTabs(st.dedent(raw)), th, th.Bg), th, width)
 		}
 		st.diff = true
@@ -2376,23 +2479,41 @@ func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, t
 		return out, meta
 
 	case mdQuote:
-		return st.quotedWithMeta(out, meta, trimmed, th, width)
+		pad := hangCols(raw, width, 16)
+		rows, rm := st.quotedWithMeta([]render.Line{}, []rowMeta{}, trimmed, th, width-pad)
+		return setIn(out, meta, rows, rm, pad, th)
 
 	case mdTable:
-		rows := renderTableRow(trimmed, th, width, st.text(th))
-		for range rows {
-			meta = append(meta, rowMeta{})
-		}
-		return append(out, rows...), meta
+		pad := hangCols(raw, width, 16)
+		rows := renderTableRow(trimmed, th, width-pad, st.text(th))
+		return setIn(out, meta, rows, make([]rowMeta, len(rows)), pad, th)
 	}
 
 	if st.pre {
 		rows, rm := wrapLineMeta(render.Styled(expandTabs(raw), st.plain), width)
 		return append(out, rows...), append(meta, rm...)
 	}
-	wrapped, rm := wrapInlineMeta(raw, th, st.text(th), width)
-	out = append(out, wrapped...)
-	meta = append(meta, rm...)
+	// The rows after the first stand under it. The first keeps all its blanks,
+	// as they are what was written; only those of the others are left out of a
+	// copy.
+	pad, text := 0, raw
+	if rest := strings.TrimLeft(raw, " \t"); rest != "" && len(rest) < len(raw) {
+		pad = hangCols(raw, width, 8)
+		text = strings.Repeat(" ", indentCols(raw)-pad) + rest
+	}
+	var wrapped []render.Line
+	var rm []rowMeta
+	if code {
+		literal, _ := th.scrub(render.Styled(expandTabs(text), st.text(th)))
+		wrapped, rm = wrapLineMeta(literal, width-pad)
+	} else {
+		wrapped, rm = wrapInlineMeta(text, th, st.text(th), width-pad)
+	}
+	from := len(meta)
+	out, meta = setIn(out, meta, wrapped, rm, pad, th)
+	if pad > 0 && from < len(meta) {
+		meta[from].chromeCols = 0
+	}
 	if th.WorkspaceRoot != "" && strings.Contains(raw, "![") {
 		for _, att := range extractLocalMarkdownImages(raw, th.WorkspaceRoot) {
 			imgLines, _ := renderImageAttachment(att, th, width, false)
@@ -2438,10 +2559,25 @@ func taskBox(item string, th Theme) (box, rest string, ok bool) {
 }
 
 // codeHeaderRowWithMeta renders a compact single-row language label aligned
-// with the left rule of codeRows on the transcript's own ground.
-func (st *mdState) codeHeaderRowWithMeta(out []render.Line, meta []rowMeta, label string, th Theme, width int) ([]render.Line, []rowMeta) {
+// with the left rule of codeRows on the transcript's own ground. A list marker
+// that raw, the fence's line, starts with stands ahead of it.
+func (st *mdState) codeHeaderRowWithMeta(out []render.Line, meta []rowMeta, label, raw string, th Theme, width int) ([]render.Line, []rowMeta) {
 	rule := render.Styled(th.Glyphs().BoxTopLeft+" ", render.Style{Fg: th.ruleColor(), Bg: th.Bg})
-	if pad := min(st.indent, 8); pad > 0 && width >= pad+16 {
+	pad := min(st.indent, 8)
+	if width < pad+16 {
+		pad = 0
+	}
+	if st.beside {
+		mark := th.Glyphs().Bullet
+		if trimmed := strings.TrimSpace(raw); orderedMarker(trimmed) > 0 {
+			mark = trimmed[:orderedMarker(trimmed)-1]
+		}
+		mark += " "
+		markW := render.StringWidth(mark)
+		mark = strings.Repeat(" ", max(0, min(indentCols(raw), pad-markW))) + mark
+		mark += strings.Repeat(" ", max(0, pad-render.StringWidth(mark)))
+		rule = render.Styled(mark, th.Muted()).Concat(rule)
+	} else if pad > 0 {
 		rule = render.Styled(strings.Repeat(" ", pad), th.Base()).Concat(rule)
 	}
 	row := rule.Append(label, th.Subtle())
@@ -2482,8 +2618,10 @@ func (st *mdState) codeRowsWithMeta(out []render.Line, meta []rowMeta, l render.
 // rows (|---|---|) into crisp hairline rules and styling cell dividers in the
 // theme's rule colour while keeping line-local streaming parity.
 func renderTableRow(trimmed string, th Theme, width int, base render.Style) []render.Line {
-	inner := strings.TrimPrefix(strings.TrimSuffix(trimmed, "|"), "|")
-	cells := strings.Split(inner, "|")
+	cells := tableCells(trimmed, "|")
+	if cells == nil {
+		cells = strings.Split(strings.TrimPrefix(strings.TrimSuffix(trimmed, "|"), "|"), "|")
+	}
 	ruleStyle := render.Style{Fg: th.ruleColor(), Bg: th.Bg}
 
 	isDivider := len(cells) > 0
