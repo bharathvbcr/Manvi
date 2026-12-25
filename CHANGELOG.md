@@ -311,6 +311,7 @@ under **Unreleased** in the same commit as the code.
 - [cli, serve] A program that embeds Manvi's Linux sandbox without serving its launcher subcommand now gets an error where bubblewrap is missing. Before, it re-executed itself without end. `manvibench` serves the subcommand.
   - Migration: Go programs that import `manvi/sandbox` and use the Landlock fallback must call `sandbox.RegisterLandlockLauncher()` and dispatch `sandbox.InternalSandboxExecSubcommand` to `sandbox.RunLandlockExec`.
 - [cli, serve] Shell commands run again on git before 2.46, such as the 2.43 in Ubuntu 24.04. The check that watches refs read an unanswered question about the ref format as an unknown format and refused every command.
+- [cli] Two performance checks no longer fail at random on a busy CI machine. A benchmark over its allocation ceiling is measured again in up to five fresh processes, and the startup-time test takes up to 20 runs; each is judged on its lowest result. No limit changed.
 
 ---
 
