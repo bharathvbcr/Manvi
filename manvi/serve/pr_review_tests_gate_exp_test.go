@@ -1,0 +1,243 @@
+package serve
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+)
+
+func gateTree(t *testing.T, files map[string]string) string {
+	t.Helper()
+	root := t.TempDir()
+	for name, text := range files {
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func crateManifest(name, rest string) string {
+	return "[package]\nname = \"" + name + "\"\nversion = \"0.1.0\"\n" + rest
+}
+
+func gateArgv(t *testing.T, root string, changed, reached []string) ([]string, []string) {
+	t.Helper()
+	groups, unplaced := planAffectedTestsGate(root, changed, reached)
+	var out []string
+	for _, g := range groups {
+		out = append(out, g.WorkDir+"> "+strings.Join(g.Argv, " "))
+	}
+	return out, unplaced
+}
+
+func TestAffectedTestsGatePlansTheChangedUnitAndItsDependents(t *testing.T) {
+	t.Parallel()
+	rust := map[string]string{
+		"Cargo.toml": "[workspace]\nmembers = [\n  \"crates/*\", # all of them\n]\nexclude = [\"crates/left-out\"]\n" +
+			"[workspace.dependencies]\nbase-alias = { package = \"base\", path = \"crates/base\" }\n" + crateManifest("app", "[dependencies]\nmid = { path = \"crates/mid\" }\n"),
+		"src/main.rs":                "",
+		"crates/base/Cargo.toml":     crateManifest("base", ""),
+		"crates/base/src/lib.rs":     "",
+		"crates/mid/Cargo.toml":      crateManifest("mid", "[dependencies]\nbase-alias.workspace = true\n"),
+		"crates/dev/Cargo.toml":      crateManifest("dev", "[dev-dependencies.renamed]\npackage = \"base\"\npath = \"../base\"\n"),
+		"crates/alone/Cargo.toml":    crateManifest("alone", "# base = \"1\"\n[dependencies]\nserde = \"1\"\n"),
+		"crates/alone/src/lib.rs":    "",
+		"crates/left-out/Cargo.toml": crateManifest("left-out", "[dependencies]\nbase = { path = \"../base\" }\n"),
+	}
+	gomod := map[string]string{
+		"go.mod":            "module example.com/m\n\ngo 1.27\n",
+		"a/a.go":            "package a\n",
+		"a/a_test.go":       "package a\n",
+		"b/b.go":            "package b\n\nimport _ \"example.com/m/a\"\n",
+		"c/c_test.go":       "package c\n\nimport _ \"example.com/m/b\"\n",
+		"d/d_test.go":       "package d\n",
+		"e/e.go":            "package e\n",
+		"nested/go.mod":     "module example.com/m/nested\n",
+		"nested/x_test.go":  "package nested\n",
+		"a/testdata/x.json": "{}",
+	}
+	for _, tc := range []struct {
+		name             string
+		files            map[string]string
+		changed, reached []string
+		want, unplaced   []string
+	}{
+		{"a crate and every dependent, renamed or not", rust, []string{"crates/base/src/lib.rs"}, nil, []string{".> cargo test --locked -p app -p base -p dev -p mid"}, nil},
+		{"a leaf crate alone", rust, []string{"crates/alone/src/lib.rs"}, nil, []string{".> cargo test --locked -p alone"}, nil},
+		{"what DevMap reached is added", rust, []string{"crates/alone/src/lib.rs"}, []string{"crates/mid/src/lib.rs"}, []string{".> cargo test --locked -p alone -p mid"}, nil},
+		{"a manifest runs the workspace", rust, []string{"crates/alone/Cargo.toml"}, nil, []string{".> cargo test --locked --workspace"}, nil},
+		{"a package, its importers, and tests importing those", gomod, []string{"a/a.go"}, nil, []string{".> go test -count=1 ./a ./c"}, nil},
+		{"a package nothing tests runs the module", gomod, []string{"e/e.go"}, nil, []string{".> go test -count=1 ./..."}, nil},
+		{"a Go fixture runs the module", gomod, []string{"a/testdata/x.json"}, nil, []string{".> go test -count=1 ./..."}, nil},
+		{
+			"Python with nothing reached runs the suite", map[string]string{"pyproject.toml": "", "src/x.py": ""},
+			[]string{"src/x.py"},
+			[]string{"tests/typing_sample.py"},
+			[]string{".> pytest -p no:cacheprovider"}, nil,
+		},
+		{
+			"Python runs what was reached", map[string]string{"pyproject.toml": "", "src/x.py": ""},
+			[]string{"src/x.py"},
+			[]string{"tests/test_x.py", "tests/typing_sample.py"},
+			[]string{".> pytest -p no:cacheprovider tests/test_x.py"}, nil,
+		},
+		{
+			"TypeScript with nothing reached runs the suite", map[string]string{"package.json": `{"scripts":{"test":"vitest"}}`, "src/x.ts": ""},
+			[]string{"src/x.ts"},
+			nil,
+			[]string{".> sh -c " + affectedTestsGateLocalBin + " vitest run"}, nil,
+		},
+		{"a source file in no project is not run, and said so", map[string]string{"x.rs": "", "y.ts": ""}, []string{"x.rs", "y.ts"}, nil, nil, []string{"x.rs", "y.ts"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, unplaced := gateArgv(t, gateTree(t, tc.files), tc.changed, tc.reached)
+			if !slices.Equal(got, tc.want) || !slices.Equal(unplaced, tc.unplaced) {
+				t.Fatalf("planned %q, unplaced %q; want %q, %q", got, unplaced, tc.want, tc.unplaced)
+			}
+		})
+	}
+}
+
+type passingPathChecker struct{ devcouncil.PathChecker }
+
+func (passingPathChecker) ExistingPaths(p []string) ([]string, []string) { return p, nil }
+func (passingPathChecker) VerifyPaths(context.Context, []string, string, devcouncil.Baseline) devcouncil.PathReport {
+	return devcouncil.PathReport{Verdict: devcouncil.VerdictPassed}
+}
+
+func TestAffectedTestsGateNeverVerifiesAFixNoTestRanOn(t *testing.T) {
+	root := gateTree(t, map[string]string{"Cargo.toml": crateManifest("only", ""), "src/lib.rs": "", "notes.txt": ""})
+	ran := 0
+	module := func(run bool, exit int) *PRReviewModule {
+		deps := PRReviewDeps{NewVerifier: func(string, string, string) (devcouncil.PathChecker, error) { return passingPathChecker{}, nil }}
+		if run {
+			deps.RunVerificationCmd = func(context.Context, string, []string, time.Duration) PRVerifyCmdResult {
+				ran++
+				return PRVerifyCmdResult{ExitCode: exit}
+			}
+		}
+		return &PRReviewModule{Deps: deps}
+	}
+	verify := func(m *PRReviewModule) error {
+		_, err := m.verifyAutoFixWorktree(t.Context(), root, []string{"src/lib.rs"}, nil)
+		return err
+	}
+	if err := verify(module(true, 0)); err != nil || ran != 0 {
+		t.Fatalf("flag off: err=%v ran=%d; an empty list is verified today without a test", err, ran)
+	}
+	t.Setenv(affectedTestsGateEnv, "1")
+	if err := verify(module(false, 0)); err == nil {
+		t.Fatal("a fix was verified although running commands is disabled")
+	}
+	if err := verify(module(true, 0)); err != nil || ran != 1 {
+		t.Fatalf("err=%v ran=%d; want the changed crate's tests to run and the fix to verify", err, ran)
+	}
+	if err := verify(module(true, 1)); err == nil {
+		t.Fatal("a fix whose tests fail was verified")
+	}
+	on := true
+	v := module(true, 0).runPRVerificationChecks(t.Context(), root, PRReviewCoverage{}, &mapclient.Blast{}, nil, PRReviewParams{RunAffectedTests: &on}, "", "", "src/lib.rs")
+	if len(v.Checks) != 1 || v.Checks[0].Status != PRCheckPassed || !slices.Equal(v.Checks[0].Targets, []string{"only"}) {
+		t.Fatalf("checks %+v", v.Checks)
+	}
+}
+
+// The sandboxed runner must be able to build a healthy module whose tests write
+// beside their source, in a checkout under /tmp, and leave no trace on the host.
+func TestAffectedTestsGateRunnerWorksOnAPrivateCopy(t *testing.T) {
+	if err := exec.CommandContext(t.Context(), "/usr/bin/bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--", "true").Run(); err != nil {
+		t.Logf("NOT COVERED: bubblewrap cannot start here (%v), so the sandboxed build was not run", err)
+		return
+	}
+	work, err := os.MkdirTemp("/tmp", "manvi-gate-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(work) })
+	checkout, fix := filepath.Join(work, "checkout"), filepath.Join(work, "fix")
+	write := func(root, name, text string) {
+		t.Helper()
+		p := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git := func(root string, args ...string) {
+		t.Helper()
+		if out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@t"}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	write(checkout, "go.mod", "module healthy\n\ngo 1.27\n")
+	write(checkout, ".gitignore", "deps/\n.env\n")
+	write(checkout, "value.go", "package healthy\n\nconst value = 1\n")
+	write(checkout, "a_test.go", `package healthy
+
+import (
+	"os"
+	"testing"
+)
+
+func TestA(t *testing.T) {
+	if err := os.WriteFile("escape", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if os.WriteFile("deps/escape", nil, 0o600) == nil {
+		t.Fatal("the installed dependencies are writable")
+	}
+	if b, err := os.ReadFile("deps/lib.txt"); err != nil || string(b) != "lib" {
+		t.Fatalf("dependencies: %q %v", b, err)
+	}
+	for _, p := range []string{".env", "/tmp/manvi-checkout/.env"} {
+		if b, _ := os.ReadFile(p); len(b) > 0 {
+			t.Fatalf("%s is readable", p)
+		}
+	}
+	if value != 2 {
+		t.Fatalf("value is %d", value)
+	}
+}
+`)
+	git(work, "init", "-q", checkout)
+	git(checkout, "add", "-A")
+	git(checkout, "commit", "-qm", "x")
+	write(checkout, "deps/lib.txt", "lib")
+	write(checkout, ".env", "TOKEN=x")
+	git(checkout, "worktree", "add", "-q", "--detach", fix)
+	write(fix, "value.go", "package healthy\n\nconst value = 2\n")
+
+	argv := []string{"go", "test", "-count=1", "."}
+	if res := defaultPRVerifyCmdRunnerForRoot(checkout)(t.Context(), checkout, argv, time.Minute); res.ExitCode == 0 {
+		t.Fatalf("flag off: the build passed; the study recorded that it cannot: %s", res.Output)
+	}
+	t.Setenv(affectedTestsGateEnv, "1")
+	if res := affectedTestsGateRunner(fix, checkout)(t.Context(), fix, argv, 4*time.Minute); res.ExitCode != 0 {
+		t.Fatalf("the fixed tree: exit %d (%v): %s", res.ExitCode, res.Err, res.Output)
+	}
+	res := defaultPRVerifyCmdRunnerForRoot(checkout)(t.Context(), checkout, argv, 4*time.Minute)
+	if res.ExitCode != 1 || !strings.Contains(res.Output, "value is 1") {
+		t.Fatalf("the unfixed tree: exit %d (%v): %s", res.ExitCode, res.Err, res.Output)
+	}
+	for _, p := range []string{filepath.Join(checkout, "escape"), filepath.Join(fix, "escape"), affectedTestsGateScratch} {
+		if _, err := os.Lstat(p); err == nil {
+			t.Fatalf("%s reached the host", p)
+		}
+	}
+}

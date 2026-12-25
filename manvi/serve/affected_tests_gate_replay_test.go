@@ -37,6 +37,7 @@ type replayJob struct {
 	Dir      string                  `json:"dir"`      // the changed checkout
 	FixDir   string                  `json:"fix_dir"`  // where the auto-fix is verified; Dir when empty
 	BaseDir  string                  `json:"base_dir"` // the pinned checkout devmap previews against
+	Clean    bool                    `json:"clean"`    // nothing is changed: skip the diff check, which refuses an empty diff
 	Changed  []string                `json:"changed"`
 	Blast    json.RawMessage         `json:"blast"`
 	Mode     string                  `json:"mode"` // plan | open | sandboxed
@@ -69,6 +70,13 @@ type replayAnswer struct {
 	DefError    string                `json:"default_error"`
 	Dcverify    string                `json:"dcverify"`
 	DcverifyWhy []string              `json:"dcverify_why"`
+}
+
+type cleanTree struct{ devcouncil.PathChecker }
+
+func (cleanTree) ExistingPaths(p []string) ([]string, []string) { return p, nil }
+func (cleanTree) VerifyPaths(context.Context, []string, string, devcouncil.Baseline) devcouncil.PathReport {
+	return devcouncil.PathReport{Verdict: devcouncil.VerdictPassed}
 }
 
 func TestAffectedTestsGateReplay(t *testing.T) {
@@ -130,7 +138,7 @@ func TestAffectedTestsGateReplay(t *testing.T) {
 	on := true
 	ans.Complete = blast.Complete
 	ans.Paths = collectAffectedTestPaths(blast, nil)
-	v := m.runPRVerificationChecks(ctx, job.Dir, PRReviewCoverage{}, blast, nil, PRReviewParams{RunAffectedTests: &on}, "", "")
+	v := m.runPRVerificationChecks(ctx, job.Dir, PRReviewCoverage{}, blast, nil, PRReviewParams{RunAffectedTests: &on}, "", "", job.Changed...)
 	ans.Checks = slices.Clone(v.Checks)
 
 	note := func(err error) string {
@@ -143,6 +151,15 @@ func TestAffectedTestsGateReplay(t *testing.T) {
 	if job.FixDir != "" {
 		fixDir = job.FixDir
 		inner = defaultPRVerifyCmdRunnerForRoot(fixDir)
+		if affectedTestsGateOn() { // the fix is shown at the reviewed checkout's path
+			inner = affectedTestsGateRunner(fixDir, job.BaseDir)
+			if os.Getenv("PYTHONPATH") != "" {
+				t.Setenv("PYTHONPATH", job.BaseDir+"/src")
+			}
+		}
+	}
+	if job.Clean {
+		m.Deps.NewVerifier = func(string, string, string) (devcouncil.PathChecker, error) { return cleanTree{}, nil }
 	}
 	ans.FixSummary, err = m.verifyAutoFixWorktreeWithDevmap(ctx, job.BaseDir, fixDir, job.Changed, ans.Paths, nil)
 	ans.FixVerified, ans.FixError = err == nil, note(err)

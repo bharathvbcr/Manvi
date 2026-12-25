@@ -258,10 +258,13 @@ def blast(root, base, env=None):
     return json.loads(p.stdout)
 
 
+FLAG = "MANVI_EXP_AFFECTED_TESTS_GATE"
+
+
 def manvi(job, scratch, env):
     (scratch / "job.json").write_text(json.dumps(job))
     (scratch / "answer.json").unlink(missing_ok=True)
-    p = subprocess.run([str(WORK / "serve.test"), "-test.run", "^TestAffectedTestsGateReplay$", "-test.timeout", "30m"], cwd=scratch,
+    p = subprocess.run([str(WORK / ("serve-prototype.test" if env.get(FLAG) == "1" else "serve.test")), "-test.run", "^TestAffectedTestsGateReplay$", "-test.timeout", "30m"], cwd=scratch,
                        env=dict(env, ATG_JOB=str(scratch / "job.json"), ATG_ANSWER=str(scratch / "answer.json")), capture_output=True, text=True)
     if p.returncode or not (scratch / "answer.json").exists():
         raise SystemExit(f"manvi {job['mode']}: {p.returncode}\n{p.stdout[-2000:]}\n{p.stderr[-2000:]}")
@@ -281,10 +284,10 @@ class Sandbox:
     """Manvi's own runner. The checkout is the reviewed one; the auto-fix is
     verified where Manvi puts it, in a fresh git worktree under /tmp."""
 
-    def __init__(self, repo, root, scratch, env):
+    def __init__(self, repo, root, scratch, env, warm=True):
         self.repo, self.root, self.scratch, self.on_clean = repo, root, scratch, {}
         self.env = dict(env)
-        if repo["language"] == "go":      # a cache that knows the pinned tree and never the change
+        if warm and repo["language"] == "go":      # a cache that knows the pinned tree and never the change
             self.env["GOCACHE"] = str(WORK / "copies" / f"{repo['name']}-gocache")
             execute(["go", "test", "-count=1", "./..."], root, self.env)
             for mod in subprocess.run(["git", "ls-files", "**/go.mod"], cwd=root, capture_output=True, text=True).stdout.split():
@@ -318,7 +321,7 @@ class Sandbox:
             now = {p: (self.root / p).read_text() for p in texts}
             git(self.root, "checkout", "-q", "--", ".")
             try:
-                got = self.once(job, None, extra)
+                got = self.once(dict(job, clean=True), None, extra)
             finally:
                 for p, text in now.items():
                     (self.root / p).write_text(text)
@@ -493,9 +496,18 @@ def edit(change, root):
     return {change["path"]: mutate.apply((root / change["path"]).read_text(), change)}
 
 
+def checkout(repo, tag):
+    """A working copy with an index of its own: DevMap refuses a copied one."""
+    new = not (WORK / "copies" / f"{repo['name']}-{tag}").exists()
+    root = oracle.workcopy(repo, tag)
+    if new:
+        shutil.rmtree(root / ".devmap", ignore_errors=True)
+    return root
+
+
 def gates(repo, limit=None, only=None):
     name, data = repo["name"], WORK / "data" / repo["name"]
-    root = oracle.workcopy(repo, "gate")
+    root = checkout(repo, "gate")
     pin = repo["commit"]
     base = WORK / "repos" / name
     index(base)
@@ -550,6 +562,42 @@ def gates(repo, limit=None, only=None):
               "dct", row.get("dctestselect", {}).get("verdict"), "package", row.get("package", {}).get("verdict"), f"{row['wall_s']}s", flush=True)
 
 
+def prototype(repo, limit=None, only=None):
+    """The same changes through the prototype, in Manvi's sandbox only."""
+    name, pin = repo["name"], repo["commit"]
+    root, scratch = checkout(repo, "prototype"), WORK / "copies" / f"{repo['name']}-prototype-scratch"
+    git(root, "reset", "-q", "--hard", pin)
+    index(root)
+    index(WORK / "repos" / name)
+    scratch.mkdir(exist_ok=True)
+    env, extra = run_env(repo, root), {FLAG: "1"}
+    out = WORK / "data" / name / "prototype.jsonl"
+    done = {json.loads(l)["id"] for l in out.read_text().splitlines()} if out.exists() else set()
+    todo = [c for c in changes(repo) if c["execute"] and c["id"] not in done and (only is None or c["id"] in only)][:limit]
+    sandbox = Sandbox(repo, root, scratch, env, warm=False)      # the prototype brings its own cache
+    for c in todo:
+        t, texts = time.time(), edit(c, root)
+        try:
+            for p, text in texts.items():
+                (root / p).write_text(text)
+            git(root, "commit", "-q", "--no-verify", "-am", "change")
+            index(root)
+            job = {"dir": str(root), "base_dir": str(WORK / "repos" / name), "changed": sorted(texts), "verifier": DCVERIFY, "devmap": DEVMAP,
+                   "blast": blast(root, pin)}
+            git(root, "reset", "-q", "--mixed", pin)
+            plan = manvi(dict(job, mode="plan"), scratch, dict(env, **extra))
+            commands = plan["commands"] or []
+            row = {"id": c["id"], "repo": name, "kind": c["kind"], "broken": c["broken"], "paths": sorted(texts), "commands": [x["argv"] for x in commands],
+                   "dirs": [os.path.relpath(x["dir"], root) for x in commands]}
+            row["sandboxed"] = sandbox.run(job, texts, row["commands"], not c["broken"], extra)
+        finally:
+            git(root, "reset", "-q", "--hard", pin)
+        row["wall_s"] = round(time.time() - t, 1)
+        with out.open("a") as h:
+            h.write(json.dumps(row) + "\n")
+        print(name, c["id"], c["kind"], "prototype", row["sandboxed"]["tests"], row["sandboxed"]["fix"], f"{row['wall_s']}s", flush=True)
+
+
 def clean(repo):
     """Run on the unchanged tree every command that failed on a change: one that
     fails there too was not caught by its tests."""
@@ -575,7 +623,7 @@ def command_key(run, root):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["setup", "prepare", "truth", "harmless", "gates", "clean"])
+    ap.add_argument("cmd", choices=["setup", "prepare", "truth", "harmless", "gates", "clean", "prototype"])
     ap.add_argument("--repo")
     ap.add_argument("--shard", default="0/1")
     ap.add_argument("--limit", type=int)
@@ -596,7 +644,7 @@ def main():
     elif a.cmd == "clean":
         clean(repo)
     else:
-        gates(repo, a.limit, set(a.only.split(",")) if a.only else None)
+        (prototype if a.cmd == "prototype" else gates)(repo, a.limit, set(a.only.split(",")) if a.only else None)
 
 
 if __name__ == "__main__":

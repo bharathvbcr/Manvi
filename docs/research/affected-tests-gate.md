@@ -3,8 +3,8 @@
 - **Study ID**: `affected-tests-gate`
 - **Repository**: `Manvi`
 - **Flag**: `MANVI_EXP_AFFECTED_TESTS_GATE` (environment variable, reserved for the one prototype the protocol allows)
-- **Code references**: `bench/affected_tests_gate/`, `manvi/serve/pr_review_verify.go`, `manvi/serve/pr_review.go`, DevCouncil `backend/go_orchestrator/cmd/dctestselect`
-- **Status**: `proposed` (the ledger allows `active` only once the flag is in the code)
+- **Code references**: `bench/affected_tests_gate/`, `manvi/serve/pr_review_verify.go`, `manvi/serve/pr_review.go`, `manvi/serve/pr_review_tests_gate_exp.go` (prototype), `manvi/sandbox/policy.go`, DevCouncil `backend/go_orchestrator/cmd/dctestselect`
+- **Status**: `active`
 - **Owning loop**: `manvi-verify`
 
 The sections up to and including "Refuting result" were committed before any
@@ -192,6 +192,10 @@ The hypotheses, limits, seed and repositories are unchanged.
   printed too; they are inflated in Go, where a panic hides later tests.
 - "The reverts do not contradict the mutants" means that the prototype's missed
   share of reverts is at most 5%, or that its interval includes 5%.
+- A clean tree is an empty diff, which `dcverify` refuses before any test. When the
+  sandboxed `manvi-fix` arm is repeated on the clean tree, that check is skipped.
+- `hono` is left out of the prototype's tuning run. It is red on its unchanged tree
+  here, and its hanging `workerd` tests made one change take up to half an hour.
 - `flagged_open` (Manvi with DevCouncil's `DEVMAP_EXP_TEST_SELECTION=1`) is
   exploratory. It tests the rule adopted for Rust on three more Rust repositories.
 
@@ -206,3 +210,44 @@ Pending. No gate has been run on any change of this study.
 ## Owning-loop handover spec
 
 Pending the decision.
+
+## Prototype
+
+Designed on the tuning repositories and committed before any gate ran on a
+held-out change. It is off unless `MANVI_EXP_AFFECTED_TESTS_GATE=1`.
+
+*What runs.* A changed Rust or Go file selects its crate or package and everything
+that depends on it, read from the manifests and import lines without running
+anything, plus whatever DevMap reached. A changed file that is not source runs the
+projects around it in full. In Python and TypeScript, DevMap's list runs; an empty
+one, or one over 64 files, runs the project's whole suite. Python files pytest
+would not collect by itself are no longer passed to it. A check may take five
+minutes, Manvi's existing maximum, instead of two.
+
+*Where it runs.* In the same bubblewrap sandbox, on a private in-memory copy of the
+checkout at the checkout's own path, with build caches in the sandbox's private
+`/tmp`. Installed dependencies and git metadata are shown read-only. An auto-fix's
+files are shown at the reviewed checkout's path, so its installed dependencies and
+editable installs resolve. `cargo` keeps its own name instead of being resolved to
+`rustup`. Without bubblewrap the check is reported as not run.
+
+*What an empty list means.* Never `Verified`. A fix is verified only when at least
+one test command ran and every one passed.
+
+**Security impact, for the owner to review before any adoption.** The network stays
+denied, Unix sockets stay denied, and no host path becomes writable. What changes:
+
+- A command that could write nowhere but `/tmp` can now write to an in-memory copy
+  of the checkout that disappears with it. The memory is bounded only by the
+  kernel's default for such a mount, half the machine's.
+- The checkout is also visible, read-only, at `/tmp/manvi-checkout`. Repository
+  secrets Manvi finds are masked in both places.
+- The program named in a command is run by its name on `PATH` after the same check
+  on the file it resolves to, that it lies outside the checkout.
+- `/bin/sh` and `tar` run inside the sandbox before the command, and the names of
+  the files to copy come from `git ls-files` on the host.
+- `USER` and `XDG_RUNTIME_DIR` are set.
+
+Known limits, seen on tuning: suites that open Unix sockets (`werkzeug`, `hono`)
+stay red in the sandbox, and a repository that is red on its unchanged tree
+(`h3`, `hono` with this machine's Node version) is red on every change.

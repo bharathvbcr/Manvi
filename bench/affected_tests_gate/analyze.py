@@ -14,8 +14,8 @@ import replay
 import oracle      # noqa: E402  (replay puts it on the path)
 
 RESAMPLES = 10_000
-GATES = ["dctestselect", "tests_sandboxed", "tests_open", "fix_sandboxed", "fix_open", "fix_serve", "fix_default", "dcverify", "flagged_open", "package", "full"]
-JUDGED = ["dctestselect", "tests_sandboxed", "tests_open", "fix_sandboxed", "fix_open", "fix_serve"]
+GATES = ["dctestselect", "tests_sandboxed", "tests_open", "fix_sandboxed", "fix_open", "fix_serve", "fix_default", "dcverify", "flagged_open", "tests_prototype", "fix_prototype", "package", "full"]
+JUDGED = ["dctestselect", "tests_sandboxed", "tests_open", "fix_sandboxed", "fix_open", "fix_serve", "tests_prototype", "fix_prototype"]
 SHIPPED_CAP = 64
 
 
@@ -38,6 +38,8 @@ class Share:
             self.module = next(line.split()[1] for line in (root / "go.mod").read_text().splitlines() if line.startswith("module "))
 
     def files(self, argv, cwd):
+        if argv[0] == "sh":      # the prototype runs Node programs by path
+            argv = ["npx", "--no-install", *argv[3:]]
         if self.lang == "rust":
             if "--workspace" in argv:
                 return set(self.tests)
@@ -84,6 +86,9 @@ def load(repo):
     if (data / "clean-commands.jsonl").exists():
         bad = {r["key"]: r["exit"] != 0 for r in map(json.loads, (data / "clean-commands.jsonl").read_text().splitlines())}
     rows, group = [], together([json.loads(line) for line in (data / "gates.jsonl").read_text().splitlines()])
+    path, proto = data / "prototype.jsonl", {}
+    if path.exists():
+        proto = {x["id"]: x for x in map(json.loads, path.read_text().splitlines())}
     for x in map(json.loads, (data / "gates.jsonl").read_text().splitlines()):
         r = {"id": x["id"], "repo": repo["name"], "kind": x["kind"], "how": x.get("how"), "broken": x["broken"], "executed": x["executed"],
              "cluster": group[x["id"]], "paths": x["paths"], "v": {}, "share": {}, "ms": {}, "empty": not x["manvi"]["paths"], "complete": x["manvi"]["complete"],
@@ -120,6 +125,17 @@ def load(repo):
             r["share"].update(tests_sandboxed=r["share"]["tests_open"], fix_open=r["share"]["tests_open"], fix_sandboxed=r["share"]["tests_open"], fix_default=0.0, fix_serve=0.0)
             if "dctestselect" in x:
                 r["share"]["dctestselect"] = share.of(x["dctestselect"]["commands"], ["."] * len(x["dctestselect"]["commands"]))
+        if x["id"] in proto:
+            new = proto[x["id"]]
+            got, clean, again = new["sandboxed"], new["sandboxed"]["on_clean"] or {}, new["sandboxed"].get("again") or {}
+            for arm in ("tests", "fix"):
+                name = arm + "_prototype"
+                r["v"][name] = got[arm]
+                r["hollow"][name] = clean.get(arm) == "fail"
+                r["once"][name] = again.get(arm, "fail") != "fail"
+                if share:
+                    r["share"][name] = share.of(new["commands"], new["dirs"])
+            r["ms"]["tests_prototype"] = got["ms"]
         r["dct_full"] = x.get("dctestselect", {}).get("full")
         rows.append(r)
     return rows
@@ -211,6 +227,21 @@ def judge(rows):
     return out
 
 
+def adoption(rows):
+    """The prototype's own rule: sandboxed, all four parts, for each arm."""
+    out = {}
+    for g in ("tests_prototype", "fix_prototype"):
+        m, r, h = (line(g, [x for x in rows if keep(x)]) for keep in (lambda x: x["kind"] == "mutant" and x["executed"], lambda x: x["kind"] == "revert" and x["executed"],
+                                                                      lambda x: not x["broken"]))
+        if not (m and h):
+            continue
+        parts = {"missed at most 5%": m["pass_rate"] <= .05, "false alarms at most 2%": h["fail_rate"] <= .02,
+                 "undecided at most 20%": max(m["undecided_rate"], h["undecided_rate"]) <= .20, "reverts do not contradict": r is None or r["pass_ci"][0] <= .05}
+        out[g] = dict(parts, adopt=all(parts.values()))
+        print(g, out[g])
+    return out
+
+
 def truth_quality(repos):
     """The void rule: changes with a first-run failure of which nothing repeated."""
     out = {}
@@ -253,7 +284,7 @@ def main():
         print(f"\n{title}, passed% / failed% / undecided% with one repository left out")
         for n, x in out[title + " without"].items():
             print(f"  without {n:10}", {g: f"{100 * v['pass_rate']:.0f}/{100 * v['fail_rate']:.0f}/{100 * v['undecided_rate']:.0f}" for g, v in x.items() if v})
-    out["rules"] = judge(rows)
+    out["rules"], out["adoption"] = judge(rows), adoption(rows)
     planned = [r for r in rows if r["broken"]]
     print("\nbroken changes with an empty Manvi list:", sum(r["empty"] for r in planned), "of", len(planned), "| over the path cap:", sum(r["over_cap"] for r in planned),
           "| blast complete:", sum(r["complete"] for r in planned), "| dctestselect sent to the full suite:", sum(bool(r["dct_full"]) for r in planned), "of",

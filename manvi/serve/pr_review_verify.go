@@ -176,6 +176,9 @@ func validatePRRequiredCheckCommand(root string, rc PRRequiredCheck) *Error {
 // execution with a capped process-group timeout. Fails closed if containment is
 // unavailable.
 func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
+	if affectedTestsGateOn() {
+		return affectedTestsGateRunner(root, root)
+	}
 	return func(ctx context.Context, dir string, argv []string, timeout time.Duration) PRVerifyCmdResult {
 		if len(argv) == 0 {
 			return PRVerifyCmdResult{ExitCode: -1, Err: errors.New("empty command")}
@@ -361,6 +364,7 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	slicesIn []PRDevMapSlice,
 	params PRReviewParams,
 	grepStatus, grepReason string,
+	changed ...string,
 ) PRReviewVerification {
 	execAllowed := m.Deps.AllowVerificationExec || m.Deps.RunVerificationCmd != nil
 	runner := m.Deps.RunVerificationCmd
@@ -391,7 +395,9 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	runAffected := params.RunAffectedTests != nil && *params.RunAffectedTests
 	testPaths := collectAffectedTestPaths(blast, slicesIn)
 	if runAffected {
-		if len(testPaths) == 0 {
+		if affectedTestsGateOn() && execAllowed && len(changed) > 0 {
+			checks = append(checks, runAffectedTestsGate(ctx, root, changed, testPaths, runner)...)
+		} else if len(testPaths) == 0 {
 			checks = append(checks, PRVerificationCheck{
 				Name:   "affected_tests",
 				Kind:   PRCheckKindAffectedTests,
