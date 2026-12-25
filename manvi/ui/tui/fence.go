@@ -101,17 +101,30 @@ func (st *mdState) stepFence(raw string) fenceStep {
 	}
 	if st.beside && step != fenceOpen && trimmed != "" {
 		// Code under a marker is not always set in as far as the marker is. Its
-		// first line says how far, so that no later one loses its own blanks. In
-		// a diff a blank short of the marker's text is the sign column's.
+		// first line says how far, so that no later one loses its own blanks.
 		st.beside, st.strip = false, 0
 		cols := indentCols(raw)
-		if cols >= st.indent || st.lang != "diff" && st.lang != "patch" {
+		if cols >= st.indent || st.lang != "diff" && st.lang != "patch" || signsPast(trimmed, cols) {
 			for indentCols(raw[:st.strip]) < min(cols, st.indent) {
 				st.strip++
 			}
 		}
 	}
 	return step
+}
+
+// signsPast reports whether the blanks ahead of a diff's first line, short of
+// the marker's text, are indentation. Else they are kept, as a context line
+// opens with the blank of the sign column. That line can hold a sign of its own
+// after its blank, so one blank ahead of a plus or a minus is not enough.
+func signsPast(trimmed string, cols int) bool {
+	switch {
+	case trimmed == "@@", strings.HasPrefix(trimmed, "@@ "), strings.HasPrefix(trimmed, "diff --git "):
+		return true
+	case trimmed[0] == '+', trimmed[0] == '-':
+		return cols > 1
+	}
+	return false
 }
 
 // dedent takes the indentation of an open fence off a line inside it.

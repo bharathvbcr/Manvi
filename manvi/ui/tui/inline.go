@@ -717,7 +717,8 @@ func (s *inlineScan) image(i int) int {
 	// below the paragraph; remote URLs are never fetched and stay clickable
 	// links.
 	if !isRemoteImageURL(url) && s.th.WorkspaceRoot != "" {
-		if att, err := ui.LoadWorkspaceImage(s.th.WorkspaceRoot, url); err == nil {
+		if img, err := s.th.images.load(s.th.WorkspaceRoot, url); err == nil {
+			att := img.att
 			att.Alt = label
 			return s.emit(i, end, formatImageHeader(att, s.th, false))
 		}

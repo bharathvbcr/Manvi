@@ -17,6 +17,13 @@ const (
 	imagePreviewMaxRows = 14
 )
 
+// Reading an image file and decoding it are what drawing one costs. They are
+// variables so that a test can count them.
+var (
+	loadImageFile  = ui.LoadImageFile
+	decodeHalfRows = render.DecodeAndRenderHalfBlock
+)
+
 // entryImageSpan is a picture among the rows of its attachment, which a native
 // graphics placement can cover when they are all in the viewport. StartRow is
 // the first of them, past the header.
@@ -109,7 +116,7 @@ func renderImageWithin(att ui.ImageAttachment, th Theme, bodyWidth, maxCols, max
 	}
 
 	// Render pure-Go half-block fallback rows (returns nil in NoColor or non-Unicode).
-	hb := render.DecodeAndRenderHalfBlock(att.Data, maxCols, maxRows, th.Profile, th.Unicode, th.Bg)
+	hb := decodeHalfRows(att.Data, maxCols, maxRows, th.Profile, th.Unicode, th.Bg)
 	if len(hb) == 0 && th.Unicode && th.Profile != render.NoColor && att.MediaType != "image/webp" &&
 		(att.Width <= 0 || att.Height <= 0 || render.CanDecodeSize(att.Width, att.Height)) {
 		// Small enough and of a type read here, so its bytes are at fault. The
@@ -165,14 +172,20 @@ func imageRowMeta(span *entryImageSpan, i, chrome int) rowMeta {
 	return m
 }
 
+// localImage is an image a Markdown line names, and its alt text.
+type localImage struct {
+	*cachedImage
+	alt string
+}
+
 // extractLocalMarkdownImages scans a single markdown line for `![alt](target)`
 // image references pointing to verified local workspace files. Remote URLs
 // (http://, https://, data:, etc.) are never fetched and are skipped.
-func extractLocalMarkdownImages(raw, workspaceRoot string) []ui.ImageAttachment {
-	if workspaceRoot == "" || !strings.Contains(raw, "![") {
+func extractLocalMarkdownImages(raw string, th Theme) []localImage {
+	if th.WorkspaceRoot == "" || !strings.Contains(raw, "![") {
 		return nil
 	}
-	var out []ui.ImageAttachment
+	var out []localImage
 	for i := 0; i < len(raw); {
 		idx := strings.Index(raw[i:], "![")
 		if idx < 0 {
@@ -202,9 +215,8 @@ func extractLocalMarkdownImages(raw, workspaceRoot string) []ui.ImageAttachment 
 			target = target[:sp]
 		}
 		target = strings.Trim(target, "<>")
-		if att, err := ui.LoadWorkspaceImage(workspaceRoot, target); err == nil {
-			att.Alt = alt
-			out = append(out, att)
+		if img, err := th.images.load(th.WorkspaceRoot, target); err == nil {
+			out = append(out, localImage{img, alt})
 		}
 		i = urlEnd + 1
 	}

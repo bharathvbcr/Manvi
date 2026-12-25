@@ -947,7 +947,7 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 		c.thinkLines != nil {
 		return c.thinkLines, c.thinkMeta
 	}
-	th.secrets = cur.secrets
+	th.secrets, th.images = cur.secrets, cur.pictures()
 	// A live thought is followed at its newest text and loses its head past the
 	// cap; a finished one is read from its start and loses its end.
 	text, start := cur.text(), 0
