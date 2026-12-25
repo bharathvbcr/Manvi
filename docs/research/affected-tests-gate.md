@@ -151,7 +151,49 @@ not replayed.
 
 ## Deviations
 
-None yet.
+**2026-12-25, before any gate result on a held-out change was computed.** Three
+independent reviews of the harness, on tuning repositories only, found defects.
+The hypotheses, limits, seed and repositories are unchanged.
+
+*How a gate is run*
+
+- Manvi verifies an auto-fix in a git worktree it creates under `/tmp`, and its
+  bubblewrap sandbox mounts an empty `/tmp`. The harness ran it in a copy
+  elsewhere, which hid that. The sandboxed `manvi-fix` arm now runs in such a
+  worktree. Its open arm keeps the prepared checkout, so it assumes a worktree with
+  dependencies installed.
+- No shipped command can run `manvi-fix` with affected tests: `manvi serve`, the
+  only caller that can auto-fix, never opts in to running commands. That
+  configuration is added as `fix_serve`, and the sandboxed arm reads "if a host opts in".
+- Go treats a file younger than two seconds differently, which made sandboxed Go
+  runs pass or fail by timing. Changed Go files are now dated one hour back, and
+  the sandbox sees a build cache warmed on the pinned tree only.
+- Commands read from an empty standard input, and `USER` and `XDG_RUNTIME_DIR` are
+  set, because two `just` tests need them.
+- A change whose Go test files keep hanging for three minutes counts as a timeout.
+
+*How it is scored*
+
+- A command that fails on a change is repeated on the unchanged tree. A gate that
+  is red there too did not catch the change; this is reported beside every failure
+  as "red when clean", and "caught" excludes it.
+- A failure on a harmless change is run again on the same change. One that does
+  not repeat still counts towards the 2% and is marked.
+- The no-credit rule is also reported per repository.
+- `dctestselect` covers four of the five held-out repositories. H3 compares each
+  gate with `package` on exactly the changes that gate has, and is not claimed
+  for a gate that is not usable or gets no credit under H1. It covers
+  `dctestselect` and the four `manvi-tests` and `manvi-fix` arms.
+- With no event, or only events, the bootstrap has nothing to vary. An exact 95%
+  limit over clusters is used there. Changes that share a file, directly or
+  through another change, form one cluster.
+- The void rule is counted per change, pooled over the held-out repositories: a
+  change with a first-run failure of which nothing repeated. Test-level counts are
+  printed too; they are inflated in Go, where a panic hides later tests.
+- "The reverts do not contradict the mutants" means that the prototype's missed
+  share of reverts is at most 5%, or that its interval includes 5%.
+- `flagged_open` (Manvi with DevCouncil's `DEVMAP_EXP_TEST_SELECTION=1`) is
+  exploratory. It tests the rule adopted for Rust on three more Rust repositories.
 
 ## Baseline comparison
 
