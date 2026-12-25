@@ -168,6 +168,9 @@ type openLine struct {
 	prefix string
 	rows   []render.Line
 	meta   []rowMeta
+	// next is how the row after those was wrapped, which the text left cannot
+	// tell: the blanks dropped ahead of it may be inside a styled span.
+	next rowMeta
 	// drawn is the end of the text those rows were wrapped from, in which a
 	// credential that a later piece completes may begin.
 	drawn string
@@ -1436,7 +1439,8 @@ func (e *Entry) streamRowsWithMeta(th Theme, body int, g Glyphs) (out []render.L
 		sl.open = openLine{}
 	}
 	open := text[len(sl.src):]
-	if body >= openMinWidth && !strings.Contains(open, "\n") && !strings.Contains(open, "<br") && sl.md.settled(open) {
+	if body >= openMinWidth && !strings.Contains(open, "\n") && !strings.Contains(open, "<br") &&
+		(th.WorkspaceRoot == "" || !namesImage(open)) && sl.md.settled(strings.TrimLeft(open, " \t")) {
 		if out, meta, ready, ok := e.openRowsWithMeta(sl, th, body, g, open); ok {
 			return out, meta, ready
 		}
@@ -1453,7 +1457,16 @@ func (e *Entry) streamRowsWithMeta(th Theme, body int, g Glyphs) (out []render.L
 	return out, meta, len(sl.rows)
 }
 
+// namesImage reports whether raw may name an image, whose preview goes under
+// the rows of its line.
+func namesImage(raw string) bool {
+	_, rest, ok := strings.Cut(raw, "![")
+	return ok && strings.Contains(rest, "](")
+}
+
 func (e *Entry) openRowsWithMeta(sl *streamSlot, th Theme, body int, g Glyphs, open string) (out []render.Line, meta []rowMeta, ready int, ok bool) {
+	code := sl.md.indentedCode(open)
+	pad, open := hang(open, body)
 	oc := &sl.open
 	if oc.base != len(sl.rows) || !strings.HasPrefix(open, oc.prefix) {
 		*oc = openLine{base: len(sl.rows)}
@@ -1468,13 +1481,23 @@ func (e *Entry) openRowsWithMeta(sl *streamSlot, th Theme, body int, g Glyphs, o
 	if strings.IndexFunc(tail, otherSpace) >= 0 {
 		return nil, nil, 0, false
 	}
-	parsed, spans, unresolved := scanInlineAfter(oc.prefix, tail, th, th.Base(), true)
+	// Code is drawn as written, but for its tabs.
+	if code && strings.Contains(tail, "\t") {
+		return nil, nil, 0, false
+	}
+	scan := func(text string, track bool) (render.Line, []rawSpan, int) {
+		if code {
+			return render.Styled(text, th.Base()), nil, len(text)
+		}
+		return scanInlineAfter(oc.prefix, text, th, th.Base(), track)
+	}
+	parsed, spans, unresolved := scan(tail, true)
 	// A line that spells a credential is scrubbed and laid out whole, as rows
 	// kept from it may hold the start of one.
 	if th.spells(oc.drawn + parsed.Text()) {
 		return nil, nil, 0, false
 	}
-	rows, rm := wrapLineMeta(parsed, body)
+	rows, rm := wrapLineMeta(parsed, body-pad)
 	// A wrap that returns no rows has nothing to vouch for. A tail narrower
 	// than the pane is not trimmed, so its trailing blanks stay; after kept
 	// rows it can only be that if they end where they should not.
@@ -1482,9 +1505,15 @@ func (e *Entry) openRowsWithMeta(sl *streamSlot, th Theme, body int, g Glyphs, o
 		return nil, nil, 0, false
 	}
 	if len(oc.prefix) > 0 {
-		rm[0].softWrapped = true
-		rm[0].wrapSpaces = len(oc.prefix) - len(strings.TrimRight(oc.prefix, " \t"))
-		rm[0].softWrapSpace = rm[0].wrapSpaces > 0
+		rm[0] = oc.next
+	}
+	wrapped, wm := rows, rm
+	rows, rm = setIn([]render.Line{}, []rowMeta{}, wrapped, rm, pad, th)
+	if rows == nil || len(rm) == 0 {
+		return nil, nil, 0, false
+	}
+	if len(oc.prefix) == 0 {
+		rm[0].chromeCols = 0 // the first row's blanks were written
 	}
 	// Rows are kept only while the text ends on a whole rune. The tail of a
 	// multi-byte rune cut between deltas is counted as invalid bytes, a column
@@ -1492,7 +1521,7 @@ func (e *Entry) openRowsWithMeta(sl *streamSlot, th Theme, body int, g Glyphs, o
 	// variation selector — which no row-count margin covers: the rows laid out
 	// around it would be rows a whole render does not have.
 	if maxCommit := len(rows) - openKeep; maxCommit > 1 && !endsInPartialRune(tail) {
-		commitRows, cutRawPos, matched := findOpenCommit(tail, parsed, spans, rows, maxCommit, unresolved)
+		commitRows, cutRawPos, matched := findOpenCommit(tail, parsed, spans, wrapped, maxCommit, unresolved)
 		if !matched {
 			return nil, nil, 0, false
 		}
@@ -1503,8 +1532,9 @@ func (e *Entry) openRowsWithMeta(sl *streamSlot, th Theme, body int, g Glyphs, o
 				m.chromeCols += gutter
 				oc.meta = append(oc.meta, m)
 			}
+			oc.next = wm[commitRows]
 			if th.secrets != nil {
-				kept, _, _ := scanInlineAfter(oc.prefix, tail[:cutRawPos], th, th.Base(), false)
+				kept, _, _ := scan(tail[:cutRawPos], false)
 				oc.drawn = strings.Clone(th.lastDrawn(oc.drawn + kept.Text()))
 			}
 			oc.prefix = open[:len(oc.prefix)+cutRawPos]
@@ -1530,7 +1560,8 @@ func (e *Entry) openRowsWithMeta(sl *streamSlot, th Theme, body int, g Glyphs, o
 //
 // A commit boundary r (committing rows[:r], leaving rows[r] as the start of
 // the new tail) is valid only when:
-//  1. rows[r] begins at a clean raw byte offset (not inside a styled span), and
+//  1. rows[r] begins at a clean raw byte offset (not inside a styled span, nor
+//     inside a flag, whose rest would wrap as another word), and
 //  2. all of rows[r] lies at or before unresolved (endRaw(r) <= unresolved),
 //     so at least one full resolved row buffers rows[:r] from any future
 //     delimiter closure that could shrink display width and pull text upward.
@@ -1546,7 +1577,7 @@ func findOpenCommit(tail string, parsed render.Line, spans []rawSpan, rows []ren
 			}
 			rowStart := pos
 			rowEnd := pos + len(t)
-			if i > 0 && rowEnd < unresolved && cleanCut(tail, rowStart) {
+			if i > 0 && rowEnd < unresolved && cleanCut(tail, rowStart) && !render.CutsFlag(tail, rowStart) {
 				commitRows = i
 				cutRawPos = rowStart
 			}
@@ -1644,7 +1675,7 @@ func findOpenCommit(tail string, parsed render.Line, spans []rawSpan, rows []ren
 		cutPos := 0
 		if si < len(parsed) && !spans[si].inner && (bi == 0 || !spans[si].styled) {
 			cutPos = spans[si].rawStart + bi
-			clean = cleanCut(tail, cutPos)
+			clean = cleanCut(tail, cutPos) && !render.CutsFlag(parsed[si].Text, bi)
 		}
 		nextSI, nextBI, endRaw, matched := matchRow(si, bi, rows[i])
 		if !matched {
@@ -2320,8 +2351,8 @@ func orderedMarker(s string) int {
 // fence, which is a state and not a kind, is excluded by inCode. Inline markup
 // is handled incrementally inside openRows via span checkpointing.
 //
-// An indented line is not settled: its rows are set in, or are code, which
-// openRows does not model.
+// An indented line is not settled as it stands: openRows sets its rows in, so
+// it asks for the line without its indentation.
 func (st *mdState) settled(raw string) bool {
 	trimmed := strings.TrimSpace(raw)
 	return !st.inCode &&
@@ -2345,6 +2376,22 @@ func hangCols(raw string, width, room int) int {
 		return pad
 	}
 	return 0
+}
+
+// hang is how a paragraph or a line of code is set in: the columns ahead of
+// each of its rows, and its text without them. The blanks past those columns
+// stay with the text. It is a part of raw where it can be, not a copy.
+func hang(raw string, width int) (pad int, text string) {
+	rest := strings.TrimLeft(raw, " \t")
+	if rest == "" || len(rest) == len(raw) {
+		return 0, raw
+	}
+	pad = hangCols(raw, width, 8)
+	over := strings.Repeat(" ", indentCols(raw)-pad)
+	if at := len(raw) - len(rest); strings.HasSuffix(raw[:at], over) {
+		return pad, raw[at-len(over):]
+	}
+	return pad, over + rest
 }
 
 // setIn appends rows set in by pad columns, which a copy leaves out.
@@ -2388,7 +2435,9 @@ func (st *mdState) note(raw string, k mdKind, code bool) {
 	case st.code && !st.inList && indented && indentCols(raw) >= 4:
 		// A line of the code above, whatever it looks like.
 		code = true
-	case k == mdBullet, k == mdOrdered, k == mdFence && markerLen(trimmed) > 0:
+	case k == mdBullet, k == mdOrdered, k == mdFence && markerLen(trimmed) > 0,
+		k == mdParagraph && !code && strings.HasPrefix(trimmed, "+ "):
+		// "+ " is drawn as written, but what is under it is an item's.
 		st.inList = true
 	case !indented && (k != mdParagraph || st.blank):
 		// Text right under an item, with no blank line between, is still its.
@@ -2573,11 +2622,7 @@ func (st *mdState) lineWithMeta(out []render.Line, meta []rowMeta, raw string, t
 	// The rows after the first stand under it. The first keeps all its blanks,
 	// as they are what was written; only those of the others are left out of a
 	// copy.
-	pad, text := 0, raw
-	if rest := strings.TrimLeft(raw, " \t"); rest != "" && len(rest) < len(raw) {
-		pad = hangCols(raw, width, 8)
-		text = strings.Repeat(" ", indentCols(raw)-pad) + rest
-	}
+	pad, text := hang(raw, width)
 	var wrapped []render.Line
 	var rm []rowMeta
 	if code {

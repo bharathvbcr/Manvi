@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"image"
 	"image/jpeg"
+	"image/png"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -205,6 +207,34 @@ func TestNoticeIsNotDrawnUnderAPicture(t *testing.T) {
 		for _, p := range buf.Images() {
 			if p.Y == 0 {
 				t.Fatalf("height %d: a picture at %+v covers the notice", h, p.Rect())
+			}
+		}
+	}
+}
+
+// A reply seldom ends with a line break, and an image on its last line is drawn
+// like any other.
+func TestImageOnTheLastLineHasAPreview(t *testing.T) {
+	th := unicodeDark()
+	th.WorkspaceRoot = t.TempDir()
+	var data bytes.Buffer
+	if err := png.Encode(&data, image.NewRGBA(image.Rect(0, 0, 40, 40))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(th.WorkspaceRoot, "a.png"), data.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, src := range []string{"![shot](a.png)", "  ![shot](a.png)", "Here it is, as asked: ![shot](a.png) and more"} {
+		e := &Entry{Event: ui.Event{Kind: ui.KindText}}
+		for i := range len(src) {
+			e.Body.WriteString(src[i : i+1])
+			e.Invalidate()
+			got, want := e.Lines(th, 60), wholeLines(e, th, 60)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("after %q: %d rows, a whole render has %d", src[:i+1], len(got), len(want))
+			}
+			if i == len(src)-1 && len(got) < 10 {
+				t.Errorf("%q: %d rows, no preview", src, len(got))
 			}
 		}
 	}

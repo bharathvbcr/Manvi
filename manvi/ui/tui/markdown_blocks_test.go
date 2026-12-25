@@ -59,6 +59,10 @@ func TestFenceOnListMarkerLineOpensABlock(t *testing.T) {
 		"\t- ```\n\t  a\n\t    b\n\t  ```\n":                        "a\n  b",
 		"1. ```python\ndef f():\n    return\n```\n":                 "def f():\n    return",
 		"1. ```diff\n@@ -1 +1 @@\n a\n-b\n```\n":                    "@@ -1 +1 @@\n a\n-b",
+		"1. ```diff\n one\n-old\n+new\n two\n```\n":                 " one\n-old\n+new\n two",
+		"- ```patch\n one\n-old\n```\n":                             " one\n-old",
+		"1. ```diff\n    one\n   -old\n   ```\n":                    " one\n-old",
+		"\t- ```diff\n\t   one\n\t  -old\n\t  ```\n":                " one\n-old",
 	} {
 		if b := extractCodeBlocks(src); len(b) != 1 || b[0].Code != want {
 			t.Errorf("%q: code blocks = %+v, want one holding %q", src, b, want)
@@ -121,6 +125,8 @@ func TestIndentedCodeIsNotReadAsMarkup(t *testing.T) {
 		{"lazy line", "- a\nlazy\n\n    *b*", 60, "• a\nlazy\n\n    b"},
 		{"nested bullet", "It:\n\n    - *b*\n\n      *c*", 60, "It:\n\n    • b\n\n      c"},
 		{"bullet in code", "It:\n\n    a:\n    - b\n    *c*", 60, "It:\n\n    a:\n    • b\n    *c*"},
+		{"plus item", "+ a\n\n    more **b** and `c`", 60, "+ a\n\n    more b and c"},
+		{"plus in code", "It:\n\n    + *a*\n\n    *b*", 60, "It:\n\n    + *a*\n\n    *b*"},
 		{"no blank", "It:\n    *b*", 60, "It:\n    b"},
 	})
 }
@@ -199,7 +205,8 @@ func TestStreamedThoughtBlocksMatchAWholeRender(t *testing.T) {
 func TestStreamedLongWordsWithDelimitersMatchAWholeRender(t *testing.T) {
 	th := unicodeDark()
 	kept := false
-	for _, word := range []string{"abcdefg-hijk", "abc--defghij/", "--ab(-cdefgh", "https://a.bc/d-", "é/é--éé"} {
+	for _, word := range []string{"abcdefg-hijk", "abc--defghij/", "--ab(-cdefgh", "https://a.bc/d-", "é/é--éé",
+		"--no-verify", "(--ab-cd", "界--ab-c", "x(-ab-cd", "**a**-b-cd-", "--" + strings.Repeat("ab-", 30)} {
 		for _, width := range []int{12, 13, 14, 15, 16, 17} {
 			e := &Entry{Event: ui.Event{Kind: ui.KindText}}
 			src := "words first, then " + strings.Repeat(word, 12) + " and " + strings.Repeat(word+" ", 12)
