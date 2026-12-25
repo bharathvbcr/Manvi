@@ -196,7 +196,7 @@ func (e *Entry) caveatRows(th Theme, body, total int, others bool) ([]render.Lin
 	}
 	room = max(1, room)
 	var rows []render.Line
-	var meta []rowMeta
+	meta := []rowMeta{}
 	if ui.IsHardRule(e.Event.Severity) {
 		rows, meta = wrapTextMeta(hardDenyLabel, room, th.Subtle())
 	}

@@ -15,9 +15,8 @@ func always(checks ...string) func(int) []string { return func(int) []string { r
 
 // noisySession is a turn of twenty reads, each with the missing checks caveat
 // gives it.
-func noisySession(t *testing.T, w, h int, caveat func(i int) []string) (*App, *AgentView) {
+func noisySession(t *testing.T, a *App, w, h int, caveat func(i int) []string) *AgentView {
 	t.Helper()
-	a, _ := newTestApp()
 	a.Dispatch(ActionResize{W: w, H: h})
 	send := func(ev ui.Event) { a.Dispatch(ActionEvent{SessionID: "S1", Event: ev}) }
 	send(ui.Event{Kind: ui.KindSessionStart, Posture: "dev", Model: "claude-opus", WorkspaceRoot: "/home/u/proj", GitBranch: "main",
@@ -34,7 +33,7 @@ func noisySession(t *testing.T, w, h int, caveat func(i int) []string) (*App, *A
 	send(ui.Event{Kind: ui.KindText, Text: "All done."})
 	v := currentView(t, a)
 	v.Scroll.StackWork = true
-	return a, v
+	return v
 }
 
 func unrunRows(a *App, v *AgentView) string {
@@ -43,7 +42,8 @@ func unrunRows(a *App, v *AgentView) string {
 
 func TestRepeatedUnrunCheckIsDrawnOnceWithCount(t *testing.T) {
 	for _, vb := range []Verbosity{VerbosityQuiet, VerbosityVerbose} {
-		a, v := noisySession(t, 100, 30, always(staleGraph))
+		a, _ := newTestApp()
+		v := noisySession(t, a, 100, 30, always(staleGraph))
 		v.Scroll.Verbosity = vb
 		text := unrunRows(a, v)
 		if strings.Count(text, staleGraph) != 1 || !strings.Contains(text, "checks that did not run: "+staleGraph+" ×20") {
@@ -58,7 +58,8 @@ func TestRepeatedUnrunCheckIsDrawnOnceWithCount(t *testing.T) {
 // Everything the counted row stands for is still there: unfolded in place, and
 // in the open capsule one row per call.
 func TestRepeatedUnrunCheckReachesEveryCall(t *testing.T) {
-	a, v := noisySession(t, 100, 30, always("diff_coverage", "secret_scan"))
+	a, _ := newTestApp()
+	v := noisySession(t, a, 100, 30, always("diff_coverage", "secret_scan"))
 	s := v.Scroll
 	if text := unrunRows(a, v); strings.Count(text, "did not run") != 1 || !strings.Contains(text, "2 caveats") || !strings.Contains(text, "×20") {
 		t.Fatalf("want one counted row:\n%s", text)
@@ -101,7 +102,8 @@ func TestRepeatedUnrunCheckReachesEveryCall(t *testing.T) {
 
 // Only the same words from the same agent are one row.
 func TestDistinctUnrunChecksKeepTheirRows(t *testing.T) {
-	a, v := noisySession(t, 100, 30, func(i int) []string { return []string{fmt.Sprintf("commit.scan.skipped: f%d.go", i%4)} })
+	a, _ := newTestApp()
+	v := noisySession(t, a, 100, 30, func(i int) []string { return []string{fmt.Sprintf("commit.scan.skipped: f%d.go", i%4)} })
 	v.Scroll.Append(ui.Event{Kind: ui.KindToolStart, CallID: "x", Tool: "devcouncil_read_file"})
 	for _, ev := range []ui.Event{
 		{Agent: "reader", Degraded: []string{staleGraph}},
@@ -126,7 +128,8 @@ func TestDistinctUnrunChecksKeepTheirRows(t *testing.T) {
 }
 
 func TestInspectorStepsCountsARepeatedUnrunCheck(t *testing.T) {
-	a, v := noisySession(t, 100, 30, always(staleGraph))
+	a, _ := newTestApp()
+	v := noisySession(t, a, 100, 30, always(staleGraph))
 	ins := NewInspector()
 	ins.Open, ins.Tab = true, TabSteps
 	r := render.Rect{W: 70, H: 60}
@@ -170,7 +173,8 @@ func TestFoldedUnrunPolicyHasNoBlankHeadline(t *testing.T) {
 
 func TestStrictBannerKeepsUnrunCountWhenNarrow(t *testing.T) {
 	for _, w := range []int{100, 80, 60, 40} {
-		a, v := noisySession(t, w, 24, always(staleGraph))
+		a, _ := newTestApp()
+		v := noisySession(t, a, w, 24, always(staleGraph))
 		v.Status.Weakened = append(v.Status.Weakened, "sandbox=off")
 		var row string
 		for _, r := range screen(a, w, 24) {
@@ -194,7 +198,8 @@ func TestStrictBannerKeepsUnrunCountWhenNarrow(t *testing.T) {
 }
 
 func TestUnrunCountIsChecksNotWordings(t *testing.T) {
-	_, v := noisySession(t, 100, 30, func(i int) []string {
+	a, _ := newTestApp()
+	v := noisySession(t, a, 100, 30, func(i int) []string {
 		return []string{fmt.Sprintf("%d unrecorded site(s) in code graph", 119-(i+10)%20)}
 	})
 	if _, why := v.Status.StrictSummary(); !strings.Contains(why, "1 check could not run") {
@@ -204,7 +209,8 @@ func TestUnrunCountIsChecksNotWordings(t *testing.T) {
 		t.Fatalf("the largest count must be the one kept: %q", d)
 	}
 	// A number anywhere else may be what tells two checks apart.
-	_, v = noisySession(t, 100, 30, func(i int) []string { return []string{fmt.Sprintf("commit.scan.oversized: v%d.bin", i%3)} })
+	a, _ = newTestApp()
+	v = noisySession(t, a, 100, 30, func(i int) []string { return []string{fmt.Sprintf("commit.scan.oversized: v%d.bin", i%3)} })
 	if d := v.Status.Degraded; len(d) != 3 {
 		t.Fatalf("distinct checks were merged: %q", d)
 	}
@@ -239,7 +245,8 @@ func TestCheckThatRanAndFailedIsNotCalledUnrun(t *testing.T) {
 }
 
 func TestNarrowFooterKeepsAKeyHint(t *testing.T) {
-	a, _ := noisySession(t, 40, 12, always())
+	a, _ := newTestApp()
+	noisySession(t, a, 40, 12, always())
 	rows := screen(a, 40, 12)
 	if foot := rows[len(rows)-1]; !strings.Contains(foot, "F1") || !strings.Contains(foot, "dev") {
 		t.Fatalf("the footer must name a key and the posture: %q", foot)

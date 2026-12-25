@@ -111,7 +111,9 @@ func (c *imageCache) preview(f *cachedImage, alt string, th Theme, width int) ([
 	i := slices.IndexFunc(f.views, func(v imageView) bool { return v.key == key })
 	if i < 0 {
 		rows, span := renderImageAttachment(f.att, th, width, false)
-		rows = rows[1:]
+		if len(rows) > 0 {
+			rows = rows[1:]
+		}
 		for j := range rows {
 			rows[j] = slices.Clip(rows[j]) // appending to a kept row must copy it
 		}
