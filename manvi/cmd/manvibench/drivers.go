@@ -38,7 +38,7 @@ const (
 	driverWaitDelay      = 2 * time.Second
 	// versionProbeTimeout bounds the "<binary> --version" probe each external
 	// harness must answer before a sweep starts.
-	versionProbeTimeout = 10 * time.Second
+	versionProbeTimeout = 30 * time.Second
 	// standaloneLeaseGrace is how far the standalone task's lease outlasts the
 	// episode timeout, so verification after the model loop still holds it.
 	standaloneLeaseGrace = 5 * time.Minute
@@ -323,6 +323,7 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 				RequiredTokens: [][]string{
 					{"--headless"},
 					{"--task", "-t"},
+					{"--override-with-envs"},
 				},
 				OptionalTokens: map[string][]string{
 					"json_output": {"--json", "--output-format", "--format"},
@@ -333,7 +334,8 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 				},
 			},
 			BuildArgsWithCaps: func(req EpisodeRequest, prompt string, caps ProbedCapabilities) ([]string, *ParameterParity) {
-				args := []string{"--headless"}
+				// Without the override it ignores LLM_BASE_URL and LLM_MODEL.
+				args := []string{"--headless", "--override-with-envs"}
 				var parity *ParameterParity
 				args, parity = appendProbedPeerFlags(args, req, caps, nil)
 				return append(args, "--task="+prompt), parity
@@ -344,6 +346,7 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 				if baseURL != "" {
 					env = append(env,
 						"LLM_BASE_URL="+baseURL,
+						"LLM_API_KEY=local",
 						"OPENAI_BASE_URL="+baseURL,
 					)
 				}
@@ -360,6 +363,9 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 		return &GenericCLIDriver{
 			DriverName: "swe-agent",
 			Binary:     pick(os.Getenv("MANVIBENCH_SWE_AGENT_BIN"), "sweagent"),
+			// 1.1.0 rejects --version and prints its version above any help.
+			VersionArgs:  []string{"run", "--help"},
+			NeedsGitRepo: true,
 			Capability: &CapabilitySpec{
 				HelpArgs: []string{"run", "--help"},
 				// 1.1.0's help shows only examples, so the other options below
@@ -394,6 +400,10 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 				if ws := strings.TrimSpace(req.SandboxDir); ws != "" {
 					// It edits a copy in a container and writes the patch back when asked to.
 					args = append(args, "--env.repo.path="+ws, "--actions.apply_patch_locally=true")
+				}
+				if tmp := strings.TrimSpace(req.PrivateTmpDir); tmp != "" {
+					// Its trajectories otherwise land among the task's files.
+					args = append(args, "--output_dir="+filepath.Join(tmp, "swe-agent"))
 				}
 				var parity *ParameterParity
 				args, parity = appendProbedPeerFlags(args, req, caps, nil)
@@ -1599,7 +1609,9 @@ func drainManagedSession(
 type GenericCLIDriver struct {
 	DriverName string
 	Binary     string
-	BuildArgs  func(req EpisodeRequest, prompt string) []string
+	// VersionArgs prints the version; empty means --version.
+	VersionArgs []string
+	BuildArgs   func(req EpisodeRequest, prompt string) []string
 	// BuildArgsWithCaps, when set, builds CLI arguments using the optional
 	// flags discovered by Capability probing and returns effective parameter
 	// parity metadata for the episode.
@@ -1613,6 +1625,9 @@ type GenericCLIDriver struct {
 	// defensively before RunEpisode) to verify required non-interactive, model,
 	// and local-endpoint CLI flags before executing an episode.
 	Capability *CapabilitySpec
+	// NeedsGitRepo commits the task files to a new repository in the sandbox
+	// first, for a peer that refuses to start without one.
+	NeedsGitRepo bool
 	// Unverified, when set, names why this harness's command line could not
 	// be checked against its documentation; the driver is then never
 	// available rather than run with guessed flags.
@@ -1626,7 +1641,7 @@ func (d *GenericCLIDriver) Probe(ctx context.Context) DriverProbe {
 	if d.Unverified != "" {
 		return DriverProbe{Available: false, Binary: d.Binary, Reason: d.Unverified}
 	}
-	probe := probeBinary(ctx, d.Binary, d.DriverName)
+	probe := probeBinary(ctx, d.Binary, d.DriverName, d.VersionArgs...)
 	if !probe.Available {
 		return probe
 	}
@@ -1703,6 +1718,16 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 			env = mergeNonCredentialEnv(childenv.Inherit(), extra)
 		}
 	}
+	if d.NeedsGitRepo {
+		gitDir := filepath.Join(proxyReq.SandboxDir, ".git")
+		if _, statErr := os.Stat(gitDir); os.IsNotExist(statErr) {
+			// Removed again so the grader does not count it as the agent's additions.
+			defer func() { _ = os.RemoveAll(gitDir) }()
+			if err := initSandboxGitRepo(ctx, proxyReq.SandboxDir); err != nil {
+				return DriverOutcome{}, fmt.Errorf("harness %s: %w", d.DriverName, err)
+			}
+		}
+	}
 	res := runSubprocessWithEnv(ctx, bin, args, proxyReq.SandboxDir, proxyReq.Timeout, env)
 	if proxy != nil {
 		_ = proxy.Close()
@@ -1719,10 +1744,11 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		out.Errors = append(out.Errors, res.errMsg)
 	}
 	proxy.MergeInto(&out)
-	if proxy != nil && res.stopReason == "exit_error" && proxy.Snapshot().Steps == 0 {
+	if proxy != nil && !res.timedOut && proxy.Snapshot().Steps == 0 {
 		// It quit without one model call, typically over a flag or config key this
-		// version rejects: nothing about the task was measured.
+		// version rejects, and some exit 0: nothing about the task was measured.
 		out.StopReason = "start_error"
+		out.Finished = false
 	}
 	parsed := newMissingDriverOutcome()
 	parseGenericCLIMetrics(res.stdout, res.stderr, &parsed)
@@ -2405,7 +2431,7 @@ func runSubprocessWithEnv(ctx context.Context, bin string, args []string, cwd st
 // asks it for its version. A binary that is missing, resolves to a relative
 // path, or does not answer "--version" with exit 0 within versionProbeTimeout
 // is unavailable; the version it prints is recorded on every episode.
-func probeBinary(ctx context.Context, configured, fallback string) DriverProbe {
+func probeBinary(ctx context.Context, configured, fallback string, versionArgs ...string) DriverProbe {
 	resolved, err := resolveBinary(configured, fallback)
 	if err != nil {
 		target := strings.TrimSpace(configured)
@@ -2414,24 +2440,28 @@ func probeBinary(ctx context.Context, configured, fallback string) DriverProbe {
 		}
 		return DriverProbe{Available: false, Binary: target, Reason: err.Error()}
 	}
-	version, err := probeVersion(ctx, resolved)
+	version, err := probeVersion(ctx, resolved, versionArgs)
 	if err != nil {
 		return DriverProbe{Available: false, Binary: resolved, Reason: err.Error()}
 	}
 	return DriverProbe{Available: true, Binary: resolved, Version: version}
 }
 
-// probeVersion runs "<bin> --version" from the system temp directory (never a
+// probeVersion runs "<bin> --version", or bin with args when given, from the system temp directory (never a
 // task sandbox or this checkout) with the scrubbed child environment and
 // returns the first non-empty line it printed.
-func probeVersion(ctx context.Context, bin string) (string, error) {
-	res := runSubprocess(ctx, bin, []string{"--version"}, os.TempDir(), versionProbeTimeout)
+func probeVersion(ctx context.Context, bin string, args []string) (string, error) {
+	if len(args) == 0 {
+		args = []string{"--version"}
+	}
+	shown := strings.Join(args, " ")
+	res := runSubprocess(ctx, bin, args, os.TempDir(), versionProbeTimeout)
 	if res.exitCode != 0 {
 		detail := res.errMsg
 		if detail == "" {
 			detail = res.stopReason
 		}
-		return "", fmt.Errorf("version probe %q --version failed (exit %d): %s", bin, res.exitCode, detail)
+		return "", fmt.Errorf("version probe %q %s failed (exit %d): %s", bin, shown, res.exitCode, detail)
 	}
 	for _, out := range []string{res.stdout, res.stderr} {
 		for _, line := range strings.Split(out, "\n") {
@@ -2443,7 +2473,7 @@ func probeVersion(ctx context.Context, bin string) (string, error) {
 			}
 		}
 	}
-	return "", fmt.Errorf("version probe %q --version printed nothing", bin)
+	return "", fmt.Errorf("version probe %q %s printed nothing", bin, shown)
 }
 
 // effectiveLocalBaseURL returns the configured local endpoint URL from the

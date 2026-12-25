@@ -1675,6 +1675,52 @@ func TestPeerThatQuitsBeforeItsFirstModelCallNeverStarted(t *testing.T) {
 	}
 }
 
+// OpenHands without settings prints a hint and exits 0. Scoring that as a finished
+// turn would count a harness fault as a failure to solve the task.
+func TestPeerThatExitsCleanlyWithoutAModelCallNeverStarted(t *testing.T) {
+	bin := writeShFake(t, filepath.Join(t.TempDir(), "fake-openhands"),
+		"#!/bin/sh\n"+
+			"if [ \"$1\" = \"--version\" ]; then echo 'openhands 1.21.0'; exit 0; fi\n"+
+			"if [ \"$1\" = \"--help\" ]; then echo 'usage: openhands --headless --task TASK --override-with-envs'; exit 0; fi\n"+
+			"echo 'Headless mode requires existing settings.'; exit 0\n")
+	drv, err := ResolveDriver("openhands", DriverFactoryConfig{Binaries: map[string]string{"openhands": bin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+		Task: Task{Instruction: "Fix bug"}, SandboxDir: t.TempDir(), Provider: "local", Model: "m",
+		BaseURL: "http://127.0.0.1:8080/v1", MaxSteps: 10, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("RunEpisode: %v", err)
+	}
+	if out.StopReason != "start_error" || out.Finished {
+		t.Fatalf("StopReason = %q, Finished = %v, want start_error and false", out.StopReason, out.Finished)
+	}
+}
+
+// OpenCode sends a failed edit back to the model as plain text, so the proxy counts
+// no error; its own event stream says status "error".
+func TestToolErrorsThePeerReportsAreNotHiddenByTheProxy(t *testing.T) {
+	event := `{"type":"tool_use","part":{"tool":"edit","state":{"status":"error","error":"Could not find oldString"}}}`
+	parsed := newMissingDriverOutcome()
+	parseGenericCLIMetrics(event+"\n"+event, "", &parsed)
+
+	proxy := &accountingProxy{steps: 3, toolCalls: 2}
+	out := newMissingDriverOutcome()
+	proxy.MergeInto(&out)
+	mergeFallbackOutcome(&out, parsed)
+	if out.ToolErrors != 2 {
+		t.Errorf("ToolErrors = %d after the peer's events, want 2", out.ToolErrors)
+	}
+
+	// Drivers that parse first and merge the proxy second.
+	proxy.MergeInto(&parsed)
+	if parsed.ToolErrors != 2 {
+		t.Errorf("ToolErrors = %d after the proxy, want 2", parsed.ToolErrors)
+	}
+}
+
 func TestPeerDriverDisclosesUnsupportedParametersWhenOptionalFlagsAbsent(t *testing.T) {
 	temp := 0.1
 	topP := 0.8

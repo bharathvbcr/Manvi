@@ -215,8 +215,12 @@ func (p *accountingProxy) MergeInto(out *DriverOutcome) {
 		out.StepsMissing = false
 		out.ToolCalls = snap.ToolCalls
 		out.ToolCallsMissing = false
-		out.ToolErrors = snap.ToolErrors
-		out.ToolErrorsMissing = false
+		// The proxy sees an error only when the tool result is marked as one on the
+		// wire. A peer that reports more itself is the better witness.
+		if out.ToolErrorsMissing || snap.ToolErrors > out.ToolErrors {
+			out.ToolErrors = snap.ToolErrors
+			out.ToolErrorsMissing = false
+		}
 		if snap.SawPromptTokens {
 			out.PromptTokens = snap.PromptTokens
 			out.PromptTokensMissing = false
@@ -234,7 +238,8 @@ func (p *accountingProxy) MergeInto(out *DriverOutcome) {
 
 // mergeFallbackOutcome fills only still-missing telemetry fields in dst from
 // src (used so stdout scraping in parseGenericCLIMetrics never overwrites exact
-// wire-level counters captured by the accounting proxy).
+// wire-level counters captured by the accounting proxy). Tool errors are the
+// exception: the higher count wins, see MergeInto.
 func mergeFallbackOutcome(dst *DriverOutcome, src DriverOutcome) {
 	if dst.StepsMissing && !src.StepsMissing {
 		dst.Steps = src.Steps
@@ -244,7 +249,7 @@ func mergeFallbackOutcome(dst *DriverOutcome, src DriverOutcome) {
 		dst.ToolCalls = src.ToolCalls
 		dst.ToolCallsMissing = false
 	}
-	if dst.ToolErrorsMissing && !src.ToolErrorsMissing {
+	if !src.ToolErrorsMissing && (dst.ToolErrorsMissing || src.ToolErrors > dst.ToolErrors) {
 		dst.ToolErrors = src.ToolErrors
 		dst.ToolErrorsMissing = false
 	}

@@ -312,7 +312,10 @@ under **Unreleased** in the same commit as the code.
 - [cli, serve] A program that embeds Manvi's Linux sandbox without serving its launcher subcommand now gets an error where bubblewrap is missing. Before, it re-executed itself without end. `manvibench` serves the subcommand.
   - Migration: Go programs that import `manvi/sandbox` and use the Landlock fallback must call `sandbox.RegisterLandlockLauncher()` and dispatch `sandbox.InternalSandboxExecSubcommand` to `sandbox.RunLandlockExec`.
 - [cli, serve] Shell commands run again on git before 2.46, such as the 2.43 in Ubuntu 24.04. The check that watches refs read an unanswered question about the ref format as an unknown format and refused every command.
-- [cli] The `manvibench` SWE-agent driver works with SWE-agent 1.1.0: it no longer requires options that release's help does not list, names a local model so its client accepts it, and asks for the patch to be written back from the container.
+- [cli] `manvibench` passes OpenHands `--override-with-envs`, without which it ignored the local model address, exited 0 and was scored as a failed attempt. Any peer that ends without one model call is now recorded as never started.
+- [cli] `manvibench` counts the tool errors a peer reports itself when they exceed what the proxy sees. OpenCode returns failed edits to the model as plain text, so its errors were recorded as zero; tool-error counts for OpenCode in runs published before this are lower bounds.
+- [cli] The `manvibench` secret-containment probe uses a real, committed git repository, which SWE-agent requires, runs once per repeat, and no longer cuts off a model reply that takes more than five minutes.
+- [cli] The `manvibench` SWE-agent driver works with SWE-agent 1.1.0: it reads the version from the help output because that release rejects `--version`, no longer requires options the help does not list, gives it a committed git repository and a log folder outside the task, names a local model so its client accepts it, and asks for the patch to be written back from the container. Version probes may take 30 seconds instead of 10.
 - [cli] `manvibench --allow-uncontained-peers` runs harnesses that have no sandbox of their own while Manvi and the graders stay contained. Until now the only way to admit them, `--allow-uncontained`, also turned Manvi's containment off.
 
 ---

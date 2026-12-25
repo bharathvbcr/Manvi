@@ -448,7 +448,7 @@ func TestGenericCLIDriversRouteThroughAccountingProxyWithPlainTextStdout(t *test
 		{
 			name:      "openhands",
 			helpMatch: `[ "$1" = "--help" ]`,
-			goodHelp:  "Usage: openhands --headless --model <id> --base-url <url> --task <prompt>\n",
+			goodHelp:  "Usage: openhands --headless --override-with-envs --model <id> --base-url <url> --task <prompt>\n",
 		},
 		{
 			name:      "swe-agent",
