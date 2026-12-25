@@ -652,6 +652,10 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			if err != nil {
 				return RunResult{}, err
 			}
+			// An interruption looks like a failed episode, and a resumed run would keep it.
+			if err := ctx.Err(); err != nil {
+				return RunResult{}, err
+			}
 			if _, err := WriteEpisode(epDir, task.Meta.Name, round.Rep, payload); err != nil {
 				return RunResult{}, err
 			}

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -813,5 +815,37 @@ func TestResolveReferenceHarness(t *testing.T) {
 				t.Fatalf("resolveReferenceHarness(%q, %v) = %q, want %q", tc.requested, tc.active, got, tc.want)
 			}
 		})
+	}
+}
+
+type interruptedDriver struct {
+	recordingMockDriver
+	stop context.CancelFunc
+}
+
+func (d *interruptedDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
+	d.stop()
+	return d.recordingMockDriver.RunEpisode(ctx, req)
+}
+
+// An interrupted run recorded the episodes it cut off as failures, and the next run
+// kept them.
+func TestInterruptedRunRecordsNoEpisode(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tmp := t.TempDir()
+	results := filepath.Join(tmp, "results")
+	drv := &interruptedDriver{recordingMockDriver{name: "aider", available: true}, cancel}
+	_, err := Run(ctx, RunnerConfig{
+		BenchRoot: repoBenchRoot(t), ResultsDir: results, WorkDir: filepath.Join(tmp, "work"),
+		Tasks: []string{"classfix"}, Harnesses: []string{"aider"}, Repeat: 1,
+		DriverOverrides:  map[string]HarnessDriver{"aider": drv},
+		AllowUncontained: true, Out: io.Discard, Notes: io.Discard,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Run = %v, want context.Canceled", err)
+	}
+	if rows, _ := filepath.Glob(filepath.Join(results, "*", "classfix.rep*.json")); len(rows) > 0 {
+		t.Errorf("recorded %v", rows)
 	}
 }
