@@ -774,8 +774,18 @@ func SessionsOverlayWithDaemon(views []*AgentView, active int, daemon []DaemonSe
 	var items []Item
 	now := time.Now()
 	openByViewID := make(map[string]bool, len(views))
+	// Only a session's newest schedule describes it: an older failure would
+	// otherwise mark an open tab for good.
+	newest := make(map[string]DaemonSessionSummary, len(views))
+	for _, ds := range daemon {
+		if cur, ok := newest[ds.ViewID]; ds.ViewID != "" && (!ok || ds.RunAt.After(cur.RunAt)) {
+			newest[ds.ViewID] = ds
+		}
+	}
+	daemonDown := false
 	for i, v := range views {
 		openByViewID[v.ID] = true
+		daemonDown = daemonDown || v.Status.DaemonDown
 		status := StatusPass
 		chip := "ready"
 		switch {
@@ -800,6 +810,15 @@ func SessionsOverlayWithDaemon(views []*AgentView, active int, daemon []DaemonSe
 				chip = "scheduled in " + formatCountdownShort(rem)
 			} else {
 				chip = "scheduled due"
+			}
+		case v.Status.DaemonDown && scheduleActive(newest[v.ID].Status):
+			status = StatusWarn
+			chip = "scheduled, daemon off"
+		case newest[v.ID].Status == "failed":
+			status = StatusBlock
+			chip = "scheduled failed"
+			if why := flatLine(newest[v.ID].LastError); why != "" {
+				chip += ": " + why
 			}
 		}
 		parts := []string{chip}
@@ -856,12 +875,19 @@ func SessionsOverlayWithDaemon(views []*AgentView, active int, daemon []DaemonSe
 			status = StatusNeutral
 			chip = "cancelled"
 		}
+		if daemonDown && scheduleActive(ds.Status) {
+			status = StatusWarn
+			chip = "scheduled, daemon off"
+		}
 		parts := []string{chip}
 		if p := strings.TrimSpace(ds.Prompt); p != "" {
 			if len(p) > 40 {
 				p = p[:37] + "..."
 			}
 			parts = append(parts, p)
+		}
+		if why := flatLine(ds.LastError); why != "" && ds.Status == "failed" {
+			parts = append(parts, why)
 		}
 		labelID := ds.SessionID
 		if len(labelID) > 12 {

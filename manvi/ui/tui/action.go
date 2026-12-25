@@ -83,6 +83,12 @@ type (
 		// context was cancelled or timed out. The card is withdrawn then, and a
 		// late answer to it is refused, because nobody is left to receive it.
 		Done <-chan struct{}
+		// Unanswered, when set, marks a request that stays parked with its
+		// caller until an operator decides it, as the daemon's do. When no view
+		// can show it, or its view closes, the app signals here instead of
+		// answering Reply: a missing view is not a decision. Buffered by the
+		// sender.
+		Unanswered chan struct{}
 	}
 	// ActionTurnStarted marks a session busy.
 	ActionTurnStarted struct{ SessionID string }
@@ -127,6 +133,9 @@ type (
 	ActionDaemonSync struct {
 		Sessions        []DaemonSessionSummary
 		ParkedApprovals int
+		// DaemonDown reports that no daemon answered, so Sessions came from the
+		// store and nothing pending in it will fire until one starts.
+		DaemonDown bool
 	}
 	// ActionCopyResult reports the outcome of an EffectCopy after the native
 	// clipboard tool or OSC 52 transport completes.
@@ -216,6 +225,9 @@ type (
 		Reply    chan ui.Decision
 		Decision ui.Decision
 	}
+	// EffectLeaveParked tells the caller of a parked approval that it was not
+	// put to an operator here, or was put and not answered.
+	EffectLeaveParked struct{ Unanswered chan struct{} }
 	// EffectNewSession asks the host for another session.
 	EffectNewSession struct{}
 	// EffectResumeSession asks the host to open and attach to a saved/daemon session.
@@ -249,6 +261,7 @@ func (EffectCancel) effect()         {}
 func (EffectForceStop) effect()      {}
 func (EffectCommand) effect()        {}
 func (EffectDecide) effect()         {}
+func (EffectLeaveParked) effect()    {}
 func (EffectNewSession) effect()     {}
 func (EffectResumeSession) effect()  {}
 func (EffectCloseSession) effect()   {}
