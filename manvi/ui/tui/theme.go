@@ -40,6 +40,8 @@ type Theme struct {
 
 	// secrets is lent by the entry being drawn; see scrub.go.
 	secrets *credentials.Scrubber
+	// images is lent by an entry still arriving; see image_cache.go.
+	images *imageCache
 
 	// Profile is the colour depth this theme was resolved for.
 	//

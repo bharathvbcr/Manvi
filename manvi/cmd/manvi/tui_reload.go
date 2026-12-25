@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
@@ -40,12 +41,14 @@ func (h *harnessHost) reloadIfAdvanced(ctx context.Context, s *tuiSession, sink 
 		Kind: ui.KindNotice, At: time.Now().UTC(),
 		Text: "another process added to this session; reloaded the saved copy. Anything this terminal could not save is not part of it.",
 	})
+	var added []session.Event
 	for _, e := range loaded.Events() {
 		if e.Seq > sinceSeq {
-			for _, out := range ui.Project(e) {
-				sink.Emit(out)
-			}
+			added = append(added, e)
 		}
+	}
+	for _, out := range projectSaved(added) {
+		sink.Emit(out)
 	}
 	replayToolActivations(loaded, s.pipeline)
 	attachToolActivationLogger(loaded, s.pipeline)

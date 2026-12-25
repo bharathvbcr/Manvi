@@ -56,7 +56,17 @@ type Painter struct {
 	// screen so stale placements are cleared on scroll, resize, redraw, or exit.
 	graphics     GraphicsProtocol
 	activeImages []ImagePlacement
+	// sent holds the images whose pixels a Kitty terminal still has, by ID, with
+	// their byte length, so moving one places it again without sending it again.
+	// It is emptied wherever KittyClearAll goes out, which frees them.
+	sent map[uint32]int
+	// covered are the images an iTerm2 terminal already shows and this frame
+	// keeps. A cell written there replaces the picture, so none is.
+	covered []ImagePlacement
 }
+
+// maxKittySent bounds how many images' pixels are left in a Kitty terminal.
+const maxKittySent = 8
 
 // SetSynchronized enables or disables DEC 2026 synchronized output wrapping.
 func (p *Painter) SetSynchronized(on bool) { p.synchronized = on }
@@ -81,6 +91,7 @@ func (p *Painter) ClearImages(out io.Writer) error {
 		return nil
 	}
 	p.activeImages = p.activeImages[:0]
+	clear(p.sent)
 	if p.graphics == GraphicsKitty && out != nil {
 		_, err := io.WriteString(out, KittyClearAll)
 		return err
@@ -159,9 +170,18 @@ func (p *Painter) Flush(out io.Writer, cur Cursor) error {
 		wantImages = p.cur.images
 	}
 	imagesChanged := p.full || !sameImagePlacements(wantImages, p.activeImages)
+	p.covered = nil
+	if !imagesChanged && p.graphics == GraphicsITerm2 {
+		p.covered = wantImages
+	}
 	if imagesChanged {
 		switch p.graphics {
 		case GraphicsKitty:
+			if !p.full && p.keepsPixels(wantImages) {
+				b.WriteString(kittyClearPlacements)
+				break
+			}
+			clear(p.sent)
 			if len(p.activeImages) > 0 || p.full && len(wantImages) > 0 {
 				b.WriteString(KittyClearAll)
 			}
@@ -261,11 +281,11 @@ func (p *Painter) Flush(out io.Writer, cur Cursor) error {
 	// Emit native inline image placements after cell updates and SGR reset so
 	// graphics sit cleanly on their reserved rectangles without inheriting SGR.
 	if imagesChanged && len(wantImages) > 0 {
-		for _, img := range wantImages {
+		for i, img := range wantImages {
 			var seq string
 			switch p.graphics {
 			case GraphicsKitty:
-				seq = EncodeKittyImage(img)
+				seq = p.placeKitty(img, i+1)
 			case GraphicsITerm2:
 				seq = EncodeITerm2Image(img)
 			}
@@ -313,6 +333,49 @@ func (p *Painter) Flush(out io.Writer, cur Cursor) error {
 	return err
 }
 
+// keepsPixels reports whether this frame can take the placements down and leave
+// the pixels in the terminal: some picture is still wanted, and what is held
+// stays within maxKittySent.
+func (p *Painter) keepsPixels(want []ImagePlacement) bool {
+	if len(p.activeImages) == 0 || len(want) == 0 {
+		return false
+	}
+	fresh := 0
+	for _, img := range want {
+		if _, ok := p.sent[img.ID]; !ok {
+			fresh++
+		}
+	}
+	return fresh == 0 || len(p.sent)+fresh <= maxKittySent
+}
+
+// placeKitty places img at the cursor, as the frame's nth placement, sending
+// its pixels only if the terminal does not have them.
+func (p *Painter) placeKitty(img ImagePlacement, nth int) string {
+	if size, ok := p.sent[img.ID]; ok && size == len(img.Data) {
+		return kittyPlace(img, nth)
+	}
+	seq := EncodeKittyImage(img)
+	if seq != "" && img.ID != 0 {
+		if p.sent == nil {
+			p.sent = map[uint32]int{}
+		}
+		p.sent[img.ID] = len(img.Data)
+	}
+	return seq
+}
+
+// underImage reports whether a picture that must not be written over covers a
+// cell.
+func (p *Painter) underImage(x, y int) bool {
+	for _, img := range p.covered {
+		if img.Rect().Contains(x, y) {
+			return true
+		}
+	}
+	return false
+}
+
 func sameImagePlacements(a, b []ImagePlacement) bool {
 	if len(a) != len(b) {
 		return false
@@ -338,6 +401,9 @@ func (p *Painter) dirtyPrevRect(r Rect) {
 
 // same reports whether a cell is already correct on screen.
 func (p *Painter) same(x, y int) bool {
+	if p.underImage(x, y) {
+		return true
+	}
 	a, b := p.cur.Cell(x, y), p.prev.Cell(x, y)
 	if a.R != b.R || a.Comb != b.Comb || !a.Style.Equal(b.Style) || a.LinkID != b.LinkID {
 		return false
@@ -353,12 +419,13 @@ func (p *Painter) same(x, y int) bool {
 // Runs absorb short stretches of unchanged cells rather than stopping at the
 // first one. A cursor move costs six to ten bytes, so breaking a run to skip
 // three identical cells sends more data than repainting them — and each break
-// is another chance for the terminal to paint a partial line.
+// is another chance for the terminal to paint a partial line. A picture ends the
+// run: its cells are not to be written at all.
 func (p *Painter) runEnd(start, y int) int {
 	const gapTolerance = 6
 	last := start
 	gap := 0
-	for x := start; x < p.cur.W; x++ {
+	for x := start; x < p.cur.W && !p.underImage(x, y); x++ {
 		if p.full || !p.same(x, y) {
 			last = x
 			gap = 0
@@ -390,7 +457,7 @@ func (p *Painter) eraseRest(b *bytes.Buffer, x, y int, lastX, lastY *int) bool {
 	// of blanks that all share one style and carry no hyperlink.
 	for col := x; col < p.cur.W; col++ {
 		c := p.cur.Cell(col, y)
-		if c.R != ' ' || c.Comb != "" || !c.Style.Equal(want.Style) || c.LinkID != 0 {
+		if c.R != ' ' || c.Comb != "" || !c.Style.Equal(want.Style) || c.LinkID != 0 || p.underImage(col, y) {
 			return false
 		}
 	}

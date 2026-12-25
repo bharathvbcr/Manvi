@@ -10,12 +10,23 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
 
-// Only combine the standing posture marker and soft advisory decisions.
-// Grants, hard denials, unexpected missing checks and other qualifications
-// always retain their own rows, even if the command also failed.
+// Only combine the standing posture marker, soft advisory decisions and the
+// same unexpected missing check said again. That last group is never routine:
+// its first row stays pinned, in full and with the count, and a check whose
+// wording differs at all keeps its own. Grants, hard denials and other
+// qualifications always retain their own rows, even if the command also failed.
 type workGroup struct {
 	agent, rule, demoted string
+	degraded             string // the exact wording of the missing checks
 	unchecked, failure   bool
+}
+
+// unrunOnly reports a decision with nothing in it but unexpected missing checks.
+func unrunOnly(ev ui.Event) bool {
+	return ev.Kind == ui.KindPolicy && len(ev.Degraded) > 0 && !ui.IsOnlyHardRulesDisabled(ev.Degraded) &&
+		(ev.QualificationKind == "" || ev.QualificationKind == ui.QualificationDegraded) &&
+		ev.Rule == "" && ev.Severity == "" && ev.GrantID == "" && ev.Demoted == "" &&
+		len(ev.Weakened) == 0 && !ev.IsError && strings.TrimSpace(ev.Text) == ""
 }
 
 func (e *Entry) group() workGroup {
@@ -28,6 +39,9 @@ func (e *Entry) group() workGroup {
 		if strings.TrimPrefix(tool, toolPrefix) == "exec_command" {
 			return workGroup{agent: ev.Agent, failure: true}
 		}
+	}
+	if unrunOnly(ev) {
+		return workGroup{agent: ev.Agent, degraded: strings.Join(visibleDegraded(ev), "\x00")}
 	}
 	if ev.Kind != ui.KindPolicy || ev.IsError || ev.GrantID != "" || len(ev.Weakened) > 0 {
 		return workGroup{}
@@ -50,7 +64,7 @@ func (e *Entry) group() workGroup {
 // routinePolicy reports a decision that only restates the session's posture.
 func (e *Entry) routinePolicy() bool {
 	g := e.group()
-	return g != (workGroup{}) && !g.failure
+	return g != (workGroup{}) && !g.failure && g.degraded == ""
 }
 
 type workCount struct{ first, total int }
@@ -68,6 +82,9 @@ func (s *Scrollback) visibleWork(i int, expanded bool, count workCount) bool {
 	if e.absorbed {
 		return false
 	}
+	if !expanded && i != count.first && e.group().degraded != "" {
+		return false
+	}
 	if s.Verbosity == VerbosityVerbose {
 		return expanded || isEntryPinned(e)
 	}
@@ -80,7 +97,7 @@ func (s *Scrollback) visibleWork(i int, expanded bool, count workCount) bool {
 	if count.total == 0 {
 		return true
 	}
-	if e.group().failure {
+	if group := e.group(); group.failure || group.degraded != "" && !expanded {
 		return expanded || i == count.first
 	}
 	return expanded && (i == count.first || !e.Folded)
@@ -158,6 +175,44 @@ func commandLabel(cmd string) string {
 	return oneLine(cmd)
 }
 
+// caveatRows draws a decision that has no words of its own: its qualifications
+// are the headline, where a blank one stood above them. A total above one is
+// how many calls the row stands for. The fold mark is drawn only when unfolding
+// shows something more, which with others behind the row it does.
+func (e *Entry) caveatRows(th Theme, body, total int, others bool) ([]render.Line, []rowMeta) {
+	g := th.Glyphs()
+	lead, suffix := "", ""
+	if e.Foldable && e.Folded && (others || verboseDegraded(visibleDegraded(e.Event))) {
+		lead = g.Collapsed + " "
+	}
+	if total > 1 {
+		suffix = fmt.Sprintf(" ×%d", total)
+	}
+	hang := render.StringWidth(lead)
+	room := body - hang
+	if e.Event.Agent != "" {
+		// finishRow puts the agent's name on the first row.
+		room -= render.StringWidth("[" + e.Event.Agent + "] ")
+	}
+	room = max(1, room)
+	var rows []render.Line
+	meta := []rowMeta{}
+	if ui.IsHardRule(e.Event.Severity) {
+		rows, meta = wrapTextMeta(hardDenyLabel, room, th.Subtle())
+	}
+	rows, meta = e.qualifyCounted(rows, meta, th, room, suffix)
+	if len(rows) == 0 {
+		return e.linesAndMeta(th, body+gutter)
+	}
+	style := th.Status(e.Status())
+	for i, l := range rows {
+		rows[i] = e.finishRow(th, g, body, i, render.Styled(lead, style).Concat(l))
+		meta[i].chromeCols += gutter + hang
+		lead = strings.Repeat(" ", hang)
+	}
+	return rows, meta
+}
+
 func (e *Entry) workLines(th Theme, width int, expanded bool, count workCount) []render.Line {
 	lines, _ := e.workLinesWithMeta(th, width, expanded, count)
 	return lines
@@ -186,6 +241,9 @@ func (e *Entry) workLinesWithMeta(th Theme, width int, expanded bool, count work
 	group := e.group()
 	if !expanded && group.failure && count.total > 1 {
 		return summary(fmt.Sprintf("%d commands failed", count.total), StatusBlock, true)
+	}
+	if group.degraded != "" && count.total > 1 {
+		return e.caveatRows(th, body, count.total, expanded)
 	}
 	if !e.Folded {
 		rows, meta := e.linesAndMeta(th, width)
@@ -252,6 +310,9 @@ func (e *Entry) workLinesWithMeta(th Theme, width int, expanded bool, count work
 			if first, _, ok := strings.Cut(reason, ". "); ok {
 				reason = first + "."
 			}
+		}
+		if strings.TrimSpace(label+reason) == "" {
+			return e.caveatRows(th, body, 1, false)
 		}
 		lines, meta := summary(label+reason, e.Status(), true)
 		var notes []render.Line

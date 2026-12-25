@@ -45,6 +45,8 @@ const (
 	phaseThinking   = "thinking"
 	phaseWriting    = "writing"
 	phaseCompacting = "compacting context"
+	// phasePreparing is followed by the name of the tool being called.
+	phasePreparing = "preparing"
 )
 
 // turnOutcome is how a session's last turn ended, kept until the operator has
@@ -89,6 +91,11 @@ func (v *AgentView) tabState(now time.Time) (tabState, string) {
 		if !v.lastActivity.IsZero() && now.Sub(v.lastActivity) >= stallWarnSecs*time.Second {
 			// No count of seconds: it would be a new title every second.
 			return tabStalled, "no response"
+		}
+		// The one host label that is safe here. Any other may hold an argument,
+		// which stays off the tab.
+		if v.Status.BusyLabel == "cancelling" {
+			return tabRunning, v.Status.BusyLabel
 		}
 		if v.phase != "" {
 			return tabRunning, v.phase

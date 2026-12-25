@@ -412,6 +412,10 @@ func (s *Store) ClaimDueSchedules(ctx context.Context, now time.Time, limit int)
 }
 
 // UpdateScheduleStatus updates a schedule's status, last_error, and approval_id.
+//
+// Cancelled is final: a run that was still going when it was cancelled reports
+// its own end later, and that must not replace what the operator asked for. The
+// stored schedule is returned unchanged then.
 func (s *Store) UpdateScheduleStatus(ctx context.Context, id string, status ScheduleStatus, lastErr, approvalID string) (Schedule, error) {
 	db, err := s.openDB(true)
 	if err != nil {
@@ -429,22 +433,17 @@ func (s *Store) UpdateScheduleStatus(ctx context.Context, id string, status Sche
 	if status == ScheduleCompleted || status == ScheduleFailed || status == ScheduleCancelled {
 		finishedStr = nowStr
 	}
-	res, err := conn.ExecContext(ctx, `
+	_, err = conn.ExecContext(ctx, `
 		UPDATE schedules
 		SET status = ?, updated_at = ?,
 		    finished_at = CASE WHEN ? != '' THEN ? ELSE finished_at END,
 		    last_error = ?, approval_id = ?
-		WHERE id = ?`,
-		string(status), nowStr, finishedStr, finishedStr, lastErr, approvalID, id,
+		WHERE id = ? AND status != ?`,
+		string(status), nowStr, finishedStr, finishedStr, lastErr, approvalID, id, string(ScheduleCancelled),
 	)
 	if err != nil {
 		rollback(ctx, conn)
 		return Schedule{}, fmt.Errorf("session: update schedule %s: %w", id, err)
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		rollback(ctx, conn)
-		return Schedule{}, ErrScheduleNotFound
 	}
 	row := conn.QueryRowContext(ctx, `
 		SELECT id, session_id, prompt, run_at, status, work_dir, permission_mode, weakened_settings,
@@ -453,6 +452,9 @@ func (s *Store) UpdateScheduleStatus(ctx context.Context, id string, status Sche
 	updated, err := scanSchedule(row)
 	if err != nil {
 		rollback(ctx, conn)
+		if errors.Is(err, sql.ErrNoRows) {
+			return Schedule{}, ErrScheduleNotFound
+		}
 		return Schedule{}, err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {

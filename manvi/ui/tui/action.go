@@ -83,6 +83,12 @@ type (
 		// context was cancelled or timed out. The card is withdrawn then, and a
 		// late answer to it is refused, because nobody is left to receive it.
 		Done <-chan struct{}
+		// Unanswered, when set, marks a request that stays parked with its
+		// caller until an operator decides it, as the daemon's do. When no view
+		// can show it, or its view closes, the app signals here instead of
+		// answering Reply: a missing view is not a decision. Buffered by the
+		// sender.
+		Unanswered chan struct{}
 	}
 	// ActionTurnStarted marks a session busy.
 	ActionTurnStarted struct{ SessionID string }
@@ -91,6 +97,13 @@ type (
 		SessionID    string
 		InputTokens  int
 		OutputTokens int
+	}
+	// ActionToolArguments says the model is still writing a call's arguments,
+	// which are drawn only once the call is logged. At is the piece's own time.
+	ActionToolArguments struct {
+		SessionID string
+		At        time.Time
+		Tool      string
 	}
 	// ActionTurnEnded marks it idle. Err is non-nil if the turn failed.
 	// Canceled is true when the turn ended due to context cancellation.
@@ -127,6 +140,9 @@ type (
 	ActionDaemonSync struct {
 		Sessions        []DaemonSessionSummary
 		ParkedApprovals int
+		// DaemonDown reports that no daemon answered, so Sessions came from the
+		// store and nothing pending in it will fire until one starts.
+		DaemonDown bool
 	}
 	// ActionCopyResult reports the outcome of an EffectCopy after the native
 	// clipboard tool or OSC 52 transport completes.
@@ -156,6 +172,7 @@ func (ActionEvent) action()           {}
 func (ActionApprovalRequest) action() {}
 func (ActionTurnStarted) action()     {}
 func (ActionLiveUsage) action()       {}
+func (ActionToolArguments) action()   {}
 func (ActionTurnEnded) action()       {}
 func (ActionSessionAdded) action()    {}
 func (ActionNotice) action()          {}
@@ -216,6 +233,9 @@ type (
 		Reply    chan ui.Decision
 		Decision ui.Decision
 	}
+	// EffectLeaveParked tells the caller of a parked approval that it was not
+	// put to an operator here, or was put and not answered.
+	EffectLeaveParked struct{ Unanswered chan struct{} }
 	// EffectNewSession asks the host for another session.
 	EffectNewSession struct{}
 	// EffectResumeSession asks the host to open and attach to a saved/daemon session.
@@ -249,6 +269,7 @@ func (EffectCancel) effect()         {}
 func (EffectForceStop) effect()      {}
 func (EffectCommand) effect()        {}
 func (EffectDecide) effect()         {}
+func (EffectLeaveParked) effect()    {}
 func (EffectNewSession) effect()     {}
 func (EffectResumeSession) effect()  {}
 func (EffectCloseSession) effect()   {}
@@ -314,6 +335,9 @@ type FileReadResult struct {
 	Content string
 	// Size is the total file size in bytes.
 	Size int64
+	// Read is how many bytes of the file Content was made from. It differs from
+	// the length of Content where that was converted. Zero means not stated.
+	Read int64
 	// Truncated reports whether Content was capped below Size.
 	Truncated bool
 	// Binary reports whether the file contains NUL bytes or non-UTF-8 binary
@@ -325,6 +349,13 @@ type FileReadResult struct {
 	// ArtifactMeta is optional metadata (such as revision or summary) shown in
 	// the file viewer header for artifacts.
 	ArtifactMeta string
+	// Image is the whole file, for a Binary workspace file that is a PNG, JPEG,
+	// GIF or WebP within ui.MaxImageBytes. It comes from the same verified read
+	// as the rest of the result, so the viewer never opens a path itself.
+	Image []byte
+	// Encoding names the encoding Content was converted from, and is empty for
+	// UTF-8.
+	Encoding string
 }
 
 // FileReader is an optional extension on Host that reads workspace files and
