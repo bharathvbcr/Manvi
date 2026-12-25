@@ -320,3 +320,22 @@ which are red in its sandbox with nothing changed.
 The prototype, the harness and the analysis are frozen at the commit that adds this
 paragraph. No gate had run on a held-out change before it. After it, only faults in
 the measuring code may be fixed, each recorded here with what it changed.
+
+**Fault found after the first held-out run (2026-12-25).** The five held-out
+repositories, and no tuning one, had been cloned without old file contents. DevMap
+refuses to read a change in such a clone when git is older than 2.45, and says
+`change_unreadable`. The harness did not look at that and took the empty answer for
+"no affected test", on all 262 changes. Every held-out row that used DevMap's list was
+wrong, so the whole held-out run, shipped gates and prototype, was set aside and
+repeated.
+
+That run had been scored and seen. It put the prototype at no miss and 39 of 100
+false alarms, and the shipped gates at nothing useful. Only the harness changed after
+it: the clones are made ordinary, and a change DevMap did not read stops the run. The
+frozen prototype, the rules and the changes are the same, and the replay binary is
+the same file. Every empty list on the tuning repositories was asked for again and is
+DevMap's real answer.
+
+The fault also shows how the shipped gate behaves when DevMap cannot read a change:
+the auto-fix check called the fix verified on 123 of 123 broken mutants, with no
+test run and no notice.

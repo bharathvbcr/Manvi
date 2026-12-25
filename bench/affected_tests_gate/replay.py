@@ -255,12 +255,15 @@ def index(root, env=None):
                    env=dict(os.environ, **(env or {})))
 
 
-def blast(root, base, env=None):
+def blast(root, base, changed, env=None):
     p = subprocess.run([DEVMAP, "--root", str(root), "--no-daemon", "--json", "blast", "--since", base, "--depth", "3"], cwd=root,
                        capture_output=True, text=True, env=dict(os.environ, **(env or {})))
     if p.returncode:
         raise SystemExit(f"blast: {p.returncode} {p.stdout[-300:]} {p.stderr[-600:]}")
-    return json.loads(p.stdout)
+    v = json.loads(p.stdout)
+    if sorted(f["path"] for f in v["changed_files"]) != sorted(changed):
+        raise SystemExit(f"blast did not read the change to {sorted(changed)}: {json.dumps(v['unavailable'])[:600]}")
+    return v
 
 
 FLAG = "MANVI_EXP_AFFECTED_TESTS_GATE"
@@ -516,12 +519,28 @@ def edit(change, root):
     return {change["path"]: mutate.apply((root / change["path"]).read_text(), change)}
 
 
+def ordinary(root):
+    """Make a partial clone an ordinary one. DevMap refuses to read a change in a
+    partial clone with an older git. Everything the pinned commit needs is here;
+    only older file contents are not, and nothing reads those."""
+    if subprocess.run(["git", "config", "remote.origin.promisor"], cwd=root, capture_output=True).returncode:
+        return
+    lacking = subprocess.run(["git", "rev-list", "--objects", "--missing=print", "--no-walk", "HEAD"], cwd=root, capture_output=True, text=True, check=True,
+                             env=dict(os.environ, GIT_NO_LAZY_FETCH="1")).stdout
+    if any(line.startswith("?") for line in lacking.splitlines()):
+        raise SystemExit(f"{root}: the pinned commit is not complete")
+    git(root, "config", "--unset", "remote.origin.promisor")
+    git(root, "config", "--unset", "remote.origin.partialclonefilter")
+
+
 def checkout(repo, tag):
     """A working copy with an index of its own: DevMap refuses a copied one."""
     new = not (WORK / "copies" / f"{repo['name']}-{tag}").exists()
     root = oracle.workcopy(repo, tag)
     if new:
         shutil.rmtree(root / ".devmap", ignore_errors=True)
+    ordinary(root)
+    ordinary(WORK / "repos" / repo["name"])
     return root
 
 
@@ -554,7 +573,7 @@ def gates(repo, limit=None, only=None):
             git(root, "commit", "-q", "--no-verify", "-am", "change")
             index(root)
             job = {"dir": str(root), "base_dir": str(base), "changed": sorted(texts), "verifier": DCVERIFY, "devmap": DEVMAP}
-            narrow, wide = blast(root, pin), blast(root, pin, {"DEVMAP_EXP_TEST_SELECTION": "1"})
+            narrow, wide = blast(root, pin, texts), blast(root, pin, texts, {"DEVMAP_EXP_TEST_SELECTION": "1"})
             git(root, "reset", "-q", "--mixed", pin)      # an auto-fix is an uncommitted edit when it is verified
             row["manvi"] = manvi_gate(dict(job, blast=narrow), cmds, scratch, env, sandbox, texts, not c["broken"])
             row["manvi_flagged"] = manvi_gate(dict(job, blast=wide), cmds, scratch, env)
@@ -603,7 +622,7 @@ def prototype(repo, limit=None, only=None):
             git(root, "commit", "-q", "--no-verify", "-am", "change")
             index(root)
             job = {"dir": str(root), "base_dir": str(WORK / "repos" / name), "changed": sorted(texts), "verifier": DCVERIFY, "devmap": DEVMAP,
-                   "blast": blast(root, pin)}
+                   "blast": blast(root, pin, texts)}
             git(root, "reset", "-q", "--mixed", pin)
             plan = manvi(dict(job, mode="plan"), scratch, dict(env, **extra))
             row = {"id": c["id"], "repo": name, "kind": c["kind"], "broken": c["broken"], "paths": sorted(texts)}
