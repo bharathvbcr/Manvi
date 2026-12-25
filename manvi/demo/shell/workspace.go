@@ -51,8 +51,7 @@ type Workspace struct {
 	repo      string
 	env       []string
 	found     map[string]bool // companions linked into the workspace
-	redact    *strings.Replacer
-	longest   int // the longest path redact looks for
+	redact    rewriter
 	timeout   time.Duration
 	maxOutput int
 }
@@ -116,7 +115,7 @@ func (w *Workspace) prepare(ctx context.Context, git string, find Finder) error 
 		// Without it real paths could not be rewritten out of the output.
 		return fmt.Errorf("finding the home directory to redact: %w", err)
 	}
-	w.redact, w.longest = redactor(w.root, realHome)
+	w.redact = redactor(w.root, realHome)
 
 	for _, name := range []string{companionStore, companionMap, companionSearch, companionVerify} {
 		path, ok := find(name)
@@ -204,59 +203,6 @@ func Missing(c Command, find Finder) string {
 		return ""
 	}
 	return c.companion
-}
-
-// redactor rewrites the workspace and the real home directory out of output, in
-// every spelling a child may print: as given, with symlinks resolved, and with
-// and without macOS's /private.
-func redactor(root, home string) (*strings.Replacer, int) {
-	type pair struct{ old, new string }
-	var pairs []pair
-	seen := map[string]bool{}
-	add := func(path, with string) {
-		if path == "" || filepath.Dir(path) == path { // never rewrite a filesystem root
-			return
-		}
-		forms := []string{path}
-		if resolved, err := filepath.EvalSymlinks(path); err == nil {
-			forms = append(forms, resolved)
-		}
-		for _, f := range slices.Clone(forms) {
-			if rest, ok := strings.CutPrefix(f, "/private/"); ok {
-				forms = append(forms, "/"+rest)
-			} else if strings.HasPrefix(f, "/var/") || strings.HasPrefix(f, "/tmp/") {
-				forms = append(forms, "/private"+f)
-			}
-			if strings.ContainsRune(f, '\\') { // Windows, inside JSON and in slash form
-				forms = append(forms, strings.ReplaceAll(f, `\`, `\\`), filepath.ToSlash(f))
-			}
-		}
-		for _, f := range forms {
-			if !seen[f] {
-				seen[f] = true
-				pairs = append(pairs, pair{f, with})
-			}
-		}
-	}
-	add(filepath.Join(root, "lantern"), "~/lantern")
-	add(filepath.Join(root, "home"), "~")
-	// The two above do not exist in every caller's view before they are
-	// created, so the root's resolved spellings cover them as well.
-	if resolved, err := filepath.EvalSymlinks(root); err == nil {
-		add(filepath.Join(resolved, "lantern"), "~/lantern")
-		add(filepath.Join(resolved, "home"), "~")
-	}
-	add(root, "~/.demo")
-	add(home, "~")
-	// strings.Replacer prefers the earlier pair at a position, so the longest
-	// goes first.
-	slices.SortStableFunc(pairs, func(a, b pair) int { return len(b.old) - len(a.old) })
-	args, longest := make([]string, 0, 2*len(pairs)), 0
-	for _, p := range pairs {
-		args = append(args, p.old, p.new)
-		longest = max(longest, len(p.old))
-	}
-	return strings.NewReplacer(args...), longest
 }
 
 // The fictional project.
@@ -400,7 +346,7 @@ func (w *Workspace) clean(out *capped) []byte {
 		if i := bytes.LastIndexByte(raw, '\n'); i >= 0 {
 			raw = raw[:i+1]
 		} else {
-			raw = raw[:max(len(raw)-w.longest, 0)]
+			raw = raw[:max(len(raw)-w.redact.longest(), 0)]
 		}
 	}
 	return []byte(w.redact.Replace(string(raw)))
