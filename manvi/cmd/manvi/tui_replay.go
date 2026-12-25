@@ -11,6 +11,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
+	"github.com/bharathvbcr/Manvi/manvi/ui/tui"
 )
 
 // maxReplayEvents bounds the transcript a resumed tab opens with. The app holds
@@ -48,7 +49,9 @@ func replayResumedLog(sink ui.Sink, events []session.Event, held string) {
 			if ev.GrantID != "" {
 				omitted.EarlierGrants++
 			}
-			omitted.Degraded = appendMissing(omitted.Degraded, ev.Degraded)
+			for _, d := range ev.Degraded {
+				omitted.Degraded = tui.AddDegraded(omitted.Degraded, d)
+			}
 			omitted.Weakened = appendMissing(omitted.Weakened, ev.Weakened)
 		}
 		tail = tail[cut:]
@@ -81,12 +84,12 @@ func appendMissing(list, items []string) []string {
 
 // projectSaved is the transcript of events that ran somewhere else or earlier.
 //
-// It differs from ui.Project, which follows a turn as it runs, in the two things
-// a saved log does not hold the way a live one does. The deltas a reply streamed
+// It differs from ui.Project, which follows a turn as it runs, in what a
+// saved log does not hold the way a live one does. The deltas a reply streamed
 // in are not saved, so the reply is read from the message they settled into. And
-// what a finished turn's outcome said (its check failed, or never ran) is in
-// records a terminal does not draw, so it is said again from those, after the
-// turn it belongs to.
+// what a finished turn's outcome said (its check failed, or never ran), that a
+// turn failed, and that /compact replaced the conversation are in records a
+// terminal does not draw, so they are said again from those.
 func projectSaved(events []session.Event) []ui.Event {
 	var replay replayBuffer
 	var seen streamed
@@ -105,9 +108,59 @@ func projectSaved(events []session.Event) []ui.Event {
 			}
 			replay.add(out)
 		}
+		if notice, ok := compactNotice(e); ok {
+			replay.add(notice)
+		}
 	}
 	replay.addOutcome(turn)
 	return replay.events
+}
+
+// compactNotice says that /compact replaced the conversation above with a summary.
+// Live, the command's own output says it, and that is not saved. An automatic
+// summary is drawn by ui.Project.
+func compactNotice(e session.Event) (ui.Event, bool) {
+	if e.Type != session.HistoryEvicted {
+		return ui.Event{}, false
+	}
+	var d session.EvictionData
+	if err := json.Unmarshal(e.Data, &d); err != nil || !d.Summary || d.Auto {
+		return ui.Event{}, false // ui.Project reports what cannot be read
+	}
+	return ui.Event{Kind: ui.KindNotice, At: e.At, Text: fmt.Sprintf(
+		"the conversation above was summarized with /compact: %d message(s), about %d tokens, are now about %d",
+		d.OmittedMessages, d.BeforeTokens, d.AfterTokens)}, true
+}
+
+// failureEvent says that a turn did not run to its end. The error itself is not
+// saved, only its class. A turn with no prompt is a /compact: one that failed
+// left the conversation as it was.
+func failureEvent(turn []session.Event, at time.Time) (ui.Event, bool) {
+	if !slices.ContainsFunc(turn, func(e session.Event) bool { return e.Type == session.UserMessage }) {
+		return ui.Event{}, false
+	}
+	end, unknown := agent.RecordedFailure(turn)
+	if unknown {
+		return ui.Event{Kind: ui.KindNotice, At: at, Text: "this turn ended without a final reply: " +
+			"it failed or was cut short, and the saved session does not say why"}, true
+	}
+	text := "this turn failed; the saved session does not hold the reason"
+	switch end.Failure {
+	case "":
+		return ui.Event{}, false
+	case session.TurnCancelled:
+		return ui.Event{Kind: ui.KindNotice, At: at, Text: "turn cancelled"}, true
+	case session.TurnTimedOut:
+		text = "this turn failed: it ran out of time"
+	case session.TurnOverSpend:
+		text = "this turn failed: a spend limit refused its request"
+	case session.TurnFailedProvider:
+		text = "this turn failed: the request to the model provider did not succeed"
+		if end.HTTPStatus > 0 {
+			text += fmt.Sprintf(" (HTTP %d)", end.HTTPStatus)
+		}
+	}
+	return ui.Event{Kind: ui.KindError, At: at, Text: text}, true
 }
 
 // streamed is which parts of the reply being read arrived as deltas, and so are
@@ -175,6 +228,9 @@ func (b *replayBuffer) addOutcome(turn []session.Event) {
 		return
 	}
 	at := turn[len(turn)-1].At
+	if ev, ok := failureEvent(turn, at); ok {
+		b.events = append(b.events, ev)
+	}
 	for _, n := range outcomeNotices(agent.RecordedOutcome(turn), 0) {
 		b.events = append(b.events, outcomeEvent(n, at))
 	}

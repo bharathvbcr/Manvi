@@ -56,6 +56,9 @@ func spawnDetachedServeDaemon(ctx context.Context, exe, socketPath, logPath stri
 	return nil
 }
 
+// startedServeDaemon reports whether pid is a daemon this process started.
+func startedServeDaemon(pid int) bool { return serveDaemons.has(pid) }
+
 // serveDaemons are the daemons this process started. They are its children, and
 // the only ones the exit sweep must leave: see endLeftoverChildren.
 var serveDaemons daemonPids

@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
+	"github.com/bharathvbcr/Manvi/manvi/llm/labs"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 )
 
@@ -109,21 +112,83 @@ func ledgerCapUsable(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// unattendedCapWarning says at /schedule time that the wake-up would be refused
-// as things stand here. The schedule is kept: the daemon decides from its own
-// environment when it fires.
-func (h *harnessHost) unattendedCapWarning(ctx context.Context, s *tuiSession) string {
+// unattendedWarnings says at /schedule time that the wake-up would be refused, or
+// would have no key, as things stand here. The schedule is kept: the daemon
+// decides from its own environment when it fires.
+func (h *harnessHost) unattendedWarnings(ctx context.Context, s *tuiSession) []string {
 	at := s.attachment()
 	if at.provider == nil {
 		var err error
 		if at, err = h.wouldAttach(ctx); err != nil {
-			return "warning: could not check that this wake-up has a dollar limit: " + err.Error()
+			return []string{"warning: could not check that this wake-up has a dollar limit and a key: " + err.Error()}
 		}
 	}
+	var out []string
 	if err := requireDollarCap(ctx, at); err != nil {
-		return "warning: this wake-up would be refused: " + err.Error()
+		out = append(out, "warning: this wake-up would be refused: "+err.Error())
 	}
-	return ""
+	if w := h.keyWarning(ctx, at.provider.Name()); w != "" {
+		out = append(out, w)
+	}
+	return out
+}
+
+// keyWarning says that the daemon may not have the key this session uses:
+// childenv keeps every provider key out of the environment it is started with.
+func (h *harnessHost) keyWarning(ctx context.Context, provider string) string {
+	resolver, _ := h.creds()
+	secret, err := resolver.Resolve(provider)
+	if err != nil {
+		return "warning: could not check that this wake-up has a key: " + err.Error()
+	}
+	if !secret.Present() {
+		return ""
+	}
+	if provider == local.Name {
+		// A key goes only to an address the operator named.
+		base, origin, err := h.reg.String(flags.LLMLocalBaseURL)
+		if err == nil && !localBaseURLNamed(base, origin) {
+			return ""
+		}
+	}
+	daemonHas := false
+	if activeKeychain != nil {
+		// The one store the daemon can read for itself.
+		_, present, handled, err := activeKeychain.Status(provider)
+		daemonHas = err == nil && handled && present
+	}
+	dc := h.daemonClient()
+	status, err := dc.Status(ctx)
+	return wakeUpKeyWarning(provider, secret, daemonHas, err == nil && startedServeDaemon(status.ProcessID), dc.socketPath)
+}
+
+// wakeUpKeyWarning is keyWarning's text, or "" when nothing is wrong. ours is
+// true when the running daemon is one this process started, and so surely has no
+// key; one that was already running may have been given it. It names the
+// variable and never the value.
+func wakeUpKeyWarning(provider string, secret credentials.Secret, daemonHas, ours bool, socketPath string) string {
+	if !secret.Present() || daemonHas {
+		return ""
+	}
+	name := secret.Source()
+	for _, req := range credentials.DefaultRequirements() {
+		if req.Provider == provider && len(req.EnvVars) > 0 && !slices.Contains(req.EnvVars, name) {
+			name = req.EnvVars[0] // the key was handed to this process some other way
+		}
+	}
+	verdict := "will fail"
+	if provider == local.Name || provider == labs.Name {
+		verdict = "may fail" // whether that server checks a key is not known here
+	}
+	start := fmt.Sprintf("in this project, from a shell that has %s set, run: manvi serve --listen %s", name, shellQuote(socketPath))
+	if ours {
+		return fmt.Sprintf("warning: this wake-up %s: the manvi serve daemon this terminal started has no %s, "+
+			"because a provider key is never passed on to it. Before the wake-up is due, stop that daemon and, %s",
+			verdict, name, start)
+	}
+	return fmt.Sprintf("warning: this wake-up %s unless the manvi serve daemon that runs it was started by hand with %s "+
+		"in its environment: one that /schedule starts never gets a provider key. To have one that does, stop any daemon that is running and, %s",
+		verdict, name, start)
 }
 
 // wouldAttach builds what a turn would attach, for a session with no provider

@@ -42,6 +42,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -1910,7 +1911,7 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 	// turn.start with no turn.end and the next turn began inside it. The error
 	// Run returns is untouched: closing is best-effort and only runs when the
 	// normal path did not already end the turn.
-	defer l.closeOpenBoundaries()
+	defer func() { l.closeOpenBoundaries(runErr) }()
 	defer l.announceTurnEnd(ctx)
 	claimsVerified := false
 	defer func() {
@@ -2276,7 +2277,10 @@ func (l *Loop) Run(ctx context.Context, prompt llm.Message) (out Outcome, runErr
 		l.verifyTurnClaims(&out, nil)
 	}
 
-	if err := l.endTurn(); err != nil {
+	if err := l.endTurn(session.TurnEndData{
+		StopReason: out.StopReason, FinalTruncated: out.FinalTruncated, FinalEmpty: out.FinalEmpty,
+		TruncatedBySteps: out.TruncatedBySteps, WroteTruncated: out.WroteTruncated, BouncesExhausted: out.BouncesExhausted,
+	}); err != nil {
 		return out, err
 	}
 	return out, nil
@@ -2321,9 +2325,14 @@ func (l *Loop) endStep() error {
 	return nil
 }
 
-// endTurn closes the open turn in the log.
-func (l *Loop) endTurn() error {
-	if _, err := l.log.Append(session.TurnEnd, nil); err != nil {
+// endTurn closes the open turn in the log, saying how it ended when there is
+// something to say.
+func (l *Loop) endTurn(end session.TurnEndData) error {
+	var data any
+	if end != (session.TurnEndData{}) {
+		data = end
+	}
+	if _, err := l.log.Append(session.TurnEnd, data); err != nil {
 		return err
 	}
 	l.turnOpen = false
@@ -2332,14 +2341,34 @@ func (l *Loop) endTurn() error {
 
 // closeOpenBoundaries ends whatever step and turn an early exit left open. A
 // log that refuses the append is already failing the caller with its own
-// error; there is nothing better to do with this one than leave it.
-func (l *Loop) closeOpenBoundaries() {
+// error; there is nothing better to do with this one than leave it. cause is what
+// the turn failed with; nil is a panic, since a turn that ran to its end closed
+// itself.
+func (l *Loop) closeOpenBoundaries(cause error) {
 	l.answerOpenCalls()
 	if l.stepOpen {
 		_ = l.endStep()
 	}
 	if l.turnOpen {
-		_ = l.endTurn()
+		_ = l.endTurn(turnFailure(cause))
+	}
+}
+
+// turnFailure is the class of the error a turn ended on. The error's own text can
+// quote a provider's response, so it is not recorded.
+func turnFailure(err error) session.TurnEndData {
+	var te *transport.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return session.TurnEndData{Failure: session.TurnCancelled}
+	case errors.Is(err, context.DeadlineExceeded):
+		return session.TurnEndData{Failure: session.TurnTimedOut}
+	case errors.Is(err, budget.ErrExhausted), errors.Is(err, ErrSpendBreakerTripped):
+		return session.TurnEndData{Failure: session.TurnOverSpend}
+	case errors.As(err, &te):
+		return session.TurnEndData{Failure: session.TurnFailedProvider, HTTPStatus: te.Status}
+	default:
+		return session.TurnEndData{Failure: session.TurnFailedOther}
 	}
 }
 
