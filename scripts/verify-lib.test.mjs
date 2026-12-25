@@ -907,6 +907,40 @@ test("footprint gate rejects benchmark allocs/op regressions and writes summary 
   assert.match(passing.out, /\| `BenchmarkSchemas` \| 4 allocs\/op \(5000 B\/op\) \| <= 8 allocs\/op \| PASS \|/);
 });
 
+// One iteration also counts whatever the Go runtime allocates meanwhile, so a
+// zero ceiling failed at random: 32 of 300 runs of unchanged code read 1.
+test("footprint gate: a stray allocation in one run passes, a regression in every run still fails", () => {
+  const run = (go) =>
+    gate(
+      [
+        `cat > budgets.env <<'ENV'\n${footprintBudgets({ BENCH_BUDGETS_LINUX_AMD64: "./agent ^BenchmarkPlan$ BenchmarkPlan/under 0" })}\nENV`,
+        `mkdir -p mod`,
+        capture(`bash "${FOOTPRINT_SCRIPT}" --bench-only --os linux --arch amd64 --module-dir "$PWD/mod" --budgets "$PWD/budgets.env"`),
+        `wc -l < mod/runs | tr -d ' ' | sed 's/^/runs=/'`,
+      ].join("\n"),
+      { go },
+    );
+  const line = (allocs) => `echo 'BenchmarkPlan/under-4   1   25000 ns/op   ${allocs * 16} B/op   ${allocs} allocs/op'`;
+
+  const stray = run(`echo x >> runs\nif [ "$(wc -l < runs)" -eq 1 ]; then ${line(1)}; else ${line(0)}; fi`);
+  assert.match(stray.out, /^status=0$/m, stray.out + stray.err);
+  assert.match(stray.out, /BenchmarkPlan\/under = 0 allocs\/op <= 0 .*lowest of 2 runs: 1, 0\) \[OK\]/);
+  assert.match(stray.out, /^runs=2$/m, "it stops at the first run within the ceiling");
+
+  const regressed = run(`echo x >> runs\n${line(1)}`);
+  assert.match(regressed.out, /^status=1$/m, regressed.out + regressed.err);
+  assert.match(regressed.err, /FAIL: benchmark BenchmarkPlan\/under allocated 1 allocs\/op \(ceiling 0, .*lowest of 5 runs: 1, 1, 1, 1, 1\)/);
+  assert.match(regressed.out, /^runs=5$/m);
+
+  const clean = run(`echo x >> runs\n${line(0)}`);
+  assert.match(clean.out, /^status=0$/m, clean.out + clean.err);
+  assert.match(clean.out, /^runs=1$/m, "a benchmark within its ceiling is not repeated");
+
+  const crashed = run(`echo x >> runs\nif [ "$(wc -l < runs)" -eq 1 ]; then ${line(1)}; else echo panic; exit 2; fi`);
+  assert.match(crashed.out, /^status=1$/m, "a repeat that crashes is a failure, not a pass");
+  assert.match(crashed.err, /FAIL: go benchmark \.\/agent .* exited 2/);
+});
+
 test("footprint gate reports NOT COVERED, exit 3, for a platform with no measured ceiling, never a pass", () => {
   // The budgets file defines linux/amd64 only; the target is darwin/arm64.
   const r = gate(

@@ -305,6 +305,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] `manvi run` writes a streamed thought on one line, up to 400 characters, where it used to start a new line for every piece. A known credential cut between two pieces is removed from it, also when an empty thought or reply comes between them. When the main agent goes on after a sub-agent, its text starts a new line and no longer reads as the sub-agent's, and a sub-agent's thought without text leaves no label.
 - [cli, serve] An MCP server that times out while starting is reported with how long it was given, as a timed-out call already was.
 - [cli] The benchmark's accounting proxy counts a model reply before its client can finish reading it. A short reply that carried a length could end the client's read first, so the tokens and tool calls of the last reply could be missing from the result. (#912)
+- [cli] Two performance checks no longer fail at random on a busy CI machine. A benchmark over its allocation ceiling is measured again in up to five fresh processes, and the startup-time test takes up to 20 runs; each is judged on its lowest result. No limit changed.
 
 ---
 
