@@ -171,6 +171,8 @@ func formatScheduleStatus(st Status) string {
 	switch {
 	case st.DaemonParkedApprovals > 0:
 		return fmt.Sprintf("daemon: %d approval", st.DaemonParkedApprovals)
+	case st.DaemonDown:
+		return "sched: daemon off"
 	case st.ScheduledState == "approval_waiting":
 		return "sched: approval"
 	case st.ScheduledState == "running":
@@ -571,7 +573,8 @@ func (v *AgentView) SetLifecycle(state SessionLifecycle) {
 }
 
 // DenyAllApprovals denies and drains the active approval card and every queued
-// approval card behind it, returning the refusal effects to dispatch.
+// approval card behind it, returning the refusal effects to dispatch. A card the
+// daemon parked is dropped without an answer, for the host to raise elsewhere.
 func (v *AgentView) DenyAllApprovals(reason string) []Effect {
 	if v == nil {
 		return nil
@@ -579,6 +582,17 @@ func (v *AgentView) DenyAllApprovals(reason string) []Effect {
 	var effects []Effect
 	denyCard := func(c *ApprovalCard) {
 		if c == nil {
+			return
+		}
+		if c.unanswered != nil {
+			// The daemon holds this one. Closing a tab is not an answer to it.
+			v.Apply(ui.Event{
+				Kind: ui.KindApprovalDone, At: time.Now().UTC(),
+				ApprovalID: c.Request.ID, Rule: c.Request.Rule,
+				Path: c.Request.Path, Subject: c.Request.Subject,
+				Text: leftParkedText,
+			})
+			effects = append(effects, EffectLeaveParked{Unanswered: c.unanswered})
 			return
 		}
 		decision := ui.Decision{Allow: false, Reason: reason}

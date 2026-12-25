@@ -756,9 +756,13 @@ type harnessHost struct {
 	// fields that test needs, and a nil resolver reached from a turn would be a
 	// panic in production code that no test covers.
 	// Daemon client and parked-approval deduplication for scheduled sessions.
-	daemonMu      sync.Mutex
-	daemon        *daemonClient
-	seenApprovals map[string]bool
+	daemonMu sync.Mutex
+	daemon   *daemonClient
+	// syncMu runs one daemon poll at a time and guards approvalCards, the parked
+	// approvals this terminal has put to its operator. With polls in order, one
+	// begun before an answer can never bring that answer's card back.
+	syncMu        sync.Mutex
+	approvalCards map[string]*approvalCard
 	noDaemonSpawn bool
 	credOnce      sync.Once
 	// resolver is this process's one credential resolver, and scrubber is the
@@ -1199,8 +1203,16 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	h.mu.Lock()
 	h.sessions[id] = s
 	h.mu.Unlock()
+	h.announceSession(s, sink, resumedLog)
+	// Last: an initial prompt starts on this, and its events belong after the
+	// banner and the replayed transcript.
 	h.announceOnce.Do(func() { h.firstSession <- s.id })
+	return s.id, s.title, nil
+}
 
+// announceSession emits what a new tab opens with: the banner, the MCP and model
+// notices and, for a resumed session, its saved transcript.
+func (h *harnessHost) announceSession(s *tuiSession, sink ui.Sink, resumedLog *session.Log) {
 	posture, _, _ := h.reg.String(flags.HarnessPosture)
 	if h.isPlanMode() {
 		posture = permissionModePlan
@@ -1256,9 +1268,8 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 		if s.native != nil {
 			held = s.native.Session().TaskID
 		}
-		replayResumedLeases(sink, resumedLog.Events(), held)
+		replayResumedLog(sink, resumedLog.Events(), held)
 	}
-	return s.id, s.title, nil
 }
 
 // resolveGitBranch reads the repository's current branch name directly from
@@ -1345,6 +1356,12 @@ func replayResumedLeases(sink ui.Sink, events []session.Event, held string) {
 			}
 		}
 	}
+	settleResumedLease(sink, shown, held)
+}
+
+// settleResumedLease states the lease this session holds when the replayed
+// history ended on another.
+func settleResumedLease(sink ui.Sink, shown, held string) {
 	if shown == held {
 		return
 	}

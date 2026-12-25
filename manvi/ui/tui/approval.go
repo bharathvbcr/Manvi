@@ -139,6 +139,8 @@ type ApprovalCard struct {
 	// done is closed when the caller blocked on this card stops waiting, so the
 	// card is withdrawn rather than left to take an answer nobody will read.
 	done <-chan struct{}
+	// unanswered is ActionApprovalRequest.Unanswered.
+	unanswered chan struct{}
 
 	// Unified vertical body scroll state. bodyTop is the first visible row of
 	// the card body; bodyViewH and bodyTotal record the last drawn viewport and
@@ -180,6 +182,9 @@ func (c *ApprovalCard) withdrawn() bool {
 
 // withdrawnText is what the transcript records for a card whose caller left.
 const withdrawnText = "withdrawn: cancelled before an answer"
+
+// leftParkedText is what it records for a daemon's card whose session closed.
+const leftParkedText = "not answered here: still waiting in the daemon"
 
 // SubjectUnread reports that the subject is longer than the card shows and its
 // end has not yet been on screen. The allow option is not armed until it has.

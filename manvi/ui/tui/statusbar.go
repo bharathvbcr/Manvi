@@ -77,6 +77,8 @@ type Status struct {
 	NextScheduleIn        int
 	ScheduledState        string
 	DaemonParkedApprovals int
+	// DaemonDown reports active schedules with no daemon running to fire them.
+	DaemonDown bool
 }
 
 // compactIndexHealth extracts a short standing status label (e.g.
@@ -295,7 +297,7 @@ func DrawStatusBar(b *render.Buffer, r render.Rect, th Theme, st Status, tick in
 	}
 	if label := formatScheduleStatus(st); label != "" {
 		style := render.Style{Fg: th.Info, Bg: bg}
-		if st.DaemonParkedApprovals > 0 || st.ScheduledState == "approval_waiting" {
+		if st.DaemonParkedApprovals > 0 || st.ScheduledState == "approval_waiting" || st.DaemonDown {
 			style = strong
 		}
 		put(4, false, render.Styled(label, style))

@@ -125,6 +125,9 @@ type App struct {
 	// from the local manvi serve --listen daemon.
 	daemonSessions        []DaemonSessionSummary
 	daemonParkedApprovals int
+	// activeSchedules are the schedules seen waiting or running, so that only an
+	// end this process watched for is announced.
+	activeSchedules map[string]bool
 
 	// secrets is what every transcript draws through; see setSecrets.
 	secrets *credentials.Scrubber
@@ -925,7 +928,8 @@ func (a *App) applyDaemonSync(t ActionDaemonSync) {
 	activeCount := 0
 	var earliest time.Time
 	for _, s := range t.Sessions {
-		if s.Status == "pending" || s.Status == "running" || s.Status == "approval_waiting" {
+		a.announceScheduleEnd(s)
+		if scheduleActive(s.Status) {
 			activeCount++
 		}
 		if s.Status == "pending" && !s.RunAt.IsZero() && (earliest.IsZero() || s.RunAt.Before(earliest)) {
@@ -942,7 +946,13 @@ func (a *App) applyDaemonSync(t ActionDaemonSync) {
 	for _, v := range a.views {
 		v.Status.ScheduledCount = activeCount
 		v.Status.DaemonParkedApprovals = t.ParkedApprovals
-		if ds, ok := byView[v.ID]; ok && (ds.Status == "pending" || ds.Status == "running" || ds.Status == "approval_waiting") {
+		v.Status.DaemonDown = t.DaemonDown && activeCount > 0
+		if v.Status.DaemonDown {
+			// No countdown and no "running": nothing is there to do either.
+			v.SetScheduled("", time.Time{})
+			continue
+		}
+		if ds, ok := byView[v.ID]; ok && scheduleActive(ds.Status) {
 			v.SetScheduled(ds.Status, ds.RunAt)
 		} else {
 			v.SetScheduled("", time.Time{})
@@ -956,6 +966,62 @@ func (a *App) applyDaemonSync(t ActionDaemonSync) {
 		}
 	}
 }
+
+func scheduleActive(status string) bool {
+	return status == "pending" || status == "running" || status == "approval_waiting"
+}
+
+// announceScheduleEnd says that a wake-up failed or finished, once, and only
+// for one seen active first: a failure from an earlier day is not news at every
+// start. A cancellation is the operator's own act and is not announced.
+func (a *App) announceScheduleEnd(s DaemonSessionSummary) {
+	if scheduleActive(s.Status) {
+		if a.activeSchedules == nil {
+			a.activeSchedules = map[string]bool{}
+		}
+		a.activeSchedules[s.ScheduleID] = true
+		return
+	}
+	if !a.activeSchedules[s.ScheduleID] {
+		return
+	}
+	delete(a.activeSchedules, s.ScheduleID)
+
+	what := "scheduled wake-up"
+	if p := flatLine(s.Prompt); p != "" {
+		what += " \"" + render.TruncateWidth(p, 60, "…") + "\""
+	}
+	v := a.viewByID(s.ViewID)
+	if v == nil {
+		what += " of session " + render.TruncateWidth(s.SessionID, 12, "")
+		v = a.Current()
+	}
+	var text string
+	kind := StatusInfo
+	switch s.Status {
+	case "failed":
+		text, kind = what+" failed", StatusBlock
+		if why := flatLine(s.LastError); why != "" {
+			text += ": " + why
+		}
+	case "completed":
+		text = what + " finished; "
+		if s.ViewID != "" {
+			text += "its turn is loaded with your next prompt"
+		} else {
+			text += "/sessions opens it"
+		}
+	default:
+		return
+	}
+	a.setNotice(text, kind)
+	if v != nil {
+		v.Apply(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: text})
+	}
+}
+
+// flatLine puts text that may span lines on one, for a notice or a list row.
+func flatLine(text string) string { return strings.Join(strings.Fields(text), " ") }
 
 func daemonStatusPriority(status string) int {
 	switch status {
@@ -977,13 +1043,21 @@ func (a *App) approvalRequested(t ActionApprovalRequest) []Effect {
 	if v == nil {
 		// No view owns this request. Refusing is the only safe answer: an
 		// approval nobody can see must not be granted by absence.
+		// One the daemon holds is not refused either: it stays parked.
+		if t.Unanswered != nil {
+			return []Effect{EffectLeaveParked{Unanswered: t.Unanswered}}
+		}
 		return []Effect{denyEffect(t.Reply, "no session is attached to put this to an operator")}
 	}
 	if v.Closing() {
+		if t.Unanswered != nil {
+			return []Effect{EffectLeaveParked{Unanswered: t.Unanswered}}
+		}
 		return []Effect{denyEffect(t.Reply, "session is closing")}
 	}
 	card := NewApprovalCard(t.Request, t.Reply)
 	card.done = t.Done
+	card.unanswered = t.Unanswered
 	card.clock = func() time.Time { return a.now() }
 	v.PushApproval(card)
 	if a.overlay != nil && a.overlay.Kind == OverlayComplete && a.Current() == v {
@@ -1298,12 +1372,18 @@ func (a *App) RemoveSession(id string) {
 			default:
 			}
 		}
+		if p, ok := eff.(EffectLeaveParked); ok && p.Unanswered != nil {
+			select {
+			case p.Unanswered <- struct{}{}:
+			default:
+			}
+		}
 	}
 }
 
 // removeSession drops the view and returns a refusal for every approval card
 // it still held, so no caller blocked on one is left waiting — or granted
-// permission by the view's absence.
+// permission by the view's absence. A daemon's request goes back to it unanswered.
 func (a *App) removeSession(id string) []Effect {
 	if id != "" {
 		delete(a.pending, id)
