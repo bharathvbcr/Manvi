@@ -1200,8 +1200,11 @@ func CopyOverlay(v *AgentView) *Overlay {
 				if lang == "" {
 					lang = "code"
 				}
-				lines := strings.Count(cb.Code, "\n") + 1
-				add(fmt.Sprintf("Code block #%d (%s)", cb.Index, lang), fmt.Sprintf("%d lines", lines), cb.Code)
+				detail := fmt.Sprintf("%d lines", strings.Count(cb.Code, "\n")+1)
+				if cb.Open {
+					detail += " · unfinished"
+				}
+				add(fmt.Sprintf("Code block #%d (%s)", cb.Index, lang), detail, cb.Code)
 			}
 			for _, it := range commandsFromBlocks(standalone) {
 				add("SSH", it.Label, it.Value)

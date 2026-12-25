@@ -1462,9 +1462,8 @@ func (e *Entry) openRowsWithMeta(sl *streamSlot, th Theme, body int, g Glyphs, o
 	}
 	if len(oc.prefix) > 0 {
 		rm[0].softWrapped = true
-		if oc.prefix[len(oc.prefix)-1] == ' ' || oc.prefix[len(oc.prefix)-1] == '\t' {
-			rm[0].softWrapSpace = true
-		}
+		rm[0].wrapSpaces = len(oc.prefix) - len(strings.TrimRight(oc.prefix, " \t"))
+		rm[0].softWrapSpace = rm[0].wrapSpaces > 0
 	}
 	// Rows are kept only while the text ends on a whole rune. The tail of a
 	// multi-byte rune cut between deltas is counted as invalid bytes, a column
@@ -2640,7 +2639,7 @@ func (st *mdState) codeHeaderRowWithMeta(out []render.Line, meta []rowMeta, labe
 	}
 	row := rule.Append(label, th.Subtle())
 	out = append(out, row.Pad(width, render.Style{Bg: th.Bg}).Truncate(width))
-	meta = append(meta, rowMeta{chromeCols: rule.Width()})
+	meta = append(meta, rowMeta{chromeCols: rule.Width(), chrome: true})
 	return out, meta
 }
 

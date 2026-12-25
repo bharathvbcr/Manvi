@@ -227,9 +227,15 @@ type rowRef struct {
 	// softWrapSpace records that wrapping consumed a whitespace separator
 	// between rows[r-1] and rows[r], so rejoining them should restore a space.
 	softWrapSpace bool
+	// wrapSpaces is the length of that separator; see rowMeta.
+	wrapSpaces int
 	// chromeCols is the leading display-column width of visual chrome on this
 	// row (gutter, vertical rules, blockquote bars, diff line numbers/signs).
 	chromeCols int
+	// chrome and split are the row's label flag and side-by-side columns; see
+	// rowMeta.
+	chrome bool
+	split  *splitMeta
 }
 
 // layoutSlot is the flattened row index at one width and theme.
@@ -1081,7 +1087,10 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 					capsuleStart:  -1,
 					softWrapped:   m.softWrapped,
 					softWrapSpace: m.softWrapSpace,
+					wrapSpaces:    m.wrapSpaces,
 					chromeCols:    m.chromeCols,
+					chrome:        m.chrome,
+					split:         m.split,
 				})
 			}
 		}
@@ -1771,16 +1780,15 @@ func (s *Scrollback) TickDrag() bool {
 	return s.scroll != prevScroll || s.sel.EndRow != prevEndRow || s.sel.EndCol != prevEndCol
 }
 
-// SelectWordAt selects the word or file-path token under screen point (x, y).
+// SelectWordAt selects the word, file path or web address under screen point
+// (x, y), across the rows it wraps onto.
 func (s *Scrollback) SelectWordAt(x, y int) bool {
 	row, ok := s.RowAt(y)
 	if !ok || s.layout[row].gap {
 		s.sel.Clear()
 		return false
 	}
-	text := s.layout[row].line.Text()
-	col := s.ColAt(x)
-	c0, c1, found := wordSpanAt(text, col, s.layout[row].chromeCols)
+	r0, c0, r1, c1, found := wordSpanInRows(s.layout, row, s.ColAt(x))
 	if !found {
 		s.sel.Clear()
 		return false
@@ -1789,10 +1797,12 @@ func (s *Scrollback) SelectWordAt(x, y int) bool {
 	s.sel = TextSelection{
 		Active:    true,
 		Dragging:  false,
-		AnchorRow: row,
+		AnchorRow: r0,
 		AnchorCol: c0,
-		EndRow:    row,
+		EndRow:    r1,
 		EndCol:    c1,
+
+		copyPending: true,
 	}
 	return true
 }
@@ -1805,17 +1815,22 @@ func (s *Scrollback) SelectLogicalLineAt(x, y int) bool {
 		s.sel.Clear()
 		return false
 	}
+	col := s.ColAt(x)
+	if !s.layout[row].textAt(col).present {
+		s.sel.Clear()
+		return false
+	}
 	startRow := row
-	for startRow > 0 && s.layout[startRow].softWrapped && !s.layout[startRow-1].gap {
+	for startRow > 0 && s.layout[startRow].textAt(col).wrapped && !s.layout[startRow-1].gap {
 		startRow--
 	}
 	endRow := row
-	for endRow+1 < len(s.layout) && s.layout[endRow+1].softWrapped && !s.layout[endRow+1].gap {
+	for endRow+1 < len(s.layout) && s.layout[endRow+1].textAt(col).wrapped && !s.layout[endRow+1].gap {
 		endRow++
 	}
-	startCol := s.layout[startRow].chromeCols
-	endText := strings.TrimRight(s.layout[endRow].line.Text(), " ")
-	endCol := render.StringWidth(endText) - 1
+	startCol := s.layout[startRow].textAt(col).c0
+	endText := sliceColumns(s.layout[endRow].line.Text(), 0, s.layout[endRow].textAt(col).c1)
+	endCol := render.StringWidth(strings.TrimRight(endText, " ")) - 1
 	if endCol < startCol {
 		endCol = startCol
 	}
@@ -1827,12 +1842,14 @@ func (s *Scrollback) SelectLogicalLineAt(x, y int) bool {
 		AnchorCol: startCol,
 		EndRow:    endRow,
 		EndCol:    endCol,
+
+		copyPending: true,
 	}
 	return true
 }
 
-// EndDrag completes a drag and returns the extracted plain text if a non-empty
-// selection was dragged.
+// EndDrag completes a drag and returns the extracted plain text if the press it
+// ends made a non-empty selection.
 func (s *Scrollback) EndDrag() string {
 	if !s.sel.End() {
 		return ""
@@ -1981,6 +1998,9 @@ func (s *Scrollback) SelectedText() string {
 	raw := e.text()
 	var fenced []codeBlock
 	for _, b := range extractCodeBlocks(raw) {
+		if b.Open {
+			return raw
+		}
 		if b.Index > 0 {
 			fenced = append(fenced, b)
 		}
@@ -2245,7 +2265,7 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			band := render.Rect{X: body.X, Y: y, W: body.W, H: 1}
 			th.HighlightHoverBand(b, band)
 		}
-		if c0, c1, ok := s.sel.RowSpan(i, body.W); ok {
+		if c0, c1, ok := s.sel.RowSpan(rows, i, body.W); ok {
 			band := render.Rect{X: body.X + c0, Y: y, W: c1 - c0 + 1, H: 1}
 			th.HighlightDragSpan(b, band)
 		}

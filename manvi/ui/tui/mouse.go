@@ -293,6 +293,7 @@ func (a *App) click(t ActionClick) []Effect {
 				if text := v.Scroll.SelectedText(); text != "" {
 					return []Effect{EffectCopy{Text: text}}
 				}
+				a.noticeNothingToCopy(v)
 			}
 			return nil
 		}
