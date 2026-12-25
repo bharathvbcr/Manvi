@@ -1232,6 +1232,43 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 	return buildBwrapArgs(spec, -1)
 }
 
+// bwrapKeptRootCapabilities are what a command sandboxed by root keeps: enough
+// to work in a checkout that belongs to another user, and to unpack or copy
+// files with their owners. They act on files only, and every mount outside the
+// workspace is read-only.
+var bwrapKeptRootCapabilities = []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER"}
+
+// bwrapCapabilityArgs drops the sandboxed command's capabilities except keep.
+// bwrap leaves them all in place when it is started by root, and CAP_SYS_ADMIN
+// is enough to remount the host writable and unmount the secret masks.
+//
+// keep must be capabilities this process holds: asked for one it lacks, bwrap
+// 0.9 drops nothing and does not say so.
+func bwrapCapabilityArgs(keep []string) []string {
+	args := []string{"--cap-drop", "ALL"}
+	for _, name := range keep {
+		args = append(args, "--cap-add", name)
+	}
+	return args
+}
+
+// bwrapRootProcArgs makes the host settings in the new /proc read-only for a
+// command sandboxed by root. Their files are writable by uid 0 without any
+// capability, and some, such as kernel/core_pattern, run a program on the host.
+// bwrap leaves /proc/sys alone because the directory itself is not writable.
+func bwrapRootProcArgs(uid int) []string {
+	if uid != 0 {
+		return nil
+	}
+	var args []string
+	for _, dir := range []string{"/proc/sys", "/proc/fs"} {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			args = append(args, "--ro-bind", dir, dir)
+		}
+	}
+	return args
+}
+
 func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	if spec.WorktreeRoot == "" {
 		return nil, errors.New("sandbox: worktree root is required for bwrap")
@@ -1253,8 +1290,9 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
 		"--proc", "/proc",
-		"--tmpfs", "/tmp",
 	}
+	args = append(args, bwrapRootProcArgs(os.Getuid())...)
+	args = append(args, "--tmpfs", "/tmp")
 	// Overlay host runtime socket directories (e.g. /run/docker.sock,
 	// /var/run/docker.sock) with empty tmpfs mounts when they exist as real
 	// directories (skipping missing paths and symlinks such as /var/run -> /run).
@@ -1404,6 +1442,7 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 
 	switch egressMode {
 	case EgressDenyAll:
+		args = append(args, bwrapCapabilityArgs(heldRootCapabilities(bwrapKeptRootCapabilities))...)
 		args = append(args, "--unshare-net")
 		if seccompFD >= 0 {
 			args = append(args, "--seccomp", strconv.Itoa(seccompFD))
@@ -1432,6 +1471,7 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 		}
 	case EgressOpen:
 		// Open egress requested explicitly; share host network namespace.
+		args = append(args, bwrapCapabilityArgs(heldRootCapabilities(bwrapKeptRootCapabilities))...)
 	default:
 		return nil, fmt.Errorf("sandbox: unknown egress mode %q", egressMode)
 	}
