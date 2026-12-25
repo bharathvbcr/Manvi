@@ -300,3 +300,23 @@ scored:
   an earlier run fails.
 - Go packages whose every test skipped, and Node files without a test, count as
   tested, because the default output does not tell.
+
+**Tuning, and the freeze (2026-12-25).** Tuning repositories only, `hono` left out
+for the prototype as recorded above. These figures chose the design, so they are no
+evidence for it.
+
+| Arm | Mutants passed | Reverts passed | Harmless failed | Harmless undecided |
+|---|---|---|---|---|
+| `manvi-tests`, sandboxed | 0 of 97 | 0 of 32 | 13 of 40 | 25 of 40 |
+| `manvi-fix`, sandboxed | 12 of 97 | 2 of 32 | 15 of 40 | 0 of 40 |
+| prototype, tests | 0 of 89 | 0 of 30 | 14 of 35 | 5 of 35 |
+| prototype, fix | 0 of 89 | 0 of 30 | 15 of 35 | 4 of 35 |
+| `package`, open | 0 of 97 | 0 of 32 | 10 of 40 | 0 of 40 |
+
+Of the shipped sandboxed arm's 85 failed mutants, 80 are also red with nothing
+changed. All of the prototype's false alarms are in `chi`, `h3` and `werkzeug`,
+which are red in its sandbox with nothing changed.
+
+The prototype, the harness and the analysis are frozen at the commit that adds this
+paragraph. No gate had run on a held-out change before it. After it, only faults in
+the measuring code may be fixed, each recorded here with what it changed.
