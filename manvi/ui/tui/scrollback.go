@@ -1086,9 +1086,14 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 						if !s.visibleWork(k, expanded, count) {
 							continue
 						}
+						if k != count.first || verbose && expanded {
+							// The count belongs to the row that stands for the
+							// others, and to none when each is drawn.
+							count = workCount{}
+						}
 						var lines []render.Line
 						var meta []rowMeta
-						if verbose {
+						if verbose && (count.total < 2 || e.group().degraded == "") {
 							lines, meta = e.linesAndMeta(th, width)
 						} else {
 							lines, meta = e.workLinesWithMeta(th, width, expanded, count)
@@ -1894,7 +1899,7 @@ func (s *Scrollback) ToggleFold() bool {
 				return s.ToggleCapsule(start)
 			}
 		}
-		if e.routinePolicy() {
+		if e.routinePolicy() || group.degraded != "" && s.expandedCapsules[start] {
 			first := s.selected
 			for offset, other := range s.entries[start:end] {
 				if other != e && !other.absorbed && other.group() == group {

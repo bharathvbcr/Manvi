@@ -1020,6 +1020,27 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 	var lines []render.Line
 	subagents := map[string][]*Entry{}
 	var subOrder []string
+	// The same missing check, said again by a later call, is counted on the
+	// row that said it first, as in the transcript.
+	first, total := map[workGroup]*Entry{}, map[workGroup]int{}
+	for _, e := range entries[turnStart:] {
+		if group := e.group(); group.degraded != "" {
+			if total[group]++; first[group] == nil {
+				first[group] = e
+			}
+		}
+	}
+	repeated := func(e *Entry) bool {
+		said := first[e.group()]
+		return said != nil && said != e
+	}
+	summary := func(e *Entry, width int) render.Line {
+		suffix := ""
+		if n := total[e.group()]; n > 1 {
+			suffix = fmt.Sprintf(" ×%d", n)
+		}
+		return e.Summary(th, max(1, width-render.StringWidth(suffix))).Append(suffix, th.Status(e.Status()))
+	}
 
 	for i := turnStart; i < len(entries); i++ {
 		e := entries[i]
@@ -1033,7 +1054,10 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 			subagents[e.Event.Agent] = append(subagents[e.Event.Agent], e)
 			continue
 		}
-		row := e.Summary(th, r.W-2)
+		if repeated(e) {
+			continue
+		}
+		row := summary(e, r.W-2)
 		switch e.Event.Kind {
 		case ui.KindToolResult:
 			head := e.resultHead(th)
@@ -1137,7 +1161,10 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 				visible = pinned
 			}
 			for _, ce := range visible {
-				sub := ce.Summary(th, r.W-4)
+				if repeated(ce) {
+					continue
+				}
+				sub := summary(ce, r.W-4)
 				lines = append(lines, render.Styled("  "+ce.marker(g)+" ", th.Status(ce.Status())).Concat(sub).Truncate(r.W))
 			}
 		}
@@ -1429,8 +1456,12 @@ func (ins *Inspector) drawInfoTab(b *render.Buffer, r render.Rect, th Theme, v *
 	if st.Grants > 0 {
 		lines = append(lines, render.Styled(fmt.Sprintf("Overrides: %d human grant(s)", st.Grants), th.Status(StatusGranted)))
 	}
-	if summary := summarizeDegraded(beyondPostureDegraded(st.Posture, st.Degraded), 2); summary != "" {
+	unrun, outcomes := ui.SplitDegraded(beyondPostureDegraded(st.Posture, st.Degraded))
+	if summary := summarizeDegraded(unrun, 2); summary != "" {
 		lines = append(lines, render.WrapText("Unrun checks: "+summary, wrapW, th.Status(StatusDegraded))...)
+	}
+	if summary := summarizeDegraded(outcomes, 2); summary != "" {
+		lines = append(lines, render.WrapText("Not clean: "+summary, wrapW, th.Status(StatusDegraded))...)
 	}
 
 	// Latest usage cost breakdown from transcript if present.

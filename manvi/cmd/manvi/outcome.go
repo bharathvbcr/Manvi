@@ -74,8 +74,8 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 	case agent.SensorFailed:
 		text := "the end-of-turn check failed on this turn's changes — the work is not verified"
 		if o.BouncesExhausted {
-			text += ", and the turn ended with the check still failing after " +
-				fmt.Sprintf("%d attempt(s) to put it right", o.Bounces)
+			text += ", and the turn ended with the check still not satisfied after " +
+				fmt.Sprintf("%d attempt(s) to put it right, which is the limit", o.Bounces)
 		}
 		out = append(out, outcomeNotice{
 			Text:     text,
@@ -121,8 +121,10 @@ func outcomeNotices(o agent.Outcome, maxSteps int) []outcomeNotice {
 
 	// A turn that had to be sent back says so even when it eventually passed:
 	// the operator asked for one answer and paid for three, and the reason is
-	// not otherwise visible anywhere in the transcript.
-	if o.Bounces > 0 || o.BouncesExhausted {
+	// not otherwise visible anywhere in the transcript. A check that failed at
+	// the limit has already said both, in the notice above.
+	saidAbove := o.Sensor == agent.SensorFailed && o.BouncesExhausted
+	if !saidAbove && (o.Bounces > 0 || o.BouncesExhausted) {
 		notice := outcomeNotice{
 			Text: fmt.Sprintf("the end-of-turn check sent this turn back %d time(s) before it closed",
 				o.Bounces),

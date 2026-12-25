@@ -969,6 +969,12 @@ func (e *Entry) qualify(out []render.Line, th Theme, body int) []render.Line {
 
 // qualifyWithMeta appends the qualification block along with row metadata.
 func (e *Entry) qualifyWithMeta(out []render.Line, meta []rowMeta, th Theme, body int) ([]render.Line, []rowMeta) {
+	return e.qualifyCounted(out, meta, th, body, "")
+}
+
+// qualifyCounted is qualifyWithMeta with suffix after each list of checks: how
+// many calls one row stands for.
+func (e *Entry) qualifyCounted(out []render.Line, meta []rowMeta, th Theme, body int, suffix string) ([]render.Line, []rowMeta) {
 	ev := e.Event
 	addWrapped := func(text string, s render.Style) {
 		lines, rm := wrapTextMeta(text, body, s)
@@ -989,15 +995,30 @@ func (e *Entry) qualifyWithMeta(out []render.Line, meta []rowMeta, th Theme, bod
 		// decision, or tool result states how many checks did not run;
 		// unfolding names each.
 		folds := ev.Kind == ui.KindNotice || ev.Kind == ui.KindReport || ev.Kind == ui.KindPolicy || ev.Kind == ui.KindToolResult
-		if folds && e.Folded && verboseDegraded(deg) {
-			unit := "caveats"
-			if len(deg) == 1 {
-				unit = "caveat"
+		unrun, outcomes := ui.SplitDegraded(deg)
+		for _, part := range []struct {
+			label string
+			items []string
+		}{{ui.UnrunLabel, unrun}, {ui.NotCleanLabel, outcomes}} {
+			if len(part.items) == 0 {
+				continue
 			}
-			addWrapped(fmt.Sprintf("checks that did not run: %d %s (%s details)", len(deg), unit, th.Glyphs().Collapsed),
-				th.Status(StatusDegraded))
-		} else {
-			ql, qm := qualListWithMeta("checks that did not run", deg, th, body, th.Status(StatusDegraded))
+			if folds && e.Folded && verboseDegraded(deg) {
+				unit := "caveats"
+				if len(part.items) == 1 {
+					unit = "caveat"
+				}
+				addWrapped(fmt.Sprintf("%s: %d %s (%s details)%s", part.label, len(part.items), unit, th.Glyphs().Collapsed, suffix),
+					th.Status(StatusDegraded))
+				continue
+			}
+			label, items := part.label, part.items
+			if len(items) == 1 {
+				items = []string{items[0] + suffix}
+			} else {
+				label += suffix
+			}
+			ql, qm := qualListWithMeta(label, items, th, body, th.Status(StatusDegraded))
 			out = append(out, ql...)
 			meta = append(meta, qm...)
 		}

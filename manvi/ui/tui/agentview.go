@@ -381,9 +381,7 @@ func (v *AgentView) Apply(ev ui.Event) {
 		v.Status.Grants++
 	}
 	for _, d := range ev.Degraded {
-		if !slices.Contains(v.Status.Degraded, d) {
-			v.Status.Degraded = append(v.Status.Degraded, d)
-		}
+		v.Status.Degraded = addDegraded(v.Status.Degraded, d)
 	}
 	// Accumulated and never retracted, deliberately. StrictSummary answers
 	// "can this session's results be described as strict", and a turn that ran
@@ -1194,8 +1192,10 @@ func (v *AgentView) drawCompactApprovalStrip(b *render.Buffer, r render.Rect, th
 	// can sit where the status strip would be. Ported from PR #389's fallback
 	// strip: the one statement that changes what an approval means is not
 	// dropped because the terminal is short.
-	if strict, why := v.Status.StrictSummary(); !strict {
-		text += "· " + g.Warn + " not a strict run: " + why + " "
+	if strict, _ := v.Status.StrictSummary(); !strict {
+		text += "· " + g.Warn + " "
+		lead, why := v.Status.strictStatement(r.W - render.StringWidth(text))
+		text += lead + why + " "
 	}
 	render.Styled(text, st).Truncate(r.W).Draw(b, r.X, r.Y)
 }

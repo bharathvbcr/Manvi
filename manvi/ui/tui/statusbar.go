@@ -3,6 +3,7 @@ package tui
 import (
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -120,32 +121,135 @@ func compactIndexHealth(text string) string {
 // It returns a reason rather than a boolean alone, so the bar never has to
 // invent an explanation for a warning it is showing.
 func (s Status) StrictSummary() (bool, string) {
+	reasons := s.strictReasons()
+	if len(reasons) == 0 {
+		return true, ""
+	}
+	return false, joinReasons(reasons, false)
+}
+
+// strictReason is one thing that keeps a run from being strict: said in full,
+// and in the few words a narrow row has room for. A lower news comes first
+// where the row may be cut: what the operator has not been told before the
+// standing posture, which the footer names as well.
+type strictReason struct {
+	full, short string
+	news        int
+	posture     bool
+}
+
+func joinReasons(reasons []strictReason, short bool) string {
+	parts := make([]string, len(reasons))
+	for i, r := range reasons {
+		parts[i] = r.full
+		if short {
+			parts[i] = r.short
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (s Status) strictReasons() []strictReason {
 	count := func(n int, noun string) string {
 		if n != 1 {
 			noun += "s"
 		}
 		return itoa(n) + " " + noun
 	}
-	var reasons []string
+	var reasons []strictReason
 	if effect := flags.DescribePosture(s.Posture); effect.Relaxed {
-		reasons = append(reasons, effect.Short)
+		r := strictReason{full: effect.Short, short: s.Posture + " posture", news: 5, posture: true}
+		if s.Posture == flags.PostureYolo {
+			// Second only to an unrun check: with every gate off, that is
+			// news on every row.
+			r.short, r.news = "all gates off", 1
+		}
+		reasons = append(reasons, r)
 	}
 	// The posture's own entry is not counted a second time while the posture
 	// reason above already names it: "dev posture; 1 safety flag(s) off
 	// default" described one setting as two problems.
 	if weak := beyondPosture(s.Posture, s.Weakened); len(weak) > 0 {
-		reasons = append(reasons, count(len(weak), "safety flag")+" off default")
+		reasons = append(reasons, strictReason{full: count(len(weak), "safety flag") + " off default",
+			short: count(len(weak), "flag") + " off", news: 4})
 	}
-	if deg := beyondPostureDegraded(s.Posture, s.Degraded); len(deg) > 0 {
-		reasons = append(reasons, count(len(deg), "check")+" could not run")
+	unrun, outcomes := ui.SplitDegraded(beyondPostureDegraded(s.Posture, s.Degraded))
+	if n := len(unrun); n > 0 {
+		reasons = append(reasons, strictReason{full: count(n, "check") + " could not run",
+			short: count(n, "check") + " unrun", news: 0})
+	}
+	if n := len(outcomes); n > 0 {
+		reasons = append(reasons, strictReason{full: count(n, "caveat"), short: count(n, "caveat"), news: 2})
 	}
 	if s.Grants > 0 {
-		reasons = append(reasons, count(s.Grants, "override")+" applied")
+		reasons = append(reasons, strictReason{full: count(s.Grants, "override") + " applied",
+			short: count(s.Grants, "override"), news: 3})
 	}
-	if len(reasons) == 0 {
-		return true, ""
+	return reasons
+}
+
+// strictStatement is the not-strict warning for one row width columns wide, as
+// its lead and its reasons, the news first. A row too narrow for all of it
+// gives up the posture sentence, then the long wording, and only then whatever
+// Truncate cuts from the right. Yolo is never given up: "all gates off" stays
+// where another posture is left to the footer.
+func (s Status) strictStatement(width int) (lead, why string) {
+	reasons := s.strictReasons()
+	slices.SortStableFunc(reasons, func(a, b strictReason) int { return a.news - b.news })
+	kept := reasons
+	yolo := s.Posture == flags.PostureYolo
+	if !yolo && len(reasons) > 1 {
+		kept = slices.DeleteFunc(slices.Clone(reasons), func(r strictReason) bool { return r.posture })
 	}
-	return false, strings.Join(reasons, "; ")
+	full := joinReasons(reasons, false)
+	if yolo {
+		// The posture is already identified in the footer.
+		full = strings.Replace(full, s.Posture+" posture: ", "", 1)
+	}
+	const said, terse = "not a strict run: ", "not strict: "
+	short := joinReasons(kept, true)
+	tries := [][2]string{{said, full}, {said, joinReasons(kept, false)}, {said, short}, {terse, short}}
+	if yolo {
+		tries = append(tries, [2]string{"", short})
+	}
+	for _, t := range tries {
+		lead, why = t[0], t[1]
+		if render.StringWidth(lead+why) <= width {
+			break
+		}
+	}
+	return lead, why
+}
+
+// addDegraded adds a check to the session's list, once. The code graph states
+// how many sites it did not record, so one check came with a new wording on
+// every call and was counted as many. Only that leading number is folded, and
+// the largest is kept: two texts that differ anywhere else may be two checks.
+func addDegraded(list []string, d string) []string {
+	n, rest, counted := unrecordedSites(d)
+	for i, have := range list {
+		if have == d {
+			return list
+		}
+		if m, r, ok := unrecordedSites(have); counted && ok && r == rest {
+			if n > m {
+				list[i] = d
+			}
+			return list
+		}
+	}
+	return append(list, d)
+}
+
+// unrecordedSites reads "<n> unrecorded site(s) ...", the one degraded entry
+// that carries a count; see completeness in devcouncil/graph_completeness.go.
+func unrecordedSites(s string) (n int, rest string, ok bool) {
+	num, rest, _ := strings.Cut(s, " ")
+	if !strings.HasPrefix(rest, "unrecorded site(s)") {
+		return 0, "", false
+	}
+	n, err := strconv.Atoi(num)
+	return n, rest, err == nil
 }
 
 // beyondPostureDegraded drops the standing hard-rules-disabled marker when the
@@ -507,8 +611,7 @@ func DrawStrictBanner(b *render.Buffer, r render.Rect, th Theme, st Status) {
 	if r.Empty() {
 		return
 	}
-	strict, why := st.StrictSummary()
-	if strict {
+	if strict, _ := st.StrictSummary(); strict {
 		return
 	}
 	g := th.Glyphs()
@@ -518,12 +621,10 @@ func DrawStrictBanner(b *render.Buffer, r render.Rect, th Theme, st Status) {
 	// and the mark are what keep it from being missed.
 	warn := th.Status(StatusWarn)
 	b.Fill(r, ' ', th.Base())
-	// The posture is already identified in the footer. Keep the
-	// consequences and check counts in view on a single line.
-	if st.Posture == flags.PostureYolo {
-		why = strings.TrimPrefix(why, st.Posture+" posture: ")
-	}
-	render.Styled(" "+g.Warn+" not a strict run: ", warn.With(render.Bold)).
+	// Keep the consequences and check counts in view on a single line.
+	mark := " " + g.Warn + " "
+	lead, why := st.strictStatement(r.W - render.StringWidth(mark))
+	render.Styled(mark+lead, warn.With(render.Bold)).
 		Append(why, warn).
 		Truncate(r.W).Draw(b, r.X, r.Y)
 }
@@ -607,6 +708,7 @@ func shortcutLine(th Theme, ctx Context, multiline, approvalHasDiff bool, width 
 		line = line.Append(" "+s, render.Style{Fg: th.FgMuted, Bg: bg, Attrs: render.Italic})
 	}
 	hints := hintsForStatus(ctx, multiline, approvalHasDiff)
+	drawn := false
 	for i, bd := range hints {
 		if bd.Label == "" || len(bd.Keys) == 0 {
 			continue
@@ -622,6 +724,7 @@ func shortcutLine(th Theme, ctx Context, multiline, approvalHasDiff bool, width 
 			break
 		}
 		line = line.Concat(itemLine)
+		drawn = true
 		if line.Width() > r.W {
 			break
 		}
@@ -629,8 +732,9 @@ func shortcutLine(th Theme, ctx Context, multiline, approvalHasDiff bool, width 
 	// Always, not only when the row ran out: the row names the keys of the
 	// moment and never all of them, so the way to the rest is part of it.
 	// During CtxApproval, ApprovalCard owns all keyboard hints and the footer
-	// is reserved for session status and urgent notices.
-	if ctx != CtxApproval && r.W > 25 {
+	// is reserved for session status and urgent notices. A row too narrow for
+	// any other key still names this one if it fits.
+	if ctx != CtxApproval && (r.W > 25 || !drawn) {
 		more := render.Styled("   ", sep).Append("F1", keyStyle).Append(" more", labelStyle)
 		if line.Width()+more.Width() <= r.W {
 			line = line.Concat(more)
