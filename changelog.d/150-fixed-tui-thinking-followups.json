@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The terminal no longer reads as stalled while the model writes a long tool call: the working row and the tab say `Preparing <tool>`. The live thinking strip and the Think tab follow the newest text of a long thought, prose after a code block in a live thought is no longer drawn as code, and blank text between a thought and a tool call no longer splits the work log. The tab stops saying `thinking` after a retry or while cancelling, and thinking that arrives after a force-stop is not shown as live."
+}

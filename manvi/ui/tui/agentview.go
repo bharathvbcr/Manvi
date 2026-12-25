@@ -103,6 +103,10 @@ type AgentView struct {
 	liveIn             int
 	liveOut            int
 	turnUsageCommitted bool
+
+	// forceStopped is set once the operator force-stops a turn, until the next
+	// one starts: what still arrives from it is not live.
+	forceStopped bool
 }
 
 // compactionWaitGrace suppresses stall warnings during local KV cache
@@ -297,7 +301,11 @@ func (v *AgentView) Apply(ev ui.Event) {
 		}
 		return
 	}
-	v.Scroll.Append(ev)
+	if v.forceStopped && ev.Kind == ui.KindReasoning {
+		v.Scroll.appendLateThought(ev)
+	} else {
+		v.Scroll.Append(ev)
+	}
 	v.lastActivity = now
 	if v.firstActivity.IsZero() {
 		v.firstActivity = v.lastActivity
@@ -322,6 +330,9 @@ func (v *AgentView) Apply(ev ui.Event) {
 		// without this the chip went on naming the model switched away from.
 		if ev.Model != "" {
 			v.Status.Model = ev.Model
+		}
+		if ev.DiscardsPartial {
+			v.phase = phaseWorking
 		}
 		if ev.WorkspaceRoot != "" {
 			v.Status.WorkspaceRoot = ev.WorkspaceRoot
@@ -357,7 +368,9 @@ func (v *AgentView) Apply(ev ui.Event) {
 	case ui.KindText:
 		v.suggestedCount = 0
 		v.clearWait()
-		v.phase = phaseWriting
+		if strings.TrimSpace(ev.Text) != "" {
+			v.phase = phaseWriting
+		}
 	case ui.KindToolStart:
 		v.clearWait()
 		// The tool's name and nothing else. Its arguments are where a path or
@@ -397,6 +410,21 @@ func (v *AgentView) Apply(ev ui.Event) {
 	}
 }
 
+// applyToolArguments notes that a call's arguments are arriving. Nothing is
+// drawn in the transcript for them, but the model is neither thinking nor quiet.
+func (v *AgentView) applyToolArguments(at time.Time, tool string) {
+	if v == nil || v.Scroll == nil || !v.Status.Busy {
+		return
+	}
+	v.lastActivity = v.clock()
+	v.clearWait()
+	v.Scroll.settleLastAt(at)
+	v.phase = phasePreparing
+	if tool != "" {
+		v.phase += " " + tool
+	}
+}
+
 // SetBusy marks the session running or idle.
 func (v *AgentView) SetBusy(busy bool, label string) {
 	if v == nil {
@@ -417,6 +445,7 @@ func (v *AgentView) SetBusy(busy bool, label string) {
 		// bar and on the tab, until its first event arrived.
 		v.lastActivity = now
 		v.err = ""
+		v.forceStopped = false
 	} else if v.Scroll != nil {
 		// A turn transitioning to idle settles any live reasoning entry even
 		// when no KindTurnEnd event arrived.
@@ -434,6 +463,9 @@ func (v *AgentView) activity() string {
 	}
 	if v.phase == phaseCompacting {
 		return phaseCompacting
+	}
+	if rest, ok := strings.CutPrefix(v.phase, phasePreparing); ok {
+		return "Preparing" + rest
 	}
 	entries := v.Scroll.Entries()
 	if len(entries) == 0 {
@@ -966,7 +998,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 			// Render the compact single-line live thinking strip only when the
 			// live reasoning entry is hidden inside a collapsed work capsule and
 			// the Inspector is not visibly showing TabThink for it.
-			if strip, ok := v.liveThoughtStrip(th, !drawerRect.Empty(), area.H); ok {
+			if strip, ok := v.liveThoughtStrip(th, !drawerRect.Empty(), area.W, area.H); ok {
 				var thinkRow render.Rect
 				area, thinkRow = area.SplitBottom(1)
 				b.Fill(thinkRow, ' ', th.Base())
@@ -1081,8 +1113,8 @@ const composerGapMinRows = 10
 // should be drawn above the working row. Both AgentView.Draw and
 // App.visibleChrome call into this arbiter so transcript height and chrome
 // visibility stay in exact agreement.
-func (v *AgentView) shouldShowLiveThoughtPreview(th Theme, drawerVisible bool, areaH int) bool {
-	_, ok := v.liveThoughtStrip(th, drawerVisible, areaH)
+func (v *AgentView) shouldShowLiveThoughtPreview(th Theme, drawerVisible bool, areaW, areaH int) bool {
+	_, ok := v.liveThoughtStrip(th, drawerVisible, areaW, areaH)
 	return ok
 }
 
@@ -1093,7 +1125,7 @@ func (v *AgentView) shouldShowLiveThoughtPreview(th Theme, drawerVisible bool, a
 //     work capsule (so step-1 live reasoning in scrollback is never duplicated),
 //   - the Inspector is not visibly showing TabThink for that live thought, and
 //   - there is non-empty formatted preview content.
-func (v *AgentView) liveThoughtStrip(th Theme, drawerVisible bool, areaH int) (render.Line, bool) {
+func (v *AgentView) liveThoughtStrip(th Theme, drawerVisible bool, areaW, areaH int) (render.Line, bool) {
 	if v == nil || v.Scroll == nil || areaH <= 6 {
 		return nil, false
 	}
@@ -1109,17 +1141,19 @@ func (v *AgentView) liveThoughtStrip(th Theme, drawerVisible bool, areaH int) (r
 	if drawerVisible && v.Inspector != nil && v.Inspector.Tab == TabThink && v.Inspector.thoughtIdx < 0 {
 		return nil, false
 	}
-	preview := v.liveThoughtPreviewLine(th)
+	lead := render.Styled("  "+th.Glyphs().Thought+" ", th.Subtle())
+	preview := v.liveThoughtPreviewLine(th, max(areaW-lead.Width(), 1))
 	if len(preview) == 0 {
 		return nil, false
 	}
-	return render.Styled("  "+th.Glyphs().Thought+" ", th.Subtle()).Concat(preview), true
+	return lead.Concat(preview), true
 }
 
 // liveThoughtPreviewLine returns the newest non-empty Markdown-formatted line
 // of a live reasoning entry for the compact single-slot thinking strip above
-// the working row.
-func (v *AgentView) liveThoughtPreviewLine(th Theme) render.Line {
+// the working row. It is wrapped at the strip's own width, so that the last row
+// of a long paragraph is its newest words.
+func (v *AgentView) liveThoughtPreviewLine(th Theme, width int) render.Line {
 	if v == nil || v.Scroll == nil {
 		return nil
 	}
@@ -1131,13 +1165,9 @@ func (v *AgentView) liveThoughtPreviewLine(th Theme) render.Line {
 	if last.Event.Kind != ui.KindReasoning || !last.live {
 		return nil
 	}
-	text := strings.TrimSpace(last.text())
-	if text == "" {
-		return nil
-	}
 	drawn := th
 	drawn.secrets = last.secrets
-	rows := tailReasoningRows(text, drawn, 1024, th.Subtle().With(render.Italic), thoughtTail)
+	rows, _ := last.tailReasoningRows(drawn, width, th.Subtle().With(render.Italic), thoughtTail)
 	if len(rows) == 0 {
 		return nil
 	}
@@ -1150,9 +1180,9 @@ func (v *AgentView) liveThoughtPreviewLine(th Theme) render.Line {
 }
 
 // liveThoughtPreview returns the plain text of the compact single-slot
-// thinking preview strip, with Markdown markers stripped.
-func (v *AgentView) liveThoughtPreview() string {
-	line := v.liveThoughtPreviewLine(Dark())
+// thinking preview strip width columns wide, with Markdown markers stripped.
+func (v *AgentView) liveThoughtPreview(width int) string {
+	line := v.liveThoughtPreviewLine(Dark(), width)
 	if len(line) == 0 {
 		return ""
 	}

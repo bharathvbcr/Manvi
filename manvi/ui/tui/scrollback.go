@@ -365,6 +365,14 @@ func (s *Scrollback) Append(ev ui.Event) {
 		}
 	}
 
+	// Blank text ahead of a reply shows nothing, and models that close their
+	// thinking with a blank line put it between a thought and its call, where an
+	// entry of its own would split one run of work in two.
+	if ev.Kind == ui.KindText && !ev.Qualified() && !ev.IsError && strings.TrimSpace(ev.Text) == "" {
+		s.settleLastAt(ev.At)
+		return
+	}
+
 	if ev.Kind == ui.KindReasoning && ev.ReasoningState != ui.ReasoningStarted && ev.ReasoningState != ui.ReasoningRedacted {
 		s.resolveStartedThought(ev)
 		if ev.ReasoningState == ui.ReasoningOmitted {
@@ -637,6 +645,20 @@ func (s *Scrollback) enforceBounds() {
 		}
 		s.openByAgent = shifted
 	}
+}
+
+// appendLateThought adds reasoning that arrives after its turn was
+// force-stopped. Nothing may follow that would settle it, so it is settled here;
+// further pieces still join it rather than becoming a row each.
+func (s *Scrollback) appendLateThought(ev ui.Event) {
+	if n := len(s.entries); n > 0 && s.entries[n-1].late {
+		s.entries[n-1].live = true
+	}
+	s.Append(ev)
+	if n := len(s.entries); n > 0 && s.entries[n-1].live {
+		s.entries[n-1].late = true
+	}
+	s.settleLastAt(ev.At)
 }
 
 // canCoalesceStream reports whether a streamed text or reasoning event should

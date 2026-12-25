@@ -92,6 +92,13 @@ type (
 		InputTokens  int
 		OutputTokens int
 	}
+	// ActionToolArguments says the model is still writing a call's arguments,
+	// which are drawn only once the call is logged. At is the piece's own time.
+	ActionToolArguments struct {
+		SessionID string
+		At        time.Time
+		Tool      string
+	}
 	// ActionTurnEnded marks it idle. Err is non-nil if the turn failed.
 	// Canceled is true when the turn ended due to context cancellation.
 	ActionTurnEnded struct {
@@ -156,6 +163,7 @@ func (ActionEvent) action()           {}
 func (ActionApprovalRequest) action() {}
 func (ActionTurnStarted) action()     {}
 func (ActionLiveUsage) action()       {}
+func (ActionToolArguments) action()   {}
 func (ActionTurnEnded) action()       {}
 func (ActionSessionAdded) action()    {}
 func (ActionNotice) action()          {}

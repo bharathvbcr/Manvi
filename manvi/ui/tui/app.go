@@ -617,6 +617,12 @@ func (a *App) Dispatch(act Action) []Effect {
 		}
 		return nil
 
+	case ActionToolArguments:
+		if v := a.viewByID(t.SessionID); v != nil {
+			v.applyToolArguments(t.At, t.Tool)
+		}
+		return nil
+
 	case ActionTurnEnded:
 		return a.turnEnded(t)
 
@@ -1168,6 +1174,7 @@ func (a *App) cancel() []Effect {
 		if v.Status.BusyLabel == "cancelling" {
 			v.SetBusy(false, "")
 			v.outcome = outcomeNone
+			v.forceStopped = true
 			v.Apply(ui.Event{
 				Kind: ui.KindNotice,
 				At:   time.Now().UTC(),

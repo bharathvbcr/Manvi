@@ -116,3 +116,48 @@ func (st *mdState) dedent(raw string) string {
 	}
 	return raw[n:]
 }
+
+// fenceTrack is the fences of a text that grows, so that drawing can start in
+// the middle of it knowing whether a block is open there. Reading a stretch
+// ahead of that place could not tell: it might start inside a block itself.
+type fenceTrack struct {
+	// src is the part of the text read so far, whole lines only, and st the
+	// state after it.
+	src string
+	st  mdState
+	// steps is the state after each line that changed it, and where that line
+	// ends.
+	steps []fenceAt
+}
+
+type fenceAt struct {
+	end int
+	st  mdState
+}
+
+// at is the fence state at byte off of text. It reads only the lines text has
+// gained since the last call, unless what was read has changed.
+func (t *fenceTrack) at(text string, off int) mdState {
+	if !strings.HasPrefix(text, t.src) {
+		*t = fenceTrack{}
+	}
+	done := len(t.src)
+	for {
+		n := strings.IndexByte(text[done:], '\n')
+		if n < 0 {
+			break
+		}
+		step := t.st.stepFence(text[done : done+n])
+		done += n + 1
+		if step != fenceNone {
+			t.steps = append(t.steps, fenceAt{end: done, st: t.st})
+		}
+	}
+	t.src = text[:done]
+	for i := len(t.steps) - 1; i >= 0; i-- {
+		if t.steps[i].end <= off {
+			return t.steps[i].st
+		}
+	}
+	return mdState{}
+}
