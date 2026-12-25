@@ -184,7 +184,7 @@ func TestScrubbedRepliesStreamAsTheyRender(t *testing.T) {
 		rng := rand.New(rand.NewSource(int64(seed)))
 		width := 9 + rng.Intn(20)
 		e := &Entry{Event: ui.Event{Kind: ui.KindText}, secrets: scrubber}
-		e.Body.WriteString("a paragraph that settles ")
+		e.Body.WriteString([]string{"", "  ", "It:\n\n    "}[seed%3] + "a paragraph that settles ")
 		for range 50 {
 			e.Body.WriteString(pieces[rng.Intn(len(pieces))])
 			e.Invalidate()
@@ -324,8 +324,8 @@ func TestAThoughtIsScrubbedWhereverItIsDrawn(t *testing.T) {
 				for _, l := range v.Inspector.cachedThinkLines(entries[len(entries)-1], r.app.Theme, 80) {
 					tab.WriteString(l.Text() + "\n")
 				}
-				strip, _ := v.liveThoughtStrip(r.app.Theme, false, 20)
-				for face, got := range map[string]string{"tab": tab.String(), "strip": strip.Text(), "preview": v.liveThoughtPreview()} {
+				strip, _ := v.liveThoughtStrip(r.app.Theme, false, 80, 20)
+				for face, got := range map[string]string{"tab": tab.String(), "strip": strip.Text(), "preview": v.liveThoughtPreview(80)} {
 					if strings.Contains(got, secret) {
 						t.Fatalf("%s after %d bytes: %q", face, i+1, got)
 					}

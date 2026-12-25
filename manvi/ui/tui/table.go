@@ -32,6 +32,9 @@ func (st *mdState) blocksWithMeta(out []render.Line, meta []rowMeta, text string
 			for i := before; i < len(out); i++ {
 				meta = append(meta, rowMeta{})
 			}
+			if drawn {
+				st.note(raw, mdTable, false)
+			}
 		}
 		var rows [][]string
 		var align []string
@@ -43,13 +46,15 @@ func (st *mdState) blocksWithMeta(out []render.Line, meta []rowMeta, text string
 		if drawn {
 			// Its rows are in out.
 		} else if rows == nil {
+			if prefix || len(lines) > 1 {
+				raw = st.dropBreak(raw)
+			}
 			out, meta = st.lineWithMeta(out, meta, raw, th, width)
 		} else {
-			before := len(out)
-			out = drawTable(out, rows, align, th, width, st.text(th), st.thought)
-			for i := before; i < len(out); i++ {
-				meta = append(meta, rowMeta{})
-			}
+			pad := hangCols(raw, width, 16)
+			drawn := drawTable(nil, rows, align, th, width-pad, st.text(th), st.thought)
+			out, meta = setIn(out, meta, drawn, make([]rowMeta, len(drawn)), pad, th)
+			st.note(raw, mdTable, false)
 		}
 		for _, line := range lines[:n] {
 			consumed += len(line) + 1
@@ -63,7 +68,7 @@ func (st *mdState) blocksWithMeta(out []render.Line, meta []rowMeta, text string
 // line, or the size of a header, divider and matching body rows.
 func (st *mdState) readTable(lines []string, prefix bool) ([][]string, []string, int) {
 	raw := lines[0]
-	if st.inCode || len(raw) > 4096 || !strings.ContainsAny(raw, "|│") {
+	if st.inCode || len(raw) > 4096 || !strings.ContainsAny(raw, "|│") || st.indentedCode(raw) {
 		return nil, nil, 1
 	}
 	if k := st.kind(raw); k != mdTable && k != mdParagraph {
@@ -103,8 +108,14 @@ func (st *mdState) readTable(lines []string, prefix bool) ([][]string, []string,
 			break
 		}
 		cells := tableCells(lines[n], sep)
-		if len(cells) != len(head) {
+		if cells == nil {
 			break
+		}
+		if len(cells) != len(head) {
+			if k := st.kind(lines[n]); k != mdTable && k != mdParagraph {
+				break
+			}
+			cells = fitCells(cells, len(head), sep)
 		}
 		rows = append(rows, cells)
 		size += len(lines[n])
@@ -153,6 +164,20 @@ func tableCells(raw, sep string) []string {
 	}
 	for i, c := range cells {
 		cells[i] = strings.ReplaceAll(c, "\\"+sep, sep)
+	}
+	return cells
+}
+
+// fitCells gives a row as many cells as its head has. Cells it has over are
+// kept in the last one, as the separators between them are mostly text that was
+// not escaped.
+func fitCells(cells []string, n int, sep string) []string {
+	if len(cells) > n {
+		last := strings.Join(cells[n-1:], " "+sep+" ")
+		return append(cells[:n-1:n-1], strings.ReplaceAll(last, sep+"  "+sep, sep+sep))
+	}
+	for len(cells) < n {
+		cells = append(cells, "")
 	}
 	return cells
 }

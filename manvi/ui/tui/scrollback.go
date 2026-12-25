@@ -1,8 +1,6 @@
 package tui
 
 import (
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -40,7 +38,7 @@ func (v Verbosity) String() string {
 // any verbosity tier.
 func isNonSuppressible(ev ui.Event) bool {
 	if len(ev.Degraded) > 0 || len(ev.Weakened) > 0 ||
-		ev.GrantID != "" || ev.Demoted != "" || ev.IsError {
+		ev.GrantID != "" || ev.EarlierGrants > 0 || ev.Demoted != "" || ev.IsError {
 		return true
 	}
 	switch ev.Kind {
@@ -227,9 +225,17 @@ type rowRef struct {
 	// softWrapSpace records that wrapping consumed a whitespace separator
 	// between rows[r-1] and rows[r], so rejoining them should restore a space.
 	softWrapSpace bool
+	// wrapSpaces is the length of that separator; see rowMeta.
+	wrapSpaces int
 	// chromeCols is the leading display-column width of visual chrome on this
 	// row (gutter, vertical rules, blockquote bars, diff line numbers/signs).
 	chromeCols int
+	// chrome and split are the row's label flag and side-by-side columns; see
+	// rowMeta.
+	chrome bool
+	split  *splitMeta
+	// image is the picture that starts on this row; see rowMeta.
+	image *entryImageSpan
 }
 
 // layoutSlot is the flattened row index at one width and theme.
@@ -363,6 +369,14 @@ func (s *Scrollback) Append(ev ui.Event) {
 			s.enforceBounds()
 			return
 		}
+	}
+
+	// Blank text ahead of a reply shows nothing, and models that close their
+	// thinking with a blank line put it between a thought and its call, where an
+	// entry of its own would split one run of work in two.
+	if ev.Kind == ui.KindText && !ev.Qualified() && !ev.IsError && strings.TrimSpace(ev.Text) == "" {
+		s.settleLastAt(ev.At)
+		return
 	}
 
 	if ev.Kind == ui.KindReasoning && ev.ReasoningState != ui.ReasoningStarted && ev.ReasoningState != ui.ReasoningRedacted {
@@ -637,6 +651,20 @@ func (s *Scrollback) enforceBounds() {
 		}
 		s.openByAgent = shifted
 	}
+}
+
+// appendLateThought adds reasoning that arrives after its turn was
+// force-stopped. Nothing may follow that would settle it, so it is settled here;
+// further pieces still join it rather than becoming a row each.
+func (s *Scrollback) appendLateThought(ev ui.Event) {
+	if n := len(s.entries); n > 0 && s.entries[n-1].late {
+		s.entries[n-1].live = true
+	}
+	s.Append(ev)
+	if n := len(s.entries); n > 0 && s.entries[n-1].live {
+		s.entries[n-1].late = true
+	}
+	s.settleLastAt(ev.At)
 }
 
 // canCoalesceStream reports whether a streamed text or reasoning event should
@@ -1059,7 +1087,11 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 					capsuleStart:  -1,
 					softWrapped:   m.softWrapped,
 					softWrapSpace: m.softWrapSpace,
+					wrapSpaces:    m.wrapSpaces,
 					chromeCols:    m.chromeCols,
+					chrome:        m.chrome,
+					split:         m.split,
+					image:         m.image,
 				})
 			}
 		}
@@ -1086,9 +1118,14 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 						if !s.visibleWork(k, expanded, count) {
 							continue
 						}
+						if k != count.first || verbose && expanded {
+							// The count belongs to the row that stands for the
+							// others, and to none when each is drawn.
+							count = workCount{}
+						}
 						var lines []render.Line
 						var meta []rowMeta
-						if verbose {
+						if verbose && (count.total < 2 || e.group().degraded == "") {
 							lines, meta = e.linesAndMeta(th, width)
 						} else {
 							lines, meta = e.workLinesWithMeta(th, width, expanded, count)
@@ -1749,16 +1786,15 @@ func (s *Scrollback) TickDrag() bool {
 	return s.scroll != prevScroll || s.sel.EndRow != prevEndRow || s.sel.EndCol != prevEndCol
 }
 
-// SelectWordAt selects the word or file-path token under screen point (x, y).
+// SelectWordAt selects the word, file path or web address under screen point
+// (x, y), across the rows it wraps onto.
 func (s *Scrollback) SelectWordAt(x, y int) bool {
 	row, ok := s.RowAt(y)
 	if !ok || s.layout[row].gap {
 		s.sel.Clear()
 		return false
 	}
-	text := s.layout[row].line.Text()
-	col := s.ColAt(x)
-	c0, c1, found := wordSpanAt(text, col, s.layout[row].chromeCols)
+	r0, c0, r1, c1, found := wordSpanInRows(s.layout, row, s.ColAt(x))
 	if !found {
 		s.sel.Clear()
 		return false
@@ -1767,10 +1803,12 @@ func (s *Scrollback) SelectWordAt(x, y int) bool {
 	s.sel = TextSelection{
 		Active:    true,
 		Dragging:  false,
-		AnchorRow: row,
+		AnchorRow: r0,
 		AnchorCol: c0,
-		EndRow:    row,
+		EndRow:    r1,
 		EndCol:    c1,
+
+		copyPending: true,
 	}
 	return true
 }
@@ -1783,17 +1821,22 @@ func (s *Scrollback) SelectLogicalLineAt(x, y int) bool {
 		s.sel.Clear()
 		return false
 	}
+	col := s.ColAt(x)
+	if !s.layout[row].textAt(col).present {
+		s.sel.Clear()
+		return false
+	}
 	startRow := row
-	for startRow > 0 && s.layout[startRow].softWrapped && !s.layout[startRow-1].gap {
+	for startRow > 0 && s.layout[startRow].textAt(col).wrapped && !s.layout[startRow-1].gap {
 		startRow--
 	}
 	endRow := row
-	for endRow+1 < len(s.layout) && s.layout[endRow+1].softWrapped && !s.layout[endRow+1].gap {
+	for endRow+1 < len(s.layout) && s.layout[endRow+1].textAt(col).wrapped && !s.layout[endRow+1].gap {
 		endRow++
 	}
-	startCol := s.layout[startRow].chromeCols
-	endText := strings.TrimRight(s.layout[endRow].line.Text(), " ")
-	endCol := render.StringWidth(endText) - 1
+	startCol := s.layout[startRow].textAt(col).c0
+	endText := sliceColumns(s.layout[endRow].line.Text(), 0, s.layout[endRow].textAt(col).c1)
+	endCol := render.StringWidth(strings.TrimRight(endText, " ")) - 1
 	if endCol < startCol {
 		endCol = startCol
 	}
@@ -1805,12 +1848,14 @@ func (s *Scrollback) SelectLogicalLineAt(x, y int) bool {
 		AnchorCol: startCol,
 		EndRow:    endRow,
 		EndCol:    endCol,
+
+		copyPending: true,
 	}
 	return true
 }
 
-// EndDrag completes a drag and returns the extracted plain text if a non-empty
-// selection was dragged.
+// EndDrag completes a drag and returns the extracted plain text if the press it
+// ends made a non-empty selection.
 func (s *Scrollback) EndDrag() string {
 	if !s.sel.End() {
 		return ""
@@ -1894,7 +1939,7 @@ func (s *Scrollback) ToggleFold() bool {
 				return s.ToggleCapsule(start)
 			}
 		}
-		if e.routinePolicy() {
+		if e.routinePolicy() || group.degraded != "" && s.expandedCapsules[start] {
 			first := s.selected
 			for offset, other := range s.entries[start:end] {
 				if other != e && !other.absorbed && other.group() == group {
@@ -1959,6 +2004,9 @@ func (s *Scrollback) SelectedText() string {
 	raw := e.text()
 	var fenced []codeBlock
 	for _, b := range extractCodeBlocks(raw) {
+		if b.Open {
+			return raw
+		}
 		if b.Index > 0 {
 			fenced = append(fenced, b)
 		}
@@ -2178,10 +2226,7 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			start = 0
 		}
 	}
-	// Track the first screen row of each visible entry so native graphics
-	// placements (Kitty/iTerm2) can be anchored strictly inside body.
-	entryStartScreenY := map[int]int{}
-	entryStartRowOffset := map[int]int{}
+	native := th.Graphics != render.GraphicsNone && th.Profile != render.NoColor
 	for i := start; i < len(rows) && row < r.H; i++ {
 		if rows[i].gap {
 			// Blank, and left out of the selection and search tints: a
@@ -2192,16 +2237,6 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 		}
 		line := rows[i].line
 		y := body.Y + row
-		if rows[i].capsuleStart < 0 {
-			if _, seen := entryStartScreenY[rows[i].entry]; !seen {
-				offset := 0
-				for j := i - 1; j >= 0 && rows[j].entry == rows[i].entry && !rows[j].gap && rows[j].capsuleStart < 0; j-- {
-					offset++
-				}
-				entryStartScreenY[rows[i].entry] = y
-				entryStartRowOffset[rows[i].entry] = offset
-			}
-		}
 		line.Truncate(body.W).Draw(b, body.X, y)
 		if s.searchQuery != "" && s.isMatch(rows[i].entry) && rows[i].capsuleStart < 0 && !s.rowSelected(rows[i]) {
 			// A lighter wash of the selection's own colour for the other
@@ -2223,46 +2258,30 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			band := render.Rect{X: body.X, Y: y, W: body.W, H: 1}
 			th.HighlightHoverBand(b, band)
 		}
-		if c0, c1, ok := s.sel.RowSpan(i, body.W); ok {
+		if c0, c1, ok := s.sel.RowSpan(rows, i, body.W); ok {
 			band := render.Rect{X: body.X + c0, Y: y, W: c1 - c0 + 1, H: 1}
 			th.HighlightDragSpan(b, band)
 		}
-		row++
-	}
-
-	if th.Graphics != render.GraphicsNone && th.Profile != render.NoColor {
-		// In entry order, so the same frame always emits the same bytes.
-		for _, eIdx := range slices.Sorted(maps.Keys(entryStartScreenY)) {
-			firstY := entryStartScreenY[eIdx]
-			if eIdx < 0 || eIdx >= len(s.entries) {
-				continue
-			}
-			ent := s.entries[eIdx]
-			if ent.Folded || len(ent.imageSpans) == 0 {
-				continue
-			}
-			entryOriginY := firstY - entryStartRowOffset[eIdx]
-			for _, sp := range ent.imageSpans {
-				imgY := entryOriginY + sp.StartRow
-				imgX := body.X + gutter
-				// Only emit native graphics when the entire placement fits
-				// strictly inside the transcript viewport; partially scrolled
-				// images fall back seamlessly to the half-block rows already
-				// drawn in the buffer.
-				if imgY >= body.Y && imgY+sp.Rows <= body.Bottom() &&
-					imgX >= body.X && imgX+sp.Cols <= body.Right() {
-					b.AddImage(render.ImagePlacement{
-						ID:        render.ImageContentID(sp.Attachment.Data),
-						X:         imgX,
-						Y:         imgY,
-						Cols:      sp.Cols,
-						Rows:      sp.Rows,
-						MediaType: sp.Attachment.MediaType,
-						Data:      sp.Attachment.Data,
-					})
-				}
+		if sp := rows[i].image; native && sp != nil {
+			// Placed from the rows laid out, so that a layout that leaves the
+			// picture out or moves it takes the placement along. Only one that
+			// fits strictly inside the transcript viewport is emitted: partially
+			// scrolled images fall back to the half-block rows already drawn in
+			// the buffer.
+			imgX, end := body.X+rows[i].chromeCols, i+sp.Rows-1
+			if end < len(rows) && rows[end].entry == rows[i].entry && y+sp.Rows <= body.Bottom() && imgX+sp.Cols <= body.Right() {
+				b.AddImage(render.ImagePlacement{
+					ID:        sp.ID,
+					X:         imgX,
+					Y:         y,
+					Cols:      sp.Cols,
+					Rows:      sp.Rows,
+					MediaType: sp.Attachment.MediaType,
+					Data:      sp.Attachment.Data,
+				})
 			}
 		}
+		row++
 	}
 
 	if scrollable {

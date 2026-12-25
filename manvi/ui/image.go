@@ -202,30 +202,45 @@ func LoadImageFile(path string) (ImageAttachment, error) {
 }
 
 // LoadWorkspaceImage loads a markdown image target only if it points to a
-// verified regular image file inside workspaceRoot. Remote URLs (http, https,
-// data, etc.), parent traversal, and symlinks escaping workspaceRoot are
-// refused without any network I/O.
+// verified regular image file inside workspaceRoot; see ResolveWorkspaceImage.
 func LoadWorkspaceImage(workspaceRoot, rawTarget string) (ImageAttachment, error) {
+	path, source, err := ResolveWorkspaceImage(workspaceRoot, rawTarget)
+	if err != nil {
+		return ImageAttachment{}, err
+	}
+	att, err := LoadImageFile(path)
+	if err != nil {
+		return ImageAttachment{}, err
+	}
+	att.Source = source
+	return att, nil
+}
+
+// ResolveWorkspaceImage finds the file a markdown image target names, with its
+// links followed, and its path from workspaceRoot. Remote URLs (http, https,
+// data, etc.), parent traversal, and symlinks escaping workspaceRoot are
+// refused without any network I/O. The file is not read.
+func ResolveWorkspaceImage(workspaceRoot, rawTarget string) (path, source string, err error) {
 	target := strings.TrimSpace(rawTarget)
 	if target == "" || workspaceRoot == "" {
-		return ImageAttachment{}, errors.New("empty workspace or target")
+		return "", "", errors.New("empty workspace or target")
 	}
 	lower := strings.ToLower(target)
 	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
 		strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "file://") ||
 		strings.Contains(target, "://") {
-		return ImageAttachment{}, errors.New("remote URLs are not fetched")
+		return "", "", errors.New("remote URLs are not fetched")
 	}
 	// Strip optional fragment or query string from local markdown paths.
 	if i := strings.IndexAny(target, "#?"); i >= 0 {
 		target = target[:i]
 	}
 	if target == "" {
-		return ImageAttachment{}, errors.New("empty path")
+		return "", "", errors.New("empty path")
 	}
 	absRoot, err := filepath.Abs(workspaceRoot)
 	if err != nil {
-		return ImageAttachment{}, err
+		return "", "", err
 	}
 	evalRoot, err := filepath.EvalSymlinks(absRoot)
 	if err != nil {
@@ -237,22 +252,17 @@ func LoadWorkspaceImage(workspaceRoot, rawTarget string) (ImageAttachment, error
 	}
 	absCandidate, err := filepath.Abs(candidate)
 	if err != nil {
-		return ImageAttachment{}, err
+		return "", "", err
 	}
 	evalCandidate, err := filepath.EvalSymlinks(absCandidate)
 	if err != nil {
-		return ImageAttachment{}, err
+		return "", "", err
 	}
 	rel, err := filepath.Rel(evalRoot, evalCandidate)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return ImageAttachment{}, errors.New("image path escapes workspace root")
+		return "", "", errors.New("image path escapes workspace root")
 	}
-	att, err := LoadImageFile(evalCandidate)
-	if err != nil {
-		return ImageAttachment{}, err
-	}
-	att.Source = filepath.ToSlash(rel)
-	return att, nil
+	return evalCandidate, filepath.ToSlash(rel), nil
 }
 
 // HasImageExtension reports whether path ends with a supported image extension.

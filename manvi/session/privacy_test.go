@@ -282,6 +282,8 @@ func appendStructural(t *testing.T, l *Log) {
 	mustAppend(t, l, ToolCall, ToolCallData{ID: "c1", Name: "read", Arguments: json.RawMessage(`{"path":"a.go"}`)})
 	mustAppend(t, l, PolicyDenied, DenialData{ToolCallID: "c1", Tool: "read", Rule: "r", Severity: "block", Reason: "no"})
 	mustAppend(t, l, StepEnd, StepEndData{Usage: llm.Usage{InputTokens: 1, OutputTokens: 2}})
+	mustAppend(t, l, TurnEnd, TurnEndData{Failure: TurnFailedProvider, HTTPStatus: 400, StopReason: llm.StopRefusal,
+		FinalTruncated: true, FinalEmpty: true, TruncatedBySteps: true, WroteTruncated: true, BouncesExhausted: true})
 	mustAppend(t, l, LeaseChanged, LeaseChangedData{TaskID: "TASK-1", Action: "acquired", Owner: "manvi"})
 	mustAppend(t, l, StreamRetried, StreamRetryData{Step: 1, Attempt: 1, Of: 2, TurnAttempt: 1, TurnOf: 4, Reason: "stream truncated", DelayMS: 500})
 	mustAppend(t, l, ContextWindowDiscovered, ContextWindowData{Provider: "local", Model: "m", ContextWindow: 8192, Source: "probe"})

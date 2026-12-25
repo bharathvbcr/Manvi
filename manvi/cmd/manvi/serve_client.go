@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/serve"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 const envServeSocket = "MANVI_SERVE_SOCKET"
@@ -30,6 +32,8 @@ func defaultServeSocketPath() string {
 type daemonClient struct {
 	socketPath string
 	seq        atomic.Uint64
+	// exe is the binary EnsureDaemon starts; "" is this one. Set in tests.
+	exe string
 }
 
 func newDaemonClient(socketPath string) *daemonClient {
@@ -161,7 +165,8 @@ func (c *daemonClient) EnsureDaemon(ctx context.Context) error {
 	if _, err := c.Status(ctx); err == nil {
 		return nil
 	}
-	if err := spawnDetachedServeDaemon(ctx, c.socketPath); err != nil {
+	logPath := serveDaemonLogPath()
+	if err := spawnDetachedServeDaemon(ctx, c.exe, c.socketPath, logPath); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(3 * time.Second)
@@ -174,5 +179,39 @@ func (c *daemonClient) EnsureDaemon(ctx context.Context) error {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
+	if why := lastLogLine(logPath); why != "" {
+		return fmt.Errorf("manvi serve daemon did not become ready at %s: %s", c.socketPath, why)
+	}
 	return fmt.Errorf("manvi serve daemon did not become ready at %s", c.socketPath)
+}
+
+// serveDaemonLogPath is where a daemon this process starts writes its stderr.
+func serveDaemonLogPath() string { return filepath.Join(stateDir(), "serve.log") }
+
+// maxDaemonLogTail bounds how much of the daemon's log is read for its last line.
+const maxDaemonLogTail = 4 << 10
+
+// lastLogLine is the last non-empty line of the daemon's log, safe to print, or
+// "" when there is none to read.
+func lastLogLine(path string) string {
+	// The writer never follows a link here, so neither does this.
+	if info, err := os.Lstat(path); err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	f, err := os.Open(path) //nolint:gosec // the daemon log in this project's own state directory
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	if info, err := f.Stat(); err == nil && info.Size() > maxDaemonLogTail {
+		if _, err := f.Seek(-maxDaemonLogTail, io.SeekEnd); err != nil {
+			return ""
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxDaemonLogTail))
+	if err != nil {
+		return ""
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	return ui.Truncate(strings.TrimSpace(ui.Sanitize(lines[len(lines)-1])), 500)
 }
