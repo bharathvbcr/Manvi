@@ -34,10 +34,21 @@ func newRewriter(rules []rewrite) rewriter {
 
 // longest is the length of the longest path r looks for.
 func (r rewriter) longest() int {
-	if len(r) == 0 {
-		return 0
+	n := 0
+	for _, rule := range r {
+		n = max(n, len(rule.old))
 	}
-	return len(r[0].old)
+	return n
+}
+
+// at is the rewrite for the path that s starts with.
+func (r rewriter) at(s string) (rewrite, bool) {
+	for _, rule := range r {
+		if strings.HasPrefix(s, rule.old) {
+			return rule, true
+		}
+	}
+	return rewrite{}, false
 }
 
 // Replace rewrites every path in s. What follows a rewritten path is given
@@ -48,13 +59,12 @@ func (r rewriter) Replace(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); {
-		at := slices.IndexFunc(r, func(rule rewrite) bool { return strings.HasPrefix(s[i:], rule.old) })
-		if at < 0 {
+		rule, found := r.at(s[i:])
+		if !found {
 			b.WriteByte(s[i])
 			i++
 			continue
 		}
-		rule := r[at]
 		b.WriteString(rule.new)
 		i += len(rule.old)
 		for rule.sep != "" {
