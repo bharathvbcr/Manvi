@@ -24,6 +24,7 @@ var envExempt = map[string]bool{
 	"USER":            true,
 	"PATH":            true,
 	"PATHEXT":         true,
+	"SystemRoot":      true, // Windows installation directory; the demo hands it to its children, which do not start without it
 	"APPDATA":         true, // Windows roaming application data directory (default Waylode config root)
 	"XDG_CONFIG_HOME": true, // XDG Base Directory config root on Unix (default Waylode config root)
 	// llm/adaptertest is test support compiled as production code; TEST_KEY is

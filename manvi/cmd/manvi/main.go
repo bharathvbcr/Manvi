@@ -42,7 +42,7 @@ in: the state directory the harness writes into and, inside a git working tree,
 the .gitignore rules that keep that directory out of a commit. It is
 idempotent, it only ever adds, it never adds a rule that would ignore a tracked
 file, and it reports on stderr what it changed. Every other command — help,
-version, serve, doctor, gusset-check, flags, logo, logs, providers, account,
+version, serve, doctor, gusset-check, flags, logo, logs, demo, providers, account,
 tiers, agents, budget, use/global, local, pull, push, issues, probe, tools,
 check, map status, an unknown command, a missing or unknown subcommand, or
 '--help' after any command — leaves the working tree as it found it. 'manvi tui' also

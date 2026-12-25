@@ -30,6 +30,7 @@ func (a *App) Draw(b *render.Buffer) render.Rect {
 		if v := a.Current(); v != nil {
 			active = v.ID
 		}
+		a.dashboard.now = a.clock
 		a.dashboard.Draw(b, full, a.Theme, a.views, active, a.tick, a.fxOn())
 	case a.Current() != nil:
 		area := full

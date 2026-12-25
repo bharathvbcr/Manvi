@@ -446,7 +446,7 @@ func (a *App) runCommand(name, args string) []Effect {
 			a.setNotice("no open sessions — ctrl+n to open one", StatusInfo)
 			return nil
 		}
-		a.overlay = SessionsOverlayWithDaemon(a.views, a.active, a.daemonSessions)
+		a.overlay = a.sessionsOverlay()
 		return nil
 	case "theme":
 		a.overlay = ThemeOverlay(a.Theme.Name)
@@ -621,6 +621,15 @@ func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
 	}
 }
 
+// loadImage opens an image the operator named by path. A live run reads the
+// file; a Stage supplies openImage, so nothing drawn there comes from this disk.
+func (a *App) loadImage(path string) (ui.ImageAttachment, error) {
+	if a.openImage != nil {
+		return a.openImage(path)
+	}
+	return ui.LoadImageFile(path)
+}
+
 func (a *App) runAttachCommand(v *AgentView, args string) []Effect {
 	rawPath := strings.TrimSpace(args)
 	if rawPath == "" {
@@ -636,7 +645,7 @@ func (a *App) runAttachCommand(v *AgentView, args string) []Effect {
 	if !filepath.IsAbs(resolved) && a.Theme.WorkspaceRoot != "" {
 		resolved = filepath.Join(a.Theme.WorkspaceRoot, resolved)
 	}
-	att, err := ui.LoadImageFile(resolved)
+	att, err := a.loadImage(resolved)
 	if err != nil {
 		a.setNotice("cannot attach image: "+err.Error(), StatusWarn)
 		return nil

@@ -26,6 +26,8 @@ type Entry struct {
 	Body strings.Builder
 	// secrets is the transcript's scrubber; see scrub.go.
 	secrets *credentials.Scrubber
+	// zone is where the entry's time of day is shown; nil is the machine's own.
+	zone *time.Location
 	// Folded hides the entry's detail, keeping its summary line.
 	Folded bool
 	// Foldable is false for entries with nothing to hide.
@@ -1093,12 +1095,20 @@ func (e *Entry) routine() bool {
 	return false
 }
 
+// localAt is the event's time in the zone it is shown in.
+func (e *Entry) localAt() time.Time {
+	if e.zone != nil {
+		return e.Event.At.In(e.zone)
+	}
+	return e.Event.At.Local()
+}
+
 // clock is the event's time of day, or empty when it carries none.
 func (e *Entry) clock() string {
 	if e.Event.At.IsZero() {
 		return ""
 	}
-	return e.Event.At.Local().Format("15:04")
+	return e.localAt().Format("15:04")
 }
 
 // stamped puts a time at the right edge of a row when there is room for both,
@@ -1874,7 +1884,7 @@ func (e *Entry) Timestamp() string {
 	if e.Event.At.IsZero() {
 		return ""
 	}
-	return e.Event.At.Local().Format("15:04:05")
+	return e.localAt().Format("15:04:05")
 }
 
 // Age is how long ago the entry arrived.
