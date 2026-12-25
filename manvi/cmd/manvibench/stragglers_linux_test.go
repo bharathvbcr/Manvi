@@ -9,7 +9,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 // A process an agent detached used to keep running into the next episodes and slow
@@ -47,8 +46,8 @@ func TestAProcessThePeerDetachedDoesNotOutliveItsEpisode(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = syscall.Kill(pid, syscall.SIGKILL) }()
-	time.Sleep(50 * time.Millisecond)
-	if err := syscall.Kill(pid, 0); err == nil {
-		t.Errorf("process %d is still running after the episode", pid)
+	// Killed, it may stay a zombie until init collects it.
+	if cmdline, _ := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline")); len(cmdline) > 0 {
+		t.Errorf("process %d (%s) is still running after the episode", pid, strings.ReplaceAll(string(cmdline), "\x00", " "))
 	}
 }

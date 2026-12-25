@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -204,7 +206,6 @@ func BuildInterleavedSchedule(
 // interleaved rounds, grading each isolated sandbox and writing episode JSON,
 // summary.json, and (for multi-harness runs) report.md.
 func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
-	adoptStragglers()
 	if cfg.Out == nil {
 		cfg.Out = os.Stdout
 	}
@@ -656,6 +657,12 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			if err := ctx.Err(); err != nil {
 				return RunResult{}, err
 			}
+			// Without its model server an agent fails whatever it does.
+			if providerName == "local" && cfg.ProviderOverride == nil {
+				if err := modelServerAnswers(ctx, resolvedLocal.BaseURL); err != nil {
+					return RunResult{}, fmt.Errorf("%s on %s is not recorded: %w", harnessName, task.Meta.Name, err)
+				}
+			}
 			if _, err := WriteEpisode(epDir, task.Meta.Name, round.Rep, payload); err != nil {
 				return RunResult{}, err
 			}
@@ -1024,7 +1031,6 @@ func runOneEpisodeWithDriver(
 		devmapDeny = ControlArmDenyPaths(cfg.DevMapBin)
 	}
 
-	before := descendants()
 	driverOut, err := driver.RunEpisode(ctx, EpisodeRequest{
 		Task:                       task,
 		Rep:                        rep,
@@ -1059,7 +1065,7 @@ func runOneEpisodeWithDriver(
 		ExtraDenyPaths:             devmapDeny,
 		Gate:                       gate,
 	})
-	if n := killStragglers(before); n > 0 {
+	if n := killStragglers(epRoot); n > 0 {
 		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] stopped %d process(es) %s left running after %s\n", n, driver.Name(), task.Meta.Name)
 	}
 	if err != nil {
@@ -1500,6 +1506,27 @@ func resolveGitHeadSHA(dir string) string {
 		return ""
 	}
 	return strings.ToLower(strings.TrimSpace(string(out)))
+}
+
+// modelServerAnswers reports an error when nothing accepts a connection at baseURL.
+// It does not send a request, which a server busy with another one would delay.
+func modelServerAnswers(ctx context.Context, baseURL string) error {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || u.Host == "" {
+		return nil // no server was configured
+	}
+	port := u.Port()
+	if port == "" {
+		port = map[string]string{"https": "443"}[u.Scheme]
+		if port == "" {
+			port = "80"
+		}
+	}
+	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(u.Hostname(), port))
+	if err != nil {
+		return fmt.Errorf("the model server is gone: %w", err)
+	}
+	return conn.Close()
 }
 
 // initSandboxGitRepo creates a clean baseline git repository in sandboxDir so
