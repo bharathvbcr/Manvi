@@ -41,7 +41,7 @@
       "repository": "Manvi",
       "flag_name": "MANVI_EXP_AFFECTED_TESTS_GATE",
       "flag_kind": "env",
-      "status": "active",
+      "status": "iterate",
       "hypothesis_summary": "On held-out external repositories, dctestselect, Manvi's affected-tests check and Manvi's auto-fix verification each pass at most 5% of changes known to break the suite and fail at most 2% of harmless ones, and the changed package plus its dependents, chosen without DevMap, does not match them on both misses and tests run.",
       "owning_loop": "manvi-verify",
       "study_path": "docs/research/affected-tests-gate.md"

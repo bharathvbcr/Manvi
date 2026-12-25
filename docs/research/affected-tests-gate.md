@@ -4,7 +4,7 @@
 - **Repository**: `Manvi`
 - **Flag**: `MANVI_EXP_AFFECTED_TESTS_GATE` (environment variable, reserved for the one prototype the protocol allows)
 - **Code references**: `bench/affected_tests_gate/`, `manvi/serve/pr_review_verify.go`, `manvi/serve/pr_review.go`, `manvi/serve/pr_review_tests_gate_exp.go` and `pr_review_tests_gate_plan_exp.go` (prototype), `manvi/sandbox/policy.go`, DevCouncil `backend/go_orchestrator/cmd/dctestselect`
-- **Status**: `active`
+- **Status**: `iterate`
 - **Owning loop**: `manvi-verify`
 
 The sections up to and including "Refuting result" were committed before any
@@ -214,15 +214,232 @@ The hypotheses, limits, seed and repositories are unchanged.
 
 ## Baseline comparison
 
-Pending.
+Held-out run of 2026-12-25: `mdbook`, `snapbox`, `hyperfine`, `jinja`, `echo`; 123
+broken mutants, 39 broken reverts and 100 harmless changes, each with a verdict from
+every gate that covers it. Produced by `analyze.py --split held_out`, and recounted
+from the raw rows by a second script that shares no code with it.
+
+- *Not void.* All 164 changes that failed a test at first failed one again. Counted by
+  test, as the rule was first worded, 70 of 4,242 failures (1.7%) did not repeat, all
+  in `echo`. The count per change was chosen after `echo`'s truth run and before any
+  gate result; neither count voids the study.
+- *Left out.* Of 275 generated breaks, 113 are not usable: 92 fail no test, 19 do not
+  build, 1 times out and 1 gave a partial result. `snapbox` has 13 usable mutants and
+  no usable revert, so the reverts cover four repositories.
+
+| Gate | Mutants passed (missed) | Reverts passed | Harmless failed (false alarm) | Undecided: broken / harmless | Test files run on mutants | Median seconds on mutants |
+|---|---|---|---|---|---|---|
+| `package` (baseline) | 0 of 123 | 0 of 39 | 0 of 100 | 0 / 0 | 93% | 2.5 |
+| `dctestselect` (Go, Rust) | 0 of 95 | 0 of 26 | 0 of 80 | 0 / 0 | 99.5% | 2.8 |
+| `manvi-tests`, open | 4 of 123 | 3 of 39 | 0 of 100 | 14 / 76 | 64% | 1.8 |
+| `manvi-tests`, sandboxed | 2 of 123 | 2 of 39 | 30 of 100 | 14 / 65 | 64% | 0.03 |
+| `manvi-fix`, open | 14 of 123 | 5 of 39 | 0 of 100 | 6 / 11 | 64% | |
+| `manvi-fix`, sandboxed, if a host opts in | 10 of 123 | 3 of 39 | 35 of 100 | 6 / 0 | 64% | |
+| `manvi-fix`, as `manvi serve` runs it | 10 of 123 | 3 of 39 | 0 of 100 | 147 / 35 | 0% | |
+| `manvi-fix-default` | 123 of 123 | 35 of 39 | 0 of 100 | 2 / 0 | 0% | |
+| `dcverify` (runs no tests) | 123 of 123 | 39 of 39 | 0 of 100 | 0 / 0 | | |
+| prototype, tests (sandboxed) | 2 of 123 | 2 of 39 | 39 of 100 | 0 / 0 | 87% | 20.3 |
+| prototype, fix (sandboxed) | 0 of 123 | 0 of 39 | 39 of 100 | 2 / 0 | 93% | |
+
+- **Neither seconds nor verdicts compare between open and sandboxed rows.** `package`
+  was only run open, with a warm build directory. In the sandbox it would meet the
+  same obstacles as the others. The prototype builds from nothing every time.
+- `package` is the whole suite on 96 of the 123 mutants and 33 of the 39 reverts, and
+  the whole suite fails on every broken change by construction. Its zero misses are
+  evidence on the other 27 mutants and 6 reverts, nearly all in `mdbook`.
+- 65 of the 89 harmless changes that open `manvi-fix` passed, and all 65 that the
+  sandboxed and the served one passed, had an empty list and ran no test.
+- The shipped sandboxed gates take 0.03 seconds because most commands die before a test starts.
+
+**The pre-stated rules.**
+
+| Gate | Usable | H1, misses at most 5% | H2, false alarms at most 2% | H3, `package` is no substitute |
+|---|---|---|---|---|
+| `dctestselect` | yes | unresolved (0.0%, up to 6.4%) | unresolved (0.0%, up to 5.8%) | **refuted** |
+| `manvi-tests`, sandboxed | **no** | unresolved (1.6%, up to 5.04%) | **refuted** (30%) | not claimed |
+| `manvi-tests`, open | **no** | unresolved (3.3%, 0.0 to 7.3%) | unresolved (0.0%, up to 4.7%) | not claimed |
+| `manvi-fix`, sandboxed | yes | **refuted** (8.1%, 3.3 to 14.0%) | **refuted** (35%) | stands, see below |
+| `manvi-fix`, open | yes | **refuted** (11.4%, 5.1 to 18.8%) | unresolved (0.0%, up to 4.7%) | stands, see below |
+| `manvi-fix`, as served | **no** | **refuted** (8.1%, 3.3 to 14.0%) | unresolved (0.0%, up to 4.7%) | |
+| prototype, tests | yes | unresolved (1.6%, up to 5.04%) | **refuted** (39%) | stands, see below |
+| prototype, fix | yes | unresolved (0.0%, up to 5.1%) | **refuted** (39%) | stands, see below |
+
+Sandboxed `manvi-fix` fails more than half the harmless changes in `jinja` (16 of 20),
+and so does sandboxed `manvi-tests` (11 of 20); both prototype arms do in `echo` (19)
+and `mdbook` (20). By the no-credit rule, applied per repository, their reds count for
+nothing there.
+
+The H1 refutation of sandboxed and served `manvi-fix` rests on `mdbook`: without it
+they miss 4 of 97 (4.1%). Open `manvi-fix` stays refuted whichever repository is left out.
+
+No gate is shown to meet H1 or H2. "Unresolved" at zero events means that this many
+source files cannot rule out a rate above the limit.
+
+H3 "stands" only by its letter: `package` runs more of the test files. It is not a
+point in favour of any gate. Open, where the comparison is fair, `package` missed
+nothing and DevMap's list missed some, for a median of 1.8 seconds against 2.5. The
+prototype's fix arm saves under one point of the test files.
+
+**A red that says nothing.** Manvi's shipped sandboxed gates are mostly red whenever
+they have a test to run, whatever the change is. The rerun on the unchanged tree finds
+91 of the 110 mutants that sandboxed `manvi-tests` failed to be red there too. Of the
+other 19, 13 are in `echo` and ran no test either: Go could not write its build cache,
+which is warm for the unchanged tree and so hides this from the rerun. **A test caught 6 of
+123 mutants, all in `jinja`.** Sandboxed `manvi-fix` caught no mutant, because all its 109
+reds are red with nothing changed. The prototype caught 61 (tests) and 63 (fix) of 123;
+its other 60 reds are of this kind, all in `echo` and `mdbook`.
+
+**What each miss was.**
+
+- *Sandboxed `manvi-fix`*: all 13 (10 mutants, 3 reverts) had an empty test list. No
+  test ran, and the fix was called verified.
+- *Open `manvi-fix`*: the same 13, plus 6 where the tests that ran did not reach the
+  break. In one `mdbook` change a dependent crate held the failing test. In the other
+  the right crate was tested, but alone it is built without its `search` feature, so
+  neither the changed file nor its tests were compiled. The other 4 are in `jinja`.
+- *The 4 in `jinja`* (2 mutants, 2 reverts, all in `filters.py`): DevMap's list was
+  `tests/test_regression.py` alone, and it does not fail. They are also the
+  prototype's only misses; its fix arm runs the whole suite and caught them.
+
+**What each false alarm of the prototype was.** All 39 are also red with nothing
+changed. The causes were found after scoring by running the prototype's own runner on
+the unchanged trees, and removing them turned both suites green. This was a
+diagnosis and is in no figure above.
+
+- `echo`, 19 of 20: its TLS tests read a tracked certificate and key
+  (`_fixture/certs/*.pem`), which the sandbox withholds as secrets. This is the limit
+  recorded on `chi` before the freeze. The twentieth change only runs a package
+  without such a test.
+- `mdbook`, 20 of 20: two causes, each enough by itself. The prototype puts cargo's
+  build directory outside the checkout, and three tests start `cargo` from inside it
+  and expect to be under the workspace. And a git-ignored `book/` directory, left by an
+  earlier run of the suite on this machine, is read-only in the sandbox, where a test
+  wants to replace it. A fresh clone does not have the second.
+
+**By repository**: mutants missed / harmless failed.
+
+| Gate | `mdbook` (26 / 20) | `snapbox` (13 / 20) | `hyperfine` (22 / 20) | `jinja` (28 / 20) | `echo` (34 / 20) |
+|---|---|---|---|---|---|
+| `package` | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| `dctestselect` | 0 / 0 | 0 / 0 | 0 / 0 | | 0 / 0 |
+| `manvi-tests`, open | 2 / 0 | 0 / 0 | 0 / 0 | 2 / 0 | 0 / 0 |
+| `manvi-tests`, sandboxed | 0 / 5 | 0 / 8 | 0 / 6 | 2 / 11 | 0 / 0 |
+| `manvi-fix`, open | 8 / 0 | 1 / 0 | 3 / 0 | 2 / 0 | 0 / 0 |
+| `manvi-fix`, sandboxed | 6 / 5 | 1 / 8 | 3 / 6 | 0 / 16 | 0 / 0 |
+| `manvi-fix`, as served | 6 / 0 | 1 / 0 | 3 / 0 | 0 / 0 | 0 / 0 |
+| prototype, tests | 0 / 20 | 0 / 0 | 0 / 0 | 2 / 0 | 0 / 19 |
+| prototype, fix | 0 / 20 | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 19 |
+
+With one repository left out, lowest to highest:
+
+| Gate | Mutants missed | Reverts missed | Harmless failed |
+|---|---|---|---|
+| `package`, `dctestselect` | 0% | 0% | 0% |
+| `manvi-tests`, open | 2.1 to 4.5% | 3.8 to 12.0% | 0% |
+| `manvi-tests`, sandboxed | 0.0 to 2.2% | 0.0 to 8.0% | 23.8 to 37.5% |
+| `manvi-fix`, open | 6.2 to 15.7% | 6.2 to 20.0% | 0% |
+| `manvi-fix`, sandboxed | 4.1 to 11.2% | 0.0 to 12.0% | 23.8 to 43.8% |
+| `manvi-fix`, as served | 4.1 to 11.2% | 0.0 to 12.0% | 0% |
+| prototype, tests | 0.0 to 2.2% | 0.0 to 8.0% | 23.8 to 48.8% |
+| prototype, fix | 0% | 0% | 23.8 to 48.8% |
+
+The three repositories where the prototype's fix arm works were not picked in advance.
+Their clean result is a reason to go on and not evidence of 0%.
+
+**`dctestselect`** sent 120 of 121 broken and 60 of 80 harmless changes to the full
+suite. It misses nothing because it narrows almost nothing.
+
+**Exploratory: `flagged_open`**, the selection rule adopted for Rust in DevCouncil's
+`test-selection` study. On the three held-out Rust repositories it missed 0 of 61
+mutants, where the shipped list missed or left undecided 12. In `snapbox` its command
+is red with nothing changed on 19 of 20 harmless changes, because it adds
+`examples/demo_trycmd`, a crate outside the workspace that cannot be built at the
+pinned commit. Every `snapbox` mutant failed another command too. Whoever graduates that
+rule should decide what it does with crates outside the workspace.
 
 ## Decision
 
-Pending. No gate has been run on any change of this study.
+**`iterate`.** The prototype is not adopted and stays off by default. It meets three of
+the four pre-stated conditions in both arms, and fails the fourth by a wide margin: 39
+false alarms in 100 harmless changes against a limit of 2.
+
+The rules do not say when to iterate and when to drop. This is a judgement, for these
+reasons:
+
+- It does part of what it was built for. By tests that ran and were green without the
+  change, its fix arm caught 63 of 123 mutants and 17 of 39 reverts, where the shipped
+  sandboxed check caught none. (Both also refuse 2 reverts for a broken call, before any
+  test.) It verified none of the 162, where the shipped one verified 13 without running
+  a test.
+- In `echo` and `mdbook` it is as blind as the shipped gate. The causes there are known,
+  and none is about which tests to run.
+
+The study does not support DevMap's list as the only choice of tests in this gate. Open
+and on the same changes, it missed mutants that the changed package and its dependents
+caught, and the prototype's only misses came from the one place where it still trusted
+the list, Python in the tests arm. The evidence is thin, though: `package` was narrower
+than the whole suite on 27 mutants only.
+
+A next round is a new study with repositories that have not been seen, because these
+five are now known. It should start from three changes:
+
+1. Run the planned commands on the unchanged tree as well when they fail, and report
+   `not_run` with the reason if they fail there too. All 39 false alarms would have
+   become undecided, and so would about half of the broken changes (81 of 162 in the
+   tests arm, 80 in the fix arm). That is honest, but far over the 20% limit, so it does
+   not replace the next two.
+2. Put the build directory inside the private copy, and make ignored files writable
+   in it or leave them out.
+3. Decide how tracked `*.pem` and `*.key` fixtures are treated. **This is a security
+   decision for the owner.** Showing them weakens a mask that exists to protect keys;
+   not showing them leaves every project with a TLS test undecided. `chi` and `echo`
+   are two of the three Go repositories in this study.
 
 ## Owning-loop handover spec
 
-Pending the decision.
+Nothing graduates. The prototype and its flag stay as they are for the next round.
+
+Five faults of the shipped code were measured here and do not depend on the
+prototype. They are for `manvi-verify` to fix under its own review:
+
+1. **A fix is verified when no test ran.** `verifyAutoFixWorktreeWithDevmap` with
+   affected tests requested accepts an empty list. Acceptance: an empty list, or a
+   DevMap answer that did not read the change, gives `not_run` and
+   `Verified: false`, and the result says why. A test must fail without the change.
+2. **The sandboxed runner cannot build Go or Rust.** The checkout and the build caches
+   are read-only, and a `cargo` that links to `rustup` runs as `rustup`. Acceptance:
+   a one-test Go module and a one-test Rust crate are `passed`, and `failed` when
+   their test is broken, also when the edit is newer than any build cache.
+   Until then a build that could not start should be `not_run` and not `failed`. Any wider write access needs the security review listed under
+   "Prototype".
+3. **A sandboxed auto-fix test never sees the fix.** Manvi creates the fix's worktree under
+   the temporary directory, and bubblewrap puts an empty `/tmp` over it. All 55
+   `jinja` and 46 `echo` commands of that check that failed say that the test file or
+   `go.mod` does not exist. The Rust ones stop earlier, at fault 2. Acceptance: through
+   `verifyAutoFixWorktreeWithDevmap`, with the default runner and a worktree created as
+   production creates it, a one-test Python, Go and Rust project is verified, and is
+   refused when its test is broken.
+4. **The reason for a failure is cut off.** Only the first 4,096 bytes of a command's
+   output are kept (`maxPRVerifyOutputExcerpt`), the reviewer's prompt keeps the first
+   1,024 of those, and the auto-fix result says only `exited with status N`. Through the
+   prototype, which shares the limit, `mdbook` shows a list of crates being compiled
+   and never the failing test. Acceptance: the last lines of a failed command appear in
+   all three places.
+5. **`manvi serve` cannot test an auto-fix.** It is the only shipped caller that can
+   auto-fix, and it never opts in to running commands (`manvi review --affected-tests`
+   runs tests and never auto-fixes). With affected tests requested it is undecided on
+   almost every fix that has a test list, and verifies those that have none. Once fault 1
+   is fixed it can verify no such fix. Acceptance: it refuses the combination up
+   front, or reports the fix as not verified and says why. Opting in by default would run
+   pull-request code and is a security decision for the owner.
+
+Two smaller points for whoever plans the commands: `cargo test -p X` alone can leave
+out code behind a feature that a dependent turns on, and a Python suite that writes
+into the checkout is red in the read-only sandbox (all 11 false alarms of sandboxed
+`manvi-tests` in `jinja`).
+
+For DevCouncil: `dctestselect` sends most changes to the full suite, so its selection
+saves very little on these repositories.
 
 ## Prototype
 
@@ -268,6 +485,8 @@ denied, Unix sockets stay denied, and no host path becomes writable. What change
 - `/bin/sh` and `tar` run inside the sandbox before the command, and the names of
   the files to copy come from `git ls-files` on the host.
 - `USER`, `XDG_RUNTIME_DIR` and `TMPDIR` are set.
+- With the flag on, required checks that the operator configured run through the same
+  runner, on the same private copy. (Added with the results; the code is unchanged.)
 - When an auto-fix is checked, its worktree on the host is hidden from the command.
 
 A second review, on tuning repositories and toy projects, found errors in the first
