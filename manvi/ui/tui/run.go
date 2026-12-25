@@ -656,6 +656,10 @@ func cleanAction(act Action, clean func(string) string) Action {
 		t.Text = clean(t.Text)
 		return t
 
+	case ActionToolArguments:
+		t.Tool = clean(t.Tool)
+		return t
+
 	case ActionSessionAdded:
 		// Titles come out of the store, which sanitize.go names as untrusted
 		// for exactly this reason: nothing about being persisted makes a string

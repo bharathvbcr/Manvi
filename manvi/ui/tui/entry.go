@@ -90,6 +90,13 @@ type Entry struct {
 	stream     [2]streamSlot
 	streamLast int
 
+	// fences is where a thought's code blocks open and close, for the parts of
+	// it that are drawn from the middle while it is live.
+	fences fenceTrack
+	// late marks a thought that arrived after its turn was force-stopped. More
+	// of it joins it, though it is not live.
+	late bool
+
 	// lower is the text lowercased for search, and lowerOf the text it was
 	// made from. Comparing against the text rather than clearing on every
 	// delta keeps the copy correct whatever changed the text; the comparison
@@ -471,6 +478,7 @@ func (e *Entry) settle() bool {
 		return false
 	}
 	e.live = false
+	e.fences = fenceTrack{}
 	if !e.foldSet {
 		e.Folded = true
 	}
@@ -695,7 +703,7 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 			// Still arriving: the heading and the last few rows, so a long
 			// thought scrolls in place instead of pushing the transcript away.
 			add(render.Styled(e.thoughtLabel()+"…", th.Muted().With(render.Italic)))
-			tl, tm := tailReasoningRowsWithMeta(e.text(), th, body, quiet, thoughtTail)
+			tl, tm := e.tailReasoningRows(th, body, quiet, thoughtTail)
 			addWithMeta(tl, tm)
 			break
 		}
@@ -1287,15 +1295,14 @@ func previewHead(text string, limit, body int) (head string, more int, clipped b
 }
 
 // tailSlice returns the bounded suffix of a live thought covering at most the
-// last n raw lines and at most tailSpan bytes.
+// last n raw lines and at most tailSpan bytes, and where in text it starts.
 //
 // The slice starts at a line break, never partway into a line, so the rows
 // above the newest do not shift as text is added. A thought that is one long
 // paragraph has no break to start at; it starts at a fixed multiple of half the
 // span, which moves once per that much text instead of with every delta.
-func tailSlice(text string, n int) string {
+func tailSlice(text string, n int) (slice string, start int) {
 	text = strings.TrimRight(text, " \t\n")
-	start := 0
 	for i, seen := len(text), 0; i > 0; {
 		j := strings.LastIndexByte(text[:i], '\n')
 		if j < 0 {
@@ -1313,12 +1320,13 @@ func tailSlice(text string, n int) string {
 			start++
 		}
 	}
-	return text[start:]
+	return text[start:], start
 }
 
 // tailRows is the last n rows of a thought still arriving, wrapped as plain text.
 func tailRows(text string, width int, s render.Style, n int) []render.Line {
-	rows := render.WrapText(tailSlice(text, n), width, s)
+	slice, _ := tailSlice(text, n)
+	rows := render.WrapText(slice, width, s)
 	if len(rows) > n {
 		rows = rows[len(rows)-n:]
 	}
@@ -1326,18 +1334,16 @@ func tailRows(text string, width int, s render.Style, n int) []render.Line {
 }
 
 // tailReasoningRows is the last n rows of a live thought rendered through the
-// muted-italic Markdown pipeline within the bounded tailSlice window.
-func tailReasoningRows(text string, th Theme, width int, s render.Style, n int) []render.Line {
-	rows, _ := tailReasoningRowsWithMeta(text, th, width, s, n)
-	return rows
-}
-
-func tailReasoningRowsWithMeta(text string, th Theme, width int, s render.Style, n int) ([]render.Line, []rowMeta) {
-	slice := tailSlice(text, n)
+// muted-italic Markdown pipeline within the bounded tailSlice window, which is
+// read as code where it starts inside a block opened above it.
+func (e *Entry) tailReasoningRows(th Theme, width int, s render.Style, n int) ([]render.Line, []rowMeta) {
+	slice, start := tailSlice(e.text(), n)
 	if slice == "" {
 		return nil, nil
 	}
-	rows, meta := renderReasoningMarkdownWithMeta(slice, th, width, s)
+	st := e.fences.at(e.text(), start)
+	st.thought, st.plain = true, s
+	rows, meta, _ := st.blocksWithMeta([]render.Line{}, []rowMeta{}, slice, th, width, false)
 	if len(rows) > n {
 		rows = rows[len(rows)-n:]
 		meta = meta[len(meta)-n:]
@@ -1717,6 +1723,44 @@ func capRendered(text string) (shown, rest string) {
 		cut--
 	}
 	return text[:cut], text[cut:]
+}
+
+// liveWindowStart is where the drawn part of a live thought over the cap
+// begins. The newest text is what a live view is for, so its head is what goes.
+//
+// start is the last answer, and stands until the text after it is over the cap
+// too. It then moves to leave about half a cap, so that the rows kept for the
+// text are thrown away once in that much text and not with every line.
+func liveWindowStart(text string, start int) int {
+	if start > len(text) || start < len(text) && !utf8.RuneStart(text[start]) {
+		start = 0
+	}
+	if _, rest := capRendered(text[start:]); rest == "" {
+		return start
+	}
+	cut := max(start, len(text)-renderedMaxBytes/2)
+	at, n := len(text), 0
+	for ; n < renderedMaxLines/2; n++ {
+		j := strings.LastIndexByte(text[cut:at], '\n')
+		if j < 0 {
+			break
+		}
+		at = cut + j
+	}
+	// A break far down the text would leave little of it to draw; a line that
+	// long is cut inside instead.
+	if n == renderedMaxLines/2 || len(text)-at > renderedMaxBytes/4 {
+		return at + 1
+	}
+	for cut < len(text) && !utf8.RuneStart(text[cut]) {
+		cut++
+	}
+	return cut
+}
+
+// earlierMarker is omittedMarker for the head of a live thought.
+func earlierMarker(head string) string {
+	return strings.Replace(omittedMarker(head), " more line", " earlier line", 1)
 }
 
 // omittedMarker is the row that stands where the rest of a capped result

@@ -989,6 +989,50 @@ func (u *liveTurnUsage) totalsLocked(subNow devcouncil.SubAgentUsage) (int, int)
 	return u.parentIn + subIn, u.parentOut + subOut
 }
 
+// toolArgsEvery is how often a call whose arguments are still streaming is
+// reported. The terminal needs to know only that bytes arrive.
+const toolArgsEvery = time.Second
+
+// toolArgsWatch reports the arguments of a call while the model writes them.
+// ui.Project leaves those chunks out, as the call is logged whole a moment later
+// and would be drawn twice; without this a long one reads as a stalled turn.
+type toolArgsWatch struct {
+	mu   sync.Mutex
+	last time.Time
+}
+
+// action is the report chunk event e calls for: one for every start, and for
+// deltas no more than one in toolArgsEvery.
+func (w *toolArgsWatch) action(id string, e session.Event) (tui.ActionToolArguments, bool) {
+	// Most chunks are text. They are told apart from the raw bytes, which costs
+	// a scan of one piece; the decoded kind is what decides.
+	start := bytes.Contains(e.Data, []byte(llm.ChunkToolCallStart))
+	if !start && !bytes.Contains(e.Data, []byte(llm.ChunkToolCallDelta)) {
+		return tui.ActionToolArguments{}, false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !start && e.At.Sub(w.last) < toolArgsEvery {
+		return tui.ActionToolArguments{}, false
+	}
+	var chunk llm.Chunk
+	if err := json.Unmarshal(e.Data, &chunk); err != nil {
+		// The projection of the same event says so in the transcript.
+		return tui.ActionToolArguments{}, false
+	}
+	switch chunk.Kind {
+	case llm.ChunkToolCallStart:
+	case llm.ChunkToolCallDelta:
+		if e.At.Sub(w.last) < toolArgsEvery {
+			return tui.ActionToolArguments{}, false
+		}
+	default:
+		return tui.ActionToolArguments{}, false
+	}
+	w.last = e.At
+	return tui.ActionToolArguments{SessionID: id, At: e.At, Tool: chunk.ToolName}, true
+}
+
 func attachLiveUsageObserver(s *tuiSession, post func(tui.Action)) {
 	if s == nil || post == nil {
 		return
@@ -997,8 +1041,13 @@ func attachLiveUsageObserver(s *tuiSession, post func(tui.Action)) {
 		s.liveUsage = &liveTurnUsage{}
 	}
 	if s.log != nil {
+		var toolArgs toolArgsWatch
 		s.log.Observe(func(e session.Event) {
 			switch e.Type {
+			case session.AssistantChunk:
+				if a, ok := toolArgs.action(s.id, e); ok {
+					post(a)
+				}
 			case session.TurnStart:
 				s.liveUsage.start(s.subMeter.Total())
 			case session.StepEnd:

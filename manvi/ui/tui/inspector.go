@@ -121,6 +121,10 @@ type inspectorCache struct {
 	thinkWidth   int
 	thinkTheme   string
 	thinkUnicode bool
+	// thinkStart is where in the text the rows begin, which is past its head
+	// only for a live thought over the cap; see liveWindowStart.
+	thinkStart int
+	thinkLive  bool
 	// thinkPrefix is the newline-terminated head of the reasoning text whose
 	// rendered rows are already in thinkLines[:thinkPrefixCount], and thinkMD
 	// is the mdState checkpoint at the end of thinkPrefix so a streamed delta
@@ -936,6 +940,7 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 	if c.thinkEntry == cur &&
 		c.thinkSecrets == cur.secrets &&
 		c.thinkLen == textLen &&
+		c.thinkLive == cur.live &&
 		c.thinkWidth == width &&
 		c.thinkTheme == th.Name &&
 		c.thinkUnicode == th.Unicode &&
@@ -943,19 +948,40 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 		return c.thinkLines, c.thinkMeta
 	}
 	th.secrets = cur.secrets
-	shown, rest := capRendered(cur.text())
+	// A live thought is followed at its newest text and loses its head past the
+	// cap; a finished one is read from its start and loses its end.
+	text, start := cur.text(), 0
+	var shown, rest string
+	if cur.live {
+		if c.thinkEntry == cur && c.thinkSecrets == cur.secrets {
+			start = c.thinkStart
+		}
+		start = liveWindowStart(text, start)
+		shown = text[start:]
+	} else {
+		shown, rest = capRendered(text)
+	}
+	moved := c.thinkEntry == cur && c.thinkStart != start
+	heldRows := len(c.thinkLines)
 	textStyle := th.Muted().With(render.Italic)
 	if c.thinkEntry != cur ||
 		c.thinkSecrets != cur.secrets ||
 		c.thinkWidth != width ||
 		c.thinkTheme != th.Name ||
 		c.thinkUnicode != th.Unicode ||
+		moved ||
 		!strings.HasPrefix(shown, c.thinkPrefix) {
 		c.thinkPrefix = ""
 		c.thinkPrefixCount = 0
-		c.thinkMD = mdState{thought: true, plain: textStyle}
+		c.thinkMD = mdState{}
 		c.thinkLines = []render.Line{}
 		c.thinkMeta = []rowMeta{}
+		if start > 0 {
+			c.thinkMD = cur.fences.at(text, start)
+			c.thinkLines, c.thinkMeta = wrapTextMeta(earlierMarker(text[:start]), width, th.Subtle())
+			c.thinkPrefixCount = len(c.thinkLines)
+		}
+		c.thinkMD.thought, c.thinkMD.plain = true, textStyle
 	}
 	var lines []render.Line
 	var meta []rowMeta
@@ -996,12 +1022,29 @@ func (ins *Inspector) cachedThinkLinesWithMeta(cur *Entry, th Theme, width int) 
 		lines = append(lines, ol...)
 		meta = append(meta, om...)
 	}
+	if moved {
+		switch {
+		case !cur.live && ins.followThink:
+			// It settled while followed: stay at the end of what is drawn.
+			ins.scroll = len(lines)
+		case cur.live && !ins.followThink && c.thinkWidth == width:
+			// The head of the window went. Keep the rows the reader is on: what
+			// was drawn before is laid out from the new start to count them.
+			_, head := wrapTextMeta(earlierMarker(text[:start]), width, th.Subtle())
+			md := cur.fences.at(text, start)
+			md.thought, md.plain = true, textStyle
+			held, _, _ := md.blocksWithMeta([]render.Line{}, []rowMeta{}, text[start:max(start, min(c.thinkLen, len(text)))], th, width, false)
+			ins.scroll = max(ins.scroll-(heldRows-len(head)-len(held)), 0)
+		}
+	}
 	c.thinkEntry = cur
 	c.thinkSecrets = cur.secrets
 	c.thinkLen = textLen
 	c.thinkWidth = width
 	c.thinkTheme = th.Name
 	c.thinkUnicode = th.Unicode
+	c.thinkStart = start
+	c.thinkLive = cur.live
 	c.thinkLines = lines
 	c.thinkMeta = meta
 	return lines, meta
