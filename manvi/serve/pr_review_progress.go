@@ -31,7 +31,8 @@ const (
 	// PRReviewPhaseReviewing runs the reviewers. It is reported once when they
 	// start and once more as each of them finishes.
 	PRReviewPhaseReviewing PRReviewPhase = "reviewing"
-	// PRReviewPhasePlacing places the findings on the diff and merges repeats.
+	// PRReviewPhasePlacing places the findings on the diff, merges repeats and
+	// runs the opt-in second check of them.
 	PRReviewPhasePlacing PRReviewPhase = "placing"
 	// PRReviewPhaseSigning scrubs, builds and signs the review record, and runs
 	// the opt-in auto-fix after it.

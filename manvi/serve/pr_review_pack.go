@@ -28,12 +28,16 @@ const (
 	// never put in a reviewer prompt; it is named so the review says what it
 	// did not read.
 	PROmitSecretPath = "secret_path"
+	// PROmitGenerated is a file the merge base marks generated or vendored that
+	// did not fit the small share of the diff budget those files get. The mark
+	// says nothing about its contents, so it counts as unread like any other.
+	PROmitGenerated = "generated"
 )
 
 // PRFileOmission is one changed file the reviewers did not see in full.
 type PRFileOmission struct {
 	Path   string `json:"path"`
-	Reason string `json:"reason" contract:"enum=binary|deleted|lockfile|budget|truncated|unsafe_path|secret_path"`
+	Reason string `json:"reason" contract:"enum=binary|deleted|lockfile|budget|truncated|unsafe_path|secret_path|generated"`
 }
 
 // prLockfiles are generated files whose diff is churn a reviewer cannot judge
@@ -193,15 +197,20 @@ type prPack struct {
 // goes on with the rest. Only when no file fits at all is the first candidate
 // cut, at a hunk or line boundary, so a pull request of one file larger than
 // the budget is still reviewed; that file is reported as truncated.
-func packPRDiff(sections [][]prDiffFile, headings []string, weight map[string]int, budget int) prPack {
+//
+// Files in generated are chosen only after every other file, from every
+// section, and share maxPRGeneratedDiffBytes at most.
+func packPRDiff(sections [][]prDiffFile, headings []string, weight map[string]int, generated map[string]bool, budget int) prPack {
 	type candidate struct {
-		group int
-		file  prDiffFile
+		group     int
+		file      prDiffFile
+		generated bool
+		text      string // what is shown of the file; "" until it is chosen
 	}
 	var p prPack
 	var cands []candidate
 	for gi, files := range sections {
-		var keep []prDiffFile
+		var keep []candidate
 		for _, f := range files {
 			switch {
 			case f.deleted:
@@ -211,52 +220,81 @@ func packPRDiff(sections [][]prDiffFile, headings []string, weight map[string]in
 			case isPRLockfile(f.path):
 				p.omissions = append(p.omissions, PRFileOmission{Path: f.path, Reason: PROmitLockfile})
 			default:
-				keep = append(keep, f)
+				keep = append(keep, candidate{group: gi, file: f, generated: generated[f.path]})
 			}
 		}
-		slices.SortStableFunc(keep, func(a, b prDiffFile) int {
-			if c := cmp.Compare(weight[b.path], weight[a.path]); c != 0 {
+		slices.SortStableFunc(keep, func(a, b candidate) int {
+			if a.generated != b.generated {
+				if b.generated {
+					return -1
+				}
+				return 1
+			}
+			if c := cmp.Compare(weight[b.file.path], weight[a.file.path]); c != 0 {
 				return c
 			}
-			return cmp.Compare(len(a.text), len(b.text))
+			return cmp.Compare(len(a.file.text), len(b.file.text))
 		})
-		for _, f := range keep {
-			cands = append(cands, candidate{gi, f})
-		}
+		cands = append(cands, keep...)
 	}
 
-	var b strings.Builder
-	headed := make([]bool, len(sections))
-	heading := func(gi int) string {
+	heading := func(gi int, headed []bool) string {
 		if gi >= len(headings) || headed[gi] || headings[gi] == "" {
 			return ""
 		}
 		return "\n" + headings[gi] + "\n"
 	}
-	var skipped []candidate
-	for _, c := range cands {
-		head := heading(c.group)
-		if b.Len()+len(head)+len(c.file.text) > budget {
-			skipped = append(skipped, c)
-			continue
+	headed := make([]bool, len(sections))
+	used := 0
+	// choose takes what fits of one kind of file, within limit bytes of their
+	// own and what is left of the budget.
+	choose := func(wantGenerated bool, limit int, reason string) {
+		own := 0
+		// first is the first file that did not fit, and omitted where it is named.
+		first, omitted := -1, -1
+		for i := range cands {
+			c := &cands[i]
+			if c.generated != wantGenerated {
+				continue
+			}
+			head := heading(c.group, headed)
+			if own+len(c.file.text) > limit || used+len(head)+len(c.file.text) > budget {
+				if first < 0 {
+					first, omitted = i, len(p.omissions)
+				}
+				p.omissions = append(p.omissions, PRFileOmission{Path: c.file.path, Reason: reason})
+				continue
+			}
+			c.text = c.file.text
+			own += len(c.text)
+			used += len(head) + len(c.text)
+			headed[c.group] = true
+			p.shown = append(p.shown, c.file.path)
 		}
-		b.WriteString(head)
-		b.WriteString(c.file.text)
+		if first < 0 || len(p.shown) > 0 {
+			return
+		}
+		const note = "\n... (rest of this file not shown: it exceeds the review's diff budget)\n"
+		c := &cands[first]
+		head := heading(c.group, headed)
+		c.text = cutPRDiffFile(c.file.text, min(limit, budget-len(head))-len(note)) + note
+		used += len(head) + len(c.text)
 		headed[c.group] = true
 		p.shown = append(p.shown, c.file.path)
+		p.omissions[omitted].Reason = PROmitTruncated
 	}
-	for i, c := range skipped {
-		if i == 0 && len(p.shown) == 0 {
-			const note = "\n... (rest of this file not shown: it exceeds the review's diff budget)\n"
-			head := heading(c.group)
-			b.WriteString(head)
-			b.WriteString(cutPRDiffFile(c.file.text, budget-len(head)-len(note)))
-			b.WriteString(note)
-			p.shown = append(p.shown, c.file.path)
-			p.omissions = append(p.omissions, PRFileOmission{Path: c.file.path, Reason: PROmitTruncated})
+	choose(false, budget, PROmitBudget)
+	choose(true, maxPRGeneratedDiffBytes, PROmitGenerated)
+
+	var b strings.Builder
+	clear(headed)
+	for _, c := range cands {
+		if c.text == "" {
 			continue
 		}
-		p.omissions = append(p.omissions, PRFileOmission{Path: c.file.path, Reason: PROmitBudget})
+		b.WriteString(heading(c.group, headed))
+		b.WriteString(c.text)
+		headed[c.group] = true
 	}
 	p.text = b.String()
 	slices.Sort(p.shown)
@@ -309,13 +347,14 @@ func writePROmissionsSection(b *strings.Builder, omissions []PRFileOmission) {
 
 // prReviewIncomplete counts omissions that hid reviewable code: a file that
 // did not fit, was cut, has a path the review refuses, or was withheld as a
-// secret-bearing path. Binary files, lockfiles and deletions are named to the
-// reviewers and covered by the gate, and do not count.
+// secret-bearing path. A file marked generated counts too: the mark is on its
+// path, and new code can be put there. Binary files, lockfiles and deletions
+// are named to the reviewers and covered by the gate, and do not count.
 func prReviewIncomplete(omissions []PRFileOmission) int {
 	n := 0
 	for _, o := range omissions {
 		switch o.Reason {
-		case PROmitBudget, PROmitTruncated, PROmitUnsafePath, PROmitSecretPath:
+		case PROmitBudget, PROmitTruncated, PROmitUnsafePath, PROmitSecretPath, PROmitGenerated:
 			n++
 		}
 	}

@@ -447,6 +447,9 @@ func prSkeletons(ctx context.Context, b prReviewBlaster, want *mapclient.Status,
 	part := PRDevMapContextPart{Status: PRDevMapImpactUsed, Files: len(files)}
 	if len(files) == 0 {
 		part.Reason = "every reviewable file was shown in full"
+		if slices.ContainsFunc(omitted, func(o PRFileOmission) bool { return o.Reason == PROmitGenerated }) {
+			part.Reason = "only files marked generated were left out, and those are not outlined"
+		}
 		return part, nil
 	}
 	var out []prSkeleton

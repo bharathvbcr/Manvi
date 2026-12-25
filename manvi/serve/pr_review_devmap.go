@@ -92,8 +92,9 @@ type PRDevMapImpact struct {
 	// CoverageGaps records explicit honesty notices (low-confidence callers,
 	// truncated/degraded/mismatched callees, etc.).
 	CoverageGaps []string `json:"coverage_gaps,omitempty"`
-	// Refreshed is true when the per-worktree DevMap index trailed headSHA and
-	// was refreshed via devmap seed / build --seed-from / build before blast.
+	// Refreshed is true when the per-worktree DevMap index was missing or
+	// trailed headSHA and was brought to it via devmap seed / build
+	// --seed-from / build before blast.
 	Refreshed bool `json:"refreshed,omitempty"`
 	// DeeperImpacted counts symbols at distance 2 and beyond, which are not
 	// named in the prompt.
@@ -125,9 +126,9 @@ type prReviewDepsClient interface {
 var _ prReviewDepsClient = (*PooledDevmap)(nil)
 
 // prReviewIndexRefresher is the optional per-worktree index refresh capability
-// used when the stored index head trails the reviewed head. It never copies
-// another worktree's devmap.sqlite directly; it invokes devmap seed,
-// devmap build --seed-from, or devmap build.
+// used when the stored index is missing or its head trails the reviewed head.
+// It never copies another worktree's devmap.sqlite directly; it invokes devmap
+// seed, devmap build --seed-from, or devmap build.
 type prReviewIndexRefresher interface {
 	Seed(context.Context, mapclient.SeedOptions) (*mapclient.SeedReport, error)
 	Build(context.Context, time.Duration) (*mapclient.BuildReport, error)
@@ -252,10 +253,21 @@ type prImpactView struct {
 }
 
 // prImpactRunner runs blast for one review. since is the revision the
-// reviewed diff starts from.
+// reviewed diff starts from. It is not safe for concurrent use.
 type prImpactRunner func(ctx context.Context, since string) prImpactView
 
 func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh bool) prImpactRunner {
+	// A review asks more than once, from different commits, and building the
+	// index can take the whole prIndexRefreshTimeout. It is tried once for all of
+	// them, and a failure is their answer too.
+	var tried bool
+	var triedErr error
+	refreshOnce := func(ctx context.Context, r prReviewIndexRefresher) error {
+		if !tried {
+			tried, triedErr = true, refreshPRWorktreeIndex(ctx, r, root)
+		}
+		return triedErr
+	}
 	return func(ctx context.Context, since string) prImpactView {
 		notAvailable := func(status, reason string) prImpactView {
 			return prImpactView{report: PRDevMapImpact{Status: status, Reason: truncateReviewText(reason, maxPRImpactReasonBytes), Since: since}}
@@ -273,8 +285,23 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 			return notAvailable(PRDevMapImpactFailed, "blast query: "+err.Error())
 		}
 		res, err := blaster.Extended(ctx, q)
+		built := false
 		if err != nil {
-			return notAvailable(PRDevMapImpactFailed, err.Error())
+			// A checkout nobody has indexed has no answer to be stale, so the
+			// refresh below is never reached for it. It is built here instead,
+			// under the same opt-in.
+			refresher, canRefresh := client.(prReviewIndexRefresher)
+			if !allowRefresh || !canRefresh || !devmapext.IsIndexNotReady(err) {
+				return notAvailable(PRDevMapImpactFailed, err.Error())
+			}
+			if buildErr := refreshOnce(ctx, refresher); buildErr != nil {
+				return notAvailable(PRDevMapImpactFailed, fmt.Sprintf("building the missing index failed: %s; the first query failed with: %v", truncateReviewText(buildErr.Error(), maxPRImpactReasonBytes/2), err))
+			}
+			built = true
+			firstErr := err
+			if res, err = blaster.Extended(ctx, q); err != nil {
+				return notAvailable(PRDevMapImpactFailed, fmt.Sprintf("the query failed again after the missing index was built: %s; first: %v", truncateReviewText(err.Error(), maxPRImpactReasonBytes/2), firstErr))
+			}
 		}
 		rep, repoRoot, err := parsePRBlast(res.Data)
 		if err != nil {
@@ -291,10 +318,11 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 		// refresh_devmap_index and is bounded by prIndexRefreshTimeout.
 		indexed := rep.Head()
 		view.report.IndexedHead = indexed
+		view.report.Refreshed = built && indexed == headSHA
 		if indexed != headSHA {
-			if allowRefresh {
+			if allowRefresh && !built {
 				if refresher, ok := client.(prReviewIndexRefresher); ok {
-					if refreshErr := refreshPRWorktreeIndex(ctx, refresher, root); refreshErr == nil {
+					if refreshErr := refreshOnce(ctx, refresher); refreshErr == nil {
 						if retryRes, retryErr := blaster.Extended(ctx, q); retryErr == nil {
 							if retryRep, retryRoot, parseErr := parsePRBlast(retryRes.Data); parseErr == nil {
 								res, rep, repoRoot = retryRes, retryRep, retryRoot

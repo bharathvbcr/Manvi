@@ -62,8 +62,7 @@ func newFitCase(t *testing.T) *fitCase {
 
 func fitPersonas() ([]PRReviewPersona, []PRReviewerAllowance) {
 	limit := prReviewOutputTokens(bedrock.DefaultModel, 0)
-	var ps []PRReviewPersona
-	var as []PRReviewerAllowance
+	ps, as := []PRReviewPersona{}, []PRReviewerAllowance{}
 	for _, id := range []string{"one", "two"} {
 		ps = append(ps, PRReviewPersona{ID: id, Persona: id, SystemPrompt: "review", Model: bedrock.DefaultModel, MaxTokens: limit, InferenceTier: llm.ServiceTierFlex})
 		as = append(as, PRReviewerAllowance{PersonaID: id, MaxTokens: limit})
@@ -285,7 +284,7 @@ func TestLoweredStepsBindTheReviewerAndAreRecorded(t *testing.T) {
 		var (
 			mu      sync.Mutex
 			calls   = map[string]int{}
-			prompts []string
+			prompts = []string{}
 		)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var payload recordedBedrockCall
@@ -342,7 +341,7 @@ func TestLoweredStepsBindTheReviewerAndAreRecorded(t *testing.T) {
 	}
 
 	res, calls, prompts := run(50_000_000_000)
-	if calls["loop"] != 6 || strings.Contains(res.ReviewRecord.Isolation.Detail, "lowered") || strings.Contains(prompts[0], "Reply limit") {
+	if calls["loop"] != 6 || strings.Contains(res.ReviewRecord.Isolation.Detail, "lowered") || strings.Contains(strings.Join(prompts, ""), "Reply limit") {
 		t.Fatalf("generous review: %d looping calls, detail %q; want 6 and no word of a lower limit", calls["loop"], res.ReviewRecord.Isolation.Detail)
 	}
 

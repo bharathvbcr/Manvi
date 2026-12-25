@@ -586,6 +586,10 @@ func (w *Worker) ExecuteJob(ctx context.Context, job ReviewJob) ReviewCompletion
 	defer cancel()
 
 	params := BuildPRReviewParams(job, checkoutPath)
+	// Building the DevMap index writes into the checkout, so it is asked for
+	// only in one this worker prepared. Without a preparer the path came from
+	// the relay, and a build would write into a directory the relay chose.
+	params.RefreshDevMapIndex = w.cfg.PrepareCheckout != nil
 	res, reviewErr := w.cfg.Module.RunPRReview(reviewCtx, params)
 	if reviewErr != nil {
 		comp.Error = reviewErr.Message
