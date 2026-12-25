@@ -442,7 +442,8 @@ type PRReviewDeps struct {
 	// RedactScrubber optionally overrides the DevCouncil egress scrubber
 	// constructed for a review run.
 	RedactScrubber *dcredact.Scrubber
-	// Devmap returns a DevmapClient for a validated worktree root.
+	// Devmap returns a DevmapClient for a validated worktree root. A review
+	// calls the client from several goroutines at once.
 	Devmap func(worktree string) DevmapClient
 	// NewVerifier builds a PathChecker for auto-fix verification.
 	// Nil uses devcouncil.NewPathVerifier.
@@ -477,12 +478,18 @@ type PRReviewDeps struct {
 	AllowVerificationExec bool
 	// MaxReviewerSteps bounds the number of agent.Loop steps per reviewer
 	// persona. Zero defaults to 6 when read-only tools are available (1 when
-	// no tools are registered).
+	// no tools are registered). A tight budget lowers it, never below 2.
 	MaxReviewerSteps int
 	// LappiTriage optionally provides a Lappi-PR first-pass triage client
 	// (satisfied by *lappi.Client). When nil, Lappi-PR is reported as not_run
 	// and full multi-persona review executes.
 	LappiTriage PRLappiTriager
+	// OnProgress is optionally told as the review enters each phase and as each
+	// reviewer finishes. It only observes: calls come one at a time and in order
+	// from a goroutine of their own, a panic in it is dropped, and one that
+	// blocks costs the review at most prProgressDrain, at the end. A call still
+	// running then may outlive RunPRReview.
+	OnProgress func(PRReviewProgress)
 }
 
 // PRReviewModule exposes host-plane multi-persona PR review (`work.review.pr`)
@@ -637,6 +644,10 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	progress := newPRProgressEmitter(m.Deps.OnProgress)
+	defer progress.close()
+	progress.enter(PRReviewPhaseScope)
+
 	// A caller-named subject is signed into the record as the content that
 	// was reviewed, so it is recomputed from the checkout, never taken on
 	// trust: the checkout must be the reviewed head with no tracked edit, and
@@ -714,6 +725,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("compute review diff scope: %v", err)}
 	}
 
+	if !params.DisableDevCouncil {
+		progress.enter(PRReviewPhaseGate)
+	}
 	// DevCouncil's deterministic gate over the whole pull request. It reuses
 	// the blast the review measured when that started at the merge base; an
 	// incremental review measured from the last reviewed commit, so the gate
@@ -794,6 +808,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	// verification checks. Fast-pass and local-only routes never execute
 	// LLM egress consent, persona/budget setup, LLM-only DevMap queries,
 	// learnings loading, or rubric resolution.
+	if triagePolicy.Mode != PRTriageModeOff {
+		progress.enter(PRReviewPhaseTriage)
+	}
 	triageRouter := NewPRTriageRouter(triagePolicy, m.Deps.LappiTriage)
 	triageDecision, triageErr := triageRouter.Route(runCtx, PRTriageInput{
 		Params:       params,
@@ -972,6 +989,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			return nil
 		},
 		BuildPRContext: func() {
+			progress.enterContext(len(personas))
 			prContext = m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
 		},
 		LoadLearnings: func() {
@@ -1120,21 +1138,26 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		// The diff is cut, before any reviewer runs, to what every reviewer's
 		// max-steps reservation fits within its share of the ceiling: a review the
 		// ceiling cannot cover in full reviews part of the change and names the
-		// rest, rather than being refused after the first reservation fails.
+		// rest, rather than being refused after the first reservation fails. Each
+		// reviewer's step allowance is lowered before any of that.
+		steps := newPRReviewerSteps(maxSteps)
+		prompt := func(p PRReviewPersona, s prDiffScope, c prContextView, steps prReviewerSteps) string {
+			return buildIsolatedPersonaPromptWithVerification(p, rubric, params, s, gate, coverage, verification, c, prIntent) + steps.promptNote()
+		}
 		if meteredProvider != nil {
 			var fitErr *Error
-			diffScope, prContext, fitErr = m.fitPRReviewToBudget(runCtx, ledger, meteredProvider, params.BudgetEnvelope.MaxSpendNanoUSD,
-				maxSteps, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent, root)
+			diffScope, prContext, steps, fitErr = m.fitPRReviewToBudget(runCtx, ledger, meteredProvider, params.BudgetEnvelope.MaxSpendNanoUSD,
+				steps, personas, allowances, prompt, diffScope, prContext)
 			if fitErr != nil {
 				return zero, fitErr
 			}
-			diffScope, prContext, fitErr = m.fitPRReviewToKnownContextWindows(baseProvider, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent)
+			diffScope, prContext, fitErr = m.fitPRReviewToKnownContextWindows(baseProvider, steps, personas, allowances, prompt, diffScope, prContext)
 			if fitErr != nil {
 				return zero, fitErr
 			}
 		} else {
 			var fitErr *Error
-			diffScope, prContext, fitErr = m.fitPRReviewToContextWindow(baseProvider, personas, allowances, rubric, params, diffScope, gate, prContext, prIntent)
+			diffScope, prContext, fitErr = m.fitPRReviewToContextWindow(baseProvider, steps, personas, allowances, prompt, diffScope, prContext)
 			if fitErr != nil {
 				return zero, fitErr
 			}
@@ -1164,10 +1187,11 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		}
 		defer reviewerEgress.cleanup()
 		// The isolation claim in the signed record is judged from what reached
-		// the provider, attributed per reviewer session and bounded by maxSteps.
+		// the provider, attributed per reviewer session and bounded by the steps granted.
 		probe := newIsolationRecorder(len(personas))
 		// Every reviewer is asked at once through Manvi's agent.Loop, each with
 		// its own fresh armed session.Log and strictly read-only tool registry.
+		progress.enter(PRReviewPhaseReviewing)
 		var wg sync.WaitGroup
 		for i, persona := range personas {
 			var contextWindow int
@@ -1175,12 +1199,13 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				contextWindow = c.ContextWindow
 			}
 			wg.Go(func() {
-				userPrompt := buildIsolatedPersonaPromptWithVerification(persona, rubric, params, diffScope, gate, coverage, verification, prContext, prIntent)
-				req := prReviewRequest(persona, userPrompt)
-				outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, params.HeadSHA, taskID, sessionIDs[i], probe.forReviewer(i, persona.ID, sessionIDs[i], reviewerEgress.providers[i]), persona, req, contextWindow, timeout, maxSteps, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
+				req := prReviewRequest(persona, prompt(persona, diffScope, prContext, steps))
+				outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, params.HeadSHA, taskID, sessionIDs[i], probe.forReviewer(i, persona.ID, sessionIDs[i], reviewerEgress.providers[i]), persona, req, contextWindow, timeout, steps.granted, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
+				progress.reviewerFinished(len(outcomes[i].findings))
 			})
 		}
 		wg.Wait()
+		progress.enter(PRReviewPhasePlacing)
 
 		// Assemble dc.ReviewRecord, deduplicated findings, and inline comments.
 		reviewerRuns = make([]dc.ReviewerRun, 0, len(outcomes))
@@ -1286,6 +1311,16 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 						dupIdx = idx
 						break
 					}
+				}
+				// Another reviewer's report on the very line this one quotes,
+				// under another name for the same category, is the same finding.
+				// The name is looser evidence than an equal category, so the
+				// line has to be the resolved one, not merely near it.
+				if dupIdx < 0 && anchored {
+					dupIdx = slices.IndexFunc(recorded, func(e recordedFinding) bool {
+						return e.anchored && e.path == path && e.line == f.Line &&
+							cleanPersona != "" && !slices.Contains(e.personas, cleanPersona) && prSameCategory(e.category, normCategory)
+					})
 				}
 				if dupIdx >= 0 {
 					e := &recorded[dupIdx]
@@ -1394,13 +1429,16 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		if prContext.learnings != nil {
 			isoDetail += fmt.Sprintf(" Learnings: %s (sha256:%s).", prContext.learnings.Summary.Path, prContext.learnings.Summary.SHA256)
 		}
-		if ok, why := isolationHeld(probe.recordsByReviewer(), personas, sessionIDs, maxSteps); !ok {
+		if ok, why := isolationHeld(probe.recordsByReviewer(), personas, sessionIDs, steps.granted); !ok {
 			isoProbe = dc.IsolationFailed
-			isoDetail = "Isolation invariant check failed: " + why
+			isoDetail = "Isolation invariant check failed: " + why + "."
 		}
+		isoDetail += steps.recordNote()
 
 		finalizeLappiMissRate(&lappiFP, len(recordFindings))
 	}
+
+	progress.enterSigning(len(recordFindings))
 
 	// Scrub all finding and inline comment egress fields fail-closed BEFORE
 	// building, Ed25519-signing, or persisting dc.ReviewRecord so signatures

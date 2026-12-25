@@ -62,6 +62,10 @@ Flags:
   --json                     Emit serve.PRReviewResult as JSON on stdout
   -h, --help                 Show this help
 
+Environment:
+  MANVI_REVIEW_PROGRESS_FILE  Absolute path of a file outside the checkout to append
+                              progress to, one JSON object per line (phase and counts)
+
 Exit codes:
   0   no_concerns_found
   10  changes_required
@@ -414,6 +418,11 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 			MaxSpendNanoUSD: spendCeiling,
 			LedgerPath:      strings.TrimSpace(ledgerPath),
 		},
+	}
+
+	if progress := openReviewProgressFromEnv(absCheckout, notes); progress != nil {
+		defer progress.close()
+		mod.Deps.OnProgress = progress.write
 	}
 
 	res, rpcErr := mod.RunPRReview(runCtx, params)
