@@ -90,7 +90,8 @@ func Project(e session.Event) []Event {
 		return nil
 
 	case session.AssistantMessage:
-		// The chunks already rendered model replies, and harness-origin
+		// The chunks already rendered model replies (a log read back from the
+		// store has none, and its reader draws this message), and harness-origin
 		// assistant placeholders exist only to preserve alternating roles in
 		// the durable history (session.MalformedToolCall and the follow-up
 		// OriginHarness UserMessage already report the malformed call).

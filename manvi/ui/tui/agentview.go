@@ -107,6 +107,36 @@ type AgentView struct {
 	// forceStopped is set once the operator force-stops a turn, until the next
 	// one starts: what still arrives from it is not live.
 	forceStopped bool
+
+	// held are notices from outside the turn that came while it ran. An entry
+	// put in then would end the reply being streamed and start a second one, so
+	// they are added when the turn is over.
+	held []heldNotice
+}
+
+// heldNotice is a notice waiting for the turn to end. own says it is about this
+// view's session, and so is of no use to another.
+type heldNotice struct {
+	event ui.Event
+	own   bool
+}
+
+// note adds a notice from outside the turn, once no turn is running.
+func (v *AgentView) note(ev ui.Event, own bool) {
+	if v.Status.Busy {
+		v.held = append(v.held, heldNotice{event: ev, own: own})
+		return
+	}
+	v.Apply(ev)
+}
+
+// applyHeld adds the notices that waited for the turn to end.
+func (v *AgentView) applyHeld() {
+	held := v.held
+	v.held = nil
+	for _, n := range held {
+		v.Apply(n.event)
+	}
 }
 
 // compactionWaitGrace suppresses stall warnings during local KV cache
@@ -395,6 +425,7 @@ func (v *AgentView) Apply(ev ui.Event) {
 	if ev.GrantID != "" {
 		v.Status.Grants++
 	}
+	v.Status.Grants += ev.EarlierGrants
 	for _, d := range ev.Degraded {
 		v.Status.Degraded = addDegraded(v.Status.Degraded, d)
 	}

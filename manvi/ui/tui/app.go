@@ -878,6 +878,7 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	} else if v.Scroll != nil {
 		v.Scroll.settleLast()
 	}
+	v.applyHeld()
 	switch {
 	case t.Err != nil:
 		v.outcome = outcomeFailed
@@ -992,7 +993,8 @@ func (a *App) announceScheduleEnd(s DaemonSessionSummary) {
 		what += " \"" + render.TruncateWidth(p, 60, "…") + "\""
 	}
 	v := a.viewByID(s.ViewID)
-	if v == nil {
+	own := v != nil
+	if !own {
 		what += " of session " + render.TruncateWidth(s.SessionID, 12, "")
 		v = a.Current()
 	}
@@ -1016,7 +1018,7 @@ func (a *App) announceScheduleEnd(s DaemonSessionSummary) {
 	}
 	a.setNotice(text, kind)
 	if v != nil {
-		v.Apply(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: text})
+		v.note(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: text}, own)
 	}
 }
 
@@ -1260,6 +1262,7 @@ func (a *App) cancel() []Effect {
 			v.SetBusy(false, "")
 			v.outcome = outcomeNone
 			v.forceStopped = true
+			v.applyHeld()
 			v.Apply(ui.Event{
 				Kind: ui.KindNotice,
 				At:   time.Now().UTC(),
@@ -1412,6 +1415,13 @@ func (a *App) removeSession(id string) []Effect {
 			a.setActive(a.active - 1)
 		case a.active >= len(a.views):
 			a.setActive(len(a.views) - 1)
+		}
+		if next := a.Current(); next != nil {
+			for _, n := range v.held {
+				if !n.own {
+					next.note(n.event, false)
+				}
+			}
 		}
 		a.dashboard.Clamp(len(a.views))
 		a.dashboard.Invalidate()

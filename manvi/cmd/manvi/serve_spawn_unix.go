@@ -8,13 +8,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
 // spawnDetachedServeDaemon launches `manvi serve --listen <socketPath>` in its
-// own session (Setsid: true) so it outlives the TUI terminal process. exe is the
+// own session (Setsid: true) so the terminal closing does not reach it, and
+// notes its pid so the exit sweep does not either: it outlives the TUI. exe is the
 // binary to start, or "" for this one. Its stderr goes to logPath, emptied first,
 // so a daemon that refuses to start leaves its reason behind.
 func spawnDetachedServeDaemon(ctx context.Context, exe, socketPath, logPath string) error {
@@ -49,8 +51,37 @@ func spawnDetachedServeDaemon(ctx context.Context, exe, socketPath, logPath stri
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start manvi serve daemon: %w", err)
 	}
+	serveDaemons.add(cmd.Process.Pid)
 	_ = cmd.Process.Release()
 	return nil
+}
+
+// serveDaemons are the daemons this process started. They are its children, and
+// the only ones the exit sweep must leave: see endLeftoverChildren.
+var serveDaemons daemonPids
+
+// daemonPids is a set of pids of children nobody waits for. That is what makes a
+// bare pid enough to know one by: a child that exits unwaited stays a zombie and
+// keeps its pid for as long as this process lives, so the kernel cannot give the
+// number to anything else. Whoever adds a Wait for one must remove it here first.
+type daemonPids struct {
+	mu   sync.Mutex
+	pids map[int]bool
+}
+
+func (d *daemonPids) add(pid int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pids == nil {
+		d.pids = map[int]bool{}
+	}
+	d.pids[pid] = true
+}
+
+func (d *daemonPids) has(pid int) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.pids[pid]
 }
 
 // openDaemonLog opens the daemon's log empty and private to this user. It never

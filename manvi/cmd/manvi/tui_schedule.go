@@ -605,7 +605,8 @@ func parseScheduleWhen(raw string, now time.Time) (time.Time, error) {
 		return t, nil
 	}
 	for _, layout := range []string{"2006-01-02T15:04", "2006-01-02 15:04"} {
-		if t, err := time.ParseInLocation(layout, s, now.Location()); err == nil {
+		if d, err := time.Parse(layout, s); err == nil {
+			t := wallTime(d.Year(), d.Month(), d.Day(), d.Hour(), d.Minute(), now.Location())
 			if !t.After(now) {
 				return time.Time{}, fmt.Errorf("scheduled time %s is in the past", s)
 			}
@@ -613,15 +614,28 @@ func parseScheduleWhen(raw string, now time.Time) (time.Time, error) {
 		}
 	}
 	for _, layout := range []string{"15:04", "3pm", "3:04pm"} {
-		hm, err := time.ParseInLocation(layout, strings.ToLower(s), now.Location())
+		hm, err := time.Parse(layout, strings.ToLower(s))
 		if err != nil {
 			continue
 		}
-		candidate := time.Date(now.Year(), now.Month(), now.Day(), hm.Hour(), hm.Minute(), 0, 0, now.Location())
+		candidate := wallTime(now.Year(), now.Month(), now.Day(), hm.Hour(), hm.Minute(), now.Location())
 		if !candidate.After(now) {
-			candidate = candidate.AddDate(0, 0, 1)
+			candidate = wallTime(now.Year(), now.Month(), now.Day()+1, hm.Hour(), hm.Minute(), now.Location())
 		}
 		return candidate, nil
 	}
 	return time.Time{}, fmt.Errorf("invalid schedule time %q: use a delay like 30m, 2h or 1d, a time like 14:30 or 5pm, or a date and time like 2026-12-26 09:00 (or RFC3339)", s)
+}
+
+// wallTime is the moment a clock in loc reads the given time on the given day.
+// A reading the clocks skip when they go forward is as far past the jump as it
+// was meant to be past the hour that is missing: time.Date may answer with one
+// before the jump, which is earlier than what was asked for.
+func wallTime(year int, month time.Month, day, hour, minute int, loc *time.Location) time.Time {
+	t := time.Date(year, month, day, hour, minute, 0, 0, loc)
+	reads := time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, time.UTC)
+	if short := time.Date(year, month, day, hour, minute, 0, 0, time.UTC).Sub(reads); short > 0 {
+		return t.Add(short)
+	}
+	return t
 }
