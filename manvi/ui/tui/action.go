@@ -335,6 +335,9 @@ type FileReadResult struct {
 	Content string
 	// Size is the total file size in bytes.
 	Size int64
+	// Read is how many bytes of the file Content was made from. It differs from
+	// the length of Content where that was converted. Zero means not stated.
+	Read int64
 	// Truncated reports whether Content was capped below Size.
 	Truncated bool
 	// Binary reports whether the file contains NUL bytes or non-UTF-8 binary

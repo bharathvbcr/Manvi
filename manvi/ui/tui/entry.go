@@ -80,7 +80,6 @@ type Entry struct {
 	cacheGraphics  render.GraphicsProtocol
 	cacheWorkspace string
 	cacheLines     []render.Line
-	imageSpans     []entryImageSpan
 	cacheMeta      []rowMeta
 
 	// stream keeps a growing reply's finished rows, so a delta re-renders the
@@ -451,11 +450,7 @@ func (e *Entry) linesAt(th Theme, width int) []render.Line {
 		e.cacheGraphics == th.Graphics && e.cacheWorkspace == th.WorkspaceRoot {
 		return e.cacheLines
 	}
-	// The placements belong with the lines in the cache slot.
-	spans := e.imageSpans
-	lines, _ := e.buildWithMeta(th, width)
-	e.imageSpans = spans
-	return lines
+	return e.build(th, width)
 }
 
 // Invalidate drops the cached rendering, for an entry whose body grew.
@@ -527,7 +522,6 @@ func (e *Entry) build(th Theme, width int) []render.Line {
 }
 
 func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
-	e.imageSpans = nil
 	th.secrets = e.secrets
 	g := th.Glyphs()
 	ev := e.Event
@@ -675,14 +669,10 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 			addWrapped(omittedMarker(rest), th.Subtle())
 		}
 		for _, img := range ev.Images {
-			baseRow := len(out)
 			imgLines, span := renderImageAttachment(img, th, body, e.Folded)
-			for _, l := range imgLines {
-				add(l)
-			}
-			if span != nil {
-				span.StartRow += baseRow
-				e.imageSpans = append(e.imageSpans, *span)
+			for i, l := range imgLines {
+				out = append(out, l)
+				meta = append(meta, imageRowMeta(span, i, 0))
 			}
 		}
 
@@ -854,16 +844,10 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 				}
 			}
 			for _, img := range ev.Images {
-				baseRow := len(out)
 				imgLines, span := renderImageAttachment(img, th, inner, false)
-				for _, l := range imgLines {
+				for i, l := range imgLines {
 					out = append(out, quote(l))
-					meta = append(meta, rowMeta{chromeCols: quoteChrome})
-				}
-				if span != nil {
-					span.StartRow += baseRow
-					span.Col = quoteChrome
-					e.imageSpans = append(e.imageSpans, *span)
+					meta = append(meta, imageRowMeta(span, i, quoteChrome))
 				}
 			}
 		}
@@ -970,15 +954,6 @@ func (e *Entry) buildWithMeta(th Theme, width int) ([]render.Line, []rowMeta) {
 	for i := ready; i < len(out); i++ {
 		out[i] = e.finishRow(th, g, body, i, out[i])
 		meta[i].chromeCols += gutter
-	}
-	if th.Graphics != render.GraphicsNone {
-		for i, m := range meta {
-			if m.image != nil {
-				span := *m.image
-				span.StartRow, span.Col = i, m.chromeCols-gutter
-				e.imageSpans = append(e.imageSpans, span)
-			}
-		}
 	}
 	return out, meta
 }

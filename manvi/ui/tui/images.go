@@ -17,12 +17,11 @@ const (
 	imagePreviewMaxRows = 14
 )
 
-// entryImageSpan records the row span within an Entry's rendered lines where a
-// native graphics placement can be anchored when fully visible in the viewport.
+// entryImageSpan is a picture among the rows of its attachment, which a native
+// graphics placement can cover when they are all in the viewport. StartRow is
+// the first of them, past the header.
 type entryImageSpan struct {
-	StartRow int
-	// Col is the column the picture starts at, past the transcript's gutter.
-	Col        int
+	StartRow   int
 	ID         uint32
 	Cols       int
 	Rows       int
@@ -154,6 +153,16 @@ func renderImageWithin(att ui.ImageAttachment, th Theme, bodyWidth, maxCols, max
 	// Half-block fallback (or metadata-only in NoColor / non-Unicode mode).
 	out = append(out, hb...)
 	return out, nil
+}
+
+// imageRowMeta is the metadata of row i of an attachment's rows, set in by
+// chrome columns: the picture is named on the row it starts at.
+func imageRowMeta(span *entryImageSpan, i, chrome int) rowMeta {
+	m := rowMeta{chromeCols: chrome}
+	if span != nil && i == span.StartRow {
+		m.image = span
+	}
+	return m
 }
 
 // extractLocalMarkdownImages scans a single markdown line for `![alt](target)`

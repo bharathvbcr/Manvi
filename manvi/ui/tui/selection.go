@@ -25,8 +25,8 @@ type rowMeta struct {
 	// (transcript gutter, vertical rules, blockquote bars, diff line numbers,
 	// list hanging indent, etc.).
 	chromeCols int
-	// image is the picture a reply shows from this row down, on the first of
-	// its rows. chromeCols is then the column it starts at.
+	// image is the picture shown from this row down, on the first of its rows.
+	// chromeCols is then the column it starts at.
 	image *entryImageSpan
 	// chrome marks a row that is a label and holds no source text, such as a
 	// code block's language. A selection that also covers source leaves it out.

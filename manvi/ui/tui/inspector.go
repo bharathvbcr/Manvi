@@ -1100,12 +1100,14 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 		if repeated(e) {
 			continue
 		}
-		row := summary(e, r.W-2)
+		lead := e.marker(th.Glyphs()) + " "
+		room := r.W - render.StringWidth(lead)
+		row := summary(e, room)
 		switch e.Event.Kind {
 		case ui.KindToolResult:
 			head := e.resultHead(th)
 			if len(head) > 0 {
-				row = e.outcomeRow(head, e.text(), th, r.W-2, th.Muted())
+				row = e.outcomeRow(head, e.text(), th, room, th.Muted())
 			}
 		case ui.KindToolStart:
 			state := callRunning
@@ -1118,8 +1120,7 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 			}
 			row = callLine(e.Event, th, state)
 		}
-		mark := e.marker(th.Glyphs())
-		lines = append(lines, render.Styled(mark+" ", th.Status(e.Status())).Concat(row).Truncate(r.W))
+		lines = append(lines, render.Styled(lead, th.Status(e.Status())).Concat(row).Truncate(r.W))
 	}
 
 	type agentRow struct {
@@ -1207,8 +1208,9 @@ func (ins *Inspector) drawStepsTab(b *render.Buffer, r render.Rect, th Theme, en
 				if repeated(ce) {
 					continue
 				}
-				sub := summary(ce, r.W-4)
-				lines = append(lines, render.Styled("  "+ce.marker(g)+" ", th.Status(ce.Status())).Concat(sub).Truncate(r.W))
+				lead := "  " + ce.marker(g) + " "
+				sub := summary(ce, r.W-render.StringWidth(lead))
+				lines = append(lines, render.Styled(lead, th.Status(ce.Status())).Concat(sub).Truncate(r.W))
 			}
 		}
 	}

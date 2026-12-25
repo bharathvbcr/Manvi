@@ -1581,16 +1581,20 @@ func (h *harnessHost) ReadWorkspaceFile(reqPath string, maxBytes int64) (tui.Fil
 	}
 
 	displayPath := filepath.ToSlash(rel)
-	if tui.IsBinarySample(data, truncated) {
+	binary := tui.IsBinarySample(data, truncated)
+	if binary || !tui.IsUTF8(data, truncated) {
 		if text, ok := tui.DecodeLatin1(data); ok {
 			return tui.FileReadResult{
 				Path:      displayPath,
 				Content:   text,
 				Size:      totalSize,
+				Read:      int64(len(data)),
 				Truncated: truncated,
 				Encoding:  "Latin-1",
 			}, nil
 		}
+	}
+	if binary {
 		res := tui.FileReadResult{
 			Path:   displayPath,
 			Size:   totalSize,
@@ -1610,6 +1614,7 @@ func (h *harnessHost) ReadWorkspaceFile(reqPath string, maxBytes int64) (tui.Fil
 		Path:      displayPath,
 		Content:   string(data),
 		Size:      totalSize,
+		Read:      int64(len(data)),
 		Truncated: truncated,
 	}, nil
 }
@@ -1681,6 +1686,7 @@ func (h *harnessHost) ReadArtifact(name string, maxBytes int64) (tui.FileReadRes
 		Path:         art.Name,
 		Content:      string(raw),
 		Size:         totalSize,
+		Read:         int64(len(raw)),
 		Truncated:    truncated,
 		IsArtifact:   true,
 		ArtifactMeta: meta,

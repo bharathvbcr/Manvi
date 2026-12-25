@@ -1,8 +1,6 @@
 package tui
 
 import (
-	"maps"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -236,6 +234,8 @@ type rowRef struct {
 	// rowMeta.
 	chrome bool
 	split  *splitMeta
+	// image is the picture that starts on this row; see rowMeta.
+	image *entryImageSpan
 }
 
 // layoutSlot is the flattened row index at one width and theme.
@@ -1091,6 +1091,7 @@ func (s *Scrollback) rows(th Theme, width int) []rowRef {
 					chromeCols:    m.chromeCols,
 					chrome:        m.chrome,
 					split:         m.split,
+					image:         m.image,
 				})
 			}
 		}
@@ -2225,10 +2226,7 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			start = 0
 		}
 	}
-	// Track the first screen row of each visible entry so native graphics
-	// placements (Kitty/iTerm2) can be anchored strictly inside body.
-	entryStartScreenY := map[int]int{}
-	entryStartRowOffset := map[int]int{}
+	native := th.Graphics != render.GraphicsNone && th.Profile != render.NoColor
 	for i := start; i < len(rows) && row < r.H; i++ {
 		if rows[i].gap {
 			// Blank, and left out of the selection and search tints: a
@@ -2239,16 +2237,6 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 		}
 		line := rows[i].line
 		y := body.Y + row
-		if rows[i].capsuleStart < 0 {
-			if _, seen := entryStartScreenY[rows[i].entry]; !seen {
-				offset := 0
-				for j := i - 1; j >= 0 && rows[j].entry == rows[i].entry && !rows[j].gap && rows[j].capsuleStart < 0; j-- {
-					offset++
-				}
-				entryStartScreenY[rows[i].entry] = y
-				entryStartRowOffset[rows[i].entry] = offset
-			}
-		}
 		line.Truncate(body.W).Draw(b, body.X, y)
 		if s.searchQuery != "" && s.isMatch(rows[i].entry) && rows[i].capsuleStart < 0 && !s.rowSelected(rows[i]) {
 			// A lighter wash of the selection's own colour for the other
@@ -2274,42 +2262,26 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			band := render.Rect{X: body.X + c0, Y: y, W: c1 - c0 + 1, H: 1}
 			th.HighlightDragSpan(b, band)
 		}
-		row++
-	}
-
-	if th.Graphics != render.GraphicsNone && th.Profile != render.NoColor {
-		// In entry order, so the same frame always emits the same bytes.
-		for _, eIdx := range slices.Sorted(maps.Keys(entryStartScreenY)) {
-			firstY := entryStartScreenY[eIdx]
-			if eIdx < 0 || eIdx >= len(s.entries) {
-				continue
-			}
-			ent := s.entries[eIdx]
-			if ent.Folded || len(ent.imageSpans) == 0 {
-				continue
-			}
-			entryOriginY := firstY - entryStartRowOffset[eIdx]
-			for _, sp := range ent.imageSpans {
-				imgY := entryOriginY + sp.StartRow
-				imgX := body.X + gutter + sp.Col
-				// Only emit native graphics when the entire placement fits
-				// strictly inside the transcript viewport; partially scrolled
-				// images fall back seamlessly to the half-block rows already
-				// drawn in the buffer.
-				if imgY >= body.Y && imgY+sp.Rows <= body.Bottom() &&
-					imgX >= body.X && imgX+sp.Cols <= body.Right() {
-					b.AddImage(render.ImagePlacement{
-						ID:        sp.ID,
-						X:         imgX,
-						Y:         imgY,
-						Cols:      sp.Cols,
-						Rows:      sp.Rows,
-						MediaType: sp.Attachment.MediaType,
-						Data:      sp.Attachment.Data,
-					})
-				}
+		if sp := rows[i].image; native && sp != nil {
+			// Placed from the rows laid out, so that a layout that leaves the
+			// picture out or moves it takes the placement along. Only one that
+			// fits strictly inside the transcript viewport is emitted: partially
+			// scrolled images fall back to the half-block rows already drawn in
+			// the buffer.
+			imgX, end := body.X+rows[i].chromeCols, i+sp.Rows-1
+			if end < len(rows) && rows[end].entry == rows[i].entry && y+sp.Rows <= body.Bottom() && imgX+sp.Cols <= body.Right() {
+				b.AddImage(render.ImagePlacement{
+					ID:        sp.ID,
+					X:         imgX,
+					Y:         y,
+					Cols:      sp.Cols,
+					Rows:      sp.Rows,
+					MediaType: sp.Attachment.MediaType,
+					Data:      sp.Attachment.Data,
+				})
 			}
 		}
+		row++
 	}
 
 	if scrollable {
