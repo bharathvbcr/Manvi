@@ -37,7 +37,7 @@ func noisySession(t *testing.T, w, h int, caveat func(i int) []string) (*App, *A
 	return a, v
 }
 
-func drawnRows(a *App, v *AgentView) string {
+func unrunRows(a *App, v *AgentView) string {
 	return strings.Join(renderAllRows(v.Scroll, a.Theme, 100), "\n")
 }
 
@@ -45,7 +45,7 @@ func TestRepeatedUnrunCheckIsDrawnOnceWithCount(t *testing.T) {
 	for _, vb := range []Verbosity{VerbosityQuiet, VerbosityVerbose} {
 		a, v := noisySession(t, 100, 30, always(staleGraph))
 		v.Scroll.Verbosity = vb
-		text := drawnRows(a, v)
+		text := unrunRows(a, v)
 		if strings.Count(text, staleGraph) != 1 || !strings.Contains(text, "checks that did not run: "+staleGraph+" ×20") {
 			t.Errorf("%v: want one full row counted ×20:\n%s", vb, text)
 		}
@@ -60,7 +60,7 @@ func TestRepeatedUnrunCheckIsDrawnOnceWithCount(t *testing.T) {
 func TestRepeatedUnrunCheckReachesEveryCall(t *testing.T) {
 	a, v := noisySession(t, 100, 30, always("diff_coverage", "secret_scan"))
 	s := v.Scroll
-	if text := drawnRows(a, v); strings.Count(text, "did not run") != 1 || !strings.Contains(text, "2 caveats") || !strings.Contains(text, "×20") {
+	if text := unrunRows(a, v); strings.Count(text, "did not run") != 1 || !strings.Contains(text, "2 caveats") || !strings.Contains(text, "×20") {
 		t.Fatalf("want one counted row:\n%s", text)
 	}
 	first, header := -1, -1
@@ -81,7 +81,7 @@ func TestRepeatedUnrunCheckReachesEveryCall(t *testing.T) {
 	if !s.ToggleFold() {
 		t.Fatal("the counted row does not unfold")
 	}
-	if text := drawnRows(a, v); strings.Count(text, "secret_scan") != 1 || strings.Count(text, "diff_coverage") != 1 || !strings.Contains(text, "×20") {
+	if text := unrunRows(a, v); strings.Count(text, "secret_scan") != 1 || strings.Count(text, "diff_coverage") != 1 || !strings.Contains(text, "×20") {
 		t.Fatalf("unfolded, the row must name each check once and keep its count:\n%s", text)
 	}
 	s.ToggleFold()
@@ -90,11 +90,11 @@ func TestRepeatedUnrunCheckReachesEveryCall(t *testing.T) {
 	}
 	s.selected, s.selectedHeader = first, false
 	s.ToggleFold()
-	if text := drawnRows(a, v); strings.Count(text, "secret_scan") != 20 {
+	if text := unrunRows(a, v); strings.Count(text, "secret_scan") != 20 {
 		t.Fatalf("the open capsule must reach every call:\n%s", text)
 	}
 	s.ToggleFold()
-	if text := drawnRows(a, v); strings.Count(text, "did not run") != 1 || !strings.Contains(text, "×20") {
+	if text := unrunRows(a, v); strings.Count(text, "did not run") != 1 || !strings.Contains(text, "×20") {
 		t.Fatalf("folded again, want one counted row:\n%s", text)
 	}
 }
@@ -114,7 +114,7 @@ func TestDistinctUnrunChecksKeepTheirRows(t *testing.T) {
 		ev.Kind = ui.KindPolicy
 		v.Scroll.Append(ev)
 	}
-	text := drawnRows(a, v)
+	text := unrunRows(a, v)
 	for i := range 4 {
 		if want := fmt.Sprintf("commit.scan.skipped: f%d.go ×5", i); !strings.Contains(text, want) {
 			t.Errorf("missing %q:\n%s", want, text)
@@ -216,7 +216,7 @@ func TestCheckThatRanAndFailedIsNotCalledUnrun(t *testing.T) {
 		Text:     "the end-of-turn check failed on this turn's changes — the work is not verified",
 		Degraded: []string{"end-of-turn check failed"}}})
 	v := currentView(t, a)
-	text := drawnRows(a, v)
+	text := unrunRows(a, v)
 	strict, why := v.Status.StrictSummary()
 	if strings.Contains(text, "did not run") || strings.Contains(why, "could not run") {
 		t.Fatalf("a check that ran and failed is reported as not run:\n%s\nbanner: %s", text, why)
@@ -230,7 +230,7 @@ func TestCheckThatRanAndFailedIsNotCalledUnrun(t *testing.T) {
 	if _, why = v.Status.StrictSummary(); !strings.Contains(why, "1 check could not run; 2 caveats") {
 		t.Fatalf("banner: %s", why)
 	}
-	text = drawnRows(a, v)
+	text = unrunRows(a, v)
 	for _, want := range []string{"checks that did not run: 1 caveat", "not a clean result: 1 caveat"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("missing %q:\n%s", want, text)
