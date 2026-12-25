@@ -306,6 +306,7 @@ under **Unreleased** in the same commit as the code.
 - [cli, serve] An MCP server that times out while starting is reported with how long it was given, as a timed-out call already was.
 - [cli] The benchmark's accounting proxy counts a model reply before its client can finish reading it. A short reply that carried a length could end the client's read first, so the tokens and tool calls of the last reply could be missing from the result. (#912)
 - [cli] Two performance checks no longer fail at random on a busy CI machine. A benchmark over its allocation ceiling is measured again in up to five fresh processes, and the startup-time test takes up to 20 runs; each is judged on its lowest result. No limit changed.
+- [waylode, jarvis, serve] `work.review.pr` no longer reports an auto-fix as `verified` when `run_affected_tests` was requested and no affected test could run on it. If DevMap names no test, gives no answer or could not read the change, `auto_fix` now has `verified: false`, `verify_summary: "affected_tests:not_run"` and the reason in `skipped_reason`, and the model is not asked for a patch. Requests that leave `run_affected_tests` out are unchanged.
 
 ---
 

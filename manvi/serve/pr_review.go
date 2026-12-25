@@ -218,7 +218,8 @@ type PRReviewParams struct {
 	// OS-contained sandboxes during the review when host execution is opted in.
 	RequiredChecks []PRRequiredCheck `json:"required_checks,omitempty"`
 	// RunAffectedTests controls whether DevMap-selected affected tests execute
-	// during the review. Opt-in: nil defaults to false.
+	// during the review. Opt-in: nil defaults to false. When true, an auto-fix
+	// that no affected test can run on is not verified.
 	RunAffectedTests *bool `json:"run_affected_tests,omitempty"`
 	// DisableDevMap disables DevMap blast analysis, call-graph slices, clone/skeleton
 	// context, and DevMap reviewer tools for clean ablation benchmarking.
@@ -3170,6 +3171,17 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		res.SkippedReason = "no qualifying localized finding for auto-fix"
 		return res, 0, 0
 	}
+	// The caller asked for affected tests, so a fix that none can run on is not
+	// verified. Said before the model is paid for a patch that would be refused.
+	var affectedTests []string
+	if params.RunAffectedTests != nil && *params.RunAffectedTests {
+		affectedTests = collectAffectedTestPaths(blast, params.DevMapSlices)
+		if why := autoFixTestsUnavailable(blast, affectedTests); why != "" {
+			res.VerifySummary = "affected_tests:not_run"
+			res.SkippedReason = why
+			return res, 0, 0
+		}
+	}
 
 	// Read a bounded line window around target.Line without loading the full file.
 	fileWindow, startLine, endLine, truncated, err := readBoundedLineWindow(ctx, root, target.Path, target.Line, autoFixContextLines, maxAutoFixReadBytes)
@@ -3326,10 +3338,6 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	}
 
 	// Re-run deterministic dcverify, devmap preview, and opt-in DevMap-selected affected tests on the patched worktree.
-	var affectedTests []string
-	if params.RunAffectedTests != nil && *params.RunAffectedTests {
-		affectedTests = collectAffectedTestPaths(blast, params.DevMapSlices)
-	}
 	verifySummary, verifyErr := m.verifyAutoFixWorktreeWithDevmap(ctx, root, wtDir, changed, affectedTests, blastIndex)
 	res.VerifySummary = verifySummary
 	res.Verified = verifyErr == nil
