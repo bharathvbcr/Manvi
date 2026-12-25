@@ -21,6 +21,11 @@ func TestWrapDoesNotSplitFlagsSignsOrScheme(t *testing.T) {
 		{"Run it with (--force) now", 15, "Run it with|(--force) now"},
 		{"set the value x=-5 now", 17, "set the value|x=-5 now"},
 		{"voilà é--no and --é", 16, "voilà é--no and|--é"},
+		{"Run it with git commit --no-verify now", 28, "Run it with git commit|--no-verify now"},
+		{"Run it with git `--no-verify` now", 23, "Run it with git|`--no-verify` now"},
+		{"Run it with git “--no-verify” now", 23, "Run it with git|“--no-verify” now"},
+		{"see --prefix=/usr/my-dir now", 18, "see --prefix=/usr/|my-dir now"},
+		{"voilà --é-no-é", 11, "voilà|--é-no-é"},
 		// The breaks that were there for a reason.
 		{"see some/long/path here", 14, "see some/long/|path here"},
 		{"a well-known fact", 7, "a well-|known|fact"},

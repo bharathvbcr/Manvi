@@ -184,7 +184,7 @@ func TestScrubbedRepliesStreamAsTheyRender(t *testing.T) {
 		rng := rand.New(rand.NewSource(int64(seed)))
 		width := 9 + rng.Intn(20)
 		e := &Entry{Event: ui.Event{Kind: ui.KindText}, secrets: scrubber}
-		e.Body.WriteString("a paragraph that settles ")
+		e.Body.WriteString([]string{"", "  ", "It:\n\n    "}[seed%3] + "a paragraph that settles ")
 		for range 50 {
 			e.Body.WriteString(pieces[rng.Intn(len(pieces))])
 			e.Invalidate()

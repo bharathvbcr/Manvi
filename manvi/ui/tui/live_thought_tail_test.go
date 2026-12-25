@@ -192,3 +192,18 @@ func TestThinkTabKeepsTheReadersPlaceWhenItsWindowMoves(t *testing.T) {
 		t.Errorf("the pane was at %q and is now at %q", before, after)
 	}
 }
+
+// The first line of code decides how much indentation the block loses, also for
+// a tail that starts below it.
+func TestLiveThoughtTailKeepsMarginCodeIndent(t *testing.T) {
+	src := "1. ```python\ndef f():\n" + strings.Repeat("    a = 1\n", 12) + "    return a"
+	th := unicodeDark()
+	rows := rowsOf(liveThought(src), th, 40)
+	whole := renderReasoningMarkdown(src, th, 40-gutter, th.Muted())
+	if len(rows) == 0 || len(whole) == 0 {
+		t.Fatalf("%d live rows and %d whole ones", len(rows), len(whole))
+	}
+	if got, want := strings.TrimSpace(rows[len(rows)-1]), strings.TrimSpace(whole[len(whole)-1].Text()); got != want {
+		t.Errorf("live tail ends %q, the whole thought %q", got, want)
+	}
+}

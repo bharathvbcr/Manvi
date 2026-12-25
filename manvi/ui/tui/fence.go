@@ -101,9 +101,15 @@ func (st *mdState) stepFence(raw string) fenceStep {
 	}
 	if st.beside && step != fenceOpen && trimmed != "" {
 		// Code under a marker is not always set in as far as the marker is. Its
-		// first line says how far, so that no later one loses its own blanks.
-		st.beside = false
-		st.strip = min(st.strip, len(raw)-len(strings.TrimLeft(raw, " \t")))
+		// first line says how far, so that no later one loses its own blanks. In
+		// a diff a blank short of the marker's text is the sign column's.
+		st.beside, st.strip = false, 0
+		cols := indentCols(raw)
+		if cols >= st.indent || st.lang != "diff" && st.lang != "patch" {
+			for indentCols(raw[:st.strip]) < min(cols, st.indent) {
+				st.strip++
+			}
+		}
 	}
 	return step
 }
@@ -147,9 +153,10 @@ func (t *fenceTrack) at(text string, off int) mdState {
 		if n < 0 {
 			break
 		}
+		beside := t.st.beside
 		step := t.st.stepFence(text[done : done+n])
 		done += n + 1
-		if step != fenceNone {
+		if step != fenceNone || t.st.beside != beside {
 			t.steps = append(t.steps, fenceAt{end: done, st: t.st})
 		}
 	}

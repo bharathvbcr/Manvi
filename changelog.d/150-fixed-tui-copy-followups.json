@@ -3,5 +3,5 @@
   "consumers": [
     "cli"
   ],
-  "summary": "Copying in the terminal UI takes what was selected. A later click no longer copies an old selection over the clipboard. Dragging over a side-by-side diff copies only the column the drag started in, a code block's language label is left out, and blanks at a line wrap, such as a code line's indentation, are kept. Double-clicking a link copies all of it, also when it has a query or wraps. `y` says so when a row has nothing to copy, the copy menu lists a last code block that was never closed, and output shown under `$ ` prompts in a shell block is no longer offered as a command."
+  "summary": "Copying in the terminal UI takes what was selected. A later click no longer copies an old selection over the clipboard. Dragging over a side-by-side diff copies only the column the drag started in, a code block's language label is left out, and blanks at a line wrap, such as a code line's indentation, are kept. Double-clicking a link copies all of it, also when it has a query or wraps. `y` says so when a row has nothing to copy, the copy menu lists a last code block that was never closed, and output shown under `$ ` prompts in a shell block that opens with one is no longer offered as a command."
 }
