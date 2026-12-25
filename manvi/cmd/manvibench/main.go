@@ -74,6 +74,7 @@ func runCLI(args []string) error {
 		force                      bool
 		shareGPU                   bool
 		allowUncontained           bool
+		allowUncontainedPeers      bool
 		transcripts                bool
 		allowRemoteBase            bool
 		localServerVersion         string
@@ -129,6 +130,7 @@ func runCLI(args []string) error {
 	fs.BoolVar(&force, "force", false, "Re-run episodes even if {task}.rep{n}.json already exists")
 	fs.BoolVar(&shareGPU, "share-gpu", false, "Allow one peer local model to remain resident on GPU")
 	fs.BoolVar(&allowUncontained, "allow-uncontained", false, "Explicitly opt out of OS containment (unsafe)")
+	fs.BoolVar(&allowUncontainedPeers, "allow-uncontained-peers", false, "Run harnesses that have no sandbox of their own with this user's file access; manvi stays contained (unsafe outside a disposable host)")
 	fs.BoolVar(&allowClone, "allow-network-clone", false, "Allow --manifest repo tasks to clone repo.url over the network (each checkout is verified against repo.commit)")
 	fs.BoolVar(&allowRemoteBase, "allow-remote-base-url", false, "Allow --provider local to target a server that is not on loopback (residency checks then describe that host, not this one)")
 	fs.StringVar(&localServerVersion, "local-server-version", "", "Operator-supplied local server version when the runtime exposes no HTTP version endpoint (--provider local only)")
@@ -243,6 +245,7 @@ func runCLI(args []string) error {
 		Force:                      force,
 		ShareGPU:                   shareGPU,
 		AllowUncontained:           allowUncontained,
+		AllowUncontainedPeers:      allowUncontainedPeers,
 		Transcripts:                transcripts,
 		AllowRemoteBaseURL:         allowRemoteBase,
 		LocalServerVersion:         localServerVersion,

@@ -64,6 +64,57 @@ func TestRefuseUncontainedHarnesses(t *testing.T) {
 	}
 }
 
+// containmentMockDriver records whether its episode was told to run uncontained.
+type containmentMockDriver struct {
+	recordingMockDriver
+	optedOut *[]bool
+}
+
+func (m *containmentMockDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
+	*m.optedOut = append(*m.optedOut, req.AllowUncontained)
+	return m.recordingMockDriver.RunEpisode(ctx, req)
+}
+
+// Admitting a peer that has no sandbox must not take Manvi's away.
+func TestAllowUncontainedPeersKeepsManviContained(t *testing.T) {
+	t.Setenv(uncontainedEnvKey, "")
+	if !hasLiveOSBackend() {
+		t.Skip("no OS containment backend on this host")
+	}
+	var ran []string
+	var optedOut []bool
+	mu := &sync.Mutex{}
+	tmp := t.TempDir()
+	notes := &bytes.Buffer{}
+	_, err := Run(context.Background(), RunnerConfig{
+		BenchRoot:  repoBenchRoot(t),
+		ResultsDir: filepath.Join(tmp, "results"),
+		WorkDir:    filepath.Join(tmp, "work"),
+		Tasks:      []string{"classfix"},
+		Harnesses:  []string{"manvi", "aider"},
+		DriverOverrides: map[string]HarnessDriver{
+			"manvi": &containmentMockDriver{recordingMockDriver{name: "manvi", available: true, mu: mu, log: &ran}, &optedOut},
+			"aider": &uncontainedMockDriver{recordingMockDriver{name: "aider", available: true, mu: mu, log: &ran}},
+		},
+		AllowUncontainedPeers: true,
+		Repeat:                1,
+		Out:                   &bytes.Buffer{},
+		Notes:                 notes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.ContainsFunc(ran, func(s string) bool { return strings.HasPrefix(s, "aider") }) {
+		t.Fatalf("the admitted peer never ran: %v", ran)
+	}
+	if len(optedOut) == 0 || slices.Contains(optedOut, true) {
+		t.Fatalf("manvi episodes ran with AllowUncontained = %v, want only false", optedOut)
+	}
+	if !strings.Contains(notes.String(), "containment self-probe ok") {
+		t.Fatalf("the containment self-probe was skipped: %s", notes)
+	}
+}
+
 func TestOpencodeFailsClosedWhenBinaryLacksVersionOrFlags(t *testing.T) {
 	drv, err := ResolveDriver("opencode", DriverFactoryConfig{Binaries: map[string]string{"opencode": "/bin/sh"}})
 	if err != nil {

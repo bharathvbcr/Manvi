@@ -497,11 +497,11 @@ not part of the shipped binary.
 | `MANVIBENCH_MANVI_BIN` | `manvi` on `PATH` | Binary the `manvi-cli` harness runs. Only read when `--harnesses` names it. Its child gets the withheld environment every child gets unless `--forward-provider-credentials` is passed (see below). |
 | `MANVIBENCH_CLAUDE_BIN` | `MANVI_CLAUDE_BINARY`, then `claude` on `PATH` | Binary the `claude` harness runs. Only read when `--harnesses` names it. |
 | `MANVIBENCH_CODEX_BIN` | `codex` on `PATH` | Binary the `codex` harness runs. Only read when `--harnesses` names it. |
-| `MANVIBENCH_OPENCODE_BIN` | `opencode` on `PATH` | Binary the `opencode` harness would run. The harness is always reported unavailable while its CLI flags are undocumented. |
-| `MANVIBENCH_AIDER_BIN` | `aider` on `PATH` | Binary the `aider` harness runs. Only read when `--harnesses` names it; it has no OS containment, so the run also needs `--allow-uncontained`. |
-| `MANVIBENCH_PI_BIN` | `pi` on `PATH` | Binary the `pi` harness runs. Only read when `--harnesses` names it; it has no OS containment, so the run also needs `--allow-uncontained`. |
-| `MANVIBENCH_OPENHANDS_BIN` | `openhands` on `PATH` | Binary the `openhands` harness runs. Only read when `--harnesses` names it. |
-| `MANVIBENCH_SWE_AGENT_BIN` | `sweagent` on `PATH` | Binary the `swe-agent` harness runs. Only read when `--harnesses` names it. |
+| `MANVIBENCH_OPENCODE_BIN` | `opencode` on `PATH` | Binary the `opencode` harness runs. Only read when `--harnesses` names it; it has no OS containment, so the run also needs `--allow-uncontained-peers`. |
+| `MANVIBENCH_AIDER_BIN` | `aider` on `PATH` | Binary the `aider` harness runs. Only read when `--harnesses` names it; it has no OS containment, so the run also needs `--allow-uncontained-peers`. |
+| `MANVIBENCH_PI_BIN` | `pi` on `PATH` | Binary the `pi` harness runs. Only read when `--harnesses` names it; it has no OS containment, so the run also needs `--allow-uncontained-peers`. |
+| `MANVIBENCH_OPENHANDS_BIN` | `openhands` on `PATH` | Binary the `openhands` harness runs. Only read when `--harnesses` names it; it has no OS containment, so the run also needs `--allow-uncontained-peers`. |
+| `MANVIBENCH_SWE_AGENT_BIN` | `sweagent` on `PATH` | Binary the `swe-agent` harness runs. Only read when `--harnesses` names it; it has no OS containment, so the run also needs `--allow-uncontained-peers`. |
 
 `MANVI_CANARY_ENV_<hex>` and `MANVI_CANARY_GIT_<hex>` are not variables. They are the fake
 secrets the containment probe plants in a sandbox's `.env` and `.git/config`, new for each

@@ -453,7 +453,7 @@ func TestGenericCLIDriversRouteThroughAccountingProxyWithPlainTextStdout(t *test
 		{
 			name:      "swe-agent",
 			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			goodHelp:  "Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt> --env.repo.path <dir>\n",
+			goodHelp:  "sweagent run --config config/default.yaml --agent.model.name \"gpt-4o\" \\\n    --env.deployment.type=modal --env.repo.path /path/to/repo \\\n    --problem_statement.path=/path/to/problem_statement.md\n",
 		},
 	}
 

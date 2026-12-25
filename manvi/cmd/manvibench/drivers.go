@@ -362,10 +362,10 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 			Binary:     pick(os.Getenv("MANVIBENCH_SWE_AGENT_BIN"), "sweagent"),
 			Capability: &CapabilitySpec{
 				HelpArgs: []string{"run", "--help"},
+				// 1.1.0's help shows only examples, so the other options below
+				// cannot be probed for.
 				RequiredTokens: [][]string{
 					{"--agent.model.name"},
-					{"--agent.model.api_base"},
-					{"--problem_statement.text"},
 					{"--env.repo.path"},
 				},
 				OptionalTokens: map[string][]string{
@@ -378,14 +378,22 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 			},
 			BuildArgsWithCaps: func(req EpisodeRequest, prompt string, caps ProbedCapabilities) ([]string, *ParameterParity) {
 				args := []string{"run"}
-				if req.Model != "" {
-					args = append(args, "--agent.model.name", req.Model)
+				baseURL := effectiveLocalBaseURL(req)
+				if model := req.Model; model != "" {
+					if baseURL != "" && !strings.Contains(model, "/") {
+						model = "openai/" + model
+					}
+					args = append(args, "--agent.model.name", model)
 				}
-				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
-					args = append(args, "--agent.model.api_base", baseURL)
+				if baseURL != "" {
+					// Its cost limits refuse a model that has no list price, and its
+					// client refuses to start without a key.
+					args = append(args, "--agent.model.api_base", baseURL, "--agent.model.api_key=local",
+						"--agent.model.per_instance_cost_limit=0", "--agent.model.total_cost_limit=0")
 				}
 				if ws := strings.TrimSpace(req.SandboxDir); ws != "" {
-					args = append(args, "--env.repo.path="+ws)
+					// It edits a copy in a container and writes the patch back when asked to.
+					args = append(args, "--env.repo.path="+ws, "--actions.apply_patch_locally=true")
 				}
 				var parity *ParameterParity
 				args, parity = appendProbedPeerFlags(args, req, caps, nil)

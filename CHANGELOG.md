@@ -312,6 +312,8 @@ under **Unreleased** in the same commit as the code.
 - [cli, serve] A program that embeds Manvi's Linux sandbox without serving its launcher subcommand now gets an error where bubblewrap is missing. Before, it re-executed itself without end. `manvibench` serves the subcommand.
   - Migration: Go programs that import `manvi/sandbox` and use the Landlock fallback must call `sandbox.RegisterLandlockLauncher()` and dispatch `sandbox.InternalSandboxExecSubcommand` to `sandbox.RunLandlockExec`.
 - [cli, serve] Shell commands run again on git before 2.46, such as the 2.43 in Ubuntu 24.04. The check that watches refs read an unanswered question about the ref format as an unknown format and refused every command.
+- [cli] The `manvibench` SWE-agent driver works with SWE-agent 1.1.0: it no longer requires options that release's help does not list, names a local model so its client accepts it, and asks for the patch to be written back from the container.
+- [cli] `manvibench --allow-uncontained-peers` runs harnesses that have no sandbox of their own while Manvi and the graders stay contained. Until now the only way to admit them, `--allow-uncontained`, also turned Manvi's containment off.
 
 ---
 

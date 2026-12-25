@@ -68,6 +68,9 @@ type RunnerConfig struct {
 	Force              bool
 	ShareGPU           bool
 	AllowUncontained   bool
+	// AllowUncontainedPeers admits harnesses that have no sandbox of their own
+	// without turning off the containment manvi and the graders run under.
+	AllowUncontainedPeers bool
 	// AllowRemoteBaseURL lets a --provider local run target a server that is
 	// not on loopback (--allow-remote-base-url). Off, such a run is refused.
 	AllowRemoteBaseURL bool
@@ -300,7 +303,10 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: running with OS containment opted out\n")
 		}
 	}
-	if err := refuseUncontainedHarnesses(active, allowUncontained); err != nil {
+	if cfg.AllowUncontainedPeers && !allowUncontained {
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: harnesses without their own sandbox run uncontained; manvi stays contained\n")
+	}
+	if err := refuseUncontainedHarnesses(active, allowUncontained || cfg.AllowUncontainedPeers); err != nil {
 		return RunResult{}, err
 	}
 	if gateActive {
@@ -1267,7 +1273,7 @@ func refuseUncontainedHarnesses(active []resolvedDriver, allowUncontained bool) 
 		if d.name == "manvi" || d.driver.ManagesOwnSandbox() {
 			continue
 		}
-		return fmt.Errorf("%w: harness %q applies no OS containment and would run with this user's full file access; pass --allow-uncontained / %s=1 to run it anyway",
+		return fmt.Errorf("%w: harness %q applies no OS containment and would run with this user's full file access; pass --allow-uncontained-peers to run it anyway (--allow-uncontained / %s=1 also turns off manvi's own containment)",
 			errUncontainedHarnessRefused, d.name, uncontainedEnvKey)
 	}
 	return nil

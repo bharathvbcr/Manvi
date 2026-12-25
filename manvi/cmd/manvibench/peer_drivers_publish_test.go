@@ -112,10 +112,11 @@ func TestPeerDriverCapabilityProbePassAndFailClosed(t *testing.T) {
 			missingToken: "--task",
 		},
 		{
+			// What 1.1.0's help prints: it names no api_base or problem_statement.text.
 			name:         "swe-agent",
 			versionOut:   "sweagent 1.1.0",
 			helpMatch:    `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			goodHelp:     "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n  --env.repo.path <dir>\n",
+			goodHelp:     "sweagent run --config config/default.yaml --agent.model.name \"gpt-4o\" \\\n    --env.deployment.type=modal --env.repo.path /path/to/repo \\\n    --problem_statement.path=/path/to/problem_statement.md\n",
 			badHelp:      "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n",
 			missingToken: "--env.repo.path",
 		},
@@ -214,8 +215,8 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 		{
 			name:      "swe-agent",
 			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			goodHelp:  "Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt> --env.repo.path <dir>\n",
-			wantArgs:  []string{"run", "--agent.model.name", "qwen2.5-0.5b-instruct", "--agent.model.api_base"},
+			goodHelp:  "sweagent run --config config/default.yaml --agent.model.name \"gpt-4o\" \\\n    --env.deployment.type=modal --env.repo.path /path/to/repo \\\n    --problem_statement.path=/path/to/problem_statement.md\n",
+			wantArgs:  []string{"run", "--agent.model.name", "openai/qwen2.5-0.5b-instruct", "--agent.model.api_base"},
 			wantEnv:   []string{"OPENAI_BASE_URL="},
 			urlFlag:   "--agent.model.api_base",
 		},
@@ -745,6 +746,10 @@ func TestResolvePeerCLIAllLocalPeersAndCredentialWithholding(t *testing.T) {
 				}
 				if !slices.Contains(got.Argv, "--agent.model.api_base") || !slices.Contains(got.Argv, endpoint) {
 					t.Errorf("swe-agent argv missing api_base: %v", got.Argv)
+				}
+				// It works in a container: without this the workspace never changes.
+				if !slices.Contains(got.Argv, "--actions.apply_patch_locally=true") {
+					t.Errorf("swe-agent never writes its patch back: %v", got.Argv)
 				}
 			}
 		})

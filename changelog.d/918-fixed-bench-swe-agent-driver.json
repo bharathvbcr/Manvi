@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The `manvibench` SWE-agent driver works with SWE-agent 1.1.0: it no longer requires options that release's help does not list, names a local model so its client accepts it, and asks for the patch to be written back from the container."
+}
