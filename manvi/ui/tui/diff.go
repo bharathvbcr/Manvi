@@ -14,6 +14,9 @@ type codeBlock struct {
 	Index int
 	Lang  string
 	Code  string
+	// Open marks a last block whose closing fence has not come: the reply was
+	// interrupted, cut at its limit, or is still arriving.
+	Open bool
 }
 
 // extractCodeBlocks only inspects standalone commands outside fenced blocks.
@@ -54,6 +57,9 @@ func extractCodeBlocks(text string) []codeBlock {
 				blocks = append(blocks, codeBlock{Code: code, Lang: "bash"})
 			}
 		}
+	}
+	if code := strings.TrimSuffix(strings.Join(cur, "\n"), "\n"); st.inCode && strings.TrimSpace(code) != "" {
+		blocks = append(blocks, codeBlock{Index: fenceIndex + 1, Lang: st.lang, Code: code, Open: true})
 	}
 	return blocks
 }
@@ -748,23 +754,32 @@ func computeOpIntralineSpans(ops []diffOp) [][]byteSpan {
 
 // wrapSideCell formats and soft-wraps a single side-by-side diff cell so
 // continuation rows carry a blank gutter matching the line-number and sign prefix.
-func wrapSideCell(lineNum int, sign byte, code render.Line, signSt, gutterSt render.Style, numW, codeW, colW int) []render.Line {
+// The metadata it returns beside the rows is that of the code alone.
+func wrapSideCell(lineNum int, sign byte, code render.Line, signSt, gutterSt render.Style, numW, codeW, colW int) ([]render.Line, []rowMeta) {
 	numStr := strings.Repeat(" ", numW)
 	if lineNum > 0 {
 		numStr = fmt.Sprintf("%*d", numW, lineNum)
 	}
 	firstPrefix := render.Styled(numStr+" ", gutterSt).Append(string(sign)+" ", signSt)
 	contPrefix := render.Styled(strings.Repeat(" ", numW+3), gutterSt)
-	wrapped := code.Wrap(codeW)
+	wrapped, meta := wrapLineMeta(code, codeW)
 	if len(wrapped) == 0 {
-		return []render.Line{firstPrefix.Truncate(colW)}
+		return []render.Line{firstPrefix.Truncate(colW)}, []rowMeta{{}}
 	}
 	rows := make([]render.Line, len(wrapped))
 	rows[0] = firstPrefix.Concat(wrapped[0]).Truncate(colW)
 	for j := 1; j < len(wrapped); j++ {
 		rows[j] = contPrefix.Concat(wrapped[j]).Truncate(colW)
 	}
-	return rows
+	return rows, meta
+}
+
+// sideMetaAt is one side's part of row r of a pair, from that side's rows.
+func sideMetaAt(rm []rowMeta, r int) sideMeta {
+	if r >= len(rm) {
+		return sideMeta{}
+	}
+	return sideMeta{present: true, wrapped: rm[r].softWrapped, wrapSpaces: rm[r].wrapSpaces}
 }
 
 // renderSideBySide pairs deleted and added runs side by side for wide terminals.
@@ -886,7 +901,7 @@ func renderSideBySideWithMeta(ops []diffOp, lineOffset int, lang string, th Them
 		render.Styled("BEFORE", gutterSt).Pad(colW, baseSt).
 			Concat(sepStyled).
 			Append("AFTER", gutterSt).Truncate(width))
-	meta = append(meta, rowMeta{})
+	meta = append(meta, rowMeta{chrome: true})
 
 	var oldLex, newLex lexState
 	rendered := 0
@@ -908,13 +923,14 @@ func renderSideBySideWithMeta(ops []diffOp, lineOffset int, lang string, th Them
 			leftChanged, rightChanged = computeIntralineSpans(leftTxt, rightTxt)
 		}
 		var leftRows, rightRows []render.Line
+		var leftMeta, rightMeta []rowMeta
 		if p.left.present {
 			leftCode := renderDiffCodeLine(leftTxt, lang, p.left.sign, &oldLex, leftChanged, th)
-			leftRows = wrapSideCell(p.left.lineNum, p.left.sign, leftCode, p.left.st, gutterSt, numW, codeW, colW)
+			leftRows, leftMeta = wrapSideCell(p.left.lineNum, p.left.sign, leftCode, p.left.st, gutterSt, numW, codeW, colW)
 		}
 		if p.right.present {
 			rightCode := renderDiffCodeLine(rightTxt, lang, p.right.sign, &newLex, rightChanged, th)
-			rightRows = wrapSideCell(p.right.lineNum, p.right.sign, rightCode, p.right.st, gutterSt, numW, codeW, colW)
+			rightRows, rightMeta = wrapSideCell(p.right.lineNum, p.right.sign, rightCode, p.right.st, gutterSt, numW, codeW, colW)
 		}
 		h := len(leftRows)
 		if len(rightRows) > h {
@@ -939,7 +955,13 @@ func renderSideBySideWithMeta(ops []diffOp, lineOffset int, lang string, th Them
 				Concat(sepStyled).
 				Concat(ri.Truncate(colW))
 			out = append(out, row.Truncate(width))
-			meta = append(meta, rowMeta{chromeCols: numW + 3})
+			meta = append(meta, rowMeta{chromeCols: numW + 3, split: &splitMeta{
+				leftEnd:    codeW - 1,
+				rightStart: colW + sepW - (numW + 3),
+				rightText:  colW + sepW,
+				left:       sideMetaAt(leftMeta, r),
+				right:      sideMetaAt(rightMeta, r),
+			}})
 			rendered++
 		}
 		if omittedRows > 0 {

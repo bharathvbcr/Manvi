@@ -1489,7 +1489,10 @@ func (ins *Inspector) drawLinesWithMeta(b *render.Buffer, r render.Rect, th Them
 			capsuleStart:  -1,
 			softWrapped:   m.softWrapped,
 			softWrapSpace: m.softWrapSpace,
+			wrapSpaces:    m.wrapSpaces,
 			chromeCols:    m.chromeCols,
+			chrome:        m.chrome,
+			split:         m.split,
 		}
 	}
 	ins.bodyRect = render.Rect{X: r.X, Y: r.Y, W: contentW, H: r.H}
@@ -1500,7 +1503,7 @@ func (ins *Inspector) drawLinesWithMeta(b *render.Buffer, r render.Rect, th Them
 	for row := 0; row < r.H && start+row < len(lines); row++ {
 		idx := start + row
 		lines[idx].Truncate(contentW).Draw(b, r.X, r.Y+row)
-		if c0, c1, ok := ins.sel.RowSpan(idx, contentW); ok {
+		if c0, c1, ok := ins.sel.RowSpan(rows, idx, contentW); ok {
 			th.HighlightDragSpan(b, render.Rect{X: r.X + c0, Y: r.Y + row, W: c1 - c0 + 1, H: 1})
 		}
 	}

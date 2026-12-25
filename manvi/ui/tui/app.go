@@ -756,6 +756,17 @@ func (a *App) copySelectionEffect(text string) []Effect {
 	return []Effect{EffectCopy{Text: text, Label: itoa(lines) + " " + unit}}
 }
 
+// noticeNothingToCopy says that the selected row has no text, so the clipboard
+// is not taken for the row's. A command that printed nothing can still be copied
+// itself, from the command list.
+func (a *App) noticeNothingToCopy(v *AgentView) {
+	if e := v.Scroll.Selected(); e != nil && e.call != nil && toolCommand(e.call.Event) != "" {
+		a.setNotice("no output to copy · Alt+X lists the command", StatusWarn)
+		return
+	}
+	a.setNotice("nothing to copy here · Y for the copy menu", StatusWarn)
+}
+
 // approvalInert reports whether an approval card owns the keyboard and has not
 // yet earned input, consuming the input's place in the gate when it has not.
 // The caller drops the input when it returns true.

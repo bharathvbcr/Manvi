@@ -215,14 +215,16 @@ func stripShellPrompts(code string, stripRoot bool) string {
 
 // sessionCommands keeps what was typed in a terminal transcript: each
 // prompted line with the lines that continue it. Every other line is something
-// the terminal printed. It reports false when no line carries a prompt.
-func sessionCommands(code string) (string, bool) {
+// the terminal printed. It reports false when no line carries a prompt. A "# "
+// line is a prompt only when stripRoot is true, and a comment otherwise. A
+// here-document before the first prompt is not read for prompts.
+func sessionCommands(code string, stripRoot bool) (string, bool) {
 	var typed, open []string
 	var delim string
 	var stripTabs, continued, found bool
 	for _, line := range strings.Split(code, "\n") {
 		text, prompted := strings.CutPrefix(strings.TrimLeft(line, " \t"), "$ ")
-		if !prompted {
+		if !prompted && stripRoot {
 			text, prompted = strings.CutPrefix(strings.TrimLeft(line, " \t"), "# ")
 		}
 		switch {
@@ -235,9 +237,15 @@ func sessionCommands(code string) (string, bool) {
 			if end == delim {
 				delim = ""
 			}
+			if !found {
+				continue
+			}
 		case continued:
 			text = strings.TrimPrefix(line, "> ")
 		case !prompted:
+			if !found {
+				delim, stripTabs = heredocDelimiter(line)
+			}
 			continue
 		default:
 			found = true
@@ -260,6 +268,9 @@ func sessionCommands(code string) (string, bool) {
 
 func commandsFromBlocksBudgeted(blocks []codeBlock, budget *int, limit int) (items []Item, overflow bool) {
 	for _, block := range blocks {
+		if block.Open {
+			continue // it may end in half a command
+		}
 		lang := syntax.LangBash
 		stripRoot := false
 		switch fenceLangToken(block.Lang) {
@@ -283,7 +294,7 @@ func commandsFromBlocksBudgeted(blocks []codeBlock, budget *int, limit int) (ite
 			continue
 		}
 		if block.Index > 0 {
-			if session, ok := sessionCommands(code); stripRoot && ok {
+			if session, ok := sessionCommands(code, stripRoot); ok {
 				code = session
 			} else {
 				code = stripShellPrompts(code, stripRoot)

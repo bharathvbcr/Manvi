@@ -982,7 +982,10 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 			capsuleStart:  -1,
 			softWrapped:   m.softWrapped,
 			softWrapSpace: m.softWrapSpace,
+			wrapSpaces:    m.wrapSpaces,
 			chromeCols:    m.chromeCols,
+			chrome:        m.chrome,
+			split:         m.split,
 		}
 	}
 	if availBody > 0 {
@@ -993,7 +996,7 @@ func (c *ApprovalCard) Draw(b *render.Buffer, r render.Rect, th Theme, tick int,
 		idx := c.bodyTop + row
 		y := inner.Y + row
 		lay.body[idx].Truncate(inner.W).Draw(b, inner.X, y)
-		if c0, c1, ok := c.sel.RowSpan(idx, inner.W); ok {
+		if c0, c1, ok := c.sel.RowSpan(c.bodyRows, idx, inner.W); ok {
 			th.HighlightDragSpan(b, render.Rect{X: inner.X + c0, Y: y, W: c1 - c0 + 1, H: 1})
 		}
 		if !c.isQuestion() && idx == lay.subjectLast {
