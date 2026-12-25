@@ -392,6 +392,9 @@ func (v *AgentView) Apply(ev ui.Event) {
 	case ui.KindError:
 		v.clearWait()
 		v.err = ev.Text
+	case ui.KindTurnStart:
+		// The prompt after a failed turn: a replayed one is not begun by SetBusy.
+		v.err = ""
 	case ui.KindTurnEnd:
 		v.clearWait()
 	case ui.KindReasoning:
@@ -427,7 +430,7 @@ func (v *AgentView) Apply(ev ui.Event) {
 	}
 	v.Status.Grants += ev.EarlierGrants
 	for _, d := range ev.Degraded {
-		v.Status.Degraded = addDegraded(v.Status.Degraded, d)
+		v.Status.Degraded = AddDegraded(v.Status.Degraded, d)
 	}
 	// Accumulated and never retracted, deliberately. StrictSummary answers
 	// "can this session's results be described as strict", and a turn that ran

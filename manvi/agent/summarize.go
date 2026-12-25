@@ -137,7 +137,7 @@ func (l *Loop) Summarize(ctx context.Context) (report SummaryReport, out Outcome
 	}
 	l.turnOpen, l.currentTurn = true, turn.Turn
 	l.openCalls, l.pendingShown = nil, nil
-	defer l.closeOpenBoundaries()
+	defer func() { l.closeOpenBoundaries(err) }()
 
 	report, err = l.summaryStep(ctx, &out, spans, 0, false, func(n int, summary string) string {
 		return summaryNotice("at the user's request", n, summary)
@@ -145,7 +145,7 @@ func (l *Loop) Summarize(ctx context.Context) (report SummaryReport, out Outcome
 	if err != nil {
 		return report, out, err
 	}
-	return report, out, l.endTurn()
+	return report, out, l.endTurn(session.TurnEndData{})
 }
 
 // autoSummarize replaces the conversation with a summary when it has nearly

@@ -174,6 +174,15 @@ const (
 	ClaimVerifyReport Type = "verify/claim_report"
 )
 
+// The classes of TurnEndData.Failure.
+const (
+	TurnCancelled      = "cancelled"
+	TurnTimedOut       = "timeout"
+	TurnOverSpend      = "spend_limit"
+	TurnFailedProvider = "provider"
+	TurnFailedOther    = "other"
+)
+
 // Event is one durable record.
 type Event struct {
 	Seq  int             `json:"seq"`
@@ -329,6 +338,25 @@ type (
 		// (provider, model) run.
 		Provider string `json:"provider,omitempty"`
 		Model    string `json:"model,omitempty"`
+	}
+	// TurnEndData is how a turn ended, for a session opened again after the
+	// process that ran it is gone. A turn/end with no payload is what logs
+	// written before this existed contain, and says nothing either way.
+	TurnEndData struct {
+		// Failure is one of the Turn... classes when the turn did not run to its
+		// end, and empty when it did. It is a class and never the error's text,
+		// which can quote what a provider sent.
+		Failure string `json:"failure,omitempty"`
+		// HTTPStatus is the status a provider refused the turn's request with.
+		HTTPStatus int `json:"http_status,omitempty"`
+		// StopReason and the flags below describe a turn that did run to its
+		// end; each is the agent.Outcome field of that name.
+		StopReason       llm.StopReason `json:"stop_reason,omitempty"`
+		FinalTruncated   bool           `json:"final_truncated,omitempty"`
+		FinalEmpty       bool           `json:"final_empty,omitempty"`
+		TruncatedBySteps bool           `json:"truncated_by_steps,omitempty"`
+		WroteTruncated   bool           `json:"wrote_truncated,omitempty"`
+		BouncesExhausted bool           `json:"bounces_exhausted,omitempty"`
 	}
 	// MessageData carries a whole message.
 	MessageData struct {

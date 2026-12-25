@@ -788,6 +788,12 @@ wake-up is kept and shown as failed, naming what to set, and `/schedule` warns
 when the wake-up would be refused. Local models need no limit, and turns you run
 yourself are unaffected.
 
+The daemon also needs the provider's key. One that `/schedule` starts is given none
+from the environment, so a wake-up on a provider whose key is only there fails, and
+`/schedule` warns. Start `manvi serve --listen <socket>` by hand in the project, from
+a shell that has the key, to run those. A key in the macOS Keychain is found by the
+daemon itself, and a local server that asks for no key needs none.
+
 **Team.** `llm.tier.roster` (`MANVI_LLM_TIER_ROSTER`, default empty) names the
 operator's team: comma-separated `name=tier:provider/model[@effort]` entries.
 

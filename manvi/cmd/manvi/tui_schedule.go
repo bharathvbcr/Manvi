@@ -423,7 +423,7 @@ func (h *harnessHost) scheduleCreateCommand(ctx context.Context, sessionID strin
 		}
 	}
 
-	warning := h.unattendedCapWarning(ctx, s)
+	warnings := h.unattendedWarnings(ctx, s)
 	if w, ok := out.(interface{ Write([]byte) (int, error) }); ok {
 		mode := "persisted to sessions.sqlite"
 		if daemonRegistered {
@@ -436,7 +436,7 @@ func (h *harnessHost) scheduleCreateCommand(ctx context.Context, sessionID strin
 		if !daemonRegistered {
 			_, _ = fmt.Fprintln(w, "  it will not fire until the manvi serve daemon runs")
 		}
-		if warning != "" {
+		for _, warning := range warnings {
 			_, _ = fmt.Fprintf(w, "  %s\n", warning)
 		}
 	}

@@ -223,11 +223,11 @@ func (s Status) strictStatement(width int) (lead, why string) {
 	return lead, why
 }
 
-// addDegraded adds a check to the session's list, once. The code graph states
+// AddDegraded adds a check to the session's list, once. The code graph states
 // how many sites it did not record, so one check came with a new wording on
 // every call and was counted as many. Only that leading number is folded, and
 // the largest is kept: two texts that differ anywhere else may be two checks.
-func addDegraded(list []string, d string) []string {
+func AddDegraded(list []string, d string) []string {
 	n, rest, counted := unrecordedSites(d)
 	for i, have := range list {
 		if have == d {
