@@ -2244,7 +2244,7 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 			entryOriginY := firstY - entryStartRowOffset[eIdx]
 			for _, sp := range ent.imageSpans {
 				imgY := entryOriginY + sp.StartRow
-				imgX := body.X + gutter
+				imgX := body.X + gutter + sp.Col
 				// Only emit native graphics when the entire placement fits
 				// strictly inside the transcript viewport; partially scrolled
 				// images fall back seamlessly to the half-block rows already
@@ -2252,7 +2252,7 @@ func (s *Scrollback) Draw(b *render.Buffer, r render.Rect, th Theme, focused boo
 				if imgY >= body.Y && imgY+sp.Rows <= body.Bottom() &&
 					imgX >= body.X && imgX+sp.Cols <= body.Right() {
 					b.AddImage(render.ImagePlacement{
-						ID:        render.ImageContentID(sp.Attachment.Data),
+						ID:        sp.ID,
 						X:         imgX,
 						Y:         imgY,
 						Cols:      sp.Cols,

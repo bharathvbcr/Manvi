@@ -1007,6 +1007,7 @@ func (v *AgentView) Draw(b *render.Buffer, r render.Rect, th Theme, tick int, sp
 			pillStyle = render.Style{Attrs: render.Reverse}
 		}
 		v.latestPill = render.Rect{X: px, Y: py, W: pw, H: 1}
+		b.ClearImagesInRect(v.latestPill)
 		render.Styled(lbl, pillStyle).Draw(b, px, py)
 	}
 	chrome.LatestPillVisible = !v.latestPill.Empty()

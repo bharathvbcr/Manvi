@@ -1,0 +1,125 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/Manvi/manvi/ui"
+)
+
+// pngOf is n bytes that begin as a PNG does, which is all the host looks at.
+func pngOf(n int) []byte {
+	return append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, n-8)...)
+}
+
+func TestHarnessHostHandsOverImagesWhole(t *testing.T) {
+	ws, outside := t.TempDir(), t.TempDir()
+	h := &harnessHost{workspaceRootOverride: ws}
+	files := map[string][]byte{
+		"small.png": pngOf(100), "a.png#b": pngOf(200), "big.png": pngOf(9000),
+		"huge.png": pngOf(ui.MaxImageBytes + 1), "fake.png": {'E', 'L', 'F', 0},
+	}
+	for name, data := range files {
+		if err := os.WriteFile(filepath.Join(ws, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		shown bool
+	}{{"small.png", true}, {"a.png#b", true}, {"big.png", true}, {"huge.png", false}, {"fake.png", false}} {
+		res, err := h.ReadWorkspaceFile(tc.name, 4096)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if !res.Binary || res.Content != "" || res.Size != int64(len(files[tc.name])) {
+			t.Errorf("%s: binary %v, %d bytes of text, size %d", tc.name, res.Binary, len(res.Content), res.Size)
+		}
+		if tc.shown != bytes.Equal(res.Image, files[tc.name]) || !tc.shown && res.Image != nil {
+			t.Errorf("%s: %d image bytes, shown wanted %v", tc.name, len(res.Image), tc.shown)
+		}
+	}
+	// What is refused as a file is refused as a picture.
+	secret := filepath.Join(outside, "s.png")
+	if err := os.WriteFile(secret, pngOf(100), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(ws, "link.png")); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := h.ReadWorkspaceFile("link.png", 4096); !errors.Is(err, treefile.ErrRefused) || res.Image != nil {
+		t.Errorf("a linked picture gave %d bytes, %v", len(res.Image), err)
+	}
+}
+
+func TestHarnessHostReadsLatin1Text(t *testing.T) {
+	ws := t.TempDir()
+	if err := os.WriteFile(filepath.Join(ws, "menu.txt"), []byte("caf\xe9 cr\xe8me\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	h := &harnessHost{workspaceRootOverride: ws}
+	res, err := h.ReadWorkspaceFile("menu.txt", 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Binary || res.Content != "café crème\n" || res.Encoding != "Latin-1" || res.Size != 11 {
+		t.Fatalf("a Latin-1 file reads as %+v", res)
+	}
+}
+
+// An absolute path may name the workspace through a link to it. That is the same
+// directory, and nothing else is let in by it.
+func TestHarnessHostReadsThroughAnAliasOfTheWorkspace(t *testing.T) {
+	base := t.TempDir()
+	ws, other := filepath.Join(base, "real", "ws"), filepath.Join(base, "real", "other")
+	for name, content := range map[string]string{
+		filepath.Join(ws, "pkg", "a.go"): "package pkg\n",
+		filepath.Join(other, "s.txt"):    "secret\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{
+		filepath.Join(base, "alias"):  ws,
+		filepath.Join(base, "parent"): filepath.Join(base, "real"),
+		filepath.Join(base, "sub"):    filepath.Join(ws, "pkg"),
+		filepath.Join(ws, "out"):      other,
+		filepath.Join(ws, "in"):       filepath.Join(ws, "pkg"),
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, root := range []string{ws, filepath.Join(base, "alias")} {
+		h := &harnessHost{workspaceRootOverride: root}
+		for _, p := range []string{
+			filepath.Join(ws, "pkg", "a.go"), filepath.Join(base, "alias", "pkg", "a.go"), filepath.Join(base, "parent", "ws", "pkg", "a.go"),
+		} {
+			if res, err := h.ReadWorkspaceFile(p, 4096); err != nil || res.Path != "pkg/a.go" {
+				t.Errorf("root %s: %s reads as %q, %v", root, p, res.Path, err)
+			}
+		}
+		for _, p := range []string{
+			filepath.Join(base, "alias"),
+			filepath.Join(other, "s.txt"),
+			filepath.Join(base, "parent", "other", "s.txt"),
+			filepath.Join(base, "alias", "out", "s.txt"),
+			filepath.Join(base, "alias", "in", "a.go"),
+			filepath.Join(base, "sub", "a.go"),
+			base + "/alias/../real/other/s.txt",
+		} {
+			if res, err := h.ReadWorkspaceFile(p, 4096); !errors.Is(err, treefile.ErrRefused) {
+				t.Errorf("root %s: %s reads %q, %v; want it refused", root, p, strings.TrimSpace(res.Content), err)
+			}
+		}
+	}
+}

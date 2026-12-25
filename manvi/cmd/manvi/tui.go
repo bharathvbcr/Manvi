@@ -1476,7 +1476,10 @@ func (h *harnessHost) ReadWorkspaceFile(reqPath string, maxBytes int64) (tui.Fil
 	if filepath.IsAbs(raw) {
 		r, err := filepath.Rel(wsRoot, raw)
 		if err != nil || r == "." || !filepath.IsLocal(r) {
-			return tui.FileReadResult{}, fmt.Errorf("%w: %q is outside the workspace", treefile.ErrRefused, raw)
+			// The workspace may be named through a link to it.
+			if r = belowAlias(wsRoot, raw); r == "" {
+				return tui.FileReadResult{}, fmt.Errorf("%w: %q is outside the workspace", treefile.ErrRefused, raw)
+			}
 		}
 		rel = r
 	} else {
@@ -1513,11 +1516,29 @@ func (h *harnessHost) ReadWorkspaceFile(reqPath string, maxBytes int64) (tui.Fil
 
 	displayPath := filepath.ToSlash(rel)
 	if tui.IsBinarySample(data, truncated) {
-		return tui.FileReadResult{
+		if text, ok := tui.DecodeLatin1(data); ok {
+			return tui.FileReadResult{
+				Path:      displayPath,
+				Content:   text,
+				Size:      totalSize,
+				Truncated: truncated,
+				Encoding:  "Latin-1",
+			}, nil
+		}
+		res := tui.FileReadResult{
 			Path:   displayPath,
 			Size:   totalSize,
 			Binary: true,
-		}, nil
+		}
+		if _, ok := ui.SniffImageMediaType(data); ok && totalSize <= ui.MaxImageBytes {
+			if truncated {
+				if data, err = treefile.ReadFile(parent, leaf, treefile.ReadOptions{Limit: ui.MaxImageBytes, SingleLink: true}); err != nil {
+					return tui.FileReadResult{}, err
+				}
+			}
+			res.Image = data
+		}
+		return res, nil
 	}
 	return tui.FileReadResult{
 		Path:      displayPath,
@@ -1525,6 +1546,29 @@ func (h *harnessHost) ReadWorkspaceFile(reqPath string, maxBytes int64) (tui.Fil
 		Size:      totalSize,
 		Truncated: truncated,
 	}, nil
+}
+
+// belowAlias is the path of abs below the workspace, when one of the directories
+// leading to it is the workspace itself under another name, or "" otherwise. The
+// outermost is taken, and only the root is matched: a link further down is left
+// in the result for the read to refuse.
+func belowAlias(wsRoot, abs string) string {
+	root, err := os.Stat(wsRoot)
+	if err != nil {
+		return ""
+	}
+	rel := ""
+	abs = filepath.Clean(abs)
+	for dir := filepath.Dir(abs); ; dir = filepath.Dir(dir) {
+		if info, statErr := os.Stat(dir); statErr == nil && os.SameFile(info, root) {
+			if r, relErr := filepath.Rel(dir, abs); relErr == nil && r != "." && filepath.IsLocal(r) {
+				rel = r
+			}
+		}
+		if dir == filepath.Dir(dir) {
+			return rel
+		}
+	}
 }
 
 // ReadArtifact implements tui.FileReader for DevCouncil artifacts, reading
