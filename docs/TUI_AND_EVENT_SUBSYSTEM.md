@@ -340,6 +340,11 @@ flowchart TB
    - Searchable overlay listing every setting in the catalogue with its value, origin layer, and mutability scope.
 7. **Rich Markdown, Syntax Highlighting & Unified Diffs**:
    - A reply is laid out as markdown: headings, bulleted and numbered lists that wrap beside their marker, quotes, rules, bold and inline code. A fenced block is drawn behind a rule down its left edge (`│ `), tabs expanded and long lines wrapped; the fence lines themselves draw nothing. Neither a code block nor inline code sits on a fill.
+   - Whatever belongs to a list item is set in as far as it was written, up to eight columns and less in a narrow pane: a second line of text and the rows it wraps to, a quote, a table, a code block. A fence may open beside the marker itself (`` 1. ```bash ``); the marker is drawn ahead of the block, and the block can be copied like any other.
+   - Four columns of indentation after a blank line, outside a list, is code: it is drawn as written. A thought is the exception, as its preview starts partway through the text.
+   - A table row with fewer cells than the head is filled up with empty ones, and what a row has over stays in its last cell.
+   - A backslash that ends a line to break it there is not drawn. One after a blank (a shell continuation) or at the end of a path stays.
+   - A line is wrapped after a `/`, `-` or `?` inside a word, never within a flag, a signed number or the scheme of an address.
    - Syntax highlighting for `go`, `rust`, `json`, `bash`, `python`, and `sql` inside a fence.
    - A unified diff is coloured (`+` additions in green, `-` deletions in red, `@@` hunk headers in blue) in two places only: a fence marked `diff` or `patch`, and what a tool printed from its first hunk header on. A `- item` in a reply is a list item.
    - What a tool printed is never read as markdown. It is drawn as it was printed, one step quieter than the reply around it.

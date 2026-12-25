@@ -252,19 +252,19 @@ func (s *inlineScan) star(i int) int {
 		}
 	}
 	if i+1 < n && line[i+1] == '*' {
-		rel := -1
-		if !s.noDoubleStar && i+2 < n {
-			rel = strings.Index(line[i+2:], "**")
+		if strings.HasPrefix(line[i+2:], "**") {
+			// Permanently literal for byte i.
+			return i + 1
 		}
-		if rel > 0 {
-			end := i + 2 + rel
+		end := -1
+		if !s.noDoubleStar {
+			end = s.closeBold(i)
+		}
+		if end >= 0 {
 			return s.emit(i, end+2, s.nested(line[i+2:end], s.base.With(render.Bold)))
 		}
-		if rel < 0 {
-			s.noDoubleStar = true
-			s.open(i)
-		}
-		// rel == 0 (e.g. "****") is permanently literal for byte i.
+		s.noDoubleStar = true
+		s.open(i)
 		return i + 1
 	}
 	// Single '*': at end of line it could still become "**" or "*italic*".
@@ -276,21 +276,94 @@ func (s *inlineScan) star(i int) int {
 	if first, _ := utf8.DecodeRuneInString(line[i+1:]); unicode.IsSpace(first) {
 		return i + 1
 	}
-	rel := -1
+	end := -1
 	if !s.noStar {
-		rel = strings.IndexByte(line[i+1:], '*')
+		end = s.closeItalic(i)
 	}
-	if rel < 0 {
+	if end < 0 {
 		s.noStar = true
 		s.open(i)
 		return i + 1
 	}
-	end := i + 1 + rel
 	if last, _ := utf8.DecodeLastRuneInString(line[i+1 : end]); unicode.IsSpace(last) {
 		// Closing '*' is preceded by space: permanently literal.
 		return i + 1
 	}
 	return s.emit(i, end+1, s.nested(line[i+1:end], s.base.With(render.Italic)))
+}
+
+// starRun is the next run of stars at or after p, or -1, looked for on behalf
+// of the one at i; whether bold or italic text could begin right after it, and
+// whether some could end right ahead of it.
+func (s *inlineScan) starRun(i, p int) (at, n int, opens, shuts bool) {
+	rel := strings.IndexByte(s.line[p:], '*')
+	if rel < 0 {
+		return -1, 0, false, false
+	}
+	at = p + rel
+	n = runAt(s.line, at)
+	if after := at + n; after < len(s.line) {
+		opens = s.line[after] != ' ' && s.line[after] != '\t'
+	} else {
+		// What follows decides, and more stars would make it another run.
+		s.open(i)
+	}
+	return at, n, opens, at > 0 && s.line[at-1] != ' ' && s.line[at-1] != '\t'
+}
+
+// closeBold is where the "**" closing the one at i starts, or -1. A run of
+// three or more ends italic text opened inside the bold as well.
+func (s *inlineScan) closeBold(i int) int {
+	p, italic := i+2, false
+	if p < len(s.line) && s.line[p] == '*' {
+		p, italic = p+1, true
+	}
+	for p < len(s.line) {
+		at, n, opens, shuts := s.starRun(i, p)
+		switch {
+		case at < 0:
+			return -1
+		case n > 2 && italic && shuts:
+			return at + 1
+		case n > 1:
+			return at
+		case italic:
+			italic = !shuts
+		default:
+			italic = opens
+		}
+		p = at + n
+	}
+	return -1
+}
+
+// closeItalic is where the "*" closing the one at i is, or -1. Bold text inside
+// is stepped over, but only once it is known to end: until then its opening run
+// is the first star, as it is for an unpaired one.
+func (s *inlineScan) closeItalic(i int) int {
+	bold := -1
+	for p := i + 1; p < len(s.line); {
+		at, n, opens, shuts := s.starRun(i, p)
+		switch {
+		case at < 0:
+			s.open(i)
+			return bold
+		case bold >= 0 && n > 2 && shuts:
+			return at + 2
+		case bold >= 0 && n == 2:
+			if shuts {
+				bold = -1
+			}
+		case bold >= 0:
+			return bold
+		case n == 2 && opens:
+			bold = at
+		default:
+			return at
+		}
+		p = at + n
+	}
+	return bold
 }
 
 func (s *inlineScan) tilde(i int) int {
@@ -877,7 +950,14 @@ func wrapInlineMeta(text string, th Theme, style render.Style, width int) ([]ren
 
 // cleanCut reports whether text can be cut at pos and its end scanned alone: a
 // cut inside a run of delimiters, or after a character that changes the next,
-// would read what follows as something else.
+// would read what follows as something else. So would one ahead of a character
+// that a word can be wrapped after, as that depends on what it follows.
 func cleanCut(text string, pos int) bool {
-	return pos == 0 || strings.IndexByte("`*~_$\\![]<&(", text[pos-1]) < 0
+	if pos == 0 {
+		return true
+	}
+	if prev := text[pos-1]; pos < len(text) && strings.IndexByte("/-?", text[pos]) >= 0 && prev != ' ' && prev != '\t' {
+		return false
+	}
+	return strings.IndexByte("`*~_$\\![]<&(", text[pos-1]) < 0
 }

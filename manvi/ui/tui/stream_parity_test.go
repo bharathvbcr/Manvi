@@ -176,8 +176,12 @@ func TestMDLinesFitThePaneAndOnlyAFenceChangesState(t *testing.T) {
 		for _, raw := range strings.Split(b.String(), "\n") {
 			wasCode := st.inCode
 			// A fence opens on three or more backticks with none after them, and
-			// closes on at least as many with nothing after them.
+			// closes on at least as many with nothing after them. One can open
+			// beside a list marker.
 			trimmed := strings.TrimSpace(raw)
+			if !wasCode {
+				trimmed = trimmed[markerLen(trimmed):]
+			}
 			info := strings.TrimLeft(trimmed, "`")
 			run := len(trimmed) - len(info)
 			fence := run >= 3 && !strings.Contains(info, "`")
@@ -201,7 +205,7 @@ func TestMDLinesFitThePaneAndOnlyAFenceChangesState(t *testing.T) {
 			}
 			if fence {
 				wantRows := 0
-				if !wasCode && normalizeLang(strings.TrimSpace(info)) != "" {
+				if !wasCode && (normalizeLang(strings.TrimSpace(info)) != "" || trimmed != strings.TrimSpace(raw)) {
 					wantRows = 1
 				}
 				if len(rows) != wantRows {
