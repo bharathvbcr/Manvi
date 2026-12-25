@@ -641,8 +641,10 @@ func (a *App) runAttachCommand(v *AgentView, args string) []Effect {
 		return ui.LoadImageFile(path)
 	}
 	// As typed first, so a file whose name holds a "~" or a backslash is found.
+	// Windows allows no colon in a name, so there it refuses a file:// URL
+	// instead of saying that no such file exists.
 	att, err := load(rawPath)
-	if errors.Is(err, fs.ErrNotExist) {
+	if isURL := len(rawPath) > 7 && strings.EqualFold(rawPath[:7], "file://"); errors.Is(err, fs.ErrNotExist) || err != nil && isURL {
 		if meant := shellPath(rawPath); meant != rawPath {
 			rawPath = meant
 			att, err = load(rawPath)
