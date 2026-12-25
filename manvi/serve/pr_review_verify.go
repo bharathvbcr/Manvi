@@ -396,7 +396,7 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	testPaths := collectAffectedTestPaths(blast, slicesIn)
 	if runAffected {
 		if affectedTestsGateOn() && execAllowed && len(changed) > 0 {
-			checks = append(checks, runAffectedTestsGate(ctx, root, changed, testPaths, runner)...)
+			checks = append(checks, runAffectedTestsGate(ctx, root, changed, testPaths, false, runner)...)
 		} else if len(testPaths) == 0 {
 			checks = append(checks, PRVerificationCheck{
 				Name:   "affected_tests",

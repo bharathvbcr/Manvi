@@ -558,22 +558,28 @@ type GitBoundary struct {
 	PointerFile  bool
 }
 
-// PrivateCopySource is where the files to copy appear inside the sandbox.
-const PrivateCopySource = "/tmp/manvi-checkout"
-
 // PrivateCopyAside is where the i-th Aside directory appears. Its last element
 // is kept, because tools look for a directory called node_modules.
 func (c *PrivateCopy) PrivateCopyAside(i int) string {
 	return fmt.Sprintf("/tmp/manvi-aside/%d/%s", i, filepath.Base(c.Aside[i]))
 }
 
+// shownAt is where a path under WorktreeRoot appears inside the sandbox, so that
+// a mask lands on what the command can read.
+func (c *PrivateCopy) shownAt(worktreeRoot, p string) string {
+	if c == nil {
+		return p
+	}
+	for i, rel := range c.Aside {
+		if rest, ok := strings.CutPrefix(p, filepath.Join(worktreeRoot, filepath.FromSlash(rel))+string(filepath.Separator)); ok {
+			return filepath.Join(c.PrivateCopyAside(i), rest)
+		}
+	}
+	return p
+}
+
 // PrivateCopy describes what stands in for WorktreeRoot inside the sandbox.
 type PrivateCopy struct {
-	// From is the host directory shown read-only at PrivateCopySource.
-	From string
-	// HideFiles and HideDirs are slash-separated paths under From that are
-	// masked there, because WorktreeRoot's own masks do not reach it.
-	HideFiles, HideDirs []string
 	// Keep lists slash-separated paths under WorktreeRoot that stay in place,
 	// read-only: dependencies and git metadata too large to copy.
 	Keep []string
@@ -1293,15 +1299,6 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 		}
 	}
 	if spec.ReadOnly && spec.PrivateCopy != nil {
-		args = append(args, "--ro-bind", spec.PrivateCopy.From, PrivateCopySource)
-		for _, rel := range spec.PrivateCopy.HideDirs {
-			args = append(args, "--tmpfs", PrivateCopySource+"/"+rel)
-		}
-		for _, rel := range spec.PrivateCopy.HideFiles {
-			if !slices.ContainsFunc(spec.PrivateCopy.HideDirs, func(dir string) bool { return strings.HasPrefix(rel, dir+"/") }) {
-				args = append(args, "--ro-bind", "/dev/null", PrivateCopySource+"/"+rel)
-			}
-		}
 		args = append(args, "--tmpfs", spec.WorktreeRoot)
 		for _, rel := range spec.PrivateCopy.Keep {
 			kept := filepath.Join(spec.WorktreeRoot, filepath.FromSlash(rel))
@@ -1355,7 +1352,8 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 			continue
 		}
 		if info, err := os.Lstat(sdir); err == nil && info.IsDir() {
-			args = append(args, "--tmpfs", sdir, "--remount-ro", sdir)
+			shown := spec.PrivateCopy.shownAt(spec.WorktreeRoot, sdir)
+			args = append(args, "--tmpfs", shown, "--remount-ro", shown)
 			maskedSecretDirs = append(maskedSecretDirs, sdir)
 		}
 	}
@@ -1364,7 +1362,7 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 			continue
 		}
 		if info, err := os.Lstat(sfile); err == nil && !info.IsDir() {
-			args = append(args, "--ro-bind", "/dev/null", sfile)
+			args = append(args, "--ro-bind", "/dev/null", spec.PrivateCopy.shownAt(spec.WorktreeRoot, sfile))
 		}
 	}
 

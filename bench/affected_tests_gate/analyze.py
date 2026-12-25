@@ -76,6 +76,12 @@ def together(changes):
     return {x["id"]: find(x["paths"][0]) for x in changes}
 
 
+def red_anyway(got, arm):
+    """Every command that is red on the change is red with nothing changed."""
+    red = [replay.run_key(c) for c in got["runs"] if c["arm"] == arm and c["exit"] > 0]
+    return bool(red) and set(red) <= set((got["on_clean"] or {}).get("red", []))
+
+
 def load(repo):
     data, root = replay.WORK / "data" / repo["name"], replay.WORK / "repos" / repo["name"]
     ran = json.loads((data / "clean.json").read_text())["runs"][0]["files"]
@@ -113,8 +119,8 @@ def load(repo):
 
             r["hollow"] = {"tests_open": real(m["commands"], m["dirs"]), "flagged_open": real(f["commands"], f["dirs"]), "package": real(x["package"]["commands"], ["."])}
             r["hollow"]["fix_open"] = r["hollow"]["tests_open"]
-            clean = m["sandboxed"].get("on_clean") or {}
-            r["hollow"].update(tests_sandboxed=clean.get("tests") == "fail", fix_sandboxed=clean.get("fix") == "fail")
+            r["hollow"].update(tests_sandboxed=red_anyway(m["sandboxed"], "tests"), fix_sandboxed=red_anyway(m["sandboxed"], "fix"))
+            r["no_test_red"] = m["sandboxed"]["fix"] == "fail" and not any(c["arm"] == "fix" and c["exit"] > 0 for c in m["sandboxed"]["runs"])
             again = m["sandboxed"].get("again") or {}
             r["once"] = {"tests_sandboxed": again.get("tests", "fail") != "fail", "fix_sandboxed": again.get("fix", "fail") != "fail"}
             r["flaky_open"] = sum(c["exit"] != 0 and c.get("again") == 0 for c in x["runs"])
@@ -127,14 +133,14 @@ def load(repo):
                 r["share"]["dctestselect"] = share.of(x["dctestselect"]["commands"], ["."] * len(x["dctestselect"]["commands"]))
         if x["id"] in proto:
             new = proto[x["id"]]
-            got, clean, again = new["sandboxed"], new["sandboxed"]["on_clean"] or {}, new["sandboxed"].get("again") or {}
+            got, again = new["sandboxed"], new["sandboxed"].get("again") or {}
             for arm in ("tests", "fix"):
                 name = arm + "_prototype"
                 r["v"][name] = got[arm]
-                r["hollow"][name] = clean.get(arm) == "fail"
+                r["hollow"][name] = red_anyway(got, arm)
                 r["once"][name] = again.get(arm, "fail") != "fail"
                 if share:
-                    r["share"][name] = share.of(new["commands"], new["dirs"])
+                    r["share"][name] = share.of(new[arm]["commands"], new[arm]["dirs"])
             r["ms"]["tests_prototype"] = got["ms"]
         r["dct_full"] = x.get("dctestselect", {}).get("full")
         rows.append(r)
@@ -227,7 +233,21 @@ def judge(rows):
     return out
 
 
-def adoption(rows):
+def missing(repos):
+    """Changes without a verdict. A judgement on part of a run is no judgement."""
+    out = {}
+    for repo in repos:
+        data = replay.WORK / "data" / repo["name"]
+        want = replay.expected(repo) if (data / "harmless-truth.jsonl").exists() else {"(harmless changes not run)"}
+        for name in ("gates", "prototype"):
+            path = data / f"{name}.jsonl"
+            have = {json.loads(line)["id"] for line in path.read_text().splitlines()} if path.exists() else set()
+            if want - have:
+                out[f"{repo['name']} {name}"] = sorted(want - have)
+    return out
+
+
+def adoption(rows, gaps):
     """The prototype's own rule: sandboxed, all four parts, for each arm."""
     out = {}
     for g in ("tests_prototype", "fix_prototype"):
@@ -236,7 +256,7 @@ def adoption(rows):
         if not (m and h):
             continue
         parts = {"missed at most 5%": m["pass_rate"] <= .05, "false alarms at most 2%": h["fail_rate"] <= .02,
-                 "undecided at most 20%": max(m["undecided_rate"], h["undecided_rate"]) <= .20, "reverts do not contradict": r is None or r["pass_ci"][0] <= .05}
+                 "undecided at most 20%": max(m["undecided_rate"], h["undecided_rate"]) <= .20, "reverts do not contradict": r is not None and (r["pass_rate"] <= .05 or r["pass_ci"][0] <= .05), "every change has a verdict": not gaps}
         out[g] = dict(parts, adopt=all(parts.values()))
         print(g, out[g])
     return out
@@ -270,11 +290,15 @@ def main():
     ap.add_argument("--split", choices=["tuning", "held_out"], required=True)
     ap.add_argument("--json")
     a = ap.parse_args()
+    everything = [r for r in replay.corpus().values() if replay.split_of(r) == a.split and r["language"] != "java"]
+    gaps = missing(everything)
+    for name, ids in gaps.items():
+        print(f"INCOMPLETE {name}: {len(ids)} changes have no verdict, e.g. {ids[0]}")
     repos = [r for r in replay.corpus().values() if replay.split_of(r) == a.split and (replay.WORK / "data" / r["name"] / "gates.jsonl").exists()]
     rows = [x for r in repos for x in load(r)]
     kinds = {"broken mutants": lambda r: r["kind"] == "mutant" and r["executed"], "broken reverts": lambda r: r["kind"] == "revert" and r["executed"],
              "harmless": lambda r: not r["broken"] and r["executed"]}
-    out = {"truth": truth_quality(repos)}
+    out = {"missing": gaps, "truth": truth_quality(repos)}
     for title, keep in kinds.items():
         part = [r for r in rows if keep(r)]
         names = sorted({r["repo"] for r in part})
@@ -284,11 +308,11 @@ def main():
         print(f"\n{title}, passed% / failed% / undecided% with one repository left out")
         for n, x in out[title + " without"].items():
             print(f"  without {n:10}", {g: f"{100 * v['pass_rate']:.0f}/{100 * v['fail_rate']:.0f}/{100 * v['undecided_rate']:.0f}" for g, v in x.items() if v})
-    out["rules"], out["adoption"] = judge(rows), adoption(rows)
+    out["rules"], out["adoption"] = judge(rows), adoption(rows, gaps)
     planned = [r for r in rows if r["broken"]]
     print("\nbroken changes with an empty Manvi list:", sum(r["empty"] for r in planned), "of", len(planned), "| over the path cap:", sum(r["over_cap"] for r in planned),
           "| blast complete:", sum(r["complete"] for r in planned), "| dctestselect sent to the full suite:", sum(bool(r["dct_full"]) for r in planned), "of",
-          sum(r["dct_full"] is not None for r in planned), "| red commands not checked on the clean tree:", sum(bool(r["unchecked"]) for r in rows),
+          sum(r["dct_full"] is not None for r in planned), "| sandboxed fixes red without a red test:", sum(bool(r.get("no_test_red")) for r in rows), "| red commands not checked on the clean tree:", sum(bool(r["unchecked"]) for r in rows),
           "| open failures on harmless changes that did not repeat:", sum(r.get("flaky_open", 0) for r in rows if not r["broken"]))
     if a.json:
         pathlib.Path(a.json).write_text(json.dumps({"summary": out, "rows": rows}, indent=1))

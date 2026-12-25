@@ -1,12 +1,12 @@
 package serve
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"go/parser"
-	"go/token"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -19,7 +19,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/testplan"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
@@ -62,14 +61,15 @@ func affectedTestsGateBuildEnv() []string {
 	}
 }
 
-// affectedTestsGateCopyScript fills the private copy and runs the command in it.
-// $1 tar, $2 source, $3 checkout, $4 directory under it, $5 how many pairs
-// follow, then that many "directory, where its content is" pairs, then the
-// command. The names to copy arrive NUL-separated on standard input.
+// affectedTestsGateCopyScript unpacks the private copy and runs the command in it.
+// $1 tar, $2 checkout, $3 directory under it, $4 how many pairs follow, then that
+// many "directory, where its content is" pairs, then the command. The archive
+// arrives on standard input.
 //
 // A node_modules directory is rebuilt as links to its entries, because Vite
-// writes beside them. Its caches are left out; a link that was there, and a scope, is rebuilt as itself.
-const affectedTestsGateCopyScript = `tar=$1 from=$2 to=$3 dir=$4 n=$5; shift 5
+// writes beside them. Its caches are left out, and a link that was there, or a
+// scope, is rebuilt as itself.
+const affectedTestsGateCopyScript = `tar=$1 to=$2 dir=$3 n=$4; shift 4
 mirror() {
   mkdir -p "$2" || return 1
   for e in "$1"/* "$1"/.[!.]*; do
@@ -80,9 +80,7 @@ mirror() {
     fi
   done
 }
-{ "$tar" -C "$from" --null --no-recursion --verbatim-files-from -T - -cf /tmp/manvi-copy.tar &&
-  "$tar" -C "$to" --no-same-owner -xf /tmp/manvi-copy.tar && rm /tmp/manvi-copy.tar &&
-  mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"; } || exit 97
+{ "$tar" -C "$to" --no-same-owner -xf - && mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"; } || exit 97
 while [ "$n" -gt 0 ]; do mirror "$2" "$1" || exit 97; shift 2; n=$((n-1)); done
 cd "$to/$dir" || exit 97
 exec "$@" </dev/null`
@@ -98,10 +96,36 @@ const (
 	affectedTestsGateMaxKept    = 256
 )
 
+var (
+	errNoTestRan = errors.New("the command ran no test")
+
+	ansiCodes     = regexp.MustCompile("\x1b\\[[0-9;]*m")
+	ranCargo      = regexp.MustCompile(`(?m)^running [1-9]\d* tests?`)
+	ranGo         = regexp.MustCompile(`(?m)^ok\s+\S+\s+[\d.]+s(?:\s+coverage: .*)?\s*$`)
+	ranPytest     = regexp.MustCompile(`(?m)\b[1-9]\d* passed\b`)
+	ranNode       = regexp.MustCompile(`(?m)^\s*Tests:?\s.*\b[1-9]\d* passed|^(?:#|ℹ) pass [1-9]`)
+	cargoNotReady = regexp.MustCompile(`(?m)failed to (?:download|get|fetch|load source)|[Cc]ould not resolve host|because --locked was passed|attempting to make an HTTP request, but --offline`)
+	goNotReady    = regexp.MustCompile(`(?m)module lookup disabled|\.lock: read-only file system|dial tcp|no such host`)
+)
+
+// testsRan reports whether the output of a command that exited 0 shows a test.
+func testsRan(program, output string) bool {
+	output = ansiCodes.ReplaceAllString(output, "")
+	switch program {
+	case "cargo":
+		return ranCargo.MatchString(output)
+	case "go":
+		return ranGo.MatchString(output)
+	case "pytest":
+		return ranPytest.MatchString(output)
+	}
+	return ranNode.MatchString(output)
+}
+
 // affectedTestsGateRunner runs a command on root's files, shown at the path at,
-// in Manvi's sandbox: no network, no host path writable, secrets masked in both
-// places. at differs from root when an auto-fix worktree stands in for the
-// reviewed checkout.
+// in Manvi's sandbox: no network, no host path writable, secrets left out. at
+// differs from root when an auto-fix worktree stands in for the reviewed
+// checkout. A command that exits 0 without running a test has not run.
 func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 	return func(ctx context.Context, dir string, argv []string, timeout time.Duration) PRVerifyCmdResult {
 		notRun := func(err error) PRVerifyCmdResult { return PRVerifyCmdResult{ExitCode: -1, Err: err} }
@@ -148,7 +172,6 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 		if err != nil {
 			return notRun(fmt.Errorf("plan the private copy: %w", err))
 		}
-
 		var asides []string
 		for i, d := range private.Aside {
 			asides = append(asides, filepath.Join(at, filepath.FromSlash(d)), private.PrivateCopyAside(i))
@@ -156,7 +179,7 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 
 		runCtx, cancel := context.WithTimeout(ctx, min(max(timeout, time.Second), maxPRVerifyCheckTimeout))
 		defer cancel()
-		full := append([]string{bins[0], "-c", affectedTestsGateCopyScript, "sh", bins[1], sandbox.PrivateCopySource, at, filepath.ToSlash(rel), strconv.Itoa(len(private.Aside))}, asides...)
+		full := append([]string{bins[0], "-c", affectedTestsGateCopyScript, "sh", bins[1], at, filepath.ToSlash(rel), strconv.Itoa(len(private.Aside))}, asides...)
 		full = append(append(full, bins[2]), argv[1:]...)
 		wrapped, err := prVerifyWrapExec(runCtx, sandbox.WorkspaceSpec{
 			WorktreeRoot: at, ReadOnly: true, PrivateCopy: private,
@@ -176,19 +199,33 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 		proc.ConfigureGroup(cmd)
 		cmd.Dir = at
 		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), affectedTestsGateBuildEnv()...)
-		cmd.Stdin = strings.NewReader(names)
+		archive, writer := io.Pipe()
+		go func() { writer.CloseWithError(writeCopyArchive(writer, root, names)) }()
+		cmd.Stdin = archive
 		var buf bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &buf, &buf
 		err, timedOut := proc.RunBounded(runCtx, cmd.Run)
-		res := PRVerifyCmdResult{Output: truncateReviewText(buf.String(), maxPRVerifyOutputExcerpt), DurationMS: time.Since(start).Milliseconds(), TimedOut: timedOut, Err: err}
+		_ = archive.Close()
+		output := buf.String()
+		res := PRVerifyCmdResult{Output: truncateReviewText(output, maxPRVerifyOutputExcerpt), DurationMS: time.Since(start).Milliseconds(), TimedOut: timedOut, Err: err}
+		program := strings.TrimSuffix(filepath.Base(argv[0]), ".exe")
 		if err != nil {
 			res.ExitCode = -1
 			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
 				res.ExitCode = exitErr.ExitCode()
 			}
-			if res.ExitCode == affectedTestsGateCopyFailed {
-				res.ExitCode, res.Err = -1, fmt.Errorf("the tests could not be started: %s", res.Output)
-			}
+		}
+		switch {
+		case res.ExitCode == affectedTestsGateCopyFailed:
+			res.ExitCode, res.Err = -1, fmt.Errorf("the tests could not be started: %s", res.Output)
+		case program == "pytest" && res.ExitCode == 5: // pytest's own status for "no tests collected"
+			res.ExitCode, res.Err = -1, errNoTestRan
+		case program == "go" && res.ExitCode == 1 && goNotReady.MatchString(output) && !strings.Contains(output, "--- FAIL"):
+			res.ExitCode, res.Err = -1, errors.New("a module's dependencies are not installed, and the sandbox has no network")
+		case program == "cargo" && res.ExitCode == 101 && cargoNotReady.MatchString(output) && !strings.Contains(output, "test result: "):
+			res.ExitCode, res.Err = -1, errors.New("the dependencies are not installed or not locked, and the sandbox has no network")
+		case res.ExitCode == 0 && err == nil && !testsRan(program, output):
+			res.ExitCode, res.Err = -1, errNoTestRan
 		}
 		return res
 	}
@@ -201,54 +238,99 @@ func insideEither(p string, roots ...string) bool {
 	})
 }
 
-// planPrivateCopy lists the files of root to copy, NUL-separated, and what is
-// shown in place from at: its git metadata and whatever git ignores there, which
-// is where dependencies are installed. Links are never bound, since one could
-// point at something the sandbox masks.
-func planPrivateCopy(ctx context.Context, root, at string) (string, *sandbox.PrivateCopy, error) {
+// writeCopyArchive writes the named files of root as a tar stream. It reads
+// through os.Root, so no link in the checkout can lead it outside.
+func writeCopyArchive(w io.Writer, root string, names []string) error {
+	dir, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+	out := tar.NewWriter(w)
+	add := func(name string) error {
+		info, err := dir.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil // tracked, and deleted by the change
+		}
+		if err != nil {
+			return err
+		}
+		link := ""
+		switch {
+		case info.Mode()&fs.ModeSymlink != 0:
+			if link, err = dir.Readlink(name); err != nil {
+				return err
+			}
+		case !info.IsDir() && !info.Mode().IsRegular():
+			return nil
+		}
+		head, err := tar.FileInfoHeader(info, link)
+		if err != nil {
+			return err
+		}
+		head.Name, head.Format = name, tar.FormatPAX
+		if info.IsDir() {
+			head.Name += "/"
+		}
+		if err := out.WriteHeader(head); err != nil || !info.Mode().IsRegular() {
+			return err
+		}
+		f, err := dir.Open(name)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = f.Close() }()
+		_, err = io.CopyN(out, f, info.Size())
+		return err
+	}
+	for _, name := range names {
+		if err := add(name); err != nil {
+			return fmt.Errorf("copy %s: %w", name, err)
+		}
+	}
+	return out.Close()
+}
+
+// planPrivateCopy lists the files of root to copy, without the secrets Manvi
+// finds, and what is shown in place from at: its git metadata and whatever git
+// ignores there, which is where dependencies are installed. Links are never
+// bound, since one could point at something the sandbox masks.
+func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.PrivateCopy, error) {
 	files, err := scanGit(ctx, root, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	ignored, err := scanGit(ctx, at, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
 	secretFiles, secretDirs, err := sandbox.FindSecretPaths(ctx, root, nil)
 	if err != nil {
-		return "", nil, err
+		return nil, nil, err
 	}
-	out := &sandbox.PrivateCopy{From: root}
-	under := func(paths []string) (rels []string) {
-		for _, p := range paths {
-			if rel, err := filepath.Rel(root, p); err == nil && filepath.IsLocal(rel) && rel != "." {
-				rels = append(rels, filepath.ToSlash(rel))
-			}
-		}
-		return rels
-	}
-	out.HideFiles, out.HideDirs = under(secretFiles), under(secretDirs)
-	hidden := func(rel string) bool {
-		return slices.Contains(out.HideFiles, rel) || slices.ContainsFunc(out.HideDirs, func(d string) bool { return rel == d || strings.HasPrefix(rel, d+"/") })
+	secret := func(rel string) bool {
+		p := filepath.Join(root, filepath.FromSlash(rel))
+		return slices.Contains(secretFiles, p) || slices.ContainsFunc(secretDirs, func(d string) bool {
+			return p == d || strings.HasPrefix(p, d+string(filepath.Separator))
+		})
 	}
 
-	var names strings.Builder
+	var names []string
 	seen := map[string]bool{}
 	for rel := range strings.SplitSeq(string(files), "\x00") {
 		rel = strings.TrimSuffix(rel, "/")
-		if rel == "" || seen[rel] || hidden(rel) || strings.HasPrefix(rel, ".devmap/") {
+		if rel == "" || seen[rel] || secret(rel) || strings.HasPrefix(rel, ".devmap/") {
 			continue
 		}
 		seen[rel] = true
-		if _, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel))); err == nil {
-			names.WriteString(rel + "\x00")
-		}
+		names = append(names, rel)
 	}
+	out := &sandbox.PrivateCopy{}
 	for rel := range strings.SplitSeq(".git\x00"+string(ignored), "\x00") {
 		rel = strings.TrimSuffix(rel, "/")
 		switch path.Base(rel) {
 		case ".", ".devmap", "target", "coverage", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache":
-			continue // empty, or a cache the command makes for itself
+			continue // empty, or something the command makes for itself
 		}
 		info, err := os.Lstat(filepath.Join(at, filepath.FromSlash(rel)))
 		if err != nil || !(info.IsDir() || info.Mode().IsRegular()) || seen[rel] {
@@ -260,487 +342,17 @@ func planPrivateCopy(ctx context.Context, root, at string) (string, *sandbox.Pri
 			out.Keep = append(out.Keep, rel)
 		}
 		if len(out.Keep)+len(out.Aside) > affectedTestsGateMaxKept {
-			return "", nil, fmt.Errorf("more than %d ignored paths", affectedTestsGateMaxKept)
+			return nil, nil, fmt.Errorf("more than %d ignored paths", affectedTestsGateMaxKept)
 		}
 	}
-	return names.String(), out, nil
-}
-
-const affectedTestsGateMaxFiles = 50_000
-
-// planAffectedTestsGate turns the changed files and the tests DevMap reached into
-// commands. It reads files and runs nothing. A changed file it cannot place in a
-// project is returned in unplaced, for the caller to report as not run.
-func planAffectedTestsGate(root string, changed, reached []string) (groups []testplan.Group, unplaced []string) {
-	crates := map[string]map[string]bool{}   // workspace dir -> crates; nil means all of them
-	packages := map[string]map[string]bool{} // module dir -> package dirs; nil means all of them
-	suites := map[string]testplan.Group{}    // project dir -> its whole suite
-	placed := map[string]bool{}              // project dir that has a selected test
-	add := func(m map[string]map[string]bool, dir string, names []string) {
-		if have, ok := m[dir]; ok && have == nil {
-			return
-		}
-		if names == nil {
-			m[dir] = nil
-			return
-		}
-		if m[dir] == nil {
-			m[dir] = map[string]bool{}
-		}
-		for _, n := range names {
-			m[dir][n] = true
-		}
-	}
-
-	workspaces := map[string]*cargoWorkspace{}
-	modules := map[string]*goModule{}
-	for _, file := range changed {
-		file = path.Clean(filepath.ToSlash(file))
-		switch testplan.DetectLanguage(file) {
-		case testplan.LangGo:
-			dir, ok := nearestFile(root, path.Dir(file), "go.mod")
-			if !ok {
-				unplaced = append(unplaced, file)
-				continue
-			}
-			if modules[dir] == nil {
-				modules[dir] = readGoModule(root, dir)
-			}
-			add(packages, dir, modules[dir].dependents(relDir(dir, path.Dir(file))))
-		case testplan.LangRust:
-			dir, ok := cargoWorkspaceOf(root, file)
-			if !ok {
-				unplaced = append(unplaced, file)
-				continue
-			}
-			if workspaces[dir] == nil {
-				workspaces[dir] = readCargoWorkspace(root, dir)
-			}
-			add(crates, dir, workspaces[dir].dependents(file))
-		case testplan.LangPython, testplan.LangTypeScript, testplan.LangSwift:
-			suite, ok := wholeSuite(root, file)
-			if !ok {
-				unplaced = append(unplaced, file)
-				continue
-			}
-			suites[suite.Kind+"\x00"+suite.WorkDir] = suite
-		default:
-			// Not source: a manifest, a fixture, a document. The build system
-			// may read it, so every project around it runs in full.
-			if dir, ok := nearestFile(root, path.Dir(file), "go.mod"); ok {
-				add(packages, dir, nil)
-			}
-			if dir, ok := cargoWorkspaceOf(root, file); ok {
-				add(crates, dir, nil)
-			}
-		}
-	}
-
-	defer func() {
-		for i, g := range groups {
-			if len(g.Argv) > 3 && g.Argv[0] == "npx" && g.Argv[1] == "--no-install" {
-				groups[i].Argv = append([]string{"sh", "-c", affectedTestsGateLocalBin}, g.Argv[2:]...)
-			}
-		}
-	}()
-	for _, g := range testplan.PlanTests(root, collectable(reached), testplan.Options{}).Groups {
-		switch g.Kind {
-		case testplan.LangGo:
-			names := make([]string, 0, len(g.Targets))
-			for _, t := range g.Targets {
-				names = append(names, path.Clean(t))
-			}
-			add(packages, g.WorkDir, names)
-		case testplan.LangRust:
-			dir, ok := cargoWorkspaceOf(root, path.Join(g.WorkDir, "Cargo.toml"))
-			if !ok {
-				unplaced = append(unplaced, g.Files...)
-				continue
-			}
-			add(crates, dir, g.Targets)
-		default:
-			key := g.Kind + "\x00" + g.WorkDir
-			if suite, ok := suites[key]; ok && len(g.Files) > maxPRAffectedTestPaths {
-				g = suite
-			}
-			placed[key] = true
-			groups = append(groups, g)
-		}
-	}
-	for _, dir := range sortedNames(packages) {
-		argv := []string{"go", "test", "-count=1"}
-		if packages[dir] == nil {
-			argv = append(argv, "./...")
-		}
-		for _, p := range sortedNames(packages[dir]) {
-			argv = append(argv, "./"+p)
-		}
-		groups = append(groups, testplan.Group{Kind: testplan.LangGo, Runner: testplan.RunnerGo, WorkDir: dir, Targets: argv[3:], Argv: argv})
-	}
-	for _, dir := range sortedNames(crates) {
-		argv, targets := []string{"cargo", "test", "--locked"}, sortedNames(crates[dir])
-		if crates[dir] == nil {
-			argv, targets = append(argv, "--workspace"), []string{"--workspace"}
-		}
-		for _, c := range sortedNames(crates[dir]) {
-			argv = append(argv, "-p", c)
-		}
-		groups = append(groups, testplan.Group{Kind: testplan.LangRust, Runner: testplan.RunnerCargo, WorkDir: dir, Targets: targets, Argv: argv})
-	}
-	for _, key := range sortedNames(suites) {
-		if !placed[key] {
-			groups = append(groups, suites[key])
-		}
-	}
-	return groups, unplaced
-}
-
-func sortedNames[V any](m map[string]V) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
-	}
-	slices.Sort(out)
-	return out
-}
-
-// collectable drops the Python files pytest would not collect by itself: DevMap
-// calls every file under tests/ a test, and importing a helper or a typing
-// sample as one can fail on healthy code.
-func collectable(paths []string) []string {
-	return slices.DeleteFunc(slices.Clone(paths), func(p string) bool {
-		base := path.Base(p)
-		return strings.HasSuffix(base, ".py") && base != "conftest.py" && !strings.HasPrefix(base, "test_") && !strings.HasSuffix(base, "_test.py")
-	})
-}
-
-// wholeSuite is the command that runs every test of the project file is in.
-func wholeSuite(root, file string) (testplan.Group, bool) {
-	probe := path.Join(path.Dir(file), "test_manvi_probe.py")
-	if testplan.DetectLanguage(file) == testplan.LangTypeScript {
-		probe = path.Join(path.Dir(file), "manvi-probe.test.ts")
-	}
-	groups := testplan.PlanTests(root, []string{probe}, testplan.Options{}).Groups
-	if len(groups) != 1 || testplan.DetectLanguage(file) == testplan.LangSwift {
-		return testplan.Group{}, false
-	}
-	g := groups[0]
-	g.Argv = slices.DeleteFunc(slices.Clone(g.Argv), func(a string) bool { return slices.Contains(g.Targets, a) || a == "--runTestsByPath" })
-	g.Targets, g.Files = []string{"."}, nil
-	return g, true
-}
-
-func nearestFile(root, dir, name string) (string, bool) {
-	for {
-		if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(dir), name)); err == nil && info.Mode().IsRegular() {
-			return dir, true
-		}
-		if dir == "." || dir == "/" {
-			return "", false
-		}
-		dir = path.Dir(dir)
-	}
-}
-
-func relDir(base, dir string) string {
-	if base == "." {
-		return dir
-	}
-	if dir == base {
-		return "."
-	}
-	return strings.TrimPrefix(dir, base+"/")
-}
-
-// goModule is which package directories of a module import which.
-type goModule struct {
-	users    map[string][]string // package dir -> dirs whose non-test code imports it
-	testers  map[string][]string // package dir -> dirs whose tests import it
-	hasTests map[string]bool
-	complete bool
-}
-
-func readGoModule(root, dir string) *goModule {
-	m := &goModule{users: map[string][]string{}, testers: map[string][]string{}, hasTests: map[string]bool{}}
-	base := filepath.Join(root, filepath.FromSlash(dir))
-	mod, err := os.ReadFile(filepath.Join(base, "go.mod")) //nolint:gosec // inside the reviewed checkout
-	if err != nil {
-		return m
-	}
-	name := regexp.MustCompile(`(?m)^module\s+"?([^\s"]+)`).FindSubmatch(mod)
-	if name == nil {
-		return m
-	}
-	files := 0
-	err = filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			n := d.Name()
-			if p == base {
-				return nil
-			}
-			if n == "testdata" || n == "vendor" || strings.HasPrefix(n, ".") || strings.HasPrefix(n, "_") {
-				return filepath.SkipDir
-			}
-			if _, statErr := os.Stat(filepath.Join(p, "go.mod")); statErr == nil {
-				return filepath.SkipDir // another module
-			}
-			return nil
-		}
-		if !strings.HasSuffix(p, ".go") || !d.Type().IsRegular() {
-			return nil
-		}
-		if files++; files > affectedTestsGateMaxFiles {
-			return errors.New("too many files")
-		}
-		rel, err := filepath.Rel(base, filepath.Dir(p))
-		if err != nil {
-			return err
-		}
-		pkg, test := filepath.ToSlash(rel), strings.HasSuffix(p, "_test.go")
-		m.hasTests[pkg] = m.hasTests[pkg] || test
-		f, err := parser.ParseFile(token.NewFileSet(), p, nil, parser.ImportsOnly)
-		if err != nil {
-			return err
-		}
-		for _, imp := range f.Imports {
-			used, _ := strconv.Unquote(imp.Path.Value)
-			if used != string(name[1]) && !strings.HasPrefix(used, string(name[1])+"/") {
-				continue
-			}
-			used = strings.TrimPrefix(strings.TrimPrefix(used, string(name[1])), "/")
-			if used == "" {
-				used = "."
-			}
-			if test {
-				m.testers[used] = append(m.testers[used], pkg)
-			} else {
-				m.users[used] = append(m.users[used], pkg)
-			}
-		}
-		return nil
-	})
-	m.complete = err == nil
-	return m
-}
-
-// dependents is pkg and every package whose tests build it, or nil for all of
-// them when the module could not be read in full or none of those has tests.
-func (m *goModule) dependents(pkg string) []string {
-	if !m.complete {
-		return nil
-	}
-	seen, todo := map[string]bool{pkg: true}, []string{pkg}
-	for len(todo) > 0 {
-		p := todo[0]
-		todo = todo[1:]
-		for _, u := range m.users[p] {
-			if !seen[u] {
-				seen[u] = true
-				todo = append(todo, u)
-			}
-		}
-	}
-	for _, p := range sortedNames(seen) {
-		for _, t := range m.testers[p] {
-			seen[t] = true
-		}
-	}
-	out := slices.DeleteFunc(sortedNames(seen), func(p string) bool { return !m.hasTests[p] })
-	if len(out) == 0 {
-		return nil
-	}
-	return out
-}
-
-// cargoWorkspace is which crates of a workspace depend on which.
-type cargoWorkspace struct {
-	dirs     map[string]string   // crate -> directory
-	users    map[string][]string // crate -> crates that name it as a dependency
-	complete bool
-}
-
-var (
-	cargoTable    = regexp.MustCompile(`^\s*\[+\s*([^\]]+?)\s*\]+`)
-	cargoKey      = regexp.MustCompile(`^\s*"?([A-Za-z0-9_-]+)"?\s*(?:\.[A-Za-z0-9_.-]+\s*)?=`)
-	cargoRename   = regexp.MustCompile(`\bpackage\s*=\s*"([^"]+)"`)
-	cargoPathDep  = regexp.MustCompile(`\bpath\s*=\s*"([^"]+)"`)
-	cargoQuoted   = regexp.MustCompile(`"([^"]*)"`)
-	cargoComments = regexp.MustCompile(`(?m)^\s*#.*$`)
-)
-
-func readManifest(root, dir string) (string, bool) {
-	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(dir), "Cargo.toml")) //nolint:gosec // inside the reviewed checkout
-	return cargoComments.ReplaceAllString(string(raw), ""), err == nil
-}
-
-// tables calls fn for every line of a manifest with the table it is in.
-func tables(manifest string, fn func(table, line string)) {
-	table := ""
-	for line := range strings.Lines(manifest) {
-		if m := cargoTable.FindStringSubmatch(line); m != nil && !strings.Contains(strings.SplitN(line, "]", 2)[0], "=") {
-			table = strings.ReplaceAll(m[1], `"`, "")
-			fn(table, "")
-			continue
-		}
-		fn(table, line)
-	}
-}
-
-func hasTable(manifest, want string) bool {
-	found := false
-	tables(manifest, func(table, _ string) { found = found || table == want })
-	return found
-}
-
-// cargoWorkspaceOf is the directory cargo runs in for file: the nearest manifest
-// above it that declares a workspace, else the nearest one.
-func cargoWorkspaceOf(root, file string) (string, bool) {
-	first, ok := nearestFile(root, path.Dir(file), "Cargo.toml")
-	if !ok {
-		return "", false
-	}
-	for dir := first; ; dir = path.Dir(dir) {
-		if text, readable := readManifest(root, dir); readable && hasTable(text, "workspace") {
-			return dir, true
-		}
-		if dir == "." || dir == "/" {
-			return first, true
-		}
-	}
-}
-
-func readCargoWorkspace(root, dir string) *cargoWorkspace {
-	w := &cargoWorkspace{dirs: map[string]string{}, users: map[string][]string{}, complete: true}
-	top, ok := readManifest(root, dir)
-	if !ok {
-		w.complete = false
-		return w
-	}
-	lists := map[string][]string{}
-	renamed := map[string]string{} // a workspace dependency's key -> the crate it names
-	open := ""
-	tables(top, func(table, line string) {
-		switch {
-		case table == "workspace":
-			if m := cargoKey.FindStringSubmatch(line); m != nil {
-				open = m[1]
-			}
-			for _, q := range cargoQuoted.FindAllStringSubmatch(line, -1) {
-				lists[open] = append(lists[open], q[1])
-			}
-		case table == "workspace.dependencies":
-			if m, r := cargoKey.FindStringSubmatch(line), cargoRename.FindStringSubmatch(line); m != nil && r != nil {
-				renamed[m[1]] = r[1]
-			}
-		case strings.HasPrefix(table, "workspace.dependencies."):
-			if r := cargoRename.FindStringSubmatch(line); r != nil {
-				renamed[strings.TrimPrefix(table, "workspace.dependencies.")] = r[1]
-			}
-		}
-	})
-
-	todo := []string{dir}
-	for _, member := range lists["members"] {
-		hits, err := filepath.Glob(filepath.Join(root, filepath.FromSlash(dir), filepath.FromSlash(member)))
-		if err != nil {
-			w.complete = false
-		}
-		for _, h := range hits {
-			if rel, err := filepath.Rel(root, h); err == nil {
-				todo = append(todo, filepath.ToSlash(rel))
-			}
-		}
-	}
-	excluded := func(d string) bool {
-		return slices.ContainsFunc(lists["exclude"], func(x string) bool {
-			x = path.Join(dir, x)
-			return d == x || strings.HasPrefix(d, x+"/")
-		})
-	}
-	needs, seen := map[string]map[string]bool{}, map[string]bool{}
-	for len(todo) > 0 {
-		d := path.Clean(todo[0])
-		todo = todo[1:]
-		if seen[d] || d == ".." || strings.HasPrefix(d, "../") || (d != dir && excluded(d)) {
-			continue
-		}
-		seen[d] = true
-		text, ok := readManifest(root, d)
-		if !ok {
-			continue // a member glob also matches plain directories
-		}
-		name := parseCargoPackageName(text)
-		names := map[string]bool{}
-		tables(text, func(table, line string) {
-			section := table[strings.LastIndex(table, ".")+1:]
-			inline := strings.HasSuffix(section, "dependencies") && !strings.HasPrefix(table, "workspace")
-			sub := ""
-			if i := strings.LastIndex(table, "dependencies."); i >= 0 && !strings.HasPrefix(table, "workspace") {
-				sub = table[i+len("dependencies."):]
-				names[sub], names[renamed[sub]] = true, true
-			}
-			if !inline && sub == "" {
-				return
-			}
-			if inline {
-				if m := cargoKey.FindStringSubmatch(line); m != nil {
-					names[m[1]], names[renamed[m[1]]] = true, true
-				}
-			}
-			if r := cargoRename.FindStringSubmatch(line); r != nil {
-				names[r[1]] = true
-			}
-			if p := cargoPathDep.FindStringSubmatch(line); p != nil {
-				todo = append(todo, path.Join(d, p[1])) // a path dependency is a member too
-			}
-		})
-		if name != "" {
-			w.dirs[name], needs[name] = d, names
-		}
-	}
-	for user, names := range needs {
-		for n := range names {
-			if _, ok := w.dirs[n]; ok && n != user {
-				w.users[n] = append(w.users[n], user)
-			}
-		}
-	}
-	return w
-}
-
-// dependents is the crate file belongs to and every crate that depends on it, or
-// nil for the whole workspace when no member owns the file.
-func (w *cargoWorkspace) dependents(file string) []string {
-	owner, best := "", -1
-	for name, dir := range w.dirs {
-		if (dir == "." || strings.HasPrefix(file, dir+"/")) && len(strings.TrimPrefix(dir, ".")) > best {
-			owner, best = name, len(strings.TrimPrefix(dir, "."))
-		}
-	}
-	if owner == "" || !w.complete {
-		return nil
-	}
-	seen, todo := map[string]bool{owner: true}, []string{owner}
-	for len(todo) > 0 {
-		c := todo[0]
-		todo = todo[1:]
-		for _, u := range w.users[c] {
-			if !seen[u] {
-				seen[u] = true
-				todo = append(todo, u)
-			}
-		}
-	}
-	return sortedNames(seen)
+	return names, out, nil
 }
 
 // runAffectedTestsGate plans and runs. It always returns at least one check, so
-// a selection of nothing is reported as not run and never as silence.
-func runAffectedTestsGate(ctx context.Context, root string, changed, reached []string, runner PRVerifyCmdRunner) []PRVerificationCheck {
-	groups, unplaced := planAffectedTestsGate(root, changed, reached)
+// a selection of nothing is reported as not run and never as silence. whole is for
+// a list of reached tests that was computed for other changes than these.
+func runAffectedTestsGate(ctx context.Context, root string, changed, reached []string, whole bool, runner PRVerifyCmdRunner) []PRVerificationCheck {
+	groups, unplaced := planAffectedTestsGate(root, changed, reached, whole)
 	var checks []PRVerificationCheck
 	for i, g := range groups {
 		name := "affected_tests:" + g.Kind
@@ -757,7 +369,7 @@ func runAffectedTestsGate(ctx context.Context, root string, changed, reached []s
 	}
 	if len(unplaced) > 0 {
 		checks = append(checks, PRVerificationCheck{Name: "affected_tests:unsupported", Kind: PRCheckKindAffectedTests, Status: PRCheckNotRun,
-			Reason: "changed files in no project with a supported test runner", Targets: unplaced})
+			Reason: "files in no project with a supported test runner, or tests it cannot run", Targets: unplaced})
 	}
 	if len(checks) == 0 {
 		checks = append(checks, PRVerificationCheck{Name: "affected_tests", Kind: PRCheckKindAffectedTests, Status: PRCheckNotRun,
@@ -767,7 +379,8 @@ func runAffectedTestsGate(ctx context.Context, root string, changed, reached []s
 }
 
 // verifyAutoFixTestsGate verifies a patch only when every planned test command
-// ran and passed.
+// ran a test and passed. The tests DevMap reached were computed for the reviewed
+// pull request, not for the patch, so they only ever add to what runs.
 func (m *PRReviewModule) verifyAutoFixTestsGate(ctx context.Context, checkout, wtDir string, changed, reached, notes []string) (string, error) {
 	runner := m.Deps.RunVerificationCmd
 	if runner == nil {
@@ -779,7 +392,7 @@ func (m *PRReviewModule) verifyAutoFixTestsGate(ctx context.Context, checkout, w
 		}
 		runner = affectedTestsGateRunner(wtDir, checkout)
 	}
-	for _, tc := range runAffectedTestsGate(ctx, wtDir, changed, reached, runner) {
+	for _, tc := range runAffectedTestsGate(ctx, wtDir, changed, reached, true, runner) {
 		notes = append(notes, fmt.Sprintf("%s:%s", tc.Name, tc.Status))
 		if tc.Status != PRCheckPassed {
 			return strings.Join(notes, ", "), fmt.Errorf("affected test check %s %s: %s", tc.Name, tc.Status, tc.Reason)

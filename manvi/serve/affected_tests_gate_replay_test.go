@@ -60,6 +60,8 @@ type replayAnswer struct {
 	Paths       []string              `json:"paths"`
 	Complete    bool                  `json:"blast_complete"`
 	Commands    []replayCommand       `json:"commands"`
+	TestsAsked  []replayCommand       `json:"tests_commands"` // what each arm asked for
+	FixAsked    []replayCommand       `json:"fix_commands"`
 	Checks      []PRVerificationCheck `json:"checks"`
 	FixVerified bool                  `json:"fix_verified"`
 	FixSummary  string                `json:"fix_summary"`
@@ -102,7 +104,9 @@ func TestAffectedTestsGateReplay(t *testing.T) {
 	if job.Mode == "sandboxed" {
 		ans.Backend = string(sandbox.ProbeHostContainment(ctx).Backend)
 	}
+	asked := &ans.TestsAsked
 	runner := func(ctx context.Context, dir string, argv []string, timeout time.Duration) PRVerifyCmdResult {
+		*asked = append(*asked, replayCommand{Dir: dir, Argv: argv})
 		key := dir + "\x00" + strings.Join(argv, "\x00")
 		if r, ok := seen[key]; ok {
 			return r
@@ -147,6 +151,7 @@ func TestAffectedTestsGateReplay(t *testing.T) {
 		}
 		return err.Error()
 	}
+	asked = &ans.FixAsked
 	fixDir := job.Dir
 	if job.FixDir != "" {
 		fixDir = job.FixDir
@@ -163,6 +168,11 @@ func TestAffectedTestsGateReplay(t *testing.T) {
 	}
 	ans.FixSummary, err = m.verifyAutoFixWorktreeWithDevmap(ctx, job.BaseDir, fixDir, job.Changed, ans.Paths, nil)
 	ans.FixVerified, ans.FixError = err == nil, note(err)
+	if affectedTestsGateOn() { // these two arms are about the shipped gate
+		writeReplayAnswer(t, ans)
+		return
+	}
+	asked = new([]replayCommand)
 	// `manvi serve` is the only shipped caller that can auto-fix, and it never
 	// opts in to running repository commands.
 	shipped := &PRReviewModule{Deps: PRReviewDeps{VerifierBinary: job.Verifier, Devmap: m.Deps.Devmap}}
@@ -178,6 +188,11 @@ func TestAffectedTestsGateReplay(t *testing.T) {
 	ans.Dcverify = string(rep.Verdict)
 	ans.DcverifyWhy = append(append([]string{}, rep.Degraded...), rep.Omitted...)
 
+	writeReplayAnswer(t, ans)
+}
+
+func writeReplayAnswer(t *testing.T, ans replayAnswer) {
+	t.Helper()
 	out, err := json.Marshal(ans)
 	if err != nil {
 		t.Fatal(err)

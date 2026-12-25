@@ -245,6 +245,11 @@ class Commands:
 
 # ---- gates ------------------------------------------------------------------------
 
+def expected(repo):
+    """The ids that need a verdict before anything is judged."""
+    return {c["id"] for c in changes(repo) if c["execute"]}
+
+
 def index(root, env=None):
     subprocess.run([DEVMAP, "--root", str(root), "--no-daemon", "--progress", "never", "build"], check=True, capture_output=True, cwd=root,
                    env=dict(os.environ, **(env or {})))
@@ -276,8 +281,17 @@ def tests_verdict(checks):
     return "fail" if "failed" in status else "pass" if status and set(status) == {"passed"} else "undecided"
 
 
-def fix_verdict(verified, error):
-    return "pass" if verified else "undecided" if "not_run" in error or "disabled" in error else "fail"
+def fix_verdict(verified, error, summary):
+    """A check that could not decide is not a red. Manvi says so in the error or
+    in the summary, depending on the check."""
+    if verified:
+        return "pass"
+    said = f"{error} {summary}"
+    return "undecided" if any(w in said for w in ("not_run", "disabled", "degraded", "incomplete", "unavailable", "unverified")) else "fail"
+
+
+def run_key(r):
+    return json.dumps([r["arm"], r["rel"], r["argv"]])
 
 
 class Sandbox:
@@ -307,9 +321,13 @@ class Sandbox:
         finally:
             git(self.root, "worktree", "remove", "--force", str(wt))
             shutil.rmtree(parent, ignore_errors=True)
-        return {"tests": tests_verdict(ans["checks"] or []), "fix": fix_verdict(ans["fix_verified"], ans["fix_error"]), "fix_error": ans["fix_error"],
+        def place(d):
+            base = str(wt) if d.startswith(str(wt)) else str(self.root)
+            return {"arm": "fix" if base == str(wt) else "tests", "rel": os.path.relpath(d, base)}
+        return {"tests": tests_verdict(ans["checks"] or []), "fix": fix_verdict(ans["fix_verified"], ans["fix_error"], ans["fix_summary"]), "fix_error": ans["fix_error"],
+                "fix_summary": ans["fix_summary"],
                 "backend": ans.get("backend"), "ms": sum(c["ms"] for c in ans["commands"] or [] if c["dir"].startswith(job["dir"])),
-                "runs": [{"argv": c["argv"], "exit": c["exit"], "ms": c["ms"], "output": c.get("output", "")[-300:]} for c in ans["commands"] or []]}
+                "runs": [{**place(c["dir"]), "argv": c["argv"], "exit": c["exit"], "ms": c["ms"], "output": c.get("output", "")[-300:]} for c in ans["commands"] or []]}
 
     def run(self, job, texts, commands, repeat, extra):
         out = self.once(job, texts, extra)
@@ -325,7 +343,7 @@ class Sandbox:
             finally:
                 for p, text in now.items():
                     (self.root / p).write_text(text)
-            self.on_clean[key] = {"tests": got["tests"], "fix": got["fix"]}
+            self.on_clean[key] = {"tests": got["tests"], "fix": got["fix"], "red": sorted(run_key(r) for r in got["runs"] if r["exit"] > 0)}
         out["on_clean"] = self.on_clean.get(key)
         return out
 
@@ -346,8 +364,8 @@ def manvi_gate(job, cmds, scratch, env, sandbox=None, texts=None, repeat=False, 
     plan["commands"], plan["paths"], plan["checks"] = plan["commands"] or [], plan["paths"] or [], plan["checks"] or []
     out = {"paths": plan["paths"], "complete": plan["blast_complete"], "commands": [c["argv"] for c in plan["commands"]],
            "dirs": [os.path.relpath(c["dir"], job["dir"]) for c in plan["commands"]], "dcverify": plan["dcverify"], "dcverify_why": plan["dcverify_why"],
-           "default": fix_verdict(plan["default_verified"], plan["default_error"]), "default_error": plan["default_error"],
-           "serve": fix_verdict(plan["serve_verified"], plan["serve_error"]), "planned_checks": [(c["name"], c["status"]) for c in plan["checks"]]}
+           "default": fix_verdict(plan["default_verified"], plan["default_error"], ""), "default_error": plan["default_error"],
+           "serve": fix_verdict(plan["serve_verified"], plan["serve_error"], ""), "planned_checks": [(c["name"], c["status"]) for c in plan["checks"]]}
     if not cmds.enabled:
         return out
     if sandbox:      # first, while no open run has compiled the change
@@ -357,7 +375,7 @@ def manvi_gate(job, cmds, scratch, env, sandbox=None, texts=None, repeat=False, 
         r = cmds.run(c["argv"], c["dir"])
         got["\0".join([c["dir"], *c["argv"]])] = {k: r[k] for k in ("exit", "timed_out", "ms")}
     ans = manvi(dict(job, mode="open", results=got), scratch, env)
-    out["open"] = {"tests": tests_verdict(ans["checks"] or []), "fix": fix_verdict(ans["fix_verified"], ans["fix_error"]), "fix_error": ans["fix_error"],
+    out["open"] = {"tests": tests_verdict(ans["checks"] or []), "fix": fix_verdict(ans["fix_verified"], ans["fix_error"], ans["fix_summary"]), "fix_error": ans["fix_error"],
                    "ms": sum(r["ms"] for r in got.values())}
     return out
 
@@ -586,10 +604,11 @@ def prototype(repo, limit=None, only=None):
                    "blast": blast(root, pin)}
             git(root, "reset", "-q", "--mixed", pin)
             plan = manvi(dict(job, mode="plan"), scratch, dict(env, **extra))
-            commands = plan["commands"] or []
-            row = {"id": c["id"], "repo": name, "kind": c["kind"], "broken": c["broken"], "paths": sorted(texts), "commands": [x["argv"] for x in commands],
-                   "dirs": [os.path.relpath(x["dir"], root) for x in commands]}
-            row["sandboxed"] = sandbox.run(job, texts, row["commands"], not c["broken"], extra)
+            row = {"id": c["id"], "repo": name, "kind": c["kind"], "broken": c["broken"], "paths": sorted(texts)}
+            for arm in ("tests", "fix"):
+                asked = plan[arm + "_commands"] or []
+                row[arm] = {"commands": [x["argv"] for x in asked], "dirs": [os.path.relpath(x["dir"], root) for x in asked]}
+            row["sandboxed"] = sandbox.run(job, texts, [row["tests"], row["fix"]], not c["broken"], extra)
         finally:
             git(root, "reset", "-q", "--hard", pin)
         row["wall_s"] = round(time.time() - t, 1)
