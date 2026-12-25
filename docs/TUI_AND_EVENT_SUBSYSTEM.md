@@ -74,6 +74,9 @@ type Event struct {
     Grantable  bool     `json:"grantable,omitempty"`
     GrantID    string   `json:"grant_id,omitempty"`
     GrantedBy  string   `json:"granted_by,omitempty"`
+    // How many overrides are in the earlier turns this event stands in for, when a
+    // resumed session opens on its last turns. For the terminal only, never on the wire.
+    EarlierGrants     int               `json:"-"`
     Demoted           string            `json:"demoted,omitempty"`
     Degraded          []string          `json:"degraded,omitempty"`
     QualificationKind QualificationKind `json:"qualification_kind,omitempty"` // "posture", "grant", "degraded" or "hard_rule"; absent when not classified
