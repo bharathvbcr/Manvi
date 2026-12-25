@@ -1,0 +1,61 @@
+{
+ "schema_version": 1,
+ "description": "Held-out repositories of the affected-tests-gate study. The tuning repositories are DevCouncil's benchmarks/test-selection/corpus.json.",
+ "repositories": [
+  {
+   "name": "mdbook",
+   "url": "https://github.com/rust-lang/mdBook",
+   "commit": "fa459cce6a11308d9e8e522ea98e7e194dc8ce65",
+   "language": "rust",
+   "split": "held_out",
+   "source_roots": [
+    "src/",
+    "crates/"
+   ],
+   "exclude": [
+    "crates/xtask/",
+    "crates/mdbook-compare/"
+   ]
+  },
+  {
+   "name": "snapbox",
+   "url": "https://github.com/assert-rs/snapbox",
+   "commit": "e5f878bdd2bb90d7222ee94dafdc42344a832e28",
+   "language": "rust",
+   "split": "held_out",
+   "source_roots": [
+    "crates/"
+   ]
+  },
+  {
+   "name": "hyperfine",
+   "url": "https://github.com/sharkdp/hyperfine",
+   "commit": "c5161524980522320c7d3425e714cc0965a869a5",
+   "language": "rust",
+   "split": "held_out",
+   "source_roots": [
+    "src/"
+   ]
+  },
+  {
+   "name": "jinja",
+   "url": "https://github.com/pallets/jinja",
+   "commit": "b09c8735acaa4c2672efd24a254c417c161c0ded",
+   "language": "python",
+   "split": "held_out",
+   "source_roots": [
+    "src/"
+   ]
+  },
+  {
+   "name": "echo",
+   "url": "https://github.com/labstack/echo",
+   "commit": "207d69645f7c30977d507021d4cf68d604fdaca1",
+   "language": "go",
+   "split": "held_out",
+   "source_roots": [
+    ""
+   ]
+  }
+ ]
+}

@@ -1,0 +1,166 @@
+# Study: do the gates go red on broken code? (`MANVI_EXP_AFFECTED_TESTS_GATE`)
+
+- **Study ID**: `affected-tests-gate`
+- **Repository**: `Manvi`
+- **Flag**: `MANVI_EXP_AFFECTED_TESTS_GATE` (environment variable, reserved for the one prototype the protocol allows)
+- **Code references**: `bench/affected_tests_gate/`, `manvi/serve/pr_review_verify.go`, `manvi/serve/pr_review.go`, DevCouncil `backend/go_orchestrator/cmd/dctestselect`
+- **Status**: `proposed` (the ledger allows `active` only once the flag is in the code)
+- **Owning loop**: `manvi-verify`
+
+The sections up to and including "Refuting result" were committed before any
+gate ran on any change of this study. Later changes go under "Deviations".
+
+## Why this
+
+DevCouncil's `test-selection` study measured which test *files* DevMap selects.
+On 274 mutants its shipped selection missed every failing file on 14.2%. No gate
+was executed there. A gate also widens the selection to a package or crate, runs
+a command in a sandbox, and turns the outcome into a verdict. This study replays
+changes whose effect is known through the gates themselves. No model is called
+and nothing is spent. It says nothing about whether agents do better with gates.
+
+## Prior work
+
+ScholarLM was not connected in this session. The survey and verified identifiers
+are in DevCouncil's `docs/research/test-selection.md`. What carries over: failures
+are confirmed by a second run (Machalica et al. 2018, arXiv:1810.05286); mutants
+and reverted real commits are reported apart (Just et al. 2014,
+doi:10.1145/2635868.2635929; Luo et al. 2018, arXiv:1807.08823); a coarse
+dependency closure is the baseline to beat (Legunsen et al. 2016,
+doi:10.1145/2950290.2950361).
+
+## What was already known
+
+- The hypotheses and limits were proposed to the owner and accepted before any
+  gate was run on anything.
+- The tuning changes and their executed outcomes come from the earlier study and
+  have been seen. From those data it is known that on `ripgrep` Manvi's rule would
+  have an empty test list on 14 of 28 usable faults.
+- **A feasibility probe on healthy toy projects, run after the hypotheses were
+  accepted and before this file was committed, found that Manvi's own runner
+  (`defaultPRVerifyCmdRunnerForRoot`, bubblewrap 0.9.0) reports `failed` for a
+  one-test Go module and a one-test Rust crate, and `passed` for a one-test Python
+  project.** The checkout and the Go build cache are read-only inside the sandbox,
+  and a `cargo` that is a symlink to `rustup` is executed as `rustup`. Hypothesis 2
+  is therefore expected to be refuted for the sandboxed gate on Go and Rust. The
+  split below into a sandboxed and an open arm was added because of this probe.
+- For the held-out repositories only the clean suite had been run.
+
+## Protocol
+
+**Repositories** (all external, pinned in `bench/affected_tests_gate/corpus.json`).
+
+- Tuning: the nine of the earlier study. `gson` is Java, which the planner does
+  not support; it is planned and not executed.
+- Held out: `mdbook`, `snapbox` (Rust workspaces with several crates),
+  `hyperfine` (a Rust binary with no library), `jinja` (Python), `echo` (Go).
+  `toml` was tried and left out: one of its workspace members is a fuzzer that
+  never exits under `cargo test`. Rust is over-represented on purpose. No
+  TypeScript or Java repository is held out.
+
+**Changes.**
+
+- *Broken*: up to 40 mutants and 15 reverts of real commits per repository, drawn
+  by the earlier study's generator (seed `20261225`, at most 3 mutants per file).
+  A change counts as broken when the full suite fails on it, fails again on a
+  second run, and the failing test never failed in three clean runs. Changes that
+  do not build, time out, crash the runner or fail no test are excluded and counted.
+- *Harmless*: per held-out repository 20, per tuning repository 5, same seed. Half
+  insert a comment line before a definition, half append an unused private
+  function to a source file. One counts only if the full suite passes on it.
+
+**Execution.** Each change is committed on the pinned tree, `devmap build` indexes
+that commit, and `devmap blast --since <pin> --depth 3` answers, as Manvi asks it.
+Manvi's verdict comes from its own Go functions, called from a build-tagged test
+file. On held-out repositories every planned command is executed. On tuning, all
+Rust changes and ten broken ones of each other repository (first ten by hash of
+their id) are executed; the rest are planned only.
+
+**Gates.**
+
+| Gate | What decides |
+|---|---|
+| `manvi-tests` | `collectAffectedTestPaths` and `runAffectedTestsInDir`: `fail` if any check failed, else `undecided` if any is `not_run` or the list is empty, else `pass` |
+| `manvi-fix` | `verifyAutoFixWorktreeWithDevmap` with affected tests requested. `pass` is `Verified: true`; an error because a check was `not_run` is `undecided` |
+| `manvi-fix-default` | the same with affected tests not requested, which is the default |
+| `dctestselect` | `plan`, `scope`, then the selected commands, or the full suite when `scope` says so. Go and Rust only, because its full suite covers nothing else. The repository sits in DevCouncil's layout with stub modules beside it |
+| `dcverify` | `VerifyPresent` on the changed paths. It runs no tests, so it gets no limit |
+
+`manvi-tests` and `manvi-fix` are run twice: **sandboxed**, with Manvi's own
+runner under bubblewrap, and **open**, with a plain runner in the same checkout
+with a warm build directory. The sandboxed arm is what a user gets. The open arm
+isolates selection and verdict logic. The auto-fix path takes its test list from
+the reviewed pull request, not from the fix; the replay gives it the list for the
+change itself, which favours the gate.
+
+**Baselines.** `package`: the changed package or crate and everything that depends
+on it, from the build system alone (a Python or TypeScript repository here is one
+package, so this is its full suite). `full`: the full suite, which by construction
+fails on every broken change.
+
+**Metrics.** *Missed*: share of broken changes with verdict `pass`. *False alarm*:
+share of harmless changes with verdict `fail`. *Undecided*: always beside both.
+*Cost*: share of test files in the units executed, and command seconds. Mutants
+and reverts are never pooled. Every figure is also given per repository and with
+each repository left out. Intervals are 95% percentile bootstraps (10,000
+resamples, same seed) over source files within repository. A gate failure on a
+harmless change is run again; one that does not repeat is counted and marked.
+
+## Pre-stated hypothesis
+
+On held-out changes:
+
+**H1 (red on broken).** `dctestselect`, `manvi-tests` and `manvi-fix`, as shipped
+(sandboxed) and open, each miss at most 5% of broken mutants.
+
+**H2 (green on harmless).** Each of them raises a false alarm on at most 2% of
+harmless changes.
+
+**H3 (worth having a graph for).** `package` does not both miss as few broken
+mutants as a DevMap-based gate and run no more of the test files.
+
+## Refuting result
+
+- **H1 is refuted for a gate** that misses more than 5% of broken held-out
+  mutants. At or below 5% with an interval reaching above it, H1 is unresolved.
+- **H2 is refuted for a gate** with a false alarm on more than 2% of harmless
+  held-out changes.
+- **H3 is refuted for a gate** when `package` is at or below it on both figures.
+- A gate that is `undecided` on more than 20% of broken or harmless changes is
+  reported as **not usable as a gate**, whatever its other figures.
+- A gate that fails H2 on more than half the harmless changes gets no credit
+  under H1: failing everything is not catching anything.
+- **The study is void** if more than 2% of first-run test failures do not repeat.
+
+**Prototype.** If a Manvi gate fails H1 or H2, one prototype may be built behind
+`MANVI_EXP_AFFECTED_TESTS_GATE`, designed on tuning only and committed before any
+held-out gate result is computed. It may change which units run, how the runner
+is given its scratch space, and what an empty list means. It may not let a
+sandboxed command write outside the sandbox's private temporary directory or
+reach the network. It is adopted only if, sandboxed and on held-out changes, it
+misses at most 5% of mutants, raises at most 2% false alarms, is undecided on at
+most 20% of each, and the reverts do not contradict the mutants. Otherwise
+`iterate` or `drop`.
+
+## Limits
+
+One machine, one operating system, one sandbox backend. Command seconds depend
+on this machine; Manvi's two-minute limit per check can turn a slow build into
+`undecided`. The gates' other checks (reviewers, coverage, required checks) are
+not replayed.
+
+## Deviations
+
+None yet.
+
+## Baseline comparison
+
+Pending.
+
+## Decision
+
+Pending. No gate has been run on any change of this study.
+
+## Owning-loop handover spec
+
+Pending the decision.
