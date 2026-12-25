@@ -1,13 +1,10 @@
 package main
 
 import (
-	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -60,14 +57,15 @@ func (s *savedLog) answer(blocks ...llm.ContentBlock) {
 // reopened is the log after a real save and load.
 func (s *savedLog) reopened() []session.Event {
 	s.t.Helper()
-	dir := filepath.Join(s.t.TempDir(), "sessions")
-	s.t.Cleanup(func() { removeClosedStore(s.t, dir) })
-	store := session.NewStore(dir)
-	defer func() {
+	store := session.NewStore(filepath.Join(s.t.TempDir(), "sessions"))
+	// Closed only when the test ends. Once saved, s.log reads its events back from
+	// this store, which opens its database again if it was closed, and Windows
+	// will not delete an open file.
+	s.t.Cleanup(func() {
 		if err := store.Close(); err != nil {
 			s.t.Errorf("closing the session store: %v", err)
 		}
-	}()
+	})
 	const id = "0123456789abcdef"
 	if _, err := store.Save(id, s.log); err != nil {
 		s.t.Fatal(err)
@@ -86,30 +84,6 @@ func (s *savedLog) reopened() []session.Event {
 		}
 	}
 	return events
-}
-
-// removeClosedStore deletes a closed store's files. On Windows two of these tests
-// found sessions.sqlite still in use for the 2 s TempDir's own cleanup allows.
-// A handle this process leaked is never released, so it still fails here; one
-// that something else on the machine holds for a while does not.
-func removeClosedStore(t *testing.T, dir string) {
-	t.Helper()
-	start := time.Now()
-	for {
-		err := os.RemoveAll(dir)
-		held := time.Since(start)
-		if err == nil {
-			if held > 2*time.Second {
-				t.Logf("the closed store's files were in use for %v", held)
-			}
-			return
-		}
-		if runtime.GOOS != "windows" || held > 30*time.Second {
-			t.Errorf("removing the closed store after %v: %v", held, err)
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
 }
 
 // replayed is what a tab opened on events is sent, and the tab.
