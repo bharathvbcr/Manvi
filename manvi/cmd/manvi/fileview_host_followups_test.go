@@ -72,6 +72,50 @@ func TestHarnessHostReadsLatin1Text(t *testing.T) {
 	}
 }
 
+// How much was read is counted in the file's own bytes, of which a converted
+// text has more.
+func TestHarnessHostCountsBytesReadOfLatin1(t *testing.T) {
+	ws := t.TempDir()
+	h := &harnessHost{workspaceRootOverride: ws}
+	if err := os.WriteFile(filepath.Join(ws, "big.txt"), []byte(strings.Repeat("caf\xe9 cr\xe8me\n", 1000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := h.ReadWorkspaceFile("big.txt", 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Truncated || res.Read != 4096 || res.Size != 11000 || res.Encoding != "Latin-1" {
+		t.Fatalf("truncated %v, read %d of %d as %q", res.Truncated, res.Read, res.Size, res.Encoding)
+	}
+}
+
+// The first accent may come after the part the binary check looks at.
+func TestHarnessHostReadsLateLatin1Accents(t *testing.T) {
+	ws := t.TempDir()
+	h := &harnessHost{workspaceRootOverride: ws}
+	pad := strings.Repeat("plain line\n", 1000)
+	for name, tc := range map[string]struct {
+		data, tail, encoding string
+		limit                int64
+	}{
+		"latin1.txt": {pad + "caf\xe9 cr\xe8me\n", "café crème\n", "Latin-1", 1 << 20},
+		"utf8.txt":   {pad + "café crème\n", "café crème\n", "", 1 << 20},
+		// Cut inside a character, which is no sign of another encoding.
+		"cut.txt": {pad + "café crème\n", "caf\xc3", "", int64(len(pad)) + 4},
+	} {
+		if err := os.WriteFile(filepath.Join(ws, name), []byte(tc.data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := h.ReadWorkspaceFile(name, tc.limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Binary || res.Encoding != tc.encoding || !strings.HasSuffix(res.Content, "\n"+tc.tail) {
+			t.Errorf("%s: binary %v, encoding %q, ends %q", name, res.Binary, res.Encoding, res.Content[max(0, len(res.Content)-14):])
+		}
+	}
+}
+
 // An absolute path may name the workspace through a link to it. That is the same
 // directory, and nothing else is let in by it.
 func TestHarnessHostReadsThroughAnAliasOfTheWorkspace(t *testing.T) {

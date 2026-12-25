@@ -316,3 +316,68 @@ func TestFileViewNamesAConvertedEncoding(t *testing.T) {
 		t.Fatalf("the header does not say the text was converted:\n%s", frame)
 	}
 }
+
+func TestFileViewEnterOnAnEmptySearchKeepsTheLast(t *testing.T) {
+	a, fv := openTestFile(t, textFile("f.txt", "needle\nx\nneedle\n"), 1)
+	a.Dispatch(ActionKey{Binding: "/"})
+	typeInto(a, "nee")
+	a.Dispatch(ActionKey{Binding: "enter"})
+	a.Dispatch(ActionKey{Binding: "/"})
+	a.Dispatch(ActionKey{Binding: "enter"})
+	if fv.searchQuery != "nee" || len(fv.matches) != 2 {
+		t.Fatalf("the last search is now %q with %d matches", fv.searchQuery, len(fv.matches))
+	}
+	a.Dispatch(ActionKey{Binding: "n"})
+	if !strings.Contains(a.notice, "2/2") {
+		t.Fatalf("n says %q", a.notice)
+	}
+}
+
+// Columns are counted as the row is drawn, by the character and not the rune:
+// a sign with a variation selector and a keycap are two columns wide.
+func TestFileViewSearchPansPastEmoji(t *testing.T) {
+	for _, tc := range []struct{ path, before, after string }{
+		{"f.md", "⚠️", ""},
+		{"f.md", "❤️", ""},
+		{"f.txt", "1️⃣", ""},
+		// Digits are a token of their own in code.
+		{"f.py", "1️⃣", ""},
+		// The last column is the ellipsis of a line that goes on.
+		{"f.txt", "x", " and more words after it"},
+	} {
+		for n := 1; n < 200; n++ {
+			a, fv := openTestFile(t, textFile(tc.path, strings.Repeat(tc.before, n)+"needle"+tc.after+"\n"), 1)
+			fv.UpdateSearch("needle")
+			if _, frame := renderAppText(a, 100, 24); !strings.Contains(strings.Split(frame, "\n")[4], "needle") {
+				t.Errorf("%q x%d in %s: the match is off screen, column %d", tc.before, n, tc.path, fv.colOffset)
+				break
+			}
+		}
+	}
+	// Each keycap before the last match is a match in part, and highlighted.
+	a, fv := openTestFile(t, textFile("f.txt", strings.Repeat("1️⃣", 90)+" 1Q\n"), 1)
+	fv.UpdateSearch("1")
+	fv.StepMatch(-1)
+	if _, frame := renderAppText(a, 100, 24); !strings.Contains(frame, " 1Q") {
+		t.Errorf("the match after 90 others is off screen, column %d:\n%s", fv.colOffset, frame)
+	}
+}
+
+func TestFileViewHighlightKeepsCharactersWhole(t *testing.T) {
+	plain, match := render.Style{}, render.Style{Attrs: render.Bold}
+	line := joinClusters(applyLineMatchHighlights(render.Styled("a1️⃣b", plain),
+		eachMatch([]fileViewMatch{{runeStart: 1, runeEnd: 2}}), false, fileViewMatch{}, match, match))
+	if len(line) != 3 || line[1].Text != "1️⃣" || line[1].Style != match || line[2].Style != plain {
+		t.Fatalf("the highlight splits a character: %+v", line)
+	}
+}
+
+// The part shown is measured as it is in the file, not as converted.
+func TestFileViewBannerCountsBytesOfTheFile(t *testing.T) {
+	res := FileReadResult{Path: "f.txt", Content: strings.Repeat("café crème\n", 47663), Size: 528000,
+		Read: 512 << 10, Truncated: true, Encoding: "Latin-1"}
+	a, _ := openTestFile(t, res, 1)
+	if _, frame := renderAppText(a, 100, 24); !strings.Contains(frame, "showing first 512.0 KiB of 515.6 KiB") {
+		t.Fatalf("the banner does not say how much was read:\n%s", frame)
+	}
+}

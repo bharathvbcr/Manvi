@@ -35,9 +35,11 @@ type fileViewMatch struct {
 
 // FileViewState holds the document and navigation state of OverlayFileView.
 type FileViewState struct {
-	Path         string
-	Lang         string
-	Size         int64
+	Path string
+	Lang string
+	Size int64
+	// read is how many bytes of the file are loaded.
+	read         int64
 	Truncated    bool
 	Binary       bool
 	IsArtifact   bool
@@ -131,6 +133,9 @@ func FileViewOverlay(res FileReadResult, startLine int, secrets *credentials.Scr
 		clean = strings.ReplaceAll(clean, "\r", "\n")
 		clean = ui.CleanText(secrets, clean)
 		fv.rawContent = clean
+		if fv.read = res.Read; fv.read <= 0 {
+			fv.read = int64(len(res.Content))
+		}
 		if clean == "" {
 			fv.lines = nil
 			fv.rawLines = nil
@@ -144,7 +149,7 @@ func FileViewOverlay(res FileReadResult, startLine int, secrets *credentials.Scr
 			fv.lines = make([]string, len(parts))
 			for i, l := range parts {
 				fv.lines[i] = expandTabs(l)
-				fv.maxW = max(fv.maxW, runeColumns(fv.lines[i]))
+				fv.maxW = max(fv.maxW, render.StringWidth(fv.lines[i]))
 			}
 		}
 		if startLine > 1 && len(fv.lines) > 0 {
@@ -397,29 +402,21 @@ func (fv *FileViewState) showMatch() {
 	line := []rune(fv.lines[m.line])
 	to := min(m.runeEnd, len(line))
 	from := min(m.runeStart, to)
-	start := runeColumns(string(line[:from]))
-	end := start + runeColumns(string(line[from:to]))
+	start := render.StringWidth(string(line[:from]))
+	end := render.StringWidth(string(line[:to]))
+	room := fv.codeW
+	if room > 1 && render.StringWidth(fv.lines[m.line]) > room {
+		// The last column of a longer line is its ellipsis.
+		room--
+	}
 	switch {
-	case start >= fv.colOffset && end <= fv.colOffset+fv.codeW:
-	case end <= fv.codeW:
+	case start >= fv.colOffset && end <= fv.colOffset+room:
+	case end <= room:
 		fv.colOffset = 0
 	default:
 		// With what comes before it, as far as the match leaves room.
-		fv.colOffset = start - max(0, min(fv.codeW/3, fv.codeW-(end-start)))
+		fv.colOffset = start - max(0, min(room/3, room-(end-start)))
 	}
-}
-
-// runeColumns is the width of s as sliceLineColumns counts it, a rune at a time.
-func runeColumns(s string) int {
-	n := 0
-	for _, r := range s {
-		if r >= ' ' && r < 0x7f {
-			n++
-			continue
-		}
-		n += max(0, render.StringWidth(string(r)))
-	}
-	return n
 }
 
 func matchRunesAt(haystack, needle []rune, pos int) bool {
@@ -452,12 +449,17 @@ func (fv *FileViewState) CommitPrompt() (notice string, status StatusKind) {
 		fv.mode = fileViewNormal
 		return "", StatusNeutral
 	}
-	val := strings.TrimSpace(fv.input.Value())
+	typed := fv.input.Value()
+	val := strings.TrimSpace(typed)
 	mode := fv.mode
 	fv.mode = fileViewNormal
 	fv.input = nil
 	switch mode {
 	case fileViewSearch:
+		if typed == "" {
+			// Nothing was asked for, so the last search stands.
+			return "", StatusNeutral
+		}
 		fv.UpdateSearch(val)
 		if val == "" {
 			return "", StatusNeutral
@@ -602,7 +604,7 @@ func (o *Overlay) drawFileView(b *render.Buffer, r render.Rect, th Theme) render
 	if !truncRect.Empty() {
 		warnSt := th.Status(StatusWarn).Background(th.BgOverlay)
 		msg := fmt.Sprintf(" %s Truncated: showing first %s of %s (bounded read)",
-			g.Warn, fileSizeLabel(int64(len(fv.rawContent))), fileSizeLabel(fv.Size))
+			g.Warn, fileSizeLabel(fv.read), fileSizeLabel(fv.Size))
 		render.Styled(msg, warnSt).Truncate(truncRect.W).Draw(b, truncRect.X, truncRect.Y)
 	}
 
@@ -791,7 +793,7 @@ func (fv *FileViewState) drawCodeViewport(b *render.Buffer, r render.Rect, th Th
 			styled = applyLineMatchHighlights(styled, eachMatch(lineMatches), hasActiveMatch, activeMatch, matchSt, activeSt)
 		}
 
-		visible := sliceLineColumns(styled, fv.colOffset, contentW)
+		visible := sliceLineColumns(joinClusters(styled), fv.colOffset, contentW)
 		visible.Draw(b, x, y)
 	}
 
@@ -874,6 +876,34 @@ func applyLineMatchHighlights(line render.Line, next func() (fileViewMatch, bool
 	return out
 }
 
+// joinClusters moves the rest of a character that a token or a highlight split,
+// such as the marks of a keycap after its digit, into the span it starts in.
+// Drawn apart they are not that character, nor as wide.
+func joinClusters(line render.Line) render.Line {
+	mayJoin := func(sp render.Span) bool { return sp.Text != "" && sp.Text[0] >= utf8.RuneSelf }
+	if !slices.ContainsFunc(line, mayJoin) {
+		return line
+	}
+	out := make(render.Line, 0, len(line))
+	for _, sp := range line {
+		if n := len(out); n > 0 && mayJoin(sp) {
+			tail, rest := render.NextGrapheme(out[n-1].Text)
+			for rest != "" {
+				tail, rest = render.NextGrapheme(rest)
+			}
+			whole, after := render.NextGrapheme(tail + sp.Text)
+			if more := len(whole) - len(tail); more > 0 {
+				out[n-1].Text += sp.Text[:more]
+				sp.Text = after
+			}
+		}
+		if sp.Text != "" {
+			out = append(out, sp)
+		}
+	}
+	return out
+}
+
 // sliceLineColumns skips colOffset display columns from the left of line and
 // keeps up to maxW display columns.
 func sliceLineColumns(line render.Line, colOffset, maxW int) render.Line {
@@ -888,17 +918,16 @@ func sliceLineColumns(line render.Line, colOffset, maxW int) render.Line {
 	used := 0
 	for _, sp := range line {
 		var buf strings.Builder
-		for _, r := range sp.Text {
-			rw := render.StringWidth(string(r))
-			if rw < 0 {
-				rw = 0
-			}
+		for text := sp.Text; text != ""; {
+			var cluster string
+			cluster, text = render.NextGrapheme(text)
+			rw := render.StringWidth(cluster)
 			if col+rw <= colOffset {
 				col += rw
 				continue
 			}
 			if col < colOffset {
-				// A wide rune straddling colOffset: emit a space placeholder.
+				// A wide character straddling colOffset: emit a space placeholder.
 				col += rw
 				if used+1 <= maxW {
 					buf.WriteByte(' ')
@@ -912,7 +941,7 @@ func sliceLineColumns(line render.Line, colOffset, maxW int) render.Line {
 				}
 				return out
 			}
-			buf.WriteRune(r)
+			buf.WriteString(cluster)
 			col += rw
 			used += rw
 		}
@@ -999,6 +1028,15 @@ func IsBinarySample(data []byte, truncated bool) bool {
 		sample = trimIncompleteUTF8Tail(sample)
 	}
 	return !utf8.Valid(sample)
+}
+
+// IsUTF8 reports whether all of data is UTF-8, which IsBinarySample asks only of
+// its start. A character that truncated cut short at the end is not counted.
+func IsUTF8(data []byte, truncated bool) bool {
+	if truncated {
+		data = trimIncompleteUTF8Tail(data)
+	}
+	return utf8.Valid(data)
 }
 
 func trimIncompleteUTF8Tail(b []byte) []byte {
