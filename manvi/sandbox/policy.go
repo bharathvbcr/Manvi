@@ -1263,6 +1263,16 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 			args = append(args, "--tmpfs", runDir)
 		}
 	}
+	// A read-only workspace is normally visible through --ro-bind / /, but one
+	// under /tmp was just hidden: the command would run without the files it was
+	// asked to look at. Mount it back read-only, before the secret, git and deny
+	// overlays below so they still apply to it. /tmp itself is shared with the
+	// host and stays hidden. So does a workspace under /run, where the host keeps
+	// its sockets.
+	remountedReadOnly := spec.ReadOnly && filepath.Clean(spec.WorktreeRoot) != "/tmp" && isPathWithin(spec.WorktreeRoot, "/tmp")
+	if remountedReadOnly {
+		args = append(args, "--ro-bind", spec.WorktreeRoot, spec.WorktreeRoot)
+	}
 	if !spec.ReadOnly {
 		bindRoots := dedupeSorted(append([]string{spec.WorktreeRoot}, spec.WritableRoots...))
 		for _, root := range bindRoots {
@@ -1384,6 +1394,10 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 				continue
 			}
 			if !isPathWithinAny(p, writableRoots) {
+				if remountedReadOnly && isPathWithin(p, spec.WorktreeRoot) {
+					// Already read-only under the workspace mount.
+					continue
+				}
 				if isPathWithin(p, "/tmp") && isSharedHostTmpDir(spec.TmpDir) {
 					return nil, fmt.Errorf("sandbox: cannot enforce deny_write path %q inside private /tmp tmpfs under bwrap", p)
 				}

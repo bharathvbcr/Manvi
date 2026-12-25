@@ -306,6 +306,7 @@ under **Unreleased** in the same commit as the code.
 - [cli, serve] An MCP server that times out while starting is reported with how long it was given, as a timed-out call already was.
 - [cli] The benchmark's accounting proxy counts a model reply before its client can finish reading it. A short reply that carried a length could end the client's read first, so the tokens and tool calls of the last reply could be missing from the result. (#912)
 - [cli] Two performance checks no longer fail at random on a busy CI machine. A benchmark over its allocation ceiling is measured again in up to five fresh processes, and the startup-time test takes up to 20 runs; each is judged on its lowest result. No limit changed.
+- [cli, serve] On Linux, a read-only sandbox can see its workspace when the workspace is under /tmp. The sandbox gives commands an empty /tmp of their own, which hid the workspace: tests for a pull request auto-fix, which is checked out under the temporary directory, ran without the project's files and rejected good fixes. The workspace is now mounted read-only, with its secret files still hidden and the rest of /tmp still private.
 
 ---
 
