@@ -40,7 +40,7 @@ func (v Verbosity) String() string {
 // any verbosity tier.
 func isNonSuppressible(ev ui.Event) bool {
 	if len(ev.Degraded) > 0 || len(ev.Weakened) > 0 ||
-		ev.GrantID != "" || ev.Demoted != "" || ev.IsError {
+		ev.GrantID != "" || ev.EarlierGrants > 0 || ev.Demoted != "" || ev.IsError {
 		return true
 	}
 	switch ev.Kind {

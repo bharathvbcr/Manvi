@@ -2854,15 +2854,20 @@ func (h *harnessHost) reportTurn(sink ui.Sink, own devcouncil.SubAgentUsage, del
 	// subset and silently omitted repeats, stalls, malformed calls and every
 	// decoding compensation.
 	for _, n := range outcomeNotices(outcome, maxSteps(h.reg)) {
-		kind := ui.KindReport
-		if len(n.Degraded) > 0 {
-			kind = ui.KindNotice
-		}
-		sink.Emit(ui.Event{
-			Kind: kind, At: time.Now().UTC(),
-			Text: n.Text, Degraded: n.Degraded,
-			QualificationKind: n.QualificationKind,
-		})
+		sink.Emit(outcomeEvent(n, time.Now().UTC()))
+	}
+}
+
+// outcomeEvent is one outcome notice as the transcript draws it.
+func outcomeEvent(n outcomeNotice, at time.Time) ui.Event {
+	kind := ui.KindReport
+	if len(n.Degraded) > 0 {
+		kind = ui.KindNotice
+	}
+	return ui.Event{
+		Kind: kind, At: at,
+		Text: n.Text, Degraded: n.Degraded,
+		QualificationKind: n.QualificationKind,
 	}
 }
 

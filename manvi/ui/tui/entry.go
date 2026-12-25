@@ -235,7 +235,7 @@ func (e *Entry) Status() StatusKind {
 	if len(ev.Weakened) > 0 {
 		return StatusWarn
 	}
-	if ev.GrantID != "" || ev.Demoted != "" {
+	if ev.GrantID != "" || ev.EarlierGrants > 0 || ev.Demoted != "" {
 		return StatusGranted
 	}
 

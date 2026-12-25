@@ -119,3 +119,35 @@ func TestScheduleHelpAndRefusals(t *testing.T) {
 		}
 	}
 }
+
+// A clock time or a date in the hour the clocks skip is just past the jump, not
+// the hour before it and not a day late.
+func TestScheduleTimeInTheSkippedHourMovesPastIt(t *testing.T) {
+	at := func(zone string, y int, mo time.Month, d, h, m int) time.Time {
+		loc, err := time.LoadLocation(zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return time.Date(y, mo, d, h, m, 0, 0, loc)
+	}
+	const ny, santiago = "America/New_York", "America/Santiago"
+	for _, tc := range []struct {
+		when      string
+		now, want time.Time
+	}{
+		{"02:30", at(ny, 2026, 3, 8, 1, 45), at(ny, 2026, 3, 8, 3, 30)},
+		{"2:30am", at(ny, 2026, 3, 8, 1, 45), at(ny, 2026, 3, 8, 3, 30)},
+		{"2026-03-08 02:30", at(ny, 2026, 3, 8, 1, 45), at(ny, 2026, 3, 8, 3, 30)},
+		{"02:30", at(ny, 2026, 3, 7, 12, 0), at(ny, 2026, 3, 8, 3, 30)},
+		{"02:30", at(ny, 2026, 3, 8, 3, 45), at(ny, 2026, 3, 9, 2, 30)},
+		// Clocks that jump at midnight skip into the next day.
+		{"00:30", at(santiago, 2026, 9, 5, 12, 0), at(santiago, 2026, 9, 6, 1, 30)},
+		{"14:30", at(ny, 2026, 3, 8, 15, 0), at(ny, 2026, 3, 9, 14, 30)},
+		{"14:30", at(ny, 2026, 12, 31, 15, 0), at(ny, 2027, 1, 1, 14, 30)},
+	} {
+		got, err := parseScheduleWhen(tc.when, tc.now)
+		if err != nil || !got.Equal(tc.want) {
+			t.Errorf("%s at %v = %v, %v; want %v", tc.when, tc.now, got, err, tc.want)
+		}
+	}
+}
