@@ -305,6 +305,12 @@ under **Unreleased** in the same commit as the code.
 - [cli] `manvi run` writes a streamed thought on one line, up to 400 characters, where it used to start a new line for every piece. A known credential cut between two pieces is removed from it, also when an empty thought or reply comes between them. When the main agent goes on after a sub-agent, its text starts a new line and no longer reads as the sub-agent's, and a sub-agent's thought without text leaves no label.
 - [cli, serve] An MCP server that times out while starting is reported with how long it was given, as a timed-out call already was.
 - [cli] The benchmark's accounting proxy counts a model reply before its client can finish reading it. A short reply that carried a length could end the client's read first, so the tokens and tool calls of the last reply could be missing from the result. (#912)
+- [cli] `manvibench` counts episodes in which a harness never started (`n_not_started`) and refuses to publish a run where one never did, instead of scoring them as failed tasks.
+- [cli, serve] Codex 0.180.0 starts again under Manvi. It exits on configuration keys it does not know, so `max_turns` is no longer passed, and a custom base URL is given as a named model provider.
+- [cli, serve] Running Claude Code against a custom base URL no longer sends the login stored on the machine to that endpoint. Manvi sets a placeholder token unless the caller supplies one, and drops a trailing `/v1` that Claude Code would have doubled.
+- [cli, serve] A program that embeds Manvi's Linux sandbox without serving its launcher subcommand now gets an error where bubblewrap is missing. Before, it re-executed itself without end. `manvibench` serves the subcommand.
+  - Migration: Go programs that import `manvi/sandbox` and use the Landlock fallback must call `sandbox.RegisterLandlockLauncher()` and dispatch `sandbox.InternalSandboxExecSubcommand` to `sandbox.RunLandlockExec`.
+- [cli, serve] Shell commands run again on git before 2.46, such as the 2.43 in Ubuntu 24.04. The check that watches refs read an unanswered question about the ref format as an unknown format and refused every command.
 
 ---
 

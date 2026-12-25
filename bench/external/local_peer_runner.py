@@ -10,9 +10,9 @@ Emits a strictly schema-valid v1 manifest matching `bench/summary.schema.json`
 under `bench/published/<run_id>/summary.json`, alongside `REPORT.md`,
 `provenance.json`, and raw per-trial JSONL artifacts.
 
-Closed-source or paid-account-only peers (`claude-code`, `codex-cli`) are
-intentionally excluded from zero-spend local runs and remain `unverified` in
-`docs/parity/harness.json` unless an operator supplies a real reproduced run.
+`claude-code` and `codex-cli` are not driven here. `manvibench` runs both
+against a local endpoint; without such a run their cells in
+`docs/parity/harness.json` stay `unverified`.
 
 Stdlib-only Python; zero third-party dependencies.
 """
@@ -123,8 +123,8 @@ def validate_peer_list(peers: Sequence[str]) -> List[str]:
             continue
         if peer in CLOSED_SOURCE_PEERS:
             raise RunnerValidationError(
-                f"peer {peer!r} is closed-source/paid-account-only and excluded from zero-spend "
-                f"local runs; keep it unverified unless supplying a real reproduced run"
+                f"peer {peer!r} is not driven by this runner (use manvibench with a local endpoint)"
+                f"; its cells stay unverified without a real reproduced run"
             )
         if peer not in OPEN_SOURCE_PEERS:
             raise RunnerValidationError(

@@ -153,9 +153,9 @@ Episode rows emit JSON `null` (rather than `0`) for `steps`, `prompt_tokens`,
 and `output_tokens` whenever an external driver does not report that metric, so
 both `manvibench` and `compare.py` distinguish unrecorded telemetry from
 measured zeros; a cell whose rows carry `prompt_tokens: null` reports its
-`prompt_tokens` total as `null`. No head-to-head baseline is committed: one is
-committed only from a real run on a real host, with the command that produced
-it.
+`prompt_tokens` total as `null`. Committed head-to-head runs are under
+[`published/`](published/); quarantined ones are listed in
+[`published/quarantine.json`](published/quarantine.json).
 
 External harnesses run with provider credentials withheld (the same
 `childenv.Inherit()` environment every child process gets) and must find

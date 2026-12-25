@@ -1,6 +1,6 @@
 # Running Against Local LLMs (Ollama, MLX, vLLM, llama.cpp, LM Studio)
 
-MANVI features a dedicated, highly optimized `local` provider designed specifically for local LLMs (e.g. Qwen 2.5 / 3.8 / 27B / 32B, DeepSeek-R1, LLaMA 3.x, Mistral, Gemma) running on Apple Silicon (MLX), vLLM, Ollama, LM Studio, Jan, or llama.cpp.
+MANVI has a dedicated `local` provider for local LLMs (e.g. Qwen 2.5 / 3.8 / 27B / 32B, DeepSeek-R1, LLaMA 3.x, Mistral, Gemma) running on Apple Silicon (MLX), vLLM, Ollama, LM Studio, Jan, or llama.cpp.
 
 ---
 
@@ -83,7 +83,7 @@ manvi probe local
 - The decoded tool call arguments and the assistant's turn-2 reply after receiving the tool result.
 
 > [!NOTE]
-> Recovery works reliably, but indicates that the server lacks a native tool parser for the model it serves, which may incur slight latency or token overhead.
+> Recovery is covered by unit tests; its success rate on live servers is not measured. Needing it indicates that the server lacks a native tool parser for the model it serves, which may incur slight latency or token overhead.
 
 ---
 
@@ -128,7 +128,7 @@ Local server inference throughput relies heavily on prompt-prefix KV cache reuse
 MANVI records one-way compactions in the session log and projects them deterministically so that the token prefix grows forward between compactions, preserving KV prefix cache reuse across warm turns. A compaction, and a summary of the conversation (`harness.auto_compact`, on by default), does replace part of the prefix, so the request after one is prefilled again. The request that asks for a summary keeps the prefix and reuses the cache. With a small window most of which goes to the prompt and tools, old results are shortened first and a summary is written only when exchanges would otherwise be dropped.
 
 ### 5. Self-Calibrating Token Budget
-Token estimators can diverge from model tokenizers (e.g. ~25% high on Qwen, up to 58% on structured JSON tool outputs). MANVI reads the exact `prompt_tokens` returned by the server on each response and self-calibrates its estimation over successive steps. Tool schemas are explicitly budgeted (measured ~1,755 tokens on the earlier 44-tool surface; scales with the current 58-tool surface).
+Token estimators can diverge from model tokenizers (e.g. ~25% high on Qwen, up to 58% on structured JSON tool outputs, against the Qwen3.8-27B tokenizer; the raw measurements are not committed). MANVI reads the exact `prompt_tokens` returned by the server on each response and self-calibrates its estimation over successive steps. Tool schemas are explicitly budgeted.
 
 ### 6. Server Telemetry Ingestion
 MANVI parses `prompt_tokens_details.cached_tokens` and server `timings` blocks from SSE streams, tracking prefix cache hit ratios and generation tokens/second directly on `llm.Usage`.

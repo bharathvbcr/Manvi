@@ -322,7 +322,7 @@ flowchart LR
     end
 
     subgraph YoloBehavior["yolo Posture"]
-        Y1["Hard Rules: OFF (Except Repo Root)"]
+        Y1["Hard Rules: OFF (Repo Root Included)"]
         Y2["Soft Rules: OFF"]
         Y3["Operator Asked: NO"]
     end
@@ -336,7 +336,7 @@ flowchart LR
 
 | Feature / Behavior | `strict` | `dev` (Shipped Default) | `yolo` |
 |---|---|---|---|
-| **Root Containment** | Absolute | Absolute | Absolute (In-root only) |
+| **Root Containment** | Enforced (the policy gate excepts temp directories; the file tools do not) | Enforced (same as `strict`) | *Off* (Recorded as degraded) |
 | **Credential & Git Hard Rules** | **Enforced** | **Enforced** | *Off* (Recorded as degraded) |
 | **Task Scope Soft Rules** | **Enforced** | *Advisory* (Recorded as demoted) | *Off* |
 | **Operator Escalation (TUI)** | Prompts Modal | No Prompts | No Prompts |

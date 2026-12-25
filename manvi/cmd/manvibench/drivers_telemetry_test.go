@@ -1645,6 +1645,36 @@ func TestClaudeAndCodexDriverOptionsPropagationAndParity(t *testing.T) {
 	}
 }
 
+// Codex has no step limit; without a local endpoint there is no proxy to apply one.
+func TestCodexStepLimitIsNotClaimedWithoutTheProxy(t *testing.T) {
+	_, parity := codexDriverOptions("/usr/bin/codex", "/tmp/sandbox", EpisodeRequest{MaxSteps: 15})
+	if slices.Contains(parity.Forwarded, "max_steps") || !slices.Contains(parity.Unsupported, "max_steps") {
+		t.Fatalf("parity = %+v, want max_steps unsupported", parity)
+	}
+}
+
+func TestPeerThatQuitsBeforeItsFirstModelCallNeverStarted(t *testing.T) {
+	bin := writeShFake(t, filepath.Join(t.TempDir(), "fake-opencode"),
+		"#!/bin/sh\n"+
+			"if [ \"$1\" = \"--version\" ]; then echo 'opencode 0.9.0'; exit 0; fi\n"+
+			"if [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then echo 'Usage: opencode run --model <id>'; exit 0; fi\n"+
+			"echo 'unknown config key' >&2; exit 1\n")
+	drv, err := ResolveDriver("opencode", DriverFactoryConfig{Binaries: map[string]string{"opencode": bin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+		Task: Task{Instruction: "Fix bug"}, SandboxDir: t.TempDir(), Provider: "local", Model: "m",
+		BaseURL: "http://127.0.0.1:8080/v1", MaxSteps: 10, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("RunEpisode: %v", err)
+	}
+	if out.StopReason != "start_error" {
+		t.Fatalf("StopReason = %q, want start_error", out.StopReason)
+	}
+}
+
 func TestPeerDriverDisclosesUnsupportedParametersWhenOptionalFlagsAbsent(t *testing.T) {
 	temp := 0.1
 	topP := 0.8

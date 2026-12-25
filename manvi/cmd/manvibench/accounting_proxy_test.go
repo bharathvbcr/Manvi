@@ -581,7 +581,7 @@ func TestClaudeAndCodexDriversWireLocalBaseURLThroughAccountingProxy(t *testing.
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if strings.HasSuffix(r.URL.Path, "/messages") {
+		if r.URL.Path == "/v1/messages" {
 			_, _ = w.Write([]byte(`{"id":"msg_1","content":[{"type":"tool_use","id":"tu_1","name":"bash"}],"usage":{"input_tokens":77,"output_tokens":13}}`))
 			return
 		}
@@ -628,7 +628,7 @@ if (process.argv.includes("--version")) {
 }
 const base = (process.env.ANTHROPIC_BASE_URL || "").replace(/\/+$/, "");
 if (!base) process.exit(2);
-fetch(base + "/messages", {
+fetch(base + "/v1/messages", { // the path the real Claude Code requests
   method: "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ model: "m", messages: [] }),

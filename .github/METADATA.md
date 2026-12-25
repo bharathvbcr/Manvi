@@ -19,7 +19,7 @@ This document specifies the canonical repository metadata, search tags, and SEO 
 > Short, search-optimized description for the GitHub **About** section (under 350 characters):
 
 ```text
-Deterministic coding-agent harness in Go and Rust — engineered for local LLMs, dual-plane process isolation, 6-rung policy safety, 59 native tools (58 with no skills) & MCP 2.0.
+Deterministic coding-agent harness in Go and Rust — engineered for local LLMs, dual-plane process isolation, 6-rung policy safety, 59 native tools (58 with no skills) & an MCP client.
 ```
 
 ---

@@ -6,13 +6,13 @@
   <a href="https://manvi.vbcr.dev/"><img src="https://img.shields.io/badge/website-manvi.vbcr.dev-3B82F6?style=flat&logo=safari&logoColor=white" alt="Website"></a>
   <a href="https://github.com/bharathvbcr/Manvi/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/bharathvbcr/Manvi"><img src="https://api.scorecard.dev/projects/github.com/bharathvbcr/Manvi/badge" alt="OpenSSF Scorecard"></a>
-  <img src="https://img.shields.io/badge/parity_cases-1%2C031_certified-emerald" alt="Parity Cases">
+  <img src="https://img.shields.io/badge/fixture_cases-775_fnmatch_%2B_256_command_policy-emerald" alt="Fixture Cases">
   <img src="https://img.shields.io/badge/architecture-Go_%2B_Rust_process--boundary-orange" alt="Architecture">
   <img src="https://img.shields.io/badge/local_LLMs-Ollama_·_vLLM_·_LM_Studio-8B5CF6?style=flat" alt="Local LLMs">
-  <img src="https://img.shields.io/badge/tools-59_native_·_MCP_2.0-0EA5E9" alt="Tools">
+  <img src="https://img.shields.io/badge/tools-59_native_·_MCP_client-0EA5E9" alt="Tools">
 </p>
 
-A lightweight, deterministic coding-agent harness in Go and Rust — purpose-built for local models, customizable for specialized tools and use cases, and embeddable in other applications via a dual-plane process boundary.
+A lightweight coding-agent harness in Go and Rust with deterministic policy checks — purpose-built for local models, customizable for specialized tools and use cases, and embeddable in other applications via a dual-plane process boundary.
 
 <p>
   <a href="https://manvi.vbcr.dev/"><strong>Explore the Live Interactive Architecture &amp; Benchmark Showcase (manvi.vbcr.dev) &rarr;</strong></a>
@@ -22,7 +22,7 @@ A lightweight, deterministic coding-agent harness in Go and Rust — purpose-bui
 
 **Ownership after DevCouncil Phase 7 (2026-09-10):** Python campaign / live-watch / dashboard / GEPA / FAISS semantic / LLM routing were **retired** in DevCouncil, not reimplemented there. Manvi keeps LLM providers, agent profiles, TUI/`watch`, and multi-agent runs. DevCouncil Go continues to expose lease/verify/diff MCP; Manvi imports `backend/go_orchestrator` unchanged. Recorded decisions: `DevCouncil/docs/PHASE7_LONG_TAIL.md`.
 
-**Status: runnable & fully certified.** Kernel, ported policy gates, git safety, override seam, flag registry, immutable session log, turn driver, multi-provider seam, Elm-loop TUI, embedded stdio host server (`manvi serve`), 59 native tools (including a native git integration, an MCP 2.0 client, and DevCouncil Go/MCP tools; 58 in a repository with no skills, because `devcouncil_load_skill` is registered only when the repository has skills), and the Go↔Rust process boundary — all verified against **1,031 parity cases** (CPython `fnmatch` plus a frozen command-policy snapshot). Everything is certified by `./verify.sh`.
+**Status: runnable.** What works today: kernel, ported policy gates, git safety, override seam, flag registry, immutable session log, turn driver, multi-provider seam, Elm-loop TUI, embedded stdio host server (`manvi serve`), 59 native tools (including a native git integration, an MCP client (handshake revisions 2024-11-05 through 2025-11-25), and DevCouncil Go/MCP tools; 58 in a repository with no skills, because `devcouncil_load_skill` is registered only when the repository has skills), and the Go↔Rust process boundary. `./verify.sh` gates the build, tests and lint. It also checks glob matching against 775 CPython `fnmatch` cases and command policy against a frozen 256-case snapshot.
 
 <br clear="left">
 
@@ -33,13 +33,15 @@ A lightweight, deterministic coding-agent harness in Go and Rust — purpose-bui
 MANVI was created as a new lightweight coding harness designed for local models, customizable for other tools and use cases, and featuring additional capabilities from the architecture:
 
 - **Designed for Local Models**: Automatic loopback discovery across local runners (Ollama, LM Studio, vLLM, llama.cpp, Jan), append-only context compaction preserving KV prefix caching, wire-level parser recovery (Hermes, Qwen3 XML), and prefilled `<think>` sanitization.
-- **Customizable for Other Tools & Use Cases**: In-process tool registry and extension model, native tool execution (59 native tools, 58 in a repository with no skills; MCP 2.0 client, and tool bridges), and an embedded stdio host server (`manvi serve`) for embedding into custom IDEs, editors, and external toolchains.
+- **Customizable for Other Tools & Use Cases**: In-process tool registry and extension model, native tool execution (59 native tools, 58 in a repository with no skills; MCP client, and tool bridges), and an embedded stdio host server (`manvi serve`) for embedding into custom IDEs, editors, and external toolchains.
 - **Additional Architectural Capabilities**: Dual-plane process partition (Go concurrency + Rust CPU determinism, with the Rust components reached over a process boundary rather than cgo), a 6-rung non-cheating policy ladder with audited override grants, and SQLite-backed multi-agent task concurrency that survives process termination.
 - **Bounded Agent Loop & Stall Accounting**: Uses a 500-step ceiling backed by progress stall-cost tracking (`agent.StallCost`), append-only session-log projection instead of volatile in-memory state, and prefix-cache-preserving compaction.
 - **Reproducible External Benchmarking**: Integrates with **Terminal-Bench** (`terminal-bench==0.2.18`) via `bench/external/manvi_tb_agent.py` and the stdlib-only importer `bench/import_external.py`, enabling paired bootstrap comparisons against external harnesses (Claude Code, Aider, OpenHands, SWE-agent) via `bench/compare.py --reference-config manvi` with automatic split and endpoint drift checks (see [`docs/COMPARISON.md`](docs/COMPARISON.md#8-reproducible-external-benchmark-suite-integration-terminal-bench)).
 
 <!-- BEGIN GENERATED: readme-benchmark-status -->
 **Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**
+
+Also committed but quarantined, and not shown below: `20261220-local-qwen25-05b-manvi-vs-aider-opencode-pi`, `20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi`. The reasons are in [quarantine.json](bench/published/quarantine.json).
 
 #### Session `20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi` (2026-12-22, median-of-2 interleaved)
 
@@ -50,6 +52,7 @@ MANVI was created as a new lightweight coding harness designed for local models,
 - **Pass rates:** manvi=0/2 (0.0%), aider=2/2 (100.0%), opencode=0/2 (0.0%), pi=0/2 (0.0%)
 - **Timeouts:** 2/8 episodes timed out (exit_code 124: opencode=2)
 - **Ended by an error:** manvi 2/2 episodes ended as loop_error at 280.00 s. These runs did not finish their work and are not in the timeout count, so their wall time is where they stopped, not the time to an answer.
+- **Stopped by a time limit:** 4/8 episodes: the 2 timeouts above, plus those that ended with "context deadline exceeded" (manvi=2 recorded as loop_error).
 - **tool_call_reliability** on classfix repeats the episode_wall seconds; it is not a second measurement. What the probe adds is the pass count.
 
 | Corpus | Stage | Aider (`0.86.2`) | MANVI (in-process) (`36a8d8182235`) | OpenCode (`1.19.6`) | Pi (`0.73.1`) |
@@ -93,12 +96,12 @@ MANVI is built on a handful of deliberate design decisions that shape everything
    The Rust components never link — with one exception: macOS and Linux release binaries link the Gusset umbrella archive (statically via musl on Linux) for the `manvi gusset-check` boundary self-test, while Windows and `CGO_ENABLED=0` builds omit the archive and return `ErrNotLinked` from `gusset-check`. Policy pattern matching itself runs in Go's `fnmatch` on every platform (cgo and `CGO_ENABLED=0` alike; no policy gate calls the Gusset engine).
    <!-- END GENERATED: readme-gusset-approach -->
    That keeps each component replaceable, upgradeable or reusable elsewhere without touching the harness, so a host such as Waylode can take only the modules it needs. DevCouncil's Go packages are the other half: Manvi imports the adapters (`dc`, `dc/dcgrep`, `dc/devmap`, `dc/store`, and `dc/redact` for pull request review egress), `policy`, `gate`, `grants` and the shared utilities (`flags`, `fnmatch`, `proc`, `repomap`, `safefile`, `gussetfn`) natively and pins them.
-2. **Process boundary, not CGO.** The harness reaches the Rust components as child processes exchanging JSON over stdio — never by linking them. (The single exception is the Gusset umbrella archive, which macOS and Linux release binaries link for `manvi gusset-check`; policy pattern matching runs in Go's `fnmatch` on every platform, in both cgo and `CGO_ENABLED=0` builds.) This preserves static binaries, instant cross-compilation, and fault isolation — a crash in a component cannot take down the harness — and it is what makes MANVI embeddable: an application takes the harness without inheriting any Rust component's dependency tree. The *process* is the boundary, not the fork: the store is held open via a small pool of long-lived `dcstore serve` processes that answer many requests over persistent stdio sessions, avoiding per-call `fork`/`exec` and SQLite reopen costs without giving up any of the above. See [`docs/TRADE_OFFS.md`](docs/TRADE_OFFS.md).
+2. **Process boundary, not CGO.** The harness reaches the Rust components as child processes exchanging JSON over stdio — never by linking them. (The single exception is the Gusset umbrella archive, which macOS and Linux release binaries link for `manvi gusset-check`; policy pattern matching runs in Go's `fnmatch` on every platform, in both cgo and `CGO_ENABLED=0` builds.) This preserves a static Linux binary and fault isolation — a crash in a component process does not take down the harness — and it is what makes MANVI embeddable: an application takes the harness without inheriting any Rust component's dependency tree. `CGO_ENABLED=0` builds still cross-compile; macOS and Linux release builds are native per target. The *process* is the boundary, not the fork: the store is held open via a small pool of long-lived `dcstore serve` processes that answer many requests over persistent stdio sessions, avoiding per-call `fork`/`exec` and SQLite reopen costs without giving up any of the above. See [`docs/TRADE_OFFS.md`](docs/TRADE_OFFS.md).
 3. **Non-cheating invariants.** A check that did not run never reports as passed. A grant that cleared a rule never reports as a clean pass. Blocks are overridable when appropriate, but never invisible.
 4. **Mutual exclusion in storage, not application code.** Multi-agent task concurrency is enforced by SQLite's partial unique index (`ON task_leases (task_id) WHERE status = 'active'`) — not by an in-memory lock that dies with the process.
-5. **The log is the source of truth.** Model-visible history is *always* projected on demand from the append-only session log; nothing lives only in volatile memory. What the model saw is provably what was logged.
+5. **The log is the source of truth.** Model-visible history is *always* projected on demand from the append-only session log; nothing lives only in volatile memory. An assertion before each request (`log.model_visible_assert`, on by default) checks that what the model sees is what was logged.
 
-**Philosophy & Edition Boundary:** *An embeddable, local-model-first agent harness under explicit policy* — dual-plane Go/Rust isolation over stdio (`dcstore serve`), local inference reliability without frontier crutches, strict write discipline with unobstructed exploration, and fail-closed containment. MANVI itself is 100% free, open source (`MIT OR Apache-2.0`), local-first, and zero-sign-in (powering **Waylode Primary** locally and on BYOK compute with zero billing or paywall code), while **Waylode Labs** layers optional relay/org workflows *outside* MANVI via `manvi serve` (remote command approval, Space team spend rollups over `CostNanoUSD`, and Enterprise org-signed `policy_bundles`). Read [`docs/PHILOSOPHY.md`](docs/PHILOSOPHY.md).
+**Philosophy & Edition Boundary:** *An embeddable, local-model-first agent harness under explicit policy* — dual-plane Go/Rust isolation over stdio (`dcstore serve`), designed for local inference, strict write discipline with unobstructed exploration, and fail-closed containment. MANVI itself is 100% free, open source (`MIT OR Apache-2.0`), local-first, and zero-sign-in (powering **Waylode Primary** locally and on BYOK compute with zero billing or paywall code), while **Waylode Labs** layers optional relay/org workflows *outside* MANVI via `manvi serve` (remote command approval, Space team spend rollups over `CostNanoUSD`, and Enterprise org-signed `policy_bundles`). Read [`docs/PHILOSOPHY.md`](docs/PHILOSOPHY.md).
 
 ---
 
@@ -267,14 +270,14 @@ Stateful edits keep before/after hashes and in-memory snapshots, so a failed mul
 
 ### Evaluation Ladder
 
-Operations resolve through six ordered checks. Hard rules are immutable and ungrantable; soft rules can be bypassed by audited grants or harness posture — but every bypass is *marked*, never silent.
+Operations resolve through six ordered checks. Hard rules cannot be cleared by a grant; only the `yolo` posture or `policy.hard_rules.enabled=false` turns them off, and such runs are marked degraded. Soft rules can be bypassed by audited grants or harness posture — but every bypass is *marked*, never silent.
 
 ```mermaid
 flowchart TD
     Op["Operation: file write / command exec"] --> B1{"Within repo root?"}
-    B1 -- "No" --> Refuse["Hard refusal — cannot escape workspace"]
+    B1 -- "No" --> Refuse["Hard refusal under strict and dev<br/>(temp directories excepted)"]
     B1 -- "Yes" --> B2{"Hard rules:<br/>credential paths, .git internals,<br/>agent configs, force-push"}
-    B2 -- "Matched" --> HardBlock["Block — no grant or posture clears this"]
+    B2 -- "Matched" --> HardBlock["Block — no grant clears this<br/>(yolo turns hard rules off)"]
     B2 -- "Clear" --> B3{"Soft rules:<br/>planned scope, AST neighborhood"}
     B3 -- "Pass" --> Clean["PASSED ✓ clean"]
     B3 -- "Violated" --> B4{"Valid unexpired grant?"}
@@ -314,7 +317,7 @@ stateDiagram-v2
 
 ## Multi-Agent Concurrency
 
-Leases live in SQLite, so mutual exclusion survives process death. Interrupting a run releases held leases using an uncancelled context — orphaned locks are impossible by construction.
+Leases live in SQLite, so mutual exclusion survives process death. Interrupting a run releases held leases using an uncancelled context; a lease left by a killed process lapses when its TTL runs out.
 
 Two bounds decide how wide a fan-out may go, and both answer to the hardware rather
 than to intent:
@@ -626,7 +629,7 @@ Full specifications live in [`docs/`](docs/README.md):
 - **GitHub Topics**: `coding-agent` · `ai-coding-agent` · `local-llm` · `autonomous-agents` · `go` · `rust` · `devcouncil` · `mcp` · `model-context-protocol` · `tui` · `developer-tools` · `ollama` · `vllm` · `lm-studio` · `swe-bench` · `code-generation` · `code-repair` · `cli` · `dual-plane` · `static-analysis`
 - **Supported Local Runners**: Ollama, LM Studio, vLLM, llama.cpp, Jan (automatic loopback discovery via `manvi local`)
 - **Supported Frontier Providers**: Anthropic Claude, Google Gemini, xAI Grok (standardized across the multi-provider seam)
-- **Protocol Interop**: Model Context Protocol (MCP 2.0 client & dynamic tool bridges), NDJSON stdio host protocol (`manvi serve`)
+- **Protocol Interop**: Model Context Protocol (MCP client & dynamic tool bridges), NDJSON stdio host protocol (`manvi serve`)
 
 ---
 

@@ -1226,7 +1226,6 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		defer func() { _ = proxy.Close() }()
 		proxyURL := proxy.URL()
 		opts.BaseURL = proxyURL
-		opts.ExtraEnv = []string{"ANTHROPIC_BASE_URL=" + proxyURL}
 	}
 
 	started := time.Now()
@@ -1311,7 +1310,13 @@ func codexDriverOptions(bin, absSandbox string, req EpisodeRequest) (codingagent
 		Forwarded: []string{"json_output"},
 	}
 	if req.MaxSteps > 0 {
-		parity.Forwarded = append(parity.Forwarded, "max_steps")
+		// Codex has no step limit of its own; the proxy in front of a local endpoint
+		// enforces it, and nothing does for a hosted model.
+		if baseURL != "" {
+			parity.Forwarded = append(parity.Forwarded, "max_steps")
+		} else {
+			parity.Unsupported = append(parity.Unsupported, "max_steps")
+		}
 	}
 	if baseURL != "" {
 		parity.Forwarded = append(parity.Forwarded, "base_url")
@@ -1706,6 +1711,11 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		out.Errors = append(out.Errors, res.errMsg)
 	}
 	proxy.MergeInto(&out)
+	if proxy != nil && res.stopReason == "exit_error" && proxy.Snapshot().Steps == 0 {
+		// It quit without one model call, typically over a flag or config key this
+		// version rejects: nothing about the task was measured.
+		out.StopReason = "start_error"
+	}
 	parsed := newMissingDriverOutcome()
 	parseGenericCLIMetrics(res.stdout, res.stderr, &parsed)
 	mergeFallbackOutcome(&out, parsed)

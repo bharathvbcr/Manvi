@@ -150,8 +150,9 @@ Remaining gaps (not contained):
   command cannot edit `.env`; legitimate tooling that does fails with EPERM.
 - `sandbox-exec` is deprecated by Apple and still shipped; each macOS release
   must be re-verified. Where it is missing the command is refused, not run.
-- The verify command is not contained (see "Gaps that are not platform-specific").
-- Linux and Windows have no enforcement; what the code does there is in "Per-platform status".
+- The `secrets` profile is macOS only. On Linux, `workspace` containment runs
+  commands under bwrap and is the default under strict posture. Windows has no
+  enforcement. "Per-platform status" below was written before the Linux mode.
 
 ## Per-platform status
 
@@ -334,7 +335,9 @@ refused until an owner asks for it.
 
 ### Gaps that are not platform-specific
 
-- **Verify command not contained.** `runVerifyCommand` calls
+- **Verify command (closed since this was written).** `runVerifyCommand` now calls
+  `containedShellArgv`, so it runs under the same containment mode as
+  `exec_command`. The 2026-11-22 finding was: `runVerifyCommand` calls
   `runShell(cmdCtx, r.deps.Root, command)` (`verify_paths.go:496`), and
   `runShell` builds `sh -c` itself (`exec_tools.go:150-152`). Only
   `exec_command` goes through `containedShellArgv` (`exec_tools.go:88`; the only

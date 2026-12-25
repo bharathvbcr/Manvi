@@ -17,9 +17,12 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
 func main() {
+	sandbox.RegisterLandlockLauncher()
 	if err := runCLI(os.Args[1:]); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "manvibench: %v\n", err)
 		os.Exit(1)
@@ -29,6 +32,9 @@ func main() {
 func runCLI(args []string) error {
 	if len(args) > 0 && args[0] == "resolve-peer" {
 		return runResolvePeerCLI(args[1:], os.Stdout)
+	}
+	if len(args) > 0 && args[0] == sandbox.InternalSandboxExecSubcommand {
+		return sandbox.RunLandlockExec(args[1:])
 	}
 	fs := flag.NewFlagSet("manvibench", flag.ContinueOnError)
 	var (

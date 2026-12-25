@@ -931,6 +931,7 @@ export function syncPublishedManifests(data, options = {}) {
           cell.source_ref !== nextCell.source_ref;
 
         Object.assign(cell, nextCell);
+        delete cell.blocker_reason;
         if (changed) {
           promoted.push({
             tool_id: metric.tool,
@@ -1143,6 +1144,8 @@ export function renderParityMatrixMarkdown(data) {
     "",
     "Every cell without a pinned version, ISO verification date (`YYYY-MM-DD`), and dated public source or reproduced benchmark run is explicitly marked `unverified`.",
     "",
+    "The version in each cell is the one that cell was checked or measured against. Measured cells can use an older release than the documented capabilities in the same column.",
+    "",
     "## Parity Matrix",
     "",
   ];
@@ -1157,7 +1160,7 @@ export function renderParityMatrixMarkdown(data) {
     for (const tool of data.tools) {
       const cell = cellLookup.get(`${tool.id}::${dim.id}`);
       if (!cell || cell.status !== "verified") {
-        row.push("`unverified`");
+        row.push(cell?.blocker_reason ? `\`unverified\`: ${escapeCell(cell.blocker_reason)}` : "`unverified`");
       } else {
         const { href } = formatSourceLink(cell.source_ref);
         const summary = escapeCell(cell.summary);

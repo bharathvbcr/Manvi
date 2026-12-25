@@ -301,7 +301,8 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	if isoErr != nil {
 		return nil, beforeStart(isoErr)
 	}
-	wire, err := startConnectionOverridesWithHooks(ctx, program, args, cwd, mergeExtraEnv(childenv.Inherit(), claudeExtraEnv(options)), seatOverrides, options.GitHooksPath, validateClaudeFrame)
+	extraEnv, seatOverrides := claudeLaunchEnv(options, seatOverrides)
+	wire, err := startConnectionOverridesWithHooks(ctx, program, args, cwd, mergeExtraEnv(childenv.Inherit(), extraEnv), seatOverrides, options.GitHooksPath, validateClaudeFrame)
 	if err != nil {
 		return nil, err
 	}
@@ -318,18 +319,47 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	}, nil
 }
 
+// customEndpointToken stands in for a credential when Options.BaseURL names the
+// server. Claude Code otherwise sends the operator's stored login there.
+const customEndpointToken = "manvi-custom-endpoint"
+
 func claudeExtraEnv(options Options) []string {
 	baseURL := strings.TrimSpace(options.BaseURL)
-	if baseURL == "" {
+	hasURL := envNames(options.ExtraEnv, "ANTHROPIC_BASE_URL")
+	if baseURL == "" && !hasURL {
 		return options.ExtraEnv
 	}
 	out := append([]string(nil), options.ExtraEnv...)
-	for _, kv := range out {
-		if k, _, ok := strings.Cut(kv, "="); ok && strings.EqualFold(strings.TrimSpace(k), "ANTHROPIC_BASE_URL") {
-			return out
-		}
+	if !hasURL {
+		// Claude Code appends "/v1/messages" to the base URL itself.
+		out = append(out, "ANTHROPIC_BASE_URL="+strings.TrimSuffix(strings.TrimRight(baseURL, "/"), "/v1"))
 	}
-	return append(out, "ANTHROPIC_BASE_URL="+baseURL)
+	if !envNames(options.ExtraEnv, "ANTHROPIC_AUTH_TOKEN") {
+		out = append(out, "ANTHROPIC_AUTH_TOKEN="+customEndpointToken)
+	}
+	return out
+}
+
+func envNames(env []string, name string) bool {
+	return slices.ContainsFunc(env, func(kv string) bool {
+		k, _, ok := strings.Cut(kv, "=")
+		return ok && strings.EqualFold(strings.TrimSpace(k), name)
+	})
+}
+
+// claudeLaunchEnv returns the environment added for this run and the seat
+// overrides applied after it. Seat routing unsets ANTHROPIC_AUTH_TOKEN so an
+// inherited one cannot beat the seat's login; childenv.Inherit already withholds
+// that one, so with a custom endpoint the token left is the one meant for it, and
+// unsetting it would send the seat's login there instead.
+func claudeLaunchEnv(options Options, seat envOverrides) ([]string, envOverrides) {
+	extra := claudeExtraEnv(options)
+	if envNames(extra, "ANTHROPIC_BASE_URL") {
+		seat.unsetKeys = slices.DeleteFunc(slices.Clone(seat.unsetKeys), func(k string) bool {
+			return k == "ANTHROPIC_AUTH_TOKEN"
+		})
+	}
+	return extra, seat
 }
 
 // claudeArgs is the launch line, and every flag on it is load-bearing.

@@ -251,6 +251,7 @@ type HarnessSummaryStats struct {
 	N                 int                         `json:"n"`
 	NUsable           int                         `json:"n_usable"`
 	NStarved          int                         `json:"n_starved"`
+	NNotStarted       int                         `json:"n_not_started,omitempty"`
 	NRepeats          int                         `json:"n_repeats"`
 	Passed            int                         `json:"passed"`
 	PassRate          float64                     `json:"pass_rate"`
@@ -1018,6 +1019,13 @@ func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessS
 	perTask := computePerTaskStats(rows)
 	usable := usableRows(rows)
 	nStarved := len(rows) - len(usable)
+	notStarted := 0
+	for _, r := range rows {
+		switch r["stop_reason"] {
+		case "start_error", "init_error", "turn_start_error":
+			notStarted++
+		}
+	}
 	passed := 0
 	for _, r := range usable {
 		if b, _ := r["passed"].(bool); b {
@@ -1073,6 +1081,7 @@ func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessS
 		N:              len(rows),
 		NUsable:        len(usable),
 		NStarved:       nStarved,
+		NNotStarted:    notStarted,
 		NRepeats:       passCI.NRepeats,
 		Passed:         passed,
 		PassRate:       passRate,
@@ -1683,6 +1692,9 @@ func BuildPublishedSummaryV1(report HeadToHeadReport, opts PublishOptions) (Publ
 	for _, h := range report.Harnesses {
 		if !h.Available {
 			continue
+		}
+		if h.NNotStarted > 0 {
+			return PublishedSummaryV1{}, fmt.Errorf("publish export: %s never started in %d of %d episodes, so its pass rate is not a result", h.Harness, h.NNotStarted, h.N)
 		}
 		activeHarnesses = append(activeHarnesses, h)
 		rawVer := ""
