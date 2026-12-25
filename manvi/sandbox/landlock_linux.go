@@ -199,6 +199,9 @@ func ApplyLandlockAndSeccomp(policy LandlockPolicy) error {
 	if _, _, rErrno := unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, rulesetFD, 0, 0); rErrno != 0 {
 		return fmt.Errorf("sandbox: landlock_restrict_self failed: %w", rErrno)
 	}
+	if err := dropCapabilitiesForLandlock(); err != nil {
+		return err
+	}
 
 	if policy.DenyAllSockets {
 		if err := applyDenyAllSocketsSeccomp(runtime.GOARCH); err != nil {
