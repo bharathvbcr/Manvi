@@ -390,8 +390,12 @@ func readGoGraph(root string) *goGraph {
 	g.complete = err == nil
 	named := map[string]*goPackage{}
 	for _, dir := range sortedNames(g.at) {
-		if name := path.Join(modules[g.at[dir].module], g.at[dir].rel); named[name] == nil {
-			named[name] = g.at[dir]
+		pkg := g.at[dir]
+		if pkg == nil {
+			continue
+		}
+		if name := path.Join(modules[pkg.module], pkg.rel); named[name] == nil {
+			named[name] = pkg
 		}
 	}
 	for _, u := range uses {
