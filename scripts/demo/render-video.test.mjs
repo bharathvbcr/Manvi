@@ -86,6 +86,6 @@ test("a missing tool or player is a clear failure and leaves no file", async (t)
   assert.equal(await main([html, "--out", out, "--chrome", "/usr/bin/true", "--ffmpeg", "/usr/bin/true"]), 1);
   assert.match(said.join(""), /Chrome is not an executable/);
   assert.match(said.join(""), /ffmpeg is not an executable/);
-  assert.match(said.join(""), /Chrome exited early|EPIPE/);
+  assert.match(said.join(""), /Chrome exited early|Chrome closed the connection/);
   assert.deepEqual(await readdir(dir), ["a.html"]);
 });

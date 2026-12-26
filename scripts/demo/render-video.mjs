@@ -208,8 +208,11 @@ function devtools(child) {
       if (size > MAX_MESSAGE) fail(new Error("Chrome sent an oversized message"));
     }
   });
-  fromChrome.on("error", fail);
-  toChrome.on("error", fail);
+  // When Chrome dies, a pipe can fail before the exit event arrives, as EPIPE or
+  // ECONNRESET depending on timing.
+  const disconnected = (error) => fail(new Error(`Chrome closed the connection (${error.message})`));
+  fromChrome.on("error", disconnected);
+  toChrome.on("error", disconnected);
   child.on("exit", (code, signal) => fail(new Error(`Chrome exited early (${signal ?? code})`)));
   child.on("error", fail);
 
