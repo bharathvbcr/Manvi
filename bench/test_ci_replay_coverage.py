@@ -374,6 +374,28 @@ def test_workflow_and_live_baseline_guardrails():
     check("nightly-live-local uploads summary JSON and transcripts as artifacts",
           "actions/upload-artifact@" in nightly_job and "transcripts" in nightly_job)
 
+    # What the scheduled jobs run by name must be installed before they run it.
+    for job_name in ("nightly-live-local", "nightly-live-solvable"):
+        before_bench = jobs.get(job_name, "").partition("go run ./cmd/manvibench")[0]
+        fetch_idx = before_bench.find("bash scripts/fetch-modules.sh")
+        build = re.search(
+            r"\(cd \.\./DevCouncil/rust && cargo \"\+\$RUST_TOOLCHAIN\" build --locked "
+            r"-p dc-store --bin dcstore ", before_bench)
+        check(f"{job_name} builds dcstore from the pinned checkout with the pinned toolchain",
+              build is not None
+              and 0 <= fetch_idx < build.start()
+              and ". scripts/tool-versions.env" in before_bench[:build.start()],
+              "expected a dcstore build after fetch-modules.sh and before manvibench")
+        check(f"{job_name} puts dcstore on PATH before running manvibench",
+              '"$RUNNER_TEMP/bin/dcstore"' in before_bench
+              and 'echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"' in before_bench)
+    m_py = re.search(r'AIDER_PYTHON_VERSION:\s*"3\.(\d+)"', nightly_job)
+    check("nightly-live-local builds the aider venv with a Python aider-chat 0.86.1 supports (>=3.10,<3.13)",
+          'AIDER_CHAT_VERSION: "0.86.1"' in nightly_job
+          and m_py is not None and 10 <= int(m_py.group(1)) < 13
+          and '"$aider_python" -m venv "$RUNNER_TEMP/aider-venv"' in nightly_job
+          and re.search(r"(?m)^\s*python3 -m venv", nightly_job) is None)
+
     # Manual hosted/paid job contract
     manual_job = jobs.get("hosted-or-paid-manual", "")
     check("hosted-or-paid-manual job exists", bool(manual_job), f"jobs={sorted(jobs)}")
