@@ -19,8 +19,14 @@ func TestClaudeRefuseDeniesAnExpiredRequestOnce(t *testing.T) {
 	}
 	expired := time.Now().Add(-time.Second)
 	s.mu.Lock()
-	s.pending[request.ID].source.ExpiresAt = expired
+	pending := s.pending[request.ID]
+	if pending != nil {
+		pending.source.ExpiresAt = expired
+	}
 	s.mu.Unlock()
+	if pending == nil {
+		t.Fatal("the captured request is not pending")
+	}
 	request.ExpiresAt = expired
 
 	if err := s.Respond(t.Context(), *request, Response{Decision: "allow_once"}); err == nil {

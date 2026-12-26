@@ -63,6 +63,9 @@ func TestAnUnansweredInspectRequestIsDeniedAndTheRunGoesOn(t *testing.T) {
 			})
 			m.start("launch")
 			run, raw := m.finished()
+			if session == nil {
+				t.Fatal("the run never opened a session")
+			}
 			if session.replies.Load() != 0 {
 				t.Fatalf("%d approvals or answers reached the provider", session.replies.Load())
 			}
@@ -97,6 +100,9 @@ func TestADecisionSavedInTimeCountsInAnInspectRun(t *testing.T) {
 	row := m.awaitDecisions(1)[0]
 	enhancementCall(t, m.client, "decisions.decide", fmt.Sprintf(`{"id":%q,"request_id":"human","expected_revision":%d,"payload_digest":%q,"decision":"allow_once"}`, row.ID, row.Revision, row.Digest))
 	run, raw := m.finished()
+	if session == nil {
+		t.Fatal("the run never opened a session")
+	}
 	if run.ProviderState != "completed" || session.replies.Load() != 1 || len(session.denials()) != 0 {
 		t.Fatalf("replies %d, denied %v: %s", session.replies.Load(), session.denials(), raw)
 	}
@@ -126,6 +132,9 @@ func TestADecisionArrivingWhileARequestIsDeniedCounts(t *testing.T) {
 	}
 	m.start("launch")
 	run, raw := m.finished()
+	if session == nil {
+		t.Fatal("the run never opened a session")
+	}
 	if !clicked.Load() || run.ProviderState != "completed" || session.replies.Load() != 1 || len(session.denials()) != 0 {
 		t.Fatalf("clicked %v, replies %d, denied %v: %s", clicked.Load(), session.replies.Load(), session.denials(), raw)
 	}
@@ -149,6 +158,9 @@ func TestAFollowUpEndsTheImmediateDenialOfAnInspectRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := m.awaitDecisions(2)
+	if session == nil {
+		t.Fatal("the run never opened a session")
+	}
 	time.Sleep(200 * time.Millisecond) // an immediate denial would have happened
 	if denied := session.denials(); len(denied) != 1 {
 		t.Fatalf("after a follow-up, denied %v", denied)
