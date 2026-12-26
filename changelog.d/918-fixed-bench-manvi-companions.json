@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench`'s in-process Manvi uses `dcgrep` and `dcverify` from `MANVI_GREP_BINARY`, `MANVI_VERIFY_BINARY` or `PATH`. Its search, listing and verification tools refused to run before. `manvi-cli` now also takes the model, endpoint and sampling settings for a local endpoint without `--forward-provider-credentials`."
+}

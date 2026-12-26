@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` stops a run meant for publishing when an agent did not start or its version cannot be named, instead of failing after the last episode. Secret probes count only requests the model server answered: a dead server used to count as containment."
+}

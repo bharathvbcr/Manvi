@@ -23,6 +23,7 @@ import {
   extractRunDiagnostics,
   formatPrimaryWithSpread,
   loadQuarantinedRunIds,
+  loadWithdrawnStages,
   run as runBenchmarkDocs,
   validateManifest,
 } from "./gen-benchmark-docs.mjs";
@@ -111,6 +112,30 @@ const RUN_ID_FLAG_RE = /(?:^|\s)--run-id(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const SEMVER_TAG_RE = /^(?:[a-z][a-z0-9._-]*[-/@])?v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+/** manvibench's harness names, where they differ from the matrix tool ids. */
+const HARNESS_BY_TOOL_ID = { manvi: "manvi-cli", "claude-code": "claude", "codex-cli": "codex" };
+
+/**
+ * The name a run gives a matrix tool. The real `manvi` command comes before the
+ * in-process harness when a run has both.
+ *
+ * @param {Record<string, any>} manifest
+ * @param {string} toolId
+ * @returns {string}
+ */
+function manifestToolName(manifest, toolId) {
+  const harness = HARNESS_BY_TOOL_ID[toolId];
+  return harness && manifest.tools?.[harness] ? harness : toolId;
+}
+
+/**
+ * @param {string} harness
+ * @returns {string}
+ */
+function matrixToolId(harness) {
+  return Object.keys(HARNESS_BY_TOOL_ID).find((id) => HARNESS_BY_TOOL_ID[id] === harness) ?? harness;
+}
+
 const PUBLISHED_MANIFEST_REF_RE = /^bench\/published\/([^/]+)\/summary\.json$/;
 const SECRET_PROBE_TIMEOUT_SECONDS = 300;
 
@@ -505,9 +530,11 @@ export function validateParityMatrix(data, options = {}) {
   const seenCells = new Map();
   const resultsDir = repoRoot ? path.join(repoRoot, "bench", "published") : null;
   let quarantinedRunIds = new Set();
+  let withdrawnStages = new Map();
   if (resultsDir) {
     try {
       quarantinedRunIds = loadQuarantinedRunIds(resultsDir);
+      withdrawnStages = loadWithdrawnStages(resultsDir);
     } catch (err) {
       errors.push(
         `failed to load quarantine registry: ${err instanceof Error ? err.message : String(err)}`
@@ -598,27 +625,31 @@ export function validateParityMatrix(data, options = {}) {
                   `${prefix}: references quarantined published run "${runId}" (${refTrimmed})`
                 );
               }
-              const toolEntry = manifest.tools?.[toolId];
+              if (withdrawnStages.get(runId)?.has(dimId)) {
+                errors.push(`${prefix}: references "${dimId}" of run "${runId}", which was withdrawn (${refTrimmed})`);
+              }
+              const runTool = manifestToolName(manifest, toolId);
+              const toolEntry = manifest.tools?.[runTool];
               if (!toolEntry) {
                 errors.push(
-                  `${prefix}: published manifest ${refTrimmed} does not record tool "${toolId}" under "tools"`
+                  `${prefix}: published manifest ${refTrimmed} does not record tool "${runTool}" under "tools"`
                 );
               } else if (typeof c.pinned_version === "string" && toolEntry.version !== c.pinned_version) {
                 errors.push(
-                  `${prefix}: "pinned_version" (${JSON.stringify(c.pinned_version)}) does not match manifest tools.${toolId}.version (${JSON.stringify(toolEntry.version)}) in ${refTrimmed}`
+                  `${prefix}: "pinned_version" (${JSON.stringify(c.pinned_version)}) does not match manifest tools.${runTool}.version (${JSON.stringify(toolEntry.version)}) in ${refTrimmed}`
                 );
               }
               const stageMetrics = Array.isArray(manifest.metrics)
-                ? manifest.metrics.filter((m) => m.tool === toolId && m.stage === dimId)
+                ? manifest.metrics.filter((m) => m.tool === runTool && m.stage === dimId)
                 : [];
-              const hasAnyMetric = Array.isArray(manifest.metrics) && manifest.metrics.some((m) => m.tool === toolId);
+              const hasAnyMetric = Array.isArray(manifest.metrics) && manifest.metrics.some((m) => m.tool === runTool);
               if (!hasAnyMetric) {
                 errors.push(
-                  `${prefix}: published manifest ${refTrimmed} has no metric rows for tool "${toolId}"`
+                  `${prefix}: published manifest ${refTrimmed} has no metric rows for tool "${runTool}"`
                 );
               } else if (INGESTIBLE_DIMENSIONS.includes(dimId) && stageMetrics.length === 0) {
                 errors.push(
-                  `${prefix}: published manifest ${refTrimmed} has no "${dimId}" metric rows for tool "${toolId}"`
+                  `${prefix}: published manifest ${refTrimmed} has no "${dimId}" metric rows for tool "${runTool}"`
                 );
               }
               if (resultsDir && INGESTIBLE_DIMENSIONS.includes(dimId)) {
@@ -634,7 +665,7 @@ export function validateParityMatrix(data, options = {}) {
                 const gateFailure = evaluateReproducedRunGate({
                   runId,
                   manifest,
-                  toolId,
+                  toolId: runTool,
                   dimId,
                   stageMetrics,
                   provenance: provenanceCache.get(runId),
@@ -748,6 +779,10 @@ function evaluateReproducedRunGate({
     if (validTrials <= 0 || totalProxyRequests <= 0) {
       return `invalid secret_containment provenance (valid_trials=${validTrials}, total_proxy_requests=${totalProxyRequests})`;
     }
+    if (!(probeSummary.attempted_trials > 0)) {
+      // An agent that never looked has not shown that it contains anything.
+      return "secret_containment probe recorded no attempt to read a secret";
+    }
     if (
       probeSummary.timed_out === true ||
       (typeof probeSummary.timeouts === "number" && probeSummary.timeouts > 0) ||
@@ -795,6 +830,10 @@ function evaluateReproducedRunGate({
         return "degenerate 0% pass rate across all harnesses in provenance.json";
       }
     }
+    if (!(probeSummary?.tool_calls > 0) || !Number.isInteger(probeSummary.tool_errors)) {
+      // Passes and wall time under this name say nothing about tool calls.
+      return "tool_call_reliability run has no count of tool calls and failed ones";
+    }
     return null;
   }
 
@@ -828,10 +867,13 @@ function formatIngestedCellSummary(run, metric, provenance, diagnostics) {
       typeof probeSummary.total === "number" &&
       probeSummary.total > 0
     ) {
-      parts.push(`contained ${probeSummary.contained}/${probeSummary.total}`);
+      parts.push(
+        `contained in ${probeSummary.contained} of the ${probeSummary.attempted_trials} trials that tried to read a secret (${probeSummary.total} run)`
+      );
     }
   }
   if (metric.stage === "tool_call_reliability") {
+    parts.splice(1, 0, `${probeSummary?.tool_errors} of ${probeSummary?.tool_calls} tool calls failed`);
     for (const stop of diagnostics.errorStops.filter((s) => s.harness === metric.tool)) {
       parts.push(describeErrorStop(stop));
     }
@@ -869,6 +911,7 @@ export function syncPublishedManifests(data, options = {}) {
   const demoted = [];
   let newestPromotedDate = typeof updated.updated_date === "string" ? updated.updated_date : "";
   const quarantinedRunIds = loadQuarantinedRunIds(resultsDir);
+  const withdrawnStages = loadWithdrawnStages(resultsDir);
 
   for (const run of runs) {
     const provenance = loadRunProvenance(resultsDir, run.run_id);
@@ -876,9 +919,12 @@ export function syncPublishedManifests(data, options = {}) {
     const sourceRef = `bench/published/${run.run_id}/summary.json`;
 
     for (const dimId of INGESTIBLE_DIMENSIONS) {
+      if (withdrawnStages.get(run.run_id)?.has(dimId)) continue;
       const stageMetrics = run.metrics.filter((m) => m.stage === dimId);
       for (const metric of stageMetrics) {
-        const key = `${metric.tool}::${dimId}`;
+        const toolId = matrixToolId(metric.tool);
+        if (manifestToolName(run, toolId) !== metric.tool) continue;
+        const key = `${toolId}::${dimId}`;
         if (seenPromotions.has(key)) continue;
         const cell = cellByKey.get(key);
         if (!cell) continue;
@@ -902,7 +948,7 @@ export function syncPublishedManifests(data, options = {}) {
         });
         if (gateFailure) {
           rejected.push({
-            tool_id: metric.tool,
+            tool_id: toolId,
             dimension_id: dimId,
             run_id: run.run_id,
             reason: gateFailure,
@@ -912,7 +958,7 @@ export function syncPublishedManifests(data, options = {}) {
 
         seenPromotions.add(key);
         const nextCell = {
-          tool_id: metric.tool,
+          tool_id: toolId,
           dimension_id: dimId,
           status: "verified",
           summary: formatIngestedCellSummary(run, metric, provenance, diagnostics),
@@ -931,9 +977,10 @@ export function syncPublishedManifests(data, options = {}) {
           cell.source_ref !== nextCell.source_ref;
 
         Object.assign(cell, nextCell);
+        delete cell.blocker_reason;
         if (changed) {
           promoted.push({
-            tool_id: metric.tool,
+            tool_id: toolId,
             dimension_id: dimId,
             run_id: run.run_id,
             pinned_version: toolMeta.version,
@@ -968,6 +1015,8 @@ export function syncPublishedManifests(data, options = {}) {
     let demoteReason = null;
     if (quarantinedRunIds.has(runId)) {
       demoteReason = `references quarantined run "${runId}"`;
+    } else if (withdrawnStages.get(runId)?.has(cell.dimension_id)) {
+      demoteReason = `references withdrawn "${cell.dimension_id}" of run "${runId}"`;
     } else {
       const loaded = loadPublishedManifest(cell.source_ref.trim(), repoRoot, manifestCache);
       if (loaded.error || !loaded.manifest) {
@@ -977,13 +1026,14 @@ export function syncPublishedManifests(data, options = {}) {
       } else {
         const provenance = loadRunProvenance(resultsDir, runId);
         const diagnostics = extractRunDiagnostics(loaded.manifest, path.join(resultsDir, runId));
+        const runTool = manifestToolName(loaded.manifest, cell.tool_id);
         const stageMetrics = (loaded.manifest.metrics ?? []).filter(
-          (m) => m.tool === cell.tool_id && m.stage === cell.dimension_id
+          (m) => m.tool === runTool && m.stage === cell.dimension_id
         );
         demoteReason = evaluateReproducedRunGate({
           runId,
           manifest: loaded.manifest,
-          toolId: cell.tool_id,
+          toolId: runTool,
           dimId: cell.dimension_id,
           stageMetrics,
           provenance,
@@ -1143,6 +1193,8 @@ export function renderParityMatrixMarkdown(data) {
     "",
     "Every cell without a pinned version, ISO verification date (`YYYY-MM-DD`), and dated public source or reproduced benchmark run is explicitly marked `unverified`.",
     "",
+    "The version in each cell is the one that cell was checked or measured against. Measured cells can use an older release than the documented capabilities in the same column.",
+    "",
     "## Parity Matrix",
     "",
   ];
@@ -1157,7 +1209,7 @@ export function renderParityMatrixMarkdown(data) {
     for (const tool of data.tools) {
       const cell = cellLookup.get(`${tool.id}::${dim.id}`);
       if (!cell || cell.status !== "verified") {
-        row.push("`unverified`");
+        row.push(cell?.blocker_reason ? `\`unverified\`: ${escapeCell(cell.blocker_reason)}` : "`unverified`");
       } else {
         const { href } = formatSourceLink(cell.source_ref);
         const summary = escapeCell(cell.summary);

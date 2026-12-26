@@ -33,9 +33,22 @@ func TestModelPinningCodexLaunchArgs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("model + max_turns: %v", err)
 	}
-	wantTurns := []string{"-c", `model="o3-mini"`, "-c", "max_turns=12", "app-server"}
-	if !slices.Equal(withTurns, wantTurns) {
-		t.Fatalf("model + max_turns args = %v, want %v", withTurns, wantTurns)
+	// Codex has no max_turns setting, and 0.180.0 exits on an unknown -c key.
+	if !slices.Equal(withTurns, want) {
+		t.Fatalf("model + max_turns args = %v, want %v", withTurns, want)
+	}
+
+	local, err := codexLaunchArgsForOptions(Options{BaseURL: "http://127.0.0.1:8080/v1"})
+	if err != nil {
+		t.Fatalf("local endpoint: %v", err)
+	}
+	wantLocal := []string{
+		"-c", `model_providers.manvi_endpoint={name = "manvi_endpoint", base_url = "http://127.0.0.1:8080/v1", wire_api = "responses"}`,
+		"-c", `model_provider="manvi_endpoint"`,
+		"app-server",
+	}
+	if !slices.Equal(local, wantLocal) {
+		t.Fatalf("local endpoint args = %v, want %v", local, wantLocal)
 	}
 
 	if _, err := codexLaunchArgsForOptions(Options{MaxTurns: -1}); err == nil {
@@ -47,8 +60,43 @@ func TestModelPinningCodexLaunchArgs(t *testing.T) {
 		t.Fatalf("codexExtraEnv = %v, want OPENAI_BASE_URL", codexEnv)
 	}
 	claudeEnv := claudeExtraEnv(Options{BaseURL: "http://127.0.0.1:8080/v1"})
-	if !slices.Contains(claudeEnv, "ANTHROPIC_BASE_URL=http://127.0.0.1:8080/v1") {
-		t.Fatalf("claudeExtraEnv = %v, want ANTHROPIC_BASE_URL", claudeEnv)
+	// Claude Code appends /v1/messages itself, and without its own token it sends
+	// the stored login to whatever server the base URL names.
+	want = []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:8080", "ANTHROPIC_AUTH_TOKEN=" + customEndpointToken}
+	if !slices.Equal(claudeEnv, want) {
+		t.Fatalf("claudeExtraEnv = %v, want %v", claudeEnv, want)
+	}
+	explicit := []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:9/v1", "ANTHROPIC_AUTH_TOKEN=mine"}
+	if got := claudeExtraEnv(Options{BaseURL: "http://127.0.0.1:8080/v1", ExtraEnv: explicit}); !slices.Equal(got, explicit) {
+		t.Fatalf("claudeExtraEnv = %v, want the caller's own values %v", got, explicit)
+	}
+	for _, opts := range []Options{
+		{BaseURL: "http://127.0.0.1:8080", ExtraEnv: []string{"ANTHROPIC_AUTH_TOKEN=mine"}},
+		{ExtraEnv: []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:8080", "ANTHROPIC_AUTH_TOKEN=mine"}},
+	} {
+		if got := strings.Join(claudeExtraEnv(opts), " "); strings.Contains(got, customEndpointToken) {
+			t.Fatalf("the placeholder replaced the caller's token: %v", got)
+		}
+	}
+	if got := claudeExtraEnv(Options{ExtraEnv: []string{"ANTHROPIC_BASE_URL=http://127.0.0.1:8080"}}); !slices.Contains(got, "ANTHROPIC_AUTH_TOKEN="+customEndpointToken) {
+		t.Fatalf("a base URL given through ExtraEnv has no placeholder: %v", got)
+	}
+}
+
+// Seat routing runs after the extra environment and unsets ANTHROPIC_AUTH_TOKEN,
+// which put the seat's stored login back on its way to the custom endpoint.
+func TestCustomEndpointTokenSurvivesSeatRouting(t *testing.T) {
+	seat := envOverrides{
+		unsetKeys: []string{"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"},
+		set:       []string{"CLAUDE_CONFIG_DIR=/seat"},
+	}
+	extra, applied := claudeLaunchEnv(Options{BaseURL: "http://127.0.0.1:8080/v1"}, seat)
+	child := applyEnvOverrides(mergeExtraEnv([]string{"HOME=/h"}, extra), applied)
+	if !slices.Contains(child, "ANTHROPIC_AUTH_TOKEN="+customEndpointToken) {
+		t.Fatalf("child environment has no placeholder token: %v", child)
+	}
+	if _, applied := claudeLaunchEnv(Options{}, seat); !slices.Contains(applied.unsetKeys, "ANTHROPIC_AUTH_TOKEN") {
+		t.Fatal("without a custom endpoint the seat must still unset the token")
 	}
 }
 

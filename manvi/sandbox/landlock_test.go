@@ -744,3 +744,18 @@ func evalBPF(insns []sockFilter, arch, nr, arg0 uint32) uint32 {
 	}
 	return 0
 }
+
+func TestWrapWithLandlockExecRefusesProgramThatDoesNotServeTheLauncher(t *testing.T) {
+	spec := WorkspaceSpec{WorktreeRoot: t.TempDir(), TmpDir: t.TempDir(), HomeDir: t.TempDir(), EgressMode: EgressDenyAll}
+	was := launcherRegistered.Swap(false)
+	defer launcherRegistered.Store(was)
+	if _, err := WrapWithLandlockExec(spec, []string{"/bin/true"}, nil); err == nil || !strings.Contains(err.Error(), "does not serve") {
+		t.Fatalf("unregistered program: error = %v, want a refusal instead of re-executing this test binary", err)
+	}
+	RegisterLandlockLauncher()
+	wc, err := WrapWithLandlockExec(spec, []string{"/bin/true"}, nil)
+	if err != nil {
+		t.Fatalf("registered program: %v", err)
+	}
+	defer func() { _ = wc.Close() }()
+}

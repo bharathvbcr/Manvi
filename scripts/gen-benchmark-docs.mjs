@@ -564,6 +564,54 @@ export function loadQuarantinedRunIds(resultsDir = RESULTS_DIR) {
 }
 
 /**
+ * Load the withdrawn stages from `<resultsDir>/quarantine.json`: run ID to stage
+ * to reason. The rest of such a run stays in the docs; the withdrawn figures do
+ * not, and no matrix cell may cite them.
+ *
+ * @param {string} [resultsDir]
+ * @returns {Map<string, Map<string, string>>}
+ */
+export function loadWithdrawnStages(resultsDir = RESULTS_DIR) {
+  const registryPath = path.join(resultsDir, QUARANTINE_FILE);
+  const withdrawn = new Map();
+  if (!fs.existsSync(registryPath)) return withdrawn;
+  const entries = JSON.parse(fs.readFileSync(registryPath, "utf8")).withdrawn_stages ?? [];
+  if (!Array.isArray(entries)) throw new Error(`${registryPath}: withdrawn_stages must be an array`);
+  for (const [idx, entry] of entries.entries()) {
+    for (const field of ["run_id", "stage", "reason"]) {
+      if (typeof entry?.[field] !== "string" || entry[field].trim().length === 0) {
+        throw new Error(`${registryPath}: withdrawn_stages[${idx}].${field} must be a non-empty string`);
+      }
+    }
+    if (!withdrawn.has(entry.run_id)) withdrawn.set(entry.run_id, new Map());
+    withdrawn.get(entry.run_id).set(entry.stage, entry.reason.trim());
+  }
+  return withdrawn;
+}
+
+/**
+ * Load the cautions from `<resultsDir>/quarantine.json`: run ID to texts shown
+ * with the run. A published run is not edited, so what is learned later goes here.
+ *
+ * @param {string} [resultsDir]
+ * @returns {Map<string, string[]>}
+ */
+export function loadCautions(resultsDir = RESULTS_DIR) {
+  const registryPath = path.join(resultsDir, QUARANTINE_FILE);
+  const cautions = new Map();
+  if (!fs.existsSync(registryPath)) return cautions;
+  for (const [idx, entry] of (JSON.parse(fs.readFileSync(registryPath, "utf8")).cautions ?? []).entries()) {
+    for (const field of ["run_id", "text"]) {
+      if (typeof entry?.[field] !== "string" || entry[field].trim().length === 0) {
+        throw new Error(`${registryPath}: cautions[${idx}].${field} must be a non-empty string`);
+      }
+    }
+    cautions.set(entry.run_id, [...(cautions.get(entry.run_id) ?? []), entry.text.trim()]);
+  }
+  return cautions;
+}
+
+/**
  * Group the episodes that ended in an error (any stop_reason ending in
  * "_error"), per harness and reason, out of that harness's episodes. A timeout
  * is counted separately, and end_turn or a step limit is not an error.
@@ -579,8 +627,11 @@ function summarizeErrorStops(episodes) {
     const reason = ep.stop_reason;
     if (typeof reason !== "string" || !reason.endsWith("_error")) continue;
     const key = `${ep.harness} ${reason}`;
-    const group = groups.get(key) ?? { harness: ep.harness, reason, count: 0, walls: [] };
+    const group = groups.get(key) ?? { harness: ep.harness, reason, count: 0, deadlines: 0, walls: [] };
     group.count += 1;
+    if (Array.isArray(ep.errors) && ep.errors.some((e) => /context deadline exceeded/i.test(String(e)))) {
+      group.deadlines += 1;
+    }
     if (typeof ep.wall_s === "number") group.walls.push(ep.wall_s);
     groups.set(key, group);
   }
@@ -624,12 +675,15 @@ function corporaRepeatingEpisodeWall(run) {
  * @param {string | null} runDir
  */
 export function extractRunDiagnostics(run, runDir) {
-  /** @type {{ passRates: string[], totalEpisodes: number, timeoutCount: number, timeoutsByHarness: Record<string, number>, degenerateComparators: string[], allZeroPassRate: boolean, hasHeadToHead: boolean }} */
+  /** @type {{ passRates: string[], totalEpisodes: number, timeoutCount: number, timeoutsByHarness: Record<string, number>, stepLimitsByHarness: Record<string, number>, withdrawn: Map<string, string>, cautions: string[], degenerateComparators: string[], allZeroPassRate: boolean, hasHeadToHead: boolean }} */
   const diag = {
     passRates: [],
     totalEpisodes: 0,
     timeoutCount: 0,
     timeoutsByHarness: {},
+    stepLimitsByHarness: {},
+    withdrawn: new Map(),
+    cautions: [],
     degenerateComparators: [],
     allZeroPassRate: false,
     hasHeadToHead: false,
@@ -686,6 +740,8 @@ export function extractRunDiagnostics(run, runDir) {
               diag.timeoutCount += 1;
               const harness = typeof ep.harness === "string" && ep.harness ? ep.harness : "unknown";
               diag.timeoutsByHarness[harness] = (diag.timeoutsByHarness[harness] ?? 0) + 1;
+            } else if (ep.stop_reason === "max_steps" && typeof ep.harness === "string") {
+              diag.stepLimitsByHarness[ep.harness] = (diag.stepLimitsByHarness[ep.harness] ?? 0) + 1;
             }
           }
           diag.errorStops = summarizeErrorStops(h2h.episodes);
@@ -708,6 +764,8 @@ export function extractRunDiagnostics(run, runDir) {
 export function discoverRuns(resultsDir = RESULTS_DIR, options = {}) {
   if (!fs.existsSync(resultsDir)) return [];
   const quarantined = options.includeQuarantined ? new Set() : loadQuarantinedRunIds(resultsDir);
+  const withdrawn = loadWithdrawnStages(resultsDir);
+  const cautions = loadCautions(resultsDir);
   const entries = fs.readdirSync(resultsDir, { withFileTypes: true });
   const runs = [];
   for (const entry of entries) {
@@ -721,7 +779,10 @@ export function discoverRuns(resultsDir = RESULTS_DIR, options = {}) {
       continue;
     }
     const validated = validateManifest(raw, summaryPath);
-    RUN_DIAGNOSTICS.set(validated, extractRunDiagnostics(validated, runDir));
+    const diagnostics = extractRunDiagnostics(validated, runDir);
+    diagnostics.withdrawn = withdrawn.get(validated.run_id) ?? new Map();
+    diagnostics.cautions = cautions.get(validated.run_id) ?? [];
+    RUN_DIAGNOSTICS.set(validated, diagnostics);
     runs.push(validated);
   }
   runs.sort((a, b) => {
@@ -735,10 +796,13 @@ function renderSessionTable(run, relResultsBase) {
   assertSameSession([run]);
   const toolIds = Object.keys(run.tools);
   const toolHeaders = toolIds.map((id) => `${run.tools[id].label} (\`${run.tools[id].version}\`)`);
-  const stages = [...new Set(run.metrics.map((m) => m.stage))];
+  const diag = RUN_DIAGNOSTICS.get(run) ?? null;
+  const withdrawn = diag?.withdrawn ?? new Map();
+  const stages = [...new Set(run.metrics.map((m) => m.stage))].filter((stage) => !withdrawn.has(stage));
+  const corpora = run.corpora.filter((c) => run.metrics.some((m) => m.corpus === c.name && stages.includes(m.stage)));
 
   const rows = [];
-  for (const corpus of run.corpora) {
+  for (const corpus of corpora) {
     for (const stage of stages) {
       const cells = toolIds.map((toolId) => {
         const m = run.metrics.find((x) => x.corpus === corpus.name && x.stage === stage && x.tool === toolId);
@@ -752,14 +816,20 @@ function renderSessionTable(run, relResultsBase) {
   const reportLink = `[${run.report_path}](${relResultsBase}/${run.run_id}/${run.report_path})`;
   const summaryLink = `[summary.json](${relResultsBase}/${run.run_id}/summary.json)`;
   const statDesc = `${run.primary_statistic}-of-${run.repeat_count}${run.interleaved ? " interleaved" : ""}`;
-  const diag = RUN_DIAGNOSTICS.get(run) ?? null;
+  const count = (byHarness) =>
+    Object.entries(byHarness)
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([h, n]) => `${h}=${n}`)
+      .join(", ");
+  const notes = (Array.isArray(run.notes) ? run.notes : []).map((note) => String(note).trim());
+  const verdicts = notes.filter((note) => /^Verdict:/i.test(note));
 
   const lines = [
     `#### Session \`${run.session_id}\` (${run.run_date}, ${statDesc})`,
     "",
     `- **Title:** ${run.title}`,
     `- **Provider:** \`${run.provider}\``,
-    `- **Corpora:** ${run.corpora.map((c) => c.name).join(", ")}`,
+    `- **Corpora:** ${corpora.map((c) => c.name).join(", ")}`,
     `- **Raw data:** ${reportLink} · ${summaryLink}`,
   ];
 
@@ -768,21 +838,31 @@ function renderSessionTable(run, relResultsBase) {
       lines.push(`- **Pass rates:** ${diag.passRates.join(", ")}`);
     }
     if (diag.timeoutCount > 0) {
-      const breakdown = Object.entries(diag.timeoutsByHarness)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([h, count]) => `${h}=${count}`)
-        .join(", ");
       lines.push(
-        `- **Timeouts:** ${diag.timeoutCount}/${diag.totalEpisodes} episodes timed out (exit_code 124: ${breakdown})`
+        `- **Timeouts:** ${diag.timeoutCount}/${diag.totalEpisodes} episodes were stopped by the time limit (${count(diag.timeoutsByHarness)})`
       );
     } else if (diag.totalEpisodes > 0) {
       lines.push(`- **Timeouts:** 0/${diag.totalEpisodes}`);
+    }
+    const stepLimits = Object.values(diag.stepLimitsByHarness).reduce((sum, n) => sum + n, 0);
+    if (stepLimits > 0) {
+      lines.push(
+        `- **Request limit:** ${stepLimits}/${diag.totalEpisodes} episodes were stopped by the limit on model requests (${count(diag.stepLimitsByHarness)}), so their wall time is the time to the limit, not to an answer.`
+      );
     }
     if (diag.errorStops.length > 0) {
       const stops = diag.errorStops.map((stop) => `${stop.harness} ${describeErrorStop(stop)}`).join("; ");
       lines.push(
         `- **Ended by an error:** ${stops}. These runs did not finish their work and are not in the timeout count, so their wall time is where they stopped, not the time to an answer.`
       );
+      const deadlines = diag.errorStops.filter((stop) => stop.deadlines > 0);
+      if (deadlines.length > 0) {
+        const recorded = deadlines.map((stop) => `${stop.harness}=${stop.deadlines} recorded as ${stop.reason}`).join(", ");
+        const hit = diag.timeoutCount + deadlines.reduce((sum, stop) => sum + stop.deadlines, 0);
+        lines.push(
+          `- **Stopped by a time limit:** ${hit}/${diag.totalEpisodes} episodes: ${diag.timeoutCount > 0 ? `the ${diag.timeoutCount} timeouts above, plus ` : ""}those that ended with "context deadline exceeded" (${recorded}).`
+        );
+      }
     }
     if (diag.degenerateComparators.length > 0 || diag.allZeroPassRate) {
       const reasons = [];
@@ -802,10 +882,20 @@ function renderSessionTable(run, relResultsBase) {
     }
   }
 
-  for (const corpus of corporaRepeatingEpisodeWall(run)) {
+  for (const caution of diag?.cautions ?? []) {
+    lines.push(`- **Caution:** ${caution}`);
+  }
+  for (const [stage, reason] of withdrawn) {
+    lines.push(`- **Withdrawn, not shown:** ${stage}. ${reason}`);
+  }
+  for (const corpus of withdrawn.has("tool_call_reliability") ? [] : corporaRepeatingEpisodeWall(run)) {
     lines.push(
       `- **tool_call_reliability** on ${corpus} repeats the episode_wall seconds; it is not a second measurement. What the probe adds is the pass count.`
     );
+  }
+
+  for (const verdict of verdicts) {
+    lines.push("", `> **Verdict:** ${verdict.replace(/^Verdict:\s*/i, "")}`);
   }
 
   lines.push(
@@ -814,17 +904,10 @@ function renderSessionTable(run, relResultsBase) {
     `|---|---|${toolIds.map(() => "---:").join("|")}|`,
     ...rows
   );
-  if (Array.isArray(run.notes) && run.notes.length > 0) {
-    const filteredNotes =
-      diag?.hasHeadToHead && diag.passRates.length > 0
-        ? run.notes.filter((note) => !/^Pass rates:/i.test(String(note).trim()))
-        : run.notes;
-    if (filteredNotes.length > 0) {
-      lines.push("");
-      for (const note of filteredNotes) {
-        lines.push(`- ${note}`);
-      }
-    }
+  const shownAbove = diag?.hasHeadToHead && diag.passRates.length > 0 ? /^(Verdict|Pass rates):/i : /^Verdict:/i;
+  const rest = notes.filter((note) => !shownAbove.test(note));
+  if (rest.length > 0) {
+    lines.push("", ...rest.map((note) => `- ${note}`));
   }
   return lines.join("\n");
 }
@@ -833,9 +916,9 @@ function renderSessionTable(run, relResultsBase) {
  * Render the benchmark status block for README.md or docs/COMPARISON.md.
  *
  * @param {Array<Record<string, any>>} runs
- * @param {{ benchReadmeLink: string, schemaLink: string, relResultsBase: string }} links
+ * @param {{ benchReadmeLink: string, schemaLink: string, relResultsBase: string, quarantinedRunIds?: Iterable<string> }} links
  */
-export function renderBenchmarkStatusBlock(runs, { benchReadmeLink, schemaLink, relResultsBase }) {
+export function renderBenchmarkStatusBlock(runs, { benchReadmeLink, schemaLink, relResultsBase, quarantinedRunIds = [] }) {
   if (runs.length === 0) {
     return [
       "> **Benchmark status: unverified (no committed head-to-head MANVI runs yet).**",
@@ -848,6 +931,13 @@ export function renderBenchmarkStatusBlock(runs, { benchReadmeLink, schemaLink, 
     "**Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**",
     "",
   ];
+  const quarantined = [...quarantinedRunIds].sort();
+  if (quarantined.length > 0) {
+    parts.push(
+      `Also committed but quarantined, and not shown below: ${quarantined.map((id) => `\`${id}\``).join(", ")}. The reasons are in [quarantine.json](${relResultsBase}/${QUARANTINE_FILE}).`,
+      ""
+    );
+  }
   for (const run of runs) {
     parts.push(renderSessionTable(run, relResultsBase), "");
   }
@@ -906,6 +996,7 @@ export function replaceGeneratedBlock(content, blockId, renderedBody) {
 export function renderAllTargets(repoRoot = REPO_ROOT) {
   const resultsDir = path.join(repoRoot, "bench", "published");
   const runs = discoverRuns(resultsDir);
+  const quarantinedRunIds = loadQuarantinedRunIds(resultsDir);
 
   const targets = [
     {
@@ -917,6 +1008,7 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
             benchReadmeLink: "bench/README.md",
             schemaLink: "bench/summary.schema.json",
             relResultsBase: "bench/published",
+            quarantinedRunIds,
           }),
         },
       ],
@@ -930,6 +1022,7 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
             benchReadmeLink: "../bench/README.md",
             schemaLink: "../bench/summary.schema.json",
             relResultsBase: "../bench/published",
+            quarantinedRunIds,
           }),
         },
       ],

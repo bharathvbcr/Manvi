@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Published a benchmark run of eight coding agents on one small local model: Manvi, Claude Code, Codex CLI, OpenCode, Aider, Pi, OpenHands and SWE-agent, six tasks, three repeats. It is inconclusive and supports no ranking: 9 of 144 attempts passed. Aider passed 4 of 18, OpenCode and Pi 2, Manvi 1."
+}

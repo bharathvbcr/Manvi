@@ -754,11 +754,11 @@ func TestTUIDynamicToolModeAcrossMultiTurnSessions(t *testing.T) {
 	})
 }
 
-// TestLocalDefaultStaticToolsByteIdenticalAcrossStepsAndTurns verifies that
-// default local sessions start with dynamic mode disabled, declare all
+// TestLocalFullToolSurfaceIsByteIdenticalAcrossStepsAndTurns verifies that
+// local sessions with llm.local.tool_surface=full start with dynamic mode disabled, declare all
 // registered non-discovery tools on step 1, and send byte-identical serialized
 // tools JSON across multi-step and multi-turn runs.
-func TestLocalDefaultStaticToolsByteIdenticalAcrossStepsAndTurns(t *testing.T) {
+func TestLocalFullToolSurfaceIsByteIdenticalAcrossStepsAndTurns(t *testing.T) {
 	ctx := context.Background()
 	localProv := replay.New(replay.Fixture{
 		Provider: "local",
@@ -810,7 +810,7 @@ func TestLocalDefaultStaticToolsByteIdenticalAcrossStepsAndTurns(t *testing.T) {
 		},
 	})
 
-	h := tuiTurnHost(t, localProv, nil)
+	h := tuiTurnHost(t, localProv, map[string]string{flags.LLMLocalToolSurface: flags.ToolSurfaceFull})
 	s := h.sessions["S1"]
 	wantCount := len(s.pipeline.ActiveSchemas())
 
@@ -818,14 +818,14 @@ func TestLocalDefaultStaticToolsByteIdenticalAcrossStepsAndTurns(t *testing.T) {
 		t.Fatalf("turn 1 Submit: %v", err)
 	}
 	if turnRegistry(s).IsDynamic() {
-		t.Fatal("default local session must start with IsDynamic() == false")
+		t.Fatal("a local session with the full surface must start with IsDynamic() == false")
 	}
 
 	if err := h.Submit(ctx, "S1", "check git status"); err != nil {
 		t.Fatalf("turn 2 Submit: %v", err)
 	}
 	if turnRegistry(s).IsDynamic() {
-		t.Fatal("default local session turn 2 must keep IsDynamic() == false")
+		t.Fatal("turn 2 of a local session with the full surface must keep IsDynamic() == false")
 	}
 
 	reqs := localProv.Requests()

@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The `manvibench` SWE-agent driver works with SWE-agent 1.1.0: it reads the version from the help output because that release rejects `--version`, no longer requires options the help does not list, gives it a committed git repository and a log folder outside the task, names a local model so its client accepts it, and asks for the patch to be written back from the container. Version probes may take 30 seconds instead of 10."
+}

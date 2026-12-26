@@ -20,7 +20,7 @@ MANVI implements the DevCouncil development tool suite natively in Go and Rust â
 | **Sub-Agent Management** | 4 | Define, invoke, message, and terminate specialized sub-agents by conversation ID. |
 | **Artifacts** | 3 | Create, list, and revise persistent structured artifacts under `.devcouncil/artifacts/`. |
 | **Interactive Questions** | 1 | Ask the operator to resolve underspecified requirements or pick between options. |
-| **MCP 2.0 & Open Plugins** | 4 | List and call tools, and list and read resources, on external MCP servers over stateless JSON-RPC. |
+| **MCP & Open Plugins** | 4 | List and call tools, and list and read resources, on external MCP servers over stateless JSON-RPC. |
 | **Board (`work_*`)** | 6 | Read this repository's task board, propose backlog tasks, and update the one task the session holds. Offered by `manvi run` and the TUI only; see [section 14](#14-board-work_-tools). |
 
 One further tool is **conditional and not counted above**: `devcouncil_fetch_url` is registered only when an operator sets `MANVI_FETCH_HOSTS`, so an unconfigured harness offers the counted set and a configured one offers one more. See [Documentation lookup](#documentation-lookup).
@@ -147,8 +147,8 @@ schema means.
 
 ### 9. Tool Discovery & Activation Tools
 
-These two exist for opt-in dynamic tool loading (`llm.local.dynamic_tools`,
-default `false` on local to preserve KV cache stability, or `harness.tool_profile=minimal`): a small local
+These two exist for dynamic tool loading, which is the default
+(`llm.local.tool_surface=dynamic` on local, `harness.tool_profile=minimal` elsewhere): a
 model starts with a lean core working set, and the rest of the surface is
 loaded on demand rather than spent on context up front. A tool that is
 registered but not active is not silently absent â€” calling it returns an error
@@ -209,7 +209,7 @@ authorised.
 
 ---
 
-### 13. MCP 2.0 & Open Plugin Tools
+### 13. MCP & Open Plugin Tools
 
 An MCP server is a separate program whose replies are entirely its own choice,
 so both bounds and the gate apply on this path.
@@ -232,7 +232,7 @@ the refusal `mcp.enabled=false` produces, because the remedies differ.
 
 | Native Tool | Access | Parameters | Description |
 |---|---|---|---|
-| `mcp_list_tools` | Read-only | `server_name` (string, optional) | Lists tools from configured MCP 2.0 servers and Open Plugins. With a server named, returns that server's tools; without one, returns every server's. |
+| `mcp_list_tools` | Read-only | `server_name` (string, optional) | Lists tools from configured MCP servers and Open Plugins. With a server named, returns that server's tools; without one, returns every server's. |
 | `mcp_call_tool` | Write | `server_name` (string), `tool_name` (string), `arguments` (optional object or JSON-encoded object string; defaults to `{}`) | Calls a tool on an external server over stateless JSON-RPC, through the command gate and the approver, with the result bounded as above. |
 | `mcp_list_resources` | Read-only | `server_name` (string) | Lists the resources a target server exposes. |
 | `mcp_read_resource` | Read-only | `server_name` (string), `uri` (string) | Reads one resource's contents from a target server by URI. |

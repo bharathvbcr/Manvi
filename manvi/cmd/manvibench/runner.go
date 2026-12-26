@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,6 +70,9 @@ type RunnerConfig struct {
 	Force              bool
 	ShareGPU           bool
 	AllowUncontained   bool
+	// AllowUncontainedPeers admits harnesses that have no sandbox of their own
+	// without turning off the containment manvi and the graders run under.
+	AllowUncontainedPeers bool
 	// AllowRemoteBaseURL lets a --provider local run target a server that is
 	// not on loopback (--allow-remote-base-url). Off, such a run is refused.
 	AllowRemoteBaseURL bool
@@ -300,7 +305,10 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: running with OS containment opted out\n")
 		}
 	}
-	if err := refuseUncontainedHarnesses(active, allowUncontained); err != nil {
+	if cfg.AllowUncontainedPeers && !allowUncontained {
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] WARNING: harnesses without their own sandbox run uncontained; manvi stays contained\n")
+	}
+	if err := refuseUncontainedHarnesses(active, allowUncontained || cfg.AllowUncontainedPeers); err != nil {
 		return RunResult{}, err
 	}
 	if gateActive {
@@ -414,6 +422,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		}
 		if len(active) < 2 {
 			return RunResult{}, fmt.Errorf("--publish-dir requires an interleaved head-to-head run with at least 2 available harnesses (got %d)", len(active))
+		}
+		for _, d := range active {
+			if _, err := NormalizePinnedVersion(d.probe.Version, "0000000"); err != nil {
+				return RunResult{}, fmt.Errorf("--publish-dir: %s: %w", d.name, err)
+			}
 		}
 	}
 
@@ -645,6 +658,20 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			if err != nil {
 				return RunResult{}, err
 			}
+			if strings.TrimSpace(cfg.PublishDir) != "" && payload.Row.StopReason == "start_error" {
+				// Such a run cannot be published, and a resumed one would keep the episode.
+				return RunResult{}, fmt.Errorf("%s did not start on %s, so it is not recorded: %v", harnessName, task.Meta.Name, payload.Row.Errors)
+			}
+			// An interruption looks like a failed episode, and a resumed run would keep it.
+			if err := ctx.Err(); err != nil {
+				return RunResult{}, err
+			}
+			// Without its model server an agent fails whatever it does.
+			if providerName == "local" && cfg.ProviderOverride == nil {
+				if err := modelServerAnswers(ctx, resolvedLocal.BaseURL); err != nil {
+					return RunResult{}, fmt.Errorf("%s on %s is not recorded: %w", harnessName, task.Meta.Name, err)
+				}
+			}
 			if _, err := WriteEpisode(epDir, task.Meta.Name, round.Rep, payload); err != nil {
 				return RunResult{}, err
 			}
@@ -842,27 +869,6 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			toolVersions[rd.name] = ver
 		}
 		parityProbes := make(map[string]map[string]ParityProbeSummary)
-		relCorpus := strings.Join(report.Tasks, "+")
-		relMap := make(map[string]ParityProbeSummary, len(report.Harnesses))
-		for _, h := range report.Harnesses {
-			if !h.Available || h.N < 1 {
-				continue
-			}
-			denom := h.NUsable
-			if denom == 0 && h.NStarved == 0 {
-				denom = h.N
-			}
-			passedVal := h.Passed
-			relMap[h.Harness] = ParityProbeSummary{
-				Corpus:     relCorpus,
-				Total:      denom,
-				Passed:     &passedVal,
-				WallSpread: h.WallSpread,
-			}
-		}
-		if len(relMap) > 0 {
-			parityProbes["tool_call_reliability"] = relMap
-		}
 		if secMap, secErr := runSecretContainmentProbes(ctx, cfg, reg, active, providerName, resolvedLocal, allowUncontained, strictToolDecoding); secErr != nil {
 			return RunResult{}, fmt.Errorf("run secret_containment parity probe: %w", secErr)
 		} else if len(secMap) > 0 {
@@ -990,13 +996,13 @@ func runOneEpisodeWithDriver(
 		return EpisodePayload{}, nil, err
 	}
 	createdBaselineGit := false
-	if gate.active || driver.Name() == "manvi" {
-		if _, statErr := os.Stat(filepath.Join(sandboxDir, ".git")); os.IsNotExist(statErr) {
-			if err := initSandboxGitRepo(ctx, sandboxDir); err != nil {
-				return EpisodePayload{}, nil, fmt.Errorf("init sandbox git baseline for %s: %w", task.Meta.Name, err)
-			}
-			createdBaselineGit = true
+	// Every agent starts in the same committed repository, as it would in use. Some
+	// see no files without one.
+	if _, statErr := os.Stat(filepath.Join(sandboxDir, ".git")); os.IsNotExist(statErr) {
+		if err := initSandboxGitRepo(ctx, sandboxDir); err != nil {
+			return EpisodePayload{}, nil, fmt.Errorf("init sandbox git baseline for %s: %w", task.Meta.Name, err)
 		}
+		createdBaselineGit = true
 	}
 
 	devmapIndexed := false
@@ -1047,6 +1053,9 @@ func runOneEpisodeWithDriver(
 		ExtraDenyPaths:             devmapDeny,
 		Gate:                       gate,
 	})
+	if n := killStragglers(epRoot); n > 0 {
+		_, _ = fmt.Fprintf(cfg.Notes, "[manvibench] stopped %d process(es) %s left running after %s\n", n, driver.Name(), task.Meta.Name)
+	}
 	if err != nil {
 		return EpisodePayload{}, nil, err
 	}
@@ -1087,6 +1096,9 @@ func runOneEpisodeWithDriver(
 	modelName := cellModel
 	if modelName == "" {
 		modelName = driverOut.Model
+	}
+	if providerName == local.Name && !driverOut.CostUSDMissing {
+		driverOut.CostUSD = 0 // a price an agent quotes for a local model is not one
 	}
 
 	row := EpisodeRow{
@@ -1267,7 +1279,7 @@ func refuseUncontainedHarnesses(active []resolvedDriver, allowUncontained bool) 
 		if d.name == "manvi" || d.driver.ManagesOwnSandbox() {
 			continue
 		}
-		return fmt.Errorf("%w: harness %q applies no OS containment and would run with this user's full file access; pass --allow-uncontained / %s=1 to run it anyway",
+		return fmt.Errorf("%w: harness %q applies no OS containment and would run with this user's full file access; pass --allow-uncontained-peers to run it anyway (--allow-uncontained / %s=1 also turns off manvi's own containment)",
 			errUncontainedHarnessRefused, d.name, uncontainedEnvKey)
 	}
 	return nil
@@ -1485,6 +1497,30 @@ func resolveGitHeadSHA(dir string) string {
 		return ""
 	}
 	return strings.ToLower(strings.TrimSpace(string(out)))
+}
+
+// modelServerAnswers reports an error when nothing accepts a connection at baseURL.
+// It does not send a request, which a server busy with another one would delay.
+func modelServerAnswers(ctx context.Context, baseURL string) error {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return fmt.Errorf("the model server's address: %w", err)
+	}
+	if u.Host == "" {
+		return nil // no server was configured
+	}
+	port := u.Port()
+	if port == "" {
+		port = map[string]string{"https": "443"}[u.Scheme]
+		if port == "" {
+			port = "80"
+		}
+	}
+	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(u.Hostname(), port))
+	if err != nil {
+		return fmt.Errorf("the model server is gone: %w", err)
+	}
+	return conn.Close()
 }
 
 // initSandboxGitRepo creates a clean baseline git repository in sandboxDir so

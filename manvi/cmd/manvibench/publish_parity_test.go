@@ -344,3 +344,27 @@ func TestFormatLocalRuntimeNoteDeduplicatesPrefix(t *testing.T) {
 		}
 	}
 }
+
+// A harness that never got to work has no result, so a published pass rate of
+// zero for it would be false.
+func TestPublishRefusesHarnessThatNeverStarted(t *testing.T) {
+	row := func(stop string) map[string]any {
+		return map[string]any{"task": "binsearch", "rep": 0, "passed": false, "wall_s": 0.1, "stop_reason": stop}
+	}
+	report := HeadToHeadReport{
+		Tag: "local", Repeat: 1, Tasks: []string{"binsearch"},
+		Harnesses: []HarnessSummaryStats{
+			ComputeHarnessStats("manvi", "", []map[string]any{row("completed")}),
+			ComputeHarnessStats("codex", "", []map[string]any{row("init_error")}),
+		},
+		ExecutionOrder: []RoundOrder{{Task: "binsearch", Rep: 0, Order: []string{"manvi", "codex"}}},
+	}
+	opts := PublishOptions{Provider: "local", ToolVersions: map[string]string{"manvi": "d995ce9371fa", "codex": "0.180.0"}}
+	if _, err := BuildPublishedSummaryV1(report, opts); err == nil || !strings.Contains(err.Error(), "codex never started") {
+		t.Fatalf("BuildPublishedSummaryV1 error = %v, want codex refused because it never started", err)
+	}
+	report.Harnesses[1] = ComputeHarnessStats("codex", "", []map[string]any{row("completed")})
+	if _, err := BuildPublishedSummaryV1(report, opts); err != nil {
+		t.Fatalf("BuildPublishedSummaryV1 with both started: %v", err)
+	}
+}

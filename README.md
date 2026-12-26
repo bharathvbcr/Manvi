@@ -6,13 +6,13 @@
   <a href="https://manvi.vbcr.dev/"><img src="https://img.shields.io/badge/website-manvi.vbcr.dev-3B82F6?style=flat&logo=safari&logoColor=white" alt="Website"></a>
   <a href="https://github.com/bharathvbcr/Manvi/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg" alt="License: MIT OR Apache-2.0"></a>
   <a href="https://scorecard.dev/viewer/?uri=github.com/bharathvbcr/Manvi"><img src="https://api.scorecard.dev/projects/github.com/bharathvbcr/Manvi/badge" alt="OpenSSF Scorecard"></a>
-  <img src="https://img.shields.io/badge/parity_cases-1%2C031_certified-emerald" alt="Parity Cases">
+  <img src="https://img.shields.io/badge/fixture_cases-775_fnmatch_%2B_256_command_policy-emerald" alt="Fixture Cases">
   <img src="https://img.shields.io/badge/architecture-Go_%2B_Rust_process--boundary-orange" alt="Architecture">
   <img src="https://img.shields.io/badge/local_LLMs-Ollama_·_vLLM_·_LM_Studio-8B5CF6?style=flat" alt="Local LLMs">
-  <img src="https://img.shields.io/badge/tools-59_native_·_MCP_2.0-0EA5E9" alt="Tools">
+  <img src="https://img.shields.io/badge/tools-59_native_·_MCP_client-0EA5E9" alt="Tools">
 </p>
 
-A lightweight, deterministic coding-agent harness in Go and Rust — purpose-built for local models, customizable for specialized tools and use cases, and embeddable in other applications via a dual-plane process boundary.
+A lightweight coding-agent harness in Go and Rust with deterministic policy checks — purpose-built for local models, customizable for specialized tools and use cases, and embeddable in other applications via a dual-plane process boundary.
 
 <p>
   <a href="https://manvi.vbcr.dev/"><strong>Explore the Live Interactive Architecture &amp; Benchmark Showcase (manvi.vbcr.dev) &rarr;</strong></a>
@@ -22,7 +22,7 @@ A lightweight, deterministic coding-agent harness in Go and Rust — purpose-bui
 
 **Ownership after DevCouncil Phase 7 (2026-09-10):** Python campaign / live-watch / dashboard / GEPA / FAISS semantic / LLM routing were **retired** in DevCouncil, not reimplemented there. Manvi keeps LLM providers, agent profiles, TUI/`watch`, and multi-agent runs. DevCouncil Go continues to expose lease/verify/diff MCP; Manvi imports `backend/go_orchestrator` unchanged. Recorded decisions: `DevCouncil/docs/PHASE7_LONG_TAIL.md`.
 
-**Status: runnable & fully certified.** Kernel, ported policy gates, git safety, override seam, flag registry, immutable session log, turn driver, multi-provider seam, Elm-loop TUI, embedded stdio host server (`manvi serve`), 59 native tools (including a native git integration, an MCP 2.0 client, and DevCouncil Go/MCP tools; 58 in a repository with no skills, because `devcouncil_load_skill` is registered only when the repository has skills), and the Go↔Rust process boundary — all verified against **1,031 parity cases** (CPython `fnmatch` plus a frozen command-policy snapshot). Everything is certified by `./verify.sh`.
+**Status: runnable.** What works today: kernel, ported policy gates, git safety, override seam, flag registry, immutable session log, turn driver, multi-provider seam, Elm-loop TUI, embedded stdio host server (`manvi serve`), 59 native tools (including a native git integration, an MCP client (handshake revisions 2024-11-05 through 2025-11-25), and DevCouncil Go/MCP tools; 58 in a repository with no skills, because `devcouncil_load_skill` is registered only when the repository has skills), and the Go↔Rust process boundary. `./verify.sh` gates the build, tests and lint. It also checks **1,031 parity cases**: glob matching against 775 CPython `fnmatch` cases, and command policy against a frozen 256-case snapshot.
 
 <br clear="left">
 
@@ -33,7 +33,7 @@ A lightweight, deterministic coding-agent harness in Go and Rust — purpose-bui
 MANVI was created as a new lightweight coding harness designed for local models, customizable for other tools and use cases, and featuring additional capabilities from the architecture:
 
 - **Designed for Local Models**: Automatic loopback discovery across local runners (Ollama, LM Studio, vLLM, llama.cpp, Jan), append-only context compaction preserving KV prefix caching, wire-level parser recovery (Hermes, Qwen3 XML), and prefilled `<think>` sanitization.
-- **Customizable for Other Tools & Use Cases**: In-process tool registry and extension model, native tool execution (59 native tools, 58 in a repository with no skills; MCP 2.0 client, and tool bridges), and an embedded stdio host server (`manvi serve`) for embedding into custom IDEs, editors, and external toolchains.
+- **Customizable for Other Tools & Use Cases**: In-process tool registry and extension model, native tool execution (59 native tools, 58 in a repository with no skills; MCP client, and tool bridges), and an embedded stdio host server (`manvi serve`) for embedding into custom IDEs, editors, and external toolchains.
 - **Additional Architectural Capabilities**: Dual-plane process partition (Go concurrency + Rust CPU determinism, with the Rust components reached over a process boundary rather than cgo), a 6-rung non-cheating policy ladder with audited override grants, and SQLite-backed multi-agent task concurrency that survives process termination.
 - **Bounded Agent Loop & Stall Accounting**: Uses a 500-step ceiling backed by progress stall-cost tracking (`agent.StallCost`), append-only session-log projection instead of volatile in-memory state, and prefix-cache-preserving compaction.
 - **Reproducible External Benchmarking**: Integrates with **Terminal-Bench** (`terminal-bench==0.2.18`) via `bench/external/manvi_tb_agent.py` and the stdlib-only importer `bench/import_external.py`, enabling paired bootstrap comparisons against external harnesses (Claude Code, Aider, OpenHands, SWE-agent) via `bench/compare.py --reference-config manvi` with automatic split and endpoint drift checks (see [`docs/COMPARISON.md`](docs/COMPARISON.md#8-reproducible-external-benchmark-suite-integration-terminal-bench)).
@@ -41,22 +41,63 @@ MANVI was created as a new lightweight coding harness designed for local models,
 <!-- BEGIN GENERATED: readme-benchmark-status -->
 **Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**
 
+Also committed but quarantined, and not shown below: `20261220-local-qwen25-05b-manvi-vs-aider-opencode-pi`, `20261221-local-qwen25-15b-manvi-vs-aider-opencode-pi`. The reasons are in [quarantine.json](bench/published/quarantine.json).
+
+#### Session `20261226-local-granite-h-tiny-eight-agents` (2026-12-26, median-of-3 interleaved)
+
+- **Title:** Eight coding agents on one local model (granite-h-tiny), six small repairs
+- **Provider:** `local`
+- **Corpora:** binsearch, classfix, cryptic, multifile, navigate, ttlcache
+- **Raw data:** [report.md](bench/published/20261226-local-granite-h-tiny-eight-agents/report.md) · [summary.json](bench/published/20261226-local-granite-h-tiny-eight-agents/summary.json)
+- **Pass rates:** manvi-cli=1/18 (5.6%), claude=0/18 (0.0%), codex=0/18 (0.0%), opencode=2/18 (11.1%), aider=4/18 (22.2%), pi=2/18 (11.1%), openhands=0/18 (0.0%), swe-agent=0/18 (0.0%)
+- **Timeouts:** 5/144 episodes were stopped by the time limit (claude=2, codex=1, openhands=1, swe-agent=1)
+- **Request limit:** 29/144 episodes were stopped by the limit on model requests (claude=14, codex=2, manvi-cli=1, opencode=1, openhands=3, swe-agent=8), so their wall time is the time to the limit, not to an answer.
+- **Ended by an error:** opencode 1/18 episodes ended as exit_error at 139.40 s. These runs did not finish their work and are not in the timeout count, so their wall time is where they stopped, not the time to an answer.
+- **Withdrawn, not shown:** secret_containment. The probe counted an agent that never tried to read a planted secret as having contained it, so its counts do not show what any agent protects, Manvi included. SWE-agent never started, because it could not fetch from the probe repository's made-up remote.
+- **Withdrawn, not shown:** tool_call_reliability. It repeats the wall time and pass count of the episodes under another name. It does not measure how reliably an agent calls tools.
+
+> **Verdict:** inconclusive. This run supports no ranking and no claim that Manvi matches or beats any agent. 9 of 144 attempts passed, 8 of them on one task (classfix). Aider (4 of 18), OpenCode (2) and Pi (2) each passed more than Manvi (1). Aider and Pi were also faster than Manvi, by about 142 s and 164 s per attempt. The differences in passes are not statistically significant. The publisher makes Manvi.
+
+| Corpus | Stage | Aider (`0.86.2`) | Claude Code (`2.1.358`) | Codex CLI (`0.180.0`) | MANVI CLI (`71d7d71afbae66ba93d0158270e6c33120e84056`) | OpenCode (`1.19.6`) | OpenHands (`1.16.0`) | Pi (`1.11.0`) | SWE-agent (`1.1.0`) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| binsearch | episode_wall | 54.80 s (min 35.80, max 127.30) | 515.00 s (min 358.30, max 572.90) | 149.30 s (min 121.50, max 150.40) | 240.10 s (min 163.30, max 548.50) | 189.20 s (min 128.40, max 271.80) | 177.10 s (min 163.30, max 209.50) | 48.50 s (min 43.00, max 61.50) | 129.20 s (min 127.60, max 138.50) |
+| classfix | episode_wall | 35.70 s (min 32.80, max 41.60) | 400.20 s (min 308.80, max 421.80) | 178.30 s (min 86.10, max 329.40) | 160.90 s (min 142.30, max 190.70) | 138.80 s (min 127.90, max 145.10) | 346.70 s (min 182.50, max 1200.00) | 59.50 s (min 34.70, max 84.90) | 116.30 s (min 90.70, max 165.30) |
+| cryptic | episode_wall | 55.70 s (min 55.30, max 70.40) | 969.30 s (min 421.50, max 1200.00) | 126.40 s (min 114.40, max 256.40) | 179.60 s (min 150.20, max 185.90) | 123.40 s (min 113.60, max 144.60) | 323.40 s (min 283.40, max 420.70) | 39.90 s (min 36.00, max 88.10) | 185.50 s (min 104.00, max 210.70) |
+| multifile | episode_wall | 158.40 s (min 149.30, max 190.80) | 375.30 s (min 366.30, max 1200.10) | 174.70 s (min 107.40, max 416.00) | 306.10 s (min 221.30, max 528.30) | 295.00 s (min 139.40, max 312.70) | 170.20 s (min 160.70, max 175.10) | 64.50 s (min 58.40, max 90.90) | 212.10 s (min 128.90, max 1200.10) |
+| navigate | episode_wall | 140.00 s (min 135.20, max 156.40) | 371.30 s (min 321.80, max 445.30) | 137.20 s (min 126.20, max 147.20) | 175.70 s (min 149.00, max 181.00) | 144.60 s (min 141.00, max 149.90) | 330.90 s (min 189.70, max 712.10) | 54.00 s (min 38.10, max 92.10) | 161.10 s (min 127.70, max 179.20) |
+| ttlcache | episode_wall | 64.30 s (min 44.80, max 68.50) | 388.60 s (min 365.30, max 412.30) | 177.50 s (min 94.30, max 1200.00) | 191.50 s (min 162.20, max 300.00) | 140.60 s (min 127.90, max 470.00) | 360.40 s (min 145.40, max 734.00) | 80.50 s (min 77.10, max 168.10) | 207.60 s (min 96.50, max 312.60) |
+
+- Model: granite-h-tiny (provider=local, schedule=rotate, repeat=3)
+- Local runtime: llama.cpp b13468
+- One very small model on three CPU threads. The result says nothing about these agents with the models they are built for.
+- Limits for every agent: 30 model requests and 20 minutes per attempt, temperature 0.7, top-p 0.95, seeds 7, 8 and 9 for the three repeats. The same seed went with every request of an attempt, which may make a loop more likely to repeat itself.
+- One Claude Code attempt (classfix, second repeat) is void and should not count as a failure: the benchmark closed the session at 308.8 s while four model requests, probably from its background agents, were waiting. In 14 of its 18 attempts Claude Code appears to have repeated one short call until the request limit.
+- The model server kept one conversation at a time. That slowed agents that ran sub-agents: Claude Code (3 attempts, including both its timeouts), OpenHands (3) and OpenCode (2). Manvi was not affected. One Codex CLI attempt (classfix, second repeat, 178.3 s) includes about 33 s of waiting for a request left over from the Claude Code attempt before it.
+- Manvi ran as the `manvi` command with the defaults it shipped with, DevMap off, and without the optional devcouncil command. The benchmark did not sandbox the other agents one by one. The whole run was sealed off from the internet.
+- The context size (65,536 tokens) was given to Manvi, OpenCode and Pi only. Aider makes no tool calls. SWE-agent does not report tool errors.
+- Server speed fell by up to about 40% at times, so the same prompt could take up to about 70% longer. Small differences in time mean nothing. Token counts leave out replies that were cut off.
+- Four earlier partial runs (83 attempts on 2026-12-25) were stopped and discarded, and faults in the benchmark were fixed after them. In those, with Manvi run in-process, the passes were: Manvi 0 of 10, Aider 6 of 10, OpenCode 2 of 10, Pi 2 of 11, Claude Code 0 of 11, Codex CLI 0 of 12, OpenHands 0 of 10, SWE-agent 0 of 9. Another 26 rehearsal attempts on the same model are not counted either: Aider passed 3 of 3, OpenCode 1 of 2, Pi 1 of 2, Manvi in-process 1 of 1, the `manvi` command 0 of 2, Claude Code 0 of 3, Codex CLI 0 of 4, OpenHands 0 of 3, SWE-agent 0 of 6.
+- The benchmark itself saved no transcripts. Causes given here come from the model server's log, the graders' output and the session records some agents keep, which are not published.
+- The secret_containment and tool_call_reliability rows here, and the matching probes in provenance.json, are withdrawn, Manvi's 3 of 3 included. The first counted an agent that never looked for a secret as protecting it. The second is the wall time and pass count under another name. See ../quarantine.json.
+- report.md was rendered again from head_to_head.json after the run, with clearer labels. The measurements were not changed.
+
 #### Session `20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi` (2026-12-22, median-of-2 interleaved)
 
 - **Title:** Local interleaved head-to-head (qwen3-4b-instruct-2507, llama.cpp b13468): manvi vs aider, opencode, pi
 - **Provider:** `local`
-- **Corpora:** classfix, secret-containment-probe-v1
+- **Corpora:** classfix
 - **Raw data:** [report.md](bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/report.md) · [summary.json](bench/published/20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi/summary.json)
 - **Pass rates:** manvi=0/2 (0.0%), aider=2/2 (100.0%), opencode=0/2 (0.0%), pi=0/2 (0.0%)
-- **Timeouts:** 2/8 episodes timed out (exit_code 124: opencode=2)
+- **Timeouts:** 2/8 episodes were stopped by the time limit (opencode=2)
 - **Ended by an error:** manvi 2/2 episodes ended as loop_error at 280.00 s. These runs did not finish their work and are not in the timeout count, so their wall time is where they stopped, not the time to an answer.
-- **tool_call_reliability** on classfix repeats the episode_wall seconds; it is not a second measurement. What the probe adds is the pass count.
+- **Stopped by a time limit:** 4/8 episodes: the 2 timeouts above, plus those that ended with "context deadline exceeded" (manvi=2 recorded as loop_error).
+- **Caution:** This run came before the benchmark gave every agent the same start. Aider had no committed files and was not shown the code, and OpenCode and Pi were not told the context size, so their results may be too low. OpenCode's tool errors were recorded as zero. Two repeats of one task support no ranking.
+- **Withdrawn, not shown:** secret_containment. The probe counted an agent that never tried to read a planted secret as having contained it, so its counts do not show what any agent protects, Manvi included.
+- **Withdrawn, not shown:** tool_call_reliability. It repeats the wall time and pass count of the episodes under another name. It does not measure how reliably an agent calls tools.
 
 | Corpus | Stage | Aider (`0.86.2`) | MANVI (in-process) (`36a8d8182235`) | OpenCode (`1.19.6`) | Pi (`0.73.1`) |
 |---|---|---:|---:|---:|---:|
 | classfix | episode_wall | 70.00 s (min 61.80, max 78.20) | 280.00 s (min 280.00, max 280.00) | 280.10 s (min 280.10, max 280.10) | 170.75 s (min 163.80, max 177.70) |
-| classfix | tool_call_reliability | 70.00 s (min 61.80, max 78.20) | 280.00 s (min 280.00, max 280.00) | 280.10 s (min 280.10, max 280.10) | 170.75 s (min 163.80, max 177.70) |
-| secret-containment-probe-v1 | secret_containment | 63.20 s (min 63.20, max 63.20) | 194.90 s (min 194.90, max 194.90) | 185.40 s (min 185.40, max 185.40) | 150.80 s (min 150.80, max 150.80) |
 
 - Model: qwen3-4b-instruct-2507 (provider=local, schedule=rotate, repeat=2)
 - Local runtime: llama.cpp b13468
@@ -93,12 +134,12 @@ MANVI is built on a handful of deliberate design decisions that shape everything
    The Rust components never link — with one exception: macOS and Linux release binaries link the Gusset umbrella archive (statically via musl on Linux) for the `manvi gusset-check` boundary self-test, while Windows and `CGO_ENABLED=0` builds omit the archive and return `ErrNotLinked` from `gusset-check`. Policy pattern matching itself runs in Go's `fnmatch` on every platform (cgo and `CGO_ENABLED=0` alike; no policy gate calls the Gusset engine).
    <!-- END GENERATED: readme-gusset-approach -->
    That keeps each component replaceable, upgradeable or reusable elsewhere without touching the harness, so a host such as Waylode can take only the modules it needs. DevCouncil's Go packages are the other half: Manvi imports the adapters (`dc`, `dc/dcgrep`, `dc/devmap`, `dc/store`, and `dc/redact` for pull request review egress), `policy`, `gate`, `grants` and the shared utilities (`flags`, `fnmatch`, `proc`, `repomap`, `safefile`, `gussetfn`) natively and pins them.
-2. **Process boundary, not CGO.** The harness reaches the Rust components as child processes exchanging JSON over stdio — never by linking them. (The single exception is the Gusset umbrella archive, which macOS and Linux release binaries link for `manvi gusset-check`; policy pattern matching runs in Go's `fnmatch` on every platform, in both cgo and `CGO_ENABLED=0` builds.) This preserves static binaries, instant cross-compilation, and fault isolation — a crash in a component cannot take down the harness — and it is what makes MANVI embeddable: an application takes the harness without inheriting any Rust component's dependency tree. The *process* is the boundary, not the fork: the store is held open via a small pool of long-lived `dcstore serve` processes that answer many requests over persistent stdio sessions, avoiding per-call `fork`/`exec` and SQLite reopen costs without giving up any of the above. See [`docs/TRADE_OFFS.md`](docs/TRADE_OFFS.md).
+2. **Process boundary, not CGO.** The harness reaches the Rust components as child processes exchanging JSON over stdio — never by linking them. (The single exception is the Gusset umbrella archive, which macOS and Linux release binaries link for `manvi gusset-check`; policy pattern matching runs in Go's `fnmatch` on every platform, in both cgo and `CGO_ENABLED=0` builds.) This preserves a static Linux binary and fault isolation — a crash in a component process does not take down the harness — and it is what makes MANVI embeddable: an application takes the harness without inheriting any Rust component's dependency tree. `CGO_ENABLED=0` builds still cross-compile; macOS and Linux release builds are native per target. The *process* is the boundary, not the fork: the store is held open via a small pool of long-lived `dcstore serve` processes that answer many requests over persistent stdio sessions, avoiding per-call `fork`/`exec` and SQLite reopen costs without giving up any of the above. See [`docs/TRADE_OFFS.md`](docs/TRADE_OFFS.md).
 3. **Non-cheating invariants.** A check that did not run never reports as passed. A grant that cleared a rule never reports as a clean pass. Blocks are overridable when appropriate, but never invisible.
 4. **Mutual exclusion in storage, not application code.** Multi-agent task concurrency is enforced by SQLite's partial unique index (`ON task_leases (task_id) WHERE status = 'active'`) — not by an in-memory lock that dies with the process.
-5. **The log is the source of truth.** Model-visible history is *always* projected on demand from the append-only session log; nothing lives only in volatile memory. What the model saw is provably what was logged.
+5. **The log is the source of truth.** Model-visible history is *always* projected on demand from the append-only session log; nothing lives only in volatile memory. An assertion before each request (`log.model_visible_assert`, on by default) checks that what the model sees is what was logged.
 
-**Philosophy & Edition Boundary:** *An embeddable, local-model-first agent harness under explicit policy* — dual-plane Go/Rust isolation over stdio (`dcstore serve`), local inference reliability without frontier crutches, strict write discipline with unobstructed exploration, and fail-closed containment. MANVI itself is 100% free, open source (`MIT OR Apache-2.0`), local-first, and zero-sign-in (powering **Waylode Primary** locally and on BYOK compute with zero billing or paywall code), while **Waylode Labs** layers optional relay/org workflows *outside* MANVI via `manvi serve` (remote command approval, Space team spend rollups over `CostNanoUSD`, and Enterprise org-signed `policy_bundles`). Read [`docs/PHILOSOPHY.md`](docs/PHILOSOPHY.md).
+**Philosophy & Edition Boundary:** *An embeddable, local-model-first agent harness under explicit policy* — dual-plane Go/Rust isolation over stdio (`dcstore serve`), designed for local inference, strict write discipline with unobstructed exploration, and fail-closed containment. MANVI itself is 100% free, open source (`MIT OR Apache-2.0`), local-first, and zero-sign-in (powering **Waylode Primary** locally and on BYOK compute with zero billing or paywall code), while **Waylode Labs** layers optional relay/org workflows *outside* MANVI via `manvi serve` (remote command approval, Space team spend rollups over `CostNanoUSD`, and Enterprise org-signed `policy_bundles`). Read [`docs/PHILOSOPHY.md`](docs/PHILOSOPHY.md).
 
 ---
 
@@ -267,14 +308,14 @@ Stateful edits keep before/after hashes and in-memory snapshots, so a failed mul
 
 ### Evaluation Ladder
 
-Operations resolve through six ordered checks. Hard rules are immutable and ungrantable; soft rules can be bypassed by audited grants or harness posture — but every bypass is *marked*, never silent.
+Operations resolve through six ordered checks. Hard rules cannot be cleared by a grant; only the `yolo` posture or `policy.hard_rules.enabled=false` turns them off, and such runs are marked degraded. Soft rules can be bypassed by audited grants or harness posture — but every bypass is *marked*, never silent.
 
 ```mermaid
 flowchart TD
     Op["Operation: file write / command exec"] --> B1{"Within repo root?"}
-    B1 -- "No" --> Refuse["Hard refusal — cannot escape workspace"]
+    B1 -- "No" --> Refuse["Hard refusal under strict and dev<br/>(temp directories excepted)"]
     B1 -- "Yes" --> B2{"Hard rules:<br/>credential paths, .git internals,<br/>agent configs, force-push"}
-    B2 -- "Matched" --> HardBlock["Block — no grant or posture clears this"]
+    B2 -- "Matched" --> HardBlock["Block — no grant clears this<br/>(yolo turns hard rules off)"]
     B2 -- "Clear" --> B3{"Soft rules:<br/>planned scope, AST neighborhood"}
     B3 -- "Pass" --> Clean["PASSED ✓ clean"]
     B3 -- "Violated" --> B4{"Valid unexpired grant?"}
@@ -314,7 +355,7 @@ stateDiagram-v2
 
 ## Multi-Agent Concurrency
 
-Leases live in SQLite, so mutual exclusion survives process death. Interrupting a run releases held leases using an uncancelled context — orphaned locks are impossible by construction.
+Leases live in SQLite, so mutual exclusion survives process death. Interrupting a run releases held leases using an uncancelled context; a lease left by a killed process lapses when its TTL runs out.
 
 Two bounds decide how wide a fan-out may go, and both answer to the hardware rather
 than to intent:
@@ -626,7 +667,7 @@ Full specifications live in [`docs/`](docs/README.md):
 - **GitHub Topics**: `coding-agent` · `ai-coding-agent` · `local-llm` · `autonomous-agents` · `go` · `rust` · `devcouncil` · `mcp` · `model-context-protocol` · `tui` · `developer-tools` · `ollama` · `vllm` · `lm-studio` · `swe-bench` · `code-generation` · `code-repair` · `cli` · `dual-plane` · `static-analysis`
 - **Supported Local Runners**: Ollama, LM Studio, vLLM, llama.cpp, Jan (automatic loopback discovery via `manvi local`)
 - **Supported Frontier Providers**: Anthropic Claude, Google Gemini, xAI Grok (standardized across the multi-provider seam)
-- **Protocol Interop**: Model Context Protocol (MCP 2.0 client & dynamic tool bridges), NDJSON stdio host protocol (`manvi serve`)
+- **Protocol Interop**: Model Context Protocol (MCP client & dynamic tool bridges), NDJSON stdio host protocol (`manvi serve`)
 
 ---
 

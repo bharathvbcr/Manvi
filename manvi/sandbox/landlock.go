@@ -8,11 +8,18 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 )
 
 // InternalSandboxExecSubcommand is the hidden internal subcommand used by
 // Manvi's native Linux Landlock + seccomp-bpf pre-exec launcher.
 const InternalSandboxExecSubcommand = "__sandbox-exec"
+
+var launcherRegistered atomic.Bool
+
+// RegisterLandlockLauncher declares that this program serves
+// InternalSandboxExecSubcommand, so WrapWithLandlockExec may re-execute it.
+func RegisterLandlockLauncher() { launcherRegistered.Store(true) }
 
 // ErrLandlockUnsupported is returned when the host kernel lacks Landlock LSM support.
 var ErrLandlockUnsupported = errors.New("sandbox: linux landlock LSM is unavailable on this kernel")
@@ -393,6 +400,9 @@ func WrapWithLandlockExec(spec WorkspaceSpec, argv []string, helperLookup func()
 		return fail(err)
 	}
 	if helperLookup == nil {
+		if !launcherRegistered.Load() {
+			return fail(fmt.Errorf("sandbox: this program does not serve %s, so it cannot be its own landlock launcher; install bubblewrap", InternalSandboxExecSubcommand))
+		}
 		helperLookup = os.Executable
 	}
 	helper, err := helperLookup()

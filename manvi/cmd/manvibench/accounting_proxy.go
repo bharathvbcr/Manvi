@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,8 @@ type accountingSnapshot struct {
 	SawPromptTokens bool
 	SawOutputTokens bool
 	MaxStepsHit     bool
+	cappedAfter     time.Duration
+	sawAnthropic    bool
 }
 
 // accountingProxy is an ephemeral loopback HTTP reverse proxy bound strictly to
@@ -88,7 +91,11 @@ type accountingProxy struct {
 	sawPromptTokens bool
 	sawOutputTokens bool
 	maxStepsHit     bool
+	startedAt       time.Time
+	cappedAfter     time.Duration
+	sawAnthropic    bool
 	seenToolResults map[string]struct{}
+	inFlight        int
 }
 
 func startAccountingProxy(ctx context.Context, cfg accountingProxyConfig) (*accountingProxy, error) {
@@ -130,6 +137,7 @@ func startAccountingProxy(ctx context.Context, cfg accountingProxyConfig) (*acco
 	watchCtx, watchCancel := context.WithCancel(ctx)
 	p := &accountingProxy{
 		cfg:             cfg,
+		startedAt:       time.Now(),
 		upstream:        u,
 		listenURL:       listenBase.String(),
 		ln:              ln,
@@ -187,6 +195,16 @@ func (p *accountingProxy) Close() error {
 	return p.closeErr
 }
 
+// InFlight is the number of model requests that have no complete answer yet.
+func (p *accountingProxy) InFlight() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.inFlight
+}
+
 func (p *accountingProxy) Snapshot() accountingSnapshot {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -199,6 +217,8 @@ func (p *accountingProxy) Snapshot() accountingSnapshot {
 		SawPromptTokens: p.sawPromptTokens,
 		SawOutputTokens: p.sawOutputTokens,
 		MaxStepsHit:     p.maxStepsHit,
+		cappedAfter:     p.cappedAfter,
+		sawAnthropic:    p.sawAnthropic,
 	}
 }
 
@@ -215,8 +235,13 @@ func (p *accountingProxy) MergeInto(out *DriverOutcome) {
 		out.StepsMissing = false
 		out.ToolCalls = snap.ToolCalls
 		out.ToolCallsMissing = false
-		out.ToolErrors = snap.ToolErrors
-		out.ToolErrorsMissing = false
+		// The proxy sees an error only when the tool result is marked as one on the
+		// wire. A peer that reports more itself is the better witness. Only the
+		// Anthropic format always marks them, so elsewhere no mark is no count.
+		if snap.ToolErrors > out.ToolErrors || (out.ToolErrorsMissing && (snap.ToolErrors > 0 || snap.ToolCalls == 0 || snap.sawAnthropic)) {
+			out.ToolErrors = snap.ToolErrors
+			out.ToolErrorsMissing = false
+		}
 		if snap.SawPromptTokens {
 			out.PromptTokens = snap.PromptTokens
 			out.PromptTokensMissing = false
@@ -229,12 +254,39 @@ func (p *accountingProxy) MergeInto(out *DriverOutcome) {
 	if snap.MaxStepsHit {
 		out.Finished = false
 		out.StopReason = "max_steps"
+		// What an agent does after the limit is not part of the episode.
+		out.WallS = min(out.WallS, round1(snap.cappedAfter.Seconds()))
+		if out.ExitCode == 124 {
+			out.ExitCode = 2 // it reached the step limit before the time limit
+			out.Errors = slices.DeleteFunc(out.Errors, func(e string) bool { return strings.HasPrefix(e, "episode timed out") })
+		}
 	}
+	if parity := out.ParameterParity; parity != nil {
+		p.markEnforced(parity)
+	}
+}
+
+// markEnforced moves the settings this proxy applied itself out of Unsupported.
+func (p *accountingProxy) markEnforced(parity *ParameterParity) {
+	enforced := map[string]bool{
+		"max_steps":   p.cfg.MaxSteps > 0,
+		"temperature": p.cfg.Temperature != nil,
+		"top_p":       p.cfg.TopP != nil,
+		"seed":        p.cfg.Seed != nil,
+	}
+	parity.Unsupported = slices.DeleteFunc(parity.Unsupported, func(name string) bool {
+		if !enforced[name] {
+			return false
+		}
+		parity.EnforcedByProxy = append(parity.EnforcedByProxy, name)
+		return true
+	})
 }
 
 // mergeFallbackOutcome fills only still-missing telemetry fields in dst from
 // src (used so stdout scraping in parseGenericCLIMetrics never overwrites exact
-// wire-level counters captured by the accounting proxy).
+// wire-level counters captured by the accounting proxy). Tool errors are the
+// exception: the higher count wins, see MergeInto.
 func mergeFallbackOutcome(dst *DriverOutcome, src DriverOutcome) {
 	if dst.StepsMissing && !src.StepsMissing {
 		dst.Steps = src.Steps
@@ -244,7 +296,7 @@ func mergeFallbackOutcome(dst *DriverOutcome, src DriverOutcome) {
 		dst.ToolCalls = src.ToolCalls
 		dst.ToolCallsMissing = false
 	}
-	if dst.ToolErrorsMissing && !src.ToolErrorsMissing {
+	if !src.ToolErrorsMissing && (dst.ToolErrorsMissing || src.ToolErrors > dst.ToolErrors) {
 		dst.ToolErrors = src.ToolErrors
 		dst.ToolErrorsMissing = false
 	}
@@ -291,15 +343,26 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Enforce MaxSteps atomically before forwarding to upstream.
 		p.mu.Lock()
 		if p.cfg.MaxSteps > 0 && p.steps >= p.cfg.MaxSteps {
+			if !p.maxStepsHit {
+				p.cappedAfter = time.Since(p.startedAt)
+			}
 			p.maxStepsHit = true
 			p.mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusTooManyRequests)
+			// Clients wait and retry on 429, some for a quarter of an hour.
+			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"error":{"message":"manvibench proxy: max_steps limit reached","type":"max_steps_exceeded","code":"max_steps_exceeded"}}`))
 			return
 		}
 		p.steps++
+		p.inFlight++
+		p.sawAnthropic = p.sawAnthropic || kind == llmEndpointAnthropicMessages
 		p.mu.Unlock()
+		defer func() {
+			p.mu.Lock()
+			p.inFlight--
+			p.mu.Unlock()
+		}()
 
 		rawReq, err := io.ReadAll(io.LimitReader(r.Body, maxProxyReqBodyBytes))
 		if err != nil {
@@ -405,8 +468,14 @@ func (p *accountingProxy) inspectAndNormalizeRequest(kind llmEndpointKind, raw [
 		payload["top_p"] = *p.cfg.TopP
 		changed = true
 	}
-	if p.cfg.Seed != nil && (kind == llmEndpointOpenAIChat || kind == llmEndpointOpenAIResponses) {
-		payload["seed"] = *p.cfg.Seed
+	if p.cfg.Seed != nil {
+		if kind == llmEndpointAnthropicMessages {
+			// The format has no seed. llama.cpp takes its other options from here and
+			// drops a top-level one.
+			payload["extra_params"] = map[string]any{"seed": *p.cfg.Seed}
+		} else {
+			payload["seed"] = *p.cfg.Seed
+		}
 		changed = true
 	}
 	if kind == llmEndpointOpenAIChat {
@@ -678,6 +747,12 @@ func extractUsageMap(usage map[string]any, res *responseMetrics) {
 		}
 		res.sawPromptTokens = true
 	} else if v, ok := intFromMap(usage, "input_tokens"); ok {
+		// Anthropic's format counts cached prompt tokens apart.
+		for _, key := range []string{"cache_read_input_tokens", "cache_creation_input_tokens"} {
+			if cached, ok := intFromMap(usage, key); ok {
+				v += cached
+			}
+		}
 		if !res.sawPromptTokens || v > res.promptTokens {
 			res.promptTokens = v
 		}

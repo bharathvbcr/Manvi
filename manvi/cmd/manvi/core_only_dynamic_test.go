@@ -57,13 +57,13 @@ func TestCoreToolsOnlyTakesPrecedenceOverDynamicTools(t *testing.T) {
 		}
 	})
 
-	t.Run("default local uses static full tools", func(t *testing.T) {
+	t.Run("default local loads tools on demand", func(t *testing.T) {
 		reg := registryWith(t, nil)
 		if coreToolsOnly(reg, local.Name) {
 			t.Fatal("expected coreToolsOnly=false by default")
 		}
-		if dynamicToolsEnabled(reg, local.Name) {
-			t.Fatal("expected dynamicToolsEnabled=false by default on local")
+		if !dynamicToolsEnabled(reg, local.Name) {
+			t.Fatal("expected dynamicToolsEnabled=true by default on local, as llm.local.tool_surface documents")
 		}
 		if notice := coreOnlyOverridesDynamicNotice(reg, local.Name); notice != "" {
 			t.Errorf("unexpected notice on default local config: %q", notice)
