@@ -34,6 +34,7 @@ func runPRContextParts(limit int, parts ...func()) {
 				}
 				<-slots
 			}()
+			reserveFaultStack()
 			part()
 		})
 	}

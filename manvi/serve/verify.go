@@ -536,6 +536,7 @@ func (r *VerifyRunner) executeSafely(ctx context.Context, record VerifyRecord, i
 			settled.Degraded = append(settled.Degraded, fmt.Sprintf("verification crashed (%v), so nothing was concluded", panicked))
 		}
 	}()
+	reserveFaultStack()
 	return r.execute(ctx, record, item, scope)
 }
 
