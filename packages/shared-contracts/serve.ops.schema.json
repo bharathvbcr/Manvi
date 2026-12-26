@@ -6216,6 +6216,26 @@
                     }
                   }
                 },
+                "affected_test_details": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "distance": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "path": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
+                },
                 "affected_tests": {
                   "type": "array",
                   "required": true,
@@ -6362,6 +6382,90 @@
                 "impacted_count": {
                   "type": "integer",
                   "required": true
+                },
+                "impacted_files": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "changed": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "nearest_distance": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "path": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "symbols": {
+                        "type": "integer",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "impacted_files_count": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "impacted_modules": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "changed": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "files": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "nearest_distance": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "path": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "symbols": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "test_signal": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "impacted_modules_count": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "module_test_signals": {
+                  "type": "map",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "integer",
+                    "required": false
+                  }
                 },
                 "notices": {
                   "type": "array",

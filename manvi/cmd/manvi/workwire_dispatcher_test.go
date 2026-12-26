@@ -29,7 +29,7 @@ func runOn(t *testing.T, reg *tools.Registry, name, args string) tools.Result {
 }
 
 func TestAChildsActivationActsOnTheChildsRegistryOnly(t *testing.T) {
-	_, parent, err := agentTools(newTestRegistry(t), nil, "0123456789abcdef")
+	_, parent, err := agentTools(context.Background(), newTestRegistry(t), nil, "0123456789abcdef")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -66,7 +66,7 @@ func TestAChildsActivationActsOnTheChildsRegistryOnly(t *testing.T) {
 }
 
 func TestAChildsSearchListsOnlyWhatTheChildCanHold(t *testing.T) {
-	_, parent, err := agentTools(newTestRegistry(t), nil, "0123456789abcdef")
+	_, parent, err := agentTools(context.Background(), newTestRegistry(t), nil, "0123456789abcdef")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -101,7 +101,7 @@ func TestAChildsSearchListsOnlyWhatTheChildCanHold(t *testing.T) {
 // Through the real sub-agent path: the child asks to activate a board tool and
 // the answer it reads back is a refusal, with the parent's set untouched.
 func TestARunningChildCannotActivateABoardToolOntoItsParent(t *testing.T) {
-	_, pipeline, err := agentTools(newTestRegistry(t), nil, "0123456789abcdef")
+	_, pipeline, err := agentTools(context.Background(), newTestRegistry(t), nil, "0123456789abcdef")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}

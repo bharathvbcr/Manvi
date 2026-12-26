@@ -75,7 +75,7 @@ func TestCodeMapAvailableFalseUnderCoreToolsOnly(t *testing.T) {
 	t.Chdir(e2eRepo(t))
 	t.Setenv("MANVI_HARNESS_INIT_ENABLED", "false")
 	stubDevmapForTest(t)
-	_, pipeline, err := nativeToolsWith(registryWith(t, nil), nil)
+	_, pipeline, err := nativeToolsWith(context.Background(), registryWith(t, nil), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestTUISwitchFromDynamicToCoreOnlyResetsPipelineAndEmitsNotice(t *testing.T
 	regDynamic := registryWith(t, map[string]string{
 		flags.LLMLocalDynamicTools: "true",
 	})
-	native, pipeline, err := nativeToolsWith(regDynamic, nil)
+	native, pipeline, err := nativeToolsWith(context.Background(), regDynamic, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

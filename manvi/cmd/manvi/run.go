@@ -208,6 +208,13 @@ func runHeadlessOpts(out, notes io.Writer, reg *flags.Registry, opts runOptions)
 		}
 	}()
 
+	// Bounded before anything is looked up or contacted, so a wedged server or
+	// disk cannot hold the process open indefinitely, and interruptible, so
+	// Ctrl-C in a terminal and SIGTERM from a job runner both end the turn
+	// through the same path that releases the lease.
+	ctx, cancel := runContext(opts.timeout)
+	defer cancel()
+
 	// The pipeline is built with no approver. --approve-fd installs one only
 	// after the JSON sink exists, below: a decision has to be on the stream
 	// before the descriptor is read, and the sink is what writes it. Absent
@@ -217,20 +224,14 @@ func runHeadlessOpts(out, notes io.Writer, reg *flags.Registry, opts runOptions)
 	// agentTools, not nativeToolsWith: this is a model-driven session, so it
 	// also holds the work_* board tools, named in the audit trail by the
 	// session's own id.
-	native, pipeline, err := agentTools(reg, nil, sessionID)
+	native, pipeline, err := agentTools(ctx, reg, nil, sessionID)
 	if err != nil {
 		return err
 	}
 	attachLeaseLogger(log, native)
 
-	// Bounded before the model is contacted, so a wedged server cannot hold the
-	// process open indefinitely, and interruptible, so Ctrl-C in a terminal and
-	// SIGTERM from a job runner both end the turn through the same path that
-	// releases the lease. Building the provider is covered too: it can probe a
+	// Building the provider is bounded too: it can probe a
 	// local server for its address and wait on the spend ledger's lock.
-	ctx, cancel := runContext(opts.timeout)
-	defer cancel()
-
 	env, err := buildRunEnv(ctx, notes, reg, pipeline)
 	if err != nil {
 		return err

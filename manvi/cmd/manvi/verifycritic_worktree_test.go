@@ -81,7 +81,7 @@ func TestServeCriticReadsTheWorktreeItWasGiven(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	native, pipeline, err := nativeToolsWith(reg, nil)
+	native, pipeline, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Fatalf("the native tool surface could not be built: %v", err)
 	}

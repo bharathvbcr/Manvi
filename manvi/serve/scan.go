@@ -100,11 +100,11 @@ type ScanBoard interface {
 // ScanDeps supplies per-root clients. Each factory takes the validated,
 // canonical repository root: a scan must never answer for the sidecar's cwd.
 type ScanDeps struct {
-	Devmap func(root string) ScanDevmap
-	Text   func(root string) ScanText
+	Devmap func(ctx context.Context, root string) ScanDevmap
+	Text   func(ctx context.Context, root string) ScanText
 	// Gaps may be nil, or return nil for a root with no verification store;
 	// the category is then reported unavailable.
-	Gaps  func(root string) ScanGaps
+	Gaps  func(ctx context.Context, root string) ScanGaps
 	Board ScanBoard
 	// Lease, when set, takes the scanned root in the managed runner's checkout
 	// table for the life of the scan: it refuses the scan when a managed harness
@@ -328,7 +328,7 @@ func (r *ScanRunner) Start(ctx context.Context, raw json.RawMessage) (any, *Erro
 			return nil, badRequest("since does not name a commit in this repository")
 		}
 	}
-	dm := r.deps.Devmap(root)
+	dm := r.deps.Devmap(ctx, root)
 	if nilInterface(dm) {
 		return nil, dependencyError("devmap", errors.New("no client for this root"))
 	}
@@ -706,7 +706,7 @@ func (r *ScanRunner) dedupe(ctx context.Context, st *scanState) ([]ScanProposal,
 func (r *ScanRunner) scanGaps(ctx context.Context, st *scanState) {
 	var src ScanGaps
 	if r.deps.Gaps != nil {
-		src = r.deps.Gaps(st.root)
+		src = r.deps.Gaps(ctx, st.root)
 	}
 	if nilInterface(src) {
 		st.note(scanGaps, "unavailable", "no verification store is configured for this repository", 0)
@@ -892,7 +892,7 @@ func (r *ScanRunner) scanDead(ctx context.Context, st *scanState, dm ScanDevmap)
 		st.note(scanDead, "degraded", fmt.Sprintf("devmap qualified the answer (stale=%t, %s); no dead-code proposal was made", res.Stale, strings.Join(res.Degraded, "; ")), res.Hidden)
 		return
 	}
-	text := r.deps.Text(st.root)
+	text := r.deps.Text(ctx, st.root)
 	if nilInterface(text) {
 		st.note(scanDead, "unavailable", "no text search client; the second signal cannot be taken", res.Hidden)
 		return

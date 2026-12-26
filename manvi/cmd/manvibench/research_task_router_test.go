@@ -121,7 +121,7 @@ func TestBenchTaskRouterEndToEndDynamicTierAndEscalation(t *testing.T) {
 		devmapBin := writeRealBlastDevMapBin(t, t.TempDir(), lowBlastJSON)
 		meter := &SubAgentMeter{}
 		runner := newMeteredSubAgentRunner(meter, nil)
-		pipeline, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
+		pipeline, err := harnessrun.BuildPipeline(context.Background(), harnessrun.PipelineConfig{
 			Flags:           flagsReg,
 			Root:            root,
 			DevMapBin:       devmapBin,
@@ -205,7 +205,7 @@ func TestBenchTaskRouterEndToEndDynamicTierAndEscalation(t *testing.T) {
 		devmapBin := writeRealBlastDevMapBin(t, t.TempDir(), highBlastJSON)
 		meter := &SubAgentMeter{}
 		runner := newMeteredSubAgentRunner(meter, nil)
-		pipeline, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
+		pipeline, err := harnessrun.BuildPipeline(context.Background(), harnessrun.PipelineConfig{
 			Flags:           flagsReg,
 			Root:            root,
 			DevMapBin:       devmapBin,

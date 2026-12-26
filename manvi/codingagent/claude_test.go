@@ -1204,6 +1204,7 @@ func TestClaudeSandboxEffectiveAndSingleOwnerCoordination(t *testing.T) {
 		}
 		t.Setenv("MANVI_CLAUDE_SANDBOX", "1")
 		t.Setenv("WAYLODE_ALLOWED_DOMAINS", "")
+		t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir()) // no operator settings
 
 		outArgs, sb, owner, rErr := resolveClaudeIsolation(t.Context(), root, "inspect", claudeArgs("plan", "s1"), envOverrides{})
 		if rErr != nil {

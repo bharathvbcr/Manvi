@@ -19,7 +19,7 @@ type WorkbenchModule struct {
 	// Devmap builds the code-index client for a validated repository root that
 	// grounds refinements. Optional: without it a refinement is served
 	// ungrounded and says so.
-	Devmap func(root string) DevmapClient
+	Devmap func(ctx context.Context, root string) DevmapClient
 	// Scan enables work.scan.gaps, .get and .cancel: a deterministic repository
 	// audit that proposes backlog tasks and never writes the board itself.
 	Scan *ScanRunner
@@ -279,7 +279,7 @@ func (m WorkbenchModule) Configure(r *Router) error {
 				}
 				var devmap DevmapClient
 				if m.Devmap != nil {
-					devmap = m.Devmap(root)
+					devmap = m.Devmap(ctx, root)
 				}
 				result, err := m.Runner.Refine(ctx, raw, configuration, devmap)
 				if err != nil {

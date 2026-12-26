@@ -27,6 +27,9 @@ manvi serve [--posture host|devcouncil] [--workbench-db /absolute/profile.sqlite
 # Or serve the same protocol on a unix socket, so the server and its managed runs
 # can outlive the program that started it (see "Socket-served mode")
 manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbench-db ...]
+
+# --schedules also lets that server run scheduled session wake-ups (see "Scheduled sessions")
+manvi serve --listen /absolute/private-dir/serve.sock --schedules
 ```
 
 ---
@@ -79,8 +82,8 @@ manvi serve --listen /absolute/private-dir/serve.sock [--idle-exit 5m] [--workbe
     "allow_same_dir": false,
     "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
-    "contract_digest": "a9948c20645fd732bbb54fb0659d51f640ace475749aa984999c482145c604ec",
-    "contract_manifest_digest": "2b076deb2657f68edb1f36728e0718f162a59e30d7bba37b2c141d3f30d4ba6d",
+    "contract_digest": "a01390e5d73d08172ab4d9d1d9cf3f59780246183301c38681ca71921d41b0bb",
+    "contract_manifest_digest": "97deba20e233349b94f2de9f654f29edfb9dc50a1aa07d72c2e5feec7f538117",
     "contract_package_version": "1.2.0",
     "governance": {
       "active_grant_count": 0,
@@ -805,6 +808,26 @@ one of them. On exit it closes the socket and removes the file it made; the call
 then closes the managed runner, which is what ends any run still going when the
 process is signalled. Other background work (automatic enhancement, scans,
 verification) is not a managed job and does not hold the server up.
+
+### Scheduled sessions
+
+A socket server runs scheduled session wake-ups only when started with
+`--schedules`. A wake-up is a model turn with nobody watching, so no host gets one
+without asking. The terminal interface passes the flag when it starts its own
+server. The flag needs `--listen`, and is refused when `--posture host` is also
+given, so a host that names that posture does not get it by accident.
+
+Without it, `session.schedule.*` and `session.approvals.*` answer `E_UNAVAILABLE`
+and say why, `serve.status` carries neither `scheduled_sessions` nor
+`pending_approvals`, and a saved schedule is neither claimed nor changed and does
+not hold the server up.
+
+A terminal interface that finds such a server on its socket saves the schedule in
+`sessions.sqlite`. Do not enter it again: it runs once a server with the flag
+serves the project. End the `manvi serve` process and start
+`manvi serve --listen <socket> --schedules` in the project directory; the default
+socket is `<state-dir>/serve.sock`. `/schedule list` shows what is saved and
+`/schedule cancel <id>` drops it.
 
 ### Security model
 

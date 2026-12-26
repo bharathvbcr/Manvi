@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -39,7 +40,7 @@ func TestBuildNativeToolsOmitsCodeGraphSchemasWhenDevmapAbsent(t *testing.T) {
 		t.Setenv("MANVI_MAP_BINARY", "")
 		t.Setenv("PATH", t.TempDir())
 		reg := newTestRegistry(t)
-		native, pipeline, err := buildNativeTools(reg, nil, nil, repo)
+		native, pipeline, err := buildNativeTools(context.Background(), reg, nil, nil, repo)
 		if err != nil {
 			t.Fatalf("buildNativeTools: %v", err)
 		}
@@ -61,7 +62,7 @@ func TestBuildNativeToolsOmitsCodeGraphSchemasWhenDevmapAbsent(t *testing.T) {
 	t.Run("explicitly disabled via MANVI_MAP_BINARY=off", func(t *testing.T) {
 		t.Setenv("MANVI_MAP_BINARY", "off")
 		reg := newTestRegistry(t)
-		native, pipeline, err := buildNativeTools(reg, nil, nil, e2eRepo(t))
+		native, pipeline, err := buildNativeTools(context.Background(), reg, nil, nil, e2eRepo(t))
 		if err != nil {
 			t.Fatalf("buildNativeTools: %v", err)
 		}
@@ -78,7 +79,7 @@ func TestBuildNativeToolsOmitsCodeGraphSchemasWhenDevmapAbsent(t *testing.T) {
 	t.Run("present via MANVI_MAP_BINARY", func(t *testing.T) {
 		stubDevmapForTest(t)
 		reg := newTestRegistry(t)
-		native, pipeline, err := buildNativeTools(reg, nil, nil, e2eRepo(t))
+		native, pipeline, err := buildNativeTools(context.Background(), reg, nil, nil, e2eRepo(t))
 		if err != nil {
 			t.Fatalf("buildNativeTools: %v", err)
 		}

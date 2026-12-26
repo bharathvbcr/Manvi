@@ -183,7 +183,7 @@ func newVerifyHarness(t *testing.T, criteria []string, configure func(*VerifyDep
 	}
 	deps := VerifyDeps{
 		Client: client, Critic: h.critic,
-		Devmap:      func(string) DevmapClient { return h.devmap },
+		Devmap:      func(context.Context, string) DevmapClient { return h.devmap },
 		NewVerifier: func(string, string, string) (devcouncil.PathChecker, error) { return checker, nil },
 		// A binary that exists, so the missing-verifier check is not what a
 		// test is accidentally exercising.
@@ -701,7 +701,7 @@ func TestVerifyCloseCancelsAJobAndRecordsIt(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Read through a fresh runner: the process that cancelled it is gone.
-	reader, err := NewVerifyRunner(VerifyDeps{Client: h.client, Critic: h.critic, Devmap: func(string) DevmapClient { return h.devmap }})
+	reader, err := NewVerifyRunner(VerifyDeps{Client: h.client, Critic: h.critic, Devmap: func(context.Context, string) DevmapClient { return h.devmap }})
 	if err != nil {
 		t.Fatal(err)
 	}

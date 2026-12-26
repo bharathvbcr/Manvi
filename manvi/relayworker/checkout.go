@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 )
 
 const (
@@ -241,9 +241,10 @@ func runSafeGit(ctx context.Context, dir string, args ...string) (string, error)
 		"-c", "core.symlinks=false",
 	}, args...)
 
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Dir = dir
-	cmd.Env = sanitizedGitEnv()
+	cmd, err := hostprogram.Git(ctx, dir, sanitizedGitEnv(), fullArgs...)
+	if err != nil {
+		return "", err
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

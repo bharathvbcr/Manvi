@@ -64,11 +64,7 @@ func (r *Registry) prTools() []tools.Tool {
 }
 
 func (r *Registry) runWaylodePR(ctx context.Context, args []string) tools.Result {
-	root := r.deps.Root
-	if root == "" {
-		root = "."
-	}
-	out, err := waylodepr.Run(ctx, root, args, prToolTimeout)
+	out, err := waylodepr.Run(ctx, r.deps.Root, args, prToolTimeout)
 	if errors.Is(err, waylodepr.ErrUnavailable) {
 		return unavailable("waylode-worktree CLI", err)
 	}

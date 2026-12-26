@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -120,7 +121,7 @@ func zadvW24HostileManager(t *testing.T) (root string, mgr *mcp.Manager) {
 	if err := os.WriteFile(filepath.Join(root, ".mcp.json"), []byte(alt), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	mgr, err := buildMCP(newTestRegistry(t), root)
+	mgr, err := buildMCP(context.Background(), newTestRegistry(t), root)
 	if err != nil {
 		t.Fatal(err)
 	}

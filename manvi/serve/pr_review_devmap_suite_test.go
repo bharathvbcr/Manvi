@@ -130,7 +130,7 @@ func TestPRReviewDevMapStaleHeadOptInAndDeadlineBoundedRefresh(t *testing.T) {
 			{DBPath: root + "/.devmap/devmap.sqlite", GenerationID: 7},
 		},
 	}
-	modDefault, _ := reviewModuleWith(t, func(string) DevmapClient { return dmDefault })
+	modDefault, _ := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dmDefault })
 	resDefault := runReview(t, modDefault, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
 	if resDefault.DevMapImpact == nil || resDefault.DevMapImpact.Status != PRDevMapImpactSkipped || resDefault.DevMapImpact.Refreshed {
 		t.Fatalf("expected skipped impact when refresh is not opted in, got %+v", resDefault.DevMapImpact)
@@ -148,7 +148,7 @@ func TestPRReviewDevMapStaleHeadOptInAndDeadlineBoundedRefresh(t *testing.T) {
 			{DBPath: root + "/.devmap/devmap.sqlite", GenerationID: 7},
 		},
 	}
-	mod, _ := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, _ := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head, RefreshDevMapIndex: true})
 	if res.DevMapImpact == nil || res.DevMapImpact.Status != PRDevMapImpactUsed || !res.DevMapImpact.Refreshed {
 		t.Fatalf("expected refreshed used impact, got %+v", res.DevMapImpact)
@@ -205,7 +205,7 @@ func TestPRReviewDevMapCallerConfidenceAndDirectCalleesSnapshotVerified(t *testi
 			},
 		},
 	}
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
 	imp := res.DevMapImpact
 	if imp == nil || imp.Status != PRDevMapImpactUsed {
@@ -238,7 +238,7 @@ func TestPRReviewDevMapCallerConfidenceAndDirectCalleesSnapshotVerified(t *testi
 			},
 		},
 	}
-	mod2, calls2 := reviewModuleWith(t, func(string) DevmapClient { return dmMismatch })
+	mod2, calls2 := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dmMismatch })
 	res2 := runReview(t, mod2, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
 	if res2.DevMapImpact.DirectCallees != nil && res2.DevMapImpact.DirectCallees.Total != 0 {
 		t.Errorf("mismatched snapshot callees must be discarded, got %+v", res2.DevMapImpact.DirectCallees)
@@ -292,7 +292,7 @@ func TestPRReviewContextSuiteTracesDeadSuspectsAndCoverageHonesty(t *testing.T) 
 		},
 	}
 
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
 	c := res.DevMapContext
 	if c == nil {
@@ -421,7 +421,7 @@ func TestVerifyAutoFixWorktreeUsesDevMapPreview(t *testing.T) {
 			NewVerifier: func(root, bin, cov string) (devcouncil.PathChecker, error) {
 				return &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}, nil
 			},
-			Devmap: func(string) DevmapClient { return dm },
+			Devmap: func(context.Context, string) DevmapClient { return dm },
 		}}
 	}
 
@@ -547,7 +547,7 @@ func TestPRReviewNewContextPartsSecretPathFilterUntrustedDelimitersAndRedaction(
 		},
 	}
 
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 	mod.Deps.CredentialsScrubber = staticTestCredentialCleaner{secret: secretVal}
 
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})

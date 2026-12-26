@@ -105,10 +105,8 @@
 #
 # What was annotated instead is not a defect, and says why on the line: fixed-
 # seed randomness in tests, a test re-execing its own binary, the literal git,
-# strings.Builder writes, a server-lifetime lane worker, a decode whose nil is
-# the success path, and mcp.Manager.Discover, which never reads its ctx (one
-# annotation at each of its three ctx-holding callers; harness.go says they
-# depend on that staying true).
+# strings.Builder writes, a server-lifetime lane worker, and a decode whose nil
+# is the success path.
 #
 # errcheck is 385 for this change on its own and 379 once the `manvi
 # providers` restyle that was in flight beside it lands, because that restyle

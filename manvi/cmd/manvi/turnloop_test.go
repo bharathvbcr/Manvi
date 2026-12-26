@@ -90,7 +90,7 @@ func tuiTurnHostWithProvider(t *testing.T, p llm.Provider, model string, set map
 	t.Chdir(e2eRepo(t))
 	t.Setenv("MANVI_HARNESS_INIT_ENABLED", "false")
 	reg := registryWith(t, set)
-	native, pipeline, err := nativeToolsWith(reg, nil)
+	native, pipeline, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Fatalf("the native tool surface could not be built: %v", err)
 	}

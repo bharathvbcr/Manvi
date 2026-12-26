@@ -40,7 +40,7 @@ This document provides a complete reference for MANVI's command-line interface, 
 | **Code Graph Status** | `manvi map status` | Report code graph freshness, indexed symbols, areas, and rule permissiveness. |
 | **Wire Probe** | `manvi probe PROVIDER [--model NAME] [--effort LEVEL]` | Dispatch a live test request with a real tool call to certify provider wire contracts, optionally overriding `--model` or reasoning `--effort`. |
 | **ACP Server** | `manvi acp [--stdio] [--mode MODE\|--permission-mode MODE] [--model ID]` | Serve Manvi over the Agent Client Protocol (ACP v1) as NDJSON JSON-RPC 2.0 on stdin/stdout: `initialize`, `session/new`, `session/prompt` with streamed `session/update` notifications (message and thought chunks, tool calls and their updates, and `notice` updates to a client that advertises the `session.notices` capability; without it, a degraded notice such as a retried stream arrives as a message chunk), `session/request_permission` (fail-closed: hard policy denials are never asked about) and `session/cancel`. |
-| **Stdio / Socket Host Server** | `manvi serve [--posture host\|devcouncil] [--workbench-db /abs/profile.sqlite] [--legacy-workbench-crud] [--memguard-socket /abs/dir/memguard.sock] [--listen /abs/dir/serve.sock] [--attach /abs/dir/serve.sock] [--idle-exit 5m]` | Expose policy evaluation, context preparation, completion parsing, and opt-in `work.*` workbench operations over NDJSON stdio or a detached Unix socket (`--listen` / `--attach`, optional `--idle-exit`, `--memguard-socket`, or deprecated `--legacy-workbench-crud`) for IDE extensions and host apps. |
+| **Stdio / Socket Host Server** | `manvi serve [--posture host\|devcouncil] [--workbench-db /abs/profile.sqlite] [--legacy-workbench-crud] [--memguard-socket /abs/dir/memguard.sock] [--listen /abs/dir/serve.sock] [--attach /abs/dir/serve.sock] [--idle-exit 5m] [--schedules]` | Expose policy evaluation, context preparation, completion parsing, and opt-in `work.*` workbench operations over NDJSON stdio or a detached Unix socket (`--listen` / `--attach`, optional `--idle-exit`, `--memguard-socket`, or deprecated `--legacy-workbench-crud`) for IDE extensions and host apps. |
 | **Mark** | `manvi logo [--svg]` | Draw the Fold M mark in the terminal from block characters, or print the published SVG. |
 | **Durable Log** | `manvi logs [--path] [--tail N] [--json]` | Print where `manvi serve` keeps its redacted, 7-day log, list its files, and with `--tail N` print the last N lines. `--json` prints one object. Reads a directory only; never opens or creates a log. See [Logs](#logs). |
 | **Sandbox Wrapper** | `manvi sandbox [--posture contained|container] [--profile workspace-write|read-only] [--writable-root PATH] [--egress deny_all|allowlist|open] [--allow-domain DOMAIN] [--runtime auto|docker|podman|...] [--image IMAGE] [--devcontainer] [--break-glass-devcontainer] -- CMD [ARGS...]` | Execute an arbitrary command or stdio MCP server inside Tier 1 OS containment (macOS Seatbelt / Linux bubblewrap + seccomp) or Tier 2 OCI/devcontainer isolation. Forwards stdin, stdout, stderr, and the child exit code transparently so external agent configs can wrap MCP servers directly. Fails closed on conflicting flags, missing runtimes, or monotonic containment violations. `--posture container` needs an explicit image (`--image` or a devcontainer's `image`) that is digest-pinned (`NAME@sha256:...`) or already present locally; no default image is pulled. |
@@ -240,8 +240,18 @@ held in the harness's credential store ahead of the environment outranks all of 
 | `MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION` | Read once at `manvi serve` startup. `1`, `true` or `yes` (case-insensitive) lets a non-`loopback` `work.review.pr` fall back to DevCouncil's narrower built-in pattern scrubber when no `dcredact` binary is available, instead of refusing the review; any other value, or unset, keeps the default of refusing. This is a weakened state: `manvi serve` prints a `WEAKENED` notice at startup, and each review run under the fallback reports `redaction: "builtin"` in its result and in the signed `attestation`, so a host can refuse it. A `dcredact` binary that is found is always used, whatever this variable says. |
 | `MANVI_PR_REVIEW_SIGNING_KEY_FILE` | Absolute path to a mode-restricted (`0600` on Unix, owner-only DACL on Windows) JSON Ed25519 signing key file (`{"key_id":"...","private_key":"<base64>"}`) used by `manvi serve` to sign `work.review.pr` `dc.ReviewRecord` and `PRReviewAttestation` payloads. Unset falls back to an ephemeral key (`manvi-pr-review-ephemeral`). A relative path, loose permissions, invalid key, or reserved `manvi-pr-review-ephemeral` key ID is refused fail-closed at startup. Manvi withholds this variable from child processes across all subcommands, and `manvi serve` and `manvi review` also remove it from their own environment once read. |
 
-**Binaries.** Each names a path and is used as given when set; it is never second-guessed.
-Unset, a release-stamped binary looks next to its own executable, then on `PATH`; a
+**Binaries.** When set, each takes a path, which needs a separator; a relative one is
+taken from the folder manvi was started in. A bare name is refused, and `off` (also
+`none`, `disabled`, `false` or `0`) turns the program off. `MANVI_WAYLODE_WORKTREE_BINARY`
+and `MANVI_DEVCOUNCIL_BINARY` are the exceptions: they take a full path or a bare name,
+which is looked up on `PATH` outside the repository, and a relative path is refused.
+`DC_COMPAT_BINARY` does not follow these rules. A named path is used as it is, except that inside a checkout
+under review a `dcverify` is not used for its pull request check, nor a `dcgrep` or
+`dcredact` to review it.
+A `dcstore`, `devmap`, `dcverify` or `dcgrep` nobody named is not run for a repository
+that holds it, in its own tree or in another of its worktrees. A release build started
+in the home folder itself treats everything below it as writable by the agent, and so
+rejects components in `~/.local/bin`. Unset, a release-stamped binary looks next to its own executable, then on `PATH`; a
 manvi installed by `scripts/install.sh` (one running from
 `<DEVCOUNCIL_HOME>/releases/<id>/bin`) looks first in the active release,
 `<DEVCOUNCIL_HOME>/current/bin`, so an older release's manvi runs the active release's
@@ -357,7 +367,7 @@ is still honoured, because naming a root is a deliberate act.
 | `WAYLODE_BIN_DIR` | Optional absolute directory of a relocated Waylode binary suite searched for `manvi-proxy-bridge-linux-<arch>` (or `manvi-proxy-bridge` for the host architecture) after executable siblings and before on-demand compilation. Relative values are ignored; a bridge found inside the workspace is refused. |
 | `MANVI_PROXY_BRIDGE_SHA256` | SHA-256 the bridge binary must have. A malformed value or a mismatch refuses the bridge. Unset, only checksum or SBOM files beside the binary are checked. |
 
-**Review worker.** Read by `manvi-review-worker` (`manvi/cmd/manvi-review-worker`), which claims pull request reviews from a relay. Each but the secret has a flag that overrides it. The worker also reads `MANVI_REDACT_BINARY` and `MANVI_PR_REVIEW_SIGNING_KEY_FILE`, both required, and `MANVI_MAP_BINARY` and `MANVI_GREP_BINARY`.
+**Review worker.** Read by `manvi-review-worker` (`manvi/cmd/manvi-review-worker`), which claims pull request reviews from a relay. Each but the secret has a flag that overrides it. The worker also reads `MANVI_REDACT_BINARY` and `MANVI_PR_REVIEW_SIGNING_KEY_FILE`, both required, and `MANVI_MAP_BINARY` and `MANVI_GREP_BINARY`. A program named there needs a path, as above.
 
 | Variable | Effect |
 |---|---|
@@ -390,7 +400,7 @@ is still honoured, because naming a root is a deliberate act.
 | Variable | Effect |
 |---|---|
 | `MANVI_FX` | `off`, `0`, `false`, `no` or `disabled` turns ambient animation off. Anything else leaves it on. |
-| `MANVI_SERVE_SOCKET` | Override the default unix-socket path (`<state-dir>/serve.sock`) that `manvi tui` dials (and auto-spawns `manvi serve --listen` on) for scheduled session resumption and parked-approval sync. A daemon started this way writes its stderr to `<state-dir>/serve.log`, emptied at each start. |
+| `MANVI_SERVE_SOCKET` | Override the default unix-socket path (`<state-dir>/serve.sock`) that `manvi tui` dials (and auto-spawns `manvi serve --listen --schedules` on) for scheduled session resumption and parked-approval sync. A daemon started this way writes its stderr to `<state-dir>/serve.log`, emptied at each start. |
 | `MANVI_TERM_TITLE` | `off` (or `0`, `false`, `no`, `disabled`) keeps the one static tab title, `manvi`. `on` (or `1`, `true`, `yes`, `enabled`) lets the title follow the run even where it is held back by default. Unset, `manvi tui` changes the title when the agent's state changes (thinking, running a tool, needs approval, no progress, failed, done) and puts the plain title back on exit and on suspend. The title leads with the mark, `▞▚▞▚`, or the letter `M` where block characters are not used, then the state, then the session; nothing in it animates. It stays static inside GNU screen (`STY` set), on the Linux console (`TERM=linux`) and when `TERM` is `dumb` or empty. |
 | `MANVI_TERM_PROGRESS` | `on` sends the terminal's progress indicator (OSC 9;4) to any terminal, `off` to none. Unset, it is sent only to terminals known to draw it: Windows Terminal (`WT_SESSION` set), ConEmu (`ConEmuANSI=ON`) and Ghostty 1.2.0 or later (`TERM_PROGRAM=ghostty` with `TERM_PROGRAM_VERSION`), and never inside tmux (`TMUX` set) or GNU screen. Other terminals draw it too; some read the same sequence as "post a notification", which is why they are not on by default. The indicator is indeterminate while a turn runs, paused while one waits for approval or has made no progress for 30 seconds, an error after a failed turn, and cleared otherwise. It is never a percentage. |
 | `MANVI_GRAPHICS` | `kitty` or `iterm2` (or `iterm`) selects that inline image protocol. `none`, `off`, `false`, `0` or `halfblock` turns native graphics off. Unset or anything else, the terminal is detected. `NO_COLOR` outranks it. |
@@ -771,8 +781,8 @@ provider (`anthropic`, `gemini`, and `xai`), including hosted providers a tier
 or team member names, against the same shared ledger. Children on `local` are
 explicitly zero-cost and remain unblocked under active USD caps.
 
-**Scheduled wake-ups need a dollar limit.** A turn `manvi serve` runs from a
-schedule has nobody watching it, so on a hosted model it starts only if a limit
+**Scheduled wake-ups need a dollar limit.** A turn `manvi serve --listen --schedules`
+runs from a schedule has nobody watching it, so on a hosted model it starts only if a limit
 applies to it, checked in the daemon's own environment when it fires, before any
 request:
 
@@ -790,7 +800,7 @@ yourself are unaffected.
 
 The daemon also needs the provider's key. One that `/schedule` starts is given none
 from the environment, so a wake-up on a provider whose key is only there fails, and
-`/schedule` warns. Start `manvi serve --listen <socket>` by hand in the project, from
+`/schedule` warns. Start `manvi serve --listen <socket> --schedules` by hand in the project, from
 a shell that has the key, to run those. A key in the macOS Keychain is found by the
 daemon itself, and a local server that asks for no key needs none.
 

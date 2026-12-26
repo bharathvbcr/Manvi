@@ -193,7 +193,7 @@ func TestAChildCannotReachAnySubAgentDispatchTool(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, pipeline, err := nativeTools(flagReg)
+	_, pipeline, err := nativeTools(context.Background(), flagReg)
 	if err != nil {
 		t.Fatal(err)
 	}

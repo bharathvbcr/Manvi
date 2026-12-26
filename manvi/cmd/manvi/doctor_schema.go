@@ -19,11 +19,11 @@ import (
 const (
 	expectedDCStoreSchemaVersion       = store.SchemaVersion // 12
 	expectedDCStoreWorkbenchSchema     = 20
-	expectedDevMapStoreSchema          = 45
+	expectedDevMapStoreSchema          = 47
 	expectedDevMapCodeGraphSchema      = 2
 	expectedDevMapCSRGraphVersion      = 2
-	expectedDevMapExtractionSchema     = "148"
-	expectedDevMapResolutionReuseEpoch = "43"
+	expectedDevMapExtractionSchema     = "157"
+	expectedDevMapResolutionReuseEpoch = "48"
 
 	doctorSchemaProbeTimeout   = 5 * time.Second
 	doctorSchemaProbeOutputCap = 256 * 1024

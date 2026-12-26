@@ -24,7 +24,7 @@ func TestWorktreeChildArtifactsStayUnderWorktreeRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	native, pipeline, err := nativeTools(flagReg)
+	native, pipeline, err := nativeTools(context.Background(), flagReg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func TestWorktreeChildWithoutSkillsOmitsLoadSkillButKeepsHostTools(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	native, pipeline, err := nativeTools(flagReg)
+	native, pipeline, err := nativeTools(context.Background(), flagReg)
 	if err != nil {
 		t.Fatal(err)
 	}

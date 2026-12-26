@@ -13,6 +13,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
@@ -670,25 +671,31 @@ func (r *subAgentRunner) prepareWithEffort(ctx context.Context, cfg *subAgentCon
 		var wtMCP *mcp.Manager
 		if parentGate != nil && parentGate.Flags != nil {
 			var err error
-			wtMCP, err = buildMCP(parentGate.Flags, wtRoot)
+			wtMCP, err = buildMCP(ctx, parentGate.Flags, wtRoot)
 			if err != nil {
 				return childTurn{}, fmt.Errorf("sub-agent %q could not configure isolated worktree MCP: %w", req.Label, err)
 			}
 		} else {
 			wtMCP = mcp.NewDisabledManager(wtRoot, "no flag registry attached to worktree sub-agent")
 		}
-		wtMap := warmMapClientIfAvailable(wtRoot)
+		wtCtx, slowLookup := hostprogram.WatchLookups(ctx)
+		wtMap := warmMapClientIfAvailable(wtCtx, wtRoot)
+		wtGrep := grepClient(wtCtx, wtRoot)
 		closeWT := func() {
 			wtMCP.CloseAll()
 			if wtMap != nil {
 				_ = wtMap.Close()
 			}
 		}
+		if err := slowLookup(); err != nil {
+			closeWT()
+			return childTurn{}, fmt.Errorf("sub-agent %q could not build isolated worktree surface: %w", req.Label, err)
+		}
 		wtNative, err := cfg.native.ForWorktree(devcouncil.WorktreeDeps{
 			Root:         wtRoot,
 			Gate:         wtGate,
 			Map:          wtMap,
-			Grep:         grepClient(wtRoot),
+			Grep:         wtGrep,
 			Artifacts:    wtArtifacts,
 			ArtifactsErr: wtArtifactsErr,
 			MCP:          wtMCP,

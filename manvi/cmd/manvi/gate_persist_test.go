@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -111,7 +112,7 @@ func TestWatchNamesALeaseTheStoreCouldNotRead(t *testing.T) {
 	db := filepath.Join(t.TempDir(), "state.sqlite")
 	t.Setenv("MANVI_STORE_BINARY", binary)
 	t.Setenv("MANVI_STORE_DB", db)
-	warm := storeClient()
+	warm := storeClient(context.Background())
 	t.Cleanup(warm.Close)
 	if _, err := warm.ActiveLeases(t.Context()); err != nil {
 		t.Fatalf("store: %v", err)
@@ -130,7 +131,7 @@ func TestWatchNamesALeaseTheStoreCouldNotRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out strings.Builder
-	if err := watch(&out, reg, []string{"--json"}); err != nil {
+	if err := watch(context.Background(), &out, reg, []string{"--json"}); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "L-BAD") {
@@ -160,7 +161,7 @@ func TestLeaseAndWatchCloseTheStoreClientTheyBuild(t *testing.T) {
 	t.Run("watch", func(t *testing.T) {
 		storeguard.NoNewChildren(t, func() {
 			var out strings.Builder
-			if err := watch(&out, reg, []string{"--json"}); err != nil {
+			if err := watch(context.Background(), &out, reg, []string{"--json"}); err != nil {
 				t.Fatal(err)
 			}
 		})

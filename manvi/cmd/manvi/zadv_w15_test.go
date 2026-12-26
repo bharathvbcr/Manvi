@@ -63,7 +63,7 @@ func assertChildHeldNoBoard(t *testing.T, p *scriptedProvider) {
 // parent's by name, so activating by name must not resurrect a tool, and the
 // child's calls must never reach the adapter.
 func TestAdvW15ChildDynamicActivationCannotReachTheBoard(t *testing.T) {
-	_, pipeline, err := agentTools(newTestRegistry(t), nil, "0123456789abcdef")
+	_, pipeline, err := agentTools(context.Background(), newTestRegistry(t), nil, "0123456789abcdef")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -83,7 +83,7 @@ func TestAdvW15ChildDynamicActivationCannotReachTheBoard(t *testing.T) {
 // the parent's wire frame is frozen at its own first request, and a board write
 // tool appearing in the parent's offered set is the parent's decision.
 func TestAdvW15ChildActivationLeavesTheParentsOfferedSetAlone(t *testing.T) {
-	_, pipeline, err := agentTools(newTestRegistry(t), nil, "0123456789abcdef")
+	_, pipeline, err := agentTools(context.Background(), newTestRegistry(t), nil, "0123456789abcdef")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestAdvW15IsolatedWorktreeChildHoldsNoBoardTool(t *testing.T) {
 	repo := initTestRepoForSubagents(t)
 	t.Setenv("MANVI_PROJECT_ROOT", repo)
 	t.Setenv("MANVI_POLICY_FILE_MODE", "advisory")
-	native, pipeline, err := agentTools(newTestRegistry(t), nil, "0123456789abcdef")
+	native, pipeline, err := agentTools(context.Background(), newTestRegistry(t), nil, "0123456789abcdef")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestAdvW15IsolatedWorktreeChildHoldsNoBoardTool(t *testing.T) {
 
 // 1c. A role that names the board tools, with the activation tools reachable.
 func TestAdvW15RoleNamingBoardToolsStillHoldsNone(t *testing.T) {
-	_, pipeline, err := agentTools(newTestRegistry(t), nil, "0123456789abcdef")
+	_, pipeline, err := agentTools(context.Background(), newTestRegistry(t), nil, "0123456789abcdef")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -182,7 +182,7 @@ func TestAdvW15RoleNamingBoardToolsStillHoldsNone(t *testing.T) {
 // 1d. An escalation re-run builds a second child on a higher tier from the same
 // request; it must be cut by the same floor.
 func TestAdvW15EscalationRerunHoldsNoBoardTool(t *testing.T) {
-	_, pipeline, err := agentTools(newTestRegistry(t), nil, "0123456789abcdef")
+	_, pipeline, err := agentTools(context.Background(), newTestRegistry(t), nil, "0123456789abcdef")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -231,7 +231,7 @@ func TestAdvW15EscalationRerunHoldsNoBoardTool(t *testing.T) {
 // 1e. Nested child: the dispatch tools are absent from a child, so there is no
 // grandchild. Checked against the real agent surface with the board bound.
 func TestAdvW15NoGrandchildPathExistsOnTheBoardSurface(t *testing.T) {
-	_, pipeline, err := agentTools(newTestRegistry(t), nil, "0123456789abcdef")
+	_, pipeline, err := agentTools(context.Background(), newTestRegistry(t), nil, "0123456789abcdef")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -259,7 +259,7 @@ func TestAdvW15NoGrandchildPathExistsOnTheBoardSurface(t *testing.T) {
 // It must hold no board tool, so it can neither be the agent's identity nor a
 // way around the caps.
 func TestAdvW15CLIToolCommandHasNoBoard(t *testing.T) {
-	_, pipeline, err := nativeTools(newTestRegistry(t))
+	_, pipeline, err := nativeTools(context.Background(), newTestRegistry(t))
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -279,7 +279,7 @@ func TestAdvW15CLIToolCommandHasNoBoard(t *testing.T) {
 func TestAdvW15TUIToolIsTheSessionsPipelineUnderTheSameRefusals(t *testing.T) {
 	repo := e2eRepo(t)
 	t.Setenv("MANVI_PROJECT_ROOT", repo)
-	s, err := newSessionState(newTestRegistry(t), "S1", "0123456789abcdef", nil)
+	s, err := newSessionState(context.Background(), newTestRegistry(t), "S1", "0123456789abcdef", nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -376,7 +376,7 @@ func TestAdvW15ManviToolsCountMatchesTheDocs(t *testing.T) {
 	t.Setenv("MANVI_PROJECT_ROOT", e2eRepo(t))
 	stubDevmapForTest(t)
 	var out bytes.Buffer
-	if err := listTools(&out, newTestRegistry(t)); err != nil {
+	if err := listTools(context.Background(), &out, newTestRegistry(t)); err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
 	text := out.String()
@@ -415,7 +415,7 @@ func TestAdvW15ManviToolsCountMatchesTheDocs(t *testing.T) {
 func TestAdvW15BoardSchemasAreByteStableAndBounded(t *testing.T) {
 	flagReg := newTestRegistry(t)
 	schemas := func(id string) map[string]string {
-		_, p, err := agentTools(flagReg, nil, id)
+		_, p, err := agentTools(context.Background(), flagReg, nil, id)
 		if err != nil {
 			t.Skipf("the native tool surface could not be built here: %v", err)
 		}
@@ -451,7 +451,7 @@ func TestAdvW15BoardSchemasAreByteStableAndBounded(t *testing.T) {
 // the dynamic profile it carries none. Measured on the real registry, offered
 // set versus total, so the cost is a number and not an assumption.
 func TestAdvW15FirstRequestCostOfTheBoardPerProfile(t *testing.T) {
-	_, p, err := agentTools(newTestRegistry(t), nil, "0123456789abcdef")
+	_, p, err := agentTools(context.Background(), newTestRegistry(t), nil, "0123456789abcdef")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}

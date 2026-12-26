@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
+
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 )
@@ -237,7 +239,11 @@ func (r *VerifyRunner) execute(ctx context.Context, rec VerifyRecord, item verif
 func (r *VerifyRunner) runRigor(ctx context.Context, rec *VerifyRecord, paths []string, scope verifyScope, degrade func(string, ...any)) (failed bool) {
 	binary := r.deps.VerifierBinary
 	if binary != "" {
-		if _, err := exec.LookPath(binary); err != nil {
+		var err error
+		if binary, err = (hostprogram.Component{Path: binary, Chosen: r.deps.VerifierChosen}).For(ctx, rec.Worktree); err == nil {
+			_, err = exec.LookPath(binary)
+		}
+		if err != nil {
 			degrade("dcverify is not available (%v), so the secret, stub and coverage gates did not run", err)
 			binary = ""
 		}
@@ -272,7 +278,7 @@ func (r *VerifyRunner) runRigor(ctx context.Context, rec *VerifyRecord, paths []
 // is the operator's, which VerifyPaths already ran.
 func (r *VerifyRunner) runAffectedTests(ctx context.Context, rec *VerifyRecord, paths []string, degrade func(string, ...any)) {
 	rec.Tests = &VerifyTests{Candidates: []string{}}
-	client := r.deps.Devmap(rec.Worktree)
+	client := r.deps.Devmap(ctx, rec.Worktree)
 	if nilInterface(client) {
 		degrade("devmap is not available, so no candidate tests were found")
 		return

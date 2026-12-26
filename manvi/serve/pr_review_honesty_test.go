@@ -487,7 +487,7 @@ func TestPRReviewBindsAcceptanceCriterionAndPassesJudgeReview(t *testing.T) {
 			return `{"summary":"clean","findings":[]}`
 		})
 		mod.noGateRigor = false
-		mod.Deps.Devmap = func(string) DevmapClient { return dm }
+		mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 		mod.Deps.SigningKeyID = keyID
 		mod.Deps.SigningKey = priv
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock/awsprofile"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
@@ -289,42 +291,67 @@ func untrustedNote(name, resolved string) string {
 // skips a wrapper on PATH but, finding no launchable image, returns the
 // wrapper so the adapter can refuse with the variable to set.
 //
+// What is found here is found when Manvi starts. A program the person did not
+// name is judged again by each repository it is used for (see toolBinaryFor and
+// hostprogram.Component), so a developer build serves the checkout its tools are
+// built in only where the person named them.
+//
 // An unfound binary is returned by bare name so the resulting error names what
 // was looked for, except in a release build, which returns unresolvedTool(name):
 // a bare name is searched through PATH again by os/exec at exec time, and that
 // search would find the agent-writable PATH entry the filter above just skipped.
 func toolBinary(envKey, name string) string {
-	if v := os.Getenv(envKey); v != "" {
-		if abs, err := filepath.Abs(v); err == nil {
-			return abs
-		}
-		return v
+	return component(envKey, name).Path
+}
+
+// toolBinaryFor is toolBinary for one repository: a program the person did not
+// name is judged by that repository too, and by its other worktrees.
+func toolBinaryFor(ctx context.Context, root, envKey, name string) string {
+	path, _ := component(envKey, name).For(ctx, root)
+	return path
+}
+
+// component finds a program and records whether the person named it.
+func component(envKey, name string) hostprogram.Component {
+	if v := strings.TrimSpace(os.Getenv(envKey)); v != "" {
+		return hostprogram.Setting(envKey, name, v)
 	}
+	path, rejected := foundTool(name)
+	return hostprogram.Component{Path: path, Rejected: rejected}
+}
+
+// foundTool is where a program nobody named is taken from. rejected says a
+// release build found one and took none.
+func foundTool(name string) (path string, rejected bool) {
 	launchable, installs := managedAgentSpec(name)
 	if releaseBuild() {
-		if p, ok := releaseSearch(name, installs, func(p string) (string, bool) { return trustedLaunchable(p, launchable) }); ok {
-			return p
+		if p, ok := releaseSearch(name, installs, func(p string) (string, bool) {
+			got, ok := trustedLaunchable(p, launchable)
+			rejected = rejected || !ok
+			return got, ok
+		}); ok {
+			return p, false
 		}
-		return unresolvedTool(name)
+		return unresolvedTool(name), rejected
 	}
 	if launchable != nil {
-		return developerManagedAgent(name, launchable, installs)
+		return developerManagedAgent(name, launchable, installs), false
 	}
 	if dir := managedCurrentBinDir(); dir != "" {
 		if candidate := executablePath(filepath.Join(dir, name)); isExecutableFile(candidate) {
-			return candidate
+			return candidate, false
 		}
 	}
 	if p, err := exec.LookPath(name); err == nil {
-		return p
+		return p, false
 	}
 	for _, dir := range workspaceBuildDirs() {
 		candidate := executablePath(filepath.Join(dir, name))
 		if isExecutableFile(candidate) {
-			return candidate
+			return candidate, false
 		}
 	}
-	return name
+	return name, false
 }
 
 func init() { awsprofile.LookCLI, awsprofile.KeepPath = lookAWSCLI, keepAWSPath }

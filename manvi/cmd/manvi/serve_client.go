@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
@@ -26,6 +27,22 @@ func defaultServeSocketPath() string {
 		return filepath.Clean(raw)
 	}
 	return filepath.Join(stateDir(), "serve.sock")
+}
+
+// daemonServeArgs is the command line, after the executable, of the daemon the
+// terminal interface starts. It asks for scheduled sessions by name.
+func daemonServeArgs(socketPath string) []string {
+	return []string{"serve", clidocs.ServeFlagListen.Flag(), socketPath, clidocs.ServeFlagSchedules.Flag()}
+}
+
+// schedulesRefused is the daemon's message when err says it runs no scheduled
+// sessions.
+func schedulesRefused(err error) (string, bool) {
+	var refused *serve.Error
+	if errors.As(err, &refused) && refused.Code == serve.ErrUnavailable {
+		return refused.Message, true
+	}
+	return "", false
 }
 
 // daemonClient speaks framed NDJSON to a local `manvi serve --listen` unix socket.

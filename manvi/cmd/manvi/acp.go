@@ -991,7 +991,7 @@ func (s *acpServer) executeTurn(ctx context.Context, sess *acpSession, promptTex
 	if err := verifyStateDirFor(root); err != nil {
 		return acpTurnResult{}, err
 	}
-	native, pipeline, err := agentTools(s.reg, approver, sess.id, root)
+	native, pipeline, err := agentTools(ctx, s.reg, approver, sess.id, root)
 	if err != nil {
 		return acpTurnResult{}, err
 	}

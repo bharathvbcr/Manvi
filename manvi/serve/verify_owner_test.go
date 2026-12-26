@@ -38,7 +38,7 @@ func TestVerifyOwnerHelperProcess(t *testing.T) {
 	}}
 	runner, err := NewVerifyRunner(VerifyDeps{
 		Client: client, Critic: critic,
-		Devmap:         func(string) DevmapClient { return newScriptedDevmap() },
+		Devmap:         func(context.Context, string) DevmapClient { return newScriptedDevmap() },
 		NewVerifier:    func(string, string, string) (devcouncil.PathChecker, error) { return passingChecker(), nil },
 		VerifierBinary: "/bin/sh",
 	})

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -285,7 +286,7 @@ func TestCorruptedDevMapIsRefusedNotIgnored(t *testing.T) {
 	// The tool surface, which is what actually judges an agent's writes, must
 	// refuse the same input. Two gates that disagree about a corrupt index is
 	// the divergence this pairing exists to rule out.
-	if _, _, err := nativeTools(reg); err == nil {
+	if _, _, err := nativeTools(context.Background(), reg); err == nil {
 		t.Fatal("the tool surface accepted a corrupt code graph the gate refused")
 	}
 }

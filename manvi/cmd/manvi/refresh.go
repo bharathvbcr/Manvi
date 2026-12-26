@@ -206,7 +206,7 @@ func (h *harnessHost) refreshIndexInBackground(ctx context.Context) {
 	sink := h.sinkFor(sessionID)
 
 	root := projectRoot()
-	client := mapClient(root)
+	client := mapClient(ctx, root)
 
 	// The artifact is checked alongside the index because they are two files
 	// with two lifetimes and only one of them was ever consulted here. The gate

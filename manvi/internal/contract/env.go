@@ -195,10 +195,22 @@ func (m *Module) envReaderArg(call *ast.CallExpr, wrappers map[string]int) (ast.
 
 // envWrappers finds the functions that hand one of their own parameters to an
 // environment reader — env(key, fallback), toolBinary(envKey, name) — by the
-// shape of their body rather than by a list, so a new wrapper is found too. The
-// result maps the function name to the index of that parameter.
+// shape of their body rather than by a list, so a new wrapper is found too, and
+// so is one that hands its parameter to another wrapper. The result maps the
+// function name to the index of that parameter.
 func (m *Module) envWrappers() map[string]int {
 	out := map[string]int{}
+	// Repeated until nothing is added: a wrapper of a wrapper may be declared
+	// before the one it calls.
+	for known := -1; known != len(out); {
+		known = len(out)
+		m.addEnvWrappers(out)
+	}
+	return out
+}
+
+// addEnvWrappers is one pass of envWrappers over the module.
+func (m *Module) addEnvWrappers(out map[string]int) {
 	for _, path := range m.sortedFiles() {
 		for _, decl := range m.files[path].Decls {
 			fn, ok := decl.(*ast.FuncDecl)
@@ -221,15 +233,12 @@ func (m *Module) envWrappers() map[string]int {
 				if !ok {
 					return true
 				}
-				sel, ok := call.Fun.(*ast.SelectorExpr)
-				if !ok || len(call.Args) == 0 {
+				// The reader's own argument, or the argument a wrapper passes on.
+				arg, isReader := m.envReaderArg(call, out)
+				if !isReader {
 					return true
 				}
-				pkg, ok := sel.X.(*ast.Ident)
-				if !ok || !envReaders[pkg.Name][sel.Sel.Name] {
-					return true
-				}
-				if id, ok := call.Args[0].(*ast.Ident); ok {
+				if id, ok := arg.(*ast.Ident); ok {
 					if pi, isParam := params[id.Name]; isParam {
 						out[fn.Name.Name] = pi
 					}
@@ -238,7 +247,6 @@ func (m *Module) envWrappers() map[string]int {
 			})
 		}
 	}
-	return out
 }
 
 type envResolution int

@@ -561,7 +561,7 @@ func TestRefineIsAHostOperationOnItsOwnLane(t *testing.T) {
 	}
 	env := refineFixture(t, &refineDevmap{status: builtIndex(), known: map[string]bool{"EnhancementRunner": true}})
 	env.answer(`{"acceptance_criteria":["E42 is fixed"],"split_into":[],"duplicate_of":[]}`)
-	module := WorkbenchModule{Client: env.client, Runner: env.runner, Configuration: &refineConfig, Devmap: func(string) DevmapClient { return env.devmap }}
+	module := WorkbenchModule{Client: env.client, Runner: env.runner, Configuration: &refineConfig, Devmap: func(context.Context, string) DevmapClient { return env.devmap }}
 	root := devmapRoot(t)
 	responses := roundTrip(t, Options{Modules: []Module{module}},
 		Request{ID: "hello", Op: OpHello, Params: json.RawMessage(`{"protocol":1}`)},
@@ -590,7 +590,7 @@ func TestRefineGroundsInTheRequestedRootAndRefusesWithoutOne(t *testing.T) {
 	env.answer(`{"acceptance_criteria":["E42 is fixed"],"split_into":[],"duplicate_of":[]}`)
 	var roots []string
 	module := WorkbenchModule{Client: env.client, Runner: env.runner, Configuration: &refineConfig,
-		Devmap: func(root string) DevmapClient { roots = append(roots, root); return env.devmap }}
+		Devmap: func(_ context.Context, root string) DevmapClient { roots = append(roots, root); return env.devmap }}
 	root := devmapRoot(t)
 	refuse := map[string]string{
 		"missing":     `{"id":"t","request_id":"a","expected_revision":2}`,

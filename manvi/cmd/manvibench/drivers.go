@@ -570,7 +570,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	subMeter := &SubAgentMeter{}
 	subRunner := newMeteredSubAgentRunner(subMeter, req.SubAgentOverride)
 
-	pipeline, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
+	pipeline, err := harnessrun.BuildPipeline(ctx, harnessrun.PipelineConfig{
 		Flags:                    req.Flags,
 		Root:                     req.SandboxDir,
 		DevMapBin:                taskRouterDevMapBin(req),

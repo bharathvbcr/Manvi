@@ -401,7 +401,7 @@ func currentContract(t *testing.T) serveContract {
 	t.Cleanup(func() { _ = runner.Close() })
 
 	verify, err := NewVerifyRunner(VerifyDeps{
-		Client: client, Critic: &scriptedCritic{}, Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+		Client: client, Critic: &scriptedCritic{}, Devmap: func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -410,8 +410,8 @@ func currentContract(t *testing.T) serveContract {
 
 	always := opsOf(t, Options{})
 	scan, err := NewScanRunner(ScanDeps{
-		Devmap: func(string) ScanDevmap { return &scanFakeDevmap{} },
-		Text:   func(string) ScanText { return &scanFakeText{} },
+		Devmap: func(context.Context, string) ScanDevmap { return &scanFakeDevmap{} },
+		Text:   func(context.Context, string) ScanText { return &scanFakeText{} },
 		Board:  &scanFakeBoard{},
 	})
 	if err != nil {
@@ -1763,15 +1763,15 @@ func TestServeContractUnknownRequestFieldsMatchRuntime(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = runner.Close() })
 	verify, err := NewVerifyRunner(VerifyDeps{
-		Client: client, Critic: &scriptedCritic{}, Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+		Client: client, Critic: &scriptedCritic{}, Devmap: func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = verify.Close() })
 	scan, err := NewScanRunner(ScanDeps{
-		Devmap: func(string) ScanDevmap { return &scanFakeDevmap{} },
-		Text:   func(string) ScanText { return &scanFakeText{} },
+		Devmap: func(context.Context, string) ScanDevmap { return &scanFakeDevmap{} },
+		Text:   func(context.Context, string) ScanText { return &scanFakeText{} },
 		Board:  &scanFakeBoard{},
 	})
 	if err != nil {

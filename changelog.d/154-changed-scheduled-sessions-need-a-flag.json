@@ -1,0 +1,14 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "`manvi serve --listen` runs scheduled session wake-ups only when started with the new `--schedules` flag, which the terminal interface passes to the server it starts. Without it `session.schedule.*` and `session.approvals.*` are refused, `serve.status` lists no schedules, and a saved schedule is neither run nor changed. The flag needs `--listen` and is refused with `--posture host`.",
+  "migration_steps": [
+    "A host that wants scheduled sessions from its own `manvi serve --listen`: add `--schedules` and leave out `--posture host`.",
+    "If `/schedule` reports a server that does not run scheduled sessions, the schedule is saved, so do not enter it again. End that `manvi serve` process and start `manvi serve --listen <socket> --schedules` in the project directory; `/schedule list` shows it."
+  ]
+}

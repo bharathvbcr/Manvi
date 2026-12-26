@@ -492,6 +492,25 @@ passed, because current Codex exits without a session when it is. The Claude
 adapter launches `claude --print` with stream-json input and output,
 `--permission-prompt-tool stdio`, `--setting-sources user`, and the run's
 permission mode and session id. A new session still passes `--session-id`.
+An `inspect` run is Claude's plan mode, and it is started with
+[`useAutoModeDuringPlan`](https://code.claude.com/docs/en/settings-reference#useautomodeduringplan)
+`false`, so Claude's classifier does not approve shell commands for it: a command outside
+Claude's built-in read-only set comes to the approval queue, unless an allow rule in the
+user's own settings covers it. In an `inspect` run a request nobody has decided shortly before
+its five minutes are up is denied, the model is told to carry on without it, and the run goes on; later
+requests are then denied at once, until a person's decision is delivered or a follow-up
+message resumes the run. A decision saved before the denial counts; none saved after it
+can allow the request. Several denials in a row can still end the run: the stall limit,
+the limit of 32 requests in one turn, or the run's budget or turn ceiling. Other modes still end without a
+confirmed result when a request expires.
+Where Claude's sandbox is in charge of an `inspect` run, it starts with no unsandboxed
+commands, fails if the sandbox cannot start, and denies writes to the
+checkout ([`sandbox.filesystem.denyWrite`](https://code.claude.com/docs/en/settings-reference#sandbox-filesystem-denywrite);
+temporary folders stay writable). The run is recorded `readOnly` only there, and only when
+the user's settings exclude no command from the sandbox and do not switch filesystem
+isolation off. An outer container and an Antigravity `inspect` run are recorded
+`workspaceWrite`: nothing Manvi sets there denies writes. Hooks, MCP servers and an
+organization's managed settings are outside this record.
 A follow-up swaps that flag for `--resume` and does not pass both. A follow-up
 Codex launch calls `thread/resume` with the stored thread id and does not mark
 the thread ephemeral.

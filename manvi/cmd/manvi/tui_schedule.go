@@ -60,7 +60,7 @@ func (h *harnessHost) ResumeSession(ctx context.Context, storeID string) (string
 		approver = h.runner.Approver(id)
 	}
 	restoreStderr := suppressMCPRefusalsOnStderr()
-	s, err := newSessionStateWithLog(h.reg, id, resolvedID, loaded, approver) //nolint:contextcheck // matches NewSession
+	s, err := newSessionStateWithLog(ctx, h.reg, id, resolvedID, loaded, approver)
 	restoreStderr()
 	if err != nil {
 		return "", "", err
@@ -107,7 +107,14 @@ type approvalCard struct {
 }
 
 func (h *harnessHost) syncDaemonOnce(ctx context.Context) {
-	if h.runner == nil || ctx.Err() != nil {
+	post := h.daemonPost
+	if post == nil {
+		if h.runner == nil {
+			return
+		}
+		post = h.runner.Send
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	h.syncMu.Lock()
@@ -118,16 +125,23 @@ func (h *harnessHost) syncDaemonOnce(ctx context.Context) {
 		approvals  []serve.SessionApproval
 		daemonDown bool
 	)
-	if st, err := dc.Status(ctx); err == nil {
+	refused := false
+	st, statusErr := dc.Status(ctx)
+	if statusErr == nil {
 		wireScheds = st.ScheduledSessions
 		approvals = st.PendingApprovals
-		if all, listErr := dc.ListSchedules(ctx, serve.SessionScheduleListParams{}); listErr == nil && len(all) > 0 {
+		all, listErr := dc.ListSchedules(ctx, serve.SessionScheduleListParams{})
+		if listErr == nil && len(all) > 0 {
 			wireScheds = all
 		}
+		_, refused = schedulesRefused(listErr)
+		daemonDown = refused // it runs, but fires nothing
 		h.withdrawSettledCards(approvals)
 	} else {
-		daemonDown = daemonNotRunning(err)
-		// Daemon not currently running; still surface persisted schedules from sessions.sqlite.
+		daemonDown = daemonNotRunning(statusErr)
+	}
+	if statusErr != nil || refused {
+		// No daemon, or one that runs no schedules; still surface persisted ones from sessions.sqlite.
 		stored, listErr := h.sessionStore().ListSchedules(ctx, session.ScheduleFilter{})
 		if listErr != nil || len(stored) == 0 {
 			return
@@ -174,13 +188,16 @@ func (h *harnessHost) syncDaemonOnce(ctx context.Context) {
 			LastError:  ws.LastError,
 		})
 	}
-	h.runner.Send(tui.ActionDaemonSync{
+	post(tui.ActionDaemonSync{
 		Sessions:        summaries,
 		ParkedApprovals: len(approvals),
 		DaemonDown:      daemonDown,
 	})
 
 	// Surface any newly parked daemon approvals as modal ApprovalCards in the TUI.
+	if h.runner == nil {
+		return
+	}
 	for _, appr := range approvals {
 		if h.approvalCards[appr.ApprovalID] != nil {
 			continue
@@ -428,12 +445,15 @@ func (h *harnessHost) scheduleCreateCommand(ctx context.Context, sessionID strin
 		mode := "persisted to sessions.sqlite"
 		if daemonRegistered {
 			mode = "registered with manvi serve daemon"
+		} else if why, refused := schedulesRefused(daemonErr); refused {
+			mode = "saved to sessions.sqlite, do not schedule it again; " + why
 		} else if daemonErr != nil {
 			mode = fmt.Sprintf("persisted to sessions.sqlite; daemon unavailable: %v", daemonErr)
 		}
 		_, _ = fmt.Fprintf(w, "scheduled %s for %s (%s)\n  session: %s\n  prompt:  %s\n",
 			created.ID, runAt.Local().Format("2006-01-02 15:04:05 MST"), mode, s.storeID, prompt)
-		if !daemonRegistered {
+		// A refusing daemon is running, and the refusal above says what to do.
+		if _, refused := schedulesRefused(daemonErr); !daemonRegistered && !refused {
 			_, _ = fmt.Fprintln(w, "  it will not fire until the manvi serve daemon runs")
 		}
 		for _, warning := range warnings {
@@ -474,6 +494,9 @@ func (h *harnessHost) scheduleListCommand(ctx context.Context, out interface{ Wr
 	scheds, err := dc.ListSchedules(ctx, serve.SessionScheduleListParams{})
 	down := daemonNotRunning(err)
 	if err != nil {
+		if why, ok := schedulesRefused(err); ok {
+			_, _ = fmt.Fprintf(out, "note: %s\n", why)
+		}
 		stored, storeErr := h.sessionStore().ListSchedules(ctx, session.ScheduleFilter{})
 		if storeErr != nil {
 			return storeErr

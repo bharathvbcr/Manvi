@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
+
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
@@ -37,6 +39,7 @@ const serveUsage = `manvi serve — expose the harness's planes to a host proces
 Usage:
   manvi serve [--posture host|devcouncil] [--workbench-db /absolute/profile.sqlite]
   manvi serve --listen /absolute/dir/serve.sock [--idle-exit 5m] [--posture ...] [--workbench-db ...]
+  manvi serve --listen /absolute/dir/serve.sock --schedules
   manvi serve --attach /absolute/dir/serve.sock
 
 Speaks NDJSON on stdin/stdout: one JSON request object per line in, one
@@ -88,6 +91,13 @@ serve.stop_all ends them. The server exits on SIGINT/SIGTERM, or after
 --idle-exit (default 5m, at most 24h) with no client and no live managed run.
 SIGHUP and SIGPIPE do not end it, so a closed terminal or a closed stderr pipe
 leaves it running.
+
+--schedules lets a --listen server run scheduled session wake-ups, with nobody
+watching. Without it session.schedule.* and session.approvals.* are refused,
+serve.status lists no schedules, and a saved schedule is neither run nor changed
+and does not hold the server up. The terminal interface passes it when it starts
+its own server. It needs --listen and is refused when --posture host is also
+given.
 `
 
 // serveCommand runs the stdio server until stdin closes or the process is
@@ -106,6 +116,10 @@ func serveCommandNotes(out, notes io.Writer, reg *flags.Registry, args []string)
 
 func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, error), args []string) error {
 	posture := serve.PostureHost
+	// hostPostureNamed tells a host that asked for --posture host from a run
+	// that only took the default.
+	hostPostureNamed := false
+	schedules := false
 	workbenchDB := ""
 	legacyWorkbenchCRUD := false
 	memguardSocket := strings.TrimSpace(os.Getenv("MANVI_MEMGUARD_SOCKET"))
@@ -157,11 +171,14 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			switch strings.ToLower(args[i]) {
 			case string(serve.PostureHost):
 				posture = serve.PostureHost
+				hostPostureNamed = true
 			case string(serve.PostureDevCouncil):
 				posture = serve.PostureDevCouncil
 			default:
 				return fmt.Errorf("unknown posture %q (want host or devcouncil)", args[i])
 			}
+		case clidocs.ServeFlagSchedules.Flag():
+			schedules = true
 		case clidocs.ServeFlagWorkbenchDB.Flag():
 			if workbenchDB != "" {
 				return fmt.Errorf("--workbench-db must be supplied only once")
@@ -196,6 +213,12 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			}
 			return fmt.Errorf("unknown argument %q\n\n%s", args[i], serveUsage)
 		}
+	}
+	if schedules && listenPath == "" {
+		return fmt.Errorf("--schedules applies to --listen: a stdio server runs no scheduled sessions")
+	}
+	if schedules && hostPostureNamed {
+		return fmt.Errorf("--schedules cannot be used with --posture host: a hosted Manvi does not run scheduled sessions")
 	}
 	if err := serve.ValidateHostResourceConfig(hostResourceCfg); err != nil {
 		return err
@@ -279,9 +302,11 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	// validated, never for this process's working directory: Waylode launches
 	// the sidecar in a scratch directory. WarmDevmapPool reuses one bounded
 	// `devmap mcp` stdio session per canonical root (`P0.3`).
-	devmapPool := serve.NewWarmDevmapPool(toolBinary("MANVI_MAP_BINARY", "devmap"))
+	mapProgram := component("MANVI_MAP_BINARY", "devmap")
+	devmapPool := serve.NewWarmDevmapPool(mapProgram.Path)
+	devmapPool.Chosen = mapProgram.Chosen
 	defer func() { _ = devmapPool.Close() }()
-	forRoot := func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
+	forRoot := func(ctx context.Context, root string) serve.DevmapClient { return devmapPool.ForRoot(ctx, root) }
 	resolver := serveHarnessResolver(reg)
 	prReviewScrubber := newArmedScrubber(nil)
 	redactBin := toolBinary("MANVI_REDACT_BINARY", dcredact.ComponentID)
@@ -301,14 +326,19 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	if err != nil {
 		return err
 	}
+	verifierProgram := component("MANVI_VERIFY_BINARY", "dcverify")
+	grepProgram := component("MANVI_GREP_BINARY", "dcgrep")
 	prReviewMod, prReviewCleanup, err := prreview.NewModule(prreview.ModuleConfig{
 		NewProvider:           prReviewProviderFactory(reg, prReviewScrubber),
 		Devmap:                forRoot,
-		VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+		VerifierBinary:        verifierProgram.Path,
+		VerifierChosen:        verifierProgram.Chosen,
+		VerifierRejected:      verifierProgram.Rejected,
 		RedactBinary:          redactBin,
 		RequireRedactBinary:   requireRedactBinary,
 		AllowBuiltinRedaction: allowBuiltinRedaction,
-		GrepBinary:            toolBinary("MANVI_GREP_BINARY", "dcgrep"),
+		GrepBinary:            grepProgram.Path,
+		GrepChosen:            grepProgram.Chosen,
 		Scrubber:              prReviewScrubber,
 		ArmScrubber:           armScrubber,
 		NewSessionLog:         newSessionLog,
@@ -341,8 +371,8 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		switch options.Provider {
 		case "codex":
 			options.Program = toolBinary("MANVI_CODEX_BINARY", "codex")
-			if len(options.McpServers) == 0 {
-				options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
+			if err := attachManagedServers(ctx, &options); err != nil {
+				return nil, err
 			}
 			session, err := codingagent.StartCodex(ctx, options)
 			if err != nil {
@@ -351,8 +381,8 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			return session, nil
 		case "claude":
 			options.Program = managedAgentBinary("MANVI_CLAUDE_BINARY", "claude")
-			if len(options.McpServers) == 0 {
-				options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
+			if err := attachManagedServers(ctx, &options); err != nil {
+				return nil, err
 			}
 			// Started without this process's provider keys, budget or no
 			// budget: it runs on the CLI's own login. See childenv.
@@ -363,8 +393,8 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			return session, nil
 		case "agy":
 			options.Program = managedAgentBinary("MANVI_AGY_BINARY", "agy")
-			if len(options.McpServers) == 0 {
-				options.McpServers = managedMcpServersFor(options.Mode, options.Cwd)
+			if err := attachManagedServers(ctx, &options); err != nil {
+				return nil, err
 			}
 			session, err := codingagent.StartAgy(ctx, options)
 			if err != nil {
@@ -383,7 +413,10 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		}
 	}
 	if workbenchDB != "" {
-		client = store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), workbenchDB)
+		// One store serves every repository, so each request's is judged.
+		storeProgram := component("MANVI_STORE_BINARY", "dcstore")
+		ctx = hostprogram.WithHost(ctx, storeProgram)
+		client = store.New(storeProgram.Path, workbenchDB)
 		defer client.Close()
 		prReviewMod.Deps.Store = client
 		scrubber := newArmedScrubber(nil)
@@ -424,6 +457,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		if err != nil {
 			return err
 		}
+		managed.SetSessionServers(managedSessionServers)
 		if err := managed.SetHarness(resolver); err != nil {
 			return err
 		}
@@ -437,8 +471,8 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		scan, err = serve.NewScanRunner(serve.ScanDeps{
 			// Every client is built for the root the scan validated, never for
 			// this process's working directory.
-			Devmap: func(root string) serve.ScanDevmap { return devmapPool.ForRoot(root) },
-			Text:   func(root string) serve.ScanText { return grepClient(root) },
+			Devmap: func(ctx context.Context, root string) serve.ScanDevmap { return devmapPool.ForRoot(ctx, root) },
+			Text:   func(ctx context.Context, root string) serve.ScanText { return grepClient(ctx, root) },
 			Gaps:   scanGapSource,
 			Board:  client,
 			Lease:  managed.Lease("scan"),
@@ -450,12 +484,15 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		// names: both the command and the dcverify binary come from operator
 		// scope (environment), the same sources the end-of-turn sensor uses.
 		verify, err = serve.NewVerifyRunner(serve.VerifyDeps{
-			Client:                   client,
-			Critic:                   newServeCritic(reg),
-			Command:                  operatorVerifyCommand(),
-			VerifierBinary:           toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
-			CoverageFile:             os.Getenv("MANVI_COVERAGE"),
-			Devmap:                   func(worktree string) serve.DevmapClient { return devmapPool.ForRoot(worktree) },
+			Client:         client,
+			Critic:         newServeCritic(reg),
+			Command:        operatorVerifyCommand(),
+			VerifierBinary: verifierProgram.Path,
+			VerifierChosen: verifierProgram.Chosen,
+			CoverageFile:   os.Getenv("MANVI_COVERAGE"),
+			Devmap: func(ctx context.Context, worktree string) serve.DevmapClient {
+				return devmapPool.ForRoot(ctx, worktree)
+			},
 			Lease:                    managed.Lease("verification"),
 			CreditAuthorizerProvider: creditAuthProvider,
 		})
@@ -495,7 +532,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	}
 	var scheduler *serve.ScheduleRunner
 	var schedStore *session.Store
-	if listenPath != "" {
+	if schedules {
 		schedStore = session.NewStore(sessionsDir())
 		scheduler, err = serve.NewScheduleRunner(serve.ScheduleRunnerConfig{
 			Store: schedStore,
@@ -512,6 +549,9 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			return err
 		}
 		modules = append(modules, serve.ScheduleModule{Runner: scheduler})
+	} else if listenPath != "" {
+		// The operations stay registered so that a caller is told why.
+		modules = append(modules, serve.ScheduleModule{})
 	}
 	options := serve.Options{
 		HardRules:       hardRules,
@@ -871,17 +911,50 @@ func prReviewRedactionConfig(providerEnv, allowBuiltinEnv string) (requireBinary
 
 // scanGapSource opens the verification store a repository keeps under its own
 // state directory, or reports none when it has never recorded a gap there.
-func scanGapSource(root string) serve.ScanGaps {
+func scanGapSource(ctx context.Context, root string) serve.ScanGaps {
 	db := filepath.Join(root, ".devcouncil", "state.sqlite")
 	if _, err := os.Stat(db); err != nil {
 		return nil
 	}
-	return closingGaps{store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), db)}
+	return closingGaps{store.New(toolBinaryFor(ctx, root, "MANVI_STORE_BINARY", "dcstore"), db)}
 }
 
 type closingGaps struct{ *store.Client }
 
 func (g closingGaps) Close() error { g.Client.Close(); return nil }
+
+// managedSessionServers is the servers a managed session is started with. A
+// session keeps them for its whole life, so none is given around a lookup that
+// was too slow to answer. It is nil for a provider that is handed none.
+func managedSessionServers(ctx context.Context, provider, mode, cwd string) ([]codingagent.McpServer, error) {
+	switch provider {
+	case "codex", "claude", "agy":
+	default:
+		return nil, nil
+	}
+	ctx, slowLookup := hostprogram.WatchLookups(ctx)
+	servers := managedMcpServersFor(ctx, mode, cwd)
+	if err := slowLookup(); err != nil {
+		return nil, err
+	}
+	if servers == nil {
+		servers = []codingagent.McpServer{}
+	}
+	return servers, nil
+}
+
+// attachManagedServers gives options those servers, unless the host has already
+// chosen them.
+func attachManagedServers(ctx context.Context, options *codingagent.Options) error {
+	if options.McpServers != nil {
+		return nil
+	}
+	servers, err := managedSessionServers(ctx, options.Provider, options.Mode, options.Cwd)
+	if err == nil {
+		options.McpServers = servers
+	}
+	return err
+}
 
 // managedMcpServers is the MCP servers every managed Codex, Claude and Agy
 // session is started with. Each is attached only when its binary resolves to
@@ -901,17 +974,26 @@ func (g closingGaps) Close() error { g.Client.Close(); return nil }
 // and devcouncil expose mutating worktree, terminal, task and lease tools that
 // a read-only inspect session has no business holding (owner decision,
 // 2026-11-19).
-func managedMcpServers(mode string) []codingagent.McpServer {
-	return managedMcpServersFor(mode, "")
+func managedMcpServers(ctx context.Context, mode string) []codingagent.McpServer {
+	return managedMcpServersFor(ctx, mode, "")
 }
 
-func managedMcpServersFor(mode, projectRoot string) []codingagent.McpServer {
+func managedMcpServersFor(ctx context.Context, mode, projectRoot string) []codingagent.McpServer {
 	devmap := toolBinary("MANVI_MAP_BINARY", "devmap")
 	if os.Getenv("MANVI_DEVMAP_MCP_BINARY") != "" {
 		devmap = toolBinary("MANVI_DEVMAP_MCP_BINARY", "devmap")
 	}
 	devmapUsable := isUsableMcpBinary(devmap, "devmap")
 	waylodeResolved, waylodeBin := resolveWaylodeMcpBinary()
+	if filepath.IsAbs(projectRoot) {
+		// The session's own checkout judges the devmap it is given.
+		key := "MANVI_MAP_BINARY"
+		if os.Getenv("MANVI_DEVMAP_MCP_BINARY") != "" {
+			key = "MANVI_DEVMAP_MCP_BINARY"
+		}
+		devmap = toolBinaryFor(ctx, projectRoot, key, "devmap")
+		devmapUsable = isUsableMcpBinary(devmap, "devmap")
+	}
 	devcouncilResolved := toolBinary("MANVI_DEVCOUNCIL_MCP_BINARY", "devcouncil")
 	devcouncilEnv := []codingagent.McpEnvVar{}
 	if filepath.IsAbs(projectRoot) {

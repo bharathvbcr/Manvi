@@ -27,6 +27,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
+
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
@@ -417,6 +419,10 @@ type PRReviewDeps struct {
 	NewProvider func(ctx context.Context) (llm.Provider, string, error)
 	// VerifierBinary is the pinned dcverify binary for auto-fix verification.
 	VerifierBinary string
+	// VerifierChosen and GrepChosen say the person named the binary.
+	VerifierChosen, GrepChosen bool
+	// VerifierRejected says a dcverify was found at start and not taken.
+	VerifierRejected bool
 	// RedactBinary is the optional pinned dcredact executable path.
 	// It is validated to lie strictly outside the untrusted checkout root.
 	RedactBinary string
@@ -443,7 +449,7 @@ type PRReviewDeps struct {
 	// constructed for a review run.
 	RedactScrubber *dcredact.Scrubber
 	// Devmap returns a DevmapClient for a validated worktree root.
-	Devmap func(worktree string) DevmapClient
+	Devmap func(ctx context.Context, root string) DevmapClient
 	// NewVerifier builds a PathChecker for auto-fix verification.
 	// Nil uses devcouncil.NewPathVerifier.
 	NewVerifier func(root, verifierBinary, coverageFile string) (devcouncil.PathChecker, error)
@@ -750,7 +756,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	} else {
 		gate, coverage = m.runPRGate(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, params.CoveragePath, gateBlastDoc, gateBlastErr)
 		mergePRGateSARIFInputs(&gate, root, params.SARIFInputs)
-		grepClient, grepStatus, grepReason = m.resolvePRReviewGrepClient(root)
+		grepClient, grepStatus, grepReason = m.resolvePRReviewGrepClient(runCtx, root)
 		verification = m.runPRVerificationChecks(runCtx, root, coverage, gateBlastDoc, devmapSlices, params, grepStatus, grepReason)
 		if scrubErr := scrubPRReviewVerification(runCtx, dcScrubber, &verification); scrubErr != nil {
 			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review egress: %v", scrubErr)}
@@ -1099,7 +1105,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	} else {
 		var devmapClient DevmapClient
 		if !params.DisableDevMap && m.Deps.Devmap != nil {
-			devmapClient = m.Deps.Devmap(root)
+			devmapClient = m.Deps.Devmap(runCtx, root)
 		}
 		maxSteps := m.Deps.MaxReviewerSteps
 		if maxSteps <= 0 {
@@ -3286,7 +3292,7 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	}()
 	wtDir := filepath.Join(wtParent, "wt")
 	wtAddArgs := []string{"worktree", "add"}
-	if gitversion.SupportsRelativeWorktreePaths(ctx) {
+	if gitversion.SupportsRelativeWorktreePaths(ctx, root) {
 		wtAddArgs = append(wtAddArgs, "--relative-paths")
 	}
 	wtAddArgs = append(wtAddArgs, "--detach", wtDir, params.HeadSHA)
@@ -3352,6 +3358,10 @@ func (m *PRReviewModule) verifyAutoFixWorktreeWithRoot(ctx context.Context, devm
 	return m.verifyAutoFixWorktreeWithDevmap(ctx, devmapRoot, wtDir, changed, affectedTests, nil)
 }
 
+func (m *PRReviewModule) verifier() hostprogram.Component {
+	return hostprogram.Component{Path: strings.TrimSpace(m.Deps.VerifierBinary), Chosen: m.Deps.VerifierChosen}
+}
+
 func (m *PRReviewModule) verifyAutoFixWorktreeWithDevmap(ctx context.Context, devmapRoot, wtDir string, changed []string, affectedTests []string, expectedIndex *mapclient.Status) (string, error) {
 	var notes []string
 	// Deterministic dcverify path-scoped rigor checks. Nothing else checks the
@@ -3366,7 +3376,11 @@ func (m *PRReviewModule) verifyAutoFixWorktreeWithDevmap(ctx context.Context, de
 			return devcouncil.NewPathVerifier(root, bin, cov)
 		}
 	}
-	checker, err := newVerifier(wtDir, m.Deps.VerifierBinary, "")
+	verifier, err := m.verifier().For(ctx, wtDir)
+	if err != nil {
+		return "", err
+	}
+	checker, err := newVerifier(wtDir, verifier, "")
 	if err != nil {
 		return "", fmt.Errorf("init dcverify: %w", err)
 	}
@@ -3418,7 +3432,7 @@ func (m *PRReviewModule) previewAutoFixChanges(ctx context.Context, devmapRoot, 
 	if m.Deps.Devmap == nil {
 		return "devmap_preview:not_run", nil
 	}
-	client := m.Deps.Devmap(devmapRoot)
+	client := m.Deps.Devmap(ctx, devmapRoot)
 	blaster, ok := client.(prReviewBlaster)
 	if client == nil || !ok {
 		return "devmap_preview:not_run", nil
@@ -4375,7 +4389,7 @@ func (m *PRReviewModule) resolvePRReviewScrubber(root, endpointClass string) (*d
 	if m.Deps.RedactScrubber != nil {
 		if m.Deps.RedactScrubber.Client != nil && strings.TrimSpace(m.Deps.RedactScrubber.Client.Binary) != "" {
 			if _, err := dcredact.ResolveOutside(root, strings.TrimSpace(m.Deps.RedactScrubber.Client.Binary)); err != nil {
-				return nil, err
+				return nil, hostprogram.Neutral(dcredact.ComponentID, root, err)
 			}
 		} else if requireBinary {
 			return nil, fmt.Errorf("dcredact binary required for non-local PR review egress (%s): %w", endpointClass, exec.ErrNotFound)
@@ -4390,7 +4404,7 @@ func (m *PRReviewModule) resolvePRReviewScrubber(root, endpointClass string) (*d
 		AllowLocalFallback: !requireBinary,
 	})
 	if err != nil {
-		return nil, fmt.Errorf("dcredact binary required for PR review egress (%s): %w", endpointClass, err)
+		return nil, fmt.Errorf("dcredact binary required for PR review egress (%s): %w", endpointClass, hostprogram.Neutral(dcredact.ComponentID, root, err))
 	}
 	return scrubber, nil
 }

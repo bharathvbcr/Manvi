@@ -99,7 +99,7 @@ func TestToolProfileAndIdleTurnsAreRefusedFromRepoConfig(t *testing.T) {
 
 func TestSessionLogPersistsAndReplaysToolActivations(t *testing.T) {
 	reg := registryWith(t, map[string]string{toolIdleTurnsKey: "3"})
-	_, pipe1, err := nativeToolsWith(reg, nil)
+	_, pipe1, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Fatalf("nativeToolsWith: %v", err)
 	}
@@ -133,7 +133,7 @@ func TestSessionLogPersistsAndReplaysToolActivations(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 
-	_, pipe2, err := nativeToolsWith(reg, nil)
+	_, pipe2, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Fatalf("nativeToolsWith (resumed): %v", err)
 	}
@@ -183,7 +183,7 @@ func TestLegacySessionLogWithoutToolEventsResumesCleanly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, pipe, err := nativeToolsWith(reg, nil)
+	_, pipe, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestLegacySessionLogWithoutToolEventsResumesCleanly(t *testing.T) {
 
 func TestTUIPrepareTurnPreservesActiveToolsAcrossTurns(t *testing.T) {
 	reg := registryWith(t, map[string]string{toolIdleTurnsKey: "5"})
-	s, err := newSessionState(reg, "S1", "deadbeef", nil)
+	s, err := newSessionState(context.Background(), reg, "S1", "deadbeef", nil)
 	if err != nil {
 		t.Fatalf("newSessionState: %v", err)
 	}

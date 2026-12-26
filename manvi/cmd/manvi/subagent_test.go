@@ -57,7 +57,7 @@ func TestAChildToolSurfaceCannotRecurseOrWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, pipeline, err := nativeTools(reg)
+	_, pipeline, err := nativeTools(context.Background(), reg)
 	if err != nil {
 		t.Fatal(err)
 	}
