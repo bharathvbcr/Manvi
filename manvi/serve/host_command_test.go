@@ -206,7 +206,7 @@ func TestAHostMovesAndRepairsOnlyItsOwnWorktrees(t *testing.T) {
 	stranger, strangers := repository()
 	base := filepath.Dir(root)
 	free, there := filepath.Join(base, "moved"), filepath.Join(base, "there")
-	if err := os.Mkdir(there, 0o755); err != nil {
+	if err := os.Mkdir(there, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	for _, tt := range []struct {
@@ -449,7 +449,7 @@ func TestTheOrgBundleOutranksTheVerifyCheckout(t *testing.T) {
 		{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "x"},
 		{"-C", root, "worktree", "add", "-q", "--detach", linked},
 	} {
-		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "git", args...).CombinedOutput(); err != nil { // #nosec G204 -- fixed git binary, arguments from this test
 			t.Fatalf("git %q: %v: %s", args, err, out)
 		}
 	}
@@ -506,7 +506,7 @@ func TestTheOrgBundleCoversEveryFileAHostCommandWrites(t *testing.T) {
 	git := func(args ...string) {
 		t.Helper()
 		args = append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@example.invalid"}, args...)
-		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "git", args...).CombinedOutput(); err != nil { // #nosec G204 -- fixed git binary, arguments from this test
 			t.Fatalf("git %q: %v: %s", args, err, out)
 		}
 	}

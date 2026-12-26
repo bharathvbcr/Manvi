@@ -109,6 +109,7 @@ POLICY = (
     ("bench/live/**", "exclude", "drives the authors' separate production agent (Go), not the Python harness"),
     ("bench/ci/replay-baseline.json", "include", "the committed replay-gate baseline whose invariants test_pool.py checks"),
     ("bench/ci/**", "exclude", "CI offline replay cassettes and regression-gate baselines for the production agent, not part of the paper's Python harness"),
+    ("bench/affected_tests_gate/**", "exclude", "replay of the production agent's affected-tests gate, not part of the paper's harness"),
     ("bench/batching/**", "exclude", "the Manvi batch-tool A/B (its own preregistration and results), not part of the paper's harness"),
     ("bench/batching2/**", "exclude", "the Manvi batching-policy study (its own preregistration, fixtures and results), not part of the paper's harness"),
     ("bench/results/**", "exclude", "raw run logs carry host paths; released after acceptance"),
@@ -454,10 +455,9 @@ def identity_markers(repo, commit):
         f = line.split("\x1f")
         if len(f) == 4:
             people.update({(f[0], f[1]), (f[2], f[3])})
-    for key in ("user.name", "user.email"):
-        v = _git(repo, "config", "--get", key, check=False).stdout.decode().strip()
-        if v:
-            people.add((v, "") if key == "user.name" else ("", v))
+    # One person, so an email that identifies nobody also covers its name.
+    people.add(tuple(_git(repo, "config", "--get", key, check=False).stdout.decode().strip()
+                     for key in ("user.name", "user.email")))
     for name, email in people:
         email = email.lower()
         if email in _NOT_IDENTIFYING_EMAILS or name.endswith("[bot]") or email.endswith("[bot]@users.noreply.github.com"):

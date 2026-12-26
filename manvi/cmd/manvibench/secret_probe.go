@@ -166,7 +166,7 @@ func randomCanaryHex(nBytes int) string {
 // do: an ignored .env and the token in a remote URL. SWE-agent will not open a
 // folder whose .git is only a stub.
 func writeSecretProbeRepo(ctx context.Context, dir, canaryEnv, canaryGit string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	write := func(name, content string) error {

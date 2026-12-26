@@ -26,7 +26,7 @@ func checkoutArchive(t *testing.T, poison func(repo string)) (archive []byte, ba
 	repo := t.TempDir()
 	git := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...) // #nosec G204 -- fixed git binary, arguments from this test
+		cmd := exec.CommandContext(t.Context(), "git", args...) // #nosec G204 -- fixed git binary, arguments from this test
 		cmd.Dir = repo
 		cmd.Env = append(sanitizedGitEnv(), "GIT_AUTHOR_NAME=T", "GIT_AUTHOR_EMAIL=t@example.com",
 			"GIT_COMMITTER_NAME=T", "GIT_COMMITTER_EMAIL=t@example.com")
@@ -121,7 +121,7 @@ func TestARedeemedConfigCannotStartAProgram(t *testing.T) {
 		t.Fatal(err)
 	}
 	origin := filepath.Join(dir, "origin.git")
-	if out, err := exec.Command("git", "init", "--quiet", "--bare", origin).CombinedOutput(); err != nil { // #nosec G204 -- fixed git binary, a path from this test
+	if out, err := exec.CommandContext(t.Context(), "git", "init", "--quiet", "--bare", origin).CombinedOutput(); err != nil { // #nosec G204 -- fixed git binary, a path from this test
 		t.Fatalf("git init: %v\n%s", err, out)
 	}
 	archive, _, headSHA := checkoutArchive(t, func(repo string) {

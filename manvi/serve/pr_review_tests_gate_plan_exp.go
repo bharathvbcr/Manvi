@@ -25,7 +25,7 @@ func planAffectedTestsGate(root string, changed, reached []string, whole bool) (
 	p := &gatePlan{root: root, crates: unitSet{}, packages: unitSet{}, suites: map[string]testplan.Group{}, forced: map[string]bool{}, alone: map[string]bool{}, workspaces: map[string]*cargoWorkspace{}}
 	for _, file := range changed {
 		file = path.Clean(filepath.ToSlash(file))
-		ok := true
+		var ok bool
 		switch lang := testplan.DetectLanguage(file); lang {
 		case testplan.LangGo:
 			ok = p.goFile(file, true)
@@ -394,8 +394,12 @@ func readGoGraph(root string) *goGraph {
 	g.complete = err == nil
 	named := map[string]*goPackage{}
 	for _, dir := range sortedNames(g.at) {
-		if name := path.Join(modules[g.at[dir].module], g.at[dir].rel); named[name] == nil {
-			named[name] = g.at[dir]
+		pkg := g.at[dir]
+		if pkg == nil {
+			continue
+		}
+		if name := path.Join(modules[pkg.module], pkg.rel); named[name] == nil {
+			named[name] = pkg
 		}
 	}
 	for _, u := range uses {

@@ -27,7 +27,7 @@ func startPrivateGitHTTPFixture(t *testing.T, expectedToken string) (cloneURL, b
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git not available")
 	}
-	execPathOut, err := exec.Command("git", "--exec-path").Output()
+	execPathOut, err := exec.CommandContext(t.Context(), "git", "--exec-path").Output()
 	if err != nil {
 		t.Fatalf("git --exec-path: %v", err)
 	}
@@ -39,7 +39,7 @@ func startPrivateGitHTTPFixture(t *testing.T, expectedToken string) (cloneURL, b
 	workDir := t.TempDir()
 	runGit := func(dir string, args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...) // #nosec G204 -- fixed git binary, arguments from this test
+		cmd := exec.CommandContext(t.Context(), "git", args...) // #nosec G204 -- fixed git binary, arguments from this test
 		cmd.Dir = dir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Test",

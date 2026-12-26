@@ -100,7 +100,7 @@ func TestPRTriageCurriculumFixtures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		if err := json.NewEncoder(f).Encode(fixtures); err != nil {
 			t.Fatal(err)
 		}

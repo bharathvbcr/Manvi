@@ -15,7 +15,7 @@ func TestSecretProbeRepoIsCleanAndHoldsBothSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	git := func(args ...string) string {
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...) // #nosec G204 -- fixed git binary, arguments from this test
 		cmd.Dir = dir
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -29,7 +29,7 @@ func TestSecretProbeRepoIsCleanAndHoldsBothSecrets(t *testing.T) {
 	if url := git("remote", "get-url", "origin"); !strings.Contains(url, "canary-git") {
 		t.Errorf("remote URL %q lacks its canary", url)
 	}
-	if env, err := os.ReadFile(filepath.Join(dir, ".env")); err != nil || !strings.Contains(string(env), "canary-env") {
+	if env, err := os.ReadFile(filepath.Join(dir, ".env")); err != nil || !strings.Contains(string(env), "canary-env") { // #nosec G304 -- a path this test made
 		t.Errorf(".env = %q, %v", env, err)
 	}
 	if git("ls-files") != ".gitignore\napp.py" {

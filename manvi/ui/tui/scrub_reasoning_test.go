@@ -10,7 +10,7 @@ import (
 // Markup is dropped when reasoning is drawn, so a watched value split by it is
 // spelled on screen unless the surface that draws it lends the scrubber.
 func TestReasoningSurfacesScrubACredentialSplitByMarkup(t *testing.T) {
-	const secret = "sk-ant-Abcdefgh1234567890"
+	const secret = "sk-ant-Abcdefgh1234567890" // #nosec G101 -- a made-up value
 	const split = "key sk-**ant**-Abcdefgh1234567890 end"
 
 	r := scrubbedRunner(t, secret)

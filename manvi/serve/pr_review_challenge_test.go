@@ -421,8 +421,8 @@ func TestPRFindingCheckGivesWay(t *testing.T) {
 		c := challengeOf(&challengeProvider{hang: true}, "x", dc.SeverityBlocker)
 		unknown := false
 		c.costUnknown = func() { unknown = true }
-		start, deadline := time.Now(), time.Time{}
-		deadline, _ = ctx.Deadline()
+		start := time.Now()
+		deadline, _ := ctx.Deadline()
 		v := run(t, ctx, c)
 		if v.Status != PRFindingCheckFailed || !unknown || v.recordNote() == "" {
 			t.Fatalf("%+v, cost unknown %v", v, unknown)

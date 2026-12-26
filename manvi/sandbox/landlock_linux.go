@@ -276,5 +276,5 @@ func RunLandlockExec(args []string) error {
 	if tmpDir := strings.TrimSpace(policy.TmpDir); tmpDir != "" {
 		env = setEnvVar(env, "TMPDIR", tmpDir)
 	}
-	return syscall.Exec(targetPath, targetArgs, env)
+	return syscall.Exec(targetPath, targetArgs, env) //nolint:gosec // running the requested command is this launcher's purpose; it is confined first
 }

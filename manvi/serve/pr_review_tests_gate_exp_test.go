@@ -214,7 +214,7 @@ func TestAffectedTestsGateRunnerWorksOnAPrivateCopy(t *testing.T) {
 	}
 	git := func(root string, args ...string) {
 		t.Helper()
-		if out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@t"}, args...)...).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@t"}, args...)...).CombinedOutput(); err != nil { // #nosec G204 -- fixed git binary, arguments from this test
 			t.Fatalf("git %v: %v %s", args, err, out)
 		}
 	}
@@ -352,7 +352,7 @@ func TestAffectedTestsGateRunsAFixWithoutShowingItsWorktree(t *testing.T) {
 		}
 	}
 	for _, args := range [][]string{{"init", "-q"}, {"add", "-A", "-f"}, {"-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"}, {"worktree", "add", "-q", "--detach", wt}} {
-		if out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil { // #nosec G204 -- fixed git binary, arguments from this test
 			t.Fatalf("git %v: %v %s", args, err, out)
 		}
 	}

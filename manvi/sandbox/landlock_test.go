@@ -757,5 +757,5 @@ func TestWrapWithLandlockExecRefusesProgramThatDoesNotServeTheLauncher(t *testin
 	if err != nil {
 		t.Fatalf("registered program: %v", err)
 	}
-	defer wc.Close()
+	defer func() { _ = wc.Close() }()
 }

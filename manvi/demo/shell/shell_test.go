@@ -364,7 +364,7 @@ func TestACopiedProgramRunsAndNeverReplacesAFile(t *testing.T) {
 	if err := copyProgram(manvi, at); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.CommandContext(t.Context(), at, "version").CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(t.Context(), at, "version").CombinedOutput(); err != nil { // #nosec G204 -- the copy this test made
 		t.Fatalf("the copy does not run: %v\n%s", err, out)
 	}
 	if err := copyProgram(manvi, at); !errors.Is(err, os.ErrExist) {

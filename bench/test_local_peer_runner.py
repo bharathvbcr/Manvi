@@ -240,7 +240,7 @@ with tempfile.TemporaryDirectory(prefix="manvi-peer-cmd-test-") as cmd_tmp:
     )
 
     swe_cmd, swe_env = build_default_peer_command("swe-agent", prompt_text, ep, mdl, ws_path, private_tmp_dir=priv_tmp)
-    check("swe-agent uses --agent.model.name", "--agent.model.name" in swe_cmd and mdl in swe_cmd)
+    check("swe-agent uses --agent.model.name", "--agent.model.name" in swe_cmd and f"openai/{mdl}" in swe_cmd)
     check("swe-agent uses --agent.model.api_base", "--agent.model.api_base" in swe_cmd and ep in swe_cmd)
     check("swe-agent uses --env.repo.path=<ws>", f"--env.repo.path={ws_path}" in swe_cmd)
     check("swe-agent uses --problem_statement.text=<prompt>", f"--problem_statement.text={prompt_text}" in swe_cmd)

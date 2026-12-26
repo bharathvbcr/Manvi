@@ -865,7 +865,7 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 		if err != nil {
 			return DriverOutcome{}, fmt.Errorf("harness manvi-cli: %w", err)
 		}
-		defer func() { _ = proxy.Close() }()
+		defer func() { _ = proxy.Close() }() //nolint:contextcheck // shutting down must outlive the episode's own context
 		req.BaseURL = proxy.URL()
 		req.ResolvedLocal.BaseURL = proxy.URL()
 	}
@@ -891,7 +891,7 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	}
 	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
 	if proxy != nil {
-		_ = proxy.Close()
+		_ = proxy.Close() //nolint:contextcheck // shutting down must outlive the episode's own context
 	}
 	out := newMissingDriverOutcome()
 	out.WallS = res.wallS
@@ -1794,7 +1794,7 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		if err != nil {
 			return DriverOutcome{}, fmt.Errorf("harness %s: %w", d.DriverName, err)
 		}
-		defer func() { _ = proxy.Close() }()
+		defer func() { _ = proxy.Close() }() //nolint:contextcheck // shutting down must outlive the episode's own context
 		proxyReq.BaseURL = proxy.URL()
 		proxyReq.ResolvedLocal.BaseURL = proxy.URL()
 	}
@@ -1824,7 +1824,7 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 	}
 	res := runSubprocessWithEnv(ctx, bin, args, proxyReq.SandboxDir, proxyReq.Timeout, env)
 	if proxy != nil {
-		_ = proxy.Close()
+		_ = proxy.Close() //nolint:contextcheck // shutting down must outlive the episode's own context
 	}
 	out := newMissingDriverOutcome()
 	out.WallS = res.wallS
@@ -1863,7 +1863,11 @@ func applySWEAgentPatch(ctx context.Context, req EpisodeRequest) error {
 	if len(patches) != 1 {
 		return nil
 	}
-	if info, err := os.Stat(patches[0]); err != nil || info.Size() == 0 {
+	info, err := os.Stat(patches[0])
+	if err != nil {
+		return err
+	}
+	if info.Size() == 0 {
 		return nil
 	}
 	git := func(args ...string) ([]byte, error) {
