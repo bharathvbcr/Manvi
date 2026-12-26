@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Codex 0.180.0 starts again under Manvi. It exits on configuration keys it does not know, so `max_turns` is no longer passed, and a custom base URL is given as a named model provider."
+}

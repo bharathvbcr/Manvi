@@ -173,6 +173,7 @@ func (a *answerWriter) Underlying() io.Writer { return a.to }
 func (a *answerWriter) Err() error { return a.err }
 
 func main() {
+	sandbox.RegisterLandlockLauncher()
 	// `manvi account ...` is the anthropic-account launcher (package
 	// anthropicaccount, the same code the standalone binary runs). It is
 	// handled before ClaimFD so an inherited MANVI_CREDENTIAL_FD is stripped

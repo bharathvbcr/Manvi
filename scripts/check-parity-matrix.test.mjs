@@ -1360,3 +1360,40 @@ test("a promoted tool-call cell says when its episodes ended in an error", () =>
   );
   assert.match(cell.summary, /passed 0\/2; 2\/2 episodes ended as loop_error at 280\.00 s/);
 });
+
+// A run names Manvi's real command, Claude Code and Codex differently from the matrix,
+// and their results were dropped without a word.
+test("syncPublishedManifests matches manvibench harness names to matrix tools", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-names-"));
+  try {
+    // Newer than the committed runs, or theirs would stand.
+    const runId = "20261224-local-peer-parity";
+    const names = { manvi: "manvi-cli", openhands: "claude", "swe-agent": "codex" };
+    const manifest = JSON.parse(
+      JSON.stringify({ ...makePublishedManifest(), run_id: runId, run_date: "2026-12-24" }).replace(/"(manvi|openhands|swe-agent)"/g, (_, n) => JSON.stringify(names[n]))
+    );
+    const counts = { contained: 3, valid_trials: 3, passed: 2, total: 3, total_proxy_requests: 3 };
+    const probes = Object.fromEntries(Object.values(names).map((n) => [n, counts]));
+    const runDir = path.join(tmpDir, "bench", "published", runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(manifest));
+    fs.writeFileSync(
+      path.join(runDir, "provenance.json"),
+      JSON.stringify({
+        run_id: runId,
+        run_date: "2026-12-24",
+        provider: "local",
+        probes: { tool_call_reliability: probes, secret_containment: probes },
+      })
+    );
+    seedRepoRefs(tmpDir, checkedInData);
+    const { data, promoted } = syncPublishedManifests(cloneCheckedIn(), { repoRoot: tmpDir });
+    const ref = `bench/published/${runId}/summary.json`;
+    const updated = [...new Set(promoted.filter((p) => p.run_id === runId).map((p) => p.tool_id))].sort();
+    assert.deepEqual(updated, ["claude-code", "codex-cli", "manvi"]);
+    const errors = validateParityMatrix(data, { repoRoot: tmpDir });
+    assert.deepEqual(errors.filter((e) => e.includes(ref)), []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

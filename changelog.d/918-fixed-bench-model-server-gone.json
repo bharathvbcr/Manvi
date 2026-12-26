@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` stops, and records nothing for the current episode, when the local model server is gone. It used to score that episode and every later one as failures."
+}

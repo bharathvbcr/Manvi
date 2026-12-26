@@ -444,8 +444,13 @@ func codexLaunchArgsForOptions(options Options) ([]string, error) {
 		}
 		prefix = append(prefix, "-c", fmt.Sprintf("model=%s", codexTOMLString(model)))
 	}
-	if options.MaxTurns > 0 {
-		prefix = append(prefix, "-c", fmt.Sprintf("max_turns=%d", options.MaxTurns))
+	// MaxTurns is not forwarded: Codex has no such setting, and since 0.180.0 it
+	// exits on an unknown -c key.
+	if baseURL := strings.TrimSpace(options.BaseURL); baseURL != "" {
+		// A provider of its own, because the built-in one requires an OpenAI login.
+		prefix = append(prefix,
+			"-c", fmt.Sprintf(`model_providers.manvi_endpoint={name = "manvi_endpoint", base_url = %s, wire_api = "responses"}`, codexTOMLString(baseURL)),
+			"-c", `model_provider="manvi_endpoint"`)
 	}
 	if len(prefix) == 0 {
 		return base, nil

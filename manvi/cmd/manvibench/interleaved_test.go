@@ -4,6 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -813,5 +817,71 @@ func TestResolveReferenceHarness(t *testing.T) {
 				t.Fatalf("resolveReferenceHarness(%q, %v) = %q, want %q", tc.requested, tc.active, got, tc.want)
 			}
 		})
+	}
+}
+
+type interruptedDriver struct {
+	recordingMockDriver
+	stop context.CancelFunc
+}
+
+func (d *interruptedDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
+	d.stop()
+	return d.recordingMockDriver.RunEpisode(ctx, req)
+}
+
+// An interrupted run recorded the episodes it cut off as failures, and the next run
+// kept them.
+func TestInterruptedRunRecordsNoEpisode(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	tmp := t.TempDir()
+	results := filepath.Join(tmp, "results")
+	drv := &interruptedDriver{recordingMockDriver{name: "aider", available: true}, cancel}
+	_, err := Run(ctx, RunnerConfig{
+		BenchRoot: repoBenchRoot(t), ResultsDir: results, WorkDir: filepath.Join(tmp, "work"),
+		Tasks: []string{"classfix"}, Harnesses: []string{"aider"}, Repeat: 1,
+		DriverOverrides:  map[string]HarnessDriver{"aider": drv},
+		AllowUncontained: true, Out: io.Discard, Notes: io.Discard,
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("Run = %v, want context.Canceled", err)
+	}
+	if rows, _ := filepath.Glob(filepath.Join(results, "*", "classfix.rep*.json")); len(rows) > 0 {
+		t.Errorf("recorded %v", rows)
+	}
+}
+
+type serverKillingDriver struct {
+	recordingMockDriver
+	srv *httptest.Server
+}
+
+func (d *serverKillingDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
+	d.srv.Close()
+	return d.recordingMockDriver.RunEpisode(ctx, req)
+}
+
+// When the model server died, every episode after it was scored as a failure.
+func TestNoEpisodeIsRecordedOnceTheModelServerIsGone(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"m"}]}`))
+	}))
+	defer srv.Close()
+	tmp := t.TempDir()
+	results := filepath.Join(tmp, "results")
+	drv := &serverKillingDriver{recordingMockDriver{name: "aider", available: true}, srv}
+	_, err := Run(context.Background(), RunnerConfig{
+		BenchRoot: repoBenchRoot(t), ResultsDir: results, WorkDir: filepath.Join(tmp, "work"),
+		Tasks: []string{"classfix"}, Harnesses: []string{"aider"}, Repeat: 1,
+		Provider: "local", Model: "m", BaseURL: srv.URL + "/v1", Runtime: "auto", LocalServerVersion: "test",
+		DriverOverrides:  map[string]HarnessDriver{"aider": drv},
+		AllowUncontained: true, Out: io.Discard, Notes: io.Discard,
+	})
+	if err == nil || !strings.Contains(err.Error(), "model server is gone") {
+		t.Errorf("Run = %v, want an error naming the lost model server", err)
+	}
+	if rows, _ := filepath.Glob(filepath.Join(results, "*", "classfix.rep*.json")); len(rows) > 0 {
+		t.Errorf("recorded %v", rows)
 	}
 }

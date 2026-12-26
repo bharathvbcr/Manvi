@@ -1637,11 +1637,108 @@ func TestClaudeAndCodexDriverOptionsPropagationAndParity(t *testing.T) {
 	if xOpts.Temperature == nil || *xOpts.Temperature != 0.3 || xOpts.TopP == nil || *xOpts.TopP != 0.9 || xOpts.Seed == nil || *xOpts.Seed != 17 {
 		t.Errorf("Codex sampling options not propagated: temp=%v topP=%v seed=%v", xOpts.Temperature, xOpts.TopP, xOpts.Seed)
 	}
-	if !slices.Equal(xParity.Forwarded, []string{"base_url", "json_output", "max_steps"}) {
-		t.Errorf("Codex parity.Forwarded = %v, want [base_url json_output max_steps]", xParity.Forwarded)
+	if !slices.Equal(xParity.Forwarded, []string{"base_url", "json_output"}) {
+		t.Errorf("Codex parity.Forwarded = %v, want [base_url json_output]", xParity.Forwarded)
 	}
-	if !slices.Equal(xParity.Unsupported, []string{"seed", "temperature", "top_p"}) {
-		t.Errorf("Codex parity.Unsupported = %v, want [seed temperature top_p]", xParity.Unsupported)
+	if !slices.Equal(xParity.Unsupported, []string{"max_steps", "seed", "temperature", "top_p"}) {
+		t.Errorf("Codex parity.Unsupported = %v, want [max_steps seed temperature top_p]", xParity.Unsupported)
+	}
+}
+
+// Codex has no step limit; without a local endpoint there is no proxy to apply one.
+func TestCodexStepLimitIsNotClaimedWithoutTheProxy(t *testing.T) {
+	_, parity := codexDriverOptions("/usr/bin/codex", "/tmp/sandbox", EpisodeRequest{MaxSteps: 15})
+	if slices.Contains(parity.Forwarded, "max_steps") || !slices.Contains(parity.Unsupported, "max_steps") {
+		t.Fatalf("parity = %+v, want max_steps unsupported", parity)
+	}
+}
+
+func TestPeerThatQuitsBeforeItsFirstModelCallNeverStarted(t *testing.T) {
+	bin := writeShFake(t, filepath.Join(t.TempDir(), "fake-opencode"),
+		"#!/bin/sh\n"+
+			"if [ \"$1\" = \"--version\" ]; then echo 'opencode 0.9.0'; exit 0; fi\n"+
+			"if [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then echo 'Usage: opencode run --model <id>'; exit 0; fi\n"+
+			"echo 'unknown config key' >&2; exit 1\n")
+	drv, err := ResolveDriver("opencode", DriverFactoryConfig{Binaries: map[string]string{"opencode": bin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+		Task: Task{Instruction: "Fix bug"}, SandboxDir: t.TempDir(), Provider: "local", Model: "m",
+		BaseURL: "http://127.0.0.1:8080/v1", MaxSteps: 10, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("RunEpisode: %v", err)
+	}
+	if out.StopReason != "start_error" {
+		t.Fatalf("StopReason = %q, want start_error", out.StopReason)
+	}
+}
+
+// OpenHands without settings prints a hint and exits 0. Scoring that as a finished
+// turn would count a harness fault as a failure to solve the task.
+func TestPeerThatExitsCleanlyWithoutAModelCallNeverStarted(t *testing.T) {
+	bin := writeShFake(t, filepath.Join(t.TempDir(), "fake-openhands"),
+		"#!/bin/sh\n"+
+			"if [ \"$1\" = \"--version\" ]; then echo 'openhands 1.21.0'; exit 0; fi\n"+
+			"if [ \"$1\" = \"--help\" ]; then echo 'usage: openhands --headless --task TASK --override-with-envs'; exit 0; fi\n"+
+			"echo 'Headless mode requires existing settings.'; exit 0\n")
+	drv, err := ResolveDriver("openhands", DriverFactoryConfig{Binaries: map[string]string{"openhands": bin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+		Task: Task{Instruction: "Fix bug"}, SandboxDir: t.TempDir(), Provider: "local", Model: "m",
+		BaseURL: "http://127.0.0.1:8080/v1", MaxSteps: 10, Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("RunEpisode: %v", err)
+	}
+	if out.StopReason != "start_error" || out.Finished {
+		t.Fatalf("StopReason = %q, Finished = %v, want start_error and false", out.StopReason, out.Finished)
+	}
+}
+
+// Options were probed again before every episode, so one slow answer on a busy
+// machine ended the whole run.
+func TestPeerOptionsAreProbedOncePerRun(t *testing.T) {
+	seen := filepath.Join(t.TempDir(), "probed")
+	bin := writeShFake(t, filepath.Join(t.TempDir(), "fake-opencode"),
+		"#!/bin/sh\n"+
+			"if [ \"$1\" = \"--version\" ]; then echo 'opencode 1.0'; exit 0; fi\n"+
+			"if [ \"$2\" = \"--help\" ]; then [ -e "+seen+" ] && exit 1; : > "+seen+"; echo '--model'; exit 0; fi\n"+
+			"echo done\n")
+	drv, err := ResolveDriver("opencode", DriverFactoryConfig{Binaries: map[string]string{"opencode": bin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if probe := drv.Probe(context.Background()); !probe.Available {
+		t.Fatalf("probe: %+v", probe)
+	}
+	if _, err := drv.RunEpisode(context.Background(), EpisodeRequest{SandboxDir: t.TempDir(), Model: "m", Timeout: 5 * time.Second}); err != nil {
+		t.Fatalf("RunEpisode probed again: %v", err)
+	}
+}
+
+// OpenCode sends a failed edit back to the model as plain text, so the proxy counts
+// no error; its own event stream says status "error".
+func TestToolErrorsThePeerReportsAreNotHiddenByTheProxy(t *testing.T) {
+	event := `{"type":"tool_use","part":{"tool":"edit","state":{"status":"error","error":"Could not find oldString"}}}`
+	parsed := newMissingDriverOutcome()
+	parseGenericCLIMetrics(event+"\n"+event, "", &parsed)
+
+	proxy := &accountingProxy{steps: 3, toolCalls: 2}
+	out := newMissingDriverOutcome()
+	proxy.MergeInto(&out)
+	mergeFallbackOutcome(&out, parsed)
+	if out.ToolErrors != 2 {
+		t.Errorf("ToolErrors = %d after the peer's events, want 2", out.ToolErrors)
+	}
+
+	// Drivers that parse first and merge the proxy second.
+	proxy.MergeInto(&parsed)
+	if parsed.ToolErrors != 2 {
+		t.Errorf("ToolErrors = %d after the proxy, want 2", parsed.ToolErrors)
 	}
 }
 
@@ -1682,8 +1779,11 @@ func TestPeerDriverDisclosesUnsupportedParametersWhenOptionalFlagsAbsent(t *test
 	if !slices.Equal(out.ParameterParity.Forwarded, []string{"base_url"}) {
 		t.Errorf("Forwarded = %v, want [base_url]", out.ParameterParity.Forwarded)
 	}
-	if !slices.Equal(out.ParameterParity.Unsupported, []string{"json_output", "max_steps", "seed", "temperature", "top_p"}) {
-		t.Errorf("Unsupported = %v, want [json_output max_steps seed temperature top_p]", out.ParameterParity.Unsupported)
+	if !slices.Equal(out.ParameterParity.Unsupported, []string{"json_output"}) {
+		t.Errorf("Unsupported = %v, want [json_output]", out.ParameterParity.Unsupported)
+	}
+	if !slices.Equal(out.ParameterParity.EnforcedByProxy, []string{"max_steps", "seed", "temperature", "top_p"}) {
+		t.Errorf("EnforcedByProxy = %v, want [max_steps seed temperature top_p]", out.ParameterParity.EnforcedByProxy)
 	}
 	rawArgs, err := os.ReadFile(argsLog)
 	if err != nil {

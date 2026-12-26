@@ -579,8 +579,11 @@ function summarizeErrorStops(episodes) {
     const reason = ep.stop_reason;
     if (typeof reason !== "string" || !reason.endsWith("_error")) continue;
     const key = `${ep.harness} ${reason}`;
-    const group = groups.get(key) ?? { harness: ep.harness, reason, count: 0, walls: [] };
+    const group = groups.get(key) ?? { harness: ep.harness, reason, count: 0, deadlines: 0, walls: [] };
     group.count += 1;
+    if (Array.isArray(ep.errors) && ep.errors.some((e) => /context deadline exceeded/i.test(String(e)))) {
+      group.deadlines += 1;
+    }
     if (typeof ep.wall_s === "number") group.walls.push(ep.wall_s);
     groups.set(key, group);
   }
@@ -783,6 +786,14 @@ function renderSessionTable(run, relResultsBase) {
       lines.push(
         `- **Ended by an error:** ${stops}. These runs did not finish their work and are not in the timeout count, so their wall time is where they stopped, not the time to an answer.`
       );
+      const deadlines = diag.errorStops.filter((stop) => stop.deadlines > 0);
+      if (deadlines.length > 0) {
+        const recorded = deadlines.map((stop) => `${stop.harness}=${stop.deadlines} recorded as ${stop.reason}`).join(", ");
+        const hit = diag.timeoutCount + deadlines.reduce((sum, stop) => sum + stop.deadlines, 0);
+        lines.push(
+          `- **Stopped by a time limit:** ${hit}/${diag.totalEpisodes} episodes: ${diag.timeoutCount > 0 ? `the ${diag.timeoutCount} timeouts above, plus ` : ""}those that ended with "context deadline exceeded" (${recorded}).`
+        );
+      }
     }
     if (diag.degenerateComparators.length > 0 || diag.allZeroPassRate) {
       const reasons = [];
@@ -833,9 +844,9 @@ function renderSessionTable(run, relResultsBase) {
  * Render the benchmark status block for README.md or docs/COMPARISON.md.
  *
  * @param {Array<Record<string, any>>} runs
- * @param {{ benchReadmeLink: string, schemaLink: string, relResultsBase: string }} links
+ * @param {{ benchReadmeLink: string, schemaLink: string, relResultsBase: string, quarantinedRunIds?: Iterable<string> }} links
  */
-export function renderBenchmarkStatusBlock(runs, { benchReadmeLink, schemaLink, relResultsBase }) {
+export function renderBenchmarkStatusBlock(runs, { benchReadmeLink, schemaLink, relResultsBase, quarantinedRunIds = [] }) {
   if (runs.length === 0) {
     return [
       "> **Benchmark status: unverified (no committed head-to-head MANVI runs yet).**",
@@ -848,6 +859,13 @@ export function renderBenchmarkStatusBlock(runs, { benchReadmeLink, schemaLink, 
     "**Committed MANVI benchmark runs (separate sessions — do not compare cells across sessions or different corpus sets):**",
     "",
   ];
+  const quarantined = [...quarantinedRunIds].sort();
+  if (quarantined.length > 0) {
+    parts.push(
+      `Also committed but quarantined, and not shown below: ${quarantined.map((id) => `\`${id}\``).join(", ")}. The reasons are in [quarantine.json](${relResultsBase}/${QUARANTINE_FILE}).`,
+      ""
+    );
+  }
   for (const run of runs) {
     parts.push(renderSessionTable(run, relResultsBase), "");
   }
@@ -906,6 +924,7 @@ export function replaceGeneratedBlock(content, blockId, renderedBody) {
 export function renderAllTargets(repoRoot = REPO_ROOT) {
   const resultsDir = path.join(repoRoot, "bench", "published");
   const runs = discoverRuns(resultsDir);
+  const quarantinedRunIds = loadQuarantinedRunIds(resultsDir);
 
   const targets = [
     {
@@ -917,6 +936,7 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
             benchReadmeLink: "bench/README.md",
             schemaLink: "bench/summary.schema.json",
             relResultsBase: "bench/published",
+            quarantinedRunIds,
           }),
         },
       ],
@@ -930,6 +950,7 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
             benchReadmeLink: "../bench/README.md",
             schemaLink: "../bench/summary.schema.json",
             relResultsBase: "../bench/published",
+            quarantinedRunIds,
           }),
         },
       ],

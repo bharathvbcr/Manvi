@@ -8,7 +8,7 @@
 
 *Manvi* (Sanskrit: *of Manu*, the rule-giver) is the execution harness in the stack. It runs the model loop, dispatches native tools, maintains terminal state, and exposes local-model and policy-enforcement planes to external hosts such as Waylode and desktop computer-use backends such as Jarvis.
 
-The design assumes two constraints that general-purpose coding agents usually trade away: an agent should work well against open-weight models running on local hardware, and every mutation or shell command it executes should pass deterministic policy and verification gates that fail closed when evidence is missing.
+The design assumes two constraints: an agent should work well against open-weight models running on local hardware, and every mutation or shell command it executes should pass deterministic policy and verification gates that fail closed when evidence is missing.
 
 ## 2. Core Principles
 
@@ -23,7 +23,7 @@ Instead of linking Rust stores and analyzers via `cgo`, `purego`, or WASI `wazer
 
 ### 2. Local-Model-First Engineering
 
-Cloud frontier models tolerate bloated prompts, broken reasoning tags, and naive step cutoffs; local open-weight models running under MLX, Ollama, llama.cpp, or vLLM do not. Manvi treats local inference as the primary design target rather than a degraded fallback:
+We assume that smaller local models running under MLX, Ollama, llama.cpp, or vLLM are less tolerant of bloated prompts, broken reasoning tags, and naive step cutoffs. Manvi treats local inference as the primary design target rather than a degraded fallback:
 
 - **Prefix-cache preservation**: append-only session projection and compaction keep prompt prefixes stable so warm local runs avoid repeated full-context prefill penalties.
 - **Wire & reasoning sanitization**: unmatched closing `</think>` tags and Hermes/Qwen3 tool-call formatting quirks are normalized cleanly instead of polluting follow-up turns ([Local LLMs](LOCAL_LLMS.md)).

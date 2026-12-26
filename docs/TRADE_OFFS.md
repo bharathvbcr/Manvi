@@ -30,7 +30,7 @@ A full source build requires:
 - **Rust 1.100+** (`rust-version` in `crates/Cargo.toml` and `native/Cargo.toml`; edition 2024 with resolver 3)
 - **A working C compiler** (`cc`): `dc-store` depends on `rusqlite` with the `bundled` feature, compiling SQLite from source rather than linking against whatever dynamic `libsqlite3` the host happens to ship.
 
-### The Zero-Cgo Guarantee
+### Cgo in Release Binaries
 
 **"No cgo" was a property of the shipped Go binary; since 2026-09-28 it has one exception.**
 - macOS and Linux release binaries link the Gusset umbrella archive for the `manvi gusset-check` boundary self-test. Linux releases are still a single static artifact (musl); cross-compilation is traded for a native build per target, each of which runs `gusset-check` before upload.
