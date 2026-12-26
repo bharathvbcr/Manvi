@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Security, Linux only: a command sandboxed while Manvi runs as root can no longer undo its sandbox. With network access denied or open, it kept root's capabilities, so it could unmount the masks over secret files and make the host's files writable, even in a read-only sandbox; it could also change the host's kernel settings under /proc/sys. It now keeps only the capabilities for working on files owned by another user, and those settings are read-only. The Landlock fallback drops root's capabilities too. In a sandbox started by root, commands that switch user (su), listen on a port below 1024 or start another bubblewrap sandbox now fail; under Landlock, so does changing a file's owner. Other users are not affected."
+}
