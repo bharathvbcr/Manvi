@@ -671,10 +671,10 @@ if have nilaway; then
   # findings: a package that failed to load is skipped by every analyzer, so
   # its findings leave the count, and the ceiling is only ever a `<=`.
   nilaway_pkgs=github.com/bharathvbcr/Manvi/manvi
-  found="$(gate_nilaway_count manvi "$nilaway_pkgs")" || fail "nilaway could not analyse the cgo-off build"
+  found="$(gate_nilaway_count manvi "$nilaway_pkgs" "$nilaway_max")" || fail "nilaway could not analyse the cgo-off build"
   (( found <= nilaway_max )) || fail "nilaway reports ${found} potential nil panics, above the recorded ceiling of ${nilaway_max}"
   printf '    covered: %s potential nil panics, ceiling %s (cgo off)\n' "$found" "$nilaway_max"
-  found="$(cgo_on gate_nilaway_count manvi "$nilaway_pkgs")" || fail "nilaway could not analyse the cgo build"
+  found="$(cgo_on gate_nilaway_count manvi "$nilaway_pkgs" "$nilaway_max")" || fail "nilaway could not analyse the cgo build"
   (( found <= nilaway_max )) || fail "nilaway reports ${found} potential nil panics under cgo, above the recorded ceiling of ${nilaway_max}"
   printf '    covered: %s potential nil panics, ceiling %s (cgo on)\n' "$found" "$nilaway_max"
 else
