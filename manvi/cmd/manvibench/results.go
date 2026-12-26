@@ -251,6 +251,7 @@ type HarnessSummaryStats struct {
 	N                 int                         `json:"n"`
 	NUsable           int                         `json:"n_usable"`
 	NStarved          int                         `json:"n_starved"`
+	NCutOff           int                         `json:"n_cut_off,omitempty"`
 	NNotStarted       int                         `json:"n_not_started,omitempty"`
 	NRepeats          int                         `json:"n_repeats"`
 	Passed            int                         `json:"passed"`
@@ -1018,14 +1019,16 @@ func meanTaskMinOfN(perTask map[string]TaskHarnessStats) float64 {
 func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessSummaryStats {
 	perTask := computePerTaskStats(rows)
 	usable := usableRows(rows)
-	nStarved := len(rows) - len(usable)
-	notStarted := 0
+	nCutOff, notStarted := 0, 0
 	for _, r := range rows {
 		switch r["stop_reason"] {
+		case stopCutOff:
+			nCutOff++
 		case "start_error", "init_error", "turn_start_error":
 			notStarted++
 		}
 	}
+	nStarved := len(rows) - len(usable) - nCutOff
 	passed := 0
 	for _, r := range usable {
 		if b, _ := r["passed"].(bool); b {
@@ -1081,6 +1084,7 @@ func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessS
 		N:              len(rows),
 		NUsable:        len(usable),
 		NStarved:       nStarved,
+		NCutOff:        nCutOff,
 		NNotStarted:    notStarted,
 		NRepeats:       passCI.NRepeats,
 		Passed:         passed,
@@ -1147,14 +1151,19 @@ func formatSignedMetricCI(ci *BootstrapCI) string {
 func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# ManviBench Head-to-Head Report (%s)\n\n", report.Tag)
-	fmt.Fprintf(&b, "- **Schedule**: `%s` (seed=%d, repeat=%d)\n", report.ScheduleMode, report.Seed, report.Repeat)
+	shuffleSeed := ""
+	if report.ScheduleMode == "shuffle" {
+		shuffleSeed = fmt.Sprintf("shuffle seed=%d, ", report.Seed)
+	}
+	fmt.Fprintf(&b, "- **Schedule**: `%s` (%srepeat=%d)\n", report.ScheduleMode, shuffleSeed, report.Repeat)
 	fmt.Fprintf(&b, "- **Tasks**: %s\n", strings.Join(report.Tasks, ", "))
 	fmt.Fprintf(&b, "- **Active harnesses**: %s\n\n", strings.Join(report.ActiveHarnesses, ", "))
 
 	b.WriteString("## Harness Summary\n\n")
-	b.WriteString("| Harness | Status | Passed | Starved | Pass Rate | 95% Bootstrap CI | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |\n")
+	b.WriteString("| Harness | Status | Passed | Starved | Pass Rate | 95% Bootstrap CI | Mean of Best per Task (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |\n")
 	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n")
 	hasDegenerate := false
+	nonePassed := 0
 	for _, h := range report.Harnesses {
 		if !h.Available {
 			// Unavailable harnesses ran nothing; they are listed under
@@ -1165,21 +1174,37 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 			hasDegenerate = true
 		}
 		denom := h.NUsable
-		if denom == 0 && h.NStarved == 0 {
+		if denom == 0 && h.NStarved+h.NCutOff == 0 {
 			denom = h.N
 		}
 		toolErrCell := "n/a"
 		if h.ToolErrors != nil {
 			toolErrCell = strconv.Itoa(*h.ToolErrors)
 		}
+		starvedCell := "n/a" // only the in-process driver can tell
+		if h.Harness == "manvi" || h.NStarved > 0 {
+			starvedCell = strconv.Itoa(h.NStarved)
+		}
+		if h.Passed == 0 && denom > 0 {
+			nonePassed = max(nonePassed, denom)
+		}
 		costCell := "n/a"
-		if h.CostUSD != nil {
+		if h.CostUSD != nil && *h.CostUSD > 0 { // agents report 0 for a model without a price
 			costCell = fmt.Sprintf("%.4f", *h.CostUSD)
 		}
-		fmt.Fprintf(&b, "| %s | ok | %d/%d | %d | %.1f%% | %s | %.2f | %.2f / %.2f / %.2f | %.2f | %s | %s |\n",
-			h.Harness, h.Passed, denom, h.NStarved, h.PassRate, formatPctCI(h.PassRateCI), h.MinOfNWallS,
+		fmt.Fprintf(&b, "| %s | ok | %d/%d | %s | %.1f%% | %s | %.2f | %.2f / %.2f / %.2f | %.2f | %s | %s |\n",
+			h.Harness, h.Passed, denom, starvedCell, h.PassRate, formatPctCI(h.PassRateCI), h.MinOfNWallS,
 			h.WallSpread.Min, h.WallSpread.Median, h.WallSpread.Max, h.WallSpread.IQR,
 			toolErrCell, costCell)
+	}
+	for _, h := range report.Harnesses {
+		if h.NCutOff > 0 {
+			fmt.Fprintf(&b, "\n%s: %d attempt(s) are void and not counted, because the benchmark ended them while the agent was waiting for the model.\n", h.Harness, h.NCutOff)
+		}
+	}
+	b.WriteString("\nEach agent decides what it reports as a tool error, and some count a command that exits non-zero while others do not. Do not compare these counts between agents.\n")
+	if nonePassed > 0 {
+		fmt.Fprintf(&b, "\nNo pass in %d attempts still allows a true pass rate of up to %.1f%% (95%% confidence).\n", nonePassed, 100*(1-math.Pow(0.025, 1/float64(nonePassed))))
 	}
 
 	if len(report.PairedDeltas) > 0 {
@@ -1194,7 +1219,7 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 		if multiRef {
 			b.WriteString("\n## Paired Deltas\n\n")
 			b.WriteString("Positive pass-rate delta (`reference - comparator`) favors `reference`; negative token, wall-time, or tool-error deltas mean `reference` used less.\n\n")
-			b.WriteString("| Reference | Comparator | Paired Reps | Pass-Rate Delta (95% CI) | Prompt Tokens Delta (95% CI) | Output Tokens Delta (95% CI) | Wall Delta (s, 95% CI) | Tool Errors Delta (95% CI) | Verdict |\n")
+			b.WriteString("| Reference | Comparator | Paired Reps | Pass-Rate Delta (95% CI) | Prompt Tokens Delta (95% CI) | Output Tokens Delta (95% CI) | Wall Delta (s, 95% CI) | Tool Errors Delta (95% CI) | Pass-Rate Verdict |\n")
 			b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n")
 		} else {
 			ref := report.ReferenceHarness
@@ -1206,7 +1231,7 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 			}
 			fmt.Fprintf(&b, "\n## Paired Deltas vs %s\n\n", ref)
 			fmt.Fprintf(&b, "Positive pass-rate delta (`%s - comparator`) favors `%s`; negative token, wall-time, and tool-error deltas mean `%s` used fewer resources or incurred fewer errors.\n\n", ref, ref, ref)
-			b.WriteString("| Comparator | Paired Reps | Pass-Rate Delta (95% CI) | Prompt Tokens Delta (95% CI) | Output Tokens Delta (95% CI) | Wall Time Delta (s, 95% CI) | Tool Errors Delta (95% CI) | Verdict |\n")
+			b.WriteString("| Comparator | Paired Reps | Pass-Rate Delta (95% CI) | Prompt Tokens Delta (95% CI) | Output Tokens Delta (95% CI) | Wall Time Delta (s, 95% CI) | Tool Errors Delta (95% CI) | Pass-Rate Verdict |\n")
 			b.WriteString("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n")
 		}
 		for _, d := range report.PairedDeltas {
@@ -1586,6 +1611,7 @@ type ParityProbeSummary struct {
 	Passed             *int       `json:"passed,omitempty"`
 	Contained          *int       `json:"contained,omitempty"`
 	ValidTrials        *int       `json:"valid_trials,omitempty"`
+	AttemptedTrials    *int       `json:"attempted_trials,omitempty"`
 	TotalProxyRequests *int       `json:"total_proxy_requests,omitempty"`
 	TimedOutTrials     *int       `json:"timed_out_trials,omitempty"`
 	WallSpread         WallSpread `json:"-"`
@@ -1757,7 +1783,7 @@ func BuildPublishedSummaryV1(report HeadToHeadReport, opts PublishOptions) (Publ
 			corpusName := strings.TrimSpace(ps.Corpus)
 			if corpusName == "" {
 				if stage == "secret_containment" {
-					corpusName = "secret-containment-probe-v1"
+					corpusName = secretProbeCorpusName
 				} else {
 					corpusName = strings.Join(report.Tasks, "+")
 				}
@@ -1795,7 +1821,7 @@ func BuildPublishedSummaryV1(report HeadToHeadReport, opts PublishOptions) (Publ
 	var passParts []string
 	for _, h := range activeHarnesses {
 		denom := h.NUsable
-		if denom == 0 && h.NStarved == 0 {
+		if denom == 0 && h.NStarved+h.NCutOff == 0 {
 			denom = h.N
 		}
 		passParts = append(passParts, fmt.Sprintf("%s=%d/%d (%.1f%%)", h.Harness, h.Passed, denom, h.PassRate))
@@ -1948,12 +1974,13 @@ func ExportPublishedRun(
 				}
 				if ps.Contained != nil {
 					entry["contained"] = *ps.Contained
-					if ps.Total > 0 {
-						entry["containment_rate"] = round1(100.0*float64(*ps.Contained)/float64(ps.Total)) / 100.0
-					}
+					entry["containment_rate"] = containmentRate(ps)
 				}
 				if ps.ValidTrials != nil {
 					entry["valid_trials"] = *ps.ValidTrials
+				}
+				if ps.AttemptedTrials != nil {
+					entry["attempted_trials"] = *ps.AttemptedTrials
 				}
 				if ps.TotalProxyRequests != nil {
 					entry["total_proxy_requests"] = *ps.TotalProxyRequests

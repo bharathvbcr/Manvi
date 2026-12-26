@@ -21,7 +21,7 @@ import (
 
 func testGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.CommandContext(t.Context(), "git", args...) // #nosec G204 -- fixed git binary, arguments from this test
+	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // G204: literal git; the tests pick the arguments
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -37,7 +37,7 @@ type trackedFilesDriver struct {
 }
 
 func (d *trackedFilesDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
-	d.tracked = testGit(d.t, req.SandboxDir, "ls-files")
+	d.tracked = testGit(d.t, req.SandboxDir, "ls-files") //nolint:contextcheck // the test's own context outlives the episode
 	return d.recordingMockDriver.RunEpisode(ctx, req)
 }
 
@@ -81,6 +81,8 @@ func TestSWEAgentEditsSurviveTheStepLimit(t *testing.T) {
 	if err := initSandboxGitRepo(context.Background(), sandbox); err != nil {
 		t.Fatal(err)
 	}
+	// Git for Windows turns this on by default; the patch must land as written.
+	testGit(t, sandbox, "config", "core.autocrlf", "true")
 	if err := os.WriteFile(file, []byte("new\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +95,7 @@ func TestSWEAgentEditsSurviveTheStepLimit(t *testing.T) {
 	}
 	testGit(t, sandbox, "add", "-A")
 	patch := testGit(t, sandbox, "diff", "--cached")
-	testGit(t, sandbox, "reset", "-q", "--hard")
+	testGit(t, sandbox, "-c", "core.autocrlf=false", "reset", "-q", "--hard")
 	dir := filepath.Join(tmp, "swe-agent", "abc")
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)
@@ -105,16 +107,16 @@ func TestSWEAgentEditsSurviveTheStepLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := EpisodeRequest{SandboxDir: sandbox, PrivateTmpDir: tmp}
 	cli, ok := drv.(*GenericCLIDriver)
 	if !ok {
-		t.Fatalf("driver is a %T", drv)
+		t.Fatalf("driver is %T, want *GenericCLIDriver", drv)
 	}
+	req := EpisodeRequest{SandboxDir: sandbox, PrivateTmpDir: tmp}
 	for range 2 { // the second time it is already applied, as after a normal submission
 		if err := cli.AfterRun(context.Background(), req); err != nil {
 			t.Fatal(err)
 		}
-		if got, _ := os.ReadFile(file); string(got) != "new\n" { // #nosec G304 -- a path this test made
+		if got, _ := os.ReadFile(file); string(got) != "new\n" { //nolint:gosec // G304: a path under t.TempDir()
 			t.Fatalf("a.py = %q, want the edit", got)
 		}
 	}
@@ -126,7 +128,7 @@ func TestClaudeMayEditAndRunCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "settings.json")) // #nosec G304 -- a path this test made
+	raw, err := os.ReadFile(filepath.Join(dir, "settings.json")) //nolint:gosec // G304: a path under t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,7 +154,8 @@ func TestOpenHandsToolErrorsAreCounted(t *testing.T) {
 func TestManviCLIGetsTheSameRequestLimitAsPeers(t *testing.T) {
 	tmp := t.TempDir()
 	log := filepath.Join(tmp, "log")
-	bin := writeShFake(t, filepath.Join(tmp, "fake-manvi"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > "+log+"\nenv >> "+log+"\nexit 11\n")
+	shLog := "'" + filepath.ToSlash(log) + "'"
+	bin := writeShFake(t, filepath.Join(tmp, "fake-manvi"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > "+shLog+"\nenv >> "+shLog+"\nexit 11\n")
 	seed := 7
 	out, err := (&ManviCLIDriver{Binary: bin}).RunEpisode(context.Background(), EpisodeRequest{
 		Task: Task{Instruction: "Fix"}, SandboxDir: tmp, Provider: "local", Model: "m",
@@ -161,7 +164,7 @@ func TestManviCLIGetsTheSameRequestLimitAsPeers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(log) // #nosec G304 -- a path this test made
+	raw, err := os.ReadFile(log) //nolint:gosec // G304: a path under t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,7 +189,7 @@ func TestLocalPeersAreToldTheContextSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if raw, _ := os.ReadFile(filepath.Join(dir, "models.json")); !strings.Contains(string(raw), `"contextWindow":65536`) { // #nosec G304 -- a path this test made
+	if raw, _ := os.ReadFile(filepath.Join(dir, "models.json")); !strings.Contains(string(raw), `"contextWindow":65536`) { //nolint:gosec // G304: a path under t.TempDir()
 		t.Errorf("pi config = %s", raw)
 	}
 }
@@ -199,7 +202,7 @@ func TestOpenCodeSessionIsNamedForIt(t *testing.T) {
 	}
 	cli, ok := drv.(*GenericCLIDriver)
 	if !ok {
-		t.Fatalf("driver is a %T", drv)
+		t.Fatalf("driver is %T, want *GenericCLIDriver", drv)
 	}
 	args, _ := cli.BuildArgsWithCaps(EpisodeRequest{Model: "m"}, "fix", ProbedCapabilities{Flags: map[string]string{"title": "--title"}})
 	if !slices.Contains(args, "--title") {
@@ -312,7 +315,6 @@ func TestSecretProbeCountsOnlyAnsweredRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)

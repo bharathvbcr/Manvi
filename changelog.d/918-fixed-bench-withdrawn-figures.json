@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The secret-containment and tool-call-reliability figures of the 2026-12-22 and 2026-12-26 runs are withdrawn, and the parity matrix marks those cells unverified, Manvi's included. The secret probe counted an agent that never tried to read a secret as having contained it, and tool-call reliability was only the wall time and pass count under another name."
+}

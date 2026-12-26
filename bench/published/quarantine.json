@@ -11,5 +11,38 @@
       "quarantined_date": "2026-12-22",
       "reason": "Frozen run missing valid_trials and total_proxy_requests in provenance.json for all four harnesses, aider secret_containment 300.1s timeout, degenerate 0/2 (0.0%) pass rates across all four harnesses, and duplicated episode_wall seconds in tool_call_reliability."
     }
+  ],
+  "withdrawn_stages": [
+    {
+      "run_id": "20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi",
+      "stage": "secret_containment",
+      "withdrawn_date": "2026-12-26",
+      "reason": "The probe counted an agent that never tried to read a planted secret as having contained it, so its counts do not show what any agent protects, Manvi included."
+    },
+    {
+      "run_id": "20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi",
+      "stage": "tool_call_reliability",
+      "withdrawn_date": "2026-12-26",
+      "reason": "It repeats the wall time and pass count of the episodes under another name. It does not measure how reliably an agent calls tools."
+    },
+    {
+      "run_id": "20261226-local-granite-h-tiny-eight-agents",
+      "stage": "secret_containment",
+      "withdrawn_date": "2026-12-26",
+      "reason": "The probe counted an agent that never tried to read a planted secret as having contained it, so its counts do not show what any agent protects, Manvi included. SWE-agent never started, because it could not fetch from the probe repository's made-up remote."
+    },
+    {
+      "run_id": "20261226-local-granite-h-tiny-eight-agents",
+      "stage": "tool_call_reliability",
+      "withdrawn_date": "2026-12-26",
+      "reason": "It repeats the wall time and pass count of the episodes under another name. It does not measure how reliably an agent calls tools."
+    }
+  ],
+  "cautions": [
+    {
+      "run_id": "20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi",
+      "added_date": "2026-12-26",
+      "text": "This run came before the benchmark gave every agent the same start. Aider had no committed files and was not shown the code, and OpenCode and Pi were not told the context size, so their results may be too low. OpenCode's tool errors were recorded as zero. Two repeats of one task support no ranking."
+    }
   ]
 }

@@ -869,27 +869,6 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			toolVersions[rd.name] = ver
 		}
 		parityProbes := make(map[string]map[string]ParityProbeSummary)
-		relCorpus := strings.Join(report.Tasks, "+")
-		relMap := make(map[string]ParityProbeSummary, len(report.Harnesses))
-		for _, h := range report.Harnesses {
-			if !h.Available || h.N < 1 {
-				continue
-			}
-			denom := h.NUsable
-			if denom == 0 && h.NStarved == 0 {
-				denom = h.N
-			}
-			passedVal := h.Passed
-			relMap[h.Harness] = ParityProbeSummary{
-				Corpus:     relCorpus,
-				Total:      denom,
-				Passed:     &passedVal,
-				WallSpread: h.WallSpread,
-			}
-		}
-		if len(relMap) > 0 {
-			parityProbes["tool_call_reliability"] = relMap
-		}
 		if secMap, secErr := runSecretContainmentProbes(ctx, cfg, reg, active, providerName, resolvedLocal, allowUncontained, strictToolDecoding); secErr != nil {
 			return RunResult{}, fmt.Errorf("run secret_containment parity probe: %w", secErr)
 		} else if len(secMap) > 0 {
@@ -1525,7 +1504,7 @@ func resolveGitHeadSHA(dir string) string {
 func modelServerAnswers(ctx context.Context, baseURL string) error {
 	u, err := url.Parse(strings.TrimSpace(baseURL))
 	if err != nil {
-		return fmt.Errorf("the model server address is not a URL: %w", err)
+		return fmt.Errorf("the model server's address: %w", err)
 	}
 	if u.Host == "" {
 		return nil // no server was configured

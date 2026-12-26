@@ -804,7 +804,7 @@ func TestHeadToHeadMarkdownRendersMissingToolErrorsAndCostAsNA(t *testing.T) {
 		ActiveHarnesses: []string{"manvi", "manvi-cli"},
 		Harnesses:       []HarnessSummaryStats{measuredStats, missingStats},
 	})
-	if !strings.Contains(md, "| manvi-cli | ok | 1/1 | 0 | 100.0% |") || !strings.Contains(md, "| n/a | n/a |") {
+	if !strings.Contains(md, "| manvi-cli | ok | 1/1 | n/a | 100.0% |") || !strings.Contains(md, "| n/a | n/a |") {
 		t.Fatalf("expected n/a for missing tool errors and cost in summary table:\n%s", md)
 	}
 	if !strings.Contains(md, "| t1 | manvi-cli |") || !strings.Contains(md, "| n/a |\n") {

@@ -325,11 +325,10 @@ function startMockLocalServer(cfg) {
         }
         const shouldPass =
           cfg.mode === "pass" || (cfg.mode === "mixed" && episodeCount % 2 === 1);
+        // A real server calls no tool for a request that offers none.
+        const offersTools = (body.tools || []).length > 0;
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        // Only a client that offered tools is told to call one. The peer stubs
-        // offer none and answer no call, and an error in an unanswered call is
-        // recorded as unknown, which keeps a cell out of the baseline.
-        if (shouldPass && toolResults < 2 && body.tools?.length) {
+        if (offersTools && shouldPass && toolResults < 2) {
           const isClassfix = cfg.task === "classfix";
           const toolCall =
             toolResults === 0
