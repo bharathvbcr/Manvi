@@ -751,7 +751,13 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		gate, coverage = m.runPRGate(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, params.CoveragePath, gateBlastDoc, gateBlastErr)
 		mergePRGateSARIFInputs(&gate, root, params.SARIFInputs)
 		grepClient, grepStatus, grepReason = m.resolvePRReviewGrepClient(root)
-		verification = m.runPRVerificationChecks(runCtx, root, coverage, gateBlastDoc, devmapSlices, params, grepStatus, grepReason)
+		var changedPaths []string
+		if affectedTestsGateOn() {
+			if changedPaths, err = prChangedPaths(runCtx, root, mergeBase, params.HeadSHA); err != nil {
+				return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("list the changed files: %v", err)}
+			}
+		}
+		verification = m.runPRVerificationChecks(runCtx, root, coverage, gateBlastDoc, devmapSlices, params, grepStatus, grepReason, changedPaths...)
 		if scrubErr := scrubPRReviewVerification(runCtx, dcScrubber, &verification); scrubErr != nil {
 			return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review egress: %v", scrubErr)}
 		}
@@ -3384,6 +3390,10 @@ func (m *PRReviewModule) verifyAutoFixWorktreeWithDevmap(ctx context.Context, de
 		return strings.Join(notes, ", "), previewErr
 	} else if previewNote != "" {
 		notes = append(notes, previewNote)
+	}
+
+	if affectedTestsGateOn() {
+		return m.verifyAutoFixTestsGate(ctx, devmapRoot, wtDir, changed, affectedTests, notes)
 	}
 
 	// Also run opt-in DevMap-selected affected tests inside the patched worktree.
