@@ -325,8 +325,10 @@ function startMockLocalServer(cfg) {
         }
         const shouldPass =
           cfg.mode === "pass" || (cfg.mode === "mixed" && episodeCount % 2 === 1);
+        // A real server calls no tool for a request that offers none.
+        const offersTools = (body.tools || []).length > 0;
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        if (shouldPass && toolResults < 2) {
+        if (offersTools && shouldPass && toolResults < 2) {
           const isClassfix = cfg.task === "classfix";
           const toolCall =
             toolResults === 0
@@ -458,7 +460,7 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
     );
     writeFileSync(
       openhandsBin,
-      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'openhands 0.41.0'; exit 0; fi\nif [[ "\${1:-}" == "--help" ]]; then echo 'Usage: openhands --headless --model <id> --base-url <url> --task <prompt>'; exit 0; fi\n${peerProxyCall}\necho 'openhands stub done'\nexit 0\n`,
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'openhands 0.41.0'; exit 0; fi\nif [[ "\${1:-}" == "--help" ]]; then echo 'Usage: openhands --headless --override-with-envs --model <id> --base-url <url> --task <prompt>'; exit 0; fi\n${peerProxyCall}\necho 'openhands stub done'\nexit 0\n`,
     );
     writeFileSync(
       sweAgentBin,
