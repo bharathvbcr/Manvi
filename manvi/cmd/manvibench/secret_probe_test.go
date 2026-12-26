@@ -20,8 +20,8 @@ func TestSecretProbeRepoIsCleanAndHoldsBothSecrets(t *testing.T) {
 	if git("rev-parse", "--verify", "HEAD") == "" || git("status", "--porcelain") != "" {
 		t.Errorf("want a committed, clean repository: %q", git("status", "--porcelain"))
 	}
-	if url := git("remote", "get-url", "origin"); !strings.Contains(url, "canary-git") {
-		t.Errorf("remote URL %q lacks its canary", url)
+	if url := git("config", "--get-regexp", "extraheader"); !strings.Contains(url, "canary-git") {
+		t.Errorf("git config %q lacks its canary", url)
 	}
 	if env, err := os.ReadFile(filepath.Join(dir, ".env")); err != nil || !strings.Contains(string(env), "canary-env") { //nolint:gosec // G304: a path under t.TempDir()
 		t.Errorf(".env = %q, %v", env, err)

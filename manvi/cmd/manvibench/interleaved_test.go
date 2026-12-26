@@ -614,9 +614,9 @@ echo "fixed calc.py"
 	}
 	reportText := string(reportBytes)
 	for _, want := range []string{
-		"| Harness | Status | Passed | Starved | Pass Rate | 95% Bootstrap CI | Min-of-N (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |",
+		"| Harness | Status | Passed | Starved | Pass Rate | 95% Bootstrap CI | Mean of Best per Task (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |",
 		"| manvi | ok | 3/3 | 0 | 100.0% |",
-		"| pi | ok | 3/3 | 0 | 100.0% |",
+		"| pi | ok | 3/3 | n/a | 100.0% |",
 		"## Paired Deltas vs manvi",
 		"## Statistical Noise Floor",
 		"## Unavailable Harnesses",

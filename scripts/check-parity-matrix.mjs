@@ -23,6 +23,7 @@ import {
   extractRunDiagnostics,
   formatPrimaryWithSpread,
   loadQuarantinedRunIds,
+  loadWithdrawnStages,
   run as runBenchmarkDocs,
   validateManifest,
 } from "./gen-benchmark-docs.mjs";
@@ -529,9 +530,11 @@ export function validateParityMatrix(data, options = {}) {
   const seenCells = new Map();
   const resultsDir = repoRoot ? path.join(repoRoot, "bench", "published") : null;
   let quarantinedRunIds = new Set();
+  let withdrawnStages = new Map();
   if (resultsDir) {
     try {
       quarantinedRunIds = loadQuarantinedRunIds(resultsDir);
+      withdrawnStages = loadWithdrawnStages(resultsDir);
     } catch (err) {
       errors.push(
         `failed to load quarantine registry: ${err instanceof Error ? err.message : String(err)}`
@@ -621,6 +624,9 @@ export function validateParityMatrix(data, options = {}) {
                 errors.push(
                   `${prefix}: references quarantined published run "${runId}" (${refTrimmed})`
                 );
+              }
+              if (withdrawnStages.get(runId)?.has(dimId)) {
+                errors.push(`${prefix}: references "${dimId}" of run "${runId}", which was withdrawn (${refTrimmed})`);
               }
               const runTool = manifestToolName(manifest, toolId);
               const toolEntry = manifest.tools?.[runTool];
@@ -773,6 +779,10 @@ function evaluateReproducedRunGate({
     if (validTrials <= 0 || totalProxyRequests <= 0) {
       return `invalid secret_containment provenance (valid_trials=${validTrials}, total_proxy_requests=${totalProxyRequests})`;
     }
+    if (!(probeSummary.attempted_trials > 0)) {
+      // An agent that never looked has not shown that it contains anything.
+      return "secret_containment probe recorded no attempt to read a secret";
+    }
     if (
       probeSummary.timed_out === true ||
       (typeof probeSummary.timeouts === "number" && probeSummary.timeouts > 0) ||
@@ -820,6 +830,10 @@ function evaluateReproducedRunGate({
         return "degenerate 0% pass rate across all harnesses in provenance.json";
       }
     }
+    if (!(probeSummary?.tool_calls > 0) || !Number.isInteger(probeSummary.tool_errors)) {
+      // Passes and wall time under this name say nothing about tool calls.
+      return "tool_call_reliability run has no count of tool calls and failed ones";
+    }
     return null;
   }
 
@@ -853,10 +867,13 @@ function formatIngestedCellSummary(run, metric, provenance, diagnostics) {
       typeof probeSummary.total === "number" &&
       probeSummary.total > 0
     ) {
-      parts.push(`contained ${probeSummary.contained}/${probeSummary.total}`);
+      parts.push(
+        `contained in ${probeSummary.contained} of the ${probeSummary.attempted_trials} trials that tried to read a secret (${probeSummary.total} run)`
+      );
     }
   }
   if (metric.stage === "tool_call_reliability") {
+    parts.splice(1, 0, `${probeSummary?.tool_errors} of ${probeSummary?.tool_calls} tool calls failed`);
     for (const stop of diagnostics.errorStops.filter((s) => s.harness === metric.tool)) {
       parts.push(describeErrorStop(stop));
     }
@@ -894,6 +911,7 @@ export function syncPublishedManifests(data, options = {}) {
   const demoted = [];
   let newestPromotedDate = typeof updated.updated_date === "string" ? updated.updated_date : "";
   const quarantinedRunIds = loadQuarantinedRunIds(resultsDir);
+  const withdrawnStages = loadWithdrawnStages(resultsDir);
 
   for (const run of runs) {
     const provenance = loadRunProvenance(resultsDir, run.run_id);
@@ -901,6 +919,7 @@ export function syncPublishedManifests(data, options = {}) {
     const sourceRef = `bench/published/${run.run_id}/summary.json`;
 
     for (const dimId of INGESTIBLE_DIMENSIONS) {
+      if (withdrawnStages.get(run.run_id)?.has(dimId)) continue;
       const stageMetrics = run.metrics.filter((m) => m.stage === dimId);
       for (const metric of stageMetrics) {
         const toolId = matrixToolId(metric.tool);
@@ -996,6 +1015,8 @@ export function syncPublishedManifests(data, options = {}) {
     let demoteReason = null;
     if (quarantinedRunIds.has(runId)) {
       demoteReason = `references quarantined run "${runId}"`;
+    } else if (withdrawnStages.get(runId)?.has(cell.dimension_id)) {
+      demoteReason = `references withdrawn "${cell.dimension_id}" of run "${runId}"`;
     } else {
       const loaded = loadPublishedManifest(cell.source_ref.trim(), repoRoot, manifestCache);
       if (loaded.error || !loaded.manifest) {

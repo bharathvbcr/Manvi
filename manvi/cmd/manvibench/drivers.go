@@ -1390,12 +1390,17 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		return out, nil
 	}
 
-	out, err := drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
+	pending := 0
+	out, err := drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, func() (codingagent.Exit, error) {
+		pending = proxy.InFlight()
+		return sess.Close()
+	})
 	out.ParameterParity = parity
 	if err != nil {
 		return out, err
 	}
 	proxy.MergeInto(&out)
+	markCutOff(&out, pending)
 	return out, nil
 }
 
@@ -1537,6 +1542,21 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 	}
 	proxy.MergeInto(&out)
 	return out, nil
+}
+
+// stopCutOff marks an episode the benchmark closed while the agent was waiting.
+const stopCutOff = "cut_off_error"
+
+// markCutOff records a turn that ended while pending model requests were still
+// waiting. They belong to background agents, which plain claude -p waits for; the
+// managed session cannot, so closing it cut their work short.
+func markCutOff(out *DriverOutcome, pending int) {
+	if pending == 0 || !out.Finished {
+		return
+	}
+	out.Finished = false
+	out.StopReason = stopCutOff
+	out.Errors = appendErrSample(out.Errors, fmt.Sprintf("the benchmark closed the session while %d model request(s) of its background agents were waiting", pending))
 }
 
 func drainManagedSession(

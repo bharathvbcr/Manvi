@@ -721,7 +721,7 @@ func TestComputePairedDeltasAllPairsFourMetricsWithoutManvi(t *testing.T) {
 	}
 	for _, want := range []string{
 		"## Paired Deltas\n",
-		"| Reference | Comparator | Paired Reps | Pass-Rate Delta (95% CI) | Prompt Tokens Delta (95% CI) | Output Tokens Delta (95% CI) | Wall Delta (s, 95% CI) | Tool Errors Delta (95% CI) | Verdict |",
+		"| Reference | Comparator | Paired Reps | Pass-Rate Delta (95% CI) | Prompt Tokens Delta (95% CI) | Output Tokens Delta (95% CI) | Wall Delta (s, 95% CI) | Tool Errors Delta (95% CI) | Pass-Rate Verdict |",
 		"| manvi-cli | claude | 5 |",
 		"| manvi-cli | codex | 5 |",
 		"| claude | codex | 5 |",

@@ -95,6 +95,7 @@ type accountingProxy struct {
 	cappedAfter     time.Duration
 	sawAnthropic    bool
 	seenToolResults map[string]struct{}
+	inFlight        int
 }
 
 func startAccountingProxy(ctx context.Context, cfg accountingProxyConfig) (*accountingProxy, error) {
@@ -192,6 +193,16 @@ func (p *accountingProxy) Close() error {
 		p.transport.CloseIdleConnections()
 	})
 	return p.closeErr
+}
+
+// InFlight is the number of model requests that have no complete answer yet.
+func (p *accountingProxy) InFlight() int {
+	if p == nil {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.inFlight
 }
 
 func (p *accountingProxy) Snapshot() accountingSnapshot {
@@ -344,8 +355,14 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.steps++
+		p.inFlight++
 		p.sawAnthropic = p.sawAnthropic || kind == llmEndpointAnthropicMessages
 		p.mu.Unlock()
+		defer func() {
+			p.mu.Lock()
+			p.inFlight--
+			p.mu.Unlock()
+		}()
 
 		rawReq, err := io.ReadAll(io.LimitReader(r.Body, maxProxyReqBodyBytes))
 		if err != nil {

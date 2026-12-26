@@ -114,10 +114,12 @@ func isStarvedEpisode(row map[string]any) bool {
 	return stop == "wall_timeout" || strings.Contains(blob, "timed out") || strings.Contains(blob, "timeouterror")
 }
 
+// usableRows leaves out starved episodes and those the benchmark cut off: they say nothing
+// about the agent.
 func usableRows(rows []map[string]any) []map[string]any {
 	out := make([]map[string]any, 0, len(rows))
 	for _, r := range rows {
-		if !isStarvedEpisode(r) {
+		if !isStarvedEpisode(r) && r["stop_reason"] != stopCutOff {
 			out = append(out, r)
 		}
 	}
@@ -563,7 +565,7 @@ func ComputeNoiseFloor(nRepeats, nTasks int, harnesses []HarnessSummaryStats) *N
 		BaselinePassRate:     math.Round(baselineP*10000) / 10000,
 		SingleEpisodeStep:    math.Round(step*10000) / 10000,
 		MinDetectableDelta95: math.Round(mde*10000) / 10000,
-		Note: fmt.Sprintf("At %d repeat(s) x %d task(s) (%d episodes/arm), a single episode flip moves pass rate by %.1f pp and the two-sided 95%% noise floor is +/-%.1f pp; smaller differences are indistinguishable from sampling noise.",
-			nRepeats, nTasks, total, step*100, mde*100),
+		Note: fmt.Sprintf("At %d repeat(s) x %d task(s) (%d episodes/arm), a single episode flip moves pass rate by %.1f pp and the two-sided 95%% noise floor is +/-%.1f pp; smaller differences are indistinguishable from sampling noise. The floor assumes both arms pass at %.1f%%; it is higher when an arm passes more often.",
+			nRepeats, nTasks, total, step*100, mde*100, pForSE*100),
 	}
 }

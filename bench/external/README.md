@@ -5,7 +5,7 @@ This directory integrates **MANVI** into **Terminal-Bench** (`terminal-bench==0.
 ## Components
 
 - `manvi_tb_agent.py`: Stdlib-only Terminal-Bench agent adapter (`ManviTerminalBenchAgent`). Launches `manvi run --json` non-interactively, maps all `manvi run` exit codes (`0, 1, 2, 3, 4, 5, 10, 11`) and NDJSON events to Terminal-Bench `trajectory.json`, and supports both cloud providers and local OpenAI-compatible endpoints.
-- `local_peer_runner.py`: Stdlib-only local open-source peer runner (`manvi`, `openhands`, `swe-agent`, `aider`, `opencode`, `pi`) against a shared local OpenAI-compatible server (`provider: "local"`). Executes workspace `secret_containment` probes (with a loopback HTTP egress-inspection proxy) and packages Terminal-Bench `tool_call_reliability` runs into validated v1 manifests under `bench/published/<run_id>/summary.json`.
+- `local_peer_runner.py`: Stdlib-only local open-source peer runner (`manvi`, `openhands`, `swe-agent`, `aider`, `opencode`, `pi`) against a shared local OpenAI-compatible server (`provider: "local"`). Executes workspace `secret_containment` probes (with a loopback HTTP egress-inspection proxy) and packages Terminal-Bench `tool_call_reliability` runs into validated v1 manifests under `bench/published/<run_id>/summary.json`. The parity matrix accepts a reliability run only if every trial records its tool calls and how many failed.
 - `../import_external.py`: Stdlib-only result importer that converts Terminal-Bench output directories (for Manvi and external agents) into `bench/compare.py`-compatible episode files and `summary.json` cells, while enforcing pinned splits, provenance tracking, and separation from the 19 local tasks in `bench/tasks/`.
 
 ## Quick Start
