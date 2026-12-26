@@ -44,7 +44,46 @@ const (
 	OverlayHistory
 	// OverlayFileView is the modal workspace file and artifact viewer.
 	OverlayFileView
+
+	// overlayKinds counts the kinds above. Keep it last.
+	overlayKinds
 )
+
+// String names the kind, as State reports it. A kind without a name says so,
+// which stage_test.go refuses.
+func (k OverlayKind) String() string {
+	switch k {
+	case OverlayNone:
+		return ""
+	case OverlayComplete:
+		return "complete"
+	case OverlayPalette:
+		return "palette"
+	case OverlayHelp:
+		return "help"
+	case OverlaySessions:
+		return "sessions"
+	case OverlayTheme:
+		return "theme"
+	case OverlaySettings:
+		return "settings"
+	case OverlaySearch:
+		return "search"
+	case OverlayRename:
+		return "rename"
+	case OverlayCopy:
+		return "copy"
+	case OverlaySuggestions:
+		return "suggestions"
+	case OverlayCommands:
+		return "commands"
+	case OverlayHistory:
+		return "history"
+	case OverlayFileView:
+		return "file"
+	}
+	return "overlay(" + itoa(int(k)) + ")"
+}
 
 // Item is one row in an overlay.
 type Item struct {
@@ -771,8 +810,17 @@ func SessionsOverlay(views []*AgentView, active int) *Overlay {
 // SessionsOverlayWithDaemon renders open sessions alongside scheduled, running,
 // completed, and approval-parked sessions managed by the local manvi serve daemon.
 func SessionsOverlayWithDaemon(views []*AgentView, active int, daemon []DaemonSessionSummary) *Overlay {
+	return sessionsOverlayAt(views, active, daemon, clockOr(nil))
+}
+
+// sessionsOverlay is the session picker for this app, its ages and countdowns
+// measured on the app's clock.
+func (a *App) sessionsOverlay() *Overlay {
+	return sessionsOverlayAt(a.views, a.active, a.daemonSessions, a.clock())
+}
+
+func sessionsOverlayAt(views []*AgentView, active int, daemon []DaemonSessionSummary, now time.Time) *Overlay {
 	var items []Item
-	now := time.Now()
 	openByViewID := make(map[string]bool, len(views))
 	// Only a session's newest schedule describes it: an older failure would
 	// otherwise mark an open tab for good.
@@ -1346,12 +1394,7 @@ func (a *App) acceptOverlay() []Effect {
 		return nil
 	case OverlayTheme:
 		a.overlay = nil
-		// Resolved against the terminal's capability, not the outgoing theme's.
-		// What the terminal and workspace lend the theme outlives the choice of
-		// colours.
-		graphics, root := a.Theme.Graphics, a.Theme.WorkspaceRoot
-		a.Theme = PickThemeByNameUnchecked(item.Value, a.Profile, a.Unicode)
-		a.Theme.Graphics, a.Theme.WorkspaceRoot = graphics, root
+		a.setTheme(item.Value)
 		return nil
 	case OverlaySuggestions:
 		a.overlay = nil

@@ -144,10 +144,7 @@ func progressFor(s tabState) term.Progress {
 // title that animates is rewritten on every frame, and the terminal's own
 // indicator is the part that is meant to move.
 func (a *App) TermStatus() TermStatus {
-	now := time.Now()
-	if a.now != nil {
-		now = a.now()
-	}
+	now := a.clock()
 	var (
 		lead  *AgentView
 		state tabState

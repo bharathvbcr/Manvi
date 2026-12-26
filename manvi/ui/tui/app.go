@@ -50,9 +50,20 @@ type App struct {
 	quitArmed time.Time
 	quit      bool
 
-	// now is the clock the approval card's activation gate reads. Tests move
-	// it; the runner leaves it at the wall clock.
+	// now is the one clock everything in the app reads, through clock: the
+	// approval card's activation gate, confirmations, timestamps and the ages a
+	// frame shows. The runner leaves it at the wall clock; a Stage and the tests
+	// supply their own.
 	now func() time.Time
+	// zone is where transcript timestamps are shown, or nil for the machine's
+	// own. A Stage pins it so a recording does not depend on where it was made.
+	zone *time.Location
+	// fixedPolarity makes the terminal theme dark instead of asking the
+	// environment which way the terminal leans, for a Stage, which has none.
+	fixedPolarity bool
+	// openImage opens an image named by path, or is nil to read the file. Only a
+	// Stage sets it.
+	openImage func(path string) (ui.ImageAttachment, error)
 
 	tick int
 	// emptyAt is the tick at which the screen last had no session on it, which
@@ -146,8 +157,67 @@ func NewApp(th Theme, host Host) *App {
 	// terminal would look broken with nothing to point at.
 	return &App{
 		Theme: th, Host: host, active: -1, Profile: th.Profile, Unicode: th.Unicode,
-		fx: fx.Enabled(), series: fx.NewSeries(24), now: time.Now,
+		fx: fx.Enabled(), series: fx.NewSeries(24),
 	}
+}
+
+// clock is the current time as this app sees it.
+func (a *App) clock() time.Time { return clockOr(a.now) }
+
+// clockOr reads now, or the wall clock when there is none. It is the only read
+// of the wall clock behind state and drawing, so whoever supplies now decides
+// every time the UI shows or compares.
+func clockOr(now func() time.Time) time.Time {
+	if now != nil {
+		return now()
+	}
+	return time.Now()
+}
+
+// setTheme switches palette by name and reports whether the name is known. It
+// resolves against the terminal's capability, not the outgoing theme's, and
+// what the terminal and workspace lend the theme outlives the choice of colours.
+func (a *App) setTheme(name string) bool {
+	th, ok := PickThemeByName(name, a.Profile, a.Unicode)
+	if !ok {
+		return false
+	}
+	if a.fixedPolarity && th.Name == "terminal" {
+		th = terminalThemeForPolarity(false)
+		th.Profile, th.Unicode = a.Profile, a.Unicode
+	}
+	th.Graphics, th.WorkspaceRoot = a.Theme.Graphics, a.Theme.WorkspaceRoot
+	a.Theme = th
+	return true
+}
+
+// setDraft replaces a session's composer text, the current session's when no
+// session is named.
+func (a *App) setDraft(t ActionSetDraft) {
+	v := a.viewByID(t.SessionID)
+	if v == nil && t.SessionID == "" {
+		v = a.Current()
+	}
+	if v == nil {
+		return
+	}
+	v.Focus = CtxPrompt
+	v.Prompt.SetValue(t.Text)
+	a.refreshCompletion()
+}
+
+// admit is how an action from outside reaches the app: the transcripts are
+// given the scrubber they draw through, and untrusted text is cleaned before
+// Dispatch sees it. The live loop and a Stage both enter here.
+func (a *App) admit(secrets *credentials.Scrubber, act Action) []Effect {
+	a.setSecrets(secrets)
+	if draft, ok := act.(ActionSetDraft); ok {
+		a.setDraft(draft)
+		return nil
+	}
+	return a.Dispatch(cleanAction(act, func(text string) string {
+		return ui.CleanText(secrets, text)
+	}))
 }
 
 // launchSettleTicks holds the completed Fold M ribbon briefly on screen
@@ -250,6 +320,8 @@ func (a *App) leaveCurrent() {
 func (a *App) AddSession(id, title string) *AgentView {
 	delete(a.closed, id)
 	v := NewAgentView(id, title)
+	v.now = a.clock
+	v.Scroll.zone = a.zone
 	v.Scroll.setSecrets(a.secrets)
 	if a.adaptiveWork {
 		v.Scroll.StackWork = true
@@ -298,7 +370,7 @@ func (a *App) release(v *AgentView) {
 		// looking complete is exactly the thing the rest of this harness
 		// refuses to produce.
 		v.Apply(ui.Event{
-			Kind: ui.KindNotice, At: time.Now().UTC(),
+			Kind: ui.KindNotice, At: a.clock().UTC(),
 			Text:     itoa(n) + " event(s) arrived before this session was ready and were discarded",
 			Degraded: []string{"transcript is incomplete at its start"},
 		})
@@ -474,7 +546,7 @@ func (a *App) Dispatch(act Action) []Effect {
 		a.tickMoved = a.animating()
 		// A card whose caller has gone is retired here, on the update path, in
 		// every session and not only the one on screen.
-		now := a.now()
+		now := a.clock()
 		for _, v := range a.views {
 			v.retireWithdrawn()
 			if v.scheduledState == "pending" && !v.scheduledUntil.IsZero() {
@@ -517,7 +589,7 @@ func (a *App) Dispatch(act Action) []Effect {
 				}
 			}
 		}
-		if a.notice != "" && time.Since(a.noticeAt) > 6*time.Second {
+		if a.notice != "" && a.clock().Sub(a.noticeAt) > 6*time.Second {
 			a.notice = ""
 		}
 		// Sample the throughput series the status row sparklines. The delta
@@ -601,7 +673,7 @@ func (a *App) Dispatch(act Action) []Effect {
 			if v.Status.Busy {
 				v.Status.BusyLabel = "cancelling"
 			}
-			v.Apply(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: msg})
+			v.Apply(ui.Event{Kind: ui.KindError, At: a.clock().UTC(), Text: msg})
 		}
 		return nil
 
@@ -650,13 +722,13 @@ func (a *App) Dispatch(act Action) []Effect {
 			if t.Status == StatusBlock {
 				kind = ui.KindError
 			}
-			v.Apply(ui.Event{Kind: kind, At: time.Now().UTC(), Text: t.Text})
+			v.Apply(ui.Event{Kind: kind, At: a.clock().UTC(), Text: t.Text})
 		} else if a.deferredLaunch != nil && (t.SessionID == "" || t.SessionID == a.deferredLaunch.ID) {
 			kind := ui.KindNotice
 			if t.Status == StatusBlock {
 				kind = ui.KindError
 			}
-			a.hold(a.deferredLaunch.ID, ui.Event{Kind: kind, At: time.Now().UTC(), Text: t.Text})
+			a.hold(a.deferredLaunch.ID, ui.Event{Kind: kind, At: a.clock().UTC(), Text: t.Text})
 		}
 		return nil
 
@@ -882,7 +954,7 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 	switch {
 	case t.Err != nil:
 		v.outcome = outcomeFailed
-		v.Apply(ui.Event{Kind: ui.KindError, At: time.Now().UTC(), Text: t.Err.Error()})
+		v.Apply(ui.Event{Kind: ui.KindError, At: a.clock().UTC(), Text: t.Err.Error()})
 		var refused *InputRefusedError
 		if errors.As(t.Err, &refused) {
 			v.restoreInput(refused)
@@ -892,13 +964,13 @@ func (a *App) turnEnded(t ActionTurnEnded) []Effect {
 			if ra := te.RetryAfter(); ra > transport.DefaultMaxRetryAfter {
 				dur := formatCountdownShort(ra)
 				msg := "rate limit exceeds 60s inline retry ceiling (reset in " + dur + ") — run /schedule " + dur + " continue to resume automatically via daemon"
-				v.Apply(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: msg})
+				v.Apply(ui.Event{Kind: ui.KindNotice, At: a.clock().UTC(), Text: msg})
 				a.setNotice(msg, StatusWarn)
 			}
 		}
 	case t.Canceled:
 		v.outcome = outcomeCanceled
-		v.Apply(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: "turn cancelled"})
+		v.Apply(ui.Event{Kind: ui.KindNotice, At: a.clock().UTC(), Text: "turn cancelled"})
 	default:
 		v.outcome = outcomeDone
 		v.suggestedCount = len(suggestionItems(latestAnswer(v)))
@@ -943,7 +1015,7 @@ func (a *App) applyDaemonSync(t ActionDaemonSync) {
 		}
 	}
 
-	now := a.now()
+	now := a.clock()
 	for _, v := range a.views {
 		v.Status.ScheduledCount = activeCount
 		v.Status.DaemonParkedApprovals = t.ParkedApprovals
@@ -1018,7 +1090,7 @@ func (a *App) announceScheduleEnd(s DaemonSessionSummary) {
 	}
 	a.setNotice(text, kind)
 	if v != nil {
-		v.note(ui.Event{Kind: ui.KindNotice, At: time.Now().UTC(), Text: text}, own)
+		v.note(ui.Event{Kind: ui.KindNotice, At: a.clock().UTC(), Text: text}, own)
 	}
 }
 
@@ -1060,13 +1132,14 @@ func (a *App) approvalRequested(t ActionApprovalRequest) []Effect {
 	card := NewApprovalCard(t.Request, t.Reply)
 	card.done = t.Done
 	card.unanswered = t.Unanswered
-	card.clock = func() time.Time { return a.now() }
+	card.clock = a.clock
+	card.arrived = a.clock()
 	v.PushApproval(card)
 	if a.overlay != nil && a.overlay.Kind == OverlayComplete && a.Current() == v {
 		a.overlay = nil
 	}
 	v.Apply(ui.Event{
-		Kind: ui.KindApproval, At: time.Now().UTC(),
+		Kind: ui.KindApproval, At: a.clock().UTC(),
 		Text: t.Request.Reason, Rule: t.Request.Rule, Severity: t.Request.Severity,
 		Path: t.Request.Path, Subject: t.Request.Subject, TaskID: t.Request.TaskID,
 		Grantable: t.Request.Grantable, ApprovalID: t.Request.ID,
@@ -1130,7 +1203,7 @@ func (a *App) accept() []Effect {
 						if !filepath.IsAbs(path) && a.Theme.WorkspaceRoot != "" {
 							path = filepath.Join(a.Theme.WorkspaceRoot, path)
 						}
-						if att, err := ui.LoadImageFile(path); err == nil {
+						if att, err := a.loadImage(path); err == nil {
 							att.Source = item.Value
 							v.Prompt.RemoveTrigger(o.Trigger)
 							if chip, insErr := v.Prompt.InsertImage(att); insErr != nil {
@@ -1214,7 +1287,7 @@ func (a *App) dismiss() []Effect {
 		}
 		v.PopApproval()
 		v.Apply(ui.Event{
-			Kind: ui.KindApprovalDone, At: time.Now().UTC(),
+			Kind: ui.KindApprovalDone, At: a.clock().UTC(),
 			ApprovalID: card.Request.ID, Rule: card.Request.Rule,
 			Path: card.Request.Path, Subject: card.Request.Subject, Text: decisionText(decision),
 		})
@@ -1265,7 +1338,7 @@ func (a *App) cancel() []Effect {
 			v.applyHeld()
 			v.Apply(ui.Event{
 				Kind: ui.KindNotice,
-				At:   time.Now().UTC(),
+				At:   a.clock().UTC(),
 				Text: "turn force-stopped after cancellation stalled",
 			})
 			a.setNotice("turn force-stopped — session is now idle", StatusWarn)
@@ -1335,11 +1408,11 @@ func (a *App) requestQuit() []Effect {
 			busy++
 		}
 	}
-	if !a.quitArmed.IsZero() && time.Since(a.quitArmed) < 2*time.Second {
+	if !a.quitArmed.IsZero() && a.clock().Sub(a.quitArmed) < 2*time.Second {
 		a.quit = true
 		return []Effect{EffectQuit{}}
 	}
-	a.quitArmed = time.Now()
+	a.quitArmed = a.clock()
 	if busy > 0 {
 		a.setNotice("press again to quit — "+itoa(busy)+" turn(s) still running", StatusWarn)
 	} else {
@@ -1518,7 +1591,7 @@ func (a *App) emitNoticeFor(target *AgentView, topic NoticeTopic, text string, k
 }
 
 func (a *App) setNotice(text string, kind StatusKind) {
-	a.notice, a.noticeAt, a.noticeKind = text, time.Now(), kind
+	a.notice, a.noticeAt, a.noticeKind = text, a.clock(), kind
 }
 
 // Notice is the transient message, for the runner's shortcut bar.

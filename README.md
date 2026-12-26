@@ -612,6 +612,7 @@ Full specifications live in [`docs/`](docs/README.md):
 | [Profile Workspaces & Tasks](docs/WORKBENCH.md) | Persistent repository groups, three board scopes, revision conflicts, and local work API |
 | [Computer-Use Foundations](docs/COMPUTER_USE_FOUNDATIONS.md) | Multimodal observations, image privacy, workflow compiler, native desktop protocol |
 | [Terminal UI & Events](docs/TUI_AND_EVENT_SUBSYSTEM.md) | Elm loop, tabs, themes, damage diffing, ANSI reduction |
+| [Demo Studio](docs/DEMO_STUDIO.md) | Control and record the TUI and CLI: tours, stills, video, agent-driven demos |
 | [CLI & Configuration](docs/CLI_AND_CONFIGURATION.md) | Commands, flag catalogue, mutability scopes, posture matrix |
 | [Native Tool Suite](docs/TOOLS_REFERENCE.md) | All 59 native tools in Go and Rust |
 | [Comparison](docs/COMPARISON.md) | MANVI vs SWE-agent, OpenHands, Aider, Claude Code |
