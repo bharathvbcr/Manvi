@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"debug/buildinfo"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
@@ -86,6 +88,9 @@ func (p ProbedCapabilities) Flag(capability string) (string, bool) {
 type ParameterParity struct {
 	Forwarded   []string `json:"forwarded,omitempty"`
 	Unsupported []string `json:"unsupported,omitempty"`
+	// EnforcedByProxy lists the settings the harness cannot take but the
+	// accounting proxy applied to every one of its model requests.
+	EnforcedByProxy []string `json:"enforced_by_proxy,omitempty"`
 }
 
 // DriverProbe records whether a harness driver can run on the current host.
@@ -280,6 +285,7 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 				},
 				OptionalTokens: map[string][]string{
 					"json_output": {"--format", "--output-format", "--json"},
+					"title":       {"--title"},
 					"max_steps":   {"--max-steps", "--max-turns"},
 					"temperature": {"--temperature"},
 					"top_p":       {"--top-p"},
@@ -296,6 +302,10 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 					}
 					args = append(args, "--model", model)
 				}
+				if _, ok := caps.Flag("title"); ok {
+					// Untitled, it spends a model request on naming the session.
+					args = append(args, "--title", "task")
+				}
 				var parity *ParameterParity
 				args, parity = appendProbedPeerFlags(args, req, caps, nil)
 				return append(args, "--", prompt), parity
@@ -303,7 +313,7 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 			BuildEnv: func(req EpisodeRequest) []string {
 				if baseURL := effectiveLocalBaseURL(req); baseURL != "" {
 					env := []string{"OPENAI_BASE_URL=" + baseURL}
-					if cfgJSON, err := buildOpencodeConfigContent(baseURL, req.Model); err == nil && cfgJSON != "" {
+					if cfgJSON, err := buildOpencodeConfigContent(baseURL, req.Model, req.NumCtx); err == nil && cfgJSON != "" {
 						env = append(env, "OPENCODE_CONFIG_CONTENT="+cfgJSON)
 					}
 					return env
@@ -364,8 +374,8 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 			DriverName: "swe-agent",
 			Binary:     pick(os.Getenv("MANVIBENCH_SWE_AGENT_BIN"), "sweagent"),
 			// 1.1.0 rejects --version and prints its version above any help.
-			VersionArgs:  []string{"run", "--help"},
-			NeedsGitRepo: true,
+			VersionArgs: []string{"run", "--help"},
+			AfterRun:    applySWEAgentPatch,
 			Capability: &CapabilitySpec{
 				HelpArgs: []string{"run", "--help"},
 				// 1.1.0's help shows only examples, so the other options below
@@ -534,7 +544,7 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 						"OPENAI_BASE_URL=" + baseURL,
 						"PI_OFFLINE=1",
 					}
-					if cfgDir, err := writePiLocalConfig(req.PrivateTmpDir, baseURL, req.Model, req.Temperature, req.TopP, req.Seed); err == nil && cfgDir != "" {
+					if cfgDir, err := writePiLocalConfig(req.PrivateTmpDir, baseURL, req.Model, req.Temperature, req.TopP, req.Seed, req.NumCtx); err == nil && cfgDir != "" {
 						env = append(env, "PI_CODING_AGENT_DIR="+cfgDir)
 					}
 					return env
@@ -578,6 +588,16 @@ func benchmarkStandaloneTask(task Task) *dc.Task {
 	}
 }
 
+// companionBinary finds a program `manvi` runs beside itself: the path in the
+// variable, else the one on PATH, else none.
+func companionBinary(variable, name string) string {
+	if path := strings.TrimSpace(os.Getenv(variable)); path != "" {
+		return path
+	}
+	path, _ := exec.LookPath(name)
+	return path
+}
+
 func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
 	containmentMode := devcouncil.ContainmentWorkspace
 	if req.AllowUncontained {
@@ -592,6 +612,8 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 		Flags:                    req.Flags,
 		Root:                     req.SandboxDir,
 		DevMapBin:                taskRouterDevMapBin(req),
+		GrepBin:                  companionBinary(dcgrep.BinaryEnv, "dcgrep"),
+		VerifierBin:              companionBinary("MANVI_VERIFY_BINARY", "dcverify"),
 		ExecContainment:          containmentMode,
 		ExecContainmentDenyPaths: denyPaths,
 		ExecContainmentTmpDir:    req.PrivateTmpDir,
@@ -807,7 +829,23 @@ func (d *ManviCLIDriver) Name() string            { return "manvi-cli" }
 func (d *ManviCLIDriver) ManagesOwnSandbox() bool { return true }
 
 func (d *ManviCLIDriver) Probe(ctx context.Context) DriverProbe {
-	return probeBinary(ctx, d.Binary, "manvi")
+	probe := probeBinary(ctx, d.Binary, "manvi")
+	if IsValidPinnedVersion(extractSemverTokenRe.FindString(probe.Version)) {
+		return probe
+	}
+	// A build that is not a release prints no version, but Go records its commit.
+	if info, err := buildinfo.ReadFile(probe.Binary); err == nil {
+		for _, setting := range info.Settings {
+			switch {
+			case setting.Key == "vcs.revision":
+				probe.Version = setting.Value
+			case setting.Key == "vcs.modified" && setting.Value == "true":
+				probe.Version = "uncommitted build" // no commit names its source
+				return probe
+			}
+		}
+	}
+	return probe
 }
 
 func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
@@ -815,8 +853,26 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	if err != nil {
 		return DriverOutcome{}, err
 	}
+	var proxy *accountingProxy
+	if upstream := effectiveLocalBaseURL(req); upstream != "" && !req.ForwardProviderCredentials {
+		proxy, err = startAccountingProxy(ctx, accountingProxyConfig{
+			UpstreamBaseURL: upstream,
+			MaxSteps:        req.MaxSteps,
+			Temperature:     req.Temperature,
+			Seed:            req.Seed,
+			TopP:            req.TopP,
+		})
+		if err != nil {
+			return DriverOutcome{}, fmt.Errorf("harness manvi-cli: %w", err)
+		}
+		defer func() { _ = proxy.Close() }()
+		req.BaseURL = proxy.URL()
+		req.ResolvedLocal.BaseURL = proxy.URL()
+	}
 	args := []string{"run", "--json"}
-	if req.MaxSteps > 0 {
+	// Its own limit charges a repeated or fruitless step more than one. Where the
+	// proxy counts requests, as it does for every other harness, that is the limit.
+	if req.MaxSteps > 0 && proxy == nil {
 		args = append(args, "--max-steps", fmt.Sprintf("%d", req.MaxSteps))
 	}
 	if req.Timeout > 0 {
@@ -825,12 +881,18 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	args = append(args, "-p", buildExternalPrompt(req.Task))
 
 	// Off by default: the child gets childenv.Inherit(), the same withheld
-	// environment every other child process gets.
+	// environment every other child process gets. A local endpoint's settings
+	// are not credentials.
 	env := childenv.Inherit()
 	if req.ForwardProviderCredentials {
 		env, _ = manviCLIForwardedEnv(req)
+	} else if proxy != nil {
+		env = mergeNonCredentialEnv(env, manviCLIFlagEnv(req))
 	}
 	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
+	if proxy != nil {
+		_ = proxy.Close()
+	}
 	out := newMissingDriverOutcome()
 	out.WallS = res.wallS
 	out.ExitCode = res.exitCode
@@ -843,6 +905,28 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	}
 	// Parse optional NDJSON metrics emitted by `manvi run --json`.
 	parseManviJSONEvents(res.stdout, &out)
+	if !res.timedOut && (res.exitCode == 10 || res.exitCode == 11) {
+		// The turn ended by itself; the code reports the check of its changes.
+		out.Finished = true
+		out.StopReason = "end_turn"
+	}
+	if proxy != nil {
+		parity := &ParameterParity{Forwarded: []string{"base_url", "json_output"}}
+		if req.Seed != nil {
+			parity.Forwarded = append(parity.Forwarded, "seed")
+		}
+		if req.Temperature != nil {
+			parity.Forwarded = append(parity.Forwarded, "temperature")
+		}
+		if req.TopP != nil {
+			parity.Forwarded = append(parity.Forwarded, "top_p")
+		}
+		if req.MaxSteps > 0 {
+			parity.Unsupported = []string{"max_steps"}
+		}
+		out.ParameterParity = parity
+	}
+	proxy.MergeInto(&out)
 	return out, nil
 }
 
@@ -1213,6 +1297,18 @@ func claudeDriverOptions(bin, absSandbox string, req EpisodeRequest) (codingagen
 	return opts, parity
 }
 
+// writeClaudeLocalConfig gives one episode its own Claude Code settings, which allow
+// editing files and running commands. Its preapproved mode denies whatever no rule
+// allows, and there is nobody to ask. No login is needed for a local model.
+func writeClaudeLocalConfig(privateTmpDir string) (string, error) {
+	dir := filepath.Join(privateTmpDir, "claude")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	const settings = `{"permissions":{"allow":["Bash","Edit","Write","NotebookEdit"]}}`
+	return dir, os.WriteFile(filepath.Join(dir, "settings.json"), []byte(settings), 0o600)
+}
+
 func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
 	bin, err := resolveBinary(d.Binary, "claude")
 	if err != nil {
@@ -1244,6 +1340,13 @@ func (d *ClaudeDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Driv
 		defer func() { _ = proxy.Close() }()
 		proxyURL := proxy.URL()
 		opts.BaseURL = proxyURL
+		if req.PrivateTmpDir != "" {
+			cfgDir, err := writeClaudeLocalConfig(req.PrivateTmpDir)
+			if err != nil {
+				return DriverOutcome{}, fmt.Errorf("harness claude: %w", err)
+			}
+			opts.ExtraEnv = []string{"CLAUDE_CONFIG_DIR=" + cfgDir}
+		}
 	}
 
 	started := time.Now()
@@ -1330,11 +1433,7 @@ func codexDriverOptions(bin, absSandbox string, req EpisodeRequest) (codingagent
 	if req.MaxSteps > 0 {
 		// Codex has no step limit of its own; the proxy in front of a local endpoint
 		// enforces it, and nothing does for a hosted model.
-		if baseURL != "" {
-			parity.Forwarded = append(parity.Forwarded, "max_steps")
-		} else {
-			parity.Unsupported = append(parity.Unsupported, "max_steps")
-		}
+		parity.Unsupported = append(parity.Unsupported, "max_steps")
 	}
 	if baseURL != "" {
 		parity.Forwarded = append(parity.Forwarded, "base_url")
@@ -1627,9 +1726,9 @@ type GenericCLIDriver struct {
 	Capability *CapabilitySpec
 	// probed holds what Capability found, so that a run asks once.
 	probed *ProbedCapabilities
-	// NeedsGitRepo commits the task files to a new repository in the sandbox
-	// first, for a peer that refuses to start without one.
-	NeedsGitRepo bool
+	// AfterRun, when set, finishes what the harness leaves undone in the sandbox
+	// when it is stopped early.
+	AfterRun func(ctx context.Context, req EpisodeRequest) error
 	// Unverified, when set, names why this harness's command line could not
 	// be checked against its documentation; the driver is then never
 	// available rather than run with guessed flags.
@@ -1723,16 +1822,6 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 			env = mergeNonCredentialEnv(childenv.Inherit(), extra)
 		}
 	}
-	if d.NeedsGitRepo {
-		gitDir := filepath.Join(proxyReq.SandboxDir, ".git")
-		if _, statErr := os.Stat(gitDir); os.IsNotExist(statErr) {
-			// Removed again so the grader does not count it as the agent's additions.
-			defer func() { _ = os.RemoveAll(gitDir) }()
-			if err := initSandboxGitRepo(ctx, proxyReq.SandboxDir); err != nil {
-				return DriverOutcome{}, fmt.Errorf("harness %s: %w", d.DriverName, err)
-			}
-		}
-	}
 	res := runSubprocessWithEnv(ctx, bin, args, proxyReq.SandboxDir, proxyReq.Timeout, env)
 	if proxy != nil {
 		_ = proxy.Close()
@@ -1748,6 +1837,11 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 	if res.errMsg != "" {
 		out.Errors = append(out.Errors, res.errMsg)
 	}
+	if d.AfterRun != nil {
+		if err := d.AfterRun(ctx, proxyReq); err != nil {
+			out.Errors = append(out.Errors, truncateErr(err.Error()))
+		}
+	}
 	proxy.MergeInto(&out)
 	if proxy != nil && !res.timedOut && proxy.Snapshot().Steps == 0 {
 		// It quit without one model call, typically over a flag or config key this
@@ -1759,6 +1853,33 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 	parseGenericCLIMetrics(res.stdout, res.stderr, &parsed)
 	mergeFallbackOutcome(&out, parsed)
 	return out, nil
+}
+
+// applySWEAgentPatch applies the patch SWE-agent saved but did not apply. It edits a
+// copy in a container and writes back only a patch it submitted itself, so when its
+// step limit stops it, its edits exist only in its output folder.
+func applySWEAgentPatch(ctx context.Context, req EpisodeRequest) error {
+	patches, _ := filepath.Glob(filepath.Join(req.PrivateTmpDir, "swe-agent", "*", "*.patch"))
+	if len(patches) != 1 {
+		return nil
+	}
+	if info, err := os.Stat(patches[0]); err != nil || info.Size() == 0 {
+		return nil
+	}
+	git := func(args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "git", gitHardened(args)...) //nolint:gosec // fixed git subcommands on episode sandbox
+		cmd.Dir = req.SandboxDir
+		cmd.Env = childenv.Git("GIT_TERMINAL_PROMPT=0")
+		return cmd.CombinedOutput()
+	}
+	if status, err := git("status", "--porcelain"); err != nil || len(bytes.TrimSpace(status)) > 0 {
+		return err // it applied the patch itself
+	}
+	// Compiled files the tests left behind come without the content git needs.
+	if out, err := git("apply", "--exclude=*.pyc", patches[0]); err != nil {
+		return fmt.Errorf("apply the patch it left behind: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // appendProbedPeerFlags appends probed optional telemetry, step-ceiling, and
@@ -1918,9 +2039,11 @@ func parseGenericCLIMetrics(stdout, stderr string, out *DriverOutcome) {
 					}
 				}
 			}
-		case "tool_result", "tool_execution_end", "tool_end", "tool.result", "tool_error", "observation":
+		case "tool_result", "tool_execution_end", "tool_end", "tool.result", "tool_error", "observation", "observationevent", "agenterrorevent":
 			sawEvToolResults = true
-			if isJSONToolErrorEvent(obj, evType) {
+			// OpenHands nests the result and its error flag.
+			nested, _ := obj["observation"].(map[string]any)
+			if evType == "agenterrorevent" || isJSONToolErrorEvent(obj, evType) || isJSONToolErrorEvent(nested, evType) {
 				evToolErrors++
 			}
 		}
@@ -2493,7 +2616,7 @@ func effectiveLocalBaseURL(req EpisodeRequest) string {
 // buildOpencodeConfigContent returns the JSON payload for OPENCODE_CONFIG_CONTENT
 // configuring an OpenAI-compatible "local" provider pointing at baseURL so
 // opencode-ai v1.19.6+ targets the local endpoint without a --base-url CLI flag.
-func buildOpencodeConfigContent(baseURL, model string) (string, error) {
+func buildOpencodeConfigContent(baseURL, model string, numCtx int) (string, error) {
 	url := strings.TrimSpace(baseURL)
 	if url == "" {
 		return "", nil
@@ -2502,6 +2625,11 @@ func buildOpencodeConfigContent(baseURL, model string) (string, error) {
 	modelID = strings.TrimPrefix(modelID, "local/")
 	if modelID == "" {
 		modelID = "local"
+	}
+	entry := map[string]any{"name": modelID}
+	if numCtx > 0 {
+		// Both are required once limit is present.
+		entry["limit"] = map[string]any{"context": numCtx, "output": min(numCtx/4, 32000)}
 	}
 	payload := map[string]any{
 		"$schema": "https://opencode.ai/config.json",
@@ -2514,9 +2642,7 @@ func buildOpencodeConfigContent(baseURL, model string) (string, error) {
 					"apiKey":  "local",
 				},
 				"models": map[string]any{
-					modelID: map[string]any{
-						"name": modelID,
-					},
+					modelID: entry,
 				},
 			},
 		},
@@ -2533,7 +2659,7 @@ func buildOpencodeConfigContent(baseURL, model string) (string, error) {
 // so @mariozechner/pi-coding-agent targets the local OpenAI-compatible endpoint
 // with matched sampling parameters without requiring a manual ~/.pi/agent/models.json
 // file or forwarding host keys.
-func writePiLocalConfig(privateTmpDir, baseURL, model string, temperature, topP *float64, seed *int) (string, error) {
+func writePiLocalConfig(privateTmpDir, baseURL, model string, temperature, topP *float64, seed *int, numCtx int) (string, error) {
 	root := strings.TrimSpace(privateTmpDir)
 	if root == "" {
 		return "", nil
@@ -2555,6 +2681,9 @@ func writePiLocalConfig(privateTmpDir, baseURL, model string, temperature, topP 
 	}
 	if seed != nil {
 		modelEntry["seed"] = *seed
+	}
+	if numCtx > 0 {
+		modelEntry["contextWindow"] = numCtx
 	}
 	payload := map[string]any{
 		"providers": map[string]any{

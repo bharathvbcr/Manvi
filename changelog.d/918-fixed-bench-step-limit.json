@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` counts `--max-steps` as model requests for every agent on a local endpoint, `manvi-cli` included. Manvi's own limit charges a repeated or fruitless step up to three, so it got fewer. At the limit, agents get a status they do not retry, time spent afterwards is left out, and SWE-agent's edits are kept rather than lost."
+}

@@ -1637,11 +1637,11 @@ func TestClaudeAndCodexDriverOptionsPropagationAndParity(t *testing.T) {
 	if xOpts.Temperature == nil || *xOpts.Temperature != 0.3 || xOpts.TopP == nil || *xOpts.TopP != 0.9 || xOpts.Seed == nil || *xOpts.Seed != 17 {
 		t.Errorf("Codex sampling options not propagated: temp=%v topP=%v seed=%v", xOpts.Temperature, xOpts.TopP, xOpts.Seed)
 	}
-	if !slices.Equal(xParity.Forwarded, []string{"base_url", "json_output", "max_steps"}) {
-		t.Errorf("Codex parity.Forwarded = %v, want [base_url json_output max_steps]", xParity.Forwarded)
+	if !slices.Equal(xParity.Forwarded, []string{"base_url", "json_output"}) {
+		t.Errorf("Codex parity.Forwarded = %v, want [base_url json_output]", xParity.Forwarded)
 	}
-	if !slices.Equal(xParity.Unsupported, []string{"seed", "temperature", "top_p"}) {
-		t.Errorf("Codex parity.Unsupported = %v, want [seed temperature top_p]", xParity.Unsupported)
+	if !slices.Equal(xParity.Unsupported, []string{"max_steps", "seed", "temperature", "top_p"}) {
+		t.Errorf("Codex parity.Unsupported = %v, want [max_steps seed temperature top_p]", xParity.Unsupported)
 	}
 }
 
@@ -1779,8 +1779,11 @@ func TestPeerDriverDisclosesUnsupportedParametersWhenOptionalFlagsAbsent(t *test
 	if !slices.Equal(out.ParameterParity.Forwarded, []string{"base_url"}) {
 		t.Errorf("Forwarded = %v, want [base_url]", out.ParameterParity.Forwarded)
 	}
-	if !slices.Equal(out.ParameterParity.Unsupported, []string{"json_output", "max_steps", "seed", "temperature", "top_p"}) {
-		t.Errorf("Unsupported = %v, want [json_output max_steps seed temperature top_p]", out.ParameterParity.Unsupported)
+	if !slices.Equal(out.ParameterParity.Unsupported, []string{"json_output"}) {
+		t.Errorf("Unsupported = %v, want [json_output]", out.ParameterParity.Unsupported)
+	}
+	if !slices.Equal(out.ParameterParity.EnforcedByProxy, []string{"max_steps", "seed", "temperature", "top_p"}) {
+		t.Errorf("EnforcedByProxy = %v, want [max_steps seed temperature top_p]", out.ParameterParity.EnforcedByProxy)
 	}
 	rawArgs, err := os.ReadFile(argsLog)
 	if err != nil {

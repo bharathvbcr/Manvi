@@ -163,11 +163,20 @@ credentials through their own configuration. `--forward-provider-credentials`
 (default off) is the one exception, and it applies only to the first-party
 `manvi-cli` harness: that arm then receives the selected provider's API key
 (only that provider's) and the run's `MANVI_*` model and sampling settings.
+Without the flag, `manvi-cli` still gets those settings (never a key) for a
+local endpoint.
 `aider` and `pi` never receive them, and a run that passes the flag without a
 `manvi-cli` arm is refused. The `manvi-cli` arm's protocol stamps
 `provider_credentials_forwarded` (a protocol key, so a forwarded arm never
 pools with a withheld one) and `forwarded_env_names`, the sorted variable
 names it was given (provenance only; values are never recorded).
+
+In a comparison with other agents, use `manvi-cli`: it runs the real command,
+with its own prompt, tools and end-of-turn check. The in-process `manvi` harness
+uses a short prompt of the benchmark's own and serves ablations. On a local
+endpoint `--max-steps` counts model requests for every agent except in-process
+`manvi`, whose own limit charges a repeated or fruitless step more than one.
+Every agent starts in a git repository with the task files committed.
 
 `--config` selects a harness variant: `full`, `baseline`, or a single-component
 ablation (`no-envboot`, `no-verifygate`, `no-checklist`, `no-loopbreak`,

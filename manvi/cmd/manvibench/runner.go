@@ -423,6 +423,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		if len(active) < 2 {
 			return RunResult{}, fmt.Errorf("--publish-dir requires an interleaved head-to-head run with at least 2 available harnesses (got %d)", len(active))
 		}
+		for _, d := range active {
+			if _, err := NormalizePinnedVersion(d.probe.Version, "0000000"); err != nil {
+				return RunResult{}, fmt.Errorf("--publish-dir: %s: %w", d.name, err)
+			}
+		}
 	}
 
 	if baseURL := strings.TrimSpace(cfg.BaseURL); baseURL != "" {
@@ -652,6 +657,10 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			)
 			if err != nil {
 				return RunResult{}, err
+			}
+			if strings.TrimSpace(cfg.PublishDir) != "" && payload.Row.StopReason == "start_error" {
+				// Such a run cannot be published, and a resumed one would keep the episode.
+				return RunResult{}, fmt.Errorf("%s did not start on %s, so it is not recorded: %v", harnessName, task.Meta.Name, payload.Row.Errors)
 			}
 			// An interruption looks like a failed episode, and a resumed run would keep it.
 			if err := ctx.Err(); err != nil {
@@ -1008,13 +1017,13 @@ func runOneEpisodeWithDriver(
 		return EpisodePayload{}, nil, err
 	}
 	createdBaselineGit := false
-	if gate.active || driver.Name() == "manvi" {
-		if _, statErr := os.Stat(filepath.Join(sandboxDir, ".git")); os.IsNotExist(statErr) {
-			if err := initSandboxGitRepo(ctx, sandboxDir); err != nil {
-				return EpisodePayload{}, nil, fmt.Errorf("init sandbox git baseline for %s: %w", task.Meta.Name, err)
-			}
-			createdBaselineGit = true
+	// Every agent starts in the same committed repository, as it would in use. Some
+	// see no files without one.
+	if _, statErr := os.Stat(filepath.Join(sandboxDir, ".git")); os.IsNotExist(statErr) {
+		if err := initSandboxGitRepo(ctx, sandboxDir); err != nil {
+			return EpisodePayload{}, nil, fmt.Errorf("init sandbox git baseline for %s: %w", task.Meta.Name, err)
 		}
+		createdBaselineGit = true
 	}
 
 	devmapIndexed := false
@@ -1108,6 +1117,9 @@ func runOneEpisodeWithDriver(
 	modelName := cellModel
 	if modelName == "" {
 		modelName = driverOut.Model
+	}
+	if providerName == local.Name && !driverOut.CostUSDMissing {
+		driverOut.CostUSD = 0 // a price an agent quotes for a local model is not one
 	}
 
 	row := EpisodeRow{

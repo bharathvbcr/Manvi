@@ -774,7 +774,7 @@ func TestResolvePeerCLIAllLocalPeersAndCredentialWithholding(t *testing.T) {
 
 // SWE-agent refuses a folder that is not a clean git repository with a commit, and
 // writes its trajectories to the working directory unless told otherwise.
-func TestSWEAgentGetsACommittedRepoAndKeepsItsLogsOutOfIt(t *testing.T) {
+func TestSWEAgentKeepsItsLogsOutOfTheRepo(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell-script mock binaries need POSIX /bin/sh")
 	}
@@ -791,6 +791,10 @@ func TestSWEAgentGetsACommittedRepoAndKeepsItsLogsOutOfIt(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(sandbox, "app.py"), []byte("x = 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The runner makes this commit for every agent.
+	if err := initSandboxGitRepo(context.Background(), sandbox); err != nil {
+		t.Fatal(err)
+	}
 	out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
 		Task: Task{Instruction: "Fix it"}, SandboxDir: sandbox, PrivateTmpDir: priv, Model: "m", Timeout: 10 * time.Second,
 	})
@@ -799,10 +803,6 @@ func TestSWEAgentGetsACommittedRepoAndKeepsItsLogsOutOfIt(t *testing.T) {
 	}
 	if out.ExitCode != 0 {
 		t.Fatalf("exit %d: %v", out.ExitCode, out.Errors)
-	}
-	// The grader lists what is left in the sandbox as the agent's own additions.
-	if _, err := os.Stat(filepath.Join(sandbox, ".git")); !os.IsNotExist(err) {
-		t.Errorf("the harness's own .git is left for the grader: %v", err)
 	}
 	if want := "--output_dir=" + filepath.Join(priv, "swe-agent"); !strings.Contains(out.RawOutput, want) {
 		t.Errorf("args lack %s:\n%s", want, out.RawOutput)

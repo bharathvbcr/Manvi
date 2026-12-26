@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -44,6 +45,9 @@ type PipelineConfig struct {
 	// native devcouncil registry. Empty leaves Map nil (required for devmap-off
 	// control arms).
 	DevMapBin string
+	// GrepBin and VerifierBin are the dcgrep and dcverify programs. Without them
+	// the search, listing and verification tools refuse to run.
+	GrepBin, VerifierBin string
 	// StandaloneLeaseTTL is how long the standalone task's lease lasts. Nothing
 	// renews it during an episode, so a host whose episodes can run longer than
 	// pipelineLeaseTTL sets it to cover them; a shorter or zero value means
@@ -176,6 +180,10 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 	if bin := strings.TrimSpace(cfg.DevMapBin); bin != "" {
 		mapClient = devmap.New(bin, cfg.Root)
 	}
+	var grepClient *dcgrep.Client
+	if bin := strings.TrimSpace(cfg.GrepBin); bin != "" {
+		grepClient = dcgrep.New(bin, cfg.Root)
+	}
 	storeClient := store.New("dcstore", filepath.Join(storeDir, "manvibench-store.sqlite"))
 	// The pipeline owns this client: native.Close does not close it, and an open
 	// one keeps a dcstore child alive with the database file held.
@@ -189,6 +197,8 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		Root:                      cfg.Root,
 		LeaseTTL:                  pipelineLeaseTTL,
 		Map:                       mapClient,
+		Grep:                      grepClient,
+		VerifierBinary:            cfg.VerifierBin,
 		Approver:                  cfg.Approver,
 		MCP:                       mcp.NewDisabledManager(cfg.Root, "manvibench disables MCP servers"),
 		SubagentRegistry:          agents.NewRegistry(),

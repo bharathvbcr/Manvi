@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` counts cached prompt tokens for Claude Code, OpenHands tool errors, and no price for a local model. Tool errors nobody could observe are recorded as missing, not 0. The seed reaches Claude Code's requests, and `parameter_parity` lists what the proxy applied under `enforced_by_proxy`."
+}

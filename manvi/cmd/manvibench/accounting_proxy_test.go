@@ -358,15 +358,15 @@ func TestAccountingProxyMaxStepsCapAndMissingUsagePreserved(t *testing.T) {
 		}
 	}
 
-	// Step 3 must be rejected locally with HTTP 429 and never reach upstream.
+	// Step 3 must be rejected locally with a status clients do not retry, and never reach upstream.
 	resp3, err := http.Post(proxy.URL()+"/chat/completions", "application/json", strings.NewReader(`{"model":"m","messages":[]}`))
 	if err != nil {
 		t.Fatalf("step 3: %v", err)
 	}
 	_, _ = io.ReadAll(io.LimitReader(resp3.Body, 1<<20))
 	_ = resp3.Body.Close()
-	if resp3.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("step 3 status = %d, want 429", resp3.StatusCode)
+	if resp3.StatusCode != http.StatusForbidden {
+		t.Fatalf("step 3 status = %d, want 403", resp3.StatusCode)
 	}
 	if got := upstreamLLMCalls.Load(); got != 2 {
 		t.Fatalf("upstreamLLMCalls = %d, want 2 (step 3 must be blocked)", got)
@@ -375,7 +375,11 @@ func TestAccountingProxyMaxStepsCapAndMissingUsagePreserved(t *testing.T) {
 	out := newMissingDriverOutcome()
 	out.Finished = true
 	out.StopReason = "end_turn"
+	out.WallS = 900 // what a client spends on retries after the limit
 	proxy.MergeInto(&out)
+	if out.WallS > 60 {
+		t.Errorf("WallS = %v, want the time up to the limit", out.WallS)
+	}
 	if out.Steps != 2 || out.StepsMissing {
 		t.Errorf("Steps = %d (missing=%v), want 2 (false)", out.Steps, out.StepsMissing)
 	}
@@ -656,4 +660,27 @@ fetch(base + "/v1/messages", { // the path the real Claude Code requests
 				out.PromptTokens, out.PromptTokensMissing, out.OutputTokens, out.OutputTokensMissing, out.ToolCalls, out.Steps, out.Errors)
 		}
 	})
+}
+
+// Claude Code's rows showed a twenty-eighth of the prompt tokens it really used.
+func TestAnthropicCachedPromptTokensAreCounted(t *testing.T) {
+	var res responseMetrics
+	extractUsageMap(map[string]any{"input_tokens": 80.0, "cache_read_input_tokens": 12000.0, "cache_creation_input_tokens": 20.0, "output_tokens": 5.0}, &res)
+	if res.promptTokens != 12100 {
+		t.Errorf("promptTokens = %d, want 12100", res.promptTokens)
+	}
+}
+
+// SWE-agent sends a failed tool call back as plain text. A zero would claim it had none.
+func TestToolErrorsNobodyCouldSeeAreNotRecordedAsZero(t *testing.T) {
+	out := newMissingDriverOutcome()
+	(&accountingProxy{steps: 3, toolCalls: 2}).MergeInto(&out)
+	if !out.ToolErrorsMissing {
+		t.Error("tool errors recorded as 0 though the format has no error mark")
+	}
+	out = newMissingDriverOutcome()
+	(&accountingProxy{steps: 3, toolCalls: 2, sawAnthropic: true}).MergeInto(&out)
+	if out.ToolErrorsMissing {
+		t.Error("the Anthropic format marks errors, so none is a count of 0")
+	}
 }
