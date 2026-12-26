@@ -36,10 +36,11 @@ const (
 	BudgetPoolEvidenceTaskID = "__waylode_budget_pool__"
 )
 
-const (
-	budgetPoolEvidenceVersion = 1
-	budgetPoolStoreTimeout    = 5 * time.Second
-)
+const budgetPoolEvidenceVersion = 1
+
+// budgetPoolStoreTimeout bounds one budget pool call to dc-store. It is a
+// variable so the tests can allow for a slow first start of the store.
+var budgetPoolStoreTimeout = 5 * time.Second
 
 type budgetPoolRecord struct {
 	V            uint32  `json:"v"`

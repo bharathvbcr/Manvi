@@ -8,4 +8,9 @@ import (
 )
 
 // TestMain fails the package when a test leaves a dcstore child process behind.
-func TestMain(m *testing.M) { os.Exit(storeguard.Run(m)) }
+func TestMain(m *testing.M) {
+	// Building a managed runner is often a test's first call to a fresh store,
+	// which can outlast the product's bound on a loaded Windows runner.
+	budgetPoolStoreTimeout = storeguard.CallTimeout
+	os.Exit(storeguard.Run(m))
+}
