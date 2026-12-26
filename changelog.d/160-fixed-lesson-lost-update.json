@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Two sessions that save the same lesson at the same moment both keep their entry. One could overwrite the other's without an error, because a stored entry's text was read before its revision number and could be older than it."
+}
