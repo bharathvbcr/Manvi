@@ -1866,18 +1866,12 @@ func applySWEAgentPatch(ctx context.Context, req EpisodeRequest) error {
 	if info, err := os.Stat(patches[0]); err != nil || info.Size() == 0 {
 		return nil
 	}
-	git := func(args ...string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, "git", gitHardened(args)...) //nolint:gosec // fixed git subcommands on episode sandbox
-		cmd.Dir = req.SandboxDir
-		cmd.Env = childenv.Git("GIT_TERMINAL_PROMPT=0")
-		return cmd.CombinedOutput()
-	}
-	if status, err := git("status", "--porcelain"); err != nil || len(bytes.TrimSpace(status)) > 0 {
+	if status, err := gitOutput(ctx, req.SandboxDir, "status", "--porcelain"); err != nil || status != "" {
 		return err // it applied the patch itself
 	}
 	// Compiled files the tests left behind come without the content git needs.
-	if out, err := git("apply", "--exclude=*.pyc", patches[0]); err != nil {
-		return fmt.Errorf("apply the patch it left behind: %w (%s)", err, strings.TrimSpace(string(out)))
+	if err := runGit(ctx, req.SandboxDir, "apply", "--exclude=*.pyc", patches[0]); err != nil {
+		return fmt.Errorf("apply the patch it left behind: %w", err)
 	}
 	return nil
 }
