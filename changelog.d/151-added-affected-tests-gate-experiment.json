@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "Experimental, off by default: `MANVI_EXP_AFFECTED_TESTS_GATE=1` makes the pull-request review's affected-tests check and auto-fix verification run the changed crate or package and its dependents beside DevMap's list, on a private in-memory copy of the checkout inside the bubblewrap sandbox, and never verifies a fix no test ran on. Configured required checks run through the same runner. Part of the `affected-tests-gate` study in `docs/research/`; it needs a security review before it could be adopted."
+}

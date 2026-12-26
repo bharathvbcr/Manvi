@@ -558,6 +558,40 @@ type GitBoundary struct {
 	PointerFile  bool
 }
 
+// PrivateCopyAside is where the i-th Aside directory appears. Its place in the
+// checkout is kept, because Node looks for node_modules in every parent.
+func (c *PrivateCopy) PrivateCopyAside(i int) string {
+	return filepath.Join("/tmp/manvi-aside", filepath.FromSlash(c.Aside[i]))
+}
+
+// shownAt is where a path under WorktreeRoot appears inside the sandbox, so that
+// a mask lands on what the command can read.
+func (c *PrivateCopy) shownAt(worktreeRoot, p string) string {
+	if c == nil {
+		return p
+	}
+	for i, rel := range c.Aside {
+		if rest, ok := strings.CutPrefix(p, filepath.Join(worktreeRoot, filepath.FromSlash(rel))+string(filepath.Separator)); ok {
+			return filepath.Join(c.PrivateCopyAside(i), rest)
+		}
+	}
+	return p
+}
+
+// PrivateCopy describes what stands in for WorktreeRoot inside the sandbox.
+type PrivateCopy struct {
+	// Keep lists slash-separated paths under WorktreeRoot that stay in place,
+	// read-only: dependencies and git metadata too large to copy.
+	Keep []string
+	// Aside lists directories under WorktreeRoot shown read-only at
+	// PrivateCopyAside(i) instead, for a tool that must be able to add entries
+	// to the directory itself.
+	Aside []string
+	// Hide lists absolute directories the command must not see at all, such as
+	// the place the copied files come from.
+	Hide []string
+}
+
 // WorkspaceSpec configures OS-level workspace containment for sandbox-less
 // tools and shells.
 type WorkspaceSpec struct {
@@ -569,6 +603,10 @@ type WorkspaceSpec struct {
 	// ReadOnly, when true, denies writes to WorktreeRoot and WritableRoots
 	// (only session TmpDir and stdio devices remain writable).
 	ReadOnly bool
+	// PrivateCopy, with ReadOnly under bwrap, hides WorktreeRoot behind an empty
+	// in-memory directory for the command to fill and write to. The host's
+	// WorktreeRoot stays out of reach. Other backends ignore it.
+	PrivateCopy *PrivateCopy
 	// WritableRoots lists additional directories permitted for writes when
 	// ReadOnly is false.
 	WritableRoots []string
@@ -1306,10 +1344,24 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	// asked to look at. Mount it back read-only, before the secret, git and deny
 	// overlays below so they still apply to it. /tmp itself is shared with the
 	// host and stays hidden. So does a workspace under /run, where the host keeps
-	// its sockets.
-	remountedReadOnly := spec.ReadOnly && filepath.Clean(spec.WorktreeRoot) != "/tmp" && isPathWithin(spec.WorktreeRoot, "/tmp")
+	// its sockets. A private copy replaces the workspace instead, below, so it is
+	// neither shown nor treated as read-only here.
+	remountedReadOnly := spec.ReadOnly && spec.PrivateCopy == nil && filepath.Clean(spec.WorktreeRoot) != "/tmp" && isPathWithin(spec.WorktreeRoot, "/tmp")
 	if remountedReadOnly {
 		args = append(args, "--ro-bind", spec.WorktreeRoot, spec.WorktreeRoot)
+	}
+	if spec.ReadOnly && spec.PrivateCopy != nil {
+		for _, dir := range spec.PrivateCopy.Hide {
+			args = append(args, "--tmpfs", dir)
+		}
+		args = append(args, "--tmpfs", spec.WorktreeRoot)
+		for _, rel := range spec.PrivateCopy.Keep {
+			kept := filepath.Join(spec.WorktreeRoot, filepath.FromSlash(rel))
+			args = append(args, "--ro-bind", kept, kept)
+		}
+		for i, rel := range spec.PrivateCopy.Aside {
+			args = append(args, "--ro-bind", filepath.Join(spec.WorktreeRoot, filepath.FromSlash(rel)), spec.PrivateCopy.PrivateCopyAside(i))
+		}
 	}
 	if !spec.ReadOnly {
 		bindRoots := dedupeSorted(append([]string{spec.WorktreeRoot}, spec.WritableRoots...))
@@ -1355,7 +1407,8 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 			continue
 		}
 		if info, err := os.Lstat(sdir); err == nil && info.IsDir() {
-			args = append(args, "--tmpfs", sdir, "--remount-ro", sdir)
+			shown := spec.PrivateCopy.shownAt(spec.WorktreeRoot, sdir)
+			args = append(args, "--tmpfs", shown, "--remount-ro", shown)
 			maskedSecretDirs = append(maskedSecretDirs, sdir)
 		}
 	}
@@ -1364,7 +1417,7 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 			continue
 		}
 		if info, err := os.Lstat(sfile); err == nil && !info.IsDir() {
-			args = append(args, "--ro-bind", "/dev/null", sfile)
+			args = append(args, "--ro-bind", "/dev/null", spec.PrivateCopy.shownAt(spec.WorktreeRoot, sfile))
 		}
 	}
 
