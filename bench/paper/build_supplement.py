@@ -111,6 +111,7 @@ POLICY = (
     ("bench/ci/**", "exclude", "CI offline replay cassettes and regression-gate baselines for the production agent, not part of the paper's Python harness"),
     ("bench/batching/**", "exclude", "the Manvi batch-tool A/B (its own preregistration and results), not part of the paper's harness"),
     ("bench/batching2/**", "exclude", "the Manvi batching-policy study (its own preregistration, fixtures and results), not part of the paper's harness"),
+    ("bench/tool-surface/**", "exclude", "results of the production agent's own local tool-surface change, not part of the paper's harness"),
     ("bench/results/**", "exclude", "raw run logs carry host paths; released after acceptance"),
     ("bench/paper/harness_architecture.*", "exclude", "the manuscript itself"),
     ("bench/paper/header.tex", "exclude", "manuscript typesetting"),
