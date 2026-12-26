@@ -18,7 +18,7 @@ func TestReasoningSurfacesScrubACredentialSplitByMarkup(t *testing.T) {
 	v := r.app.Current()
 	entry := v.Scroll.Entries()[0]
 
-	if line := v.liveThoughtPreviewLine(r.app.Theme).Text(); line == "" || strings.Contains(line, secret) {
+	if line := v.liveThoughtPreviewLine(r.app.Theme, 60).Text(); line == "" || strings.Contains(line, secret) {
 		t.Fatalf("live strip drew %q", line)
 	}
 	var think strings.Builder
