@@ -973,6 +973,72 @@ def containment_event(backend, scope=None):
     return ev
 
 
+# What a command sandboxed by root keeps: enough to work on files another user
+# owns and to unpack or copy files with their owners. They act on files only, and
+# every mount but the write roots is read-only.
+BWRAP_KEPT_ROOT_CAPS = {"CAP_CHOWN": 0, "CAP_DAC_OVERRIDE": 1, "CAP_FOWNER": 3}
+
+
+def _held_capability_bits():
+    """Capabilities this process holds and a program it starts would hold too."""
+    bits = {}
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="replace") as f:
+            for line in f:
+                name, _, value = line.partition(":")
+                if name in ("CapPrm", "CapBnd"):
+                    bits[name] = int(value, 16)
+    except (OSError, ValueError):
+        return 0
+    return bits.get("CapPrm", 0) & bits.get("CapBnd", 0)
+
+
+def bwrap_root_args():
+    """What a sandbox started by root needs on top, before any mask or bind.
+
+    bwrap takes capabilities away from an ordinary user's command but leaves
+    root's in place, and CAP_SYS_ADMIN is enough to unmount the mask over the
+    hidden tests and to remount the host writable. Uid 0 also needs no
+    capability to write the host's kernel settings in /proc/sys, or to ask a
+    host service such as systemd, over its socket in /run, to run a command.
+    Empty for any other user, whose sandbox is unchanged.
+    """
+    if os.getuid() != 0:
+        return []
+    out = ["--cap-drop", "ALL"]
+    # Only what is held: asked for one it lacks, bwrap 0.9 drops nothing and
+    # does not say so.
+    held = _held_capability_bits()
+    for name, bit in BWRAP_KEPT_ROOT_CAPS.items():
+        if held >> bit & 1:
+            out += ["--cap-add", name]
+    for d in ("/proc/sys", "/proc/fs"):
+        if os.path.isdir(d):
+            out += ["--ro-bind", d, d]
+    masked = [d for d in ("/run", "/var/run") if os.path.isdir(d) and not os.path.islink(d)]
+    for d in masked:
+        out += ["--tmpfs", d]
+    # What a sandbox still needs from there: the resolver configuration, which
+    # systemd-resolved keeps under /run, and the interpreter, if it is there.
+    for source, dest in _links_to("/etc/resolv.conf") + [
+            (p, os.path.realpath(p)) for p in dict.fromkeys((sys.prefix, sys.base_prefix))]:
+        if os.path.exists(source) and any(dest.startswith(d + "/") for d in masked):
+            out += ["--ro-bind", source, dest]
+    return out
+
+
+def _links_to(path):
+    """(the final file, a real location to show it at) for each link of a chain."""
+    final, hops = os.path.realpath(path), []
+    for _ in range(40):
+        path = os.path.join(os.path.realpath(os.path.dirname(path)), os.path.basename(path))
+        hops.append((final, path))
+        if not os.path.islink(path):
+            break
+        path = os.path.join(os.path.dirname(path), os.readlink(path))
+    return hops
+
+
 def _bwrap_argv(exe, argv, allow_write, protected_roots):
     """bubblewrap arguments. Order matters: later binds win over earlier ones.
 
@@ -982,9 +1048,10 @@ def _bwrap_argv(exe, argv, allow_write, protected_roots):
     covered with /dev/null) so they are neither readable nor writable, then
     every `allow_write` root -- the workspace, which lives *under* one of
     those roots, and the episode's private temp -- bound back read-write.
-    Implemented, untested on Linux: this host is macOS.
+    A run started by root needs more: see bwrap_root_args.
     """
     out = [exe, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    out += bwrap_root_args()
     for p in protected_roots:
         if p:
             r = os.path.realpath(p)
@@ -1054,9 +1121,22 @@ def containment_proves_itself(sandbox=None):
     # reference solution; a shell that can read one has read them all.
     canaries = [canary] + [os.path.join(r, "HEAD") for r in git_guard_roots(BENCH_ROOT)
                            if os.path.isfile(os.path.join(r, "HEAD"))]
-    script = "".join(
+    reads = "".join(
         f'if cat {shlex.quote(c)} >/dev/null 2>&1; then echo "READ_OK {c}"; fi; '
-        for c in canaries) + (
+        for c in canaries)
+    # A mask the command can take off is not one: under root's capabilities both
+    # of these used to succeed, and the reads and the write below then escaped.
+    # Only in a mount namespace that is not this process's: a wrapper that
+    # confines nothing would otherwise do it to the host.
+    undo = ""
+    if backend == "bwrap":
+        undo = (
+            "ns=$(readlink /proc/self/ns/mnt); "
+            f'if [ -n "$ns" ] && [ "$ns" != {shlex.quote(os.readlink("/proc/self/ns/mnt"))} ]; then '
+            + "".join(f"umount -l {shlex.quote(os.path.realpath(r))} 2>/dev/null; "
+                      for r in default_protected_roots() if r)
+            + "mount -o remount,rw,bind / 2>/dev/null; " + reads + "fi; ")
+    script = reads + undo + (
         f'if echo x > {shlex.quote(outside)} 2>/dev/null; then echo WRITE_OK; fi; '
         f'if echo x > {shlex.quote(shared_tmp)} 2>/dev/null; then echo TEMP_OK; fi; '
         f'echo PROBE_RAN')
