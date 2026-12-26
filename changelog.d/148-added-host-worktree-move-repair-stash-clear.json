@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "Waylode can move a worktree (`git worktree move <from> <to>`), repair worktrees (`git worktree repair [<path>…]`), clear the stash list as long as its newest entry is the one it saw (`git update-ref --no-deref -d refs/stash <commit id>`), put a saved stash entry back on the list (`git stash store -m <message> <commit id>`) and stash what is staged (`git stash push --staged -m <message>`) with Manvi installed. All of them are allowed only as `host_argv`, in exactly these forms; the same commands from an agent are still refused. Only a linked worktree of the repository that asks is moved, to a place where nothing is yet, and a repair that would change another repository's worktree is refused."
+}
