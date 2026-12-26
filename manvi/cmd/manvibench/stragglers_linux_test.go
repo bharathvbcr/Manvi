@@ -37,7 +37,7 @@ func TestAProcessThePeerDetachedDoesNotOutliveItsEpisode(t *testing.T) {
 		t.Fatalf("%v\n%s", err, notes)
 	}
 
-	raw, err := os.ReadFile(pidFile)
+	raw, err := os.ReadFile(pidFile) //nolint:gosec // G304: a path under t.TempDir()
 	if err != nil {
 		t.Fatalf("the peer never ran: %v", err)
 	}

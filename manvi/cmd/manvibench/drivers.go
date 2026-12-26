@@ -865,7 +865,7 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 		if err != nil {
 			return DriverOutcome{}, fmt.Errorf("harness manvi-cli: %w", err)
 		}
-		defer func() { _ = proxy.Close() }()
+		defer func() { _ = proxy.Close() }() //nolint:contextcheck // the proxy is shut down after the episode, whose context may have ended
 		req.BaseURL = proxy.URL()
 		req.ResolvedLocal.BaseURL = proxy.URL()
 	}
@@ -891,7 +891,7 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	}
 	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
 	if proxy != nil {
-		_ = proxy.Close()
+		_ = proxy.Close() //nolint:contextcheck // the proxy is shut down after the episode, whose context may have ended
 	}
 	out := newMissingDriverOutcome()
 	out.WallS = res.wallS
@@ -1863,8 +1863,9 @@ func applySWEAgentPatch(ctx context.Context, req EpisodeRequest) error {
 	if len(patches) != 1 {
 		return nil
 	}
-	if info, err := os.Stat(patches[0]); err != nil || info.Size() == 0 {
-		return nil
+	info, err := os.Stat(patches[0])
+	if err != nil || info.Size() == 0 {
+		return err
 	}
 	if status, err := gitOutput(ctx, req.SandboxDir, "status", "--porcelain"); err != nil || status != "" {
 		return err // it applied the patch itself

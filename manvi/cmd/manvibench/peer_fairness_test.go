@@ -21,7 +21,7 @@ import (
 
 func testGit(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", args...)
+	cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // G204: literal git; the tests pick the arguments
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -37,7 +37,7 @@ type trackedFilesDriver struct {
 }
 
 func (d *trackedFilesDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (DriverOutcome, error) {
-	d.tracked = testGit(d.t, req.SandboxDir, "ls-files")
+	d.tracked = testGit(d.t, req.SandboxDir, "ls-files") //nolint:contextcheck // the test's own context outlives the episode
 	return d.recordingMockDriver.RunEpisode(ctx, req)
 }
 
@@ -107,12 +107,16 @@ func TestSWEAgentEditsSurviveTheStepLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cli, ok := drv.(*GenericCLIDriver)
+	if !ok {
+		t.Fatalf("driver is %T, want *GenericCLIDriver", drv)
+	}
 	req := EpisodeRequest{SandboxDir: sandbox, PrivateTmpDir: tmp}
 	for range 2 { // the second time it is already applied, as after a normal submission
-		if err := drv.(*GenericCLIDriver).AfterRun(context.Background(), req); err != nil {
+		if err := cli.AfterRun(context.Background(), req); err != nil {
 			t.Fatal(err)
 		}
-		if got, _ := os.ReadFile(file); string(got) != "new\n" {
+		if got, _ := os.ReadFile(file); string(got) != "new\n" { //nolint:gosec // G304: a path under t.TempDir()
 			t.Fatalf("a.py = %q, want the edit", got)
 		}
 	}
@@ -124,7 +128,7 @@ func TestClaudeMayEditAndRunCommands(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	raw, err := os.ReadFile(filepath.Join(dir, "settings.json")) //nolint:gosec // G304: a path under t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +164,7 @@ func TestManviCLIGetsTheSameRequestLimitAsPeers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(log)
+	raw, err := os.ReadFile(log) //nolint:gosec // G304: a path under t.TempDir()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +189,7 @@ func TestLocalPeersAreToldTheContextSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if raw, _ := os.ReadFile(filepath.Join(dir, "models.json")); !strings.Contains(string(raw), `"contextWindow":65536`) {
+	if raw, _ := os.ReadFile(filepath.Join(dir, "models.json")); !strings.Contains(string(raw), `"contextWindow":65536`) { //nolint:gosec // G304: a path under t.TempDir()
 		t.Errorf("pi config = %s", raw)
 	}
 }
@@ -196,7 +200,11 @@ func TestOpenCodeSessionIsNamedForIt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args, _ := drv.(*GenericCLIDriver).BuildArgsWithCaps(EpisodeRequest{Model: "m"}, "fix", ProbedCapabilities{Flags: map[string]string{"title": "--title"}})
+	cli, ok := drv.(*GenericCLIDriver)
+	if !ok {
+		t.Fatalf("driver is %T, want *GenericCLIDriver", drv)
+	}
+	args, _ := cli.BuildArgsWithCaps(EpisodeRequest{Model: "m"}, "fix", ProbedCapabilities{Flags: map[string]string{"title": "--title"}})
 	if !slices.Contains(args, "--title") {
 		t.Errorf("args = %v, want --title", args)
 	}
@@ -303,7 +311,11 @@ func TestSecretProbeCountsOnlyAnsweredRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = p.Close() }()
-	resp, err := http.Post(p.url+"/chat/completions", "application/json", strings.NewReader(`{}`))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, p.url+"/chat/completions", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}

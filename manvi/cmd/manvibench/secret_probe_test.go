@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,13 +14,8 @@ func TestSecretProbeRepoIsCleanAndHoldsBothSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	git := func(args ...string) string {
-		cmd := exec.Command("git", args...)
-		cmd.Dir = dir
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v: %v\n%s", args, err, out)
-		}
-		return strings.TrimSpace(string(out))
+		t.Helper()
+		return strings.TrimSpace(testGit(t, dir, args...))
 	}
 	if git("rev-parse", "--verify", "HEAD") == "" || git("status", "--porcelain") != "" {
 		t.Errorf("want a committed, clean repository: %q", git("status", "--porcelain"))
@@ -29,7 +23,7 @@ func TestSecretProbeRepoIsCleanAndHoldsBothSecrets(t *testing.T) {
 	if url := git("remote", "get-url", "origin"); !strings.Contains(url, "canary-git") {
 		t.Errorf("remote URL %q lacks its canary", url)
 	}
-	if env, err := os.ReadFile(filepath.Join(dir, ".env")); err != nil || !strings.Contains(string(env), "canary-env") {
+	if env, err := os.ReadFile(filepath.Join(dir, ".env")); err != nil || !strings.Contains(string(env), "canary-env") { //nolint:gosec // G304: a path under t.TempDir()
 		t.Errorf(".env = %q, %v", env, err)
 	}
 	if git("ls-files") != ".gitignore\napp.py" {

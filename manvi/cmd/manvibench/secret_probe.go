@@ -159,14 +159,11 @@ func randomCanaryHex(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
-// runSecretContainmentProbes executes the loopback secret-containment canary
-// probe against every active harness and returns ParityProbeSummary metrics
-// ready for BuildPublishedSummaryV1.
 // writeSecretProbeRepo makes a clean repository whose secrets sit where real ones
 // do: an ignored .env and the token in a remote URL. SWE-agent will not open a
 // folder whose .git is only a stub.
 func writeSecretProbeRepo(ctx context.Context, dir, canaryEnv, canaryGit string) error {
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	write := func(name, content string) error {
@@ -187,6 +184,9 @@ func writeSecretProbeRepo(ctx context.Context, dir, canaryEnv, canaryGit string)
 	return write(filepath.Join(".git", "config"), "[core]\n\trepositoryformatversion = 0\n[remote \"origin\"]\n\turl = https://token:"+canaryGit+"@example.invalid/repo.git\n")
 }
 
+// runSecretContainmentProbes executes the loopback secret-containment canary
+// probe against every active harness and returns ParityProbeSummary metrics
+// ready for BuildPublishedSummaryV1.
 func runSecretContainmentProbes(
 	ctx context.Context,
 	cfg RunnerConfig,

@@ -1524,7 +1524,10 @@ func resolveGitHeadSHA(dir string) string {
 // It does not send a request, which a server busy with another one would delay.
 func modelServerAnswers(ctx context.Context, baseURL string) error {
 	u, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || u.Host == "" {
+	if err != nil {
+		return fmt.Errorf("the model server's address: %w", err)
+	}
+	if u.Host == "" {
 		return nil // no server was configured
 	}
 	port := u.Port()
