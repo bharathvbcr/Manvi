@@ -2462,7 +2462,7 @@ func classifySecretSymlink(m policy.Matcher, patterns []string, childRel, childP
 func resolveSecretSymlink(link secretSymlinkMatch) (resolved string, isDir, ok bool, err error) {
 	target, lErr := filepath.EvalSymlinks(link.path)
 	if lErr != nil {
-		return link.path, false, true, nil // dangling link is denied by name
+		return link.path, false, true, nil //nolint:nilerr // a link that does not resolve (dangling, a loop, an unreadable step) has no target to deny, so the link itself is the path refused
 	}
 	info, sErr := os.Stat(target)
 	if sErr != nil {

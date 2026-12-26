@@ -171,10 +171,19 @@
 # same); each line records the maximum. GOOS=darwin CGO_ENABLED=1 was not
 # measured: it needs a Mac and none was used. This is a ceiling raised to
 # what is there, not debt accepted: the numbers still only go down from here.
+# Lowered 2026-12-24 to what main 7457616f measures after the paydowns merged
+# since the 2026-12-18 ceiling: errcheck 210 -> 177, errorlint 30 -> 26, noctx
+# 99 -> 74, staticcheck 81 -> 76, wastedassign 11 -> 8. bodyclose 18,
+# contextcheck 73, forcetypeassert 165 and gosec 573 already sat at their
+# ceilings. Counted from golangci-lint 2.14.0's JSON report, as verify.sh
+# counts, on GOOS=linux CGO_ENABLED=0 and 1 (identical, and identical again on
+# a cold cache) and GOOS=darwin CGO_ENABLED=0 (gosec 554, noctx 68, the rest the
+# same); each line records the maximum. nilaway, whose ceiling lives in
+# verify.sh, measures 226 on linux (225 on darwin) and stays at 226.
 bodyclose 18
 contextcheck 73
-errcheck 210
-errorlint 30
+errcheck 177
+errorlint 26
 forcetypeassert 165
 # Lowered 2026-12-18/19 on b2/lint-paydown: gosec 577 -> 573 (the session store directory
 # at 0755 and geminiproxy's bare ListenAndServe). Measured by verify.sh itself, cgo off and on, on
@@ -186,7 +195,11 @@ forcetypeassert 165
 # failed the Ubuntu job by one. Do not lower this number from a darwin-only
 # recount that still includes those lines.
 gosec 573
-nilerr 6
-noctx 99
-staticcheck 81
-wastedassign 11
+# nilerr 6 -> 0 (2026-12-24): two defects fixed (gemini stripThoughtSummary,
+# readPipedPrompt), four deliberate nil returns marked //nolint:nilerr with the
+# reason. Measured 0 on GOOS=linux CGO_ENABLED=0 and 1 and GOOS=darwin
+# CGO_ENABLED=0.
+nilerr 0
+noctx 74
+staticcheck 76
+wastedassign 8
