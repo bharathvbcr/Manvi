@@ -46,13 +46,19 @@ const gitWaitDelay = 2 * time.Second
 // The childenv allowlist keeps provider keys out of their environment. The same
 // two settings are carried by bootstrap's git and, for the shell, by gitSpec.
 func runGit(ctx context.Context, dir string, limit int, args ...string) (out []byte, truncated bool, err error) {
+	// Named once: a call with no subcommand must fail, not panic while
+	// reporting that it did.
+	what := "git"
+	if len(args) > 0 {
+		what += " " + args[0]
+	}
 	// Built, not inherited: a hook or filter in the repository runs with it.
 	// Every caller places a request-supplied revision behind --end-of-options or
 	// verifies it first.
 	cmd, err := hostprogram.Git(ctx, dir, childenv.Git("GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"),
 		append([]string{"--no-pager", "-c", "core.quotepath=false", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)...)
 	if err != nil {
-		return nil, false, fmt.Errorf("git %s: %w", args[0], err)
+		return nil, false, fmt.Errorf("%s: %w", what, err)
 	}
 	// Its own process group, so cancelling kills the clean filters and other
 	// programs git started as well as git: killing git alone left a filter
@@ -92,7 +98,7 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 	case readErr != nil:
 		return nil, false, readErr
 	case waitErr != nil && !truncated:
-		return nil, false, fmt.Errorf("git %s: %w: %s", args[0], waitErr, strings.TrimSpace(stderr.String()))
+		return nil, false, fmt.Errorf("%s: %w: %s", what, waitErr, strings.TrimSpace(stderr.String()))
 	}
 	return out, truncated, nil
 }
