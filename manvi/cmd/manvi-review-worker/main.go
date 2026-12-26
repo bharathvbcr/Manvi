@@ -21,23 +21,26 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/repocache"
 	"github.com/bharathvbcr/Manvi/manvi/internal/prreview"
 	"github.com/bharathvbcr/Manvi/manvi/relayworker"
 )
 
 type workerCLIConfig struct {
-	relayURL       string
-	claimPath      string
-	completePath   string
-	workerID       string
-	pollInterval   time.Duration
-	reviewTimeout  time.Duration
-	dcredactBin    string
-	signingKeyFile string
-	mirrorRoot     string
-	cloneBaseURL   string
-	devmapBin      string
-	dcgrepBin      string
+	relayURL            string
+	claimPath           string
+	completePath        string
+	workerID            string
+	pollInterval        time.Duration
+	reviewTimeout       time.Duration
+	dcredactBin         string
+	signingKeyFile      string
+	mirrorRoot          string
+	cloneBaseURL        string
+	repoCacheURL        string
+	repoCacheRedeemPath string
+	devmapBin           string
+	dcgrepBin           string
 }
 
 func buildWorkerFromEnv(cfg workerCLIConfig, getenv func(string) string) (*relayworker.Worker, error) {
@@ -86,9 +89,21 @@ func buildWorkerFromEnv(cfg workerCLIConfig, getenv func(string) string) (*relay
 	if cloneBaseURL == "" {
 		cloneBaseURL = strings.TrimSpace(getenv("MANVI_GIT_CLONE_BASE_URL"))
 	}
+	repoCacheURL := strings.TrimSpace(cfg.repoCacheURL)
+	if repoCacheURL == "" {
+		repoCacheURL = strings.TrimSpace(getenv("MANVI_REPO_CACHE_URL"))
+	}
+	repoCacheRedeemPath := strings.TrimSpace(cfg.repoCacheRedeemPath)
+	if repoCacheRedeemPath == "" {
+		repoCacheRedeemPath = strings.TrimSpace(getenv("MANVI_REPO_CACHE_REDEEM_PATH"))
+	}
+	repoCacheWorkerSecret := strings.TrimSpace(getenv("MANVI_REPO_CACHE_WORKER_SECRET"))
 	prepareCheckout, err := relayworker.NewCheckoutPreparer(relayworker.CheckoutConfig{
-		MirrorRoot:   mirrorRoot,
-		CloneBaseURL: cloneBaseURL,
+		MirrorRoot:            mirrorRoot,
+		CloneBaseURL:          cloneBaseURL,
+		RepoCacheURL:          repoCacheURL,
+		RepoCacheRedeemPath:   repoCacheRedeemPath,
+		RepoCacheWorkerSecret: repoCacheWorkerSecret,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("configure checkout preparer: %w", err)
@@ -161,6 +176,8 @@ func run(args []string) int {
 	fs.StringVar(&cfg.signingKeyFile, "signing-key-file", os.Getenv(prreview.SigningKeyFileEnv), "Path to 0600 JSON Ed25519 signing key file for dc.ReviewRecord attestation (required, fail-closed)")
 	fs.StringVar(&cfg.mirrorRoot, "mirror-root", os.Getenv("MANVI_MIRROR_ROOT"), "Optional read-only mirror root for ephemeral git checkouts")
 	fs.StringVar(&cfg.cloneBaseURL, "git-clone-base-url", os.Getenv("MANVI_GIT_CLONE_BASE_URL"), "Unauthenticated HTTPS base URL for read-only git checkouts (default https://github.com)")
+	fs.StringVar(&cfg.repoCacheURL, "repo-cache-url", os.Getenv("MANVI_REPO_CACHE_URL"), "Optional devcouncil-repocache base URL for redeeming checkout leases (https:// or loopback http://)")
+	fs.StringVar(&cfg.repoCacheRedeemPath, "repo-cache-redeem-path", envOr("MANVI_REPO_CACHE_REDEEM_PATH", repocache.DefaultRedeemPath), "Repo-cache lease redeem endpoint path")
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("MANVI_MAP_BINARY"), "Path to devmap binary for WarmDevmapPool (default devmap)")
 	fs.StringVar(&cfg.dcgrepBin, "dcgrep-bin", os.Getenv("MANVI_GREP_BINARY"), "Path to dcgrep binary for read-only review_grep tool (default dcgrep)")
 
@@ -178,8 +195,10 @@ func run(args []string) int {
 	}
 	defer func() { _ = worker.Close() }()
 
-	// Withhold the signing key path from child processes (git, devmap, dcgrep, dcredact).
+	// Withhold the signing key path and HMAC worker secrets from child processes (git, devmap, dcgrep, dcredact).
 	_ = os.Unsetenv(prreview.SigningKeyFileEnv)
+	_ = os.Unsetenv("MANVI_REPO_CACHE_WORKER_SECRET")
+	_ = os.Unsetenv("MANVI_RELAY_WORKER_SECRET")
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

@@ -369,6 +369,9 @@ is still honoured, because naming a root is a deliberate act.
 | `MANVI_REVIEW_TIMEOUT` | Limit on one review, as a Go duration. Default `20m`. |
 | `MANVI_MIRROR_ROOT` | Read-only directory of repository mirrors to check out from. |
 | `MANVI_GIT_CLONE_BASE_URL` | HTTPS base URL to clone from, without credentials. Used when set, else `https://github.com` when no mirror root is given either. |
+| `MANVI_REPO_CACHE_URL` | `devcouncil-repocache` base URL (`--repo-cache-url`) used to redeem `checkout_lease_token` checkouts over HTTPS (or loopback HTTP in tests), without embedded credentials. A job that carries a token fails when this or `MANVI_REPO_CACHE_WORKER_SECRET` is unset; there is no fallback to a clone. The git config inside a redeemed archive is replaced before git runs in it. |
+| `MANVI_REPO_CACHE_REDEEM_PATH` | Repo-cache lease redemption endpoint path (`--repo-cache-redeem-path`). Default `/v1/repo-cache/redeem`. |
+| `MANVI_REPO_CACHE_WORKER_SECRET` | Shared HMAC secret that signs `/v1/repo-cache/redeem` requests. Environment variable only (no CLI flag) and withheld from all child processes. |
 | `DEVCOUNCIL_APP_PRIVATE_KEY_FILE` | Must be unset, like `GITHUB_TOKEN` and `GH_TOKEN`: the worker refuses to start while it could reach a GitHub credential. |
 
 **Claim check (experiment).** Off by default.
