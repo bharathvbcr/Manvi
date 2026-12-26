@@ -315,11 +315,11 @@ func TestAffectedTestsGateNotReadyNeedsTheToolsOwnWords(t *testing.T) {
 		"error: cannot update the lock file /r/Cargo.lock because --locked was passed to prevent this\n": true,
 		"error[E0308]: mismatched types\n3 |     a.expect(\"failed to get the value\");\n":               false,
 	} {
-		if got := cargoNotReady.MatchString(out); got != want {
+		if got := gatePatterns().cargoNotReady.MatchString(out); got != want {
 			t.Errorf("cargo %q: %v", out, got)
 		}
 	}
-	if !goNotReady.MatchString("a.go:2:8: mkdir /root/go/pkg/mod/cache/download/example.com: read-only file system") || goNotReady.MatchString("open out/r.txt: read-only file system") {
+	if !gatePatterns().goNotReady.MatchString("a.go:2:8: mkdir /root/go/pkg/mod/cache/download/example.com: read-only file system") || gatePatterns().goNotReady.MatchString("open out/r.txt: read-only file system") {
 		t.Error("go: a missing module is told from a test's own write")
 	}
 }

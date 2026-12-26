@@ -446,6 +446,13 @@ saves very little on these repositories.
 Designed on the tuning repositories and committed before any gate ran on a
 held-out change. It is off unless `MANVI_EXP_AFFECTED_TESTS_GATE=1`.
 
+*Changed after the measurements*, to meet the repository's startup budget, and not
+replayed: the patterns are compiled on first use, and a small matcher replaces
+`go/build` for deciding which Go files belong to the host's build. A test holds the
+matcher to `go/build`'s answer on every Go file of the standard library and of this
+module, except files that need a tool tag such as `goexperiment.x`, which it leaves
+out. The numbers above are the frozen build's.
+
 *What runs.* A changed Rust or Go file selects its crate or package and everything
 in its workspace that depends on it, read from the manifests and import lines without running
 anything, plus whatever DevMap reached. In Go this crosses into other modules of

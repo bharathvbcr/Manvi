@@ -2,14 +2,12 @@ package serve
 
 import (
 	"errors"
-	"go/build"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -314,11 +312,6 @@ type goGraph struct {
 	complete bool
 }
 
-var (
-	goModuleLine = regexp.MustCompile(`(?m)^module\s+"?([^\s"]+)`)
-	goReplace    = regexp.MustCompile(`(?m)^\s*(?:replace\s+)?\S+(?:\s+v\S+)?\s+=>\s+(\.{1,2}(?:/\S*)?)\s*(?://.*)?$`)
-)
-
 func readGoGraph(root string) *goGraph {
 	g := &goGraph{at: map[string]*goPackage{}}
 	modules := map[string]string{} // directory -> module path
@@ -352,10 +345,10 @@ func readGoGraph(root string) *goGraph {
 			if err != nil {
 				return err
 			}
-			if m := goModuleLine.FindSubmatch(mod); m != nil {
+			if m := gatePatterns().goModuleLine.FindSubmatch(mod); m != nil {
 				modules[rel] = string(m[1])
 			}
-			for _, r := range goReplace.FindAllSubmatch(mod, -1) {
+			for _, r := range gatePatterns().goReplace.FindAllSubmatch(mod, -1) {
 				linked[[2]string{rel, path.Join(rel, string(r[1]))}] = true
 			}
 			return nil
@@ -366,7 +359,11 @@ func readGoGraph(root string) *goGraph {
 		if files++; files > affectedTestsGateMaxFiles {
 			return errors.New("too many files")
 		}
-		if match, err := build.Default.MatchFile(filepath.Dir(p), d.Name()); err != nil || !match {
+		body, err := os.ReadFile(p) //nolint:gosec // inside the reviewed checkout
+		if err != nil {
+			return err
+		}
+		if match, err := goFileBuilds(d.Name(), body); err != nil || !match {
 			return err // built on another platform, or only with a tag
 		}
 		dir := path.Dir(rel)
@@ -384,7 +381,7 @@ func readGoGraph(root string) *goGraph {
 		}
 		test := strings.HasSuffix(rel, "_test.go")
 		pkg.hasTests = pkg.hasTests || test
-		f, err := parser.ParseFile(token.NewFileSet(), p, nil, parser.ImportsOnly)
+		f, err := parser.ParseFile(token.NewFileSet(), p, body, parser.ImportsOnly)
 		if err != nil {
 			return err
 		}
@@ -457,18 +454,9 @@ type cargoWorkspace struct {
 	complete bool
 }
 
-var (
-	cargoTable   = regexp.MustCompile(`^\s*\[\[?\s*([A-Za-z0-9_-](?:"[^"]*"|'[^']*'|[^\]"'])*?)\s*\]\]?\s*(?:#.*)?$`)
-	cargoKey     = regexp.MustCompile(`^\s*["']?([A-Za-z0-9_-]+)["']?\s*(?:\.\s*([A-Za-z0-9_-]+)\s*)?=`)
-	cargoRename  = regexp.MustCompile(`\bpackage\s*=\s*["']([^"']+)["']`)
-	cargoPathDep = regexp.MustCompile(`\bpath\s*=\s*["']([^"']+)["']`)
-	cargoQuoted  = regexp.MustCompile(`"([^"]*)"|'([^']*)'`)
-	cargoComment = regexp.MustCompile(`(?m)^\s*#.*$`)
-)
-
 func readManifest(root, dir string) (string, bool) {
 	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(dir), "Cargo.toml")) //nolint:gosec // inside the reviewed checkout
-	return cargoComment.ReplaceAllString(string(raw), ""), err == nil
+	return gatePatterns().cargoComment.ReplaceAllString(string(raw), ""), err == nil
 }
 
 // tables calls fn for every line of a manifest with the table it is in, and once
@@ -477,7 +465,7 @@ func tables(manifest string, fn func(table, line string)) {
 	table := ""
 	for line := range strings.Lines(manifest) {
 		line = strings.TrimRight(line, "\r\n")
-		if m := cargoTable.FindStringSubmatch(line); m != nil {
+		if m := gatePatterns().cargoTable.FindStringSubmatch(line); m != nil {
 			table, line = strings.NewReplacer(`"`, "", "'", "").Replace(m[1]), ""
 		}
 		fn(table, line)
@@ -539,10 +527,10 @@ func readCargoWorkspace(root, dir string) *cargoWorkspace {
 	open := ""
 	inherit := func(key, line string) {
 		d := inherited[key]
-		if m := cargoRename.FindStringSubmatch(line); m != nil {
+		if m := gatePatterns().cargoRename.FindStringSubmatch(line); m != nil {
 			d.name = m[1]
 		}
-		if m := cargoPathDep.FindStringSubmatch(line); m != nil {
+		if m := gatePatterns().cargoPathDep.FindStringSubmatch(line); m != nil {
 			d.dir = path.Join(dir, m[1])
 		}
 		inherited[key] = d
@@ -550,14 +538,14 @@ func readCargoWorkspace(root, dir string) *cargoWorkspace {
 	tables(top, func(table, line string) {
 		switch {
 		case table == "workspace":
-			if m := cargoKey.FindStringSubmatch(line); m != nil {
+			if m := gatePatterns().cargoKey.FindStringSubmatch(line); m != nil {
 				open = m[1]
 			}
-			for _, q := range cargoQuoted.FindAllStringSubmatch(line, -1) {
+			for _, q := range gatePatterns().cargoQuoted.FindAllStringSubmatch(line, -1) {
 				lists[open] = append(lists[open], q[1]+q[2])
 			}
 		case table == "workspace.dependencies":
-			if m := cargoKey.FindStringSubmatch(line); m != nil {
+			if m := gatePatterns().cargoKey.FindStringSubmatch(line); m != nil {
 				inherit(m[1], line)
 			}
 		case strings.HasPrefix(table, "workspace.dependencies."):
@@ -599,10 +587,10 @@ func readCargoWorkspace(root, dir string) *cargoWorkspace {
 					todo = append(todo, s.dir) // a path dependency is a member too
 				}
 			}
-			if m := cargoRename.FindStringSubmatch(line); m != nil {
+			if m := gatePatterns().cargoRename.FindStringSubmatch(line); m != nil {
 				names[m[1]] = true
 			}
-			if m := cargoPathDep.FindStringSubmatch(line); m != nil {
+			if m := gatePatterns().cargoPathDep.FindStringSubmatch(line); m != nil {
 				todo = append(todo, path.Join(d, m[1]))
 			}
 		}
@@ -613,7 +601,7 @@ func readCargoWorkspace(root, dir string) *cargoWorkspace {
 			if i := strings.LastIndex(table, "dependencies."); i >= 0 {
 				depend(table[i+len("dependencies."):], line)
 			} else if strings.HasSuffix(table, "dependencies") {
-				if m := cargoKey.FindStringSubmatch(line); m != nil {
+				if m := gatePatterns().cargoKey.FindStringSubmatch(line); m != nil {
 					depend(m[1], line)
 				}
 			}

@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -100,15 +101,33 @@ const (
 
 var (
 	errNoTestRan = errors.New("the command ran no test")
-
-	ansiCodes     = regexp.MustCompile("\x1b\\[[0-9;]*m")
-	ranCargo      = regexp.MustCompile(`(?m)^test result: ok\. [1-9]\d* passed`)
-	ranGo         = regexp.MustCompile(`(?m)^ok\s+\S+\s+[\d.]+s(?:\s+coverage: .*)?\s*$`)
-	ranPytest     = regexp.MustCompile(`(?m)\b[1-9]\d* passed\b`)
-	ranNode       = regexp.MustCompile(`(?m)^\s*Tests:?\s.*\b[1-9]\d* passed|^(?:#|ℹ) pass [1-9]`)
-	cargoNotReady = regexp.MustCompile(`(?m)^(?:error: | +)[^|\n]*(?:failed to (?:download|get|fetch|load source)|[Cc]ould not resolve host|--locked was passed|attempting to make an HTTP request, but --offline)`)
-	goNotReady    = regexp.MustCompile(`(?m)module lookup disabled|/mod/\S*: read-only file system|dial tcp|no such host`)
 )
+
+// gatePatterns compiles the gate's patterns on first use: the gate is off by
+// default, so a start of manvi must not pay for them.
+var gatePatterns = sync.OnceValue(func() *gatePatternSet {
+	return &gatePatternSet{
+		ansiCodes:     regexp.MustCompile("\x1b\\[[0-9;]*m"),
+		ranCargo:      regexp.MustCompile(`(?m)^test result: ok\. [1-9]\d* passed`),
+		ranGo:         regexp.MustCompile(`(?m)^ok\s+\S+\s+[\d.]+s(?:\s+coverage: .*)?\s*$`),
+		ranPytest:     regexp.MustCompile(`(?m)\b[1-9]\d* passed\b`),
+		ranNode:       regexp.MustCompile(`(?m)^\s*Tests:?\s.*\b[1-9]\d* passed|^(?:#|ℹ) pass [1-9]`),
+		cargoNotReady: regexp.MustCompile(`(?m)^(?:error: | +)[^|\n]*(?:failed to (?:download|get|fetch|load source)|[Cc]ould not resolve host|--locked was passed|attempting to make an HTTP request, but --offline)`),
+		goNotReady:    regexp.MustCompile(`(?m)module lookup disabled|/mod/\S*: read-only file system|dial tcp|no such host`),
+		goModuleLine:  regexp.MustCompile(`(?m)^module\s+"?([^\s"]+)`),
+		goReplace:     regexp.MustCompile(`(?m)^\s*(?:replace\s+)?\S+(?:\s+v\S+)?\s+=>\s+(\.{1,2}(?:/\S*)?)\s*(?://.*)?$`),
+		cargoTable:    regexp.MustCompile(`^\s*\[\[?\s*([A-Za-z0-9_-](?:"[^"]*"|'[^']*'|[^\]"'])*?)\s*\]\]?\s*(?:#.*)?$`),
+		cargoKey:      regexp.MustCompile(`^\s*["']?([A-Za-z0-9_-]+)["']?\s*(?:\.\s*([A-Za-z0-9_-]+)\s*)?=`),
+		cargoRename:   regexp.MustCompile(`\bpackage\s*=\s*["']([^"']+)["']`),
+		cargoPathDep:  regexp.MustCompile(`\bpath\s*=\s*["']([^"']+)["']`),
+		cargoQuoted:   regexp.MustCompile(`"([^"]*)"|'([^']*)'`),
+		cargoComment:  regexp.MustCompile(`(?m)^\s*#.*$`),
+	}
+})
+
+type gatePatternSet struct {
+	ansiCodes, ranCargo, ranGo, ranPytest, ranNode, cargoNotReady, goNotReady, goModuleLine, goReplace, cargoTable, cargoKey, cargoRename, cargoPathDep, cargoQuoted, cargoComment *regexp.Regexp
+}
 
 // runsTests reports whether a command is a test runner's. A required check may
 // be any other program, whose exit status is all there is to read.
@@ -126,16 +145,16 @@ func runsTests(program string, argv []string) bool {
 
 // testsRan reports whether the output of a command that exited 0 shows a test.
 func testsRan(program, output string) bool {
-	output = ansiCodes.ReplaceAllString(output, "")
+	output = gatePatterns().ansiCodes.ReplaceAllString(output, "")
 	switch program {
 	case "cargo":
-		return ranCargo.MatchString(output)
+		return gatePatterns().ranCargo.MatchString(output)
 	case "go":
-		return ranGo.MatchString(output)
+		return gatePatterns().ranGo.MatchString(output)
 	case "pytest":
-		return ranPytest.MatchString(output)
+		return gatePatterns().ranPytest.MatchString(output)
 	}
-	return ranNode.MatchString(output)
+	return gatePatterns().ranNode.MatchString(output)
 }
 
 // affectedTestsGateRunner runs a command on root's files, shown at the path at,
@@ -244,9 +263,9 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 			res.ExitCode, res.Err = -1, fmt.Errorf("the tests could not be started: %s", res.Output)
 		case program == "pytest" && res.ExitCode == 5: // pytest's own status for "no tests collected"
 			res.ExitCode, res.Err = -1, errNoTestRan
-		case program == "go" && res.ExitCode == 1 && goNotReady.MatchString(output) && !strings.Contains(output, "--- FAIL"):
+		case program == "go" && res.ExitCode == 1 && gatePatterns().goNotReady.MatchString(output) && !strings.Contains(output, "--- FAIL"):
 			res.ExitCode, res.Err = -1, errors.New("a module's dependencies are not installed, and the sandbox has no network")
-		case program == "cargo" && res.ExitCode == 101 && cargoNotReady.MatchString(output) && !strings.Contains(output, "test result: "):
+		case program == "cargo" && res.ExitCode == 101 && gatePatterns().cargoNotReady.MatchString(output) && !strings.Contains(output, "test result: "):
 			res.ExitCode, res.Err = -1, errors.New("the dependencies are not installed or not locked, and the sandbox has no network")
 		case res.ExitCode == 0 && err == nil && runsTests(program, argv) && !testsRan(program, output):
 			res.ExitCode, res.Err = -1, errNoTestRan
