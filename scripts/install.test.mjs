@@ -66,13 +66,13 @@ echo '{"component":"dcstore","version":"0.2.5","schema_version":"${schemaVersion
 }
 
 const DEVMAP_VERSION_LINE =
-  "0.9.0 (store schema 39, code graph schema 5, extract schema 7, stack lease format 1, resolution reuse epoch 2, build test)";
+  "0.9.0 (store schema 45, code graph schema 5, extract schema 7, stack lease format 1, resolution reuse epoch 2, build test)";
 
-function makeFakeDevmap(filePath, schema = 39) {
+function makeFakeDevmap(filePath, schema = 45) {
   writeExecutable(
     filePath,
     `#!/bin/sh
-echo "${DEVMAP_VERSION_LINE.replace("schema 39", `schema ${schema}`)}"
+echo "${DEVMAP_VERSION_LINE.replace("schema 45", `schema ${schema}`)}"
 `,
   );
 }
@@ -342,7 +342,7 @@ chmod +x "$out/bin/dcstore"
       const res = runInstall(["--prefix", fx.prefix], { homeDir: fx.homeDir, fakeBinDir: fx.fakeBinDir });
       assert.notEqual(res.status, 0);
       assert.match(res.stderr, /schema parity mismatch for staged devmap/);
-      assert.match(res.stderr, /expected: devmap store schema=39/);
+      assert.match(res.stderr, /expected: devmap store schema=45/);
       assert.equal(readlinkSync(path.join(fx.prefix, "current")), "releases/prev-release");
     } finally {
       rmSync(fx.tmp, { recursive: true, force: true });
@@ -400,7 +400,7 @@ for b in dcverify dcgrep dcredact; do
   printf '#!/bin/sh\necho ok\n' > "$out/bin/$b"
   chmod +x "$out/bin/$b"
 done
-printf '#!/bin/sh\necho "0.9.0 (store schema 39, build test)"\n' > "$out/bin/devmap"
+printf '#!/bin/sh\necho "0.9.0 (store schema 45, build test)"\n' > "$out/bin/devmap"
 chmod +x "$out/bin/devmap"
 cat > "$out/bin/dcstore" <<'DCEOF'
 #!/bin/sh
@@ -488,7 +488,7 @@ sleep 3
             version: "0.2.3",
             commit: PINNED_DEVCOUNCIL_COMMIT,
             schemas: {
-              devmap_store: { current_schema_version: 39, min_reader_schema_version: 30 },
+              devmap_store: { current_schema_version: 45, min_reader_schema_version: 30 },
               dc_store: { schema_version: 11, workbench_schema: 17 },
             },
           },
@@ -540,7 +540,7 @@ for b in dcverify dcgrep dcredact; do
   printf '#!/bin/sh\necho ok\n' > "$out/bin/$b"
   chmod +x "$out/bin/$b"
 done
-printf '#!/bin/sh\necho "0.9.0 (store schema 39, build test)"\n' > "$out/bin/devmap"
+printf '#!/bin/sh\necho "0.9.0 (store schema 45, build test)"\n' > "$out/bin/devmap"
 chmod +x "$out/bin/devmap"
 cat > "$out/bin/dcstore" <<'DCEOF'
 #!/bin/sh

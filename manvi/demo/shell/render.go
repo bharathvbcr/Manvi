@@ -257,12 +257,17 @@ func sgr(params string, style *render.Style, base render.Style) {
 	if strings.Trim(params, "0123456789;:") != "" {
 		return
 	}
-	fields := strings.FieldsFunc(strings.ReplaceAll(strings.ReplaceAll(params, ";;", ";0;"), ":", ";"), func(r rune) bool { return r == ';' })
-	if len(fields) > maxParams {
-		return
+	// An empty parameter is 0, wherever it stands. An empty colon part is not: it
+	// is the colour space 38:2::r:g:b leaves out.
+	var fields []string
+	for param := range strings.SplitSeq(params, ";") {
+		parts := strings.FieldsFunc(param, func(r rune) bool { return r == ':' })
+		if len(parts) == 0 {
+			parts = []string{"0"}
+		}
+		fields = append(fields, parts...)
 	}
-	if len(fields) == 0 {
-		*style = base
+	if len(fields) > maxParams {
 		return
 	}
 	codes := make([]int, len(fields))

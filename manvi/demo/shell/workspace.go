@@ -103,6 +103,35 @@ func (w *Workspace) Close() error {
 	return nil
 }
 
+// linkProgram makes path runnable as at. Windows refuses a symbolic link to a
+// person without the privilege, so there a hard link is tried next, and a copy
+// when that fails too, as it does across volumes.
+func linkProgram(path, at string) error {
+	err := os.Symlink(path, at)
+	if err == nil || runtime.GOOS != "windows" {
+		return err
+	}
+	if os.Link(path, at) == nil {
+		return nil
+	}
+	return copyProgram(path, at)
+}
+
+// copyProgram copies the program at path to at, which must not exist.
+func copyProgram(path, at string) error {
+	in, err := os.Open(path) //nolint:gosec // the companion the host's resolver chose
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(at, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700) //nolint:gosec // a program in the private workspace
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(out, in)
+	return errors.Join(err, out.Close())
+}
+
 func (w *Workspace) prepare(ctx context.Context, git string, find Finder) error {
 	home, tmp, bin := filepath.Join(w.root, "home"), filepath.Join(w.root, "tmp"), filepath.Join(w.root, "bin")
 	for _, dir := range []string{w.repo, home, tmp, bin, filepath.Join(w.repo, ".devcouncil", "graph")} {
@@ -124,7 +153,7 @@ func (w *Workspace) prepare(ctx context.Context, git string, find Finder) error 
 		}
 		// A link, so that the child's PATH need not name a real directory,
 		// which would hold much else.
-		if err := os.Symlink(path, filepath.Join(bin, exeName(name))); err != nil {
+		if err := linkProgram(path, filepath.Join(bin, exeName(name))); err != nil {
 			return fmt.Errorf("linking %s into the demo workspace: %w", name, err)
 		}
 		w.found[name] = true

@@ -340,6 +340,38 @@ func TestSGRSetsStyle(t *testing.T) {
 	}
 }
 
+// An empty parameter means 0 wherever it stands, and an empty colon part does
+// not.
+func TestSGRReadsAnEmptyParameterAsZero(t *testing.T) {
+	theme := tui.Dark()
+	base := render.Style{Fg: theme.Fg, Bg: theme.Bg}
+	for in, want := range map[string]render.Style{
+		"\x1b[1mA\x1b[;31mB":   base.Foreground(render.ANSI(1)),
+		"\x1b[1;mAB":           base,
+		"\x1b[31mA\x1b[1;;4mB": base.With(render.Underline),
+		"\x1b[38;2;;;5mAB":     base.Foreground(render.RGB(0, 0, 5)),
+		"\x1b[38:2::1:2:3mAB":  base.Foreground(render.RGB(1, 2, 3)),
+	} {
+		b, _ := draw(in)
+		if got := b.Cell(1, 1).Style; b.Cell(1, 1).R != 'B' || !got.Equal(want) {
+			t.Errorf("%q: %q has style %+v, want %+v", in, b.Cell(1, 1).R, got, want)
+		}
+	}
+}
+
+func TestACopiedProgramRunsAndNeverReplacesAFile(t *testing.T) {
+	at := filepath.Join(t.TempDir(), exeName("copy"))
+	if err := copyProgram(manvi, at); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.CommandContext(t.Context(), at, "version").CombinedOutput(); err != nil {
+		t.Fatalf("the copy does not run: %v\n%s", err, out)
+	}
+	if err := copyProgram(manvi, at); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("copying over an existing file: %v", err)
+	}
+}
+
 func TestHostileSequencesAreDropped(t *testing.T) {
 	for name, c := range map[string]struct{ in, want string }{
 		"cursor and clear": {"a\x1b[2J\x1b[10;10Hb\x1b[?1049hc", "abc"},
