@@ -304,8 +304,9 @@ func (w *PooledDevmap) lease(ctx context.Context) (*mapclient.Client, func()) {
 	var canon string
 	var id rootIdent
 	var usable bool
-	program, judged := w.client.Binary, true
+	program := w.client.Binary
 	if stale {
+		var judged bool
 		canon, id, usable = resolveRoot(w.root)
 		program, judged = p.program(ctx, canon)
 		usable = usable && judged
