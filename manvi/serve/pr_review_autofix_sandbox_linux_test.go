@@ -2,7 +2,6 @@ package serve
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -10,6 +9,27 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
+
+// installPytestStandIn puts a pytest on PATH that needs nothing installed, so
+// this test runs everywhere. It exits as pytest does: 4 when the test file is
+// not there, 1 when the test fails. It is not under /tmp, which the sandbox hides.
+func installPytestStandIn(t *testing.T) {
+	t.Helper()
+	bin, err := os.MkdirTemp("/var/tmp", "manvi-pytest-*") //nolint:usetesting // see above
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(bin) })
+	const script = `#!/bin/sh
+for file; do :; done
+[ -f "$file" ] || exit 4
+grep -q "return 42" calc.py || exit 1
+`
+	if err := os.WriteFile(filepath.Join(bin, "pytest"), []byte(script), 0o700); err != nil { //nolint:gosec // G306: a program has to be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
 
 // An auto-fix is tested in a git worktree under the temporary directory, in the
 // real sandbox. That sandbox has a private /tmp, which used to hide the
@@ -19,9 +39,7 @@ func TestAutoFixTestsRunAgainstTheFixInTheSandbox(t *testing.T) {
 	if probe := sandbox.ProbeHostContainment(t.Context()); probe.Backend != sandbox.ContainmentBackendBwrap {
 		t.Skipf("bubblewrap cannot run here (backend %s): %v", probe.Backend, probe.PrimaryErr)
 	}
-	if err := exec.CommandContext(t.Context(), "python3", "-m", "pytest", "--version").Run(); err != nil {
-		t.Skipf("pytest is not installed: %v", err)
-	}
+	installPytestStandIn(t)
 	repoDir, _, _, _ := makeTestGitRepo(t)
 	for name, body := range map[string]string{
 		"pytest.ini":   "[pytest]\n",

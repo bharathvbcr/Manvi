@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -15,9 +14,6 @@ import (
 // one secret file. /tmp is named rather than t.TempDir(), which follows TMPDIR.
 func readOnlyRootUnderTmp(t *testing.T) string {
 	t.Helper()
-	if runtime.GOOS != "linux" {
-		t.Skip("bubblewrap arguments for /tmp are only meaningful on linux")
-	}
 	dir, err := os.MkdirTemp("/tmp", "manvi-ro-root-*") //nolint:usetesting // the case under test is a workspace under /tmp whatever TMPDIR says
 	if err != nil {
 		t.Fatal(err)
@@ -73,9 +69,6 @@ func TestBwrapReadOnlyWorkspaceUnderTmpIsMountedReadOnly(t *testing.T) {
 // Only a workspace strictly inside /tmp is mounted: naming the shared /tmp
 // itself must not hand the host's /tmp to the sandbox.
 func TestBwrapReadOnlySharedTmpStaysPrivate(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("linux only")
-	}
 	args, err := BuildBwrapArgs(WorkspaceSpec{WorktreeRoot: "/tmp", ReadOnly: true, EgressMode: EgressDenyAll})
 	if err != nil {
 		t.Fatal(err)
