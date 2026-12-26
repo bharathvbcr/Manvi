@@ -2,14 +2,11 @@ package serve
 
 import (
 	"errors"
-	"go/parser"
-	"go/token"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/testplan"
@@ -381,12 +378,11 @@ func readGoGraph(root string) *goGraph {
 		}
 		test := strings.HasSuffix(rel, "_test.go")
 		pkg.hasTests = pkg.hasTests || test
-		f, err := parser.ParseFile(token.NewFileSet(), p, body, parser.ImportsOnly)
+		names, err := goFileImports(body)
 		if err != nil {
 			return err
 		}
-		for _, imp := range f.Imports {
-			name, _ := strconv.Unquote(imp.Path.Value)
+		for _, name := range names {
 			uses = append(uses, use{pkg, name, test})
 		}
 		return nil
