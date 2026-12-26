@@ -133,6 +133,8 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that verify the attestation in their own code: include `review_kind`, `prior_record_signature`, `chain_depth` and `carried_findings` in the signed bytes when they are present.
   - Migration: Hosts that treat every attestation with `incremental_from_sha` as partial: one that also has `chain_depth` rests on the signed review of that commit. Treating it as partial stays safe.
   - Migration: Hosts that send `prior_review`: send the three parts as the earlier result gave them, from the same Manvi version. A member this version does not know is a bad request, as for any other parameter.
+- [waylode, jarvis, cli, serve] The DevCouncil pin moves to a build with DevMap store schema 47, extraction schema 155 and resolution epoch 47. `manvi doctor` reports an older `devmap` as incompatible.
+  - Migration: Reinstall `devmap` and the other DevCouncil tools from the pinned commit, then rebuild each repository index with `devmap build --manifest`.
 
 ### Added
 
