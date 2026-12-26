@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/budget"
 )
@@ -204,17 +203,20 @@ func knownCost(n int64, known bool) *int64 {
 }
 
 // prReviewSizer is what fitPRReview fits a review to. over is how far one
-// reviewer request's reservation exceeds what that reviewer may use (zero or
-// less fits), and false when the request cannot be sized; refuse is the
-// error when even the smallest useful diff does not fit, given the overshoot
-// of that diff and of the whole one.
+// reviewer's requests, at that many steps, exceed what the reviewer may use
+// (zero or less fits), and false when the request cannot be sized; refuse is
+// the error when even the smallest useful diff does not fit, given the
+// overshoot of that diff and of the whole one. stepsCost is true when fewer
+// steps make a review smaller, so the step allowance is worth lowering.
 type prReviewSizer struct {
-	over   func(llm.Request) (int64, bool)
-	refuse func(leastOver, fullOver int64) *Error
+	over      func(r llm.Request, steps int) (int64, bool)
+	refuse    func(leastOver, fullOver int64) *Error
+	stepsCost bool
 }
 
-// fitPRReviewToBudget cuts the diff until every reviewer's reservation fits
-// its equal share of what the ceiling has left. The share assumes each
+// fitPRReviewToBudget lowers each reviewer's step allowance, and then cuts the
+// diff, until every reviewer's reservation fits its equal share of what the
+// ceiling has left. The share assumes each
 // reviewer spends its whole reservation, so no reviewer can be refused for
 // the spend of the ones before it. The ledger still enforces the ceiling on
 // every call; this only decides, before any is made, how much diff the
@@ -223,46 +225,44 @@ type prReviewSizer struct {
 // Without a price table for a reviewer's model nothing can be sized, and the
 // scope is returned as it is for the ledger to judge, as before.
 func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget.Ledger, provider *budget.Provider, ceiling int64,
-	maxSteps int, personas []PRReviewPersona, allowances []PRReviewerAllowance, rubric prResolvedRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report,
-	pctx prContextView, intent, root string) (prDiffScope, prContextView, *Error) {
-	if maxSteps <= 0 {
-		maxSteps = 1
-	}
+	steps prReviewerSteps, personas []PRReviewPersona, allowances []PRReviewerAllowance, prompt prReviewPrompt,
+	scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, prReviewerSteps, *Error) {
 	snap, err := ledger.Snapshot(ctx)
 	if err != nil {
-		return scope, pctx, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger: %v", err)}
+		return scope, pctx, steps, &Error{Code: ErrInternal, Message: fmt.Sprintf("read budget ledger: %v", err)}
 	}
 	// In-flight reservations count against the ceiling, as in
 	// fitOneCallAllowance.
 	available := ceiling - snap.CommittedNanoUSD()
 	n := int64(len(personas))
 	share := available / n
-	steps := int64(maxSteps)
 	sizer := prReviewSizer{
-		over: func(r llm.Request) (int64, bool) {
+		stepsCost: true,
+		over: func(r llm.Request, granted int) (int64, bool) {
 			reserve, err := provider.Estimate(r)
 			if err != nil {
 				return 0, false
 			}
-			// Size each reviewer's reservation for up to maxSteps agent.Loop steps.
+			// Size each reviewer's reservation for every agent.Loop step it
+			// may take.
 			var totalReserve int64
-			if reserve > 0 && steps > math.MaxInt64/reserve {
+			if n := int64(granted); reserve > 0 && n > math.MaxInt64/reserve {
 				totalReserve = math.MaxInt64
 			} else {
-				totalReserve = reserve * steps
+				totalReserve = reserve * n
 			}
 			return totalReserve - share, true
 		},
 		refuse: func(leastOver, fullOver int64) *Error {
 			least, full := leastOver+share, fullOver+share
 			return &Error{Code: ErrBudgetExceeded, Message: fmt.Sprintf(
-				"budget ceiling %d nano-USD leaves %d for %d reviewer(s) (up to %d step(s) each), %d each; a review of the smallest useful diff (%d bytes) needs about %d each, "+
+				"budget ceiling %d nano-USD leaves %d for %d reviewer(s) (at least %d step(s) each), %d each; a review of the smallest useful diff (%d bytes) needs about %d each, "+
 					"and the whole diff needs about %d each (%d in total), with every default output allowance lowered to %d tokens or its model's limit "+
 					"and DevMap's clones, outlines and call-graph slices left out",
-				ceiling, max(available, 0), n, maxSteps, max(share, 0), minPRReviewFitDiffBytes, least, full, full*n, minPRReviewOutputTokens)}
+				ceiling, max(available, 0), n, steps.floor(), max(share, 0), minPRReviewFitDiffBytes, least, full, full*n, minPRReviewOutputTokens)}
 		},
 	}
-	return m.fitPRReview(sizer, personas, allowances, rubric, params, scope, gate, pctx, intent)
+	return m.fitPRReview(sizer, steps, personas, allowances, prompt, scope, pctx)
 }
 
 // prReviewPromptTokens is a conservative token count for a request's prompt:
@@ -297,8 +297,8 @@ func prReviewEffectiveWindow(window int64) int64 {
 // output allowance must fit the window, cut the same way a budget cuts it. A
 // model whose window is not known is refused rather than sent an unbounded
 // payload.
-func (m *PRReviewModule) fitPRReviewToContextWindow(provider llm.Provider, personas []PRReviewPersona, allowances []PRReviewerAllowance,
-	rubric prResolvedRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
+func (m *PRReviewModule) fitPRReviewToContextWindow(provider llm.Provider, steps prReviewerSteps, personas []PRReviewPersona, allowances []PRReviewerAllowance,
+	prompt prReviewPrompt, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, *Error) {
 	windows := make(map[string]int64, len(personas))
 	for _, p := range personas {
 		c, ok := provider.Capability(p.Model)
@@ -308,14 +308,14 @@ func (m *PRReviewModule) fitPRReviewToContextWindow(provider llm.Provider, perso
 		}
 		windows[p.Model] = prReviewEffectiveWindow(int64(c.ContextWindow))
 	}
-	return m.fitPRReviewToWindowMap(windows, personas, allowances, rubric, params, scope, gate, pctx, intent)
+	return m.fitPRReviewToWindowMap(windows, steps, personas, allowances, prompt, scope, pctx)
 }
 
 // fitPRReviewToKnownContextWindows enforces ContextWindow bounds for metered
 // providers whose models declare a positive ContextWindow. Models without a
 // declared window are left unconstrained so budget-only stubs remain valid.
-func (m *PRReviewModule) fitPRReviewToKnownContextWindows(provider llm.Provider, personas []PRReviewPersona, allowances []PRReviewerAllowance,
-	rubric prResolvedRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
+func (m *PRReviewModule) fitPRReviewToKnownContextWindows(provider llm.Provider, steps prReviewerSteps, personas []PRReviewPersona, allowances []PRReviewerAllowance,
+	prompt prReviewPrompt, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, *Error) {
 	windows := make(map[string]int64, len(personas))
 	for _, p := range personas {
 		if c, ok := provider.Capability(p.Model); ok && c.ContextWindow > 0 {
@@ -325,13 +325,13 @@ func (m *PRReviewModule) fitPRReviewToKnownContextWindows(provider llm.Provider,
 	if len(windows) == 0 {
 		return scope, pctx, nil
 	}
-	return m.fitPRReviewToWindowMap(windows, personas, allowances, rubric, params, scope, gate, pctx, intent)
+	return m.fitPRReviewToWindowMap(windows, steps, personas, allowances, prompt, scope, pctx)
 }
 
-func (m *PRReviewModule) fitPRReviewToWindowMap(windows map[string]int64, personas []PRReviewPersona, allowances []PRReviewerAllowance,
-	rubric prResolvedRubric, params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
+func (m *PRReviewModule) fitPRReviewToWindowMap(windows map[string]int64, steps prReviewerSteps, personas []PRReviewPersona, allowances []PRReviewerAllowance,
+	prompt prReviewPrompt, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, *Error) {
 	sizer := prReviewSizer{
-		over: func(r llm.Request) (int64, bool) {
+		over: func(r llm.Request, _ int) (int64, bool) {
 			window, ok := windows[r.Model]
 			if !ok {
 				return 0, true
@@ -344,23 +344,25 @@ func (m *PRReviewModule) fitPRReviewToWindowMap(windows map[string]int64, person
 				minPRReviewFitDiffBytes, leastOver, fullOver, minPRReviewOutputTokens)
 		},
 	}
-	return m.fitPRReview(sizer, personas, allowances, rubric, params, scope, gate, pctx, intent)
+	scope, pctx, _, fitErr := m.fitPRReview(sizer, steps, personas, allowances, prompt, scope, pctx)
+	return scope, pctx, fitErr
 }
 
 // fitPRReview cuts the diff until every reviewer's request fits sizer. A
 // request that cannot be sized leaves the scope as it is.
-func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, personas []PRReviewPersona, allowances []PRReviewerAllowance, rubric prResolvedRubric,
-	params PRReviewParams, scope prDiffScope, gate prgate.Report, pctx prContextView, intent string) (prDiffScope, prContextView, *Error) {
+func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, steps prReviewerSteps, personas []PRReviewPersona, allowances []PRReviewerAllowance,
+	prompt prReviewPrompt, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, prReviewerSteps, *Error) {
 	if k := len(scope.Slices); k > 0 {
 		pctx.report.Slices = &PRDevMapContextPart{Status: PRDevMapImpactUsed, Files: k, Items: PRImpactCount{Shown: k, Total: k}}
 	}
 
-	// worst is the largest overshoot any reviewer's request would make.
+	// worst is the largest overshoot any reviewer's request would make, at the
+	// step allowance in steps.
 	worst := func(s prDiffScope, c prContextView) (int64, bool) {
 		var w int64
 		first := true
 		for _, p := range personas {
-			o, ok := sizer.over(prReviewRequest(p, buildIsolatedPersonaPrompt(p, rubric, params, s, gate, c, intent)))
+			o, ok := sizer.over(prReviewRequest(p, prompt(p, s, c, steps)), steps.granted)
 			if !ok {
 				return 0, false
 			}
@@ -372,7 +374,7 @@ func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, personas []PRReviewPer
 	}
 	full, sized := worst(scope, pctx)
 	if !sized || full <= 0 {
-		return scope, pctx, nil
+		return scope, pctx, steps, nil
 	}
 	// A default allowance is the model's whole output limit; lowering it
 	// costs a reasoning reviewer headroom, cutting the diff costs it the code.
@@ -396,8 +398,35 @@ func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, personas []PRReviewPer
 		w, ok := worst(s, c)
 		return ok && w <= 0
 	}
-	if fitsWhole(scope, pctx) {
-		return scope, pctx, nil
+	// Steps go before the context and the diff: a step a reviewer may never
+	// use reserves as much as the one that reads the whole prompt. Only as
+	// many are given up as the review needs, and the floor is tried first, so
+	// a review that cannot fit is known at once.
+	fitsAtSomeStep := func(s prDiffScope, c prContextView) bool {
+		if !sizer.stepsCost {
+			return fitsWhole(s, c)
+		}
+		steps.granted = steps.asked
+		if fitsWhole(s, c) {
+			return true
+		}
+		floor := steps.floor()
+		if floor == steps.asked {
+			return false
+		}
+		steps.granted = floor
+		if !fitsWhole(s, c) {
+			return false
+		}
+		for steps.granted = steps.asked - 1; steps.granted > floor; steps.granted-- {
+			if fitsWhole(s, c) {
+				return true
+			}
+		}
+		return fitsWhole(s, c)
+	}
+	if fitsAtSomeStep(scope, pctx) {
+		return scope, pctx, steps, nil
 	}
 	// The code under review comes before context about it. Outlines of files
 	// already left out go first, then copies of the changed code, and the
@@ -417,8 +446,8 @@ func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, personas []PRReviewPer
 		withoutSlices,
 	} {
 		leanScope, lean = drop(leanScope, lean)
-		if fitsWhole(leanScope, lean) {
-			return leanScope, lean, nil
+		if fitsAtSomeStep(leanScope, lean) {
+			return leanScope, lean, steps, nil
 		}
 	}
 	full, _ = worst(leanScope, lean)
@@ -437,9 +466,9 @@ func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, personas []PRReviewPer
 	}
 	if best < minPRReviewFitDiffBytes {
 		least, _ := worst(leanScope.repacked(minPRReviewFitDiffBytes), lean)
-		return scope, pctx, sizer.refuse(least, full)
+		return scope, pctx, steps, sizer.refuse(least, full)
 	}
-	return leanScope.repacked(best), lean, nil
+	return leanScope.repacked(best), lean, steps, nil
 }
 
 // prContextBudgetReason is why the fit left a DevMap context part out.

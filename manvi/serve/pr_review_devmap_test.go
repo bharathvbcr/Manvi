@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
@@ -22,6 +23,7 @@ type fakeBlastDevmap struct {
 	fakeDevmap
 	data    string
 	err     error
+	mu      sync.Mutex // a review asks for its context parts together
 	queries []devmapext.Query
 	// byKind answers kinds other than blast; a kind with no answer fails,
 	// the way a devmap without that subcommand does.
@@ -29,7 +31,9 @@ type fakeBlastDevmap struct {
 }
 
 func (f *fakeBlastDevmap) Extended(_ context.Context, q devmapext.Query) (mapclient.AdvancedResult, error) {
+	f.mu.Lock()
 	f.queries = append(f.queries, q)
+	f.mu.Unlock()
 	if f.err != nil {
 		return mapclient.AdvancedResult{}, f.err
 	}

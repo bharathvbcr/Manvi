@@ -58,9 +58,24 @@ Flags:
   --lappi-mode MODE          Lappi-PR triage router policy profile: off, shadow, enforce (default), or local-only
   --lappi-shadow             Run Lappi-PR first-pass triage in shadow mode alongside full review (alias for --lappi-mode=shadow)
   --lappi-timeout D          Per-exchange Lappi-PR timeout (default: 10s, max: 10s)
-  --refresh-devmap-index     Opt in to refreshing a stale per-worktree DevMap index before blast
+  --refresh-devmap-index     Opt in to building a missing or refreshing a stale per-worktree DevMap index before blast
+  --verify-findings          Opt in to one more model request, after the reviewers, that checks their
+                             blocker and major findings against the diff. It spends from the same
+                             ceiling and can lower a finding's confidence and add a note, never
+                             change its severity or the verdict
+  --prior-review FILE        Earlier --json output of a review of this pull request, outside the checkout
+                             and at most 2 MiB. Files it read in full that have not changed since are
+                             not read again, and the findings it left open are carried. It has to be
+                             signed with this host's key ($MANVI_PR_REVIEW_SIGNING_KEY_FILE) and match
+                             --repo and --pr. When it cannot be relied on, nothing is left to it and
+                             the result says why; that is a full review only when reviewers run.
+                             Pass the newest review there is
   --json                     Emit serve.PRReviewResult as JSON on stdout
   -h, --help                 Show this help
+
+Environment:
+  MANVI_REVIEW_PROGRESS_FILE  Absolute path of a file outside the checkout to append
+                              progress to, one JSON object per line (phase and counts)
 
 Exit codes:
   0   no_concerns_found
@@ -229,6 +244,8 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 		lappiShadow        bool
 		lappiTimeout       time.Duration
 		refreshDevMapIndex bool
+		verifyFindings     bool
+		priorReviewPath    string
 		asJSON             bool
 		showHelp           bool
 	)
@@ -258,7 +275,9 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 	fs.StringVar(&lappiMode, "lappi-mode", "", "Lappi-PR triage router policy profile: off, shadow, enforce, or local-only")
 	fs.BoolVar(&lappiShadow, "lappi-shadow", false, "run Lappi-PR triage in shadow mode alongside full multi-persona review (alias for --lappi-mode=shadow)")
 	fs.DurationVar(&lappiTimeout, "lappi-timeout", 0, "per-exchange Lappi-PR timeout (e.g. 5s)")
-	fs.BoolVar(&refreshDevMapIndex, "refresh-devmap-index", false, "opt in to refreshing a stale per-worktree DevMap index before blast")
+	fs.BoolVar(&refreshDevMapIndex, "refresh-devmap-index", false, "opt in to building a missing or refreshing a stale per-worktree DevMap index before blast")
+	fs.BoolVar(&verifyFindings, "verify-findings", false, "opt in to one advisory model request that checks the reviewers' blocker and major findings")
+	fs.StringVar(&priorReviewPath, "prior-review", "", "earlier --json output of a review of this pull request to build on")
 	fs.BoolVar(&asJSON, "json", false, "emit PRReviewResult as JSON")
 	fs.BoolVar(&showHelp, "help", false, "show help")
 	fs.BoolVar(&showHelp, "h", false, "show help")
@@ -410,10 +429,25 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 		DisableLappi:       noLappi,
 		LappiShadow:        lappiShadow,
 		LappiTimeoutMS:     lappiTimeoutMS,
+		VerifyFindings:     verifyFindings,
 		BudgetEnvelope: serve.PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: spendCeiling,
 			LedgerPath:      strings.TrimSpace(ledgerPath),
 		},
+	}
+
+	if priorReviewPath != "" {
+		prior, err := readPriorReview(absCheckout, priorReviewPath)
+		if err != nil {
+			_, _ = fmt.Fprintf(notes, "review: --prior-review was not used: %v\n", err)
+			params.PriorReviewError = err.Error()
+		}
+		params.PriorReview = prior
+	}
+
+	if progress := openReviewProgressFromEnv(absCheckout, notes); progress != nil {
+		defer progress.close()
+		mod.Deps.OnProgress = progress.write
 	}
 
 	res, rpcErr := mod.RunPRReview(runCtx, params)
@@ -541,6 +575,27 @@ func writeReviewProse(out io.Writer, res serve.PRReviewResult) {
 			} else {
 				_, _ = fmt.Fprintf(out, "  [%s] %s\n", f.Severity, f.Summary)
 			}
+			if f.Note != "" {
+				_, _ = fmt.Fprintf(out, "    note: %s\n", f.Note)
+			}
+		}
+	}
+	if v := res.FindingVerification; v != nil {
+		_, _ = fmt.Fprintf(out, "\nSecond check of blocker and major findings (advice only): %s", v.Status)
+		if v.Skipped != "" {
+			_, _ = fmt.Fprintf(out, " (%s)", v.Skipped)
+		}
+		_, _ = fmt.Fprintln(out)
+		at := make(map[string]string, len(res.ReviewRecord.Findings))
+		for _, f := range res.ReviewRecord.Findings {
+			at[f.ID] = f.Location
+		}
+		for _, c := range v.Checks {
+			_, _ = fmt.Fprintf(out, "  - %s %s: %s", c.ID, at[c.ID], c.Outcome)
+			if c.Reason != "" {
+				_, _ = fmt.Fprintf(out, " (%s)", c.Reason)
+			}
+			_, _ = fmt.Fprintln(out)
 		}
 	}
 	if res.Verification != nil && len(res.Verification.Checks) > 0 {

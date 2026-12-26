@@ -180,22 +180,31 @@ func (m *PRReviewModule) buildPRContext(ctx context.Context, root, headSHA strin
 		skip(PRDevMapImpactNotConfigured, why)
 		return v
 	}
-	v.report.Clones, v.clones = m.prClones(ctx, blaster, root, headSHA, scope)
-	v.report.Skeletons, v.skeletons = prSkeletons(ctx, blaster, scope.Impact.index, scope.FilesOmitted)
-	if m.Deps.Devmap != nil {
-		if client := m.Deps.Devmap(root); client != nil {
-			tracesPart, traces := prTraces(ctx, client, scope)
-			v.report.Traces = &tracesPart
-			v.traces = traces
-
-			deadPart, dead := prDead(ctx, client, scope)
-			v.report.Dead = &deadPart
-			v.dead = dead
-		}
+	// Every part reads the scope and writes its own fields, so they are asked
+	// for together. The client is shared: reviewers' tools already call it from
+	// several goroutines, and a warm DevMap session answers by request id.
+	parts := []func(){
+		func() { v.report.Clones, v.clones = m.prClones(ctx, blaster, root, headSHA, scope) },
+		func() {
+			v.report.Skeletons, v.skeletons = prSkeletons(ctx, blaster, scope.Impact.index, scope.FilesOmitted)
+		},
+		func() {
+			part, suspects := prSuspects(ctx, blaster, root, scope)
+			v.report.Suspects, v.suspects = &part, suspects
+		},
 	}
-	suspectsPart, suspects := prSuspects(ctx, blaster, root, scope)
-	v.report.Suspects = &suspectsPart
-	v.suspects = suspects
+	if client := m.Deps.Devmap(root); client != nil {
+		parts = append(parts,
+			func() {
+				part, traces := prTraces(ctx, client, scope)
+				v.report.Traces, v.traces = &part, traces
+			},
+			func() {
+				part, dead := prDead(ctx, client, scope)
+				v.report.Dead, v.dead = &part, dead
+			})
+	}
+	runPRContextParts(maxPRContextQueries, parts...)
 	return v
 }
 
@@ -438,6 +447,9 @@ func prSkeletons(ctx context.Context, b prReviewBlaster, want *mapclient.Status,
 	part := PRDevMapContextPart{Status: PRDevMapImpactUsed, Files: len(files)}
 	if len(files) == 0 {
 		part.Reason = "every reviewable file was shown in full"
+		if slices.ContainsFunc(omitted, func(o PRFileOmission) bool { return o.Reason == PROmitGenerated }) {
+			part.Reason = "only files marked generated were left out, and those are not outlined"
+		}
 		return part, nil
 	}
 	var out []prSkeleton

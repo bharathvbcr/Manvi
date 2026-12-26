@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "A pull request review near its budget ceiling or context window is sized with the verification section its prompt carries. It was left out, so such a review could be refused before any reviewer finished."
+}

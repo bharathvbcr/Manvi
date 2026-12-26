@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,9 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgateapp"
+	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/internal/prreview"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -665,5 +668,95 @@ func TestCheckoutPreparerChecksOutSymlinksAsPlainFiles(t *testing.T) {
 	}
 	if strings.Contains(string(body), "canary-outside-the-checkout") {
 		t.Fatalf("reading the checkout followed the symlink off-tree")
+	}
+}
+
+// indexlessDevmap has no index until one is built, and counts the builds.
+type indexlessDevmap struct {
+	serve.DevmapClient
+	builds atomic.Int32
+}
+
+func (d *indexlessDevmap) Extended(context.Context, devmapext.Query) (devmap.AdvancedResult, error) {
+	return devmap.AdvancedResult{}, errors.New(`devmap query is not ready (schema_relation="missing" reader_ready=false query_ready=false)`)
+}
+
+func (d *indexlessDevmap) Build(context.Context, time.Duration) (*devmap.BuildReport, error) {
+	d.builds.Add(1)
+	return &devmap.BuildReport{}, nil
+}
+
+func (d *indexlessDevmap) Seed(context.Context, devmap.SeedOptions) (*devmap.SeedReport, error) {
+	return nil, errors.New("no seed")
+}
+
+func (d *indexlessDevmap) BuildSeedFrom(context.Context, string, time.Duration) (*devmap.BuildReport, error) {
+	return nil, errors.New("no seed")
+}
+
+// The index is built in a checkout the worker prepared and nowhere else: a path
+// the relay named is somebody's directory, and a build writes into it.
+func TestWorkerBuildsAnIndexOnlyInItsOwnCheckout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the stand-in dcredact is a #!/bin/sh script, which Windows cannot start")
+	}
+	mirrorRoot, baseSHA, headSHA := createBareMirrorFixture(t, "acme", "calc")
+	fakeRedact := writeFakeDCRedact(t)
+	now := time.Unix(1760000500, 0)
+	budgetKey, envToken := makeBudgetToken(t, now)
+	prep, err := NewCheckoutPreparer(CheckoutConfig{MirrorRoot: mirrorRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	relayDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(mirrorRoot, "acme", "calc.git"), filepath.Join(relayDir, "origin.git")); err != nil {
+		t.Fatal(err)
+	}
+	clone := exec.CommandContext(t.Context(), "git", "clone", "--quiet", "origin.git", "checkout")
+	clone.Dir = relayDir
+	if out, err := clone.CombinedOutput(); err != nil {
+		t.Fatalf("clone: %v\n%s", err, out)
+	}
+	relayPath := filepath.Join(relayDir, "checkout")
+	for _, c := range []struct {
+		name    string
+		prepare CheckoutPreparer
+		path    string
+		builds  int32
+	}{
+		{"prepared by the worker", prep, "", 1},
+		{"named by the relay", nil, relayPath, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dm := &indexlessDevmap{}
+			asked := false
+			w, err := NewWorker(WorkerConfig{
+				PrepareCheckout: c.prepare,
+				Module: &serve.PRReviewModule{Deps: serve.PRReviewDeps{
+					NewBedrock:   func() llm.Provider { return &fakeBedrockProvider{} },
+					RedactBinary: fakeRedact,
+					BudgetKey:    &budgetKey,
+					Now:          func() time.Time { return now },
+					Devmap:       func(string) serve.DevmapClient { asked = true; return dm },
+				}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			w.ExecuteJob(context.Background(), ReviewJob{
+				JobID: "job-index", Owner: "acme", Repo: "calc", PullNumber: 7, BaseSHA: baseSHA, HeadSHA: headSHA, CheckoutPath: c.path,
+				BudgetEnvelope: BudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000, EnvelopeToken: envToken},
+				EgressConsent:  EgressConsent{Approved: true, Provider: serve.PRReviewEndpointAWSBedrock},
+			})
+			if !asked {
+				t.Fatal("the review never asked for a DevMap client")
+			}
+			if got := dm.builds.Load(); got != c.builds {
+				t.Fatalf("index builds = %d, want %d", got, c.builds)
+			}
+		})
 	}
 }

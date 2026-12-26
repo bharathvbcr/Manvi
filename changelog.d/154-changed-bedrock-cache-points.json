@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Bedrock Converse requests that offer tools carry cache points after the tools, the system prompt and the first message, for the models Bedrock documents as taking them there. Requests to other models are unchanged. Cache reads and writes were already counted in usage and charged at their own rates."
+}

@@ -79,6 +79,10 @@ function runActionReview({
   dcredactScript,
   isFork = false,
   postReview = "true",
+  // Overrides for the step's environment, and what the enforce step is given.
+  env: envOverrides = {},
+  failOn = "needs_review",
+  withDcgrep = false,
 }) {
   const dir = mkdtempSync(path.join(tmpdir(), "manvi-action-scrub-test-"));
   try {
@@ -88,6 +92,8 @@ function runActionReview({
     const shimDir = path.join(dir, "shims");
     const githubOutput = path.join(dir, "github-output.txt");
     const curlMarker = path.join(dir, "curl-called.txt");
+    const stepSummary = path.join(dir, "step-summary.md");
+    const manviCall = path.join(dir, "manvi-call.txt");
 
     mkdirSync(workspaceDir, { recursive: true });
     mkdirSync(binDir, { recursive: true });
@@ -99,11 +105,14 @@ function runActionReview({
     writeFileSync(manviPayloadPath, manviOutput, "utf8");
     writeExecutable(
       path.join(binDir, "manvi"),
-      `#!/usr/bin/env bash\ncat ${JSON.stringify(manviPayloadPath)}\nexit ${manviExit}\n`,
+      `#!/usr/bin/env bash
+{ printf 'arg=%s\\n' "$@"; printf 'provider=%s\\n' "\${MANVI_PR_REVIEW_PROVIDER-unset}"; printf 'grep=%s\\n' "\${MANVI_GREP_BINARY-unset}"; } > ${JSON.stringify(manviCall)}
+cat ${JSON.stringify(manviPayloadPath)}\nexit ${manviExit}\n`,
     );
     writeExecutable(path.join(binDir, "devmap"), "#!/usr/bin/env bash\nexit 0\n");
     writeExecutable(path.join(binDir, "dcverify"), "#!/usr/bin/env bash\nexit 0\n");
     writeExecutable(path.join(binDir, "dcredact"), dcredactScript);
+    if (withDcgrep) writeExecutable(path.join(binDir, "dcgrep"), "#!/usr/bin/env bash\nexit 0\n");
 
     // Intercept curl so tests never touch the network and can assert no API call occurred.
     writeExecutable(
@@ -140,6 +149,11 @@ function runActionReview({
       PR_NUMBER: "42",
       PR_TITLE: "Test PR",
       GOTOOLCHAIN: "local",
+      GITHUB_STEP_SUMMARY: stepSummary,
+      // The runner's own settings must not decide what a test sees.
+      MANVI_PR_REVIEW_ALLOW_EGRESS: "",
+      MANVI_PR_REVIEW_PROVIDER: "",
+      ...envOverrides,
     };
 
     const reviewRes = spawnSync("bash", ["-c", REVIEW_SCRIPT], {
@@ -152,6 +166,9 @@ function runActionReview({
       env: {
         ...process.env,
         REVIEW_EXIT_CODE: outputs.exit_code ?? "",
+        REVIEW_VERDICT: outputs.verdict ?? "",
+        REVIEW_FINISHED: outputs.finished ?? "",
+        FAIL_ON: failOn,
       },
       encoding: "utf8",
     });
@@ -160,6 +177,9 @@ function runActionReview({
     const artifactExists = artifactPath !== "" && existsSync(artifactPath);
     const artifactContent = artifactExists ? readFileSync(artifactPath, "utf8") : "";
     const curlCalled = existsSync(curlMarker);
+    const summary = existsSync(stepSummary) ? readFileSync(stepSummary, "utf8") : "";
+    const call = existsSync(manviCall) ? readFileSync(manviCall, "utf8").split("\n") : [];
+    const modeAt = call.indexOf("arg=--lappi-mode");
 
     return {
       reviewRes,
@@ -168,6 +188,9 @@ function runActionReview({
       artifactExists,
       artifactContent,
       curlCalled,
+      summary,
+      manviCall: call,
+      lappiMode: modeAt === -1 ? "" : call[modeAt + 1].slice("arg=".length),
     };
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -306,4 +329,149 @@ test("action.yml preserves changes_required and exit 10 when dcredact succeeds",
   assert.equal(res.artifactExists, true);
   assert.equal(res.curlCalled, false, "fork PR must skip GitHub write API calls");
   assert.equal(res.enforceRes.status, 10);
+});
+
+const reviewOf = (recommendation, summary = "Read it.", over = {}) =>
+  JSON.stringify({ ok: true, pr_gate: { outcome: "success" }, verdict: { recommendation }, summary, comments: [], ...over });
+
+test("action.yml runs without a model when nothing consents to one, and an explicit enforce is kept", () => {
+  const cases = [
+    { name: "nothing set", env: { LAPPI_MODE_IN: "" }, mode: "local-only", notice: true },
+    { name: "consent input", env: { LAPPI_MODE_IN: "", ALLOW_EGRESS: "anthropic_api" }, mode: "enforce" },
+    { name: "consent in the environment", env: { LAPPI_MODE_IN: "", MANVI_PR_REVIEW_ALLOW_EGRESS: "aws_bedrock" }, mode: "enforce" },
+    { name: "local provider input", env: { LAPPI_MODE_IN: "", REVIEW_PROVIDER_IN: "local" }, mode: "enforce" },
+    { name: "local provider in the environment", env: { LAPPI_MODE_IN: "", MANVI_PR_REVIEW_PROVIDER: " Local " }, mode: "enforce" },
+    { name: "a hosted provider is not consent", env: { LAPPI_MODE_IN: "", REVIEW_PROVIDER_IN: "bedrock" }, mode: "local-only", notice: true },
+    { name: "explicit enforce", env: { LAPPI_MODE_IN: "enforce" }, mode: "enforce" },
+    { name: "explicit off", env: { LAPPI_MODE_IN: "off" }, mode: "off" },
+  ];
+  for (const c of cases) {
+    const res = runActionReview({ dcredactScript: PASSING_DCREDACT, isFork: true, env: c.env });
+    assert.equal(res.reviewRes.status, 0, `${c.name}: ${res.reviewRes.stderr}`);
+    assert.equal(res.lappiMode, c.mode, c.name);
+    assert.equal(res.reviewRes.stdout.includes("::notice::"), Boolean(c.notice), `${c.name}: notice`);
+  }
+});
+
+test("action.yml still fails an explicit enforce that manvi refuses for want of consent", () => {
+  const res = runActionReview({
+    manviExit: 1,
+    manviOutput: "",
+    dcredactScript: PASSING_DCREDACT,
+    env: { LAPPI_MODE_IN: "enforce" },
+    failOn: "changes_required",
+  });
+  assert.equal(res.lappiMode, "enforce");
+  assert.equal(res.outputs.verdict, "error");
+  assert.equal(res.enforceRes.status, 1);
+});
+
+test("action.yml passes on only a review-provider it knows, and dcgrep only when it is there", () => {
+  const local = runActionReview({ dcredactScript: PASSING_DCREDACT, isFork: true, withDcgrep: true, env: { REVIEW_PROVIDER_IN: "local" } });
+  assert.ok(local.manviCall.includes("provider=local"));
+  assert.ok(local.manviCall.some((l) => l.startsWith("grep=") && l.endsWith("/dcgrep")));
+
+  const unset = runActionReview({ dcredactScript: PASSING_DCREDACT, isFork: true, env: { REVIEW_PROVIDER_IN: "", MANVI_PR_REVIEW_PROVIDER: "anthropic" } });
+  assert.ok(unset.manviCall.includes("provider=anthropic"), "an empty input must not replace the environment's provider");
+  assert.ok(unset.manviCall.includes("grep=unset"));
+
+  const bad = runActionReview({ dcredactScript: PASSING_DCREDACT, isFork: true, env: { REVIEW_PROVIDER_IN: "somewhere" }, failOn: "changes_required" });
+  assert.equal(bad.outputs.verdict, "error");
+  assert.deepEqual(bad.manviCall, [], "manvi must not run");
+  assert.equal(bad.enforceRes.status, 1);
+});
+
+test("action.yml passes an earlier review on only when it is given one", () => {
+  const without = runActionReview({ dcredactScript: PASSING_DCREDACT });
+  assert.ok(!without.manviCall.includes("arg=--prior-review"));
+  // A first run has no file yet. manvi says so and reviews everything.
+  const given = runActionReview({ dcredactScript: PASSING_DCREDACT, env: { PRIOR_REVIEW_IN: "/no/such dir/prior.json" } });
+  assert.equal(given.manviCall[given.manviCall.indexOf("arg=--prior-review") + 1], "arg=/no/such dir/prior.json");
+  assert.equal(given.outputs.verdict, "no_concerns_found");
+});
+
+test("fail-on lets through needs_review alone, and leaves the verdict as it is", () => {
+  const run = (manviExit, verdict, failOn, dcredactScript = PASSING_DCREDACT) =>
+    runActionReview({ manviExit, manviOutput: reviewOf(verdict), dcredactScript, isFork: true, failOn });
+
+  const passed = run(11, "needs_review", "changes_required");
+  assert.equal(passed.enforceRes.status, 0);
+  assert.match(passed.enforceRes.stdout, /::warning::/);
+  assert.equal(passed.outputs.verdict, "needs_review");
+  assert.equal(passed.outputs.exit_code, "11");
+
+  assert.equal(run(11, "needs_review", "needs_review").enforceRes.status, 11);
+  assert.equal(run(11, "needs_review", "").enforceRes.status, 11);
+  assert.equal(run(10, "changes_required", "changes_required").enforceRes.status, 10);
+  assert.equal(run(1, "needs_review", "changes_required").enforceRes.status, 1);
+  assert.equal(run(11, "changes_required", "changes_required").enforceRes.status, 11, "code and verdict disagree");
+  assert.equal(run(11, "needs_review", "changes_required", FAILING_DCREDACT).enforceRes.status, 1, "a failed scrub is an error");
+  assert.equal(run(0, "no_concerns_found", "never").enforceRes.status, 1, "an unknown fail-on is refused");
+  assert.equal(run(0, "no_concerns_found", "changes_required").enforceRes.status, 0);
+});
+
+test("fail-on never lets through a review that did not finish", () => {
+  const run = (over, failOn = "changes_required") =>
+    runActionReview({ manviExit: 11, manviOutput: reviewOf("needs_review", "Read it.", over), dcredactScript: PASSING_DCREDACT, isFork: true, failOn });
+
+  assert.equal(run({}).enforceRes.status, 0);
+  for (const [name, over] of Object.entries({
+    "a reviewer that did not finish": { ok: false },
+    "a gate that could not run": { pr_gate: { outcome: "error", error_code: "dcverify_failed" } },
+    "a gate that was skipped": { pr_gate: { outcome: "skipped" } },
+    "no gate report": { pr_gate: undefined },
+    "a gate report that is not one": { pr_gate: "success" },
+    "no ok": { ok: undefined },
+    "an ok that is not true": { ok: "true" },
+  })) {
+    const res = run(over);
+    assert.equal(res.outputs.verdict, "needs_review", name);
+    assert.equal(res.enforceRes.status, 11, name);
+    assert.match(res.enforceRes.stdout, /::error::.*did not finish/, name);
+    assert.equal(run(over, "needs_review").enforceRes.status, 11, name);
+  }
+});
+
+test("action.yml says how many comments its limit left out", () => {
+  const comments = (n) => Array.from({ length: n }, (_, i) => ({ path: "a.go", line: i + 1, side: "RIGHT", body: `finding ${i + 1}` }));
+  const run = (list, summary = "Read it.") => {
+    const res = runActionReview({ manviOutput: reviewOf("no_concerns_found", summary, { comments: list }), dcredactScript: PASSING_DCREDACT });
+    assert.equal(res.outputs.verdict, "no_concerns_found", res.reviewRes.stderr);
+    return JSON.parse(res.artifactContent);
+  };
+
+  const all = run(comments(50));
+  assert.equal(all.comments.length, 50);
+  assert.equal(all.body, "Read it.");
+
+  // One with no line could never be posted, so it is not one the limit took.
+  const art = run([...comments(53), { path: "a.go", line: 0, body: "nowhere" }]);
+  assert.equal(art.comments.length, 50);
+  assert.equal(art.comments[49].body, "finding 50");
+  assert.match(art.body, /^Read it\.\n\n.*\b3 more comment\(s\)/);
+
+  const long = run(comments(51), "x".repeat(70000));
+  assert.ok(long.body.length <= 60200, String(long.body.length));
+  assert.match(long.body, /\b1 more comment\(s\)/);
+});
+
+test("the job summary carries the scrubbed review for a fork, and nothing when the scrub failed", () => {
+  const manviOutput = reviewOf("needs_review", "Deterministic checks only. SECRET_TOKEN");
+  const ok = runActionReview({ manviExit: 11, manviOutput, dcredactScript: PASSING_DCREDACT, isFork: true });
+  assert.match(ok.summary, /^## Manvi review: needs_review\n\nDeterministic checks only\. \[REDACTED\]\n$/);
+  assert.equal(ok.curlCalled, false);
+
+  const failed = runActionReview({ manviExit: 11, manviOutput, dcredactScript: FAILING_DCREDACT, isFork: true });
+  assert.equal(failed.summary, "");
+
+  const odd = runActionReview({ manviOutput: reviewOf("fine\n# injected"), dcredactScript: PASSING_DCREDACT, isFork: true });
+  assert.match(odd.summary, /^## Manvi review: unknown\n/);
+
+  const unwritable = runActionReview({ manviExit: 11, manviOutput, dcredactScript: PASSING_DCREDACT, isFork: true, env: { GITHUB_STEP_SUMMARY: "/nonexistent/summary.md" } });
+  assert.equal(unwritable.reviewRes.status, 0, unwritable.reviewRes.stderr);
+  assert.equal(unwritable.outputs.verdict, "needs_review");
+  assert.match(unwritable.reviewRes.stdout, /::warning::.*job summary/);
+
+  const unset = runActionReview({ manviExit: 11, manviOutput, dcredactScript: PASSING_DCREDACT, isFork: true, env: { GITHUB_STEP_SUMMARY: "" } });
+  assert.equal(unset.reviewRes.status, 0, unset.reviewRes.stderr);
 });

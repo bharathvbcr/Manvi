@@ -40,17 +40,25 @@ inputs:
     required: false
     default: "bharathvbcr/DevCouncil"
   binary-dir:
-    description: "Optional pre-staged directory strictly outside $GITHUB_WORKSPACE containing manvi, devmap, dcverify, and dcredact binaries"
+    description: "Optional pre-staged directory strictly outside $GITHUB_WORKSPACE containing manvi, devmap, dcverify, and dcredact binaries (and dcgrep, which reviewer personas search with when it is there)"
     required: false
     default: ""
   refresh-devmap-index:
-    description: "Opt in to refreshing a stale per-worktree DevMap index before blast (true|false; never read from untrusted PR tree)"
+    description: "Build a missing per-worktree DevMap index, or refresh a stale one, before blast (true|false; writes .devmap into the checkout; never read from untrusted PR tree)"
     required: false
     default: "true"
   allow-egress:
     description: "Explicit consent for non-local review provider endpoint class: aws_bedrock or anthropic_api (never read from untrusted PR tree)"
     required: false
     default: ""
+  review-provider:
+    description: "Model provider for reviewer personas: bedrock, anthropic, or local (a loopback server this job starts; needs no consent). Empty keeps MANVI_PR_REVIEW_PROVIDER, or bedrock (never read from untrusted PR tree)"
+    required: false
+    default: ""
+  fail-on:
+    description: "Lowest verdict that fails the job: needs_review, or changes_required to pass needs_review with a warning. changes_required always fails, and so does an error, including a reviewer that failed or a gate that could not run. The verdict output never changes"
+    required: false
+    default: "needs_review"
   max-spend-usd:
     description: "Spend ceiling in USD passed to manvi review (never read from untrusted PR tree)"
     required: false
@@ -63,10 +71,14 @@ inputs:
     description: "Optional path to coverage profile for dcverify diff coverage"
     required: false
     default: ""
-  lappi-mode:
-    description: "Lappi-PR triage router policy mode: off, shadow, enforce, or local-only (never read from untrusted PR tree)"
+  prior-review:
+    description: "Path to the review-json output of the newest earlier review of this pull request, outside the checkout under review. Files it read in full that have not changed since are not read again. It needs a signing key this job controls (MANVI_PR_REVIEW_SIGNING_KEY_FILE); when the file is missing or the review cannot be relied on, nothing is left to it, and the result is a full review only when reviewers run (never read from untrusted PR tree)"
     required: false
-    default: "enforce"
+    default: ""
+  lappi-mode:
+    description: "Lappi-PR triage router policy mode: off, shadow, enforce, or local-only. Empty means enforce, or local-only when there is neither egress consent nor a local provider: no model is then called. This action does not start a Lappi server (never read from untrusted PR tree)"
+    required: false
+    default: ""
   lappi-timeout:
     description: "Optional per-exchange Lappi-PR timeout passed to manvi review (Go duration, e.g. 5s, max 10s; never read from untrusted PR tree)"
     required: false
@@ -277,9 +289,11 @@ runs:
         HEAD_SHA: ${{ inputs.head-sha }}
         REFRESH_DEVMAP_INDEX: ${{ inputs.refresh-devmap-index }}
         ALLOW_EGRESS: ${{ inputs.allow-egress }}
+        REVIEW_PROVIDER_IN: ${{ inputs.review-provider }}
         MAX_SPEND_USD: ${{ inputs.max-spend-usd }}
         TIMEOUT: ${{ inputs.timeout }}
         COVERAGE_IN: ${{ inputs.coverage }}
+        PRIOR_REVIEW_IN: ${{ inputs.prior-review }}
         LAPPI_MODE_IN: ${{ inputs.lappi-mode }}
         LAPPI_TIMEOUT_IN: ${{ inputs.lappi-timeout }}
         LAPPI_SOCKET_IN: ${{ inputs.lappi-socket }}
@@ -312,7 +326,33 @@ runs:
           exit 0
         fi
 
-        LAPPI_MODE="${LAPPI_MODE_IN:-enforce}"
+        REVIEW_PROVIDER_IN="${REVIEW_PROVIDER_IN:-}"
+        case "$REVIEW_PROVIDER_IN" in
+          "") ;;
+          bedrock|anthropic|local) export MANVI_PR_REVIEW_PROVIDER="$REVIEW_PROVIDER_IN" ;;
+          *)
+            echo "::error::manvi review action: review-provider must be one of bedrock, anthropic, local"
+            echo "verdict=error" >> "$GITHUB_OUTPUT"
+            echo "exit_code=1" >> "$GITHUB_OUTPUT"
+            echo "lappi_first_pass={}" >> "$GITHUB_OUTPUT"
+            echo "lappi_status=unknown" >> "$GITHUB_OUTPUT"
+            exit 0
+            ;;
+        esac
+
+        # With no mode asked for, a review that may call no model runs without
+        # one and says so. Asking for enforce here would end in a consent error,
+        # which is what an explicit enforce still gets.
+        LAPPI_MODE="$LAPPI_MODE_IN"
+        if [ -z "$LAPPI_MODE" ]; then
+          LAPPI_MODE="enforce"
+          # Read as manvi reads it: any case, spaces ignored.
+          PROVIDER="$(printf '%s' "${MANVI_PR_REVIEW_PROVIDER:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+          if [ -z "$ALLOW_EGRESS${MANVI_PR_REVIEW_ALLOW_EGRESS:-}" ] && [ "$PROVIDER" != "local" ]; then
+            LAPPI_MODE="local-only"
+            echo "::notice::manvi review action: no egress consent and no local provider, so no hosted model reads this change; the review is deterministic checks only unless a local Lappi server answers"
+          fi
+        fi
         case "$LAPPI_MODE" in
           off|shadow|enforce|local-only) ;;
           *)
@@ -378,6 +418,9 @@ runs:
         export MANVI_MAP_BINARY="$BIN_DIR/devmap"
         export MANVI_VERIFY_BINARY="$BIN_DIR/dcverify"
         export MANVI_REDACT_BINARY="$BIN_DIR/dcredact"
+        if [ -x "$BIN_DIR/dcgrep" ]; then
+          export MANVI_GREP_BINARY="$BIN_DIR/dcgrep"
+        fi
 
         cmd=(
           "$BIN_DIR/manvi" review
@@ -405,6 +448,9 @@ runs:
         fi
         if [ -n "$COVERAGE_IN" ]; then
           cmd+=(--coverage "$COVERAGE_IN")
+        fi
+        if [ -n "${PRIOR_REVIEW_IN:-}" ]; then
+          cmd+=(--prior-review "$PRIOR_REVIEW_IN")
         fi
         cmd+=(--lappi-mode "$LAPPI_MODE")
         if [ -n "$LAPPI_TIMEOUT_IN" ]; then
@@ -450,13 +496,15 @@ runs:
         SCRUB_OK="false"
         LAPPI_FIRST_PASS_OUT="$ART_DIR/lappi-first-pass.json"
         LAPPI_STATUS_OUT="$ART_DIR/lappi-status.txt"
+        FINISHED_OUT="$ART_DIR/finished.txt"
         printf '{}' > "$LAPPI_FIRST_PASS_OUT"
         printf 'unknown' > "$LAPPI_STATUS_OUT"
+        printf 'false' > "$FINISHED_OUT"
         if [ -s "$REVIEW_JSON" ] && command -v python3 >/dev/null 2>&1; then
-          VERDICT="$(python3 - "$REVIEW_JSON" "$REVIEW_ARTIFACT" "$HEAD_SHA" "$BIN_DIR/dcredact" "$META_JSON" "$LAPPI_MODE" "$LAPPI_FIRST_PASS_OUT" "$LAPPI_STATUS_OUT" <<'PYEOF'
+          VERDICT="$(python3 - "$REVIEW_JSON" "$REVIEW_ARTIFACT" "$HEAD_SHA" "$BIN_DIR/dcredact" "$META_JSON" "$LAPPI_MODE" "$LAPPI_FIRST_PASS_OUT" "$LAPPI_STATUS_OUT" "$FINISHED_OUT" <<'PYEOF'
         import json, os, re, subprocess, sys
 
-        review_path, artifact_path, head_sha, dcredact_bin, meta_path, lappi_mode, lappi_fp_path, lappi_status_path = sys.argv[1:9]
+        review_path, artifact_path, head_sha, dcredact_bin, meta_path, lappi_mode, lappi_fp_path, lappi_status_path, finished_path = sys.argv[1:10]
         try:
             with open(review_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
@@ -465,6 +513,15 @@ runs:
             sys.exit(0)
 
         verdict = (data.get("verdict") or {}).get("recommendation") or "needs_review"
+
+        # needs_review is also the verdict when reviewers failed or the gate could
+        # not run, and those are errors, not reviews that ask for a person. This
+        # action never turns the gate off, so one that was skipped did not run.
+        gate = data.get("pr_gate")
+        gate_ran = isinstance(gate, dict) and gate.get("outcome") in ("success", "failure")
+        if data.get("ok") is True and gate_ran:
+            with open(finished_path, "w", encoding="utf-8") as out_fin:
+                out_fin.write("true")
 
         # Record Lappi-PR first-pass outputs and shadow telemetry summary in pr-gate-meta.json.
         fp = data.get("lappi_first_pass")
@@ -543,9 +600,8 @@ runs:
             scrubbed_summary = scrub_text(raw_summary)[:60000]
             raw_comments = data.get("comments") or []
             scrubbed_comments = []
+            left_out = 0
             for cm in raw_comments:
-                if len(scrubbed_comments) >= 50:
-                    break
                 path = cm.get("path") or ""
                 line = cm.get("line") or 0
                 side = cm.get("side") or "RIGHT"
@@ -553,6 +609,10 @@ runs:
                 if not isinstance(line, int) or line <= 0 or side not in ("RIGHT", "LEFT"):
                     continue
                 if not valid_repo_path(path):
+                    continue
+                # manvi puts the most severe first, so these are the least.
+                if len(scrubbed_comments) >= 50:
+                    left_out += 1
                     continue
                 scrubbed_path = scrub_text(path)
                 if scrubbed_path != path or not valid_repo_path(scrubbed_path):
@@ -566,6 +626,9 @@ runs:
                     "side": side,
                     "body": scrubbed_body,
                 })
+
+            if left_out:
+                scrubbed_summary += "\n\n%d more comment(s) are not posted here, because a review carries at most 50. They are in the review-json output." % left_out
 
             event = "COMMENT"
             if verdict == "changes_required":
@@ -605,11 +668,29 @@ runs:
         LAPPI_STATUS_VAL="$(cat "$LAPPI_STATUS_OUT")"
         echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
         echo "exit_code=$REVIEW_EXIT" >> "$GITHUB_OUTPUT"
+        echo "finished=$(cat "$FINISHED_OUT")" >> "$GITHUB_OUTPUT"
         echo "review_json=$REVIEW_JSON" >> "$GITHUB_OUTPUT"
         echo "review_artifact=$REVIEW_ARTIFACT" >> "$GITHUB_OUTPUT"
         echo "review_meta=$META_JSON" >> "$GITHUB_OUTPUT"
         echo "lappi_first_pass=$LAPPI_FIRST_PASS_JSON" >> "$GITHUB_OUTPUT"
         echo "lappi_status=$LAPPI_STATUS_VAL" >> "$GITHUB_OUTPUT"
+
+        # The job summary is the one place a fork's review can be read, because
+        # nothing is posted for it. It carries the scrubbed artifact only, and
+        # failing to write it does not change the review's result.
+        if [ "$SCRUB_OK" = "true" ] && [ -s "$REVIEW_ARTIFACT" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          python3 - "$REVIEW_ARTIFACT" "$VERDICT" >> "$GITHUB_STEP_SUMMARY" <<'PYEOF' || echo "::warning::manvi review action: could not write the job summary"
+        import json, sys
+        with open(sys.argv[1], "r", encoding="utf-8") as f:
+            art = json.load(f)
+        verdict = sys.argv[2]
+        if verdict not in ("no_concerns_found", "needs_review", "changes_required"):
+            verdict = "unknown"
+        text = "## Manvi review: %s\n\n%s\n" % (verdict, art.get("body") or "")
+        # GitHub drops a step's whole summary past 1 MiB.
+        sys.stdout.buffer.write(text.encode("utf-8")[:524288].decode("utf-8", "ignore").encode("utf-8"))
+        PYEOF
+        fi
 
         # Fork pull requests MUST skip all GitHub write API calls.
         if [ "$IS_FORK" = "true" ]; then
@@ -662,9 +743,32 @@ runs:
       shell: bash
       env:
         REVIEW_EXIT_CODE: ${{ steps.review.outputs.exit_code }}
+        REVIEW_VERDICT: ${{ steps.review.outputs.verdict }}
+        REVIEW_FINISHED: ${{ steps.review.outputs.finished }}
+        FAIL_ON: ${{ inputs.fail-on }}
       run: |
         set -euo pipefail
         if ! [[ "$REVIEW_EXIT_CODE" =~ ^[0-9]+$ ]]; then
           exit 1
         fi
+        case "${FAIL_ON:-needs_review}" in
+          needs_review) ;;
+          changes_required)
+            # Only a finished review that asks for a person is let through: the
+            # code and the verdict must both say so, and its reviewers and the
+            # gate must have run.
+            if [ "$REVIEW_EXIT_CODE" = "11" ] && [ "${REVIEW_VERDICT:-}" = "needs_review" ]; then
+              if [ "${REVIEW_FINISHED:-}" != "true" ]; then
+                echo "::error::manvi review action: the review did not finish: a reviewer failed or the DevCouncil gate could not run; fail-on does not let that through"
+                exit "$REVIEW_EXIT_CODE"
+              fi
+              echo "::warning::manvi review action: the review asks for a person to look at this change (needs_review); fail-on is changes_required, so the job passes"
+              exit 0
+            fi
+            ;;
+          *)
+            echo "::error::manvi review action: fail-on must be needs_review or changes_required"
+            exit 1
+            ;;
+        esac
         exit "$REVIEW_EXIT_CODE"
