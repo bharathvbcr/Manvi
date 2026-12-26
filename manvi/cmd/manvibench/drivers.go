@@ -1870,7 +1870,8 @@ func applySWEAgentPatch(ctx context.Context, req EpisodeRequest) error {
 		return err // it applied the patch itself
 	}
 	// Compiled files the tests left behind come without the content git needs.
-	if err := runGit(ctx, req.SandboxDir, "apply", "--exclude=*.pyc", patches[0]); err != nil {
+	// Nor may git change the line endings the agent wrote.
+	if err := runGit(ctx, req.SandboxDir, "-c", "core.autocrlf=false", "apply", "--exclude=*.pyc", patches[0]); err != nil {
 		return fmt.Errorf("apply the patch it left behind: %w", err)
 	}
 	return nil

@@ -81,6 +81,8 @@ func TestSWEAgentEditsSurviveTheStepLimit(t *testing.T) {
 	if err := initSandboxGitRepo(context.Background(), sandbox); err != nil {
 		t.Fatal(err)
 	}
+	// Git for Windows turns this on by default; the patch must land as written.
+	testGit(t, sandbox, "config", "core.autocrlf", "true")
 	if err := os.WriteFile(file, []byte("new\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +95,7 @@ func TestSWEAgentEditsSurviveTheStepLimit(t *testing.T) {
 	}
 	testGit(t, sandbox, "add", "-A")
 	patch := testGit(t, sandbox, "diff", "--cached")
-	testGit(t, sandbox, "reset", "-q", "--hard")
+	testGit(t, sandbox, "-c", "core.autocrlf=false", "reset", "-q", "--hard")
 	dir := filepath.Join(tmp, "swe-agent", "abc")
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		t.Fatal(err)
@@ -148,7 +150,8 @@ func TestOpenHandsToolErrorsAreCounted(t *testing.T) {
 func TestManviCLIGetsTheSameRequestLimitAsPeers(t *testing.T) {
 	tmp := t.TempDir()
 	log := filepath.Join(tmp, "log")
-	bin := writeShFake(t, filepath.Join(tmp, "fake-manvi"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > "+log+"\nenv >> "+log+"\nexit 11\n")
+	shLog := "'" + filepath.ToSlash(log) + "'"
+	bin := writeShFake(t, filepath.Join(tmp, "fake-manvi"), "#!/bin/sh\nprintf '%s\\n' \"$@\" > "+shLog+"\nenv >> "+shLog+"\nexit 11\n")
 	seed := 7
 	out, err := (&ManviCLIDriver{Binary: bin}).RunEpisode(context.Background(), EpisodeRequest{
 		Task: Task{Instruction: "Fix"}, SandboxDir: tmp, Provider: "local", Model: "m",
