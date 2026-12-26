@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -12,9 +13,18 @@ import (
 	hp "github.com/bharathvbcr/Manvi/manvi/internal/hostprogram/hostprogramtest"
 )
 
+// programName is name as a program's file is named here: Windows finds one only
+// by its extension. Nothing runs these stand-ins.
+func programName(name string) string {
+	if runtime.GOOS == "windows" {
+		return name + ".exe"
+	}
+	return name
+}
+
 // storeIn is a context whose one store lies in the folder dir.
 func storeIn(t *testing.T, dir string) context.Context {
-	binary := filepath.Join(hp.NewStandIn(t, filepath.Join(dir, "target"), "dcstore").Dir, "dcstore")
+	binary := filepath.Join(hp.NewStandIn(t, filepath.Join(dir, "target"), programName("dcstore")).Dir, "dcstore")
 	return hostprogram.WithHost(t.Context(), hostprogram.Component{Path: binary})
 }
 

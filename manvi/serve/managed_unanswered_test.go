@@ -34,6 +34,15 @@ func unansweredRun(t *testing.T, mode string, expires time.Duration, tune func(*
 	return m
 }
 
+// provider is the fake the run was given.
+func (m *managedLifecycle) provider() *managedTestSession {
+	m.t.Helper()
+	if m.session == nil {
+		m.t.Fatal("no provider session was built")
+	}
+	return m.session
+}
+
 func (m *managedLifecycle) lateApprovalRefused(row decisionRow) {
 	m.t.Helper()
 	late := fmt.Sprintf(`{"id":%q,"request_id":"late-%s","expected_revision":%d,"payload_digest":%q,"decision":"allow_once"}`, row.ID, row.ID[:8], row.Revision, row.Digest)
@@ -49,9 +58,7 @@ func TestAnUnansweredInspectRequestIsDeniedAndTheRunGoesOn(t *testing.T) {
 	for _, mode := range []string{"inspect", "ask"} {
 		t.Run(mode, func(t *testing.T) {
 			shortRefusal(t, time.Second)
-			var session *managedTestSession
 			m := unansweredRun(t, mode, 3*time.Second, func(s *managedTestSession) {
-				session = s
 				s.onRefuse = func(n int, request codingagent.Request) {
 					if n == 1 {
 						request.ID, request.ExpiresAt = "n:2", time.Now().Add(time.Hour)
@@ -63,9 +70,7 @@ func TestAnUnansweredInspectRequestIsDeniedAndTheRunGoesOn(t *testing.T) {
 			})
 			m.start("launch")
 			run, raw := m.finished()
-			if session == nil {
-				t.Fatal("the run never opened a session")
-			}
+			session := m.provider()
 			if session.replies.Load() != 0 {
 				t.Fatalf("%d approvals or answers reached the provider", session.replies.Load())
 			}
@@ -94,15 +99,12 @@ func TestAnUnansweredInspectRequestIsDeniedAndTheRunGoesOn(t *testing.T) {
 // the run reads it: nothing wakes the run here.
 func TestADecisionSavedInTimeCountsInAnInspectRun(t *testing.T) {
 	shortRefusal(t, 2*time.Second)
-	var session *managedTestSession
-	m := unansweredRun(t, "inspect", 5*time.Second, func(s *managedTestSession) { session = s })
+	m := unansweredRun(t, "inspect", 5*time.Second, nil)
 	m.start("launch")
 	row := m.awaitDecisions(1)[0]
 	enhancementCall(t, m.client, "decisions.decide", fmt.Sprintf(`{"id":%q,"request_id":"human","expected_revision":%d,"payload_digest":%q,"decision":"allow_once"}`, row.ID, row.Revision, row.Digest))
 	run, raw := m.finished()
-	if session == nil {
-		t.Fatal("the run never opened a session")
-	}
+	session := m.provider()
 	if run.ProviderState != "completed" || session.replies.Load() != 1 || len(session.denials()) != 0 {
 		t.Fatalf("replies %d, denied %v: %s", session.replies.Load(), session.denials(), raw)
 	}
@@ -112,8 +114,7 @@ func TestADecisionSavedInTimeCountsInAnInspectRun(t *testing.T) {
 // delivered, and does not end the run.
 func TestADecisionArrivingWhileARequestIsDeniedCounts(t *testing.T) {
 	shortRefusal(t, 2*time.Second)
-	var session *managedTestSession
-	m := unansweredRun(t, "inspect", 5*time.Second, func(s *managedTestSession) { session = s })
+	m := unansweredRun(t, "inspect", 5*time.Second, nil)
 	var clicked atomic.Bool
 	beforeRefusalWrite = func() {
 		if !clicked.CompareAndSwap(false, true) {
@@ -132,9 +133,7 @@ func TestADecisionArrivingWhileARequestIsDeniedCounts(t *testing.T) {
 	}
 	m.start("launch")
 	run, raw := m.finished()
-	if session == nil {
-		t.Fatal("the run never opened a session")
-	}
+	session := m.provider()
 	if !clicked.Load() || run.ProviderState != "completed" || session.replies.Load() != 1 || len(session.denials()) != 0 {
 		t.Fatalf("clicked %v, replies %d, denied %v: %s", clicked.Load(), session.replies.Load(), session.denials(), raw)
 	}
@@ -144,9 +143,7 @@ func TestADecisionArrivingWhileARequestIsDeniedCounts(t *testing.T) {
 func TestAFollowUpEndsTheImmediateDenialOfAnInspectRun(t *testing.T) {
 	shortContinueRate(t)
 	shortRefusal(t, time.Second)
-	var session *managedTestSession
 	m := unansweredRun(t, "inspect", 3*time.Second, func(s *managedTestSession) {
-		session = s
 		s.continueApproval = "n:2"
 		s.onRefuse = func(int, codingagent.Request) {
 			s.events <- codingagent.Event{Text: "Planned without it", Status: "completed"}
@@ -158,9 +155,7 @@ func TestAFollowUpEndsTheImmediateDenialOfAnInspectRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	rows := m.awaitDecisions(2)
-	if session == nil {
-		t.Fatal("the run never opened a session")
-	}
+	session := m.provider()
 	time.Sleep(200 * time.Millisecond) // an immediate denial would have happened
 	if denied := session.denials(); len(denied) != 1 {
 		t.Fatalf("after a follow-up, denied %v", denied)

@@ -368,7 +368,7 @@ func TestPRGateRunsDCVerifyUnderManvisDeadline(t *testing.T) {
 	t.Setenv("DC_LEAN_KERNEL_TIMEOUT_MS", "")
 	tools := t.TempDir()
 	stub := func(name string) string {
-		p := filepath.Join(tools, name)
+		p := filepath.Join(tools, programName(name))
 		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: a stand-in program under t.TempDir must be executable
 			t.Fatal(err)
 		}

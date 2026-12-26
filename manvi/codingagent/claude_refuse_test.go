@@ -25,7 +25,7 @@ func TestClaudeRefuseDeniesAnExpiredRequestOnce(t *testing.T) {
 	}
 	s.mu.Unlock()
 	if pending == nil {
-		t.Fatal("the captured request is not pending")
+		t.Fatal("the captured approval is not pending")
 	}
 	request.ExpiresAt = expired
 

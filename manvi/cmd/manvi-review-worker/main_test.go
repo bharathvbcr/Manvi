@@ -147,8 +147,13 @@ func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 	if mod.Deps.CredentialsScrubber == nil || mod.Deps.RearmCredentials == nil {
 		t.Fatalf("expected CredentialsScrubber and RearmCredentials to be wired")
 	}
-	if mod.Deps.GrepBinary != "/usr/local/bin/dcgrep" {
-		t.Fatalf("expected GrepBinary=/usr/local/bin/dcgrep, got %q", mod.Deps.GrepBinary)
+	// A setting is made absolute; on Windows this one still lacks its drive.
+	wantGrep, err := filepath.Abs("/usr/local/bin/dcgrep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mod.Deps.GrepBinary != wantGrep {
+		t.Fatalf("expected GrepBinary=%s, got %q", wantGrep, mod.Deps.GrepBinary)
 	}
 	if mod.Deps.SigningKeyID != "manvi-worker-test-key" || !mod.Deps.SigningKey.Equal(priv) {
 		t.Fatalf("expected configured signing key to be wired, got id=%q", mod.Deps.SigningKeyID)
