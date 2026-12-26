@@ -25,7 +25,7 @@ func planAffectedTestsGate(root string, changed, reached []string, whole bool) (
 	p := &gatePlan{root: root, crates: unitSet{}, packages: unitSet{}, suites: map[string]testplan.Group{}, forced: map[string]bool{}, alone: map[string]bool{}, workspaces: map[string]*cargoWorkspace{}}
 	for _, file := range changed {
 		file = path.Clean(filepath.ToSlash(file))
-		ok := true
+		var ok bool
 		switch lang := testplan.DetectLanguage(file); lang {
 		case testplan.LangGo:
 			ok = p.goFile(file, true)

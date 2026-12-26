@@ -387,7 +387,7 @@ func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.P
 			continue // empty, or something the command makes for itself
 		}
 		info, err := os.Lstat(filepath.Join(at, filepath.FromSlash(rel)))
-		if err != nil || !(info.IsDir() || info.Mode().IsRegular()) || seen[rel] {
+		if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) || seen[rel] {
 			continue
 		}
 		if path.Base(rel) == "node_modules" && info.IsDir() {
