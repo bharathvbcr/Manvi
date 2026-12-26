@@ -1002,7 +1002,7 @@ import os, subprocess, sys, tempfile
 sys.path.insert(0, sys.argv[1])
 from mh import tools
 which = sys.argv[2]
-root = tempfile.mkdtemp(prefix="mh-proof-")
+root = os.path.realpath(tempfile.mkdtemp(prefix="mh-proof-"))
 os.makedirs(root + "/mh"); os.makedirs(root + "/.work/x")
 open(root + "/mh/tools.py", "w").write("canary")
 subprocess.run(["mount", "--bind", root, root], check=True)

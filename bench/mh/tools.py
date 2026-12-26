@@ -1129,10 +1129,14 @@ def containment_proves_itself(sandbox=None):
     # Only in a mount namespace that is not this process's: a wrapper that
     # confines nothing would otherwise do it to the host.
     undo = ""
-    if backend == "bwrap":
+    try:
+        own_ns = os.readlink("/proc/self/ns/mnt")
+    except OSError:  # not Linux, or no /proc: nothing to tell the two apart by
+        own_ns = ""
+    if backend == "bwrap" and own_ns:
         undo = (
             "ns=$(readlink /proc/self/ns/mnt); "
-            f'if [ -n "$ns" ] && [ "$ns" != {shlex.quote(os.readlink("/proc/self/ns/mnt"))} ]; then '
+            f'if [ -n "$ns" ] && [ "$ns" != {shlex.quote(own_ns)} ]; then '
             + "".join(f"umount -l {shlex.quote(os.path.realpath(r))} 2>/dev/null; "
                       for r in default_protected_roots() if r)
             + "mount -o remount,rw,bind / 2>/dev/null; " + reads + "fi; ")
