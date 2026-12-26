@@ -153,6 +153,8 @@ The delay between streamed tokens is bounded separately from overall turn timeou
 ### 11. Model-Aware Prompting
 Local open-weight models receive explicit environment descriptions, tool contracts, and stopping conditions that larger frontier models infer automatically. The `llm.local.tool_surface` flag (`full`, `dynamic`, or `core_only`; replacing the deprecated `llm.local.core_tools_only` and `llm.local.dynamic_tools` booleans) allows restricting the offered tools to a minimal subset (`core_only`) or loading extended tools on demand (`dynamic`) for smaller parameter models.
 
+The default is `dynamic`: the first request carries the core tools only, and the model finds and loads the rest when it needs them. The first prompt is shorter, but loading a tool changes the tool list, so the server reads the whole prompt again (120 s for a 14.7k-token prompt on a 27B 4-bit model). Set `llm.local.tool_surface` to `full` to declare every tool up front and keep the list fixed. A deprecated key that you set yourself still applies while `llm.local.tool_surface` is unset.
+
 ### 12. Local Delegation Guard & Loopback Transport
 When the default provider is `local`, `agents.max_spawn_depth` is forced to `0` so a local session delegates nothing and never contends with child models for one device's weights and memory. When a frontier parent explicitly places sub-agents on `local`, pool concurrency is narrowed automatically. Loopback connections bypass proxy lookups and decompression overhead.
 
