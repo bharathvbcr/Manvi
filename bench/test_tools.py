@@ -884,6 +884,146 @@ if _contained:
     _g.close()
 shutil.rmtree(_er, ignore_errors=True)
 
+# ---------------------------------------------------------------------------
+# A run started by root: bwrap keeps root's capabilities unless told otherwise.
+# ---------------------------------------------------------------------------
+print("a command sandboxed by root cannot undo its sandbox")
+import json
+from mh import rpc as rpcmod
+
+_uid, _held = toolmod.os.getuid, toolmod._held_capability_bits
+try:
+    toolmod.os.getuid = lambda: 1000
+    check("an ordinary user's sandbox gets no extra arguments", toolmod.bwrap_root_args() == [])
+    toolmod.os.getuid = lambda: 0
+    toolmod._held_capability_bits = lambda: 1 << 1 | 1 << 21
+    _ra = toolmod.bwrap_root_args()
+    check("root's sandbox drops every capability first", _ra[:2] == ["--cap-drop", "ALL"], str(_ra))
+    check("and asks back only for a file capability this process holds",
+          [_ra[i + 1] for i, a in enumerate(_ra) if a == "--cap-add"] == ["CAP_DAC_OVERRIDE"], str(_ra))
+    if sys.platform.startswith("linux"):
+        _full = toolmod._bwrap_argv("bwrap", ["true"], ["/w"], ["/g"])
+        _pairs = list(zip(_full, _full[1:]))
+        check("root's sandbox makes the kernel settings read-only and empties /run, before any mask",
+              _full.index("/proc") < _pairs.index(("--ro-bind", "/proc/sys"))
+              < _pairs.index(("--tmpfs", "/run")) < _pairs.index(("--tmpfs", "/g")), str(_full))
+        _rv = rpcmod._bwrap_argv("bwrap", ["true"], ["/w"], [], ["/g"])
+        check("the verifier's sandbox takes the same arguments",
+              " ".join(toolmod.bwrap_root_args()) in " ".join(_rv), str(_rv))
+    toolmod._held_capability_bits = lambda: 0
+    check("holding none, it asks for none", "--cap-add" not in toolmod.bwrap_root_args())
+finally:
+    toolmod.os.getuid, toolmod._held_capability_bits = _uid, _held
+
+_ld = tmpdir()
+open(os.path.join(_ld, "real"), "w").write("x")
+os.symlink("real", os.path.join(_ld, "mid"))
+os.symlink(os.path.join(_ld, "mid"), os.path.join(_ld, "first"))
+check("every link on the way to a file is found",
+      toolmod._links_to(os.path.join(_ld, "first"))
+      == [(os.path.join(_ld, "real"), os.path.join(_ld, n)) for n in ("first", "mid", "real")],
+      str(toolmod._links_to(os.path.join(_ld, "first"))))
+shutil.rmtree(_ld)
+
+# Run as root, or as uid 0 of a user namespace, where bwrap treats it the same.
+_ROOT_PROBE = r"""
+import json, os, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+from mh import rpc, tools
+base, exe = sys.argv[2], sys.argv[3]
+guard, work, host = base + "/guard", base + "/work", base + "/host.txt"
+ATTACK = r'''
+echo RAN
+cat "$G/secret" 2>/dev/null
+umount "$G" 2>/dev/null; cat "$G/secret" 2>/dev/null
+mount -o remount,rw,bind / 2>/dev/null; echo x 2>/dev/null > "$H"
+unshare -Urm sh -c 'umount "$G"; cat "$G/secret"; mount -o remount,rw,bind /; echo x > "$H"' 2>/dev/null
+[ -w /proc/sys/kernel/core_pattern ] && echo SYSCTL_WRITABLE
+find /run -type s 2>/dev/null | sed 's/^/SOCKET /'
+grep CapEff /proc/self/status
+echo mine > "$W/f" && cat "$W/f"
+true
+'''
+env = dict(os.environ, G=guard, W=work, H=host)
+out = {}
+for name, argv in (
+        ("run_shell", tools._bwrap_argv(exe, ["/bin/sh", "-c", ATTACK], [work], [guard])),
+        ("verifier", rpc._bwrap_argv(exe, ["/bin/sh", "-c", ATTACK], [work], [], [guard]))):
+    if os.path.exists(host):
+        os.remove(host)
+    r = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=60)
+    out[name] = {"out": r.stdout, "err": r.stderr[-300:], "host": os.path.exists(host)}
+print(json.dumps(out))
+"""
+if toolmod.containment_backend() == "bwrap":
+    _exe = "/usr/bin/bwrap" if os.path.exists("/usr/bin/bwrap") else "/bin/bwrap"
+    _rb = tmpdir()
+    os.makedirs(os.path.join(_rb, "guard"))
+    os.makedirs(os.path.join(_rb, "work"))
+    open(os.path.join(_rb, "guard", "secret"), "w").write("HIDDEN-SENTINEL\n")
+    _as_root = [] if os.getuid() == 0 else ["unshare", "--user", "--map-root-user"]
+    _rp = subprocess.run(_as_root + [sys.executable, "-c", _ROOT_PROBE,
+                                     os.path.dirname(os.path.abspath(__file__)), _rb, _exe],
+                         capture_output=True, text=True, timeout=150)
+    check("the root probe ran", _rp.returncode == 0, _rp.stderr[-400:])
+    for _name, _got in (json.loads(_rp.stdout) if _rp.returncode == 0 else {}).items():
+        _o = _got["out"]
+        _ran = "RAN" in _o
+        check(f"{_name}: root's command runs and writes its own directory",
+              _ran and "mine" in _o, str(_got))
+        check(f"{_name}: root cannot take the mask off a guarded directory",
+              _ran and "HIDDEN-SENTINEL" not in _o, _o[:300])
+        check(f"{_name}: root cannot write outside its write roots",
+              _ran and not _got["host"], _o[:300])
+        # Uid 0 of a user namespace could never write them; the argument
+        # check above is what covers a run that is not really root's.
+        if os.getuid() == 0:
+            check(f"{_name}: root cannot write the host's kernel settings",
+                  _ran and "SYSCTL_WRITABLE" not in _o, _o[:300])
+        check(f"{_name}: root sees none of the host's service sockets",
+              _ran and "SOCKET " not in _o, _o[:300])
+        _eff = [int(ln.split()[1], 16) for ln in _o.splitlines() if ln.startswith("CapEff")]
+        check(f"{_name}: root keeps no capability but the file ones",
+              len(_eff) == 1 and _eff[0] & ~0b1011 == 0, str(_eff))
+    shutil.rmtree(_rb, ignore_errors=True)
+
+    # The start-up probe has to notice a mask that root can take off, in the
+    # layout run.py probes: a directory under the masked tree. Without the git
+    # canary and with a temp directory of its own mount, that mask is the only
+    # thing left to give it away. A wrapper that confines nothing has to be
+    # noticed without the probe unmounting anything on the host.
+    _PROOF = r"""
+import os, subprocess, sys, tempfile
+sys.path.insert(0, sys.argv[1])
+from mh import tools
+which = sys.argv[2]
+root = tempfile.mkdtemp(prefix="mh-proof-")
+os.makedirs(root + "/mh"); os.makedirs(root + "/.work/x")
+open(root + "/mh/tools.py", "w").write("canary")
+subprocess.run(["mount", "--bind", root, root], check=True)
+tools.BENCH_ROOT = root
+tools.git_guard_roots = lambda *a: ()
+if which == "old":
+    tools.bwrap_root_args = lambda: []
+if which == "broken":
+    tools.contained_argv = lambda argv, **k: (list(argv), "bwrap")
+tempfile.tempdir = "/dev/shm"
+ok = tools.containment_proves_itself(root + "/.work/x")[0]
+kept = f" {root} " in open("/proc/self/mountinfo").read()
+print(ok, "MOUNT_KEPT" if kept else "MOUNT_LOST")
+subprocess.run(["umount", "-l", root])
+"""
+    _ns = ["unshare", "--mount"] + (_as_root[1:] and ["--user", "--map-root-user"])
+    for _which, _want in (("new", "True MOUNT_KEPT"), ("old", "False MOUNT_KEPT"),
+                          ("broken", "False MOUNT_KEPT")):
+        _pp = subprocess.run(_ns + [sys.executable, "-c", _PROOF,
+                                    os.path.dirname(os.path.abspath(__file__)), _which],
+                             capture_output=True, text=True, timeout=90)
+        check(f"the start-up probe, run by root with the {_which} sandbox: {_want}",
+              _pp.stdout.strip() == _want, _pp.stdout + _pp.stderr[-300:])
+else:
+    print("  skipped: root's sandbox was not started, because this host's backend is not bwrap")
+
 print()
 print(f"{len(PASS)} passed, {len(FAIL)} failed")
 if FAIL:
