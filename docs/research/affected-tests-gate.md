@@ -453,6 +453,11 @@ matcher to `go/build`'s answer on every Go file of the standard library and of t
 module, except files that need a tool tag such as `goexperiment.x`, which it leaves
 out. The numbers above are the frozen build's.
 
+*Also changed after the measurements*, to fit the binary's size ceiling: Go imports are
+read with `go/scanner` instead of `go/parser`. A test holds the reader to `go/parser`'s
+answer on every Go file of the standard library and of this module, and on every
+one-byte change to a sample header.
+
 *What runs.* A changed Rust or Go file selects its crate or package and everything
 in its workspace that depends on it, read from the manifests and import lines without running
 anything, plus whatever DevMap reached. In Go this crosses into other modules of
