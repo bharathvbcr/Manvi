@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "On Windows, a defect that dereferences nil while `manvi serve` handles a request is far less likely to end the whole server instead of being answered with `E_INTERNAL`. Windows reports such a fault on the request's own small stack, which could overflow."
+}

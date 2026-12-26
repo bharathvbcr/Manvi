@@ -465,6 +465,7 @@ func TestAdvGitSpawnSitesAreTheKnownSet(t *testing.T) {
 		"devcouncil/git_tools.go":       "renders gitSpec command lines (out of scope)",
 		"cmd/manvi/quick_actions.go":    "operator-run (manvi pull|push|issues); no settings",
 		"cmd/manvibench/tasks.go":       "carries hooksPath + fsmonitor (gitHardened)",
+		"cmd/manvibench/drivers.go":     "carries hooksPath + fsmonitor (gitHardened)",
 		"cmd/manvibench/runner.go":      "carries hooksPath + fsmonitor (gitHardened)",
 		"serve/root.go":                 "error label only",
 		"serve/scan.go":                 "error label only",

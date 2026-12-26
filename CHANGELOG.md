@@ -366,6 +366,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] The `manvibench` SWE-agent driver works with SWE-agent 1.1.0: it reads the version from the help output because that release rejects `--version`, no longer requires options the help does not list, gives it a committed git repository and a log folder outside the task, names a local model so its client accepts it, and asks for the patch to be written back from the container. Version probes may take 30 seconds instead of 10.
 - [cli] `manvibench --allow-uncontained-peers` runs harnesses that have no sandbox of their own while Manvi and the graders stay contained. Until now the only way to admit them, `--allow-uncontained`, also turned Manvi's containment off.
 - [cli] `check-parity-matrix.mjs --sync-manifests` matches the benchmark's names `manvi-cli`, `claude` and `codex` to the matrix's tools. Results under those names were dropped without a message, which could leave an older Manvi result beside newer ones for other agents.
+- [waylode, serve] On Windows, a defect that dereferences nil while `manvi serve` handles a request is far less likely to end the whole server instead of being answered with `E_INTERNAL`. Windows reports such a fault on the request's own small stack, which could overflow.
 
 ---
 

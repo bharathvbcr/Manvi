@@ -43,6 +43,7 @@ func TestGatedCommitKeepsTheOperatorsCommitSigning(t *testing.T) {
 			"echo '[GNUPG:] SIG_CREATED D 1 8 00 1 FFFF' >&2\n"+
 			"printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nZmFrZQ==\\n-----END PGP SIGNATURE-----\\n'\n")
 	run(t, f.root, "config", "commit.gpgsign", "true")
+	run(t, f.root, "config", "gpg.format", "openpgp") // a machine may sign with SSH, which runs another program
 	run(t, f.root, "config", "gpg.program", signer)
 	run(t, f.root, "config", "user.signingkey", "ABCD")
 

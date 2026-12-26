@@ -21,6 +21,7 @@ func providersEnv(t *testing.T, key, workspace string) {
 	t.Setenv("ANTHROPIC_API_KEY", key)
 	t.Setenv(credentials.AnthropicWorkspaceEnv, workspace)
 	for _, v := range []string{"XAI_API_KEY", "GROK_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY",
+		"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK", "AWS_PROFILE",
 		credentials.AnthropicFallbackKeyEnv, credentials.AnthropicFallbackWorkspaceEnv} {
 		t.Setenv(v, "")
 	}
