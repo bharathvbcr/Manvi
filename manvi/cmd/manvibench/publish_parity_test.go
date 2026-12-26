@@ -205,7 +205,7 @@ func TestManviInProcessStandaloneTaskAvoidsCheckoutError(t *testing.T) {
 			Protect: []string{"test_slug.py"},
 		},
 	}
-	pipeline, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
+	pipeline, err := harnessrun.BuildPipeline(context.Background(), harnessrun.PipelineConfig{
 		Flags:           reg,
 		Root:            sandboxDir,
 		ExecContainment: devcouncil.ContainmentOff,

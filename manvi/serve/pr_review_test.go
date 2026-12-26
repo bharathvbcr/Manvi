@@ -419,7 +419,7 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 			NewVerifier: func(_, _, _ string) (devcouncil.PathChecker, error) {
 				return checker, nil
 			},
-			Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+			Devmap: func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 		},
 	}
 
@@ -509,7 +509,7 @@ func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, pa
 			return fakeBedrockProvider(srv)
 		},
 		AllowBuiltinRedaction: true,
-		Devmap:                func(string) DevmapClient { return &fakeDevmap{} },
+		Devmap:                func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 	}
 	if configureVerifier {
 		deps.NewVerifier = func(_, _, _ string) (devcouncil.PathChecker, error) {
@@ -1237,7 +1237,7 @@ func TestPRReviewFindingQuotingARedactedLineStillAnchors(t *testing.T) {
 			return fakeBedrockProvider(srv)
 		},
 		AllowBuiltinRedaction: true,
-		Devmap:                func(string) DevmapClient { return &fakeDevmap{} },
+		Devmap:                func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 	}}
 	paramsRaw, err := json.Marshal(PRReviewParams{CheckoutPath: repoDir, BaseSHA: baseSHA, HeadSHA: head,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},

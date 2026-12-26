@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -858,7 +857,7 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 	if strings.TrimSpace(cfg.PublishDir) != "" {
 		fallbackSHA := strings.TrimSpace(asString(protocol["env_git_sha"]))
 		if fallbackSHA == "" {
-			fallbackSHA = resolveGitHeadSHA(cfg.BenchRoot)
+			fallbackSHA = resolveGitHeadSHA(ctx, cfg.BenchRoot)
 		}
 		toolVersions := make(map[string]string, len(active))
 		for _, rd := range active {
@@ -1486,12 +1485,16 @@ func effectiveEpisodeTimeout(cfg RunnerConfig, driverName string) time.Duration 
 	return cfg.Timeout
 }
 
-func resolveGitHeadSHA(dir string) string {
+func resolveGitHeadSHA(ctx context.Context, dir string) string {
 	if strings.TrimSpace(dir) == "" {
 		dir = "."
 	}
-	cmd := exec.Command("git", "-C", dir, "rev-parse", "--short=12", "HEAD") //nolint:gosec // fixed git rev-parse command
-	cmd.Env = childenv.Git()
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	cmd, err := benchGit(ctx, dir, childenv.Git(), "rev-parse", "--short=12", "HEAD")
+	if err != nil {
+		return ""
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -1529,15 +1532,16 @@ func modelServerAnswers(ctx context.Context, baseURL string) error {
 // so hidden-test grading ignores it.
 func initSandboxGitRepo(ctx context.Context, sandboxDir string) error {
 	run := func(args ...string) error {
-		cmd := exec.CommandContext(ctx, "git", gitHardened(args)...) //nolint:gosec // fixed git subcommands on episode sandbox
-		cmd.Dir = sandboxDir
-		cmd.Env = childenv.Git(
+		cmd, err := benchGit(ctx, sandboxDir, childenv.Git(
 			"GIT_TERMINAL_PROMPT=0",
 			"GIT_AUTHOR_NAME=manvibench",
 			"GIT_AUTHOR_EMAIL=manvibench@local",
 			"GIT_COMMITTER_NAME=manvibench",
 			"GIT_COMMITTER_EMAIL=manvibench@local",
-		)
+		), gitHardened(args)...)
+		if err != nil {
+			return fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+		}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))

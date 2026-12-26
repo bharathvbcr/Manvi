@@ -59,7 +59,7 @@ func challenged(t *testing.T, params PRReviewParams, reply, stop string) (PRRevi
 		NewVerifier: func(string, string, string) (devcouncil.PathChecker, error) {
 			return &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}, nil
 		},
-		Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+		Devmap: func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 	}, noGateRigor: true}
 	params.CheckoutPath, params.BaseSHA, params.HeadSHA = root, base, head
 	params.DisableDevMap = true

@@ -139,7 +139,7 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 	// file with settings it does not hold and never named the one that does.
 	reportConfigFiles(out)
 
-	verifier := toolBinary("MANVI_VERIFY_BINARY", "dcverify")
+	verifier := toolBinaryFor(ctx, projectRoot(), "MANVI_VERIFY_BINARY", "dcverify")
 	reportHelperTool(ctx, out, helperToolSpec{
 		Label:  "verifier",
 		Name:   "dcverify",
@@ -173,7 +173,7 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		},
 	})
 
-	searcher := grepClient(projectRoot())
+	searcher := grepClient(ctx, projectRoot())
 	reportHelperTool(ctx, out, helperToolSpec{
 		Label:  "searcher",
 		Name:   "dcgrep",
@@ -218,7 +218,7 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		_, _ = fmt.Fprintln(out, "                  created or written through it; commands that keep state will refuse")
 		_, _ = fmt.Fprintln(out, "  artifact fs     NOT PROBED: the state directory was refused")
 	} else {
-		client := storeClient()
+		client := storeClient(ctx)
 		// Closed when the probe is done: doctor is a command, not a long-lived
 		// process, but the client's child outlives it for a minute otherwise, and
 		// a test binary that runs doctor sees it as a leak.
@@ -273,7 +273,7 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 			},
 		})
 
-		reportDevMap(out, probeCtx, mapClient(projectRoot()))
+		reportDevMap(out, probeCtx, mapClient(ctx, projectRoot()))
 
 		if store, err := newArtifactStore(); err != nil {
 			_, _ = fmt.Fprintf(out, "  artifact fs     NOT PROBED: the artifact store was refused: %s\n", hygiene.EscapeLine(err.Error()))
@@ -282,7 +282,7 @@ func doctorWithState(ctx context.Context, out io.Writer, reg *flags.Registry, st
 		}
 	}
 
-	reportMCPDoctor(out, reg, projectRoot()) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+	reportMCPDoctor(ctx, out, reg, projectRoot())
 
 	_, _ = fmt.Fprintln(out)
 	statuses := credentials.NewResolver().Statuses()

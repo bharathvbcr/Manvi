@@ -910,11 +910,7 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 			}
 		case OpSessionScheduleList:
 			if s.cfg.Scheduler == nil {
-				if !s.reply(conn, Response{ID: req.ID, Error: &Error{
-					Code:      ErrControllerBusy,
-					Retryable: true,
-					Message:   "another client controls this server: reconnect when it has gone, or send " + OpServeTakeover + " to replace it",
-				}}) {
+				if !s.reply(conn, Response{ID: req.ID, Error: schedulesNotOffered()}) {
 					return nil, nil
 				}
 				continue
@@ -940,11 +936,7 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 			}
 		case OpSessionApprovalsList:
 			if s.cfg.Scheduler == nil {
-				if !s.reply(conn, Response{ID: req.ID, Error: &Error{
-					Code:      ErrControllerBusy,
-					Retryable: true,
-					Message:   "another client controls this server: reconnect when it has gone, or send " + OpServeTakeover + " to replace it",
-				}}) {
+				if !s.reply(conn, Response{ID: req.ID, Error: schedulesNotOffered()}) {
 					return nil, nil
 				}
 				continue

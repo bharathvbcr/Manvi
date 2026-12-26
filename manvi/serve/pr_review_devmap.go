@@ -275,7 +275,7 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 		if m.Deps.Devmap == nil {
 			return notAvailable(PRDevMapImpactNotConfigured, "no DevMap client is configured for this host")
 		}
-		client := m.Deps.Devmap(root)
+		client := m.Deps.Devmap(ctx, root)
 		blaster, ok := client.(prReviewBlaster)
 		if client == nil || !ok {
 			return notAvailable(PRDevMapImpactNotConfigured, "the DevMap client cannot run blast")

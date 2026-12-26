@@ -501,7 +501,7 @@ func TestTUIPermissionModeRuntimeEnforcement(t *testing.T) {
 
 	t.Run("plan mode withholds write tools in prepareTurn", func(t *testing.T) {
 		reg := newTestRegistry(t)
-		native, pipeline, err := nativeTools(reg)
+		native, pipeline, err := nativeTools(context.Background(), reg)
 		if err != nil {
 			t.Fatalf("nativeTools: %v", err)
 		}
@@ -651,7 +651,7 @@ func TestACPPermissionModeRuntimeEnforcement(t *testing.T) {
 
 	t.Run("plan mode readOnlyTools strips mutating tools from ACP pipeline", func(t *testing.T) {
 		reg := newTestRegistry(t)
-		_, pipeline, err := agentTools(reg, nil, "sess-acp-plan")
+		_, pipeline, err := agentTools(context.Background(), reg, nil, "sess-acp-plan")
 		if err != nil {
 			t.Fatalf("agentTools: %v", err)
 		}
@@ -1256,7 +1256,7 @@ func TestACPMultiSessionCWDIsolationForToolsAndGate(t *testing.T) {
 		if err := verifyStateDirFor(sess.root); err != nil {
 			return acpTurnResult{}, err
 		}
-		native, pipeline, err := agentTools(srv.reg, approver, sess.id, sess.root) //nolint:contextcheck // agentTools does not accept a context parameter
+		native, pipeline, err := agentTools(ctx, srv.reg, approver, sess.id, sess.root)
 		if err != nil {
 			return acpTurnResult{}, err
 		}

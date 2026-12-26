@@ -858,6 +858,7 @@ func gitSpec(root, index string, args []string) procSpec {
 	spec := procSpec{
 		argv: append([]string{"git", "-c", "core.quotePath=false", "-c", "core.hooksPath=" + os.DevNull,
 			"-c", "core.fsmonitor=false"}, withoutDiffPrograms(args)...),
+		hostProgram: true,
 		dir:         root,
 		timeout:     gitTimeout,
 		stderrLimit: maxGitStderrBytes,

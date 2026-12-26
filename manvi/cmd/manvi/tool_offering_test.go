@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json/v2"
 	"path/filepath"
 	"strings"
@@ -164,7 +165,7 @@ func TestToolOfferingSettingsAreRefusedFromTheRepository(t *testing.T) {
 func TestCoreSurfaceIsSmallerThanTheFullSurface(t *testing.T) {
 	t.Chdir(e2eRepo(t))
 	t.Setenv("MANVI_HARNESS_INIT_ENABLED", "false")
-	_, pipeline, err := nativeToolsWith(registryWith(t, nil), nil)
+	_, pipeline, err := nativeToolsWith(context.Background(), registryWith(t, nil), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

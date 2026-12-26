@@ -78,7 +78,7 @@ type Status struct {
 	NextScheduleIn        int
 	ScheduledState        string
 	DaemonParkedApprovals int
-	// DaemonDown reports active schedules with no daemon running to fire them.
+	// DaemonDown reports active schedules with no daemon that will fire them.
 	DaemonDown bool
 }
 

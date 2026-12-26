@@ -21,6 +21,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/harness"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
@@ -52,6 +53,17 @@ type ManagedSession interface {
 // interprets an ordinary error as proof that the provider did not start.
 type ManagedFactory func(context.Context, codingagent.Options) (ManagedSession, error)
 
+// ManagedServers gives the servers a session of provider working in cwd is
+// started with. It is asked before the attempt is claimed, so that an error from
+// it leaves the saved attempt and its follow-up as they were. A nil list leaves
+// the choice to the factory; an empty one means none.
+type ManagedServers func(ctx context.Context, provider, mode, cwd string) ([]codingagent.McpServer, error)
+
+// SetSessionServers is called once, before the runner is used.
+func (r *ManagedRunner) SetSessionServers(servers ManagedServers) {
+	r.servers = servers
+}
+
 // MaxManagedSessions bounds the provider processes one runner holds at once.
 // How many agents run concurrently is the user's choice, enforced where every
 // attempt is admitted: the task store's runs.prepare, which a host passes the
@@ -74,6 +86,7 @@ type managedStore interface {
 type ManagedRunner struct {
 	client      managedStore
 	factory     ManagedFactory
+	servers     ManagedServers
 	failureText func(error) string
 	mu          sync.Mutex
 	jobs        map[string]*managedJob
@@ -487,8 +500,12 @@ type managedJob struct {
 	activation      json.RawMessage
 	readyActivation json.RawMessage
 	callbacks       map[string]*managedCallback
-	output          strings.Builder
-	truncated       bool
+	// unanswered is set when a request of an inspect run was denied because
+	// nobody decided it, and cleared when a person's decision is delivered. Only
+	// the run's own drive loop touches it.
+	unanswered bool
+	output     strings.Builder
+	truncated  bool
 	// tools is the latest snapshot of each provider tool call, replaced by id.
 	// It is not appended to output until a protocol write, so the text the turn
 	// is still producing stays text. wake is a buffered hint that a decision
@@ -602,6 +619,7 @@ type managedCallback struct {
 	// an unanswered callback no longer applies; the row is already resolved,
 	// whether or not the provider ever confirms (Codex does, Claude does not).
 	delivered bool
+	refused   bool // nobody decided it in time and the run denied it
 }
 type ManagedPrepared struct {
 	ProtocolVersion int    `json:"protocol_version"`
@@ -1617,6 +1635,20 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 	if err == nil && (run.State != "prepared" || run.Kind != "managed" || !codingagent.IsManagedProvider(run.Provider) || run.Revision != job.preparation.ExpectedRevision || len(withHarnessNote(managedTurn(run.Provider, run.Mode, run.Brief.Markdown, job.maxContinue), harnessFileFor(job.harnessRef, run.Provider))) > 128*1024 || strings.TrimSpace(run.Brief.Markdown) == "") {
 		err = errors.New("a managed attempt must be fresh, name a provider with a managed adapter, and carry a complete brief within 128 KiB")
 	}
+	// The store serve runs is judged by the run's folder too, harness or not,
+	// before the checkout is entered or the attempt claimed.
+	if err == nil {
+		if e := hostprogram.CheckHost(ctx, run.Cwd); e != nil {
+			err = dependencyError("component", e)
+		}
+	}
+	var servers []codingagent.McpServer
+	if err == nil && r.servers != nil {
+		var e error
+		if servers, e = r.servers(ctx, run.Provider, run.Mode, run.Cwd); e != nil {
+			err = dependencyError("component", e)
+		}
+	}
 	if err == nil {
 		err = r.enterCheckout(job, run) //nolint:contextcheck // the reaper recheckHeld may start is a runner-lifetime worker ended by Close; this attempt's context must not end it
 	}
@@ -1698,6 +1730,7 @@ func (r *ManagedRunner) prepare(ctx context.Context, job *managedJob) {
 			Provider:          run.Provider,
 			Cwd:               run.Cwd,
 			Mode:              run.Mode,
+			McpServers:        servers,
 			AcknowledgeBypass: run.Bypass,
 			Resume:            resume,
 			MaxTurns:          job.maxTurns,
@@ -2268,7 +2301,22 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 				break
 			}
 		}
-		if e.Text != "" || len(e.Tools) > 0 || e.Request != nil || e.ResolvedID != "" || e.CancelledID != "" || e.Status != "" || e.TurnID != "" {
+		// Once one request went unanswered, the next is not waited for, and is
+		// denied before anybody is shown it.
+		shown := e.Request
+		if shown != nil {
+			if callback := job.callbacks[shown.ID]; callback != nil {
+				if session, ok := refuserFor(job); ok && job.unanswered && !callback.delivered {
+					if err = r.refuse(ctx, job, session, callback); err != nil {
+						break
+					}
+				}
+				if callback.refused {
+					shown = nil
+				}
+			}
+		}
+		if e.Text != "" || len(e.Tools) > 0 || shown != nil || e.ResolvedID != "" || e.CancelledID != "" || e.Status != "" || e.TurnID != "" {
 			se := ManagedStreamEvent{
 				TurnID:           e.TurnID,
 				Text:             e.Text,
@@ -2279,20 +2327,20 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 				CostUSD:          e.CostUSD,
 				TruncatedBySteps: e.TruncatedBySteps,
 			}
-			if e.Request != nil {
+			if shown != nil {
 				decID := ""
-				if cb := job.callbacks[e.Request.ID]; cb != nil {
+				if cb := job.callbacks[shown.ID]; cb != nil {
 					decID = cb.captured.ID
 				}
 				se.Request = &ManagedStreamRequest{
-					ID:         e.Request.ID,
+					ID:         shown.ID,
 					DecisionID: decID,
-					ThreadID:   e.Request.ThreadID,
-					TurnID:     e.Request.TurnID,
-					Kind:       e.Request.Kind,
-					Payload:    e.Request.Payload,
-					Digest:     e.Request.Digest,
-					Questions:  append([]codingagent.Question(nil), e.Request.Questions...),
+					ThreadID:   shown.ThreadID,
+					TurnID:     shown.TurnID,
+					Kind:       shown.Kind,
+					Payload:    shown.Payload,
+					Digest:     shown.Digest,
+					Questions:  append([]codingagent.Question(nil), shown.Questions...),
 				}
 			}
 			job.pushStreamEvent(se)
@@ -2340,6 +2388,7 @@ func (r *ManagedRunner) drive(job *managedJob, brief string) {
 					break
 				}
 				if resumed {
+					job.unanswered = false // whoever sent the follow-up is there
 					// Derived from the job's context, not from the finished turn's, so
 					// nothing nests however many follow-ups a run takes.
 					ctx, cancel = turnContext(job) //nolint:fatcontext // see above
@@ -2435,8 +2484,8 @@ func (r *ManagedRunner) await(ctx context.Context, job *managedJob) (codingagent
 		if callback.delivered {
 			continue
 		}
-		if deadline.IsZero() || callback.request.ExpiresAt.Before(deadline) {
-			deadline = callback.request.ExpiresAt
+		if until := waitsUntil(job, callback); deadline.IsZero() || until.Before(deadline) {
+			deadline = until
 		}
 	}
 	if !deadline.IsZero() && !time.Now().Before(deadline) {
@@ -2932,11 +2981,121 @@ func (r *ManagedRunner) followStatus(id string) (followResult, error) {
 	return followResult{}, errors.New("no follow-up is queued for this run")
 }
 
+// sessionRefuser is a session that can be told no for a request nobody decided,
+// after the request's time is up.
+type sessionRefuser interface {
+	Refuse(context.Context, codingagent.Request, string) error
+}
+
+// refuserFor is the session to deny unanswered requests on. Only an inspect run
+// is carried on past one: every other run ends, as callbackExpiry says.
+func refuserFor(job *managedJob) (sessionRefuser, bool) {
+	if job.mode != "inspect" {
+		return nil, false
+	}
+	session := job.provider
+	if supervised, ok := session.(*supervisedSession); ok {
+		session = supervised.inner
+	}
+	refuser, ok := session.(sessionRefuser)
+	return refuser, ok
+}
+
+// refusedMessage is what the model is told, and refusedReason what is recorded.
+const (
+	refusedMessage = "Nobody answered this permission request. Carry on without it."
+	refusedReason  = "Nobody answered in time; the request was denied"
+)
+
+// refusalLead is how long before its expiry an inspect run's callback stops
+// being waited for: a decision saved by then can still be claimed and
+// delivered. Tests shorten it.
+var refusalLead = 10 * time.Second
+
+// beforeRefusalWrite runs between reading a pending row and cancelling it, the
+// moment a person's decision can still arrive. Tests use it.
+var beforeRefusalWrite = func() {}
+
+// storeExpiry is when the store stops taking a decision or a claim on the
+// callback: its deadline is in whole seconds.
+func storeExpiry(callback *managedCallback) time.Time {
+	return time.Unix(callback.request.ExpiresAt.Unix(), 0)
+}
+
+// waitsUntil is when a callback stops being waited for.
+func waitsUntil(job *managedJob, callback *managedCallback) time.Time {
+	if _, ok := refuserFor(job); ok {
+		return callback.request.ExpiresAt.Add(-refusalLead)
+	}
+	return callback.request.ExpiresAt
+}
+
+// refuse denies one callback nobody decided. The row is cancelled first: the
+// store then takes no decision on it, so a late approval has nowhere to go. A
+// decision that arrived while the row was being read is delivered instead.
+func (r *ManagedRunner) refuse(ctx context.Context, job *managedJob, session sessionRefuser, callback *managedCallback) error {
+	id := callback.request.ID
+	for attempt := 0; ; attempt++ {
+		// Past its expiry a saved decision cannot be delivered, so it is
+		// cancelled with the rest.
+		pendingOnly := time.Now().Before(storeExpiry(callback))
+		closed, err := r.settle(ctx, job, callback, pendingOnly, "cancelled", refusedReason)
+		if closed {
+			break
+		}
+		if attempt > 0 {
+			return errors.Join(err, errors.New("an unanswered request could not be denied"))
+		}
+		if deliverErr := r.deliverDecided(ctx, job); deliverErr != nil {
+			return errors.Join(err, deliverErr)
+		}
+		if callback.delivered || job.callbacks[id] != callback {
+			return nil
+		}
+	}
+	callback.delivered = true // nothing more is awaited from a person
+	callback.refused = true
+	job.unanswered = true
+	if err := session.Refuse(ctx, callback.request, refusedMessage); err != nil && !onlyWithdrawn(err) {
+		return err
+	}
+	return nil
+}
+
+// refuseExpired denies, in an inspect run, every callback no longer waited for.
+func (r *ManagedRunner) refuseExpired(ctx context.Context, job *managedJob) error {
+	session, ok := refuserFor(job)
+	if !ok {
+		return nil
+	}
+	now := time.Now()
+	for _, callback := range job.callbacks {
+		if !callback.delivered && !now.Before(waitsUntil(job, callback)) {
+			if err := r.refuse(ctx, job, session, callback); err != nil {
+				return err
+			}
+			if callback.refused {
+				job.pushStreamEvent(ManagedStreamEvent{CancelledID: callback.request.ID})
+			}
+		}
+	}
+	return nil
+}
+
 func (r *ManagedRunner) decisions(ctx context.Context, job *managedJob) error {
 	job.pending.Store(false)
 	if len(job.callbacks) == 0 {
 		return nil
 	}
+	// Saved decisions first: one saved in time counts, however late it is read.
+	if err := r.deliverDecided(ctx, job); err != nil {
+		return err
+	}
+	return r.refuseExpired(ctx, job)
+}
+
+// deliverDecided writes every saved decision to the provider.
+func (r *ManagedRunner) deliverDecided(ctx context.Context, job *managedJob) error {
 	input, err := json.Marshal(struct {
 		Run   string `json:"run_id"`
 		State string `json:"state"`
@@ -2966,6 +3125,10 @@ func (r *ManagedRunner) decisions(ctx context.Context, job *managedJob) error {
 		if callback == nil || callback.captured.ID != item.ID {
 			return errors.New("saved decision belongs to another live callback")
 		}
+		// An inspect run denies this one below: it can no longer be delivered.
+		if _, ok := refuserFor(job); ok && !time.Now().Before(storeExpiry(callback)) {
+			continue
+		}
 		response := codingagent.Response{Decision: item.Decision}
 		if item.Decision == "answer" {
 			if item.Answer == nil {
@@ -2993,6 +3156,7 @@ func (r *ManagedRunner) decisions(ctx context.Context, job *managedJob) error {
 		// Claude approval was otherwise left live until the run ended and then
 		// recorded as cancelled, the opposite of what happened.
 		callback.delivered = true
+		job.unanswered = false // a person is there again
 		if err = r.resolve(ctx, job, callback, "resolved", deliveredReason); err != nil {
 			return err
 		}
@@ -3048,15 +3212,22 @@ const deliveredReason = "Decision delivered to the provider"
 const withdrawnReason = "The provider withdrew the request before it was answered"
 
 func (r *ManagedRunner) resolve(ctx context.Context, job *managedJob, callback *managedCallback, state, reason string) error {
+	_, err := r.settle(ctx, job, callback, false, state, reason)
+	return err
+}
+
+// settle closes a callback's row and reports whether it is closed afterwards.
+// With pendingOnly a row somebody has decided is left open.
+func (r *ManagedRunner) settle(ctx context.Context, job *managedJob, callback *managedCallback, pendingOnly bool, state, reason string) (bool, error) {
 	input, err := json.Marshal(struct {
 		ID string `json:"id"`
 	}{callback.captured.ID})
 	if err != nil {
-		return err
+		return false, err
 	}
 	raw, err := r.client.Workbench(ctx, "decisions.get", input)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var row struct {
 		Item struct {
@@ -3065,14 +3236,20 @@ func (r *ManagedRunner) resolve(ctx context.Context, job *managedJob, callback *
 		} `json:"item"`
 	}
 	if json.Unmarshal(raw, &row) != nil {
-		return errors.New("invalid callback receipt")
+		return false, errors.New("invalid callback receipt")
 	}
 	if row.Item.State == "resolved" || row.Item.State == "cancelled" {
-		return nil
+		return true, nil
+	}
+	if pendingOnly && row.Item.State != "pending" {
+		return false, nil
+	}
+	if pendingOnly {
+		beforeRefusalWrite()
 	}
 	id, err := generationID()
 	if err != nil {
-		return err
+		return false, err
 	}
 	input, err = json.Marshal(struct {
 		ID       string `json:"id"`
@@ -3084,10 +3261,10 @@ func (r *ManagedRunner) resolve(ctx context.Context, job *managedJob, callback *
 		Reason   string `json:"reason"`
 	}{callback.captured.ID, id, row.Item.Revision, job.owner, job.session, state, reason})
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = r.client.Workbench(ctx, "decisions.resolve", input)
-	return err
+	return err == nil, err
 }
 
 // finish records the end of a run. unconfirmed is the session whose process is

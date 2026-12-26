@@ -12,7 +12,7 @@ import (
 )
 
 func TestProvisionWorktreeWritesRelativePointerAndSurvivesRelocation(t *testing.T) {
-	if !gitversion.SupportsRelativeWorktreePaths(context.Background()) {
+	if !gitversion.SupportsRelativeWorktreePaths(context.Background(), t.TempDir()) {
 		t.Skip("installed git is older than 2.48")
 	}
 

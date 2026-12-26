@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/repocache"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/internal/prreview"
 	"github.com/bharathvbcr/Manvi/manvi/relayworker"
 )
@@ -67,6 +68,12 @@ func buildWorkerFromEnv(cfg workerCLIConfig, getenv func(string) string) (*relay
 	}
 	if redactBin == "" {
 		return nil, errors.New("--dcredact-bin (or MANVI_REDACT_BINARY) is required (fail-closed)")
+	}
+	// A setting is a path or nothing: a bare name would be a file of the folder
+	// the worker was started in.
+	redact := hostprogram.Setting("MANVI_REDACT_BINARY", "dcredact", redactBin)
+	if redact.Refused != "" {
+		return nil, errors.New(redact.Refused)
 	}
 	if info, err := os.Stat(redactBin); err != nil || info.IsDir() {
 		return nil, fmt.Errorf("resolve --dcredact-bin %q: executable not found", redactBin)
@@ -115,6 +122,8 @@ func buildWorkerFromEnv(cfg workerCLIConfig, getenv func(string) string) (*relay
 	}
 	if mapBin == "" {
 		mapBin = "devmap"
+	} else {
+		mapBin = hostprogram.Setting("MANVI_MAP_BINARY", "devmap", mapBin).Path
 	}
 	grepBin := strings.TrimSpace(cfg.dcgrepBin)
 	if grepBin == "" {
@@ -122,6 +131,8 @@ func buildWorkerFromEnv(cfg workerCLIConfig, getenv func(string) string) (*relay
 	}
 	if grepBin == "" {
 		grepBin = "dcgrep"
+	} else {
+		grepBin = hostprogram.Setting("MANVI_GREP_BINARY", "dcgrep", grepBin).Path
 	}
 
 	mod, cleanup, err := prreview.NewModule(prreview.ModuleConfig{
@@ -175,14 +186,14 @@ func run(args []string) int {
 	fs.StringVar(&cfg.workerID, "worker-id", envOr("MANVI_WORKER_ID", "manvi-review-worker"), "Worker instance identifier")
 	fs.DurationVar(&cfg.pollInterval, "poll-interval", envDurationOr("MANVI_WORKER_POLL_INTERVAL", relayworker.DefaultPollInterval), "Idle poll interval for gitpulse-relay")
 	fs.DurationVar(&cfg.reviewTimeout, "review-timeout", envDurationOr("MANVI_REVIEW_TIMEOUT", relayworker.DefaultReviewTimeout), "Per-review execution timeout (default 20m)")
-	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("MANVI_REDACT_BINARY"), "Path to pinned dcredact binary (required, fail-closed)")
+	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("MANVI_REDACT_BINARY"), "Path to pinned dcredact binary (required, fail-closed; a value needs a path, not a bare name)")
 	fs.StringVar(&cfg.signingKeyFile, "signing-key-file", os.Getenv(prreview.SigningKeyFileEnv), "Path to 0600 JSON Ed25519 signing key file for dc.ReviewRecord attestation (required, fail-closed)")
 	fs.StringVar(&cfg.mirrorRoot, "mirror-root", os.Getenv("MANVI_MIRROR_ROOT"), "Optional read-only mirror root for ephemeral git checkouts")
 	fs.StringVar(&cfg.cloneBaseURL, "git-clone-base-url", os.Getenv("MANVI_GIT_CLONE_BASE_URL"), "Unauthenticated HTTPS base URL for read-only git checkouts (default https://github.com)")
 	fs.StringVar(&cfg.repoCacheURL, "repo-cache-url", os.Getenv("MANVI_REPO_CACHE_URL"), "Optional devcouncil-repocache base URL for redeeming checkout leases (https:// or loopback http://)")
 	fs.StringVar(&cfg.repoCacheRedeemPath, "repo-cache-redeem-path", envOr("MANVI_REPO_CACHE_REDEEM_PATH", repocache.DefaultRedeemPath), "Repo-cache lease redeem endpoint path")
-	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("MANVI_MAP_BINARY"), "Path to devmap binary for WarmDevmapPool (default devmap)")
-	fs.StringVar(&cfg.dcgrepBin, "dcgrep-bin", os.Getenv("MANVI_GREP_BINARY"), "Path to dcgrep binary for read-only review_grep tool (default dcgrep)")
+	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("MANVI_MAP_BINARY"), "Path to devmap binary for WarmDevmapPool (default: devmap on PATH; a value needs a path, not a bare name)")
+	fs.StringVar(&cfg.dcgrepBin, "dcgrep-bin", os.Getenv("MANVI_GREP_BINARY"), "Path to dcgrep binary for read-only review_grep tool (default: dcgrep on PATH; a value needs a path, not a bare name)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

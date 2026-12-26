@@ -144,13 +144,13 @@ func TestAdvB29RuntimePoolHammerNeverClosesUnderACallOrExceedsTheBound(t *testin
 		go func(g int) {
 			defer wg.Done()
 			for i := 0; i < iters; i++ {
-				h := p.ForRoot(roots[(g*7+i*13)%nRoots])
+				h := p.ForRoot(context.Background(), roots[(g*7+i*13)%nRoots])
 				if h.pooled {
 					seenMu.Lock()
 					seen[h.client] = true
 					seenMu.Unlock()
 				}
-				c, done := h.lease()
+				c, done := h.lease(context.Background())
 				rec.enter(c)
 				if i%5 == 0 {
 					runtime.Gosched()
@@ -195,8 +195,8 @@ func TestAdvB29RuntimeCloseWhileCallsAreInFlight(t *testing.T) {
 	}
 	var hs []held
 	for i := 0; i < maxWarmDevmapPoolEntries; i++ {
-		h := p.ForRoot(resolvedDir(t))
-		c, done := h.lease()
+		h := p.ForRoot(context.Background(), resolvedDir(t))
+		c, done := h.lease(context.Background())
 		rec.enter(c)
 		hs = append(hs, held{h, c, done})
 	}
@@ -220,7 +220,7 @@ func TestAdvB29RuntimeCloseWhileCallsAreInFlight(t *testing.T) {
 	p.mu.Unlock()
 	// A handle used after Close must not resurrect a pooled entry.
 	for _, x := range hs {
-		c, done := x.h.lease()
+		c, done := x.h.lease(context.Background())
 		done()
 		if c == x.c {
 			t.Errorf("a handle used after Close ran on the client Close already closed (%s)", c.Root)
@@ -229,7 +229,7 @@ func TestAdvB29RuntimeCloseWhileCallsAreInFlight(t *testing.T) {
 			t.Errorf("client for %s closed %d times after a post-Close call, want 1", x.c.Root, n)
 		}
 	}
-	if h := p.ForRoot(resolvedDir(t)); h.pooled {
+	if h := p.ForRoot(context.Background(), resolvedDir(t)); h.pooled {
 		t.Error("ForRoot after Close handed out a pooled client")
 	}
 	p.mu.Lock()
@@ -250,7 +250,7 @@ func TestAdvB29RuntimeReaperAndCloseRace(t *testing.T) {
 		roots := []string{resolvedDir(t), resolvedDir(t), resolvedDir(t)}
 		hs := make([]*PooledDevmap, len(roots))
 		for i, r := range roots {
-			hs[i] = p.ForRoot(r)
+			hs[i] = p.ForRoot(context.Background(), r)
 		}
 		clk.add(warmDevmapIdleTTL + time.Second)
 		var wg sync.WaitGroup
@@ -258,7 +258,7 @@ func TestAdvB29RuntimeReaperAndCloseRace(t *testing.T) {
 		go func() { defer wg.Done(); _ = p.Close() }()
 		go func() { defer wg.Done(); p.reap() }()
 		go func() { defer wg.Done(); _ = p.Close() }()
-		go func() { defer wg.Done(); _, done := hs[0].lease(); done() }()
+		go func() { defer wg.Done(); _, done := hs[0].lease(context.Background()); done() }()
 		wg.Wait()
 		rec.mu.Lock()
 		for _, v := range rec.violations {
@@ -292,7 +292,7 @@ func TestAdvB29RuntimeNoGoroutineLeakAfterClose(t *testing.T) {
 		go func(g int) {
 			defer wg.Done()
 			for i := 0; i < 10; i++ {
-				h := p.ForRoot(filepath.Join(os.TempDir(), fmt.Sprintf("advb29-no-such-%d", (g+i)%24)))
+				h := p.ForRoot(context.Background(), filepath.Join(os.TempDir(), fmt.Sprintf("advb29-no-such-%d", (g+i)%24)))
 				_, _ = h.Status(context.Background())
 			}
 		}(g)
@@ -322,7 +322,7 @@ func TestAdvB29RuntimeCloseDuringRealCallLeavesNoChildBehind(t *testing.T) {
 	}
 	root := resolvedDir(t)
 	p := NewWarmDevmapPool(script)
-	h := p.ForRoot(root)
+	h := p.ForRoot(context.Background(), root)
 	errc := make(chan error, 1)
 	go func() { _, err := h.Dead(context.Background()); errc <- err }()
 	deadline := time.Now().Add(20 * time.Second)
@@ -384,18 +384,18 @@ func TestAdvB29RuntimeEveryClientBusyNewcomersStayUnpooledAndBounded(t *testing.
 	for i := 0; i < maxWarmDevmapPoolEntries; i++ {
 		r := resolvedDir(t)
 		busy[r] = true
-		_, done := p.ForRoot(r).lease()
+		_, done := p.ForRoot(context.Background(), r).lease(context.Background())
 		dones = append(dones, done)
 	}
 	var overflow []string
 	for i := 0; i < 100; i++ {
 		r := resolvedDir(t)
 		overflow = append(overflow, r)
-		h := p.ForRoot(r)
+		h := p.ForRoot(context.Background(), r)
 		if h.pooled {
 			t.Fatalf("newcomer %d was pooled although every client is mid-call", i)
 		}
-		_, done := h.lease()
+		_, done := h.lease(context.Background())
 		done()
 	}
 	p.mu.Lock()
@@ -412,7 +412,7 @@ func TestAdvB29RuntimeEveryClientBusyNewcomersStayUnpooledAndBounded(t *testing.
 		done()
 	}
 	// With the busy clients idle again the pool must recover and pool a newcomer.
-	if h := p.ForRoot(resolvedDir(t)); !h.pooled {
+	if h := p.ForRoot(context.Background(), resolvedDir(t)); !h.pooled {
 		t.Error("the pool did not recover once its clients went idle")
 	}
 }
@@ -421,10 +421,10 @@ func TestAdvB29RuntimeEachDropPathClosesExactlyOnce(t *testing.T) {
 	t.Run("ttl", func(t *testing.T) {
 		p, rec, clk := advPool(t)
 		r := resolvedDir(t)
-		p.ForRoot(r)
+		p.ForRoot(context.Background(), r)
 		clk.add(warmDevmapIdleTTL)
-		p.ForRoot(resolvedDir(t))
-		p.ForRoot(resolvedDir(t))
+		p.ForRoot(context.Background(), resolvedDir(t))
+		p.ForRoot(context.Background(), resolvedDir(t))
 		_ = p.Close()
 		_ = p.Close()
 		if n := closesByRoot(rec, r); n != 1 {
@@ -434,10 +434,10 @@ func TestAdvB29RuntimeEachDropPathClosesExactlyOnce(t *testing.T) {
 	t.Run("deleted root", func(t *testing.T) {
 		p, rec, _ := advPool(t)
 		r := resolvedDir(t)
-		p.ForRoot(r)
+		p.ForRoot(context.Background(), r)
 		_ = os.RemoveAll(r)
-		p.ForRoot(resolvedDir(t))
-		p.ForRoot(resolvedDir(t))
+		p.ForRoot(context.Background(), resolvedDir(t))
+		p.ForRoot(context.Background(), resolvedDir(t))
 		_ = p.Close()
 		if n := closesByRoot(rec, r); n != 1 {
 			t.Fatalf("closed %d times", n)
@@ -451,10 +451,10 @@ func TestAdvB29RuntimeEachDropPathClosesExactlyOnce(t *testing.T) {
 			if i == 0 {
 				first = r
 			}
-			p.ForRoot(r)
+			p.ForRoot(context.Background(), r)
 			clk.add(time.Second)
 		}
-		p.ForRoot(resolvedDir(t)) // evicts first; close is parked
+		p.ForRoot(context.Background(), resolvedDir(t)) // evicts first; close is parked
 		_ = p.Close()
 		if n := closesByRoot(rec, first); n != 1 {
 			t.Fatalf("evicted-then-Closed client closed %d times, want 1", n)
@@ -470,10 +470,10 @@ func TestAdvB29RuntimeEvictionClosesTheChildBeforeForRootReturns(t *testing.T) {
 	roots := make([]string, maxWarmDevmapPoolEntries)
 	for i := range roots {
 		roots[i] = resolvedDir(t)
-		p.ForRoot(roots[i])
+		p.ForRoot(context.Background(), roots[i])
 		clk.add(time.Second)
 	}
-	p.ForRoot(resolvedDir(t))
+	p.ForRoot(context.Background(), resolvedDir(t))
 	if n := closesByRoot(rec, roots[0]); n != 1 {
 		p.mu.Lock()
 		pending := len(p.pendingClose)
@@ -490,18 +490,18 @@ func TestAdvB29RuntimeLeaseEvictionClosesTheChildBeforeLeaseReturns(t *testing.T
 	var h0 *PooledDevmap
 	for i := range roots {
 		roots[i] = resolvedDir(t)
-		h := p.ForRoot(roots[i])
+		h := p.ForRoot(context.Background(), roots[i])
 		if i == 0 {
 			h0 = h
 		}
 		clk.add(time.Second)
 	}
-	p.ForRoot(resolvedDir(t)) // evicts roots[0]
-	p.ForRoot(resolvedDir(t)) // evicts roots[1]; this lookup's sweep closes roots[0]
+	p.ForRoot(context.Background(), resolvedDir(t)) // evicts roots[0]
+	p.ForRoot(context.Background(), resolvedDir(t)) // evicts roots[1]; this lookup's sweep closes roots[0]
 	if h0 == nil {
 		t.Fatal("setup: no first handle")
 	}
-	_, done := h0.lease() // stale: re-resolves, evicting another idle client
+	_, done := h0.lease(context.Background()) // stale: re-resolves, evicting another idle client
 	done()
 	p.mu.Lock()
 	pending := len(p.pendingClose)
@@ -520,7 +520,7 @@ func TestAdvB29RuntimeSymlinkedRootAndTargetShareOneEntry(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Skip(err)
 	}
-	if p.ForRoot(link) != p.ForRoot(target) {
+	if p.ForRoot(context.Background(), link) != p.ForRoot(context.Background(), target) {
 		t.Fatal("a symlinked root and its target got two pool entries")
 	}
 	other := resolvedDir(t)
@@ -530,7 +530,7 @@ func TestAdvB29RuntimeSymlinkedRootAndTargetShareOneEntry(t *testing.T) {
 	if err := os.Symlink(other, link); err != nil {
 		t.Fatal(err)
 	}
-	if p.ForRoot(link) == p.ForRoot(target) {
+	if p.ForRoot(context.Background(), link) == p.ForRoot(context.Background(), target) {
 		t.Fatal("a retargeted symlink still resolves to the old target's client")
 	}
 }
@@ -542,7 +542,7 @@ func TestAdvB29RuntimeRootDeletedAndRecreatedGetsAFreshClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := p.ForRoot(root)
+	old := p.ForRoot(context.Background(), root)
 	// The new directory is made while the old one still exists and renamed
 	// into place after the old one is gone, so the two are different
 	// directories on every filesystem. Removing and then making it again
@@ -565,7 +565,7 @@ func TestAdvB29RuntimeRootDeletedAndRecreatedGetsAFreshClient(t *testing.T) {
 	if os.SameFile(before, after) {
 		t.Skip("the filesystem reused the inode; identity cannot be told apart")
 	}
-	got := p.ForRoot(root)
+	got := p.ForRoot(context.Background(), root)
 	if got == old {
 		t.Fatalf("the warm child started in the deleted directory (old inode) still serves the recreated root; closes=%d", closesByRoot(rec, root))
 	}
@@ -574,18 +574,18 @@ func TestAdvB29RuntimeRootDeletedAndRecreatedGetsAFreshClient(t *testing.T) {
 func TestAdvB29RuntimeRootReplacedByAFileDropsItsClient(t *testing.T) {
 	p, rec, _ := advPool(t)
 	root := resolvedDir(t)
-	old := p.ForRoot(root)
+	old := p.ForRoot(context.Background(), root)
 	if err := os.RemoveAll(root); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(root, []byte("not a directory"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	p.ForRoot(resolvedDir(t)) // any lookup sweeps
+	p.ForRoot(context.Background(), resolvedDir(t)) // any lookup sweeps
 	if n := closesByRoot(rec, root); n != 1 {
 		t.Fatalf("a root that is now a regular file kept its warm client (closes=%d)", n)
 	}
-	if again := p.ForRoot(root); again == old && again.pooled {
+	if again := p.ForRoot(context.Background(), root); again == old && again.pooled {
 		t.Fatal("a file path is still served by the pooled client for the old directory")
 	}
 }
@@ -601,7 +601,7 @@ func TestAdvB29RuntimeCaseVariantOfARootIsTheSameEntry(t *testing.T) {
 	if _, err := os.Stat(lower); err != nil {
 		t.Skip("case-sensitive filesystem")
 	}
-	if p.ForRoot(mixed) != p.ForRoot(lower) {
+	if p.ForRoot(context.Background(), mixed) != p.ForRoot(context.Background(), lower) {
 		p.mu.Lock()
 		n := len(p.clients)
 		p.mu.Unlock()
@@ -614,15 +614,15 @@ func TestAdvB29RuntimeCaseVariantOfARootIsTheSameEntry(t *testing.T) {
 func TestAdvB29RuntimeTTLBoundary(t *testing.T) {
 	p, rec, clk := advPool(t)
 	edge, justInside := resolvedDir(t), resolvedDir(t)
-	p.ForRoot(edge)
-	p.ForRoot(justInside)
+	p.ForRoot(context.Background(), edge)
+	p.ForRoot(context.Background(), justInside)
 	clk.add(warmDevmapIdleTTL - time.Nanosecond)
-	p.ForRoot(resolvedDir(t))
+	p.ForRoot(context.Background(), resolvedDir(t))
 	if closesByRoot(rec, edge) != 0 || closesByRoot(rec, justInside) != 0 {
 		t.Fatal("a client was closed one nanosecond inside the TTL")
 	}
 	clk.add(time.Nanosecond) // idle exactly TTL
-	p.ForRoot(resolvedDir(t))
+	p.ForRoot(context.Background(), resolvedDir(t))
 	if closesByRoot(rec, edge) != 1 {
 		t.Fatalf("a client idle exactly the TTL was closed %d times, want 1", closesByRoot(rec, edge))
 	}
@@ -640,11 +640,11 @@ func TestAdvB29RuntimeProductionClockIsMonotonic(t *testing.T) {
 func TestAdvB29RuntimeClockStepBackwardsStillExpiresIdleClients(t *testing.T) {
 	p, rec, clk := advPool(t)
 	old := resolvedDir(t)
-	p.ForRoot(old)
+	p.ForRoot(context.Background(), old)
 	clk.add(-time.Hour)
-	p.ForRoot(resolvedDir(t))
+	p.ForRoot(context.Background(), resolvedDir(t))
 	clk.add(warmDevmapIdleTTL + time.Second) // TTL+1s of real time since old was last used
-	p.ForRoot(resolvedDir(t))
+	p.ForRoot(context.Background(), resolvedDir(t))
 	if closesByRoot(rec, old) != 1 {
 		t.Fatalf("a client idle for more than the TTL since a backwards clock step survives (closes=%d)", closesByRoot(rec, old))
 	}
@@ -653,7 +653,7 @@ func TestAdvB29RuntimeClockStepBackwardsStillExpiresIdleClients(t *testing.T) {
 func TestAdvB29RuntimeSweepWithTheLockContended(t *testing.T) {
 	p, _, clk := advPool(t)
 	roots := []string{resolvedDir(t), resolvedDir(t)}
-	p.ForRoot(roots[0])
+	p.ForRoot(context.Background(), roots[0])
 	clk.add(warmDevmapIdleTTL + time.Second)
 	p.mu.Lock()
 	var wg sync.WaitGroup
@@ -661,8 +661,8 @@ func TestAdvB29RuntimeSweepWithTheLockContended(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			h := p.ForRoot(roots[i%2])
-			_, done := h.lease()
+			h := p.ForRoot(context.Background(), roots[i%2])
+			_, done := h.lease(context.Background())
 			done()
 		}(i)
 	}
@@ -736,8 +736,8 @@ func liveMCPChildren(logPath string) []int {
 func TestAdvB29RuntimeCallReachingAClientAfterPoolCloseLeaksNoChild(t *testing.T) {
 	script, logPath, _ := fakeMCPDevmap(t, false)
 	p := NewWarmDevmapPool(script)
-	h := p.ForRoot(resolvedDir(t))
-	c, done := h.lease() // the call is in flight as far as the pool knows
+	h := p.ForRoot(context.Background(), resolvedDir(t))
+	c, done := h.lease(context.Background()) // the call is in flight as far as the pool knows
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -754,7 +754,7 @@ func TestAdvB29RuntimeCallReachingAClientAfterPoolCloseLeaksNoChild(t *testing.T
 func TestAdvB29RuntimeCloseDuringAnInFlightWarmCallLeaksNoChild(t *testing.T) {
 	script, logPath, calledPath := fakeMCPDevmap(t, true)
 	p := NewWarmDevmapPool(script)
-	h := p.ForRoot(resolvedDir(t))
+	h := p.ForRoot(context.Background(), resolvedDir(t))
 	errc := make(chan error, 1)
 	go func() { _, err := h.Dead(context.Background()); errc <- err }()
 	deadline := time.Now().Add(20 * time.Second)

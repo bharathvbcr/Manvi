@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 
@@ -180,7 +181,8 @@ func wakeUpKeyWarning(provider string, secret credentials.Secret, daemonHas, our
 	if provider == local.Name || provider == labs.Name {
 		verdict = "may fail" // whether that server checks a key is not known here
 	}
-	start := fmt.Sprintf("in this project, from a shell that has %s set, run: manvi serve --listen %s", name, shellQuote(socketPath))
+	start := fmt.Sprintf("in this project, from a shell that has %s set, run: manvi %s",
+		name, strings.Join(daemonServeArgs(shellQuote(socketPath)), " "))
 	if ours {
 		return fmt.Sprintf("warning: this wake-up %s: the manvi serve daemon this terminal started has no %s, "+
 			"because a provider key is never passed on to it. Before the wake-up is due, stop that daemon and, %s",

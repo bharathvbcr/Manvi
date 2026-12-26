@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"sync"
@@ -101,8 +102,8 @@ func reportMCPRefusals(w io.Writer, mgr *mcp.Manager) {
 // servers it will offer, and every declaration it refused, each with its reason.
 // A subsystem that could not be built is reported as that, not left out, because
 // an omitted row reads as a healthy one.
-func reportMCPDoctor(out io.Writer, reg *flags.Registry, root string) {
-	mgr, err := buildMCP(reg, root)
+func reportMCPDoctor(ctx context.Context, out io.Writer, reg *flags.Registry, root string) {
+	mgr, err := buildMCP(ctx, reg, root)
 	if err != nil {
 		_, _ = fmt.Fprintf(out, "  mcp             UNAVAILABLE: %s\n", hygiene.EscapeLine(err.Error()))
 		return

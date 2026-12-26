@@ -194,7 +194,7 @@ func TestVerifyRefusesWhileAHarnessBlockIsLive(t *testing.T) {
 	root := scanRepo(t, map[string]string{"AGENTS.md": "rules\n"})
 	runner, err := NewVerifyRunner(VerifyDeps{
 		Client: storeguard.NewClient(t, "/does/not/exist/dcstore", filepath.Join(t.TempDir(), "p.sqlite")), Critic: &scriptedCritic{},
-		Devmap: func(string) DevmapClient { return &fakeDevmap{} }, Lease: busyAlways,
+		Devmap: func(context.Context, string) DevmapClient { return &fakeDevmap{} }, Lease: busyAlways,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -211,8 +211,8 @@ func TestVerifyRefusesWhileAHarnessBlockIsLive(t *testing.T) {
 func TestScanRefusesWhileAHarnessBlockIsLive(t *testing.T) {
 	root := scanRepo(t, map[string]string{"AGENTS.md": "rules\n"})
 	runner, err := NewScanRunner(ScanDeps{
-		Devmap: func(string) ScanDevmap { return &scanFakeDevmap{} },
-		Text:   func(string) ScanText { return &scanFakeText{} },
+		Devmap: func(context.Context, string) ScanDevmap { return &scanFakeDevmap{} },
+		Text:   func(context.Context, string) ScanText { return &scanFakeText{} },
 		Board:  &scanFakeBoard{}, Lease: busyAlways,
 	})
 	if err != nil {

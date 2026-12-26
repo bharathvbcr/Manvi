@@ -16,7 +16,7 @@ import (
 func TestBuildTurnSurfaceCoreOnlyExcludesExtendedAndDiscoveryAndRebuildsContainers(t *testing.T) {
 	stubDevmapForTest(t)
 	reg := newTestRegistry(t)
-	_, pipeline, err := nativeToolsWith(reg, nil)
+	_, pipeline, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -130,7 +130,7 @@ func TestBuildTurnSurfaceCoreOnlyExcludesExtendedAndDiscoveryAndRebuildsContaine
 func TestTUITurnTransitionsDoNotMutateBasePipelineAndPreserveDynamicActivations(t *testing.T) {
 	stubDevmapForTest(t)
 	reg := newTestRegistry(t)
-	native, pipeline, err := nativeToolsWith(reg, nil)
+	native, pipeline, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -295,7 +295,7 @@ func TestTUITurnTransitionsDoNotMutateBasePipelineAndPreserveDynamicActivations(
 
 func TestSubAgentInheritsCoreOnlyTurnSurfaceCeiling(t *testing.T) {
 	reg := newTestRegistry(t)
-	native, pipeline, err := nativeToolsWith(reg, nil)
+	native, pipeline, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}

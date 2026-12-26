@@ -6,13 +6,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
@@ -88,7 +88,7 @@ var (
 
 const devCLIProbeCacheMax = 64
 
-func cachedIsGoDevCouncilBinary(ctx context.Context, envBinary, resolved string) bool {
+func cachedIsGoDevCouncilBinary(ctx context.Context, envBinary, resolved, searchPath string) bool {
 	absPath := resolved
 	if abs, err := filepath.Abs(resolved); err == nil {
 		absPath = abs
@@ -110,7 +110,7 @@ func cachedIsGoDevCouncilBinary(ctx context.Context, envBinary, resolved string)
 		}
 	}
 
-	goBinary := isGoDevCouncilBinary(ctx, resolved)
+	goBinary := isGoDevCouncilBinary(ctx, resolved, searchPath)
 	if statErr == nil && ctx.Err() == nil {
 		devCLIProbeMu.Lock()
 		if len(devCLIProbeCache) >= devCLIProbeCacheMax {
@@ -122,42 +122,44 @@ func cachedIsGoDevCouncilBinary(ctx context.Context, envBinary, resolved string)
 	return goBinary
 }
 
-// resolveDevCLI locates the DevCouncil CLI and reports whether it speaks the
-// Go `devcouncil` subcommand surface (`doctor`, `tool call`).
+// resolveDevCLI locates the DevCouncil CLI for the repository at root and
+// reports whether it speaks the Go `devcouncil` subcommand surface (`doctor`,
+// `tool call`). searchPath is the PATH to run it with.
 //
-// An explicit MANVI_DEVCOUNCIL_BINARY pin is honoured verbatim (probing only if
-// the filename looks like a real devcouncil binary so custom wrappers are not
-// double-invoked). Without a pin, only `devcouncil` on PATH is checked — never
-// bare `dev` — and it must positively identify itself via `--json --version`.
-func resolveDevCLI(ctx context.Context) (bin string, goBinary bool, err error) {
-	if pinned := strings.TrimSpace(os.Getenv(devInspectEnvBinary)); pinned != "" {
-		resolved, lookErr := exec.LookPath(pinned)
-		if lookErr != nil {
-			return "", false, fmt.Errorf("%s=%q is not executable: %w", devInspectEnvBinary, pinned, lookErr)
+// An explicit MANVI_DEVCOUNCIL_BINARY pin is honoured (probing only if the
+// filename looks like a real devcouncil binary so custom wrappers are not
+// double-invoked). Without a pin, only `devcouncil` is looked up, the way git
+// is for this repository — never bare `dev` — and it must positively identify
+// itself via `--json --version`.
+func resolveDevCLI(ctx context.Context, root string) (bin string, goBinary bool, searchPath string, err error) {
+	pinned := strings.TrimSpace(os.Getenv(devInspectEnvBinary))
+	program, err := hostprogram.Chosen(ctx, pinned, "devcouncil", root)
+	if err != nil {
+		if pinned != "" {
+			return "", false, "", fmt.Errorf("%s=%q is not executable: %w", devInspectEnvBinary, pinned, err)
 		}
-		return pinned, cachedIsGoDevCouncilBinary(ctx, pinned, resolved), nil
+		return "", false, "", fmt.Errorf(
+			"no Go `devcouncil` to run (%w); use native tools (%s) or set %s to a devcouncil binary",
+			err, devInspectNativeRoutes, devInspectEnvBinary)
 	}
-	resolved, lookErr := exec.LookPath("devcouncil")
-	if lookErr != nil {
-		return "", false, fmt.Errorf(
-			"no Go `devcouncil` on PATH; use native tools (%s) or set %s to a devcouncil binary",
+	if pinned != "" {
+		return program.Path, cachedIsGoDevCouncilBinary(ctx, pinned, program.Path, program.SearchPath), program.SearchPath, nil
+	}
+	if !cachedIsGoDevCouncilBinary(ctx, "", program.Path, program.SearchPath) {
+		return "", false, "", fmt.Errorf(
+			"`devcouncil` on PATH did not identify itself as Go DevCouncil on `--json --version`; "+
+				"use native tools (%s) or set %s to a binary you own",
 			devInspectNativeRoutes, devInspectEnvBinary)
 	}
-	if !cachedIsGoDevCouncilBinary(ctx, "", resolved) {
-		return "", false, fmt.Errorf(
-			"`devcouncil` on PATH (%s) did not identify itself as Go DevCouncil on `--json --version`; "+
-				"use native tools (%s) or set %s to a binary you own",
-			resolved, devInspectNativeRoutes, devInspectEnvBinary)
-	}
-	return resolved, true, nil
+	return program.Path, true, program.SearchPath, nil
 }
 
 // isGoDevCouncilBinary runs `<bin> --json --version` and requires the canonical
 // Go DevCouncil identity payload `{"ok":true,"component":"devcouncil",...}`.
-func isGoDevCouncilBinary(ctx context.Context, bin string) bool {
+func isGoDevCouncilBinary(ctx context.Context, bin, searchPath string) bool {
 	child := runProc(ctx, procSpec{
 		argv:        []string{bin, "--json", "--version"},
-		env:         childenv.Inherit(),
+		env:         append(childenv.Inherit(), "PATH="+searchPath),
 		timeout:     devInspectProbeTimeout,
 		stdoutLimit: 4 << 10,
 		stderrLimit: 4 << 10,
@@ -190,7 +192,7 @@ func (r *Registry) devInspect(ctx context.Context, call tools.Call) tools.Result
 		return tools.Errorf("unknown section %q; use status, gaps, or check", args.Section)
 	}
 
-	bin, goBinary, err := resolveDevCLI(ctx)
+	bin, goBinary, searchPath, err := resolveDevCLI(ctx, r.deps.Root)
 	if err != nil {
 		return unavailable("the devcouncil CLI", err)
 	}
@@ -223,7 +225,7 @@ func (r *Registry) devInspect(ctx context.Context, call tools.Call) tools.Result
 
 	// A pinned inspect binary may spawn children; runProc reaches them.
 	child := runProc(ctx, procSpec{
-		argv: argv, dir: r.deps.Root, env: childenv.Inherit(), timeout: devInspectTimeout,
+		argv: argv, dir: r.deps.Root, env: append(childenv.Inherit(), "PATH="+searchPath), timeout: devInspectTimeout,
 		stdoutLimit: maxGitOutputBytes, stderrLimit: 32 * 1024,
 	})
 	if child.timedOut {

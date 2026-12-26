@@ -19,6 +19,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/internal/prreview"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -374,7 +375,7 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 			return regErr
 		}
 		allowExec := affectedTests || len(requiredChecks) > 0
-		built, cleanup, buildErr := buildCLIReviewModule(reg, storeDB, allowExec)
+		built, cleanup, buildErr := buildCLIReviewModule(ctx, reg, storeDB, allowExec)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -450,6 +451,11 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 		mod.Deps.OnProgress = progress.write
 	}
 
+	// A store opened above also records the reviewed checkout, so that one
+	// judges it too.
+	if mod.Deps.Store != nil {
+		runCtx = hostprogram.WithHost(runCtx, component("MANVI_STORE_BINARY", "dcstore"))
+	}
 	res, rpcErr := mod.RunPRReview(runCtx, params)
 	if rpcErr != nil {
 		return fmt.Errorf("review [%s]: %s", rpcErr.Code, rpcErr.Message)
@@ -492,7 +498,7 @@ func reviewEgressConsent(flagValue, envValue string) (*serve.PRReviewEgressConse
 	}
 }
 
-func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerificationExec bool) (*serve.PRReviewModule, func(), error) {
+func buildCLIReviewModule(ctx context.Context, reg *flags.Registry, storeDB string, allowVerificationExec bool) (*serve.PRReviewModule, func(), error) {
 	scrubber := newArmedScrubber(nil)
 	redactBin := toolBinary("MANVI_REDACT_BINARY", dcredact.ComponentID)
 	if os.Getenv("MANVI_REDACT_BINARY") == "" && !isExecutableFile(redactBin) {
@@ -515,17 +521,29 @@ func buildCLIReviewModule(reg *flags.Registry, storeDB string, allowVerification
 		}
 	}
 	if dbPath != "" {
-		sc := store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), dbPath)
+		storeCtx, slowLookup := hostprogram.WatchLookups(ctx)
+		sc := store.New(toolBinaryFor(storeCtx, projectRoot(), "MANVI_STORE_BINARY", "dcstore"), dbPath)
+		if err := slowLookup(); err != nil {
+			sc.Close()
+			return nil, nil, err
+		}
 		extraCleanups = append(extraCleanups, func() { sc.Close() })
 		reviewStore = sc
 	}
 
+	mapProgram := component("MANVI_MAP_BINARY", "devmap")
+	verifierProgram := component("MANVI_VERIFY_BINARY", "dcverify")
+	grepProgram := component("MANVI_GREP_BINARY", "dcgrep")
 	return prreview.NewModule(prreview.ModuleConfig{
 		NewProvider:           prReviewProviderFactory(reg, scrubber),
-		MapBinary:             toolBinary("MANVI_MAP_BINARY", "devmap"),
-		VerifierBinary:        toolBinary("MANVI_VERIFY_BINARY", "dcverify"),
+		MapBinary:             mapProgram.Path,
+		MapChosen:             mapProgram.Chosen,
+		VerifierBinary:        verifierProgram.Path,
+		VerifierChosen:        verifierProgram.Chosen,
+		VerifierRejected:      verifierProgram.Rejected,
 		RedactBinary:          redactBin,
-		GrepBinary:            toolBinary("MANVI_GREP_BINARY", "dcgrep"),
+		GrepBinary:            grepProgram.Path,
+		GrepChosen:            grepProgram.Chosen,
 		Scrubber:              scrubber,
 		ArmScrubber:           armScrubber,
 		NewSessionLog:         newSessionLog,

@@ -78,7 +78,7 @@ func newChainRepo(t *testing.T) *chainRepo {
 		NewBedrock:   func() llm.Provider { return fakeBedrockProvider(r.srv) },
 		RedactBinary: makeFakeDCRedactForServe(t, "", 0), RequireRedactBinary: true,
 		SigningKeyID: "chain-test-key", SigningKey: priv,
-		Devmap: func(string) DevmapClient {
+		Devmap: func(context.Context, string) DevmapClient {
 			return &chainDevmap{
 				fakeBlastDevmap: fakeBlastDevmap{byKind: map[mapclient.QueryKind]string{
 					devmapext.QueryClones:   `{"groups":{"hidden":0,"items":[]},"resolution":"Available"}`,

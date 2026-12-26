@@ -231,7 +231,7 @@ func TestPRReviewOfCodeUnderAGeneratedPath(t *testing.T) {
 					devmapext.QuerySuspects: `{"complete":true,"suspects":[]}`,
 				},
 			}
-			mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+			mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 			mod.noGateRigor = false
 			res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head, CoveragePath: writeCover(t, "g_gen.go", "a.go")})
 			if got := omissionOf(res.FilesOmitted, "g_gen.go"); got != c.wantReason {

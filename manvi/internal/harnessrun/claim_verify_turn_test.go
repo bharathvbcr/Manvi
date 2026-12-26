@@ -212,7 +212,7 @@ func TestBuildPipelineChecksClaimsOnlyWhenAsked(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			pipe, err := BuildPipeline(PipelineConfig{
+			pipe, err := BuildPipeline(context.Background(), PipelineConfig{
 				Flags:                 reg,
 				Root:                  t.TempDir(),
 				ExecContainment:       devcouncil.ContainmentOff,

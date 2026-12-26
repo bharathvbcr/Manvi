@@ -764,7 +764,10 @@ type harnessHost struct {
 	syncMu        sync.Mutex
 	approvalCards map[string]*approvalCard
 	noDaemonSpawn bool
-	credOnce      sync.Once
+	// daemonPost takes what a daemon poll reports in place of the runner. Set in
+	// tests, where there is no terminal to build a runner for.
+	daemonPost func(tui.Action)
+	credOnce   sync.Once
 	// resolver is this process's one credential resolver, and scrubber is the
 	// backstop armed from it. One of each, shared: a scrubber armed from a
 	// resolver that some other part of the process replaced is a backstop that
@@ -859,18 +862,18 @@ func (h *harnessHost) Commands() []tui.CommandSpec {
 // the gate its tool surface writes through, not a second one built beside it.
 // Two gates are two ledgers and two navigation indexes, and nothing in the
 // running system ever prints which of them answered.
-func newSessionState(reg *flags.Registry, id, storeID string, approver ui.Approver) (*tuiSession, error) {
-	return newSessionStateWithLog(reg, id, storeID, newSessionLog(), approver)
+func newSessionState(ctx context.Context, reg *flags.Registry, id, storeID string, approver ui.Approver) (*tuiSession, error) {
+	return newSessionStateWithLog(ctx, reg, id, storeID, newSessionLog(), approver)
 }
 
 // newSessionStateWithLog builds one session's harness state backed by log,
 // replaying any recorded tool activations when resuming an existing session.
-func newSessionStateWithLog(reg *flags.Registry, id, storeID string, log *session.Log, approver ui.Approver) (*tuiSession, error) {
+func newSessionStateWithLog(ctx context.Context, reg *flags.Registry, id, storeID string, log *session.Log, approver ui.Approver) (*tuiSession, error) {
 	// The session's own approval seam is attached to its tools, so a blocked
 	// write escalates to this session's card rather than to whichever one
 	// happens to be on screen. The surface is the agent's: it carries the
 	// work_* board tools, named in their audit trail by storeID.
-	native, pipeline, err := agentTools(reg, approver, storeID)
+	native, pipeline, err := agentTools(ctx, reg, approver, storeID)
 	if err != nil {
 		return nil, err
 	}
@@ -1181,9 +1184,9 @@ func (h *harnessHost) NewSession(ctx context.Context) (string, string, error) {
 	var s *tuiSession
 	restoreStderr := suppressMCPRefusalsOnStderr()
 	if resumedLog != nil {
-		s, err = newSessionStateWithLog(h.reg, id, storeID, resumedLog, approver) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+		s, err = newSessionStateWithLog(ctx, h.reg, id, storeID, resumedLog, approver)
 	} else {
-		s, err = newSessionState(h.reg, id, storeID, approver) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+		s, err = newSessionState(ctx, h.reg, id, storeID, approver)
 	}
 	restoreStderr()
 	if err != nil {
@@ -1939,8 +1942,8 @@ var hostSlashCommands = sync.OnceValue(func() []hostSlashCommand {
 				Summary: "list native DevCouncil tools",
 				Detail:  "List the native DevCouncil tools an agent can call.",
 			},
-			handler: func(_ context.Context, env commandEnv, args []string) (string, error) {
-				return "", toolsCommand(env.out, env.host.reg, args) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+			handler: func(ctx context.Context, env commandEnv, args []string) (string, error) {
+				return "", toolsCommand(ctx, env.out, env.host.reg, args)
 			},
 		},
 		{

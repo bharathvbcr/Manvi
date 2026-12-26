@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
@@ -40,6 +41,9 @@ func executeScheduledSessionTurn(
 	if err := checkScheduledWorkspace(sched.WorkDir); err != nil {
 		return err
 	}
+	if err := hostprogram.CheckHost(ctx, sched.WorkDir); err != nil {
+		return err
+	}
 	runReg, plan, err := scheduledRegistry(reg, sched)
 	if err != nil {
 		return err
@@ -64,7 +68,7 @@ func executeScheduledSessionTurn(
 	}
 
 	viewID := "D-" + sched.ID
-	s, err := newSessionStateWithLog(runReg, viewID, sched.SessionID, loadedLog, approver) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it
+	s, err := newSessionStateWithLog(ctx, runReg, viewID, sched.SessionID, loadedLog, approver)
 	if err != nil {
 		return fmt.Errorf("build session %s: %w", sched.SessionID, err)
 	}

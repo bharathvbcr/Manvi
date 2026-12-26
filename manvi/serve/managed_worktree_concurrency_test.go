@@ -187,8 +187,8 @@ func TestWarmDevmapPoolReusesUpToBoundAndClosesCleanly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c1 := pool.ForRoot(realRoot)
-	c2 := pool.ForRoot(symlinkRoot)
+	c1 := pool.ForRoot(context.Background(), realRoot)
+	c2 := pool.ForRoot(context.Background(), symlinkRoot)
 	if c1 != c2 {
 		t.Fatal("WarmDevmapPool created distinct clients for canonical root and its symlink")
 	}
@@ -196,8 +196,8 @@ func TestWarmDevmapPoolReusesUpToBoundAndClosesCleanly(t *testing.T) {
 	pooled := []*PooledDevmap{c1}
 	for i := 1; i < maxWarmDevmapPoolEntries; i++ {
 		r := resolvedDir(t)
-		c := pool.ForRoot(r)
-		if c != pool.ForRoot(r) {
+		c := pool.ForRoot(context.Background(), r)
+		if c != pool.ForRoot(context.Background(), r) {
 			t.Fatalf("slot %d was not reused on repeat lookup", i)
 		}
 		pooled = append(pooled, c)
@@ -207,11 +207,11 @@ func TestWarmDevmapPoolReusesUpToBoundAndClosesCleanly(t *testing.T) {
 	// recently used idle client (realRoot, the first looked up) rather than
 	// pooling beyond the bound. Eviction is covered in devmap_pool_test.go.
 	overflowRoot := resolvedDir(t)
-	over1 := pool.ForRoot(overflowRoot)
-	if over1 != pool.ForRoot(overflowRoot) {
+	over1 := pool.ForRoot(context.Background(), overflowRoot)
+	if over1 != pool.ForRoot(context.Background(), overflowRoot) {
 		t.Fatal("overflow root was not pooled once an idle client was evicted")
 	}
-	if pool.ForRoot(realRoot) == pooled[0] {
+	if pool.ForRoot(context.Background(), realRoot) == pooled[0] {
 		t.Fatal("the least recently used client survived a full pool")
 	}
 
@@ -221,7 +221,7 @@ func TestWarmDevmapPoolReusesUpToBoundAndClosesCleanly(t *testing.T) {
 	if err := pool.Close(); err != nil {
 		t.Fatalf("second idempotent Close: %v", err)
 	}
-	afterClose := pool.ForRoot(realRoot)
+	afterClose := pool.ForRoot(context.Background(), realRoot)
 	if afterClose == pooled[0] {
 		t.Fatal("closed pool returned a closed client")
 	}

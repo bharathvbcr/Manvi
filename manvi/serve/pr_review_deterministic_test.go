@@ -52,7 +52,7 @@ func deterministicReview(t *testing.T, dm DevmapClient, params PRReviewParams) P
 	t.Helper()
 	mod, calls := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, nil)
 	if dm != nil {
-		mod.Deps.Devmap = func(string) DevmapClient { return dm }
+		mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 	}
 	params.LappiMode = PRTriageModeLocalOnly
 	params.BudgetEnvelope = PRReviewBudgetEnvelope{MaxSpendNanoUSD: 1}
@@ -427,7 +427,7 @@ func TestPRReviewStubIsCommentedOnAndNeverAutoFixed(t *testing.T) {
 	run := func(t *testing.T, params PRReviewParams) PRReviewResult {
 		t.Helper()
 		mod, _ := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, nil)
-		mod.Deps.Devmap = func(string) DevmapClient { return dm }
+		mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 		mod.noGateRigor = false
 		params.CheckoutPath, params.BaseSHA, params.HeadSHA, params.CoveragePath = root, base, head, covPath
 		res, rpcErr := mod.RunPRReview(context.Background(), params)

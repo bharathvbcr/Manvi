@@ -115,7 +115,7 @@ func TestPRReviewProgressOmitsPhasesTheReviewDoesNotRun(t *testing.T) {
 	t.Run("fast pass asks no reviewer", func(t *testing.T) {
 		var log progressLog
 		mod, _ := newFakeBedrockModule(t, progressReply, &mockLappiTriager{})
-		mod.Deps.Devmap = func(string) DevmapClient {
+		mod.Deps.Devmap = func(context.Context, string) DevmapClient {
 			return &recordingDevmapClient{baseSHA: base, headSHA: head, root: repo}
 		}
 		mod.Deps.OnProgress = log.add

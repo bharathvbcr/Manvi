@@ -744,7 +744,7 @@ func TestWorkerBuildsAnIndexOnlyInItsOwnCheckout(t *testing.T) {
 					RedactBinary: fakeRedact,
 					BudgetKey:    &budgetKey,
 					Now:          func() time.Time { return now },
-					Devmap:       func(string) serve.DevmapClient { asked = true; return dm },
+					Devmap:       func(context.Context, string) serve.DevmapClient { asked = true; return dm },
 				}},
 			})
 			if err != nil {

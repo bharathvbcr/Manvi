@@ -34,6 +34,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -300,6 +301,12 @@ func startClaude(ctx context.Context, options Options, argv func(mode, session s
 	args, resolvedSandbox, sandboxOwner, isoErr := resolveClaudeIsolation(ctx, cwd, options.Mode, args, seatOverrides)
 	if isoErr != nil {
 		return nil, beforeStart(isoErr)
+	}
+	// After isolation, which may have added the line's --settings.
+	if mode == "plan" {
+		if args, err = claudePromptInPlan(args, cwd); err != nil {
+			return nil, beforeStart(err)
+		}
 	}
 	extraEnv, seatOverrides := claudeLaunchEnv(options, seatOverrides)
 	wire, err := startConnectionOverridesWithHooks(ctx, program, args, cwd, mergeExtraEnv(childenv.Inherit(), extraEnv), seatOverrides, options.GitHooksPath, validateClaudeFrame)
@@ -1537,6 +1544,37 @@ func (s *Claude) Respond(ctx context.Context, request Request, response Response
 	})
 }
 
+// Refuse denies a pending request that nobody decided, telling the model why.
+// Unlike Respond it is accepted after the request has expired: a denial grants
+// nothing.
+func (s *Claude) Refuse(ctx context.Context, request Request, message string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.drain(); err != nil {
+		return err
+	}
+	if s.withdrawn.has(request.ID) {
+		return ErrCallbackWithdrawn
+	}
+	p := s.pending[request.ID]
+	if p == nil || p.sent || s.finished {
+		return errors.New("Claude callback is stale or already consumed")
+	}
+	decision := map[string]any{"behavior": "deny", "message": message}
+	if p.kind == "elicitation_form" {
+		decision = map[string]any{"action": "decline"}
+	}
+	p.sent = true // Consume before writing; even a failed/partial write must not retry.
+	return s.send(ctx, map[string]any{
+		"type": "control_response",
+		"response": map[string]any{
+			"subtype":    "success",
+			"request_id": p.requestID,
+			"response":   decision,
+		},
+	})
+}
+
 // resolveClaudeIsolation resolves single-owner containment for Claude Code:
 //  1. Verified outer container (sandbox.DetectOuterContainer): container owns
 //     isolation; do not nest Claude's OS sandbox or Seatbelt.
@@ -1554,10 +1592,8 @@ func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string
 			NetworkAccess: os.Getenv("WAYLODE_EGRESS_MODE") != string(sandbox.EgressDenyAll),
 			WritableRoots: []string{cwd},
 		}
-		if mode == "inspect" {
-			sb.Type = "readOnly"
-			sb.WritableRoots = nil
-		}
+		// Nothing here stops a write, inspect included: what the container
+		// allows is not known, so the run is not recorded as read-only.
 		return args, sb, owner, nil
 	}
 
@@ -1568,7 +1604,7 @@ func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string
 			return nil, Sandbox{}, sandbox.OwnerNone, fmt.Errorf("sandbox: monotonic containment refusal: parent posture %q cannot spawn child with posture %q",
 				parentPosture, sandbox.PostureContained)
 		}
-		return args, claudeSandboxFromSettings(cwd, mode, parsed), sandbox.OwnerProviderClaude, nil
+		return args, claudeSandboxFromSettings(cwd, parsed), sandbox.OwnerProviderClaude, nil
 	}
 
 	if os.Getenv("WAYLODE_ISOLATION_POSTURE") == string(sandbox.PostureContained) ||
@@ -1589,8 +1625,9 @@ func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string
 			return nil, Sandbox{}, sandbox.OwnerNone, err
 		}
 		settingsJSON, err := sandbox.BuildClaudeSandboxSettings(ctx, sandbox.ClaudeSandboxConfig{
-			WorktreeRoot:   cwd,
-			AllowedDomains: parseAllowedDomainsEnv(),
+			WorktreeRoot:       cwd,
+			AllowedDomains:     parseAllowedDomainsEnv(),
+			DenyWorktreeWrites: mode == "inspect",
 		}, nil)
 		if err != nil {
 			return nil, Sandbox{}, sandbox.OwnerNone, err
@@ -1600,12 +1637,28 @@ func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string
 			return nil, Sandbox{}, sandbox.OwnerNone, uErr
 		}
 		outArgs := append(append([]string(nil), args...), "--settings", string(settingsJSON))
-		return outArgs, claudeSandboxFromSettings(cwd, mode, parsed), eff.Owner, nil
+		sb := claudeSandboxFromSettings(cwd, parsed)
+		if mode == "inspect" {
+			sb = claudeRecordInspect(sb, seatOverrides)
+		}
+		return outArgs, sb, eff.Owner, nil
 	}
 
 	if mode != "bypass" {
 		if parsed, ok := readClaudeSeatSandboxSettings(seatOverrides); ok && parsed.Sandbox.Enabled {
-			return args, claudeSandboxFromSettings(cwd, mode, parsed), sandbox.OwnerProviderClaude, nil
+			sb := claudeSandboxFromSettings(cwd, parsed)
+			if mode == "inspect" {
+				// The operator's sandbox allows the checkout, lets a command
+				// leave it, and may start without it. Claude merges these over
+				// it.
+				extra, err := sandbox.ClaudeInspectAdditions(ctx, cwd)
+				if err != nil {
+					return nil, Sandbox{}, sandbox.OwnerNone, err
+				}
+				args = append(slices.Clone(args), "--settings", string(extra))
+				sb = claudeRecordInspect(sb, seatOverrides)
+			}
+			return args, sb, sandbox.OwnerProviderClaude, nil
 		}
 	}
 
@@ -1622,17 +1675,127 @@ func resolveClaudeIsolation(ctx context.Context, cwd, mode string, args []string
 	return args, Sandbox{Type: "none", NetworkAccess: true}, sandbox.OwnerNone, nil
 }
 
-func claudeSandboxFromSettings(cwd, mode string, parsed sandbox.ClaudeSettings) Sandbox {
-	sb := Sandbox{
+// claudePromptInPlan turns off Claude Code's auto mode review of shell commands
+// in plan mode, which is on by default. A command the classifier approves runs
+// without reaching the approval surface, and it can change files. With the
+// review off, a command outside Claude's read-only set asks the host instead.
+// https://code.claude.com/docs/en/settings-reference#useautomodeduringplan
+//
+// The key goes into each --settings value the line already carries, keeping the
+// rest of it, or into one of its own. A value that cannot be read is an error:
+// a second flag might replace it.
+func claudePromptInPlan(args []string, cwd string) ([]string, error) {
+	const flag, inline = "--settings", "--settings="
+	out := slices.Clone(args)
+	found := false
+	for i := 0; i < len(out); i++ {
+		at, prefix := i, ""
+		switch {
+		case out[i] == flag && i+1 < len(out):
+			at = i + 1
+		case strings.HasPrefix(out[i], inline):
+			prefix = inline
+		default:
+			continue
+		}
+		merged, err := claudeSettingsWithoutPlanReview(strings.TrimPrefix(out[at], prefix), cwd)
+		if err != nil {
+			return nil, err
+		}
+		out[at], found, i = prefix+merged, true, at
+	}
+	if !found {
+		merged, err := claudeSettingsWithoutPlanReview("{}", cwd)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, flag, merged)
+	}
+	return out, nil
+}
+
+// claudeSettingsWithoutPlanReview is value, inline JSON or the path of a JSON
+// file as --settings takes it, with useAutoModeDuringPlan false.
+func claudeSettingsWithoutPlanReview(value, cwd string) (string, error) {
+	raw := []byte(strings.TrimSpace(value))
+	if len(raw) == 0 || raw[0] != '{' {
+		path := string(raw)
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(cwd, path)
+		}
+		var err error
+		if raw, err = readSmallRegularFile(path, maxClaudeIdentityFileBytes); err != nil {
+			return "", fmt.Errorf("read managed Claude --settings file: %w", err)
+		}
+	}
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &settings); err != nil || settings == nil {
+		return "", errors.New("managed Claude --settings is not a JSON object")
+	}
+	settings["useAutoModeDuringPlan"] = json.RawMessage("false")
+	merged, err := json.Marshal(settings)
+	if err != nil {
+		return "", fmt.Errorf("encode managed Claude --settings: %w", err)
+	}
+	return string(merged), nil
+}
+
+func claudeSandboxFromSettings(cwd string, parsed sandbox.ClaudeSettings) Sandbox {
+	return Sandbox{
 		Type:          "workspaceWrite",
 		NetworkAccess: len(parsed.Sandbox.Network.AllowedDomains) > 0,
 		WritableRoots: []string{cwd},
 	}
-	if mode == "inspect" {
+}
+
+// claudeRecordInspect records an inspect run whose checkout Manvi's settings
+// deny as read-only, unless the operator's own settings open the sandbox.
+func claudeRecordInspect(sb Sandbox, seatOverrides envOverrides) Sandbox {
+	if claudeOperatorKeepsSandbox(seatOverrides) {
 		sb.Type = "readOnly"
 		sb.WritableRoots = nil
 	}
 	return sb
+}
+
+// claudeOperatorKeepsSandbox reports whether the operator's user settings leave
+// the denial whole: no command excluded from the sandbox, which Claude runs
+// outside it, and filesystem isolation not switched off. Settings that cannot be
+// read leave it in doubt. An organization's managed settings are not read.
+func claudeOperatorKeepsSandbox(seatOverrides envOverrides) bool {
+	dir := claudeExplicitConfigDir(seatOverrides)
+	if dir == "" {
+		// The HOME the run is started with, where the seat gives one.
+		home, err := os.UserHomeDir()
+		for _, entry := range seatOverrides.set {
+			if v, ok := strings.CutPrefix(entry, "HOME="); ok {
+				home, err = v, nil
+			}
+		}
+		if err != nil || home == "" {
+			return false
+		}
+		dir = filepath.Join(home, ".claude")
+	}
+	raw, err := readSmallRegularFile(filepath.Join(dir, "settings.json"), maxClaudeIdentityFileBytes)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	var settings struct {
+		Sandbox struct {
+			ExcludedCommands []json.RawMessage `json:"excludedCommands"`
+			Filesystem       struct {
+				Disabled bool `json:"disabled"`
+			} `json:"filesystem"`
+		} `json:"sandbox"`
+	}
+	if json.Unmarshal(raw, &settings) != nil {
+		return false
+	}
+	return len(settings.Sandbox.ExcludedCommands) == 0 && !settings.Sandbox.Filesystem.Disabled
 }
 
 func parseAllowedDomainsEnv() []string {
@@ -1683,7 +1846,9 @@ func parseClaudeSettingsFromArgs(args []string) (sandbox.ClaudeSettings, bool) {
 	return sandbox.ClaudeSettings{}, false
 }
 
-func readClaudeSeatSandboxSettings(seatOverrides envOverrides) (sandbox.ClaudeSettings, bool) {
+// claudeExplicitConfigDir is the CLAUDE_CONFIG_DIR a run is started with, or ""
+// when none is set.
+func claudeExplicitConfigDir(seatOverrides envOverrides) string {
 	configDir := ""
 	for _, entry := range seatOverrides.set {
 		if v, ok := strings.CutPrefix(entry, "CLAUDE_CONFIG_DIR="); ok {
@@ -1699,6 +1864,11 @@ func readClaudeSeatSandboxSettings(seatOverrides envOverrides) (sandbox.ClaudeSe
 			configDir = strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
 		}
 	}
+	return configDir
+}
+
+func readClaudeSeatSandboxSettings(seatOverrides envOverrides) (sandbox.ClaudeSettings, bool) {
+	configDir := claudeExplicitConfigDir(seatOverrides)
 	if configDir == "" {
 		return sandbox.ClaudeSettings{}, false
 	}

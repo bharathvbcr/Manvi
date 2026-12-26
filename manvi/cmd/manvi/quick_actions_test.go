@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 )
 
 type quickCall struct {
@@ -238,10 +241,21 @@ func TestOSQuickCommandRunnerBoundsTimeAndOutput(t *testing.T) {
 	}
 	runner := osQuickCommandRunner{}
 
+	// The runner is given a program's name and looks for it on PATH outside the
+	// repository, so the helper is this test binary under a name there.
+	helpers := t.TempDir()
+	helper := "manvi-quick-helper" + filepath.Ext(os.Args[0])
+	self, err := os.ReadFile(os.Args[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeExecutable(t, filepath.Join(helpers, helper), string(self))
+	t.Setenv("PATH", helpers+string(os.PathListSeparator)+os.Getenv("PATH"))
+
 	t.Run("output", func(t *testing.T) {
 		t.Setenv("MANVI_QUICK_HELPER", "output")
 		result, err := runner.Run(context.Background(), 5*time.Second, t.TempDir(),
-			os.Args[0], "-test.run=^TestQuickCommandHelper$")
+			helper, "-test.run=^TestQuickCommandHelper$")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -250,11 +264,32 @@ func TestOSQuickCommandRunnerBoundsTimeAndOutput(t *testing.T) {
 		}
 	})
 
-	t.Run("timeout", func(t *testing.T) {
+	// Through Run, which is what bounds the command it starts.
+	t.Run("timeout through Run", func(t *testing.T) {
 		t.Setenv("MANVI_QUICK_HELPER", "sleep")
 		start := time.Now()
-		_, err := runner.Run(context.Background(), 50*time.Millisecond, t.TempDir(),
-			os.Args[0], "-test.run=^TestQuickCommandHelper$")
+		_, err := runner.Run(context.Background(), 2*time.Second, t.TempDir(),
+			helper, "-test.run=^TestQuickCommandHelper$")
+		if err == nil || !strings.Contains(err.Error(), "timed out") {
+			t.Fatalf("timeout = %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 5*time.Second {
+			t.Fatalf("2s timeout took %s", elapsed)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		t.Setenv("MANVI_QUICK_HELPER", "sleep")
+		// The lookup has its own time here: the 50ms is the command's alone.
+		program, err := hostprogram.Find(context.Background(), helper, t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		bound, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, err = runQuick(context.Background(), bound, 50*time.Millisecond, program,
+			[]string{"-test.run=^TestQuickCommandHelper$"})
 		if err == nil || !strings.Contains(err.Error(), "timed out") {
 			t.Fatalf("timeout = %v", err)
 		}

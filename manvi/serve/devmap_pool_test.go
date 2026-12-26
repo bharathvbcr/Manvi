@@ -64,20 +64,20 @@ func TestWarmDevmapPoolEvictsTheLeastRecentlyUsedIdleClient(t *testing.T) {
 	roots := make([]string, maxWarmDevmapPoolEntries)
 	for i := range roots {
 		roots[i] = resolvedDir(t)
-		f.pool.ForRoot(roots[i])
+		f.pool.ForRoot(context.Background(), roots[i])
 		f.advance(time.Second)
 	}
 	// Touch the first root so the second is now the oldest.
-	_, touched := f.pool.ForRoot(roots[0]).lease()
+	_, touched := f.pool.ForRoot(context.Background(), roots[0]).lease(context.Background())
 	touched()
 	f.advance(time.Second)
 
 	seventeenth := resolvedDir(t)
-	w := f.pool.ForRoot(seventeenth)
+	w := f.pool.ForRoot(context.Background(), seventeenth)
 	if !w.pooled {
 		t.Fatal("the 17th root got an unpooled client although an idle one could be evicted")
 	}
-	if f.pool.ForRoot(seventeenth) != w {
+	if f.pool.ForRoot(context.Background(), seventeenth) != w {
 		t.Fatal("the 17th root is not warm: a repeat lookup built a new client")
 	}
 	if got := f.size(); got != maxWarmDevmapPoolEntries {
@@ -97,21 +97,21 @@ func TestWarmDevmapPoolEvictsTheLeastRecentlyUsedIdleClient(t *testing.T) {
 func TestWarmDevmapPoolNeverEvictsAClientMidCall(t *testing.T) {
 	f := newPoolFixture(t)
 	busyRoot := resolvedDir(t)
-	busy := f.pool.ForRoot(busyRoot)
-	_, done := busy.lease() // the oldest client, with a call running
+	busy := f.pool.ForRoot(context.Background(), busyRoot)
+	_, done := busy.lease(context.Background()) // the oldest client, with a call running
 	f.advance(time.Second)
 	for i := 1; i < maxWarmDevmapPoolEntries; i++ {
-		f.pool.ForRoot(resolvedDir(t))
+		f.pool.ForRoot(context.Background(), resolvedDir(t))
 		f.advance(time.Second)
 	}
 	for i := 0; i < maxWarmDevmapPoolEntries; i++ {
-		f.pool.ForRoot(resolvedDir(t))
+		f.pool.ForRoot(context.Background(), resolvedDir(t))
 		f.advance(time.Second)
 	}
 	if f.closes(busyRoot) != 0 {
 		t.Fatal("a client mid-call was closed")
 	}
-	if f.pool.ForRoot(busyRoot) != busy {
+	if f.pool.ForRoot(context.Background(), busyRoot) != busy {
 		t.Fatal("a client mid-call was evicted")
 	}
 	done()
@@ -123,11 +123,11 @@ func TestWarmDevmapPoolFullOfBusyClientsHandsOutAnUnpooledOne(t *testing.T) {
 	f := newPoolFixture(t)
 	var dones []func()
 	for i := 0; i < maxWarmDevmapPoolEntries; i++ {
-		_, done := f.pool.ForRoot(resolvedDir(t)).lease()
+		_, done := f.pool.ForRoot(context.Background(), resolvedDir(t)).lease(context.Background())
 		dones = append(dones, done)
 	}
 	extra := resolvedDir(t)
-	over1, over2 := f.pool.ForRoot(extra), f.pool.ForRoot(extra)
+	over1, over2 := f.pool.ForRoot(context.Background(), extra), f.pool.ForRoot(context.Background(), extra)
 	if over1.pooled || over1 == over2 {
 		t.Fatal("a full pool of busy clients pooled a 17th")
 	}
@@ -143,13 +143,13 @@ func TestWarmDevmapPoolFullOfBusyClientsHandsOutAnUnpooledOne(t *testing.T) {
 func TestWarmDevmapPoolClosesAnIdleClientAfterTheTTL(t *testing.T) {
 	f := newPoolFixture(t)
 	stale, fresh := resolvedDir(t), resolvedDir(t)
-	f.pool.ForRoot(stale)
+	f.pool.ForRoot(context.Background(), stale)
 	f.advance(warmDevmapIdleTTL / 2)
-	f.pool.ForRoot(fresh)
+	f.pool.ForRoot(context.Background(), fresh)
 	f.advance(warmDevmapIdleTTL/2 + time.Millisecond)
 
 	other := resolvedDir(t)
-	f.pool.ForRoot(other) // any lookup sweeps
+	f.pool.ForRoot(context.Background(), other) // any lookup sweeps
 	if f.closes(stale) != 1 {
 		t.Fatalf("the idle client was closed %d times, want 1", f.closes(stale))
 	}
@@ -162,12 +162,12 @@ func TestWarmDevmapPoolClosesAnIdleClientAfterTheTTL(t *testing.T) {
 func TestWarmDevmapPoolDropsARootThatNoLongerExists(t *testing.T) {
 	f := newPoolFixture(t)
 	gone, kept := resolvedDir(t), resolvedDir(t)
-	f.pool.ForRoot(gone)
-	f.pool.ForRoot(kept)
+	f.pool.ForRoot(context.Background(), gone)
+	f.pool.ForRoot(context.Background(), kept)
 	if err := os.RemoveAll(gone); err != nil {
 		t.Fatal(err)
 	}
-	f.pool.ForRoot(kept)
+	f.pool.ForRoot(context.Background(), kept)
 	if f.closes(gone) != 1 {
 		t.Fatalf("the deleted root's client was closed %d times, want 1", f.closes(gone))
 	}
@@ -184,9 +184,9 @@ func TestWarmDevmapPoolDropsARootThatNoLongerExists(t *testing.T) {
 func TestWarmDevmapPoolCallOnAnEvictedHandleUsesTheCurrentClient(t *testing.T) {
 	f := newPoolFixture(t)
 	root := resolvedDir(t)
-	old := f.pool.ForRoot(root)
+	old := f.pool.ForRoot(context.Background(), root)
 	f.advance(warmDevmapIdleTTL + time.Second)
-	f.pool.ForRoot(resolvedDir(t)) // sweeps old away
+	f.pool.ForRoot(context.Background(), resolvedDir(t)) // sweeps old away
 	if f.closes(root) != 1 {
 		t.Fatal("setup: the stale client was not closed")
 	}

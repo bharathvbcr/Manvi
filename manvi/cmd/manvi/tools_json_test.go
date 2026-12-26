@@ -75,7 +75,7 @@ func TestToolsWithoutAFlagStillPrintsTheTable(t *testing.T) {
 	if err := run(&viaRun, &bytes.Buffer{}, []string{"tools"}); err != nil {
 		t.Fatalf("the native tool surface could not be built here, so this test examined nothing: %v", err)
 	}
-	if err := listTools(&direct, newTestRegistry(t)); err != nil {
+	if err := listTools(context.Background(), &direct, newTestRegistry(t)); err != nil {
 		t.Fatal(err)
 	}
 	if viaRun.String() != direct.String() {

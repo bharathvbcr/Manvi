@@ -211,9 +211,9 @@ func newScanHarness(t *testing.T, deadline time.Duration) *scanHarness {
 		h.mu.Unlock()
 	}
 	runner, err := NewScanRunner(ScanDeps{
-		Devmap:   func(root string) ScanDevmap { record(root); return h.dm },
-		Text:     func(string) ScanText { return h.text },
-		Gaps:     func(string) ScanGaps { return h.gaps },
+		Devmap:   func(_ context.Context, root string) ScanDevmap { record(root); return h.dm },
+		Text:     func(context.Context, string) ScanText { return h.text },
+		Gaps:     func(context.Context, string) ScanGaps { return h.gaps },
 		Board:    h.board,
 		Deadline: deadline,
 	})

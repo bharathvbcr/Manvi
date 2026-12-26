@@ -187,7 +187,7 @@ func TestPRClonesDecodesAndRendersConfidence(t *testing.T) {
 		data:   blastFixture{root: root, since: base, head: head, complete: true, seeds: []blastSym{{"a.go", "Clamp", 0}}}.json(t),
 		byKind: map[mapclient.QueryKind]string{devmapext.QueryClones: string(clonesRaw)},
 	}
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 	_ = runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
 	prompt := promptOf(t, calls)
 	if !strings.Contains(prompt, "confidence 0.83") {
@@ -272,7 +272,7 @@ func TestPRBlastParsesWalkCaveatsCompletenessEnvelopeAndFormatsUnavailableKinds(
 	}
 
 	dm := &fakeBlastDevmap{data: string(rawBlast)}
-	mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(string) DevmapClient { return dm }}}
+	mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
 	runner := mod.devmapImpactRunner(root, head, false)
 	view := runner(context.Background(), base)
 	if view.report.Status != PRDevMapImpactUsed {

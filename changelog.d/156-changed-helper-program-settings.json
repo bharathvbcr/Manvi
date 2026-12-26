@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["cli", "serve"],
+  "summary": "A setting that names one of the helper programs needs a path: a bare name is refused, and `off` turns the program off. `MANVI_WAYLODE_WORKTREE_BINARY` and `MANVI_DEVCOUNCIL_BINARY` still take a bare name, which is looked up on `PATH` outside the repository."
+}

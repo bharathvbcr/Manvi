@@ -112,7 +112,7 @@ func TestPRReviewEgressScrubsAllResultSurfacesAndPersistedRecord(t *testing.T) {
 			NewVerifier: func(_, _, _ string) (devcouncil.PathChecker, error) {
 				return checker, nil
 			},
-			Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+			Devmap: func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 			RunVerificationCmd: func(_ context.Context, _ string, _ []string, _ time.Duration) PRVerifyCmdResult {
 				return PRVerifyCmdResult{
 					ExitCode: 0,
@@ -233,7 +233,7 @@ func TestPRReviewEgressFailsClosedWhenDCRedactErrors(t *testing.T) {
 			RedactBinary:        flakyDCRedact,
 			RequireRedactBinary: true,
 			Store:               fakeStore,
-			Devmap:              func(string) DevmapClient { return &fakeDevmap{} },
+			Devmap:              func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 		},
 		noGateRigor: true,
 	}

@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
+
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
@@ -46,6 +48,9 @@ var errDevmapPoolClosed = errors.New("the devmap pool is closed")
 // directory or is now a different directory, is dropped. Every dropped client
 // is Closed before the call that dropped it returns.
 type WarmDevmapPool struct {
+	// Chosen says the person named the binary; set it before the first ForRoot.
+	Chosen bool
+
 	binary string
 	// now is the pool's clock and closeClient how it retires a client; both are
 	// fields so a test can drive idle expiry without sleeping and count closes.
@@ -174,12 +179,14 @@ func (p *WarmDevmapPool) takePendingLocked() []*PooledDevmap {
 
 // ForRoot returns a warm `devmap` client scoped to root (canonicalized when
 // resolvable).
-func (p *WarmDevmapPool) ForRoot(root string) *PooledDevmap {
+func (p *WarmDevmapPool) ForRoot(ctx context.Context, root string) *PooledDevmap {
 	canon, id, usable := resolveRoot(root)
+	// Judged out here: it reads the filesystem.
+	program, judged := p.program(ctx, canon)
 	stale := p.staleEntries()
 	p.mu.Lock()
 	p.dropStaleLocked(stale)
-	w := p.entryLocked(canon, id, usable)
+	w := p.entryLocked(canon, program, id, usable && judged)
 	dropped := p.takePendingLocked()
 	p.armReaperLocked()
 	p.mu.Unlock()
@@ -189,25 +196,34 @@ func (p *WarmDevmapPool) ForRoot(root string) *PooledDevmap {
 
 // entryLocked is the pooled handle for the root, evicting the least recently
 // used idle one to make room. The caller holds p.mu.
-func (p *WarmDevmapPool) entryLocked(canon string, id rootIdent, usable bool) *PooledDevmap {
+func (p *WarmDevmapPool) entryLocked(canon, program string, id rootIdent, usable bool) *PooledDevmap {
 	if p.closed || !usable {
-		return p.unpooled(canon)
+		return p.unpooled(canon, program)
 	}
 	if existing, ok := p.clients[id]; ok {
 		return existing
 	}
 	if len(p.clients) >= maxWarmDevmapPoolEntries && !p.evictOldestIdleLocked() {
-		return p.unpooled(canon)
+		return p.unpooled(canon, program)
 	}
-	c := mapclient.New(p.binary, canon)
+	c := mapclient.New(program, canon)
 	c.EnableWarmMCP()
 	w := &PooledDevmap{pool: p, root: canon, id: id, client: c, pooled: true, lastUsed: p.now()}
 	p.clients[id] = w
 	return w
 }
 
-func (p *WarmDevmapPool) unpooled(canon string) *PooledDevmap {
-	return &PooledDevmap{pool: p, root: canon, client: mapclient.New(p.binary, canon)}
+// program is the devmap to run for root. A refusal is in the path itself, which
+// the client's own "not found" then reports. judged is false when the caller's
+// context ended, or the lookup ran out of time, before there was an answer: the
+// pool keeps no client for that, so the next request asks again.
+func (p *WarmDevmapPool) program(ctx context.Context, root string) (path string, judged bool) {
+	path, err := hostprogram.Component{Path: p.binary, Chosen: p.Chosen}.For(ctx, root)
+	return path, !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+func (p *WarmDevmapPool) unpooled(canon, program string) *PooledDevmap {
+	return &PooledDevmap{pool: p, root: canon, client: mapclient.New(program, canon)}
 }
 
 // evictOldestIdleLocked evicts the least recently used client with no call in
@@ -277,7 +293,7 @@ func (p *WarmDevmapPool) reap() {
 // When the call ends on a client the pool has since been closed under, the
 // client is closed once more: a call that was in flight at Close may have made
 // mapclient start a replacement child, and nothing else would stop it.
-func (w *PooledDevmap) lease() (*mapclient.Client, func()) {
+func (w *PooledDevmap) lease(ctx context.Context) (*mapclient.Client, func()) {
 	if !w.pooled {
 		return w.client, func() {}
 	}
@@ -288,8 +304,11 @@ func (w *PooledDevmap) lease() (*mapclient.Client, func()) {
 	var canon string
 	var id rootIdent
 	var usable bool
+	program, judged := w.client.Binary, true
 	if stale {
 		canon, id, usable = resolveRoot(w.root)
+		program, judged = p.program(ctx, canon)
+		usable = usable && judged
 	}
 	idle := p.staleEntries()
 	p.mu.Lock()
@@ -299,7 +318,7 @@ func (w *PooledDevmap) lease() (*mapclient.Client, func()) {
 		if !stale {
 			canon, id, usable = w.root, w.id, true
 		}
-		target = p.entryLocked(canon, id, usable)
+		target = p.entryLocked(canon, program, id, usable)
 	}
 	if !target.pooled {
 		dropped := p.takePendingLocked()
@@ -327,20 +346,20 @@ func (w *PooledDevmap) lease() (*mapclient.Client, func()) {
 	}
 }
 
-func (w *PooledDevmap) open() (*mapclient.Client, func(), error) {
+func (w *PooledDevmap) open(ctx context.Context) (*mapclient.Client, func(), error) {
 	w.pool.mu.Lock()
 	closed := w.pool.closed
 	w.pool.mu.Unlock()
 	if closed {
 		return nil, nil, errDevmapPoolClosed
 	}
-	c, done := w.lease()
+	c, done := w.lease(ctx)
 	return c, done, nil
 }
 
 // Status is the DevmapClient and ScanDevmap status call, counted as in flight.
 func (w *PooledDevmap) Status(ctx context.Context) (*mapclient.Status, error) {
-	c, done, err := w.open()
+	c, done, err := w.open(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -350,7 +369,7 @@ func (w *PooledDevmap) Status(ctx context.Context) (*mapclient.Status, error) {
 
 // Dead is the ScanDevmap dead-symbol call, counted as in flight.
 func (w *PooledDevmap) Dead(ctx context.Context) (mapclient.DeadResult, error) {
-	c, done, err := w.open()
+	c, done, err := w.open(ctx)
 	if err != nil {
 		return mapclient.DeadResult{}, err
 	}
@@ -361,7 +380,7 @@ func (w *PooledDevmap) Dead(ctx context.Context) (mapclient.DeadResult, error) {
 // DeadForPaths runs `devmap dead --path <file>...` scoped to the given
 // repository-relative path prefixes, counted as in flight.
 func (w *PooledDevmap) DeadForPaths(ctx context.Context, paths []string, budget int) (mapclient.DeadResult, error) {
-	c, done, err := w.open()
+	c, done, err := w.open(ctx)
 	if err != nil {
 		return mapclient.DeadResult{}, err
 	}
@@ -371,7 +390,7 @@ func (w *PooledDevmap) DeadForPaths(ctx context.Context, paths []string, budget 
 
 // Deps returns outbound dependency edges for a file or symbol, counted as in flight.
 func (w *PooledDevmap) Deps(ctx context.Context, file string) (mapclient.Result[mapclient.Edge], error) {
-	c, done, err := w.open()
+	c, done, err := w.open(ctx)
 	if err != nil {
 		return mapclient.Result[mapclient.Edge]{}, err
 	}
@@ -382,7 +401,7 @@ func (w *PooledDevmap) Deps(ctx context.Context, file string) (mapclient.Result[
 // Seed runs `devmap seed` to provision or synchronize a linked worktree's index
 // from a registered donor checkout, counted as in flight.
 func (w *PooledDevmap) Seed(ctx context.Context, opts mapclient.SeedOptions) (*mapclient.SeedReport, error) {
-	c, done, err := w.open()
+	c, done, err := w.open(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -392,7 +411,7 @@ func (w *PooledDevmap) Seed(ctx context.Context, opts mapclient.SeedOptions) (*m
 
 // Build runs `devmap build` for this root, counted as in flight.
 func (w *PooledDevmap) Build(ctx context.Context, timeout time.Duration) (*mapclient.BuildReport, error) {
-	c, done, err := w.open()
+	c, done, err := w.open(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +422,7 @@ func (w *PooledDevmap) Build(ctx context.Context, timeout time.Duration) (*mapcl
 // BuildSeedFrom runs `devmap build --seed-from <seedFrom>` for this root,
 // counted as in flight.
 func (w *PooledDevmap) BuildSeedFrom(ctx context.Context, seedFrom string, timeout time.Duration) (*mapclient.BuildReport, error) {
-	c, done, err := w.open()
+	c, done, err := w.open(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -413,7 +432,7 @@ func (w *PooledDevmap) BuildSeedFrom(ctx context.Context, seedFrom string, timeo
 
 // Advanced is the DevmapClient and ScanDevmap advanced query, counted as in flight.
 func (w *PooledDevmap) Advanced(ctx context.Context, q mapclient.AdvancedQuery) (mapclient.AdvancedResult, error) {
-	c, done, err := w.open()
+	c, done, err := w.open(ctx)
 	if err != nil {
 		return mapclient.AdvancedResult{}, err
 	}
@@ -425,7 +444,7 @@ func (w *PooledDevmap) Advanced(ctx context.Context, q mapclient.AdvancedQuery) 
 // against this root's client, counted as in flight. q must already have been
 // through devmapext.Validate.
 func (w *PooledDevmap) Extended(ctx context.Context, q devmapext.Query) (mapclient.AdvancedResult, error) {
-	c, done, err := w.open()
+	c, done, err := w.open(ctx)
 	if err != nil {
 		return mapclient.AdvancedResult{}, err
 	}

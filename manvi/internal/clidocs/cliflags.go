@@ -229,6 +229,10 @@ var (
 		Value:       "5m",
 		Description: "idle shutdown timeout for --listen (default 5m, max 24h)",
 	}
+	ServeFlagSchedules = CLIFlagSpec{
+		Name:        "schedules",
+		Description: "with --listen, run scheduled session wake-ups unattended; refused with --posture host",
+	}
 	ServeFlags = []CLIFlagSpec{
 		ServeFlagPosture,
 		ServeFlagWorkbenchDB,
@@ -237,6 +241,7 @@ var (
 		ServeFlagListen,
 		ServeFlagAttach,
 		ServeFlagIdleExit,
+		ServeFlagSchedules,
 	}
 
 	ACPFlagStdio = CLIFlagSpec{

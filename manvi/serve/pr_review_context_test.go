@@ -74,7 +74,7 @@ func TestPRReviewShowsClonesOfTheChangedCode(t *testing.T) {
 		data:   blastFixture{root: root, since: base, head: head, complete: true, seeds: []blastSym{{"a.go", "Clamp", 0}}}.json(t),
 		byKind: map[mapclient.QueryKind]string{devmapext.QueryClones: clonesAnswer(t, bSource)},
 	}
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
 	prompt := promptOf(t, calls)
 	if !strings.Contains(prompt, "Similar code elsewhere") || !strings.Contains(prompt, "b.go::ClampB") || !strings.Contains(prompt, "if v < 0 {") {
@@ -108,7 +108,7 @@ func TestATightBudgetDropsDevMapContextBeforeTheDiff(t *testing.T) {
 			data:   blastFixture{root: root, since: base, head: head, complete: true, seeds: []blastSym{{"a.go", "Clamp", 0}}}.json(t),
 			byKind: map[mapclient.QueryKind]string{devmapext.QueryClones: clonesAnswer(t, bSource)},
 		}
-		mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+		mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 		return reviewRaw(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head,
 			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: ceiling}}), calls
 	}
@@ -219,7 +219,7 @@ func TestATightBudgetDropsCallerSlicesBeforeTheDiff(t *testing.T) {
 func TestPRReviewClonesFailureIsReportedNotSilent(t *testing.T) {
 	root, base, head, _ := cloneRepo(t)
 	dm := &fakeBlastDevmap{data: blastFixture{root: root, since: base, head: head, complete: true, seeds: []blastSym{{"a.go", "Clamp", 0}}}.json(t)}
-	mod, _ := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, _ := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
 	if res.DevMapContext == nil || res.DevMapContext.Clones.Status != PRDevMapImpactFailed || res.DevMapContext.Clones.Reason == "" {
 		t.Fatalf("devmap_context = %+v", res.DevMapContext)

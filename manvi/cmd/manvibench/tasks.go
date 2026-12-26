@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 )
 
 // RepoSpec pins a public git repository by URL and commit SHA for reproducible
@@ -405,13 +406,25 @@ func gitHardened(args []string) []string {
 	return append([]string{"--no-pager", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)
 }
 
+// benchGit is git started in dir, or in this process's folder when dir is empty,
+// and found outside the repository there.
+func benchGit(ctx context.Context, dir string, env []string, args ...string) (*exec.Cmd, error) {
+	root := dir
+	if root == "" {
+		var err error
+		if root, err = os.Getwd(); err != nil {
+			return nil, err
+		}
+	}
+	return hostprogram.Git(ctx, root, env, args...)
+}
+
 // gitOutput runs git like runGit and returns its trimmed stdout.
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", gitHardened(args)...) //nolint:gosec // fixed git subcommands; no operator input in args
-	if dir != "" {
-		cmd.Dir = dir
+	cmd, err := benchGit(ctx, dir, childenv.Git("GIT_TERMINAL_PROMPT=0"), gitHardened(args)...)
+	if err != nil {
+		return "", err
 	}
-	cmd.Env = childenv.Git("GIT_TERMINAL_PROMPT=0")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -425,11 +438,10 @@ func gitOutput(ctx context.Context, dir string, args ...string) (string, error) 
 }
 
 func runGit(ctx context.Context, dir string, args ...string) error {
-	cmd := exec.CommandContext(ctx, "git", gitHardened(args)...) //nolint:gosec // git args are validated and use -- separator
-	if dir != "" {
-		cmd.Dir = dir
+	cmd, err := benchGit(ctx, dir, childenv.Git("GIT_TERMINAL_PROMPT=0"), gitHardened(args)...)
+	if err != nil {
+		return err
 	}
-	cmd.Env = childenv.Git("GIT_TERMINAL_PROMPT=0")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out

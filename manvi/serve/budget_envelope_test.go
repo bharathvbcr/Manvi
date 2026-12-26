@@ -304,7 +304,7 @@ func TestVerifyRunnerEnforcesBudgetCeilingAcrossRestarts(t *testing.T) {
 	restarted, err := NewVerifyRunner(VerifyDeps{
 		Client:                restartedClient,
 		Critic:                h.critic,
-		Devmap:                func(string) DevmapClient { return h.devmap },
+		Devmap:                func(context.Context, string) DevmapClient { return h.devmap },
 		NewVerifier:           func(string, string, string) (devcouncil.PathChecker, error) { return passingChecker(), nil },
 		VerifierBinary:        h.runner.deps.VerifierBinary,
 		BudgetKey:             &key,

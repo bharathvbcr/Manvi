@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -17,6 +19,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -76,14 +79,48 @@ func (osQuickCommandRunner) Run(
 	bound, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(bound, name, args...)
+	// git and gh keep what the operator's own login needs; a repository's
+	// hooks run with this too, so the model keys are not part of it.
+	program, err := hostprogram.Find(bound, name, dir)
+	if err != nil {
+		return quickCommandResult{}, err
+	}
+	return runQuick(ctx, bound, timeout, program, args)
+}
+
+// runQuick starts the program Run found and waits for it. bound is ctx cut to
+// timeout.
+func runQuick(
+	ctx, bound context.Context,
+	timeout time.Duration,
+	program hostprogram.Program,
+	args []string,
+) (quickCommandResult, error) {
+	name := program.Name
+	var cmd *exec.Cmd
+	if name == "git" {
+		// Pull and push run the repository's hooks, on purpose. Anything else
+		// git is asked here is a check before one of them and runs none.
+		hooks := len(args) > 0 && (args[0] == "pull" || args[0] == "push")
+		if !hooks {
+			args = append([]string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)
+		}
+		cmd = program.GitIn(bound, childenv.Inherit(), args...)
+		if hooks {
+			// PWD would name the folder git is started in, not the one a hook
+			// runs in, so it is left out.
+			cmd.Env = slices.DeleteFunc(cmd.Env, func(v string) bool { return strings.HasPrefix(v, "PWD=") })
+			// Hooks find their tools on the PATH the person has, as they do
+			// when the person runs git. The git started is still Find's.
+			cmd.Env = append(cmd.Env, "PATH="+os.Getenv("PATH"))
+		}
+	} else {
+		// gh reads which repository it is asked about from where it is started.
+		cmd = program.InRoot(bound, childenv.Inherit(), args...)
+	}
 	// The deadline must reach descendants, not just the command named here.
 	// See proc.ConfigureGroup.
 	proc.ConfigureGroup(cmd)
-	cmd.Dir = dir
-	// git and gh keep what the operator's own login needs; a repository's
-	// hooks run with this too, so the model keys are not part of it.
-	cmd.Env = childenv.Inherit()
 	cmd.WaitDelay = 2 * time.Second
 	out := &cappedBuffer{limit: maxQuickOutputBytes}
 	cmd.Stdout, cmd.Stderr = out, out

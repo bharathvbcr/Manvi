@@ -137,7 +137,7 @@ func TestAffectedTestsGateReplay(t *testing.T) {
 	defer func() { _ = pool.Close() }()
 	m := &PRReviewModule{Deps: PRReviewDeps{
 		VerifierBinary: job.Verifier, AllowVerificationExec: true, RunVerificationCmd: runner,
-		Devmap: func(root string) DevmapClient { return pool.ForRoot(root) },
+		Devmap: func(ctx context.Context, root string) DevmapClient { return pool.ForRoot(ctx, root) },
 	}}
 	on := true
 	ans.Complete = blast.Complete

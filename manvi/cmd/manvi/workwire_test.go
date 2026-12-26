@@ -62,7 +62,7 @@ func requireWorkSurface(t *testing.T, what string, p *tools.Registry) {
 func TestAgentSurfacesHoldTheWorkTools(t *testing.T) {
 	flagReg := newTestRegistry(t)
 
-	_, plain, err := nativeToolsWith(flagReg, nil)
+	_, plain, err := nativeToolsWith(context.Background(), flagReg, nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -71,7 +71,7 @@ func TestAgentSurfacesHoldTheWorkTools(t *testing.T) {
 	}
 
 	for _, id := range []string{"", "0123456789abcdef", strings.Repeat("a", 64), "not valid!"} {
-		_, p, err := agentTools(flagReg, nil, id)
+		_, p, err := agentTools(context.Background(), flagReg, nil, id)
 		if err != nil {
 			t.Fatalf("agentTools(%q): %v", id, err)
 		}
@@ -79,7 +79,7 @@ func TestAgentSurfacesHoldTheWorkTools(t *testing.T) {
 	}
 
 	// The TUI builds each session through newSessionState.
-	s, err := newSessionState(flagReg, "S1", "0123456789abcdef", nil)
+	s, err := newSessionState(context.Background(), flagReg, "S1", "0123456789abcdef", nil)
 	if err != nil {
 		t.Fatalf("newSessionState: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestHeadlessRunOffersTheWorkToolsAndChatOnlyOffersNone(t *testing.T) {
 // or a role whose allowed_tools names the write tools. Absence, not refusal:
 // the child names the tool anyway and is told it was not offered.
 func TestChildrenHoldNoWorkTool(t *testing.T) {
-	_, pipeline, err := agentTools(newTestRegistry(t), nil, "0123456789abcdef")
+	_, pipeline, err := agentTools(context.Background(), newTestRegistry(t), nil, "0123456789abcdef")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -222,11 +222,11 @@ func TestChildrenHoldNoWorkTool(t *testing.T) {
 // prefix this fails, rather than the child quietly holding it.
 func TestEveryBoardToolIsRecognisedAsOne(t *testing.T) {
 	flagReg := newTestRegistry(t)
-	_, board, err := agentTools(flagReg, nil, "")
+	_, board, err := agentTools(context.Background(), flagReg, nil, "")
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
-	_, plain, err := nativeToolsWith(flagReg, nil)
+	_, plain, err := nativeToolsWith(context.Background(), flagReg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

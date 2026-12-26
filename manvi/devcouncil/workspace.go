@@ -139,7 +139,7 @@ func (c *GitWorktreeCoordinator) ProvisionWorktree(ctx context.Context, label st
 	if headErr == nil {
 		headSHA = strings.TrimSpace(headOut)
 		addArgs := []string{"worktree", "add"}
-		if gitversion.SupportsRelativeWorktreePaths(provCtx) {
+		if gitversion.SupportsRelativeWorktreePaths(provCtx, c.Root) {
 			addArgs = append(addArgs, "--relative-paths")
 		}
 		if branch != "" {
@@ -434,8 +434,8 @@ func (r *Registry) ForWorktree(wt WorktreeDeps) (*Registry, error) {
 // gitSupportsRelativeWorktreePaths reports whether the local git binary is 2.48
 // or newer (the release that introduced `git worktree add --relative-paths`).
 // Fails closed (false) if version detection fails or cannot be parsed.
-func gitSupportsRelativeWorktreePaths(ctx context.Context, _ string) bool {
-	return gitversion.SupportsRelativeWorktreePaths(ctx)
+func gitSupportsRelativeWorktreePaths(ctx context.Context, root string) bool {
+	return gitversion.SupportsRelativeWorktreePaths(ctx, root)
 }
 
 // parseGitMajorMinor parses major and minor version numbers from `git --version`

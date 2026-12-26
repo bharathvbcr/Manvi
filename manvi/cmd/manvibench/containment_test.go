@@ -120,7 +120,7 @@ func TestPipelineToolsCannotReadHiddenTestOrWriteOutsideSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pipe, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
+	pipe, err := harnessrun.BuildPipeline(context.Background(), harnessrun.PipelineConfig{
 		Flags:                    reg,
 		Root:                     sandboxDir,
 		ExecContainment:          devcouncil.ContainmentWorkspace,

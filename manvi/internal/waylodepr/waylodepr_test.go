@@ -77,7 +77,11 @@ func TestRunMarksTheChildWithTheCallItRuns(t *testing.T) {
 	if got.Active != "pr sync" {
 		t.Fatalf("child saw %s=%q, want %q", EnvActive, got.Active, "pr sync")
 	}
-	want := []string{"pr", "sync", "--offline", "--repo", root, "--json"}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"pr", "sync", "--offline", "--repo", resolved, "--json"}
 	if strings.Join(got.Args, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("child argv = %q, want %q", got.Args, want)
 	}

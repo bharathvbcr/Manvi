@@ -5,6 +5,7 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 )
 
 // The review's recommendation, most to least favourable.
@@ -101,18 +103,25 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 	// DevCouncil's resolver finds dcverify outside the checkout (its override
 	// variable, then PATH, then ~/.local/bin, refusing anything inside the
 	// repository). The host's pinned binary replaces what it found when that
-	// binary is an absolute path outside the checkout. The client is never
+	// binary is an absolute path outside the checkout; when the pin was refused
+	// there is no verifier, not the resolver's. The client is never
 	// built here: Manvi does not import DevCouncil's dcverify client, so the
 	// deadline rule that must hold, Manvi's Lean bound, is set on it
 	// explicitly.
 	rigor := verify.RigorClient(root)
-	if m.noGateRigor {
+	if m.noGateRigor || verifierSettingRefused() {
 		rigor = nil
 	}
 	if rigor != nil {
-		if bin, ok := m.pinnedGateVerifier(root); ok {
+		bin, refused := m.pinnedGateVerifier(ctx, root)
+		if bin != "" {
 			rigor.Binary = bin
 		}
+		if within, err := pathWithin(root, rigor.Binary); refused || (err == nil && within) {
+			rigor = nil
+		}
+	}
+	if rigor != nil {
 		if d, lean := devcouncil.RigorLeanDeadline(state.Diff); lean {
 			rigor.Timeout = d
 		}
@@ -289,17 +298,33 @@ func checkPRReviewSubject(ctx context.Context, root, headSHA, want string) *Erro
 	return nil
 }
 
-// pinnedGateVerifier is the host's configured dcverify when it is an
-// absolute path outside the checkout, where the pull request cannot have
-// supplied it. With no client from DevCouncil's resolver to carry it, the gate
-// reports dcverify missing: an error, never a pass.
-func (m *PRReviewModule) pinnedGateVerifier(root string) (string, bool) {
-	bin := strings.TrimSpace(m.Deps.VerifierBinary)
+// verifierSettingRefused reports whether MANVI_VERIFY_BINARY, which DevCouncil's
+// resolver reads for itself, is a value that runs nothing here: off, or no path.
+func verifierSettingRefused() bool {
+	value := strings.TrimSpace(os.Getenv("MANVI_VERIFY_BINARY"))
+	return value != "" && hostprogram.Setting("MANVI_VERIFY_BINARY", "dcverify", value).Refused != ""
+}
+
+// pinnedGateVerifier is the host's configured dcverify when it is an absolute
+// path outside the checkout, where the pull request cannot have supplied it,
+// else "". refused says the pin names a verifier that is not to be run, so no
+// other takes its place. With no client from DevCouncil's resolver to carry it,
+// the gate reports dcverify missing: an error, never a pass.
+func (m *PRReviewModule) pinnedGateVerifier(ctx context.Context, root string) (bin string, refused bool) {
+	bin, err := m.verifier().For(ctx, root)
+	if m.Deps.VerifierRejected || err != nil || hostprogram.IsNoProgram(bin) {
+		return "", true
+	}
 	if !filepath.IsAbs(bin) {
 		return "", false
 	}
-	within, err := pathWithin(root, bin)
-	return bin, err == nil && !within
+	switch within, err := pathWithin(root, bin); {
+	case err != nil:
+		return "", false
+	case within:
+		return "", true
+	}
+	return bin, false
 }
 
 // pathWithin reports whether p resolves inside root.

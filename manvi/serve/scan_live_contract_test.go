@@ -117,8 +117,10 @@ func UntestedHelper(x int) int {
 	}
 
 	runner, err := NewScanRunner(ScanDeps{
-		Devmap:   func(r string) ScanDevmap { return mapclient.New(devmapBin, r) },
-		Text:     func(string) ScanText { return &scanFakeText{refs: map[string][]string{}, truncated: map[string]bool{}} },
+		Devmap: func(_ context.Context, r string) ScanDevmap { return mapclient.New(devmapBin, r) },
+		Text: func(context.Context, string) ScanText {
+			return &scanFakeText{refs: map[string][]string{}, truncated: map[string]bool{}}
+		},
 		Board:    &scanFakeBoard{},
 		Deadline: liveDevmapScanTimeout,
 	})

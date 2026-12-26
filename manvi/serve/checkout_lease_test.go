@@ -208,8 +208,8 @@ func TestAScanHoldsTheWorktreeUntilItEnds(t *testing.T) {
 				}
 			}
 			deps := ScanDeps{
-				Devmap: func(string) ScanDevmap { return h.dm }, Text: func(string) ScanText { return h.text },
-				Gaps: func(string) ScanGaps { return h.gaps }, Board: h.board,
+				Devmap: func(context.Context, string) ScanDevmap { return h.dm }, Text: func(context.Context, string) ScanText { return h.text },
+				Gaps: func(context.Context, string) ScanGaps { return h.gaps }, Board: h.board,
 			}
 			leasedScan(m)(&deps)
 			runner, err := NewScanRunner(deps)
@@ -257,8 +257,8 @@ func TestAJoinedScanDoesNotTakeASecondLease(t *testing.T) {
 		}
 	}
 	deps := ScanDeps{
-		Devmap: func(string) ScanDevmap { return h.dm }, Text: func(string) ScanText { return h.text },
-		Gaps: func(string) ScanGaps { return h.gaps }, Board: h.board,
+		Devmap: func(context.Context, string) ScanDevmap { return h.dm }, Text: func(context.Context, string) ScanText { return h.text },
+		Gaps: func(context.Context, string) ScanGaps { return h.gaps }, Board: h.board,
 	}
 	leasedScan(m)(&deps)
 	runner, err := NewScanRunner(deps)

@@ -124,7 +124,7 @@ func (b blastFixture) json(t *testing.T) string {
 	return string(raw)
 }
 
-func reviewModuleWith(t *testing.T, devmap func(string) DevmapClient) (*PRReviewModule, *[]recordedBedrockCall) {
+func reviewModuleWith(t *testing.T, devmap func(context.Context, string) DevmapClient) (*PRReviewModule, *[]recordedBedrockCall) {
 	t.Helper()
 	srv, calls := startFakeBedrock(t, func(int, recordedBedrockCall) string {
 		return `{"summary":"ok","findings":[]}`
@@ -178,7 +178,7 @@ func TestPRReviewDevMapBlastAddsImpactBeyondTheDiff(t *testing.T) {
 		impacted: []blastSym{{"c.go", "UsesA", 1}, {"d.go", "Far", 2}},
 		tests:    []string{"a_test.go"},
 	}.json(t)}
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head1})
 
@@ -217,7 +217,7 @@ func TestPRReviewDevMapLeavesStyleSelectorsOutOfChangedSymbols(t *testing.T) {
 			{"Hub.svelte", ".card", 0},
 		},
 	}.json(t)}
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head1})
 	if got := res.DevMapImpact.ChangedSymbols; got != (PRImpactCount{Shown: 1, Total: 1}) {
 		t.Errorf("changed symbols = %+v, want only runDiscovery counted", got)
@@ -242,7 +242,7 @@ func TestPRReviewDevMapBlastWidensIncrementalScopeToChangedCallers(t *testing.T)
 		seeds:    []blastSym{{"b.go", "B", 0}},
 		impacted: []blastSym{{"a.go", "UsesB", 1}, {"z.go", "AlsoUsesB", 1}},
 	}.json(t)}
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head2, LastReviewedSHA: head1})
 
@@ -271,7 +271,7 @@ func TestPRReviewDevMapIndexAtAnotherHeadIsSkippedNotEmpty(t *testing.T) {
 		root: repo, since: base, head: head2, complete: true,
 		seeds: []blastSym{{"a.go", "A", 0}}, impacted: []blastSym{{"c.go", "UsesA", 1}},
 	}.json(t)}
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head1})
 
@@ -290,7 +290,7 @@ func TestPRReviewDevMapIncompleteBlastIsReportedAsALowerBound(t *testing.T) {
 		root: repo, since: base, head: head1, complete: false, unattributed: 2,
 		seeds: []blastSym{{"a.go", "A", 0}},
 	}.json(t)}
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head1})
 
@@ -312,7 +312,7 @@ func TestPRReviewDevMapCapsDirectCallersAndCarriesTheTotal(t *testing.T) {
 		root: repo, since: base, head: head1, complete: true,
 		seeds: []blastSym{{"a.go", "A", 0}}, impacted: many,
 	}.json(t)}
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head1})
 
@@ -332,7 +332,7 @@ func TestPRReviewDevMapCapsDirectCallersAndCarriesTheTotal(t *testing.T) {
 func TestPRReviewDevMapFailureDoesNotFailTheReview(t *testing.T) {
 	repo, base, head1, _ := makeTestGitRepo(t)
 	dm := &fakeBlastDevmap{err: errors.New("no devmap index at this root")}
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head1})
 
@@ -346,9 +346,9 @@ func TestPRReviewDevMapFailureDoesNotFailTheReview(t *testing.T) {
 
 func TestPRReviewWithoutDevMapSaysSo(t *testing.T) {
 	repo, base, head1, _ := makeTestGitRepo(t)
-	for name, devmap := range map[string]func(string) DevmapClient{
+	for name, devmap := range map[string]func(context.Context, string) DevmapClient{
 		"no client configured":         nil,
-		"client without blast support": func(string) DevmapClient { return &fakeDevmap{} },
+		"client without blast support": func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			mod, _ := reviewModuleWith(t, devmap)
@@ -366,7 +366,7 @@ func TestPRReviewCallerSlicesAndBlastBothWidenScope(t *testing.T) {
 		root: repo, since: head1, head: head2, complete: true,
 		seeds: []blastSym{{"b.go", "B", 0}},
 	}.json(t)}
-	mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 
 	res := runReview(t, mod, PRReviewParams{
 		CheckoutPath: repo, BaseSHA: base, HeadSHA: head2, LastReviewedSHA: head1,
@@ -405,7 +405,7 @@ func TestPRReviewDevMapImpactFromARealCaptureCarriesItsDepth(t *testing.T) {
 		t.Fatal(err)
 	}
 	dm := &fakeBlastDevmap{data: string(raw)}
-	mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(string) DevmapClient { return dm }}}
+	mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
 	root := "/work/DevCouncil"
 	view := mod.devmapImpactRunner(root, "bb6632834d46635f76b333bf6b680f57f344f589", false)(context.Background(), "e5eff6852c3df8e243bd74e851554dadcde5d03f")
 
@@ -577,7 +577,7 @@ func TestPRReviewDevMapBenignNonSymbolKindCompleteness(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			repo, base, head1, _ := makeTestGitRepo(t)
 			dm := &fakeBlastDevmap{data: makeBlastJSON(repo, base, head1, tc.complete, tc.seeds, tc.unattributed, tc.unavailable)}
-			mod, calls := reviewModuleWith(t, func(string) DevmapClient { return dm })
+			mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 
 			res := runReview(t, mod, PRReviewParams{CheckoutPath: repo, BaseSHA: base, HeadSHA: head1})
 			if res.DevMapImpact == nil || res.DevMapImpact.Status != PRDevMapImpactUsed {

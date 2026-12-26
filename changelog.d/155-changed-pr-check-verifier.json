@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["cli", "serve"],
+  "summary": "A `dcverify` built inside the checkout under review is no longer used for its PR check, even when `MANVI_VERIFY_BINARY` names it."
+}

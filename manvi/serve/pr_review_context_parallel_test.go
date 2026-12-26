@@ -126,7 +126,7 @@ func contextPrompt(scope prDiffScope, v prContextView) string {
 // the ones asking in turn produced.
 func TestPRContextPartsRunTogetherAndReadTheSame(t *testing.T) {
 	dm, root, head, scope := contextFixture(t)
-	mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(string) DevmapClient { return dm }}}
+	mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
 	want := sequentialPRContext(mod, dm, root, head, scope)
 	if dm.peak.Load() != 1 {
 		t.Fatalf("the reference asked %d at once, want one", dm.peak.Load())

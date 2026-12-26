@@ -343,7 +343,7 @@ func TestReviewCommandAblationFlags(t *testing.T) {
 						reply: `{"summary":"Ablated review ok.","findings":[]}`,
 					}, "fake-model", nil
 				},
-				Devmap: func(string) serve.DevmapClient {
+				Devmap: func(context.Context, string) serve.DevmapClient {
 					devmapCalled = true
 					return nil
 				},
@@ -724,7 +724,7 @@ func TestReviewCommandRefreshDevMapIndexFlag(t *testing.T) {
 				NewProvider: func(context.Context) (llm.Provider, string, error) {
 					return &fakeReviewCLIProvider{reply: `{"summary":"Looks clean.","findings":[]}`}, "fake-model", nil
 				},
-				Devmap:                func(string) serve.DevmapClient { return dm },
+				Devmap:                func(context.Context, string) serve.DevmapClient { return dm },
 				AllowBuiltinRedaction: true,
 				NewSessionLog:         newSessionLog,
 				SessionStore:          sessStore,
@@ -760,7 +760,7 @@ func TestReviewCommandRefreshDevMapIndexFlag(t *testing.T) {
 				NewProvider: func(context.Context) (llm.Provider, string, error) {
 					return &fakeReviewCLIProvider{reply: `{"summary":"Looks clean.","findings":[]}`}, "fake-model", nil
 				},
-				Devmap:                func(string) serve.DevmapClient { return dm },
+				Devmap:                func(context.Context, string) serve.DevmapClient { return dm },
 				AllowBuiltinRedaction: true,
 				NewSessionLog:         newSessionLog,
 				SessionStore:          sessStore,
@@ -961,7 +961,7 @@ func TestReviewCommandRefreshDevMapIndex(t *testing.T) {
 					return provider, "claude-sonnet-5-5", nil
 				},
 				VerifierBinary:        verifyBin,
-				Devmap:                func(string) serve.DevmapClient { return dm },
+				Devmap:                func(context.Context, string) serve.DevmapClient { return dm },
 				AllowBuiltinRedaction: true,
 				NewSessionLog:         newSessionLog,
 				SessionStore:          sessiontest.NewStore(t, t.TempDir()),
@@ -1005,7 +1005,7 @@ func TestReviewCommandRefreshDevMapIndex(t *testing.T) {
 					return provider, "claude-sonnet-5-5", nil
 				},
 				VerifierBinary:        verifyBin,
-				Devmap:                func(string) serve.DevmapClient { return dm },
+				Devmap:                func(context.Context, string) serve.DevmapClient { return dm },
 				AllowBuiltinRedaction: true,
 				NewSessionLog:         newSessionLog,
 				SessionStore:          sessiontest.NewStore(t, t.TempDir()),

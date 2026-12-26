@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -120,7 +121,7 @@ var someAreas = []repomap.AreaSummary{{Name: "policy", Files: 9}}
 
 func TestPromptNeverContradictsTheOfferedToolProfile(t *testing.T) {
 	reg := newTestRegistry(t)
-	_, pipeline, err := nativeToolsWith(reg, nil)
+	_, pipeline, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -131,7 +132,7 @@ func TestPromptNeverContradictsTheOfferedToolProfile(t *testing.T) {
 	// model does not have. It is built on its own registry because
 	// EnableDynamic is not reversible.
 	dynamicReg := newTestRegistry(t)
-	_, dynamicPipeline, err := nativeToolsWith(dynamicReg, nil)
+	_, dynamicPipeline, err := nativeToolsWith(context.Background(), dynamicReg, nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}

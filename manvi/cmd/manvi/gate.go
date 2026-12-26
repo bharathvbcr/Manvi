@@ -339,7 +339,7 @@ func loadGateTask(ctx context.Context, id string) (*dc.Task, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	client := storeClient()
+	client := storeClient(ctx)
 	defer client.Close()
 	taskCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()

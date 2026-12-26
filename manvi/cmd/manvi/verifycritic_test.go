@@ -99,7 +99,7 @@ func criticFixtureOn(t *testing.T, wrote *atomic.Bool, tiers agents.TierProfile)
 	repo := initTestRepoForSubagents(t)
 	t.Setenv("MANVI_PROJECT_ROOT", repo)
 	t.Setenv("MANVI_POLICY_FILE_MODE", "advisory")
-	native, _, err := nativeToolsWith(newTestRegistry(t), nil)
+	native, _, err := nativeToolsWith(context.Background(), newTestRegistry(t), nil)
 	if err != nil {
 		t.Fatalf("the native tool surface could not be built: %v", err)
 	}

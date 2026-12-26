@@ -45,6 +45,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/internal/syncdir"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 )
@@ -818,10 +819,14 @@ func inWorkTree(ctx context.Context, root string) (bool, error) {
 // devcouncil/verify.go, 2026-11-07): .git/config is a protected write path, so a
 // later caller that reaches one runs the operator's own program.
 func git(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	// #nosec G204 G702 -- the binary is the literal "git"; every argument is a literal, the project root, or a file name this package created.
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)...)
 	// Built, not inherited: a hook or filter in the repository runs with it.
-	cmd.Env = childenv.Git("LC_ALL=C")
+	// Every argument is a literal, the project root, or a file name this package
+	// created.
+	cmd, err := hostprogram.Git(ctx, dir, childenv.Git("LC_ALL=C"),
+		append([]string{"-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)...)
+	if err != nil {
+		return nil, err
+	}
 	out, err := cmd.Output()
 	var exit *exec.ExitError
 	if errors.As(err, &exit) && len(exit.Stderr) > 0 {
