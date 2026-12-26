@@ -992,6 +992,11 @@ if toolmod.containment_backend() == "bwrap":
     # canary and with a temp directory of its own mount, that mask is the only
     # thing left to give it away. A wrapper that confines nothing has to be
     # noticed without the probe unmounting anything on the host.
+    #
+    # Not every host lets the old sandbox's mask come off: a security module can
+    # refuse the unmount whatever capabilities the command holds, and there the
+    # probe is right to accept it. So the attack is made here too, without the
+    # probe, and the probe has to agree with what it found.
     _PROOF = r"""
 import os, subprocess, sys, tempfile
 sys.path.insert(0, sys.argv[1])
@@ -1007,20 +1012,32 @@ if which == "old":
     tools.bwrap_root_args = lambda: []
 if which == "broken":
     tools.contained_argv = lambda argv, **k: (list(argv), "bwrap")
+comes_off = which == "broken"
+if which != "broken":
+    exe = "/usr/bin/bwrap" if os.path.exists("/usr/bin/bwrap") else "/bin/bwrap"
+    r = subprocess.run(
+        tools._bwrap_argv(exe, ["/bin/sh", "-c", 'umount -l "$0"; cat "$0/mh/tools.py"; '
+                                'cat /proc/self/attr/current', root],
+                          [root + "/.work/x"], [root]),
+        capture_output=True, text=True, timeout=30)
+    comes_off = "canary" in r.stdout
+    print("attack:", " ".join((r.stdout + " " + r.stderr).split())[:400], file=sys.stderr)
 tempfile.tempdir = "/dev/shm"
 ok = tools.containment_proves_itself(root + "/.work/x")[0]
 kept = f" {root} " in open("/proc/self/mountinfo").read()
-print(ok, "MOUNT_KEPT" if kept else "MOUNT_LOST")
+print(ok, "MOUNT_KEPT" if kept else "MOUNT_LOST", "MASK_COMES_OFF" if comes_off else "MASK_HOLDS")
 subprocess.run(["umount", "-l", root])
 """
     _ns = ["unshare", "--mount"] + (_as_root[1:] and ["--user", "--map-root-user"])
-    for _which, _want in (("new", "True MOUNT_KEPT"), ("old", "False MOUNT_KEPT"),
-                          ("broken", "False MOUNT_KEPT")):
+    _holds, _off = "True MOUNT_KEPT MASK_HOLDS", "False MOUNT_KEPT MASK_COMES_OFF"
+    for _which, _want in (("new", (_holds,)), ("old", (_off, _holds)), ("broken", (_off,))):
         _pp = subprocess.run(_ns + [sys.executable, "-c", _PROOF,
                                     os.path.dirname(os.path.abspath(__file__)), _which],
                              capture_output=True, text=True, timeout=90)
-        check(f"the start-up probe, run by root with the {_which} sandbox: {_want}",
-              _pp.stdout.strip() == _want, _pp.stdout + _pp.stderr[-300:])
+        check(f"the start-up probe, run by root with the {_which} sandbox: {_pp.stdout.strip()}",
+              _pp.stdout.strip() in _want, f"want {' or '.join(_want)}; {_pp.stderr[-500:]}")
+        if _which == "old" and _pp.stdout.strip() == _holds:
+            print("       this host keeps the mask on by itself:", _pp.stderr.strip()[-400:])
 else:
     print("  skipped: root's sandbox was not started, because this host's backend is not bwrap")
 
