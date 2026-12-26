@@ -326,7 +326,10 @@ function startMockLocalServer(cfg) {
         const shouldPass =
           cfg.mode === "pass" || (cfg.mode === "mixed" && episodeCount % 2 === 1);
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        if (shouldPass && toolResults < 2) {
+        // Only a client that offered tools is told to call one. The peer stubs
+        // offer none and answer no call, and an error in an unanswered call is
+        // recorded as unknown, which keeps a cell out of the baseline.
+        if (shouldPass && toolResults < 2 && body.tools?.length) {
           const isClassfix = cfg.task === "classfix";
           const toolCall =
             toolResults === 0
@@ -1026,7 +1029,10 @@ function startMixedMockLocalServer(cfg) {
         // In mixed mode, pass on odd episodes and fail on even episodes (50% pass rate, non-degenerate CI).
         const shouldPass = !isAiderPing && (cfg.mode === "mixed" ? (episodeIndex % 2 === 1) : false);
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        if (shouldPass && toolResults < 2) {
+        // Only a client that offered tools is told to call one. The peer stubs
+        // offer none and answer no call, and an error in an unanswered call is
+        // recorded as unknown, which keeps a cell out of the baseline.
+        if (shouldPass && toolResults < 2 && body.tools?.length) {
           const toolCall =
             toolResults === 0
               ? { name: "devcouncil_read_file", arguments: JSON.stringify({ path: "searchlib.py" }) }
