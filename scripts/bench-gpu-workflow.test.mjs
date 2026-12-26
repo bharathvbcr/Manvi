@@ -461,11 +461,11 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
     );
     writeFileSync(
       openhandsBin,
-      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'openhands 0.41.0'; exit 0; fi\nif [[ "\${1:-}" == "--help" ]]; then echo 'Usage: openhands --headless --model <id> --base-url <url> --task <prompt>'; exit 0; fi\n${peerProxyCall}\necho 'openhands stub done'\nexit 0\n`,
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'openhands 0.41.0'; exit 0; fi\nif [[ "\${1:-}" == "--help" ]]; then echo 'Usage: openhands --headless --override-with-envs --model <id> --base-url <url> --task <prompt>'; exit 0; fi\n${peerProxyCall}\necho 'openhands stub done'\nexit 0\n`,
     );
     writeFileSync(
       sweAgentBin,
-      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'sweagent 1.1.0'; exit 0; fi\nif [[ "\${1:-}" == "run" && "\${2:-}" == "--help" ]]; then echo 'Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt> --env.repo.path <dir>'; exit 0; fi\n${peerProxyCall}\necho 'sweagent stub done'\nexit 0\n`,
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'sweagent 1.1.0'; exit 0; fi\nif [[ "\${1:-}" == "run" && "\${2:-}" == "--help" ]]; then echo 'This is SWE-agent version 1.1.0. Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt> --env.repo.path <dir>'; exit 0; fi\n${peerProxyCall}\necho 'sweagent stub done'\nexit 0\n`,
     );
     for (const b of [aiderBin, piBin, opencodeBin, openhandsBin, sweAgentBin]) {
       chmodSync(b, 0o755);
