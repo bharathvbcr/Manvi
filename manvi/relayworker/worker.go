@@ -88,26 +88,28 @@ type EgressConsent struct {
 // DevCouncil's `prgateapp.ReviewDispatchRequest`). It never carries GitHub
 // installation tokens.
 type ReviewJob struct {
-	Schema              string                `json:"schema"`
-	JobID               string                `json:"job_id"`
-	InstallationID      int64                 `json:"installation_id"`
-	CheckRunID          int64                 `json:"check_run_id"`
-	Owner               string                `json:"owner"`
-	Repo                string                `json:"repo"`
-	PullNumber          int                   `json:"pull_number"`
-	BaseSHA             string                `json:"base_sha"`
-	HeadSHA             string                `json:"head_sha"`
-	HeadRef             string                `json:"head_ref,omitempty"`
-	IsCrossRepository   bool                  `json:"is_cross_repository"`
-	Title               string                `json:"title,omitempty"`
-	Description         string                `json:"description,omitempty"`
-	CheckoutPath        string                `json:"checkout_path,omitempty"`
-	DevMapSlices        []serve.PRDevMapSlice `json:"devmap_slices,omitempty"`
-	InternalReviewSlice *devmap.SlicePRResult `json:"internal_review_slice,omitempty"`
-	BudgetEnvelope      BudgetEnvelope        `json:"budget_envelope"`
-	EgressConsent       EgressConsent         `json:"egress_consent"`
-	CallbackURL         string                `json:"callback_url,omitempty"`
-	DispatchedAt        string                `json:"dispatched_at,omitempty"`
+	Schema                 string                `json:"schema"`
+	JobID                  string                `json:"job_id"`
+	InstallationID         int64                 `json:"installation_id"`
+	CheckRunID             int64                 `json:"check_run_id"`
+	Owner                  string                `json:"owner"`
+	Repo                   string                `json:"repo"`
+	PullNumber             int                   `json:"pull_number"`
+	BaseSHA                string                `json:"base_sha"`
+	HeadSHA                string                `json:"head_sha"`
+	HeadRef                string                `json:"head_ref,omitempty"`
+	IsCrossRepository      bool                  `json:"is_cross_repository"`
+	Title                  string                `json:"title,omitempty"`
+	Description            string                `json:"description,omitempty"`
+	CheckoutPath           string                `json:"checkout_path,omitempty"`
+	CheckoutLeaseToken     string                `json:"checkout_lease_token,omitempty"`
+	CheckoutLeaseExpiresAt string                `json:"checkout_lease_expires_at,omitempty"`
+	DevMapSlices           []serve.PRDevMapSlice `json:"devmap_slices,omitempty"`
+	InternalReviewSlice    *devmap.SlicePRResult `json:"internal_review_slice,omitempty"`
+	BudgetEnvelope         BudgetEnvelope        `json:"budget_envelope"`
+	EgressConsent          EgressConsent         `json:"egress_consent"`
+	CallbackURL            string                `json:"callback_url,omitempty"`
+	DispatchedAt           string                `json:"dispatched_at,omitempty"`
 }
 
 // ReviewCompletion is the HMAC-signed completion payload submitted back to
