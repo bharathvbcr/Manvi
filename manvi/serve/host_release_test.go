@@ -21,7 +21,7 @@ func TestGateSearchStaysOpenOnlyWithoutACandidate(t *testing.T) {
 	for _, rejected := range []bool{false, true} {
 		root, base, head := linearRepo(t, "package main\n\n// A returns two.\nfunc A() int { return 2 }\n")
 		home := t.TempDir()
-		installed := filepath.Join(home, ".local", "bin", "dcverify")
+		installed := filepath.Join(home, ".local", "bin", programName("dcverify"))
 		if err := os.MkdirAll(filepath.Dir(installed), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -30,6 +30,7 @@ func TestGateSearchStaysOpenOnlyWithoutACandidate(t *testing.T) {
 		}
 		inProject := hp.NewStandIn(t, filepath.Join(root, "bin"), "dcverify")
 		t.Setenv("HOME", home)
+		t.Setenv("USERPROFILE", home) // the home folder on Windows
 		t.Setenv("MANVI_VERIFY_BINARY", "")
 		// The project's folder is not on PATH, so DevCouncil's search would find
 		// the installed one: only what the module was told decides.
