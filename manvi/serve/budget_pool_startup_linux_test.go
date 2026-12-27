@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 )
 
 // slowStartingStore is the real dcstore behind a delay at every start.
@@ -35,9 +35,8 @@ func noManagedSession(context.Context, codingagent.Options) (ManagedSession, err
 func TestManagedRunnerOutwaitsASlowStoreStart(t *testing.T) {
 	db := filepath.Join(t.TempDir(), "profile.sqlite")
 	const clientBound, start = 500 * time.Millisecond, 1500 * time.Millisecond
-	client := store.New(slowStartingStore(t, start), db)
+	client := storeguard.NewClient(t, slowStartingStore(t, start), db)
 	client.Timeout = clientBound
-	t.Cleanup(client.Close)
 
 	if _, _, err := client.EvidenceList(t.Context(), BudgetPoolEvidenceTaskID); err == nil {
 		t.Fatal("the store answered inside the shared client's bound, so this test shows nothing")
@@ -57,8 +56,7 @@ func TestManagedRunnerOutwaitsASlowStoreStart(t *testing.T) {
 
 // Asking serve to stop ends the start-up read instead of waiting out its bound.
 func TestManagedRunnerStartEndsWithItsContext(t *testing.T) {
-	client := store.New(slowStartingStore(t, 20*time.Second), filepath.Join(t.TempDir(), "profile.sqlite"))
-	t.Cleanup(client.Close)
+	client := storeguard.NewClient(t, slowStartingStore(t, 20*time.Second), filepath.Join(t.TempDir(), "profile.sqlite"))
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	began := time.Now()
