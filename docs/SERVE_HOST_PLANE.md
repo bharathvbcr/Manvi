@@ -82,7 +82,7 @@ manvi serve --listen /absolute/private-dir/serve.sock --schedules
     "allow_same_dir": false,
     "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
-    "contract_digest": "baf0719fb07d91d05330d2646570553263bb51254ea43a1776558a3e00487ccb",
+    "contract_digest": "b110b753550c0effbaa116b092d01dcdb0460121126c9bbf47d48d715d5491e0",
     "contract_manifest_digest": "9c7ee76fd4be5fd58e544d7d622292e8f0c50932764aa436730823b5771b198e",
     "contract_package_version": "1.2.0",
     "governance": {
@@ -395,11 +395,13 @@ weakened setting on stderr.
 | `demoted` | `string` | no | omitempty |
 | `grant_id` | `string` | no | omitempty |
 | `granted_by` | `string` | no | omitempty |
+| `key_id` | `string` | no | omitempty |
 | `reason` | `string` | yes | — |
 | `rule` | `string` | yes | — |
 | `severity` | `string` | yes | enum: `hard`, `soft`, `warn`, `none` |
 | `target` | `string` | yes | — |
 | `task_id` | `string` | no | omitempty |
+| `ticket_id` | `string` | no | omitempty |
 | `widened` | `string` | no | omitempty |
 <!-- END GENERATED: policy-check-file -->
 
@@ -452,6 +454,7 @@ demotion.
 |---|---|---|---|
 | `allowed_commands` | `string[]` | no | omitempty; nullable |
 | `allowed_push_branch` | `string` | no | omitempty |
+| `approval_ticket` | `object` | no | omitempty; nullable |
 | `command` | `string` | yes | — |
 | `enforce_allowlist` | `boolean` | no | omitempty |
 | `host_argv` | `string[]` | no | omitempty; nullable |

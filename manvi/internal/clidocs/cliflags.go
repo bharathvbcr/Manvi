@@ -233,6 +233,11 @@ var (
 		Name:        "schedules",
 		Description: "with --listen, run scheduled session wake-ups unattended; refused with --posture host",
 	}
+	ServeFlagApprovalPublicKey = CLIFlagSpec{
+		Name:        "approval-public-key",
+		Value:       "BASE64_OR_HEX",
+		Description: "trusted Ed25519 public key (base64 or hex) for verifying single-use PR write approval tickets (repeatable)",
+	}
 	ServeFlags = []CLIFlagSpec{
 		ServeFlagPosture,
 		ServeFlagWorkbenchDB,
@@ -242,6 +247,7 @@ var (
 		ServeFlagAttach,
 		ServeFlagIdleExit,
 		ServeFlagSchedules,
+		ServeFlagApprovalPublicKey,
 	}
 
 	ACPFlagStdio = CLIFlagSpec{
