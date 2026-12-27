@@ -77,7 +77,7 @@ func TestManagedRunnerParallelDistinctWorktreesAndSameCheckoutBusy(t *testing.T)
 
 	var mu sync.Mutex
 	sessions := map[string]*managedTestSession{}
-	runner, err := NewManagedRunner(client, func(ctx context.Context, options codingagent.Options) (ManagedSession, error) {
+	runner, err := NewManagedRunner(t.Context(), client, func(ctx context.Context, options codingagent.Options) (ManagedSession, error) {
 		cfg := codingagent.Effective{
 			Cwd: options.Cwd, ApprovalPolicy: "on-request", ApprovalsReviewer: "user",
 			Sandbox: codingagent.Sandbox{Type: "readOnly"}, Model: "fixture", ModelProvider: "fixture",

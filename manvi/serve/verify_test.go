@@ -649,7 +649,7 @@ func TestVerifyJobDeadlineDegradesASlowCriticAndLeavesTheServerResponsive(t *tes
 		return "", ctx.Err()
 	}
 	h.change()
-	managed, err := NewManagedRunner(h.client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+	managed, err := NewManagedRunner(t.Context(), h.client, func(context.Context, codingagent.Options) (ManagedSession, error) {
 		return nil, errors.New("no session")
 	}, func(err error) string { return err.Error() })
 	if err != nil {
