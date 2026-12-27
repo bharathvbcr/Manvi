@@ -1336,11 +1336,13 @@ func managedOwnerID() (string, error) {
 	return fmt.Sprintf("manvi-%d-%d-%s", os.Getpid(), time.Now().UnixNano(), token), nil
 }
 
-func NewManagedRunner(client *store.Client, factory ManagedFactory, failureText func(error) string) (*ManagedRunner, error) {
+// NewManagedRunner restores the budget pool from the store before it returns;
+// ctx ends that wait and is not kept.
+func NewManagedRunner(ctx context.Context, client *store.Client, factory ManagedFactory, failureText func(error) string) (*ManagedRunner, error) {
 	if client == nil || factory == nil || failureText == nil {
 		return nil, errors.New("managed runner requires a store, provider factory and error scrubber")
 	}
-	pool, err := NewBudgetPoolWithStore(context.Background(), client)
+	pool, err := restoreBudgetPool(ctx, client)
 	if err != nil {
 		return nil, err
 	}

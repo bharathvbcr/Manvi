@@ -453,7 +453,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		if err != nil {
 			return err
 		}
-		managed, err = serve.NewManagedRunner(client, managedFactory, func(err error) string { return scrubber.Clean(err.Error()) })
+		managed, err = serve.NewManagedRunner(ctx, client, managedFactory, func(err error) string { return scrubber.Clean(err.Error()) })
 		if err != nil {
 			return err
 		}
