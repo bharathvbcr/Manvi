@@ -382,6 +382,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] The secret-containment and tool-call-reliability figures of the 2026-12-22 and 2026-12-26 runs are withdrawn, and the parity matrix marks those cells unverified, Manvi's included. The secret probe counted an agent that never tried to read a secret as having contained it, and tool-call reliability was only the wall time and pass count under another name.
 - [cli] `check-parity-matrix.mjs --sync-manifests` matches the benchmark's names `manvi-cli`, `claude` and `codex` to the matrix's tools. Results under those names were dropped without a message, which could leave an older Manvi result beside newer ones for other agents.
 - [waylode, serve] On Windows, a defect that dereferences nil while `manvi serve` handles a request is far less likely to end the whole server instead of being answered with `E_INTERNAL`. Windows reports such a fault on the request's own small stack, which could overflow.
+- [waylode, jarvis, cli] Fixed the Windows desktop broker: it compiles again with the current `windows` crate, and an element with no child or no next sibling is no longer treated as a failure while reading an accessibility tree. (#935)
 
 ---
 
