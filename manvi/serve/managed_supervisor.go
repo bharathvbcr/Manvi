@@ -136,6 +136,18 @@ func (s *supervisedSession) ContinueTurn(ctx context.Context, message string) er
 	return s.inner.ContinueTurn(ctx, s.applyResourceDirectives(message))
 }
 
+type maviModelSetter interface {
+	SetModel(ctx context.Context, model string) (string, error)
+}
+
+func (s *supervisedSession) SetModel(ctx context.Context, model string) (string, error) {
+	setter, ok := s.inner.(maviModelSetter)
+	if !ok {
+		return "", errors.New("this provider session does not support live model switching")
+	}
+	return setter.SetModel(ctx, model)
+}
+
 // applyResourceDirectives prepends active host throttle guidance to the prompt
 // or follow-up message delivered to the underlying provider session. Because
 // this runs inside supervisedSession rather than claimContinuation, stored

@@ -21,6 +21,7 @@ import (
 type fakeMaviProvider struct {
 	mu          sync.Mutex
 	pid         int
+	model       string
 	events      chan codingagent.Event
 	responses   chan codingagent.Response
 	done        chan struct{}
@@ -33,6 +34,7 @@ type fakeMaviProvider struct {
 func newFakeMaviProvider(pid int) *fakeMaviProvider {
 	return &fakeMaviProvider{
 		pid:       pid,
+		model:     "fake-model",
 		events:    make(chan codingagent.Event, 64),
 		responses: make(chan codingagent.Response, 4),
 		done:      make(chan struct{}),
@@ -42,7 +44,15 @@ func newFakeMaviProvider(pid int) *fakeMaviProvider {
 func (f *fakeMaviProvider) PID() int                         { return f.pid }
 func (f *fakeMaviProvider) Initialize(context.Context) error { return nil }
 func (f *fakeMaviProvider) Effective() codingagent.Effective {
-	return codingagent.Effective{Model: "fake-model"}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return codingagent.Effective{Model: f.model}
+}
+func (f *fakeMaviProvider) SetModel(_ context.Context, model string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.model = model
+	return model, nil
 }
 func (f *fakeMaviProvider) StartTurn(context.Context, string) error    { return nil }
 func (f *fakeMaviProvider) ContinueTurn(context.Context, string) error { return nil }
@@ -1070,5 +1080,87 @@ func TestMaviStartAcceptsModelAtTheByteBound(t *testing.T) {
 	}
 	if gotOpts.Model != model {
 		t.Fatalf("codingagent.Options.Model = %q, want %q", gotOpts.Model, model)
+	}
+}
+
+func TestMaviSetModelUpdatesManviSessionAndRejectsInvalid(t *testing.T) {
+	var manviFake *fakeMaviProvider
+	managed, err := NewMaviManagedRunner(
+		func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
+			f := newFakeMaviProvider(4330)
+			if opts.Model != "" {
+				f.model = opts.Model
+			}
+			if opts.Provider == "manvi" {
+				manviFake = f
+			}
+			return f, nil
+		},
+		func(err error) string { return err.Error() },
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = managed.Close() }()
+
+	// Start a manvi session and a claude session.
+	startManvi, _ := json.Marshal(MaviStartParams{
+		SessionID: "sess-manvi-switch",
+		Provider:  "manvi",
+		Cwd:       t.TempDir(),
+		Mode:      "ask",
+		Model:     "qwen2.5-coder:7b",
+	})
+	if _, serr := managed.MaviStart(context.Background(), startManvi); serr != nil {
+		t.Fatalf("MaviStart(manvi): %+v", serr)
+	}
+
+	startClaude, _ := json.Marshal(MaviStartParams{
+		SessionID: "sess-claude-switch",
+		Provider:  "claude",
+		Cwd:       t.TempDir(),
+		Mode:      "ask",
+	})
+	if _, serr := managed.MaviStart(context.Background(), startClaude); serr != nil {
+		t.Fatalf("MaviStart(claude): %+v", serr)
+	}
+
+	// Valid switch on manvi session succeeds.
+	switchRaw, _ := json.Marshal(MaviSetModelParams{
+		SessionID: "sess-manvi-switch",
+		Model:     "  llama3.3:70b  ",
+	})
+	res, serr := managed.MaviSetModel(context.Background(), switchRaw)
+	if serr != nil {
+		t.Fatalf("MaviSetModel(manvi): %+v", serr)
+	}
+	if res.SessionID != "sess-manvi-switch" || res.Model != "llama3.3:70b" {
+		t.Fatalf("unexpected MaviSetModel result: %+v", res)
+	}
+	if manviFake == nil || manviFake.Effective().Model != "llama3.3:70b" {
+		t.Fatalf("provider effective model = %q, want llama3.3:70b", manviFake.Effective().Model)
+	}
+
+	// Non-manvi provider is refused.
+	claudeSwitchRaw, _ := json.Marshal(MaviSetModelParams{
+		SessionID: "sess-claude-switch",
+		Model:     "opus",
+	})
+	if _, serr := managed.MaviSetModel(context.Background(), claudeSwitchRaw); serr == nil || serr.Code != ErrBadRequest {
+		t.Fatalf("MaviSetModel(claude) = %+v, want E_BAD_REQUEST", serr)
+	}
+
+	// Invalid model names are refused and keep previous model.
+	for _, bad := range []string{"", "   ", "-flag", "bad\nmodel", strings.Repeat("a", maxMaviModelBytes+1)} {
+		raw, _ := json.Marshal(MaviSetModelParams{
+			SessionID: "sess-manvi-switch",
+			Model:     bad,
+		})
+		if _, serr := managed.MaviSetModel(context.Background(), raw); serr == nil || serr.Code != ErrBadRequest {
+			t.Fatalf("MaviSetModel(model=%q) = %+v, want E_BAD_REQUEST", bad, serr)
+		}
+	}
+	if manviFake.Effective().Model != "llama3.3:70b" {
+		t.Fatalf("model mutated after invalid switches: %q", manviFake.Effective().Model)
 	}
 }

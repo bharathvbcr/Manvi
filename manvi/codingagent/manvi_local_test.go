@@ -352,3 +352,87 @@ func TestManviLocalSessionBoundsPersistentTruncation(t *testing.T) {
 		t.Fatalf("provider calls = %d, want 3 (bounded by MaxCheckpointBounces)", len(prov.reqs))
 	}
 }
+
+func TestManviSessionSetModelUpdatesNextTurn(t *testing.T) {
+	prov := &scriptedLocalProvider{
+		name: "local-ollama",
+		replies: []scriptedLocalReply{
+			{text: "first turn reply", stopReason: llm.StopEndTurn},
+			{text: "second turn reply", stopReason: llm.StopEndTurn},
+		},
+	}
+
+	sess, err := StartManviWithProvider(context.Background(), Options{
+		Provider: "manvi",
+		Cwd:      t.TempDir(),
+		Mode:     "inspect",
+		Model:    "qwen2.5-coder:7b",
+	}, prov, "qwen2.5-coder:7b")
+	if err != nil {
+		t.Fatalf("StartManviWithProvider: %v", err)
+	}
+	defer func() { _, _ = sess.Close() }()
+
+	if err := sess.Initialize(context.Background()); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if err := sess.StartTurn(context.Background(), "turn one"); err != nil {
+		t.Fatalf("StartTurn: %v", err)
+	}
+	for {
+		ev, err := sess.Next(context.Background())
+		if err != nil {
+			t.Fatalf("Next(turn 1): %v", err)
+		}
+		if ev.Status != "" {
+			if ev.Status != "completed" {
+				t.Fatalf("turn 1 status = %q, want completed", ev.Status)
+			}
+			break
+		}
+	}
+
+	if _, err := sess.SetModel(context.Background(), "   "); err == nil {
+		t.Fatal("expected blank model to be rejected")
+	}
+	if got := sess.Effective().Model; got != "qwen2.5-coder:7b" {
+		t.Fatalf("effective model after rejected blank switch = %q, want qwen2.5-coder:7b", got)
+	}
+
+	applied, err := sess.SetModel(context.Background(), "  deepseek-r1:14b  ")
+	if err != nil {
+		t.Fatalf("SetModel: %v", err)
+	}
+	if applied != "deepseek-r1:14b" {
+		t.Fatalf("applied model = %q, want deepseek-r1:14b", applied)
+	}
+	if got := sess.Effective().Model; got != "deepseek-r1:14b" {
+		t.Fatalf("Effective().Model = %q, want deepseek-r1:14b", got)
+	}
+
+	if err := sess.ContinueTurn(context.Background(), "turn two"); err != nil {
+		t.Fatalf("ContinueTurn: %v", err)
+	}
+	for {
+		ev, err := sess.Next(context.Background())
+		if err != nil {
+			t.Fatalf("Next(turn 2): %v", err)
+		}
+		if ev.Status != "" {
+			if ev.Status != "completed" {
+				t.Fatalf("turn 2 status = %q, want completed", ev.Status)
+			}
+			break
+		}
+	}
+
+	if len(prov.reqs) != 2 {
+		t.Fatalf("provider calls = %d, want 2", len(prov.reqs))
+	}
+	if prov.reqs[0].Model != "qwen2.5-coder:7b" {
+		t.Fatalf("turn 1 model = %q, want qwen2.5-coder:7b", prov.reqs[0].Model)
+	}
+	if prov.reqs[1].Model != "deepseek-r1:14b" {
+		t.Fatalf("turn 2 model = %q, want deepseek-r1:14b", prov.reqs[1].Model)
+	}
+}

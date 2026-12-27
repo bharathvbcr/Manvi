@@ -808,6 +808,19 @@ func NewLoopContext(ctx context.Context, cfg Config, b *bus.Bus, log *session.Lo
 
 const runtimeContextProbeTimeout = 1500 * time.Millisecond
 
+// SetModel updates the model name used on subsequent turns. Callers must invoke
+// this only between turns when Run is not active.
+func (l *Loop) SetModel(model string) {
+	if l == nil {
+		return
+	}
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return
+	}
+	l.cfg.Model = model
+}
+
 // Budget reports what this loop has to fit inside.
 //
 // A capability that does not state a context window is a gap in what the

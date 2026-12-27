@@ -17,6 +17,7 @@ const (
 	manviMethodInitialize     = "initialize"
 	manviMethodTurnStart      = "turn/start"
 	manviMethodTurnContinue   = "turn/continue"
+	manviMethodSetModel       = "session/set_model"
 	manviMethodEvent          = "event"
 	manviMethodRegisterPGID   = "memguard/register_pgid"
 	manviMethodUnregisterPGID = "memguard/unregister_pgid"
@@ -73,6 +74,15 @@ type manviWorkerStartTurnParams struct {
 
 type manviWorkerContinueTurnParams struct {
 	Message string `json:"message"`
+}
+
+type manviWorkerSetModelParams struct {
+	Model string `json:"model"`
+}
+
+type manviWorkerSetModelResult struct {
+	Model     string    `json:"model"`
+	Effective Effective `json:"effective"`
 }
 
 type manviWorkerEventParams struct {
@@ -343,6 +353,34 @@ func runManviWorker(parent context.Context, stdin io.Reader, stdout io.Writer, i
 					continue
 				}
 				if err := writeResult(req.ID, struct{}{}); err != nil {
+					return err
+				}
+
+			case manviMethodSetModel:
+				if sess == nil {
+					if wErr := writeError(req.ID, errors.New("manvi worker session is not initialized")); wErr != nil {
+						return wErr
+					}
+					continue
+				}
+				var params manviWorkerSetModelParams
+				if err := json.Unmarshal(req.Params, &params); err != nil {
+					if wErr := writeError(req.ID, fmt.Errorf("invalid session/set_model params: %w", err)); wErr != nil {
+						return wErr
+					}
+					continue
+				}
+				model, err := sess.SetModel(ctx, params.Model)
+				if err != nil {
+					if wErr := writeError(req.ID, err); wErr != nil {
+						return wErr
+					}
+					continue
+				}
+				if err := writeResult(req.ID, manviWorkerSetModelResult{
+					Model:     model,
+					Effective: sess.Effective(),
+				}); err != nil {
 					return err
 				}
 

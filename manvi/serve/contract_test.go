@@ -854,7 +854,7 @@ func TestServeContractDeclaresSupervisorAndBudgetPoolAdditively(t *testing.T) {
 	}
 	for _, op := range []string{
 		OpBudgetRegister, OpBudgetStatus, OpBudgetRecord, OpBudgetRelease,
-		OpMaviStart, OpMaviSend, OpMaviPoll, OpMaviAnswer, OpMaviInterrupt, OpMaviStop, OpMaviFingerprint,
+		OpMaviStart, OpMaviSend, OpMaviPoll, OpMaviAnswer, OpMaviInterrupt, OpMaviStop, OpMaviSetModel, OpMaviFingerprint,
 	} {
 		if !slices.Contains(committed.Ops.Optional, op) || slices.Contains(committed.Ops.Always, op) {
 			t.Errorf("%s must be under ops.optional and not ops.always in the committed contract", op)
