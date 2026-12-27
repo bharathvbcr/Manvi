@@ -38,9 +38,12 @@ on:
   schedule:
     - cron: '17 6 * * *'
 
-# A superseded push has nothing to say about the branch's current head.
+# A superseded push has nothing to say about the branch's current head. The
+# event is part of the group because the nightly run tests the same commit as the
+# push before it and does not supersede it: sharing a group, it cancelled the
+# macOS jobs of run 52097557496 on main while they waited for a runner.
 concurrency:
-  group: verify-${{ github.ref }}
+  group: verify-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
