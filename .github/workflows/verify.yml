@@ -557,8 +557,10 @@ jobs:
     # Cold, the first cargo build of rusqlite is most of the compile and is done
     # by its own step below; each package's tests are bounded at 20 minutes.
     # This bounds the job as a whole, and a wedge in any step with no bound of
-    # its own.
-    timeout-minutes: 45
+    # its own. It has to leave room for three test steps at that bound plus the
+    # build: at 45 minutes, run 52058057545 was cancelled with no test failing,
+    # 11 minutes into the last step, and passing runs had already taken 43.
+    timeout-minutes: 75
     env:
       CGO_ENABLED: "0"
       MANVI_REQUIRE_MODULE_PINS: "1"
