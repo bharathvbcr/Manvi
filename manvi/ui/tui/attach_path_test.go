@@ -71,12 +71,29 @@ func TestAttachAndShellPathRejectUNCDeviceAndFourSlashFileURLs(t *testing.T) {
 		`\\?\UNC\attacker.example\share\img.png`,
 		`\\.\pipe\img.png`,
 		`\??\C:\img.png`,
-		"CON.png",
 		"file:////attacker.example/share/img.png",
 		"file://localhost//attacker.example/share/img.png",
 		`file:///\\attacker.example\share\img.png`,
 		"file:///%5c%5cattacker.example/share/img.png",
 		"file:///?/UNC/attacker.example/share/img.png",
+	}
+	// A Windows device name is an ordinary file name on every other host.
+	if runtime.GOOS == "windows" {
+		hazardous = append(hazardous, "CON.png")
+	} else {
+		if err := os.WriteFile(filepath.Join(root, "CON.png"), makeMultimodalTestPNG(t, 8, 8), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a := NewApp(Dark(), &stubHost{})
+		a.Theme.WorkspaceRoot = root
+		v := a.AddSession("S1", "main")
+		if v == nil {
+			t.Fatal("no session")
+		}
+		a.runAttachCommand(v, "CON.png")
+		if n := len(v.Prompt.InspectImages()); n != 1 {
+			t.Errorf("/attach CON.png attached %d images: %s", n, a.notice)
+		}
 	}
 	for _, raw := range hazardous {
 		if got := shellPath(raw); got != raw {

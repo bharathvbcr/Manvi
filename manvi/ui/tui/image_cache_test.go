@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -187,7 +188,7 @@ func TestAKeptImageStaysInTheWorkspace(t *testing.T) {
 
 	// UNC, mixed-slash, device, NT namespace, and four-slash file:// targets
 	// are rejected by isRemoteImageURL and imageCache.load with zero loads.
-	for _, bad := range []string{
+	hazardous := []string{
 		"//attacker.example/share/x.png",
 		`\\attacker.example\share\x.png`,
 		`/\attacker.example/share/x.png`,
@@ -195,9 +196,12 @@ func TestAKeptImageStaysInTheWorkspace(t *testing.T) {
 		`\\?\UNC\attacker.example\share\x.png`,
 		`\\.\pipe\x.png`,
 		`\??\C:\x.png`,
-		"CON.png",
 		"file:////attacker.example/share/x.png",
-	} {
+	}
+	if runtime.GOOS == "windows" {
+		hazardous = append(hazardous, "CON.png")
+	}
+	for _, bad := range hazardous {
 		if !isRemoteImageURL(bad) {
 			t.Errorf("isRemoteImageURL(%q) = false, want true", bad)
 		}
@@ -207,6 +211,20 @@ func TestAKeptImageStaysInTheWorkspace(t *testing.T) {
 	}
 	if got := n.take(); got.loads != 0 {
 		t.Fatalf("hazardous targets triggered %d loads, want 0", got.loads)
+	}
+
+	// A Windows device name is an ordinary file name on every other host.
+	if runtime.GOOS != "windows" {
+		writeFile(t, filepath.Join(root, "CON.png"), makeMultimodalTestPNG(t, 8, 8))
+		if isRemoteImageURL("CON.png") {
+			t.Error(`isRemoteImageURL("CON.png") = true, want false`)
+		}
+		if f, err := c.load(root, "CON.png"); err != nil || f.att.Width != 8 {
+			t.Fatalf("c.load(CON.png): %v", err)
+		}
+		if got := n.take(); got.loads != 1 {
+			t.Fatalf("loading CON.png did %d loads, want 1", got.loads)
+		}
 	}
 }
 

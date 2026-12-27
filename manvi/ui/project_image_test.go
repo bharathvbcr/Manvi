@@ -9,6 +9,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -220,9 +221,9 @@ func TestLoadWorkspaceImageAndLoadImageFileSecurityGuards(t *testing.T) {
 		t.Fatalf("LoadImageFile(outsideImg): %v", err)
 	}
 
-	// UNC, mixed-slash, Win32 device, NT namespace, reserved DOS device, and
-	// four-slash file:// targets are rejected lexically by both LoadImageFile
-	// and LoadWorkspaceImage.
+	// UNC, mixed-slash, Win32 device, NT namespace, and four-slash file://
+	// targets are rejected lexically by both LoadImageFile and
+	// LoadWorkspaceImage, as are reserved DOS device names on Windows.
 	hazardous := []string{
 		"//attacker.example/share/img.png",
 		`\\attacker.example\share\img.png`,
@@ -231,10 +232,28 @@ func TestLoadWorkspaceImageAndLoadImageFileSecurityGuards(t *testing.T) {
 		`\\?\UNC\attacker.example\share\img.png`,
 		`\\.\pipe\img.png`,
 		`\??\C:\img.png`,
-		"CON.png",
-		"nested/NUL.png",
 		"file:////attacker.example/share/img.png",
 		"file://localhost//attacker.example/share/img.png",
+	}
+	deviceNamed := []string{"CON.png", "nested/NUL.png"}
+	if runtime.GOOS == "windows" {
+		hazardous = append(hazardous, deviceNamed...)
+	} else {
+		for _, name := range deviceNamed {
+			full := filepath.Join(root, filepath.FromSlash(name))
+			if err := os.WriteFile(full, pngBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadImageFile(full); err != nil {
+				t.Errorf("LoadImageFile(%q): %v", full, err)
+			}
+			if _, rel, err := ResolveWorkspaceImage(root, name); err != nil || rel != name {
+				t.Errorf("ResolveWorkspaceImage(%q) = %q, %v", name, rel, err)
+			}
+			if att, err := LoadWorkspaceImage(root, name); err != nil || att.Source != name || att.Width != 8 {
+				t.Errorf("LoadWorkspaceImage(%q) = %q, %d wide, %v", name, att.Source, att.Width, err)
+			}
+		}
 	}
 	for _, bad := range hazardous {
 		if _, err := LoadImageFile(bad); err == nil {
