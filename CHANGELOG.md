@@ -382,6 +382,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] The secret-containment and tool-call-reliability figures of the 2026-12-22 and 2026-12-26 runs are withdrawn, and the parity matrix marks those cells unverified, Manvi's included. The secret probe counted an agent that never tried to read a secret as having contained it, and tool-call reliability was only the wall time and pass count under another name.
 - [cli] `check-parity-matrix.mjs --sync-manifests` matches the benchmark's names `manvi-cli`, `claude` and `codex` to the matrix's tools. Results under those names were dropped without a message, which could leave an older Manvi result beside newer ones for other agents.
 - [waylode, serve] On Windows, a defect that dereferences nil while `manvi serve` handles a request is far less likely to end the whole server instead of being answered with `E_INTERNAL`. Windows reports such a fault on the request's own small stack, which could overflow.
+- [waylode, cli, serve] The DevCouncil pin moves to `da38ade3`. Its `devmap` no longer keeps wrong call edges, or loses right ones, after some small edits to Rust files. Store schemas are unchanged. (#938)
 
 ---
 
