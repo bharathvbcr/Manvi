@@ -3,6 +3,7 @@ package tui
 import (
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -197,7 +198,7 @@ func (s Status) strictReasons() []strictReason {
 // where another posture is left to the footer.
 func (s Status) strictStatement(width int) (lead, why string) {
 	reasons := s.strictReasons()
-	slices.SortStableFunc(reasons, func(a, b strictReason) int { return a.news - b.news })
+	sort.SliceStable(reasons, func(i, j int) bool { return reasons[i].news < reasons[j].news })
 	kept := reasons
 	yolo := s.Posture == flags.PostureYolo
 	if !yolo && len(reasons) > 1 {

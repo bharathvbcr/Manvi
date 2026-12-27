@@ -6,6 +6,7 @@ import (
 	json "encoding/json/v2"
 	"fmt"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -1092,7 +1093,7 @@ const maxPRReviewerFindings = 24
 func capPersonaFindings(in []personaFinding) []personaFinding {
 	rank := map[dc.FindingSeverity]int{dc.SeverityBlocker: 0, dc.SeverityMajor: 1, dc.SeverityNit: 2}
 	out := slices.Clone(in)
-	slices.SortStableFunc(out, func(a, b personaFinding) int { return rank[a.Severity] - rank[b.Severity] })
+	sort.SliceStable(out, func(i, j int) bool { return rank[out[i].Severity] < rank[out[j].Severity] })
 	return out[:min(len(out), maxPRReviewerFindings)]
 }
 
