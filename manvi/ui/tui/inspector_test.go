@@ -33,10 +33,19 @@ func TestFileLinkURLRelativePathWithWorkspaceRoot(t *testing.T) {
 	// URL schemes, UNC prefixes, and control characters remain rejected even when workspaceRoot is set.
 	for _, bad := range []string{
 		"file://host/share",
+		"file:////host/share/a.go",
 		"https://example.com/a.go",
 		"javascript:alert(1)",
 		"//host/share/a.go",
 		`\\host\share\a.go`,
+		`/\host/share/a.go`,
+		`\/host\share\a.go`,
+		`\\?\UNC\host\share\a.go`,
+		`\\.\pipe\foo`,
+		`\??\C:\a.go`,
+		"CON",
+		"pkg/NUL.go",
+		"C:foo.go",
 		"pkg/bad\x1bfile.go",
 		string([]byte{0xff, 0xfe}),
 	} {

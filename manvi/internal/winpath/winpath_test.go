@@ -311,3 +311,51 @@ func TestResolvePathHandlesIrregularJunctionAndFailsClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestIsUNCOrDevicePath(t *testing.T) {
+	blocked := []string{
+		"//attacker.example/share/img.png",
+		`\\attacker.example\share\img.png`,
+		`/\attacker.example/share/img.png`,
+		`\/attacker.example\share\img.png`,
+		"  //attacker.example/share/img.png  ",
+		`\\?\UNC\attacker.example\share\img.png`,
+		`//?/UNC/attacker.example/share/img.png`,
+		`\\.\UNC\attacker.example\share\img.png`,
+		`\\?\C:\Windows\win.ini`,
+		`\\.\PhysicalDrive0`,
+		`//./pipe/secret`,
+		`\??\C:\Users\alice\shot.png`,
+		`/??\UNC\attacker\share\img.png`,
+		`\??/C:/shot.png`,
+		`///attacker/share/img.png`,
+		"CON",
+		"NUL.png",
+		`C:\dir\AUX.png`,
+		"docs/COM1.jpg",
+		"docs/LPT\u00b9.png",
+		"docs/shot\x00.png",
+	}
+	for _, p := range blocked {
+		if !IsUNCOrDevicePath(p) {
+			t.Errorf("IsUNCOrDevicePath(%q) = false, want true", p)
+		}
+	}
+
+	allowed := []string{
+		"",
+		"shot.png",
+		"docs/screenshot.png",
+		"/tmp/repo/shot.png",
+		"/Users/alice/Screenshot 2026-01-01 at 12:34:56.png",
+		`C:\Users\alice\Pictures\shot.png`,
+		"C:/Users/alice/Pictures/shot.png",
+		"console.png",
+		"null_check.png",
+	}
+	for _, p := range allowed {
+		if IsUNCOrDevicePath(p) {
+			t.Errorf("IsUNCOrDevicePath(%q) = true, want false", p)
+		}
+	}
+}
