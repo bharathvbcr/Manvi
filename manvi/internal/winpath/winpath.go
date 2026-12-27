@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -258,12 +259,20 @@ func hasWinNamespacePrefix(s string) bool {
 // forward-slash, backslash, and mixed-slash prefixes such as //host/share,
 // \\host\share, /\host/share, \/host/share), a Win32 device or extended-length
 // namespace path (\\.\, \\?\, //./, //?/), an NT object manager path (\??\,
-// /??/), contains a NUL byte, or contains a Windows reserved DOS device name
-// component (CON, PRN, AUX, NUL, COM0-COM9, LPT0-LPT9, etc.).
+// /??/) or contains a NUL byte. On Windows it also reports a reserved DOS device
+// name component (CON, PRN, AUX, NUL, COM0-COM9, LPT0-LPT9, etc.). Elsewhere
+// those are ordinary names, so that a folder such as src/aux opens.
 //
-// The check is purely lexical and OS-independent so TUI and workspace path
-// boundaries can reject hazardous paths before any filesystem I/O.
+// The check is purely lexical, so TUI and workspace path boundaries can reject
+// hazardous paths before any filesystem I/O. Only the device names depend on
+// the host.
 func IsUNCOrDevicePath(p string) bool {
+	return isUNCOrDevicePath(p, runtime.GOOS == "windows")
+}
+
+// isUNCOrDevicePath is IsUNCOrDevicePath with the host's rule for device names
+// supplied, so that both rules are tested on every host.
+func isUNCOrDevicePath(p string, deviceNames bool) bool {
 	if strings.ContainsRune(p, 0) {
 		return true
 	}
@@ -276,6 +285,9 @@ func IsUNCOrDevicePath(p string) bool {
 	}
 	if len(s) >= 2 && isPathSep(s[0]) && isPathSep(s[1]) {
 		return true
+	}
+	if !deviceNames {
+		return false
 	}
 	normalized := strings.ReplaceAll(s, `\`, "/")
 	parts := strings.Split(normalized, "/")

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 	"unicode/utf16"
@@ -329,16 +330,39 @@ func TestIsUNCOrDevicePath(t *testing.T) {
 		`/??\UNC\attacker\share\img.png`,
 		`\??/C:/shot.png`,
 		`///attacker/share/img.png`,
-		"CON",
-		"NUL.png",
-		`C:\dir\AUX.png`,
-		"docs/COM1.jpg",
-		"docs/LPT\u00b9.png",
 		"docs/shot\x00.png",
 	}
 	for _, p := range blocked {
 		if !IsUNCOrDevicePath(p) {
 			t.Errorf("IsUNCOrDevicePath(%q) = false, want true", p)
+		}
+		for _, deviceNames := range []bool{true, false} {
+			if !isUNCOrDevicePath(p, deviceNames) {
+				t.Errorf("isUNCOrDevicePath(%q, %v) = false, want true", p, deviceNames)
+			}
+		}
+	}
+
+	// Device names are refused on Windows and are ordinary names elsewhere.
+	deviceNamed := []string{
+		"CON",
+		"NUL.png",
+		`C:\dir\AUX.png`,
+		"docs/COM1.jpg",
+		"docs/LPT\u00b9.png",
+		"src/aux",
+		"src/aux/a.go",
+		"/Users/alice/src/aux/shot.png",
+	}
+	for _, p := range deviceNamed {
+		if !isUNCOrDevicePath(p, true) {
+			t.Errorf("Windows rule: isUNCOrDevicePath(%q) = false, want true", p)
+		}
+		if isUNCOrDevicePath(p, false) {
+			t.Errorf("other hosts' rule: isUNCOrDevicePath(%q) = true, want false", p)
+		}
+		if got, want := IsUNCOrDevicePath(p), runtime.GOOS == "windows"; got != want {
+			t.Errorf("IsUNCOrDevicePath(%q) = %v on %s, want %v", p, got, runtime.GOOS, want)
 		}
 	}
 
