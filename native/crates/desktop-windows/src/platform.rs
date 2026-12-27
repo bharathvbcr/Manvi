@@ -3,8 +3,8 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
     MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget, Result, Screenshot,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, err, now_ms, revalidate_visual,
-    same_target, state_difference, state_fingerprint, validate_state,
+    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, err, now_ms,
+    revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -275,9 +275,8 @@ impl Automation {
             } else {
                 "group"
             };
-            let name = bounded_text(element.CurrentName().map_err(native)?.to_string())?;
-            let identifier =
-                bounded_text(element.CurrentAutomationId().map_err(native)?.to_string())?;
+            let name = bounded_utf16_text(&element.CurrentName().map_err(native)?)?;
+            let identifier = bounded_utf16_text(&element.CurrentAutomationId().map_err(native)?)?;
             let rect = element.CurrentBoundingRectangle().map_err(native)?;
             let value_pattern = element
                 .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
@@ -291,7 +290,7 @@ impl Automation {
                 .map(|p| {
                     p.CurrentValue()
                         .map_err(native)
-                        .and_then(|v| bounded_text(v.to_string()))
+                        .and_then(|v| bounded_utf16_text(&v))
                 })
                 .transpose()?;
             let mut actions = Vec::new();
