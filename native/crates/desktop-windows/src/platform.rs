@@ -3,15 +3,15 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
     MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget, Result, Screenshot,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, err, now_ms, revalidate_visual,
-    same_target, state_difference, state_fingerprint, validate_state,
+    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, err, is_no_element,
+    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
 use std::{ffi::c_void, io::Cursor, mem::size_of, thread, time::Duration};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, E_POINTER, FILETIME, HWND, LPARAM, POINT, RECT},
+        Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
             DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, HGDIOBJ,
@@ -59,6 +59,17 @@ use windows::{
 
 fn native(e: windows::core::Error) -> DesktopError {
     err("native_api", e.to_string())
+}
+/// A tree-walker lookup, with "no such element" told apart from a failure.
+/// See [`is_no_element`].
+fn walked(
+    lookup: windows::core::Result<IUIAutomationElement>,
+) -> Result<Option<IUIAutomationElement>> {
+    match lookup {
+        Ok(element) => Ok(Some(element)),
+        Err(e) if is_no_element(e.code().0) => Ok(None),
+        Err(e) => Err(native(e)),
+    }
 }
 fn hwnd(id: u64) -> Result<HWND> {
     let value = usize::try_from(id).map_err(|_| {
@@ -230,20 +241,12 @@ impl Automation {
     fn children(&self, element: &IUIAutomationElement) -> Result<Vec<IUIAutomationElement>> {
         unsafe {
             let mut children = Vec::new();
-            let mut child = match self.walker.GetFirstChildElement(element) {
-                Ok(v) => Some(v),
-                Err(e) if e.code() == E_POINTER => None,
-                Err(e) => return Err(native(e)),
-            };
+            let mut child = walked(self.walker.GetFirstChildElement(element))?;
             while let Some(current) = child {
                 if children.len() >= MAX_NODES {
                     return Err(err("node_limit", "Child array exceeds limit"));
                 }
-                child = match self.walker.GetNextSiblingElement(&current) {
-                    Ok(v) => Some(v),
-                    Err(e) if e.code() == E_POINTER => None,
-                    Err(e) => return Err(native(e)),
-                };
+                child = walked(self.walker.GetNextSiblingElement(&current))?;
                 children.push(current);
             }
             Ok(children)
@@ -275,9 +278,8 @@ impl Automation {
             } else {
                 "group"
             };
-            let name = bounded_text(element.CurrentName().map_err(native)?.to_string())?;
-            let identifier =
-                bounded_text(element.CurrentAutomationId().map_err(native)?.to_string())?;
+            let name = bounded_utf16_text(&element.CurrentName().map_err(native)?)?;
+            let identifier = bounded_utf16_text(&element.CurrentAutomationId().map_err(native)?)?;
             let rect = element.CurrentBoundingRectangle().map_err(native)?;
             let value_pattern = element
                 .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
@@ -291,7 +293,7 @@ impl Automation {
                 .map(|p| {
                     p.CurrentValue()
                         .map_err(native)
-                        .and_then(|v| bounded_text(v.to_string()))
+                        .and_then(|v| bounded_utf16_text(&v))
                 })
                 .transpose()?;
             let mut actions = Vec::new();

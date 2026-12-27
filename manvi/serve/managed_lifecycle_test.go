@@ -50,7 +50,7 @@ func newManagedLifecycleIn(t *testing.T, mode, root, provider string, build func
 	prepare := fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":%q,"permission_mode":%q,"cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, provider, mode, root, common, common)
 	enhancementCall(t, client, "runs.prepare", prepare)
 	m := &managedLifecycle{t: t, client: client, prepare: prepare}
-	runner, err := NewManagedRunner(client, func(ctx context.Context, options codingagent.Options) (ManagedSession, error) {
+	runner, err := NewManagedRunner(t.Context(), client, func(ctx context.Context, options codingagent.Options) (ManagedSession, error) {
 		m.session = build(ctx, options)
 		return m.session, nil
 	}, func(err error) string { return err.Error() })
