@@ -1,10 +1,10 @@
 package serve
 
 import (
-	"cmp"
 	"fmt"
 	"path"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -223,17 +223,15 @@ func packPRDiff(sections [][]prDiffFile, headings []string, weight map[string]in
 				keep = append(keep, candidate{group: gi, file: f, generated: generated[f.path]})
 			}
 		}
-		slices.SortStableFunc(keep, func(a, b candidate) int {
+		sort.SliceStable(keep, func(i, j int) bool {
+			a, b := keep[i], keep[j]
 			if a.generated != b.generated {
-				if b.generated {
-					return -1
-				}
-				return 1
+				return b.generated
 			}
-			if c := cmp.Compare(weight[b.file.path], weight[a.file.path]); c != 0 {
-				return c
+			if weight[a.file.path] != weight[b.file.path] {
+				return weight[a.file.path] > weight[b.file.path]
 			}
-			return cmp.Compare(len(a.file.text), len(b.file.text))
+			return len(a.file.text) < len(b.file.text)
 		})
 		cands = append(cands, keep...)
 	}
@@ -298,7 +296,7 @@ func packPRDiff(sections [][]prDiffFile, headings []string, weight map[string]in
 	}
 	p.text = b.String()
 	slices.Sort(p.shown)
-	slices.SortFunc(p.omissions, func(a, b PRFileOmission) int { return cmp.Compare(a.Path, b.Path) })
+	sort.Slice(p.omissions, func(i, j int) bool { return p.omissions[i].Path < p.omissions[j].Path })
 	return p
 }
 
