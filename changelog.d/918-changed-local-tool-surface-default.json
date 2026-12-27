@@ -1,0 +1,7 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Local models now start with the core tools and load the rest on demand, which is what `llm.local.tool_surface` has documented as its default (`dynamic`). Until now an unset key offered every tool in every request. The first prompt is shorter, but the server reads the whole prompt again when the model loads a tool. Set `llm.local.tool_surface` to `full` for the old behavior. `llm.local.dynamic_tools` and `llm.local.core_tools_only` still apply where you set them."
+}

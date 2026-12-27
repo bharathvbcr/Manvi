@@ -199,6 +199,9 @@ func ApplyLandlockAndSeccomp(policy LandlockPolicy) error {
 	if _, _, rErrno := unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, rulesetFD, 0, 0); rErrno != 0 {
 		return fmt.Errorf("sandbox: landlock_restrict_self failed: %w", rErrno)
 	}
+	if err := dropCapabilitiesForLandlock(); err != nil {
+		return err
+	}
 
 	if policy.DenyAllSockets {
 		if err := applyDenyAllSocketsSeccomp(runtime.GOARCH); err != nil {
@@ -273,5 +276,5 @@ func RunLandlockExec(args []string) error {
 	if tmpDir := strings.TrimSpace(policy.TmpDir); tmpDir != "" {
 		env = setEnvVar(env, "TMPDIR", tmpDir)
 	}
-	return syscall.Exec(targetPath, targetArgs, env)
+	return syscall.Exec(targetPath, targetArgs, env) //nolint:gosec // running the requested command is this launcher's purpose; it is confined first
 }

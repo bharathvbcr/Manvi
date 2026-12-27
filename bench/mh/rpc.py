@@ -2147,10 +2147,11 @@ def _seatbelt(write_dirs, read_dirs, guard_roots, no_signal_fork, deny_write_dir
     return "\n".join(lines)
 
 
-# Unverified: this profile mirrors tools.py's bwrap profile but has not been run
-# on a Linux host. The sandbox-exec profile is the one stress_test.py C6 proves.
+# Mirrors tools.py's bwrap profile, without the network.
 def _bwrap_argv(exe, argv, write_dirs, read_ro_dirs, guard_roots):
+    from .tools import bwrap_root_args
     out = [exe, "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]
+    out += bwrap_root_args()
     for p in guard_roots:
         if p:
             r = os.path.realpath(p)

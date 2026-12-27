@@ -140,8 +140,9 @@ type (
 	ActionDaemonSync struct {
 		Sessions        []DaemonSessionSummary
 		ParkedApprovals int
-		// DaemonDown reports that no daemon answered, so Sessions came from the
-		// store and nothing pending in it will fire until one starts.
+		// DaemonDown reports that no daemon answered, or that the one that did
+		// runs no schedules, so Sessions came from the store and nothing pending
+		// in it will fire until a daemon that runs them serves the project.
 		DaemonDown bool
 	}
 	// ActionCopyResult reports the outcome of an EffectCopy after the native

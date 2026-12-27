@@ -202,7 +202,7 @@ func reflectCommandOpts(ctx context.Context, out, notes io.Writer, reg *flags.Re
 		return err
 	}
 
-	native, pipeline, err := nativeToolsWith(reg, nil) //nolint:contextcheck // buildMCP's only context goes to mcp.Manager.Discover, which never reads it (as in the tools command)
+	native, pipeline, err := nativeToolsWith(ctx, reg, nil)
 	if err != nil {
 		return err
 	}

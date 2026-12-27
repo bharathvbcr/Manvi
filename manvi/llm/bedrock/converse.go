@@ -17,7 +17,7 @@ import (
 
 type converseBody struct {
 	Messages                     []converseMessage        `json:"messages"`
-	System                       []converseSystemBlock    `json:"system,omitempty"`
+	System                       []any                    `json:"system,omitempty"` // converseSystemBlock or converseCachePoint
 	InferenceConfig              *converseInferenceConfig `json:"inferenceConfig,omitempty"`
 	ToolConfig                   *converseToolConfig      `json:"toolConfig,omitempty"`
 	ServiceTier                  *converseServiceTier     `json:"serviceTier,omitempty"`
@@ -41,7 +41,7 @@ type converseInferenceConfig struct {
 }
 
 type converseToolConfig struct {
-	Tools []converseToolEntry `json:"tools"`
+	Tools []any `json:"tools"` // converseToolEntry or converseCachePoint
 }
 
 type converseToolEntry struct {
@@ -146,14 +146,14 @@ func encodeConverseBody(req llm.Request, maxTokens int, serviceTier string) ([]b
 		msgs = append(msgs, converseMessage{Role: role, Content: blocks})
 	}
 
-	var sysBlocks []converseSystemBlock
+	var sysBlocks []any
 	if req.System != "" {
 		sysBlocks = append(sysBlocks, converseSystemBlock{Text: req.System})
 	}
 
 	var toolCfg *converseToolConfig
 	if !req.NoToolCalls && len(req.Tools) > 0 {
-		entries := make([]converseToolEntry, 0, len(req.Tools))
+		entries := make([]any, 0, len(req.Tools)+1)
 		for _, t := range req.Tools {
 			schema := t.InputSchema
 			if len(schema) == 0 {
@@ -199,6 +199,7 @@ func encodeConverseBody(req llm.Request, maxTokens int, serviceTier string) ([]b
 		ServiceTier:                  tierCfg,
 		AdditionalModelRequestFields: additional,
 	}
+	addConverseCachePoints(&body, req)
 	return json.Marshal(body)
 }
 

@@ -558,6 +558,40 @@ type GitBoundary struct {
 	PointerFile  bool
 }
 
+// PrivateCopyAside is where the i-th Aside directory appears. Its place in the
+// checkout is kept, because Node looks for node_modules in every parent.
+func (c *PrivateCopy) PrivateCopyAside(i int) string {
+	return filepath.Join("/tmp/manvi-aside", filepath.FromSlash(c.Aside[i]))
+}
+
+// shownAt is where a path under WorktreeRoot appears inside the sandbox, so that
+// a mask lands on what the command can read.
+func (c *PrivateCopy) shownAt(worktreeRoot, p string) string {
+	if c == nil {
+		return p
+	}
+	for i, rel := range c.Aside {
+		if rest, ok := strings.CutPrefix(p, filepath.Join(worktreeRoot, filepath.FromSlash(rel))+string(filepath.Separator)); ok {
+			return filepath.Join(c.PrivateCopyAside(i), rest)
+		}
+	}
+	return p
+}
+
+// PrivateCopy describes what stands in for WorktreeRoot inside the sandbox.
+type PrivateCopy struct {
+	// Keep lists slash-separated paths under WorktreeRoot that stay in place,
+	// read-only: dependencies and git metadata too large to copy.
+	Keep []string
+	// Aside lists directories under WorktreeRoot shown read-only at
+	// PrivateCopyAside(i) instead, for a tool that must be able to add entries
+	// to the directory itself.
+	Aside []string
+	// Hide lists absolute directories the command must not see at all, such as
+	// the place the copied files come from.
+	Hide []string
+}
+
 // WorkspaceSpec configures OS-level workspace containment for sandbox-less
 // tools and shells.
 type WorkspaceSpec struct {
@@ -569,6 +603,10 @@ type WorkspaceSpec struct {
 	// ReadOnly, when true, denies writes to WorktreeRoot and WritableRoots
 	// (only session TmpDir and stdio devices remain writable).
 	ReadOnly bool
+	// PrivateCopy, with ReadOnly under bwrap, hides WorktreeRoot behind an empty
+	// in-memory directory for the command to fill and write to. The host's
+	// WorktreeRoot stays out of reach. Other backends ignore it.
+	PrivateCopy *PrivateCopy
 	// WritableRoots lists additional directories permitted for writes when
 	// ReadOnly is false.
 	WritableRoots []string
@@ -1232,6 +1270,43 @@ func BuildBwrapArgs(spec WorkspaceSpec) ([]string, error) {
 	return buildBwrapArgs(spec, -1)
 }
 
+// bwrapKeptRootCapabilities are what a command sandboxed by root keeps: enough
+// to work in a checkout that belongs to another user, and to unpack or copy
+// files with their owners. They act on files only, and every mount outside the
+// workspace is read-only.
+var bwrapKeptRootCapabilities = []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER"}
+
+// bwrapCapabilityArgs drops the sandboxed command's capabilities except keep.
+// bwrap leaves them all in place when it is started by root, and CAP_SYS_ADMIN
+// is enough to remount the host writable and unmount the secret masks.
+//
+// keep must be capabilities this process holds: asked for one it lacks, bwrap
+// 0.9 drops nothing and does not say so.
+func bwrapCapabilityArgs(keep []string) []string {
+	args := []string{"--cap-drop", "ALL"}
+	for _, name := range keep {
+		args = append(args, "--cap-add", name)
+	}
+	return args
+}
+
+// bwrapRootProcArgs makes the host settings in the new /proc read-only for a
+// command sandboxed by root. Their files are writable by uid 0 without any
+// capability, and some, such as kernel/core_pattern, run a program on the host.
+// bwrap leaves /proc/sys alone because the directory itself is not writable.
+func bwrapRootProcArgs(uid int) []string {
+	if uid != 0 {
+		return nil
+	}
+	var args []string
+	for _, dir := range []string{"/proc/sys", "/proc/fs"} {
+		if info, err := os.Stat(dir); err == nil && info.IsDir() {
+			args = append(args, "--ro-bind", dir, dir)
+		}
+	}
+	return args
+}
+
 func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 	if spec.WorktreeRoot == "" {
 		return nil, errors.New("sandbox: worktree root is required for bwrap")
@@ -1253,14 +1328,39 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 		"--ro-bind", "/", "/",
 		"--dev", "/dev",
 		"--proc", "/proc",
-		"--tmpfs", "/tmp",
 	}
+	args = append(args, bwrapRootProcArgs(os.Getuid())...)
+	args = append(args, "--tmpfs", "/tmp")
 	// Overlay host runtime socket directories (e.g. /run/docker.sock,
 	// /var/run/docker.sock) with empty tmpfs mounts when they exist as real
 	// directories (skipping missing paths and symlinks such as /var/run -> /run).
 	for _, runDir := range []string{"/run", "/var/run"} {
 		if info, err := os.Lstat(runDir); err == nil && info.IsDir() {
 			args = append(args, "--tmpfs", runDir)
+		}
+	}
+	// A read-only workspace is normally visible through --ro-bind / /, but one
+	// under /tmp was just hidden: the command would run without the files it was
+	// asked to look at. Mount it back read-only, before the secret, git and deny
+	// overlays below so they still apply to it. /tmp itself is shared with the
+	// host and stays hidden. So does a workspace under /run, where the host keeps
+	// its sockets. A private copy replaces the workspace instead, below, so it is
+	// neither shown nor treated as read-only here.
+	remountedReadOnly := spec.ReadOnly && spec.PrivateCopy == nil && filepath.Clean(spec.WorktreeRoot) != "/tmp" && isPathWithin(spec.WorktreeRoot, "/tmp")
+	if remountedReadOnly {
+		args = append(args, "--ro-bind", spec.WorktreeRoot, spec.WorktreeRoot)
+	}
+	if spec.ReadOnly && spec.PrivateCopy != nil {
+		for _, dir := range spec.PrivateCopy.Hide {
+			args = append(args, "--tmpfs", dir)
+		}
+		args = append(args, "--tmpfs", spec.WorktreeRoot)
+		for _, rel := range spec.PrivateCopy.Keep {
+			kept := filepath.Join(spec.WorktreeRoot, filepath.FromSlash(rel))
+			args = append(args, "--ro-bind", kept, kept)
+		}
+		for i, rel := range spec.PrivateCopy.Aside {
+			args = append(args, "--ro-bind", filepath.Join(spec.WorktreeRoot, filepath.FromSlash(rel)), spec.PrivateCopy.PrivateCopyAside(i))
 		}
 	}
 	if !spec.ReadOnly {
@@ -1307,7 +1407,8 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 			continue
 		}
 		if info, err := os.Lstat(sdir); err == nil && info.IsDir() {
-			args = append(args, "--tmpfs", sdir, "--remount-ro", sdir)
+			shown := spec.PrivateCopy.shownAt(spec.WorktreeRoot, sdir)
+			args = append(args, "--tmpfs", shown, "--remount-ro", shown)
 			maskedSecretDirs = append(maskedSecretDirs, sdir)
 		}
 	}
@@ -1316,7 +1417,7 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 			continue
 		}
 		if info, err := os.Lstat(sfile); err == nil && !info.IsDir() {
-			args = append(args, "--ro-bind", "/dev/null", sfile)
+			args = append(args, "--ro-bind", "/dev/null", spec.PrivateCopy.shownAt(spec.WorktreeRoot, sfile))
 		}
 	}
 
@@ -1384,6 +1485,10 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 				continue
 			}
 			if !isPathWithinAny(p, writableRoots) {
+				if remountedReadOnly && isPathWithin(p, spec.WorktreeRoot) {
+					// Already read-only under the workspace mount.
+					continue
+				}
 				if isPathWithin(p, "/tmp") && isSharedHostTmpDir(spec.TmpDir) {
 					return nil, fmt.Errorf("sandbox: cannot enforce deny_write path %q inside private /tmp tmpfs under bwrap", p)
 				}
@@ -1404,6 +1509,7 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 
 	switch egressMode {
 	case EgressDenyAll:
+		args = append(args, bwrapCapabilityArgs(heldRootCapabilities(bwrapKeptRootCapabilities))...)
 		args = append(args, "--unshare-net")
 		if seccompFD >= 0 {
 			args = append(args, "--seccomp", strconv.Itoa(seccompFD))
@@ -1432,6 +1538,7 @@ func buildBwrapArgs(spec WorkspaceSpec, seccompFD int) ([]string, error) {
 		}
 	case EgressOpen:
 		// Open egress requested explicitly; share host network namespace.
+		args = append(args, bwrapCapabilityArgs(heldRootCapabilities(bwrapKeptRootCapabilities))...)
 	default:
 		return nil, fmt.Errorf("sandbox: unknown egress mode %q", egressMode)
 	}
@@ -2408,7 +2515,7 @@ func classifySecretSymlink(m policy.Matcher, patterns []string, childRel, childP
 func resolveSecretSymlink(link secretSymlinkMatch) (resolved string, isDir, ok bool, err error) {
 	target, lErr := filepath.EvalSymlinks(link.path)
 	if lErr != nil {
-		return link.path, false, true, nil // dangling link is denied by name
+		return link.path, false, true, nil //nolint:nilerr // a link that does not resolve (dangling, a loop, an unreadable step) has no target to deny, so the link itself is the path refused
 	}
 	info, sErr := os.Stat(target)
 	if sErr != nil {

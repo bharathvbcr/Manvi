@@ -14,7 +14,7 @@ import (
 // rather than a comment beside two New() calls.
 func TestBootHarnessCoreWiresToolsAfterBus(t *testing.T) {
 	t.Chdir(t.TempDir())
-	core, err := bootHarnessCore(newTestRegistry(t), t.TempDir())
+	core, err := bootHarnessCore(context.Background(), newTestRegistry(t), t.TempDir())
 	if err != nil {
 		t.Fatalf("boot: %v", err)
 	}
@@ -37,7 +37,7 @@ func TestBootHarnessCoreWiresToolsAfterBus(t *testing.T) {
 
 func TestNativeToolsWithBootsThePluginKernel(t *testing.T) {
 	t.Chdir(t.TempDir())
-	_, pipeline, err := nativeToolsWith(newTestRegistry(t), nil)
+	_, pipeline, err := nativeToolsWith(context.Background(), newTestRegistry(t), nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestNativeToolsWithBootsThePluginKernel(t *testing.T) {
 
 func TestProvideLLMInstallsTheDocumentedService(t *testing.T) {
 	t.Chdir(t.TempDir())
-	core, err := bootHarnessCore(newTestRegistry(t), t.TempDir())
+	core, err := bootHarnessCore(context.Background(), newTestRegistry(t), t.TempDir())
 	if err != nil {
 		t.Fatalf("boot: %v", err)
 	}
@@ -115,7 +115,7 @@ func TestBootHarnessCoreChecksClaimsOnlyWhenAsked(t *testing.T) {
 	for value, want := range map[string]bool{"": false, "0": false, "1": true} {
 		t.Run("value "+value, func(t *testing.T) {
 			t.Setenv(tools.ClaimVerifyEnvVar, value)
-			core, err := bootHarnessCore(newTestRegistry(t), t.TempDir())
+			core, err := bootHarnessCore(context.Background(), newTestRegistry(t), t.TempDir())
 			if err != nil {
 				t.Fatal(err)
 			}

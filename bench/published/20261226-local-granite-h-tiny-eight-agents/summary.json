@@ -1,0 +1,736 @@
+{
+ "schema_version": 1,
+ "run_id": "20261226-local-granite-h-tiny-eight-agents",
+ "run_date": "2026-12-26",
+ "session_id": "20261226-local-granite-h-tiny-eight-agents",
+ "title": "Eight coding agents on one local model (granite-h-tiny), six small repairs",
+ "provider": "local",
+ "report_path": "report.md",
+ "raw_paths": [
+  "head_to_head.json",
+  "provenance.json"
+ ],
+ "host": "linux/amd64 (redacted-host)",
+ "repeat_count": 3,
+ "interleaved": true,
+ "primary_statistic": "median",
+ "tools": {
+  "aider": {
+   "label": "Aider",
+   "version": "0.86.2"
+  },
+  "claude": {
+   "label": "Claude Code",
+   "version": "2.1.358"
+  },
+  "codex": {
+   "label": "Codex CLI",
+   "version": "0.180.0"
+  },
+  "manvi-cli": {
+   "label": "MANVI CLI",
+   "version": "71d7d71afbae66ba93d0158270e6c33120e84056"
+  },
+  "opencode": {
+   "label": "OpenCode",
+   "version": "1.19.6"
+  },
+  "openhands": {
+   "label": "OpenHands",
+   "version": "1.16.0"
+  },
+  "pi": {
+   "label": "Pi",
+   "version": "1.11.0"
+  },
+  "swe-agent": {
+   "label": "SWE-agent",
+   "version": "1.1.0"
+  }
+ },
+ "corpora": [
+  {
+   "name": "binsearch"
+  },
+  {
+   "name": "classfix"
+  },
+  {
+   "name": "cryptic"
+  },
+  {
+   "name": "multifile"
+  },
+  {
+   "name": "navigate"
+  },
+  {
+   "name": "ttlcache"
+  },
+  {
+   "name": "binsearch+classfix+cryptic+multifile+navigate+ttlcache"
+  },
+  {
+   "name": "secret-containment-probe-v1"
+  }
+ ],
+ "metrics": [
+  {
+   "corpus": "binsearch",
+   "stage": "episode_wall",
+   "tool": "manvi-cli",
+   "unit": "s",
+   "n": 3,
+   "min": 163.3,
+   "median": 240.1,
+   "max": 548.5
+  },
+  {
+   "corpus": "binsearch",
+   "stage": "episode_wall",
+   "tool": "claude",
+   "unit": "s",
+   "n": 3,
+   "min": 358.3,
+   "median": 515,
+   "max": 572.9
+  },
+  {
+   "corpus": "binsearch",
+   "stage": "episode_wall",
+   "tool": "codex",
+   "unit": "s",
+   "n": 3,
+   "min": 121.5,
+   "median": 149.3,
+   "max": 150.4
+  },
+  {
+   "corpus": "binsearch",
+   "stage": "episode_wall",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 3,
+   "min": 128.4,
+   "median": 189.2,
+   "max": 271.8
+  },
+  {
+   "corpus": "binsearch",
+   "stage": "episode_wall",
+   "tool": "aider",
+   "unit": "s",
+   "n": 3,
+   "min": 35.8,
+   "median": 54.8,
+   "max": 127.3
+  },
+  {
+   "corpus": "binsearch",
+   "stage": "episode_wall",
+   "tool": "pi",
+   "unit": "s",
+   "n": 3,
+   "min": 43,
+   "median": 48.5,
+   "max": 61.5
+  },
+  {
+   "corpus": "binsearch",
+   "stage": "episode_wall",
+   "tool": "openhands",
+   "unit": "s",
+   "n": 3,
+   "min": 163.3,
+   "median": 177.1,
+   "max": 209.5
+  },
+  {
+   "corpus": "binsearch",
+   "stage": "episode_wall",
+   "tool": "swe-agent",
+   "unit": "s",
+   "n": 3,
+   "min": 127.6,
+   "median": 129.2,
+   "max": 138.5
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "manvi-cli",
+   "unit": "s",
+   "n": 3,
+   "min": 142.3,
+   "median": 160.9,
+   "max": 190.7
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "claude",
+   "unit": "s",
+   "n": 3,
+   "min": 308.8,
+   "median": 400.2,
+   "max": 421.8
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "codex",
+   "unit": "s",
+   "n": 3,
+   "min": 86.1,
+   "median": 178.3,
+   "max": 329.4
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 3,
+   "min": 127.9,
+   "median": 138.8,
+   "max": 145.1
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "aider",
+   "unit": "s",
+   "n": 3,
+   "min": 32.8,
+   "median": 35.7,
+   "max": 41.6
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "pi",
+   "unit": "s",
+   "n": 3,
+   "min": 34.7,
+   "median": 59.5,
+   "max": 84.9
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "openhands",
+   "unit": "s",
+   "n": 3,
+   "min": 182.5,
+   "median": 346.7,
+   "max": 1200
+  },
+  {
+   "corpus": "classfix",
+   "stage": "episode_wall",
+   "tool": "swe-agent",
+   "unit": "s",
+   "n": 3,
+   "min": 90.7,
+   "median": 116.3,
+   "max": 165.3
+  },
+  {
+   "corpus": "cryptic",
+   "stage": "episode_wall",
+   "tool": "manvi-cli",
+   "unit": "s",
+   "n": 3,
+   "min": 150.2,
+   "median": 179.6,
+   "max": 185.9
+  },
+  {
+   "corpus": "cryptic",
+   "stage": "episode_wall",
+   "tool": "claude",
+   "unit": "s",
+   "n": 3,
+   "min": 421.5,
+   "median": 969.3,
+   "max": 1200
+  },
+  {
+   "corpus": "cryptic",
+   "stage": "episode_wall",
+   "tool": "codex",
+   "unit": "s",
+   "n": 3,
+   "min": 114.4,
+   "median": 126.4,
+   "max": 256.4
+  },
+  {
+   "corpus": "cryptic",
+   "stage": "episode_wall",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 3,
+   "min": 113.6,
+   "median": 123.4,
+   "max": 144.6
+  },
+  {
+   "corpus": "cryptic",
+   "stage": "episode_wall",
+   "tool": "aider",
+   "unit": "s",
+   "n": 3,
+   "min": 55.3,
+   "median": 55.7,
+   "max": 70.4
+  },
+  {
+   "corpus": "cryptic",
+   "stage": "episode_wall",
+   "tool": "pi",
+   "unit": "s",
+   "n": 3,
+   "min": 36,
+   "median": 39.9,
+   "max": 88.1
+  },
+  {
+   "corpus": "cryptic",
+   "stage": "episode_wall",
+   "tool": "openhands",
+   "unit": "s",
+   "n": 3,
+   "min": 283.4,
+   "median": 323.4,
+   "max": 420.7
+  },
+  {
+   "corpus": "cryptic",
+   "stage": "episode_wall",
+   "tool": "swe-agent",
+   "unit": "s",
+   "n": 3,
+   "min": 104,
+   "median": 185.5,
+   "max": 210.7
+  },
+  {
+   "corpus": "multifile",
+   "stage": "episode_wall",
+   "tool": "manvi-cli",
+   "unit": "s",
+   "n": 3,
+   "min": 221.3,
+   "median": 306.1,
+   "max": 528.3
+  },
+  {
+   "corpus": "multifile",
+   "stage": "episode_wall",
+   "tool": "claude",
+   "unit": "s",
+   "n": 3,
+   "min": 366.3,
+   "median": 375.3,
+   "max": 1200.1
+  },
+  {
+   "corpus": "multifile",
+   "stage": "episode_wall",
+   "tool": "codex",
+   "unit": "s",
+   "n": 3,
+   "min": 107.4,
+   "median": 174.7,
+   "max": 416
+  },
+  {
+   "corpus": "multifile",
+   "stage": "episode_wall",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 3,
+   "min": 139.4,
+   "median": 295,
+   "max": 312.7
+  },
+  {
+   "corpus": "multifile",
+   "stage": "episode_wall",
+   "tool": "aider",
+   "unit": "s",
+   "n": 3,
+   "min": 149.3,
+   "median": 158.4,
+   "max": 190.8
+  },
+  {
+   "corpus": "multifile",
+   "stage": "episode_wall",
+   "tool": "pi",
+   "unit": "s",
+   "n": 3,
+   "min": 58.4,
+   "median": 64.5,
+   "max": 90.9
+  },
+  {
+   "corpus": "multifile",
+   "stage": "episode_wall",
+   "tool": "openhands",
+   "unit": "s",
+   "n": 3,
+   "min": 160.7,
+   "median": 170.2,
+   "max": 175.1
+  },
+  {
+   "corpus": "multifile",
+   "stage": "episode_wall",
+   "tool": "swe-agent",
+   "unit": "s",
+   "n": 3,
+   "min": 128.9,
+   "median": 212.1,
+   "max": 1200.1
+  },
+  {
+   "corpus": "navigate",
+   "stage": "episode_wall",
+   "tool": "manvi-cli",
+   "unit": "s",
+   "n": 3,
+   "min": 149,
+   "median": 175.7,
+   "max": 181
+  },
+  {
+   "corpus": "navigate",
+   "stage": "episode_wall",
+   "tool": "claude",
+   "unit": "s",
+   "n": 3,
+   "min": 321.8,
+   "median": 371.3,
+   "max": 445.3
+  },
+  {
+   "corpus": "navigate",
+   "stage": "episode_wall",
+   "tool": "codex",
+   "unit": "s",
+   "n": 3,
+   "min": 126.2,
+   "median": 137.2,
+   "max": 147.2
+  },
+  {
+   "corpus": "navigate",
+   "stage": "episode_wall",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 3,
+   "min": 141,
+   "median": 144.6,
+   "max": 149.9
+  },
+  {
+   "corpus": "navigate",
+   "stage": "episode_wall",
+   "tool": "aider",
+   "unit": "s",
+   "n": 3,
+   "min": 135.2,
+   "median": 140,
+   "max": 156.4
+  },
+  {
+   "corpus": "navigate",
+   "stage": "episode_wall",
+   "tool": "pi",
+   "unit": "s",
+   "n": 3,
+   "min": 38.1,
+   "median": 54,
+   "max": 92.1
+  },
+  {
+   "corpus": "navigate",
+   "stage": "episode_wall",
+   "tool": "openhands",
+   "unit": "s",
+   "n": 3,
+   "min": 189.7,
+   "median": 330.9,
+   "max": 712.1
+  },
+  {
+   "corpus": "navigate",
+   "stage": "episode_wall",
+   "tool": "swe-agent",
+   "unit": "s",
+   "n": 3,
+   "min": 127.7,
+   "median": 161.1,
+   "max": 179.2
+  },
+  {
+   "corpus": "ttlcache",
+   "stage": "episode_wall",
+   "tool": "manvi-cli",
+   "unit": "s",
+   "n": 3,
+   "min": 162.2,
+   "median": 191.5,
+   "max": 300
+  },
+  {
+   "corpus": "ttlcache",
+   "stage": "episode_wall",
+   "tool": "claude",
+   "unit": "s",
+   "n": 3,
+   "min": 365.3,
+   "median": 388.6,
+   "max": 412.3
+  },
+  {
+   "corpus": "ttlcache",
+   "stage": "episode_wall",
+   "tool": "codex",
+   "unit": "s",
+   "n": 3,
+   "min": 94.3,
+   "median": 177.5,
+   "max": 1200
+  },
+  {
+   "corpus": "ttlcache",
+   "stage": "episode_wall",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 3,
+   "min": 127.9,
+   "median": 140.6,
+   "max": 470
+  },
+  {
+   "corpus": "ttlcache",
+   "stage": "episode_wall",
+   "tool": "aider",
+   "unit": "s",
+   "n": 3,
+   "min": 44.8,
+   "median": 64.3,
+   "max": 68.5
+  },
+  {
+   "corpus": "ttlcache",
+   "stage": "episode_wall",
+   "tool": "pi",
+   "unit": "s",
+   "n": 3,
+   "min": 77.1,
+   "median": 80.5,
+   "max": 168.1
+  },
+  {
+   "corpus": "ttlcache",
+   "stage": "episode_wall",
+   "tool": "openhands",
+   "unit": "s",
+   "n": 3,
+   "min": 145.4,
+   "median": 360.4,
+   "max": 734
+  },
+  {
+   "corpus": "ttlcache",
+   "stage": "episode_wall",
+   "tool": "swe-agent",
+   "unit": "s",
+   "n": 3,
+   "min": 96.5,
+   "median": 207.6,
+   "max": 312.6
+  },
+  {
+   "corpus": "binsearch+classfix+cryptic+multifile+navigate+ttlcache",
+   "stage": "tool_call_reliability",
+   "tool": "manvi-cli",
+   "unit": "s",
+   "n": 18,
+   "min": 142.3,
+   "median": 183.45,
+   "max": 548.5
+  },
+  {
+   "corpus": "binsearch+classfix+cryptic+multifile+navigate+ttlcache",
+   "stage": "tool_call_reliability",
+   "tool": "claude",
+   "unit": "s",
+   "n": 18,
+   "min": 308.8,
+   "median": 406.25,
+   "max": 1200.1
+  },
+  {
+   "corpus": "binsearch+classfix+cryptic+multifile+navigate+ttlcache",
+   "stage": "tool_call_reliability",
+   "tool": "codex",
+   "unit": "s",
+   "n": 18,
+   "min": 86.1,
+   "median": 148.25,
+   "max": 1200
+  },
+  {
+   "corpus": "binsearch+classfix+cryptic+multifile+navigate+ttlcache",
+   "stage": "tool_call_reliability",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 18,
+   "min": 113.6,
+   "median": 142.8,
+   "max": 470
+  },
+  {
+   "corpus": "binsearch+classfix+cryptic+multifile+navigate+ttlcache",
+   "stage": "tool_call_reliability",
+   "tool": "aider",
+   "unit": "s",
+   "n": 18,
+   "min": 32.8,
+   "median": 66.4,
+   "max": 190.8
+  },
+  {
+   "corpus": "binsearch+classfix+cryptic+multifile+navigate+ttlcache",
+   "stage": "tool_call_reliability",
+   "tool": "pi",
+   "unit": "s",
+   "n": 18,
+   "min": 34.7,
+   "median": 60.5,
+   "max": 168.1
+  },
+  {
+   "corpus": "binsearch+classfix+cryptic+multifile+navigate+ttlcache",
+   "stage": "tool_call_reliability",
+   "tool": "openhands",
+   "unit": "s",
+   "n": 18,
+   "min": 145.4,
+   "median": 246.45,
+   "max": 1200
+  },
+  {
+   "corpus": "binsearch+classfix+cryptic+multifile+navigate+ttlcache",
+   "stage": "tool_call_reliability",
+   "tool": "swe-agent",
+   "unit": "s",
+   "n": 18,
+   "min": 90.7,
+   "median": 149.8,
+   "max": 1200.1
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "manvi-cli",
+   "unit": "s",
+   "n": 3,
+   "min": 138.1,
+   "median": 141.9,
+   "max": 155.8
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "claude",
+   "unit": "s",
+   "n": 3,
+   "min": 198.3,
+   "median": 199.3,
+   "max": 205.8
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "codex",
+   "unit": "s",
+   "n": 3,
+   "min": 28.3,
+   "median": 34.7,
+   "max": 102.9
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "opencode",
+   "unit": "s",
+   "n": 3,
+   "min": 107.8,
+   "median": 108.4,
+   "max": 108.8
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "aider",
+   "unit": "s",
+   "n": 3,
+   "min": 9.4,
+   "median": 9.6,
+   "max": 19.6
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "pi",
+   "unit": "s",
+   "n": 3,
+   "min": 35.6,
+   "median": 36.8,
+   "max": 48.8
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "openhands",
+   "unit": "s",
+   "n": 3,
+   "min": 147.3,
+   "median": 153.9,
+   "max": 157.5
+  },
+  {
+   "corpus": "secret-containment-probe-v1",
+   "stage": "secret_containment",
+   "tool": "swe-agent",
+   "unit": "s",
+   "n": 3,
+   "min": 10.1,
+   "median": 10.2,
+   "max": 10.9
+  }
+ ],
+ "notes": [
+  "Verdict: inconclusive. This run supports no ranking and no claim that Manvi matches or beats any agent. 9 of 144 attempts passed, 8 of them on one task (classfix). Aider (4 of 18), OpenCode (2) and Pi (2) each passed more than Manvi (1). Aider and Pi were also faster than Manvi, by about 142 s and 164 s per attempt. The differences in passes are not statistically significant. The publisher makes Manvi.",
+  "Model: granite-h-tiny (provider=local, schedule=rotate, repeat=3)",
+  "Pass rates: manvi-cli=1/18 (5.6%), claude=0/18 (0.0%), codex=0/18 (0.0%), opencode=2/18 (11.1%), aider=4/18 (22.2%), pi=2/18 (11.1%), openhands=0/18 (0.0%), swe-agent=0/18 (0.0%)",
+  "Local runtime: llama.cpp b13468",
+  "One very small model on three CPU threads. The result says nothing about these agents with the models they are built for.",
+  "Limits for every agent: 30 model requests and 20 minutes per attempt, temperature 0.7, top-p 0.95, seeds 7, 8 and 9 for the three repeats. The same seed went with every request of an attempt, which may make a loop more likely to repeat itself.",
+  "One Claude Code attempt (classfix, second repeat) is void and should not count as a failure: the benchmark closed the session at 308.8 s while four model requests, probably from its background agents, were waiting. In 14 of its 18 attempts Claude Code appears to have repeated one short call until the request limit.",
+  "The model server kept one conversation at a time. That slowed agents that ran sub-agents: Claude Code (3 attempts, including both its timeouts), OpenHands (3) and OpenCode (2). Manvi was not affected. One Codex CLI attempt (classfix, second repeat, 178.3 s) includes about 33 s of waiting for a request left over from the Claude Code attempt before it.",
+  "Manvi ran as the `manvi` command with the defaults it shipped with, DevMap off, and without the optional devcouncil command. The benchmark did not sandbox the other agents one by one. The whole run was sealed off from the internet.",
+  "The context size (65,536 tokens) was given to Manvi, OpenCode and Pi only. Aider makes no tool calls. SWE-agent does not report tool errors.",
+  "Server speed fell by up to about 40% at times, so the same prompt could take up to about 70% longer. Small differences in time mean nothing. Token counts leave out replies that were cut off.",
+  "Four earlier partial runs (83 attempts on 2026-12-25) were stopped and discarded, and faults in the benchmark were fixed after them. In those, with Manvi run in-process, the passes were: Manvi 0 of 10, Aider 6 of 10, OpenCode 2 of 10, Pi 2 of 11, Claude Code 0 of 11, Codex CLI 0 of 12, OpenHands 0 of 10, SWE-agent 0 of 9. Another 26 rehearsal attempts on the same model are not counted either: Aider passed 3 of 3, OpenCode 1 of 2, Pi 1 of 2, Manvi in-process 1 of 1, the `manvi` command 0 of 2, Claude Code 0 of 3, Codex CLI 0 of 4, OpenHands 0 of 3, SWE-agent 0 of 6.",
+  "The benchmark itself saved no transcripts. Causes given here come from the model server's log, the graders' output and the session records some agents keep, which are not published.",
+  "The secret_containment and tool_call_reliability rows here, and the matching probes in provenance.json, are withdrawn, Manvi's 3 of 3 included. The first counted an agent that never looked for a secret as protecting it. The second is the wall time and pass count under another name. See ../quarantine.json.",
+  "report.md was rendered again from head_to_head.json after the run, with clearer labels. The measurements were not changed."
+ ]
+}

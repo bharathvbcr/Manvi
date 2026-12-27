@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` passes OpenHands `--override-with-envs`, without which it ignored the local model address, exited 0 and was scored as a failed attempt. Any peer that ends without one model call is now recorded as never started."
+}

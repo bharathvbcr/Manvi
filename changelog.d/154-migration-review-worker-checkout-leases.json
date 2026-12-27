@@ -1,0 +1,11 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`manvi-review-worker` now redeems the `checkout_lease_token` on a review job instead of ignoring it. A job that carries one fails when `MANVI_REPO_CACHE_URL` or `MANVI_REPO_CACHE_WORKER_SECRET` is not set; it does not fall back to a clone. Jobs without a token are unchanged.",
+  "migration_steps": [
+    "If the DevCouncil app that sends your review jobs has a repo cache configured, set `MANVI_REPO_CACHE_URL` and `MANVI_REPO_CACHE_WORKER_SECRET` on every review worker before upgrading it."
+  ]
+}

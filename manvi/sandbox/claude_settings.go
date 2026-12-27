@@ -16,10 +16,13 @@ import (
 // ClaudeSandboxConfig describes the lane-scoped filesystem and network rules
 // serialized into Claude Code's --settings JSON payload.
 type ClaudeSandboxConfig struct {
-	WorktreeRoot        string
-	HomeDir             string
-	RepoSecretFiles     []string
-	RepoSecretDirs      []string
+	WorktreeRoot    string
+	HomeDir         string
+	RepoSecretFiles []string
+	RepoSecretDirs  []string
+	// DenyWorktreeWrites adds WorktreeRoot to the paths sandboxed commands may
+	// not write, for a run that only reads. Temporary folders stay writable.
+	DenyWorktreeWrites  bool
 	SecretDiscoveryMode SecretDiscoveryMode
 	SecretWalk          SecretWalkOptions
 	GitRepoRoot         string
@@ -59,6 +62,9 @@ type ClaudePermissionsBlock struct {
 type ClaudeFilesystemSandbox struct {
 	DenyRead  []string `json:"denyRead"`
 	DenyWrite []string `json:"denyWrite"`
+	// Disabled is set, to false, only beside a denial that must not be switched
+	// off by the operator's own settings.
+	Disabled *bool `json:"disabled,omitempty"`
 }
 
 // ClaudeNetworkSandbox holds allowed egress domains.
@@ -134,6 +140,11 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 		GitPointerFile: cfg.GitPointerFile,
 	})
 	denyWrite := dedupeSortedNonNil(append(gitDirs, gitFiles...))
+	var filesystemDisabled *bool
+	if cfg.DenyWorktreeWrites {
+		denyWrite = dedupeSortedNonNil(append(denyWrite, cfg.WorktreeRoot))
+		filesystemDisabled = new(bool)
+	}
 
 	domains := make([]string, 0, len(cfg.AllowedDomains))
 	for _, d := range cfg.AllowedDomains {
@@ -162,6 +173,7 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 			Filesystem: ClaudeFilesystemSandbox{
 				DenyRead:  filteredRead,
 				DenyWrite: denyWrite,
+				Disabled:  filesystemDisabled,
 			},
 			Network: ClaudeNetworkSandbox{
 				AllowedDomains: domains,
@@ -173,6 +185,40 @@ func BuildClaudeSandboxSettings(ctx context.Context, cfg ClaudeSandboxConfig, m 
 		},
 	}
 	return json.Marshal(payload)
+}
+
+// ClaudeInspectAdditions is what an inspect run adds over a sandbox the
+// operator configured: the strict values and the Edit rules of the settings
+// BuildClaudeSandboxSettings makes for a run that only reads.
+func ClaudeInspectAdditions(ctx context.Context, root string) ([]byte, error) {
+	raw, err := BuildClaudeSandboxSettings(ctx, ClaudeSandboxConfig{WorktreeRoot: root, DenyWorktreeWrites: true}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var full ClaudeSettings
+	if err := json.Unmarshal(raw, &full); err != nil {
+		return nil, fmt.Errorf("sandbox: reading the built Claude settings: %w", err)
+	}
+	edits := make([]string, 0, len(full.Permissions.Deny))
+	for _, rule := range full.Permissions.Deny {
+		if strings.HasPrefix(rule, "Edit(") {
+			edits = append(edits, rule)
+		}
+	}
+	return json.Marshal(map[string]any{
+		"sandbox": map[string]any{
+			"failIfUnavailable":        full.Sandbox.FailIfUnavailable,
+			"allowUnsandboxedCommands": full.Sandbox.AllowUnsandboxedCommands,
+			"filesystem": map[string]any{
+				"denyWrite": full.Sandbox.Filesystem.DenyWrite,
+				"disabled":  false,
+			},
+		},
+		"permissions": map[string]any{
+			"disableBypassPermissionsMode": full.Permissions.DisableBypassPermissionsMode,
+			"deny":                         edits,
+		},
+	})
 }
 
 type claudeDenyReadInputs struct {

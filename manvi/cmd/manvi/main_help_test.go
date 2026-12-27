@@ -34,7 +34,7 @@ func TestSubcommandHelpExitsZeroAndLeavesTreeUntouched(t *testing.T) {
 		"doctor", "gusset-check", "flags", "lease", "check", "allow",
 		"tool", "providers", "agents", "tiers", "budget", "local",
 		"use", "global", "pull", "push", "issues", "watch", "tui",
-		"acp", "map", "probe", "logo", "version", "--version", "run", "serve", "reflect",
+		"acp", "map", "probe", "logo", "version", "--version", "run", "serve", "reflect", "demo",
 	}
 	for _, cmd := range cmds {
 		for _, flag := range []string{"--help", "-h"} {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 
@@ -125,7 +126,7 @@ func registerSessionLLM(pipeline *tools.Registry, registry *llm.Registry) (*llm.
 	return harnessCoreFor(pipeline).provideLLM(registry)
 }
 
-func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
+func bootHarnessCore(ctx context.Context, reg *flags.Registry, root string) (*harnessCore, error) {
 	core := &harnessCore{}
 	plugins := plugin.New()
 	if err := plugins.Boot(
@@ -147,7 +148,7 @@ func bootHarnessCore(reg *flags.Registry, root string) (*harnessCore, error) {
 			name:     "mcp",
 			provides: []string{svcMCP},
 			apply: func(cx *plugin.Ctx) (plugin.Dispose, error) {
-				mgr, err := buildMCP(reg, root)
+				mgr, err := buildMCP(ctx, reg, root)
 				if err != nil {
 					return nil, err
 				}

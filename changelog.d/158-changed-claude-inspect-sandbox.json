@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "Inspect runs deny writes to the checkout where Claude's sandbox is in charge, file tools included; temporary folders stay writable. A run is recorded `readOnly` only when that denial holds; outer-container and Antigravity inspect runs are recorded `workspaceWrite`."
+}

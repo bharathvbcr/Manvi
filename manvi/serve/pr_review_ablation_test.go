@@ -78,7 +78,7 @@ func TestPRReviewAblationControls(t *testing.T) {
 				NewProvider: func(context.Context) (llm.Provider, string, error) {
 					return fake, "fake-model", nil
 				},
-				Devmap: func(string) DevmapClient {
+				Devmap: func(context.Context, string) DevmapClient {
 					devmapCalled = true
 					return nil
 				},

@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "A pull request review asks DevMap for its clones, outlines, traces, dead symbols and commit suspects together, up to four at a time, instead of one after another. The prompt is the same. A Go host's own `serve.PRReviewDeps.Devmap` client must be safe to call from several goroutines."
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench --allow-uncontained-peers` runs harnesses that have no sandbox of their own while Manvi and the graders stay contained. Until now the only way to admit them, `--allow-uncontained`, also turned Manvi's containment off."
+}

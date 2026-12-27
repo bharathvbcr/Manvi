@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Files the merge base marks `linguist-generated` or `linguist-vendored` are shown to a pull request's reviewers after all other files and within 32 KiB together. One that does not fit is reported as omitted with reason `generated`, and the review then asks for a person. The pull request's own `.gitattributes` has no say, and workflow files and dependency manifests are never treated this way."
+}

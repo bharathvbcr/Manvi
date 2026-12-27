@@ -46,7 +46,7 @@ func markedRepo(t *testing.T) string {
 func openSkillSession(t *testing.T, wd string) (*devcouncil.Registry, *tools.Registry) {
 	t.Helper()
 	t.Chdir(wd)
-	native, pipeline, err := nativeToolsWith(newTestRegistry(t), nil)
+	native, pipeline, err := nativeToolsWith(context.Background(), newTestRegistry(t), nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}

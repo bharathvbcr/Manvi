@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Added `manvi demo`, which controls and records the app for demos. `segments`, `tours`, `check`, `play`, `shoot` and `record` show every overlay, slash command, event, policy outcome, theme, offline CLI command and Labs seam, and write asciicast, a self-contained HTML player, SVG stills and text; `scripts/demo/render-video.mjs` turns the player into MP4 or GIF. `drive` lets an agent do it one step at a time over NDJSON, with a receipt and the screen for each step. The TUI shown is the real one, driven headlessly on a virtual clock against a fictional host, so a recording reads no session, credential or setting and cannot attach to a live session."
+}

@@ -696,17 +696,23 @@ func (e *PartialListError) Unwrap() []error {
 // corrupt) is an error, as it is for Update, never revision 0. A missing
 // content file is returned as fs.ErrNotExist for the caller to word.
 //
+// The record is read first, the reverse of the order writers publish in, so an
+// Update that lands between the two reads leaves newer content under an older
+// revision, which UpdateIfRevision refuses. Read the other way round it left
+// older content under the newer revision, and UpdateIfRevision then let a
+// caller write over an update it had never seen.
+//
 // With withContent false the content file is still opened and checked (so a
 // link, a hard link, a non-regular or oversized file is refused) but not read,
 // and Content is empty.
 func readArtifact(root *os.Root, clean, fullPath string, withContent bool) (*Artifact, error) {
+	metaBytes, metaErr := readContained(root, clean+metaSuffix, maxSidecarBytes, true)
 	contentBytes, err := readContained(root, clean, maxArtifactBytes, withContent)
 	if err != nil {
 		return nil, err
 	}
 	art := &Artifact{}
-	metaBytes, err := readContained(root, clean+metaSuffix, maxSidecarBytes, true)
-	switch {
+	switch err := metaErr; {
 	case err == nil:
 		var sidecar artifactSidecar
 		if err := json.Unmarshal(metaBytes, &sidecar); err != nil {

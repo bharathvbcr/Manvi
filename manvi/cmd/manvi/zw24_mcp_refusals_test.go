@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -58,7 +59,7 @@ func TestHarnessBootTellsTheOperatorWhatMCPRefused(t *testing.T) {
 	var core *harnessCore
 	stderr := captureStderr(t, func() {
 		var err error
-		if core, err = bootHarnessCore(newTestRegistry(t), root); err != nil {
+		if core, err = bootHarnessCore(context.Background(), newTestRegistry(t), root); err != nil {
 			t.Errorf("boot: %v", err)
 		}
 	})
@@ -86,7 +87,7 @@ func TestAMCPRefusalIsReportedOncePerProcess(t *testing.T) {
 		var core *harnessCore
 		out := captureStderr(t, func() {
 			var err error
-			if core, err = bootHarnessCore(newTestRegistry(t), root); err != nil {
+			if core, err = bootHarnessCore(context.Background(), newTestRegistry(t), root); err != nil {
 				t.Errorf("boot: %v", err)
 			}
 		})
@@ -127,7 +128,7 @@ func TestBootRefusalNoticesAreBoundedAndCounted(t *testing.T) {
 	var core *harnessCore
 	stderr := captureStderr(t, func() {
 		var err error
-		if core, err = bootHarnessCore(newTestRegistry(t), root); err != nil {
+		if core, err = bootHarnessCore(context.Background(), newTestRegistry(t), root); err != nil {
 			t.Errorf("boot: %v", err)
 		}
 	})

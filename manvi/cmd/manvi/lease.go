@@ -117,7 +117,7 @@ func lease(ctx context.Context, out io.Writer, args []string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	client := storeClient()
+	client := storeClient(ctx)
 	defer client.Close()
 	leaseCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()

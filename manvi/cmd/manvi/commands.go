@@ -273,7 +273,7 @@ var cliCommandHandlers = map[string]*commandLifecycle{
 		// (TestAdvB25ToolsRefusesLookAlikeAndFormVariants).
 		skipDefaultHelp: true,
 		run: func(env *dispatchEnv, reg *flags.Registry, _ string, args []string, _ any) error {
-			return toolsCommand(env.out, reg, args)
+			return toolsCommand(env.ctx, env.out, reg, args)
 		},
 	},
 	"tool": {
@@ -284,12 +284,12 @@ var cliCommandHandlers = map[string]*commandLifecycle{
 			}
 			return parsed, false, nil
 		},
-		prePrepare: func(_ *dispatchEnv, reg *flags.Registry, state any) (any, error) {
+		prePrepare: func(env *dispatchEnv, reg *flags.Registry, state any) (any, error) {
 			parsed, err := stateOf[toolArgs](state)
 			if err != nil {
 				return nil, err
 			}
-			native, pipeline, err := nativeTools(reg)
+			native, pipeline, err := nativeTools(env.ctx, reg)
 			if err != nil {
 				return nil, err
 			}
@@ -390,7 +390,7 @@ var cliCommandHandlers = map[string]*commandLifecycle{
 			return nil, false, err
 		},
 		run: func(env *dispatchEnv, reg *flags.Registry, _ string, args []string, _ any) error {
-			return watch(env.out, reg, args)
+			return watch(env.ctx, env.out, reg, args)
 		},
 	},
 	"run": {
@@ -503,6 +503,15 @@ var cliCommandHandlers = map[string]*commandLifecycle{
 		skipRegistry:    true,
 		run: func(env *dispatchEnv, _ *flags.Registry, _ string, args []string, _ any) error {
 			return logsCommand(env.out, args)
+		},
+	},
+	"demo": {
+		// No registry: a recording must not depend on, or show, the settings
+		// of whoever made it.
+		skipDefaultHelp: true,
+		skipRegistry:    true,
+		run: func(env *dispatchEnv, _ *flags.Registry, _ string, args []string, _ any) error {
+			return demoCommand(env.ctx, os.Stdin, env.out, env.notes, args)
 		},
 	},
 	"sandbox": {

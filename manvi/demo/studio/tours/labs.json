@@ -1,0 +1,33 @@
+{
+  "version": 1,
+  "id": "labs",
+  "title": "Labs",
+  "summary": "The labs-vm provider, policy bundles, parked approvals and shared budgets.",
+  "labs": true,
+  "cols": 120,
+  "rows": 34,
+  "theme": "dark",
+  "steps": [
+    {"do":"caption","text":"Labs. Scripted data: no Labs account or VM is involved."},
+    {"do":"goto","segment":"labs:vm"},
+    {"do":"caption","text":"Model calls go through a Labs VM’s metered proxy."},
+    {"do":"wait","ms":5000},
+    {"do":"mark","name":"vm"},
+    {"do":"goto","segment":"labs:credit"},
+    {"do":"caption","text":"When the spend cap is reached the proxy refuses, and nothing retries."},
+    {"do":"wait","ms":4500},
+    {"do":"mark","name":"credit"},
+    {"do":"goto","segment":"labs:bundle"},
+    {"do":"caption","text":"An organisation’s signed bundle refuses commands and paths."},
+    {"do":"wait","ms":4500},
+    {"do":"mark","name":"bundle"},
+    {"do":"goto","segment":"labs:remote-approval"},
+    {"do":"caption","text":"An unattended session waits until somebody decides."},
+    {"do":"wait","ms":4500},
+    {"do":"mark","name":"remote-approval"},
+    {"do":"goto","segment":"labs:budget"},
+    {"do":"caption","text":"Runs that share a budget stop together when it is spent."},
+    {"do":"wait","ms":4500},
+    {"do":"mark","name":"budget"}
+  ]
+}

@@ -17,13 +17,14 @@ import (
 )
 
 func TestResolveToolProfileDefaultsAndAliases(t *testing.T) {
-	t.Run("defaults to minimal for frontier and full for local", func(t *testing.T) {
+	t.Run("defaults to minimal for frontier and local", func(t *testing.T) {
 		reg := registryWith(t, nil)
 		if got := resolveToolProfile(reg, "anthropic"); got != tools.ProfileMinimal {
 			t.Errorf("anthropic default profile = %q, want %q", got, tools.ProfileMinimal)
 		}
-		if got := resolveToolProfile(reg, local.Name); got != tools.ProfileFull {
-			t.Errorf("local default profile = %q, want %q", got, tools.ProfileFull)
+		// The registered and documented default of llm.local.tool_surface is dynamic.
+		if got := resolveToolProfile(reg, local.Name); got != tools.ProfileMinimal {
+			t.Errorf("local default profile = %q, want %q", got, tools.ProfileMinimal)
 		}
 	})
 
@@ -99,7 +100,7 @@ func TestToolProfileAndIdleTurnsAreRefusedFromRepoConfig(t *testing.T) {
 
 func TestSessionLogPersistsAndReplaysToolActivations(t *testing.T) {
 	reg := registryWith(t, map[string]string{toolIdleTurnsKey: "3"})
-	_, pipe1, err := nativeToolsWith(reg, nil)
+	_, pipe1, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Fatalf("nativeToolsWith: %v", err)
 	}
@@ -133,7 +134,7 @@ func TestSessionLogPersistsAndReplaysToolActivations(t *testing.T) {
 		t.Fatalf("Load: %v", err)
 	}
 
-	_, pipe2, err := nativeToolsWith(reg, nil)
+	_, pipe2, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Fatalf("nativeToolsWith (resumed): %v", err)
 	}
@@ -183,7 +184,7 @@ func TestLegacySessionLogWithoutToolEventsResumesCleanly(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, pipe, err := nativeToolsWith(reg, nil)
+	_, pipe, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +205,7 @@ func TestLegacySessionLogWithoutToolEventsResumesCleanly(t *testing.T) {
 
 func TestTUIPrepareTurnPreservesActiveToolsAcrossTurns(t *testing.T) {
 	reg := registryWith(t, map[string]string{toolIdleTurnsKey: "5"})
-	s, err := newSessionState(reg, "S1", "deadbeef", nil)
+	s, err := newSessionState(context.Background(), reg, "S1", "deadbeef", nil)
 	if err != nil {
 		t.Fatalf("newSessionState: %v", err)
 	}
@@ -258,6 +259,26 @@ func TestTUIPrepareTurnPreservesActiveToolsAcrossTurns(t *testing.T) {
 	}
 	if slices.Contains(names, tools.SearchToolName) || slices.Contains(names, tools.ActivateToolName) {
 		t.Fatalf("full profile still offered discovery tools: %v", names)
+	}
+}
+
+// An unset llm.local.tool_surface gives way to the deprecated keys only where the
+// operator set one that asks for something.
+func TestDeprecatedLocalKeysStillDecideWithoutAToolSurface(t *testing.T) {
+	for _, tc := range []struct {
+		key, value string
+		want       tools.Profile
+		coreOnly   bool
+	}{
+		{flags.LLMLocalDynamicTools, "false", tools.ProfileFull, false},
+		{flags.LLMLocalDynamicTools, "true", tools.ProfileMinimal, false},
+		{flags.LLMLocalCoreToolsOnly, "true", tools.ProfileFull, true},
+		{flags.LLMLocalCoreToolsOnly, "false", tools.ProfileMinimal, false},
+	} {
+		reg := registryWith(t, map[string]string{tc.key: tc.value})
+		if got := resolveToolProfile(reg, local.Name); got != tc.want || coreToolsOnly(reg, local.Name) != tc.coreOnly {
+			t.Errorf("%s=%s: profile %q, core only %v; want %q, %v", tc.key, tc.value, got, !tc.coreOnly, tc.want, tc.coreOnly)
+		}
 	}
 }
 

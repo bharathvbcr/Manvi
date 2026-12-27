@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli"],
+  "summary": "`check-parity-matrix.mjs --sync-manifests` matches the benchmark's names `manvi-cli`, `claude` and `codex` to the matrix's tools. Results under those names were dropped without a message, which could leave an older Manvi result beside newer ones for other agents."
+}

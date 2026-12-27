@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
+
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
@@ -46,7 +48,7 @@ type PRReviewGrepClient = ScanText
 
 // resolvePRReviewGrepClient resolves a read-only dcgrep client whose binary
 // lies strictly outside the untrusted checkout root. Returns (client, status, reason).
-func (m *PRReviewModule) resolvePRReviewGrepClient(root string) (PRReviewGrepClient, string, string) {
+func (m *PRReviewModule) resolvePRReviewGrepClient(ctx context.Context, root string) (PRReviewGrepClient, string, string) {
 	if m.Deps.GrepClient != nil {
 		c := m.Deps.GrepClient(root)
 		if c == nil {
@@ -60,6 +62,12 @@ func (m *PRReviewModule) resolvePRReviewGrepClient(root string) (PRReviewGrepCli
 	}
 	if bin == "" {
 		return nil, PRCheckNotRun, "dcgrep binary is not configured (set MANVI_GREP_BINARY)"
+	}
+	// One read from the environment here is the person's own setting.
+	chosen := m.Deps.GrepChosen || strings.TrimSpace(m.Deps.GrepBinary) == ""
+	bin, err := (hostprogram.Component{Path: bin, Chosen: chosen}).For(ctx, root)
+	if err != nil {
+		return nil, PRCheckNotRun, err.Error()
 	}
 	if !filepath.IsAbs(bin) {
 		return nil, PRCheckNotRun, fmt.Sprintf("dcgrep binary %q must be an absolute path outside the checkout", bin)

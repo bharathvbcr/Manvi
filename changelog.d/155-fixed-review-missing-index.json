@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`--refresh-devmap-index` builds a DevMap index in a checkout that has none, once per review and for at most a minute; it used to refresh only a stale one, so a fresh CI checkout got no impact analysis. The relay review worker asks for it in the checkouts it prepares itself. A build or refresh that failed is not tried again for the review's other DevMap questions."
+}

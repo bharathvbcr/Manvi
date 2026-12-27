@@ -36,11 +36,18 @@ func newManagedLifecycle(t *testing.T, build func(context.Context, codingagent.O
 // a real git work tree.
 func newManagedLifecycleAt(t *testing.T, root, provider string, build func(context.Context, codingagent.Options) *managedTestSession) *managedLifecycle {
 	t.Helper()
+	return newManagedLifecycleIn(t, "ask", root, provider, build)
+}
+
+// newManagedLifecycleIn is newManagedLifecycleAt for a run in the permission
+// mode given.
+func newManagedLifecycleIn(t *testing.T, mode, root, provider string, build func(context.Context, codingagent.Options) *managedTestSession) *managedLifecycle {
+	t.Helper()
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	common := fixtureGitDir(t, root)
 	enhancementCall(t, client, "repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+common))
 	enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
-	prepare := fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":%q,"permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, provider, root, common, common)
+	prepare := fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":%q,"permission_mode":%q,"cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, provider, mode, root, common, common)
 	enhancementCall(t, client, "runs.prepare", prepare)
 	m := &managedLifecycle{t: t, client: client, prepare: prepare}
 	runner, err := NewManagedRunner(client, func(ctx context.Context, options codingagent.Options) (ManagedSession, error) {

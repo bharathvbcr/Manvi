@@ -454,9 +454,11 @@ func TestAdvOperatorConfigChannelsByDecision(t *testing.T) { zadvTransportCase(t
 
 // ---- is any other git spawn in agent-writable territory unprotected? -----
 
-// Every production file that names the literal "git" as a program, outside
-// _test.go. A new entry here is a new host-side git child that has to carry the
-// same two settings (or be an operator-run command) before it is added.
+// Every production file that starts git, through hostprogram or by naming the
+// literal "git", outside _test.go. A new entry here is a new host-side git child
+// that has to carry the same two settings (or be an operator-run command) before
+// it is added. exec.Command of the literal is forbidden everywhere but in the
+// files listed for it: hostprogram is how git is started.
 func TestAdvGitSpawnSitesAreTheKnownSet(t *testing.T) {
 	known := map[string]string{
 		"serve/git.go":                  "carries hooksPath + fsmonitor",
@@ -465,6 +467,7 @@ func TestAdvGitSpawnSitesAreTheKnownSet(t *testing.T) {
 		"devcouncil/git_tools.go":       "renders gitSpec command lines (out of scope)",
 		"cmd/manvi/quick_actions.go":    "operator-run (manvi pull|push|issues); no settings",
 		"cmd/manvibench/tasks.go":       "carries hooksPath + fsmonitor (gitHardened)",
+		"cmd/manvibench/drivers.go":     "carries hooksPath + fsmonitor (gitHardened)",
 		"cmd/manvibench/runner.go":      "carries hooksPath + fsmonitor (gitHardened)",
 		"serve/root.go":                 "error label only",
 		"serve/scan.go":                 "error label only",
@@ -472,7 +475,11 @@ func TestAdvGitSpawnSitesAreTheKnownSet(t *testing.T) {
 		"gitversion/gitversion.go":      "carries hooksPath + fsmonitor (git --version probe)",
 		"relayworker/checkout.go":       "carries hooksPath + fsmonitor (runSafeGit; TestRunSafeGitRunsNoRepositoryConfiguredProgram)",
 	}
-	spawn := regexp.MustCompile(`(?:exec\.Command(?:Context)?\([^)]*|\{\s*|Run\([^)]*,\s*)"git"`)
+	spawn := regexp.MustCompile(`(?:exec\.Command(?:Context)?\([^)]*|\{\s*|Run\([^)]*,\s*|hostprogram\.Find\([^)]*)"git"|hostprogram\.Git\(`)
+	direct := regexp.MustCompile(`exec\.Command(?:Context)?\([^)]*"git"`)
+	byName := map[string]string{
+		"internal/hostprogram/hostprogramtest/hostprogramtest.go": "test support, not shipped: sets test repositories up with the installed git",
+	}
 	root := ".."
 	found := map[string]bool{}
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
@@ -486,9 +493,16 @@ func TestAdvGitSpawnSitesAreTheKnownSet(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		if direct.Match(b) {
+			if _, ok := byName[rel]; !ok {
+				t.Errorf("%s starts git by name; start it with hostprogram.Git", rel)
+			}
+			return nil
+		}
 		if spawn.Match(b) {
-			rel, _ := filepath.Rel(root, path)
-			found[filepath.ToSlash(rel)] = true
+			found[rel] = true
 		}
 		return nil
 	})

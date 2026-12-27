@@ -451,7 +451,7 @@ func (a *App) runCommand(name, args string) []Effect {
 			a.setNotice("no open sessions — ctrl+n to open one", StatusInfo)
 			return nil
 		}
-		a.overlay = SessionsOverlayWithDaemon(a.views, a.active, a.daemonSessions)
+		a.overlay = a.sessionsOverlay()
 		return nil
 	case "theme":
 		a.overlay = ThemeOverlay(a.Theme.Name)
@@ -626,6 +626,15 @@ func (a *App) runQueueCommand(v *AgentView, args string) []Effect {
 	}
 }
 
+// loadImage opens an image the operator named by path. A live run reads the
+// file; a Stage supplies openImage, so nothing drawn there comes from this disk.
+func (a *App) loadImage(path string) (ui.ImageAttachment, error) {
+	if a.openImage != nil {
+		return a.openImage(path)
+	}
+	return ui.LoadImageFile(path)
+}
+
 func (a *App) runAttachCommand(v *AgentView, args string) []Effect {
 	rawPath := strings.TrimSpace(args)
 	if rawPath == "" {
@@ -638,7 +647,7 @@ func (a *App) runAttachCommand(v *AgentView, args string) []Effect {
 		if !filepath.IsAbs(path) && a.Theme.WorkspaceRoot != "" {
 			path = filepath.Join(a.Theme.WorkspaceRoot, path)
 		}
-		return ui.LoadImageFile(path)
+		return a.loadImage(path)
 	}
 	// As typed first, so a file whose name holds a "~" or a backslash is found.
 	// Windows allows no colon in a name, so there it refuses a file:// URL

@@ -1490,9 +1490,11 @@ func TestSocketEvictsStalledControllerAndFreesSlot(t *testing.T) {
 		wantLog        string
 	}{
 		{
-			name:           "write_stall",
-			writeStall:     150 * time.Millisecond,
-			queueCap:       64,
+			name:       "write_stall",
+			writeStall: 150 * time.Millisecond,
+			// Well under the 40 requests sent below. A queue with room for all of
+			// them lets a fast host run every one before the write stalls.
+			queueCap:       8,
 			enqueueTimeout: 5 * time.Second,
 			wantLog:        "the controlling client's stream failed",
 		},

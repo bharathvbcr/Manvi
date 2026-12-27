@@ -23,17 +23,20 @@ func TestServeRejectsAmbiguousListenFlagsBeforeStarting(t *testing.T) {
 		args []string
 		want string
 	}{
-		"no path":             {[]string{"--listen"}, "--listen"},
-		"relative path":       {[]string{"--listen", "run/s"}, "--listen"},
-		"nul in the path":     {[]string{"--listen", abs + "\x00"}, "--listen"},
-		"twice":               {[]string{"--listen", abs, "--listen", abs}, "--listen"},
-		"idle without listen": {[]string{"--idle-exit", "1m"}, "--idle-exit applies to --listen"},
-		"idle without value":  {[]string{"--listen", abs, "--idle-exit"}, "--idle-exit"},
-		"idle zero":           {[]string{"--listen", abs, "--idle-exit", "0s"}, "--idle-exit"},
-		"idle negative":       {[]string{"--listen", abs, "--idle-exit", "-1m"}, "--idle-exit"},
-		"idle not a duration": {[]string{"--listen", abs, "--idle-exit", "5"}, "--idle-exit"},
-		"idle past the bound": {[]string{"--listen", abs, "--idle-exit", "25h"}, "--idle-exit"},
-		"idle twice":          {[]string{"--listen", abs, "--idle-exit", "1m", "--idle-exit", "1m"}, "--idle-exit"},
+		"no path":                  {[]string{"--listen"}, "--listen"},
+		"relative path":            {[]string{"--listen", "run/s"}, "--listen"},
+		"nul in the path":          {[]string{"--listen", abs + "\x00"}, "--listen"},
+		"twice":                    {[]string{"--listen", abs, "--listen", abs}, "--listen"},
+		"idle without listen":      {[]string{"--idle-exit", "1m"}, "--idle-exit applies to --listen"},
+		"idle without value":       {[]string{"--listen", abs, "--idle-exit"}, "--idle-exit"},
+		"idle zero":                {[]string{"--listen", abs, "--idle-exit", "0s"}, "--idle-exit"},
+		"idle negative":            {[]string{"--listen", abs, "--idle-exit", "-1m"}, "--idle-exit"},
+		"idle not a duration":      {[]string{"--listen", abs, "--idle-exit", "5"}, "--idle-exit"},
+		"idle past the bound":      {[]string{"--listen", abs, "--idle-exit", "25h"}, "--idle-exit"},
+		"idle twice":               {[]string{"--listen", abs, "--idle-exit", "1m", "--idle-exit", "1m"}, "--idle-exit"},
+		"schedules without listen": {[]string{"--schedules"}, "--schedules applies to --listen"},
+		"schedules, then hosted":   {[]string{"--listen", abs, "--schedules", "--posture", "host"}, "--posture host"},
+		"hosted, then schedules":   {[]string{"--posture", "host", "--listen", abs, "--schedules"}, "--posture host"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			err := serveCommand(io.Discard, nil, c.args)

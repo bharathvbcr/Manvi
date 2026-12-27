@@ -2,10 +2,13 @@ package serve
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 )
 
 // ErrBadRoot means a repository root the request named is not usable: not
@@ -30,6 +33,18 @@ func CanonicalWorktree(ctx context.Context, raw string) (string, error) {
 	return root, nil
 }
 
+// oneFolder reports whether raw and the tidied clean lead to the same folder.
+// The system takes a `..` after a link from where the link leads, and the text
+// does not: a path that reads as two folders names neither.
+func oneFolder(raw, clean string) bool {
+	followed, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		return false
+	}
+	tidied, err := filepath.EvalSymlinks(clean)
+	return err == nil && followed == tidied
+}
+
 // canonicalRepoRoot validates an explicit repository root: absolute, existing,
 // free of symlinks, and the top of a git work tree. A symlinked root is
 // refused rather than followed so the path a host names is the path read.
@@ -46,6 +61,9 @@ func canonicalRepoRoot(ctx context.Context, field, raw string) (string, *Error) 
 	if resolved != clean {
 		return "", badRoot("%s is or passes through a symlink; pass the resolved path %s", field, resolved)
 	}
+	if !oneFolder(raw, clean) {
+		return "", badRoot("%s names one folder as written and another as followed; pass the resolved path", field)
+	}
 	if info, err := os.Stat(resolved); err != nil || !info.IsDir() {
 		return "", badRoot("%s is not a directory", field)
 	}
@@ -54,11 +72,19 @@ func canonicalRepoRoot(ctx context.Context, field, raw string) (string, *Error) 
 		if ctx.Err() != nil {
 			return "", dependencyError("git", ctx.Err())
 		}
+		var noGit *hostprogram.Error
+		if errors.As(err, &noGit) {
+			return "", dependencyError("git", noGit)
+		}
 		return "", badRoot("%s is not a git work tree", field)
 	}
 	topResolved, err := filepath.EvalSymlinks(strings.TrimSpace(string(top)))
 	if err != nil || topResolved != resolved {
 		return "", badRoot("%s is not the top of a git work tree", field)
+	}
+	// A program Manvi runs once for every repository is judged for each of them.
+	if err := hostprogram.CheckHost(ctx, resolved); err != nil {
+		return "", dependencyError("component", err)
 	}
 	return resolved, nil
 }

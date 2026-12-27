@@ -58,6 +58,14 @@ func scrubPRReviewFindingsAndComments(
 			recordFindings[i].Quote = sanitizeReviewQuote(quote, 1024)
 		}
 
+		if recordFindings[i].Note != "" {
+			note, err := scrubPRReviewText(ctx, scrubber, "review finding note", recordFindings[i].Note)
+			if err != nil {
+				return nil, nil, err
+			}
+			recordFindings[i].Note = sanitizeReviewText(note, 1024)
+		}
+
 		if recordFindings[i].Location != "" {
 			loc, err := scrubPRReviewText(ctx, scrubber, "review finding location", recordFindings[i].Location)
 			if err != nil {

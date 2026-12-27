@@ -475,7 +475,7 @@ func TestPRReviewLappiFastPassSkipsEgressConsentAndBuildPRContext(t *testing.T) 
 			blastJSON: blastFixture{root: repoDir, since: base, head: head, complete: true}.json(t),
 		}
 		mod, calls := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, triager)
-		mod.Deps.Devmap = func(string) DevmapClient { return dm }
+		mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 
 		res, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
 			CheckoutPath:      repoDir,

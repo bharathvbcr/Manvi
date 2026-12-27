@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Running Claude Code against a custom base URL no longer sends the login stored on the machine to that endpoint. Manvi sets a placeholder token unless the caller supplies one, and drops a trailing `/v1` that Claude Code would have doubled."
+}

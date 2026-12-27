@@ -176,6 +176,9 @@ func validatePRRequiredCheckCommand(root string, rc PRRequiredCheck) *Error {
 // execution with a capped process-group timeout. Fails closed if containment is
 // unavailable.
 func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
+	if affectedTestsGateOn() {
+		return affectedTestsGateRunner(root, root)
+	}
 	return func(ctx context.Context, dir string, argv []string, timeout time.Duration) PRVerifyCmdResult {
 		if len(argv) == 0 {
 			return PRVerifyCmdResult{ExitCode: -1, Err: errors.New("empty command")}
@@ -361,6 +364,7 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	slicesIn []PRDevMapSlice,
 	params PRReviewParams,
 	grepStatus, grepReason string,
+	changed ...string,
 ) PRReviewVerification {
 	execAllowed := m.Deps.AllowVerificationExec || m.Deps.RunVerificationCmd != nil
 	runner := m.Deps.RunVerificationCmd
@@ -391,7 +395,9 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	runAffected := params.RunAffectedTests != nil && *params.RunAffectedTests
 	testPaths := collectAffectedTestPaths(blast, slicesIn)
 	if runAffected {
-		if len(testPaths) == 0 {
+		if affectedTestsGateOn() && execAllowed && len(changed) > 0 {
+			checks = append(checks, runAffectedTestsGate(ctx, root, changed, testPaths, false, runner)...)
+		} else if len(testPaths) == 0 {
 			checks = append(checks, PRVerificationCheck{
 				Name:   "affected_tests",
 				Kind:   PRCheckKindAffectedTests,
@@ -466,6 +472,20 @@ func affectedTestsZeroPathsReason(blast *mapclient.Blast) string {
 		)
 	}
 	return "devmap blast complete; zero affected test paths discovered"
+}
+
+// autoFixTestsUnavailable says why no affected test can vouch for an auto-fix,
+// or returns "" when testPaths can. Most blasts are incomplete, because the walk
+// stops at its depth cap, so an incomplete one that names tests is enough. One
+// that did not read the change is not, whatever tests the caller added.
+func autoFixTestsUnavailable(blast *mapclient.Blast, testPaths []string) string {
+	if blast != nil && slices.ContainsFunc(blast.Unavailable, func(u mapclient.BlastUnavailable) bool { return u.Kind == "change_unreadable" }) {
+		return "no affected test can verify a fix: devmap could not read the change"
+	}
+	if len(testPaths) == 0 {
+		return "no affected test can verify a fix: " + affectedTestsZeroPathsReason(blast)
+	}
+	return ""
 }
 
 func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string, runner PRVerifyCmdRunner) []PRVerificationCheck {

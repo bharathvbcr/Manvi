@@ -3,13 +3,13 @@ package gitversion
 import (
 	"context"
 	"os"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 )
 
 const (
@@ -19,8 +19,7 @@ const (
 )
 
 var (
-	relativePathsOnce sync.Once
-	relativePathsOK   bool
+	relativePaths versionCache // by program path, whether it is 2.48 or newer
 )
 
 // Parse extracts (major, minor, patch) from a `git --version` output line
@@ -65,27 +64,62 @@ func SupportsRelativeWorktreeVersion(major, minor int) bool {
 	return major > minRelativeWorktreeMajor || (major == minRelativeWorktreeMajor && minor >= minRelativeWorktreeMinor)
 }
 
-// SupportsRelativeWorktreePaths probes `git --version` once per process and
-// returns true if Git 2.48 or newer is installed. Fails closed (returns false)
-// when Git cannot be probed or its version cannot be parsed.
-func SupportsRelativeWorktreePaths(ctx context.Context) bool {
-	relativePathsOnce.Do(func() {
-		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
-		defer cancel()
-		// The probe inherits the caller's working directory, which can be an
-		// agent-writable checkout, so it carries the same core.hooksPath and
-		// core.fsmonitor settings as every other host-side git child.
-		cmd := exec.CommandContext(probeCtx, "git", "--no-pager",
-			"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "--version")
-		cmd.Env = childenv.Git()
-		out, err := cmd.Output()
-		if err != nil {
-			return
-		}
-		maj, min, _, ok := Parse(string(out))
-		if ok && SupportsRelativeWorktreeVersion(maj, min) {
-			relativePathsOK = true
-		}
-	})
-	return relativePathsOK
+// SupportsRelativeWorktreePaths reports whether the git for the repository at
+// root is 2.48 or newer. The answer is kept per git program. Fails closed
+// (returns false) when Git cannot be probed or its version cannot be parsed,
+// and then nothing is kept.
+func SupportsRelativeWorktreePaths(ctx context.Context, root string) bool {
+	program, err := hostprogram.Find(ctx, "git", root)
+	if err != nil {
+		return false
+	}
+	if known, ok := relativePaths.load(program.Path); ok {
+		return known
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	// The probe carries the same core.hooksPath and core.fsmonitor settings as
+	// every other host-side git child.
+	cmd := program.Command(probeCtx, childenv.Git(), "--no-pager",
+		"-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false", "--version")
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	maj, min, _, ok := Parse(string(out))
+	if !ok {
+		return false
+	}
+	supported := SupportsRelativeWorktreeVersion(maj, min)
+	relativePaths.store(program.Path, supported)
+	return supported
+}
+
+// versionCache is one yes or no per program, safe for concurrent use.
+type versionCache struct {
+	mu    sync.Mutex
+	known map[string]bool
+}
+
+func (c *versionCache) load(program string) (supported, known bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	supported, known = c.known[program]
+	return supported, known
+}
+
+func (c *versionCache) store(program string, supported bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.known == nil {
+		c.known = map[string]bool{}
+	}
+	c.known[program] = supported
+}
+
+// Clear forgets every answer.
+func (c *versionCache) Clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.known)
 }

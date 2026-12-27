@@ -967,7 +967,12 @@ def p_reap():
             pf0 = os.path.join(sb0.root, "d0.pid")
             sb0.run_shell(cmd=f"python3 $TMPDIR/d.py '{pf0}' </dev/null >/dev/null 2>&1; sleep 0.5")
             started = os.path.exists(pf0)
-            left = procscan.marked_pids(sb0.scope.marker)
+            # The kernel ends the namespace's processes just after the command
+            # returns, so on a busy host one can still be listed for a moment. The
+            # daemon itself sleeps far longer than this waits.
+            end = time.monotonic() + 5
+            while (left := procscan.marked_pids(sb0.scope.marker)) and time.monotonic() < end:
+                time.sleep(0.02)
             check("test_adv_b25_a_shell_setsid_daemon_dies_with_the_commands_pid_namespace",
                   started and left == [], f"started={started} marked after the command={left}")
             sb0.close()

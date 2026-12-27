@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`manvi review --verify-findings` (`verify_findings` on `work.review.pr`) makes one more model request, after the reviewers, asking whether the diff bears out their blocker and major findings. It is off by default and is advice only: a doubted finding gets confidence `low` and a note, and keeps its severity, its place and its effect on the verdict. Findings beside one the DevCouncil gate made are marked `corroborated` and not sent."
+}

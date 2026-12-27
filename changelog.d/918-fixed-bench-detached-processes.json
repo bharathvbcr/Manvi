@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "On Linux, `manvibench` stops every process still working in an episode's folder when the episode ends, including one the agent detached. A looping test left behind took CPU from every later episode. Agent options are also probed once per run, not before every episode, so one slow answer no longer ends the run."
+}

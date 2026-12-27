@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` counts the tool errors a peer reports itself when they exceed what the proxy sees. OpenCode returns failed edits to the model as plain text, so its errors were recorded as zero; tool-error counts for OpenCode in runs published before this are lower bounds."
+}

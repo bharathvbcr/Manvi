@@ -1,0 +1,19 @@
+:root{color-scheme:dark}
+body{margin:0;background:#0b0e11;color:#d8dee9;font:14px system-ui,sans-serif}
+main{max-width:1200px;margin:0 auto;padding:16px}
+h1{font-size:18px;font-weight:600}
+canvas{display:block;width:100%;height:auto;border-radius:8px}
+#caption{min-height:1.5em;text-align:center;font-size:16px;border-radius:6px}
+#controls{display:flex;gap:12px;align-items:center}
+#scrub{flex:1}
+button{font:inherit;color:inherit;background:#1d242c;border:1px solid #46525f;border-radius:6px;padding:6px 14px;cursor:pointer}
+button[aria-current="true"]{border-color:#8fbcff;background:#24354c}
+:focus-visible{outline:3px solid #8fbcff;outline-offset:2px}
+#chapters ol{display:flex;flex-wrap:wrap;gap:8px;list-style:none;padding:0}
+#help{color:#8b98a8}
+.hidden-text{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:pre}
+body.capture{overflow:hidden}
+body.capture main{max-width:none;padding:0;margin:0}
+body.capture canvas{width:100vw;border-radius:0}
+body.capture h1,body.capture #caption,body.capture #controls,body.capture #chapters,body.capture #help,body.capture #text{display:none}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}

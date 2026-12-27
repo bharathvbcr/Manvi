@@ -325,8 +325,10 @@ function startMockLocalServer(cfg) {
         }
         const shouldPass =
           cfg.mode === "pass" || (cfg.mode === "mixed" && episodeCount % 2 === 1);
+        // A real server calls no tool for a request that offers none.
+        const offersTools = (body.tools || []).length > 0;
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        if (shouldPass && toolResults < 2) {
+        if (offersTools && shouldPass && toolResults < 2) {
           const isClassfix = cfg.task === "classfix";
           const toolCall =
             toolResults === 0
@@ -458,11 +460,11 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
     );
     writeFileSync(
       openhandsBin,
-      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'openhands 0.41.0'; exit 0; fi\nif [[ "\${1:-}" == "--help" ]]; then echo 'Usage: openhands --headless --model <id> --base-url <url> --task <prompt>'; exit 0; fi\n${peerProxyCall}\necho 'openhands stub done'\nexit 0\n`,
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'openhands 0.41.0'; exit 0; fi\nif [[ "\${1:-}" == "--help" ]]; then echo 'Usage: openhands --headless --override-with-envs --model <id> --base-url <url> --task <prompt>'; exit 0; fi\n${peerProxyCall}\necho 'openhands stub done'\nexit 0\n`,
     );
     writeFileSync(
       sweAgentBin,
-      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'sweagent 1.1.0'; exit 0; fi\nif [[ "\${1:-}" == "run" && "\${2:-}" == "--help" ]]; then echo 'Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt> --env.repo.path <dir>'; exit 0; fi\n${peerProxyCall}\necho 'sweagent stub done'\nexit 0\n`,
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'sweagent 1.1.0'; exit 0; fi\nif [[ "\${1:-}" == "run" && "\${2:-}" == "--help" ]]; then echo 'This is SWE-agent version 1.1.0. Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt> --env.repo.path <dir>'; exit 0; fi\n${peerProxyCall}\necho 'sweagent stub done'\nexit 0\n`,
     );
     for (const b of [aiderBin, piBin, opencodeBin, openhandsBin, sweAgentBin]) {
       chmodSync(b, 0o755);
@@ -1026,7 +1028,10 @@ function startMixedMockLocalServer(cfg) {
         // In mixed mode, pass on odd episodes and fail on even episodes (50% pass rate, non-degenerate CI).
         const shouldPass = !isAiderPing && (cfg.mode === "mixed" ? (episodeIndex % 2 === 1) : false);
         res.writeHead(200, { "Content-Type": "text/event-stream" });
-        if (shouldPass && toolResults < 2) {
+        // Only a client that offered tools is told to call one. The peer stubs
+        // offer none and answer no call, and an error in an unanswered call is
+        // recorded as unknown, which keeps a cell out of the baseline.
+        if (shouldPass && toolResults < 2 && body.tools?.length) {
           const toolCall =
             toolResults === 0
               ? { name: "devcouncil_read_file", arguments: JSON.stringify({ path: "searchlib.py" }) }

@@ -136,9 +136,11 @@ type VerifyDeps struct {
 	Command string
 	// VerifierBinary and CoverageFile configure the rigor gates.
 	VerifierBinary string
+	// VerifierChosen says the person named VerifierBinary.
+	VerifierChosen bool
 	CoverageFile   string
 	// Devmap returns the code-intelligence client for a worktree.
-	Devmap func(worktree string) DevmapClient
+	Devmap func(ctx context.Context, root string) DevmapClient
 	// Lease, when set, takes the worktree in the managed runner's checkout table
 	// for the life of the job: it refuses the verification when a managed harness
 	// block may be in the worktree, and while the lease is held a managed harness
@@ -536,6 +538,7 @@ func (r *VerifyRunner) executeSafely(ctx context.Context, record VerifyRecord, i
 			settled.Degraded = append(settled.Degraded, fmt.Sprintf("verification crashed (%v), so nothing was concluded", panicked))
 		}
 	}()
+	reserveFaultStack()
 	return r.execute(ctx, record, item, scope)
 }
 

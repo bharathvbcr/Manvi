@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Added fail-closed `devcouncil-repocache` checkout lease redemption to `manvi-review-worker` (`--repo-cache-url` / `MANVI_REPO_CACHE_URL`, `--repo-cache-redeem-path` / `MANVI_REPO_CACHE_REDEEM_PATH`, and env-only `MANVI_REPO_CACHE_WORKER_SECRET`), decoding `checkout_lease_token` on `ReviewJob`, verifying `head_sha` and `base_sha` after hardened archive extraction, preserving restored `.devcouncil/devmap.sqlite` snapshots, and withholding worker HMAC secrets from all child processes via `childenv`."
+}

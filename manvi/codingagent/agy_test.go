@@ -315,7 +315,7 @@ func TestAgyNegotiatesAllSixModesAndStreamsToolsAndText(t *testing.T) {
 		wantReviewer string
 		wantSandbox  string
 	}{
-		{"inspect", "plan", "plan", "user", "readOnly"},
+		{"inspect", "plan", "plan", "user", "workspaceWrite"},
 		{"ask", "default", "default", "user", "workspaceWrite"},
 		{"edit", "accept-edits", "accept-edits", "user", "workspaceWrite"},
 		{"auto_review", "default", "default", "auto_review", "workspaceWrite"},

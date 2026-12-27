@@ -56,12 +56,14 @@ var Names = []string{
 	"MANVI_PR_REVIEW_ALLOW_EGRESS",            // cmd/manvi/review.go
 	"MANVI_PR_REVIEW_PROVIDER",                // cmd/manvi/serve.go
 	"MANVI_PR_REVIEW_SIGNING_KEY_FILE",        // cmd/manvi/serve.go
+	"MANVI_REVIEW_PROGRESS_FILE",              // cmd/manvi/review_progress.go
 	"MANVI_LABS_PROXY_SOCKET",                 // cmd/manvibench/protocol.go
 	"MANVI_FORGE_OFFLOAD",                     // devcouncil/forge_offload.go
 	"MANVI_FORGE_OFFLOAD_SSH_AGENT",           // devcouncil/forge_offload.go
 	"MANVI_FORGE_OFFLOAD_TIMEOUT",             // devcouncil/forge_offload.go
 	"MANVI_FORGE_ROUTE_BIN",                   // devcouncil/forge_offload.go
 	"MANVI_LEASE_PRIORITY",                    // devcouncil/mac_lease.go
+	"MANVI_EXP_AFFECTED_TESTS_GATE",           // serve/pr_review_tests_gate_exp.go
 	"MANVI_EXP_CLAIM_VERIFY",                  // tools/claim_verify.go
 	"MANVI_EXP_LOCAL_CONSTRAINED_TOOLS",       // llm/local/constrained.go
 	"MANVI_EXP_TASK_ROUTER",                   // agents/research_task_router.go
@@ -77,6 +79,9 @@ var Names = []string{
 	"MANVI_RELAY_WORKER_SECRET",               // cmd/manvi-review-worker/main.go
 	"MANVI_MIRROR_ROOT",                       // cmd/manvi-review-worker/main.go
 	"MANVI_GIT_CLONE_BASE_URL",                // cmd/manvi-review-worker/main.go
+	"MANVI_REPO_CACHE_URL",                    // cmd/manvi-review-worker/main.go
+	"MANVI_REPO_CACHE_REDEEM_PATH",            // cmd/manvi-review-worker/main.go
+	"MANVI_REPO_CACHE_WORKER_SECRET",          // cmd/manvi-review-worker/main.go
 	"MANVI_GRAPHICS",                          // ui/term/terminal.go
 	"MANVI_GRAPHICS_PASSTHROUGH",              // ui/term/terminal.go
 }

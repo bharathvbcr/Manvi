@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "A review whose local triage model was not asked, failed or abstained records that reviewer as `failed` with the reason. It was signed as `completed`."
+}

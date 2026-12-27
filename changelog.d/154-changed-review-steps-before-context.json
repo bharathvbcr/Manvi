@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "When a review is over its budget ceiling, each reviewer's step allowance is lowered (never below two) before DevMap context is dropped or the diff is cut. The reviewer is told the lower limit, and the signed record's isolation detail names it."
+}

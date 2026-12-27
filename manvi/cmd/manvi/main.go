@@ -27,6 +27,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/bootstrap"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -42,7 +43,7 @@ in: the state directory the harness writes into and, inside a git working tree,
 the .gitignore rules that keep that directory out of a commit. It is
 idempotent, it only ever adds, it never adds a rule that would ignore a tracked
 file, and it reports on stderr what it changed. Every other command — help,
-version, serve, doctor, gusset-check, flags, logo, logs, providers, account,
+version, serve, doctor, gusset-check, flags, logo, logs, demo, providers, account,
 tiers, agents, budget, use/global, local, pull, push, issues, probe, tools,
 check, map status, an unknown command, a missing or unknown subcommand, or
 '--help' after any command — leaves the working tree as it found it. 'manvi tui' also
@@ -173,6 +174,7 @@ func (a *answerWriter) Underlying() io.Writer { return a.to }
 func (a *answerWriter) Err() error { return a.err }
 
 func main() {
+	sandbox.RegisterLandlockLauncher()
 	// `manvi account ...` is the anthropic-account launcher (package
 	// anthropicaccount, the same code the standalone binary runs). It is
 	// handled before ClaimFD so an inherited MANVI_CREDENTIAL_FD is stripped
@@ -434,24 +436,24 @@ func run(out, notes io.Writer, args []string) error {
 
 // --- configuration ---
 
-func storeClient() *store.Client {
-	return storeClientFor(projectRoot())
+func storeClient(ctx context.Context) *store.Client {
+	return storeClientFor(ctx, projectRoot())
 }
 
-func storeClientFor(root string) *store.Client {
-	return store.New(toolBinary("MANVI_STORE_BINARY", "dcstore"), storeDBPathFor(root))
+func storeClientFor(ctx context.Context, root string) *store.Client {
+	return store.New(toolBinaryFor(ctx, root, "MANVI_STORE_BINARY", "dcstore"), storeDBPathFor(root))
 }
 
 // mapClient builds the repo-navigation client.
-func mapClient(root string) *devmap.Client {
-	return devmap.New(toolBinary("MANVI_MAP_BINARY", "devmap"), root)
+func mapClient(ctx context.Context, root string) *devmap.Client {
+	return devmap.New(toolBinaryFor(ctx, root, "MANVI_MAP_BINARY", "devmap"), root)
 }
 
 // warmMapClient builds a repo-navigation client backed by a warm `devmap mcp`
 // stdio session (`P0.3`), falling back transparently to CLI invocations when
 // the binary does not speak MCP. Caller owns Close().
-func warmMapClient(root string) *devmap.Client {
-	c := mapClient(root)
+func warmMapClient(ctx context.Context, root string) *devmap.Client {
+	c := mapClient(ctx, root)
 	c.EnableWarmMCP()
 	return c
 }
@@ -459,11 +461,7 @@ func warmMapClient(root string) *devmap.Client {
 // devmapDisabledByEnv reports whether the operator explicitly disabled devmap
 // via MANVI_MAP_BINARY (e.g. "off", "false", "none", "disabled", or "0").
 func devmapDisabledByEnv() bool {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("MANVI_MAP_BINARY"))) {
-	case "0", "false", "off", "none", "disabled":
-		return true
-	}
-	return false
+	return hostprogram.Off(os.Getenv("MANVI_MAP_BINARY"))
 }
 
 // devmapBinaryAvailable reports whether bin resolves to an executable devmap
@@ -473,8 +471,7 @@ func devmapBinaryAvailable(bin string) bool {
 	if bin == "" || bin == unresolvedTool("devmap") {
 		return false
 	}
-	switch strings.ToLower(bin) {
-	case "0", "false", "off", "none", "disabled":
+	if hostprogram.Off(bin) {
 		return false
 	}
 	if filepath.Base(bin) == bin {
@@ -489,11 +486,11 @@ func devmapBinaryAvailable(bin string) bool {
 // is missing from PATH or disabled, it returns nil so the harness omits
 // code-graph tool schemas and prompt instructions rather than paying prompt
 // tokens for tools that always fail with executable-not-found.
-func warmMapClientIfAvailable(root string) *devmap.Client {
+func warmMapClientIfAvailable(ctx context.Context, root string) *devmap.Client {
 	if devmapDisabledByEnv() {
 		return nil
 	}
-	bin := toolBinary("MANVI_MAP_BINARY", "devmap")
+	bin := toolBinaryFor(ctx, root, "MANVI_MAP_BINARY", "devmap")
 	if !devmapBinaryAvailable(bin) {
 		return nil
 	}
@@ -503,8 +500,8 @@ func warmMapClientIfAvailable(root string) *devmap.Client {
 }
 
 // grepClient builds the repository-search client.
-func grepClient(root string) *dcgrep.Client {
-	return dcgrep.New(toolBinary(dcgrep.BinaryEnv, "dcgrep"), root)
+func grepClient(ctx context.Context, root string) *dcgrep.Client {
+	return dcgrep.New(toolBinaryFor(ctx, root, dcgrep.BinaryEnv, "dcgrep"), root)
 }
 
 // preparesRepository reports whether the command in args keeps state — opens

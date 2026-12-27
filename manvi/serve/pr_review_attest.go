@@ -86,6 +86,18 @@ type PRReviewAttestation struct {
 	// triage telemetry into the signed attestation.
 	LappiFirstPassStatus string `json:"lappi_first_pass_status,omitempty" contract:"enum=passed|escalated|skipped|not_run"`
 	LappiFirstPassSHA256 string `json:"lappi_first_pass_sha256,omitempty"`
+	// ReviewKind is the result's review_kind, set only when reviewer personas
+	// did not read the change, so a relay cannot pass a review no model took
+	// part in off as one that did.
+	ReviewKind PRReviewKind `json:"review_kind,omitempty" contract:"enum=lappi_triage|deterministic"`
+	// PriorRecordSignature, ChainDepth and CarriedFindings are set only on a
+	// complete chained review: one whose files_skipped were read in full by the
+	// earlier review whose record has that signature, and are the same now. The
+	// depth counts the reviews it rests on, and the findings are the open ones
+	// that came with them.
+	PriorRecordSignature string `json:"prior_record_signature,omitempty"`
+	ChainDepth           int    `json:"chain_depth,omitempty"`
+	CarriedFindings      int    `json:"carried_findings,omitempty"`
 	KeyID                string `json:"key_id"`
 	Signature            string `json:"signature"`
 }

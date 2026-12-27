@@ -88,7 +88,8 @@ type AgentView struct {
 	// live countdowns.
 	scheduledState string
 	scheduledUntil time.Time
-	// now supplies the current time; nil defaults to time.Now.
+	// now supplies the current time, the app's once the view is registered with
+	// one; nil is the wall clock.
 	now func() time.Time
 	// err is the last turn error, shown until the next turn starts.
 	err string
@@ -144,10 +145,10 @@ func (v *AgentView) applyHeld() {
 const compactionWaitGrace = 120 * time.Second
 
 func (v *AgentView) clock() time.Time {
-	if v != nil && v.now != nil {
-		return v.now()
+	if v == nil {
+		return clockOr(nil)
 	}
-	return time.Now()
+	return clockOr(v.now)
 }
 
 func (v *AgentView) clearWait() {
@@ -294,7 +295,7 @@ func (v *AgentView) Apply(ev ui.Event) {
 	if ev.Kind.WireOnly() {
 		if ev.Kind == ui.KindDiagnostic && (ev.Type == "context/tool_result_compacted" || ev.Type == "context/overflow") {
 			v.phase = phaseCompacting
-			v.lastActivity = time.Now()
+			v.lastActivity = v.clock()
 			if v.firstActivity.IsZero() {
 				v.firstActivity = v.lastActivity
 			}
@@ -567,7 +568,7 @@ func (v *AgentView) retireWithdrawn() {
 // noteWithdrawn records in the transcript that a card was retired unanswered.
 func (v *AgentView) noteWithdrawn(c *ApprovalCard) {
 	v.Apply(ui.Event{
-		Kind: ui.KindApprovalDone, At: time.Now().UTC(),
+		Kind: ui.KindApprovalDone, At: v.clock().UTC(),
 		ApprovalID: c.Request.ID, Rule: c.Request.Rule,
 		Path: c.Request.Path, Subject: c.Request.Subject,
 		Text: withdrawnText,
@@ -619,7 +620,7 @@ func (v *AgentView) DenyAllApprovals(reason string) []Effect {
 		if c.unanswered != nil {
 			// The daemon holds this one. Closing a tab is not an answer to it.
 			v.Apply(ui.Event{
-				Kind: ui.KindApprovalDone, At: time.Now().UTC(),
+				Kind: ui.KindApprovalDone, At: v.clock().UTC(),
 				ApprovalID: c.Request.ID, Rule: c.Request.Rule,
 				Path: c.Request.Path, Subject: c.Request.Subject,
 				Text: leftParkedText,
@@ -629,7 +630,7 @@ func (v *AgentView) DenyAllApprovals(reason string) []Effect {
 		}
 		decision := ui.Decision{Allow: false, Reason: reason}
 		v.Apply(ui.Event{
-			Kind: ui.KindApprovalDone, At: time.Now().UTC(),
+			Kind: ui.KindApprovalDone, At: v.clock().UTC(),
 			ApprovalID: c.Request.ID, Rule: c.Request.Rule,
 			Path: c.Request.Path, Subject: c.Request.Subject,
 			Text: decisionText(decision),
@@ -753,7 +754,7 @@ func (v *AgentView) Queued() []string {
 // EscapePressed implements the double-Escape rule and reports whether this
 // press was the second of a pair.
 func (v *AgentView) EscapePressed(window time.Duration) bool {
-	now := time.Now()
+	now := v.clock()
 	double := !v.lastEscape.IsZero() && now.Sub(v.lastEscape) < window
 	v.lastEscape = now
 	if double {

@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Security, Linux only: in a benchmark run started by root, a model's shell command or solution could unmount the mask over the hidden tests and read them, make the host writable, change the kernel settings under /proc/sys and reach host services such as systemd through their sockets in /run. Such a run now keeps only the capabilities for working on files, those settings are read-only and /run is empty. The start-up containment check tries to take the masks off and refuses to run if it can. Runs started by any other user are unchanged: they could not remove the masks, but they can still reach that user's own services under /run/user."
+}

@@ -924,3 +924,20 @@ exit 1
 		t.Fatalf("expected --path flags in devmap dead invocation, got:\n%s", logged)
 	}
 }
+
+// The text belongs to the pinned DevCouncil, so it is taken from there: a pin
+// that rewords it fails here instead of silently never building an index.
+func TestIsIndexNotReadyMatchesTheReadinessCheck(t *testing.T) {
+	err := ValidateStatus(&devmap.Status{HostContractVersion: devmap.HostContractVersion, SchemaRelation: "missing"}, string(QueryBlast))
+	if !IsIndexNotReady(err) {
+		t.Fatalf("a missing index reads as something else: %v", err)
+	}
+	if !IsIndexNotReady(fmt.Errorf("blast: %w", err)) {
+		t.Fatal("a wrapped readiness error is not recognised")
+	}
+	for _, other := range []error{nil, errors.New("devmap index changed during blast"), errors.New("devmap: signal: killed")} {
+		if IsIndexNotReady(other) {
+			t.Fatalf("%v reads as a missing index", other)
+		}
+	}
+}

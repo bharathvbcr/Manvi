@@ -14,7 +14,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
 )
 
-// spawnDetachedServeDaemon launches `manvi serve --listen <socketPath>` in its
+// spawnDetachedServeDaemon launches `manvi serve` with daemonServeArgs in its
 // own session (Setsid: true) so the terminal closing does not reach it, and
 // notes its pid so the exit sweep does not either: it outlives the TUI. exe is the
 // binary to start, or "" for this one. Its stderr goes to logPath, emptied first,
@@ -37,7 +37,7 @@ func spawnDetachedServeDaemon(ctx context.Context, exe, socketPath, logPath stri
 	}
 	defer func() { _ = devNull.Close() }()
 
-	cmd := exec.CommandContext(context.WithoutCancel(ctx), exe, "serve", "--listen", socketPath) //nolint:gosec // spawns the current manvi executable with validated local socket path
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), exe, daemonServeArgs(socketPath)...) //nolint:gosec // spawns the current manvi executable with validated local socket path
 	cmd.Env = childenv.Inherit()
 	cmd.Stdin = devNull
 	cmd.Stdout = devNull

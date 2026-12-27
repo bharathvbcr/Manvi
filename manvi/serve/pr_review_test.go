@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -190,6 +191,8 @@ func startFakeBedrockStopping(t *testing.T, stop func(callIdx int) string, respo
 type fakeAutoFixChecker struct {
 	verdict string
 	called  bool
+	// patchAsked is set by runAutoFixScenario when the model is asked for a patch.
+	patchAsked atomic.Bool
 }
 
 func (f *fakeAutoFixChecker) VerifyPaths(_ context.Context, _ []string, _ string, _ devcouncil.Baseline) devcouncil.PathReport {
@@ -416,7 +419,7 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 			NewVerifier: func(_, _, _ string) (devcouncil.PathChecker, error) {
 				return checker, nil
 			},
-			Devmap: func(string) DevmapClient { return &fakeDevmap{} },
+			Devmap: func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 		},
 	}
 
@@ -471,7 +474,7 @@ func TestPRReviewOptInAutoFixVerifiedAndSkipsFork(t *testing.T) {
 	}
 }
 
-func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, patchReply string, allowPaths []string, configureVerifier bool) (PRReviewResult, *fakeAutoFixChecker) {
+func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, patchReply string, allowPaths []string, configureVerifier bool, tweaks ...func(*PRReviewDeps, *PRReviewParams)) (PRReviewResult, *fakeAutoFixChecker) {
 	t.Helper()
 	checker := &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}
 	// A finding becomes an auto-fix target only once it is anchored, and it
@@ -498,6 +501,7 @@ func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, pa
 		if idx < 2 {
 			return `{"summary":"Found bug","findings":[` + string(finding) + `]}`
 		}
+		checker.patchAsked.Store(true)
 		return patchReply
 	})
 	deps := PRReviewDeps{
@@ -505,15 +509,14 @@ func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, pa
 			return fakeBedrockProvider(srv)
 		},
 		AllowBuiltinRedaction: true,
-		Devmap:                func(string) DevmapClient { return &fakeDevmap{} },
+		Devmap:                func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 	}
 	if configureVerifier {
 		deps.NewVerifier = func(_, _, _ string) (devcouncil.PathChecker, error) {
 			return checker, nil
 		}
 	}
-	mod := &PRReviewModule{Deps: deps}
-	paramsRaw, err := json.Marshal(PRReviewParams{
+	params := PRReviewParams{
 		CheckoutPath:   repoDir,
 		BaseSHA:        baseSHA,
 		HeadSHA:        headSHA,
@@ -524,7 +527,12 @@ func runAutoFixScenario(t *testing.T, repoDir, baseSHA, headSHA, findingPath, pa
 			IsFork:     false,
 			AllowPaths: allowPaths,
 		},
-	})
+	}
+	for _, tweak := range tweaks {
+		tweak(&deps, &params)
+	}
+	mod := &PRReviewModule{Deps: deps}
+	paramsRaw, err := json.Marshal(params)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1229,7 +1237,7 @@ func TestPRReviewFindingQuotingARedactedLineStillAnchors(t *testing.T) {
 			return fakeBedrockProvider(srv)
 		},
 		AllowBuiltinRedaction: true,
-		Devmap:                func(string) DevmapClient { return &fakeDevmap{} },
+		Devmap:                func(context.Context, string) DevmapClient { return &fakeDevmap{} },
 	}}
 	paramsRaw, err := json.Marshal(PRReviewParams{CheckoutPath: repoDir, BaseSHA: baseSHA, HeadSHA: head,
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},

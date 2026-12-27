@@ -646,7 +646,7 @@ func TestTaskToolsOfferedFollowsTheProfileNotTheFlag(t *testing.T) {
 // again — and that profile is owned by another package, which is precisely why
 // the prompt must not restate it.
 func TestTheRealCoreProfileStillOffersTheTaskTools(t *testing.T) {
-	_, pipeline, err := nativeToolsWith(newTestRegistry(t), nil)
+	_, pipeline, err := nativeToolsWith(context.Background(), newTestRegistry(t), nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}

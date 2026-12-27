@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` gives every agent the same start: the task files are committed to a git repository first, Claude Code may edit files and run commands on a local endpoint, and OpenCode and Pi are told the context size. Aider had no committed files and so was shown none of the code, and Claude Code would have been refused every edit. Earlier results for both are too low."
+}

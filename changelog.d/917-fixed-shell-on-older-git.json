@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Shell commands run again on git before 2.46, such as the 2.43 in Ubuntu 24.04. The check that watches refs read an unanswered question about the ref format as an unknown format and refused every command."
+}

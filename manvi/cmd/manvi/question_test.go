@@ -36,7 +36,7 @@ func (a *answeringApprover) Approve(ctx context.Context, req ui.Request) (ui.Dec
 // that a surface built with an approver attached reaches that approver.
 func TestTheAttendedToolSurfacePutsQuestionsToTheOperator(t *testing.T) {
 	ap := &answeringApprover{}
-	_, pipeline, err := nativeToolsWith(newTestRegistry(t), ap)
+	_, pipeline, err := nativeToolsWith(context.Background(), newTestRegistry(t), ap)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -86,7 +86,7 @@ func TestAnUnattendedToolSurfaceAttachesNoAsker(t *testing.T) {
 		t.Fatal("a nil approver produced a non-nil asker; every question would then be refused")
 	}
 
-	_, pipeline, err := nativeToolsWith(newTestRegistry(t), nil)
+	_, pipeline, err := nativeToolsWith(context.Background(), newTestRegistry(t), nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}

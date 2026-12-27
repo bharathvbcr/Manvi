@@ -13,6 +13,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 	"github.com/bharathvbcr/Manvi/manvi/childenv"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 )
 
 // gitWaitDelay bounds how long a cancelled or finished git is waited for once
@@ -45,17 +46,25 @@ const gitWaitDelay = 2 * time.Second
 // The childenv allowlist keeps provider keys out of their environment. The same
 // two settings are carried by bootstrap's git and, for the shell, by gitSpec.
 func runGit(ctx context.Context, dir string, limit int, args ...string) (out []byte, truncated bool, err error) {
-	// #nosec G204 -- the binary is the literal "git"; every caller places a
-	// request-supplied revision behind --end-of-options or verifies it first.
-	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-pager", "-c", "core.quotepath=false", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)...)
+	// Named once: a call with no subcommand must fail, not panic while
+	// reporting that it did.
+	what := "git"
+	if len(args) > 0 {
+		what += " " + args[0]
+	}
+	// Built, not inherited: a hook or filter in the repository runs with it.
+	// Every caller places a request-supplied revision behind --end-of-options or
+	// verifies it first.
+	cmd, err := hostprogram.Git(ctx, dir, childenv.Git("GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"),
+		append([]string{"--no-pager", "-c", "core.quotepath=false", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false"}, args...)...)
+	if err != nil {
+		return nil, false, fmt.Errorf("%s: %w", what, err)
+	}
 	// Its own process group, so cancelling kills the clean filters and other
 	// programs git started as well as git: killing git alone left a filter
 	// holding a pipe, and the call waiting on it past every deadline.
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = gitWaitDelay
-	cmd.Dir = dir
-	// Built, not inherited: a hook or filter in the repository runs with it.
-	cmd.Env = childenv.Git("GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	var stderr bytes.Buffer
 	cmd.Stderr = &limitedWriter{w: &stderr, left: 4096}
 	pipe, err := cmd.StdoutPipe()
@@ -89,7 +98,7 @@ func runGit(ctx context.Context, dir string, limit int, args ...string) (out []b
 	case readErr != nil:
 		return nil, false, readErr
 	case waitErr != nil && !truncated:
-		return nil, false, fmt.Errorf("git %s: %w: %s", args[0], waitErr, strings.TrimSpace(stderr.String()))
+		return nil, false, fmt.Errorf("%s: %w: %s", what, waitErr, strings.TrimSpace(stderr.String()))
 	}
 	return out, truncated, nil
 }
@@ -139,10 +148,12 @@ func applyGitPatch(ctx context.Context, wtDir, patchDiff string, includePaths []
 		args = append(args, "--include="+p)
 	}
 	args = append(args, "-")
-	// #nosec G204 -- the binary is the literal "git"; includePaths are pre-validated repo-relative paths and the patch is stdin data.
-	cmd := exec.CommandContext(ctx, "git", args...)
-	cmd.Dir = wtDir
-	cmd.Env = childenv.Git("GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
+	// includePaths are pre-validated repo-relative paths and the patch is stdin data.
+	cmd, err := hostprogram.Git(ctx, wtDir,
+		childenv.Git("GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"), args...)
+	if err != nil {
+		return fmt.Errorf("git apply: %w", err)
+	}
 	cmd.Stdin = strings.NewReader(patchDiff)
 	var stderr bytes.Buffer
 	cmd.Stderr = &limitedWriter{w: &stderr, left: 4096}

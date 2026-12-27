@@ -46,6 +46,8 @@ import (
 // not model provider credentials but must still never reach a child process.
 var harnessSecretEnv = []string{
 	"MANVI_PR_REVIEW_SIGNING_KEY_FILE",
+	"MANVI_REPO_CACHE_WORKER_SECRET",
+	"MANVI_RELAY_WORKER_SECRET",
 	"MANVI_CRED_BROKER_SOCKET",
 	"MANVI_CRED_BROKER_FD",
 	"MANVI_CRED_BROKER_TOKEN",

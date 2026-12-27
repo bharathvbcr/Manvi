@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
@@ -27,13 +26,13 @@ func TestVersionProbeCarriesHooksPathAndFSMonitor(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir)
-	// The probe runs once per process; reset it so this test spawns the stub
+	// An answer is kept per git program; reset it so this test spawns the stub
 	// regardless of test order or -count, and leave it reset for the next one.
-	resetProbe := func() { relativePathsOnce, relativePathsOK = sync.Once{}, false }
+	resetProbe := relativePaths.Clear
 	resetProbe()
 	t.Cleanup(resetProbe)
 
-	if !SupportsRelativeWorktreePaths(t.Context()) {
+	if !SupportsRelativeWorktreePaths(t.Context(), t.TempDir()) {
 		t.Fatal("SupportsRelativeWorktreePaths = false for a stub reporting git 2.50.0")
 	}
 	raw, err := os.ReadFile(argsFile)

@@ -145,11 +145,11 @@ type prContextView struct {
 
 // prContextBlaster resolves the extended-query client for root, or says why
 // there is none.
-func (m *PRReviewModule) prContextBlaster(root string) (prReviewBlaster, string) {
+func (m *PRReviewModule) prContextBlaster(ctx context.Context, root string) (prReviewBlaster, string) {
 	if m.Deps.Devmap == nil {
 		return nil, "no DevMap client is configured for this host"
 	}
-	client := m.Deps.Devmap(root)
+	client := m.Deps.Devmap(ctx, root)
 	b, ok := client.(prReviewBlaster)
 	if client == nil || !ok {
 		return nil, "the DevMap client cannot run extended queries"
@@ -175,27 +175,36 @@ func (m *PRReviewModule) buildPRContext(ctx context.Context, root, headSHA strin
 		skip(status, "DevMap blast was not used for this review ("+scope.Impact.report.Status+"), so the index is not known to describe the reviewed head")
 		return v
 	}
-	blaster, why := m.prContextBlaster(root)
+	blaster, why := m.prContextBlaster(ctx, root)
 	if blaster == nil {
 		skip(PRDevMapImpactNotConfigured, why)
 		return v
 	}
-	v.report.Clones, v.clones = m.prClones(ctx, blaster, root, headSHA, scope)
-	v.report.Skeletons, v.skeletons = prSkeletons(ctx, blaster, scope.Impact.index, scope.FilesOmitted)
-	if m.Deps.Devmap != nil {
-		if client := m.Deps.Devmap(root); client != nil {
-			tracesPart, traces := prTraces(ctx, client, scope)
-			v.report.Traces = &tracesPart
-			v.traces = traces
-
-			deadPart, dead := prDead(ctx, client, scope)
-			v.report.Dead = &deadPart
-			v.dead = dead
-		}
+	// Every part reads the scope and writes its own fields, so they are asked
+	// for together. The client is shared: reviewers' tools already call it from
+	// several goroutines, and a warm DevMap session answers by request id.
+	parts := []func(){
+		func() { v.report.Clones, v.clones = m.prClones(ctx, blaster, root, headSHA, scope) },
+		func() {
+			v.report.Skeletons, v.skeletons = prSkeletons(ctx, blaster, scope.Impact.index, scope.FilesOmitted)
+		},
+		func() {
+			part, suspects := prSuspects(ctx, blaster, root, scope)
+			v.report.Suspects, v.suspects = &part, suspects
+		},
 	}
-	suspectsPart, suspects := prSuspects(ctx, blaster, root, scope)
-	v.report.Suspects = &suspectsPart
-	v.suspects = suspects
+	if client := m.Deps.Devmap(ctx, root); client != nil {
+		parts = append(parts,
+			func() {
+				part, traces := prTraces(ctx, client, scope)
+				v.report.Traces, v.traces = &part, traces
+			},
+			func() {
+				part, dead := prDead(ctx, client, scope)
+				v.report.Dead, v.dead = &part, dead
+			})
+	}
+	runPRContextParts(maxPRContextQueries, parts...)
 	return v
 }
 
@@ -438,6 +447,9 @@ func prSkeletons(ctx context.Context, b prReviewBlaster, want *mapclient.Status,
 	part := PRDevMapContextPart{Status: PRDevMapImpactUsed, Files: len(files)}
 	if len(files) == 0 {
 		part.Reason = "every reviewable file was shown in full"
+		if slices.ContainsFunc(omitted, func(o PRFileOmission) bool { return o.Reason == PROmitGenerated }) {
+			part.Reason = "only files marked generated were left out, and those are not outlined"
+		}
 		return part, nil
 	}
 	var out []prSkeleton

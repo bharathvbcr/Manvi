@@ -1,0 +1,15 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "The serve contract gains optional `review_kind` on the `work.review.pr` result and its attestation, optional `source` on an inline comment, the omission reason `generated`, an optional `verify_findings` parameter and an optional `finding_verification` result, an optional `prior_review` parameter and an optional `review_chain` result, and optional `prior_record_signature`, `chain_depth` and `carried_findings` on the attestation. Every change is an addition. The contract digest changes; the shared-contracts package stays at the unreleased 1.2.0.",
+  "migration_steps": [
+    "Hosts that keep a copy of the serve contract, or compare its digest: take shared-contracts from the same Manvi version.",
+    "Hosts that check `files_omitted` reasons against a fixed list: accept `generated`, and treat the file as not read.",
+    "Hosts that verify the attestation in their own code: include `review_kind`, `prior_record_signature`, `chain_depth` and `carried_findings` in the signed bytes when they are present.",
+    "Hosts that treat every attestation with `incremental_from_sha` as partial: one that also has `chain_depth` rests on the signed review of that commit. Treating it as partial stays safe.",
+    "Hosts that send `prior_review`: send the three parts as the earlier result gave them, from the same Manvi version. A member this version does not know is a bad request, as for any other parameter."
+  ]
+}

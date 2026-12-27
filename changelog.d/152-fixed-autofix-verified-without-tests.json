@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "waylode",
+    "jarvis",
+    "serve"
+  ],
+  "summary": "`work.review.pr` no longer reports an auto-fix as `verified` when `run_affected_tests` was requested and no affected test could run on it. If DevMap names no test, gives no answer or could not read the change, `auto_fix` now has `verified: false`, `verify_summary: \"affected_tests:not_run\"` and the reason in `skipped_reason`, and the model is not asked for a patch. Requests that leave `run_affected_tests` out are unchanged."
+}

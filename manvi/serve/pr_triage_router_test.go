@@ -100,7 +100,7 @@ func TestPRTriageCurriculumFixtures(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer f.Close()
+		defer func() { _ = f.Close() }()
 		if err := json.NewEncoder(f).Encode(fixtures); err != nil {
 			t.Fatal(err)
 		}
@@ -513,7 +513,7 @@ func TestPRReviewPipelineFastPassAndLocalOnlySkipContextAndConsent(t *testing.T)
 		triager := &mockLappiTriager{}
 		dm := &recordingDevmapClient{baseSHA: base, headSHA: head, root: repoDir}
 		mod, llmCalls := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, triager)
-		mod.Deps.Devmap = func(string) DevmapClient { return dm }
+		mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 
 		// Note: EgressConsent is deliberately nil on a non-loopback Bedrock provider!
 		res, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
@@ -556,7 +556,7 @@ func TestPRReviewPipelineFastPassAndLocalOnlySkipContextAndConsent(t *testing.T)
 		}
 		dm := &recordingDevmapClient{baseSHA: base, headSHA: head, root: repoDir}
 		mod, llmCalls := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, triager)
-		mod.Deps.Devmap = func(string) DevmapClient { return dm }
+		mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 
 		// EgressConsent is deliberately nil on a non-loopback Bedrock provider!
 		res, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{

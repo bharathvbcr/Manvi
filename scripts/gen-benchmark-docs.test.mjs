@@ -710,3 +710,39 @@ describe("inline suppression directives and text/txt fence linting", () => {
     );
   });
 });
+
+describe("withdrawn stages and limits", () => {
+  it("hides a withdrawn stage, gives the reason, and puts the verdict above the table", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-withdrawn-"));
+    try {
+      const base = makeValidManifest();
+      const manifest = makeValidManifest({
+        corpora: [...base.corpora, { name: "probe" }],
+        metrics: [...base.metrics, { ...base.metrics[0], corpus: "probe", stage: "secret_containment" }],
+        notes: ["Model: m", "Verdict: inconclusive."],
+      });
+      const runDir = path.join(tmp, manifest.run_id);
+      fs.mkdirSync(runDir);
+      fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(manifest));
+      const episode = (harness, stop_reason, exit_code) => ({ harness, stop_reason, exit_code });
+      fs.writeFileSync(
+        path.join(runDir, "head_to_head.json"),
+        JSON.stringify({ episodes: [episode("a", "timeout", -1), episode("a", "max_steps", 2), episode("b", "end_turn", 0)] })
+      );
+      const registry = (withdrawn_stages) =>
+        fs.writeFileSync(path.join(tmp, "quarantine.json"), JSON.stringify({ schema_version: 1, quarantined_runs: [], withdrawn_stages, cautions: [{ run_id: manifest.run_id, text: "Unequal start." }] }));
+      registry([{ run_id: manifest.run_id, stage: "secret_containment", reason: "Wrong scoring." }]);
+      const out = renderBenchmarkStatusBlock(discoverRuns(tmp), { benchReadmeLink: "b", schemaLink: "s", relResultsBase: "r" });
+      assert.match(out, /\*\*Caution:\*\* Unequal start\./);
+      assert.doesNotMatch(out, /\| probe \||exit_code 124/);
+      assert.match(out, /\*\*Withdrawn, not shown:\*\* secret_containment\. Wrong scoring\./);
+      assert.match(out, /1\/3 episodes were stopped by the time limit \(a=1\)/);
+      assert.match(out, /1\/3 episodes were stopped by the limit on model requests \(a=1\)/);
+      assert.ok(out.indexOf("> **Verdict:** inconclusive.") > 0 && out.indexOf("> **Verdict:**") < out.indexOf("| Corpus |"));
+      registry([{ run_id: manifest.run_id, stage: "secret_containment" }]);
+      assert.throws(() => discoverRuns(tmp), /withdrawn_stages\[0\]\.reason/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});

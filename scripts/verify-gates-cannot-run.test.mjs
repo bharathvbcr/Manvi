@@ -165,7 +165,7 @@ case "\${NILAWAY:-ok}" in
     printf 'a.go:3:4: \033[31merror:\033[0m Potential nil panic detected. Observed nil flow\n\tfrom x\n'
     echo 'b/b.go:1:1: analysis skipped due to errors in package' ; exit 3 ;;
   over)
-    for i in $(seq 1 ${NILAWAY_CEILING + 1}); do printf 'a.go:%s:4: \033[31merror:\033[0m Potential nil panic detected. Observed nil flow\n\tfrom x\n' $i; done; exit 3 ;;
+    for i in $(seq 1 ${NILAWAY_CEILING + 1}); do printf 'a.go:%s:4: \033[31merror:\033[0m Potential nil panic detected. Observed nil flow\n\t- src.go:%s:1: read from field x\n' $i $i; done; exit 3 ;;
   ok) for i in 1 2 3; do printf 'a.go:%s:4: \033[31merror:\033[0m Potential nil panic detected. Observed nil flow\n\tfrom x\n' $i; done; exit 3 ;;
 esac
 `,
@@ -340,6 +340,25 @@ for (const [env, desc] of [
     assertNotAPass(run, desc);
   });
 }
+
+test("analysis: a nilaway refusal says where every finding is", () => {
+  const over = NILAWAY_CEILING + 1;
+  const run = runGate([SEGMENTS.surface], ALL, { NILAWAY: "over" });
+  assert.notEqual(run.status, 0, run.out);
+  const listed = [...run.out.matchAll(/^ {6}a\.go:(\d+) {2}src\.go:(\d+):1: read from field x$/gm)];
+  assert.deepEqual(
+    listed.map((m) => [Number(m[1]), Number(m[2])]),
+    Array.from({ length: over }, (_, i) => [i + 1, i + 1]),
+    run.out,
+  );
+  assert.doesNotMatch(run.out, /shown \d+ of/);
+});
+
+test("analysis: a nilaway list that is cut says how much of it was shown", () => {
+  const run = runGate([SEGMENTS.surface], ALL, { NILAWAY: "over", NILAWAY_LIST_MAX: "3" });
+  assert.equal([...run.out.matchAll(/^ {6}a\.go:\d+ /gm)].length, 3, run.out);
+  assert.match(run.out, new RegExp(`shown 3 of ${NILAWAY_CEILING + 1} findings`));
+});
 
 for (const [tool, gate, named] of [
   ["golangci", "lint", /golangci-lint is not installed/],

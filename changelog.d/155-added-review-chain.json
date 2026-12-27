@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "`manvi review --prior-review FILE` (`prior_review` on `work.review.pr`, `prior-review` on the GitHub Action) builds on an earlier signed review of the same pull request. Files it read in full that have not changed since are not read again, every other file is shown whole from the merge base, and the findings it left open are carried into the new record. Such a review can answer `no_concerns_found`, which one given only `last_reviewed_sha` never does. A prior review that cannot be relied on, or a file changed since that the pull request no longer names, leaves nothing to the earlier one, and `review_chain.fallback_reason` says why. That is a full review only when reviewers run; if they do not, the review says a full one is still to come and asks for a person. It is off by default and needs a persistent signing key and `dcredact`. See `docs/PR_REVIEW_ACTION.md` for what it cannot see."
+}

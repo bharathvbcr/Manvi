@@ -551,7 +551,7 @@ func TestCLIMCPCallToolSkipsPreflightForStaticManifest(t *testing.T) {
 		t.Fatal(err)
 	}
 	native, err := devcouncil.New(devcouncil.Deps{
-		Store: storeClient(),
+		Store: storeClient(context.Background()),
 		Gate:  g,
 		Root:  root,
 		MCP:   mgr,
@@ -611,7 +611,7 @@ func TestDirectCallToolDoesNotPreflightForLongLivedSessions(t *testing.T) {
 		flags.MCPConfig:      fx.configPath,
 		flags.HarnessPosture: "yolo",
 	})
-	_, pipeline, err := nativeTools(reg)
+	_, pipeline, err := nativeTools(context.Background(), reg)
 	if err != nil {
 		t.Fatalf("nativeTools: %v", err)
 	}

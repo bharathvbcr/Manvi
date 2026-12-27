@@ -75,6 +75,9 @@ jobs:
       CGO_ENABLED: "0"
       LOCAL_PROBE_CTX: "16384"
       AIDER_CHAT_VERSION: "0.86.1"
+      # aider-chat 0.86.1 declares Requires-Python >=3.10,<3.13; the runner
+      # image's own python3 is newer than that.
+      AIDER_PYTHON_VERSION: "3.12"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,6 +107,19 @@ jobs:
           key: bench-nightly-go-${{ runner.os }}-${{ hashFiles('manvi/go.mod', 'manvi/go.sum') }}
           restore-keys: bench-nightly-go-${{ runner.os }}-
 
+      # The manvi harness plans and leases each task in a dcstore it runs by name.
+      # Built from the ../DevCouncil checkout fetch-modules.sh left at the pin,
+      # into a target dir outside that checkout.
+      - name: Build pinned dcstore
+        run: |
+          . scripts/tool-versions.env
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          (cd ../DevCouncil/rust && cargo "+$RUST_TOOLCHAIN" build --locked -p dc-store --bin dcstore --target-dir "$RUNNER_TEMP/dcstore-target")
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/dcstore-target/debug/dcstore" "$RUNNER_TEMP/bin/dcstore"
+          "$RUNNER_TEMP/bin/dcstore" --version
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
       - name: Sandbox tools and pinned aider-chat
         run: |
           if ! command -v bwrap >/dev/null 2>&1; then
@@ -113,7 +129,20 @@ jobs:
           if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-          python3 -m venv "$RUNNER_TEMP/aider-venv"
+          # The image ships this interpreter in its tool cache, so no setup action
+          # is needed. A missing one is an error, never a fallback to python3.
+          aider_python=""
+          for candidate in "$RUNNER_TOOL_CACHE/Python/$AIDER_PYTHON_VERSION".*/x64/bin/python3; do
+            if [ -x "$candidate" ]; then
+              aider_python="$candidate"
+            fi
+          done
+          if [ -z "$aider_python" ]; then
+            echo "no Python $AIDER_PYTHON_VERSION in $RUNNER_TOOL_CACHE; aider-chat $AIDER_CHAT_VERSION needs one" >&2
+            exit 1
+          fi
+          "$aider_python" --version
+          "$aider_python" -m venv "$RUNNER_TEMP/aider-venv"
           "$RUNNER_TEMP/aider-venv/bin/pip" install --no-cache-dir "aider-chat==$AIDER_CHAT_VERSION"
           "$RUNNER_TEMP/aider-venv/bin/aider" --version
           echo "MANVIBENCH_AIDER_BIN=$RUNNER_TEMP/aider-venv/bin/aider" >> "$GITHUB_ENV"
@@ -269,6 +298,19 @@ jobs:
             ${{ steps.go.outputs.mod }}
           key: bench-nightly-go-${{ runner.os }}-${{ hashFiles('manvi/go.mod', 'manvi/go.sum') }}
           restore-keys: bench-nightly-go-${{ runner.os }}-
+
+      # The manvi harness plans and leases each task in a dcstore it runs by name.
+      # Built from the ../DevCouncil checkout fetch-modules.sh left at the pin,
+      # into a target dir outside that checkout.
+      - name: Build pinned dcstore
+        run: |
+          . scripts/tool-versions.env
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          (cd ../DevCouncil/rust && cargo "+$RUST_TOOLCHAIN" build --locked -p dc-store --bin dcstore --target-dir "$RUNNER_TEMP/dcstore-target")
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/dcstore-target/debug/dcstore" "$RUNNER_TEMP/bin/dcstore"
+          "$RUNNER_TEMP/bin/dcstore" --version
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Install bubblewrap
         run: |

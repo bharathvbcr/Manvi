@@ -52,11 +52,13 @@ func enhancementCallErr(client *store.Client, method, input string) error {
 	return err
 }
 
+// enhancementWait allows what the store itself allows: a worker saves its outcome
+// before it is done, and one store call has taken over 5 s on a Windows runner.
 func enhancementWait(t *testing.T, done <-chan struct{}) {
 	t.Helper()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(2 * storeguard.CallTimeout):
 		t.Fatal("worker did not acknowledge completion")
 	}
 }

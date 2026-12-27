@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -777,6 +778,9 @@ type ScheduleModule struct {
 
 // Configure implements Module.
 func (m ScheduleModule) Configure(r *Router) error {
+	if m.Runner == nil {
+		return refuseSchedules(r)
+	}
 	if err := RegisterTyped[SessionScheduleCreateParams, SessionScheduleResult](r, OpSessionScheduleCreate, func(ctx context.Context, p SessionScheduleCreateParams) (SessionScheduleResult, *Error) {
 		sched, e := m.Runner.Create(ctx, p)
 		if e != nil {
@@ -808,4 +812,27 @@ func (m ScheduleModule) Configure(r *Router) error {
 	return RegisterTyped[SessionApprovalsDecideParams, SessionApprovalsDecideResult](r, OpSessionApprovalsDecide, func(_ context.Context, p SessionApprovalsDecideParams) (SessionApprovalsDecideResult, *Error) {
 		return m.Runner.DecideApproval(p)
 	})
+}
+
+// schedulesNotOffered is the answer of a server that runs no scheduled sessions.
+func schedulesNotOffered() *Error {
+	return &Error{Code: ErrUnavailable, Message: "this manvi serve does not run scheduled sessions: a server started without --schedules " +
+		"does not offer them. A schedule already saved is kept and runs once a server started with --schedules serves its project: " +
+		"end this manvi serve process, then start `manvi serve --listen <socket> --schedules` in the project directory"}
+}
+
+// refuseSchedules registers the schedule and approval operations of such a
+// server. Their parameters are not read: the answer does not depend on them.
+func refuseSchedules(r *Router) error {
+	for _, op := range []string{
+		OpSessionScheduleCreate, OpSessionScheduleList, OpSessionScheduleCancel,
+		OpSessionApprovalsList, OpSessionApprovalsDecide,
+	} {
+		if err := r.Register(op, func(context.Context, json.RawMessage) (any, *Error) {
+			return nil, schedulesNotOffered()
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

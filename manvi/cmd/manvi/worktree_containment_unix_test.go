@@ -155,7 +155,7 @@ func TestWorktreeChildMCPRunsAtWorktreeRootAndClosesOnExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	native, pipeline, err := nativeTools(flagReg)
+	native, pipeline, err := nativeTools(context.Background(), flagReg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -235,7 +235,7 @@ func TestWorktreeChildMCPRunsAtWorktreeRootAndClosesOnExit(t *testing.T) {
 	if err := disabledReg.Set(flags.Human, flags.MCPEnabled, "false"); err != nil {
 		t.Fatal(err)
 	}
-	disNative, disPipeline, err := nativeTools(disabledReg)
+	disNative, disPipeline, err := nativeTools(context.Background(), disabledReg)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -78,6 +78,7 @@ func TestPeerDriverCapabilityProbePassAndFailClosed(t *testing.T) {
 		goodHelp     string
 		badHelp      string
 		missingToken string
+		noVersion    bool
 	}{
 		{
 			name:         "aider",
@@ -107,24 +108,31 @@ func TestPeerDriverCapabilityProbePassAndFailClosed(t *testing.T) {
 			name:         "openhands",
 			versionOut:   "openhands 0.41.0",
 			helpMatch:    `[ "$1" = "--help" ]`,
-			goodHelp:     "Usage: openhands [options]\n  --headless\n  --task <prompt>\n",
-			badHelp:      "Usage: openhands [options]\n  --headless\n",
+			goodHelp:     "Usage: openhands [options]\n  --headless\n  --override-with-envs\n  --task <prompt>\n",
+			badHelp:      "Usage: openhands [options]\n  --headless\n  --override-with-envs\n",
 			missingToken: "--task",
 		},
 		{
+			// What 1.1.0 does: --version is a usage error, its version heads the help
+			// output, and the help names no api_base or problem_statement.text.
 			name:         "swe-agent",
-			versionOut:   "sweagent 1.1.0",
+			versionOut:   "INFO This is SWE-agent version 1.1.0",
+			noVersion:    true,
 			helpMatch:    `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			goodHelp:     "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n  --env.repo.path <dir>\n",
-			badHelp:      "Usage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n",
+			goodHelp:     "INFO This is SWE-agent version 1.1.0\nsweagent run --config config/default.yaml --agent.model.name \"gpt-4o\" \\\n    --env.deployment.type=modal --env.repo.path /path/to/repo \\\n    --problem_statement.path=/path/to/problem_statement.md\n",
+			badHelp:      "INFO This is SWE-agent version 1.1.0\nUsage: sweagent run [options]\n  --agent.model.name <id>\n  --agent.model.api_base <url>\n  --problem_statement.text <prompt>\n",
 			missingToken: "--env.repo.path",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			versionCase := "if [ \"$1\" = \"--version\" ]; then echo '" + tc.versionOut + "'; exit 0; fi\n"
+			if tc.noVersion {
+				versionCase = "if [ \"$1\" = \"--version\" ]; then echo 'usage: ' >&2; exit 2; fi\n"
+			}
 			goodBin := writeScript(t, tc.name+"-good",
-				"if [ \"$1\" = \"--version\" ]; then echo '"+tc.versionOut+"'; exit 0; fi\n"+
+				versionCase+
 					"if "+tc.helpMatch+"; then printf '%s' '"+tc.goodHelp+"'; exit 0; fi\n"+
 					"exit 2\n")
 			drv, err := ResolveDriver(tc.name, DriverFactoryConfig{Binaries: map[string]string{tc.name: goodBin}})
@@ -140,7 +148,7 @@ func TestPeerDriverCapabilityProbePassAndFailClosed(t *testing.T) {
 			}
 
 			badBin := writeScript(t, tc.name+"-bad",
-				"if [ \"$1\" = \"--version\" ]; then echo '"+tc.versionOut+"'; exit 0; fi\n"+
+				versionCase+
 					"if "+tc.helpMatch+"; then printf '%s' '"+tc.badHelp+"'; exit 0; fi\n"+
 					"exit 2\n")
 			badDrv, err := ResolveDriver(tc.name, DriverFactoryConfig{Binaries: map[string]string{tc.name: badBin}})
@@ -207,15 +215,16 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 		{
 			name:      "openhands",
 			helpMatch: `[ "$1" = "--help" ]`,
-			goodHelp:  "Usage: openhands --headless --task <prompt>\n",
-			wantArgs:  []string{"--headless", "--task=Fix the bug in app.py"},
-			wantEnv:   []string{"LLM_BASE_URL=", "OPENAI_BASE_URL=", "LLM_MODEL=openai/qwen2.5-0.5b-instruct"},
+			goodHelp:  "Usage: openhands --headless --task <prompt> --override-with-envs\n",
+			// Without --override-with-envs it ignores LLM_BASE_URL and LLM_MODEL.
+			wantArgs: []string{"--headless", "--override-with-envs", "--task=Fix the bug in app.py"},
+			wantEnv:  []string{"LLM_BASE_URL=", "LLM_API_KEY=local", "OPENAI_BASE_URL=", "LLM_MODEL=openai/qwen2.5-0.5b-instruct"},
 		},
 		{
 			name:      "swe-agent",
 			helpMatch: `[ "$1" = "run" ] && [ "$2" = "--help" ]`,
-			goodHelp:  "Usage: sweagent run --agent.model.name <id> --agent.model.api_base <url> --problem_statement.text <prompt> --env.repo.path <dir>\n",
-			wantArgs:  []string{"run", "--agent.model.name", "qwen2.5-0.5b-instruct", "--agent.model.api_base"},
+			goodHelp:  "sweagent run --config config/default.yaml --agent.model.name \"gpt-4o\" \\\n    --env.deployment.type=modal --env.repo.path /path/to/repo \\\n    --problem_statement.path=/path/to/problem_statement.md\n",
+			wantArgs:  []string{"run", "--agent.model.name", "openai/qwen2.5-0.5b-instruct", "--agent.model.api_base"},
 			wantEnv:   []string{"OPENAI_BASE_URL="},
 			urlFlag:   "--agent.model.api_base",
 		},
@@ -232,6 +241,7 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 					"printf 'ENV_OPENAI_BASE_URL=%s\\n' \"$OPENAI_BASE_URL\"\n"+
 					"printf 'ENV_LLM_BASE_URL=%s\\n' \"$LLM_BASE_URL\"\n"+
 					"printf 'ENV_LLM_MODEL=%s\\n' \"$LLM_MODEL\"\n"+
+					"printf 'ENV_LLM_API_KEY=%s\\n' \"$LLM_API_KEY\"\n"+
 					"printf 'ENV_OPENCODE_CONFIG_CONTENT=%s\\n' \"$OPENCODE_CONFIG_CONTENT\"\n"+
 					"printf 'ENV_PI_OFFLINE=%s\\n' \"$PI_OFFLINE\"\n"+
 					"printf 'ENV_PI_CODING_AGENT_DIR=%s\\n' \"$PI_CODING_AGENT_DIR\"\n"+
@@ -259,7 +269,8 @@ func TestPeerDriversForwardLocalEndpointWithoutPaidAPIKeys(t *testing.T) {
 			if err != nil {
 				t.Fatalf("RunEpisode(%s): %v", tc.name, err)
 			}
-			if !out.Finished || out.ExitCode != 0 {
+			// These fakes only print what they were given, so no episode here starts.
+			if out.ExitCode != 0 {
 				t.Fatalf("RunEpisode(%s) outcome = %+v", tc.name, out)
 			}
 			// Extract the ephemeral loopback proxy URL from ENV_OPENAI_BASE_URL.
@@ -514,7 +525,7 @@ func TestPeerDriversForwardStructuredOutputAndSamplingFlagsWhenProbed(t *testing
 		{
 			name:      "openhands",
 			helpMatch: `[ "$1" = "--help" ]`,
-			helpOut:   "Usage: openhands [options]\n  --headless\n  --task <prompt>\n  --json\n  --max-iterations <n>\n  --temperature <f>\n  --top-p <f>\n  --seed <n>\n",
+			helpOut:   "Usage: openhands [options]\n  --headless\n  --override-with-envs\n  --task <prompt>\n  --json\n  --max-iterations <n>\n  --temperature <f>\n  --top-p <f>\n  --seed <n>\n",
 			wantArgs:  []string{"--headless", "--json", "--max-iterations", "12", "--temperature", "0.2", "--top-p", "0.85", "--seed", "42"},
 			fixture: `{"type":"tool_call","name":"run"}
 {"type":"tool_result","name":"run","exit_code":1}
@@ -746,6 +757,10 @@ func TestResolvePeerCLIAllLocalPeersAndCredentialWithholding(t *testing.T) {
 				if !slices.Contains(got.Argv, "--agent.model.api_base") || !slices.Contains(got.Argv, endpoint) {
 					t.Errorf("swe-agent argv missing api_base: %v", got.Argv)
 				}
+				// It works in a container: without this the workspace never changes.
+				if !slices.Contains(got.Argv, "--actions.apply_patch_locally=true") {
+					t.Errorf("swe-agent never writes its patch back: %v", got.Argv)
+				}
 			}
 		})
 	}
@@ -754,5 +769,42 @@ func TestResolvePeerCLIAllLocalPeersAndCredentialWithholding(t *testing.T) {
 	var errBuf bytes.Buffer
 	if err := runResolvePeerCLI([]string{"--peer", "unknown-peer", "--prompt", "hi"}, &errBuf); err == nil {
 		t.Fatal("expected error for unknown peer")
+	}
+}
+
+// SWE-agent refuses a folder that is not a clean git repository with a commit, and
+// writes its trajectories to the working directory unless told otherwise.
+func TestSWEAgentKeepsItsLogsOutOfTheRepo(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script mock binaries need POSIX /bin/sh")
+	}
+	bin := writeScript(t, "sweagent-repo",
+		"if [ \"$2\" = \"--help\" ]; then echo 'SWE-agent version 1.1.0 --agent.model.name --env.repo.path'; exit 0; fi\n"+
+			"git rev-parse -q --verify HEAD >/dev/null || { echo 'Could not find git repository' >&2; exit 1; }\n"+
+			"[ -z \"$(git status --porcelain)\" ] || { echo 'dirty git repository' >&2; exit 1; }\n"+
+			"printf '%s\\n' \"$@\"\n")
+	drv, err := ResolveDriver("swe-agent", DriverFactoryConfig{Binaries: map[string]string{"swe-agent": bin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sandbox, priv := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(sandbox, "app.py"), []byte("x = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The runner makes this commit for every agent.
+	if err := initSandboxGitRepo(context.Background(), sandbox); err != nil {
+		t.Fatal(err)
+	}
+	out, err := drv.RunEpisode(context.Background(), EpisodeRequest{
+		Task: Task{Instruction: "Fix it"}, SandboxDir: sandbox, PrivateTmpDir: priv, Model: "m", Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.ExitCode != 0 {
+		t.Fatalf("exit %d: %v", out.ExitCode, out.Errors)
+	}
+	if want := "--output_dir=" + filepath.Join(priv, "swe-agent"); !strings.Contains(out.RawOutput, want) {
+		t.Errorf("args lack %s:\n%s", want, out.RawOutput)
 	}
 }

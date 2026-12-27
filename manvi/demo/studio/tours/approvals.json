@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "id": "approvals",
+  "title": "Approvals",
+  "summary": "Answering a command, a question, and what each answer leaves behind.",
+  "cols": 120,
+  "rows": 34,
+  "theme": "dark",
+  "steps": [
+    {"do":"caption","text":"A blocked command waits for a person."},
+    {"do":"goto","segment":"event:approval.request"},
+    {"do":"wait","ms":4000},
+    {"do":"mark","name":"waiting"},
+    {"do":"caption","text":"Escape refuses it, and the turn goes on without it."},
+    {"do":"key","key":"esc"},
+    {"do":"wait","ms":4500},
+    {"do":"expect","text":"denied"},
+    {"do":"mark","name":"denied"},
+    {"do":"caption","text":"A question lists its choices. A number picks one."},
+    {"do":"goto","segment":"event:question"},
+    {"do":"wait","ms":3500},
+    {"do":"mark","name":"question"},
+    {"do":"type","text":"1"},
+    {"do":"wait","ms":4500},
+    {"do":"expect","text":"30 seconds"},
+    {"do":"mark","name":"answered"},
+    {"do":"caption","text":"Every answer stays in the transcript."},
+    {"do":"goto","segment":"event:approval.decided"},
+    {"do":"wait","ms":3500},
+    {"do":"mark","name":"kept"}
+  ]
+}

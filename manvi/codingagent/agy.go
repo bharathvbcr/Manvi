@@ -153,7 +153,9 @@ func agyPolicy(o Options) (acpMode, approval, reviewer string, sandbox Sandbox, 
 	}
 	switch o.Mode {
 	case "inspect":
-		return "plan", "plan", "user", Sandbox{Type: "readOnly", NetworkAccess: true}, nil
+		// Plan mode asks the agent not to write; nothing here denies it, so
+		// the run is not recorded as read-only.
+		return "plan", "plan", "user", workspace, nil
 	case "ask":
 		return "default", "default", "user", workspace, nil
 	case "edit":

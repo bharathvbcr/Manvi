@@ -413,7 +413,7 @@ func nextWrapToken(text string) (tok, rest string, kind wrapTokenKind) {
 	joins := false
 	flag := opensFlag(text)
 	ends := func(b byte) bool {
-		return joins && (pos == len(text) || !isWrapDelimiter(text[pos])) && !(flag && b == '-' && pos <= flagMax)
+		return joins && (pos == len(text) || !isWrapDelimiter(text[pos])) && (!flag || b != '-' || pos > flagMax)
 	}
 	for pos < len(text) {
 		b := text[pos]

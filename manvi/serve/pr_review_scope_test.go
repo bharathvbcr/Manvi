@@ -168,7 +168,7 @@ func TestPRBlastFromAnotherStartIsNotUsed(t *testing.T) {
 	root, base, head1, head2 := makeTestGitRepo(t)
 	run := func(since string) PRDevMapImpact {
 		dm := &fakeBlastDevmap{data: blastFixture{root: root, since: since, head: head2, complete: true, seeds: []blastSym{{"b.go", "B", 0}}}.json(t)}
-		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(string) DevmapClient { return dm }}}
+		mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
 		return mod.devmapImpactRunner(root, head2, false)(t.Context(), base).report
 	}
 	if r := run(head1); r.Status != PRDevMapImpactSkipped {

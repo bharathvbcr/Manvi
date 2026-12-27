@@ -841,7 +841,7 @@ func TestPRReviewToolResultsNeverCarrySecretsToTheProvider(t *testing.T) {
 			NewBedrock:            func() llm.Provider { return fakeBedrockProvider(srv) },
 			AllowBuiltinRedaction: true,
 			GrepClient:            func(string) PRReviewGrepClient { return grep },
-			Devmap:                func(string) DevmapClient { return devmap },
+			Devmap:                func(context.Context, string) DevmapClient { return devmap },
 		},
 		noGateRigor: true,
 	}

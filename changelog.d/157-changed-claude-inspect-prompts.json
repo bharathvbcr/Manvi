@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "Claude `inspect` runs send commands outside Claude's built-in read-only set to the approval queue. A request nobody decides in five minutes is denied and the run goes on, unless repeated denials reach the stall limit, the request limit, the budget or the turn ceiling."
+}

@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 )
 
 const (
@@ -406,6 +407,11 @@ func (r *ManagedRunner) MaviStart(ctx context.Context, raw json.RawMessage) (Mav
 	}
 	if err := r.checkPressureAdmissionFor(AdmissionOpMavi); err != nil {
 		return MaviStartResult{}, err
+	}
+
+	// Judged before anything is taken for the session, and again on a resume.
+	if e := hostprogram.CheckHost(ctx, in.Cwd); e != nil {
+		return MaviStartResult{}, dependencyError("component", e)
 	}
 
 	now := r.nowTime()
@@ -1045,16 +1051,21 @@ func MaviFingerprint(ctx context.Context, raw json.RawMessage) (MaviFingerprintR
 		if dir == "~" {
 			dir = home
 		} else {
-			dir = filepath.Join(home, strings.TrimPrefix(dir, "~/"))
+			// Not filepath.Join, which would tidy away what is checked below.
+			dir = home + string(filepath.Separator) + strings.TrimPrefix(dir, "~/")
 		}
 	}
 	if !filepath.IsAbs(dir) {
 		return MaviFingerprintResult{}, badRequest("work.mavi.fingerprint requires an absolute or ~/ dir")
 	}
+	asGiven := dir
 	dir = filepath.Clean(dir)
 	info, statErr := os.Stat(dir)
 	if statErr != nil || !info.IsDir() {
 		return MaviFingerprintResult{}, badRequest("directory %q does not exist", dir)
+	}
+	if !oneFolder(asGiven, dir) {
+		return MaviFingerprintResult{}, badRequest("work.mavi.fingerprint dir names one folder as written and another as followed")
 	}
 
 	topRaw, _, err := runGit(ctx, dir, 64*1024, "rev-parse", "--show-toplevel")

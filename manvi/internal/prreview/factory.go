@@ -179,13 +179,17 @@ type ModuleConfig struct {
 	Provider              ProviderFactoryConfig
 	NewProvider           func(context.Context) (llm.Provider, string, error)
 	MapBinary             string
-	Devmap                func(root string) serve.DevmapClient
+	Devmap                func(ctx context.Context, root string) serve.DevmapClient
 	LappiTriage           serve.PRLappiTriager
 	VerifierBinary        string
 	RedactBinary          string
 	RequireRedactBinary   bool
 	AllowBuiltinRedaction bool
 	GrepBinary            string
+	// Chosen flags say the person named the binary beside them.
+	MapChosen, VerifierChosen, GrepChosen bool
+	// VerifierRejected says a dcverify was found at start and not taken.
+	VerifierRejected      bool
 	Scrubber              *credentials.Scrubber
 	ArmScrubber           func(s *credentials.Scrubber, r *credentials.Resolver)
 	NewSessionLog         func() *session.Log
@@ -213,7 +217,7 @@ func NewModule(cfg ModuleConfig) (*serve.PRReviewModule, func(), error) {
 	var cleanups []func()
 	cleanups = append(cleanups, cfg.ExtraCleanups...)
 
-	var devmapFn func(string) serve.DevmapClient
+	var devmapFn func(context.Context, string) serve.DevmapClient
 	if cfg.Devmap != nil {
 		devmapFn = cfg.Devmap
 	} else {
@@ -222,8 +226,9 @@ func NewModule(cfg ModuleConfig) (*serve.PRReviewModule, func(), error) {
 			mapBin = "devmap"
 		}
 		devmapPool := serve.NewWarmDevmapPool(mapBin)
+		devmapPool.Chosen = cfg.MapChosen
 		cleanups = append(cleanups, func() { _ = devmapPool.Close() })
-		devmapFn = func(root string) serve.DevmapClient { return devmapPool.ForRoot(root) }
+		devmapFn = func(ctx context.Context, root string) serve.DevmapClient { return devmapPool.ForRoot(ctx, root) }
 	}
 
 	arm := cfg.ArmScrubber
@@ -265,10 +270,13 @@ func NewModule(cfg ModuleConfig) (*serve.PRReviewModule, func(), error) {
 			NewProvider:           providerFn,
 			LappiTriage:           lappiTriager,
 			VerifierBinary:        cfg.VerifierBinary,
+			VerifierChosen:        cfg.VerifierChosen,
+			VerifierRejected:      cfg.VerifierRejected,
 			RedactBinary:          cfg.RedactBinary,
 			RequireRedactBinary:   cfg.RequireRedactBinary,
 			AllowBuiltinRedaction: cfg.AllowBuiltinRedaction,
 			GrepBinary:            cfg.GrepBinary,
+			GrepChosen:            cfg.GrepChosen,
 			CredentialsScrubber:   scrubber,
 			RearmCredentials:      func() { arm(scrubber, nil) },
 			Devmap:                devmapFn,

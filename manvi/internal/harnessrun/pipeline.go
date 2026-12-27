@@ -10,7 +10,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
+
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcgrep"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
@@ -44,6 +47,9 @@ type PipelineConfig struct {
 	// native devcouncil registry. Empty leaves Map nil (required for devmap-off
 	// control arms).
 	DevMapBin string
+	// GrepBin and VerifierBin are the dcgrep and dcverify programs. Without them
+	// the search, listing and verification tools refuse to run.
+	GrepBin, VerifierBin string
 	// StandaloneLeaseTTL is how long the standalone task's lease lasts. Nothing
 	// renews it during an episode, so a host whose episodes can run longer than
 	// pipelineLeaseTTL sets it to cover them; a shorter or zero value means
@@ -136,7 +142,7 @@ func DeclareFlagEnv(defs []flags.Def) error {
 
 // BuildPipeline constructs the gate, devcouncil native tool surface, and
 // scrubbed tools.Registry bound to cfg.Root.
-func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
+func BuildPipeline(ctx context.Context, cfg PipelineConfig) (*Pipeline, error) {
 	if cfg.Flags == nil {
 		return nil, fmt.Errorf("harnessrun: flags registry is required")
 	}
@@ -176,7 +182,24 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 	if bin := strings.TrimSpace(cfg.DevMapBin); bin != "" {
 		mapClient = devmap.New(bin, cfg.Root)
 	}
-	storeClient := store.New("dcstore", filepath.Join(storeDir, "manvibench-store.sqlite"))
+	var grepClient *dcgrep.Client
+	if bin := strings.TrimSpace(cfg.GrepBin); bin != "" {
+		grepClient = dcgrep.New(bin, cfg.Root)
+	}
+	// "dcstore" is looked up on PATH, outside the run's repository; a refusal
+	// is a path that names no program.
+	storeProgram, err := hostprogram.Component{Path: "dcstore"}.For(ctx, cfg.Root)
+	// Any other refusal stays in the path, which the store's own error reports.
+	var slow *hostprogram.SlowLookup
+	if !errors.As(err, &slow) {
+		err = ctx.Err()
+	}
+	if err != nil {
+		// Nothing was judged, so no pipeline is built around the answer.
+		removeOwnStoreDir()
+		return nil, fmt.Errorf("harnessrun: %w", err)
+	}
+	storeClient := store.New(storeProgram, filepath.Join(storeDir, "manvibench-store.sqlite"))
 	// The pipeline owns this client: native.Close does not close it, and an open
 	// one keeps a dcstore child alive with the database file held.
 	closeStore := func() {
@@ -189,6 +212,8 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 		Root:                      cfg.Root,
 		LeaseTTL:                  pipelineLeaseTTL,
 		Map:                       mapClient,
+		Grep:                      grepClient,
+		VerifierBinary:            cfg.VerifierBin,
 		Approver:                  cfg.Approver,
 		MCP:                       mcp.NewDisabledManager(cfg.Root, "manvibench disables MCP servers"),
 		SubagentRegistry:          agents.NewRegistry(),
@@ -234,7 +259,7 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 	}
 	releaseStandalone := func() {}
 	if cfg.StandaloneTask != nil {
-		release, err := adoptStandaloneLease(storeClient, native, cfg.StandaloneTask, max(cfg.StandaloneLeaseTTL, pipelineLeaseTTL))
+		release, err := adoptStandaloneLease(ctx, storeClient, native, cfg.StandaloneTask, max(cfg.StandaloneLeaseTTL, pipelineLeaseTTL))
 		if err != nil {
 			native.Close()
 			closeStore()
@@ -261,8 +286,8 @@ func BuildPipeline(cfg PipelineConfig) (*Pipeline, error) {
 const pipelineLeaseTTL = 15 * time.Minute
 
 // standaloneStoreBound caps each store call made to set up or give back a
-// standalone task's lease. BuildPipeline and Close take no context, and a
-// store that stops answering must not hang the episode.
+// standalone task's lease: setting up is under BuildPipeline's context and
+// Close takes none, and a store that stops answering must not hang the episode.
 const standaloneStoreBound = 30 * time.Second
 
 // adoptStandaloneLease plans task as an item of the pipeline's own store,
@@ -271,12 +296,15 @@ const standaloneStoreBound = 30 * time.Second
 // with the store, as they do a lease taken through devcouncil_checkout_task:
 // there is no token the tools accept without asking. The returned function
 // gives the lease back.
-func adoptStandaloneLease(client *store.Client, native *devcouncil.Registry, task *dc.Task, ttl time.Duration) (func(), error) {
+func adoptStandaloneLease(ctx context.Context, client *store.Client, native *devcouncil.Registry, task *dc.Task, ttl time.Duration) (func(), error) {
 	id := strings.TrimSpace(task.ID)
 	if id == "" {
 		return nil, errors.New("a standalone task needs an id")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), standaloneStoreBound)
+	// The release outlives the caller's context: a run that was cancelled still
+	// gives its lease back.
+	parent := context.WithoutCancel(ctx)
+	ctx, cancel := context.WithTimeout(ctx, standaloneStoreBound)
 	defer cancel()
 
 	repoID, err := client.LocalRepository(ctx)
@@ -324,7 +352,7 @@ func adoptStandaloneLease(client *store.Client, native *devcouncil.Registry, tas
 		return nil, fmt.Errorf("leasing task %s: the store issued no token", id)
 	}
 	release := func() {
-		releaseCtx, releaseCancel := context.WithTimeout(context.Background(), standaloneStoreBound)
+		releaseCtx, releaseCancel := context.WithTimeout(parent, standaloneStoreBound)
 		defer releaseCancel()
 		_, _ = client.Release(releaseCtx, lease.TaskID, lease.Token)
 	}

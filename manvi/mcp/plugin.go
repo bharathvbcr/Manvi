@@ -282,7 +282,7 @@ func DiscoverPlugins(dirs ...string) ([]*PluginManifest, []SkippedManifest, erro
 				// A directory or entry that could not be read is not a directory
 				// with nothing in it. The walk carries on past it, and says so.
 				skipped = append(skipped, newSkipped(p, "could not be read, so nothing under it was searched: "+err.Error()))
-				return nil
+				return nil //nolint:nilerr // reported in skipped above; the walk carries on so one unreadable entry does not hide every other manifest
 			}
 			if d.IsDir() {
 				name := d.Name()

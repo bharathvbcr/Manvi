@@ -22,8 +22,9 @@ import (
 //   - Serve never panics and always returns on exhausted input.
 //   - Every line written out is a complete, valid JSON object. A truncated
 //     line would desynchronise the host's reader for the rest of the session.
-//   - Every syntactically valid request bearing an id is answered exactly once
-//     with that id, whether the op exists or not.
+//   - Every request the protocol can read that bears an id is answered with that
+//     id, whether the op exists or not.
+//   - Every line the protocol cannot read is refused with an error of its own.
 func FuzzServeAnswersEveryRequestItReads(f *testing.F) {
 	seeds := []string{
 		"",
@@ -44,6 +45,9 @@ func FuzzServeAnswersEveryRequestItReads(f *testing.F) {
 		"not json",
 		"{",
 		`{"id":`,
+		"{\"id\":\"\xa8\"}",
+		`{"ID":"1","op":"hello"}`,
+		`{"id":"1","ok":true}`,
 		"\x00\x01\x02",
 		`{"id":"1","op":"hello"}` + "\n" + "garbage\n" + `{"id":"2","op":"hello"}`,
 		strings.Repeat(`{"id":"x","op":"hello"}`+"\n", 50),
@@ -78,6 +82,7 @@ func FuzzServeAnswersEveryRequestItReads(f *testing.F) {
 
 		// Every emitted line must be a whole JSON object.
 		answered := map[string]int{}
+		unrouted := 0
 		for _, line := range strings.Split(strings.TrimSuffix(out.String(), "\n"), "\n") {
 			if line == "" {
 				continue
@@ -91,21 +96,35 @@ func FuzzServeAnswersEveryRequestItReads(f *testing.F) {
 			}
 			if resp.ID != "" {
 				answered[resp.ID]++
+			} else if !resp.OK {
+				unrouted++
 			}
 		}
 
-		// Every well-formed request with an id must have exactly one answer.
+		// Every request with an id must be answered under it, and every line the
+		// server refuses to read must be refused out loud. The lines are read with
+		// the server's own decoder: encoding/json also accepts invalid UTF-8,
+		// duplicate members and an "ID" member, all of which the protocol refuses.
+		refusals := 0
 		for _, line := range strings.Split(input, "\n") {
-			if strings.TrimSpace(line) == "" {
+			line = strings.TrimSuffix(line, "\r")
+			if line == "" {
 				continue
 			}
-			var req Request
-			if json.Unmarshal([]byte(line), &req) != nil || req.ID == "" {
+			frame, err := decodeWireFrame([]byte(line))
+			if err != nil {
+				refusals++
 				continue
 			}
-			if n := answered[req.ID]; n == 0 {
-				t.Fatalf("request id %q was read but never answered; a host would wait forever", clipS(req.ID))
+			if frame.ID == "" || (frame.Op == "" && frame.OK != nil) {
+				continue // no id to answer under, or a host's answer to a reverse call
 			}
+			if answered[frame.ID] == 0 {
+				t.Fatalf("request id %q was read but never answered; a host would wait forever", clipS(frame.ID))
+			}
+		}
+		if unrouted < refusals {
+			t.Fatalf("%d lines were refused but only %d refusals were written: %q", refusals, unrouted, clipS(input))
 		}
 	})
 }

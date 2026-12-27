@@ -47,7 +47,7 @@ func newScheduledRig(t *testing.T, mode string, reply func(turn int) (map[string
 	if err != nil {
 		t.Fatal(err)
 	}
-	s, err := newSessionState(reg, "S1", id, scheduledDeny{})
+	s, err := newSessionState(context.Background(), reg, "S1", id, scheduledDeny{})
 	if err != nil {
 		t.Fatal(err)
 	}

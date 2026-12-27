@@ -45,7 +45,7 @@ func TestStandaloneTaskLeaseIsValidatedByTheStore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildFlagRegistry: %v", err)
 	}
-	pipe, err := BuildPipeline(PipelineConfig{
+	pipe, err := BuildPipeline(context.Background(), PipelineConfig{
 		Flags:                 reg,
 		Root:                  root,
 		ExecContainment:       devcouncil.ContainmentOff,
@@ -123,7 +123,7 @@ func TestAClosedPipelineLeavesNoStoreRunning(t *testing.T) {
 		t.Fatal(err)
 	}
 	storeguard.NoNewChildren(t, func() {
-		pipe, err := BuildPipeline(PipelineConfig{
+		pipe, err := BuildPipeline(context.Background(), PipelineConfig{
 			Flags: reg, Root: t.TempDir(), ExecContainment: devcouncil.ContainmentOff,
 			ExecContainmentTmpDir: t.TempDir(),
 			StandaloneTask:        &dc.Task{ID: "bench-close", Title: "close"},

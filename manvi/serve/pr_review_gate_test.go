@@ -134,9 +134,9 @@ func TestPRReviewGateRefusesACheckoutEditedOnTopOfTheHead(t *testing.T) {
 		}
 		return res.PRGate
 	}
-	blast := func(t *testing.T, root, base, head string) func(string) DevmapClient {
+	blast := func(t *testing.T, root, base, head string) func(context.Context, string) DevmapClient {
 		dm := &fakeBlastDevmap{data: blastFixture{root: root, since: base, head: head, complete: true, seeds: []blastSym{{"a.go", "A", 0}}}.json(t)}
-		return func(string) DevmapClient { return dm }
+		return func(context.Context, string) DevmapClient { return dm }
 	}
 	t.Run("before", func(t *testing.T) {
 		root, base, head := linearRepo(t, clean)
@@ -333,7 +333,7 @@ func TestPRReviewGateRunsDCVerifyEndToEnd(t *testing.T) {
 					devmapext.QuerySuspects: `{"complete":true,"suspects":[]}`,
 				},
 			}
-			mod, _ := reviewModuleWith(t, func(string) DevmapClient { return dm })
+			mod, _ := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 			mod.noGateRigor = false
 			covPath := filepath.Join(t.TempDir(), "cover.out")
 			if err := os.WriteFile(covPath, []byte("mode: set\na.go:1.1,5.1 1 1\n"), 0o600); err != nil {
@@ -368,13 +368,19 @@ func TestPRGateRunsDCVerifyUnderManvisDeadline(t *testing.T) {
 	t.Setenv("DC_LEAN_KERNEL_TIMEOUT_MS", "")
 	tools := t.TempDir()
 	stub := func(name string) string {
-		p := filepath.Join(tools, name)
+		p := filepath.Join(tools, programName(name))
 		if err := os.WriteFile(p, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil { //nolint:gosec // G306: a stand-in program under t.TempDir must be executable
 			t.Fatal(err)
 		}
 		return p
 	}
 	resolved, pinned := stub("dcverify-env"), stub("dcverify-pinned")
+	// What is run is the file that was judged, so the pin is named with its links
+	// followed.
+	pinnedFile, err := filepath.EvalSymlinks(pinned)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("MANVI_VERIFY_BINARY", resolved)
 	root, base, _ := linearRepo(t, "package main\n\n// A returns two.\nfunc A() int { return 2 }\n")
 	git := func(args ...string) string {
@@ -395,8 +401,8 @@ func TestPRGateRunsDCVerifyUnderManvisDeadline(t *testing.T) {
 	for _, c := range []struct {
 		name, verifier, wantBinary string
 	}{
-		{"pinned outside the checkout", pinned, pinned},
-		{"pinned inside the checkout is refused", filepath.Join(root, "a.go"), resolved},
+		{"pinned outside the checkout", pinned, pinnedFile},
+		{"pinned inside the checkout is refused", filepath.Join(root, "a.go"), ""},
 		{"not pinned", "", resolved},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -408,8 +414,13 @@ func TestPRGateRunsDCVerifyUnderManvisDeadline(t *testing.T) {
 			mod.gateRigorSeen = func(b string, d time.Duration) { gotBin, gotTimeout = b, d }
 			mb := git("merge-base", base, head)
 			mod.runPRGate(context.Background(), root, base, mb, head, "", nil, errors.New("no blast"))
-			if gotBin != c.wantBinary || gotTimeout != want {
-				t.Fatalf("gate dcverify = %q under %v, want %q under %v", gotBin, gotTimeout, c.wantBinary, want)
+			// A refused pin leaves no verifier to set a deadline on.
+			deadline := want
+			if c.wantBinary == "" {
+				deadline = 0
+			}
+			if gotBin != c.wantBinary || gotTimeout != deadline {
+				t.Fatalf("gate dcverify = %q under %v, want %q under %v", gotBin, gotTimeout, c.wantBinary, deadline)
 			}
 		})
 	}

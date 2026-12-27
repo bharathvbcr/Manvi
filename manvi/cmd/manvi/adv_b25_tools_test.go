@@ -68,7 +68,7 @@ func advPipeline(t *testing.T, readOnly bool, ran *[]string) *tools.Registry {
 // keep predicate (the Tool struct itself), not through the table text.
 func TestAdvB25ToolsClassEqualsRegistryReadOnlyFlag(t *testing.T) {
 	advToolsEnv(t)
-	_, pipeline, err := agentTools(newTestRegistry(t), nil, "")
+	_, pipeline, err := agentTools(context.Background(), newTestRegistry(t), nil, "")
 	if err != nil {
 		t.Skipf("surface not buildable: %v", err)
 	}

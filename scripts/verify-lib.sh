@@ -321,7 +321,28 @@ PY
   [[ -z "$improved" ]] || printf 'IMPROVED%s\n' "$improved"
 }
 
-# gate_nilaway_count <module-dir> <include-pkgs>
+# nilaway_list <findings-file> <module-dir>
+#
+# One line per finding: where it is dereferenced, then where the nil comes from
+# and why. Sorted by file and line, and bounded to NILAWAY_LIST_MAX lines (400),
+# saying how many of how many it showed when it cut.
+nilaway_list() {
+  awk -v root="$(cd "$2" && pwd -P)/" '
+    function short(path) { return index(path, root) == 1 ? substr(path, length(root) + 1) : path }
+    function flush() { if (loc != "") print substr(loc "  " why, 1, 240); loc = ""; why = ""; n = 0 }
+    /^[^\t ].*Potential nil panic detected/ {
+      flush(); loc = $0; sub(/: [^:]*Potential nil panic detected.*/, "", loc); sub(/: error$/, "", loc)
+      sub(/:[0-9]+$/, "", loc); loc = short(loc); next
+    }
+    /^\t- / { if (++n == 1) { why = $0; sub(/^\t- /, "", why) } next }
+    /^\t\t/ { if (n == 1) { rest = $0; sub(/^[\t ]+(- )?/, "", rest); why = why " " rest } next }
+    END { flush() }
+  ' "$1" | LC_ALL=C sort -t: -k1,1 -k2,2n -k3 | awk -v max="${NILAWAY_LIST_MAX:-400}" '
+    NR <= max { print "      " $0 }
+    END { if (NR > max) printf "      shown %d of %d findings\n", max, NR }'
+}
+
+# gate_nilaway_count <module-dir> <include-pkgs> [<ceiling>]
 #
 # Prints how many potential nil panics nilaway found. Status 2 when its output
 # says it did not analyse everything. nilaway exits non-zero for findings and
@@ -333,8 +354,10 @@ PY
 # "analysis skipped due to errors in package", or a "failed prerequisites" —
 # a package that dropped out of the run, whose findings are then missing from a
 # count that is only ever compared with `<=`.
+# Above a given ceiling it also lists the findings on stderr, so that a refused
+# run says where they are.
 gate_nilaway_count() {
-  local dir="$1" include="$2" raw out status=0 stray found tab=$'\t'
+  local dir="$1" include="$2" ceiling="${3:-}" raw out status=0 stray found tab=$'\t'
   raw="$(mktemp)"
   out="$(mktemp)"
   (cd "$dir" && nilaway -include-pkgs="$include" ./...) >"$raw" 2>&1 || status=$?
@@ -360,6 +383,9 @@ gate_nilaway_count() {
     return 2
   fi
   found="$(grep -c 'Potential nil panic detected' "$out")" || found=0
+  if [[ -n "$ceiling" ]] && (( found > ceiling )); then
+    nilaway_list "$out" "$dir" >&2
+  fi
   rm -f "$out"
   if (( found == 0 )); then
     printf 'nilaway output matched no known shape; the count would be meaningless\n' >&2

@@ -257,8 +257,8 @@ func TestStaticToolsPromptKeepsTheFlatRule(t *testing.T) {
 // full tool set by default to avoid KV cache invalidation from tool-list mutation.
 func TestLocalDefaultsAreTheOptimizedPair(t *testing.T) {
 	reg := routerRegistry(t, nil)
-	if dynamicToolsEnabled(reg, local.Name) {
-		t.Error("dynamic tools should be off by default for local to preserve KV cache stability")
+	if !dynamicToolsEnabled(reg, local.Name) {
+		t.Error("llm.local.tool_surface defaults to dynamic, but dynamic tools are off")
 	}
 	if !guidanceRouterEnabled(reg, local.Name) {
 		t.Error("the guidance router is off by default for local")

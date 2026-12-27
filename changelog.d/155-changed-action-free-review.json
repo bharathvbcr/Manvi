@@ -1,0 +1,7 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The GitHub Action runs a deterministic review, with a notice, when it has neither egress consent nor a local provider and no `lappi-mode` was set; it used to fail with a consent error. An explicit `enforce` is unchanged. New inputs: `review-provider`, and `fail-on: changes_required` to pass `needs_review` with a warning when the review finished; a reviewer that failed or a gate that could not run still fails the job. The redacted review is written to the job summary, forks included, and `dcgrep` is used when `binary-dir` holds it. See `docs/PR_REVIEW_ACTION.md`, including what still needs a release."
+}

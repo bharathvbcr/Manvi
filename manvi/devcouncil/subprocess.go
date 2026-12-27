@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 
 	"github.com/bharathvbcr/Manvi/manvi/internal/childgroup"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 )
 
 // procWaitDelay bounds how long a descendant may hold the stdio pipes after
@@ -58,6 +59,10 @@ type procSpec struct {
 	// stdoutLimit, in the order the child wrote it.
 	stdoutLimit, stderrLimit int
 	combined                 bool
+	// hostProgram says argv[0] names a program this package asks on its own
+	// account, so it is found outside dir's repository. A command of the
+	// agent's is run as it was written.
+	hostProgram bool
 }
 
 // procResult is what a bounded call produced.
@@ -138,7 +143,27 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 	// #nosec G204 -- argv is built by this package's callers from fixed verbs
 	// and gate-approved arguments, never through a shell unless the caller is
 	// the shell tool itself.
-	cmd := exec.CommandContext(ctx, spec.argv[0], spec.argv[1:]...)
+	var cmd *exec.Cmd
+	env := spec.env
+	if spec.hostProgram {
+		program, err := hostprogram.Find(ctx, spec.argv[0], spec.dir)
+		if err != nil {
+			// Time that ran out before the program was had is this call's
+			// timeout, as it is when it runs out while the program runs: the
+			// same outcome below, not a failure to look it up.
+			switch {
+			case errors.Is(ctx.Err(), context.DeadlineExceeded):
+				return procResult{timedOut: true}
+			case ctx.Err() != nil:
+				return procResult{err: ctx.Err()}
+			}
+			return procResult{err: err}
+		}
+		cmd = program.GitIn(ctx, spec.env, spec.argv[1:]...)
+		env = cmd.Env
+	} else {
+		cmd = exec.CommandContext(ctx, spec.argv[0], spec.argv[1:]...)
+	}
 	proc.ConfigureGroup(cmd)
 	if spec.gracefulStop > 0 {
 		prevCancel := cmd.Cancel
@@ -158,8 +183,10 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 		}
 	}
 	cmd.WaitDelay = procWaitDelay
-	cmd.Dir = spec.dir
-	cmd.Env = spec.env
+	if !spec.hostProgram {
+		cmd.Dir = spec.dir
+	}
+	cmd.Env = env
 	cmd.Stdin = spec.stdin
 	if len(spec.extraFiles) > 0 {
 		cmd.ExtraFiles = spec.extraFiles

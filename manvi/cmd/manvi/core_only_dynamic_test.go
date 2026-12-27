@@ -57,13 +57,13 @@ func TestCoreToolsOnlyTakesPrecedenceOverDynamicTools(t *testing.T) {
 		}
 	})
 
-	t.Run("default local uses static full tools", func(t *testing.T) {
+	t.Run("default local loads tools on demand", func(t *testing.T) {
 		reg := registryWith(t, nil)
 		if coreToolsOnly(reg, local.Name) {
 			t.Fatal("expected coreToolsOnly=false by default")
 		}
-		if dynamicToolsEnabled(reg, local.Name) {
-			t.Fatal("expected dynamicToolsEnabled=false by default on local")
+		if !dynamicToolsEnabled(reg, local.Name) {
+			t.Fatal("expected dynamicToolsEnabled=true by default on local, as llm.local.tool_surface documents")
 		}
 		if notice := coreOnlyOverridesDynamicNotice(reg, local.Name); notice != "" {
 			t.Errorf("unexpected notice on default local config: %q", notice)
@@ -75,7 +75,7 @@ func TestCodeMapAvailableFalseUnderCoreToolsOnly(t *testing.T) {
 	t.Chdir(e2eRepo(t))
 	t.Setenv("MANVI_HARNESS_INIT_ENABLED", "false")
 	stubDevmapForTest(t)
-	_, pipeline, err := nativeToolsWith(registryWith(t, nil), nil)
+	_, pipeline, err := nativeToolsWith(context.Background(), registryWith(t, nil), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,7 +218,7 @@ func TestTUISwitchFromDynamicToCoreOnlyResetsPipelineAndEmitsNotice(t *testing.T
 	regDynamic := registryWith(t, map[string]string{
 		flags.LLMLocalDynamicTools: "true",
 	})
-	native, pipeline, err := nativeToolsWith(regDynamic, nil)
+	native, pipeline, err := nativeToolsWith(context.Background(), regDynamic, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

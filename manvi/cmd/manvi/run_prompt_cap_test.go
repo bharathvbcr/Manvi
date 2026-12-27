@@ -69,3 +69,20 @@ func TestAPipedPromptOneByteOverTheCapIsRefusedThroughParseRunArgs(t *testing.T)
 		t.Fatalf("exit status = %d, want 1 (a failed input, like an unreadable image)", got)
 	}
 }
+
+// A stdin that cannot be examined is reported, not taken for an empty one.
+// It used to read as "", and the run then failed with "needs a prompt: pass it
+// positionally, with -p, or on stdin" — to a caller who may have done the last.
+func TestAStdinThatCannotBeExaminedIsReported(t *testing.T) {
+	f := stdinFile(t, "the prompt")
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readPipedPrompt(f)
+	if err == nil {
+		t.Fatalf("a closed stdin read as %q with no error", got)
+	}
+	if !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "stdin") {
+		t.Errorf("err = %v, want the stat failure, naming stdin", err)
+	}
+}

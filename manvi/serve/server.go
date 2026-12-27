@@ -570,6 +570,7 @@ func recoveredTo(diagnostics io.Writer, fn func() (any, *Error)) (result any, op
 			Retryable: false,
 		}
 	}()
+	reserveFaultStack()
 	return fn()
 }
 

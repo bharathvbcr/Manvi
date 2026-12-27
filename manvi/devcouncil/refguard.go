@@ -337,17 +337,9 @@ func (d gitDirs) mainGit() string {
 	return ""
 }
 
-func (r *Registry) adminDirs(ctx context.Context) (gitDirs, error) {
+// parseGitDirs reads adminDirs' rev-parse answer.
+func parseGitDirs(out string) (gitDirs, error) {
 	dirs := gitDirs{hashLen: 40}
-	out, err := runGit(ctx, r.deps.Root, "rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir", "--show-object-format", "--show-ref-format")
-	if err != nil {
-		// A git that does not know --show-ref-format (before 2.46) has no reftable
-		// repositories either, and --show-object-format came with 2.29.
-		out, err = runGit(ctx, r.deps.Root, "rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir")
-		if err != nil {
-			return gitDirs{}, fmt.Errorf("finding the common git directory: %w", err)
-		}
-	}
 	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if len(lines) < 2 || len(lines) > 4 || strings.TrimSpace(lines[0]) == "" || strings.TrimSpace(lines[1]) == "" {
 		return gitDirs{}, fmt.Errorf("git named no common directory: %q", out)
@@ -362,12 +354,31 @@ func (r *Registry) adminDirs(ctx context.Context) (gitDirs, error) {
 			return gitDirs{}, fmt.Errorf("git named an object format this guard does not know: %q", lines[2])
 		}
 		switch strings.TrimSpace(lines[3]) {
-		case "files":
+		case "files", "--show-ref-format":
+			// rev-parse prints an option it does not know and exits 0. A git from
+			// before --show-ref-format (2.46) refuses to open a reftable repository
+			// it cannot read, so the refs it answers for are files.
 		case "reftable":
 			dirs.reftable = true
 		default:
 			return gitDirs{}, fmt.Errorf("git named a ref format this guard does not know: %q", lines[3])
 		}
+	}
+	return dirs, nil
+}
+
+func (r *Registry) adminDirs(ctx context.Context) (gitDirs, error) {
+	out, err := runGit(ctx, r.deps.Root, "rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir", "--show-object-format", "--show-ref-format")
+	if err != nil {
+		// --show-object-format came with git 2.29.
+		out, err = runGit(ctx, r.deps.Root, "rev-parse", "--path-format=absolute", "--git-common-dir", "--absolute-git-dir")
+		if err != nil {
+			return gitDirs{}, fmt.Errorf("finding the common git directory: %w", err)
+		}
+	}
+	dirs, err := parseGitDirs(out)
+	if err != nil {
+		return gitDirs{}, err
 	}
 	ownReal := realPath(dirs.own)
 	dir := filepath.Join(dirs.common, "worktrees")

@@ -120,7 +120,7 @@ func TestPipelineToolsCannotReadHiddenTestOrWriteOutsideSandbox(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pipe, err := harnessrun.BuildPipeline(harnessrun.PipelineConfig{
+	pipe, err := harnessrun.BuildPipeline(context.Background(), harnessrun.PipelineConfig{
 		Flags:                    reg,
 		Root:                     sandboxDir,
 		ExecContainment:          devcouncil.ContainmentWorkspace,
@@ -267,4 +267,14 @@ func maskedByTmpfs(args []string, p string) bool {
 		}
 	}
 	return false
+}
+
+// Landlock containment re-executes the running program as its launcher. A
+// manvibench that does not serve that subcommand starts a benchmark instead,
+// whose own containment probe re-executes it again, without end.
+func TestManvibenchServesTheLandlockLauncher(t *testing.T) {
+	err := runCLI([]string{sandbox.InternalSandboxExecSubcommand, "--policy", "not json", "--", "true"})
+	if err == nil || !strings.HasPrefix(err.Error(), "sandbox: ") {
+		t.Fatalf("runCLI(%s) error = %v, want the launcher's own", sandbox.InternalSandboxExecSubcommand, err)
+	}
 }

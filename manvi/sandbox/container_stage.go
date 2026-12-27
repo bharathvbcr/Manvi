@@ -901,7 +901,7 @@ func removeAllWritable(root string) error {
 	// read-only entries inside the staged directory.
 	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return nil
+			return nil //nolint:nilerr // best effort: an unreadable entry is skipped so the rest still get their write bit, and the RemoveAll below reports what remains
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil

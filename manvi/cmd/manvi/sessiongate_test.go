@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -32,7 +33,7 @@ func TestSessionAnswersFromTheGateItWritesThrough(t *testing.T) {
 	}
 	defer setProjectRootForTest(root)()
 
-	s, err := newSessionState(newTestRegistry(t), "S1", "", nil)
+	s, err := newSessionState(context.Background(), newTestRegistry(t), "S1", "", nil)
 	if err != nil {
 		t.Fatalf("session state: %v", err)
 	}
@@ -62,7 +63,7 @@ func TestAllowInASessionReachesTheLedgerTheAgentIsJudgedBy(t *testing.T) {
 	}
 	defer setProjectRootForTest(root)()
 
-	s, err := newSessionState(registryWith(t, map[string]string{
+	s, err := newSessionState(context.Background(), registryWith(t, map[string]string{
 		flags.HarnessPosture: flags.PostureStrict,
 	}), "S1", "", nil)
 	if err != nil {
@@ -91,7 +92,7 @@ func TestCheckInASessionConsultsTheNavigationIndex(t *testing.T) {
 	}
 	defer setProjectRootForTest(root)()
 
-	s, err := newSessionState(newTestRegistry(t), "S1", "", nil)
+	s, err := newSessionState(context.Background(), newTestRegistry(t), "S1", "", nil)
 	if err != nil {
 		t.Fatalf("session state: %v", err)
 	}
@@ -126,7 +127,7 @@ func TestSessionSlashCheckAndAllowLoadStoredTaskScope(t *testing.T) {
 		Scope: `{"planned_files":[{"path":"src/planned.go","allowed_change":"modify"}],"allowed_commands":["customtool ok"]}`,
 	})
 
-	s, err := newSessionState(registryWith(t, map[string]string{
+	s, err := newSessionState(context.Background(), registryWith(t, map[string]string{
 		flags.HarnessPosture: flags.PostureStrict,
 	}), "S1", "", nil)
 	if err != nil {

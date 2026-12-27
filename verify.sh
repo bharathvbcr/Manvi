@@ -671,10 +671,10 @@ if have nilaway; then
   # findings: a package that failed to load is skipped by every analyzer, so
   # its findings leave the count, and the ceiling is only ever a `<=`.
   nilaway_pkgs=github.com/bharathvbcr/Manvi/manvi
-  found="$(gate_nilaway_count manvi "$nilaway_pkgs")" || fail "nilaway could not analyse the cgo-off build"
+  found="$(gate_nilaway_count manvi "$nilaway_pkgs" "$nilaway_max")" || fail "nilaway could not analyse the cgo-off build"
   (( found <= nilaway_max )) || fail "nilaway reports ${found} potential nil panics, above the recorded ceiling of ${nilaway_max}"
   printf '    covered: %s potential nil panics, ceiling %s (cgo off)\n' "$found" "$nilaway_max"
-  found="$(cgo_on gate_nilaway_count manvi "$nilaway_pkgs")" || fail "nilaway could not analyse the cgo build"
+  found="$(cgo_on gate_nilaway_count manvi "$nilaway_pkgs" "$nilaway_max")" || fail "nilaway could not analyse the cgo build"
   (( found <= nilaway_max )) || fail "nilaway reports ${found} potential nil panics under cgo, above the recorded ceiling of ${nilaway_max}"
   printf '    covered: %s potential nil panics, ceiling %s (cgo on)\n' "$found" "$nilaway_max"
 else
@@ -1490,6 +1490,14 @@ if have node && have bun; then
   node scripts/check-docs-a11y.mjs || fail "an HTML doc failed structural accessibility checks"
 else
   notcovered 'node/bun not on PATH — HTML docs accessibility was not checked'
+fi
+
+step "Demo Studio — video renderer unit tests"
+if have node; then
+  node --test scripts/demo/render-video.test.mjs || fail "demo video renderer unit tests failed (scripts/demo/render-video.test.mjs)"
+  printf '    covered: argument, tool-lookup and player checks; no video is rendered here\n'
+else
+  notcovered 'node not on PATH — the demo video renderer was not tested'
 fi
 
 step "Docs — hardening ledger carries valid release tag metadata"

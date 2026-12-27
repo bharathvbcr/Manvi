@@ -552,7 +552,7 @@ func TestComputeHarnessStatsAndMarkdownAlignsUsableDenominatorAndStarved(t *test
 	if !strings.Contains(md, "| manvi | ok | 4/4 | 6 | 100.0% | 100.0% [100.0, 100.0] * |") {
 		t.Fatalf("markdown missing aligned manvi row with n_starved:\n%s", md)
 	}
-	if !strings.Contains(md, "| aider | ok | 4/10 | 0 | 40.0% | 40.0% [40.0, 40.0] * |") {
+	if !strings.Contains(md, "| aider | ok | 4/10 | n/a | 40.0% | 40.0% [40.0, 40.0] * |") {
 		t.Fatalf("markdown missing aligned aider row with n_starved:\n%s", md)
 	}
 }

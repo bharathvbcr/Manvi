@@ -33,6 +33,8 @@ func containsEither(s string, spellings ...string) bool {
 }
 
 type managedTestSession struct {
+	refused        []string // under continueMu
+	onRefuse       func(n int, request codingagent.Request)
 	ctx            context.Context
 	config         codingagent.Effective
 	events         chan codingagent.Event
@@ -117,6 +119,25 @@ func (s *managedTestSession) Initialize(_ context.Context) error {
 		return s.initialize()
 	}
 	return nil
+}
+
+// Refuse is how an inspect run denies a request nobody decided.
+func (s *managedTestSession) Refuse(_ context.Context, request codingagent.Request, message string) error {
+	s.continueMu.Lock()
+	s.refused = append(s.refused, request.ID+": "+message)
+	n := len(s.refused)
+	s.continueMu.Unlock()
+	if s.onRefuse != nil {
+		s.onRefuse(n, request)
+	}
+	return nil
+}
+
+// denials is every request Refuse denied, in order.
+func (s *managedTestSession) denials() []string {
+	s.continueMu.Lock()
+	defer s.continueMu.Unlock()
+	return append([]string(nil), s.refused...)
 }
 
 func (s *managedTestSession) PID() int                         { return 123 }
@@ -880,60 +901,64 @@ func TestProtocolWriteFitsTheStoreCapForEveryJSONExpandingByte(t *testing.T) {
 	}
 }
 
-func TestManagedFollowEntryDeletedAfterLaunchAndAbandon(t *testing.T) {
-	armParent := func(t *testing.T, onFollow func(context.Context, codingagent.Options) (*managedTestSession, error)) *managedLifecycle {
-		t.Helper()
-		var parent *managedTestSession
-		var m *managedLifecycle
-		m = newManagedLifecycle(t, func(ctx context.Context, o codingagent.Options) *managedTestSession {
-			s := m.fixtureSession(ctx, o)
-			s.withRequest = false
-			if o.Resume == "" {
-				parent = s
-				s.leaveOpen = true
-				return s
-			}
-			s.leaveOpen = false
-			s.config.Thread.ID = o.Resume
+// armFollowParent is a finished run with a follow-up saved and ready to launch.
+func armFollowParent(t *testing.T, onFollow func(context.Context, codingagent.Options) (*managedTestSession, error)) *managedLifecycle {
+	t.Helper()
+	var parent *managedTestSession
+	var m *managedLifecycle
+	m = newManagedLifecycle(t, func(ctx context.Context, o codingagent.Options) *managedTestSession {
+		s := m.fixtureSession(ctx, o)
+		s.withRequest = false
+		if o.Resume == "" {
+			parent = s
+			s.leaveOpen = true
 			return s
-		})
-		if onFollow != nil {
-			origFactory := m.runner.factory
-			m.runner.factory = func(ctx context.Context, o codingagent.Options) (ManagedSession, error) {
-				if o.Resume != "" {
-					return onFollow(ctx, o)
-				}
-				return origFactory(ctx, o)
+		}
+		s.leaveOpen = false
+		s.config.Thread.ID = o.Resume
+		return s
+	})
+	if onFollow != nil {
+		origFactory := m.runner.factory
+		m.runner.factory = func(ctx context.Context, o codingagent.Options) (ManagedSession, error) {
+			if o.Resume != "" {
+				return onFollow(ctx, o)
 			}
+			return origFactory(ctx, o)
 		}
-		m.start("launch")
-		if _, err := m.runner.Follow(json.RawMessage(`{"id":"run","message":"follow-up body"}`)); err != nil {
-			t.Fatal(err)
-		}
-		for deadline := time.Now().Add(5 * time.Second); ; {
-			current, _, readErr := m.runner.run(t.Context(), "run")
-			if readErr == nil && current.Turn != nil {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("parent never recorded turn id")
-			}
-			time.Sleep(10 * time.Millisecond)
-		}
-		parent.events <- codingagent.Event{Text: "done", Status: "completed"}
-		m.finished()
-		ready, err := m.runner.Follow(json.RawMessage(`{"id":"run"}`))
-		if err != nil || ready.State != "ready" {
-			t.Fatalf("parent follow not ready: %+v %v", ready, err)
-		}
-		return m
 	}
+	m.start("launch")
+	if _, err := m.runner.Follow(json.RawMessage(`{"id":"run","message":"follow-up body"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		current, _, readErr := m.runner.run(t.Context(), "run")
+		if readErr == nil && current.Turn != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("parent never recorded turn id")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if parent == nil {
+		t.Fatal("the parent run has no session")
+	}
+	parent.events <- codingagent.Event{Text: "done", Status: "completed"}
+	m.finished()
+	ready, err := m.runner.Follow(json.RawMessage(`{"id":"run"}`))
+	if err != nil || ready.State != "ready" {
+		t.Fatalf("parent follow not ready: %+v %v", ready, err)
+	}
+	return m
+}
 
+func TestManagedFollowEntryDeletedAfterLaunchAndAbandon(t *testing.T) {
 	t.Run("deleted after factory succeeds", func(t *testing.T) {
 		entered := make(chan struct{})
 		release := make(chan struct{})
 		var m *managedLifecycle
-		m = armParent(t, func(ctx context.Context, o codingagent.Options) (*managedTestSession, error) {
+		m = armFollowParent(t, func(ctx context.Context, o codingagent.Options) (*managedTestSession, error) {
 			close(entered)
 			<-release
 			s := m.fixtureSession(ctx, o)
@@ -983,7 +1008,7 @@ func TestManagedFollowEntryDeletedAfterLaunchAndAbandon(t *testing.T) {
 
 	t.Run("released on NoProcessStarted and deleted on non-retryable factory error", func(t *testing.T) {
 		var failErr error
-		m := armParent(t, func(ctx context.Context, o codingagent.Options) (*managedTestSession, error) {
+		m := armFollowParent(t, func(ctx context.Context, o codingagent.Options) (*managedTestSession, error) {
 			return nil, failErr
 		})
 		// First: retryable NoProcessStarted error keeps entry in ready state.
@@ -1021,7 +1046,7 @@ func TestManagedFollowEntryDeletedAfterLaunchAndAbandon(t *testing.T) {
 	})
 
 	t.Run("deleted when activation is abandoned", func(t *testing.T) {
-		m := armParent(t, nil)
+		m := armFollowParent(t, nil)
 		next := strings.ReplaceAll(strings.ReplaceAll(m.prepare, `"id":"run"`, `"id":"run2"`), `"request_id":"prep"`, `"request_id":"prep2"`)
 		enhancementCall(t, m.client, "runs.prepare", next)
 		prepared, err := m.runner.Prepare(t.Context(), json.RawMessage(`{"id":"run2","request_id":"launch2","expected_revision":1,"parent_run_id":"run"}`))

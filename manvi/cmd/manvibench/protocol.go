@@ -328,7 +328,7 @@ func buildProtocol(
 		repeatCount = cfg.Repeat
 	}
 
-	return map[string]any{
+	protocol := map[string]any{
 		"protocol_schema_version": sharedProtocolSchema.ProtocolSchemaVersion,
 		"runner":                  "manvibench",
 		"max_steps":               maxSteps,
@@ -365,6 +365,11 @@ func buildProtocol(
 		"env_client_node":                clientNode,
 		"containment":                    !allowUncontained,
 	}
+	// Stamped only when used, so earlier cells keep comparing equal.
+	if cfg.AllowUncontainedPeers && !allowUncontained {
+		protocol["uncontained_peers"] = true
+	}
+	return protocol
 }
 
 func resolveAPIEndpoint(providerName, baseURLOverride string, reg *flags.Registry) string {

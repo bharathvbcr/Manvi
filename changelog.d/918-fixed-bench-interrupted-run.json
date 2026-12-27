@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "An interrupted `manvibench` run no longer records the episodes it cut off as failures, which the next run then kept."
+}

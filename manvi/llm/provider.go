@@ -136,6 +136,14 @@ type Capability struct {
 	// are separate request fields it makes no claim about. The zero value is
 	// the permissive one, so an adapter that says nothing keeps receiving it.
 	RejectsSampling bool `json:"rejects_sampling,omitempty"`
+	// CachePointMinTokens is the shortest prompt prefix, in tokens, the model
+	// caches at an explicit cache point in the request. Zero means the adapter
+	// writes no cache points for it: the model takes none, or nothing says it
+	// does.
+	CachePointMinTokens int `json:"cache_point_min_tokens,omitempty"`
+	// CachePointInMessages is set when a message can carry a cache point too,
+	// not only the system prompt and the tools.
+	CachePointInMessages bool `json:"cache_point_in_messages,omitempty"`
 	// EffortLevels are the reasoning tiers this model accepts, ordered from
 	// least reasoning to most.
 	//

@@ -17,7 +17,7 @@ import (
 func TestMCPDisabledRefusesRatherThanAnsweringAsThoughItWereOn(t *testing.T) {
 	t.Chdir(t.TempDir())
 	reg := registryWith(t, map[string]string{flags.MCPEnabled: "false"})
-	_, pipeline, err := nativeToolsWith(reg, nil)
+	_, pipeline, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -49,7 +49,7 @@ func TestTheConfiguredMCPPathIsRead(t *testing.T) {
 	}
 
 	reg := registryWith(t, map[string]string{flags.MCPConfig: "config/servers.json"})
-	_, pipeline, err := nativeToolsWith(reg, nil)
+	_, pipeline, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Skipf("the native tool surface could not be built here: %v", err)
 	}
@@ -72,7 +72,7 @@ func TestTheConfiguredMCPPathIsRead(t *testing.T) {
 func TestAMissingConfiguredMCPPathIsRefused(t *testing.T) {
 	t.Chdir(t.TempDir())
 	reg := registryWith(t, map[string]string{flags.MCPConfig: "config/typo.json"})
-	if _, _, err := nativeToolsWith(reg, nil); err == nil {
+	if _, _, err := nativeToolsWith(context.Background(), reg, nil); err == nil {
 		t.Fatalf("%s named a file that does not exist and the harness started anyway", flags.MCPConfig)
 	} else if !strings.Contains(err.Error(), "config/typo.json") {
 		t.Errorf("the refusal does not name the path: %v", err)

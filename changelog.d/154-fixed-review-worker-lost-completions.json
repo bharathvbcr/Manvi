@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvi-review-worker` no longer loses a finished review when one submission to the relay fails or when it is stopped with `SIGTERM`. It retries a network error, `429` or `5xx` for up to 3 minutes, submits even while stopping, and logs each relay failure. Any other `4xx` is not retried. A review that is stopped midway is now reported to the relay as failed instead of being dropped."
+}

@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "When a review has more inline comments than the 50 the GitHub Action posts, the posted review says how many were left out. The least severe are the ones left out."
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,7 +30,7 @@ func TestManagedMcpServersResolvesConfiguredExecutables(t *testing.T) {
 	t.Setenv("MANVI_GITPULSE_MCP_BINARY", "")
 	t.Setenv("MANVI_MAP_BINARY", dm)
 
-	got := managedMcpServers("edit")
+	got := managedMcpServers(context.Background(), "edit")
 	if len(got) != 2 {
 		t.Fatalf("expected 2 MCP servers, got %+v", got)
 	}
@@ -46,7 +47,7 @@ func TestManagedMcpServersResolvesConfiguredExecutables(t *testing.T) {
 	t.Setenv("MANVI_WAYLODE_MCP_BINARY", filepath.Join(dir, "missing-waylode-mcp"))
 	t.Setenv("MANVI_GITPULSE_MCP_BINARY", gp)
 	t.Setenv("MANVI_MAP_BINARY", nonExec)
-	if none := managedMcpServers("edit"); len(none) != 0 {
+	if none := managedMcpServers(context.Background(), "edit"); len(none) != 0 {
 		t.Fatalf("expected missing/non-exec binaries to be skipped without fallback, got %+v", none)
 	}
 }
@@ -66,7 +67,7 @@ func TestManagedMcpServersFallsBackToLegacyGitpulseMcp(t *testing.T) {
 	t.Setenv("MANVI_GITPULSE_MCP_BINARY", gp)
 	t.Setenv("MANVI_MAP_BINARY", dm)
 
-	got := managedMcpServers("edit")
+	got := managedMcpServers(context.Background(), "edit")
 	if len(got) != 2 {
 		t.Fatalf("expected 2 MCP servers via fallback, got %+v", got)
 	}
@@ -83,14 +84,14 @@ func TestManagedMcpServersFallsBackToLegacyGitpulseMcp(t *testing.T) {
 	}
 	t.Setenv("PATH", pathDir)
 	t.Setenv("MANVI_GITPULSE_MCP_BINARY", filepath.Join(dir, "missing-gitpulse-mcp"))
-	got = managedMcpServers("edit")
+	got = managedMcpServers(context.Background(), "edit")
 	if len(got) != 1 || got[0].Name != "devmap" {
 		t.Fatalf("expected legacy opt-out to drop waylode server, got %+v", got)
 	}
 
 	// With both env vars unset, PATH prefers waylode-mcp and falls back to gitpulse-mcp.
 	t.Setenv("MANVI_GITPULSE_MCP_BINARY", "")
-	got = managedMcpServers("edit")
+	got = managedMcpServers(context.Background(), "edit")
 	if len(got) != 2 || got[0].Name != "waylode" || resolvedPath(t, got[0].Command) != resolvedPath(t, onPath) {
 		t.Fatalf("expected PATH waylode-mcp, got %+v", got)
 	}
@@ -101,7 +102,7 @@ func TestManagedMcpServersFallsBackToLegacyGitpulseMcp(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", onlyLegacyDir)
-	got = managedMcpServers("edit")
+	got = managedMcpServers(context.Background(), "edit")
 	if len(got) != 2 || got[0].Name != "waylode" || resolvedPath(t, got[0].Command) != resolvedPath(t, legacyOnPath) {
 		t.Fatalf("expected PATH fallback to gitpulse-mcp under server name waylode, got %+v", got)
 	}
@@ -130,7 +131,7 @@ func TestManagedMcpDevmapOptOutLeavesTheNavigationBinaryAlone(t *testing.T) {
 	t.Setenv("MANVI_MAP_BINARY", dm)
 
 	t.Setenv("MANVI_DEVMAP_MCP_BINARY", off)
-	got := managedMcpServers("edit")
+	got := managedMcpServers(context.Background(), "edit")
 	if len(got) != 1 || got[0].Name != "waylode" {
 		t.Fatalf("a non-executable MANVI_DEVMAP_MCP_BINARY must drop only the devmap server, got %+v", got)
 	}
@@ -139,13 +140,13 @@ func TestManagedMcpDevmapOptOutLeavesTheNavigationBinaryAlone(t *testing.T) {
 	}
 
 	t.Setenv("MANVI_DEVMAP_MCP_BINARY", other)
-	got = managedMcpServers("edit")
+	got = managedMcpServers(context.Background(), "edit")
 	if len(got) != 2 || got[1].Name != "devmap" || got[1].Command != other {
 		t.Fatalf("MANVI_DEVMAP_MCP_BINARY must pick the devmap server's binary, got %+v", got)
 	}
 
 	t.Setenv("MANVI_DEVMAP_MCP_BINARY", "")
-	got = managedMcpServers("edit")
+	got = managedMcpServers(context.Background(), "edit")
 	if len(got) != 2 || got[1].Command != dm {
 		t.Fatalf("an empty MANVI_DEVMAP_MCP_BINARY is unset and falls back to MANVI_MAP_BINARY, got %+v", got)
 	}
@@ -166,11 +167,11 @@ func TestManagedMcpInspectSessionsGetOnlyDevmap(t *testing.T) {
 	t.Setenv("MANVI_WAYLODE_MCP_BINARY", wl)
 	t.Setenv("MANVI_GITPULSE_MCP_BINARY", "")
 	t.Setenv("MANVI_MAP_BINARY", dm)
-	if got := managedMcpServers("inspect"); len(got) != 1 || got[0].Name != "devmap" {
+	if got := managedMcpServers(context.Background(), "inspect"); len(got) != 1 || got[0].Name != "devmap" {
 		t.Fatalf("inspect must get only devmap, got %+v", got)
 	}
 	for _, mode := range []string{"ask", "edit", "auto_review", "preapproved", "bypass"} {
-		if got := managedMcpServers(mode); len(got) != 2 {
+		if got := managedMcpServers(context.Background(), mode); len(got) != 2 {
 			t.Fatalf("%s: want waylode and devmap, got %+v", mode, got)
 		}
 	}
@@ -199,7 +200,7 @@ func TestManagedMcpDeduplicatesDevmapAndAttachesDevCouncil(t *testing.T) {
 	t.Setenv("MANVI_DEVCOUNCIL_MCP_BINARY", dc)
 
 	repoRoot := t.TempDir()
-	got := managedMcpServersFor("edit", repoRoot)
+	got := managedMcpServersFor(context.Background(), "edit", repoRoot)
 	if len(got) != 3 {
 		t.Fatalf("want waylode, devmap, devcouncil; got %+v", got)
 	}
@@ -212,13 +213,13 @@ func TestManagedMcpDeduplicatesDevmapAndAttachesDevCouncil(t *testing.T) {
 	}
 
 	// In inspect mode, devcouncil and waylode are both omitted so only read-only devmap runs.
-	if inspectGot := managedMcpServersFor("inspect", repoRoot); len(inspectGot) != 1 || inspectGot[0].Name != "devmap" {
+	if inspectGot := managedMcpServersFor(context.Background(), "inspect", repoRoot); len(inspectGot) != 1 || inspectGot[0].Name != "devmap" {
 		t.Fatalf("inspect must keep only devmap even when devcouncil is installed, got %+v", inspectGot)
 	}
 
 	// When devmap MCP is opted out, waylode keeps its embedded devmap_* tools (no WAYLODE_MCP_NO_DEVMAP).
 	t.Setenv("MANVI_DEVMAP_MCP_BINARY", off)
-	withoutDevmap := managedMcpServersFor("edit", repoRoot)
+	withoutDevmap := managedMcpServersFor(context.Background(), "edit", repoRoot)
 	if len(withoutDevmap) != 2 || withoutDevmap[0].Name != "waylode" || len(withoutDevmap[0].Env) != 0 {
 		t.Fatalf("waylode should omit WAYLODE_MCP_NO_DEVMAP when standalone devmap MCP is absent, got %+v", withoutDevmap)
 	}

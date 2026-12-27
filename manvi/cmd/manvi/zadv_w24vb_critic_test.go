@@ -39,7 +39,7 @@ func zadvCritic(t *testing.T, posture string, provider llm.Provider, model strin
 	for _, key := range []string{"MANVI_PROJECT_ROOT", "MANVI_ROOT", "DEVCOUNCIL_ROOT"} {
 		t.Setenv(key, "")
 	}
-	native, pipeline, err := nativeToolsWith(reg, nil)
+	native, pipeline, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Fatalf("the native tool surface could not be built: %v", err)
 	}
@@ -191,7 +191,7 @@ func TestZadv_w24vb_MergedParentToolsAreNotWorktreeRootedReaders(t *testing.T) {
 		wtArtifacts = nil
 	}
 	wtMCP := mcp.NewDisabledManager(repo, "test")
-	wtMap := warmMapClient(repo)
+	wtMap := warmMapClient(context.Background(), repo)
 	t.Cleanup(func() {
 		wtMCP.CloseAll()
 		_ = wtMap.Close()
@@ -200,7 +200,7 @@ func TestZadv_w24vb_MergedParentToolsAreNotWorktreeRootedReaders(t *testing.T) {
 		Root:         repo,
 		Gate:         wtGate,
 		Map:          wtMap,
-		Grep:         grepClient(repo),
+		Grep:         grepClient(context.Background(), repo),
 		Artifacts:    wtArtifacts,
 		ArtifactsErr: wtArtifactsErr,
 		MCP:          wtMCP,
@@ -351,7 +351,7 @@ func TestZadv_w24vb_ConcurrentJudgementsOnTwoWorktrees(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	native, pipeline, err := nativeToolsWith(reg, nil)
+	native, pipeline, err := nativeToolsWith(context.Background(), reg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

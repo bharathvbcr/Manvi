@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvi review` appends its progress to the file named by `MANVI_REVIEW_PROGRESS_FILE`: one JSON line (`manvi.review_progress/v1`) as it enters each phase and as each reviewer finishes, with counts only. A file it cannot use never affects the review. Go hosts get the same events from `serve.PRReviewDeps.OnProgress`."
+}

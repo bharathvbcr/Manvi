@@ -31,7 +31,7 @@ func parseWatchArgs(args []string) (bool, error) {
 // documented: the terminal is not a privileged consumer. The same events drive
 // the JSON face, so anything visible here is visible to a CI job or an editor
 // without a second code path to keep in step.
-func watch(out io.Writer, reg *flags.Registry, args []string) (err error) {
+func watch(ctx context.Context, out io.Writer, reg *flags.Registry, args []string) (err error) {
 	asJSON, err := parseWatchArgs(args)
 	if err != nil {
 		return err
@@ -63,9 +63,9 @@ func watch(out io.Writer, reg *flags.Registry, args []string) (err error) {
 	}
 	sink.Emit(ui.Event{Kind: ui.KindSessionStart, At: time.Now().UTC(), Posture: posture, Model: model})
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second) //nolint:gocritic // CLI watch entry point originates its own bounded poll context
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	client := storeClient()
+	client := storeClient(ctx)
 	defer client.Close()
 	if err := client.Available(ctx); err != nil {
 		sink.Emit(ui.Event{Kind: ui.KindError, At: time.Now().UTC(),

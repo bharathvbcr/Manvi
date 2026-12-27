@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` counts episodes in which a harness never started (`n_not_started`) and refuses to publish a run where one never did, instead of scoring them as failed tasks."
+}

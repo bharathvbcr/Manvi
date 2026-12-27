@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Two reviewers who report the same quoted line under two names for one category (`race-condition` and `concurrency`, say) now make one finding, at the stronger severity. Different categories on a line stay separate."
+}

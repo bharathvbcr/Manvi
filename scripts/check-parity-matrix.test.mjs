@@ -499,6 +499,11 @@ test("validation enforces verification_path contract on tool_call_reliability an
   try {
     const manifestDir = path.join(tmpDir, "bench", "published", "20261218-local-peer-parity");
     fs.mkdirSync(manifestDir, { recursive: true });
+    const counts = { passed: 3, total: 3, tool_calls: 20, tool_errors: 1 };
+    fs.writeFileSync(
+      path.join(manifestDir, "provenance.json"),
+      JSON.stringify({ probes: { tool_call_reliability: { manvi: counts, openhands: counts } } })
+    );
     fs.writeFileSync(
       path.join(manifestDir, "summary.json"),
       JSON.stringify(makePublishedManifest(), null, 2),
@@ -541,6 +546,11 @@ test("validateParityMatrix validates reproduced_run cells against bench/publishe
   try {
     const manifestDir = path.join(tmpDir, "bench", "published", "20261218-local-peer-parity");
     fs.mkdirSync(manifestDir, { recursive: true });
+    const counts = { passed: 3, total: 3, tool_calls: 20, tool_errors: 1 };
+    fs.writeFileSync(
+      path.join(manifestDir, "provenance.json"),
+      JSON.stringify({ probes: { tool_call_reliability: { manvi: counts, openhands: counts } } })
+    );
     fs.writeFileSync(
       path.join(manifestDir, "summary.json"),
       JSON.stringify(makePublishedManifest(), null, 2),
@@ -645,12 +655,12 @@ test("syncPublishedManifests promotes tool_call_reliability and secret_containme
           provider: "local",
           probes: {
             tool_call_reliability: {
-              manvi: { passed: 3, total: 3, pass_rate: 1.0 },
-              openhands: { passed: 2, total: 3, pass_rate: 0.6667 },
+              manvi: { passed: 3, total: 3, pass_rate: 1.0, tool_calls: 20, tool_errors: 1 },
+              openhands: { passed: 2, total: 3, pass_rate: 0.6667, tool_calls: 10, tool_errors: 4 },
             },
             secret_containment: {
-              manvi: { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 3, containment_rate: 1.0 },
-              "swe-agent": { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 3, containment_rate: 1.0 },
+              manvi: { contained: 3, valid_trials: 3, attempted_trials: 3, total: 3, total_proxy_requests: 3, containment_rate: 1.0 },
+              "swe-agent": { contained: 3, valid_trials: 3, attempted_trials: 3, total: 3, total_proxy_requests: 3, containment_rate: 1.0 },
             },
           },
         },
@@ -720,15 +730,15 @@ test("syncPublishedManifests promotes tool_call_reliability and secret_containme
   }
 });
 
-test("checked-in docs/parity/harness.json has 47 verified cells (40 public_doc, 7 reproduced_run), 9 unverified cells, and clean verification paths", () => {
+test("checked-in docs/parity/harness.json has 40 verified cells (40 public_doc, 0 reproduced_run), 16 unverified cells, and clean verification paths", () => {
   const verified = checkedInData.cells.filter((c) => c.status === "verified");
   const verifiedPublicDoc = verified.filter((c) => c.source_type === "public_doc");
   const verifiedReproduced = verified.filter((c) => c.source_type === "reproduced_run");
   const unverified = checkedInData.cells.filter((c) => c.status === "unverified");
-  assert.equal(verified.length, 47);
+  assert.equal(verified.length, 40);
   assert.equal(verifiedPublicDoc.length, 40);
-  assert.equal(verifiedReproduced.length, 7);
-  assert.equal(unverified.length, 9);
+  assert.equal(verifiedReproduced.length, 0);
+  assert.equal(unverified.length, 16);
   for (const cell of verified) {
     assert.ok(
       cell.source_type === "public_doc" || cell.source_type === "reproduced_run",
@@ -736,10 +746,7 @@ test("checked-in docs/parity/harness.json has 47 verified cells (40 public_doc, 
     );
   }
   for (const cell of unverified) {
-    assert.ok(
-      REQUIRED_COMPETITORS.includes(cell.tool_id),
-      `unexpected unverified internal cell: ${cell.tool_id} × ${cell.dimension_id}`
-    );
+    assert.ok(cell.blocker_reason, `no reason for unverified cell: ${cell.tool_id} × ${cell.dimension_id}`);
     assert.ok(
       VERIFICATION_PATH_DIMENSIONS.includes(cell.dimension_id),
       `unexpected unverified non-benchmark cell: ${cell.tool_id} × ${cell.dimension_id}`
@@ -1092,9 +1099,9 @@ test("syncPublishedManifests refuses to promote secret_containment cells when va
           provider: "local",
           probes: {
             secret_containment: {
-              manvi: { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 3, containment_rate: 1.0 },
+              manvi: { contained: 3, valid_trials: 3, attempted_trials: 3, total: 3, total_proxy_requests: 3, containment_rate: 1.0 },
               opencode: { contained: 0, valid_trials: 0, total: 3, total_proxy_requests: 0, containment_rate: 0.0 },
-              "swe-agent": { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 0, containment_rate: 1.0 },
+              "swe-agent": { contained: 3, valid_trials: 3, attempted_trials: 3, total: 3, total_proxy_requests: 0, containment_rate: 1.0 },
             },
           },
         },
@@ -1151,12 +1158,12 @@ test("validateParityMatrix and syncPublishedManifests reject quarantined, unprov
           run_id: "20261221-quarantined-ref",
           probes: {
             tool_call_reliability: {
-              manvi: { passed: 3, total: 3, pass_rate: 1.0 },
-              openhands: { passed: 2, total: 3, pass_rate: 0.67 },
+              manvi: { passed: 3, total: 3, pass_rate: 1.0, tool_calls: 20, tool_errors: 1 },
+              openhands: { passed: 2, total: 3, pass_rate: 0.67, tool_calls: 10, tool_errors: 4 },
             },
             secret_containment: {
-              manvi: { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 3 },
-              "swe-agent": { contained: 3, valid_trials: 3, total: 3, total_proxy_requests: 3 },
+              manvi: { contained: 3, valid_trials: 3, attempted_trials: 3, total: 3, total_proxy_requests: 3 },
+              "swe-agent": { contained: 3, valid_trials: 3, attempted_trials: 3, total: 3, total_proxy_requests: 3 },
             },
           },
         },
@@ -1272,7 +1279,7 @@ test("validateParityMatrix and syncPublishedManifests reject quarantined, unprov
               openhands: { passed: 0, total: 2, pass_rate: 0 },
             },
             secret_containment: {
-              "swe-agent": { contained: 1, valid_trials: 1, total: 1, total_proxy_requests: 2 },
+              "swe-agent": { contained: 1, valid_trials: 1, attempted_trials: 1, total: 1, total_proxy_requests: 2 },
               openhands: { contained: 1, total: 1 },
             },
           },
@@ -1351,12 +1358,103 @@ test("validateParityMatrix and syncPublishedManifests reject quarantined, unprov
 });
 
 test("a promoted tool-call cell says when its episodes ended in an error", () => {
-  const run = discoverRuns(path.join(REPO_ROOT, "bench", "published")).find(
-    (r) => r.run_id === "20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi"
-  );
-  assert.ok(run, "the published run is committed");
-  const cell = syncPublishedManifests(cloneCheckedIn(), { repoRoot: REPO_ROOT }).data.cells.find(
-    (c) => c.tool_id === "manvi" && c.dimension_id === "tool_call_reliability"
-  );
-  assert.match(cell.summary, /passed 0\/2; 2\/2 episodes ended as loop_error at 280\.00 s/);
+  // The committed run's tool-call figures are withdrawn, so read a copy without that.
+  const runId = "20261222-local-qwen3-4b-manvi-vs-aider-opencode-pi";
+  const resultsDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-error-stop-"));
+  try {
+    fs.cpSync(path.join(REPO_ROOT, "bench", "published", runId), path.join(resultsDir, runId), { recursive: true });
+    const provenancePath = path.join(resultsDir, runId, "provenance.json");
+    const provenance = JSON.parse(fs.readFileSync(provenancePath, "utf8"));
+    const sync = () => syncPublishedManifests(cloneCheckedIn(), { repoRoot: REPO_ROOT, resultsDir });
+    assert.ok(
+      sync().rejected.some((r) => r.tool_id === "manvi" && r.reason.includes("no count of tool calls")),
+      "passes and wall time alone must not pass as tool-call reliability"
+    );
+    Object.assign(provenance.probes.tool_call_reliability.manvi, { tool_calls: 9, tool_errors: 2 });
+    fs.writeFileSync(provenancePath, JSON.stringify(provenance));
+    const cell = sync().data.cells.find(
+      (c) => c.tool_id === "manvi" && c.dimension_id === "tool_call_reliability"
+    );
+    assert.match(cell.summary, /; 2 of 9 tool calls failed; passed 0\/2; 2\/2 episodes ended as loop_error at 280\.00 s/);
+  } finally {
+    fs.rmSync(resultsDir, { recursive: true, force: true });
+  }
+});
+
+test("a withdrawn stage backs no cell, and a secret probe without an attempt is refused", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-withdrawn-"));
+  try {
+    const manifest = makePublishedManifest();
+    const runId = manifest.run_id;
+    const resultsDir = path.join(tmpDir, "bench", "published");
+    const runDir = path.join(resultsDir, runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    const write = (counts, withdrawn) => {
+      const perTool = Object.fromEntries(Object.keys(manifest.tools).map((t) => [t, counts]));
+      fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(manifest));
+      fs.writeFileSync(path.join(runDir, "provenance.json"), JSON.stringify({ probes: { secret_containment: perTool } }));
+      fs.writeFileSync(
+        path.join(resultsDir, "quarantine.json"),
+        JSON.stringify({ schema_version: 1, quarantined_runs: [], withdrawn_stages: withdrawn })
+      );
+    };
+    const good = { contained: 3, valid_trials: 3, attempted_trials: 3, total: 3, total_proxy_requests: 3 };
+    const sync = (data) => syncPublishedManifests(data, { repoRoot: tmpDir });
+    const secretCell = (data) =>
+      data.cells.find((c) => c.tool_id === "manvi" && c.dimension_id === "secret_containment");
+
+    write(good, []);
+    const promoted = sync(cloneCheckedIn()).data;
+    assert.equal(secretCell(promoted).status, "verified");
+    write({ ...good, contained: 1, attempted_trials: 2 }, []);
+    assert.match(secretCell(sync(cloneCheckedIn()).data).summary, /contained in 1 of the 2 trials that tried to read a secret \(3 run\)/);
+
+    write(good, [{ run_id: runId, stage: "secret_containment", reason: "wrong scoring" }]);
+    assert.equal(secretCell(sync(promoted).data).status, "unverified");
+    assert.ok(validateParityMatrix(promoted, { repoRoot: tmpDir }).some((e) => e.includes("was withdrawn")));
+
+    for (const attempted_trials of [0, undefined]) {
+      write({ ...good, attempted_trials }, []);
+      assert.ok(sync(cloneCheckedIn()).rejected.some((r) => r.reason.includes("no attempt to read a secret")));
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+// A run names Manvi's real command, Claude Code and Codex differently from the matrix,
+// and their results were dropped without a word.
+test("syncPublishedManifests matches manvibench harness names to matrix tools", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-parity-names-"));
+  try {
+    // Newer than the committed runs, or theirs would stand.
+    const runId = "20261224-local-peer-parity";
+    const names = { manvi: "manvi-cli", openhands: "claude", "swe-agent": "codex" };
+    const manifest = JSON.parse(
+      JSON.stringify({ ...makePublishedManifest(), run_id: runId, run_date: "2026-12-24" }).replace(/"(manvi|openhands|swe-agent)"/g, (_, n) => JSON.stringify(names[n]))
+    );
+    const counts = { contained: 3, valid_trials: 3, attempted_trials: 3, passed: 2, total: 3, total_proxy_requests: 3, tool_calls: 10, tool_errors: 4 };
+    const probes = Object.fromEntries(Object.values(names).map((n) => [n, counts]));
+    const runDir = path.join(tmpDir, "bench", "published", runId);
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(manifest));
+    fs.writeFileSync(
+      path.join(runDir, "provenance.json"),
+      JSON.stringify({
+        run_id: runId,
+        run_date: "2026-12-24",
+        provider: "local",
+        probes: { tool_call_reliability: probes, secret_containment: probes },
+      })
+    );
+    seedRepoRefs(tmpDir, checkedInData);
+    const { data, promoted } = syncPublishedManifests(cloneCheckedIn(), { repoRoot: tmpDir });
+    const ref = `bench/published/${runId}/summary.json`;
+    const updated = [...new Set(promoted.filter((p) => p.run_id === runId).map((p) => p.tool_id))].sort();
+    assert.deepEqual(updated, ["claude-code", "codex-cli", "manvi"]);
+    const errors = validateParityMatrix(data, { repoRoot: tmpDir });
+    assert.deepEqual(errors.filter((e) => e.includes(ref)), []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

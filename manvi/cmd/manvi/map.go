@@ -41,7 +41,7 @@ func mapCommand(ctx context.Context, out io.Writer, reg *flags.Registry, args []
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	client := mapClient(projectRoot())
+	client := mapClient(ctx, projectRoot())
 
 	switch sub {
 	case "build":

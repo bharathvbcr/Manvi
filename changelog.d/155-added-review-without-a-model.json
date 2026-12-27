@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "A pull request review says what read the change. `review_kind` is `agent`, `lappi_triage` or `deterministic`, and a review no model took part in, or whose reviewers all failed, starts its summary with that. The signed attestation carries the kind when no reviewer persona read the change. The findings of the gate Manvi runs itself are now listed in every review's summary and placed as inline comments, marked `source: pr_gate` and signed `manvi-checks`, on the diff lines they name. The summary calls them Manvi's own checks and says a separate DevCouncil gate on the pull request may run more and decides on its own. Inline comments come most severe first."
+}
