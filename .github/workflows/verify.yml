@@ -1027,7 +1027,9 @@ jobs:
     name: downstream compatibility (Waylode & Vani)
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # Waylode's compatibility workflow may run for 60 minutes; the wait below
+    # outlasts it, and this limit outlasts the wait.
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -1042,7 +1044,7 @@ jobs:
           RELEASE_COMMIT: ${{ github.sha }}
           MANVI_RUN_ID: ${{ github.run_id }}
           MANVI_RUN_ATTEMPT: ${{ github.run_attempt }}
-          CONSUMER_GATE_TIMEOUT_SECONDS: "1800"
+          CONSUMER_GATE_TIMEOUT_SECONDS: "3900"
         run: bash scripts/release-consumer-gate.sh
 
   # Drift check against DevCouncil main. The gate job builds devmap and dcverify

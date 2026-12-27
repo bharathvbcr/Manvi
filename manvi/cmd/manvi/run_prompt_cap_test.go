@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -82,7 +83,12 @@ func TestAStdinThatCannotBeExaminedIsReported(t *testing.T) {
 	if err == nil {
 		t.Fatalf("a closed stdin read as %q with no error", got)
 	}
-	if !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "stdin") {
-		t.Errorf("err = %v, want the stat failure, naming stdin", err)
+	if !strings.Contains(err.Error(), "stdin") {
+		t.Errorf("err = %v, want it to name stdin", err)
+	}
+	// Windows examines the closed handle itself and reports it as invalid,
+	// which is not os.ErrClosed.
+	if runtime.GOOS != "windows" && !errors.Is(err, os.ErrClosed) {
+		t.Errorf("err = %v, want the stat failure", err)
 	}
 }

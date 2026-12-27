@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -205,11 +206,12 @@ func Organize(ctx context.Context, board SuggestStore, raw json.RawMessage) (Org
 	for i, status := range suggestOpenStatuses {
 		statusRank[status] = i
 	}
-	slices.SortFunc(changes, func(a, b OrganizeChange) int {
-		if c := cmp.Compare(statusRank[a.Status], statusRank[b.Status]); c != 0 {
-			return c
+	sort.Slice(changes, func(i, j int) bool {
+		a, b := &changes[i], &changes[j]
+		if statusRank[a.Status] != statusRank[b.Status] {
+			return statusRank[a.Status] < statusRank[b.Status]
 		}
-		return strings.Compare(a.ID, b.ID)
+		return a.ID < b.ID
 	})
 
 	order := []OrganizeOrder{}
@@ -394,6 +396,6 @@ func organizeGroups(items []*suggestItem, byID map[string]*suggestItem, inScope 
 		}
 		groups = append(groups, OrganizeGroup{Kind: "duplicate_of", Keep: keep, Members: members})
 	}
-	slices.SortFunc(groups, func(a, b OrganizeGroup) int { return strings.Compare(a.Keep, b.Keep) })
+	sort.Slice(groups, func(i, j int) bool { return groups[i].Keep < groups[j].Keep })
 	return groups
 }

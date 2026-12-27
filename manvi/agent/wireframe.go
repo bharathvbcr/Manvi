@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"sort"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
@@ -408,7 +409,7 @@ func toolsNoticeText(offered, declared []string) string {
 // sends are the same bytes on every request.
 func sortedTools(schemas []llm.ToolSchema) []llm.ToolSchema {
 	out := slices.Clone(schemas)
-	slices.SortStableFunc(out, func(a, b llm.ToolSchema) int { return strings.Compare(a.Name, b.Name) })
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
 }
 

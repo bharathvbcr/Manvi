@@ -5,7 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -179,7 +179,7 @@ func hydrateBoardLinks(ctx context.Context, board SuggestStore, items []*suggest
 	if len(queue) == 0 {
 		return nil
 	}
-	slices.SortFunc(queue, func(a, b entry) int {
+	order := func(a, b entry) int {
 		if a.want != b.want {
 			if a.want {
 				return -1
@@ -193,7 +193,8 @@ func hydrateBoardLinks(ctx context.Context, board SuggestStore, items []*suggest
 			return c
 		}
 		return cmp.Compare(a.index, b.index)
-	})
+	}
+	sort.Slice(queue, func(i, j int) bool { return order(queue[i], queue[j]) < 0 })
 	if len(queue) > opts.limit {
 		queue = queue[:opts.limit]
 	}

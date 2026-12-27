@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -524,7 +525,7 @@ func plural(n int, noun string) string {
 // suggestReason is the one-line why: the largest contributions, in order.
 func suggestReason(signals []SuggestSignal) string {
 	sorted := slices.Clone(signals)
-	slices.SortStableFunc(sorted, func(a, b SuggestSignal) int { return cmp.Compare(b.Points, a.Points) })
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Points > sorted[j].Points })
 	var parts []string
 	for _, s := range sorted {
 		if s.Points <= 0 || len(parts) == 3 {
