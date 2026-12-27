@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
@@ -267,8 +268,8 @@ func ReadWorkspaceImage(parent *os.Root, leaf, source string) (ImageAttachment, 
 // ResolveWorkspaceImage lexically validates a markdown image target against
 // workspaceRoot without performing any filesystem I/O on rawTarget. Remote
 // URLs (http, https, data, file, etc.), UNC/device/NT namespace paths, parent
-// traversal, and unsafe Windows path aliases are refused upfront. Containment
-// against symlinks, hardlinks, FIFOs, and TOCTOU swaps is enforced by
+// traversal, and on Windows its unsafe path aliases are refused upfront.
+// Containment against symlinks, hardlinks, FIFOs, and TOCTOU swaps is enforced by
 // treefile (*os.Root) when the returned relative source is opened.
 func ResolveWorkspaceImage(workspaceRoot, rawTarget string) (path, source string, err error) {
 	target := strings.TrimSpace(rawTarget)
@@ -298,23 +299,33 @@ func ResolveWorkspaceImage(workspaceRoot, rawTarget string) (path, source string
 	if err != nil {
 		return "", "", err
 	}
-	var rel string
 	if filepath.IsAbs(target) {
 		r, relErr := filepath.Rel(absRoot, filepath.Clean(target))
 		if relErr != nil || r == "." || !filepath.IsLocal(r) {
 			return "", "", errors.New("image path escapes workspace root")
 		}
-		rel, err = winpath.CleanRelative(filepath.ToSlash(r), false)
-		if err != nil {
-			return "", "", errors.New("image path escapes workspace root")
-		}
-	} else {
-		rel, err = winpath.CleanRelative(target, false)
-		if err != nil {
-			return "", "", errors.New("image path escapes workspace root")
-		}
+		target = r
+	}
+	rel, err := cleanImageRel(target)
+	if err != nil {
+		return "", "", errors.New("image path escapes workspace root")
 	}
 	return filepath.Join(absRoot, filepath.FromSlash(rel)), rel, nil
+}
+
+// cleanImageRel is a workspace-relative image path in slash-separated form, or
+// an error when it names the workspace itself or anything outside it. Windows
+// also refuses the names it would read as something else. Other hosts allow any
+// file name, a ':' included.
+func cleanImageRel(p string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return winpath.CleanRelative(p, false)
+	}
+	cleaned := filepath.Clean(p)
+	if cleaned == "." || !filepath.IsLocal(cleaned) {
+		return "", fmt.Errorf("%q is not a file below the workspace", p)
+	}
+	return filepath.ToSlash(cleaned), nil
 }
 
 func hasNonLocalImageScheme(target string) bool {
