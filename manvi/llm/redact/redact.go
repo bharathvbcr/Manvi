@@ -42,6 +42,10 @@ var (
 	// It intentionally omits prompt text, diff fragments, and subprocess output.
 	ErrRedactionFailed = errors.New("redact: egress redaction failed")
 
+	// ErrTextTooLarge is wrapped with ErrRedactionFailed when one string is
+	// over what dcredact accepts, so a caller can say that and not guess.
+	ErrTextTooLarge = errors.New("redact: text is over dcredact's size limit")
+
 	// errInvalidJSON signals scrubToolCallArguments to fall back to raw byte
 	// scrubbing when JSON decoding fails or exceeds nesting limits.
 	errInvalidJSON = errors.New("redact: invalid json")
@@ -72,6 +76,10 @@ type Provider struct {
 	// (typically *credentials.Scrubber). If non-nil and unarmed (returns
 	// credentials.Withheld), Stream fails closed.
 	Credentials CredentialCleaner
+
+	// LookBehindEscapes also scrubs what JSON escapes hide. Off unless a
+	// caller sets it, so existing callers are sent the same text as before.
+	LookBehindEscapes bool
 
 	// RearmCredentials is an optional callback invoked once per Stream call
 	// before scrubbing so callers can re-arm Credentials with newly discovered
@@ -337,7 +345,13 @@ func (p *Provider) scrubText(ctx context.Context, dcScrubber *dcredact.Scrubber,
 		}
 		current = cleaned
 	}
+	if dcScrubber.Client != nil && len(current) > dcredact.MaxTextBytes {
+		return "", fmt.Errorf("%w: %w", ErrRedactionFailed, ErrTextTooLarge)
+	}
 	scrubbed, err := dcScrubber.Scrub(ctx, current)
+	if err == nil && p.LookBehindEscapes {
+		scrubbed, err = p.scrubEncoded(ctx, dcScrubber, scrubbed)
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return "", fmt.Errorf("%w: %w", ErrRedactionFailed, ctx.Err())
@@ -349,6 +363,99 @@ func (p *Provider) scrubText(ctx context.Context, dcScrubber *dcredact.Scrubber,
 		return "", ErrRedactionFailed
 	}
 	return scrubbed, nil
+}
+
+// jsonEscapes are the escapes a JSON encoder writes that hide a boundary.
+var jsonEscapes = []struct {
+	escape string
+	plain  byte
+}{
+	{`\"`, '"'}, {`\n`, '\n'}, {`\r`, '\r'}, {`\t`, '\t'}, {`\/`, '/'},
+	{`\u0026`, '&'}, {`\u003c`, '<'}, {`\u003e`, '>'},
+}
+
+// unescapeJSON is text with those escapes undone, and where in text each byte
+// of the result came from; the last entry is len(text). An escaped backslash is
+// kept as it is, so that what follows it is not read as an escape.
+func unescapeJSON(text string) (string, []int) {
+	plain := make([]byte, 0, len(text))
+	from := make([]int, 0, len(text)+1)
+next:
+	for i := 0; i < len(text); {
+		if text[i] == '\\' {
+			if i+1 < len(text) && text[i+1] == '\\' {
+				plain, from = append(plain, '\\', '\\'), append(from, i, i+1)
+				i += 2
+				continue
+			}
+			for _, e := range jsonEscapes {
+				if strings.HasPrefix(text[i:], e.escape) {
+					plain, from = append(plain, e.plain), append(from, i)
+					i += len(e.escape)
+					continue next
+				}
+			}
+		}
+		plain, from = append(plain, text[i]), append(from, i)
+		i++
+	}
+	return string(plain), append(from, len(text))
+}
+
+// scrubEncoded takes a second look at text that may hold JSON, a tool result
+// among them: a value after an escaped line break or tab, or between escaped
+// quotes, has no boundary a pattern can see. The text is returned as given
+// unless the second look removes something, and then only those places change
+// where they can be found again.
+func (p *Provider) scrubEncoded(ctx context.Context, dcScrubber *dcredact.Scrubber, text string) (string, error) {
+	plain, from := unescapeJSON(text)
+	if plain == text {
+		return text, nil
+	}
+	current := plain
+	if p.Credentials != nil {
+		current = p.Credentials.Clean(current)
+		if strings.HasPrefix(current, credentials.Withheld) {
+			return "", ErrCredentialScrubberUnarmed
+		}
+	}
+	again, err := dcScrubber.Scrub(ctx, current)
+	if err != nil || again == plain {
+		return text, err
+	}
+	return inPlace(text, plain, again, from), nil
+}
+
+// inPlace puts into text the places where redacted differs from plain, its
+// unescaped form, so that the rest keeps its escapes. When the result would not
+// read back as redacted, redacted is returned whole.
+func inPlace(text, plain, redacted string, from []int) string {
+	before, after := strings.SplitAfter(plain, "\n"), strings.SplitAfter(redacted, "\n")
+	if len(before) != len(after) {
+		before, after = []string{plain}, []string{redacted}
+	}
+	var out strings.Builder
+	copied, at := 0, 0
+	for i, line := range before {
+		if line != after[i] {
+			head, tail := 0, 0
+			for head < min(len(line), len(after[i])) && line[head] == after[i][head] {
+				head++
+			}
+			for tail < min(len(line), len(after[i]))-head && line[len(line)-1-tail] == after[i][len(after[i])-1-tail] {
+				tail++
+			}
+			out.WriteString(text[copied:from[at+head]])
+			out.WriteString(after[i][head : len(after[i])-tail])
+			copied = from[at+len(line)-tail]
+		}
+		at += len(line)
+	}
+	out.WriteString(text[copied:])
+	if back, _ := unescapeJSON(out.String()); back != redacted {
+		return redacted
+	}
+	return out.String()
 }
 
 func scrubBlocks(blocks []llm.ContentBlock, scrub func(string) (string, error)) (scrubResult, error) {

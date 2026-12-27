@@ -1,0 +1,8 @@
+{
+  "kind": "changed",
+  "consumers": ["waylode", "jarvis", "serve"],
+  "summary": "Task verification and automatic task suggestions need `dcredact` when the model is not on loopback, as pull request review does: every request is redacted first. Without it nothing is sent, a verification is recorded as degraded with no criterion judged, and automatic suggestions pause and say why. A model on loopback needs nothing and is sent text unchecked, even if that local server passes it on to a hosted model. An automatic suggestion whose task holds what looks like a credential is not sent to such a model. What you start yourself is sent as before. Files with a secret name, `.env.example` and source under `secrets/` or `credentials/` among them, are left out of the diff a verification is shown, on every model: that verification is then degraded and names them, and the model may mark a criterion it cannot judge without one as not judged. A pattern search does not find everything.",
+  "migration_steps": [
+    "With a cloud model, install `dcredact` with the analysis suite in Waylode's setup, or set `MANVI_REDACT_BINARY`."
+  ]
+}

@@ -12,7 +12,10 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
 	"github.com/bharathvbcr/Manvi/manvi/prompt"
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
@@ -25,6 +28,9 @@ const criticBuildTimeout = 30 * time.Second
 type criticRuntime struct {
 	runner *subAgentRunner
 	def    agents.Definition
+	// scrubber holds this process's own credentials, removed from a request
+	// that leaves the machine. Nil in a runtime a test builds.
+	scrubber *credentials.Scrubber
 }
 
 // serveCritic is the serve.VerifyCritic `manvi serve` hands the verification
@@ -48,6 +54,9 @@ type criticRuntime struct {
 type serveCritic struct {
 	mu      sync.Mutex
 	runtime *criticRuntime
+	// egress redacts every request to a model that is not on this machine,
+	// resolved per Judge for the worktree being judged and never cached.
+	egress serve.ModelEgress
 	// build resolves the runtime on first use. A field so a test can supply a
 	// scripted provider and registry without standing up a harness.
 	build func(context.Context) (*criticRuntime, error)
@@ -117,9 +126,26 @@ func (c *serveCritic) Judge(ctx context.Context, worktree, prompt string, criter
 	// A verdict goes to the advisor tier. Without a tier the child inherits the
 	// session's model, which is the tier profile bypassed.
 	req.Tier = agents.Route(runtime.def, true, true, 1)
-	result, err := runtime.runner.RunSubAgent(ctx, req)
+	egress := c.egress
+	if own := runtime.scrubber; own != nil {
+		egress.Credentials = own
+		egress.Rearm = func() { armScrubber(own, nil) }
+	}
+	// Guarded where each child is placed, so a tier, fallback or escalation
+	// onto another provider is held to the same rule as the first.
+	runner := runtime.runner.guarded(func(ctx context.Context, p llm.Provider, prompt string) (llm.Provider, string, error) {
+		guarded, err := egress.Guard(ctx, root, p)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, redacted := guarded.(*redact.Provider); redacted {
+			prompt = serve.RedactionNote + serve.CutPartialDiffLine(prompt)
+		}
+		return guarded, prompt, nil
+	})
+	result, err := runner.RunSubAgent(ctx, req)
 	if err != nil {
-		return "", err
+		return "", serve.ExplainEgress(err)
 	}
 	return result.Summary, nil
 }
@@ -154,7 +180,7 @@ func buildCriticRuntime(ctx context.Context, reg *flags.Registry) (*criticRuntim
 		return nil, errors.New("the harness built no sub-agent runner")
 	}
 	runner.attach(env.subAgentConfig(reg, pipeline, native, &subAgentMeter{}, coreToolsOnly(reg, env.provider.Name())))
-	return &criticRuntime{runner: runner, def: def}, nil
+	return &criticRuntime{runner: runner, def: def, scrubber: env.scrubber}, nil
 }
 
 // assembleVerifyCriticPrompt builds the verification critic's system prompt
