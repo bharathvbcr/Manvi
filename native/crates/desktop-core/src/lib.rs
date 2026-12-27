@@ -144,6 +144,13 @@ pub fn bounded_text(text: String) -> Result<String> {
     }
 }
 
+/// [`bounded_text`] for an API that hands back UTF-16, such as a Windows
+/// `BSTR`. An unpaired surrogate becomes U+FFFD, so the element is still
+/// reported, and the limit is on the converted text.
+pub fn bounded_utf16_text(units: &[u16]) -> Result<String> {
+    bounded_text(String::from_utf16_lossy(units))
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
 pub struct Bounds {
     pub x: f64,
@@ -648,6 +655,25 @@ mod tests {
         let over = bounded_text("a".repeat(MAX_TEXT_BYTES + 1)).unwrap_err();
         assert_eq!(over.code, "attribute_limit");
         assert_eq!(over.delivery, Delivery::NotSent);
+    }
+    #[test]
+    fn bounded_utf16_text_replaces_unpaired_surrogates_and_keeps_the_limit() {
+        let text: Vec<u16> = "a\u{e9}\u{1f600}\0z".encode_utf16().collect();
+        assert_eq!(bounded_utf16_text(&text).unwrap(), "a\u{e9}\u{1f600}\0z");
+        assert_eq!(bounded_utf16_text(&[]).unwrap(), "");
+        let unpaired = [0x61, 0xD800, 0x62, 0xDC00];
+        assert_eq!(bounded_utf16_text(&unpaired).unwrap(), "a\u{fffd}b\u{fffd}");
+        // The limit counts UTF-8 bytes: each of these units becomes three.
+        let fits = vec![0xD800; MAX_TEXT_BYTES / 3];
+        assert_eq!(
+            bounded_utf16_text(&fits).unwrap().len(),
+            MAX_TEXT_BYTES / 3 * 3
+        );
+        let over = vec![0xD800; MAX_TEXT_BYTES / 3 + 1];
+        assert_eq!(
+            bounded_utf16_text(&over).unwrap_err().code,
+            "attribute_limit"
+        );
     }
     fn node(id: &str, name: &str) -> Node {
         Node {
