@@ -1,16 +1,13 @@
 package serve
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"math"
-	"slices"
+	"sort"
 	"sync"
 	"time"
-
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 )
 
 const (
@@ -179,9 +176,7 @@ func (p *BudgetPool) hydrate(ctx context.Context) error {
 		// early spend: replaying the rest would lose exhausted groups and spend.
 		return fmt.Errorf("hydrate budget pool from dc-store: %s evidence exceeds one list; refusing to restore groups from a partial history", BudgetPoolEvidenceType)
 	}
-	slices.SortFunc(rows, func(a, b store.EvidenceRow) int {
-		return cmp.Compare(a.ID, b.ID)
-	})
+	sort.Slice(rows, func(i, j int) bool { return rows[i].ID < rows[j].ID })
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, row := range rows {
