@@ -967,6 +967,13 @@ again, and the refusal prints the requested posture, egress mode, allowed domain
 and writable roots under `sandbox:` next to the command. Containment is not
 available on Windows (`posture: contained` fails closed there).
 
+On Linux, where bubblewrap cannot run, the OS sandbox falls back to Landlock,
+unless Manvi runs as root (including as root in a container): there it refuses
+instead, because Landlock does not stop root from changing the mode of files
+outside the workspace or from signalling other processes. Run Manvi as an
+ordinary user, or install or allow bubblewrap. `manvi doctor` shows what this
+host has.
+
 ---
 
 ## Repository Auto-Preparation Lifecycle

@@ -554,7 +554,7 @@ func TestHostRPCDynamicRelayCreditAuthorizer(t *testing.T) {
 		deps.Now = func() time.Time { return fixedNow }
 		deps.CreditAuthorizerProvider = creditAuthProvider
 	})
-	managed, err := NewManagedRunner(h.client, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+	managed, err := NewManagedRunner(t.Context(), h.client, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
 		return &managedTestSession{}, nil
 	}, func(err error) string { return err.Error() })
 	if err != nil {

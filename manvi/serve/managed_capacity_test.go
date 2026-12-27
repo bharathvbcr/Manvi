@@ -22,7 +22,7 @@ import (
 func capacityRunner(t *testing.T) *ManagedRunner {
 	t.Helper()
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
-	runner, err := NewManagedRunner(client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+	runner, err := NewManagedRunner(t.Context(), client, func(context.Context, codingagent.Options) (ManagedSession, error) {
 		t.Error("a capacity probe must never start a provider")
 		return nil, fmt.Errorf("no provider in a capacity probe")
 	}, func(err error) string { return err.Error() })
