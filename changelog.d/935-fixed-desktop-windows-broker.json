@@ -1,0 +1,6 @@
+{
+  "kind": "fixed",
+  "consumers": ["waylode", "jarvis", "cli"],
+  "summary": "Fixed the Windows desktop broker: it compiles again with the current `windows` crate, and an element with no child or no next sibling is no longer treated as a failure while reading an accessibility tree.",
+  "pr": 935
+}
