@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
 // A terminal that is dropped a file types its path as a shell would need it.
@@ -55,6 +57,48 @@ func TestAttachReadsPathsAsAShellWouldWriteThem(t *testing.T) {
 		a.runAttachCommand(v, arg)
 		if len(v.Prompt.InspectImages()) != 0 || !strings.Contains(a.notice, "cannot attach image") {
 			t.Errorf("/attach %s said %q", arg, a.notice)
+		}
+	}
+}
+
+func TestAttachAndShellPathRejectUNCDeviceAndFourSlashFileURLs(t *testing.T) {
+	root := t.TempDir()
+	hazardous := []string{
+		"//attacker.example/share/img.png",
+		`\\attacker.example\share\img.png`,
+		`/\attacker.example/share/img.png`,
+		`\/attacker.example\share\img.png`,
+		`\\?\UNC\attacker.example\share\img.png`,
+		`\\.\pipe\img.png`,
+		`\??\C:\img.png`,
+		"CON.png",
+		"file:////attacker.example/share/img.png",
+		"file://localhost//attacker.example/share/img.png",
+		`file:///\\attacker.example\share\img.png`,
+		"file:///%5c%5cattacker.example/share/img.png",
+		"file:///?/UNC/attacker.example/share/img.png",
+	}
+	for _, raw := range hazardous {
+		if got := shellPath(raw); got != raw {
+			t.Errorf("shellPath(%q) = %q, want unchanged (refused)", raw, got)
+		}
+		a := NewApp(Dark(), &stubHost{})
+		a.Theme.WorkspaceRoot = root
+		probed := false
+		a.openImage = func(path string) (ui.ImageAttachment, error) {
+			probed = true
+			return ui.ImageAttachment{}, os.ErrNotExist
+		}
+		v := a.AddSession("S1", "main")
+		if v == nil {
+			t.Fatal("no session")
+		}
+		a.runAttachCommand(v, raw)
+		if probed {
+			t.Errorf("/attach %q called openImage before lexical refusal", raw)
+		}
+		if len(v.Prompt.InspectImages()) != 0 || !strings.Contains(a.notice, "cannot attach image") {
+			t.Errorf("/attach %q said %q", raw, a.notice)
 		}
 	}
 }

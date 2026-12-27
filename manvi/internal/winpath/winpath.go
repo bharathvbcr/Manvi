@@ -254,6 +254,45 @@ func hasWinNamespacePrefix(s string) bool {
 	return false
 }
 
+// IsUNCOrDevicePath reports whether p is a Windows UNC share path (including
+// forward-slash, backslash, and mixed-slash prefixes such as //host/share,
+// \\host\share, /\host/share, \/host/share), a Win32 device or extended-length
+// namespace path (\\.\, \\?\, //./, //?/), an NT object manager path (\??\,
+// /??/), contains a NUL byte, or contains a Windows reserved DOS device name
+// component (CON, PRN, AUX, NUL, COM0-COM9, LPT0-LPT9, etc.).
+//
+// The check is purely lexical and OS-independent so TUI and workspace path
+// boundaries can reject hazardous paths before any filesystem I/O.
+func IsUNCOrDevicePath(p string) bool {
+	if strings.ContainsRune(p, 0) {
+		return true
+	}
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return false
+	}
+	if hasWinNamespacePrefix(s) {
+		return true
+	}
+	if len(s) >= 2 && isPathSep(s[0]) && isPathSep(s[1]) {
+		return true
+	}
+	normalized := strings.ReplaceAll(s, `\`, "/")
+	parts := strings.Split(normalized, "/")
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		if i == 0 && len(parts) > 1 && IsDrivePrefix(part) {
+			continue
+		}
+		if IsReservedDeviceName(part) {
+			return true
+		}
+	}
+	return false
+}
+
 // CleanRelative normalizes a relative path into canonical slash-separated form
 // identically on Windows, macOS, and Linux. It replaces backslashes with
 // forward slashes before calling path.Clean, and rejects empty paths, Windows
