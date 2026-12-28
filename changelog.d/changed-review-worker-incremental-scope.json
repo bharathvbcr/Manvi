@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["cli"],
+  "summary": "`manvi-review-worker` reviews only what changed since `last_reviewed_sha` when the relay's job names one, and the whole pull request when that commit is gone, as after a force push. Its completion says what was read and what was not: `incremental_from_sha`, `files_reviewed`, `files_omitted`, `files_skipped`, `findings_over_cap` and `reviewers_at_cap`. DevCouncil's app needs them to accept a review as the starting point of the next one."
+}
