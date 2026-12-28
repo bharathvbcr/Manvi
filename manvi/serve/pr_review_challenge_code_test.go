@@ -185,6 +185,7 @@ func TestPRFindingCheckTakesAQuotedBlock(t *testing.T) {
 		20: "\tTimeout:  5 * time.Second,", 30: "\tTimeout:  5 * time.Second,",
 		40: "runQuery(q);// input was validated", 41: "get(\"https://x\", key)", 50: "\tdefer mu.Unlock()",
 		60: "a(\"https://x.dev\"); return lookup(key)", 61: "b(\"https://x.dev\") // the caller holds the lock",
+		62: "{/* user is always set here */}", 63: "} // the caller always holds the lock", 64: "\t*count = len(items)", 65: "#[serde(default, skip)]",
 		70: "\tif err != nil {", 71: "\t\treturn nil, err", 80: "\tif err != nil {", 81: "\t\treturn nil, err",
 	}}}
 	for _, c := range []struct {
@@ -202,6 +203,10 @@ func TestPRFindingCheckTakesAQuotedBlock(t *testing.T) {
 		{61, "the caller holds the lock", ""},
 		{61, "// the caller holds the lock", ""},
 		{71, "if err != nil {\nreturn nil, err", "a.go:70"},
+		{62, "{/* user is always set here */}", ""},
+		{63, "} // the caller always holds the lock", ""},
+		{64, "*count = len(items)", "a.go:64"},
+		{65, "#[serde(default, skip)]", "a.go:65"},
 		{90, "if err != nil {\nreturn nil, err", ""},
 		{50, "defer mu.Unlock()\nget(\"https://x\", key)", ""}, // not next to each other
 	} {

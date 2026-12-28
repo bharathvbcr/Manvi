@@ -154,10 +154,10 @@ func prDependents(ctx context.Context, b prReviewBlaster, files *prHeadFiles, sc
 	perSymbol, named := map[string]int{}, map[string]int{}
 	var failures []string
 	var out []prDependent
-	// unread keeps an untouched caller by name when its source is not shown.
+	// unread keeps a caller to check by name when its source is not shown.
 	unread := func(d prDependent, why string) {
 		part.Items.Total++
-		if size := len(d.name) + len(d.symbol) + len(why) + 80; d.rank <= prDependentRemoved && size <= names {
+		if size := len(d.name) + len(d.symbol) + len(why) + 80; d.rank <= prDependentEdited && size <= names {
 			names -= size
 			d.text, d.withheld = "", why
 			out = append(out, d)
@@ -187,7 +187,7 @@ func prDependents(ctx context.Context, b prReviewBlaster, files *prHeadFiles, sc
 		unseen := func(n int) bool { _, in := shown[d.path][n]; return !in }
 		// A file whose every use of the symbols is in the diff needs no outline.
 		if len(shown[d.path]) > 0 {
-			if at := prCallLines(lines, 1, "", d.uses); len(at) > 0 && !slices.ContainsFunc(at, unseen) {
+			if at := d.useLines(lines, 1, ""); len(at) > 0 && !slices.ContainsFunc(at, unseen) {
 				if d.rank == prDependentUntouched {
 					unread(d, inDiff)
 				}
@@ -217,9 +217,9 @@ func prDependents(ctx context.Context, b prReviewBlaster, files *prHeadFiles, sc
 			continue
 		}
 		body := lines[span.first-1 : span.last]
-		at := prCallLines(body, span.first, prBareName(d.name), d.uses)
+		at := d.useLines(body, span.first, prBareName(d.name))
 		switch {
-		case d.removed && prDeclares(body, d.uses[0]):
+		case d.removed && prDeclares(body, d.uses[0]) && !prUsesQualified(body, d.uses[0]):
 			continue // a local of the same name
 		case len(at) == 0 && !d.removed && d.calls:
 			// It calls the symbol by another name, an import's alias: shown from
@@ -232,7 +232,7 @@ func prDependents(ctx context.Context, b prReviewBlaster, files *prHeadFiles, sc
 			}
 			continue
 		case d.rank > prDependentRemoved && perSymbol[d.symbol] >= maxPRDependentsPerSymbol:
-			part.Items.Total++
+			unread(d, "more callers than are shown")
 			continue
 		}
 		d.text = prDependentText(lines, span.first, span.last, at)
@@ -259,6 +259,22 @@ func prDependents(ctx context.Context, b prReviewBlaster, files *prHeadFiles, sc
 		part.Reason = "DevMap found no code outside the shown diff that depends on the change"
 	}
 	return part, out
+}
+
+// useLines is prCallLines for d. In a caller the change edited every use counts,
+// a call or not: beside a call it updated, a callback it did not is the one to
+// look at.
+func (d prDependent) useLines(body []string, first int, own string) []int {
+	if d.rank != prDependentEdited {
+		return prCallLines(body, first, own, d.uses)
+	}
+	var at []int
+	for i, line := range body {
+		if !prCommentLine(line) && !prImportWord().MatchString(line) && slices.ContainsFunc(d.uses, func(name string) bool { return (i > 0 || name != own) && prUsesName(line, name, false) }) {
+			at = append(at, first+i)
+		}
+	}
+	return at
 }
 
 // prSymbolSpan is a symbol's first and last line.

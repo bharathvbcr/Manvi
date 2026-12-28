@@ -323,3 +323,27 @@ func TestPRDeclares(t *testing.T) {
 		}
 	}
 }
+
+func TestPRDependentsNameEveryEditedCaller(t *testing.T) {
+	src, items, names := "", []string{}, []string{}
+	for i := range 6 {
+		src += fmt.Sprintf("def f%d():\n    Old(1)\n", i)
+		items = append(items, dependentItem(fmt.Sprintf("b.py::f%d", i), 2*i+1, 2*i+2))
+		names = append(names, fmt.Sprintf("b.py::f%d", i))
+	}
+	root, head, scope, dm := dependentRepo(t, map[string]string{"a.py": "x = 1\n", "b.py": src})
+	dm.spans = map[string]string{"b.py": strings.Join(items, ",")}
+	callers := prCallerView{diff: &mapclient.DiffCheck{Complete: true}, edited: []mapclient.DiffCheckFinding{callerFinding("breaking_signature_changed", "a.py", "Old", names...)}}
+	part, deps := readDependents(t, dm, root, head, scope, callers, keepText)
+	got := renderDependents(part, deps, callers)
+	for _, name := range names {
+		if !strings.Contains(got, name) {
+			t.Errorf("%s is not named:\n%s", name, got)
+		}
+	}
+	// A callback it did not update counts beside a call it did.
+	d := prDependent{rank: prDependentEdited, uses: []string{"Old"}}
+	if at := d.useLines([]string{"import { Old } from './a'", "Old(1, 2)", "xs.map(Old)"}, 1, ""); len(at) != 2 || at[0] != 2 || at[1] != 3 {
+		t.Errorf("uses at %v", at)
+	}
+}

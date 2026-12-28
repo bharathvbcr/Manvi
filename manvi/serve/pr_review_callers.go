@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -144,7 +145,8 @@ type prCallerSource struct {
 	read  func(path string) []byte // nil when the head has no such file
 	lines map[string]map[int]bool  // prWrittenLines of the change
 	files map[string]*prCallerFile
-	// passed is the re-exports of the changed files, once asked for.
+	// passed is what the change wrote of the changed files' imports and
+	// exports, once asked for.
 	passed []prImport
 	asked  bool
 }
@@ -170,7 +172,7 @@ func (s *prCallerSource) file(p string) *prCallerFile {
 	text := string(s.read(p))
 	f := &prCallerFile{lines: strings.Split(text, "\n"), names: prTopLevelNames(text)}
 	for i := 0; i < len(f.lines); i++ {
-		if !prImportWord.MatchString(f.lines[i]) {
+		if !prImportWord().MatchString(f.lines[i]) {
 			continue
 		}
 		// One import can go on for lines, each with a name or two.
@@ -193,16 +195,82 @@ func (s *prCallerSource) file(p string) *prCallerFile {
 // maxPRImportLines is how far one import statement is followed.
 const maxPRImportLines = 80
 
-var prImportWord = regexp.MustCompile(`^\s*(?:(?:import|from|(?:pub(?:\([^)]*\))?\s+)?use)\b|export\s*(?:type\s*)?[{*])|\brequire\(`)
+// prLazyRegexp compiles expr on first use: every manvi command would pay for
+// it at start.
+func prLazyRegexp(expr string) func() *regexp.Regexp {
+	return sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(expr) })
+}
 
-// passedOn reports that a name old no longer declares can still be had from
-// there, or from a file the change made export it.
-func (s *prCallerSource) passedOn(old, name string, changed []mapclient.BlastChangedFile, moved bool) bool {
-	hands := func(im prImport) bool {
-		return prUsesName(im.text, name, false) || moved && strings.Contains(im.text, "*")
+var prImportWord = prLazyRegexp(`^\s*(?:(?:import|from|(?:pub(?:\([^)]*\))?\s+)?use)\b|export\s*(?:type\s*)?[{*]|(?:module\.)?exports\b)|\brequire\(`)
+
+// clause is the statement without its quoted module: the names it is about.
+func (im prImport) clause() string { return prQuoted().ReplaceAllString(im.text, "") }
+
+var prQuoted = prLazyRegexp("\"[^\"]*\"|'[^']*'|`[^`]*`")
+
+// handsOn reports that the statement lets other files have name from its own.
+// Importing a name back is not that, except in Python, where every name a
+// module has can be imported from it. moved is whether the change put a
+// declaration of name elsewhere, which is all a "*" can stand for.
+func (im prImport) handsOn(name string, moved bool) bool {
+	clause := im.clause()
+	named := prUsesName(clause, name, false)
+	switch prLanguageFamily(im.file) {
+	case ".rs":
+		return strings.HasPrefix(clause, "pub") && (named || moved && strings.Contains(clause, "::*"))
+	case ".py":
+		return named || moved && strings.Contains(clause, "import *")
+	default:
+		return prJSExport().MatchString(clause) && (named || moved && prJSExportAll().MatchString(clause)) || moved && strings.Contains(clause, "...require(")
 	}
+}
+
+var (
+	prJSExport = prLazyRegexp(`^(?:export\b|(?:module\.)?exports\b)`)
+	// "export * as ns" gives out one name, ns.
+	prJSExportAll = prLazyRegexp(`^export\s*(?:type\s*)?\*\s*from\b|^(?:module\.)?exports\s*=\s*require\(`)
+)
+
+// passedOn reports that a name old no longer declares can still be had there,
+// or in the file that took its place: store/__init__.py for store.py.
+func (s *prCallerSource) passedOn(old, name string, changed []mapclient.BlastChangedFile, moved bool) bool {
+	hands := func(im prImport) bool { return im.handsOn(name, moved) }
 	if slices.ContainsFunc(s.file(old).imports, hands) {
 		return true
+	}
+	module := prModulePath(old)
+	return slices.ContainsFunc(changed, func(f mapclient.BlastChangedFile) bool {
+		if f.Path == old || prModulePath(f.Path) != module || prLanguageFamily(f.Path) != prLanguageFamily(old) {
+			return false
+		}
+		now := s.file(f.Path)
+		return now.names[name] || slices.ContainsFunc(now.imports, hands)
+	})
+}
+
+// reached reports that a use of name in p is, for all its text says, of the
+// declaration old had, and that no other file hands the name to it. DevMap
+// matches a removed name by its spelling alone.
+func (s *prCallerSource) reached(p, name, old string, changed []mapclient.BlastChangedFile, moved bool) bool {
+	f := s.file(p)
+	named, fromOld, anyOld := false, false, false
+	for _, im := range f.imports {
+		old := prImportsFrom(im.text, old)
+		anyOld = anyOld || old
+		if prUsesName(im.clause(), name, false) {
+			named, fromOld = true, fromOld || old
+		}
+	}
+	if fromOld || !named && anyOld {
+		return true
+	}
+	// store::save(…) with no import of either.
+	module := prModuleName(old)
+	if !named && prLanguageFamily(p) == ".rs" && slices.ContainsFunc(f.lines, func(line string) bool { return strings.Contains(line, module+"::"+name) }) {
+		return true
+	}
+	if !named && prLanguageFamily(p) == "js" {
+		return false // JSON.parse beside a removed parse
 	}
 	if !s.asked {
 		s.asked = true
@@ -211,28 +279,61 @@ func (s *prCallerSource) passedOn(old, name string, changed []mapclient.BlastCha
 				continue
 			}
 			for _, im := range s.file(f.Path).imports {
-				if im.added && (path.Base(f.Path) == "__init__.py" || strings.HasPrefix(im.text, "export") || strings.HasPrefix(im.text, "pub")) {
+				if im.added && (prLanguageFamily(f.Path) != ".py" || path.Base(f.Path) == "__init__.py") {
 					s.passed = append(s.passed, im)
 				}
 			}
 		}
 	}
-	return slices.ContainsFunc(s.passed, func(im prImport) bool { return prLanguageFamily(im.file) == prLanguageFamily(old) && hands(im) })
+	return !slices.ContainsFunc(s.passed, func(im prImport) bool {
+		return prLanguageFamily(im.file) == prLanguageFamily(old) && im.handsOn(name, moved)
+	})
+}
+
+// ownName reports that p declares name for itself and does not also use one of
+// another module, as a wrapper of the same name does.
+func (s *prCallerSource) ownName(p, name string) bool {
+	f := s.file(p)
+	return f.names[name] && !prUsesQualified(f.lines, name)
+}
+
+func prUsesQualified(lines []string, name string) bool {
+	return slices.ContainsFunc(lines, func(line string) bool {
+		return strings.Contains(line, name) && !prCommentLine(line) && prQualified(line, name)
+	})
+}
+
+// prQualified reports a use of name through a module or a value: cfg.Parse(…),
+// store::save(…).
+func prQualified(line, name string) bool {
+	for off := 0; ; {
+		i := strings.Index(line[off:], name)
+		if i < 0 {
+			return false
+		}
+		start, end := off+i, off+i+len(name)
+		off = end
+		after, _ := utf8.DecodeRuneInString(line[end:])
+		if !prIdentRune(after) && (strings.HasSuffix(line[:start], ".") || strings.HasSuffix(line[:start], "::")) {
+			return true
+		}
+	}
 }
 
 // importsElsewhere reports that the change made p import name from somewhere
 // other than old.
 func (s *prCallerSource) importsElsewhere(p, name, old string) bool {
 	return slices.ContainsFunc(s.file(p).imports, func(im prImport) bool {
-		return im.added && prUsesName(im.text, name, false) && !prImportsFrom(im.text, old)
+		return im.added && prUsesName(im.clause(), name, false) && !prImportsFrom(im.text, old)
 	})
 }
 
 // prImportsFrom reports that an import statement names file as its module.
 func prImportsFrom(text, file string) bool {
-	stem := strings.TrimSuffix(path.Base(file), path.Ext(file))
-	if slices.Contains([]string{"index", "__init__", "mod", "lib"}, stem) {
-		stem = path.Base(path.Dir(file))
+	stem := prModuleName(file)
+	follows := []string{`"`, "'", "::", " import"}
+	if path.Ext(file) == ".py" {
+		follows = []string{" ", ","}
 	}
 	for off := 0; ; {
 		i := strings.Index(text[off:], stem)
@@ -245,12 +346,30 @@ func prImportsFrom(text, file string) bool {
 			continue
 		}
 		rest := strings.TrimPrefix(text[end:], path.Ext(file))
-		for _, after := range []string{`"`, "'", "::", " import"} {
+		for _, after := range follows {
 			if strings.HasPrefix(rest, after) {
 				return true
 			}
 		}
 	}
+}
+
+// prModuleName is what an import calls a file: its name, or for the file that
+// stands for a directory the directory's.
+func prModuleName(file string) string {
+	stem := strings.TrimSuffix(path.Base(file), path.Ext(file))
+	if slices.Contains([]string{"index", "__init__", "mod", "lib"}, stem) {
+		return path.Base(path.Dir(file))
+	}
+	return stem
+}
+
+// prModulePath is a file as an import finds it, by its folder and module name.
+func prModulePath(file string) string {
+	if name := prModuleName(file); name == strings.TrimSuffix(path.Base(file), path.Ext(file)) {
+		return path.Join(path.Dir(file), name)
+	}
+	return path.Dir(file)
 }
 
 // headerWritten reports that the change wrote part of a symbol's header: its
@@ -312,8 +431,10 @@ func prFileScoped(lang string) bool { return lang == "js" || lang == ".py" || la
 // any language. A caller the change edited is set apart in edited: whether its
 // call was updated is not something its lines tell.
 //
-// It does not see everything: DevMap leaves out callers in the changed
-// declaration's own file, and a removed method or field is not judged here.
+// It does not see everything. DevMap leaves out callers in the changed
+// declaration's own file, a function held in a constant, a constructor, a
+// removed constant, and a declaration that moved and changed at once. A removed
+// method, field or C++ namespace member is not judged here.
 func prUntouchedCallers(d *mapclient.DiffCheck, blast *mapclient.Blast, src *prCallerSource) prCallerView {
 	if d.Cancelled {
 		return prCallerView{notRun: prgate.DiffCheckErrUnavailable}
@@ -321,13 +442,17 @@ func prUntouchedCallers(d *mapclient.DiffCheck, blast *mapclient.Blast, src *prC
 	touched, changedFile := map[string]bool{}, map[string]bool{}
 	// Where a removed declaration may have moved with its callers none the
 	// wiser: the same package, or for C whatever file its header names.
-	type place struct{ lang, dir, name string }
+	// A Go test file's declarations are for its package's tests alone.
+	type place struct {
+		lang, dir, name string
+		test            bool
+	}
 	where := func(file, name string) place {
 		lang, dir := prLanguageFamily(file), path.Dir(file)
 		if lang == "c" {
 			dir = ""
 		}
-		return place{lang, dir, name}
+		return place{lang, dir, name, strings.HasSuffix(file, "_test.go")}
 	}
 	defined := map[place]bool{}
 	moved := map[string]bool{} // names a touched file defines, wherever it is
@@ -400,9 +525,13 @@ func prUntouchedCallers(d *mapclient.DiffCheck, blast *mapclient.Blast, src *prC
 		}
 		var left, edited []mapclient.DiffCheckCaller
 		for _, c := range f.BrokenCallers {
+			if src.ctx.Err() != nil {
+				break
+			}
 			switch {
 			case prLanguageFamily(c.CallerFile) != lang:
-			case removed && (src.file(c.CallerFile).names[name] || changedFile[c.CallerFile] && src.importsElsewhere(c.CallerFile, name, file)):
+			case removed && (src.ownName(c.CallerFile, name) || changedFile[c.CallerFile] && src.importsElsewhere(c.CallerFile, name, file)):
+			case removed && prFileScoped(lang) && !src.reached(c.CallerFile, name, file, blast.ChangedFiles, moved[lang+":"+name]):
 			case touched[c.CallerSymbol], changedFile[c.CallerFile] && c.CallerSymbol == c.CallerFile:
 				// A call at file level names the file as its caller.
 				edited = append(edited, c)

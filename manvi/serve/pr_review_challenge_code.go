@@ -199,14 +199,20 @@ func prLinesAround(lines []string, start, end, at, limit int) (int, int) {
 // place holds must be one the finding's own line is in.
 func (l prShownLines) holdsDoubt(quote string) (string, bool) {
 	var quoted []string
-	runes := 0
+	runes, words := 0, 0
 	for _, q := range prQuoteLines(quote) {
 		if q = collapsePRWhitespace(stripPRQuotePrefix(q)); q != "" && !prCommentLine(q) {
 			quoted = append(quoted, q)
-			runes += utf8.RuneCountInString(q)
+			// A comment that ends the line is no part of the evidence.
+			runes += utf8.RuneCountInString(strings.TrimSpace(q[:prCommentAt(q)]))
+			for _, r := range q[:prCommentAt(q)] {
+				if prIdentRune(r) {
+					words++
+				}
+			}
 		}
 	}
-	if len(quoted) == 0 || runes < minCitedPRQuoteRunes {
+	if len(quoted) == 0 || min(runes, words) < minCitedPRQuoteRunes {
 		return "", false
 	}
 	places := map[string]bool{}
@@ -261,22 +267,25 @@ func prQuotedRuns(shown map[int]string, quoted []string) (runs [][2]int) {
 
 // prQuotesCode reports whether quote, its spacing collapsed, is a part of line
 // that begins in its code and not in a comment that is the line or ends it. A
-// "//" that is part of a string is taken for a comment, which only leaves a
-// finding as it was.
+// comment mark inside a string is taken for one, which only leaves a finding as
+// it was.
 func prQuotesCode(line, quote string) bool {
 	if prCommentLine(line) {
 		return false
 	}
 	line = collapsePRWhitespace(line)
 	at := strings.Index(line, quote)
-	if at < 0 {
-		return false
-	}
-	code := strings.ReplaceAll(line[:at+1], "://", ":  ") // a URL
-	for _, mark := range []string{"//", " #", "/*", " -- "} {
-		if strings.Contains(code, mark) {
-			return false
+	return at >= 0 && at < prCommentAt(line)
+}
+
+// prCommentAt is where the comment that ends line begins, or its length.
+func prCommentAt(line string) int {
+	at := len(line)
+	code := strings.ReplaceAll(line, "://", ":  ") // a URL
+	for _, mark := range []string{"//", "/*", "{#", "<!--", " #", " -- ", " ; "} {
+		if i := strings.Index(code, mark); i >= 0 {
+			at = min(at, i)
 		}
 	}
-	return !strings.HasPrefix(quote, "//") && !strings.HasPrefix(quote, "/*")
+	return at
 }

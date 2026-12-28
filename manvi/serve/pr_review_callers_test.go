@@ -42,29 +42,53 @@ func callerSource(t *testing.T, files map[string]string, added map[string][]int)
 func TestPRUntouchedCallers(t *testing.T) {
 	const changed, removed = "breaking_signature_changed", "breaking_symbol_removed"
 	blast := &mapclient.Blast{}
-	for _, s := range []string{"a.go::A", "fixed.go::F", "other/o.go::Gone", "round.ts::round", "use.ts::u", "src/r.c::area", "star/new.py::to", "moved.ts::Moved", "src/disk.rs::save", "src/disk.rs::load"} {
+	for _, s := range []string{"a.go::A", "fixed.go::F", "other/o.go::Gone", "round.ts::round", "use.ts::u", "src/r.c::area", "star/new.py::to", "moved.ts::Moved", "a_test.go::Tested", "src/disk.rs::save", "src/disk.rs::load"} {
 		file, _, _ := strings.Cut(s, "::")
 		blast.Seeds = append(blast.Seeds, mapclient.BlastSeed{FilePath: file, QualifiedName: s, StartLine: 1, EndLine: 2})
 	}
-	for _, p := range []string{"a.go", "fixed.go", "use.ts", "top.ts", "many.ts", "still.ts", "price.ts", "star/old.py", "pkg/__init__.py", "src/lib.rs"} {
+	for _, p := range []string{"a.go", "fixed.go", "use.ts", "top.ts", "many.ts", "still.ts", "price.ts", "star/old.py", "pkg/__init__.py", "src/lib.rs", "lib/index.ts", "shop/till/__init__.py"} {
 		blast.ChangedFiles = append(blast.ChangedFiles, mapclient.BlastChangedFile{Path: p})
 	}
 	src := callerSource(t, map[string]string{
-		"a.go":            "package a\nfunc A() {}\nfunc shifted() {}\n",
-		"left.go":         "package a\nfunc L() { Gone() }\n",
-		"own.go":          "package a\nfunc Gone() {}\nfunc O() { Gone() }\n",
-		"price.ts":        "export const x = 1\nexport function area(w: number, h: number) { return w * h }\n",
-		"barrel.ts":       "export { round } from './round'\n",
-		"use.ts":          "import { round } from './price'\nexport function u() { return round(1) }\n",
-		"top.ts":          "import { round } from '@/round'\nexport function t() { return round(1) }\n",
-		"many.ts":         "import {\n  other,\n  round,\n} from './round'\nexport function m() { return round(1) }\n",
-		"still.ts":        "import { round, other } from '../lib/price'\nexport function s() { return round(1) }\n",
-		"star/old.py":     "from .new import *\n",
-		"typing.py":       "from os.path import *\n",
-		"meth.py":         "from price import total\nclass C:\n    def total(self): pass\ndef cart():\n    return total(1)\n",
-		"pkg/__init__.py": "from .rounding import handed\n",
-		"src/lib.rs":      "pub use disk::load;\n",
-	}, map[string][]int{"top.ts": {1}, "many.ts": {3}, "still.ts": {1}, "pkg/__init__.py": {1}, "src/lib.rs": {1}})
+		"a.go":                  "package a\nfunc A() {}\nfunc shifted() {}\n",
+		"shop/till/__init__.py": "def pay(n):\n    return n\n",
+		"app.py":                "from shop.till import pay\n",
+		"listed.ts":             "import { listed } from './lib/price'\n",
+		"viabarrel.ts":          "import { listed } from './lib'\n",
+		"lib/index.ts":          "export { listed } from './new'\n",
+		"left.ts":               "import { round, Moved } from './price'\n",
+		"back.ts":               "import { round } from './round'\nexport function use() { return round(1) }\n",
+		"ns.tsx":                "import * as React from 'react'\n",
+		"path.ts":               "import { split } from './round'\nexport { split }\n",
+		"fromback.ts":           "import { round } from './back'\n",
+		"fromns.ts":             "import { round } from './ns'\n",
+		"frompath.ts":           "import { round } from './path'\n",
+		"json.ts":               "import { other } from './other'\nexport const j = JSON.round(1)\n",
+		"shim.js":               "module.exports = require('./lib/round')\n",
+		"fromshim.js":           "const { round } = require('./shim')\n",
+		"wrap.go":               "package app\nfunc Gone() int { return cfg.Gone() + 1 }\n",
+		"cjs.js":                "const round = require('./price').round\n",
+		"src/tests.rs":          "#[cfg(test)]\nmod tests {\n    use super::*;\n}\n",
+		"src/private.rs":        "use crate::disk::save;\n",
+		"src/use.rs":            "use crate::tests::save;\nuse crate::private::save as s;\n",
+		"src/store.rs":          "pub use crate::disk::*;\n",
+		"src/direct.rs":         "fn run() { store::load(1) }\n",
+		"src/crate.rs":          "use crate::load;\n",
+		"dead.go":               "package dead\n/*\nfunc Gone() {}\n*/\n",
+		"left.go":               "package a\nfunc L() { Gone() }\n",
+		"own.go":                "package a\nfunc Gone() {}\nfunc O() { Gone() }\n",
+		"price.ts":              "export const x = 1\nexport function area(w: number, h: number) { return w * h }\n",
+		"barrel.ts":             "export { round } from './round'\n",
+		"use.ts":                "import { round } from './price'\nexport function u() { return round(1) }\n",
+		"top.ts":                "import { round } from '@/round'\nexport function t() { return round(1) }\n",
+		"many.ts":               "import {\n  other,\n  round,\n} from './round'\nexport function m() { return round(1) }\n",
+		"still.ts":              "import { round, other } from '../lib/price'\nexport function s() { return round(1) }\n",
+		"star/old.py":           "from .new import *\n",
+		"typing.py":             "from os.path import *\n",
+		"meth.py":               "from price import total\nclass C:\n    def total(self): pass\ndef cart():\n    return total(1)\n",
+		"pkg/__init__.py":       "from .rounding import handed\n",
+		"src/lib.rs":            "pub use disk::load;\n",
+	}, map[string][]int{"top.ts": {1}, "many.ts": {3}, "still.ts": {1}, "pkg/__init__.py": {1}, "lib/index.ts": {1}, "src/lib.rs": {1}})
 	for name, tc := range map[string]struct {
 		in           mapclient.DiffCheckFinding
 		want, edited []string
@@ -80,14 +104,30 @@ func TestPRUntouchedCallers(t *testing.T) {
 		"the caller's file has one of its":                                {callerFinding(removed, "a.go", "Gone", "own.go::O"), nil, nil},
 		"a method of the name is not one":                                 {callerFinding(removed, "price.py", "total", "meth.py::cart"), []string{"meth.py::cart"}, nil},
 		"moved to the next module":                                        {callerFinding(removed, "price.ts", "round", "left.ts::l"), []string{"left.ts::l"}, nil},
-		"moved to the next Rust module":                                   {callerFinding(removed, "src/store.rs", "save", "src/job.rs::run"), []string{"src/job.rs::run"}, nil},
+		"moved to the next Rust module":                                   {callerFinding(removed, "src/shop.rs", "save", "src/job.rs::run"), []string{"src/job.rs::run"}, nil},
 		"a touched caller of a removed one":                               {callerFinding(removed, "price.ts", "round", "use.ts::u"), nil, []string{"use.ts::u"}},
 		"moved, the old file doing sums":                                  {callerFinding(removed, "price.ts", "Moved", "left.ts::l"), []string{"left.ts::l"}, nil},
 		"passed on by the old file":                                       {callerFinding(removed, "barrel.ts", "round", "left.ts::l"), nil, nil},
 		"passed on by a star":                                             {callerFinding(removed, "star/old.py", "to", "app.py::f"), nil, nil},
 		"a star of something else":                                        {callerFinding(removed, "typing.py", "gone", "app.py::f"), []string{"app.py::f"}, nil},
 		"passed on by the package":                                        {callerFinding(removed, "pkg/old.py", "handed", "app.py::f"), nil, nil},
-		"passed on by the crate":                                          {callerFinding(removed, "src/store.rs", "load", "src/job.rs::run"), nil, nil},
+		"passed on by the crate":                                          {callerFinding(removed, "src/other.rs", "load", "src/crate.rs::run"), nil, nil},
+		"used by its old path all the same":                               {callerFinding(removed, "lib/store.rs", "load", "src/direct.rs::run"), []string{"src/direct.rs::run"}, nil},
+		"passed on by a public star":                                      {callerFinding(removed, "src/store.rs", "save", "src/job.rs::run"), nil, nil},
+		"a star for a test module":                                        {callerFinding(removed, "src/tests.rs", "save", "src/use.rs::f"), []string{"src/use.rs::f"}, nil},
+		"a private use":                                                   {callerFinding(removed, "src/private.rs", "save", "src/use.rs::f"), []string{"src/use.rs::f"}, nil},
+		"imported back, not exported":                                     {callerFinding(removed, "back.ts", "round", "fromback.ts::f"), []string{"fromback.ts::f"}, nil},
+		"a namespace import is no star":                                   {callerFinding(removed, "ns.tsx", "round", "fromns.ts::f"), []string{"fromns.ts::f"}, nil},
+		"the name is only a module's path":                                {callerFinding(removed, "path.ts", "round", "frompath.ts::f"), []string{"frompath.ts::f"}, nil},
+		"passed on by a CommonJS file":                                    {callerFinding(removed, "shim.js", "round", "fromshim.js::f"), nil, nil},
+		"a barrel does not help the old path":                             {callerFinding(removed, "lib/price.ts", "listed", "listed.ts::l"), []string{"listed.ts::l"}, nil},
+		"the barrel's own reader is helped":                               {callerFinding(removed, "lib/price.ts", "listed", "viabarrel.ts::l"), nil, nil},
+		"another object's method":                                         {callerFinding(removed, "price.ts", "round", "json.ts::j"), nil, nil},
+		"a wrapper of the same name":                                      {callerFinding(removed, "cfg.go", "Gone", "wrap.go::Gone"), []string{"wrap.go::Gone"}, nil},
+		"a constant that holds the old one":                               {callerFinding(removed, "price.ts", "round", "cjs.js::f"), []string{"cjs.js::f"}, nil},
+		"a module made a package":                                         {callerFinding(removed, "shop/till.py", "pay", "app.py::pay_all"), nil, nil},
+		"moved into a test file":                                          {callerFinding(removed, "a.go", "Tested", "left.go::L"), []string{"left.go::L"}, nil},
+		"left in a comment":                                               {callerFinding(removed, "dead.go", "Gone", "left.go::L"), []string{"left.go::L"}, nil},
 		"imported from its new place":                                     {callerFinding(removed, "price.ts", "round", "top.ts::t"), nil, nil},
 		"imported over several lines":                                     {callerFinding(removed, "price.ts", "round", "many.ts::m"), nil, nil},
 		"still imported from the old place":                               {callerFinding(removed, "lib/price.ts", "round", "still.ts::s"), []string{"still.ts::s"}, nil},
