@@ -454,7 +454,13 @@ func TestServeAutomaticEnhancementNeedsAnExplicitModel(t *testing.T) {
 				_, _ = io.WriteString(w, anthropicRefinementTurn)
 			}))
 			t.Cleanup(provider.Close)
-			env := append([]string{"MANVI_MODEL=", flags.EnvKey(flags.LLMDefaultProvider) + "=anthropic", "ANTHROPIC_API_KEY=sk-ant-fixture-serve-auto",
+			// The anthropic adapter is off this machine by its name, so automatic
+			// work needs a dcredact; this test binary stands in for it.
+			self, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			env := append([]string{"MANVI_MODEL=", "MANVI_REDACT_BINARY=" + self, flags.EnvKey(flags.LLMDefaultProvider) + "=anthropic", "ANTHROPIC_API_KEY=sk-ant-fixture-serve-auto",
 				"ANTHROPIC_BASE_URL=" + provider.URL, "MANVI_USER_CONFIG=" + filepath.Join(t.TempDir(), "absent.yaml")}, tc.env...)
 			host := startServeHost(t, env...)
 			configuration := host.request("work.enhancements.configuration", `{}`)

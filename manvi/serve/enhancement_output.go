@@ -7,14 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"unicode/utf8"
 
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
 )
 
 type enhancementProposal struct {
@@ -167,11 +170,94 @@ func (r *EnhancementRunner) infer(ctx context.Context, record enhancementRecord)
 	if err != nil {
 		return proposal, err
 	}
-	text, err := r.completeText(ctx, record.Provider, record.Model, enhancementSystem, prompt)
+	// Automatic work sends task text with nobody watching, so it is redacted
+	// for a model off this machine. A person starts the manual kind.
+	limits := completionLimits{Redact: record.Automatic}
+	if record.Automatic {
+		if limits.Unchanged, err = sourceFields(record.Source); err != nil {
+			return proposal, err
+		}
+	}
+	done, err := r.complete(ctx, record.Provider, record.Model, enhancementSystem, prompt, limits)
 	if err != nil {
 		return proposal, err
 	}
+	text := done.Text
 	return decodeEnhancement([]byte(text), record)
+}
+
+// errCredentialInTask fails one suggestion. It is not ErrEgressRedaction, so
+// automatic work goes on to the next task.
+var errCredentialInTask = errors.New("the task was not sent to a model off this machine")
+
+// sourceField is one string of a task's source fields, as written.
+type sourceField struct{ name, text string }
+
+// sourceFields are the strings source holds, each with the name it is under.
+func sourceFields(source json.RawMessage) ([]sourceField, error) {
+	var value any
+	if err := json.Unmarshal(source, &value); err != nil {
+		return nil, err
+	}
+	var out []sourceField
+	var walk func(string, any)
+	walk = func(name string, v any) {
+		switch t := v.(type) {
+		case string:
+			out = append(out, sourceField{name, t})
+		case []any:
+			for _, item := range t {
+				walk(name, item)
+			}
+		case map[string]any:
+			for _, key := range slices.Sorted(maps.Keys(t)) {
+				walk(key, t[key])
+			}
+		}
+	}
+	walk("task", value)
+	return out, nil
+}
+
+// redactionMarker is the placeholder a pattern writes, naming what it matched.
+var redactionMarker = regexp.MustCompile(`\[REDACTED:([a-z0-9-]+)\]`)
+
+// matchKind names what redaction found in text, from the marker the built-in
+// patterns write for it, or the one added to cleaned. It never carries any of
+// the text.
+func matchKind(text, cleaned string) string {
+	byPatterns, err := dcredact.ScrubFallback(text)
+	if err != nil {
+		byPatterns = ""
+	}
+	for _, redacted := range []string{byPatterns, cleaned} {
+		for _, m := range redactionMarker.FindAllStringSubmatch(redacted, -1) {
+			if strings.Count(redacted, m[0]) > strings.Count(text, m[0]) {
+				return m[1]
+			}
+		}
+	}
+	return "one of dcredact's own patterns"
+}
+
+// requireUnchanged refuses a request when redaction would alter any of fields.
+// A provider that redacts nothing is on this machine and is not asked.
+func requireUnchanged(ctx context.Context, provider llm.Provider, fields []sourceField) error {
+	guarded, ok := provider.(*redact.Provider)
+	if !ok {
+		return nil
+	}
+	for _, field := range fields {
+		cleaned, err := guarded.ScrubText(ctx, field.text)
+		if err != nil {
+			return ExplainEgress(err)
+		}
+		if cleaned != field.text {
+			return fmt.Errorf("%w: its %s holds what looks like a credential (kind of match: %s); remove it, or use a model on loopback",
+				errCredentialInTask, field.name, matchKind(field.text, cleaned))
+		}
+	}
+	return nil
 }
 
 // completionLimits tunes the one completion core. The zero value is the
@@ -188,6 +274,11 @@ type completionLimits struct {
 	// no capability entry for, and for a prompt that cannot fit its window.
 	Unavailable func(provider, model string) error
 	OverBudget  func(promptTokens, outputTokens, window int) error
+	// Redact sends the request through the egress guard: see ModelEgress.
+	Redact bool
+	// Unchanged are texts that redaction must leave as they are, or nothing is
+	// sent: an answer written from a redacted task could not replace it.
+	Unchanged []sourceField
 }
 
 // completion is what one bounded provider call settled into.
@@ -273,9 +364,19 @@ func (r *EnhancementRunner) complete(ctx context.Context, providerName, model, s
 	if err := capability.Validate(request); err != nil {
 		return done, err
 	}
+	if limits.Redact {
+		// Task text and no repository, so no root is named.
+		provider, err = r.egress.Guard(ctx, "", provider)
+		if err != nil {
+			return done, err
+		}
+		if err := requireUnchanged(ctx, provider, limits.Unchanged); err != nil {
+			return done, err
+		}
+	}
 	stream, err := provider.Stream(ctx, request)
 	if err != nil {
-		return done, enhancementProviderFailure(err, model)
+		return done, enhancementProviderFailure(ExplainEgress(err), model)
 	}
 	if nilInterface(stream) {
 		return done, errors.New("provider returned no stream")

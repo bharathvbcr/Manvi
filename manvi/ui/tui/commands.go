@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 )
 
@@ -649,14 +650,32 @@ func (a *App) runAttachCommand(v *AgentView, args string) []Effect {
 		}
 		return a.loadImage(path)
 	}
-	// As typed first, so a file whose name holds a "~" or a backslash is found.
-	// Windows allows no colon in a name, so there it refuses a file:// URL
-	// instead of saying that no such file exists.
-	att, err := load(rawPath)
-	if isURL := len(rawPath) > 7 && strings.EqualFold(rawPath[:7], "file://"); errors.Is(err, fs.ErrNotExist) || err != nil && isURL {
-		if meant := shellPath(rawPath); meant != rawPath {
-			rawPath = meant
-			att, err = load(rawPath)
+	// Reject UNC, Win32 device, and NT namespace paths before joining with
+	// WorkspaceRoot or performing any filesystem I/O.
+	if winpath.IsUNCOrDevicePath(rawPath) {
+		a.setNotice("cannot attach image: UNC and device paths are not allowed", StatusWarn)
+		return nil
+	}
+	var (
+		att ui.ImageAttachment
+		err error
+	)
+	if isURL := len(rawPath) > 7 && strings.EqualFold(rawPath[:7], "file://"); isURL {
+		meant := shellPath(rawPath)
+		if meant == rawPath || winpath.IsUNCOrDevicePath(meant) {
+			a.setNotice("cannot attach image: invalid or non-local file URL", StatusWarn)
+			return nil
+		}
+		rawPath = meant
+		att, err = load(rawPath)
+	} else {
+		// As typed first, so a file whose name holds a "~" or a backslash is found.
+		att, err = load(rawPath)
+		if errors.Is(err, fs.ErrNotExist) {
+			if meant := shellPath(rawPath); meant != rawPath && !winpath.IsUNCOrDevicePath(meant) {
+				rawPath = meant
+				att, err = load(rawPath)
+			}
 		}
 	}
 	if err != nil {
@@ -678,15 +697,25 @@ func (a *App) runAttachCommand(v *AgentView, args string) []Effect {
 // how a terminal types a file that is dropped on it: a file:// URL, a "~" for
 // the home directory, blanks behind backslashes.
 func shellPath(raw string) string {
+	if winpath.IsUNCOrDevicePath(raw) {
+		return raw
+	}
 	if len(raw) > 7 && strings.EqualFold(raw[:7], "file://") {
 		u, err := url.Parse(raw)
-		if err != nil || u.Path == "" || u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		if err != nil || u.Path == "" || u.RawQuery != "" || (u.Host != "" && !strings.EqualFold(u.Host, "localhost")) {
 			return raw
 		}
-		if p := u.Path; runtime.GOOS == "windows" && len(p) > 2 && p[2] == ':' {
-			return filepath.FromSlash(p[1:])
+		if winpath.IsUNCOrDevicePath(u.Path) {
+			return raw
 		}
-		return u.Path
+		p := u.Path
+		if runtime.GOOS == "windows" && len(p) > 2 && p[2] == ':' {
+			p = filepath.FromSlash(p[1:])
+		}
+		if winpath.IsUNCOrDevicePath(p) {
+			return raw
+		}
+		return p
 	}
 	rest, inHome := strings.CutPrefix(raw, "~/")
 	if runtime.GOOS != "windows" && strings.Contains(rest, "\\") {

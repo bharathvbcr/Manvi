@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -1256,8 +1257,9 @@ func fileLinkURL(path, workspaceRoot string) string {
 		return ""
 	}
 	// Refuse any input that already carries a URL scheme (e.g. file://host/share
-	// or javascript:...) or UNC prefix.
-	if strings.Contains(path, "://") || strings.HasPrefix(path, "//") || strings.HasPrefix(path, `\\`) {
+	// or javascript:...), UNC/mixed-slash/device/NT namespace prefix, or
+	// drive-relative path.
+	if strings.Contains(path, "://") || winpath.IsUNCOrDevicePath(path) || winpath.IsDriveRelative(path) {
 		return ""
 	}
 	if u, err := url.Parse(path); err == nil && len(u.Scheme) > 1 {
@@ -1267,13 +1269,16 @@ func fileLinkURL(path, workspaceRoot string) string {
 		if workspaceRoot == "" || hasControlOrInvalidUTF8(workspaceRoot) {
 			return ""
 		}
-		if strings.Contains(workspaceRoot, "://") || strings.HasPrefix(workspaceRoot, "//") || strings.HasPrefix(workspaceRoot, `\\`) {
+		if strings.Contains(workspaceRoot, "://") || winpath.IsUNCOrDevicePath(workspaceRoot) || winpath.IsDriveRelative(workspaceRoot) {
 			return ""
 		}
 		if !filepath.IsAbs(workspaceRoot) {
 			return ""
 		}
 		path = filepath.Join(workspaceRoot, path)
+	}
+	if winpath.IsUNCOrDevicePath(path) {
+		return ""
 	}
 	clean := filepath.ToSlash(filepath.Clean(path))
 	// A Windows drive path is file:///C:/dir/file (RFC 8089, appendix E.2):

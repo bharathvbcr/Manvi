@@ -2,10 +2,12 @@ package tui
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"slices"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -31,11 +33,13 @@ type imageCache struct {
 // cachedImage is a file as it was read, or why it could not be, and its
 // drawings.
 type cachedImage struct {
-	path  string
-	info  os.FileInfo
-	att   ui.ImageAttachment
-	err   error
-	views []imageView
+	root    string
+	key     string
+	info    os.FileInfo
+	att     ui.ImageAttachment
+	err     error
+	refused bool
+	views   []imageView
 }
 
 // imageViewKey is all that a picture's rows depend on besides its file.
@@ -63,39 +67,76 @@ func (e *Entry) pictures() *imageCache {
 	return &e.images
 }
 
-// load is a workspace image, read again when its file is not the one read
-// before. Where the target leads is worked out each time, as a link in it can
-// be pointed out of the workspace.
+// load is a workspace image, read through treefile (*os.Root) handles and read
+// again only when its handle-checked metadata changes. Targets refused by
+// lexical checks do zero filesystem I/O, and targets refused by treefile
+// (symlinks, hardlinks, FIFOs, oversized files) are cached to avoid repeated
+// probes on every render frame.
 func (c *imageCache) load(root, target string) (*cachedImage, error) {
-	path, source, err := ui.ResolveWorkspaceImage(root, target)
-	if err != nil {
-		return nil, err
-	}
-	// Looked at ahead of the read, so that a write between the two is seen.
-	info, err := os.Stat(path)
+	_, rel, err := ui.ResolveWorkspaceImage(root, target)
 	if err != nil {
 		return nil, err
 	}
 	if c != nil {
 		for i, f := range c.files {
-			if f.path != path {
+			if f.root == root && f.key == rel && f.refused {
+				c.files = slices.Delete(c.files, i, i+1)
+				c.files = append(c.files, f)
+				return f, f.err
+			}
+		}
+	}
+	parent, leaf, err := ui.OpenWorkspaceImageDir(root, rel)
+	if err != nil {
+		if c != nil && errors.Is(err, treefile.ErrRefused) {
+			f := &cachedImage{root: root, key: rel, err: err, refused: true}
+			c.files = append(c.files, f)
+			c.trim()
+			return f, err
+		}
+		return nil, err
+	}
+	defer func() { _ = parent.Close() }()
+
+	// Inspected through the *os.Root handle ahead of the read, so that a write
+	// between the two is seen and symlinks are refused without following.
+	info, err := parent.Lstat(leaf)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		refErr := fmt.Errorf("%w: %q is not a regular file", treefile.ErrRefused, rel)
+		if c != nil {
+			f := &cachedImage{root: root, key: rel, info: info, err: refErr, refused: true}
+			c.files = append(c.files, f)
+			c.trim()
+			return f, refErr
+		}
+		return nil, refErr
+	}
+	if c != nil {
+		for i, f := range c.files {
+			if f.root != root || f.key != rel {
 				continue
 			}
 			c.files = slices.Delete(c.files, i, i+1)
-			if os.SameFile(f.info, info) && f.info.Size() == info.Size() && f.info.ModTime().Equal(info.ModTime()) {
+			if f.info != nil && os.SameFile(f.info, info) && f.info.Size() == info.Size() && f.info.ModTime().Equal(info.ModTime()) {
 				c.files = append(c.files, f)
 				return f, f.err
 			}
 			break
 		}
 	}
-	f := &cachedImage{path: path, info: info}
-	f.att, f.err = loadImageFile(path)
-	f.att.Source = source
-	// A file that is no image stays so until it is written. One that could not
-	// be opened or read may be readable next time, with nothing to show for it.
+	f := &cachedImage{root: root, key: rel, info: info}
+	f.att, f.err = loadWorkspaceImage(parent, leaf, rel)
+	if errors.Is(f.err, treefile.ErrRefused) {
+		f.refused = true
+	}
+	// A file that is no image or was refused stays cached until it changes (or
+	// is evicted). One that could not be opened due to a transient I/O error
+	// may be readable next time.
 	var unread *fs.PathError
-	if c != nil && !errors.As(f.err, &unread) {
+	if c != nil && (f.refused || !errors.As(f.err, &unread)) {
 		c.files = append(c.files, f)
 		c.trim()
 	}

@@ -27,6 +27,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/harness"
 	"github.com/bharathvbcr/Manvi/manvi/internal/clidocs"
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
@@ -1537,7 +1538,7 @@ func (h *harnessHost) ReadWorkspaceFile(reqPath string, maxBytes int64) (tui.Fil
 		maxBytes = tui.DefaultFileViewMaxBytes
 	}
 	raw := strings.TrimSpace(reqPath)
-	if raw == "" || strings.ContainsRune(raw, 0) {
+	if raw == "" || strings.ContainsRune(raw, 0) || winpath.IsUNCOrDevicePath(raw) {
 		return tui.FileReadResult{}, fmt.Errorf("%w: invalid file path", treefile.ErrRefused)
 	}
 
@@ -1622,27 +1623,55 @@ func (h *harnessHost) ReadWorkspaceFile(reqPath string, maxBytes int64) (tui.Fil
 	}, nil
 }
 
-// belowAlias is the path of abs below the workspace, when one of the directories
-// leading to it is the workspace itself under another name, or "" otherwise. The
-// outermost is taken, and only the root is matched: a link further down is left
-// in the result for the read to refuse.
+// belowAlias returns the workspace-relative path of abs when wsRoot itself
+// (or one of its trusted parent directories) is a symlink whose canonical path
+// is a lexical prefix of abs, or "" otherwise.
+//
+// Only the trusted wsRoot is canonicalized; zero filesystem I/O is ever
+// performed on the untrusted abs input, preventing outbound SMB probes on
+// Windows UNC paths or stat walks on attacker-controlled directories.
 func belowAlias(wsRoot, abs string) string {
-	root, err := os.Stat(wsRoot)
-	if err != nil {
+	if winpath.IsUNCOrDevicePath(abs) {
 		return ""
 	}
-	rel := ""
-	abs = filepath.Clean(abs)
-	for dir := filepath.Dir(abs); ; dir = filepath.Dir(dir) {
-		if info, statErr := os.Stat(dir); statErr == nil && os.SameFile(info, root) {
-			if r, relErr := filepath.Rel(dir, abs); relErr == nil && r != "." && filepath.IsLocal(r) {
-				rel = r
-			}
-		}
-		if dir == filepath.Dir(dir) {
-			return rel
+	cleanAbs := filepath.Clean(abs)
+	if evalRoot, err := filepath.EvalSymlinks(wsRoot); err == nil {
+		if r := lexicalRelBelow(evalRoot, cleanAbs); r != "" {
+			return r
 		}
 	}
+	// Also check single-hop symlink expansions along the trusted wsRoot itself
+	// (e.g. when wsRoot is behind a symlinked parent on a host where /var is
+	// itself a symlink to /private/var and abs uses the unexpanded /var prefix).
+	cleanRoot := filepath.Clean(wsRoot)
+	for anc := cleanRoot; ; anc = filepath.Dir(anc) {
+		if target, err := os.Readlink(anc); err == nil {
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(anc), target)
+			}
+			expanded := filepath.Clean(target)
+			if anc != cleanRoot {
+				if suffix, relErr := filepath.Rel(anc, cleanRoot); relErr == nil && suffix != "." {
+					expanded = filepath.Join(expanded, suffix)
+				}
+			}
+			if r := lexicalRelBelow(expanded, cleanAbs); r != "" {
+				return r
+			}
+		}
+		if anc == filepath.Dir(anc) {
+			break
+		}
+	}
+	return ""
+}
+
+func lexicalRelBelow(root, cleanAbs string) string {
+	r, err := filepath.Rel(filepath.Clean(root), cleanAbs)
+	if err != nil || r == "." || !filepath.IsLocal(r) {
+		return ""
+	}
+	return r
 }
 
 // ReadArtifact implements tui.FileReader for DevCouncil artifacts, reading
