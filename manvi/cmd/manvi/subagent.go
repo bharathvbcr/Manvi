@@ -90,6 +90,25 @@ type subAgentConfig struct {
 	// verdictNonce mints the per-dispatch part of a verdict marker. Nil is a
 	// fresh random value; a test sets it to a known one.
 	verdictNonce func() string
+	// guard, when set, stands between a placed child and its provider, and a
+	// refusal stops the child before anything is sent. `manvi run` sets none.
+	guard childGuard
+}
+
+// childGuard answers what a child placed on provider sends through, and the
+// prompt it sends.
+type childGuard func(ctx context.Context, provider llm.Provider, prompt string) (llm.Provider, string, error)
+
+// guarded is this runner with guard over every provider a child is placed on.
+func (r *subAgentRunner) guarded(guard childGuard) *subAgentRunner {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.cfg == nil {
+		return r
+	}
+	cfg := *r.cfg
+	cfg.guard = guard
+	return &subAgentRunner{cfg: &cfg}
 }
 
 // newVerdictNonce is the default verdictNonce: unguessable, and unknown to
@@ -378,7 +397,9 @@ func (p *childPlacement) carryEffort(capability llm.Capability) {
 
 // childTurn is one child placed and built, not yet run.
 type childTurn struct {
-	loop       *agent.Loop
+	loop *agent.Loop
+	// prompt is what the child is asked, as its provider may be sent it.
+	prompt     string
 	provider   llm.Provider
 	model      string
 	effort     string
@@ -464,7 +485,7 @@ func (r *subAgentRunner) attemptWithEffort(ctx context.Context, cfg *subAgentCon
 
 	outcome, err := loop.Run(childCtx, llm.Message{
 		Role:    llm.RoleUser,
-		Content: []llm.ContentBlock{llm.TextBlock{Text: req.Prompt}},
+		Content: []llm.ContentBlock{llm.TextBlock{Text: child.prompt}},
 	})
 	// Recorded before the error is examined. A child that failed part-way
 	// still spent what it spent, and a run that only counts successful
@@ -764,6 +785,18 @@ func (r *subAgentRunner) prepareWithEffort(ctx context.Context, cfg *subAgentCon
 		placed.effort = effortOverride
 		placed.effortCeiling = ""
 	}
+	prompt := req.Prompt
+	if cfg.guard != nil {
+		var guarded llm.Provider
+		guarded, prompt, err = cfg.guard(ctx, placed.provider, prompt)
+		if err != nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			return childTurn{}, fmt.Errorf("sub-agent %q cannot run: %w", req.Label, err)
+		}
+		placed.provider = guarded
+	}
 
 	// A child asked for a judgement is told, in its own prompt, the exact shape
 	// the judgement has to arrive in. The instruction and the reader are
@@ -843,7 +876,7 @@ func (r *subAgentRunner) prepareWithEffort(ctx context.Context, cfg *subAgentCon
 		return childTurn{}, fmt.Errorf("sub-agent %q could not be started: %w", req.Label, err)
 	}
 	return childTurn{
-		loop: loop, provider: placed.provider, model: placed.model,
+		loop: loop, prompt: prompt, provider: placed.provider, model: placed.model,
 		effort: placed.effort, effortPlan: placed.effortPlan,
 		notes: placed.notes, cleanup: cleanup, verdictMarker: verdictMarker,
 	}, nil

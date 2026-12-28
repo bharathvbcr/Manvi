@@ -385,7 +385,7 @@ func currentContract(t *testing.T) serveContract {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	t.Cleanup(client.Close)
 	failure := func(err error) string { return err.Error() }
-	managed, err := NewManagedRunner(client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+	managed, err := NewManagedRunner(t.Context(), client, func(context.Context, codingagent.Options) (ManagedSession, error) {
 		return nil, errors.New("contract test starts no session")
 	}, failure)
 	if err != nil {
@@ -1744,7 +1744,7 @@ func TestServeContractUnknownRequestFieldsMatchRuntime(t *testing.T) {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	t.Cleanup(client.Close)
 	failure := func(err error) string { return err.Error() }
-	managed, err := NewManagedRunner(client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+	managed, err := NewManagedRunner(t.Context(), client, func(context.Context, codingagent.Options) (ManagedSession, error) {
 		return nil, errors.New("contract test starts no session")
 	}, failure)
 	if err != nil {

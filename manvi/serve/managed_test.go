@@ -282,7 +282,7 @@ func TestManagedInitializationFailurePreservesBirthAndOnlyReapedAttemptsReleaseC
 				sawBirth.Store(row.Item.State == "running" && row.Item.PID == 123 && row.Item.Birth == "fixture-birth")
 				return errors.New("provider handshake rejected")
 			}}
-			runner, err := NewManagedRunner(client, func(context.Context, codingagent.Options) (ManagedSession, error) { return session, nil }, func(err error) string { return err.Error() })
+			runner, err := NewManagedRunner(t.Context(), client, func(context.Context, codingagent.Options) (ManagedSession, error) { return session, nil }, func(err error) string { return err.Error() })
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -354,7 +354,7 @@ func TestManagedHostPersistsCallbacksAndRequiresNativeActivationBeforeOneTurn(t 
 			enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
 			enhancementCall(t, client, "runs.prepare", fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":"codex","permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, root, common, common))
 			var session *managedTestSession
-			runner, err := NewManagedRunner(client, func(ctx context.Context, options codingagent.Options) (ManagedSession, error) {
+			runner, err := NewManagedRunner(t.Context(), client, func(ctx context.Context, options codingagent.Options) (ManagedSession, error) {
 				config := codingagent.Effective{Cwd: options.Cwd, ApprovalPolicy: "on-request", ApprovalsReviewer: "user", Sandbox: codingagent.Sandbox{Type: "readOnly"}, Model: "fixture", ModelProvider: "fixture"}
 				config.Thread.ID = "thread"
 				config.Thread.Cwd = options.Cwd
@@ -565,7 +565,7 @@ func TestManagedPreparationBoundsTheTurnNotJustTheBrief(t *testing.T) {
 	}
 	enhancementCall(t, client, "runs.prepare", fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":2,"repository_id":"r","repository_revision":1,"provider":"codex","permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, root, common, common))
 	var started atomic.Int32
-	runner, err := NewManagedRunner(client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+	runner, err := NewManagedRunner(t.Context(), client, func(context.Context, codingagent.Options) (ManagedSession, error) {
 		started.Add(1)
 		return nil, errors.New("must not start")
 	}, func(err error) string { return err.Error() })
@@ -596,7 +596,7 @@ func TestManagedMissingExecutableEndsTheAttemptAndReleasesItsRepository(t *testi
 		enhancementCall(t, client, "runs.prepare", fmt.Sprintf(`{"id":%q,"request_id":%q,"expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":"codex","permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, id, "prep-"+id, root, common, common))
 	}
 	prepare("run")
-	runner, err := NewManagedRunner(client, func(ctx context.Context, options codingagent.Options) (ManagedSession, error) {
+	runner, err := NewManagedRunner(t.Context(), client, func(ctx context.Context, options codingagent.Options) (ManagedSession, error) {
 		options.Program = filepath.Join(root, "missing-codex")
 		_, err := codingagent.StartCodex(ctx, options)
 		return nil, err
@@ -644,7 +644,7 @@ func TestManagedRunnerAdmitsEveryProviderWithAnAdapterAndNoOthers(t *testing.T) 
 			}
 			var routed atomic.Value
 			session := &managedTestSession{}
-			runner, err := NewManagedRunner(client, func(_ context.Context, options codingagent.Options) (ManagedSession, error) {
+			runner, err := NewManagedRunner(t.Context(), client, func(_ context.Context, options codingagent.Options) (ManagedSession, error) {
 				routed.Store(options.Provider)
 				return session, nil
 			}, func(err error) string { return err.Error() })
@@ -683,7 +683,7 @@ func TestManagedUncertainFactoryFailureRetainsItsClaimWithoutCallingANilSession(
 	enhancementCall(t, client, "repositories.put", fmt.Sprintf(`{"id":"r","request_id":"r","expected_revision":0,"name":"Repo","identity_key":%q}`, "local:"+common))
 	enhancementCall(t, client, "items.put", `{"id":"t","request_id":"t","expected_revision":0,"title":"Inspect fixture","repository_ids":["r"],"primary_repository_id":"r"}`)
 	enhancementCall(t, client, "runs.prepare", fmt.Sprintf(`{"id":"run","request_id":"prep","expected_revision":0,"kind":"managed","task_id":"t","source_revision":1,"repository_id":"r","repository_revision":1,"provider":"codex","permission_mode":"ask","cwd":%q,"git_dir":%q,"git_common_dir":%q,"head_oid":null}`, root, common, common))
-	runner, err := NewManagedRunner(client, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+	runner, err := NewManagedRunner(t.Context(), client, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
 		return (*codingagent.Codex)(nil), errors.New("unknown startup outcome")
 	}, func(err error) string { return err.Error() })
 	if err != nil {

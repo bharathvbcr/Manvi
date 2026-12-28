@@ -313,6 +313,12 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	if os.Getenv("MANVI_REDACT_BINARY") == "" && !isExecutableFile(redactBin) {
 		redactBin = ""
 	}
+	// The critic and automatic suggestions judge the program themselves: who
+	// chose it, and whether a found one is inside the repository at hand.
+	egressProgram := component("MANVI_REDACT_BINARY", dcredact.ComponentID)
+	if !egressProgram.Chosen && !isExecutableFile(egressProgram.Path) {
+		egressProgram.Path = ""
+	}
 	requireRedactBinary, allowBuiltinRedaction := prReviewRedactionConfig(
 		os.Getenv("MANVI_PR_REVIEW_PROVIDER"),
 		os.Getenv("MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION"),
@@ -449,11 +455,12 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		if err != nil {
 			return err
 		}
+		runner.SetEgress(serve.ModelEgress{Program: egressProgram, Credentials: scrubber, Writable: agentWritable})
 		configuration, err := workbenchEnhancementConfiguration(ctx, notes, reg)
 		if err != nil {
 			return err
 		}
-		managed, err = serve.NewManagedRunner(client, managedFactory, func(err error) string { return scrubber.Clean(err.Error()) })
+		managed, err = serve.NewManagedRunner(ctx, client, managedFactory, func(err error) string { return scrubber.Clean(err.Error()) })
 		if err != nil {
 			return err
 		}
@@ -483,9 +490,11 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		// The verification op runs the operator's command and nothing a request
 		// names: both the command and the dcverify binary come from operator
 		// scope (environment), the same sources the end-of-turn sensor uses.
+		critic := newServeCritic(reg)
+		critic.egress.Program = egressProgram
 		verify, err = serve.NewVerifyRunner(serve.VerifyDeps{
 			Client:         client,
-			Critic:         newServeCritic(reg),
+			Critic:         critic,
 			Command:        operatorVerifyCommand(),
 			VerifierBinary: verifierProgram.Path,
 			VerifierChosen: verifierProgram.Chosen,

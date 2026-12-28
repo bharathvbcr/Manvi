@@ -2,13 +2,16 @@ package tui
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -19,11 +22,11 @@ type imageWork struct{ loads, decodes int }
 func countImageWork(t *testing.T) *imageWork {
 	t.Helper()
 	n := &imageWork{}
-	load, decode := loadImageFile, decodeHalfRows
-	t.Cleanup(func() { loadImageFile, decodeHalfRows = load, decode })
-	loadImageFile = func(path string) (ui.ImageAttachment, error) {
+	load, decode := loadWorkspaceImage, decodeHalfRows
+	t.Cleanup(func() { loadWorkspaceImage, decodeHalfRows = load, decode })
+	loadWorkspaceImage = func(parent *os.Root, leaf, source string) (ui.ImageAttachment, error) {
 		n.loads++
-		return load(path)
+		return load(parent, leaf, source)
 	}
 	decodeHalfRows = func(data []byte, cols, rows int, p render.Profile, unicode bool, bg render.Color) []render.Line {
 		n.decodes++
@@ -141,22 +144,86 @@ func TestAKeptImageIsDroppedWhenItIsAnother(t *testing.T) {
 	draw("removed", th, 100, imageWork{})
 }
 
-// A link pointed out of the workspace takes its picture away, kept or not.
+// Symbolic links and hardlinks inside the workspace are refused by treefile,
+// and refused targets are cached so repeated render frames do not re-probe them.
 func TestAKeptImageStaysInTheWorkspace(t *testing.T) {
 	root, outside := t.TempDir(), filepath.Join(t.TempDir(), "o.png")
 	writeFile(t, filepath.Join(root, "a.png"), makeMultimodalTestPNG(t, 8, 8))
 	writeFile(t, outside, makeMultimodalTestPNG(t, 8, 8))
 	link := filepath.Join(root, "l.png")
-	var c imageCache
-	for target, ok := range map[string]bool{filepath.Join(root, "a.png"): true, outside: false} {
+	for _, target := range []string{filepath.Join(root, "a.png"), outside} {
 		if err := os.Symlink(target, link); err != nil {
 			t.Skipf("no symlinks here: %v", err)
 		}
-		if _, err := c.load(root, "l.png"); (err == nil) != ok {
-			t.Errorf("link to %s: %v", target, err)
+		var c imageCache
+		if _, err := c.load(root, "l.png"); !errors.Is(err, treefile.ErrRefused) {
+			t.Errorf("symlink to %s: got %v, want treefile.ErrRefused", target, err)
 		}
 		if err := os.Remove(link); err != nil {
 			t.Fatal(err)
+		}
+	}
+
+	// Hardlink trap is refused once and cached without repeated reads.
+	hardlink := filepath.Join(root, "hard.png")
+	if err := os.Link(outside, hardlink); err != nil {
+		t.Fatal(err)
+	}
+	n := countImageWork(t)
+	var c imageCache
+	if _, err := c.load(root, "hard.png"); !errors.Is(err, treefile.ErrRefused) {
+		t.Fatalf("hardlink first load: got %v, want treefile.ErrRefused", err)
+	}
+	if got := n.take(); got.loads != 1 {
+		t.Fatalf("hardlink first load did %+v, want 1 load", got)
+	}
+	for range 5 {
+		if _, err := c.load(root, "hard.png"); !errors.Is(err, treefile.ErrRefused) {
+			t.Fatalf("hardlink cached load: got %v, want treefile.ErrRefused", err)
+		}
+	}
+	if got := n.take(); got.loads != 0 {
+		t.Fatalf("cached hardlink refusal re-probed %d times, want 0", got.loads)
+	}
+
+	// UNC, mixed-slash, device, NT namespace, and four-slash file:// targets
+	// are rejected by isRemoteImageURL and imageCache.load with zero loads.
+	hazardous := []string{
+		"//attacker.example/share/x.png",
+		`\\attacker.example\share\x.png`,
+		`/\attacker.example/share/x.png`,
+		`\/attacker.example\share\x.png`,
+		`\\?\UNC\attacker.example\share\x.png`,
+		`\\.\pipe\x.png`,
+		`\??\C:\x.png`,
+		"file:////attacker.example/share/x.png",
+	}
+	if runtime.GOOS == "windows" {
+		hazardous = append(hazardous, "CON.png")
+	}
+	for _, bad := range hazardous {
+		if !isRemoteImageURL(bad) {
+			t.Errorf("isRemoteImageURL(%q) = false, want true", bad)
+		}
+		if _, err := c.load(root, bad); err == nil {
+			t.Errorf("c.load(%q) succeeded, want refusal", bad)
+		}
+	}
+	if got := n.take(); got.loads != 0 {
+		t.Fatalf("hazardous targets triggered %d loads, want 0", got.loads)
+	}
+
+	// A Windows device name is an ordinary file name on every other host.
+	if runtime.GOOS != "windows" {
+		writeFile(t, filepath.Join(root, "CON.png"), makeMultimodalTestPNG(t, 8, 8))
+		if isRemoteImageURL("CON.png") {
+			t.Error(`isRemoteImageURL("CON.png") = true, want false`)
+		}
+		if f, err := c.load(root, "CON.png"); err != nil || f.att.Width != 8 {
+			t.Fatalf("c.load(CON.png): %v", err)
+		}
+		if got := n.take(); got.loads != 1 {
+			t.Fatalf("loading CON.png did %d loads, want 1", got.loads)
 		}
 	}
 }
