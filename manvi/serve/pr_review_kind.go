@@ -49,6 +49,9 @@ func prLappiNoAnswer(fp PRLappiFirstPass) string {
 	if prLappiAnswered(fp) {
 		return ""
 	}
+	if fp.EscalationReason == prNoReadableDiff {
+		return "no model was asked: " + prNoReadableDiff
+	}
 	why := "lappi-pr gave no answer (" + fp.Reading + ")"
 	if fp.EscalationReason != "" {
 		why += ": " + fp.EscalationReason

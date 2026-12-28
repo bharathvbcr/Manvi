@@ -481,6 +481,10 @@ type wireBlock struct {
 	// image
 	Source *wireSource `json:"source,omitempty"`
 
+	// CacheControl ends a prompt cache entry at this block. Set only on a text
+	// block of the first user message (markSharedPrefix).
+	CacheControl *wireCache `json:"cache_control,omitempty"`
+
 	// raw, when set, is the whole block exactly as the provider sent it (a
 	// server tool block, or text with its citations) and is written as it is.
 	raw jsontext.Value
@@ -679,7 +683,31 @@ func (a *Adapter) buildRequest(req llm.Request) (*wireRequest, error) {
 	if len(out.Messages) == 0 {
 		return nil, errors.New("anthropic: no message has sendable content")
 	}
+	markSharedPrefix(out, req)
+	if req.OneShot {
+		// The automatic entry at the end of the prompt would be paid for at the
+		// cache-write price and never read.
+		out.CacheControl = nil
+	}
 	return out, nil
+}
+
+// markSharedPrefix ends a cache entry after the leading blocks of the first
+// message that req says other requests share (llm.Request.CachePrefixBlocks).
+// The automatic entry sits at the end of the whole prompt, so a request that
+// differs only in its last block would never read it. A message whose blocks
+// did not all reach the wire is left alone: the count no longer names the same
+// text.
+func markSharedPrefix(out *wireRequest, req llm.Request) {
+	n := req.CachePrefixBlocks
+	if n <= 0 || len(req.Messages) == 0 || req.Messages[0].Role != llm.RoleUser {
+		return
+	}
+	first := out.Messages[0].Content
+	if len(first) != len(req.Messages[0].Content) || n > len(first) || first[n-1].Type != BlockText || first[n-1].raw != nil {
+		return
+	}
+	first[n-1].CacheControl = &wireCache{Type: "ephemeral"}
 }
 
 // emptyErrorResultText stands in for the content of an error tool_result that

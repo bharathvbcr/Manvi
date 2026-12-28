@@ -180,8 +180,8 @@ func prReviewResponseFormat() *llm.ResponseFormat {
 	}
 }
 
-// prReviewRequest is the request one reviewer is sent: the only place it is
-// built, so what is sized for the budget is what is sent.
+// prReviewRequest is the request one reviewer is sent, its persona first. A
+// reviewer that shares its material with another gets prReviewSharedRequest.
 func prReviewRequest(p PRReviewPersona, userPrompt string) llm.Request {
 	return llm.Request{
 		Model:          p.Model,
@@ -225,7 +225,7 @@ type prReviewSizer struct {
 // Without a price table for a reviewer's model nothing can be sized, and the
 // scope is returned as it is for the ledger to judge, as before.
 func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget.Ledger, provider *budget.Provider, ceiling int64,
-	steps prReviewerSteps, personas []PRReviewPersona, allowances []PRReviewerAllowance, prompt prReviewPrompt,
+	steps prReviewerSteps, personas []PRReviewPersona, allowances []PRReviewerAllowance, request prReviewRequester,
 	scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, prReviewerSteps, *Error) {
 	snap, err := ledger.Snapshot(ctx)
 	if err != nil {
@@ -262,7 +262,7 @@ func (m *PRReviewModule) fitPRReviewToBudget(ctx context.Context, ledger *budget
 				ceiling, max(available, 0), n, steps.floor(), max(share, 0), minPRReviewFitDiffBytes, least, full, full*n, minPRReviewOutputTokens)}
 		},
 	}
-	return m.fitPRReview(sizer, steps, personas, allowances, prompt, scope, pctx)
+	return m.fitPRReview(sizer, steps, personas, allowances, request, scope, pctx)
 }
 
 // prReviewPromptTokens is a conservative token count for a request's prompt:
@@ -298,7 +298,7 @@ func prReviewEffectiveWindow(window int64) int64 {
 // model whose window is not known is refused rather than sent an unbounded
 // payload.
 func (m *PRReviewModule) fitPRReviewToContextWindow(provider llm.Provider, steps prReviewerSteps, personas []PRReviewPersona, allowances []PRReviewerAllowance,
-	prompt prReviewPrompt, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, *Error) {
+	request prReviewRequester, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, *Error) {
 	windows := make(map[string]int64, len(personas))
 	for _, p := range personas {
 		c, ok := provider.Capability(p.Model)
@@ -308,14 +308,14 @@ func (m *PRReviewModule) fitPRReviewToContextWindow(provider llm.Provider, steps
 		}
 		windows[p.Model] = prReviewEffectiveWindow(int64(c.ContextWindow))
 	}
-	return m.fitPRReviewToWindowMap(windows, steps, personas, allowances, prompt, scope, pctx)
+	return m.fitPRReviewToWindowMap(windows, steps, personas, allowances, request, scope, pctx)
 }
 
 // fitPRReviewToKnownContextWindows enforces ContextWindow bounds for metered
 // providers whose models declare a positive ContextWindow. Models without a
 // declared window are left unconstrained so budget-only stubs remain valid.
 func (m *PRReviewModule) fitPRReviewToKnownContextWindows(provider llm.Provider, steps prReviewerSteps, personas []PRReviewPersona, allowances []PRReviewerAllowance,
-	prompt prReviewPrompt, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, *Error) {
+	request prReviewRequester, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, *Error) {
 	windows := make(map[string]int64, len(personas))
 	for _, p := range personas {
 		if c, ok := provider.Capability(p.Model); ok && c.ContextWindow > 0 {
@@ -325,11 +325,11 @@ func (m *PRReviewModule) fitPRReviewToKnownContextWindows(provider llm.Provider,
 	if len(windows) == 0 {
 		return scope, pctx, nil
 	}
-	return m.fitPRReviewToWindowMap(windows, steps, personas, allowances, prompt, scope, pctx)
+	return m.fitPRReviewToWindowMap(windows, steps, personas, allowances, request, scope, pctx)
 }
 
 func (m *PRReviewModule) fitPRReviewToWindowMap(windows map[string]int64, steps prReviewerSteps, personas []PRReviewPersona, allowances []PRReviewerAllowance,
-	prompt prReviewPrompt, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, *Error) {
+	request prReviewRequester, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, *Error) {
 	sizer := prReviewSizer{
 		over: func(r llm.Request, _ int) (int64, bool) {
 			window, ok := windows[r.Model]
@@ -344,14 +344,14 @@ func (m *PRReviewModule) fitPRReviewToWindowMap(windows map[string]int64, steps 
 				minPRReviewFitDiffBytes, leastOver, fullOver, minPRReviewOutputTokens)
 		},
 	}
-	scope, pctx, _, fitErr := m.fitPRReview(sizer, steps, personas, allowances, prompt, scope, pctx)
+	scope, pctx, _, fitErr := m.fitPRReview(sizer, steps, personas, allowances, request, scope, pctx)
 	return scope, pctx, fitErr
 }
 
 // fitPRReview cuts the diff until every reviewer's request fits sizer. A
 // request that cannot be sized leaves the scope as it is.
 func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, steps prReviewerSteps, personas []PRReviewPersona, allowances []PRReviewerAllowance,
-	prompt prReviewPrompt, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, prReviewerSteps, *Error) {
+	request prReviewRequester, scope prDiffScope, pctx prContextView) (prDiffScope, prContextView, prReviewerSteps, *Error) {
 	if k := len(scope.Slices); k > 0 {
 		pctx.report.Slices = &PRDevMapContextPart{Status: PRDevMapImpactUsed, Files: k, Items: PRImpactCount{Shown: k, Total: k}}
 	}
@@ -362,7 +362,7 @@ func (m *PRReviewModule) fitPRReview(sizer prReviewSizer, steps prReviewerSteps,
 		var w int64
 		first := true
 		for _, p := range personas {
-			o, ok := sizer.over(prReviewRequest(p, prompt(p, s, c, steps)), steps.granted)
+			o, ok := sizer.over(request(p, s, c, steps), steps.granted)
 			if !ok {
 				return 0, false
 			}

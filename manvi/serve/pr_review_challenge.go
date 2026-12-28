@@ -185,6 +185,7 @@ func (c prFindingChallenge) run(ctx context.Context) (res *PRFindingVerification
 		Messages:    []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: prompt}}}},
 		MaxTokens:   min(maxPRFindingCheckTokens, prReviewOutputTokensForProvider(c.provider, c.model, 0)),
 		NoToolCalls: true,
+		OneShot:     true,
 		ServiceTier: c.tier,
 		ResponseFormat: &llm.ResponseFormat{
 			Type:       "json_schema",

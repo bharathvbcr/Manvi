@@ -1,6 +1,10 @@
 package serve
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/bharathvbcr/Manvi/manvi/llm"
+)
 
 // minPRReviewerSteps is the least a tight budget lowers a reviewer's step
 // allowance to: one reply that may call tools, and one to answer with what
@@ -44,7 +48,7 @@ func (s prReviewerSteps) recordNote() string {
 	return fmt.Sprintf(" The budget ceiling lowered each reviewer's allowance from %d steps to %d.", s.asked, s.granted)
 }
 
-// prReviewPrompt builds the user prompt a reviewer is sent for a scope, a
+// prReviewRequester builds the request a reviewer is sent for a scope, a
 // context and a step allowance. RunPRReview makes one and uses it both to size
 // the review and to run it, so what is sized is what is sent.
-type prReviewPrompt func(p PRReviewPersona, s prDiffScope, c prContextView, steps prReviewerSteps) string
+type prReviewRequester func(p PRReviewPersona, s prDiffScope, c prContextView, steps prReviewerSteps) llm.Request

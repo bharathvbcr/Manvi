@@ -346,6 +346,10 @@ func (r *PRTriageRouter) evaluatePreconditions(
 	return reasons
 }
 
+// prNoReadableDiff is why a pull request that shows no reviewer any code, one
+// that only deletes files or changes binaries and lockfiles, goes to a person.
+const prNoReadableDiff = "no changed file has a diff a reviewer can read"
+
 func (r *PRTriageRouter) escalationRoute() string {
 	if r.Policy.AllowLLMEscalation {
 		return PRTriageRouteEscalateLLM
@@ -391,6 +395,27 @@ func (r *PRTriageRouter) finish(decision PRTriageDecision, cb PRTriageCallbacks)
 // redacted inputs, selects fast_pass / escalate_llm / local_needs_review, and
 // invokes the lazy LLM-path callbacks only when routing to escalate_llm.
 func (r *PRTriageRouter) Route(ctx context.Context, in PRTriageInput, cb PRTriageCallbacks) (PRTriageDecision, *Error) {
+	// With no diff to read there is nothing to ask any model, whatever the
+	// caller's policy. Reviewers sent such a change were paid to read a list of
+	// file names, and their silence was signed as an independent reading of it.
+	if strings.TrimSpace(in.DiffScope.DiffText) == "" {
+		status := PRLappiStatusNotRun
+		if r.Policy.Mode == PRTriageModeOff {
+			status = PRLappiStatusSkipped
+		}
+		return PRTriageDecision{
+			Route: PRTriageRouteLocalNeedsReview,
+			FirstPass: PRLappiFirstPass{
+				Status:           status,
+				Reading:          lappi.NotAsked.String(),
+				Decision:         lappi.PRTriageDecisionEscalate,
+				Escalated:        true,
+				EscalationReason: prNoReadableDiff,
+				Shadow:           r.Policy.RunInShadow,
+			},
+			EscalationReasons: []string{prNoReadableDiff},
+		}, nil
+	}
 	if r.Policy.Mode == PRTriageModeOff {
 		reason := "disabled by caller (--no-lappi)"
 		return r.finish(PRTriageDecision{

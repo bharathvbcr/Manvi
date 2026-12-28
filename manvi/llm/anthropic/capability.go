@@ -214,7 +214,28 @@ var served = &llm.Served{Adapter: Name, Shipped: catalogue}
 func Capability(model string) (llm.Capability, bool) {
 	c, ok := served.Lookup(model)
 	c.RejectsSampling = ok
+	if n := cachePointMinTokens[model]; ok && n > 0 {
+		c.CachePointMinTokens, c.CachePointInMessages = n, true
+	}
 	return c, ok
+}
+
+// cachePointMinTokens is the shortest prefix each model caches, from the
+// "Cache limitations" table of Anthropic's prompt caching page. A shorter one
+// is served normally and cached nothing. A model that is not listed, a declared
+// one included, claims nothing.
+var cachePointMinTokens = map[string]int{
+	"claude-fable-5-1":  512,
+	"claude-fable-5":    512,
+	"claude-opus-5-6":   512,
+	"claude-opus-5-5":   512,
+	"claude-opus-5":     512,
+	"claude-sonnet-5-6": 512,
+	"claude-sonnet-5-5": 512,
+	"claude-haiku-5-5":  512,
+	"claude-opus-4-8":   1024,
+	"claude-sonnet-5":   1024,
+	"claude-haiku-4-5":  4096,
 }
 
 // DeclareModel adds a model a host read from the provider's own list to what
