@@ -732,7 +732,7 @@ step "Rust — supply chain"
 if have cargo-audit; then
   (cd crates && cargo audit --quiet --deny unsound) || fail "cargo audit found a vulnerable or unsound crate in crates/"
   (cd native && cargo audit --quiet --deny unsound) || fail "cargo audit found a vulnerable or unsound crate in native/"
-  printf '    covered: every crate in crates/Cargo.lock and native/Cargo.lock against the RustSec advisory database (vulnerable or unsound fails)\n'
+  printf '    covered: every crate in crates/Cargo.lock and native/Cargo.lock against the RustSec advisory database (vulnerable or unsound fails, except what native/.cargo/audit.toml lists)\n'
 else
   notcovered "cargo-audit is not installed — the Rust dependency tree is unaudited"
 fi
