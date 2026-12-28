@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -31,15 +32,35 @@ func TestFileLinkURLRelativePathWithWorkspaceRoot(t *testing.T) {
 		t.Fatalf("fileLinkURL(relative, \"\") = %q, want empty", got)
 	}
 	// URL schemes, UNC prefixes, and control characters remain rejected even when workspaceRoot is set.
-	for _, bad := range []string{
+	hazardous := []string{
 		"file://host/share",
+		"file:////host/share/a.go",
 		"https://example.com/a.go",
 		"javascript:alert(1)",
 		"//host/share/a.go",
 		`\\host\share\a.go`,
+		`/\host/share/a.go`,
+		`\/host\share\a.go`,
+		`\\?\UNC\host\share\a.go`,
+		`\\.\pipe\foo`,
+		`\??\C:\a.go`,
+		"C:foo.go",
 		"pkg/bad\x1bfile.go",
 		string([]byte{0xff, 0xfe}),
-	} {
+	}
+	// A Windows device name is an ordinary file name on every other host.
+	deviceNamed := []string{"CON", "pkg/NUL.go"}
+	if runtime.GOOS == "windows" {
+		hazardous = append(hazardous, deviceNamed...)
+	} else {
+		for _, name := range deviceNamed {
+			want := "file://" + filepath.ToSlash(filepath.Join(wsRoot, filepath.FromSlash(name)))
+			if got := fileLinkURL(name, wsRoot); got != want {
+				t.Errorf("fileLinkURL(%q, wsRoot) = %q, want %q", name, got, want)
+			}
+		}
+	}
+	for _, bad := range hazardous {
 		if got := fileLinkURL(bad, wsRoot); got != "" {
 			t.Fatalf("fileLinkURL(%q, wsRoot) = %q, want empty (refused)", bad, got)
 		}

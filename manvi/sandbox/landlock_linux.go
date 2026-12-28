@@ -75,6 +75,13 @@ var landlockVersionSyscall = func() (int, syscall.Errno) {
 	return int(abi), errno
 }
 
+// runsAsRoot reports whether a command this process starts would be root or
+// could become it. Replaced only in tests.
+var runsAsRoot = func() bool {
+	real, effective, saved := unix.Getresuid()
+	return real == 0 || effective == 0 || saved == 0
+}
+
 // ProbeLandlockABI reports the kernel's Landlock ABI version and whether
 // Landlock LSM is active.
 func ProbeLandlockABI() (int, bool) {
@@ -119,8 +126,11 @@ func landlockHandledFS(abi int) (readRights, writeRights, fileMask uint64) {
 // ApplyLandlockAndSeccomp enforces the Landlock filesystem ruleset and (when
 // policy.DenyAllSockets is true) the seccomp-bpf socket filter on the current
 // process. Intended to be invoked on a locked OS thread immediately before
-// unix.Exec.
+// unix.Exec. It refuses to run as root; see ErrLandlockAsRoot.
 func ApplyLandlockAndSeccomp(policy LandlockPolicy) error {
+	if runsAsRoot() {
+		return ErrLandlockAsRoot
+	}
 	abi, ok := ProbeLandlockABI()
 	if !ok || abi < max(policy.MinABI, 1) {
 		return fmt.Errorf("%w (detected ABI %d, required >= %d)", ErrLandlockUnsupported, abi, max(policy.MinABI, 1))

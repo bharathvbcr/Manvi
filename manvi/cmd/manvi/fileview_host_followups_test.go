@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -116,8 +117,9 @@ func TestHarnessHostReadsLateLatin1Accents(t *testing.T) {
 	}
 }
 
-// An absolute path may name the workspace through a link to it. That is the same
-// directory, and nothing else is let in by it.
+// An absolute path may name the workspace through its canonical path when the
+// workspace root itself (or a trusted parent directory) is a symlink. Untrusted
+// external symlink aliases and UNC/device paths are never probed with os.Stat.
 func TestHarnessHostReadsThroughAnAliasOfTheWorkspace(t *testing.T) {
 	base := t.TempDir()
 	ws, other := filepath.Join(base, "real", "ws"), filepath.Join(base, "real", "other")
@@ -143,10 +145,16 @@ func TestHarnessHostReadsThroughAnAliasOfTheWorkspace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	for _, root := range []string{ws, filepath.Join(base, "alias")} {
+	evalWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		evalWS = ws
+	}
+	for _, root := range []string{ws, filepath.Join(base, "alias"), filepath.Join(base, "parent", "ws")} {
 		h := &harnessHost{workspaceRootOverride: root}
 		for _, p := range []string{
-			filepath.Join(ws, "pkg", "a.go"), filepath.Join(base, "alias", "pkg", "a.go"), filepath.Join(base, "parent", "ws", "pkg", "a.go"),
+			filepath.Join(root, "pkg", "a.go"),
+			filepath.Join(ws, "pkg", "a.go"),
+			filepath.Join(evalWS, "pkg", "a.go"),
 		} {
 			if res, err := h.ReadWorkspaceFile(p, 4096); err != nil || res.Path != "pkg/a.go" {
 				t.Errorf("root %s: %s reads as %q, %v", root, p, res.Path, err)
@@ -164,6 +172,70 @@ func TestHarnessHostReadsThroughAnAliasOfTheWorkspace(t *testing.T) {
 			if res, err := h.ReadWorkspaceFile(p, 4096); !errors.Is(err, treefile.ErrRefused) {
 				t.Errorf("root %s: %s reads %q, %v; want it refused", root, p, strings.TrimSpace(res.Content), err)
 			}
+		}
+	}
+}
+
+func TestHarnessHostReadWorkspaceFileAndBelowAliasRefuseUNCAndDevicePaths(t *testing.T) {
+	ws := t.TempDir()
+	h := &harnessHost{workspaceRootOverride: ws}
+	hazardous := []string{
+		"//attacker.example/share/a.go",
+		`\\attacker.example\share\a.go`,
+		`/\attacker.example/share/a.go`,
+		`\/attacker.example\share\a.go`,
+		`\\?\UNC\attacker.example\share\a.go`,
+		`\\.\pipe\a.go`,
+		`\??\C:\a.go`,
+	}
+	if runtime.GOOS == "windows" {
+		hazardous = append(hazardous, "CON", "pkg/NUL.go")
+	}
+	for _, bad := range hazardous {
+		if got := belowAlias(ws, bad); got != "" {
+			t.Errorf("belowAlias(%q, %q) = %q, want empty", ws, bad, got)
+		}
+		if _, err := h.ReadWorkspaceFile(bad, 4096); !errors.Is(err, treefile.ErrRefused) {
+			t.Errorf("ReadWorkspaceFile(%q) err = %v, want treefile.ErrRefused", bad, err)
+		}
+	}
+}
+
+// Windows device names are ordinary names on every other host, in a workspace
+// that itself lies under a folder so named and below it.
+func TestHarnessHostReadsDeviceNamesOffWindows(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows reserves these names")
+	}
+	base := t.TempDir()
+	ws, alias := filepath.Join(base, "src", "aux", "ws"), filepath.Join(base, "alias")
+	names := []string{"CON", "pkg/NUL.go", "src/aux/a.go"}
+	for _, name := range names {
+		full := filepath.Join(ws, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("package aux\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(ws, alias); err != nil {
+		t.Fatal(err)
+	}
+	realWS, err := filepath.EvalSymlinks(ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &harnessHost{workspaceRootOverride: ws}
+	for _, name := range names {
+		native := filepath.FromSlash(name)
+		for _, p := range []string{name, filepath.Join(ws, native)} {
+			if res, err := h.ReadWorkspaceFile(p, 4096); err != nil || res.Path != name || res.Content != "package aux\n" {
+				t.Errorf("ReadWorkspaceFile(%q) = %q %q, %v", p, res.Path, res.Content, err)
+			}
+		}
+		if got := belowAlias(alias, filepath.Join(realWS, native)); got != native {
+			t.Errorf("belowAlias of %q through the alias = %q", name, got)
 		}
 	}
 }

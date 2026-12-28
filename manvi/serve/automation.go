@@ -177,6 +177,18 @@ func (r *EnhancementRunner) stepAutomatic(ctx context.Context, configuration Enh
 		}
 		return automaticStep{status: AutomaticStatus{State: state, TaskID: active.taskID, ProposalID: active.id}, jobDone: active.done}
 	}
+	r.mu.Lock()
+	fault := r.egressFault
+	if r.faultRevision != config.Revision {
+		// Settings changed since, off and on among them: check afresh.
+		fault = nil
+	}
+	r.egressFault = nil
+	r.automaticRevision = config.Revision
+	r.mu.Unlock()
+	if fault != nil {
+		return r.automaticPaused(fault)
+	}
 	// Find prepared work even when the queue was consumed before a crash. The
 	// newest active record also reveals claims held by other host processes.
 	raw, err = r.client.Workbench(ctx, "enhancements.list", json.RawMessage(`{"newest":true,"states":["pending","running","cancel_requested"],"limit":1}`))
@@ -209,6 +221,9 @@ func (r *EnhancementRunner) stepAutomatic(ctx context.Context, configuration Enh
 		}
 		if proposal.ExpiresAt > time.Now().Unix() {
 			if proposal.Automatic {
+				if err := r.egressReady(ctx, proposal.Provider, proposal.Model); err != nil {
+					return r.automaticPaused(err)
+				}
 				return r.startAutomatic(ctx, proposal)
 			}
 			return automaticStep{status: AutomaticStatus{State: "waiting", Reason: "A manually prepared suggestion is waiting to start.", TaskID: proposal.TaskID, ProposalID: proposal.ID}, delay: 5 * time.Second}
@@ -246,6 +261,10 @@ func (r *EnhancementRunner) stepAutomatic(ctx context.Context, configuration Enh
 			return r.automaticPaused(errors.New("Queued work has an unexpected future deadline. Check the system clock before resuming."))
 		}
 		return automaticStep{status: AutomaticStatus{State: "waiting", Reason: "Waiting for the text-save debounce.", TaskID: task.ID}, delay: wait}
+	}
+	// Asked before the task leaves the queue, so a paused run consumes nothing.
+	if err := r.egressReady(ctx, configuration.Provider, configuration.Model); err != nil {
+		return r.automaticPaused(err)
 	}
 	id, err := generationID()
 	if err != nil {
@@ -288,6 +307,17 @@ func (r *EnhancementRunner) stepAutomatic(ctx context.Context, configuration Enh
 		return r.automaticPaused(errors.New("prepared proposal does not match its reservation"))
 	}
 	return r.startAutomatic(ctx, proposal)
+}
+
+// egressReady is why nothing may be sent to this provider, or nil. A provider
+// that cannot be built is left to the proposal to report.
+func (r *EnhancementRunner) egressReady(ctx context.Context, providerName, model string) error {
+	provider, err := r.provider(ctx, providerName, model)
+	if err == nil && !nilInterface(provider) {
+		_, err = r.egress.Guard(ctx, "", provider)
+		return err
+	}
+	return nil
 }
 
 func (r *EnhancementRunner) startAutomatic(ctx context.Context, proposal enhancementRecord) automaticStep {

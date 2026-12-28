@@ -42,6 +42,10 @@ var (
 	// It intentionally omits prompt text, diff fragments, and subprocess output.
 	ErrRedactionFailed = errors.New("redact: egress redaction failed")
 
+	// ErrTextTooLarge is wrapped with ErrRedactionFailed when one string is
+	// over what dcredact accepts, so a caller can say that and not guess.
+	ErrTextTooLarge = errors.New("redact: text is over dcredact's size limit")
+
 	// errInvalidJSON signals scrubToolCallArguments to fall back to raw byte
 	// scrubbing when JSON decoding fails or exceeds nesting limits.
 	errInvalidJSON = errors.New("redact: invalid json")
@@ -337,7 +341,13 @@ func (p *Provider) scrubText(ctx context.Context, dcScrubber *dcredact.Scrubber,
 		}
 		current = cleaned
 	}
+	if dcScrubber.Client != nil && len(current) > dcredact.MaxTextBytes {
+		return "", fmt.Errorf("%w: %w", ErrRedactionFailed, ErrTextTooLarge)
+	}
 	scrubbed, err := dcScrubber.Scrub(ctx, current)
+	if err == nil {
+		scrubbed, err = p.scrubEncoded(ctx, dcScrubber, scrubbed)
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return "", fmt.Errorf("%w: %w", ErrRedactionFailed, ctx.Err())
@@ -349,6 +359,119 @@ func (p *Provider) scrubText(ctx context.Context, dcScrubber *dcredact.Scrubber,
 		return "", ErrRedactionFailed
 	}
 	return scrubbed, nil
+}
+
+// jsonEscapes are the escapes a JSON encoder writes.
+var jsonEscapes = []struct {
+	escape string
+	plain  byte
+}{
+	{`\"`, '"'}, {`\n`, '\n'}, {`\r`, '\r'}, {`\t`, '\t'}, {`\/`, '/'},
+	{`\u0026`, '&'}, {`\u003c`, '<'}, {`\u003e`, '>'},
+}
+
+// unescapeJSON is text with those escapes undone, and where in text each byte
+// of the result came from; the last entry is len(text). An escaped backslash is
+// kept as it is, so that what follows it is not read as an escape.
+func unescapeJSON(text string) (string, []int) {
+	plain := make([]byte, 0, len(text))
+	from := make([]int, 0, len(text)+1)
+next:
+	for i := 0; i < len(text); {
+		if text[i] == '\\' {
+			if i+1 < len(text) && text[i+1] == '\\' {
+				plain, from = append(plain, '\\', '\\'), append(from, i, i+1)
+				i += 2
+				continue
+			}
+			for _, e := range jsonEscapes {
+				if strings.HasPrefix(text[i:], e.escape) {
+					plain, from = append(plain, e.plain), append(from, i)
+					i += len(e.escape)
+					continue next
+				}
+			}
+		}
+		plain, from = append(plain, text[i]), append(from, i)
+		i++
+	}
+	return string(plain), append(from, len(text))
+}
+
+// scrubEncoded also scrubs text with its JSON escapes undone, since it may hold
+// JSON, a tool result among them. The text is returned as given unless that
+// removes something, and then only those places change where they can be found
+// again.
+func (p *Provider) scrubEncoded(ctx context.Context, dcScrubber *dcredact.Scrubber, text string) (string, error) {
+	plain, from := unescapeJSON(text)
+	if plain == text {
+		return text, nil
+	}
+	current := plain
+	if p.Credentials != nil {
+		current = p.Credentials.Clean(current)
+		if strings.HasPrefix(current, credentials.Withheld) {
+			return "", ErrCredentialScrubberUnarmed
+		}
+	}
+	again, err := dcScrubber.Scrub(ctx, current)
+	if err != nil || again == plain {
+		return text, err
+	}
+	return inPlace(text, plain, again, from), nil
+}
+
+// inPlace puts into text the places where redacted differs from plain, its
+// unescaped form, so that the rest keeps its escapes and its lines. When the
+// result would not read back as redacted, redacted is returned whole.
+func inPlace(text, plain, redacted string, from []int) string {
+	before, after := strings.SplitAfter(plain, "\n"), strings.SplitAfter(redacted, "\n")
+	var out strings.Builder
+	copied, at := 0, 0
+	for i, j := 0, 0; i < len(before) || j < len(after); {
+		if i < len(before) && j < len(after) && before[i] == after[j] {
+			at += len(before[i])
+			i, j = i+1, j+1
+			continue
+		}
+		// One match may span lines, so the two need not stay in step.
+		di, dj := nextShared(before[i:], after[j:])
+		was, now := strings.Join(before[i:i+di], ""), strings.Join(after[j:j+dj], "")
+		head, tail := 0, 0
+		for head < min(len(was), len(now)) && was[head] == now[head] {
+			head++
+		}
+		for tail < min(len(was), len(now))-head && was[len(was)-1-tail] == now[len(now)-1-tail] {
+			tail++
+		}
+		out.WriteString(text[copied:from[at+head]])
+		out.WriteString(now[head : len(now)-tail])
+		copied = from[at+len(was)-tail]
+		at += len(was)
+		i, j = i+di, j+dj
+	}
+	out.WriteString(text[copied:])
+	if back, _ := unescapeJSON(out.String()); back != redacted {
+		return redacted
+	}
+	return out.String()
+}
+
+// maxLinesApart bounds how far nextShared looks, above the length of a key.
+const maxLinesApart = 2048
+
+// nextShared is how many lines of before and of after to pass to reach a place
+// where both hold the same two lines, or all of them when there is none near.
+func nextShared(before, after []string) (int, int) {
+	for far := 1; far <= maxLinesApart; far++ {
+		for i := max(0, far-len(after)+1); i <= min(far, len(before)-1); i++ {
+			j := far - i
+			if before[i] == after[j] && (i+1 == len(before) || j+1 == len(after) || before[i+1] == after[j+1]) {
+				return i, j
+			}
+		}
+	}
+	return len(before), len(after)
 }
 
 func scrubBlocks(blocks []llm.ContentBlock, scrub func(string) (string, error)) (scrubResult, error) {

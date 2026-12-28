@@ -19,7 +19,6 @@ import (
 	"io/fs"
 	"log"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -4647,28 +4646,14 @@ func isPRReviewID(s string) bool {
 
 func (m *PRReviewModule) resolvePRReviewScrubber(root, endpointClass string) (*dcredact.Scrubber, error) {
 	isLocal := endpointClass == PRReviewEndpointLoopback
-	requireBinary := m.Deps.RequireRedactBinary || (!isLocal && !m.Deps.AllowBuiltinRedaction)
-	if m.Deps.RedactScrubber != nil {
-		if m.Deps.RedactScrubber.Client != nil && strings.TrimSpace(m.Deps.RedactScrubber.Client.Binary) != "" {
-			if _, err := dcredact.ResolveOutside(root, strings.TrimSpace(m.Deps.RedactScrubber.Client.Binary)); err != nil {
-				return nil, hostprogram.Neutral(dcredact.ComponentID, root, err)
-			}
-		} else if requireBinary {
-			return nil, fmt.Errorf("dcredact binary required for non-local PR review egress (%s): %w", endpointClass, exec.ErrNotFound)
-		}
-		return m.Deps.RedactScrubber, nil
-	}
-
-	explicit := strings.TrimSpace(m.Deps.RedactBinary)
-	scrubber, err := dcredact.ResolveStrict(dcredact.StrictOptions{
-		Root:               root,
-		ExplicitPath:       explicit,
-		AllowLocalFallback: !requireBinary,
+	return resolveEgressScrubber(egressScrubberRequest{
+		root:          root,
+		endpoint:      endpointClass,
+		purpose:       "PR review",
+		scrubber:      m.Deps.RedactScrubber,
+		binary:        m.Deps.RedactBinary,
+		requireBinary: m.Deps.RequireRedactBinary || (!isLocal && !m.Deps.AllowBuiltinRedaction),
 	})
-	if err != nil {
-		return nil, fmt.Errorf("dcredact binary required for PR review egress (%s): %w", endpointClass, hostprogram.Neutral(dcredact.ComponentID, root, err))
-	}
-	return scrubber, nil
 }
 
 // readBoundedLineWindow streams path line-by-line without loading the entire
