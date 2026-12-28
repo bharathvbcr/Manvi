@@ -1,7 +1,8 @@
 // Package winpath centralizes cross-platform Windows path-alias validation,
 // extended-length path normalization, case-folded path overlap checks, and
-// OS-aware NTFS reparse-point (junction) resolution so every Manvi security
-// boundary enforces the same rules on Windows, macOS, and Linux.
+// OS-aware NTFS reparse-point (junction) resolution for Manvi's security
+// boundaries. Windows path aliases are checked lexically, so a test of them runs
+// on any host; IsUNCOrDevicePath refuses device names on Windows only.
 package winpath
 
 import (
