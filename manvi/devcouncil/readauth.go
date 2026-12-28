@@ -172,6 +172,26 @@ func withholdHistoryDiff(diff string) (string, []withheldRead) {
 	return kept, convertWithheld(withheld)
 }
 
+// WithholdSecretFiles is diff without the files that are secret by their name,
+// and the paths left out: what devcouncil_git_show and get_diff withhold, for a
+// caller that puts a diff in a prompt itself.
+func WithholdSecretFiles(diff string) (string, []string) {
+	kept, withheld := withholdHistoryDiff(diff)
+	named := make(map[string]bool, len(withheld))
+	for _, w := range withheld {
+		named[w.Path] = true
+	}
+	paths := make([]string, 0, len(withheld))
+	for _, w := range withheld {
+		// git's a/ and b/ spellings of a name that is also listed bare.
+		if len(w.Path) > 2 && (w.Path[:2] == "a/" || w.Path[:2] == "b/") && named[w.Path[2:]] {
+			continue
+		}
+		paths = append(paths, w.Path)
+	}
+	return kept, paths
+}
+
 func convertWithheld(in []policy.WithheldDiff) []withheldRead {
 	out := make([]withheldRead, 0, len(in))
 	for _, w := range in {
