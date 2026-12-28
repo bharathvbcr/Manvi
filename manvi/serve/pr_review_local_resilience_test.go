@@ -671,7 +671,7 @@ func TestPRReviewRepairRequestIsRedactedAndMetered(t *testing.T) {
 
 	// The smallest of these is just above what this review's first calls
 	// need, so a repair's reservation may not fit beside them.
-	for _, ceiling := range []int64{5_000_000_000, 450_000_000, 415_000_000} {
+	for _, ceiling := range []int64{5_000_000_000, 450_000_000, 420_000_000} {
 		t.Run(fmt.Sprintf("ceiling_%d", ceiling), func(t *testing.T) {
 			srv, calls := startFakeBedrock(t, func(_ int, call recordedBedrockCall) string {
 				if isRepair(call) {

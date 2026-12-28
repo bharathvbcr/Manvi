@@ -364,15 +364,15 @@ const PRReviewDegradedLearningsUnreadable = "learnings_unreadable"
 
 // PRReviewResult is the structured answer from work.review.pr.
 type PRReviewResult struct {
-	OK                 bool              `json:"ok"`
-	ReviewRecord       dc.ReviewRecord   `json:"review_record"`
-	SigningPublicKey   string            `json:"signing_public_key,omitempty"`
+	OK                 bool                 `json:"ok"`
+	ReviewRecord       dc.ReviewRecord      `json:"review_record"`
+	SigningPublicKey   string               `json:"signing_public_key,omitempty"`
 	Comments           []PRInlineComment    `json:"comments,omitempty"`
 	Summary            string               `json:"summary"`
 	Walkthrough        *PRReviewWalkthrough `json:"walkthrough,omitempty"`
 	ReviewedHeadSHA    string               `json:"reviewed_head_sha"`
-	IncrementalFromSHA string            `json:"incremental_from_sha,omitempty"`
-	FilesReviewed      []string          `json:"files_reviewed,omitempty"`
+	IncrementalFromSHA string               `json:"incremental_from_sha,omitempty"`
+	FilesReviewed      []string             `json:"files_reviewed,omitempty"`
 	// FilesOmitted names every changed file the reviewers were not shown, or
 	// not in full, and why; files_reviewed lists only what they were shown.
 	FilesOmitted []PRFileOmission `json:"files_omitted,omitempty"`
@@ -3551,7 +3551,7 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 			content:   fileWindow,
 		})
 	}
-	if len(keptTargets) == 0 {
+	if len(keptTargets) == 0 || len(windows) == 0 {
 		res.SkippedReason = "no qualifying localized finding for auto-fix"
 		return res, 0, 0
 	}
