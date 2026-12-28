@@ -8,8 +8,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -263,7 +261,7 @@ func TestPRReviewToolsFilterSecretPathsAndScrubOutput(t *testing.T) {
 	}
 
 	dcScrubber := &dcredact.Scrubber{}
-	reg, _ := buildPRReviewToolRegistry(bus.New(), "", "", grepClient, devmapClient, dcScrubber, nil)
+	reg, _ := buildPRReviewToolRegistry(bus.New(), prReviewToolDeps{grep: grepClient, devmap: devmapClient, dcScrubber: dcScrubber, allowance: maxPRReviewToolBytes})
 	ctx := context.Background()
 
 	// 1. review_grep refuses secret path argument directly.
@@ -297,23 +295,8 @@ func TestPRReviewToolsFilterSecretPathsAndScrubOutput(t *testing.T) {
 		t.Fatalf("review_devmap_outline should succeed and scrub AWS key, got %+v", res)
 	}
 
-	// 4. review_devmap_impact filters out secret-path entries and scrubs output.
-	res = reg.Run(ctx, tools.Call{Name: toolReviewDevmapImpact, Arguments: []byte(`{"since":"0123456789abcdef0123456789abcdef01234567"}`)})
-	if res.IsError {
-		t.Fatalf("review_devmap_impact failed: %s", res.Text)
-	}
-	if strings.Contains(res.Text, ".env") {
-		t.Fatalf("secret path leaked through review_devmap_impact:\n%s", res.Text)
-	}
-	if strings.Contains(res.Text, fakeAWSKey) {
-		t.Fatalf("AWS key not scrubbed from review_devmap_impact output:\n%s", res.Text)
-	}
-	if !strings.Contains(res.Text, "pkg/main.go") {
-		t.Fatalf("expected non-secret caller in review_devmap_impact output:\n%s", res.Text)
-	}
-
 	// 5. Fail closed when dcredact errors (RequireBinary with nil client).
-	failingReg, _ := buildPRReviewToolRegistry(bus.New(), "", "", grepClient, devmapClient, &dcredact.Scrubber{RequireBinary: true}, nil)
+	failingReg, _ := buildPRReviewToolRegistry(bus.New(), prReviewToolDeps{grep: grepClient, devmap: devmapClient, dcScrubber: &dcredact.Scrubber{RequireBinary: true}, allowance: maxPRReviewToolBytes})
 	res = failingReg.Run(ctx, tools.Call{Name: toolReviewGrep, Arguments: []byte(`{"pattern":"key"}`)})
 	if !res.IsError || !strings.Contains(res.Text, "dcredact") {
 		t.Fatalf("expected fail-closed error when dcredact fails, got %+v", res)
@@ -331,7 +314,7 @@ func TestPRReviewToolsGrepClampsLimitAndReportsByteTruncation(t *testing.T) {
 		})
 	}
 	grepClient := &fakePRReviewGrepClient{matches: matches}
-	reg, err := buildPRReviewToolRegistry(bus.New(), "", "", grepClient, nil, nil, nil)
+	reg, err := buildPRReviewToolRegistry(bus.New(), prReviewToolDeps{grep: grepClient, atHead: true, allowance: maxPRReviewToolBytes})
 	if err != nil {
 		t.Fatalf("buildPRReviewToolRegistry: %v", err)
 	}
@@ -403,7 +386,7 @@ func TestPRReviewToolsDevmapEnvelopeCappingWithheldAndFreshness(t *testing.T) {
 
 	t.Run("oversized outline with nil index", func(t *testing.T) {
 		dm := &fakePRReviewDevmapClient{outlineJSON: outlineRaw, outlineIndex: nil}
-		reg, err := buildPRReviewToolRegistry(bus.New(), "", "", nil, dm, nil, nil)
+		reg, err := buildPRReviewToolRegistry(bus.New(), prReviewToolDeps{devmap: dm, allowance: maxPRReviewToolBytes})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -435,118 +418,6 @@ func TestPRReviewToolsDevmapEnvelopeCappingWithheldAndFreshness(t *testing.T) {
 		}
 		if notice, _ := env["index_notice"].(string); notice == "" {
 			t.Errorf("expected non-empty index_notice for nil index")
-		}
-	})
-
-	t.Run("oversized impact with stale index", func(t *testing.T) {
-		dm := &fakePRReviewDevmapClient{
-			impactJSON:  impactRaw,
-			impactIndex: &mapclient.Status{GenerationID: 7, IsFresh: false},
-		}
-		reg, err := buildPRReviewToolRegistry(bus.New(), "", "", nil, dm, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		res := reg.Run(ctx, tools.Call{Name: toolReviewDevmapImpact, Arguments: []byte(`{"since":"0123456789abcdef0123456789abcdef01234567"}`)})
-		if res.IsError {
-			t.Fatalf("review_devmap_impact failed: %s", res.Text)
-		}
-		if len(res.Text) > maxReviewDevmapBytes {
-			t.Errorf("len=%d > %d", len(res.Text), maxReviewDevmapBytes)
-		}
-		if !utf8.ValidString(res.Text) {
-			t.Fatal("impact output is not valid UTF-8")
-		}
-		var env map[string]any
-		if err := json.Unmarshal([]byte(res.Text), &env); err != nil {
-			t.Fatalf("impact output is not valid JSON: %v", err)
-		}
-		if trunc, _ := env["output_truncated"].(bool); !trunc {
-			t.Errorf("expected output_truncated=true, got %v", env["output_truncated"])
-		}
-		if withheld, _ := env["withheld"].(float64); int(withheld) != 2 {
-			t.Errorf("expected withheld=2, got %v", env["withheld"])
-		}
-		if stale, _ := env["stale"].(bool); !stale {
-			t.Errorf("expected stale=true, got %v", env["stale"])
-		}
-		if gen, _ := env["index_generation"].(float64); int(gen) != 7 {
-			t.Errorf("expected index_generation=7, got %v", env["index_generation"])
-		}
-		if notice, _ := env["index_notice"].(string); notice == "" {
-			t.Errorf("expected non-empty index_notice for stale index")
-		}
-	})
-
-	t.Run("impact headSHA and root freshness checks", func(t *testing.T) {
-		blastCapture, err := os.ReadFile(filepath.Join("testdata", "pr_review_blast_capture.json"))
-		if err != nil {
-			t.Fatalf("read blast capture: %v", err)
-		}
-		const (
-			captureRoot  = "/work/DevCouncil"
-			captureSince = "e5eff6852c3df8e243bd74e851554dadcde5d03f"
-			captureHead  = "bb6632834d46635f76b333bf6b680f57f344f589"
-			otherHead    = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-		)
-		dm := &fakePRReviewDevmapClient{
-			impactJSON:  blastCapture,
-			impactIndex: &mapclient.Status{GenerationID: 12, IsFresh: true},
-		}
-
-		// Matching headSHA, since, and root => fresh, no notice.
-		freshReg, err := buildPRReviewToolRegistry(bus.New(), captureRoot, captureHead, nil, dm, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		res := freshReg.Run(ctx, tools.Call{
-			Name:      toolReviewDevmapImpact,
-			Arguments: []byte(`{"since":"` + captureSince + `"}`),
-		})
-		if res.IsError {
-			t.Fatalf("fresh impact failed: %s", res.Text)
-		}
-		var freshEnv map[string]any
-		if err := json.Unmarshal([]byte(res.Text), &freshEnv); err != nil {
-			t.Fatalf("fresh impact invalid JSON: %v", err)
-		}
-		if stale, _ := freshEnv["stale"].(bool); stale {
-			t.Errorf("expected stale=false for matching head/since/root, got %v (notice=%v)", freshEnv["stale"], freshEnv["index_notice"])
-		}
-		if gen, _ := freshEnv["index_generation"].(float64); int(gen) != 12 {
-			t.Errorf("expected index_generation=12, got %v", freshEnv["index_generation"])
-		}
-		if notice, _ := freshEnv["index_notice"].(string); notice != "" {
-			t.Errorf("expected empty index_notice for matching head/since/root, got %q", notice)
-		}
-
-		// Mismatched headSHA => stale=true, answer_is_partial=true, index_notice mentions head.
-		mismatchReg, err := buildPRReviewToolRegistry(bus.New(), captureRoot, otherHead, nil, dm, nil, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		res = mismatchReg.Run(ctx, tools.Call{
-			Name:      toolReviewDevmapImpact,
-			Arguments: []byte(`{"since":"` + captureSince + `"}`),
-		})
-		if res.IsError {
-			t.Fatalf("mismatched impact failed: %s", res.Text)
-		}
-		var mismatchEnv map[string]any
-		if err := json.Unmarshal([]byte(res.Text), &mismatchEnv); err != nil {
-			t.Fatalf("mismatched impact invalid JSON: %v", err)
-		}
-		if stale, _ := mismatchEnv["stale"].(bool); !stale {
-			t.Errorf("expected stale=true for mismatched headSHA, got %v", mismatchEnv["stale"])
-		}
-		if partial, _ := mismatchEnv["answer_is_partial"].(bool); !partial {
-			t.Errorf("expected answer_is_partial=true for mismatched headSHA, got %v", mismatchEnv["answer_is_partial"])
-		}
-		if gen, _ := mismatchEnv["index_generation"].(float64); int(gen) != 12 {
-			t.Errorf("expected index_generation=12, got %v", mismatchEnv["index_generation"])
-		}
-		if notice, _ := mismatchEnv["index_notice"].(string); !strings.Contains(notice, otherHead) {
-			t.Errorf("expected index_notice to mention reviewed head %s, got %q", otherHead, notice)
 		}
 	})
 

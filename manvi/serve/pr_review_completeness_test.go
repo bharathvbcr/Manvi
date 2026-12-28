@@ -17,7 +17,7 @@ func TestFormatPRReviewDevmapResultScansPayloadCompleteness(t *testing.T) {
 
 	t.Run("clean payload stays non-partial", func(t *testing.T) {
 		raw := json.RawMessage(`{"complete":true,"unavailable":[],"truncated":false,"walk_incomplete":"","resolution":"Available","items":[]}`)
-		res := formatPRReviewDevmapResult(context.Background(), toolReviewDevmapOutline, mapclient.AdvancedResult{Data: raw, Index: freshIdx}, "", "", "", nil, nil)
+		res := formatPRReviewDevmapResult(context.Background(), toolReviewDevmapOutline, mapclient.AdvancedResult{Data: raw, Index: freshIdx}, nil, nil, nil)
 		if res.IsError {
 			t.Fatalf("unexpected error: %s", res.Text)
 		}
@@ -86,7 +86,7 @@ func TestFormatPRReviewDevmapResultScansPayloadCompleteness(t *testing.T) {
 				context.Background(),
 				toolReviewDevmapOutline,
 				mapclient.AdvancedResult{Data: json.RawMessage(tc.payload), Index: freshIdx},
-				"", "", "", nil, nil,
+				nil, nil, nil,
 			)
 			if res.IsError {
 				t.Fatalf("unexpected error: %s", res.Text)

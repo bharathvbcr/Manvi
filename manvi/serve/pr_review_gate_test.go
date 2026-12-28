@@ -413,7 +413,7 @@ func TestPRGateRunsDCVerifyUnderManvisDeadline(t *testing.T) {
 			var gotTimeout time.Duration
 			mod.gateRigorSeen = func(b string, d time.Duration) { gotBin, gotTimeout = b, d }
 			mb := git("merge-base", base, head)
-			mod.runPRGate(context.Background(), root, base, mb, head, "", nil, errors.New("no blast"))
+			mod.runPRGate(context.Background(), root, base, mb, head, "", nil, errors.New("no blast"), nil)
 			// A refused pin leaves no verifier to set a deadline on.
 			deadline := want
 			if c.wantBinary == "" {
@@ -441,7 +441,7 @@ func TestPRGateKeepsDevCouncilsDeadlineWithoutLean(t *testing.T) {
 	seen := false
 	var got time.Duration
 	mod.gateRigorSeen = func(_ string, d time.Duration) { seen, got = true, d }
-	mod.runPRGate(context.Background(), root, base, base, head, "", nil, errors.New("no blast"))
+	mod.runPRGate(context.Background(), root, base, base, head, "", nil, errors.New("no blast"), nil)
 	if !seen || got != 0 {
 		t.Fatalf("seen=%v timeout=%v, want DevCouncil's default (0)", seen, got)
 	}
@@ -471,7 +471,7 @@ func TestPRGatePinnedVerifierWithoutAResolvedClientIsMissing(t *testing.T) {
 	mod.noGateRigor = false
 	mod.Deps.VerifierBinary = pinned
 	mod.gateRigorSeen = func(string, time.Duration) { t.Error("a client was built with no resolver answer") }
-	g, _ := mod.runPRGate(context.Background(), root, base, base, head, "", nil, errors.New("no blast"))
+	g, _ := mod.runPRGate(context.Background(), root, base, base, head, "", nil, errors.New("no blast"), nil)
 	if g.Outcome != prgate.OutcomeError || g.ErrorCode != "dcverify_missing" {
 		t.Fatalf("gate = %s/%s, want error/dcverify_missing", g.Outcome, g.ErrorCode)
 	}

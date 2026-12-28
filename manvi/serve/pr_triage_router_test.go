@@ -502,6 +502,9 @@ func (c *recordingDevmapClient) Extended(_ context.Context, q devmapext.Query) (
 			Index: c.status(),
 		}, nil
 	}
+	if q.Kind == devmapext.QueryNeighbors { // the impact view's, not the reviewers' context
+		return mapclient.AdvancedResult{Data: json.RawMessage(`{"neighbors":[{}]}`), Index: c.status()}, nil
+	}
 	c.contextCalls.Add(1)
 	return mapclient.AdvancedResult{Data: json.RawMessage(`{}`), Index: c.status()}, nil
 }

@@ -59,7 +59,7 @@ func TestFormatPRReviewDevmapResultPropagatesPayloadCompleteness(t *testing.T) {
 				context.Background(),
 				toolReviewDevmapOutline,
 				mapclient.AdvancedResult{Data: json.RawMessage(tc.payload), Index: fresh},
-				"", "", "", nil, nil,
+				nil, nil, nil,
 			)
 			if res.IsError {
 				t.Fatalf("unexpected error result: %s", res.Text)
@@ -82,7 +82,7 @@ func TestFormatPRReviewDevmapResultPropagatesPayloadCompleteness(t *testing.T) {
 			context.Background(),
 			toolReviewDevmapOutline,
 			mapclient.AdvancedResult{Data: json.RawMessage(`{"complete":true,"truncated":false,"resolution":"Available","items":[]}`), Index: fresh},
-			"", "", "", nil, nil,
+			nil, nil, nil,
 		)
 		var env prReviewDevmapEnvelope
 		if err := json.Unmarshal([]byte(res.Text), &env); err != nil {

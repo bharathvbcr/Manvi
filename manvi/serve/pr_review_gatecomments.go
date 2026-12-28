@@ -111,7 +111,9 @@ func prGateComments(gate prgate.Report, diff string) []PRInlineComment {
 	var out []PRInlineComment
 	for _, f := range listed {
 		at := place{f.Path, f.Line, f.GapType}
-		if _, shown := anchors[f.Path][f.Line]; !shown || seen[at] || checkPRReviewRepoPath(f.Path) != nil {
+		// An untouched caller is not a proved break: it is for the summary, and
+		// for a reviewer to make a finding of.
+		if _, shown := anchors[f.Path][f.Line]; !shown || prIsCallerFinding(f) || seen[at] || checkPRReviewRepoPath(f.Path) != nil {
 			continue
 		}
 		seen[at] = true

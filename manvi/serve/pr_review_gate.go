@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"cmp"
 	"context"
 	json "encoding/json/v2"
 	"errors"
@@ -62,8 +63,9 @@ func prMergeBase(ctx context.Context, root, baseSHA, headSHA string) (string, er
 // binary paths) and prgate.Evaluate that `devcouncil pr-gate` runs, so the
 // review reports DevCouncil's answer rather than a second derivation of it.
 // blast is the DevMap blast already measured from the merge base, or nil
-// with the reason in blastErr; the gate qualifies either.
-func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase, headSHA, coveragePath string, blast *mapclient.Blast, blastErr error) (report prgate.Report, cov PRReviewCoverage) {
+// with the reason in blastErr; the gate qualifies either. callers waits for
+// DevMap's caller check; nil runs none.
+func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase, headSHA, coveragePath string, blast *mapclient.Blast, blastErr error, callers func() prCallerView) (report prgate.Report, cov PRReviewCoverage) {
 	cov = PRReviewCoverage{
 		Measured:      false,
 		Status:        PRCheckNotRun,
@@ -161,15 +163,26 @@ func (m *PRReviewModule) runPRGate(ctx context.Context, root, baseSHA, mergeBase
 			}
 		}
 	}
+	var graph prCallerView
+	if callers != nil {
+		graph = callers()
+	}
 	report = prgate.Evaluate(prgate.EvalInput{
-		Mode:         prGateMode,
+		// RunRange has already decided, in prGateMode, which of its gaps block.
+		// The mode here decides only for DevMap's findings.
+		Mode:         prCallerCheckMode,
 		BaseSHA:      baseSHA,
 		HeadSHA:      headSHA,
 		MergeBaseSHA: mergeBase,
 		Range:        rangeRes,
 		Blast:        blast,
 		BlastErr:     blastErr,
+		DiffCheck:    graph.diff,
 	})
+	report.Mode = prGateMode
+	if callers != nil {
+		markCallerCheck(&report, graph)
+	}
 	if gateChecks := prGateChecksFromReport(report); len(gateChecks) > 0 {
 		cov = applyPRGateV2ChecksToCoverage(gateChecks, coveragePath, cov)
 	}
@@ -182,6 +195,8 @@ type prGateCheckItem struct {
 	Name       string `json:"name"`
 	Status     string `json:"status"`
 	ReasonCode string `json:"reason_code,omitempty"`
+	// Reason is what the pinned DevCouncil calls reason_code.
+	Reason string `json:"reason,omitempty"`
 }
 
 // prGateV2Schema is the report shape prGateCheckItem mirrors. The pinned
@@ -206,6 +221,9 @@ func parsePRGateV2Checks(raw []byte) []prGateCheckItem {
 	}
 	if envelope.Schema != prgate.SchemaVersion && envelope.Schema != prGateV2Schema {
 		return []prGateCheckItem{{Name: "pr_gate", Status: PRCheckNotRun, ReasonCode: "unsupported_schema"}}
+	}
+	for i, c := range envelope.Checks {
+		envelope.Checks[i].ReasonCode = cmp.Or(c.ReasonCode, c.Reason)
 	}
 	return envelope.Checks
 }
@@ -589,6 +607,7 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 		checkPart("dead", dmCtx.Dead)
 		checkPart("suspects", dmCtx.Suspects)
 		checkPart("slices", dmCtx.Slices)
+		checkPart("dependents", dmCtx.Dependents)
 	}
 	var blockers, majors, loose int
 	for _, f := range findings {
@@ -623,6 +642,12 @@ func prVerdictApplyGateChecks(raise func(to, why string), gateChecks []prGateChe
 	for _, chk := range gateChecks {
 		switch chk.Status {
 		case PRCheckFailed:
+			// Its findings are advisory: a person, or a reviewer's finding,
+			// decides whether an untouched caller is a broken one.
+			if chk.Name == prCallerCheck {
+				raise(PRVerdictNeedsReview, "a changed declaration has callers the change did not touch")
+				continue
+			}
 			why := fmt.Sprintf("pr-gate check %s failed", chk.Name)
 			if chk.ReasonCode != "" {
 				why += " (" + chk.ReasonCode + ")"
@@ -632,6 +657,11 @@ func prVerdictApplyGateChecks(raise func(to, why string), gateChecks []prGateChe
 			// Optional diff_coverage on an otherwise clean pass is handled by
 			// runPRVerificationChecks only when CoveragePath was requested.
 			if chk.Name == "diff_coverage" && outcome == prgate.OutcomeSuccess {
+				continue
+			}
+			// The route scan is of the whole repository. It is reported, but it
+			// would hold every review of one that builds its URLs at run time.
+			if chk.Name == prCallerCheck && chk.ReasonCode == prgate.DiffCheckDegRouteScanIncomplete {
 				continue
 			}
 			why := fmt.Sprintf("pr-gate check %s not_run", chk.Name)

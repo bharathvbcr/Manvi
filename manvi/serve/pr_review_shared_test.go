@@ -31,10 +31,14 @@ type cachingServer struct {
 	mu      sync.Mutex
 	started map[string]bool
 	calls   []cachingCall
+	lasts   []string // the last content block of each request
 	// firstToken is how long a reply takes to start; refuse, when it returns
 	// true, fails a request instead of answering it.
 	firstToken time.Duration
 	refuse     func(n int) bool
+	// toolInput, when set, is what each conversation's first reply asks
+	// review_source for instead of answering.
+	toolInput string
 }
 
 type cachingCall struct {
@@ -106,6 +110,7 @@ func (s *cachingServer) answer(w http.ResponseWriter, r *http.Request) {
 		blocks = append(blocks, b)
 	}
 	s.calls = append(s.calls, cachingCall{system: body.System, blocks: blocks, read: read, write: write})
+	s.lasts = append(s.lasts, at[len(at)-1][strings.LastIndex(at[len(at)-1], "\x00"):])
 	refused := s.refuse != nil && s.refuse(n)
 	s.mu.Unlock()
 	if refused {
@@ -119,6 +124,21 @@ func (s *cachingServer) answer(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Unlock()
 	w.Header().Set("Content-Type", "text/event-stream")
+	if s.toolInput != "" && len(body.Messages) == 1 {
+		input, _ := json.Marshal(s.toolInput)
+		for _, data := range []string{
+			fmt.Sprintf(`{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":0}}}`, len(prefix)/4-read-write, read, write),
+			`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"review_source","input":{}}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":` + string(input) + `}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":40}}`,
+			`{"type":"message_stop"}`,
+		} {
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+			w.(http.Flusher).Flush()
+		}
+		return
+	}
 	for _, data := range []string{
 		fmt.Sprintf(`{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","content":[],"usage":{"input_tokens":%d,"cache_read_input_tokens":%d,"cache_creation_input_tokens":%d,"output_tokens":0}}}`, len(prefix)/4-read-write, read, write),
 		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
@@ -194,6 +214,32 @@ func TestReviewersOnOneModelReadOneCachedCopyOfTheChange(t *testing.T) {
 	}
 	if res.ReviewRecord.Isolation.Probe != dc.IsolationPassed {
 		t.Errorf("isolation = %+v", res.ReviewRecord.Isolation)
+	}
+}
+
+// Reviewers that read the codebase stay isolated: each has its own steps, and
+// what a tool returned is in the history of the reviewer that asked only.
+func TestReviewersThatUseToolsStayIsolated(t *testing.T) {
+	s := newCachingServer(t)
+	s.toolInput = `{"path":"f01.go","start_line":1,"end_line":2}`
+	res := s.review(t)
+	if len(s.calls) != 4 {
+		t.Fatalf("%d calls, want two steps for each of two reviewers", len(s.calls))
+	}
+	if res.ReviewRecord.Isolation.Probe != dc.IsolationPassed {
+		t.Errorf("isolation = %+v", res.ReviewRecord.Isolation)
+	}
+	answered := 0
+	for _, last := range s.lasts {
+		if strings.Contains(last, "tool_result") {
+			answered++
+			if !strings.Contains(last, "f01.go") || !strings.Contains(last, "1| package") {
+				t.Errorf("tool result = %s", last)
+			}
+		}
+	}
+	if answered != 2 {
+		t.Errorf("%d request(s) carried a tool result, want 2", answered)
 	}
 }
 

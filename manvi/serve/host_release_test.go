@@ -41,7 +41,7 @@ func TestGateSearchStaysOpenOnlyWithoutACandidate(t *testing.T) {
 		mod.Deps.VerifierBinary, mod.Deps.VerifierRejected = unresolved, rejected
 		had := ""
 		mod.gateRigorSeen = func(bin string, _ time.Duration) { had = bin }
-		report, _ := mod.runPRGate(context.Background(), root, base, base, head, "", nil, errors.New("no blast"))
+		report, _ := mod.runPRGate(context.Background(), root, base, base, head, "", nil, errors.New("no blast"), nil)
 		raw, err := json.Marshal(report)
 		if err != nil {
 			t.Fatal(err)

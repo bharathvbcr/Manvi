@@ -32,6 +32,12 @@ const challengeReview = `{"summary":"found","findings":[
 // second check, when asked for, gets reply.
 func challenged(t *testing.T, params PRReviewParams, reply, stop string) (PRReviewResult, []recordedBedrockCall) {
 	t.Helper()
+	params.DisableDevMap = true
+	return challengedWith(t, params, reply, stop, func(string, string, string) DevmapClient { return &fakeDevmap{} })
+}
+
+func challengedWith(t *testing.T, params PRReviewParams, reply, stop string, dm func(root, base, head string) DevmapClient) (PRReviewResult, []recordedBedrockCall) {
+	t.Helper()
 	root, base, head := linearRepo(t, challengeHead)
 	srv, calls := startFakeBedrockStopping(t, func(idx int) string {
 		if idx < 2 {
@@ -59,10 +65,9 @@ func challenged(t *testing.T, params PRReviewParams, reply, stop string) (PRRevi
 		NewVerifier: func(string, string, string) (devcouncil.PathChecker, error) {
 			return &fakeAutoFixChecker{verdict: devcouncil.VerdictPassed}, nil
 		},
-		Devmap: func(context.Context, string) DevmapClient { return &fakeDevmap{} },
+		Devmap: func(context.Context, string) DevmapClient { return dm(root, base, head) },
 	}, noGateRigor: true}
 	params.CheckoutPath, params.BaseSHA, params.HeadSHA = root, base, head
-	params.DisableDevMap = true
 	return runReview(t, mod, params), *calls
 }
 
@@ -83,8 +88,8 @@ func TestPRFindingCheckDoubtChangesOnlyConfidenceAndNotes(t *testing.T) {
 		t.Fatalf("%d calls, want the 2 reviewers and 1 check", len(onCalls))
 	}
 	want := &PRFindingVerification{Status: PRFindingCheckCompleted, Model: bedrock.DefaultModel, Checks: []PRFindingCheck{
-		{ID: "f-1", Outcome: PRFindingDoubtful, Reason: "The caller checks p."},
-		{ID: "f-2", Outcome: PRFindingDoubtful, Reason: "The signature is the same."},
+		{ID: "f-1", Outcome: PRFindingDoubtful, Reason: "The caller checks p.", Cites: "a.go:4"},
+		{ID: "f-2", Outcome: PRFindingDoubtful, Reason: "The signature is the same.", Cites: "a.go:4"},
 	}}
 	if !reflect.DeepEqual(on.FindingVerification, want) {
 		t.Fatalf("finding_verification = %+v, want %+v", on.FindingVerification, want)
@@ -100,7 +105,7 @@ func TestPRFindingCheckDoubtChangesOnlyConfidenceAndNotes(t *testing.T) {
 	for i, got := range on.ReviewRecord.Findings {
 		was, doubted := off.ReviewRecord.Findings[i], i < 2
 		if doubted {
-			if got.Confidence != "low" || got.Note != prFindingDoubtNote+" "+want.Checks[i].Reason {
+			if got.Confidence != "low" || got.Note != prFindingDoubtNote+" See a.go:4. "+want.Checks[i].Reason {
 				t.Fatalf("a doubtful finding has confidence %q and note %q", got.Confidence, got.Note)
 			}
 			got.Confidence, got.Note = was.Confidence, was.Note
@@ -112,7 +117,7 @@ func TestPRFindingCheckDoubtChangesOnlyConfidenceAndNotes(t *testing.T) {
 	for i, got := range on.Comments {
 		was := off.Comments[i]
 		if got.Severity != string(dc.SeverityNit) {
-			if got.Confidence != "low" || got.Body != was.Body+"\n\n"+prFindingDoubtNote {
+			if got.Confidence != "low" || got.Body != was.Body+"\n\n"+prFindingDoubtNote+" See `a.go:4`." {
 				t.Fatalf("a doubtful finding's comment = %+v", got)
 			}
 			got.Confidence, got.Body = was.Confidence, was.Body

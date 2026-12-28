@@ -225,7 +225,7 @@ type PRReviewParams struct {
 	AutoFix       *PRReviewAutoFixConfig `json:"auto_fix,omitempty"`
 	// RefreshDevMapIndex opts in to building a missing per-worktree DevMap
 	// index, or refreshing a stale one, before blast (bounded by
-	// prIndexRefreshTimeout). Off by default
+	// prIndexRefreshLimit). Off by default
 	// because refreshing writes into the reviewed checkout.
 	RefreshDevMapIndex bool `json:"refresh_devmap_index,omitempty"`
 	// CoveragePath is an optional path to a coverage profile passed through to
@@ -789,6 +789,8 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	gateBlastDoc, gateBlastErr := gateBlast(gateImpact, mergeBase)
 	var (
 		gate         prgate.Report
+		callers      prCallerView
+		headFiles    *prHeadFiles
 		coverage     PRReviewCoverage
 		grepClient   PRReviewGrepClient
 		grepStatus   string
@@ -812,7 +814,11 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			Checks: []PRVerificationCheck{},
 		}
 	} else {
-		gate, coverage = m.runPRGate(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, params.CoveragePath, gateBlastDoc, gateBlastErr)
+		callerCtx, stopCallers := context.WithCancel(runCtx)
+		waitCallers := sync.OnceValue(m.callerCheck(callerCtx, root, mergeBase, params.HeadSHA, gateImpact))
+		gate, coverage = m.runPRGate(runCtx, root, params.BaseSHA, mergeBase, params.HeadSHA, params.CoveragePath, gateBlastDoc, gateBlastErr, waitCallers)
+		stopCallers() // a gate that gave up early did not wait for it
+		callers = waitCallers()
 		mergePRGateSARIFInputs(&gate, root, params.SARIFInputs)
 		grepClient, grepStatus, grepReason = m.resolvePRReviewGrepClient(runCtx, root)
 		var changedPaths []string
@@ -1063,7 +1069,10 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		},
 		BuildPRContext: func() {
 			progress.enterContext(len(personas))
-			prContext = m.buildPRContext(runCtx, root, params.HeadSHA, diffScope)
+			headFiles = newPRHeadFiles(root, params.HeadSHA, func(ctx context.Context, text string) (string, error) {
+				return scrubReviewToolOutput(ctx, text, dcScrubber, m.Deps.CredentialsScrubber)
+			})
+			prContext = m.buildPRContext(runCtx, root, params.HeadSHA, diffScope, headFiles, callers)
 		},
 		LoadLearnings: func() {
 			if lv, lvErr := loadPRReviewLearningsAt(runCtx, root, mergeBase, diffScope.FilesReviewed); lvErr != nil {
@@ -1228,13 +1237,31 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		// rest, rather than being refused after the first reservation fails. Each
 		// reviewer's step allowance is lowered before any of that.
 		steps := newPRReviewerSteps(maxSteps)
+		reviewerTools := prReviewToolDeps{
+			files: headFiles, index: diffScope.Impact.index, grep: grepClient, devmap: devmapClient,
+			dcScrubber: dcScrubber, scrubber: m.Deps.CredentialsScrubber,
+			atHead: grepClient == nil || prCheckoutIsClean(runCtx, root, params.HeadSHA),
+		}
+		// Sized with the review: the schemas are resent on every step.
+		sizedTools, toolsErr := buildPRReviewToolRegistry(bus.New(), reviewerTools)
+		if toolsErr != nil {
+			return zero, &Error{Code: ErrInternal, Message: toolsErr.Error()}
+		}
+		schemas := sizedTools.Schemas()
 		shared := prReviewShared(baseProvider.Capability, personas)
 		request := func(p PRReviewPersona, s prDiffScope, c prContextView, steps prReviewerSteps) llm.Request {
 			material := buildPRReviewMaterial(rubric, params, s, gate, coverage, verification, c, prIntent)
-			if shared[prReviewSharedKey{p.Model, p.InferenceTier}] {
-				return prReviewSharedRequest(p, material, steps)
+			// With the persona, not the material: a reviewer is told to follow no
+			// instruction it finds in the material.
+			if len(schemas) > 0 {
+				p.SystemPrompt = strings.TrimRight(p.SystemPrompt, " \n") + "\n\n" + prReviewToolGuide
 			}
-			return prReviewRequest(p, prPersonaLine(p)+material+steps.promptNote())
+			req := prReviewRequest(p, prPersonaLine(p)+material+steps.promptNote())
+			if shared[prReviewSharedKey{p.Model, p.InferenceTier}] {
+				req = prReviewSharedRequest(p, material, steps)
+			}
+			req.Tools = schemas
+			return req
 		}
 		if meteredProvider != nil {
 			var fitErr *Error
@@ -1253,6 +1280,14 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			if fitErr != nil {
 				return zero, fitErr
 			}
+		}
+
+		reqs := make([]llm.Request, len(personas))
+		for i, p := range personas {
+			reqs[i] = request(p, diffScope, prContext, steps)
+		}
+		if reviewerTools.allowance, err = m.prReviewToolAllowance(runCtx, ledger, meteredProvider, baseProvider, params.BudgetEnvelope.MaxSpendNanoUSD, steps.granted, reqs); err != nil {
+			return zero, &Error{Code: ErrInternal, Message: err.Error()}
 		}
 
 		outcomes := make([]personaOutcome, len(personas))
@@ -1286,10 +1321,6 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		// The reviewers that would read the prompt cache entry another one writes
 		// start once it has: see prCacheLead.
 		progress.enter(PRReviewPhaseReviewing)
-		reqs := make([]llm.Request, len(personas))
-		for i, persona := range personas {
-			reqs[i] = request(persona, diffScope, prContext, steps)
-		}
 		leads, follows := prCacheLeads(baseProvider.Capability, personas, reqs)
 		var wg sync.WaitGroup
 		for i, persona := range personas {
@@ -1304,7 +1335,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				}
 				reviewer := probe.forReviewer(i, persona.ID, sessionIDs[i], reviewerEgress.providers[i])
 				reviewer.started = leads[i].release
-				outcomes[i] = m.runIsolatedReviewerAgent(runCtx, root, params.HeadSHA, taskID, sessionIDs[i], reviewer, persona, reqs[i], contextWindow, timeout, steps.granted, grepClient, devmapClient, dcScrubber, priceModel, addCost, costUnknown)
+				outcomes[i] = m.runIsolatedReviewerAgent(runCtx, taskID, sessionIDs[i], reviewer, persona, reqs[i], contextWindow, timeout, steps.granted, reviewerTools, priceModel, addCost, costUnknown)
 				progress.reviewerFinished(len(outcomes[i].findings))
 			})
 		}
@@ -1591,7 +1622,8 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			var inTok, outTok int
 			findingCheck, inTok, outTok = prFindingChallenge{
 				targets: targets, gate: gate, diff: redacted,
-				model: personas[0].Model, tier: personas[0].InferenceTier,
+				codebase: prFindingCodebase{files: headFiles, impact: diffScope.Impact, dependents: prContext.dependents},
+				model:    personas[0].Model, tier: personas[0].InferenceTier,
 				provider: baseProvider, metered: meteredProvider, ledger: ledger,
 				ceiling:          params.BudgetEnvelope.MaxSpendNanoUSD,
 				shareWithAutoFix: params.AutoFix != nil && params.AutoFix.Enabled && !params.AutoFix.IsFork,
@@ -1809,6 +1841,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	}
 	overallSummary += chain.summarySection(reviewKind, recordFindings, len(diffScope.FilesSkipped))
 	overallSummary += "\n\n" + prGateSummarySection(gate)
+	overallSummary += callers.summarySection() + prSeenSection(params, diffScope, gate, callers, prContext.report, verification)
 	if len(summaries) > 0 {
 		overallSummary += "\n\n" + strings.Join(summaries, "\n")
 	}
@@ -2350,6 +2383,13 @@ func isValidLowerHexSHA256(s string) bool {
 }
 
 func readPRRubricAtCommit(ctx context.Context, root, commit, rel string) ([]byte, error) {
+	return readPRFileAtCommit(ctx, root, commit, rel, "rubric path", maxPRReviewRubricBytes)
+}
+
+// readPRFileAtCommit reads one regular file as commit holds it. A symbolic
+// link, a submodule, a directory and a file over limit bytes are refused; what
+// names the path in those refusals.
+func readPRFileAtCommit(ctx context.Context, root, commit, rel, what string, limit int64) ([]byte, error) {
 	out, err := scanGit(ctx, root, "ls-tree", "-z", "--end-of-options", commit, "--", rel)
 	if err != nil {
 		return nil, err
@@ -2371,10 +2411,10 @@ func readPRRubricAtCommit(ctx context.Context, root, commit, rel string) ([]byte
 	}
 	mode, objType, oid := fields[0], fields[1], fields[2]
 	if mode == "120000" {
-		return nil, errors.New("rubric path is a symbolic link")
+		return nil, fmt.Errorf("%s is a symbolic link", what)
 	}
 	if objType != "blob" || (mode != "100644" && mode != "100755") {
-		return nil, errors.New("rubric path is not a regular file")
+		return nil, fmt.Errorf("%s is not a regular file", what)
 	}
 	sizeOut, err := scanGit(ctx, root, "cat-file", "-s", "--end-of-options", oid)
 	if err != nil {
@@ -2382,10 +2422,10 @@ func readPRRubricAtCommit(ctx context.Context, root, commit, rel string) ([]byte
 	}
 	size, err := strconv.ParseInt(strings.TrimSpace(string(sizeOut)), 10, 64)
 	if err != nil {
-		return nil, fmt.Errorf("parse rubric blob size: %w", err)
+		return nil, fmt.Errorf("parse blob size: %w", err)
 	}
-	if size > maxPRReviewRubricBytes {
-		return nil, fmt.Errorf("exceeds %d bytes", maxPRReviewRubricBytes)
+	if size > limit {
+		return nil, fmt.Errorf("exceeds %d bytes", limit)
 	}
 	return scanGit(ctx, root, "cat-file", "blob", "--end-of-options", oid)
 }
@@ -2426,7 +2466,7 @@ func readPRRubricFile(root, rel string) ([]byte, error) {
 func prPersonaLine(p PRReviewPersona) string { return "Persona: " + p.Persona + "\n" }
 
 // prFindingRules says where a finding goes and how many a reviewer may report.
-var prFindingRules = fmt.Sprintf("For each finding, `line` is a line number in the new version of the file, on a line shown in the diff, and `quote` is that line's text exactly as shown (without the leading + or space). A finding about anything not shown belongs in `summary` with `line` 0. Report at most %d findings, most important first; report only problems the code shown demonstrates, not speculation about code you were not shown.", maxPRReviewerFindings)
+var prFindingRules = fmt.Sprintf("For each finding, `line` is a line number in the new version of the file, on a line shown in the diff, and `quote` is that line's text exactly as shown (without the leading + or space). When the change breaks code outside the diff, report it on the changed line that causes it: `path`, `line` and `quote` are that line of the diff, and `summary` names the affected code as path:line and says what goes wrong there. If a removed line causes it, use the nearest line still shown. Never give a line outside the diff as `line` or `quote`; it cannot be commented on. A finding about anything else not shown belongs in `summary` with `line` 0. Report at most %d findings, most important first; report only problems shown by the code here or by code you read with a tool, not speculation about code you did not read.", maxPRReviewerFindings)
 
 // buildPRReviewChange is what every reviewer of a review is told about the
 // change: the rubric, the facts and context, and the diff. It never depends on
@@ -2596,16 +2636,14 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 // single-message JSON repair retry before marking the reviewer failed.
 func (m *PRReviewModule) runIsolatedReviewerAgent(
 	runCtx context.Context,
-	root, headSHA, taskID, sessID string,
+	taskID, sessID string,
 	probe *reviewerIsolationProvider,
 	persona PRReviewPersona,
 	req llm.Request,
 	contextWindow int,
 	timeout time.Duration,
 	maxSteps int,
-	grepClient PRReviewGrepClient,
-	devmapClient DevmapClient,
-	dcScrubber *dcredact.Scrubber,
+	toolDeps prReviewToolDeps,
 	priceModel func(model string, usage llm.Usage) (int64, error),
 	addCost func(int64),
 	costUnknown func(),
@@ -2621,7 +2659,7 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 		}
 	}
 	b := bus.New()
-	reg, regErr := buildPRReviewToolRegistry(b, root, headSHA, grepClient, devmapClient, dcScrubber, m.Deps.CredentialsScrubber)
+	reg, regErr := buildPRReviewToolRegistry(b, toolDeps)
 	if regErr != nil {
 		return personaOutcome{
 			run: dc.ReviewerRun{
@@ -2669,7 +2707,7 @@ func (m *PRReviewModule) runIsolatedReviewerAgent(
 		ReadOnly:        true,
 		AssertInvariant: true,
 		SessionID:       sessID,
-		RepoPath:        root,
+		RepoPath:        toolDeps.files.root,
 		TaskID:          taskID,
 		Price: func(u llm.Usage) (int64, error) {
 			return priceModel(persona.Model, u)

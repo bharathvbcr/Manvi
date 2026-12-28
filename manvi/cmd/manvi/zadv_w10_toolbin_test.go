@@ -186,6 +186,7 @@ func TestAdvToolResolverSweepRatchet(t *testing.T) {
 		"cmd/manvi/serve_spawn_unix.go":                           "os.Executable names the running manvi binary itself, solely to start it again as `serve --listen` on the validated local socket path",
 		"cmd/manvi/compat.go":                                     "LookPath of toolBinary output, only to report a bare name that is not on PATH before probing it; nothing is started from its result",
 		"llm/bedrock/awsprofile/awsprofile.go":                    "the AWS CLI for an SSO profile: cmd/manvi installs lookAWSCLI, so a release build takes only a PATH entry outside the agent's reach; other hosts get Go's LookPath, which refuses a current-directory result",
+		"cmd/manvi-review-worker/main.go":                         "LookPath of the devmap, dcverify and dcgrep paths hostprogram already settled (a setting needs a path; else the fixed name), only to say at startup that one is missing; nothing is started from its result",
 		"codingagent/claude.go":                                   "LookPath of toolBinary output, requires absolute",
 		"codingagent/codex.go":                                    "LookPath of toolBinary output",
 		"codingagent/agy.go":                                      "LookPath of toolBinary output, requires absolute",

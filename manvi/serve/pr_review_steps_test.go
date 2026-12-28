@@ -361,3 +361,28 @@ func TestLoweredStepsBindTheReviewerAndAreRecorded(t *testing.T) {
 		}
 	}
 }
+
+// Room for lookups is not worth a line of the diff, or the review.
+func TestPRWindowFitGivesUpLookupsBeforeTheDiff(t *testing.T) {
+	kept := func(window int64, reserve bool) int {
+		f := newFitCase(t)
+		request := func(p PRReviewPersona, s prDiffScope, c prContextView, steps prReviewerSteps) llm.Request {
+			r := f.request(p, s, c, steps)
+			if reserve {
+				r.Tools = []llm.ToolSchema{{Name: "t"}}
+			}
+			return r
+		}
+		personas, allowances := fitPersonas()
+		s, _, err := (&PRReviewModule{}).fitPRReviewToWindowMap(map[string]int64{bedrock.DefaultModel: window}, newPRReviewerSteps(1), personas, allowances, request, f.scope, f.pctx)
+		if err != nil {
+			return -1
+		}
+		return len(s.DiffText)
+	}
+	for _, window := range []int64{20500, 24000, 27000, 32000, 36000} {
+		if with, without := kept(window, true), kept(window, false); with < without-prReviewFitStep {
+			t.Errorf("window %d: %d bytes of diff with tools, %d without", window, with, without)
+		}
+	}
+}

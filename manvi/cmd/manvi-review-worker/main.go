@@ -11,12 +11,15 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -41,7 +44,33 @@ type workerCLIConfig struct {
 	repoCacheURL        string
 	repoCacheRedeemPath string
 	devmapBin           string
+	dcverifyBin         string
 	dcgrepBin           string
+}
+
+// codebaseProgram is one of the programs a review reads the codebase with: the
+// flag's, the setting's, or the one on PATH. Without it a review still runs and
+// knows less, which nobody watching the worker would see, so it is said here.
+func codebaseProgram(flagValue string, getenv func(string) string, env, name string) hostprogram.Component {
+	c := hostprogram.Component{Path: name}
+	if value := cmp.Or(strings.TrimSpace(flagValue), strings.TrimSpace(getenv(env))); value != "" {
+		c = hostprogram.Setting(env, name, value)
+	}
+	why := c.Refused
+	if why == "" {
+		_, err := exec.LookPath(c.Path)
+		if home, homeErr := os.UserHomeDir(); err != nil && !c.Chosen && name == "dcverify" && homeErr == nil {
+			// The gate looks where DevCouncil installs it too.
+			_, err = exec.LookPath(filepath.Join(home, ".local", "bin", name))
+		}
+		if err != nil {
+			why = name + ": not found"
+		}
+	}
+	if why != "" {
+		fmt.Fprintf(os.Stderr, "manvi-review-worker: %s; reviews will run without it and say so\n", why)
+	}
+	return c
 }
 
 func buildWorkerFromEnv(cfg workerCLIConfig, getenv func(string) string) (*relayworker.Worker, error) {
@@ -116,29 +145,18 @@ func buildWorkerFromEnv(cfg workerCLIConfig, getenv func(string) string) (*relay
 		return nil, fmt.Errorf("configure checkout preparer: %w", err)
 	}
 
-	mapBin := strings.TrimSpace(cfg.devmapBin)
-	if mapBin == "" {
-		mapBin = strings.TrimSpace(getenv("MANVI_MAP_BINARY"))
-	}
-	if mapBin == "" {
-		mapBin = "devmap"
-	} else {
-		mapBin = hostprogram.Setting("MANVI_MAP_BINARY", "devmap", mapBin).Path
-	}
-	grepBin := strings.TrimSpace(cfg.dcgrepBin)
-	if grepBin == "" {
-		grepBin = strings.TrimSpace(getenv("MANVI_GREP_BINARY"))
-	}
-	if grepBin == "" {
-		grepBin = "dcgrep"
-	} else {
-		grepBin = hostprogram.Setting("MANVI_GREP_BINARY", "dcgrep", grepBin).Path
-	}
+	devmap := codebaseProgram(cfg.devmapBin, getenv, "MANVI_MAP_BINARY", "devmap")
+	dcverify := codebaseProgram(cfg.dcverifyBin, getenv, "MANVI_VERIFY_BINARY", "dcverify")
+	dcgrep := codebaseProgram(cfg.dcgrepBin, getenv, "MANVI_GREP_BINARY", "dcgrep")
 
 	mod, cleanup, err := prreview.NewModule(prreview.ModuleConfig{
 		Getenv:                getenv,
-		MapBinary:             mapBin,
-		GrepBinary:            grepBin,
+		MapBinary:             devmap.Path,
+		MapChosen:             devmap.Chosen,
+		VerifierBinary:        dcverify.Path,
+		VerifierChosen:        dcverify.Chosen,
+		GrepBinary:            dcgrep.Path,
+		GrepChosen:            dcgrep.Chosen,
 		RedactBinary:          redactBin,
 		RequireRedactBinary:   true,
 		AllowBuiltinRedaction: false,
@@ -193,6 +211,7 @@ func run(args []string) int {
 	fs.StringVar(&cfg.repoCacheURL, "repo-cache-url", os.Getenv("MANVI_REPO_CACHE_URL"), "Optional devcouncil-repocache base URL for redeeming checkout leases (https:// or loopback http://)")
 	fs.StringVar(&cfg.repoCacheRedeemPath, "repo-cache-redeem-path", envOr("MANVI_REPO_CACHE_REDEEM_PATH", repocache.DefaultRedeemPath), "Repo-cache lease redeem endpoint path")
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("MANVI_MAP_BINARY"), "Path to devmap binary for WarmDevmapPool (default: devmap on PATH; a value needs a path, not a bare name)")
+	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("MANVI_VERIFY_BINARY"), "Path to dcverify binary for DevCouncil's gate (default: dcverify on PATH, then in ~/.local/bin; a value needs a path, not a bare name)")
 	fs.StringVar(&cfg.dcgrepBin, "dcgrep-bin", os.Getenv("MANVI_GREP_BINARY"), "Path to dcgrep binary for read-only review_grep tool (default: dcgrep on PATH; a value needs a path, not a bare name)")
 
 	if err := fs.Parse(args); err != nil {
@@ -202,6 +221,12 @@ func run(args []string) int {
 		return 64
 	}
 
+	// DevCouncil's gate finds dcverify by this setting alone, so the flag has to
+	// become it.
+	if bin := strings.TrimSpace(cfg.dcverifyBin); bin != "" {
+		_ = os.Setenv("MANVI_VERIFY_BINARY", bin)
+	}
+
 	worker, err := buildWorkerFromEnv(cfg, os.Getenv)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "manvi-review-worker: %v\n", err)
@@ -209,7 +234,7 @@ func run(args []string) int {
 	}
 	defer func() { _ = worker.Close() }()
 
-	// Withhold the signing key path and HMAC worker secrets from child processes (git, devmap, dcgrep, dcredact).
+	// Withhold the signing key path and HMAC worker secrets from child processes (git, devmap, dcverify, dcgrep, dcredact).
 	_ = os.Unsetenv(prreview.SigningKeyFileEnv)
 	_ = os.Unsetenv("MANVI_REPO_CACHE_WORKER_SECRET")
 	_ = os.Unsetenv("MANVI_RELAY_WORKER_SECRET")

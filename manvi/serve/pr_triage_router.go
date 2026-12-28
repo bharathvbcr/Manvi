@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -324,6 +325,9 @@ func (r *PRTriageRouter) evaluatePreconditions(
 	}
 	if r.Policy.EscalateOnGateDegraded && len(gate.Degraded) > 0 {
 		reasons = append(reasons, "pr_gate_degraded")
+	}
+	if r.Policy.EscalateOnIncompleteImpact && slices.ContainsFunc(gate.Findings, prIsCallerFinding) {
+		reasons = append(reasons, "untouched_callers")
 	}
 	if r.Policy.EscalateOnSensitivePaths && len(gate.SensitivePaths) > 0 {
 		reasons = append(reasons, "sensitive_paths_changed")
