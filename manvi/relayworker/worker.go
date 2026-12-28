@@ -98,6 +98,7 @@ type ReviewJob struct {
 	PullNumber             int                   `json:"pull_number"`
 	BaseSHA                string                `json:"base_sha"`
 	HeadSHA                string                `json:"head_sha"`
+	LastReviewedSHA        string                `json:"last_reviewed_sha,omitempty"`
 	HeadRef                string                `json:"head_ref,omitempty"`
 	IsCrossRepository      bool                  `json:"is_cross_repository"`
 	Title                  string                `json:"title,omitempty"`
@@ -125,6 +126,8 @@ type ReviewCompletion struct {
 	PullNumber            int             `json:"pull_number"`
 	BaseSHA               string          `json:"base_sha"`
 	HeadSHA               string          `json:"head_sha"`
+	IncrementalFromSHA    string          `json:"incremental_from_sha,omitempty"`
+	FilesReviewed         []string        `json:"files_reviewed,omitempty"`
 	ReviewRecord          dc.ReviewRecord `json:"review_record"`
 	Summary               string          `json:"summary,omitempty"`
 	VerdictRecommendation string          `json:"verdict_recommendation,omitempty"`
@@ -512,15 +515,20 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 // `RequiredChecks: nil`, `AutoFix: nil`).
 func BuildPRReviewParams(job ReviewJob, checkoutPath string) serve.PRReviewParams {
 	runTests := false
+	lastReviewedSHA := strings.TrimSpace(job.LastReviewedSHA)
+	if !isSHA40(lastReviewedSHA) {
+		lastReviewedSHA = ""
+	}
 	return serve.PRReviewParams{
-		CheckoutPath: checkoutPath,
-		BaseSHA:      job.BaseSHA,
-		HeadSHA:      job.HeadSHA,
-		Repository:   job.Owner + "/" + job.Repo,
-		PullNumber:   job.PullNumber,
-		Title:        job.Title,
-		Description:  job.Description,
-		DevMapSlices: MapSliceToDevMapSlices(job),
+		CheckoutPath:    checkoutPath,
+		BaseSHA:         job.BaseSHA,
+		HeadSHA:         job.HeadSHA,
+		LastReviewedSHA: lastReviewedSHA,
+		Repository:      job.Owner + "/" + job.Repo,
+		PullNumber:      job.PullNumber,
+		Title:           job.Title,
+		Description:     job.Description,
+		DevMapSlices:    MapSliceToDevMapSlices(job),
 		BudgetEnvelope: serve.PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: job.BudgetEnvelope.MaxSpendNanoUSD,
 			RunID:           job.BudgetEnvelope.RunID,
@@ -599,6 +607,8 @@ func (w *Worker) ExecuteJob(ctx context.Context, job ReviewJob) ReviewCompletion
 	}
 
 	comp.ReviewRecord = res.ReviewRecord
+	comp.IncrementalFromSHA = res.IncrementalFromSHA
+	comp.FilesReviewed = res.FilesReviewed
 	comp.Summary = res.Summary
 	comp.Redaction = res.Redaction
 	if res.Verdict != nil {
