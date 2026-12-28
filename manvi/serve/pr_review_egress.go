@@ -108,6 +108,18 @@ func scrubPRReviewFindingsAndComments(
 			ic.Quote = sanitizeReviewQuote(quote, 1024)
 		}
 
+		if ic.SuggestedPatch != "" {
+			patch, err := scrubPRReviewText(ctx, scrubber, "inline comment suggested_patch", ic.SuggestedPatch)
+			if err != nil {
+				return nil, nil, err
+			}
+			if prReviewContainsRedactionMarker(patch) {
+				ic.SuggestedPatch = ""
+			} else {
+				ic.SuggestedPatch = sanitizeReviewSuggestedPatch(patch, maxPRSuggestedPatchBytes)
+			}
+		}
+
 		kept = append(kept, ic)
 	}
 	if len(kept) == 0 {
@@ -248,6 +260,44 @@ func scrubPRAutoFixResult(ctx context.Context, scrubber *dcredact.Scrubber, af *
 			kept = append(kept, sp)
 		}
 		af.FilesChanged = kept
+	}
+	return nil
+}
+
+// scrubPRReviewWalkthrough scrubs all overview, file path, and summary fields
+// of PRReviewWalkthrough fail-closed through dcScrubber before returning
+// PRReviewResult.
+func scrubPRReviewWalkthrough(ctx context.Context, scrubber *dcredact.Scrubber, w *PRReviewWalkthrough) error {
+	if w == nil {
+		return nil
+	}
+	if w.Overview != "" {
+		ov, err := scrubPRReviewText(ctx, scrubber, "walkthrough overview", w.Overview)
+		if err != nil {
+			return err
+		}
+		w.Overview = sanitizeReviewText(ov, 2048)
+	}
+	for i := range w.Files {
+		f := &w.Files[i]
+		if f.Path != "" {
+			sp, err := scrubPRReviewText(ctx, scrubber, "walkthrough file path", f.Path)
+			if err != nil {
+				return err
+			}
+			if sp != f.Path || prReviewContainsRedactionMarker(sp) {
+				f.Path = "[withheld-secret-path]"
+			} else {
+				f.Path = sp
+			}
+		}
+		if f.Summary != "" {
+			sum, err := scrubPRReviewText(ctx, scrubber, "walkthrough file summary", f.Summary)
+			if err != nil {
+				return err
+			}
+			f.Summary = sanitizeReviewText(sum, 1024)
+		}
 	}
 	return nil
 }
