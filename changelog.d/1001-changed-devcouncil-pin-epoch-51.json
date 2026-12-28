@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["waylode", "jarvis", "cli", "serve"],
+  "summary": "Pinned DevCouncil 9291b5b92785: DevMap schema 48 with readers older than 48 refused, resolution reuse epoch 51, and while a worktree record cannot be read only a program you cannot change is run. Its `devmap` no longer keeps wrong call edges, or loses right ones, after some small edits to Rust files. In Go code covered by a `go.mod`, it no longer links an import of an outside package to a folder of the same name in the repository."
+}
