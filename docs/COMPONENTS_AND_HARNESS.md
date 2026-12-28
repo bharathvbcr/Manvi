@@ -81,6 +81,8 @@ That one-way dependency is what keeps the components reusable: a component that
 had to be told about the harness would be a harness feature wearing a
 component's name.
 
+**What MANVI links.** `manvi/go.mod` requires `backend/go_orchestrator`, pinned to the commit in `scripts/module-pins.txt`, and links these of its Go packages: the adapters (`dc`, `dc/dcgrep`, `dc/dcverify`, `dc/devmap`, `dc/store`, `dc/testplan`, and `dc/redact` for pull request review egress), the `policy`, `gate` and `grants` packages, the pull request review checks (`devcouncil/lappi`, `devcouncil/prgate`, `devcouncil/repocache`, `devcouncil/verify`), and the shared utilities (`flags`, `fnmatch`, `proc`, `repomap`, `safefile`, `gussetfn`, `durablelog`). The Rust components are never linked. The one Rust archive in macOS and Linux release builds is the Gusset umbrella archive, for `manvi gusset-check`.
+
 ### Waylode Primary (Free) & Waylode Labs Integration
 
 MANVI is 100% free, open source (`MIT OR Apache-2.0`), local-first, and requires no sign-in. Its local turn loop, policy enforcement + Gusset, local JSON audit export, solo AI spend accounting (`CostNanoUSD`, `StallCost`), and `manvi serve` host plane contain zero billing or paywall logic and power **Waylode Primary (Free)** directly (including BYOK SSH runners, cloud VMs, and user model keys).
@@ -294,7 +296,10 @@ most have different outcomes: the MCP server is the Go host's 8 tools plus
 MANVI's native registry as the thick surface; DevCouncil's `planning/` and
 `council/` were hard-cut while MANVI later added `devcouncil_debate`
 (`manvi/devcouncil/debate.go`); and verification's AST stub detection landed in
-`dc-verify`.
+`dc-verify`. The campaign runner, live watch, dashboard, GEPA, FAISS semantic
+search and LLM routing were retired rather than reimplemented: MANVI keeps the
+LLM providers, agent profiles, TUI, `manvi watch` and multi-agent runs, and
+DevCouncil's Go host keeps the lease, verify and diff MCP tools.
 
 ---
 

@@ -45,7 +45,6 @@ func setupFixtureRepo(t *testing.T, goMod, verifySh string) string {
 		"manvi/cmd/manvi/gate.go":                sampleGateGo,
 		"manvi/gussetcheck/check.go":             sampleGussetCheckGo,
 		"manvi/serve/gusset_policy_test.go":      sampleGussetTestGo,
-		"README.md":                              "intro\n<!-- BEGIN GENERATED: readme-gusset-approach -->\nstale\n<!-- END GENERATED: readme-gusset-approach -->\nmid\n<!-- BEGIN GENERATED: readme-go-dependencies -->\nstale\n<!-- END GENERATED: readme-go-dependencies -->\n",
 		"CONTRIBUTING.md":                        "intro\n<!-- BEGIN GENERATED: contributing-go-dependencies -->\nstale\n<!-- END GENERATED: contributing-go-dependencies -->\n",
 		"docs/ARCHITECTURE.md":                   "intro\n<!-- BEGIN GENERATED: architecture-go-dependencies -->\nstale\n<!-- END GENERATED: architecture-go-dependencies -->\n",
 		"docs/04-visual-architecture-guide.html": "<div>\n  <!-- BEGIN GENERATED: visual-guide-gusset-callout -->\n  stale\n  <!-- END GENERATED: visual-guide-gusset-callout -->\n</div>\n<div class=\"card\">\n  <!-- BEGIN GENERATED: visual-guide-go-dependencies -->\n  stale\n  <!-- END GENERATED: visual-guide-go-dependencies -->\n</div>\n",

@@ -14,6 +14,7 @@ import {
   formatPrimaryWithSpread,
   formatSpread,
   renderBenchmarkStatusBlock,
+  renderBenchmarkSummaryBlock,
   replaceGeneratedBlock,
   run,
   validateComparisonClaims,
@@ -157,6 +158,27 @@ describe("unverified default and manifest rendering", () => {
     assert.match(rendered, /Session `20261201-manvi-startup`/);
     assert.match(rendered, /12\.4 ms \(med 13\.1, max 15\.2\)/);
     assert.match(rendered, /48\.0 ms \(med 51\.2, max 55\.4\)/);
+  });
+
+  it("keeps every session, pass rate, verdict, caution and warning in the short README block", () => {
+    const resultsDir = path.join(REPO_ROOT, "bench", "published");
+    const runs = discoverRuns(resultsDir);
+    const links = {
+      benchReadmeLink: "bench/README.md",
+      schemaLink: "bench/summary.schema.json",
+      relResultsBase: "bench/published",
+      comparisonLink: "docs/COMPARISON.md",
+      quarantinedRunIds: ["a", "b"],
+    };
+    const full = renderBenchmarkStatusBlock(runs, links);
+    const short = renderBenchmarkSummaryBlock(runs, links);
+    for (const run of runs) assert.ok(short.includes(run.title), `short block omits ${run.run_id}`);
+    const claims = [...full.matchAll(/^(?:- |> )(\*\*(?:Pass rates|Verdict|Caution|Warning \(degenerate verdict\)):\*\* .+)$/gm)];
+    assert.ok(claims.length >= runs.length, "the full block states no outcomes; this check examined nothing");
+    for (const [, claim] of claims) assert.ok(short.includes(claim), `short block omits: ${claim}`);
+    assert.match(short, /Quarantined and not shown: 2 more/);
+    assert.doesNotMatch(short, /^\|/m);
+    assert.match(renderBenchmarkSummaryBlock([], links), /Benchmark status: unverified/i);
   });
 
   it("replaces generated markers and rejects missing markers", () => {

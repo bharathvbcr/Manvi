@@ -1459,7 +1459,7 @@ else
   (cd manvi && go run ./cmd/docgen --root .. --check) \
     || fail "generated dependency and engine doc blocks differ from manvi/go.mod or verify.sh — regenerate with: ./verify.sh --fix"
 fi
-printf '    covered: generated dependency and Gusset linking blocks in README.md, CONTRIBUTING.md, docs/ARCHITECTURE.md and docs/04-visual-architecture-guide.html match manvi/go.mod and verify.sh\n'
+printf '    covered: generated dependency and Gusset linking blocks in CONTRIBUTING.md, docs/ARCHITECTURE.md and docs/04-visual-architecture-guide.html match manvi/go.mod and verify.sh\n'
 
 # The Go suite's mermaid check is structural: it knows the edge operators and
 # nothing else. Two diagrams shipped broken straight past it — a participant

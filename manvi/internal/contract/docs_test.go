@@ -346,19 +346,20 @@ func stripQuoted(s string) string {
 // named rungs immediately after calling it five. Nobody was wrong on purpose;
 // a rung was added and one sentence was updated.
 //
-// The diagram is the arbiter because it is the thing a reader counts.
+// The diagram is the arbiter because it is the thing a reader counts. It has
+// since moved from the README to docs/POLICY_AND_SAFETY.md, which owns the ladder.
 func TestPolicyLadderRungCountIsConsistent(t *testing.T) {
-	readme := readDoc(t, filepath.Join(docRoot, "README.md"))
+	policyDoc := readDoc(t, filepath.Join(docRoot, "docs", "POLICY_AND_SAFETY.md"))
 
 	var ladder string
-	for _, blk := range mermaidBlocks(readme) {
+	for _, blk := range mermaidBlocks(policyDoc) {
 		if strings.Contains(blk.Body, "Within repo root?") {
 			ladder = blk.Body
 			break
 		}
 	}
 	if ladder == "" {
-		t.Fatal("the evaluation-ladder diagram is gone from the README; this check examined nothing")
+		t.Fatal("the evaluation-ladder diagram is gone from docs/POLICY_AND_SAFETY.md; this check examined nothing")
 	}
 
 	// Decision nodes are the rungs: B1{...} .. Bn{...}.
@@ -375,12 +376,12 @@ func TestPolicyLadderRungCountIsConsistent(t *testing.T) {
 		"six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
 	}
 
-	// The README's own sentence.
-	m := regexp.MustCompile(`resolve through (\w+) ordered checks`).FindStringSubmatch(readme)
+	// The owning document's own sentence.
+	m := regexp.MustCompile(`resolve through (\w+) ordered checks`).FindStringSubmatch(policyDoc)
 	if m == nil {
-		t.Error("README no longer states how many ordered checks the ladder has")
+		t.Error("docs/POLICY_AND_SAFETY.md no longer states how many ordered checks the ladder has")
 	} else if got := words[strings.ToLower(m[1])]; got != len(rungs) {
-		t.Errorf("README says %q ordered checks; the diagram draws %d decision nodes", m[1], len(rungs))
+		t.Errorf("docs/POLICY_AND_SAFETY.md says %q ordered checks; the diagram draws %d decision nodes", m[1], len(rungs))
 	}
 
 	// And every other document that puts a number on the ladder.
@@ -411,7 +412,7 @@ func TestPolicyLadderRungCountIsConsistent(t *testing.T) {
 			found++
 			got, _ := strconv.Atoi(mm[1])
 			if got != len(rungs) {
-				t.Errorf("%s: calls it a %s-rung ladder; the README diagram draws %d",
+				t.Errorf("%s: calls it a %s-rung ladder; the diagram in docs/POLICY_AND_SAFETY.md draws %d",
 					rel(path), mm[1], len(rungs))
 			}
 		}
@@ -443,10 +444,10 @@ func ladderDocs(t *testing.T) []string {
 // TestOutcomeStateCountIsConsistent does the same for the five outcome states,
 // which are stated as a word, as a digit, as a table and as a state diagram.
 func TestOutcomeStateCountIsConsistent(t *testing.T) {
-	readme := readDoc(t, filepath.Join(docRoot, "README.md"))
+	policyDoc := readDoc(t, filepath.Join(docRoot, "docs", "POLICY_AND_SAFETY.md"))
 
 	var states []string
-	for _, blk := range mermaidBlocks(readme) {
+	for _, blk := range mermaidBlocks(policyDoc) {
 		if !strings.Contains(blk.Body, "stateDiagram") {
 			continue
 		}
@@ -455,18 +456,18 @@ func TestOutcomeStateCountIsConsistent(t *testing.T) {
 		}
 	}
 	if len(states) == 0 {
-		t.Fatal("the outcome-state diagram is gone from the README; this check examined nothing")
+		t.Fatal("the outcome-state diagram is gone from docs/POLICY_AND_SAFETY.md; this check examined nothing")
 	}
 	sort.Strings(states)
 
 	words := map[string]int{"four": 4, "five": 5, "six": 6, "seven": 7}
-	if m := regexp.MustCompile(`### (\w+) Outcome States`).FindStringSubmatch(readme); m != nil {
+	if m := regexp.MustCompile(`(?m)^## (?:\d+\. )?(\w+) Outcome States$`).FindStringSubmatch(policyDoc); m != nil {
 		if got := words[strings.ToLower(m[1])]; got != len(states) {
-			t.Errorf("README heading says %q Outcome States; the diagram defines %d (%v)",
+			t.Errorf("docs/POLICY_AND_SAFETY.md heading says %q Outcome States; the diagram defines %d (%v)",
 				m[1], len(states), states)
 		}
 	} else {
-		t.Error("the README no longer heads a section with the outcome-state count")
+		t.Error("docs/POLICY_AND_SAFETY.md no longer heads a section with the outcome-state count")
 	}
 
 	digit := regexp.MustCompile(`(\d+) outcome states`)
@@ -474,7 +475,7 @@ func TestOutcomeStateCountIsConsistent(t *testing.T) {
 		for _, m := range digit.FindAllStringSubmatch(readDoc(t, path), -1) {
 			got, _ := strconv.Atoi(m[1])
 			if got != len(states) {
-				t.Errorf("%s: says %s outcome states; the README diagram defines %d",
+				t.Errorf("%s: says %s outcome states; the diagram in docs/POLICY_AND_SAFETY.md defines %d",
 					rel(path), m[1], len(states))
 			}
 		}
@@ -483,8 +484,8 @@ func TestOutcomeStateCountIsConsistent(t *testing.T) {
 	// Each state must also have a row in the semantics table, or the table is
 	// describing a set the diagram no longer matches.
 	for _, s := range states {
-		if !strings.Contains(readme, "| **"+s+"** |") {
-			t.Errorf("outcome state %q has no row in the README semantics table", s)
+		if !strings.Contains(policyDoc, "| **"+s+"** |") {
+			t.Errorf("outcome state %q has no row in the docs/POLICY_AND_SAFETY.md semantics table", s)
 		}
 	}
 }

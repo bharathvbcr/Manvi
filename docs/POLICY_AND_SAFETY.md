@@ -11,29 +11,27 @@ In MANVI:
 > **A grant that cleared a rule must never report as a clean pass.**  
 > **Blocks are overridable when appropriate, but never invisible.**
 
+Operations resolve through six ordered checks. Hard rules cannot be cleared by a grant; only the `yolo` posture or `policy.hard_rules.enabled=false` turns them off, and such runs are marked degraded. Soft rules can be bypassed by audited grants or harness posture — but every bypass is *marked*, never silent.
+
 ```mermaid
 flowchart TD
-    Operation["Tool Call Attempt (File Write / Command Exec)"] --> BoundaryCheck{"1. Boundary Check:<br/>Within Repo Root?"}
-    BoundaryCheck -- No --> Refusal["Hard Refusal<br/>(Cannot Escape Repo)"]
-    BoundaryCheck -- Yes --> HardRules{"2. Hard Rules Engine:<br/>Secret paths, .git internal, force-push?"}
-    
-    HardRules -- Matched --> HardBlock["Hard Block<br/>(No Grant / Posture Clears)"]
-    HardRules -- Clear --> SoftRules{"3. Soft Rules Engine:<br/>Planned scope, adjacent code graph?"}
-    
-    SoftRules -- Passed --> CleanPass["Decision: ALLOW<br/>(Clean Pass)"]
-    SoftRules -- Violates --> GrantsLedger{"4. Active Grants Check:<br/>Valid unexpired grant?"}
-    
-    GrantsLedger -- Granted --> GrantedPass["Decision: ALLOW<br/>(Qualified: Marked 'granted' with Grant ID)"]
-    GrantsLedger -- No Grant --> PostureCheck{"5. Posture Check:<br/>dev or yolo active?"}
-    
-    PostureCheck -- yolo --> YoloPass["Decision: ALLOW<br/>(Qualified: Marked 'demoted' by yolo)"]
-    PostureCheck -- dev --> DevPass["Decision: ALLOW<br/>(Qualified: Marked 'demoted' by dev)"]
-    PostureCheck -- strict --> ApproverCheck{"6. TUI Approver Attached?"}
-    
-    ApproverCheck -- Yes (Attended TUI) --> OperatorPrompt["Escalate to Operator Modal"]
-    OperatorPrompt -- Approved --> HumanGrant["Issue Human Grant & ALLOW"]
-    OperatorPrompt -- Denied --> PolicyBlock["Decision: BLOCK"]
-    ApproverCheck -- No (Unattended/CI) --> PolicyBlock
+    Op["Operation: file write / command exec"] --> B1{"Within repo root?"}
+    B1 -- "No" --> Refuse["Hard refusal under strict and dev<br/>(temp directories excepted)"]
+    B1 -- "Yes" --> B2{"Hard rules:<br/>credential paths, .git internals,<br/>agent configs, force-push"}
+    B2 -- "Matched" --> HardBlock["Block — no grant clears this<br/>(yolo turns hard rules off)"]
+    B2 -- "Clear" --> B3{"Soft rules:<br/>planned scope, AST neighborhood"}
+    B3 -- "Pass" --> Clean["PASSED ✓ clean"]
+    B3 -- "Violated" --> B4{"Valid unexpired grant?"}
+    B4 -- "Yes" --> Granted["GRANTED ✓ [granted]<br/>carries Grant ID"]
+    B4 -- "No" --> B5{"Posture: dev / yolo?"}
+    B5 -- "Yes" --> Demoted["DEMOTED ✓ [demoted]"]
+    B5 -- "strict" --> B6{"Attended TUI approver?"}
+    B6 -- "Yes" --> Prompt["Operator modal → issue human grant"]
+    B6 -- "No (CI)" --> Block["BLOCKED ✗"]
+
+    style HardBlock fill:#5b1d1d,color:#fff
+    style Block fill:#5b1d1d,color:#fff
+    style Clean fill:#1d3a1d,color:#fff
 ```
 
 ---

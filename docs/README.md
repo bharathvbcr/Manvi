@@ -69,6 +69,8 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a coding-agen
 
 ## Subsystem & Integration Guides
 
+- [**Installation**](INSTALLATION.md)  
+  Installing `manvi` and `anthropic-account`, the DevCouncil components, building from your own Go module, signing in for managed agents, and how host apps find the binary.
 - [**Running Against Local LLMs**](LOCAL_LLMS.md)  
   Zero-config local endpoint discovery, append-only KV prefix-cache preservation (discovery and prefill latencies are unverified in committed benchmarks), wire-level parser recovery (Hermes, Qwen3 XML), `<think>` tag sanitization, and recoverable truncation.
 - [**Embedded Stdio Host Plane (`manvi serve`)**](SERVE_HOST_PLANE.md)  

@@ -273,6 +273,12 @@ provider's wire contract. It is not a subagent role and cannot be dispatched.
 
 The `manvi/agents` package manages concurrent agent trees with explicit bounds and cleanup guarantees.
 
+Two bounds set the width, and both follow the hardware. A local session delegates
+nothing, because children would contend with the parent for the same weights and
+memory. A hosted parent that places children on a local model has its width
+narrowed to what that placement allows, and the narrowing is reported, so an
+operator who set 8 and got 2 is told which rule decided it.
+
 ```mermaid
 classDiagram
     class Pool {

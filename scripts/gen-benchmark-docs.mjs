@@ -792,6 +792,22 @@ export function discoverRuns(resultsDir = RESULTS_DIR, options = {}) {
   return runs;
 }
 
+/** The warning a run with no usable pass rates carries, or null. */
+function degenerateWarning(diag) {
+  if (!diag?.hasHeadToHead || (diag.degenerateComparators.length === 0 && !diag.allZeroPassRate)) return null;
+  const reasons = [];
+  if (diag.degenerateComparators.length > 0) {
+    reasons.push(`degenerate comparator verdicts (${diag.degenerateComparators.join(", ")})`);
+  }
+  if (diag.allZeroPassRate) {
+    reasons.push("0.0% pass rate across all arms");
+  }
+  if (diag.timeoutCount > 0) {
+    reasons.push(`${diag.timeoutCount}/${diag.totalEpisodes} episode timeouts`);
+  }
+  return `**Warning (degenerate verdict):** ${reasons.join("; ")}. Treat wall-time medians as diagnostic only, not comparative accuracy.`;
+}
+
 function renderSessionTable(run, relResultsBase) {
   assertSameSession([run]);
   const toolIds = Object.keys(run.tools);
@@ -864,21 +880,9 @@ function renderSessionTable(run, relResultsBase) {
         );
       }
     }
-    if (diag.degenerateComparators.length > 0 || diag.allZeroPassRate) {
-      const reasons = [];
-      if (diag.degenerateComparators.length > 0) {
-        reasons.push(`degenerate comparator verdicts (${diag.degenerateComparators.join(", ")})`);
-      }
-      if (diag.allZeroPassRate) {
-        reasons.push("0.0% pass rate across all arms");
-      }
-      if (diag.timeoutCount > 0) {
-        reasons.push(`${diag.timeoutCount}/${diag.totalEpisodes} episode timeouts`);
-      }
-      lines.push(
-        "",
-        `> **Warning (degenerate verdict):** ${reasons.join("; ")}. Treat wall-time medians as diagnostic only, not comparative accuracy.`
-      );
+    const warning = degenerateWarning(diag);
+    if (warning) {
+      lines.push("", `> ${warning}`);
     }
   }
 
@@ -913,7 +917,7 @@ function renderSessionTable(run, relResultsBase) {
 }
 
 /**
- * Render the benchmark status block for README.md or docs/COMPARISON.md.
+ * Render the full benchmark status block for docs/COMPARISON.md.
  *
  * @param {Array<Record<string, any>>} runs
  * @param {{ benchReadmeLink: string, schemaLink: string, relResultsBase: string, quarantinedRunIds?: Iterable<string> }} links
@@ -942,6 +946,40 @@ export function renderBenchmarkStatusBlock(runs, { benchReadmeLink, schemaLink, 
     parts.push(renderSessionTable(run, relResultsBase), "");
   }
   return parts.join("\n").trimEnd();
+}
+
+/**
+ * Render the short README block: one bullet per committed run with its pass
+ * rates and every verdict, caution and degenerate warning in full. Tables and
+ * run notes stay in docs/COMPARISON.md. With no runs it is the same
+ * "unverified" disclosure as the full block.
+ *
+ * @param {Array<Record<string, any>>} runs
+ * @param {{ benchReadmeLink: string, schemaLink: string, relResultsBase: string, comparisonLink: string, quarantinedRunIds?: Iterable<string> }} links
+ */
+export function renderBenchmarkSummaryBlock(runs, links) {
+  if (runs.length === 0) return renderBenchmarkStatusBlock(runs, links);
+  const { relResultsBase, comparisonLink, quarantinedRunIds = [] } = links;
+  const parts = [
+    `Committed runs, newest first. Each is a separate session, so do not compare one run with another. Timings, limits and withdrawn measurements are in the [full results](${comparisonLink}).`,
+    "",
+  ];
+  for (const run of runs) {
+    const diag = RUN_DIAGNOSTICS.get(run) ?? null;
+    const notes = (Array.isArray(run.notes) ? run.notes : []).map((note) => String(note).trim());
+    const said = [
+      ...(diag?.hasHeadToHead && diag.passRates.length > 0 ? [`**Pass rates:** ${diag.passRates.join(", ")}.`] : []),
+      ...notes.filter((note) => /^Verdict:/i.test(note)).map((note) => `**Verdict:** ${note.replace(/^Verdict:\s*/i, "")}`),
+      ...(diag?.cautions ?? []).map((caution) => `**Caution:** ${caution}`),
+      ...[degenerateWarning(diag)].filter(Boolean),
+    ];
+    parts.push(`- **${run.title}** (${run.run_date}, [report](${relResultsBase}/${run.run_id}/${run.report_path})). ${said.join(" ")}`.trimEnd());
+  }
+  const quarantined = [...quarantinedRunIds].length;
+  if (quarantined > 0) {
+    parts.push("", `Quarantined and not shown: ${quarantined} more, with [the reasons](${relResultsBase}/${QUARANTINE_FILE}).`);
+  }
+  return parts.join("\n");
 }
 
 /**
@@ -1004,7 +1042,8 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
       blocks: [
         {
           id: "readme-benchmark-status",
-          body: renderBenchmarkStatusBlock(runs, {
+          body: renderBenchmarkSummaryBlock(runs, {
+            comparisonLink: "docs/COMPARISON.md#architectural-summary--versioned-parity-matrix",
             benchReadmeLink: "bench/README.md",
             schemaLink: "bench/summary.schema.json",
             relResultsBase: "bench/published",

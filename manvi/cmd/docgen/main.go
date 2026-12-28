@@ -26,7 +26,7 @@ func main() {
 func run(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("docgen", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	root := fs.String("root", "..", "repository root directory containing verify.sh, README.md, and manvi/")
+	root := fs.String("root", "..", "repository root directory containing verify.sh, docs/, and manvi/")
 	check := fs.Bool("check", false, "verify generated blocks are up to date without modifying files")
 	fix := fs.Bool("fix", false, "rewrite generated blocks in place")
 	if err := fs.Parse(args); err != nil {

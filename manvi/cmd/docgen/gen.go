@@ -70,7 +70,6 @@ var (
 		"modernc.org/sqlite":                                        "pure-Go SQLite WAL session store",
 	}
 	managedDocs = []targetDoc{
-		{Path: "README.md", Blocks: []string{"readme-gusset-approach", "readme-go-dependencies"}},
 		{Path: "CONTRIBUTING.md", Blocks: []string{"contributing-go-dependencies"}},
 		{Path: "docs/ARCHITECTURE.md", Blocks: []string{"architecture-go-dependencies"}},
 		{Path: "docs/04-visual-architecture-guide.html", Blocks: []string{"visual-guide-gusset-callout", "visual-guide-go-dependencies"}},
@@ -342,10 +341,6 @@ func indentBlock(block, indent string) string {
 
 func renderBlock(blockID string, facts repoFacts) (string, error) {
 	switch blockID {
-	case "readme-gusset-approach":
-		return renderReadmeGussetApproach(facts), nil
-	case "readme-go-dependencies":
-		return renderReadmeGoDeps(facts), nil
 	case "contributing-go-dependencies":
 		return renderContributingGoDeps(facts), nil
 	case "architecture-go-dependencies":
@@ -357,21 +352,6 @@ func renderBlock(blockID string, facts repoFacts) (string, error) {
 	default:
 		return "", fmt.Errorf("unknown block id %q", blockID)
 	}
-}
-
-func renderReadmeGussetApproach(_ repoFacts) string {
-	return "The Rust components never link — with one exception: macOS and Linux release binaries link the Gusset umbrella archive (statically via musl on Linux) for the `manvi gusset-check` boundary self-test, while Windows and `CGO_ENABLED=0` builds omit the archive and return `ErrNotLinked` from `gusset-check`. Policy pattern matching itself runs in Go's `fnmatch` on every platform (cgo and `CGO_ENABLED=0` alike; no policy gate calls the Gusset engine)."
-}
-
-func renderReadmeGoDeps(facts repoFacts) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "`manvi/go.mod` declares **%d direct dependencies** (`go %s`), and `verify.sh` holds both the `CGO_ENABLED=0` and `cgo` build graphs to its explicit allowlist on every run; nothing in `fetch` adds a dependency:\n\n", len(facts.DirectDeps), facts.GoVersion)
-	b.WriteString("| Direct module (`manvi/go.mod`) | Build graph (`verify.sh`) | Purpose |\n")
-	b.WriteString("|---|---|---|\n")
-	for _, d := range facts.DirectDeps {
-		fmt.Fprintf(&b, "| `%s` | `%s` | %s |\n", d.Module, d.Scope, d.Role)
-	}
-	return strings.TrimRight(b.String(), "\n")
 }
 
 func renderContributingGoDeps(facts repoFacts) string {

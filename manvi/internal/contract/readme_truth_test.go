@@ -83,11 +83,11 @@ func linkedDevCouncilPackages(t *testing.T) []string {
 	return out
 }
 
-// linkingParagraphs returns every README paragraph that states the link:
+// linkingParagraphs returns every paragraph of a document that states the link:
 // the ones saying go.mod requires backend/go_orchestrator.
-func linkingParagraphs(readme string) []string {
+func linkingParagraphs(doc string) []string {
 	var out []string
-	for _, para := range regexp.MustCompile(`\n\s*\n`).Split(readme, -1) {
+	for _, para := range regexp.MustCompile(`\n\s*\n`).Split(doc, -1) {
 		if strings.Contains(para, "requires `backend/go_orchestrator`") {
 			out = append(out, para)
 		}
@@ -95,25 +95,28 @@ func linkingParagraphs(readme string) []string {
 	return out
 }
 
-// TestReadmeDoesNotClaimLinkingNoDevCouncil holds the README to the import
-// graph: it must not say Manvi links nothing, and its linking paragraph must
-// name, as a code span, the last path element of every DevCouncil package a
-// non-test Manvi file imports.
+// TestReadmeDoesNotClaimLinkingNoDevCouncil holds the docs to the import
+// graph: neither the README nor docs/COMPONENTS_AND_HARNESS.md may say Manvi
+// links nothing, and the linking paragraph in the latter must name, as a code
+// span, the last path element of every DevCouncil package a non-test Manvi file
+// imports.
 func TestReadmeDoesNotClaimLinkingNoDevCouncil(t *testing.T) {
-	readme := readDoc(t, filepath.Join(docRoot, "README.md"))
-	if regexp.MustCompile("(?i)linking none").MatchString(readme) {
-		t.Error("README.md says Manvi links none of DevCouncil; manvi/go.mod requires DevCouncil's backend/go_orchestrator and imports its Go packages")
+	const owner = "docs/COMPONENTS_AND_HARNESS.md"
+	for _, name := range []string{"README.md", owner} {
+		if regexp.MustCompile("(?i)linking none").MatchString(readDoc(t, filepath.Join(docRoot, name))) {
+			t.Errorf("%s says Manvi links none of DevCouncil; manvi/go.mod requires DevCouncil's backend/go_orchestrator and imports its Go packages", name)
+		}
 	}
-	paras := linkingParagraphs(readme)
+	paras := linkingParagraphs(readDoc(t, filepath.Join(docRoot, owner)))
 	if len(paras) == 0 {
-		t.Fatal("README.md has no paragraph saying go.mod requires `backend/go_orchestrator`; restate the Go/Rust split")
+		t.Fatalf("%s has no paragraph saying go.mod requires `backend/go_orchestrator`; restate the Go/Rust split", owner)
 	}
 	for _, pkg := range linkedDevCouncilPackages(t) {
 		elem := path.Base(pkg)
 		span := regexp.MustCompile("`(?:[A-Za-z0-9_]+/)*" + regexp.QuoteMeta(elem) + "(?:/\\*)?`")
 		for _, para := range paras {
 			if !span.MatchString(para) {
-				t.Errorf("README.md linking paragraph does not name %q (imported as %s/%s by a non-test file): %.80q...", elem, devcouncilGoModule, pkg, para)
+				t.Errorf("%s linking paragraph does not name %q (imported as %s/%s by a non-test file): %.80q...", owner, elem, devcouncilGoModule, pkg, para)
 			}
 		}
 	}

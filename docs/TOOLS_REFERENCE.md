@@ -211,6 +211,8 @@ authorised.
 
 ### 13. MCP & Open Plugin Tools
 
+The MCP client negotiates handshake revisions 2024-11-05 through 2025-11-25.
+
 An MCP server is a separate program whose replies are entirely its own choice,
 so both bounds and the gate apply on this path.
 
@@ -301,6 +303,11 @@ operator sets a host allowlist:
 MANVI_FETCH_HOSTS="go.dev,pkg.go.dev,docs.python.org"
 ```
 
+The fetcher (`manvi/fetch`, standard library only) runs in-process on purpose. An
+out-of-process one, such as an MCP server or a hosted crawler, can be gated on
+the call but not on where it then goes; an egress policy is enforceable only
+where the socket is opened.
+
 The allowlist is read from the environment and from nowhere else. It is
 deliberately not a settings key: settings load from `.devcouncil/config.yaml`,
 the restricted-path rung protecting that file lives inside the hard-rules block,
@@ -316,7 +323,7 @@ Entries match a host and its subdomains on whole labels, so `go.dev` admits
 |---|---|
 | Anything but `https` | A network position that can rewrite a plaintext response can write the model's instructions. |
 | Hosts outside the allowlist | The operator decides what this harness may reach. |
-| Loopback, private, link-local, unique-local, multicast, and reserved ranges | `169.254.169.254` is cloud instance metadata; `127.0.0.1` is whatever else runs on the box. |
+| Loopback, private, link-local, unique-local, carrier-grade NAT, multicast, and reserved ranges | `169.254.169.254` is cloud instance metadata; `127.0.0.1` is whatever else runs on the box. |
 | Ports other than the default | The allowlist names hosts, not endpoints. |
 | Credentials in the URL | This path reads public documentation and never needs one. |
 | Non-text content types | A binary body reduced to "text" costs context and says nothing. |
