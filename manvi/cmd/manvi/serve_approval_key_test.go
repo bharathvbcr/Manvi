@@ -15,7 +15,10 @@ func TestParseApprovalPublicKey(t *testing.T) {
 	for i := range seed {
 		seed[i] = byte(i + 1)
 	}
-	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	pub, ok := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	if !ok {
+		t.Fatalf("unexpected public key type")
+	}
 
 	t.Run("standard base64", func(t *testing.T) {
 		got, err := parseApprovalPublicKey(base64.StdEncoding.EncodeToString(pub))

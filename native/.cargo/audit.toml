@@ -1,0 +1,8 @@
+[advisories]
+ignore = [
+    # RUSTSEC-2026-0724: zbus < 6.9.0 D-Bus unknown header field DoS (medium).
+    # Pulled in transitively by atspi 0.30.0 (latest upstream release, pinned to zbus 5.x)
+    # in desktop-linux, which only connects as a local session-bus client.
+    # Remove once upstream atspi supports zbus >= 6.9.0.
+    "RUSTSEC-2026-0724",
+]
