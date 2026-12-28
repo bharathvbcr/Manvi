@@ -15,7 +15,7 @@ sequenceDiagram
     participant AL as Agent Loop (manvi/agent)
     participant Log as Session Log
     participant Waterfall as Event Bus Waterfalls
-    participant Provider as LLM Provider (Anthropic/Gemini/xAI)
+    participant Provider as LLM Provider (Anthropic/Bedrock/Gemini/Labs/xAI/Local)
     participant ToolReg as Tool Registry (manvi/tools)
     participant Gate as Policy Gate (DevCouncil go_orchestrator/gate)
 
@@ -162,7 +162,7 @@ flowchart TD
 
 ## 3. Multi-Agent Roles & Hierarchy
 
-MANVI ships six subagent roles, registered in `agents.NewRegistry`
+MANVI ships seven subagent roles, registered in `agents.NewRegistry`
 (`manvi/agents/definition.go`). The parent turn is not one of them: it dispatches
 these by name through `devcouncil_invoke_subagent` / `devcouncil_spawn_subagents`.
 
@@ -260,7 +260,7 @@ sub-agent dispatch, never unioned with them, so naming a tool there cannot hand 
 child something those rules took away.
 
 Roles are registered by name, so defining a role reuses a shipped name rather
-than shadowing it. Whether a *model* may overwrite one of the six is decided at
+than shadowing it. Whether a *model* may overwrite one of the seven is decided at
 the tool boundary — the only layer that knows a call came from a model — and
 whether it may define new roles at all is governed by `subagents.dynamic.enabled`.
 
