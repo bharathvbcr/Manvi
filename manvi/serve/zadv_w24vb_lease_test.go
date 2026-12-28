@@ -138,17 +138,14 @@ func TestZadv_w24vb_LeaseHoldsThroughAnAliasAndASubdirectory(t *testing.T) {
 // lease should end with it, whatever the critic does with its context.
 func TestZadv_w24vb_ALeaseIsBoundedByTheJobDeadline(t *testing.T) {
 	m := runnerWith()
-	started, release := make(chan struct{}), make(chan struct{})
-	h := newVerifyHarness(t, []string{"adds A"}, func(d *VerifyDeps) {
-		leasedVerify(m)(d)
-		d.Timeout = 300 * time.Millisecond
-	})
+	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	h.critic.answer = zadvBlockedUntil(release, started)
-	h.change()
-	h.start("t", "req-1")
-	awaitSignal(t, started, "the critic to be asked")
-	deadline := time.Now().Add(4 * time.Second)
+	h, limit := startUntilCriticAsked(t, leasedVerify(m),
+		func(started chan<- struct{}) func(context.Context, string, int) (string, error) {
+			return zadvBlockedUntil(release, started)
+		},
+		func(h *verifyHarness) { h.start("t", "req-1") })
+	deadline := time.Now().Add(limit + 4*time.Second)
 	var err error
 	for time.Now().Before(deadline) {
 		if err = harnessCanTake(m, h.repo); err == nil {
@@ -156,7 +153,7 @@ func TestZadv_w24vb_ALeaseIsBoundedByTheJobDeadline(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("a verification past its 300ms deadline still holds the worktree 4s later, because its critic ignores cancellation: %v", err)
+	t.Fatalf("a verification past its %s deadline still holds the worktree 4s later, because its critic ignores cancellation: %v", limit, err)
 }
 
 // A request whose context is already cancelled, and a Close that races a Start,
