@@ -1,0 +1,10 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "waylode",
+    "cli",
+    "serve"
+  ],
+  "summary": "The DevCouncil pin moves to `da38ade3`. Its `devmap` no longer keeps wrong call edges, or loses right ones, after some small edits to Rust files. Store schemas are unchanged.",
+  "pr": 938
+}

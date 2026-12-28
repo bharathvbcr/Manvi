@@ -385,6 +385,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] `check-parity-matrix.mjs --sync-manifests` matches the benchmark's names `manvi-cli`, `claude` and `codex` to the matrix's tools. Results under those names were dropped without a message, which could leave an older Manvi result beside newer ones for other agents.
 - [waylode, serve] On Windows, a defect that dereferences nil while `manvi serve` handles a request is far less likely to end the whole server instead of being answered with `E_INTERNAL`. Windows reports such a fault on the request's own small stack, which could overflow.
 - [waylode, jarvis, cli] Fixed the Windows desktop broker: it compiles again with the current `windows` crate, and an element with no child or no next sibling is no longer treated as a failure while reading an accessibility tree. (#935)
+- [waylode, cli, serve] The DevCouncil pin moves to `da38ade3`. Its `devmap` no longer keeps wrong call edges, or loses right ones, after some small edits to Rust files. Store schemas are unchanged. (#938)
 
 ---
 
