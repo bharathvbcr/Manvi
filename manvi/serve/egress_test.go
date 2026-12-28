@@ -56,8 +56,8 @@ func egressProbe(t *testing.T, name, baseURL string) (*EnhancementRunner, func()
 	return runner, func() []string { mu.Lock(); defer mu.Unlock(); return append([]string(nil), sent...) }
 }
 
-// The three shapes that have no boundary once the task is encoded: first on a
-// line, after a tab, and a password in quotes.
+// A token on its own line, a token after a tab, a quoted password and a plain
+// key, each in the description of an automatic suggestion.
 func credentialShapes() map[string][2]string {
 	token := "gh" + "p_" + strings.Repeat("aB3", 12)
 	word := "Xk9fQ2" + strings.Repeat("mT7", 4)

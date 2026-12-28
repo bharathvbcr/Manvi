@@ -10,8 +10,9 @@ import (
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 )
 
-// encodedShapes are values that lose their boundary once JSON-encoded. Each is
-// assembled here, so no such literal is in the source.
+// encodedShapes are a token on its own line, a token after a tab and a quoted
+// password, for testing in their JSON-encoded form. Each is assembled here, so
+// no such literal is in the source.
 func encodedShapes() map[string][2]string {
 	token := "gh" + "p_" + strings.Repeat("aB3", 12)
 	word := "Xk9fQ2" + strings.Repeat("mT7", 4)
@@ -40,7 +41,7 @@ func requireEncodedRedacted(t *testing.T, p *Provider) {
 }
 
 func TestScrubTextLooksBehindJSONEscapes(t *testing.T) {
-	requireEncodedRedacted(t, &Provider{LookBehindEscapes: true})
+	requireEncodedRedacted(t, &Provider{})
 }
 
 func TestScrubTextKeepsBackslashesWhenNothingIsFound(t *testing.T) {
@@ -50,33 +51,45 @@ func TestScrubTextKeepsBackslashesWhenNothingIsFound(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, text := range []string{source, string(encoded)} {
-		got, err := (&Provider{LookBehindEscapes: true}).ScrubText(context.Background(), text)
+		got, err := (&Provider{}).ScrubText(context.Background(), text)
 		if err != nil || got != text {
 			t.Errorf("changed with nothing found: %q became %q (%v)", text, got, err)
 		}
 	}
 }
 
-// Against the installed program, which has its own patterns. Run it with
+// The same text through a real dcredact, which has its own patterns. Run it with
 // MANVI_TEST_DCREDACT naming a dcredact.
 func TestScrubTextLooksBehindJSONEscapesWithDcredact(t *testing.T) {
 	binary := os.Getenv("MANVI_TEST_DCREDACT")
 	if binary == "" {
 		t.Skip("MANVI_TEST_DCREDACT is not set")
 	}
-	requireEncodedRedacted(t, &Provider{LookBehindEscapes: true, DCRedact: &dcredact.Scrubber{Client: dcredact.New(binary), RequireBinary: true}})
+	requireEncodedRedacted(t, &Provider{DCRedact: &dcredact.Scrubber{Client: dcredact.New(binary), RequireBinary: true}})
 }
 
-// Only the matched place changes: the escapes around it stay as they were.
+// Only the matched place changes, and the escapes around it are kept.
 func TestScrubTextChangesOnlyWhatTheSecondLookMatched(t *testing.T) {
 	word := "Xk9fQ2" + strings.Repeat("mT7", 4)
 	encoded, err := json.Marshal(map[string]string{"diff": "fmt.Printf(\"a\\nb\")\n\tdb_password = \"" + word + "\"\n\tdone()\n"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := (&Provider{LookBehindEscapes: true}).ScrubText(context.Background(), string(encoded))
+	got, err := (&Provider{}).ScrubText(context.Background(), string(encoded))
 	want := strings.Replace(string(encoded), word, "[REDACTED:credential]", 1)
 	if err != nil || got != want {
 		t.Fatalf("got %q (%v), want %q", got, err, want)
+	}
+}
+
+// Matches that span lines and matches that do not, with escaped text between
+// them that stays as written.
+func TestInPlaceKeepsTheEscapesBetweenMatches(t *testing.T) {
+	text := `first\nKEY-A\nKEY-B\nsay \"hi\"\n\tmore\npassword=hunter\nlast\n`
+	plain, from := unescapeJSON(text)
+	redacted := strings.NewReplacer("KEY-A\nKEY-B", "[K]", "hunter", "[P]").Replace(plain)
+	want := strings.NewReplacer(`KEY-A\nKEY-B`, "[K]", "hunter", "[P]").Replace(text)
+	if got := inPlace(text, plain, redacted, from); got != want {
+		t.Fatalf("got %q, want %q", got, want)
 	}
 }

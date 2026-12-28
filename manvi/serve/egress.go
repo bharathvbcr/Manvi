@@ -69,7 +69,7 @@ func (e ModelEgress) Guard(ctx context.Context, root string, provider llm.Provid
 		}
 		return nil, fmt.Errorf("%w: %s (%w)", ErrEgressRedaction, why, err)
 	}
-	guarded := &redact.Provider{Inner: provider, DCRedact: scrubber, Credentials: e.Credentials, RearmCredentials: e.Rearm, LookBehindEscapes: true}
+	guarded := &redact.Provider{Inner: provider, DCRedact: scrubber, Credentials: e.Credentials, RearmCredentials: e.Rearm}
 	if _, err := guarded.ScrubText(ctx, ""); err != nil {
 		return nil, ExplainEgress(err)
 	}

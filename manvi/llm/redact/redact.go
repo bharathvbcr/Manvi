@@ -77,10 +77,6 @@ type Provider struct {
 	// credentials.Withheld), Stream fails closed.
 	Credentials CredentialCleaner
 
-	// LookBehindEscapes also scrubs what JSON escapes hide. Off unless a
-	// caller sets it, so existing callers are sent the same text as before.
-	LookBehindEscapes bool
-
 	// RearmCredentials is an optional callback invoked once per Stream call
 	// before scrubbing so callers can re-arm Credentials with newly discovered
 	// process secrets.
@@ -349,7 +345,7 @@ func (p *Provider) scrubText(ctx context.Context, dcScrubber *dcredact.Scrubber,
 		return "", fmt.Errorf("%w: %w", ErrRedactionFailed, ErrTextTooLarge)
 	}
 	scrubbed, err := dcScrubber.Scrub(ctx, current)
-	if err == nil && p.LookBehindEscapes {
+	if err == nil {
 		scrubbed, err = p.scrubEncoded(ctx, dcScrubber, scrubbed)
 	}
 	if err != nil {
@@ -365,7 +361,7 @@ func (p *Provider) scrubText(ctx context.Context, dcScrubber *dcredact.Scrubber,
 	return scrubbed, nil
 }
 
-// jsonEscapes are the escapes a JSON encoder writes that hide a boundary.
+// jsonEscapes are the escapes a JSON encoder writes.
 var jsonEscapes = []struct {
 	escape string
 	plain  byte
@@ -402,11 +398,10 @@ next:
 	return string(plain), append(from, len(text))
 }
 
-// scrubEncoded takes a second look at text that may hold JSON, a tool result
-// among them: a value after an escaped line break or tab, or between escaped
-// quotes, has no boundary a pattern can see. The text is returned as given
-// unless the second look removes something, and then only those places change
-// where they can be found again.
+// scrubEncoded also scrubs text with its JSON escapes undone, since it may hold
+// JSON, a tool result among them. The text is returned as given unless that
+// removes something, and then only those places change where they can be found
+// again.
 func (p *Provider) scrubEncoded(ctx context.Context, dcScrubber *dcredact.Scrubber, text string) (string, error) {
 	plain, from := unescapeJSON(text)
 	if plain == text {
@@ -427,35 +422,56 @@ func (p *Provider) scrubEncoded(ctx context.Context, dcScrubber *dcredact.Scrubb
 }
 
 // inPlace puts into text the places where redacted differs from plain, its
-// unescaped form, so that the rest keeps its escapes. When the result would not
-// read back as redacted, redacted is returned whole.
+// unescaped form, so that the rest keeps its escapes and its lines. When the
+// result would not read back as redacted, redacted is returned whole.
 func inPlace(text, plain, redacted string, from []int) string {
 	before, after := strings.SplitAfter(plain, "\n"), strings.SplitAfter(redacted, "\n")
-	if len(before) != len(after) {
-		before, after = []string{plain}, []string{redacted}
-	}
 	var out strings.Builder
 	copied, at := 0, 0
-	for i, line := range before {
-		if line != after[i] {
-			head, tail := 0, 0
-			for head < min(len(line), len(after[i])) && line[head] == after[i][head] {
-				head++
-			}
-			for tail < min(len(line), len(after[i]))-head && line[len(line)-1-tail] == after[i][len(after[i])-1-tail] {
-				tail++
-			}
-			out.WriteString(text[copied:from[at+head]])
-			out.WriteString(after[i][head : len(after[i])-tail])
-			copied = from[at+len(line)-tail]
+	for i, j := 0, 0; i < len(before) || j < len(after); {
+		if i < len(before) && j < len(after) && before[i] == after[j] {
+			at += len(before[i])
+			i, j = i+1, j+1
+			continue
 		}
-		at += len(line)
+		// One match may span lines, so the two need not stay in step.
+		di, dj := nextShared(before[i:], after[j:])
+		was, now := strings.Join(before[i:i+di], ""), strings.Join(after[j:j+dj], "")
+		head, tail := 0, 0
+		for head < min(len(was), len(now)) && was[head] == now[head] {
+			head++
+		}
+		for tail < min(len(was), len(now))-head && was[len(was)-1-tail] == now[len(now)-1-tail] {
+			tail++
+		}
+		out.WriteString(text[copied:from[at+head]])
+		out.WriteString(now[head : len(now)-tail])
+		copied = from[at+len(was)-tail]
+		at += len(was)
+		i, j = i+di, j+dj
 	}
 	out.WriteString(text[copied:])
 	if back, _ := unescapeJSON(out.String()); back != redacted {
 		return redacted
 	}
 	return out.String()
+}
+
+// maxLinesApart bounds how far nextShared looks, above the length of a key.
+const maxLinesApart = 2048
+
+// nextShared is how many lines of before and of after to pass to reach a place
+// where both hold the same two lines, or all of them when there is none near.
+func nextShared(before, after []string) (int, int) {
+	for far := 1; far <= maxLinesApart; far++ {
+		for i := max(0, far-len(after)+1); i <= min(far, len(before)-1); i++ {
+			j := far - i
+			if before[i] == after[j] && (i+1 == len(before) || j+1 == len(after) || before[i+1] == after[j+1]) {
+				return i, j
+			}
+		}
+	}
+	return len(before), len(after)
 }
 
 func scrubBlocks(blocks []llm.ContentBlock, scrub func(string) (string, error)) (scrubResult, error) {
