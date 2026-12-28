@@ -220,7 +220,10 @@ func sourceFields(source json.RawMessage) ([]sourceField, error) {
 }
 
 // redactionMarker is the placeholder a pattern writes, naming what it matched.
-var redactionMarker = regexp.MustCompile(`\[REDACTED:([a-z0-9-]+)\]`)
+// Compiled on first use, because every manvi command would pay for it at start.
+var redactionMarker = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`\[REDACTED:([a-z0-9-]+)\]`)
+})
 
 // matchKind names what redaction found in text, from the marker the built-in
 // patterns write for it, or the one added to cleaned. It never carries any of
@@ -231,7 +234,7 @@ func matchKind(text, cleaned string) string {
 		byPatterns = ""
 	}
 	for _, redacted := range []string{byPatterns, cleaned} {
-		for _, m := range redactionMarker.FindAllStringSubmatch(redacted, -1) {
+		for _, m := range redactionMarker().FindAllStringSubmatch(redacted, -1) {
 			if strings.Count(redacted, m[0]) > strings.Count(text, m[0]) {
 				return m[1]
 			}
