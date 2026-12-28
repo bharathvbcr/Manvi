@@ -238,6 +238,11 @@ var (
 		Value:       "BASE64_OR_HEX",
 		Description: "trusted Ed25519 public key (base64 or hex) for verifying single-use PR write approval tickets (repeatable)",
 	}
+	ServeFlagApprovalNonceLedger = CLIFlagSpec{
+		Name:        "approval-nonce-ledger",
+		Value:       "PATH",
+		Description: "file path for persisting consumed approval ticket nonces across restarts (defaults to $MANVI_STATE_DIR/approval-nonces.json when MANVI_STATE_DIR is set)",
+	}
 	ServeFlags = []CLIFlagSpec{
 		ServeFlagPosture,
 		ServeFlagWorkbenchDB,
@@ -248,6 +253,7 @@ var (
 		ServeFlagIdleExit,
 		ServeFlagSchedules,
 		ServeFlagApprovalPublicKey,
+		ServeFlagApprovalNonceLedger,
 	}
 
 	ACPFlagStdio = CLIFlagSpec{

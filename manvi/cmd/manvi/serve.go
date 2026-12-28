@@ -126,6 +126,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	workbenchDB := ""
 	legacyWorkbenchCRUD := false
 	var approvalPubKeys []ed25519.PublicKey
+	approvalNonceLedger := ""
 	memguardSocket := strings.TrimSpace(os.Getenv("MANVI_MEMGUARD_SOCKET"))
 	if memguardSocket != "" {
 		// The variable gets the same check as --memguard-socket: a relative
@@ -216,6 +217,15 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 				return fmt.Errorf("--approval-public-key: %w", err)
 			}
 			approvalPubKeys = append(approvalPubKeys, pub)
+		case clidocs.ServeFlagApprovalNonceLedger.Flag():
+			if i+1 >= len(args) {
+				return fmt.Errorf("--approval-nonce-ledger needs a file path")
+			}
+			i++
+			if strings.TrimSpace(args[i]) == "" || strings.ContainsRune(args[i], '\x00') {
+				return fmt.Errorf("--approval-nonce-ledger needs a valid file path")
+			}
+			approvalNonceLedger = filepath.Clean(args[i])
 		default:
 			nextIdx, handled, herr := applyHostResourceFlag(args, i, &hostResourceCfg)
 			if herr != nil {
@@ -569,7 +579,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	}
 	var ticketVerifier *policy.TicketVerifier
 	if len(approvalPubKeys) > 0 {
-		nonceLedgerPath := strings.TrimSpace(os.Getenv("MANVI_APPROVAL_NONCE_LEDGER"))
+		nonceLedgerPath := approvalNonceLedger
 		if nonceLedgerPath == "" {
 			if stateDir := strings.TrimSpace(os.Getenv("MANVI_STATE_DIR")); stateDir != "" {
 				nonceLedgerPath = filepath.Join(stateDir, "approval-nonces.json")
