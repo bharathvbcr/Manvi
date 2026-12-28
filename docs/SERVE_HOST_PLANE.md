@@ -83,7 +83,7 @@ manvi serve --listen /absolute/private-dir/serve.sock --schedules
     "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
     "contract_digest": "492646eeb208cf80dcaa646b7dafb3e62c6039221db3450a6fe3a1db6786cf90",
-    "contract_manifest_digest": "9c7ee76fd4be5fd58e544d7d622292e8f0c50932764aa436730823b5771b198e",
+    "contract_manifest_digest": "67b46d6c2873c529a8432bb4af1f468a137d236a6338cb9492b087f8a3c6fefd",
     "contract_package_version": "1.2.0",
     "governance": {
       "active_grant_count": 0,
