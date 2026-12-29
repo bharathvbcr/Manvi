@@ -1,9 +1,14 @@
 //! Versioned native desktop contracts. Platform handles never cross this boundary.
 mod capture_flow;
+pub mod ocr;
 mod visual;
 pub use capture_flow::{
-    BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
-    observe_bracketed, settle_attach,
+    BracketedObservation, CaptureSource, DeltaObservation, OBSERVE_SETTLE_MS, SettlePolicy,
+    TreeRead, observe_bracketed, observe_delta, settle_attach,
+};
+pub use ocr::{
+    MaskedOcrFrame, OCR_TEXT_SOURCE, OcrEngine, OcrTextBox, mask_frame_for_ocr,
+    pixel_rect_to_screen_bounds, run_ocr_fallback, should_run_ocr,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -194,6 +199,28 @@ impl Bounds {
             && x < self.x + self.width
             && y < self.y + self.height
     }
+    pub fn overlaps(self, other: Self) -> bool {
+        self.valid()
+            && other.valid()
+            && self.x < other.x + other.width
+            && other.x < self.x + self.width
+            && self.y < other.y + other.height
+            && other.y < self.y + self.height
+    }
+}
+
+/// Shared cross-OS occlusion check: fails closed with `window_occluded` if any
+/// visible window stacked above `target` overlaps its desktop bounds.
+pub fn check_unobscured(target: Bounds, above: &[Bounds], platform: &str) -> Result<()> {
+    if above.iter().any(|&other| target.overlaps(other)) {
+        return Err(err(
+            "window_occluded",
+            format!(
+                "{platform} cannot prove a clean window capture while another window overlaps it"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -224,6 +251,14 @@ pub struct Node {
     pub editable: bool,
     pub actions: Vec<String>,
     pub native_path: Vec<u32>,
+    /// Origin marker for synthesized nodes (e.g. `Some("ocr_text")`). Omitted
+    /// for native accessibility nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// True for password/secure text fields whose values are never read and
+    /// whose bounding boxes must be masked before any OCR pass.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub password: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +296,14 @@ pub struct Observation {
     pub pointer_motion: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub truncated_reason: Option<String>,
+    /// True when the batched accessibility fingerprint was unchanged from the
+    /// session's previous observation, skipping `OBSERVE_SETTLE_MS` and
+    /// screenshot recapture.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unchanged: bool,
+    /// Previous observation ID acknowledged by this delta observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_from_observation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -378,6 +421,10 @@ pub struct Attach {
     /// Trusted host policy; only these exact named controls allow read-effect input without approval.
     #[serde(default)]
     pub read_only_targets: Vec<Selector>,
+    /// Host-declared protected desktop rectangles that must be masked in memory
+    /// before any local OCR pass.
+    #[serde(default)]
+    pub protected_regions: Vec<Bounds>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,6 +560,18 @@ pub struct WorkerRequest {
     pub expected_nodes: Option<Vec<Node>>,
     #[serde(default)]
     pub expected_input: Option<InputStamp>,
+    /// Previous accessibility-tree fingerprint for change-gated delta observation.
+    #[serde(default)]
+    pub previous_state: Option<String>,
+    /// Previous window snapshot for delta geometry/title/scale comparison.
+    #[serde(default)]
+    pub previous_window: Option<Window>,
+    /// Whether the previous observation's accessibility walk was complete.
+    #[serde(default)]
+    pub previous_complete: Option<bool>,
+    /// Host-declared protected desktop rectangles to mask in memory before OCR.
+    #[serde(default)]
+    pub protected_regions: Vec<Bounds>,
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
@@ -532,12 +591,26 @@ pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
                 n.enabled,
                 n.editable,
                 &n.actions,
+                &n.source,
+                n.password,
             )
         })
         .collect();
     let bytes = serde_json::to_vec(&state)
         .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
     Ok(sha256_hex(bytes))
+}
+
+/// Accessibility-only fingerprint used for change-gated delta observations so
+/// sparse trees with synthesized `ocr_text` nodes still match on unchanged
+/// accessibility walks.
+pub fn ax_state_fingerprint(nodes: &[Node]) -> Result<String> {
+    let ax_only: Vec<Node> = nodes
+        .iter()
+        .filter(|n| n.source.as_deref() != Some(OCR_TEXT_SOURCE))
+        .cloned()
+        .collect();
+    state_fingerprint(&ax_only)
 }
 
 /// Diagnostic contains only normalized paths and changed attribute names;
@@ -716,6 +789,8 @@ mod tests {
             editable: false,
             actions: vec!["press".into()],
             native_path: vec![],
+            source: None,
+            password: false,
         }
     }
     #[test]

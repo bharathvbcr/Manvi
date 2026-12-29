@@ -74,6 +74,8 @@ type Node struct {
 	Editable   bool     `json:"editable"`
 	Actions    []string `json:"actions"`
 	NativePath []uint32 `json:"native_path"`
+	Source     string   `json:"source,omitempty"`
+	Password   bool     `json:"password,omitempty"`
 }
 type Screenshot struct {
 	MIMEType string `json:"mime_type"`
@@ -94,8 +96,10 @@ type Observation struct {
 	// and this observation. Hardware input that could change application state
 	// is refused instead of recorded, so this never means an action was let
 	// through unchecked. Always false on platforms without an admission guard.
-	PointerMotion   bool   `json:"pointer_motion,omitempty"`
-	TruncatedReason string `json:"truncated_reason,omitempty"`
+	PointerMotion          bool   `json:"pointer_motion,omitempty"`
+	TruncatedReason        string `json:"truncated_reason,omitempty"`
+	Unchanged              bool   `json:"unchanged,omitempty"`
+	DeltaFromObservationID string `json:"delta_from_observation_id,omitempty"`
 }
 type Selector struct {
 	Visual       *workflow.VisualAnchor `json:"visual,omitempty"`

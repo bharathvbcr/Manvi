@@ -52,6 +52,97 @@ fn same_tree(a: &TreeRead, b: &TreeRead) -> Result<bool> {
     Ok(a.complete == b.complete && state_fingerprint(&a.nodes)? == state_fingerprint(&b.nodes)?)
 }
 
+/// Outcome of a change-gated observation.
+#[derive(Debug)]
+pub enum DeltaObservation {
+    /// Accessibility fingerprint, completeness, and window geometry/title/scale
+    /// were unchanged: `OBSERVE_SETTLE_MS` and screenshot capture were skipped.
+    Unchanged {
+        window: Window,
+        tree_at_ms: u64,
+        captured_at_ms: u64,
+        fingerprint: String,
+    },
+    /// First observation or state/geometry changed: full bracketed capture ran.
+    Changed(BracketedObservation),
+}
+
+/// Change-gated observation: reads window metadata and one accessibility tree.
+/// If the batched accessibility fingerprint, completeness, and window
+/// geometry/scale/title match the previous observation, returns
+/// [`DeltaObservation::Unchanged`] immediately without sleeping
+/// [`OBSERVE_SETTLE_MS`], capturing a screenshot, or running a second walk.
+/// Otherwise completes the full bracketed observation.
+pub fn observe_delta<S: CaptureSource>(
+    src: &mut S,
+    expected_identity: &str,
+    previous_fingerprint: Option<&str>,
+    previous_window: Option<&Window>,
+    previous_complete: bool,
+) -> Result<DeltaObservation> {
+    let mut window = src.window()?;
+    if window.process_identity != expected_identity {
+        return Err(err(
+            "process_changed",
+            "Application process identity changed",
+        ));
+    }
+    let tree_at_ms = src.now_ms();
+    let first = src.tree(&window)?;
+    window.foreground = first.foreground;
+
+    let fingerprint = state_fingerprint(&first.nodes)?;
+    let window_unchanged = previous_window.is_some_and(|prev| {
+        prev.process_identity == window.process_identity
+            && prev.bounds.near(window.bounds, 0.0)
+            && prev.scale == window.scale
+            && prev.title == window.title
+    });
+    if previous_complete
+        && first.complete
+        && window_unchanged
+        && previous_fingerprint == Some(fingerprint.as_str())
+    {
+        return Ok(DeltaObservation::Unchanged {
+            window,
+            tree_at_ms,
+            captured_at_ms: src.now_ms(),
+            fingerprint,
+        });
+    }
+
+    src.pause_ms(OBSERVE_SETTLE_MS);
+    let (captured, screenshot) = src.image(&window)?;
+    if captured.process_identity != window.process_identity
+        || !captured.bounds.near(window.bounds, 0.0)
+        || captured.scale != window.scale
+    {
+        return Err(err(
+            "observation_inconsistent",
+            "Window geometry changed between accessibility and image capture",
+        ));
+    }
+    let stable = src.tree(&window)?;
+    if !same_tree(&first, &stable)? {
+        return Err(err(
+            "observation_inconsistent",
+            format!(
+                "Accessibility state changed between two scoped captures: {}",
+                state_difference(&first.nodes, &stable.nodes)
+            ),
+        ));
+    }
+    window.foreground = stable.foreground;
+    Ok(DeltaObservation::Changed(BracketedObservation {
+        window,
+        nodes: first.nodes,
+        complete: first.complete,
+        tree_at_ms,
+        captured_at_ms: src.now_ms(),
+        screenshot,
+    }))
+}
+
 /// Observe once: window metadata, tree, pause, image, tree.
 ///
 /// Two window enumerations (one for the metadata the walk needs, one inside the
@@ -178,6 +269,8 @@ mod tests {
             editable: false,
             actions: vec![],
             native_path: path.to_vec(),
+            source: None,
+            password: false,
         }
     }
     fn nodes(count: usize) -> Vec<Node> {
@@ -432,5 +525,55 @@ mod tests {
         let ready = settle_attach(&mut src, &window(), POLICY, false).unwrap();
         assert!(!ready.complete, "completeness comes from the stable pair");
         assert_eq!(src.walks, 3);
+    }
+
+    #[test]
+    fn unchanged_delta_observation_skips_settle_pause_and_screenshot() {
+        let prev_win = window();
+        let prev_nodes = nodes(5);
+        let fp = state_fingerprint(&prev_nodes).unwrap();
+        let mut src = Fake::new(vec![read(5)]);
+        let outcome =
+            observe_delta(&mut src, "7:1:2:/x", Some(&fp), Some(&prev_win), true).unwrap();
+        match outcome {
+            DeltaObservation::Unchanged {
+                fingerprint,
+                window: w,
+                ..
+            } => {
+                assert_eq!(fingerprint, fp);
+                assert!(w.foreground);
+            }
+            DeltaObservation::Changed(_) => panic!("expected unchanged delta acknowledgment"),
+        }
+        assert_eq!(src.log, ["window", "tree"]);
+        assert!(src.pauses.is_empty(), "must not sleep 150ms when unchanged");
+        assert_eq!(src.images, 0, "must not capture screenshot when unchanged");
+        assert_eq!(src.walks, 1, "must perform only a single tree walk");
+    }
+
+    #[test]
+    fn changed_tree_or_geometry_falls_back_to_full_bracketed_observation() {
+        let prev_win = window();
+        let prev_fp = state_fingerprint(&nodes(5)).unwrap();
+
+        // Tree changed (5 -> 6 nodes): runs full bracketed capture.
+        let mut src = Fake::new(vec![read(6)]);
+        let outcome =
+            observe_delta(&mut src, "7:1:2:/x", Some(&prev_fp), Some(&prev_win), true).unwrap();
+        assert!(matches!(outcome, DeltaObservation::Changed(_)));
+        assert_eq!(src.pauses, vec![OBSERVE_SETTLE_MS]);
+        assert_eq!(src.images, 1);
+        assert_eq!(src.walks, 2);
+
+        // Window moved: runs full bracketed capture even with identical tree.
+        let mut moved = prev_win.clone();
+        moved.bounds.x += 5.0;
+        let mut src = Fake::new(vec![read(5)]);
+        let outcome =
+            observe_delta(&mut src, "7:1:2:/x", Some(&prev_fp), Some(&moved), true).unwrap();
+        assert!(matches!(outcome, DeltaObservation::Changed(_)));
+        assert_eq!(src.pauses, vec![OBSERVE_SETTLE_MS]);
+        assert_eq!(src.images, 1);
     }
 }

@@ -3,10 +3,10 @@
 use crate::platform::{SupervisedChild, inherit_lease, terminate, watch_parent};
 use desktop_core::err as error;
 use desktop_core::{
-    Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Request, ResolvedTarget, Response,
-    Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve,
-    resolve_visual, state_fingerprint,
+    Action, ActionKind, Attach, Bounds, Delivery, DesktopError, Effect, InputStamp,
+    MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE, Observation,
+    Request, ResolvedTarget, Response, Result, Selector, VisualAnchor, VisualMatch, Window,
+    WorkerRequest, ax_state_fingerprint, now_ms, resolve, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -24,6 +24,128 @@ const OBSERVATION_TTL_MS: u64 = 120_000;
 const MAX_SESSIONS: usize = 16;
 const MAX_HELPERS: usize = 4;
 
+struct SessionWorker {
+    child: SupervisedChild,
+    dispatch_tx: mpsc::SyncSender<(String, Vec<u8>)>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pid: u32,
+}
+
+impl SessionWorker {
+    fn spawn(tx: mpsc::SyncSender<Event>, lease: Option<&std::fs::File>) -> Result<Self> {
+        let exe = std::env::current_exe()
+            .map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
+        let mut command = Command::new(exe);
+        command
+            .arg("worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        inherit_lease(&mut command, lease);
+        Self::spawn_command(command, tx)
+    }
+
+    fn spawn_command(mut command: Command, tx: mpsc::SyncSender<Event>) -> Result<Self> {
+        let mut child = SupervisedChild::new(
+            command
+                .spawn()
+                .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
+        )?;
+        let pid = child.id();
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| error("helper_start", "Missing helper input pipe"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| error("helper_start", "Missing helper output pipe"))?;
+        let (dispatch_tx, dispatch_rx) = mpsc::sync_channel::<(String, Vec<u8>)>(1);
+        let (inflight_tx, inflight_rx) = mpsc::sync_channel::<String>(1);
+        let write_tx = tx.clone();
+        thread::spawn(move || {
+            while let Ok((id, bytes)) = dispatch_rx.recv() {
+                if let Err(e) = stdin.write_all(&bytes).and_then(|()| stdin.flush()) {
+                    let _closed = write_tx.send(Event::Done(
+                        id,
+                        Err(DesktopError::new("helper_transport", e.to_string())),
+                    ));
+                    break;
+                }
+                if inflight_tx.send(id).is_err() {
+                    break;
+                }
+            }
+        });
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(id) = inflight_rx.recv() {
+                let mut fatal = false;
+                let result = (|| -> Result<Value> {
+                    let bytes = match read_bounded(&mut reader, MAX_RESPONSE_BYTES) {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => {
+                            fatal = true;
+                            return Err(error(
+                                "helper_exit",
+                                "Native helper exited without a response",
+                            ));
+                        }
+                        Err(e) => {
+                            fatal = true;
+                            return Err(DesktopError::new("helper_transport", e.to_string()));
+                        }
+                    };
+                    let response: Response = match serde_json::from_slice(&bytes) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            fatal = true;
+                            return Err(DesktopError::new("helper_protocol", e.to_string()));
+                        }
+                    };
+                    if response.ok {
+                        response
+                            .result
+                            .ok_or_else(|| error("helper_protocol", "Missing helper result"))
+                    } else {
+                        Err(response
+                            .error
+                            .unwrap_or_else(|| error("helper_protocol", "Missing helper error")))
+                    }
+                })();
+                if tx.send(Event::Done(id, result)).is_err() || fatal {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            dispatch_tx,
+            pid,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.child.try_wait().ok().flatten().is_none()
+    }
+
+    fn send(&self, id: String, worker: &WorkerRequest) -> Result<()> {
+        let mut bytes = serde_json::to_vec(worker)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
+        bytes.push(b'\n');
+        if bytes.len() > MAX_WORKER_REQUEST_BYTES {
+            return Err(error("request_limit", "Worker request exceeds byte limit"));
+        }
+        self.dispatch_tx
+            .send((id, bytes))
+            .map_err(|_| error("helper_transport", "Persistent worker input channel closed"))
+    }
+
+    fn terminate(&mut self) -> Result<()> {
+        terminate(&mut self.child)
+    }
+}
+
 struct Session {
     run_id: String,
     epoch: u64,
@@ -33,15 +155,18 @@ struct Session {
     input_stamp: Option<InputStamp>,
     visual_targets: HashMap<String, (VisualMatch, VisualAnchor)>,
     read_only_targets: Vec<Selector>,
+    protected_regions: Vec<Bounds>,
     approvals: HashMap<String, String>,
     actions: HashMap<(String, Option<String>), (String, Response)>,
     pending: Option<String>,
+    worker: Option<SessionWorker>,
 }
 struct Pending {
-    child: SupervisedChild,
+    worker: SessionWorker,
     request: Request,
     started: Instant,
     action_binding: Option<String>,
+    reusable: bool,
 }
 enum Event {
     Request(Request),
@@ -156,20 +281,31 @@ pub fn run() -> Result<()> {
         }
         Some("worker") => {
             let mut reader = BufReader::new(io::stdin());
-            let bytes = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES)
-                .map_err(|e| DesktopError::new("transport", e.to_string()))?
-                .ok_or_else(|| error("invalid_request", "Missing worker request"))?;
-            let request: WorkerRequest = serde_json::from_slice(&bytes)
-                .map_err(|e| DesktopError::new("invalid_request", e.to_string()))?;
-            watch_parent(request.broker_pid.ok_or_else(|| {
-                error(
-                    "parent_missing",
-                    "Native worker requires its supervisor identity",
-                )
-            })?)?;
-            match platform(request) {
-                Ok(value) => output(Response::success("worker", value)),
-                Err(e) => output(Response::failure("worker", e)),
+            let mut watching_parent = false;
+            loop {
+                let Some(bytes) = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES)
+                    .map_err(|e| DesktopError::new("transport", e.to_string()))?
+                else {
+                    return Ok(());
+                };
+                if bytes.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                let request: WorkerRequest = serde_json::from_slice(&bytes)
+                    .map_err(|e| DesktopError::new("invalid_request", e.to_string()))?;
+                if !watching_parent {
+                    watch_parent(request.broker_pid.ok_or_else(|| {
+                        error(
+                            "parent_missing",
+                            "Native worker requires its supervisor identity",
+                        )
+                    })?)?;
+                    watching_parent = true;
+                }
+                match platform(request) {
+                    Ok(value) => output(Response::success("worker", value))?,
+                    Err(e) => output(Response::failure("worker", e))?,
+                }
             }
         }
         Some("probe") => {
@@ -186,6 +322,10 @@ pub fn run() -> Result<()> {
                 expected_state: None,
                 expected_nodes: None,
                 expected_input: None,
+                previous_state: None,
+                previous_window: None,
+                previous_complete: None,
+                protected_regions: Vec::new(),
             })?;
             output(Response::success("probe", value))
         }
@@ -196,83 +336,40 @@ pub fn run() -> Result<()> {
 
 fn start(
     request: Request,
-    worker: WorkerRequest,
+    worker_req: WorkerRequest,
     tx: mpsc::SyncSender<Event>,
     binding: Option<String>,
     lease: Option<&std::fs::File>,
+    pooled: Option<SessionWorker>,
+    reusable: bool,
 ) -> Result<Pending> {
-    let exe =
-        std::env::current_exe().map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
-    if worker.op != "probe" && lease.is_none() {
+    if worker_req.op != "probe" && lease.is_none() {
         return Err(error(
             "input_lease",
             "Attached native work requires an input lease",
         ));
     }
-    let mut command = Command::new(exe);
-    command
-        .arg("worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    inherit_lease(&mut command, lease);
-    let mut child = SupervisedChild::new(
-        command
-            .spawn()
-            .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
-    )?;
-    let mut bytes = serde_json::to_vec(&worker)
-        .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
-    bytes.push(b'\n');
-    if bytes.len() > MAX_WORKER_REQUEST_BYTES {
-        let _killed = child.kill();
-        let _reaped = child.wait();
-        return Err(error("request_limit", "Worker request exceeds byte limit"));
-    }
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or_else(|| error("helper_start", "Missing helper input pipe"))?;
-    let write_tx = tx.clone();
-    let write_id = request.id.clone();
-    thread::spawn(move || {
-        if let Err(e) = input.write_all(&bytes) {
-            let _closed = write_tx.send(Event::Done(
-                write_id,
-                Err(DesktopError::new("helper_transport", e.to_string())),
-            ));
-        }
-    });
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| error("helper_start", "Missing helper output pipe"))?;
-    let id = request.id.clone();
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let result = (|| -> Result<Value> {
-            let bytes = read_bounded(&mut reader, MAX_RESPONSE_BYTES)
-                .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?
-                .ok_or_else(|| error("helper_exit", "Native helper exited without a response"))?;
-            let response: Response = serde_json::from_slice(&bytes)
-                .map_err(|e| DesktopError::new("helper_protocol", e.to_string()))?;
-            if response.ok {
-                response
-                    .result
-                    .ok_or_else(|| error("helper_protocol", "Missing helper result"))
+    let mut worker = match pooled {
+        Some(mut existing) => {
+            if existing.is_alive() {
+                existing
             } else {
-                Err(response
-                    .error
-                    .unwrap_or_else(|| error("helper_protocol", "Missing helper error")))
+                let _ = existing.terminate();
+                SessionWorker::spawn(tx, lease)?
             }
-        })();
-        let _closed = tx.send(Event::Done(id, result));
-    });
+        }
+        None => SessionWorker::spawn(tx, lease)?,
+    };
+    if let Err(e) = worker.send(request.id.clone(), &worker_req) {
+        let _ = worker.terminate();
+        return Err(e);
+    }
     Ok(Pending {
-        child,
+        worker,
         request,
         started: Instant::now(),
         action_binding: binding,
+        reusable,
     })
 }
 
@@ -345,6 +442,10 @@ fn dispatch(
         expected_state: None,
         expected_nodes: None,
         expected_input: None,
+        previous_state: None,
+        previous_window: None,
+        previous_complete: None,
+        protected_regions: Vec::new(),
     };
     if request.id.is_empty() || request.id.len() > 160 {
         return Err(error(
@@ -404,7 +505,7 @@ fn dispatch(
             ));
         }
         if let Some(mut operation) = pending.remove(&payload.request_id) {
-            terminate(&mut operation.child)?;
+            operation.worker.terminate()?;
             let response = Response::failure(
                 operation.request.id.clone(),
                 error("cancelled", "Native read-only operation cancelled"),
@@ -425,6 +526,8 @@ fn dispatch(
                 tx.clone(),
                 None,
                 None,
+                None,
+                false,
             )?,
         );
         return Ok(None);
@@ -472,7 +575,15 @@ fn dispatch(
         }
         pending.insert(
             request.id.clone(),
-            start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+            start(
+                request.clone(),
+                worker,
+                tx.clone(),
+                None,
+                lease.as_ref(),
+                None,
+                true,
+            )?,
         );
         return Ok(None);
     }
@@ -483,7 +594,7 @@ fn dispatch(
             && let Some(mut operation) = pending.remove(&id)
         {
             uncertain = matches!(operation.request.op.as_str(), "act" | "human_act");
-            terminate(&mut operation.child)?;
+            operation.worker.terminate()?;
             let mut failure = error(
                 "cancelled",
                 "Native operation cancelled during control transfer",
@@ -502,6 +613,9 @@ fn dispatch(
                 );
             }
             output(response)?;
+        }
+        if let Some(mut idle_worker) = session.worker.take() {
+            idle_worker.terminate()?;
         }
         session.epoch = session
             .epoch
@@ -543,9 +657,18 @@ fn dispatch(
             session.approvals.clear();
             let mut worker = make_worker("focus");
             worker.window = Some(session.window.clone());
+            let pooled = session.worker.take();
             pending.insert(
                 request.id.clone(),
-                start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                start(
+                    request.clone(),
+                    worker,
+                    tx.clone(),
+                    None,
+                    lease.as_ref(),
+                    pooled,
+                    true,
+                )?,
             );
             session.pending = Some(request.id.clone());
             Ok(None)
@@ -553,12 +676,35 @@ fn dispatch(
         "observe" => {
             let mut worker = make_worker("observe");
             worker.window = Some(session.window.clone());
+            worker.protected_regions = session.protected_regions.clone();
             if !session.paused {
                 worker.expected_input = session.input_stamp.clone();
             }
+            let force_full = request
+                .payload
+                .get("full")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !force_full
+                && let Some(prev) = &session.observation
+                && prev.complete
+            {
+                worker.previous_state = Some(ax_state_fingerprint(&prev.nodes)?);
+                worker.previous_window = Some(prev.window.clone());
+                worker.previous_complete = Some(prev.complete);
+            }
+            let pooled = session.worker.take();
             pending.insert(
                 request.id.clone(),
-                start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                start(
+                    request.clone(),
+                    worker,
+                    tx.clone(),
+                    None,
+                    lease.as_ref(),
+                    pooled,
+                    true,
+                )?,
             );
             session.pending = Some(request.id.clone());
             Ok(None)
@@ -597,9 +743,18 @@ fn dispatch(
                 worker.capture = Some(observed.screenshot.clone());
                 worker.observation_id = Some(payload.observation_id);
                 worker.visual_anchor = Some(anchor);
+                let pooled = session.worker.take();
                 pending.insert(
                     request.id.clone(),
-                    start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                    start(
+                        request.clone(),
+                        worker,
+                        tx.clone(),
+                        None,
+                        lease.as_ref(),
+                        pooled,
+                        true,
+                    )?,
                 );
                 session.pending = Some(request.id.clone());
                 return Ok(None);
@@ -709,16 +864,28 @@ fn dispatch(
                             )
                         })?
                         .clone();
+                    if node.source.as_deref() == Some(OCR_TEXT_SOURCE)
+                        && !matches!(action.kind, ActionKind::Click)
+                    {
+                        return Err(error(
+                            "invalid_action",
+                            "OCR-synthesized nodes are read-only and accept only approved clicks",
+                        ));
+                    }
                     (ResolvedTarget::Semantic { node }, None)
                 };
             let needs_approval = match &target {
                 ResolvedTarget::Visual { .. } => true,
                 ResolvedTarget::Semantic { node } => {
-                    action.effect == Effect::Change
-                        || !session
-                            .read_only_targets
-                            .iter()
-                            .any(|s| resolve(&observed.nodes, s).is_ok_and(|n| n.id == node.id))
+                    if node.source.as_deref() == Some(OCR_TEXT_SOURCE) {
+                        true
+                    } else {
+                        action.effect == Effect::Change
+                            || !session
+                                .read_only_targets
+                                .iter()
+                                .any(|s| resolve(&observed.nodes, s).is_ok_and(|n| n.id == node.id))
+                    }
                 }
             };
             if request.op == "approve" {
@@ -767,6 +934,7 @@ fn dispatch(
             worker.expected_state = Some(expected_state);
             worker.expected_nodes = Some(expected_nodes);
             worker.expected_input = session.input_stamp.clone();
+            let pooled = session.worker.take();
             pending.insert(
                 request.id.clone(),
                 start(
@@ -775,6 +943,8 @@ fn dispatch(
                     tx.clone(),
                     Some(binding),
                     lease.as_ref(),
+                    pooled,
+                    true,
                 )?,
             );
             session.pending = Some(request.id.clone());
@@ -835,17 +1005,23 @@ fn suspend_external_interaction(session: &mut Session, response: &Response) {
 }
 
 fn completed(
-    mut operation: Pending,
+    operation: Pending,
     result: Result<Value>,
     sessions: &mut HashMap<String, Session>,
     counter: &mut u64,
     lease: &mut Option<std::fs::File>,
     pending: &HashMap<String, Pending>,
 ) -> Result<()> {
-    // The helper emits its final response only after native work finishes. Reap it
-    // without allowing a stuck teardown to freeze the broker.
-    terminate(&mut operation.child)?;
-    let request = operation.request;
+    let Pending {
+        mut worker,
+        request,
+        action_binding,
+        reusable,
+        ..
+    } = operation;
+    let is_helper_error = matches!(&result, Err(e) if e.code.starts_with("helper_"));
+    let mut keep_worker = reusable && !is_helper_error && worker.is_alive();
+    let mut attached_session_id: Option<String> = None;
     let result = (|| -> Result<Value> {
         let value = result?;
         if request.op == "attach" {
@@ -868,11 +1044,14 @@ fn completed(
                     input_stamp: None,
                     visual_targets: HashMap::new(),
                     read_only_targets: attach.read_only_targets,
+                    protected_regions: attach.protected_regions,
                     approvals: HashMap::new(),
                     actions: HashMap::new(),
                     pending: None,
+                    worker: None,
                 },
             );
+            attached_session_id = Some(id.clone());
             return Ok(json!({"session_id":id,"epoch":1,"window":window}));
         }
         if let Some(id) = &request.session_id {
@@ -918,6 +1097,19 @@ fn completed(
             }
             if request.op == "observe" {
                 let mut observation: Observation = decode(value)?;
+                if observation.unchanged {
+                    let prev = session.observation.as_ref().ok_or_else(|| {
+                        error(
+                            "stale_observation",
+                            "Delta observation requires a cached prior observation",
+                        )
+                    })?;
+                    observation.nodes = prev.nodes.clone();
+                    observation.screenshot = prev.screenshot.clone();
+                    observation.complete = prev.complete;
+                    observation.truncated_reason = prev.truncated_reason.clone();
+                    observation.delta_from_observation_id = Some(prev.observation_id.clone());
+                }
                 *counter += 1;
                 observation.observation_id = format!("observation-{}-{counter}", now_ms());
                 observation.epoch = session.epoch;
@@ -937,17 +1129,22 @@ fn completed(
             Response::failure(request.id.clone(), e)
         }
     };
-    if let Some(id) = &request.session_id
+    let target_session_id = attached_session_id
+        .as_deref()
+        .or(request.session_id.as_deref());
+    if let Some(id) = target_session_id
         && let Some(session) = sessions.get_mut(id)
     {
         session.pending = None;
         suspend_external_interaction(session, &response);
+        if session.paused {
+            keep_worker = false;
+        }
         if matches!(request.op.as_str(), "act" | "human_act") {
             session.observation = None;
             session.visual_targets.clear();
             session.approvals.clear();
-            if let (Some(binding), Ok(action)) =
-                (operation.action_binding, decode::<Action>(request.payload))
+            if let (Some(binding), Ok(action)) = (action_binding, decode::<Action>(request.payload))
             {
                 session.actions.insert(
                     (action.action_id, action.recovery_scope),
@@ -955,6 +1152,15 @@ fn completed(
                 );
             }
         }
+        if keep_worker {
+            if let Some(mut old) = session.worker.replace(worker) {
+                let _ = old.terminate();
+            }
+        } else {
+            worker.terminate()?;
+        }
+    } else {
+        worker.terminate()?;
     }
     release_idle_lease(lease, sessions, pending);
     output(response)
@@ -1098,6 +1304,7 @@ fn serve() -> Result<()> {
             Ok(Event::Invalid(e)) => output(Response::failure("invalid", e))?,
             Ok(Event::Eof) => {
                 pending.clear();
+                sessions.clear();
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1110,7 +1317,7 @@ fn serve() -> Result<()> {
             .collect();
         for id in expired {
             if let Some(mut operation) = pending.remove(&id) {
-                let _killed = operation.child.kill();
+                let _killed = operation.worker.child.kill();
                 completed(
                     operation,
                     Err(error("helper_timeout", "Native helper deadline exceeded")),
@@ -1161,9 +1368,11 @@ mod tests {
                 input_stamp: None,
                 visual_targets: HashMap::new(),
                 read_only_targets: vec![],
+                protected_regions: vec![],
                 approvals: HashMap::new(),
                 actions: HashMap::new(),
                 pending: None,
+                worker: None,
             },
         );
         let request = Request {
@@ -1203,6 +1412,8 @@ mod tests {
             editable: true,
             actions: vec!["set_value".into()],
             native_path: vec![],
+            source: None,
+            password: false,
         };
         let observation = Observation {
             observation_id: "observed".into(),
@@ -1221,6 +1432,8 @@ mod tests {
             pointer_motion: false,
             input_stamp: None,
             truncated_reason: None,
+            unchanged: false,
+            delta_from_observation_id: None,
         };
         let session = Session {
             run_id: "run".into(),
@@ -1231,9 +1444,11 @@ mod tests {
             input_stamp: None,
             visual_targets: HashMap::new(),
             read_only_targets: vec![],
+            protected_regions: vec![],
             approvals: HashMap::new(),
             actions: HashMap::new(),
             pending: None,
+            worker: None,
         };
         let request = Request {
             id: "request".into(),
@@ -1647,29 +1862,20 @@ mod tests {
     fn pause_interrupts_blocked_helper_and_journals_uncertainty() {
         let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
         let (mut sessions, mut pause) = fixture();
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "broker::tests::helper_fixture_blocks_until_parent_closes_pipe",
-            ])
-            .env("MANVI_TEST_BLOCK_HELPER", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let (tx, _rx) = mpsc::sync_channel(32);
         let mut pending = HashMap::from([(
             "inflight".into(),
             Pending {
-                child: SupervisedChild::new(child).unwrap(),
+                worker: spawn_blocked_helper(tx.clone()),
                 request: pause.clone(),
                 started: Instant::now(),
                 action_binding: Some("cancelled-binding".into()),
+                reusable: true,
             },
         )]);
         sessions.get_mut("session").unwrap().pending = Some("inflight".into());
         pause.op = "pause".into();
         pause.payload = json!({});
-        let (tx, _rx) = mpsc::sync_channel(32);
         let start = Instant::now();
         let response = dispatch(&pause, &mut sessions, &mut pending, &tx, &mut 0, &mut None)
             .unwrap()
@@ -1764,18 +1970,161 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    fn spawn_blocked_helper() -> SupervisedChild {
-        let child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "broker::tests::helper_fixture_blocks_until_parent_closes_pipe",
-            ])
-            .env("MANVI_TEST_BLOCK_HELPER", "1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        SupervisedChild::new(child).unwrap()
+    fn spawn_blocked_helper(tx: mpsc::SyncSender<Event>) -> SessionWorker {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "--exact",
+            "broker::tests::helper_fixture_blocks_until_parent_closes_pipe",
+        ])
+        .env("MANVI_TEST_BLOCK_HELPER", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        SessionWorker::spawn_command(cmd, tx).unwrap()
+    }
+
+    #[cfg(unix)]
+    fn spawn_persistent_echo_worker(tx: mpsc::SyncSender<Event>) -> SessionWorker {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "while IFS= read -r _; do printf '{\"id\":\"worker\",\"ok\":true,\"result\":{\"pid\":%d}}\\n' $$; done",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+        SessionWorker::spawn_command(cmd, tx).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_pooled_worker_handles_consecutive_ops_and_terminates_on_pause_and_detach() {
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        let (tx, rx) = mpsc::sync_channel(32);
+        let mut worker = spawn_persistent_echo_worker(tx.clone());
+        let initial_pid = worker.pid;
+        let req = WorkerRequest {
+            op: "observe".into(),
+            broker_pid: Some(std::process::id()),
+            attach: None,
+            window: None,
+            action: None,
+            target: None,
+            visual_anchor: None,
+            capture: None,
+            observation_id: None,
+            expected_state: None,
+            expected_nodes: None,
+            expected_input: None,
+            previous_state: None,
+            previous_window: None,
+            previous_complete: None,
+            protected_regions: Vec::new(),
+        };
+        worker.send("obs-1".into(), &req).unwrap();
+        let Event::Done(id1, res1) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected first response");
+        };
+        assert_eq!(id1, "obs-1");
+        assert_eq!(res1.unwrap()["pid"].as_u64(), Some(u64::from(initial_pid)));
+
+        // Consecutive operation reuses the exact same warm worker process.
+        worker.send("obs-2".into(), &req).unwrap();
+        let Event::Done(id2, res2) = rx.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected second response");
+        };
+        assert_eq!(id2, "obs-2");
+        assert_eq!(res2.unwrap()["pid"].as_u64(), Some(u64::from(initial_pid)));
+        assert!(worker.is_alive());
+
+        // Pause terminates idle warm worker immediately.
+        let (mut sessions, mut request) = fixture();
+        sessions.get_mut("session").unwrap().worker = Some(worker);
+        request.op = "pause".into();
+        request.payload = json!({});
+        dispatch(
+            &request,
+            &mut sessions,
+            &mut HashMap::new(),
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap();
+        assert!(sessions["session"].worker.is_none());
+
+        // Detach also terminates any warm worker on the session.
+        let worker2 = spawn_persistent_echo_worker(tx.clone());
+        sessions.get_mut("session").unwrap().worker = Some(worker2);
+        request.op = "detach".into();
+        request.epoch = Some(2);
+        dispatch(
+            &request,
+            &mut sessions,
+            &mut HashMap::new(),
+            &tx,
+            &mut 0,
+            &mut None,
+        )
+        .unwrap();
+        assert!(!sessions.contains_key("session"));
+    }
+
+    #[test]
+    fn ocr_synthesized_nodes_require_approval_and_reject_non_click_actions() {
+        let (mut sessions, mut request) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        session
+            .observation
+            .as_mut()
+            .unwrap()
+            .nodes
+            .push(desktop_core::Node {
+                id: "ocr-0".into(),
+                role: "text".into(),
+                name: "Approve Wire".into(),
+                value: None,
+                identifier: None,
+                parent: Some("field".into()),
+                bounds: Some(desktop_core::Bounds {
+                    x: 10.0,
+                    y: 10.0,
+                    width: 40.0,
+                    height: 15.0,
+                }),
+                enabled: true,
+                editable: false,
+                actions: vec![],
+                native_path: vec![],
+                source: Some(OCR_TEXT_SOURCE.into()),
+                password: false,
+            });
+        // Even if added to read_only_targets with effect: read, OCR nodes must require approval.
+        session.read_only_targets.push(Selector {
+            name: Some("Approve Wire".into()),
+            ..Selector::default()
+        });
+        request.payload = json!({
+            "action_id": "ocr-click",
+            "observation_id": "observed",
+            "target_id": "ocr-0",
+            "kind": "click",
+            "effect": "read"
+        });
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "approval_required"
+        );
+        // Non-click actions on OCR nodes are rejected.
+        request.payload["kind"] = json!("press");
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "invalid_action"
+        );
     }
 
     #[test]
@@ -1783,6 +2132,7 @@ mod tests {
         let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
         let (mut sessions, mut act_req) = fixture();
         sessions.get_mut("session").unwrap().paused = true;
+        let (tx, _rx) = mpsc::sync_channel(32);
 
         // 1. Running observe worker (even when pending is at MAX_HELPERS) is terminated,
         //    session.pending is cleared, and epoch/paused/observation stay unchanged.
@@ -1797,10 +2147,11 @@ mod tests {
         let mut pending = HashMap::from([(
             "obs-1".into(),
             Pending {
-                child: spawn_blocked_helper(),
+                worker: spawn_blocked_helper(tx.clone()),
                 request: observe_req,
                 started: Instant::now(),
                 action_binding: None,
+                reusable: true,
             },
         )]);
         // Fill remaining MAX_HELPERS slots with probe helpers to verify cancel bypasses MAX_HELPERS.
@@ -1809,7 +2160,7 @@ mod tests {
             pending.insert(
                 probe_id.clone(),
                 Pending {
-                    child: spawn_blocked_helper(),
+                    worker: spawn_blocked_helper(tx.clone()),
                     request: Request {
                         id: probe_id,
                         op: "probe".into(),
@@ -1820,13 +2171,12 @@ mod tests {
                     },
                     started: Instant::now(),
                     action_binding: None,
+                    reusable: false,
                 },
             );
         }
         assert_eq!(pending.len(), MAX_HELPERS);
         sessions.get_mut("session").unwrap().pending = Some("obs-1".into());
-
-        let (tx, _rx) = mpsc::sync_channel(32);
 
         // Stale epoch is rejected before touching the running observe helper.
         let stale_cancel = Request {
@@ -1931,10 +2281,11 @@ mod tests {
         pending.insert(
             "act-1".into(),
             Pending {
-                child: spawn_blocked_helper(),
+                worker: spawn_blocked_helper(tx.clone()),
                 request: act_req,
                 started: Instant::now(),
                 action_binding: Some("binding".into()),
+                reusable: true,
             },
         );
         sessions.get_mut("session").unwrap().pending = Some("act-1".into());
