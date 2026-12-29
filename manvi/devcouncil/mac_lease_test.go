@@ -235,7 +235,7 @@ func TestMacLeaseRejectsRelativeAndInRootSocket(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := &Registry{deps: Deps{Root: root, LeaseBrokerSock: tc.sock}}
-			_, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:test")
+			_, _, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:test")
 			if err == nil {
 				t.Fatalf("expected error for untrusted socket %q, got nil (acquired=%v note=%q)", tc.sock, acquired, note)
 			}
@@ -381,7 +381,7 @@ func TestMacLeaseAcquireSendsTTLRenewsPast2xTTLAndStopsOnRelease(t *testing.T) {
 	})
 
 	reg := &Registry{deps: Deps{Root: t.TempDir(), LeaseBrokerSock: sock}}
-	release, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+	_, release, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
 	if err != nil || !acquired || note != "" {
 		t.Fatalf("acquireMacLease failed: acquired=%v note=%q err=%v", acquired, note, err)
 	}
@@ -510,7 +510,7 @@ func TestMacLeaseFallsBackCleanlyWhenOlderBrokerRejectsTTLSec(t *testing.T) {
 	})
 
 	reg := &Registry{deps: Deps{Root: t.TempDir(), LeaseBrokerSock: sock}}
-	release, acquired, _, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+	_, release, acquired, _, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
 	if err != nil || !acquired {
 		t.Fatalf("expected fallback acquire to succeed, got acquired=%v err=%v", acquired, err)
 	}
