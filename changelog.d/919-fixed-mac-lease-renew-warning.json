@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Mac build lease background renewals no longer abort silently when the broker returns code 2 or 75; the lease ID, code, and broker error are now surfaced as a degraded warning on the command or verify result."
+}

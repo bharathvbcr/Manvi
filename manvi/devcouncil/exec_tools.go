@@ -155,7 +155,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		if leaseNote != "" {
 			leaseNotes = append(leaseNotes, leaseNote)
 		}
-		defer releaseLease()
+		defer func() { _ = releaseLease() }()
 
 		activeTimeout = localExecTimeout
 		cmdCtx, cancel := context.WithTimeout(ctx, localExecTimeout)
@@ -174,6 +174,9 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 
 		start = time.Now()
 		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
+		if renewWarn := releaseLease(); renewWarn != "" {
+			leaseNotes = append(leaseNotes, renewWarn)
+		}
 	}
 	elapsed := time.Since(start)
 

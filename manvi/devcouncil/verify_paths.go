@@ -524,7 +524,11 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 	if leaseNote != "" {
 		report.Degraded = append(report.Degraded, leaseNote)
 	}
-	defer releaseLease()
+	defer func() {
+		if renewWarn := releaseLease(); renewWarn != "" {
+			report.Degraded = append(report.Degraded, renewWarn)
+		}
+	}()
 
 	cmdCtx, cancel := context.WithTimeout(ctx, verifyCommandTimeout)
 	defer cancel()
