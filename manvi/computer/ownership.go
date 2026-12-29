@@ -45,5 +45,15 @@ func ownedRecord(r Record) Record {
 		receipt := *r.Receipt
 		r.Receipt = &receipt
 	}
+	if r.Script != nil {
+		script := *r.Script
+		if script.EnvKeys != nil {
+			script.EnvKeys = append([]string(nil), script.EnvKeys...)
+		}
+		if script.RiskFactors != nil {
+			script.RiskFactors = append([]string(nil), script.RiskFactors...)
+		}
+		r.Script = &script
+	}
 	return r
 }

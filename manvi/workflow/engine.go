@@ -42,6 +42,8 @@ const (
 	FailureDeadline            FailureCode = "deadline_exceeded"
 	FailureHumanDenied         FailureCode = "human_denied"
 	FailureHumanTakeover       FailureCode = "human_takeover"
+	FailurePolicyDenied        FailureCode = "policy_denied"
+	FailureScriptFailed        FailureCode = "script_failed"
 )
 
 type ResultKind string
@@ -197,7 +199,7 @@ func knownFailure(code string) FailureCode {
 	switch c := FailureCode(code); c {
 	case FailureExternalInteraction, FailureWindowChanged, FailureStateChanged, FailureAmbiguousTarget,
 		FailureIncompleteObserve, FailureNotActionable, FailureCheckpoint, FailureActionLimit,
-		FailureDeadline, FailureHumanDenied, FailureHumanTakeover:
+		FailureDeadline, FailureHumanDenied, FailureHumanTakeover, FailurePolicyDenied, FailureScriptFailed:
 		return c
 	}
 	return ""
@@ -424,7 +426,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if step.Target != "" {
 			sel = p.spec.Targets[step.Target].Clone()
 		}
-		return Command{Kind: kind, Refocus: kind == "observe" && s.ActionAttempt > 0, ActionID: s.ActionID(p), Step: step, Selector: sel, ObservationID: s.Observation.ID, TargetID: s.Observation.TargetID, Epoch: s.Epoch}
+		return Command{Kind: kind, Refocus: kind == "observe" && s.ActionAttempt > 0, ActionID: s.ActionID(p), Step: step.Clone(), Selector: sel, ObservationID: s.Observation.ID, TargetID: s.Observation.TargetID, Epoch: s.Epoch}
 	}
 	switch event.Kind {
 	case "start":
@@ -437,6 +439,10 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		s.Actions = 1
 		if step.Kind == "conclude" {
 			return finishConclude(p, s, step)
+		}
+		if step.IsScript() {
+			s.Phase = Observing
+			return s, []Command{command("check_script")}, nil
 		}
 		s.Phase = Observing
 		return s, []Command{command("observe")}, nil
@@ -452,7 +458,9 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		}
 		s.Phase = Observing
 		kind := "observe"
-		if s.ResumePhase == PostAction {
+		if step.IsScript() {
+			kind = "check_script"
+		} else if s.ResumePhase == PostAction {
 			s.Phase = PostAction
 			kind = "observe_after"
 		}
@@ -580,7 +588,68 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		}
 		s.DispatchSeq++
 		s.Phase = Acting
+		if step.IsScript() {
+			return s, []Command{command("run_script")}, nil
+		}
 		return s, []Command{command("act")}, nil
+	case "script_checked":
+		if !step.IsScript() || s.Phase != Observing || event.ActionID != s.ActionID(p) || event.Observation.ID == "" {
+			return previous, nil, errors.New("script check does not match pending script step")
+		}
+		s.Observation = event.Observation
+		switch event.Delivery {
+		case "needs_approval":
+			s.Phase = AwaitingApproval
+			s.settle("", event.Reason)
+			return s, []Command{command("request_approval")}, nil
+		case "allow":
+			s.DispatchSeq++
+			s.Phase = Acting
+			return s, []Command{command("run_script")}, nil
+		default:
+			return previous, nil, fmt.Errorf("unsupported script check disposition %q", event.Delivery)
+		}
+	case "script_denied":
+		if !step.IsScript() || (s.Phase != Observing && s.Phase != Acting) || event.ActionID != s.ActionID(p) {
+			return previous, nil, errors.New("script denial does not match pending script step")
+		}
+		cause := knownFailure(event.FailureCode)
+		if cause == "" {
+			cause = FailurePolicyDenied
+		}
+		reason := event.Reason
+		if reason == "" {
+			reason = "script denied by policy"
+		}
+		return fail(s, cause, reason)
+	case "script_completed":
+		if !step.IsScript() || s.Phase != Acting || event.ActionID != s.ActionID(p) {
+			return previous, nil, errors.New("script completion does not match in-flight script step")
+		}
+		if step.Output != "" {
+			val := event.Observation.Value
+			if val.Type == "" {
+				val = Value{Type: "string"}
+			}
+			if val.Type != "string" || val.Validate() != nil {
+				return fail(s, FailureScriptFailed, "script output is not a valid string value")
+			}
+			s.Outputs[step.Output] = val
+		}
+		return advance(p, s, step.Next, "")
+	case "script_failed":
+		if !step.IsScript() || s.Phase != Acting || event.ActionID != s.ActionID(p) {
+			return previous, nil, errors.New("script failure does not match in-flight script step")
+		}
+		cause := knownFailure(event.FailureCode)
+		if cause == "" {
+			cause = FailureScriptFailed
+		}
+		reason := event.Reason
+		if reason == "" {
+			reason = "script execution failed"
+		}
+		return fail(s, cause, reason)
 	case "deny":
 		if s.Phase != AwaitingApproval || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("denial does not match pending action")
@@ -913,8 +982,12 @@ func advance(p *Program, s State, next, observed string) (State, []Command, erro
 	if step.Kind == "conclude" {
 		return finishConclude(p, s, step)
 	}
+	if step.IsScript() {
+		s.Phase = Observing
+		return s, []Command{{Kind: "check_script", ActionID: s.ActionID(p), Step: step.Clone(), Epoch: s.Epoch}}, nil
+	}
 	s.Phase = Observing
-	cmd := Command{Kind: "observe", ActionID: s.ActionID(p), Step: step, Selector: p.spec.Targets[step.Target].Clone(), Epoch: s.Epoch}
+	cmd := Command{Kind: "observe", ActionID: s.ActionID(p), Step: step.Clone(), Selector: p.spec.Targets[step.Target].Clone(), Epoch: s.Epoch}
 	if observed != "" && reusable(p, step) {
 		cmd.Kind, cmd.ObservationID = "resolve", observed
 		s.Reuse = observed

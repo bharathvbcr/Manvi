@@ -9,16 +9,31 @@ import (
 	"fmt"
 )
 
+// ScriptPolicyOverlay optionally narrows script execution rules in a tenant
+// overlay. Hosts enforce that every listed binary, pattern, root, env key, and
+// browser origin is a subset of the reviewed PolicyDocument.ScriptPolicy.
+type ScriptPolicyOverlay struct {
+	AllowedBinaries       []string `json:"allowed_binaries,omitempty"`
+	AllowedArgvPatterns   []string `json:"allowed_argv_patterns,omitempty"`
+	AllowedRoots          []string `json:"allowed_roots,omitempty"`
+	AllowedEnvKeys        []string `json:"allowed_env_keys,omitempty"`
+	AllowedBrowserOrigins []string `json:"allowed_browser_origins,omitempty"`
+	MaxOutputBytes        int      `json:"max_output_bytes,omitempty"`
+	TimeoutSeconds        int      `json:"timeout_seconds,omitempty"`
+}
+
 // Overlay is a compile-time tenant patch over a base capability. It may replace
-// target ladders and optionally narrow limits — never widen budgets or invent
-// new target keys. Digest of CompileWithOverlay is sha256(base ‖ overlay).
+// target ladders and optionally narrow limits or script policy — never widen
+// budgets, script allowlists, or invent new target keys. Digest of
+// CompileWithOverlay is sha256(base ‖ overlay).
 type Overlay struct {
-	SchemaVersion int                 `json:"schema_version"`
-	CapabilityID  string              `json:"capability_id"`
-	Revision      string              `json:"revision"`
-	Tenant        string              `json:"tenant"`
-	Targets       map[string]Selector `json:"targets,omitempty"`
-	Limits        *Limits             `json:"limits,omitempty"`
+	SchemaVersion int                  `json:"schema_version"`
+	CapabilityID  string               `json:"capability_id"`
+	Revision      string               `json:"revision"`
+	Tenant        string               `json:"tenant"`
+	Targets       map[string]Selector  `json:"targets,omitempty"`
+	Limits        *Limits              `json:"limits,omitempty"`
+	ScriptPolicy  *ScriptPolicyOverlay `json:"script_policy,omitempty"`
 }
 
 // DecodeOverlay strictly decodes and validates overlay identity/shape.
@@ -40,7 +55,7 @@ func (o Overlay) validate() error {
 	if !namePattern.MatchString(o.CapabilityID) || o.Revision == "" || o.Tenant == "" {
 		return errors.New("overlay requires capability_id, revision, and tenant")
 	}
-	if len(o.Targets) == 0 && o.Limits == nil {
+	if len(o.Targets) == 0 && o.Limits == nil && o.ScriptPolicy == nil {
 		return errors.New("overlay must replace targets or narrow limits")
 	}
 	if len(o.Targets) > 128 {
@@ -88,7 +103,10 @@ func ApplyOverlay(base Capability, o Overlay) (Capability, error) {
 	}
 	out := base
 	out.Parameters = append([]Parameter(nil), base.Parameters...)
-	out.Steps = append([]Step(nil), base.Steps...)
+	out.Steps = make([]Step, len(base.Steps))
+	for i, st := range base.Steps {
+		out.Steps[i] = st.Clone()
+	}
 	out.Outputs = append([]OutputDecl(nil), base.Outputs...)
 	out.Outcomes = make([]OutcomeDef, len(base.Outcomes))
 	for i, oc := range base.Outcomes {
