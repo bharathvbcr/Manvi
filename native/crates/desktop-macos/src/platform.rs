@@ -1017,7 +1017,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
     }
     match request.op.as_str() {
         "probe" => Ok(
-            json!({"protocol_version":1,"platform":"macos","architecture":std::env::consts::ARCH,"accessibility":{"state":if unsafe { AXIsProcessTrusted() } {"granted"} else {"denied"}},"screen_capture":{"state":if CGPreflightScreenCaptureAccess() {"granted"} else {"denied"},"backend":"screencapturekit","scope":"window"},"external_input":{"implementation":"bounded_hid_counter","hardware_qualification":"not_tested","synthetic_sources":"unclassified","continuous":false,"stored_data":"counters_only"},"qualification":"not_tested"}),
+            json!({"protocol_version":1,"platform":"macos","architecture":std::env::consts::ARCH,"accessibility":{"state":if unsafe { AXIsProcessTrusted() } {"granted"} else {"denied"}},"screen_capture":{"state":if CGPreflightScreenCaptureAccess() {"granted"} else {"denied"},"backend":"screencapturekit","scope":"window","pre_encode_password_masking":true},"external_input":{"implementation":"bounded_hid_counter","hardware_qualification":"not_tested","synthetic_sources":"unclassified","continuous":false,"stored_data":"counters_only"},"qualification":"not_tested"}),
         ),
         "attach" => {
             let attach = request

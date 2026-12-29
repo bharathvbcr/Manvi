@@ -1,10 +1,11 @@
 //! UI Automation and GDI are isolated in a helper because providers may block.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
-    Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget, Result, Screenshot,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, err, is_no_element,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    Action, ActionKind, Attach, BgraFrame, Bounds, Delivery, DesktopError, MAX_DEPTH,
+    MAX_IMAGE_PIXELS, MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget,
+    Result, Screenshot, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, err,
+    is_no_element, now_ms, revalidate_visual, same_target, state_difference, state_fingerprint,
+    validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -458,7 +459,7 @@ fn capture(window: &Window) -> Result<Screenshot> {
             ..Default::default()
         };
         let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        if GetDIBits(
+        let rows_read = GetDIBits(
             guard.dc,
             bitmap,
             0,
@@ -466,18 +467,11 @@ fn capture(window: &Window) -> Result<Screenshot> {
             Some(pixels.as_mut_ptr().cast()),
             &mut info,
             DIB_RGB_COLORS,
-        ) != height
-        {
-            return Err(err(
-                "capture_failed",
-                "Capture returned incomplete pixel rows",
-            ));
-        }
-        for pixel in pixels.chunks_exact_mut(4) {
-            pixel.swap(0, 2);
-            pixel[3] = 255;
-        }
-        let image = RgbaImage::from_raw(width as u32, height as u32, pixels)
+        );
+        let frame =
+            BgraFrame::from_readback(width as u32, height as u32, pixels, rows_read.max(0) as u32)?;
+        let rgba = frame.to_rgba()?;
+        let image = RgbaImage::from_raw(frame.width, frame.height, rgba)
             .ok_or_else(|| err("image_encoding", "Invalid capture buffer"))?;
         let mut encoded = Cursor::new(Vec::new());
         DynamicImage::ImageRgba8(image)
@@ -796,7 +790,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
     if request.op == "probe" {
         let _automation = Automation::new()?;
         return Ok(
-            json!({"protocol_version":1,"platform":"windows","architecture":std::env::consts::ARCH,"accessibility":{"backend":"uia","state":"available"},"screen_capture":{"backend":"gdi_print_window","scope":"window","state":"not_tested"},"external_input":{"implementation":"unavailable","continuous":false,"qualification":"not_tested"},"qualification":"not_tested"}),
+            json!({"protocol_version":1,"platform":"windows","architecture":std::env::consts::ARCH,"accessibility":{"backend":"uia","state":"available"},"screen_capture":{"backend":"gdi_print_window","scope":"window","state":"not_tested","pre_encode_password_masking":true},"external_input":{"implementation":"unavailable","continuous":false,"qualification":"not_tested"},"qualification":"not_tested"}),
         );
     }
     let automation = Automation::new()?;
