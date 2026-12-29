@@ -4,16 +4,16 @@ use crate::platform::{SupervisedChild, inherit_lease, terminate, watch_parent};
 use desktop_core::err as error;
 use desktop_core::{
     Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Request, ResolvedTarget, Response,
-    Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve,
-    resolve_visual, state_fingerprint,
+    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, ObserveDelta, Request,
+    ResolvedTarget, Response, Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    now_ms, resolve, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufRead, BufReader, Write},
-    process::{Command, Stdio},
+    process::{ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -24,6 +24,14 @@ const OBSERVATION_TTL_MS: u64 = 120_000;
 const MAX_SESSIONS: usize = 16;
 const MAX_HELPERS: usize = 4;
 
+struct WorkerPipes {
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+struct WarmWorker {
+    child: SupervisedChild,
+    pipes: WorkerPipes,
+}
 struct Session {
     run_id: String,
     epoch: u64,
@@ -36,17 +44,19 @@ struct Session {
     approvals: HashMap<String, String>,
     actions: HashMap<(String, Option<String>), (String, Response)>,
     pending: Option<String>,
+    workers: Vec<WarmWorker>,
 }
 struct Pending {
     child: SupervisedChild,
     request: Request,
     started: Instant,
     action_binding: Option<String>,
+    poolable: bool,
 }
 enum Event {
     Request(Request),
     Invalid(DesktopError),
-    Done(String, Result<Value>),
+    Done(String, Result<Value>, Option<WorkerPipes>),
     Eof,
 }
 
@@ -156,21 +166,37 @@ pub fn run() -> Result<()> {
         }
         Some("worker") => {
             let mut reader = BufReader::new(io::stdin());
-            let bytes = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES)
+            let mut watched_parent: Option<u32> = None;
+            while let Some(bytes) = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES)
                 .map_err(|e| DesktopError::new("transport", e.to_string()))?
-                .ok_or_else(|| error("invalid_request", "Missing worker request"))?;
-            let request: WorkerRequest = serde_json::from_slice(&bytes)
-                .map_err(|e| DesktopError::new("invalid_request", e.to_string()))?;
-            watch_parent(request.broker_pid.ok_or_else(|| {
-                error(
-                    "parent_missing",
-                    "Native worker requires its supervisor identity",
-                )
-            })?)?;
-            match platform(request) {
-                Ok(value) => output(Response::success("worker", value)),
-                Err(e) => output(Response::failure("worker", e)),
+            {
+                let request: WorkerRequest = serde_json::from_slice(&bytes)
+                    .map_err(|e| DesktopError::new("invalid_request", e.to_string()))?;
+                let broker_pid = request.broker_pid.ok_or_else(|| {
+                    error(
+                        "parent_missing",
+                        "Native worker requires its supervisor identity",
+                    )
+                })?;
+                match watched_parent {
+                    None => {
+                        watch_parent(broker_pid)?;
+                        watched_parent = Some(broker_pid);
+                    }
+                    Some(expected) if expected != broker_pid => {
+                        return Err(error(
+                            "parent_mismatch",
+                            "Worker supervisor identity changed",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                match platform(request) {
+                    Ok(value) => output(Response::success("worker", value))?,
+                    Err(e) => output(Response::failure("worker", e))?,
+                }
             }
+            Ok(())
         }
         Some("probe") => {
             let value = platform(WorkerRequest {
@@ -186,6 +212,11 @@ pub fn run() -> Result<()> {
                 expected_state: None,
                 expected_nodes: None,
                 expected_input: None,
+                delta: false,
+                force_full: false,
+                previous_observation_id: None,
+                previous_state: None,
+                previous_complete: None,
             })?;
             output(Response::success("probe", value))
         }
@@ -194,64 +225,117 @@ pub fn run() -> Result<()> {
     }
 }
 
+fn total_pooled_workers(sessions: &HashMap<String, Session>) -> usize {
+    sessions.values().map(|s| s.workers.len()).sum()
+}
+
+fn drain_session_workers(session: &mut Session) -> Result<()> {
+    let mut first_err = None;
+    for mut worker in session.workers.drain(..) {
+        if let Err(e) = terminate(&mut worker.child)
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn evict_idle_worker(sessions: &mut HashMap<String, Session>) {
+    for session in sessions.values_mut() {
+        if let Some(mut worker) = session.workers.pop() {
+            let _terminated = terminate(&mut worker.child);
+            return;
+        }
+    }
+}
+
+fn take_live_worker(session: &mut Session) -> Option<WarmWorker> {
+    while let Some(mut worker) = session.workers.pop() {
+        if matches!(worker.child.try_wait(), Ok(None)) {
+            return Some(worker);
+        }
+        let _reaped = terminate(&mut worker.child);
+    }
+    None
+}
+
 fn start(
     request: Request,
     worker: WorkerRequest,
     tx: mpsc::SyncSender<Event>,
     binding: Option<String>,
     lease: Option<&std::fs::File>,
+    warm: Option<WarmWorker>,
 ) -> Result<Pending> {
-    let exe =
-        std::env::current_exe().map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
-    if worker.op != "probe" && lease.is_none() {
+    let poolable = worker.op != "probe";
+    if poolable && lease.is_none() {
         return Err(error(
             "input_lease",
             "Attached native work requires an input lease",
         ));
     }
-    let mut command = Command::new(exe);
-    command
-        .arg("worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    inherit_lease(&mut command, lease);
-    let mut child = SupervisedChild::new(
-        command
-            .spawn()
-            .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
-    )?;
     let mut bytes = serde_json::to_vec(&worker)
         .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
     bytes.push(b'\n');
     if bytes.len() > MAX_WORKER_REQUEST_BYTES {
-        let _killed = child.kill();
-        let _reaped = child.wait();
+        if let Some(mut w) = warm {
+            let _terminated = terminate(&mut w.child);
+        }
         return Err(error("request_limit", "Worker request exceeds byte limit"));
     }
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or_else(|| error("helper_start", "Missing helper input pipe"))?;
-    let write_tx = tx.clone();
-    let write_id = request.id.clone();
-    thread::spawn(move || {
-        if let Err(e) = input.write_all(&bytes) {
-            let _closed = write_tx.send(Event::Done(
-                write_id,
-                Err(DesktopError::new("helper_transport", e.to_string())),
-            ));
-        }
-    });
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| error("helper_start", "Missing helper output pipe"))?;
+    let (child, mut pipes) = if let Some(w) = warm {
+        (w.child, w.pipes)
+    } else {
+        let exe = std::env::current_exe()
+            .map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
+        let mut command = Command::new(exe);
+        command
+            .arg("worker")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        inherit_lease(&mut command, lease);
+        let mut child = SupervisedChild::new(
+            command
+                .spawn()
+                .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
+        )?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| error("helper_start", "Missing helper input pipe"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| error("helper_start", "Missing helper output pipe"))?;
+        (
+            child,
+            WorkerPipes {
+                stdin,
+                stdout: BufReader::new(stdout),
+            },
+        )
+    };
     let id = request.id.clone();
     thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let result = (|| -> Result<Value> {
-            let bytes = read_bounded(&mut reader, MAX_RESPONSE_BYTES)
+        if let Err(e) = pipes
+            .stdin
+            .write_all(&bytes)
+            .and_then(|()| pipes.stdin.flush())
+        {
+            let _closed = tx.send(Event::Done(
+                id,
+                Err(DesktopError::new("helper_transport", e.to_string())),
+                None,
+            ));
+            return;
+        }
+        let read_result = (|| -> Result<Value> {
+            let bytes = read_bounded(&mut pipes.stdout, MAX_RESPONSE_BYTES)
                 .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?
                 .ok_or_else(|| error("helper_exit", "Native helper exited without a response"))?;
             let response: Response = serde_json::from_slice(&bytes)
@@ -266,13 +350,19 @@ fn start(
                     .unwrap_or_else(|| error("helper_protocol", "Missing helper error")))
             }
         })();
-        let _closed = tx.send(Event::Done(id, result));
+        let return_pipes = match &read_result {
+            Ok(_) => Some(pipes),
+            Err(e) if !e.code.starts_with("helper_") => Some(pipes),
+            Err(_) => None,
+        };
+        let _closed = tx.send(Event::Done(id, read_result, return_pipes));
     });
     Ok(Pending {
         child,
         request,
         started: Instant::now(),
         action_binding: binding,
+        poolable,
     })
 }
 
@@ -345,6 +435,11 @@ fn dispatch(
         expected_state: None,
         expected_nodes: None,
         expected_input: None,
+        delta: false,
+        force_full: false,
+        previous_observation_id: None,
+        previous_state: None,
+        previous_complete: None,
     };
     if request.id.is_empty() || request.id.len() > 160 {
         return Err(error(
@@ -417,12 +512,16 @@ fn dispatch(
         })));
     }
     if request.op == "probe" {
+        if pending.len() + total_pooled_workers(sessions) >= MAX_HELPERS {
+            evict_idle_worker(sessions);
+        }
         pending.insert(
             request.id.clone(),
             start(
                 request.clone(),
                 make_worker("probe"),
                 tx.clone(),
+                None,
                 None,
                 None,
             )?,
@@ -470,9 +569,19 @@ fn dispatch(
         if lease.is_none() {
             *lease = Some(input_lease()?);
         }
+        if pending.len() + total_pooled_workers(sessions) >= MAX_HELPERS {
+            evict_idle_worker(sessions);
+        }
         pending.insert(
             request.id.clone(),
-            start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+            start(
+                request.clone(),
+                worker,
+                tx.clone(),
+                None,
+                lease.as_ref(),
+                None,
+            )?,
         );
         return Ok(None);
     }
@@ -503,6 +612,7 @@ fn dispatch(
             }
             output(response)?;
         }
+        drain_session_workers(session)?;
         session.epoch = session
             .epoch
             .checked_add(1)
@@ -543,22 +653,61 @@ fn dispatch(
             session.approvals.clear();
             let mut worker = make_worker("focus");
             worker.window = Some(session.window.clone());
+            let warm = take_live_worker(session);
             pending.insert(
                 request.id.clone(),
-                start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                start(
+                    request.clone(),
+                    worker,
+                    tx.clone(),
+                    None,
+                    lease.as_ref(),
+                    warm,
+                )?,
             );
             session.pending = Some(request.id.clone());
             Ok(None)
         }
         "observe" => {
+            #[derive(serde::Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct ObservePayload {
+                #[serde(default)]
+                delta: bool,
+                #[serde(default)]
+                full: bool,
+            }
+            let payload: ObservePayload = if request.payload.is_null() {
+                ObservePayload::default()
+            } else {
+                decode(request.payload.clone())?
+            };
             let mut worker = make_worker("observe");
             worker.window = Some(session.window.clone());
             if !session.paused {
                 worker.expected_input = session.input_stamp.clone();
             }
+            worker.delta = payload.delta;
+            worker.force_full = payload.full || !payload.delta;
+            if payload.delta
+                && !payload.full
+                && let Some(prev) = session.observation.as_ref()
+            {
+                worker.previous_observation_id = Some(prev.observation_id.clone());
+                worker.previous_state = Some(state_fingerprint(&prev.nodes)?);
+                worker.previous_complete = Some(prev.complete);
+            }
+            let warm = take_live_worker(session);
             pending.insert(
                 request.id.clone(),
-                start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                start(
+                    request.clone(),
+                    worker,
+                    tx.clone(),
+                    None,
+                    lease.as_ref(),
+                    warm,
+                )?,
             );
             session.pending = Some(request.id.clone());
             Ok(None)
@@ -597,9 +746,17 @@ fn dispatch(
                 worker.capture = Some(observed.screenshot.clone());
                 worker.observation_id = Some(payload.observation_id);
                 worker.visual_anchor = Some(anchor);
+                let warm = take_live_worker(session);
                 pending.insert(
                     request.id.clone(),
-                    start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                    start(
+                        request.clone(),
+                        worker,
+                        tx.clone(),
+                        None,
+                        lease.as_ref(),
+                        warm,
+                    )?,
                 );
                 session.pending = Some(request.id.clone());
                 return Ok(None);
@@ -767,6 +924,7 @@ fn dispatch(
             worker.expected_state = Some(expected_state);
             worker.expected_nodes = Some(expected_nodes);
             worker.expected_input = session.input_stamp.clone();
+            let warm = take_live_worker(session);
             pending.insert(
                 request.id.clone(),
                 start(
@@ -775,6 +933,7 @@ fn dispatch(
                     tx.clone(),
                     Some(binding),
                     lease.as_ref(),
+                    warm,
                 )?,
             );
             session.pending = Some(request.id.clone());
@@ -818,6 +977,20 @@ fn cache_observation(session: &mut Session, mut observed: Observation) -> Result
     Ok(value)
 }
 
+fn cache_observation_delta(session: &mut Session, mut delta: ObserveDelta) -> Result<Value> {
+    if let Some(stamp) = delta.input_stamp.take() {
+        session.input_stamp = Some(stamp);
+    }
+    session.window = delta.window.clone();
+    if let Some(observed) = session.observation.as_mut() {
+        observed.captured_at_ms = now_ms();
+        observed.tree_at_ms = delta.tree_at_ms;
+        observed.window = delta.window.clone();
+        observed.pointer_motion |= delta.pointer_motion;
+    }
+    serde_json::to_value(&delta).map_err(|e| DesktopError::new("serialization", e.to_string()))
+}
+
 fn suspend_external_interaction(session: &mut Session, response: &Response) {
     if response
         .error
@@ -826,6 +999,7 @@ fn suspend_external_interaction(session: &mut Session, response: &Response) {
     {
         // Do not invisibly advance epoch: the host receives the explicit error
         // and calls pause to acquire the next epoch for reconciliation.
+        let _drained = drain_session_workers(session);
         session.paused = true;
         session.observation = None;
         session.input_stamp = None;
@@ -837,15 +1011,14 @@ fn suspend_external_interaction(session: &mut Session, response: &Response) {
 fn completed(
     mut operation: Pending,
     result: Result<Value>,
+    pipes: Option<WorkerPipes>,
     sessions: &mut HashMap<String, Session>,
     counter: &mut u64,
     lease: &mut Option<std::fs::File>,
     pending: &HashMap<String, Pending>,
 ) -> Result<()> {
-    // The helper emits its final response only after native work finishes. Reap it
-    // without allowing a stuck teardown to freeze the broker.
-    terminate(&mut operation.child)?;
     let request = operation.request;
+    let mut created_session_id: Option<String> = None;
     let result = (|| -> Result<Value> {
         let value = result?;
         if request.op == "attach" {
@@ -871,8 +1044,10 @@ fn completed(
                     approvals: HashMap::new(),
                     actions: HashMap::new(),
                     pending: None,
+                    workers: Vec::new(),
                 },
             );
+            created_session_id = Some(id.clone());
             return Ok(json!({"session_id":id,"epoch":1,"window":window}));
         }
         if let Some(id) = &request.session_id {
@@ -917,6 +1092,11 @@ fn completed(
                 return cache_visual_target(session, visual, anchor, counter);
             }
             if request.op == "observe" {
+                if value.get("unchanged").and_then(Value::as_bool) == Some(true) {
+                    let mut delta: ObserveDelta = decode(value)?;
+                    delta.epoch = session.epoch;
+                    return cache_observation_delta(session, delta);
+                }
                 let mut observation: Observation = decode(value)?;
                 *counter += 1;
                 observation.observation_id = format!("observation-{}-{counter}", now_ms());
@@ -937,7 +1117,8 @@ fn completed(
             Response::failure(request.id.clone(), e)
         }
     };
-    if let Some(id) = &request.session_id
+    let target_session_id = created_session_id.or_else(|| request.session_id.clone());
+    if let Some(id) = &target_session_id
         && let Some(session) = sessions.get_mut(id)
     {
         session.pending = None;
@@ -955,6 +1136,27 @@ fn completed(
                 );
             }
         }
+    }
+    let can_pool = operation.poolable
+        && !response
+            .error
+            .as_ref()
+            .is_some_and(|e| e.code.starts_with("helper_"))
+        && pending.len() + total_pooled_workers(sessions) < MAX_HELPERS
+        && matches!(operation.child.try_wait(), Ok(None));
+    if can_pool
+        && let Some(pipes) = pipes
+        && let Some(id) = &target_session_id
+        && let Some(session) = sessions.get_mut(id)
+        && !session.paused
+        && session.workers.len() < MAX_HELPERS
+    {
+        session.workers.push(WarmWorker {
+            child: operation.child,
+            pipes,
+        });
+    } else {
+        terminate(&mut operation.child)?;
     }
     release_idle_lease(lease, sessions, pending);
     output(response)
@@ -1083,11 +1285,12 @@ fn serve() -> Result<()> {
                     Err(e) => output(Response::failure(request.id, e))?,
                 }
             }
-            Ok(Event::Done(id, result)) => {
+            Ok(Event::Done(id, result, pipes)) => {
                 if let Some(operation) = pending.remove(&id) {
                     completed(
                         operation,
                         result,
+                        pipes,
                         &mut sessions,
                         &mut counter,
                         &mut input_lease,
@@ -1098,6 +1301,7 @@ fn serve() -> Result<()> {
             Ok(Event::Invalid(e)) => output(Response::failure("invalid", e))?,
             Ok(Event::Eof) => {
                 pending.clear();
+                sessions.clear();
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1114,6 +1318,7 @@ fn serve() -> Result<()> {
                 completed(
                     operation,
                     Err(error("helper_timeout", "Native helper deadline exceeded")),
+                    None,
                     &mut sessions,
                     &mut counter,
                     &mut input_lease,
@@ -1164,6 +1369,7 @@ mod tests {
                 approvals: HashMap::new(),
                 actions: HashMap::new(),
                 pending: None,
+                workers: Vec::new(),
             },
         );
         let request = Request {
@@ -1234,6 +1440,7 @@ mod tests {
             approvals: HashMap::new(),
             actions: HashMap::new(),
             pending: None,
+            workers: Vec::new(),
         };
         let request = Request {
             id: "request".into(),
@@ -1664,6 +1871,7 @@ mod tests {
                 request: pause.clone(),
                 started: Instant::now(),
                 action_binding: Some("cancelled-binding".into()),
+                poolable: true,
             },
         )]);
         sessions.get_mut("session").unwrap().pending = Some("inflight".into());
@@ -1801,6 +2009,7 @@ mod tests {
                 request: observe_req,
                 started: Instant::now(),
                 action_binding: None,
+                poolable: true,
             },
         )]);
         // Fill remaining MAX_HELPERS slots with probe helpers to verify cancel bypasses MAX_HELPERS.
@@ -1820,6 +2029,7 @@ mod tests {
                     },
                     started: Instant::now(),
                     action_binding: None,
+                    poolable: false,
                 },
             );
         }
@@ -1935,6 +2145,7 @@ mod tests {
                 request: act_req,
                 started: Instant::now(),
                 action_binding: Some("binding".into()),
+                poolable: true,
             },
         );
         sessions.get_mut("session").unwrap().pending = Some("act-1".into());
@@ -1964,5 +2175,238 @@ mod tests {
 
         // Clean up remaining helper processes.
         pending.clear();
+    }
+
+    #[test]
+    fn helper_fixture_echoes_sequential_worker_requests() {
+        if std::env::var_os("MANVI_TEST_POOL_WORKER").is_none() {
+            return;
+        }
+        {
+            let stdout = io::stdout();
+            let mut writer = stdout.lock();
+            writer.write_all(b"READY\n").unwrap();
+            writer.flush().unwrap();
+        }
+        let mut reader = BufReader::new(io::stdin());
+        while let Some(bytes) = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES).unwrap() {
+            let req: WorkerRequest = serde_json::from_slice(&bytes).unwrap();
+            let pid = std::process::id();
+            let result = match req.op.as_str() {
+                "observe" if req.delta && !req.force_full && req.previous_state.is_some() => {
+                    json!({
+                        "unchanged": true,
+                        "observation_id": req.previous_observation_id.unwrap_or_default(),
+                        "epoch": 0,
+                        "tree_at_ms": now_ms(),
+                        "window": req.window.unwrap(),
+                        "fingerprint": req.previous_state.unwrap(),
+                        "worker_pid": pid,
+                    })
+                }
+                "observe" => json!({
+                    "observation_id": "",
+                    "epoch": 0,
+                    "captured_at_ms": now_ms(),
+                    "tree_at_ms": now_ms(),
+                    "window": req.window.unwrap(),
+                    "nodes": [{
+                        "id": "field",
+                        "role": "text_field",
+                        "name": "Member ID",
+                        "value": "",
+                        "enabled": true,
+                        "editable": true,
+                        "actions": ["set_value"],
+                        "native_path": []
+                    }],
+                    "screenshot": {
+                        "mime_type": "image/png",
+                        "base64": "AAAA",
+                        "width": 100,
+                        "height": 100
+                    },
+                    "complete": true,
+                    "worker_pid": pid
+                }),
+                "act" => json!({
+                    "action_id": req.action.unwrap().action_id,
+                    "delivery": "sent",
+                    "dispatched_at_ms": now_ms(),
+                    "verified": false,
+                    "worker_pid": pid
+                }),
+                _ => json!({"worker_pid": pid}),
+            };
+            output(Response::success("worker", result)).unwrap();
+        }
+        std::process::exit(0);
+    }
+
+    fn spawn_pool_fixture_worker() -> WarmWorker {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "broker::tests::helper_fixture_echoes_sequential_worker_requests",
+                "--nocapture",
+            ])
+            .env("MANVI_TEST_POOL_WORKER", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        loop {
+            let line = read_bounded(&mut stdout, 4096)
+                .unwrap()
+                .expect("pool fixture worker exited before READY");
+            if line == b"READY\n" {
+                break;
+            }
+        }
+        WarmWorker {
+            child: SupervisedChild::new(child).unwrap(),
+            pipes: WorkerPipes { stdin, stdout },
+        }
+    }
+
+    #[test]
+    fn pooled_worker_handles_consecutive_observe_and_act_without_respawn_and_pause_kills_it() {
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "manvi-pool-lease-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let mut lease = Some(std::fs::File::create_new(&path).unwrap());
+        let (mut sessions, mut act_req) = fixture();
+        let warm = spawn_pool_fixture_worker();
+        let worker_pid = warm.child.id();
+        sessions.get_mut("session").unwrap().workers.push(warm);
+        // Allow read-only action on Member ID so act dispatches directly.
+        sessions
+            .get_mut("session")
+            .unwrap()
+            .read_only_targets
+            .push(Selector {
+                name: Some("Member ID".into()),
+                ..Selector::default()
+            });
+
+        let (tx, rx) = mpsc::sync_channel(32);
+        let mut pending = HashMap::new();
+        let mut counter = 0u64;
+
+        // 1. Consecutive delta observe reuses the exact warm worker without spawning.
+        let obs_req = Request {
+            id: "obs-delta-1".into(),
+            op: "observe".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({"delta": true}),
+        };
+        assert!(
+            dispatch(
+                &obs_req,
+                &mut sessions,
+                &mut pending,
+                &tx,
+                &mut counter,
+                &mut lease
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(pending["obs-delta-1"].child.id(), worker_pid);
+        assert!(sessions["session"].workers.is_empty());
+
+        let Event::Done(done_id, result, pipes) = rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected Done event");
+        };
+        assert_eq!(done_id, "obs-delta-1");
+        let val = result.unwrap();
+        assert_eq!(val["unchanged"], true);
+        assert_eq!(val["worker_pid"], worker_pid);
+        assert!(pipes.is_some());
+        let op = pending.remove(&done_id).unwrap();
+        completed(
+            op,
+            Ok(val),
+            pipes,
+            &mut sessions,
+            &mut counter,
+            &mut lease,
+            &pending,
+        )
+        .unwrap();
+        // Worker must be returned to the session's warm pool.
+        assert_eq!(sessions["session"].workers.len(), 1);
+        assert_eq!(sessions["session"].workers[0].child.id(), worker_pid);
+
+        // 2. Subsequent act reuses the exact same warm worker PID.
+        act_req.id = "act-pooled-1".into();
+        assert!(
+            dispatch(
+                &act_req,
+                &mut sessions,
+                &mut pending,
+                &tx,
+                &mut counter,
+                &mut lease
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert_eq!(pending["act-pooled-1"].child.id(), worker_pid);
+
+        let Event::Done(done_id, result, pipes) = rx.recv_timeout(Duration::from_secs(2)).unwrap()
+        else {
+            panic!("expected Done event");
+        };
+        assert_eq!(done_id, "act-pooled-1");
+        let val = result.unwrap();
+        assert_eq!(val["worker_pid"], worker_pid);
+        let op = pending.remove(&done_id).unwrap();
+        completed(
+            op,
+            Ok(val),
+            pipes,
+            &mut sessions,
+            &mut counter,
+            &mut lease,
+            &pending,
+        )
+        .unwrap();
+        assert_eq!(sessions["session"].workers.len(), 1);
+        assert_eq!(sessions["session"].workers[0].child.id(), worker_pid);
+
+        // 3. Pause terminates idle warm workers within the 1s budget.
+        let pause_req = Request {
+            id: "pause-pool".into(),
+            op: "pause".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({}),
+        };
+        let started = Instant::now();
+        dispatch(
+            &pause_req,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut counter,
+            &mut lease,
+        )
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(sessions["session"].workers.is_empty());
+
+        drop(lease);
+        let _ = std::fs::remove_file(path);
     }
 }

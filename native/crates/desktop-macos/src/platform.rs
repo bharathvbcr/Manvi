@@ -1,14 +1,14 @@
 //! macOS operations run only in a disposable helper process. All AX references are
 //! retained locally, checked by CoreFoundation type ID, and dropped before exit.
-use crate::input_guard;
+use crate::{input_guard, policy};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, InputStamp,
-    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt,
-    ResolvedTarget, Result, Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, err, now_ms, observe_bracketed, revalidate_visual, same_target, settle_attach,
-    validate_state,
+    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, ObserveDelta,
+    ObserveOutcome, PreviousObservation, Receipt, ResolvedTarget, Result, Screenshot, SettlePolicy,
+    TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest, err, now_ms, observe_with_delta,
+    revalidate_visual, same_target, settle_attach, validate_state,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker};
@@ -16,9 +16,17 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
     NSBitmapImageFileType, NSBitmapImageRep, NSRunningApplication, NSWorkspace,
 };
-use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGSize};
-use objc2_core_graphics::{CGImage, CGPreflightScreenCaptureAccess};
+use objc2_application_services::{
+    AXCopyMultipleAttributeOptions, AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType,
+};
+use objc2_core_foundation::{
+    CFArray, CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect,
+    CGSize,
+};
+use objc2_core_graphics::{
+    CGImage, CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
+    CGWindowListCopyWindowInfo, CGWindowListOption, kCGWindowBounds, kCGWindowLayer,
+};
 use objc2_foundation::{NSDictionary, NSError};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
@@ -481,19 +489,177 @@ fn normalized_role(role: &str) -> String {
     }
     .into()
 }
+fn batch_attrs(element: &AXUIElement, names: &[&str]) -> Result<Vec<Option<CFRetained<CFType>>>> {
+    let keys: Vec<CFRetained<CFString>> = names.iter().map(|n| CFString::from_str(n)).collect();
+    let key_refs: Vec<&CFString> = keys.iter().map(|k| &**k).collect();
+    let attr_array = CFArray::from_slice(&key_refs);
+    let mut raw = std::ptr::null();
+    let status = unsafe {
+        element.copy_multiple_attribute_values(
+            attr_array.as_opaque(),
+            AXCopyMultipleAttributeOptions::empty(),
+            NonNull::from(&mut raw),
+        )
+    };
+    if status != AXError::Success {
+        return Err(DesktopError::new(
+            "accessibility_read",
+            format!(
+                "AXUIElementCopyMultipleAttributeValues failed with AX error {}",
+                status.0
+            ),
+        ));
+    }
+    let Some(ptr) = NonNull::new(raw.cast_mut()) else {
+        return Ok(vec![None; names.len()]);
+    };
+    let array = typed_array(unsafe { CFRetained::from_raw(ptr) });
+    let mut out = Vec::with_capacity(names.len());
+    for item in array.iter() {
+        if let Ok(ax_val) = item.clone().downcast::<AXValue>()
+            && unsafe { ax_val.r#type() } == AXValueType::AXError
+        {
+            out.push(None);
+            continue;
+        }
+        out.push(Some(item));
+    }
+    while out.len() < names.len() {
+        out.push(None);
+    }
+    Ok(out)
+}
+
+fn cftype_to_string(value: Option<CFRetained<CFType>>) -> Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let text = value
+        .downcast::<CFString>()
+        .map_err(|_| err("accessibility_type", "Expected a string attribute"))?
+        .to_string();
+    if text.len() > MAX_TEXT_BYTES {
+        return Err(err(
+            "attribute_limit",
+            "Accessibility string exceeds the byte limit",
+        ));
+    }
+    Ok(Some(text))
+}
+
+fn cftype_to_bool(value: Option<CFRetained<CFType>>) -> Result<Option<bool>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    Ok(Some(
+        value
+            .downcast::<CFBoolean>()
+            .map_err(|_| err("accessibility_type", "Expected a boolean attribute"))?
+            .value(),
+    ))
+}
+
+fn cftypes_to_bounds(
+    position: Option<CFRetained<CFType>>,
+    size: Option<CFRetained<CFType>>,
+) -> Result<Option<Bounds>> {
+    let (Some(position), Some(size)) = (position, size) else {
+        return Ok(None);
+    };
+    let position = position
+        .downcast::<AXValue>()
+        .map_err(|_| err("accessibility_type", "Position is not an AXValue"))?;
+    let size = size
+        .downcast::<AXValue>()
+        .map_err(|_| err("accessibility_type", "Size is not an AXValue"))?;
+    let mut point = CGPoint::ZERO;
+    let mut extent = CGSize::ZERO;
+    if !unsafe { position.value(AXValueType::CGPoint, NonNull::from(&mut point).cast()) }
+        || !unsafe { size.value(AXValueType::CGSize, NonNull::from(&mut extent).cast()) }
+    {
+        return Err(err("accessibility_type", "Invalid geometry value"));
+    }
+    Ok(Some(Bounds {
+        x: point.x,
+        y: point.y,
+        width: extent.width,
+        height: extent.height,
+    }))
+}
+
+fn check_unoccluded(window: &Window, target_bounds: Bounds) -> Result<()> {
+    let options =
+        CGWindowListOption::OptionOnScreenAboveWindow | CGWindowListOption::ExcludeDesktopElements;
+    let Some(list) = CGWindowListCopyWindowInfo(options, window.window_id as u32) else {
+        return Ok(());
+    };
+    let array = typed_array(list);
+    let mut above_bounds = Vec::new();
+    for item in array.iter() {
+        let Ok(dict) = item.downcast::<CFDictionary>() else {
+            continue;
+        };
+        let layer_ptr =
+            unsafe { dict.value(kCGWindowLayer as *const _ as *const std::ffi::c_void) };
+        if !layer_ptr.is_null() {
+            let layer_num = unsafe { &*(layer_ptr as *const CFNumber) };
+            let mut layer: i32 = 0;
+            if unsafe {
+                layer_num.value(
+                    objc2_core_foundation::CFNumberType::SInt32Type,
+                    (&mut layer as *mut i32).cast(),
+                )
+            } && layer != 0
+            {
+                continue;
+            }
+        }
+        let bounds_ptr =
+            unsafe { dict.value(kCGWindowBounds as *const _ as *const std::ffi::c_void) };
+        if bounds_ptr.is_null() {
+            continue;
+        }
+        let bounds_dict = unsafe { &*(bounds_ptr as *const CFDictionary) };
+        let mut rect = CGRect::ZERO;
+        if unsafe { CGRectMakeWithDictionaryRepresentation(Some(bounds_dict), &mut rect) } {
+            above_bounds.push(Bounds {
+                x: rect.origin.x,
+                y: rect.origin.y,
+                width: rect.size.width,
+                height: rect.size.height,
+            });
+        }
+    }
+    policy::check_window_occlusion(target_bounds, &above_bounds)
+}
+
 fn describe(
     element: &AXUIElement,
     path: Vec<u32>,
     id: String,
     parent: Option<String>,
 ) -> Result<Node> {
-    let raw_role = string_attr(element, "AXRole")?.unwrap_or_default();
-    let mut name = string_attr(element, "AXTitle")?.filter(|s| !s.is_empty());
+    // Batch all non-secret attributes in a single AX IPC call; AXValue is
+    // deliberately excluded until AXSubrole confirms this is not AXSecureTextField.
+    let mut values = batch_attrs(element, policy::BATCHED_AX_ATTRIBUTES)?;
+    let raw_role = cftype_to_string(values[0].take())?.unwrap_or_default();
+    let subrole = cftype_to_string(values[1].take())?;
+    let mut name = cftype_to_string(values[2].take())?.filter(|s| !s.is_empty());
     if name.is_none() {
-        name = string_attr(element, "AXDescription")?.filter(|s| !s.is_empty());
+        name = cftype_to_string(values[3].take())?.filter(|s| !s.is_empty());
     }
+    let identifier = cftype_to_string(values[4].take())?;
+    let node_bounds = cftypes_to_bounds(values[5].take(), values[6].take())?;
+    let enabled = cftype_to_bool(values[7].take())?.unwrap_or(false);
+    let title_ui_element = values[8]
+        .take()
+        .map(|v| {
+            v.downcast::<AXUIElement>()
+                .map_err(|_| err("accessibility_type", "Expected an AX element"))
+        })
+        .transpose()?;
     if name.is_none()
-        && let Some(label) = element_attr(element, "AXTitleUIElement")?
+        && let Some(label) = title_ui_element
     {
         name = string_attr(&label, "AXValue")?.or(string_attr(&label, "AXTitle")?);
     }
@@ -530,7 +696,7 @@ fn describe(
     if editable {
         actions.extend(["set_value".into(), "type_text".into()]);
     }
-    let value = if text_role || raw_role == "AXStaticText" {
+    let value = if policy::should_read_macos_value(&raw_role, subrole.as_deref()) {
         string_attr(element, "AXValue")?
     } else {
         None
@@ -540,10 +706,10 @@ fn describe(
         role: normalized_role(&raw_role),
         name: name.unwrap_or_default(),
         value,
-        identifier: string_attr(element, "AXIdentifier")?,
+        identifier,
         parent,
-        bounds: bounds(element)?,
-        enabled: bool_attr(element, "AXEnabled")?.unwrap_or(false),
+        bounds: node_bounds,
+        enabled,
         editable,
         actions,
         native_path: path,
@@ -753,6 +919,7 @@ fn visual_act(
         )
     })?;
     let (x, y) = revalidate_visual(&captured, &image, anchor, visual, action)?;
+    check_unoccluded(&captured, visual.screen_bounds)?;
     visual_recipient(&root, &captured, x, y)?;
     let mut input = Enigo::new(&Settings {
         open_prompt_to_get_permissions: false,
@@ -909,6 +1076,7 @@ fn act(
                     "Input point must lie inside the target and attached window",
                 ));
             }
+            check_unoccluded(&fresh, bounds)?;
             let mut hit = std::ptr::null();
             let system = unsafe { AXUIElement::new_system_wide() };
             let status = unsafe {
@@ -1062,38 +1230,77 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             let expected = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            // One flow owns the order of the reads (desktop_core::capture_flow):
-            // two enumerations, two tree walks and exactly one image, which is
-            // the image returned.
-            let bracketed = observe_bracketed(
+            let previous = if request.delta && !request.force_full {
+                match (
+                    request.previous_observation_id.as_ref(),
+                    request.previous_state.as_ref(),
+                    request.previous_complete,
+                ) {
+                    (Some(observation_id), Some(fingerprint), Some(complete)) => {
+                        Some(PreviousObservation {
+                            observation_id: observation_id.clone(),
+                            fingerprint: fingerprint.clone(),
+                            complete,
+                            window_bounds: expected.bounds,
+                            window_scale: expected.scale,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let outcome = observe_with_delta(
                 &mut LiveSource {
                     pid: expected.pid,
                     window_id: expected.window_id,
                 },
                 &expected.process_identity,
+                previous.as_ref(),
+                request.force_full || !request.delta,
             )?;
             pointer_motion |= input_guard::check_semantic(&input_stamp)?
                 == input_guard::Interference::PointerMotion;
-            let complete = bracketed.complete;
-            let observation = Observation {
-                observation_id: String::new(),
-                epoch: 0,
-                captured_at_ms: bracketed.captured_at_ms,
-                tree_at_ms: bracketed.tree_at_ms,
-                window: bracketed.window,
-                nodes: bracketed.nodes,
-                screenshot: bracketed.screenshot,
-                complete,
-                pointer_motion,
-                input_stamp: Some(input_stamp),
-                truncated_reason: if complete {
-                    None
-                } else {
-                    Some("node_or_depth_limit".into())
-                },
-            };
-            serde_json::to_value(observation)
-                .map_err(|e| DesktopError::new("serialization", e.to_string()))
+            match outcome {
+                ObserveOutcome::Unchanged {
+                    observation_id,
+                    window,
+                    tree_at_ms,
+                    fingerprint,
+                } => serde_json::to_value(ObserveDelta {
+                    unchanged: true,
+                    observation_id,
+                    epoch: 0,
+                    tree_at_ms,
+                    window,
+                    fingerprint,
+                    input_stamp: Some(input_stamp),
+                    pointer_motion,
+                })
+                .map_err(|e| DesktopError::new("serialization", e.to_string())),
+                ObserveOutcome::Full(bracketed) => {
+                    let complete = bracketed.complete;
+                    let observation = Observation {
+                        observation_id: String::new(),
+                        epoch: 0,
+                        captured_at_ms: bracketed.captured_at_ms,
+                        tree_at_ms: bracketed.tree_at_ms,
+                        window: bracketed.window,
+                        nodes: bracketed.nodes,
+                        screenshot: bracketed.screenshot,
+                        complete,
+                        pointer_motion,
+                        input_stamp: Some(input_stamp),
+                        truncated_reason: if complete {
+                            None
+                        } else {
+                            Some("node_or_depth_limit".into())
+                        },
+                    };
+                    serde_json::to_value(observation)
+                        .map_err(|e| DesktopError::new("serialization", e.to_string()))
+                }
+            }
         }
         "act" => {
             let expected_input = request.expected_input.ok_or_else(|| {

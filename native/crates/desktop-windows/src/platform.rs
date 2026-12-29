@@ -1,10 +1,12 @@
 //! UI Automation and GDI are isolated in a helper because providers may block.
+use crate::policy;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
-    Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget, Result, Screenshot,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, err, is_no_element,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, MAX_DEPTH,
+    MAX_IMAGE_PIXELS, MAX_NODES, Node, Observation, ObserveDelta, ObserveOutcome,
+    PreviousObservation, Receipt, ResolvedTarget, Result, Screenshot, TreeRead, VisualAnchor,
+    VisualMatch, Window, WorkerRequest, bounded_utf16_text, err, is_no_element, now_ms,
+    observe_with_delta, revalidate_visual, same_target, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -30,10 +32,11 @@ use windows::{
         },
         UI::{
             Accessibility::{
-                CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
-                IUIAutomationInvokePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-                UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-                UIA_EditControlTypeId, UIA_InvokePatternId, UIA_RadioButtonControlTypeId,
+                CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+                IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationTreeWalker,
+                IUIAutomationValuePattern, TreeScope_Subtree, UIA_ButtonControlTypeId,
+                UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_EditControlTypeId,
+                UIA_InvokePatternId, UIA_PROPERTY_ID, UIA_RadioButtonControlTypeId,
                 UIA_TextControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
             },
             HiDpi::{
@@ -47,10 +50,11 @@ use windows::{
                 SendInput, VIRTUAL_KEY,
             },
             WindowsAndMessaging::{
-                EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics,
-                GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-                SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-                SetForegroundWindow, WindowFromPoint,
+                EnumWindows, GA_ROOT, GW_HWNDPREV, GetAncestor, GetForegroundWindow,
+                GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextW,
+                GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN,
+                SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetForegroundWindow,
+                WindowFromPoint,
             },
         },
     },
@@ -252,6 +256,111 @@ impl Automation {
             Ok(children)
         }
     }
+    fn build_cache_request(&self) -> Result<IUIAutomationCacheRequest> {
+        unsafe {
+            let cache = self.client.CreateCacheRequest().map_err(native)?;
+            cache.SetTreeScope(TreeScope_Subtree).map_err(native)?;
+            let filter = self.client.ControlViewCondition().map_err(native)?;
+            cache.SetTreeFilter(&filter).map_err(native)?;
+            // Explicitly add only non-secret properties (never UIA_ValueValuePropertyId).
+            for &prop_id in policy::CACHED_UIA_PROPERTY_IDS {
+                cache
+                    .AddProperty(UIA_PROPERTY_ID(prop_id as i32))
+                    .map_err(native)?;
+            }
+            cache.AddPattern(UIA_ValuePatternId).map_err(native)?;
+            cache.AddPattern(UIA_InvokePatternId).map_err(native)?;
+            Ok(cache)
+        }
+    }
+    fn control_role(
+        control: windows::Win32::UI::Accessibility::UIA_CONTROLTYPE_ID,
+    ) -> &'static str {
+        if control == UIA_ButtonControlTypeId {
+            "button"
+        } else if control == UIA_EditControlTypeId {
+            "text_field"
+        } else if control == UIA_TextControlTypeId {
+            "text"
+        } else if control == UIA_CheckBoxControlTypeId {
+            "checkbox"
+        } else if control == UIA_RadioButtonControlTypeId {
+            "radio"
+        } else if control == UIA_ComboBoxControlTypeId {
+            "combo_box"
+        } else if control == UIA_WindowControlTypeId {
+            "window"
+        } else {
+            "group"
+        }
+    }
+    fn describe_cached(
+        &self,
+        element: &IUIAutomationElement,
+        path: Vec<u32>,
+        id: String,
+        parent: Option<String>,
+    ) -> Result<Node> {
+        unsafe {
+            let role = Self::control_role(element.CachedControlType().map_err(native)?);
+            let name = bounded_utf16_text(&element.CachedName().map_err(native)?)?;
+            let identifier = bounded_utf16_text(&element.CachedAutomationId().map_err(native)?)?;
+            let rect = element.CachedBoundingRectangle().map_err(native)?;
+            let is_password = element.CachedIsPassword().map_err(native)?.as_bool();
+            let value_pattern = element
+                .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .ok();
+            let editable = match &value_pattern {
+                Some(p) => !p.CachedIsReadOnly().map_err(native)?.as_bool(),
+                None => false,
+            };
+            // Never read ValuePattern.CurrentValue when IsPassword is true.
+            let value = if policy::should_read_windows_value(value_pattern.is_some(), is_password) {
+                value_pattern
+                    .as_ref()
+                    .map(|p| {
+                        p.CurrentValue()
+                            .map_err(native)
+                            .and_then(|v| bounded_utf16_text(&v))
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            let mut actions = Vec::new();
+            if element
+                .GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .is_ok()
+            {
+                actions.push("press".into());
+            }
+            if editable {
+                actions.extend(["set_value".into(), "type_text".into()]);
+            }
+            Ok(Node {
+                id,
+                role: role.into(),
+                name,
+                value,
+                identifier: if identifier.is_empty() {
+                    None
+                } else {
+                    Some(identifier)
+                },
+                parent,
+                bounds: Some(Bounds {
+                    x: rect.left as f64,
+                    y: rect.top as f64,
+                    width: (rect.right - rect.left) as f64,
+                    height: (rect.bottom - rect.top) as f64,
+                }),
+                enabled: element.CachedIsEnabled().map_err(native)?.as_bool(),
+                editable,
+                actions,
+                native_path: path,
+            })
+        }
+    }
     fn describe(
         &self,
         element: &IUIAutomationElement,
@@ -260,27 +369,11 @@ impl Automation {
         parent: Option<String>,
     ) -> Result<Node> {
         unsafe {
-            let control = element.CurrentControlType().map_err(native)?;
-            let role = if control == UIA_ButtonControlTypeId {
-                "button"
-            } else if control == UIA_EditControlTypeId {
-                "text_field"
-            } else if control == UIA_TextControlTypeId {
-                "text"
-            } else if control == UIA_CheckBoxControlTypeId {
-                "checkbox"
-            } else if control == UIA_RadioButtonControlTypeId {
-                "radio"
-            } else if control == UIA_ComboBoxControlTypeId {
-                "combo_box"
-            } else if control == UIA_WindowControlTypeId {
-                "window"
-            } else {
-                "group"
-            };
+            let role = Self::control_role(element.CurrentControlType().map_err(native)?);
             let name = bounded_utf16_text(&element.CurrentName().map_err(native)?)?;
             let identifier = bounded_utf16_text(&element.CurrentAutomationId().map_err(native)?)?;
             let rect = element.CurrentBoundingRectangle().map_err(native)?;
+            let is_password = element.CurrentIsPassword().map_err(native)?.as_bool();
             let value_pattern = element
                 .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 .ok();
@@ -288,14 +381,19 @@ impl Automation {
                 Some(p) => !p.CurrentIsReadOnly().map_err(native)?.as_bool(),
                 None => false,
             };
-            let value = value_pattern
-                .as_ref()
-                .map(|p| {
-                    p.CurrentValue()
-                        .map_err(native)
-                        .and_then(|v| bounded_utf16_text(&v))
-                })
-                .transpose()?;
+            // Never read ValuePattern.CurrentValue when CurrentIsPassword is true.
+            let value = if policy::should_read_windows_value(value_pattern.is_some(), is_password) {
+                value_pattern
+                    .as_ref()
+                    .map(|p| {
+                        p.CurrentValue()
+                            .map_err(native)
+                            .and_then(|v| bounded_utf16_text(&v))
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
             let mut actions = Vec::new();
             if element
                 .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
@@ -330,7 +428,7 @@ impl Automation {
             })
         }
     }
-    fn walk(
+    fn walk_cached(
         &self,
         element: &IUIAutomationElement,
         path: Vec<u32>,
@@ -343,22 +441,32 @@ impl Automation {
             return Ok(());
         }
         let id = format!("n{}", nodes.len());
-        nodes.push(self.describe(element, path.clone(), id.clone(), parent)?);
-        for (index, child) in self.children(element)?.into_iter().enumerate() {
-            let mut next = path.clone();
-            next.push(index as u32);
-            self.walk(&child, next, Some(id.clone()), nodes, complete)?;
-            if !*complete {
-                break;
+        nodes.push(self.describe_cached(element, path.clone(), id.clone(), parent)?);
+        let children = unsafe { element.GetCachedChildren() };
+        if let Ok(array) = children {
+            let count = unsafe { array.Length() }.map_err(native)?;
+            if count as usize > MAX_NODES {
+                return Err(err("node_limit", "Cached child array exceeds limit"));
+            }
+            for index in 0..count {
+                let child = unsafe { array.GetElement(index) }.map_err(native)?;
+                let mut next = path.clone();
+                next.push(index as u32);
+                self.walk_cached(&child, next, Some(id.clone()), nodes, complete)?;
+                if !*complete {
+                    break;
+                }
             }
         }
         Ok(())
     }
     fn tree(&self, window: &Window) -> Result<(Vec<Node>, bool)> {
         let root = self.root(window)?;
+        let cache = self.build_cache_request()?;
+        let cached_root = unsafe { root.BuildUpdatedCache(&cache) }.map_err(native)?;
         let mut nodes = Vec::new();
         let mut complete = true;
-        self.walk(&root, vec![], None, &mut nodes, &mut complete)?;
+        self.walk_cached(&cached_root, vec![], None, &mut nodes, &mut complete)?;
         Ok((nodes, complete))
     }
     fn target(&self, window: &Window, node: &Node) -> Result<IUIAutomationElement> {
@@ -555,8 +663,46 @@ fn pointer_events(x: f64, y: f64, kind: &ActionKind, scroll_y: Option<i32>) -> R
     }
 }
 
+fn check_unoccluded(handle: HWND, target_bounds: Bounds) -> Result<()> {
+    let mut above = Vec::new();
+    unsafe {
+        let mut cur = handle;
+        for _ in 0..8192 {
+            let Ok(prev) = GetWindow(cur, GW_HWNDPREV) else {
+                break;
+            };
+            if prev.0.is_null() {
+                break;
+            }
+            cur = prev;
+            if !IsWindowVisible(cur).as_bool() || IsIconic(cur).as_bool() {
+                continue;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(cur, &mut rect).is_ok() {
+                above.push(Bounds {
+                    x: rect.left as f64,
+                    y: rect.top as f64,
+                    width: (rect.right - rect.left) as f64,
+                    height: (rect.bottom - rect.top) as f64,
+                });
+            }
+        }
+    }
+    policy::check_window_occlusion(target_bounds, &above)
+}
+
 fn visual_recipient(window: &Window, x: f64, y: f64) -> Result<()> {
     let expected = hwnd(window.window_id)?;
+    check_unoccluded(
+        expected,
+        Bounds {
+            x,
+            y,
+            width: 1.0,
+            height: 1.0,
+        },
+    )?;
     unsafe {
         if GetForegroundWindow() != expected {
             return Err(err(
@@ -733,6 +879,7 @@ fn act(
                     if !b.contains(x, y) || !fresh.bounds.contains(x, y) {
                         return Err(err("outside_target", "Physical point is outside target"));
                     }
+                    check_unoccluded(hwnd(window.window_id)?, b)?;
                     let hit = automation
                         .client
                         .ElementFromPoint(POINT {
@@ -826,59 +973,104 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             let expected = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            let mut window = window_info(hwnd(expected.window_id)?)?;
-            if window.process_identity != expected.process_identity {
-                return Err(err(
-                    "process_changed",
-                    "Application process identity changed",
-                ));
+            struct WindowsSource<'a> {
+                automation: &'a Automation,
+                window_id: u64,
             }
-            let tree_at_ms = now_ms();
-            let (nodes, complete) = automation.tree(&window)?;
-            thread::sleep(Duration::from_millis(OBSERVE_SETTLE_MS));
-            let screenshot = capture(&window)?;
-            let after = window_info(hwnd(window.window_id)?)?;
-            if after.process_identity != window.process_identity
-                || !after.bounds.near(window.bounds, 0.0)
-                || after.scale != window.scale
-            {
-                return Err(err(
-                    "observation_inconsistent",
-                    "Window geometry changed between accessibility and image capture",
-                ));
+            impl CaptureSource for WindowsSource<'_> {
+                fn window(&mut self) -> Result<Window> {
+                    window_info(hwnd(self.window_id)?)
+                }
+                fn tree(&mut self, window: &Window) -> Result<TreeRead> {
+                    let (nodes, complete) = self.automation.tree(window)?;
+                    let foreground = unsafe { GetForegroundWindow() == hwnd(window.window_id)? };
+                    Ok(TreeRead {
+                        nodes,
+                        complete,
+                        foreground,
+                    })
+                }
+                fn image(&mut self, window: &Window) -> Result<(Window, Screenshot)> {
+                    let screenshot = capture(window)?;
+                    let after = window_info(hwnd(window.window_id)?)?;
+                    Ok((after, screenshot))
+                }
+                fn now_ms(&self) -> u64 {
+                    now_ms()
+                }
+                fn pause_ms(&mut self, ms: u64) {
+                    thread::sleep(Duration::from_millis(ms));
+                }
             }
-            let (stable_nodes, stable_complete) = automation.tree(&window)?;
-            if complete != stable_complete
-                || state_fingerprint(&nodes)? != state_fingerprint(&stable_nodes)?
-            {
-                return Err(err(
-                    "observation_inconsistent",
-                    format!(
-                        "Accessibility state changed between two scoped captures: {}",
-                        state_difference(&nodes, &stable_nodes)
-                    ),
-                ));
-            }
-            window.foreground = after.foreground;
-            serde_json::to_value(Observation {
-                observation_id: String::new(),
-                epoch: 0,
-                captured_at_ms: now_ms(),
-                tree_at_ms,
-                window,
-                nodes,
-                screenshot,
-                complete,
-                input_stamp: None,
-                // No hardware admission guard on this platform.
-                pointer_motion: false,
-                truncated_reason: if complete {
-                    None
-                } else {
-                    Some("node_or_depth_limit".into())
+            let previous = if request.delta && !request.force_full {
+                match (
+                    request.previous_observation_id.as_ref(),
+                    request.previous_state.as_ref(),
+                    request.previous_complete,
+                ) {
+                    (Some(observation_id), Some(fingerprint), Some(complete)) => {
+                        Some(PreviousObservation {
+                            observation_id: observation_id.clone(),
+                            fingerprint: fingerprint.clone(),
+                            complete,
+                            window_bounds: expected.bounds,
+                            window_scale: expected.scale,
+                        })
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let outcome = observe_with_delta(
+                &mut WindowsSource {
+                    automation: &automation,
+                    window_id: expected.window_id,
                 },
-            })
-            .map_err(|e| err("serialization", e.to_string()))
+                &expected.process_identity,
+                previous.as_ref(),
+                request.force_full || !request.delta,
+            )?;
+            match outcome {
+                ObserveOutcome::Unchanged {
+                    observation_id,
+                    window,
+                    tree_at_ms,
+                    fingerprint,
+                } => serde_json::to_value(ObserveDelta {
+                    unchanged: true,
+                    observation_id,
+                    epoch: 0,
+                    tree_at_ms,
+                    window,
+                    fingerprint,
+                    input_stamp: None,
+                    pointer_motion: false,
+                })
+                .map_err(|e| err("serialization", e.to_string())),
+                ObserveOutcome::Full(bracketed) => {
+                    let complete = bracketed.complete;
+                    serde_json::to_value(Observation {
+                        observation_id: String::new(),
+                        epoch: 0,
+                        captured_at_ms: bracketed.captured_at_ms,
+                        tree_at_ms: bracketed.tree_at_ms,
+                        window: bracketed.window,
+                        nodes: bracketed.nodes,
+                        screenshot: bracketed.screenshot,
+                        complete,
+                        input_stamp: None,
+                        // No hardware admission guard on this platform.
+                        pointer_motion: false,
+                        truncated_reason: if complete {
+                            None
+                        } else {
+                            Some("node_or_depth_limit".into())
+                        },
+                    })
+                    .map_err(|e| err("serialization", e.to_string()))
+                }
+            }
         }
         "act" => {
             let window = request

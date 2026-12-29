@@ -7,7 +7,7 @@
 //! backend, where it can only be exercised against a live screen. It lives here
 //! so it is exercised with a scripted source instead; a backend only supplies
 //! the three primitive reads.
-use crate::{Node, Result, Screenshot, Window, err, state_difference, state_fingerprint};
+use crate::{Bounds, Node, Result, Screenshot, Window, err, state_difference, state_fingerprint};
 
 /// Pause between the first tree walk and the image. Long enough that an
 /// asynchronous repaint triggered by the walk has landed before the pixels are
@@ -22,6 +22,16 @@ pub struct TreeRead {
     pub nodes: Vec<Node>,
     pub complete: bool,
     pub foreground: bool,
+}
+
+/// Metadata from the last full observation used for delta comparison.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreviousObservation {
+    pub observation_id: String,
+    pub fingerprint: String,
+    pub complete: bool,
+    pub window_bounds: Bounds,
+    pub window_scale: f64,
 }
 
 /// The three primitive reads a backend supplies, plus a clock. Nothing here
@@ -48,21 +58,41 @@ pub struct BracketedObservation {
     pub screenshot: Screenshot,
 }
 
+/// Result of a delta-capable observation.
+#[derive(Debug)]
+pub enum ObserveOutcome {
+    /// Full bracketed observation with screenshot and complete tree.
+    Full(BracketedObservation),
+    /// Accessibility tree fingerprint and window geometry matched the previous
+    /// observation; no settle pause or PNG capture was needed.
+    Unchanged {
+        observation_id: String,
+        window: Window,
+        tree_at_ms: u64,
+        fingerprint: String,
+    },
+}
+
 fn same_tree(a: &TreeRead, b: &TreeRead) -> Result<bool> {
     Ok(a.complete == b.complete && state_fingerprint(&a.nodes)? == state_fingerprint(&b.nodes)?)
 }
 
-/// Observe once: window metadata, tree, pause, image, tree.
+/// Observe once with optional delta comparison against the last observation.
 ///
-/// Two window enumerations (one for the metadata the walk needs, one inside the
-/// image capture), two walks and one image. The image that is returned is
-/// bracketed by two equal walks at least [`OBSERVE_SETTLE_MS`] apart, so the
-/// bounds of every node describe the pixels that were taken. No image is taken
-/// that is not returned.
-pub fn observe_bracketed<S: CaptureSource>(
+/// When `force_full` is false and `previous` is provided, performs one window
+/// read and one accessibility walk; if completeness, window geometry/scale,
+/// and the tree fingerprint match `previous`, returns
+/// [`ObserveOutcome::Unchanged`] immediately without sleeping
+/// [`OBSERVE_SETTLE_MS`] or capturing/encoding a duplicate PNG.
+///
+/// Otherwise runs the full bracketed capture flow (`pause_ms`, `image`, second
+/// `tree`, equality check) to preserve privacy masking alignment.
+pub fn observe_with_delta<S: CaptureSource>(
     src: &mut S,
     expected_identity: &str,
-) -> Result<BracketedObservation> {
+    previous: Option<&PreviousObservation>,
+    force_full: bool,
+) -> Result<ObserveOutcome> {
     let mut window = src.window()?;
     if window.process_identity != expected_identity {
         return Err(err(
@@ -73,6 +103,24 @@ pub fn observe_bracketed<S: CaptureSource>(
     let tree_at_ms = src.now_ms();
     let first = src.tree(&window)?;
     window.foreground = first.foreground;
+
+    if !force_full
+        && let Some(prev) = previous
+        && window.bounds.near(prev.window_bounds, 0.0)
+        && window.scale == prev.window_scale
+        && first.complete == prev.complete
+    {
+        let fingerprint = state_fingerprint(&first.nodes)?;
+        if fingerprint == prev.fingerprint {
+            return Ok(ObserveOutcome::Unchanged {
+                observation_id: prev.observation_id.clone(),
+                window,
+                tree_at_ms,
+                fingerprint,
+            });
+        }
+    }
+
     src.pause_ms(OBSERVE_SETTLE_MS);
     let (captured, screenshot) = src.image(&window)?;
     if captured.process_identity != window.process_identity
@@ -95,14 +143,31 @@ pub fn observe_bracketed<S: CaptureSource>(
         ));
     }
     window.foreground = stable.foreground;
-    Ok(BracketedObservation {
+    Ok(ObserveOutcome::Full(BracketedObservation {
         window,
         nodes: first.nodes,
         complete: first.complete,
         tree_at_ms,
         captured_at_ms: src.now_ms(),
         screenshot,
-    })
+    }))
+}
+
+/// Observe once: window metadata, tree, pause, image, tree.
+///
+/// Two window enumerations (one for the metadata the walk needs, one inside the
+/// image capture), two walks and one image. The image that is returned is
+/// bracketed by two equal walks at least [`OBSERVE_SETTLE_MS`] apart, so the
+/// bounds of every node describe the pixels that were taken. No image is taken
+/// that is not returned.
+pub fn observe_bracketed<S: CaptureSource>(
+    src: &mut S,
+    expected_identity: &str,
+) -> Result<BracketedObservation> {
+    match observe_with_delta(src, expected_identity, None, true)? {
+        ObserveOutcome::Full(observed) => Ok(observed),
+        ObserveOutcome::Unchanged { .. } => unreachable!("force_full always returns Full"),
+    }
 }
 
 /// How long and how often attach re-reads the tree before it calls the target
@@ -432,5 +497,72 @@ mod tests {
         let ready = settle_attach(&mut src, &window(), POLICY, false).unwrap();
         assert!(!ready.complete, "completeness comes from the stable pair");
         assert_eq!(src.walks, 3);
+    }
+
+    #[test]
+    fn delta_observe_returns_unchanged_without_pause_or_image_when_fingerprint_matches() {
+        let initial = read(20);
+        let fp = state_fingerprint(&initial.nodes).unwrap();
+        let prev = PreviousObservation {
+            observation_id: "obs-1".into(),
+            fingerprint: fp.clone(),
+            complete: true,
+            window_bounds: window().bounds,
+            window_scale: window().scale,
+        };
+        let mut src = Fake::new(vec![initial]);
+        let outcome = observe_with_delta(&mut src, "7:1:2:/x", Some(&prev), false).unwrap();
+        match outcome {
+            ObserveOutcome::Unchanged {
+                observation_id,
+                fingerprint,
+                ..
+            } => {
+                assert_eq!(observation_id, "obs-1");
+                assert_eq!(fingerprint, fp);
+            }
+            ObserveOutcome::Full(_) => panic!("expected Unchanged delta ack"),
+        }
+        assert_eq!(src.log, ["window", "tree"]);
+        assert_eq!(src.pauses, Vec::<u64>::new(), "must not sleep settle pause");
+        assert_eq!(src.images, 0, "must not encode a duplicate PNG");
+        assert_eq!(src.walks, 1, "only one batched tree walk");
+    }
+
+    #[test]
+    fn delta_observe_runs_full_bracketed_flow_when_tree_changes_or_force_full() {
+        let prev = PreviousObservation {
+            observation_id: "obs-1".into(),
+            fingerprint: state_fingerprint(&nodes(19)).unwrap(),
+            complete: true,
+            window_bounds: window().bounds,
+            window_scale: window().scale,
+        };
+        // Tree changed from 19 to 20 nodes -> must run full bracketed capture.
+        let mut src = Fake::new(vec![read(20)]);
+        let outcome = observe_with_delta(&mut src, "7:1:2:/x", Some(&prev), false).unwrap();
+        assert!(matches!(outcome, ObserveOutcome::Full(_)));
+        assert_eq!(src.log, ["window", "tree", "pause:150", "image", "tree"]);
+
+        // Tree unchanged, but force_full = true -> must run full bracketed capture.
+        let prev_same = PreviousObservation {
+            observation_id: "obs-2".into(),
+            fingerprint: state_fingerprint(&nodes(20)).unwrap(),
+            complete: true,
+            window_bounds: window().bounds,
+            window_scale: window().scale,
+        };
+        let mut src = Fake::new(vec![read(20)]);
+        let outcome = observe_with_delta(&mut src, "7:1:2:/x", Some(&prev_same), true).unwrap();
+        assert!(matches!(outcome, ObserveOutcome::Full(_)));
+        assert_eq!(src.log, ["window", "tree", "pause:150", "image", "tree"]);
+
+        // Window moved -> must run full bracketed capture even with same nodes.
+        let mut prev_moved = prev_same;
+        prev_moved.window_bounds.x += 5.0;
+        let mut src = Fake::new(vec![read(20)]);
+        let outcome = observe_with_delta(&mut src, "7:1:2:/x", Some(&prev_moved), false).unwrap();
+        assert!(matches!(outcome, ObserveOutcome::Full(_)));
+        assert_eq!(src.images, 1);
     }
 }

@@ -1,10 +1,12 @@
 //! Versioned native desktop contracts. Platform handles never cross this boundary.
 mod capture_flow;
+mod ocr;
 mod visual;
 pub use capture_flow::{
-    BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
-    observe_bracketed, settle_attach,
+    BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, ObserveOutcome, PreviousObservation,
+    SettlePolicy, TreeRead, observe_bracketed, observe_with_delta, settle_attach,
 };
+pub use ocr::{NullOcrProvider, OcrProvider, OcrTextSpan, extract_ocr_fallback};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -263,6 +265,24 @@ pub struct Observation {
     pub truncated_reason: Option<String>,
 }
 
+/// Delta acknowledgment returned when `observe` runs in delta mode and the
+/// batched accessibility tree fingerprint and window geometry match the prior
+/// observation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObserveDelta {
+    pub unchanged: bool,
+    pub observation_id: String,
+    pub epoch: u64,
+    pub tree_at_ms: u64,
+    pub window: Window,
+    pub fingerprint: String,
+    /// Private helper/broker admission state; removed from public responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_stamp: Option<InputStamp>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pointer_motion: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Selector {
@@ -513,6 +533,16 @@ pub struct WorkerRequest {
     pub expected_nodes: Option<Vec<Node>>,
     #[serde(default)]
     pub expected_input: Option<InputStamp>,
+    #[serde(default)]
+    pub delta: bool,
+    #[serde(default)]
+    pub force_full: bool,
+    #[serde(default)]
+    pub previous_observation_id: Option<String>,
+    #[serde(default)]
+    pub previous_state: Option<String>,
+    #[serde(default)]
+    pub previous_complete: Option<bool>,
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {

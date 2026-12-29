@@ -1,4 +1,10 @@
-//! Linux execution is explicitly X11 + AT-SPI; Wayland sessions fail closed.
+//! Linux execution supports X11 + AT-SPI and Wayland via XDG Desktop Portal
+//! (`ScreenCast` + `RemoteDesktop`) + AT-SPI, failing closed with explicit
+//! error codes whenever portal services or permissions are unavailable/denied.
+use crate::policy::{
+    SessionKind, check_window_occlusion, current_session_kind, should_read_linux_value,
+};
+use crate::wayland::{WaylandPortal, discover_atspi_windows, probe_portals};
 use atspi::{
     AccessibilityConnection, CoordType, Interface, ObjectRefOwned, Role, State,
     proxy::{
@@ -10,13 +16,21 @@ use atspi::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, MAX_TEXT_BYTES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget,
-    Result, Screenshot, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, err,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    MAX_NODES, MAX_TEXT_BYTES, Node, OBSERVE_SETTLE_MS, Observation, ObserveDelta, Receipt,
+    ResolvedTarget, Result, Screenshot, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    bounded_text, err, now_ms, revalidate_visual, same_target, state_difference, state_fingerprint,
+    validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
-use std::{collections::HashSet, io::Cursor, time::Duration};
+use std::{
+    collections::HashSet,
+    future::Future,
+    io::Cursor,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -222,6 +236,7 @@ impl Display {
                 "Cannot establish window stacking order",
             )
         })?;
+        let mut above_bounds = Vec::new();
         for id in &children[position + 1..] {
             let attrs = self
                 .connection
@@ -244,12 +259,7 @@ impl Display {
                 width: f64::from(geometry.width),
                 height: f64::from(geometry.height),
             };
-            let a = window.bounds;
-            if a.x < b.x + b.width
-                && b.x < a.x + a.width
-                && a.y < b.y + b.height
-                && b.y < a.y + a.height
-            {
+            if check_window_occlusion(window.bounds, &[b]).is_err() {
                 #[cfg(test)]
                 eprintln!(
                     "occlusion_diagnostic={}",
@@ -260,8 +270,9 @@ impl Display {
                     "X11 cannot prove a clean window capture while another window overlaps it",
                 ));
             }
+            above_bounds.push(b);
         }
-        Ok(())
+        check_window_occlusion(window.bounds, &above_bounds)
     }
     fn capture(&self, window: &Window) -> Result<Screenshot> {
         self.unobscured(window)?;
@@ -604,20 +615,73 @@ async fn root(
     }
     Ok(candidates.remove(0))
 }
-async fn describe(
+/// Polls two futures concurrently without requiring extra Cargo dependencies.
+async fn join2<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output, F2::Output) {
+    let mut f1 = Box::pin(f1);
+    let mut f2 = Box::pin(f2);
+    let mut o1 = None;
+    let mut o2 = None;
+    std::future::poll_fn(|cx: &mut Context<'_>| {
+        if o1.is_none()
+            && let Poll::Ready(v) = Pin::as_mut(&mut f1).poll(cx)
+        {
+            o1 = Some(v);
+        }
+        if o2.is_none()
+            && let Poll::Ready(v) = Pin::as_mut(&mut f2).poll(cx)
+        {
+            o2 = Some(v);
+        }
+        if o1.is_some() && o2.is_some() {
+            Poll::Ready((o1.take().unwrap(), o2.take().unwrap()))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Polls three futures concurrently so optional AT-SPI interface fetches
+/// (`Action`, `Text`, `Component`) pipeline over the same D-Bus socket.
+async fn join3<F1: Future, F2: Future, F3: Future>(
+    f1: F1,
+    f2: F2,
+    f3: F3,
+) -> (F1::Output, F2::Output, F3::Output) {
+    let ((a, b), c) = join2(join2(f1, f2), f3).await;
+    (a, b, c)
+}
+
+/// Describes one AT-SPI node and fetches its children in a single pipelined
+/// batch over one `AccessibleProxy` instance (avoiding redundant proxy creation
+/// and sequential D-Bus round-trips). `Role::PasswordText` is checked before
+/// any `Text::GetText` call so password values are never read.
+async fn describe_with_children(
     connection: &AccessibilityConnection,
     object: &ObjectRefOwned,
     path: Vec<u32>,
     id: String,
     parent: Option<String>,
-) -> Result<Node> {
+) -> Result<(Node, Vec<ObjectRefOwned>)> {
     let proxy = object
         .as_accessible_proxy(connection.connection())
         .await
         .map_err(native)?;
-    let role = proxy.get_role().await.map_err(native)?;
-    let state = proxy.get_state().await.map_err(native)?;
-    let interfaces = proxy.get_interfaces().await.map_err(native)?;
+    // Pipeline all six core Accessible calls concurrently on the same proxy.
+    let ((role, state, interfaces), (raw_name, raw_id, children)) = join2(
+        join3(proxy.get_role(), proxy.get_state(), proxy.get_interfaces()),
+        join3(proxy.name(), proxy.accessible_id(), proxy.get_children()),
+    )
+    .await;
+    let role = role.map_err(native)?;
+    let state = state.map_err(native)?;
+    let interfaces = interfaces.map_err(native)?;
+    let name = bounded_text(raw_name.map_err(native)?)?;
+    let identifier = bounded_text(raw_id.map_err(native)?)?;
+    let children = children.map_err(native)?;
+    if children.len() > MAX_NODES {
+        return Err(err("node_limit", "Child array exceeds limit"));
+    }
     let role_name = match role {
         Role::Button => "button",
         Role::Entry | Role::Text | Role::PasswordText => "text_field",
@@ -631,71 +695,90 @@ async fn describe(
         Role::TableRow => "row",
         _ => "group",
     };
-    let name = bounded_text(proxy.name().await.map_err(native)?)?;
-    let identifier = bounded_text(proxy.accessible_id().await.map_err(native)?)?;
     // AccessKit currently exposes Editable + Text without EditableText. Such
     // controls require the separately fenced physical keyboard path below.
     let editable = state.contains(State::Editable)
         && (interfaces.contains(Interface::EditableText) || interfaces.contains(Interface::Text));
-    let mut actions = Vec::new();
-    if interfaces.contains(Interface::Action) {
-        let advertised = action_proxy(connection, object)
-            .await?
-            .get_actions()
-            .await
-            .map_err(native)?;
-        if advertised
-            .iter()
-            .any(|a| ["click", "press", "activate"].contains(&a.name.as_str()))
-        {
-            actions.push("press".into());
-        }
-    }
-    if editable {
-        actions.extend(["set_value".into(), "type_text".into()]);
-    }
-    let value = if interfaces.contains(Interface::Text) && role != Role::PasswordText {
-        let text = text_proxy(connection, object).await?;
-        let count = text.character_count().await.map_err(native)?;
-        if count > MAX_TEXT_BYTES as i32 {
-            return Err(err("attribute_limit", "Text exceeds character limit"));
-        }
-        Some(bounded_text(
-            text.get_text(0, count).await.map_err(native)?,
-        )?)
-    } else {
-        None
-    };
-    let bounds = if interfaces.contains(Interface::Component) {
-        Some(extents(connection, object).await?)
-    } else {
-        None
-    };
-    Ok(Node {
+
+    let read_value = should_read_linux_value(
+        role == Role::PasswordText,
+        interfaces.contains(Interface::Text),
+    );
+    let has_action = interfaces.contains(Interface::Action);
+    let has_component = interfaces.contains(Interface::Component);
+
+    // Pipeline optional interface fetches concurrently; never invoke TextProxy
+    // when Role::PasswordText is set.
+    let (actions_res, value_res, bounds_res) = join3(
+        async {
+            let mut actions = Vec::new();
+            if has_action {
+                let advertised = action_proxy(connection, object)
+                    .await?
+                    .get_actions()
+                    .await
+                    .map_err(native)?;
+                if advertised
+                    .iter()
+                    .any(|a| ["click", "press", "activate"].contains(&a.name.as_str()))
+                {
+                    actions.push("press".into());
+                }
+            }
+            if editable {
+                actions.extend(["set_value".into(), "type_text".into()]);
+            }
+            Ok::<Vec<String>, DesktopError>(actions)
+        },
+        async {
+            if read_value {
+                let text = text_proxy(connection, object).await?;
+                let count = text.character_count().await.map_err(native)?;
+                if count > MAX_TEXT_BYTES as i32 {
+                    return Err(err("attribute_limit", "Text exceeds character limit"));
+                }
+                Ok::<Option<String>, DesktopError>(Some(bounded_text(
+                    text.get_text(0, count).await.map_err(native)?,
+                )?))
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if has_component {
+                Ok::<Option<Bounds>, DesktopError>(Some(extents(connection, object).await?))
+            } else {
+                Ok(None)
+            }
+        },
+    )
+    .await;
+
+    let node = Node {
         id,
         role: role_name.into(),
         name,
-        value,
+        value: value_res?,
         identifier: if identifier.is_empty() {
             None
         } else {
             Some(identifier)
         },
         parent,
-        bounds,
+        bounds: bounds_res?,
         enabled: state.contains(State::Enabled) && state.contains(State::Sensitive),
         editable,
-        actions,
+        actions: actions_res?,
         native_path: path,
-    })
+    };
+    Ok((node, children))
 }
-async fn tree(
-    display: &Display,
+
+async fn tree_from_root(
     connection: &AccessibilityConnection,
-    window: &Window,
+    root_obj: ObjectRefOwned,
 ) -> Result<(Vec<Node>, Vec<ObjectRefOwned>, bool)> {
-    let root = root(display, connection, window).await?;
-    let mut stack = vec![(root, Vec::<u32>::new(), None)];
+    let mut stack = vec![(root_obj, Vec::<u32>::new(), None)];
     let mut nodes = Vec::new();
     let mut objects = Vec::new();
     let mut seen = HashSet::new();
@@ -716,15 +799,9 @@ async fn tree(
             ));
         }
         let id = format!("n{}", nodes.len());
-        nodes.push(describe(connection, &object, path.clone(), id.clone(), parent).await?);
-        let proxy = object
-            .as_accessible_proxy(connection.connection())
-            .await
-            .map_err(native)?;
-        let children = proxy.get_children().await.map_err(native)?;
-        if children.len() > MAX_NODES {
-            return Err(err("node_limit", "Child array exceeds limit"));
-        }
+        let (node, children) =
+            describe_with_children(connection, &object, path.clone(), id.clone(), parent).await?;
+        nodes.push(node);
         for (index, child) in children.into_iter().enumerate().rev() {
             let mut next = path.clone();
             next.push(index as u32);
@@ -733,6 +810,15 @@ async fn tree(
         objects.push(object);
     }
     Ok((nodes, objects, complete))
+}
+
+async fn tree(
+    display: &Display,
+    connection: &AccessibilityConnection,
+    window: &Window,
+) -> Result<(Vec<Node>, Vec<ObjectRefOwned>, bool)> {
+    let root_obj = root(display, connection, window).await?;
+    tree_from_root(connection, root_obj).await
 }
 async fn act(
     display: &Display,
@@ -1139,7 +1225,395 @@ async fn act_visual(
         pointer_motion: false,
     })
 }
+fn delta_unchanged(
+    request: &WorkerRequest,
+    expected: &Window,
+    window: &Window,
+    nodes: &[Node],
+    complete: bool,
+    tree_at_ms: u64,
+) -> Result<Option<ObserveDelta>> {
+    if !request.delta || request.force_full {
+        return Ok(None);
+    }
+    let (Some(prev_fp), Some(prev_id)) = (
+        request.previous_state.as_deref(),
+        request.previous_observation_id.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    if request.previous_complete.is_some_and(|c| c != complete)
+        || window.process_identity != expected.process_identity
+        || !window.bounds.near(expected.bounds, 0.0)
+        || window.scale != expected.scale
+    {
+        return Ok(None);
+    }
+    let current_fp = state_fingerprint(nodes)?;
+    if current_fp == prev_fp {
+        return Ok(Some(ObserveDelta {
+            unchanged: true,
+            observation_id: prev_id.to_owned(),
+            epoch: 0,
+            tree_at_ms,
+            window: window.clone(),
+            fingerprint: current_fp,
+            input_stamp: None,
+            pointer_motion: false,
+        }));
+    }
+    Ok(None)
+}
+
+async fn execute_wayland_async(request: WorkerRequest) -> Result<Value> {
+    if request.op == "probe" {
+        let portal = probe_portals().await;
+        let a11y = atspi::connection::read_session_accessibility().await;
+        let screen_reader = screen_reader_enabled().await;
+        return Ok(json!({
+            "protocol_version": 1,
+            "platform": "linux",
+            "architecture": std::env::consts::ARCH,
+            "session": "wayland",
+            "external_input": {
+                "implementation": "xdg_desktop_portal_remote_desktop",
+                "continuous": false,
+                "state": if portal.remote_desktop_available { "available" } else { "unavailable" },
+                "qualification": "not_tested"
+            },
+            "screen_capture": {
+                "backend": "xdg_desktop_portal_screencast",
+                "scope": "portal_window",
+                "state": if portal.screencast_available { "available" } else { "unavailable" },
+                "detail": portal.detail
+            },
+            "accessibility": {
+                "backend": "atspi",
+                "state": match a11y { Ok(true) => "enabled", Ok(false) => "disabled", Err(_) => "unavailable" },
+                "screen_reader_enabled": screen_reader.as_ref().ok(),
+                "accesskit_activation": match screen_reader { Ok(true) => "enabled", Ok(false) => "inactive", Err(_) => "unavailable" }
+            },
+            "qualification": "not_tested"
+        }));
+    }
+    if !atspi::connection::read_session_accessibility()
+        .await
+        .map_err(native)?
+    {
+        return Err(err(
+            "accessibility_disabled",
+            "AT-SPI accessibility is not enabled in this Wayland session",
+        ));
+    }
+    let connection = AccessibilityConnection::new().await.map_err(native)?;
+    match request.op.as_str() {
+        "attach" => {
+            let payload = request
+                .attach
+                .ok_or_else(|| err("invalid_request", "Attach required"))?;
+            let windows =
+                discover_atspi_windows(&connection, payload.pid, process_identity).await?;
+            let selected = if let Some(id) = payload.window_id {
+                windows
+                    .into_iter()
+                    .find(|(w, _)| w.window_id == id)
+                    .ok_or_else(|| err("window_missing", "Wayland AT-SPI window not found"))?
+            } else if windows.len() == 1 {
+                windows.into_iter().next().unwrap()
+            } else {
+                return Err(err(
+                    if windows.is_empty() {
+                        "window_missing"
+                    } else {
+                        "window_ambiguous"
+                    },
+                    "Attach requires one exact visible application window",
+                ));
+            };
+            let (mut window, obj) = selected;
+            if payload.focus {
+                let _ = component(&connection, &obj).await?.grab_focus().await;
+                window.foreground = true;
+            }
+            serde_json::to_value(window).map_err(native)
+        }
+        "focus" => {
+            let expected = request
+                .window
+                .ok_or_else(|| err("invalid_request", "Window required"))?;
+            let windows =
+                discover_atspi_windows(&connection, expected.pid, process_identity).await?;
+            let (mut window, obj) = windows
+                .into_iter()
+                .find(|(w, _)| w.window_id == expected.window_id)
+                .ok_or_else(|| err("window_missing", "Wayland AT-SPI window not found"))?;
+            if window.process_identity != expected.process_identity {
+                return Err(err(
+                    "process_changed",
+                    "Application process identity changed",
+                ));
+            }
+            if !component(&connection, &obj)
+                .await?
+                .grab_focus()
+                .await
+                .map_err(native)?
+            {
+                return Err(err(
+                    "foreground_denied",
+                    "Wayland AT-SPI window refused focus",
+                ));
+            }
+            window.foreground = true;
+            serde_json::to_value(window).map_err(native)
+        }
+        "observe" => {
+            let expected = request
+                .window
+                .clone()
+                .ok_or_else(|| err("invalid_request", "Window required"))?;
+            let windows =
+                discover_atspi_windows(&connection, expected.pid, process_identity).await?;
+            let (window, root_obj) = windows
+                .into_iter()
+                .find(|(w, _)| w.window_id == expected.window_id)
+                .ok_or_else(|| err("window_missing", "Wayland AT-SPI window not found"))?;
+            if window.process_identity != expected.process_identity {
+                return Err(err(
+                    "process_changed",
+                    "Application process identity changed",
+                ));
+            }
+            let tree_at_ms = now_ms();
+            let (nodes, _, complete) = tree_from_root(&connection, root_obj).await?;
+            if let Some(delta) =
+                delta_unchanged(&request, &expected, &window, &nodes, complete, tree_at_ms)?
+            {
+                return serde_json::to_value(delta).map_err(native);
+            }
+            tokio::time::sleep(Duration::from_millis(OBSERVE_SETTLE_MS)).await;
+            let portal = WaylandPortal::connect().await?;
+            let screenshot = portal.capture_window(&window).await?;
+            let after_windows =
+                discover_atspi_windows(&connection, expected.pid, process_identity).await?;
+            let (after, after_root) = after_windows
+                .into_iter()
+                .find(|(w, _)| w.window_id == expected.window_id)
+                .ok_or_else(|| err("observation_inconsistent", "Wayland window disappeared"))?;
+            if after.process_identity != window.process_identity
+                || !after.bounds.near(window.bounds, 0.0)
+            {
+                return Err(err(
+                    "observation_inconsistent",
+                    "Window geometry changed between accessibility and portal capture",
+                ));
+            }
+            let (stable_nodes, _, stable_complete) =
+                tree_from_root(&connection, after_root).await?;
+            if complete != stable_complete
+                || state_fingerprint(&nodes)? != state_fingerprint(&stable_nodes)?
+            {
+                return Err(err(
+                    "observation_inconsistent",
+                    format!(
+                        "Accessibility state changed between two scoped captures: {}",
+                        state_difference(&nodes, &stable_nodes)
+                    ),
+                ));
+            }
+            serde_json::to_value(Observation {
+                input_stamp: None,
+                pointer_motion: false,
+                observation_id: String::new(),
+                epoch: 0,
+                captured_at_ms: now_ms(),
+                tree_at_ms,
+                window: after,
+                nodes,
+                screenshot,
+                complete,
+                truncated_reason: if complete {
+                    None
+                } else {
+                    Some("node_or_depth_limit".into())
+                },
+            })
+            .map_err(native)
+        }
+        "act" => {
+            let expected = request
+                .window
+                .ok_or_else(|| err("invalid_request", "Window required"))?;
+            let action = request
+                .action
+                .ok_or_else(|| err("invalid_request", "Action required"))?;
+            let target = request
+                .target
+                .ok_or_else(|| err("invalid_request", "Target required"))?;
+            let expected_nodes = request
+                .expected_nodes
+                .ok_or_else(|| err("invalid_request", "Expected nodes required"))?;
+            let expected_state = request
+                .expected_state
+                .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
+            action.validate()?;
+            let windows =
+                discover_atspi_windows(&connection, expected.pid, process_identity).await?;
+            let (fresh, root_obj) = windows
+                .into_iter()
+                .find(|(w, _)| w.window_id == expected.window_id)
+                .ok_or_else(|| err("window_missing", "Wayland AT-SPI window not found"))?;
+            if fresh.process_identity != expected.process_identity
+                || !fresh.bounds.near(expected.bounds, 1.0)
+            {
+                return Err(err("window_changed", "Window changed; observe again"));
+            }
+            let (nodes, objects, complete) = tree_from_root(&connection, root_obj).await?;
+            if !complete {
+                return Err(err(
+                    "tree_incomplete",
+                    "Cannot act using an incomplete tree",
+                ));
+            }
+            validate_state(&expected_nodes, &nodes, &expected_state)?;
+            let dispatched_at_ms = now_ms();
+            match target {
+                ResolvedTarget::Semantic { node } => {
+                    let index = nodes
+                        .iter()
+                        .position(|n| n.native_path == node.native_path)
+                        .ok_or_else(|| err("target_missing", "Target path disappeared"))?;
+                    if !same_target(&node, &nodes[index]) {
+                        return Err(err("target_changed", "Target identity or geometry changed"));
+                    }
+                    let object = &objects[index];
+                    match action.kind {
+                        ActionKind::Press => {
+                            let proxy = action_proxy(&connection, object).await?;
+                            let actions = proxy.get_actions().await.map_err(native)?;
+                            let indices: Vec<_> = actions
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, a)| {
+                                    ["click", "press", "activate"].contains(&a.name.as_str())
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+                            if indices.len() != 1 {
+                                return Err(err(
+                                    "action_ambiguous",
+                                    "Target requires one exact activation action",
+                                ));
+                            }
+                            if !proxy
+                                .do_action(indices[0] as i32)
+                                .await
+                                .map_err(|e| native(e).uncertain())?
+                            {
+                                return Err(
+                                    err("action_failed", "AT-SPI rejected activation").uncertain()
+                                );
+                            }
+                        }
+                        ActionKind::SetValue => {
+                            if !nodes[index].editable {
+                                return Err(err("not_editable", "Target is not editable"));
+                            }
+                            let text = action
+                                .text
+                                .as_deref()
+                                .ok_or_else(|| err("invalid_action", "Text required"))?;
+                            if !editable_proxy(&connection, object)
+                                .await?
+                                .set_text_contents(text)
+                                .await
+                                .map_err(|e| native(e).uncertain())?
+                            {
+                                return Err(err(
+                                    "action_failed",
+                                    "AT-SPI rejected text replacement",
+                                )
+                                .uncertain());
+                            }
+                        }
+                        ActionKind::TypeText => {
+                            if !nodes[index].editable {
+                                return Err(err("not_editable", "Target is not editable"));
+                            }
+                            let text = action
+                                .text
+                                .as_deref()
+                                .ok_or_else(|| err("invalid_action", "Text required"))?;
+                            let caret = text_proxy(&connection, object)
+                                .await?
+                                .caret_offset()
+                                .await
+                                .map_err(native)?;
+                            if !editable_proxy(&connection, object)
+                                .await?
+                                .insert_text(caret, text, text.chars().count() as i32)
+                                .await
+                                .map_err(|e| native(e).uncertain())?
+                            {
+                                return Err(err("action_failed", "AT-SPI rejected text insertion")
+                                    .uncertain());
+                            }
+                        }
+                        ActionKind::Click | ActionKind::Scroll => {
+                            if !fresh.foreground {
+                                return Err(err(
+                                    "foreground_mismatch",
+                                    "Physical input requires the attached foreground window",
+                                ));
+                            }
+                            let b = node.bounds.ok_or_else(|| {
+                                err("geometry_unavailable", "Target has no bounds")
+                            })?;
+                            let x = action.x.unwrap_or(b.x + b.width / 2.0);
+                            let y = action.y.unwrap_or(b.y + b.height / 2.0);
+                            if !b.contains(x, y) || !fresh.bounds.contains(x, y) {
+                                return Err(err(
+                                    "outside_target",
+                                    "Input point is outside attached target",
+                                ));
+                            }
+                            let portal = WaylandPortal::connect().await?;
+                            portal
+                                .dispatch_pointer(
+                                    &fresh,
+                                    x,
+                                    y,
+                                    matches!(action.kind, ActionKind::Click),
+                                    action.scroll_y.unwrap_or(0),
+                                )
+                                .await?;
+                        }
+                    }
+                }
+                ResolvedTarget::Visual { .. } => {
+                    return Err(err(
+                        "portal_capture_unavailable",
+                        "Visual revalidation on Wayland requires an active ScreenCast frame stream",
+                    ));
+                }
+            }
+            serde_json::to_value(Receipt {
+                action_id: action.action_id,
+                delivery: Delivery::Sent,
+                dispatched_at_ms,
+                verified: false,
+                pointer_motion: false,
+            })
+            .map_err(native)
+        }
+        _ => Err(err("unknown_operation", "Unknown native helper operation")),
+    }
+}
+
 async fn execute_async(request: WorkerRequest) -> Result<Value> {
+    if current_session_kind() == SessionKind::Wayland {
+        return execute_wayland_async(request).await;
+    }
     if request.op == "probe" {
         let display = Display::new();
         let a11y = atspi::connection::read_session_accessibility().await;
@@ -1183,6 +1657,7 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
         "observe" => {
             let expected = request
                 .window
+                .clone()
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
             let mut window = display.window(u32::try_from(expected.window_id).map_err(native)?)?;
             if window.process_identity != expected.process_identity {
@@ -1193,6 +1668,11 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
             }
             let tree_at_ms = now_ms();
             let (nodes, _, complete) = tree(&display, &connection, &window).await?;
+            if let Some(delta) =
+                delta_unchanged(&request, &expected, &window, &nodes, complete, tree_at_ms)?
+            {
+                return serde_json::to_value(delta).map_err(native);
+            }
             tokio::time::sleep(Duration::from_millis(OBSERVE_SETTLE_MS)).await;
             let screenshot = display.capture(&window)?;
             let after = display.window(u32::try_from(window.window_id).map_err(native)?)?;
