@@ -435,11 +435,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			return previous, nil, err
 		}
 		s.Actions = 1
-		if step.Kind == "conclude" {
-			return finishConclude(p, s, step)
-		}
-		s.Phase = Observing
-		return s, []Command{command("observe")}, nil
+		return enterStep(p, s, step, "")
 	case "resume":
 		if err := s.ValidateResume(p); err != nil {
 			return previous, nil, err
@@ -591,6 +587,29 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 	case "receipt":
 		if s.Phase != Acting || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("receipt does not match in-flight action")
+		}
+		if IsOffDesktopStepKind(step.Kind) {
+			switch event.Delivery {
+			case "sent":
+				if step.Output != "" {
+					if event.Observation.Value.Type != step.OutputType || event.Observation.Value.Validate() != nil {
+						return fail(s, FailureCheckpoint, "off-desktop output has wrong type")
+					}
+					if step.OutputType == "money" && event.Observation.Value.Currency != step.Currency {
+						return fail(s, FailureCheckpoint, "off-desktop currency differs")
+					}
+					s.Outputs[step.Output] = event.Observation.Value
+				}
+				return advance(p, s, step.Next, "")
+			case "not_sent":
+				return fail(s, knownFailure(event.FailureCode), "off-desktop step not dispatched: "+event.Reason)
+			case "unknown":
+				s.Phase = Unknown
+				s.settle("", event.Reason)
+				return s, nil, nil
+			default:
+				return previous, nil, errors.New("unsupported action disposition")
+			}
 		}
 		switch event.Delivery {
 		case "sent":
@@ -910,8 +929,22 @@ func advance(p *Program, s State, next, observed string) (State, []Command, erro
 		return fail(s, FailureActionLimit, "action limit exceeded")
 	}
 	step := p.spec.Steps[i]
+	return enterStep(p, s, step, observed)
+}
+
+func enterStep(p *Program, s State, step Step, observed string) (State, []Command, error) {
 	if step.Kind == "conclude" {
 		return finishConclude(p, s, step)
+	}
+	if IsOffDesktopStepKind(step.Kind) {
+		if step.Effect == "change" {
+			s.Phase = AwaitingApproval
+			s.Observation = Observation{ID: s.ActionID(p) + ":preflight", Complete: true}
+			return s, []Command{{Kind: "request_approval", ActionID: s.ActionID(p), Step: step, ObservationID: s.Observation.ID, Epoch: s.Epoch}}, nil
+		}
+		s.DispatchSeq++
+		s.Phase = Acting
+		return s, []Command{{Kind: "act", ActionID: s.ActionID(p), Step: step, Epoch: s.Epoch}}, nil
 	}
 	s.Phase = Observing
 	cmd := Command{Kind: "observe", ActionID: s.ActionID(p), Step: step, Selector: p.spec.Targets[step.Target].Clone(), Epoch: s.Epoch}

@@ -88,7 +88,13 @@ func ApplyOverlay(base Capability, o Overlay) (Capability, error) {
 	}
 	out := base
 	out.Parameters = append([]Parameter(nil), base.Parameters...)
-	out.Steps = append([]Step(nil), base.Steps...)
+	out.Steps = cloneSteps(base.Steps)
+	if len(base.Tiers) > 0 {
+		out.Tiers = make([]ExecutionTier, len(base.Tiers))
+		for i, t := range base.Tiers {
+			out.Tiers[i] = t.Clone()
+		}
+	}
 	out.Outputs = append([]OutputDecl(nil), base.Outputs...)
 	out.Outcomes = make([]OutcomeDef, len(base.Outcomes))
 	for i, oc := range base.Outcomes {
