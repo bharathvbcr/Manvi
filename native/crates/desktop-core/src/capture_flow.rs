@@ -111,18 +111,25 @@ pub fn observe_bracketed<S: CaptureSource>(
 pub struct SettlePolicy {
     pub interval_ms: u64,
     pub deadline_ms: u64,
+    /// Number of consecutive equal intervals required before declaring the tree
+    /// settled. Values of 0 or 1 require a single matching interval (two equal
+    /// walks); 2 requires two consecutive matching intervals (three equal walks).
+    pub stable_intervals: usize,
 }
 
-/// Attach readiness: the target's tree is read until two reads
-/// [`SettlePolicy::interval_ms`] apart are equal (same completeness, same state
-/// fingerprint), and that stable read is returned. Tree walks only: no window
-/// enumeration, no image. A tree that is still changing when
-/// [`SettlePolicy::deadline_ms`] passes is reported as `accessibility_pending`
-/// (undelivered, so the host's bounded attach retry applies). Completeness is
-/// part of the comparison, not a precondition: two reads cut at the same node
-/// limit compare equal, and that stable read is returned with `complete` false. Every walk re-checks the process and window
+/// Attach readiness: the target's tree is read until
+/// [`SettlePolicy::stable_intervals`] (at least 1) consecutive intervals of
+/// [`SettlePolicy::interval_ms`] produce equal reads (same completeness, same
+/// state fingerprint), and that stable read is returned. When `focus_raised` is
+/// true, both reads in a matching interval must also report `foreground == true`
+/// so attach does not return while post-focus activation is still in flight.
+/// Tree walks only: no window enumeration, no image. A tree that is still
+/// changing when [`SettlePolicy::deadline_ms`] passes is reported as
+/// `accessibility_pending` (undelivered, so the host's bounded attach retry
+/// applies). Completeness is part of the comparison, not a precondition: two
+/// reads cut at the same node limit compare equal, and that stable read is
+/// returned with `complete` false. Every walk re-checks the process and window
 /// identity, so a window that changed identity fails instead of settling.
-/// `focus_raised` only words the refusal; it does not change the reads.
 pub fn settle_attach<S: CaptureSource>(
     src: &mut S,
     window: &Window,
@@ -130,12 +137,20 @@ pub fn settle_attach<S: CaptureSource>(
     focus_raised: bool,
 ) -> Result<TreeRead> {
     let started = src.now_ms();
+    let required = policy.stable_intervals.max(1);
+    let mut consecutive_matches = 0usize;
     let mut previous = src.tree(window)?;
     loop {
         src.pause_ms(policy.interval_ms);
         let current = src.tree(window)?;
-        if same_tree(&previous, &current)? {
-            return Ok(current);
+        let focus_ready = !focus_raised || (previous.foreground && current.foreground);
+        if focus_ready && same_tree(&previous, &current)? {
+            consecutive_matches += 1;
+            if consecutive_matches >= required {
+                return Ok(current);
+            }
+        } else {
+            consecutive_matches = 0;
         }
         // The deadline is checked only after a comparison. A tree whose walk
         // alone takes longer than the deadline is stable, not unsettled, and
@@ -320,6 +335,7 @@ mod tests {
     const POLICY: SettlePolicy = SettlePolicy {
         interval_ms: 150,
         deadline_ms: 3_000,
+        stable_intervals: 1,
     };
 
     #[test]
@@ -432,5 +448,38 @@ mod tests {
         let ready = settle_attach(&mut src, &window(), POLICY, false).unwrap();
         assert!(!ready.complete, "completeness comes from the stable pair");
         assert_eq!(src.walks, 3);
+    }
+
+    #[test]
+    fn attach_requires_consecutive_stable_intervals_and_resets_on_late_mutation() {
+        let strict = SettlePolicy {
+            interval_ms: 200,
+            deadline_ms: 4_000,
+            stable_intervals: 2,
+        };
+        // Two identical pre-mutation reads followed by the post-launch AX
+        // mutation: a single-interval policy would have returned early at 19
+        // nodes, whereas stable_intervals=2 waits for three consecutive 20s.
+        let mut src = Fake::new(vec![read(19), read(19), read(20), read(20), read(20)]);
+        let ready = settle_attach(&mut src, &window(), strict, false).unwrap();
+        assert_eq!(ready.nodes.len(), 20);
+        assert_eq!(src.walks, 5);
+        assert_eq!(src.pauses, vec![200, 200, 200, 200]);
+    }
+
+    #[test]
+    fn attach_after_focus_waits_for_foreground_before_settling() {
+        let strict = SettlePolicy {
+            interval_ms: 200,
+            deadline_ms: 4_000,
+            stable_intervals: 2,
+        };
+        let mut bg = read(20);
+        bg.foreground = false;
+        let fg = read(20);
+        let mut src = Fake::new(vec![bg.clone(), bg, fg.clone(), fg.clone(), fg]);
+        let ready = settle_attach(&mut src, &window(), strict, true).unwrap();
+        assert!(ready.foreground, "settled read must be foreground");
+        assert_eq!(src.walks, 5);
     }
 }

@@ -629,15 +629,18 @@ impl CaptureSource for LiveSource {
     }
 }
 
-/// Attach waits for the target's tree to hold still: two walks 150 ms apart
-/// must be equal. An attempt can run past three seconds (the deadline is checked
+/// Attach waits for the target's tree to hold still across two consecutive
+/// 200 ms intervals (three equal walks, strictly wider than OBSERVE_SETTLE_MS)
+/// so post-launch and post-focus AX mutations finish before the first
+/// observation. An attempt can run past four seconds (the deadline is checked
 /// after a pause and a walk) and the broker allows its helper twelve. The host
 /// (computer.AttachFocusedReady) starts attempts for ten seconds, retrying
 /// `accessibility_pending`, and lets the attempt in flight at that point finish,
 /// so a slow attempt ends as an answer rather than a cancelled attach.
 const ATTACH_SETTLE: SettlePolicy = SettlePolicy {
-    interval_ms: 150,
-    deadline_ms: 3_000,
+    interval_ms: 200,
+    deadline_ms: 4_000,
+    stable_intervals: 2,
 };
 
 fn current_window(expected: &Window) -> Result<Window> {
