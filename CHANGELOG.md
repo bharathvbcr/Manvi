@@ -137,6 +137,9 @@ under **Unreleased** in the same commit as the code.
   - Migration: Hosts that verify the attestation in their own code: include `review_kind`, `prior_record_signature`, `chain_depth` and `carried_findings` in the signed bytes when they are present.
   - Migration: Hosts that treat every attestation with `incremental_from_sha` as partial: one that also has `chain_depth` rests on the signed review of that commit. Treating it as partial stays safe.
   - Migration: Hosts that send `prior_review`: send the three parts as the earlier result gave them, from the same Manvi version. A member this version does not know is a bad request, as for any other parameter.
+- [waylode, jarvis, cli, serve] The DevCouncil pin moves to `14a8fe710f90`: a DevMap store now refuses readers older than schema 48, and DevMap resolution is at epoch 51. The command gate asks for approval of `gh pr ready` as it does for `gh pr merge`. While a worktree record of the repository cannot be read, a helper program is taken only from a place the user cannot change. Its `devmap` no longer keeps wrong call edges, or loses right ones, after some small edits, and no longer links a Go import of an outside package to a folder of the same name.
+  - Migration: Reinstall `devmap` and the other DevCouncil tools from the pinned commit, then rebuild each repository index with `devmap build --manifest`.
+  - Migration: If helper programs are refused because the repository's worktrees could not be read, restore the record or run `git worktree repair`.
 - [waylode, serve] `work.review.pr` results gain two optional fields, `budget.cache_read_tokens` and `budget.cache_write_tokens`. Both are absent when zero.
   - Migration: No action is needed to keep working: a host that ignores unknown fields reads the result as before. Regenerate types from `contracts/serve.ops.schema.json` to show prompt cache use.
 

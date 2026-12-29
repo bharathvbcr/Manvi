@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -57,15 +58,27 @@ func TestUnreadableWorktreeRecordIsNamed(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "worktrees could not be read") {
 		t.Errorf("find: %v", err)
 	}
-	// One in a folder that is in no checkout is certainly outside, records or
-	// not: it is taken, and the one in the checkout ahead of it never is.
+	// While a record cannot be read, only a program the user can change neither
+	// itself nor through a folder on the way to it is taken. A folder of the
+	// user's own is not one, though it is in no checkout.
 	outside := hp.NewStandIn(t, t.TempDir(), "gh")
 	hp.SetPath(t, inCheckout.Dir, outside.Dir)
-	program, err := hostprogram.Find(context.Background(), "gh", root)
-	if err != nil || program.Path != filepath.Join(outside.Dir, "gh") {
-		t.Errorf("find with one outside: %q, %v", program.Path, err)
+	_, err = hostprogram.Find(context.Background(), "gh", root)
+	if err == nil || !strings.Contains(err.Error(), "worktrees could not be read") {
+		t.Errorf("find with one of the user's outside: %v", err)
 	}
 	inCheckout.Untouched(t)
+	outside.Untouched(t)
+	// The system's is such a program. Windows does not ask who can change one,
+	// and the superuser can change every file.
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		hp.SetPath(t, inCheckout.Dir, "/usr/bin")
+		program, err := hostprogram.Find(context.Background(), "env", root)
+		if err != nil || program.Path != "/usr/bin/env" {
+			t.Errorf("find the system's: %q, %v", program.Path, err)
+		}
+		inCheckout.Untouched(t)
+	}
 }
 
 func TestHostProgramsAreJudgedByEachRepository(t *testing.T) {
