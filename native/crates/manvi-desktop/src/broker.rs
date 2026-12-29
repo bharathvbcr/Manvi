@@ -1280,6 +1280,9 @@ mod tests {
                 height: 100,
             },
             click: desktop_core::PixelPoint { x: 4, y: 4 },
+            scale_tolerance: 0.0,
+            max_channel_diff: 0,
+            min_similarity: 0.0,
         };
         // This policy fixture represents a matcher result already in the broker
         // cache. PNG decoding/uniqueness have separate core matcher regressions.

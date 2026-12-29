@@ -82,15 +82,25 @@ type Ref struct {
 // remain interchangeable for existing fixtures.
 type Target = Selector
 
+// BackendSelector is an extensible envelope for non-desktop selector backends
+// (such as future browser or DOM drivers).
+type BackendSelector struct {
+	Kind    string            `json:"kind"`
+	Locator string            `json:"locator,omitempty"`
+	Fields  map[string]string `json:"fields,omitempty"`
+}
+
 type Selector struct {
-	Visual     *VisualAnchor `json:"visual,omitempty"`
-	Role       string        `json:"role,omitempty"`
-	Name       string        `json:"name,omitempty"`
-	Identifier string        `json:"identifier,omitempty"`
-	Ancestor   string        `json:"ancestor,omitempty"`
-	Strategies []Selector    `json:"strategies,omitempty"`
-	Rationale  string        `json:"rationale,omitempty"`
-	Stability  string        `json:"stability,omitempty"`
+	Visual     *VisualAnchor    `json:"visual,omitempty"`
+	Role       string           `json:"role,omitempty"`
+	Name       string           `json:"name,omitempty"`
+	Identifier string           `json:"identifier,omitempty"`
+	Ancestor   string           `json:"ancestor,omitempty"`
+	NativePath []uint32         `json:"native_path,omitempty"`
+	Backend    *BackendSelector `json:"backend,omitempty"`
+	Strategies []Selector       `json:"strategies,omitempty"`
+	Rationale  string           `json:"rationale,omitempty"`
+	Stability  string           `json:"stability,omitempty"`
 }
 
 // Primary returns the first ladder rung, or the flat shorthand selector itself.
@@ -545,16 +555,16 @@ func selectorHasVisual(s Selector) bool {
 
 func validateTargetSelector(name string, s Selector) error {
 	if len(s.Strategies) > 0 {
-		if s.Role != "" || s.Name != "" || s.Identifier != "" || s.Ancestor != "" || s.Visual != nil {
+		if s.Role != "" || s.Name != "" || s.Identifier != "" || s.Ancestor != "" || s.Visual != nil || len(s.NativePath) > 0 || s.Backend != nil {
 			return fmt.Errorf("target %q mixes flat selector fields with strategies", name)
 		}
 		if s.Rationale == "" {
 			return fmt.Errorf("target %q strategies require rationale", name)
 		}
 		switch s.Stability {
-		case "semantic", "identifier", "visual":
+		case "semantic", "identifier", "visual", "structural":
 		default:
-			return fmt.Errorf("target %q stability must be semantic, identifier, or visual", name)
+			return fmt.Errorf("target %q stability must be semantic, identifier, structural, or visual", name)
 		}
 		hasVisual := false
 		hasSemantic := false
@@ -584,7 +594,7 @@ func validateTargetSelector(name string, s Selector) error {
 
 func validateFlatSelector(name string, s Selector) error {
 	if s.Visual != nil {
-		if s.Role != "" || s.Name != "" || s.Identifier != "" || s.Ancestor != "" {
+		if s.Role != "" || s.Name != "" || s.Identifier != "" || s.Ancestor != "" || len(s.NativePath) > 0 || s.Backend != nil {
 			return fmt.Errorf("target %q mixes visual and semantic selection", name)
 		}
 		if err := s.Visual.Validate(); err != nil {
@@ -592,8 +602,34 @@ func validateFlatSelector(name string, s Selector) error {
 		}
 		return nil
 	}
-	if (s.Name == "" && s.Identifier == "") || len(s.Name) > 512 || len(s.Identifier) > 512 || len(s.Ancestor) > 512 {
-		return fmt.Errorf("target %q needs a bounded name or identifier", name)
+	if len(s.NativePath) > 64 {
+		return fmt.Errorf("target %q native_path exceeds maximum depth", name)
+	}
+	if s.Backend != nil {
+		if err := validateBackendSelector(name, *s.Backend); err != nil {
+			return err
+		}
+	}
+	if (s.Name == "" && s.Identifier == "" && len(s.NativePath) == 0 && s.Backend == nil) || len(s.Name) > 512 || len(s.Identifier) > 512 || len(s.Ancestor) > 512 {
+		return fmt.Errorf("target %q needs a bounded name or identifier (or native_path/backend selector)", name)
+	}
+	return nil
+}
+
+func validateBackendSelector(name string, b BackendSelector) error {
+	if b.Kind == "" || len(b.Kind) > 64 || strings.ContainsRune(b.Kind, 0) {
+		return fmt.Errorf("target %q backend selector requires a bounded kind", name)
+	}
+	if len(b.Locator) > 512 || strings.ContainsRune(b.Locator, 0) {
+		return fmt.Errorf("target %q backend selector locator exceeds bounds", name)
+	}
+	if len(b.Fields) > 32 {
+		return fmt.Errorf("target %q backend selector has too many fields", name)
+	}
+	for k, v := range b.Fields {
+		if k == "" || len(k) > 128 || len(v) > 512 || strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) {
+			return fmt.Errorf("target %q backend selector field %q is invalid", name, k)
+		}
 	}
 	return nil
 }

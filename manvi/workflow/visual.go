@@ -21,17 +21,20 @@ type PixelPoint struct {
 	Y uint32 `json:"y"`
 }
 type VisualAnchor struct {
-	PNGBase64    string     `json:"png_base64"`
-	SHA256       string     `json:"sha256"`
-	Width        uint32     `json:"width"`
-	Height       uint32     `json:"height"`
-	FrameWidth   uint32     `json:"frame_width"`
-	FrameHeight  uint32     `json:"frame_height"`
-	WindowWidth  float64    `json:"window_width"`
-	WindowHeight float64    `json:"window_height"`
-	Scale        float64    `json:"scale"`
-	Search       PixelRect  `json:"search"`
-	Click        PixelPoint `json:"click"`
+	PNGBase64      string     `json:"png_base64"`
+	SHA256         string     `json:"sha256"`
+	Width          uint32     `json:"width"`
+	Height         uint32     `json:"height"`
+	FrameWidth     uint32     `json:"frame_width"`
+	FrameHeight    uint32     `json:"frame_height"`
+	WindowWidth    float64    `json:"window_width"`
+	WindowHeight   float64    `json:"window_height"`
+	Scale          float64    `json:"scale"`
+	Search         PixelRect  `json:"search"`
+	Click          PixelPoint `json:"click"`
+	ScaleTolerance float64    `json:"scale_tolerance,omitempty"`
+	MaxChannelDiff uint8      `json:"max_channel_diff,omitempty"`
+	MinSimilarity  float64    `json:"min_similarity,omitempty"`
 }
 type VisualBounds struct {
 	X      float64 `json:"x"`
@@ -54,6 +57,15 @@ func (a VisualAnchor) Validate() error {
 	positive := func(v float64) bool { return v > 0 && !math.IsNaN(v) && !math.IsInf(v, 0) }
 	if a.Width < 8 || a.Width > 128 || a.Height < 8 || a.Height > 128 || a.FrameWidth == 0 || a.FrameHeight == 0 || uint64(a.FrameWidth)*uint64(a.FrameHeight) > 8_000_000 || !positive(a.WindowWidth) || !positive(a.WindowHeight) || !positive(a.Scale) || a.Scale > 8 || !a.Search.Inside(a.FrameWidth, a.FrameHeight) || a.Search.Width < a.Width || a.Search.Height < a.Height || a.Click.X >= a.Width || a.Click.Y >= a.Height {
 		return errors.New("visual anchor geometry is invalid or exceeds limits")
+	}
+	if a.ScaleTolerance < 0 || a.ScaleTolerance > 2 || math.IsNaN(a.ScaleTolerance) || math.IsInf(a.ScaleTolerance, 0) {
+		return errors.New("visual scale_tolerance must be in [0, 2]")
+	}
+	if a.MaxChannelDiff > 64 {
+		return errors.New("visual max_channel_diff exceeds 64")
+	}
+	if a.MinSimilarity < 0 || a.MinSimilarity > 1 || math.IsNaN(a.MinSimilarity) || math.IsInf(a.MinSimilarity, 0) {
+		return errors.New("visual min_similarity must be in [0, 1]")
 	}
 	if uint64(a.Search.Width-a.Width+1)*uint64(a.Search.Height-a.Height+1) > 1_000_000 {
 		return errors.New("visual search exceeds one million placements")
@@ -100,6 +112,19 @@ func (s Selector) Clone() Selector {
 	if s.Visual != nil {
 		v := *s.Visual
 		s.Visual = &v
+	}
+	if len(s.NativePath) > 0 {
+		s.NativePath = append([]uint32(nil), s.NativePath...)
+	}
+	if s.Backend != nil {
+		b := *s.Backend
+		if len(s.Backend.Fields) > 0 {
+			b.Fields = make(map[string]string, len(s.Backend.Fields))
+			for k, v := range s.Backend.Fields {
+				b.Fields[k] = v
+			}
+		}
+		s.Backend = &b
 	}
 	if len(s.Strategies) > 0 {
 		strategies := make([]Selector, len(s.Strategies))

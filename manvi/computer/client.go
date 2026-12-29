@@ -98,11 +98,13 @@ type Observation struct {
 	TruncatedReason string `json:"truncated_reason,omitempty"`
 }
 type Selector struct {
-	Visual       *workflow.VisualAnchor `json:"visual,omitempty"`
-	Role         string                 `json:"role,omitempty"`
-	Name         string                 `json:"name,omitempty"`
-	Identifier   string                 `json:"identifier,omitempty"`
-	AncestorName string                 `json:"ancestor_name,omitempty"`
+	Visual       *workflow.VisualAnchor    `json:"visual,omitempty"`
+	Role         string                    `json:"role,omitempty"`
+	Name         string                    `json:"name,omitempty"`
+	Identifier   string                    `json:"identifier,omitempty"`
+	AncestorName string                    `json:"ancestor_name,omitempty"`
+	NativePath   []uint32                  `json:"native_path,omitempty"`
+	Backend      *workflow.BackendSelector `json:"backend,omitempty"`
 }
 type Session struct {
 	ID     string `json:"session_id"`
