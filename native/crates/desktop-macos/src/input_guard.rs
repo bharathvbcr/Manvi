@@ -87,7 +87,13 @@ pub(crate) fn snapshot() -> InputStamp {
 /// the action and a human moving it changes where the input lands.
 pub(crate) fn compare(expected: &InputStamp, actual: &InputStamp) -> Result<()> {
     let (InputStamp::MacosHid { counters: before }, InputStamp::MacosHid { counters: after }) =
-        (expected, actual);
+        (expected, actual)
+    else {
+        return Err(DesktopError::new(
+            "input_guard_mismatch",
+            "Expected a macOS HID admission baseline",
+        ));
+    };
     // Equality rather than ordering handles an individual u32 wrap. A full
     // 2^32 events between checks is outside the bounded observation lifetime.
     let changed: Vec<&'static str> = EVENTS
@@ -108,7 +114,13 @@ pub(crate) fn compare(expected: &InputStamp, actual: &InputStamp) -> Result<()> 
 /// and element-addressed AXPress/AXValue writes.
 pub(crate) fn classify(expected: &InputStamp, actual: &InputStamp) -> Result<Interference> {
     let (InputStamp::MacosHid { counters: before }, InputStamp::MacosHid { counters: after }) =
-        (expected, actual);
+        (expected, actual)
+    else {
+        return Err(DesktopError::new(
+            "input_guard_mismatch",
+            "Expected a macOS HID admission baseline",
+        ));
+    };
     let mut motion = false;
     let mut refusing: Vec<&'static str> = Vec::new();
     for (index, kind) in EVENTS.iter().enumerate() {
@@ -280,7 +292,9 @@ mod tests {
         let state = CGEventSource::source_state_id(Some(&source));
         assert_ne!(state, CGEventSourceStateID::HIDSystemState);
         assert_ne!(state, CGEventSourceStateID::CombinedSessionState);
-        let InputStamp::MacosHid { counters } = snapshot();
+        let InputStamp::MacosHid { counters } = snapshot() else {
+            panic!("macOS snapshot must emit MacosHid variant");
+        };
         assert_eq!(counters.len(), EVENTS.len());
         // No event is posted. This verifies source separation and native reads,
         // not end-to-end classification of posted input versus real hardware.

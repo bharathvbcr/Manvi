@@ -1,10 +1,12 @@
 //! UI Automation and GDI are isolated in a helper because providers may block.
+use crate::{capture_checks, input_guard};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
-    Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget, Result, Screenshot,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, err, is_no_element,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, InputStamp,
+    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, Node, Observation, Receipt, ResolvedTarget, Result,
+    Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    bounded_utf16_text, err, is_no_element, now_ms, observe_bracketed, revalidate_visual,
+    same_target, settle_attach, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -12,10 +14,13 @@ use std::{ffi::c_void, io::Cursor, mem::size_of, thread, time::Duration};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
-        Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
-            DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, HGDIOBJ,
-            ReleaseDC, SelectObject,
+        Graphics::{
+            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Gdi::{
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+                DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, HGDIOBJ,
+                ReleaseDC, SelectObject,
+            },
         },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
         System::{
@@ -47,10 +52,11 @@ use windows::{
                 SendInput, VIRTUAL_KEY,
             },
             WindowsAndMessaging::{
-                EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics,
-                GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-                SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-                SetForegroundWindow, WindowFromPoint,
+                EnumWindows, GA_ROOT, GW_HWNDPREV, GetAncestor, GetForegroundWindow,
+                GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextW,
+                GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN,
+                SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetForegroundWindow,
+                WindowFromPoint,
             },
         },
     },
@@ -180,10 +186,10 @@ fn attach(payload: &Attach) -> Result<Window> {
         unsafe {
             GetWindowThreadProcessId(handle, Some(&mut pid));
         }
-        if pid == payload.pid {
-            if let Ok(window) = window_info(handle) {
-                candidates.push(window);
-            }
+        if pid == payload.pid
+            && let Ok(window) = window_info(handle)
+        {
+            candidates.push(window);
         }
     }
     if candidates.len() != 1 {
@@ -402,7 +408,69 @@ impl Drop for Bitmap {
         }
     }
 }
+fn is_cloaked(handle: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            handle,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && cloaked != 0
+}
+
+fn unobscured(window: &Window) -> Result<()> {
+    let target = hwnd(window.window_id)?;
+    let mut above_bounds = Vec::new();
+    let mut current = target;
+    let mut steps = 0usize;
+    loop {
+        if steps >= 8192 {
+            return Err(err(
+                "visibility_unknown",
+                "Window Z-order traversal exceeded bound",
+            ));
+        }
+        steps += 1;
+        let Ok(prev) = (unsafe { GetWindow(current, GW_HWNDPREV) }) else {
+            break;
+        };
+        if prev.0.is_null() || prev == current {
+            break;
+        }
+        current = prev;
+        if current == target {
+            continue;
+        }
+        unsafe {
+            if !IsWindowVisible(current).as_bool()
+                || IsIconic(current).as_bool()
+                || is_cloaked(current)
+            {
+                continue;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(current, &mut rect).is_err() {
+                continue;
+            }
+            let b = Bounds {
+                x: rect.left as f64,
+                y: rect.top as f64,
+                width: (rect.right - rect.left) as f64,
+                height: (rect.bottom - rect.top) as f64,
+            };
+            if b.valid() {
+                above_bounds.push(b);
+            }
+        }
+    }
+    capture_checks::verify_unobscured(window.bounds, &above_bounds)
+}
+
 fn capture(window: &Window) -> Result<Screenshot> {
+    unobscured(window)?;
     unsafe {
         let width = window.bounds.width as i32;
         let height = window.bounds.height as i32;
@@ -444,6 +512,7 @@ fn capture(window: &Window) -> Result<Screenshot> {
                 "PrintWindow failed for the attached window",
             ));
         }
+        unobscured(window)?;
         SelectObject(memory, previous);
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -473,10 +542,11 @@ fn capture(window: &Window) -> Result<Screenshot> {
                 "Capture returned incomplete pixel rows",
             ));
         }
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
             pixel[3] = 255;
         }
+        capture_checks::verify_non_blank_rgba(&pixels)?;
         let image = RgbaImage::from_raw(width as u32, height as u32, pixels)
             .ok_or_else(|| err("image_encoding", "Invalid capture buffer"))?;
         let mut encoded = Cursor::new(Vec::new());
@@ -494,6 +564,50 @@ fn capture(window: &Window) -> Result<Screenshot> {
         })
     }
 }
+
+/// Live Win32/UIA reads backing `desktop_core::settle_attach` and
+/// `desktop_core::observe_bracketed`.
+struct LiveSource<'a> {
+    automation: &'a Automation,
+    window_id: u64,
+}
+
+impl CaptureSource for LiveSource<'_> {
+    fn window(&mut self) -> Result<Window> {
+        window_info(hwnd(self.window_id)?)
+    }
+    fn tree(&mut self, window: &Window) -> Result<TreeRead> {
+        let fresh = window_info(hwnd(window.window_id)?)?;
+        if fresh.process_identity != window.process_identity {
+            return Err(err(
+                "process_changed",
+                "Application process identity changed",
+            ));
+        }
+        let (nodes, complete) = self.automation.tree(&fresh)?;
+        Ok(TreeRead {
+            nodes,
+            complete,
+            foreground: fresh.foreground,
+        })
+    }
+    fn image(&mut self, window: &Window) -> Result<(Window, Screenshot)> {
+        let screenshot = capture(window)?;
+        let captured = window_info(hwnd(window.window_id)?)?;
+        Ok((captured, screenshot))
+    }
+    fn now_ms(&self) -> u64 {
+        now_ms()
+    }
+    fn pause_ms(&mut self, ms: u64) {
+        thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+const ATTACH_SETTLE: SettlePolicy = SettlePolicy {
+    interval_ms: 150,
+    deadline_ms: 3_000,
+};
 fn send(events: &[INPUT]) -> Result<()> {
     let sent = unsafe { SendInput(events, size_of::<INPUT>() as i32) };
     if sent != events.len() as u32 {
@@ -580,6 +694,7 @@ fn visual_recipient(window: &Window, x: f64, y: f64) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visual_act(
     automation: &Automation,
     window: &Window,
@@ -588,7 +703,9 @@ fn visual_act(
     action: &Action,
     expected_state: &str,
     expected_nodes: &[Node],
+    expected_input: &InputStamp,
 ) -> Result<Receipt> {
+    input_guard::check(expected_input)?;
     let fresh = window_info(hwnd(window.window_id)?)?;
     if fresh.process_identity != window.process_identity
         || !fresh.bounds.near(window.bounds, 0.0)
@@ -613,7 +730,12 @@ fn visual_act(
     visual_recipient(&fresh, x, y)?;
     let events = pointer_events(x, y, &ActionKind::Click, None)?;
     let dispatched_at_ms = now_ms();
+    input_guard::check(expected_input)?;
     send(&events[..1])?;
+    // SendInput updates Win32 GetLastInputInfo, so re-baseline immediately
+    // after our own pointer move and verify no intervening input arrives
+    // before dispatching the click.
+    let after_move_input = input_guard::snapshot().map_err(DesktopError::uncertain)?;
     let after_move = window_info(hwnd(window.window_id)?).map_err(DesktopError::uncertain)?;
     if after_move.process_identity != fresh.process_identity
         || !after_move.bounds.near(fresh.bounds, 0.0)
@@ -628,13 +750,15 @@ fn visual_act(
     revalidate_visual(&after_move, &image, anchor, visual, action)
         .map_err(DesktopError::uncertain)?;
     visual_recipient(&after_move, x, y).map_err(DesktopError::uncertain)?;
+    input_guard::check(&after_move_input).map_err(DesktopError::uncertain)?;
     send(&events[1..])?;
     Ok(Receipt {
         action_id: action.action_id.clone(),
         delivery: Delivery::Sent,
         dispatched_at_ms,
         verified: false,
-        // No hardware admission guard on this platform; nothing is observed.
+        // Windows GetLastInputInfo refuses every tick change rather than
+        // distinguishing bare pointer motion.
         pointer_motion: false,
     })
 }
@@ -646,7 +770,9 @@ fn act(
     action: &Action,
     expected_state: &str,
     expected_nodes: &[Node],
+    expected_input: &InputStamp,
 ) -> Result<Receipt> {
+    input_guard::check(expected_input)?;
     action.validate()?;
     let fresh = window_info(hwnd(window.window_id)?)?;
     if fresh.pid != window.pid
@@ -670,11 +796,14 @@ fn act(
     let dispatched_at_ms = now_ms();
     unsafe {
         match action.kind {
-            ActionKind::Press => element
-                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
-                .map_err(native)?
-                .Invoke()
-                .map_err(|e| native(e).uncertain())?,
+            ActionKind::Press => {
+                input_guard::check(expected_input)?;
+                element
+                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    .map_err(native)?
+                    .Invoke()
+                    .map_err(|e| native(e).uncertain())?;
+            }
             ActionKind::SetValue => {
                 let text = BSTR::from(
                     action
@@ -682,6 +811,7 @@ fn act(
                         .as_deref()
                         .ok_or_else(|| err("invalid_action", "Text required"))?,
                 );
+                input_guard::check(expected_input)?;
                 element
                     .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                     .map_err(native)?
@@ -723,6 +853,7 @@ fn act(
                             });
                         }
                     }
+                    input_guard::check(expected_input)?;
                     send(&events)?;
                 } else {
                     let b = target
@@ -751,7 +882,9 @@ fn act(
                             "Input hit test reaches another element",
                         ));
                     }
-                    send(&pointer_events(x, y, &action.kind, action.scroll_y)?)?;
+                    let events = pointer_events(x, y, &action.kind, action.scroll_y)?;
+                    input_guard::check(expected_input)?;
+                    send(&events)?;
                 }
             }
         }
@@ -761,7 +894,6 @@ fn act(
         delivery: Delivery::Sent,
         dispatched_at_ms,
         verified: false,
-        // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
     })
 }
@@ -795,9 +927,27 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
     }
     if request.op == "probe" {
         let _automation = Automation::new()?;
-        return Ok(
-            json!({"protocol_version":1,"platform":"windows","architecture":std::env::consts::ARCH,"accessibility":{"backend":"uia","state":"available"},"screen_capture":{"backend":"gdi_print_window","scope":"window","state":"not_tested"},"external_input":{"implementation":"unavailable","continuous":false,"qualification":"not_tested"},"qualification":"not_tested"}),
-        );
+        let guard_state = if input_guard::snapshot().is_ok() {
+            "available"
+        } else {
+            "unavailable"
+        };
+        return Ok(json!({
+            "protocol_version": 1,
+            "platform": "windows",
+            "architecture": std::env::consts::ARCH,
+            "accessibility": {"backend": "uia", "state": "available"},
+            "screen_capture": {"backend": "gdi_print_window", "scope": "window", "state": "not_tested"},
+            "external_input": {
+                "implementation": "bounded_last_input_tick",
+                "state": guard_state,
+                "hardware_qualification": "not_tested",
+                "synthetic_sources": "unclassified",
+                "continuous": false,
+                "stored_data": "timestamp_only"
+            },
+            "qualification": "not_tested"
+        }));
     }
     let automation = Automation::new()?;
     match request.op.as_str() {
@@ -807,11 +957,21 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 .ok_or_else(|| err("invalid_request", "Attach payload required"))?;
             let window = attach(&payload)?;
             automation.root(&window)?;
-            let window = if payload.focus {
+            let mut window = if payload.focus {
                 focus_window(&window)?
             } else {
                 window
             };
+            let settled = settle_attach(
+                &mut LiveSource {
+                    automation: &automation,
+                    window_id: window.window_id,
+                },
+                &window,
+                ATTACH_SETTLE,
+                payload.focus,
+            )?;
+            window.foreground = settled.foreground;
             serde_json::to_value(window).map_err(|e| err("serialization", e.to_string()))
         }
         "focus" => {
@@ -823,54 +983,32 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
         }
 
         "observe" => {
+            let input_stamp = input_guard::snapshot()?;
+            if let Some(expected) = request.expected_input.as_ref() {
+                input_guard::compare(expected, &input_stamp)?;
+            }
             let expected = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            let mut window = window_info(hwnd(expected.window_id)?)?;
-            if window.process_identity != expected.process_identity {
-                return Err(err(
-                    "process_changed",
-                    "Application process identity changed",
-                ));
-            }
-            let tree_at_ms = now_ms();
-            let (nodes, complete) = automation.tree(&window)?;
-            thread::sleep(Duration::from_millis(OBSERVE_SETTLE_MS));
-            let screenshot = capture(&window)?;
-            let after = window_info(hwnd(window.window_id)?)?;
-            if after.process_identity != window.process_identity
-                || !after.bounds.near(window.bounds, 0.0)
-                || after.scale != window.scale
-            {
-                return Err(err(
-                    "observation_inconsistent",
-                    "Window geometry changed between accessibility and image capture",
-                ));
-            }
-            let (stable_nodes, stable_complete) = automation.tree(&window)?;
-            if complete != stable_complete
-                || state_fingerprint(&nodes)? != state_fingerprint(&stable_nodes)?
-            {
-                return Err(err(
-                    "observation_inconsistent",
-                    format!(
-                        "Accessibility state changed between two scoped captures: {}",
-                        state_difference(&nodes, &stable_nodes)
-                    ),
-                ));
-            }
-            window.foreground = after.foreground;
+            let bracketed = observe_bracketed(
+                &mut LiveSource {
+                    automation: &automation,
+                    window_id: expected.window_id,
+                },
+                &expected.process_identity,
+            )?;
+            input_guard::check(&input_stamp)?;
+            let complete = bracketed.complete;
             serde_json::to_value(Observation {
                 observation_id: String::new(),
                 epoch: 0,
-                captured_at_ms: now_ms(),
-                tree_at_ms,
-                window,
-                nodes,
-                screenshot,
+                captured_at_ms: bracketed.captured_at_ms,
+                tree_at_ms: bracketed.tree_at_ms,
+                window: bracketed.window,
+                nodes: bracketed.nodes,
+                screenshot: bracketed.screenshot,
                 complete,
-                input_stamp: None,
-                // No hardware admission guard on this platform.
+                input_stamp: Some(input_stamp),
                 pointer_motion: false,
                 truncated_reason: if complete {
                     None
@@ -881,6 +1019,12 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             .map_err(|e| err("serialization", e.to_string()))
         }
         "act" => {
+            let expected_input = request.expected_input.ok_or_else(|| {
+                err(
+                    "input_guard_missing",
+                    "External-input admission baseline required",
+                )
+            })?;
             let window = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
@@ -904,6 +1048,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     &action,
                     &expected_state,
                     &expected_nodes,
+                    &expected_input,
                 )?,
                 ResolvedTarget::Visual { visual } => visual_act(
                     &automation,
@@ -915,6 +1060,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     &action,
                     &expected_state,
                     &expected_nodes,
+                    &expected_input,
                 )?,
             };
             serde_json::to_value(receipt).map_err(|e| err("serialization", e.to_string()))
