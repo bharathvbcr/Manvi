@@ -70,8 +70,8 @@ func TestReadCachedForgeStatus(t *testing.T) {
 			},
 		})
 		st := ReadCachedForgeStatus(p, now, 30*time.Second)
-		if !st.Available || st.Tier != "clear" {
-			t.Fatalf("want clear available, got %+v", st)
+		if !st.Available || st.Tier != "clear" || st.CachedError {
+			t.Fatalf("want clear available with CachedError=false, got %+v", st)
 		}
 	})
 
@@ -102,8 +102,8 @@ func TestReadCachedForgeStatus(t *testing.T) {
 			},
 		})
 		st := ReadCachedForgeStatus(p, now, 30*time.Second)
-		if st.Available || !strings.Contains(st.Reason, "severe") {
-			t.Fatalf("want severe unavailable, got %+v", st)
+		if st.Available || !strings.Contains(st.Reason, "severe") || st.CachedError {
+			t.Fatalf("want severe unavailable with CachedError=false, got %+v", st)
 		}
 	})
 
@@ -113,8 +113,8 @@ func TestReadCachedForgeStatus(t *testing.T) {
 			"error":      "forge unreachable over ssh (exit 255: box offline or booted into Windows)",
 		})
 		st := ReadCachedForgeStatus(p, now, 30*time.Second)
-		if st.Available || !strings.Contains(st.Reason, "Windows") {
-			t.Fatalf("want Windows unavailable, got %+v", st)
+		if st.Available || !strings.Contains(st.Reason, "Windows") || !st.CachedError || st.StaleOrMissing {
+			t.Fatalf("want Windows unavailable with CachedError=true StaleOrMissing=false, got %+v", st)
 		}
 	})
 
@@ -128,8 +128,8 @@ func TestReadCachedForgeStatus(t *testing.T) {
 			},
 		})
 		st := ReadCachedForgeStatus(p, now, 30*time.Second)
-		if st.Available || !strings.Contains(st.Reason, "stale") {
-			t.Fatalf("want stale cache unavailable, got %+v", st)
+		if st.Available || !strings.Contains(st.Reason, "stale") || !st.StaleOrMissing || st.CachedError {
+			t.Fatalf("want stale cache unavailable with StaleOrMissing=true CachedError=false, got %+v", st)
 		}
 	})
 
@@ -150,8 +150,8 @@ func TestReadCachedForgeStatus(t *testing.T) {
 
 	t.Run("missing file unavailable", func(t *testing.T) {
 		st := ReadCachedForgeStatus(filepath.Join(t.TempDir(), "missing.json"), now, 30*time.Second)
-		if st.Available {
-			t.Fatalf("want missing file unavailable, got %+v", st)
+		if st.Available || !st.StaleOrMissing || st.CachedError {
+			t.Fatalf("want missing file unavailable with StaleOrMissing=true CachedError=false, got %+v", st)
 		}
 	})
 }
