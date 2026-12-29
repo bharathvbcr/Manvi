@@ -10,13 +10,18 @@ use atspi::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, MAX_TEXT_BYTES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget,
-    Result, Screenshot, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, err,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    MAX_NODES, MAX_TEXT_BYTES, Node, OBSERVE_SETTLE_MS, Observation, ObservationTimings, Receipt,
+    ReceiptTimings, ResolvedTarget, Result, Screenshot, VisualAnchor, VisualMatch, Window,
+    WorkerRequest, bounded_text, elapsed_ms, err, now_ms, revalidate_visual, same_target,
+    state_difference, state_fingerprint, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
-use std::{collections::HashSet, io::Cursor, time::Duration};
+use std::{
+    collections::HashSet,
+    io::Cursor,
+    time::{Duration, Instant},
+};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -765,6 +770,7 @@ async fn act(
     }
     let object = &objects[index];
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
     match action.kind {
         ActionKind::Press => {
             let proxy = action_proxy(connection, object).await?;
@@ -884,6 +890,10 @@ async fn act(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        timings: Some(ReceiptTimings {
+            worker_spawn_ms: None,
+            dispatch_ms: Some(elapsed_ms(dispatch_started)),
+        }),
     })
 }
 async fn keyboard_text(
@@ -1120,6 +1130,7 @@ async fn act_visual(
     derived.x = Some(x);
     derived.y = Some(y);
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
     display.pointer(&fresh, visual.screen_bounds, &derived, || {
         let after = display.window(u32::try_from(window.window_id).map_err(native)?)?;
         if after.process_identity != fresh.process_identity || !after.foreground {
@@ -1137,6 +1148,10 @@ async fn act_visual(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        timings: Some(ReceiptTimings {
+            worker_spawn_ms: None,
+            dispatch_ms: Some(elapsed_ms(dispatch_started)),
+        }),
     })
 }
 async fn execute_async(request: WorkerRequest) -> Result<Value> {
@@ -1192,9 +1207,15 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                 ));
             }
             let tree_at_ms = now_ms();
+            let walk1_started = Instant::now();
             let (nodes, _, complete) = tree(&display, &connection, &window).await?;
+            let tree_walk_1_ms = elapsed_ms(walk1_started);
+            let settle_started = Instant::now();
             tokio::time::sleep(Duration::from_millis(OBSERVE_SETTLE_MS)).await;
+            let settle_pause_ms = elapsed_ms(settle_started);
+            let capture_started = Instant::now();
             let screenshot = display.capture(&window)?;
+            let screenshot_capture_ms = elapsed_ms(capture_started);
             let after = display.window(u32::try_from(window.window_id).map_err(native)?)?;
             if after.process_identity != window.process_identity
                 || !after.bounds.near(window.bounds, 0.0)
@@ -1205,7 +1226,9 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                     "Window geometry changed between accessibility and image capture",
                 ));
             }
+            let walk2_started = Instant::now();
             let (stable_nodes, _, stable_complete) = tree(&display, &connection, &window).await?;
+            let tree_walk_2_ms = elapsed_ms(walk2_started);
             if complete != stable_complete
                 || state_fingerprint(&nodes)? != state_fingerprint(&stable_nodes)?
             {
@@ -1235,6 +1258,15 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                 } else {
                     Some("node_or_depth_limit".into())
                 },
+                timings: Some(ObservationTimings {
+                    worker_spawn_ms: None,
+                    tree_walk_1_ms: Some(tree_walk_1_ms),
+                    settle_pause_ms: Some(settle_pause_ms),
+                    screenshot_capture_ms: Some(screenshot_capture_ms),
+                    tree_walk_2_ms: Some(tree_walk_2_ms),
+                    sanitize_frame_ms: None,
+                    resolve_ms: None,
+                }),
             })
             .map_err(native)
         }

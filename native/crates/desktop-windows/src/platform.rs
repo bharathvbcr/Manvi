@@ -2,13 +2,20 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget, Result, Screenshot,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, err, is_no_element,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, ObservationTimings, Receipt, ReceiptTimings,
+    ResolvedTarget, Result, Screenshot, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    bounded_utf16_text, elapsed_ms, err, is_no_element, now_ms, revalidate_visual, same_target,
+    state_difference, state_fingerprint, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
-use std::{ffi::c_void, io::Cursor, mem::size_of, thread, time::Duration};
+use std::{
+    ffi::c_void,
+    io::Cursor,
+    mem::size_of,
+    thread,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
@@ -613,6 +620,7 @@ fn visual_act(
     visual_recipient(&fresh, x, y)?;
     let events = pointer_events(x, y, &ActionKind::Click, None)?;
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
     send(&events[..1])?;
     let after_move = window_info(hwnd(window.window_id)?).map_err(DesktopError::uncertain)?;
     if after_move.process_identity != fresh.process_identity
@@ -636,6 +644,10 @@ fn visual_act(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        timings: Some(ReceiptTimings {
+            worker_spawn_ms: None,
+            dispatch_ms: Some(elapsed_ms(dispatch_started)),
+        }),
     })
 }
 
@@ -668,6 +680,7 @@ fn act(
     validate_state(expected_nodes, &nodes, expected_state)?;
     let element = automation.target(&fresh, target)?;
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
     unsafe {
         match action.kind {
             ActionKind::Press => element
@@ -763,6 +776,10 @@ fn act(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        timings: Some(ReceiptTimings {
+            worker_spawn_ms: None,
+            dispatch_ms: Some(elapsed_ms(dispatch_started)),
+        }),
     })
 }
 
@@ -834,9 +851,15 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 ));
             }
             let tree_at_ms = now_ms();
+            let walk1_started = Instant::now();
             let (nodes, complete) = automation.tree(&window)?;
+            let tree_walk_1_ms = elapsed_ms(walk1_started);
+            let settle_started = Instant::now();
             thread::sleep(Duration::from_millis(OBSERVE_SETTLE_MS));
+            let settle_pause_ms = elapsed_ms(settle_started);
+            let capture_started = Instant::now();
             let screenshot = capture(&window)?;
+            let screenshot_capture_ms = elapsed_ms(capture_started);
             let after = window_info(hwnd(window.window_id)?)?;
             if after.process_identity != window.process_identity
                 || !after.bounds.near(window.bounds, 0.0)
@@ -847,7 +870,9 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     "Window geometry changed between accessibility and image capture",
                 ));
             }
+            let walk2_started = Instant::now();
             let (stable_nodes, stable_complete) = automation.tree(&window)?;
+            let tree_walk_2_ms = elapsed_ms(walk2_started);
             if complete != stable_complete
                 || state_fingerprint(&nodes)? != state_fingerprint(&stable_nodes)?
             {
@@ -877,6 +902,15 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 } else {
                     Some("node_or_depth_limit".into())
                 },
+                timings: Some(ObservationTimings {
+                    worker_spawn_ms: None,
+                    tree_walk_1_ms: Some(tree_walk_1_ms),
+                    settle_pause_ms: Some(settle_pause_ms),
+                    screenshot_capture_ms: Some(screenshot_capture_ms),
+                    tree_walk_2_ms: Some(tree_walk_2_ms),
+                    sanitize_frame_ms: None,
+                    resolve_ms: None,
+                }),
             })
             .map_err(|e| err("serialization", e.to_string()))
         }

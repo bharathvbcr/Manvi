@@ -258,6 +258,7 @@ func (r *Run) Wait(ctx context.Context) (RunResult, error) {
 		out.Events = append([]workflow.Event(nil), out.Events...)
 		for i := range out.Events {
 			out.Events[i].Observation = out.Events[i].Observation.Clone()
+			out.Events[i].Timings = out.Events[i].Timings.Clone()
 		}
 		return out, r.err
 	}
@@ -288,7 +289,49 @@ func ownedObservation(o Observation) Observation {
 		}
 	}
 	o.Nodes = nodes
+	o.Timings = o.Timings.Clone()
 	return o
+}
+
+func elapsedUint64Millis(started time.Time) uint64 {
+	d := time.Since(started).Milliseconds()
+	if d < 0 {
+		return 0
+	}
+	return uint64(d)
+}
+
+func eventTimingsFromObservation(obs *Observation, observeMS *uint64) *workflow.EventTimings {
+	var t *ObservationTimings
+	if obs != nil {
+		t = obs.Timings
+	}
+	if t == nil && observeMS == nil {
+		return nil
+	}
+	out := &workflow.EventTimings{
+		ObserveMillis: cloneUint64Ptr(observeMS),
+	}
+	if t != nil {
+		out.WorkerSpawnMillis = cloneUint64Ptr(t.WorkerSpawnMillis)
+		out.TreeWalk1Millis = cloneUint64Ptr(t.TreeWalk1Millis)
+		out.SettlePauseMillis = cloneUint64Ptr(t.SettlePauseMillis)
+		out.ScreenshotCaptureMillis = cloneUint64Ptr(t.ScreenshotCaptureMillis)
+		out.TreeWalk2Millis = cloneUint64Ptr(t.TreeWalk2Millis)
+		out.SanitizeFrameMillis = cloneUint64Ptr(t.SanitizeFrameMillis)
+		out.ResolveMillis = cloneUint64Ptr(t.ResolveMillis)
+	}
+	return out
+}
+
+func eventTimingsFromReceipt(receipt *Receipt) *workflow.EventTimings {
+	if receipt == nil || receipt.Timings == nil {
+		return nil
+	}
+	return &workflow.EventTimings{
+		WorkerSpawnMillis: cloneUint64Ptr(receipt.Timings.WorkerSpawnMillis),
+		DispatchMillis:    cloneUint64Ptr(receipt.Timings.DispatchMillis),
+	}
 }
 
 type workResult struct {
@@ -310,7 +353,9 @@ type workResult struct {
 	fingerprinted bool
 	// retain is set by a successful observe or observe_after so the next step may
 	// resolve against it instead of capturing the same screen again.
-	retain *retainedObservation
+	retain         *retainedObservation
+	observeMillis  *uint64
+	sanitizeMillis *uint64
 }
 
 // reuseMaxAge bounds how old a retained observation may be when a later step
@@ -702,6 +747,9 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					observing := result.command.Kind == "observe" || result.command.Kind == "observe_after"
 					if transient, ok := TransientObservation(result.err); observing && ok {
 						result.event = workflow.Event{Kind: "observe_failed", ActionID: result.command.ActionID, FailureCode: transient.Code, Reason: transient.Error()}
+						if result.observeMillis != nil {
+							result.event.Timings = &workflow.EventTimings{ObserveMillis: cloneUint64Ptr(result.observeMillis)}
+						}
 					}
 					if observing && errors.As(result.err, &captureError) && captureError.Delivery == "not_sent" && captureError.Code == "external_interaction" {
 						result.event = workflow.Event{Kind: "external_interaction", ActionID: result.command.ActionID, FailureCode: captureError.Code, Reason: captureError.Error()}
@@ -860,6 +908,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					result := workResult{epoch: capturedSession.Epoch, err: err, resume: resume, human: !resume, command: workflow.Command{Kind: "refresh"}}
 					if err == nil {
 						if result.err = result.capture(raw, opts.Privacy); result.err == nil {
+							result.attachSanitizeTiming()
 							result.fingerprint, result.fingerprinted = result.semantic, true
 						}
 					}
@@ -937,8 +986,17 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 						err = workCtx.Err()
 					}
 					if err == nil {
+						dispatchStart := time.Now()
 						receipt, err = opts.Desktop.HumanAct(workCtx, capturedSession, a)
-						if err != nil {
+						if err == nil {
+							if receipt.Timings == nil {
+								receipt.Timings = &ReceiptTimings{}
+							}
+							if receipt.Timings.DispatchMillis == nil {
+								ms := elapsedUint64Millis(dispatchStart)
+								receipt.Timings.DispatchMillis = &ms
+							}
+						} else {
 							receipt = Receipt{ActionID: a.ActionID, Delivery: "unknown"}
 							var e *BrokerError
 							if errors.As(err, &e) && e.Delivery == "not_sent" {
@@ -951,6 +1009,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 						raw, observeErr := opts.Desktop.Observe(workCtx, capturedSession)
 						if observeErr == nil {
 							if safeErr := result.capture(raw, opts.Privacy); safeErr == nil {
+								result.attachSanitizeTiming()
 								result.fingerprint, result.fingerprinted = result.semantic, true
 							} else {
 								observeErr = safeErr
@@ -1073,20 +1132,31 @@ func performResolve(ctx context.Context, opts RunOptions, session Session, outpu
 	r.observation = &safe
 	r.fingerprint, r.takeoverFingerprint, r.semantic, r.fingerprinted = kept.semantic, kept.takeover, kept.semantic, true
 	o := workflow.Observation{ID: safe.ID, Complete: true, Target: command.Step.Target}
+	resolveStart := time.Now()
 	target, index, err := resolveLadder(ctx, opts.Desktop, session, safe, opts.Privacy, command.Selector)
+	resolveMS := elapsedUint64Millis(resolveStart)
 	if err != nil {
 		return decline("unresolved", err.Error())
 	}
 	if target.Node == nil {
 		return decline("unresolved", "resolve returned no node")
 	}
+	if safe.Timings == nil {
+		safe.Timings = &ObservationTimings{}
+	}
+	safe.Timings.ResolveMillis = &resolveMS
 	node := *target.Node
 	o.Matches, o.StrategyIndex, o.TargetID, o.Actionable = 1, index, node.ID, node.Enabled
 	o.Value, err = observedValue(opts, outputs, command, safe, node)
 	if err != nil {
 		return decline("unresolved", err.Error())
 	}
-	r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o}
+	r.event = workflow.Event{
+		Kind:        "observed",
+		ActionID:    command.ActionID,
+		Observation: o,
+		Timings:     &workflow.EventTimings{ResolveMillis: cloneUint64Ptr(&resolveMS)},
+	}
 	return r
 }
 
@@ -1157,10 +1227,19 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				r.err = err
 				return r
 			}
+			r.attachSanitizeTiming()
+			resolveStart := time.Now()
 			target, index, err := resolveLadder(ctx, opts.Desktop, session, raw, opts.Privacy, command.Selector)
+			resolveMS := elapsedUint64Millis(resolveStart)
 			if err != nil {
 				r.err = err
 				return r
+			}
+			if r.observation != nil {
+				if r.observation.Timings == nil {
+					r.observation.Timings = &ObservationTimings{}
+				}
+				r.observation.Timings.ResolveMillis = &resolveMS
 			}
 			safe := *r.observation
 			o := workflow.Observation{ID: raw.ID, Complete: raw.Complete, Reason: raw.TruncatedReason, Matches: 1, StrategyIndex: index, Target: command.Step.Target}
@@ -1225,14 +1304,23 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				r.err = err
 				return r
 			}
+			r.attachSanitizeTiming()
 			if r.fingerprint != reviewed {
 				r.err = &approvalChanged{}
 				return r
 			}
+			resolveStart := time.Now()
 			target, index, err := resolveLadder(ctx, opts.Desktop, session, raw, opts.Privacy, command.Selector)
+			resolveMS := elapsedUint64Millis(resolveStart)
 			if err != nil {
 				r.err = err
 				return r
+			}
+			if r.observation != nil {
+				if r.observation.Timings == nil {
+					r.observation.Timings = &ObservationTimings{}
+				}
+				r.observation.Timings.ResolveMillis = &resolveMS
 			}
 			a.ObservationID = raw.ID
 			if target.Visual != nil {
@@ -1252,10 +1340,20 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			}
 			a.ApprovalID = approval
 		}
+		dispatchStart := time.Now()
 		receipt, err := opts.Desktop.Act(ctx, session, a)
+		if err == nil {
+			if receipt.Timings == nil {
+				receipt.Timings = &ReceiptTimings{}
+			}
+			if receipt.Timings.DispatchMillis == nil {
+				ms := elapsedUint64Millis(dispatchStart)
+				receipt.Timings.DispatchMillis = &ms
+			}
+		}
 		r.err = err
 		r.receipt = &receipt
-		r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery}
+		r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery, Timings: eventTimingsFromReceipt(&receipt)}
 		return r
 	}
 	if command.Refocus {
@@ -1274,6 +1372,8 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 	// The broker's own frame stamps are wall-clock and are not used.
 	capturedAt := time.Now()
 	raw, err := opts.Desktop.Observe(ctx, session)
+	obsMS := elapsedUint64Millis(capturedAt)
+	r.observeMillis = &obsMS
 	if err != nil {
 		r.err = err
 		return r
@@ -1282,10 +1382,20 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		r.err = err
 		return r
 	}
+	r.attachSanitizeTiming()
 	safe := *r.observation
 	o := workflow.Observation{ID: raw.ID, Complete: raw.Complete, Reason: raw.TruncatedReason, Target: command.Step.Target}
 	if command.Kind != "observe_after" {
+		resolveStart := time.Now()
 		target, index, err := resolveLadder(ctx, opts.Desktop, session, raw, opts.Privacy, command.Selector)
+		resolveMS := elapsedUint64Millis(resolveStart)
+		if r.observation != nil {
+			if r.observation.Timings == nil {
+				r.observation.Timings = &ObservationTimings{}
+			}
+			r.observation.Timings.ResolveMillis = &resolveMS
+			safe = *r.observation
+		}
 		if err != nil {
 			reason, matches, handled := ExplainResolve(err, command.Selector.Primary(), raw)
 			if !handled {
@@ -1308,7 +1418,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				o.Visual = &visual
 				o.TargetID = target.Visual.TargetID
 				o.Actionable = true
-				r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o}
+				r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o, Timings: eventTimingsFromObservation(r.observation, r.observeMillis)}
 				return r
 			}
 			node := *target.Node
@@ -1321,7 +1431,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			}
 		}
 	}
-	r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o}
+	r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o, Timings: eventTimingsFromObservation(r.observation, r.observeMillis)}
 	// Offered to the run loop, which keeps it only if it is not the first frame
 	// taken since the last dispatch (see the result handler).
 	if raw.Complete {

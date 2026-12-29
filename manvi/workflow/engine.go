@@ -128,19 +128,59 @@ func (o Observation) Clone() Observation {
 	return o
 }
 
+// EventTimings records monotonic sub-phase durations in milliseconds for a
+// workflow event. Every field is optional so legacy traces decode unchanged.
+type EventTimings struct {
+	WorkerSpawnMillis       *uint64 `json:"worker_spawn_ms,omitempty"`
+	TreeWalk1Millis         *uint64 `json:"tree_walk_1_ms,omitempty"`
+	SettlePauseMillis       *uint64 `json:"settle_pause_ms,omitempty"`
+	ScreenshotCaptureMillis *uint64 `json:"screenshot_capture_ms,omitempty"`
+	TreeWalk2Millis         *uint64 `json:"tree_walk_2_ms,omitempty"`
+	ObserveMillis           *uint64 `json:"observe_ms,omitempty"`
+	SanitizeFrameMillis     *uint64 `json:"sanitize_frame_ms,omitempty"`
+	ResolveMillis           *uint64 `json:"resolve_ms,omitempty"`
+	DispatchMillis          *uint64 `json:"dispatch_ms,omitempty"`
+}
+
+func cloneUint64Ptr(v *uint64) *uint64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func (t *EventTimings) Clone() *EventTimings {
+	if t == nil {
+		return nil
+	}
+	return &EventTimings{
+		WorkerSpawnMillis:       cloneUint64Ptr(t.WorkerSpawnMillis),
+		TreeWalk1Millis:         cloneUint64Ptr(t.TreeWalk1Millis),
+		SettlePauseMillis:       cloneUint64Ptr(t.SettlePauseMillis),
+		ScreenshotCaptureMillis: cloneUint64Ptr(t.ScreenshotCaptureMillis),
+		TreeWalk2Millis:         cloneUint64Ptr(t.TreeWalk2Millis),
+		ObserveMillis:           cloneUint64Ptr(t.ObserveMillis),
+		SanitizeFrameMillis:     cloneUint64Ptr(t.SanitizeFrameMillis),
+		ResolveMillis:           cloneUint64Ptr(t.ResolveMillis),
+		DispatchMillis:          cloneUint64Ptr(t.DispatchMillis),
+	}
+}
+
 type Event struct {
-	Sequence      uint64      `json:"sequence"`
-	RunID         string      `json:"run_id"`
-	SessionID     string      `json:"session_id"`
-	Epoch         uint64      `json:"epoch"`
-	NextEpoch     uint64      `json:"next_epoch,omitempty"`
-	ElapsedMillis int64       `json:"elapsed_millis"`
-	Kind          string      `json:"kind"`
-	ActionID      string      `json:"action_id,omitempty"`
-	Observation   Observation `json:"observation"`
-	Delivery      string      `json:"delivery,omitempty"`
-	FailureCode   string      `json:"failure_code,omitempty"`
-	Reason        string      `json:"reason,omitempty"`
+	Sequence      uint64        `json:"sequence"`
+	RunID         string        `json:"run_id"`
+	SessionID     string        `json:"session_id"`
+	Epoch         uint64        `json:"epoch"`
+	NextEpoch     uint64        `json:"next_epoch,omitempty"`
+	ElapsedMillis int64         `json:"elapsed_millis"`
+	Kind          string        `json:"kind"`
+	ActionID      string        `json:"action_id,omitempty"`
+	Observation   Observation   `json:"observation"`
+	Delivery      string        `json:"delivery,omitempty"`
+	FailureCode   string        `json:"failure_code,omitempty"`
+	Reason        string        `json:"reason,omitempty"`
+	Timings       *EventTimings `json:"timings,omitempty"`
 }
 
 type State struct {

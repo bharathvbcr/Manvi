@@ -7,7 +7,11 @@
 //! backend, where it can only be exercised against a live screen. It lives here
 //! so it is exercised with a scripted source instead; a backend only supplies
 //! the three primitive reads.
-use crate::{Node, Result, Screenshot, Window, err, state_difference, state_fingerprint};
+use crate::{
+    Node, ObservationTimings, Result, Screenshot, Window, elapsed_ms, err, state_difference,
+    state_fingerprint,
+};
+use std::time::Instant;
 
 /// Pause between the first tree walk and the image. Long enough that an
 /// asynchronous repaint triggered by the walk has landed before the pixels are
@@ -46,6 +50,7 @@ pub struct BracketedObservation {
     pub tree_at_ms: u64,
     pub captured_at_ms: u64,
     pub screenshot: Screenshot,
+    pub timings: ObservationTimings,
 }
 
 fn same_tree(a: &TreeRead, b: &TreeRead) -> Result<bool> {
@@ -71,10 +76,16 @@ pub fn observe_bracketed<S: CaptureSource>(
         ));
     }
     let tree_at_ms = src.now_ms();
+    let walk1_started = Instant::now();
     let first = src.tree(&window)?;
+    let tree_walk_1_ms = elapsed_ms(walk1_started);
     window.foreground = first.foreground;
+    let settle_started = Instant::now();
     src.pause_ms(OBSERVE_SETTLE_MS);
+    let settle_pause_ms = elapsed_ms(settle_started);
+    let capture_started = Instant::now();
     let (captured, screenshot) = src.image(&window)?;
+    let screenshot_capture_ms = elapsed_ms(capture_started);
     if captured.process_identity != window.process_identity
         || !captured.bounds.near(window.bounds, 0.0)
         || captured.scale != window.scale
@@ -84,7 +95,9 @@ pub fn observe_bracketed<S: CaptureSource>(
             "Window geometry changed between accessibility and image capture",
         ));
     }
+    let walk2_started = Instant::now();
     let stable = src.tree(&window)?;
+    let tree_walk_2_ms = elapsed_ms(walk2_started);
     if !same_tree(&first, &stable)? {
         return Err(err(
             "observation_inconsistent",
@@ -102,6 +115,15 @@ pub fn observe_bracketed<S: CaptureSource>(
         tree_at_ms,
         captured_at_ms: src.now_ms(),
         screenshot,
+        timings: ObservationTimings {
+            worker_spawn_ms: None,
+            tree_walk_1_ms: Some(tree_walk_1_ms),
+            settle_pause_ms: Some(settle_pause_ms),
+            screenshot_capture_ms: Some(screenshot_capture_ms),
+            tree_walk_2_ms: Some(tree_walk_2_ms),
+            sanitize_frame_ms: None,
+            resolve_ms: None,
+        },
     })
 }
 
@@ -331,6 +353,10 @@ mod tests {
         assert_eq!(src.enumerations, 2);
         assert_eq!(src.walks, 2);
         assert_eq!(src.pauses, vec![OBSERVE_SETTLE_MS]);
+        assert!(observed.timings.tree_walk_1_ms.is_some());
+        assert!(observed.timings.settle_pause_ms.is_some());
+        assert!(observed.timings.screenshot_capture_ms.is_some());
+        assert!(observed.timings.tree_walk_2_ms.is_some());
     }
 
     #[test]
