@@ -39,12 +39,20 @@ func withPromptCache(c llm.Capability, minTokens int, messages bool) llm.Capabil
 // to it is long enough to be cached. A model that is not marked keeps the body
 // it always had, byte for byte.
 //
-// Only a request that offers tools gets any: its next request resends this
+// Only a request that offers tools gets those: its next request resends this
 // whole prefix with the tool results after it. A one-shot call has no next
 // request, and would pay the higher cache-write price for nothing.
+//
+// A request that shares the start of its first message with others
+// (llm.Request.CachePrefixBlocks) gets a point there too, tools or not: the
+// other requests read it.
 func addConverseCachePoints(body *converseBody, req llm.Request) {
 	c, ok := Capability(req.Model)
-	if !ok || c.CachePointMinTokens <= 0 || body.ToolConfig == nil {
+	if !ok || c.CachePointMinTokens <= 0 {
+		return
+	}
+	if body.ToolConfig == nil {
+		addConverseSharedPoint(body, req, c, len(req.System))
 		return
 	}
 	// Bedrock counts a prefix in this order: tools, system, messages.
@@ -69,6 +77,7 @@ func addConverseCachePoints(body *converseBody, req llm.Request) {
 	if !c.CachePointInMessages || first < 0 || req.Messages[first].Role != llm.RoleUser {
 		return
 	}
+	addConverseSharedPoint(body, req, c, prefix)
 	// A point goes after text: one after an empty block is refused.
 	content := req.Messages[first].Content
 	if n := len(content); n == 0 || !isNonEmptyText(content[n-1]) {
@@ -82,6 +91,32 @@ func addConverseCachePoints(body *converseBody, req llm.Request) {
 	if longEnough() {
 		body.Messages[0].Content = append(body.Messages[0].Content, defaultCachePoint)
 	}
+}
+
+// addConverseSharedPoint ends the blocks of the first message that other
+// requests share with a cache point. prefix is the bytes before that message.
+// The last block is not one it marks: the point at the end of the message
+// already covers it.
+func addConverseSharedPoint(body *converseBody, req llm.Request, c llm.Capability, prefix int) {
+	n := req.CachePrefixBlocks
+	if n <= 0 || !c.CachePointInMessages || len(req.Messages) == 0 || req.Messages[0].Role != llm.RoleUser {
+		return
+	}
+	content := req.Messages[0].Content
+	if n >= len(content) || len(body.Messages[0].Content) != len(content) {
+		return
+	}
+	for _, blk := range content[:n] {
+		text, ok := blk.(llm.TextBlock)
+		if !ok || strings.TrimSpace(text.Text) == "" {
+			return
+		}
+		prefix += len(text.Text)
+	}
+	if prefix/cachePointBytesPerToken < c.CachePointMinTokens {
+		return
+	}
+	body.Messages[0].Content = slices.Insert(body.Messages[0].Content, n, any(defaultCachePoint))
 }
 
 func isNonEmptyText(b llm.ContentBlock) bool {
