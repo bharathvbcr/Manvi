@@ -167,7 +167,7 @@ func prCommentLine(line string) bool {
 			return true
 		}
 	}
-	return strings.HasPrefix(t, "#") && !prHashCode().MatchString(t)
+	return strings.HasPrefix(t, "#") && !prHashCode.get().MatchString(t)
 }
 
 // prCallLines is the lines of body, whose first is line first of its file, that
@@ -238,21 +238,21 @@ func prDeclares(body []string, name string) bool {
 
 // prTopLevel matches a declaration at the start of a line, where one that the
 // rest of the file sees is written. An indented one is a method or a local.
-var prTopLevel = prLazyRegexp(`(?m)^(?:(?:pub(?:\([^)]*\))?|export|default|declare|async|static|abstract|final|unsafe|const|inline|extern(?:\s+"[^"]*")?|public|internal|open|data|sealed|partial)\s+)*` +
-	`(?:func|fn|function\*?|def|class|struct|enum|trait|interface|type|macro_rules!|const|let|var|val|static)\s+(?:mut\s+)?([\p{L}_$][\p{L}\p{N}_$]*)`)
+var prTopLevel = lazyRegexp{expr: `(?m)^(?:(?:pub(?:\([^)]*\))?|export|default|declare|async|static|abstract|final|unsafe|const|inline|extern(?:\s+"[^"]*")?|public|internal|open|data|sealed|partial)\s+)*` +
+	`(?:func|fn|function\*?|def|class|struct|enum|trait|interface|type|macro_rules!|const|let|var|val|static)\s+(?:mut\s+)?([\p{L}_$][\p{L}\p{N}_$]*)`}
 
 // prHashCode matches a line that starts with "#" and is not a comment.
-var prHashCode = prLazyRegexp(`^#(?:!?\[|\s*(?:define|include|pragma|undef|ifdef|ifndef|endif)\b)`)
+var prHashCode = lazyRegexp{expr: `^#(?:!?\[|\s*(?:define|include|pragma|undef|ifdef|ifndef|endif)\b)`}
 
 // prBlockComment is a comment that starts its line: code left out that way
 // defines nothing.
-var prBlockComment = prLazyRegexp(`(?ms)^[ \t]*/\*.*?\*/`)
+var prBlockComment = lazyRegexp{expr: `(?ms)^[ \t]*/\*.*?\*/`}
 
 // prTopLevelNames is the names a file's text defines for the rest of the file.
 func prTopLevelNames(text string) map[string]bool {
 	names := map[string]bool{}
-	text = prBlockComment().ReplaceAllString(text, "")
-	for _, m := range prTopLevel().FindAllStringSubmatch(text, -1) {
+	text = prBlockComment.get().ReplaceAllString(text, "")
+	for _, m := range prTopLevel.get().FindAllStringSubmatch(text, -1) {
 		names[m[1]] = true
 	}
 	return names

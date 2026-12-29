@@ -294,7 +294,7 @@ func (d prDependent) useLines(body []string, first int, own string) []int {
 	}
 	var at []int
 	for i, line := range body {
-		if !prCommentLine(line) && !prImportWord().MatchString(line) && slices.ContainsFunc(d.uses, func(name string) bool { return (i > 0 || name != own) && prUsesName(line, name, false) }) {
+		if !prCommentLine(line) && !prImportWord.get().MatchString(line) && slices.ContainsFunc(d.uses, func(name string) bool { return (i > 0 || name != own) && prUsesName(line, name, false) }) {
 			at = append(at, first+i)
 		}
 	}

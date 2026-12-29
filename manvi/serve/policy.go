@@ -12,7 +12,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -828,12 +827,8 @@ var ghAPIValueFlags = map[string]bool{
 // refused regardless of HTTP method. graphqlMutationPattern matches any
 // GraphQL `mutation` operation keyword.
 var (
-	pullMergePath = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile(`(^|/)pulls/[^/]+/merge$`)
-	})
-	graphqlMutationPattern = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile(`(?i)\bmutation\b`)
-	})
+	pullMergePath          = lazyRegexp{expr: `(^|/)pulls/[^/]+/merge$`}
+	graphqlMutationPattern = lazyRegexp{expr: `(?i)\bmutation\b`}
 )
 
 // ghAPIMutatesPullRequest decides, fail-closed, whether the arguments of a
@@ -971,7 +966,7 @@ func ghAPIMutationReason(args []string) (string, bool) {
 			return fmt.Sprintf("gh api GraphQL request with HTTP method %s is not allowed", method), true
 		}
 		for _, q := range queries {
-			if graphqlMutationPattern().MatchString(q) {
+			if graphqlMutationPattern.get().MatchString(q) {
 				return "gh api GraphQL mutation operation is not allowed (only read-only GraphQL queries are permitted)", true
 			}
 		}
@@ -994,7 +989,7 @@ func ghAPIMutationReason(args []string) (string, bool) {
 	if hasBody {
 		return fmt.Sprintf("gh api %s request with a request body is not allowed (only read-only GET and HEAD without a request body are permitted)", method), true
 	}
-	if pullMergePath().MatchString(normalizedEndpoint) {
+	if pullMergePath.get().MatchString(normalizedEndpoint) {
 		return "gh api pull request merge endpoint is not allowed", true
 	}
 	return "", false

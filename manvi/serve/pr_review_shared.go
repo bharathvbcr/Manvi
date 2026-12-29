@@ -81,7 +81,7 @@ func prReviewSharedRequest(p PRReviewPersona, material string, steps prReviewerS
 	req.Messages = []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{
 		llm.TextBlock{Text: material},
 		llm.TextBlock{Text: fmt.Sprintf("\n%s\n\nYour assignment, from the operator of this review:\nPersona: %s\n\n%s\n\n%s\n%s\n%s",
-			end, p.Persona, strings.TrimRight(p.SystemPrompt, " \n"), prFindingRules, steps.promptNote(), prQuoteRequirement)},
+			end, p.Persona, strings.TrimRight(p.SystemPrompt, " \n"), prFindingRules(), steps.promptNote(), prQuoteRequirement)},
 	}}}
 	req.CachePrefixBlocks = 1
 	return req

@@ -7,10 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"path"
-	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -172,7 +170,7 @@ func (s *prCallerSource) file(p string) *prCallerFile {
 	text := string(s.read(p))
 	f := &prCallerFile{lines: strings.Split(text, "\n"), names: prTopLevelNames(text)}
 	for i := 0; i < len(f.lines); i++ {
-		if !prImportWord().MatchString(f.lines[i]) {
+		if !prImportWord.get().MatchString(f.lines[i]) {
 			continue
 		}
 		// One import can go on for lines, each with a name or two.
@@ -195,18 +193,12 @@ func (s *prCallerSource) file(p string) *prCallerFile {
 // maxPRImportLines is how far one import statement is followed.
 const maxPRImportLines = 80
 
-// prLazyRegexp compiles expr on first use: every manvi command would pay for
-// it at start.
-func prLazyRegexp(expr string) func() *regexp.Regexp {
-	return sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(expr) })
-}
-
-var prImportWord = prLazyRegexp(`^\s*(?:(?:import|from|(?:pub(?:\([^)]*\))?\s+)?use)\b|export\s*(?:type\s*)?[{*]|(?:module\.)?exports\b)|\brequire\(`)
+var prImportWord = lazyRegexp{expr: `^\s*(?:(?:import|from|(?:pub(?:\([^)]*\))?\s+)?use)\b|export\s*(?:type\s*)?[{*]|(?:module\.)?exports\b)|\brequire\(`}
 
 // clause is the statement without its quoted module: the names it is about.
-func (im prImport) clause() string { return prQuoted().ReplaceAllString(im.text, "") }
+func (im prImport) clause() string { return prQuoted.get().ReplaceAllString(im.text, "") }
 
-var prQuoted = prLazyRegexp("\"[^\"]*\"|'[^']*'|`[^`]*`")
+var prQuoted = lazyRegexp{expr: "\"[^\"]*\"|'[^']*'|`[^`]*`"}
 
 // handsOn reports that the statement lets other files have name from its own.
 // Importing a name back is not that, except in Python, where every name a
@@ -221,14 +213,14 @@ func (im prImport) handsOn(name string, moved bool) bool {
 	case ".py":
 		return named || moved && strings.Contains(clause, "import *")
 	default:
-		return prJSExport().MatchString(clause) && (named || moved && prJSExportAll().MatchString(clause)) || moved && strings.Contains(clause, "...require(")
+		return prJSExport.get().MatchString(clause) && (named || moved && prJSExportAll.get().MatchString(clause)) || moved && strings.Contains(clause, "...require(")
 	}
 }
 
 var (
-	prJSExport = prLazyRegexp(`^(?:export\b|(?:module\.)?exports\b)`)
+	prJSExport = lazyRegexp{expr: `^(?:export\b|(?:module\.)?exports\b)`}
 	// "export * as ns" gives out one name, ns.
-	prJSExportAll = prLazyRegexp(`^export\s*(?:type\s*)?\*\s*from\b|^(?:module\.)?exports\s*=\s*require\(`)
+	prJSExportAll = lazyRegexp{expr: `^export\s*(?:type\s*)?\*\s*from\b|^(?:module\.)?exports\s*=\s*require\(`}
 )
 
 // passedOn reports that a name old no longer declares can still be had there,

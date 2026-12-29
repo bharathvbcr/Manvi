@@ -1002,9 +1002,7 @@ func (r *ScanRunner) unreferenced(ctx context.Context, text ScanText, file, name
 	return "no match outside its own definition", true, nil
 }
 
-var scanDocPath = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile("`([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)`")
-})
+var scanDocPath = lazyRegexp{expr: "`([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)`"}
 
 var scanDocExt = map[string]bool{".go": true, ".rs": true, ".py": true, ".ts": true, ".tsx": true, ".js": true, ".mjs": true, ".json": true,
 	".md": true, ".yaml": true, ".yml": true, ".toml": true, ".sh": true, ".sql": true, ".html": true, ".css": true}
@@ -1049,7 +1047,7 @@ func (r *ScanRunner) scanDocs(ctx context.Context, st *scanState) {
 		}
 		var missing []string
 		seen := map[string]bool{}
-		for _, m := range scanDocPath().FindAllStringSubmatch(string(data), -1) {
+		for _, m := range scanDocPath.get().FindAllStringSubmatch(string(data), -1) {
 			ref := m[1]
 			if seen[ref] || !scanDocExt[filepath.Ext(ref)] || strings.HasPrefix(ref, ".") {
 				continue

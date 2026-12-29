@@ -72,9 +72,9 @@ func TestEveryCachePointMinimumIsForAModelServed(t *testing.T) {
 			t.Errorf("%s has no cache minimum", model)
 		}
 	}
-	for model := range cachePointMinTokens {
-		if _, ok := catalogue[model]; !ok {
-			t.Errorf("%s has a minimum and is not served", model)
+	for _, m := range cachePointMinTokens {
+		if _, ok := catalogue[m.model]; !ok {
+			t.Errorf("%s has a minimum and is not served", m.model)
 		}
 	}
 }

@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -548,9 +547,7 @@ func truncateRunes(s string, n int) string {
 	return string([]rune(s)[:n])
 }
 
-var refineSymbolPattern = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile("`([^`\\n]{1,128})`|\\b[A-Za-z_][A-Za-z0-9_]*\\(\\)|\\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+\\b")
-})
+var refineSymbolPattern = lazyRegexp{expr: "`([^`\\n]{1,128})`|\\b[A-Za-z_][A-Za-z0-9_]*\\(\\)|\\b[A-Z][a-z0-9]+(?:[A-Z][a-z0-9]*)+\\b"}
 
 func isValidRefineIdentifier(s string) bool {
 	if len(s) == 0 {
@@ -576,7 +573,7 @@ func isValidRefineIdentifier(s string) bool {
 func refineSymbols(text string) []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, match := range refineSymbolPattern().FindAllStringSubmatch(text, -1) {
+	for _, match := range refineSymbolPattern.get().FindAllStringSubmatch(text, -1) {
 		symbol := match[0]
 		if match[1] != "" {
 			symbol = match[1]
