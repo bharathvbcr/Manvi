@@ -109,6 +109,7 @@ func Sanitize(raw Observation, policy PrivacyPolicy) (Observation, error) {
 type frameDigests struct {
 	semantic [32]byte
 	frame    [32]byte
+	luma     *LumaGrid
 }
 
 // sanitizeFrame is Sanitize with the raw frame decoded once. With digest set it
@@ -208,7 +209,8 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 		return Observation{}, frameDigests{}, err
 	}
 	out.Screenshot.Base64 = base64.StdEncoding.EncodeToString(result.Bytes())
-	digests := frameDigests{semantic: bindMasks(semanticFingerprint(raw), masks)}
+	grid := SampleLumaGrid(masked)
+	digests := frameDigests{semantic: bindMasks(semanticFingerprint(raw), masks), luma: &grid}
 	if digest {
 		// Taken from the unmasked decode: masked is a separate image, so decoded
 		// still holds every original pixel.
