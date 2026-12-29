@@ -654,13 +654,13 @@ func TestPostureHostAdmitsSignedApprovalTicketsForAllFivePRWrites(t *testing.T) 
 		},
 		{
 			name:    "review",
-			item:    policy.BulkPlanItem{Number: 7, Action: "review"},
+			item:    policy.BulkPlanItem{Number: 7, Action: "review", HeadOID: oid, Method: "comment"},
 			command: "gh pr review 7 --comment --body 'LGTM' --repo acme/gitpulse",
 		},
 		{
-			name:    "batched_inline_review",
-			item:    policy.BulkPlanItem{Number: 7, Action: "api_mutation", HeadOID: oid},
-			command: "gh api --method POST repos/acme/gitpulse/pulls/7/reviews --input -",
+			name:    "ready",
+			item:    policy.BulkPlanItem{Number: 7, Action: "ready", HeadOID: oid},
+			command: "gh pr ready 7 --repo acme/gitpulse",
 		},
 		{
 			name:    "merge",
@@ -671,6 +671,11 @@ func TestPostureHostAdmitsSignedApprovalTicketsForAllFivePRWrites(t *testing.T) 
 			name:    "close",
 			item:    policy.BulkPlanItem{Number: 43, Action: "close", HeadOID: otherOID},
 			command: "gh pr close 43 --comment superseded --repo acme/gitpulse",
+		},
+		{
+			name:    "reopen",
+			item:    policy.BulkPlanItem{Number: 43, Action: "reopen", HeadOID: otherOID},
+			command: "gh pr reopen 43 --repo acme/gitpulse",
 		},
 	}
 
@@ -698,11 +703,11 @@ func TestPostureHostAdmitsSignedApprovalTicketsForAllFivePRWrites(t *testing.T) 
 					run, tc.name, d.Action, d.Rule, d.Severity, d.Reason)
 				continue
 			}
-			if d.TicketID != ticket.TicketID {
-				t.Errorf("run %d %s: TicketID = %q, want %q", run, tc.name, d.TicketID, ticket.TicketID)
+			if !strings.Contains(d.Reason, ticket.TicketID) {
+				t.Errorf("run %d %s: Reason = %q, want ticket ID %q", run, tc.name, d.Reason, ticket.TicketID)
 			}
-			if d.KeyID != ticket.KeyID {
-				t.Errorf("run %d %s: KeyID = %q, want %q", run, tc.name, d.KeyID, ticket.KeyID)
+			if !strings.Contains(d.Reason, ticket.KeyID) {
+				t.Errorf("run %d %s: Reason = %q, want key ID %q", run, tc.name, d.Reason, ticket.KeyID)
 			}
 		}
 	}

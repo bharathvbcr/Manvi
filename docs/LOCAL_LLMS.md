@@ -58,7 +58,7 @@ Settings that outlive a shell go into `.devcouncil/config.yaml`, a flat mapping 
 ```yaml
 llm.local.model: qwen3.8:27b-mlx
 llm.local.temperature: 0.7
-llm.local.core_tools_only: false
+llm.local.tool_surface: dynamic
 ```
 
 Resolution precedence is lowest-first:

@@ -6905,6 +6905,16 @@
           "type": "object",
           "required": true,
           "fields": {
+            "cache_read_tokens": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "cache_write_tokens": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
             "ceiling_nano_usd": {
               "type": "integer",
               "required": true
@@ -7179,6 +7189,76 @@
               }
             },
             "dead": {
+              "type": "object",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "fields": {
+                "coverage_gaps": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "files": {
+                  "type": "integer",
+                  "required": true
+                },
+                "hidden": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true
+                },
+                "items": {
+                  "type": "object",
+                  "required": true,
+                  "fields": {
+                    "shown": {
+                      "type": "integer",
+                      "required": true
+                    },
+                    "total": {
+                      "type": "integer",
+                      "required": true
+                    }
+                  }
+                },
+                "queried": {
+                  "type": "integer",
+                  "required": true
+                },
+                "reason": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "status": {
+                  "type": "string",
+                  "required": true,
+                  "enum": [
+                    "used",
+                    "skipped",
+                    "failed",
+                    "not_configured"
+                  ]
+                },
+                "truncated": {
+                  "type": "boolean",
+                  "required": false,
+                  "omitempty": true
+                },
+                "walk_incomplete": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                }
+              }
+            },
+            "dependents": {
               "type": "object",
               "required": false,
               "omitempty": true,
@@ -7832,6 +7912,11 @@
                 "type": "object",
                 "required": false,
                 "fields": {
+                  "cites": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
                   "id": {
                     "type": "string",
                     "required": true

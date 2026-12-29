@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -304,4 +305,41 @@ func drainUsage(t *testing.T, p llm.Provider, req llm.Request) llm.Usage {
 		t.Fatal(err)
 	}
 	return resp.Usage
+}
+
+// Requests that share the start of their first message get a point there,
+// with tools or without, and never more than Bedrock's four.
+func TestConverseCachePointEndsASharedPrefix(t *testing.T) {
+	_, _, everywhere := splitModels(t)
+	const model = "anthropic.claude-opus-5-5"
+	if !slices.Contains(everywhere, model) {
+		t.Fatalf("%s takes no point in messages", model)
+	}
+	request := func(n int, shared string, tools bool) llm.Request {
+		req := cacheRequest(model, long, long, shared)
+		req.Messages = []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock{Text: shared}, llm.TextBlock{Text: "who"}}}}
+		req.CachePrefixBlocks = n
+		if !tools {
+			req.Tools = nil
+		}
+		return req
+	}
+	points := func(raw string) (total int, afterShared bool) {
+		return strings.Count(raw, `"cachePoint"`), strings.Contains(raw, cachePointJSON+`,{"text":"who"}`)
+	}
+	for name, tc := range map[string]struct {
+		req    llm.Request
+		total  int
+		shared bool
+	}{
+		"with tools":         {request(1, long, true), 4, true},
+		"without tools":      {request(1, long, false), 1, true},
+		"nothing shared":     {request(0, long, false), 0, false},
+		"every block shared": {request(2, long, false), 0, false},
+		"too short to cache": {func() llm.Request { r := request(1, "x", false); r.System = ""; return r }(), 0, false},
+	} {
+		if total, shared := points(mustEncode(t, tc.req)); total != tc.total || shared != tc.shared {
+			t.Errorf("%s: %d point(s), after the shared block %v; want %d and %v", name, total, shared, tc.total, tc.shared)
+		}
+	}
 }
