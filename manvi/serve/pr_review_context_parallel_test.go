@@ -112,7 +112,7 @@ func sequentialPRContext(m *PRReviewModule, dm *orderedDevmap, root, head string
 	v.report.Skeletons, v.skeletons = prSkeletons(ctx, dm, scope.Impact.index, scope.FilesOmitted)
 	traces, tracePaths := prTraces(ctx, dm, scope)
 	v.report.Traces, v.traces = &traces, tracePaths
-	deps, depItems := prDependents(ctx, dm, newPRHeadFiles(root, head, keepText), scope, prCallerView{})
+	deps, depItems := prDependents(ctx, dm, newPRHeadFiles(root, head, keepText), scope, prCallerView{}, prDependentCodeOn())
 	v.report.Dependents, v.dependents = &deps, depItems
 	dead, deadItems := prDead(ctx, dm, scope)
 	v.report.Dead, v.dead = &dead, deadItems

@@ -76,8 +76,9 @@ type PRDevMapContext struct {
 	// devmap_slices: whether the reviewers were shown them, or the budget
 	// left them out. Absent when the caller supplied none.
 	Slices *PRDevMapContextPart `json:"slices,omitempty"`
-	// Dependents are the callers of the changed symbols outside the shown
-	// diff, with their source.
+	// Dependents are the callers DevMap's diff check reported, by name. With
+	// MANVI_EXP_REVIEW_DEPENDENT_CODE=1 they are every caller of the changed
+	// symbols outside the shown diff, with their source.
 	Dependents *PRDevMapContextPart `json:"dependents,omitempty"`
 }
 
@@ -194,7 +195,7 @@ func (m *PRReviewModule) buildPRContext(ctx context.Context, root, headSHA strin
 	parts := []func(){
 		func() { v.report.Clones, v.clones = m.prClones(ctx, blaster, root, headSHA, scope) },
 		func() {
-			part, deps := prDependents(ctx, blaster, files, scope, callers)
+			part, deps := prDependents(ctx, blaster, files, scope, callers, prDependentCodeOn())
 			v.report.Dependents, v.dependents = &part, deps
 		},
 		func() {

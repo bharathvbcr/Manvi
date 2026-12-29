@@ -45,6 +45,16 @@
       "hypothesis_summary": "On held-out external repositories, dctestselect, Manvi's affected-tests check and Manvi's auto-fix verification each pass at most 5% of changes known to break the suite and fail at most 2% of harmless ones, and the changed package plus its dependents, chosen without DevMap, does not match them on both misses and tests run.",
       "owning_loop": "manvi-verify",
       "study_path": "docs/research/affected-tests-gate.md"
+    },
+    {
+      "study_id": "review-dependent-code",
+      "repository": "Manvi",
+      "flag_name": "MANVI_EXP_REVIEW_DEPENDENT_CODE",
+      "flag_kind": "env",
+      "status": "iterate",
+      "hypothesis_summary": "Over 30 past pull requests that each brought in a defect fixed later, reviews that are shown the source of code depending on the change find at least 5 more of the known defects than reviews that are not, at no more than 1.5 times the cost and with no more false findings.",
+      "owning_loop": "manvi-pr-review",
+      "study_path": "docs/research/review-dependent-code.md"
     }
   ]
 }

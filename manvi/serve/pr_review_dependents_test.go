@@ -93,7 +93,7 @@ func readDependents(t *testing.T, dm *dependentDevmap, root, head string, scope 
 		}
 		scope.Impact.callers = items
 	}
-	return prDependents(t.Context(), dm, newPRHeadFiles(root, head, scrub), scope, callers)
+	return prDependents(t.Context(), dm, newPRHeadFiles(root, head, scrub), scope, callers, true)
 }
 
 func untouched(findings ...mapclient.DiffCheckFinding) prCallerView {
@@ -249,7 +249,7 @@ func TestPRDependentsShowTouchedAndAliasedCallers(t *testing.T) {
 
 func TestPRDependentsCountEachCallerOnce(t *testing.T) {
 	files := map[string]string{"a.go": "func Old(x int) { helper(x) }\n"}
-	var names, edges []string
+	names, edges := make([]string, 0, 12), make([]string, 0, 12)
 	spans := map[string]string{}
 	for i := range 12 {
 		file := fmt.Sprintf("u%02d.go", i)
@@ -283,7 +283,7 @@ func TestPRDependentsEndWithTheirDeadline(t *testing.T) {
 	}
 	gone, cancel := context.WithCancel(t.Context())
 	cancel()
-	part, deps = prDependents(gone, dm, newPRHeadFiles(root, head, keepText), scope, untouched(callerFinding("breaking_signature_changed", "a.go", "Old", "b.go::Big")))
+	part, deps = prDependents(gone, dm, newPRHeadFiles(root, head, keepText), scope, untouched(callerFinding("breaking_signature_changed", "a.go", "Old", "b.go::Big")), true)
 	if len(deps) != 1 || !strings.Contains(deps[0].withheld, "ran out of time") || part.Status != PRDevMapImpactFailed {
 		t.Fatalf("out of time: %+v %+v", part, deps)
 	}
@@ -307,6 +307,51 @@ func TestPRDependentsAskAboutEditedCallers(t *testing.T) {
 	}
 	if strings.Contains(got, "CHECK FIRST") || strings.Contains(got, "b_test") || callers.summarySection() != "" {
 		t.Errorf("an edited caller is stated as untouched, or a test is shown:\n%s", got)
+	}
+}
+
+// With the experiment off, a reviewer is told of the callers the diff check
+// reported and of no other, and none of their code is sent.
+func TestPRDependentsNameOnlyReportedCallersByDefault(t *testing.T) {
+	root, head, scope, dm := dependentRepo(t, map[string]string{
+		"a.go": "func Old(x int) { helper(x) }\n", "b.go": "func B() { Old() }\n", "c.go": "func C() { Old() }\n",
+		"d.go": "func D() { Old() }\n", "e.go": "func E() {\n\tGone := func() {}\n\tGone()\n}\n",
+	})
+	for _, f := range []string{"b", "c", "d"} {
+		dm.spans[f+".go"] = dependentItem(f+".go::"+strings.ToUpper(f), 1, 1)
+	}
+	dm.spans["e.go"] = dependentItem("e.go::E", 1, 4)
+	var edges []mapclient.Edge
+	if err := json.Unmarshal([]byte("["+callerEdge("b.go::B", "a.go::Old")+","+callerEdge("d.go::D", "a.go::Old")+"]"), &edges); err != nil {
+		t.Fatal(err)
+	}
+	scope.Impact.callers = edges
+	callers := untouched(callerFinding("breaking_signature_changed", "a.go", "Old", "b.go::B"), callerFinding("breaking_symbol_removed", "a.go", "Gone", "e.go::E"))
+	callers.edited = []mapclient.DiffCheckFinding{callerFinding("breaking_signature_changed", "a.go", "Old", "c.go::C")}
+	files := newPRHeadFiles(root, head, keepText)
+	part, deps := prDependents(t.Context(), dm, files, scope, callers, false)
+	got := renderDependents(part, deps, callers)
+	if !strings.Contains(got, "CHECK FIRST") || !strings.Contains(got, "b.go::B (source not shown") || !strings.Contains(got, "c.go::C (source not shown") {
+		t.Errorf("a reported caller is not named:\n%s", got)
+	}
+	for _, not := range []string{"```", "1| ", "d.go", "e.go", "func "} {
+		if strings.Contains(got, not) {
+			t.Errorf("%q is in:\n%s", not, got)
+		}
+	}
+	if part.Status != PRDevMapImpactUsed || part.Items != (PRImpactCount{Total: 2}) || len(part.CoverageGaps) != 0 || !strings.Contains(part.Reason, dependentCodeEnv) {
+		t.Errorf("part %+v", part)
+	}
+	// Nothing reported, nothing said.
+	part, deps = prDependents(t.Context(), dm, files, scope, prCallerView{}, false)
+	if got := renderDependents(part, deps, prCallerView{}); got != "" || len(deps) != 0 {
+		t.Errorf("%+v:\n%s", part, got)
+	}
+	for value, want := range map[string]bool{"": false, "0": false, "true": false, "1": true} {
+		t.Setenv(dependentCodeEnv, value)
+		if prDependentCodeOn() != want {
+			t.Errorf("%s=%q turns it on: %v", dependentCodeEnv, value, !want)
+		}
 	}
 }
 
