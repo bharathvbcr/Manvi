@@ -5,7 +5,7 @@ use desktop_core::err as error;
 use desktop_core::{
     Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Request, ResolvedTarget, Response,
-    Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve,
+    Result, Selector, Surface, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve,
     resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
@@ -592,9 +592,21 @@ fn dispatch(
                         "Visual target cache is full; observe again",
                     ));
                 }
+                let window = observed.surface.os_window().ok_or_else(|| {
+                    error(
+                        "visual_unsupported",
+                        "Visual anchors require an os_window surface",
+                    )
+                })?;
+                let capture = observed.screenshot.clone().ok_or_else(|| {
+                    error(
+                        "screenshot_required",
+                        "Visual anchors require a PNG screenshot",
+                    )
+                })?;
                 let mut worker = make_worker("resolve_target");
-                worker.window = Some(observed.window.clone());
-                worker.capture = Some(observed.screenshot.clone());
+                worker.window = Some(window);
+                worker.capture = Some(capture);
                 worker.observation_id = Some(payload.observation_id);
                 worker.visual_anchor = Some(anchor);
                 pending.insert(
@@ -809,7 +821,9 @@ fn cache_observation(session: &mut Session, mut observed: Observation) -> Result
     // after our own actions so intervening hardware input cannot be forgotten by
     // merely requesting another observation.
     session.input_stamp = observed.input_stamp.take();
-    session.window = observed.window.clone();
+    if let Some(window) = observed.surface.os_window() {
+        session.window = window;
+    }
     session.approvals.clear();
     session.visual_targets.clear();
     let value = serde_json::to_value(&observed)
@@ -873,7 +887,8 @@ fn completed(
                     pending: None,
                 },
             );
-            return Ok(json!({"session_id":id,"epoch":1,"window":window}));
+            let surface = Surface::from(window.clone());
+            return Ok(json!({"session_id":id,"epoch":1,"surface":surface,"window":window}));
         }
         if let Some(id) = &request.session_id {
             let session = sessions
@@ -888,7 +903,8 @@ fn completed(
             if request.op == "focus" {
                 let window: Window = decode(value)?;
                 session.window = window.clone();
-                return Ok(json!({"window": window, "epoch": session.epoch}));
+                let surface = Surface::from(window.clone());
+                return Ok(json!({"surface": surface, "window": window, "epoch": session.epoch}));
             }
             if request.op == "resolve_target" {
                 let target: ResolvedTarget = decode(value.clone())?;
@@ -1128,6 +1144,7 @@ fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use desktop_core::NodeHandle;
     // The lease deliberately crosses exec. Serialize fixture spawns so another
     // concurrent test cannot inherit a lease whose ownership it is not testing.
     use crate::platform::CHILD_FIXTURE_LOCK;
@@ -1202,21 +1219,21 @@ mod tests {
             enabled: true,
             editable: true,
             actions: vec!["set_value".into()],
-            native_path: vec![],
+            handle: NodeHandle::os_path(vec![]),
         };
         let observation = Observation {
             observation_id: "observed".into(),
             epoch: 1,
             captured_at_ms: now_ms(),
             tree_at_ms: now_ms(),
-            window: window.clone(),
+            surface: Surface::from(window.clone()),
             nodes: vec![node],
-            screenshot: desktop_core::Screenshot {
+            screenshot: Some(desktop_core::Screenshot {
                 mime_type: "image/png".into(),
                 base64: String::new(),
                 width: 100,
                 height: 100,
-            },
+            }),
             complete: true,
             pointer_motion: false,
             input_stamp: None,

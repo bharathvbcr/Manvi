@@ -10,9 +10,10 @@ use atspi::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, MAX_TEXT_BYTES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget,
-    Result, Screenshot, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, err,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, OBSERVE_SETTLE_MS, Observation, Receipt,
+    ResolvedTarget, Result, Screenshot, Surface, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    bounded_text, err, now_ms, revalidate_visual, same_target, state_difference, state_fingerprint,
+    validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -686,7 +687,7 @@ async fn describe(
         enabled: state.contains(State::Enabled) && state.contains(State::Sensitive),
         editable,
         actions,
-        native_path: path,
+        handle: NodeHandle::os_path(path),
     })
 }
 async fn tree(
@@ -758,8 +759,8 @@ async fn act(
     validate_state(expected_nodes, &nodes, expected_state)?;
     let index = nodes
         .iter()
-        .position(|n| n.native_path == node.native_path)
-        .ok_or_else(|| err("target_missing", "Target path disappeared"))?;
+        .position(|n| n.handle == node.handle)
+        .ok_or_else(|| err("target_missing", "Target handle disappeared"))?;
     if !same_target(node, &nodes[index]) {
         return Err(err("target_changed", "Target identity or geometry changed"));
     }
@@ -1226,9 +1227,9 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                 epoch: 0,
                 captured_at_ms: now_ms(),
                 tree_at_ms,
-                window,
+                surface: Surface::from(window),
                 nodes,
-                screenshot,
+                screenshot: Some(screenshot),
                 complete,
                 truncated_reason: if complete {
                     None

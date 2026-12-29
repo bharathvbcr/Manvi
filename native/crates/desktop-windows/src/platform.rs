@@ -2,9 +2,10 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget, Result, Screenshot,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, err, is_no_element,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    MAX_NODES, Node, NodeHandle, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget, Result,
+    Screenshot, Surface, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, err,
+    is_no_element, now_ms, revalidate_visual, same_target, state_difference, state_fingerprint,
+    validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -326,7 +327,7 @@ impl Automation {
                 enabled: element.CurrentIsEnabled().map_err(native)?.as_bool(),
                 editable,
                 actions,
-                native_path: path,
+                handle: NodeHandle::os_path(path),
             })
         }
     }
@@ -362,8 +363,14 @@ impl Automation {
         Ok((nodes, complete))
     }
     fn target(&self, window: &Window, node: &Node) -> Result<IUIAutomationElement> {
+        let path = node.handle.as_os_path().ok_or_else(|| {
+            err(
+                "invalid_target",
+                "Windows desktop target requires an os_path handle",
+            )
+        })?;
         let mut element = self.root(window)?;
-        for index in &node.native_path {
+        for index in path {
             element = self
                 .children(&element)?
                 .into_iter()
@@ -372,7 +379,7 @@ impl Automation {
         }
         let fresh = self.describe(
             &element,
-            node.native_path.clone(),
+            path.to_vec(),
             node.id.clone(),
             node.parent.clone(),
         )?;
@@ -865,9 +872,9 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 epoch: 0,
                 captured_at_ms: now_ms(),
                 tree_at_ms,
-                window,
+                surface: Surface::from(window),
                 nodes,
-                screenshot,
+                screenshot: Some(screenshot),
                 complete,
                 input_stamp: None,
                 // No hardware admission guard on this platform.

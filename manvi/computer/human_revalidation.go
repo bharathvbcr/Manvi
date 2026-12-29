@@ -33,6 +33,9 @@ func (r *workResult) approval(raw Observation, privacy PrivacyPolicy, s workflow
 	r.fingerprinted = true
 	for _, rung := range s.Ladder() {
 		if rung.Visual != nil {
+			if raw.Screenshot == nil {
+				return [32]byte{}, errors.New("visual anchor requires a PNG screenshot")
+			}
 			return r.takeoverFingerprint, nil
 		}
 	}
@@ -112,7 +115,7 @@ func reviewHumanAction(c Control, o *Observation, fingerprint [32]byte) (humanAc
 }
 
 func sameHumanTarget(a, b Node) bool {
-	if a.Role != b.Role || a.Name != b.Name || a.Enabled != b.Enabled || a.Editable != b.Editable || !slices.Equal(a.NativePath, b.NativePath) || !slices.Equal(a.Actions, b.Actions) {
+	if a.Role != b.Role || a.Name != b.Name || a.Enabled != b.Enabled || a.Editable != b.Editable || !a.Handle.Equal(b.Handle) || !slices.Equal(a.Actions, b.Actions) {
 		return false
 	}
 	if (a.Identifier == nil) != (b.Identifier == nil) || (a.Identifier != nil && *a.Identifier != *b.Identifier) {

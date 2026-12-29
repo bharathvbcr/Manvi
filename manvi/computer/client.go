@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,6 +54,19 @@ type Bounds struct {
 	Width  float64 `json:"width"`
 	Height float64 `json:"height"`
 }
+
+const (
+	SurfaceOSWindow      = "os_window"
+	SurfaceDOMFrame      = "dom_frame"
+	SurfaceScriptContext = "script_context"
+)
+
+const (
+	NodeHandleOSPath       = "os_path"
+	NodeHandleDOMBackendID = "dom_backend_id"
+	NodeHandleScriptKey    = "script_key"
+)
+
 type Window struct {
 	PID             uint32  `json:"pid"`
 	ID              uint64  `json:"window_id"`
@@ -62,18 +76,244 @@ type Window struct {
 	Foreground      bool    `json:"foreground"`
 	Scale           float64 `json:"scale"`
 }
+
+// Surface is a tagged execution surface supporting os_window, dom_frame, and
+// script_context variants. All fields are exported so ownedCopy can deep-copy
+// values without hidden references.
+type Surface struct {
+	Kind            string   `json:"kind"`
+	PID             uint32   `json:"pid,omitempty"`
+	WindowID        uint64   `json:"window_id,omitempty"`
+	Title           string   `json:"title,omitempty"`
+	ProcessIdentity string   `json:"process_identity,omitempty"`
+	Bounds          *Bounds  `json:"bounds,omitempty"`
+	Foreground      bool     `json:"foreground,omitempty"`
+	Scale           *float64 `json:"scale,omitempty"`
+	Origin          string   `json:"origin,omitempty"`
+	FrameID         string   `json:"frame_id,omitempty"`
+	URL             string   `json:"url,omitempty"`
+	Runtime         string   `json:"runtime,omitempty"`
+	ContextID       string   `json:"context_id,omitempty"`
+}
+
+func OSWindowSurface(w Window) Surface {
+	b := w.Bounds
+	scale := w.Scale
+	return Surface{
+		Kind:            SurfaceOSWindow,
+		PID:             w.PID,
+		WindowID:        w.ID,
+		Title:           w.Title,
+		ProcessIdentity: w.ProcessIdentity,
+		Bounds:          &b,
+		Foreground:      w.Foreground,
+		Scale:           &scale,
+	}
+}
+
+func DOMFrameSurface(origin, frameID, title string) Surface {
+	return Surface{
+		Kind:    SurfaceDOMFrame,
+		Origin:  origin,
+		FrameID: frameID,
+		Title:   title,
+	}
+}
+
+func ScriptContextSurface(runtime, contextID, title string) Surface {
+	return Surface{
+		Kind:      SurfaceScriptContext,
+		Runtime:   runtime,
+		ContextID: contextID,
+		Title:     title,
+	}
+}
+
+func (s Surface) Clone() Surface {
+	out := s
+	if s.Bounds != nil {
+		b := *s.Bounds
+		out.Bounds = &b
+	}
+	if s.Scale != nil {
+		sc := *s.Scale
+		out.Scale = &sc
+	}
+	return out
+}
+
+func (s Surface) OSWindow() (Window, bool) {
+	if s.Kind != SurfaceOSWindow {
+		return Window{}, false
+	}
+	var b Bounds
+	if s.Bounds != nil {
+		b = *s.Bounds
+	}
+	var scale float64
+	if s.Scale != nil {
+		scale = *s.Scale
+	}
+	return Window{
+		PID:             s.PID,
+		ID:              s.WindowID,
+		Title:           s.Title,
+		ProcessIdentity: s.ProcessIdentity,
+		Bounds:          b,
+		Foreground:      s.Foreground,
+		Scale:           scale,
+	}, true
+}
+
+func (s Surface) RequiresScreenshot() bool {
+	return s.Kind == SurfaceOSWindow
+}
+
+func (s Surface) EffectiveBounds() (Bounds, bool) {
+	if s.Bounds == nil {
+		return Bounds{}, false
+	}
+	return *s.Bounds, true
+}
+
+func (s Surface) EffectiveScale() (float64, bool) {
+	if s.Scale == nil {
+		return 0, false
+	}
+	return *s.Scale, true
+}
+
+func (s Surface) ValidIdentity() bool {
+	switch s.Kind {
+	case SurfaceOSWindow:
+		return s.PID != 0 && s.WindowID != 0
+	case SurfaceDOMFrame:
+		return s.Origin != "" && s.FrameID != ""
+	case SurfaceScriptContext:
+		return s.Runtime != "" && s.ContextID != ""
+	default:
+		return false
+	}
+}
+
+func (s Surface) SameIdentity(other Surface) bool {
+	if s.Kind != other.Kind {
+		return false
+	}
+	switch s.Kind {
+	case SurfaceOSWindow:
+		if s.PID != other.PID || s.WindowID != other.WindowID {
+			return false
+		}
+		if s.ProcessIdentity != "" && other.ProcessIdentity != "" && s.ProcessIdentity != other.ProcessIdentity {
+			return false
+		}
+		return true
+	case SurfaceDOMFrame:
+		return s.Origin == other.Origin && s.FrameID == other.FrameID
+	case SurfaceScriptContext:
+		return s.Runtime == other.Runtime && s.ContextID == other.ContextID
+	default:
+		return false
+	}
+}
+
+type surfaceIdentity struct {
+	Kind            string `json:"kind"`
+	PID             uint32 `json:"pid,omitempty"`
+	WindowID        uint64 `json:"window_id,omitempty"`
+	ProcessIdentity string `json:"process_identity,omitempty"`
+	Origin          string `json:"origin,omitempty"`
+	FrameID         string `json:"frame_id,omitempty"`
+	Runtime         string `json:"runtime,omitempty"`
+	ContextID       string `json:"context_id,omitempty"`
+}
+
+func (s Surface) identity() surfaceIdentity {
+	switch s.Kind {
+	case SurfaceOSWindow:
+		return surfaceIdentity{
+			Kind:            s.Kind,
+			PID:             s.PID,
+			WindowID:        s.WindowID,
+			ProcessIdentity: s.ProcessIdentity,
+		}
+	case SurfaceDOMFrame:
+		return surfaceIdentity{
+			Kind:    s.Kind,
+			Origin:  s.Origin,
+			FrameID: s.FrameID,
+		}
+	case SurfaceScriptContext:
+		return surfaceIdentity{
+			Kind:      s.Kind,
+			Runtime:   s.Runtime,
+			ContextID: s.ContextID,
+		}
+	default:
+		return surfaceIdentity{Kind: s.Kind}
+	}
+}
+
+// NodeHandle is a tagged stable node identity supporting os_path,
+// dom_backend_id, and script_key variants.
+type NodeHandle struct {
+	Kind      string   `json:"kind"`
+	Path      []uint32 `json:"path,omitempty"`
+	BackendID uint64   `json:"backend_id,omitempty"`
+	Key       string   `json:"key,omitempty"`
+}
+
+func OSPathHandle(path ...uint32) NodeHandle {
+	return NodeHandle{Kind: NodeHandleOSPath, Path: append([]uint32(nil), path...)}
+}
+
+func DOMBackendIDHandle(backendID uint64) NodeHandle {
+	return NodeHandle{Kind: NodeHandleDOMBackendID, BackendID: backendID}
+}
+
+func ScriptKeyHandle(key string) NodeHandle {
+	return NodeHandle{Kind: NodeHandleScriptKey, Key: key}
+}
+
+func (h NodeHandle) Clone() NodeHandle {
+	out := h
+	if h.Path != nil {
+		out.Path = append([]uint32(nil), h.Path...)
+	}
+	return out
+}
+
+func (h NodeHandle) Equal(other NodeHandle) bool {
+	if h.Kind != other.Kind {
+		return false
+	}
+	switch h.Kind {
+	case NodeHandleOSPath:
+		return slices.Equal(h.Path, other.Path)
+	case NodeHandleDOMBackendID:
+		return h.BackendID == other.BackendID
+	case NodeHandleScriptKey:
+		return h.Key == other.Key
+	case "":
+		return slices.Equal(h.Path, other.Path) && h.BackendID == other.BackendID && h.Key == other.Key
+	default:
+		return false
+	}
+}
+
 type Node struct {
-	ID         string   `json:"id"`
-	Role       string   `json:"role"`
-	Name       string   `json:"name"`
-	Value      *string  `json:"value,omitempty"`
-	Identifier *string  `json:"identifier,omitempty"`
-	Parent     *string  `json:"parent,omitempty"`
-	Bounds     *Bounds  `json:"bounds,omitempty"`
-	Enabled    bool     `json:"enabled"`
-	Editable   bool     `json:"editable"`
-	Actions    []string `json:"actions"`
-	NativePath []uint32 `json:"native_path"`
+	ID         string     `json:"id"`
+	Role       string     `json:"role"`
+	Name       string     `json:"name"`
+	Value      *string    `json:"value,omitempty"`
+	Identifier *string    `json:"identifier,omitempty"`
+	Parent     *string    `json:"parent,omitempty"`
+	Bounds     *Bounds    `json:"bounds,omitempty"`
+	Enabled    bool       `json:"enabled"`
+	Editable   bool       `json:"editable"`
+	Actions    []string   `json:"actions"`
+	Handle     NodeHandle `json:"handle"`
 }
 type Screenshot struct {
 	MIMEType string `json:"mime_type"`
@@ -82,14 +322,14 @@ type Screenshot struct {
 	Height   uint32 `json:"height"`
 }
 type Observation struct {
-	ID               string     `json:"observation_id"`
-	Epoch            uint64     `json:"epoch"`
-	CapturedAtMillis uint64     `json:"captured_at_ms"`
-	TreeAtMillis     uint64     `json:"tree_at_ms"`
-	Window           Window     `json:"window"`
-	Nodes            []Node     `json:"nodes"`
-	Screenshot       Screenshot `json:"screenshot"`
-	Complete         bool       `json:"complete"`
+	ID               string      `json:"observation_id"`
+	Epoch            uint64      `json:"epoch"`
+	CapturedAtMillis uint64      `json:"captured_at_ms"`
+	TreeAtMillis     uint64      `json:"tree_at_ms"`
+	Surface          Surface     `json:"surface"`
+	Nodes            []Node      `json:"nodes"`
+	Screenshot       *Screenshot `json:"screenshot,omitempty"`
+	Complete         bool        `json:"complete"`
 	// PointerMotion records that a person moved the pointer between admission
 	// and this observation. Hardware input that could change application state
 	// is refused instead of recorded, so this never means an action was let
@@ -105,11 +345,25 @@ type Selector struct {
 	AncestorName string                 `json:"ancestor_name,omitempty"`
 }
 type Session struct {
-	ID     string `json:"session_id"`
-	RunID  string `json:"run_id"`
-	Epoch  uint64 `json:"epoch"`
-	Window Window `json:"window"`
+	ID      string  `json:"session_id"`
+	RunID   string  `json:"run_id"`
+	Epoch   uint64  `json:"epoch"`
+	Surface Surface `json:"surface,omitempty"`
+	Window  Window  `json:"window,omitempty"`
 }
+
+// EffectiveSurface returns the session's tagged Surface, synthesizing an
+// os_window surface from legacy Session.Window when Surface is unset.
+func (s Session) EffectiveSurface() Surface {
+	if s.Surface.Kind != "" {
+		return s.Surface
+	}
+	if s.Window.PID != 0 || s.Window.ID != 0 || s.Window.Title != "" || s.Window.ProcessIdentity != "" {
+		return OSWindowSurface(s.Window)
+	}
+	return Surface{}
+}
+
 type Action struct {
 	ActionID      string   `json:"action_id"`
 	ObservationID string   `json:"observation_id"`
@@ -545,6 +799,12 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 		return s, err
 	}
 	s.RunID = runID
+	if s.Surface.Kind == "" && (s.Window.PID != 0 || s.Window.ID != 0) {
+		s.Surface = OSWindowSurface(s.Window)
+	}
+	if w, ok := s.Surface.OSWindow(); ok && s.Window.PID == 0 {
+		s.Window = w
+	}
 	if s.ID == "" || s.Epoch == 0 || s.Window.PID != pid {
 		return s, errors.New("invalid native attachment identity")
 	}
@@ -557,16 +817,28 @@ func (c *Client) Focus(ctx context.Context, s Session) (Session, error) {
 		return s, err
 	}
 	var reply struct {
-		Window Window `json:"window"`
-		Epoch  uint64 `json:"epoch"`
+		Surface Surface `json:"surface"`
+		Window  Window  `json:"window"`
+		Epoch   uint64  `json:"epoch"`
 	}
 	if err := json.Unmarshal(raw, &reply); err != nil {
 		return s, err
 	}
-	if reply.Epoch != s.Epoch || reply.Window.ID != s.Window.ID || reply.Window.PID != s.Window.PID || reply.Window.ProcessIdentity != s.Window.ProcessIdentity {
+	replySurface := reply.Surface
+	if replySurface.Kind == "" && (reply.Window.PID != 0 || reply.Window.ID != 0) {
+		replySurface = OSWindowSurface(reply.Window)
+	}
+	expected := s.EffectiveSurface()
+	if reply.Epoch != s.Epoch || !replySurface.ValidIdentity() || !expected.SameIdentity(replySurface) {
 		return s, errors.New("focus changed attached session identity")
 	}
-	s.Window = reply.Window
+	if expected.Kind == SurfaceOSWindow && replySurface.ProcessIdentity != expected.ProcessIdentity {
+		return s, errors.New("focus changed attached session identity")
+	}
+	s.Surface = replySurface
+	if w, ok := replySurface.OSWindow(); ok {
+		s.Window = w
+	}
 	return s, nil
 }
 func (c *Client) Observe(ctx context.Context, s Session) (Observation, error) {
@@ -578,7 +850,11 @@ func (c *Client) Observe(ctx context.Context, s Session) (Observation, error) {
 	if err := json.Unmarshal(raw, &o); err != nil {
 		return o, err
 	}
-	if o.ID == "" || o.Epoch != s.Epoch || o.Window.ProcessIdentity != s.Window.ProcessIdentity || o.Window.ID != s.Window.ID {
+	expected := s.EffectiveSurface()
+	if o.ID == "" || o.Epoch != s.Epoch || !o.Surface.ValidIdentity() || !expected.SameIdentity(o.Surface) {
+		return o, errors.New("native observation scope changed")
+	}
+	if expected.Kind == SurfaceOSWindow && o.Surface.ProcessIdentity != expected.ProcessIdentity {
 		return o, errors.New("native observation scope changed")
 	}
 	return o, nil

@@ -25,7 +25,7 @@ func observationFixture(t *testing.T) Observation {
 	}
 	value := "synthetic-member-42"
 	bounds := Bounds{10, 10, 40, 20}
-	return Observation{ID: "o", Epoch: 1, Complete: true, Window: Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}}, Nodes: []Node{{ID: "n", Role: "text_field", Name: "Member ID", Value: &value, Bounds: &bounds}}, Screenshot: Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}}
+	return Observation{ID: "o", Epoch: 1, Complete: true, Surface: OSWindowSurface(Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}}), Nodes: []Node{{ID: "n", Role: "text_field", Name: "Member ID", Value: &value, Bounds: &bounds}}, Screenshot: &Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}}
 }
 func TestPrivacyMasksBeforeSerializationAndOwnsData(t *testing.T) {
 	raw := observationFixture(t)
