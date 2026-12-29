@@ -491,6 +491,7 @@ fn capture(window: &Window) -> Result<Screenshot> {
             base64: STANDARD.encode(encoded.into_inner()),
             width: width as u32,
             height: height as u32,
+            delta_rect: None,
         })
     }
 }
@@ -877,6 +878,9 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 } else {
                     Some("node_or_depth_limit".into())
                 },
+                changed_rect: None,
+                verified_t: None,
+                heartbeat: false,
             })
             .map_err(|e| err("serialization", e.to_string()))
         }

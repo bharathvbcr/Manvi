@@ -76,10 +76,11 @@ type Node struct {
 	NativePath []uint32 `json:"native_path"`
 }
 type Screenshot struct {
-	MIMEType string `json:"mime_type"`
-	Base64   string `json:"base64"`
-	Width    uint32 `json:"width"`
-	Height   uint32 `json:"height"`
+	MIMEType  string     `json:"mime_type"`
+	Base64    string     `json:"base64"`
+	Width     uint32     `json:"width"`
+	Height    uint32     `json:"height"`
+	DeltaRect *[4]uint32 `json:"delta_rect,omitempty"`
 }
 type Observation struct {
 	ID               string     `json:"observation_id"`
@@ -94,8 +95,11 @@ type Observation struct {
 	// and this observation. Hardware input that could change application state
 	// is refused instead of recorded, so this never means an action was let
 	// through unchecked. Always false on platforms without an admission guard.
-	PointerMotion   bool   `json:"pointer_motion,omitempty"`
-	TruncatedReason string `json:"truncated_reason,omitempty"`
+	PointerMotion    bool      `json:"pointer_motion,omitempty"`
+	TruncatedReason  string    `json:"truncated_reason,omitempty"`
+	ChangedRect      *[]uint32 `json:"changed_rect,omitempty"`
+	VerifiedAtMillis uint64    `json:"verified_t,omitempty"`
+	Heartbeat        bool      `json:"heartbeat,omitempty"`
 }
 type Selector struct {
 	Visual       *workflow.VisualAnchor `json:"visual,omitempty"`
@@ -105,11 +109,23 @@ type Selector struct {
 	AncestorName string                 `json:"ancestor_name,omitempty"`
 }
 type Session struct {
-	ID     string `json:"session_id"`
-	RunID  string `json:"run_id"`
-	Epoch  uint64 `json:"epoch"`
-	Window Window `json:"window"`
+	ID           string   `json:"session_id"`
+	RunID        string   `json:"run_id"`
+	Epoch        uint64   `json:"epoch"`
+	Window       Window   `json:"window"`
+	Capabilities []string `json:"capabilities,omitempty"`
 }
+
+// HasCapability reports whether the broker negotiated capability cap for s.
+func (s Session) HasCapability(cap string) bool {
+	for _, c := range s.Capabilities {
+		if c == cap {
+			return true
+		}
+	}
+	return false
+}
+
 type Action struct {
 	ActionID      string   `json:"action_id"`
 	ObservationID string   `json:"observation_id"`
@@ -187,18 +203,20 @@ type pendingResult struct {
 	err      error
 }
 type Client struct {
-	cmd      *exec.Cmd
-	in       io.WriteCloser
-	write    chan struct{}
-	stopOnce sync.Once
-	stopErr  error
-	mu       sync.Mutex
-	pending  map[string]chan pendingResult
-	closed   bool
-	terminal error
-	next     atomic.Uint64
-	done     chan struct{}
-	waitErr  error
+	cmd           *exec.Cmd
+	in            io.WriteCloser
+	write         chan struct{}
+	stopOnce      sync.Once
+	stopErr       error
+	mu            sync.Mutex
+	pending       map[string]chan pendingResult
+	closed        bool
+	terminal      error
+	next          atomic.Uint64
+	done          chan struct{}
+	waitErr       error
+	deltaMu       sync.Mutex
+	deltaSessions map[string]*sessionDeltaState
 }
 
 func Start(ctx context.Context, binary string) (*Client, error) {
@@ -529,15 +547,27 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 		readOnly = []Selector{}
 	}
 	payload, err := json.Marshal(struct {
-		PID      uint32     `json:"pid"`
-		ReadOnly []Selector `json:"read_only_targets"`
-		Focus    bool       `json:"focus"`
-	}{pid, readOnly, focus})
+		PID          uint32     `json:"pid"`
+		ReadOnly     []Selector `json:"read_only_targets"`
+		Focus        bool       `json:"focus"`
+		Capabilities []string   `json:"capabilities,omitempty"`
+	}{pid, readOnly, focus, []string{CapabilityScreenDelta}})
 	if err != nil {
 		return Session{}, err
 	}
 	s := Session{RunID: runID}
 	raw, err := c.Call(ctx, "attach", &s, payload)
+	if err != nil && isUnknownCapabilitiesField(err) {
+		legacyPayload, merr := json.Marshal(struct {
+			PID      uint32     `json:"pid"`
+			ReadOnly []Selector `json:"read_only_targets"`
+			Focus    bool       `json:"focus"`
+		}{pid, readOnly, focus})
+		if merr != nil {
+			return Session{}, merr
+		}
+		raw, err = c.Call(ctx, "attach", &s, legacyPayload)
+	}
 	if err != nil {
 		return s, err
 	}
@@ -566,6 +596,7 @@ func (c *Client) Focus(ctx context.Context, s Session) (Session, error) {
 	if reply.Epoch != s.Epoch || reply.Window.ID != s.Window.ID || reply.Window.PID != s.Window.PID || reply.Window.ProcessIdentity != s.Window.ProcessIdentity {
 		return s, errors.New("focus changed attached session identity")
 	}
+	c.resetDeltaBaseline(s.ID)
 	s.Window = reply.Window
 	return s, nil
 }
@@ -580,6 +611,9 @@ func (c *Client) Observe(ctx context.Context, s Session) (Observation, error) {
 	}
 	if o.ID == "" || o.Epoch != s.Epoch || o.Window.ProcessIdentity != s.Window.ProcessIdentity || o.Window.ID != s.Window.ID {
 		return o, errors.New("native observation scope changed")
+	}
+	if err := c.reconstructObservation(s, &o); err != nil {
+		return Observation{}, err
 	}
 	return o, nil
 }
@@ -631,6 +665,7 @@ func (c *Client) dispatch(ctx context.Context, op string, s Session, a Action, m
 	if receipt.ActionID != a.ActionID {
 		return Receipt{}, errors.New(mismatch)
 	}
+	c.resetDeltaBaseline(s.ID)
 	return receipt, nil
 }
 func (c *Client) Approve(ctx context.Context, s Session, a Action) (string, error) {
@@ -662,8 +697,10 @@ func (c *Client) Control(ctx context.Context, s Session, op string) (Session, er
 		return s, err
 	}
 	if op == "detach" {
+		c.clearDeltaSession(s.ID)
 		return s, nil
 	}
+	c.resetDeltaBaseline(s.ID)
 	var result struct {
 		Epoch uint64 `json:"epoch"`
 	}
@@ -697,6 +734,7 @@ func (c *Client) Resume(ctx context.Context, s Session, observationID string) (S
 	if result.Epoch <= s.Epoch {
 		return s, errors.New("resume did not advance control epoch")
 	}
+	c.resetDeltaBaseline(s.ID)
 	s.Epoch = result.Epoch
 	return s, nil
 }

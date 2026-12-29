@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use crate::platform::{SupervisedChild, inherit_lease, terminate, watch_parent};
+use crate::region_delta::{CAPABILITY_SCREEN_DELTA, RegionDelta};
 use desktop_core::err as error;
 use desktop_core::{
     Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
@@ -36,6 +37,8 @@ struct Session {
     approvals: HashMap<String, String>,
     actions: HashMap<(String, Option<String>), (String, Response)>,
     pending: Option<String>,
+    screen_delta: bool,
+    delta_state: Option<RegionDelta>,
 }
 struct Pending {
     child: SupervisedChild,
@@ -447,6 +450,9 @@ fn dispatch(
             return Err(error("run_required", "Attach requires a bounded run_id"));
         }
         let attach: Attach = decode(request.payload.clone())?;
+        if attach.capabilities.len() > 16 {
+            return Err(error("policy_limit", "Too many requested capabilities"));
+        }
         if attach.read_only_targets.len() > 64 {
             return Err(error("policy_limit", "Too many read-only target selectors"));
         }
@@ -512,6 +518,9 @@ fn dispatch(
         session.input_stamp = None;
         session.visual_targets.clear();
         session.approvals.clear();
+        if let Some(delta) = &mut session.delta_state {
+            delta.reset();
+        }
         let result = json!({"epoch":session.epoch,"paused":true,"uncertain_delivery":uncertain});
         if request.op == "detach" {
             sessions.remove(
@@ -541,6 +550,9 @@ fn dispatch(
             session.input_stamp = None;
             session.visual_targets.clear();
             session.approvals.clear();
+            if let Some(delta) = &mut session.delta_state {
+                delta.reset();
+            }
             let mut worker = make_worker("focus");
             worker.window = Some(session.window.clone());
             pending.insert(
@@ -632,6 +644,9 @@ fn dispatch(
             session.observation = None;
             session.visual_targets.clear();
             session.approvals.clear();
+            if let Some(delta) = &mut session.delta_state {
+                delta.reset();
+            }
             Ok(Some(json!({"epoch":session.epoch,"paused":false})))
         }
         "approve" | "act" | "human_act" => {
@@ -812,8 +827,22 @@ fn cache_observation(session: &mut Session, mut observed: Observation) -> Result
     session.window = observed.window.clone();
     session.approvals.clear();
     session.visual_targets.clear();
-    let value = serde_json::to_value(&observed)
-        .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
+    let value = if session.screen_delta {
+        let delta = session.delta_state.get_or_insert_with(RegionDelta::new);
+        let ts = if observed.captured_at_ms > 0 {
+            observed.captured_at_ms
+        } else {
+            now_ms()
+        };
+        let wire = delta.encode_observation(&observed, ts)?;
+        serde_json::to_value(&wire)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))?
+    } else {
+        serde_json::to_value(&observed)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))?
+    };
+    // Always retain the full uncropped observation in broker memory for visual
+    // target matching (`resolve_target`).
     session.observation = Some(observed);
     Ok(value)
 }
@@ -831,6 +860,9 @@ fn suspend_external_interaction(session: &mut Session, response: &Response) {
         session.input_stamp = None;
         session.visual_targets.clear();
         session.approvals.clear();
+        if let Some(delta) = &mut session.delta_state {
+            delta.reset();
+        }
     }
 }
 
@@ -857,6 +889,10 @@ fn completed(
                 .run_id
                 .clone()
                 .ok_or_else(|| error("run_required", "Missing run ID"))?;
+            let screen_delta = attach
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_SCREEN_DELTA);
             sessions.insert(
                 id.clone(),
                 Session {
@@ -871,8 +907,22 @@ fn completed(
                     approvals: HashMap::new(),
                     actions: HashMap::new(),
                     pending: None,
+                    screen_delta,
+                    delta_state: if screen_delta {
+                        Some(RegionDelta::new())
+                    } else {
+                        None
+                    },
                 },
             );
+            if screen_delta {
+                return Ok(json!({
+                    "session_id": id,
+                    "epoch": 1,
+                    "window": window,
+                    "capabilities": [CAPABILITY_SCREEN_DELTA],
+                }));
+            }
             return Ok(json!({"session_id":id,"epoch":1,"window":window}));
         }
         if let Some(id) = &request.session_id {
@@ -946,6 +996,9 @@ fn completed(
             session.observation = None;
             session.visual_targets.clear();
             session.approvals.clear();
+            if let Some(delta) = &mut session.delta_state {
+                delta.reset();
+            }
             if let (Some(binding), Ok(action)) =
                 (operation.action_binding, decode::<Action>(request.payload))
             {
@@ -1164,6 +1217,8 @@ mod tests {
                 approvals: HashMap::new(),
                 actions: HashMap::new(),
                 pending: None,
+                screen_delta: false,
+                delta_state: None,
             },
         );
         let request = Request {
@@ -1216,11 +1271,15 @@ mod tests {
                 base64: String::new(),
                 width: 100,
                 height: 100,
+                delta_rect: None,
             },
             complete: true,
             pointer_motion: false,
             input_stamp: None,
             truncated_reason: None,
+            changed_rect: None,
+            verified_t: None,
+            heartbeat: false,
         };
         let session = Session {
             run_id: "run".into(),
@@ -1234,6 +1293,8 @@ mod tests {
             approvals: HashMap::new(),
             actions: HashMap::new(),
             pending: None,
+            screen_delta: false,
+            delta_state: None,
         };
         let request = Request {
             id: "request".into(),
@@ -1964,5 +2025,107 @@ mod tests {
 
         // Clean up remaining helper processes.
         pending.clear();
+    }
+
+    fn test_png_base64(
+        width: u32,
+        height: u32,
+        fill: [u8; 3],
+        patch: Option<([u32; 4], [u8; 3])>,
+    ) -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut img = image::RgbImage::from_pixel(width, height, image::Rgb(fill));
+        if let Some(([x0, y0, w, h], color)) = patch {
+            for y in y0..(y0 + h) {
+                for x in x0..(x0 + w) {
+                    img.put_pixel(x, y, image::Rgb(color));
+                }
+            }
+        }
+        let png = crate::region_delta::encode_rgb_png(&img).unwrap();
+        STANDARD.encode(png)
+    }
+
+    #[test]
+    fn screen_delta_cache_observation_emits_keyframe_unchanged_region_and_heartbeat() {
+        let (mut sessions, _) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        session.screen_delta = true;
+        session.delta_state = Some(RegionDelta::new());
+
+        let base_png = test_png_base64(64, 64, [20, 30, 40], None);
+        let mut obs = session.observation.clone().unwrap();
+        obs.screenshot.width = 64;
+        obs.screenshot.height = 64;
+        obs.screenshot.base64 = base_png.clone();
+        obs.captured_at_ms = 1_000;
+
+        // 1. Keyframe
+        let wire1: Observation =
+            serde_json::from_value(cache_observation(session, obs.clone()).unwrap()).unwrap();
+        assert_eq!(wire1.changed_rect, Some(vec![0, 0, 64, 64]));
+        assert_eq!(wire1.verified_t, Some(1_000));
+        assert!(!wire1.heartbeat);
+        assert!(wire1.screenshot.delta_rect.is_none());
+        assert!(!wire1.screenshot.base64.is_empty());
+
+        // 2. Unchanged -> empty base64 on wire, full screenshot retained in broker memory.
+        obs.captured_at_ms = 1_400;
+        let wire2: Observation =
+            serde_json::from_value(cache_observation(session, obs.clone()).unwrap()).unwrap();
+        assert_eq!(wire2.changed_rect, Some(vec![]));
+        assert_eq!(wire2.verified_t, Some(1_400));
+        assert!(!wire2.heartbeat);
+        assert!(wire2.screenshot.base64.is_empty());
+        assert!(
+            !session
+                .observation
+                .as_ref()
+                .unwrap()
+                .screenshot
+                .base64
+                .is_empty()
+        );
+
+        // 3. Small region change -> cropped payload with delta_rect.
+        obs.screenshot.base64 = test_png_base64(
+            64,
+            64,
+            [20, 30, 40],
+            Some(([8, 12, 10, 10], [200, 210, 220])),
+        );
+        obs.captured_at_ms = 1_600;
+        let wire3: Observation =
+            serde_json::from_value(cache_observation(session, obs.clone()).unwrap()).unwrap();
+        assert_eq!(wire3.changed_rect, Some(vec![8, 12, 10, 10]));
+        assert_eq!(wire3.screenshot.delta_rect, Some([8, 12, 10, 10]));
+        assert_eq!(wire3.verified_t, Some(1_600));
+        assert!(!wire3.heartbeat);
+        assert!(!wire3.screenshot.base64.is_empty());
+
+        // 4. Heartbeat after 1s unchanged -> full PNG with changed_rect: [] and heartbeat: true.
+        obs.captured_at_ms = 2_600;
+        let wire4: Observation =
+            serde_json::from_value(cache_observation(session, obs).unwrap()).unwrap();
+        assert_eq!(wire4.changed_rect, Some(vec![]));
+        assert!(wire4.screenshot.delta_rect.is_none());
+        assert_eq!(wire4.verified_t, Some(2_600));
+        assert!(wire4.heartbeat);
+        assert!(!wire4.screenshot.base64.is_empty());
+    }
+
+    #[test]
+    fn legacy_session_without_screen_delta_omits_delta_fields() {
+        let (mut sessions, _) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        let mut obs = session.observation.clone().unwrap();
+        obs.screenshot.width = 32;
+        obs.screenshot.height = 32;
+        obs.screenshot.base64 = test_png_base64(32, 32, [50, 50, 50], None);
+        let val = cache_observation(session, obs).unwrap();
+        assert!(val.get("changed_rect").is_none());
+        assert!(val.get("verified_t").is_none());
+        assert!(val.get("heartbeat").is_none());
+        assert!(val["screenshot"].get("delta_rect").is_none());
     }
 }

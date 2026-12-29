@@ -347,6 +347,7 @@ impl Display {
             base64: STANDARD.encode(encoded.into_inner()),
             width: u32::from(width),
             height: u32::from(height),
+            delta_rect: None,
         })
     }
     fn exact_pointer_recipient(&self, window: &Window, x: i16, y: i16) -> Result<()> {
@@ -1235,6 +1236,9 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                 } else {
                     Some("node_or_depth_limit".into())
                 },
+                changed_rect: None,
+                verified_t: None,
+                heartbeat: false,
             })
             .map_err(native)
         }
@@ -1405,7 +1409,7 @@ fn diagnostic_selected_window_roots() {
     tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
             let display = Display::new().unwrap();
-            let window = display.attach(&Attach { pid, window_id: None, focus: false, read_only_targets: Vec::new() }).unwrap();
+            let window = display.attach(&Attach { pid, window_id: None, focus: false, read_only_targets: Vec::new(), capabilities: Vec::new() }).unwrap();
             println!("selected_x11_window={}", serde_json::to_string(&window).unwrap());
             let connection = AccessibilityConnection::new().await.unwrap();
             let registry = connection.root_accessible_on_registry().await.unwrap();
