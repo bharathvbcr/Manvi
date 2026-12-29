@@ -488,7 +488,7 @@ sleep 3
             version: "0.2.3",
             commit: PINNED_DEVCOUNCIL_COMMIT,
             schemas: {
-              devmap_store: { current_schema_version: 48, min_reader_schema_version: 30 },
+              devmap_store: { current_schema_version: 48, min_reader_schema_version: 48 },
               dc_store: { schema_version: 11, workbench_schema: 17 },
             },
           },

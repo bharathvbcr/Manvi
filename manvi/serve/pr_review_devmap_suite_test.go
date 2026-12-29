@@ -15,7 +15,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 )
 
-// fakeFullPRDevmap implements DevmapClient, prReviewBlaster, prReviewDepsClient,
+// fakeFullPRDevmap implements DevmapClient, prReviewBlaster,
 // prReviewDeadClient, and prReviewIndexRefresher for testing the full DevMap
 // query suite and per-worktree refresh behavior.
 type fakeFullPRDevmap struct {
@@ -25,9 +25,6 @@ type fakeFullPRDevmap struct {
 	blastSeq   []string
 	blastIdx   int
 	indexBySeq []*mapclient.Status
-
-	depsByFile map[string]mapclient.Result[mapclient.Edge]
-	depsErr    error
 
 	deadRes mapclient.DeadResult
 	deadErr error
@@ -52,6 +49,7 @@ func (f *fakeFullPRDevmap) Extended(ctx context.Context, q devmapext.Query) (map
 		if idx >= len(f.blastSeq) {
 			idx = len(f.blastSeq) - 1
 		}
+		f.last = f.blastSeq[idx]
 		f.blastIdx++
 		status := &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 7}
 		if idx < len(f.indexBySeq) && f.indexBySeq[idx] != nil {
@@ -74,18 +72,6 @@ func (f *fakeFullPRDevmap) Advanced(_ context.Context, q mapclient.AdvancedQuery
 		return res, nil
 	}
 	return mapclient.AdvancedResult{}, errors.New("fake devmap: no advanced answer")
-}
-
-func (f *fakeFullPRDevmap) Deps(_ context.Context, file string) (mapclient.Result[mapclient.Edge], error) {
-	if f.depsErr != nil {
-		return mapclient.Result[mapclient.Edge]{}, f.depsErr
-	}
-	if res, ok := f.depsByFile[file]; ok {
-		return res, nil
-	}
-	return mapclient.Result[mapclient.Edge]{
-		Index: &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 7},
-	}, nil
 }
 
 func (f *fakeFullPRDevmap) Dead(_ context.Context) (mapclient.DeadResult, error) {
@@ -193,20 +179,8 @@ func TestPRReviewDevMapCallerConfidenceAndDirectCalleesSnapshotVerified(t *testi
 	dm := &fakeFullPRDevmap{
 		blastSeq:   []string{blast},
 		indexBySeq: []*mapclient.Status{snap},
-		depsByFile: map[string]mapclient.Result[mapclient.Edge]{
-			"a.go": {
-				Items: []mapclient.Edge{{
-					SourceFile:   "a.go",
-					SourceSymbol: "a.go::Clamp",
-					TargetFile:   "math.go",
-					TargetSymbol: "math.go::Min",
-					Kind:         "Calls",
-					Confidence:   0.98,
-				}},
-				Index: snap,
-			},
-		},
 	}
+	dm.callees = []mapclient.Edge{{SourceFile: "a.go", SourceSymbol: "a.go::Clamp", TargetFile: "math.go", TargetSymbol: "math.go::Min", Kind: "Calls", Confidence: 0.98}}
 	mod, calls := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dm })
 	res := runReview(t, mod, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
 	imp := res.DevMapImpact
@@ -229,17 +203,13 @@ func TestPRReviewDevMapCallerConfidenceAndDirectCalleesSnapshotVerified(t *testi
 		}
 	}
 
-	// Mismatched snapshot on Deps must discard callees and record a coverage gap.
+	// Edges of another snapshot are discarded, with a coverage gap.
 	dmMismatch := &fakeFullPRDevmap{
 		blastSeq:   []string{blast},
 		indexBySeq: []*mapclient.Status{snap},
-		depsByFile: map[string]mapclient.Result[mapclient.Edge]{
-			"a.go": {
-				Items: []mapclient.Edge{{SourceFile: "a.go", SourceSymbol: "a.go::Clamp", TargetSymbol: "stale.go::Old", Kind: "Calls", Confidence: 0.9}},
-				Index: &mapclient.Status{DBPath: snap.DBPath, GenerationID: 999},
-			},
-		},
 	}
+	dmMismatch.callees = []mapclient.Edge{{SourceFile: "a.go", SourceSymbol: "a.go::Clamp", TargetSymbol: "stale.go::Old", Kind: "Calls", Confidence: 0.9}}
+	dmMismatch.edgeIndex = &mapclient.Status{DBPath: snap.DBPath, GenerationID: 999}
 	mod2, calls2 := reviewModuleWith(t, func(context.Context, string) DevmapClient { return dmMismatch })
 	res2 := runReview(t, mod2, PRReviewParams{CheckoutPath: root, BaseSHA: base, HeadSHA: head})
 	if res2.DevMapImpact.DirectCallees != nil && res2.DevMapImpact.DirectCallees.Total != 0 {
@@ -520,19 +490,14 @@ func TestPRReviewNewContextPartsSecretPathFilterUntrustedDelimitersAndRedaction(
 	dm := &fakeFullPRDevmap{
 		blastSeq:   []string{blast},
 		indexBySeq: []*mapclient.Status{snap},
-		depsByFile: map[string]mapclient.Result[mapclient.Edge]{
-			"a.go": {
-				Items: []mapclient.Edge{
-					{SourceFile: "a.go", SourceSymbol: "a.go::Clamp", TargetFile: "math.go", TargetSymbol: "math.go::Min_" + secretVal, Kind: "Calls", Confidence: 0.98},
-					{SourceFile: "a.go", SourceSymbol: "a.go::Clamp", TargetFile: ".env", TargetSymbol: ".env::API_KEY", Kind: "Reads", Confidence: 0.99},
-				},
-				Index: snap,
-			},
-		},
 		fakeBlastDevmap: fakeBlastDevmap{
 			byKind: map[mapclient.QueryKind]string{
 				devmapext.QueryClones:   `{"groups":{"items":[]}}`,
 				devmapext.QuerySuspects: suspectsJSON,
+			},
+			callees: []mapclient.Edge{
+				{SourceFile: "a.go", SourceSymbol: "a.go::Clamp", TargetFile: "math.go", TargetSymbol: "math.go::Min_" + secretVal, Kind: "Calls", Confidence: 0.98},
+				{SourceFile: "a.go", SourceSymbol: "a.go::Clamp", TargetFile: ".env", TargetSymbol: ".env::API_KEY", Kind: "Reads", Confidence: 0.99},
 			},
 		},
 		advByKind: map[mapclient.QueryKind]mapclient.AdvancedResult{
