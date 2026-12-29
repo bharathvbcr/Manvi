@@ -75,6 +75,18 @@ type Node struct {
 	Actions    []string `json:"actions"`
 	NativePath []uint32 `json:"native_path"`
 }
+
+// ObservationMode selects how the native broker captures the attached window.
+// Bracketed captures a settled tree, screenshot pixels, and a second tree walk;
+// Semantic performs one window identity check and one accessibility tree walk
+// with no screenshot or settle pause.
+type ObservationMode string
+
+const (
+	ObservationModeBracketed ObservationMode = "bracketed"
+	ObservationModeSemantic  ObservationMode = "semantic"
+)
+
 type Screenshot struct {
 	MIMEType string `json:"mime_type"`
 	Base64   string `json:"base64"`
@@ -82,14 +94,15 @@ type Screenshot struct {
 	Height   uint32 `json:"height"`
 }
 type Observation struct {
-	ID               string     `json:"observation_id"`
-	Epoch            uint64     `json:"epoch"`
-	CapturedAtMillis uint64     `json:"captured_at_ms"`
-	TreeAtMillis     uint64     `json:"tree_at_ms"`
-	Window           Window     `json:"window"`
-	Nodes            []Node     `json:"nodes"`
-	Screenshot       Screenshot `json:"screenshot"`
-	Complete         bool       `json:"complete"`
+	ID               string          `json:"observation_id"`
+	Epoch            uint64          `json:"epoch"`
+	CapturedAtMillis uint64          `json:"captured_at_ms"`
+	TreeAtMillis     uint64          `json:"tree_at_ms"`
+	Window           Window          `json:"window"`
+	Nodes            []Node          `json:"nodes"`
+	Screenshot       Screenshot      `json:"screenshot"`
+	Mode             ObservationMode `json:"mode,omitempty"`
+	Complete         bool            `json:"complete"`
 	// PointerMotion records that a person moved the pointer between admission
 	// and this observation. Hardware input that could change application state
 	// is refused instead of recorded, so this never means an action was let
@@ -570,8 +583,34 @@ func (c *Client) Focus(ctx context.Context, s Session) (Session, error) {
 	return s, nil
 }
 func (c *Client) Observe(ctx context.Context, s Session) (Observation, error) {
+	return c.ObserveMode(ctx, s, ObservationModeBracketed)
+}
+
+// ObserveMode requests an observation in the explicit capture mode ("bracketed"
+// or "semantic"). Empty mode defaults to bracketed. A bracketed request never
+// accepts a semantic response.
+func (c *Client) ObserveMode(ctx context.Context, s Session, mode ObservationMode) (Observation, error) {
 	var o Observation
-	raw, err := c.Call(ctx, "observe", &s, nil)
+	if mode == "" {
+		mode = ObservationModeBracketed
+	}
+	var payload json.RawMessage
+	switch mode {
+	case ObservationModeBracketed:
+		// Omit payload for bracketed requests so wire framing stays identical to
+		// older brokers that default omitted/null observe payloads to bracketed.
+	case ObservationModeSemantic:
+		var err error
+		payload, err = json.Marshal(struct {
+			Mode ObservationMode `json:"mode"`
+		}{Mode: ObservationModeSemantic})
+		if err != nil {
+			return o, err
+		}
+	default:
+		return o, fmt.Errorf("invalid observation mode %q", mode)
+	}
+	raw, err := c.Call(ctx, "observe", &s, payload)
 	if err != nil {
 		return o, err
 	}
@@ -580,6 +619,9 @@ func (c *Client) Observe(ctx context.Context, s Session) (Observation, error) {
 	}
 	if o.ID == "" || o.Epoch != s.Epoch || o.Window.ProcessIdentity != s.Window.ProcessIdentity || o.Window.ID != s.Window.ID {
 		return o, errors.New("native observation scope changed")
+	}
+	if mode == ObservationModeBracketed && o.Mode == ObservationModeSemantic {
+		return Observation{}, errors.New("broker returned semantic observation for bracketed request")
 	}
 	return o, nil
 }

@@ -51,3 +51,28 @@ func TestCaptureKeeperKeepsOnlyAFrameThatFollowsAnotherSinceTheLastScreenChange(
 		})
 	}
 }
+
+func TestCaptureKeeperRetainsSettledSemanticPostActionObservation(t *testing.T) {
+	var k captureKeeper
+	k.screenChanged()
+	// A settled semantic post-action observation is kept immediately (since == 1).
+	semSettled := &retainedObservation{safe: Observation{ID: "sem-after", Mode: ObservationModeSemantic}, settled: true}
+	k.captured(semSettled)
+	if k.kept != semSettled {
+		t.Fatalf("expected settled semantic post-action observation to be kept, got %v", k.kept)
+	}
+
+	// An unsettled semantic observation right after a screen change is not kept.
+	k.screenChanged()
+	k.captured(&retainedObservation{safe: Observation{ID: "sem-unsettled", Mode: ObservationModeSemantic}, settled: false})
+	if k.kept != nil {
+		t.Fatalf("expected unsettled semantic observation not to be kept, got %v", k.kept)
+	}
+
+	// A bracketed observation right after a screen change is never kept on since == 1.
+	k.screenChanged()
+	k.captured(&retainedObservation{safe: Observation{ID: "brk-after", Mode: ObservationModeBracketed}, settled: true})
+	if k.kept != nil {
+		t.Fatalf("expected bracketed observation not to be kept on since == 1, got %v", k.kept)
+	}
+}

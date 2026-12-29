@@ -5,10 +5,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, InputStamp,
-    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt,
-    ResolvedTarget, Result, Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, err, now_ms, observe_bracketed, revalidate_visual, same_target, settle_attach,
-    validate_state,
+    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, ObservationMode,
+    Receipt, ResolvedTarget, Result, Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch,
+    Window, WorkerRequest, err, now_ms, observe_bracketed, observe_semantic, revalidate_visual,
+    same_target, settle_attach, validate_state,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker};
@@ -1062,27 +1062,49 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             let expected = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            // One flow owns the order of the reads (desktop_core::capture_flow):
-            // two enumerations, two tree walks and exactly one image, which is
-            // the image returned.
-            let bracketed = observe_bracketed(
-                &mut LiveSource {
-                    pid: expected.pid,
-                    window_id: expected.window_id,
-                },
-                &expected.process_identity,
-            )?;
+            let mut source = LiveSource {
+                pid: expected.pid,
+                window_id: expected.window_id,
+            };
+            let (window, nodes, complete, tree_at_ms, captured_at_ms, screenshot) =
+                match request.observe_mode {
+                    ObservationMode::Bracketed => {
+                        // One flow owns the order of the reads (desktop_core::capture_flow):
+                        // two enumerations, two tree walks and exactly one image, which is
+                        // the image returned.
+                        let bracketed = observe_bracketed(&mut source, &expected.process_identity)?;
+                        (
+                            bracketed.window,
+                            bracketed.nodes,
+                            bracketed.complete,
+                            bracketed.tree_at_ms,
+                            bracketed.captured_at_ms,
+                            bracketed.screenshot,
+                        )
+                    }
+                    ObservationMode::Semantic => {
+                        let semantic = observe_semantic(&mut source, &expected.process_identity)?;
+                        (
+                            semantic.window,
+                            semantic.nodes,
+                            semantic.complete,
+                            semantic.tree_at_ms,
+                            semantic.captured_at_ms,
+                            Screenshot::default(),
+                        )
+                    }
+                };
             pointer_motion |= input_guard::check_semantic(&input_stamp)?
                 == input_guard::Interference::PointerMotion;
-            let complete = bracketed.complete;
             let observation = Observation {
                 observation_id: String::new(),
                 epoch: 0,
-                captured_at_ms: bracketed.captured_at_ms,
-                tree_at_ms: bracketed.tree_at_ms,
-                window: bracketed.window,
-                nodes: bracketed.nodes,
-                screenshot: bracketed.screenshot,
+                captured_at_ms,
+                tree_at_ms,
+                window,
+                nodes,
+                screenshot,
+                mode: request.observe_mode,
                 complete,
                 pointer_motion,
                 input_stamp: Some(input_stamp),

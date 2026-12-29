@@ -23,6 +23,13 @@ type Desktop interface {
 	HumanAct(context.Context, Session, Action) (Receipt, error)
 }
 
+// ModeObserver is an optional extension of Desktop that supports explicit
+// semantic vs bracketed observation modes. Desktops that do not implement it
+// always use Observe (bracketed).
+type ModeObserver interface {
+	ObserveMode(context.Context, Session, ObservationMode) (Observation, error)
+}
+
 // Focuser is required for native approval revalidation and explicit focus.
 // It invalidates older observations without changing the session epoch.
 type Focuser interface {
@@ -354,7 +361,7 @@ func (k *captureKeeper) captured(got *retainedObservation) {
 		return
 	}
 	k.since++
-	if k.since >= 2 {
+	if k.since >= 2 || (got.settled && got.safe.Mode == ObservationModeSemantic) {
 		k.kept = got
 	}
 }
@@ -368,6 +375,7 @@ type retainedObservation struct {
 	semantic [32]byte
 	takeover [32]byte
 	at       time.Time
+	settled  bool
 }
 
 func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.State) {
@@ -1127,6 +1135,98 @@ func observedValue(opts RunOptions, outputs map[string]workflow.Value, command w
 	return ParseValue(text, typ, currency)
 }
 
+func observeDesktop(ctx context.Context, d Desktop, s Session, mode ObservationMode) (Observation, error) {
+	if mo, ok := d.(ModeObserver); ok {
+		return mo.ObserveMode(ctx, s, mode)
+	}
+	return d.Observe(ctx, s)
+}
+
+// observeModeForCommand chooses semantic mode for read-only semantic commands
+// and forces bracketed mode for any step that uses a visual anchor, requests
+// human approval (Effect == "change"), or requires visual audit evidence.
+func observeModeForCommand(command workflow.Command) ObservationMode {
+	if command.Step.Effect == "change" {
+		return ObservationModeBracketed
+	}
+	for _, rung := range command.Selector.Ladder() {
+		if rung.Visual != nil {
+			return ObservationModeBracketed
+		}
+	}
+	return ObservationModeSemantic
+}
+
+func isSemanticReadStep(command workflow.Command) bool {
+	if command.Step.Effect == "change" {
+		return false
+	}
+	switch command.Step.Kind {
+	case "extract", "assert", "branch", "wait":
+	default:
+		return false
+	}
+	for _, rung := range command.Selector.Ladder() {
+		if rung.Visual != nil {
+			return false
+		}
+	}
+	return true
+}
+
+func tryReuseSemanticPostAction(ctx context.Context, opts RunOptions, session Session, outputs map[string]workflow.Value, command workflow.Command, kept *retainedObservation) (workResult, bool) {
+	if command.Kind != "observe" || command.Refocus || !isSemanticReadStep(command) {
+		return workResult{}, false
+	}
+	if kept == nil || !kept.settled || kept.safe.Mode != ObservationModeSemantic || kept.safe.ID == "" || kept.safe.Epoch != session.Epoch || !kept.safe.Complete || time.Since(kept.at) > reuseMaxAge {
+		return workResult{}, false
+	}
+	safe := ownedObservation(kept.safe)
+	target, index, err := resolveLadder(ctx, opts.Desktop, session, safe, opts.Privacy, command.Selector)
+	if err != nil || target.Node == nil {
+		return workResult{}, false
+	}
+	node := *target.Node
+	val, err := observedValue(opts, outputs, command, safe, node)
+	if err != nil {
+		return workResult{}, false
+	}
+	if command.Step.Kind == "wait" && command.Step.Predicate.Op != "exists" {
+		expected, err := workflow.Resolve(command.Step.Predicate.Expected, opts.Inputs, outputs)
+		if err != nil {
+			return workResult{}, false
+		}
+		if !workflow.Compare(val, command.Step.Predicate.Op, expected) {
+			return workResult{}, false
+		}
+	}
+	r := workResult{
+		epoch:               session.Epoch,
+		command:             command,
+		observation:         &safe,
+		fingerprint:         kept.semantic,
+		takeoverFingerprint: kept.takeover,
+		semantic:            kept.semantic,
+		fingerprinted:       true,
+		retain:              kept,
+		event: workflow.Event{
+			Kind:     "observed",
+			ActionID: command.ActionID,
+			Observation: workflow.Observation{
+				ID:            safe.ID,
+				Complete:      true,
+				Matches:       1,
+				StrategyIndex: index,
+				Target:        command.Step.Target,
+				TargetID:      node.ID,
+				Actionable:    node.Enabled,
+				Value:         val,
+			},
+		},
+	}
+	return r, true
+}
+
 func perform(ctx context.Context, opts RunOptions, session Session, outputs map[string]workflow.Value, command workflow.Command, reviewed [32]byte, kept *retainedObservation) workResult {
 	if command.Kind == "resolve" {
 		return performResolve(ctx, opts, session, outputs, command, kept)
@@ -1269,11 +1369,15 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			return r
 		}
 	}
+	if reused, ok := tryReuseSemanticPostAction(ctx, opts, session, outputs, command, kept); ok {
+		return reused
+	}
 	// A monotonic reading taken before the call, so the frame is never dated later
 	// than it was taken and a wall-clock step cannot stretch or shrink its age.
 	// The broker's own frame stamps are wall-clock and are not used.
 	capturedAt := time.Now()
-	raw, err := opts.Desktop.Observe(ctx, session)
+	mode := observeModeForCommand(command)
+	raw, err := observeDesktop(ctx, opts.Desktop, session, mode)
 	if err != nil {
 		r.err = err
 		return r
@@ -1325,7 +1429,8 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 	// Offered to the run loop, which keeps it only if it is not the first frame
 	// taken since the last dispatch (see the result handler).
 	if raw.Complete {
-		r.retain = &retainedObservation{safe: ownedObservation(safe), semantic: r.semantic, takeover: r.takeoverFingerprint, at: capturedAt}
+		settled := safe.Mode == ObservationModeSemantic && command.Kind == "observe_after"
+		r.retain = &retainedObservation{safe: ownedObservation(safe), semantic: r.semantic, takeover: r.takeoverFingerprint, at: capturedAt, settled: settled}
 	}
 	return r
 }

@@ -126,6 +126,60 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 	if !raw.Complete || len(raw.Nodes) > 2000 {
 		return Observation{}, frameDigests{}, errors.New("incomplete accessibility evidence cannot establish capture privacy")
 	}
+	if raw.Mode == ObservationModeSemantic {
+		if raw.Screenshot.Base64 != "" || raw.Screenshot.MIMEType != "" || raw.Screenshot.Width != 0 || raw.Screenshot.Height != 0 {
+			return Observation{}, frameDigests{}, errors.New("semantic observation must not carry screenshot bytes")
+		}
+		out := raw
+		out.Nodes = make([]Node, len(raw.Nodes))
+		out.Window.Title = policy.Scrub(out.Window.Title)
+		plan := policy.plan(raw.Nodes)
+		for i, node := range raw.Nodes {
+			n := node
+			n.Actions = append([]string(nil), node.Actions...)
+			n.NativePath = append([]uint32(nil), node.NativePath...)
+			if node.Identifier != nil {
+				s := policy.Scrub(*node.Identifier)
+				n.Identifier = &s
+			}
+			if node.Parent != nil {
+				s := *node.Parent
+				n.Parent = &s
+			}
+			if node.Bounds != nil {
+				bounds := *node.Bounds
+				n.Bounds = &bounds
+			}
+			n.Name = policy.Scrub(n.Name)
+			if node.Value != nil {
+				v := policy.Scrub(*node.Value)
+				n.Value = &v
+			}
+			if hide := plan.hide[i]; hide.name || hide.value || hide.identifier {
+				if hide.name {
+					n.Name = redactedText
+				}
+				if hide.value && n.Value != nil {
+					v := redactedText
+					n.Value = &v
+				}
+				if hide.identifier && n.Identifier != nil {
+					s := redactedText
+					n.Identifier = &s
+				}
+			}
+			if plan.sensitive[i] {
+				v := redactedText
+				n.Value = &v
+			}
+			out.Nodes[i] = n
+		}
+		digests := frameDigests{semantic: bindMasks(semanticFingerprint(raw), nil)}
+		return out, digests, nil
+	}
+	if raw.Mode != "" && raw.Mode != ObservationModeBracketed {
+		return Observation{}, frameDigests{}, fmt.Errorf("unsupported observation mode %q", raw.Mode)
+	}
 	if raw.Screenshot.MIMEType != "image/png" || len(raw.Screenshot.Base64) > 16<<20 {
 		return Observation{}, frameDigests{}, errors.New("unsupported or oversized screenshot")
 	}

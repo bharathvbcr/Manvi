@@ -1,10 +1,11 @@
 //! UI Automation and GDI are isolated in a helper because providers may block.
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
-    Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget, Result, Screenshot,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, err, is_no_element,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, MAX_DEPTH,
+    MAX_IMAGE_PIXELS, MAX_NODES, Node, Observation, ObservationMode, Receipt, ResolvedTarget,
+    Result, Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    bounded_utf16_text, err, is_no_element, now_ms, observe_bracketed, observe_semantic,
+    revalidate_visual, same_target, settle_attach, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -789,6 +790,48 @@ fn focus_window(window: &Window) -> Result<Window> {
     }
     Ok(focused)
 }
+const ATTACH_SETTLE: SettlePolicy = SettlePolicy {
+    interval_ms: 150,
+    deadline_ms: 3_000,
+};
+
+struct LiveSource<'a> {
+    automation: &'a Automation,
+    window_id: u64,
+}
+
+impl CaptureSource for LiveSource<'_> {
+    fn window(&mut self) -> Result<Window> {
+        window_info(hwnd(self.window_id)?)
+    }
+    fn tree(&mut self, window: &Window) -> Result<TreeRead> {
+        let fresh = window_info(hwnd(window.window_id)?)?;
+        if fresh.process_identity != window.process_identity {
+            return Err(err(
+                "process_changed",
+                "Application process identity changed",
+            ));
+        }
+        let (nodes, complete) = self.automation.tree(&fresh)?;
+        Ok(TreeRead {
+            nodes,
+            complete,
+            foreground: fresh.foreground,
+        })
+    }
+    fn image(&mut self, window: &Window) -> Result<(Window, Screenshot)> {
+        let screenshot = capture(window)?;
+        let captured = window_info(hwnd(window.window_id)?)?;
+        Ok((captured, screenshot))
+    }
+    fn now_ms(&self) -> u64 {
+        now_ms()
+    }
+    fn pause_ms(&mut self, ms: u64) {
+        thread::sleep(Duration::from_millis(ms));
+    }
+}
+
 pub fn execute(request: WorkerRequest) -> Result<Value> {
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -807,11 +850,21 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 .ok_or_else(|| err("invalid_request", "Attach payload required"))?;
             let window = attach(&payload)?;
             automation.root(&window)?;
-            let window = if payload.focus {
+            let mut window = if payload.focus {
                 focus_window(&window)?
             } else {
                 window
             };
+            let settled = settle_attach(
+                &mut LiveSource {
+                    automation: &automation,
+                    window_id: window.window_id,
+                },
+                &window,
+                ATTACH_SETTLE,
+                payload.focus,
+            )?;
+            window.foreground = settled.foreground;
             serde_json::to_value(window).map_err(|e| err("serialization", e.to_string()))
         }
         "focus" => {
@@ -826,48 +879,44 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             let expected = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            let mut window = window_info(hwnd(expected.window_id)?)?;
-            if window.process_identity != expected.process_identity {
-                return Err(err(
-                    "process_changed",
-                    "Application process identity changed",
-                ));
-            }
-            let tree_at_ms = now_ms();
-            let (nodes, complete) = automation.tree(&window)?;
-            thread::sleep(Duration::from_millis(OBSERVE_SETTLE_MS));
-            let screenshot = capture(&window)?;
-            let after = window_info(hwnd(window.window_id)?)?;
-            if after.process_identity != window.process_identity
-                || !after.bounds.near(window.bounds, 0.0)
-                || after.scale != window.scale
-            {
-                return Err(err(
-                    "observation_inconsistent",
-                    "Window geometry changed between accessibility and image capture",
-                ));
-            }
-            let (stable_nodes, stable_complete) = automation.tree(&window)?;
-            if complete != stable_complete
-                || state_fingerprint(&nodes)? != state_fingerprint(&stable_nodes)?
-            {
-                return Err(err(
-                    "observation_inconsistent",
-                    format!(
-                        "Accessibility state changed between two scoped captures: {}",
-                        state_difference(&nodes, &stable_nodes)
-                    ),
-                ));
-            }
-            window.foreground = after.foreground;
+            let mut source = LiveSource {
+                automation: &automation,
+                window_id: expected.window_id,
+            };
+            let (window, nodes, complete, tree_at_ms, captured_at_ms, screenshot) =
+                match request.observe_mode {
+                    ObservationMode::Bracketed => {
+                        let bracketed = observe_bracketed(&mut source, &expected.process_identity)?;
+                        (
+                            bracketed.window,
+                            bracketed.nodes,
+                            bracketed.complete,
+                            bracketed.tree_at_ms,
+                            bracketed.captured_at_ms,
+                            bracketed.screenshot,
+                        )
+                    }
+                    ObservationMode::Semantic => {
+                        let semantic = observe_semantic(&mut source, &expected.process_identity)?;
+                        (
+                            semantic.window,
+                            semantic.nodes,
+                            semantic.complete,
+                            semantic.tree_at_ms,
+                            semantic.captured_at_ms,
+                            Screenshot::default(),
+                        )
+                    }
+                };
             serde_json::to_value(Observation {
                 observation_id: String::new(),
                 epoch: 0,
-                captured_at_ms: now_ms(),
+                captured_at_ms,
                 tree_at_ms,
                 window,
                 nodes,
                 screenshot,
+                mode: request.observe_mode,
                 complete,
                 input_stamp: None,
                 // No hardware admission guard on this platform.

@@ -4,9 +4,9 @@ use crate::platform::{SupervisedChild, inherit_lease, terminate, watch_parent};
 use desktop_core::err as error;
 use desktop_core::{
     Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Request, ResolvedTarget, Response,
-    Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve,
-    resolve_visual, state_fingerprint,
+    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, ObservationMode, Request,
+    ResolvedTarget, Response, Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    now_ms, resolve, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -24,6 +24,98 @@ const OBSERVATION_TTL_MS: u64 = 120_000;
 const MAX_SESSIONS: usize = 16;
 const MAX_HELPERS: usize = 4;
 
+struct SessionWorker {
+    req_tx: mpsc::SyncSender<(String, Vec<u8>)>,
+    child: SupervisedChild,
+}
+
+impl SessionWorker {
+    fn spawn(
+        command: Command,
+        tx: mpsc::SyncSender<Event>,
+        lease: Option<&std::fs::File>,
+    ) -> Result<Self> {
+        Self::spawn_inner(command, tx, lease, None)
+    }
+
+    fn spawn_inner(
+        mut command: Command,
+        tx: mpsc::SyncSender<Event>,
+        lease: Option<&std::fs::File>,
+        ready_sentinel: Option<&'static str>,
+    ) -> Result<Self> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        inherit_lease(&mut command, lease);
+        let mut child = SupervisedChild::new(
+            command
+                .spawn()
+                .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
+        )?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| error("helper_start", "Missing helper input pipe"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| error("helper_start", "Missing helper output pipe"))?;
+        let (req_tx, req_rx) = mpsc::sync_channel::<(String, Vec<u8>)>(1);
+        thread::spawn(move || {
+            let mut writer = stdin;
+            let mut reader = BufReader::new(stdout);
+            if let Some(sentinel) = ready_sentinel {
+                while let Ok(Some(line)) = read_bounded(&mut reader, MAX_RESPONSE_BYTES) {
+                    if std::str::from_utf8(&line).map(str::trim) == Ok(sentinel) {
+                        break;
+                    }
+                }
+            }
+            while let Ok((id, bytes)) = req_rx.recv() {
+                let result = (|| -> Result<Value> {
+                    writer
+                        .write_all(&bytes)
+                        .and_then(|()| writer.flush())
+                        .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?;
+                    let resp_bytes = read_bounded(&mut reader, MAX_RESPONSE_BYTES)
+                        .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?
+                        .ok_or_else(|| {
+                            error("helper_exit", "Native helper exited without a response")
+                        })?;
+                    let response: Response = serde_json::from_slice(&resp_bytes)
+                        .map_err(|e| DesktopError::new("helper_protocol", e.to_string()))?;
+                    if response.ok {
+                        response
+                            .result
+                            .ok_or_else(|| error("helper_protocol", "Missing helper result"))
+                    } else {
+                        Err(response
+                            .error
+                            .unwrap_or_else(|| error("helper_protocol", "Missing helper error")))
+                    }
+                })();
+                let broken = matches!(&result, Err(e) if e.code.starts_with("helper_"));
+                if tx.send(Event::Done(id, result)).is_err() || broken {
+                    break;
+                }
+            }
+        });
+        Ok(Self { req_tx, child })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn send(&mut self, id: String, bytes: Vec<u8>) -> Result<()> {
+        self.req_tx
+            .send((id, bytes))
+            .map_err(|_| error("helper_exit", "Native helper driver stopped"))
+    }
+}
+
 struct Session {
     run_id: String,
     epoch: u64,
@@ -36,9 +128,10 @@ struct Session {
     approvals: HashMap<String, String>,
     actions: HashMap<(String, Option<String>), (String, Response)>,
     pending: Option<String>,
+    worker: Option<SessionWorker>,
 }
 struct Pending {
-    child: SupervisedChild,
+    worker: SessionWorker,
     request: Request,
     started: Instant,
     action_binding: Option<String>,
@@ -156,21 +249,37 @@ pub fn run() -> Result<()> {
         }
         Some("worker") => {
             let mut reader = BufReader::new(io::stdin());
-            let bytes = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES)
+            let mut watched_parent: Option<u32> = None;
+            while let Some(bytes) = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES)
                 .map_err(|e| DesktopError::new("transport", e.to_string()))?
-                .ok_or_else(|| error("invalid_request", "Missing worker request"))?;
-            let request: WorkerRequest = serde_json::from_slice(&bytes)
-                .map_err(|e| DesktopError::new("invalid_request", e.to_string()))?;
-            watch_parent(request.broker_pid.ok_or_else(|| {
-                error(
-                    "parent_missing",
-                    "Native worker requires its supervisor identity",
-                )
-            })?)?;
-            match platform(request) {
-                Ok(value) => output(Response::success("worker", value)),
-                Err(e) => output(Response::failure("worker", e)),
+            {
+                let request: WorkerRequest = serde_json::from_slice(&bytes)
+                    .map_err(|e| DesktopError::new("invalid_request", e.to_string()))?;
+                let broker_pid = request.broker_pid.ok_or_else(|| {
+                    error(
+                        "parent_missing",
+                        "Native worker requires its supervisor identity",
+                    )
+                })?;
+                match watched_parent {
+                    None => {
+                        watch_parent(broker_pid)?;
+                        watched_parent = Some(broker_pid);
+                    }
+                    Some(expected) if expected != broker_pid => {
+                        return Err(error(
+                            "parent_missing",
+                            "Native worker supervisor identity changed",
+                        ));
+                    }
+                    Some(_) => {}
+                }
+                match platform(request) {
+                    Ok(value) => output(Response::success("worker", value))?,
+                    Err(e) => output(Response::failure("worker", e))?,
+                }
             }
+            Ok(())
         }
         Some("probe") => {
             let value = platform(WorkerRequest {
@@ -186,6 +295,7 @@ pub fn run() -> Result<()> {
                 expected_state: None,
                 expected_nodes: None,
                 expected_input: None,
+                observe_mode: ObservationMode::Bracketed,
             })?;
             output(Response::success("probe", value))
         }
@@ -194,82 +304,65 @@ pub fn run() -> Result<()> {
     }
 }
 
+#[cfg(test)]
+static TEST_WORKER_FIXTURE: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+fn spawn_default_worker(
+    tx: mpsc::SyncSender<Event>,
+    lease: Option<&std::fs::File>,
+) -> Result<SessionWorker> {
+    let exe =
+        std::env::current_exe().map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
+    let mut command = Command::new(exe);
+    #[cfg(test)]
+    if let Some(test_name) = *TEST_WORKER_FIXTURE.lock().unwrap() {
+        command
+            .args(["--exact", test_name, "--nocapture"])
+            .env("MANVI_TEST_PERSISTENT_WORKER", "1");
+        return SessionWorker::spawn_inner(command, tx, lease, Some("MANVI_FIXTURE_READY"));
+    }
+    command.arg("worker");
+    SessionWorker::spawn(command, tx, lease)
+}
+
 fn start(
     request: Request,
-    worker: WorkerRequest,
+    worker_req: WorkerRequest,
     tx: mpsc::SyncSender<Event>,
     binding: Option<String>,
     lease: Option<&std::fs::File>,
+    existing: Option<SessionWorker>,
 ) -> Result<Pending> {
-    let exe =
-        std::env::current_exe().map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
-    if worker.op != "probe" && lease.is_none() {
+    if worker_req.op != "probe" && lease.is_none() {
         return Err(error(
             "input_lease",
             "Attached native work requires an input lease",
         ));
     }
-    let mut command = Command::new(exe);
-    command
-        .arg("worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    inherit_lease(&mut command, lease);
-    let mut child = SupervisedChild::new(
-        command
-            .spawn()
-            .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
-    )?;
-    let mut bytes = serde_json::to_vec(&worker)
+    let mut bytes = serde_json::to_vec(&worker_req)
         .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
     bytes.push(b'\n');
     if bytes.len() > MAX_WORKER_REQUEST_BYTES {
-        let _killed = child.kill();
-        let _reaped = child.wait();
         return Err(error("request_limit", "Worker request exceeds byte limit"));
     }
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or_else(|| error("helper_start", "Missing helper input pipe"))?;
-    let write_tx = tx.clone();
-    let write_id = request.id.clone();
-    thread::spawn(move || {
-        if let Err(e) = input.write_all(&bytes) {
-            let _closed = write_tx.send(Event::Done(
-                write_id,
-                Err(DesktopError::new("helper_transport", e.to_string())),
-            ));
-        }
-    });
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| error("helper_start", "Missing helper output pipe"))?;
-    let id = request.id.clone();
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let result = (|| -> Result<Value> {
-            let bytes = read_bounded(&mut reader, MAX_RESPONSE_BYTES)
-                .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?
-                .ok_or_else(|| error("helper_exit", "Native helper exited without a response"))?;
-            let response: Response = serde_json::from_slice(&bytes)
-                .map_err(|e| DesktopError::new("helper_protocol", e.to_string()))?;
-            if response.ok {
-                response
-                    .result
-                    .ok_or_else(|| error("helper_protocol", "Missing helper result"))
+    let mut worker = match existing {
+        Some(mut w) => {
+            if w.is_alive() {
+                w
             } else {
-                Err(response
-                    .error
-                    .unwrap_or_else(|| error("helper_protocol", "Missing helper error")))
+                let _reaped = terminate(&mut w.child);
+                spawn_default_worker(tx.clone(), lease)?
             }
-        })();
-        let _closed = tx.send(Event::Done(id, result));
-    });
+        }
+        None => spawn_default_worker(tx.clone(), lease)?,
+    };
+    if worker.send(request.id.clone(), bytes.clone()).is_err() {
+        let _reaped = terminate(&mut worker.child);
+        worker = spawn_default_worker(tx, lease)?;
+        worker.send(request.id.clone(), bytes)?;
+    }
     Ok(Pending {
-        child,
+        worker,
         request,
         started: Instant::now(),
         action_binding: binding,
@@ -345,6 +438,7 @@ fn dispatch(
         expected_state: None,
         expected_nodes: None,
         expected_input: None,
+        observe_mode: ObservationMode::Bracketed,
     };
     if request.id.is_empty() || request.id.len() > 160 {
         return Err(error(
@@ -404,7 +498,7 @@ fn dispatch(
             ));
         }
         if let Some(mut operation) = pending.remove(&payload.request_id) {
-            terminate(&mut operation.child)?;
+            terminate(&mut operation.worker.child)?;
             let response = Response::failure(
                 operation.request.id.clone(),
                 error("cancelled", "Native read-only operation cancelled"),
@@ -423,6 +517,7 @@ fn dispatch(
                 request.clone(),
                 make_worker("probe"),
                 tx.clone(),
+                None,
                 None,
                 None,
             )?,
@@ -472,7 +567,14 @@ fn dispatch(
         }
         pending.insert(
             request.id.clone(),
-            start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+            start(
+                request.clone(),
+                worker,
+                tx.clone(),
+                None,
+                lease.as_ref(),
+                None,
+            )?,
         );
         return Ok(None);
     }
@@ -483,7 +585,7 @@ fn dispatch(
             && let Some(mut operation) = pending.remove(&id)
         {
             uncertain = matches!(operation.request.op.as_str(), "act" | "human_act");
-            terminate(&mut operation.child)?;
+            terminate(&mut operation.worker.child)?;
             let mut failure = error(
                 "cancelled",
                 "Native operation cancelled during control transfer",
@@ -543,22 +645,50 @@ fn dispatch(
             session.approvals.clear();
             let mut worker = make_worker("focus");
             worker.window = Some(session.window.clone());
+            let existing = session.worker.take();
             pending.insert(
                 request.id.clone(),
-                start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                start(
+                    request.clone(),
+                    worker,
+                    tx.clone(),
+                    None,
+                    lease.as_ref(),
+                    existing,
+                )?,
             );
             session.pending = Some(request.id.clone());
             Ok(None)
         }
         "observe" => {
+            #[derive(serde::Deserialize, Default)]
+            #[serde(deny_unknown_fields)]
+            struct Payload {
+                #[serde(default)]
+                mode: ObservationMode,
+            }
+            let payload: Payload = if request.payload.is_null() {
+                Payload::default()
+            } else {
+                decode(request.payload.clone())?
+            };
             let mut worker = make_worker("observe");
             worker.window = Some(session.window.clone());
+            worker.observe_mode = payload.mode;
             if !session.paused {
                 worker.expected_input = session.input_stamp.clone();
             }
+            let existing = session.worker.take();
             pending.insert(
                 request.id.clone(),
-                start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                start(
+                    request.clone(),
+                    worker,
+                    tx.clone(),
+                    None,
+                    lease.as_ref(),
+                    existing,
+                )?,
             );
             session.pending = Some(request.id.clone());
             Ok(None)
@@ -592,14 +722,30 @@ fn dispatch(
                         "Visual target cache is full; observe again",
                     ));
                 }
+                if observed.mode == ObservationMode::Semantic
+                    || observed.screenshot.base64.is_empty()
+                {
+                    return Err(error(
+                        "visual_capture_required",
+                        "Visual anchors require a bracketed observation with a screenshot",
+                    ));
+                }
                 let mut worker = make_worker("resolve_target");
                 worker.window = Some(observed.window.clone());
                 worker.capture = Some(observed.screenshot.clone());
                 worker.observation_id = Some(payload.observation_id);
                 worker.visual_anchor = Some(anchor);
+                let existing = session.worker.take();
                 pending.insert(
                     request.id.clone(),
-                    start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                    start(
+                        request.clone(),
+                        worker,
+                        tx.clone(),
+                        None,
+                        lease.as_ref(),
+                        existing,
+                    )?,
                 );
                 session.pending = Some(request.id.clone());
                 return Ok(None);
@@ -767,6 +913,7 @@ fn dispatch(
             worker.expected_state = Some(expected_state);
             worker.expected_nodes = Some(expected_nodes);
             worker.expected_input = session.input_stamp.clone();
+            let existing = session.worker.take();
             pending.insert(
                 request.id.clone(),
                 start(
@@ -775,6 +922,7 @@ fn dispatch(
                     tx.clone(),
                     Some(binding),
                     lease.as_ref(),
+                    existing,
                 )?,
             );
             session.pending = Some(request.id.clone());
@@ -835,17 +983,27 @@ fn suspend_external_interaction(session: &mut Session, response: &Response) {
 }
 
 fn completed(
-    mut operation: Pending,
+    operation: Pending,
     result: Result<Value>,
     sessions: &mut HashMap<String, Session>,
     counter: &mut u64,
     lease: &mut Option<std::fs::File>,
     pending: &HashMap<String, Pending>,
 ) -> Result<()> {
-    // The helper emits its final response only after native work finishes. Reap it
-    // without allowing a stuck teardown to freeze the broker.
-    terminate(&mut operation.child)?;
-    let request = operation.request;
+    let Pending {
+        worker,
+        request,
+        action_binding,
+        ..
+    } = operation;
+    let worker_healthy = !matches!(&result, Err(e) if e.code.starts_with("helper_"));
+    let mut reusable_worker = if worker_healthy && request.op != "probe" {
+        Some(worker)
+    } else {
+        let mut dead = worker;
+        terminate(&mut dead.child)?;
+        None
+    };
     let result = (|| -> Result<Value> {
         let value = result?;
         if request.op == "attach" {
@@ -871,6 +1029,7 @@ fn completed(
                     approvals: HashMap::new(),
                     actions: HashMap::new(),
                     pending: None,
+                    worker: reusable_worker.take(),
                 },
             );
             return Ok(json!({"session_id":id,"epoch":1,"window":window}));
@@ -941,13 +1100,15 @@ fn completed(
         && let Some(session) = sessions.get_mut(id)
     {
         session.pending = None;
+        if let Some(w) = reusable_worker.take() {
+            session.worker = Some(w);
+        }
         suspend_external_interaction(session, &response);
         if matches!(request.op.as_str(), "act" | "human_act") {
             session.observation = None;
             session.visual_targets.clear();
             session.approvals.clear();
-            if let (Some(binding), Ok(action)) =
-                (operation.action_binding, decode::<Action>(request.payload))
+            if let (Some(binding), Ok(action)) = (action_binding, decode::<Action>(request.payload))
             {
                 session.actions.insert(
                     (action.action_id, action.recovery_scope),
@@ -955,6 +1116,9 @@ fn completed(
                 );
             }
         }
+    }
+    if let Some(mut unused) = reusable_worker {
+        terminate(&mut unused.child)?;
     }
     release_idle_lease(lease, sessions, pending);
     output(response)
@@ -1098,6 +1262,7 @@ fn serve() -> Result<()> {
             Ok(Event::Invalid(e)) => output(Response::failure("invalid", e))?,
             Ok(Event::Eof) => {
                 pending.clear();
+                sessions.clear();
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1110,7 +1275,7 @@ fn serve() -> Result<()> {
             .collect();
         for id in expired {
             if let Some(mut operation) = pending.remove(&id) {
-                let _killed = operation.child.kill();
+                let _killed = operation.worker.child.kill();
                 completed(
                     operation,
                     Err(error("helper_timeout", "Native helper deadline exceeded")),
@@ -1164,6 +1329,7 @@ mod tests {
                 approvals: HashMap::new(),
                 actions: HashMap::new(),
                 pending: None,
+                worker: None,
             },
         );
         let request = Request {
@@ -1217,6 +1383,7 @@ mod tests {
                 width: 100,
                 height: 100,
             },
+            mode: ObservationMode::Bracketed,
             complete: true,
             pointer_motion: false,
             input_stamp: None,
@@ -1234,6 +1401,7 @@ mod tests {
             approvals: HashMap::new(),
             actions: HashMap::new(),
             pending: None,
+            worker: None,
         };
         let request = Request {
             id: "request".into(),
@@ -1660,7 +1828,7 @@ mod tests {
         let mut pending = HashMap::from([(
             "inflight".into(),
             Pending {
-                child: SupervisedChild::new(child).unwrap(),
+                worker: SessionWorker::from_blocked_child(SupervisedChild::new(child).unwrap()),
                 request: pause.clone(),
                 started: Instant::now(),
                 action_binding: Some("cancelled-binding".into()),
@@ -1764,7 +1932,14 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    fn spawn_blocked_helper() -> SupervisedChild {
+    impl SessionWorker {
+        fn from_blocked_child(child: SupervisedChild) -> Self {
+            let (req_tx, _req_rx) = mpsc::sync_channel(1);
+            Self { req_tx, child }
+        }
+    }
+
+    fn spawn_blocked_helper() -> SessionWorker {
         let child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1775,7 +1950,7 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        SupervisedChild::new(child).unwrap()
+        SessionWorker::from_blocked_child(SupervisedChild::new(child).unwrap())
     }
 
     #[test]
@@ -1797,7 +1972,7 @@ mod tests {
         let mut pending = HashMap::from([(
             "obs-1".into(),
             Pending {
-                child: spawn_blocked_helper(),
+                worker: spawn_blocked_helper(),
                 request: observe_req,
                 started: Instant::now(),
                 action_binding: None,
@@ -1809,7 +1984,7 @@ mod tests {
             pending.insert(
                 probe_id.clone(),
                 Pending {
-                    child: spawn_blocked_helper(),
+                    worker: spawn_blocked_helper(),
                     request: Request {
                         id: probe_id,
                         op: "probe".into(),
@@ -1931,7 +2106,7 @@ mod tests {
         pending.insert(
             "act-1".into(),
             Pending {
-                child: spawn_blocked_helper(),
+                worker: spawn_blocked_helper(),
                 request: act_req,
                 started: Instant::now(),
                 action_binding: Some("binding".into()),
@@ -1964,5 +2139,380 @@ mod tests {
 
         // Clean up remaining helper processes.
         pending.clear();
+    }
+
+    #[test]
+    fn persistent_worker_fixture_loop() {
+        if std::env::var_os("MANVI_TEST_PERSISTENT_WORKER").is_none() {
+            return;
+        }
+        {
+            let stdout = io::stdout();
+            let mut writer = stdout.lock();
+            writer.write_all(b"MANVI_FIXTURE_READY\n").unwrap();
+            writer.flush().unwrap();
+        }
+        let mut reader = BufReader::new(io::stdin());
+        let my_pid = std::process::id();
+        while let Ok(Some(bytes)) = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES) {
+            let req: WorkerRequest = serde_json::from_slice(&bytes).unwrap();
+            let resp = match req.op.as_str() {
+                "attach" => {
+                    let attach = req.attach.unwrap();
+                    let window = Window {
+                        pid: attach.pid,
+                        window_id: 7,
+                        title: format!("pid:{my_pid}"),
+                        process_identity: format!("{}:1:/bank", attach.pid),
+                        bounds: desktop_core::Bounds {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 100.0,
+                            height: 100.0,
+                        },
+                        foreground: true,
+                        scale: 1.0,
+                    };
+                    Response::success("worker", serde_json::to_value(window).unwrap())
+                }
+                "observe" => {
+                    let win = req.window.unwrap();
+                    if win.title == "CRASH" {
+                        std::process::exit(99);
+                    }
+                    if win.title == "HANG" {
+                        let mut sink = Vec::new();
+                        let _ = std::io::Read::read_to_end(&mut reader, &mut sink);
+                        break;
+                    }
+                    let node = desktop_core::Node {
+                        id: "btn-1".into(),
+                        role: "button".into(),
+                        name: "Search".into(),
+                        value: None,
+                        identifier: None,
+                        parent: None,
+                        bounds: Some(win.bounds),
+                        enabled: true,
+                        editable: false,
+                        actions: vec!["press".into()],
+                        native_path: vec![0],
+                    };
+                    let mode_label = match req.observe_mode {
+                        ObservationMode::Semantic => "semantic",
+                        ObservationMode::Bracketed => "bracketed",
+                    };
+                    let obs = Observation {
+                        observation_id: String::new(),
+                        epoch: 0,
+                        captured_at_ms: now_ms(),
+                        tree_at_ms: now_ms(),
+                        window: Window {
+                            title: format!("pid:{my_pid}:{mode_label}"),
+                            ..win
+                        },
+                        nodes: vec![node],
+                        screenshot: if req.observe_mode == ObservationMode::Semantic {
+                            desktop_core::Screenshot::default()
+                        } else {
+                            desktop_core::Screenshot {
+                                mime_type: "image/png".into(),
+                                base64: "AAAA".into(),
+                                width: 100,
+                                height: 100,
+                            }
+                        },
+                        mode: req.observe_mode,
+                        complete: true,
+                        input_stamp: None,
+                        pointer_motion: false,
+                        truncated_reason: None,
+                    };
+                    Response::success("worker", serde_json::to_value(obs).unwrap())
+                }
+                "act" => {
+                    let action = req.action.unwrap();
+                    let receipt = desktop_core::Receipt {
+                        action_id: action.action_id,
+                        delivery: Delivery::Sent,
+                        dispatched_at_ms: now_ms(),
+                        verified: true,
+                        pointer_motion: false,
+                    };
+                    Response::success("worker", serde_json::to_value(receipt).unwrap())
+                }
+                other => Response::failure("worker", error("unknown", other)),
+            };
+            output(resp).unwrap();
+        }
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn persistent_worker_reuses_one_pid_and_respawns_after_crash_or_timeout() {
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        struct ResetFixture;
+        impl Drop for ResetFixture {
+            fn drop(&mut self) {
+                *TEST_WORKER_FIXTURE.lock().unwrap() = None;
+            }
+        }
+        *TEST_WORKER_FIXTURE.lock().unwrap() =
+            Some("broker::tests::persistent_worker_fixture_loop");
+        let _reset = ResetFixture;
+
+        let lease_path = std::env::temp_dir().join(format!(
+            "manvi-persistent-worker-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let lease_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&lease_path)
+            .unwrap();
+        lease_file.try_lock().unwrap();
+        let mut lease = Some(lease_file);
+        let mut sessions = HashMap::new();
+        let mut pending = HashMap::new();
+        let (tx, rx) = mpsc::sync_channel(32);
+        let mut counter = 0u64;
+
+        let run_rpc = |req: Request,
+                       sessions: &mut HashMap<String, Session>,
+                       pending: &mut HashMap<String, Pending>,
+                       counter: &mut u64,
+                       lease: &mut Option<std::fs::File>| {
+            assert!(
+                dispatch(&req, sessions, pending, &tx, counter, lease)
+                    .unwrap()
+                    .is_none()
+            );
+            let (id, result) = loop {
+                let Event::Done(id, result) = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+                else {
+                    panic!("expected Done event");
+                };
+                if pending.contains_key(&id) {
+                    break (id, result);
+                }
+            };
+            assert_eq!(id, req.id);
+            let op = pending.remove(&id).unwrap();
+            completed(op, result, sessions, counter, lease, pending).unwrap();
+        };
+
+        // 1. Attach spawns a session worker and transfers it into Session.
+        run_rpc(
+            Request {
+                id: "req-attach".into(),
+                op: "attach".into(),
+                session_id: None,
+                run_id: Some("run-1".into()),
+                epoch: None,
+                payload: json!({
+                    "pid": 42,
+                    "read_only_targets": [{"role": "button", "name": "Search"}]
+                }),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        assert_eq!(sessions.len(), 1);
+        let session_id = sessions.keys().next().unwrap().clone();
+        let pid_after_attach = sessions[&session_id].worker.as_ref().unwrap().child.id();
+
+        // 2. Semantic observe reuses the exact same worker PID.
+        run_rpc(
+            Request {
+                id: "req-observe-sem".into(),
+                op: "observe".into(),
+                session_id: Some(session_id.clone()),
+                run_id: Some("run-1".into()),
+                epoch: Some(1),
+                payload: json!({"mode": "semantic"}),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        let pid_after_observe = sessions[&session_id].worker.as_ref().unwrap().child.id();
+        assert_eq!(pid_after_attach, pid_after_observe);
+        let obs = sessions[&session_id].observation.as_ref().unwrap();
+        assert_eq!(obs.mode, ObservationMode::Semantic);
+        assert!(obs.screenshot.base64.is_empty());
+        assert_eq!(obs.window.title, format!("pid:{pid_after_attach}:semantic"));
+        let obs_id = obs.observation_id.clone();
+
+        // 3. Act reuses the exact same worker PID.
+        run_rpc(
+            Request {
+                id: "req-act".into(),
+                op: "act".into(),
+                session_id: Some(session_id.clone()),
+                run_id: Some("run-1".into()),
+                epoch: Some(1),
+                payload: json!({
+                    "action_id": "act-1",
+                    "observation_id": obs_id,
+                    "target_id": "btn-1",
+                    "kind": "press",
+                    "effect": "read"
+                }),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        let pid_after_act = sessions[&session_id].worker.as_ref().unwrap().child.id();
+        assert_eq!(pid_after_attach, pid_after_act);
+
+        // 4. Simulated crash: worker exits mid-observe -> broker clears worker and respawns cleanly on next observe.
+        sessions.get_mut(&session_id).unwrap().window.title = "CRASH".into();
+        run_rpc(
+            Request {
+                id: "req-observe-crash".into(),
+                op: "observe".into(),
+                session_id: Some(session_id.clone()),
+                run_id: Some("run-1".into()),
+                epoch: Some(1),
+                payload: json!({"mode": "semantic"}),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        assert!(sessions[&session_id].worker.is_none());
+
+        sessions.get_mut(&session_id).unwrap().window.title = "OK".into();
+        run_rpc(
+            Request {
+                id: "req-observe-after-crash".into(),
+                op: "observe".into(),
+                session_id: Some(session_id.clone()),
+                run_id: Some("run-1".into()),
+                epoch: Some(1),
+                payload: json!({"mode": "bracketed"}),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        let pid_after_crash = sessions[&session_id].worker.as_ref().unwrap().child.id();
+        assert_ne!(pid_after_crash, pid_after_attach);
+        assert_eq!(
+            sessions[&session_id].observation.as_ref().unwrap().mode,
+            ObservationMode::Bracketed
+        );
+
+        // 5. Simulated timeout: worker hangs -> broker kills it, clears worker, and respawns cleanly on next observe.
+        sessions.get_mut(&session_id).unwrap().window.title = "HANG".into();
+        let hang_req = Request {
+            id: "req-observe-hang".into(),
+            op: "observe".into(),
+            session_id: Some(session_id.clone()),
+            run_id: Some("run-1".into()),
+            epoch: Some(1),
+            payload: json!({"mode": "semantic"}),
+        };
+        assert!(
+            dispatch(
+                &hang_req,
+                &mut sessions,
+                &mut pending,
+                &tx,
+                &mut counter,
+                &mut lease,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let mut hung = pending.remove("req-observe-hang").unwrap();
+        let _ = hung.worker.child.kill();
+        completed(
+            hung,
+            Err(error("helper_timeout", "Native helper deadline exceeded")),
+            &mut sessions,
+            &mut counter,
+            &mut lease,
+            &pending,
+        )
+        .unwrap();
+        assert!(sessions[&session_id].worker.is_none());
+
+        sessions.get_mut(&session_id).unwrap().window.title = "OK".into();
+        run_rpc(
+            Request {
+                id: "req-observe-after-timeout".into(),
+                op: "observe".into(),
+                session_id: Some(session_id.clone()),
+                run_id: Some("run-1".into()),
+                epoch: Some(1),
+                payload: json!({"mode": "semantic"}),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        let pid_after_timeout = sessions[&session_id].worker.as_ref().unwrap().child.id();
+        assert_ne!(pid_after_timeout, pid_after_crash);
+
+        // 6. Detach terminates the persistent worker and releases the session.
+        let detach_req = Request {
+            id: "req-detach".into(),
+            op: "detach".into(),
+            session_id: Some(session_id.clone()),
+            run_id: Some("run-1".into()),
+            epoch: Some(1),
+            payload: json!({}),
+        };
+        dispatch(
+            &detach_req,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut counter,
+            &mut lease,
+        )
+        .unwrap();
+        assert!(sessions.is_empty());
+        release_idle_lease(&mut lease, &sessions, &pending);
+        assert!(lease.is_none());
+        let _ = std::fs::remove_file(lease_path);
+    }
+
+    #[test]
+    fn visual_resolve_target_refuses_semantic_observation() {
+        let (mut sessions, _) = visual_fixture();
+        let session = sessions.get_mut("session").unwrap();
+        let obs = session.observation.as_mut().unwrap();
+        obs.mode = ObservationMode::Semantic;
+        obs.screenshot = desktop_core::Screenshot::default();
+        let anchor = session.visual_targets.values().next().unwrap().1.clone();
+        let req = Request {
+            id: "resolve-visual".into(),
+            op: "resolve_target".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "observation_id": "observed",
+                "selector": {"visual": anchor}
+            }),
+        };
+        assert_eq!(
+            dispatch_without_helper(&req, &mut sessions)
+                .unwrap_err()
+                .code,
+            "visual_capture_required"
+        );
     }
 }

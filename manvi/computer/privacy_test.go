@@ -76,3 +76,79 @@ func TestPrivacyRejectsForeignAndIncompleteCapture(t *testing.T) {
 		t.Fatal("incomplete tree establishes privacy")
 	}
 }
+
+func TestPrivacySemanticScrubsWithoutScreenshot(t *testing.T) {
+	val := "secret-ssn-999"
+	id := "field-secret-ssn-999"
+	raw := Observation{
+		ID:       "o-sem",
+		Epoch:    1,
+		Mode:     ObservationModeSemantic,
+		Complete: true,
+		Window:   Window{PID: 1, ID: 2, Title: "Account for secret-ssn-999", Bounds: Bounds{0, 0, 100, 80}},
+		Nodes: []Node{
+			{ID: "n1", Role: "text_field", Name: "Member ID secret-ssn-999", Value: &val, Identifier: &id, Bounds: nil, Actions: []string{"set_value"}, NativePath: []uint32{0, 1}},
+		},
+	}
+	policy := PrivacyPolicy{
+		PID:              1,
+		WindowID:         2,
+		Watched:          []string{"secret-ssn-999"},
+		SensitiveTargets: []Selector{{Role: "text_field"}},
+	}
+	safe, digests, err := sanitizeFrame(raw, policy, true)
+	if err != nil {
+		t.Fatalf("semantic sanitizeFrame failed: %v", err)
+	}
+	if safe.Mode != ObservationModeSemantic || safe.Screenshot.Base64 != "" || safe.Screenshot.MIMEType != "" {
+		t.Fatalf("unexpected semantic screenshot/mode: %+v", safe.Screenshot)
+	}
+	b, err := json.Marshal(safe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "secret-ssn-999") {
+		t.Fatalf("sensitive text leaked in semantic observation: %s", string(b))
+	}
+	if digests.semantic == ([32]byte{}) {
+		t.Fatal("semantic digest must be non-zero")
+	}
+	if digests.frame != ([32]byte{}) {
+		t.Fatal("semantic observation must not produce a pixel frame digest")
+	}
+	// Verify deep ownership: mutating safe does not mutate raw.
+	*safe.Nodes[0].Value = "mutated"
+	if *raw.Nodes[0].Value != "secret-ssn-999" {
+		t.Fatal("semantic sanitize aliased raw node value")
+	}
+}
+
+func TestPrivacySemanticRejectsIncompleteAndScreenshotBytes(t *testing.T) {
+	policy := PrivacyPolicy{PID: 1, WindowID: 2}
+	sem := Observation{
+		ID:       "o-sem",
+		Epoch:    1,
+		Mode:     ObservationModeSemantic,
+		Complete: false,
+		Window:   Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}},
+	}
+	if _, err := Sanitize(sem, policy); err == nil {
+		t.Fatal("incomplete semantic observation accepted")
+	}
+	sem.Complete = true
+	sem.Screenshot = Screenshot{MIMEType: "image/png", Base64: "AAAA", Width: 10, Height: 10}
+	if _, err := Sanitize(sem, policy); err == nil {
+		t.Fatal("semantic observation carrying screenshot bytes accepted")
+	}
+	// Bracketed mode still enforces PNG screenshot presence and masking.
+	bracketed := Observation{
+		ID:       "o-brk",
+		Epoch:    1,
+		Mode:     ObservationModeBracketed,
+		Complete: true,
+		Window:   Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}},
+	}
+	if _, err := Sanitize(bracketed, policy); err == nil {
+		t.Fatal("bracketed observation without PNG screenshot accepted")
+	}
+}

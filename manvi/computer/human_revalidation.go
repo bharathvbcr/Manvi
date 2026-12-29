@@ -33,6 +33,9 @@ func (r *workResult) approval(raw Observation, privacy PrivacyPolicy, s workflow
 	r.fingerprinted = true
 	for _, rung := range s.Ladder() {
 		if rung.Visual != nil {
+			if raw.Mode == ObservationModeSemantic {
+				return [32]byte{}, errors.New("visual locator requires bracketed observation")
+			}
 			return r.takeoverFingerprint, nil
 		}
 	}
@@ -136,6 +139,9 @@ func revalidateHumanAction(ctx context.Context, opts RunOptions, session Session
 	raw, err := opts.Desktop.Observe(ctx, session)
 	if err != nil {
 		return result, err
+	}
+	if raw.Mode == ObservationModeSemantic {
+		return result, errors.New("human action revalidation requires bracketed observation")
 	}
 	if raw.ID == "" || raw.ID == review.action.ObservationID || raw.Epoch != review.epoch || raw.Epoch != session.Epoch {
 		return result, errors.New("human action revalidation did not produce a fresh same-epoch observation")

@@ -48,6 +48,17 @@ pub struct BracketedObservation {
     pub screenshot: Screenshot,
 }
 
+/// A semantic-only observation: one window identity check and one accessibility
+/// tree walk, with no settle pause, no screenshot capture, and no second walk.
+#[derive(Debug)]
+pub struct SemanticObservation {
+    pub window: Window,
+    pub nodes: Vec<Node>,
+    pub complete: bool,
+    pub tree_at_ms: u64,
+    pub captured_at_ms: u64,
+}
+
 fn same_tree(a: &TreeRead, b: &TreeRead) -> Result<bool> {
     Ok(a.complete == b.complete && state_fingerprint(&a.nodes)? == state_fingerprint(&b.nodes)?)
 }
@@ -102,6 +113,31 @@ pub fn observe_bracketed<S: CaptureSource>(
         tree_at_ms,
         captured_at_ms: src.now_ms(),
         screenshot,
+    })
+}
+
+/// Observe once in semantic-only mode: window metadata and one accessibility
+/// tree walk. No settle pause, no screenshot capture, and no second walk.
+pub fn observe_semantic<S: CaptureSource>(
+    src: &mut S,
+    expected_identity: &str,
+) -> Result<SemanticObservation> {
+    let mut window = src.window()?;
+    if window.process_identity != expected_identity {
+        return Err(err(
+            "process_changed",
+            "Application process identity changed",
+        ));
+    }
+    let tree_at_ms = src.now_ms();
+    let read = src.tree(&window)?;
+    window.foreground = read.foreground;
+    Ok(SemanticObservation {
+        window,
+        nodes: read.nodes,
+        complete: read.complete,
+        tree_at_ms,
+        captured_at_ms: src.now_ms(),
     })
 }
 
@@ -331,6 +367,31 @@ mod tests {
         assert_eq!(src.enumerations, 2);
         assert_eq!(src.walks, 2);
         assert_eq!(src.pauses, vec![OBSERVE_SETTLE_MS]);
+    }
+
+    #[test]
+    fn observe_semantic_costs_one_enumeration_one_walk_zero_pause_and_zero_images() {
+        let mut src = Fake::new(vec![read(20)]);
+        let observed = observe_semantic(&mut src, "7:1:2:/x").unwrap();
+        assert_eq!(observed.nodes.len(), 20);
+        assert!(observed.complete);
+        assert!(observed.window.foreground);
+        assert_eq!(src.log, ["window", "tree"]);
+        assert_eq!(src.enumerations, 1);
+        assert_eq!(src.walks, 1);
+        assert_eq!(src.images, 0);
+        assert!(src.pauses.is_empty());
+    }
+
+    #[test]
+    fn observe_semantic_refuses_changed_process_identity_before_walking() {
+        let mut src = Fake::new(vec![read(5)]);
+        let err = observe_semantic(&mut src, "other").unwrap_err();
+        assert_eq!(err.code, "process_changed");
+        assert_eq!(src.enumerations, 1);
+        assert_eq!(src.walks, 0);
+        assert_eq!(src.images, 0);
+        assert!(src.pauses.is_empty());
     }
 
     #[test]

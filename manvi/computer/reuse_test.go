@@ -437,3 +437,108 @@ func TestRunnerNeverReadsTheFrameTakenRightAfterARecoveryClick(t *testing.T) {
 		t.Fatalf("want the press and the recovery click, got %d dispatches", acts)
 	}
 }
+
+type semanticBrokerDesktop struct {
+	*brokerDesktop
+	modes []ObservationMode
+}
+
+func (d *semanticBrokerDesktop) ObserveMode(ctx context.Context, s Session, mode ObservationMode) (Observation, error) {
+	d.mu2.Lock()
+	d.modes = append(d.modes, mode)
+	d.mu2.Unlock()
+	o, err := d.brokerDesktop.Observe(ctx, s)
+	if err != nil {
+		return o, err
+	}
+	if mode == ObservationModeSemantic {
+		o.Mode = ObservationModeSemantic
+		o.Screenshot = Screenshot{}
+	} else {
+		o.Mode = ObservationModeBracketed
+	}
+	return o, nil
+}
+
+func TestSemanticPostActionReuseAndBracketedGuards(t *testing.T) {
+	// 1. Guardrail: change-effect steps and visual locators force bracketed mode.
+	if got := observeModeForCommand(workflow.Command{Step: workflow.Step{Kind: "press", Effect: "change"}}); got != ObservationModeBracketed {
+		t.Fatalf("change step mode = %q, want bracketed", got)
+	}
+	visualSel := workflow.Selector{Strategies: []workflow.Selector{{Visual: &workflow.VisualAnchor{}}}}
+	if got := observeModeForCommand(workflow.Command{Step: workflow.Step{Kind: "press", Effect: "read"}, Selector: visualSel}); got != ObservationModeBracketed {
+		t.Fatalf("visual step mode = %q, want bracketed", got)
+	}
+	if got := observeModeForCommand(workflow.Command{Step: workflow.Step{Kind: "extract", Effect: "read"}}); got != ObservationModeSemantic {
+		t.Fatalf("semantic read step mode = %q, want semantic", got)
+	}
+	// Approval refuses semantic observation for visual selector.
+	var wr workResult
+	semRaw := Observation{ID: "sem-1", Epoch: 1, Mode: ObservationModeSemantic, Complete: true, Window: Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}}}
+	if _, err := wr.approval(semRaw, PrivacyPolicy{PID: 1, WindowID: 2}, visualSel); err == nil {
+		t.Fatal("visual selector approval accepted semantic observation")
+	}
+
+	// 2. Full bank balance run with ModeObserver reuses settled semantic observe_after.
+	o := observationFixture(t)
+	status, balance, member := "Member found", "$1,250.00", ""
+	o.Nodes = []Node{
+		{ID: "member", Role: "text_field", Name: "Member ID", Value: &member, Enabled: true, Editable: true, Actions: []string{"set_value"}, Bounds: &Bounds{10, 10, 40, 20}},
+		{ID: "search", Role: "button", Name: "Search", Enabled: true, Actions: []string{"press"}},
+		{ID: "status", Role: "text_field", Name: "Status", Value: &status, Enabled: true},
+		{ID: "balance", Role: "text_field", Name: "Balance", Value: &balance, Enabled: true},
+	}
+	p, err := workflow.Compile([]byte(bankBalanceJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &semanticBrokerDesktop{brokerDesktop: &brokerDesktop{testDesktop: &testDesktop{observation: o}}}
+	opts := RunOptions{
+		Program: p,
+		Desktop: d,
+		Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		Inputs:  map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}},
+	}
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.State.Phase != workflow.Completed || result.State.Outputs["balance"].Integer != 125000 {
+		t.Fatalf("unexpected run result: phase=%s balance=%+v", result.State.Phase, result.State.Outputs["balance"])
+	}
+	d.mu2.Lock()
+	observes := d.observes
+	modes := append([]ObservationMode(nil), d.modes...)
+	d.mu2.Unlock()
+	// 2 steps act (member: observe + observe_after, search: observe + observe_after) = 4 observes;
+	// wait, branch, and extract reuse the settled semantic observe_after from search.
+	if observes != 4 {
+		t.Fatalf("expected 4 semantic observes with post-action reuse, got %d (modes=%v)", observes, modes)
+	}
+	for i, m := range modes {
+		if m != ObservationModeSemantic {
+			t.Fatalf("observe %d requested %q, want semantic", i, m)
+		}
+	}
+
+	// 3. Expired settled semantic observation (> reuseMaxAge) is declined and not reused.
+	expired := &retainedObservation{
+		safe:    Observation{ID: "sem-old", Epoch: 1, Mode: ObservationModeSemantic, Complete: true, Nodes: o.Nodes},
+		at:      time.Now().Add(-reuseMaxAge - time.Second),
+		settled: true,
+	}
+	cmd := workflow.Command{
+		Kind:     "observe",
+		ActionID: "a-extract",
+		Step:     workflow.Step{Kind: "extract", Effect: "read", Target: "balance", OutputType: "money", Currency: "USD"},
+		Selector: workflow.Selector{Strategies: []workflow.Selector{{Role: "text_field", Name: "Balance"}}},
+	}
+	if _, ok := tryReuseSemanticPostAction(ctx, opts, opts.Session, nil, cmd, expired); ok {
+		t.Fatal("expired settled semantic observation should not be reused")
+	}
+}

@@ -2,8 +2,8 @@
 mod capture_flow;
 mod visual;
 pub use capture_flow::{
-    BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
-    observe_bracketed, settle_attach,
+    BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SemanticObservation, SettlePolicy,
+    TreeRead, observe_bracketed, observe_semantic, settle_attach,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -226,7 +226,21 @@ pub struct Node {
     pub native_path: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationMode {
+    #[default]
+    Bracketed,
+    Semantic,
+}
+
+impl ObservationMode {
+    pub fn is_bracketed(&self) -> bool {
+        matches!(self, Self::Bracketed)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Screenshot {
     pub mime_type: String,
     pub base64: String,
@@ -249,6 +263,8 @@ pub struct Observation {
     pub window: Window,
     pub nodes: Vec<Node>,
     pub screenshot: Screenshot,
+    #[serde(default, skip_serializing_if = "ObservationMode::is_bracketed")]
+    pub mode: ObservationMode,
     pub complete: bool,
     /// Private helper/broker admission state; removed from public observations.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -513,6 +529,8 @@ pub struct WorkerRequest {
     pub expected_nodes: Option<Vec<Node>>,
     #[serde(default)]
     pub expected_input: Option<InputStamp>,
+    #[serde(default)]
+    pub observe_mode: ObservationMode,
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {

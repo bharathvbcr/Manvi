@@ -9,14 +9,20 @@ use atspi::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
-    Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, MAX_TEXT_BYTES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget,
-    Result, Screenshot, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, err,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, MAX_DEPTH,
+    MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, ObservationMode, Receipt,
+    ResolvedTarget, Result, Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch, Window,
+    WorkerRequest, bounded_text, err, now_ms, observe_bracketed, observe_semantic,
+    revalidate_visual, same_target, settle_attach, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
-use std::{collections::HashSet, io::Cursor, time::Duration};
+use std::{
+    collections::HashSet,
+    future::Future,
+    io::Cursor,
+    time::{Duration, Instant},
+};
 use x11rb::{
     connection::Connection,
     protocol::{
@@ -1139,96 +1145,198 @@ async fn act_visual(
         pointer_motion: false,
     })
 }
-async fn execute_async(request: WorkerRequest) -> Result<Value> {
+const ATTACH_SETTLE: SettlePolicy = SettlePolicy {
+    interval_ms: 150,
+    deadline_ms: 3_000,
+};
+
+fn block_on_bounded<F: Future>(
+    rt: &tokio::runtime::Runtime,
+    deadline: Instant,
+    fut: F,
+) -> Result<F::Output> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(err(
+            "accessibility_timeout",
+            "AT-SPI operation deadline exceeded",
+        ));
+    }
+    rt.block_on(tokio::time::timeout(remaining, fut))
+        .map_err(|_| {
+            err(
+                "accessibility_timeout",
+                "AT-SPI operation deadline exceeded",
+            )
+        })
+}
+
+struct LiveSource<'a> {
+    rt: &'a tokio::runtime::Runtime,
+    deadline: Instant,
+    display: &'a Display,
+    connection: &'a AccessibilityConnection,
+    window_id: u64,
+}
+
+impl CaptureSource for LiveSource<'_> {
+    fn window(&mut self) -> Result<Window> {
+        let id = u32::try_from(self.window_id).map_err(native)?;
+        self.display.window(id)
+    }
+    fn tree(&mut self, window: &Window) -> Result<TreeRead> {
+        let id = u32::try_from(window.window_id).map_err(native)?;
+        let fresh = self.display.window(id)?;
+        if fresh.process_identity != window.process_identity {
+            return Err(err(
+                "process_changed",
+                "Application process identity changed",
+            ));
+        }
+        let (nodes, _, complete) = block_on_bounded(
+            self.rt,
+            self.deadline,
+            tree(self.display, self.connection, &fresh),
+        )??;
+        Ok(TreeRead {
+            nodes,
+            complete,
+            foreground: fresh.foreground,
+        })
+    }
+    fn image(&mut self, window: &Window) -> Result<(Window, Screenshot)> {
+        let screenshot = self.display.capture(window)?;
+        let id = u32::try_from(window.window_id).map_err(native)?;
+        let captured = self.display.window(id)?;
+        Ok((captured, screenshot))
+    }
+    fn now_ms(&self) -> u64 {
+        now_ms()
+    }
+    fn pause_ms(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+fn execute_with_runtime(
+    rt: &tokio::runtime::Runtime,
+    deadline: Instant,
+    request: WorkerRequest,
+) -> Result<Value> {
     if request.op == "probe" {
         let display = Display::new();
-        let a11y = atspi::connection::read_session_accessibility().await;
-        let screen_reader = screen_reader_enabled().await;
+        let a11y = block_on_bounded(
+            rt,
+            deadline,
+            atspi::connection::read_session_accessibility(),
+        )?;
+        let screen_reader = block_on_bounded(rt, deadline, screen_reader_enabled())?;
         return Ok(
             json!({"protocol_version":1,"platform":"linux","architecture":std::env::consts::ARCH,"session":"x11","external_input":{"implementation":"unavailable","continuous":false,"qualification":"not_tested"},"screen_capture":{"backend":"x11_get_image","scope":"unoccluded_window","state":if display.is_ok(){"available"}else{"unavailable"}},"accessibility":{"backend":"atspi","state":match a11y{Ok(true)=>"enabled",Ok(false)=>"disabled",Err(_)=>"unavailable"},"screen_reader_enabled":screen_reader.as_ref().ok(),"accesskit_activation":match screen_reader{Ok(true)=>"enabled",Ok(false)=>"inactive",Err(_)=>"unavailable"}},"qualification":"not_tested"}),
         );
     }
     let display = Display::new()?;
-    if !atspi::connection::read_session_accessibility()
-        .await
-        .map_err(native)?
+    if !block_on_bounded(
+        rt,
+        deadline,
+        atspi::connection::read_session_accessibility(),
+    )?
+    .map_err(native)?
     {
         return Err(err(
             "accessibility_disabled",
             "AT-SPI accessibility is not enabled in this desktop session",
         ));
     }
-    let connection = AccessibilityConnection::new().await.map_err(native)?;
+    let connection =
+        block_on_bounded(rt, deadline, AccessibilityConnection::new())?.map_err(native)?;
     match request.op.as_str() {
         "attach" => {
             let payload = request
                 .attach
                 .ok_or_else(|| err("invalid_request", "Attach required"))?;
             let window = display.attach(&payload)?;
-            root(&display, &connection, &window).await?;
-            let window = if payload.focus {
-                focus_window(&display, &window).await?
+            block_on_bounded(rt, deadline, root(&display, &connection, &window))??;
+            let mut window = if payload.focus {
+                block_on_bounded(rt, deadline, focus_window(&display, &window))??
             } else {
                 window
             };
+            let settled = settle_attach(
+                &mut LiveSource {
+                    rt,
+                    deadline,
+                    display: &display,
+                    connection: &connection,
+                    window_id: window.window_id,
+                },
+                &window,
+                ATTACH_SETTLE,
+                payload.focus,
+            )?;
+            window.foreground = settled.foreground;
             serde_json::to_value(window).map_err(native)
         }
         "focus" => {
             let window = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            serde_json::to_value(focus_window(&display, &window).await?).map_err(native)
+            serde_json::to_value(block_on_bounded(
+                rt,
+                deadline,
+                focus_window(&display, &window),
+            )??)
+            .map_err(native)
         }
 
         "observe" => {
             let expected = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            let mut window = display.window(u32::try_from(expected.window_id).map_err(native)?)?;
-            if window.process_identity != expected.process_identity {
-                return Err(err(
-                    "process_changed",
-                    "Application process identity changed",
-                ));
-            }
-            let tree_at_ms = now_ms();
-            let (nodes, _, complete) = tree(&display, &connection, &window).await?;
-            tokio::time::sleep(Duration::from_millis(OBSERVE_SETTLE_MS)).await;
-            let screenshot = display.capture(&window)?;
-            let after = display.window(u32::try_from(window.window_id).map_err(native)?)?;
-            if after.process_identity != window.process_identity
-                || !after.bounds.near(window.bounds, 0.0)
-                || after.scale != window.scale
-            {
-                return Err(err(
-                    "observation_inconsistent",
-                    "Window geometry changed between accessibility and image capture",
-                ));
-            }
-            let (stable_nodes, _, stable_complete) = tree(&display, &connection, &window).await?;
-            if complete != stable_complete
-                || state_fingerprint(&nodes)? != state_fingerprint(&stable_nodes)?
-            {
-                return Err(err(
-                    "observation_inconsistent",
-                    format!(
-                        "Accessibility state changed between two scoped captures: {}",
-                        state_difference(&nodes, &stable_nodes)
-                    ),
-                ));
-            }
-            window.foreground = after.foreground;
+            let mut source = LiveSource {
+                rt,
+                deadline,
+                display: &display,
+                connection: &connection,
+                window_id: expected.window_id,
+            };
+            let (window, nodes, complete, tree_at_ms, captured_at_ms, screenshot) =
+                match request.observe_mode {
+                    ObservationMode::Bracketed => {
+                        let bracketed = observe_bracketed(&mut source, &expected.process_identity)?;
+                        (
+                            bracketed.window,
+                            bracketed.nodes,
+                            bracketed.complete,
+                            bracketed.tree_at_ms,
+                            bracketed.captured_at_ms,
+                            bracketed.screenshot,
+                        )
+                    }
+                    ObservationMode::Semantic => {
+                        let semantic = observe_semantic(&mut source, &expected.process_identity)?;
+                        (
+                            semantic.window,
+                            semantic.nodes,
+                            semantic.complete,
+                            semantic.tree_at_ms,
+                            semantic.captured_at_ms,
+                            Screenshot::default(),
+                        )
+                    }
+                };
             serde_json::to_value(Observation {
                 input_stamp: None,
                 // No hardware admission guard on this platform.
                 pointer_motion: false,
                 observation_id: String::new(),
                 epoch: 0,
-                captured_at_ms: now_ms(),
+                captured_at_ms,
                 tree_at_ms,
                 window,
                 nodes,
                 screenshot,
+                mode: request.observe_mode,
                 complete,
                 truncated_reason: if complete {
                     None
@@ -1255,7 +1363,9 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                 .expected_state
                 .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
             let receipt = match target {
-                ResolvedTarget::Semantic { node } => {
+                ResolvedTarget::Semantic { node } => block_on_bounded(
+                    rt,
+                    deadline,
                     act(
                         &display,
                         &connection,
@@ -1264,10 +1374,11 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                         &action,
                         &expected_state,
                         &expected_nodes,
-                    )
-                    .await?
-                }
-                ResolvedTarget::Visual { visual } => {
+                    ),
+                )??,
+                ResolvedTarget::Visual { visual } => block_on_bounded(
+                    rt,
+                    deadline,
                     act_visual(
                         &display,
                         &connection,
@@ -1279,9 +1390,8 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                         &action,
                         &expected_state,
                         &expected_nodes,
-                    )
-                    .await?
-                }
+                    ),
+                )??,
             };
             serde_json::to_value(receipt).map_err(native)
         }
@@ -1324,20 +1434,12 @@ async fn focus_window(display: &Display, window: &Window) -> Result<Window> {
     ))
 }
 pub fn execute(request: WorkerRequest) -> Result<Value> {
-    tokio::runtime::Builder::new_current_thread()
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
-        .map_err(native)?
-        .block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), execute_async(request))
-                .await
-                .map_err(|_| {
-                    err(
-                        "accessibility_timeout",
-                        "AT-SPI operation deadline exceeded",
-                    )
-                })?
-        })
+        .map_err(native)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    execute_with_runtime(&rt, deadline, request)
 }
 
 #[cfg(test)]
