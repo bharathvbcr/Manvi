@@ -110,6 +110,17 @@ fi
 	echo "check-consumers: Jarvis ($jarvis) against Manvi ($root)"
 	go build ./...
 	go vet ./...
+	mkdir -p "$scratch/bin"
+	go build -o "$scratch/bin/jarvis" ./cmd/jarvis
+)
+
+(
+	cd "$root/manvi"
+	export GOWORK="$scratch/go.work" CGO_ENABLED=0
+	export PATH="$scratch/bin:$PATH"
+	export MANVI_SMOKE_JARVIS_ROOT="$jarvis"
+	echo "check-consumers: Jarvis live MCP runtime smoke test"
+	go test -v -count=1 -run '^TestJarvisMCPRuntimeSmoke$' ./mcp
 )
 
 # 2. Optional Vani consumer check hook when a Vani checkout is present.
