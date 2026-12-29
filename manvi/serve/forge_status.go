@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,6 +20,7 @@ const (
 	defaultForgeCacheMaxAge  = 30 * time.Second
 	defaultForgeStatusMaxAge = 20 * time.Second
 	defaultForgeMaxQueue     = 6
+	defaultForgeMaxHeavyETA  = 5 * time.Minute
 	// maxForgeCacheBytes bounds one read of forge-route's status cache.
 	maxForgeCacheBytes = 1 << 20
 )
@@ -46,11 +48,12 @@ type forgeCachedProbe struct {
 // one that reports them: either missing makes Forge unavailable.
 type forgeSpoolStatus struct {
 	hosttelemetry.Envelope
-	Updated *time.Time       `json:"updated"`
-	Tier    string           `json:"tier"`
-	Reasons []string         `json:"reasons,omitempty"`
-	Slots   map[string]int   `json:"slots_in_force"`
-	Queue   []jsontext.Value `json:"queue"`
+	Updated     *time.Time         `json:"updated"`
+	Tier        string             `json:"tier"`
+	Reasons     []string           `json:"reasons,omitempty"`
+	Slots       map[string]int     `json:"slots_in_force"`
+	ClassETASec map[string]float64 `json:"class_eta_sec,omitempty"`
+	Queue       []jsontext.Value   `json:"queue"`
 }
 
 // ForgeOffloadEnabled reports whether the operator enabled forge-route offload
@@ -73,6 +76,20 @@ func envSwitchOn(name string) bool {
 		return true
 	}
 	return false
+}
+
+// forgeMaxHeavyETA returns the configured maximum Forge heavy-queue wait ETA
+// allowed for pressure-admission relaxation (MANVI_FORGE_MAX_WAIT_ETA, default 5m).
+func forgeMaxHeavyETA() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("MANVI_FORGE_MAX_WAIT_ETA"))
+	if raw == "" {
+		return defaultForgeMaxHeavyETA
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return defaultForgeMaxHeavyETA
+	}
+	return d
 }
 
 // defaultForgeCacheFile mirrors forge-route's status cache location:
@@ -200,10 +217,18 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	if st.Slots == nil {
 		return forgeUnavailable("forge status has no slots_in_force", cp.FetchedAt, tier)
 	}
-	if st.Slots["heavy"] <= 0 && st.Slots["light"] <= 0 {
-		return forgeUnavailable(fmt.Sprintf("forge has 0 slots available at tier %s", tier), cp.FetchedAt, tier)
+	if st.Slots["heavy"] <= 0 {
+		return forgeUnavailable(fmt.Sprintf("forge has 0 heavy slots available at tier %s", tier), cp.FetchedAt, tier)
 	}
-	if len(st.Queue) >= defaultForgeMaxQueue {
+	if heavyETA, hasHeavyETA := st.ClassETASec["heavy"]; hasHeavyETA {
+		maxETA := forgeMaxHeavyETA()
+		if math.IsNaN(heavyETA) || math.IsInf(heavyETA, 0) || heavyETA < 0 {
+			return forgeUnavailable("forge status has invalid heavy queue ETA", cp.FetchedAt, tier)
+		}
+		if heavyETA > maxETA.Seconds() {
+			return forgeUnavailable(fmt.Sprintf("forge heavy queue ETA %.0fs exceeds limit %.0fs", heavyETA, maxETA.Seconds()), cp.FetchedAt, tier)
+		}
+	} else if len(st.Queue) >= defaultForgeMaxQueue {
 		return forgeUnavailable(fmt.Sprintf("forge queue is full (%d/%d)", len(st.Queue), defaultForgeMaxQueue), cp.FetchedAt, tier)
 	}
 	return ForgeStatus{
