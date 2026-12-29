@@ -96,6 +96,10 @@ type Observation struct {
 	// through unchecked. Always false on platforms without an admission guard.
 	PointerMotion   bool   `json:"pointer_motion,omitempty"`
 	TruncatedReason string `json:"truncated_reason,omitempty"`
+	// Browser metadata populated when an observation is backed by a BrowserAdapter.
+	Origin    string               `json:"origin,omitempty"`
+	URL       string               `json:"url,omitempty"`
+	Transport BrowserTransportKind `json:"transport,omitempty"`
 }
 type Selector struct {
 	Visual       *workflow.VisualAnchor `json:"visual,omitempty"`
@@ -103,6 +107,9 @@ type Selector struct {
 	Name         string                 `json:"name,omitempty"`
 	Identifier   string                 `json:"identifier,omitempty"`
 	AncestorName string                 `json:"ancestor_name,omitempty"`
+	CSSSelector  string                 `json:"css_selector,omitempty"`
+	ShadowPath   string                 `json:"shadow_path,omitempty"`
+	FrameOrigin  string                 `json:"frame_origin,omitempty"`
 }
 type Session struct {
 	ID     string `json:"session_id"`

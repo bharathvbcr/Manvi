@@ -876,6 +876,15 @@ async fn act(
             }
             display.pointer(&fresh, b, action, || Ok(()))?;
         }
+        ActionKind::DomQuery
+        | ActionKind::DomWrite
+        | ActionKind::DomReadback
+        | ActionKind::DomFrameState => {
+            return Err(err(
+                "unsupported_action",
+                "DOM actions require a browser DOM adapter",
+            ));
+        }
     }
     Ok(Receipt {
         action_id: action.action_id.clone(),

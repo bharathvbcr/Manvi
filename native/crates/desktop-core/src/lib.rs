@@ -1,6 +1,13 @@
 //! Versioned native desktop contracts. Platform handles never cross this boundary.
+pub mod browser;
 mod capture_flow;
 mod visual;
+pub use browser::{
+    BrowserDomAdapter, BrowserTransportKind, COMPOSED_MAX_DEPTH, COMPOSED_MAX_MS,
+    COMPOSED_MAX_NODES, DomBudget, DomNode, DomQueryRequest, DomQueryResult, DomSelector,
+    DomWriteRequest, DomWriteResult, FlowHaltReason, FlowStateSnapshot, FrameStepEvaluation,
+    ReadbackCheck, ReadbackResult,
+};
 pub use capture_flow::{
     BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
     observe_bracketed, settle_attach,
@@ -388,6 +395,10 @@ pub enum ActionKind {
     TypeText,
     Click,
     Scroll,
+    DomQuery,
+    DomWrite,
+    DomReadback,
+    DomFrameState,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

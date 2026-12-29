@@ -688,6 +688,15 @@ fn act(
                     .SetValue(&text)
                     .map_err(|e| native(e).uncertain())?;
             }
+            ActionKind::DomQuery
+            | ActionKind::DomWrite
+            | ActionKind::DomReadback
+            | ActionKind::DomFrameState => {
+                return Err(err(
+                    "unsupported_action",
+                    "DOM actions require a browser DOM adapter",
+                ));
+            }
             ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll => {
                 if !fresh.foreground || GetForegroundWindow() != hwnd(window.window_id)? {
                     return Err(err(
