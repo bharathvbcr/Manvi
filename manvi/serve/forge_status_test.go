@@ -188,13 +188,43 @@ func TestForgeCacheRefusesFutureFetchedAt(t *testing.T) {
 	}
 }
 
+func TestForgeCacheAllowsBoundedUpdatedSkew(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		skew time.Duration
+	}{
+		{name: "500ms_ahead", skew: 500 * time.Millisecond},
+		{name: "5s_ahead", skew: 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := healthyForgeCache(now)
+			c["status"].(map[string]any)["updated"] = now.Add(tc.skew)
+			p := writeForgeCacheFile(t, t.TempDir(), c)
+			if st := ReadCachedForgeStatus(p, now, 30*time.Second); !st.Available {
+				t.Fatalf("skew=%s: want available, got %+v", tc.skew, st)
+			}
+		})
+	}
+}
+
 func TestForgeCacheRefusesFutureUpdated(t *testing.T) {
-	now := time.Now()
-	c := healthyForgeCache(now)
-	c["status"].(map[string]any)["updated"] = now.Add(time.Second)
-	p := writeForgeCacheFile(t, t.TempDir(), c)
-	if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available || !strings.Contains(st.Reason, "future") {
-		t.Fatalf("future updated accepted: %+v", st)
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		skew time.Duration
+	}{
+		{name: "5s_plus_1ns_ahead", skew: 5*time.Second + time.Nanosecond},
+		{name: "6s_ahead", skew: 6 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := healthyForgeCache(now)
+			c["status"].(map[string]any)["updated"] = now.Add(tc.skew)
+			p := writeForgeCacheFile(t, t.TempDir(), c)
+			if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available || !strings.Contains(st.Reason, "future") {
+				t.Fatalf("skew=%s: future updated accepted: %+v", tc.skew, st)
+			}
+		})
 	}
 }
 
