@@ -348,7 +348,9 @@ func TestForgeStatusRefresherSubprocessEnvAllowlistAndSSHAgentGating(t *testing.
 	binDir := t.TempDir()
 	envOut := filepath.Join(t.TempDir(), "env.txt")
 	mockBin := filepath.Join(binDir, "forge-route")
-	script := "#!/bin/sh\nenv > \"" + envOut + "\"\nexit 0\n"
+	// Written whole, then renamed: the test reads as soon as the file is there,
+	// and stops the refresher, which kills the probe.
+	script := "#!/bin/sh\nenv > \"" + envOut + ".part\" && mv \"" + envOut + ".part\" \"" + envOut + "\"\nexit 0\n"
 	if err := os.WriteFile(mockBin, []byte(script), 0o700); err != nil { // #nosec G306 -- a stand-in forge-route the refresher must be able to execute
 		t.Fatal(err)
 	}
