@@ -107,10 +107,11 @@ func addConverseSharedPoint(body *converseBody, req llm.Request, c llm.Capabilit
 		return
 	}
 	for _, blk := range content[:n] {
-		if !isNonEmptyText(blk) {
+		text, ok := blk.(llm.TextBlock)
+		if !ok || strings.TrimSpace(text.Text) == "" {
 			return
 		}
-		prefix += len(blk.(llm.TextBlock).Text)
+		prefix += len(text.Text)
 	}
 	if prefix/cachePointBytesPerToken < c.CachePointMinTokens {
 		return

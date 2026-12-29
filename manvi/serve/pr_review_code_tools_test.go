@@ -46,7 +46,7 @@ func codeToolRepo(t *testing.T, files map[string]string, links map[string]string
 	t.Helper()
 	root := t.TempDir()
 	git := func(a ...string) string {
-		c := exec.Command("git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"}, a...)...)
+		c := exec.CommandContext(t.Context(), "git", append([]string{"-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"}, a...)...)
 		out, err := c.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v: %v %s", a, err, out)
@@ -56,10 +56,10 @@ func codeToolRepo(t *testing.T, files map[string]string, links map[string]string
 	git("init", "-q")
 	for p, s := range files {
 		p = filepath.Join(root, p)
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+		if err := os.WriteFile(p, []byte(s), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -75,7 +75,7 @@ func codeToolRepo(t *testing.T, files map[string]string, links map[string]string
 
 func TestReviewSourceReadsTheReviewedCommitOnly(t *testing.T) {
 	outside := filepath.Join(t.TempDir(), "outside")
-	if err := os.WriteFile(outside, []byte("OUTSIDE\n"), 0o644); err != nil {
+	if err := os.WriteFile(outside, []byte("OUTSIDE\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	var long strings.Builder
@@ -89,7 +89,7 @@ func TestReviewSourceReadsTheReviewedCommitOnly(t *testing.T) {
 		"aws.go": "package a\n\nvar k = \"AKIAIOSFODNN7EXAMPLE\"\n",
 	}, map[string]string{"link.go": outside, "envlink": ".env"})
 	// An uncommitted edit is not the reviewed code.
-	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("WORKING TREE\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("WORKING TREE\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	scrub := &dcredact.Scrubber{}

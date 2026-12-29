@@ -135,7 +135,7 @@ func (s *cachingServer) answer(w http.ResponseWriter, r *http.Request) {
 			`{"type":"message_stop"}`,
 		} {
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
-			w.(http.Flusher).Flush()
+			_ = http.NewResponseController(w).Flush()
 		}
 		return
 	}
@@ -148,7 +148,7 @@ func (s *cachingServer) answer(w http.ResponseWriter, r *http.Request) {
 		`{"type":"message_stop"}`,
 	} {
 		_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
-		w.(http.Flusher).Flush()
+		_ = http.NewResponseController(w).Flush()
 	}
 }
 
@@ -338,7 +338,11 @@ func TestSharedMaterialEndCannotBeForgedFromTheDiff(t *testing.T) {
 		if strings.Contains(material, end) || strings.Count(req.System, end) != 1 {
 			t.Fatalf("the material holds its own end marker %q", end)
 		}
-		assignment := req.Messages[0].Content[1].(llm.TextBlock).Text
+		block, ok := req.Messages[0].Content[1].(llm.TextBlock)
+		if !ok {
+			t.Fatalf("the assignment is a %T, not text", req.Messages[0].Content[1])
+		}
+		assignment := block.Text
 		if !strings.HasPrefix(assignment, "\n"+end+"\n") || !strings.Contains(assignment, "FORMAT") || !strings.HasSuffix(assignment, prQuoteRequirement) {
 			t.Fatalf("assignment = %q", assignment)
 		}
