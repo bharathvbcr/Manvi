@@ -67,6 +67,37 @@ type Pricer interface {
 	PriceOf(model string) (Prices, bool)
 }
 
+// PricePolicy supplies explicit per-model prices that take precedence over an
+// inner provider's published PriceOf table when configured on a Ledger or
+// Provider.
+type PricePolicy interface {
+	PriceOf(model string) (Prices, bool)
+}
+
+// PricePolicyFunc adapts a per-model lookup function to PricePolicy.
+type PricePolicyFunc func(model string) (Prices, bool)
+
+// PriceOf calls f(model) when f is non-nil.
+func (f PricePolicyFunc) PriceOf(model string) (Prices, bool) {
+	if f == nil {
+		return Prices{}, false
+	}
+	return f(model)
+}
+
+type fixedPricePolicy struct {
+	prices Prices
+}
+
+func (f fixedPricePolicy) PriceOf(string) (Prices, bool) {
+	return f.prices, true
+}
+
+// FixedPricePolicy returns a PricePolicy that applies prices to every model.
+func FixedPricePolicy(prices Prices) PricePolicy {
+	return fixedPricePolicy{prices: prices}
+}
+
 const (
 	maxRate   = 1_000_000  // $1000 per million tokens
 	maxTokens = 10_000_000 // above any context window or output cap served
