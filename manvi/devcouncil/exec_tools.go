@@ -143,41 +143,68 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		activeTimeout = offloadTimeout
 		outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command)
 	}
-	var leaseNotes []string
+	var (
+		leaseNotes   []string
+		leaseLossErr error
+	)
 	if !offloaded {
 		// Acquire a PID-bound Mac host build lease outside containedShellArgv
 		// (never inside the Seatbelt/bwrap sandbox) using its own capped wait
 		// independent of the 5-minute command execution timeout.
-		releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, args.Command, "adhoc", "manvi:exec")
+		lease, leaseErr := r.acquireMacLease(ctx, args.Command, "adhoc", "manvi:exec")
 		if leaseErr != nil {
 			return tools.Errorf("acquiring Mac build lease: %v", leaseErr)
 		}
-		if leaseNote != "" {
-			leaseNotes = append(leaseNotes, leaseNote)
+		if lease.degradedNote != "" {
+			leaseNotes = append(leaseNotes, lease.degradedNote)
 		}
-		defer releaseLease()
+		defer lease.release()
 
 		activeTimeout = localExecTimeout
-		cmdCtx, cancel := context.WithTimeout(ctx, localExecTimeout)
+		cmdCtx, cancel := context.WithTimeout(lease.ctx, localExecTimeout)
 		defer cancel()
 
 		// Containment is built after the gate and before anything runs, and an
 		// argv that could not be contained is never run uncontained.
 		wrapped, err := r.containedShellArgv(cmdCtx, args.Command)
 		if err != nil {
+			if lossErr := lease.lossErr(); lossErr != nil {
+				res := annotate(tools.Result{
+					Text:    fmt.Sprintf("command cancelled due to Mac build lease loss (%v)", lossErr),
+					IsError: true,
+				}, decision)
+				res.Degraded = append(res.Degraded, leaseNotes...)
+				res.Degraded = append(res.Degraded, fmt.Sprintf("mac lease lost during execution: %v", lossErr))
+				res.Degraded = append(res.Degraded, run.notes...)
+				return res
+			}
 			return tools.Errorf("%v", err)
 		}
 		defer func() { _ = wrapped.Close() }()
 
-		env, clamp := r.localExecEnvDetailedFor(r.deps.Root, leaseAcquired)
+		env, clamp := r.localExecEnvDetailedFor(r.deps.Root, lease.acquired)
 		advisory.applyClamp(clamp)
 
 		start = time.Now()
 		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
+		leaseLossErr = lease.lossErr()
 	}
 	elapsed := time.Since(start)
 
-	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed, activeTimeout)
+	var res tools.Result
+	if leaseLossErr != nil {
+		leaseNotes = append(leaseNotes, fmt.Sprintf("mac lease lost during execution: %v", leaseLossErr))
+		msg := fmt.Sprintf("command cancelled due to Mac build lease loss (%v)", leaseLossErr)
+		if trimmed := strings.TrimRight(outText, "\n"); trimmed != "" {
+			msg += ":\n" + trimmed
+		}
+		res = annotate(tools.Result{
+			Text:    msg,
+			IsError: true,
+		}, decision)
+	} else {
+		res = r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed, activeTimeout)
+	}
 	// After the command however it ended, including a timeout or a failure.
 	guardFinished = true
 	violation, between := r.guardFinish(ctx, run, args.Command)

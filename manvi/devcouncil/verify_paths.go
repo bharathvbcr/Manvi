@@ -515,23 +515,27 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 	// Acquire a PID-bound Mac host build lease outside containedShellArgv when
 	// the broker is configured, queuing verify runs at "gate" priority with its
 	// own capped wait independent of verifyCommandTimeout.
-	releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "gate", "manvi:verify")
+	lease, leaseErr := r.acquireMacLease(ctx, command, "gate", "manvi:verify")
 	if leaseErr != nil {
 		report.Verdict = VerdictDegraded
 		report.Degraded = append(report.Degraded, fmt.Sprintf("acquiring Mac build lease failed (%v)", leaseErr))
 		return
 	}
-	if leaseNote != "" {
-		report.Degraded = append(report.Degraded, leaseNote)
+	if lease.degradedNote != "" {
+		report.Degraded = append(report.Degraded, lease.degradedNote)
 	}
-	defer releaseLease()
+	defer lease.release()
 
-	cmdCtx, cancel := context.WithTimeout(ctx, verifyCommandTimeout)
+	cmdCtx, cancel := context.WithTimeout(lease.ctx, verifyCommandTimeout)
 	defer cancel()
 
 	wrapped, err := r.containedShellArgv(cmdCtx, command)
 	if err != nil {
 		report.Verdict = VerdictDegraded
+		if lossErr := lease.lossErr(); lossErr != nil {
+			report.Degraded = append(report.Degraded, fmt.Sprintf("the verification command was cancelled because the Mac build lease was lost (%v)", lossErr))
+			return
+		}
 		report.Degraded = append(report.Degraded, err.Error())
 		return
 	}
@@ -540,11 +544,17 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 	// The same environment devcouncil_exec_command gets, parallelism cap
 	// included. A capped run is not the run the operator configured, so the
 	// cap is reported as degraded rather than passed over.
-	env, clampNote := r.localExecEnvFor(r.deps.Root, leaseAcquired)
+	env, clampNote := r.localExecEnvFor(r.deps.Root, lease.acquired)
 	if clampNote != "" {
 		report.Degraded = append(report.Degraded, clampNote)
 	}
 	out, exit, timedOut, err := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
+	if lossErr := lease.lossErr(); lossErr != nil {
+		report.Verdict = VerdictDegraded
+		report.Degraded = append(report.Degraded, fmt.Sprintf(
+			"the verification command was cancelled because the Mac build lease was lost (%v)", lossErr))
+		return
+	}
 	switch {
 	case timedOut:
 		report.Verdict = VerdictDegraded
