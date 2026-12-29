@@ -144,11 +144,12 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		defer offloadCancel()
 		activeTimeout = offloadTimeout
 		if plan := cmdclassify.Split(args.Command, nil); plan.Route == cmdclassify.RouteSplit {
-			var splitErrRes *tools.Result
-			outText, exitCode, timedOut, runErr, splitErrRes = r.execSplitCommand(ctx, offloadCtx, localExecTimeout, plan.Phases, &advisory, &leaseNotes)
-			if splitErrRes != nil {
-				return *splitErrRes
+			split := r.execSplitCommand(ctx, offloadCtx, offloadTimeout, localExecTimeout, plan.Phases, &advisory, &leaseNotes)
+			if split.refused != nil {
+				return *split.refused
 			}
+			outText, exitCode, timedOut, runErr = split.out, split.exitCode, split.timedOut, split.runErr
+			activeTimeout = split.timeout
 			offloaded = true
 		} else {
 			outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command)
@@ -228,56 +229,67 @@ func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout t
 	return outText, exitCode, timedOut, runErr, nil
 }
 
-func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, localTimeout time.Duration, phases []cmdclassify.Phase, advisory *execAdvisory, leaseNotes *[]string) (string, int, bool, error, *tools.Result) {
-	var out strings.Builder
-	appendOut := func(s string) {
-		if s == "" {
-			return
-		}
-		if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
-			out.WriteByte('\n')
-		}
-		out.WriteString(s)
-	}
+// splitOutcome is the result of a command run as phases. exitCode, timedOut,
+// timeout and runErr are those of the last phase that ran.
+type splitOutcome struct {
+	out      string
+	exitCode int
+	timedOut bool
+	timeout  time.Duration
+	runErr   error
+	refused  *tools.Result
+}
 
-	var (
-		exitCode int
-		timedOut bool
-		runErr   error
-	)
+// execSplitCommand runs the forge phase and then the local one, as `&&` or `;`
+// between them says. A phase that forge hands back runs locally.
+func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTimeout, localTimeout time.Duration, phases []cmdclassify.Phase, advisory *execAdvisory, leaseNotes *[]string) splitOutcome {
+	var res splitOutcome
+	appendOut := func(s string) {
+		if res.out != "" && s != "" && !strings.HasSuffix(res.out, "\n") {
+			res.out += "\n"
+		}
+		res.out += s
+	}
 	for i, phase := range phases {
-		if i > 0 && phase.Operator == "&&" && exitCode != 0 {
+		if i > 0 && phase.Operator == "&&" && res.exitCode != 0 {
 			break
 		}
+		if err := ctx.Err(); err != nil {
+			res.runErr = err // cancelled: `;` must not start the next phase
+			break
+		}
+		var (
+			out       string
+			offloaded bool
+			fallback  string
+		)
 		if phase.Route == cmdclassify.RouteForge {
-			pOut, pCode, pTimedOut, pErr, pOffloaded, fb := r.tryForgeOffloadDetailed(offloadCtx, phase.Command)
-			if pOffloaded {
-				appendOut(pOut)
-				exitCode = pCode
-				timedOut = pTimedOut
-				runErr = pErr
-				if timedOut || runErr != nil {
-					break
+			res.timeout = offloadTimeout
+			out, res.exitCode, res.timedOut, res.runErr, offloaded, fallback = r.tryForgeOffloadDetailed(offloadCtx, phase.Command)
+			if advisory.ForgeFallback == "" {
+				advisory.ForgeFallback = fallback
+			}
+		}
+		if !offloaded {
+			res.timeout = localTimeout
+			var refused *tools.Result
+			out, res.exitCode, res.timedOut, res.runErr, refused = r.execLocalPhase(ctx, phase.Command, localTimeout, advisory, leaseNotes)
+			if refused != nil {
+				if res.out != "" {
+					// The earlier phase did run: say so along with the refusal.
+					withOutput := tools.Errorf("%s\n\nThis part did not run: %s\nOutput of the part before it:\n%s", refused.Text, phase.Command, res.out)
+					refused = &withOutput
 				}
-				continue
-			}
-			if advisory.ForgeFallback == "" && fb != "" {
-				advisory.ForgeFallback = fb
+				res.refused = refused
+				return res
 			}
 		}
-		pOut, pCode, pTimedOut, pErr, errRes := r.execLocalPhase(ctx, phase.Command, localTimeout, advisory, leaseNotes)
-		if errRes != nil {
-			return out.String(), 0, false, nil, errRes
-		}
-		appendOut(pOut)
-		exitCode = pCode
-		timedOut = pTimedOut
-		runErr = pErr
-		if timedOut || runErr != nil {
+		appendOut(out)
+		if res.timedOut || res.runErr != nil {
 			break
 		}
 	}
-	return out.String(), exitCode, timedOut, runErr, nil
+	return res
 }
 
 func formatExecTimeout(d time.Duration) string {

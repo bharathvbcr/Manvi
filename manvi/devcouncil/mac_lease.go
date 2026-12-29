@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -204,17 +205,29 @@ func validateMacLeaseSockPath(sock, root string) error {
 	return nil
 }
 
+// heavyTextRe and goBuildOrTestRe find heavy commands anywhere in the text. The
+// shared classifier gives no class to a command it does not parse, such as
+// `(cd x && cargo build) || exit 1`.
+var (
+	heavyTextRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\bcargo\s+(build|test)\b|(^|[\s;&|(/])verify\.sh(\s|$|[;&|)])|\bci[-_:]local\b`)
+	})
+	goBuildOrTestRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgo\s+(build|test)\b`) })
+)
+
 // macLeaseClass selects "heavy" for full builds/tests and "light" for narrow or
-// quick commands, derived from the shared cmdclassify package.
+// quick commands. It is heavy when either the shared classifier or the text says
+// so: an undersized lease overloads the Mac, an oversized one only waits.
 func macLeaseClass(command string) string {
-	plan := cmdclassify.Split(command, nil)
-	if plan.Class == cmdclassify.ClassHeavy || plan.Class == cmdclassify.ClassGPU {
+	switch cmdclassify.Split(command, nil).Class {
+	case cmdclassify.ClassHeavy, cmdclassify.ClassGPU:
 		return "heavy"
 	}
-	for _, p := range plan.Phases {
-		if p.Class == cmdclassify.ClassHeavy || p.Class == cmdclassify.ClassGPU {
-			return "heavy"
-		}
+	if heavyTextRe().MatchString(command) {
+		return "heavy"
+	}
+	if goBuildOrTestRe().MatchString(command) && (strings.Contains(command, "./...") || strings.Contains(command, "-race")) {
+		return "heavy"
 	}
 	return "light"
 }
