@@ -86,6 +86,7 @@ type Server struct {
 	// than the discovery TTL. See probeAdapters.
 	probes     probeAdapters
 	subsystems func(root string) policy.SubsystemMap
+	matcher    policy.Matcher
 	graphCache subsystemCache
 	router     *Router
 	configErr  error

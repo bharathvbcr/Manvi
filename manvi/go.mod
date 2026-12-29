@@ -1,14 +1,12 @@
 module github.com/bharathvbcr/Manvi/manvi
 
-go 1.27.0
-
-toolchain go1.27.5
+go 1.27.5
 
 require (
 	github.com/awnumar/memguard v0.23.0
 	github.com/bharathvbcr/DevCouncil/backend/go_orchestrator v0.0.0-20261227023140-bf7c09b6a135
 	github.com/bharathvbcr/Manvi/hosttelemetry v0.0.0-20261221011434-61ed86c7a6f8
-	github.com/bharathvbcr/gusset v0.0.4-0.20261205023559-4bf426aeaa18
+	github.com/bharathvbcr/gusset v0.0.4-0.20261229135050-50b345ae7db1
 	github.com/quasilyte/go-ruleguard/dsl v0.3.23
 	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.64.0
