@@ -46,11 +46,12 @@ type forgeCachedProbe struct {
 // one that reports them: either missing makes Forge unavailable.
 type forgeSpoolStatus struct {
 	hosttelemetry.Envelope
-	Updated *time.Time       `json:"updated"`
-	Tier    string           `json:"tier"`
-	Reasons []string         `json:"reasons,omitempty"`
-	Slots   map[string]int   `json:"slots_in_force"`
-	Queue   []jsontext.Value `json:"queue"`
+	Updated      *time.Time       `json:"updated"`
+	Tier         string           `json:"tier"`
+	Reasons      []string         `json:"reasons,omitempty"`
+	Slots        map[string]int   `json:"slots_in_force"`
+	Queue        []jsontext.Value `json:"queue"`
+	ActiveDedupe []jsontext.Value `json:"active_dedupe,omitempty"`
 }
 
 // ForgeOffloadEnabled reports whether the operator enabled forge-route offload
