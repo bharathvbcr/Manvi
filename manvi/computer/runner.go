@@ -53,6 +53,9 @@ type Record struct {
 	Reason        string          `json:"reason,omitempty"`
 }
 type RunOptions struct {
+	// Mode selects the execution mode (dry-run, background, drive, guide).
+	// Empty defaults to ModeDrive so existing batch replay callers are unchanged.
+	Mode ExecutionMode
 	// Assisted permits one read-only Back/Dismiss recovery while paused.
 	Assisted bool
 	Program  *workflow.Program
@@ -94,6 +97,15 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 	if opts.Program == nil || opts.Desktop == nil {
 		return nil, errors.New("program and desktop required")
 	}
+	if opts.Mode == "" {
+		opts.Mode = ModeDrive
+	} else {
+		parsed, err := ParseExecutionMode(string(opts.Mode))
+		if err != nil {
+			return nil, err
+		}
+		opts.Mode = parsed
+	}
 	if err := opts.Program.ValidateInputs(opts.Inputs); err != nil {
 		return nil, err
 	}
@@ -132,7 +144,15 @@ func attachNativeSession(ctx context.Context, opts *RunOptions) error {
 	if opts.Session.RunID == "" || opts.Session.Window.PID == 0 {
 		return errors.New("unattached native run requires run identity and target PID")
 	}
-	session, _, err := client.AttachFocusedReady(ctx, opts.Session.RunID, opts.Session.Window.PID, nil)
+	var (
+		session Session
+		err     error
+	)
+	if opts.Mode.RequiresForeground() {
+		session, _, err = client.AttachFocusedReady(ctx, opts.Session.RunID, opts.Session.Window.PID, nil)
+	} else {
+		session, _, err = client.AttachBackgroundReady(ctx, opts.Session.RunID, opts.Session.Window.PID, nil)
+	}
 	if err != nil {
 		return err
 	}
@@ -845,15 +865,17 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				capturedSession := session
 				resume := control.Kind == "resume" || control.Kind == "handback"
 				go func() {
-					if f, ok := opts.Desktop.(Focuser); ok {
-						_, err := f.Focus(workCtx, capturedSession)
-						if err != nil {
-							select {
-							case results <- workResult{epoch: capturedSession.Epoch, err: err, resume: resume, human: !resume}:
-							case <-ctx.Done():
-							case <-r.done:
+					if opts.Mode.RequiresForeground() || control.Kind == "focus" {
+						if f, ok := opts.Desktop.(Focuser); ok {
+							_, err := f.Focus(workCtx, capturedSession)
+							if err != nil {
+								select {
+								case results <- workResult{epoch: capturedSession.Epoch, err: err, resume: resume, human: !resume}:
+								case <-ctx.Done():
+								case <-r.done:
+								}
+								return
 							}
-							return
 						}
 					}
 					raw, err := opts.Desktop.Observe(workCtx, capturedSession)
@@ -1206,15 +1228,45 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				a.Text = &text
 			}
 		}
-		if a.Effect == "change" {
-			f, ok := opts.Desktop.(Focuser)
-			if !ok {
-				r.err = errors.New("desktop cannot focus for approval revalidation")
-				return r
-			}
-			if _, err := f.Focus(ctx, session); err != nil {
+		if !opts.Mode.AllowsInput() {
+			reason := fmt.Sprintf("mode %s planned %s without OS input", opts.Mode, a.Kind)
+			if err := opts.OnRecord(Record{
+				Kind:     "planned_action",
+				Stage:    string(opts.Mode),
+				StepKind: command.Step.Kind,
+				ActionID: command.ActionID,
+				Actor:    "planner",
+				Epoch:    session.Epoch,
+				Reason:   reason,
+			}); err != nil {
 				r.err = err
 				return r
+			}
+			receipt := Receipt{ActionID: a.ActionID, Delivery: "not_sent"}
+			r.receipt = &receipt
+			r.err = &BrokerError{Code: string(opts.Mode) + "_no_input", Delivery: "not_sent", Message: reason}
+			r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery, FailureCode: string(opts.Mode) + "_no_input", Reason: reason}
+			return r
+		}
+		if !opts.Mode.AllowsActionKind(a.Kind) {
+			reason := fmt.Sprintf("mode %s does not permit physical input kind %q", opts.Mode, a.Kind)
+			receipt := Receipt{ActionID: a.ActionID, Delivery: "not_sent"}
+			r.receipt = &receipt
+			r.err = &BrokerError{Code: "background_mode_unsupported", Delivery: "not_sent", Message: reason}
+			r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery, FailureCode: "background_mode_unsupported", Reason: reason}
+			return r
+		}
+		if a.Effect == "change" {
+			if opts.Mode.RequiresForeground() {
+				f, ok := opts.Desktop.(Focuser)
+				if !ok {
+					r.err = errors.New("desktop cannot focus for approval revalidation")
+					return r
+				}
+				if _, err := f.Focus(ctx, session); err != nil {
+					r.err = err
+					return r
+				}
 			}
 			raw, err := opts.Desktop.Observe(ctx, session)
 			if err != nil {
@@ -1258,7 +1310,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery}
 		return r
 	}
-	if command.Refocus {
+	if command.Refocus && opts.Mode.RequiresForeground() {
 		f, ok := opts.Desktop.(Focuser)
 		if !ok {
 			r.err = errors.New("desktop cannot focus for pre-dispatch recovery")

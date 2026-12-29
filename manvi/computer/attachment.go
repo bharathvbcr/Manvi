@@ -35,15 +35,27 @@ type AttachmentReadiness struct {
 }
 
 // AttachFocusedReady waits for the selected application's window to become
-// available. It retries only explicit not_sent discovery failures with no
-// attached session, for at most 32 attempts started within ten seconds; an
-// attempt in flight when that window closes is allowed to finish, so the whole
-// call returns within 25 seconds. A caller's own cancellation or deadline still
-// interrupts an attempt in flight, which retires the broker, so a caller should
-// not give this call a deadline of its own shorter than that bound. A successful
-// or uncertain attachment is never retried; callers must retire the client on an
-// uncertain error.
+// available, focusing it on attach. It retries only explicit not_sent discovery
+// failures with no attached session, for at most 32 attempts started within ten
+// seconds; an attempt in flight when that window closes is allowed to finish,
+// so the whole call returns within 25 seconds. A caller's own cancellation or
+// deadline still interrupts an attempt in flight, which retires the broker, so
+// a caller should not give this call a deadline of its own shorter than that
+// bound. A successful or uncertain attachment is never retried; callers must
+// retire the client on an uncertain error.
 func (c *Client) AttachFocusedReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
+	return c.AttachReady(ctx, runID, pid, readOnly, true)
+}
+
+// AttachBackgroundReady waits for the selected application's window to become
+// available without focusing it, for dry-run, background, and guide sessions.
+func (c *Client) AttachBackgroundReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
+	return c.AttachReady(ctx, runID, pid, readOnly, false)
+}
+
+// AttachReady waits for the selected application's window to become available,
+// optionally focusing the window when focus is true.
+func (c *Client) AttachReady(ctx context.Context, runID string, pid uint32, readOnly []Selector, focus bool) (Session, AttachmentReadiness, error) {
 	call, cancelCall := context.WithTimeout(ctx, attachmentTimeout+attachmentCallGrace)
 	defer cancelCall()
 	window, cancelWindow := context.WithTimeout(call, attachmentTimeout)
@@ -51,7 +63,10 @@ func (c *Client) AttachFocusedReady(ctx context.Context, runID string, pid uint3
 	// Freeze the trusted form-input allowance across the whole admission.
 	readOnly = ownedSelectors(readOnly)
 	return waitForAttachment(window, call, func(ctx context.Context) (Session, error) {
-		return c.AttachFocused(ctx, runID, pid, readOnly)
+		if focus {
+			return c.AttachFocused(ctx, runID, pid, readOnly)
+		}
+		return c.Attach(ctx, runID, pid, readOnly)
 	}, attachmentAttempts, attachmentBackoff)
 }
 
