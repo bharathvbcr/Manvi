@@ -541,7 +541,7 @@ func (r *Registry) Tools() []tools.Tool {
 			Schema: schema("devcouncil_exec_command",
 				"Execute a shell command inside the repository. Requires an active task lease. "+
 					"Commands pass the command policy gate before execution.",
-				`{"type":"object","properties":{"command":{"type":"string","description":"shell command to run"}},"required":["command"],"additionalProperties":false}`),
+				`{"type":"object","properties":{"command":{"type":"string","description":"shell command to run"},"artifacts":{"type":"array","items":{"type":"string"},"description":"optional repo-relative artifact paths or globs to retrieve when offloaded to Forge"}},"required":["command"],"additionalProperties":false}`),
 			Group:   tools.GroupCore,
 			Handler: r.execCommand,
 		},

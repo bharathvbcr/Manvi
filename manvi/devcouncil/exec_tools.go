@@ -22,7 +22,8 @@ import (
 
 func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Command string `json:"command"`
+		Command   string   `json:"command"`
+		Artifacts []string `json:"artifacts,omitempty"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -130,18 +131,19 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	activeTimeout := localExecTimeout
 	start := time.Now()
 	var (
-		outText   string
-		exitCode  int
-		timedOut  bool
-		runErr    error
-		offloaded bool
-		advisory  execAdvisory
+		outText            string
+		exitCode           int
+		timedOut           bool
+		runErr             error
+		offloaded          bool
+		advisory           execAdvisory
+		retrievedArtifacts []string
 	)
 	if offloadTimeout > 0 {
 		offloadCtx, offloadCancel := context.WithTimeout(ctx, offloadTimeout)
 		defer offloadCancel()
 		activeTimeout = offloadTimeout
-		outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command)
+		outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback, retrievedArtifacts = r.tryForgeOffloadDetailed(offloadCtx, args.Command, args.Artifacts)
 	}
 	var leaseNotes []string
 	if !offloaded {
@@ -192,6 +194,14 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 			res = between.withBetweenAdvisory(res)
 		default:
 			res = between.withViolation(res)
+		}
+	}
+	if len(retrievedArtifacts) > 0 {
+		note := "Retrieved artifacts: " + strings.Join(retrievedArtifacts, ", ")
+		if res.Text == "" {
+			res.Text = note
+		} else {
+			res.Text = strings.TrimRight(res.Text, "\n") + "\n" + note
 		}
 	}
 	if banner := advisory.banner(); banner != "" {

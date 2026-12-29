@@ -52,6 +52,8 @@ var forgeRouteEnvAllowlist = []string{
 	"FORGE_ROUTE_PROBE_TIMEOUT",
 	"FORGE_ROUTE_CACHE_FILE",
 	"FORGE_ROUTE_CACHE_TTL",
+	"FORGE_ROUTE_ARTIFACT_CACHE_DIR",
+	"FORGE_ROUTE_ARTIFACT_CACHE_MAX_BYTES",
 	"FORGE_ROUTE_MEMGUARD_LOG",
 	"FORGE_ROUTE_STATE_FILE",
 	"FORGE_MAC_LEASE_SOCK",
@@ -335,20 +337,53 @@ func forgeRouteEnvForWithPressure(dir string, hostBrokerActive bool, brokerSock 
 // unavailable, disabled, or requests local fallback (exit 78), so the caller
 // falls back cleanly to local contained execution.
 func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool) {
-	outText, exitCode, timedOut, runErr, offloaded, _ = r.tryForgeOffloadDetailed(ctx, command)
+	outText, exitCode, timedOut, runErr, offloaded, _, _ = r.tryForgeOffloadDetailed(ctx, command, nil)
 	return outText, exitCode, timedOut, runErr, offloaded
+}
+
+// parseRetrievedArtifacts extracts clean repo-relative artifact paths announced
+// by forge-route (`forge-route: artifact <relpath>`) and ensures each resolves
+// within root.
+func parseRetrievedArtifacts(output, root string) []string {
+	const prefix = "forge-route: artifact "
+	var out []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(output, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		rel := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		if rel == "" || strings.HasPrefix(rel, "/") || strings.Contains(rel, "\\") {
+			continue
+		}
+		clean := filepath.ToSlash(filepath.Clean(filepath.FromSlash(rel)))
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+			continue
+		}
+		if root != "" && !pathWithin(root, filepath.Join(root, filepath.FromSlash(clean))) {
+			continue
+		}
+		if !seen[clean] {
+			seen[clean] = true
+			out = append(out, clean)
+		}
+	}
+	return out
 }
 
 // tryForgeOffloadDetailed is tryForgeOffload with a concise, sanitized
 // single-line fallbackReason populated whenever an attempted offload falls back
-// to local execution (forge-route launch failure or exit 78).
-func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool, fallbackReason string) {
+// to local execution (forge-route launch failure or exit 78), plus optional
+// repo-relative artifact patterns forwarded to forge-route and any retrieved
+// artifact paths materialized into the local workspace.
+func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string, artifacts []string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool, fallbackReason string, retrieved []string) {
 	if !looksOffloadableCommand(command) {
-		return "", 0, false, nil, false, ""
+		return "", 0, false, nil, false, "", nil
 	}
 	bin := r.resolveForgeRouteBin()
 	if bin == "" {
-		return "", 0, false, nil, false, ""
+		return "", 0, false, nil, false, "", nil
 	}
 	brokerSock := r.macLeaseBrokerSock()
 	if brokerSock != "" && validateMacLeaseSockPath(brokerSock, r.deps.Root) != nil {
@@ -360,8 +395,22 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) 
 			snapPtr = &snap
 		}
 	}
+	argv := []string{bin, "--no-local-fallback", "--dir", r.deps.Root}
+	var cleanArtifacts []string
+	for _, pat := range artifacts {
+		if p := strings.TrimSpace(pat); p != "" {
+			cleanArtifacts = append(cleanArtifacts, p)
+		}
+	}
+	if len(cleanArtifacts) > 0 {
+		argv = append(argv, "--artifact-dir", r.deps.Root)
+		for _, p := range cleanArtifacts {
+			argv = append(argv, "--artifact", p)
+		}
+	}
+	argv = append(argv, "--shell", command)
 	res := runProc(ctx, procSpec{
-		argv:         []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
+		argv:         argv,
 		dir:          r.deps.Root,
 		env:          forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
 		stdoutLimit:  1024 * 1024,
@@ -369,26 +418,29 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) 
 		gracefulStop: forgeOffloadGracefulStop,
 	})
 	if res.timedOut {
-		return string(res.stdout), 0, true, nil, true, ""
+		return string(res.stdout), 0, true, nil, true, "", nil
 	}
 	if res.failedToRun() {
 		// Never block local execution if forge-route cannot be launched.
 		detail := sanitizeAdvisoryLine(res.err.Error())
 		if detail == "" {
-			return "", 0, false, nil, false, "forge-route launch failed"
+			return "", 0, false, nil, false, "forge-route launch failed", nil
 		}
-		return "", 0, false, nil, false, "forge-route launch failed: " + detail
+		return "", 0, false, nil, false, "forge-route launch failed: " + detail, nil
 	}
 	if res.exitCode == forgeRouteFallbackCode {
 		detail := sanitizeAdvisoryLine(string(res.stdout))
 		if detail == "" {
-			return "", 0, false, nil, false, "forge-route requested local fallback (exit 78)"
+			return "", 0, false, nil, false, "forge-route requested local fallback (exit 78)", nil
 		}
-		return "", 0, false, nil, false, "forge-route local fallback (exit 78): " + detail
+		return "", 0, false, nil, false, "forge-route local fallback (exit 78): " + detail, nil
 	}
 	output := string(res.stdout)
+	if len(cleanArtifacts) > 0 {
+		retrieved = parseRetrievedArtifacts(output, r.deps.Root)
+	}
 	if res.stdoutNote != "" {
 		output = strings.TrimRight(output, "\n") + "\n" + res.stdoutNote + "\n"
 	}
-	return output, res.exitCode, false, nil, true, ""
+	return output, res.exitCode, false, nil, true, "", retrieved
 }
