@@ -1,13 +1,17 @@
 package devcouncil
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +37,30 @@ const maxForgeOffloadTimeout = 4 * time.Hour
 // forgeOffloadGracefulStop gives forge-route a bounded window after SIGTERM to
 // invoke remote.Cancel over SSH before escalating to group SIGKILL.
 const forgeOffloadGracefulStop = 7 * time.Second
+
+const (
+	// forgeDetachedHeartbeatTTLSeconds is the finite server-side liveness lease
+	// TTL passed with --detach so orphaned jobs expire if Manvi crashes.
+	forgeDetachedHeartbeatTTLSeconds = 180
+	// forgeAttachExitSSHDrop is the SSH transport drop exit code (255).
+	forgeAttachExitSSHDrop = 255
+	// forgeAttachExitNoDaemon is forge-sched's exitNoDaemon code (69).
+	forgeAttachExitNoDaemon = 69
+	// forgeAttachMaxRetries bounds reconnect attempts for a single job.
+	forgeAttachMaxRetries = 12
+	// forgeCancelTimeout bounds the explicit `forge-route cancel <job-id>` call.
+	forgeCancelTimeout = 7 * time.Second
+	// forgeOutputLimit caps captured offload output at 1 MiB.
+	forgeOutputLimit = 1024 * 1024
+)
+
+// forgeAttachRetryDelay is the delay between transient attach retries; tests
+// may shorten it for fast deterministic execution.
+var forgeAttachRetryDelay = 500 * time.Millisecond
+
+var forgeJobIDRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+})
 
 // forgeRouteEnvAllowlist are non-secret configuration variables passed to
 // forge-route on top of sanitizedEnv. Operator credentials and API keys are
@@ -339,6 +367,98 @@ func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText
 	return outText, exitCode, timedOut, runErr, offloaded
 }
 
+func parseDetachedJobID(stdout string) (string, bool) {
+	id := strings.TrimSpace(stdout)
+	if id == "" || strings.ContainsAny(id, " \t\r\n") {
+		return "", false
+	}
+	return id, forgeJobIDRe().MatchString(id)
+}
+
+func isUnsupportedDetachedTTLFlag(stderr, stdout string) bool {
+	combined := strings.ToLower(stderr + "\n" + stdout)
+	if !strings.Contains(combined, "heartbeat-ttl") && !strings.Contains(combined, "detach") {
+		return false
+	}
+	return strings.Contains(combined, "flag provided but not defined") ||
+		strings.Contains(combined, "unknown flag") ||
+		strings.Contains(combined, "flag needs an argument")
+}
+
+func combineProcOutput(res procResult) string {
+	var b strings.Builder
+	b.Write(res.stdout)
+	if len(res.stderr) > 0 {
+		if b.Len() > 0 && !strings.HasSuffix(b.String(), "\n") {
+			b.WriteByte('\n')
+		}
+		b.Write(res.stderr)
+	}
+	out := b.String()
+	if res.stdoutNote != "" {
+		out = strings.TrimRight(out, "\n") + "\n" + res.stdoutNote + "\n"
+	}
+	return out
+}
+
+func formatAttachedOutput(stdout []byte, dropped int, fallbackStderr []byte) string {
+	out := string(stdout)
+	if out == "" && len(fallbackStderr) > 0 {
+		out = string(fallbackStderr)
+	}
+	if dropped > 0 {
+		note := truncationNoteFor(len(stdout), dropped)
+		out = strings.TrimRight(out, "\n") + "\n" + note + "\n"
+	}
+	return out
+}
+
+func (r *Registry) runStandardForgeOffload(ctx context.Context, bin string, env []string, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool, fallbackReason string) {
+	res := runProc(ctx, procSpec{
+		argv:         []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
+		dir:          r.deps.Root,
+		env:          env,
+		stdoutLimit:  forgeOutputLimit,
+		combined:     true,
+		gracefulStop: forgeOffloadGracefulStop,
+	})
+	if res.timedOut {
+		return string(res.stdout), 0, true, nil, true, ""
+	}
+	if res.failedToRun() {
+		detail := sanitizeAdvisoryLine(res.err.Error())
+		if detail == "" {
+			return "", 0, false, nil, false, "forge-route launch failed"
+		}
+		return "", 0, false, nil, false, "forge-route launch failed: " + detail
+	}
+	if res.exitCode == forgeRouteFallbackCode {
+		detail := sanitizeAdvisoryLine(string(res.stdout))
+		if detail == "" {
+			return "", 0, false, nil, false, "forge-route requested local fallback (exit 78)"
+		}
+		return "", 0, false, nil, false, "forge-route local fallback (exit 78): " + detail
+	}
+	output := string(res.stdout)
+	if res.stdoutNote != "" {
+		output = strings.TrimRight(output, "\n") + "\n" + res.stdoutNote + "\n"
+	}
+	return output, res.exitCode, false, nil, true, ""
+}
+
+func (r *Registry) cancelForgeJob(ctx context.Context, bin string, env []string, jobID string) {
+	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), forgeCancelTimeout)
+	defer cancel()
+	_ = runProc(cancelCtx, procSpec{
+		argv:        []string{bin, "cancel", jobID},
+		dir:         r.deps.Root,
+		env:         env,
+		stdoutLimit: 4096,
+		stderrLimit: 4096,
+		combined:    true,
+	})
+}
+
 // tryForgeOffloadDetailed is tryForgeOffload with a concise, sanitized
 // single-line fallbackReason populated whenever an attempted offload falls back
 // to local execution (forge-route launch failure or exit 78).
@@ -360,35 +480,129 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) 
 			snapPtr = &snap
 		}
 	}
-	res := runProc(ctx, procSpec{
-		argv:         []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
+	env := forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr)
+	submitRes := runProc(ctx, procSpec{
+		argv: []string{
+			bin,
+			"--no-local-fallback",
+			"--detach",
+			"--heartbeat-ttl", strconv.Itoa(forgeDetachedHeartbeatTTLSeconds),
+			"--dir", r.deps.Root,
+			"--shell", command,
+		},
 		dir:          r.deps.Root,
-		env:          forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
-		stdoutLimit:  1024 * 1024,
-		combined:     true,
+		env:          env,
+		stdoutLimit:  forgeOutputLimit,
+		stderrLimit:  64 * 1024,
+		combined:     false,
 		gracefulStop: forgeOffloadGracefulStop,
 	})
-	if res.timedOut {
-		return string(res.stdout), 0, true, nil, true, ""
+	if submitRes.timedOut {
+		return combineProcOutput(submitRes), 0, true, nil, true, ""
 	}
-	if res.failedToRun() {
+	if submitRes.failedToRun() {
+		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return combineProcOutput(submitRes), 0, true, nil, true, ""
+			}
+			return combineProcOutput(submitRes), 0, false, ctx.Err(), true, ""
+		}
 		// Never block local execution if forge-route cannot be launched.
-		detail := sanitizeAdvisoryLine(res.err.Error())
+		detail := sanitizeAdvisoryLine(submitRes.err.Error())
 		if detail == "" {
 			return "", 0, false, nil, false, "forge-route launch failed"
 		}
 		return "", 0, false, nil, false, "forge-route launch failed: " + detail
 	}
-	if res.exitCode == forgeRouteFallbackCode {
-		detail := sanitizeAdvisoryLine(string(res.stdout))
+	if submitRes.exitCode == forgeRouteFallbackCode {
+		rawDetail := string(submitRes.stderr)
+		if strings.TrimSpace(rawDetail) == "" {
+			rawDetail = string(submitRes.stdout)
+		}
+		detail := sanitizeAdvisoryLine(rawDetail)
 		if detail == "" {
 			return "", 0, false, nil, false, "forge-route requested local fallback (exit 78)"
 		}
 		return "", 0, false, nil, false, "forge-route local fallback (exit 78): " + detail
 	}
-	output := string(res.stdout)
-	if res.stdoutNote != "" {
-		output = strings.TrimRight(output, "\n") + "\n" + res.stdoutNote + "\n"
+	if submitRes.exitCode == 2 && isUnsupportedDetachedTTLFlag(string(submitRes.stderr), string(submitRes.stdout)) {
+		// Backward compatibility with older forge-route binaries lacking
+		// --heartbeat-ttl or attach support.
+		return r.runStandardForgeOffload(ctx, bin, env, command)
 	}
-	return output, res.exitCode, false, nil, true, ""
+	if submitRes.exitCode != 0 {
+		return combineProcOutput(submitRes), submitRes.exitCode, false, nil, true, ""
+	}
+
+	jobID, ok := parseDetachedJobID(string(submitRes.stdout))
+	if !ok {
+		return combineProcOutput(submitRes), 0, false, nil, true, ""
+	}
+
+	var (
+		offset     int64
+		outBuf     bytes.Buffer
+		outDropped int
+	)
+	for attempt := 0; ; attempt++ {
+		remaining := max(forgeOutputLimit-outBuf.Len(), 0)
+		res := runProc(ctx, procSpec{
+			argv:         []string{bin, "attach", jobID, "--offset", strconv.FormatInt(offset, 10)},
+			dir:          r.deps.Root,
+			env:          env,
+			stdoutLimit:  remaining,
+			stderrLimit:  64 * 1024,
+			combined:     false,
+			gracefulStop: forgeOffloadGracefulStop,
+		})
+		if len(res.stdout) > 0 {
+			outBuf.Write(res.stdout)
+		}
+		outDropped += res.stdoutDropped
+		offset += int64(len(res.stdout) + res.stdoutDropped)
+
+		if res.timedOut || ctx.Err() != nil {
+			r.cancelForgeJob(ctx, bin, env, jobID)
+			isTimeout := res.timedOut || errors.Is(ctx.Err(), context.DeadlineExceeded)
+			var retErr error
+			if !isTimeout {
+				retErr = ctx.Err()
+			}
+			return formatAttachedOutput(outBuf.Bytes(), outDropped, res.stderr), 0, isTimeout, retErr, true, ""
+		}
+		if res.failedToRun() {
+			return formatAttachedOutput(outBuf.Bytes(), outDropped, res.stderr), -1, false, res.err, true, ""
+		}
+		if (res.exitCode == forgeAttachExitSSHDrop || res.exitCode == forgeAttachExitNoDaemon) && attempt < forgeAttachMaxRetries {
+			slog.Warn("forge offload reattaching after disconnect",
+				"job_id", jobID,
+				"exit_code", res.exitCode,
+				"offset", offset,
+				"attempt", attempt+1,
+			)
+			delay := forgeAttachRetryDelay
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					r.cancelForgeJob(ctx, bin, env, jobID)
+					isTimeout := errors.Is(ctx.Err(), context.DeadlineExceeded)
+					var retErr error
+					if !isTimeout {
+						retErr = ctx.Err()
+					}
+					return formatAttachedOutput(outBuf.Bytes(), outDropped, nil), 0, isTimeout, retErr, true, ""
+				case <-timer.C:
+				}
+			}
+			continue
+		}
+
+		var fallbackStderr []byte
+		if outBuf.Len() == 0 && res.exitCode != 0 {
+			fallbackStderr = res.stderr
+		}
+		return formatAttachedOutput(outBuf.Bytes(), outDropped, fallbackStderr), res.exitCode, false, nil, true, ""
+	}
 }
