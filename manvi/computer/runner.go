@@ -28,6 +28,11 @@ type Desktop interface {
 type Focuser interface {
 	Focus(context.Context, Session) (Session, error)
 }
+
+// Overlayer renders or clears a click-through guide overlay in ModeGuide sessions.
+type Overlayer interface {
+	Overlay(context.Context, Session, *Overlay) error
+}
 type Control struct {
 	Kind          string `json:"kind"`
 	ActionID      string `json:"action_id,omitempty"`
@@ -55,9 +60,12 @@ type Record struct {
 type RunOptions struct {
 	// Assisted permits one read-only Back/Dismiss recovery while paused.
 	Assisted bool
-	Program  *workflow.Program
-	Inputs   map[string]workflow.Value
-	Desktop  Desktop
+	// Mode selects the execution mode (drive, dry_run, background, guide).
+	// Empty defaults to ModeDrive.
+	Mode    SessionMode
+	Program *workflow.Program
+	Inputs  map[string]workflow.Value
+	Desktop Desktop
 	// Session is the attached native identity. When Desktop is a *Client and
 	// Session.ID is empty, StartRun waits for AttachFocusedReady using
 	// Session.RunID and Session.Window.PID rather than failing NewState with a
@@ -93,6 +101,22 @@ type Run struct {
 func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 	if opts.Program == nil || opts.Desktop == nil {
 		return nil, errors.New("program and desktop required")
+	}
+	mode, err := NormalizeSessionMode(opts.Mode)
+	if err != nil {
+		return nil, err
+	}
+	opts.Mode = mode
+	if opts.Session.ID != "" && opts.Session.Mode != "" {
+		sessionMode, err := NormalizeSessionMode(opts.Session.Mode)
+		if err != nil {
+			return nil, err
+		}
+		if opts.Mode == ModeDrive && sessionMode != ModeDrive {
+			opts.Mode = sessionMode
+		} else if sessionMode != opts.Mode {
+			return nil, fmt.Errorf("run mode %q does not match attached session mode %q", opts.Mode, sessionMode)
+		}
 	}
 	if err := opts.Program.ValidateInputs(opts.Inputs); err != nil {
 		return nil, err
@@ -132,7 +156,7 @@ func attachNativeSession(ctx context.Context, opts *RunOptions) error {
 	if opts.Session.RunID == "" || opts.Session.Window.PID == 0 {
 		return errors.New("unattached native run requires run identity and target PID")
 	}
-	session, _, err := client.AttachFocusedReady(ctx, opts.Session.RunID, opts.Session.Window.PID, nil)
+	session, _, err := client.AttachReadyWithMode(ctx, opts.Session.RunID, opts.Session.Window.PID, nil, opts.Mode)
 	if err != nil {
 		return err
 	}
@@ -409,6 +433,13 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 	defer func() {
 		if cancelWork != nil {
 			cancelWork()
+		}
+		if opts.Mode == ModeGuide {
+			if ov, ok := opts.Desktop.(Overlayer); ok {
+				clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				_ = ov.Overlay(clearCtx, session, nil)
+				cancel()
+			}
 		}
 		if executionErr != nil || s.Phase != workflow.Completed {
 			fenceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -845,15 +876,17 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				capturedSession := session
 				resume := control.Kind == "resume" || control.Kind == "handback"
 				go func() {
-					if f, ok := opts.Desktop.(Focuser); ok {
-						_, err := f.Focus(workCtx, capturedSession)
-						if err != nil {
-							select {
-							case results <- workResult{epoch: capturedSession.Epoch, err: err, resume: resume, human: !resume}:
-							case <-ctx.Done():
-							case <-r.done:
+					if opts.Mode == "" || opts.Mode == ModeDrive {
+						if f, ok := opts.Desktop.(Focuser); ok {
+							_, err := f.Focus(workCtx, capturedSession)
+							if err != nil {
+								select {
+								case results <- workResult{epoch: capturedSession.Epoch, err: err, resume: resume, human: !resume}:
+								case <-ctx.Done():
+								case <-r.done:
+								}
+								return
 							}
-							return
 						}
 					}
 					raw, err := opts.Desktop.Observe(workCtx, capturedSession)
@@ -1206,15 +1239,43 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				a.Text = &text
 			}
 		}
-		if a.Effect == "change" {
-			f, ok := opts.Desktop.(Focuser)
+		if opts.Mode == ModeGuide {
+			ov, ok := opts.Desktop.(Overlayer)
 			if !ok {
-				r.err = errors.New("desktop cannot focus for approval revalidation")
+				r.err = errors.New("desktop does not support guide overlays")
 				return r
 			}
-			if _, err := f.Focus(ctx, session); err != nil {
+			bounds, targetName, err := resolveGuideTarget(ctx, opts, session, command, a, r.observation, kept)
+			if err != nil {
 				r.err = err
 				return r
+			}
+			label := guideOverlayLabel(opts, command, a, targetName)
+			if err := ov.Overlay(ctx, session, &Overlay{Bounds: bounds, Label: label}); err != nil {
+				r.err = err
+				return r
+			}
+			receipt := Receipt{
+				ActionID:           command.ActionID,
+				Delivery:           "dry_run",
+				DispatchedAtMillis: uint64(time.Now().UnixMilli()),
+				Verified:           false,
+			}
+			r.receipt = &receipt
+			r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery}
+			return r
+		}
+		if a.Effect == "change" {
+			if opts.Mode == "" || opts.Mode == ModeDrive {
+				f, ok := opts.Desktop.(Focuser)
+				if !ok {
+					r.err = errors.New("desktop cannot focus for approval revalidation")
+					return r
+				}
+				if _, err := f.Focus(ctx, session); err != nil {
+					r.err = err
+					return r
+				}
 			}
 			raw, err := opts.Desktop.Observe(ctx, session)
 			if err != nil {
@@ -1258,7 +1319,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery}
 		return r
 	}
-	if command.Refocus {
+	if command.Refocus && (opts.Mode == "" || opts.Mode == ModeDrive) {
 		f, ok := opts.Desktop.(Focuser)
 		if !ok {
 			r.err = errors.New("desktop cannot focus for pre-dispatch recovery")
@@ -1423,4 +1484,99 @@ func parseMinorUnits(s, currency string) (int64, error) {
 		return -int64(minor), nil
 	}
 	return int64(minor), nil
+}
+
+func resolveGuideTarget(ctx context.Context, opts RunOptions, session Session, command workflow.Command, a Action, obs *Observation, kept *retainedObservation) (Bounds, string, error) {
+	findNode := func(o *Observation) (Bounds, string, bool) {
+		if o == nil || a.TargetID == "" {
+			return Bounds{}, "", false
+		}
+		for _, n := range o.Nodes {
+			if n.ID == a.TargetID && n.Bounds != nil && n.Bounds.Width > 0 && n.Bounds.Height > 0 {
+				return *n.Bounds, n.Name, true
+			}
+		}
+		return Bounds{}, "", false
+	}
+	if b, name, ok := findNode(obs); ok {
+		return b, name, nil
+	}
+	if kept != nil {
+		if b, name, ok := findNode(&kept.safe); ok {
+			return b, name, nil
+		}
+	}
+	raw, err := opts.Desktop.Observe(ctx, session)
+	if err != nil {
+		return Bounds{}, "", err
+	}
+	target, _, err := resolveLadder(ctx, opts.Desktop, session, raw, opts.Privacy, command.Selector)
+	if err != nil {
+		return Bounds{}, "", err
+	}
+	if target.Visual != nil {
+		sb := target.Visual.ScreenBounds
+		if sb.Width > 0 && sb.Height > 0 {
+			return Bounds{X: sb.X, Y: sb.Y, Width: sb.Width, Height: sb.Height}, command.Step.Target, nil
+		}
+	}
+	if target.Node != nil {
+		if target.Node.Bounds != nil && target.Node.Bounds.Width > 0 && target.Node.Bounds.Height > 0 {
+			return *target.Node.Bounds, target.Node.Name, nil
+		}
+		if raw.Window.Bounds.Width > 0 && raw.Window.Bounds.Height > 0 {
+			return raw.Window.Bounds, target.Node.Name, nil
+		}
+	}
+	return Bounds{}, "", errors.New("guide overlay target has no valid bounds")
+}
+
+func guideOverlayLabel(opts RunOptions, command workflow.Command, a Action, targetName string) string {
+	target := strings.TrimSpace(targetName)
+	if target == "" {
+		target = strings.TrimSpace(command.Step.Target)
+	}
+	if target == "" {
+		target = "target"
+	}
+	sensitiveInput := false
+	if opts.Program != nil && command.Step.Input.Source == "input" {
+		for _, p := range opts.Program.Capability().Parameters {
+			if p.Name == command.Step.Input.Key && p.Sensitive {
+				sensitiveInput = true
+				break
+			}
+		}
+	}
+	var label string
+	switch a.Kind {
+	case "click", "press", "double_click":
+		label = fmt.Sprintf("Click %s", target)
+	case "type_text", "set_value":
+		if sensitiveInput {
+			label = fmt.Sprintf("Enter %s in %s", redactedText, target)
+		} else if a.Text != nil {
+			label = fmt.Sprintf("Enter %q in %s", *a.Text, target)
+		} else {
+			label = fmt.Sprintf("Enter value in %s", target)
+		}
+	case "scroll":
+		if a.ScrollY != nil {
+			label = fmt.Sprintf("Scroll %s (%d)", target, *a.ScrollY)
+		} else {
+			label = fmt.Sprintf("Scroll %s", target)
+		}
+	default:
+		label = fmt.Sprintf("%s %s", a.Kind, target)
+	}
+	label = opts.Privacy.Scrub(label)
+	const maxOverlayLabelBytes = 256
+	if len(label) > maxOverlayLabelBytes {
+		runes := []rune(label)
+		for len(string(runes)) > maxOverlayLabelBytes {
+			runes = runes[:len(runes)-1]
+		}
+		label = string(runes)
+	}
+	return label
 }

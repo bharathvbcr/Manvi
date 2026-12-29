@@ -2,20 +2,28 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget, Result, Screenshot,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, err, is_no_element,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    MAX_NODES, MAX_TEXT_BYTES, Node, OBSERVE_SETTLE_MS, Observation, Overlay, Receipt,
+    ResolvedTarget, Response, Result, Screenshot, SessionMode, VisualAnchor, VisualMatch, Window,
+    WorkerRequest, bounded_utf16_text, err, is_no_element, now_ms, revalidate_visual, same_target,
+    state_difference, state_fingerprint, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
-use std::{ffi::c_void, io::Cursor, mem::size_of, thread, time::Duration};
+use std::{
+    ffi::c_void,
+    io::{self, BufRead, BufReader, Cursor, Write},
+    mem::size_of,
+    thread,
+    time::Duration,
+};
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
+        Foundation::{COLORREF, CloseHandle, FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
-            DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, HGDIOBJ,
-            ReleaseDC, SelectObject,
+            CreatePen, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, DrawTextW,
+            FillRect, GetDC, GetDIBits, HBITMAP, HDC, HGDIOBJ, PS_SOLID, Rectangle, ReleaseDC,
+            SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
         System::{
@@ -31,10 +39,12 @@ use windows::{
         UI::{
             Accessibility::{
                 CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
-                IUIAutomationInvokePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-                UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-                UIA_EditControlTypeId, UIA_InvokePatternId, UIA_RadioButtonControlTypeId,
-                UIA_TextControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+                IUIAutomationInvokePattern, IUIAutomationScrollPattern, IUIAutomationTreeWalker,
+                IUIAutomationValuePattern, ScrollAmount_NoAmount, ScrollAmount_SmallDecrement,
+                ScrollAmount_SmallIncrement, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+                UIA_ComboBoxControlTypeId, UIA_EditControlTypeId, UIA_InvokePatternId,
+                UIA_RadioButtonControlTypeId, UIA_ScrollPatternId, UIA_TextControlTypeId,
+                UIA_ValuePatternId, UIA_WindowControlTypeId,
             },
             HiDpi::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -47,14 +57,19 @@ use windows::{
                 SendInput, VIRTUAL_KEY,
             },
             WindowsAndMessaging::{
-                EnumWindows, GA_ROOT, GetAncestor, GetForegroundWindow, GetSystemMetrics,
-                GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-                SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-                SetForegroundWindow, WindowFromPoint,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GA_ROOT, GetAncestor,
+                GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextW,
+                GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, LWA_COLORKEY,
+                RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                SetForegroundWindow, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+                SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED,
+                WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                WindowFromPoint,
             },
         },
     },
-    core::{BOOL, BSTR, Interface},
+    core::{BOOL, BSTR, Interface, PCWSTR},
 };
 
 fn native(e: windows::core::Error) -> DesktopError {
@@ -580,6 +595,7 @@ fn visual_recipient(window: &Window, x: f64, y: f64) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visual_act(
     automation: &Automation,
     window: &Window,
@@ -588,12 +604,25 @@ fn visual_act(
     action: &Action,
     expected_state: &str,
     expected_nodes: &[Node],
+    mode: SessionMode,
 ) -> Result<Receipt> {
+    if mode == SessionMode::Guide {
+        return Err(err(
+            "mode_violation",
+            "Guide sessions cannot dispatch input actions",
+        ));
+    }
+    if mode == SessionMode::Background {
+        return Err(err(
+            "foreground_mismatch",
+            "Visual actions require foreground drive mode",
+        ));
+    }
     let fresh = window_info(hwnd(window.window_id)?)?;
     if fresh.process_identity != window.process_identity
         || !fresh.bounds.near(window.bounds, 0.0)
         || fresh.scale != window.scale
-        || !fresh.foreground
+        || (mode == SessionMode::Drive && !fresh.foreground)
     {
         return Err(err(
             "window_changed",
@@ -610,9 +639,18 @@ fn visual_act(
     validate_state(expected_nodes, &nodes, expected_state)?;
     let image = capture(&fresh)?;
     let (x, y) = revalidate_visual(&fresh, &image, anchor, visual, action)?;
+    let dispatched_at_ms = now_ms();
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt {
+            action_id: action.action_id.clone(),
+            delivery: Delivery::DryRun,
+            dispatched_at_ms,
+            verified: false,
+            pointer_motion: false,
+        });
+    }
     visual_recipient(&fresh, x, y)?;
     let events = pointer_events(x, y, &ActionKind::Click, None)?;
-    let dispatched_at_ms = now_ms();
     send(&events[..1])?;
     let after_move = window_info(hwnd(window.window_id)?).map_err(DesktopError::uncertain)?;
     if after_move.process_identity != fresh.process_identity
@@ -639,6 +677,47 @@ fn visual_act(
     })
 }
 
+fn try_uia_background_scroll(
+    automation: &Automation,
+    element: &IUIAutomationElement,
+    scroll_y: i32,
+) -> Result<bool> {
+    if scroll_y == 0 {
+        return Ok(false);
+    }
+    let amount = if scroll_y < 0 {
+        ScrollAmount_SmallIncrement
+    } else {
+        ScrollAmount_SmallDecrement
+    };
+    let steps = scroll_y.unsigned_abs().min(20);
+    let mut cursor = Some(element.clone());
+    for _ in 0..8 {
+        let Some(current) = cursor else {
+            break;
+        };
+        unsafe {
+            if let Ok(scroll) =
+                current.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                && scroll
+                    .CurrentVerticallyScrollable()
+                    .map(|b| b.as_bool())
+                    .unwrap_or(false)
+            {
+                for _ in 0..steps {
+                    scroll
+                        .Scroll(ScrollAmount_NoAmount, amount)
+                        .map_err(|e| native(e).uncertain())?;
+                }
+                return Ok(true);
+            }
+            cursor = walked(automation.walker.GetParentElement(&current))?;
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn act(
     automation: &Automation,
     window: &Window,
@@ -646,7 +725,14 @@ fn act(
     action: &Action,
     expected_state: &str,
     expected_nodes: &[Node],
+    mode: SessionMode,
 ) -> Result<Receipt> {
+    if mode == SessionMode::Guide {
+        return Err(err(
+            "mode_violation",
+            "Guide sessions cannot dispatch input actions",
+        ));
+    }
     action.validate()?;
     let fresh = window_info(hwnd(window.window_id)?)?;
     if fresh.pid != window.pid
@@ -668,6 +754,15 @@ fn act(
     validate_state(expected_nodes, &nodes, expected_state)?;
     let element = automation.target(&fresh, target)?;
     let dispatched_at_ms = now_ms();
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt {
+            action_id: action.action_id.clone(),
+            delivery: Delivery::DryRun,
+            dispatched_at_ms,
+            verified: false,
+            pointer_motion: false,
+        });
+    }
     unsafe {
         match action.kind {
             ActionKind::Press => element
@@ -689,6 +784,76 @@ fn act(
                     .map_err(|e| native(e).uncertain())?;
             }
             ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll => {
+                if mode == SessionMode::Background {
+                    match action.kind {
+                        ActionKind::TypeText => {
+                            let pattern = element
+                                .GetCurrentPatternAs::<IUIAutomationValuePattern>(
+                                    UIA_ValuePatternId,
+                                )
+                                .map_err(|_| {
+                                    err(
+                                        "foreground_mismatch",
+                                        "Background typing requires UIA ValuePattern support",
+                                    )
+                                })?;
+                            if pattern.CurrentIsReadOnly().map_err(native)?.as_bool() {
+                                return Err(err(
+                                    "foreground_mismatch",
+                                    "Background typing target is read-only",
+                                ));
+                            }
+                            let existing =
+                                bounded_utf16_text(&pattern.CurrentValue().map_err(native)?)?;
+                            let addition = action
+                                .text
+                                .as_deref()
+                                .ok_or_else(|| err("invalid_action", "Text required"))?;
+                            let combined = format!("{existing}{addition}");
+                            if combined.len() > MAX_TEXT_BYTES {
+                                return Err(err(
+                                    "attribute_limit",
+                                    "Combined text exceeds byte limit",
+                                ));
+                            }
+                            let text = BSTR::from(combined.as_str());
+                            pattern.SetValue(&text).map_err(|e| native(e).uncertain())?;
+                            return Ok(Receipt {
+                                action_id: action.action_id.clone(),
+                                delivery: Delivery::Sent,
+                                dispatched_at_ms,
+                                verified: false,
+                                pointer_motion: false,
+                            });
+                        }
+                        ActionKind::Scroll => {
+                            if try_uia_background_scroll(
+                                automation,
+                                &element,
+                                action.scroll_y.unwrap_or(0),
+                            )? {
+                                return Ok(Receipt {
+                                    action_id: action.action_id.clone(),
+                                    delivery: Delivery::Sent,
+                                    dispatched_at_ms,
+                                    verified: false,
+                                    pointer_motion: false,
+                                });
+                            }
+                            return Err(err(
+                                "foreground_mismatch",
+                                "Background scroll requires UIA ScrollPattern support",
+                            ));
+                        }
+                        ActionKind::Click => {
+                            return Err(err(
+                                "foreground_mismatch",
+                                "Physical click is unavailable in background mode",
+                            ));
+                        }
+                        _ => unreachable!(),
+                    }
+                }
                 if !fresh.foreground || GetForegroundWindow() != hwnd(window.window_id)? {
                     return Err(err(
                         "foreground_mismatch",
@@ -904,6 +1069,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     &action,
                     &expected_state,
                     &expected_nodes,
+                    request.mode,
                 )?,
                 ResolvedTarget::Visual { visual } => visual_act(
                     &automation,
@@ -915,10 +1081,200 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     &action,
                     &expected_state,
                     &expected_nodes,
+                    request.mode,
                 )?,
             };
             serde_json::to_value(receipt).map_err(|e| err("serialization", e.to_string()))
         }
         _ => Err(err("unknown_operation", "Unknown native helper operation")),
     }
+}
+
+unsafe extern "system" fn overlay_wnd_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+struct LayeredOverlay {
+    hwnd: HWND,
+}
+
+impl LayeredOverlay {
+    fn new() -> Result<Self> {
+        let class_name: Vec<u16> = "ManviGuideOverlay\0".encode_utf16().collect();
+        unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(overlay_wnd_proc),
+                lpszClassName: PCWSTR(class_name.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOPMOST
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                None,
+                None,
+            )
+            .map_err(native)?;
+            // Color key pure magenta (0x00FF00FF) as fully transparent interior.
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0x00FF_00FF), 255, LWA_COLORKEY);
+            // Exclude overlay from screen capture so Observe never sees it.
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            Ok(Self { hwnd })
+        }
+    }
+
+    fn show(&self, bounds: Bounds, label: &str) -> Result<()> {
+        let label_h = if label.is_empty() { 0 } else { 22 };
+        let x = bounds.x.round() as i32;
+        let y = (bounds.y.round() as i32 - label_h).max(0);
+        let w = bounds.width.round().max(4.0) as i32;
+        let h = (bounds.height.round().max(4.0) as i32) + label_h;
+        unsafe {
+            SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                w,
+                h,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .map_err(native)?;
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            let dc = GetDC(Some(self.hwnd));
+            if !dc.is_invalid() {
+                let key_brush = CreateSolidBrush(COLORREF(0x00FF_00FF));
+                let full = RECT {
+                    left: 0,
+                    top: 0,
+                    right: w,
+                    bottom: h,
+                };
+                FillRect(dc, &full, key_brush);
+                let _ = DeleteObject(key_brush.into());
+                let pen = CreatePen(PS_SOLID, 3, COLORREF(0x0000_B3FF));
+                let old_pen = SelectObject(dc, pen.into());
+                let _ = Rectangle(dc, 1, label_h + 1, w - 1, h - 1);
+                SelectObject(dc, old_pen);
+                let _ = DeleteObject(pen.into());
+                if label_h > 0 {
+                    let bar_brush = CreateSolidBrush(COLORREF(0x0000_B3FF));
+                    let bar = RECT {
+                        left: 0,
+                        top: 0,
+                        right: w,
+                        bottom: label_h,
+                    };
+                    FillRect(dc, &bar, bar_brush);
+                    let _ = DeleteObject(bar_brush.into());
+                    SetBkMode(dc, TRANSPARENT);
+                    SetTextColor(dc, COLORREF(0x0011_1111));
+                    let mut wide: Vec<u16> = label.encode_utf16().take(128).collect();
+                    let mut text_rect = RECT {
+                        left: 4,
+                        top: 2,
+                        right: w - 4,
+                        bottom: label_h,
+                    };
+                    let _ = DrawTextW(dc, &mut wide, &mut text_rect, Default::default());
+                }
+                let _ = ReleaseDC(Some(self.hwnd), dc);
+            }
+        }
+        Ok(())
+    }
+
+    fn hide(&self) {
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+}
+
+impl Drop for LayeredOverlay {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+pub fn run_overlay_worker() -> Result<()> {
+    unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    let mut overlay: Option<LayeredOverlay> = None;
+    let stdin = io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let stdout = io::stdout();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| err("transport", e.to_string()))?;
+        if read == 0 {
+            break;
+        }
+        let reply = match serde_json::from_str::<Overlay>(&line) {
+            Ok(cmd) => match cmd.validate() {
+                Ok(()) => {
+                    if cmd.clear {
+                        if let Some(win) = &overlay {
+                            win.hide();
+                        }
+                        overlay = None;
+                        Response::success("overlay", json!({"cleared": true}))
+                    } else if let Some(bounds) = cmd.bounds {
+                        let res = (|| -> Result<Value> {
+                            if overlay.is_none() {
+                                overlay = Some(LayeredOverlay::new()?);
+                            }
+                            if let Some(win) = &overlay {
+                                win.show(bounds, &cmd.label)?;
+                            }
+                            Ok(json!({"shown": true}))
+                        })();
+                        match res {
+                            Ok(val) => Response::success("overlay", val),
+                            Err(e) => Response::failure("overlay", e),
+                        }
+                    } else {
+                        Response::failure(
+                            "overlay",
+                            err("invalid_overlay", "Overlay bounds are required"),
+                        )
+                    }
+                }
+                Err(e) => Response::failure("overlay", e),
+            },
+            Err(e) => Response::failure("overlay", err("invalid_overlay", e.to_string())),
+        };
+        let mut bytes =
+            serde_json::to_vec(&reply).map_err(|e| err("serialization", e.to_string()))?;
+        bytes.push(b'\n');
+        let mut writer = stdout.lock();
+        writer
+            .write_all(&bytes)
+            .and_then(|()| writer.flush())
+            .map_err(|e| err("transport", e.to_string()))?;
+    }
+    Ok(())
 }

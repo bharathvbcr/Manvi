@@ -4,16 +4,16 @@ use crate::platform::{SupervisedChild, inherit_lease, terminate, watch_parent};
 use desktop_core::err as error;
 use desktop_core::{
     Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Request, ResolvedTarget, Response,
-    Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve,
-    resolve_visual, state_fingerprint,
+    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Overlay, Request, ResolvedTarget,
+    Response, Result, Selector, SessionMode, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    now_ms, resolve, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufRead, BufReader, Write},
-    process::{Command, Stdio},
+    process::{ChildStdin, ChildStdout, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -24,9 +24,72 @@ const OBSERVATION_TTL_MS: u64 = 120_000;
 const MAX_SESSIONS: usize = 16;
 const MAX_HELPERS: usize = 4;
 
+struct OverlayProcess {
+    _child: SupervisedChild,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl OverlayProcess {
+    fn start(broker_pid: u32) -> Result<Self> {
+        let exe = std::env::current_exe()
+            .map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
+        let mut command = Command::new(exe);
+        command
+            .arg("overlay-worker")
+            .arg(broker_pid.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = SupervisedChild::new(
+            command
+                .spawn()
+                .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
+        )?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| error("helper_start", "Missing overlay input pipe"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| error("helper_start", "Missing overlay output pipe"))?;
+        Ok(Self {
+            _child: child,
+            stdin,
+            stdout: BufReader::new(stdout),
+        })
+    }
+
+    fn send(&mut self, overlay: &Overlay) -> Result<Value> {
+        let mut bytes = serde_json::to_vec(overlay)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
+        bytes.push(b'\n');
+        self.stdin
+            .write_all(&bytes)
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?;
+        let reply_bytes = read_bounded(&mut self.stdout, MAX_RESPONSE_BYTES)
+            .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?
+            .ok_or_else(|| error("helper_exit", "Overlay helper exited without a response"))?;
+        let response: Response = serde_json::from_slice(&reply_bytes)
+            .map_err(|e| DesktopError::new("helper_protocol", e.to_string()))?;
+        if response.ok {
+            response
+                .result
+                .ok_or_else(|| error("helper_protocol", "Missing overlay helper result"))
+        } else {
+            Err(response
+                .error
+                .unwrap_or_else(|| error("helper_protocol", "Missing overlay helper error")))
+        }
+    }
+}
+
 struct Session {
     run_id: String,
     epoch: u64,
+    mode: SessionMode,
     paused: bool,
     window: Window,
     observation: Option<Observation>,
@@ -36,6 +99,7 @@ struct Session {
     approvals: HashMap<String, String>,
     actions: HashMap<(String, Option<String>), (String, Response)>,
     pending: Option<String>,
+    overlay: Option<OverlayProcess>,
 }
 struct Pending {
     child: SupervisedChild,
@@ -141,6 +205,28 @@ fn platform(request: WorkerRequest) -> Result<Value> {
     }
 }
 
+fn run_overlay_platform() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        desktop_macos::run_overlay_worker()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        desktop_windows::run_overlay_worker()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        desktop_linux::run_overlay_worker()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Err(error(
+            "unsupported_platform",
+            "This executable has no overlay backend for this OS",
+        ))
+    }
+}
+
 pub fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--version" | "-V" | "-v" | "version") => {
@@ -172,10 +258,25 @@ pub fn run() -> Result<()> {
                 Err(e) => output(Response::failure("worker", e)),
             }
         }
+        Some("overlay-worker") => {
+            let broker_pid: u32 = std::env::args()
+                .nth(2)
+                .ok_or_else(|| {
+                    error(
+                        "parent_missing",
+                        "Native overlay worker requires its supervisor identity",
+                    )
+                })?
+                .parse()
+                .map_err(|_| error("parent_missing", "Invalid supervisor identity"))?;
+            watch_parent(broker_pid)?;
+            run_overlay_platform()
+        }
         Some("probe") => {
             let value = platform(WorkerRequest {
                 op: "probe".into(),
                 broker_pid: None,
+                mode: SessionMode::Drive,
                 attach: None,
                 window: None,
                 action: None,
@@ -186,6 +287,7 @@ pub fn run() -> Result<()> {
                 expected_state: None,
                 expected_nodes: None,
                 expected_input: None,
+                overlay: None,
             })?;
             output(Response::success("probe", value))
         }
@@ -335,6 +437,7 @@ fn dispatch(
     let make_worker = |op: &str| WorkerRequest {
         op: op.into(),
         broker_pid: Some(std::process::id()),
+        mode: SessionMode::Drive,
         attach: None,
         window: None,
         action: None,
@@ -345,6 +448,7 @@ fn dispatch(
         expected_state: None,
         expected_nodes: None,
         expected_input: None,
+        overlay: None,
     };
     if request.id.is_empty() || request.id.len() > 160 {
         return Err(error(
@@ -447,6 +551,12 @@ fn dispatch(
             return Err(error("run_required", "Attach requires a bounded run_id"));
         }
         let attach: Attach = decode(request.payload.clone())?;
+        if attach.mode != SessionMode::Drive && attach.focus {
+            return Err(error(
+                "mode_violation",
+                "Window activation is not allowed in this session mode",
+            ));
+        }
         if attach.read_only_targets.len() > 64 {
             return Err(error("policy_limit", "Too many read-only target selectors"));
         }
@@ -466,6 +576,7 @@ fn dispatch(
             ));
         }
         let mut worker = make_worker("attach");
+        worker.mode = attach.mode;
         worker.attach = Some(attach);
         if lease.is_none() {
             *lease = Some(input_lease()?);
@@ -531,6 +642,12 @@ fn dispatch(
     }
     match request.op.as_str() {
         "focus" => {
+            if session.mode != SessionMode::Drive {
+                return Err(error(
+                    "mode_violation",
+                    "Window activation is not allowed in this session mode",
+                ));
+            }
             if pending.values().any(|p| owns_input(&p.request)) {
                 return Err(error(
                     "input_owned",
@@ -634,7 +751,52 @@ fn dispatch(
             session.approvals.clear();
             Ok(Some(json!({"epoch":session.epoch,"paused":false})))
         }
+        "overlay" => {
+            if session.mode != SessionMode::Guide {
+                return Err(error(
+                    "mode_violation",
+                    "Overlay is only available in guide sessions",
+                ));
+            }
+            let overlay: Overlay = decode(request.payload.clone())?;
+            overlay.validate()?;
+            if overlay.clear {
+                if let Some(mut proc) = session.overlay.take() {
+                    let _ = proc.send(&overlay);
+                }
+                return Ok(Some(json!({"cleared": true})));
+            }
+            if session.overlay.is_none() {
+                session.overlay = Some(OverlayProcess::start(std::process::id())?);
+            }
+            let result = session
+                .overlay
+                .as_mut()
+                .ok_or_else(|| error("helper_start", "Overlay helper unavailable"))?
+                .send(&overlay);
+            match result {
+                Ok(value) => Ok(Some(value)),
+                Err(e) => {
+                    session.overlay = None;
+                    Err(e)
+                }
+            }
+        }
         "approve" | "act" | "human_act" => {
+            if session.mode == SessionMode::Guide
+                && matches!(request.op.as_str(), "act" | "human_act")
+            {
+                return Err(error(
+                    "mode_violation",
+                    "Guide sessions cannot dispatch input actions",
+                ));
+            }
+            if session.mode == SessionMode::DryRun && request.op == "human_act" {
+                return Err(error(
+                    "mode_violation",
+                    "Dry-run sessions cannot dispatch human input",
+                ));
+            }
             let action: Action = decode(request.payload.clone())?;
             action.validate()?;
             let session_id = request
@@ -760,6 +922,7 @@ fn dispatch(
                 ));
             }
             let mut worker = make_worker("act");
+            worker.mode = session.mode;
             worker.window = Some(session.window.clone());
             worker.action = Some(action);
             worker.target = Some(target);
@@ -857,11 +1020,13 @@ fn completed(
                 .run_id
                 .clone()
                 .ok_or_else(|| error("run_required", "Missing run ID"))?;
+            let mode = attach.mode;
             sessions.insert(
                 id.clone(),
                 Session {
                     run_id,
                     epoch: 1,
+                    mode,
                     paused: false,
                     window: window.clone(),
                     observation: None,
@@ -871,9 +1036,10 @@ fn completed(
                     approvals: HashMap::new(),
                     actions: HashMap::new(),
                     pending: None,
+                    overlay: None,
                 },
             );
-            return Ok(json!({"session_id":id,"epoch":1,"window":window}));
+            return Ok(json!({"session_id":id,"epoch":1,"window":window,"mode":mode}));
         }
         if let Some(id) = &request.session_id {
             let session = sessions
@@ -1097,6 +1263,7 @@ fn serve() -> Result<()> {
             }
             Ok(Event::Invalid(e)) => output(Response::failure("invalid", e))?,
             Ok(Event::Eof) => {
+                sessions.clear();
                 pending.clear();
                 break;
             }
@@ -1147,6 +1314,7 @@ mod tests {
             Session {
                 run_id: "r".into(),
                 epoch: 2,
+                mode: SessionMode::Drive,
                 paused: false,
                 window: Window {
                     pid: 1,
@@ -1164,6 +1332,7 @@ mod tests {
                 approvals: HashMap::new(),
                 actions: HashMap::new(),
                 pending: None,
+                overlay: None,
             },
         );
         let request = Request {
@@ -1225,6 +1394,7 @@ mod tests {
         let session = Session {
             run_id: "run".into(),
             epoch: 1,
+            mode: SessionMode::Drive,
             paused: false,
             window,
             observation: Some(observation),
@@ -1234,6 +1404,7 @@ mod tests {
             approvals: HashMap::new(),
             actions: HashMap::new(),
             pending: None,
+            overlay: None,
         };
         let request = Request {
             id: "request".into(),
@@ -1964,5 +2135,114 @@ mod tests {
 
         // Clean up remaining helper processes.
         pending.clear();
+    }
+
+    #[test]
+    fn non_drive_modes_reject_focus_and_attach_with_focus() {
+        for mode in ["dry_run", "background", "guide"] {
+            let attach_req = Request {
+                id: format!("attach-{mode}"),
+                op: "attach".into(),
+                session_id: None,
+                run_id: Some("run".into()),
+                epoch: None,
+                payload: json!({"pid": 42, "focus": true, "mode": mode}),
+            };
+            let mut sessions = HashMap::new();
+            assert_eq!(
+                dispatch_without_helper(&attach_req, &mut sessions)
+                    .unwrap_err()
+                    .code,
+                "mode_violation"
+            );
+        }
+        for mode in [
+            SessionMode::DryRun,
+            SessionMode::Background,
+            SessionMode::Guide,
+        ] {
+            let (mut sessions, _) = fixture();
+            sessions.get_mut("session").unwrap().mode = mode;
+            let focus_req = Request {
+                id: "focus".into(),
+                op: "focus".into(),
+                session_id: Some("session".into()),
+                run_id: Some("run".into()),
+                epoch: Some(1),
+                payload: Value::Null,
+            };
+            assert_eq!(
+                dispatch_without_helper(&focus_req, &mut sessions)
+                    .unwrap_err()
+                    .code,
+                "mode_violation"
+            );
+        }
+    }
+
+    #[test]
+    fn guide_mode_refuses_act_and_non_guide_refuses_overlay() {
+        let (mut sessions, act_req) = fixture();
+        sessions.get_mut("session").unwrap().mode = SessionMode::Guide;
+        assert_eq!(
+            dispatch_without_helper(&act_req, &mut sessions)
+                .unwrap_err()
+                .code,
+            "mode_violation"
+        );
+        let mut human_act = act_req.clone();
+        human_act.op = "human_act".into();
+        sessions.get_mut("session").unwrap().paused = true;
+        assert_eq!(
+            dispatch_without_helper(&human_act, &mut sessions)
+                .unwrap_err()
+                .code,
+            "mode_violation"
+        );
+
+        // Clearing an overlay with no active overlay process succeeds cleanly in guide mode.
+        let clear_req = Request {
+            id: "overlay-clear".into(),
+            op: "overlay".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({"clear": true}),
+        };
+        let cleared = dispatch_without_helper(&clear_req, &mut sessions)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared["cleared"], true);
+
+        // Non-guide modes reject overlay requests.
+        for mode in [
+            SessionMode::Drive,
+            SessionMode::DryRun,
+            SessionMode::Background,
+        ] {
+            let (mut sessions, _) = fixture();
+            sessions.get_mut("session").unwrap().mode = mode;
+            assert_eq!(
+                dispatch_without_helper(&clear_req, &mut sessions)
+                    .unwrap_err()
+                    .code,
+                "mode_violation"
+            );
+        }
+    }
+
+    #[test]
+    fn dry_run_mode_refuses_human_act() {
+        let (mut sessions, mut req) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        session.mode = SessionMode::DryRun;
+        session.paused = true;
+        req.op = "human_act".into();
+        assert_eq!(
+            dispatch_without_helper(&req, &mut sessions)
+                .unwrap_err()
+                .code,
+            "mode_violation"
+        );
     }
 }

@@ -44,14 +44,27 @@ type AttachmentReadiness struct {
 // or uncertain attachment is never retried; callers must retire the client on an
 // uncertain error.
 func (c *Client) AttachFocusedReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
+	return c.AttachReadyWithMode(ctx, runID, pid, readOnly, ModeDrive)
+}
+
+// AttachReadyWithMode waits for the selected application's window to become
+// available and attaches with the requested SessionMode. Only ModeDrive focuses
+// the window during attachment; dry_run, background, and guide never activate
+// the target window.
+func (c *Client) AttachReadyWithMode(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode) (Session, AttachmentReadiness, error) {
+	normalized, err := NormalizeSessionMode(mode)
+	if err != nil {
+		return Session{}, AttachmentReadiness{}, err
+	}
 	call, cancelCall := context.WithTimeout(ctx, attachmentTimeout+attachmentCallGrace)
 	defer cancelCall()
 	window, cancelWindow := context.WithTimeout(call, attachmentTimeout)
 	defer cancelWindow()
 	// Freeze the trusted form-input allowance across the whole admission.
 	readOnly = ownedSelectors(readOnly)
+	focus := normalized == ModeDrive
 	return waitForAttachment(window, call, func(ctx context.Context) (Session, error) {
-		return c.AttachFocused(ctx, runID, pid, readOnly)
+		return c.AttachWithMode(ctx, runID, pid, readOnly, normalized, focus)
 	}, attachmentAttempts, attachmentBackoff)
 }
 
