@@ -61,7 +61,9 @@ Flags:
   --lappi-timeout D          Per-exchange Lappi-PR timeout (default: 10s, max: 10s)
   --refresh-devmap-index     Opt in to building a missing or refreshing a stale per-worktree DevMap index before blast
   --verify-findings          Opt in to one more model request, after the reviewers, that checks their
-                             blocker and major findings against the diff. It spends from the same
+                             blocker and major findings against the diff and the code around it that
+                             DevMap finds, up to 32 KB of it, including files the pull request does
+                             not touch. It spends from the same
                              ceiling and can lower a finding's confidence and add a note, never
                              change its severity or the verdict
   --prior-review FILE        Earlier --json output of a review of this pull request, outside the checkout

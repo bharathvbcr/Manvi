@@ -98,6 +98,7 @@ type ReviewJob struct {
 	PullNumber             int                   `json:"pull_number"`
 	BaseSHA                string                `json:"base_sha"`
 	HeadSHA                string                `json:"head_sha"`
+	LastReviewedSHA        string                `json:"last_reviewed_sha,omitempty"`
 	HeadRef                string                `json:"head_ref,omitempty"`
 	IsCrossRepository      bool                  `json:"is_cross_repository"`
 	Title                  string                `json:"title,omitempty"`
@@ -116,20 +117,29 @@ type ReviewJob struct {
 // ReviewCompletion is the HMAC-signed completion payload submitted back to
 // `gitpulse-relay` (and forwarded to `devcouncil-app`'s `/callbacks/manvi-review`).
 type ReviewCompletion struct {
-	Schema                string          `json:"schema"`
-	JobID                 string          `json:"job_id"`
-	InstallationID        int64           `json:"installation_id"`
-	CheckRunID            int64           `json:"check_run_id"`
-	Owner                 string          `json:"owner"`
-	Repo                  string          `json:"repo"`
-	PullNumber            int             `json:"pull_number"`
-	BaseSHA               string          `json:"base_sha"`
-	HeadSHA               string          `json:"head_sha"`
-	ReviewRecord          dc.ReviewRecord `json:"review_record"`
-	Summary               string          `json:"summary,omitempty"`
-	VerdictRecommendation string          `json:"verdict_recommendation,omitempty"`
-	Redaction             string          `json:"redaction,omitempty"`
-	Error                 string          `json:"error,omitempty"`
+	Schema             string   `json:"schema"`
+	JobID              string   `json:"job_id"`
+	InstallationID     int64    `json:"installation_id"`
+	CheckRunID         int64    `json:"check_run_id"`
+	Owner              string   `json:"owner"`
+	Repo               string   `json:"repo"`
+	PullNumber         int      `json:"pull_number"`
+	BaseSHA            string   `json:"base_sha"`
+	HeadSHA            string   `json:"head_sha"`
+	IncrementalFromSHA string   `json:"incremental_from_sha,omitempty"`
+	FilesReviewed      []string `json:"files_reviewed,omitempty"`
+	// What the review left out. FilesReviewed names a file whose diff was cut,
+	// so without these the server would start the next review from here and the
+	// rest of that file would never be read.
+	FilesOmitted          []serve.PRFileOmission `json:"files_omitted,omitempty"`
+	FilesSkipped          []string               `json:"files_skipped,omitempty"`
+	FindingsOverCap       int                    `json:"findings_over_cap,omitempty"`
+	ReviewersAtCap        int                    `json:"reviewers_at_cap,omitempty"`
+	ReviewRecord          dc.ReviewRecord        `json:"review_record"`
+	Summary               string                 `json:"summary,omitempty"`
+	VerdictRecommendation string                 `json:"verdict_recommendation,omitempty"`
+	Redaction             string                 `json:"redaction,omitempty"`
+	Error                 string                 `json:"error,omitempty"`
 }
 
 // ComputeRelaySignature computes the canonical HMAC-SHA256 signature matching
@@ -512,15 +522,20 @@ func NewWorker(cfg WorkerConfig) (*Worker, error) {
 // `RequiredChecks: nil`, `AutoFix: nil`).
 func BuildPRReviewParams(job ReviewJob, checkoutPath string) serve.PRReviewParams {
 	runTests := false
+	lastReviewedSHA := strings.TrimSpace(job.LastReviewedSHA)
+	if !isSHA40(lastReviewedSHA) {
+		lastReviewedSHA = ""
+	}
 	return serve.PRReviewParams{
-		CheckoutPath: checkoutPath,
-		BaseSHA:      job.BaseSHA,
-		HeadSHA:      job.HeadSHA,
-		Repository:   job.Owner + "/" + job.Repo,
-		PullNumber:   job.PullNumber,
-		Title:        job.Title,
-		Description:  job.Description,
-		DevMapSlices: MapSliceToDevMapSlices(job),
+		CheckoutPath:    checkoutPath,
+		BaseSHA:         job.BaseSHA,
+		HeadSHA:         job.HeadSHA,
+		LastReviewedSHA: lastReviewedSHA,
+		Repository:      job.Owner + "/" + job.Repo,
+		PullNumber:      job.PullNumber,
+		Title:           job.Title,
+		Description:     job.Description,
+		DevMapSlices:    MapSliceToDevMapSlices(job),
 		BudgetEnvelope: serve.PRReviewBudgetEnvelope{
 			MaxSpendNanoUSD: job.BudgetEnvelope.MaxSpendNanoUSD,
 			RunID:           job.BudgetEnvelope.RunID,
@@ -599,6 +614,10 @@ func (w *Worker) ExecuteJob(ctx context.Context, job ReviewJob) ReviewCompletion
 	}
 
 	comp.ReviewRecord = res.ReviewRecord
+	comp.IncrementalFromSHA = res.IncrementalFromSHA
+	comp.FilesReviewed = res.FilesReviewed
+	comp.FilesOmitted, comp.FilesSkipped = res.FilesOmitted, res.FilesSkipped
+	comp.FindingsOverCap, comp.ReviewersAtCap = res.FindingsOverCap, res.ReviewersAtCap
 	comp.Summary = res.Summary
 	comp.Redaction = res.Redaction
 	if res.Verdict != nil {
