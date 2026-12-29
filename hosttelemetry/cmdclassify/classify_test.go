@@ -84,26 +84,17 @@ func TestClassifyAllowlistAndFalsePositiveFixes(t *testing.T) {
 		{shell: `go test -run TestA\>B ./...`, want: ClassHeavy},
 		{shell: "go test ./... >/dev/null 2>&1", want: ClassHeavy},
 		{shell: "go build ./...", want: ClassHeavy},
-		{shell: "go build -race ./cmd/manvi", want: ClassHeavy},
-		{shell: "go build ./cmd/manvi", want: ClassLight},
 		{shell: "cargo test --locked", want: ClassHeavy},
 		{shell: "cargo test open_socket", want: ClassHeavy},
 		{shell: "cargo test open-socket", want: ClassHeavy},
 		{shell: "cargo clippy --all-targets", want: ClassLight},
-		{shell: "cargo build --release", want: ClassHeavy},
-		{shell: "cargo +nightly build --workspace", want: ClassHeavy},
-		{shell: "pytest", want: ClassHeavy},
-		{shell: "python3 -m pytest tests/", want: ClassHeavy},
-		{shell: "torchrun --nproc_per_node=1 train.py", want: ClassGPU},
-		{shell: "nvcc kernel.cu -o kernel", want: ClassGPU},
-		{shell: "CUDA_VISIBLE_DEVICES=0 python train.py", want: ClassGPU},
 		{shell: "bash verify.sh", want: ClassHeavy},
 		{shell: "./verify.sh --leg go-test", want: ClassHeavy},
 		{shell: "node scripts/ci-local.mjs --continue", want: ClassHeavy},
 		{shell: "make ci-local", want: ClassHeavy},
 		{shell: "bun run ci:local", want: ClassHeavy},
 		{shell: "cd manvi && go test ./devcouncil", want: ClassLight},
-		{shell: "cargo build --release && cargo test --workspace", want: ClassHeavy},
+		{shell: "cargo clippy && cargo test --workspace", want: ClassHeavy},
 		{argv: []string{"go", "test", "./..."}, want: ClassHeavy},
 	}
 	for _, tc := range cases {
@@ -181,7 +172,7 @@ func TestSplitMixedChains(t *testing.T) {
 	})
 
 	t.Run("semicolon mixed chain preserves operator", func(t *testing.T) {
-		plan := Split("cargo build --release; codesign --verify app", nil)
+		plan := Split("cargo test --release; codesign --verify app", nil)
 		if plan.Route != RouteSplit || len(plan.Phases) != 2 {
 			t.Fatalf("unexpected plan: %+v", plan)
 		}
@@ -191,11 +182,11 @@ func TestSplitMixedChains(t *testing.T) {
 	})
 
 	t.Run("adjacent forge phases coalesce", func(t *testing.T) {
-		plan := Split("cargo build --release && cargo clippy && codesign --verify app", nil)
+		plan := Split("cargo test --release && cargo clippy && codesign --verify app", nil)
 		if plan.Route != RouteSplit || len(plan.Phases) != 2 {
 			t.Fatalf("unexpected plan: %+v", plan)
 		}
-		if plan.Phases[0].Command != "cargo build --release && cargo clippy" || plan.Phases[0].Class != ClassHeavy {
+		if plan.Phases[0].Command != "cargo test --release && cargo clippy" || plan.Phases[0].Class != ClassHeavy {
 			t.Fatalf("unexpected coalesced forge phase: %+v", plan.Phases[0])
 		}
 		if plan.Phases[1].Command != "codesign --verify app" || plan.Phases[1].Route != RouteLocal {
@@ -209,4 +200,28 @@ func TestSplitMixedChains(t *testing.T) {
 			t.Fatalf("stateful mixed chain should stay local: %+v", plan)
 		}
 	})
+}
+
+// A build is run for the files it leaves, and forge has no Python environment, so
+// these stay on the Mac by default. Each
+// keeps its class for lease sizing, and --class or --artifact can still send it.
+func TestCommandsThatNeedTheMacCanBeOverridden(t *testing.T) {
+	for _, tc := range []struct {
+		shell string
+		want  Class
+	}{
+		{shell: "pytest", want: ClassHeavy},
+		{shell: "python3 -m pytest tests/", want: ClassHeavy},
+		{shell: "CUDA_VISIBLE_DEVICES=0 python train.py", want: ClassGPU},
+		{shell: "torchrun --nproc_per_node=1 train.py", want: ClassGPU},
+		{shell: "go build -race ./cmd/manvi", want: ClassHeavy},
+		{shell: "go build ./cmd/manvi", want: ClassLight},
+		{shell: "cargo build --release", want: ClassHeavy},
+		{shell: "cargo +nightly build --workspace", want: ClassHeavy},
+		{shell: "nvcc kernel.cu -o kernel", want: ClassGPU},
+	} {
+		if r := Classify(tc.shell, nil); r.Eligible || r.HardLocalBlock || r.DefaultClass != tc.want {
+			t.Errorf("Classify(%q) = %+v, want a soft local route of class %q", tc.shell, r, tc.want)
+		}
+	}
 }

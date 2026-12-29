@@ -1,6 +1,7 @@
 // Package cmdclassify implements pure-Go, quote-aware shell command
 // tokenization, offload eligibility classification, local lease sizing, and
-// top-level compound chain phase splitting shared by Manvi and forge-sched.
+// top-level compound chain phase splitting for Manvi and for forge-route, which
+// keeps a copy in its internal/cmdclassify.
 package cmdclassify
 
 import (
@@ -67,7 +68,8 @@ func isSpace(b byte) bool {
 //
 // It fails closed (returns a non-nil error) on unbalanced quotes, trailing
 // escapes, heredocs, subshells, process/command substitutions, pipes, `||`,
-// background `&`, unquoted newlines, and malformed chain operators.
+// background `&`, unquoted newlines, and malformed chain operators. The one pipe
+// it accepts is into filters that only read (`cargo test 2>&1 | tail -50`).
 func TokenizeStatements(input string) ([]Statement, error) {
 	tokens, err := tokenize(input)
 	if err != nil {
@@ -112,8 +114,45 @@ func TokenizeStatements(input string) ([]Statement, error) {
 	} else if sepBefore == "&&" {
 		return nil, fmt.Errorf("%w: trailing &&", ErrUnsupportedConstruct)
 	}
-
+	for _, s := range stmts {
+		if err := checkPipes(s.Tokens); err != nil {
+			return nil, err
+		}
+	}
 	return stmts, nil
+}
+
+// readOnlyFilters are commands that, without the flags checkPipes refuses,
+// only turn their input into output.
+var readOnlyFilters = map[string]bool{
+	"tail": true, "head": true, "grep": true, "egrep": true, "fgrep": true, "rg": true,
+	"cat": true, "wc": true, "sort": true, "uniq": true, "cut": true, "tr": true, "jq": true,
+}
+
+func checkPipes(toks []Token) error {
+	for i, t := range toks {
+		if t.Kind != TokenOp || t.Value != "|" {
+			continue
+		}
+		if i == 0 || i+1 >= len(toks) || toks[i+1].Kind != TokenWord || !readOnlyFilters[toks[i+1].Value] {
+			return fmt.Errorf("%w: pipe (|)", ErrUnsupportedConstruct)
+		}
+		for _, a := range toks[i+2:] {
+			if a.Kind == TokenOp {
+				if a.Value == "|" {
+					break
+				}
+				continue
+			}
+			// sort -o FILE and uniq IN OUT write files.
+			switch cmd := toks[i+1].Value; {
+			case cmd == "sort" && (strings.HasPrefix(a.Value, "--output") || (strings.HasPrefix(a.Value, "-") && !strings.HasPrefix(a.Value, "--") && strings.Contains(a.Value, "o"))),
+				cmd == "uniq" && !strings.HasPrefix(a.Value, "-"):
+				return fmt.Errorf("%w: pipe into a file (%s)", ErrUnsupportedConstruct, cmd)
+			}
+		}
+	}
+	return nil
 }
 
 func tokenize(input string) ([]Token, error) {
@@ -325,7 +364,7 @@ func matchOperator(input string, i int) (string, int, error, bool) {
 		if len(rem) >= 2 && rem[1] == '&' {
 			return "", 0, fmt.Errorf("%w: pipe (|&)", ErrUnsupportedConstruct), true
 		}
-		return "", 0, fmt.Errorf("%w: pipe (|)", ErrUnsupportedConstruct), true
+		return "|", 1, nil, true // TokenizeStatements accepts only read-only filters after it
 	case '(', ')':
 		return "", 0, fmt.Errorf("%w: subshell (%c)", ErrUnsupportedConstruct, rem[0]), true
 	case '<':

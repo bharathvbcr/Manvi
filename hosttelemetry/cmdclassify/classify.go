@@ -1,6 +1,7 @@
 package cmdclassify
 
 import (
+	"cmp"
 	"path"
 	"regexp"
 	"strings"
@@ -85,20 +86,70 @@ var mutatingGitSubcommands = map[string]struct{}{
 	"merge":       {},
 	"cherry-pick": {},
 	"tag":         {},
+	"pull":        {},
+	"fetch":       {},
+	"stash":       {},
+	"switch":      {},
+	"restore":     {},
+	"clean":       {},
+	"revert":      {},
+	"am":          {},
+	"apply":       {},
 }
 
 // statefulBuiltins mutate shell state shared across subsequent statements in a
-// compound chain, preventing safe phase splitting across Forge and Mac.
+// compound chain, or end the shell, preventing safe phase splitting across
+// Forge and Mac.
 var statefulBuiltins = map[string]struct{}{
-	"cd":     {},
-	"export": {},
-	"unset":  {},
-	"pushd":  {},
-	"popd":   {},
-	"alias":  {},
-	"source": {},
-	".":      {},
+	"cd":       {},
+	"export":   {},
+	"unset":    {},
+	"pushd":    {},
+	"popd":     {},
+	"alias":    {},
+	"source":   {},
+	".":        {},
+	"set":      {},
+	"shopt":    {},
+	"setopt":   {},
+	"unsetopt": {},
+	"trap":     {},
+	"exec":     {},
+	"exit":     {},
+	"return":   {},
+	"umask":    {},
+	"ulimit":   {},
+	"read":     {},
+	"mapfile":  {},
+	"declare":  {},
+	"typeset":  {},
+	"local":    {},
+	"readonly": {},
+	"let":      {},
+	"shift":    {},
+	"wait":     {},
+	"hash":     {},
+	"enable":   {},
 }
+
+// compoundKeywords open, continue or close a compound statement, which must not
+// be cut into phases.
+var compoundKeywords = map[string]struct{}{
+	"if": {}, "then": {}, "elif": {}, "else": {}, "fi": {},
+	"for": {}, "while": {}, "until": {}, "select": {}, "do": {}, "done": {},
+	"case": {}, "esac": {}, "function": {}, "coproc": {},
+}
+
+// systemDirRe matches installed programs, which are not build output.
+var systemDirRe = regexp.MustCompile(`^/(usr|bin|opt|sbin|System)/`)
+
+// shellStateRe matches the parameters a fresh shell would not have: the last
+// exit code, background PID and last argument.
+var shellStateRe = regexp.MustCompile(`\$(\{?[?!]|\{?_\b)`)
+
+// buildDirRe matches a word that names a build directory, whose contents are on
+// the machine that built them.
+var buildDirRe = regexp.MustCompile(`(^|[=/])(target|bin|build|dist|out)(/|$)`)
 
 // gpuTools are GPU workload executables on the offload allowlist.
 var gpuTools = map[string]struct{}{
@@ -165,6 +216,8 @@ func Split(shellCmd string, argv []string) Plan {
 	anyHardBlock := false
 	anyEligible := false
 	anyUnsupported := false
+	anyWrites := false
+	firstWriteReason := ""
 	firstHardReason := ""
 	firstEligibleReason := ""
 	maxClass := Class("")
@@ -177,6 +230,9 @@ func Split(shellCmd string, argv []string) Plan {
 		}
 		if c.unsupported {
 			anyUnsupported = true
+		}
+		if c.writes && !anyWrites {
+			anyWrites, firstWriteReason = true, c.reason
 		}
 		if c.hardLocalBlock {
 			anyHardBlock = true
@@ -208,6 +264,9 @@ func Split(shellCmd string, argv []string) Plan {
 	// entire chain may still run on Forge as a single unit; otherwise fail closed
 	// to local.
 	if anyStateful {
+		if anyWrites && !anyHardBlock {
+			return Plan{Route: RouteLocal, Class: maxClass, Reason: firstWriteReason}
+		}
 		if !anyHardBlock && anyEligible {
 			return Plan{
 				Route:  RouteForge,
@@ -253,6 +312,28 @@ func Split(shellCmd string, argv []string) Plan {
 			Route:  RouteForge,
 			Class:  maxClass,
 			Reason: firstEligibleReason,
+		}
+	}
+
+	// Forge sees only the git snapshot and sends no files back, so there is at most
+	// one handoff: allowlisted statements first, on Forge, then the rest here.
+	if !eligiblePrefix(classified) {
+		if !anyHardBlock && !anyWrites && classified[len(classified)-1].eligible {
+			// Setup steps and the test that needs them (`npm ci && cargo test`).
+			return Plan{Route: RouteForge, Class: maxClass, Reason: firstEligibleReason}
+		}
+		reason := firstHardReason
+		if reason == "" {
+			reason = cmp.Or(firstWriteReason, "a local step comes before the heavy command, which would not see its files on forge")
+		}
+		return Plan{Route: RouteLocal, Class: maxClass, HardLocalBlock: anyHardBlock, Reason: reason}
+	}
+	if reason := unsplittable(classified); reason != "" {
+		return Plan{
+			Route:          RouteLocal,
+			Class:          maxClass,
+			HardLocalBlock: anyHardBlock,
+			Reason:         reason,
 		}
 	}
 
@@ -305,6 +386,32 @@ func Split(shellCmd string, argv []string) Plan {
 	}
 }
 
+// eligiblePrefix reports whether every eligible statement comes before every
+// other one.
+func eligiblePrefix(stmts []stmtClassification) bool {
+	for i, c := range stmts {
+		if c.eligible && i > 0 && !stmts[i-1].eligible {
+			return false
+		}
+	}
+	return true
+}
+
+// unsplittable says why a chain with an eligible prefix must run as one unit, or
+// "" if phases in separate shells do the same as the chain.
+func unsplittable(stmts []stmtClassification) string {
+	for i, c := range stmts {
+		if i > 1 && c.sepBefore != stmts[1].sepBefore {
+			// `a && b; c` runs c even when a fails: phases cannot express that.
+			return "command mixes && and ; and cannot be split across forge and local"
+		}
+		if !c.eligible && c.buildDir {
+			return "a later local step uses a build directory, so the build must run locally"
+		}
+	}
+	return ""
+}
+
 func singleStatementPlan(st stmtClassification) Plan {
 	if st.eligible {
 		return Plan{
@@ -328,6 +435,8 @@ type stmtClassification struct {
 	hardLocalBlock bool
 	unsupported    bool
 	stateful       bool
+	writes         bool // needs this machine: its result is a file here, or forge lacks what it uses
+	buildDir       bool // names a build directory
 	defaultClass   Class
 	reason         string
 }
@@ -336,6 +445,11 @@ func classifyStatement(stmt Statement) stmtClassification {
 	out := stmtClassification{
 		raw:       stmt.Raw,
 		sepBefore: stmt.SepBefore,
+	}
+
+	for _, tok := range stmt.Tokens {
+		out.stateful = out.stateful || shellStateRe.MatchString(tok.Raw)
+		out.buildDir = out.buildDir || (tok.Kind == TokenWord && !systemDirRe.MatchString(tok.Value) && buildDirRe.MatchString(tok.Value))
 	}
 
 	// 1. Inspect every token for secret environment variable references.
@@ -356,9 +470,11 @@ func classifyStatement(stmt Statement) stmtClassification {
 	// (skipping redirect targets so they are not mistaken for command args).
 	var words []Token
 	hasLocalRedirect := false
+	piped := false // past the first pipe there are only read-only filters
 	for i := 0; i < len(stmt.Tokens); i++ {
 		tok := stmt.Tokens[i]
 		if tok.Kind == TokenOp {
+			piped = piped || tok.Value == "|"
 			if isOutputRedirectOp(tok.Value) {
 				if i+1 >= len(stmt.Tokens) || stmt.Tokens[i+1].Kind != TokenWord {
 					hasLocalRedirect = true
@@ -379,7 +495,9 @@ func classifyStatement(stmt Statement) stmtClassification {
 			}
 			continue
 		}
-		words = append(words, tok)
+		if !piped {
+			words = append(words, tok)
+		}
 	}
 
 	// 3. Parse leading environment variable assignments (KEY=VALUE) and wrappers.
@@ -409,7 +527,8 @@ func classifyStatement(stmt Statement) stmtClassification {
 		return out
 	}
 
-	// Unwrap leading `env`, `command`, `time` prefixes to reach the actual executable.
+	// Unwrap leading `env`, `command`, `time`, `timeout`, `nice` prefixes to reach
+	// the actual executable.
 	cmdIdx, envNames = unwrapCommandPrefixes(words, cmdIdx, envNames)
 	if cmdIdx >= len(words) {
 		if out.reason == "" {
@@ -427,6 +546,13 @@ func classifyStatement(stmt Statement) stmtClassification {
 		out.hardLocalBlock = true
 		out.unsupported = true
 		out.reason = "unsupported shell construct (eval)"
+		return out
+	}
+
+	if _, ok := compoundKeywords[execTok.Value]; ok && !execTok.Quoted {
+		out.hardLocalBlock = true
+		out.unsupported = true
+		out.reason = "unsupported shell construct (" + execTok.Value + ")"
 		return out
 	}
 
@@ -457,9 +583,32 @@ func classifyStatement(stmt Statement) stmtClassification {
 			return out
 		}
 	}
+	if tool := mentionedLocalTool(stmt.Tokens); tool != "" {
+		out.hardLocalBlock = true
+		out.reason = "local-only tool or secret reference (" + tool + ")"
+		return out
+	}
 	if hasLocalRedirect {
 		out.hardLocalBlock = true
 		out.reason = "command redirects output to a local file"
+		return out
+	}
+	if script, ok := shellScript(execBase, args); ok {
+		inner := Split(script, nil)
+		out.hardLocalBlock = inner.HardLocalBlock
+		out.eligible = inner.Route == RouteForge
+		out.defaultClass = inner.Class
+		out.reason = inner.Reason
+		return out
+	}
+	if what := writesResult(execBase, args); what != "" {
+		out.writes = true
+		out.reason = what + " writes its result to a file, which would stay on forge"
+		return out
+	}
+	if missing := missingOnForge(execBase, stmt.Tokens); missing != "" {
+		out.writes = true
+		out.reason = missing + " is not available on forge"
 		return out
 	}
 
@@ -472,6 +621,123 @@ func classifyStatement(stmt Statement) stmtClassification {
 
 	out.reason = "command is not on the heavy build/test allowlist"
 	return out
+}
+
+// shellScript returns the script of `sh -c SCRIPT` and `bash -lc SCRIPT`.
+func shellScript(execBase string, args []Token) (string, bool) {
+	if execBase != "sh" && execBase != "bash" && execBase != "zsh" {
+		return "", false
+	}
+	for i := 0; i < len(args); i++ {
+		v := args[i].Value
+		if !strings.HasPrefix(v, "-") && !strings.HasPrefix(v, "+") {
+			break
+		}
+		if v == "-o" || v == "+o" || v == "-O" || v == "+O" {
+			i++ // takes an option name
+			continue
+		}
+		if !strings.HasPrefix(v, "--") && strings.Contains(v, "c") && i+1 < len(args) {
+			return args[i+1].Value, true
+		}
+	}
+	return "", false
+}
+
+// credentialToolRe matches the tools that use the Mac's cloud credentials as part
+// of any name, such as firebase-tools@15 or scripts/ops/firebase-secrets.mjs.
+var credentialToolRe = regexp.MustCompile(`\b(gcloud|firebase)\b`)
+
+// mentionedLocalTool finds a local-only tool or a mutating git command named as a
+// whole word anywhere in the statement: behind a wrapper, in a script passed to
+// a shell, in a flag (`-exec "xcrun x"`) or in a variable (`CC="xcrun clang"`).
+// A path inside the repository (`./internal/security/...`) is no tool.
+func mentionedLocalTool(toks []Token) string {
+	var words []Token
+	for _, t := range toks {
+		if t.Kind != TokenWord {
+			continue
+		}
+		if m := credentialToolRe.FindString(t.Value); m != "" {
+			return m
+		}
+		for _, w := range strings.FieldsFunc(t.Value, func(r rune) bool { return strings.ContainsRune(" \t\r\n;&|()<>{}`'\"=$,", r) }) {
+			words = append(words, Token{Kind: TokenWord, Raw: w, Value: w})
+		}
+	}
+	for i, w := range words {
+		name := w.Value
+		if strings.HasPrefix(name, "/") {
+			name = path.Base(name)
+		}
+		if _, ok := localOnlyTools[name]; ok {
+			return name
+		}
+		if name == "git" {
+			if sub, ok := mutatingGitSubcommand(words[i+1:]); ok {
+				return "git " + sub
+			}
+		}
+	}
+	return ""
+}
+
+// macPathRe matches paths that exist only on the Mac.
+var macPathRe = regexp.MustCompile(`(^|[=:,\s"'])(~/|/(Users|Applications|Library|Volumes|private|opt/homebrew)/)`)
+
+// missingOnForge names what the statement needs and a forge job does not have: a
+// Python environment (there is no python or pytest there, and the repository's
+// virtual environment is not in the snapshot) or a path on the Mac. Such a run
+// would fail there whatever the code does.
+func missingOnForge(execBase string, toks []Token) string {
+	switch execBase {
+	case "pytest", "python", "python3", "torchrun", "accelerate", "deepspeed":
+		return "the Python environment for " + execBase
+	}
+	for _, t := range toks {
+		if t.Kind == TokenWord && macPathRe.MatchString(t.Value) {
+			return "a path on this Mac (" + t.Value + ")"
+		}
+	}
+	return ""
+}
+
+// goTestFileFlags make `go test` leave a file behind.
+var goTestFileFlags = map[string]struct{}{
+	"c": {}, "o": {}, "coverprofile": {}, "cpuprofile": {}, "memprofile": {}, "blockprofile": {},
+	"mutexprofile": {}, "trace": {}, "outputdir": {}, "test.coverprofile": {},
+}
+
+// writesResult names a command run for the file it leaves behind: on forge that
+// file would be missing on the Mac, and an older one there would be used instead.
+// `go build ./...` only checks that the packages compile.
+func writesResult(execBase string, args []Token) string {
+	switch execBase {
+	case "nvcc":
+		return "nvcc"
+	case "cargo":
+		if cargoSubcommand(args) == "build" {
+			return "cargo build"
+		}
+	case "go":
+		if len(args) == 0 {
+			return ""
+		}
+		sub, wildcard := args[0].Value, false
+		for _, a := range args[1:] {
+			flag, _, _ := strings.Cut(strings.TrimLeft(a.Value, "-"), "=")
+			if strings.HasPrefix(a.Value, "-") {
+				if _, ok := goTestFileFlags[flag]; ok && (sub == "test" || flag == "o") {
+					return "go " + sub + " -" + flag
+				}
+			}
+			wildcard = wildcard || strings.Contains(a.Value, "...")
+		}
+		if sub == "build" && !wildcard {
+			return "go build"
+		}
+	}
+	return ""
 }
 
 func isOutputRedirectOp(op string) bool {
@@ -585,6 +851,24 @@ func unwrapCommandPrefixes(words []Token, idx int, envNames []string) (int, []st
 			for idx < len(words) && strings.HasPrefix(words[idx].Value, "-") {
 				idx++
 			}
+		case "timeout", "gtimeout", "nice":
+			// Step over the flags and, for timeout, the duration. Only an allowlisted
+			// or local-only command behind them matters: anything else stays local.
+			next := idx + 1
+			for next < len(words) && strings.HasPrefix(words[next].Value, "-") {
+				switch words[next].Value {
+				case "-k", "-s", "-n", "--kill-after", "--signal", "--adjustment":
+					next++
+				}
+				next++
+			}
+			if base != "nice" {
+				next++
+			}
+			if next >= len(words) {
+				return idx, envNames
+			}
+			idx = next
 		default:
 			return idx, envNames
 		}
