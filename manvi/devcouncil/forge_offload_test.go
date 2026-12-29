@@ -835,6 +835,120 @@ func TestResolveForgeRouteStateFilePublishesSchemaVersionAndRejectsInvalid(t *te
 	}
 }
 
+func TestExtractForgeFallbackDetail(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "empty and whitespace",
+			raw:  " \t\r\n  \n",
+			want: "",
+		},
+		{
+			name: "plain output without prefix uses first non-empty line",
+			raw:  "\n  forge unreachable  \nsecond line\n",
+			want: "forge unreachable",
+		},
+		{
+			name: "prefers forge-route local line after warnings and progress",
+			raw:  "level=WARN msg=\"hosttelemetry: bad state\"\nforge-route: offloaded to forge job j1\nremote output\n  forge-route: local (forge wait failed)\ntrailing log\n",
+			want: "forge-route: local (forge wait failed)",
+		},
+		{
+			name: "handles carriage returns and picks last matching line",
+			raw:  "progress 50%\rforge-route: local (first reason)\r\nprogress 100%\r  forge-route: local (final reason token=secret123)  \r\n",
+			want: "forge-route: local (final reason token=[redacted]",
+		},
+		{
+			name: "excludes trailing extra log line after match",
+			raw:  "forge-route: local (forge tier is severe)\nsecond raw subprocess log line\n",
+			want: "forge-route: local (forge tier is severe)",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractForgeFallbackDetail(tc.raw); got != tc.want {
+				t.Fatalf("extractForgeFallbackDetail(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTryForgeOffloadDetailedExtractsFallbackLineAfterWarningsAndProgress(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+
+	t.Run("extracts trailing forge-route local reason after warnings and offload progress", func(t *testing.T) {
+		fakeBin := filepath.Join(t.TempDir(), "forge-route-noisy-fallback")
+		script := `#!/bin/sh
+echo 'time=2026-12-29T12:00:00Z level=WARN msg="hosttelemetry: ignoring untrusted state file"' >&2
+echo 'forge-route: offloaded to forge job abc123' >&2
+echo 'remote build stdout line'
+echo 'forge-route: local (forge wait failed: connection reset token=dummy-secret-val)' >&2
+echo 'trailing extra debug line' >&2
+exit 78
+`
+		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+			t.Fatal(err)
+		}
+		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
+		_, _, timedOut, runErr, offloaded, reason := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		if offloaded || timedOut || runErr != nil {
+			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
+		}
+		want := "forge-route local fallback (exit 78): forge-route: local (forge wait failed: connection reset token=[redacted]"
+		if reason != want {
+			t.Fatalf("fallbackReason = %q, want %q", reason, want)
+		}
+		for _, forbidden := range []string{"hosttelemetry", "offloaded to forge job", "remote build stdout", "dummy-secret-val", "trailing extra debug line"} {
+			if strings.Contains(reason, forbidden) {
+				t.Errorf("fallbackReason leaked %q: %q", forbidden, reason)
+			}
+		}
+	})
+
+	t.Run("plain fallback output without prefix still uses first sanitized line", func(t *testing.T) {
+		fakeBin := filepath.Join(t.TempDir(), "forge-route-plain-fallback")
+		script := "#!/bin/sh\necho 'forge unreachable' >&2\necho 'second debug line' >&2\nexit 78\n"
+		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+			t.Fatal(err)
+		}
+		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
+		_, _, timedOut, runErr, offloaded, reason := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		if offloaded || timedOut || runErr != nil {
+			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
+		}
+		want := "forge-route local fallback (exit 78): forge unreachable"
+		if reason != want {
+			t.Fatalf("fallbackReason = %q, want %q", reason, want)
+		}
+	})
+
+	t.Run("empty exit 78 output keeps default fallback message", func(t *testing.T) {
+		fakeBin := filepath.Join(t.TempDir(), "forge-route-empty-fallback")
+		script := "#!/bin/sh\nexit 78\n"
+		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+			t.Fatal(err)
+		}
+		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
+		_, _, timedOut, runErr, offloaded, reason := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		if offloaded || timedOut || runErr != nil {
+			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
+		}
+		want := "forge-route requested local fallback (exit 78)"
+		if reason != want {
+			t.Fatalf("fallbackReason = %q, want %q", reason, want)
+		}
+	})
+}
+
 func mustJSON(t *testing.T, v any) []byte {
 	t.Helper()
 	b, err := json.Marshal(v)
