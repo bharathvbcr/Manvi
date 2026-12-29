@@ -1139,7 +1139,473 @@ async fn act_visual(
         pointer_motion: false,
     })
 }
+fn is_wayland_session() -> bool {
+    std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
+}
+
+async fn wayland_root(
+    connection: &AccessibilityConnection,
+    pid: u32,
+) -> Result<(ObjectRefOwned, Window)> {
+    let registry = connection
+        .root_accessible_on_registry()
+        .await
+        .map_err(native)?;
+    let apps = registry.get_children().await.map_err(native)?;
+    if apps.len() > MAX_NODES {
+        return Err(err("node_limit", "Accessibility registry exceeds limit"));
+    }
+    let bus = zbus::fdo::DBusProxy::new(connection.connection())
+        .await
+        .map_err(native)?;
+    let mut candidates = Vec::new();
+    let mut selected_apps = 0usize;
+    for app in apps {
+        let Some(name) = app.name() else {
+            continue;
+        };
+        let owner = bus
+            .get_connection_unix_process_id(name.clone().into())
+            .await
+            .map_err(native)?;
+        if owner != pid {
+            continue;
+        }
+        selected_apps += 1;
+        let proxy = app
+            .as_accessible_proxy(connection.connection())
+            .await
+            .map_err(native)?;
+        let children = proxy.get_children().await.map_err(native)?;
+        if children.len() > MAX_NODES {
+            return Err(err("node_limit", "Application child array exceeds limit"));
+        }
+        for (idx, child) in children.into_iter().enumerate() {
+            let accessible = child
+                .as_accessible_proxy(connection.connection())
+                .await
+                .map_err(native)?;
+            let role = accessible.get_role().await.map_err(native)?;
+            if !matches!(role, Role::Frame | Role::Window) {
+                continue;
+            }
+            let title = bounded_text(accessible.name().await.map_err(native)?)?;
+            let state = accessible.get_state().await.map_err(native)?;
+            let bounds = extents(connection, &child).await.unwrap_or_default();
+            let window = Window {
+                pid,
+                window_id: (u64::from(pid) << 16) | (idx as u64 + 1),
+                title,
+                process_identity: process_identity(pid)?,
+                bounds,
+                foreground: state.contains(State::Active) || state.contains(State::Focused),
+                scale: 1.0,
+            };
+            candidates.push((child, window));
+        }
+    }
+    if selected_apps == 0 {
+        let active = screen_reader_enabled().await?;
+        return Err(err(
+            if active {
+                "accessibility_pending"
+            } else {
+                "accessibility_inactive"
+            },
+            if active {
+                "Selected process has not registered its AT-SPI application"
+            } else {
+                "Selected process is absent from AT-SPI; ScreenReaderEnabled is false (AccessKit activation requires it)"
+            },
+        ));
+    }
+    if candidates.len() != 1 {
+        return Err(err(
+            if candidates.is_empty() {
+                "window_missing"
+            } else {
+                "window_ambiguous"
+            },
+            "Attach requires one exact visible application window on Wayland",
+        ));
+    }
+    Ok(candidates.remove(0))
+}
+
+async fn wayland_tree(
+    connection: &AccessibilityConnection,
+    pid: u32,
+) -> Result<(Window, Vec<Node>, Vec<ObjectRefOwned>, bool)> {
+    let (root_obj, window) = wayland_root(connection, pid).await?;
+    let mut stack = vec![(root_obj, Vec::<u32>::new(), None)];
+    let mut nodes = Vec::new();
+    let mut objects = Vec::new();
+    let mut seen = HashSet::new();
+    let mut complete = true;
+    while let Some((object, path, parent)) = stack.pop() {
+        if nodes.len() >= MAX_NODES || path.len() > MAX_DEPTH {
+            complete = false;
+            break;
+        }
+        let key = (
+            object.name_as_str().map(str::to_owned),
+            object.path_as_str().to_owned(),
+        );
+        if !seen.insert(key) {
+            return Err(err(
+                "tree_cycle",
+                "Accessibility tree contains a cycle or shared child",
+            ));
+        }
+        let id = format!("n{}", nodes.len());
+        nodes.push(describe(connection, &object, path.clone(), id.clone(), parent).await?);
+        let proxy = object
+            .as_accessible_proxy(connection.connection())
+            .await
+            .map_err(native)?;
+        let children = proxy.get_children().await.map_err(native)?;
+        if children.len() > MAX_NODES {
+            return Err(err("node_limit", "Child array exceeds limit"));
+        }
+        for (index, child) in children.into_iter().enumerate().rev() {
+            let mut next = path.clone();
+            next.push(index as u32);
+            stack.push((child, next, Some(id.clone())));
+        }
+        objects.push(object);
+    }
+    Ok((window, nodes, objects, complete))
+}
+
+async fn execute_wayland(request: WorkerRequest) -> Result<Value> {
+    if request.op == "probe" {
+        let portal = crate::portal::probe_portal().await;
+        let pipewire = crate::pw::pipewire_available();
+        let a11y = atspi::connection::read_session_accessibility().await;
+        let screen_reader = screen_reader_enabled().await;
+        let capture_ready = portal.ready() && pipewire;
+        return Ok(json!({
+            "protocol_version": 1,
+            "platform": "linux",
+            "architecture": std::env::consts::ARCH,
+            "session": "wayland",
+            "external_input": {
+                "implementation": "unavailable",
+                "continuous": false,
+                "qualification": "not_tested"
+            },
+            "screen_capture": {
+                "backend": "xdg_portal_pipewire",
+                "scope": "private_window",
+                "state": if capture_ready { "available" } else { "unavailable" },
+                "portal": {
+                    "screencast": portal.screencast,
+                    "remote_desktop": portal.remote_desktop,
+                    "global_shortcuts": portal.global_shortcuts
+                },
+                "pipewire": pipewire
+            },
+            "accessibility": {
+                "backend": "atspi",
+                "state": match a11y {
+                    Ok(true) => "enabled",
+                    Ok(false) => "disabled",
+                    Err(_) => "unavailable"
+                },
+                "screen_reader_enabled": screen_reader.as_ref().ok(),
+                "accesskit_activation": match screen_reader {
+                    Ok(true) => "enabled",
+                    Ok(false) => "inactive",
+                    Err(_) => "unavailable"
+                }
+            },
+            "qualification": "not_tested"
+        }));
+    }
+
+    if !atspi::connection::read_session_accessibility()
+        .await
+        .map_err(native)?
+    {
+        return Err(err(
+            "accessibility_disabled",
+            "AT-SPI accessibility is not enabled in this Wayland desktop session",
+        ));
+    }
+    let connection = AccessibilityConnection::new().await.map_err(native)?;
+    match request.op.as_str() {
+        "attach" => {
+            let payload = request
+                .attach
+                .ok_or_else(|| err("invalid_request", "Attach required"))?;
+            let (_root, window) = wayland_root(&connection, payload.pid).await?;
+            serde_json::to_value(window).map_err(native)
+        }
+        "focus" => {
+            let expected = request
+                .window
+                .ok_or_else(|| err("invalid_request", "Window required"))?;
+            let (root_obj, window) = wayland_root(&connection, expected.pid).await?;
+            if window.process_identity != expected.process_identity {
+                return Err(err(
+                    "process_changed",
+                    "Application process identity changed",
+                ));
+            }
+            let _ = component(&connection, &root_obj).await?.grab_focus().await;
+            serde_json::to_value(window).map_err(native)
+        }
+        "observe" => {
+            let expected = request
+                .window
+                .ok_or_else(|| err("invalid_request", "Window required"))?;
+            let restore_token = std::env::var("MANVI_PORTAL_RESTORE_TOKEN").ok();
+            let portal = crate::portal::PortalSession::start_private_window(
+                crate::portal::PortalScope::PrivateWindow,
+                restore_token.as_deref(),
+            )
+            .await?;
+            let _stream = portal.stream();
+            let _pw_fd = portal.pipewire_raw_fd();
+            let tree_at_ms = now_ms();
+            let (window, nodes, _, complete) = wayland_tree(&connection, expected.pid).await?;
+            if window.process_identity != expected.process_identity {
+                return Err(err(
+                    "process_changed",
+                    "Application process identity changed",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(OBSERVE_SETTLE_MS)).await;
+            let (after, stable_nodes, _, stable_complete) =
+                wayland_tree(&connection, expected.pid).await?;
+            if after.process_identity != window.process_identity
+                || complete != stable_complete
+                || state_fingerprint(&nodes)? != state_fingerprint(&stable_nodes)?
+            {
+                return Err(err(
+                    "observation_inconsistent",
+                    format!(
+                        "Accessibility state changed between two scoped captures: {}",
+                        state_difference(&nodes, &stable_nodes)
+                    ),
+                ));
+            }
+            let slot = crate::pw::FrameSlot::new();
+            let screenshot = slot.to_screenshot()?;
+            serde_json::to_value(Observation {
+                input_stamp: None,
+                pointer_motion: false,
+                observation_id: String::new(),
+                epoch: 0,
+                captured_at_ms: now_ms(),
+                tree_at_ms,
+                window: after,
+                nodes,
+                screenshot,
+                complete,
+                truncated_reason: if complete {
+                    None
+                } else {
+                    Some("node_or_depth_limit".into())
+                },
+            })
+            .map_err(native)
+        }
+        "act" => {
+            let expected = request
+                .window
+                .ok_or_else(|| err("invalid_request", "Window required"))?;
+            let action = request
+                .action
+                .ok_or_else(|| err("invalid_request", "Action required"))?;
+            let target = request
+                .target
+                .ok_or_else(|| err("invalid_request", "Target required"))?;
+            let expected_nodes = request
+                .expected_nodes
+                .ok_or_else(|| err("invalid_request", "Expected nodes required"))?;
+            let expected_state = request
+                .expected_state
+                .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
+            action.validate()?;
+            let (fresh, nodes, objects, complete) = wayland_tree(&connection, expected.pid).await?;
+            if fresh.process_identity != expected.process_identity {
+                return Err(err("window_changed", "Window changed; observe again"));
+            }
+            if !complete {
+                return Err(err(
+                    "tree_incomplete",
+                    "Cannot act using an incomplete tree",
+                ));
+            }
+            validate_state(&expected_nodes, &nodes, &expected_state)?;
+            let ResolvedTarget::Semantic { node } = target else {
+                return Err(err(
+                    "unsupported_target",
+                    "Visual click on Wayland requires an active PipeWire frame stream",
+                ));
+            };
+            let index = nodes
+                .iter()
+                .position(|n| n.native_path == node.native_path)
+                .ok_or_else(|| err("target_missing", "Target path disappeared"))?;
+            if !same_target(&node, &nodes[index]) {
+                return Err(err("target_changed", "Target identity or geometry changed"));
+            }
+            let object = &objects[index];
+            let dispatched_at_ms = now_ms();
+            match action.kind {
+                ActionKind::Press => {
+                    let proxy = action_proxy(&connection, object).await?;
+                    let actions = proxy.get_actions().await.map_err(native)?;
+                    let indices: Vec<_> = actions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, a)| ["click", "press", "activate"].contains(&a.name.as_str()))
+                        .map(|(i, _)| i)
+                        .collect();
+                    if indices.len() != 1 {
+                        return Err(err(
+                            "action_ambiguous",
+                            "Target requires one exact activation action",
+                        ));
+                    }
+                    if !proxy
+                        .do_action(indices[0] as i32)
+                        .await
+                        .map_err(|e| native(e).uncertain())?
+                    {
+                        return Err(err("action_failed", "AT-SPI rejected activation").uncertain());
+                    }
+                }
+                ActionKind::SetValue => {
+                    if !nodes[index].editable {
+                        return Err(err("not_editable", "Target is not editable"));
+                    }
+                    let text = action
+                        .text
+                        .as_deref()
+                        .ok_or_else(|| err("invalid_action", "Text required"))?;
+                    let interfaces = object
+                        .as_accessible_proxy(connection.connection())
+                        .await
+                        .map_err(native)?
+                        .get_interfaces()
+                        .await
+                        .map_err(native)?;
+                    if interfaces.contains(Interface::EditableText) {
+                        if !editable_proxy(&connection, object)
+                            .await?
+                            .set_text_contents(text)
+                            .await
+                            .map_err(|e| native(e).uncertain())?
+                        {
+                            return Err(err("action_failed", "AT-SPI rejected text replacement")
+                                .uncertain());
+                        }
+                    } else {
+                        let restore_token = std::env::var("MANVI_PORTAL_RESTORE_TOKEN").ok();
+                        let portal = crate::portal::PortalSession::start_private_window(
+                            crate::portal::PortalScope::PrivateWindow,
+                            restore_token.as_deref(),
+                        )
+                        .await?;
+                        let target_component = component(&connection, object).await?;
+                        if !target_component.grab_focus().await.map_err(native)? {
+                            return Err(err("focus_required", "Editable target refused focus"));
+                        }
+                        // Select all (Ctrl+a) then BackSpace before typing via RemoteDesktop.
+                        const KEYSYM_CTRL_L: i32 = 0xffe3;
+                        const KEYSYM_A: i32 = 0x0061;
+                        const KEYSYM_BACKSPACE: i32 = 0xff08;
+                        portal.notify_keyboard_keysym(KEYSYM_CTRL_L, 1).await?;
+                        portal.notify_keyboard_keysym(KEYSYM_A, 1).await?;
+                        portal.notify_keyboard_keysym(KEYSYM_A, 0).await?;
+                        portal.notify_keyboard_keysym(KEYSYM_CTRL_L, 0).await?;
+                        portal.notify_keyboard_keysym(KEYSYM_BACKSPACE, 1).await?;
+                        portal.notify_keyboard_keysym(KEYSYM_BACKSPACE, 0).await?;
+                        for ch in text.chars() {
+                            let keysym = unicode_to_xkb_keysym(ch)?;
+                            portal.notify_keyboard_keysym(keysym, 1).await?;
+                            portal.notify_keyboard_keysym(keysym, 0).await?;
+                        }
+                    }
+                }
+                ActionKind::TypeText => {
+                    if !nodes[index].editable {
+                        return Err(err("not_editable", "Target is not editable"));
+                    }
+                    let text = action
+                        .text
+                        .as_deref()
+                        .ok_or_else(|| err("invalid_action", "Text required"))?;
+                    let restore_token = std::env::var("MANVI_PORTAL_RESTORE_TOKEN").ok();
+                    let portal = crate::portal::PortalSession::start_private_window(
+                        crate::portal::PortalScope::PrivateWindow,
+                        restore_token.as_deref(),
+                    )
+                    .await?;
+                    for ch in text.chars() {
+                        let keysym = unicode_to_xkb_keysym(ch)?;
+                        portal.notify_keyboard_keysym(keysym, 1).await?;
+                        portal.notify_keyboard_keysym(keysym, 0).await?;
+                    }
+                }
+                ActionKind::Click | ActionKind::Scroll => {
+                    let b = node
+                        .bounds
+                        .ok_or_else(|| err("geometry_unavailable", "Target has no bounds"))?;
+                    let x = action.x.unwrap_or(b.x + b.width / 2.0);
+                    let y = action.y.unwrap_or(b.y + b.height / 2.0);
+                    let restore_token = std::env::var("MANVI_PORTAL_RESTORE_TOKEN").ok();
+                    let portal = crate::portal::PortalSession::start_private_window(
+                        crate::portal::PortalScope::PrivateWindow,
+                        restore_token.as_deref(),
+                    )
+                    .await?;
+                    portal.notify_pointer_motion_absolute(x, y).await?;
+                    if matches!(action.kind, ActionKind::Click) {
+                        const BTN_LEFT: i32 = 0x110;
+                        portal.notify_pointer_button(BTN_LEFT, 1).await?;
+                        portal.notify_pointer_button(BTN_LEFT, 0).await?;
+                    } else {
+                        portal
+                            .notify_pointer_axis_discrete(0, action.scroll_y.unwrap_or(0))
+                            .await?;
+                    }
+                }
+            }
+            serde_json::to_value(Receipt {
+                action_id: action.action_id.clone(),
+                delivery: Delivery::Sent,
+                dispatched_at_ms,
+                verified: false,
+                pointer_motion: false,
+            })
+            .map_err(native)
+        }
+        _ => Err(err("unknown_operation", "Unknown native helper operation")),
+    }
+}
+
+fn unicode_to_xkb_keysym(ch: char) -> Result<i32> {
+    let cp = u32::from(ch);
+    if (0x20..=0x7e).contains(&cp) {
+        Ok(cp as i32)
+    } else if cp <= 0x0010_ffff {
+        Ok((0x0100_0000 | cp) as i32)
+    } else {
+        Err(err(
+            "invalid_action",
+            "Unsupported character for Wayland keysym",
+        ))
+    }
+}
+
 async fn execute_async(request: WorkerRequest) -> Result<Value> {
+    if is_wayland_session() {
+        return execute_wayland(request).await;
+    }
     if request.op == "probe" {
         let display = Display::new();
         let a11y = atspi::connection::read_session_accessibility().await;

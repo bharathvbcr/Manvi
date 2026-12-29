@@ -4,3 +4,7 @@ mod platform;
 pub use platform::execute;
 #[cfg(any(target_os = "linux", test))]
 mod keyboard;
+#[cfg(any(target_os = "linux", test))]
+pub mod portal;
+#[cfg(any(target_os = "linux", test))]
+pub mod pw;

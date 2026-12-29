@@ -376,6 +376,7 @@ dependencies = [
  "base64",
  "desktop-core",
  "image",
+ "libc",
  "serde_json",
  "tokio",
  "x11rb 0.14.0",
