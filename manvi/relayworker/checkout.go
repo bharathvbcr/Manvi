@@ -360,6 +360,12 @@ func prepareShallowCheckout(
 	if _, err := runSafeGit(ctx, checkoutDir, "init", "--quiet"); err != nil {
 		return fmt.Errorf("git init: %w", err)
 	}
+	// In the checkout too: git run without runSafeGit's flags, by the review and
+	// by DevCouncil's gate, otherwise sees every symbolic link as a changed file,
+	// and a checkout that reads as dirty gets no gate and no DevMap answers.
+	if _, err := runSafeGit(ctx, checkoutDir, "config", "core.symlinks", "false"); err != nil {
+		return fmt.Errorf("git config core.symlinks: %w", err)
+	}
 	if _, err := runSafeGit(ctx, checkoutDir, "remote", "add", "origin", "--", source); err != nil {
 		return fmt.Errorf("git remote add: %w", err)
 	}

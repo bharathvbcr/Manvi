@@ -24,10 +24,10 @@ func TestWorkerSettingIsAPathOnlyWithASeparator(t *testing.T) {
 	}
 }
 
-// Refused MANVI_MAP_BINARY and MANVI_GREP_BINARY settings (off or bare name)
-// must fail buildWorkerFromEnv with the hostprogram refusal reason instead of
-// forwarding synthetic /manvi-... paths into prreview.NewModule.
-func TestWorkerRefusesMapAndGrepOverrides(t *testing.T) {
+// Refused MANVI_MAP_BINARY, MANVI_VERIFY_BINARY, and MANVI_GREP_BINARY settings
+// (off or bare name) must be propagated onto PRReviewModule so reviews report
+// the exact hostprogram refusal reason instead of synthetic /manvi-... paths.
+func TestWorkerPropagatesRefusedCodebaseProgramOverrides(t *testing.T) {
 	tmp := t.TempDir()
 	fakeRedact := filepath.Join(tmp, "dcredact")
 	if err := os.WriteFile(fakeRedact, []byte("#!/bin/sh\ncat\n"), 0o700); err != nil { // #nosec G306 -- a test program.
@@ -36,10 +36,12 @@ func TestWorkerRefusesMapAndGrepOverrides(t *testing.T) {
 	signingKeyPath, _ := writeTestSigningKey(t, tmp, "manvi-worker-refusal-key")
 
 	cases := []struct {
-		name    string
-		cfg     workerCLIConfig
-		env     map[string]string
-		wantErr string
+		name           string
+		cfg            workerCLIConfig
+		env            map[string]string
+		wantMapErr     string
+		wantVerifyRef  string
+		wantGrepRef    string
 	}{
 		{
 			name: "map bare name via env",
@@ -52,7 +54,7 @@ func TestWorkerRefusesMapAndGrepOverrides(t *testing.T) {
 				"MANVI_RELAY_WORKER_SECRET": "secret",
 				"MANVI_MAP_BINARY":          "devmap",
 			},
-			wantErr: "devmap: MANVI_MAP_BINARY is not a path",
+			wantMapErr: "devmap: MANVI_MAP_BINARY is not a path",
 		},
 		{
 			name: "map off via flag",
@@ -65,7 +67,20 @@ func TestWorkerRefusesMapAndGrepOverrides(t *testing.T) {
 			env: map[string]string{
 				"MANVI_RELAY_WORKER_SECRET": "secret",
 			},
-			wantErr: "devmap: turned off by MANVI_MAP_BINARY",
+			wantMapErr: "devmap: turned off by MANVI_MAP_BINARY",
+		},
+		{
+			name: "verify bare name via flag",
+			cfg: workerCLIConfig{
+				relayURL:       "https://relay.example.com",
+				dcredactBin:    fakeRedact,
+				signingKeyFile: signingKeyPath,
+				dcverifyBin:    "dcverify",
+			},
+			env: map[string]string{
+				"MANVI_RELAY_WORKER_SECRET": "secret",
+			},
+			wantVerifyRef: "dcverify: MANVI_VERIFY_BINARY is not a path",
 		},
 		{
 			name: "grep bare name via flag",
@@ -78,7 +93,7 @@ func TestWorkerRefusesMapAndGrepOverrides(t *testing.T) {
 			env: map[string]string{
 				"MANVI_RELAY_WORKER_SECRET": "secret",
 			},
-			wantErr: "dcgrep: MANVI_GREP_BINARY is not a path",
+			wantGrepRef: "dcgrep: MANVI_GREP_BINARY is not a path",
 		},
 		{
 			name: "grep off via env",
@@ -91,24 +106,37 @@ func TestWorkerRefusesMapAndGrepOverrides(t *testing.T) {
 				"MANVI_RELAY_WORKER_SECRET": "secret",
 				"MANVI_GREP_BINARY":         "none",
 			},
-			wantErr: "dcgrep: turned off by MANVI_GREP_BINARY",
+			wantGrepRef: "dcgrep: turned off by MANVI_GREP_BINARY",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			w, err := buildWorkerFromEnv(tc.cfg, func(k string) string { return tc.env[k] })
-			if w != nil {
-				_ = w.Close()
+			if err != nil {
+				t.Fatalf("buildWorkerFromEnv failed unexpectedly: %v", err)
 			}
-			if err == nil {
-				t.Fatalf("expected refusal error containing %q, got nil", tc.wantErr)
+			defer func() { _ = w.Close() }()
+
+			mod := w.Module()
+			if tc.wantMapErr != "" {
+				_, mapErr := mod.Deps.Devmap(t.Context(), tmp).Status(t.Context())
+				if mapErr == nil || !strings.Contains(mapErr.Error(), tc.wantMapErr) {
+					t.Errorf("Devmap.Status err = %v, want substring %q", mapErr, tc.wantMapErr)
+				}
+				if mapErr != nil && strings.Contains(mapErr.Error(), "/manvi-") {
+					t.Errorf("Devmap.Status err leaked synthetic path: %q", mapErr.Error())
+				}
 			}
-			if !strings.Contains(err.Error(), tc.wantErr) {
-				t.Errorf("err = %q, want substring %q", err.Error(), tc.wantErr)
+			if tc.wantVerifyRef != "" {
+				if !strings.Contains(mod.Deps.VerifierRefused, tc.wantVerifyRef) {
+					t.Errorf("VerifierRefused = %q, want substring %q", mod.Deps.VerifierRefused, tc.wantVerifyRef)
+				}
 			}
-			if strings.Contains(err.Error(), "/manvi-") {
-				t.Errorf("err leaked synthetic path: %q", err.Error())
+			if tc.wantGrepRef != "" {
+				if !strings.Contains(mod.Deps.GrepRefused, tc.wantGrepRef) {
+					t.Errorf("GrepRefused = %q, want substring %q", mod.Deps.GrepRefused, tc.wantGrepRef)
+				}
 			}
 		})
 	}

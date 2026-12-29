@@ -73,7 +73,7 @@ func TestGateReasonsNameNoPath(t *testing.T) {
 	t.Setenv("MANVI_VERIFY_BINARY", "")
 	mod, _ := reviewModuleWith(t, nil)
 	mod.noGateRigor = false
-	report, cov := mod.runPRGate(context.Background(), root, base, base, head, "", nil, errors.New("no blast"))
+	report, cov := mod.runPRGate(context.Background(), root, base, base, head, "", nil, errors.New("no blast"), nil)
 	raw, err := json.Marshal(struct {
 		Report prgate.Report
 		Cov    PRReviewCoverage
@@ -169,7 +169,7 @@ func TestGateRunsNoVerifierForASettingThatIsNoPath(t *testing.T) {
 				mod.noGateRigor = false
 				mod.Deps.VerifierBinary, mod.Deps.VerifierChosen = pinned, true
 				mod.gateRigorSeen = func(bin string, _ time.Duration) { t.Errorf("a verifier was had: %q", bin) }
-				report, _ := mod.runPRGate(context.Background(), root, base, base, head, "", nil, errors.New("no blast"))
+				report, _ := mod.runPRGate(context.Background(), root, base, base, head, "", nil, errors.New("no blast"), nil)
 				raw, err := json.Marshal(report)
 				if err != nil {
 					t.Fatal(err)
