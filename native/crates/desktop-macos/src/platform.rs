@@ -794,6 +794,7 @@ fn visual_act(
         // Coordinate-addressed clicks refuse every counter change, motion
         // included, so a receipt from this path never reports motion.
         pointer_motion: false,
+        input_stamp: None,
     })
 }
 
@@ -993,6 +994,7 @@ fn act(
         dispatched_at_ms: dispatch,
         verified: false,
         pointer_motion,
+        input_stamp: None,
     })
 }
 

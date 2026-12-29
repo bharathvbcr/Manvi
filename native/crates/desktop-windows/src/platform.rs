@@ -636,6 +636,7 @@ fn visual_act(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        input_stamp: None,
     })
 }
 
@@ -763,6 +764,7 @@ fn act(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        input_stamp: None,
     })
 }
 

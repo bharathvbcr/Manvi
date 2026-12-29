@@ -234,10 +234,24 @@ pub struct Screenshot {
     pub height: u32,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputStamp {
-    MacosHid { counters: [u32; 15] },
+    MacosHid {
+        counters: [u32; 15],
+    },
+    /// Coarse Linux X11 input-activity counters. Stores only XSync idle-time
+    /// values, monotonic sample time, and held key/button counts — never
+    /// keycodes, text, button identities, or pointer coordinates.
+    LinuxX11 {
+        idle_time_ms: u64,
+        sampled_at_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keyboard_idle_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pointer_idle_ms: Option<u64>,
+        active_counts: [u32; 2],
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -496,6 +510,10 @@ pub struct Receipt {
     /// here. Always false where no hardware admission guard exists.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pointer_motion: bool,
+    /// Private helper/broker post-dispatch admission baseline; stripped from
+    /// public receipts before leaving the broker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_stamp: Option<InputStamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -875,5 +893,30 @@ mod tests {
         assert!(difference.contains("value"));
         assert!(!difference.contains("SECRET"));
         assert!(!difference.contains("Private"));
+    }
+    #[test]
+    fn linux_x11_input_stamp_round_trips_and_receipt_omits_empty_stamp() {
+        let stamp = InputStamp::LinuxX11 {
+            idle_time_ms: 420,
+            sampled_at_ms: 10_000,
+            keyboard_idle_ms: Some(420),
+            pointer_idle_ms: Some(900),
+            active_counts: [0, 0],
+        };
+        let encoded = serde_json::to_value(&stamp).unwrap();
+        assert_eq!(encoded["kind"], "linux_x11");
+        let decoded: InputStamp = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, stamp);
+
+        let receipt = Receipt {
+            action_id: "act-1".into(),
+            delivery: Delivery::Sent,
+            dispatched_at_ms: 10_001,
+            verified: false,
+            pointer_motion: false,
+            input_stamp: None,
+        };
+        let json = serde_json::to_value(&receipt).unwrap();
+        assert!(json.get("input_stamp").is_none());
     }
 }
