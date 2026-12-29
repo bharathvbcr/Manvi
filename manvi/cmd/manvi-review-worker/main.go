@@ -120,25 +120,37 @@ func buildWorkerFromEnv(cfg workerCLIConfig, getenv func(string) string) (*relay
 	if mapBin == "" {
 		mapBin = strings.TrimSpace(getenv("MANVI_MAP_BINARY"))
 	}
+	var mapComp hostprogram.Component
 	if mapBin == "" {
-		mapBin = "devmap"
+		mapComp = hostprogram.Component{Path: "devmap"}
 	} else {
-		mapBin = hostprogram.Setting("MANVI_MAP_BINARY", "devmap", mapBin).Path
+		mapComp = hostprogram.Setting("MANVI_MAP_BINARY", "devmap", mapBin)
+		if mapComp.Refused != "" {
+			return nil, errors.New(mapComp.Refused)
+		}
 	}
 	grepBin := strings.TrimSpace(cfg.dcgrepBin)
 	if grepBin == "" {
 		grepBin = strings.TrimSpace(getenv("MANVI_GREP_BINARY"))
 	}
+	var grepComp hostprogram.Component
 	if grepBin == "" {
-		grepBin = "dcgrep"
+		grepComp = hostprogram.Component{Path: "dcgrep"}
 	} else {
-		grepBin = hostprogram.Setting("MANVI_GREP_BINARY", "dcgrep", grepBin).Path
+		grepComp = hostprogram.Setting("MANVI_GREP_BINARY", "dcgrep", grepBin)
+		if grepComp.Refused != "" {
+			return nil, errors.New(grepComp.Refused)
+		}
 	}
 
 	mod, cleanup, err := prreview.NewModule(prreview.ModuleConfig{
 		Getenv:                getenv,
-		MapBinary:             mapBin,
-		GrepBinary:            grepBin,
+		MapBinary:             mapComp.Path,
+		MapChosen:             mapComp.Chosen,
+		MapRefused:            mapComp.Refused,
+		GrepBinary:            grepComp.Path,
+		GrepChosen:            grepComp.Chosen,
+		GrepRefused:           grepComp.Refused,
 		RedactBinary:          redactBin,
 		RequireRedactBinary:   true,
 		AllowBuiltinRedaction: false,

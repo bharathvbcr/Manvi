@@ -444,9 +444,29 @@ func storeClientFor(ctx context.Context, root string) *store.Client {
 	return store.New(toolBinaryFor(ctx, root, "MANVI_STORE_BINARY", "dcstore"), storeDBPathFor(root))
 }
 
+func resolveStoreClient(ctx context.Context) (*store.Client, error) {
+	return resolveStoreClientFor(ctx, projectRoot())
+}
+
+func resolveStoreClientFor(ctx context.Context, root string) (*store.Client, error) {
+	bin, err := resolveToolBinaryFor(ctx, root, "MANVI_STORE_BINARY", "dcstore")
+	if err != nil {
+		return nil, err
+	}
+	return store.New(bin, storeDBPathFor(root)), nil
+}
+
 // mapClient builds the repo-navigation client.
 func mapClient(ctx context.Context, root string) *devmap.Client {
 	return devmap.New(toolBinaryFor(ctx, root, "MANVI_MAP_BINARY", "devmap"), root)
+}
+
+func resolveMapClient(ctx context.Context, root string) (*devmap.Client, error) {
+	bin, err := resolveToolBinaryFor(ctx, root, "MANVI_MAP_BINARY", "devmap")
+	if err != nil {
+		return nil, err
+	}
+	return devmap.New(bin, root), nil
 }
 
 // warmMapClient builds a repo-navigation client backed by a warm `devmap mcp`
@@ -502,6 +522,14 @@ func warmMapClientIfAvailable(ctx context.Context, root string) *devmap.Client {
 // grepClient builds the repository-search client.
 func grepClient(ctx context.Context, root string) *dcgrep.Client {
 	return dcgrep.New(toolBinaryFor(ctx, root, dcgrep.BinaryEnv, "dcgrep"), root)
+}
+
+func resolveGrepClient(ctx context.Context, root string) (*dcgrep.Client, error) {
+	bin, err := resolveToolBinaryFor(ctx, root, dcgrep.BinaryEnv, "dcgrep")
+	if err != nil {
+		return nil, err
+	}
+	return dcgrep.New(bin, root), nil
 }
 
 // preparesRepository reports whether the command in args keeps state — opens

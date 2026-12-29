@@ -447,7 +447,7 @@ func (m *PRReviewModule) runPRVerificationChecks(
 
 	// 4. Record dcgrep tool unavailability when explicitly configured/expected
 	// and unusable (never silently report passed).
-	if grepStatus == PRCheckNotRun && (strings.TrimSpace(m.Deps.GrepBinary) != "" || strings.TrimSpace(os.Getenv("MANVI_GREP_BINARY")) != "") {
+	if grepStatus == PRCheckNotRun && (strings.TrimSpace(m.Deps.GrepBinary) != "" || m.Deps.GrepRefused != "" || strings.TrimSpace(os.Getenv("MANVI_GREP_BINARY")) != "") {
 		checks = append(checks, PRVerificationCheck{
 			Name:   "tool:dcgrep",
 			Kind:   PRCheckKindTool,

@@ -141,7 +141,9 @@ type VerifyDeps struct {
 	VerifierBinary string
 	// VerifierChosen says the person named VerifierBinary.
 	VerifierChosen bool
-	CoverageFile   string
+	// VerifierRefused, when set, says why the person's setting runs nothing.
+	VerifierRefused string
+	CoverageFile    string
 	// Devmap returns the code-intelligence client for a worktree.
 	Devmap func(ctx context.Context, root string) DevmapClient
 	// Lease, when set, takes the worktree in the managed runner's checkout table
