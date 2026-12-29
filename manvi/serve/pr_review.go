@@ -1211,6 +1211,9 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		}
 		recordFindings, unanchored = chain.add(recordFindings, unanchored)
 	} else {
+		if baseProvider == nil {
+			return zero, &Error{Code: ErrInternal, Message: "no model provider is configured for the reviewers"}
+		}
 		var devmapClient DevmapClient
 		if !params.DisableDevMap && m.Deps.Devmap != nil {
 			devmapClient = m.Deps.Devmap(runCtx, root)

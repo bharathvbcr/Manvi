@@ -578,7 +578,7 @@ func (view *prImpactView) addEdges(ctx context.Context, b prReviewBlaster) {
 		if changed[e.SourceSymbol] {
 			continue
 		}
-		if i, ok := at[e.SourceSymbol]; ok {
+		if i, ok := at[e.SourceSymbol]; ok && i < len(view.directCallers) {
 			view.directCallers[i].Confidence = max(view.directCallers[i].Confidence, e.Confidence)
 			continue
 		}

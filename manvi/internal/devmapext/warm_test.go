@@ -458,6 +458,9 @@ func TestReviewOnlyQueriesArgsAndReach(t *testing.T) {
 		t.Fatal(err)
 	}
 	args := Args("/r", n)
+	if len(args) == 0 {
+		t.Fatal("neighbors has no arguments")
+	}
 	if i := slices.Index(args, "--"); i < 0 || !slices.Equal(args[i+1:], n.Targets) || slices.Contains(args[:i], "a.go::--limit") {
 		t.Errorf("neighbors args = %q", args)
 	}
@@ -465,7 +468,7 @@ func TestReviewOnlyQueriesArgsAndReach(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if args := Args("/r", d); args[0] != "diff-check" || !slices.Contains(args, "--since=abc123") {
+	if args := Args("/r", d); len(args) == 0 || args[0] != "diff-check" || !slices.Contains(args, "--since=abc123") {
 		t.Errorf("diff_check args = %q", args)
 	}
 	for _, bad := range []Query{

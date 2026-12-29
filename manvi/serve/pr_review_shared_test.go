@@ -303,6 +303,9 @@ func TestSharedLayoutIsUsedOnlyWhereAnotherReviewerCanReadIt(t *testing.T) {
 		return prCacheLeads(capability, personas, reqs)
 	}
 	leads, follows := build(strings.Repeat("diff ", 4000))
+	if len(leads) != len(personas) || len(follows) != len(personas) {
+		t.Fatalf("%d leads and %d follows for %d reviewers", len(leads), len(follows), len(personas))
+	}
 	if leads[0] == nil || follows[1] != leads[0] || follows[3] != leads[0] || follows[0] != nil || leads[2] != nil || follows[2] != nil {
 		t.Errorf("leads %v follows %v, want the first caching reviewer to lead the other two", leads, follows)
 	}

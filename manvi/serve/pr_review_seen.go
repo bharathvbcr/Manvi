@@ -17,7 +17,7 @@ const maxPRSeenGateCodes = 6
 func prSeenSection(params PRReviewParams, scope prDiffScope, gate prgate.Report, callers prCallerView, dm PRDevMapContext, ver PRReviewVerification) string {
 	var gaps []string
 	if !params.DisableDevMap {
-		const what = "callers, dependent code and affected tests from the DevMap index: "
+		const what = "callers and affected tests from the DevMap index: "
 		switch scope.Impact.report.Status {
 		case PRDevMapImpactUsed:
 		case PRDevMapImpactNotConfigured:
@@ -60,7 +60,7 @@ func prSeenSection(params PRReviewParams, scope prDiffScope, gate prgate.Report,
 				codes = append(codes, code)
 			}
 		}
-		if n := len(codes) - maxPRSeenGateCodes; n > 0 {
+		if len(codes) > maxPRSeenGateCodes {
 			codes = append(codes[:maxPRSeenGateCodes], "and more")
 		}
 		if len(codes) > 0 {

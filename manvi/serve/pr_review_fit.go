@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -616,6 +617,9 @@ func (m *PRReviewModule) prReviewToolAllowance(ctx context.Context, ledger *budg
 	allow := int64(maxPRReviewToolBytes)
 	var share int64
 	if metered != nil {
+		if ledger == nil {
+			return 0, errors.New("a metered review has no budget ledger")
+		}
 		snap, err := ledger.Snapshot(ctx)
 		if err != nil {
 			return 0, fmt.Errorf("read budget ledger: %w", err)
