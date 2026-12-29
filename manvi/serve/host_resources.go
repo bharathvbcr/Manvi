@@ -466,10 +466,11 @@ type HostResourceSteward struct {
 	sampler HostResourceSampler
 	now     func() time.Time
 
-	mu      sync.RWMutex
-	gov     *hosttelemetry.Governor
-	status  HostResourceStatusResult
-	dirs    HostResourceDirectivesResult
+	mu        sync.RWMutex
+	gov       *hosttelemetry.Governor
+	localDisk localDiskAssessment
+	status    HostResourceStatusResult
+	dirs      HostResourceDirectivesResult
 	runMu   sync.Mutex
 	cancel  context.CancelFunc
 	done    chan struct{}
@@ -732,47 +733,195 @@ func (s *HostResourceSteward) Tick(ctx context.Context) HostResourceStatusResult
 	return s.Observe(sample)
 }
 
+type localDiskAssessment struct {
+	tier    ResourceTier
+	cause   EscalationCause
+	reasons []string
+}
+
+type composedTierState struct {
+	tier    ResourceTier
+	rawTier ResourceTier
+	cause   EscalationCause
+	reasons []string
+}
+
+func assessLocalDisk(readings []HostResourceReading, reasons []string) localDiskAssessment {
+	out := localDiskAssessment{tier: ResourceTierClear}
+	for i := range readings {
+		rd := &readings[i]
+		if rd.Name != sensorDiskFreeGiB {
+			continue
+		}
+		if rd.Missing {
+			rd.Tier = ResourceTierSevere
+			out.tier = ResourceTierSevere
+			out.cause = EscalationCauseSensorUnavailable
+			for _, r := range reasons {
+				if strings.Contains(r, sensorDiskFreeGiB) {
+					out.reasons = append(out.reasons, r)
+				}
+			}
+			if len(out.reasons) == 0 {
+				out.reasons = []string{fmt.Sprintf("sensor_unavailable: %s (statfs failed)", sensorDiskFreeGiB)}
+			}
+			return out
+		}
+		out.tier = rd.Tier
+		if rd.Tier != ResourceTierClear {
+			out.cause = EscalationCausePressure
+			for _, r := range reasons {
+				if strings.HasPrefix(r, sensorDiskFreeGiB+"=") {
+					out.reasons = append(out.reasons, r)
+				}
+			}
+			if len(out.reasons) == 0 && rd.Value != nil {
+				out.reasons = []string{fmt.Sprintf("%s=%.1f (%s)", sensorDiskFreeGiB, *rd.Value, rd.Tier)}
+			}
+		}
+		return out
+	}
+	return out
+}
+
+func combineEscalationCauses(a, b EscalationCause) EscalationCause {
+	if a == EscalationCauseNone {
+		return b
+	}
+	if b == EscalationCauseNone || a == b {
+		return a
+	}
+	return EscalationCauseMixed
+}
+
+func mergeUniqueReasons(primary, extra []string) []string {
+	if len(primary) == 0 && len(extra) == 0 {
+		return nil
+	}
+	out := slices.Clone(primary)
+	for _, r := range extra {
+		if r == "" || slices.Contains(out, r) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func composeDaemonAndDisk(daemonTier, daemonRawTier ResourceTier, daemonCause EscalationCause, daemonReasons []string, disk localDiskAssessment) composedTierState {
+	if daemonTier == "" {
+		daemonTier = ResourceTierClear
+	}
+	if daemonRawTier == "" {
+		daemonRawTier = daemonTier
+	}
+	if daemonTier != ResourceTierClear && daemonCause == EscalationCauseNone {
+		daemonCause = EscalationCausePressure
+	}
+	diskTier := disk.tier
+	if diskTier == "" {
+		diskTier = ResourceTierClear
+	}
+
+	tier := daemonTier
+	if diskTier.Rank() > tier.Rank() {
+		tier = diskTier
+	}
+	rawTier := daemonRawTier
+	if diskTier.Rank() > rawTier.Rank() {
+		rawTier = diskTier
+	}
+	if tier.Rank() > rawTier.Rank() {
+		rawTier = tier
+	}
+
+	cause := EscalationCauseNone
+	if tier != ResourceTierClear {
+		if daemonTier == tier {
+			cause = combineEscalationCauses(cause, daemonCause)
+		}
+		if diskTier == tier {
+			cause = combineEscalationCauses(cause, disk.cause)
+		}
+		if cause == EscalationCauseNone {
+			cause = EscalationCausePressure
+		}
+	}
+
+	return composedTierState{
+		tier:    tier,
+		rawTier: rawTier,
+		cause:   cause,
+		reasons: mergeUniqueReasons(daemonReasons, disk.reasons),
+	}
+}
+
+func (s *HostResourceSteward) composeLiveMemguardLocked(ts MemguardTierSnapshot) composedTierState {
+	var daemonTier, daemonRawTier ResourceTier
+	var daemonCause EscalationCause
+	var daemonReasons []string
+	if ts.SchemaErr != "" {
+		daemonTier = ResourceTierSevere
+		daemonRawTier = ResourceTierSevere
+		daemonCause = EscalationCauseSensorUnavailable
+		daemonReasons = []string{"memguard_schema_error: " + ts.SchemaErr}
+	} else {
+		daemonTier = ts.Tier
+		daemonRawTier = ts.RawTier
+		if daemonTier != ResourceTierClear {
+			daemonCause = EscalationCausePressure
+		}
+		daemonReasons = ts.Reasons
+	}
+	composed := composeDaemonAndDisk(daemonTier, daemonRawTier, daemonCause, daemonReasons, s.localDisk)
+	if s.gov != nil {
+		s.gov.Sync(composed.tier, composed.cause)
+	}
+	return composed
+}
+
 func (s *HostResourceSteward) observeDaemonSnapshot(sample HostResourceSample, snap hosttelemetry.HostSnapshot) HostResourceStatusResult {
 	cls := s.policy.Classify(sample.ToSnapshot())
-	rawTier := snap.RawTier
-	if rawTier == "" {
-		rawTier = snap.Tier
-	}
-	reasons := slices.Clone(snap.Reasons)
-	forgeStatus := s.readForgeOffloadStatus(s.now())
-	cleanReasons := sanitizeDirectiveReasons(reasons)
-	cause := EscalationCauseNone
+	disk := assessLocalDisk(cls.Readings, cls.Reasons)
+	daemonCause := EscalationCauseNone
 	if snap.Tier != ResourceTierClear {
-		cause = EscalationCausePressure
+		daemonCause = EscalationCausePressure
 	}
-	directives, codes, hint, recFlags := directivesForTier(snap.Tier, cause, cleanReasons, forgeStatus)
+	composed := composeDaemonAndDisk(snap.Tier, snap.RawTier, daemonCause, snap.Reasons, disk)
+	forgeStatus := s.readForgeOffloadStatus(s.now())
+	cleanReasons := sanitizeDirectiveReasons(composed.reasons)
+	directives, codes, hint, recFlags := directivesForTier(composed.tier, composed.cause, cleanReasons, forgeStatus)
 
 	s.mu.Lock()
 	if sample.SampledAtUnixMS > s.lastObservedMS {
 		s.lastObservedMS = sample.SampledAtUnixMS
 	}
+	s.localDisk = disk
+	if s.gov != nil {
+		s.gov.Sync(composed.tier, composed.cause)
+	}
 	sampleCopy := cloneSample(sample, cls.Missing)
 	status := HostResourceStatusResult{
 		Active:         true,
-		Tier:           snap.Tier,
-		RawTier:        rawTier,
-		Cause:          cause,
+		Tier:           composed.tier,
+		RawTier:        composed.rawTier,
+		Cause:          composed.cause,
 		Sample:         sampleCopy,
 		Readings:       cls.Readings,
-		Reasons:        reasons,
+		Reasons:        composed.reasons,
 		MissingSensors: cls.Missing,
 		Directives:     directives,
 	}
 	dirs := HostResourceDirectivesResult{
-		Tier:               snap.Tier,
-		Cause:              cause,
+		Tier:               composed.tier,
+		Cause:              composed.cause,
 		Directives:         directives,
 		Codes:              codes,
 		Hint:               hint,
 		Reasons:            cleanReasons,
 		RecommendedFlags:   recFlags,
 		ForgeOffloadStatus: forgeStatus,
-		PauseNewLaunches:   snap.Tier == ResourceTierSevere,
+		PauseNewLaunches:   composed.tier == ResourceTierSevere,
 	}
 	s.status = status
 	s.dirs = dirs
@@ -809,6 +958,7 @@ func (s *HostResourceSteward) Observe(sample HostResourceSample) HostResourceSta
 		s.lastObservedMS = sample.SampledAtUnixMS
 	}
 	obs := s.gov.Observe(snap)
+	s.localDisk = assessLocalDisk(slices.Clone(obs.Readings), obs.Reasons)
 	sampleCopy := cloneSample(sample, obs.Missing)
 	cleanReasons := sanitizeDirectiveReasons(obs.Reasons)
 	directives, codes, hint, recFlags := directivesForTier(obs.Tier, obs.Cause, cleanReasons, forgeStatus)
@@ -852,38 +1002,35 @@ func (s *HostResourceSteward) Status() HostResourceStatusResult {
 			Directives: []HostResourceDirective{},
 		}
 	}
-	s.mu.RLock()
-	st := s.status
-	mg := s.memguard
-	s.mu.RUnlock()
-	out := cloneStatusResult(st)
+	var (
+		st          HostResourceStatusResult
+		mg          func() MemguardStatus
+		composed    composedTierState
+		hasLiveTier bool
+	)
 	if ts, ok := s.liveMemguardTier(); ok {
+		s.mu.Lock()
+		st = s.status
+		mg = s.memguard
+		composed = s.composeLiveMemguardLocked(ts)
+		s.mu.Unlock()
+		hasLiveTier = true
+	} else {
+		s.mu.RLock()
+		st = s.status
+		mg = s.memguard
+		s.mu.RUnlock()
+	}
+	out := cloneStatusResult(st)
+	if hasLiveTier {
 		forgeStatus := s.readForgeOffloadStatus(s.now())
-		if ts.SchemaErr != "" {
-			reasons := []string{"memguard_schema_error: " + ts.SchemaErr}
-			dirs, _, _, _ := directivesForTier(ResourceTierSevere, EscalationCauseSensorUnavailable, reasons, forgeStatus)
-			out.Tier = ResourceTierSevere
-			out.RawTier = ResourceTierSevere
-			out.Cause = EscalationCauseSensorUnavailable
-			out.Reasons = reasons
-			out.Directives = dirs
-		} else {
-			rawTier := ts.RawTier
-			if rawTier == "" {
-				rawTier = ts.Tier
-			}
-			cause := EscalationCauseNone
-			if ts.Tier != ResourceTierClear {
-				cause = EscalationCausePressure
-			}
-			reasons := slices.Clone(ts.Reasons)
-			dirs, _, _, _ := directivesForTier(ts.Tier, cause, reasons, forgeStatus)
-			out.Tier = ts.Tier
-			out.RawTier = rawTier
-			out.Cause = cause
-			out.Reasons = reasons
-			out.Directives = dirs
-		}
+		cleanReasons := sanitizeDirectiveReasons(composed.reasons)
+		dirs, _, _, _ := directivesForTier(composed.tier, composed.cause, cleanReasons, forgeStatus)
+		out.Tier = composed.tier
+		out.RawTier = composed.rawTier
+		out.Cause = composed.cause
+		out.Reasons = composed.reasons
+		out.Directives = dirs
 	}
 	if mg != nil {
 		status := mg()
@@ -902,29 +1049,22 @@ func (s *HostResourceSteward) Directives() HostResourceDirectivesResult {
 		}
 	}
 	if ts, ok := s.liveMemguardTier(); ok {
-		tier := ts.Tier
-		cause := EscalationCauseNone
-		reasons := slices.Clone(ts.Reasons)
-		if ts.SchemaErr != "" {
-			tier = ResourceTierSevere
-			cause = EscalationCauseSensorUnavailable
-			reasons = []string{"memguard_schema_error: " + ts.SchemaErr}
-		} else if tier != ResourceTierClear {
-			cause = EscalationCausePressure
-		}
+		s.mu.Lock()
+		composed := s.composeLiveMemguardLocked(ts)
+		s.mu.Unlock()
 		forgeStatus := s.readForgeOffloadStatus(s.now())
-		cleanReasons := sanitizeDirectiveReasons(reasons)
-		dirs, codes, hint, recFlags := directivesForTier(tier, cause, cleanReasons, forgeStatus)
+		cleanReasons := sanitizeDirectiveReasons(composed.reasons)
+		dirs, codes, hint, recFlags := directivesForTier(composed.tier, composed.cause, cleanReasons, forgeStatus)
 		return HostResourceDirectivesResult{
-			Tier:               tier,
-			Cause:              cause,
+			Tier:               composed.tier,
+			Cause:              composed.cause,
 			Directives:         dirs,
 			Codes:              codes,
 			Hint:               hint,
 			Reasons:            cleanReasons,
 			RecommendedFlags:   recFlags,
 			ForgeOffloadStatus: forgeStatus,
-			PauseNewLaunches:   tier == ResourceTierSevere,
+			PauseNewLaunches:   composed.tier == ResourceTierSevere,
 		}
 	}
 	s.mu.RLock()
@@ -933,53 +1073,23 @@ func (s *HostResourceSteward) Directives() HostResourceDirectivesResult {
 	return cloneDirectivesResult(d)
 }
 
-// CheckAdmission returns a retryable E_BUSY error when the steward's current
-// tier is severe, pausing new managed and Mavi session launches until pressure
-// or sensor health recovers.
-func (s *HostResourceSteward) CheckAdmission() *Error {
-	return s.CheckAdmissionFor("")
+func admissionSubjectOrDefault(op AdmissionOperation) string {
+	if op != "" {
+		return admissionOpSubject(op)
+	}
+	return "new session launches"
 }
 
-// CheckAdmissionFor returns a retryable E_BUSY error tailored to op when the
-// steward's current tier is severe, using the structured EscalationCause from
-// hosttelemetry.Observation to distinguish sensor-unavailable escalations from
-// real resource pressure.
-func (s *HostResourceSteward) CheckAdmissionFor(op AdmissionOperation) *Error {
-	if s == nil || s.inactive {
-		return nil
-	}
-	if ts, ok := s.liveMemguardTier(); ok {
-		if ts.SchemaErr != "" {
-			return &Error{
-				Code:      ErrBusy,
-				Message:   fmt.Sprintf("memguard IPC contract error (%s); new session launches are paused until memguard and Manvi versions match", ts.SchemaErr),
-				Retryable: true,
-			}
-		}
-		if ts.Tier != ResourceTierSevere {
-			return nil
-		}
-		msg := "host resource pressure is severe; new session launches are paused until pressure clears"
-		if len(ts.Reasons) > 0 {
-			msg = fmt.Sprintf("%s (%s)", msg, strings.Join(ts.Reasons, "; "))
-		}
+func buildHostAdmissionError(op AdmissionOperation, cause EscalationCause, reasons []string, schemaErr string) *Error {
+	subject := admissionSubjectOrDefault(op)
+	if schemaErr != "" {
 		return &Error{
-			Code:      ErrBusy,
-			Message:   msg,
-			Retryable: true,
+			Code:         ErrBusy,
+			Message:      fmt.Sprintf("memguard IPC contract error (%s); %s are paused until memguard and Manvi versions match", schemaErr, subject),
+			Retryable:    true,
+			Reason:       ReasonHostPressureSevere,
+			RetryAfterMs: retryAfterPressureMs,
 		}
-	}
-	s.mu.RLock()
-	tier := s.status.Tier
-	cause := s.status.Cause
-	reasons := slices.Clone(s.status.Reasons)
-	s.mu.RUnlock()
-	if tier != ResourceTierSevere {
-		return nil
-	}
-	subject := "new session launches"
-	if op != "" {
-		subject = admissionOpSubject(op)
 	}
 	var msg string
 	switch cause {
@@ -1000,6 +1110,41 @@ func (s *HostResourceSteward) CheckAdmissionFor(op AdmissionOperation) *Error {
 		Reason:       ReasonHostPressureSevere,
 		RetryAfterMs: retryAfterPressureMs,
 	}
+}
+
+// CheckAdmission returns a retryable E_BUSY error when the steward's current
+// tier is severe, pausing new managed and Mavi session launches until pressure
+// or sensor health recovers.
+func (s *HostResourceSteward) CheckAdmission() *Error {
+	return s.CheckAdmissionFor("")
+}
+
+// CheckAdmissionFor returns a retryable E_BUSY error tailored to op when the
+// steward's current tier is severe, using the structured EscalationCause from
+// hosttelemetry.Observation to distinguish sensor-unavailable escalations from
+// real resource pressure.
+func (s *HostResourceSteward) CheckAdmissionFor(op AdmissionOperation) *Error {
+	if s == nil || s.inactive {
+		return nil
+	}
+	if ts, ok := s.liveMemguardTier(); ok {
+		s.mu.Lock()
+		composed := s.composeLiveMemguardLocked(ts)
+		s.mu.Unlock()
+		if composed.tier != ResourceTierSevere {
+			return nil
+		}
+		return buildHostAdmissionError(op, composed.cause, composed.reasons, ts.SchemaErr)
+	}
+	s.mu.RLock()
+	tier := s.status.Tier
+	cause := s.status.Cause
+	reasons := slices.Clone(s.status.Reasons)
+	s.mu.RUnlock()
+	if tier != ResourceTierSevere {
+		return nil
+	}
+	return buildHostAdmissionError(op, cause, reasons, "")
 }
 
 func float64Ptr(v float64) *float64 {
