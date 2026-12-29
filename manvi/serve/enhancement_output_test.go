@@ -14,12 +14,22 @@ import (
 )
 
 type enhancementTestProvider struct {
-	name   string
-	cap    llm.Capability
-	stream func(context.Context, llm.Request) (llm.Stream, error)
+	baseURL string
+	name    string
+	cap     llm.Capability
+	stream  func(context.Context, llm.Request) (llm.Stream, error)
 }
 
 func (p *enhancementTestProvider) Name() string { return p.name }
+
+// BaseURL is where a "local" test provider says it sends: loopback unless a
+// test names another address.
+func (p *enhancementTestProvider) BaseURL() string {
+	if p.baseURL != "" {
+		return p.baseURL
+	}
+	return "http://127.0.0.1:1/v1"
+}
 func (p *enhancementTestProvider) Capability(model string) (llm.Capability, bool) {
 	return p.cap, model == p.cap.Model
 }

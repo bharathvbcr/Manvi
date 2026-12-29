@@ -3,15 +3,18 @@ package ui
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
@@ -184,5 +187,103 @@ func TestValidateImagesAndWorkspaceLoading(t *testing.T) {
 	}
 	if _, err := LoadWorkspaceImage(root, "../etc/passwd"); err == nil {
 		t.Fatal("expected traversal path to be refused")
+	}
+}
+
+func TestLoadWorkspaceImageAndLoadImageFileSecurityGuards(t *testing.T) {
+	pngBytes := makeTestPNG(t, 8, 8)
+	root := t.TempDir()
+	outside := t.TempDir()
+
+	inWorkspace := filepath.Join(root, "nested", "ok.png")
+	if err := os.MkdirAll(filepath.Dir(inWorkspace), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(inWorkspace, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	outsideImg := filepath.Join(outside, "secret.png")
+	if err := os.WriteFile(outsideImg, pngBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid nested workspace image loads via treefile.
+	att, err := LoadWorkspaceImage(root, "nested/ok.png#anchor")
+	if err != nil {
+		t.Fatalf("LoadWorkspaceImage(nested/ok.png#anchor): %v", err)
+	}
+	if att.Source != "nested/ok.png" || att.Width != 8 || att.Height != 8 {
+		t.Fatalf("unexpected attachment: %+v", att)
+	}
+
+	// LoadImageFile still permits regular local files outside the workspace (for /attach).
+	if _, err := LoadImageFile(outsideImg); err != nil {
+		t.Fatalf("LoadImageFile(outsideImg): %v", err)
+	}
+
+	// UNC, mixed-slash, Win32 device, NT namespace, and four-slash file://
+	// targets are rejected lexically by both LoadImageFile and
+	// LoadWorkspaceImage, as are reserved DOS device names on Windows.
+	hazardous := []string{
+		"//attacker.example/share/img.png",
+		`\\attacker.example\share\img.png`,
+		`/\attacker.example/share/img.png`,
+		`\/attacker.example\share\img.png`,
+		`\\?\UNC\attacker.example\share\img.png`,
+		`\\.\pipe\img.png`,
+		`\??\C:\img.png`,
+		"file:////attacker.example/share/img.png",
+		"file://localhost//attacker.example/share/img.png",
+	}
+	deviceNamed := []string{"CON.png", "nested/NUL.png"}
+	if runtime.GOOS == "windows" {
+		hazardous = append(hazardous, deviceNamed...)
+	} else {
+		for _, name := range deviceNamed {
+			full := filepath.Join(root, filepath.FromSlash(name))
+			if err := os.WriteFile(full, pngBytes, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadImageFile(full); err != nil {
+				t.Errorf("LoadImageFile(%q): %v", full, err)
+			}
+			if _, rel, err := ResolveWorkspaceImage(root, name); err != nil || rel != name {
+				t.Errorf("ResolveWorkspaceImage(%q) = %q, %v", name, rel, err)
+			}
+			if att, err := LoadWorkspaceImage(root, name); err != nil || att.Source != name || att.Width != 8 {
+				t.Errorf("LoadWorkspaceImage(%q) = %q, %d wide, %v", name, att.Source, att.Width, err)
+			}
+		}
+	}
+	for _, bad := range hazardous {
+		if _, err := LoadImageFile(bad); err == nil {
+			t.Errorf("LoadImageFile(%q) succeeded, want refusal", bad)
+		}
+		if _, _, err := ResolveWorkspaceImage(root, bad); err == nil {
+			t.Errorf("ResolveWorkspaceImage(%q) succeeded, want refusal", bad)
+		}
+		if _, err := LoadWorkspaceImage(root, bad); err == nil {
+			t.Errorf("LoadWorkspaceImage(%q) succeeded, want refusal", bad)
+		}
+	}
+
+	// Symlink escape, in-workspace symlink, symlinked directory, and hardlink trap
+	// are all refused by treefile (*os.Root) with treefile.ErrRefused.
+	if err := os.Symlink(outsideImg, filepath.Join(root, "escape.png")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(inWorkspace, filepath.Join(root, "inlink.png")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escapedir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(outsideImg, filepath.Join(root, "hardlink.png")); err != nil {
+		t.Fatal(err)
+	}
+	for _, trap := range []string{"escape.png", "inlink.png", "escapedir/secret.png", "hardlink.png"} {
+		if _, err := LoadWorkspaceImage(root, trap); !errors.Is(err, treefile.ErrRefused) {
+			t.Errorf("LoadWorkspaceImage(%q) err = %v, want treefile.ErrRefused", trap, err)
+		}
 	}
 }

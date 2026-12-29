@@ -1,0 +1,13 @@
+# Read by verify.sh's `cargo audit` step for native/ only; crates/ has no
+# exceptions. scripts/verify-gates-cannot-run.test.mjs fails once an entry here
+# is no longer needed.
+[advisories]
+ignore = [
+    # Excepted 2026-12-27. A D-Bus message with an unknown header field makes
+    # zbus stop reading from the connection (denial of service, local, CVSS 5.5).
+    # Fixed only in zbus 6.9.0; atspi 0.30.0, the newest release, requires zbus 5.
+    # desktop-linux opens its connections for each request and gives each request
+    # 10 seconds, so such a message can fail one desktop request, not hang the
+    # broker. Remove this when atspi moves to zbus 6.
+    "RUSTSEC-2026-0724",
+]

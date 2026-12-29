@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Enforced OS-rooted (`*os.Root` via `treefile`) Markdown image reads, zero-I/O lexical `belowAlias` matching, and a shared `winpath.IsUNCOrDevicePath` guard across TUI readers and `/attach` to prevent Windows UNC SMB probes and symlink/hardlink/FIFO escapes."
+}

@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
+	"github.com/bharathvbcr/Manvi/manvi/internal/dcredacttest"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -28,6 +29,7 @@ import (
 // pipeline) the way an MCP server or a plugin would register them.
 func zadvCritic(t *testing.T, posture string, provider llm.Provider, model string, extra ...tools.Tool) (*serveCritic, *tools.Registry) {
 	t.Helper()
+	dcredacttest.Use(t)
 	reg := newTestRegistry(t)
 	if posture != "" {
 		if err := reg.Set(flags.Human, flags.HarnessPosture, posture); err != nil {
@@ -336,6 +338,7 @@ func TestZadv_w24vb_CriticRefusesAWorktreeThatIsNotAGitWorkTree(t *testing.T) {
 // Two judgements on two worktrees at once, many times, each reads its own
 // worktree's file. Run with -race.
 func TestZadv_w24vb_ConcurrentJudgementsOnTwoWorktrees(t *testing.T) {
+	dcredacttest.Use(t)
 	scratch := t.TempDir()
 	t.Chdir(scratch)
 	for _, key := range []string{"MANVI_PROJECT_ROOT", "MANVI_ROOT", "DEVCOUNCIL_ROOT"} {

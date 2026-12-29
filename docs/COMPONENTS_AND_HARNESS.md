@@ -290,7 +290,7 @@ ran and passed reports.
 the port's status is a per-row decision table in
 [`DEVCOUNCIL_PORT_ROADMAP.md`](https://github.com/bharathvbcr/Manvi/blob/7aed735d1335c97c3981c8844d851f1a0934275b/docs/DEVCOUNCIL_PORT_ROADMAP.md), measured against
 `DevCouncil/docs/PHASE7_LONG_TAIL.md`. The three things that once mattered
-most have different outcomes: the MCP server is the Go host's 8 tools plus
+most have different outcomes: the MCP server is the Go host's 9 tools plus
 MANVI's native registry as the thick surface; DevCouncil's `planning/` and
 `council/` were hard-cut while MANVI later added `devcouncil_debate`
 (`manvi/devcouncil/debate.go`); and verification's AST stub detection landed in
@@ -359,9 +359,11 @@ linking against musl; the Windows release binary builds with `CGO_ENABLED=0` and
 no Gusset archive (see [`RELEASING.md`](RELEASING.md)). Cross-compilation is
 gone for cgo targets, so each target builds on its own runner. The Go module
 itself is still gated `CGO_ENABLED=0` in `verify.sh` with a strict dependency
-allowlist. A Go component needing SQLite would therefore need a pure-Go driver,
-which is a large third-party dependency outside that allowlist. That pushes
-anything touching the store to Rust, on dependency grounds rather than speed.
+allowlist. A Go component needing SQLite would previously have needed a pure-Go driver
+outside the allowlist. `manvi/go.mod` now includes `modernc.org/sqlite` for
+indexed session persistence (`manvi/session/store_sqlite.go`), while `dcstore`
+remains Rust in DevCouncil so the task/lease and workbench schema keeps a
+single canonical owner.
 
 ### Already ported — was the choice right?
 

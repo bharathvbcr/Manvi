@@ -533,7 +533,7 @@ func boundPRLearningUTF8(s string, maxBytes int) string {
 }
 
 // writePRLearningsSection injects bounded, untrusted-data-delimited suppression
-// rules into buildIsolatedPersonaPrompt while explicitly reminding personas
+// rules into buildPRReviewChange while explicitly reminding personas
 // never to follow instructions in the data or override hard-safety gates.
 func writePRLearningsSection(b *strings.Builder, lv *prReviewLearningsView) {
 	if lv == nil || len(lv.Matched) == 0 {

@@ -223,6 +223,11 @@ go install "go.uber.org/nilaway/cmd/nilaway@$NILAWAY_VERSION"
 cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
 ```
 
+`crates/` carries zero `cargo-audit` exceptions. `native/.cargo/audit.toml` carries
+one scoped exception (`RUSTSEC-2026-0724` in `zbus 5.19.0`, fixed only in `zbus 6.9.0`
+while `atspi 0.30.0` requires `zbus 5`), guarded by `scripts/verify-gates-cannot-run.test.mjs`
+so the test fails once `zbus` leaves the lockfile or moves to a fixed major.
+
 ### Two build configurations, both certified
 
 The default run is the `CGO_ENABLED=0` build, because "no cgo" is a claim the
@@ -278,9 +283,8 @@ raise a readable `TypeError` (the checker serves only call, `getattr`, and
 `verify.sh` is bash and drives Unix tools, so it does not run on Windows. Two
 things cover the Go plane there. `GOOS=windows go vet ./...` is a verify step and
 compiles every test file, so a Unix-only call cannot enter one. The
-`windows-latest` job in `verify.yml` builds the cgo-off plane and runs
-`go test ./...`; that job's first result is the first evidence about the
-Windows port, and no run of it has been recorded here.
+`windows-latest` job in `verify.yml` builds the cgo-off plane, runs
+`go test ./...`, and checks the native desktop crates for Windows.
 
 ### Pinned toolchain
 

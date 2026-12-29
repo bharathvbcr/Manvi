@@ -1,7 +1,8 @@
 // Package winpath centralizes cross-platform Windows path-alias validation,
 // extended-length path normalization, case-folded path overlap checks, and
-// OS-aware NTFS reparse-point (junction) resolution so every Manvi security
-// boundary enforces the same rules on Windows, macOS, and Linux.
+// OS-aware NTFS reparse-point (junction) resolution for Manvi's security
+// boundaries. Windows path aliases are checked lexically, so a test of them runs
+// on any host; IsUNCOrDevicePath refuses device names on Windows only.
 package winpath
 
 import (
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"unicode"
 	"unicode/utf16"
@@ -250,6 +252,56 @@ func hasWinNamespacePrefix(s string) bool {
 	}
 	if s[1] == '?' && s[2] == '?' {
 		return true
+	}
+	return false
+}
+
+// IsUNCOrDevicePath reports whether p is a Windows UNC share path (including
+// forward-slash, backslash, and mixed-slash prefixes such as //host/share,
+// \\host\share, /\host/share, \/host/share), a Win32 device or extended-length
+// namespace path (\\.\, \\?\, //./, //?/), an NT object manager path (\??\,
+// /??/) or contains a NUL byte. On Windows it also reports a reserved DOS device
+// name component (CON, PRN, AUX, NUL, COM0-COM9, LPT0-LPT9, etc.). Elsewhere
+// those are ordinary names, so that a folder such as src/aux opens.
+//
+// The check is purely lexical, so TUI and workspace path boundaries can reject
+// hazardous paths before any filesystem I/O. Only the device names depend on
+// the host.
+func IsUNCOrDevicePath(p string) bool {
+	return isUNCOrDevicePath(p, runtime.GOOS == "windows")
+}
+
+// isUNCOrDevicePath is IsUNCOrDevicePath with the host's rule for device names
+// supplied, so that both rules are tested on every host.
+func isUNCOrDevicePath(p string, deviceNames bool) bool {
+	if strings.ContainsRune(p, 0) {
+		return true
+	}
+	s := strings.TrimSpace(p)
+	if s == "" {
+		return false
+	}
+	if hasWinNamespacePrefix(s) {
+		return true
+	}
+	if len(s) >= 2 && isPathSep(s[0]) && isPathSep(s[1]) {
+		return true
+	}
+	if !deviceNames {
+		return false
+	}
+	normalized := strings.ReplaceAll(s, `\`, "/")
+	parts := strings.Split(normalized, "/")
+	for i, part := range parts {
+		if part == "" || part == "." || part == ".." {
+			continue
+		}
+		if i == 0 && len(parts) > 1 && IsDrivePrefix(part) {
+			continue
+		}
+		if IsReservedDeviceName(part) {
+			return true
+		}
 	}
 	return false
 }

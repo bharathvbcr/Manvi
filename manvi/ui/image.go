@@ -13,8 +13,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 )
 
@@ -154,11 +157,15 @@ func ImageAttachmentFromBlock(b llm.ImageBlock, alt, source string) ImageAttachm
 }
 
 // LoadImageFile reads and validates a regular local image file from disk.
-// Directories, devices, sockets, and oversized or non-image files are refused.
+// Directories, devices, sockets, UNC/namespace paths, URLs, and oversized or
+// non-image files are refused.
 func LoadImageFile(path string) (ImageAttachment, error) {
 	cleanPath := strings.TrimSpace(path)
 	if cleanPath == "" {
 		return ImageAttachment{}, errors.New("image path is empty")
+	}
+	if winpath.IsUNCOrDevicePath(cleanPath) || hasNonLocalImageScheme(cleanPath) {
+		return ImageAttachment{}, fmt.Errorf("%s: UNC, device, and URL paths are not allowed", cleanPath)
 	}
 	info, err := os.Stat(cleanPath)
 	if err != nil {
@@ -202,34 +209,81 @@ func LoadImageFile(path string) (ImageAttachment, error) {
 }
 
 // LoadWorkspaceImage loads a markdown image target only if it points to a
-// verified regular image file inside workspaceRoot; see ResolveWorkspaceImage.
+// verified regular, single-link image file inside workspaceRoot. All workspace
+// reads go through treefile (*os.Root) handles without filepath.EvalSymlinks or
+// raw os.Open calls on untrusted targets.
 func LoadWorkspaceImage(workspaceRoot, rawTarget string) (ImageAttachment, error) {
-	path, source, err := ResolveWorkspaceImage(workspaceRoot, rawTarget)
+	_, rel, err := ResolveWorkspaceImage(workspaceRoot, rawTarget)
 	if err != nil {
 		return ImageAttachment{}, err
 	}
-	att, err := LoadImageFile(path)
+	parent, leaf, err := OpenWorkspaceImageDir(workspaceRoot, rel)
 	if err != nil {
 		return ImageAttachment{}, err
 	}
-	att.Source = source
-	return att, nil
+	defer func() { _ = parent.Close() }()
+
+	return ReadWorkspaceImage(parent, leaf, rel)
 }
 
-// ResolveWorkspaceImage finds the file a markdown image target names, with its
-// links followed, and its path from workspaceRoot. Remote URLs (http, https,
-// data, etc.), parent traversal, and symlinks escaping workspaceRoot are
-// refused without any network I/O. The file is not read.
+// OpenWorkspaceImageDir opens the OS-rooted directory handle containing rel
+// (a canonical slash-separated workspace-relative path returned by
+// ResolveWorkspaceImage) and returns the handle alongside the leaf filename.
+func OpenWorkspaceImageDir(workspaceRoot, rel string) (*os.Root, string, error) {
+	relNative := filepath.FromSlash(rel)
+	dir := filepath.Dir(relNative)
+	leaf := filepath.Base(relNative)
+	if dir == "." {
+		root, err := treefile.Open(workspaceRoot)
+		return root, leaf, err
+	}
+	root, err := treefile.OpenDir(workspaceRoot, dir, 0)
+	return root, leaf, err
+}
+
+// ReadWorkspaceImage reads and validates a regular, single-link image file
+// through an already-opened OS-rooted directory handle.
+func ReadWorkspaceImage(parent *os.Root, leaf, source string) (ImageAttachment, error) {
+	data, err := treefile.ReadFile(parent, leaf, treefile.ReadOptions{
+		Limit:      MaxImageBytes,
+		SingleLink: true,
+	})
+	if err != nil {
+		return ImageAttachment{}, err
+	}
+	media, w, h, err := ValidateImageBytes(data)
+	if err != nil {
+		return ImageAttachment{}, fmt.Errorf("%s: %w", source, err)
+	}
+	return ImageAttachment{
+		MediaType: media,
+		Width:     w,
+		Height:    h,
+		ByteSize:  len(data),
+		Source:    source,
+		Data:      data,
+	}, nil
+}
+
+// ResolveWorkspaceImage lexically validates a markdown image target against
+// workspaceRoot without performing any filesystem I/O on rawTarget. Remote
+// URLs (http, https, data, file, etc.), UNC/device/NT namespace paths, parent
+// traversal, and on Windows its unsafe path aliases are refused upfront.
+// Containment against symlinks, hardlinks, FIFOs, and TOCTOU swaps is enforced by
+// treefile (*os.Root) when the returned relative source is opened.
 func ResolveWorkspaceImage(workspaceRoot, rawTarget string) (path, source string, err error) {
 	target := strings.TrimSpace(rawTarget)
-	if target == "" || workspaceRoot == "" {
+	if target == "" || strings.TrimSpace(workspaceRoot) == "" {
 		return "", "", errors.New("empty workspace or target")
 	}
-	lower := strings.ToLower(target)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") ||
-		strings.HasPrefix(lower, "data:") || strings.HasPrefix(lower, "file://") ||
-		strings.Contains(target, "://") {
+	if strings.ContainsRune(target, 0) {
+		return "", "", errors.New("invalid image path")
+	}
+	if hasNonLocalImageScheme(target) {
 		return "", "", errors.New("remote URLs are not fetched")
+	}
+	if winpath.IsUNCOrDevicePath(target) {
+		return "", "", errors.New("UNC and device paths are not allowed")
 	}
 	// Strip optional fragment or query string from local markdown paths.
 	if i := strings.IndexAny(target, "#?"); i >= 0 {
@@ -238,31 +292,49 @@ func ResolveWorkspaceImage(workspaceRoot, rawTarget string) (path, source string
 	if target == "" {
 		return "", "", errors.New("empty path")
 	}
+	if winpath.IsUNCOrDevicePath(target) {
+		return "", "", errors.New("UNC and device paths are not allowed")
+	}
 	absRoot, err := filepath.Abs(workspaceRoot)
 	if err != nil {
 		return "", "", err
 	}
-	evalRoot, err := filepath.EvalSymlinks(absRoot)
+	if filepath.IsAbs(target) {
+		r, relErr := filepath.Rel(absRoot, filepath.Clean(target))
+		if relErr != nil || r == "." || !filepath.IsLocal(r) {
+			return "", "", errors.New("image path escapes workspace root")
+		}
+		target = r
+	}
+	rel, err := cleanImageRel(target)
 	if err != nil {
-		evalRoot = absRoot
-	}
-	candidate := target
-	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(evalRoot, candidate)
-	}
-	absCandidate, err := filepath.Abs(candidate)
-	if err != nil {
-		return "", "", err
-	}
-	evalCandidate, err := filepath.EvalSymlinks(absCandidate)
-	if err != nil {
-		return "", "", err
-	}
-	rel, err := filepath.Rel(evalRoot, evalCandidate)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", "", errors.New("image path escapes workspace root")
 	}
-	return evalCandidate, filepath.ToSlash(rel), nil
+	return filepath.Join(absRoot, filepath.FromSlash(rel)), rel, nil
+}
+
+// cleanImageRel is a workspace-relative image path in slash-separated form, or
+// an error when it names the workspace itself or anything outside it. Windows
+// also refuses the names it would read as something else. Other hosts allow any
+// file name, a ':' included.
+func cleanImageRel(p string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return winpath.CleanRelative(p, false)
+	}
+	cleaned := filepath.Clean(p)
+	if cleaned == "." || !filepath.IsLocal(cleaned) {
+		return "", fmt.Errorf("%q is not a file below the workspace", p)
+	}
+	return filepath.ToSlash(cleaned), nil
+}
+
+func hasNonLocalImageScheme(target string) bool {
+	lower := strings.ToLower(strings.TrimSpace(target))
+	return strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "data:") ||
+		strings.HasPrefix(lower, "file:") ||
+		strings.Contains(lower, "://")
 }
 
 // HasImageExtension reports whether path ends with a supported image extension.
