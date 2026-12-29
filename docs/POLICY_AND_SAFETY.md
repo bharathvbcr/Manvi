@@ -392,6 +392,14 @@ Beyond write and command execution ladders, MANVI enforces fail-closed safety ac
    - Rejects zero-width spaces, joiners, and bidi override controls designed to conceal prompt-injection payloads from human inspection while allowing legitimate multilingual Unicode text.
 6. **Lessons Database Integrity**:
    - Lesson store inputs are validated to prevent markdown headings that mimic internal section markers (`lessons.Heading`), preventing structure forgery during persistence and restore.
+7. **OS-Rooted Workspace Readers & Windows Path Guards (`manvi/internal/winpath`, `manvi/internal/rootedpath`)**:
+   - TUI file and image readers (`/view`, `/attach`, image cache, inspector) enforce OS-rooted workspace handles (`manvi/cmd/manvi/tui.go`, `manvi/ui/image.go`, `manvi/ui/tui/`).
+   - `winpath` checks Windows path aliases and UNC paths lexically cross-platform and refuses Windows reserved DOS device names (`CON`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, etc.) on Windows only (`IsUNCOrDevicePath`), so filenames containing `:` remain readable outside Windows.
+8. **Linux Landlock Non-Root Requirement (`manvi/sandbox/landlock.go`)**:
+   - Where bubblewrap (`bwrap`) cannot run, Linux falls back to Landlock + seccomp-bpf only for ordinary (non-root) users. Running Landlock as root returns `ErrLandlockAsRoot` and refuses the command, because Landlock does not restrict `chmod` or signals; bubblewrap remains available as root.
+9. **Off-Loopback Egress Redaction (`manvi/serve/egress.go`, `manvi/llm/redact`)**:
+   - Every request passing through `redact.Provider` (including pull request review and triage) inspects text behind JSON escapes unconditionally.
+   - Off-loopback calls from `work.verify.task` (verification critic) and automatic `work.tasks.suggest` require `dcredact`; secret-named files are excluded from verification diffs on every model (degraded and named), and tasks holding credential-shaped fields are held back from automatic suggestions.
 
 ---
 

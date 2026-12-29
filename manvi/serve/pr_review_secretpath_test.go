@@ -246,7 +246,7 @@ func TestPRReviewRepoPathAndToolsRefuseWindowsAliasesAndDrivePaths(t *testing.T)
 		matches: []dcgrep.Match{{Path: "pkg/foo.go", LineNumber: 1, Line: "package pkg"}},
 	}
 	devmapClient := &countingPRReviewDevmapClient{}
-	reg, err := buildPRReviewToolRegistry(bus.New(), "", "", grepClient, devmapClient, &dcredact.Scrubber{}, nil)
+	reg, err := buildPRReviewToolRegistry(bus.New(), prReviewToolDeps{grep: grepClient, devmap: devmapClient, dcScrubber: &dcredact.Scrubber{}, allowance: maxPRReviewToolBytes})
 	if err != nil {
 		t.Fatalf("buildPRReviewToolRegistry: %v", err)
 	}

@@ -8,10 +8,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"regexp"
 	"slices"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
@@ -43,12 +41,12 @@ const enhancementConstraintCap = 300
 // Generation and validation use the same extraction rule. The model does not
 // have to guess whether a constraint protects one sentence or the entire line.
 func preservationForText(original string) (enhancementPreservation, error) {
-	rules := enhancementPreservation{Literals: protectedEnhancementText().FindAllString(original, 513)}
+	rules := enhancementPreservation{Literals: protectedEnhancementText.get().FindAllString(original, 513)}
 	if len(rules.Literals) > 512 {
 		return rules, errors.New("task has too many protected literals for automatic enhancement")
 	}
 	for _, sentence := range enhancementSentences(original) {
-		if !constrainedEnhancementText().MatchString(sentence) {
+		if !constrainedEnhancementText.get().MatchString(sentence) {
 			continue
 		}
 		if len(rules.ConstraintLines) == 512 {
@@ -106,7 +104,7 @@ func literalsForField(field string, literals []string) []string {
 	}
 	kept := make([]string, 0, len(literals))
 	for _, literal := range literals {
-		if enhancementURLLiteral().MatchString(literal) || enhancementPathLiteral().MatchString(literal) {
+		if enhancementURLLiteral.get().MatchString(literal) || enhancementPathLiteral.get().MatchString(literal) {
 			continue
 		}
 		kept = append(kept, literal)
@@ -220,7 +218,8 @@ func sourceFields(source json.RawMessage) ([]sourceField, error) {
 }
 
 // redactionMarker is the placeholder a pattern writes, naming what it matched.
-var redactionMarker = regexp.MustCompile(`\[REDACTED:([a-z0-9-]+)\]`)
+// Compiled on first use, because every manvi command would pay for it at start.
+var redactionMarker = lazyRegexp{expr: `\[REDACTED:([a-z0-9-]+)\]`}
 
 // matchKind names what redaction found in text, from the marker the built-in
 // patterns write for it, or the one added to cleaned. It never carries any of
@@ -231,7 +230,7 @@ func matchKind(text, cleaned string) string {
 		byPatterns = ""
 	}
 	for _, redacted := range []string{byPatterns, cleaned} {
-		for _, m := range redactionMarker.FindAllStringSubmatch(redacted, -1) {
+		for _, m := range redactionMarker.get().FindAllStringSubmatch(redacted, -1) {
 			if strings.Count(redacted, m[0]) > strings.Count(text, m[0]) {
 				return m[1]
 			}
@@ -614,18 +613,10 @@ func enhancementObject(raw []byte, maxBytes int, allowed ...string) (map[string]
 // everyday prose like and/or or 10/12 is not treated as a filesystem path.
 const enhancementPathPattern = `\b[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){2,}\b|\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]*\.[A-Za-z0-9]+\b`
 
-var enhancementPathLiteral = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`(?s)` + enhancementPathPattern)
-})
-var enhancementURLLiteral = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`(?s)https?://[^\s<>()]+`)
-})
-var protectedEnhancementText = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`(?s)` + "```.*?```|`[^`]+`|\"[^\"\\n]+\"|https?://[^\\s<>()]+|\\b[A-Z]+[A-Z0-9_]*[0-9][A-Z0-9_]*\\b|#[0-9]+\\b|" + enhancementPathPattern)
-})
-var constrainedEnhancementText = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`(?i)\b(must|never|only|do not|don't|without)\b`)
-})
+var enhancementPathLiteral = lazyRegexp{expr: `(?s)` + enhancementPathPattern}
+var enhancementURLLiteral = lazyRegexp{expr: `(?s)https?://[^\s<>()]+`}
+var protectedEnhancementText = lazyRegexp{expr: `(?s)` + "```.*?```|`[^`]+`|\"[^\"\\n]+\"|https?://[^\\s<>()]+|\\b[A-Z]+[A-Z0-9_]*[0-9][A-Z0-9_]*\\b|#[0-9]+\\b|" + enhancementPathPattern}
+var constrainedEnhancementText = lazyRegexp{expr: `(?i)\b(must|never|only|do not|don't|without)\b`}
 
 func decodeEnhancement(raw []byte, record enhancementRecord) (enhancementProposal, error) {
 	result := enhancementProposal{}

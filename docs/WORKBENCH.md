@@ -1875,7 +1875,7 @@ The 100,000-task run is from 2026-10-13, `-benchtime=20x -count=1`, invoked as:
 go test -C manvi -run '^$' -bench '^BenchmarkWorkbenchProfileStress$' -benchtime=20x -count=1 -timeout=90m -v github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store
 ```
 
-`manvi/go.mod` replaces that package with the live DevCouncil tree. Seed 8m28.6s. Fixture check: `latest_sequence` 100,110. Each printed sample is 20 iterations. The result names end in `-18` (GOMAXPROCS). Other local processes were up during the run.
+`manvi/go.mod` requires that package at the pinned DevCouncil commit (use a local `go.work` file to run against a live DevCouncil tree). Seed 8m28.6s. Fixture check: `latest_sequence` 100,110. Each printed sample is 20 iterations. The result names end in `-18` (GOMAXPROCS). Other local processes were up during the run.
 
 | Case | ns/op | Mean ms | p95 ms |
 |---|---:|---:|---:|
