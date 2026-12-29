@@ -109,21 +109,16 @@ type Selector struct {
 	AncestorName string                 `json:"ancestor_name,omitempty"`
 }
 type Session struct {
-	ID           string   `json:"session_id"`
-	RunID        string   `json:"run_id"`
-	Epoch        uint64   `json:"epoch"`
-	Window       Window   `json:"window"`
-	Capabilities []string `json:"capabilities,omitempty"`
+	ID          string `json:"session_id"`
+	RunID       string `json:"run_id"`
+	Epoch       uint64 `json:"epoch"`
+	Window      Window `json:"window"`
+	ScreenDelta bool   `json:"-"`
 }
 
 // HasCapability reports whether the broker negotiated capability cap for s.
 func (s Session) HasCapability(cap string) bool {
-	for _, c := range s.Capabilities {
-		if c == cap {
-			return true
-		}
-	}
-	return false
+	return cap == CapabilityScreenDelta && s.ScreenDelta
 }
 
 type Action struct {
@@ -571,10 +566,25 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 	if err != nil {
 		return s, err
 	}
-	if err := json.Unmarshal(raw, &s); err != nil {
+	var reply struct {
+		ID           string   `json:"session_id"`
+		Epoch        uint64   `json:"epoch"`
+		Window       Window   `json:"window"`
+		Capabilities []string `json:"capabilities,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &reply); err != nil {
 		return s, err
 	}
+	s.ID = reply.ID
+	s.Epoch = reply.Epoch
+	s.Window = reply.Window
 	s.RunID = runID
+	for _, capName := range reply.Capabilities {
+		if capName == CapabilityScreenDelta {
+			s.ScreenDelta = true
+			break
+		}
+	}
 	if s.ID == "" || s.Epoch == 0 || s.Window.PID != pid {
 		return s, errors.New("invalid native attachment identity")
 	}
