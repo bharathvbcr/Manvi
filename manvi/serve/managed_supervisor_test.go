@@ -338,7 +338,7 @@ func TestMaviSessionSupervisorAndInlineApproval(t *testing.T) {
 	)
 	scripted.blockOnEnd = true
 
-	runner, err := NewManagedRunner(client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+	runner, err := NewManagedRunner(t.Context(), client, func(context.Context, codingagent.Options) (ManagedSession, error) {
 		return scripted, nil
 	}, func(err error) string { return err.Error() })
 	if err != nil {
@@ -405,7 +405,7 @@ func TestMaviSessionSupervisorAndInlineApproval(t *testing.T) {
 func TestHelloAdvertisesManagedCapabilities(t *testing.T) {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	t.Cleanup(client.Close)
-	managed, err := NewManagedRunner(client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+	managed, err := NewManagedRunner(t.Context(), client, func(context.Context, codingagent.Options) (ManagedSession, error) {
 		return nil, errors.New("unused")
 	}, func(err error) string { return err.Error() })
 	if err != nil {

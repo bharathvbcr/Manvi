@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -62,6 +63,55 @@ func awaitSignal(t *testing.T, ch <-chan struct{}, what string) {
 	case <-time.After(20 * time.Second):
 		t.Fatalf("timed out waiting for %s", what)
 	}
+}
+
+// startUntilCriticAsked runs start on a job with a short deadline and returns
+// once the critic has been asked, with the deadline that job got. The checks
+// before the critic spend the same deadline, and a loaded Windows runner has
+// spent all 300ms on them, so the critic was never asked. Only that case is
+// tried again, on a fresh harness with a longer deadline. A job that ends early
+// for any other reason fails the test.
+func startUntilCriticAsked(
+	t *testing.T,
+	configure func(*VerifyDeps),
+	critic func(started chan<- struct{}) func(context.Context, string, int) (string, error),
+	start func(*verifyHarness),
+) (*verifyHarness, time.Duration) {
+	t.Helper()
+	for _, limit := range []time.Duration{300 * time.Millisecond, 1500 * time.Millisecond, 7500 * time.Millisecond} {
+		started := make(chan struct{})
+		h := newVerifyHarness(t, []string{"adds A"}, func(d *VerifyDeps) {
+			if configure != nil {
+				configure(d)
+			}
+			d.Timeout = limit
+		})
+		h.critic.answer = critic(started)
+		h.change()
+		start(h)
+		h.runner.mu.Lock()
+		job := h.runner.jobs["req-1"]
+		h.runner.mu.Unlock()
+		if job != nil { // nil: it has already settled
+			select {
+			case <-started:
+			case <-job.done:
+			}
+		}
+		select {
+		case <-started:
+			return h, limit
+		default:
+		}
+		// Abandoned checks say "context deadline exceeded", stopped ones "timed out".
+		record := h.wait("t", "req-1")
+		if why := strings.Join(record.Degraded, "\n"); !strings.Contains(why, "timed out") && !strings.Contains(why, context.DeadlineExceeded.Error()) {
+			t.Fatalf("the job ended before the critic was asked, and not at its deadline: %+v", record)
+		}
+		t.Logf("the job spent its %s deadline before the critic was asked", limit)
+	}
+	t.Fatal("the critic was never asked, however long the deadline")
+	return nil, 0
 }
 
 // Criterion 8: the failing-before test. A verification whose critic blocks
@@ -162,15 +212,11 @@ func TestAVerificationLeaseIsReleasedWhateverEndsTheJob(t *testing.T) {
 
 func TestAVerificationLeaseIsReleasedWhenTheJobTimesOut(t *testing.T) {
 	m := runnerWith()
-	started := make(chan struct{})
-	h := newVerifyHarness(t, []string{"adds A"}, func(d *VerifyDeps) {
-		leasedVerify(m)(d)
-		d.Timeout = 300 * time.Millisecond
-	})
-	h.critic.answer = blockingCritic(started, make(chan struct{}))
-	h.change()
-	h.start("t", "req-1")
-	awaitSignal(t, started, "the critic to be asked")
+	h, _ := startUntilCriticAsked(t, leasedVerify(m),
+		func(started chan<- struct{}) func(context.Context, string, int) (string, error) {
+			return blockingCritic(started, make(chan struct{}))
+		},
+		func(h *verifyHarness) { h.start("t", "req-1") })
 	h.wait("t", "req-1")
 	waitForFree(t, m, h.repo)
 }

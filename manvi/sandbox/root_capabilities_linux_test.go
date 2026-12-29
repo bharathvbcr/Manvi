@@ -3,6 +3,7 @@
 package sandbox
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,11 +12,15 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
 	rootTestEnv     = "MANVI_TEST_USERNS_ROOT"
 	landlockTestEnv = "MANVI_TEST_LANDLOCK_HELPER"
+	// landlockOutsideEnv names a file the launcher test's command would change.
+	landlockOutsideEnv = "MANVI_TEST_LANDLOCK_OUTSIDE"
 )
 
 // asRoot reports whether the test runs as uid 0. When it does not, asRoot runs
@@ -218,9 +223,9 @@ func TestBwrapStartedByRootWithoutEveryKeptCapability(t *testing.T) {
 	}
 }
 
-// Landlock is the fallback without bwrap. It limits files only, so what else
-// root may do has to be taken away separately.
-func TestLandlockStartedByRootDropsCapabilities(t *testing.T) {
+// Landlock is the fallback without bwrap. It limits files only, so a user who
+// was given capabilities has to lose them separately.
+func TestLandlockDropsAUsersCapabilities(t *testing.T) {
 	if os.Getenv(landlockTestEnv) != "" {
 		err := RunLandlockExec([]string{"--policy", os.Getenv(landlockTestEnv), "--", "/bin/cat", "/proc/self/status"})
 		t.Fatalf("RunLandlockExec returned: %v", err)
@@ -228,18 +233,75 @@ func TestLandlockStartedByRootDropsCapabilities(t *testing.T) {
 	if _, ok := ProbeLandlockABI(); !ok {
 		t.Skip("this kernel has no Landlock")
 	}
-	if !asRoot(t) {
-		return
-	}
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), exe, "-test.run", "^"+t.Name()+"$") //nolint:gosec // G204: this test binary
 	cmd.Env = append(os.Environ(), landlockTestEnv+`={"read_only_paths":["/"],"min_abi":1}`)
+	// An ordinary user of a new user namespace, given three capabilities there.
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 1000, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 1000, HostID: os.Getgid(), Size: 1}},
+		AmbientCaps: []uintptr{unix.CAP_DAC_OVERRIDE, unix.CAP_FOWNER, unix.CAP_KILL},
+	}
 	out, err := cmd.CombinedOutput()
+	if err != nil && len(out) == 0 {
+		t.Skipf("cannot give a user capabilities in a user namespace here: %v", err)
+	}
 	if err != nil {
 		t.Fatalf("%v: %s", err, out)
 	}
-	checkCapabilities(t, string(out), heldRootCapabilities([]string{"CAP_DAC_OVERRIDE"}))
+	checkCapabilities(t, string(out), nil)
+}
+
+// Landlock cannot stop root from changing the mode of a file outside the
+// workspace or signalling another process, so root gets no Landlock sandbox:
+// not from the probe that picks one, and not from the launcher itself.
+func TestLandlockIsRefusedAsRoot(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "outside")
+	if os.Getenv(landlockTestEnv) != "" {
+		err := RunLandlockExec([]string{"--policy", os.Getenv(landlockTestEnv), "--", "/bin/chmod", "0666", os.Getenv(landlockOutsideEnv)})
+		if !errors.Is(err, ErrLandlockAsRoot) {
+			t.Fatalf("RunLandlockExec returned %v, want ErrLandlockAsRoot", err)
+		}
+		return
+	}
+	if _, ok := ProbeLandlockABI(); !ok {
+		t.Skip("this kernel has no Landlock")
+	}
+	if !asRoot(t) {
+		return
+	}
+	origBwrap := bwrapLookup
+	t.Cleanup(func() { bwrapLookup = origBwrap })
+	bwrapLookup = func() (string, error) { return "", errors.New("no bwrap here") }
+
+	probe := ProbeHostContainment(t.Context())
+	if err := probe.Err(); probe.Available() || !errors.Is(err, ErrLandlockAsRoot) || !strings.Contains(err.Error(), "no bwrap here") {
+		t.Errorf("probe = %+v, want none available, naming bwrap's failure and ErrLandlockAsRoot", probe)
+	}
+	for _, mode := range []EgressMode{EgressOpen, EgressDenyAll} {
+		spec := WorkspaceSpec{WorktreeRoot: t.TempDir(), EgressMode: mode}
+		if _, err := WrapExecCommand(t.Context(), spec, []string{"/bin/true"}); !errors.Is(err, ErrLandlockAsRoot) {
+			t.Errorf("%s: WrapExecCommand error = %v, want ErrLandlockAsRoot", mode, err)
+		}
+	}
+
+	if err := os.WriteFile(outside, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), exe, "-test.run", "^"+t.Name()+"$") //nolint:gosec // G204: this test binary
+	cmd.Env = append(os.Environ(), landlockTestEnv+`={"read_only_paths":["/"],"min_abi":1}`, landlockOutsideEnv+"="+outside)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Errorf("launcher: %v: %s", err, out)
+	}
+	if info, err := os.Stat(outside); err != nil || info.Mode().Perm() != 0o600 {
+		t.Errorf("the refused command changed a file outside the workspace: %v, %v", info, err)
+	}
 }

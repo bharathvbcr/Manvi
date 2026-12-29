@@ -33,7 +33,8 @@ func ProbeLauncher(ctx context.Context) error {
 
 // ProbeHostContainment probes Linux containment backends in priority order:
 // bwrap (preferred, supports mount namespaces and pasta allowlist egress),
-// falling back to native Landlock + seccomp-bpf when bwrap is unavailable.
+// falling back to native Landlock + seccomp-bpf when bwrap is unavailable and
+// this process is not root.
 func ProbeHostContainment(ctx context.Context) HostContainmentProbe {
 	path, bwrapErr := probeBwrapLauncher(ctx)
 	if bwrapErr == nil {
@@ -42,17 +43,21 @@ func ProbeHostContainment(ctx context.Context) HostContainmentProbe {
 			LauncherPath: path,
 		}
 	}
+	fallbackErr := ErrLandlockUnsupported
 	if abi, ok := ProbeLandlockABI(); ok && abi >= 1 {
-		return HostContainmentProbe{
-			Backend:     ContainmentBackendLandlock,
-			LandlockABI: abi,
-			PrimaryErr:  bwrapErr,
+		if !runsAsRoot() {
+			return HostContainmentProbe{
+				Backend:     ContainmentBackendLandlock,
+				LandlockABI: abi,
+				PrimaryErr:  bwrapErr,
+			}
 		}
+		fallbackErr = ErrLandlockAsRoot
 	}
 	return HostContainmentProbe{
 		Backend:     ContainmentBackendUnavailable,
 		PrimaryErr:  bwrapErr,
-		FallbackErr: ErrLandlockUnsupported,
+		FallbackErr: fallbackErr,
 	}
 }
 
@@ -72,7 +77,7 @@ func ProbeAllowlistTransport(ctx context.Context) error {
 // for mode. When bwrap works, EgressAllowlist additionally probes pasta. When
 // bwrap is unavailable or blocked by AppArmor/container userns restrictions,
 // EgressOpen and EgressDenyAll fall back to native Linux Landlock + seccomp-bpf
-// if supported by the kernel, while EgressAllowlist fails closed.
+// if supported by the kernel and not running as root, while EgressAllowlist fails closed.
 func ProbeLauncherForEgress(ctx context.Context, mode EgressMode) error {
 	probe := ProbeHostContainment(ctx)
 	switch probe.Backend {

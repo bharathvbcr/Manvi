@@ -25,6 +25,17 @@
   ],
   "skips": [
     {
+      "test": "github.com/bharathvbcr/Manvi/manvi/llm/redact.TestScrubTextLooksBehindJSONEscapesWithDcredact",
+      "os": [
+        "ubuntu-latest",
+        "macos-latest"
+      ],
+      "legs": [
+        "go-test"
+      ],
+      "why": "Opt-in: runs only with MANVI_TEST_DCREDACT naming a real dcredact, which no CI job builds. TestScrubTextLooksBehindJSONEscapes covers the same text with the built-in patterns on every job."
+    },
+    {
       "test": "github.com/bharathvbcr/Manvi/manvi/cmd/manvibench.TestReproduceVerificationGateAblation",
       "os": [
         "ubuntu-latest",

@@ -158,7 +158,7 @@ func TestManagedRunnerEnforcesBudgetAndPropagatesAttenuatedEnv(t *testing.T) {
 
 	key := budgetTestKey()
 	var capturedEnv []string
-	runner, err := NewManagedRunner(client, func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
+	runner, err := NewManagedRunner(t.Context(), client, func(_ context.Context, opts codingagent.Options) (ManagedSession, error) {
 		capturedEnv = append([]string(nil), opts.ExtraEnv...)
 		return &managedTestSession{}, nil
 	}, func(err error) string { return err.Error() })
@@ -374,7 +374,7 @@ func TestBudgetEnvelopeUSDCeilingAttenuationAndRelayAuthorizer(t *testing.T) {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	t.Cleanup(client.Close)
 
-	runner, err := NewManagedRunner(client, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+	runner, err := NewManagedRunner(t.Context(), client, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
 		return &managedTestSession{}, nil
 	}, func(err error) string { return err.Error() })
 	if err != nil {

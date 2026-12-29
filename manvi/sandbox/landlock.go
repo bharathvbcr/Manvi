@@ -24,6 +24,12 @@ func RegisterLandlockLauncher() { launcherRegistered.Store(true) }
 // ErrLandlockUnsupported is returned when the host kernel lacks Landlock LSM support.
 var ErrLandlockUnsupported = errors.New("sandbox: linux landlock LSM is unavailable on this kernel")
 
+// ErrLandlockAsRoot is returned when Landlock would have to contain a command
+// that runs as root. Landlock restricts neither changing a file's mode nor
+// signalling another process, and root owns the host's system files and
+// processes.
+var ErrLandlockAsRoot = errors.New("sandbox: refusing linux landlock as root: the command could still change the mode of root's files outside the workspace and signal root's processes; run as an ordinary user, or install or allow bubblewrap")
+
 // ErrLandlockSecretOverlap is returned when a requested secret/deny-read path
 // lies inside a Landlock-allowed directory and cannot be excluded without a
 // mount namespace.

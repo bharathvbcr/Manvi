@@ -11,6 +11,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/internal/dcredacttest"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
@@ -45,6 +46,7 @@ func criticFixture(t *testing.T, wrote *atomic.Bool) (*serveCritic, *replay.Prov
 // names, so a request's Model says which one the critic was placed on.
 func criticFixtureOn(t *testing.T, wrote *atomic.Bool, tiers agents.TierProfile) (*serveCritic, *replay.Provider) {
 	t.Helper()
+	dcredacttest.Use(t)
 	served := []llm.Capability{}
 	for _, model := range []string{"m", "advisor-model", "claude-opus-5-5"} {
 		served = append(served, llm.Capability{

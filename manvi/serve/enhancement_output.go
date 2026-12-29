@@ -7,14 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"regexp"
+	"maps"
 	"slices"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
+	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
+	"github.com/bharathvbcr/Manvi/manvi/llm/redact"
 )
 
 type enhancementProposal struct {
@@ -40,12 +41,12 @@ const enhancementConstraintCap = 300
 // Generation and validation use the same extraction rule. The model does not
 // have to guess whether a constraint protects one sentence or the entire line.
 func preservationForText(original string) (enhancementPreservation, error) {
-	rules := enhancementPreservation{Literals: protectedEnhancementText().FindAllString(original, 513)}
+	rules := enhancementPreservation{Literals: protectedEnhancementText.get().FindAllString(original, 513)}
 	if len(rules.Literals) > 512 {
 		return rules, errors.New("task has too many protected literals for automatic enhancement")
 	}
 	for _, sentence := range enhancementSentences(original) {
-		if !constrainedEnhancementText().MatchString(sentence) {
+		if !constrainedEnhancementText.get().MatchString(sentence) {
 			continue
 		}
 		if len(rules.ConstraintLines) == 512 {
@@ -103,7 +104,7 @@ func literalsForField(field string, literals []string) []string {
 	}
 	kept := make([]string, 0, len(literals))
 	for _, literal := range literals {
-		if enhancementURLLiteral().MatchString(literal) || enhancementPathLiteral().MatchString(literal) {
+		if enhancementURLLiteral.get().MatchString(literal) || enhancementPathLiteral.get().MatchString(literal) {
 			continue
 		}
 		kept = append(kept, literal)
@@ -167,11 +168,95 @@ func (r *EnhancementRunner) infer(ctx context.Context, record enhancementRecord)
 	if err != nil {
 		return proposal, err
 	}
-	text, err := r.completeText(ctx, record.Provider, record.Model, enhancementSystem, prompt)
+	// Automatic work sends task text with nobody watching, so it is redacted
+	// for a model off this machine. A person starts the manual kind.
+	limits := completionLimits{Redact: record.Automatic}
+	if record.Automatic {
+		if limits.Unchanged, err = sourceFields(record.Source); err != nil {
+			return proposal, err
+		}
+	}
+	done, err := r.complete(ctx, record.Provider, record.Model, enhancementSystem, prompt, limits)
 	if err != nil {
 		return proposal, err
 	}
+	text := done.Text
 	return decodeEnhancement([]byte(text), record)
+}
+
+// errCredentialInTask fails one suggestion. It is not ErrEgressRedaction, so
+// automatic work goes on to the next task.
+var errCredentialInTask = errors.New("the task was not sent to a model off this machine")
+
+// sourceField is one string of a task's source fields, as written.
+type sourceField struct{ name, text string }
+
+// sourceFields are the strings source holds, each with the name it is under.
+func sourceFields(source json.RawMessage) ([]sourceField, error) {
+	var value any
+	if err := json.Unmarshal(source, &value); err != nil {
+		return nil, err
+	}
+	var out []sourceField
+	var walk func(string, any)
+	walk = func(name string, v any) {
+		switch t := v.(type) {
+		case string:
+			out = append(out, sourceField{name, t})
+		case []any:
+			for _, item := range t {
+				walk(name, item)
+			}
+		case map[string]any:
+			for _, key := range slices.Sorted(maps.Keys(t)) {
+				walk(key, t[key])
+			}
+		}
+	}
+	walk("task", value)
+	return out, nil
+}
+
+// redactionMarker is the placeholder a pattern writes, naming what it matched.
+// Compiled on first use, because every manvi command would pay for it at start.
+var redactionMarker = lazyRegexp{expr: `\[REDACTED:([a-z0-9-]+)\]`}
+
+// matchKind names what redaction found in text, from the marker the built-in
+// patterns write for it, or the one added to cleaned. It never carries any of
+// the text.
+func matchKind(text, cleaned string) string {
+	byPatterns, err := dcredact.ScrubFallback(text)
+	if err != nil {
+		byPatterns = ""
+	}
+	for _, redacted := range []string{byPatterns, cleaned} {
+		for _, m := range redactionMarker.get().FindAllStringSubmatch(redacted, -1) {
+			if strings.Count(redacted, m[0]) > strings.Count(text, m[0]) {
+				return m[1]
+			}
+		}
+	}
+	return "one of dcredact's own patterns"
+}
+
+// requireUnchanged refuses a request when redaction would alter any of fields.
+// A provider that redacts nothing is on this machine and is not asked.
+func requireUnchanged(ctx context.Context, provider llm.Provider, fields []sourceField) error {
+	guarded, ok := provider.(*redact.Provider)
+	if !ok {
+		return nil
+	}
+	for _, field := range fields {
+		cleaned, err := guarded.ScrubText(ctx, field.text)
+		if err != nil {
+			return ExplainEgress(err)
+		}
+		if cleaned != field.text {
+			return fmt.Errorf("%w: its %s holds what looks like a credential (kind of match: %s); remove it, or use a model on loopback",
+				errCredentialInTask, field.name, matchKind(field.text, cleaned))
+		}
+	}
+	return nil
 }
 
 // completionLimits tunes the one completion core. The zero value is the
@@ -188,6 +273,11 @@ type completionLimits struct {
 	// no capability entry for, and for a prompt that cannot fit its window.
 	Unavailable func(provider, model string) error
 	OverBudget  func(promptTokens, outputTokens, window int) error
+	// Redact sends the request through the egress guard: see ModelEgress.
+	Redact bool
+	// Unchanged are texts that redaction must leave as they are, or nothing is
+	// sent: an answer written from a redacted task could not replace it.
+	Unchanged []sourceField
 }
 
 // completion is what one bounded provider call settled into.
@@ -273,9 +363,19 @@ func (r *EnhancementRunner) complete(ctx context.Context, providerName, model, s
 	if err := capability.Validate(request); err != nil {
 		return done, err
 	}
+	if limits.Redact {
+		// Task text and no repository, so no root is named.
+		provider, err = r.egress.Guard(ctx, "", provider)
+		if err != nil {
+			return done, err
+		}
+		if err := requireUnchanged(ctx, provider, limits.Unchanged); err != nil {
+			return done, err
+		}
+	}
 	stream, err := provider.Stream(ctx, request)
 	if err != nil {
-		return done, enhancementProviderFailure(err, model)
+		return done, enhancementProviderFailure(ExplainEgress(err), model)
 	}
 	if nilInterface(stream) {
 		return done, errors.New("provider returned no stream")
@@ -513,18 +613,10 @@ func enhancementObject(raw []byte, maxBytes int, allowed ...string) (map[string]
 // everyday prose like and/or or 10/12 is not treated as a filesystem path.
 const enhancementPathPattern = `\b[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+){2,}\b|\b[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]*\.[A-Za-z0-9]+\b`
 
-var enhancementPathLiteral = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`(?s)` + enhancementPathPattern)
-})
-var enhancementURLLiteral = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`(?s)https?://[^\s<>()]+`)
-})
-var protectedEnhancementText = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`(?s)` + "```.*?```|`[^`]+`|\"[^\"\\n]+\"|https?://[^\\s<>()]+|\\b[A-Z]+[A-Z0-9_]*[0-9][A-Z0-9_]*\\b|#[0-9]+\\b|" + enhancementPathPattern)
-})
-var constrainedEnhancementText = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`(?i)\b(must|never|only|do not|don't|without)\b`)
-})
+var enhancementPathLiteral = lazyRegexp{expr: `(?s)` + enhancementPathPattern}
+var enhancementURLLiteral = lazyRegexp{expr: `(?s)https?://[^\s<>()]+`}
+var protectedEnhancementText = lazyRegexp{expr: `(?s)` + "```.*?```|`[^`]+`|\"[^\"\\n]+\"|https?://[^\\s<>()]+|\\b[A-Z]+[A-Z0-9_]*[0-9][A-Z0-9_]*\\b|#[0-9]+\\b|" + enhancementPathPattern}
+var constrainedEnhancementText = lazyRegexp{expr: `(?i)\b(must|never|only|do not|don't|without)\b`}
 
 func decodeEnhancement(raw []byte, record enhancementRecord) (enhancementProposal, error) {
 	result := enhancementProposal{}

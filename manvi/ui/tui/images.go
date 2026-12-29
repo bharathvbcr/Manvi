@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"github.com/bharathvbcr/Manvi/manvi/ui/render"
 )
@@ -20,8 +21,8 @@ const (
 // Reading an image file and decoding it are what drawing one costs. They are
 // variables so that a test can count them.
 var (
-	loadImageFile  = ui.LoadImageFile
-	decodeHalfRows = render.DecodeAndRenderHalfBlock
+	loadWorkspaceImage = ui.ReadWorkspaceImage
+	decodeHalfRows     = render.DecodeAndRenderHalfBlock
 )
 
 // entryImageSpan is a picture among the rows of its attachment, which a native
@@ -223,12 +224,15 @@ func extractLocalMarkdownImages(raw string, th Theme) []localImage {
 	return out
 }
 
-// isRemoteImageURL reports whether url uses a remote or non-local scheme that
-// must never be fetched automatically during markdown rendering.
+// isRemoteImageURL reports whether url uses a remote/non-local scheme or a
+// Windows UNC/device/NT namespace path that must never be fetched or probed
+// automatically during markdown rendering.
 func isRemoteImageURL(url string) bool {
 	u := strings.ToLower(strings.TrimSpace(url))
 	return strings.HasPrefix(u, "http://") ||
 		strings.HasPrefix(u, "https://") ||
 		strings.HasPrefix(u, "data:") ||
-		strings.Contains(u, "://")
+		strings.HasPrefix(u, "file:") ||
+		strings.Contains(u, "://") ||
+		winpath.IsUNCOrDevicePath(url)
 }

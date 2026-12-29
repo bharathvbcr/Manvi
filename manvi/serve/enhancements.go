@@ -37,6 +37,14 @@ type EnhancementRunner struct {
 	closed      bool
 	refines     refineState
 	assist      assistState
+	// egress guards every provider request; see SetEgress.
+	egress ModelEgress
+	// egressFault is why automatic work must pause after a job was held back.
+	egressFault error
+	// automaticRevision is the settings revision the last automatic job started
+	// under; faultRevision is that of the job egressFault came from. A fault is
+	// reported only while those settings stand.
+	automaticRevision, faultRevision int64
 }
 
 type enhancementJob struct {
@@ -88,6 +96,11 @@ func NewEnhancementRunner(client *store.Client, provider EnhancementProvider, fa
 	}
 	return &EnhancementRunner{client: client, provider: provider, failureText: failureText}, nil
 }
+
+// SetEgress says what redacts a request before it goes to a model that is not
+// on this machine. The zero value already requires dcredact, found as
+// work.review.pr finds it, so a host that sets nothing sends nothing unredacted.
+func (r *EnhancementRunner) SetEgress(egress ModelEgress) { r.egress = egress }
 
 func generationID() (string, error) {
 	var id [16]byte
@@ -220,6 +233,12 @@ func (r *EnhancementRunner) run(ctx context.Context, job *enhancementJob, record
 	watchDone := make(chan struct{})
 	go r.watch(watchCtx, job, watchDone)
 	proposal, inferenceErr := r.infer(ctx, record)
+	if ctx.Err() == nil && job.automatic && errors.Is(inferenceErr, ErrEgressRedaction) {
+		// Automatic work stops here rather than failing each queued task in turn.
+		r.mu.Lock()
+		r.egressFault, r.faultRevision = inferenceErr, r.automaticRevision
+		r.mu.Unlock()
+	}
 	if inferenceErr == nil && ctx.Err() != nil {
 		inferenceErr = ctx.Err()
 	}

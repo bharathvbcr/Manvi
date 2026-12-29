@@ -144,6 +144,24 @@ pub fn bounded_text(text: String) -> Result<String> {
     }
 }
 
+/// [`bounded_text`] for an API that hands back UTF-16, such as a Windows
+/// `BSTR`. An unpaired surrogate becomes U+FFFD, so the element is still
+/// reported, and the limit is on the converted text.
+pub fn bounded_utf16_text(units: &[u16]) -> Result<String> {
+    bounded_text(String::from_utf16_lossy(units))
+}
+
+/// Whether the HRESULT of a failed UI Automation lookup means only that there
+/// is no such element. UI Automation answers "no child" and "no sibling" with a
+/// null pointer and a success code, which the `windows` crate turns into an
+/// empty error carrying `S_OK`; `E_POINTER` is accepted as well. Every other
+/// code is a real failure.
+pub fn is_no_element(hresult: i32) -> bool {
+    const S_OK: i32 = 0;
+    const E_POINTER: i32 = 0x8000_4003_u32 as i32;
+    matches!(hresult, S_OK | E_POINTER)
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
 pub struct Bounds {
     pub x: f64,
@@ -648,6 +666,42 @@ mod tests {
         let over = bounded_text("a".repeat(MAX_TEXT_BYTES + 1)).unwrap_err();
         assert_eq!(over.code, "attribute_limit");
         assert_eq!(over.delivery, Delivery::NotSent);
+    }
+    #[test]
+    fn bounded_utf16_text_replaces_unpaired_surrogates_and_keeps_the_limit() {
+        let text: Vec<u16> = "a\u{e9}\u{1f600}\0z".encode_utf16().collect();
+        assert_eq!(bounded_utf16_text(&text).unwrap(), "a\u{e9}\u{1f600}\0z");
+        assert_eq!(bounded_utf16_text(&[]).unwrap(), "");
+        let unpaired = [0x61, 0xD800, 0x62, 0xDC00];
+        assert_eq!(bounded_utf16_text(&unpaired).unwrap(), "a\u{fffd}b\u{fffd}");
+        // The limit counts UTF-8 bytes: each of these units becomes three.
+        let fits = vec![0xD800; MAX_TEXT_BYTES / 3];
+        assert_eq!(
+            bounded_utf16_text(&fits).unwrap().len(),
+            MAX_TEXT_BYTES / 3 * 3
+        );
+        let over = vec![0xD800; MAX_TEXT_BYTES / 3 + 1];
+        assert_eq!(
+            bounded_utf16_text(&over).unwrap_err().code,
+            "attribute_limit"
+        );
+    }
+    #[test]
+    fn only_an_empty_or_null_pointer_result_means_no_element() {
+        assert!(is_no_element(0));
+        assert!(is_no_element(0x8000_4003_u32 as i32));
+        // S_FALSE, E_FAIL, E_ACCESSDENIED, the UI Automation "element not
+        // available" and "timeout" codes, and a disconnected provider.
+        for code in [
+            1,
+            0x8000_4005_u32,
+            0x8007_0005,
+            0x8004_0201,
+            0x8013_1505,
+            0x8001_0108,
+        ] {
+            assert!(!is_no_element(code as i32), "{code:#010x}");
+        }
     }
     fn node(id: &str, name: &str) -> Node {
         Node {

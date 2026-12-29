@@ -27,7 +27,7 @@ import (
 func TestHelloPublishesTheManagedAdapterSetSoAHostNeedNotGuess(t *testing.T) {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	t.Cleanup(client.Close)
-	runner, err := NewManagedRunner(client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+	runner, err := NewManagedRunner(t.Context(), client, func(context.Context, codingagent.Options) (ManagedSession, error) {
 		return nil, context.Canceled
 	}, func(err error) string { return err.Error() })
 	if err != nil {

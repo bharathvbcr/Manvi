@@ -53,22 +53,15 @@ func heldRootCapabilities(names []string) []string {
 	return held
 }
 
-// dropCapabilitiesForLandlock removes every capability from the calling thread
-// but CAP_DAC_OVERRIDE, which root needs to write to another user's checkout
-// and which Landlock still confines to the allowed paths. CAP_CHOWN and
-// CAP_FOWNER go as well: Landlock does not restrict changing a file's owner or
-// mode, so here they would reach every file on the host.
+// dropCapabilitiesForLandlock removes every capability from the calling thread.
+// Root is refused before this, but an ordinary user can have been given some,
+// and Landlock does not restrict what most of them allow: with CAP_FOWNER, for
+// one, the command could change the mode of any file on the host.
 //
-// The caller has set no_new_privs, under which exec cannot give root the
-// dropped ones back.
+// The caller has set no_new_privs, under which exec cannot give them back.
 func dropCapabilitiesForLandlock() error {
-	permitted, err := permittedCapabilities()
-	if err != nil {
-		return err
-	}
-	kept := permitted & (1 << unix.CAP_DAC_OVERRIDE)
 	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
-	data := [2]unix.CapUserData{{Effective: kept, Permitted: kept}}
+	var data [2]unix.CapUserData
 	if err := unix.Capset(&hdr, &data[0]); err != nil {
 		return fmt.Errorf("sandbox: dropping capabilities failed: %w", err)
 	}

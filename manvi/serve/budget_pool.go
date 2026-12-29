@@ -8,6 +8,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 )
 
 const (
@@ -35,9 +37,16 @@ const (
 
 const budgetPoolEvidenceVersion = 1
 
-// budgetPoolStoreTimeout bounds one budget pool call to dc-store. It is a
-// variable so the tests can allow for a slow first start of the store.
+// budgetPoolStoreTimeout bounds one budget pool write to dc-store, which is made
+// under the pool's lock. It is a variable so the tests can allow for a slow
+// first start of the store.
 var budgetPoolStoreTimeout = 5 * time.Second
+
+// budgetPoolStartupTimeout bounds the read that restores the pool when serve
+// starts. It is often the first call to the store, so it pays for starting
+// dcstore and creating or migrating its database: 11 s was seen on a loaded
+// Windows runner. Giving up ends serve, and no lock is held while it waits.
+const budgetPoolStartupTimeout = 30 * time.Second
 
 type budgetPoolRecord struct {
 	V            uint32  `json:"v"`
@@ -159,6 +168,22 @@ func NewBudgetPoolWithStore(ctx context.Context, evStore budgetEvidenceStore) (*
 	return p, nil
 }
 
+// restoreBudgetPool restores the pool through a client of its own. The shared
+// client's Timeout (10 s by default) applies under any longer context, so it
+// would end the read early, and raising it would loosen every other store call.
+// The pool then writes through the shared client.
+func restoreBudgetPool(ctx context.Context, client *store.Client) (*BudgetPool, error) {
+	reader := store.New(client.Binary, client.DB)
+	reader.Timeout = budgetPoolStartupTimeout
+	defer reader.Close()
+	pool, err := NewBudgetPoolWithStore(ctx, reader)
+	if err != nil {
+		return nil, err
+	}
+	pool.store = client
+	return pool, nil
+}
+
 func (p *BudgetPool) hydrate(ctx context.Context) error {
 	if p.store == nil {
 		return nil
@@ -166,7 +191,7 @@ func (p *BudgetPool) hydrate(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	callCtx, cancel := context.WithTimeout(ctx, budgetPoolStoreTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, budgetPoolStartupTimeout)
 	defer cancel()
 	rows, truncated, err := p.store.EvidenceList(callCtx, BudgetPoolEvidenceTaskID)
 	if err != nil {

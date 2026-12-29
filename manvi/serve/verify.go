@@ -87,6 +87,9 @@ const (
 	maxVerifyGitOutput = 8 << 20
 	// maxVerifyDiffPrompt bounds the diff text handed to the critic.
 	maxVerifyDiffPrompt = 32 << 10
+	// maxVerifyDiffRead bounds the diff read before secret files are left out
+	// of it and it is cut to maxVerifyDiffPrompt.
+	maxVerifyDiffRead = 4 << 20
 	// maxVerifyCriterionRunes bounds one criterion's text in a record and prompt.
 	maxVerifyCriterionRunes = 1000
 	// maxVerifyCriteria bounds how many criteria one verification judges.

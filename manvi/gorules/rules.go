@@ -132,3 +132,18 @@ func commandHandlerBackgroundContext(m dsl.Matcher) {
 			!m.File().Name.Matches(`(^|/)main\.go$`)).
 		Report(`context.Background/TODO in cmd/manvi: propagate the caller's ctx (or derive a timeout from it), or add //nolint:gocritic with why cancellation is intentionally detached`)
 }
+
+// tuiNoEvalSymlinksOnTargets prevents Markdown image loaders and TUI file
+// readers in ui and ui/tui from calling filepath.EvalSymlinks on untrusted
+// targets. On Windows, EvalSymlinks probes UNC paths over SMB before workspace
+// containment is checked, and on all platforms string-based symlink resolution
+// introduces TOCTOU races. Validate targets lexically with internal/winpath and
+// open workspace files through internal/treefile (*os.Root) handles instead.
+// trustedtool.go is excluded because it resolves trusted local tool binaries.
+func tuiNoEvalSymlinksOnTargets(m dsl.Matcher) {
+	m.Match(`filepath.EvalSymlinks($*_)`).
+		Where(m.File().PkgPath.Matches(`/ui(/tui)?$`) &&
+			!m.File().Name.Matches(`_test\.go$`) &&
+			!m.File().Name.Matches(`(^|/)trustedtool\.go$`)).
+		Report(`filepath.EvalSymlinks in ui/tui: validate workspace targets lexically with internal/winpath and read through internal/treefile (*os.Root) instead`)
+}

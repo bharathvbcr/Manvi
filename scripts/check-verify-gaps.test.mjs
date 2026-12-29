@@ -124,6 +124,9 @@ test("the macos verdict CI produced is fully expected", () => {
     // Since 2026-12-19: the opt-in verification-gate ablation reproduction,
     // which skips on every runner unless MANVIBENCH_REPRODUCE_ABLATION=1.
     "github.com/bharathvbcr/Manvi/manvi/cmd/manvibench.TestReproduceVerificationGateAblation",
+    // Since 2026-12-27: the opt-in check against a real dcredact, which skips
+    // on every runner unless MANVI_TEST_DCREDACT names one.
+    "github.com/bharathvbcr/Manvi/manvi/llm/redact.TestScrubTextLooksBehindJSONEscapesWithDcredact",
   ];
   const log = [
     "PASS with gates that did not run:",

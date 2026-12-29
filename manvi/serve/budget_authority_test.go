@@ -264,7 +264,7 @@ func TestResolveBudgetKeyConfigDirAndMeteredFailClosed(t *testing.T) {
 	client := storeguard.NewClient(t, testsupport.DCStore(t), filepath.Join(t.TempDir(), "profile.sqlite"))
 	t.Cleanup(client.Close)
 
-	managed, err := NewManagedRunner(client, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+	managed, err := NewManagedRunner(t.Context(), client, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
 		return &managedTestSession{}, nil
 	}, func(err error) string { return err.Error() })
 	if err != nil {
@@ -329,7 +329,7 @@ func TestConcurrentManagedAndVerifyBudgetSerialization(t *testing.T) {
 		deps.Now = func() time.Time { return fixedNow }
 	})
 
-	managed, err := NewManagedRunner(h.client, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+	managed, err := NewManagedRunner(t.Context(), h.client, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
 		return &managedTestSession{}, nil
 	}, func(err error) string { return err.Error() })
 	if err != nil {
@@ -425,7 +425,7 @@ func TestBudgetPoolPersistsAndHydratesAcrossRestarts(t *testing.T) {
 
 	// First process lifecycle: register two groups, exhaust one, partially spend the other, release a third.
 	client1 := storeguard.NewClient(t, dcstoreBin, dbPath)
-	runner1, err := NewManagedRunner(client1, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+	runner1, err := NewManagedRunner(t.Context(), client1, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
 		return &managedTestSession{}, nil
 	}, func(err error) string { return err.Error() })
 	if err != nil {
@@ -462,7 +462,7 @@ func TestBudgetPoolPersistsAndHydratesAcrossRestarts(t *testing.T) {
 	// Simulated restart: brand-new store client + ManagedRunner against the same SQLite DB.
 	client2 := storeguard.NewClient(t, dcstoreBin, dbPath)
 	t.Cleanup(client2.Close)
-	runner2, err := NewManagedRunner(client2, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
+	runner2, err := NewManagedRunner(t.Context(), client2, func(_ context.Context, _ codingagent.Options) (ManagedSession, error) {
 		return &managedTestSession{}, nil
 	}, func(err error) string { return err.Error() })
 	if err != nil {

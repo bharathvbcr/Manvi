@@ -11,7 +11,9 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
+	"github.com/bharathvbcr/Manvi/manvi/internal/dcredacttest"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
 // The sidecar is launched in a scratch directory, and one sidecar verifies many
@@ -50,7 +52,7 @@ func (p *untrackedReader) Stream(_ context.Context, req llm.Request) (llm.Stream
 		p.mu.Unlock()
 		return &scriptedStream{resp: wantToolCall("devcouncil_read_file", `{"path":"untracked.txt"}`)}, nil
 	}
-	want := strings.TrimSpace(strings.TrimPrefix(strings.SplitN(req.Messages[0].Text(), "\n", 2)[0], "EXPECT:"))
+	want := strings.TrimSpace(strings.TrimPrefix(strings.SplitN(strings.TrimPrefix(req.Messages[0].Text(), serve.RedactionNote), "\n", 2)[0], "EXPECT:"))
 	payload := marshalBlocks(req.Messages[len(req.Messages)-1].Content)
 	p.mu.Lock()
 	p.seen = append(p.seen, payload)
@@ -65,6 +67,7 @@ func (p *untrackedReader) Stream(_ context.Context, req llm.Request) (llm.Stream
 // whose own directory holds neither: each judgement reads its own worktree's
 // untracked file.
 func TestServeCriticReadsTheWorktreeItWasGiven(t *testing.T) {
+	dcredacttest.Use(t)
 	scratch := t.TempDir()
 	t.Chdir(scratch)
 	for _, key := range []string{"MANVI_PROJECT_ROOT", "MANVI_ROOT", "DEVCOUNCIL_ROOT"} {

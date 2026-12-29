@@ -48,10 +48,13 @@ func TestProbeHostContainmentLinuxStates(t *testing.T) {
 
 	origBwrap := bwrapLookup
 	origLandlock := landlockABIProbe
+	origRoot := runsAsRoot
 	t.Cleanup(func() {
 		bwrapLookup = origBwrap
 		landlockABIProbe = origLandlock
+		runsAsRoot = origRoot
 	})
+	runsAsRoot = func() bool { return false }
 
 	// 1. bwrap ready.
 	bwrapLookup = func() (string, error) { return okStub, nil }
@@ -71,6 +74,18 @@ func TestProbeHostContainmentLinuxStates(t *testing.T) {
 	if !strings.Contains(probe.PrimaryErr.Error(), "setting up uid map: Permission denied") {
 		t.Fatalf("landlock fallback PrimaryErr = %v, want bwrap stderr detail", probe.PrimaryErr)
 	}
+
+	// As root the same host has no fallback, and a working bwrap still wins.
+	runsAsRoot = func() bool { return true }
+	probe = ProbeHostContainment(t.Context())
+	if probe.Backend != ContainmentBackendUnavailable || !errors.Is(probe.Err(), ErrLandlockAsRoot) {
+		t.Fatalf("root probe = %+v, want unavailable with ErrLandlockAsRoot", probe)
+	}
+	bwrapLookup = func() (string, error) { return okStub, nil }
+	if probe = ProbeHostContainment(t.Context()); probe.Backend != ContainmentBackendBwrap {
+		t.Fatalf("root probe with bwrap = %+v, want backend=bwrap", probe)
+	}
+	bwrapLookup = func() (string, error) { return failStub, nil }
 
 	// 3. Both bwrap and Landlock unavailable.
 	landlockABIProbe = func() (int, bool) { return 0, false }
@@ -92,13 +107,16 @@ func TestWrapCommandAndWrapExecCommandFailClosedWhenBwrapProbeAndLandlockFail(t 
 
 	origBwrap := bwrapLookup
 	origLandlock := landlockABIProbe
+	origRoot := runsAsRoot
 	t.Cleanup(func() {
 		bwrapLookup = origBwrap
 		landlockABIProbe = origLandlock
+		runsAsRoot = origRoot
 	})
 
 	bwrapLookup = func() (string, error) { return failStub, nil }
 	landlockABIProbe = func() (int, bool) { return 0, false }
+	runsAsRoot = func() bool { return false }
 
 	spec := WorkspaceSpec{
 		WorktreeRoot: t.TempDir(),
@@ -126,11 +144,14 @@ func TestProbeLauncherForEgressLandlockFallbackLinux(t *testing.T) {
 	}
 	origBwrap := bwrapLookup
 	origLandlock := landlockABIProbe
+	origRoot := runsAsRoot
 	t.Cleanup(func() {
 		bwrapLookup = origBwrap
 		landlockABIProbe = origLandlock
+		runsAsRoot = origRoot
 	})
 
+	runsAsRoot = func() bool { return false }
 	// Simulate Ubuntu 24.04 AppArmor userns refusal (bwrap fails) + Landlock ABI v3 available.
 	bwrapLookup = func() (string, error) {
 		return "", errors.New("bwrap: setting up uid map: Permission denied")

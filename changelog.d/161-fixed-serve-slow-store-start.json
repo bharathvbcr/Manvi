@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "manvi serve no longer ends at startup when the work store is slow to open. The first read, which can include creating or migrating the database, now has 30 seconds instead of 5, and Ctrl-C ends the wait."
+}

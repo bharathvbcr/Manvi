@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Security, Linux only: where bubblewrap cannot run, Manvi running as root now refuses to sandbox a command instead of falling back to Landlock. Under Landlock such a command could still change the mode of root's files outside the workspace and end other processes. This also applies to root in a container: commands that need the sandbox fail there until bubblewrap works or Manvi runs as an ordinary user. Other users keep the Landlock fallback."
+}

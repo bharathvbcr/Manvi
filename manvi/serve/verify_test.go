@@ -641,15 +641,19 @@ func TestVerifyOrphanedRunningClaimSettlesDegradedWithoutRerunning(t *testing.T)
 }
 
 func TestVerifyJobDeadlineDegradesASlowCriticAndLeavesTheServerResponsive(t *testing.T) {
-	h := newVerifyHarness(t, []string{"adds A"}, func(d *VerifyDeps) { d.Timeout = 300 * time.Millisecond })
-	started := make(chan struct{})
-	h.critic.answer = func(ctx context.Context, _ string, _ int) (string, error) {
-		close(started)
-		<-ctx.Done() // a critic that never answers
-		return "", ctx.Err()
-	}
-	h.change()
-	managed, err := NewManagedRunner(h.client, func(context.Context, codingagent.Options) (ManagedSession, error) {
+	h, _ := startUntilCriticAsked(t, nil,
+		func(started chan<- struct{}) func(context.Context, string, int) (string, error) {
+			return blockingCritic(started, make(chan struct{})) // a critic that never answers
+		},
+		func(h *verifyHarness) { verifyAnswersWhileTheCriticRuns(t, h) })
+	requireDegraded(t, h.wait("t", "req-1"), "timed out")
+}
+
+// verifyAnswersWhileTheCriticRuns starts req-1 over the wire, beside two other
+// requests, and requires the running claim back without waiting for the job.
+func verifyAnswersWhileTheCriticRuns(t *testing.T, h *verifyHarness) {
+	t.Helper()
+	managed, err := NewManagedRunner(t.Context(), h.client, func(context.Context, codingagent.Options) (ManagedSession, error) {
 		return nil, errors.New("no session")
 	}, func(err error) string { return err.Error() })
 	if err != nil {
@@ -677,13 +681,6 @@ func TestVerifyJobDeadlineDegradesASlowCriticAndLeavesTheServerResponsive(t *tes
 	if time.Since(begun) > 5*time.Second {
 		t.Fatalf("answering took %s; the op waited for the critic", time.Since(begun))
 	}
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the critic never started")
-	}
-	record := h.wait("t", "req-1")
-	requireDegraded(t, record, "timed out")
 }
 
 func TestVerifyCloseCancelsAJobAndRecordsIt(t *testing.T) {
