@@ -366,6 +366,8 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) 
 		env:          forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
 		stdoutLimit:  1024 * 1024,
 		combined:     true,
+		keepTail:     true,
+		onOutput:     r.deps.ForgeOffloadOutput,
 		gracefulStop: forgeOffloadGracefulStop,
 	})
 	if res.timedOut {
@@ -387,7 +389,7 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) 
 		return "", 0, false, nil, false, "forge-route local fallback (exit 78): " + detail
 	}
 	output := string(res.stdout)
-	if res.stdoutNote != "" {
+	if res.stdoutNote != "" && !strings.Contains(output, res.stdoutNote) {
 		output = strings.TrimRight(output, "\n") + "\n" + res.stdoutNote + "\n"
 	}
 	return output, res.exitCode, false, nil, true, ""

@@ -86,6 +86,10 @@ type Deps struct {
 	// MANVI_FORGE_OFFLOAD_TIMEOUT and falls back to 45 minutes. Local
 	// non-offloaded commands keep the 5-minute local timeout.
 	ForgeOffloadTimeout time.Duration
+	// ForgeOffloadOutput, when non-nil, receives live combined stdout/stderr
+	// chunks from forge-route as bytes arrive. Write errors from this sink are
+	// ignored so a slow or broken consumer never aborts the offloaded run.
+	ForgeOffloadOutput io.Writer
 	// LeaseBrokerSock overrides the Unix socket path of the Mac host build-slot
 	// lease broker (speaking forge-sched's internal/lease v1 protocol). When
 	// empty, Manvi checks MANVI_LEASE_SOCK then FORGE_MAC_LEASE_SOCK. When
