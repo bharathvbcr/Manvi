@@ -10,7 +10,7 @@ use desktop_core::{
     WorkerRequest, err, now_ms, observe_bracketed, revalidate_visual, same_target, settle_attach,
     validate_state,
 };
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
@@ -986,6 +986,57 @@ fn act(
                 _ => unreachable!(),
             }
         }
+        ActionKind::KeyChord => {
+            if !foreground {
+                return Err(err(
+                    "foreground_mismatch",
+                    "Physical key chord requires the exact target window in the foreground",
+                ));
+            }
+            let key_token = action.key.as_deref().ok_or_else(|| {
+                err(
+                    "invalid_action",
+                    "Key chord requires a normalized key token",
+                )
+            })?;
+            let key = macos_enigo_key(key_token)?;
+            let mut mods = Vec::new();
+            for m in action.modifiers.as_deref().unwrap_or(&[]) {
+                mods.push(macos_enigo_modifier(m)?);
+            }
+            let settings = Settings {
+                open_prompt_to_get_permissions: false,
+                independent_of_keyboard_state: true,
+                ..Settings::default()
+            };
+            let mut input = Enigo::new(&settings)
+                .map_err(|e| DesktopError::new("input_unavailable", e.to_string()))?;
+            input_guard::check(expected_input)?;
+            let mut pressed = Vec::with_capacity(mods.len());
+            let mut failure: Option<DesktopError> = None;
+            for m in mods {
+                if let Err(e) = input.key(m, Direction::Press) {
+                    failure = Some(DesktopError::new("input_failed", e.to_string()).uncertain());
+                    break;
+                }
+                pressed.push(m);
+            }
+            if failure.is_none() {
+                if let Err(e) = input.key(key, Direction::Click) {
+                    failure = Some(DesktopError::new("input_failed", e.to_string()).uncertain());
+                }
+            }
+            for m in pressed.into_iter().rev() {
+                if let Err(e) = input.key(m, Direction::Release)
+                    && failure.is_none()
+                {
+                    failure = Some(DesktopError::new("input_failed", e.to_string()).uncertain());
+                }
+            }
+            if let Some(e) = failure {
+                return Err(e);
+            }
+        }
     }
     Ok(Receipt {
         action_id: action.action_id.clone(),
@@ -1142,6 +1193,58 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 .map_err(|e| DesktopError::new("serialization", e.to_string()))
         }
         _ => Err(err("unknown_operation", "Unknown native helper operation")),
+    }
+}
+
+fn macos_enigo_modifier(token: &str) -> Result<Key> {
+    match token {
+        "ctrl" => Ok(Key::Control),
+        "alt" => Ok(Key::Option),
+        "shift" => Ok(Key::Shift),
+        "meta" => Ok(Key::Meta),
+        _ => Err(err(
+            "invalid_action",
+            "Unsupported key chord modifier token",
+        )),
+    }
+}
+
+fn macos_enigo_key(token: &str) -> Result<Key> {
+    if token.len() == 1 {
+        let ch = token
+            .chars()
+            .next()
+            .ok_or_else(|| err("invalid_action", "Key chord key token is empty"))?;
+        return Ok(Key::Unicode(ch));
+    }
+    match token {
+        "enter" => Ok(Key::Return),
+        "tab" => Ok(Key::Tab),
+        "escape" => Ok(Key::Escape),
+        "space" => Ok(Key::Space),
+        "backspace" => Ok(Key::Backspace),
+        "delete" => Ok(Key::Delete),
+        "up" => Ok(Key::UpArrow),
+        "down" => Ok(Key::DownArrow),
+        "left" => Ok(Key::LeftArrow),
+        "right" => Ok(Key::RightArrow),
+        "home" => Ok(Key::Home),
+        "end" => Ok(Key::End),
+        "page_up" => Ok(Key::PageUp),
+        "page_down" => Ok(Key::PageDown),
+        "f1" => Ok(Key::F1),
+        "f2" => Ok(Key::F2),
+        "f3" => Ok(Key::F3),
+        "f4" => Ok(Key::F4),
+        "f5" => Ok(Key::F5),
+        "f6" => Ok(Key::F6),
+        "f7" => Ok(Key::F7),
+        "f8" => Ok(Key::F8),
+        "f9" => Ok(Key::F9),
+        "f10" => Ok(Key::F10),
+        "f11" => Ok(Key::F11),
+        "f12" => Ok(Key::F12),
+        _ => Err(err("invalid_action", "Unsupported key chord key token")),
     }
 }
 

@@ -28,6 +28,9 @@ func ownedAction(a Action) Action {
 		v := *a.ScrollY
 		a.ScrollY = &v
 	}
+	if len(a.Modifiers) > 0 {
+		a.Modifiers = append([]string(nil), a.Modifiers...)
+	}
 	return a
 }
 

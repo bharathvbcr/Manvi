@@ -1206,6 +1206,16 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				a.Text = &text
 			}
 		}
+		if a.Kind == "key_chord" {
+			if err := workflow.ValidateKeyChord(command.Step.Modifiers, command.Step.Key); err != nil {
+				r.err = err
+				return r
+			}
+			if len(command.Step.Modifiers) > 0 {
+				a.Modifiers = append([]string(nil), command.Step.Modifiers...)
+			}
+			a.Key = command.Step.Key
+		}
 		if a.Effect == "change" {
 			f, ok := opts.Desktop.(Focuser)
 			if !ok {
