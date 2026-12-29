@@ -161,7 +161,7 @@ flowchart TB
         Gate["Policy Gate<br/>Write + Command Ladders"]
         Grants["Grants Ledger"]
         Registry["Flags Registry & Posture Engine"]
-        Providers["Provider Seam<br/>Anthropic · Gemini · xAI · Local"]
+        Providers["Provider Seam<br/>Anthropic · Bedrock · Gemini · Labs · xAI · Local"]
         Tools["59 Native Tools"]
     end
 
@@ -546,7 +546,7 @@ manvi local                # discover running local servers on loopback ports
 manvi use local            # persist local provider for CLI, scripts, and Waylode
 manvi probe local          # certify wire contract with a live tool call
 
-# Cloud API (Anthropic Claude / Gemini / xAI)
+# Cloud API (Anthropic Claude / Amazon Bedrock / Gemini / xAI)
 export ANTHROPIC_API_KEY="sk-ant-..."
 manvi use cloud            # persist cloud provider for CLI, scripts, and Waylode
 ```
@@ -667,7 +667,7 @@ Full specifications live in [`docs/`](docs/README.md):
 
 - **GitHub Topics**: `coding-agent` · `ai-coding-agent` · `local-llm` · `autonomous-agents` · `go` · `rust` · `devcouncil` · `mcp` · `model-context-protocol` · `tui` · `developer-tools` · `ollama` · `vllm` · `lm-studio` · `swe-bench` · `code-generation` · `code-repair` · `cli` · `dual-plane` · `static-analysis`
 - **Supported Local Runners**: Ollama, LM Studio, vLLM, llama.cpp, Jan (automatic loopback discovery via `manvi local`)
-- **Supported Frontier Providers**: Anthropic Claude, Google Gemini, xAI Grok (standardized across the multi-provider seam)
+- **Supported Frontier Providers**: Anthropic Claude, Amazon Bedrock, Google Gemini, Waylode Labs (`waylode-bedrock-proxy`), xAI Grok (standardized across the multi-provider seam)
 - **Protocol Interop**: Model Context Protocol (MCP client & dynamic tool bridges), NDJSON stdio host protocol (`manvi serve`)
 
 ---

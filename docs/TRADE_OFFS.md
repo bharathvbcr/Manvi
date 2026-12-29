@@ -27,7 +27,7 @@ Thus, `dev` is not an escape hatch for exploration (which never needed one). It 
 
 A full source build requires:
 - **Go 1.27.5** (`manvi/go.mod`)
-- **Rust 1.100+** (`rust-version` in `crates/Cargo.toml` and `native/Cargo.toml`; edition 2024 with resolver 3)
+- **Rust 1.100+** (`rust-version` in `crates/Cargo.toml` — edition 2021, resolver 3 — and `native/Cargo.toml` — edition 2024, resolver 3)
 - **A working C compiler** (`cc`): `dc-store` depends on `rusqlite` with the `bundled` feature, compiling SQLite from source rather than linking against whatever dynamic `libsqlite3` the host happens to ship.
 
 ### Cgo in Release Binaries
@@ -53,9 +53,9 @@ Discovery locates binaries automatically:
 1. `MANVI_*_BINARY` environment variables
 2. Release builds: the directory of the `manvi` executable first, then `PATH` (an entry the agent can write, such as one inside the project root or working directory, is skipped). Developer builds: `PATH`, then build artifacts in `crates/target/{release,debug}` above the executable (never the working directory)
 
-Loosening the two-toolchain requirement would mean reimplementing the lease store in Go. However, the invariant it protects is a partial unique index in the SQLite schema (`WHERE status = 'active'`). Having two implementations of that would create two competing owners of a single guarantee—the exact architectural defect the dual-plane split was created to prevent.
+Loosening the two-toolchain requirement would mean reimplementing the lease store in Go. However, the invariant it protects is a partial unique index in the SQLite schema (`WHERE status = 'active'`). Having two implementations of that would create two competing owners of a single guarantee—the exact architectural defect the dual-plane split was created to prevent. (`manvi/go.mod` does include `modernc.org/sqlite` for indexed session persistence in `manvi/session/store_sqlite.go`, which is a separate database and never touches `dcstore`'s task/lease or workbench schema.)
 
-The boundary stays a clean process boundary: stdio, JSON objects, zero cgo.
+The boundary stays a clean process boundary: stdio, JSON objects, zero cgo for DevCouncil components.
 
 ### The Process Is Kept; The Fork Per Call Is Not
 
@@ -80,12 +80,9 @@ The cost being paid was never the process. It was the fork, and that is removabl
 
 ---
 
-## 3. Four Provider Adapters, and a Hosted OpenAI-Compatible Endpoint Is Not a Config Change
+## 3. Six First-Class Provider Adapters — and a Hosted OpenAI-Compatible Endpoint Is Not a Config Change
 
-The provider seam serves four adapters: `anthropic`, `gemini`, `xai`, and
-`local`. There is no OpenAI adapter, no DeepSeek adapter, and no Groq, Together,
-or Cerebras adapter. That is a decision, not a backlog item, and this is the
-size of it.
+The provider seam (`manvi/internal/harnessrun/providers.go`) serves six adapters: `anthropic`, `bedrock` (Amazon Bedrock), `gemini`, `labs` (the `waylode-bedrock-proxy` Unix-socket adapter), `local`, and `xai`. There is no OpenAI adapter, no DeepSeek adapter, and no Groq, Together, or Cerebras adapter. That is a decision, not a backlog item, and this is the size of it.
 
 ### The wire is already here; the credential rule is what stops it
 
