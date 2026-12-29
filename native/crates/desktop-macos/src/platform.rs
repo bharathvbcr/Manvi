@@ -420,6 +420,7 @@ fn focus_window(window: &Window, admission: bool) -> Result<Window> {
                 window_id: Some(window.window_id),
                 focus: false,
                 read_only_targets: vec![],
+                sandbox: None,
             },
             false,
         )?;
@@ -601,6 +602,7 @@ impl LiveSource {
             window_id,
             read_only_targets: vec![],
             focus: false,
+            sandbox: None,
         }
     }
 }
@@ -647,6 +649,7 @@ fn current_window(expected: &Window) -> Result<Window> {
             window_id: Some(expected.window_id),
             read_only_targets: vec![],
             focus: false,
+            sandbox: None,
         },
         false,
     )?;
@@ -726,6 +729,7 @@ fn visual_act(
             window_id: Some(window.window_id),
             focus: false,
             read_only_targets: vec![],
+            sandbox: None,
         },
         true,
     )?;
@@ -773,6 +777,7 @@ fn visual_act(
             window_id: Some(window.window_id),
             focus: false,
             read_only_targets: vec![],
+            sandbox: None,
         },
         true,
     )
@@ -794,6 +799,7 @@ fn visual_act(
         // Coordinate-addressed clicks refuse every counter change, motion
         // included, so a receipt from this path never reports motion.
         pointer_motion: false,
+        script_result: None,
     })
 }
 
@@ -986,6 +992,12 @@ fn act(
                 _ => unreachable!(),
             }
         }
+        ActionKind::RunCommand | ActionKind::RunScript | ActionKind::EvalBrowserScript => {
+            return Err(err(
+                "invalid_action",
+                "Script actions must execute through the OS sandbox path",
+            ));
+        }
     }
     Ok(Receipt {
         action_id: action.action_id.clone(),
@@ -993,10 +1005,30 @@ fn act(
         dispatched_at_ms: dispatch,
         verified: false,
         pointer_motion,
+        script_result: None,
     })
 }
 
 pub fn execute(request: WorkerRequest) -> Result<Value> {
+    if request.op == "act"
+        && request
+            .action
+            .as_ref()
+            .is_some_and(|action| action.kind.is_script())
+    {
+        let action = request
+            .action
+            .ok_or_else(|| err("invalid_request", "Action required"))?;
+        let manifest = request.sandbox.ok_or_else(|| {
+            err(
+                "sandbox_required",
+                "Sandboxed script execution requires a session sandbox manifest",
+            )
+        })?;
+        let receipt = crate::sandbox::execute_sandboxed_script(&action, &manifest)?;
+        return serde_json::to_value(receipt)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()));
+    }
     // A fresh CLI helper has no AppKit/WindowServer connection. ScreenCaptureKit
     // otherwise aborts inside CGS_REQUIRE_INIT instead of returning an error.
     // Prohibited activation initializes that connection without focusing us.

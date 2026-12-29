@@ -876,6 +876,12 @@ async fn act(
             }
             display.pointer(&fresh, b, action, || Ok(()))?;
         }
+        ActionKind::RunCommand | ActionKind::RunScript | ActionKind::EvalBrowserScript => {
+            return Err(err(
+                "invalid_action",
+                "Script actions must execute through the OS sandbox path",
+            ));
+        }
     }
     Ok(Receipt {
         action_id: action.action_id.clone(),
@@ -884,6 +890,7 @@ async fn act(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        script_result: None,
     })
 }
 async fn keyboard_text(
@@ -1137,6 +1144,7 @@ async fn act_visual(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        script_result: None,
     })
 }
 async fn execute_async(request: WorkerRequest) -> Result<Value> {
@@ -1324,6 +1332,24 @@ async fn focus_window(display: &Display, window: &Window) -> Result<Window> {
     ))
 }
 pub fn execute(request: WorkerRequest) -> Result<Value> {
+    if request.op == "act"
+        && request
+            .action
+            .as_ref()
+            .is_some_and(|action| action.kind.is_script())
+    {
+        let action = request
+            .action
+            .ok_or_else(|| err("invalid_request", "Action required"))?;
+        let manifest = request.sandbox.ok_or_else(|| {
+            err(
+                "sandbox_required",
+                "Sandboxed script execution requires a session sandbox manifest",
+            )
+        })?;
+        let receipt = crate::sandbox::execute_sandboxed_script(&action, &manifest)?;
+        return serde_json::to_value(receipt).map_err(native);
+    }
     tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -1405,7 +1431,7 @@ fn diagnostic_selected_window_roots() {
     tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
             let display = Display::new().unwrap();
-            let window = display.attach(&Attach { pid, window_id: None, focus: false, read_only_targets: Vec::new() }).unwrap();
+            let window = display.attach(&Attach { pid, window_id: None, focus: false, read_only_targets: Vec::new(), sandbox: None }).unwrap();
             println!("selected_x11_window={}", serde_json::to_string(&window).unwrap());
             let connection = AccessibilityConnection::new().await.unwrap();
             let registry = connection.root_accessible_on_registry().await.unwrap();

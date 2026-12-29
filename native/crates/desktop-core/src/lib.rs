@@ -1,9 +1,14 @@
 //! Versioned native desktop contracts. Platform handles never cross this boundary.
 mod capture_flow;
+mod sandbox_io;
 mod visual;
 pub use capture_flow::{
     BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
     observe_bracketed, settle_attach,
+};
+pub use sandbox_io::{
+    StreamCapture, capture_bounded_stream, collect_sandboxed_child, detect_sandbox_violations,
+    resolve_script_invocation,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,6 +26,26 @@ pub const MAX_NODES: usize = 2_000;
 pub const MAX_DEPTH: usize = 40;
 pub const MAX_TEXT_BYTES: usize = 8_192;
 pub const MAX_IMAGE_PIXELS: usize = 8_000_000;
+pub const MAX_SCRIPT_ARGS: usize = 64;
+pub const DEFAULT_SCRIPT_TIMEOUT_MS: u64 = 5_000;
+pub const MAX_SCRIPT_TIMEOUT_MS: u64 = 60_000;
+pub const MAX_SANDBOX_ENTRIES: usize = 128;
+
+/// Path segments denied by default across every OS sandbox backend to protect
+/// Jarvis local state, DevCouncil state, and operator credentials.
+pub const DEFAULT_DENIED_PATH_SEGMENTS: &[&str] = &[
+    ".local",
+    ".devcouncil",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+    ".env",
+];
 
 /// Serde helper: omit a recorded flag from the wire when nothing was recorded.
 fn is_false(value: &bool) -> bool {
@@ -30,7 +55,7 @@ fn is_false(value: &bool) -> bool {
 /// Lowercase hex SHA-256, the form every binding, fingerprint and visual digest
 /// carries on the wire. digest 0.11's output array has no `LowerHex`, so this is
 /// the one place that spells it.
-pub(crate) fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
+pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
     for &byte in Sha256::digest(bytes).iter() {
@@ -366,6 +391,233 @@ pub fn resolve<'a>(nodes: &'a [Node], selector: &Selector) -> Result<&'a Node> {
     Ok(first)
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkEgressMode {
+    #[default]
+    DenyAll,
+    Allowlist,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkEgressRule {
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxManifest {
+    #[serde(default)]
+    pub read_paths: Vec<String>,
+    #[serde(default)]
+    pub write_paths: Vec<String>,
+    #[serde(default)]
+    pub allowed_binaries: Vec<String>,
+    #[serde(default)]
+    pub network_mode: NetworkEgressMode,
+    #[serde(default)]
+    pub network_egress: Vec<NetworkEgressRule>,
+    #[serde(default)]
+    pub denied_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_bytes: Option<usize>,
+}
+
+fn path_has_traversal(path: &str) -> bool {
+    path.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+fn path_hits_default_denied(path: &str) -> bool {
+    path.split(['/', '\\']).any(|seg| {
+        DEFAULT_DENIED_PATH_SEGMENTS
+            .iter()
+            .any(|denied| seg.eq_ignore_ascii_case(denied))
+    })
+}
+
+fn validate_sandbox_path(path: &str, label: &str, reject_default_denied: bool) -> Result<()> {
+    if path.trim().is_empty() || path.len() > MAX_TEXT_BYTES || path.contains('\0') {
+        return Err(DesktopError::new(
+            "invalid_sandbox",
+            format!("{label} must be nonempty, bounded, and contain no NUL"),
+        ));
+    }
+    if path_has_traversal(path) {
+        return Err(DesktopError::new(
+            "invalid_sandbox",
+            format!("{label} must not contain path traversal segments"),
+        ));
+    }
+    if reject_default_denied && path_hits_default_denied(path) {
+        return Err(DesktopError::new(
+            "invalid_sandbox",
+            format!("{label} targets a default-denied state or credential path"),
+        ));
+    }
+    Ok(())
+}
+
+impl SandboxManifest {
+    pub fn validate(&self) -> Result<()> {
+        if self.read_paths.len() > MAX_SANDBOX_ENTRIES
+            || self.write_paths.len() > MAX_SANDBOX_ENTRIES
+            || self.allowed_binaries.len() > MAX_SANDBOX_ENTRIES
+            || self.network_egress.len() > MAX_SANDBOX_ENTRIES
+            || self.denied_paths.len() > MAX_SANDBOX_ENTRIES
+        {
+            return Err(DesktopError::new(
+                "invalid_sandbox",
+                "Sandbox manifest exceeds entry limit",
+            ));
+        }
+        for p in &self.read_paths {
+            validate_sandbox_path(p, "Sandbox read_path", true)?;
+        }
+        for p in &self.write_paths {
+            validate_sandbox_path(p, "Sandbox write_path", true)?;
+        }
+        for p in &self.denied_paths {
+            validate_sandbox_path(p, "Sandbox denied_path", false)?;
+        }
+        for b in &self.allowed_binaries {
+            validate_sandbox_path(b, "Sandbox allowed_binary", true)?;
+        }
+        match self.network_mode {
+            NetworkEgressMode::DenyAll => {
+                if !self.network_egress.is_empty() {
+                    return Err(DesktopError::new(
+                        "invalid_sandbox",
+                        "network_egress rules require network_mode=allowlist",
+                    ));
+                }
+            }
+            NetworkEgressMode::Allowlist => {
+                if self.network_egress.is_empty() {
+                    return Err(DesktopError::new(
+                        "invalid_sandbox",
+                        "network_mode=allowlist requires at least one network_egress rule",
+                    ));
+                }
+                for rule in &self.network_egress {
+                    if rule.host.trim().is_empty()
+                        || rule.host.len() > MAX_TEXT_BYTES
+                        || rule.host.contains('\0')
+                        || rule.host.chars().any(char::is_whitespace)
+                    {
+                        return Err(DesktopError::new(
+                            "invalid_sandbox",
+                            "Network egress host must be nonempty, bounded, and contain no whitespace or NUL",
+                        ));
+                    }
+                    if let Some(scheme) = &rule.scheme
+                        && !matches!(scheme.as_str(), "http" | "https")
+                    {
+                        return Err(DesktopError::new(
+                            "invalid_sandbox",
+                            "Network egress scheme must be http or https",
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(timeout) = self.max_timeout_ms
+            && (timeout == 0 || timeout > MAX_SCRIPT_TIMEOUT_MS)
+        {
+            return Err(DesktopError::new(
+                "invalid_sandbox",
+                "Sandbox max_timeout_ms must be between 1 and 60000",
+            ));
+        }
+        if let Some(limit) = self.max_output_bytes
+            && (limit == 0 || limit > MAX_TEXT_BYTES)
+        {
+            return Err(DesktopError::new(
+                "invalid_sandbox",
+                "Sandbox max_output_bytes must be between 1 and MAX_TEXT_BYTES",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn effective_timeout_ms(&self, requested: Option<u64>) -> u64 {
+        let cap = self
+            .max_timeout_ms
+            .unwrap_or(DEFAULT_SCRIPT_TIMEOUT_MS)
+            .clamp(1, MAX_SCRIPT_TIMEOUT_MS);
+        match requested {
+            Some(ms) if ms > 0 => ms.min(cap),
+            _ => cap,
+        }
+    }
+
+    pub fn effective_output_limit(&self) -> usize {
+        self.max_output_bytes
+            .unwrap_or(MAX_TEXT_BYTES)
+            .clamp(1, MAX_TEXT_BYTES)
+    }
+
+    pub fn is_path_denied(&self, path: &str) -> bool {
+        if path_hits_default_denied(path) {
+            return true;
+        }
+        self.denied_paths.iter().any(|denied| {
+            path == denied
+                || path.starts_with(&format!("{}/", denied.trim_end_matches('/')))
+                || path.starts_with(&format!("{}\\", denied.trim_end_matches('\\')))
+        })
+    }
+
+    pub fn is_binary_allowed(&self, binary: &str) -> bool {
+        if self.allowed_binaries.is_empty() {
+            return false;
+        }
+        let base = std::path::Path::new(binary)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(binary);
+        self.allowed_binaries.iter().any(|allowed| {
+            allowed == binary
+                || (!allowed.contains('/') && !allowed.contains('\\') && allowed == base)
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxViolation {
+    pub kind: String,
+    pub target: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptExecutionResult {
+    pub exit_code: i32,
+    pub stdout_sha256: String,
+    pub stdout_bytes: usize,
+    pub stdout_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_preview: Option<String>,
+    pub stderr_sha256: String,
+    pub stderr_bytes: usize,
+    pub stderr_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_preview: Option<String>,
+    pub timed_out: bool,
+    pub duration_ms: u64,
+    pub sandbox_backend: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violations: Vec<SandboxViolation>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Attach {
@@ -378,9 +630,12 @@ pub struct Attach {
     /// Trusted host policy; only these exact named controls allow read-effect input without approval.
     #[serde(default)]
     pub read_only_targets: Vec<Selector>,
+    /// Optional OS sandbox manifest compiled from the reviewed PolicyDocument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxManifest>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionKind {
     Press,
@@ -388,6 +643,18 @@ pub enum ActionKind {
     TypeText,
     Click,
     Scroll,
+    RunCommand,
+    RunScript,
+    EvalBrowserScript,
+}
+
+impl ActionKind {
+    pub fn is_script(&self) -> bool {
+        matches!(
+            self,
+            Self::RunCommand | Self::RunScript | Self::EvalBrowserScript
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -412,6 +679,18 @@ pub struct Action {
     pub y: Option<f64>,
     #[serde(default)]
     pub scroll_y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpreter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
     pub effect: Effect,
     #[serde(default)]
     pub approval_id: Option<String>,
@@ -445,6 +724,16 @@ impl Action {
             ));
         }
         if self
+            .approval_id
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 160 || s.contains('\0'))
+        {
+            return Err(DesktopError::new(
+                "invalid_action",
+                "Approval ID must be nonempty, bounded, and contain no NUL",
+            ));
+        }
+        if self
             .text
             .as_ref()
             .is_some_and(|s| s.len() > MAX_TEXT_BYTES || s.contains('\0'))
@@ -473,8 +762,162 @@ impl Action {
                 "Scroll must be between -20 and 20, excluding zero",
             ));
         }
+        if self.kind.is_script() {
+            if self.x.is_some() || self.y.is_some() || self.scroll_y.is_some() {
+                return Err(DesktopError::new(
+                    "invalid_action",
+                    "Script actions cannot specify pointer coordinates or scroll offsets",
+                ));
+            }
+            if let Some(timeout) = self.timeout_ms
+                && (timeout == 0 || timeout > MAX_SCRIPT_TIMEOUT_MS)
+            {
+                return Err(DesktopError::new(
+                    "invalid_action",
+                    "Script timeout_ms must be between 1 and 60000",
+                ));
+            }
+            for (label, field) in [
+                ("interpreter", &self.interpreter),
+                ("working_dir", &self.working_dir),
+                ("origin", &self.origin),
+            ] {
+                if let Some(val) = field
+                    && (val.trim().is_empty() || val.len() > MAX_TEXT_BYTES || val.contains('\0'))
+                {
+                    return Err(DesktopError::new(
+                        "invalid_action",
+                        format!("Script {label} must be nonempty, bounded, and contain no NUL"),
+                    ));
+                }
+            }
+            if let Some(dir) = &self.working_dir
+                && path_has_traversal(dir)
+            {
+                return Err(DesktopError::new(
+                    "invalid_action",
+                    "Script working_dir must not contain path traversal segments",
+                ));
+            }
+            match self.kind {
+                ActionKind::RunCommand => {
+                    let Some(argv) = &self.argv else {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "run_command requires argv",
+                        ));
+                    };
+                    if argv.is_empty() || argv.len() > MAX_SCRIPT_ARGS {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "run_command argv must contain between 1 and 64 arguments",
+                        ));
+                    }
+                    if argv[0].trim().is_empty() {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "run_command executable must be nonempty",
+                        ));
+                    }
+                    if argv
+                        .iter()
+                        .any(|arg| arg.len() > MAX_TEXT_BYTES || arg.contains('\0'))
+                    {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "run_command argument exceeds MAX_TEXT_BYTES or contains NUL",
+                        ));
+                    }
+                    if self.script.is_some() || self.origin.is_some() {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "run_command cannot specify script or origin",
+                        ));
+                    }
+                }
+                ActionKind::RunScript => {
+                    let Some(script) = &self.script else {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "run_script requires script",
+                        ));
+                    };
+                    if script.trim().is_empty()
+                        || script.len() > MAX_TEXT_BYTES
+                        || script.contains('\0')
+                    {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "run_script body must be nonempty, bounded, and contain no NUL",
+                        ));
+                    }
+                    if self.argv.is_some() || self.origin.is_some() {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "run_script cannot specify argv or origin",
+                        ));
+                    }
+                }
+                ActionKind::EvalBrowserScript => {
+                    let Some(script) = &self.script else {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "eval_browser_script requires script",
+                        ));
+                    };
+                    if script.trim().is_empty()
+                        || script.len() > MAX_TEXT_BYTES
+                        || script.contains('\0')
+                    {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "eval_browser_script body must be nonempty, bounded, and contain no NUL",
+                        ));
+                    }
+                    if self.argv.is_some() {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "eval_browser_script cannot specify argv",
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        } else if self.argv.is_some()
+            || self.script.is_some()
+            || self.interpreter.is_some()
+            || self.working_dir.is_some()
+            || self.timeout_ms.is_some()
+            || self.origin.is_some()
+        {
+            return Err(DesktopError::new(
+                "invalid_action",
+                "GUI actions cannot specify script execution fields",
+            ));
+        }
         Ok(())
     }
+
+    /// Enforces pre-spawn approval and effect checks for script actions.
+    /// Every change-effect script action must carry a valid approval_id before
+    /// any child process is spawned.
+    pub fn validate_dispatch(&self) -> Result<()> {
+        self.validate()?;
+        if self.kind.is_script()
+            && self.effect == Effect::Change
+            && self
+                .approval_id
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+        {
+            return Err(DesktopError::new(
+                "approval_required",
+                "Change-effect script actions require a valid approval_id before spawning",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn binding(&self, session: &str, run: &str, epoch: u64) -> Result<String> {
         let mut action = self.clone();
         action.approval_id = None;
@@ -496,6 +939,10 @@ pub struct Receipt {
     /// here. Always false where no hardware admission guard exists.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pointer_motion: bool,
+    /// Structured result from sandboxed script execution (hashed stdout/stderr,
+    /// exit code, backend, and sandbox violation events).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_result: Option<ScriptExecutionResult>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,6 +960,8 @@ pub struct WorkerRequest {
     pub expected_nodes: Option<Vec<Node>>,
     #[serde(default)]
     pub expected_input: Option<InputStamp>,
+    #[serde(default)]
+    pub sandbox: Option<SandboxManifest>,
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
@@ -767,6 +1216,12 @@ mod tests {
             x: None,
             y: None,
             scroll_y: None,
+            argv: None,
+            script: None,
+            interpreter: None,
+            working_dir: None,
+            timeout_ms: None,
+            origin: None,
             effect: Effect::Change,
             approval_id: None,
             recovery_scope: None,
@@ -793,6 +1248,12 @@ mod tests {
             x: None,
             y: None,
             scroll_y: None,
+            argv: None,
+            script: None,
+            interpreter: None,
+            working_dir: None,
+            timeout_ms: None,
+            origin: None,
             effect: Effect::Read,
             approval_id: None,
             recovery_scope: None,
@@ -875,5 +1336,83 @@ mod tests {
         assert!(difference.contains("value"));
         assert!(!difference.contains("SECRET"));
         assert!(!difference.contains("Private"));
+    }
+    #[test]
+    fn script_actions_serialize_validate_and_reject_unknown_fields() {
+        let cmd: Action = serde_json::from_str(
+            r#"{"action_id":"a1","observation_id":"o1","target_id":"script","kind":"run_command","argv":["/bin/echo","hi"],"timeout_ms":2000,"effect":"read"}"#,
+        )
+        .unwrap();
+        cmd.validate_dispatch().unwrap();
+        assert_eq!(cmd.kind, ActionKind::RunCommand);
+        let roundtrip: Action =
+            serde_json::from_str(&serde_json::to_string(&cmd).unwrap()).unwrap();
+        assert_eq!(roundtrip.argv, Some(vec!["/bin/echo".into(), "hi".into()]));
+
+        let script: Action = serde_json::from_str(
+            r#"{"action_id":"a2","observation_id":"o1","target_id":"script","kind":"run_script","script":"echo ok","interpreter":"sh","effect":"read"}"#,
+        )
+        .unwrap();
+        script.validate_dispatch().unwrap();
+        assert_eq!(script.kind, ActionKind::RunScript);
+
+        let browser: Action = serde_json::from_str(
+            r#"{"action_id":"a3","observation_id":"o1","target_id":"script","kind":"eval_browser_script","script":"document.title","origin":"https://example.com","effect":"read"}"#,
+        )
+        .unwrap();
+        browser.validate_dispatch().unwrap();
+        assert_eq!(browser.kind, ActionKind::EvalBrowserScript);
+
+        // deny_unknown_fields remains intact
+        assert!(
+            serde_json::from_str::<Action>(
+                r#"{"action_id":"a4","observation_id":"o1","target_id":"script","kind":"run_command","argv":["ls"],"effect":"read","extra":1}"#
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn change_effect_script_action_fails_closed_without_approval_id() {
+        let mut cmd: Action = serde_json::from_str(
+            r#"{"action_id":"a1","observation_id":"o1","target_id":"script","kind":"run_command","argv":["/bin/touch","/tmp/x"],"effect":"change"}"#,
+        )
+        .unwrap();
+        cmd.validate().unwrap();
+        let err = cmd.validate_dispatch().unwrap_err();
+        assert_eq!(err.code, "approval_required");
+        assert_eq!(err.delivery, Delivery::NotSent);
+
+        cmd.approval_id = Some("approval-1-1".into());
+        cmd.validate_dispatch().unwrap();
+    }
+    #[test]
+    fn sandbox_manifest_validates_and_blocks_default_denied_paths() {
+        let mut m = SandboxManifest {
+            read_paths: vec!["/tmp/work".into()],
+            write_paths: vec!["/tmp/work/out".into()],
+            allowed_binaries: vec!["/bin/cat".into()],
+            network_mode: NetworkEgressMode::DenyAll,
+            network_egress: vec![],
+            denied_paths: vec![],
+            max_timeout_ms: Some(5_000),
+            max_output_bytes: Some(MAX_TEXT_BYTES),
+        };
+        m.validate().unwrap();
+        assert!(m.is_path_denied("/home/user/.ssh/id_rsa"));
+        assert!(m.is_path_denied("/repo/.local/bank/state.json"));
+        assert!(m.is_path_denied("/repo/.devcouncil/state.db"));
+        assert!(m.is_binary_allowed("/bin/cat"));
+        assert!(!m.is_binary_allowed("/bin/rm"));
+
+        m.read_paths.push("/home/user/.ssh".into());
+        assert_eq!(m.validate().unwrap_err().code, "invalid_sandbox");
+        m.read_paths.pop();
+
+        m.write_paths.push("/repo/.local".into());
+        assert_eq!(m.validate().unwrap_err().code, "invalid_sandbox");
+        m.write_paths.pop();
+
+        m.read_paths.push("/repo/.devcouncil".into());
+        assert_eq!(m.validate().unwrap_err().code, "invalid_sandbox");
     }
 }

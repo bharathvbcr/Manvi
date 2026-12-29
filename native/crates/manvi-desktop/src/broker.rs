@@ -5,8 +5,8 @@ use desktop_core::err as error;
 use desktop_core::{
     Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Request, ResolvedTarget, Response,
-    Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve,
-    resolve_visual, state_fingerprint,
+    Result, SandboxManifest, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms,
+    resolve, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -33,6 +33,7 @@ struct Session {
     input_stamp: Option<InputStamp>,
     visual_targets: HashMap<String, (VisualMatch, VisualAnchor)>,
     read_only_targets: Vec<Selector>,
+    sandbox: Option<SandboxManifest>,
     approvals: HashMap<String, String>,
     actions: HashMap<(String, Option<String>), (String, Response)>,
     pending: Option<String>,
@@ -186,6 +187,7 @@ pub fn run() -> Result<()> {
                 expected_state: None,
                 expected_nodes: None,
                 expected_input: None,
+                sandbox: None,
             })?;
             output(Response::success("probe", value))
         }
@@ -345,6 +347,7 @@ fn dispatch(
         expected_state: None,
         expected_nodes: None,
         expected_input: None,
+        sandbox: None,
     };
     if request.id.is_empty() || request.id.len() > 160 {
         return Err(error(
@@ -458,6 +461,9 @@ fn dispatch(
                     "Visual input always requires explicit approval",
                 ));
             }
+        }
+        if let Some(sandbox) = &attach.sandbox {
+            sandbox.validate()?;
         }
         if attach.focus && pending.values().any(|p| owns_input(&p.request)) {
             return Err(error(
@@ -676,6 +682,71 @@ fn dispatch(
                     "Cannot act using an incomplete observation",
                 ));
             }
+            if action.kind.is_script() {
+                let Some(manifest) = session.sandbox.clone() else {
+                    return Err(error(
+                        "sandbox_required",
+                        "Session has no sandbox manifest for script execution",
+                    ));
+                };
+                manifest.validate()?;
+                let needs_approval = action.effect == Effect::Change;
+                if request.op == "approve" {
+                    if session.approvals.len() >= 16 {
+                        return Err(error(
+                            "approval_limit",
+                            "Approval limit reached; observe again to invalidate old approvals",
+                        ));
+                    }
+                    *counter += 1;
+                    let id = format!("approval-{}-{counter}", now_ms());
+                    session.approvals.insert(id.clone(), binding);
+                    return Ok(Some(
+                        json!({"approval_id":id,"epoch":session.epoch,"single_use":true}),
+                    ));
+                }
+                action.validate_dispatch()?;
+                if pending.values().any(|p| owns_input(&p.request)) {
+                    return Err(error(
+                        "input_owned",
+                        "Another session currently owns desktop input",
+                    ));
+                }
+                if needs_approval {
+                    let approval = action
+                        .approval_id
+                        .as_ref()
+                        .and_then(|id| session.approvals.remove(id));
+                    if approval.as_ref() != Some(&binding) {
+                        return Err(error(
+                            "approval_required",
+                            "A single-use approval for this exact action is required",
+                        ));
+                    }
+                }
+                if session.actions.len() >= 4096 {
+                    return Err(error(
+                        "action_limit",
+                        "Session action journal is full; start a new session",
+                    ));
+                }
+                let mut worker = make_worker("act");
+                worker.window = Some(session.window.clone());
+                worker.action = Some(action);
+                worker.sandbox = Some(manifest);
+                pending.insert(
+                    request.id.clone(),
+                    start(
+                        request.clone(),
+                        worker,
+                        tx.clone(),
+                        Some(binding),
+                        lease.as_ref(),
+                    )?,
+                );
+                session.pending = Some(request.id.clone());
+                return Ok(None);
+            }
             let expected_state = state_fingerprint(&observed.nodes)?;
             let expected_nodes = observed.nodes.clone();
             let (target, visual_anchor) =
@@ -868,6 +939,7 @@ fn completed(
                     input_stamp: None,
                     visual_targets: HashMap::new(),
                     read_only_targets: attach.read_only_targets,
+                    sandbox: attach.sandbox,
                     approvals: HashMap::new(),
                     actions: HashMap::new(),
                     pending: None,
@@ -1161,6 +1233,7 @@ mod tests {
                 input_stamp: None,
                 visual_targets: HashMap::new(),
                 read_only_targets: vec![],
+                sandbox: None,
                 approvals: HashMap::new(),
                 actions: HashMap::new(),
                 pending: None,
@@ -1231,6 +1304,7 @@ mod tests {
             input_stamp: None,
             visual_targets: HashMap::new(),
             read_only_targets: vec![],
+            sandbox: None,
             approvals: HashMap::new(),
             actions: HashMap::new(),
             pending: None,
@@ -1964,5 +2038,94 @@ mod tests {
 
         // Clean up remaining helper processes.
         pending.clear();
+    }
+
+    #[test]
+    fn script_action_fails_closed_without_sandbox_manifest() {
+        let (mut sessions, mut request) = fixture();
+        request.payload = json!({
+            "action_id": "script-1",
+            "observation_id": "observed",
+            "target_id": "sandbox",
+            "kind": "run_command",
+            "argv": ["/bin/echo", "hi"],
+            "effect": "read"
+        });
+        let err = dispatch_without_helper(&request, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "sandbox_required");
+        assert_eq!(err.delivery, Delivery::NotSent);
+    }
+
+    #[test]
+    fn change_effect_script_requires_single_use_approval_bound_to_epoch() {
+        let (mut sessions, mut request) = fixture();
+        sessions.get_mut("session").unwrap().sandbox = Some(SandboxManifest {
+            read_paths: vec!["/tmp".into()],
+            write_paths: vec!["/tmp".into()],
+            allowed_binaries: vec!["/bin/sh".into()],
+            network_mode: desktop_core::NetworkEgressMode::DenyAll,
+            network_egress: vec![],
+            denied_paths: vec![],
+            max_timeout_ms: Some(2_000),
+            max_output_bytes: Some(desktop_core::MAX_TEXT_BYTES),
+        });
+        request.payload = json!({
+            "action_id": "script-change-1",
+            "observation_id": "observed",
+            "target_id": "sandbox",
+            "kind": "run_script",
+            "script": "echo ok",
+            "effect": "change"
+        });
+        // Acting without approval_id fails closed before spawning any worker.
+        let err = dispatch_without_helper(&request, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "approval_required");
+        assert_eq!(err.delivery, Delivery::NotSent);
+
+        // Requesting approval binds the exact script action and epoch.
+        let mut approve_req = request.clone();
+        approve_req.id = "approve-1".into();
+        approve_req.op = "approve".into();
+        let approved = dispatch_without_helper(&approve_req, &mut sessions)
+            .unwrap()
+            .unwrap();
+        let approval_id = approved["approval_id"].as_str().unwrap().to_string();
+        assert!(sessions["session"].approvals.contains_key(&approval_id));
+
+        // Mutating the script after approval invalidates the approval binding.
+        let mut tampered = request.clone();
+        tampered.id = "tampered-1".into();
+        tampered.payload = json!({
+            "action_id": "script-change-1",
+            "observation_id": "observed",
+            "target_id": "sandbox",
+            "kind": "run_script",
+            "script": "echo tampered",
+            "effect": "change",
+            "approval_id": approval_id
+        });
+        let err = dispatch_without_helper(&tampered, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "approval_required");
+    }
+
+    #[test]
+    fn attach_rejects_sandbox_manifest_allowing_local_or_devcouncil() {
+        let mut sessions = HashMap::new();
+        let req = Request {
+            id: "attach-bad-sb".into(),
+            op: "attach".into(),
+            session_id: None,
+            run_id: Some("run-1".into()),
+            epoch: None,
+            payload: json!({
+                "pid": 42,
+                "sandbox": {
+                    "read_paths": ["/repo/.devcouncil"],
+                    "allowed_binaries": ["/bin/cat"]
+                }
+            }),
+        };
+        let err = dispatch_without_helper(&req, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "invalid_sandbox");
     }
 }

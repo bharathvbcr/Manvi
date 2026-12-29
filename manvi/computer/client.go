@@ -110,6 +110,45 @@ type Session struct {
 	Epoch  uint64 `json:"epoch"`
 	Window Window `json:"window"`
 }
+type NetworkEgressRule struct {
+	Host   string `json:"host"`
+	Port   uint16 `json:"port,omitempty"`
+	Scheme string `json:"scheme,omitempty"`
+}
+
+type SandboxManifest struct {
+	ReadPaths       []string            `json:"read_paths,omitempty"`
+	WritePaths      []string            `json:"write_paths,omitempty"`
+	AllowedBinaries []string            `json:"allowed_binaries,omitempty"`
+	NetworkMode     string              `json:"network_mode,omitempty"`
+	NetworkEgress   []NetworkEgressRule `json:"network_egress,omitempty"`
+	DeniedPaths     []string            `json:"denied_paths,omitempty"`
+	MaxTimeoutMS    uint64              `json:"max_timeout_ms,omitempty"`
+	MaxOutputBytes  int                 `json:"max_output_bytes,omitempty"`
+}
+
+type SandboxViolation struct {
+	Kind    string `json:"kind"`
+	Target  string `json:"target"`
+	Message string `json:"message"`
+}
+
+type ScriptExecutionResult struct {
+	ExitCode        int                `json:"exit_code"`
+	StdoutSHA256    string             `json:"stdout_sha256"`
+	StdoutBytes     int                `json:"stdout_bytes"`
+	StdoutTruncated bool               `json:"stdout_truncated"`
+	StdoutPreview   string             `json:"stdout_preview,omitempty"`
+	StderrSHA256    string             `json:"stderr_sha256"`
+	StderrBytes     int                `json:"stderr_bytes"`
+	StderrTruncated bool               `json:"stderr_truncated"`
+	StderrPreview   string             `json:"stderr_preview,omitempty"`
+	TimedOut        bool               `json:"timed_out"`
+	DurationMS      uint64             `json:"duration_ms"`
+	SandboxBackend  string             `json:"sandbox_backend"`
+	Violations      []SandboxViolation `json:"violations,omitempty"`
+}
+
 type Action struct {
 	ActionID      string   `json:"action_id"`
 	ObservationID string   `json:"observation_id"`
@@ -119,6 +158,12 @@ type Action struct {
 	X             *float64 `json:"x,omitempty"`
 	Y             *float64 `json:"y,omitempty"`
 	ScrollY       *int32   `json:"scroll_y,omitempty"`
+	Argv          []string `json:"argv,omitempty"`
+	Script        *string  `json:"script,omitempty"`
+	Interpreter   *string  `json:"interpreter,omitempty"`
+	WorkingDir    *string  `json:"working_dir,omitempty"`
+	TimeoutMS     *uint64  `json:"timeout_ms,omitempty"`
+	Origin        *string  `json:"origin,omitempty"`
 	Effect        string   `json:"effect"`
 	ApprovalID    string   `json:"approval_id,omitempty"`
 	RecoveryScope string   `json:"recovery_scope,omitempty"`
@@ -131,7 +176,8 @@ type Receipt struct {
 	// PointerMotion mirrors Observation.PointerMotion for the dispatch itself.
 	// Coordinate-addressed input refuses all motion, so only element-addressed
 	// AX actions can ever report it.
-	PointerMotion bool `json:"pointer_motion,omitempty"`
+	PointerMotion bool                   `json:"pointer_motion,omitempty"`
+	ScriptResult  *ScriptExecutionResult `json:"script_result,omitempty"`
 }
 type BrokerError struct {
 	Code     string `json:"code"`
@@ -512,16 +558,27 @@ func (c *Client) Probe(ctx context.Context) (json.RawMessage, error) {
 	return c.Call(ctx, "probe", nil, nil)
 }
 func (c *Client) Attach(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
-	return c.attach(ctx, runID, pid, readOnly, false)
+	return c.attach(ctx, runID, pid, readOnly, false, nil)
+}
+
+// AttachWithSandbox attaches to a target process with an OS sandbox manifest.
+func (c *Client) AttachWithSandbox(ctx context.Context, runID string, pid uint32, readOnly []Selector, sandbox *SandboxManifest) (Session, error) {
+	return c.attach(ctx, runID, pid, readOnly, false, sandbox)
 }
 
 // AttachFocused explicitly authorizes focusing the selected application's window
 // before attachment. This avoids capturing an unfocused Stage Manager thumbnail.
 func (c *Client) AttachFocused(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
-	return c.attach(ctx, runID, pid, readOnly, true)
+	return c.attach(ctx, runID, pid, readOnly, true, nil)
 }
 
-func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly []Selector, focus bool) (Session, error) {
+// AttachFocusedWithSandbox focuses the selected window and attaches an OS
+// sandbox manifest compiled from the reviewed PolicyDocument.
+func (c *Client) AttachFocusedWithSandbox(ctx context.Context, runID string, pid uint32, readOnly []Selector, sandbox *SandboxManifest) (Session, error) {
+	return c.attach(ctx, runID, pid, readOnly, true, sandbox)
+}
+
+func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly []Selector, focus bool, sandbox *SandboxManifest) (Session, error) {
 	if runID == "" || pid == 0 {
 		return Session{}, errors.New("run identity and target PID required")
 	}
@@ -529,10 +586,11 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 		readOnly = []Selector{}
 	}
 	payload, err := json.Marshal(struct {
-		PID      uint32     `json:"pid"`
-		ReadOnly []Selector `json:"read_only_targets"`
-		Focus    bool       `json:"focus"`
-	}{pid, readOnly, focus})
+		PID      uint32           `json:"pid"`
+		ReadOnly []Selector       `json:"read_only_targets"`
+		Focus    bool             `json:"focus"`
+		Sandbox  *SandboxManifest `json:"sandbox,omitempty"`
+	}{pid, readOnly, focus, sandbox})
 	if err != nil {
 		return Session{}, err
 	}

@@ -636,6 +636,7 @@ fn visual_act(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        script_result: None,
     })
 }
 
@@ -754,6 +755,12 @@ fn act(
                     send(&pointer_events(x, y, &action.kind, action.scroll_y)?)?;
                 }
             }
+            ActionKind::RunCommand | ActionKind::RunScript | ActionKind::EvalBrowserScript => {
+                return Err(err(
+                    "invalid_action",
+                    "Script actions must execute through the OS sandbox path",
+                ));
+            }
         }
     }
     Ok(Receipt {
@@ -763,6 +770,7 @@ fn act(
         verified: false,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
+        script_result: None,
     })
 }
 
@@ -881,12 +889,23 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             .map_err(|e| err("serialization", e.to_string()))
         }
         "act" => {
-            let window = request
-                .window
-                .ok_or_else(|| err("invalid_request", "Window required"))?;
             let action = request
                 .action
                 .ok_or_else(|| err("invalid_request", "Action required"))?;
+            if action.kind.is_script() {
+                let manifest = request.sandbox.ok_or_else(|| {
+                    err(
+                        "sandbox_required",
+                        "Sandboxed script execution requires a session sandbox manifest",
+                    )
+                })?;
+                let receipt = crate::sandbox::execute_sandboxed_script(&action, &manifest)?;
+                return serde_json::to_value(receipt)
+                    .map_err(|e| err("serialization", e.to_string()));
+            }
+            let window = request
+                .window
+                .ok_or_else(|| err("invalid_request", "Window required"))?;
             let target = request
                 .target
                 .ok_or_else(|| err("invalid_request", "Target required"))?;

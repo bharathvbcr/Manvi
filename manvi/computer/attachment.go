@@ -44,6 +44,12 @@ type AttachmentReadiness struct {
 // or uncertain attachment is never retried; callers must retire the client on an
 // uncertain error.
 func (c *Client) AttachFocusedReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
+	return c.AttachFocusedReadyWithSandbox(ctx, runID, pid, readOnly, nil)
+}
+
+// AttachFocusedReadyWithSandbox waits for the selected application's window to
+// become available and attaches the reviewed OS sandbox manifest.
+func (c *Client) AttachFocusedReadyWithSandbox(ctx context.Context, runID string, pid uint32, readOnly []Selector, sandbox *SandboxManifest) (Session, AttachmentReadiness, error) {
 	call, cancelCall := context.WithTimeout(ctx, attachmentTimeout+attachmentCallGrace)
 	defer cancelCall()
 	window, cancelWindow := context.WithTimeout(call, attachmentTimeout)
@@ -51,7 +57,7 @@ func (c *Client) AttachFocusedReady(ctx context.Context, runID string, pid uint3
 	// Freeze the trusted form-input allowance across the whole admission.
 	readOnly = ownedSelectors(readOnly)
 	return waitForAttachment(window, call, func(ctx context.Context) (Session, error) {
-		return c.AttachFocused(ctx, runID, pid, readOnly)
+		return c.AttachFocusedWithSandbox(ctx, runID, pid, readOnly, sandbox)
 	}, attachmentAttempts, attachmentBackoff)
 }
 
