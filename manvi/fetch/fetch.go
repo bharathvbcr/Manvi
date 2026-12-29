@@ -254,6 +254,11 @@ func (c *Client) Fetch(ctx context.Context, raw string) (*Document, error) {
 	if err != nil {
 		return nil, fmt.Errorf("fetch: reading %s: %w", target.Host, err)
 	}
+	// net/http hands back a response that arrives while it is giving up, so a
+	// page, possibly an empty one, can turn up after the limit has passed.
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("fetch: reading %s: %w", target.Host, err)
+	}
 	doc := &Document{
 		URL:         resp.Request.URL.String(),
 		Bytes:       int64(len(body)),

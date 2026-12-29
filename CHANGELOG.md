@@ -389,6 +389,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] `check-parity-matrix.mjs --sync-manifests` matches the benchmark's names `manvi-cli`, `claude` and `codex` to the matrix's tools. Results under those names were dropped without a message, which could leave an older Manvi result beside newer ones for other agents.
 - [waylode, serve] On Windows, a defect that dereferences nil while `manvi serve` handles a request is far less likely to end the whole server instead of being answered with `E_INTERNAL`. Windows reports such a fault on the request's own small stack, which could overflow.
 - [waylode, jarvis, cli] Fixed the Windows desktop broker: it compiles again with the current `windows` crate, and an element with no child or no next sibling is no longer treated as a failure while reading an accessibility tree. (#935)
+- [cli, serve] A web fetch whose time limit has passed now fails, instead of sometimes returning an empty page as if the server had sent it.
 
 ---
 
