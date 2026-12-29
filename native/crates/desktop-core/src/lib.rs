@@ -375,9 +375,164 @@ pub struct Attach {
     /// Trusted host navigation: raise the unique attached window before admission.
     #[serde(default)]
     pub focus: bool,
+    /// Strict non-mutating visual guide mode: forbids all OS input mutations and focus steals.
+    #[serde(default)]
+    pub guide_mode: bool,
     /// Trusted host policy; only these exact named controls allow read-effect input without approval.
     #[serde(default)]
     pub read_only_targets: Vec<Selector>,
+}
+
+/// Non-mutating broker operations allowed on a guide-mode session.
+pub const GUIDE_OPS: &[&str] = &[
+    "observe",
+    "resolve",
+    "resolve_target",
+    "overlay",
+    "pause",
+    "detach",
+    "cancel",
+];
+
+/// Returns true iff `op` is permitted on a guide-mode session.
+pub fn is_guide_op(op: &str) -> bool {
+    GUIDE_OPS.contains(&op)
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayVerb {
+    Highlight,
+    Pointer,
+    Callout,
+    Clear,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayCommand {
+    pub action_id: String,
+    #[serde(default)]
+    pub observation_id: Option<String>,
+    pub verb: OverlayVerb,
+    #[serde(default)]
+    pub bounds: Option<Bounds>,
+    #[serde(default)]
+    pub x: Option<f64>,
+    #[serde(default)]
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+impl OverlayCommand {
+    pub fn validate(&self) -> Result<()> {
+        if self.action_id.is_empty() || self.action_id.len() > 160 || self.action_id.contains('\0')
+        {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay action_id must be nonempty, bounded, and contain no NUL",
+            ));
+        }
+        if self
+            .observation_id
+            .as_deref()
+            .is_some_and(|s| s.len() > 160 || s.contains('\0'))
+        {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay observation_id must be bounded and contain no NUL",
+            ));
+        }
+        if self
+            .label
+            .as_deref()
+            .is_some_and(|s| s.len() > 1024 || s.contains('\0'))
+        {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay label must be bounded and contain no NUL",
+            ));
+        }
+        if self
+            .color
+            .as_deref()
+            .is_some_and(|s| s.len() > 32 || s.contains('\0'))
+        {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay color must be bounded and contain no NUL",
+            ));
+        }
+        if let Some(b) = self.bounds
+            && !b.valid()
+        {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay bounds must be finite with positive width and height",
+            ));
+        }
+        if self.x.is_some() != self.y.is_some() {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay x and y coordinates must be provided together",
+            ));
+        }
+        if self.x.is_some_and(|v| !v.is_finite()) || self.y.is_some_and(|v| !v.is_finite()) {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay coordinates must be finite",
+            ));
+        }
+        match self.verb {
+            OverlayVerb::Highlight => {
+                if self.bounds.is_none() {
+                    return Err(DesktopError::new(
+                        "invalid_overlay",
+                        "Highlight overlay requires valid bounds",
+                    ));
+                }
+            }
+            OverlayVerb::Pointer => {
+                if self.x.is_none() && self.bounds.is_none() {
+                    return Err(DesktopError::new(
+                        "invalid_overlay",
+                        "Pointer overlay requires coordinates or bounds",
+                    ));
+                }
+            }
+            OverlayVerb::Callout => {
+                if self.label.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    return Err(DesktopError::new(
+                        "invalid_overlay",
+                        "Callout overlay requires a non-empty label",
+                    ));
+                }
+                if self.bounds.is_none() && self.x.is_none() {
+                    return Err(DesktopError::new(
+                        "invalid_overlay",
+                        "Callout overlay requires bounds or coordinates",
+                    ));
+                }
+            }
+            OverlayVerb::Clear => {}
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayReceipt {
+    pub action_id: String,
+    pub verb: OverlayVerb,
+    pub rendered: bool,
+    pub click_through: bool,
+    pub focus_preserved: bool,
+    pub dispatched_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -875,5 +1030,72 @@ mod tests {
         assert!(difference.contains("value"));
         assert!(!difference.contains("SECRET"));
         assert!(!difference.contains("Private"));
+    }
+    #[test]
+    fn guide_ops_allowlist_blocks_mutating_operations() {
+        for op in [
+            "observe",
+            "resolve",
+            "resolve_target",
+            "overlay",
+            "pause",
+            "detach",
+            "cancel",
+        ] {
+            assert!(is_guide_op(op), "expected {op} allowed in guide mode");
+        }
+        for op in ["act", "human_act", "approve", "focus", "resume"] {
+            assert!(!is_guide_op(op), "expected {op} blocked in guide mode");
+        }
+    }
+    #[test]
+    fn overlay_command_validation_enforces_verb_contracts() {
+        let valid_bounds = Bounds {
+            x: 10.0,
+            y: 20.0,
+            width: 80.0,
+            height: 30.0,
+        };
+        let highlight = OverlayCommand {
+            action_id: "ov-1".into(),
+            observation_id: None,
+            verb: OverlayVerb::Highlight,
+            bounds: Some(valid_bounds),
+            x: None,
+            y: None,
+            label: Some("Search".into()),
+            color: None,
+            duration_ms: Some(1500),
+        };
+        assert!(highlight.validate().is_ok());
+        let missing_bounds = OverlayCommand {
+            bounds: None,
+            ..highlight.clone()
+        };
+        assert_eq!(
+            missing_bounds.validate().unwrap_err().code,
+            "invalid_overlay"
+        );
+        let empty_callout = OverlayCommand {
+            verb: OverlayVerb::Callout,
+            label: Some("   ".into()),
+            ..highlight.clone()
+        };
+        assert_eq!(
+            empty_callout.validate().unwrap_err().code,
+            "invalid_overlay"
+        );
+        let clear = OverlayCommand {
+            action_id: "ov-2".into(),
+            observation_id: None,
+            verb: OverlayVerb::Clear,
+            bounds: None,
+            x: None,
+            y: None,
+            label: None,
+            color: None,
+            duration_ms: None,
+        };
+        assert!(clear.validate().is_ok());
     }
 }

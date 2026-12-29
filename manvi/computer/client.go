@@ -473,6 +473,7 @@ var readOnlyOps = map[string]bool{
 	"observe":        true,
 	"resolve":        true,
 	"resolve_target": true,
+	"overlay":        true,
 	"pause":          true,
 	"detach":         true,
 }
@@ -512,27 +513,38 @@ func (c *Client) Probe(ctx context.Context) (json.RawMessage, error) {
 	return c.Call(ctx, "probe", nil, nil)
 }
 func (c *Client) Attach(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
-	return c.attach(ctx, runID, pid, readOnly, false)
+	return c.attach(ctx, runID, pid, readOnly, false, false)
 }
 
 // AttachFocused explicitly authorizes focusing the selected application's window
 // before attachment. This avoids capturing an unfocused Stage Manager thumbnail.
 func (c *Client) AttachFocused(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
-	return c.attach(ctx, runID, pid, readOnly, true)
+	return c.attach(ctx, runID, pid, readOnly, true, false)
 }
 
-func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly []Selector, focus bool) (Session, error) {
+// AttachGuide attaches in strict non-mutating guide mode without stealing focus.
+// The broker refuses all mutating operations (act, human_act, approve, focus)
+// on a guide-mode session and permits only observation and visual overlays.
+func (c *Client) AttachGuide(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
+	return c.attach(ctx, runID, pid, readOnly, false, true)
+}
+
+func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly []Selector, focus, guideMode bool) (Session, error) {
 	if runID == "" || pid == 0 {
 		return Session{}, errors.New("run identity and target PID required")
+	}
+	if guideMode && focus {
+		return Session{}, errors.New("guide mode cannot request window focus")
 	}
 	if readOnly == nil {
 		readOnly = []Selector{}
 	}
 	payload, err := json.Marshal(struct {
-		PID      uint32     `json:"pid"`
-		ReadOnly []Selector `json:"read_only_targets"`
-		Focus    bool       `json:"focus"`
-	}{pid, readOnly, focus})
+		PID       uint32     `json:"pid"`
+		ReadOnly  []Selector `json:"read_only_targets"`
+		Focus     bool       `json:"focus"`
+		GuideMode bool       `json:"guide_mode,omitempty"`
+	}{pid, readOnly, focus, guideMode})
 	if err != nil {
 		return Session{}, err
 	}
@@ -705,4 +717,29 @@ func (c *Client) Resume(ctx context.Context, s Session, observationID string) (S
 // operation.
 func (c *Client) HumanAct(ctx context.Context, s Session, a Action) (Receipt, error) {
 	return c.dispatch(ctx, "human_act", s, a, "human receipt identity mismatch")
+}
+
+// ShowOverlay sends a non-mutating visual guide overlay command (highlight,
+// pointer, callout, or clear) to the native broker. Overlays are strictly
+// click-through and never steal focus or mutate OS input state.
+func (c *Client) ShowOverlay(ctx context.Context, s Session, cmd OverlayCommand) (OverlayReceipt, error) {
+	if err := cmd.Validate(); err != nil {
+		return OverlayReceipt{}, err
+	}
+	payload, err := json.Marshal(cmd)
+	if err != nil {
+		return OverlayReceipt{}, err
+	}
+	raw, err := c.Call(ctx, "overlay", &s, payload)
+	if err != nil {
+		return OverlayReceipt{}, err
+	}
+	var receipt OverlayReceipt
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return OverlayReceipt{}, err
+	}
+	if receipt.ActionID != cmd.ActionID || receipt.Verb != cmd.Verb {
+		return OverlayReceipt{}, errors.New("overlay receipt identity mismatch")
+	}
+	return receipt, nil
 }

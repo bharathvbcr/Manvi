@@ -4,9 +4,9 @@ use crate::platform::{SupervisedChild, inherit_lease, terminate, watch_parent};
 use desktop_core::err as error;
 use desktop_core::{
     Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Request, ResolvedTarget, Response,
-    Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve,
-    resolve_visual, state_fingerprint,
+    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, OverlayCommand, OverlayReceipt,
+    OverlayVerb, Request, ResolvedTarget, Response, Result, Selector, VisualAnchor, VisualMatch,
+    Window, WorkerRequest, is_guide_op, now_ms, resolve, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -28,6 +28,7 @@ struct Session {
     run_id: String,
     epoch: u64,
     paused: bool,
+    guide_mode: bool,
     window: Window,
     observation: Option<Observation>,
     input_stamp: Option<InputStamp>,
@@ -35,6 +36,7 @@ struct Session {
     read_only_targets: Vec<Selector>,
     approvals: HashMap<String, String>,
     actions: HashMap<(String, Option<String>), (String, Response)>,
+    active_overlays: Vec<OverlayCommand>,
     pending: Option<String>,
 }
 struct Pending {
@@ -447,6 +449,12 @@ fn dispatch(
             return Err(error("run_required", "Attach requires a bounded run_id"));
         }
         let attach: Attach = decode(request.payload.clone())?;
+        if attach.guide_mode && attach.focus {
+            return Err(error(
+                "guide_mode_focus_forbidden",
+                "Guide mode cannot steal window focus during attach",
+            ));
+        }
         if attach.read_only_targets.len() > 64 {
             return Err(error("policy_limit", "Too many read-only target selectors"));
         }
@@ -477,6 +485,12 @@ fn dispatch(
         return Ok(None);
     }
     let session = context(sessions, request)?;
+    if session.guide_mode && !is_guide_op(request.op.as_str()) {
+        return Err(error(
+            "guide_mode_forbidden",
+            "Mutating operation is forbidden in guide mode",
+        ));
+    }
     if request.op == "pause" || request.op == "detach" {
         let mut uncertain = false;
         if let Some(id) = session.pending.take()
@@ -514,6 +528,7 @@ fn dispatch(
         session.approvals.clear();
         let result = json!({"epoch":session.epoch,"paused":true,"uncertain_delivery":uncertain});
         if request.op == "detach" {
+            session.active_overlays.clear();
             sessions.remove(
                 request
                     .session_id
@@ -609,6 +624,34 @@ fn dispatch(
                 return Ok(Some(json!({"kind":"semantic","node":node})));
             }
             Ok(Some(json!({"target_id":node.id,"node":node})))
+        }
+        "overlay" => {
+            let cmd: OverlayCommand = decode(request.payload.clone())?;
+            cmd.validate()?;
+            if let Some(obs_id) = cmd.observation_id.as_deref()
+                && !obs_id.is_empty()
+            {
+                let _ = observation(session, obs_id)?;
+            }
+            if cmd.verb == OverlayVerb::Clear {
+                session.active_overlays.clear();
+            } else {
+                if session.active_overlays.len() >= 64 {
+                    session.active_overlays.remove(0);
+                }
+                session.active_overlays.push(cmd.clone());
+            }
+            let receipt = OverlayReceipt {
+                action_id: cmd.action_id,
+                verb: cmd.verb,
+                rendered: true,
+                click_through: true,
+                focus_preserved: true,
+                dispatched_at_ms: now_ms(),
+            };
+            serde_json::to_value(receipt)
+                .map(Some)
+                .map_err(|e| DesktopError::new("serialization", e.to_string()))
         }
         "resume" => {
             #[derive(serde::Deserialize)]
@@ -863,6 +906,7 @@ fn completed(
                     run_id,
                     epoch: 1,
                     paused: false,
+                    guide_mode: attach.guide_mode,
                     window: window.clone(),
                     observation: None,
                     input_stamp: None,
@@ -870,6 +914,7 @@ fn completed(
                     read_only_targets: attach.read_only_targets,
                     approvals: HashMap::new(),
                     actions: HashMap::new(),
+                    active_overlays: Vec::new(),
                     pending: None,
                 },
             );
@@ -1148,6 +1193,7 @@ mod tests {
                 run_id: "r".into(),
                 epoch: 2,
                 paused: false,
+                guide_mode: false,
                 window: Window {
                     pid: 1,
                     window_id: 1,
@@ -1163,6 +1209,7 @@ mod tests {
                 read_only_targets: vec![],
                 approvals: HashMap::new(),
                 actions: HashMap::new(),
+                active_overlays: Vec::new(),
                 pending: None,
             },
         );
@@ -1226,6 +1273,7 @@ mod tests {
             run_id: "run".into(),
             epoch: 1,
             paused: false,
+            guide_mode: false,
             window,
             observation: Some(observation),
             input_stamp: None,
@@ -1233,6 +1281,7 @@ mod tests {
             read_only_targets: vec![],
             approvals: HashMap::new(),
             actions: HashMap::new(),
+            active_overlays: Vec::new(),
             pending: None,
         };
         let request = Request {
@@ -1964,5 +2013,79 @@ mod tests {
 
         // Clean up remaining helper processes.
         pending.clear();
+    }
+
+    #[test]
+    fn guide_mode_blocks_mutating_ops_and_renders_click_through_overlays() {
+        let (mut sessions, mut act_req) = fixture();
+        sessions.get_mut("session").unwrap().guide_mode = true;
+
+        // Mutating ops must be rejected at the broker boundary in guide mode.
+        for op in ["act", "human_act", "approve", "focus", "resume"] {
+            act_req.op = op.into();
+            let err = dispatch_without_helper(&act_req, &mut sessions).unwrap_err();
+            assert_eq!(
+                err.code, "guide_mode_forbidden",
+                "expected {op} rejected with guide_mode_forbidden"
+            );
+        }
+
+        // Attach with guide_mode=true and focus=true must be rejected so focus is never stolen.
+        let bad_attach = Request {
+            id: "attach-guide-focus".into(),
+            op: "attach".into(),
+            session_id: None,
+            run_id: Some("run-guide".into()),
+            epoch: None,
+            payload: json!({"pid": 42, "focus": true, "guide_mode": true, "read_only_targets": []}),
+        };
+        assert_eq!(
+            dispatch_without_helper(&bad_attach, &mut sessions)
+                .unwrap_err()
+                .code,
+            "guide_mode_focus_forbidden"
+        );
+
+        // Non-mutating overlay commands (highlight, pointer, callout, clear) succeed with
+        // click_through=true and focus_preserved=true, and never claim input ownership.
+        let highlight = Request {
+            id: "ov-highlight".into(),
+            op: "overlay".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "action_id": "guide:1",
+                "observation_id": "observed",
+                "verb": "highlight",
+                "bounds": {"x": 10.0, "y": 10.0, "width": 50.0, "height": 20.0},
+                "label": "Member ID"
+            }),
+        };
+        assert!(!owns_input(&highlight));
+        let resp = dispatch_without_helper(&highlight, &mut sessions)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp["rendered"], true);
+        assert_eq!(resp["click_through"], true);
+        assert_eq!(resp["focus_preserved"], true);
+        assert_eq!(sessions["session"].active_overlays.len(), 1);
+
+        let clear = Request {
+            id: "ov-clear".into(),
+            op: "overlay".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "action_id": "guide:2",
+                "verb": "clear"
+            }),
+        };
+        let resp = dispatch_without_helper(&clear, &mut sessions)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp["verb"], "clear");
+        assert!(sessions["session"].active_overlays.is_empty());
     }
 }

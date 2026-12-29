@@ -39,6 +39,7 @@ type Control struct {
 	reply chan<- error
 }
 type Record struct {
+	SchemaVersion int             `json:"schema_version,omitempty"`
 	Kind          string          `json:"kind"`
 	Stage         string          `json:"stage,omitempty"`
 	StepKind      string          `json:"step_kind,omitempty"`
@@ -50,6 +51,7 @@ type Record struct {
 	Observation   *Observation    `json:"observation,omitempty"`
 	Receipt       *Receipt        `json:"receipt,omitempty"`
 	Event         *workflow.Event `json:"event,omitempty"`
+	Timing        *ActionTiming   `json:"timing,omitempty"`
 	Reason        string          `json:"reason,omitempty"`
 }
 type RunOptions struct {

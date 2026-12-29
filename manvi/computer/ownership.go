@@ -45,5 +45,9 @@ func ownedRecord(r Record) Record {
 		receipt := *r.Receipt
 		r.Receipt = &receipt
 	}
+	if r.Timing != nil {
+		timing := *r.Timing
+		r.Timing = &timing
+	}
 	return r
 }
