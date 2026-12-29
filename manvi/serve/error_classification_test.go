@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
+	"github.com/bharathvbcr/Manvi/hosttelemetry"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
 
@@ -478,6 +479,7 @@ func TestAllBusyRefusalSourcesHaveDistinctReasonsAndBoundedRetryAfter(t *testing
 	allBusyReasons := []string{
 		laneErr.Reason,
 		hostErr.Reason,
+		ReasonHostSensorUnavailable,
 		mgPressErr.Reason,
 		mgSwapErr.Reason,
 		ReasonSessionCapReached,
@@ -497,5 +499,256 @@ func TestAllBusyRefusalSourcesHaveDistinctReasonsAndBoundedRetryAfter(t *testing
 			t.Fatalf("duplicate E_BUSY reason %q", reason)
 		}
 		seen[reason] = true
+	}
+}
+
+func TestLiveMemguardAndLocalStewardAdmissionRefusals(t *testing.T) {
+	t.Run("live memguard severe pressure includes op subject, reason, and retry_after_ms", func(t *testing.T) {
+		steward := NewHostResourceSteward(HostResourceConfig{
+			SkipInitialSample: true,
+		})
+		steward.memguardTier = func() MemguardTierSnapshot {
+			return MemguardTierSnapshot{
+				Connected: true,
+				HasTier:   true,
+				Tier:      ResourceTierSevere,
+				RawTier:   ResourceTierSevere,
+				Reasons:   []string{"mem_avail_mib=512.0 (severe)"},
+			}
+		}
+		for _, tc := range []struct {
+			op      AdmissionOperation
+			subject string
+		}{
+			{AdmissionOpLaunch, "new managed runs"},
+			{AdmissionOpContinue, "managed run continuations"},
+			{AdmissionOpMavi, "Mavi sessions"},
+		} {
+			err := steward.CheckAdmissionFor(tc.op)
+			wire := wireError(t, "live memguard severe "+string(tc.op), err)
+			assertWireFields(t, "live memguard severe "+string(tc.op), wire, ErrBusy, true, ReasonHostPressureSevere, true)
+			if wire.RetryAfterMs != retryAfterPressureMs {
+				t.Errorf("op=%q: retry_after_ms = %d, want %d", tc.op, wire.RetryAfterMs, retryAfterPressureMs)
+			}
+			if !strings.Contains(wire.Message, tc.subject) {
+				t.Errorf("op=%q: message %q missing operation subject %q", tc.op, wire.Message, tc.subject)
+			}
+		}
+	})
+
+	t.Run("live memguard and daemon snapshots derive sensor_unavailable and mixed causes", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			reasons     []string
+			wantCause   EscalationCause
+			wantReason  string
+			wantMsgSub  string
+			rejectMsgIn string
+		}{
+			{
+				name:        "sensor_unavailable only",
+				reasons:     []string{"sensor_unavailable: mem_avail_mib (3/3); severe: missing for 3 consecutive samples"},
+				wantCause:   EscalationCauseSensorUnavailable,
+				wantReason:  ReasonHostSensorUnavailable,
+				wantMsgSub:  "telemetry sensors are unavailable",
+				rejectMsgIn: "host resource pressure is severe",
+			},
+			{
+				name:       "mixed sensor and pressure",
+				reasons:    []string{"sensor_unavailable: disk_free_gib (1/3); severe: no successful reading", "mem_avail_mib=512.0 (severe)"},
+				wantCause:  EscalationCauseMixed,
+				wantReason: ReasonHostSensorUnavailable,
+				wantMsgSub: "telemetry sensors are unavailable",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run("live/"+tc.name, func(t *testing.T) {
+				steward := NewHostResourceSteward(HostResourceConfig{
+					SkipInitialSample: true,
+				})
+				steward.memguardTier = func() MemguardTierSnapshot {
+					return MemguardTierSnapshot{
+						Connected: true,
+						HasTier:   true,
+						Tier:      ResourceTierSevere,
+						RawTier:   ResourceTierSevere,
+						Reasons:   tc.reasons,
+					}
+				}
+				if got := steward.Status().Cause; got != tc.wantCause {
+					t.Errorf("Status().Cause = %q, want %q", got, tc.wantCause)
+				}
+				if got := steward.Directives().Cause; got != tc.wantCause {
+					t.Errorf("Directives().Cause = %q, want %q", got, tc.wantCause)
+				}
+				err := steward.CheckAdmissionFor(AdmissionOpContinue)
+				wire := wireError(t, tc.name, err)
+				assertWireFields(t, tc.name, wire, ErrBusy, true, tc.wantReason, true)
+				if wire.RetryAfterMs != retryAfterPressureMs {
+					t.Errorf("retry_after_ms = %d, want %d", wire.RetryAfterMs, retryAfterPressureMs)
+				}
+				if !strings.Contains(wire.Message, "managed run continuations") {
+					t.Errorf("message %q missing op subject", wire.Message)
+				}
+				if !strings.Contains(strings.ToLower(wire.Message), tc.wantMsgSub) {
+					t.Errorf("message %q missing %q", wire.Message, tc.wantMsgSub)
+				}
+				if tc.rejectMsgIn != "" && strings.Contains(strings.ToLower(wire.Message), tc.rejectMsgIn) {
+					t.Errorf("message %q unexpectedly contains %q", wire.Message, tc.rejectMsgIn)
+				}
+			})
+
+			t.Run("daemon_snapshot/"+tc.name, func(t *testing.T) {
+				steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+				snap := hosttelemetry.HostSnapshot{
+					Tier:    ResourceTierSevere,
+					RawTier: ResourceTierSevere,
+					Reasons: tc.reasons,
+				}
+				st := steward.observeDaemonSnapshot(calmSample(), snap)
+				if st.Cause != tc.wantCause {
+					t.Errorf("observeDaemonSnapshot Cause = %q, want %q", st.Cause, tc.wantCause)
+				}
+				if got := steward.Directives().Cause; got != tc.wantCause {
+					t.Errorf("Directives().Cause = %q, want %q", got, tc.wantCause)
+				}
+				err := steward.CheckAdmissionFor(AdmissionOpMavi)
+				wire := wireError(t, "daemon "+tc.name, err)
+				assertWireFields(t, "daemon "+tc.name, wire, ErrBusy, true, tc.wantReason, true)
+				if !strings.Contains(wire.Message, "Mavi sessions") {
+					t.Errorf("message %q missing Mavi subject", wire.Message)
+				}
+			})
+		}
+	})
+
+	t.Run("local steward sensor_unavailable emits non-pressure reason", func(t *testing.T) {
+		steward := &HostResourceSteward{
+			status: HostResourceStatusResult{
+				Tier:    ResourceTierSevere,
+				Cause:   EscalationCauseSensorUnavailable,
+				Reasons: []string{"sensor_unavailable: mem_avail_mib (3/3)"},
+			},
+		}
+		err := steward.CheckAdmissionFor(AdmissionOpLaunch)
+		wire := wireError(t, "local sensor unavailable", err)
+		assertWireFields(t, "local sensor unavailable", wire, ErrBusy, true, ReasonHostSensorUnavailable, true)
+		if wire.RetryAfterMs != retryAfterPressureMs {
+			t.Errorf("retry_after_ms = %d, want %d", wire.RetryAfterMs, retryAfterPressureMs)
+		}
+	})
+}
+
+func TestMemguardSchemaMismatchReturnsNonRetryableDependency(t *testing.T) {
+	steward := NewHostResourceSteward(HostResourceConfig{
+		SkipInitialSample: true,
+	})
+	steward.memguardTier = func() MemguardTierSnapshot {
+		return MemguardTierSnapshot{
+			Connected: true,
+			SchemaErr: "unsupported schema_version 99",
+		}
+	}
+	stErr := steward.CheckAdmissionFor(AdmissionOpContinue)
+	stWire := wireError(t, "steward schema mismatch", stErr)
+	assertWireFields(t, "steward schema mismatch", stWire, ErrDependency, false, ReasonMemguardSchemaMismatch, false)
+	if !strings.Contains(stWire.Message, "managed run continuations") {
+		t.Errorf("steward schema mismatch message %q missing op subject", stWire.Message)
+	}
+	if raw, err := json.Marshal(stWire); err != nil {
+		t.Fatal(err)
+	} else if strings.Contains(string(raw), "retry_after_ms") {
+		t.Errorf("steward schema mismatch JSON must omit retry_after_ms, got %s", raw)
+	}
+
+	mg := &MemguardClient{
+		connected: true,
+		schemaErr: "unsupported schema_version 99",
+	}
+	mgErr := mg.AdmissionErrorFor(AdmissionOpMavi)
+	mgWire := wireError(t, "memguard client schema mismatch", mgErr)
+	assertWireFields(t, "memguard client schema mismatch", mgWire, ErrDependency, false, ReasonMemguardSchemaMismatch, false)
+	if !strings.Contains(mgWire.Message, "Mavi sessions") {
+		t.Errorf("memguard client schema mismatch message %q missing op subject", mgWire.Message)
+	}
+	if raw, err := json.Marshal(mgWire); err != nil {
+		t.Fatal(err)
+	} else if strings.Contains(string(raw), "retry_after_ms") {
+		t.Errorf("memguard client schema mismatch JSON must omit retry_after_ms, got %s", raw)
+	}
+}
+
+func TestMemguardFormatAdmissionWithForgeCauseAccuracy(t *testing.T) {
+	t.Run("sensor_unavailable withForge does not blame critical memory pressure", func(t *testing.T) {
+		mg := &MemguardClient{
+			connected: true,
+			hasTier:   true,
+			tier:      hosttelemetry.TierSevere,
+			reasons:   []string{"sensor_unavailable: disk_free_gib (3/3); severe: missing for 3 consecutive samples"},
+		}
+		err := mg.AdmissionErrorWithForgeFor(AdmissionOpLaunch, true, "forge available")
+		wire := wireError(t, "memguard sensor withForge", err)
+		assertWireFields(t, "memguard sensor withForge", wire, ErrBusy, true, ReasonHostSensorUnavailable, true)
+		if strings.Contains(strings.ToLower(wire.Message), "critical memory pressure") {
+			t.Errorf("sensor_unavailable withForge falsely blamed critical memory pressure: %q", wire.Message)
+		}
+		if !strings.Contains(strings.ToLower(wire.Message), "sensor") {
+			t.Errorf("sensor_unavailable withForge missing sensor explanation: %q", wire.Message)
+		}
+	})
+
+	t.Run("disk severe pressure withForge does not blame critical memory pressure", func(t *testing.T) {
+		mg := &MemguardClient{
+			connected: true,
+			hasTier:   true,
+			tier:      hosttelemetry.TierSevere,
+			reasons:   []string{"disk_free_gib=1.0 (severe)"},
+		}
+		err := mg.AdmissionErrorWithForgeFor(AdmissionOpContinue, true, "forge available")
+		wire := wireError(t, "memguard disk severe withForge", err)
+		assertWireFields(t, "memguard disk severe withForge", wire, ErrBusy, true, ReasonMemguardPressure, true)
+		if strings.Contains(strings.ToLower(wire.Message), "critical memory pressure") {
+			t.Errorf("disk severe withForge falsely blamed critical memory pressure: %q", wire.Message)
+		}
+		if !strings.Contains(wire.Message, "managed run continuations") {
+			t.Errorf("disk severe withForge missing op subject: %q", wire.Message)
+		}
+	})
+}
+
+func TestExpirePressureHoldReturnsNonRetryableClosedWithReason(t *testing.T) {
+	r := &ManagedRunner{}
+	rc := &continueReceipt{digest: "d1", turn: 2, queued: true, done: make(chan struct{})}
+	c := &continuation{
+		parked:       true,
+		pressureHeld: true,
+		holdReason:   "severe host pressure",
+		receipts:     map[string]*continueReceipt{"req-1": rc},
+		queued:       []*continueRequest{{id: "req-1", message: "next", fromQueue: true, receipt: rc}},
+	}
+	job := &managedJob{
+		id:   "run-hold-expire",
+		done: make(chan struct{}),
+		cont: c,
+	}
+
+	if ok := r.expirePressureHold(job, c, "severe host pressure"); !ok {
+		t.Fatal("expirePressureHold returned false, want true")
+	}
+	if !c.ended {
+		t.Fatal("expected c.ended = true after expirePressureHold")
+	}
+	select {
+	case <-rc.done:
+	default:
+		t.Fatal("queued receipt was not finished")
+	}
+	wire := wireError(t, "expirePressureHold", rc.err)
+	assertWireFields(t, "expirePressureHold", wire, ErrClosed, false, ReasonPressureHoldExpired, false)
+	if raw, err := json.Marshal(wire); err != nil {
+		t.Fatal(err)
+	} else if strings.Contains(string(raw), "retry_after_ms") {
+		t.Errorf("expirePressureHold JSON must omit retry_after_ms, got %s", raw)
 	}
 }

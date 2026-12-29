@@ -220,11 +220,11 @@ func TestCrossGuardCoherenceScenarios(t *testing.T) {
 	if !strings.Contains(logBuf.String(), "refusing unsupported memguard event schema") {
 		t.Fatalf("expected loud log on unknown schema version, got %q", logBuf.String())
 	}
-	if err := client.AdmissionError(); err == nil || err.Code != ErrBusy {
-		t.Fatalf("unknown IPC schema_version should fail closed with E_BUSY, got %+v", err)
+	if err := client.AdmissionError(); err == nil || err.Code != ErrDependency || err.Retryable || err.Reason != ReasonMemguardSchemaMismatch || err.RetryAfterMs != 0 {
+		t.Fatalf("unknown IPC schema_version should fail closed with non-retryable E_DEPENDENCY (%q), got %+v", ReasonMemguardSchemaMismatch, err)
 	}
-	if err := steward.CheckAdmission(); err == nil || err.Code != ErrBusy {
-		t.Fatalf("steward under unknown IPC schema_version should fail closed with E_BUSY, got %+v", err)
+	if err := steward.CheckAdmission(); err == nil || err.Code != ErrDependency || err.Retryable || err.Reason != ReasonMemguardSchemaMismatch || err.RetryAfterMs != 0 {
+		t.Fatalf("steward under unknown IPC schema_version should fail closed with non-retryable E_DEPENDENCY (%q), got %+v", ReasonMemguardSchemaMismatch, err)
 	}
 
 	// Unknown schema_version in state.json must be rejected loudly by readHostStateSnapshot.

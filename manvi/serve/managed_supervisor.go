@@ -272,6 +272,15 @@ func canonicalReasonKeys(reasons []string) []string {
 	return out
 }
 
+func hasNewReasonKey(current, previous []string) bool {
+	for _, k := range current {
+		if !slices.Contains(previous, k) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkMidTurnAdvisory inspects the steward for a mid-turn tier escalation (or
 // newly added cause while elevated/severe), refreshes SupervisorTelemetry, and
 // returns a non-terminal advisory event when one should be emitted.
@@ -295,14 +304,15 @@ func (s *supervisedSession) checkMidTurnAdvisory() (codingagent.Event, bool) {
 	prevRank := s.lastNotifiedTier.Rank()
 	curRank := dirs.Tier.Rank()
 	escalated := curRank > prevRank
-	causesChanged := curRank == prevRank && !slices.Equal(keys, s.lastNotifiedReasonKey)
+	newCauseAdded := curRank == prevRank && hasNewReasonKey(keys, s.lastNotifiedReasonKey)
 
-	// Always track the latest tier and cause set so de-escalation resets the
-	// threshold and a later re-escalation emits again.
+	// Always track the latest tier and cause set so de-escalation or partial
+	// recovery resets the baseline and a later re-escalation or returning cause
+	// emits again.
 	s.lastNotifiedTier = dirs.Tier
 	s.lastNotifiedReasonKey = keys
 
-	if !escalated && !causesChanged {
+	if !escalated && !newCauseAdded {
 		return codingagent.Event{}, false
 	}
 
