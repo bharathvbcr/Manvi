@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
 	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -137,43 +138,30 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		offloaded bool
 		advisory  execAdvisory
 	)
+	var leaseNotes []string
 	if offloadTimeout > 0 {
 		offloadCtx, offloadCancel := context.WithTimeout(ctx, offloadTimeout)
 		defer offloadCancel()
 		activeTimeout = offloadTimeout
-		outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command)
+		if plan := cmdclassify.Split(args.Command, nil); plan.Route == cmdclassify.RouteSplit {
+			var splitErrRes *tools.Result
+			outText, exitCode, timedOut, runErr, splitErrRes = r.execSplitCommand(ctx, offloadCtx, localExecTimeout, plan.Phases, &advisory, &leaseNotes)
+			if splitErrRes != nil {
+				return *splitErrRes
+			}
+			offloaded = true
+		} else {
+			outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command)
+		}
 	}
-	var leaseNotes []string
 	if !offloaded {
-		// Acquire a PID-bound Mac host build lease outside containedShellArgv
-		// (never inside the Seatbelt/bwrap sandbox) using its own capped wait
-		// independent of the 5-minute command execution timeout.
-		releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, args.Command, "adhoc", "manvi:exec")
-		if leaseErr != nil {
-			return tools.Errorf("acquiring Mac build lease: %v", leaseErr)
-		}
-		if leaseNote != "" {
-			leaseNotes = append(leaseNotes, leaseNote)
-		}
-		defer releaseLease()
-
 		activeTimeout = localExecTimeout
-		cmdCtx, cancel := context.WithTimeout(ctx, localExecTimeout)
-		defer cancel()
-
-		// Containment is built after the gate and before anything runs, and an
-		// argv that could not be contained is never run uncontained.
-		wrapped, err := r.containedShellArgv(cmdCtx, args.Command)
-		if err != nil {
-			return tools.Errorf("%v", err)
-		}
-		defer func() { _ = wrapped.Close() }()
-
-		env, clamp := r.localExecEnvDetailedFor(r.deps.Root, leaseAcquired)
-		advisory.applyClamp(clamp)
-
 		start = time.Now()
-		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
+		var localErrRes *tools.Result
+		outText, exitCode, timedOut, runErr, localErrRes = r.execLocalPhase(ctx, args.Command, localExecTimeout, &advisory, &leaseNotes)
+		if localErrRes != nil {
+			return *localErrRes
+		}
 	}
 	elapsed := time.Since(start)
 
@@ -205,6 +193,91 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	res.Degraded = append(res.Degraded, leaseNotes...)
 	res.Degraded = append(res.Degraded, run.notes...)
 	return res
+}
+
+func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout time.Duration, advisory *execAdvisory, leaseNotes *[]string) (string, int, bool, error, *tools.Result) {
+	// Acquire a PID-bound Mac host build lease outside containedShellArgv
+	// (never inside the Seatbelt/bwrap sandbox) using its own capped wait
+	// independent of the 5-minute command execution timeout.
+	releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "adhoc", "manvi:exec")
+	if leaseErr != nil {
+		errRes := tools.Errorf("acquiring Mac build lease: %v", leaseErr)
+		return "", 0, false, nil, &errRes
+	}
+	if leaseNote != "" {
+		*leaseNotes = append(*leaseNotes, leaseNote)
+	}
+	defer releaseLease()
+
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Containment is built after the gate and before anything runs, and an
+	// argv that could not be contained is never run uncontained.
+	wrapped, err := r.containedShellArgv(cmdCtx, command)
+	if err != nil {
+		errRes := tools.Errorf("%v", err)
+		return "", 0, false, nil, &errRes
+	}
+	defer func() { _ = wrapped.Close() }()
+
+	env, clamp := r.localExecEnvDetailedFor(r.deps.Root, leaseAcquired)
+	advisory.applyClamp(clamp)
+
+	outText, exitCode, timedOut, runErr := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
+	return outText, exitCode, timedOut, runErr, nil
+}
+
+func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, localTimeout time.Duration, phases []cmdclassify.Phase, advisory *execAdvisory, leaseNotes *[]string) (string, int, bool, error, *tools.Result) {
+	var out strings.Builder
+	appendOut := func(s string) {
+		if s == "" {
+			return
+		}
+		if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
+			out.WriteByte('\n')
+		}
+		out.WriteString(s)
+	}
+
+	var (
+		exitCode int
+		timedOut bool
+		runErr   error
+	)
+	for i, phase := range phases {
+		if i > 0 && phase.Operator == "&&" && exitCode != 0 {
+			break
+		}
+		if phase.Route == cmdclassify.RouteForge {
+			pOut, pCode, pTimedOut, pErr, pOffloaded, fb := r.tryForgeOffloadDetailed(offloadCtx, phase.Command)
+			if pOffloaded {
+				appendOut(pOut)
+				exitCode = pCode
+				timedOut = pTimedOut
+				runErr = pErr
+				if timedOut || runErr != nil {
+					break
+				}
+				continue
+			}
+			if advisory.ForgeFallback == "" && fb != "" {
+				advisory.ForgeFallback = fb
+			}
+		}
+		pOut, pCode, pTimedOut, pErr, errRes := r.execLocalPhase(ctx, phase.Command, localTimeout, advisory, leaseNotes)
+		if errRes != nil {
+			return out.String(), 0, false, nil, errRes
+		}
+		appendOut(pOut)
+		exitCode = pCode
+		timedOut = pTimedOut
+		runErr = pErr
+		if timedOut || runErr != nil {
+			break
+		}
+	}
+	return out.String(), exitCode, timedOut, runErr, nil
 }
 
 func formatExecTimeout(d time.Duration) string {

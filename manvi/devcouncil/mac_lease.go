@@ -10,11 +10,11 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
 	"github.com/bharathvbcr/Manvi/manvi/internal/unixpeer"
 )
 
@@ -204,30 +204,17 @@ func validateMacLeaseSockPath(sock, root string) error {
 	return nil
 }
 
-var (
-	reGoTest      = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgo\s+test\b`) })
-	reGoBuild     = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgo\s+build\b`) })
-	reCargoBuild  = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bcargo\s+build\b`) })
-	reCargoClippy = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bcargo\s+clippy\b`) })
-)
-
 // macLeaseClass selects "heavy" for full builds/tests and "light" for narrow or
-// quick commands, independently of forge-route offload eligibility.
+// quick commands, derived from the shared cmdclassify package.
 func macLeaseClass(command string) string {
-	if reCargoBuild().MatchString(command) {
+	plan := cmdclassify.Split(command, nil)
+	if plan.Class == cmdclassify.ClassHeavy || plan.Class == cmdclassify.ClassGPU {
 		return "heavy"
 	}
-	if reGoBuild().MatchString(command) && (strings.Contains(command, "./...") || strings.Contains(command, "-race")) {
-		return "heavy"
-	}
-	if looksOffloadableCommand(command) {
-		if reCargoClippy().MatchString(command) {
-			return "light"
+	for _, p := range plan.Phases {
+		if p.Class == cmdclassify.ClassHeavy || p.Class == cmdclassify.ClassGPU {
+			return "heavy"
 		}
-		if reGoTest().MatchString(command) && !strings.Contains(command, "-race") && !strings.Contains(command, "./...") {
-			return "light"
-		}
-		return "heavy"
 	}
 	return "light"
 }
