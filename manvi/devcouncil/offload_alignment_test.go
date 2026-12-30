@@ -116,7 +116,7 @@ func TestSplitCommandReportsTheStepThatFailed(t *testing.T) {
 	if len(phases) != 2 {
 		t.Fatalf("got %d phases, want 2", len(phases))
 	}
-	run := func(ctx context.Context, local time.Duration) splitOutcome {
+	run := func(ctx context.Context, local time.Duration) phaseOutcome {
 		reg := newAdvisoryExecRegistry(t, fakeBin, nil)
 		var (
 			advisory execAdvisory

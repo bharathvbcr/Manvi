@@ -158,11 +158,11 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	if !offloaded {
 		activeTimeout = localExecTimeout
 		start = time.Now()
-		var localErrRes *tools.Result
-		outText, exitCode, timedOut, runErr, localErrRes = r.execLocalPhase(ctx, args.Command, localExecTimeout, &advisory, &leaseNotes)
-		if localErrRes != nil {
-			return *localErrRes
+		local := r.execLocalPhase(ctx, args.Command, localExecTimeout, &advisory, &leaseNotes)
+		if local.refused != nil {
+			return *local.refused
 		}
+		outText, exitCode, timedOut, runErr = local.out, local.exitCode, local.timedOut, local.runErr
 	}
 	elapsed := time.Since(start)
 
@@ -196,14 +196,14 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	return res
 }
 
-func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout time.Duration, advisory *execAdvisory, leaseNotes *[]string) (string, int, bool, error, *tools.Result) {
+func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout time.Duration, advisory *execAdvisory, leaseNotes *[]string) phaseOutcome {
 	// Acquire a PID-bound Mac host build lease outside containedShellArgv
 	// (never inside the Seatbelt/bwrap sandbox) using its own capped wait
 	// independent of the 5-minute command execution timeout.
 	releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "adhoc", "manvi:exec")
 	if leaseErr != nil {
-		errRes := tools.Errorf("acquiring Mac build lease: %v", leaseErr)
-		return "", 0, false, nil, &errRes
+		refused := tools.Errorf("acquiring Mac build lease: %v", leaseErr)
+		return phaseOutcome{refused: &refused}
 	}
 	if leaseNote != "" {
 		*leaseNotes = append(*leaseNotes, leaseNote)
@@ -217,8 +217,8 @@ func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout t
 	// argv that could not be contained is never run uncontained.
 	wrapped, err := r.containedShellArgv(cmdCtx, command)
 	if err != nil {
-		errRes := tools.Errorf("%v", err)
-		return "", 0, false, nil, &errRes
+		refused := tools.Errorf("%v", err)
+		return phaseOutcome{refused: &refused}
 	}
 	defer func() { _ = wrapped.Close() }()
 
@@ -226,12 +226,13 @@ func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout t
 	advisory.applyClamp(clamp)
 
 	outText, exitCode, timedOut, runErr := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
-	return outText, exitCode, timedOut, runErr, nil
+	return phaseOutcome{out: outText, exitCode: exitCode, timedOut: timedOut, timeout: timeout, runErr: runErr}
 }
 
-// splitOutcome is the result of a command run as phases. exitCode, timedOut,
-// timeout and runErr are those of the last phase that ran.
-type splitOutcome struct {
+// phaseOutcome is the result of one phase, or of a command run as phases: then
+// exitCode, timedOut, timeout and runErr are those of the last phase that ran.
+// refused is set when the phase could not start.
+type phaseOutcome struct {
 	out      string
 	exitCode int
 	timedOut bool
@@ -242,8 +243,8 @@ type splitOutcome struct {
 
 // execSplitCommand runs the forge phase and then the local one, as `&&` or `;`
 // between them says. A phase that forge hands back runs locally.
-func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTimeout, localTimeout time.Duration, phases []cmdclassify.Phase, advisory *execAdvisory, leaseNotes *[]string) splitOutcome {
-	var res splitOutcome
+func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTimeout, localTimeout time.Duration, phases []cmdclassify.Phase, advisory *execAdvisory, leaseNotes *[]string) phaseOutcome {
+	var res phaseOutcome
 	appendOut := func(s string) {
 		if res.out != "" && s != "" && !strings.HasSuffix(res.out, "\n") {
 			res.out += "\n"
@@ -271,10 +272,8 @@ func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTime
 			}
 		}
 		if !offloaded {
-			res.timeout = localTimeout
-			var refused *tools.Result
-			out, res.exitCode, res.timedOut, res.runErr, refused = r.execLocalPhase(ctx, phase.Command, localTimeout, advisory, leaseNotes)
-			if refused != nil {
+			local := r.execLocalPhase(ctx, phase.Command, localTimeout, advisory, leaseNotes)
+			if refused := local.refused; refused != nil {
 				if res.out != "" {
 					// The earlier phase did run: say so along with the refusal.
 					withOutput := tools.Errorf("%s\n\nThis part did not run: %s\nOutput of the part before it:\n%s", refused.Text, phase.Command, res.out)
@@ -283,6 +282,7 @@ func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTime
 				res.refused = refused
 				return res
 			}
+			out, res.exitCode, res.timedOut, res.timeout, res.runErr = local.out, local.exitCode, local.timedOut, local.timeout, local.runErr
 		}
 		appendOut(out)
 		if res.timedOut || res.runErr != nil {
