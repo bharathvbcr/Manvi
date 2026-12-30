@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/draw"
 	"image/png"
+	"math"
 	"strings"
 )
 
@@ -138,8 +139,9 @@ func (c *Client) reconstructObservation(s Session, o *Observation) error {
 			return fmt.Errorf("invalid screen delta PNG: %w", err)
 		}
 		pb := patchImg.Bounds()
-		if uint32(pb.Dx()) != w || uint32(pb.Dy()) != h {
-			return fmt.Errorf("screen delta image %dx%d does not match delta_rect %dx%d", pb.Dx(), pb.Dy(), w, h)
+		pw, ph := pb.Dx(), pb.Dy()
+		if pw < 0 || ph < 0 || int64(pw) != int64(w) || int64(ph) != int64(h) {
+			return fmt.Errorf("screen delta image %dx%d does not match delta_rect %dx%d", pw, ph, w, h)
 		}
 		reconstructed := image.NewRGBA(st.baseline.Bounds())
 		draw.Draw(reconstructed, reconstructed.Bounds(), st.baseline, st.baseline.Bounds().Min, draw.Src)
@@ -188,13 +190,17 @@ func (c *Client) reconstructObservation(s Session, o *Observation) error {
 		if err != nil {
 			return fmt.Errorf("invalid keyframe PNG: %w", err)
 		}
-		rgba := image.NewRGBA(image.Rect(0, 0, img.Bounds().Dx(), img.Bounds().Dy()))
+		bw, bh := img.Bounds().Dx(), img.Bounds().Dy()
+		if bw < 0 || bh < 0 || int64(bw) > math.MaxUint32 || int64(bh) > math.MaxUint32 {
+			return fmt.Errorf("invalid keyframe dimensions %dx%d", bw, bh)
+		}
+		rgba := image.NewRGBA(image.Rect(0, 0, bw, bh))
 		draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
 		st := c.deltaStateLocked(s.ID)
 		st.baseline = rgba
 		st.fullPNG = o.Screenshot.Base64
-		st.width = uint32(rgba.Bounds().Dx())
-		st.height = uint32(rgba.Bounds().Dy())
+		st.width = uint32(bw)
+		st.height = uint32(bh)
 		pushRing(st, *o)
 	}
 	return nil
