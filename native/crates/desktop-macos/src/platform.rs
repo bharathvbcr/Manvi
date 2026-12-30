@@ -120,13 +120,12 @@ fn element_attr(element: &AXUIElement, name: &str) -> Result<Option<CFRetained<A
 }
 fn batch_attrs(element: &AXUIElement, names: &[&str]) -> Result<Vec<Option<CFRetained<CFType>>>> {
     let cf_names: Vec<CFRetained<CFString>> = names.iter().map(|n| CFString::from_str(n)).collect();
-    let refs: Vec<&CFString> = cf_names.iter().map(|s| s.as_ref()).collect();
-    let array = CFArray::from_slice(&refs);
+    let array = CFArray::from_retained_objects(&cf_names);
     let mut raw = std::ptr::null();
     let status = unsafe {
         element.copy_multiple_attribute_values(
             array.as_opaque(),
-            AXCopyMultipleAttributeOptions::default(),
+            AXCopyMultipleAttributeOptions::empty(),
             NonNull::from(&mut raw),
         )
     };
@@ -240,7 +239,7 @@ fn unobscured(window: &Window) -> Result<()> {
         let layer_ptr = unsafe { dict.value(std::ptr::from_ref::<CFString>(&*key_layer).cast()) };
         if let Some(layer_ptr) = NonNull::new(layer_ptr.cast_mut()) {
             let layer_ref: &CFType = unsafe { layer_ptr.cast::<CFType>().as_ref() };
-            if let Ok(num) = layer_ref.downcast_ref::<CFNumber>() {
+            if let Some(num) = layer_ref.downcast_ref::<CFNumber>() {
                 let mut layer = 0i32;
                 if num.as_i32().is_some_and(|v| {
                     layer = v;
@@ -1309,16 +1308,16 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 &expected.process_identity,
                 request.previous_state.as_deref(),
                 request.previous_window.as_ref(),
-                request.previous_complete,
+                request.previous_complete.unwrap_or(false),
             )?;
             pointer_motion |= input_guard::check_semantic(&input_stamp)?
                 == input_guard::Interference::PointerMotion;
             let observation = match delta {
                 DeltaObservation::Unchanged {
                     window,
-                    complete,
                     tree_at_ms,
                     captured_at_ms,
+                    ..
                 } => Observation {
                     observation_id: String::new(),
                     epoch: 0,
@@ -1332,14 +1331,10 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                         width: 0,
                         height: 0,
                     },
-                    complete,
+                    complete: true,
                     pointer_motion,
                     input_stamp: Some(input_stamp),
-                    truncated_reason: if complete {
-                        None
-                    } else {
-                        Some("node_or_depth_limit".into())
-                    },
+                    truncated_reason: None,
                     unchanged: true,
                     delta_from_observation_id: None,
                 },

@@ -36,6 +36,7 @@ impl TesseractOcrEngine {
     }
 
     /// Returns `true` when the `tesseract` executable is available on `PATH`.
+    #[cfg(target_os = "linux")]
     pub fn is_available() -> bool {
         Command::new("tesseract")
             .arg("--version")

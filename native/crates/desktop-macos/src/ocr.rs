@@ -56,7 +56,7 @@ mod native {
     };
     use objc2::{
         msg_send,
-        rc::Retained,
+        rc::{Allocated, Retained},
         runtime::{AnyClass, AnyObject, Bool},
     };
     use objc2_core_foundation::CGRect;
@@ -101,7 +101,7 @@ mod native {
                 let _: () = msg_send![&request, setRecognitionLevel: 0isize];
                 let _: () = msg_send![&request, setUsesLanguageCorrection: Bool::YES];
 
-                let handler_alloc: *mut AnyObject = msg_send![handler_cls, alloc];
+                let handler_alloc: Allocated<AnyObject> = msg_send![handler_cls, alloc];
                 let handler: Option<Retained<AnyObject>> = msg_send![
                     handler_alloc,
                     initWithData: &*data,
@@ -114,7 +114,7 @@ mod native {
                     )
                 })?;
 
-                let requests = NSArray::from_retained_slice(&[request.clone()]);
+                let requests = NSArray::from_retained_slice(std::slice::from_ref(&request));
                 let mut ns_err: *mut NSError = std::ptr::null_mut();
                 let ok: Bool = msg_send![
                     &handler,

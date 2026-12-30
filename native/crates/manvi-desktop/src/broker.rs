@@ -27,7 +27,7 @@ const MAX_HELPERS: usize = 4;
 struct SessionWorker {
     child: SupervisedChild,
     dispatch_tx: mpsc::SyncSender<(String, Vec<u8>)>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(any(not(test), not(unix)), allow(dead_code))]
     pid: u32,
 }
 

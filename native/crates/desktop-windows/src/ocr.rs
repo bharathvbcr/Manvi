@@ -88,7 +88,7 @@ mod native {
                     format!("Failed to allocate WinRT OCR buffer: {e}"),
                 )
             })?;
-            let bitmap = SoftwareBitmap::CreateCopyFromBufferWithAlpha(
+            let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
                 &buffer,
                 BitmapPixelFormat::Bgra8,
                 width as i32,

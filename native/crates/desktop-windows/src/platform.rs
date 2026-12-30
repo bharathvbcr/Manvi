@@ -192,10 +192,10 @@ fn attach(payload: &Attach) -> Result<Window> {
         unsafe {
             GetWindowThreadProcessId(handle, Some(&mut pid));
         }
-        if pid == payload.pid {
-            if let Ok(window) = window_info(handle) {
-                candidates.push(window);
-            }
+        if pid == payload.pid
+            && let Ok(window) = window_info(handle)
+        {
+            candidates.push(window);
         }
     }
     if candidates.len() != 1 {
@@ -563,7 +563,7 @@ fn capture(window: &Window) -> Result<Screenshot> {
                 "Capture returned incomplete pixel rows",
             ));
         }
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
             pixel[3] = 255;
         }
@@ -1009,14 +1009,14 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 &expected.process_identity,
                 request.previous_state.as_deref(),
                 request.previous_window.as_ref(),
-                request.previous_complete,
+                request.previous_complete.unwrap_or(false),
             )?;
             let observation = match delta {
                 DeltaObservation::Unchanged {
                     window,
-                    complete,
                     tree_at_ms,
                     captured_at_ms,
+                    ..
                 } => Observation {
                     observation_id: String::new(),
                     epoch: 0,
@@ -1030,14 +1030,10 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                         width: 0,
                         height: 0,
                     },
-                    complete,
+                    complete: true,
                     input_stamp: None,
                     pointer_motion: false,
-                    truncated_reason: if complete {
-                        None
-                    } else {
-                        Some("node_or_depth_limit".into())
-                    },
+                    truncated_reason: None,
                     unchanged: true,
                     delta_from_observation_id: None,
                 },
