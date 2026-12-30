@@ -79,6 +79,7 @@ func runCLI(args []string) error {
 		allowRemoteBase            bool
 		localServerVersion         string
 		allowUnversionedServer     bool
+		envNode                    string
 		forwardProviderCredentials bool
 		allowClone                 bool
 		devmapMode                 string
@@ -135,6 +136,7 @@ func runCLI(args []string) error {
 	fs.BoolVar(&allowRemoteBase, "allow-remote-base-url", false, "Allow --provider local to target a server that is not on loopback (residency checks then describe that host, not this one)")
 	fs.StringVar(&localServerVersion, "local-server-version", "", "Operator-supplied local server version when the runtime exposes no HTTP version endpoint (--provider local only)")
 	fs.BoolVar(&allowUnversionedServer, "allow-unversioned-server", false, "Explicitly opt out of local server version attestation; stamps local_server_version=\"unversioned\" (--provider local only)")
+	fs.StringVar(&envNode, "env-node", "", "Operator-supplied serving node or runner-class label to stamp into env_node while preserving os.Hostname() in env_client_node (--provider local only)")
 	fs.BoolVar(&forwardProviderCredentials, "forward-provider-credentials", false, "Give the first-party manvi-cli harness the selected provider's API key and the run's MANVI_* settings (default off; aider and pi never receive them)")
 	fs.BoolVar(&transcripts, "transcripts", false, "Write each episode's scrubbed raw NDJSON transcript (0600) under <cell>/transcripts/")
 	fs.StringVar(&devmapMode, "devmap-mode", DevMapModeOff, "DevMap lift evaluation arm mode (off or on)")
@@ -250,6 +252,7 @@ func runCLI(args []string) error {
 		AllowRemoteBaseURL:         allowRemoteBase,
 		LocalServerVersion:         localServerVersion,
 		AllowUnversionedServer:     allowUnversionedServer,
+		EnvNode:                    envNode,
 		ForwardProviderCredentials: forwardProviderCredentials,
 		AllowNetworkClone:          allowClone,
 		DevMapMode:                 devmapMode,

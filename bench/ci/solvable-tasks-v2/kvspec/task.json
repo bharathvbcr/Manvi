@@ -1,0 +1,3 @@
+{"name":"kvspec","kind":"python","hidden":"hidden_test.py",
+ "protect":["test_kv.py"],"timeout":30,
+ "blurb":"implement quoted key-value parsing with escapes, comments, and duplicate-key errors"}

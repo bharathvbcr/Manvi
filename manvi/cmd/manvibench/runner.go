@@ -81,6 +81,10 @@ type RunnerConfig struct {
 	// AllowUnversionedServer opts out of fail-closed server version attestation
 	// and stamps "local_server_version": "unversioned" (--allow-unversioned-server).
 	AllowUnversionedServer bool
+	// EnvNode records an operator-supplied serving node or runner-class label
+	// into protocol.env_node while keeping os.Hostname() in env_client_node
+	// (--env-node, --provider local only).
+	EnvNode string
 	// ForwardProviderCredentials (--forward-provider-credentials, default off)
 	// gives the first-party manvi-cli harness the selected provider's API key
 	// and the run's MANVI_* settings. aider and pi never receive them.
@@ -1629,6 +1633,9 @@ func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
 		}
 		if cfg.AllowUnversionedServer {
 			unapplied = append(unapplied, "--allow-unversioned-server")
+		}
+		if strings.TrimSpace(cfg.EnvNode) != "" {
+			unapplied = append(unapplied, "--env-node")
 		}
 		if len(unapplied) > 0 {
 			return fmt.Errorf("%s apply only to --provider %s; provider %q would not receive them, so recording them in the run's protocol would mislabel it",

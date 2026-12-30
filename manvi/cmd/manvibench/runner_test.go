@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/agent"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/local"
 	"github.com/bharathvbcr/Manvi/manvi/llm/replay"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 )
@@ -1091,4 +1092,128 @@ func skipWithoutHiddenTestChecker(t *testing.T, ran string) {
 		t.Skip(ran + "; the rest needs " + why)
 	}
 	t.Skip(why)
+}
+
+func TestEnvNodeFlagOverridesEnvNodePreservesClientNode(t *testing.T) {
+	host, err := os.Hostname()
+	if err != nil || strings.TrimSpace(host) == "" {
+		t.Fatalf("os.Hostname() = %q, err = %v", host, err)
+	}
+
+	// Default (no --env-node): env_node and env_client_node both record os.Hostname().
+	defaultProto := buildProtocol(
+		context.Background(),
+		RunnerConfig{Timeout: time.Minute},
+		nil,
+		local.Name,
+		4,
+		true,
+		false,
+		ExternalSuiteProvenance{},
+		resolvedLocalEndpoint{},
+		[]string{"classfix", "parser"},
+	)
+	if defaultProto["env_node"] != host {
+		t.Fatalf("default local env_node = %#v, want %q", defaultProto["env_node"], host)
+	}
+	if defaultProto["env_client_node"] != host {
+		t.Fatalf("default local env_client_node = %#v, want %q", defaultProto["env_client_node"], host)
+	}
+
+	// Explicit --env-node overrides env_node while preserving os.Hostname() in env_client_node.
+	overrideProto := buildProtocol(
+		context.Background(),
+		RunnerConfig{Timeout: time.Minute, EnvNode: "  gha-ubuntu-latest-cpu  "},
+		nil,
+		local.Name,
+		4,
+		true,
+		false,
+		ExternalSuiteProvenance{},
+		resolvedLocalEndpoint{},
+		[]string{"classfix", "parser"},
+	)
+	if overrideProto["env_node"] != "gha-ubuntu-latest-cpu" {
+		t.Fatalf("override local env_node = %#v, want %q", overrideProto["env_node"], "gha-ubuntu-latest-cpu")
+	}
+	if overrideProto["env_client_node"] != host {
+		t.Fatalf("override local env_client_node = %#v, want %q", overrideProto["env_client_node"], host)
+	}
+
+	// End-to-end Run via CLI flag parsing (--env-node) against a mock local server.
+	useTestDCStore(t)
+	benchRoot := repoBenchRoot(t)
+	tmp := t.TempDir()
+	resultsDir := filepath.Join(tmp, "results")
+	workDir := filepath.Join(tmp, "work")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/props":
+			_, _ = w.Write([]byte(`{"default_generation_settings":{"n_ctx":8192}}`))
+		case "/v1/models":
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"env-node-model","object":"model"}]}`))
+		case "/v1/chat/completions":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"model\":\"env-node-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Done.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cliArgs := []string{
+		"--bench-root", benchRoot,
+		"--results-dir", resultsDir,
+		"--work-dir", workDir,
+		"--provider", local.Name,
+		"--base-url", srv.URL + "/v1",
+		"--local-server-version", "b13468",
+		"--env-node", "gha-ubuntu-latest-cpu",
+		"--model", "env-node-model",
+		"--config", "manvi",
+		"--tag", "env-node-test",
+		"--tasks", "intervals",
+		"--repeat", "1",
+		"--max-steps", "2",
+		"--timeout", "1m",
+	}
+	if !hasLiveOSBackend() {
+		cliArgs = append(cliArgs, "--allow-uncontained")
+	}
+	if err := runCLI(cliArgs); err != nil {
+		t.Fatalf("runCLI with --env-node failed: %v", err)
+	}
+	summaryPath := filepath.Join(resultsDir, "env-node-model__manvi__env-node-test", "summary.json")
+	raw, err := os.ReadFile(summaryPath)
+	if err != nil {
+		t.Fatalf("read summary.json: %v", err)
+	}
+	var summary struct {
+		Protocol map[string]any `json:"protocol"`
+	}
+	if err := json.Unmarshal(raw, &summary); err != nil {
+		t.Fatalf("unmarshal summary.json: %v", err)
+	}
+	if summary.Protocol["env_node"] != "gha-ubuntu-latest-cpu" {
+		t.Fatalf("summary protocol env_node = %#v, want %q", summary.Protocol["env_node"], "gha-ubuntu-latest-cpu")
+	}
+	if summary.Protocol["env_client_node"] != host {
+		t.Fatalf("summary protocol env_client_node = %#v, want %q", summary.Protocol["env_client_node"], host)
+	}
+	if err := ValidateProtocol(summary.Protocol); err != nil {
+		t.Fatalf("ValidateProtocol failed: %v", err)
+	}
+}
+
+func TestEnvNodeRefusedForNonLocalProvider(t *testing.T) {
+	err := refuseUnappliedProtocolFlags(RunnerConfig{EnvNode: "gha-ubuntu-latest-cpu"}, "anthropic")
+	if err == nil {
+		t.Fatal("expected error when --env-node is passed for non-local provider")
+	}
+	if !strings.Contains(err.Error(), "--env-node") {
+		t.Fatalf("error %q does not name --env-node", err.Error())
+	}
+	if err := refuseUnappliedProtocolFlags(RunnerConfig{EnvNode: "gha-ubuntu-latest-cpu"}, local.Name); err != nil {
+		t.Fatalf("local provider should accept --env-node, got: %v", err)
+	}
 }
