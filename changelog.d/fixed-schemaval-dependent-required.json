@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Local JSON Schema validation (`schemaval`) now enforces `dependentRequired` during object validation and formats missing dependent fields in validation errors for both native and MCP tools."
+}
