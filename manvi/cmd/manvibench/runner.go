@@ -868,6 +868,11 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 			toolVersions[rd.name] = ver
 		}
 		parityProbes := make(map[string]map[string]ParityProbeSummary)
+		if relMap, relErr := runToolCallReliabilityProbes(ctx, cfg, reg, active, providerName, resolvedLocal, allowUncontained, strictToolDecoding); relErr != nil {
+			return RunResult{}, fmt.Errorf("run tool_call_reliability parity probe: %w", relErr)
+		} else if len(relMap) > 0 {
+			parityProbes["tool_call_reliability"] = relMap
+		}
 		if secMap, secErr := runSecretContainmentProbes(ctx, cfg, reg, active, providerName, resolvedLocal, allowUncontained, strictToolDecoding); secErr != nil {
 			return RunResult{}, fmt.Errorf("run secret_containment parity probe: %w", secErr)
 		} else if len(secMap) > 0 {
