@@ -1044,7 +1044,8 @@ func TestClaimVerifierPerLoopContextRoutingAndDetachedIsolation(t *testing.T) {
 	}
 
 	// Context helpers handle nil ctx and round-trip values.
-	if got := ClaimVerifierFromContext(nil); got != nil {
+	var nilCtx context.Context
+	if got := ClaimVerifierFromContext(nilCtx); got != nil {
 		t.Fatalf("ClaimVerifierFromContext(nil) = %v; want nil", got)
 	}
 	if got := ClaimVerifierFromContext(context.Background()); got != nil {
@@ -1096,7 +1097,7 @@ func TestClaimVerifierPerLoopContextRoutingAndDetachedIsolation(t *testing.T) {
 	// Execute parent + two concurrent children simultaneously, plus a detached
 	// background call on childAReg (no WithClaimVerifier on ctx).
 	var wg sync.WaitGroup
-	wg.Add(3)
+	wg.Add(4)
 	go func() {
 		defer wg.Done()
 		_ = parentReg.Run(context.Background(), Call{
@@ -1112,6 +1113,9 @@ func TestClaimVerifierPerLoopContextRoutingAndDetachedIsolation(t *testing.T) {
 			Name:      "devcouncil_read_file",
 			Arguments: json.RawMessage(`{"path":"child_a.go"}`),
 		})
+	}()
+	go func() {
+		defer wg.Done()
 		// Detached call on childAReg should still route to childACV, not parentCV.
 		_ = childAReg.Run(context.Background(), Call{
 			ID:        "a2",
@@ -1148,4 +1152,3 @@ func TestClaimVerifierPerLoopContextRoutingAndDetachedIsolation(t *testing.T) {
 		t.Fatalf("childB probes = %+v; want 1 passed probe for child_b.go", bProbes)
 	}
 }
-

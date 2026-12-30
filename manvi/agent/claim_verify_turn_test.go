@@ -229,16 +229,15 @@ func TestConcurrentChildLoopsIsolateClaimVerificationFromParent(t *testing.T) {
 	childALog := session.NewLog()
 	childBLog := session.NewLog()
 
-	runChild := func(ctx context.Context, log *session.Log, callID, file string) error {
+	buildChildLoop := func(log *session.Log, callID, file string) (*Loop, *tools.ClaimVerifier, error) {
 		childReg := parentReg.Subset(func(t tools.Tool) bool {
 			return t.Schema.Name == "devcouncil_read_file"
 		})
 		childCV, err := tools.NewClaimVerifier(parentCV.WorkspaceRoot())
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		childReg.SetClaimVerifier(childCV)
-		childCtx := tools.WithClaimVerifier(ctx, childCV)
 
 		childProvider := replay.New(replay.Fixture{
 			Provider: "replay",
@@ -262,10 +261,18 @@ func TestConcurrentChildLoopsIsolateClaimVerificationFromParent(t *testing.T) {
 			MaxTokens:    1024,
 		}, bus.New(), log, childReg)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		_, err = childLoop.Run(childCtx, userMsg("read "+file))
-		return err
+		return childLoop, childCV, nil
+	}
+
+	childALoop, childACV, err := buildChildLoop(childALog, "child-a-1", "child_a.go")
+	if err != nil {
+		t.Fatalf("buildChildLoop(child-a): %v", err)
+	}
+	childBLoop, childBCV, err := buildChildLoop(childBLog, "child-b-1", "child_b.go")
+	if err != nil {
+		t.Fatalf("buildChildLoop(child-b): %v", err)
 	}
 
 	if err := parentReg.Register(tools.Tool{
@@ -279,11 +286,11 @@ func TestConcurrentChildLoopsIsolateClaimVerificationFromParent(t *testing.T) {
 			wg.Add(2)
 			go func() {
 				defer wg.Done()
-				errs[0] = runChild(ctx, childALog, "child-a-1", "child_a.go")
+				_, errs[0] = childALoop.Run(tools.WithClaimVerifier(ctx, childACV), userMsg("read child_a.go"))
 			}()
 			go func() {
 				defer wg.Done()
-				errs[1] = runChild(ctx, childBLog, "child-b-1", "child_b.go")
+				_, errs[1] = childBLoop.Run(tools.WithClaimVerifier(ctx, childBCV), userMsg("read child_b.go"))
 			}()
 			wg.Wait()
 			for i, e := range errs {
@@ -376,4 +383,3 @@ func TestConcurrentChildLoopsIsolateClaimVerificationFromParent(t *testing.T) {
 		}
 	}
 }
-
