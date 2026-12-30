@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -730,4 +731,118 @@ func TestPRGateV2ChecksConsumption(t *testing.T) {
 	if len(raised) != 2 {
 		t.Fatalf("expected 2 raised reasons (binary_scan not_run + secret_scan failed), got %v", raised)
 	}
+}
+
+func TestPRReviewAffectedTestsRustWorkspaceDependents(t *testing.T) {
+	t.Setenv("MANVI_EXP_AFFECTED_TESTS_GATE", "")
+	root := t.TempDir()
+
+	writeVerifyFixture(t, root, "Cargo.toml", `[workspace]
+members = ["crates/*"]
+exclude = ["examples/demo_trycmd"]
+
+[workspace.dependencies]
+core-alias = { package = "core", path = "crates/core" }
+`)
+	writeVerifyFixture(t, root, "Cargo.lock", "# lock\n")
+	writeVerifyFixture(t, root, "crates/core/Cargo.toml", "[package]\nname = \"core\"\nversion = \"0.1.0\"\n")
+	writeVerifyFixture(t, root, "crates/core/src/lib.rs", "pub fn val() -> i32 { 1 }\n")
+	writeVerifyFixture(t, root, "crates/mid/Cargo.toml", "[package]\nname = \"mid\"\nversion = \"0.1.0\"\n[dependencies]\ncore-alias.workspace = true\n")
+	writeVerifyFixture(t, root, "crates/mid/src/lib.rs", "pub fn mid() -> i32 { core_alias::val() }\n")
+	writeVerifyFixture(t, root, "crates/cli/Cargo.toml", "[package]\nname = \"cli\"\nversion = \"0.1.0\"\n[dependencies]\nmid = { path = \"../mid\" }\n")
+	writeVerifyFixture(t, root, "crates/cli/src/main.rs", "fn main() { let _ = mid::mid(); }\n")
+	writeVerifyFixture(t, root, "crates/other/Cargo.toml", "[package]\nname = \"other\"\nversion = \"0.1.0\"\n")
+	writeVerifyFixture(t, root, "crates/other/src/lib.rs", "pub fn other() {}\n")
+	writeVerifyFixture(t, root, "examples/demo_trycmd/Cargo.toml", "[package]\nname = \"demo_trycmd\"\nversion = \"0.1.0\"\n[dependencies]\ncore = { path = \"../../crates/core\" }\n")
+	writeVerifyFixture(t, root, "examples/demo_trycmd/tests/cli.rs", "#[test] fn demo() {}\n")
+
+	runFlag := true
+
+	t.Run("runs_changed_crate_and_transitive_dependents_excluding_out_of_workspace", func(t *testing.T) {
+		var ran [][]string
+		mod := &PRReviewModule{
+			Deps: PRReviewDeps{
+				AllowVerificationExec: true,
+				RunVerificationCmd: func(_ context.Context, _ string, argv []string, _ time.Duration) PRVerifyCmdResult {
+					ran = append(ran, append([]string(nil), argv...))
+					return PRVerifyCmdResult{ExitCode: 0, Output: "ok"}
+				},
+			},
+		}
+		// Even when blast reports zero tests, the changed Rust crate + its
+		// transitive workspace dependents run, while unrelated crates and
+		// out-of-workspace examples/demo_trycmd are excluded.
+		blast := &mapclient.Blast{Complete: true}
+		v := mod.runPRVerificationChecks(
+			context.Background(),
+			root,
+			PRReviewCoverage{},
+			blast,
+			nil,
+			PRReviewParams{RunAffectedTests: &runFlag},
+			PRCheckPassed,
+			"",
+			"crates/core/src/lib.rs",
+		)
+		if len(ran) != 1 {
+			t.Fatalf("expected 1 cargo test command, got %v (checks=%+v)", ran, v.Checks)
+		}
+		want := []string{"cargo", "test", "--locked", "-p", "cli", "-p", "core", "-p", "mid"}
+		if !slices.Equal(ran[0], want) {
+			t.Fatalf("cargo argv = %v, want %v", ran[0], want)
+		}
+		if len(v.Checks) != 1 || v.Checks[0].Status != PRCheckPassed {
+			t.Fatalf("checks = %+v, want 1 passed check", v.Checks)
+		}
+	})
+
+	t.Run("exec_disabled_refuses_rust_affected_tests", func(t *testing.T) {
+		mod := &PRReviewModule{}
+		v := mod.runPRVerificationChecks(
+			context.Background(),
+			root,
+			PRReviewCoverage{},
+			&mapclient.Blast{Complete: true},
+			nil,
+			PRReviewParams{RunAffectedTests: &runFlag},
+			PRCheckPassed,
+			"",
+			"crates/core/src/lib.rs",
+		)
+		if len(v.Checks) != 1 || v.Checks[0].Status != PRCheckNotRun {
+			t.Fatalf("checks = %+v, want 1 not_run check when exec is disabled", v.Checks)
+		}
+		if !strings.Contains(v.Checks[0].Reason, "AllowVerificationExec") {
+			t.Fatalf("reason = %q, want AllowVerificationExec mention", v.Checks[0].Reason)
+		}
+	})
+
+	t.Run("non_rust_zero_paths_preserves_existing_not_run_reason", func(t *testing.T) {
+		mod := &PRReviewModule{
+			Deps: PRReviewDeps{
+				AllowVerificationExec: true,
+				RunVerificationCmd: func(_ context.Context, _ string, _ []string, _ time.Duration) PRVerifyCmdResult {
+					t.Fatal("non-Rust zero-path run should not execute commands")
+					return PRVerifyCmdResult{}
+				},
+			},
+		}
+		v := mod.runPRVerificationChecks(
+			context.Background(),
+			root,
+			PRReviewCoverage{},
+			&mapclient.Blast{Complete: true},
+			nil,
+			PRReviewParams{RunAffectedTests: &runFlag},
+			PRCheckPassed,
+			"",
+			"pkg/app.go",
+		)
+		if len(v.Checks) != 1 || v.Checks[0].Status != PRCheckNotRun {
+			t.Fatalf("checks = %+v, want 1 not_run check", v.Checks)
+		}
+		if !strings.Contains(v.Checks[0].Reason, "zero affected test paths discovered") {
+			t.Fatalf("reason = %q, want zero affected test paths discovered", v.Checks[0].Reason)
+		}
+	})
 }
