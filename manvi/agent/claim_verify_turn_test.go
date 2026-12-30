@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
@@ -195,3 +196,184 @@ func TestTurnEndClaimVerificationSkippedWhenVerifierNil(t *testing.T) {
 		}
 	}
 }
+
+func TestConcurrentChildLoopsIsolateClaimVerificationFromParent(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"parent.go", "child_a.go", "child_b.go"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("package main\n"), 0o600); err != nil {
+			t.Fatalf("write fixture %s: %v", name, err)
+		}
+	}
+
+	b := bus.New()
+	parentLog := session.NewLog()
+	parentReg := tools.NewRegistry(b)
+	parentCV, err := parentReg.EnableClaimVerify(root)
+	if err != nil || parentCV == nil {
+		t.Fatalf("EnableClaimVerify: cv=%v err=%v", parentCV, err)
+	}
+
+	if err := parentReg.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "devcouncil_read_file",
+			InputSchema: json.RawMessage(`{"type":"object"}`),
+		},
+		ReadOnly: true,
+		Handler: func(_ context.Context, _ tools.Call) tools.Result {
+			return tools.Result{Text: "package main\n"}
+		},
+	}); err != nil {
+		t.Fatalf("Register devcouncil_read_file: %v", err)
+	}
+
+	childALog := session.NewLog()
+	childBLog := session.NewLog()
+
+	runChild := func(ctx context.Context, log *session.Log, callID, file string) error {
+		childReg := parentReg.Subset(func(t tools.Tool) bool {
+			return t.Schema.Name == "devcouncil_read_file"
+		})
+		childCV, err := tools.NewClaimVerifier(parentCV.WorkspaceRoot())
+		if err != nil {
+			return err
+		}
+		childReg.SetClaimVerifier(childCV)
+		childCtx := tools.WithClaimVerifier(ctx, childCV)
+
+		childProvider := replay.New(replay.Fixture{
+			Provider: "replay",
+			Capabilities: []llm.Capability{{
+				Provider:        "replay",
+				Model:           "test-model",
+				ContextWindow:   32768,
+				MaxOutputTokens: 4096,
+				SupportsTools:   true,
+			}},
+			Turns: []replay.Turn{
+				toolTurn(callID, "devcouncil_read_file", `{"path":"`+file+`"}`),
+				textTurn("I called `devcouncil_read_file` on `" + file + "` once with no errors."),
+			},
+		})
+		childLoop, err := NewLoop(Config{
+			Provider:     childProvider,
+			Model:        "test-model",
+			SystemPrompt: "child",
+			MaxSteps:     4,
+			MaxTokens:    1024,
+		}, bus.New(), log, childReg)
+		if err != nil {
+			return err
+		}
+		_, err = childLoop.Run(childCtx, userMsg("read "+file))
+		return err
+	}
+
+	if err := parentReg.Register(tools.Tool{
+		Schema: llm.ToolSchema{
+			Name:        "devcouncil_spawn_subagents",
+			InputSchema: json.RawMessage(`{"type":"object"}`),
+		},
+		Handler: func(ctx context.Context, _ tools.Call) tools.Result {
+			var wg sync.WaitGroup
+			errs := make([]error, 2)
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				errs[0] = runChild(ctx, childALog, "child-a-1", "child_a.go")
+			}()
+			go func() {
+				defer wg.Done()
+				errs[1] = runChild(ctx, childBLog, "child-b-1", "child_b.go")
+			}()
+			wg.Wait()
+			for i, e := range errs {
+				if e != nil {
+					return tools.Errorf("child %d failed: %v", i, e)
+				}
+			}
+			return tools.Result{Text: "ok"}
+		},
+	}); err != nil {
+		t.Fatalf("Register spawn: %v", err)
+	}
+
+	parentProvider := replay.New(replay.Fixture{
+		Provider: "replay",
+		Capabilities: []llm.Capability{{
+			Provider:        "replay",
+			Model:           "test-model",
+			ContextWindow:   32768,
+			MaxOutputTokens: 4096,
+			SupportsTools:   true,
+		}},
+		Turns: []replay.Turn{
+			toolTurn("parent-1", "devcouncil_read_file", `{"path":"parent.go"}`),
+			toolTurn("parent-2", "devcouncil_spawn_subagents", `{}`),
+			textTurn("I called `devcouncil_read_file` on `parent.go` once with no errors."),
+		},
+	})
+
+	parentLoop, err := NewLoop(Config{
+		Provider:     parentProvider,
+		Model:        "test-model",
+		SystemPrompt: "parent",
+		MaxSteps:     8,
+		MaxTokens:    1024,
+	}, b, parentLog, parentReg)
+	if err != nil {
+		t.Fatalf("NewLoop: %v", err)
+	}
+
+	if _, err := parentLoop.Run(context.Background(), userMsg("parent turn")); err != nil {
+		t.Fatalf("parentLoop.Run: %v", err)
+	}
+
+	extractReports := func(log *session.Log) []tools.ClaimVerifyReport {
+		var out []tools.ClaimVerifyReport
+		for _, ev := range log.Events() {
+			if ev.Type == session.ClaimVerifyReport {
+				var rep tools.ClaimVerifyReport
+				if err := json.Unmarshal(ev.Data, &rep); err != nil {
+					t.Fatalf("unmarshal ClaimVerifyReport: %v", err)
+				}
+				out = append(out, rep)
+			}
+		}
+		return out
+	}
+
+	pReps := extractReports(parentLog)
+	if len(pReps) != 1 {
+		t.Fatalf("parent ClaimVerifyReport count = %d; want 1", len(pReps))
+	}
+	if !pReps[0].AdvisoryOnly || pReps[0].Flagged {
+		t.Errorf("parent report unexpected: advisory=%v flagged=%v violations=%+v", pReps[0].AdvisoryOnly, pReps[0].Flagged, pReps[0].Violations)
+	}
+	if pReps[0].ReceiptCount != 2 || pReps[0].ProbeCount != 1 || pReps[0].Probes[0].Path != "parent.go" {
+		t.Errorf("parent report receipts=%+v probes=%+v; want 2 receipts and 1 probe for parent.go", pReps[0].Receipts, pReps[0].Probes)
+	}
+
+	for _, tc := range []struct {
+		name string
+		log  *session.Log
+		path string
+	}{
+		{name: "child-a", log: childALog, path: "child_a.go"},
+		{name: "child-b", log: childBLog, path: "child_b.go"},
+	} {
+		reps := extractReports(tc.log)
+		if len(reps) != 1 {
+			t.Fatalf("%s ClaimVerifyReport count = %d; want 1", tc.name, len(reps))
+		}
+		if !reps[0].AdvisoryOnly || reps[0].Flagged {
+			t.Errorf("%s report unexpected: advisory=%v flagged=%v violations=%+v", tc.name, reps[0].AdvisoryOnly, reps[0].Flagged, reps[0].Violations)
+		}
+		if reps[0].ReceiptCount != 1 || reps[0].Receipts[0].TargetPath != tc.path {
+			t.Errorf("%s receipts = %+v; want 1 receipt for %s", tc.name, reps[0].Receipts, tc.path)
+		}
+		if reps[0].ProbeCount != 1 || reps[0].Probes[0].Path != tc.path {
+			t.Errorf("%s probes = %+v; want 1 probe for %s", tc.name, reps[0].Probes, tc.path)
+		}
+	}
+}
+
