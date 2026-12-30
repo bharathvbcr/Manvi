@@ -535,3 +535,130 @@ func TestClaimContinuationAndQueuedDequeueObeyPressureAdmission(t *testing.T) {
 		t.Fatal("queued receipt was not completed")
 	}
 }
+
+func TestReadCachedForgeStatusRefusesPausedDrainingAndCILeaseQueue(t *testing.T) {
+	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
+
+	t.Run("paused refuses", func(t *testing.T) {
+		c := healthyForgeCache(now)
+		stMap := c["status"].(map[string]any)
+		stMap["paused"] = true
+		stMap["pause_reason"] = "operator maintenance"
+		p := writeForgeCacheFile(t, t.TempDir(), c)
+		got := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if got.Available || !strings.Contains(strings.ToLower(got.Reason), "paused") || !strings.Contains(got.Reason, "operator maintenance") {
+			t.Fatalf("paused cache must be unavailable with pause reason, got %+v", got)
+		}
+	})
+
+	t.Run("draining refuses", func(t *testing.T) {
+		c := healthyForgeCache(now)
+		stMap := c["status"].(map[string]any)
+		stMap["draining"] = true
+		stMap["drain_reason"] = "rebooting into Windows"
+		p := writeForgeCacheFile(t, t.TempDir(), c)
+		got := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if got.Available || !strings.Contains(strings.ToLower(got.Reason), "draining") || !strings.Contains(got.Reason, "rebooting into Windows") {
+			t.Fatalf("draining cache must be unavailable with drain reason, got %+v", got)
+		}
+	})
+
+	t.Run("combined queue plus lease_waiting refuses at maxQueue", func(t *testing.T) {
+		c := healthyForgeCache(now)
+		stMap := c["status"].(map[string]any)
+		stMap["queue"] = []any{
+			map[string]any{"id": "q1"},
+			map[string]any{"id": "q2"},
+		}
+		stMap["leases"] = []any{
+			map[string]any{"id": "l1", "class": "heavy"},
+		}
+		stMap["lease_waiting"] = []any{
+			map[string]any{"class": "heavy"},
+			map[string]any{"class": "heavy"},
+			map[string]any{"class": "heavy"},
+			map[string]any{"class": "heavy"},
+		}
+		p := writeForgeCacheFile(t, t.TempDir(), c)
+		got := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if got.Available || !strings.Contains(got.Reason, "6/6") {
+			t.Fatalf("CI-lease-saturated cache (2 queue + 4 lease_waiting = 6/6) must be unavailable, got %+v", got)
+		}
+	})
+}
+
+func TestManagedRunnerMemguardAdmissionRefusesPausedDrainingAndCISaturatedForge(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	runner := newTestManagedRunnerWithStore(t, newFakeMemguardStore("run-forge-gate", t.TempDir()), nil)
+	mg := NewMemguardClient(srv.path, nil)
+	t.Cleanup(func() { _ = mg.Close() })
+	runner.SetMemguardClient(mg)
+	waitUntil(t, mg.Connected, "memguard client did not connect")
+
+	// Drive memguard to warning pressure (level=2).
+	srv.send(t, `{"type":"pressure","level":2,"swap_hot":false,"swap_frac":0.25}`)
+	waitUntil(t, func() bool {
+		lvl, _, _ := mg.PressureState()
+		return lvl == 2
+	}, "client did not observe warning pressure")
+
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_FORGE_PRESSURE_ADMIT", "1")
+
+	now := time.Now()
+	makeCache := func(mutate func(st map[string]any)) string {
+		c := healthyForgeCache(now)
+		mutate(c["status"].(map[string]any))
+		return writeForgeCacheFile(t, t.TempDir(), c)
+	}
+
+	cases := []struct {
+		name      string
+		cachePath string
+		wantSub   string
+	}{
+		{
+			name: "paused",
+			cachePath: makeCache(func(st map[string]any) {
+				st["paused"] = true
+				st["pause_reason"] = "thermal check"
+			}),
+			wantSub: "paused",
+		},
+		{
+			name: "draining",
+			cachePath: makeCache(func(st map[string]any) {
+				st["draining"] = true
+				st["drain_reason"] = "kernel upgrade"
+			}),
+			wantSub: "draining",
+		},
+		{
+			name: "ci_lease_saturated",
+			cachePath: makeCache(func(st map[string]any) {
+				st["queue"] = []any{map[string]any{"id": "q1"}}
+				st["lease_waiting"] = []any{
+					map[string]any{"class": "heavy"},
+					map[string]any{"class": "heavy"},
+					map[string]any{"class": "heavy"},
+					map[string]any{"class": "heavy"},
+					map[string]any{"class": "heavy"},
+				}
+			}),
+			wantSub: "queue is full (6/6)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FORGE_ROUTE_CACHE_FILE", tc.cachePath)
+			err := runner.memguardAdmissionFor(AdmissionOpLaunch)
+			if err == nil || err.Code != ErrBusy || !err.Retryable {
+				t.Fatalf("memguardAdmissionFor(%s) = %+v, want retryable E_BUSY refusal", tc.name, err)
+			}
+			if !strings.Contains(strings.ToLower(err.Message), strings.ToLower(tc.wantSub)) {
+				t.Fatalf("memguardAdmissionFor(%s) message = %q, want substring %q", tc.name, err.Message, tc.wantSub)
+			}
+		})
+	}
+}
