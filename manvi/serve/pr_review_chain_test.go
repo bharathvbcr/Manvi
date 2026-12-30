@@ -36,9 +36,16 @@ type chainDevmap struct {
 }
 
 func (c *chainDevmap) Extended(ctx context.Context, q devmapext.Query) (mapclient.AdvancedResult, error) {
+	if q.Kind == devmapext.QueryDiffCheck { // every review gets a client of its own
+		c.mu.Lock()
+		c.last = c.blast(q.Since)
+		c.mu.Unlock()
+	}
 	if q.Kind != devmapext.QueryBlast {
 		return c.fakeBlastDevmap.Extended(ctx, q)
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return mapclient.AdvancedResult{Data: json.RawMessage(c.blast(q.Since)), Index: &mapclient.Status{GenerationID: 7}}, nil
 }
 

@@ -118,6 +118,7 @@ func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 		signingKeyFile: signingKeyPath,
 		mirrorRoot:     tmp,
 		devmapBin:      "/usr/local/bin/devmap",
+		dcverifyBin:    "/usr/local/bin/dcverify",
 		dcgrepBin:      "/usr/local/bin/dcgrep",
 	}, envMap(map[string]string{
 		"MANVI_RELAY_WORKER_SECRET": "secret",
@@ -154,6 +155,13 @@ func TestBuildWorkerFromEnvFailClosed(t *testing.T) {
 	}
 	if mod.Deps.GrepBinary != wantGrep {
 		t.Fatalf("expected GrepBinary=%s, got %q", wantGrep, mod.Deps.GrepBinary)
+	}
+	wantVerify, err := filepath.Abs("/usr/local/bin/dcverify")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mod.Deps.VerifierBinary != wantVerify || !mod.Deps.VerifierChosen || !mod.Deps.GrepChosen {
+		t.Fatalf("the gate's program is not wired: %q", mod.Deps.VerifierBinary)
 	}
 	if mod.Deps.SigningKeyID != "manvi-worker-test-key" || !mod.Deps.SigningKey.Equal(priv) {
 		t.Fatalf("expected configured signing key to be wired, got id=%q", mod.Deps.SigningKeyID)
@@ -224,4 +232,17 @@ func shortLappiSocketPath(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	return filepath.Join(dir, "lappi.sock")
+}
+
+// DevCouncil's gate finds dcverify by its setting alone. The flag has to reach
+// it when it is all that was given.
+func TestRunHandsTheVerifierFlagToTheGate(t *testing.T) {
+	t.Setenv("MANVI_VERIFY_BINARY", "")
+	t.Setenv("MANVI_RELAY_WORKER_SECRET", "")
+	if code := run([]string{"--dcverify-bin", "/opt/dc/dcverify"}); code != 2 {
+		t.Fatalf("run with no relay = %d, want 2", code)
+	}
+	if got := os.Getenv("MANVI_VERIFY_BINARY"); got != "/opt/dc/dcverify" {
+		t.Fatalf("MANVI_VERIFY_BINARY = %q", got)
+	}
 }

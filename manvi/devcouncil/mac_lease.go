@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
 	"github.com/bharathvbcr/Manvi/manvi/internal/unixpeer"
 )
 
@@ -231,29 +232,28 @@ func validateMacLeaseSockPath(sock, root string) error {
 	return nil
 }
 
+// heavyTextRe and goBuildOrTestRe find heavy commands anywhere in the text. The
+// shared classifier gives no class to a command it does not parse, such as
+// `(cd x && cargo build) || exit 1`.
 var (
-	reGoTest      = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgo\s+test\b`) })
-	reGoBuild     = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgo\s+build\b`) })
-	reCargoBuild  = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bcargo\s+build\b`) })
-	reCargoClippy = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bcargo\s+clippy\b`) })
+	heavyTextRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\bcargo\s+(build|test)\b|(^|[\s;&|(/])verify\.sh(\s|$|[;&|)])|\bci[-_:]local\b`)
+	})
+	goBuildOrTestRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgo\s+(build|test)\b`) })
 )
 
 // macLeaseClass selects "heavy" for full builds/tests and "light" for narrow or
-// quick commands, independently of forge-route offload eligibility.
+// quick commands. It is heavy when either the shared classifier or the text says
+// so: an undersized lease overloads the Mac, an oversized one only waits.
 func macLeaseClass(command string) string {
-	if reCargoBuild().MatchString(command) {
+	switch cmdclassify.Split(command, nil).Class {
+	case cmdclassify.ClassHeavy, cmdclassify.ClassGPU:
 		return "heavy"
 	}
-	if reGoBuild().MatchString(command) && (strings.Contains(command, "./...") || strings.Contains(command, "-race")) {
+	if heavyTextRe().MatchString(command) {
 		return "heavy"
 	}
-	if looksOffloadableCommand(command) {
-		if reCargoClippy().MatchString(command) {
-			return "light"
-		}
-		if reGoTest().MatchString(command) && !strings.Contains(command, "-race") && !strings.Contains(command, "./...") {
-			return "light"
-		}
+	if goBuildOrTestRe().MatchString(command) && (strings.Contains(command, "./...") || strings.Contains(command, "-race")) {
 		return "heavy"
 	}
 	return "light"

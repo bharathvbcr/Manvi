@@ -1,9 +1,11 @@
 package serve
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -33,12 +35,20 @@ const (
 	maxPRImpactChangedSymbols = 30
 	maxPRImpactDirectCallers  = 30
 	maxPRImpactDirectCallees  = 30
-	maxPRImpactCalleeFiles    = 6
-	maxPRImpactTests          = 15
-	prImpactBlastDepth        = 3
-	maxPRImpactReasonBytes    = 512
-	prLowConfidenceThreshold  = 0.7
-	prIndexRefreshTimeout     = 1 * time.Minute
+	// maxPRImpactAsked is how many changed symbols are asked about, most
+	// changed first, and prImpactEdgeBudget DevMap's token budget for each
+	// sixteen of them. Neither is prompt text.
+	maxPRImpactAsked         = 128
+	prImpactEdgeBudget       = 20000
+	maxPRImpactTests         = 15
+	prImpactBlastDepth       = 3
+	maxPRImpactReasonBytes   = 512
+	prLowConfidenceThreshold = 0.7
+	// An index build gets a third of the time the review has left, within
+	// these: a large repository takes minutes, and without an index a review has
+	// no callers, no dependent code and no symbol lookup.
+	minPRIndexRefresh = 1 * time.Minute
+	maxPRIndexRefresh = 5 * time.Minute
 )
 
 // prWidenedDiffHeading opens the block that shows, from the PR base, the
@@ -84,7 +94,7 @@ type PRDevMapImpact struct {
 	ChangedSymbols       PRImpactCount                         `json:"changed_symbols"`
 	DirectCallers        PRImpactCount                         `json:"direct_callers"`
 	// DirectCallees counts outbound dependencies of the changed symbols
-	// collected via `devmap deps` on the same snapshot as blast.
+	// from `devmap neighbors` on the same snapshot as blast.
 	DirectCallees *PRImpactCount `json:"direct_callees,omitempty"`
 	// LowConfidenceCallers counts direct callers whose resolution confidence
 	// fell below prLowConfidenceThreshold.
@@ -116,14 +126,6 @@ type prReviewBlaster interface {
 // The production client must keep satisfying it: a renamed method would
 // otherwise degrade every review to not_configured without a compile error.
 var _ prReviewBlaster = (*PooledDevmap)(nil)
-
-// prReviewDepsClient is the optional outbound-dependency capability used to
-// collect direct callees alongside blast callers.
-type prReviewDepsClient interface {
-	Deps(context.Context, string) (mapclient.Result[mapclient.Edge], error)
-}
-
-var _ prReviewDepsClient = (*PooledDevmap)(nil)
 
 // prReviewIndexRefresher is the optional per-worktree index refresh capability
 // used when the stored index is missing or its head trails the reviewed head.
@@ -242,7 +244,10 @@ type prImpactView struct {
 	// callerFiles holds every direct caller's file, including callers the
 	// prompt cap leaves unnamed: scope widening must not depend on the cap.
 	callerFiles []string
-	tests       []string
+	// callers and callees are every edge DevMap has into and out of the changed
+	// symbols that were asked about.
+	callers, callees []mapclient.Edge
+	tests            []string
 	// blast is the decoded document a used report was built from, kept so
 	// DevCouncil's gate qualifies the same answer instead of asking again.
 	blast *mapclient.Blast
@@ -258,7 +263,7 @@ type prImpactRunner func(ctx context.Context, since string) prImpactView
 
 func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh bool) prImpactRunner {
 	// A review asks more than once, from different commits, and building the
-	// index can take the whole prIndexRefreshTimeout. It is tried once for all of
+	// index can take the whole prIndexRefreshLimit. It is tried once for all of
 	// them, and a failure is their answer too.
 	var tried bool
 	var triedErr error
@@ -315,7 +320,7 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 		// at, never anything else. An index at another revision describes a
 		// different program. Refreshing writes into the reviewed checkout, so
 		// it only runs when the caller explicitly opted in via
-		// refresh_devmap_index and is bounded by prIndexRefreshTimeout.
+		// refresh_devmap_index and is bounded by prIndexRefreshLimit.
 		indexed := rep.Head()
 		view.report.IndexedHead = indexed
 		view.report.Refreshed = built && indexed == headSHA
@@ -403,14 +408,14 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 			switch {
 			case s.Distance == 1 && s.QualifiedName != "":
 				view.directCallers = append(view.directCallers, s)
-				if s.Confidence < prLowConfidenceThreshold {
-					view.report.LowConfidenceCallers++
-				}
-				if p := extractPathFromSliceRef(s.FilePath); p != "" && !slices.Contains(view.callerFiles, p) {
-					view.callerFiles = append(view.callerFiles, p)
-				}
 			case s.Distance > 1:
 				view.report.DeeperImpacted++
+			}
+		}
+		view.addEdges(ctx, blaster)
+		for _, s := range view.directCallers {
+			if s.Confidence < prLowConfidenceThreshold {
+				view.report.LowConfidenceCallers++
 			}
 		}
 		if view.report.LowConfidenceCallers > 0 {
@@ -418,19 +423,21 @@ func (m *PRReviewModule) devmapImpactRunner(root, headSHA string, allowRefresh b
 				fmt.Sprintf("%d direct caller(s) resolved below %.2f confidence", view.report.LowConfidenceCallers, prLowConfidenceThreshold))
 		}
 		view.report.DirectCallers = PRImpactCount{Total: len(view.directCallers)}
-		if len(view.directCallers) > maxPRImpactDirectCallers {
-			view.directCallers = view.directCallers[:maxPRImpactDirectCallers]
-		}
-		view.report.DirectCallers.Shown = len(view.directCallers)
-
-		if depsClient, ok := client.(prReviewDepsClient); ok {
-			callees, calleeCount, calleeGaps := collectPRDirectCallees(ctx, depsClient, view.index, rep.Seeds)
-			view.directCallees = callees
-			if calleeCount != nil {
-				view.report.DirectCallees = calleeCount
+		// blast's roll-up by file is whole where its list of symbols is a page.
+		files := map[string]bool{}
+		for _, f := range rep.Files {
+			if f.NearestDistance == 1 {
+				files[f.Path] = true
 			}
-			view.report.CoverageGaps = append(view.report.CoverageGaps, calleeGaps...)
 		}
+		for _, s := range view.directCallers {
+			if p := extractPathFromSliceRef(s.FilePath); p != "" {
+				files[p] = true
+			}
+		}
+		view.callerFiles = slices.Sorted(maps.Keys(files))
+		view.directCallers = view.directCallers[:min(len(view.directCallers), maxPRImpactDirectCallers)]
+		view.report.DirectCallers.Shown = len(view.directCallers)
 
 		for _, t := range rep.Tests {
 			if t.Path != "" && !slices.Contains(view.tests, t.Path) {
@@ -469,12 +476,21 @@ func prMainWorktreeRoot(ctx context.Context, root string) string {
 // `devmap seed` then `devmap build --seed-from <donor>`, falling back to
 // `devmap build`. The entire fallback sequence shares one bounded deadline.
 func refreshPRWorktreeIndex(ctx context.Context, r prReviewIndexRefresher, root string) error {
-	return refreshPRWorktreeIndexWithTimeout(ctx, r, root, prIndexRefreshTimeout)
+	return refreshPRWorktreeIndexWithTimeout(ctx, r, root, prIndexRefreshLimit(ctx))
+}
+
+// prIndexRefreshLimit is how long an index build may take of what ctx has left.
+func prIndexRefreshLimit(ctx context.Context) time.Duration {
+	limit := maxPRIndexRefresh
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, max(minPRIndexRefresh, time.Until(deadline)/3))
+	}
+	return limit
 }
 
 func refreshPRWorktreeIndexWithTimeout(ctx context.Context, r prReviewIndexRefresher, root string, timeout time.Duration) error {
 	if timeout <= 0 {
-		timeout = prIndexRefreshTimeout
+		timeout = minPRIndexRefresh
 	}
 	refreshCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -508,74 +524,81 @@ func refreshPRWorktreeIndexWithTimeout(ctx context.Context, r prReviewIndexRefre
 	return err
 }
 
-// collectPRDirectCallees queries `devmap deps` for the files holding changed
-// symbols, verifying each answer against the blast snapshot with prSameSnapshot.
-func collectPRDirectCallees(ctx context.Context, client prReviewDepsClient, want *mapclient.Status, seeds []mapclient.BlastSeed) ([]mapclient.Edge, *PRImpactCount, []string) {
-	seedNames := make(map[string]bool, len(seeds))
-	var files []string
-	seenFile := make(map[string]bool)
-	for _, s := range seeds {
-		if s.QualifiedName != "" {
-			seedNames[s.QualifiedName] = true
-		}
-		if s.FilePath != "" && !seenFile[s.FilePath] {
-			seenFile[s.FilePath] = true
-			files = append(files, s.FilePath)
+// prAskedSeeds is the changed symbols worth asking the call graph about, most
+// changed first, and how many there were before the cap.
+func prAskedSeeds(blast *mapclient.Blast) ([]mapclient.BlastSeed, int) {
+	var seeds []mapclient.BlastSeed
+	seen := map[string]bool{}
+	for _, s := range blast.Seeds {
+		if s.QualifiedName != "" && !seen[s.QualifiedName] && !isStyleSelectorSymbol(s.QualifiedName) && !policy.SecretPathSpelling(s.FilePath) {
+			seen[s.QualifiedName] = true
+			seeds = append(seeds, s)
 		}
 	}
-	slices.Sort(files)
-	if len(files) == 0 {
-		return nil, nil, nil
+	slices.SortStableFunc(seeds, func(a, b mapclient.BlastSeed) int {
+		return cmp.Or(prCompareBool(prTestCode(a.FilePath, a.QualifiedName), prTestCode(b.FilePath, b.QualifiedName)), cmp.Compare(b.ChangedLines, a.ChangedLines))
+	})
+	return seeds[:min(len(seeds), maxPRImpactAsked)], len(seeds)
+}
+
+// addEdges fills the direct callers and callees from DevMap's neighbors. Blast
+// lists what the change reaches fifty symbols at a time in name order: on one
+// Manvi range it named 28 calling files where neighbors finds 247. Its page is
+// kept only when neighbors cannot answer.
+func (view *prImpactView) addEdges(ctx context.Context, b prReviewBlaster) {
+	seeds, total := prAskedSeeds(view.blast)
+	if len(seeds) == 0 {
+		return
 	}
-	var gaps []string
-	if len(files) > maxPRImpactCalleeFiles {
-		gaps = append(gaps, fmt.Sprintf("direct callees queried for %d of %d changed file(s)", maxPRImpactCalleeFiles, len(files)))
-		files = files[:maxPRImpactCalleeFiles]
+	callers, callees, failures := prNeighborEdges(ctx, b, view.index, seeds)
+	for _, f := range failures {
+		view.report.CoverageGaps = append(view.report.CoverageGaps, "callers of the changed symbols: "+sanitizeBlastGapText(f))
 	}
-	seenEdge := make(map[string]bool)
-	var callees []mapclient.Edge
-	total := 0
-	for _, f := range files {
-		if policy.SecretPathSpelling(f) {
-			gaps = append(gaps, fmt.Sprintf("direct callees skipped for secret-bearing path %s", promptText(f)))
+	if total > len(seeds) {
+		view.report.CoverageGaps = append(view.report.CoverageGaps, fmt.Sprintf("callers asked for %d of %d changed symbols", len(seeds), total))
+	}
+	if len(callers)+len(callees) == 0 && len(failures) > 0 {
+		return
+	}
+	secret := func(e mapclient.Edge) bool {
+		return policy.SecretPathSpelling(e.SourceFile) || policy.SecretPathSpelling(e.TargetFile) ||
+			policy.SecretPathSpelling(extractPathFromSliceRef(e.SourceSymbol)) || policy.SecretPathSpelling(extractPathFromSliceRef(e.TargetSymbol))
+	}
+	changed := map[string]bool{}
+	for _, s := range view.blast.Seeds {
+		changed[s.QualifiedName] = true
+	}
+	at := map[string]int{}
+	view.directCallers = nil
+	for _, e := range callers {
+		if e.Kind == "Contains" || e.SourceSymbol == "" || secret(e) {
 			continue
 		}
-		res, err := client.Deps(ctx, f)
-		if err != nil {
-			gaps = append(gaps, fmt.Sprintf("direct callees unavailable for %s: %v", promptText(f), err))
+		view.callers = append(view.callers, e)
+		if changed[e.SourceSymbol] {
 			continue
 		}
-		if why := prSameSnapshot(want, res.Index); why != "" {
-			gaps = append(gaps, fmt.Sprintf("direct callees for %s discarded: %s", promptText(f), why))
+		if i, ok := at[e.SourceSymbol]; ok && i < len(view.directCallers) {
+			view.directCallers[i].Confidence = max(view.directCallers[i].Confidence, e.Confidence)
 			continue
 		}
-		if res.Hidden > 0 {
-			gaps = append(gaps, fmt.Sprintf("direct callees for %s truncated (%d hidden by budget)", promptText(f), res.Hidden))
-		}
-		for _, d := range res.Degraded {
-			gaps = append(gaps, fmt.Sprintf("direct callees for %s degraded: %s", promptText(f), d))
-		}
-		for _, e := range res.Items {
-			if policy.SecretPathSpelling(e.SourceFile) || policy.SecretPathSpelling(e.TargetFile) ||
-				policy.SecretPathSpelling(extractPathFromSliceRef(e.SourceSymbol)) ||
-				policy.SecretPathSpelling(extractPathFromSliceRef(e.TargetSymbol)) {
-				continue
-			}
-			if e.SourceSymbol != "" && len(seedNames) > 0 && !seedNames[e.SourceSymbol] {
-				continue
-			}
-			key := e.SourceSymbol + "->" + e.TargetSymbol + ":" + e.Kind
-			if seenEdge[key] {
-				continue
-			}
-			seenEdge[key] = true
-			total++
-			if len(callees) < maxPRImpactDirectCallees {
-				callees = append(callees, e)
-			}
-		}
+		at[e.SourceSymbol] = len(view.directCallers)
+		view.directCallers = append(view.directCallers, mapclient.BlastImpact{Distance: 1, FilePath: e.SourceFile, QualifiedName: e.SourceSymbol, Confidence: e.Confidence})
 	}
-	return callees, &PRImpactCount{Shown: len(callees), Total: total}, gaps
+	slices.SortStableFunc(view.directCallers, func(a, b mapclient.BlastImpact) int {
+		return cmp.Or(prCompareBool(prTestCode(a.FilePath, a.QualifiedName), prTestCode(b.FilePath, b.QualifiedName)), cmp.Compare(a.QualifiedName, b.QualifiedName))
+	})
+	seen := map[string]bool{}
+	for _, e := range callees {
+		key := e.SourceSymbol + "->" + e.TargetSymbol + ":" + e.Kind
+		if e.Kind == "Contains" || seen[key] || secret(e) {
+			continue
+		}
+		seen[key] = true
+		view.callees = append(view.callees, e)
+	}
+	view.directCallees = view.callees[:min(len(view.callees), maxPRImpactDirectCallees)]
+	view.report.DirectCallees = &PRImpactCount{Shown: len(view.directCallees), Total: len(view.callees)}
 }
 
 func samePRReviewRoot(a, b string) bool {
