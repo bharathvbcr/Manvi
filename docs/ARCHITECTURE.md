@@ -369,7 +369,7 @@ the allowlist being edited and reviewed alongside it.
 
 | Plane | Direct dependencies | Rationale |
 |---|---|---|
-| **Rust (`crates/Cargo.toml`)** | `rusqlite` (with `bundled`), `sha2`, `libc`, `tree-sitter` (+ 7 language grammars), and ripgrep's engine (`grep-regex`, `grep-searcher`, `ignore`) | `dc-store` compiles SQLite from source so the partial unique index does not depend on host `libsqlite3`; `dc-evidence` uses `sha2`; `dc-proc` uses `libc`; `dc-verify` uses `tree-sitter` for AST-aware stub and rigor detection; `dc-grep` embeds ripgrep's ignore-rule resolution and regex engine. `dc-glob` has no external dependencies. `cargo audit` checks `crates/` and `native/` on every run (with one scoped exception for `RUSTSEC-2026-0724` in `native/.cargo/audit.toml`). |
+| **Rust (`crates/Cargo.toml`)** | `rusqlite` (with `bundled`), `sha2`, `libc`, `tree-sitter` (+ 7 language grammars), and ripgrep's engine (`grep-regex`, `grep-searcher`, `ignore`) | `dc-store` compiles SQLite from source so the partial unique index does not depend on host `libsqlite3`; `dc-evidence` uses `sha2`; `dc-proc` uses `libc`; `dc-verify` uses `tree-sitter` for AST-aware stub and rigor detection; `dc-grep` embeds ripgrep's ignore-rule resolution and regex engine. `dc-glob` has no external dependencies. `cargo audit` checks `crates/` and `native/` on every run, with no exceptions. |
 
 `valyala/fastjson` was measured for this list and refused; see the hardening
 ledger for the numbers and the benchmark that was measuring the wrong condition.
