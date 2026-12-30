@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -244,6 +245,17 @@ func TestDevmapExtWarmMCPHelperProcess(t *testing.T) {
 				structured = statusPayload
 			default:
 				record("mcp_query")
+				if mode == "over-byte-budget" {
+					writeJSON(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      id,
+						"result": map[string]any{
+							"isError": true,
+							"content": []map[string]any{{"type": "text", "text": toolName + " result is 80673 bytes, over its 65536 byte budget, and it is a page whose cursor cannot be moved without skipping rows, so it is not cut."}},
+						},
+					})
+					continue
+				}
 				if mode == "parity" {
 					switch toolName {
 					case "devmap_access":
@@ -415,6 +427,63 @@ func TestRunWarmClientEnforcesOutputBound(t *testing.T) {
 	_, err := Run(context.Background(), client, Query{Kind: QueryRoutes})
 	if err == nil || !strings.Contains(err.Error(), "exceeded") {
 		t.Fatalf("expected output exceeded error, got: %v", err)
+	}
+}
+
+// The warm server's own words for an answer it will not send. A blast is asked
+// again of the CLI, which has no such bound; anything else reports it.
+func TestBlastTooBigForTheWarmServerIsAskedOfTheCLI(t *testing.T) {
+	bin, root, countFile := makeWarmHelperBinary(t, "over-byte-budget")
+	client := devmap.New(bin, root)
+	client.EnableWarmMCP()
+	t.Cleanup(func() { _ = client.Close() })
+
+	res, err := Run(context.Background(), client, Query{Kind: QueryBlast, Since: "HEAD~1", Depth: 2})
+	if err != nil || !strings.Contains(string(res.Data), `"cli"`) {
+		t.Fatalf("blast = %s, %v; want the CLI's answer", res.Data, err)
+	}
+	if n := readSpawnCounts(countFile)["cli_query"]; n != 1 {
+		t.Fatalf("cli_query spawns = %d, want 1", n)
+	}
+	if _, err := Run(context.Background(), client, Query{Kind: QuerySkeleton, File: "a.go", Budget: 100}); err == nil || !strings.Contains(err.Error(), "byte budget") {
+		t.Fatalf("skeleton over the bound: err = %v, want the refusal", err)
+	}
+}
+
+// neighbors and diff_check are Manvi's own questions. They name every option
+// before the symbols, and no agent is offered them.
+func TestReviewOnlyQueriesArgsAndReach(t *testing.T) {
+	n, err := Validate(Query{Kind: QueryNeighbors, Targets: []string{"a.go::--limit", "b.go::B"}, Depth: 1, Budget: 50}, Bounds{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := Args("/r", n)
+	if len(args) == 0 {
+		t.Fatal("neighbors has no arguments")
+	}
+	if i := slices.Index(args, "--"); i < 0 || !slices.Equal(args[i+1:], n.Targets) || slices.Contains(args[:i], "a.go::--limit") {
+		t.Errorf("neighbors args = %q", args)
+	}
+	d, err := Validate(Query{Kind: QueryDiffCheck, Since: "abc123"}, Bounds{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if args := Args("/r", d); len(args) == 0 || args[0] != "diff-check" || !slices.Contains(args, "--since=abc123") {
+		t.Errorf("diff_check args = %q", args)
+	}
+	for _, bad := range []Query{
+		{Kind: QueryNeighbors, Depth: 1, Budget: 50},
+		{Kind: QueryNeighbors, Targets: make([]string, MaxNeighborTargets+1), Depth: 1, Budget: 50},
+		{Kind: QueryDiffCheck},
+	} {
+		if _, err := Validate(bad, Bounds{}); err == nil {
+			t.Errorf("%+v was accepted", bad)
+		}
+	}
+	for _, k := range []devmap.QueryKind{QueryNeighbors, QueryDiffCheck} {
+		if IsExtendedKind(k) {
+			t.Errorf("%s is offered to agents", k)
+		}
 	}
 }
 

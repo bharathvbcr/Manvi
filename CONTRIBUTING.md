@@ -15,7 +15,7 @@ in [TRADE_OFFS.md](docs/TRADE_OFFS.md#2-two-toolchains-because-two-invariants-ha
 | Requirement | Why |
 |---|---|
 | **Go 1.27** (`manvi/go.mod`: floor `go 1.27.0`, CI/release `toolchain go1.27.5`) | The execution plane. Built and tested with `CGO_ENABLED=0`, which the gate exports for you. |
-| **Rust, stable (`1.100.0`)** | The analysis plane. `scripts/tool-versions.env` pins `1.100.0` (with `clippy` and `rustfmt`); `crates/Cargo.toml` uses edition 2024 with resolver 3. |
+| **Rust, stable (`1.100.0`)** | The analysis plane. `scripts/tool-versions.env` pins `1.100.0` (with `clippy` and `rustfmt`); `crates/Cargo.toml` uses edition 2021 with resolver 3, and `native/Cargo.toml` uses edition 2024 with resolver 3. |
 | **A C compiler (`cc`)** | `dc-store` takes `rusqlite` with the `bundled` feature and compiles SQLite from source, rather than linking whatever `libsqlite3` the host ships. |
 | **`python3`** | Runs the benchmark rig's 26 suites and parses the test run's skip report inside `verify.sh`. |
 | **`git`** | Several tests build a repository to run against. |
@@ -34,19 +34,20 @@ cargo install cargo-audit --version 0.22.2
 `script(1)` (TUI terminal restoration) are picked up if present.
 
 **DevCouncil's components.** MANVI links none of them into the Go binary, and `./verify.sh`
-builds and tests the seven workspace crates only for its Rust, store-schema and verifier
+builds and tests the eight workspace crates only for its Rust, store-schema and verifier
 steps — `devmap` comes from DevCouncil and is not in `crates/`. On a fresh clone, without `devmap` on `PATH`, the repo-navigation gate reports as *not covered*, which is
-expected. `crates/` links into DevCouncil's seven component crates (`dc-evidence`, `dc-glob`, `dc-grep`, `dc-proc`, `dc-redact`, `dc-store`, `dc-verify`) so the
+expected. `crates/` links into DevCouncil's eight component crates (`dc-evidence`, `dc-glob`, `dc-grep`, `dc-parse-repair`, `dc-proc`, `dc-redact`, `dc-store`, `dc-verify`) so the
 gate can run against the pinned sibling checkout; at runtime the harness prefers an
 installed component (`MANVI_<NAME>_BINARY` -> `PATH` -> local build). `manvi doctor` prints which binary each
 component resolved to and whether it answered — read it before assuming which
 one you are testing, because an installed component can be older than the
 contract the harness expects, and `doctor` is where that shows up.
 
-**Sibling modules and worktrees.** `manvi/go.mod` replaces DevCouncil and
-gusset with `../../DevCouncil` and `../../gusset`, and `crates/dc-*` link into
-`../DevCouncil/rust`, so both modules must sit beside the checkout, at the
-commits in `scripts/module-pins.txt`. The release gate
+**Sibling modules and worktrees.** `manvi/go.mod` requires DevCouncil and
+gusset at pseudo-versions matching `scripts/module-pins.txt` (no committed
+`replace` directives). Sibling checkouts at `../DevCouncil` and `../gusset`
+serve the `crates/dc-*` symlinks, the gusset-engine staticlib, and the
+`contracts/` mirror checks, at the commits in `scripts/module-pins.txt`. The release gate
 (`scripts/check-release.mjs`, run by `./verify.sh`) **fails** when a sibling is
 at another commit or has uncommitted edits, and names its HEAD, the pin and the
 commit distance. To test against unpinned siblings on purpose, run with
@@ -192,13 +193,15 @@ them. A client that starts deciding whether a lease is valid — or caching one 
 is reimplementing a component badly and on the wrong side of the boundary. A
 cached lease is a lease that has already expired somewhere else.
 
-**MANVI links no component.** Not by `cgo`, not by vendoring a crate, not by
-importing a module. Every component is resolved as a binary
+**MANVI links no Rust DevCouncil component crate.** It imports DevCouncil's
+pure-Go `backend/go_orchestrator` module (and macOS/Linux release binaries link
+the Gusset umbrella archive for `manvi gusset-check`), while every Rust
+DevCouncil component is resolved as a binary
 (`MANVI_<NAME>_BINARY` → `PATH` → a local build) and spoken to in JSON over
-stdio. That rule is what keeps the harness a single static binary that another
-application can embed, so it does not bend for convenience.
+stdio. That rule is what keeps the harness a single static binary on Linux that
+another application can embed, so it does not bend for convenience.
 
-**`crates/` holds symlinks into `../DevCouncil/rust/`** (seven crates: `dc-evidence`, `dc-glob`, `dc-grep`, `dc-proc`, `dc-redact`, `dc-store`, `dc-verify`) so MANVI can
+**`crates/` holds symlinks into `../DevCouncil/rust/`** (eight crates: `dc-evidence`, `dc-glob`, `dc-grep`, `dc-parse-repair`, `dc-proc`, `dc-redact`, `dc-store`, `dc-verify`) so MANVI can
 build and test the Rust components alongside the pinned DevCouncil checkout. Edit components in DevCouncil
 and keep `scripts/module-pins.txt` updated. See
 [`docs/COMPONENTS_AND_HARNESS.md`](docs/COMPONENTS_AND_HARNESS.md) §7.
