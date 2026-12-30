@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/hosttelemetry"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
 
@@ -191,7 +192,7 @@ func TestForgeCacheRefusesFutureFetchedAt(t *testing.T) {
 func TestForgeCacheRefusesFutureUpdated(t *testing.T) {
 	now := time.Now()
 	c := healthyForgeCache(now)
-	c["status"].(map[string]any)["updated"] = now.Add(time.Second)
+	c["status"].(map[string]any)["updated"] = now.Add(hosttelemetry.MaxCrossHostClockSkew + time.Second)
 	p := writeForgeCacheFile(t, t.TempDir(), c)
 	if st := ReadCachedForgeStatus(p, now, 30*time.Second); st.Available || !strings.Contains(st.Reason, "future") {
 		t.Fatalf("future updated accepted: %+v", st)
@@ -533,5 +534,122 @@ func TestClaimContinuationAndQueuedDequeueObeyPressureAdmission(t *testing.T) {
 		}
 	default:
 		t.Fatal("queued receipt was not completed")
+	}
+}
+
+func TestForgeRouteSkewedCacheAdmitsUnderWarningPressure(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	root := t.TempDir()
+	st := newFakeMemguardStore("run-forge-skew", root)
+	runner := newTestManagedRunnerWithStore(t, st, nil)
+
+	mg := NewMemguardClient(srv.path, nil)
+	t.Cleanup(func() { _ = mg.Close() })
+	runner.SetMemguardClient(mg)
+	waitUntil(t, mg.Connected, "memguard client did not connect")
+
+	steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+	steward.Observe(calmSample())
+	runner.SetResourceSteward(steward)
+
+	// Drive memguard to warning pressure (level=2) so admission depends on Forge availability.
+	srv.send(t, `{"type":"pressure","level":2,"swap_hot":false,"swap_frac":0.3}`)
+	waitUntil(t, func() bool {
+		lvl, _, _ := mg.PressureState()
+		return lvl == 2
+	}, "client did not observe warning pressure")
+
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	runner.mu.Lock()
+	runner.now = func() time.Time { return now }
+	runner.mu.Unlock()
+
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_FORGE_PRESSURE_ADMIT", "1")
+
+	cases := []struct {
+		name       string
+		fetchedAt  time.Time
+		updated    time.Time
+		wantAccept bool
+	}{
+		{
+			name:       "1ms_forward_skew_accepted",
+			fetchedAt:  now,
+			updated:    now.Add(time.Millisecond),
+			wantAccept: true,
+		},
+		{
+			name:       "900ms_forward_skew_accepted",
+			fetchedAt:  now,
+			updated:    now.Add(900 * time.Millisecond),
+			wantAccept: true,
+		},
+		{
+			name:       "5s_forward_skew_accepted",
+			fetchedAt:  now,
+			updated:    now.Add(hosttelemetry.MaxCrossHostClockSkew),
+			wantAccept: true,
+		},
+		{
+			name:       "5s_plus_1ns_forward_skew_rejected",
+			fetchedAt:  now,
+			updated:    now.Add(hosttelemetry.MaxCrossHostClockSkew + time.Nanosecond),
+			wantAccept: false,
+		},
+		{
+			name:       "6s_forward_skew_rejected",
+			fetchedAt:  now,
+			updated:    now.Add(hosttelemetry.MaxCrossHostClockSkew + time.Second),
+			wantAccept: false,
+		},
+		{
+			name:       "1ms_future_fetched_at_rejected",
+			fetchedAt:  now.Add(time.Millisecond),
+			updated:    now,
+			wantAccept: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+				"fetched_at": tc.fetchedAt,
+				"status": map[string]any{
+					"updated":        tc.updated,
+					"tier":           "clear",
+					"slots_in_force": map[string]int{"heavy": 1, "light": 1},
+					"queue":          []any{},
+				},
+			})
+			t.Setenv("FORGE_ROUTE_CACHE_FILE", p)
+
+			gotStatus := ReadCachedForgeStatus(p, now, defaultForgeCacheMaxAge)
+			gotAdmit := runner.memguardAdmissionFor("prepare")
+			gotSteward := steward.readForgeOffloadStatus(now)
+
+			if tc.wantAccept {
+				if !gotStatus.Available {
+					t.Fatalf("ReadCachedForgeStatus = %+v, want Available=true", gotStatus)
+				}
+				if gotAdmit != nil {
+					t.Fatalf("memguardAdmissionFor = %+v, want admitted (nil)", gotAdmit)
+				}
+				if !strings.HasPrefix(gotSteward, "available") {
+					t.Fatalf("readForgeOffloadStatus = %q, want available", gotSteward)
+				}
+				return
+			}
+
+			if gotStatus.Available || !strings.Contains(gotStatus.Reason, "future") {
+				t.Fatalf("ReadCachedForgeStatus = %+v, want unavailable with future reason", gotStatus)
+			}
+			if gotAdmit == nil || gotAdmit.Code != ErrBusy || !gotAdmit.Retryable {
+				t.Fatalf("memguardAdmissionFor = %+v, want retryable E_BUSY", gotAdmit)
+			}
+			if !strings.Contains(gotSteward, "unavailable") || !strings.Contains(gotSteward, "future") {
+				t.Fatalf("readForgeOffloadStatus = %q, want unavailable with future reason", gotSteward)
+			}
+		})
 	}
 }
