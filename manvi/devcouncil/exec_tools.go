@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
 	"github.com/bharathvbcr/Manvi/manvi/internal/winpath"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -137,43 +138,31 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		offloaded bool
 		advisory  execAdvisory
 	)
+	var leaseNotes []string
 	if offloadTimeout > 0 {
 		offloadCtx, offloadCancel := context.WithTimeout(ctx, offloadTimeout)
 		defer offloadCancel()
 		activeTimeout = offloadTimeout
-		outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command)
+		if plan := cmdclassify.Split(args.Command, nil); plan.Route == cmdclassify.RouteSplit {
+			split := r.execSplitCommand(ctx, offloadCtx, offloadTimeout, localExecTimeout, plan.Phases, &advisory, &leaseNotes)
+			if split.refused != nil {
+				return *split.refused
+			}
+			outText, exitCode, timedOut, runErr = split.out, split.exitCode, split.timedOut, split.runErr
+			activeTimeout = split.timeout
+			offloaded = true
+		} else {
+			outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command)
+		}
 	}
-	var leaseNotes []string
 	if !offloaded {
-		// Acquire a PID-bound Mac host build lease outside containedShellArgv
-		// (never inside the Seatbelt/bwrap sandbox) using its own capped wait
-		// independent of the 5-minute command execution timeout.
-		releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, args.Command, "adhoc", "manvi:exec")
-		if leaseErr != nil {
-			return tools.Errorf("acquiring Mac build lease: %v", leaseErr)
-		}
-		if leaseNote != "" {
-			leaseNotes = append(leaseNotes, leaseNote)
-		}
-		defer releaseLease()
-
 		activeTimeout = localExecTimeout
-		cmdCtx, cancel := context.WithTimeout(ctx, localExecTimeout)
-		defer cancel()
-
-		// Containment is built after the gate and before anything runs, and an
-		// argv that could not be contained is never run uncontained.
-		wrapped, err := r.containedShellArgv(cmdCtx, args.Command)
-		if err != nil {
-			return tools.Errorf("%v", err)
-		}
-		defer func() { _ = wrapped.Close() }()
-
-		env, clamp := r.localExecEnvDetailedFor(r.deps.Root, leaseAcquired)
-		advisory.applyClamp(clamp)
-
 		start = time.Now()
-		outText, exitCode, timedOut, runErr = runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
+		local := r.execLocalPhase(ctx, args.Command, localExecTimeout, &advisory, &leaseNotes)
+		if local.refused != nil {
+			return *local.refused
+		}
+		outText, exitCode, timedOut, runErr = local.out, local.exitCode, local.timedOut, local.runErr
 	}
 	elapsed := time.Since(start)
 
@@ -204,6 +193,102 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	res.Degraded = append(res.Degraded, advisory.degradedEntries()...)
 	res.Degraded = append(res.Degraded, leaseNotes...)
 	res.Degraded = append(res.Degraded, run.notes...)
+	return res
+}
+
+func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout time.Duration, advisory *execAdvisory, leaseNotes *[]string) phaseOutcome {
+	// Acquire a PID-bound Mac host build lease outside containedShellArgv
+	// (never inside the Seatbelt/bwrap sandbox) using its own capped wait
+	// independent of the 5-minute command execution timeout.
+	releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "adhoc", "manvi:exec")
+	if leaseErr != nil {
+		refused := tools.Errorf("acquiring Mac build lease: %v", leaseErr)
+		return phaseOutcome{refused: &refused}
+	}
+	if leaseNote != "" {
+		*leaseNotes = append(*leaseNotes, leaseNote)
+	}
+	defer releaseLease()
+
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// Containment is built after the gate and before anything runs, and an
+	// argv that could not be contained is never run uncontained.
+	wrapped, err := r.containedShellArgv(cmdCtx, command)
+	if err != nil {
+		refused := tools.Errorf("%v", err)
+		return phaseOutcome{refused: &refused}
+	}
+	defer func() { _ = wrapped.Close() }()
+
+	env, clamp := r.localExecEnvDetailedFor(r.deps.Root, leaseAcquired)
+	advisory.applyClamp(clamp)
+
+	outText, exitCode, timedOut, runErr := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
+	return phaseOutcome{out: outText, exitCode: exitCode, timedOut: timedOut, timeout: timeout, runErr: runErr}
+}
+
+// phaseOutcome is the result of one phase, or of a command run as phases: then
+// exitCode, timedOut, timeout and runErr are those of the last phase that ran.
+// refused is set when the phase could not start.
+type phaseOutcome struct {
+	out      string
+	exitCode int
+	timedOut bool
+	timeout  time.Duration
+	runErr   error
+	refused  *tools.Result
+}
+
+// execSplitCommand runs the forge phase and then the local one, as `&&` or `;`
+// between them says. A phase that forge hands back runs locally.
+func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTimeout, localTimeout time.Duration, phases []cmdclassify.Phase, advisory *execAdvisory, leaseNotes *[]string) phaseOutcome {
+	var res phaseOutcome
+	appendOut := func(s string) {
+		if res.out != "" && s != "" && !strings.HasSuffix(res.out, "\n") {
+			res.out += "\n"
+		}
+		res.out += s
+	}
+	for i, phase := range phases {
+		if i > 0 && phase.Operator == "&&" && res.exitCode != 0 {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			res.runErr = err // cancelled: `;` must not start the next phase
+			break
+		}
+		var (
+			out       string
+			offloaded bool
+			fallback  string
+		)
+		if phase.Route == cmdclassify.RouteForge {
+			res.timeout = offloadTimeout
+			out, res.exitCode, res.timedOut, res.runErr, offloaded, fallback = r.tryForgeOffloadDetailed(offloadCtx, phase.Command)
+			if advisory.ForgeFallback == "" {
+				advisory.ForgeFallback = fallback
+			}
+		}
+		if !offloaded {
+			local := r.execLocalPhase(ctx, phase.Command, localTimeout, advisory, leaseNotes)
+			if refused := local.refused; refused != nil {
+				if res.out != "" {
+					// The earlier phase did run: say so along with the refusal.
+					withOutput := tools.Errorf("%s\n\nThis part did not run: %s\nOutput of the part before it:\n%s", refused.Text, phase.Command, res.out)
+					refused = &withOutput
+				}
+				res.refused = refused
+				return res
+			}
+			out, res.exitCode, res.timedOut, res.timeout, res.runErr = local.out, local.exitCode, local.timedOut, local.timeout, local.runErr
+		}
+		appendOut(out)
+		if res.timedOut || res.runErr != nil {
+			break
+		}
+	}
 	return res
 }
 

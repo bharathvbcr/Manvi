@@ -63,7 +63,7 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a coding-agen
 - [**Agent & Turn Lifecycle Specification**](AGENT_AND_TURN_LIFECYCLE.md)  
   Turn execution loop, tool waterfalls (`pre-execute`, `post-execute`), append-only context compaction, SQLite task leases, and clean cancellation.
 - [**Architectural Trade-offs**](TRADE_OFFS.md)  
-  Explicit rationale for strict posture write discipline vs command allowlists, two toolchains (Go + Rust) with one linked archive (the Gusset policy engine), and why the provider set is four adapters rather than every OpenAI-compatible endpoint.
+  Explicit rationale for strict posture write discipline vs command allowlists, two toolchains (Go + Rust) with one linked archive (the Gusset policy engine), and why hosted OpenAI-compatible endpoints are not routed through `local`.
 
 ---
 
@@ -81,6 +81,8 @@ Welcome to the MANVI technical documentation. MANVI (*of Manu*) is a coding-agen
   `manvi-desktop` broker protocol.
 - [**Terminal UI & Event Subsystem**](TUI_AND_EVENT_SUBSYSTEM.md)  
   Modern full-screen Elm-loop TUI, multi-session tab strip, dynamic live theme switcher (`/theme`, `Ctrl+Y`), session modal (`Ctrl+S`), syntax highlighting, damage-diffed painter (per-tick allocation overhead is unverified in committed benchmarks), and keybindings.
+- [**Demo Studio**](DEMO_STUDIO.md)  
+  Control and record the real TUI (headless virtual clock) and CLI commands: shipped tours, stills, HTML/video export, and agent-driven `manvi demo drive`.
 - [**Pull Request Review in GitHub Actions**](PR_REVIEW_ACTION.md)  
   Running `manvi review` on pull requests with no model, a local model or your own key, what each is worth, and what still needs a release.
 - [**CLI & Configuration Reference**](CLI_AND_CONFIGURATION.md)  

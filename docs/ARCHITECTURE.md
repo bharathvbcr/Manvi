@@ -24,8 +24,8 @@ before input is read, so the negotiated contract cannot drift mid-run.
 
 An explicit `--workbench-db` enables profile task and workspace storage through
 `serve.WorkbenchModule`. The Go client reuses the bounded persistent `dcstore`
-transport; the canonical SQLite transactions and queries live in Manvi's Rust
-crate. Profile `work_*` records are separate from repository execution tasks and
+transport; the canonical SQLite transactions and queries live in DevCouncil's
+`dc-store` Rust crate (symlinked via `crates/dc-store`). Profile `work_*` records are separate from repository execution tasks and
 leases. Native Rust hosts can call that same crate without a second query engine.
 Schema four retains version-bound enhancement proposals, field locks,
 transactional selected acceptance/undo and generation ownership, and adds
@@ -98,7 +98,7 @@ flowchart TB
         Registry["Flags Registry & Posture Engine"]
         Gate["Policy Gate (Write & Command Gates)"]
         Grants["Grants Ledger (Human & Agent Overrides)"]
-        Providers["Provider Seam (Anthropic, Gemini, xAI, Mock)"]
+        Providers["Provider Seam (Anthropic, Bedrock, Gemini, Labs, xAI, Local)"]
         Tools["DevCouncil Native Tool Suite"]
     end
 
@@ -218,7 +218,9 @@ classDiagram
 - **`DevCouncil/backend/go_orchestrator/gate`** *(imported via `manvi/go.mod`)*: Unified evaluation point combining policy ladders, active grants, posture demotions, and TUI approval callbacks.
 - **`DevCouncil/backend/go_orchestrator/policy`** *(imported via `manvi/go.mod`)*: Pure rule definitions for file write and command execution gates.
 - **`DevCouncil/backend/go_orchestrator/grants`** *(imported via `manvi/go.mod`)*: In-memory and persisted override ledger with expiration and authority scoping.
-- **`manvi/llm`**: Normalized interface for Anthropic, Gemini, xAI Grok, and local models with `AssistantProvenance.ReplayState` tracking.
+- **`manvi/llm`**: Normalized interface for Anthropic, Amazon Bedrock, Google Gemini, Waylode Labs (`waylode-bedrock-proxy`), xAI Grok, and local models (`manvi/internal/harnessrun/providers.go`), with `AssistantProvenance.ReplayState` tracking, `llm/budget`, `llm/openaicompat`, `llm/redact` (fail-closed egress redaction including JSON-escape inspection), `llm/replay`, and `llm/transport`.
+- **`manvi/sandbox`**: OS containment launchers (Linux bubblewrap with non-root Landlock + seccomp-bpf fallback; `ErrLandlockAsRoot` refuses Landlock as root).
+- **`manvi/internal/winpath`**: Cross-platform Windows path-alias checks, UNC/device guards (reserved DOS device names refused on Windows only), and NTFS reparse-point resolution.
 - **`manvi/tools`**: Guarded tool execution pipeline with pre-execution validation and post-execution qualification.
 - **`manvi/session`**: Append-only session event store with verification that all model-visible context is persisted. Records who authored each model-visible message, so a verdict the harness handed back is never rendered as the operator's words.
 - **`manvi/fetch`**: The only outbound network path. Standard library only; refuses plaintext, unlisted hosts and every private address range, re-checking on each redirect hop and pinning the vetted address into the dialer against DNS rebinding. Off unless an operator sets an allowlist.
@@ -367,7 +369,7 @@ the allowlist being edited and reviewed alongside it.
 
 | Plane | Direct dependencies | Rationale |
 |---|---|---|
-| **Rust (`crates/Cargo.toml`)** | `rusqlite` (with `bundled`) and ripgrep's engine (`grep-regex`, `grep-searcher`, `ignore`) | Compiles SQLite from source so the store's partial unique index does not depend on the host's libsqlite3 (22 transitive crates), and embeds ripgrep's ignore-rule resolution and regex matching engine for repository search in `dc-grep` (31 transitive crates). `cargo audit` checks all dependencies on every run. `dc-glob` and `dc-verify` have no external dependencies. |
+| **Rust (`crates/Cargo.toml`)** | `rusqlite` (with `bundled`), `sha2`, `libc`, `tree-sitter` (+ 7 language grammars), and ripgrep's engine (`grep-regex`, `grep-searcher`, `ignore`) | `dc-store` compiles SQLite from source so the partial unique index does not depend on host `libsqlite3`; `dc-evidence` uses `sha2`; `dc-proc` uses `libc`; `dc-verify` uses `tree-sitter` for AST-aware stub and rigor detection; `dc-grep` embeds ripgrep's ignore-rule resolution and regex engine. `dc-glob` has no external dependencies. `cargo audit` checks `crates/` and `native/` on every run, with no exceptions. |
 
 `valyala/fastjson` was measured for this list and refused; see the hardening
 ledger for the numbers and the benchmark that was measuring the wrong condition.
@@ -379,44 +381,74 @@ ledger for the numbers and the benchmark that was measuring the wrong condition.
 ```
 Manvi/
 ├── manvi/                     # Go Execution Plane
-│   ├── agent/                 # Turn loop and step state machine
-│   ├── agents/                # Predefined agent roles & subagent fan-out pool
+│   ├── agent/                 # Turn loop, step state machine, auto-summarization & compaction
+│   ├── agents/                # 7 shipped agent roles, tier routing & subagent fan-out pool
+│   ├── anthropicaccount/      # Multi-account Anthropic Keychain launcher (shared with cmd/anthropic-account)
 │   ├── artifacts/             # Artifact CAS store, containment, and limits
+│   ├── batch/                 # Batch execution helpers (batch/bedrock)
 │   ├── bootstrap/             # Repo bootstrap & configuration scaffolding
 │   ├── childenv/              # Withheld-credential child environment filter
-│   ├── cmd/manvi/             # Main executable CLI subcommands
+│   ├── cmd/manvi/             # Main executable CLI subcommands (plus anthropic-account, docgen, clidocgen, manvibench, manvi-review-worker, sbomgen, geminiproxy)
 │   ├── codingagent/           # Managed agent adapters (Codex, Claude, Antigravity ACP) & procgroup reaping
 │   ├── computer/              # Desktop broker client & runner
 │   ├── core/
 │   │   ├── bus/               # Event bus
 │   │   └── plugin/            # Topological plugin container
 │   ├── credentials/           # Credential detection & terminal scrubber
-│   ├── devcouncil/            # Native tool implementations & TUI escalation
+│   ├── demo/                  # Demo Studio headless TUI stage, CLI runner & exporters (spec, studio, shell, export)
+│   ├── devcouncil/            # Native tool implementations, containment, refguard & TUI escalation
 │   ├── fetch/                 # Bounded https documentation lookup & egress policy
+│   ├── gitversion/            # Git commit/version inspection helpers
 │   ├── gorules/               # Ruleguard custom static invariants
 │   ├── gussetcheck/           # Gusset engine availability & cgo verification
 │   ├── harness/               # Harness spec validation & role limits
 │   ├── internal/
+│   │   ├── childgroup/        # Subprocess group management
+│   │   ├── clidocs/           # CLI documentation metadata
 │   │   ├── contract/          # Documentation, pin, env & CLI parity contract tests
+│   │   ├── dcredacttest/      # Test helpers for dcredact
+│   │   ├── devmapext/         # Extended DevMap CLI query helpers
+│   │   ├── execfile/          # Executable resolution helpers
 │   │   ├── filelock/          # In-process & cross-process file locks
+│   │   ├── harnessrun/        # Shared provider builder (6 adapters) & turn-loop setup
+│   │   ├── hostprogram/       # Trusted host companion-binary resolution
+│   │   ├── hygiene/           # Input/path hygiene helpers
+│   │   ├── ipfilter/          # IP/loopback filtering
+│   │   ├── prreview/          # Pull request review helpers
 │   │   ├── ptytest/           # Shared PTY test fixtures
+│   │   ├── rootedpath/        # OS-rooted workspace path handles
+│   │   ├── schemaval/         # JSON Schema validation
+│   │   ├── scriptenv/         # Script/experimental environment variable guards
 │   │   ├── storeguard/        # Single-owner SQLite profile/workbench process guard
-│   │   └── syncdir/           # Single owner of platform directory flushes
+│   │   ├── syncdir/           # Single owner of platform directory flushes
+│   │   ├── treefile/          # Safe directory-tree file operations
+│   │   ├── unixpeer/          # Unix domain socket peer UID verification
+│   │   ├── waylodepr/         # Waylode PR orchestration helpers
+│   │   └── winpath/           # Cross-platform Windows path-alias, UNC/device & reparse guards
 │   ├── lessons/               # Lessons store & structure protection
 │   ├── llm/                   # Multi-provider LLM seam & streaming codecs
+│   │   ├── adaptertest/       # Shared provider adapter conformance tests
 │   │   ├── anthropic/         # Anthropic Claude adapter
+│   │   ├── bedrock/           # Amazon Bedrock adapter
+│   │   ├── budget/            # Attempt gating, reservations & pricing ledger
 │   │   ├── gemini/            # Google Gemini adapter
-│   │   ├── local/             # Zero-config loopback discovery & MLX/Ollama engine
+│   │   ├── labs/              # Waylode Labs proxy adapter (waylode-bedrock-proxy Unix socket)
+│   │   ├── local/             # Zero-config loopback discovery & local runtime engine
 │   │   ├── openaicompat/      # OpenAI-compatible streaming & parser recovery
-│   │   ├── xai/               # xAI Grok adapter
-│   │   └── transport/         # SSE streaming client
+│   │   ├── redact/            # Fail-closed egress redaction decorator (incl. JSON-escape inspection)
+│   │   ├── replay/            # Strict provider-response fixture replay
+│   │   ├── transport/         # SSE streaming client & redirect isolation
+│   │   └── xai/               # xAI Grok adapter
 │   ├── mcp/                   # MCP client & server integration
 │   ├── prompt/                # System prompts & template renderer
+│   ├── relayworker/           # Hosted pull-request review worker checkout/runner
+│   ├── sandbox/               # OS command containment (Linux bubblewrap + non-root Landlock/seccomp)
 │   ├── serve/                 # Embedded stdio & Unix-socket host plane (NDJSON)
-│   ├── session/               # Append-only log & invariant checks
+│   ├── session/               # Append-only log, SQLite persistence & invariant checks
 │   ├── tools/                 # Tool registry & execution pipeline
 │   ├── ui/                    # Terminal renderers & full Elm-loop TUI
 │   │   ├── brand/             # Dark-red palette ramp
+│   │   ├── fx/                # Visual motion/effects helpers
 │   │   ├── input/             # Raw termios & escape sequence decoder
 │   │   ├── logo/              # Fold M mark: SVG generator & block-character renderer
 │   │   ├── render/            # Damage-diffed cell painter
@@ -424,9 +456,15 @@ Manvi/
 │   │   └── tui/               # Elm-style full-screen interactive UI
 │   └── workflow/              # Workflow definitions & catalog store
 │
+├── hosttelemetry/             # Host memory/swap/load snapshot module (Go submodule)
+├── contracts/                 # Mirrored JSON Schemas & golden vectors (serve.ops.schema.json, devmap.mcp.schema.json, verdict.schema.json, etc.)
+├── packages/shared-contracts/ # Pinned @bharathvbcr/shared-contracts package
+├── protocols/                 # Version manifests (schema-versions/v1.json, release-train/v1.json, sidecar-manifest/)
+├── specs/                     # 7-layer engineering specifications (001, 002, 003)
+│
 ├── ../DevCouncil/backend/go_orchestrator/  # SIBLING checkout (not in this repo): Go packages imported via manvi/go.mod
-│   ├── dc/                    # Domain types & IPC clients (dcgrep, dcverify, devmap, store)
-│   ├── devcouncil/            # Pull request gate (prgate) and its verification reads (verify)
+│   ├── dc/                    # Domain types & IPC clients (dcgrep, dcverify, devmap, store, testplan)
+│   ├── devcouncil/            # Pull request gate (prgate, prgateapp), repocache, lappi, dc/redact, verify
 │   ├── durablelog/            # Redacted, bounded, 7-day file log for `manvi serve` (see `manvi logs`)
 │   ├── flags/                 # Settings catalog, origin tracking & postures
 │   ├── fnmatch/               # Go fnmatch glob engine
@@ -439,15 +477,16 @@ Manvi/
 │   ├── safefile/              # Contained file reads and writes
 │   └── testsupport/           # Test-only helpers that build the Rust binaries on demand
 │
-├── native/                    # Native desktop broker workspace (Rust)
-├── crates/                    # Symlinks to DevCouncil's Rust components (../DevCouncil/rust/)
+├── native/                    # Native desktop broker workspace (Rust, edition 2024: desktop-core/macos/windows/linux, manvi-desktop)
+├── crates/                    # Symlinks to DevCouncil's Rust components (../DevCouncil/rust/, edition 2021, resolver 3)
 │   ├── dc-evidence/           # Structured verification & check evidence schema
 │   ├── dc-glob/               # Zero-dependency glob engine (library, linked into dc-verify)
 │   ├── dc-grep/               # Ignore-aware repository search (ripgrep engine)
+│   ├── dc-parse-repair/       # Structured output/parse repair helpers
 │   ├── dc-proc/               # Process group supervision & bounded child runner
 │   ├── dc-redact/             # Secret & token redaction engine
-│   ├── dc-store/              # SQLite lease mutex, workbench schema 19 & task persistence
-│   └── dc-verify/             # Diff parser, rigor gates & coverage mapper
+│   ├── dc-store/              # SQLite lease mutex, schema 12 / workbench schema 20 & task persistence
+│   └── dc-verify/             # Diff parser, AST rigor gates & coverage mapper
 │
 ├── testdata/                  # Shared cross-language test fixtures
 │   ├── fnmatch-parity.tsv     # 775 glob test cases
@@ -458,15 +497,15 @@ Manvi/
 └── verify.sh                  # Comprehensive cross-plane verification gate
 ```
 
-`crates/` holds seven members (`dc-glob`, `dc-grep`, `dc-store`, `dc-verify`, `dc-evidence`, `dc-proc`, `dc-redact`), each a symlink into DevCouncil's `rust/`, and no more. `devmap` is deliberately absent from
+`crates/` holds eight members (`dc-glob`, `dc-grep`, `dc-store`, `dc-verify`, `dc-evidence`, `dc-proc`, `dc-redact`, `dc-parse-repair`), each a symlink into DevCouncil's `rust/`, and no more. `devmap` is deliberately absent from
 that list: it is a separate tool this repository does not build, resolved at run
 time from `PATH` or `MANVI_MAP_BINARY`, and DevCouncil's `dc/devmap` is only the client
 that execs it. `devmap --version` reports the workspace version alongside its schema
 and format versions (`store schema`, `code graph schema`, `extract schema`,
 `stack lease format`, `resolution reuse epoch`, and `build`), and `devmap version --json`
-emits machine-readable JSON (`version`, `store_schema`, `code_graph_schema`, `build`),
+emits machine-readable JSON (`ok`, `id`, `component`, `version`, `store_schema`, `code_graph_schema`, `build`),
 which `dc-parity` verifies against DevCouncil's compiled constants. Its absence is still
-not fatal: without `devmap`, the neighbour rule answers `repo_map.unavailable`, and
+not fatal: without `devmap`, the neighbour rule reports `repo_map.unavailable`, and
 `verify.sh` records repo navigation as a gate that did not run rather than one that passed.
 
 ---

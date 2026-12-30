@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve",
+    "waylode"
+  ],
+  "summary": "The Linux desktop broker (`native/`) moves to `zbus` 5.19.2 and `zvariant` 5.15.2, which fix RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0741: a D-Bus message from another program on the same machine could cut the broker off from D-Bus or use up its memory. `cargo audit` has no exceptions any more."
+}

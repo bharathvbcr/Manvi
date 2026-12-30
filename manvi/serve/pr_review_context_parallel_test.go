@@ -77,9 +77,10 @@ func contextFixture(t *testing.T) (*orderedDevmap, string, string, prDiffScope) 
 	dm := &orderedDevmap{
 		snap: snap,
 		extended: map[devmap.QueryKind]string{
-			devmapext.QueryClones:   clonesAnswer(t, bSource),
-			devmapext.QuerySkeleton: `{"file":"c.go","items":[{"kind":"Function","qualified_name":"c.go::Left","start_line":10,"end_line":80}]}`,
-			devmapext.QuerySuspects: `{"complete":true,"suspects":[{"commit":"abc1234","author":"alice","evidence":"edit","score":100,"nearest_distance":1,"touched":[{"qualified_name":"a.go::Clamp"}]}]}`,
+			devmapext.QueryClones:    clonesAnswer(t, bSource),
+			devmapext.QuerySkeleton:  `{"file":"c.go","items":[{"kind":"Function","qualified_name":"c.go::Left","start_line":10,"end_line":80}]}`,
+			devmapext.QueryNeighbors: `{"neighbors":[]}`,
+			devmapext.QuerySuspects:  `{"complete":true,"suspects":[{"commit":"abc1234","author":"alice","evidence":"edit","score":100,"nearest_distance":1,"touched":[{"qualified_name":"a.go::Clamp"}]}]}`,
 		},
 		trace: `{"items":[{"source_file":"a.go","source_symbol":"a.go::Clamp","target_file":"a.go","target_symbol":"a.go::Helper","edge_kind":"Calls","confidence":0.95}]}`,
 		dead: devmap.DeadResult{Index: snap, Result: devmap.Result[devmap.DeadSymbol]{Items: []devmap.DeadSymbol{
@@ -111,6 +112,8 @@ func sequentialPRContext(m *PRReviewModule, dm *orderedDevmap, root, head string
 	v.report.Skeletons, v.skeletons = prSkeletons(ctx, dm, scope.Impact.index, scope.FilesOmitted)
 	traces, tracePaths := prTraces(ctx, dm, scope)
 	v.report.Traces, v.traces = &traces, tracePaths
+	deps, depItems := prDependents(ctx, dm, newPRHeadFiles(root, head, keepText), scope, prCallerView{}, prDependentCodeOn())
+	v.report.Dependents, v.dependents = &deps, depItems
 	dead, deadItems := prDead(ctx, dm, scope)
 	v.report.Dead, v.dead = &dead, deadItems
 	suspects, suspectItems := prSuspects(ctx, dm, root, scope)
@@ -154,7 +157,7 @@ func TestPRContextPartsRunTogetherAndReadTheSame(t *testing.T) {
 				time.Sleep(time.Duration((slices.Index(parts, part)+i)%len(parts)) * time.Millisecond)
 				once.Do(func() { close(answered) })
 			}
-			got := mod.buildPRContext(context.Background(), root, head, scope)
+			got := mod.buildPRContext(context.Background(), root, head, scope, newPRHeadFiles(root, head, keepText), prCallerView{})
 			if !reflect.DeepEqual(got, want) {
 				t.Errorf("context = %+v\nwant %+v", got, want)
 			}
