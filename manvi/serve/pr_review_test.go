@@ -1879,7 +1879,12 @@ func TestPRReviewLearningsAppendAndHardSafetyGuard(t *testing.T) {
 	}
 
 	// Verify file parses cleanly with parsePRLearnings.
-	rawFile, err := os.ReadFile(filepath.Join(repoDir, ".devcouncil", "review_learnings.yaml"))
+	repoRoot, err := os.OpenRoot(repoDir)
+	if err != nil {
+		t.Fatalf("open repo root: %v", err)
+	}
+	defer func() { _ = repoRoot.Close() }()
+	rawFile, err := repoRoot.ReadFile(defaultPRReviewLearningsPath)
 	if err != nil {
 		t.Fatalf("read learnings file: %v", err)
 	}
@@ -1929,7 +1934,7 @@ func TestPRReviewLearningsAppendAndHardSafetyGuard(t *testing.T) {
 	if !respSec[0].OK {
 		t.Fatalf("append scrubbed learning failed: %+v", respSec[0].Error)
 	}
-	afterBytes, err := os.ReadFile(filepath.Join(repoDir, ".devcouncil", "review_learnings.yaml"))
+	afterBytes, err := repoRoot.ReadFile(defaultPRReviewLearningsPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1946,7 +1951,7 @@ func TestPRReviewV3LoopbackAnchoringAndReflectionRegression(t *testing.T) {
 	repoDir := t.TempDir()
 	runGit := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		cmd := exec.Command("git", args...) //nolint:gosec // G204: test fixture runs git with constant args in t.TempDir()
 		cmd.Dir = repoDir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=test",
@@ -1961,7 +1966,7 @@ func TestPRReviewV3LoopbackAnchoringAndReflectionRegression(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	runGit("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(repoDir, "cors.go"), []byte("package cors\n\nimport \"strings\"\n\nfunc allowAll() bool { return false }\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, "cors.go"), []byte("package cors\n\nimport \"strings\"\n\nfunc allowAll() bool { return false }\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", "cors.go")
@@ -1969,7 +1974,7 @@ func TestPRReviewV3LoopbackAnchoringAndReflectionRegression(t *testing.T) {
 	baseSHA := runGit("rev-parse", "HEAD")
 
 	headSrc := "package cors\n\nimport \"strings\"\n\nfunc allowAll() bool { return false }\n\nfunc matchOriginPrefix(origin string, allowed []string) bool {\n\tif origin == \"\" {\n\t\treturn true\n\t}\n\tfor _, a := range allowed {\n\t\tif strings.HasPrefix(origin, a) {\n\t\t\treturn true\n\t\t}\n\t}\n\treturn false\n}\n"
-	if err := os.WriteFile(filepath.Join(repoDir, "cors.go"), []byte(headSrc), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repoDir, "cors.go"), []byte(headSrc), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	runGit("add", "cors.go")

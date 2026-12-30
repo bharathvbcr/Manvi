@@ -724,7 +724,7 @@ func appendPRReviewLearningFile(absRoot string, entry prLearningEntry) (PRReview
 		if linfo.Size() > maxPRLearningsFileBytes {
 			return PRReviewLearningsAppendResult{}, &Error{Code: ErrBadRequest, Message: fmt.Sprintf("learnings file %s exceeds %d-byte cap", defaultPRReviewLearningsPath, maxPRLearningsFileBytes)}
 		}
-		f, err := os.Open(targetPath)
+		f, err := os.OpenInRoot(absRoot, defaultPRReviewLearningsPath)
 		if err != nil {
 			return PRReviewLearningsAppendResult{}, fmt.Errorf("open %s: %w", defaultPRReviewLearningsPath, err)
 		}
@@ -781,7 +781,7 @@ func appendPRReviewLearningFile(absRoot string, entry prLearningEntry) (PRReview
 		return PRReviewLearningsAppendResult{}, fmt.Errorf("serialized learnings failed validation: %w", err)
 	}
 
-	if err := os.MkdirAll(dcDir, 0o755); err != nil {
+	if err := os.MkdirAll(dcDir, 0o750); err != nil {
 		return PRReviewLearningsAppendResult{}, fmt.Errorf("create .devcouncil dir: %w", err)
 	}
 	tmp, err := os.CreateTemp(dcDir, ".review_learnings.*.tmp")
@@ -798,7 +798,7 @@ func appendPRReviewLearningFile(absRoot string, entry prLearningEntry) (PRReview
 		_ = os.Remove(tmpName)
 		return PRReviewLearningsAppendResult{}, fmt.Errorf("close temp learnings file: %w", err)
 	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
+	if err := os.Chmod(tmpName, 0o600); err != nil {
 		_ = os.Remove(tmpName)
 		return PRReviewLearningsAppendResult{}, fmt.Errorf("chmod temp learnings file: %w", err)
 	}
