@@ -143,9 +143,11 @@ type EpisodeRequest struct {
 	// DevMapEnabled tells the in-process agent the sandbox carries a DevMap
 	// index (--devmap-mode=on); ExtraDenyPaths are further paths its OS
 	// containment denies (the control arm's host devmap binaries).
-	DevMapEnabled  bool
-	DevMapBin      string
-	ExtraDenyPaths []string
+	DevMapEnabled        bool
+	DevMapBin            string
+	ExtraDenyPaths       []string
+	TaskRouterLiteModel  string
+	TaskRouterHeavyModel string
 	// Gate arms the in-process agent's end-of-turn verification sensor.
 	Gate episodeGate
 }
@@ -708,7 +710,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 			model:           env.Model,
 			effort:          env.Effort,
 			effortCeiling:   env.EffortCeiling,
-			tiers:           taskRouterTierProfile(env.Provider, env.Model),
+			tiers:           taskRouterTierProfile(env.Provider, env.Model, req.TaskRouterLiteModel, req.TaskRouterHeavyModel),
 			coreToolsOnly:   coreOnly,
 			assertInvariant: harnessrun.AssertInvariant(req.Flags),
 			systemPrompt:    systemPrompt,

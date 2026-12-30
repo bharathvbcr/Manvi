@@ -84,6 +84,8 @@ func runCLI(args []string) error {
 		devmapMode                 string
 		devmapBin                  string
 		devmapSHA256               string
+		taskRouterLiteModel        string
+		taskRouterHeavyModel       string
 		endOfTurnCheck             bool
 		dcverifyGate               bool
 		dcverifyBin                string
@@ -140,6 +142,8 @@ func runCLI(args []string) error {
 	fs.StringVar(&devmapMode, "devmap-mode", DevMapModeOff, "DevMap lift evaluation arm mode (off or on)")
 	fs.StringVar(&devmapBin, "devmap-bin", "", "Path to pinned devmap binary (used when --devmap-mode=on)")
 	fs.StringVar(&devmapSHA256, "devmap-sha256", "", "Expected hex SHA-256 checksum of the devmap binary")
+	fs.StringVar(&taskRouterLiteModel, "task-router-lite-model", "", "Model ID for Study 003 task-router TierLite sub-agents (enables distinct lite/heavy tier switching on non-Anthropic providers)")
+	fs.StringVar(&taskRouterHeavyModel, "task-router-heavy-model", "", "Model ID for Study 003 task-router TierHeavy sub-agents (defaults to --model when --task-router-lite-model is set)")
 	fs.BoolVar(&endOfTurnCheck, "end-of-turn-check", false, "Enable end-of-turn verification sensor on each episode turn")
 	fs.BoolVar(&dcverifyGate, "dcverify-gate", false, "Enable dcverify rigor gates on end-of-turn verification (fails closed if binary is unhealthy)")
 	fs.StringVar(&dcverifyBin, "dcverify-bin", "", "Path to dcverify binary (falls back to MANVI_VERIFY_BINARY)")
@@ -255,6 +259,8 @@ func runCLI(args []string) error {
 		DevMapMode:                 devmapMode,
 		DevMapBin:                  devmapBin,
 		DevMapSHA256:               devmapSHA256,
+		TaskRouterLiteModel:        taskRouterLiteModel,
+		TaskRouterHeavyModel:       taskRouterHeavyModel,
 		EndOfTurnCheck:             endOfTurnCheck,
 		DCVerifyGate:               dcverifyGate,
 		DCVerifyBin:                dcverifyBin,

@@ -396,6 +396,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] `check-parity-matrix.mjs --sync-manifests` matches the benchmark's names `manvi-cli`, `claude` and `codex` to the matrix's tools. Results under those names were dropped without a message, which could leave an older Manvi result beside newer ones for other agents.
 - [waylode, serve] On Windows, a defect that dereferences nil while `manvi serve` handles a request is far less likely to end the whole server instead of being answered with `E_INTERNAL`. Windows reports such a fault on the request's own small stack, which could overflow.
 - [waylode, jarvis, cli] Fixed the Windows desktop broker: it compiles again with the current `windows` crate, and an element with no child or no next sibling is no longer treated as a failure while reading an accessibility tree. (#935)
+- [cli] Experimental, off by default (`-tags research_task_router`, `MANVI_EXP_TASK_ROUTER=1`): fixed Study 003 task-router wiring defects by replacing hardcoded `devmap blast --since HEAD` with prompt-derived `--at <path[:line]>` or committed branch base-ref `--since` queries, wiring `req.FanoutN == 2` into `runFanout` with isolated worktrees, verifier scoring, and combined `SubAgentUsage`/`SubAgentAdmitter` accounting, and adding `--task-router-lite-model` / `--task-router-heavy-model` flags to `manvibench` so non-Anthropic providers preserve distinct `TierLite` and `TierHeavy` specs.
 
 ---
 

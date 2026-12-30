@@ -24,13 +24,15 @@ CGO_ENABLED=0 TMPDIR=/dev/shm go -C manvi test -count=1 -tags research_task_rout
 # Control arm (static routing, DevMap off, 0 devmap invocations)
 MANVI_EXP_TASK_ROUTER=0 /tmp/manvibench-task-router \
   --bench-root bench --tasks-dir bench/tasks-devmap \
-  --config devmap-off --devmap-mode off --repeat 3 --tag study003-ab ...
+  --config devmap-off --devmap-mode off --repeat 3 --tag study003-ab \
+  --task-router-lite-model <lite-model> --task-router-heavy-model <heavy-model> ...
 
-# Treatment arm (task-aware routing + bounded pre-dispatch devmap blast)
+# Treatment arm (task-aware routing + bounded pre-dispatch devmap blast + selective N=2 fan-out)
 MANVI_EXP_TASK_ROUTER=1 /tmp/manvibench-task-router \
   --bench-root bench --tasks-dir bench/tasks-devmap \
   --config devmap-on --devmap-mode on --devmap-bin /path/to/devmap --devmap-sha256 <sha256> \
-  --repeat 3 --tag study003-ab ...
+  --repeat 3 --tag study003-ab \
+  --task-router-lite-model <lite-model> --task-router-heavy-model <heavy-model> ...
 
 # Compare paired arms with noise-floor and control-arm contamination gate
 python3 bench/compare.py --tag study003-ab --fail-on-noise-floor
@@ -57,17 +59,18 @@ Default Manvi builds omit `-tags research_task_router` entirely and keep `Route`
 
 Offline pipeline verification on 5-arm replay fixtures (`20 tasks x 3 repeats = 300 episodes` under `bench/testdata/study-003-task-router-pipeline/`, documented in [`003-task-aware-routing-and-selective-fanout.md`](003-task-aware-routing-and-selective-fanout.md) §5) passes `bench/compare.py --fail-on-noise-floor` with zero cell-assembly conflicts. Because those fixtures use scripted `provider: "replay"` data rather than live model runs, they verify pipeline mechanics only and do not validate or refute the live-model hypothesis.
 
-### Zero-spend local `manvibench` A/B wiring study (`bench/tasks-devmap`, `n=3`)
+### Zero-spend local `manvibench` A/B wiring study with real `devmap` (`bench/tasks-devmap`, `n=3`)
 
-To verify end-to-end `-tags research_task_router` dispatch, pre-dispatch `devmap blast` collection (`devmap.DecodeBlast`), child placement/escalation, and control-arm DevMap isolation without any paid API spend, we ran a paired `devmap-off` (`MANVI_EXP_TASK_ROUTER=0`) vs `devmap-on` (`MANVI_EXP_TASK_ROUTER=1`) A/B study with `/tmp/manvibench-task-router` against a deterministic loopback OpenAI-compatible HTTP server (`127.0.0.1`, `$0.00` spend) and a SHA-256-pinned `devmap` binary returning real `devmap blast` JSON across `bench/tasks-devmap` (`ext-go-semver`, `ext-py-urlnorm`, `n = 3` repeats, `6` paired episodes per arm):
+After fixing all three Study 003 wiring defects — replacing hardcoded `--since HEAD` with prompt-derived `--at <path[:line]>` / branch base-ref `--since` queries (`manvi/devcouncil/research_task_router.go`), wiring `req.FanoutN == 2` into `runFanout` with isolated worktrees, verifier scoring, and combined `SubAgentUsage`/`SubAgentAdmitter` accounting (`manvi/devcouncil/subagent_tools.go`, `manvi/devcouncil/research_task_router.go`), and adding `--task-router-lite-model` / `--task-router-heavy-model` flags so non-Anthropic providers preserve distinct `TierLite` and `TierHeavy` specs (`manvi/cmd/manvibench/main.go`, `manvi/cmd/manvibench/research_task_router.go`) — we verified end-to-end mechanics against a **real** `devmap` binary (no shell stubs) in both Go integration tests (`DEVMAP_BIN=... go -C manvi test -tags research_task_router ./devcouncil ./cmd/manvibench`) and a paired `devmap-off` (`MANVI_EXP_TASK_ROUTER=0`) vs `devmap-on` (`MANVI_EXP_TASK_ROUTER=1`) A/B run on `bench/tasks-devmap` (`ext-go-semver`, `ext-py-urlnorm`, `n = 3` repeats, `6` paired episodes per arm) against a deterministic loopback OpenAI-compatible HTTP server (`127.0.0.1`, `$0.00` spend):
 
-| Arm | `MANVI_EXP_TASK_ROUTER` | Pass rate (`n=3`) | Total tokens (6 eps) | `devmap blast` calls (total / pre-dispatch) | Control-arm contamination | `bench/compare.py --fail-on-noise-floor` |
+| Arm | `MANVI_EXP_TASK_ROUTER` | Pass rate (`n=3`) | Total tokens (6 eps) | DevMap adoption (explicit / pre-dispatch `blast --at`) | Control-arm contamination | `bench/compare.py --fail-on-noise-floor` |
 | --- | --- | --- | --- | --- | --- | --- |
-| `devmap-off` (control) | `0` | `4/6` (`66.7%`) | `8,556` | `0 / 0` | `0` (`devmap_invocations_off = 0`) | — |
-| `devmap-on` (treatment) | `1` | `6/6` (`100.0%`) | `7,264` (`0.849x` `[0.827, 0.866]`) | `12 / 6` (`adoption = 6/6`) | — | **`PASS`** (`noise_floor_gate.passed = true`, `reasons = []`) |
+| `devmap-off` (control) | `0` | `4/6` (`66.7%`) | `8,318` | `0/6` (`0 / 0`) | `0` (`devmap_invocations_off = 0`) | — |
+| `devmap-on` (treatment) | `1` | `6/6` (`100.0%`) | `14,209` (`1.708x` `[1.371, 1.956]`) | `6/6` (`6 / 6`) | — | **`PASS`** (`gate = PASS`) |
 
-- Every `devmap-on` sub-agent dispatch executed a bounded pre-dispatch `devmap blast` query via `devmapext.Run` + `devmap.DecodeBlast` (`6` pre-dispatch calls across `6` episodes), while `devmap-off` executed `0` `devmap` invocations (`0` contamination).
-- **Honesty caveat**: This local loopback run exercises the real `manvibench` binary, `devcouncil_invoke_subagent`, `devmap blast` decoding, `RouteWithContext`, `PlanMechanicalTierEffort`, `CoordinatedEscalator`, and `bench/compare.py --fail-on-noise-floor` at `$0.00` API cost, but uses a deterministic local server rather than live frontier/open-weights models. It therefore verifies end-to-end wiring and control-arm isolation only and does **not** validate or refute the live-model hypothesis. Live paid `manvibench` evaluation remains out of scope until owner approval for API spend is granted.
+- Real `devmap blast --at` queries ran before every `devmap-on` write sub-agent dispatch while `devmap-off` executed `0` `devmap` invocations (`0` control-arm contamination).
+- On `ext-go-semver` (`compare.go:29`), real `devmap blast --at` reported `MaxDistance = 4` (`>= FanoutHighRiskDistance = 3`) with `AffectedTests = 2`, which triggered selective `N=2` fan-out across two isolated worktrees per repeat (explaining the `1.708x` token ratio on this 2-task suite). On `ext-py-urlnorm` (`urlnorm/normalize.py:9`), real `devmap blast --at` reported `MaxDistance = 2` (due to Python test-class containment at hop 2) and routed to `TierHeavy` (`N=1`). In the real-`devmap` Go integration suite (`pkg/leaf.go:3`, `MaxDistance = 1`, `AffectedTests = 1`), low-blast writes routed to `TierLite` and escalated to `TierHeavy` via `NextEscalationTier` on refusal.
+- **Honesty caveat**: Live open-weights or frontier model weights are not installed in this sandbox, so this paired A/B used a deterministic loopback server at `$0.00` spend. It verifies real `devmap` blast wiring, selective `N=2` worktree fan-out, distinct lite/heavy tier switching, control-arm isolation, and `bench/compare.py --fail-on-noise-floor`, but does **not** validate or refute the live-model 30% token-reduction hypothesis. Live local open-weights or owner-approved paid evaluation remains required for a final `adopt` or `drop` decision.
 
 ## Decision
 
