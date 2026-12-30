@@ -982,7 +982,8 @@ func (s *stream) Next() (llm.Chunk, error) {
 				// called Next, and Response answers "called before the stream
 				// was exhausted" — blaming the caller for a server that went
 				// silent.
-				s.failure = err
+				s.failure = transport.StreamReadError(Name, err)
+				return llm.Chunk{}, s.failure
 			}
 			return llm.Chunk{}, err
 		}
@@ -1035,11 +1036,10 @@ func (s *stream) decodedBytes() int { return s.retained }
 func (s *stream) apply(ev wireEvent) (llm.Chunk, bool, error) {
 	switch ev.Type {
 	case EventError:
-		message := "unspecified"
 		if ev.Error != nil {
-			message = ev.Error.Type + ": " + ev.Error.Message
+			return llm.Chunk{}, false, streamErrorFailure(ev.Error.Type, ev.Error.Message)
 		}
-		return llm.Chunk{}, false, fmt.Errorf("anthropic: stream error: %s", message)
+		return llm.Chunk{}, false, streamErrorFailure("", "")
 
 	case EventMessageStart:
 		if ev.Message != nil {

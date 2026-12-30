@@ -5,13 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/llm/adaptertest"
+	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
+	"github.com/bharathvbcr/Manvi/manvi/llm/gemini"
+	"github.com/bharathvbcr/Manvi/manvi/llm/openaicompat"
 	"github.com/bharathvbcr/Manvi/manvi/llm/transport"
 	"github.com/bharathvbcr/Manvi/manvi/session"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
@@ -940,4 +947,219 @@ func TestStreamRetryKeepsFailedChunksInLogAndOutOfSettledView(t *testing.T) {
 			t.Fatalf("settled view leaked discarded partial chunk: %q", text)
 		}
 	}
+}
+
+func newRealAdapterLoop(t *testing.T, prov llm.Provider, model string) (*Loop, *session.Log) {
+	t.Helper()
+	b := bus.New()
+	log := session.NewLog()
+	reg := tools.NewRegistry(b)
+	models := llm.NewRegistry()
+	if err := models.Register(prov); err != nil {
+		t.Fatal(err)
+	}
+	loop, err := NewLoop(Config{
+		Provider:             prov,
+		Registry:             models,
+		Model:                model,
+		SystemPrompt:         "sys",
+		MaxSteps:             10,
+		StreamRetryBaseDelay: time.Millisecond,
+		StreamRetryMaxDelay:  time.Millisecond,
+		StreamRetryJitter:    0,
+	}, b, log, reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loop.streamRetrySleep = func(ctx context.Context, _ time.Duration) error { return ctx.Err() }
+	loop.streamRetryRand = func() float64 { return 0.5 }
+	return loop, log
+}
+
+func countStreamRetried(log *session.Log) int {
+	n := 0
+	for _, e := range log.Events() {
+		if e.Type == session.StreamRetried {
+			n++
+		}
+	}
+	return n
+}
+
+func TestAgentLoopRetriesRealProviderMidStreamFailures(t *testing.T) {
+	t.Run("anthropic mid-stream overloaded_error", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if attempts.Add(1) == 1 {
+				_, _ = io.WriteString(w, `event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":12}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}
+
+event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+
+`)
+				return
+			}
+			_, _ = io.WriteString(w, `event: message_start
+data: {"type":"message_start","message":{"usage":{"input_tokens":12}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"recovered anthropic"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":4}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`)
+		}))
+		t.Cleanup(srv.Close)
+
+		prov := anthropic.New(srv.URL, adaptertest.Secret("sk-ant-test"))
+		loop, log := newRealAdapterLoop(t, prov, "claude-opus-5-5")
+		out, err := loop.Run(context.Background(), userMsg("hi"))
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if out.Final.Text() != "recovered anthropic" {
+			t.Fatalf("Final = %q, want %q", out.Final.Text(), "recovered anthropic")
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+		if got := countStreamRetried(log); got != 1 {
+			t.Fatalf("StreamRetried events = %d, want 1", got)
+		}
+	})
+
+	t.Run("gemini mid-stream transient error frame", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if attempts.Add(1) == 1 {
+				_, _ = io.WriteString(w, `event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"status":"in_progress"}}
+
+event: step.delta
+data: {"event_type":"step.delta","step":{"type":"model_output","content":[{"type":"text","text":"partial"}]}}
+
+event: error
+data: {"event_type":"error","error":{"message":"gemini-3.7-flash is currently experiencing high demand","code":"invalid_request"}}
+
+`)
+				return
+			}
+			_, _ = io.WriteString(w, `event: interaction.created
+data: {"event_type":"interaction.created","interaction":{"status":"in_progress"}}
+
+event: step.delta
+data: {"event_type":"step.delta","step":{"type":"model_output","content":[{"type":"text","text":"recovered gemini"}]}}
+
+event: interaction.completed
+data: {"event_type":"interaction.completed","interaction":{"status":"completed","usage":{"total_input_tokens":10,"total_output_tokens":4}}}
+
+event: done
+data: [DONE]
+
+`)
+		}))
+		t.Cleanup(srv.Close)
+
+		prov := gemini.New(srv.URL, adaptertest.Secret("gem-key"))
+		loop, log := newRealAdapterLoop(t, prov, "gemini-3.7-flash")
+		out, err := loop.Run(context.Background(), userMsg("hi"))
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if out.Final.Text() != "recovered gemini" {
+			t.Fatalf("Final = %q, want %q", out.Final.Text(), "recovered gemini")
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+		if got := countStreamRetried(log); got != 1 {
+			t.Fatalf("StreamRetried events = %d, want 1", got)
+		}
+	})
+
+	t.Run("openaicompat mid-stream abrupt connection drop", func(t *testing.T) {
+		var attempts atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			if attempts.Add(1) == 1 {
+				hj, ok := w.(http.Hijacker)
+				if !ok {
+					t.Error("ResponseWriter does not implement http.Hijacker")
+					return
+				}
+				conn, buf, err := hj.Hijack()
+				if err != nil {
+					t.Errorf("Hijack: %v", err)
+					return
+				}
+				// Send chunked HTTP/1.1 response with one SSE chunk and close
+				// without the terminating 0-length chunk -> io.ErrUnexpectedEOF.
+				chunkPayload := "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"partial\"}}]}\n\n"
+				_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+				_, _ = buf.WriteString("4c\r\n" + chunkPayload + "\r\n")
+				_ = buf.Flush()
+				_ = conn.Close()
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"recovered openai\"}}]}\n\n"+
+				"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4}}\n\n"+
+				"data: [DONE]\n\n")
+		}))
+		t.Cleanup(srv.Close)
+
+		prov := &openAICompatTestProvider{
+			Adapter: openaicompat.New(openaicompat.Options{
+				Name:     "local",
+				BaseURL:  srv.URL,
+				Validate: func(llm.Request) error { return nil },
+				Header:   func() (http.Header, error) { return http.Header{}, nil },
+			}),
+			cap: llm.Capability{
+				Provider:          "local",
+				Model:             "m",
+				ContextWindow:     32768,
+				MaxOutputTokens:   4096,
+				SupportsStreaming: true,
+			},
+		}
+		loop, log := newRealAdapterLoop(t, prov, "m")
+		out, err := loop.Run(context.Background(), userMsg("hi"))
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if out.Final.Text() != "recovered openai" {
+			t.Fatalf("Final = %q, want %q", out.Final.Text(), "recovered openai")
+		}
+		if got := attempts.Load(); got != 2 {
+			t.Fatalf("attempts = %d, want 2", got)
+		}
+		if got := countStreamRetried(log); got != 1 {
+			t.Fatalf("StreamRetried events = %d, want 1", got)
+		}
+	})
 }
