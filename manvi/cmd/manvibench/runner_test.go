@@ -1183,8 +1183,14 @@ func TestEnvNodeFlagOverridesEnvNodePreservesClientNode(t *testing.T) {
 	if err := runCLI(cliArgs); err != nil {
 		t.Fatalf("runCLI with --env-node failed: %v", err)
 	}
-	summaryPath := filepath.Join(resultsDir, "env-node-model__manvi__env-node-test", "summary.json")
-	raw, err := os.ReadFile(summaryPath)
+	resultsRoot, err := os.OpenRoot(resultsDir)
+	if err != nil {
+		t.Fatalf("open results dir: %v", err)
+	}
+	raw, err := resultsRoot.ReadFile("env-node-model__manvi__env-node-test/summary.json")
+	if closeErr := resultsRoot.Close(); closeErr != nil {
+		t.Fatalf("close results root: %v", closeErr)
+	}
 	if err != nil {
 		t.Fatalf("read summary.json: %v", err)
 	}
