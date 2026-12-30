@@ -199,9 +199,11 @@ pub fn execute_sandboxed_script(action: &Action, manifest: &SandboxManifest) -> 
 #[cfg(target_os = "windows")]
 fn verify_appcontainer_support(container_name: &str) -> Result<()> {
     use windows::{
-        Win32::Security::Authorization::ConvertSidToStringSidW,
-        Win32::System::Memory::LocalFree,
-        core::{HLOCAL, HRESULT, PCWSTR, PWSTR},
+        Win32::{
+            Foundation::{HLOCAL, LocalFree},
+            Security::{Authorization::ConvertSidToStringSidW, FreeSid, PSID},
+        },
+        core::{HRESULT, PCWSTR, PWSTR},
     };
 
     #[link(name = "userenv")]
@@ -225,14 +227,14 @@ fn verify_appcontainer_support(container_name: &str) -> Result<()> {
         ));
     }
     let mut sid_str = PWSTR::null();
-    let _ = unsafe { ConvertSidToStringSidW(windows::Win32::Security::PSID(sid), &mut sid_str) };
+    let _ = unsafe { ConvertSidToStringSidW(PSID(sid), &mut sid_str) };
     if !sid_str.is_null() {
         unsafe {
             let _ = LocalFree(Some(HLOCAL(sid_str.0.cast())));
         }
     }
     unsafe {
-        let _ = LocalFree(Some(HLOCAL(sid)));
+        let _ = FreeSid(PSID(sid));
     }
     Ok(())
 }
