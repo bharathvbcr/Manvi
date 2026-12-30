@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -15,7 +14,6 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/internal/devmapext"
 )
 
@@ -302,14 +300,11 @@ func resolveBlastBaseRef(ctx context.Context, root string) string {
 }
 
 func runGitLine(ctx context.Context, root string, args ...string) (string, bool) {
-	fullArgs := append([]string{"-C", root}, args...)
-	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = childenv.Git()
-	out, err := cmd.Output()
+	stdout, _, err := runGitEnv(ctx, root, "", args...)
 	if err != nil {
 		return "", false
 	}
-	return strings.TrimSpace(string(out)), true
+	return strings.TrimSpace(stdout), true
 }
 
 func isGitRepository(ctx context.Context, root string) bool {
