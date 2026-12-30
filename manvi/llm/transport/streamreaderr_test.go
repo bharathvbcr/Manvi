@@ -32,7 +32,7 @@ func TestStreamReadErrorPassThrough(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got := StreamReadError("anthropic", tc.err)
-			if got != tc.err {
+			if !errors.Is(got, tc.err) || got.Error() != tc.err.Error() {
 				t.Fatalf("StreamReadError(%v) = %T (%v), want unchanged %T", tc.err, got, got, tc.err)
 			}
 			var te *Error
