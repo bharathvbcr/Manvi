@@ -552,7 +552,7 @@ func initCleanGitRepoForLeaseTest(t *testing.T, name string) (repoDir, subDir, h
 	}
 	runGit := func(args ...string) string {
 		t.Helper()
-		cmd := exec.Command("git", args...)
+		cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // test helper invokes literal git binary with fixed test args
 		cmd.Dir = repoDir
 		cmd.Env = append(os.Environ(),
 			"GIT_AUTHOR_NAME=Test",
@@ -588,7 +588,7 @@ func TestMacLeaseSendsWorkloadIdentityAndRetriesUnknownMembers(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.RemoveAll(dir) })
 		sock := filepath.Join(dir, "lease.sock")
-		ln, err := net.Listen("unix", sock)
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 		if err != nil {
 			t.Fatal(err)
 		}

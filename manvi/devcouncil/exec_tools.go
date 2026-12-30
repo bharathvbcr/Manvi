@@ -201,12 +201,12 @@ func (r *Registry) runUnifiedCommand(ctx context.Context, command string, opts u
 	activeTimeout := opts.localTimeout
 	start := time.Now()
 	var (
-		outText   string
-		exitCode  int
-		timedOut  bool
-		runErr    error
-		offloaded bool
-		refused   *tools.Result
+		outText    string
+		exitCode   int
+		timedOut   bool
+		runErr     error
+		offloaded  bool
+		refused    *tools.Result
 		leaseNotes []string
 		clampNote  string
 	)

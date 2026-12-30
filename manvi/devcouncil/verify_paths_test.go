@@ -534,7 +534,7 @@ func startVerifyStubBroker(t *testing.T, handler func(macLeaseRequest) macLeaseR
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "lease.sock")
-	ln, err := net.Listen("unix", sock)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -618,7 +618,7 @@ func TestVerifyPathsOffloadsHeavyAndSplitUnderBlockedBroker(t *testing.T) {
 		if gotPass.Verdict != VerdictPassed {
 			t.Fatalf("heavy offload pass verdict = %q, want passed; degraded=%v findings=%v", gotPass.Verdict, gotPass.Degraded, gotPass.Findings)
 		}
-		logged, err := os.ReadFile(logFile)
+		logged, err := os.ReadFile(logFile) //nolint:gosec // test reads temp log file created by t.TempDir()
 		if err != nil || !strings.Contains(string(logged), "go test ./...") {
 			t.Fatalf("expected forge-route stub to receive 'go test ./...', got %q (err=%v)", string(logged), err)
 		}
@@ -659,9 +659,9 @@ func TestVerifyPathsOffloadsHeavyAndSplitUnderBlockedBroker(t *testing.T) {
 		}
 
 		var (
-			mu         sync.Mutex
-			heavySeen  int
-			lightReqs  []macLeaseRequest
+			mu        sync.Mutex
+			heavySeen int
+			lightReqs []macLeaseRequest
 		)
 		// Simulate Severe/heavy-blocked broker that refuses heavy leases while
 		// still allowing the light local tail phase.
