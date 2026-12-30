@@ -396,6 +396,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] `check-parity-matrix.mjs --sync-manifests` matches the benchmark's names `manvi-cli`, `claude` and `codex` to the matrix's tools. Results under those names were dropped without a message, which could leave an older Manvi result beside newer ones for other agents.
 - [waylode, serve] On Windows, a defect that dereferences nil while `manvi serve` handles a request is far less likely to end the whole server instead of being answered with `E_INTERNAL`. Windows reports such a fault on the request's own small stack, which could overflow.
 - [waylode, jarvis, cli] Fixed the Windows desktop broker: it compiles again with the current `windows` crate, and an element with no child or no next sibling is no longer treated as a failure while reading an accessibility tree. (#935)
+- [waylode, cli, serve] The Linux desktop broker (`native/`) moves to `zbus` 5.19.2 and `zvariant` 5.15.2, which fix RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0741: a D-Bus message from another program on the same machine could cut the broker off from D-Bus or use up its memory. `cargo audit` has no exceptions any more.
 
 ---
 

@@ -223,10 +223,8 @@ go install "go.uber.org/nilaway/cmd/nilaway@$NILAWAY_VERSION"
 cargo install cargo-audit --locked --version "$CARGO_AUDIT_VERSION"
 ```
 
-`crates/` carries zero `cargo-audit` exceptions. `native/.cargo/audit.toml` carries
-one scoped exception (`RUSTSEC-2026-0724` in `zbus 5.19.0`, fixed only in `zbus 6.9.0`
-while `atspi 0.30.0` requires `zbus 5`), guarded by `scripts/verify-gates-cannot-run.test.mjs`
-so the test fails once `zbus` leaves the lockfile or moves to a fixed major.
+`crates/` and `native/` carry zero `cargo-audit` exceptions, and
+`scripts/verify-gates-cannot-run.test.mjs` fails if either gets one.
 
 ### Two build configurations, both certified
 
