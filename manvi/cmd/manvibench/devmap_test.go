@@ -548,7 +548,7 @@ case "$cmd" in
 esac
 `
 	scriptPath = writeShFake(t, scriptPath, script)
-	raw, err := os.ReadFile(scriptPath)
+	raw, err := os.ReadFile(scriptPath) //nolint:gosec // G304: a path under t.TempDir()
 	if err != nil {
 		t.Fatalf("read fake native devmap binary: %v", err)
 	}
@@ -1098,14 +1098,14 @@ def normalize_url(raw: str) -> str:
 
 	// Verify compare.py reports accurate native devmap_invocations_on and adoption_rate_on.
 	jsonOut := filepath.Join(tmp, "compare-native.json")
-	cmpCmd := exec.CommandContext(context.Background(), "python3", filepath.Join(benchRoot, "compare.py"),
+	cmpCmd := exec.CommandContext(t.Context(), "python3", filepath.Join(benchRoot, "compare.py"), //nolint:gosec // G204: invokes repo bench/compare.py with paths under t.TempDir()
 		"--no-coverage-audit", "--json-out", jsonOut)
 	cmpCmd.Env = append(os.Environ(), "MH_RESULTS="+resultsDir)
 	cmpOut, err := cmpCmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("bench/compare.py failed: %v\n%s", err, string(cmpOut))
 	}
-	rawReport, err := os.ReadFile(jsonOut)
+	rawReport, err := os.ReadFile(jsonOut) //nolint:gosec // G304: a path under t.TempDir()
 	if err != nil {
 		t.Fatalf("read compare-native.json: %v", err)
 	}
