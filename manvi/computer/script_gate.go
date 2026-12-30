@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
@@ -24,44 +25,48 @@ type hardDenyPattern struct {
 }
 
 // hardInjectionDenyRules mirrors the layered hard-deny shell-injection rules
-// from freefall/src/freefall/safety/gate.py.
-var hardInjectionDenyRules = []hardDenyPattern{
-	{
-		rule:    "script.injection.command_substitution",
-		reason:  "command substitution ($(...) or backticks) is denied",
-		pattern: regexp.MustCompile("(?s)(\\$\\(|`|<\\(|>\\()"),
-	},
-	{
-		rule:    "script.injection.pipe_to_shell",
-		reason:  "piping remote downloads into a shell interpreter is denied",
-		pattern: regexp.MustCompile(`(?i)\b(curl|wget)\b[^|]*\|\s*(sh|bash|zsh|dash|ksh|python3?|node)\b`),
-	},
-	{
-		rule:    "script.injection.destructive_rm",
-		reason:  "destructive recursive delete on root or home is denied",
-		pattern: regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/|~|\$HOME)\b|\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+(/|~|\$HOME)\b`),
-	},
-	{
-		rule:    "script.injection.privilege_escalation",
-		reason:  "privilege escalation commands (sudo/su/doas) are denied",
-		pattern: regexp.MustCompile(`(?i)(^|[;&|\s])(sudo|su|doas|pkexec)\b`),
-	},
-	{
-		rule:    "script.injection.reverse_shell",
-		reason:  "raw socket/reverse-shell redirection is denied",
-		pattern: regexp.MustCompile(`(?i)(/dev/tcp/|/dev/udp/|\bnc\s+.*-e\b|\bmkfifo\b)`),
-	},
-	{
-		rule:    "script.injection.sensitive_state",
-		reason:  "access to .local, .devcouncil, or credential files is denied",
-		pattern: regexp.MustCompile(`(?i)(^|[/\\\s"'])(\.local|\.devcouncil|\.ssh|\.aws|\.gnupg|\.kube|\.netrc|\.git-credentials|/etc/shadow)(/|\\|\s|"|'|$)`),
-	},
-	{
-		rule:    "script.injection.eval_exec",
-		reason:  "dynamic shell eval/exec indirection is denied",
-		pattern: regexp.MustCompile(`(?i)(^|[;&|\s])(eval|source)\s+`),
-	},
-}
+// from freefall/src/freefall/safety/gate.py. Compiled lazily on first script
+// pre-dispatch check so importing manvi/computer stays within the CLI startup
+// init allocation budget.
+var hardInjectionDenyRules = sync.OnceValue(func() []hardDenyPattern {
+	return []hardDenyPattern{
+		{
+			rule:    "script.injection.command_substitution",
+			reason:  "command substitution ($(...) or backticks) is denied",
+			pattern: regexp.MustCompile("(?s)(\\$\\(|`|<\\(|>\\()"),
+		},
+		{
+			rule:    "script.injection.pipe_to_shell",
+			reason:  "piping remote downloads into a shell interpreter is denied",
+			pattern: regexp.MustCompile(`(?i)\b(curl|wget)\b[^|]*\|\s*(sh|bash|zsh|dash|ksh|python3?|node)\b`),
+		},
+		{
+			rule:    "script.injection.destructive_rm",
+			reason:  "destructive recursive delete on root or home is denied",
+			pattern: regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/|~|\$HOME)\b|\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+(/|~|\$HOME)\b`),
+		},
+		{
+			rule:    "script.injection.privilege_escalation",
+			reason:  "privilege escalation commands (sudo/su/doas) are denied",
+			pattern: regexp.MustCompile(`(?i)(^|[;&|\s])(sudo|su|doas|pkexec)\b`),
+		},
+		{
+			rule:    "script.injection.reverse_shell",
+			reason:  "raw socket/reverse-shell redirection is denied",
+			pattern: regexp.MustCompile(`(?i)(/dev/tcp/|/dev/udp/|\bnc\s+.*-e\b|\bmkfifo\b)`),
+		},
+		{
+			rule:    "script.injection.sensitive_state",
+			reason:  "access to .local, .devcouncil, or credential files is denied",
+			pattern: regexp.MustCompile(`(?i)(^|[/\\\s"'])(\.local|\.devcouncil|\.ssh|\.aws|\.gnupg|\.kube|\.netrc|\.git-credentials|/etc/shadow)(/|\\|\s|"|'|$)`),
+		},
+		{
+			rule:    "script.injection.eval_exec",
+			reason:  "dynamic shell eval/exec indirection is denied",
+			pattern: regexp.MustCompile(`(?i)(^|[;&|\s])(eval|source)\s+`),
+		},
+	}
+})
 
 // CheckScriptPreDispatch runs hard shell-injection deny rules (modeled on
 // freefall's SafetyGate) and DevCouncil's policy.CommandGate before any script
@@ -91,15 +96,16 @@ func CheckScriptPreDispatch(action Action, root string, allowedCommands []string
 		return ScriptGateResult{Allowed: true}
 	}
 
+	denyRules := hardInjectionDenyRules()
 	if action.WorkingDir != nil {
-		for _, deny := range hardInjectionDenyRules {
+		for _, deny := range denyRules {
 			if deny.rule == "script.injection.sensitive_state" && deny.pattern.MatchString(*action.WorkingDir) {
 				return ScriptGateResult{Allowed: false, Rule: deny.rule, Reason: deny.reason}
 			}
 		}
 	}
 
-	for _, deny := range hardInjectionDenyRules {
+	for _, deny := range denyRules {
 		if deny.pattern.MatchString(commandLine) {
 			return ScriptGateResult{Allowed: false, Rule: deny.rule, Reason: deny.reason}
 		}
