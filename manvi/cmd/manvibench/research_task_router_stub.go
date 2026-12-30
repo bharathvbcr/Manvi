@@ -11,10 +11,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
-func taskRouterDevMapBin(_ EpisodeRequest) string {
-	return ""
-}
-
 func taskRouterTierProfile(_ llm.Provider, _ string) agents.TierProfile {
 	return nil
 }

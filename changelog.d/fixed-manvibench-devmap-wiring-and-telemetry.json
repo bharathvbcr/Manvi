@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "`manvibench` now passes `--devmap-bin` unconditionally into `harnessrun.BuildPipeline` on `--devmap-mode=on` runs (failing closed if `CodeMapConfigured()` disagrees with `--devmap-mode`) and counts native code-graph tools (`devcouncil_code`, `devcouncil_code_extended`, `devcouncil_graph_query`, `devcouncil_graph_context`, `devcouncil_code_dead`, `devcouncil_impact`) in `CountDevMapInvocations`."
+}

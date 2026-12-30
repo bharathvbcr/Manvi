@@ -16,13 +16,6 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
-func taskRouterDevMapBin(req EpisodeRequest) string {
-	if !agents.TaskRouterEnabled() || !req.DevMapEnabled {
-		return ""
-	}
-	return req.DevMapBin
-}
-
 func taskRouterTierProfile(provider llm.Provider, model string) agents.TierProfile {
 	if !agents.TaskRouterEnabled() || provider == nil {
 		return nil

@@ -608,10 +608,15 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	subMeter := &SubAgentMeter{}
 	subRunner := newMeteredSubAgentRunner(subMeter, req.SubAgentOverride)
 
+	devMapBin := ""
+	if req.DevMapEnabled {
+		devMapBin = req.DevMapBin
+	}
+
 	pipeline, err := harnessrun.BuildPipeline(ctx, harnessrun.PipelineConfig{
 		Flags:                    req.Flags,
 		Root:                     req.SandboxDir,
-		DevMapBin:                taskRouterDevMapBin(req),
+		DevMapBin:                devMapBin,
 		GrepBin:                  companionBinary(dcgrep.BinaryEnv, "dcgrep"),
 		VerifierBin:              companionBinary("MANVI_VERIFY_BINARY", "dcverify"),
 		ExecContainment:          containmentMode,
@@ -628,6 +633,14 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 		return DriverOutcome{}, err
 	}
 	defer pipeline.Close()
+
+	codeMapConfigured := pipeline.Native.CodeMapConfigured()
+	if req.DevMapEnabled && !codeMapConfigured {
+		return DriverOutcome{}, fmt.Errorf("manvibench: devmap enabled (--devmap-mode=on) but code map is not configured (devmap_bin=%q)", req.DevMapBin)
+	}
+	if !req.DevMapEnabled && codeMapConfigured {
+		return DriverOutcome{}, fmt.Errorf("manvibench: devmap disabled (--devmap-mode=off) but code map is unexpectedly configured")
+	}
 
 	epCtx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
