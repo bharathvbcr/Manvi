@@ -673,6 +673,12 @@ func TestCheckoutPreparerChecksOutSymlinksAsPlainFiles(t *testing.T) {
 	if strings.Contains(string(body), "canary-outside-the-checkout") {
 		t.Fatalf("reading the checkout followed the symlink off-tree")
 	}
+	// The checkout itself says so too: git run in it later must not call the
+	// plain file a change.
+	got, err := exec.CommandContext(t.Context(), "git", "-C", dir, "config", "--local", "core.symlinks").Output()
+	if err != nil || strings.TrimSpace(string(got)) != "false" {
+		t.Fatalf("core.symlinks = %q, %v", got, err)
+	}
 }
 
 // indexlessDevmap has no index until one is built, and counts the builds.

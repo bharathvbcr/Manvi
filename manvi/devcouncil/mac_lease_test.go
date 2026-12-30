@@ -197,6 +197,14 @@ func TestMacLeaseClassClassification(t *testing.T) {
 		{"go test ./devcouncil", "light"},
 		{"cargo clippy", "light"},
 		{"echo hello", "light"},
+		// The classifier cannot parse these, which must not size them as light.
+		{"(cd crates && cargo build -q)", "heavy"},
+		{"(cd manvi && go test -race ./...) || exit 1", "heavy"},
+		{"out=$(cargo test 2>&1); echo $out", "heavy"},
+		{"cargo test --workspace | tee out.log", "heavy"},
+		{"./verify.sh || true", "heavy"},
+		{"cargo clippy && sudo cargo test", "heavy"},
+		{"(cd manvi && go test ./devcouncil)", "light"},
 	}
 	for _, tc := range cases {
 		if got := macLeaseClass(tc.cmd); got != tc.want {

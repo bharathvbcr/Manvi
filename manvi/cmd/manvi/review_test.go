@@ -6,6 +6,7 @@ import (
 	stdjson "encoding/json"
 	json "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -526,6 +527,9 @@ func (f *fakeRefreshableReviewDevmap) Extended(_ context.Context, q devmapext.Qu
 			Index: &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 7},
 		}, nil
 	}
+	if data := edgeAnswer(q, f.blastSeq, f.blastIdx); data != "" {
+		return mapclient.AdvancedResult{Data: stdjson.RawMessage(data), Index: &mapclient.Status{DBPath: "/tmp/wt/.devmap/devmap.sqlite", GenerationID: 5 + f.blastIdx}}, nil
+	}
 	if q.Kind != devmapext.QueryBlast || len(f.blastSeq) == 0 {
 		return mapclient.AdvancedResult{}, errors.New("fake devmap: unsupported extended query")
 	}
@@ -551,6 +555,28 @@ func (f *fakeRefreshableReviewDevmap) Build(_ context.Context, _ time.Duration) 
 
 func (f *fakeRefreshableReviewDevmap) BuildSeedFrom(_ context.Context, _ string, _ time.Duration) (*mapclient.BuildReport, error) {
 	return &mapclient.BuildReport{}, nil
+}
+
+// edgeAnswer is what a DevMap without callers or breaks to report answers to
+// neighbors and diff_check for the range of the last blast given, or "".
+func edgeAnswer(q devmapext.Query, blasts []string, given int) string {
+	if given < 1 || len(blasts) == 0 {
+		return ""
+	}
+	switch q.Kind {
+	case devmapext.QueryNeighbors:
+		return `{"neighbors":[{}]}`
+	case devmapext.QueryDiffCheck:
+		var doc struct {
+			Change string `json:"change"`
+		}
+		if stdjson.Unmarshal([]byte(blasts[min(given, len(blasts))-1]), &doc) != nil {
+			return ""
+		}
+		_, head, _ := strings.Cut(doc.Change, "..")
+		return fmt.Sprintf(`{"change":"","base_sha":%q,"head_sha":%q,"complete":true,"cancelled":false,"files_total":1,"files_checked":1,"files_skipped_non_source":0,"findings":[],"degraded":[]}`, q.Since, head)
+	}
+	return ""
 }
 
 func makeReviewTestBlastJSON(t *testing.T, root, since, head string) string {
@@ -846,6 +872,13 @@ func (f *fakeRefreshableDevmap) Extended(_ context.Context, q devmapext.Query) (
 			Data:  []byte(`{"complete":true,"unavailable":[],"suspects":[]}`),
 			Index: st,
 		}, nil
+	}
+	if data := edgeAnswer(q, f.blastSeq, f.calls); data != "" {
+		var st *mapclient.Status
+		if len(f.indexBySeq) > 0 {
+			st = f.indexBySeq[min(f.calls, len(f.indexBySeq))-1]
+		}
+		return mapclient.AdvancedResult{Data: []byte(data), Index: st}, nil
 	}
 	idx := f.calls
 	f.calls++

@@ -128,8 +128,11 @@ func TestExecCommandReportsClampingAndForgeFallbackInTextAndDegraded(t *testing.
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
 		reg := newAdvisoryExecRegistry(t, fakeBin, elevatedSnap)
 
-		// Command matches looksOffloadableCommand (\bgo\s+test\b) while staying fast and offline locally.
-		res := runExecTool(t, reg, "echo go test local-fallback")
+		if err := os.WriteFile(filepath.Join(reg.deps.Root, "verify.sh"), []byte("#!/bin/sh\necho local-fallback\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Command matches the shared offload allowlist (verify.sh) while staying fast and offline locally.
+		res := runExecTool(t, reg, "sh verify.sh")
 		if res.IsError {
 			t.Fatalf("expected clean local fallback success, got error: %s", res.Text)
 		}
@@ -172,7 +175,10 @@ func TestExecCommandReportsClampingAndForgeFallbackInTextAndDegraded(t *testing.
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
 		reg := newAdvisoryExecRegistry(t, missingBin, nil)
 
-		res := runExecTool(t, reg, "echo go test launch-fail")
+		if err := os.WriteFile(filepath.Join(reg.deps.Root, "verify.sh"), []byte("#!/bin/sh\necho launch-fail\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res := runExecTool(t, reg, "sh verify.sh")
 		if res.IsError {
 			t.Fatalf("expected local fallback to succeed after forge-route launch failure, got: %s", res.Text)
 		}
