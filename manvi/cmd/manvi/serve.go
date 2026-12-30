@@ -98,6 +98,11 @@ serve.status lists no schedules, and a saved schedule is neither run nor changed
 and does not hold the server up. The terminal interface passes it when it starts
 its own server. It needs --listen and is refused when --posture host is also
 given.
+
+--allow-verification-exec explicitly opts in to executing sandboxed affected
+tests and configured required repository checks during work.review.pr (including
+auto-fix verification). Off by default so untrusted pull-request code is never
+executed unless the operator opts in.
 `
 
 // serveCommand runs the stdio server until stdin closes or the process is
@@ -120,6 +125,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	// that only took the default.
 	hostPostureNamed := false
 	schedules := false
+	allowVerificationExec := false
 	workbenchDB := ""
 	legacyWorkbenchCRUD := false
 	memguardSocket := strings.TrimSpace(os.Getenv("MANVI_MEMGUARD_SOCKET"))
@@ -179,6 +185,8 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			}
 		case clidocs.ServeFlagSchedules.Flag():
 			schedules = true
+		case clidocs.ServeFlagAllowVerificationExec.Flag():
+			allowVerificationExec = true
 		case clidocs.ServeFlagWorkbenchDB.Flag():
 			if workbenchDB != "" {
 				return fmt.Errorf("--workbench-db must be supplied only once")
@@ -260,6 +268,11 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			"manvi serve: DEPRECATED — --legacy-workbench-crud exposes the frozen work.<crud> "+
 				"passthrough operations and is scheduled for removal; migrate to the dcstore CLI "+
 				"or in-process dc-store.\n")
+	}
+	if allowVerificationExec {
+		_, _ = fmt.Fprintf(notes,
+			"manvi serve: --allow-verification-exec enabled; work.review.pr may execute "+
+				"sandboxed affected tests and required repository checks.\n")
 	}
 
 	// SIGINT and SIGTERM end the server as cleanly as a closed stdin. Without
@@ -345,6 +358,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		AllowBuiltinRedaction: allowBuiltinRedaction,
 		GrepBinary:            grepProgram.Path,
 		GrepChosen:            grepProgram.Chosen,
+		AllowVerificationExec: allowVerificationExec,
 		Scrubber:              prReviewScrubber,
 		ArmScrubber:           armScrubber,
 		NewSessionLog:         newSessionLog,

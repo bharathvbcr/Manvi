@@ -47,6 +47,10 @@ const (
 // command runner. Replaced only in unit tests.
 var prVerifyWrapExec = sandbox.WrapExecCommand
 
+// prVerifyProbeContainment probes the active OS containment backend. Replaced
+// only in unit tests.
+var prVerifyProbeContainment = sandbox.ProbeHostContainment
+
 // PRRequiredCheck defines one configured repository check command to run inside
 // an OS-contained sandbox during PR review when explicitly opted in.
 type PRRequiredCheck struct {
@@ -144,6 +148,62 @@ func resolveExternalVerifyBinary(root, argv0 string) (string, error) {
 	return canonical, nil
 }
 
+// resolveVerifyExecutable validates argv0 via resolveExternalVerifyBinary
+// against every root, then preserves the symlink path (e.g. /path/to/cargo
+// pointing to rustup) when it is an absolute path strictly outside all roots.
+func resolveVerifyExecutable(argv0 string, roots ...string) (string, error) {
+	if len(roots) == 0 {
+		return "", errors.New("verification command root is empty")
+	}
+	var canonical string
+	for _, r := range roots {
+		bin, err := resolveExternalVerifyBinary(r, argv0)
+		if err != nil {
+			return "", err
+		}
+		if canonical == "" {
+			canonical = bin
+		}
+	}
+	raw := strings.TrimSpace(argv0)
+	if filepath.IsAbs(raw) {
+		if !insideEither(raw, roots...) {
+			return raw, nil
+		}
+		return canonical, nil
+	}
+	if named, err := exec.LookPath(raw); err == nil {
+		if abs, absErr := filepath.Abs(named); absErr == nil && filepath.IsAbs(abs) && !insideEither(abs, roots...) {
+			return abs, nil
+		}
+	}
+	return canonical, nil
+}
+
+// classifyVerifyBuildNotReady detects when a verification command could not
+// start or build because of missing offline dependencies, a read-only cache,
+// or sandbox setup failure, returning a non-nil diagnostic error so the check
+// is reported as PRCheckNotRun rather than PRCheckFailed.
+func classifyVerifyBuildNotReady(program string, exitCode int, output string) error {
+	if exitCode == 0 {
+		return nil
+	}
+	if strings.Contains(output, "bwrap: ") {
+		return fmt.Errorf("sandbox setup failed: %s", truncateReviewTail(output, 512))
+	}
+	switch program {
+	case "go":
+		if (gatePatterns().goNotReady.MatchString(output) || strings.Contains(output, "build cache is required")) && !strings.Contains(output, "--- FAIL") {
+			return errors.New("a module's dependencies or build cache are not available in the offline sandbox")
+		}
+	case "cargo":
+		if exitCode == 101 && (gatePatterns().cargoNotReady.MatchString(output) || strings.Contains(output, "Read-only file system")) && !strings.Contains(output, "test result: ") {
+			return errors.New("the dependencies are not installed or not locked, or the build directory is not writable in the offline sandbox")
+		}
+	}
+	return nil
+}
+
 // validatePRRequiredCheckCommand refuses, before anything runs, a required
 // check whose argv is empty, too long, or whose argv[0] does not resolve to
 // an executable outside the checkout: a check names a program the operator
@@ -169,12 +229,13 @@ func validatePRRequiredCheckCommand(root string, rc PRRequiredCheck) *Error {
 	return nil
 }
 
-// defaultPRVerifyCmdRunnerForRoot returns a PRVerifyCmdRunner that resolves
-// argv[0] to an absolute path strictly outside root, wraps execution in Manvi's
-// Tier 1 OS sandbox (read-only workspace, deny-all network egress, auto-discovered
-// secret hides), strips credentials from the child environment, and bounds
-// execution with a capped process-group timeout. Fails closed if containment is
-// unavailable.
+// defaultPRVerifyCmdRunnerForRoot returns a PRVerifyCmdRunner that validates
+// argv[0] outside root (preserving symlink names such as cargo -> rustup),
+// wraps execution in Manvi's Tier 1 OS sandbox (private in-memory copy with
+// writable /tmp caches under bubblewrap, read-only host paths, deny-all
+// network egress, auto-discovered secret hides), strips credentials from the
+// child environment, and bounds execution with a capped process-group timeout.
+// Fails closed if containment is unavailable.
 func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 	if affectedTestsGateOn() {
 		return affectedTestsGateRunner(root, root)
@@ -183,6 +244,9 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 		if len(argv) == 0 {
 			return PRVerifyCmdResult{ExitCode: -1, Err: errors.New("empty command")}
 		}
+		if prVerifyProbeContainment(ctx).Backend == sandbox.ContainmentBackendBwrap {
+			return privateCopyVerifyRunner(root, root, false)(ctx, dir, argv, timeout)
+		}
 		if timeout <= 0 {
 			timeout = defaultPRVerifyCheckTimeout
 		}
@@ -190,12 +254,12 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 			timeout = maxPRVerifyCheckTimeout
 		}
 
-		canonicalBin, binErr := resolveExternalVerifyBinary(root, argv[0])
+		execBin, binErr := resolveVerifyExecutable(argv[0], root)
 		if binErr != nil {
 			return PRVerifyCmdResult{ExitCode: -1, Err: binErr}
 		}
 		resolvedArgv := make([]string, len(argv))
-		resolvedArgv[0] = canonicalBin
+		resolvedArgv[0] = execBin
 		copy(resolvedArgv[1:], argv[1:])
 
 		runCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -227,7 +291,7 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 		}
 		proc.ConfigureGroup(cmd)
 		cmd.Dir = dir
-		cmd.Env = sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv())
+		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), affectedTestsGateBuildEnv("")...)
 		var buf bytes.Buffer
 		cmd.Stdout = &buf
 		cmd.Stderr = &buf
@@ -243,9 +307,15 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 				exitCode = -1
 			}
 		}
+		output := buf.String()
+		program := strings.TrimSuffix(filepath.Base(argv[0]), ".exe")
+		if notReadyErr := classifyVerifyBuildNotReady(program, exitCode, output); notReadyErr != nil {
+			exitCode = -1
+			err = notReadyErr
+		}
 		return PRVerifyCmdResult{
 			ExitCode:   exitCode,
-			Output:     truncateReviewText(buf.String(), maxPRVerifyOutputExcerpt),
+			Output:     truncateReviewTail(output, maxPRVerifyOutputExcerpt),
 			DurationMS: dur,
 			TimedOut:   timedOut,
 			Err:        err,
@@ -396,7 +466,11 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	testPaths := collectAffectedTestPaths(blast, slicesIn)
 	if runAffected {
 		if affectedTestsGateOn() && execAllowed && len(changed) > 0 {
-			checks = append(checks, runAffectedTestsGate(ctx, root, changed, testPaths, false, runner)...)
+			var baselineRunner PRVerifyCmdRunner
+			if strings.TrimSpace(params.BaseSHA) != "" {
+				baselineRunner = m.Deps.RunVerificationCmd
+			}
+			checks = append(checks, runAffectedTestsGateWithBaseline(ctx, root, params.BaseSHA, changed, testPaths, false, runner, baselineRunner)...)
 		} else if len(testPaths) == 0 {
 			checks = append(checks, PRVerificationCheck{
 				Name:   "affected_tests",
@@ -598,6 +672,17 @@ func verifyCmdResultToCheck(name, kind string, targets []string, res PRVerifyCmd
 	return chk
 }
 
+// formatAutoFixCheckError formats a failed or unrun verification check error
+// for auto-fix results, retaining trailing failure lines so failing test names
+// remain visible in SkippedReason.
+func formatAutoFixCheckError(tc PRVerificationCheck) error {
+	base := fmt.Sprintf("affected test check %s %s: %s", tc.Name, tc.Status, tc.Reason)
+	if tc.Status == PRCheckFailed && strings.TrimSpace(tc.OutputExcerpt) != "" {
+		return fmt.Errorf("%s\n%s", base, truncateReviewTail(tc.OutputExcerpt, 1024))
+	}
+	return errors.New(base)
+}
+
 // scrubPRVerification scrubs verification check outputs (including
 // OutputExcerpt) fail-closed through the shared dc/redact structured scrubber.
 func scrubPRVerification(ctx context.Context, v *PRReviewVerification, scrubber *dcredact.Scrubber) error {
@@ -633,7 +718,7 @@ func writePRVerificationSection(b *strings.Builder, cov PRReviewCoverage, v PRRe
 		}
 		b.WriteString("\n")
 		if c.Status == PRCheckFailed && strings.TrimSpace(c.OutputExcerpt) != "" {
-			fmt.Fprintf(b, "  output:\n```\n%s\n```\n", truncateReviewText(c.OutputExcerpt, 1024))
+			fmt.Fprintf(b, "  output:\n```\n%s\n```\n", truncateReviewTail(c.OutputExcerpt, 1024))
 		}
 	}
 }

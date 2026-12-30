@@ -233,6 +233,10 @@ var (
 		Name:        "schedules",
 		Description: "with --listen, run scheduled session wake-ups unattended; refused with --posture host",
 	}
+	ServeFlagAllowVerificationExec = CLIFlagSpec{
+		Name:        "allow-verification-exec",
+		Description: "opt in to executing sandboxed affected tests and required repository checks during work.review.pr (default off)",
+	}
 	ServeFlags = []CLIFlagSpec{
 		ServeFlagPosture,
 		ServeFlagWorkbenchDB,
@@ -242,6 +246,7 @@ var (
 		ServeFlagAttach,
 		ServeFlagIdleExit,
 		ServeFlagSchedules,
+		ServeFlagAllowVerificationExec,
 	}
 
 	ACPFlagStdio = CLIFlagSpec{
