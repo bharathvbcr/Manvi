@@ -103,8 +103,8 @@ type Deps struct {
 	// prompts) for devcouncil_runtime_state without performing synchronous SSH
 	// or network I/O. When nil, devcouncil_runtime_state fails closed.
 	RuntimeState func(ctx context.Context) (RuntimeStateSnapshot, error)
-	Store            *store.Client
-	Gate             *gate.Gate
+	Store        *store.Client
+	Gate         *gate.Gate
 	// Root is the repository the tools read and write inside.
 	Root string
 	// LeaseTTL is how long a checkout lasts before it must be renewed.

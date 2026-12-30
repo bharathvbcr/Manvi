@@ -3,6 +3,8 @@ package serve
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -14,9 +16,13 @@ import (
 func TestServeStateUnifiedSnapshot(t *testing.T) {
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 
-	forgeCachePath := writeForgeCacheFile(t, t.TempDir(), map[string]any{
-		"fetched_at": now.Add(-2 * time.Second),
+	forgeCachePayload, err := json.Marshal(map[string]any{
+		"schema_version": 1,
+		"kind":           "forge_probe_cache",
+		"fetched_at":     now.Add(-2 * time.Second),
 		"status": map[string]any{
+			"schema_version": 1,
+			"kind":           "forge_status",
 			"updated":        now.Add(-3 * time.Second),
 			"tier":           "clear",
 			"slots_in_force": map[string]int{"heavy": 1, "light": 2},
@@ -29,6 +35,13 @@ func TestServeStateUnifiedSnapshot(t *testing.T) {
 			},
 		},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgeCachePath := filepath.Join(t.TempDir(), "status.json")
+	if err := os.WriteFile(forgeCachePath, forgeCachePayload, 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	load1 := 6.0
 	load1PerCPU := 1.5
