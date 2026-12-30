@@ -25,7 +25,8 @@ import (
 const (
 	toolReviewGrep          = "review_grep"
 	toolReviewDevmapOutline = "review_devmap_outline"
-	toolReviewDevmapImpact  = "review_devmap_impact"
+	toolReviewSource        = "review_source"
+	toolReviewSymbol        = "review_symbol"
 
 	maxReviewGrepMatches     = 30
 	maxReviewGrepOutputBytes = 16 << 10
@@ -38,7 +39,8 @@ const (
 var prReviewAllowedReadOnlyTools = map[string]bool{
 	toolReviewGrep:          true,
 	toolReviewDevmapOutline: true,
-	toolReviewDevmapImpact:  true,
+	toolReviewSource:        true,
+	toolReviewSymbol:        true,
 }
 
 // PRReviewGrepClient is the bounded lexical repository search boundary used by
@@ -84,6 +86,24 @@ func (m *PRReviewModule) resolvePRReviewGrepClient(ctx context.Context, root str
 		return nil, PRCheckNotRun, fmt.Sprintf("dcgrep binary %q is not executable", bin)
 	}
 	return dcgrep.New(bin, root), PRCheckPassed, ""
+}
+
+// withoutPRDevmapRepository drops the envelope's repository member: the
+// checkout's path on this host, which no reviewer needs.
+func withoutPRDevmapRepository(raw jsontext.Value) jsontext.Value {
+	var doc map[string]jsontext.Value
+	if json.Unmarshal(raw, &doc) != nil {
+		return raw
+	}
+	if _, ok := doc["repository"]; !ok {
+		return raw
+	}
+	delete(doc, "repository")
+	out, err := json.Marshal(doc, json.Deterministic(true))
+	if err != nil {
+		return raw
+	}
+	return out
 }
 
 // scrubReviewToolOutput passes read-only review tool output through dcredact
@@ -190,7 +210,7 @@ func formatPRReviewDevmapResult(
 	ctx context.Context,
 	toolName string,
 	adv mapclient.AdvancedResult,
-	root, headSHA, blastSince string,
+	want *mapclient.Status,
 	dcScrubber *dcredact.Scrubber,
 	scrubber redact.CredentialCleaner,
 ) tools.Result {
@@ -222,31 +242,11 @@ func formatPRReviewDevmapResult(
 		}
 	}
 
-	if toolName == toolReviewDevmapImpact {
-		if rep, repoRoot, parseErr := parsePRBlast(adv.Data); parseErr == nil {
-			if headSHA != "" {
-				if indexed := rep.Head(); indexed != headSHA {
-					env.Stale = true
-					env.AnswerIsPartial = true
-					notices = append(notices, fmt.Sprintf("DevMap index is built at %q, not at the reviewed head %s", indexed, headSHA))
-				}
-			}
-			if blastSince != "" {
-				if start := prBlastStart(rep); !prSameRevision(start, blastSince) {
-					env.Stale = true
-					env.AnswerIsPartial = true
-					notices = append(notices, fmt.Sprintf("DevMap measured the change from %q, not from %s as asked", start, blastSince))
-				}
-			}
-			if root != "" && !samePRReviewRoot(repoRoot, root) {
-				env.Stale = true
-				env.AnswerIsPartial = true
-				notices = append(notices, fmt.Sprintf("DevMap answered for %q, not the review checkout %q", repoRoot, root))
-			}
-		} else if headSHA != "" || root != "" {
+	if want != nil {
+		if why := prSameSnapshot(want, adv.Index); why != "" {
 			env.Stale = true
 			env.AnswerIsPartial = true
-			notices = append(notices, fmt.Sprintf("DevMap blast metadata could not be verified against reviewed head/checkout: %v", parseErr))
+			notices = append(notices, why)
 		}
 	}
 
@@ -395,11 +395,31 @@ func prDevmapResolutionNotice(v any) string {
 	}
 }
 
+// prReviewToolDeps is what a reviewer's tools read from.
+type prReviewToolDeps struct {
+	// files reads the reviewed commit, for review_source and review_symbol.
+	files *prHeadFiles
+	// index is the DevMap snapshot the blast proved to describe headSHA, or
+	// nil when none was: an answer from any other is marked as possibly stale.
+	index      *mapclient.Status
+	grep       PRReviewGrepClient
+	devmap     DevmapClient
+	dcScrubber *dcredact.Scrubber
+	scrubber   redact.CredentialCleaner
+	// allowance is how many bytes the tools may return over the whole review.
+	allowance int
+	// atHead says the checkout is clean at the reviewed head, which is what
+	// review_grep searches.
+	atHead bool
+}
+
 // buildPRReviewToolRegistry builds a fresh, strictly read-only tools.Registry
 // exposing only bounded dcgrep and DevMap tools for a reviewer persona. No
 // write, edit, delete, or shell-mutation tools are ever registered. Every tool
 // enforces policy.SecretPathSpelling and dcredact scrubbing before egress.
-func buildPRReviewToolRegistry(b *bus.Bus, root, headSHA string, grepClient PRReviewGrepClient, devmapClient DevmapClient, dcScrubber *dcredact.Scrubber, scrubber redact.CredentialCleaner) (*tools.Registry, error) {
+func buildPRReviewToolRegistry(b *bus.Bus, d prReviewToolDeps) (*tools.Registry, error) {
+	grepClient, devmapClient, dcScrubber, scrubber := d.grep, d.devmap, d.dcScrubber, d.scrubber
+	meter := &prReviewToolMeter{left: d.allowance}
 	reg := tools.NewRegistry(b)
 	if scrubber != nil {
 		reg.SetScrubber(scrubber.Clean)
@@ -425,7 +445,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, root, headSHA string, grepClient PRRe
 					"additionalProperties": false
 				}`)),
 			},
-			Handler: func(ctx context.Context, call tools.Call) tools.Result {
+			Handler: meter.wrap(toolReviewGrep, func(ctx context.Context, call tools.Call) tools.Result {
 				var args struct {
 					Pattern    string `json:"pattern"`
 					Path       string `json:"path,omitempty"`
@@ -488,6 +508,9 @@ func buildPRReviewToolRegistry(b *bus.Bus, root, headSHA string, grepClient PRRe
 					body.WriteString(line)
 					kept++
 				}
+				if !d.atHead {
+					out.WriteString("Note: this searched the checkout, which is not clean at the reviewed commit; read the lines with " + toolReviewSource + " before relying on them\n")
+				}
 				fmt.Fprintf(&out, "dcgrep matches=%d withheld_secret_paths=%d truncated=%t\n", kept, withheld, res.Truncated || byteTruncated)
 				out.WriteString(body.String())
 				scrubbed, scrubErr := scrubReviewToolOutput(ctx, out.String(), dcScrubber, scrubber)
@@ -495,7 +518,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, root, headSHA string, grepClient PRRe
 					return tools.Result{Text: scrubErr.Error(), IsError: true}
 				}
 				return tools.Result{Text: scrubbed}
-			},
+			}),
 		}); err != nil {
 			return nil, fmt.Errorf("register %s: %w", toolReviewGrep, err)
 		}
@@ -518,7 +541,7 @@ func buildPRReviewToolRegistry(b *bus.Bus, root, headSHA string, grepClient PRRe
 					"additionalProperties": false
 				}`)),
 			},
-			Handler: func(ctx context.Context, call tools.Call) tools.Result {
+			Handler: meter.wrap(toolReviewDevmapOutline, func(ctx context.Context, call tools.Call) tools.Result {
 				var args struct {
 					Path string `json:"path"`
 				}
@@ -536,13 +559,14 @@ func buildPRReviewToolRegistry(b *bus.Bus, root, headSHA string, grepClient PRRe
 					File: args.Path,
 				})
 				if err != nil {
-					return tools.Result{Text: fmt.Sprintf("devmap outline failed: %v", err), IsError: true}
+					return tools.Result{Text: "DevMap could not outline this file; read it with " + toolReviewSource, IsError: true}
 				}
+				adv.Data = withoutPRDevmapRepository(adv.Data)
 				// An outline names other files (imports, includes) as well as
 				// its own symbols: it is filtered by the same secret-path rule
 				// as the impact answer before it can reach the provider.
-				return formatPRReviewDevmapResult(ctx, toolReviewDevmapOutline, adv, root, headSHA, "", dcScrubber, scrubber)
-			},
+				return formatPRReviewDevmapResult(ctx, toolReviewDevmapOutline, adv, d.index, dcScrubber, scrubber)
+			}),
 		}); err != nil {
 			return nil, fmt.Errorf("register %s: %w", toolReviewDevmapOutline, err)
 		}
@@ -552,45 +576,47 @@ func buildPRReviewToolRegistry(b *bus.Bus, root, headSHA string, grepClient PRRe
 			ReadOnly:   true,
 			ThirdParty: true,
 			Schema: llm.ToolSchema{
-				Name:        toolReviewDevmapImpact,
-				Description: "Inspect DevMap call-graph blast impact since a commit SHA (read-only).",
+				Name:        toolReviewSymbol,
+				Description: "Find a symbol in the repository (DevMap) and see its code, every caller with the lines that call it, and what it calls. Use it to check a caller, callee or definition the diff does not show.",
 				InputSchema: []byte(jsontext.Value(`{
 					"type": "object",
 					"properties": {
-						"since": {"type": "string", "description": "40-hex base commit SHA"},
-						"depth": {"type": "integer", "description": "Call-graph traversal depth (1-3, default 2)"}
+						"name": {"type": "string", "description": "Function, method or type name: Run, Loop.Run, or path/file.go::Loop.Run when several share a name"}
 					},
-					"required": ["since"],
+					"required": ["name"],
 					"additionalProperties": false
 				}`)),
 			},
-			Handler: func(ctx context.Context, call tools.Call) tools.Result {
-				var args struct {
-					Since string `json:"since"`
-					Depth int    `json:"depth,omitempty"`
-				}
-				if err := json.Unmarshal(call.Arguments, &args); err != nil {
-					return tools.Result{Text: fmt.Sprintf("invalid review_devmap_impact arguments: %v", err), IsError: true}
-				}
-				if !isPRReviewSHA40(args.Since) {
-					return tools.Result{Text: "since must be a 40-hex commit SHA", IsError: true}
-				}
-				depth := args.Depth
-				if depth <= 0 || depth > 3 {
-					depth = 2
-				}
-				adv, err := devmapClient.Advanced(ctx, mapclient.AdvancedQuery{
-					Kind:  mapclient.QueryBlast,
-					Since: args.Since,
-					Depth: depth,
-				})
-				if err != nil {
-					return tools.Result{Text: fmt.Sprintf("devmap blast failed: %v", err), IsError: true}
-				}
-				return formatPRReviewDevmapResult(ctx, toolReviewDevmapImpact, adv, root, headSHA, args.Since, dcScrubber, scrubber)
-			},
+			Handler: meter.wrap(toolReviewSymbol, d.runReviewSymbol),
 		}); err != nil {
-			return nil, fmt.Errorf("register %s: %w", toolReviewDevmapImpact, err)
+			return nil, fmt.Errorf("register %s: %w", toolReviewSymbol, err)
+		}
+	}
+
+	// Alone it finds nothing: a review with neither index nor search keeps to
+	// the diff and one step.
+	if grepClient != nil || devmapClient != nil {
+		if err := reg.Register(tools.Tool{
+			Group:      tools.GroupNav,
+			ReadOnly:   true,
+			ThirdParty: true,
+			Schema: llm.ToolSchema{
+				Name:        toolReviewSource,
+				Description: "Read lines of any repository file as of the reviewed head, up to 200 lines a call.",
+				InputSchema: []byte(jsontext.Value(`{
+					"type": "object",
+					"properties": {
+						"path": {"type": "string", "description": "Repository-relative file path"},
+						"start_line": {"type": "integer", "description": "First line (default 1)"},
+						"end_line": {"type": "integer", "description": "Last line"}
+					},
+					"required": ["path"],
+					"additionalProperties": false
+				}`)),
+			},
+			Handler: meter.wrap(toolReviewSource, d.runReviewSource),
+		}); err != nil {
+			return nil, fmt.Errorf("register %s: %w", toolReviewSource, err)
 		}
 	}
 
