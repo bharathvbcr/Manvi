@@ -1,0 +1,6 @@
+{
+  "kind": "added",
+  "consumers": ["cli", "serve"],
+  "summary": "Native desktop broker (`manvi-desktop`) now reuses a session-scoped persistent worker subprocess across attached operations while preserving immediate hard termination on `pause`, `detach`, `cancel`, EOF, and the 12-second `HELPER_TIMEOUT` watchdog; adds change-gated delta observation (`unchanged`, `delta_from_observation_id`) that skips `OBSERVE_SETTLE_MS` and screenshot capture when the batched accessibility fingerprint is unchanged; batches accessibility reads across macOS (`AXUIElementCopyMultipleAttributeValues`), Windows (`IUIAutomationCacheRequest`), and Linux (concurrent AT-SPI D-Bus calls) with password-never-read guards and macOS/Windows window occlusion checks; adds a Linux Wayland backend using XDG Desktop Portal (`ScreenCast` + `RemoteDesktop`) + AT-SPI; brings `desktop-windows` to `CaptureSource` / `settle_attach` / `observe_delta` parity; and integrates a strictly local OCR fallback (`VNRecognizeTextRequest`, `Windows.Media.Ocr`, local `tesseract` over stdin/stdout pipes) that masks password fields and host-declared `protected_regions` in memory before OCR and tags synthesized click-only nodes with `source: \"ocr_text\"` requiring fresh single-use human approval.",
+  "pr": 982
+}
