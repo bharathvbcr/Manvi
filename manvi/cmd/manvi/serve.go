@@ -321,6 +321,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	}
 	requireRedactBinary, allowBuiltinRedaction := prReviewRedactionConfig(
 		os.Getenv("MANVI_PR_REVIEW_PROVIDER"),
+		os.Getenv("MANVI_LLM_PROVIDER_DEFAULT"),
 		os.Getenv("MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION"),
 	)
 	if allowBuiltinRedaction {
@@ -875,12 +876,15 @@ func workbenchEnhancementConfiguration(ctx context.Context, notes io.Writer, reg
 }
 
 // prReviewProviderFactory builds the provider `work.review.pr` sends a pull
-// request to, as MANVI_PR_REVIEW_PROVIDER selects it: unset or "bedrock" is
-// Amazon Bedrock, built by the review op itself exactly as with no selection;
-// "anthropic" is the Anthropic API under the operator's key; "local" is the
-// configured local model server, which the op accepts only on loopback. The
-// harness's default provider (`manvi use`, llm.default_provider) is never
-// read here: where pull request content goes is chosen for this op alone.
+// request to, resolving MANVI_PR_REVIEW_PROVIDER first and falling back to
+// MANVI_LLM_PROVIDER_DEFAULT when MANVI_PR_REVIEW_PROVIDER is blank: when both
+// are blank (or explicit "bedrock"), Amazon Bedrock is used via the review op
+// itself; "anthropic" is the Anthropic API under the operator's key; "local" is
+// the configured local model server, which the op accepts only on loopback.
+// Settings-file llm.default_provider (`manvi use`) is not read here, though
+// headless operators who set MANVI_LLM_PROVIDER_DEFAULT without
+// MANVI_PR_REVIEW_PROVIDER will route PR reviews to that default provider
+// instead of Bedrock unless they explicitly set MANVI_PR_REVIEW_PROVIDER=bedrock.
 // Any other value is refused, wrapping serve.ErrPRReviewProviderNotAllowed.
 // The provider keeps whatever metering buildProvider put around it; the op
 // adds its per-review envelope inside that authority.
@@ -903,19 +907,21 @@ func prReviewProviderFactory(reg *flags.Registry, scrubber *credentials.Scrubber
 	})
 }
 
-// prReviewProviderChoice reads MANVI_PR_REVIEW_PROVIDER's value: blank is
+// prReviewProviderChoice reads the effective PR review provider value: blank is
 // bedrock, and only bedrock, anthropic and local are accepted.
 func prReviewProviderChoice(raw string) (string, error) {
 	return prreview.ProviderChoice(raw)
 }
 
 // prReviewRedactionConfig returns (requireRedactBinary, allowBuiltinRedaction)
-// for PRReviewDeps. Non-local providers default to requiring dcredact (fail
-// closed) unless MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is explicitly set.
-// Local loopback providers may run without dcredact unless MANVI_REDACT_BINARY
-// is explicitly configured.
-func prReviewRedactionConfig(providerEnv, allowBuiltinEnv string) (requireBinary, allowBuiltin bool) {
-	return prreview.RedactionConfig(providerEnv, allowBuiltinEnv)
+// for PRReviewDeps using the same MANVI_PR_REVIEW_PROVIDER ->
+// MANVI_LLM_PROVIDER_DEFAULT -> bedrock fallback as prReviewProviderFactory.
+// Non-local providers default to requiring dcredact (fail closed) unless
+// MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is explicitly set. Local loopback
+// providers may run without dcredact unless MANVI_REDACT_BINARY is explicitly
+// configured.
+func prReviewRedactionConfig(providerEnv, defaultProviderEnv, allowBuiltinEnv string) (requireBinary, allowBuiltin bool) {
+	return prreview.RedactionConfig(providerEnv, defaultProviderEnv, allowBuiltinEnv)
 }
 
 // scanGapSource opens the verification store a repository keeps under its own

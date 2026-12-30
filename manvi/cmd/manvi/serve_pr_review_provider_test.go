@@ -9,25 +9,36 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/serve"
 )
 
-// TestPRReviewProviderUnsetIsBedrockWhateverTheDefaultProvider pins the
-// default-off ruling: with MANVI_PR_REVIEW_PROVIDER unset (or bedrock), the
-// factory hands work.review.pr no provider, so it builds Bedrock exactly as
-// it does with no factory, even when `manvi use` chose another provider.
-func TestPRReviewProviderUnsetIsBedrockWhateverTheDefaultProvider(t *testing.T) {
-	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), "anthropic")
+// TestPRReviewProviderPrecedenceAndBedrockDefault verifies that explicit
+// MANVI_PR_REVIEW_PROVIDER=bedrock overrides MANVI_LLM_PROVIDER_DEFAULT, and
+// that blank MANVI_PR_REVIEW_PROVIDER + blank MANVI_LLM_PROVIDER_DEFAULT
+// defaults to the built-in Bedrock path (nil, "", nil).
+func TestPRReviewProviderPrecedenceAndBedrockDefault(t *testing.T) {
 	reg := newTestRegistry(t)
-	for _, value := range []string{"", "  ", "bedrock", "BEDROCK"} {
+	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), "anthropic")
+	for _, value := range []string{"bedrock", "BEDROCK"} {
 		t.Setenv("MANVI_PR_REVIEW_PROVIDER", value)
 		provider, model, err := prReviewProviderFactory(reg, nil)(context.Background())
 		if err != nil || provider != nil || model != "" {
-			t.Fatalf("MANVI_PR_REVIEW_PROVIDER=%q with llm.default_provider=anthropic: got (%v, %q, %v), want the built-in Bedrock path (nil, \"\", nil)",
+			t.Fatalf("MANVI_PR_REVIEW_PROVIDER=%q with MANVI_LLM_PROVIDER_DEFAULT=anthropic: got (%v, %q, %v), want the built-in Bedrock path (nil, \"\", nil)",
+				value, provider, model, err)
+		}
+	}
+
+	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), "")
+	for _, value := range []string{"", "  "} {
+		t.Setenv("MANVI_PR_REVIEW_PROVIDER", value)
+		provider, model, err := prReviewProviderFactory(reg, nil)(context.Background())
+		if err != nil || provider != nil || model != "" {
+			t.Fatalf("MANVI_PR_REVIEW_PROVIDER=%q with blank MANVI_LLM_PROVIDER_DEFAULT: got (%v, %q, %v), want the built-in Bedrock path (nil, \"\", nil)",
 				value, provider, model, err)
 		}
 	}
 }
 
 // TestPRReviewProviderOutsideTheAllowlistIsRefused: only bedrock, anthropic
-// and local may receive a pull request.
+// and local may receive a pull request (both via MANVI_PR_REVIEW_PROVIDER and
+// via MANVI_LLM_PROVIDER_DEFAULT fallback).
 func TestPRReviewProviderOutsideTheAllowlistIsRefused(t *testing.T) {
 	reg := newTestRegistry(t)
 	for _, value := range []string{"xai", "gemini", "openai", "labs-vm", "anthropic,local", "local "} {
@@ -44,6 +55,11 @@ func TestPRReviewProviderOutsideTheAllowlistIsRefused(t *testing.T) {
 			t.Fatalf("MANVI_PR_REVIEW_PROVIDER=%q: err = %v, want serve.ErrPRReviewProviderNotAllowed", value, err)
 		}
 	}
+	t.Setenv("MANVI_PR_REVIEW_PROVIDER", "")
+	t.Setenv(flags.EnvKey(flags.LLMDefaultProvider), "openai")
+	if _, _, err := prReviewProviderFactory(reg, nil)(context.Background()); !errors.Is(err, serve.ErrPRReviewProviderNotAllowed) {
+		t.Fatalf("MANVI_LLM_PROVIDER_DEFAULT=openai fallback: err = %v, want serve.ErrPRReviewProviderNotAllowed", err)
+	}
 	for _, value := range []string{"anthropic", "Local"} {
 		if _, err := prReviewProviderChoice(value); err != nil {
 			t.Fatalf("prReviewProviderChoice(%q) = %v, want accepted", value, err)
@@ -53,23 +69,34 @@ func TestPRReviewProviderOutsideTheAllowlistIsRefused(t *testing.T) {
 
 // TestPRReviewRedactionConfigFailsClosedForNonLocalProviders verifies that
 // manvi serve defaults RequireRedactBinary to true for non-local providers
-// (unset/bedrock/anthropic) and only relaxes it for local-only providers or
-// when MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is explicitly enabled.
+// (unset/bedrock/anthropic) and only relaxes it for local-only providers (both
+// explicit and via MANVI_LLM_PROVIDER_DEFAULT fallback) or when
+// MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is explicitly enabled.
 func TestPRReviewRedactionConfigFailsClosedForNonLocalProviders(t *testing.T) {
 	for _, provider := range []string{"", "bedrock", "BEDROCK", "anthropic"} {
-		req, allow := prReviewRedactionConfig(provider, "")
+		req, allow := prReviewRedactionConfig(provider, "", "")
 		if !req || allow {
-			t.Errorf("provider=%q allowBuiltin=\"\": got (require=%v, allow=%v), want (true, false)", provider, req, allow)
+			t.Errorf("provider=%q default=\"\" allowBuiltin=\"\": got (require=%v, allow=%v), want (true, false)", provider, req, allow)
 		}
 	}
 
-	req, allow := prReviewRedactionConfig("local", "")
+	req, allow := prReviewRedactionConfig("local", "", "")
 	if req || allow {
-		t.Errorf("provider=local allowBuiltin=\"\": got (require=%v, allow=%v), want (false, false)", req, allow)
+		t.Errorf("provider=local default=\"\" allowBuiltin=\"\": got (require=%v, allow=%v), want (false, false)", req, allow)
+	}
+
+	req, allow = prReviewRedactionConfig("", "local", "")
+	if req || allow {
+		t.Errorf("provider=\"\" default=local allowBuiltin=\"\": got (require=%v, allow=%v), want (false, false)", req, allow)
+	}
+
+	req, allow = prReviewRedactionConfig("bedrock", "local", "")
+	if !req || allow {
+		t.Errorf("provider=bedrock default=local allowBuiltin=\"\": got (require=%v, allow=%v), want (true, false)", req, allow)
 	}
 
 	for _, optIn := range []string{"1", "true", "TRUE", "yes"} {
-		req, allow := prReviewRedactionConfig("bedrock", optIn)
+		req, allow := prReviewRedactionConfig("bedrock", "", optIn)
 		if req || !allow {
 			t.Errorf("provider=bedrock allowBuiltin=%q: got (require=%v, allow=%v), want (false, true)", optIn, req, allow)
 		}
