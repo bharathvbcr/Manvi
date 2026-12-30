@@ -500,6 +500,7 @@ if [[ -n "$BASELINE" && -f "$BASELINE" ]]; then
     --exclude __swe-agent__
     --allow-dropped-cells
     --baseline "$BASELINE"
+    --max-drop "$MAX_DROP"
     --max-malformed-rate-increase "$MAX_MALFORMED_RATE_INC"
     --max-fallback-rate-increase "$MAX_FALLBACK_RATE_INC"
     --max-repair-rate-increase "$MAX_REPAIR_RATE_INC"
