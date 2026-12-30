@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
+	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 )
 
 // Serve tests do not use t.Parallel, so a test may set these package knobs for
@@ -1394,7 +1394,7 @@ func TestManagedQueueRPCEditDeleteReorderClear(t *testing.T) {
 	}
 	close(endedJob.done)
 
-	client := store.New("dcstore", t.TempDir())
+	client := storeguard.NewClient(t, "dcstore", t.TempDir())
 	runner := &ManagedRunner{
 		client: client,
 		jobs: map[string]*managedJob{

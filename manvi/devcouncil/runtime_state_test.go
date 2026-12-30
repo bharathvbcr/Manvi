@@ -7,9 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/Manvi/manvi/core/bus"
+	"github.com/bharathvbcr/Manvi/manvi/internal/storeguard"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
@@ -17,7 +17,7 @@ import (
 func TestDevCouncilRuntimeStateTool(t *testing.T) {
 	t.Run("registered as read-only core tool and fails closed when unconfigured", func(t *testing.T) {
 		root := t.TempDir()
-		reg, err := New(Deps{Root: root, Store: store.New("dcstore", root), Gate: &gate.Gate{}})
+		reg, err := New(Deps{Root: root, Store: storeguard.NewClient(t, "dcstore", root), Gate: &gate.Gate{}})
 		if err != nil {
 			t.Fatalf("New: %v", err)
 		}
@@ -60,7 +60,7 @@ func TestDevCouncilRuntimeStateTool(t *testing.T) {
 		root := t.TempDir()
 		reg, err := New(Deps{
 			Root:  root,
-			Store: store.New("dcstore", root),
+			Store: storeguard.NewClient(t, "dcstore", root),
 			Gate:  &gate.Gate{},
 			RuntimeState: func(context.Context) (RuntimeStateSnapshot, error) {
 				return RuntimeStateSnapshot{}, errors.New("steward offline")
@@ -89,7 +89,7 @@ func TestDevCouncilRuntimeStateTool(t *testing.T) {
 		root := t.TempDir()
 		reg, err := New(Deps{
 			Root:  root,
-			Store: store.New("dcstore", root),
+			Store: storeguard.NewClient(t, "dcstore", root),
 			Gate:  &gate.Gate{},
 			RuntimeState: func(context.Context) (RuntimeStateSnapshot, error) {
 				return RuntimeStateSnapshot{

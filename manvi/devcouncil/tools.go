@@ -627,10 +627,9 @@ func (r *Registry) Tools() []tools.Tool {
 				"Inspect unified runtime state: host resource pressure, cached Forge slot and queue occupancy, "+
 					"lease contention, active run queues, and blocking prompts. Read-only; performs no network or SSH I/O.",
 				`{"type":"object","properties":{},"additionalProperties":false}`),
-			ReadOnly:  true,
-			Group:     tools.GroupCore,
-			Handler:   r.runtimeState,
-			Batchable: true,
+			ReadOnly: true,
+			Group:    tools.GroupCore,
+			Handler:  r.runtimeState,
 		},
 		sharedTool(tools.Tool{
 			Schema: schema("devcouncil_get_diff",
