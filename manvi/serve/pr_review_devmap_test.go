@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -26,8 +27,54 @@ type fakeBlastDevmap struct {
 	mu      sync.Mutex // a review asks for its context parts together
 	queries []devmapext.Query
 	// byKind answers kinds other than blast; a kind with no answer fails,
-	// the way a devmap without that subcommand does.
+	// the way a devmap without that subcommand does. Neighbors and diff_check
+	// have answers of their own: the blast's direct callers, and no finding.
 	byKind map[mapclient.QueryKind]string
+	// callees is what else neighbors answers, and edgeIndex the index it does so
+	// from when not the blast's.
+	callees   []mapclient.Edge
+	edgeIndex *mapclient.Status
+	// diff is the answer to diff_check, diffErr its failure.
+	diff    string
+	diffErr error
+	last    string // the last blast a wrapping fake answered with
+}
+
+// neighbors answers for the first symbol asked with the blast's direct callers.
+func (f *fakeBlastDevmap) neighbors(blast string, q devmapext.Query) string {
+	var doc struct {
+		Impacted []struct {
+			Path       string   `json:"file_path"`
+			Name       string   `json:"qualified_name"`
+			Distance   int      `json:"distance"`
+			Confidence *float64 `json:"confidence"`
+		} `json:"impacted"`
+	}
+	_ = json.Unmarshal([]byte(blast), &doc)
+	edges := []mapclient.Edge{}
+	for _, s := range doc.Impacted {
+		if s.Distance == 1 {
+			e := mapclient.Edge{SourceFile: s.Path, SourceSymbol: s.Name, TargetFile: extractPathFromSliceRef(q.Targets[0]), TargetSymbol: q.Targets[0], Kind: "Calls", Confidence: 1}
+			if s.Confidence != nil {
+				e.Confidence = *s.Confidence
+			}
+			edges = append(edges, e)
+		}
+	}
+	raw, _ := json.Marshal(map[string]any{"neighbors": []any{map[string]any{"callers": map[string]any{"items": edges}, "callees": map[string]any{"items": append([]mapclient.Edge{}, f.callees...)}}}})
+	return string(raw)
+}
+
+func (f *fakeBlastDevmap) diffCheck(blast string, q devmapext.Query) string {
+	if f.diff != "" {
+		return f.diff
+	}
+	var doc struct {
+		Change string `json:"change"`
+	}
+	_ = json.Unmarshal([]byte(blast), &doc)
+	_, head, _ := strings.Cut(doc.Change, "..")
+	return diffCheckDoc(q.Since, head, "")
 }
 
 func (f *fakeBlastDevmap) Extended(_ context.Context, q devmapext.Query) (mapclient.AdvancedResult, error) {
@@ -40,6 +87,18 @@ func (f *fakeBlastDevmap) Extended(_ context.Context, q devmapext.Query) (mapcli
 	data := f.data
 	if q.Kind != devmapext.QueryBlast {
 		answer, ok := f.byKind[q.Kind]
+		switch {
+		case ok:
+		case q.Kind == devmapext.QueryDiffCheck && f.diffErr != nil:
+			return mapclient.AdvancedResult{}, f.diffErr
+		case q.Kind == devmapext.QueryDiffCheck:
+			answer, ok = f.diffCheck(cmp.Or(f.last, f.data), q), true
+		case q.Kind == devmapext.QueryNeighbors:
+			answer, ok = f.neighbors(cmp.Or(f.last, f.data), q), true
+			if f.edgeIndex != nil {
+				return mapclient.AdvancedResult{Data: json.RawMessage(answer), Index: f.edgeIndex}, nil
+			}
+		}
 		if !ok {
 			return mapclient.AdvancedResult{}, fmt.Errorf("fake devmap: no %s answer", q.Kind)
 		}
@@ -409,7 +468,7 @@ func TestPRReviewDevMapImpactFromARealCaptureCarriesItsDepth(t *testing.T) {
 	root := "/work/DevCouncil"
 	view := mod.devmapImpactRunner(root, "bb6632834d46635f76b333bf6b680f57f344f589", false)(context.Background(), "e5eff6852c3df8e243bd74e851554dadcde5d03f")
 
-	if len(dm.queries) != 1 || dm.queries[0].Depth != prImpactBlastDepth {
+	if len(dm.blastQueries()) != 1 || dm.queries[0].Depth != prImpactBlastDepth {
 		t.Fatalf("blast queries = %+v, want depth %d", dm.queries, prImpactBlastDepth)
 	}
 	r := view.report
