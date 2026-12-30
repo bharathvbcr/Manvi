@@ -1013,3 +1013,149 @@ test("footprint and benchmark gate step lives in the checks leg and keeps ALL_LE
   );
 });
 
+// ---------------------------------------------------------------- pre-commit & AGENTS.md
+
+test(".pre-commit-config.yaml is valid YAML, uses repo: local (or SHA-pinned repos), excludes bench fixtures, and references existing scripts", () => {
+  const cfgPath = path.join(ROOT, ".pre-commit-config.yaml");
+  assert.ok(existsSync(cfgPath), ".pre-commit-config.yaml must exist at repo root");
+  const raw = readFileSync(cfgPath, "utf8");
+  const nonComments = raw
+    .split("\n")
+    .filter((l) => !/^\s*#/.test(l))
+    .join("\n");
+
+  // Validate YAML syntax via the hygiene script itself.
+  const yamlCheck = spawnSync("python3", [path.join(HERE, "pre-commit-hygiene.py"), "yaml", cfgPath], {
+    encoding: "utf8",
+  });
+  assert.equal(yamlCheck.status, 0, `.pre-commit-config.yaml failed YAML validation:\n${yamlCheck.stderr}`);
+
+  // Every repo entry must be `local`, or if external, pinned by a 40-char commit SHA.
+  const repoLines = [...nonComments.matchAll(/^\s*-\s*repo:\s*(\S+)/gm)].map((m) => m[1]);
+  assert.ok(repoLines.length >= 1, ".pre-commit-config.yaml must declare at least one repo");
+  assert.ok(repoLines.includes("local"), ".pre-commit-config.yaml must include a repo: local section");
+  for (const repo of repoLines) {
+    if (repo === "local") continue;
+    const block = nonComments.slice(nonComments.indexOf(`repo: ${repo}`));
+    const rev = /^\s*rev:\s*["']?([^"'\s#]+)["']?/m.exec(block)?.[1] ?? "";
+    assert.match(rev, /^[0-9a-f]{40}$/, `external pre-commit repo ${repo} must be pinned to a 40-char commit SHA, got '${rev}'`);
+  }
+
+  // Global exclusion must protect bench/tasks/ and bench/results/.
+  assert.match(nonComments, /^exclude:\s*.*bench\/tasks\/.*bench\/results\//m, "must exclude bench/tasks/ and bench/results/");
+
+  // Required hook IDs across Go, Rust, Python, docs/contracts, and hygiene.
+  const hookIds = [...nonComments.matchAll(/^\s*-\s*id:\s*([a-z0-9-]+)\s*$/gm)].map((m) => m[1]);
+  const expectedIds = [
+    "go-fmt",
+    "golangci-lint",
+    "rust-fmt-crates",
+    "rust-fmt-native",
+    "ruff-check",
+    "check-stack-docs",
+    "check-parity-matrix",
+    "check-benchmark-docs",
+    "check-contracts",
+    "check-merge-conflict",
+    "check-json",
+    "check-yaml",
+    "trailing-whitespace",
+  ];
+  for (const id of expectedIds) {
+    assert.ok(hookIds.includes(id), `.pre-commit-config.yaml is missing required hook '${id}'`);
+  }
+
+  // Every scripts/... path referenced in entry lines must exist on disk.
+  const entries = [...nonComments.matchAll(/^\s*entry:\s*(.+)$/gm)].map((m) => m[1].trim());
+  assert.equal(entries.length, hookIds.length, "every hook must declare an entry");
+  const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  for (const entry of entries) {
+    for (const m of entry.matchAll(/\b(scripts\/[A-Za-z0-9_./-]+)/g)) {
+      assert.ok(existsSync(path.join(ROOT, m[1])), `pre-commit entry references missing file: ${m[1]}`);
+    }
+    const npmRun = /\bnpm run ([A-Za-z0-9:_-]+)/.exec(entry);
+    if (npmRun) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(pkg.scripts ?? {}, npmRun[1]),
+        `pre-commit entry references unknown package.json script: ${npmRun[1]}`,
+      );
+    }
+  }
+});
+
+test("pre-commit-hygiene.py fails closed on conflict markers, invalid JSON/YAML, and trailing whitespace", () => {
+  const hygiene = path.join(HERE, "pre-commit-hygiene.py");
+  const dir = mkdtempSync(path.join(tmpdir(), "pre-commit-hygiene-"));
+
+  const cleanGo = path.join(dir, "clean.go");
+  writeFileSync(cleanGo, 'package p\nvar s = "answer \u2028 ok"\n');
+  assert.equal(spawnSync("python3", [hygiene, "trailing-whitespace", cleanGo], { encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("python3", [hygiene, "merge-conflict", cleanGo], { encoding: "utf8" }).status, 0);
+
+  const conflictFile = path.join(dir, "conflict.txt");
+  writeFileSync(conflictFile, "a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> branch\n");
+  const mc = spawnSync("python3", [hygiene, "merge-conflict", conflictFile], { encoding: "utf8" });
+  assert.equal(mc.status, 1);
+  assert.match(mc.stderr, /merge conflict marker/);
+
+  const badJson = path.join(dir, "bad.json");
+  writeFileSync(badJson, '{"a": 1,}\n');
+  const bj = spawnSync("python3", [hygiene, "json", badJson], { encoding: "utf8" });
+  assert.equal(bj.status, 1);
+  assert.match(bj.stderr, /invalid JSON/);
+
+  const badYaml = path.join(dir, "bad.yaml");
+  writeFileSync(badYaml, "repos:\n\t- repo: local\n");
+  const by = spawnSync("python3", [hygiene, "yaml", badYaml], { encoding: "utf8" });
+  assert.equal(by.status, 1);
+
+  const wsFile = path.join(dir, "ws.go");
+  writeFileSync(wsFile, "package p   \n");
+  const tw = spawnSync("python3", [hygiene, "trailing-whitespace", wsFile], { encoding: "utf8" });
+  assert.equal(tw.status, 1);
+  assert.match(tw.stderr, /trailing whitespace/);
+});
+
+test("pre-commit-run.sh fails closed when gofmt finds unformatted files or a pinned tool is missing", () => {
+  const runner = path.join(HERE, "pre-commit-run.sh");
+  const dir = mkdtempSync(path.join(tmpdir(), "pre-commit-run-"));
+  const badGo = path.join(dir, "bad.go");
+  writeFileSync(badGo, "package p\nfunc f(){}\n");
+
+  const fmtRun = spawnSync("bash", [runner, "go-fmt", badGo], { encoding: "utf8" });
+  assert.equal(fmtRun.status, 1, "go-fmt must fail closed on unformatted Go files");
+  assert.match(fmtRun.stderr, /gofmt required/);
+
+  // With an empty PATH containing only standard utilities (no golangci-lint), it must fail closed with the pinned version.
+  const emptyBin = mkdtempSync(path.join(tmpdir(), "pre-commit-emptybin-"));
+  const missingLint = spawnSync("/bin/bash", [runner, "golangci-lint"], {
+    encoding: "utf8",
+    env: { PATH: emptyBin, HOME: process.env.HOME ?? tmpdir() },
+  });
+  assert.equal(missingLint.status, 1, "golangci-lint hook must fail closed when binary is absent");
+  assert.match(missingLint.stderr, new RegExp(VERSIONS.GOLANGCI_LINT_VERSION.replace(/\./g, "\\.")));
+});
+
+test("root AGENTS.md documents verify.sh legs, sibling setup, check scripts, and pre-commit", () => {
+  const agentsPath = path.join(ROOT, "AGENTS.md");
+  assert.ok(existsSync(agentsPath), "AGENTS.md must exist at repo root");
+  const body = readFileSync(agentsPath, "utf8");
+  for (const leg of LEGS) {
+    assert.match(body, new RegExp(`--leg ${leg}`), `AGENTS.md must document ./verify.sh --leg ${leg}`);
+  }
+  for (const required of [
+    "./verify.sh",
+    "scripts/fetch-modules.sh",
+    "pre-commit install",
+    "pre-commit run --all-files",
+    "node scripts/gen-docs.mjs --check",
+    "npm run check:parity-matrix",
+    "npm run check:benchmark-docs",
+    "npm run check:contracts",
+    "scripts/tool-versions.env",
+  ]) {
+    assert.ok(body.includes(required), `AGENTS.md must document '${required}'`);
+  }
+});
+
+

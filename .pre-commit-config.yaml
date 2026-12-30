@@ -1,0 +1,114 @@
+# Local pre-commit hooks for MANVI.
+#
+# All hooks use `repo: local` so language linters invoke the exact pinned
+# toolchains from scripts/tool-versions.env rather than drifting to external
+# upstream hook tags. Every hook fails closed on non-zero exit codes.
+#
+# bench/tasks/ contains deliberately broken benchmark fixtures and
+# bench/results/ holds recorded benchmark outputs; both are excluded globally
+# to match ruff.toml.
+exclude: ^(bench/tasks/|bench/results/)
+
+repos:
+  - repo: local
+    hooks:
+      # ---------------------------------------------------------------- Go
+      - id: go-fmt
+        name: Go format (gofmt)
+        entry: bash scripts/pre-commit-run.sh go-fmt
+        language: system
+        files: ^manvi/.*\.go$
+        pass_filenames: true
+
+      - id: golangci-lint
+        name: Go lint (golangci-lint enforced set)
+        entry: bash scripts/pre-commit-run.sh golangci-lint
+        language: system
+        files: ^manvi/.*\.go$
+        pass_filenames: false
+
+      # ---------------------------------------------------------------- Rust
+      - id: rust-fmt-crates
+        name: Rust format (crates/)
+        entry: bash scripts/pre-commit-run.sh rust-fmt-crates
+        language: system
+        files: ^crates/.*\.rs$
+        pass_filenames: false
+
+      - id: rust-fmt-native
+        name: Rust format (native/)
+        entry: bash scripts/pre-commit-run.sh rust-fmt-native
+        language: system
+        files: ^native/.*\.rs$
+        pass_filenames: false
+
+      # ---------------------------------------------------------------- Python
+      - id: ruff-check
+        name: Python lint (ruff)
+        entry: bash scripts/pre-commit-run.sh ruff-check
+        language: system
+        files: ^(bench|scripts)/.*\.py$
+        exclude: ^(bench/tasks/|bench/results/)
+        pass_filenames: true
+
+      # ---------------------------------------------------------------- Docs & contracts
+      - id: check-stack-docs
+        name: Stack docs parity (gen-docs --check)
+        entry: node scripts/gen-docs.mjs --check
+        language: system
+        files: ^(protocols/(release-train|schema-versions)/|scripts/gen-docs\.mjs|docs/|README\.md$)
+        pass_filenames: false
+
+      - id: check-parity-matrix
+        name: Harness parity matrix check
+        entry: npm run check:parity-matrix
+        language: system
+        files: ^(docs/parity/|scripts/check-parity-matrix\.mjs|bench/)
+        pass_filenames: false
+
+      - id: check-benchmark-docs
+        name: Benchmark docs parity check
+        entry: npm run check:benchmark-docs
+        language: system
+        files: ^(bench/|docs/COMPARISON\.md$|README\.md$|scripts/gen-benchmark-docs\.mjs)
+        pass_filenames: false
+
+      - id: check-contracts
+        name: Shared contracts conformance check
+        entry: npm run check:contracts
+        language: system
+        files: ^(contracts/|packages/shared-contracts/|manvi/serve/|scripts/check-contracts\.mjs)
+        pass_filenames: false
+
+      # ---------------------------------------------------------------- Hygiene
+      - id: check-merge-conflict
+        name: Check merge conflict markers
+        entry: python3 scripts/pre-commit-hygiene.py merge-conflict
+        language: system
+        types: [text]
+        exclude: ^(bench/tasks/|bench/results/|testdata/)
+        pass_filenames: true
+
+      - id: check-json
+        name: Check JSON syntax
+        entry: python3 scripts/pre-commit-hygiene.py json
+        language: system
+        files: \.json$
+        exclude: ^(bench/tasks/|bench/results/|testdata/)
+        pass_filenames: true
+
+      - id: check-yaml
+        name: Check YAML syntax
+        entry: python3 scripts/pre-commit-hygiene.py yaml
+        language: system
+        files: \.ya?ml$
+        exclude: ^(bench/tasks/|bench/results/|testdata/)
+        pass_filenames: true
+
+      - id: trailing-whitespace
+        name: Check trailing whitespace
+        entry: python3 scripts/pre-commit-hygiene.py trailing-whitespace
+        language: system
+        types: [text]
+        exclude: ^(bench/tasks/|bench/results/|bench/manifests/|bench/paper/tmlr/|testdata/|pr-assets/|assets/)|(\.patch|\.md)$
+        pass_filenames: true

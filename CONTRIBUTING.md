@@ -86,6 +86,30 @@ parallel jobs, so use `--leg` to reproduce one failing job locally. It
 combines with one mode flag, and refuses a mode its leg does not run:
 `--race` belongs to `go-test` and `--fuzz` to `checks`.
 
+### Pre-commit hooks (optional)
+
+[`.pre-commit-config.yaml`](.pre-commit-config.yaml) wires file-scoped local
+hooks (`repo: local`) for Go (`gofmt`, `golangci-lint`), Rust (`cargo fmt` in
+`crates/` and `native/`), Python (`ruff`), documentation/contract checks
+(`node scripts/gen-docs.mjs --check`, `npm run check:parity-matrix`,
+`npm run check:benchmark-docs`, `npm run check:contracts`), and repository
+hygiene (merge conflict markers, JSON/YAML syntax, trailing whitespace). All
+language hooks invoke the pinned toolchains from `scripts/tool-versions.env`,
+fail closed on non-zero exit codes, and exclude `bench/tasks/` and
+`bench/results/` fixtures.
+
+```bash
+# Install local git hooks once per clone
+pre-commit install
+
+# Run every hook across tracked files
+pre-commit run --all-files
+```
+
+`pre-commit` is optional for running `./verify.sh` — contributors without
+`pre-commit` installed can still run the full gate directly. See
+[`AGENTS.md`](AGENTS.md) for the complete local command reference.
+
 ### Reading the verdict
 
 The last line is one of two, and the difference matters more than the colour:
