@@ -325,6 +325,7 @@ describe("workflow", () => {
     const current = {
       releaseYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "release.yml"), "utf8"),
       verifyYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "verify.yml"), "utf8"),
+      nightlyVerifyYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "nightly-verify.yml"), "utf8"),
       rollbackYaml: readFileSync(path.join(REPO_ROOT, ".github", "workflows", "rollback-release.yml"), "utf8"),
       publishScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-publish.sh"), "utf8"),
       buildScript: readFileSync(path.join(REPO_ROOT, "scripts", "release-build.sh"), "utf8"),
@@ -343,7 +344,7 @@ describe("workflow", () => {
     assert.ok(nodeDrift.some((line) => line.includes("node-version") && line.includes("tool-versions.env")));
     for (const [field, label] of [
       ["releaseYaml", "release.yml"],
-      ["verifyYaml", "verify.yml"],
+      ["nightlyVerifyYaml", "nightly-verify.yml"],
       ["rollbackYaml", "rollback-release.yml"],
     ]) {
       const splitSecret = workflowProblems({
@@ -355,6 +356,14 @@ describe("workflow", () => {
         `${label}: ${splitSecret.join("\n")}`,
       );
     }
+    const missingNightlyCreds = workflowProblems({
+      ...current,
+      nightlyVerifyYaml: current.nightlyVerifyYaml.replace("persist-credentials: false", ""),
+    });
+    assert.ok(
+      missingNightlyCreds.some((line) => line.includes("nightly-verify.yml") && line.includes("persist-credentials")),
+      missingNightlyCreds.join("\n"),
+    );
   });
 });
 

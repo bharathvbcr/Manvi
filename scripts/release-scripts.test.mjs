@@ -675,7 +675,7 @@ describe("release-publish.sh dry run with contract assets", () => {
     mkdirSync(path.join(root, "manvi"), { recursive: true });
     mkdirSync(path.join(root, "dist"), { recursive: true });
 
-    for (const wf of ["release.yml", "verify.yml", "rollback-release.yml"]) {
+    for (const wf of ["release.yml", "verify.yml", "nightly-verify.yml", "rollback-release.yml"]) {
       copyFileSync(path.join(REPO_ROOT, ".github", "workflows", wf), path.join(root, ".github", "workflows", wf));
     }
     for (const script of [

@@ -412,6 +412,8 @@ test("verify.sh parses its arguments under the bash macOS ships", { skip: !exist
 const WORKFLOW_FILE = readFileSync(path.join(ROOT, ".github/workflows/verify.yml"), "utf8");
 // Comments explain the pins; only what a runner executes is checked.
 const WORKFLOW = WORKFLOW_FILE.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+const NIGHTLY_WORKFLOW_FILE = readFileSync(path.join(ROOT, ".github/workflows/nightly-verify.yml"), "utf8");
+const NIGHTLY_WORKFLOW = NIGHTLY_WORKFLOW_FILE.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
 const RELEASE_WORKFLOW_FILE = readFileSync(path.join(ROOT, ".github/workflows/release.yml"), "utf8");
 const RELEASE_WORKFLOW = RELEASE_WORKFLOW_FILE.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
 const VERSIONS = Object.fromEntries(
@@ -422,17 +424,19 @@ const VERSIONS = Object.fromEntries(
 );
 
 test("the workflow installs no tool from a floating reference", () => {
-  assert.doesNotMatch(WORKFLOW, /@latest\b/);
-  assert.doesNotMatch(WORKFLOW, /toolchain install stable|default stable/);
-  assert.doesNotMatch(RELEASE_WORKFLOW, /@latest\b/);
-  assert.doesNotMatch(RELEASE_WORKFLOW, /toolchain install stable|default stable/);
-  for (const tool of ["golangci-lint", "govulncheck", "nilaway"]) {
-    for (const m of WORKFLOW.matchAll(new RegExp(`go install [^\\n]*${tool}@(\\S+)`, "g"))) {
-      assert.match(m[1], /^"?\$[A-Z_]+_VERSION"?$/, `${tool} must install the pinned version: ${m[0]}`);
-    }
+  for (const wf of [WORKFLOW, NIGHTLY_WORKFLOW, RELEASE_WORKFLOW]) {
+    assert.doesNotMatch(wf, /@latest\b/);
+    assert.doesNotMatch(wf, /toolchain install stable|default stable/);
   }
-  for (const m of WORKFLOW.matchAll(/cargo install cargo-audit[^\n]*/g)) {
-    assert.match(m[0], /--version "\$CARGO_AUDIT_VERSION"/, m[0]);
+  for (const wf of [WORKFLOW, NIGHTLY_WORKFLOW]) {
+    for (const tool of ["golangci-lint", "govulncheck", "nilaway"]) {
+      for (const m of wf.matchAll(new RegExp(`go install [^\\n]*${tool}@(\\S+)`, "g"))) {
+        assert.match(m[1], /^"?\$[A-Z_]+_VERSION"?$/, `${tool} must install the pinned version: ${m[0]}`);
+      }
+    }
+    for (const m of wf.matchAll(/cargo install cargo-audit[^\n]*/g)) {
+      assert.match(m[0], /--version "\$CARGO_AUDIT_VERSION"/, m[0]);
+    }
   }
 });
 
@@ -440,8 +444,8 @@ test("the job that runs the bench leg installs ruff at the pinned version", () =
   // verify.sh's Python lint is a step of the bench leg and reports "ruff is not
   // installed" without it; check-verify-log.sh rejects that as a provisioning
   // failure, so a bench leg without ruff cannot pass. No other leg runs ruff, so
-  // the one install is gated to the leg that does, and the deep jobs, which run
-  // the go-test and checks legs, install none.
+  // the one install is gated to the leg that does, and the nightly jobs, which
+  // run race shards and checks --fuzz, install none.
   assert.equal([...WORKFLOW.matchAll(/pipx install "ruff==\$RUFF_VERSION"/g)].length, 1);
   assert.match(WORKFLOW, /name: Python lint tool\n\s+if: matrix\.leg == 'bench'/);
   assert.doesNotMatch(WORKFLOW, /ruff(==|@)(?!\$RUFF_VERSION)/, "ruff must be installed from the pin, not a literal or a float");
@@ -452,17 +456,23 @@ test("every job that runs the checks leg starts the pinned local model server be
   // verify.sh's local provider gate makes its one real tool-calling round trip
   // only when a local server answers; with none it reports NOT COVERED, and that
   // gap is no longer excused (it is not in verify-expected-gaps.json). So the
-  // server must be up before verify.sh in every job whose matrix runs checks,
-  // and it is pinned, by version and digest, like every other tool CI installs.
-  const jobs = WORKFLOW.slice(WORKFLOW.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
-  const checksJobs = jobs.filter((j) => /leg: checks|leg: \[[^\]]*\bchecks\b/.test(j));
-  assert.deepEqual(checksJobs.map((j) => j.split(":")[0]).sort(), ["deep", "gate"]);
-  for (const job of checksJobs) {
+  // server must be up before verify.sh in every job that runs checks (gate in
+  // verify.yml, fuzz in nightly-verify.yml), and it is pinned, by version and
+  // digest, like every other tool CI installs.
+  const splitJobs = (wf) =>
+    wf.slice(wf.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
+  const verifyChecksJobs = splitJobs(WORKFLOW).filter((j) => /leg: checks|leg: \[[^\]]*\bchecks\b/.test(j));
+  const nightlyChecksJobs = splitJobs(NIGHTLY_WORKFLOW).filter((j) => /--leg checks\b/.test(j));
+  assert.deepEqual(verifyChecksJobs.map((j) => j.split(":")[0]).sort(), ["gate"]);
+  assert.deepEqual(nightlyChecksJobs.map((j) => j.split(":")[0]).sort(), ["fuzz"]);
+  for (const job of [...verifyChecksJobs, ...nightlyChecksJobs]) {
     const start = job.indexOf('bash scripts/local-model-server.sh start "$HOME/.cache/manvi-local-model"');
     const verify = job.search(/run: \.\/verify\.sh --leg/);
     assert.ok(start > 0, `${job.split(":")[0]} must start the local model server`);
     assert.ok(verify > start, `${job.split(":")[0]} must start the server before verify.sh`);
-    assert.match(job.slice(job.lastIndexOf("- name:", start), start), /if: matrix\.leg == 'checks'/);
+    if (job.startsWith("gate:")) {
+      assert.match(job.slice(job.lastIndexOf("- name:", start), start), /if: matrix\.leg == 'checks'/);
+    }
     // The repository config names a model this server does not serve; the
     // job has to name the one it does, or the gate refuses to probe.
     assert.match(job.slice(start, verify), /echo "MANVI_LLM_LOCAL_MODEL=\$LOCAL_PROBE_MODEL_ALIAS" >> "\$GITHUB_ENV"/);
@@ -483,7 +493,7 @@ test("every job that runs the checks leg starts the pinned local model server be
   assert.match(LOCAL.LOCAL_PROBE_MODEL_ALIAS ?? "", /^[a-z0-9.-]+$/);
 });
 
-test("the pinned values are real versions, and node and rust match verify.yml and release.yml", () => {
+test("the pinned values are real versions, and node and rust match verify.yml, nightly-verify.yml and release.yml", () => {
   assert.match(VERSIONS.GOLANGCI_LINT_VERSION, /^v\d+\.\d+\.\d+$/);
   assert.match(VERSIONS.GOVULNCHECK_VERSION, /^v\d+\.\d+\.\d+$/);
   assert.match(VERSIONS.NILAWAY_VERSION, /^v\d+\.\d+\.\d+-\d{14}-[0-9a-f]{12}$|^v\d+\.\d+\.\d+$/);
@@ -492,6 +502,9 @@ test("the pinned values are real versions, and node and rust match verify.yml an
   const nodes = [...WORKFLOW.matchAll(/node-version: (\S+)/g)].map((m) => m[1]);
   assert.ok(nodes.length >= 2);
   for (const n of nodes) assert.equal(n, VERSIONS.NODE_VERSION);
+  const nightlyNodes = [...NIGHTLY_WORKFLOW.matchAll(/node-version: (\S+)/g)].map((m) => m[1]);
+  assert.ok(nightlyNodes.length >= 2, "nightly-verify.yml must pin node-version in race and fuzz jobs");
+  for (const n of nightlyNodes) assert.equal(n, VERSIONS.NODE_VERSION, "nightly-verify.yml node-version must match tool-versions.env");
   const releaseNodes = [...RELEASE_WORKFLOW.matchAll(/node-version:\s*"?([^"\s]+)"?/g)].map((m) => m[1]);
   assert.ok(releaseNodes.length >= 2, "release.yml must pin node-version in build and publish jobs");
   for (const n of releaseNodes) assert.equal(n, VERSIONS.NODE_VERSION, "release.yml node-version must match tool-versions.env");
@@ -500,10 +513,19 @@ test("the pinned values are real versions, and node and rust match verify.yml an
 });
 
 test("every job that runs verify.sh runs the log guards, and the long jobs are bounded", () => {
-  const jobs = WORKFLOW.slice(WORKFLOW.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
-  const names = jobs.map((j) => j.split(":")[0]);
-  assert.deepEqual(names.sort(), ["consumer-compat", "deep", "devcouncil-main-compat", "gate", "source-parity", "windows"]);
-  for (const job of jobs) {
+  const splitJobs = (wf) =>
+    wf.slice(wf.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
+  const verifyJobs = splitJobs(WORKFLOW);
+  assert.deepEqual(verifyJobs.map((j) => j.split(":")[0]).sort(), ["devcouncil-main-compat", "gate", "source-parity", "windows"]);
+  assert.doesNotMatch(WORKFLOW, /^\s*schedule:/m, "schedule trigger belongs in nightly-verify.yml, not verify.yml");
+
+  const nightlyJobs = splitJobs(NIGHTLY_WORKFLOW);
+  assert.deepEqual(nightlyJobs.map((j) => j.split(":")[0]).sort(), ["consumer-compat", "fuzz", "race"]);
+  assert.match(NIGHTLY_WORKFLOW, /^\s*schedule:/m, "nightly-verify.yml must have a schedule trigger");
+  assert.match(NIGHTLY_WORKFLOW, /^\s*workflow_dispatch:/m, "nightly-verify.yml must allow workflow_dispatch");
+  assert.match(NIGHTLY_WORKFLOW, /^permissions:\n  contents: read$/m, "nightly-verify.yml must preserve workflow-level permissions: contents: read");
+
+  for (const job of [...verifyJobs, ...nightlyJobs]) {
     const name = job.split(":")[0];
     if (/\.\/verify\.sh/.test(job)) {
       assert.match(job, /tee verify\.log/, `${name} keeps no log`);
@@ -513,24 +535,90 @@ test("every job that runs verify.sh runs the log guards, and the long jobs are b
   }
 });
 
-test("every job hands its leg to verify.sh and to the guard, and a deep job runs the leg that owns its mode", () => {
+test("every job hands its leg to verify.sh and to the guard, and nightly fuzz uses fetch-depth: 0", () => {
   // The gate runs one leg per job. If the matrix leg reached verify.sh but not the
   // guard, the guard would judge a leg's log against the whole script's entries.
   assert.match(WORKFLOW, /\.\/verify\.sh --leg \$\{\{ matrix\.leg \}\} 2>&1/);
   assert.match(WORKFLOW, /check-verify-log\.sh verify\.log \$\{\{ matrix\.os \}\} default \$\{\{ matrix\.leg \}\}/);
-  assert.match(WORKFLOW, /\.\/verify\.sh --leg \$\{\{ matrix\.leg \}\} --\$\{\{ matrix\.mode \}\}/);
-  assert.match(WORKFLOW, /check-verify-log\.sh verify\.log ubuntu-latest \$\{\{ matrix\.mode \}\} \$\{\{ matrix\.leg \}\}/);
-  // verify.sh refuses --race outside go-test and --fuzz outside checks, so a
-  // wrong pairing would fail at run time; this fails it here, in review.
-  const owner = { race: "go-test", fuzz: "checks" };
-  const deep = WORKFLOW.slice(WORKFLOW.indexOf("\n  deep:\n"));
-  const pairs = [...deep.matchAll(/- mode: (\w+)\n\s+leg: ([a-z-]+)/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(pairs.map(([mode]) => mode).sort(), ["fuzz", "race"], "a deep mode lost its job");
-  for (const [mode, leg] of pairs) assert.equal(leg, owner[mode], `--${mode} is a step of ${owner[mode]}, not ${leg}`);
+  assert.match(NIGHTLY_WORKFLOW, /\.\/verify\.sh --leg checks --fuzz 2>&1/);
+  assert.match(NIGHTLY_WORKFLOW, /check-verify-log\.sh verify\.log ubuntu-latest fuzz checks/);
+
+  // The fuzz job runs scripts/check-release.mjs (via the checks leg), which
+  // checks hosttelemetry commit ancestry and degrades to NOT COVERED on a
+  // shallow checkout.
+  const fuzzJob = NIGHTLY_WORKFLOW.slice(NIGHTLY_WORKFLOW.indexOf("\n  fuzz:\n"), NIGHTLY_WORKFLOW.indexOf("\n  consumer-compat:\n"));
+  assert.match(fuzzJob, /actions\/checkout@[\s\S]*?fetch-depth: 0/, "fuzz job must set fetch-depth: 0 on actions/checkout");
+});
+
+test("go-race-shard.sh partitions every manvi/ package into exactly one shard and matches nightly-verify.yml", () => {
+  const shardScript = path.join(HERE, "go-race-shard.sh");
+  const listRun = spawnSync("bash", [shardScript, "--list-shards"], { encoding: "utf8" });
+  assert.equal(listRun.status, 0, listRun.stderr);
+  const shards = listRun.stdout.split("\n").filter(Boolean);
+  assert.ok(shards.length >= 4, `expected at least 4 race shards, got ${shards.join(", ")}`);
+
+  // The nightly-verify.yml race matrix must match go-race-shard.sh --list-shards.
+  const raceMatrix = /^\s+shard: \[([^\]]+)\]$/m.exec(NIGHTLY_WORKFLOW);
+  assert.ok(raceMatrix, "nightly-verify.yml race job names no shard matrix");
+  assert.deepEqual(
+    raceMatrix[1].split(",").map((s) => s.trim()),
+    shards,
+    "nightly-verify.yml race shard matrix and scripts/go-race-shard.sh --list-shards differ",
+  );
+  assert.match(NIGHTLY_WORKFLOW, /bash scripts\/go-race-shard\.sh "\$\{\{ matrix\.shard \}\}"/);
+  assert.match(NIGHTLY_WORKFLOW, /node scripts\/go-test-report\.mjs report/);
+
+  // Build the real package list from manvi/ directories that contain .go files
+  // so this test runs offline without needing sibling checkouts.
+  const findRun = spawnSync("find", [path.join(ROOT, "manvi"), "-name", "*.go"], { encoding: "utf8" });
+  assert.equal(findRun.status, 0, findRun.stderr);
+  const allPkgs = [
+    ...new Set(
+      findRun.stdout
+        .split("\n")
+        .filter(Boolean)
+        .map((f) => "github.com/bharathvbcr/Manvi/" + path.relative(ROOT, path.dirname(f)).split(path.sep).join("/")),
+    ),
+  ].sort();
+  assert.ok(allPkgs.length > 20, `expected >20 packages in manvi/, got ${allPkgs.length}`);
+
+  const dir = mkdtempSync(path.join(tmpdir(), "race-shards-"));
+  const pkgFile = path.join(dir, "pkgs.txt");
+  writeFileSync(pkgFile, `${allPkgs.join("\n")}\n`);
+
+  const seen = new Map();
+  for (const shard of shards) {
+    const r = spawnSync("bash", [shardScript, "--list-packages", shard], {
+      encoding: "utf8",
+      env: { ...process.env, MANVI_RACE_PACKAGES_FILE: pkgFile },
+    });
+    assert.equal(r.status, 0, `${shard}: ${r.stderr}`);
+    const pkgs = r.stdout.split("\n").filter(Boolean);
+    assert.ok(pkgs.length > 0, `shard ${shard} is empty`);
+    for (const p of pkgs) {
+      assert.equal(seen.has(p), false, `package ${p} assigned to both ${seen.get(p)} and ${shard}`);
+      seen.set(p, shard);
+    }
+  }
+  assert.deepEqual([...seen.keys()].sort(), allPkgs, "union of race shards must equal every Go package in manvi/");
+
+  // Fail closed when an explicitly named package disappears or a shard name is unknown.
+  const missingFile = path.join(dir, "missing.txt");
+  writeFileSync(missingFile, `${allPkgs.filter((p) => !p.endsWith("/devcouncil")).join("\n")}\n`);
+  const missing = spawnSync("bash", [shardScript, "--list-packages", "devcouncil"], {
+    encoding: "utf8",
+    env: { ...process.env, MANVI_RACE_PACKAGES_FILE: missingFile },
+  });
+  assert.notEqual(missing.status, 0, "missing explicit package must fail closed");
+  const unknown = spawnSync("bash", [shardScript, "--list-packages", "nonexistent"], {
+    encoding: "utf8",
+    env: { ...process.env, MANVI_RACE_PACKAGES_FILE: pkgFile },
+  });
+  assert.equal(unknown.status, 2, "unknown shard must exit 2");
 });
 
 test("the deep jobs are guarded with their own mode, and an unlisted gap there fails", () => {
-  assert.match(WORKFLOW, /check-verify-log\.sh verify\.log ubuntu-latest \$\{\{ matrix\.mode \}\}/);
+  assert.match(NIGHTLY_WORKFLOW, /check-verify-log\.sh verify\.log ubuntu-latest fuzz checks/);
   const expected = JSON.parse(readFileSync(path.join(HERE, "verify-expected-gaps.json"), "utf8"));
   const fuzzLog = [
     "\x1b[33mPASS\x1b[0m with gates that did not run:",
