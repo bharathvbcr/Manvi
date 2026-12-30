@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 )
 
@@ -1359,4 +1360,220 @@ func TestManagedContinuePausedQueueIdleTimerMatchesAdvertisedDeadline(t *testing
 	// Remaining queued receipt was finished with E_RUN_ENDED by endContinuation.
 	_, err := m.send("q2", "Queued 2")
 	wantContinueCode(t, err, ErrRunEnded)
+}
+
+func TestManagedQueueRPCEditDeleteReorderClear(t *testing.T) {
+	shortContinueRate(t)
+	now := time.Unix(1_700_000_000, 0)
+	ready := make(chan struct{})
+	close(ready)
+
+	cont := newContinuation(5)
+	cont.turns = 1
+	cont.parked = false // turn 1 in flight so follow-ups queue
+
+	job := &managedJob{
+		id:           "run-queue",
+		owner:        "manvi-owner",
+		session:      "sess-queue",
+		phase:        "running",
+		activated:    true,
+		providerName: "codex",
+		ready:        ready,
+		done:         make(chan struct{}),
+		cont:         cont,
+	}
+	endedJob := &managedJob{
+		id:      "run-ended",
+		owner:   "manvi-owner",
+		session: "sess-ended",
+		phase:   "completed",
+		ready:   ready,
+		done:    make(chan struct{}),
+		cont:    newContinuation(2),
+	}
+	close(endedJob.done)
+
+	client := store.New("dcstore", t.TempDir())
+	runner := &ManagedRunner{
+		client: client,
+		jobs: map[string]*managedJob{
+			"run-queue": job,
+			"run-ended": endedJob,
+		},
+		follows: map[string]*armedFollow{},
+		now:     func() time.Time { return now },
+	}
+
+	// Register via WorkbenchModule to verify wire RPC dispatch and inline lane.
+	if got := laneFor(OpManagedQueue); got != "" {
+		t.Fatalf("%s lane = %q, want inline (\"\")", OpManagedQueue, got)
+	}
+	opts := hostOpts()
+	opts.Modules = []Module{WorkbenchModule{Client: client, Managed: runner}}
+
+	callRPC := func(op string, payload any) Response {
+		t.Helper()
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return roundTrip(t, opts, Request{ID: "req", Op: op, Params: raw})[0]
+	}
+
+	// Enqueue 3 follow-ups via legacy work.runs.managed.continue.
+	for _, item := range []struct {
+		id, msg string
+	}{
+		{"q1", "first message"},
+		{"q2", "second message"},
+		{"q3", "third message"},
+	} {
+		resp := callRPC(opManagedContinue, map[string]any{
+			"id":            "run-queue",
+			"request_id":    item.id,
+			"message":       item.msg,
+			"queue_if_busy": true,
+		})
+		if !resp.OK {
+			t.Fatalf("enqueue %s failed: %+v", item.id, resp.Error)
+		}
+	}
+
+	// 1. Edit q2 in place without changing FIFO order or untouched items.
+	editResp := callRPC(OpManagedQueue, map[string]any{
+		"id":         "run-queue",
+		"action":     "edit",
+		"request_id": "q2",
+		"message":    "second message revised",
+	})
+	if !editResp.OK {
+		t.Fatalf("queue edit failed: %+v", editResp.Error)
+	}
+	var res ManagedContinueResult
+	if err := json.Unmarshal(editResp.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(res.QueuedRequestIDs, []string{"q1", "q2", "q3"}) {
+		t.Fatalf("after edit queued_request_ids = %v, want [q1 q2 q3]", res.QueuedRequestIDs)
+	}
+	job.mu.Lock()
+	if cont.queued[0].message != "first message" || cont.queued[1].message != "second message revised" || cont.queued[2].message != "third message" {
+		t.Fatalf("unexpected messages after edit: %q, %q, %q", cont.queued[0].message, cont.queued[1].message, cont.queued[2].message)
+	}
+	job.mu.Unlock()
+
+	// 2. Reorder strictly validates exact set before mutating.
+	for _, tc := range []struct {
+		name string
+		ids  []string
+		code string
+	}{
+		{"missing item", []string{"q3", "q1"}, ErrBadRequest},
+		{"extra item", []string{"q3", "q1", "q2", "q4"}, ErrBadRequest},
+		{"duplicate item", []string{"q3", "q1", "q1"}, ErrBadRequest},
+		{"unknown item", []string{"q3", "q1", "unknown"}, ErrNotFound},
+	} {
+		t.Run("reorder/"+tc.name, func(t *testing.T) {
+			resp := callRPC(OpManagedQueue, map[string]any{
+				"id":          "run-queue",
+				"action":      "reorder",
+				"request_ids": tc.ids,
+			})
+			if resp.OK || resp.Error == nil || resp.Error.Code != tc.code {
+				t.Fatalf("reorder %s = %+v, want error code %s", tc.name, resp, tc.code)
+			}
+		})
+	}
+
+	// Valid reorder moves q3 to front while keeping q1 ahead of q2.
+	reorderResp := callRPC(OpManagedQueue, map[string]any{
+		"id":          "run-queue",
+		"action":      "reorder",
+		"request_ids": []string{"q3", "q1", "q2"},
+	})
+	if !reorderResp.OK {
+		t.Fatalf("queue reorder failed: %+v", reorderResp.Error)
+	}
+	if err := json.Unmarshal(reorderResp.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(res.QueuedRequestIDs, []string{"q3", "q1", "q2"}) {
+		t.Fatalf("after reorder queued_request_ids = %v, want [q3 q1 q2]", res.QueuedRequestIDs)
+	}
+
+	// 3. Delete q1 preserves FIFO order [q3, q2] and cancels q1's receipt.
+	delResp := callRPC(OpManagedQueue, map[string]any{
+		"id":         "run-queue",
+		"action":     "delete",
+		"request_id": "q1",
+	})
+	if !delResp.OK {
+		t.Fatalf("queue delete failed: %+v", delResp.Error)
+	}
+	if err := json.Unmarshal(delResp.Result, &res); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(res.QueuedRequestIDs, []string{"q3", "q2"}) || res.QueuedCount != 2 {
+		t.Fatalf("after delete queued = %v (%d), want [q3 q2] (2)", res.QueuedRequestIDs, res.QueuedCount)
+	}
+	job.mu.Lock()
+	q1Receipt := cont.receipts["q1"]
+	job.mu.Unlock()
+	select {
+	case <-q1Receipt.done:
+		if q1Receipt.err == nil || q1Receipt.err.Code != ErrCancelled {
+			t.Fatalf("deleted q1 receipt err = %+v, want %s", q1Receipt.err, ErrCancelled)
+		}
+	default:
+		t.Fatal("deleted q1 receipt was not finished")
+	}
+
+	// Mutating an already-deleted (or delivered) request_id fails with E_REQUEST_CONFLICT.
+	conflictResp := callRPC(OpManagedQueue, map[string]any{
+		"id":         "run-queue",
+		"action":     "edit",
+		"request_id": "q1",
+		"message":    "too late",
+	})
+	if conflictResp.OK || conflictResp.Error == nil || conflictResp.Error.Code != ErrRequestConflict {
+		t.Fatalf("edit deleted request_id = %+v, want %s", conflictResp, ErrRequestConflict)
+	}
+
+	// Mutating an unknown request_id fails with E_NOT_FOUND.
+	notFoundResp := callRPC(OpManagedQueue, map[string]any{
+		"id":         "run-queue",
+		"action":     "delete",
+		"request_id": "never-existed",
+	})
+	if notFoundResp.OK || notFoundResp.Error == nil || notFoundResp.Error.Code != ErrNotFound {
+		t.Fatalf("delete unknown request_id = %+v, want %s", notFoundResp, ErrNotFound)
+	}
+
+	// 4. Clear cancels all remaining queued items.
+	clearResp := callRPC(OpManagedQueue, map[string]any{
+		"id":     "run-queue",
+		"action": "clear",
+	})
+	if !clearResp.OK {
+		t.Fatalf("queue clear failed: %+v", clearResp.Error)
+	}
+	var clearRes ManagedContinueResult
+	if err := json.Unmarshal(clearResp.Result, &clearRes); err != nil {
+		t.Fatal(err)
+	}
+	if clearRes.QueuedCount != 0 || len(clearRes.QueuedRequestIDs) != 0 {
+		t.Fatalf("after clear queued = %v (%d), want empty", clearRes.QueuedRequestIDs, clearRes.QueuedCount)
+	}
+
+	// 5. Reject mutations against ended and unknown runs with E_RUN_ENDED.
+	for _, runID := range []string{"run-ended", "run-unknown"} {
+		resp := callRPC(OpManagedQueue, map[string]any{
+			"id":     runID,
+			"action": "clear",
+		})
+		if resp.OK || resp.Error == nil || resp.Error.Code != ErrRunEnded {
+			t.Fatalf("queue clear on %s = %+v, want %s", runID, resp, ErrRunEnded)
+		}
+	}
 }

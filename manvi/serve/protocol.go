@@ -274,11 +274,13 @@ const (
 	OpScanGaps   = "work.scan.gaps"
 	OpScanGet    = "work.scan.get"
 	OpScanCancel = "work.scan.cancel"
-	// OpServeStatus, OpServeStopAll and OpServeTakeover belong to a server that
-	// outlives its host (`manvi serve --listen`): who it is and what it is
-	// running, an explicit stop of every managed job, and the one rule by which a
-	// second client replaces the first. See control.go and socket.go.
+	// OpServeStatus, OpServeState, OpServeStopAll and OpServeTakeover belong to
+	// a server that outlives its host (`manvi serve --listen`): who it is and
+	// what it is running, a unified runtime state snapshot, an explicit stop of
+	// every managed job, and the one rule by which a second client replaces the
+	// first. See control.go and socket.go.
 	OpServeStatus   = "serve.status"
+	OpServeState    = "serve.state"
 	OpServeStopAll  = "serve.stop_all"
 	OpServeTakeover = "serve.takeover"
 	// OpServeCancel cancels an in-flight or queued lane request by its wire id.

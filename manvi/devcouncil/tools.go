@@ -98,6 +98,11 @@ type Deps struct {
 	// via FORGE_ROUTE_STATE_FILE for forge-route, and local execution in
 	// exec_tools.go clamps build parallelism during elevated or severe pressure.
 	PressureSnapshot func() (PressureSnapshot, bool)
+	// RuntimeState supplies a unified read-only runtime snapshot (host
+	// pressure, Forge occupancy, lease contention, active runs, and blocking
+	// prompts) for devcouncil_runtime_state without performing synchronous SSH
+	// or network I/O. When nil, devcouncil_runtime_state fails closed.
+	RuntimeState func(ctx context.Context) (RuntimeStateSnapshot, error)
 	Store            *store.Client
 	Gate             *gate.Gate
 	// Root is the repository the tools read and write inside.
@@ -617,6 +622,16 @@ func (r *Registry) Tools() []tools.Tool {
 		},
 
 		// --- evidence ---
+		{
+			Schema: schema("devcouncil_runtime_state",
+				"Inspect unified runtime state: host resource pressure, cached Forge slot and queue occupancy, "+
+					"lease contention, active run queues, and blocking prompts. Read-only; performs no network or SSH I/O.",
+				`{"type":"object","properties":{},"additionalProperties":false}`),
+			ReadOnly:  true,
+			Group:     tools.GroupCore,
+			Handler:   r.runtimeState,
+			Batchable: true,
+		},
 		sharedTool(tools.Tool{
 			Schema: schema("devcouncil_get_diff",
 				"Show the working-tree changes for the current task, with the files each touches.",

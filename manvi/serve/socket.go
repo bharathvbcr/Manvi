@@ -396,6 +396,9 @@ func (s *SocketServer) OwnerID() string { return s.owner }
 // Status implements ServerControl for a controlling connection.
 func (s *SocketServer) Status(ctx context.Context) ServeStatusResult { return s.status(ctx, true) }
 
+// State implements ServerControl for a controlling connection.
+func (s *SocketServer) State(ctx context.Context) ServeStateResult { return s.state(ctx, true) }
+
 func (s *SocketServer) status(ctx context.Context, controller bool) ServeStatusResult {
 	s.mu.Lock()
 	hasCtrl := s.ctrl != nil
@@ -424,6 +427,59 @@ func (s *SocketServer) status(ctx context.Context, controller bool) ServeStatusR
 		ScheduledSessions: scheds,
 		PendingApprovals:  approvals,
 		IdleExitMS:        s.cfg.IdleExit.Milliseconds(),
+	}
+}
+
+func (s *SocketServer) state(ctx context.Context, controller bool) ServeStateResult {
+	now := time.Now()
+	st := s.status(ctx, controller)
+	var steward *HostResourceSteward
+	if s.server != nil && s.server.resourceSteward != nil {
+		steward = s.server.resourceSteward
+	} else if s.cfg.Managed != nil {
+		steward = s.cfg.Managed.ResourceSteward()
+	}
+	var hostRes HostResourceStatusResult
+	if steward != nil {
+		hostRes = steward.Status()
+	}
+	forgeSt, forgeEnabled := steward.ForgeStatusSnapshot(now)
+	forge := ServeForgeState{
+		Enabled:        forgeEnabled,
+		Available:      forgeSt.Available,
+		Tier:           forgeSt.Tier,
+		Reason:         forgeSt.Reason,
+		StaleOrMissing: forgeSt.StaleOrMissing,
+		SchemaError:    forgeSt.SchemaError,
+		SlotsInForce:   cloneForgeSlots(forgeSt.SlotsInForce),
+		QueueDepth:     forgeSt.QueueDepth,
+		Running:        forgeSt.Running,
+	}
+	if !forgeSt.FetchedAt.IsZero() {
+		forge.FetchedAt = forgeSt.FetchedAt.UTC().Format(time.RFC3339)
+	}
+	if !forgeSt.UpdatedAt.IsZero() {
+		forge.UpdatedAt = forgeSt.UpdatedAt.UTC().Format(time.RFC3339)
+	}
+	return ServeStateResult{
+		SchemaVersion:     ServeStateSchemaVersion,
+		Protocol:          st.Protocol,
+		CapturedAtUnixMS:  now.UTC().UnixMilli(),
+		OwnerID:           st.OwnerID,
+		ProcessID:         st.ProcessID,
+		Controller:        st.Controller,
+		HasController:     st.HasController,
+		ControllerState:   st.ControllerState,
+		WaitingClients:    st.WaitingClients,
+		IdleExitMS:        st.IdleExitMS,
+		HostResources:     hostRes,
+		Forge:             forge,
+		Jobs:              st.Jobs,
+		ArmedFollows:      st.ArmedFollows,
+		BlockedCheckouts:  st.BlockedCheckouts,
+		ScheduledSessions: st.ScheduledSessions,
+		PendingApprovals:  st.PendingApprovals,
+		LivePrompts:       s.cfg.Managed.LivePrompts(),
 	}
 }
 
@@ -906,6 +962,18 @@ func (s *SocketServer) serveWaiting(ctx context.Context, w *waiter, reader *bufi
 				}
 			}
 			if !s.replyResult(conn, req.ID, s.status(ctx, false)) {
+				return nil, nil
+			}
+		case OpServeState:
+			if len(req.Params) > 0 {
+				if err := validateWireParamsStructure(req.Params, false); err != nil {
+					if !s.reply(conn, Response{ID: req.ID, Error: badRequest("%s params: %v", req.Op, err)}) {
+						return nil, nil
+					}
+					continue
+				}
+			}
+			if !s.replyResult(conn, req.ID, s.state(ctx, false)) {
 				return nil, nil
 			}
 		case OpSessionScheduleList:
