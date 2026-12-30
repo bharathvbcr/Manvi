@@ -325,26 +325,37 @@ func forgeRouteEnvForWithPressure(dir string, hostBrokerActive bool, brokerSock 
 	return env
 }
 
+const (
+	forgeOffloadPriorityInteractive = "gate"
+	forgeOffloadPriorityBackground  = "adhoc"
+)
+
 // tryForgeOffload attempts to offload an eligible heavy build/test command via
 // forge-route after EvaluateCommand, EvaluateRedirectsOpsInRoot, and guardBegin
 // have already succeeded. It returns offloaded=false whenever forge-route is
 // unavailable, disabled, or requests local fallback (exit 78), so the caller
 // falls back cleanly to local contained execution.
 func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool) {
-	outText, exitCode, timedOut, runErr, offloaded, _ = r.tryForgeOffloadDetailed(ctx, command)
+	outText, exitCode, timedOut, runErr, offloaded, _ = r.tryForgeOffloadDetailed(ctx, command, forgeOffloadPriorityInteractive)
 	return outText, exitCode, timedOut, runErr, offloaded
 }
 
-// tryForgeOffloadDetailed is tryForgeOffload with a concise, sanitized
-// single-line fallbackReason populated whenever an attempted offload falls back
-// to local execution (forge-route launch failure or exit 78).
-func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool, fallbackReason string) {
+// tryForgeOffloadDetailed is tryForgeOffload with an explicit forge-route
+// priority ("gate" for interactive commands, "adhoc" for background
+// split-phase offloads) and a concise, sanitized single-line fallbackReason
+// populated whenever an attempted offload falls back to local execution
+// (forge-route launch failure or exit 78).
+func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command, priority string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool, fallbackReason string) {
 	if !looksOffloadableCommand(command) {
 		return "", 0, false, nil, false, ""
 	}
 	bin := r.resolveForgeRouteBin()
 	if bin == "" {
 		return "", 0, false, nil, false, ""
+	}
+	priority = strings.TrimSpace(priority)
+	if priority == "" {
+		priority = forgeOffloadPriorityInteractive
 	}
 	brokerSock := r.macLeaseBrokerSock()
 	if brokerSock != "" && validateMacLeaseSockPath(brokerSock, r.deps.Root) != nil {
@@ -357,7 +368,7 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) 
 		}
 	}
 	res := runProc(ctx, procSpec{
-		argv:         []string{bin, "--no-local-fallback", "--dir", r.deps.Root, "--shell", command},
+		argv:         []string{bin, "--no-local-fallback", "--priority", priority, "--dir", r.deps.Root, "--shell", command},
 		dir:          r.deps.Root,
 		env:          forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
 		stdoutLimit:  1024 * 1024,

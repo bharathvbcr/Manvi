@@ -843,3 +843,43 @@ func mustJSON(t *testing.T, v any) []byte {
 	}
 	return b
 }
+
+func TestForgeOffloadExplicitPriorityFlag(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	dir := t.TempDir()
+	fakeBin := filepath.Join(t.TempDir(), "forge-route")
+	script := "#!/usr/bin/env bash\nprintf 'argv: %s\\n' \"$*\"\nexit 0\n"
+	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	out, code, timedOut, runErr, offloaded, fb := reg.tryForgeOffloadDetailed(ctx, "go test ./...", forgeOffloadPriorityInteractive)
+	if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
+		t.Fatalf("interactive offload failed: offloaded=%v code=%d timedOut=%v err=%v fb=%q out=%q", offloaded, code, timedOut, runErr, fb, out)
+	}
+	if !strings.Contains(out, "--priority gate") {
+		t.Fatalf("interactive offload omitted explicit --priority gate: %q", out)
+	}
+
+	out, code, timedOut, runErr, offloaded, fb = reg.tryForgeOffloadDetailed(ctx, "go test ./...", forgeOffloadPriorityBackground)
+	if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
+		t.Fatalf("background offload failed: offloaded=%v code=%d timedOut=%v err=%v fb=%q out=%q", offloaded, code, timedOut, runErr, fb, out)
+	}
+	if !strings.Contains(out, "--priority adhoc") {
+		t.Fatalf("background offload omitted explicit --priority adhoc: %q", out)
+	}
+
+	out, code, timedOut, runErr, offloaded, fb = reg.tryForgeOffloadDetailed(ctx, "go test ./...", "")
+	if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
+		t.Fatalf("default priority offload failed: offloaded=%v code=%d timedOut=%v err=%v fb=%q out=%q", offloaded, code, timedOut, runErr, fb, out)
+	}
+	if !strings.Contains(out, "--priority gate") {
+		t.Fatalf("empty priority offload did not default to explicit --priority gate: %q", out)
+	}
+}

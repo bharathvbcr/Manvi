@@ -152,7 +152,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 			activeTimeout = split.timeout
 			offloaded = true
 		} else {
-			outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command)
+			outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command, forgeOffloadPriorityInteractive)
 		}
 	}
 	if !offloaded {
@@ -266,7 +266,7 @@ func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTime
 		)
 		if phase.Route == cmdclassify.RouteForge {
 			res.timeout = offloadTimeout
-			out, res.exitCode, res.timedOut, res.runErr, offloaded, fallback = r.tryForgeOffloadDetailed(offloadCtx, phase.Command)
+			out, res.exitCode, res.timedOut, res.runErr, offloaded, fallback = r.tryForgeOffloadDetailed(offloadCtx, phase.Command, forgeOffloadPriorityBackground)
 			if advisory.ForgeFallback == "" {
 				advisory.ForgeFallback = fallback
 			}
