@@ -536,12 +536,21 @@ func TestClaimContinuationAndQueuedDequeueObeyPressureAdmission(t *testing.T) {
 	}
 }
 
+func mustForgeStatusMap(t *testing.T, cache map[string]any) map[string]any {
+	t.Helper()
+	st, ok := cache["status"].(map[string]any)
+	if !ok {
+		t.Fatalf("healthyForgeCache status has type %T, want map[string]any", cache["status"])
+	}
+	return st
+}
+
 func TestReadCachedForgeStatusRefusesPausedDrainingAndCILeaseQueue(t *testing.T) {
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)
 
 	t.Run("paused refuses", func(t *testing.T) {
 		c := healthyForgeCache(now)
-		stMap := c["status"].(map[string]any)
+		stMap := mustForgeStatusMap(t, c)
 		stMap["paused"] = true
 		stMap["pause_reason"] = "operator maintenance"
 		p := writeForgeCacheFile(t, t.TempDir(), c)
@@ -553,7 +562,7 @@ func TestReadCachedForgeStatusRefusesPausedDrainingAndCILeaseQueue(t *testing.T)
 
 	t.Run("draining refuses", func(t *testing.T) {
 		c := healthyForgeCache(now)
-		stMap := c["status"].(map[string]any)
+		stMap := mustForgeStatusMap(t, c)
 		stMap["draining"] = true
 		stMap["drain_reason"] = "rebooting into Windows"
 		p := writeForgeCacheFile(t, t.TempDir(), c)
@@ -565,7 +574,7 @@ func TestReadCachedForgeStatusRefusesPausedDrainingAndCILeaseQueue(t *testing.T)
 
 	t.Run("combined queue plus lease_waiting refuses at maxQueue", func(t *testing.T) {
 		c := healthyForgeCache(now)
-		stMap := c["status"].(map[string]any)
+		stMap := mustForgeStatusMap(t, c)
 		stMap["queue"] = []any{
 			map[string]any{"id": "q1"},
 			map[string]any{"id": "q2"},
@@ -608,7 +617,7 @@ func TestManagedRunnerMemguardAdmissionRefusesPausedDrainingAndCISaturatedForge(
 	now := time.Now()
 	makeCache := func(mutate func(st map[string]any)) string {
 		c := healthyForgeCache(now)
-		mutate(c["status"].(map[string]any))
+		mutate(mustForgeStatusMap(t, c))
 		return writeForgeCacheFile(t, t.TempDir(), c)
 	}
 
