@@ -462,41 +462,12 @@ test("rust: cargo-audit missing is named", () => {
   assertNotAPass(run, "cargo-audit missing", { named: /cargo-audit is not installed/ });
 });
 
-// An ignore in audit.toml covers every version of the crate, so one that outlived
-// its reason would hide a version an update fixes. Each entry names its crate and
-// the first major version with a fix; reaching that major ends the exception.
-const AUDIT_EXCEPTIONS = { "RUSTSEC-2026-0724": { crate: "zbus", fixedMajor: 6 } };
-
-/** Why `id` may no longer be excepted for this Cargo.lock, or null while it may. */
-function staleException(lock, id) {
-  const known = AUDIT_EXCEPTIONS[id];
-  if (!known) return `${id} is not in AUDIT_EXCEPTIONS`;
-  const versions = lock
-    .split("[[package]]\n")
-    .filter((block) => block.startsWith(`name = "${known.crate}"\n`))
-    .map((block) => /^version = "([^"]+)"/m.exec(block)?.[1] ?? "");
-  if (versions.length === 0) return `${known.crate} is no longer in the lockfile`;
-  const fixable = versions.find((v) => !(Number.parseInt(v, 10) < known.fixedMajor));
-  return fixable === undefined ? null : `${known.crate} ${fixable} has a fixed release to update to`;
-}
-
-test("rust: every cargo audit exception is still needed, and only native/ has any", () => {
-  const root = path.join(HERE, "..");
-  assert.equal(existsSync(path.join(root, "crates/.cargo/audit.toml")), false, "crates/ has no exceptions");
-  const toml = readFileSync(path.join(root, "native/.cargo/audit.toml"), "utf8").replace(/#.*$/gm, "");
-  const lock = readFileSync(path.join(root, "native/Cargo.lock"), "utf8");
-  const ids = toml.match(/RUSTSEC-\d{4}-\d{4}/g) ?? [];
-  assert.deepEqual([...ids].sort(), Object.keys(AUDIT_EXCEPTIONS).sort());
-  for (const id of ids) assert.equal(staleException(lock, id), null, `remove ${id} from native/.cargo/audit.toml`);
-});
-
-test("rust: a cargo audit exception ends when its crate is gone or can be updated", () => {
-  const lock = (...versions) => versions.map((v) => `[[package]]\nname = "zbus"\nversion = "${v}"\n`).join("\n");
-  const id = "RUSTSEC-2026-0724";
-  assert.equal(staleException(lock("5.19.0"), id), null);
-  assert.match(staleException(lock(), id), /no longer in the lockfile/);
-  assert.match(staleException(lock("5.19.0", "6.8.0"), id), /zbus 6\.8\.0/);
-  assert.match(staleException(lock("5.19.0"), "RUSTSEC-2000-0001"), /not in AUDIT_EXCEPTIONS/);
+// An ignore in audit.toml covers every version of a crate, so one that outlived
+// its reason would hide a version an update fixes.
+test("rust: cargo audit has no exceptions", () => {
+  for (const workspace of ["crates", "native"]) {
+    assert.equal(existsSync(path.join(HERE, "..", workspace, ".cargo/audit.toml")), false, `${workspace}/ has an exception`);
+  }
 });
 
 test("bun audit: a failing audit fails and a missing bun is named", () => {

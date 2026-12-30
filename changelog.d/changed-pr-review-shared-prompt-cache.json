@@ -1,0 +1,5 @@
+{
+  "kind": "changed",
+  "consumers": ["waylode", "cli", "serve"],
+  "summary": "Pull request reviewers that run on the same Claude model now read one cached copy of the change instead of each paying for their own. The rubric, context and diff are sent first and are the same for every reviewer; which reviewer it is comes after them, behind an end marker the diff cannot forge. The first reviewer starts alone, and the others start at its first streamed token, or after 45 seconds. Reviews on a local model, or on a model that takes no cache point inside a message, are sent the prompt they were before. `budget` reports `cache_read_tokens` and `cache_write_tokens`. A pull request with no diff a reviewer can read, one that only deletes files or changes lockfiles or binaries, no longer calls a model: it is a deterministic review that asks for a person."
+}
