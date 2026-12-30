@@ -5,6 +5,7 @@ import (
 	"path"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // Class is the workload resource class for Forge offload and Mac local leases.
@@ -53,7 +54,9 @@ type Plan struct {
 }
 
 // secretVarRe matches secret environment variable references across any token.
-var secretVarRe = regexp.MustCompile(`(?i)\b(VERTEX_|GOOGLE_APPLICATION_CREDENTIALS|ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|AWS_SECRET|AWS_ACCESS_KEY|GH_TOKEN|GITHUB_TOKEN|FIREBASE_TOKEN|STRIPE_)\w*`)
+var secretVarRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)\b(VERTEX_|GOOGLE_APPLICATION_CREDENTIALS|ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|AWS_SECRET|AWS_ACCESS_KEY|GH_TOKEN|GITHUB_TOKEN|FIREBASE_TOKEN|STRIPE_)\w*`)
+})
 
 // localOnlyTools are macOS-only or credential-bound executables that must never
 // run on Forge. Checked only against each statement's executable token.
@@ -141,15 +144,15 @@ var compoundKeywords = map[string]struct{}{
 }
 
 // systemDirRe matches installed programs, which are not build output.
-var systemDirRe = regexp.MustCompile(`^/(usr|bin|opt|sbin|System)/`)
+var systemDirRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^/(usr|bin|opt|sbin|System)/`) })
 
 // shellStateRe matches the parameters a fresh shell would not have: the last
 // exit code, background PID and last argument.
-var shellStateRe = regexp.MustCompile(`\$(\{?[?!]|\{?_\b)`)
+var shellStateRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\$(\{?[?!]|\{?_\b)`) })
 
 // buildDirRe matches a word that names a build directory, whose contents are on
 // the machine that built them.
-var buildDirRe = regexp.MustCompile(`(^|[=/])(target|bin|build|dist|out)(/|$)`)
+var buildDirRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(^|[=/])(target|bin|build|dist|out)(/|$)`) })
 
 // gpuTools are GPU workload executables on the offload allowlist.
 var gpuTools = map[string]struct{}{
@@ -448,18 +451,18 @@ func classifyStatement(stmt Statement) stmtClassification {
 	}
 
 	for _, tok := range stmt.Tokens {
-		out.stateful = out.stateful || shellStateRe.MatchString(tok.Raw)
-		out.buildDir = out.buildDir || (tok.Kind == TokenWord && !systemDirRe.MatchString(tok.Value) && buildDirRe.MatchString(tok.Value))
+		out.stateful = out.stateful || shellStateRe().MatchString(tok.Raw)
+		out.buildDir = out.buildDir || (tok.Kind == TokenWord && !systemDirRe().MatchString(tok.Value) && buildDirRe().MatchString(tok.Value))
 	}
 
 	// 1. Inspect every token for secret environment variable references.
 	for _, tok := range stmt.Tokens {
-		if m := secretVarRe.FindString(tok.Raw); m != "" {
+		if m := secretVarRe().FindString(tok.Raw); m != "" {
 			out.hardLocalBlock = true
 			out.reason = "local-only tool or secret reference (" + strings.TrimSpace(m) + ")"
 			break
 		}
-		if m := secretVarRe.FindString(tok.Value); m != "" {
+		if m := secretVarRe().FindString(tok.Value); m != "" {
 			out.hardLocalBlock = true
 			out.reason = "local-only tool or secret reference (" + strings.TrimSpace(m) + ")"
 			break
@@ -646,7 +649,7 @@ func shellScript(execBase string, args []Token) (string, bool) {
 
 // credentialToolRe matches the tools that use the Mac's cloud credentials as part
 // of any name, such as firebase-tools@15 or scripts/ops/firebase-secrets.mjs.
-var credentialToolRe = regexp.MustCompile(`\b(gcloud|firebase)\b`)
+var credentialToolRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\b(gcloud|firebase)\b`) })
 
 // mentionedLocalTool finds a local-only tool or a mutating git command named as a
 // whole word anywhere in the statement: behind a wrapper, in a script passed to
@@ -658,7 +661,7 @@ func mentionedLocalTool(toks []Token) string {
 		if t.Kind != TokenWord {
 			continue
 		}
-		if m := credentialToolRe.FindString(t.Value); m != "" {
+		if m := credentialToolRe().FindString(t.Value); m != "" {
 			return m
 		}
 		for _, w := range strings.FieldsFunc(t.Value, func(r rune) bool { return strings.ContainsRune(" \t\r\n;&|()<>{}`'\"=$,", r) }) {
@@ -683,7 +686,9 @@ func mentionedLocalTool(toks []Token) string {
 }
 
 // macPathRe matches paths that exist only on the Mac.
-var macPathRe = regexp.MustCompile(`(^|[=:,\s"'])(~/|/(Users|Applications|Library|Volumes|private|opt/homebrew)/)`)
+var macPathRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(^|[=:,\s"'])(~/|/(Users|Applications|Library|Volumes|private|opt/homebrew)/)`)
+})
 
 // missingOnForge names what the statement needs and a forge job does not have: a
 // Python environment (there is no python or pytest there, and the repository's
@@ -695,7 +700,7 @@ func missingOnForge(execBase string, toks []Token) string {
 		return "the Python environment for " + execBase
 	}
 	for _, t := range toks {
-		if t.Kind == TokenWord && macPathRe.MatchString(t.Value) {
+		if t.Kind == TokenWord && macPathRe().MatchString(t.Value) {
 			return "a path on this Mac (" + t.Value + ")"
 		}
 	}
