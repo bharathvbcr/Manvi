@@ -524,7 +524,7 @@ func runAffectedTestsGateWithBaseline(ctx context.Context, root, baseRef string,
 				} else {
 					baseWT = wtDir
 					baseCleanup = func() {
-						_, _ = scanGit(context.Background(), root, "worktree", "remove", "--force", wtDir)
+						_, _ = scanGit(context.WithoutCancel(ctx), root, "worktree", "remove", "--force", wtDir)
 						_ = os.RemoveAll(wtParent)
 					}
 				}

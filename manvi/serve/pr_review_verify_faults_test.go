@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +20,9 @@ import (
 )
 
 func TestResolveVerifyExecutablePreservesSymlinkNameAndRejectsCheckout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script and symlink test")
+	}
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -422,7 +426,7 @@ func TestAffectedTestsGateCleanTreeBaselinePreflight(t *testing.T) {
 		}
 		baseRunner := func(_ context.Context, dir string, _ []string, _ time.Duration) PRVerifyCmdResult {
 			sawBaseDir = dir
-			raw, err := os.ReadFile(filepath.Join(dir, "a.go"))
+			raw, err := os.ReadFile(filepath.Join(dir, "a.go")) //nolint:gosec // G304: test fixture inside temporary baseline worktree
 			if err != nil || !strings.Contains(string(raw), "const V = 1") {
 				t.Errorf("expected baseline worktree at BaseSHA with V=1, got %q err=%v", string(raw), err)
 			}
