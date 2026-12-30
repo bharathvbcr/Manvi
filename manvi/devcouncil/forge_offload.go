@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry"
+	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
 )
 
 // forgeRouteFallbackCode matches forge-route's ExitLocalFallback (78):
@@ -87,12 +88,9 @@ var forgeRouteEnvAllowlist = []string{
 	"CLAUDE_CONFIG_DIR",
 }
 
-var offloadCandidateRe = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile(`(\bgo\s+test\b|\bcargo\s+(test|clippy)\b|(^|[\s;&|(/])verify\.sh(\s|$|[;&|])|\bci[-_:]local\b)`)
-})
-
 func looksOffloadableCommand(command string) bool {
-	return offloadCandidateRe().MatchString(command)
+	plan := cmdclassify.Split(command, nil)
+	return plan.Route == cmdclassify.RouteForge || plan.Route == cmdclassify.RouteSplit
 }
 
 // forgeOffloadEnabled reports whether the operator opted in to forge-route

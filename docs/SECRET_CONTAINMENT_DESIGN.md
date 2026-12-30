@@ -37,30 +37,42 @@ a containment of it.
   (Session-level scrubbers redact the operator's own credential values from
   transcripts; they do not know the repository's secret files.)
 
-## Redaction: PR review egress (current)
+## Redaction: off-loopback model egress (current)
 
 The contract this section asked for now exists and the pinned DevCouncil
 module carries it: a `dcredact` binary and the Go package
 `devcouncil/dc/redact`, whose `Scrubber` runs the binary when one is found and
-DevCouncil's own pattern table otherwise. Manvi uses it in one place so far,
-`work.review.pr` (`manvi serve`):
+DevCouncil's own pattern table otherwise. Manvi uses `llm/redact.Provider` across
+three `manvi serve` surfaces (`manvi/serve/egress.go`, `manvi/serve/pr_review.go`):
 
-- Every request a review sends, to a reviewer or to auto-fix, passes
-  `llm/redact.Provider`. It runs the operator's credential scrubber, then the
+- **`work.review.pr` (reviewers, triage, and auto-fix):** Every request passes
+  `llm/redact.Provider`, which runs the operator's credential scrubber, then the
   DevCouncil scrubber, on the system prompt and every text block, and fails
   closed: an unarmed credential scrubber or a scrubber error stops the request
   before the budget ledger reserves for it or anything is sent.
+- **`work.verify.task` (verification critic) and automatic `work.tasks.suggest`:**
+  For any model not proven to be on loopback, every request goes through
+  `redact.Provider` with `dcredact` **required** (`requireBinary: true`); without
+  it nothing is sent, verification records as degraded, and automatic suggestions
+  pause and say why. Tasks holding credential-shaped fields are not sent as
+  automatic suggestions (the reason names the field and match kind). Secret-named
+  files are excluded from the diff shown to verification on every model, and
+  that verification is degraded and names them. Models on loopback need nothing.
+- **JSON-escape inspection:** Checking text behind JSON escapes now applies
+  unconditionally on every request that goes through `redact.Provider`, pull
+  request review and triage included.
 - `MANVI_REDACT_BINARY` names the binary (default: `dcredact` on `PATH`). A
-  binary inside the checkout under review is refused. With none found, the
-  pattern table runs alone, and the review result says which ran
-  (`redaction`: `dcredact` or `builtin`).
+  binary inside the checkout under review or verification (or, for suggestions,
+  inside the project Manvi started in) is refused. On `work.review.pr` with none
+  found on a loopback provider, the pattern table runs alone, and the review
+  result says which ran (`redaction`: `dcredact` or `builtin`).
 - Reviewers quote what they were sent, so findings are placed against the
   redacted diff when the raw one does not hold their quote. A file where
   redaction joined lines (a private key block) is left out of that fallback,
   and a finding there stays unanchored.
 
 Command output from the agent's own tools is still not redacted; what follows
-is why, and it still holds for that path.
+is why, and it still holds for that path. A pattern search does not find everything.
 
 ## Redaction: no callable contract (verified, before dcredact)
 
@@ -219,9 +231,16 @@ The card says "refused there". That is true of the command, not of the setting:
   `secrets` at `manvi doctor` / config-set time on a host with no launcher, so
   the refusal is not discovered mid-task.
 
-### Linux: design (not implemented)
+### Linux: original design notes (superseded by `manvi/sandbox/`)
 
-Two candidate facilities. Both are **designs only**; nothing below runs.
+> **Update:** Linux workspace containment is now implemented in `manvi/sandbox/`
+> using bubblewrap (`bwrap`) with a Landlock + seccomp-bpf fallback for
+> non-root users (`ErrLandlockAsRoot` in `manvi/sandbox/landlock.go` refuses
+> Landlock when running as root, because Landlock does not restrict `chmod` or
+> signals; bubblewrap remains available as root). The original 2026-11-22 design
+> notes are preserved below.
+
+Two candidate facilities. Both were **designs only** when written on 2026-11-22:
 
 **Landlock** (https://docs.kernel.org/userspace-api/landlock.html)
 
@@ -279,7 +298,7 @@ Two candidate facilities. Both are **designs only**; nothing below runs.
   `seatbeltProfile` at `containArgv` (`containment.go:72-86`), reusing
   `findSecretDenials` unchanged. The raw syscalls need constants from
   `golang.org/x/sys/unix`, which is already a direct requirement
-  (`manvi/go.mod:11`, `golang.org/x/sys v0.50.0`, no `// indirect`), so no new
+  (`manvi/go.mod`, `golang.org/x/sys v0.51.0`, no `// indirect`), so no new
   dependency is needed. In that version's source, `unix/zerrors_linux.go` and
   `unix/zsysnum_linux_amd64.go` match Landlock names (`rg -c` on
   `LANDLOCK_CREATE_RULESET_VERSION|SYS_LANDLOCK_RESTRICT_SELF|LANDLOCK_ACCESS_FS_REFER`:

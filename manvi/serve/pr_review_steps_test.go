@@ -30,7 +30,7 @@ type fitCase struct {
 	scope   prDiffScope
 	pctx    prContextView
 	metered *budget.Provider
-	prompt  prReviewPrompt
+	request prReviewRequester
 }
 
 func newFitCase(t *testing.T) *fitCase {
@@ -54,8 +54,8 @@ func newFitCase(t *testing.T) *fitCase {
 			skeletons: []prSkeleton{{path: "big.go", lines: []string{strings.Repeat("function big.go::Handle ", 300)}}},
 		},
 		metered: &budget.Provider{Inner: bedrock.New(bedrock.Config{Region: "us-east-1"}, nil)},
-		prompt: func(p PRReviewPersona, s prDiffScope, c prContextView, steps prReviewerSteps) string {
-			return buildIsolatedPersonaPromptWithVerification(p, prResolvedRubric{}, PRReviewParams{}, s, prgate.Report{}, PRReviewCoverage{}, verification, c, "") + steps.promptNote()
+		request: func(p PRReviewPersona, s prDiffScope, c prContextView, steps prReviewerSteps) llm.Request {
+			return prReviewRequest(p, prPersonaLine(p)+buildPRReviewMaterial(prResolvedRubric{}, PRReviewParams{}, s, prgate.Report{}, PRReviewCoverage{}, verification, c, "")+steps.promptNote())
 		},
 	}
 }
@@ -75,7 +75,7 @@ func (f *fitCase) cost(t *testing.T, personas []PRReviewPersona, s prDiffScope, 
 	t.Helper()
 	var most int64
 	for _, p := range personas {
-		n, err := f.metered.Estimate(prReviewRequest(p, f.prompt(p, s, c, steps)))
+		n, err := f.metered.Estimate(f.request(p, s, c, steps))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -109,7 +109,7 @@ func (f *fitCase) fit(t *testing.T, ceiling int64, asked int) (fitted, *Error) {
 	}
 	personas, allowances := fitPersonas()
 	mod := &PRReviewModule{}
-	s, c, steps, fitErr := mod.fitPRReviewToBudget(t.Context(), ledger, f.metered, ceiling, newPRReviewerSteps(asked), personas, allowances, f.prompt, f.scope, f.pctx)
+	s, c, steps, fitErr := mod.fitPRReviewToBudget(t.Context(), ledger, f.metered, ceiling, newPRReviewerSteps(asked), personas, allowances, f.request, f.scope, f.pctx)
 	return fitted{s, c, steps, personas}, fitErr
 }
 
@@ -178,15 +178,15 @@ func TestAContextWindowFitKeepsTheStepsAndCountsTheVerificationSection(t *testin
 		personas[i].MaxTokens = outputFloor(personas[i].MaxTokens)
 		allowances[i].Requested = true
 	}
-	whole := prReviewRequest(personas[0], f.prompt(personas[0], f.scope, f.pctx, steps))
+	whole := f.request(personas[0], f.scope, f.pctx, steps)
 	window := prReviewPromptTokens(whole) + int64(whole.MaxTokens) - 1 // one token short of the whole prompt
 	mod := &PRReviewModule{}
-	s, c, fitErr := mod.fitPRReviewToWindowMap(map[string]int64{bedrock.DefaultModel: window}, steps, personas, allowances, f.prompt, f.scope, f.pctx)
+	s, c, fitErr := mod.fitPRReviewToWindowMap(map[string]int64{bedrock.DefaultModel: window}, steps, personas, allowances, f.request, f.scope, f.pctx)
 	if fitErr != nil {
 		t.Fatalf("refused: %+v", fitErr)
 	}
 	for _, p := range personas {
-		req := prReviewRequest(p, f.prompt(p, s, c, steps))
+		req := f.request(p, s, c, steps)
 		if n := prReviewPromptTokens(req) + int64(req.MaxTokens); n > window {
 			t.Errorf("%s: the request needs %d tokens of a %d-token window", p.ID, n, window)
 		}
@@ -358,6 +358,31 @@ func TestLoweredStepsBindTheReviewerAndAreRecorded(t *testing.T) {
 	for _, p := range prompts {
 		if !strings.Contains(p, "at most 3 replies in total") || !strings.HasPrefix(p, "Persona: ") {
 			t.Errorf("a reviewer was not told its limit:\n%s", p)
+		}
+	}
+}
+
+// Room for lookups is not worth a line of the diff, or the review.
+func TestPRWindowFitGivesUpLookupsBeforeTheDiff(t *testing.T) {
+	kept := func(window int64, reserve bool) int {
+		f := newFitCase(t)
+		request := func(p PRReviewPersona, s prDiffScope, c prContextView, steps prReviewerSteps) llm.Request {
+			r := f.request(p, s, c, steps)
+			if reserve {
+				r.Tools = []llm.ToolSchema{{Name: "t"}}
+			}
+			return r
+		}
+		personas, allowances := fitPersonas()
+		s, _, err := (&PRReviewModule{}).fitPRReviewToWindowMap(map[string]int64{bedrock.DefaultModel: window}, newPRReviewerSteps(1), personas, allowances, request, f.scope, f.pctx)
+		if err != nil {
+			return -1
+		}
+		return len(s.DiffText)
+	}
+	for _, window := range []int64{20500, 24000, 27000, 32000, 36000} {
+		if with, without := kept(window, true), kept(window, false); with < without-prReviewFitStep {
+			t.Errorf("window %d: %d bytes of diff with tools, %d without", window, with, without)
 		}
 	}
 }

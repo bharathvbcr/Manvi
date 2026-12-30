@@ -1117,7 +1117,7 @@
         <p class="plane-desc">The <code>manvi</code> binary. Static on Linux (musl); macOS and Linux release builds link exactly one Rust archive, the Gusset umbrella archive (for <code>manvi gusset-check</code>; Go's <code>fnmatch</code> runs all policy pattern matching). Beyond the standard library, the Go module takes only the allowlisted direct dependencies declared in <code>manvi/go.mod</code>.</p>
         <ul class="component-list">
           <li><span class="pkg">manvi/agent</span> <span class="role">Turn/step state machine</span></li>
-          <li><span class="pkg">manvi/llm</span> <span class="role">Anthropic, Gemini, xAI, local models</span></li>
+          <li><span class="pkg">manvi/llm</span> <span class="role">Anthropic, Bedrock, Gemini, Labs proxy, xAI, local models</span></li>
           <li><span class="pkg">DevCouncil go_orchestrator/gate + policy</span> <span class="role">Write &amp; command policy ladders</span></li>
           <li><span class="pkg">DevCouncil go_orchestrator/grants</span> <span class="role">Human &amp; agent override ledger</span></li>
           <li><span class="pkg">manvi/tools</span> <span class="role">Guarded native tool pipeline</span></li>
@@ -1137,6 +1137,7 @@
           <li><span class="pkg">dcgrep</span> <span class="role">Ignore-aware search (ripgrep engine)</span></li>
           <li><span class="pkg">devmap</span> <span class="role">AST code graph &amp; adjacency</span></li>
           <li><span class="pkg">dc-glob</span> <span class="role">CPython-fnmatch glob engine (library)</span></li>
+          <li><span class="pkg">dc-evidence / dc-proc / dc-redact / dc-parse-repair</span> <span class="role">Additional symlinked workspace crates</span></li>
         </ul>
       </div>
     </div>
@@ -1420,7 +1421,7 @@
         <span class="tag">Go module</span><h3>8 direct dependencies</h3><p><code>manvi/go.mod</code> (<code>go 1.27.0</code>) declares <code>awnumar/memguard</code> (seals credentials at rest), <code>bharathvbcr/DevCouncil/backend/go_orchestrator</code> (pinned DevCouncil Go packages), <code>bharathvbcr/Manvi/hosttelemetry</code> (this repository's host telemetry module (admission gating)), <code>bharathvbcr/gusset</code> (cgo-only archive for <code>manvi gusset-check</code>), <code>quasilyte/go-ruleguard/dsl</code> (lint-only ruleguard DSL), <code>golang.org/x/sys</code> (OS/syscall helpers), <code>modernc.org/sqlite</code> (pure-Go SQLite WAL session store), <code>mvdan.cc/sh/v3</code> (POSIX/Bash shell AST parser for command policy guards) — all enforced by <code>verify.sh</code>'s <code>allowed_nocgo</code>/<code>allowed_cgo</code> allowlists. Everything else is the Go standard library.</p>
         <!-- END GENERATED: visual-guide-go-dependencies -->
       </div>
-      <div class="card"><span class="tag">Rust crates</span><h3>Two external families</h3><p><code>rusqlite</code> (bundled) for the store, and ripgrep's engine crates for <code>dc-grep</code>. <code>dc-glob</code> and <code>dc-verify</code> have no external dependencies, and <code>cargo audit</code> runs on every gate.</p></div>
+      <div class="card"><span class="tag">Rust crates</span><h3>Workspace dependencies</h3><p><code>rusqlite</code> (bundled) in <code>dc-store</code>, ripgrep's engine crates in <code>dc-grep</code>, <code>tree-sitter</code> grammars in <code>dc-verify</code>, <code>sha2</code> in <code>dc-evidence</code>, and <code>libc</code> in <code>dc-proc</code>. <code>dc-glob</code> has no external dependencies, and <code>cargo audit</code> runs on every gate (<code>native/.cargo/audit.toml</code> carries one scoped exception for <code>RUSTSEC-2026-0724</code>).</p></div>
       <div class="card"><span class="tag">Docs tooling</span><h3>Dev-time only</h3><p>Mermaid diagrams are parsed with the real grammar on node, provisioned by bun from <code>bun.lock</code>, and <code>bun audit</code> checks the lockfile. Nothing here reaches the <code>manvi</code> binary.</p></div>
     </div>
 
@@ -1543,7 +1544,7 @@ const COMPONENTS = [
     reach: 'In-process Go. Talks to the provider seam, tool registry and session log through typed interfaces.',
     fail: 'A listener error closes the turn as degraded; it is never reported as a pass.' },
   { group: GO, kind: 'go', lang: 'Go', name: 'manvi/llm',
-    owns: 'One normalized interface over Anthropic, Gemini, xAI Grok and local models, including replay state so a turn can resume deterministically and KV prefix caches survive on local servers.',
+    owns: 'One normalized interface over Anthropic, Amazon Bedrock, Google Gemini, Waylode Labs proxy, xAI Grok and local models, including replay state so a turn can resume deterministically and KV prefix caches survive on local servers.',
     reach: 'In-process HTTP/SSE clients on the standard library.',
     fail: 'Local-model wire quirks (Hermes and Qwen3 XML tool calls, think tags, truncation) are recovered at the wire level.' },
   { group: GO, kind: 'go', lang: 'Go (DevCouncil module)', name: 'gate + policy',

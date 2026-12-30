@@ -3,6 +3,7 @@ package export
 import (
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // shape is part of a drawn character, in a cellW by cellH box. A zero Width
@@ -15,8 +16,9 @@ type shape struct {
 
 // boxArms describes U+250C to U+254B and the other joinable box characters as
 // the weight of their up, right, down and left arms: 0 none, 1 light, 2 heavy,
-// 3 double.
-var boxArms = func() map[rune]string {
+// 3 double. It is built on first use: every manvi command would pay for it at
+// start, and only a demo export draws.
+var boxArms = sync.OnceValue(func() map[rune]string {
 	m := map[rune]string{0x2500: "0101", 0x2501: "0202", 0x2502: "1010", 0x2503: "2020"}
 	add := func(first rune, arms string) {
 		for i, a := range strings.Fields(arms) {
@@ -31,7 +33,7 @@ var boxArms = func() map[rune]string {
 		1310 3130 3330 1013 3031 3033 0313 0131 0333 1303 3101 3303 1313 3131 3333`)
 	add(0x2574, `0001 1000 0100 0010 0002 2000 0200 0020 0201 1020 0102 2010`)
 	return m
-}()
+})
 
 // dashed maps the dashed lines to their dash count and weight.
 var dashed = map[rune]struct {
@@ -75,7 +77,7 @@ func shapesFor(r rune) ([]shape, bool) {
 	if d, ok := curves[r]; ok {
 		return []shape{{D: d, Width: light}}, true
 	}
-	if a, ok := boxArms[r]; ok {
+	if a, ok := boxArms()[r]; ok {
 		return []shape{{D: armPath(a)}}, true
 	}
 	if d, ok := dashed[r]; ok {
