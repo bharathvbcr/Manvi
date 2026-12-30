@@ -46,6 +46,14 @@ const (
 	// QueryRepoMap builds a token-budgeted PageRank-ranked whole-repository
 	// symbol map, optionally boosted by focus paths (Targets).
 	QueryRepoMap devmap.QueryKind = "repo_map"
+	// QueryNeighbors is direct callers and callees of up to 16 symbols in one
+	// answer. It is for callers inside Manvi and always runs the CLI: the
+	// warm server's answer is bounded at 64 KiB, which one much-used symbol
+	// exceeds. It is not in extendedKinds, which is what agents are offered.
+	QueryNeighbors devmap.QueryKind = "neighbors"
+	// QueryDiffCheck is every caller of the declarations a range changed or
+	// removed. Like QueryNeighbors it is for callers inside Manvi, and CLI only.
+	QueryDiffCheck devmap.QueryKind = "diff_check"
 
 	DefaultMaxOutputBytes  = 1 << 20
 	DefaultMaxStderrBytes  = 32 << 10
@@ -56,6 +64,7 @@ const (
 	DefaultMaxBudget       = 100000
 	DefaultMaxLimit        = 500
 	DefaultMaxTargets      = 64
+	MaxNeighborTargets     = 16
 	procWaitDelay          = 5 * time.Second
 )
 
@@ -237,6 +246,14 @@ func Validate(in Query, bounds Bounds) (Query, error) {
 		if q.File == "" {
 			q.File = q.Query
 		}
+	case QueryNeighbors:
+		if len(q.Targets) == 0 || len(q.Targets) > MaxNeighborTargets || q.Depth < 1 || q.Budget < 1 {
+			return Query{}, fmt.Errorf("neighbors requires 1..%d targets, a depth and a budget", MaxNeighborTargets)
+		}
+	case QueryDiffCheck:
+		if q.Since == "" {
+			return Query{}, errors.New("diff_check requires since")
+		}
 	case QueryRepoMap:
 		// Optional budget, targets (focus_paths), and min_confidence; no required args.
 	case QuerySkeleton:
@@ -309,7 +326,16 @@ func Args(root string, q Query) []string {
 		if q.Depth > 0 {
 			args = append(args, "--depth", strconv.Itoa(q.Depth))
 		}
-		return args
+		// devmap cuts an answer at 256 KiB unless told what its reader holds.
+		return append(args, "--max-json-bytes="+strconv.Itoa(DefaultMaxOutputBytes-1))
+	case QueryNeighbors:
+		args := append([]string{"neighbors"}, base...)
+		args = append(args, "--budget", strconv.Itoa(q.Budget), "--depth", strconv.Itoa(q.Depth),
+			"--max-json-bytes="+strconv.Itoa(DefaultMaxOutputBytes-1), "--")
+		return append(args, q.Targets...)
+	case QueryDiffCheck:
+		args := append([]string{"diff-check"}, base...)
+		return append(args, "--since="+q.Since, "--max-json-bytes="+strconv.Itoa(DefaultMaxOutputBytes-1))
 	case QuerySuspects:
 		args := append([]string{"suspects"}, base...)
 		args = append(args, "--since", q.Since)
@@ -721,6 +747,11 @@ func shouldFallbackToExtendedCLI(kind devmap.QueryKind, err error) bool {
 		return false
 	}
 	msg := err.Error()
+	// The warm server refuses a blast over 64 KiB, which a change of some fifty
+	// kilobytes already is. The CLI has no such bound.
+	if kind == QueryBlast && strings.Contains(msg, " byte budget") {
+		return true
+	}
 	if strings.Contains(msg, "index changed during") ||
 		strings.Contains(msg, "host contract") ||
 		IsIndexNotReady(err) ||

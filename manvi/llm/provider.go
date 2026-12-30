@@ -107,6 +107,19 @@ type Request struct {
 	// control ignores it; the loop refuses a call outside the offered set
 	// either way.
 	NoToolCalls bool `json:"no_tool_calls,omitempty"`
+	// CachePrefixBlocks is how many leading content blocks of the first message
+	// other requests send unchanged, so a prompt cache entry should end there as
+	// well as at the end of the request. It is for a fan-out: several requests
+	// over one long shared input that differ only after it. Zero means none. An
+	// adapter whose provider takes no explicit cache point ignores it; it changes
+	// what is billed, never what the model reads. Excluded from neutral JSON.
+	CachePrefixBlocks int `json:"-"`
+	// OneShot says no later request will resend this prompt, so an adapter that
+	// would pay to write it to a prompt cache need not. Only the caller knows:
+	// the first turn of a chat with no tools looks the same on the wire. It
+	// changes what is billed, never what the model reads. Excluded from neutral
+	// JSON.
+	OneShot bool `json:"-"`
 	// ResponseFormat optionally constrains the model's output format (such as
 	// JSON Schema structured outputs). Adapters that do not support it ignore
 	// it; callers must still parse and validate the returned text.
