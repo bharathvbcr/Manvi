@@ -128,45 +128,19 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	}()
 
 	const localExecTimeout = 5 * time.Minute
-	activeTimeout := localExecTimeout
-	start := time.Now()
-	var (
-		outText   string
-		exitCode  int
-		timedOut  bool
-		runErr    error
-		offloaded bool
-		advisory  execAdvisory
-	)
-	var leaseNotes []string
-	if offloadTimeout > 0 {
-		offloadCtx, offloadCancel := context.WithTimeout(ctx, offloadTimeout)
-		defer offloadCancel()
-		activeTimeout = offloadTimeout
-		if plan := cmdclassify.Split(args.Command, nil); plan.Route == cmdclassify.RouteSplit {
-			split := r.execSplitCommand(ctx, offloadCtx, offloadTimeout, localExecTimeout, plan.Phases, &advisory, &leaseNotes)
-			if split.refused != nil {
-				return *split.refused
-			}
-			outText, exitCode, timedOut, runErr = split.out, split.exitCode, split.timedOut, split.runErr
-			activeTimeout = split.timeout
-			offloaded = true
-		} else {
-			outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command)
-		}
+	var advisory execAdvisory
+	execRes := r.runUnifiedCommand(ctx, args.Command, unifiedExecOpts{
+		leasePriority:  "adhoc",
+		leaseHolder:    "manvi:exec",
+		localTimeout:   localExecTimeout,
+		offloadTimeout: offloadTimeout,
+		advisory:       &advisory,
+	})
+	if execRes.refused != nil {
+		return *execRes.refused
 	}
-	if !offloaded {
-		activeTimeout = localExecTimeout
-		start = time.Now()
-		local := r.execLocalPhase(ctx, args.Command, localExecTimeout, &advisory, &leaseNotes)
-		if local.refused != nil {
-			return *local.refused
-		}
-		outText, exitCode, timedOut, runErr = local.out, local.exitCode, local.timedOut, local.runErr
-	}
-	elapsed := time.Since(start)
 
-	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed, activeTimeout)
+	res := r.commandResult(args.Command, decision, execRes.out, execRes.exitCode, execRes.timedOut, execRes.runErr, execRes.elapsed, execRes.timeout)
 	// After the command however it ended, including a timeout or a failure.
 	guardFinished = true
 	violation, between := r.guardFinish(ctx, run, args.Command)
@@ -191,26 +165,113 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		}
 	}
 	res.Degraded = append(res.Degraded, advisory.degradedEntries()...)
-	res.Degraded = append(res.Degraded, leaseNotes...)
+	res.Degraded = append(res.Degraded, execRes.leaseNotes...)
 	res.Degraded = append(res.Degraded, run.notes...)
 	return res
 }
 
-func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout time.Duration, advisory *execAdvisory, leaseNotes *[]string) phaseOutcome {
+// unifiedExecOpts parameterizes the shared offload-then-local command runner
+// used by both execCommand and runVerifyCommand.
+type unifiedExecOpts struct {
+	leasePriority  string
+	leaseHolder    string
+	localTimeout   time.Duration
+	offloadTimeout time.Duration
+	advisory       *execAdvisory
+}
+
+// unifiedExecResult is the outcome of runUnifiedCommand.
+type unifiedExecResult struct {
+	out        string
+	exitCode   int
+	timedOut   bool
+	timeout    time.Duration
+	runErr     error
+	elapsed    time.Duration
+	refused    *tools.Result
+	leaseNotes []string
+	clampNote  string
+}
+
+// runUnifiedCommand runs command through the shared offload, RouteSplit, and
+// local MacBroker-leased containment pipeline. Callers validate
+// forgeOffloadTimeout beforehand when they need to fail before side effects
+// (such as execCommand's guardBegin).
+func (r *Registry) runUnifiedCommand(ctx context.Context, command string, opts unifiedExecOpts) unifiedExecResult {
+	activeTimeout := opts.localTimeout
+	start := time.Now()
+	var (
+		outText   string
+		exitCode  int
+		timedOut  bool
+		runErr    error
+		offloaded bool
+		refused   *tools.Result
+		leaseNotes []string
+		clampNote  string
+	)
+	if opts.offloadTimeout > 0 {
+		offloadCtx, offloadCancel := context.WithTimeout(ctx, opts.offloadTimeout)
+		defer offloadCancel()
+		activeTimeout = opts.offloadTimeout
+		if plan := cmdclassify.Split(command, nil); plan.Route == cmdclassify.RouteSplit {
+			split := r.execSplitCommandWithOpts(ctx, offloadCtx, plan.Phases, opts, &leaseNotes, &clampNote)
+			if split.refused != nil {
+				return unifiedExecResult{
+					refused:    split.refused,
+					leaseNotes: leaseNotes,
+					clampNote:  clampNote,
+				}
+			}
+			outText, exitCode, timedOut, runErr = split.out, split.exitCode, split.timedOut, split.runErr
+			activeTimeout = split.timeout
+			offloaded = true
+		} else {
+			var fallback string
+			outText, exitCode, timedOut, runErr, offloaded, fallback = r.tryForgeOffloadDetailed(offloadCtx, command)
+			if opts.advisory != nil && fallback != "" {
+				opts.advisory.ForgeFallback = fallback
+			}
+		}
+	}
+	if !offloaded {
+		activeTimeout = opts.localTimeout
+		start = time.Now()
+		local := r.execLocalPhaseWithOpts(ctx, command, opts, &leaseNotes, &clampNote)
+		if local.refused != nil {
+			refused = local.refused
+		} else {
+			outText, exitCode, timedOut, runErr = local.out, local.exitCode, local.timedOut, local.runErr
+		}
+	}
+	return unifiedExecResult{
+		out:        outText,
+		exitCode:   exitCode,
+		timedOut:   timedOut,
+		timeout:    activeTimeout,
+		runErr:     runErr,
+		elapsed:    time.Since(start),
+		refused:    refused,
+		leaseNotes: leaseNotes,
+		clampNote:  clampNote,
+	}
+}
+
+func (r *Registry) execLocalPhaseWithOpts(ctx context.Context, command string, opts unifiedExecOpts, leaseNotes *[]string, clampNote *string) phaseOutcome {
 	// Acquire a PID-bound Mac host build lease outside containedShellArgv
 	// (never inside the Seatbelt/bwrap sandbox) using its own capped wait
-	// independent of the 5-minute command execution timeout.
-	releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "adhoc", "manvi:exec")
+	// independent of the command execution timeout.
+	releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, opts.leasePriority, opts.leaseHolder)
 	if leaseErr != nil {
 		refused := tools.Errorf("acquiring Mac build lease: %v", leaseErr)
 		return phaseOutcome{refused: &refused}
 	}
-	if leaseNote != "" {
+	if leaseNote != "" && leaseNotes != nil {
 		*leaseNotes = append(*leaseNotes, leaseNote)
 	}
 	defer releaseLease()
 
-	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	cmdCtx, cancel := context.WithTimeout(ctx, opts.localTimeout)
 	defer cancel()
 
 	// Containment is built after the gate and before anything runs, and an
@@ -223,10 +284,15 @@ func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout t
 	defer func() { _ = wrapped.Close() }()
 
 	env, clamp := r.localExecEnvDetailedFor(r.deps.Root, leaseAcquired)
-	advisory.applyClamp(clamp)
+	if opts.advisory != nil {
+		opts.advisory.applyClamp(clamp)
+	}
+	if clamp.Note != "" && clampNote != nil {
+		*clampNote = clamp.Note
+	}
 
 	outText, exitCode, timedOut, runErr := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
-	return phaseOutcome{out: outText, exitCode: exitCode, timedOut: timedOut, timeout: timeout, runErr: runErr}
+	return phaseOutcome{out: outText, exitCode: exitCode, timedOut: timedOut, timeout: opts.localTimeout, runErr: runErr}
 }
 
 // phaseOutcome is the result of one phase, or of a command run as phases: then
@@ -244,6 +310,16 @@ type phaseOutcome struct {
 // execSplitCommand runs the forge phase and then the local one, as `&&` or `;`
 // between them says. A phase that forge hands back runs locally.
 func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTimeout, localTimeout time.Duration, phases []cmdclassify.Phase, advisory *execAdvisory, leaseNotes *[]string) phaseOutcome {
+	return r.execSplitCommandWithOpts(ctx, offloadCtx, phases, unifiedExecOpts{
+		leasePriority:  "adhoc",
+		leaseHolder:    "manvi:exec",
+		localTimeout:   localTimeout,
+		offloadTimeout: offloadTimeout,
+		advisory:       advisory,
+	}, leaseNotes, nil)
+}
+
+func (r *Registry) execSplitCommandWithOpts(ctx, offloadCtx context.Context, phases []cmdclassify.Phase, opts unifiedExecOpts, leaseNotes *[]string, clampNote *string) phaseOutcome {
 	var res phaseOutcome
 	appendOut := func(s string) {
 		if res.out != "" && s != "" && !strings.HasSuffix(res.out, "\n") {
@@ -265,14 +341,14 @@ func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTime
 			fallback  string
 		)
 		if phase.Route == cmdclassify.RouteForge {
-			res.timeout = offloadTimeout
+			res.timeout = opts.offloadTimeout
 			out, res.exitCode, res.timedOut, res.runErr, offloaded, fallback = r.tryForgeOffloadDetailed(offloadCtx, phase.Command)
-			if advisory.ForgeFallback == "" {
-				advisory.ForgeFallback = fallback
+			if opts.advisory != nil && opts.advisory.ForgeFallback == "" {
+				opts.advisory.ForgeFallback = fallback
 			}
 		}
 		if !offloaded {
-			local := r.execLocalPhase(ctx, phase.Command, localTimeout, advisory, leaseNotes)
+			local := r.execLocalPhaseWithOpts(ctx, phase.Command, opts, leaseNotes, clampNote)
 			if refused := local.refused; refused != nil {
 				if res.out != "" {
 					// The earlier phase did run: say so along with the refusal.

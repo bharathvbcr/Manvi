@@ -1,15 +1,21 @@
 package devcouncil
 
 import (
+	"bufio"
 	"context"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -518,4 +524,300 @@ func TestRunVerifyCommandRoutesThroughContainedShellArgvWithAllowlist(t *testing
 	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("verify command ran despite invalid allowlist (stat err: %v)", err)
 	}
+}
+
+func startVerifyStubBroker(t *testing.T, handler func(macLeaseRequest) macLeaseResponse) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "manvi-verify-broker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "lease.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				line, err := bufio.NewReader(c).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req macLeaseRequest
+				if err := json.Unmarshal(line, &req); err != nil {
+					return
+				}
+				resp := handler(req)
+				out, _ := json.Marshal(resp)
+				_, _ = c.Write(append(out, '\n'))
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+	})
+	return sock
+}
+
+func TestVerifyPathsOffloadsHeavyAndSplitUnderBlockedBroker(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket and shell script stubs require unix")
+	}
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "")
+	t.Setenv("MANVI_LEASE_SOCK", "")
+	t.Setenv("FORGE_MAC_LEASE_SOCK", "")
+
+	t.Run("heavy_command_offloads_pass_and_fail_despite_refusing_broker", func(t *testing.T) {
+		root := t.TempDir()
+		logFile := filepath.Join(t.TempDir(), "forge-route.log")
+		passBin := filepath.Join(t.TempDir(), "forge-route-pass")
+		if err := execfiletest.WriteFile(passBin, []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\necho offloaded-ok\nexit 0\n", logFile))); err != nil {
+			t.Fatal(err)
+		}
+		failBin := filepath.Join(t.TempDir(), "forge-route-fail")
+		if err := execfiletest.WriteFile(failBin, []byte("#!/bin/sh\necho offloaded-test-failure\nexit 7\n")); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			mu            sync.Mutex
+			brokerAcqSeen int
+		)
+		sock := startVerifyStubBroker(t, func(req macLeaseRequest) macLeaseResponse {
+			mu.Lock()
+			defer mu.Unlock()
+			if req.Op == "acquire" {
+				brokerAcqSeen++
+				return macLeaseResponse{V: 1, OK: false, Code: 75, Error: "severe pressure: 0 slots available"}
+			}
+			return macLeaseResponse{V: 1, OK: true}
+		})
+
+		regPass := &Registry{deps: Deps{
+			Root:            root,
+			ForgeRouteBin:   passBin,
+			LeaseBrokerSock: sock,
+			ExecContainment: ContainmentOff,
+		}}
+		gotPass := regPass.VerifyPaths(context.Background(), nil, "go test ./...", Baseline{})
+		if gotPass.Verdict != VerdictPassed {
+			t.Fatalf("heavy offload pass verdict = %q, want passed; degraded=%v findings=%v", gotPass.Verdict, gotPass.Degraded, gotPass.Findings)
+		}
+		logged, err := os.ReadFile(logFile)
+		if err != nil || !strings.Contains(string(logged), "go test ./...") {
+			t.Fatalf("expected forge-route stub to receive 'go test ./...', got %q (err=%v)", string(logged), err)
+		}
+
+		regFail := &Registry{deps: Deps{
+			Root:            root,
+			ForgeRouteBin:   failBin,
+			LeaseBrokerSock: sock,
+			ExecContainment: ContainmentOff,
+		}}
+		gotFail := regFail.VerifyPaths(context.Background(), nil, "go test ./...", Baseline{})
+		if gotFail.Verdict != VerdictFailed {
+			t.Fatalf("heavy offload fail verdict = %q, want failed; degraded=%v findings=%v", gotFail.Verdict, gotFail.Degraded, gotFail.Findings)
+		}
+		if gotFail.GateFindings["verify_command"] != 1 {
+			t.Fatalf("GateFindings[verify_command] = %d, want 1", gotFail.GateFindings["verify_command"])
+		}
+		if !strings.Contains(strings.Join(gotFail.Findings, "\n"), "offloaded-test-failure") {
+			t.Fatalf("expected offloaded failure output in Findings, got %v", gotFail.Findings)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if brokerAcqSeen != 0 {
+			t.Fatalf("expected 0 broker acquire calls when heavy command offloaded, got %d", brokerAcqSeen)
+		}
+	})
+
+	t.Run("route_split_offloads_heavy_phase_and_runs_local_phase", func(t *testing.T) {
+		root := t.TempDir()
+		passBin := filepath.Join(t.TempDir(), "forge-route-split-pass")
+		if err := execfiletest.WriteFile(passBin, []byte("#!/bin/sh\necho forge-phase-ok\nexit 0\n")); err != nil {
+			t.Fatal(err)
+		}
+		failBin := filepath.Join(t.TempDir(), "forge-route-split-fail")
+		if err := execfiletest.WriteFile(failBin, []byte("#!/bin/sh\necho forge-phase-failed\nexit 9\n")); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			mu         sync.Mutex
+			heavySeen  int
+			lightReqs  []macLeaseRequest
+		)
+		// Simulate Severe/heavy-blocked broker that refuses heavy leases while
+		// still allowing the light local tail phase.
+		sock := startVerifyStubBroker(t, func(req macLeaseRequest) macLeaseResponse {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "acquire":
+				if req.Class == "heavy" {
+					heavySeen++
+					return macLeaseResponse{V: 1, OK: false, Code: 75, Error: "severe pressure: 0 heavy slots"}
+				}
+				lightReqs = append(lightReqs, req)
+				return macLeaseResponse{V: 1, OK: true, Lease: &macLeaseGrant{ID: "lease-light-1", Class: req.Class}}
+			case "release":
+				return macLeaseResponse{V: 1, OK: true, Released: true}
+			default:
+				return macLeaseResponse{V: 1, OK: true}
+			}
+		})
+
+		localMarker := filepath.Join(root, "split-local-ran.txt")
+		regPass := &Registry{deps: Deps{
+			Root:            root,
+			ForgeRouteBin:   passBin,
+			LeaseBrokerSock: sock,
+			ExecContainment: ContainmentOff,
+		}}
+		gotPass := regPass.VerifyPaths(context.Background(), nil, fmt.Sprintf("cargo test --workspace && echo ok > %s", localMarker), Baseline{})
+		if gotPass.Verdict != VerdictPassed {
+			t.Fatalf("RouteSplit pass verdict = %q, want passed; degraded=%v findings=%v", gotPass.Verdict, gotPass.Degraded, gotPass.Findings)
+		}
+		if _, err := os.Stat(localMarker); err != nil {
+			t.Fatalf("expected local tail phase to run after offloaded forge phase: %v", err)
+		}
+
+		// When the offloaded forge phase fails, && short-circuits and never hits the broker.
+		shortMarker := filepath.Join(root, "should-not-run.txt")
+		regFail := &Registry{deps: Deps{
+			Root:            root,
+			ForgeRouteBin:   failBin,
+			LeaseBrokerSock: sock,
+			ExecContainment: ContainmentOff,
+		}}
+		gotFail := regFail.VerifyPaths(context.Background(), nil, fmt.Sprintf("cargo test --workspace && echo no > %s", shortMarker), Baseline{})
+		if gotFail.Verdict != VerdictFailed {
+			t.Fatalf("RouteSplit fail verdict = %q, want failed; degraded=%v findings=%v", gotFail.Verdict, gotFail.Degraded, gotFail.Findings)
+		}
+		if _, err := os.Stat(shortMarker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("local tail phase ran despite failed forge phase (stat err=%v)", err)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if heavySeen != 0 {
+			t.Fatalf("expected 0 heavy broker acquires for RouteSplit command, got %d", heavySeen)
+		}
+		if len(lightReqs) != 1 || lightReqs[0].Priority != "gate" || lightReqs[0].Holder != "manvi:verify" {
+			t.Fatalf("expected 1 light gate lease for manvi:verify, got %+v", lightReqs)
+		}
+	})
+}
+
+func TestVerifyPathsExit78FallbackToLocalGateLeaseAndInvalidTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket and shell script stubs require unix")
+	}
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_LEASE_SOCK", "")
+	t.Setenv("FORGE_MAC_LEASE_SOCK", "")
+
+	t.Run("exit_78_falls_back_to_local_gate_lease_inside_containedShellArgv", func(t *testing.T) {
+		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "")
+
+		oldWrap := workspaceWrapCommand
+		t.Cleanup(func() { workspaceWrapCommand = oldWrap })
+		var wrappedCalls int
+		workspaceWrapCommand = func(_ context.Context, _ sandbox.WorkspaceSpec, argv []string) (*sandbox.WrappedCommand, error) {
+			wrappedCalls++
+			return &sandbox.WrappedCommand{Argv: argv}, nil
+		}
+
+		root := t.TempDir()
+		fallbackBin := filepath.Join(t.TempDir(), "forge-route-78")
+		if err := execfiletest.WriteFile(fallbackBin, []byte("#!/bin/sh\necho calm mac\nexit 78\n")); err != nil {
+			t.Fatal(err)
+		}
+
+		var (
+			mu          sync.Mutex
+			acquiredReq macLeaseRequest
+			released    bool
+		)
+		sock := startVerifyStubBroker(t, func(req macLeaseRequest) macLeaseResponse {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "acquire":
+				acquiredReq = req
+				return macLeaseResponse{V: 1, OK: true, Lease: &macLeaseGrant{ID: "lease-fb-1", Class: req.Class}}
+			case "release":
+				released = true
+				return macLeaseResponse{V: 1, OK: true, Released: true}
+			default:
+				return macLeaseResponse{V: 1, OK: true}
+			}
+		})
+
+		// Use a command classified as heavy/offloadable that succeeds locally (verify.sh).
+		verifyScript := filepath.Join(root, "verify.sh")
+		if err := execfiletest.WriteFile(verifyScript, []byte("#!/bin/sh\nexit 0\n")); err != nil {
+			t.Fatal(err)
+		}
+
+		reg := &Registry{deps: Deps{
+			Root:            root,
+			ForgeRouteBin:   fallbackBin,
+			LeaseBrokerSock: sock,
+			ExecContainment: ContainmentWorkspace,
+		}}
+		got := reg.VerifyPaths(context.Background(), nil, "./verify.sh", Baseline{})
+		if got.Verdict != VerdictPassed {
+			t.Fatalf("exit 78 fallback verdict = %q, want passed; degraded=%v findings=%v", got.Verdict, got.Degraded, got.Findings)
+		}
+		if wrappedCalls != 1 {
+			t.Fatalf("containedShellArgv workspace wrapper calls = %d, want 1", wrappedCalls)
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if acquiredReq.Priority != "gate" || acquiredReq.Holder != "manvi:verify" || acquiredReq.Class != "heavy" {
+			t.Fatalf("fallback lease request = %+v, want priority=gate holder=manvi:verify class=heavy", acquiredReq)
+		}
+		if !released {
+			t.Fatal("expected fallback lease to be released after local execution")
+		}
+	})
+
+	t.Run("invalid_offload_timeout_marks_verdict_degraded", func(t *testing.T) {
+		t.Setenv("MANVI_FORGE_OFFLOAD_TIMEOUT", "not-a-duration")
+		root := t.TempDir()
+		stubBin := filepath.Join(t.TempDir(), "forge-route")
+		if err := execfiletest.WriteFile(stubBin, []byte("#!/bin/sh\nexit 0\n")); err != nil {
+			t.Fatal(err)
+		}
+		reg := &Registry{deps: Deps{
+			Root:            root,
+			ForgeRouteBin:   stubBin,
+			ExecContainment: ContainmentOff,
+		}}
+		got := reg.VerifyPaths(context.Background(), nil, "go test ./...", Baseline{})
+		if got.Verdict != VerdictDegraded {
+			t.Fatalf("invalid MANVI_FORGE_OFFLOAD_TIMEOUT verdict = %q, want degraded; degraded=%v findings=%v", got.Verdict, got.Degraded, got.Findings)
+		}
+		if !strings.Contains(strings.Join(got.Degraded, "\n"), "MANVI_FORGE_OFFLOAD_TIMEOUT") {
+			t.Fatalf("expected MANVI_FORGE_OFFLOAD_TIMEOUT reason in Degraded, got %v", got.Degraded)
+		}
+	})
 }
