@@ -85,7 +85,7 @@ func installArtifacts(root, staged string, admit func(rel string) error) artifac
 }
 
 func installArtifact(pinned *pinnedTarget, name string) error {
-	src, err := os.Open(name)
+	src, err := os.Open(name) // #nosec G304 -- a regular file WalkDir found in this call's own temporary directory
 	if err != nil {
 		return err
 	}
