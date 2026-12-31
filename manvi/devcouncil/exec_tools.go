@@ -24,7 +24,8 @@ import (
 
 func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Result {
 	var args struct {
-		Command string `json:"command"`
+		Command   string   `json:"command"`
+		Artifacts []string `json:"artifacts,omitempty"`
 	}
 	if err := decode(call, &args); err != nil {
 		return tools.Errorf("bad arguments: %v", err)
@@ -101,6 +102,23 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		}
 	}
 
+	// Artifacts land in the repository without the command's redirect rung
+	// having seen their paths, so the write gate's hard rules (git metadata,
+	// secrets) are asked about each here.
+	artifacts, err := cleanArtifactPatterns(args.Artifacts)
+	if err != nil {
+		return tools.Errorf("bad arguments: %v", err)
+	}
+	for _, pattern := range artifacts {
+		d, err := r.deps.Gate.EvaluateWrite(pattern, task, dc.OpWrite)
+		if err != nil {
+			return unavailable("artifact path policy decision", err)
+		}
+		if d.Blocked() && d.Severity == policy.Hard {
+			return r.refusal(d)
+		}
+	}
+
 	// An offload deadline that is set but invalid fails here, before the ref
 	// snapshot and before anything runs; it applies only to a command that
 	// would actually be offloaded.
@@ -140,6 +158,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		executed  bool
 		advisory  execAdvisory
 		placement *tools.ExecPlacement
+		retrieved []string // artifacts Forge sent back
 	)
 	var (
 		leaseNotes   []string
@@ -150,17 +169,19 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		defer offloadCancel()
 		activeTimeout = offloadTimeout
 		if plan.Route == cmdclassify.RouteSplit {
-			split := r.execSplitCommand(ctx, offloadCtx, offloadTimeout, localExecTimeout, plan.Phases, &advisory, &leaseNotes)
+			split := r.execSplitCommand(ctx, offloadCtx, offloadTimeout, localExecTimeout, plan.Phases, artifacts, &advisory, &leaseNotes)
 			if split.refused != nil {
 				return *split.refused
 			}
 			outText, exitCode, timedOut, runErr, leaseLossErr = split.out, split.exitCode, split.timedOut, split.runErr, split.leaseLossErr
 			activeTimeout = split.timeout
+			retrieved = split.retrieved
 			placement = buildSplitExecPlacement(plan.Reason, split.phases)
 			executed = true
 		} else {
-			off := r.tryForgeOffloadDetailed(offloadCtx, args.Command)
+			off := r.tryForgeOffloadDetailed(offloadCtx, args.Command, artifacts)
 			if off.offloaded {
+				retrieved = off.retrieved
 				outText, exitCode, timedOut, runErr = off.outText, off.exitCode, off.timedOut, off.runErr
 				placement = &tools.ExecPlacement{
 					Placement:   "forge",
@@ -210,6 +231,9 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		default:
 			res = between.withViolation(res)
 		}
+	}
+	if len(retrieved) > 0 {
+		res.Text = joinOutput(strings.TrimRight(res.Text, "\n"), "Retrieved artifacts: "+strings.Join(retrieved, ", "))
 	}
 	if banner := advisory.banner(); banner != "" {
 		if res.Text == "" {
@@ -284,11 +308,12 @@ type phaseOutcome struct {
 	leaseLossErr error
 	refused      *tools.Result
 	phases       []tools.ExecPhasePlacement
+	retrieved    []string // artifacts Forge sent back, from every phase
 }
 
 // execSplitCommand runs the forge phase and then the local one, as `&&` or `;`
 // between them says. A phase that forge hands back runs locally.
-func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTimeout, localTimeout time.Duration, phases []cmdclassify.Phase, advisory *execAdvisory, leaseNotes *[]string) phaseOutcome {
+func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTimeout, localTimeout time.Duration, phases []cmdclassify.Phase, artifacts []string, advisory *execAdvisory, leaseNotes *[]string) phaseOutcome {
 	var res phaseOutcome
 	appendPhaseOut := func(pp tools.ExecPhasePlacement, s string) {
 		if res.out != "" && !strings.HasSuffix(res.out, "\n") {
@@ -320,8 +345,13 @@ func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTime
 		)
 		if phase.Route == cmdclassify.RouteForge {
 			res.timeout = offloadTimeout
-			off := r.tryForgeOffloadDetailed(offloadCtx, phase.Command)
+			off := r.tryForgeOffloadDetailed(offloadCtx, phase.Command, artifacts)
 			if off.offloaded {
+				for _, p := range off.retrieved {
+					if !slices.Contains(res.retrieved, p) {
+						res.retrieved = append(res.retrieved, p)
+					}
+				}
 				offloaded = true
 				pp.ActualHost = "forge"
 				pp.ForgeJobID = off.jobID

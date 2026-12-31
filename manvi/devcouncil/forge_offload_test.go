@@ -920,7 +920,7 @@ exit 78
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
-		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", nil))
 		if offloaded || timedOut || runErr != nil {
 			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
 		}
@@ -942,7 +942,7 @@ exit 78
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
-		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", nil))
 		if offloaded || timedOut || runErr != nil {
 			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
 		}
@@ -959,7 +959,7 @@ exit 78
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
-		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", nil))
 		if offloaded || timedOut || runErr != nil {
 			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
 		}
@@ -1056,7 +1056,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		go func() {
-			out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+			out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", nil))
 			done <- offloadOutcome{out, code, timedOut, runErr, offloaded, fb}
 		}()
 
@@ -1117,7 +1117,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", nil))
 		if !offloaded || timedOut || runErr != nil || code != 2 || fb != "" {
 			t.Fatalf("unexpected outcome: offloaded=%v code=%d timedOut=%v err=%v fb=%q", offloaded, code, timedOut, runErr, fb)
 		}
@@ -1154,7 +1154,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", nil))
 		if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
 			t.Fatalf("unexpected outcome: offloaded=%v code=%d timedOut=%v err=%v fb=%q", offloaded, code, timedOut, runErr, fb)
 		}
@@ -1190,7 +1190,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", nil))
 		if offloaded || timedOut || runErr != nil || code != 0 || out != "" {
 			t.Fatalf("unexpected fallback outcome: offloaded=%v code=%d timedOut=%v err=%v out=%q", offloaded, code, timedOut, runErr, out)
 		}
@@ -1281,7 +1281,7 @@ exit 0
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	out, code, timedOut, runErr, offloaded, fallbackReason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+	out, code, timedOut, runErr, offloaded, fallbackReason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", nil))
 	if !offloaded || timedOut || runErr != nil || code != 0 || fallbackReason != "" {
 		t.Fatalf("tryForgeOffloadDetailed = (code=%d timedOut=%v err=%v offloaded=%v fallback=%q out=%q), want exit 0 offloaded",
 			code, timedOut, runErr, offloaded, fallbackReason, out)
@@ -1357,7 +1357,7 @@ exit 0
 		}
 	}()
 
-	_, _, _, _, offloaded, _ := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+	_, _, _, _, offloaded, _ := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", nil))
 	if !offloaded {
 		t.Fatal("expected offloaded=true")
 	}
@@ -1396,12 +1396,98 @@ exit 0
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	out, code, timedOut, runErr, offloaded, fallbackReason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+	out, code, timedOut, runErr, offloaded, fallbackReason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./...", nil))
 	if !offloaded || timedOut || runErr != nil || code != 0 || fallbackReason != "" {
 		t.Fatalf("legacy fallback = (code=%d timedOut=%v err=%v offloaded=%v fallback=%q out=%q)",
 			code, timedOut, runErr, offloaded, fallbackReason, out)
 	}
 	if strings.TrimSpace(out) != "legacy offload ok" {
 		t.Fatalf("legacy fallback stdout = %q, want %q", out, "legacy offload ok\n")
+	}
+}
+
+func TestTryForgeOffloadDetailedArtifactsAndFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	dir := t.TempDir()
+	argsFile := filepath.Join(t.TempDir(), "args.txt")
+	fakeBin := filepath.Join(t.TempDir(), "forge-route")
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$@" > ` + argsFile + `
+if [ "${FAKE_FALLBACK:-}" = "1" ]; then
+  echo "forge-route: local (forge unreachable)" >&2
+  exit 78
+fi
+echo "build ok"
+echo "forge-route: artifact dist/app" >&2
+echo "forge-route: artifact reports/coverage.out" >&2
+echo "forge-route: artifact ../escape.txt" >&2
+exit 0
+`
+	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// 1. Artifact patterns forward to forge-route with --artifact-dir <root> and --artifact <pat>,
+	//    and retrieved artifact paths are surfaced (filtering out any traversal entries).
+	patterns := []string{"dist/app", "reports/*.out"}
+	outcome := reg.tryForgeOffloadDetailed(ctx, "go test ./...", patterns)
+	out, code, timedOut, runErr, offloaded, fallbackReason := offloadParts(outcome)
+	retrieved := outcome.retrieved
+	if !offloaded || timedOut || runErr != nil || code != 0 || fallbackReason != "" {
+		t.Fatalf("offload with artifacts: offloaded=%v code=%d timedOut=%v err=%v fallback=%q out=%q", offloaded, code, timedOut, runErr, fallbackReason, out)
+	}
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read captured args: %v", err)
+	}
+	gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+	wantSubseq := []string{"--artifact-dir", dir, "--artifact", "dist/app", "--artifact", "reports/*.out"}
+	for i := 0; i < len(wantSubseq); i += 2 {
+		flagIdx := slices.Index(gotArgs, wantSubseq[i])
+		if flagIdx < 0 || flagIdx+1 >= len(gotArgs) {
+			t.Fatalf("missing %s in forge-route argv: %v", wantSubseq[i], gotArgs)
+		}
+	}
+	joinedArgs := strings.Join(gotArgs, "\n")
+	for _, want := range []string{"--artifact-dir\n" + dir, "--artifact\ndist/app", "--artifact\nreports/*.out"} {
+		if !strings.Contains(joinedArgs, want) {
+			t.Fatalf("forge-route argv missing %q:\n%s", want, joinedArgs)
+		}
+	}
+	wantRetrieved := []string{"dist/app", "reports/coverage.out"}
+	if !slices.Equal(retrieved, wantRetrieved) {
+		t.Fatalf("retrieved artifacts = %v, want %v", retrieved, wantRetrieved)
+	}
+
+	// 2. Exit 78 local fallback is preserved when artifact patterns are passed.
+	fakeFallback := filepath.Join(t.TempDir(), "forge-route-fb")
+	fbScript := `#!/usr/bin/env bash
+printf '%s\n' "$@" > ` + argsFile + `
+echo "forge-route: local (forge tier severe)" >&2
+exit 78
+`
+	if err := execfiletest.WriteFile(fakeFallback, []byte(fbScript)); err != nil {
+		t.Fatal(err)
+	}
+	regFB := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeFallback}}
+	outcome = regFB.tryForgeOffloadDetailed(ctx, "go test ./...", patterns)
+	_, _, _, _, offloaded, fallbackReason = offloadParts(outcome)
+	retrieved = outcome.retrieved
+	if offloaded {
+		t.Fatal("exit 78 with artifacts should fall back locally (offloaded=false)")
+	}
+	if !strings.Contains(fallbackReason, "exit 78") {
+		t.Fatalf("fallbackReason = %q, want mention of exit 78", fallbackReason)
+	}
+	if len(retrieved) != 0 {
+		t.Fatalf("retrieved artifacts on fallback = %v, want empty", retrieved)
 	}
 }

@@ -8,12 +8,15 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry"
 	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
@@ -87,6 +90,8 @@ var forgeRouteEnvAllowlist = []string{
 	"FORGE_ROUTE_PROBE_TIMEOUT",
 	"FORGE_ROUTE_CACHE_FILE",
 	"FORGE_ROUTE_CACHE_TTL",
+	"FORGE_ROUTE_ARTIFACT_CACHE_DIR",
+	"FORGE_ROUTE_ARTIFACT_CACHE_MAX_BYTES",
 	"FORGE_ROUTE_MEMGUARD_LOG",
 	"FORGE_ROUTE_STATE_FILE",
 	"FORGE_MAC_LEASE_SOCK",
@@ -372,6 +377,8 @@ type forgeOffloadOutcome struct {
 	offloaded      bool
 	fallbackReason string
 	jobID          string
+	// retrieved are the repo-relative artifacts forge-route put in the workspace.
+	retrieved []string
 }
 
 // Compiled on first use: nothing here is needed at startup, and package-level
@@ -418,7 +425,7 @@ func sanitizeForgeJobID(raw string) string {
 // unavailable, disabled, or requests local fallback (exit 78), so the caller
 // falls back cleanly to local contained execution.
 func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool) {
-	out := r.tryForgeOffloadDetailed(ctx, command)
+	out := r.tryForgeOffloadDetailed(ctx, command, nil)
 	return out.outText, out.exitCode, out.timedOut, out.runErr, out.offloaded
 }
 
@@ -441,6 +448,53 @@ func extractForgeFallbackDetail(raw string) string {
 		return sanitizeAdvisoryLine(matched)
 	}
 	return sanitizeAdvisoryLine(raw)
+}
+
+// cleanArtifactPatterns trims the artifact patterns a caller asked for, drops
+// empty ones and refuses any that could name a file outside the repository.
+func cleanArtifactPatterns(patterns []string) ([]string, error) {
+	var out []string
+	for _, raw := range patterns {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if !repoRelative(p) || strings.ContainsFunc(p, unicode.IsControl) {
+			return nil, fmt.Errorf("artifact %q must be a path or glob relative to the repository root, with forward slashes and no \"..\"", raw)
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// repoRelative reports whether p, written with forward slashes, stays below the
+// directory it is relative to. A colon is refused with the backslash: on
+// Windows either can start a path somewhere else.
+func repoRelative(p string) bool {
+	return p != "" && !strings.HasPrefix(p, "/") && !strings.ContainsAny(p, `\:`) &&
+		path.Clean(p) != "." && !slices.Contains(strings.Split(p, "/"), "..")
+}
+
+// parseRetrievedArtifacts extracts the repo-relative artifact paths forge-route
+// announces (`forge-route: artifact <relpath>`), leaving out any that would not
+// be within root.
+func parseRetrievedArtifacts(output, root string) []string {
+	var out []string
+	for line := range strings.Lines(output) {
+		rel, ok := strings.CutPrefix(strings.TrimSpace(line), "forge-route: artifact ")
+		rel = strings.TrimSpace(rel)
+		if !ok || !repoRelative(rel) {
+			continue
+		}
+		rel = path.Clean(rel)
+		if root != "" && !pathWithin(root, filepath.Join(root, filepath.FromSlash(rel))) {
+			continue
+		}
+		if !slices.Contains(out, rel) {
+			out = append(out, rel)
+		}
+	}
+	return out
 }
 
 // parseDetachedJobID reads the job ID that `forge-route --detach` prints alone
@@ -510,13 +564,14 @@ func forgeLocalFallback(output string) forgeOffloadOutcome {
 }
 
 // forgeCall is one validated forge-route invocation: the binary, its
-// environment, the arguments that describe the job, and the live output sink
-// (nil for none).
+// environment, the arguments that describe the job, whether the job has
+// artifacts to bring back, and the live output sink (nil for none).
 type forgeCall struct {
-	bin     string
-	env     []string
-	jobArgs []string
-	live    io.Writer
+	bin       string
+	env       []string
+	jobArgs   []string
+	artifacts bool
+	live      io.Writer
 }
 
 // tryForgeOffloadDetailed is tryForgeOffload with a concise, sanitized
@@ -526,8 +581,10 @@ type forgeCall struct {
 //
 // The job is submitted detached and its log followed by attach, so a dropped
 // connection does not lose it. A forge-route too old for that runs it in the
-// foreground.
-func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) forgeOffloadOutcome {
+// foreground, and so does a job with artifacts (patterns that passed
+// cleanArtifactPatterns): the forge-route that waits for the job is the one that
+// writes them into the repository.
+func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string, artifacts []string) forgeOffloadOutcome {
 	if !looksOffloadableCommand(command) {
 		return forgeOffloadOutcome{}
 	}
@@ -545,18 +602,28 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) 
 			snapPtr = &snap
 		}
 	}
+	jobArgs := []string{"--dir", r.deps.Root}
+	if len(artifacts) > 0 {
+		jobArgs = append(jobArgs, "--artifact-dir", r.deps.Root)
+		for _, pattern := range artifacts {
+			jobArgs = append(jobArgs, "--artifact", pattern)
+		}
+	}
 	call := forgeCall{
-		bin:     bin,
-		env:     forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
-		jobArgs: []string{"--dir", r.deps.Root, "--shell", command},
+		bin:       bin,
+		env:       forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
+		jobArgs:   append(jobArgs, "--shell", command),
+		artifacts: len(artifacts) > 0,
 	}
 	if r.deps.ForgeOffloadOutput != nil {
 		live := &liveOutput{w: r.deps.ForgeOffloadOutput}
 		defer live.stop()
 		call.live = live
 	}
-	if out, supported := r.runDetachedForge(ctx, call); supported {
-		return out
+	if !call.artifacts {
+		if out, supported := r.runDetachedForge(ctx, call); supported {
+			return out
+		}
 	}
 	return r.runForegroundForge(ctx, call)
 }
@@ -583,8 +650,14 @@ func (r *Registry) runForegroundForge(ctx context.Context, call forgeCall) forge
 		return forgeLaunchFailure(res.err)
 	case res.exitCode == forgeRouteFallbackCode:
 		return forgeLocalFallback(output)
+	case res.exitCode == 2 && jobID == "" && unsupportedForgeFlag(output, "artifact", "artifact-dir"):
+		return forgeOffloadOutcome{fallbackReason: "forge-route is too old for this offload: " + sanitizeAdvisoryLine(output)}
 	}
-	return forgeOffloadOutcome{outText: output, exitCode: res.exitCode, offloaded: true, jobID: jobID}
+	out := forgeOffloadOutcome{outText: output, exitCode: res.exitCode, offloaded: true, jobID: jobID}
+	if call.artifacts {
+		out.retrieved = parseRetrievedArtifacts(output, r.deps.Root)
+	}
+	return out
 }
 
 // runDetachedForge submits the job with --detach and follows its log. supported
