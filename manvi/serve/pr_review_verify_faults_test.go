@@ -175,6 +175,11 @@ func TestDefaultPRVerifyCmdRunnerGoAndRustPassFailAndNotReady(t *testing.T) {
 			{"go_missing_module", "go", 1, "a.go:3:8: module lookup disabled by GOPROXY=off\n", true},
 			{"go_readonly_cache", "go", 1, "build cache is required, but could not be located: GOCACHE is not defined\n", true},
 			{"go_real_test_failure", "go", 1, "--- FAIL: TestFoo (0.00s)\nmodule lookup disabled\nFAIL\n", false},
+			{"go_test_prints_bwrap", "go", 1, "ran\nbwrap: no\n--- FAIL: TestFoo (0.00s)\nFAIL\n", false},
+			{"go_test_prints_no_cache_then_exits", "go", 1, "build cache is required, but\nFAIL\texample.com/a\t0.012s\nFAIL\n", false},
+			{"go_vet_message_mentions_cache", "go", 1, "a.go:1:1: build cache is required, she said\n", false},
+			{"cargo_readonly_target", "cargo", 101, "error: failed to open: /w/target/debug/.cargo-lock\n\nCaused by:\n  Read-only file system (os error 30)\n", true},
+			{"cargo_test_prints_readonly_then_aborts", "cargo", 101, "\nrunning 1 test\n  Read-only file system (os error 30)\nerror: test failed, to rerun pass `--lib`\n", false},
 			{"cargo_missing_dep", "cargo", 101, "error: failed to get `foo` as a dependency\nCaused by:\n  failed to download\n", true},
 			{"cargo_real_test_failure", "cargo", 101, "test tests::a ... FAILED\ntest result: FAILED. 0 passed; 1 failed\n", false},
 		} {
@@ -296,7 +301,7 @@ func TestRunAutoFixRefusesAffectedTestsWithoutAllowVerificationExecUpfront(t *te
 
 func TestAffectedTestsGateBuildEnvAndPlanPrivateCopyMdbookStyle(t *testing.T) {
 	env := affectedTestsGateBuildEnv("/tmp/private-checkout")
-	if !slices.Contains(env, "CARGO_TARGET_DIR=/tmp/private-checkout/target") {
+	if !slices.Contains(env, "CARGO_TARGET_DIR="+filepath.FromSlash("/tmp/private-checkout/target")) {
 		t.Fatalf("expected CARGO_TARGET_DIR inside private checkout copy, got %v", env)
 	}
 
@@ -335,7 +340,8 @@ func TestAffectedTestsGateBuildEnvAndPlanPrivateCopyMdbookStyle(t *testing.T) {
 	writeVerifyFixture(t, nonGit, "go.mod", "module nongit\n")
 	writeVerifyFixture(t, nonGit, "a_test.go", "package nongit\n")
 	writeVerifyFixture(t, nonGit, ".env", "SECRET=1")
-	writeVerifyFixture(t, nonGit, "book/index.html", "stale")
+	writeVerifyFixture(t, nonGit, "target/debug/x", "stale")
+	writeVerifyFixture(t, nonGit, "build/gen.go", "package build\n")
 	names, nonGitPriv, err := planPrivateCopy(t.Context(), nonGit, nonGit)
 	if err != nil {
 		t.Fatalf("planPrivateCopy non-git: %v", err)
@@ -343,8 +349,76 @@ func TestAffectedTestsGateBuildEnvAndPlanPrivateCopyMdbookStyle(t *testing.T) {
 	if !slices.Contains(names, "go.mod") || !slices.Contains(names, "a_test.go") {
 		t.Fatalf("expected source files in non-git copy, got %v", names)
 	}
-	if slices.Contains(names, ".env") || slices.Contains(names, "book/index.html") {
-		t.Fatalf("expected secret and book output excluded from non-git copy, got %v (priv=%+v)", names, nonGitPriv)
+	if !slices.Contains(names, "build/gen.go") {
+		t.Fatalf("without git, build/ may be source and must be copied, got %v", names)
+	}
+	if slices.Contains(names, ".env") || slices.Contains(names, "target/debug/x") {
+		t.Fatalf("expected secret and target output excluded from non-git copy, got %v (priv=%+v)", names, nonGitPriv)
+	}
+}
+
+// A git failure is not the absence of git: the copy must not go ahead without
+// knowing what git ignores.
+func TestPlanPrivateCopyRefusesABrokenRepository(t *testing.T) {
+	root := t.TempDir()
+	writeVerifyFixture(t, root, "go.mod", "module broken\n")
+	writeVerifyFixture(t, root, ".git", "gitdir: /nowhere/at/all\n")
+	if names, _, err := planPrivateCopy(t.Context(), root, root); err == nil {
+		t.Fatalf("a repository git cannot read was copied: %v", names)
+	}
+}
+
+func TestPlanPrivateCopyLeavesSecretsOutUnderALinkedRoot(t *testing.T) {
+	real := t.TempDir()
+	writeVerifyFixture(t, real, "go.mod", "module linked\n")
+	writeVerifyFixture(t, real, ".env", "SECRET=1")
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	names, _, err := planPrivateCopy(t.Context(), link, link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if slices.Contains(names, ".env") {
+		t.Fatalf("the secret was copied: %v", names)
+	}
+}
+
+func TestHostVerifyRunnerGivesEachRunItsOwnTemp(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origWrap, origProbe := prVerifyWrapExec, prVerifyProbeContainment
+	t.Cleanup(func() { prVerifyWrapExec, prVerifyProbeContainment = origWrap, origProbe })
+	prVerifyProbeContainment = func(context.Context) sandbox.HostContainmentProbe {
+		return sandbox.HostContainmentProbe{Backend: sandbox.ContainmentBackendSeatbelt}
+	}
+	var seen []string
+	prVerifyWrapExec = func(_ context.Context, spec sandbox.WorkspaceSpec, _ []string) (*sandbox.WrappedCommand, error) {
+		if info, err := os.Stat(spec.TmpDir); err != nil || !info.IsDir() {
+			t.Errorf("the run's temporary directory %q does not exist: %v", spec.TmpDir, err)
+		}
+		seen = append(seen, spec.TmpDir)
+		return nil, errors.New("stop here")
+	}
+	for range 2 {
+		_ = defaultPRVerifyCmdRunnerForRoot(root)(t.Context(), root, []string{"git", "version"}, time.Minute)
+	}
+	if len(seen) != 2 || seen[0] == seen[1] || filepath.Clean(seen[0]) == filepath.Clean(os.TempDir()) {
+		t.Fatalf("temporary directories = %q", seen)
+	}
+	for _, dir := range seen {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("%s was left behind", dir)
+		}
+	}
+	env := hostVerifyBuildEnv(root)
+	for _, kv := range env {
+		if strings.Contains(kv, affectedTestsGateScratch) {
+			t.Errorf("%s is a shared path", kv)
+		}
 	}
 }
 
@@ -373,6 +447,19 @@ func TestAffectedTestsGateCleanTreeBaselinePreflight(t *testing.T) {
 		}
 		if !strings.Contains(checks[0].Reason, "on the unchanged tree") {
 			t.Fatalf("expected explicit baseline diagnostic reason, got %q", checks[0].Reason)
+		}
+	})
+
+	t.Run("baseline_that_could_not_run_leaves_the_failure", func(t *testing.T) {
+		changedRunner := func(context.Context, string, []string, time.Duration) PRVerifyCmdResult {
+			return PRVerifyCmdResult{ExitCode: 1, Output: "FAIL TestRegression", Err: errors.New("exit status 1")}
+		}
+		baseRunner := func(context.Context, string, []string, time.Duration) PRVerifyCmdResult {
+			return PRVerifyCmdResult{ExitCode: -1, TimedOut: true, Err: errors.New("killed")}
+		}
+		checks := runAffectedTestsGate(t.Context(), root, []string{"a.go"}, nil, false, changedRunner, sameTreeBaseline(root, baseRunner))
+		if len(checks) != 1 || checks[0].Status != PRCheckFailed || !strings.Contains(checks[0].Reason, "could not be tried") {
+			t.Fatalf("a baseline that never ran must not excuse a failure, got %+v", checks)
 		}
 	})
 

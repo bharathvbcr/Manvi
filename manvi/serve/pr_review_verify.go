@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path"
@@ -189,16 +190,22 @@ func classifyVerifyBuildNotReady(program string, exitCode int, output string) er
 	if exitCode == 0 {
 		return nil
 	}
-	if strings.Contains(output, "bwrap: ") {
+	// The text is partly the tested code's own, so each sign counts only where
+	// the tool itself writes it, and never once a test has run: a failing test
+	// that prints one must stay a failure. bwrap reports before it starts
+	// anything, so its line is the first.
+	if exitCode == 1 && strings.HasPrefix(output, "bwrap: ") {
 		return fmt.Errorf("sandbox setup failed: %s", truncateReviewTail(output, 512))
 	}
+	pat := gatePatterns()
 	switch program {
 	case "go":
-		if (gatePatterns().goNotReady.MatchString(output) || strings.Contains(output, "build cache is required")) && !strings.Contains(output, "--- FAIL") {
+		if (pat.goNotReady.MatchString(output) || pat.goNoCache.MatchString(output)) && !strings.Contains(output, "--- FAIL") && !pat.goTestFailed.MatchString(output) {
 			return errors.New("a module's dependencies or build cache are not available in the offline sandbox")
 		}
 	case "cargo":
-		if exitCode == 101 && (gatePatterns().cargoNotReady.MatchString(output) || strings.Contains(output, "Read-only file system")) && !strings.Contains(output, "test result: ") {
+		if exitCode == 101 && (pat.cargoNotReady.MatchString(output) || pat.cargoReadOnly.MatchString(output)) &&
+			!strings.Contains(output, "test result: ") && !strings.Contains("\n"+output, "\nrunning ") {
 			return errors.New("the dependencies are not installed or not locked, or the build directory is not writable in the offline sandbox")
 		}
 	}
@@ -228,6 +235,21 @@ func validatePRRequiredCheckCommand(root string, rc PRRequiredCheck) *Error {
 		return badRequest("required_check %q: %v", name, err)
 	}
 	return nil
+}
+
+// removeVerifyTemp removes a run's temporary directory. A module cache under
+// it holds read-only directories, which RemoveAll cannot empty.
+func removeVerifyTemp(dir string) {
+	if os.RemoveAll(dir) == nil {
+		return
+	}
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			_ = os.Chmod(p, 0o700) //nolint:gosec // G302: a directory of this run's own needs its owner's search bit to be emptied
+		}
+		return nil
+	})
+	_ = os.RemoveAll(dir)
 }
 
 // defaultPRVerifyCmdRunnerForRoot returns a PRVerifyCmdRunner that validates
@@ -270,8 +292,18 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 			Mode:       sandbox.EgressDenyAll,
 			DenyRawIPs: true,
 		}
+		// The one place the command may write, and only this run uses it.
+		runTmp, tmpErr := os.MkdirTemp("", "manvi-verify-*")
+		if tmpErr != nil {
+			return PRVerifyCmdResult{ExitCode: -1, Err: fmt.Errorf("create the verification command's temporary directory: %w", tmpErr)}
+		}
+		defer removeVerifyTemp(runTmp)
+		if real, err := filepath.EvalSymlinks(runTmp); err == nil {
+			runTmp = real
+		}
 		wsSpec := sandbox.WorkspaceSpec{
 			WorktreeRoot: root,
+			TmpDir:       runTmp,
 			ReadOnly:     true,
 			EgressMode:   sandbox.EgressDenyAll,
 			EgressPolicy: &egressPolicy,
@@ -292,7 +324,7 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 		}
 		proc.ConfigureGroup(cmd)
 		cmd.Dir = dir
-		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), affectedTestsGateBuildEnv("")...)
+		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), hostVerifyBuildEnv(runTmp)...)
 		var buf bytes.Buffer
 		cmd.Stdout = &buf
 		cmd.Stderr = &buf
