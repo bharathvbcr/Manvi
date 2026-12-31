@@ -454,6 +454,7 @@ mod tests {
             base64: STANDARD.encode(png(&frame)),
             width: 64,
             height: 64,
+            delta_rect: None,
         };
         (window, capture, anchor, frame, template)
     }

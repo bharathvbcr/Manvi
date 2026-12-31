@@ -151,6 +151,10 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 	masked := image.NewRGBA(decoded.Bounds())
 	draw.Draw(masked, masked.Bounds(), decoded, decoded.Bounds().Min, draw.Src)
 	out := raw
+	if raw.ChangedRect != nil {
+		rect := append([]uint32(nil), (*raw.ChangedRect)...)
+		out.ChangedRect = &rect
+	}
 	out.Nodes = make([]Node, len(raw.Nodes))
 	out.Window.Title = policy.Scrub(out.Window.Title)
 	plan := policy.plan(raw.Nodes)

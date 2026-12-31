@@ -205,6 +205,7 @@ mod tests {
             base64: "AAAA".into(),
             width: 200,
             height: 100,
+            delta_rect: None,
         }
     }
     fn read(count: usize) -> TreeRead {

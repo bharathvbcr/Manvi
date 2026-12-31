@@ -327,6 +327,7 @@ fn capture(attach: &Attach, take_image: bool) -> Result<(Window, Option<Screensh
                                 base64: STANDARD.encode(bytes),
                                 width: width as u32,
                                 height: height as u32,
+                                delta_rect: None,
                             }),
                         ))
                     })();
@@ -420,6 +421,7 @@ fn focus_window(window: &Window, admission: bool) -> Result<Window> {
                 window_id: Some(window.window_id),
                 focus: false,
                 read_only_targets: vec![],
+                capabilities: vec![],
             },
             false,
         )?;
@@ -601,6 +603,7 @@ impl LiveSource {
             window_id,
             read_only_targets: vec![],
             focus: false,
+            capabilities: vec![],
         }
     }
 }
@@ -647,6 +650,7 @@ fn current_window(expected: &Window) -> Result<Window> {
             window_id: Some(expected.window_id),
             read_only_targets: vec![],
             focus: false,
+            capabilities: vec![],
         },
         false,
     )?;
@@ -726,6 +730,7 @@ fn visual_act(
             window_id: Some(window.window_id),
             focus: false,
             read_only_targets: vec![],
+            capabilities: vec![],
         },
         true,
     )?;
@@ -773,6 +778,7 @@ fn visual_act(
             window_id: Some(window.window_id),
             focus: false,
             read_only_targets: vec![],
+            capabilities: vec![],
         },
         true,
     )
@@ -1091,6 +1097,9 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 } else {
                     Some("node_or_depth_limit".into())
                 },
+                changed_rect: None,
+                verified_t: None,
+                heartbeat: false,
             };
             serde_json::to_value(observation)
                 .map_err(|e| DesktopError::new("serialization", e.to_string()))
