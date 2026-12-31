@@ -285,6 +285,18 @@ func TestPRBlastParsesWalkCaveatsCompletenessEnvelopeAndFormatsUnavailableKinds(
 	if !strings.Contains(gapsJoined, "walk incomplete") || !strings.Contains(gapsJoined, "depth_cap_reached") {
 		t.Fatalf("expected v2 completeness_envelope walk_incomplete reason and degraded_reasons in CoverageGaps, got %v", view.report.CoverageGaps)
 	}
+	if view.report.Complete {
+		t.Fatalf("expected view.report.Complete=false when raw completeness_envelope is incomplete")
+	}
+	if view.report.CompletenessEnvelope == nil || view.report.CompletenessEnvelope.Complete {
+		t.Fatalf("expected merged CompletenessEnvelope to be incomplete, got %+v", view.report.CompletenessEnvelope)
+	}
+	if !view.report.CompletenessEnvelope.IsWalkIncomplete() {
+		t.Fatalf("expected merged CompletenessEnvelope.WalkIncomplete to be set, got %+v", view.report.CompletenessEnvelope)
+	}
+	if !slices.Contains(view.report.CompletenessEnvelope.DegradedReasons, "depth_cap_reached") {
+		t.Fatalf("expected merged CompletenessEnvelope.DegradedReasons to contain depth_cap_reached, got %v", view.report.CompletenessEnvelope.DegradedReasons)
+	}
 
 	var b strings.Builder
 	writePRImpactSection(&b, view, []string{"a.go"})
@@ -313,9 +325,15 @@ func TestParsePRBlastExtrasV2StringV1BoolAndMalformedJSON(t *testing.T) {
 				"degraded_reasons": ["blast_impact_incomplete"]
 			}
 		}`)
-		incomplete, gaps := parsePRBlastExtras(raw, 0)
+		incomplete, gaps, rawEnv := parsePRBlastExtras(raw, 0)
 		if !incomplete {
 			t.Fatalf("expected incomplete=true for v2 string walk_incomplete payload, got false (gaps=%v)", gaps)
+		}
+		if rawEnv == nil || rawEnv.Complete || !rawEnv.Truncated || !rawEnv.IsWalkIncomplete() {
+			t.Fatalf("expected sanitized incomplete rawEnv, got %+v", rawEnv)
+		}
+		if strings.Contains(*rawEnv.WalkIncomplete, ".env") {
+			t.Errorf("secret path leaked into rawEnv.WalkIncomplete: %q", *rawEnv.WalkIncomplete)
 		}
 		joined := strings.Join(gaps, "\n")
 		for _, want := range []string{
@@ -345,9 +363,12 @@ func TestParsePRBlastExtrasV2StringV1BoolAndMalformedJSON(t *testing.T) {
 				"degraded_reasons": []
 			}
 		}`)
-		incomplete, gaps := parsePRBlastExtras(raw, 0)
+		incomplete, gaps, rawEnv := parsePRBlastExtras(raw, 0)
 		if !incomplete {
 			t.Fatalf("expected incomplete=true, got false (gaps=%v)", gaps)
+		}
+		if rawEnv == nil || rawEnv.Complete || !rawEnv.IsWalkIncomplete() || *rawEnv.WalkIncomplete != "depth_cap_reached" {
+			t.Fatalf("expected rawEnv with walk_incomplete=depth_cap_reached, got %+v", rawEnv)
 		}
 		joined := strings.Join(gaps, "\n")
 		if !strings.Contains(joined, "completeness envelope: walk incomplete: depth_cap_reached") {
@@ -367,9 +388,12 @@ func TestParsePRBlastExtrasV2StringV1BoolAndMalformedJSON(t *testing.T) {
 				"degraded_reasons": ["legacy_cap"]
 			}
 		}`)
-		incomplete, gaps := parsePRBlastExtras(raw, 0)
+		incomplete, gaps, rawEnv := parsePRBlastExtras(raw, 0)
 		if !incomplete {
 			t.Fatalf("expected incomplete=true for v1 boolean payload, got false (gaps=%v)", gaps)
+		}
+		if rawEnv == nil || rawEnv.Complete || !rawEnv.IsWalkIncomplete() || !slices.Contains(rawEnv.DegradedReasons, "legacy_cap") {
+			t.Fatalf("expected incomplete v1 rawEnv with legacy_cap, got %+v", rawEnv)
 		}
 		joined := strings.Join(gaps, "\n")
 		if !strings.Contains(joined, "walk caveat (seed_no_inbound): 1 seed isolated") {
@@ -384,9 +408,12 @@ func TestParsePRBlastExtrasV2StringV1BoolAndMalformedJSON(t *testing.T) {
 	})
 
 	t.Run("malformed_json_fails_closed_with_decode_coverage_gap", func(t *testing.T) {
-		incomplete, gaps := parsePRBlastExtras([]byte(`{"completeness_envelope": {not-valid-json`), 0)
+		incomplete, gaps, rawEnv := parsePRBlastExtras([]byte(`{"completeness_envelope": {not-valid-json`), 0)
 		if !incomplete {
 			t.Fatalf("expected incomplete=true on malformed JSON, got false (gaps=%v)", gaps)
+		}
+		if rawEnv == nil || rawEnv.Complete {
+			t.Fatalf("expected fail-closed incomplete rawEnv on malformed JSON, got %+v", rawEnv)
 		}
 		if len(gaps) == 0 {
 			t.Fatalf("expected decode-failure coverage gap on malformed JSON, got empty gaps")
@@ -405,9 +432,12 @@ func TestParsePRBlastExtrasV2StringV1BoolAndMalformedJSON(t *testing.T) {
 				"walk_incomplete": true
 			}
 		}`)
-		incomplete, gaps := parsePRBlastExtras(raw, 0)
+		incomplete, gaps, rawEnv := parsePRBlastExtras(raw, 0)
 		if !incomplete {
 			t.Fatalf("expected incomplete=true when v2 envelope uses boolean walk_incomplete, got false (gaps=%v)", gaps)
+		}
+		if rawEnv == nil || rawEnv.Complete {
+			t.Fatalf("expected fail-closed incomplete rawEnv on v2 boolean walk_incomplete, got %+v", rawEnv)
 		}
 		if len(gaps) == 0 {
 			t.Fatalf("expected decode-failure coverage gap on v2 boolean walk_incomplete, got empty gaps")
@@ -546,5 +576,75 @@ func TestPRVerdictGatesOnDevMapImpactAndContextCompleteness(t *testing.T) {
 				t.Fatalf("%s: got %+v, want %s with reason", name, v, PRVerdictNeedsReview)
 			}
 		})
+	}
+}
+
+func TestPRBlastMergesRawCompletenessEnvelopeAndPropagatesToVerdict(t *testing.T) {
+	root, base, head, _ := makeTestGitRepo(t)
+	rawBlast, err := json.Marshal(map[string]any{
+		"change":        base + ".." + head,
+		"complete":      true,
+		"changed_files": []any{map[string]any{"path": "a.go", "status": map[string]any{"kind": "modified"}}},
+		"repository":    map[string]any{"root": root},
+		"seeds":         []any{map[string]any{"file_path": "a.go", "qualified_name": "a.go::A", "distance": 0}},
+		"impacted":      []any{},
+		"tests":         []any{},
+		"unattributed":  []any{},
+		"unavailable":   []any{},
+		"completeness_envelope": map[string]any{
+			"schema_version":   mapclient.CompletenessEnvelopeSchemaVersion,
+			"complete":         false,
+			"walk_incomplete":  "depth_cap_reached",
+			"truncated":        true,
+			"stale":            true,
+			"degraded_reasons": []string{"depth_cap_reached", "read config/.env failed"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dm := &fakeBlastDevmap{data: string(rawBlast)}
+	mod := &PRReviewModule{Deps: PRReviewDeps{Devmap: func(context.Context, string) DevmapClient { return dm }}}
+	view := mod.devmapImpactRunner(root, head, false)(context.Background(), base)
+	if view.report.Status != PRDevMapImpactUsed {
+		t.Fatalf("status = %q, reason = %q, want used", view.report.Status, view.report.Reason)
+	}
+	if view.report.Complete {
+		t.Fatalf("expected Complete=false when raw completeness_envelope is incomplete")
+	}
+	env := view.report.CompletenessEnvelope
+	if env == nil {
+		t.Fatalf("expected non-nil CompletenessEnvelope")
+	}
+	if env.Complete || !env.Truncated || !env.Stale || !env.IsWalkIncomplete() || *env.WalkIncomplete != "depth_cap_reached" {
+		t.Fatalf("merged CompletenessEnvelope missing raw flags: %+v", env)
+	}
+	if !slices.Contains(env.DegradedReasons, "depth_cap_reached") {
+		t.Fatalf("expected depth_cap_reached in DegradedReasons, got %v", env.DegradedReasons)
+	}
+	for _, r := range env.DegradedReasons {
+		if strings.Contains(r, ".env") {
+			t.Fatalf("secret path leaked into CompletenessEnvelope.DegradedReasons: %q", r)
+		}
+	}
+	if !prDevMapImpactIncompleteOrFailed(view.report) {
+		t.Fatalf("expected prDevMapImpactIncompleteOrFailed=true")
+	}
+
+	cleanGate := prgate.Report{Outcome: prgate.OutcomeSuccess}
+	v := prVerdict(cleanGate, 2, 2, nil, 0, nil, 0, "", 0, nil, &view.report, nil)
+	if v.Recommendation != PRVerdictNeedsReview {
+		t.Fatalf("verdict = %+v, want %s", v, PRVerdictNeedsReview)
+	}
+	decided := strings.Join(v.DecidedBy, "\n")
+	if !strings.Contains(decided, "devmap blast completeness envelope is incomplete") || !strings.Contains(decided, "depth_cap_reached") {
+		t.Fatalf("expected prVerdict DecidedBy to include structured completeness envelope degraded reasons, got:\n%s", decided)
+	}
+	if strings.Contains(decided, "0 unattributed, 0 unavailable") {
+		t.Fatalf("prVerdict fell back to generic incomplete message instead of envelope reasons:\n%s", decided)
+	}
+	if strings.Contains(decided, ".env") {
+		t.Fatalf("secret path leaked into prVerdict DecidedBy:\n%s", decided)
 	}
 }
