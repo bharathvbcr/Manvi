@@ -278,11 +278,17 @@ func (p *ExecPlacement) Clone() *ExecPlacement {
 	if p == nil {
 		return nil
 	}
+	cp := p.deepCopy()
+	return &cp
+}
+
+// deepCopy copies a placement that is known to exist.
+func (p *ExecPlacement) deepCopy() ExecPlacement {
 	cp := *p
 	if len(p.Phases) > 0 {
 		cp.Phases = slices.Clone(p.Phases)
 	}
-	return &cp
+	return cp
 }
 
 // Scrub returns a deep copy of p with scrub applied to every string field,
@@ -291,9 +297,9 @@ func (p *ExecPlacement) Scrub(scrub func(string) string) (*ExecPlacement, bool) 
 	if p == nil {
 		return nil, false
 	}
-	cp := p.Clone()
+	cp := p.deepCopy()
 	if scrub == nil {
-		return cp, false
+		return &cp, false
 	}
 	rewrote := false
 	watch := func(s string) string {
@@ -319,7 +325,7 @@ func (p *ExecPlacement) Scrub(scrub func(string) string) (*ExecPlacement, bool) 
 		ph.FallbackReason = watch(ph.FallbackReason)
 		ph.Error = watch(ph.Error)
 	}
-	return cp, rewrote
+	return &cp, rewrote
 }
 
 // Qualified reports whether the outcome was reached by anything other than the

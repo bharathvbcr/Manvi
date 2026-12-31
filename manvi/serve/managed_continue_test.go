@@ -1520,6 +1520,9 @@ func TestManagedQueueRPCEditDeleteReorderClear(t *testing.T) {
 	job.mu.Lock()
 	q1Receipt := cont.receipts["q1"]
 	job.mu.Unlock()
+	if q1Receipt == nil {
+		t.Fatal("deleted q1 left no receipt")
+	}
 	select {
 	case <-q1Receipt.done:
 		if q1Receipt.err == nil || q1Receipt.err.Code != ErrCancelled {

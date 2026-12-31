@@ -16,6 +16,7 @@ import (
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
+	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -284,9 +285,14 @@ func TestRunAutoFixRefusesAffectedTestsWithoutAllowVerificationExecUpfront(t *te
 		AutoFix:          &PRReviewAutoFixConfig{Enabled: true},
 	}
 
-	res, inTok, outTok := mod.runAutoFix(t.Context(), root, params, blast, nil, nil, nil, "", "", nil, comments, nil, nil, nil)
+	asked := 0
+	egress := &capturePromptProvider{onReq: func(llm.Request) { asked++ }}
+	res, inTok, outTok := mod.runAutoFix(t.Context(), root, params, blast, nil, nil, nil, "", "", egress, comments, nil, nil, nil)
 	if res == nil || res.Verified {
 		t.Fatalf("expected unverified auto-fix result, got %+v", res)
+	}
+	if asked != 0 {
+		t.Fatalf("an upfront refusal still asked the model %d times", asked)
 	}
 	if inTok != 0 || outTok != 0 {
 		t.Fatalf("expected 0 token spend on upfront refusal, got in=%d out=%d", inTok, outTok)

@@ -173,6 +173,9 @@ func TestQuotePathReadsAsThePlatformsOwnPath(t *testing.T) {
 // does not change what is allowed.
 func TestSingleLinkFileSystemsCannotBeEditedByACaller(t *testing.T) {
 	given := singleLinkFileSystems("linux")
+	if len(given) == 0 {
+		t.Fatal("linux has no allowed file systems, so this proves nothing")
+	}
 	given[0] = "nfs"
 	_ = append(given, "fuse")
 	if singleLinkFileSystemAllowed("linux", "nfs") || singleLinkFileSystemAllowed("linux", "fuse") || !singleLinkFileSystemAllowed("linux", "ext2/ext3/ext4") {

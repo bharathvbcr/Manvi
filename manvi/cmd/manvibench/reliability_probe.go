@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -86,6 +87,9 @@ func verifyReliabilityProbeRepo(ctx context.Context, benchRoot, dir, privateTmpD
 		wrapped, err := sandbox.WrapExecCommand(runCtx, BuildContainmentSpec(benchRoot, "", dir, privateTmpDir), argv)
 		if err != nil {
 			return false, fmt.Errorf("contain probe check: %w", err)
+		}
+		if wrapped == nil {
+			return false, errors.New("contain probe check: the sandbox returned no command")
 		}
 		defer func() { _ = wrapped.Close() }()
 		argv, extraFiles = wrapped.Argv, wrapped.ExtraFiles
