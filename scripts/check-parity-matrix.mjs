@@ -814,6 +814,21 @@ function evaluateReproducedRunGate({
     ) {
       return `tool_call_reliability run recorded timeout(s) for "${toolId}"`;
     }
+    const toolErrorStops = Array.isArray(diagnostics?.errorStops)
+      ? diagnostics.errorStops.filter(
+          (stop) => stop && stop.harness === toolId && typeof stop.count === "number" && stop.count > 0
+        )
+      : [];
+    if (toolErrorStops.length > 0) {
+      const detail = toolErrorStops
+        .map((stop) =>
+          typeof stop.total === "number" && stop.total > 0
+            ? `${stop.count}/${stop.total} ${stop.reason}`
+            : `${stop.count} ${stop.reason}`
+        )
+        .join(", ");
+      return `tool_call_reliability run recorded unfinished error stop(s) for "${toolId}" (${detail})`;
+    }
     if (diagnostics?.allZeroPassRate === true) {
       return "degenerate 0% pass rate across all harnesses in head_to_head.json";
     }
