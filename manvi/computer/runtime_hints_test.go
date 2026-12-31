@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -404,5 +405,63 @@ func TestRecoveryAllowlistReadsTheWholeSelector(t *testing.T) {
 	}
 	if _, err := recoverySelector(o, "send", allow); err == nil {
 		t.Error("the button of another group was allowed")
+	}
+}
+
+// The control that only a learned fallback finds is the one the secret is
+// written into, so what the application shows in it is hidden like the reviewed
+// one's.
+func TestSensitiveInputThroughAFallbackIsMasked(t *testing.T) {
+	o := observationFixture(t)
+	value := "held by the application"
+	o.Nodes = []Node{{ID: "card", Role: "edit", Name: "Renamed", Value: &value, Enabled: true, Editable: true, Handle: OSPathHandle(0, 3), Bounds: &Bounds{10, 10, 40, 20}}}
+	var records []Record
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, RunOptions{
+		Program: compileSensitiveEntry(t), Desktop: &testDesktop{observation: o},
+		Inputs:   map[string]workflow.Value{"card": {Type: "string", Text: "4111111111111111"}},
+		Session:  Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
+		OnRecord: func(r Record) error { records = append(records, r); return nil },
+		Hints:    &RuntimeHints{FallbackSelectors: map[string][]workflow.Selector{"card": {{NativePath: []uint32{0, 3}}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil || result.State.Phase != workflow.Completed {
+		t.Fatalf("%+v %v", result, err)
+	}
+	frames := 0
+	for _, r := range records {
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), value) {
+			t.Fatalf("record %s/%s shows what the control holds", r.Kind, r.Stage)
+		}
+		if r.Observation != nil && r.Observation.Screenshot != nil {
+			frames++
+			if px := maskedPixelRed(t, *r.Observation, 20, 20); px > 10000 {
+				t.Fatalf("record %s/%s left the control's pixels unmasked", r.Kind, r.Stage)
+			}
+		}
+	}
+	if frames == 0 {
+		t.Fatal("no recorded frame to check")
+	}
+}
+
+// Only a rung the run would try names a sensitive control: a picture has no
+// node, and a selector that is no fallback is never used.
+func TestSensitiveFallbackTargetsAreTheAcceptedRungs(t *testing.T) {
+	hints := &RuntimeHints{FallbackSelectors: map[string][]workflow.Selector{
+		"card":  {{Role: "text_field", Name: "Not a fallback"}, {Visual: &workflow.VisualAnchor{}}, {NativePath: []uint32{0, 3}}},
+		"other": {{NativePath: []uint32{0, 4}}},
+	}}
+	compiled := len(sensitiveInputTargets(compileSensitiveEntry(t).Capability()))
+	got := EffectivePolicy(compileSensitiveEntry(t), PrivacyPolicy{}, nil, hints).SensitiveTargets
+	if len(got) != compiled+1 || !slices.Equal(got[compiled].NativePath, []uint32{0, 3}) {
+		t.Fatalf("targets = %+v", got)
 	}
 }

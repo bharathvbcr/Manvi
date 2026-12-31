@@ -10,6 +10,7 @@ import (
 	"image/draw"
 	"image/png"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -50,8 +51,9 @@ func (p PrivacyPolicy) approvedSurface() (Surface, bool) {
 // whichever rung resolves is covered. A rung with no role, name, identifier or
 // native path (a purely visual anchor) is skipped: an empty selector matches every node,
 // and a visual rung has no semantic node to name. Such a target stays covered
-// by the string match only.
-func sensitiveInputTargets(c workflow.Capability) []Selector {
+// by the string match only. The learned fallbacks in hints that the run would try
+// for the step are rungs like the others.
+func sensitiveInputTargets(c workflow.Capability, hints ...*RuntimeHints) []Selector {
 	sensitive := make(map[string]bool, len(c.Parameters))
 	for _, p := range c.Parameters {
 		if p.Sensitive {
@@ -63,7 +65,18 @@ func sensitiveInputTargets(c workflow.Capability) []Selector {
 		if step.Input.Source != "input" || !sensitive[step.Input.Key] || (step.Kind != "set_value" && step.Kind != "type_text") {
 			continue
 		}
-		for _, rung := range c.Targets[step.Target].Ladder() {
+		rungs := slices.Clip(c.Targets[step.Target].Ladder())
+		for _, h := range hints {
+			if h == nil {
+				continue
+			}
+			for _, fallback := range h.FallbackSelectors[step.Target] {
+				if fallback.ValidateFallback(step) == nil {
+					rungs = append(rungs, fallback)
+				}
+			}
+		}
+		for _, rung := range rungs {
 			if s := selectorFrom(rung); s.Role != "" || s.Name != "" || s.Identifier != "" || len(s.NativePath) > 0 {
 				s.Visual = nil
 				out = append(out, s)
@@ -93,9 +106,10 @@ func (p PrivacyPolicy) Scrub(s string) string {
 // whatever the application echoes back) and the sensitive parameter values
 // themselves. StartRun uses it; a caller that sanitizes outside a run (an anchor
 // snapshot, a capture after a fence) should too, or those controls are masked
-// only by the literal string. The result owns its slices and carries its own
+// only by the literal string. A run that has RunOptions.Hints also writes through
+// the fallbacks learned in them, so pass the same hints. The result owns its slices and carries its own
 // run-scoped memory of where masked controls lay, so keep one per run.
-func EffectivePolicy(program *workflow.Program, policy PrivacyPolicy, inputs map[string]workflow.Value) PrivacyPolicy {
+func EffectivePolicy(program *workflow.Program, policy PrivacyPolicy, inputs map[string]workflow.Value, hints ...*RuntimeHints) PrivacyPolicy {
 	if policy.Surface != nil {
 		s := policy.Surface.Clone()
 		policy.Surface = &s
@@ -104,7 +118,7 @@ func EffectivePolicy(program *workflow.Program, policy PrivacyPolicy, inputs map
 	policy.SensitiveTargets = ownedSelectors(policy.SensitiveTargets)
 	if program != nil {
 		capability := program.Capability()
-		policy.SensitiveTargets = append(policy.SensitiveTargets, sensitiveInputTargets(capability)...)
+		policy.SensitiveTargets = append(policy.SensitiveTargets, ownedSelectors(sensitiveInputTargets(capability, hints...))...)
 		for _, parameter := range capability.Parameters {
 			if v, ok := inputs[parameter.Name]; parameter.Sensitive && ok {
 				policy.Watched = append(policy.Watched, v.Secrets()...)

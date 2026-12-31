@@ -195,7 +195,7 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 	opts.Inputs = inputCopy
 	opts.ReadOnlyAllowlist = ownedSelectors(opts.ReadOnlyAllowlist)
 	opts.Hints = cloneRuntimeHints(opts.Hints)
-	opts.Privacy = EffectivePolicy(opts.Program, opts.Privacy, opts.Inputs)
+	opts.Privacy = EffectivePolicy(opts.Program, opts.Privacy, opts.Inputs, opts.Hints)
 	surface := opts.Session.EffectiveSurface()
 	if surface.ValidIdentity() {
 		s := surface.Clone()
