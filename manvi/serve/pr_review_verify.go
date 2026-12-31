@@ -96,6 +96,17 @@ type PRVerifyCmdResult struct {
 	DurationMS int64
 	TimedOut   bool
 	Err        error
+
+	failures map[string]int // testFailures of the whole output, where the runner read it
+}
+
+// failureNames is what failed, read from the excerpt when the runner, such as an
+// injected one, did not read the whole output.
+func (r PRVerifyCmdResult) failureNames(argv []string) map[string]int {
+	if r.failures != nil || len(argv) == 0 {
+		return r.failures
+	}
+	return testFailures(strings.TrimSuffix(filepath.Base(argv[0]), ".exe"), r.Output)
 }
 
 // PRVerifyCmdRunner executes a bounded OS-contained command inside dir.

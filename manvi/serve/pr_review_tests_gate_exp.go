@@ -307,6 +307,8 @@ func privateCopyVerifyRunner(root, at string, opts verifyRunOptions) PRVerifyCmd
 			res.ExitCode, res.Err = -1, classifyVerifyBuildNotReady(program, res.ExitCode, output)
 		case opts.testsMustRun && ranNoTest(program, argv, res.ExitCode, output):
 			res.ExitCode, res.Err = -1, errNoTestRan
+		case res.ExitCode > 0 && runsTests(program, argv):
+			res.failures = testFailures(program, output) // the excerpt may have lost some
 		}
 		return res
 	}
@@ -687,8 +689,9 @@ func baselineHasTargets(baseDir string, g testplan.Group) bool {
 // a selection of nothing is reported as not run and never as silence. whole is for
 // a list of reached tests that was computed for other changes than these. When
 // baseline is non-nil and a planned command fails, the same command is replayed
-// against the unchanged tree; only if it fails there too is the check downgraded
-// to PRCheckNotRun with the baseline failure reason.
+// against the unchanged tree. Only if it fails there too, and names no failure
+// the unchanged tree does not have, is the check downgraded to PRCheckNotRun with
+// the baseline failure reason.
 func runAffectedTestsGate(ctx context.Context, root string, changed, reached []string, whole bool, runner PRVerifyCmdRunner, baseline baselineCheckFunc) []PRVerificationCheck {
 	groups, unplaced := planAffectedTestsGate(root, changed, reached, whole)
 	var (
@@ -714,7 +717,13 @@ func runAffectedTestsGate(ctx context.Context, root string, changed, reached []s
 				Reason: fmt.Sprintf("affected test invocation cap (%d) reached", maxPRAffectedTestRuns)})
 			continue
 		}
-		res := runner(ctx, filepath.Join(root, filepath.FromSlash(g.WorkDir)), g.Argv, maxPRVerifyCheckTimeout)
+		argv := g.Argv
+		if baseline != nil && g.Runner == testplan.RunnerCargo {
+			// cargo stops at the first target that fails, which would leave the
+			// failures behind it out of the comparison.
+			argv = append(slices.Clone(argv), "--no-fail-fast")
+		}
+		res := runner(ctx, filepath.Join(root, filepath.FromSlash(g.WorkDir)), argv, maxPRVerifyCheckTimeout)
 		chk := verifyCmdResultToCheck(name, PRCheckKindAffectedTests, g.Targets, res)
 		if chk.Status == PRCheckFailed && baseline != nil && ctx.Err() == nil {
 			if !baseReady {
@@ -722,11 +731,17 @@ func runAffectedTestsGate(ctx context.Context, root string, changed, reached []s
 				baseDir, baseRunner, baseCleanup, baseErr = baseline(ctx)
 			}
 			if baseErr == nil && baseRunner != nil && baselineHasTargets(baseDir, g) {
-				baseRes := baseRunner(ctx, filepath.Join(baseDir, filepath.FromSlash(g.WorkDir)), g.Argv, maxPRVerifyCheckTimeout)
+				baseRes := baseRunner(ctx, filepath.Join(baseDir, filepath.FromSlash(g.WorkDir)), argv, maxPRVerifyCheckTimeout)
 				baseChk := verifyCmdResultToCheck(name, PRCheckKindAffectedTests, g.Targets, baseRes)
 				chk.DurationMS += baseRes.DurationMS
 				missingNewCrate := g.Kind == testplan.LangRust && strings.Contains(baseRes.Output, "did not match any packages")
+				failures, baseFailures := res.failureNames(argv), baseRes.failureNames(argv)
+				added := newTestFailures(failures, baseFailures)
 				switch {
+				case baseChk.Status == PRCheckFailed && !missingNewCrate && len(added) > 0:
+					chk.Reason += "; the unchanged tree fails too, but not in: " + testFailureList(added)
+				case baseChk.Status == PRCheckFailed && !missingNewCrate && len(failures) == 0 && len(baseFailures) > 0:
+					chk.Reason += "; the unchanged tree fails too, but in named tests, and this failure names none"
 				case baseChk.Status == PRCheckFailed && !missingNewCrate:
 					chk.Status = PRCheckNotRun
 					chk.Reason = fmt.Sprintf("command also failed on the unchanged tree (%s): %s", baseChk.Reason, chk.Reason)
