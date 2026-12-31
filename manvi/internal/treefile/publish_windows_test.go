@@ -108,7 +108,7 @@ func TestASingleLinkPublishOnTheRunnersVolumeReadsBack(t *testing.T) {
 // verify"), not as an ordinary failure, and publishes nothing.
 func TestAPublishAVolumeCannotConfirmIsCouldNotConfirm(t *testing.T) {
 	if !errors.Is(windows.ERROR_NOT_SUPPORTED, errors.ErrUnsupported) {
-		t.Skip("ERROR_NOT_SUPPORTED does not match errors.ErrUnsupported on this Go")
+		t.Fatal("ERROR_NOT_SUPPORTED does not match errors.ErrUnsupported on this Go, so cannotConfirm no longer sees the answer")
 	}
 	left, err := publishAnswering(t, func(*os.Root, string) error {
 		return fmt.Errorf("asking the volume what it is: %w", windows.ERROR_NOT_SUPPORTED)

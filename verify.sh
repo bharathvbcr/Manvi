@@ -1294,8 +1294,15 @@ if (( FUZZ )); then
     before="$(count_files "$corpus")"
     # -run '^$' so the seed corpus does not run twice: the engine replays the
     # seeds itself while gathering baseline coverage.
+    #
+    # -fuzzminimizetime because its default is 60s for each input that reaches
+    # new coverage, longer than a base round, and a worker that is shrinking one
+    # explores nothing. A target whose inputs are long and slow to run spent its
+    # budget there: in 60s FuzzFormats ran 38,866 inputs and found 157 of
+    # interest with the default, 286,749 and 1,184 with this. It bounds the
+    # shrinking of a failing input too, which is still written out, only longer.
     if ! out="$( (cd manvi && go test -run '^$' -fuzz "^${fn}\$" -fuzztime "${seconds}s" \
-        -parallel "$fuzz_workers" "$pkg" 2>&1) )"; then
+        -fuzzminimizetime 10x -parallel "$fuzz_workers" "$pkg" 2>&1) )"; then
       # A finding writes the input that produced it. An engine error does not,
       # and the two must not report the same thing: one is a defect in this
       # repository, the other is this gate mis-scheduling itself. Neither is

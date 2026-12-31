@@ -561,7 +561,10 @@ func TestStubFileSystemForTestRefusesAnAllowedFileSystem(t *testing.T) {
 		}
 		return name
 	}
-	allowed := singleLinkFileSystems[runtime.GOOS]
+	allowed := singleLinkFileSystems(runtime.GOOS)
+	if (runtime.GOOS == "linux" || runtime.GOOS == "darwin") && len(allowed) == 0 {
+		t.Fatalf("no file system is allowed on %s, so no stub of one was refused", runtime.GOOS)
+	}
 	for _, name := range allowed {
 		func() {
 			defer func() {
@@ -574,9 +577,6 @@ func TestStubFileSystemForTestRefusesAnAllowedFileSystem(t *testing.T) {
 		if got := asks(); got != actual {
 			t.Fatalf("after the refused stub of %q the file system reads as %q; want the actual %q", name, got, actual)
 		}
-	}
-	if len(allowed) == 0 && singleLinkFileSystemAllowed(runtime.GOOS, actual) {
-		t.Fatalf("%s allows %q, which its allow-list does not name", runtime.GOOS, actual)
 	}
 	// A refused name is stubbed, and restored by restore and again by the
 	// cleanup; nested stubs restore last in, first out.
@@ -609,5 +609,29 @@ func TestUnixCausesThatCannotConfirmASingleLinkSaySo(t *testing.T) {
 	}
 	if err := cannotConfirm(syscall.EIO); errors.Is(err, ErrCannotConfirmSingleLink) {
 		t.Fatalf("cannotConfirm(EIO) = %v; an I/O error is not a step the platform lacks", err)
+	}
+}
+
+// A path in a probe's answer is quoted: its spelling can be the repository's, and
+// a line break in it must not read as a line of doctor's own.
+func TestAProbesErrorQuotesThePathItStoppedAt(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "a\nb")
+	if err := os.Mkdir(base, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(base, "missing"), filepath.Join(base, "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct{ name, anchor, rel, path string }{
+		{"a component that is a file", base, filepath.Join("file", "artifacts"), filepath.Join(base, "file")},
+		{"an anchor that dangles", filepath.Join(base, "dangling"), "artifacts", filepath.Join(base, "dangling")},
+	} {
+		_, err := ProbeSingleLinkFileSystemUnder(c.anchor, c.rel)
+		if !errors.Is(err, ErrRefused) || !strings.Contains(err.Error(), QuotePath(c.path)) || strings.Contains(err.Error(), "\n") {
+			t.Errorf("%s: %v; want a refusal naming %s on one line", c.name, err, QuotePath(c.path))
+		}
 	}
 }

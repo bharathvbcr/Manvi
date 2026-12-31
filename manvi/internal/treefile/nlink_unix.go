@@ -69,7 +69,7 @@ func singleLinkFileSystemNamed(root *os.Root, f *os.File, name string) (string, 
 func probeDirectory(root *os.Root) (string, error) {
 	d, err := root.Open(".")
 	if err != nil {
-		return "", fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, root.Name(), err)
+		return "", fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, QuotePath(root.Name()), err)
 	}
 	defer func() { _ = d.Close() }()
 	return singleLinkFileSystemNamed(root, d, ".")

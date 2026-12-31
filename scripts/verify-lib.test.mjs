@@ -448,6 +448,21 @@ test("the job that runs the bench leg installs ruff at the pinned version", () =
   assert.match(VERSIONS.RUFF_VERSION, /^\d+\.\d+\.\d+$/);
 });
 
+test("every job that runs the checks leg checks out the whole history", () => {
+  // check-release asks git whether HEAD keeps the commit manvi/go.mod pins
+  // hosttelemetry to. A shallow clone does not have that commit, so the question
+  // degrades to NOT COVERED and the log guard fails the job: the nightly fuzz
+  // job did, while the gate job, which clones in full, passed.
+  const jobs = WORKFLOW.slice(WORKFLOW.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
+  const checksJobs = jobs.filter((j) => /leg: checks|leg: \[[^\]]*\bchecks\b/.test(j));
+  assert.ok(checksJobs.length > 0, "no job runs the checks leg");
+  for (const job of checksJobs) {
+    const checkout = job.split(/^ {6}- /m).find((step) => step.startsWith("uses: actions/checkout@"));
+    assert.ok(checkout, `${job.split(":")[0]} checks nothing out`);
+    assert.match(checkout, /fetch-depth: 0$/m, `${job.split(":")[0]} clones without history`);
+  }
+});
+
 test("every job that runs the checks leg starts the pinned local model server before verify.sh", () => {
   // verify.sh's local provider gate makes its one real tool-calling round trip
   // only when a local server answers; with none it reports NOT COVERED, and that
