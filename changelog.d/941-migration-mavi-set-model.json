@@ -1,0 +1,12 @@
+{
+  "kind": "migration",
+  "consumers": [
+    "waylode",
+    "serve"
+  ],
+  "summary": "Added `work.mavi.set_model` (`MaviSetModelParams`, `MaviSetModelResult`) to switch the local model of a running `\"manvi\"` Mavi session between turns. Other providers, invalid model names and a session with a turn in flight are refused.",
+  "migration_steps": [
+    "No action is needed to keep working. Regenerate types from `contracts/serve.ops.schema.json` to call the new op."
+  ],
+  "pr": 941
+}

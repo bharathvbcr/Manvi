@@ -79,6 +79,7 @@
       "work.mavi.interrupt",
       "work.mavi.poll",
       "work.mavi.send",
+      "work.mavi.set_model",
       "work.mavi.start",
       "work.mavi.stop",
       "work.notifications.ack",
@@ -419,6 +420,10 @@
       "params": "MaviSendParams",
       "result": "OKResult"
     },
+    "work.mavi.set_model": {
+      "params": "MaviSetModelParams",
+      "result": "MaviSetModelResult"
+    },
     "work.mavi.start": {
       "params": "MaviStartParams",
       "result": "MaviStartResult"
@@ -727,6 +732,7 @@
     "work.mavi.interrupt": "ignore",
     "work.mavi.poll": "ignore",
     "work.mavi.send": "ignore",
+    "work.mavi.set_model": "ignore",
     "work.mavi.start": "ignore",
     "work.mavi.stop": "ignore",
     "work.notifications.ack": "reject",
@@ -4047,6 +4053,34 @@
       "required": false,
       "fields": {
         "message": {
+          "type": "string",
+          "required": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "MaviSetModelParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "MaviSetModelResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "model": {
           "type": "string",
           "required": true
         },
