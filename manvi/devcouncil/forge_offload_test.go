@@ -1,8 +1,10 @@
 package devcouncil
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -10,6 +12,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -956,4 +959,225 @@ func mustJSON(t *testing.T, v any) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+type liveSignalWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	needle  string
+	seen    chan struct{}
+	once    sync.Once
+	failErr error
+}
+
+func (w *liveSignalWriter) Write(p []byte) (int, error) {
+	if w.failErr != nil {
+		return 0, w.failErr
+	}
+	w.mu.Lock()
+	_, _ = w.buf.Write(p)
+	matched := w.needle != "" && strings.Contains(w.buf.String(), w.needle)
+	w.mu.Unlock()
+	if matched && w.seen != nil {
+		w.once.Do(func() { close(w.seen) })
+	}
+	return len(p), nil
+}
+
+func (w *liveSignalWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+
+	t.Run("streams start line before exit and retains head, single truncation note, and failure tail", func(t *testing.T) {
+		root := t.TempDir()
+		gateFile := filepath.Join(t.TempDir(), "release-gate")
+		fakeBin := filepath.Join(t.TempDir(), "forge-route")
+		script := "#!/bin/sh\n" +
+			"printf 'FORGE_OFFLOAD_START_LINE\\n'\n" +
+			"i=0\n" +
+			"while [ ! -f \"" + gateFile + "\" ] && [ $i -lt 500 ]; do\n" +
+			"  sleep 0.02\n" +
+			"  i=$((i + 1))\n" +
+			"done\n" +
+			"head -c 1400000 /dev/zero | tr '\\0' 'a'\n" +
+			"printf '\\nFORGE_FAILURE_SUMMARY: test Foo failed (exit 1)\\n' >&2\n" +
+			"exit 1\n"
+		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+		sink := &liveSignalWriter{
+			needle: "FORGE_OFFLOAD_START_LINE",
+			seen:   make(chan struct{}),
+		}
+		reg := &Registry{
+			deps: Deps{
+				Root:               root,
+				ForgeRouteBin:      fakeBin,
+				ForgeOffloadOutput: sink,
+			},
+		}
+
+		type offloadOutcome struct {
+			outText        string
+			exitCode       int
+			timedOut       bool
+			runErr         error
+			offloaded      bool
+			fallbackReason string
+		}
+		done := make(chan offloadOutcome, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		go func() {
+			out, code, timedOut, runErr, offloaded, fb := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+			done <- offloadOutcome{out, code, timedOut, runErr, offloaded, fb}
+		}()
+
+		select {
+		case <-sink.seen:
+			// Confirmed: live output arrived before the gate file was written.
+		case res := <-done:
+			t.Fatalf("tryForgeOffloadDetailed exited before live start line was observed: offloaded=%v code=%d err=%v out=%q",
+				res.offloaded, res.exitCode, res.runErr, res.outText)
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for live start line on ForgeOffloadOutput")
+		}
+
+		// Ensure the process is still waiting on the gate before we release it.
+		select {
+		case res := <-done:
+			t.Fatalf("fake forge-route exited before gate file was created: code=%d err=%v", res.exitCode, res.runErr)
+		default:
+		}
+
+		if err := os.WriteFile(gateFile, []byte("go\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		res := <-done
+		if !res.offloaded || res.timedOut || res.runErr != nil || res.exitCode != 1 || res.fallbackReason != "" {
+			t.Fatalf("unexpected outcome: offloaded=%v code=%d timedOut=%v err=%v fb=%q",
+				res.offloaded, res.exitCode, res.timedOut, res.runErr, res.fallbackReason)
+		}
+		if !strings.Contains(res.outText, "FORGE_OFFLOAD_START_LINE") {
+			t.Fatalf("captured output lost head start line")
+		}
+		if !strings.Contains(res.outText, "FORGE_FAILURE_SUMMARY: test Foo failed (exit 1)") {
+			t.Fatalf("captured output lost final failure summary tail")
+		}
+		if count := strings.Count(res.outText, "[output truncated:"); count != 1 {
+			t.Fatalf("expected exactly 1 truncation marker, got %d", count)
+		}
+		if !strings.Contains(sink.String(), "FORGE_FAILURE_SUMMARY: test Foo failed (exit 1)") {
+			t.Fatalf("live sink did not receive final failure summary")
+		}
+	})
+
+	t.Run("nil ForgeOffloadOutput keeps head and tail cleanly", func(t *testing.T) {
+		root := t.TempDir()
+		fakeBin := filepath.Join(t.TempDir(), "forge-route-nil")
+		script := "#!/bin/sh\n" +
+			"printf 'HEAD_NIL_SINK\\n'\n" +
+			"head -c 1300000 /dev/zero | tr '\\0' 'b'\n" +
+			"printf '\\nTAIL_NIL_SINK\\n'\n" +
+			"exit 2\n"
+		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+		reg := &Registry{deps: Deps{Root: root, ForgeRouteBin: fakeBin}}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		out, code, timedOut, runErr, offloaded, fb := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		if !offloaded || timedOut || runErr != nil || code != 2 || fb != "" {
+			t.Fatalf("unexpected outcome: offloaded=%v code=%d timedOut=%v err=%v fb=%q", offloaded, code, timedOut, runErr, fb)
+		}
+		if !strings.Contains(out, "HEAD_NIL_SINK") || !strings.Contains(out, "TAIL_NIL_SINK") {
+			t.Fatalf("expected both head and tail in output")
+		}
+		if count := strings.Count(out, "[output truncated:"); count != 1 {
+			t.Fatalf("expected exactly 1 truncation marker, got %d", count)
+		}
+	})
+
+	t.Run("failing ForgeOffloadOutput writer does not fail or SIGPIPE subprocess", func(t *testing.T) {
+		root := t.TempDir()
+		doneFile := filepath.Join(t.TempDir(), "completed")
+		fakeBin := filepath.Join(t.TempDir(), "forge-route-errsink")
+		script := "#!/bin/sh\n" +
+			"printf 'HEAD_FAILING_SINK\\n'\n" +
+			"head -c 1300000 /dev/zero | tr '\\0' 'c'\n" +
+			"printf '\\nTAIL_FAILING_SINK\\n'\n" +
+			"touch \"" + doneFile + "\"\n" +
+			"exit 0\n"
+		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+		reg := &Registry{
+			deps: Deps{
+				Root:               root,
+				ForgeRouteBin:      fakeBin,
+				ForgeOffloadOutput: &liveSignalWriter{failErr: errors.New("broken output sink")},
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		out, code, timedOut, runErr, offloaded, fb := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
+			t.Fatalf("unexpected outcome: offloaded=%v code=%d timedOut=%v err=%v fb=%q", offloaded, code, timedOut, runErr, fb)
+		}
+		if _, err := os.Stat(doneFile); err != nil {
+			t.Fatalf("script did not complete with failing sink: %v", err)
+		}
+		if !strings.Contains(out, "HEAD_FAILING_SINK") || !strings.Contains(out, "TAIL_FAILING_SINK") {
+			t.Fatalf("expected head and tail despite failing sink")
+		}
+	})
+
+	t.Run("exit 78 fallback preserves sanitized first-line advisory", func(t *testing.T) {
+		root := t.TempDir()
+		fakeBin := filepath.Join(t.TempDir(), "forge-route-fb78")
+		script := "#!/bin/sh\n" +
+			"printf 'forge-route: local fallback (mac calm)\\n' >&2\n" +
+			"head -c 1200000 /dev/zero | tr '\\0' 'd'\n" +
+			"printf '\\nTRAILING_LINE\\n'\n" +
+			"exit 78\n"
+		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+		sink := &liveSignalWriter{}
+		reg := &Registry{
+			deps: Deps{
+				Root:               root,
+				ForgeRouteBin:      fakeBin,
+				ForgeOffloadOutput: sink,
+			},
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+
+		out, code, timedOut, runErr, offloaded, fb := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		if offloaded || timedOut || runErr != nil || code != 0 || out != "" {
+			t.Fatalf("unexpected fallback outcome: offloaded=%v code=%d timedOut=%v err=%v out=%q", offloaded, code, timedOut, runErr, out)
+		}
+		if !strings.Contains(fb, "forge-route local fallback (exit 78): forge-route: local fallback (mac calm)") {
+			t.Fatalf("fallbackReason = %q, want sanitized first line", fb)
+		}
+	})
 }
