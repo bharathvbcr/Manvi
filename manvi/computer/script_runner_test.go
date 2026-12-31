@@ -124,7 +124,6 @@ func TestScriptRunnerAllowlistedCommandScrubsEnvAndBoundsOutput(t *testing.T) {
 		AllowedRoots:        []string{root},
 		AllowedEnvKeys:      []string{"PATH", "JARVIS_ALLOWED_VAR"},
 		MaxOutputBytes:      4096,
-		TrustHostBuilt:      true,
 		TimeoutSeconds:      5,
 	}, stubCommandGate{fn: func(_ context.Context, req CommandPolicyRequest) (CommandPolicyDecision, error) {
 		capturedReq = req
@@ -132,19 +131,18 @@ func TestScriptRunnerAllowlistedCommandScrubsEnvAndBoundsOutput(t *testing.T) {
 	}})
 
 	step := workflow.Step{
-		ID:        "check_env",
-		Kind:      "run_command",
-		Effect:    "read",
-		Root:      root,
-		Command:   "env",
-		Argv:      []string{"env"},
-		HostBuilt: true,
+		ID:      "check_env",
+		Kind:    "run_command",
+		Effect:  "read",
+		Root:    root,
+		Command: "env",
+		Argv:    []string{"env"},
 	}
 	dec, checkRec := runner.Check(context.Background(), step, PrivacyPolicy{})
 	if dec != SafetyAllow {
 		t.Fatalf("Check decision=%s rec=%+v", dec, checkRec)
 	}
-	if !capturedReq.EnforceAllowlist || capturedReq.Root != root || capturedReq.SecretGateStatus != "clean" || len(capturedReq.HostArgv) != 1 || capturedReq.HostArgv[0] != "env" {
+	if !capturedReq.EnforceAllowlist || capturedReq.Root != root || capturedReq.SecretGateStatus != "clean" {
 		t.Fatalf("policy.check.command request missing required bindings: %+v", capturedReq)
 	}
 
@@ -417,15 +415,14 @@ func TestHybridScriptToGUIWorkflow(t *testing.T) {
 		Outcomes: []workflow.OutcomeDef{{ID: "done", Kind: "success", Description: "Done"}},
 		Steps: []workflow.Step{
 			{
-				ID:        "cli_step",
-				Kind:      "run_command",
-				Effect:    "read",
-				Root:      root,
-				Command:   "echo hybrid-payload",
-				Argv:      []string{"echo", "hybrid-payload"},
-				HostBuilt: true,
-				Output:    "cli_out",
-				Next:      "gui_fill",
+				ID:      "cli_step",
+				Kind:    "run_command",
+				Effect:  "read",
+				Root:    root,
+				Command: "echo hybrid-payload",
+				Argv:    []string{"echo", "hybrid-payload"},
+				Output:  "cli_out",
+				Next:    "gui_fill",
 			},
 			{
 				ID:     "gui_fill",

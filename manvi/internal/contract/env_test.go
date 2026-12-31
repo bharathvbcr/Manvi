@@ -46,6 +46,8 @@ var knownDynamicEnvReads = map[string]string{
 	"cmd/manvibench/drivers.go name":             "the loop over scopedProviderEnvNames: a fixed literal list of the selected provider's credential names (each documented in the provider tables), forwarded only to manvibench's manvi-cli child and only under --forward-provider-credentials (default off), never interpreted by the harness",
 	"childenv/childenv.go name":                  "allowlistedEnv's loop over gitAllowlist, awsCLIAllowlist and awsCLIFolders: fixed literal lists in that file, forwarded to a git or AWS CLI child and never interpreted by the harness",
 	"credentials/brokersource_unix.go name":      "firstNonEmptyEnv's loop over the MANVI_CRED_BROKER_* and WAYLODE_CRED_BROKER_* constants its callers in that file pass; documented with the credential broker",
+	"computer/offdesktop.go name":                "the loop over baseOffDesktopEnvAllowlist and the operator's AllowedEnv names, forwarded to a workflow's off-desktop child after provider credentials are removed and never interpreted by the harness",
+	"computer/script_runner.go k":                "the loop over the operator's AllowedEnvKeys, forwarded to a workflow's script child without the withheld credentials and never interpreted by the harness",
 	"cmd/manvibench/drivers.go dcgrep.BinaryEnv": "the same constant, read to give the in-process benchmark agent the search companion the shipped command uses",
 }
 

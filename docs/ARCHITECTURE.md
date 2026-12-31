@@ -475,6 +475,7 @@ Manvi/
 │   ├── proc/                  # Process group supervision for child commands
 │   ├── repomap/               # Code graph adjacency engine
 │   ├── safefile/              # Contained file reads and writes
+│   ├── secretredact/          # Credential patterns applied to workflow script records
 │   └── testsupport/           # Test-only helpers that build the Rust binaries on demand
 │
 ├── native/                    # Native desktop broker workspace (Rust, edition 2024: desktop-core/macos/windows/linux, manvi-desktop)

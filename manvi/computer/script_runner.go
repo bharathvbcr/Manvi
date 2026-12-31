@@ -39,19 +39,16 @@ type ScriptPolicyConfig struct {
 	AllowedBrowserOrigins []string
 	AlwaysConfirmBinaries []string
 	UnattendedChange      bool
-	// TrustHostBuilt lets a step marked host_built be judged by the policy's
-	// table of host commands. Only a host that writes its own capabilities may
-	// set it: the mark itself is words the artifact supplies.
-	TrustHostBuilt bool
-	MaxOutputBytes int
-	TimeoutSeconds int
+	MaxOutputBytes        int
+	TimeoutSeconds        int
 }
 
 // CommandPolicyRequest mirrors serve.CommandCheckParams so manvi/computer can
 // evaluate commands through policy.check.command without importing manvi/serve.
+// It has no way to say the host built the command: the words come from a
+// workflow artifact, and only the serve plane may waive a refusal for its host.
 type CommandPolicyRequest struct {
 	Command          string
-	HostArgv         []string
 	AllowedCommands  []string
 	EnforceAllowlist bool
 	Root             string
@@ -235,9 +232,6 @@ func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy P
 			EnforceAllowlist: true,
 			Root:             step.Root,
 			SecretGateStatus: "clean",
-		}
-		if sr.Policy.TrustHostBuilt && step.HostBuilt && len(argv) > 0 {
-			req.HostArgv = append([]string(nil), argv...)
 		}
 		dec, err := sr.CommandGate.CheckCommand(ctx, req)
 		if err != nil {

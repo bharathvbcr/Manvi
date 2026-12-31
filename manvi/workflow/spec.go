@@ -516,13 +516,12 @@ type Step struct {
 	EnvKeys    []string         `json:"env_keys,omitempty"`
 	HTTP       *HTTPRequestSpec `json:"http,omitempty"`
 	Exec       *ExecScriptSpec  `json:"exec,omitempty"`
-	HostBuilt  bool             `json:"host_built,omitempty"`
 }
 
 // setsHostFields reports whether s sets a field that only off-desktop kinds read.
 func (s Step) setsHostFields() bool {
 	return s.Command != "" || s.Argv != nil || s.Script != "" || s.Language != "" || s.Origin != "" ||
-		s.Root != "" || s.EnvKeys != nil || s.HostBuilt || s.HTTP != nil || s.Exec != nil
+		s.Root != "" || s.EnvKeys != nil || s.HTTP != nil || s.Exec != nil
 }
 
 // IsScript reports whether s is a host-plane script step kind.
