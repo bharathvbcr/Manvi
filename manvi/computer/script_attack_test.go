@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -47,6 +48,33 @@ func TestALinkInsideARootIsNoWayToAProgramOutside(t *testing.T) {
 		sr := NewScriptRunner(ScriptPolicyConfig{AllowedBinaries: []string{"cat"}, AllowedRoots: []string{root}}, stubCommandGate{})
 		if d, rec := sr.Check(context.Background(), readStep(root, "cat", "x"), PrivacyPolicy{}); d != want {
 			t.Errorf("PATH %s: %s %s, want %s", path, d, rec.PolicyRule, want)
+		}
+	}
+}
+
+// The words of a command are cut at any Unicode space, and the rules read only
+// the ASCII ones, so they have to be given the words as they were cut.
+func TestAnOddSpaceHidesNoWordFromTheRules(t *testing.T) {
+	root := t.TempDir()
+	policy := ScriptPolicyConfig{AllowedBinaries: []string{"rm", "env", "git"}, AllowedRoots: []string{root}, ReadOnlyCommands: []string{"git*"}}
+	sr := NewScriptRunner(policy, stubCommandGate{})
+	for _, space := range []string{" ", "  ", "\t", "\v", "\u00a0", "\u2003"} {
+		for command, want := range map[string]SafetyDecision{"rm -rf /": SafetyDeny, "env sudo id": SafetyDeny, "git push": SafetyConfirm} {
+			step := workflow.Step{ID: "s", Kind: "run_command", Effect: "read", Root: root, Command: strings.ReplaceAll(command, " ", space)}
+			if d, rec := sr.Check(t.Context(), step, PrivacyPolicy{}); d != want {
+				t.Errorf("%q: %s %s, want %s", step.Command, d, rec.SafetyRule, want)
+			}
+		}
+	}
+}
+
+func TestProgramNameDropsAWindowsExtension(t *testing.T) {
+	for name, want := range map[string]string{"git": "git", "Git.EXE": "Git", "run.cmd": "run", "python3.12": "python3.12", ".exe": ".exe"} {
+		if got := programName(name, true); got != want {
+			t.Errorf("programName(%q) = %q, want %q", name, got, want)
+		}
+		if got := programName(name, false); got != name {
+			t.Errorf("programName(%q) off Windows = %q", name, got)
 		}
 	}
 }

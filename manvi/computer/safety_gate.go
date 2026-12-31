@@ -3,6 +3,7 @@ package computer
 import (
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
@@ -256,7 +257,16 @@ func alwaysConfirms(entry, kind, binary string) bool {
 		return false // Its binary is a label of this package, not a program on PATH.
 	}
 	same, known := sameProgram(entry, binary)
-	return same || (!known && strings.EqualFold(filepath.Base(entry), base))
+	windows := runtime.GOOS == "windows"
+	return same || (!known && strings.EqualFold(programName(filepath.Base(entry), windows), programName(base, windows)))
+}
+
+// programName is base without the extension that Windows lets a caller leave out.
+func programName(base string, windows bool) string {
+	if ext := filepath.Ext(base); windows && ext != base && slices.Contains([]string{".exe", ".com", ".bat", ".cmd"}, strings.ToLower(ext)) {
+		return strings.TrimSuffix(base, ext)
+	}
+	return base
 }
 
 func (g *SafetyGate) stage2AlwaysConfirm(step workflow.Step, binary, commandLine string) (string, string, bool) {

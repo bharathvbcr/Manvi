@@ -457,7 +457,10 @@ func scriptInvocation(step workflow.Step) invocation {
 func commandInvocation(step workflow.Step) invocation {
 	text := strings.TrimSpace(step.Command)
 	if len(step.Argv) == 0 {
-		inv := invocation{argv: strings.Fields(text), line: text}
+		// The line is the words as they were cut: at any Unicode space, of which
+		// the rules that read the line know only some.
+		words := strings.Fields(text)
+		inv := invocation{argv: words, line: strings.Join(words, " ")}
 		if len(inv.argv) == 0 {
 			inv.err = errors.New("run_command has nothing to run")
 			return inv
