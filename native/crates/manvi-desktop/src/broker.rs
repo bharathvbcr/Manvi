@@ -264,6 +264,9 @@ fn read_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<V
     }
 }
 
+/// What runs a script that names no interpreter, as the sandbox of this OS has it.
+const DEFAULT_SHELL: &str = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+
 /// Runs a script action in the sandbox of this OS, or refuses. There is no way
 /// to run one without.
 fn run_script(request: WorkerRequest) -> Result<Value> {
@@ -1086,8 +1089,7 @@ fn dispatch(
                         "Session has no sandbox manifest for script execution",
                     )
                 })?;
-                let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
-                resolve_script_invocation(&action, &manifest, shell)?;
+                resolve_script_invocation(&action, &manifest, DEFAULT_SHELL)?;
                 Some(manifest)
             } else {
                 None
@@ -3649,7 +3651,7 @@ mod tests {
         sessions.get_mut("session").unwrap().sandbox = Some(SandboxManifest {
             read_paths: vec!["/tmp".into()],
             write_paths: vec!["/tmp".into()],
-            allowed_binaries: vec!["/bin/sh".into()],
+            allowed_binaries: vec![DEFAULT_SHELL.into()],
             network_mode: desktop_core::NetworkEgressMode::DenyAll,
             network_egress: vec![],
             denied_paths: vec![],
