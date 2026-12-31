@@ -263,9 +263,9 @@ func TestHumanRevalidationRefusesChangesAndLateInput(t *testing.T) {
 				d.onFocus = func(o *Observation) { o.Nodes[1].ID = o.Nodes[0].ID }
 			}
 			d.mu.Unlock()
-			// The focus in cancelled_focus cancels ctx, which can happen before Send
-			// has seen the reply it is also waiting for.
-			if err := run.Send(ctx, control); err != nil && (scenario != "cancelled_focus" || !errors.Is(err, context.Canceled)) {
+			// cancelled_focus cancels ctx from inside the admitted action. Send still
+			// answers that it was admitted.
+			if err := run.Send(ctx, control); err != nil {
 				t.Fatal(err)
 			}
 			if scenario == "cancelled_focus" {
