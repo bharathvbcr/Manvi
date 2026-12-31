@@ -158,6 +158,32 @@ same typed predicate as `assert`, reobserves with a 200 ms command delay, and <!
 pauses after the configured observation-attempt bound. The pure reducer contains
 no provider, driver, network or clock imports; offline replay cannot send input.
 
+### Steps that need no window
+
+`schema_version: 2` adds five step kinds that run on the host. Version 1 refuses
+them and their fields.
+
+| Kind | What it says | Who allows it |
+| --- | --- | --- |
+| `http_request` | `http`: method, URL, headers and body from references, `extract_path` | `OffDesktopPolicy.AllowedHosts`, checked again on every redirect |
+| `exec_script` | `exec`: binary, arguments from references, optional `sha256`, `extract_path` | `OffDesktopPolicy.AllowedBinaries` and `AllowedScriptDigests` |
+| `run_command` | `argv` or `command` without shell syntax, `root`, `env_keys` | `ScriptPolicyConfig`, `policy.check.command`, `SafetyGate` |
+| `run_applescript` | `script`, `language`, `root` | the same, without the command gate |
+| `run_browser_script` | `script`, `origin`, `root`; needs a host-supplied executor | the same, plus `AllowedBrowserOrigins` |
+
+A `change` waits for approval; the script policy may waive that with
+`unattended_change`. A `read` HTTP request can only be `GET` or `HEAD`. A change
+that fails after it started ends the run as `outcome_unknown`. A `dry_run` or
+`guide` run records these steps as planned and starts none; a step whose output
+later steps need then ends the run. These programs are not in the native
+sandbox: that is the broker's `run_command`, `run_script` and
+`eval_browser_script` actions.
+
+A version 2 capability can also name `tiers` (`off_desktop`, `ui`, `hybrid`),
+each a full list of steps for the same outcome. `Program.SelectTier` returns the
+program for one, with the digest of the whole artifact. A program without
+interface steps needs no `Desktop`.
+
 `computer.StartRun` owns input/privacy snapshots and serializes state transitions.
 A sent receipt requires a fresh post-action capture. Pausing at this stage saves
 `ResumePhase=post_action`; resume recaptures without repeating the input. Safe

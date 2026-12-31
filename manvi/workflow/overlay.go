@@ -103,9 +103,12 @@ func ApplyOverlay(base Capability, o Overlay) (Capability, error) {
 	}
 	out := base
 	out.Parameters = append([]Parameter(nil), base.Parameters...)
-	out.Steps = make([]Step, len(base.Steps))
-	for i, st := range base.Steps {
-		out.Steps[i] = st.Clone()
+	out.Steps = cloneSteps(base.Steps)
+	if len(base.Tiers) > 0 {
+		out.Tiers = make([]ExecutionTier, len(base.Tiers))
+		for i, t := range base.Tiers {
+			out.Tiers[i] = t.Clone()
+		}
 	}
 	out.Outputs = append([]OutputDecl(nil), base.Outputs...)
 	out.Outcomes = make([]OutcomeDef, len(base.Outcomes))
@@ -119,10 +122,19 @@ func ApplyOverlay(base Capability, o Overlay) (Capability, error) {
 		out.Targets[k] = v.Clone()
 	}
 	for k, replacement := range o.Targets {
-		if _, ok := out.Targets[k]; !ok {
+		_, known := out.Targets[k]
+		if known {
+			out.Targets[k] = replacement.Clone()
+		}
+		for i := range out.Tiers {
+			if _, ok := out.Tiers[i].Targets[k]; ok {
+				out.Tiers[i].Targets[k] = replacement.Clone()
+				known = true
+			}
+		}
+		if !known {
 			return Capability{}, fmt.Errorf("overlay references unknown target %q", k)
 		}
-		out.Targets[k] = replacement.Clone()
 	}
 	if o.Limits != nil {
 		narrowed, err := narrowLimits(base.Limits, *o.Limits)
@@ -130,8 +142,26 @@ func ApplyOverlay(base Capability, o Overlay) (Capability, error) {
 			return Capability{}, err
 		}
 		out.Limits = narrowed
+		// A tier with limits of its own does not run under the capability's.
+		for i := range out.Tiers {
+			if l := out.Tiers[i].Limits; l != nil {
+				*l = capLimits(*l, narrowed)
+			}
+		}
 	}
 	return out, nil
+}
+
+// capLimits is l with nothing above most.
+func capLimits(l, most Limits) Limits {
+	l.MaxActions = min(l.MaxActions, most.MaxActions)
+	l.ActiveSeconds = min(l.ActiveSeconds, most.ActiveSeconds)
+	l.ObservationAttempts = min(l.ObservationAttempts, most.ObservationAttempts)
+	l.InterventionSeconds = min(l.InterventionSeconds, most.InterventionSeconds)
+	if effectiveApprovalRetries(l) > effectiveApprovalRetries(most) {
+		l.MaxApprovalRetries = most.MaxApprovalRetries
+	}
+	return l
 }
 
 func narrowLimits(base, over Limits) (Limits, error) {

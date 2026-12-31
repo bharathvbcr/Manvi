@@ -87,6 +87,7 @@ type RunOptions struct {
 	Session      Session
 	Privacy      PrivacyPolicy
 	ScriptRunner *ScriptRunner
+	OffDesktop   *OffDesktopPolicy
 	OnRecord     func(Record) error
 	// reduce replaces workflow.Reduce; tests set it to drive the loop with a
 	// reducer they control. Nil means workflow.Reduce.
@@ -113,7 +114,10 @@ type Run struct {
 }
 
 func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
-	if opts.Program == nil || opts.Desktop == nil {
+	if opts.Program == nil {
+		return nil, errors.New("program required")
+	}
+	if opts.Desktop == nil && opts.Program.HasUISteps() {
 		return nil, errors.New("program and desktop required")
 	}
 	mode, err := NormalizeSessionMode(opts.Mode)
@@ -137,7 +141,20 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 	if err := opts.Program.ValidateInputs(opts.Inputs); err != nil {
 		return nil, err
 	}
-	if err := attachNativeSession(ctx, &opts); err != nil {
+	if opts.Desktop == nil {
+		if opts.Session.RunID == "" {
+			return nil, errors.New("headless run requires run identity")
+		}
+		opts.Desktop = headlessDesktop{}
+		if opts.Session.ID == "" {
+			opts.Session.ID = opts.Session.RunID + ":headless"
+		}
+		if opts.Session.Epoch == 0 {
+			opts.Session.Epoch = 1
+		}
+		opts.Session.Mode = opts.Mode
+		opts.Session.Surface = headlessSurface(opts.Session)
+	} else if err := attachNativeSession(ctx, &opts); err != nil {
 		return nil, err
 	}
 	initial, err := workflow.NewState(opts.Program, opts.Session.RunID, opts.Session.ID, opts.Session.Epoch)
@@ -716,6 +733,10 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 		if command.Kind == "run_script" && opts.ScriptRunner != nil {
 			// The script has a limit of its own, and reports reaching it.
 			workTimeout = opts.ScriptRunner.timeout() + scriptStopGrace
+		} else if command.Kind == "act" && command.Step.HTTP != nil {
+			workTimeout = stepTimeout(command.Step.HTTP.TimeoutMillis, opts.OffDesktop) + scriptStopGrace
+		} else if command.Kind == "act" && command.Step.Exec != nil {
+			workTimeout = stepTimeout(command.Step.Exec.TimeoutMillis, opts.OffDesktop) + scriptStopGrace
 		}
 		workCtx, cancel := context.WithTimeout(ctx, workTimeout)
 		cancelWork = cancel
@@ -1384,6 +1405,9 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		}
 	}
 	if command.Kind == "act" {
+		if workflow.IsOffDesktopStepKind(command.Step.Kind) {
+			return executeOffDesktopStep(ctx, opts, session, outputs, command)
+		}
 		a := Action{ActionID: command.ActionID, ObservationID: command.ObservationID, TargetID: command.TargetID, Kind: command.Step.Kind, Effect: command.Step.Effect}
 		if command.RecoveryID != "" {
 			a.RecoveryScope = fmt.Sprintf("%s:%d", command.RecoveryID, command.RecoveryCount)
@@ -1719,6 +1743,10 @@ func performRunScript(ctx context.Context, opts RunOptions, session Session, com
 	}
 	if err != nil {
 		r.event = workflow.Event{Kind: "script_failed", ActionID: command.ActionID, FailureCode: string(workflow.FailureScriptFailed), Reason: rec.Reason}
+		if rec.Executed && command.Step.Effect == "change" {
+			// It may have changed something before it failed.
+			r.event.Delivery = "unknown"
+		}
 		return r
 	}
 	r.event = workflow.Event{

@@ -280,6 +280,9 @@ func NewState(p *Program, runID, sessionID string, epoch uint64) (State, error) 
 	if p == nil || runID == "" || sessionID == "" || epoch == 0 {
 		return State{}, errors.New("program, run, session and positive epoch required")
 	}
+	if len(p.spec.Steps) == 0 {
+		return State{}, errors.New("program has only execution tiers; select one first")
+	}
 	// RecoveryCounts stays nil: it is tagged omitempty, so an eagerly allocated
 	// empty map would be dropped on encode and decode back as nil, breaking
 	// round-trip equality for recorded traces. consultRecovery allocates it
@@ -477,15 +480,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			return previous, nil, err
 		}
 		s.Actions = 1
-		if step.Kind == "conclude" {
-			return finishConclude(p, s, step)
-		}
-		if step.IsScript() {
-			s.Phase = Observing
-			return s, []Command{command("check_script")}, nil
-		}
-		s.Phase = Observing
-		return s, []Command{command("observe")}, nil
+		return enterStep(p, s, step, "")
 	case "resume":
 		if err := s.ValidateResume(p); err != nil {
 			return previous, nil, err
@@ -498,9 +493,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		}
 		s.Phase = Observing
 		kind := "observe"
-		if step.IsScript() {
-			kind = "check_script"
-		} else if s.ResumePhase == PostAction {
+		if s.ResumePhase == PostAction {
 			s.Phase = PostAction
 			kind = "observe_after"
 		}
@@ -508,6 +501,11 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		s.Attempts = 0
 		s.ApprovalAttempts = 0
 		s.settle("", "")
+		if IsOffDesktopStepKind(step.Kind) {
+			// There is no window to look at again: the step starts over, with its
+			// check or its approval.
+			return enterStep(p, s, step, "")
+		}
 		return s, []Command{command(kind)}, nil
 	case "observe_failed":
 		if (s.Phase != Observing && s.Phase != PostAction) || event.ActionID != s.ActionID(p) {
@@ -689,6 +687,11 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if reason == "" {
 			reason = "script execution failed"
 		}
+		if event.Delivery == "unknown" {
+			s.Phase = Unknown
+			s.settle(cause, reason)
+			return s, nil, nil
+		}
 		return fail(s, cause, reason)
 	case "deny":
 		if s.Phase != AwaitingApproval || event.ActionID != s.ActionID(p) {
@@ -700,6 +703,29 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 	case "receipt":
 		if s.Phase != Acting || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("receipt does not match in-flight action")
+		}
+		if IsOffDesktopStepKind(step.Kind) {
+			switch event.Delivery {
+			case "sent", "dry_run":
+				if step.Output != "" {
+					if event.Observation.Value.Type != step.OutputType || event.Observation.Value.Validate() != nil {
+						return fail(s, FailureCheckpoint, "off-desktop output has wrong type")
+					}
+					if step.OutputType == "money" && event.Observation.Value.Currency != step.Currency {
+						return fail(s, FailureCheckpoint, "off-desktop currency differs")
+					}
+					s.Outputs[step.Output] = event.Observation.Value
+				}
+				return advance(p, s, step.Next, "")
+			case "not_sent":
+				return fail(s, knownFailure(event.FailureCode), "off-desktop step failed: "+event.Reason)
+			case "unknown":
+				s.Phase = Unknown
+				s.settle("", event.Reason)
+				return s, nil, nil
+			default:
+				return previous, nil, errors.New("unsupported action disposition")
+			}
 		}
 		switch event.Delivery {
 		case "sent", "dry_run":
@@ -1019,12 +1045,26 @@ func advance(p *Program, s State, next, observed string) (State, []Command, erro
 		return fail(s, FailureActionLimit, "action limit exceeded")
 	}
 	step := p.spec.Steps[i]
+	return enterStep(p, s, step, observed)
+}
+
+func enterStep(p *Program, s State, step Step, observed string) (State, []Command, error) {
 	if step.Kind == "conclude" {
 		return finishConclude(p, s, step)
 	}
 	if step.IsScript() {
 		s.Phase = Observing
 		return s, []Command{{Kind: "check_script", ActionID: s.ActionID(p), Step: step.Clone(), Epoch: s.Epoch}}, nil
+	}
+	if IsOffDesktopStepKind(step.Kind) {
+		if step.Effect == "change" {
+			s.Phase = AwaitingApproval
+			s.Observation = Observation{ID: s.ActionID(p) + ":preflight", Complete: true}
+			return s, []Command{{Kind: "request_approval", ActionID: s.ActionID(p), Step: step.Clone(), ObservationID: s.Observation.ID, Epoch: s.Epoch}}, nil
+		}
+		s.DispatchSeq++
+		s.Phase = Acting
+		return s, []Command{{Kind: "act", ActionID: s.ActionID(p), Step: step.Clone(), Epoch: s.Epoch}}, nil
 	}
 	s.Phase = Observing
 	cmd := Command{Kind: "observe", ActionID: s.ActionID(p), Step: step.Clone(), Selector: p.spec.Targets[step.Target].Clone(), Epoch: s.Epoch}

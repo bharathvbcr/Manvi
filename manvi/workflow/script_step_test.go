@@ -8,7 +8,7 @@ import (
 
 func baseScriptCapability(steps []Step) []byte {
 	c := Capability{
-		SchemaVersion: 1,
+		SchemaVersion: SchemaVersionV2,
 		ID:            "script.demo",
 		Revision:      "1",
 		Application:   "jarvis-bank",
@@ -194,6 +194,11 @@ func TestReduceScriptApprovalAndReplay(t *testing.T) {
 	})
 	if s.Phase != Acting || len(cmds) != 1 || cmds[0].Kind != "run_script" {
 		t.Fatalf("after approve: phase=%s cmds=%+v", s.Phase, cmds)
+	}
+
+	failed, _, err := Reduce(p, s, Event{Kind: "script_failed", Delivery: "unknown", ActionID: cmds[0].ActionID, Sequence: s.Sequence + 1, RunID: s.RunID, SessionID: s.SessionID, Epoch: s.Epoch}, nil)
+	if err != nil || failed.Phase != Unknown {
+		t.Fatalf("a change that failed after it started: phase=%s err=%v", failed.Phase, err)
 	}
 
 	s, cmds = apply(s, Event{

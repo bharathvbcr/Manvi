@@ -10,13 +10,25 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"slices"
 	"strings"
 	"unicode"
 )
 
 const SchemaVersion = 1
+const SchemaVersionV2 = 2
 const MaxArtifactBytes = 1 << 20
+
+// IsOffDesktopStepKind reports whether kind runs on the host and not in a window.
+// All of them came with schema_version 2.
+func IsOffDesktopStepKind(kind string) bool {
+	switch kind {
+	case "http_request", "exec_script", "run_command", "run_applescript", "run_browser_script":
+		return true
+	}
+	return false
+}
 
 type Value struct {
 	Type     string `json:"type"`
@@ -145,29 +157,125 @@ type Recovery struct {
 	Action RecoveryAction `json:"action"`
 	Max    int            `json:"max"`
 }
+
+// HTTPRequestSpec configures a native off-desktop http_request step (schema_version 2).
+type HTTPRequestSpec struct {
+	Method        string         `json:"method"`
+	URL           string         `json:"url"`
+	Headers       map[string]Ref `json:"headers,omitempty"`
+	Body          *Ref           `json:"body,omitempty"`
+	TimeoutMillis int            `json:"timeout_millis,omitempty"`
+	ExtractPath   string         `json:"extract_path,omitempty"`
+}
+
+func (h *HTTPRequestSpec) Clone() *HTTPRequestSpec {
+	if h == nil {
+		return nil
+	}
+	c := *h
+	if h.Headers != nil {
+		c.Headers = make(map[string]Ref, len(h.Headers))
+		for k, v := range h.Headers {
+			c.Headers[k] = v
+		}
+	}
+	if h.Body != nil {
+		b := *h.Body
+		c.Body = &b
+	}
+	return &c
+}
+
+// ExecScriptSpec configures a native off-desktop exec_script step (schema_version 2).
+type ExecScriptSpec struct {
+	Binary        string `json:"binary"`
+	Args          []Ref  `json:"args,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
+	TimeoutMillis int    `json:"timeout_millis,omitempty"`
+	ExtractPath   string `json:"extract_path,omitempty"`
+}
+
+func (e *ExecScriptSpec) Clone() *ExecScriptSpec {
+	if e == nil {
+		return nil
+	}
+	c := *e
+	if e.Args != nil {
+		c.Args = append([]Ref(nil), e.Args...)
+	}
+	return &c
+}
+
+// ExecutionTier defines a named execution path inside a schema_version 2 capability.
+// Kind must be "off_desktop", "ui", or "hybrid".
+type ExecutionTier struct {
+	Name       string              `json:"name"`
+	Kind       string              `json:"kind"`
+	Targets    map[string]Selector `json:"targets,omitempty"`
+	Recoveries []Recovery          `json:"recoveries,omitempty"`
+	Steps      []Step              `json:"steps"`
+	Limits     *Limits             `json:"limits,omitempty"`
+}
+
+func (t ExecutionTier) Clone() ExecutionTier {
+	out := t
+	if t.Targets != nil {
+		out.Targets = make(map[string]Selector, len(t.Targets))
+		for k, v := range t.Targets {
+			out.Targets[k] = v.Clone()
+		}
+	}
+	out.Recoveries = append([]Recovery(nil), t.Recoveries...)
+	out.Steps = cloneSteps(t.Steps)
+	if t.Limits != nil {
+		l := *t.Limits
+		out.Limits = &l
+	}
+	return out
+}
+
+func cloneSteps(steps []Step) []Step {
+	if steps == nil {
+		return nil
+	}
+	out := make([]Step, len(steps))
+	for i, s := range steps {
+		out[i] = s.Clone()
+	}
+	return out
+}
+
 type Step struct {
-	ID         string    `json:"id"`
-	Kind       string    `json:"kind"`
-	Target     string    `json:"target,omitempty"`
-	Effect     string    `json:"effect,omitempty"`
-	Input      Ref       `json:"input"`
-	Modifiers  []string  `json:"modifiers,omitempty"`
-	Key        string    `json:"key,omitempty"`
-	Predicate  Predicate `json:"predicate"`
-	Output     string    `json:"output,omitempty"`
-	OutputType string    `json:"output_type,omitempty"`
-	Currency   string    `json:"currency,omitempty"`
-	Outcome    string    `json:"outcome,omitempty"`
-	Next       string    `json:"next,omitempty"`
-	Otherwise  string    `json:"otherwise,omitempty"`
-	Command    string    `json:"command,omitempty"`
-	Argv       []string  `json:"argv,omitempty"`
-	Script     string    `json:"script,omitempty"`
-	Language   string    `json:"language,omitempty"`
-	Origin     string    `json:"origin,omitempty"`
-	Root       string    `json:"root,omitempty"`
-	EnvKeys    []string  `json:"env_keys,omitempty"`
-	HostBuilt  bool      `json:"host_built,omitempty"`
+	ID         string           `json:"id"`
+	Kind       string           `json:"kind"`
+	Target     string           `json:"target,omitempty"`
+	Effect     string           `json:"effect,omitempty"`
+	Input      Ref              `json:"input"`
+	Modifiers  []string         `json:"modifiers,omitempty"`
+	Key        string           `json:"key,omitempty"`
+	Predicate  Predicate        `json:"predicate"`
+	Output     string           `json:"output,omitempty"`
+	OutputType string           `json:"output_type,omitempty"`
+	Currency   string           `json:"currency,omitempty"`
+	Outcome    string           `json:"outcome,omitempty"`
+	Next       string           `json:"next,omitempty"`
+	Otherwise  string           `json:"otherwise,omitempty"`
+	Command    string           `json:"command,omitempty"`
+	Argv       []string         `json:"argv,omitempty"`
+	Script     string           `json:"script,omitempty"`
+	Language   string           `json:"language,omitempty"`
+	Origin     string           `json:"origin,omitempty"`
+	Root       string           `json:"root,omitempty"`
+	EnvKeys    []string         `json:"env_keys,omitempty"`
+	HTTP       *HTTPRequestSpec `json:"http,omitempty"`
+	Exec       *ExecScriptSpec  `json:"exec,omitempty"`
+	HostBuilt  bool             `json:"host_built,omitempty"`
+}
+
+// setsHostFields reports whether s sets a field that only off-desktop kinds read.
+func (s Step) setsHostFields() bool {
+	return s.Command != "" || s.Argv != nil || s.Script != "" || s.Language != "" || s.Origin != "" ||
+		s.Root != "" || s.EnvKeys != nil || s.HostBuilt || s.HTTP != nil || s.Exec != nil
 }
 
 // IsScript reports whether s is a host-plane script step kind.
@@ -186,6 +294,8 @@ func (s Step) Clone() Step {
 	if s.EnvKeys != nil {
 		s.EnvKeys = append([]string(nil), s.EnvKeys...)
 	}
+	s.HTTP = s.HTTP.Clone()
+	s.Exec = s.Exec.Clone()
 	return s
 }
 
@@ -263,12 +373,24 @@ type Capability struct {
 	Application   string              `json:"application"`
 	Description   string              `json:"description"`
 	Parameters    []Parameter         `json:"parameters"`
-	Targets       map[string]Selector `json:"targets"`
+	Targets       map[string]Selector `json:"targets,omitempty"`
 	Outputs       []OutputDecl        `json:"outputs,omitempty"`
 	Outcomes      []OutcomeDef        `json:"outcomes,omitempty"`
 	Recoveries    []Recovery          `json:"recoveries,omitempty"`
-	Steps         []Step              `json:"steps"`
+	Steps         []Step              `json:"steps,omitempty"`
+	Tiers         []ExecutionTier     `json:"tiers,omitempty"`
 	Limits        Limits              `json:"limits"`
+}
+
+// HasUISteps reports whether the capability's active step list contains any
+// interactive UI step (any step other than conclude and the off-desktop kinds).
+func (c Capability) HasUISteps() bool {
+	for _, s := range c.Steps {
+		if s.Kind != "conclude" && !IsOffDesktopStepKind(s.Kind) {
+			return true
+		}
+	}
+	return false
 }
 
 type Program struct {
@@ -280,13 +402,64 @@ type Program struct {
 
 func (p *Program) Bytes() []byte  { return bytes.Clone(p.raw) }
 func (p *Program) Digest() string { return p.digest }
+func (p *Program) HasUISteps() bool {
+	return p != nil && p.spec.HasUISteps()
+}
+
+// TierNames returns the declared execution tier names in definition order.
+func (p *Program) TierNames() []string {
+	if p == nil || len(p.spec.Tiers) == 0 {
+		return nil
+	}
+	names := make([]string, len(p.spec.Tiers))
+	for i, t := range p.spec.Tiers {
+		names[i] = t.Name
+	}
+	return names
+}
+
+// SelectTier materializes a runnable Program for the named execution tier while
+// preserving the parent capability's immutable SHA-256 digest so catalog gates
+// and evidence bundles remain bound to the single reviewed artifact.
+func (p *Program) SelectTier(name string) (*Program, error) {
+	if p == nil {
+		return nil, errors.New("program is nil")
+	}
+	for _, tier := range p.spec.Tiers {
+		if tier.Name != name {
+			continue
+		}
+		c := p.Capability()
+		c.Tiers = nil
+		c.Steps = cloneSteps(tier.Steps)
+		c.Recoveries = append([]Recovery(nil), tier.Recoveries...)
+		if c.Targets == nil {
+			c.Targets = map[string]Selector{}
+		}
+		for k, v := range tier.Targets {
+			c.Targets[k] = v.Clone()
+		}
+		if tier.Limits != nil {
+			c.Limits = *tier.Limits
+		}
+		positions := make(map[string]int, len(c.Steps))
+		for i, s := range c.Steps {
+			positions[s.ID] = i
+		}
+		return &Program{
+			raw:       bytes.Clone(p.raw),
+			digest:    p.digest,
+			spec:      c,
+			positions: positions,
+		}, nil
+	}
+	return nil, fmt.Errorf("unknown execution tier %q", name)
+}
+
 func (p *Program) Capability() Capability {
 	c := p.spec
 	c.Parameters = append([]Parameter(nil), c.Parameters...)
-	c.Steps = make([]Step, len(p.spec.Steps))
-	for i, s := range p.spec.Steps {
-		c.Steps[i] = s.Clone()
-	}
+	c.Steps = cloneSteps(c.Steps)
 	c.Outputs = append([]OutputDecl(nil), c.Outputs...)
 	c.Outcomes = make([]OutcomeDef, len(c.Outcomes))
 	for i, o := range p.spec.Outcomes {
@@ -294,9 +467,17 @@ func (p *Program) Capability() Capability {
 		c.Outcomes[i] = o
 	}
 	c.Recoveries = append([]Recovery(nil), c.Recoveries...)
-	c.Targets = make(map[string]Selector, len(p.spec.Targets))
-	for k, v := range p.spec.Targets {
-		c.Targets[k] = v.Clone()
+	if p.spec.Targets != nil {
+		c.Targets = make(map[string]Selector, len(p.spec.Targets))
+		for k, v := range p.spec.Targets {
+			c.Targets[k] = v.Clone()
+		}
+	}
+	if len(p.spec.Tiers) > 0 {
+		c.Tiers = make([]ExecutionTier, len(p.spec.Tiers))
+		for i, t := range p.spec.Tiers {
+			c.Tiers[i] = t.Clone()
+		}
 	}
 	return c
 }
@@ -422,24 +603,29 @@ func Compile(raw []byte) (*Program, error) {
 	if err := DecodeStrict(raw, &c); err != nil {
 		return nil, fmt.Errorf("capability: %w", err)
 	}
-	if c.SchemaVersion != SchemaVersion {
+	if c.SchemaVersion != SchemaVersion && c.SchemaVersion != SchemaVersionV2 {
 		return nil, errors.New("unsupported capability schema")
+	}
+	if c.SchemaVersion == SchemaVersion && len(c.Tiers) > 0 {
+		return nil, errors.New("execution tiers require schema_version 2")
 	}
 	if !namePattern.MatchString(c.ID) || c.Revision == "" || c.Application == "" {
 		return nil, errors.New("capability requires valid id, revision and application")
 	}
-	if len(c.Steps) == 0 || len(c.Steps) > 128 || len(c.Targets) > 128 {
-		return nil, errors.New("capability requires 1..128 steps and targets")
-	}
-	hasScriptStep := false
-	for _, s := range c.Steps {
-		if s.IsScript() {
-			hasScriptStep = true
-			break
+	if c.SchemaVersion == SchemaVersion {
+		if len(c.Steps) == 0 || len(c.Steps) > 128 || len(c.Targets) == 0 || len(c.Targets) > 128 {
+			return nil, errors.New("capability requires 1..128 steps and targets")
 		}
-	}
-	if len(c.Targets) == 0 && !hasScriptStep {
-		return nil, errors.New("capability requires 1..128 steps and targets")
+	} else {
+		if len(c.Steps) == 0 && len(c.Tiers) == 0 {
+			return nil, errors.New("schema_version 2 capability requires steps or tiers")
+		}
+		if len(c.Steps) > 128 || len(c.Targets) > 128 {
+			return nil, errors.New("capability supports at most 128 steps and targets")
+		}
+		if len(c.Tiers) > 16 {
+			return nil, errors.New("capability supports at most 16 execution tiers")
+		}
 	}
 	if err := validateLimits(c.Limits); err != nil {
 		return nil, err
@@ -506,51 +692,125 @@ func Compile(raw []byte) (*Program, error) {
 			return nil, err
 		}
 	}
-	recoveries := map[string]Recovery{}
-	if len(c.Recoveries) > 64 {
-		return nil, errors.New("capability supports at most 64 recoveries")
+	if err := validateRecoveries(c.Recoveries, c.Targets, params); err != nil {
+		return nil, err
 	}
-	for _, r := range c.Recoveries {
-		if !namePattern.MatchString(r.ID) || recoveries[r.ID].ID != "" {
-			return nil, errors.New("invalid or duplicate recovery")
+	p := &Program{raw: bytes.Clone(raw), spec: c, positions: map[string]int{}}
+	if len(c.Steps) > 0 {
+		pos, err := validateSteps(c.SchemaVersion, c.Steps, c.Targets, params, outputDecls, outcomes, c.Outputs, c.Outcomes, "")
+		if err != nil {
+			return nil, err
 		}
-		whenTarget, ok := c.Targets[r.When.Target]
+		p.positions = pos
+	}
+	seenTiers := map[string]bool{}
+	for _, tier := range c.Tiers {
+		if !namePattern.MatchString(tier.Name) || seenTiers[tier.Name] {
+			return nil, fmt.Errorf("invalid or duplicate execution tier %q", tier.Name)
+		}
+		seenTiers[tier.Name] = true
+		if tier.Kind != "off_desktop" && tier.Kind != "ui" && tier.Kind != "hybrid" {
+			return nil, fmt.Errorf("tier %q has unsupported kind %q", tier.Name, tier.Kind)
+		}
+		if len(tier.Steps) == 0 || len(tier.Steps) > 128 {
+			return nil, fmt.Errorf("tier %q requires 1..128 steps", tier.Name)
+		}
+		if len(tier.Targets) > 128 {
+			return nil, fmt.Errorf("tier %q supports at most 128 targets", tier.Name)
+		}
+		mergedTargets := make(map[string]Selector, len(c.Targets)+len(tier.Targets))
+		for k, v := range c.Targets {
+			mergedTargets[k] = v
+		}
+		for k, s := range tier.Targets {
+			if !namePattern.MatchString(k) {
+				return nil, fmt.Errorf("tier %q target %q needs a valid name", tier.Name, k)
+			}
+			if err := validateTargetSelector(k, s); err != nil {
+				return nil, fmt.Errorf("tier %q: %w", tier.Name, err)
+			}
+			mergedTargets[k] = s
+		}
+		if tier.Limits != nil {
+			if err := validateLimits(*tier.Limits); err != nil {
+				return nil, fmt.Errorf("tier %q: %w", tier.Name, err)
+			}
+		}
+		if err := validateRecoveries(tier.Recoveries, mergedTargets, params); err != nil {
+			return nil, fmt.Errorf("tier %q: %w", tier.Name, err)
+		}
+		if _, err := validateSteps(c.SchemaVersion, tier.Steps, mergedTargets, params, outputDecls, outcomes, c.Outputs, c.Outcomes, tier.Kind); err != nil {
+			return nil, fmt.Errorf("tier %q: %w", tier.Name, err)
+		}
+	}
+	h := sha256.Sum256(raw)
+	p.digest = hex.EncodeToString(h[:])
+	return p, nil
+}
+
+func validateRecoveries(list []Recovery, targets map[string]Selector, params map[string]Parameter) error {
+	recoveries := map[string]Recovery{}
+	if len(list) > 64 {
+		return errors.New("capability supports at most 64 recoveries")
+	}
+	for _, r := range list {
+		if !namePattern.MatchString(r.ID) || recoveries[r.ID].ID != "" {
+			return errors.New("invalid or duplicate recovery")
+		}
+		whenTarget, ok := targets[r.When.Target]
 		if !ok {
-			return nil, fmt.Errorf("recovery %s references missing when.target", r.ID)
+			return fmt.Errorf("recovery %s references missing when.target", r.ID)
 		}
 		if selectorHasVisual(whenTarget) {
-			return nil, fmt.Errorf("recovery %s cannot use visual target %q", r.ID, r.When.Target)
+			return fmt.Errorf("recovery %s cannot use visual target %q", r.ID, r.When.Target)
 		}
 		if r.Action.Kind != "press" {
-			return nil, fmt.Errorf("recovery %s action must be press", r.ID)
+			return fmt.Errorf("recovery %s action must be press", r.ID)
 		}
-		actionTarget, ok := c.Targets[r.Action.Target]
+		actionTarget, ok := targets[r.Action.Target]
 		if !ok {
-			return nil, fmt.Errorf("recovery %s references missing action.target", r.ID)
+			return fmt.Errorf("recovery %s references missing action.target", r.ID)
 		}
 		if selectorHasVisual(actionTarget) {
-			return nil, fmt.Errorf("recovery %s cannot use visual target %q", r.ID, r.Action.Target)
+			return fmt.Errorf("recovery %s cannot use visual target %q", r.ID, r.Action.Target)
 		}
 		if r.Max < 1 || r.Max > 5 {
-			return nil, fmt.Errorf("recovery %s max must be 1..5", r.ID)
+			return fmt.Errorf("recovery %s max must be 1..5", r.ID)
 		}
 		if err := validatePredicate(r.When.Predicate, params); err != nil {
-			return nil, fmt.Errorf("recovery %s: %w", r.ID, err)
+			return fmt.Errorf("recovery %s: %w", r.ID, err)
 		}
 		recoveries[r.ID] = r
 	}
-	p := &Program{raw: bytes.Clone(raw), spec: c, positions: map[string]int{}}
-	for i, s := range c.Steps {
+	return nil
+}
+
+func validateSteps(
+	schemaVersion int,
+	steps []Step,
+	targets map[string]Selector,
+	params map[string]Parameter,
+	outputDecls map[string]OutputDecl,
+	outcomes map[string]OutcomeDef,
+	capOutputs []OutputDecl,
+	capOutcomes []OutcomeDef,
+	tierKind string,
+) (map[string]int, error) {
+	positions := map[string]int{}
+	for i, s := range steps {
 		if !namePattern.MatchString(s.ID) {
 			return nil, errors.New("invalid step id")
 		}
-		if _, ok := p.positions[s.ID]; ok {
+		if _, ok := positions[s.ID]; ok {
 			return nil, errors.New("duplicate step id")
 		}
-		p.positions[s.ID] = i
+		positions[s.ID] = i
+		if schemaVersion == SchemaVersion && (s.setsHostFields() || IsOffDesktopStepKind(s.Kind)) {
+			return nil, fmt.Errorf("step %s uses schema_version 2 off-desktop fields in schema_version 1", s.ID)
+		}
 		if s.Kind == "conclude" {
-			if s.Target != "" || s.Effect != "" || len(s.Modifiers) > 0 || s.Key != "" {
-				return nil, fmt.Errorf("conclude step %s must not set target, effect, or key_chord fields", s.ID)
+			if s.Target != "" || s.Effect != "" || len(s.Modifiers) > 0 || s.Key != "" || s.setsHostFields() {
+				return nil, fmt.Errorf("conclude step %s must not set target, effect, or the fields of another kind", s.ID)
 			}
 			if s.Outcome == "" || outcomes[s.Outcome].ID == "" {
 				return nil, fmt.Errorf("conclude step %s needs a declared outcome", s.ID)
@@ -560,19 +820,69 @@ func Compile(raw []byte) (*Program, error) {
 			}
 			continue
 		}
+		if tierKind == "off_desktop" && !IsOffDesktopStepKind(s.Kind) {
+			return nil, fmt.Errorf("off_desktop tier cannot contain UI step %s (%q)", s.ID, s.Kind)
+		}
+		if tierKind == "ui" && IsOffDesktopStepKind(s.Kind) {
+			return nil, fmt.Errorf("ui tier cannot contain off-desktop step %s (%q)", s.ID, s.Kind)
+		}
 		if s.IsScript() {
+			if s.HTTP != nil || s.Exec != nil {
+				return nil, fmt.Errorf("%s step %s cannot set http or exec", s.Kind, s.ID)
+			}
 			if err := validateScriptStep(s, outputDecls); err != nil {
 				return nil, err
 			}
 			continue
 		}
-		if _, ok := c.Targets[s.Target]; !ok {
-			return nil, fmt.Errorf("step %s references missing target", s.ID)
-		}
 		if s.Effect != "read" && s.Effect != "change" {
 			return nil, fmt.Errorf("step %s needs explicit effect", s.ID)
 		}
-		if selectorHasVisual(c.Targets[s.Target]) && (s.Kind != "click" || s.Effect != "change") {
+		if IsOffDesktopStepKind(s.Kind) {
+			if s.Target != "" {
+				return nil, fmt.Errorf("off-desktop step %s must not set UI target", s.ID)
+			}
+			if s.Outcome != "" {
+				return nil, fmt.Errorf("step %s cannot set outcome unless conclude", s.ID)
+			}
+			own := s
+			own.HTTP, own.Exec = nil, nil
+			if own.setsHostFields() || s.Input != (Ref{}) || s.Predicate != (Predicate{}) || s.Key != "" || len(s.Modifiers) > 0 {
+				return nil, fmt.Errorf("off-desktop step %s sets fields of another kind", s.ID)
+			}
+			if s.Kind == "http_request" {
+				if s.HTTP == nil || s.Exec != nil {
+					return nil, fmt.Errorf("http_request step %s requires http spec only", s.ID)
+				}
+				// A read runs without approval, so it may only be a request that asks.
+				if s.HTTP != nil && s.Effect == "read" && s.HTTP.Method != "GET" && s.HTTP.Method != "HEAD" {
+					return nil, fmt.Errorf("http_request step %s: a %s request needs effect change", s.ID, s.HTTP.Method)
+				}
+				if err := validateHTTPRequestSpec(s.ID, s.HTTP, params); err != nil {
+					return nil, err
+				}
+			} else {
+				if s.Exec == nil || s.HTTP != nil {
+					return nil, fmt.Errorf("exec_script step %s requires exec spec only", s.ID)
+				}
+				if err := validateExecScriptSpec(s.ID, s.Exec, params); err != nil {
+					return nil, err
+				}
+			}
+			if s.Output != "" || s.OutputType != "" || s.Currency != "" {
+				if err := validateOutputBinding(s, outputDecls); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		if s.setsHostFields() {
+			return nil, fmt.Errorf("UI step %s must not set the fields of an off-desktop step", s.ID)
+		}
+		if _, ok := targets[s.Target]; !ok {
+			return nil, fmt.Errorf("step %s references missing target", s.ID)
+		}
+		if selectorHasVisual(targets[s.Target]) && (s.Kind != "click" || s.Effect != "change") {
 			return nil, errors.New("visual targets support only explicitly approved change-effect clicks")
 		}
 		switch s.Kind {
@@ -586,19 +896,8 @@ func Compile(raw []byte) (*Program, error) {
 				return nil, fmt.Errorf("step %s: %w", s.ID, err)
 			}
 		case "extract":
-			if !namePattern.MatchString(s.Output) || (s.OutputType != "string" && s.OutputType != "integer" && s.OutputType != "money" && s.OutputType != "boolean") {
-				return nil, errors.New("extraction needs named typed output")
-			}
-			if s.OutputType == "money" && !currencyPattern.MatchString(s.Currency) {
-				return nil, errors.New("money extraction needs currency")
-			}
-			if decl, ok := outputDecls[s.Output]; ok {
-				if decl.Type != s.OutputType {
-					return nil, fmt.Errorf("extract %s type does not match output declaration", s.ID)
-				}
-				if decl.Type == "money" && decl.Currency != s.Currency {
-					return nil, fmt.Errorf("extract %s currency does not match output declaration", s.ID)
-				}
+			if err := validateOutputBinding(s, outputDecls); err != nil {
+				return nil, err
 			}
 		case "assert", "branch", "wait":
 			if err := validatePredicate(s.Predicate, params); err != nil {
@@ -620,12 +919,12 @@ func Compile(raw []byte) (*Program, error) {
 			return nil, fmt.Errorf("step %s cannot set outcome unless conclude", s.ID)
 		}
 	}
-	for i, s := range c.Steps {
+	for i, s := range steps {
 		for _, edge := range []string{s.Next, s.Otherwise} {
 			if edge == "" {
 				continue
 			}
-			j, ok := p.positions[edge]
+			j, ok := positions[edge]
 			if !ok || j <= i {
 				return nil, errors.New("edges must name a later step; cycles are forbidden")
 			}
@@ -634,16 +933,98 @@ func Compile(raw []byte) (*Program, error) {
 			return nil, errors.New("otherwise is only valid for branches")
 		}
 	}
-	last := c.Steps[len(c.Steps)-1]
-	if last.Kind != "assert" && last.Kind != "extract" && last.Kind != "wait" && last.Kind != "conclude" {
+	last := steps[len(steps)-1]
+	lastOK := last.Kind == "assert" || last.Kind == "extract" || last.Kind == "wait" || last.Kind == "conclude" ||
+		(schemaVersion == SchemaVersionV2 && IsOffDesktopStepKind(last.Kind))
+	if !lastOK {
 		return nil, errors.New("capability must finish with an observed checkpoint")
 	}
-	if err := validateFlow(p, params); err != nil {
+	if err := validateStepFlow(steps, positions, params, capOutputs, capOutcomes); err != nil {
 		return nil, err
 	}
-	h := sha256.Sum256(raw)
-	p.digest = hex.EncodeToString(h[:])
-	return p, nil
+	return positions, nil
+}
+
+func validateOutputBinding(s Step, outputDecls map[string]OutputDecl) error {
+	if !namePattern.MatchString(s.Output) || (s.OutputType != "string" && s.OutputType != "integer" && s.OutputType != "money" && s.OutputType != "boolean") {
+		return errors.New("extraction needs named typed output")
+	}
+	if s.OutputType == "money" && !currencyPattern.MatchString(s.Currency) {
+		return errors.New("money extraction needs currency")
+	}
+	if decl, ok := outputDecls[s.Output]; ok {
+		if decl.Type != s.OutputType {
+			return fmt.Errorf("extract %s type does not match output declaration", s.ID)
+		}
+		if decl.Type == "money" && decl.Currency != s.Currency {
+			return fmt.Errorf("extract %s currency does not match output declaration", s.ID)
+		}
+	}
+	return nil
+}
+
+func validateHTTPRequestSpec(stepID string, h *HTTPRequestSpec, params map[string]Parameter) error {
+	switch h.Method {
+	case "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD":
+	default:
+		return fmt.Errorf("step %s has unsupported HTTP method %q", stepID, h.Method)
+	}
+	u, err := url.Parse(h.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return fmt.Errorf("step %s requires a valid http/https URL without userinfo", stepID)
+	}
+	if len(h.Headers) > 32 {
+		return fmt.Errorf("step %s supports at most 32 headers", stepID)
+	}
+	for k, ref := range h.Headers {
+		if strings.TrimSpace(k) == "" || len(k) > 128 {
+			return fmt.Errorf("step %s has invalid header name", stepID)
+		}
+		if err := validateRef(ref, params); err != nil {
+			return fmt.Errorf("step %s header %q: %w", stepID, k, err)
+		}
+	}
+	if h.Body != nil {
+		if err := validateRef(*h.Body, params); err != nil {
+			return fmt.Errorf("step %s body: %w", stepID, err)
+		}
+	}
+	if h.TimeoutMillis < 0 || h.TimeoutMillis > 60000 {
+		return fmt.Errorf("step %s timeout_millis must be 0..60000", stepID)
+	}
+	if len(h.ExtractPath) > 256 {
+		return fmt.Errorf("step %s extract_path exceeds 256 bytes", stepID)
+	}
+	return nil
+}
+
+func validateExecScriptSpec(stepID string, e *ExecScriptSpec, params map[string]Parameter) error {
+	if strings.TrimSpace(e.Binary) == "" || len(e.Binary) > 256 {
+		return fmt.Errorf("step %s requires a bounded binary name", stepID)
+	}
+	if len(e.Args) > 64 {
+		return fmt.Errorf("step %s supports at most 64 script args", stepID)
+	}
+	for i, ref := range e.Args {
+		if err := validateRef(ref, params); err != nil {
+			return fmt.Errorf("step %s arg %d: %w", stepID, i, err)
+		}
+	}
+	if e.SHA256 != "" {
+		if len(e.SHA256) != 64 {
+			return fmt.Errorf("step %s sha256 must be 64 hex characters", stepID)
+		}
+		if _, err := hex.DecodeString(e.SHA256); err != nil {
+			return fmt.Errorf("step %s sha256 must be valid hex", stepID)
+		}
+	}
+	if e.TimeoutMillis < 0 || e.TimeoutMillis > 60000 {
+		return fmt.Errorf("step %s timeout_millis must be 0..60000", stepID)
+	}
+	if len(e.ExtractPath) > 256 {
+		return fmt.Errorf("step %s extract_path exceeds 256 bytes", stepID)
+	}
+	return nil
 }
 
 func validateScriptStep(s Step, outputDecls map[string]OutputDecl) error {

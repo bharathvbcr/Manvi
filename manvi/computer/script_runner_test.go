@@ -194,7 +194,7 @@ func TestRunHardDeniedScriptNeverSpawnsSubprocess(t *testing.T) {
 	root := t.TempDir()
 	canary := filepath.Join(root, "spawned.txt")
 	capDoc := workflow.Capability{
-		SchemaVersion: 1,
+		SchemaVersion: workflow.SchemaVersionV2,
 		ID:            "script.deny",
 		Revision:      "1",
 		Application:   "jarvis-bank",
@@ -267,7 +267,7 @@ func TestRunHardDeniedScriptNeverSpawnsSubprocess(t *testing.T) {
 func TestRunChangeEffectAppleScriptAndBrowserScriptPauseForApproval(t *testing.T) {
 	root := t.TempDir()
 	capDoc := workflow.Capability{
-		SchemaVersion: 1,
+		SchemaVersion: workflow.SchemaVersionV2,
 		ID:            "script.change.approval",
 		Revision:      "1",
 		Application:   "jarvis-bank",
@@ -406,7 +406,7 @@ func TestHybridScriptToGUIWorkflow(t *testing.T) {
 		},
 	}
 	capDoc := workflow.Capability{
-		SchemaVersion: 1,
+		SchemaVersion: workflow.SchemaVersionV2,
 		ID:            "hybrid.cli.gui",
 		Revision:      "1",
 		Application:   "jarvis-bank",
@@ -540,7 +540,7 @@ func TestRehearsalRunsNoScript(t *testing.T) {
 	mark := filepath.Join(root, "ran")
 	for _, output := range []string{"", "out"} {
 		raw, err := json.Marshal(workflow.Capability{
-			SchemaVersion: 1, ID: "script.dry", Revision: "1", Application: "bank",
+			SchemaVersion: workflow.SchemaVersionV2, ID: "script.dry", Revision: "1", Application: "bank",
 			Outcomes: []workflow.OutcomeDef{{ID: "done", Kind: "success", Description: "Done"}},
 			Steps: []workflow.Step{
 				{ID: "touch", Kind: "run_command", Effect: "read", Root: root, Argv: []string{"touch", mark}, Output: output},
