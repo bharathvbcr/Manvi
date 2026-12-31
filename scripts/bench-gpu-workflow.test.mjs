@@ -320,21 +320,26 @@ function startMockLocalServer(cfg) {
         const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
         const messages = body.messages || [];
         const toolResults = messages.filter((m) => m.role === "tool").length;
-        if (toolResults === 0) {
+        // A real server calls no tool for a request that offers none.
+        const offersTools = (body.tools || []).length > 0;
+        if (toolResults === 0 && (offersTools || !cfg.onlyCountToolOffers)) {
           episodeCount += 1;
         }
         const shouldPass =
-          cfg.mode === "pass" || (cfg.mode === "mixed" && episodeCount % 2 === 1);
-        // A real server calls no tool for a request that offers none.
-        const offersTools = (body.tools || []).length > 0;
+          cfg.mode === "pass" ||
+          (cfg.mode === "mixed" && episodeCount % 2 === 1) ||
+          (cfg.mode === "one-of-five" && episodeCount % 5 === 1);
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         if (offersTools && shouldPass && toolResults < 2) {
           const isClassfix = cfg.task === "classfix";
+          const readArgs = cfg.repairableArgs
+            ? `{"path": "${isClassfix ? "slugify.py" : "searchlib.py"}",}`
+            : JSON.stringify({ path: isClassfix ? "slugify.py" : "searchlib.py" });
           const toolCall =
             toolResults === 0
               ? {
                   name: "devcouncil_read_file",
-                  arguments: JSON.stringify({ path: isClassfix ? "slugify.py" : "searchlib.py" }),
+                  arguments: readArgs,
                 }
               : {
                   name: "devcouncil_write_file",
@@ -672,6 +677,10 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
       assert.equal(rPass.status, 0, `passing gate failed:\n${rPass.stdout}\n${rPass.stderr}`);
       const passGate = JSON.parse(readFileSync(path.join(passDir, "gate.json"), "utf8"));
       assert.equal(passGate.regression_gate.passed, true);
+      assert.equal(passGate.regression_gate.max_drop, 0.05);
+      const passDecodingGate = JSON.parse(readFileSync(path.join(passDir, "manvi-decoding-gate.json"), "utf8"));
+      assert.equal(passDecodingGate.regression_gate.passed, true);
+      assert.equal(passDecodingGate.regression_gate.max_drop, 0.05);
       const passH2H = JSON.parse(readFileSync(path.join(passDir, "head-to-head.json"), "utf8"));
       assert.ok(passH2H.deltas["mock-vllm-model|aider"], "head-to-head report must include paired manvi vs aider delta");
 
@@ -921,6 +930,222 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
       assert.notEqual(mixedDoc.coverage.skipped, true);
     } finally {
       await vllmMixed.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("bench-gpu-run.sh decoding gate uses configured 0.05 max-drop while still failing closed on >0.05 pass drop or >0.02 decoding increase", async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "bench-gpu-maxdrop-"));
+  const binPath = path.join(tmp, "manvibench");
+  const aiderBin = path.join(tmp, "aider");
+  try {
+    const build = spawnSync("go", ["build", "-o", binPath, "./cmd/manvibench"], {
+      cwd: path.join(ROOT, "manvi"),
+      encoding: "utf8",
+      env: { ...process.env, CGO_ENABLED: "0" },
+    });
+    assert.equal(build.status, 0, `go build manvibench failed:\n${build.stdout}\n${build.stderr}`);
+
+    const peerProxyCall = `python3 -c 'import os,urllib.request; u=os.environ.get("OPENAI_BASE_URL","").rstrip("/"); u and urllib.request.urlopen(urllib.request.Request(u+"/chat/completions", data=b"{\\"model\\":\\"mock-vllm-model\\",\\"stream\\":true,\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"hi\\"}]}", headers={"Content-Type":"application/json"})).read()'`;
+    writeFileSync(
+      aiderBin,
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'aider 0.86.1'; exit 0; fi\nif [[ "\${1:-}" == "--help" ]]; then echo 'usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG'; exit 0; fi\n${peerProxyCall}\necho 'aider stub done'\nexit 0\n`,
+    );
+    chmodSync(aiderBin, 0o755);
+
+    const hasBwrap = spawnSync("which", ["bwrap"]).status === 0;
+    const baseEnv = {
+      ...process.env,
+      PATH: `${dcstoreDir()}${path.delimiter}${process.env.PATH}`,
+      MANVIBENCH_AIDER_BIN: aiderBin,
+      ...(hasBwrap ? {} : { MH_UNCONTAINED_SHELL: "1" }),
+    };
+
+    const manifest = JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
+    const expectedMaxDrop = manifest.gate_thresholds.max_drop;
+    assert.equal(expectedMaxDrop, 0.05);
+
+    // Capture a baseline with manvi passing 1/5 episodes on classfix (non-degenerate, cur_hi < 0.90)
+    // and aider stub (so gate.json excludes decoding telemetry and manvi-decoding-gate.json is the
+    // sole enforcer of white-box decoding rates).
+    const srv = await startMockLocalServer({
+      runtime: "vllm",
+      model: "mock-vllm-model",
+      mode: "one-of-five",
+      task: "classfix",
+      onlyCountToolOffers: true,
+    });
+    try {
+      const capDir = path.join(tmp, "art-cap");
+      const rCap = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", srv.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi,aider",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", capDir,
+          "--capture-baseline",
+          "--allow-short-dry-run",
+          "--no-coverage-audit",
+          "--allow-uncontained",
+        ],
+        { env: baseEnv },
+      );
+      assert.equal(rCap.status, 0, `capture failed:\n${rCap.stdout}\n${rCap.stderr}`);
+      const capBaseline = JSON.parse(readFileSync(path.join(capDir, "baseline-candidate.json"), "utf8"));
+      const cellKey = "mock-vllm-model|manvi";
+      const curHi = capBaseline.cells[cellKey].hi;
+      assert.ok(curHi < 0.90, `expected cur_hi < 0.90 so drop_ci_lo in (0, 0.05] and > 0.05 are constructible, got ${curHi}`);
+
+      // 1. Baseline yielding 0.0 < drop_ci_lo <= 0.05 with unchanged decoding rates:
+      //    must pass both gate.json and manvi-decoding-gate.json with max_drop === 0.05.
+      const smallDropBase = structuredClone(capBaseline);
+      smallDropBase.cells[cellKey].mean = Number((curHi + 0.03).toFixed(6));
+      const smallDropFile = path.join(tmp, "baseline-small-drop.json");
+      writeFileSync(smallDropFile, JSON.stringify(smallDropBase, null, 2));
+
+      const smallDropDir = path.join(tmp, "art-small-drop");
+      const rSmallDrop = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", srv.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi,aider",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--baseline", smallDropFile,
+          "--manvibench-bin", binPath,
+          "--artifact-dir", smallDropDir,
+          "--allow-short-dry-run",
+          "--no-coverage-audit",
+          "--allow-uncontained",
+        ],
+        { env: baseEnv },
+      );
+      assert.equal(
+        rSmallDrop.status,
+        0,
+        `run with 0 < drop_ci_lo <= 0.05 must pass both gates:\n${rSmallDrop.stdout}\n${rSmallDrop.stderr}`,
+      );
+      const smallGate = JSON.parse(readFileSync(path.join(smallDropDir, "gate.json"), "utf8"));
+      const smallDecGate = JSON.parse(readFileSync(path.join(smallDropDir, "manvi-decoding-gate.json"), "utf8"));
+      assert.equal(smallGate.regression_gate.passed, true);
+      assert.equal(smallGate.regression_gate.max_drop, expectedMaxDrop);
+      assert.equal(smallDecGate.regression_gate.passed, true);
+      assert.equal(smallDecGate.regression_gate.max_drop, expectedMaxDrop);
+      assert.ok(
+        smallDecGate.regression_gate.cells[cellKey].drop_ci_lo > 0.0 &&
+          smallDecGate.regression_gate.cells[cellKey].drop_ci_lo <= expectedMaxDrop,
+        `expected 0 < drop_ci_lo <= 0.05, got ${smallDecGate.regression_gate.cells[cellKey].drop_ci_lo}`,
+      );
+
+      // 2. Baseline yielding drop_ci_lo > 0.05 must still fail closed with regression.
+      const bigDropBase = structuredClone(capBaseline);
+      bigDropBase.cells[cellKey].mean = Number((curHi + 0.08).toFixed(6));
+      const bigDropFile = path.join(tmp, "baseline-big-drop.json");
+      writeFileSync(bigDropFile, JSON.stringify(bigDropBase, null, 2));
+
+      const bigDropDir = path.join(tmp, "art-big-drop");
+      const rBigDrop = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", srv.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi,aider",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--baseline", bigDropFile,
+          "--manvibench-bin", binPath,
+          "--artifact-dir", bigDropDir,
+          "--allow-short-dry-run",
+          "--no-coverage-audit",
+          "--allow-uncontained",
+        ],
+        { env: baseEnv },
+      );
+      assert.notEqual(rBigDrop.status, 0, "drop_ci_lo > 0.05 must fail closed");
+      const bigGate = JSON.parse(readFileSync(path.join(bigDropDir, "gate.json"), "utf8"));
+      assert.equal(bigGate.regression_gate.passed, false);
+      assert.ok(bigGate.regression_gate.failure_reasons.includes("regression"), JSON.stringify(bigGate.regression_gate));
+
+      // 3. Decoding-rate increase above 0.02 (repair_rate_per_call > 0.02) must still fail closed
+      //    in manvi-decoding-gate.json even when pass-rate drop is within [0, 0.05].
+      const srvRepair = await startMockLocalServer({
+        runtime: "vllm",
+        model: "mock-vllm-model",
+        mode: "one-of-five",
+        task: "classfix",
+        onlyCountToolOffers: true,
+        repairableArgs: true,
+      });
+      try {
+        const decBase = structuredClone(smallDropBase);
+        for (const p of Object.values(decBase.provenance)) {
+          p.protocol.local_base_url = srvRepair.baseURL;
+        }
+        const decBaseFile = path.join(tmp, "baseline-decoding-regress.json");
+        writeFileSync(decBaseFile, JSON.stringify(decBase, null, 2));
+
+        const decDir = path.join(tmp, "art-decoding-regress");
+        const rDec = await runAsync(
+          "bash",
+          [
+            RUN_SCRIPT,
+            "--runtime", "vllm",
+            "--model", "mock-vllm-model",
+            "--base-url", srvRepair.baseURL,
+            "--repeat", "5",
+            "--seed", "0",
+            "--harnesses", "manvi,aider",
+            "--schedule", "rotate",
+            "--tasks", "classfix",
+            "--max-steps", "4",
+            "--timeout", "1m",
+            "--baseline", decBaseFile,
+            "--manvibench-bin", binPath,
+            "--artifact-dir", decDir,
+            "--allow-short-dry-run",
+            "--no-coverage-audit",
+            "--allow-uncontained",
+          ],
+          { env: baseEnv },
+        );
+        assert.notEqual(rDec.status, 0, "decoding-rate increase > 0.02 must fail closed");
+        const decGate = JSON.parse(readFileSync(path.join(decDir, "manvi-decoding-gate.json"), "utf8"));
+        assert.equal(decGate.regression_gate.passed, false);
+        assert.equal(decGate.regression_gate.max_drop, expectedMaxDrop);
+        assert.ok(
+          decGate.regression_gate.failure_reasons.includes("tool_call_decoding_regression"),
+          JSON.stringify(decGate.regression_gate),
+        );
+      } finally {
+        await srvRepair.close();
+      }
+    } finally {
+      await srv.close();
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
