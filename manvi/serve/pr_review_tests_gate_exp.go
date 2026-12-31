@@ -130,7 +130,7 @@ var gatePatterns = sync.OnceValue(func() *gatePatternSet {
 		ansiCodes:     regexp.MustCompile("\x1b\\[[0-9;]*m"),
 		ranCargo:      regexp.MustCompile(`(?m)^test result: ok\. [1-9]\d* passed`),
 		ranGo:         regexp.MustCompile(`(?m)^ok\s+\S+\s+[\d.]+s(?:\s+coverage: .*)?\s*$`),
-		ranPytest:     regexp.MustCompile(`(?m)\b[1-9]\d* passed\b`),
+		ranPytest:     regexp.MustCompile(`(?m)\b[1-9]\d* passed\b|^[.sxX]*\.[.sxX]*\s+\[ *\d+%\]\s*$`), // with -qq only the dots are left
 		ranNode:       regexp.MustCompile(`(?m)^\s*Tests:?\s.*\b[1-9]\d* passed|^(?:#|ℹ) pass [1-9]`),
 		cargoNotReady: regexp.MustCompile(`(?m)^(?:error: | +)[^|\n]*(?:failed to (?:download|get|fetch|load source)|[Cc]ould not resolve host|--locked was passed|attempting to make an HTTP request, but --offline)`),
 		cargoReadOnly: regexp.MustCompile(`(?m)^(?:error: | +)[^|\n]*Read-only file system \(os error 30\)`),
