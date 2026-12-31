@@ -18,7 +18,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/mcp"
 )
 
@@ -28,7 +27,11 @@ const (
 	defaultProxyStartup    = 10 * time.Second
 	defaultProxyCall       = 35 * time.Second
 	externalDialPollPeriod = 50 * time.Millisecond
+	externalStopGrace      = 2 * time.Second
 )
+
+// externalWriteTimeout bounds one request line reaching a module.
+var externalWriteTimeout = 10 * time.Second
 
 // reservedExternalNamespaces cannot be claimed by dynamic external modules,
 // preventing namespace hijacking of Manvi's built-in host-plane operations.
@@ -37,6 +40,10 @@ var reservedExternalNamespaces = map[string]struct{}{
 	"serve":      {},
 	"policy":     {},
 	"chat":       {},
+	"budget":     {},
+	"devmap":     {},
+	"local":      {},
+	"pr":         {},
 	"capability": {},
 	"governance": {},
 	"host":       {},
@@ -59,7 +66,14 @@ type ExternalModuleDecl struct {
 	EnvPassthrough []string          `json:"env_passthrough,omitempty"`
 	Cwd            string            `json:"cwd,omitempty"`
 	TimeoutSeconds int               `json:"timeout_seconds,omitempty"`
+	// Source is the file the declaration was read from. A refusal names it.
+	Source string `json:"-"`
 }
+
+// externalTrustEnvPrefix names the entries ExternalModuleTrustConfig adds to
+// what is fingerprinted. A declaration may not set them itself: its value would
+// be replaced in the fingerprint and still reach the program.
+const externalTrustEnvPrefix = "MANVI_EXTERNAL_MODULE_"
 
 // LoadExternalModuleDecl reads and validates an ExternalModuleDecl JSON file.
 func LoadExternalModuleDecl(path string) (ExternalModuleDecl, error) {
@@ -88,6 +102,7 @@ func LoadExternalModuleDecl(path string) (ExternalModuleDecl, error) {
 	if err := ValidateExternalModuleDecl(decl); err != nil {
 		return ExternalModuleDecl{}, err
 	}
+	decl.Source = clean
 	return decl, nil
 }
 
@@ -113,6 +128,19 @@ func ValidateExternalModuleDecl(decl ExternalModuleDecl) error {
 	if strings.ContainsRune(decl.Command, '\x00') {
 		return fmt.Errorf("external module %q: command contains NUL byte", decl.Name)
 	}
+	// A relative program or directory would name whatever sits under the
+	// directory this server happened to be started in.
+	if decl.Command != "" && !filepath.IsAbs(decl.Command) && strings.ContainsAny(decl.Command, "/\\") {
+		return fmt.Errorf("external module %q: command must be an absolute path or a bare program name, got %q", decl.Name, decl.Command)
+	}
+	if decl.Cwd != "" && (!filepath.IsAbs(decl.Cwd) || strings.ContainsRune(decl.Cwd, '\x00')) {
+		return fmt.Errorf("external module %q: cwd must be an absolute path, got %q", decl.Name, decl.Cwd)
+	}
+	for k := range decl.Env {
+		if strings.HasPrefix(strings.ToUpper(k), externalTrustEnvPrefix) {
+			return fmt.Errorf("external module %q: env %s is reserved", decl.Name, k)
+		}
+	}
 	if decl.TimeoutSeconds < 0 {
 		return fmt.Errorf("external module %q: timeout_seconds must be non-negative", decl.Name)
 	}
@@ -126,12 +154,18 @@ func ExternalModuleTrustConfig(decl ExternalModuleDecl) mcp.ServerConfig {
 	if cmd == "" {
 		cmd = "unix:" + filepath.Clean(decl.Socket)
 	}
-	env := make(map[string]string, len(decl.Env)+2)
+	env := make(map[string]string, len(decl.Env)+3)
 	for k, v := range decl.Env {
 		env[k] = v
 	}
-	env["MANVI_EXTERNAL_MODULE_NAMESPACE"] = decl.Namespace
-	env["MANVI_EXTERNAL_MODULE_SOCKET"] = filepath.Clean(decl.Socket)
+	env[externalTrustEnvPrefix+"NAMESPACE"] = decl.Namespace
+	env[externalTrustEnvPrefix+"SOCKET"] = filepath.Clean(decl.Socket)
+	// mcp.Fingerprint leaves an absolute cwd out, because a repository's own
+	// servers move with the clone. Nothing else holds a module to a directory,
+	// and `node server.js` is a different program in a different one.
+	if decl.Cwd != "" {
+		env[externalTrustEnvPrefix+"CWD"] = filepath.Clean(decl.Cwd)
+	}
 	return mcp.ServerConfig{
 		Name:           decl.Name,
 		Command:        cmd,
@@ -141,6 +175,7 @@ func ExternalModuleTrustConfig(decl ExternalModuleDecl) mcp.ServerConfig {
 		Cwd:            decl.Cwd,
 		TimeoutSeconds: decl.TimeoutSeconds,
 		Origin:         mcp.OriginWorkspace,
+		Source:         decl.Source,
 	}
 }
 
@@ -156,7 +191,7 @@ type ExternalModuleProxy struct {
 	decl    ExternalModuleDecl
 	ops     []string
 	conn    *net.UnixConn
-	cmd     *exec.Cmd
+	cmd     *spawnedModule
 	log     io.Writer
 	callTO  time.Duration
 	writeMu sync.Mutex
@@ -179,6 +214,9 @@ func OpenExternalModuleProxy(ctx context.Context, repoRoot string, decl External
 	if err := ValidateExternalModuleDecl(decl); err != nil {
 		return nil, err
 	}
+	if !peerCredSupported {
+		return nil, errors.New("external modules are not available on this platform: it cannot check who answers on the socket")
+	}
 	if log == nil {
 		log = io.Discard
 	}
@@ -193,18 +231,16 @@ func OpenExternalModuleProxy(ctx context.Context, repoRoot string, decl External
 		return nil, fmt.Errorf("external module %q: %w", decl.Name, err)
 	}
 
-	if peerCredSupported {
-		uid, uErr := peerUID(conn)
-		if uErr != nil {
-			_ = conn.Close()
-			stopSpawnedCmd(cmd)
-			return nil, fmt.Errorf("external module %q: verify peer uid: %w", decl.Name, uErr)
-		}
-		if uid != uint32(os.Geteuid()) { // #nosec G115 -- peerCredSupported platforms have non-negative uid
-			_ = conn.Close()
-			stopSpawnedCmd(cmd)
-			return nil, fmt.Errorf("external module %q: peer uid %d does not match current user", decl.Name, uid)
-		}
+	uid, uErr := peerUID(conn)
+	if uErr != nil {
+		_ = conn.Close()
+		cmd.stop()
+		return nil, fmt.Errorf("external module %q: verify peer uid: %w", decl.Name, uErr)
+	}
+	if uid != uint32(os.Geteuid()) { // #nosec G115 -- peerCredSupported platforms have non-negative uid
+		_ = conn.Close()
+		cmd.stop()
+		return nil, fmt.Errorf("external module %q: peer uid %d does not match current user", decl.Name, uid)
 	}
 
 	callTO := defaultProxyCall
@@ -303,7 +339,7 @@ func (p *ExternalModuleProxy) call(ctx context.Context, op string, params json.R
 		if err == nil {
 			err = errors.New("external module connection closed")
 		}
-		return nil, &Error{Code: ErrUnreachable, Message: err.Error(), Retryable: true}
+		return nil, p.lost(err)
 	}
 	p.pending[id] = ch
 	p.mu.Unlock()
@@ -320,11 +356,8 @@ func (p *ExternalModuleProxy) call(ctx context.Context, op string, params json.R
 	}
 	line = append(line, '\n')
 
-	p.writeMu.Lock()
-	_, wErr := p.conn.Write(line)
-	p.writeMu.Unlock()
-	if wErr != nil {
-		return nil, &Error{Code: ErrUnreachable, Message: fmt.Sprintf("write %s to %s: %v", op, p.decl.Name, wErr), Retryable: true}
+	if wErr := p.writeLine(line); wErr != nil {
+		return nil, p.lost(fmt.Errorf("write %s: %w", op, wErr))
 	}
 
 	select {
@@ -336,7 +369,7 @@ func (p *ExternalModuleProxy) call(ctx context.Context, op string, params json.R
 			if rErr == nil {
 				rErr = errors.New("external module disconnected")
 			}
-			return nil, &Error{Code: ErrUnreachable, Message: rErr.Error(), Retryable: true}
+			return nil, p.lost(rErr)
 		}
 		if !resp.OK {
 			if resp.Error == nil {
@@ -346,8 +379,49 @@ func (p *ExternalModuleProxy) call(ctx context.Context, op string, params json.R
 		}
 		return resp.Result, nil
 	case <-ctx.Done():
+		// The module is still working on it; an unanswered call must not keep
+		// running there after its caller stopped waiting.
+		go p.cancelRemote(id)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return nil, &Error{Code: ErrDependency, Message: fmt.Sprintf("external module %s did not answer %s in time", p.decl.Name, op)}
+		}
 		return nil, &Error{Code: ErrCancelled, Message: ctx.Err().Error()}
 	}
+}
+
+// lost is the answer once the connection is gone. A proxy never reconnects, so
+// repeating the request to this process cannot succeed.
+func (p *ExternalModuleProxy) lost(err error) *Error {
+	return &Error{Code: ErrUnreachable, Message: fmt.Sprintf("external module %s: %v; restart manvi serve to load it again", p.decl.Name, err)}
+}
+
+// writeLine writes one whole request. A module that stops reading must not hold
+// writeMu, and with it every other call, without a limit. A write that failed
+// may have left part of a line behind, so the connection ends with it.
+func (p *ExternalModuleProxy) writeLine(line []byte) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	if err := p.conn.SetWriteDeadline(time.Now().Add(externalWriteTimeout)); err != nil {
+		return err
+	}
+	if _, err := p.conn.Write(line); err != nil {
+		p.failAll(err)
+		_ = p.conn.Close()
+		return err
+	}
+	return nil
+}
+
+func (p *ExternalModuleProxy) cancelRemote(id string) {
+	params, err := json.Marshal(ServeCancelParams{ID: id})
+	if err != nil {
+		return
+	}
+	line, err := json.Marshal(Request{ID: id + "-cancel", Op: OpServeCancel, Params: params})
+	if err != nil {
+		return
+	}
+	_ = p.writeLine(append(line, '\n'))
 }
 
 func (p *ExternalModuleProxy) readLoop() {
@@ -400,12 +474,12 @@ func (p *ExternalModuleProxy) Close() error {
 		}
 		p.failAll(errors.New("external module proxy closed"))
 		<-p.done
-		stopSpawnedCmd(p.cmd)
+		p.cmd.stop()
 	})
 	return closeErr
 }
 
-func connectOrSpawnExternal(ctx context.Context, decl ExternalModuleDecl, sockPath string, log io.Writer) (*net.UnixConn, *exec.Cmd, error) {
+func connectOrSpawnExternal(ctx context.Context, decl ExternalModuleDecl, sockPath string, log io.Writer) (*net.UnixConn, *spawnedModule, error) {
 	if conn, err := dialUnixSocket(ctx, sockPath, time.Second); err == nil {
 		return conn, nil, nil
 	} else if decl.Command == "" {
@@ -416,34 +490,35 @@ func connectOrSpawnExternal(ctx context.Context, decl ExternalModuleDecl, sockPa
 	if decl.Cwd != "" {
 		cmd.Dir = decl.Cwd
 	}
-	env := childenv.Inherit()
-	for _, k := range decl.EnvPassthrough {
-		if v, ok := os.LookupEnv(k); ok {
-			env = append(env, k+"="+v)
-		}
-	}
-	for k, v := range decl.Env {
-		env = append(env, k+"="+v)
-	}
-	cmd.Env = env
+	// Constructed as for an MCP server: a base allowlist, what the declaration
+	// sets, and the names it asks to be passed through, which the operator read.
+	cmd.Env = mcp.ChildEnv(mcp.ServerConfig{Env: decl.Env, EnvPassthrough: decl.EnvPassthrough}, decl.Cwd)
 	cmd.Stderr = log
+	cmd.WaitDelay = externalStopGrace
 	if err := cmd.Start(); err != nil {
 		return nil, nil, fmt.Errorf("spawn %s: %w", decl.Command, err)
 	}
+	child := &spawnedModule{cmd: cmd, exited: make(chan struct{})}
+	go func() {
+		child.err = cmd.Wait()
+		close(child.exited)
+	}()
 
 	deadline := time.Now().Add(defaultProxyStartup)
 	for {
 		if conn, err := dialUnixSocket(ctx, sockPath, 500*time.Millisecond); err == nil {
-			return conn, cmd, nil
+			return conn, child, nil
 		}
 		if time.Now().After(deadline) {
-			stopSpawnedCmd(cmd)
+			child.stop()
 			return nil, nil, fmt.Errorf("timed out waiting for %s to listen on %s", decl.Command, sockPath)
 		}
 		select {
 		case <-ctx.Done():
-			stopSpawnedCmd(cmd)
+			child.stop()
 			return nil, nil, ctx.Err()
+		case <-child.exited:
+			return nil, nil, fmt.Errorf("%s ended before it listened on %s: %w", decl.Command, sockPath, errors.Join(child.err, errExternalEnded))
 		case <-time.After(externalDialPollPeriod):
 		}
 	}
@@ -463,21 +538,28 @@ func dialUnixSocket(ctx context.Context, path string, timeout time.Duration) (*n
 	return uc, nil
 }
 
-func stopSpawnedCmd(cmd *exec.Cmd) {
-	if cmd == nil || cmd.Process == nil {
+var errExternalEnded = errors.New("the program exited")
+
+// spawnedModule is a program this proxy started. One goroutine waits for it, so
+// it is reaped when it ends by itself too.
+type spawnedModule struct {
+	cmd    *exec.Cmd
+	exited chan struct{}
+	err    error // set before exited is closed
+}
+
+// stop ends the program, asking first. A nil receiver is a module that was
+// already listening and is not this process's to stop.
+func (m *spawnedModule) stop() {
+	if m == nil {
 		return
 	}
-	_ = cmd.Process.Signal(syscall.SIGTERM)
-	done := make(chan struct{})
-	go func() {
-		_, _ = cmd.Process.Wait()
-		close(done)
-	}()
+	_ = m.cmd.Process.Signal(syscall.SIGTERM)
 	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		_ = cmd.Process.Kill()
-		<-done
+	case <-m.exited:
+	case <-time.After(externalStopGrace):
+		_ = m.cmd.Process.Kill()
+		<-m.exited
 	}
 }
 

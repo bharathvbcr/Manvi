@@ -8,7 +8,8 @@
 # main can use. The built-in token is not used, because GitHub starts no push
 # workflows for merges made with it.
 #
-# Left for the owner to merge by hand: pull requests that change .github, which
+# Left for the owner to merge by hand: pull requests that change .github or the
+# scripts the required checks run (verify.sh, scripts/verify*, check*, ...), which
 # could weaken their own checks or read the token once merged, and those that
 # change a version-pin file. A push that adds such a change turns auto-merge off.
 #
@@ -42,7 +43,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           EVENT_ACTION: ${{ github.event.action }}
-          HELD_FILES: '^\.github/|(^|/)(go\.mod|go\.work|module-pins\.txt|upstream\.lock\.json|(tool-)?versions\.env|deps\.lock|\.bun-version|rust-toolchain(\.toml)?)$|^app/engine/Cargo\.toml$'
+          HELD_FILES: '^\.github/|^(verify\.sh|action\.yml)$|^scripts/(verify|check|release|fetch-modules|go-race)[^/]*$|(^|/)(go\.mod|go\.work|module-pins\.txt|upstream\.lock\.json|(tool-)?versions\.env|deps\.lock|\.bun-version|rust-toolchain(\.toml)?)$|^app/engine/Cargo\.toml$'
         run: |
           set -euo pipefail
           if [ -z "$GH_TOKEN" ]; then
