@@ -563,7 +563,7 @@ test("consumers: control — a Jarvis that builds and vets passes and says what 
 });
 
 // Building and vetting still pass, so the step is not a failure; the two live
-// checks it left out are gates that did not run, and CI excuses only these texts.
+// checks it left out are gates that did not run, and CI excuses neither.
 test("consumers: a Jarvis with nothing to run live names both live checks as gates that did not run", () => {
   const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis(), JARVIS_LIVE: "none" });
   assert.equal(run.status, 0, run.out);
@@ -575,7 +575,7 @@ test("consumers: a Jarvis with nothing to run live names both live checks as gat
   assert.match(gaps[1], /serve --listen.*live proxy check did not run/);
   const expected = JSON.parse(readFileSync(path.join(HERE, "verify-expected-gaps.json"), "utf8"));
   for (const os of ["ubuntu-latest", "macos-latest"]) {
-    assert.deepEqual(compare({ gaps, skips: [] }, expected, os, "default", "checks").unexpectedGaps, [], os);
+    assert.deepEqual(compare({ gaps, skips: [] }, expected, os, "default", "checks").unexpectedGaps, gaps, os);
   }
 });
 
