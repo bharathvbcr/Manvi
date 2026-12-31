@@ -559,6 +559,30 @@ func TestPRVerifyAllowlistedEnvIncludesNonSecretToolchainVarsAndBytecodeGuard(t 
 	}
 }
 
+// rustc finds the Windows linker through the installer's directories; without
+// them it runs whatever link.exe is first on PATH, such as the one of Git.
+func TestPRVerifyAllowlistedEnvKeepsWhatWindowsToolchainsNeed(t *testing.T) {
+	want := []string{"ProgramData=pd", "ProgramFiles(x86)=pf86", "SystemDrive=C:"}
+	for _, entry := range want {
+		name, value, _ := strings.Cut(entry, "=")
+		t.Setenv(name, value)
+	}
+	env := prVerifyAllowlistedEnv()
+	path := false
+	for _, entry := range env {
+		name, _, _ := strings.Cut(entry, "=")
+		path = path || strings.EqualFold(name, "PATH")
+	}
+	for _, entry := range want {
+		if !slices.Contains(env, entry) {
+			t.Errorf("%q is missing from %v", entry, env)
+		}
+	}
+	if !path {
+		t.Errorf("PATH is missing from %v", env)
+	}
+}
+
 func TestAffectedTestsZeroPathsEmitsExplicitNotRunWithDistinctReasons(t *testing.T) {
 	root := t.TempDir()
 	runFlag := true
