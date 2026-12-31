@@ -149,7 +149,7 @@ mkdir -p "$scratch/sock"
 chmod 700 "$scratch/sock"
 (
 	cd "$root/manvi"
-	GOWORK="$scratch/go.work" CGO_ENABLED=0 go build -o "$scratch/bin/manvi" ./cmd/manvi
+	GOWORK="$scratch/go.work" CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=consumer-check" -o "$scratch/bin/manvi" ./cmd/manvi
 )
 jarvis_sock="$scratch/sock/jarvis.sock"
 "$scratch/bin/jarvis" serve --listen "$jarvis_sock" --idle-exit 2m --root "$jarvis" >"$scratch/jarvis.stdout" 2>"$scratch/jarvis.stderr" &
