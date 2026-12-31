@@ -396,6 +396,20 @@ func TestPRTriageRouterDeterministicEscalationPreconditions(t *testing.T) {
 			wantReason: "devmap_impact_incomplete",
 		},
 		{
+			name: "devmap_impact_skipped",
+			mutate: func(in *PRTriageInput) {
+				in.DiffScope.Impact.report = PRDevMapImpact{Status: PRDevMapImpactSkipped, Reason: "disabled"}
+			},
+			wantReason: "devmap_impact_incomplete",
+		},
+		{
+			name: "devmap_impact_not_configured",
+			mutate: func(in *PRTriageInput) {
+				in.DiffScope.Impact.report = PRDevMapImpact{Status: PRDevMapImpactNotConfigured, Reason: "no DevMap client"}
+			},
+			wantReason: "devmap_impact_incomplete",
+		},
+		{
 			name: "files_omitted",
 			mutate: func(in *PRTriageInput) {
 				in.DiffScope.FilesOmitted = []PRFileOmission{{Path: "big.go", Reason: "over_budget"}}

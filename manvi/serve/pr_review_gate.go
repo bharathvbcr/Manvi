@@ -560,6 +560,12 @@ func prVerdict(gate prgate.Report, completed, total int, findings []dc.ReviewFin
 				why += ": " + strings.TrimSpace(impact.Reason)
 			}
 			raise(PRVerdictNeedsReview, why)
+		case PRDevMapImpactSkipped, PRDevMapImpactNotConfigured:
+			why := "devmap impact " + impact.Status
+			if reason := strings.TrimSpace(impact.Reason); reason != "" {
+				why += ": " + reason
+			}
+			raise(PRVerdictNeedsReview, why)
 		case PRDevMapImpactUsed:
 			if impact.CompletenessEnvelope != nil && !impact.CompletenessEnvelope.Complete {
 				why := "devmap blast completeness envelope is incomplete"

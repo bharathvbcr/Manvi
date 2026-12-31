@@ -83,7 +83,11 @@ func TestPRReviewLappiFastPassSkipsPersonasAndSignsAttestation(t *testing.T) {
 	}
 
 	triager := &mockLappiTriager{}
+	dm := &countingPRDevmapClient{
+		blastJSON: blastFixture{root: repoDir, since: base, head: head, complete: true}.json(t),
+	}
 	mod, calls := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, triager)
+	mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 	mod.Deps.SigningKeyID = "lappi-test-key"
 	mod.Deps.SigningKey = priv
 
@@ -160,7 +164,11 @@ func TestPRReviewLappiRedactsBeforeEgressAndFailsClosedOnRedactionError(t *testi
 	t.Run("redacts_secrets_before_calling_lappi", func(t *testing.T) {
 		triager := &mockLappiTriager{}
 		cleaner := &failOnceCredentialCleaner{secret: credSecret}
+		dm := &countingPRDevmapClient{
+			blastJSON: blastFixture{root: dir, since: base, head: head, complete: true}.json(t),
+		}
 		mod, _ := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, triager)
+		mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 		mod.Deps.CredentialsScrubber = cleaner
 		res, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
 			CheckoutPath:      dir,
@@ -194,7 +202,11 @@ func TestPRReviewLappiRedactsBeforeEgressAndFailsClosedOnRedactionError(t *testi
 		triager := &mockLappiTriager{}
 		cleaner := &failOnceCredentialCleaner{secret: credSecret}
 		cleaner.failFirst.Store(true)
+		dm := &countingPRDevmapClient{
+			blastJSON: blastFixture{root: dir, since: base, head: head, complete: true}.json(t),
+		}
 		mod, calls := newFakeBedrockModule(t, `{"summary":"ok","findings":[]}`, triager)
+		mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 		mod.Deps.CredentialsScrubber = cleaner
 		res, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
 			CheckoutPath:      dir,
@@ -276,7 +288,11 @@ func TestPRReviewLappiFailClosedEscalationCases(t *testing.T) {
 					return tc.outcome
 				},
 			}
+			dm := &countingPRDevmapClient{
+				blastJSON: blastFixture{root: repoDir, since: base, head: head, complete: true}.json(t),
+			}
 			mod, calls := newFakeBedrockModule(t, `{"summary":"full review","findings":[]}`, triager)
+			mod.Deps.Devmap = func(context.Context, string) DevmapClient { return dm }
 			res, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
 				CheckoutPath:      repoDir,
 				BaseSHA:           base,
@@ -742,6 +758,26 @@ func TestPRReviewLappiFailClosedPreconditions(t *testing.T) {
 			diffScope: prDiffScope{
 				DiffText: cleanDiff.DiffText,
 				Impact:   prImpactView{report: PRDevMapImpact{Status: PRDevMapImpactFailed, Reason: "boom"}},
+			},
+			gate:       cleanGate,
+			verify:     cleanVerify,
+			wantReason: "devmap_impact_incomplete",
+		},
+		{
+			name: "devmap_blast_skipped",
+			diffScope: prDiffScope{
+				DiffText: cleanDiff.DiffText,
+				Impact:   prImpactView{report: PRDevMapImpact{Status: PRDevMapImpactSkipped, Reason: "stale index"}},
+			},
+			gate:       cleanGate,
+			verify:     cleanVerify,
+			wantReason: "devmap_impact_incomplete",
+		},
+		{
+			name: "devmap_blast_not_configured",
+			diffScope: prDiffScope{
+				DiffText: cleanDiff.DiffText,
+				Impact:   prImpactView{report: PRDevMapImpact{Status: PRDevMapImpactNotConfigured, Reason: "no DevMap client"}},
 			},
 			gate:       cleanGate,
 			verify:     cleanVerify,

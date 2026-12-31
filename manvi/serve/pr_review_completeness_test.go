@@ -492,13 +492,22 @@ func TestPRVerdictGatesOnDevMapImpactAndContextCompleteness(t *testing.T) {
 		t.Fatalf("clean DevMap should stay no_concerns_found, got %+v", v)
 	}
 
-	notConfiguredImpact := &PRDevMapImpact{Status: PRDevMapImpactNotConfigured}
+	if v := prVerdict(cleanGate, 2, 2, nil, 0, nil, 0, "", 0, nil, nil, nil); v.Recommendation != PRVerdictNoConcerns || len(v.DecidedBy) != 0 {
+		t.Fatalf("nil DevMap impact should stay no_concerns_found, got %+v", v)
+	}
+
+	notConfiguredImpact := &PRDevMapImpact{Status: PRDevMapImpactNotConfigured, Reason: "no DevMap client"}
 	notConfiguredCtx := &PRDevMapContext{
 		Clones:    PRDevMapContextPart{Status: PRDevMapImpactNotConfigured},
 		Skeletons: PRDevMapContextPart{Status: PRDevMapImpactNotConfigured},
 	}
-	if v := prVerdict(cleanGate, 2, 2, nil, 0, nil, 0, "", 0, nil, notConfiguredImpact, notConfiguredCtx); v.Recommendation != PRVerdictNoConcerns {
-		t.Fatalf("not_configured DevMap should not fail clean verdict, got %+v", v)
+	if v := prVerdict(cleanGate, 2, 2, nil, 0, nil, 0, "", 0, nil, notConfiguredImpact, notConfiguredCtx); v.Recommendation != PRVerdictNeedsReview || !strings.Contains(strings.Join(v.DecidedBy, "\n"), "no DevMap client") {
+		t.Fatalf("not_configured DevMap should raise needs_review with reason, got %+v", v)
+	}
+
+	skippedImpact := &PRDevMapImpact{Status: PRDevMapImpactSkipped, Reason: "index stale"}
+	if v := prVerdict(cleanGate, 2, 2, nil, 0, nil, 0, "", 0, nil, skippedImpact, cleanCtx); v.Recommendation != PRVerdictNeedsReview || !strings.Contains(strings.Join(v.DecidedBy, "\n"), "index stale") {
+		t.Fatalf("skipped DevMap should raise needs_review with reason, got %+v", v)
 	}
 
 	cases := map[string]struct {
