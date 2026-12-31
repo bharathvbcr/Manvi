@@ -120,6 +120,40 @@ func wantPress(t *testing.T, res RunResult, phase workflow.Phase, delivery strin
 	}
 }
 
+// The first frame after a press may show a half-painted window: the step the
+// press was made for may use it, a later one may not.
+func TestRuntimePressFrameDoesNotDecideTheNextStep(t *testing.T) {
+	d := &pressDesktop{}
+	res, err := pressRun(t, d, nil, "heading", "status", "heading").Wait(safetyContext(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPress(t, res, workflow.Completed, "sent")
+	if d.afterPress != 2 {
+		t.Errorf("%d captures after the press, want 2: one for the step it unblocked and a fresh one for the next", d.afterPress)
+	}
+}
+
+// A capture that fails after the press must not leave the earlier frames counted.
+func TestRuntimePressResetsReuseWhenItsCaptureFails(t *testing.T) {
+	failed := false
+	d := &pressDesktop{afterErr: func() error {
+		if failed {
+			return nil
+		}
+		failed = true
+		return &BrokerError{Code: "state_changed", Delivery: "not_sent"}
+	}}
+	res, err := pressRun(t, d, nil, "heading", "status", "heading").Wait(safetyContext(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPress(t, res, workflow.Completed, "sent")
+	if d.afterPress != 2 {
+		t.Errorf("%d usable captures after the press, want 2", d.afterPress)
+	}
+}
+
 func TestRuntimePressWithUncertainDeliveryEndsUnknown(t *testing.T) {
 	for name, act := range map[string]func(context.Context, Action) (Receipt, error){
 		"helper timeout": func(context.Context, Action) (Receipt, error) {

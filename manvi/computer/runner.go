@@ -525,7 +525,9 @@ type captureKeeper struct {
 // screen, other than capturing or looking up: every act, every control, and every
 // window activation (a command that refocuses). Not for "dispatch" as the
 // implementation happens to define it: for anything that reaches the desktop and
-// is not a pure capture or lookup.
+// is not a pure capture or lookup. A runtime auto-recovery presses inside an
+// "observe" command, which the reducer does not see: it may still offer the frame
+// taken after the press, and only this count makes the runner decline it.
 func (k *captureKeeper) screenChanged() {
 	k.since, k.kept = 0, nil
 	if k.gate != nil {
@@ -859,8 +861,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			// dispatch is never kept, whatever kind of capture it is (a step's
 			// post-action capture, the capture after a recovery click, the first one
 			// after a resume). Only a frame that follows another frame since the
-			// last dispatch is.
+			// last dispatch is. A runtime auto-recovery is a dispatch made inside an
+			// observe, before the frame that observe returns.
 			pressed, unresolved := press.state()
+			if pressed {
+				keeper.screenChanged()
+			}
 			receipts = append(receipts, press.takeReceipts()...)
 			switch result.command.Kind {
 			case "observe", "observe_after":
