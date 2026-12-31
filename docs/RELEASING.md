@@ -27,7 +27,7 @@ None of the workflows below has been run on GitHub yet. They are validated with 
 
 Between `build` and `publish`, `release.yml` runs a `consumer-gate` job (`scripts/release-consumer-gate.sh`) that computes the SHA-256 of the candidate `linux-amd64` binary and dispatches `.github/workflows/manvi-compat.yml` in both Waylode (`bharathvbcr/GitPulse`) and Vani (`bharathvbcr/Vani`). Each downstream workflow verifies the candidate binary's SHA-256 before executing it, runs its live compatibility and integration tests against that binary, and reports pass or fail. `consumer-gate` polls with a bounded 65-minute timeout and fails closed on any non-success, timeout, or API error, blocking `publish` until both consumers pass. The passing run URLs are recorded as `waylode_run` and `vani_run` in `PROVENANCE.json`.
 
-This cross-repository dispatch requires a repository secret `CONSUMER_DISPATCH_TOKEN` (a scoped GitHub App token or fine-grained PAT with `actions: write` and `contents: write` on the registered consumer repositories, including `bharathvbcr/GitPulse` and `bharathvbcr/Vani`). The nightly `verify.yml` (`consumer-compat` job) uses the same secret to detect drift against `main` before release day.
+This cross-repository dispatch requires a repository secret `CONSUMER_DISPATCH_TOKEN` (a scoped GitHub App token or fine-grained PAT with `actions: write` and `contents: write` on the registered consumer repositories, including `bharathvbcr/GitPulse` and `bharathvbcr/Vani`). The nightly `nightly-verify.yml` (`consumer-compat` job) uses the same secret to detect drift against `main` before release day.
 
 ### Windows
 
