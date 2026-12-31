@@ -179,7 +179,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 			placement = buildSplitExecPlacement(plan.Reason, split.phases)
 			executed = true
 		} else {
-			off := r.tryForgeOffloadDetailed(offloadCtx, args.Command, artifacts)
+			off := r.tryForgeOffloadDetailed(offloadCtx, args.Command, forgeOffloadPriorityInteractive, artifacts)
 			if off.offloaded {
 				retrieved = off.retrieved
 				outText, exitCode, timedOut, runErr = off.outText, off.exitCode, off.timedOut, off.runErr
@@ -345,7 +345,7 @@ func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTime
 		)
 		if phase.Route == cmdclassify.RouteForge {
 			res.timeout = offloadTimeout
-			off := r.tryForgeOffloadDetailed(offloadCtx, phase.Command, artifacts)
+			off := r.tryForgeOffloadDetailed(offloadCtx, phase.Command, forgeOffloadPriorityBackground, artifacts)
 			if off.offloaded {
 				for _, p := range off.retrieved {
 					if !slices.Contains(res.retrieved, p) {

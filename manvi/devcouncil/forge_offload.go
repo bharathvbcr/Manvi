@@ -1,6 +1,7 @@
 package devcouncil
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -419,13 +420,20 @@ func sanitizeForgeJobID(raw string) string {
 	return sanitizeAdvisoryLine(trimmed)
 }
 
+// The priorities an offload is queued at: "gate" for a command somebody is
+// waiting on, "adhoc" for the Forge phase of a split one.
+const (
+	forgeOffloadPriorityInteractive = "gate"
+	forgeOffloadPriorityBackground  = "adhoc"
+)
+
 // tryForgeOffload attempts to offload an eligible heavy build/test command via
 // forge-route after EvaluateCommand, EvaluateRedirectsOpsInRoot, and guardBegin
 // have already succeeded. It returns offloaded=false whenever forge-route is
 // unavailable, disabled, or requests local fallback (exit 78), so the caller
 // falls back cleanly to local contained execution.
 func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool) {
-	out := r.tryForgeOffloadDetailed(ctx, command, nil)
+	out := r.tryForgeOffloadDetailed(ctx, command, forgeOffloadPriorityInteractive, nil)
 	return out.outText, out.exitCode, out.timedOut, out.runErr, out.offloaded
 }
 
@@ -577,14 +585,15 @@ type forgeCall struct {
 // tryForgeOffloadDetailed is tryForgeOffload with a concise, sanitized
 // single-line fallbackReason populated whenever an attempted offload falls back
 // to local execution (forge-route launch failure or exit 78), plus a sanitized
-// Forge job ID when forge-route names one.
+// Forge job ID when forge-route names one. An empty priority is the interactive
+// one.
 //
 // The job is submitted detached and its log followed by attach, so a dropped
 // connection does not lose it. A forge-route too old for that runs it in the
 // foreground, and so does a job with artifacts (patterns that passed
 // cleanArtifactPatterns): the forge-route that waits for the job is the one that
 // writes them into the repository.
-func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string, artifacts []string) forgeOffloadOutcome {
+func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command, priority string, artifacts []string) forgeOffloadOutcome {
 	if !looksOffloadableCommand(command) {
 		return forgeOffloadOutcome{}
 	}
@@ -602,7 +611,7 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string, 
 			snapPtr = &snap
 		}
 	}
-	jobArgs := []string{"--dir", r.deps.Root}
+	jobArgs := []string{"--priority", cmp.Or(strings.TrimSpace(priority), forgeOffloadPriorityInteractive), "--dir", r.deps.Root}
 	if len(artifacts) > 0 {
 		jobArgs = append(jobArgs, "--artifact-dir", r.deps.Root)
 		for _, pattern := range artifacts {
@@ -650,7 +659,7 @@ func (r *Registry) runForegroundForge(ctx context.Context, call forgeCall) forge
 		return forgeLaunchFailure(res.err)
 	case res.exitCode == forgeRouteFallbackCode:
 		return forgeLocalFallback(output)
-	case res.exitCode == 2 && jobID == "" && unsupportedForgeFlag(output, "artifact", "artifact-dir"):
+	case res.exitCode == 2 && jobID == "" && unsupportedForgeFlag(output, "priority", "artifact"):
 		return forgeOffloadOutcome{fallbackReason: "forge-route is too old for this offload: " + sanitizeAdvisoryLine(output)}
 	}
 	out := forgeOffloadOutcome{outText: output, exitCode: res.exitCode, offloaded: true, jobID: jobID}
@@ -692,7 +701,7 @@ func (r *Registry) runDetachedForge(ctx context.Context, call forgeCall) (out fo
 		return forgeLaunchFailure(res.err), true
 	case res.exitCode == forgeRouteFallbackCode:
 		return forgeLocalFallback(joinOutput(stderr, stdout)), true
-	case res.exitCode == 2 && unsupportedForgeFlag(joinOutput(stderr, stdout), "heartbeat-ttl", "detach"):
+	case res.exitCode == 2 && unsupportedForgeFlag(joinOutput(stderr, stdout), "heartbeat-ttl", "detach", "priority"):
 		return forgeOffloadOutcome{}, false
 	case res.exitCode != 0:
 		return forgeOffloadOutcome{
