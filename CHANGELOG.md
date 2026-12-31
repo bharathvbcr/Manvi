@@ -202,6 +202,7 @@ under **Unreleased** in the same commit as the code.
 - [jarvis] The capability catalog can publish with `Store.PutAutoVersion`: a capability whose content is already stored returns that revision and its status, and otherwise a revision that is taken moves to the next free number. `Store.Put` is unchanged. (#974)
 - [jarvis] `budget.Limits` and `budget.Provider` take an optional `PricePolicy` whose per-model prices are used to reserve and settle instead of the provider's own table. A model it does not price is refused. Without one, nothing changes. (#976)
 - [waylode, serve] `manvi serve` now enforces telemetry schema version validation on `state.json` (`readHostStateSnapshot`) and Forge `status.json` (`ReadCachedForgeStatus`), failing loudly on unsupported future schema versions instead of silently falling back, and ships pinned golden coherence replay fixtures and `scripts/coherence-replay-ci.sh`.
+- [cli] Added root `.pre-commit-config.yaml` (backed by `repo: local` hooks in `scripts/pre-commit-run.sh` and `scripts/pre-commit-hygiene.py` aligned with `scripts/tool-versions.env` and excluding `bench/tasks/` and `bench/results/`), root `AGENTS.md` command guide in parity with `.github/workflows/verify.yml`, `pre-commit` setup instructions in `CONTRIBUTING.md`, and `.pre-commit-config.yaml` validation tests in `scripts/verify-lib.test.mjs`.
 
 ### Changed
 

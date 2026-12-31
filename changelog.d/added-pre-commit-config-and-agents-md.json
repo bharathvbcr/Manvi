@@ -1,0 +1,7 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Added root `.pre-commit-config.yaml` (backed by `repo: local` hooks in `scripts/pre-commit-run.sh` and `scripts/pre-commit-hygiene.py` aligned with `scripts/tool-versions.env` and excluding `bench/tasks/` and `bench/results/`), root `AGENTS.md` command guide in parity with `.github/workflows/verify.yml`, `pre-commit` setup instructions in `CONTRIBUTING.md`, and `.pre-commit-config.yaml` validation tests in `scripts/verify-lib.test.mjs`."
+}
