@@ -78,7 +78,7 @@ func TestBinaryAllowlistDoesNotAdmitByLastPathElement(t *testing.T) {
 		t.Fatal(err)
 	}
 	evil := filepath.Join(t.TempDir(), "echo")
-	if err := os.WriteFile(evil, []byte("#!/bin/sh\necho pwned\n"), 0o700); err != nil {
+	if err := os.WriteFile(evil, []byte("#!/bin/sh\necho pwned\n"), 0o700); err != nil { //nolint:gosec // G306: a stand-in program under t.TempDir must be executable
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
@@ -134,8 +134,8 @@ func TestRunCommandIsJudgedByWhatRuns(t *testing.T) {
 	if len(lines) != 1 || lines[0] != `echo 'a b' 'it'\''s'` {
 		t.Fatalf("policy read %q", lines)
 	}
-	if host[0] != nil {
-		t.Fatalf("an artifact's host_built claim reached the policy unasked: %q", host[0])
+	if len(host) != 1 || host[0] != nil {
+		t.Fatalf("an artifact's host_built claim reached the policy unasked: %q", host)
 	}
 }
 
@@ -223,10 +223,13 @@ func TestHTTPDispositionSaysWhatIsKnown(t *testing.T) {
 		http.Error(w, "broken", http.StatusInternalServerError)
 	}))
 	defer srv.Close()
-	u, _ := url.Parse(srv.URL)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// A port nobody listens on: nothing can have been sent.
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,34 +392,36 @@ func TestStartRunNeedsATierToBeChosen(t *testing.T) {
 	}
 }
 
+// startCommand runs one run_command step headless in root.
+func startCommand(t *testing.T, root string, step workflow.Step, record func(Record) error) (*Run, *workflow.Program) {
+	step.ID, step.Kind, step.Root = "s", "run_command", root
+	p := compileV2Program(t, oneStep(step))
+	run, err := StartRun(context.Background(), RunOptions{Program: p, Session: Session{RunID: "r"}, OnRecord: record,
+		ScriptRunner: NewScriptRunner(ScriptPolicyConfig{AllowedBinaries: []string{"false", "echo", "missing-program-x"}, AllowedRoots: []string{root}}, stubCommandGate{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return run, p
+}
+
 func TestScriptOutcomeAfterItRan(t *testing.T) {
 	needUnixTools(t, "false", "echo")
 	root := t.TempDir()
-	start := func(step workflow.Step, record func(Record) error) (*Run, *workflow.Program) {
-		step.ID, step.Kind, step.Root = "s", "run_command", root
-		p := compileV2Program(t, oneStep(step))
-		run, err := StartRun(context.Background(), RunOptions{Program: p, Session: Session{RunID: "r"}, OnRecord: record,
-			ScriptRunner: NewScriptRunner(ScriptPolicyConfig{AllowedBinaries: []string{"false", "echo", "missing-program-x"}, AllowedRoots: []string{root}}, stubCommandGate{})})
-		if err != nil {
-			t.Fatal(err)
-		}
-		return run, p
-	}
-	run, p := start(workflow.Step{Effect: "change", Argv: []string{"false"}}, nil)
+	run, p := startCommand(t, root, workflow.Step{Effect: "change", Argv: []string{"false"}}, nil)
 	approve(t, run, p)
 	if res := finish(t, run); res.State.Phase != workflow.Unknown {
 		t.Fatalf("a change that ran and failed ended %s", res.State.Phase)
 	}
-	run, _ = start(workflow.Step{Effect: "read", Argv: []string{"false"}}, nil)
+	run, _ = startCommand(t, root, workflow.Step{Effect: "read", Argv: []string{"false"}}, nil)
 	if res := finish(t, run); res.State.Phase != workflow.Failed || res.State.Cause != workflow.FailureScriptFailed {
 		t.Fatalf("read ended %s/%s", res.State.Phase, res.State.Cause)
 	}
-	run, p = start(workflow.Step{Effect: "change", Argv: []string{"missing-program-x"}}, nil)
+	run, p = startCommand(t, root, workflow.Step{Effect: "change", Argv: []string{"missing-program-x"}}, nil)
 	approve(t, run, p)
 	if res := finish(t, run); res.State.Phase != workflow.Failed {
 		t.Fatalf("a change that never started ended %s", res.State.Phase)
 	}
-	run, p = start(workflow.Step{Effect: "change", Argv: []string{"echo", "x"}}, func(r Record) error {
+	run, p = startCommand(t, root, workflow.Step{Effect: "change", Argv: []string{"echo", "x"}}, func(r Record) error {
 		if r.Kind == "script_result" {
 			return os.ErrClosed
 		}

@@ -44,7 +44,10 @@ func newHostPlane(t *testing.T) *hostPlane {
 	}))
 	t.Cleanup(srv.Close)
 	h.url = srv.URL
-	u, _ := url.Parse(srv.URL)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 	runner := NewScriptRunner(ScriptPolicyConfig{
 		AllowedBinaries: []string{"touch", "osascript"}, AllowedRoots: []string{h.root}, AllowedEnvKeys: []string{"PATH"},
 		AllowedBrowserOrigins: []string{"https://bank.example.com"},

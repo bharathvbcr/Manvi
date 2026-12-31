@@ -123,7 +123,7 @@ func isValidSHA256Hex(s string) bool {
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
 	}
@@ -1393,7 +1393,7 @@ func validateBrowserOrigin(origin string) error {
 	if strings.TrimSpace(origin) == "" {
 		return errors.New("explicit browser origin is required")
 	}
-	rest := ""
+	var rest string
 	switch {
 	case strings.HasPrefix(origin, "https://"):
 		rest = strings.TrimPrefix(origin, "https://")

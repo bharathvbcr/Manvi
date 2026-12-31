@@ -42,7 +42,10 @@ func TestHeadlessHTTPRequestExecutionAndPrivacyScrub(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":{"balance":"1250.00 USD","echo":"secret M-1001"}}`))
 	}))
 	defer srv.Close()
-	u, _ := url.Parse(srv.URL)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	p := compileV2Program(t, workflow.Capability{
 		SchemaVersion: workflow.SchemaVersionV2,
@@ -166,7 +169,7 @@ func TestHeadlessExecScriptStripsProviderEnvAndChecksDigest(t *testing.T) {
 	dir := t.TempDir()
 	scriptPath := filepath.Join(dir, "check_env.sh")
 	scriptBody := "#!/bin/sh\nif [ -n \"$ANTHROPIC_API_KEY\" ] || [ -n \"$GEMINI_API_KEY\" ]; then\n  echo \"LEAKED\" >&2\n  exit 1\nfi\necho '{\"balance\":\"42.50 USD\"}'\n"
-	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0700); err != nil {
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o700); err != nil { //nolint:gosec // G306: a stand-in program under t.TempDir must be executable
 		t.Fatal(err)
 	}
 	sumBytes := sha256.Sum256([]byte(scriptBody))
@@ -227,7 +230,10 @@ func TestHeadlessChangeEffectPausesForApprovalAndFailsClosedOnDeny(t *testing.T)
 		_, _ = w.Write([]byte("ok"))
 	}))
 	defer srv.Close()
-	u, _ := url.Parse(srv.URL)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	p := compileV2Program(t, workflow.Capability{
 		SchemaVersion: workflow.SchemaVersionV2,

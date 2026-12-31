@@ -60,7 +60,10 @@ func TestKeyChordInBothSchemaVersionsAndTiers(t *testing.T) {
 		// Neither the compiled tier nor the selected program shares the slice.
 		selected.Capability().Steps[0].Modifiers[0] = "alt"
 		p.Capability().Tiers[0].Steps[0].Modifiers[0] = "alt"
-		again, _ := p.SelectTier("t")
+		again, err := p.SelectTier("t")
+		if err != nil {
+			t.Fatal(err)
+		}
 		if got := selected.Capability().Steps[0].Modifiers[0] + again.Capability().Steps[0].Modifiers[0]; got != "ctrlctrl" {
 			t.Fatalf("modifiers were shared: %s", got)
 		}

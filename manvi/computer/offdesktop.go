@@ -473,11 +473,11 @@ func runExecScriptStep(ctx context.Context, policy *OffDesktopPolicy, step workf
 var baseOffDesktopEnvAllowlist = []string{"PATH", "TMPDIR", "TMP", "TEMP", "LANG", "LC_ALL", "TZ"}
 
 func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.Open(path) //nolint:gosec // G304: the path a binary the host allowlisted resolved to, read only to hash it
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err

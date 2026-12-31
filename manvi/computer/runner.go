@@ -116,7 +116,7 @@ func cloneRuntimeHints(h *RuntimeHints) *RuntimeHints {
 	if len(h.AutoRecoveries) > 0 {
 		out.AutoRecoveries = make([]RuntimeRecoveryRule, len(h.AutoRecoveries))
 		for i, rule := range h.AutoRecoveries {
-			rule.Target = ownedSelectors([]Selector{rule.Target})[0]
+			rule.Target = ownedSelector(rule.Target)
 			out.AutoRecoveries[i] = rule
 		}
 	}

@@ -73,6 +73,9 @@ func TestObserveNamesTheFrameItCanPatch(t *testing.T) {
 	observe(s)
 	s.ScreenDelta = false
 	observe(s)
+	if len(payloads) != 4 {
+		t.Fatalf("payloads = %q, want four", payloads)
+	}
 	if want := []string{`{}`, `{"delta_base":"obs-1"}`, `{}`}; !slices.Equal(payloads[:3], want) {
 		t.Fatalf("payloads = %q, want %q", payloads[:3], want)
 	}

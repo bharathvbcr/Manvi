@@ -2114,7 +2114,14 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        other.try_lock().unwrap();
+        // spawn returns once exec closes its status pipe, which can be a moment
+        // before exec closes the lease. The helper blocks until it is dropped, so
+        // one that had inherited the lease would hold it for the whole wait.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Err(e) = other.try_lock() {
+            assert!(Instant::now() < deadline, "helper holds the lease: {e}");
+            thread::sleep(Duration::from_millis(5));
+        }
         drop(child);
         drop(other);
         std::fs::remove_file(path).unwrap();
@@ -2467,6 +2474,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn observe_drops_a_secure_value_the_helper_reported() {
+        // A child being started holds every descriptor until it execs, the lease of
+        // a test beside this one included.
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
         let (mut sessions, mut request) = fixture();
         let mut observed = sessions["session"].observation.clone().unwrap();
         observed.nodes[0].secure = true;
