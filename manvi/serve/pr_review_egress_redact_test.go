@@ -283,49 +283,33 @@ func TestPRReviewEgressScrubsAttestationInputsBeforeSigning(t *testing.T) {
 	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
 	ghpTok := "ghp_" + "1234567890abcdefghij1234567890abcdef"
 	antKey := "sk-ant-" + "api03-abcdefghijklmnop123456"
-	customSecret := "CUSTOM_ATTEST_SECRET_XYZ123456"
-	allSecrets := []string{awsKey, ghpTok, antKey, customSecret}
+	customTok := "CUSTOM_ATTEST_" + "TOKEN_XYZ123456"
+	allSecrets := []string{awsKey, ghpTok, antKey, customTok}
 
 	// Commit a malformed .devcouncil/review_learnings.yaml at the base commit
 	// whose parse error embeds a secret into PRReviewResult.Degraded.
-	runGitCmd := func(args ...string) string {
-		t.Helper()
-		cmd := exec.Command("git", args...)
-		cmd.Dir = repoDir
-		cmd.Env = append(os.Environ(),
-			"GIT_AUTHOR_NAME=test",
-			"GIT_AUTHOR_EMAIL=test@example.com",
-			"GIT_COMMITTER_NAME=test",
-			"GIT_COMMITTER_EMAIL=test@example.com",
-		)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
-		}
-		return strings.TrimSpace(string(out))
-	}
-	runGitCmd("checkout", baseSHA)
+	gitIn(t, repoDir, "checkout", baseSHA)
 	learningsPath := filepath.Join(repoDir, ".devcouncil", "review_learnings.yaml")
 	if err := os.MkdirAll(filepath.Dir(learningsPath), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(learningsPath, []byte("schema: bad-"+ghpTok+"-"+customSecret+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(learningsPath, []byte("schema: bad-"+ghpTok+"-"+customTok+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	runGitCmd("add", ".devcouncil/review_learnings.yaml")
-	runGitCmd("commit", "-m", "add malformed learnings with secret")
-	newBaseSHA := runGitCmd("rev-parse", "HEAD")
+	gitIn(t, repoDir, "add", ".devcouncil/review_learnings.yaml")
+	gitIn(t, repoDir, "commit", "-m", "add malformed learnings with secret")
+	newBaseSHA := gitIn(t, repoDir, "rev-parse", "HEAD")
 
 	// Cherry-pick head1SHA onto newBaseSHA so merge-base is newBaseSHA.
-	runGitCmd("cherry-pick", head1SHA)
-	newHeadSHA := runGitCmd("rev-parse", "HEAD")
+	gitIn(t, repoDir, "cherry-pick", head1SHA)
+	newHeadSHA := gitIn(t, repoDir, "rev-parse", "HEAD")
 
 	// Seed a secret into PRGate.Findings via a SARIF input file.
 	sarifPath := filepath.Join(t.TempDir(), "gate.sarif")
 	sarifPayload := `{
   "version": "2.1.0",
   "runs": [{
-    "tool": {"driver": {"name": "Semgrep-` + customSecret + `"}},
+    "tool": {"driver": {"name": "Semgrep-` + customTok + `"}},
     "results": [{
       "ruleId": "sec.rule.` + awsKey + `",
       "level": "warning",
@@ -343,7 +327,7 @@ func TestPRReviewEgressScrubsAttestationInputsBeforeSigning(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	fakeDCRedact := makeFakeDCRedactForServe(t, customSecret, 0)
+	fakeDCRedact := makeFakeDCRedactForServe(t, customTok, 0)
 	pub, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -352,7 +336,7 @@ func TestPRReviewEgressScrubsAttestationInputsBeforeSigning(t *testing.T) {
 	// Return one unanchored finding (nonexistent file path) so UnanchoredFindings
 	// is populated and bound inside PRReviewAttestation.
 	srv, _ := startFakeBedrock(t, func(_ int, _ recordedBedrockCall) string {
-		return `{"summary":"Summary ` + awsKey + `","findings":[{"id":"unanchored-1","severity":"major","path":"nonexistent_` + customSecret + `.go","line":99,"quote":"missing line","summary":"Unanchored finding ` + ghpTok + `"}]}`
+		return `{"summary":"Summary ` + awsKey + `","findings":[{"id":"unanchored-1","severity":"major","path":"nonexistent_` + customTok + `.go","line":99,"quote":"missing line","summary":"Unanchored finding ` + ghpTok + `"}]}`
 	})
 
 	triager := &secretLappiTriager{
@@ -360,7 +344,7 @@ func TestPRReviewEgressScrubsAttestationInputsBeforeSigning(t *testing.T) {
 			Reading:  lappi.ModelAnswered,
 			Decision: lappi.PRTriageDecisionEscalate,
 			Escalate: true,
-			Reason:   "lappi escalation leaked " + antKey + " and " + customSecret,
+			Reason:   "lappi escalation leaked " + antKey + " and " + customTok,
 			Backend:  "lappi-" + awsKey,
 			Latency:  12 * time.Millisecond,
 		},
@@ -383,7 +367,7 @@ func TestPRReviewEgressScrubsAttestationInputsBeforeSigning(t *testing.T) {
 		CheckoutPath:   repoDir,
 		BaseSHA:        newBaseSHA,
 		HeadSHA:        newHeadSHA,
-		Repository:     "owner/repo-" + customSecret,
+		Repository:     "owner/repo-" + customTok,
 		PullNumber:     42,
 		SARIFInputs:    []string{sarifPath},
 		BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
@@ -397,7 +381,10 @@ func TestPRReviewEgressScrubsAttestationInputsBeforeSigning(t *testing.T) {
 	if rpcErr != nil {
 		t.Fatalf("handleReviewPR failed: %+v", rpcErr)
 	}
-	res := out.(PRReviewResult)
+	res, ok := out.(PRReviewResult)
+	if !ok {
+		t.Fatalf("expected PRReviewResult, got %T", out)
+	}
 
 	if res.Attestation == nil || res.PRGate == nil || res.LappiFirstPass == nil || res.Verdict == nil {
 		t.Fatalf("expected non-nil Attestation, PRGate, LappiFirstPass, and Verdict")
