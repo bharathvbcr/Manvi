@@ -399,10 +399,11 @@ func (p *Provider) limits(req llm.Request) (requestLimits, error) {
 	if pr, found, hasSource := p.priceOf(req.Model); found {
 		prices = pr
 		hasPrices = true
+	} else if p.pricePolicy() != nil {
+		// Whoever settles the attempts, a policy that declines a model is a
+		// refusal. Without this a host authorizer was asked to reserve zero.
+		return requestLimits{}, fmt.Errorf("budget: no price for %s model %q under configured price policy; it cannot be metered", p.Inner.Name(), req.Model)
 	} else if p.Authorizer == nil {
-		if p.pricePolicy() != nil {
-			return requestLimits{}, fmt.Errorf("budget: no price for %s model %q under configured price policy; it cannot be metered", p.Inner.Name(), req.Model)
-		}
 		if hasSource {
 			return requestLimits{}, fmt.Errorf("budget: no price for %s model %q; it cannot be metered", p.Inner.Name(), req.Model)
 		}

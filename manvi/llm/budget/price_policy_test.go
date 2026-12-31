@@ -179,4 +179,10 @@ func TestProviderPricePolicyTakesPrecedenceAndFailsClosed(t *testing.T) {
 	if _, err := closed.Stream(context.Background(), geminiRequest()); err == nil {
 		t.Fatal("deny-all PricePolicy allowed unpriced stream")
 	}
+
+	// The same holds when another authorizer settles the attempts.
+	hosted := &budget.Provider{Inner: rawGemini, Authorizer: l, PricePolicy: denyAll}
+	if _, err := hosted.Stream(context.Background(), geminiRequest()); err == nil {
+		t.Fatal("deny-all PricePolicy allowed an unpriced stream through an Authorizer")
+	}
 }
