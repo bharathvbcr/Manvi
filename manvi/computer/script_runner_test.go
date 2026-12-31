@@ -538,11 +538,13 @@ func TestScriptRunnerEndsWhatTheScriptLeftBehind(t *testing.T) {
 	root := t.TempDir()
 	late := filepath.Join(root, "late")
 	step := workflow.Step{ID: "s", Kind: "run_command", Effect: "read", Root: root,
-		Argv: []string{"sh", "-c", "(sleep 1; touch '" + filepath.ToSlash(late) + "') </dev/null >/dev/null 2>&1 & echo started"}}
-	if rec, err := commandRunner(root, "sh").Execute(context.Background(), step, PrivacyPolicy{}); err != nil || rec.Stdout != "started\n" {
+		Argv: []string{"sh", "-c", "(sleep 2; touch '" + filepath.ToSlash(late) + "') </dev/null >/dev/null 2>&1 & echo started"}}
+	runner := commandRunner(root, "sh")
+	runner.Policy.TimeoutSeconds = 30 // the end of the script is what counts here, however slowly sh starts
+	if rec, err := runner.Execute(context.Background(), step, PrivacyPolicy{}); err != nil || rec.Stdout != "started\n" {
 		t.Fatalf("Execute = %+v, %v", rec, err)
 	}
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(2500 * time.Millisecond)
 	if _, err := os.Stat(late); err == nil {
 		t.Fatal("what the script started went on after it")
 	}

@@ -14,6 +14,7 @@ import (
 
 	mapclient "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/Manvi/manvi/childenv"
 	"github.com/bharathvbcr/Manvi/manvi/devcouncil"
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
@@ -568,17 +569,20 @@ func TestPRVerifyAllowlistedEnvKeepsWhatWindowsToolchainsNeed(t *testing.T) {
 		t.Setenv(name, value)
 	}
 	env := prVerifyAllowlistedEnv()
-	path := false
+	// By name as the OS compares them: a shell that started the tests may have
+	// respelled one, as Git's bash does SYSTEMDRIVE, and setting it may keep that.
+	got := map[string]string{}
 	for _, entry := range env {
-		name, _, _ := strings.Cut(entry, "=")
-		path = path || strings.EqualFold(name, "PATH")
+		name, value, _ := strings.Cut(entry, "=")
+		got[childenv.Key(name)] = value
 	}
 	for _, entry := range want {
-		if !slices.Contains(env, entry) {
+		name, value, _ := strings.Cut(entry, "=")
+		if got[childenv.Key(name)] != value {
 			t.Errorf("%q is missing from %v", entry, env)
 		}
 	}
-	if !path {
+	if _, path := got["PATH"]; !path {
 		t.Errorf("PATH is missing from %v", env)
 	}
 }
