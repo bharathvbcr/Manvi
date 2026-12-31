@@ -116,6 +116,9 @@ func TestReducePlannedOffDesktopStep(t *testing.T) {
 				}
 			}
 			send(Event{Kind: "start"})
+			if step.MayChange() && !step.IsScript() {
+				send(Event{Kind: "approve", ActionID: s.ActionID(p), Observation: s.Observation})
+			}
 			if step.IsScript() {
 				send(Event{Kind: "script_checked", ActionID: s.ActionID(p), Delivery: "allow", Observation: Observation{ID: "d", Complete: true}})
 			}

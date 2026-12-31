@@ -570,6 +570,12 @@ type Step struct {
 // IsScript reports whether s is a host-plane script step kind.
 func (s Step) IsScript() bool { return isScriptStepKind(s.Kind) }
 
+// MayChange reports whether running s has to be treated as a change: it waits
+// for a person, and a run of it that does not succeed is an unknown outcome. The
+// artifact writes the effect label itself. For an http_request the label is held
+// to the method; nothing can hold a program to one, so exec_script always counts.
+func (s Step) MayChange() bool { return s.Effect != "read" || s.Kind == "exec_script" }
+
 // Clone returns a deep copy of Step so pointer and slice fields cannot alias
 // caller state.
 func (s Step) Clone() Step {
@@ -636,12 +642,16 @@ func (c Capability) HasUISteps() bool {
 type Program struct {
 	raw       []byte
 	digest    string
+	tier      string
 	spec      Capability
 	positions map[string]int
 }
 
 func (p *Program) Bytes() []byte  { return bytes.Clone(p.raw) }
 func (p *Program) Digest() string { return p.digest }
+
+// Tier is the execution tier SelectTier chose, or "" for the artifact's own steps.
+func (p *Program) Tier() string { return p.tier }
 func (p *Program) HasUISteps() bool {
 	return p != nil && p.spec.HasUISteps()
 }
@@ -660,7 +670,8 @@ func (p *Program) TierNames() []string {
 
 // SelectTier materializes a runnable Program for the named execution tier while
 // preserving the parent capability's immutable SHA-256 digest so catalog gates
-// and evidence bundles remain bound to the single reviewed artifact.
+// and evidence bundles remain bound to the single reviewed artifact. Bytes is
+// that whole artifact too; State.Tier records which tier a run was on.
 func (p *Program) SelectTier(name string) (*Program, error) {
 	if p == nil {
 		return nil, errors.New("program is nil")
@@ -689,6 +700,7 @@ func (p *Program) SelectTier(name string) (*Program, error) {
 		return &Program{
 			raw:       bytes.Clone(p.raw),
 			digest:    p.digest,
+			tier:      tier.Name,
 			spec:      c,
 			positions: positions,
 		}, nil
