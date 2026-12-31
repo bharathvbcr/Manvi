@@ -21,6 +21,7 @@ import (
 
 	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 type testBrokerWaiterInfo struct {
@@ -62,7 +63,7 @@ func startTestMacLeaseBroker(t *testing.T, heavyCap, lightCap int) (string, *tes
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "lease.sock")
-	ln, err := net.Listen("unix", sock)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -101,7 +102,7 @@ func startCustomUnixServer(t *testing.T, handler func(net.Conn)) string {
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "lease.sock")
-	ln, err := net.Listen("unix", sock)
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -411,10 +412,10 @@ func TestMacLeaseConcurrentVerifyCommandsQueueByPriority(t *testing.T) {
 
 	// Queue adhoc first, then gate second.
 	go func() {
-		rel, acq, _, err := reg.acquireMacLease(context.Background(), "cargo test", "adhoc", "manvi:adhoc")
-		if err == nil && acq {
+		lease, err := reg.acquireMacLease(context.Background(), "cargo test", "adhoc", "manvi:adhoc")
+		if err == nil && lease.acquired {
 			order <- "adhoc"
-			rel()
+			lease.release()
 		}
 	}()
 	deadline := time.Now().Add(2 * time.Second)
@@ -426,10 +427,10 @@ func TestMacLeaseConcurrentVerifyCommandsQueueByPriority(t *testing.T) {
 	}
 
 	go func() {
-		rel, acq, _, err := reg.acquireMacLease(context.Background(), "cargo test", "gate", "manvi:gate")
-		if err == nil && acq {
+		lease, err := reg.acquireMacLease(context.Background(), "cargo test", "gate", "manvi:gate")
+		if err == nil && lease.acquired {
 			order <- "gate"
-			rel()
+			lease.release()
 		}
 	}()
 	deadline = time.Now().Add(2 * time.Second)
@@ -632,9 +633,9 @@ func TestMacLeaseRejectsUntrustedPeerUIDAndNonSocketPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	reg := &Registry{deps: Deps{Root: t.TempDir(), LeaseBrokerSock: nonSock}}
-	_, acquired, _, err := reg.acquireMacLease(context.Background(), "cargo test", "gate", "manvi:test")
-	if err == nil || acquired {
-		t.Fatalf("expected error for non-socket path, got acquired=%v err=%v", acquired, err)
+	lease, err := reg.acquireMacLease(context.Background(), "cargo test", "gate", "manvi:test")
+	if err == nil || lease.acquired {
+		t.Fatalf("expected error for non-socket path, got acquired=%v err=%v", lease.acquired, err)
 	}
 	var retryErr *macLeaseRetryableError
 	if !errors.As(err, &retryErr) {
@@ -702,7 +703,7 @@ func TestMacLeaseExecCommandCleansUpRefGuardOnAcquireFailure(t *testing.T) {
 				_, _ = reg.guardFinish(context.WithoutCancel(context.Background()), run, "echo hi")
 			}
 		}()
-		_, _, _, leaseErr := reg.acquireMacLease(context.Background(), "echo hi", "adhoc", "manvi:exec")
+		_, leaseErr := reg.acquireMacLease(context.Background(), "echo hi", "adhoc", "manvi:exec")
 		if leaseErr == nil {
 			t.Fatal("expected refusal error")
 		}
@@ -713,5 +714,376 @@ func TestMacLeaseExecCommandCleansUpRefGuardOnAcquireFailure(t *testing.T) {
 	reg.guard.mu.Unlock()
 	if activeCount != 0 {
 		t.Fatalf("expected r.guard.active to be empty after lease failure, got %d", activeCount)
+	}
+}
+
+func TestMacLeaseRenewCode75CancelsVerifyAndExecCommand(t *testing.T) {
+	t.Setenv("MANVI_LEASE_SOCK", "")
+	t.Setenv("FORGE_MAC_LEASE_SOCK", "")
+
+	origTTL := macLeaseTTL
+	origRenew := macLeaseRenewInterval
+	macLeaseTTL = 1 * time.Second
+	macLeaseRenewInterval = 150 * time.Millisecond
+	t.Cleanup(func() {
+		macLeaseTTL = origTTL
+		macLeaseRenewInterval = origRenew
+	})
+
+	startRejectRenewBroker := func(t *testing.T) string {
+		t.Helper()
+		return startCustomUnixServer(t, func(c net.Conn) {
+			defer func() { _ = c.Close() }()
+			line, err := bufio.NewReader(c).ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req macLeaseRequest
+			if err := json.Unmarshal(line, &req); err != nil {
+				return
+			}
+			var resp macLeaseResponse
+			switch req.Op {
+			case "acquire":
+				resp = macLeaseResponse{
+					V:  1,
+					OK: true,
+					Lease: &macLeaseGrant{
+						ID:     "lease-20261229-120000-lost01",
+						Class:  req.Class,
+						Slot:   "heavy-1",
+						Holder: req.Holder,
+						PID:    req.PID,
+					},
+				}
+			case "renew":
+				resp = macLeaseResponse{
+					V:     1,
+					OK:    false,
+					Code:  75,
+					Error: `unknown lease "lease-20261229-120000-lost01"`,
+				}
+			case "release":
+				resp = macLeaseResponse{V: 1, OK: true, Released: true}
+			}
+			out, _ := json.Marshal(resp)
+			_, _ = c.Write(append(out, '\n'))
+		})
+	}
+
+	t.Run("runVerifyCommand cancels child and marks VerdictDegraded on code 75 renew rejection", func(t *testing.T) {
+		sock := startRejectRenewBroker(t)
+		root := t.TempDir()
+		reg := &Registry{deps: Deps{
+			Root:            root,
+			ExecContainment: ContainmentOff,
+			LeaseBrokerSock: sock,
+		}}
+
+		report := &PathReport{Verdict: VerdictPassed, Source: "verify_command"}
+		start := time.Now()
+		reg.runVerifyCommand(context.Background(), "sleep 30", report)
+		elapsed := time.Since(start)
+
+		if elapsed >= 5*time.Second {
+			t.Fatalf("expected runVerifyCommand to cancel promptly on renew code 75, took %s", elapsed)
+		}
+		if report.Verdict != VerdictDegraded {
+			t.Fatalf("expected VerdictDegraded on lease loss, got %+v", report)
+		}
+		joined := strings.Join(report.Degraded, "\n")
+		if !strings.Contains(joined, "Mac build lease") || !strings.Contains(joined, "code 75") {
+			t.Fatalf("expected degraded lease-loss reason with code 75, got %q", joined)
+		}
+	})
+
+	t.Run("execCommand cancels child and records degraded lease loss on code 75 renew rejection", func(t *testing.T) {
+		sock := startRejectRenewBroker(t)
+		reg := newAdvisoryExecRegistry(t, "", nil)
+		reg.deps.ExecContainment = ContainmentOff
+		reg.deps.LeaseBrokerSock = sock
+
+		start := time.Now()
+		res := runExecTool(t, reg, "sleep 30")
+		elapsed := time.Since(start)
+
+		if elapsed >= 5*time.Second {
+			t.Fatalf("expected execCommand to cancel promptly on renew code 75, took %s", elapsed)
+		}
+		if !res.IsError {
+			t.Fatalf("expected IsError=true on lease loss, got %+v", res)
+		}
+		if !strings.Contains(res.Text, "Mac build lease loss") || !strings.Contains(res.Text, "code 75") {
+			t.Fatalf("expected lease loss reason in result text, got %q", res.Text)
+		}
+		joined := strings.Join(res.Degraded, "\n")
+		if !strings.Contains(joined, "mac lease lost") || !strings.Contains(joined, "code 75") {
+			t.Fatalf("expected degraded lease-loss entry with code 75, got %+v", res.Degraded)
+		}
+	})
+
+	t.Run("repeated renew transport failures past TTL cancel lease context", func(t *testing.T) {
+		macLeaseTTL = 1 * time.Second
+		macLeaseRenewInterval = 150 * time.Millisecond
+
+		dir, err := os.MkdirTemp("", "manvi-ttl-drop")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		sock := filepath.Join(dir, "lease.sock")
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(sock, 0o600); err != nil {
+			_ = ln.Close()
+			t.Fatal(err)
+		}
+		var (
+			mu          sync.Mutex
+			dropRenews  bool
+			srvClosedCh = make(chan struct{})
+		)
+		go func() {
+			defer close(srvClosedCh)
+			for {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer func() { _ = conn.Close() }()
+					line, err := bufio.NewReader(conn).ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var req macLeaseRequest
+					if err := json.Unmarshal(line, &req); err != nil {
+						return
+					}
+					mu.Lock()
+					shouldDrop := dropRenews
+					mu.Unlock()
+					if req.Op == "renew" && shouldDrop {
+						// Close without replying to simulate transport failure.
+						return
+					}
+					var resp macLeaseResponse
+					if req.Op == "acquire" {
+						resp = macLeaseResponse{
+							V:  1,
+							OK: true,
+							Lease: &macLeaseGrant{
+								ID:     "lease-20261229-120000-drop01",
+								Class:  req.Class,
+								Slot:   "heavy-1",
+								Holder: req.Holder,
+								PID:    req.PID,
+							},
+						}
+					} else {
+						resp = macLeaseResponse{V: 1, OK: true, Released: true}
+					}
+					out, _ := json.Marshal(resp)
+					_, _ = conn.Write(append(out, '\n'))
+				}(c)
+			}
+		}()
+		t.Cleanup(func() {
+			_ = ln.Close()
+			<-srvClosedCh
+		})
+
+		reg := &Registry{deps: Deps{Root: t.TempDir(), LeaseBrokerSock: sock}}
+		lease, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+		if err != nil || !lease.acquired {
+			t.Fatalf("acquireMacLease failed: err=%v", err)
+		}
+		defer lease.release()
+
+		mu.Lock()
+		dropRenews = true
+		mu.Unlock()
+
+		select {
+		case <-lease.ctx.Done():
+			if lease.lossErr() == nil || !strings.Contains(lease.lossErr().Error(), "past TTL") {
+				t.Fatalf("expected past-TTL lossErr, got %v", lease.lossErr())
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for lease context cancellation after transport failures exceeded TTL")
+		}
+	})
+}
+
+func TestMacLeaseLossCancelsExecAndVerifyCommands(t *testing.T) {
+	t.Setenv("MANVI_LEASE_SOCK", "")
+	t.Setenv("FORGE_MAC_LEASE_SOCK", "")
+
+	origTTL := macLeaseTTL
+	origRenew := macLeaseRenewInterval
+	macLeaseTTL = 1 * time.Second
+	macLeaseRenewInterval = 100 * time.Millisecond
+	t.Cleanup(func() {
+		macLeaseTTL = origTTL
+		macLeaseRenewInterval = origRenew
+	})
+
+	startFencingBroker := func(t *testing.T) (string, *sync.Mutex, *int, *bool) {
+		t.Helper()
+		var (
+			mu         sync.Mutex
+			renewCalls int
+			released   bool
+		)
+		sock := startCustomUnixServer(t, func(c net.Conn) {
+			defer func() { _ = c.Close() }()
+			line, err := bufio.NewReader(c).ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req macLeaseRequest
+			if err := json.Unmarshal(line, &req); err != nil {
+				return
+			}
+			var resp macLeaseResponse
+			mu.Lock()
+			switch req.Op {
+			case "acquire":
+				resp = macLeaseResponse{
+					V:  1,
+					OK: true,
+					Lease: &macLeaseGrant{
+						ID:     "lease-20261229-120000-fenced",
+						Class:  req.Class,
+						Slot:   "heavy-1",
+						Holder: req.Holder,
+						PID:    req.PID,
+					},
+				}
+			case "renew":
+				renewCalls++
+				resp = macLeaseResponse{
+					V:     1,
+					OK:    false,
+					Code:  75,
+					Error: "lease lease-20261229-120000-fenced is fencing after TTL expiry",
+				}
+			case "release":
+				released = true
+				resp = macLeaseResponse{V: 1, OK: true, Released: true}
+			default:
+				resp = macLeaseResponse{V: 1, OK: false, Code: 2, Error: "unknown op"}
+			}
+			mu.Unlock()
+			out, _ := json.Marshal(resp)
+			_, _ = c.Write(append(out, '\n'))
+		})
+		return sock, &mu, &renewCalls, &released
+	}
+
+	t.Run("execCommand cancels subprocess and records degraded note on OpRenew Code 75", func(t *testing.T) {
+		sock, mu, renewCalls, released := startFencingBroker(t)
+		reg := newAdvisoryExecRegistry(t, "", nil)
+		reg.deps.ExecContainment = ContainmentOff
+		reg.deps.LeaseBrokerSock = sock
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		raw, err := json.Marshal(map[string]string{"command": "sleep 20"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		res := reg.execCommand(ctx, tools.Call{
+			ID:        "lease-loss-exec-1",
+			Name:      "devcouncil_exec_command",
+			Arguments: raw,
+		})
+		elapsed := time.Since(start)
+
+		if elapsed >= 2500*time.Millisecond {
+			t.Fatalf("execCommand did not cancel subprocess on lease loss (elapsed=%s)", elapsed)
+		}
+		if !res.IsError {
+			t.Fatalf("expected IsError=true after lease-loss cancellation, got res=%+v", res)
+		}
+		joined := strings.Join(res.Degraded, "\n")
+		if !strings.Contains(joined, "lease") || !strings.Contains(joined, "code 75") {
+			t.Fatalf("expected degraded note explaining lease loss (code 75), got Degraded=%q Text=%q", res.Degraded, res.Text)
+		}
+		mu.Lock()
+		renews := *renewCalls
+		wasReleased := *released
+		mu.Unlock()
+		if renews < 1 {
+			t.Fatalf("expected at least 1 OpRenew call, got %d", renews)
+		}
+		if !wasReleased {
+			t.Fatal("expected OpRelease after lease-loss cancellation")
+		}
+	})
+
+	t.Run("runVerifyCommand cancels subprocess and records degraded note on OpRenew Code 75", func(t *testing.T) {
+		sock, mu, renewCalls, released := startFencingBroker(t)
+		reg := &Registry{deps: Deps{
+			Root:            t.TempDir(),
+			ExecContainment: ContainmentOff,
+			LeaseBrokerSock: sock,
+		}}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		report := &PathReport{Verdict: VerdictPassed, Source: "verify_command"}
+		start := time.Now()
+		reg.runVerifyCommand(ctx, "sleep 20", report)
+		elapsed := time.Since(start)
+
+		if elapsed >= 2500*time.Millisecond {
+			t.Fatalf("runVerifyCommand did not cancel subprocess on lease loss (elapsed=%s)", elapsed)
+		}
+		if report.Verdict != VerdictDegraded {
+			t.Fatalf("expected VerdictDegraded on lease loss, got %+v", report)
+		}
+		joined := strings.Join(report.Degraded, "\n")
+		if !strings.Contains(joined, "lease") || !strings.Contains(joined, "code 75") {
+			t.Fatalf("expected degraded note explaining lease loss (code 75), got Degraded=%q", report.Degraded)
+		}
+		mu.Lock()
+		renews := *renewCalls
+		wasReleased := *released
+		mu.Unlock()
+		if renews < 1 {
+			t.Fatalf("expected at least 1 OpRenew call, got %d", renews)
+		}
+		if !wasReleased {
+			t.Fatal("expected OpRelease after lease-loss cancellation")
+		}
+	})
+}
+
+// A command that finished on its own keeps its result when the lease is found
+// lost just as it ends; only a command the loss cut short is reported cancelled.
+func TestMacLeaseLossAfterCommandEndedKeepsItsResult(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	lease := macLeaseHandle{ctx: ctx, release: func() {}, acquired: true}
+	if warning, cancelled := lease.endedCommand(0, nil); cancelled != nil || warning != "" {
+		t.Fatalf("a held lease reported cancelled=%v warning=%q", cancelled, warning)
+	}
+	cancel(&macLeaseLostError{reason: "renewal rejected (code 75)"})
+	for _, exitCode := range []int{0, 1} {
+		warning, cancelled := lease.endedCommand(exitCode, nil)
+		if cancelled != nil || !strings.Contains(warning, "code 75") {
+			t.Errorf("exit %d: cancelled=%v warning=%q, want the result kept with a warning", exitCode, cancelled, warning)
+		}
+	}
+	for name, got := range map[string]error{
+		"killed":    func() error { _, e := lease.endedCommand(-1, nil); return e }(),
+		"cancelled": func() error { _, e := lease.endedCommand(0, context.Canceled); return e }(),
+	} {
+		if got == nil {
+			t.Errorf("%s: the lease loss was not reported as the cause", name)
+		}
 	}
 }

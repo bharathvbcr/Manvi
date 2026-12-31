@@ -333,8 +333,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	// the sidecar in a scratch directory. WarmDevmapPool reuses one bounded
 	// `devmap mcp` stdio session per canonical root (`P0.3`).
 	mapProgram := component("MANVI_MAP_BINARY", "devmap")
-	devmapPool := serve.NewWarmDevmapPool(mapProgram.Path)
-	devmapPool.Chosen = mapProgram.Chosen
+	devmapPool := serve.NewWarmDevmapPoolComponent(mapProgram)
 	defer func() { _ = devmapPool.Close() }()
 	forRoot := func(ctx context.Context, root string) serve.DevmapClient { return devmapPool.ForRoot(ctx, root) }
 	resolver := serveHarnessResolver(reg)
@@ -370,11 +369,13 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		VerifierBinary:        verifierProgram.Path,
 		VerifierChosen:        verifierProgram.Chosen,
 		VerifierRejected:      verifierProgram.Rejected,
+		VerifierRefused:       verifierProgram.Refused,
 		RedactBinary:          redactBin,
 		RequireRedactBinary:   requireRedactBinary,
 		AllowBuiltinRedaction: allowBuiltinRedaction,
 		GrepBinary:            grepProgram.Path,
 		GrepChosen:            grepProgram.Chosen,
+		GrepRefused:           grepProgram.Refused,
 		Scrubber:              prReviewScrubber,
 		ArmScrubber:           armScrubber,
 		NewSessionLog:         newSessionLog,
@@ -523,12 +524,13 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		critic := newServeCritic(reg)
 		critic.egress.Program = egressProgram
 		verify, err = serve.NewVerifyRunner(serve.VerifyDeps{
-			Client:         client,
-			Critic:         critic,
-			Command:        operatorVerifyCommand(),
-			VerifierBinary: verifierProgram.Path,
-			VerifierChosen: verifierProgram.Chosen,
-			CoverageFile:   os.Getenv("MANVI_COVERAGE"),
+			Client:          client,
+			Critic:          critic,
+			Command:         operatorVerifyCommand(),
+			VerifierBinary:  verifierProgram.Path,
+			VerifierChosen:  verifierProgram.Chosen,
+			VerifierRefused: verifierProgram.Refused,
+			CoverageFile:    os.Getenv("MANVI_COVERAGE"),
 			Devmap: func(ctx context.Context, worktree string) serve.DevmapClient {
 				return devmapPool.ForRoot(ctx, worktree)
 			},

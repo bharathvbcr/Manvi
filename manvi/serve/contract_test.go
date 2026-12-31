@@ -156,6 +156,7 @@ var contractFieldOptional = map[fieldKey]bool{
 type noServerControl struct{}
 
 func (noServerControl) Status(ctx context.Context) ServeStatusResult { return ServeStatusResult{} }
+func (noServerControl) State(ctx context.Context) ServeStateResult   { return ServeStateResult{} }
 func (noServerControl) StopAll(context.Context, time.Duration) ServeStopAllResult {
 	return ServeStopAllResult{}
 }

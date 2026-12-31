@@ -22,8 +22,7 @@ const (
 )
 
 // ForgeRefresherConfig configures the background Forge status cache refresher
-// started by manvi serve when both MANVI_FORGE_OFFLOAD and
-// MANVI_FORGE_PRESSURE_ADMIT are enabled.
+// started by manvi serve when MANVI_FORGE_OFFLOAD is enabled.
 type ForgeRefresherConfig struct {
 	// Bin overrides MANVI_FORGE_ROUTE_BIN (validated as an absolute path outside
 	// Root via devcouncil.ResolveForgeRouteBin).
@@ -61,12 +60,11 @@ type ForgeStatusRefresher struct {
 	stopOnce sync.Once
 }
 
-// StartForgeStatusRefresher starts a background refresher when both
-// MANVI_FORGE_OFFLOAD and MANVI_FORGE_PRESSURE_ADMIT are enabled and a
-// validated forge-route binary (or test ProbeFn) is configured. It returns nil
-// when disabled or unconfigured.
+// StartForgeStatusRefresher starts a background refresher when
+// MANVI_FORGE_OFFLOAD is enabled and a validated forge-route binary (or test
+// ProbeFn) is configured. It returns nil when disabled or unconfigured.
 func StartForgeStatusRefresher(cfg ForgeRefresherConfig) *ForgeStatusRefresher {
-	if !ForgeOffloadEnabled() || !ForgePressureAdmitEnabled() {
+	if !ForgeOffloadEnabled() {
 		return nil
 	}
 	interval := cfg.Interval

@@ -194,14 +194,19 @@ func TestForgeStatusRefresherStrictOptInAndBinaryValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("offload without pressure admit does not start", func(t *testing.T) {
+	t.Run("offload without pressure admit starts", func(t *testing.T) {
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
 		t.Setenv("MANVI_FORGE_PRESSURE_ADMIT", "")
 		t.Setenv("MANVI_FORGE_ROUTE_BIN", validBin)
-		if r := StartForgeStatusRefresher(ForgeRefresherConfig{Root: root}); r != nil {
-			r.Stop()
-			t.Fatal("refresher started without MANVI_FORGE_PRESSURE_ADMIT")
+		r := StartForgeStatusRefresher(ForgeRefresherConfig{
+			Root:             root,
+			Interval:         time.Hour,
+			SkipInitialProbe: true,
+		})
+		if r == nil {
+			t.Fatal("expected refresher to start with MANVI_FORGE_OFFLOAD alone")
 		}
+		r.Stop()
 	})
 
 	t.Run("pressure admit without offload does not start", func(t *testing.T) {
@@ -539,4 +544,67 @@ func TestManagedRunnerColdCacheWarningPressureTransitionsToAdmitted(t *testing.T
 	if err := runner.Close(); err != nil {
 		t.Fatalf("runner.Close(): %v", err)
 	}
+}
+
+func TestManagedRunnerCachedErrorTriggersRecoveryProbe(t *testing.T) {
+	srv := startMockMemguardServer(t)
+	root := t.TempDir()
+	runner := newTestManagedRunnerWithStore(t, newFakeMemguardStore("run-cached-error", root), nil)
+
+	mg := NewMemguardClient(srv.path, nil)
+	t.Cleanup(func() { _ = mg.Close() })
+	runner.SetMemguardClient(mg)
+	waitUntil(t, mg.Connected, "memguard client did not connect")
+
+	// Drive memguard to warning memory pressure (level=2).
+	srv.send(t, `{"type":"pressure","level":2,"swap_hot":false,"swap_frac":0.3}`)
+	waitUntil(t, func() bool {
+		lvl, _, _ := mg.PressureState()
+		return lvl == 2
+	}, "client did not observe warning pressure")
+
+	cachePath := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+		"fetched_at": time.Now().UTC(),
+		"error":      "forge unreachable over ssh (exit 255: box offline or booted into Windows)",
+	})
+
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("MANVI_FORGE_PRESSURE_ADMIT", "1")
+	t.Setenv("FORGE_ROUTE_CACHE_FILE", cachePath)
+
+	var probes atomic.Int32
+	runner.StartForgeStatusRefresher(ForgeRefresherConfig{
+		Interval:         time.Hour,
+		ProbeTimeout:     time.Second,
+		SkipInitialProbe: true,
+		ProbeFn: func(ctx context.Context) error {
+			probes.Add(1)
+			now := time.Now().UTC()
+			payload, err := json.Marshal(stampForgeCacheEnvelope(map[string]any{
+				"fetched_at": now,
+				"status": map[string]any{
+					"updated":        now,
+					"tier":           "clear",
+					"slots_in_force": map[string]int{"heavy": 1, "light": 1},
+					"queue":          []any{},
+				},
+			}))
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(cachePath, payload, 0o600)
+		},
+	})
+	t.Cleanup(func() { _ = runner.Close() })
+
+	// Cached error refuses immediately with retryable E_BUSY and triggers an
+	// asynchronous recovery probe via refresher.TriggerNow().
+	gotErr := runner.memguardAdmission()
+	if gotErr == nil || gotErr.Code != ErrBusy || !gotErr.Retryable {
+		t.Fatalf("cached-error warning pressure admission = %+v, want retryable E_BUSY", gotErr)
+	}
+
+	waitUntil(t, func() bool {
+		return probes.Load() >= 1 && runner.memguardAdmission() == nil
+	}, "cached error did not trigger refresher recovery probe and transition to admitted")
 }

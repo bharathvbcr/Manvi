@@ -162,6 +162,41 @@ var gpuTools = map[string]struct{}{
 	"deepspeed":  {},
 }
 
+// heavyTextRe and goBuildOrTestRe find heavy commands anywhere in the text. The
+// shared classifier gives no class to a command it does not parse, such as
+// `(cd x && cargo build) || exit 1`.
+var (
+	heavyTextRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\bcargo\s+(build|test)\b|(^|[\s;&|(/])verify\.sh(\s|$|[;&|)])|\bci[-_:]local\b`)
+	})
+	goBuildOrTestRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\bgo\s+(build|test)\b`)
+	})
+)
+
+// MacLeaseClass selects ClassHeavy for full builds, tests, GPU workloads, and
+// unparsed heavy-command text patterns, and ClassLight for narrow or quick
+// commands on the shared Mac lease broker. It returns ClassHeavy when either
+// Split or the fallback text patterns match: an undersized lease overloads the
+// Mac, whereas an oversized one only waits.
+func MacLeaseClass(shell string, argv []string) Class {
+	switch Split(shell, argv).Class {
+	case ClassHeavy, ClassGPU:
+		return ClassHeavy
+	}
+	text := shell
+	if strings.TrimSpace(text) == "" && len(argv) > 0 {
+		text = strings.Join(argv, " ")
+	}
+	if heavyTextRe().MatchString(text) {
+		return ClassHeavy
+	}
+	if goBuildOrTestRe().MatchString(text) && (strings.Contains(text, "./...") || strings.Contains(text, "-race")) {
+		return ClassHeavy
+	}
+	return ClassLight
+}
+
 // Classify decides whether a command is eligible as a single unit for automatic
 // offload to Forge, whether it carries a hard local-only block that must never
 // be overridden by `--class` or `--force`, and its default workload class.

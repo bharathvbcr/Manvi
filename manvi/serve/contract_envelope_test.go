@@ -25,11 +25,15 @@ func captureServeSlog(t *testing.T) *bytes.Buffer {
 }
 
 func TestContractEnvelopeHostStateGoldenAndStrictRejection(t *testing.T) {
-	// 1. Golden state_v1.json validates cleanly through readHostStateSnapshot.
+	// 1. Golden state_v1.json validates cleanly through DecodeEnvelopeStrict and readHostStateSnapshot.
 	goldenPath := filepath.Join("..", "..", "hosttelemetry", "testdata", "contracts", "state_v1.json")
 	raw, err := os.ReadFile(goldenPath)
 	if err != nil {
 		t.Fatalf("read golden state_v1.json: %v", err)
+	}
+	var strictSnap hosttelemetry.HostSnapshot
+	if err := hosttelemetry.DecodeEnvelopeStrict(raw, hosttelemetry.KindHostSnapshot, &strictSnap); err != nil {
+		t.Fatalf("DecodeEnvelopeStrict(golden): %v", err)
 	}
 	p := filepath.Join(t.TempDir(), "state.json")
 	if err := os.WriteFile(p, raw, 0o600); err != nil {
@@ -47,19 +51,27 @@ func TestContractEnvelopeHostStateGoldenAndStrictRejection(t *testing.T) {
 		t.Fatalf("swap_total_bytes = %v, want 4294967296", snap.SwapTotalBytes)
 	}
 
-	// 2. Unknown field fails loudly with ErrUnknownField and log entry.
-	t.Run("unknown_field_rejected", func(t *testing.T) {
+	// 2. Unknown additive field on v1 is accepted by runtime reader, while DecodeEnvelopeStrict rejects it.
+	t.Run("unknown_additive_field_forward_compat", func(t *testing.T) {
 		logs := captureServeSlog(t)
-		bad := filepath.Join(t.TempDir(), "state.json")
-		if err := os.WriteFile(bad, []byte(`{"schema_version":1,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000,"drift_field":true}`), 0o600); err != nil {
+		body := []byte(`{"schema_version":1,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000,"drift_field":true}`)
+		var strict hosttelemetry.HostSnapshot
+		if err := hosttelemetry.DecodeEnvelopeStrict(body, hosttelemetry.KindHostSnapshot, &strict); !errors.Is(err, hosttelemetry.ErrUnknownField) {
+			t.Fatalf("DecodeEnvelopeStrict(unknown field) = %v, want ErrUnknownField", err)
+		}
+		fwd := filepath.Join(t.TempDir(), "state.json")
+		if err := os.WriteFile(fwd, body, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := readHostStateSnapshot(bad, now, hosttelemetry.DefaultMaxAge)
-		if !errors.Is(err, hosttelemetry.ErrUnknownField) {
-			t.Fatalf("readHostStateSnapshot(unknown field) = %v, want ErrUnknownField", err)
+		got, err := readHostStateSnapshot(fwd, now, hosttelemetry.DefaultMaxAge)
+		if err != nil {
+			t.Fatalf("readHostStateSnapshot(additive field) = %v, want nil", err)
 		}
-		if !strings.Contains(logs.String(), "rejected host state file envelope") {
-			t.Fatalf("expected loud warning log, got: %q", logs.String())
+		if got.SchemaVersion != hosttelemetry.SchemaVersion || got.Kind != hosttelemetry.KindHostSnapshot {
+			t.Fatalf("envelope = (%d, %q), want (1, host_snapshot)", got.SchemaVersion, got.Kind)
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("expected zero warning logs on additive field, got: %q", logs.String())
 		}
 	})
 
@@ -102,20 +114,24 @@ func TestContractEnvelopeForgeStatusCacheGoldenAndStrictRejection(t *testing.T) 
 		t.Fatalf("ReadCachedForgeStatus(golden) = %+v, want clear available", st)
 	}
 
-	// 2. Unknown field in cachedProbe fails loudly.
-	t.Run("unknown_field_rejected", func(t *testing.T) {
+	// 2. Unknown additive field in cachedProbe is accepted by runtime reader, while DecodeEnvelopeStrict rejects it.
+	t.Run("unknown_additive_field_forward_compat", func(t *testing.T) {
 		logs := captureServeSlog(t)
-		bad := filepath.Join(t.TempDir(), "status.json")
-		body := `{"schema_version":1,"kind":"forge_probe_cache","fetched_at":"2026-12-15T12:00:01Z","extra_field":1}`
-		if err := os.WriteFile(bad, []byte(body), 0o600); err != nil {
+		body := `{"schema_version":1,"kind":"forge_probe_cache","fetched_at":"2026-12-15T12:00:01Z","status":{"schema_version":1,"kind":"forge_status","updated":"2026-12-15T12:00:00Z","tier":"clear","slots_in_force":{"heavy":1}},"extra_field":1}`
+		var strict forgeCachedProbe
+		if err := hosttelemetry.DecodeEnvelopeStrict([]byte(body), hosttelemetry.KindForgeProbeCache, &strict); !errors.Is(err, hosttelemetry.ErrUnknownField) {
+			t.Fatalf("DecodeEnvelopeStrict(unknown field) = %v, want ErrUnknownField", err)
+		}
+		fwd := filepath.Join(t.TempDir(), "status.json")
+		if err := os.WriteFile(fwd, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		got := ReadCachedForgeStatus(bad, now, 30*time.Second)
-		if got.Available {
-			t.Fatalf("unknown field accepted: %+v", got)
+		got := ReadCachedForgeStatus(fwd, now, 30*time.Second)
+		if !got.Available || got.Tier != "clear" {
+			t.Fatalf("ReadCachedForgeStatus(additive field) = %+v, want clear available", got)
 		}
-		if !strings.Contains(logs.String(), "rejected forge status cache envelope") {
-			t.Fatalf("expected loud warning log, got: %q", logs.String())
+		if logs.Len() != 0 {
+			t.Fatalf("expected zero warning logs on additive field, got: %q", logs.String())
 		}
 	})
 

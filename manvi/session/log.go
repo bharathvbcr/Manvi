@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/llm"
+	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
 // Type is a session event's kind.
@@ -397,10 +398,11 @@ type (
 	}
 	// ToolResultData is the single model-facing outcome of a tool call.
 	ToolResultData struct {
-		ToolCallID llm.CallID  `json:"tool_call_id"`
-		Text       string      `json:"text"`
-		Content    llm.Content `json:"content,omitempty"`
-		IsError    bool        `json:"is_error,omitempty"`
+		ToolCallID    llm.CallID           `json:"tool_call_id"`
+		Text          string               `json:"text"`
+		Content       llm.Content          `json:"content,omitempty"`
+		IsError       bool                 `json:"is_error,omitempty"`
+		ExecPlacement *tools.ExecPlacement `json:"exec_placement,omitempty"`
 	}
 	// DenialData records a blocked tool call.
 	DenialData struct {

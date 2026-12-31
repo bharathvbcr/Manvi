@@ -179,6 +179,15 @@ func (m WorkbenchModule) Configure(r *Router) error {
 		}); err != nil {
 			return err
 		}
+		if err := RegisterTypedRaw[ManagedQueueParams, ManagedContinueResult](r, OpManagedQueue, func(_ context.Context, raw json.RawMessage) (any, *Error) {
+			result, err := m.Managed.Queue(raw)
+			if err != nil {
+				return nil, workbenchHostError("managed queue", err)
+			}
+			return result, nil
+		}); err != nil {
+			return err
+		}
 	}
 	if err := RegisterTypedRaw[SuggestParams, SuggestResult](r, OpTasksSuggest, func(ctx context.Context, raw json.RawMessage) (any, *Error) {
 		result, err := Suggest(ctx, m.Client, raw)

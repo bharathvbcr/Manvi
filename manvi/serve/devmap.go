@@ -50,8 +50,12 @@ var errDevmapPoolClosed = errors.New("the devmap pool is closed")
 type WarmDevmapPool struct {
 	// Chosen says the person named the binary; set it before the first ForRoot.
 	Chosen bool
+	// Refused, when set, says why the person's setting runs nothing; set it
+	// before the first ForRoot (or use NewWarmDevmapPoolComponent).
+	Refused string
 
-	binary string
+	binary    string
+	component hostprogram.Component
 	// now is the pool's clock and closeClient how it retires a client; both are
 	// fields so a test can drive idle expiry without sleeping and count closes.
 	now         func() time.Time
@@ -77,6 +81,9 @@ type PooledDevmap struct {
 	root   string
 	id     rootIdent
 	client *mapclient.Client
+	// resolveErr holds any refusal or lookup error returned by Component.For so
+	// open returns it directly instead of invoking mapclient on a synthetic path.
+	resolveErr error
 	// pooled is false for the unpooled CLI client an overflowing pool or an
 	// unusable root gets; such a handle owns no child and is never counted.
 	pooled bool
@@ -95,6 +102,30 @@ func NewWarmDevmapPool(binary string) *WarmDevmapPool {
 		closeClient: (*mapclient.Client).Close,
 		clients:     make(map[rootIdent]*PooledDevmap),
 	}
+}
+
+// NewWarmDevmapPoolComponent builds a bounded warm `devmap mcp` client pool
+// for a resolved hostprogram.Component, preserving Chosen, Rejected, and Refused.
+func NewWarmDevmapPoolComponent(c hostprogram.Component) *WarmDevmapPool {
+	p := NewWarmDevmapPool(c.Path)
+	p.Chosen = c.Chosen
+	p.Refused = c.Refused
+	p.component = c
+	return p
+}
+
+func (p *WarmDevmapPool) resolveComponent() hostprogram.Component {
+	c := p.component
+	if c.Path == "" {
+		c.Path = p.binary
+	}
+	if p.Chosen {
+		c.Chosen = true
+	}
+	if p.Refused != "" {
+		c.Refused = p.Refused
+	}
+	return c
 }
 
 // resolveRoot canonicalizes root and reads its identity. usable is false when
@@ -182,11 +213,11 @@ func (p *WarmDevmapPool) takePendingLocked() []*PooledDevmap {
 func (p *WarmDevmapPool) ForRoot(ctx context.Context, root string) *PooledDevmap {
 	canon, id, usable := resolveRoot(root)
 	// Judged out here: it reads the filesystem.
-	program, judged := p.program(ctx, canon)
+	program, resolveErr, judged := p.program(ctx, canon)
 	stale := p.staleEntries()
 	p.mu.Lock()
 	p.dropStaleLocked(stale)
-	w := p.entryLocked(canon, program, id, usable && judged)
+	w := p.entryLocked(canon, program, resolveErr, id, usable && judged)
 	dropped := p.takePendingLocked()
 	p.armReaperLocked()
 	p.mu.Unlock()
@@ -196,15 +227,20 @@ func (p *WarmDevmapPool) ForRoot(ctx context.Context, root string) *PooledDevmap
 
 // entryLocked is the pooled handle for the root, evicting the least recently
 // used idle one to make room. The caller holds p.mu.
-func (p *WarmDevmapPool) entryLocked(canon, program string, id rootIdent, usable bool) *PooledDevmap {
+func (p *WarmDevmapPool) entryLocked(canon, program string, resolveErr error, id rootIdent, usable bool) *PooledDevmap {
 	if p.closed || !usable {
-		return p.unpooled(canon, program)
+		return p.unpooled(canon, program, resolveErr)
 	}
 	if existing, ok := p.clients[id]; ok {
 		return existing
 	}
+	// A refusal owns no child, so it takes no slot, and it is judged afresh on
+	// the next request: a kept one would outlive the reason for it.
+	if resolveErr != nil {
+		return p.unpooled(canon, program, resolveErr)
+	}
 	if len(p.clients) >= maxWarmDevmapPoolEntries && !p.evictOldestIdleLocked() {
-		return p.unpooled(canon, program)
+		return p.unpooled(canon, program, resolveErr)
 	}
 	c := mapclient.New(program, canon)
 	c.EnableWarmMCP()
@@ -213,17 +249,17 @@ func (p *WarmDevmapPool) entryLocked(canon, program string, id rootIdent, usable
 	return w
 }
 
-// program is the devmap to run for root. A refusal is in the path itself, which
-// the client's own "not found" then reports. judged is false when the caller's
+// program is the devmap to run for root, together with any refusal or lookup
+// error from hostprogram.Component.For. judged is false when the caller's
 // context ended, or the lookup ran out of time, before there was an answer: the
 // pool keeps no client for that, so the next request asks again.
-func (p *WarmDevmapPool) program(ctx context.Context, root string) (path string, judged bool) {
-	path, err := hostprogram.Component{Path: p.binary, Chosen: p.Chosen}.For(ctx, root)
-	return path, !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+func (p *WarmDevmapPool) program(ctx context.Context, root string) (path string, err error, judged bool) {
+	path, err = p.resolveComponent().For(ctx, root)
+	return path, err, !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 }
 
-func (p *WarmDevmapPool) unpooled(canon, program string) *PooledDevmap {
-	return &PooledDevmap{pool: p, root: canon, client: mapclient.New(program, canon)}
+func (p *WarmDevmapPool) unpooled(canon, program string, resolveErr error) *PooledDevmap {
+	return &PooledDevmap{pool: p, root: canon, client: mapclient.New(program, canon), resolveErr: resolveErr}
 }
 
 // evictOldestIdleLocked evicts the least recently used client with no call in
@@ -294,8 +330,13 @@ func (p *WarmDevmapPool) reap() {
 // client is closed once more: a call that was in flight at Close may have made
 // mapclient start a replacement child, and nothing else would stop it.
 func (w *PooledDevmap) lease(ctx context.Context) (*mapclient.Client, func()) {
+	c, done, _ := w.leaseWithErr(ctx)
+	return c, done
+}
+
+func (w *PooledDevmap) leaseWithErr(ctx context.Context) (*mapclient.Client, func(), error) {
 	if !w.pooled {
-		return w.client, func() {}
+		return w.client, func() {}, w.resolveErr
 	}
 	p := w.pool
 	p.mu.Lock()
@@ -305,10 +346,11 @@ func (w *PooledDevmap) lease(ctx context.Context) (*mapclient.Client, func()) {
 	var id rootIdent
 	var usable bool
 	program := w.client.Binary
+	resolveErr := w.resolveErr
 	if stale {
 		var judged bool
 		canon, id, usable = resolveRoot(w.root)
-		program, judged = p.program(ctx, canon)
+		program, resolveErr, judged = p.program(ctx, canon)
 		usable = usable && judged
 	}
 	idle := p.staleEntries()
@@ -319,13 +361,13 @@ func (w *PooledDevmap) lease(ctx context.Context) (*mapclient.Client, func()) {
 		if !stale {
 			canon, id, usable = w.root, w.id, true
 		}
-		target = p.entryLocked(canon, program, id, usable)
+		target = p.entryLocked(canon, program, resolveErr, id, usable)
 	}
 	if !target.pooled {
 		dropped := p.takePendingLocked()
 		p.mu.Unlock()
 		p.retire(dropped)
-		return target.client, func() {}
+		return target.client, func() {}, target.resolveErr
 	}
 	target.inflight++
 	target.lastUsed = p.now()
@@ -344,7 +386,7 @@ func (w *PooledDevmap) lease(ctx context.Context) (*mapclient.Client, func()) {
 			// was already counted, and this one only stops a restarted child.
 			_ = target.client.Close()
 		}
-	}
+	}, nil
 }
 
 func (w *PooledDevmap) open(ctx context.Context) (*mapclient.Client, func(), error) {
@@ -354,7 +396,10 @@ func (w *PooledDevmap) open(ctx context.Context) (*mapclient.Client, func(), err
 	if closed {
 		return nil, nil, errDevmapPoolClosed
 	}
-	c, done := w.lease(ctx)
+	c, done, err := w.leaseWithErr(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	return c, done, nil
 }
 

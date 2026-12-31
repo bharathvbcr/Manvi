@@ -58,16 +58,19 @@ func (m *PRReviewModule) resolvePRReviewGrepClient(ctx context.Context, root str
 		}
 		return c, PRCheckPassed, ""
 	}
-	bin := strings.TrimSpace(m.Deps.GrepBinary)
-	if bin == "" {
-		bin = strings.TrimSpace(os.Getenv("MANVI_GREP_BINARY"))
-	}
-	if bin == "" {
+	var comp hostprogram.Component
+	if bin := strings.TrimSpace(m.Deps.GrepBinary); bin != "" || m.Deps.GrepRefused != "" {
+		comp = hostprogram.Component{
+			Path:    bin,
+			Chosen:  m.Deps.GrepChosen,
+			Refused: m.Deps.GrepRefused,
+		}
+	} else if envBin := strings.TrimSpace(os.Getenv("MANVI_GREP_BINARY")); envBin != "" {
+		comp = hostprogram.Setting("MANVI_GREP_BINARY", "dcgrep", envBin)
+	} else {
 		return nil, PRCheckNotRun, "dcgrep binary is not configured (set MANVI_GREP_BINARY)"
 	}
-	// One read from the environment here is the person's own setting.
-	chosen := m.Deps.GrepChosen || strings.TrimSpace(m.Deps.GrepBinary) == ""
-	bin, err := (hostprogram.Component{Path: bin, Chosen: chosen}).For(ctx, root)
+	bin, err := comp.For(ctx, root)
 	if err != nil {
 		return nil, PRCheckNotRun, err.Error()
 	}

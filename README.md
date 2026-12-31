@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/fixture_cases-775_fnmatch_%2B_256_command_policy-emerald" alt="Fixture Cases">
   <img src="https://img.shields.io/badge/architecture-Go_%2B_Rust_process--boundary-orange" alt="Architecture">
   <img src="https://img.shields.io/badge/local_LLMs-Ollama_·_vLLM_·_LM_Studio-8B5CF6?style=flat" alt="Local LLMs">
-  <img src="https://img.shields.io/badge/tools-59_native_·_MCP_client-0EA5E9" alt="Tools">
+  <img src="https://img.shields.io/badge/tools-60_native_·_MCP_client-0EA5E9" alt="Tools">
 </p>
 
 A lightweight coding-agent harness in Go and Rust with deterministic policy checks — purpose-built for local models, customizable for specialized tools and use cases, and embeddable in other applications via a dual-plane process boundary.
@@ -22,7 +22,7 @@ A lightweight coding-agent harness in Go and Rust with deterministic policy chec
 
 **Ownership after DevCouncil Phase 7 (2026-09-10):** Python campaign / live-watch / dashboard / GEPA / FAISS semantic / LLM routing were **retired** in DevCouncil, not reimplemented there. Manvi keeps LLM providers, agent profiles, TUI/`watch`, and multi-agent runs. DevCouncil Go continues to expose lease/verify/diff MCP; Manvi imports `backend/go_orchestrator` unchanged. Recorded decisions: `DevCouncil/docs/PHASE7_LONG_TAIL.md`.
 
-**Status: runnable.** What works today: kernel, ported policy gates, git safety, override seam, flag registry, immutable session log, turn driver, multi-provider seam, Elm-loop TUI, embedded stdio host server (`manvi serve`), 59 native tools (including a native git integration, an MCP client (handshake revisions 2024-11-05 through 2025-11-25), and DevCouncil Go/MCP tools; 58 in a repository with no skills, because `devcouncil_load_skill` is registered only when the repository has skills), and the Go↔Rust process boundary. `./verify.sh` gates the build, tests and lint. It also checks **1,031 parity cases**: glob matching against 775 CPython `fnmatch` cases, and command policy against a frozen 256-case snapshot.
+**Status: runnable.** What works today: kernel, ported policy gates, git safety, override seam, flag registry, immutable session log, turn driver, multi-provider seam, Elm-loop TUI, embedded stdio host server (`manvi serve`), 60 native tools (including a native git integration, an MCP client (handshake revisions 2024-11-05 through 2025-11-25), and DevCouncil Go/MCP tools; 59 in a repository with no skills, because `devcouncil_load_skill` is registered only when the repository has skills), and the Go↔Rust process boundary. `./verify.sh` gates the build, tests and lint. It also checks **1,031 parity cases**: glob matching against 775 CPython `fnmatch` cases, and command policy against a frozen 256-case snapshot.
 
 <br clear="left">
 
@@ -33,7 +33,7 @@ A lightweight coding-agent harness in Go and Rust with deterministic policy chec
 MANVI was created as a new lightweight coding harness designed for local models, customizable for other tools and use cases, and featuring additional capabilities from the architecture:
 
 - **Designed for Local Models**: Automatic loopback discovery across local runners (Ollama, LM Studio, vLLM, llama.cpp, Jan), append-only context compaction preserving KV prefix caching, wire-level parser recovery (Hermes, Qwen3 XML), and prefilled `<think>` sanitization.
-- **Customizable for Other Tools & Use Cases**: In-process tool registry and extension model, native tool execution (59 native tools, 58 in a repository with no skills; MCP client, and tool bridges), and an embedded stdio host server (`manvi serve`) for embedding into custom IDEs, editors, and external toolchains.
+- **Customizable for Other Tools & Use Cases**: In-process tool registry and extension model, native tool execution (60 native tools, 59 in a repository with no skills; MCP client, and tool bridges), and an embedded stdio host server (`manvi serve`) for embedding into custom IDEs, editors, and external toolchains.
 - **Additional Architectural Capabilities**: Dual-plane process partition (Go concurrency + Rust CPU determinism, with the Rust components reached over a process boundary rather than cgo), a 6-rung non-cheating policy ladder with audited override grants, and SQLite-backed multi-agent task concurrency that survives process termination.
 - **Bounded Agent Loop & Stall Accounting**: Uses a 500-step ceiling backed by progress stall-cost tracking (`agent.StallCost`), append-only session-log projection instead of volatile in-memory state, and prefix-cache-preserving compaction.
 - **Reproducible External Benchmarking**: Integrates with **Terminal-Bench** (`terminal-bench==0.2.18`) via `bench/external/manvi_tb_agent.py` and the stdlib-only importer `bench/import_external.py`, enabling paired bootstrap comparisons against external harnesses (Claude Code, Aider, OpenHands, SWE-agent) via `bench/compare.py --reference-config manvi` with automatic split and endpoint drift checks (see [`docs/COMPARISON.md`](docs/COMPARISON.md#8-reproducible-external-benchmark-suite-integration-terminal-bench)).
@@ -164,7 +164,7 @@ flowchart TB
         Grants["Grants Ledger"]
         Registry["Flags Registry & Posture Engine"]
         Providers["Provider Seam<br/>Anthropic · Bedrock · Gemini · Labs · xAI · Local"]
-        Tools["59 Native Tools"]
+        Tools["60 Native Tools"]
     end
 
     subgraph Boundary["Process Boundary — line-delimited JSON over stdio"]
@@ -654,7 +654,7 @@ Full specifications live in [`docs/`](docs/README.md):
 | [Terminal UI & Events](docs/TUI_AND_EVENT_SUBSYSTEM.md) | Elm loop, tabs, themes, damage diffing, ANSI reduction |
 | [Demo Studio](docs/DEMO_STUDIO.md) | Control and record the TUI and CLI: tours, stills, video, agent-driven demos |
 | [CLI & Configuration](docs/CLI_AND_CONFIGURATION.md) | Commands, flag catalogue, mutability scopes, posture matrix |
-| [Native Tool Suite](docs/TOOLS_REFERENCE.md) | All 59 native tools in Go and Rust |
+| [Native Tool Suite](docs/TOOLS_REFERENCE.md) | All 60 native tools in Go and Rust |
 | [Comparison](docs/COMPARISON.md) | MANVI vs SWE-agent, OpenHands, Aider, Claude Code |
 | [Trade-offs](docs/TRADE_OFFS.md) | Write discipline vs shell breadth, two toolchains, zero-cgo costs |
 | [Hardening Ledger](docs/HARDENING_LEDGER.md) | 30+ hardened invariants, bug patterns, test locations |

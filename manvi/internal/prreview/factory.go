@@ -18,6 +18,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
 	"github.com/bharathvbcr/Manvi/manvi/internal/harnessrun"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/llm"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -188,6 +189,8 @@ type ModuleConfig struct {
 	GrepBinary            string
 	// Chosen flags say the person named the binary beside them.
 	MapChosen, VerifierChosen, GrepChosen bool
+	// Refused fields, when set, say why the person's setting runs nothing.
+	MapRefused, VerifierRefused, GrepRefused string
 	// VerifierRejected says a dcverify was found at start and not taken.
 	VerifierRejected      bool
 	Scrubber              *credentials.Scrubber
@@ -222,11 +225,14 @@ func NewModule(cfg ModuleConfig) (*serve.PRReviewModule, func(), error) {
 		devmapFn = cfg.Devmap
 	} else {
 		mapBin := strings.TrimSpace(cfg.MapBinary)
-		if mapBin == "" {
+		if mapBin == "" && cfg.MapRefused == "" {
 			mapBin = "devmap"
 		}
-		devmapPool := serve.NewWarmDevmapPool(mapBin)
-		devmapPool.Chosen = cfg.MapChosen
+		devmapPool := serve.NewWarmDevmapPoolComponent(hostprogram.Component{
+			Path:    mapBin,
+			Chosen:  cfg.MapChosen,
+			Refused: cfg.MapRefused,
+		})
 		cleanups = append(cleanups, func() { _ = devmapPool.Close() })
 		devmapFn = func(ctx context.Context, root string) serve.DevmapClient { return devmapPool.ForRoot(ctx, root) }
 	}
@@ -272,11 +278,13 @@ func NewModule(cfg ModuleConfig) (*serve.PRReviewModule, func(), error) {
 			VerifierBinary:        cfg.VerifierBinary,
 			VerifierChosen:        cfg.VerifierChosen,
 			VerifierRejected:      cfg.VerifierRejected,
+			VerifierRefused:       cfg.VerifierRefused,
 			RedactBinary:          cfg.RedactBinary,
 			RequireRedactBinary:   cfg.RequireRedactBinary,
 			AllowBuiltinRedaction: cfg.AllowBuiltinRedaction,
 			GrepBinary:            cfg.GrepBinary,
 			GrepChosen:            cfg.GrepChosen,
+			GrepRefused:           cfg.GrepRefused,
 			CredentialsScrubber:   scrubber,
 			RearmCredentials:      func() { arm(scrubber, nil) },
 			Devmap:                devmapFn,

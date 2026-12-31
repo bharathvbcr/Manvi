@@ -50,8 +50,8 @@ func TestHostResourceStewardStructuredCauseMessages(t *testing.T) {
 		}
 
 		err := steward.CheckAdmission()
-		if err == nil || err.Code != ErrBusy || !err.Retryable {
-			t.Fatalf("CheckAdmission()=%+v, want retryable E_BUSY", err)
+		if err == nil || err.Code != ErrBusy || !err.Retryable || err.Reason != ReasonHostSensorUnavailable || err.RetryAfterMs != retryAfterPressureMs {
+			t.Fatalf("CheckAdmission()=%+v, want retryable E_BUSY with reason %q and retry_after_ms=%d", err, ReasonHostSensorUnavailable, retryAfterPressureMs)
 		}
 		if strings.Contains(strings.ToLower(err.Message), "host resource pressure is severe") {
 			t.Fatalf("CheckAdmission() falsely claims severe pressure: %q", err.Message)
@@ -366,8 +366,8 @@ func TestBoundedPressureHoldContinuationLifecycle(t *testing.T) {
 
 		select {
 		case <-rc.done:
-			if rc.err == nil || rc.err.Code != ErrBusy || !strings.Contains(rc.err.Message, "bounded pressure hold") {
-				t.Fatalf("queued receipt err = %+v, want E_BUSY mentioning bounded pressure hold", rc.err)
+			if rc.err == nil || rc.err.Code != ErrClosed || rc.err.Retryable || rc.err.Reason != ReasonPressureHoldExpired || rc.err.RetryAfterMs != 0 || !strings.Contains(rc.err.Message, "bounded pressure hold") {
+				t.Fatalf("queued receipt err = %+v, want non-retryable E_CLOSED (%q) mentioning bounded pressure hold", rc.err, ReasonPressureHoldExpired)
 			}
 		default:
 			t.Fatal("queued receipt was not finished on hold expiration")
@@ -380,8 +380,8 @@ func TestBoundedPressureHoldContinuationLifecycle(t *testing.T) {
 		if st.State != "ended" || st.PressureHeld {
 			t.Fatalf("after hold expiry: state=%q pressure_held=%v, want ended/false", st.State, st.PressureHeld)
 		}
-		if st.LastRefusal == nil || st.LastRefusal.RequestID != "req-expire-1" || st.LastRefusal.Code != ErrBusy || !strings.Contains(st.LastRefusal.Message, "bounded pressure hold") {
-			t.Fatalf("after hold expiry: last_refusal = %+v, want explicit bounded pressure hold expiration", st.LastRefusal)
+		if st.LastRefusal == nil || st.LastRefusal.RequestID != "req-expire-1" || st.LastRefusal.Code != ErrClosed || st.LastRefusal.Retryable || !strings.Contains(st.LastRefusal.Message, "bounded pressure hold") {
+			t.Fatalf("after hold expiry: last_refusal = %+v, want non-retryable E_CLOSED bounded pressure hold expiration", st.LastRefusal)
 		}
 
 		// Snapshot into history also preserves last_refusal.
