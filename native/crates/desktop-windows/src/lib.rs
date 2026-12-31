@@ -6,3 +6,11 @@ mod input_guard;
 mod platform;
 #[cfg(target_os = "windows")]
 pub use platform::execute;
+#[cfg(target_os = "windows")]
+mod frame;
+#[cfg(target_os = "windows")]
+mod gdi;
+#[cfg(any(target_os = "windows", test))]
+mod identity;
+#[cfg(any(target_os = "windows", test))]
+mod uia;

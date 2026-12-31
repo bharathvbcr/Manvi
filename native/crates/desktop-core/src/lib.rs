@@ -7,7 +7,7 @@ pub use capture_flow::{
     ATTACH_SETTLE, BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
     observe_bracketed, settle_attach,
 };
-pub use frame::BgraFrame;
+pub use frame::{BgraFrame, MAX_SCREENSHOT_BYTES, encode_screenshot};
 pub use privacy::{
     CapturePlan, PASSWORD_MANAGER_APPS, PASSWORD_MANAGER_TITLES, TargetBinding, VisibleWindow,
     blackout_rgba, hidden_after_grab, is_password_manager, is_password_node,

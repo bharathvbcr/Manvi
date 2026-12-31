@@ -1,28 +1,26 @@
-//! UI Automation and GDI are isolated in a helper because providers may block.
-use crate::{capture_checks, input_guard};
-use base64::{Engine, engine::general_purpose::STANDARD};
-use desktop_core::{
-    ATTACH_SETTLE, Action, ActionKind, Attach, BgraFrame, Bounds, CaptureSource, Delivery,
-    DesktopError, InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, Node, Observation, Receipt,
-    ResolvedTarget, Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    bounded_utf16_text, err, is_no_element, now_ms, observe_bracketed, revalidate_visual,
-    same_target, settle_attach, validate_state,
+//! UI Automation and Windows Graphics Capture (WGC/D3D11) are isolated in a
+//! helper because providers may block.
+use crate::{
+    capture_checks,
+    frame::{capture_window_wgc, wgc_available},
+    gdi::print_window,
+    identity::{format_process_identity, resolve_owner_pid},
+    input_guard,
+    uia::{build_cache_request, reads_value},
 };
-use image::{DynamicImage, ImageFormat, RgbaImage};
+use desktop_core::{
+    ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
+    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, Node, Observation, PixelRect, Receipt,
+    ResolvedTarget, Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    bounded_utf16_text, encode_screenshot, err, is_no_element, now_ms, observe_bracketed,
+    revalidate_visual, same_target, settle_attach, validate_state,
+};
 use serde_json::{Value, json};
-use std::{ffi::c_void, io::Cursor, mem::size_of, thread, time::Duration};
+use std::{ffi::c_void, mem::size_of, thread, time::Duration};
 use windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HWND, LPARAM, POINT, RECT},
-        Graphics::{
-            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
-            Gdi::{
-                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
-                DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, HBITMAP, HDC, HGDIOBJ,
-                ReleaseDC, SelectObject,
-            },
-        },
-        Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
+        Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
         System::{
             Com::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -35,11 +33,12 @@ use windows::{
         },
         UI::{
             Accessibility::{
-                CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
-                IUIAutomationInvokePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
-                UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-                UIA_EditControlTypeId, UIA_InvokePatternId, UIA_RadioButtonControlTypeId,
-                UIA_TextControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+                CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
+                IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationTreeWalker,
+                IUIAutomationValuePattern, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
+                UIA_ComboBoxControlTypeId, UIA_EditControlTypeId, UIA_InvokePatternId,
+                UIA_RadioButtonControlTypeId, UIA_TextControlTypeId, UIA_ValuePatternId,
+                UIA_WindowControlTypeId,
             },
             HiDpi::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -52,8 +51,8 @@ use windows::{
                 SendInput, VIRTUAL_KEY,
             },
             WindowsAndMessaging::{
-                EnumWindows, GA_ROOT, GW_HWNDPREV, GetAncestor, GetForegroundWindow,
-                GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextW,
+                EnumChildWindows, EnumWindows, GA_ROOT, GW_HWNDPREV, GetAncestor, GetClassNameW,
+                GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowRect, GetWindowTextW,
                 GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN,
                 SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetForegroundWindow,
                 WindowFromPoint,
@@ -89,6 +88,26 @@ fn hwnd(id: u64) -> Result<HWND> {
     }
     Ok(HWND(value as *mut c_void))
 }
+fn process_image_path(pid: u32) -> Result<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(native)?;
+        let result = (|| -> Result<String> {
+            let mut name = vec![0u16; 32_768];
+            let mut length = name.len() as u32;
+            QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                windows::core::PWSTR(name.as_mut_ptr()),
+                &mut length,
+            )
+            .map_err(native)?;
+            Ok(String::from_utf16_lossy(&name[..length as usize]))
+        })();
+        CloseHandle(process).map_err(native)?;
+        result
+    }
+}
+
 fn identity(pid: u32) -> Result<String> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).map_err(native)?;
@@ -112,27 +131,109 @@ fn identity(pid: u32) -> Result<String> {
             .map_err(native)?;
             let created =
                 (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
-            Ok(format!(
-                "{pid}:{created}:{}",
-                String::from_utf16_lossy(&name[..length as usize])
+            Ok(format_process_identity(
+                pid,
+                created,
+                &String::from_utf16_lossy(&name[..length as usize]),
             ))
         })();
         CloseHandle(process).map_err(native)?;
         result
     }
 }
+
+unsafe extern "system" fn collect_child_window(handle: HWND, param: LPARAM) -> BOOL {
+    let children = unsafe { &mut *(param.0 as *mut Vec<(u32, String)>) };
+    if children.len() >= 1024 {
+        return false.into();
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(handle, Some(&mut pid));
+    }
+    let mut class_buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(handle, &mut class_buf) };
+    let class_name = String::from_utf16_lossy(&class_buf[..len.max(0) as usize]);
+    children.push((pid, class_name));
+    true.into()
+}
+
+fn effective_window_pid(handle: HWND) -> Result<u32> {
+    let mut host_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(handle, Some(&mut host_pid));
+    }
+    if host_pid == 0 {
+        return Ok(0);
+    }
+    let Ok(host_image) = process_image_path(host_pid) else {
+        return Ok(host_pid);
+    };
+    if !crate::identity::is_application_frame_host(&host_image) {
+        return Ok(host_pid);
+    }
+    let mut children = Vec::<(u32, String)>::new();
+    let _ = unsafe {
+        EnumChildWindows(
+            Some(handle),
+            Some(collect_child_window),
+            LPARAM((&mut children as *mut Vec<(u32, String)>) as isize),
+        )
+    };
+    let borrowed: Vec<(u32, &str)> = children
+        .iter()
+        .map(|(pid, cls)| (*pid, cls.as_str()))
+        .collect();
+    Ok(resolve_owner_pid(host_pid, &host_image, &borrowed))
+}
+
+fn is_cloaked(handle: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let ok = unsafe {
+        DwmGetWindowAttribute(
+            handle,
+            DWMWA_CLOAKED,
+            (&mut cloaked as *mut u32).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+    };
+    ok && cloaked != 0
+}
+
+fn dwm_extended_bounds(handle: HWND) -> Result<RECT> {
+    let mut rect = RECT::default();
+    let dwm_ok = unsafe {
+        DwmGetWindowAttribute(
+            handle,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
+    };
+    if !dwm_ok || rect.right <= rect.left || rect.bottom <= rect.top {
+        unsafe {
+            GetWindowRect(handle, &mut rect).map_err(native)?;
+        }
+    }
+    Ok(rect)
+}
+
 fn window_info(handle: HWND) -> Result<Window> {
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(handle, Some(&mut pid));
-        if pid == 0 || !IsWindowVisible(handle).as_bool() || IsIconic(handle).as_bool() {
+        let pid = effective_window_pid(handle)?;
+        if pid == 0
+            || !IsWindowVisible(handle).as_bool()
+            || IsIconic(handle).as_bool()
+            || is_cloaked(handle)
+        {
             return Err(err(
                 "window_missing",
-                "Window is hidden, minimized, or unavailable",
+                "Window is hidden, minimized, cloaked, or unavailable",
             ));
         }
-        let mut rect = RECT::default();
-        GetWindowRect(handle, &mut rect).map_err(native)?;
+        let rect = dwm_extended_bounds(handle)?;
         let mut title = vec![0u16; 8192];
         let length = GetWindowTextW(handle, &mut title);
         if length == 8191 {
@@ -182,10 +283,9 @@ fn attach(payload: &Attach) -> Result<Window> {
     }
     let mut candidates = Vec::new();
     for handle in handles {
-        let mut pid = 0;
-        unsafe {
-            GetWindowThreadProcessId(handle, Some(&mut pid));
-        }
+        let Ok(pid) = effective_window_pid(handle) else {
+            continue;
+        };
         if pid == payload.pid
             && let Ok(window) = window_info(handle)
         {
@@ -212,9 +312,15 @@ impl Drop for Apartment {
         }
     }
 }
+/// A provider that cannot answer is treated as a password field: its value is
+/// not read.
+fn cached_is_password(element: &IUIAutomationElement) -> bool {
+    unsafe { element.CachedIsPassword() }.map_or(true, |b| b.as_bool())
+}
 struct Automation {
     client: IUIAutomation,
     walker: IUIAutomationTreeWalker,
+    cache: IUIAutomationCacheRequest,
     _apartment: Apartment,
 }
 impl Automation {
@@ -230,9 +336,11 @@ impl Automation {
             timeout_client.SetTransactionTimeout(1500).map_err(native)?;
             let client: IUIAutomation = timeout_client.cast().map_err(native)?;
             let walker = client.ControlViewWalker().map_err(native)?;
+            let cache = build_cache_request(&client)?;
             Ok(Self {
                 client,
                 walker,
+                cache,
                 _apartment: apartment,
             })
         }
@@ -240,19 +348,25 @@ impl Automation {
     fn root(&self, window: &Window) -> Result<IUIAutomationElement> {
         unsafe {
             self.client
-                .ElementFromHandle(hwnd(window.window_id)?)
+                .ElementFromHandleBuildCache(hwnd(window.window_id)?, &self.cache)
                 .map_err(native)
         }
     }
     fn children(&self, element: &IUIAutomationElement) -> Result<Vec<IUIAutomationElement>> {
         unsafe {
             let mut children = Vec::new();
-            let mut child = walked(self.walker.GetFirstChildElement(element))?;
+            let mut child = walked(
+                self.walker
+                    .GetFirstChildElementBuildCache(element, &self.cache),
+            )?;
             while let Some(current) = child {
                 if children.len() >= MAX_NODES {
                     return Err(err("node_limit", "Child array exceeds limit"));
                 }
-                child = walked(self.walker.GetNextSiblingElement(&current))?;
+                child = walked(
+                    self.walker
+                        .GetNextSiblingElementBuildCache(&current, &self.cache),
+                )?;
                 children.push(current);
             }
             Ok(children)
@@ -264,9 +378,10 @@ impl Automation {
         path: Vec<u32>,
         id: String,
         parent: Option<String>,
-    ) -> Result<Node> {
+        ancestor_is_password: bool,
+    ) -> Result<(Node, bool)> {
         unsafe {
-            let control = element.CurrentControlType().map_err(native)?;
+            let control = element.CachedControlType().map_err(native)?;
             let role = if control == UIA_ButtonControlTypeId {
                 "button"
             } else if control == UIA_EditControlTypeId {
@@ -284,27 +399,35 @@ impl Automation {
             } else {
                 "group"
             };
-            let name = bounded_utf16_text(&element.CurrentName().map_err(native)?)?;
-            let identifier = bounded_utf16_text(&element.CurrentAutomationId().map_err(native)?)?;
-            let rect = element.CurrentBoundingRectangle().map_err(native)?;
+            let is_password = cached_is_password(element);
+            let under_password = is_password || ancestor_is_password;
+            let name = bounded_utf16_text(&element.CachedName().map_err(native)?)?;
+            let identifier = bounded_utf16_text(&element.CachedAutomationId().map_err(native)?)?;
+            let rect = element.CachedBoundingRectangle().map_err(native)?;
             let value_pattern = element
-                .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+                .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 .ok();
             let editable = match &value_pattern {
-                Some(p) => !p.CurrentIsReadOnly().map_err(native)?.as_bool(),
+                Some(p) => !p.CachedIsReadOnly().map_err(native)?.as_bool(),
                 None => false,
             };
-            let value = value_pattern
-                .as_ref()
-                .map(|p| {
-                    p.CurrentValue()
-                        .map_err(native)
-                        .and_then(|v| bounded_utf16_text(&v))
-                })
-                .transpose()?;
+            // ValuePattern.Value is strictly uncached and never read for
+            // password fields or any descendant under a password field.
+            let value = if reads_value(is_password, ancestor_is_password, value_pattern.is_some()) {
+                value_pattern
+                    .as_ref()
+                    .map(|p| {
+                        p.CurrentValue()
+                            .map_err(native)
+                            .and_then(|v| bounded_utf16_text(&v))
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
             let mut actions = Vec::new();
             if element
-                .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
                 .is_ok()
             {
                 actions.push("press".into());
@@ -312,28 +435,31 @@ impl Automation {
             if editable {
                 actions.extend(["set_value".into(), "type_text".into()]);
             }
-            Ok(Node {
-                id,
-                role: role.into(),
-                name,
-                value,
-                identifier: if identifier.is_empty() {
-                    None
-                } else {
-                    Some(identifier)
+            Ok((
+                Node {
+                    id,
+                    role: role.into(),
+                    name,
+                    value,
+                    identifier: if identifier.is_empty() {
+                        None
+                    } else {
+                        Some(identifier)
+                    },
+                    parent,
+                    bounds: Some(Bounds {
+                        x: rect.left as f64,
+                        y: rect.top as f64,
+                        width: (rect.right - rect.left) as f64,
+                        height: (rect.bottom - rect.top) as f64,
+                    }),
+                    enabled: element.CachedIsEnabled().map_err(native)?.as_bool(),
+                    editable,
+                    actions,
+                    native_path: path,
                 },
-                parent,
-                bounds: Some(Bounds {
-                    x: rect.left as f64,
-                    y: rect.top as f64,
-                    width: (rect.right - rect.left) as f64,
-                    height: (rect.bottom - rect.top) as f64,
-                }),
-                enabled: element.CurrentIsEnabled().map_err(native)?.as_bool(),
-                editable,
-                actions,
-                native_path: path,
-            })
+                under_password,
+            ))
         }
     }
     fn walk(
@@ -341,6 +467,7 @@ impl Automation {
         element: &IUIAutomationElement,
         path: Vec<u32>,
         parent: Option<String>,
+        ancestor_is_password: bool,
         nodes: &mut Vec<Node>,
         complete: &mut bool,
     ) -> Result<()> {
@@ -349,11 +476,25 @@ impl Automation {
             return Ok(());
         }
         let id = format!("n{}", nodes.len());
-        nodes.push(self.describe(element, path.clone(), id.clone(), parent)?);
+        let (node, under_password) = self.describe(
+            element,
+            path.clone(),
+            id.clone(),
+            parent,
+            ancestor_is_password,
+        )?;
+        nodes.push(node);
         for (index, child) in self.children(element)?.into_iter().enumerate() {
             let mut next = path.clone();
             next.push(index as u32);
-            self.walk(&child, next, Some(id.clone()), nodes, complete)?;
+            self.walk(
+                &child,
+                next,
+                Some(id.clone()),
+                under_password,
+                nodes,
+                complete,
+            )?;
             if !*complete {
                 break;
             }
@@ -364,23 +505,28 @@ impl Automation {
         let root = self.root(window)?;
         let mut nodes = Vec::new();
         let mut complete = true;
-        self.walk(&root, vec![], None, &mut nodes, &mut complete)?;
+        self.walk(&root, vec![], None, false, &mut nodes, &mut complete)?;
         Ok((nodes, complete))
     }
     fn target(&self, window: &Window, node: &Node) -> Result<IUIAutomationElement> {
         let mut element = self.root(window)?;
+        let mut ancestor_is_password = cached_is_password(&element);
         for index in &node.native_path {
             element = self
                 .children(&element)?
                 .into_iter()
                 .nth(*index as usize)
                 .ok_or_else(|| err("target_missing", "Target path disappeared"))?;
+            if cached_is_password(&element) {
+                ancestor_is_password = true;
+            }
         }
-        let fresh = self.describe(
+        let (fresh, _) = self.describe(
             &element,
             node.native_path.clone(),
             node.id.clone(),
             node.parent.clone(),
+            ancestor_is_password,
         )?;
         if !same_target(node, &fresh) {
             return Err(err(
@@ -391,36 +537,6 @@ impl Automation {
         Ok(element)
     }
 }
-struct Bitmap {
-    window: HWND,
-    dc: HDC,
-    memory: HDC,
-    bitmap: HBITMAP,
-    previous: HGDIOBJ,
-}
-impl Drop for Bitmap {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.memory, self.previous);
-            let _released_bitmap = DeleteObject(self.bitmap.into());
-            let _released_dc = DeleteDC(self.memory);
-            let _released_window = ReleaseDC(Some(self.window), self.dc);
-        }
-    }
-}
-fn is_cloaked(handle: HWND) -> bool {
-    let mut cloaked: u32 = 0;
-    let hr = unsafe {
-        DwmGetWindowAttribute(
-            handle,
-            DWMWA_CLOAKED,
-            (&mut cloaked as *mut u32).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
-    hr.is_ok() && cloaked != 0
-}
-
 fn unobscured(window: &Window) -> Result<()> {
     let target = hwnd(window.window_id)?;
     let mut above_bounds = Vec::new();
@@ -451,10 +567,11 @@ fn unobscured(window: &Window) -> Result<()> {
             {
                 continue;
             }
-            let mut rect = RECT::default();
-            if GetWindowRect(current, &mut rect).is_err() {
+            // Visible frame, not GetWindowRect: a neighbour's invisible resize
+            // border covers nothing.
+            let Ok(rect) = dwm_extended_bounds(current) else {
                 continue;
-            }
+            };
             let b = Bounds {
                 x: rect.left as f64,
                 y: rect.top as f64,
@@ -471,92 +588,35 @@ fn unobscured(window: &Window) -> Result<()> {
 
 fn capture(window: &Window) -> Result<Screenshot> {
     unobscured(window)?;
-    unsafe {
-        let width = window.bounds.width as i32;
-        let height = window.bounds.height as i32;
-        if width <= 0
-            || height <= 0
-            || (width as usize)
-                .checked_mul(height as usize)
-                .is_none_or(|n| n > MAX_IMAGE_PIXELS)
-        {
-            return Err(err("image_limit", "Invalid screenshot dimensions"));
-        }
-        let handle = hwnd(window.window_id)?;
-        let dc = GetDC(Some(handle));
-        if dc.is_invalid() {
-            return Err(err("capture_failed", "Could not acquire target window DC"));
-        }
-        let memory = CreateCompatibleDC(Some(dc));
-        if memory.is_invalid() {
-            ReleaseDC(Some(handle), dc);
-            return Err(err("capture_failed", "Could not create capture DC"));
-        }
-        let bitmap = CreateCompatibleBitmap(dc, width, height);
-        if bitmap.is_invalid() {
-            let _released = DeleteDC(memory);
-            ReleaseDC(Some(handle), dc);
-            return Err(err("capture_failed", "Could not create capture bitmap"));
-        }
-        let previous = SelectObject(memory, bitmap.into());
-        let guard = Bitmap {
-            window: handle,
-            dc,
-            memory,
-            bitmap,
-            previous,
-        };
-        if !PrintWindow(handle, memory, PRINT_WINDOW_FLAGS(2)).as_bool() {
-            return Err(err(
-                "capture_failed",
-                "PrintWindow failed for the attached window",
-            ));
-        }
-        unobscured(window)?;
-        SelectObject(memory, previous);
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut pixels = vec![0u8; width as usize * height as usize * 4];
-        let rows_read = GetDIBits(
-            guard.dc,
-            bitmap,
-            0,
-            height as u32,
-            Some(pixels.as_mut_ptr().cast()),
-            &mut info,
-            DIB_RGB_COLORS,
-        );
-        let frame =
-            BgraFrame::from_readback(width as u32, height as u32, pixels, rows_read.max(0) as u32)?;
-        let rgba = frame.to_rgba()?;
-        capture_checks::verify_non_blank_rgba(&rgba)?;
-        let image = RgbaImage::from_raw(frame.width, frame.height, rgba)
-            .ok_or_else(|| err("image_encoding", "Invalid capture buffer"))?;
-        let mut encoded = Cursor::new(Vec::new());
-        DynamicImage::ImageRgba8(image)
-            .write_to(&mut encoded, ImageFormat::Png)
-            .map_err(|e| err("image_encoding", e.to_string()))?;
-        if encoded.get_ref().len() > 12 * 1024 * 1024 {
-            return Err(err("image_limit", "Encoded screenshot exceeds limit"));
-        }
-        Ok(Screenshot {
-            mime_type: "image/png".into(),
-            base64: STANDARD.encode(encoded.into_inner()),
-            width: width as u32,
-            height: height as u32,
-            delta_rect: None,
-        })
+    let handle = hwnd(window.window_id)?;
+    let width = window.bounds.width.max(0.0).round() as u32;
+    let height = window.bounds.height.max(0.0).round() as u32;
+    if width == 0 || height == 0 || width as usize * height as usize > MAX_IMAGE_PIXELS {
+        return Err(err("image_limit", "Invalid screenshot dimensions"));
     }
+    let frame = if wgc_available() {
+        capture_window_wgc(handle, width, height)?
+    } else {
+        // PrintWindow draws the whole window rectangle, whose invisible resize
+        // borders are outside the bounds reported for the window.
+        let mut outer = RECT::default();
+        unsafe { GetWindowRect(handle, &mut outer) }.map_err(native)?;
+        print_window(
+            handle,
+            outer.right.saturating_sub(outer.left),
+            outer.bottom.saturating_sub(outer.top),
+        )?
+        .crop(PixelRect {
+            x: (window.bounds.x as i32).saturating_sub(outer.left).max(0) as u32,
+            y: (window.bounds.y as i32).saturating_sub(outer.top).max(0) as u32,
+            width,
+            height,
+        })?
+    };
+    unobscured(window)?;
+    let rgba = frame.to_rgba()?;
+    capture_checks::verify_non_blank_rgba(&rgba)?;
+    encode_screenshot(width, height, rgba)
 }
 
 /// Live Win32/UIA reads backing `desktop_core::settle_attach` and
@@ -680,9 +740,9 @@ fn visual_recipient(window: &Window, x: f64, y: f64) -> Result<()> {
             x: x as i32,
             y: y as i32,
         });
-        let mut pid = 0;
-        GetWindowThreadProcessId(hit, Some(&mut pid));
-        if hit.0.is_null() || pid != window.pid || GetAncestor(hit, GA_ROOT) != expected {
+        let root = GetAncestor(hit, GA_ROOT);
+        let pid = effective_window_pid(root).unwrap_or(0);
+        if hit.0.is_null() || pid != window.pid || root != expected {
             return Err(err(
                 "target_occluded",
                 "Visual click would reach another application or window",
@@ -940,12 +1000,25 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
         } else {
             "unavailable"
         };
+        let capture_backend = if wgc_available() {
+            "wgc_d3d11"
+        } else {
+            "gdi_print_window"
+        };
         return Ok(json!({
             "protocol_version": 1,
             "platform": "windows",
             "architecture": std::env::consts::ARCH,
-            "accessibility": {"backend": "uia", "state": "available"},
-            "screen_capture": {"backend": "gdi_print_window", "scope": "window", "state": "not_tested", "pre_encode_password_masking": true},
+            "accessibility": {
+                "backend": "uia",
+                "state": "available"
+            },
+            "screen_capture": {
+                "backend": capture_backend,
+                "scope": "window",
+                "state": "not_tested",
+                "pre_encode_password_masking": true
+            },
             "external_input": {
                 "implementation": "bounded_last_input_tick",
                 "state": guard_state,

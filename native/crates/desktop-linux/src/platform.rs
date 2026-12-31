@@ -1,9 +1,11 @@
 //! Linux execution uses X11 + AT-SPI with a bounded X11 external-input guard,
-//! session-type capability detection, and an explicit XDG Desktop Portal seam
-//! for Wayland (which fails closed until a verified portal grant is active).
+//! and session-type detection. Wayland is refused (see `wayland`).
 use crate::{
     input_guard::{self, Interference, X11InputGuard},
-    session::{PortalBackend, SessionKind, XdgDesktopPortal},
+    portal::{PortalAvailability, probe_portal},
+    pw::pipewire_available,
+    session::SessionKind,
+    wayland,
 };
 use atspi::{
     AccessibilityConnection, CoordType, Interface, ObjectRefOwned, Role, State,
@@ -13,20 +15,17 @@ use atspi::{
     },
     zbus::{self, proxy::CacheProperties},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt,
     ResolvedTarget, Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    bounded_text, err, now_ms, observe_bracketed, revalidate_visual, same_target, settle_attach,
-    validate_state,
+    bounded_text, encode_screenshot, err, now_ms, observe_bracketed, revalidate_visual,
+    same_target, settle_attach, validate_state,
 };
-use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     future::Future,
-    io::Cursor,
     time::{Duration, Instant},
 };
 use x11rb::{
@@ -66,11 +65,7 @@ struct Display {
 impl Display {
     fn new() -> Result<Self> {
         if SessionKind::detect() == SessionKind::Wayland {
-            XdgDesktopPortal::detect().verify_grant()?;
-            return Err(err(
-                "unsupported_session",
-                "Wayland portal capture/input backend is not yet connected",
-            ));
+            return Err(wayland::refuse());
         }
         let (connection, screen) = x11rb::connect(None).map_err(native)?;
         let root = connection.setup().roots[screen].root;
@@ -365,22 +360,7 @@ impl Display {
             }
         }
         self.unobscured(window)?;
-        let image = RgbaImage::from_raw(u32::from(width), u32::from(height), pixels)
-            .ok_or_else(|| err("image_encoding", "Invalid pixel buffer"))?;
-        let mut encoded = Cursor::new(Vec::new());
-        DynamicImage::ImageRgba8(image)
-            .write_to(&mut encoded, ImageFormat::Png)
-            .map_err(native)?;
-        if encoded.get_ref().len() > 12 * 1024 * 1024 {
-            return Err(err("image_limit", "Encoded screenshot exceeds byte limit"));
-        }
-        Ok(Screenshot {
-            mime_type: "image/png".into(),
-            base64: STANDARD.encode(encoded.into_inner()),
-            width: u32::from(width),
-            height: u32::from(height),
-            delta_rect: None,
-        })
+        encode_screenshot(u32::from(width), u32::from(height), pixels)
     }
     fn exact_pointer_recipient(&self, window: &Window, x: i16, y: i16) -> Result<()> {
         let target = u32::try_from(window.window_id).map_err(native)?;
@@ -1309,17 +1289,14 @@ fn execute_probe(rt: &tokio::runtime::Runtime, deadline: Instant) -> Result<Valu
     let screen_reader = block_on_bounded(rt, deadline, screen_reader_enabled());
 
     if session == SessionKind::Wayland {
-        let portal = block_on_bounded(rt, deadline, async {
-            Ok(XdgDesktopPortal::probe_dbus().await)
-        })
-        .unwrap_or_else(|_| XdgDesktopPortal::detect());
-        let caps = portal.capabilities();
+        let portal = block_on_bounded(rt, deadline, async { Ok(probe_portal().await) })
+            .unwrap_or(PortalAvailability::NONE);
         return Ok(json!({
             "protocol_version": 1,
             "platform": "linux",
             "architecture": std::env::consts::ARCH,
             "session": session.as_str(),
-            "wayland_portal": caps.to_probe_json(),
+            "wayland_portal": wayland::probe_json(portal, pipewire_available()),
             "external_input": {
                 "implementation": "unavailable",
                 "continuous": false,
@@ -1327,8 +1304,8 @@ fn execute_probe(rt: &tokio::runtime::Runtime, deadline: Instant) -> Result<Valu
             },
             "screen_capture": {
                 "backend": "xdg_desktop_portal_screencast",
-                "scope": "portal_grant",
-                "state": if caps.screen_cast { "grant_required" } else { "unavailable" }
+                "scope": "private_window",
+                "state": "unavailable"
             },
             "accessibility": {
                 "backend": "atspi",
