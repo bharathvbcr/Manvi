@@ -122,31 +122,35 @@ fi
 	go build -o "$scratch/bin/jarvis" ./cmd/jarvis
 )
 
-(
-	cd "$root/manvi"
-	export GOWORK="$scratch/go.work" CGO_ENABLED=0
-	export PATH="$scratch/bin:$PATH"
-	export MANVI_SMOKE_JARVIS_ROOT="$jarvis"
-	echo "check-consumers: Jarvis live MCP runtime smoke test"
-	go test -v -count=1 -run '^TestJarvisMCPRuntimeSmoke$' ./mcp
-)
+# 1a. The live checks run what Jarvis offers. The checkout is Jarvis's main as it
+# stands, and one that does not ship its MCP plugin, or cannot serve on a socket,
+# has nothing here for this tree to break; that is said rather than failed, and
+# the check starts by itself once Jarvis has it.
+if [ -f "$jarvis/plugins/jarvis/mcp.json" ]; then
+	(
+		cd "$root/manvi"
+		export GOWORK="$scratch/go.work" CGO_ENABLED=0
+		export PATH="$scratch/bin:$PATH"
+		export MANVI_SMOKE_JARVIS_ROOT="$jarvis"
+		echo "check-consumers: Jarvis live MCP runtime smoke test"
+		go test -v -count=1 -run '^TestJarvisMCPRuntimeSmoke$' ./mcp
+	)
+else
+	echo "check-consumers: this Jarvis ships no plugins/jarvis/mcp.json; the live MCP smoke test did not run"
+fi
 
 # 1b. Live dynamic proxy runtime verification: start `jarvis serve --listen`,
 # verify untrusted module refusal, then run `manvi serve --module` with the
 # authorized SHA-256 fingerprint and invoke `jarvis.catalog.list`,
 # `jarvis.doctor`, and `jarvis.inputs.get` (refused by AdmitAgent).
+check_live_proxy() {
 echo "check-consumers: live dynamic Jarvis proxy check"
-mkdir -p "$scratch/bin" "$scratch/sock"
+mkdir -p "$scratch/sock"
 chmod 700 "$scratch/sock"
 (
 	cd "$root/manvi"
 	GOWORK="$scratch/go.work" CGO_ENABLED=0 go build -o "$scratch/bin/manvi" ./cmd/manvi
 )
-(
-	cd "$jarvis"
-	GOWORK="$scratch/go.work" CGO_ENABLED=0 go build -o "$scratch/bin/jarvis" ./cmd/jarvis
-)
-
 jarvis_sock="$scratch/sock/jarvis.sock"
 "$scratch/bin/jarvis" serve --listen "$jarvis_sock" --idle-exit 2m --root "$jarvis" >"$scratch/jarvis.stdout" 2>"$scratch/jarvis.stderr" &
 jarvis_pid=$!
@@ -232,6 +236,12 @@ PY
 kill "$jarvis_pid" 2>/dev/null || true
 wait "$jarvis_pid" 2>/dev/null || true
 jarvis_pid=""
+}
+jarvis_help=$("$scratch/bin/jarvis" serve -h 2>&1 || true)
+case "$jarvis_help" in
+*-idle-exit*) check_live_proxy ;;
+*) echo "check-consumers: this Jarvis cannot serve on a socket (serve --listen); the live proxy check did not run" ;;
+esac
 
 # 2. Optional Vani consumer check hook when a Vani checkout is present.
 if [ -f "$vani/go.mod" ]; then
