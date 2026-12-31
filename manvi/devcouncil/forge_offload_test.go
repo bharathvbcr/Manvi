@@ -939,4 +939,3 @@ exit 0
 		t.Fatalf("unexpected offload output: %q", out)
 	}
 }
-
