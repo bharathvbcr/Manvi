@@ -36,6 +36,7 @@ type ForgeStatus struct {
 	Reason         string
 	FetchedAt      time.Time
 	StaleOrMissing bool
+	CachedError    bool
 	SchemaError    bool
 }
 
@@ -176,7 +177,9 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 		return st
 	}
 	if e := strings.TrimSpace(cp.Error); e != "" {
-		return forgeUnavailable(e, cp.FetchedAt, "")
+		st := forgeUnavailable(e, cp.FetchedAt, "")
+		st.CachedError = true
+		return st
 	}
 	rawStatus := strings.TrimSpace(string(cp.Status))
 	if rawStatus == "" || rawStatus == "null" {

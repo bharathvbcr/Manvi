@@ -142,14 +142,14 @@ type ManagedRunner struct {
 	// defaults to ReadCachedForgeStatus when nil; guarded by mu.
 	forgeStatus func() ForgeStatus
 	// forgeRefresher keeps ~/.cache/forge-route/status.json warm in the
-	// background when MANVI_FORGE_OFFLOAD and MANVI_FORGE_PRESSURE_ADMIT are
-	// enabled; stopped in Close; guarded by mu.
+	// background when MANVI_FORGE_OFFLOAD is enabled; stopped in Close;
+	// guarded by mu.
 	forgeRefresher *ForgeStatusRefresher
 }
 
 // StartForgeStatusRefresher starts (or replaces) the runner's opt-in
 // background Forge status cache refresher. It is a no-op if the runner is
-// closed or if Forge pressure admission is not enabled.
+// closed or if Forge offload is not enabled.
 func (r *ManagedRunner) StartForgeStatusRefresher(cfg ForgeRefresherConfig) {
 	if r == nil {
 		return
@@ -241,7 +241,7 @@ func (r *ManagedRunner) memguardAdmissionFor(op AdmissionOperation) *Error {
 		st = ReadCachedForgeStatus("", now, defaultForgeCacheMaxAge)
 	}
 	err := mg.AdmissionErrorWithForgeFor(op, st.Available, st.Reason)
-	if err != nil && refresher != nil && !st.Available && st.StaleOrMissing {
+	if err != nil && refresher != nil && !st.Available && (st.StaleOrMissing || st.CachedError) {
 		lvl, swapHot, connected := mg.PressureState()
 		if connected && lvl < memguardPressureCritical && (lvl >= memguardPressureWarning || swapHot) {
 			refresher.TriggerNow()
