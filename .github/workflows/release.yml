@@ -1,8 +1,8 @@
 # Build and publish manvi binaries for darwin and linux (amd64, arm64) and windows (amd64).
 #
 # Triggered by version tags (v*). Each matrix cell builds on a runner of its
-# own OS and links the Gusset engine (policy decisions use Go's fnmatch;
-# see DevCouncil's docs/gusset-candidates.md): Linux fully static against
+# own OS and links the Gusset engine (manvi serve asks it policy pattern
+# questions; the Windows binary uses Go's fnmatch): Linux fully static against
 # musl, darwin against libSystem. Each binary must
 # pass its own `gusset-check` (boundary parity and the I2 panic firewall)
 # before it is uploaded; see scripts/release-build.sh. The publish job then

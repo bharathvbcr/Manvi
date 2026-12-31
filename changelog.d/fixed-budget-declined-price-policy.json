@@ -1,0 +1,5 @@
+{
+  "kind": "fixed",
+  "consumers": ["jarvis", "waylode"],
+  "summary": "A price policy that declines a model refuses the request whichever authorizer settles it. With a host authorizer it was reserved at zero cost."
+}

@@ -14,7 +14,7 @@ in [TRADE_OFFS.md](docs/TRADE_OFFS.md#2-two-toolchains-because-two-invariants-ha
 
 | Requirement | Why |
 |---|---|
-| **Go 1.27** (`manvi/go.mod`: floor `go 1.27.0`, CI/release `toolchain go1.27.5`) | The execution plane. Built and tested with `CGO_ENABLED=0`, which the gate exports for you. |
+| **Go 1.27** (`manvi/go.mod`: `go 1.27.5`, the floor its gusset pin sets) | The execution plane. Built and tested with `CGO_ENABLED=0`, which the gate exports for you. |
 | **Rust, stable (`1.100.0`)** | The analysis plane. `scripts/tool-versions.env` pins `1.100.0` (with `clippy` and `rustfmt`); `crates/Cargo.toml` uses edition 2021 with resolver 3, and `native/Cargo.toml` uses edition 2024 with resolver 3. |
 | **A C compiler (`cc`)** | `dc-store` takes `rusqlite` with the `bundled` feature and compiles SQLite from source, rather than linking whatever `libsqlite3` the host ships. |
 | **`python3`** | Runs the benchmark rig's 26 suites and parses the test run's skip report inside `verify.sh`. |
@@ -141,7 +141,12 @@ goes red than after:
   `GOTOOLCHAIN=local`. For Go security patch bumps, update only `toolchain`; for
   minor upgrades, keep a `.0` floor with a newer `toolchain` patch so `go mod
   tidy` preserves both lines (`hosttelemetry/go.mod` stays minor-only `go 1.27`
-  unless it adopts patch-specific CI builds).
+  unless it adopts patch-specific CI builds). `manvi/go.mod` is the one
+  exception: a module cannot declare less than what it requires, and the pinned
+  gusset commit declares `go 1.27.5`, so `go 1.27.5` is its floor and any other
+  patch is refused. `go mod tidy` drops a `toolchain` line equal to the floor.
+  When a gusset pin with a lower floor lands, remove the entry from
+  `DEPENDENCY_FLOORS` in that script and restore the split.
 
 ---
 
@@ -195,7 +200,8 @@ cached lease is a lease that has already expired somewhere else.
 
 **MANVI links no Rust DevCouncil component crate.** It imports DevCouncil's
 pure-Go `backend/go_orchestrator` module (and macOS/Linux release binaries link
-the Gusset umbrella archive for `manvi gusset-check`), while every Rust
+the Gusset umbrella archive for the `manvi serve` host policy gates and
+`manvi gusset-check`), while every Rust
 DevCouncil component is resolved as a binary
 (`MANVI_<NAME>_BINARY` → `PATH` → a local build) and spoken to in JSON over
 stdio. That rule is what keeps the harness a single static binary on Linux that

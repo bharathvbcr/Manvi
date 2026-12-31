@@ -23,6 +23,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/gate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
+	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
@@ -2019,8 +2020,9 @@ func (s *Server) checkFile(p FileCheckParams) (policy.Decision, *Error) {
 // and a host that was told a path is refused must not be told the command that
 // writes it is fine.
 //
-// Its gates leave Matcher nil, so fnmatch decides every pattern question:
-// the one production matcher (DevCouncil's docs/gusset-candidates.md).
+// On cgo-enabled Unix builds, its gates use the linked Gusset matcher (and fail
+// closed on engine errors or poisoned handles); on !cgo or Windows builds
+// Matcher is nil and Go fnmatch decides every pattern question.
 func (s *Server) evaluateHostWrite(
 	root, path string,
 	op dc.Operation,
@@ -2030,6 +2032,17 @@ func (s *Server) evaluateHostWrite(
 	return s.judgeHostWrite(root, op, scope, func(gate policy.FileGate, task *dc.Task) policy.Decision {
 		return gate.EvaluateFileChange(path, task, op, internal)
 	})
+}
+
+// policyMatcher returns the pattern matcher for host policy gates. On
+// cgo-enabled Unix builds this is the linked Gusset engine (draining its Rust
+// log ring to diagnostics on error); on !cgo or Windows builds it is nil so
+// policy gates ask Go fnmatch.
+func (s *Server) policyMatcher() policy.Matcher {
+	if s.matcher != nil {
+		return s.matcher
+	}
+	return gussetcheck.MatcherWithLogWriter(s.diagnostics)
 }
 
 // judgeHostWrite asks judge about one write with the host's gate and scope, and
@@ -2053,6 +2066,7 @@ func (s *Server) judgeHostWrite(
 		AllowSameDir:        s.allowSameDir,
 		HardRules:           s.hardRules,
 		OrgForbiddenChanges: s.activeOrgForbiddenChanges(),
+		Matcher:             s.policyMatcher(),
 	}
 	d := judge(fileGate, task)
 	s.recordDegraded(d.Degraded)
@@ -2237,6 +2251,14 @@ func findCodeGraphArtifact(root string) (string, os.FileInfo) {
 	return "", nil
 }
 
+// CheckCommand evaluates one command through the policy.check.command gate.
+// In-process hosts (such as Jarvis) call this method so host-plane script
+// execution shares the exact Bash AST, redirect, secret-gate, and host-argv
+// rules exposed on the NDJSON serve wire.
+func (s *Server) CheckCommand(p CommandCheckParams) (policy.Decision, *Error) {
+	return s.checkCommand(p)
+}
+
 // checkCommand evaluates one command: by the ordinary rules, and then, for a
 // command the host built itself that they refuse only for its form, by the
 // table of host commands.
@@ -2261,7 +2283,7 @@ func (s *Server) checkHostCommand(p CommandCheckParams) (d policy.Decision, shap
 	if p.Root == "" {
 		return policy.Decision{}, ""
 	}
-	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
+	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root, Matcher: s.policyMatcher()}
 	judge := func(path policy.HostPath) policy.Decision {
 		if path.Role == policy.HostPathWrite {
 			return s.judgeHostWrite(p.Root, path.Op, p.Scope, func(gate policy.FileGate, task *dc.Task) policy.Decision {
@@ -2273,6 +2295,7 @@ func (s *Server) checkHostCommand(p CommandCheckParams) (d policy.Decision, shap
 			Subsystems:          s.subsystemsFor(p.Root),
 			HardRules:           s.hardRules,
 			OrgForbiddenChanges: s.activeOrgForbiddenChanges(),
+			Matcher:             s.policyMatcher(),
 		}.EvaluateHostPath(path, p.Scope.task(path.Op))
 		s.recordDegraded(verdict.Degraded)
 		return verdict
@@ -2394,7 +2417,7 @@ func commandPreconditionRefusal(p CommandCheckParams, id string) (policy.Decisio
 func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error) {
 	// Root is optional on the wire; empty keeps the fail-closed behaviour in
 	// which no absolute path is treated as this tree's own dev CLI.
-	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root}
+	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root, Matcher: s.policyMatcher()}
 
 	// If an org policy bundle with allowed_commands is active for this session,
 	// enforce it fail-closed before any host allowlist or posture demotion so a
@@ -2482,6 +2505,7 @@ func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error
 				Subsystems:          s.subsystemsFor(siblingRoot),
 				HardRules:           s.hardRules,
 				OrgForbiddenChanges: orgForbidden,
+				Matcher:             s.policyMatcher(),
 			}.EvaluateFileChange(target, nil, op, false)
 			s.recordDegraded(d.Degraded)
 			if d.Blocked() && d.Severity == policy.Hard {

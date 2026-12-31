@@ -542,7 +542,7 @@ step "Go — language floor and toolchain policy"
 if have node; then
   node --test scripts/check-go-toolchain.test.mjs || fail "Go toolchain policy unit tests failed"
   node scripts/check-go-toolchain.mjs || fail "Go module violated the language floor / toolchain policy"
-  printf '    covered: non-fixture Go modules separate the language floor (go X.Y.0) from the patch-pinned toolchain\n'
+  printf '    covered: non-fixture Go modules separate the language floor from the patch-pinned toolchain, except where a pinned dependency sets the floor\n'
 else
   notcovered 'node not on PATH — Go language floor / toolchain policy was not checked'
 fi
@@ -631,13 +631,11 @@ else
   notcovered "golangci-lint is not installed — the lint debt ratchet did not run"
 fi
 
-# manvi/go.mod separates the language floor (go 1.27.0) from the CI/release
-# toolchain pin (toolchain go1.27.5) so downstream consumers on earlier Go 1.27
-# patch releases still build under GOTOOLCHAIN=local while actions/setup-go and
-# govulncheck run on go1.27.5. The looser toolchain resolved to a release with
+# manvi/go.mod declares go 1.27.5, which its pinned gusset requires, so
+# actions/setup-go and govulncheck run on at least that. The looser toolchain resolved to a release with
 # seven reachable standard-library vulnerabilities, among them a root escape via
-# symlink in os that safefs.go calls directly through os.Root.OpenFile. The
-# patch-pinned toolchain directive is where CI and release builds say which one.
+# symlink in os that safefs.go calls directly through os.Root.OpenFile. The go
+# line, or a newer toolchain line, is where CI and release builds say which one.
 step "Go — known vulnerabilities"
 if have govulncheck; then
   in_manvi govulncheck ./... || fail "govulncheck found reachable vulnerabilities"

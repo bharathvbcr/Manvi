@@ -102,5 +102,15 @@ func ownedRecord(r Record) Record {
 	if len(r.LadderOrder) > 0 {
 		r.LadderOrder = append([]int(nil), r.LadderOrder...)
 	}
+	if r.Script != nil {
+		script := *r.Script
+		if script.EnvKeys != nil {
+			script.EnvKeys = append([]string(nil), script.EnvKeys...)
+		}
+		if script.RiskFactors != nil {
+			script.RiskFactors = append([]string(nil), script.RiskFactors...)
+		}
+		r.Script = &script
+	}
 	return r
 }

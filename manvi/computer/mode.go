@@ -119,6 +119,21 @@ func modeRefusesKind(mode SessionMode, session Session, kind string) *BrokerErro
 	return &BrokerError{Code: "background_mode_unsupported", Delivery: "not_sent", Message: fmt.Sprintf("mode %s does not permit physical input kind %q", mode, kind)}
 }
 
+// modeHoldsHostStep reports whether an http_request, exec_script or script step
+// is only planned in this mode. A dry run and a guide promise that nothing
+// happens, and a request or a program changes the world as surely as a click.
+func modeHoldsHostStep(mode SessionMode) bool { return !mode.AllowsInput() }
+
+// modeRefusesHostStep reports why mode cannot run a step that no broker serves,
+// or nil. AppleScript and browser scripts drive the person's applications, which
+// they can bring to the front, and nothing here could stop one that does.
+func modeRefusesHostStep(mode SessionMode, kind string) *BrokerError {
+	if mode == ModeBackground && (kind == "run_applescript" || kind == "run_browser_script") {
+		return &BrokerError{Code: "background_mode_unsupported", Delivery: "not_sent", Message: fmt.Sprintf("mode %s does not permit %s, which can take the foreground", mode, kind)}
+	}
+	return nil
+}
+
 // modeRefusesHumanAction applies the same rules to an action a person or an
 // assisted recovery asks for while a run is paused. Neither may post input from
 // a mode that promises none.

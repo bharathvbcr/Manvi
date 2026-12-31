@@ -61,6 +61,7 @@ type Record struct {
 	Receipt       *Receipt        `json:"receipt,omitempty"`
 	Event         *workflow.Event `json:"event,omitempty"`
 	Timing        *ActionTiming   `json:"timing,omitempty"`
+	Script        *ScriptRecord   `json:"script,omitempty"`
 	Reason        string          `json:"reason,omitempty"`
 }
 
@@ -142,9 +143,14 @@ type RunOptions struct {
 	// Session.RunID and Session.Window.PID rather than failing NewState with a
 	// generic identity error. Generated capability Invoke still receives a
 	// session the host already attached.
-	Session  Session
-	Privacy  PrivacyPolicy
-	OnRecord func(Record) error
+	Session Session
+	Privacy PrivacyPolicy
+	// OffDesktop is what http_request and exec_script may reach. Nil refuses both.
+	OffDesktop *OffDesktopPolicy
+	// ScriptRunner judges and runs run_command, run_applescript and
+	// run_browser_script. Nil refuses all three.
+	ScriptRunner *ScriptRunner
+	OnRecord     func(Record) error
 	// reduce replaces workflow.Reduce; tests set it to drive the loop with a
 	// reducer they control. Nil means workflow.Reduce.
 	reduce      func(*workflow.Program, workflow.State, workflow.Event, map[string]workflow.Value) (workflow.State, []workflow.Command, error)
@@ -173,7 +179,13 @@ type Run struct {
 }
 
 func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
-	if opts.Program == nil || opts.Desktop == nil {
+	if opts.Program == nil {
+		return nil, errors.New("program required")
+	}
+	if tiers := opts.Program.TierNames(); len(tiers) > 0 && len(opts.Program.Capability().Steps) == 0 {
+		return nil, fmt.Errorf("program has only execution tiers (%s); choose one with SelectTier", strings.Join(tiers, ", "))
+	}
+	if opts.Desktop == nil && opts.Program.HasUISteps() {
 		return nil, errors.New("program and desktop required")
 	}
 	mode, err := NormalizeSessionMode(opts.Mode)
@@ -181,7 +193,7 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 		return nil, err
 	}
 	opts.Mode = mode
-	if opts.Session.ID != "" && opts.Session.Mode != "" {
+	if opts.Session.Mode != "" {
 		sessionMode, err := NormalizeSessionMode(opts.Session.Mode)
 		if err != nil {
 			return nil, err
@@ -195,8 +207,21 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 	if err := opts.Program.ValidateInputs(opts.Inputs); err != nil {
 		return nil, err
 	}
-	if err := attachNativeSession(ctx, &opts); err != nil {
-		return nil, err
+	if opts.Desktop != nil {
+		if err := attachNativeSession(ctx, &opts); err != nil {
+			return nil, err
+		}
+	} else {
+		if opts.Session.RunID == "" {
+			return nil, errors.New("headless run requires run identity")
+		}
+		if opts.Session.ID == "" {
+			opts.Session.ID = opts.Session.RunID + ":headless"
+		}
+		if opts.Session.Epoch == 0 {
+			opts.Session.Epoch = 1
+		}
+		opts.Desktop = headlessDesktop{}
 	}
 	initial, err := workflow.NewState(opts.Program, opts.Session.RunID, opts.Session.ID, opts.Session.Epoch)
 	if err != nil {
@@ -656,7 +681,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				cancel()
 			}
 		}
-		if executionErr != nil || s.Phase != workflow.Completed {
+		if (executionErr != nil || s.Phase != workflow.Completed) && !isHeadless(opts.Desktop) {
 			fenceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			updated, fenceErr := opts.Desktop.Control(fenceCtx, session, "pause")
 			cancel()
@@ -784,7 +809,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			executionErr = errors.New("execution attempted overlapping native requests")
 			return
 		}
-		if command.Kind == "act" || ((command.Kind == "observe" || command.Kind == "resolve") && (command.Step.Kind == "extract" || command.Step.Kind == "assert" || command.Step.Kind == "branch" || command.Step.Kind == "wait")) {
+		if command.Kind == "act" || command.Kind == "check_script" || command.Kind == "run_script" || ((command.Kind == "observe" || command.Kind == "resolve") && (command.Step.Kind == "extract" || command.Step.Kind == "assert" || command.Step.Kind == "branch" || command.Step.Kind == "wait")) {
 			actor := "automation"
 			if command.RecoveryID != "" {
 				actor = "recovery"
@@ -795,7 +820,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			}
 		}
 		pending = true
-		inputPending = command.Kind == "act"
+		inputPending = command.Kind == "act" || command.Kind == "run_script"
 		if inputPending || command.Refocus {
 			// An act outdates every earlier capture; a refocus activates the window
 			// before it captures. Either way the next frame is the first one taken
@@ -803,7 +828,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			keeper.screenChanged()
 		}
 		retained := keeper.kept
-		workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
+		workCtx, cancel := context.WithTimeout(ctx, workTimeout(opts, command))
 		cancelWork = cancel
 		capturedSession := session
 		outputs := ownedState(s).Outputs
@@ -1084,6 +1109,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					r.setController(ControllerHuman)
 				}
 			case "resume", "handback", "refresh", "focus":
+				if control.Kind == "refresh" && isHeadless(opts.Desktop) {
+					if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: "this run has no desktop to refresh"}); err != nil {
+						executionErr = err
+					}
+					continue
+				}
 				if control.Kind == "focus" {
 					if !opts.Mode.RequiresForeground() {
 						if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: fmt.Sprintf("mode %s never focuses the target window", opts.Mode)}); err != nil {
@@ -1111,6 +1142,25 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 						}
 						continue
 					}
+				}
+				if isHeadless(opts.Desktop) {
+					// Nothing to capture first: the step starts over at its own gate.
+					updated, err := opts.Desktop.Resume(ctx, session, "")
+					if err != nil {
+						executionErr = err
+						continue
+					}
+					session = updated
+					commands, err := apply(workflow.Event{Kind: "resume", NextEpoch: updated.Epoch})
+					if err != nil {
+						executionErr = err
+						continue
+					}
+					r.finishIntervention(InterventionReturned)
+					for _, cmd := range commands {
+						launch(cmd)
+					}
+					continue
 				}
 				pending = true
 				workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
@@ -1148,6 +1198,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			case "human_act", "assisted_action":
 				if s.Phase != workflow.Paused || pending {
 					if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: "human action requires idle paused run"}); err != nil {
+						executionErr = err
+					}
+					continue
+				}
+				if isHeadless(opts.Desktop) {
+					if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: "this run has no desktop to act on"}); err != nil {
 						executionErr = err
 					}
 					continue
@@ -1587,6 +1643,12 @@ func observedValue(opts RunOptions, outputs map[string]workflow.Value, command w
 }
 
 func perform(ctx context.Context, opts RunOptions, session Session, outputs map[string]workflow.Value, command workflow.Command, reviewed [32]byte, kept *retainedObservation) workResult {
+	if command.Kind == "check_script" {
+		return performCheckScript(ctx, opts, session, command)
+	}
+	if command.Kind == "run_script" {
+		return performRunScript(ctx, opts, session, command)
+	}
 	if command.Kind == "resolve" {
 		return performResolve(ctx, opts, session, outputs, command, kept)
 	}
@@ -1602,6 +1664,9 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		}
 	}
 	if command.Kind == "act" {
+		if workflow.IsOffDesktopStepKind(command.Step.Kind) {
+			return executeOffDesktopStep(ctx, opts, session, outputs, command)
+		}
 		a := Action{ActionID: command.ActionID, ObservationID: command.ObservationID, TargetID: command.TargetID, Kind: command.Step.Kind, Effect: command.Step.Effect}
 		if command.RecoveryID != "" {
 			a.RecoveryScope = fmt.Sprintf("%s:%d", command.RecoveryID, command.RecoveryCount)
@@ -1933,6 +1998,124 @@ func actionIsSensitive(opts RunOptions, command workflow.Command, target *Node) 
 		}
 	}
 	return false
+}
+
+func performCheckScript(ctx context.Context, opts RunOptions, session Session, command workflow.Command) workResult {
+	r := workResult{epoch: session.Epoch, command: command}
+	rule, reason := "", ""
+	if opts.ScriptRunner == nil {
+		rule, reason = "script_runner.unconfigured", "host-plane script runner is not configured"
+	} else if refused := modeRefusesHostStep(opts.Mode, command.Step.Kind); refused != nil {
+		rule, reason = "mode."+refused.Code, refused.Message
+	}
+	if rule != "" {
+		rec := ScriptRecord{
+			Kind:           command.Step.Kind,
+			Effect:         command.Step.Effect,
+			Root:           command.Step.Root,
+			Origin:         command.Step.Origin,
+			Decision:       string(SafetyDeny),
+			PolicyRule:     rule,
+			PolicySeverity: "hard",
+			Reason:         reason,
+		}
+		if err := opts.OnRecord(Record{Kind: "script_decision", Stage: "check_script", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Script: &rec, Reason: rec.Reason}); err != nil {
+			r.err = err
+			return r
+		}
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: rec.Reason}
+		return r
+	}
+	decision, rec := opts.ScriptRunner.Check(ctx, command.Step, opts.Privacy)
+	if err := opts.OnRecord(Record{Kind: "script_decision", Stage: "check_script", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Script: &rec, Reason: rec.Reason}); err != nil {
+		r.err = err
+		return r
+	}
+	switch decision {
+	case SafetyDeny:
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: rec.Reason}
+	case SafetyConfirm:
+		r.event = workflow.Event{
+			Kind:        "script_checked",
+			ActionID:    command.ActionID,
+			Delivery:    "needs_approval",
+			Observation: workflow.Observation{ID: rec.DecisionID, Complete: true, Actionable: true, Reason: rec.Reason},
+			Reason:      rec.Reason,
+		}
+	case SafetyAllow:
+		r.event = workflow.Event{
+			Kind:        "script_checked",
+			ActionID:    command.ActionID,
+			Delivery:    "allow",
+			Observation: workflow.Observation{ID: rec.DecisionID, Complete: true, Actionable: true},
+		}
+	default:
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: "unrecognized safety gate decision"}
+	}
+	return r
+}
+
+func performRunScript(ctx context.Context, opts RunOptions, session Session, command workflow.Command) workResult {
+	r := workResult{epoch: session.Epoch, command: command}
+	if opts.ScriptRunner == nil {
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: "host-plane script runner is not configured"}
+		return r
+	}
+	if refused := modeRefusesHostStep(opts.Mode, command.Step.Kind); refused != nil {
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: refused.Message}
+		return r
+	}
+	if modeHoldsHostStep(opts.Mode) {
+		// check_script has judged it already; that is all a preview does.
+		return planHostStep(opts, session, command)
+	}
+	rec, err := opts.ScriptRunner.Execute(ctx, command.Step, opts.Privacy)
+	if recordErr := opts.OnRecord(Record{Kind: "script_result", Stage: "run_script", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Script: &rec, Reason: rec.Reason}); recordErr != nil {
+		// The journal is what failed, not the script. A run that cannot write
+		// down what it did must not report that it did nothing.
+		if rec.Executed {
+			r.receipt = &Receipt{ActionID: command.ActionID, Delivery: "unknown"}
+		}
+		r.err = recordErr
+		return r
+	}
+	if err != nil {
+		if rec.Decision == string(SafetyDeny) {
+			r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: rec.Reason}
+			return r
+		}
+		r.event = workflow.Event{Kind: "script_failed", ActionID: command.ActionID, Delivery: failedDelivery(command.Step, rec.Executed), FailureCode: string(workflow.FailureScriptFailed), Reason: rec.Reason}
+		if rec.Executed {
+			took := uint64(max(rec.DurationMillis, 0))
+			r.event.Timings = &workflow.EventTimings{DispatchMillis: &took}
+		}
+		return r
+	}
+	// The script's own duration, without the second policy check Execute makes.
+	took := uint64(max(rec.DurationMillis, 0))
+	timings := &workflow.EventTimings{DispatchMillis: &took}
+	value := workflow.Value{}
+	if command.Step.Output != "" {
+		if rec.StdoutTruncated {
+			r.event = workflow.Event{Kind: "script_failed", ActionID: command.ActionID, Delivery: failedDelivery(command.Step, true), Timings: timings, FailureCode: string(workflow.FailureScriptFailed), Reason: "script output exceeds the size limit, so the step's output would be a part of it"}
+			return r
+		}
+		// The final line ending belongs to the program's printing, not to the
+		// value it printed; a shell's $(...) drops it for the same reason.
+		value = workflow.Value{Type: "string", Text: strings.TrimRight(rec.Stdout, "\r\n")}
+	}
+	r.event = workflow.Event{
+		Kind:     "script_completed",
+		Timings:  timings,
+		ActionID: command.ActionID,
+		Delivery: "sent",
+		Observation: workflow.Observation{
+			ID:       command.ActionID + ":result",
+			Complete: true,
+			Value:    value,
+		},
+	}
+	return r
 }
 
 func ParseValue(text, typ, currency string) (workflow.Value, error) {

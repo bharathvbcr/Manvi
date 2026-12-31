@@ -118,9 +118,49 @@ type Provider struct {
 	Inner      llm.Provider
 	Ledger     *Ledger
 	Authorizer Authorizer
+	// PricePolicy optionally overrides Inner.PriceOf (and any PricePolicy
+	// attached to Ledger/Authorizer) when reserving and settling attempts.
+	PricePolicy PricePolicy
 	// TaskID optionally attributes settled turns to a task identifier when the
 	// request context does not supply one via WithTaskID.
 	TaskID string
+}
+
+type pricePolicyProvider interface {
+	PricePolicy() PricePolicy
+}
+
+func (p *Provider) pricePolicy() PricePolicy {
+	if p == nil {
+		return nil
+	}
+	if p.PricePolicy != nil {
+		return p.PricePolicy
+	}
+	if p.Ledger != nil {
+		if policy := p.Ledger.PricePolicy(); policy != nil {
+			return policy
+		}
+	}
+	if pp, ok := p.Authorizer.(pricePolicyProvider); ok {
+		if policy := pp.PricePolicy(); policy != nil {
+			return policy
+		}
+	}
+	return nil
+}
+
+func (p *Provider) priceOf(model string) (Prices, bool, bool) {
+	if policy := p.pricePolicy(); policy != nil {
+		pr, ok := policy.PriceOf(model)
+		return pr, ok, true
+	}
+	pricer, ok := p.Inner.(Pricer)
+	if !ok {
+		return Prices{}, false, false
+	}
+	pr, found := pricer.PriceOf(model)
+	return pr, found, true
 }
 
 func (p *Provider) authorizer() Authorizer {
@@ -356,14 +396,17 @@ func (p *Provider) limits(req llm.Request) (requestLimits, error) {
 
 	var prices Prices
 	var hasPrices bool
-	if pricer, ok := p.Inner.(Pricer); ok {
-		if pr, found := pricer.PriceOf(req.Model); found {
-			prices = pr
-			hasPrices = true
-		} else if p.Authorizer == nil {
+	if pr, found, hasSource := p.priceOf(req.Model); found {
+		prices = pr
+		hasPrices = true
+	} else if p.pricePolicy() != nil {
+		// Whoever settles the attempts, a policy that declines a model is a
+		// refusal. Without this a host authorizer was asked to reserve zero.
+		return requestLimits{}, fmt.Errorf("budget: no price for %s model %q under configured price policy; it cannot be metered", p.Inner.Name(), req.Model)
+	} else if p.Authorizer == nil {
+		if hasSource {
 			return requestLimits{}, fmt.Errorf("budget: no price for %s model %q; it cannot be metered", p.Inner.Name(), req.Model)
 		}
-	} else if p.Authorizer == nil {
 		return requestLimits{}, fmt.Errorf("budget: provider %s publishes no prices", p.Inner.Name())
 	}
 
@@ -424,14 +467,11 @@ func (p *Provider) Estimate(req llm.Request) (int64, error) {
 	return limits.reserve(len(body))
 }
 
-// PriceOf forwards the inner provider's price table, so metering a provider
-// never hides what its usage costs from anything pricing it afterwards.
+// PriceOf returns the effective price table for model, honouring any
+// configured PricePolicy ahead of the inner provider's published table.
 func (p *Provider) PriceOf(model string) (Prices, bool) {
-	pricer, ok := p.Inner.(Pricer)
-	if !ok {
-		return Prices{}, false
-	}
-	return pricer.PriceOf(model)
+	pr, found, _ := p.priceOf(model)
+	return pr, found
 }
 
 type budgetStream struct {

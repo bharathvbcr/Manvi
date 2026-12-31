@@ -144,6 +144,9 @@ under **Unreleased** in the same commit as the code.
 - [waylode, jarvis, cli, serve] The DevCouncil pin moves to `14a8fe710f90`: a DevMap store now refuses readers older than schema 48, and DevMap resolution is at epoch 51. The command gate asks for approval of `gh pr ready` as it does for `gh pr merge`. While a worktree record of the repository cannot be read, a helper program is taken only from a place the user cannot change. Its `devmap` no longer keeps wrong call edges, or loses right ones, after some small edits, and no longer links a Go import of an outside package to a folder of the same name.
   - Migration: Reinstall `devmap` and the other DevCouncil tools from the pinned commit, then rebuild each repository index with `devmap build --manifest`.
   - Migration: If helper programs are refused because the repository's worktrees could not be read, restore the record or run `git worktree repair`.
+- [waylode, jarvis, serve] The gusset pin moves to 50b345ae, which declares `go 1.27.5`, so `manvi/go.mod` declares `go 1.27.5` too. In macOS and Linux release binaries the `manvi serve` host policy gates now ask the linked Gusset engine each pattern question, and deny with `path.engine_unavailable` or `command.engine_unavailable` when it cannot answer. The command-line gate, Windows and `CGO_ENABLED=0` builds ask Go's `fnmatch` as before.
+  - Migration: Declare `go 1.27.5` or newer in a module that requires `github.com/bharathvbcr/Manvi/manvi`.
+  - Migration: Build the Gusset umbrella archive from a DevCouncil checkout whose `rust/gusset-engine/Cargo.lock` records gusset 50b345ae.
 - [waylode, serve] `work.review.pr` results gain two optional fields, `budget.cache_read_tokens` and `budget.cache_write_tokens`. Both are absent when zero.
   - Migration: No action is needed to keep working: a host that ignores unknown fields reads the result as before. Regenerate types from `contracts/serve.ops.schema.json` to show prompt cache use.
 
@@ -207,6 +210,10 @@ under **Unreleased** in the same commit as the code.
 - [jarvis] `computer.RunOptions` takes `Hints` (locator order, extra locators, learned read-only recoveries and a startup wait, all within the compiled policy) and `ReadOnlyAllowlist` for assisted recovery. Selectors can name a `native_path` or another `backend`, and visual anchors can opt into bounded scale, color and similarity tolerance. (#992)
 - [jarvis] The desktop broker can send only the changed part of a frame (`screen.delta`), reads the state of the target back after an action (`Receipt.Readback`, never for secure or sensitive values), and accepts `key_chord` steps with one key and modifiers. (981, 993, 1033)
 - [waylode, serve] `manvi serve` now enforces telemetry schema version validation on `state.json` (`readHostStateSnapshot`) and Forge `status.json` (`ReadCachedForgeStatus`), failing loudly on unsupported future schema versions instead of silently falling back, and ships pinned golden coherence replay fixtures and `scripts/coherence-replay-ci.sh`.
+- [jarvis] Workflow `schema_version` 2 adds execution tiers and five step kinds that are not UI actions: `http_request` and `exec_script`, bounded by the host's `OffDesktopPolicy`, and `run_command`, `run_applescript` and `run_browser_script`, judged by the host's `ScriptRunner`. An overlay of schema_version 2 can narrow the script policy. A change effect always waits for a person's approval, and a change that was dispatched and did not succeed ends as `unknown`, never as `failed`. Schema version 1 artifacts are read as before and cannot use any of this.
+  - Migration: Set `schema_version` to 2 in a capability that uses a new step kind.
+  - Migration: Put an AppleScript or browser script in `script_text`; `script` is exec_script's program and arguments.
+  - Migration: Give run_command `argv`. A `command` beside it has to spell the same words, and a `command` alone cannot use shell syntax.
 
 ### Changed
 
@@ -404,6 +411,7 @@ under **Unreleased** in the same commit as the code.
 - [cli] `check-parity-matrix.mjs --sync-manifests` matches the benchmark's names `manvi-cli`, `claude` and `codex` to the matrix's tools. Results under those names were dropped without a message, which could leave an older Manvi result beside newer ones for other agents.
 - [waylode, serve] On Windows, a defect that dereferences nil while `manvi serve` handles a request is far less likely to end the whole server instead of being answered with `E_INTERNAL`. Windows reports such a fault on the request's own small stack, which could overflow.
 - [waylode, jarvis, cli] Fixed the Windows desktop broker: it compiles again with the current `windows` crate, and an element with no child or no next sibling is no longer treated as a failure while reading an accessibility tree. (#935)
+- [waylode, jarvis] A price policy that declines a model refuses the request whichever authorizer settles it. With a host authorizer it was reserved at zero cost.
 - [waylode, cli, serve] The Linux desktop broker (`native/`) moves to `zbus` 5.19.2 and `zvariant` 5.15.2, which fix RUSTSEC-2026-0724, RUSTSEC-2026-0740 and RUSTSEC-2026-0741: a D-Bus message from another program on the same machine could cut the broker off from D-Bus or use up its memory. `cargo audit` has no exceptions any more.
 
 ---

@@ -10,6 +10,11 @@
  * separate patch-pinned `toolchain` directive (e.g. `toolchain go1.27.5`) so
  * `actions/setup-go` and `go mod tidy` preserve both lines.
  *
+ * A module cannot declare less than the modules it requires. One whose pinned
+ * dependency patch-pins its own floor is listed in DEPENDENCY_FLOORS with that
+ * exact version: it must declare it, and nothing newer. Its `toolchain` line is
+ * optional, because `go mod tidy` drops one equal to the floor.
+ *
  * Fixture modules under `bench/` are exempt. `hosttelemetry/go.mod` declares a
  * minor-only `go 1.27` floor and does not require a `toolchain` line unless it
  * adopts patch-specific CI builds (though any `toolchain` line it adds is still
@@ -24,6 +29,11 @@ import { fileURLToPath } from "node:url";
 export const DEFAULT_REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const DEFAULT_EXEMPT_PREFIXES = ["bench/"];
 export const DEFAULT_OPTIONAL_TOOLCHAIN_MODULES = new Set(["hosttelemetry/go.mod"]);
+
+/** Modules whose floor a dependency sets: the exact version, and who sets it. */
+export const DEPENDENCY_FLOORS = new Map([
+  ["manvi/go.mod", { go: "1.27.5", requiredBy: "github.com/bharathvbcr/gusset" }],
+]);
 
 const SKIP_DIRS = new Set([".git", "node_modules", "target", ".devmap", ".worktrees"]);
 const GO_VERSION_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?$/;
@@ -107,10 +117,11 @@ function requiresToolchain(ver) {
  * Validates the `go` and `toolchain` directives of a single go.mod file.
  * @param {string} content
  * @param {string} relPath
- * @param {{ optionalToolchainModules?: Set<string> }} [options]
+ * @param {{ optionalToolchainModules?: Set<string>, dependencyFloors?: Map<string, { go: string, requiredBy: string }> }} [options]
  * @returns {string[]}
  */
 export function checkGoModContent(content, relPath, options = {}) {
+  const dependencyFloor = (options.dependencyFloors ?? DEPENDENCY_FLOORS).get(relPath);
   const optionalToolchainModules =
     options.optionalToolchainModules ?? DEFAULT_OPTIONAL_TOOLCHAIN_MODULES;
   const errors = [];
@@ -127,14 +138,27 @@ export function checkGoModContent(content, relPath, options = {}) {
     return errors;
   }
 
-  if (goVer.hasPatch && goVer.patch > 0) {
+  if (dependencyFloor) {
+    if (goDirective !== dependencyFloor.go) {
+      errors.push(
+        `${relPath}: 'go ${goDirective}' must be 'go ${dependencyFloor.go}', the floor the pinned ` +
+          `${dependencyFloor.requiredBy} sets; if that pin moved, update DEPENDENCY_FLOORS`,
+      );
+    }
+    if (!content.includes(dependencyFloor.requiredBy)) {
+      errors.push(
+        `${relPath}: no longer requires ${dependencyFloor.requiredBy}; remove its DEPENDENCY_FLOORS entry`,
+      );
+    }
+  } else if (goVer.hasPatch && goVer.patch > 0) {
     errors.push(
       `${relPath}: 'go ${goDirective}' must not patch-pin the language floor; ` +
         `use 'go ${goVer.major}.${goVer.minor}.0' with 'toolchain go${goDirective}'`,
     );
   }
 
-  const needsToolchain = requiresToolchain(goVer) && !optionalToolchainModules.has(relPath);
+  const needsToolchain =
+    requiresToolchain(goVer) && !dependencyFloor && !optionalToolchainModules.has(relPath);
   if (!toolchainDirective) {
     if (needsToolchain) {
       errors.push(
