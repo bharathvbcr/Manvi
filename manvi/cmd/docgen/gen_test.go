@@ -32,8 +32,8 @@ allowed_nocgo="^(${allowed_base})(/|$)"
 allowed_cgo="^(${allowed_base}|github\.com/bharathvbcr/gusset)(/|$)"
 `
 	sampleGateGo        = "// The gate's Matcher stays nil: fnmatch decides every pattern question\n"
-	sampleGussetCheckGo = "// No policy gate asks the engine: fnmatch is the one\n"
-	sampleGussetTestGo  = "func TestPolicyChecksDoNotUseTheEngine(t *testing.T) {}\n"
+	sampleGussetCheckGo = "// Every other policy gate always uses\n// fnmatch.\n"
+	sampleGussetTestGo  = "func TestEvaluateHostWriteUsesGussetMatcher(t *testing.T) {}\n"
 )
 
 func setupFixtureRepo(t *testing.T, goMod, verifySh string) string {

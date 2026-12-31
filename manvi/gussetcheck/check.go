@@ -5,9 +5,10 @@
 // diagnostic engine is reported as a failure, not treated as a match.
 //
 // Release binaries link the archive (scripts/release-build.sh) for `manvi
-// gusset-check` and production Unix policy gates; a CGO_ENABLED=0 build has no
-// engine, returns ErrNotLinked from SelfTest, and returns nil from Matcher so
-// policy gates fall back to Go fnmatch.
+// gusset-check` and for the host policy gates of `manvi serve`; a CGO_ENABLED=0
+// build has no engine, returns ErrNotLinked from SelfTest, and returns nil from
+// Matcher so those gates use Go fnmatch. Every other policy gate always uses
+// fnmatch.
 package gussetcheck
 
 import (

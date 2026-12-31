@@ -53,7 +53,7 @@ var (
 		"github.com/awnumar/memguard":                               "Seals credentials at rest (brings `memcall`, `x/crypto`, and `x/sys`)",
 		"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator": "Pinned DevCouncil Go packages (`policy`, `gate`, `grants`, `flags`, `fnmatch`, `dc/*`)",
 		"github.com/bharathvbcr/Manvi/hosttelemetry":                "This repository's own host telemetry module (`hosttelemetry/`): memory, swap and load snapshots for admission gating in `manvi/serve` and `manvi/devcouncil`",
-		"github.com/bharathvbcr/gusset":                             "Gusset umbrella archive cgo seam linked on macOS/Linux for `manvi gusset-check` (not used for policy matching)",
+		"github.com/bharathvbcr/gusset":                             "Gusset umbrella archive cgo seam linked on macOS/Linux for `manvi gusset-check` and `manvi serve`'s host policy gates",
 		"github.com/quasilyte/go-ruleguard/dsl":                     "Lint-only custom ruleguard DSL excluded from every build by the `ruleguard` tag",
 		"golang.org/x/sys":                                          "OS and syscall helpers (also used by `memguard`)",
 		"mvdan.cc/sh/v3":                                            "POSIX/Bash shell AST parser for hard command policy guards (`manvi/serve/policy.go`)",
@@ -253,13 +253,13 @@ func verifyPolicyMetadata(gateSrc, gussetCheckSrc, gussetTestSrc string) (string
 	if !strings.Contains(gateSrc, "fnmatch decides every pattern question") {
 		return "", "", fmt.Errorf("manvi/cmd/manvi/gate.go: expected fnmatch policy-matcher statement not found")
 	}
-	if !strings.Contains(gussetCheckSrc, "No policy gate asks the engine: fnmatch is the one") {
+	if !strings.Contains(gussetCheckSrc, "Every other policy gate always uses") {
 		return "", "", fmt.Errorf("manvi/gussetcheck/check.go: expected gussetcheck policy statement not found")
 	}
-	if !strings.Contains(gussetTestSrc, "func TestPolicyChecksDoNotUseTheEngine") {
-		return "", "", fmt.Errorf("manvi/serve/gusset_policy_test.go: expected TestPolicyChecksDoNotUseTheEngine not found")
+	if !strings.Contains(gussetTestSrc, "func TestEvaluateHostWriteUsesGussetMatcher") {
+		return "", "", fmt.Errorf("manvi/serve/gusset_policy_test.go: expected TestEvaluateHostWriteUsesGussetMatcher not found")
 	}
-	return "Go `fnmatch`", "linked on macOS/Linux for `manvi gusset-check`", nil
+	return "Go `fnmatch`, or the linked Gusset engine in `manvi serve`", "linked on macOS/Linux for `manvi gusset-check` and `manvi serve`'s host policy gates", nil
 }
 
 func syncDocs(rootFS *os.Root, facts repoFacts, fix bool) ([]docChange, error) {
@@ -360,7 +360,7 @@ func renderBlock(blockID string, facts repoFacts) (string, error) {
 }
 
 func renderReadmeGussetApproach(_ repoFacts) string {
-	return "The Rust components never link — with one exception: macOS and Linux release binaries link the Gusset umbrella archive (statically via musl on Linux) for the `manvi gusset-check` boundary self-test, while Windows and `CGO_ENABLED=0` builds omit the archive and return `ErrNotLinked` from `gusset-check`. Policy pattern matching itself runs in Go's `fnmatch` on every platform (cgo and `CGO_ENABLED=0` alike; no policy gate calls the Gusset engine)."
+	return "The Rust components never link — with one exception: macOS and Linux release binaries link the Gusset umbrella archive (statically via musl on Linux) for the `manvi gusset-check` boundary self-test, while Windows and `CGO_ENABLED=0` builds omit the archive and return `ErrNotLinked` from `gusset-check`. Policy pattern matching runs in Go's `fnmatch`, with one exception: where the archive is linked, the host policy gates of `manvi serve` ask the Gusset engine, and refuse when it fails."
 }
 
 func renderReadmeGoDeps(facts repoFacts) string {
@@ -395,12 +395,12 @@ func renderArchitectureGoDeps(facts repoFacts) string {
 	for _, d := range facts.DirectDeps {
 		fmt.Fprintf(&b, "| `%s` | `%s` | %s |\n", d.Module, d.Scope, d.Role)
 	}
-	b.WriteString("\n**Policy matching & Gusset linking:** Go's `fnmatch` (`DevCouncil/backend/go_orchestrator/fnmatch`) decides every policy pattern question on every platform (both `CGO_ENABLED=0` and `cgo` builds). macOS and Linux release binaries additionally link the Gusset umbrella archive for `manvi gusset-check`; Windows and `CGO_ENABLED=0` builds omit the archive and return `ErrNotLinked` from `gusset-check`. Everything else in the Go plane uses the standard library.")
+	b.WriteString("\n**Policy matching & Gusset linking:** Go's `fnmatch` (`DevCouncil/backend/go_orchestrator/fnmatch`) decides every policy pattern question, except those of `manvi serve`'s host policy gates in a build that links the Gusset umbrella archive. macOS and Linux release binaries link it, for those gates and for `manvi gusset-check`. An engine that panics, is poisoned or does not answer makes the gate refuse; it never falls back to a permit. Both matchers must agree, which `manvi/serve/gusset_policy_test.go` checks. Windows and `CGO_ENABLED=0` builds omit the archive and return `ErrNotLinked` from `gusset-check`. Everything else in the Go plane uses the standard library.")
 	return b.String()
 }
 
 func renderVisualGuideGussetCallout(_ repoFacts) string {
-	return `<strong>The one linked archive (and where policy matching runs).</strong> Go's <code>fnmatch</code> answers every policy pattern question on every platform (secret paths, protected paths, planned-file globs, command allowlists) — both in cgo release binaries and in <code>CGO_ENABLED=0</code> builds, and no policy gate calls the Gusset engine. macOS and Linux release binaries link the <strong>Gusset</strong> umbrella archive (statically via musl on Linux) for the <code>manvi gusset-check</code> boundary and panic-firewall self-test; Windows and <code>CGO_ENABLED=0</code> builds omit the archive and return <code>ErrNotLinked</code> from <code>manvi gusset-check</code>.`
+	return `<strong>The one linked archive (and where policy matching runs).</strong> Go's <code>fnmatch</code> answers policy pattern questions (secret paths, protected paths, planned-file globs, command allowlists), except that where the archive is linked the host policy gates of <code>manvi serve</code> ask the Gusset engine and refuse when it fails. macOS and Linux release binaries link the <strong>Gusset</strong> umbrella archive (statically via musl on Linux) for the <code>manvi gusset-check</code> boundary and panic-firewall self-test; Windows and <code>CGO_ENABLED=0</code> builds omit the archive and return <code>ErrNotLinked</code> from <code>manvi gusset-check</code>.`
 }
 
 func renderVisualGuideGoDeps(facts repoFacts) string {
