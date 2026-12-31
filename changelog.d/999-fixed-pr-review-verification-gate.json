@@ -1,0 +1,9 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Pull request review checks run in a private copy of the checkout with writable caches, keep the end of long output where the failing test is named, and report a check that could not start as not run instead of failed. `manvi serve --allow-verification-exec` opts in to running affected tests and required checks; without it, auto-fix with affected tests is refused before a model is asked.",
+  "pr": 999
+}

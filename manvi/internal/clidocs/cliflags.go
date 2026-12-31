@@ -238,6 +238,20 @@ var (
 		Value:       "/abs/module.json",
 		Description: "load a trust-fingerprinted external Unix-socket serve.Module declaration (repeatable)",
 	}
+	ServeFlagApprovalPublicKey = CLIFlagSpec{
+		Name:        "approval-public-key",
+		Value:       "BASE64_OR_HEX",
+		Description: "trusted Ed25519 public key (base64 or hex) for verifying single-use PR write approval tickets (repeatable)",
+	}
+	ServeFlagApprovalNonceLedger = CLIFlagSpec{
+		Name:        "approval-nonce-ledger",
+		Value:       "PATH",
+		Description: "absolute path of the file that records used approval tickets, so none works twice, even after a restart (default: $MANVI_STATE_DIR/approval-nonces.json when that directory is absolute; one of the two is required with --approval-public-key)",
+	}
+	ServeFlagAllowVerificationExec = CLIFlagSpec{
+		Name:        "allow-verification-exec",
+		Description: "opt in to executing sandboxed affected tests and required repository checks during work.review.pr (default off)",
+	}
 	ServeFlags = []CLIFlagSpec{
 		ServeFlagPosture,
 		ServeFlagWorkbenchDB,
@@ -248,6 +262,9 @@ var (
 		ServeFlagIdleExit,
 		ServeFlagSchedules,
 		ServeFlagModule,
+		ServeFlagApprovalPublicKey,
+		ServeFlagApprovalNonceLedger,
+		ServeFlagAllowVerificationExec,
 	}
 
 	ACPFlagStdio = CLIFlagSpec{

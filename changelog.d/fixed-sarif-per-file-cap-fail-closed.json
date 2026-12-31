@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "PR review SARIF ingestion now enforces the 5,000-result cap independently per input file after filtering ignored and suppressed results, preventing noisy files from starving later security files and failing closed with sarif_results_truncated when any actionable result is dropped."
+}

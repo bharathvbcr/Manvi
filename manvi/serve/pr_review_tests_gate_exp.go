@@ -21,7 +21,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/testplan"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/Manvi/manvi/gitversion"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -46,20 +48,38 @@ func affectedTestsGateOn() bool { return os.Getenv(affectedTestsGateEnv) == "1" 
 // affectedTestsGateScratch is inside the sandbox's own /tmp, never the host's.
 const affectedTestsGateScratch = "/tmp/manvi-affected-tests"
 
-// affectedTestsGateBuildEnv points build tools at the sandbox's private
-// temporary directory. The checkout and the user's caches stay read-only.
-func affectedTestsGateBuildEnv() []string {
+// affectedTestsGateBuildEnv points build tools at writable sandbox paths. When
+// checkoutDir is non-empty, CARGO_TARGET_DIR stays inside the private in-memory
+// checkout copy so workspace tests that invoke cargo from target/ remain under
+// the workspace root. Host paths and caches stay read-only.
+func affectedTestsGateBuildEnv(checkoutDir string) []string {
+	targetDir := affectedTestsGateScratch + "/target"
+	if strings.TrimSpace(checkoutDir) != "" {
+		targetDir = filepath.Join(checkoutDir, "target")
+	}
+	return verifyBuildEnv(affectedTestsGateScratch, "/tmp", targetDir)
+}
+
+// hostVerifyBuildEnv is the same for a containment backend that has no private
+// /tmp of its own. dir is this run's own directory: a fixed path in the host's
+// temporary directory would let one pull request's tests, or another user, put
+// build results where the next run reads them, and Windows has no /tmp.
+func hostVerifyBuildEnv(dir string) []string {
+	return verifyBuildEnv(dir, dir, filepath.Join(dir, "target"))
+}
+
+func verifyBuildEnv(scratch, tmp, cargoTarget string) []string {
 	name := "manvi"
 	if u, err := user.Current(); err == nil && u.Username != "" {
 		name = u.Username
 	}
 	return []string{
 		"USER=" + name, // HOME already says as much, and tests ask for it
-		"XDG_RUNTIME_DIR=" + affectedTestsGateScratch + "/run",
-		"GOCACHE=" + affectedTestsGateScratch + "/go-build",
-		"CARGO_TARGET_DIR=" + affectedTestsGateScratch + "/target",
+		"XDG_RUNTIME_DIR=" + scratch + "/run",
+		"GOCACHE=" + scratch + "/go-build",
+		"CARGO_TARGET_DIR=" + cargoTarget,
 		"CARGO_INCREMENTAL=0",
-		"TMPDIR=/tmp", "TMP=/tmp", "TEMP=/tmp", // the host's may not be writable here
+		"TMPDIR=" + tmp, "TMP=" + tmp, "TEMP=" + tmp, // the host's may not be writable here
 		"CARGO_PROFILE_DEV_DEBUG=0", // the directory is memory-backed
 	}
 }
@@ -113,6 +133,9 @@ var gatePatterns = sync.OnceValue(func() *gatePatternSet {
 		ranPytest:     regexp.MustCompile(`(?m)\b[1-9]\d* passed\b`),
 		ranNode:       regexp.MustCompile(`(?m)^\s*Tests:?\s.*\b[1-9]\d* passed|^(?:#|ℹ) pass [1-9]`),
 		cargoNotReady: regexp.MustCompile(`(?m)^(?:error: | +)[^|\n]*(?:failed to (?:download|get|fetch|load source)|[Cc]ould not resolve host|--locked was passed|attempting to make an HTTP request, but --offline)`),
+		cargoReadOnly: regexp.MustCompile(`(?m)^(?:error: | +)[^|\n]*Read-only file system \(os error 30\)`),
+		goNoCache:     regexp.MustCompile(`(?m)^build cache is required, `),
+		goTestFailed:  regexp.MustCompile(`(?m)^--- FAIL|^FAIL\t\S+\t[0-9.]+s$`),
 		goNotReady:    regexp.MustCompile(`(?m)module lookup disabled|/mod/\S*: read-only file system|dial tcp|no such host`),
 		goModuleLine:  regexp.MustCompile(`(?m)^module\s+"?([^\s"]+)`),
 		goReplace:     regexp.MustCompile(`(?m)^\s*(?:replace\s+)?\S+(?:\s+v\S+)?\s+=>\s+(\.{1,2}(?:/\S*)?)\s*(?://.*)?$`),
@@ -126,7 +149,7 @@ var gatePatterns = sync.OnceValue(func() *gatePatternSet {
 })
 
 type gatePatternSet struct {
-	ansiCodes, ranCargo, ranGo, ranPytest, ranNode, cargoNotReady, goNotReady, goModuleLine, goReplace, cargoTable, cargoKey, cargoRename, cargoPathDep, cargoQuoted, cargoComment *regexp.Regexp
+	ansiCodes, ranCargo, ranGo, ranPytest, ranNode, cargoNotReady, cargoReadOnly, goNoCache, goTestFailed, goNotReady, goModuleLine, goReplace, cargoTable, cargoKey, cargoRename, cargoPathDep, cargoQuoted, cargoComment *regexp.Regexp
 }
 
 // runsTests reports whether a command is a test runner's. A required check may
@@ -162,12 +185,20 @@ func testsRan(program, output string) bool {
 // differs from root when an auto-fix worktree stands in for the reviewed
 // checkout. A command that exits 0 without running a test has not run.
 func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
+	return privateCopyVerifyRunner(root, at, true)
+}
+
+// privateCopyVerifyRunner executes a verification command inside a bubblewrap
+// private in-memory copy of root mounted at at, keeping all host paths
+// read-only. When requireTestsRan is true, test-runner commands that exit 0
+// without running a test are reported as not_run.
+func privateCopyVerifyRunner(root, at string, requireTestsRan bool) PRVerifyCmdRunner {
 	return func(ctx context.Context, dir string, argv []string, timeout time.Duration) PRVerifyCmdResult {
 		notRun := func(err error) PRVerifyCmdResult { return PRVerifyCmdResult{ExitCode: -1, Err: err} }
 		if len(argv) == 0 {
 			return notRun(errors.New("empty command"))
 		}
-		if backend := sandbox.ProbeHostContainment(ctx).Backend; backend != sandbox.ContainmentBackendBwrap {
+		if backend := prVerifyProbeContainment(ctx).Backend; backend != sandbox.ContainmentBackendBwrap {
 			return notRun(fmt.Errorf("the affected-tests prototype needs bubblewrap; this host has %q", backend))
 		}
 		root, err := filepath.EvalSymlinks(root)
@@ -186,22 +217,19 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 		if err != nil || !filepath.IsLocal(rel) {
 			return notRun(fmt.Errorf("%s is outside the checkout", dir))
 		}
-		var bins []string
-		for _, name := range []string{"/bin/sh", "tar", argv[0]} {
-			bin, err := resolveExternalVerifyBinary(at, name)
-			if err == nil {
-				_, err = resolveExternalVerifyBinary(root, name)
-			}
-			if err != nil {
-				return notRun(err)
-			}
-			bins = append(bins, bin)
+		// Validate the target command first so a missing toolchain binary on an
+		// empty PATH surfaces its own name rather than a helper binary's.
+		cmdBin, err := resolveVerifyExecutable(argv[0], at, root)
+		if err != nil {
+			return notRun(err)
 		}
-		// rustup picks the tool from the name it is run as, so a cargo that
-		// links to it must keep its own name. The checks above held for the
-		// file it resolves to.
-		if named, err := exec.LookPath(argv[0]); err == nil && filepath.IsAbs(named) && !insideEither(named, root, at) {
-			bins[2] = named
+		shBin, err := resolveVerifyExecutable("/bin/sh", at, root)
+		if err != nil {
+			return notRun(err)
+		}
+		tarBin, err := resolveVerifyExecutable("tar", at, root)
+		if err != nil {
+			return notRun(err)
 		}
 		names, private, err := planPrivateCopy(ctx, root, at)
 		if err != nil {
@@ -212,10 +240,13 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 			asides = append(asides, filepath.Join(at, filepath.FromSlash(d)), private.PrivateCopyAside(i))
 		}
 
+		if timeout <= 0 {
+			timeout = defaultPRVerifyCheckTimeout
+		}
 		runCtx, cancel := context.WithTimeout(ctx, min(max(timeout, time.Second), maxPRVerifyCheckTimeout))
 		defer cancel()
-		full := append([]string{bins[0], "-c", affectedTestsGateCopyScript, "sh", bins[1], at, filepath.ToSlash(rel), strconv.Itoa(len(private.Aside))}, asides...)
-		full = append(append(full, bins[2]), argv[1:]...)
+		full := append([]string{shBin, "-c", affectedTestsGateCopyScript, "sh", tarBin, at, filepath.ToSlash(rel), strconv.Itoa(len(private.Aside))}, asides...)
+		full = append(append(full, cmdBin), argv[1:]...)
 		wrapped, err := prVerifyWrapExec(runCtx, sandbox.WorkspaceSpec{
 			WorktreeRoot: at, ReadOnly: true, PrivateCopy: private,
 			EgressMode: sandbox.EgressDenyAll, EgressPolicy: &sandbox.EgressPolicy{Mode: sandbox.EgressDenyAll, DenyRawIPs: true},
@@ -233,7 +264,8 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 		cmd.ExtraFiles = append(cmd.ExtraFiles, wrapped.ExtraFiles...)
 		proc.ConfigureGroup(cmd)
 		cmd.Dir = at
-		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), affectedTestsGateBuildEnv()...)
+		workInCopy := filepath.Join(at, filepath.FromSlash(rel))
+		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), affectedTestsGateBuildEnv(workInCopy)...)
 		archive, writer := io.Pipe()
 		copied := make(chan error, 1)
 		go func() {
@@ -248,7 +280,7 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 		_ = archive.Close()
 		copyErr := <-copied
 		output := buf.String()
-		res := PRVerifyCmdResult{Output: truncateReviewText(output, maxPRVerifyOutputExcerpt), DurationMS: time.Since(start).Milliseconds(), TimedOut: timedOut, Err: err}
+		res := PRVerifyCmdResult{Output: truncateReviewTail(output, maxPRVerifyOutputExcerpt), DurationMS: time.Since(start).Milliseconds(), TimedOut: timedOut, Err: err}
 		program := strings.TrimSuffix(filepath.Base(argv[0]), ".exe")
 		if err != nil {
 			res.ExitCode = -1
@@ -261,13 +293,11 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 			res.ExitCode, res.Err = -1, copyErr
 		case res.ExitCode == affectedTestsGateCopyFailed:
 			res.ExitCode, res.Err = -1, fmt.Errorf("the tests could not be started: %s", res.Output)
-		case program == "pytest" && res.ExitCode == 5: // pytest's own status for "no tests collected"
+		case requireTestsRan && program == "pytest" && res.ExitCode == 5: // pytest's own status for "no tests collected"
 			res.ExitCode, res.Err = -1, errNoTestRan
-		case program == "go" && res.ExitCode == 1 && gatePatterns().goNotReady.MatchString(output) && !strings.Contains(output, "--- FAIL"):
-			res.ExitCode, res.Err = -1, errors.New("a module's dependencies are not installed, and the sandbox has no network")
-		case program == "cargo" && res.ExitCode == 101 && gatePatterns().cargoNotReady.MatchString(output) && !strings.Contains(output, "test result: "):
-			res.ExitCode, res.Err = -1, errors.New("the dependencies are not installed or not locked, and the sandbox has no network")
-		case res.ExitCode == 0 && err == nil && runsTests(program, argv) && !testsRan(program, output):
+		case classifyVerifyBuildNotReady(program, res.ExitCode, output) != nil:
+			res.ExitCode, res.Err = -1, classifyVerifyBuildNotReady(program, res.ExitCode, output)
+		case requireTestsRan && res.ExitCode == 0 && err == nil && runsTests(program, argv) && !testsRan(program, output):
 			res.ExitCode, res.Err = -1, errNoTestRan
 		}
 		return res
@@ -334,14 +364,64 @@ func writeCopyArchive(w io.Writer, root string, names []string) error {
 	return out.Close()
 }
 
+// isIgnoredBuildOutputDir reports whether base is a git-ignored generated build
+// or test-output directory that should be omitted from read-only Keep mounts so
+// sandboxed tests can create or replace it inside the writable private copy.
+func isIgnoredBuildOutputDir(base string) bool {
+	if isCommandMadeDir(base) {
+		return true
+	}
+	switch base {
+	case "book", "build", "dist", "out", "_build", "htmlcov", ".cache",
+		".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache",
+		".vite", ".vitest", ".jest", ".tox", ".nox", ".hypothesis", ".eggs",
+		".coverage", "test-results", "playwright-report", "tmp":
+		return true
+	}
+	return false
+}
+
+// isCommandMadeDir reports whether base is something a build or test command
+// makes for itself, under a name no project gives its sources.
+func isCommandMadeDir(base string) bool {
+	switch base {
+	case ".", ".devmap", "target", "coverage", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache":
+		return true
+	}
+	return false
+}
+
 // planPrivateCopy lists the files of root to copy, without the secrets Manvi
 // finds, and what is shown in place from at: its git metadata and whatever git
 // ignores there, which is where dependencies are installed. Links are never
 // bound, since one could point at something the sandbox masks.
 func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.PrivateCopy, error) {
-	files, err := scanGit(ctx, root, "ls-files", "-z", "--cached", "--recurse-submodules")
+	secretFiles, secretDirs, err := sandbox.FindSecretPaths(ctx, root, nil)
 	if err != nil {
 		return nil, nil, err
+	}
+	// FindSecretPaths names what it finds under the resolved root. A root given
+	// by another name (a link, or a Windows short name) would match none of them,
+	// and every secret would be copied.
+	secretRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, nil, err
+	}
+	secret := func(rel string) bool {
+		p := filepath.Join(secretRoot, filepath.FromSlash(rel))
+		return slices.Contains(secretFiles, p) || slices.ContainsFunc(secretDirs, func(d string) bool {
+			return p == d || strings.HasPrefix(p, d+string(filepath.Separator))
+		})
+	}
+
+	files, err := scanGit(ctx, root, "ls-files", "-z", "--cached", "--recurse-submodules")
+	if err != nil {
+		// Only a directory with no git metadata is read without git. Where git
+		// failed (a deadline, a broken index), what it ignores is unknown.
+		if _, statErr := os.Lstat(filepath.Join(root, ".git")); !errors.Is(statErr, fs.ErrNotExist) {
+			return nil, nil, err
+		}
+		return planPrivateCopyNonGit(root, at, secret)
 	}
 	untracked, err := scanGit(ctx, root, "ls-files", "-z", "--others", "--exclude-standard")
 	if err != nil {
@@ -351,16 +431,6 @@ func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.P
 	ignored, err := scanGit(ctx, at, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory")
 	if err != nil {
 		return nil, nil, err
-	}
-	secretFiles, secretDirs, err := sandbox.FindSecretPaths(ctx, root, nil)
-	if err != nil {
-		return nil, nil, err
-	}
-	secret := func(rel string) bool {
-		p := filepath.Join(root, filepath.FromSlash(rel))
-		return slices.Contains(secretFiles, p) || slices.ContainsFunc(secretDirs, func(d string) bool {
-			return p == d || strings.HasPrefix(p, d+string(filepath.Separator))
-		})
 	}
 
 	var names []string
@@ -382,9 +452,8 @@ func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.P
 	}
 	for rel := range strings.SplitSeq(".git\x00"+string(ignored), "\x00") {
 		rel = strings.TrimSuffix(rel, "/")
-		switch path.Base(rel) {
-		case ".", ".devmap", "target", "coverage", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache":
-			continue // empty, or something the command makes for itself
+		if isIgnoredBuildOutputDir(path.Base(rel)) {
+			continue // empty, or generated output the command makes/replaces for itself
 		}
 		info, err := os.Lstat(filepath.Join(at, filepath.FromSlash(rel)))
 		if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) || seen[rel] {
@@ -402,11 +471,166 @@ func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.P
 	return names, out, nil
 }
 
+// planPrivateCopyNonGit plans a private copy for a checkout directory without
+// git metadata (e.g. a temporary module or crate directory). Nothing says there
+// what is generated, so a "build" or "out" directory is copied: it may be source.
+func planPrivateCopyNonGit(root, at string, secret func(rel string) bool) ([]string, *sandbox.PrivateCopy, error) {
+	var names []string
+	out := &sandbox.PrivateCopy{}
+	if root != at {
+		out.Hide = []string{root}
+	}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == root {
+			return nil
+		}
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		base := path.Base(rel)
+		if base == ".git" || isCommandMadeDir(base) || secret(rel) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if base == "node_modules" && d.IsDir() {
+			if len(out.Keep)+len(out.Aside) >= affectedTestsGateMaxKept {
+				return fmt.Errorf("more than %d ignored paths", affectedTestsGateMaxKept)
+			}
+			out.Aside = append(out.Aside, rel)
+			return filepath.SkipDir
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if len(names) >= affectedTestsGateMaxFiles {
+			return fmt.Errorf("more than %d files in checkout", affectedTestsGateMaxFiles)
+		}
+		names = append(names, rel)
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return names, out, nil
+}
+
+// baselineCheckFunc lazily materializes the unchanged base tree and returns a
+// runner for it along with a cleanup callback. Called only when a planned test
+// command fails on the changed tree.
+type baselineCheckFunc func(ctx context.Context) (baseDir string, baseRunner PRVerifyCmdRunner, cleanup func(), err error)
+
+// gitBaselineCheck returns a baselineCheckFunc that checks out the merge base
+// (or baseSHA when headSHA is empty) into a temporary detached worktree on
+// demand and cleans it up when done.
+func gitBaselineCheck(root, baseSHA, headSHA string, injected PRVerifyCmdRunner) baselineCheckFunc {
+	baseSHA = strings.TrimSpace(baseSHA)
+	headSHA = strings.TrimSpace(headSHA)
+	if baseSHA == "" {
+		return nil
+	}
+	return func(ctx context.Context) (string, PRVerifyCmdRunner, func(), error) {
+		ref := baseSHA
+		if headSHA != "" {
+			if mb, err := prMergeBase(ctx, root, baseSHA, headSHA); err == nil {
+				ref = mb
+			}
+		}
+		resolved, err := scanGit(ctx, root, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("resolve baseline ref %q: %w", ref, err)
+		}
+		sha := strings.TrimSpace(string(resolved))
+		if !isPRReviewSHA40(sha) {
+			return "", nil, nil, fmt.Errorf("baseline ref %q resolved to invalid commit %q", ref, sha)
+		}
+		wtParent, err := os.MkdirTemp("", "manvi-baseline-wt-*")
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("create baseline worktree dir: %w", err)
+		}
+		wtDir := filepath.Join(wtParent, "wt")
+		wtAddArgs := []string{"worktree", "add"}
+		if gitversion.SupportsRelativeWorktreePaths(ctx, root) {
+			wtAddArgs = append(wtAddArgs, "--relative-paths")
+		}
+		wtAddArgs = append(wtAddArgs, "--detach", wtDir, sha)
+		if _, err := scanGit(ctx, root, wtAddArgs...); err != nil {
+			_ = os.RemoveAll(wtParent)
+			return "", nil, nil, fmt.Errorf("create baseline worktree at %s: %w", sha, err)
+		}
+		cleanup := func() {
+			rmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			_, _ = scanGit(rmCtx, root, "worktree", "remove", "--force", wtDir)
+			_ = os.RemoveAll(wtParent)
+		}
+		baseRunner := injected
+		if baseRunner == nil {
+			baseRunner = affectedTestsGateRunner(wtDir, root)
+		}
+		return wtDir, baseRunner, cleanup, nil
+	}
+}
+
+// baselineHasTargets reports whether the group's working directory and any
+// explicit file or Go package targets already exist on the unchanged tree.
+// A newly added test file or package that fails on the changed tree must not
+// be downgraded just because it does not exist on the base commit.
+func baselineHasTargets(baseDir string, g testplan.Group) bool {
+	baseWorkDir := filepath.Join(baseDir, filepath.FromSlash(g.WorkDir))
+	info, err := os.Stat(baseWorkDir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if g.Kind == testplan.LangGo {
+		for _, target := range g.Targets {
+			if target == "" || target == "./..." || target == "..." {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(baseWorkDir, filepath.FromSlash(target))); err != nil {
+				return false
+			}
+		}
+	}
+	for _, f := range g.Files {
+		if f == "" {
+			continue
+		}
+		_, errRoot := os.Stat(filepath.Join(baseDir, filepath.FromSlash(f)))
+		_, errWork := os.Stat(filepath.Join(baseWorkDir, filepath.FromSlash(f)))
+		if errRoot != nil && errWork != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // runAffectedTestsGate plans and runs. It always returns at least one check, so
 // a selection of nothing is reported as not run and never as silence. whole is for
-// a list of reached tests that was computed for other changes than these.
-func runAffectedTestsGate(ctx context.Context, root string, changed, reached []string, whole bool, runner PRVerifyCmdRunner) []PRVerificationCheck {
+// a list of reached tests that was computed for other changes than these. When
+// baseline is non-nil and a planned command fails, the same command is replayed
+// against the unchanged tree; only if it fails there too is the check downgraded
+// to PRCheckNotRun with the baseline failure reason.
+func runAffectedTestsGate(ctx context.Context, root string, changed, reached []string, whole bool, runner PRVerifyCmdRunner, baseline baselineCheckFunc) []PRVerificationCheck {
 	groups, unplaced := planAffectedTestsGate(root, changed, reached, whole)
+	var (
+		baseReady   bool
+		baseErr     error
+		baseDir     string
+		baseRunner  PRVerifyCmdRunner
+		baseCleanup func()
+	)
+	defer func() {
+		if baseCleanup != nil {
+			baseCleanup()
+		}
+	}()
 	var checks []PRVerificationCheck
 	for i, g := range groups {
 		name := "affected_tests:" + g.Kind
@@ -419,7 +643,29 @@ func runAffectedTestsGate(ctx context.Context, root string, changed, reached []s
 			continue
 		}
 		res := runner(ctx, filepath.Join(root, filepath.FromSlash(g.WorkDir)), g.Argv, maxPRVerifyCheckTimeout)
-		checks = append(checks, verifyCmdResultToCheck(name, PRCheckKindAffectedTests, g.Targets, res))
+		chk := verifyCmdResultToCheck(name, PRCheckKindAffectedTests, g.Targets, res)
+		if chk.Status == PRCheckFailed && baseline != nil && ctx.Err() == nil {
+			if !baseReady {
+				baseReady = true
+				baseDir, baseRunner, baseCleanup, baseErr = baseline(ctx)
+			}
+			if baseErr == nil && baseRunner != nil && baselineHasTargets(baseDir, g) {
+				baseRes := baseRunner(ctx, filepath.Join(baseDir, filepath.FromSlash(g.WorkDir)), g.Argv, maxPRVerifyCheckTimeout)
+				baseChk := verifyCmdResultToCheck(name, PRCheckKindAffectedTests, g.Targets, baseRes)
+				chk.DurationMS += baseRes.DurationMS
+				missingNewCrate := g.Kind == testplan.LangRust && strings.Contains(baseRes.Output, "did not match any packages")
+				switch {
+				case baseChk.Status == PRCheckFailed && !missingNewCrate:
+					chk.Status = PRCheckNotRun
+					chk.Reason = fmt.Sprintf("command also failed on the unchanged tree (%s): %s", baseChk.Reason, chk.Reason)
+				case baseChk.Status == PRCheckNotRun:
+					// A run that did not happen says nothing about the unchanged
+					// tree, so the failure stands.
+					chk.Reason += fmt.Sprintf("; the unchanged tree could not be tried: %s", baseChk.Reason)
+				}
+			}
+		}
+		checks = append(checks, chk)
 	}
 	if len(unplaced) > 0 {
 		checks = append(checks, PRVerificationCheck{Name: "affected_tests:unsupported", Kind: PRCheckKindAffectedTests, Status: PRCheckNotRun,
@@ -446,10 +692,20 @@ func (m *PRReviewModule) verifyAutoFixTestsGate(ctx context.Context, checkout, w
 		}
 		runner = affectedTestsGateRunner(wtDir, checkout)
 	}
+	var baseline baselineCheckFunc
+	if checkout != "" && checkout != wtDir {
+		baseline = func(context.Context) (string, PRVerifyCmdRunner, func(), error) {
+			baseRunner := m.Deps.RunVerificationCmd
+			if baseRunner == nil {
+				baseRunner = affectedTestsGateRunner(checkout, checkout)
+			}
+			return checkout, baseRunner, func() {}, nil
+		}
+	}
 	var refused, undecided error
-	for _, tc := range runAffectedTestsGate(ctx, wtDir, changed, reached, true, runner) {
+	for _, tc := range runAffectedTestsGate(ctx, wtDir, changed, reached, true, runner, baseline) {
 		notes = append(notes, fmt.Sprintf("%s:%s", tc.Name, tc.Status))
-		why := fmt.Errorf("affected test check %s %s: %s", tc.Name, tc.Status, tc.Reason)
+		why := formatAutoFixCheckError(tc)
 		switch {
 		case tc.Status == PRCheckFailed && refused == nil:
 			refused = why

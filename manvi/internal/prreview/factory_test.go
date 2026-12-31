@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
@@ -57,11 +58,33 @@ func TestProviderChoiceAndRedactionConfig(t *testing.T) {
 		t.Fatalf("ProviderChoice(openai) = %v, want ErrPRReviewProviderNotAllowed", err)
 	}
 
-	if req, allow := RedactionConfig("anthropic", ""); !req || allow {
-		t.Fatalf("RedactionConfig(anthropic, '') = (%v, %v), want (true, false)", req, allow)
+	if req, allow := RedactionConfig("anthropic", "", ""); !req || allow {
+		t.Fatalf("RedactionConfig(anthropic, '', '') = (%v, %v), want (true, false)", req, allow)
 	}
-	if req, allow := RedactionConfig("local", ""); req || allow {
-		t.Fatalf("RedactionConfig(local, '') = (%v, %v), want (false, false)", req, allow)
+	if req, allow := RedactionConfig("local", "", ""); req || allow {
+		t.Fatalf("RedactionConfig(local, '', '') = (%v, %v), want (false, false)", req, allow)
+	}
+	// Fallback to MANVI_LLM_PROVIDER_DEFAULT=local when MANVI_PR_REVIEW_PROVIDER is blank.
+	if req, allow := RedactionConfig("", "local", ""); req || allow {
+		t.Fatalf("RedactionConfig('', local, '') = (%v, %v), want (false, false)", req, allow)
+	}
+	if req, allow := RedactionConfig("  ", "local", ""); req || allow {
+		t.Fatalf("RedactionConfig('  ', local, '') = (%v, %v), want (false, false)", req, allow)
+	}
+	// Explicit MANVI_PR_REVIEW_PROVIDER takes precedence over MANVI_LLM_PROVIDER_DEFAULT.
+	if req, allow := RedactionConfig("bedrock", "local", ""); !req || allow {
+		t.Fatalf("RedactionConfig(bedrock, local, '') = (%v, %v), want (true, false)", req, allow)
+	}
+	if req, allow := RedactionConfig("anthropic", "local", ""); !req || allow {
+		t.Fatalf("RedactionConfig(anthropic, local, '') = (%v, %v), want (true, false)", req, allow)
+	}
+	// Disallowed fallback fails closed (requires dcredact).
+	if req, allow := RedactionConfig("", "openai", ""); !req || allow {
+		t.Fatalf("RedactionConfig('', openai, '') = (%v, %v), want (true, false)", req, allow)
+	}
+	// Both blank defaults to bedrock (requires dcredact).
+	if req, allow := RedactionConfig("", "", ""); !req || allow {
+		t.Fatalf("RedactionConfig('', '', '') = (%v, %v), want (true, false)", req, allow)
 	}
 }
 
@@ -118,6 +141,117 @@ func TestNewProviderFactoryRoutesAnthropicWithoutBedrockFallback(t *testing.T) {
 	if model != DefaultAnthropicModel {
 		t.Fatalf("expected default anthropic model %q, got %q", DefaultAnthropicModel, model)
 	}
+}
+
+func TestNewProviderFactoryFallbackAndPrecedence(t *testing.T) {
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-test-key-0123456789")
+	t.Setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:18080")
+	t.Setenv("MANVI_LLM_LOCAL_BASE_URL", "http://127.0.0.1:11434/v1")
+
+	envFrom := func(vals map[string]string) func(string) string {
+		return func(k string) string { return vals[k] }
+	}
+
+	t.Run("falls back to MANVI_LLM_PROVIDER_DEFAULT=anthropic when MANVI_PR_REVIEW_PROVIDER is blank", func(t *testing.T) {
+		for _, prEnv := range []string{"", "   "} {
+			factory := NewProviderFactory(ProviderFactoryConfig{
+				Getenv: envFrom(map[string]string{
+					ProviderEnv:                  prEnv,
+					"MANVI_LLM_PROVIDER_DEFAULT": anthropic.Name,
+				}),
+			})
+			provider, model, err := factory(context.Background())
+			if err != nil {
+				t.Fatalf("prEnv=%q: unexpected err: %v", prEnv, err)
+			}
+			if provider == nil || provider.Name() != anthropic.Name {
+				t.Fatalf("prEnv=%q: got provider %v, want %q", prEnv, provider, anthropic.Name)
+			}
+			if model != DefaultAnthropicModel {
+				t.Fatalf("prEnv=%q: got model %q, want %q", prEnv, model, DefaultAnthropicModel)
+			}
+		}
+	})
+
+	t.Run("falls back to MANVI_LLM_PROVIDER_DEFAULT=local when MANVI_PR_REVIEW_PROVIDER is blank", func(t *testing.T) {
+		reg := flags.New()
+		if err := flags.DefineHarnessFlags(reg); err != nil {
+			t.Fatal(err)
+		}
+		factory := NewProviderFactory(ProviderFactoryConfig{
+			Registry: reg,
+			Getenv: envFrom(map[string]string{
+				ProviderEnv:                  "",
+				"MANVI_LLM_PROVIDER_DEFAULT": local.Name,
+				"MANVI_MODEL":                "qwen3.8:27b-mlx",
+			}),
+		})
+		provider, model, err := factory(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if provider == nil || provider.Name() != local.Name {
+			t.Fatalf("got provider %v, want %q", provider, local.Name)
+		}
+		if model != "qwen3.8:27b-mlx" {
+			t.Fatalf("got model %q, want qwen3.8:27b-mlx", model)
+		}
+	})
+
+	t.Run("explicit MANVI_PR_REVIEW_PROVIDER=bedrock overrides MANVI_LLM_PROVIDER_DEFAULT=anthropic", func(t *testing.T) {
+		factory := NewProviderFactory(ProviderFactoryConfig{
+			Getenv: envFrom(map[string]string{
+				ProviderEnv:                  bedrock.Name,
+				"MANVI_LLM_PROVIDER_DEFAULT": anthropic.Name,
+			}),
+		})
+		provider, model, err := factory(context.Background())
+		if err != nil || provider != nil || model != "" {
+			t.Fatalf("got (%v, %q, %v), want (nil, \"\", nil)", provider, model, err)
+		}
+	})
+
+	t.Run("explicit MANVI_PR_REVIEW_PROVIDER=anthropic overrides MANVI_LLM_PROVIDER_DEFAULT=local", func(t *testing.T) {
+		factory := NewProviderFactory(ProviderFactoryConfig{
+			Getenv: envFrom(map[string]string{
+				ProviderEnv:                  anthropic.Name,
+				"MANVI_LLM_PROVIDER_DEFAULT": local.Name,
+			}),
+		})
+		provider, _, err := factory(context.Background())
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		if provider == nil || provider.Name() != anthropic.Name {
+			t.Fatalf("got provider %v, want %q", provider, anthropic.Name)
+		}
+	})
+
+	t.Run("defaults to bedrock when both env vars are blank", func(t *testing.T) {
+		factory := NewProviderFactory(ProviderFactoryConfig{
+			Getenv: envFrom(map[string]string{
+				ProviderEnv:                  " ",
+				"MANVI_LLM_PROVIDER_DEFAULT": "",
+			}),
+		})
+		provider, model, err := factory(context.Background())
+		if err != nil || provider != nil || model != "" {
+			t.Fatalf("got (%v, %q, %v), want (nil, \"\", nil)", provider, model, err)
+		}
+	})
+
+	t.Run("fails closed on disallowed MANVI_LLM_PROVIDER_DEFAULT fallback", func(t *testing.T) {
+		factory := NewProviderFactory(ProviderFactoryConfig{
+			Getenv: envFrom(map[string]string{
+				ProviderEnv:                  "",
+				"MANVI_LLM_PROVIDER_DEFAULT": "openai",
+			}),
+		})
+		_, _, err := factory(context.Background())
+		if !errors.Is(err, serve.ErrPRReviewProviderNotAllowed) {
+			t.Fatalf("got err=%v, want serve.ErrPRReviewProviderNotAllowed", err)
+		}
+	})
 }
 
 func TestNewModuleWiresDepsAndRunsCleanup(t *testing.T) {

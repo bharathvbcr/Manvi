@@ -3,7 +3,13 @@ package serve
 import (
 	"crypto/ed25519"
 	"encoding/base64"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/lappi"
 )
 
 // The verdict and gate outcome are signed with the record's key and bound to
@@ -133,5 +139,87 @@ func TestPRReviewAttestationCoversRedactionAndRejectsEphemeralByDefault(t *testi
 	}
 	if err := VerifyPRReviewAttestationWithOptions(ephTampered, ephSig, ephGate, ephPub, PRReviewAttestationVerifyOptions{AllowEphemeralKey: true}); err == nil {
 		t.Fatal("tampered Redaction on ephemeral attestation verified even with AllowEphemeralKey=true")
+	}
+}
+
+func TestPRReviewAttestationValidAfterScrubbingSecretsInAttestedFields(t *testing.T) {
+	root, base, _, head := makeTestGitRepo(t)
+	pub, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	ghpTok := "ghp_" + "1234567890abcdefghij1234567890abcdef"
+	antKey := "sk-ant-" + "api03-abcdefghijklmnop123456"
+
+	sarifPath := filepath.Join(t.TempDir(), "attest.sarif")
+	sarifPayload := `{
+  "version": "2.1.0",
+  "runs": [{
+    "tool": {"driver": {"name": "Scanner"}},
+    "results": [{
+      "ruleId": "rule.` + awsKey + `",
+      "level": "warning",
+      "message": {"text": "warn"},
+      "locations": [{
+        "physicalLocation": {
+          "artifactLocation": {"uri": "a.go"},
+          "region": {"startLine": 3}
+        }
+      }]
+    }]
+  }]
+}`
+	if err := os.WriteFile(sarifPath, []byte(sarifPayload), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mod, _ := reviewModuleWith(t, nil)
+	mod.Deps.SigningKeyID = "pinned-attest-scrub-key"
+	mod.Deps.SigningKey = priv
+	mod.Deps.LappiTriage = &secretLappiTriager{
+		outcome: lappi.PRTriageOutcome{
+			Reading:  lappi.ModelAnswered,
+			Decision: lappi.PRTriageDecisionEscalate,
+			Escalate: true,
+			Reason:   "escalated due to " + antKey,
+			Backend:  "lappi-local",
+		},
+	}
+
+	res := runReview(t, mod, PRReviewParams{
+		CheckoutPath:          root,
+		BaseSHA:               base,
+		HeadSHA:               head,
+		Repository:            "org/repo-" + ghpTok,
+		PullNumber:            19,
+		AcceptanceCriterionID: "crit-" + awsKey,
+		CriterionSHA256:       strings.Repeat("a", 64),
+		SARIFInputs:           []string{sarifPath},
+	})
+	if res.Attestation == nil || res.PRGate == nil || res.LappiFirstPass == nil {
+		t.Fatalf("expected non-nil Attestation, PRGate, and LappiFirstPass")
+	}
+
+	raw, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{awsKey, ghpTok, antKey} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("PRReviewResult leaked secret %q", secret)
+		}
+	}
+
+	if err := VerifyPRReviewAttestation(*res.Attestation, res.ReviewRecord.Signature, *res.PRGate, pub); err != nil {
+		t.Fatalf("VerifyPRReviewAttestation failed after scrubbing secrets: %v", err)
+	}
+	wantLappiDigest, err := lappiFirstPassDigest(res.LappiFirstPass)
+	if err != nil {
+		t.Fatalf("lappiFirstPassDigest: %v", err)
+	}
+	if res.Attestation.LappiFirstPassSHA256 != wantLappiDigest {
+		t.Fatalf("LappiFirstPassSHA256 = %q, want %q", res.Attestation.LappiFirstPassSHA256, wantLappiDigest)
 	}
 }

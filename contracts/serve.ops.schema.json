@@ -80,6 +80,7 @@
       "work.mavi.interrupt",
       "work.mavi.poll",
       "work.mavi.send",
+      "work.mavi.set_model",
       "work.mavi.start",
       "work.mavi.stop",
       "work.notifications.ack",
@@ -95,6 +96,7 @@
       "work.repositories.list",
       "work.repositories.put",
       "work.repositories.relink",
+      "work.review.learnings.append",
       "work.review.pr",
       "work.runs.cancel",
       "work.runs.claim",
@@ -424,6 +426,10 @@
       "params": "MaviSendParams",
       "result": "OKResult"
     },
+    "work.mavi.set_model": {
+      "params": "MaviSetModelParams",
+      "result": "MaviSetModelResult"
+    },
     "work.mavi.start": {
       "params": "MaviStartParams",
       "result": "MaviStartResult"
@@ -483,6 +489,10 @@
     "work.repositories.relink": {
       "passthrough": "dc-store",
       "deprecated": true
+    },
+    "work.review.learnings.append": {
+      "params": "PRReviewLearningsAppendParams",
+      "result": "PRReviewLearningsAppendResult"
     },
     "work.review.pr": {
       "params": "PRReviewParams",
@@ -737,6 +747,7 @@
     "work.mavi.interrupt": "ignore",
     "work.mavi.poll": "ignore",
     "work.mavi.send": "ignore",
+    "work.mavi.set_model": "ignore",
     "work.mavi.start": "ignore",
     "work.mavi.stop": "ignore",
     "work.notifications.ack": "reject",
@@ -752,6 +763,7 @@
     "work.repositories.list": "reject",
     "work.repositories.put": "reject",
     "work.repositories.relink": "reject",
+    "work.review.learnings.append": "reject",
     "work.review.pr": "reject",
     "work.runs.cancel": "reject",
     "work.runs.claim": "reject",
@@ -1293,6 +1305,92 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "approval_ticket": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "expires_at": {
+              "type": "string",
+              "required": true
+            },
+            "issued_at": {
+              "type": "string",
+              "required": true
+            },
+            "issued_by": {
+              "type": "string",
+              "required": true
+            },
+            "items": {
+              "type": "array",
+              "required": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "action": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "comment": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "delete_branch": {
+                    "type": "boolean",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "head_oid": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "method": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "number": {
+                    "type": "integer",
+                    "required": true
+                  }
+                }
+              }
+            },
+            "key_id": {
+              "type": "string",
+              "required": true
+            },
+            "nonce": {
+              "type": "string",
+              "required": true
+            },
+            "plan_digest": {
+              "type": "string",
+              "required": true
+            },
+            "repo": {
+              "type": "string",
+              "required": true
+            },
+            "signature": {
+              "type": "string",
+              "required": true
+            },
+            "ticket_id": {
+              "type": "string",
+              "required": true
+            },
+            "version": {
+              "type": "integer",
+              "required": true
+            }
+          }
         },
         "command": {
           "type": "string",
@@ -4102,6 +4200,34 @@
         }
       }
     },
+    "MaviSetModelParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
+    "MaviSetModelResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "model": {
+          "type": "string",
+          "required": true
+        },
+        "session_id": {
+          "type": "string",
+          "required": true
+        }
+      }
+    },
     "MaviStartParams": {
       "type": "object",
       "required": false,
@@ -4549,6 +4675,93 @@
         },
         "root": {
           "type": "string",
+          "required": true
+        }
+      }
+    },
+    "PRReviewLearningsAppendParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "action": {
+          "type": "string",
+          "required": false,
+          "omitempty": true,
+          "enum": [
+            "suppress"
+          ]
+        },
+        "author_role": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "category": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "checkout_path": {
+          "type": "string",
+          "required": true
+        },
+        "id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "rule": {
+          "type": "string",
+          "required": true
+        },
+        "scope": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "source_event": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "source_pr": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "PRReviewLearningsAppendResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "appended": {
+          "type": "boolean",
+          "required": true
+        },
+        "deduplicated": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "entry_id": {
+          "type": "string",
+          "required": true
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "path": {
+          "type": "string",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": true
+        },
+        "total_entries": {
+          "type": "integer",
           "required": true
         }
       }
@@ -7009,6 +7222,11 @@
                 "enum": [
                   "pr_gate"
                 ]
+              },
+              "suggested_patch": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
               }
             }
           }
@@ -9682,6 +9900,54 @@
                   }
                 }
               }
+            }
+          }
+        },
+        "walkthrough": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "files": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "change_type": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true,
+                    "enum": [
+                      "added",
+                      "modified",
+                      "deleted",
+                      "renamed"
+                    ]
+                  },
+                  "finding_count": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "path": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "summary": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              }
+            },
+            "overview": {
+              "type": "string",
+              "required": true
             }
           }
         }

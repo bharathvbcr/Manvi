@@ -377,7 +377,7 @@ func reviewCommandWithLoader(ctx context.Context, out, notes io.Writer, loadReg 
 			return regErr
 		}
 		allowExec := affectedTests || len(requiredChecks) > 0
-		built, cleanup, buildErr := buildCLIReviewModule(ctx, reg, storeDB, allowExec)
+		built, cleanup, buildErr := buildCLIReviewModule(ctx, reg, storeDB, allowExec, notes)
 		if buildErr != nil {
 			return buildErr
 		}
@@ -500,11 +500,21 @@ func reviewEgressConsent(flagValue, envValue string) (*serve.PRReviewEgressConse
 	}
 }
 
-func buildCLIReviewModule(ctx context.Context, reg *flags.Registry, storeDB string, allowVerificationExec bool) (*serve.PRReviewModule, func(), error) {
+func buildCLIReviewModule(ctx context.Context, reg *flags.Registry, storeDB string, allowVerificationExec bool, notes io.Writer) (*serve.PRReviewModule, func(), error) {
 	scrubber := newArmedScrubber(nil)
 	redactBin := toolBinary("MANVI_REDACT_BINARY", dcredact.ComponentID)
 	if os.Getenv("MANVI_REDACT_BINARY") == "" && !isExecutableFile(redactBin) {
 		redactBin = ""
+	}
+	requireRedactBinary, allowBuiltinRedaction := prReviewRedactionConfig(
+		os.Getenv("MANVI_PR_REVIEW_PROVIDER"),
+		os.Getenv("MANVI_LLM_PROVIDER_DEFAULT"),
+		os.Getenv("MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION"),
+	)
+	if allowBuiltinRedaction && notes != nil {
+		_, _ = fmt.Fprintf(notes,
+			"manvi review: WEAKENED — MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is set; "+
+				"manvi review may fall back to the narrower built-in scrubber when dcredact is unavailable.\n")
 	}
 	keyID, privKey, err := loadPRReviewSigningKeyFromEnv()
 	if err != nil {
@@ -546,6 +556,8 @@ func buildCLIReviewModule(ctx context.Context, reg *flags.Registry, storeDB stri
 		VerifierRejected:      verifierProgram.Rejected,
 		VerifierRefused:       verifierProgram.Refused,
 		RedactBinary:          redactBin,
+		RequireRedactBinary:   requireRedactBinary,
+		AllowBuiltinRedaction: allowBuiltinRedaction,
 		GrepBinary:            grepProgram.Path,
 		GrepChosen:            grepProgram.Chosen,
 		GrepRefused:           grepProgram.Refused,

@@ -452,6 +452,7 @@ demotion.
 |---|---|---|---|
 | `allowed_commands` | `string[]` | no | omitempty; nullable |
 | `allowed_push_branch` | `string` | no | omitempty |
+| `approval_ticket` | `object` | no | omitempty; nullable |
 | `command` | `string` | yes | — |
 | `enforce_allowlist` | `boolean` | no | omitempty |
 | `host_argv` | `string[]` | no | omitempty; nullable |

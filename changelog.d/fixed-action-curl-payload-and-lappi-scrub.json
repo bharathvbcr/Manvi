@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The GitHub Action now streams PR review payloads to curl via a file instead of argv, bounds review summaries and inline comments by UTF-8 bytes without splitting redaction tokens, preserves comma- and space-separated Lappi escalation reasons, and scrubs lappi_first_pass telemetry through dcredact fail-closed."
+}

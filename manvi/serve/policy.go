@@ -1966,6 +1966,12 @@ type CommandCheckParams struct {
 	// names, and enforce_allowlist, secret_gate and allowed_push_branch apply
 	// as they do without it.
 	HostArgv []string `json:"host_argv,omitempty"`
+	// ApprovalTicket is an optional Ed25519-signed, single-use human approval
+	// ticket authorizing a remote pull-request write (`gh pr create`,
+	// `gh pr review`, `gh pr merge`, `gh pr close`, or mutating `gh api /pulls/...`).
+	// Evaluated only after org policy bundles, SecretGate, AllowedPushBranch,
+	// and force-push checks pass.
+	ApprovalTicket *policy.ApprovalTicket `json:"approval_ticket,omitempty"`
 }
 
 // SecretGateReport describes a secret-scan verdict produced by an external
@@ -2446,10 +2452,40 @@ func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error
 	// command.remote_pr_mutation did not read, and that are not allowlisted,
 	// are upgraded to policy.Hard with an explicit refusal reason so
 	// Posture.demote never relaxes them.
+	prMutationDenied := d.Action == policy.Deny && d.Rule == policy.RuleCommandRemotePrMutation
 	if d.Action == policy.Deny && d.Rule == policy.RuleCommandNotAllowed {
 		if reason, blocked := remotePRMutationReason(p.Command); blocked {
 			d.Severity = policy.Hard
 			d.Reason = reason
+			prMutationDenied = true
+		}
+	}
+
+	// Evaluate a signed single-use human approval ticket only after org policy
+	// bundles, SecretGate, AllowedPushBranch, and force-push checks have all
+	// passed, and only when the refusal is a remote PR write denial.
+	if prMutationDenied && p.ApprovalTicket != nil {
+		if s.ticketVerifier == nil {
+			d.Reason = d.Reason + " (approval ticket rejected: no trusted approval public keys configured)"
+		} else if err := s.ticketVerifier.VerifyAndConsumeForCommand(p.ApprovalTicket, p.Command, ""); err != nil {
+			d.Reason = fmt.Sprintf("%s (approval ticket rejected: %v)", d.Reason, err)
+		} else {
+			d = policy.Decision{
+				Action:   policy.Allow,
+				Rule:     policy.RuleNone,
+				Severity: policy.None,
+				Reason:   fmt.Sprintf("authorized by signed human approval ticket %s (key %s)", p.ApprovalTicket.TicketID, p.ApprovalTicket.KeyID),
+				Target:   p.Command,
+				TaskID:   id,
+			}
+			// gh can pin a head only for a merge, and this check asks no network,
+			// so for the rest the commit the person signed for is not compared.
+			// Say so, rather than let the allow read as if it had been.
+			if !strings.Contains(p.Command, "--match-head-commit") && slices.ContainsFunc(p.ApprovalTicket.Items, func(item policy.BulkPlanItem) bool {
+				return strings.TrimSpace(item.HeadOID) != ""
+			}) {
+				d.Reason += "; the signed head commit was not compared with the pull request's current head"
+			}
 		}
 	}
 

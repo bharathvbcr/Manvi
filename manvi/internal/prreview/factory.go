@@ -30,6 +30,9 @@ import (
 const (
 	// ProviderEnv selects the LLM provider for work.review.pr.
 	ProviderEnv = "MANVI_PR_REVIEW_PROVIDER"
+	// DefaultProviderEnv is the fallback LLM provider env var consulted when
+	// ProviderEnv is unset or blank.
+	DefaultProviderEnv = "MANVI_LLM_PROVIDER_DEFAULT"
 	// SigningKeyFileEnv names the path to the 0600 JSON Ed25519 signing key file.
 	SigningKeyFileEnv = "MANVI_PR_REVIEW_SIGNING_KEY_FILE"
 	// DefaultAnthropicModel is the default Anthropic model used by
@@ -38,9 +41,19 @@ const (
 	DefaultAnthropicModel = "claude-sonnet-5-5"
 )
 
-// ProviderChoice validates MANVI_PR_REVIEW_PROVIDER's value: blank is bedrock,
-// and only bedrock, anthropic, and local are accepted. Any other value is
-// refused, wrapping serve.ErrPRReviewProviderNotAllowed.
+// EffectiveProviderRaw resolves the raw provider selection for work.review.pr:
+// MANVI_PR_REVIEW_PROVIDER takes precedence when non-blank, otherwise
+// MANVI_LLM_PROVIDER_DEFAULT is used as a fallback.
+func EffectiveProviderRaw(providerEnv, defaultProviderEnv string) string {
+	if strings.TrimSpace(providerEnv) != "" {
+		return providerEnv
+	}
+	return defaultProviderEnv
+}
+
+// ProviderChoice validates the effective PR review provider value: blank is
+// bedrock, and only bedrock, anthropic, and local are accepted. Any other value
+// is refused, wrapping serve.ErrPRReviewProviderNotAllowed.
 func ProviderChoice(raw string) (string, error) {
 	switch v := strings.ToLower(strings.TrimSpace(raw)); v {
 	case "", bedrock.Name:
@@ -53,16 +66,19 @@ func ProviderChoice(raw string) (string, error) {
 }
 
 // RedactionConfig returns (requireRedactBinary, allowBuiltinRedaction) for
-// PRReviewDeps. Non-local providers default to requiring dcredact (fail closed)
+// PRReviewDeps using the same effective provider resolution as
+// NewProviderFactory (MANVI_PR_REVIEW_PROVIDER first, falling back to
+// MANVI_LLM_PROVIDER_DEFAULT when blank, defaulting to bedrock when both are
+// blank). Non-local providers default to requiring dcredact (fail closed)
 // unless MANVI_PR_REVIEW_ALLOW_BUILTIN_REDACTION is explicitly set. Local
 // loopback providers may run without dcredact unless MANVI_REDACT_BINARY is
 // explicitly configured.
-func RedactionConfig(providerEnv, allowBuiltinEnv string) (requireBinary, allowBuiltin bool) {
+func RedactionConfig(providerEnv, defaultProviderEnv, allowBuiltinEnv string) (requireBinary, allowBuiltin bool) {
 	switch strings.ToLower(strings.TrimSpace(allowBuiltinEnv)) {
 	case "1", "true", "yes":
 		allowBuiltin = true
 	}
-	choice, err := ProviderChoice(providerEnv)
+	choice, err := ProviderChoice(EffectiveProviderRaw(providerEnv, defaultProviderEnv))
 	isLocal := err == nil && choice == local.Name
 	return !allowBuiltin && !isLocal, allowBuiltin
 }
@@ -105,8 +121,14 @@ type ProviderFactoryConfig struct {
 }
 
 // NewProviderFactory builds the provider factory for serve.PRReviewDeps.NewProvider.
-// It honors MANVI_PR_REVIEW_PROVIDER (bedrock default, anthropic, or local) and
-// never reads llm.default_provider so PR content egress is chosen explicitly.
+// It resolves the effective provider from MANVI_PR_REVIEW_PROVIDER first,
+// falling back to MANVI_LLM_PROVIDER_DEFAULT when MANVI_PR_REVIEW_PROVIDER is
+// blank, and defaults to bedrock only when both are blank. Disallowed values
+// fail closed with serve.ErrPRReviewProviderNotAllowed. Settings-file
+// llm.default_provider (`manvi use`) is not read here; headless operators who
+// set MANVI_LLM_PROVIDER_DEFAULT without MANVI_PR_REVIEW_PROVIDER will route PR
+// reviews to that default provider instead of Bedrock unless they explicitly
+// set MANVI_PR_REVIEW_PROVIDER=bedrock.
 func NewProviderFactory(cfg ProviderFactoryConfig) func(context.Context) (llm.Provider, string, error) {
 	getenv := cfg.Getenv
 	if getenv == nil {
@@ -131,7 +153,7 @@ func NewProviderFactory(cfg ProviderFactoryConfig) func(context.Context) (llm.Pr
 		if err := ctx.Err(); err != nil {
 			return nil, "", err
 		}
-		choice, err := ProviderChoice(getenv(ProviderEnv))
+		choice, err := ProviderChoice(EffectiveProviderRaw(getenv(ProviderEnv), getenv(DefaultProviderEnv)))
 		if err != nil {
 			return nil, "", err
 		}

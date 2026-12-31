@@ -5,8 +5,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -46,6 +48,10 @@ const (
 // prVerifyWrapExec is the OS containment hook used by the default verification
 // command runner. Replaced only in unit tests.
 var prVerifyWrapExec = sandbox.WrapExecCommand
+
+// prVerifyProbeContainment probes the active OS containment backend. Replaced
+// only in unit tests.
+var prVerifyProbeContainment = sandbox.ProbeHostContainment
 
 // PRRequiredCheck defines one configured repository check command to run inside
 // an OS-contained sandbox during PR review when explicitly opted in.
@@ -144,6 +150,68 @@ func resolveExternalVerifyBinary(root, argv0 string) (string, error) {
 	return canonical, nil
 }
 
+// resolveVerifyExecutable validates argv0 via resolveExternalVerifyBinary
+// against every root, then preserves the symlink path (e.g. /path/to/cargo
+// pointing to rustup) when it is an absolute path strictly outside all roots.
+func resolveVerifyExecutable(argv0 string, roots ...string) (string, error) {
+	if len(roots) == 0 {
+		return "", errors.New("verification command root is empty")
+	}
+	var canonical string
+	for _, r := range roots {
+		bin, err := resolveExternalVerifyBinary(r, argv0)
+		if err != nil {
+			return "", err
+		}
+		if canonical == "" {
+			canonical = bin
+		}
+	}
+	raw := strings.TrimSpace(argv0)
+	if filepath.IsAbs(raw) {
+		if !insideEither(raw, roots...) {
+			return raw, nil
+		}
+		return canonical, nil
+	}
+	if named, err := exec.LookPath(raw); err == nil {
+		if abs, absErr := filepath.Abs(named); absErr == nil && filepath.IsAbs(abs) && !insideEither(abs, roots...) {
+			return abs, nil
+		}
+	}
+	return canonical, nil
+}
+
+// classifyVerifyBuildNotReady detects when a verification command could not
+// start or build because of missing offline dependencies, a read-only cache,
+// or sandbox setup failure, returning a non-nil diagnostic error so the check
+// is reported as PRCheckNotRun rather than PRCheckFailed.
+func classifyVerifyBuildNotReady(program string, exitCode int, output string) error {
+	if exitCode == 0 {
+		return nil
+	}
+	// The text is partly the tested code's own, so each sign counts only where
+	// the tool itself writes it, and never once a test has run: a failing test
+	// that prints one must stay a failure. bwrap reports before it starts
+	// anything, so its line is the first.
+	if exitCode == 1 && strings.HasPrefix(output, "bwrap: ") {
+		return fmt.Errorf("sandbox setup failed: %s", truncateReviewTail(output, 512))
+	}
+	pat := gatePatterns()
+	switch program {
+	case "go":
+		if (pat.goNotReady.MatchString(output) || pat.goNoCache.MatchString(output)) && !strings.Contains(output, "--- FAIL") && !pat.goTestFailed.MatchString(output) {
+			return errors.New("a module's dependencies or build cache are not available in the offline sandbox")
+		}
+	case "cargo":
+		if exitCode == 101 && (pat.cargoNotReady.MatchString(output) || pat.cargoReadOnly.MatchString(output)) &&
+			!strings.Contains(output, "test result: ") && !strings.Contains("\n"+output, "\nrunning ") {
+			return errors.New("the dependencies are not installed or not locked, or the build directory is not writable in the offline sandbox")
+		}
+	}
+	return nil
+}
+
 // validatePRRequiredCheckCommand refuses, before anything runs, a required
 // check whose argv is empty, too long, or whose argv[0] does not resolve to
 // an executable outside the checkout: a check names a program the operator
@@ -169,12 +237,28 @@ func validatePRRequiredCheckCommand(root string, rc PRRequiredCheck) *Error {
 	return nil
 }
 
-// defaultPRVerifyCmdRunnerForRoot returns a PRVerifyCmdRunner that resolves
-// argv[0] to an absolute path strictly outside root, wraps execution in Manvi's
-// Tier 1 OS sandbox (read-only workspace, deny-all network egress, auto-discovered
-// secret hides), strips credentials from the child environment, and bounds
-// execution with a capped process-group timeout. Fails closed if containment is
-// unavailable.
+// removeVerifyTemp removes a run's temporary directory. A module cache under
+// it holds read-only directories, which RemoveAll cannot empty.
+func removeVerifyTemp(dir string) {
+	if os.RemoveAll(dir) == nil {
+		return
+	}
+	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() {
+			_ = os.Chmod(p, 0o700) //nolint:gosec // G302: a directory of this run's own needs its owner's search bit to be emptied
+		}
+		return nil
+	})
+	_ = os.RemoveAll(dir)
+}
+
+// defaultPRVerifyCmdRunnerForRoot returns a PRVerifyCmdRunner that validates
+// argv[0] outside root (preserving symlink names such as cargo -> rustup),
+// wraps execution in Manvi's Tier 1 OS sandbox (private in-memory copy with
+// writable /tmp caches under bubblewrap, read-only host paths, deny-all
+// network egress, auto-discovered secret hides), strips credentials from the
+// child environment, and bounds execution with a capped process-group timeout.
+// Fails closed if containment is unavailable.
 func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 	if affectedTestsGateOn() {
 		return affectedTestsGateRunner(root, root)
@@ -183,6 +267,9 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 		if len(argv) == 0 {
 			return PRVerifyCmdResult{ExitCode: -1, Err: errors.New("empty command")}
 		}
+		if prVerifyProbeContainment(ctx).Backend == sandbox.ContainmentBackendBwrap {
+			return privateCopyVerifyRunner(root, root, false)(ctx, dir, argv, timeout)
+		}
 		if timeout <= 0 {
 			timeout = defaultPRVerifyCheckTimeout
 		}
@@ -190,12 +277,12 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 			timeout = maxPRVerifyCheckTimeout
 		}
 
-		canonicalBin, binErr := resolveExternalVerifyBinary(root, argv[0])
+		execBin, binErr := resolveVerifyExecutable(argv[0], root)
 		if binErr != nil {
 			return PRVerifyCmdResult{ExitCode: -1, Err: binErr}
 		}
 		resolvedArgv := make([]string, len(argv))
-		resolvedArgv[0] = canonicalBin
+		resolvedArgv[0] = execBin
 		copy(resolvedArgv[1:], argv[1:])
 
 		runCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -205,8 +292,18 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 			Mode:       sandbox.EgressDenyAll,
 			DenyRawIPs: true,
 		}
+		// The one place the command may write, and only this run uses it.
+		runTmp, tmpErr := os.MkdirTemp("", "manvi-verify-*")
+		if tmpErr != nil {
+			return PRVerifyCmdResult{ExitCode: -1, Err: fmt.Errorf("create the verification command's temporary directory: %w", tmpErr)}
+		}
+		defer removeVerifyTemp(runTmp)
+		if real, err := filepath.EvalSymlinks(runTmp); err == nil {
+			runTmp = real
+		}
 		wsSpec := sandbox.WorkspaceSpec{
 			WorktreeRoot: root,
+			TmpDir:       runTmp,
 			ReadOnly:     true,
 			EgressMode:   sandbox.EgressDenyAll,
 			EgressPolicy: &egressPolicy,
@@ -227,7 +324,7 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 		}
 		proc.ConfigureGroup(cmd)
 		cmd.Dir = dir
-		cmd.Env = sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv())
+		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), hostVerifyBuildEnv(runTmp)...)
 		var buf bytes.Buffer
 		cmd.Stdout = &buf
 		cmd.Stderr = &buf
@@ -243,9 +340,15 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 				exitCode = -1
 			}
 		}
+		output := buf.String()
+		program := strings.TrimSuffix(filepath.Base(argv[0]), ".exe")
+		if notReadyErr := classifyVerifyBuildNotReady(program, exitCode, output); notReadyErr != nil {
+			exitCode = -1
+			err = notReadyErr
+		}
 		return PRVerifyCmdResult{
 			ExitCode:   exitCode,
-			Output:     truncateReviewText(buf.String(), maxPRVerifyOutputExcerpt),
+			Output:     truncateReviewTail(output, maxPRVerifyOutputExcerpt),
 			DurationMS: dur,
 			TimedOut:   timedOut,
 			Err:        err,
@@ -327,21 +430,156 @@ func collectAffectedTestPaths(blast *mapclient.Blast, slicesIn []PRDevMapSlice) 
 }
 
 func planAffectedTests(root string, testPaths []string) affectedTestPlan {
-	shared := testplan.PlanTests(root, testPaths, testplan.Options{})
+	return planAffectedTestsWithChanged(root, nil, testPaths)
+}
+
+func changedRustFiles(changed []string) []string {
+	var rust []string
+	for _, f := range changed {
+		cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(f)))
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		if testplan.DetectLanguage(cleaned) == testplan.LangRust {
+			rust = append(rust, cleaned)
+		}
+	}
+	return rust
+}
+
+// planAffectedTestsWithChanged plans affected test commands for the shipped
+// review verification path. For non-Rust changes, behavior is identical to
+// testplan.PlanTests(root, testPaths). When Rust files are changed, each
+// changed Rust crate plus its transitive Cargo workspace dependents (matching
+// dctestselect's crate-dependent widening) are scheduled while excluding
+// crates outside the active Cargo workspace boundary.
+func planAffectedTestsWithChanged(root string, changed, testPaths []string) affectedTestPlan {
+	rustChanged := changedRustFiles(changed)
+	if len(rustChanged) == 0 {
+		shared := testplan.PlanTests(root, testPaths, testplan.Options{})
+		plan := affectedTestPlan{
+			GoModules:    make(map[string][]string),
+			RustCrates:   make(map[string][]string),
+			Groups:       shared.Groups,
+			Unsupported:  shared.Unsupported,
+			AllTestPaths: shared.AllTestPaths,
+		}
+		for _, g := range shared.Groups {
+			switch g.Kind {
+			case testplan.LangGo:
+				plan.GoModules[g.WorkDir] = slices.Clone(g.Targets)
+			case testplan.LangRust:
+				plan.RustCrates[g.WorkDir] = slices.Clone(g.Targets)
+			}
+		}
+		return plan
+	}
+
+	var nonRustTestPaths, rustTestPaths []string
+	for _, p := range testPaths {
+		cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(p)))
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		if testplan.DetectLanguage(cleaned) == testplan.LangRust {
+			rustTestPaths = append(rustTestPaths, cleaned)
+		} else {
+			nonRustTestPaths = append(nonRustTestPaths, p)
+		}
+	}
+
+	shared := testplan.PlanTests(root, nonRustTestPaths, testplan.Options{})
 	plan := affectedTestPlan{
 		GoModules:    make(map[string][]string),
 		RustCrates:   make(map[string][]string),
-		Groups:       shared.Groups,
-		Unsupported:  shared.Unsupported,
-		AllTestPaths: shared.AllTestPaths,
+		Groups:       slices.Clone(shared.Groups),
+		Unsupported:  slices.Clone(shared.Unsupported),
+		AllTestPaths: slices.Clone(shared.AllTestPaths),
 	}
 	for _, g := range shared.Groups {
-		switch g.Kind {
-		case testplan.LangGo:
+		if g.Kind == testplan.LangGo {
 			plan.GoModules[g.WorkDir] = slices.Clone(g.Targets)
-		case testplan.LangRust:
-			plan.RustCrates[g.WorkDir] = slices.Clone(g.Targets)
 		}
+	}
+
+	crates := unitSet{}
+	alone := map[string]bool{}
+	workspaces := map[string]*cargoWorkspace{}
+	getWorkspace := func(dir string) *cargoWorkspace {
+		w := workspaces[dir]
+		if w == nil {
+			w = readCargoWorkspace(root, dir)
+			workspaces[dir] = w
+		}
+		return w
+	}
+
+	for _, file := range rustChanged {
+		dir, ok := cargoWorkspaceOf(root, file)
+		if !ok {
+			plan.Unsupported = append(plan.Unsupported, file)
+			continue
+		}
+		w := getWorkspace(dir)
+		home, isCrate := crateOf(root, file)
+		name := w.names[home]
+		switch {
+		case isCrate && name != "" && w.complete:
+			crates.add(dir, w.dependents(name)...)
+		case isCrate && w.excludes(home):
+			alone[home] = true
+		default:
+			crates.all(dir)
+		}
+	}
+
+	for _, file := range rustTestPaths {
+		dir, ok := cargoWorkspaceOf(root, file)
+		if !ok {
+			plan.Unsupported = append(plan.Unsupported, file)
+			continue
+		}
+		w := getWorkspace(dir)
+		home, isCrate := crateOf(root, file)
+		name := w.names[home]
+		switch {
+		case isCrate && name != "":
+			crates.add(dir, name)
+		case isCrate && w.excludes(home):
+			// Excluded fixture/example crate outside the active workspace.
+		case isCrate && w.complete:
+			// Standalone crate outside active workspace members (e.g. examples/demo_trycmd).
+		default:
+			plan.Unsupported = append(plan.Unsupported, file)
+		}
+	}
+
+	for _, dir := range sortedNames(crates) {
+		argv, targets := cargoTest(root, dir), sortedNames(crates[dir])
+		if crates[dir] == nil {
+			argv, targets = append(argv, "--workspace"), []string{"--workspace"}
+		}
+		for _, c := range sortedNames(crates[dir]) {
+			argv = append(argv, "-p", c)
+		}
+		plan.RustCrates[dir] = slices.Clone(targets)
+		plan.Groups = append(plan.Groups, testplan.Group{
+			Kind:    testplan.LangRust,
+			Runner:  testplan.RunnerCargo,
+			WorkDir: dir,
+			Targets: targets,
+			Argv:    argv,
+		})
+	}
+	for _, dir := range sortedNames(alone) {
+		plan.RustCrates[dir] = []string{"."}
+		plan.Groups = append(plan.Groups, testplan.Group{
+			Kind:    testplan.LangRust,
+			Runner:  testplan.RunnerCargo,
+			WorkDir: dir,
+			Targets: []string{"."},
+			Argv:    cargoTest(root, dir),
+		})
 	}
 	return plan
 }
@@ -394,10 +632,12 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	// 2. Opt-in, default-off DevMap-selected affected tests.
 	runAffected := params.RunAffectedTests != nil && *params.RunAffectedTests
 	testPaths := collectAffectedTestPaths(blast, slicesIn)
+	rustChanged := changedRustFiles(changed)
 	if runAffected {
 		if affectedTestsGateOn() && execAllowed && len(changed) > 0 {
-			checks = append(checks, runAffectedTestsGate(ctx, root, changed, testPaths, false, runner)...)
-		} else if len(testPaths) == 0 {
+			baseline := gitBaselineCheck(root, params.BaseSHA, params.HeadSHA, m.Deps.RunVerificationCmd)
+			checks = append(checks, runAffectedTestsGate(ctx, root, changed, testPaths, false, runner, baseline)...)
+		} else if len(testPaths) == 0 && len(rustChanged) == 0 {
 			checks = append(checks, PRVerificationCheck{
 				Name:   "affected_tests",
 				Kind:   PRCheckKindAffectedTests,
@@ -405,15 +645,19 @@ func (m *PRReviewModule) runPRVerificationChecks(
 				Reason: affectedTestsZeroPathsReason(blast),
 			})
 		} else if !execAllowed {
+			targets := testPaths
+			if len(targets) == 0 {
+				targets = rustChanged
+			}
 			checks = append(checks, PRVerificationCheck{
 				Name:    "affected_tests",
 				Kind:    PRCheckKindAffectedTests,
 				Status:  PRCheckNotRun,
 				Reason:  "repository verification command execution is disabled by default; opt in via AllowVerificationExec",
-				Targets: testPaths,
+				Targets: targets,
 			})
 		} else {
-			checks = append(checks, runAffectedTestsInDir(ctx, root, testPaths, runner)...)
+			checks = append(checks, runAffectedTestsInDirWithChanged(ctx, root, changed, testPaths, runner)...)
 		}
 	}
 
@@ -489,6 +733,10 @@ func autoFixTestsUnavailable(blast *mapclient.Blast, testPaths []string) string 
 }
 
 func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string, runner PRVerifyCmdRunner) []PRVerificationCheck {
+	return runAffectedTestsInDirWithChanged(ctx, root, nil, testPaths, runner)
+}
+
+func runAffectedTestsInDirWithChanged(ctx context.Context, root string, changed, testPaths []string, runner PRVerifyCmdRunner) []PRVerificationCheck {
 	var checks []PRVerificationCheck
 	if len(testPaths) > maxPRAffectedTestPaths {
 		checks = append(checks, PRVerificationCheck{
@@ -500,7 +748,7 @@ func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string,
 		testPaths = testPaths[:maxPRAffectedTestPaths]
 	}
 
-	plan := planAffectedTests(root, testPaths)
+	plan := planAffectedTestsWithChanged(root, changed, testPaths)
 	runsExecuted := 0
 
 	for _, g := range plan.Groups {
@@ -598,6 +846,17 @@ func verifyCmdResultToCheck(name, kind string, targets []string, res PRVerifyCmd
 	return chk
 }
 
+// formatAutoFixCheckError formats a failed or unrun verification check error
+// for auto-fix results, retaining trailing failure lines so failing test names
+// remain visible in SkippedReason.
+func formatAutoFixCheckError(tc PRVerificationCheck) error {
+	base := fmt.Sprintf("affected test check %s %s: %s", tc.Name, tc.Status, tc.Reason)
+	if tc.Status == PRCheckFailed && strings.TrimSpace(tc.OutputExcerpt) != "" {
+		return fmt.Errorf("%s\n%s", base, truncateReviewTail(tc.OutputExcerpt, 1024))
+	}
+	return errors.New(base)
+}
+
 // scrubPRVerification scrubs verification check outputs (including
 // OutputExcerpt) fail-closed through the shared dc/redact structured scrubber.
 func scrubPRVerification(ctx context.Context, v *PRReviewVerification, scrubber *dcredact.Scrubber) error {
@@ -633,7 +892,7 @@ func writePRVerificationSection(b *strings.Builder, cov PRReviewCoverage, v PRRe
 		}
 		b.WriteString("\n")
 		if c.Status == PRCheckFailed && strings.TrimSpace(c.OutputExcerpt) != "" {
-			fmt.Fprintf(b, "  output:\n```\n%s\n```\n", truncateReviewText(c.OutputExcerpt, 1024))
+			fmt.Fprintf(b, "  output:\n```\n%s\n```\n", truncateReviewTail(c.OutputExcerpt, 1024))
 		}
 	}
 }
