@@ -103,6 +103,7 @@ type RunOptions struct {
 	// reducer they control. Nil means workflow.Reduce.
 	reduce      func(*workflow.Program, workflow.State, workflow.Event, map[string]workflow.Value) (workflow.State, []workflow.Command, error)
 	autoTracker *autoRecoveryTracker
+	press       *runtimePress
 }
 type RunResult struct {
 	Initial     workflow.State   `json:"initial"`
@@ -583,6 +584,9 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 	var cancelWork context.CancelFunc
 	var pending bool
 	var inputPending bool
+	// press is what the command launched last pressed by itself, if anything. It
+	// is dropped once the reducer has taken in that command's result.
+	var press *runtimePress
 	var assistedUsed bool
 	var reviewed [32]byte
 	var reviewedTakeover [32]byte
@@ -635,8 +639,11 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			}
 			executionErr = errors.Join(executionErr, fenceErr)
 		}
+		press.interrupt()
+		touched, _ := press.state()
+		receipts = append(receipts, press.takeReceipts()...)
 		if executionErr != nil && !s.Terminal() {
-			if inputPending || s.Phase == workflow.Acting || s.Phase == workflow.PostAction {
+			if inputPending || touched || s.Phase == workflow.Acting || s.Phase == workflow.PostAction {
 				s.Phase = workflow.Unknown
 			} else {
 				s.Phase = workflow.Failed
@@ -674,7 +681,13 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 	}
 	interruption := func(kind, reason string) workflow.Event {
 		e := workflow.Event{Kind: kind, Reason: reason}
-		if inputPending {
+		unresolved := press.interrupt()
+		if kind == "error" {
+			// As after any other act, an error before the screen was seen again
+			// leaves the outcome of a delivered press open too.
+			unresolved, _ = press.state()
+		}
+		if inputPending || unresolved {
 			e.Delivery = "unknown"
 		}
 		return e
@@ -781,12 +794,15 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 		workCtx, cancel := context.WithTimeout(ctx, workTimeout)
 		cancelWork = cancel
 		capturedSession := session
+		press = &runtimePress{}
+		workOpts := opts
+		workOpts.press = press
 		outputs := ownedState(s).Outputs
 		review := reviewed
 		// What the step was resolved against, to know the control it is about.
 		seen := r.Observation()
 		go func() {
-			result := perform(workCtx, opts, capturedSession, outputs, command, review, retained, seen)
+			result := perform(workCtx, workOpts, capturedSession, outputs, command, review, retained, seen)
 			select {
 			case results <- result:
 			case <-ctx.Done():
@@ -844,6 +860,8 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			// post-action capture, the capture after a recovery click, the first one
 			// after a resume). Only a frame that follows another frame since the
 			// last dispatch is.
+			pressed, unresolved := press.state()
+			receipts = append(receipts, press.takeReceipts()...)
 			switch result.command.Kind {
 			case "observe", "observe_after":
 				keeper.captured(result.retain)
@@ -950,6 +968,11 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					if observing && errors.As(result.err, &captureError) && captureError.Delivery == "not_sent" && captureError.Code == "external_interaction" {
 						result.event = workflow.Event{Kind: "external_interaction", ActionID: result.command.ActionID, FailureCode: captureError.Code, Reason: captureError.Error()}
 					}
+					if unresolved || (pressed && result.event.Kind == "error") {
+						// The press is an act the reducer did not ask for, so its phase
+						// cannot say that the outcome is open.
+						result.event = workflow.Event{Kind: "error", Delivery: "unknown", Reason: result.err.Error()}
+					}
 					if s.Phase == workflow.Acting {
 						delivery := "unknown"
 						if result.receipt == nil {
@@ -982,6 +1005,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				executionErr = err
 				continue
 			}
+			press = nil
 			if s.Phase != workflow.Paused {
 				publish()
 			} else {
@@ -1054,10 +1078,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				e := interruption("pause", "human takeover")
 				e.FailureCode = string(workflow.FailureHumanTakeover)
 				e.NextEpoch = updated.Epoch
+				receipts = append(receipts, press.takeReceipts()...)
 				_, err = apply(e)
 				if err != nil {
 					executionErr = err
 				} else {
+					press = nil
 					r.setController(ControllerHuman)
 				}
 			case "resume", "handback", "refresh", "focus":
