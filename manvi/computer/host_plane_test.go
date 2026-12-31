@@ -155,7 +155,7 @@ func TestABareNameDoesNotLeadIntoTheWorkingDirectory(t *testing.T) {
 		allowed string
 		want    SafetyDecision
 	}{{"listed-tool", SafetyDeny}, {tool, SafetyAllow}} {
-		sr := NewScriptRunner(ScriptPolicyConfig{AllowedBinaries: []string{tc.allowed}, AllowedRoots: []string{root}}, stubCommandGate{})
+		sr := NewScriptRunner(ScriptPolicyConfig{AllowedBinaries: []string{tc.allowed}, AllowedRoots: []string{root}, ReadOnlyCommands: []string{"listed-tool"}}, stubCommandGate{})
 		if d, rec := sr.Check(context.Background(), step, PrivacyPolicy{}); d != tc.want {
 			t.Errorf("listed as %q: %s %+v", tc.allowed, d, rec)
 		}

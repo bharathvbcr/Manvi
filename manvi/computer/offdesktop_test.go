@@ -211,6 +211,7 @@ func TestHeadlessExecScriptStripsProviderEnvAndChecksDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	approve(t, run, p)
 	res, err := run.Wait(context.Background())
 	if err != nil {
 		t.Fatal(err)

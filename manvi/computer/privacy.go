@@ -47,8 +47,8 @@ func (p PrivacyPolicy) approvedSurface() (Surface, bool) {
 // the application echoes back into them, because an application may reformat a
 // secret ("4111 1111 1111 1111") so that the literal-string Scrub no longer
 // recognises it. Every ladder rung of the step's target is included, so
-// whichever rung resolves is covered. A rung with no role, name or identifier
-// (a purely visual anchor) is skipped: an empty selector matches every node,
+// whichever rung resolves is covered. A rung with no role, name, identifier or
+// native path (a purely visual anchor) is skipped: an empty selector matches every node,
 // and a visual rung has no semantic node to name. Such a target stays covered
 // by the string match only.
 func sensitiveInputTargets(c workflow.Capability) []Selector {
@@ -64,7 +64,7 @@ func sensitiveInputTargets(c workflow.Capability) []Selector {
 			continue
 		}
 		for _, rung := range c.Targets[step.Target].Ladder() {
-			if s := selectorFrom(rung); s.Role != "" || s.Name != "" || s.Identifier != "" {
+			if s := selectorFrom(rung); s.Role != "" || s.Name != "" || s.Identifier != "" || len(s.NativePath) > 0 {
 				s.Visual = nil
 				out = append(out, s)
 			}

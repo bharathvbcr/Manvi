@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -151,6 +152,14 @@ func (p PrivacyPolicy) sensitive(n Node) bool { return p.sensitiveWith(p.matcher
 
 func (p PrivacyPolicy) sensitiveWith(m secretMatcher, n Node) bool {
 	for _, target := range p.SensitiveTargets {
+		if len(target.NativePath) > 0 && target.Role == "" && target.Name == "" && target.Identifier == "" {
+			// The path is all there is to go by. Beside another attribute it is not
+			// asked for: the control stays protected when it moves.
+			if slices.Equal(target.NativePath, n.Handle.osPath()) {
+				return true
+			}
+			continue
+		}
 		if (target.Role == "" || target.Role == n.Role) && (target.Name == "" || target.Name == n.Name) && (target.Identifier == "" || (n.Identifier != nil && target.Identifier == *n.Identifier)) {
 			return true
 		}

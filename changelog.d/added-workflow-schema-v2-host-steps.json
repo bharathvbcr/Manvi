@@ -1,10 +1,12 @@
 {
   "kind": "added",
   "consumers": ["jarvis"],
-  "summary": "Workflow `schema_version` 2 adds execution tiers and five step kinds that are not UI actions: `http_request` and `exec_script`, bounded by the host's `OffDesktopPolicy`, and `run_command`, `run_applescript` and `run_browser_script`, judged by the host's `ScriptRunner`. An overlay of schema_version 2 can narrow the script policy. A change effect always waits for a person's approval, and a change that was dispatched and did not succeed ends as `unknown`, never as `failed`. Schema version 1 artifacts are read as before and cannot use any of this.",
+  "summary": "Workflow `schema_version` 2 adds execution tiers and five step kinds that are not UI actions: `http_request` and `exec_script`, bounded by the host's `OffDesktopPolicy`, and `run_command`, `run_applescript` and `run_browser_script`, judged by the host's `ScriptRunner`. An overlay of schema_version 2 can narrow the script policy. A change effect always waits for a person's approval, and a change that was dispatched and did not succeed ends as `unknown`, never as `failed`. An artifact's `read` label is not taken on trust: `exec_script`, AppleScript and browser scripts always ask, and so does `run_command` unless the program cannot write or the host lists the command in `ScriptPolicyConfig.ReadOnlyCommands`. A change is never redirected, and a read that is redirected to another origin takes none of the step's headers along. `State.tier` names the tier a run is on. Schema version 1 artifacts are read as before and cannot use any of this.",
   "migration_steps": [
     "Set `schema_version` to 2 in a capability that uses a new step kind.",
     "Put an AppleScript or browser script in `script_text`; `script` is exec_script's program and arguments.",
+    "List the commands that a host has reviewed as read-only in `ScriptPolicyConfig.ReadOnlyCommands`; an unattended run of any other one waits for approval.",
+    "Run AppleScript through `run_applescript`; `run_command` and `exec_script` refuse `osascript`.",
     "Give run_command `argv`. A `command` beside it has to spell the same words, and a `command` alone cannot use shell syntax."
   ]
 }

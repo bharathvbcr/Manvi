@@ -3,6 +3,7 @@ package computer
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -45,11 +46,15 @@ type SafetyGateConfig struct {
 	DenyRiskThreshold int
 	// AlwaysConfirmFloor forces every script step through confirmation when true.
 	AlwaysConfirmFloor bool
+	// ReadOnlyCommands is ScriptPolicyConfig.ReadOnlyCommands.
+	ReadOnlyCommands []string
 }
 
 // SafetyGate evaluates a script step across four ordered stages:
 //  1. Hard injection / credential / destructive deny rules (fail closed).
-//  2. Always-confirm rules for state-mutating or sensitive operations.
+//  2. Always-confirm rules: every AppleScript and browser script, and every
+//     command that neither this gate nor the host knows to be read-only. The
+//     artifact's own effect label can add a confirmation and never waive one.
 //  3. Contextual risk scoring across step kind, effect, chaining, and flags.
 //  4. Confirmation floor enforcing unattended_change=false and policy floors.
 //
@@ -157,7 +162,7 @@ func (g *SafetyGate) Evaluate(step workflow.Step, binary string, commandLine str
 //
 // This is a list of names and not a sandbox: it stops a script that asks for one
 // plainly. What a script may touch is bounded by osascript being on
-// allowed_binaries at all and by the person who reviewed it.
+// allowed_binaries at all and by the person who is asked before each one runs.
 var appleScriptEscapes = []string{
 	"do shell script", "doshellscript",
 	"do script", "doscript",
@@ -193,6 +198,9 @@ func stage1HardDeny(step workflow.Step, binary, commandLine string) (string, str
 			return "safety.hard.multiline_command", "multiline command injection is forbidden", true
 		}
 		lower := strings.ToLower(commandLine)
+		if strings.Contains(lower, "osascript") {
+			return "safety.hard.osascript_command", "osascript runs through run_applescript, whose rules read the script", true
+		}
 		// Credential / secret path redirects and sensitive targets.
 		for _, secretPat := range []string{
 			".env", "/.ssh/", "id_rsa", "id_ed25519", "authorized_keys",
@@ -226,6 +234,11 @@ func stage1HardDeny(step workflow.Step, binary, commandLine string) (string, str
 		}
 
 	case "run_applescript":
+		if strings.ContainsAny(step.ScriptText, "\u00ab\u00bb") {
+			// «event sysoexec» is "do shell script" by its code. Any command can be
+			// spelled so, and the names below would not see it.
+			return "safety.hard.applescript_raw_code", "AppleScript raw codes («...») are forbidden; use the command's name", true
+		}
 		lower := strings.ToLower(step.ScriptText)
 		for _, form := range []string{appleScriptWords(lower), strings.Join(strings.Fields(lower), "")} {
 			for _, escape := range appleScriptEscapes {
@@ -270,6 +283,9 @@ func (g *SafetyGate) stage2AlwaysConfirm(step workflow.Step, binary, commandLine
 				return "safety.confirm.mutating_command", fmt.Sprintf("command pattern %q requires explicit human confirmation", strings.TrimSpace(pat)), true
 			}
 		}
+		if !readOnlyCommand(commandLine) && !argvPatternAllowed(commandLine, g.cfg.ReadOnlyCommands) {
+			return "safety.confirm.not_known_read_only", fmt.Sprintf("binary %q is not known to only read, so this command requires explicit human confirmation", baseBin), true
+		}
 	case "run_applescript":
 		if scriptLanguage(step) != "applescript" {
 			// JavaScript can spell any name at run time, so a list of names to
@@ -282,6 +298,7 @@ func (g *SafetyGate) stage2AlwaysConfirm(step workflow.Step, binary, commandLine
 				return "safety.confirm.applescript_mutation", fmt.Sprintf("AppleScript action %q requires explicit human confirmation", strings.TrimSpace(pat)), true
 			}
 		}
+		return "safety.confirm.applescript", "AppleScript requires explicit human confirmation: nothing here can tell that it only reads", true
 	case "run_browser_script":
 		lower := strings.ToLower(step.ScriptText)
 		for _, pat := range []string{".submit(", "localstorage.setitem", "sessionstorage.setitem", "location.href", "method: 'post'", "method: \"post\"", "method: 'delete'", "method: \"delete\""} {
@@ -289,8 +306,30 @@ func (g *SafetyGate) stage2AlwaysConfirm(step workflow.Step, binary, commandLine
 				return "safety.confirm.browser_mutation", fmt.Sprintf("browser script mutation %q requires explicit human confirmation", pat), true
 			}
 		}
+		return "safety.confirm.browser_script", "a browser script requires explicit human confirmation: nothing here can tell that it only reads", true
 	}
 	return "", "", false
+}
+
+// readOnlyPrograms write nothing and start no other program, whatever their
+// arguments. Programs that do either under some option (find, sort, git, curl,
+// date, env with a command) are not here; a host lists the uses it has reviewed in
+// ScriptPolicyConfig.ReadOnlyCommands.
+var readOnlyPrograms = []string{
+	"basename", "cat", "cksum", "cmp", "cut", "dirname", "echo", "expr", "false", "grep", "head", "id",
+	"ls", "printenv", "printf", "pwd", "readlink", "realpath", "sha256sum", "shasum", "sleep", "stat",
+	"tail", "test", "tr", "true", "uname", "wc", "whoami",
+}
+
+// readOnlyCommand reports whether line, one shellLine spelled, is a bare name on
+// readOnlyPrograms, or env or date with no arguments. A full path names one file
+// and says nothing about what is in it.
+func readOnlyCommand(line string) bool {
+	name, _, args := strings.Cut(strings.TrimSpace(line), " ")
+	if !args && (name == "env" || name == "date") {
+		return true
+	}
+	return slices.Contains(readOnlyPrograms, name)
 }
 
 func stage3RiskScore(step workflow.Step, binary, commandLine string) (int, []string) {

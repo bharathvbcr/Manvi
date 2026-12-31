@@ -152,8 +152,10 @@ func (c hostChild) run(ctx context.Context) (hostChildResult, error) {
 
 // scrubCut is Scrub for text that was cut off at a limit. A secret that straddles
 // the cut is not a whole occurrence any more, so what is left of it at the end is
-// dropped too.
+// dropped too. Whole occurrences go first: one at the very end can finish with the
+// characters it starts with, and taking those off would hide it from Scrub.
 func (p PrivacyPolicy) scrubCut(text string) string {
+	text = p.Scrub(text)
 	for _, secret := range p.Watched {
 		for n := min(len(secret)-1, len(text)); n > 0; n-- {
 			if strings.HasSuffix(text, secret[:n]) {
@@ -162,7 +164,7 @@ func (p PrivacyPolicy) scrubCut(text string) string {
 			}
 		}
 	}
-	return strings.ToValidUTF8(p.Scrub(text), "\uFFFD")
+	return strings.ToValidUTF8(text, "\uFFFD")
 }
 
 // snippet is at most limit bytes of text that has already been scrubbed, cut

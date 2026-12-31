@@ -31,6 +31,11 @@ type ScriptPolicyConfig struct {
 	AllowedEnvKeys        []string
 	AllowedBrowserOrigins []string
 	AlwaysConfirmBinaries []string
+	// ReadOnlyCommands are the command lines, written as AllowedArgvPatterns are,
+	// that the host vouches only read. A run_command with a read effect runs
+	// unasked if it matches one or is a program that cannot write; every other one
+	// waits for a person, because the effect is the artifact's own claim.
+	ReadOnlyCommands []string
 	// UnattendedChange stops the safety gate from asking for a change only
 	// because it is one. The run still does: workflow.Reduce sends every change
 	// effect to a person.
@@ -135,6 +140,7 @@ func NewScriptRunner(policy ScriptPolicyConfig, gate CommandPolicyGate) *ScriptR
 		SafetyGate: NewSafetyGate(SafetyGateConfig{
 			UnattendedChange:      policy.UnattendedChange,
 			AlwaysConfirmBinaries: policy.AlwaysConfirmBinaries,
+			ReadOnlyCommands:      policy.ReadOnlyCommands,
 		}),
 	}
 }
@@ -160,6 +166,7 @@ func (sr *ScriptRunner) safetyGate() *SafetyGate {
 	return NewSafetyGate(SafetyGateConfig{
 		UnattendedChange:      sr.Policy.UnattendedChange,
 		AlwaysConfirmBinaries: sr.Policy.AlwaysConfirmBinaries,
+		ReadOnlyCommands:      sr.Policy.ReadOnlyCommands,
 	})
 }
 

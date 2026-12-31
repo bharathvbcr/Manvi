@@ -149,12 +149,14 @@ func revalidateHumanAction(ctx context.Context, opts RunOptions, session Session
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	focuser, ok := opts.Desktop.(Focuser)
-	if !ok {
-		return result, errors.New("desktop cannot focus for human action revalidation")
-	}
-	if _, err := focuser.Focus(ctx, session); err != nil {
-		return result, err
+	if opts.Mode.RequiresForeground() {
+		focuser, ok := opts.Desktop.(Focuser)
+		if !ok {
+			return result, errors.New("desktop cannot focus for human action revalidation")
+		}
+		if _, err := focuser.Focus(ctx, session); err != nil {
+			return result, err
+		}
 	}
 	raw, err := opts.Desktop.Observe(ctx, session)
 	if err != nil {

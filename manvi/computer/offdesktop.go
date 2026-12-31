@@ -265,7 +265,7 @@ func failedDelivery(step workflow.Step, dispatched bool) string {
 	switch {
 	case !dispatched:
 		return "not_sent"
-	case step.Effect == "read":
+	case !step.MayChange():
 		return "failed"
 	}
 	return "unknown"
@@ -360,7 +360,7 @@ func runHTTPRequestStep(ctx context.Context, policy *OffDesktopPolicy, step work
 		}
 		req.Header.Set(k, v.Display())
 	}
-	client := buildSandboxedHTTPClient(policy, timeout)
+	client := buildSandboxedHTTPClient(policy, step, timeout)
 	resp, err := client.Do(req)
 	dispatched = connected.Load() || !asked.Load()
 	if err != nil {
@@ -382,7 +382,10 @@ func runHTTPRequestStep(ctx context.Context, policy *OffDesktopPolicy, step work
 	return val, text, dispatched, err
 }
 
-func buildSandboxedHTTPClient(policy *OffDesktopPolicy, timeout time.Duration) *http.Client {
+// buildSandboxedHTTPClient follows redirects for a read only: a person approved a
+// change for its own URL and no other. What the artifact put in the request, which
+// may be a credential under any name, stays with the origin it was written for.
+func buildSandboxedHTTPClient(policy *OffDesktopPolicy, step workflow.Step, timeout time.Duration) *http.Client {
 	base := policy.HTTPClient
 	var transport http.RoundTripper
 	if base != nil {
@@ -392,6 +395,9 @@ func buildSandboxedHTTPClient(policy *OffDesktopPolicy, timeout time.Duration) *
 		Transport: transport,
 		Timeout:   timeout,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if step.MayChange() {
+				return errors.New("http_request with a change effect was redirected, and a redirect is not what was approved")
+			}
 			if len(via) >= 5 {
 				return errors.New("http_request exceeded redirect limit")
 			}
@@ -404,9 +410,33 @@ func buildSandboxedHTTPClient(policy *OffDesktopPolicy, timeout time.Duration) *
 			if !policy.allowsURL(req.URL) {
 				return fmt.Errorf("http_request redirect host %q is not allowlisted", req.URL.Host)
 			}
+			if !sameOrigin(req.URL, via[0].URL) {
+				if req.Body != nil && req.Body != http.NoBody {
+					return errors.New("http_request redirect would send the request body to another origin")
+				}
+				// Each hop starts from the first request's headers, so a chain that
+				// comes back to the first origin has them again.
+				for name := range step.HTTP.Headers {
+					req.Header.Del(name)
+				}
+				req.Header.Del("Referer")
+			}
 			return nil
 		},
 	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "http" {
+			return "80"
+		}
+		return "443"
+	}
+	return a.Scheme == b.Scheme && normalHost(a.Hostname()) == normalHost(b.Hostname()) && port(a) == port(b)
 }
 
 // runExecScriptStep also reports whether the program was started.
@@ -444,6 +474,16 @@ func runExecScriptStep(ctx context.Context, policy *OffDesktopPolicy, step workf
 			return refuse(err)
 		}
 		args = append(args, v.Display())
+	}
+	// A person approved the step (workflow.Step.MayChange). What run_command
+	// refuses even then, this refuses too, on the arguments as they resolved.
+	argv := append([]string{spec.Binary}, args...)
+	line := shellLine(argv)
+	if status, reason, _ := scanScriptSecrets(line, ""); status != "clean" {
+		return refuse(fmt.Errorf("exec_script refused: %s", reason))
+	}
+	if _, reason, denied := stage1HardDeny(workflow.Step{Kind: "run_command"}, spec.Binary, line); denied {
+		return refuse(fmt.Errorf("exec_script refused: %s", reason))
 	}
 	timeout := stepTimeout(spec.TimeoutMillis, policy)
 	stepCtx, cancel := context.WithTimeout(ctx, timeout)

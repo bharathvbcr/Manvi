@@ -181,7 +181,38 @@ follows the same mode:
 A step that was only judged leaves a `planned_action` record and a `dry_run`
 receipt, and the plan goes on. If the step declares an output, the run ends there
 as not sent, because nothing produced the value. A change effect asks for its
-approval in every mode.
+approval in every mode. Pausing or cancelling a run in `dry_run` or `guide` never
+leaves an unknown outcome, because nothing was sent.
+
+The effect of a step is the artifact's own claim, so a host step is asked about
+unless its kind bears the claim out. `http_request` is held to it by the method.
+`run_command` runs unasked only if the program can write nothing under any option
+(`cat`, `grep`, `ls` and the like, by bare name) or the command matches
+`ScriptPolicyConfig.ReadOnlyCommands`, the host's own list. `exec_script`,
+`run_applescript` and `run_browser_script` always ask, and one that ran and failed
+ends as `outcome_unknown`. `osascript` is refused outside `run_applescript`, and
+AppleScript raw codes (`«event …»`) are refused in it, approved or not.
+
+A redirect of a change is refused: the person approved its URL and no other. A
+read follows redirects between allowlisted hosts, and one to another origin
+carries neither the step's headers nor a `Referer`, and is refused if it would
+carry a body.
+
+All tiers of an artifact share its digest and bytes. `State.tier` says which one a
+run is on; `Reduce` accepts no other, and `Replay` selects it from the whole
+artifact.
+
+Learned hints (`RunOptions.Hints`) can reorder a target's ladder and add
+fallbacks to it. `Observation.strategy_index` is the position that was tried;
+`ladder_rung`, set when the two differ, is the compiled rung, or the ladder's
+length plus the fallback's index. A visual fallback serves an approved click only
+and is bound to its pixels as a compiled anchor is. A learned recovery that the
+broker refuses leaves the step as it was; one that is in flight or whose outcome is
+lost makes the run's outcome unknown.
+
+`Run.Wait` returns after the last record. Work that was cancelled gets a few
+seconds to end and to be journaled; a record that comes later is refused with
+`ErrRunEnded`.
 
 Approval binds epoch, action and reviewed observation. After explicit approval,
 the runner focuses the attached window, captures it again and compares private

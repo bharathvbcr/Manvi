@@ -50,7 +50,7 @@ func newHostPlane(t *testing.T) *hostPlane {
 	}
 	runner := NewScriptRunner(ScriptPolicyConfig{
 		AllowedBinaries: []string{"touch", "osascript"}, AllowedRoots: []string{h.root}, AllowedEnvKeys: []string{"PATH"},
-		AllowedBrowserOrigins: []string{"https://bank.example.com"},
+		AllowedBrowserOrigins: []string{"https://bank.example.com"}, ReadOnlyCommands: []string{"touch *"},
 	}, stubCommandGate{fn: func(context.Context, CommandPolicyRequest) (CommandPolicyDecision, error) {
 		h.checks.Add(1)
 		return CommandPolicyDecision{Action: "allow"}, nil
@@ -127,6 +127,12 @@ func (h *hostPlane) countRecords(kind string) (n int) {
 	return n
 }
 
+// asksAPerson reports whether a step waits for approval. Only a request and a
+// command the host vouches for are read-only on the artifact's word.
+func asksAPerson(kind, effect string) bool {
+	return effect == "change" || (kind != "http_request" && kind != "run_command")
+}
+
 var hostStepKinds = []string{"http_request", "exec_script", "run_command", "run_applescript", "run_browser_script"}
 
 // A mode that promises no input promises that nothing happens at all: not a
@@ -143,7 +149,7 @@ func TestPreviewModesRunNoHostStep(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if effect == "change" {
+					if asksAPerson(kind, effect) {
 						approve(t, run, p)
 					}
 					res := finish(t, run)
@@ -196,6 +202,9 @@ func TestPreviewReportsWhatThePolicyRefuses(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if kind == "exec_script" {
+			approve(t, run, h.opts.Program)
+		}
 		if res := finish(t, run); res.State.Phase != workflow.Failed || h.ran(t) || h.countRecords("planned_action") != 0 {
 			t.Fatalf("%s: %+v", kind, res.State)
 		}
@@ -231,6 +240,9 @@ func TestBackgroundModeHostSteps(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if kind == "exec_script" {
+				approve(t, run, h.opts.Program)
+			}
 			res := finish(t, run)
 			allowed := kind != "run_applescript" && kind != "run_browser_script"
 			if h.ran(t) != allowed || (res.State.Phase == workflow.Completed) != allowed {
@@ -263,6 +275,9 @@ func TestHostStepsReportTheirDuration(t *testing.T) {
 		run, err := StartRun(context.Background(), h.opts)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if asksAPerson(kind, "read") {
+			approve(t, run, h.opts.Program)
 		}
 		res := finish(t, run)
 		if !h.ran(t) || res.State.Phase != workflow.Completed {
