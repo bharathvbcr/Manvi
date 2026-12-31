@@ -95,6 +95,7 @@
       "work.repositories.list",
       "work.repositories.put",
       "work.repositories.relink",
+      "work.review.learnings.append",
       "work.review.pr",
       "work.runs.cancel",
       "work.runs.claim",
@@ -484,6 +485,10 @@
       "passthrough": "dc-store",
       "deprecated": true
     },
+    "work.review.learnings.append": {
+      "params": "PRReviewLearningsAppendParams",
+      "result": "PRReviewLearningsAppendResult"
+    },
     "work.review.pr": {
       "params": "PRReviewParams",
       "result": "PRReviewResult"
@@ -748,6 +753,7 @@
     "work.repositories.list": "reject",
     "work.repositories.put": "reject",
     "work.repositories.relink": "reject",
+    "work.review.learnings.append": "reject",
     "work.review.pr": "reject",
     "work.runs.cancel": "reject",
     "work.runs.claim": "reject",
@@ -4541,6 +4547,93 @@
         }
       }
     },
+    "PRReviewLearningsAppendParams": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "action": {
+          "type": "string",
+          "required": false,
+          "omitempty": true,
+          "enum": [
+            "suppress"
+          ]
+        },
+        "author_role": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "category": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "checkout_path": {
+          "type": "string",
+          "required": true
+        },
+        "id": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "rule": {
+          "type": "string",
+          "required": true
+        },
+        "scope": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "source_event": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "source_pr": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        }
+      }
+    },
+    "PRReviewLearningsAppendResult": {
+      "type": "object",
+      "required": false,
+      "fields": {
+        "appended": {
+          "type": "boolean",
+          "required": true
+        },
+        "deduplicated": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "entry_id": {
+          "type": "string",
+          "required": true
+        },
+        "ok": {
+          "type": "boolean",
+          "required": true
+        },
+        "path": {
+          "type": "string",
+          "required": true
+        },
+        "sha256": {
+          "type": "string",
+          "required": true
+        },
+        "total_entries": {
+          "type": "integer",
+          "required": true
+        }
+      }
+    },
     "PRReviewParams": {
       "type": "object",
       "required": false,
@@ -6997,6 +7090,11 @@
                 "enum": [
                   "pr_gate"
                 ]
+              },
+              "suggested_patch": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
               }
             }
           }
@@ -9670,6 +9768,54 @@
                   }
                 }
               }
+            }
+          }
+        },
+        "walkthrough": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "files": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "change_type": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true,
+                    "enum": [
+                      "added",
+                      "modified",
+                      "deleted",
+                      "renamed"
+                    ]
+                  },
+                  "finding_count": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "path": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "summary": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              }
+            },
+            "overview": {
+              "type": "string",
+              "required": true
             }
           }
         }

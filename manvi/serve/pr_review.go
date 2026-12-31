@@ -93,8 +93,12 @@ const (
 	prReviewLedgerReadTimeout = 10 * time.Second
 	// autoFixContextLines and maxAutoFixReadBytes bound the file context an
 	// auto-fix request carries: a window around the finding, not the file.
-	autoFixContextLines = 80
-	maxAutoFixReadBytes = 32 << 10
+	autoFixContextLines      = 80
+	maxAutoFixReadBytes      = 32 << 10
+	maxAutoFixTotalReadBytes = 64 << 10
+	maxAutoFixFindings       = 8
+	// maxPRSuggestedPatchBytes bounds one inline comment's suggested_patch.
+	maxPRSuggestedPatchBytes = 4096
 	// maxAutoFixScanBytes bounds what is read to reach the window: a finding
 	// far into a huge file is refused rather than scanned to.
 	maxAutoFixScanBytes = 64 << 20
@@ -268,18 +272,34 @@ type PRReviewParams struct {
 
 // PRInlineComment is one structured inline PR comment returned to prgateapp.
 type PRInlineComment struct {
-	Path       string `json:"path"`
-	Line       int    `json:"line"`
-	Side       string `json:"side,omitempty"`
-	Severity   string `json:"severity"`
-	Persona    string `json:"persona"`
-	Quote      string `json:"quote,omitempty"`
-	Category   string `json:"category,omitempty"`
-	Confidence string `json:"confidence,omitempty"`
-	Body       string `json:"body"`
+	Path           string `json:"path"`
+	Line           int    `json:"line"`
+	Side           string `json:"side,omitempty"`
+	Severity       string `json:"severity"`
+	Persona        string `json:"persona"`
+	Quote          string `json:"quote,omitempty"`
+	Category       string `json:"category,omitempty"`
+	Confidence     string `json:"confidence,omitempty"`
+	Body           string `json:"body"`
+	SuggestedPatch string `json:"suggested_patch,omitempty"`
 	// Source is "pr_gate" on a comment made from PRReviewResult.PRGate, the gate
 	// this review ran itself, and empty on a reviewer's.
 	Source string `json:"source,omitempty" contract:"enum=pr_gate"`
+}
+
+// PRWalkthroughFile summarizes one reviewed file in PRReviewResult.Walkthrough.
+type PRWalkthroughFile struct {
+	Path         string `json:"path"`
+	ChangeType   string `json:"change_type,omitempty" contract:"enum=added|modified|deleted|renamed"`
+	Summary      string `json:"summary"`
+	FindingCount int    `json:"finding_count,omitempty"`
+}
+
+// PRReviewWalkthrough is the structured per-file walkthrough returned alongside
+// PRReviewResult.Summary.
+type PRReviewWalkthrough struct {
+	Overview string              `json:"overview"`
+	Files    []PRWalkthroughFile `json:"files,omitempty"`
 }
 
 // PRReviewBudgetSummary reports authoritative budget ledger settlement for the run.
@@ -348,14 +368,15 @@ const PRReviewDegradedLearningsUnreadable = "learnings_unreadable"
 
 // PRReviewResult is the structured answer from work.review.pr.
 type PRReviewResult struct {
-	OK                 bool              `json:"ok"`
-	ReviewRecord       dc.ReviewRecord   `json:"review_record"`
-	SigningPublicKey   string            `json:"signing_public_key,omitempty"`
-	Comments           []PRInlineComment `json:"comments,omitempty"`
-	Summary            string            `json:"summary"`
-	ReviewedHeadSHA    string            `json:"reviewed_head_sha"`
-	IncrementalFromSHA string            `json:"incremental_from_sha,omitempty"`
-	FilesReviewed      []string          `json:"files_reviewed,omitempty"`
+	OK                 bool                 `json:"ok"`
+	ReviewRecord       dc.ReviewRecord      `json:"review_record"`
+	SigningPublicKey   string               `json:"signing_public_key,omitempty"`
+	Comments           []PRInlineComment    `json:"comments,omitempty"`
+	Summary            string               `json:"summary"`
+	Walkthrough        *PRReviewWalkthrough `json:"walkthrough,omitempty"`
+	ReviewedHeadSHA    string               `json:"reviewed_head_sha"`
+	IncrementalFromSHA string               `json:"incremental_from_sha,omitempty"`
+	FilesReviewed      []string             `json:"files_reviewed,omitempty"`
 	// FilesOmitted names every changed file the reviewers were not shown, or
 	// not in full, and why; files_reviewed lists only what they were shown.
 	FilesOmitted []PRFileOmission `json:"files_omitted,omitempty"`
@@ -565,9 +586,12 @@ type PRReviewModule struct {
 	keyErr    error
 }
 
-// Configure registers work.review.pr on r.
+// Configure registers work.review.pr and work.review.learnings.append on r.
 func (m *PRReviewModule) Configure(r *Router) error {
-	return RegisterTypedRaw[PRReviewParams, PRReviewResult](r, OpWorkReviewPR, m.handleReviewPR, WithStrictUnknownFields())
+	if err := RegisterTypedRaw[PRReviewParams, PRReviewResult](r, OpWorkReviewPR, m.handleReviewPR, WithStrictUnknownFields()); err != nil {
+		return err
+	}
+	return RegisterTypedRaw[PRReviewLearningsAppendParams, PRReviewLearningsAppendResult](r, OpWorkReviewLearningsAppend, m.handleReviewLearningsAppend, WithStrictUnknownFields())
 }
 
 func (m *PRReviewModule) signingKey() (string, ed25519.PrivateKey, string, error) {
@@ -607,14 +631,14 @@ func defaultPRReviewPersonasFor(model, tier string) []PRReviewPersona {
 		{
 			ID:            "security-auditor-1",
 			Persona:       "security-auditor",
-			SystemPrompt:  "You are an independent read-only security auditor reviewing a pull request diff. Identify injection, auth, secret exposure, privilege escalation, or unsafe boundary issues. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"category\":\"...\",\"confidence\":\"high|medium|low\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.",
+			SystemPrompt:  "You are an independent read-only security auditor reviewing a pull request diff. Carefully inspect every added and modified hunk for concrete security defects: injection, auth/CORS/origin bypasses, timing side-channels, prototype pollution, symlink/path traversal, secret exposure, privilege escalation, or unsafe boundary checks. Report every real defect demonstrated in the diff; return an empty findings list only when no security defect is present. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"category\":\"...\",\"confidence\":\"high|medium|low\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\",\"suggested_patch\":\"...\"}]}.",
 			Model:         model,
 			InferenceTier: tier,
 		},
 		{
 			ID:            "correctness-reviewer-1",
 			Persona:       "correctness-reviewer",
-			SystemPrompt:  "You are an independent read-only correctness and reliability reviewer examining a pull request diff and its DevMap blast radius. Identify logic bugs, race conditions, error handling gaps, and invariant regressions. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"category\":\"...\",\"confidence\":\"high|medium|low\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\"}]}.",
+			SystemPrompt:  "You are an independent read-only correctness and reliability reviewer examining a pull request diff and its DevMap blast radius. Carefully inspect every added and modified hunk for concrete defects: logic bugs, unchecked panics/unwraps on untrusted input, bitmask/integer/float overflow errors, race conditions, error handling gaps, and invariant regressions. Report every real defect demonstrated in the diff; return an empty findings list only when no correctness defect is present. Return ONLY valid JSON matching {\"summary\":\"...\",\"findings\":[{\"id\":\"...\",\"severity\":\"blocker|major|nit\",\"category\":\"...\",\"confidence\":\"high|medium|low\",\"path\":\"...\",\"line\":1,\"quote\":\"...\",\"summary\":\"...\",\"suggested_patch\":\"...\"}]}.",
 			Model:         model,
 			InferenceTier: tier,
 		},
@@ -1480,8 +1504,16 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 						if quote != "" {
 							ic.Quote = quote
 						}
-					} else if ic.Quote == "" && quote != "" {
-						ic.Quote = quote
+						if f.SuggestedPatch != "" {
+							ic.SuggestedPatch = f.SuggestedPatch
+						}
+					} else {
+						if ic.Quote == "" && quote != "" {
+							ic.Quote = quote
+						}
+						if ic.SuggestedPatch == "" && f.SuggestedPatch != "" {
+							ic.SuggestedPatch = f.SuggestedPatch
+						}
 					}
 					ic.Body = fmt.Sprintf("**[%s · %s]** %s", mergedPersona, rf.Severity, e.summary)
 				}
@@ -1527,15 +1559,16 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 			case from == nil:
 				entry.inline = len(inlineComments)
 				inlineComments = append(inlineComments, PRInlineComment{
-					Path:       path,
-					Line:       f.Line,
-					Side:       "RIGHT",
-					Severity:   string(f.Severity),
-					Persona:    cleanPersona,
-					Quote:      quote,
-					Category:   normCategory,
-					Confidence: cleanConfidence,
-					Body:       fmt.Sprintf("**[%s · %s]** %s", cleanPersona, f.Severity, f.Summary),
+					Path:           path,
+					Line:           f.Line,
+					Side:           "RIGHT",
+					Severity:       string(f.Severity),
+					Persona:        cleanPersona,
+					Quote:          quote,
+					Category:       normCategory,
+					Confidence:     cleanConfidence,
+					Body:           fmt.Sprintf("**[%s · %s]** %s", cleanPersona, f.Severity, f.Summary),
+					SuggestedPatch: f.SuggestedPatch,
 				})
 			}
 			recorded = append(recorded, entry)
@@ -1845,6 +1878,13 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 	overallSummary += chain.summarySection(reviewKind, recordFindings, len(diffScope.FilesSkipped))
 	overallSummary += "\n\n" + prGateSummarySection(gate)
 	overallSummary += callers.summarySection() + prSeenSection(params, diffScope, gate, callers, prContext.report, verification)
+	walkthrough := buildPRReviewWalkthrough(diffScope, inlineComments, recordFindings, summaries)
+	if err := scrubPRReviewWalkthrough(ctx, dcScrubber, walkthrough); err != nil {
+		return zero, &Error{Code: ErrInternal, Message: fmt.Sprintf("scrub PR review egress: %v", err)}
+	}
+	if wtMD := renderPRReviewWalkthroughMarkdown(walkthrough); wtMD != "" {
+		overallSummary += "\n\n" + wtMD
+	}
 	if len(summaries) > 0 {
 		overallSummary += "\n\n" + strings.Join(summaries, "\n")
 	}
@@ -1878,6 +1918,7 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 		SigningPublicKey:   pubKeyB64,
 		Comments:           inlineComments,
 		Summary:            overallSummary,
+		Walkthrough:        walkthrough,
 		ReviewedHeadSHA:    params.HeadSHA,
 		IncrementalFromSHA: diffScope.IncrementalFromSHA,
 		FilesReviewed:      diffScope.FilesReviewed,
@@ -3312,15 +3353,16 @@ func invokeMeteredReviewResponse(ctx context.Context, provider llm.Provider, req
 }
 
 type personaFinding struct {
-	ID         string
-	Severity   dc.FindingSeverity
-	Path       string
-	Line       int
-	Quote      string
-	Summary    string
-	Persona    string
-	Category   string
-	Confidence string
+	ID             string
+	Severity       dc.FindingSeverity
+	Path           string
+	Line           int
+	Quote          string
+	Summary        string
+	Persona        string
+	Category       string
+	Confidence     string
+	SuggestedPatch string
 }
 
 // reviewReply is the JSON a reviewer is asked to return. Findings is a
@@ -3329,14 +3371,15 @@ type personaFinding struct {
 type reviewReply struct {
 	Summary  string `json:"summary"`
 	Findings *[]struct {
-		ID         string `json:"id"`
-		Severity   string `json:"severity"`
-		Path       string `json:"path"`
-		Line       int    `json:"line"`
-		Quote      string `json:"quote"`
-		Summary    string `json:"summary"`
-		Category   string `json:"category,omitempty"`
-		Confidence string `json:"confidence,omitempty"`
+		ID             string `json:"id"`
+		Severity       string `json:"severity"`
+		Path           string `json:"path"`
+		Line           int    `json:"line"`
+		Quote          string `json:"quote"`
+		Summary        string `json:"summary"`
+		Category       string `json:"category,omitempty"`
+		Confidence     string `json:"confidence,omitempty"`
+		SuggestedPatch string `json:"suggested_patch,omitempty"`
 	} `json:"findings"`
 }
 
@@ -3391,15 +3434,16 @@ func parsePersonaResponse(persona, raw string) (string, []personaFinding, error)
 			return truncateReviewText(strings.TrimSpace(raw), 512), nil, fmt.Errorf("finding %d has invalid category: %w", i+1, err)
 		}
 		out = append(out, personaFinding{
-			ID:         sanitizeReviewSingleLine(f.ID, 128),
-			Severity:   sev,
-			Path:       strings.TrimSpace(f.Path),
-			Line:       f.Line,
-			Quote:      f.Quote,
-			Summary:    summary,
-			Persona:    sanitizeReviewSingleLine(persona, 256),
-			Category:   sanitizeReviewSingleLine(cat, 256),
-			Confidence: conf,
+			ID:             sanitizeReviewSingleLine(f.ID, 128),
+			Severity:       sev,
+			Path:           strings.TrimSpace(f.Path),
+			Line:           f.Line,
+			Quote:          f.Quote,
+			Summary:        summary,
+			Persona:        sanitizeReviewSingleLine(persona, 256),
+			Category:       sanitizeReviewSingleLine(cat, 256),
+			Confidence:     conf,
+			SuggestedPatch: sanitizeReviewSuggestedPatch(f.SuggestedPatch, maxPRSuggestedPatchBytes),
 		})
 	}
 	return strings.TrimSpace(parsed.Summary), out, nil
@@ -3524,20 +3568,36 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		res.SkippedReason = "fork pull requests are not eligible for auto-fix"
 		return res, 0, 0
 	}
-	var target *PRInlineComment
+	maxFiles := params.AutoFix.MaxFiles
+	if maxFiles <= 0 {
+		maxFiles = 3
+	}
+	var targets []*PRInlineComment
+	var targetPaths []string
+	seenTargetPaths := make(map[string]struct{}, maxFiles)
 	for i := range comments {
 		c := &comments[i]
 		if c.Path == "" || checkPRReviewRepoPath(c.Path) != nil {
 			continue
 		}
 		// Compared after normalising, so "./a.go" in AllowPaths names a.go.
-		if !autoFixPathAllowed(c.Path, params.AutoFix.AllowPaths, c.Path) {
+		if !autoFixPathAllowed(c.Path, params.AutoFix.AllowPaths, []string{c.Path}) {
 			continue
 		}
-		target = c
-		break
+		norm := dc.NormalizePlanPath(c.Path)
+		if _, exists := seenTargetPaths[norm]; !exists {
+			if len(seenTargetPaths) >= maxFiles {
+				continue
+			}
+			seenTargetPaths[norm] = struct{}{}
+			targetPaths = append(targetPaths, c.Path)
+		}
+		targets = append(targets, c)
+		if len(targets) >= maxAutoFixFindings {
+			break
+		}
 	}
-	if target == nil {
+	if len(targets) == 0 {
 		res.SkippedReason = "no qualifying localized finding for auto-fix"
 		return res, 0, 0
 	}
@@ -3553,16 +3613,60 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		}
 	}
 
-	// Read a bounded line window around target.Line without loading the full file.
-	fileWindow, startLine, endLine, truncated, err := readBoundedLineWindow(ctx, root, target.Path, target.Line, autoFixContextLines, maxAutoFixReadBytes)
-	if err != nil {
-		res.SkippedReason = fmt.Sprintf("unable to read target file: %v", err)
-		return res, 0, 0
+	// Read bounded line windows around each qualifying finding without exceeding
+	// per-file or total auto-fix context bounds.
+	type autoFixWindow struct {
+		path      string
+		startLine int
+		endLine   int
+		truncated bool
+		content   string
 	}
-	// A NUL byte means the target is not text: a patch to it could not be
-	// applied by line, and its bytes are not a prompt.
-	if strings.ContainsRune(fileWindow, 0) || !utf8.ValidString(fileWindow) {
-		res.SkippedReason = "target file is not UTF-8 text, so auto-fix does not patch it"
+	var windows []autoFixWindow
+	var keptTargets []*PRInlineComment
+	keptPathSet := make(map[string]struct{}, len(targetPaths))
+	var keptPaths []string
+	totalReadBytes := 0
+	for _, target := range targets {
+		remaining := maxAutoFixTotalReadBytes - totalReadBytes
+		if remaining <= 0 {
+			break
+		}
+		limit := min(maxAutoFixReadBytes, remaining)
+		fileWindow, startLine, endLine, truncated, err := readBoundedLineWindow(ctx, root, target.Path, target.Line, autoFixContextLines, limit)
+		if err != nil {
+			if len(keptTargets) == 0 {
+				res.SkippedReason = fmt.Sprintf("unable to read target file: %v", err)
+				return res, 0, 0
+			}
+			continue
+		}
+		// A NUL byte means the target is not text: a patch to it could not be
+		// applied by line, and its bytes are not a prompt.
+		if strings.ContainsRune(fileWindow, 0) || !utf8.ValidString(fileWindow) {
+			if len(keptTargets) == 0 {
+				res.SkippedReason = "target file is not UTF-8 text, so auto-fix does not patch it"
+				return res, 0, 0
+			}
+			continue
+		}
+		totalReadBytes += len(fileWindow)
+		keptTargets = append(keptTargets, target)
+		norm := dc.NormalizePlanPath(target.Path)
+		if _, ok := keptPathSet[norm]; !ok {
+			keptPathSet[norm] = struct{}{}
+			keptPaths = append(keptPaths, target.Path)
+		}
+		windows = append(windows, autoFixWindow{
+			path:      target.Path,
+			startLine: startLine,
+			endLine:   endLine,
+			truncated: truncated,
+			content:   fileWindow,
+		})
+	}
+	if len(keptTargets) == 0 || len(windows) == 0 {
+		res.SkippedReason = "no qualifying localized finding for auto-fix"
 		return res, 0, 0
 	}
 
@@ -3583,12 +3687,34 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		}
 	}
 
-	windowHeader := fmt.Sprintf("Current file (%s, lines %d-%d):", target.Path, startLine, endLine)
-	if truncated {
-		windowHeader = fmt.Sprintf("Current file (%s, bounded window lines %d-%d):", target.Path, startLine, endLine)
+	var fixPromptBuf strings.Builder
+	if len(keptTargets) == 1 {
+		target := keptTargets[0]
+		w := windows[0]
+		windowHeader := fmt.Sprintf("Current file (%s, lines %d-%d):", target.Path, w.startLine, w.endLine)
+		if w.truncated {
+			windowHeader = fmt.Sprintf("Current file (%s, bounded window lines %d-%d):", target.Path, w.startLine, w.endLine)
+		}
+		fmt.Fprintf(&fixPromptBuf, "Generate a minimal unified diff (git apply format, starting with --- a/%s and +++ b/%s) fixing ONLY this finding:\nPath: %s:%d\nFinding: %s\n\n%s\n%s\n\nReturn ONLY the unified diff.",
+			target.Path, target.Path, target.Path, target.Line, target.Body, windowHeader, w.content)
+	} else {
+		fmt.Fprintf(&fixPromptBuf, "Generate a single minimal unified diff (git apply format, with --- a/<path> and +++ b/<path> headers for each modified file) fixing ONLY these %d findings:\n", len(keptTargets))
+		for i, target := range keptTargets {
+			fmt.Fprintf(&fixPromptBuf, "\nFinding %d:\nPath: %s:%d\nFinding: %s\n", i+1, target.Path, target.Line, target.Body)
+			if target.SuggestedPatch != "" {
+				fmt.Fprintf(&fixPromptBuf, "Suggested replacement:\n%s\n", target.SuggestedPatch)
+			}
+		}
+		for _, w := range windows {
+			windowHeader := fmt.Sprintf("Current file (%s, lines %d-%d):", w.path, w.startLine, w.endLine)
+			if w.truncated {
+				windowHeader = fmt.Sprintf("Current file (%s, bounded window lines %d-%d):", w.path, w.startLine, w.endLine)
+			}
+			fmt.Fprintf(&fixPromptBuf, "\n%s\n%s\n", windowHeader, w.content)
+		}
+		fixPromptBuf.WriteString("\nReturn ONLY the unified diff.")
 	}
-	fixPrompt := fmt.Sprintf("Generate a minimal unified diff (git apply format, starting with --- a/%s and +++ b/%s) fixing ONLY this finding:\nPath: %s:%d\nFinding: %s\n\n%s\n%s\n\nReturn ONLY the unified diff.",
-		target.Path, target.Path, target.Path, target.Line, target.Body, windowHeader, fileWindow)
+	fixPrompt := fixPromptBuf.String()
 	fixReq := llm.Request{
 		Model:       model,
 		System:      "You generate minimal, surgical unified git diffs to fix verified code review findings. Output only valid unified diff text.",
@@ -3651,11 +3777,6 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		return res, usage.InputTokens, usage.OutputTokens
 	}
 
-	maxFiles := params.AutoFix.MaxFiles
-	if maxFiles <= 0 {
-		maxFiles = 3
-	}
-
 	// Create an isolated worktree to validate, apply, and deterministically verify the patch.
 	wtParent, err := os.MkdirTemp("", "manvi-autofix-wt-*")
 	if err != nil {
@@ -3681,8 +3802,8 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		_, _ = scanGit(context.Background(), root, "worktree", "remove", "--force", wtDir)
 	}()
 
-	policyTask := synthesizeAutoFixTask(params, target.Path)
-	approvedPaths, err := validateAutoFixDiffFiles(wtDir, parsedFiles, policyTask, params.AutoFix.AllowPaths, target.Path, maxFiles)
+	policyTask := synthesizeAutoFixTask(params, keptPaths)
+	approvedPaths, err := validateAutoFixDiffFiles(wtDir, parsedFiles, policyTask, params.AutoFix.AllowPaths, keptPaths, maxFiles)
 	if err != nil {
 		res.SkippedReason = fmt.Sprintf("candidate patch rejected by policy gate: %v", err)
 		return res, usage.InputTokens, usage.OutputTokens
@@ -3702,7 +3823,7 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		res.SkippedReason = "candidate patch made no file changes"
 		return res, usage.InputTokens, usage.OutputTokens
 	}
-	changed, err := validateAutoFixWorktreeChanges(wtDir, wtChanges, policyTask, params.AutoFix.AllowPaths, target.Path, maxFiles)
+	changed, err := validateAutoFixWorktreeChanges(wtDir, wtChanges, policyTask, params.AutoFix.AllowPaths, keptPaths, maxFiles)
 	if err != nil {
 		res.SkippedReason = fmt.Sprintf("candidate patch rejected after worktree audit: %v", err)
 		return res, usage.InputTokens, usage.OutputTokens
@@ -3719,7 +3840,11 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 
 	res.PatchDiff = patchDiff
 	res.FilesChanged = changed
-	res.CommitMessage = fmt.Sprintf("fix: address PR review finding in %s", target.Path)
+	if len(keptTargets) == 1 {
+		res.CommitMessage = fmt.Sprintf("fix: address PR review finding in %s", keptTargets[0].Path)
+	} else {
+		res.CommitMessage = fmt.Sprintf("fix: address %d PR review findings across %d file(s)", len(keptTargets), len(changed))
+	}
 	return res, usage.InputTokens, usage.OutputTokens
 }
 
@@ -4359,14 +4484,14 @@ func prReviewTaskID(params PRReviewParams) string {
 	return "pr-review"
 }
 
-func synthesizeAutoFixTask(params PRReviewParams, targetPath string) *dc.Task {
+func synthesizeAutoFixTask(params PRReviewParams, targetPaths []string) *dc.Task {
 	taskID := strings.TrimSpace(params.TaskID)
 	if taskID == "" {
 		taskID = "pr-review-autofix"
 	}
 	allowed := params.AutoFix.AllowPaths
 	if len(allowed) == 0 {
-		allowed = []string{targetPath}
+		allowed = targetPaths
 	}
 	planned := make([]dc.PlannedFile, 0, len(allowed))
 	for _, p := range allowed {
@@ -4389,7 +4514,7 @@ func synthesizeAutoFixTask(params PRReviewParams, targetPath string) *dc.Task {
 	}
 }
 
-func autoFixPathAllowed(path string, allowPaths []string, targetPath string) bool {
+func autoFixPathAllowed(path string, allowPaths []string, targetPaths []string) bool {
 	clean := dc.NormalizePlanPath(path)
 	if len(allowPaths) > 0 {
 		for _, allowed := range allowPaths {
@@ -4399,7 +4524,12 @@ func autoFixPathAllowed(path string, allowPaths []string, targetPath string) boo
 		}
 		return false
 	}
-	return dc.NormalizePlanPath(targetPath) == clean
+	for _, target := range targetPaths {
+		if dc.NormalizePlanPath(target) == clean {
+			return true
+		}
+	}
+	return false
 }
 
 func evaluateAutoFixPolicyPath(wtDir, path string, op dc.Operation, task *dc.Task) error {
@@ -4419,7 +4549,7 @@ func evaluateAutoFixPolicyPath(wtDir, path string, op dc.Operation, task *dc.Tas
 	return nil
 }
 
-func validateAutoFixDiffFiles(wtDir string, parsed []parsedDiffFile, task *dc.Task, allowPaths []string, targetPath string, maxFiles int) ([]string, error) {
+func validateAutoFixDiffFiles(wtDir string, parsed []parsedDiffFile, task *dc.Task, allowPaths []string, targetPaths []string, maxFiles int) ([]string, error) {
 	seen := make(map[string]struct{}, len(parsed))
 	approved := make([]string, 0, len(parsed))
 	for _, f := range parsed {
@@ -4468,7 +4598,7 @@ func validateAutoFixDiffFiles(wtDir string, parsed []parsedDiffFile, task *dc.Ta
 			if strings.ContainsAny(p, `*?[]\`) {
 				return nil, fmt.Errorf("path %q holds a wildcard character, which auto-fix does not accept", p)
 			}
-			if !autoFixPathAllowed(p, allowPaths, targetPath) {
+			if !autoFixPathAllowed(p, allowPaths, targetPaths) {
 				// Still run policy gate so hard-rule denials take precedence when applicable.
 				if err := evaluateAutoFixPolicyPath(wtDir, p, f.Op, task); err != nil {
 					return nil, err
@@ -4494,7 +4624,7 @@ func validateAutoFixDiffFiles(wtDir string, parsed []parsedDiffFile, task *dc.Ta
 	return approved, nil
 }
 
-func validateAutoFixWorktreeChanges(wtDir string, changes []worktreeChange, task *dc.Task, allowPaths []string, targetPath string, maxFiles int) ([]string, error) {
+func validateAutoFixWorktreeChanges(wtDir string, changes []worktreeChange, task *dc.Task, allowPaths []string, targetPaths []string, maxFiles int) ([]string, error) {
 	seen := make(map[string]struct{}, len(changes))
 	files := make([]string, 0, len(changes))
 	for _, ch := range changes {
@@ -4507,7 +4637,7 @@ func validateAutoFixWorktreeChanges(wtDir string, changes []worktreeChange, task
 		if ch.Op == dc.OpDelete {
 			return nil, fmt.Errorf("auto-fix worktree deleted %q", ch.Path)
 		}
-		if !autoFixPathAllowed(ch.Path, allowPaths, targetPath) {
+		if !autoFixPathAllowed(ch.Path, allowPaths, targetPaths) {
 			return nil, fmt.Errorf("worktree modified disallowed path %q", ch.Path)
 		}
 		if err := evaluateAutoFixPolicyPath(wtDir, ch.Path, ch.Op, task); err != nil {
@@ -4931,4 +5061,139 @@ func prReviewRedactionLayer(s *dcredact.Scrubber) string {
 		return "dcredact"
 	}
 	return "builtin"
+}
+
+// sanitizeReviewSuggestedPatch cleans an optional per-finding code replacement
+// while preserving newlines and indentation, bounding length at maxBytes.
+func sanitizeReviewSuggestedPatch(raw string, maxBytes int) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	s := strings.ToValidUTF8(raw, "\uFFFD")
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\r':
+			return '\n'
+		case r == '\n' || r == '\t':
+			return r
+		case r < 0x20 || r == 0x7f:
+			return -1
+		}
+		return r
+	}, s)
+	s = strings.TrimRight(s, "\n")
+	if strings.TrimSpace(s) == "" {
+		return ""
+	}
+	if maxBytes > 0 && len(s) > maxBytes {
+		cut := maxBytes
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = strings.TrimRight(s[:cut], "\n")
+	}
+	return s
+}
+
+// buildPRReviewWalkthrough constructs a deterministic structured per-file
+// walkthrough from the reviewed diff scope, findings, and reviewer summaries.
+func buildPRReviewWalkthrough(scope prDiffScope, comments []PRInlineComment, findings []dc.ReviewFinding, summaries []string) *PRReviewWalkthrough {
+	type diffStat struct {
+		added, removed int
+		changeType     string
+	}
+	stats := make(map[string]*diffStat, len(scope.FilesReviewed))
+	var cur *diffStat
+	pendingChangeType := "modified"
+	for _, line := range strings.Split(strings.ReplaceAll(scope.DiffText, "\r\n", "\n"), "\n") {
+		switch {
+		case strings.HasPrefix(line, "diff --git "):
+			cur = nil
+			pendingChangeType = "modified"
+		case strings.HasPrefix(line, "new file mode "):
+			pendingChangeType = "added"
+		case strings.HasPrefix(line, "deleted file mode "):
+			pendingChangeType = "deleted"
+		case strings.HasPrefix(line, "rename to "):
+			pendingChangeType = "renamed"
+		case strings.HasPrefix(line, "+++ b/"):
+			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ b/"))
+			if p != "" {
+				st := stats[p]
+				if st == nil {
+					st = &diffStat{changeType: pendingChangeType}
+					stats[p] = st
+				} else if pendingChangeType != "modified" {
+					st.changeType = pendingChangeType
+				}
+				cur = st
+			}
+		case strings.HasPrefix(line, "+++ /dev/null"):
+			if cur != nil {
+				cur.changeType = "deleted"
+			}
+		case cur != nil && strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++"):
+			cur.added++
+		case cur != nil && strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---"):
+			cur.removed++
+		}
+	}
+
+	findingCounts := make(map[string]int, len(scope.FilesReviewed))
+	for _, c := range comments {
+		if c.Path != "" {
+			findingCounts[c.Path]++
+		}
+	}
+
+	files := make([]PRWalkthroughFile, 0, len(scope.FilesReviewed))
+	for _, p := range scope.FilesReviewed {
+		st := stats[p]
+		ct := "modified"
+		added, removed := 0, 0
+		if st != nil {
+			ct = st.changeType
+			added, removed = st.added, st.removed
+		}
+		fc := findingCounts[p]
+		summary := fmt.Sprintf("%s (+%d/-%d lines)", ct, added, removed)
+		if fc > 0 {
+			summary = fmt.Sprintf("%s (+%d/-%d lines, %d finding(s))", ct, added, removed, fc)
+		}
+		files = append(files, PRWalkthroughFile{
+			Path:         p,
+			ChangeType:   ct,
+			Summary:      summary,
+			FindingCount: fc,
+		})
+	}
+
+	overview := fmt.Sprintf("Reviewed %d file(s) with %d recorded finding(s) and %d inline comment(s).",
+		len(scope.FilesReviewed), len(findings), len(comments))
+	if len(summaries) > 0 {
+		overview += " " + sanitizeReviewSingleLine(summaries[0], 300)
+	}
+	return &PRReviewWalkthrough{
+		Overview: overview,
+		Files:    files,
+	}
+}
+
+// renderPRReviewWalkthroughMarkdown renders a structured PRReviewWalkthrough as
+// a concise Markdown section for inclusion alongside overallSummary.
+func renderPRReviewWalkthroughMarkdown(w *PRReviewWalkthrough) string {
+	if w == nil || (strings.TrimSpace(w.Overview) == "" && len(w.Files) == 0) {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("### Walkthrough\n")
+	if strings.TrimSpace(w.Overview) != "" {
+		b.WriteString(strings.TrimSpace(w.Overview))
+		b.WriteString("\n")
+	}
+	for _, f := range w.Files {
+		fmt.Fprintf(&b, "- `%s`: %s\n", f.Path, f.Summary)
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
