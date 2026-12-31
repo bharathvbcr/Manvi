@@ -96,7 +96,7 @@ def compile_replay_binary(out_bin: Path) -> None:
         return
     if "updates to go.mod needed" in proc.stderr:
         # Compile against a temporary go.mod copy so the repository's pinned
-        # `go 1.27.0` + `toolchain go1.27.5` split in manvi/go.mod stays untouched.
+        # `go` and `toolchain` lines in manvi/go.mod stay untouched.
         tmp_mod = out_bin.parent / "go.mod"
         tmp_sum = out_bin.parent / "go.sum"
         tmp_mod.write_text((MANVI_GO_DIR / "go.mod").read_text(encoding="utf-8"), encoding="utf-8")
