@@ -312,8 +312,10 @@ The body is where the reasoning goes, and this repository would rather have too
 much of it than too little — the comments in `verify.sh` and the
 [hardening ledger](docs/HARDENING_LEDGER.md) are what a commit body grows into.
 
-**Add a [changelog](CHANGELOG.md) entry** under **Unreleased**, in the same
-commit as the change. Entries written afterwards are reconstructions.
+**Add a changelog fragment** in [`changelog.d/`](changelog.d/README.md), in the
+same commit as the change, and run `node scripts/render-changelog.mjs`, which
+writes [`CHANGELOG.md`](CHANGELOG.md) from the fragments. Entries written
+afterwards are reconstructions.
 
 **A defect worth remembering goes in the
 [hardening ledger](docs/HARDENING_LEDGER.md)**, with its root cause and the
