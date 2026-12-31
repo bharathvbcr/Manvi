@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1383,6 +1384,16 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				a.Text = &text
 			}
 		}
+		if a.Kind == "key_chord" {
+			if err := workflow.ValidateKeyChord(command.Step.Modifiers, command.Step.Key); err != nil {
+				r.err = err
+				return r
+			}
+			if len(command.Step.Modifiers) > 0 {
+				a.Modifiers = append([]string(nil), command.Step.Modifiers...)
+			}
+			a.Key = command.Step.Key
+		}
 		if actionIsSensitive(opts, command, targetNode) {
 			a.Sensitive = true
 		}
@@ -1786,6 +1797,8 @@ func guideOverlayLabel(opts RunOptions, command workflow.Command, a Action, targ
 		} else {
 			label = fmt.Sprintf("Scroll %s", target)
 		}
+	case "key_chord":
+		label = fmt.Sprintf("Press %s in %s", strings.Join(append(slices.Clone(a.Modifiers), a.Key), "+"), target)
 	default:
 		label = fmt.Sprintf("%s %s", a.Kind, target)
 	}

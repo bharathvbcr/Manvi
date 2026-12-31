@@ -943,6 +943,8 @@ fn dispatch(
                         || action.y.is_some()
                         || action.text.is_some()
                         || action.scroll_y.is_some()
+                        || action.modifiers.is_some()
+                        || action.key.is_some()
                     {
                         return Err(error(
                             "invalid_action",
@@ -2612,6 +2614,103 @@ mod tests {
                 .unwrap_err()
                 .code,
             "mode_violation"
+        );
+    }
+    #[test]
+    fn key_chord_approve_and_validation_enforces_normalized_tokens() {
+        let (mut sessions, _) = fixture();
+        let mut pending = HashMap::new();
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let mut counter = 0;
+
+        // Valid key_chord approve succeeds and returns a single-use approval_id.
+        let approve_ok = Request {
+            id: "approve-chord-1".into(),
+            op: "approve".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "action_id": "chord-1",
+                "observation_id": "observed",
+                "target_id": "field",
+                "kind": "key_chord",
+                "modifiers": ["ctrl", "shift"],
+                "key": "tab",
+                "effect": "read"
+            }),
+        };
+        let approved = dispatch(
+            &approve_ok,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut counter,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(approved["approval_id"].as_str().is_some());
+
+        // Invalid modifier alias ("cmd" instead of normalized "meta") is rejected.
+        let approve_bad_mod = Request {
+            id: "approve-chord-2".into(),
+            op: "approve".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "action_id": "chord-2",
+                "observation_id": "observed",
+                "target_id": "field",
+                "kind": "key_chord",
+                "modifiers": ["cmd"],
+                "key": "f",
+                "effect": "read"
+            }),
+        };
+        assert_eq!(
+            dispatch(
+                &approve_bad_mod,
+                &mut sessions,
+                &mut pending,
+                &tx,
+                &mut counter,
+                &mut None,
+            )
+            .unwrap_err()
+            .code,
+            "invalid_action"
+        );
+
+        // Missing key is rejected.
+        let approve_no_key = Request {
+            id: "approve-chord-3".into(),
+            op: "approve".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "action_id": "chord-3",
+                "observation_id": "observed",
+                "target_id": "field",
+                "kind": "key_chord",
+                "modifiers": ["ctrl"],
+                "effect": "read"
+            }),
+        };
+        assert_eq!(
+            dispatch(
+                &approve_no_key,
+                &mut sessions,
+                &mut pending,
+                &tx,
+                &mut counter,
+                &mut None,
+            )
+            .unwrap_err()
+            .code,
+            "invalid_action"
         );
     }
 }

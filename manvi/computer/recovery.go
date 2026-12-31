@@ -10,7 +10,7 @@ func validateRecovery(c Control, o *Observation, enabled, used bool) (Selector, 
 	if o == nil || o.ID == "" || c.ObservationID != o.ID || a.ObservationID != o.ID || c.Epoch != o.Epoch || a.ActionID == "" || c.ActionID != a.ActionID {
 		return Selector{}, errors.New("assisted recovery requires the current observation and action identity")
 	}
-	if a.Effect != "read" || (a.Kind != "press" && a.Kind != "click") || a.Text != nil || a.X != nil || a.Y != nil || a.ScrollY != nil || a.ApprovalID != "" {
+	if a.Effect != "read" || (a.Kind != "press" && a.Kind != "click") || a.Text != nil || a.X != nil || a.Y != nil || a.ScrollY != nil || a.Key != "" || len(a.Modifiers) != 0 || a.ApprovalID != "" {
 		return Selector{}, errors.New("assisted recovery only permits semantic read-only Back/Dismiss button input")
 	}
 	for _, n := range o.Nodes {

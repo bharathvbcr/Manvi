@@ -426,6 +426,8 @@ type Action struct {
 	X             *float64 `json:"x,omitempty"`
 	Y             *float64 `json:"y,omitempty"`
 	ScrollY       *int32   `json:"scroll_y,omitempty"`
+	Modifiers     []string `json:"modifiers,omitempty"`
+	Key           string   `json:"key,omitempty"`
 	Effect        string   `json:"effect"`
 	ApprovalID    string   `json:"approval_id,omitempty"`
 	RecoveryScope string   `json:"recovery_scope,omitempty"`

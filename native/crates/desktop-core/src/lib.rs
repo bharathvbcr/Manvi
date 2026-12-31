@@ -891,6 +891,7 @@ pub enum ActionKind {
     TypeText,
     Click,
     Scroll,
+    KeyChord,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -915,6 +916,10 @@ pub struct Action {
     pub y: Option<f64>,
     #[serde(default)]
     pub scroll_y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modifiers: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
     pub effect: Effect,
     #[serde(default)]
     pub approval_id: Option<String>,
@@ -924,6 +929,53 @@ pub struct Action {
     /// and post-action readback must never return raw values across IPC.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sensitive: bool,
+}
+
+/// Returns true if `token` is a canonical lowercase modifier token.
+pub fn is_valid_modifier_token(token: &str) -> bool {
+    matches!(token, "ctrl" | "alt" | "shift" | "meta")
+}
+
+/// Returns true if `token` is a canonical lowercase key token.
+pub fn is_valid_key_token(token: &str) -> bool {
+    if token.len() == 1 {
+        let b = token.as_bytes()[0];
+        return b.is_ascii_lowercase()
+            || b.is_ascii_digit()
+            || matches!(
+                b,
+                b'+' | b'-' | b'=' | b'[' | b']' | b'\\' | b';' | b'\'' | b',' | b'.' | b'/' | b'`'
+            );
+    }
+    matches!(
+        token,
+        "enter"
+            | "tab"
+            | "escape"
+            | "space"
+            | "backspace"
+            | "delete"
+            | "up"
+            | "down"
+            | "left"
+            | "right"
+            | "home"
+            | "end"
+            | "page_up"
+            | "page_down"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+    )
 }
 
 impl Action {
@@ -978,6 +1030,57 @@ impl Action {
             return Err(DesktopError::new(
                 "invalid_action",
                 "Scroll must be between -20 and 20, excluding zero",
+            ));
+        }
+        if matches!(self.kind, ActionKind::KeyChord) {
+            if self.text.is_some()
+                || self.x.is_some()
+                || self.y.is_some()
+                || self.scroll_y.is_some()
+            {
+                return Err(DesktopError::new(
+                    "invalid_action",
+                    "Key chord cannot carry text, coordinate, or scroll fields",
+                ));
+            }
+            let Some(key) = self.key.as_deref() else {
+                return Err(DesktopError::new(
+                    "invalid_action",
+                    "Key chord requires a normalized key token",
+                ));
+            };
+            if !is_valid_key_token(key) {
+                return Err(DesktopError::new(
+                    "invalid_action",
+                    "Key chord key token is not valid or normalized",
+                ));
+            }
+            if let Some(mods) = &self.modifiers {
+                if mods.len() > 4 {
+                    return Err(DesktopError::new(
+                        "invalid_action",
+                        "Key chord supports at most 4 modifiers",
+                    ));
+                }
+                for (i, m) in mods.iter().enumerate() {
+                    if !is_valid_modifier_token(m) {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "Key chord modifier token is not valid or normalized",
+                        ));
+                    }
+                    if mods[..i].iter().any(|prev| prev == m) {
+                        return Err(DesktopError::new(
+                            "invalid_action",
+                            "Key chord modifiers must not repeat",
+                        ));
+                    }
+                }
+            }
+        } else if self.key.is_some() || self.modifiers.as_ref().is_some_and(|m| !m.is_empty()) {
+            return Err(DesktopError::new(
+                "invalid_action",
+                "Modifiers and key are only valid on key_chord actions",
             ));
         }
         Ok(())
@@ -1328,6 +1431,8 @@ mod tests {
             x: None,
             y: None,
             scroll_y: None,
+            modifiers: None,
+            key: None,
             effect: Effect::Change,
             approval_id: None,
             recovery_scope: None,
@@ -1355,6 +1460,8 @@ mod tests {
             x: None,
             y: None,
             scroll_y: None,
+            modifiers: None,
+            key: None,
             effect: Effect::Read,
             approval_id: None,
             recovery_scope: None,
@@ -1805,5 +1912,56 @@ mod tests {
             replies.iter().map(|r| r.ok).collect::<Vec<_>>(),
             [true, true, true, false]
         );
+    }
+    #[test]
+    fn key_chord_validation_enforces_normalized_tokens_and_exclusive_fields() {
+        let base = Action {
+            action_id: "chord-1".into(),
+            observation_id: "obs-1".into(),
+            target_id: "node-0".into(),
+            kind: ActionKind::KeyChord,
+            text: None,
+            x: None,
+            y: None,
+            scroll_y: None,
+            modifiers: Some(vec!["ctrl".into(), "shift".into()]),
+            key: Some("tab".into()),
+            sensitive: false,
+            effect: Effect::Read,
+            approval_id: None,
+            recovery_scope: None,
+        };
+        base.validate().unwrap();
+        let serialized = serde_json::to_string(&base).unwrap();
+        assert!(serialized.contains("\"kind\":\"key_chord\""));
+
+        let mut no_mods = base.clone();
+        no_mods.modifiers = None;
+        no_mods.key = Some("escape".into());
+        no_mods.validate().unwrap();
+
+        let mut missing_key = base.clone();
+        missing_key.key = None;
+        assert_eq!(missing_key.validate().unwrap_err().code, "invalid_action");
+
+        let mut bad_mod = base.clone();
+        bad_mod.modifiers = Some(vec!["cmd".into()]);
+        assert_eq!(bad_mod.validate().unwrap_err().code, "invalid_action");
+
+        let mut dup_mod = base.clone();
+        dup_mod.modifiers = Some(vec!["ctrl".into(), "ctrl".into()]);
+        assert_eq!(dup_mod.validate().unwrap_err().code, "invalid_action");
+
+        let mut bad_key = base.clone();
+        bad_key.key = Some("F99".into());
+        assert_eq!(bad_key.validate().unwrap_err().code, "invalid_action");
+
+        let mut stray_text = base.clone();
+        stray_text.text = Some("nope".into());
+        assert_eq!(stray_text.validate().unwrap_err().code, "invalid_action");
+
+        let mut wrong_kind = base.clone();
+        wrong_kind.kind = ActionKind::Press;
+        assert_eq!(wrong_kind.validate().unwrap_err().code, "invalid_action");
     }
 }

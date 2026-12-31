@@ -56,10 +56,10 @@ use windows::{
                 SetThreadDpiAwarenessContext,
             },
             Input::KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-                KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-                MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-                SendInput, VIRTUAL_KEY,
+                INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+                KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+                MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+                MOUSEINPUT, SendInput, VIRTUAL_KEY,
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, EnumWindows, GA_ROOT, GetAncestor,
@@ -921,7 +921,10 @@ fn act(
                     .SetValue(&text)
                     .map_err(|e| native(e).uncertain())?;
             }
-            ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll
+            ActionKind::TypeText
+            | ActionKind::Click
+            | ActionKind::Scroll
+            | ActionKind::KeyChord
                 if mode == SessionMode::Background =>
             {
                 background_input(automation, &element, target, action)?;
@@ -990,6 +993,49 @@ fn act(
                         ));
                     }
                     send(&pointer_events(x, y, &action.kind, action.scroll_y)?)?;
+                }
+            }
+            ActionKind::KeyChord => {
+                if !fresh.foreground || GetForegroundWindow() != hwnd(window.window_id)? {
+                    return Err(err(
+                        "foreground_mismatch",
+                        "Physical key chord requires the exact foreground window",
+                    ));
+                }
+                let key_token = action.key.as_deref().ok_or_else(|| {
+                    err(
+                        "invalid_action",
+                        "Key chord requires a normalized key token",
+                    )
+                })?;
+                let key_vk = windows_key_vk(key_token)?;
+                let mut mod_vks = Vec::new();
+                // '+' shares the '=' key, one shift level up.
+                if key_token == "+"
+                    && !action
+                        .modifiers
+                        .iter()
+                        .flatten()
+                        .any(|modifier| modifier == "shift")
+                {
+                    mod_vks.push(windows_modifier_vk("shift")?);
+                }
+                for m in action.modifiers.as_deref().unwrap_or(&[]) {
+                    mod_vks.push(windows_modifier_vk(m)?);
+                }
+                let mut events = Vec::with_capacity((mod_vks.len() + 1) * 2);
+                for &vk in &mod_vks {
+                    events.push(windows_key_input(vk, Default::default()));
+                }
+                events.push(windows_key_input(key_vk, Default::default()));
+                events.push(windows_key_input(key_vk, KEYEVENTF_KEYUP));
+                for &vk in mod_vks.iter().rev() {
+                    events.push(windows_key_input(vk, KEYEVENTF_KEYUP));
+                }
+                if let Err(failure) = send(&events) {
+                    // A partial insertion must not leave the keyboard held down.
+                    let _ = send(&events[events.len() - mod_vks.len() - 1..]);
+                    return Err(failure);
                 }
             }
         }
@@ -1354,4 +1400,97 @@ pub fn run_overlay_worker() -> Result<()> {
         overlay = Some(window);
         Ok(())
     })
+}
+
+fn windows_key_input(
+    vk: VIRTUAL_KEY,
+    mut flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS,
+) -> INPUT {
+    // Navigation keys and the Windows key are extended keys. Without the flag
+    // Windows takes them for the numeric keypad's, which cancels a held shift.
+    if matches!(vk.0, 0x21..=0x28 | 0x2E | 0x5B) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn windows_modifier_vk(token: &str) -> Result<VIRTUAL_KEY> {
+    match token {
+        "ctrl" => Ok(VIRTUAL_KEY(0x11)),  // VK_CONTROL
+        "alt" => Ok(VIRTUAL_KEY(0x12)),   // VK_MENU
+        "shift" => Ok(VIRTUAL_KEY(0x10)), // VK_SHIFT
+        "meta" => Ok(VIRTUAL_KEY(0x5B)),  // VK_LWIN
+        _ => Err(err(
+            "invalid_action",
+            "Unsupported key chord modifier token",
+        )),
+    }
+}
+
+fn windows_key_vk(token: &str) -> Result<VIRTUAL_KEY> {
+    if token.len() == 1 {
+        let b = token.as_bytes()[0];
+        if b.is_ascii_lowercase() {
+            return Ok(VIRTUAL_KEY(u16::from(b.to_ascii_uppercase())));
+        }
+        if b.is_ascii_digit() {
+            return Ok(VIRTUAL_KEY(u16::from(b)));
+        }
+        let code = match b {
+            b'+' | b'=' => 0xBB, // VK_OEM_PLUS
+            b'-' => 0xBD,        // VK_OEM_MINUS
+            b'[' => 0xDB,        // VK_OEM_4
+            b']' => 0xDD,        // VK_OEM_6
+            b'\\' => 0xDC,       // VK_OEM_5
+            b';' => 0xBA,        // VK_OEM_1
+            b'\'' => 0xDE,       // VK_OEM_7
+            b',' => 0xBC,        // VK_OEM_COMMA
+            b'.' => 0xBE,        // VK_OEM_PERIOD
+            b'/' => 0xBF,        // VK_OEM_2
+            b'`' => 0xC0,        // VK_OEM_3
+            _ => return Err(err("invalid_action", "Unsupported key chord key token")),
+        };
+        return Ok(VIRTUAL_KEY(code));
+    }
+    let code = match token {
+        "enter" => 0x0D,
+        "tab" => 0x09,
+        "escape" => 0x1B,
+        "space" => 0x20,
+        "backspace" => 0x08,
+        "delete" => 0x2E,
+        "up" => 0x26,
+        "down" => 0x28,
+        "left" => 0x25,
+        "right" => 0x27,
+        "home" => 0x24,
+        "end" => 0x23,
+        "page_up" => 0x21,
+        "page_down" => 0x22,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "f6" => 0x75,
+        "f7" => 0x76,
+        "f8" => 0x77,
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f11" => 0x7A,
+        "f12" => 0x7B,
+        _ => return Err(err("invalid_action", "Unsupported key chord key token")),
+    };
+    Ok(VIRTUAL_KEY(code))
 }

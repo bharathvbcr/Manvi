@@ -1034,14 +1034,16 @@ async fn act(
                 }
             }
         }
-        ActionKind::Click | ActionKind::Scroll if mode == SessionMode::Background => {
+        ActionKind::Click | ActionKind::Scroll | ActionKind::KeyChord
+            if mode == SessionMode::Background =>
+        {
             if !matches!(action.kind, ActionKind::Scroll)
                 || !try_atspi_background_scroll(connection, object, action.scroll_y.unwrap_or(0))
                     .await?
             {
                 return Err(err(
                     "foreground_mismatch",
-                    "Physical pointer input is unavailable in background mode",
+                    "Physical input is unavailable in background mode",
                 ));
             }
         }
@@ -1064,6 +1066,9 @@ async fn act(
                 ));
             }
             display.pointer(&fresh, b, action, || Ok(()))?;
+        }
+        ActionKind::KeyChord => {
+            keyboard_chord(display, &fresh, action)?;
         }
     }
     // Dispatch latency excludes the bounded readback poll that follows it.
@@ -1138,6 +1143,126 @@ async fn readback_linux(
         target_secure: action.sensitive || before_target.is_some_and(|n| n.secure),
         ..ActionReadback::default()
     })
+}
+fn keyboard_chord(display: &Display, window: &Window, action: &Action) -> Result<()> {
+    let first = display.connection.setup().min_keycode;
+    let count = display
+        .connection
+        .setup()
+        .max_keycode
+        .checked_sub(first)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| err("keyboard_mapping_unavailable", "Invalid X11 keycode range"))?;
+    let mapping = display
+        .connection
+        .get_keyboard_mapping(first, count)
+        .map_err(native)?
+        .reply()
+        .map_err(native)?;
+    let modifiers = display
+        .connection
+        .get_modifier_mapping()
+        .map_err(native)?
+        .reply()
+        .map_err(native)?;
+    let key = action.key.as_deref().ok_or_else(|| {
+        err(
+            "invalid_action",
+            "Key chord requires a normalized key token",
+        )
+    })?;
+    let chord_mods = action.modifiers.as_deref().unwrap_or(&[]);
+    let plan = crate::keyboard::plan_chord(
+        first,
+        mapping.keysyms_per_keycode,
+        &mapping.keysyms,
+        &modifiers.keycodes,
+        chord_mods,
+        key,
+    )?;
+    let current = display.window(u32::try_from(window.window_id).map_err(native)?)?;
+    if current.process_identity != window.process_identity
+        || !current.foreground
+        || !current.bounds.near(window.bounds, 0.0)
+    {
+        return Err(err(
+            "foreground_mismatch",
+            "Key chord requires the exact attached window in the foreground",
+        ));
+    }
+    display.unobscured(&current)?;
+    let focus = display
+        .connection
+        .get_input_focus()
+        .map_err(native)?
+        .reply()
+        .map_err(native)?;
+    if u64::from(focus.focus) != window.window_id {
+        return Err(err(
+            "focus_required",
+            "Native keyboard recipient is not the attached X11 window",
+        ));
+    }
+    let keys = display
+        .connection
+        .query_keymap()
+        .map_err(native)?
+        .reply()
+        .map_err(native)?;
+    let pointer = display
+        .connection
+        .query_pointer(display.root)
+        .map_err(native)?
+        .reply()
+        .map_err(native)?;
+    if keys.keys.iter().any(|v| *v != 0) || u16::from(pointer.mask) != 0 {
+        return Err(err(
+            "keyboard_busy",
+            "User input or modifiers are held; physical key chord is refused",
+        ));
+    }
+    let mut pressed = Vec::with_capacity(plan.modifiers.len() + 1);
+    let mut cookies = Vec::with_capacity((plan.modifiers.len() + 1) * 2);
+    let mut failure = None;
+    for code in plan
+        .modifiers
+        .iter()
+        .copied()
+        .chain(std::iter::once(plan.key))
+    {
+        pressed.push(code);
+        match display
+            .connection
+            .xtest_fake_input(2, code, 0, display.root, 0, 0, 0)
+        {
+            Ok(cookie) => cookies.push(cookie),
+            Err(e) => {
+                failure = Some(native(e));
+                break;
+            }
+        }
+    }
+    for code in pressed.into_iter().rev() {
+        match display
+            .connection
+            .xtest_fake_input(3, code, 0, display.root, 0, 0, 0)
+        {
+            Ok(cookie) => cookies.push(cookie),
+            Err(e) => failure = Some(native(e)),
+        }
+    }
+    if let Err(e) = display.connection.flush() {
+        failure = Some(native(e));
+    }
+    for cookie in cookies {
+        if let Err(e) = cookie.check() {
+            failure = Some(native(e));
+        }
+    }
+    if let Some(e) = failure {
+        return Err(e.uncertain());
+    }
+    Ok(())
 }
 async fn keyboard_text(
     display: &Display,

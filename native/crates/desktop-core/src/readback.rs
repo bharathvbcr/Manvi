@@ -171,7 +171,7 @@ pub fn evaluate_readback_snapshot(
                 value_changed || fp_changed
             }
         }
-        ActionKind::Press | ActionKind::Click => {
+        ActionKind::Press | ActionKind::Click | ActionKind::KeyChord => {
             toggle_changed
                 || value_changed
                 || target_disappeared
@@ -347,6 +347,8 @@ mod tests {
             x: None,
             y: None,
             scroll_y: None,
+            modifiers: None,
+            key: None,
             effect: Effect::Read,
             approval_id: None,
             recovery_scope: None,
