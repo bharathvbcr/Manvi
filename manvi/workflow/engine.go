@@ -478,8 +478,16 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 	s := previous.Clone()
 	s.Sequence = event.Sequence
 	s.ElapsedMillis = event.ElapsedMillis
+	// notSent says the pending act cannot have reached the application: the host
+	// refused it before dispatch, or the run's mode sends no input.
+	notSent := event.Delivery == "not_sent"
 	if s.ElapsedMillis > int64(p.spec.Limits.ActiveSeconds)*1000 {
-		if s.Phase == Acting || event.Delivery == "unknown" {
+		// A cancel, pause or error speaks of whatever is pending. Any other event
+		// speaks of the action it names, and that name is not checked yet.
+		if event.Kind != "cancel" && event.Kind != "pause" && event.Kind != "error" {
+			notSent = notSent && event.ActionID == s.ActionID(p)
+		}
+		if (s.Phase == Acting && !notSent) || event.Delivery == "unknown" {
 			s.Phase = Unknown
 		} else {
 			s.Phase = Failed
@@ -487,9 +495,6 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		s.settle(FailureDeadline, "active execution deadline exceeded")
 		return s, nil, nil
 	}
-	// notSent says the pending act cannot have reached the application: the run's
-	// mode sends no input.
-	notSent := event.Delivery == "not_sent"
 	if event.Kind == "cancel" {
 		if (s.Phase == Acting && !notSent) || event.Delivery == "unknown" {
 			s.Phase = Unknown
