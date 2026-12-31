@@ -17,7 +17,8 @@ import shutil
 import subprocess
 import sys
 
-CONFLICT_RE = re.compile(r"^(<{7}(?: |$)|={7}$|>{7}(?: |$))")
+# "=======" alone also underlines a heading, so only the other two are looked for.
+CONFLICT_RE = re.compile(r"^(<{7}(?: |$)|>{7}(?: |$))")
 
 
 def _read_text(path: str) -> str | None:
@@ -60,63 +61,6 @@ def check_json(paths: list[str]) -> list[str]:
     return errors
 
 
-def _structural_yaml_check(path: str, text: str) -> list[str]:
-    """Fallback YAML syntax validator when PyYAML and Ruby Psych are absent."""
-    errors: list[str] = []
-    in_block_scalar = False
-    block_indent = 0
-    lines = text.split("\n")
-    for lineno, raw_line in enumerate(lines, 1):
-        line = raw_line.rstrip("\r")
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        if in_block_scalar:
-            if indent > block_indent:
-                continue
-            in_block_scalar = False
-        if line.startswith("\t") or re.match(r"^ +\t", line):
-            errors.append(f"{path}:{lineno}: tab character used for YAML indentation")
-            continue
-        if stripped in ("---", "..."):
-            continue
-        # Detect unclosed single/double quotes on single-line scalars.
-        in_single = False
-        in_double = False
-        escaped = False
-        for ch in stripped:
-            if escaped:
-                escaped = False
-                continue
-            if ch == "\\" and in_double:
-                escaped = True
-                continue
-            if ch == "'" and not in_double:
-                in_single = not in_single
-            elif ch == '"' and not in_single:
-                in_double = not in_double
-            elif ch == "#" and not in_single and not in_double:
-                break
-        if in_single or in_double:
-            errors.append(f"{path}:{lineno}: unterminated quote in YAML line")
-            continue
-        if re.search(r":\s*[|>][+-]?\d*\s*(#.*)?$", stripped):
-            in_block_scalar = True
-            block_indent = indent
-            continue
-        # Check for obvious malformed mapping keys (missing space after colon on non-URL/non-time).
-        if not stripped.startswith(("-", "[", "]", "{", "}", "'", '"')) and ":" in stripped:
-            key, _, rest = stripped.partition(":")
-            if not key.strip():
-                errors.append(f"{path}:{lineno}: empty YAML mapping key")
-            elif rest and not rest.startswith((" ", "\t")):
-                # Allow flow collections or quoted keys containing colons.
-                if not re.match(r"^https?://", stripped):
-                    errors.append(f"{path}:{lineno}: missing space after ':' in YAML mapping")
-    return errors
-
-
 def check_yaml(paths: list[str]) -> list[str]:
     regular = [p for p in paths if not os.path.islink(p) and os.path.isfile(p)]
     if not regular:
@@ -155,15 +99,9 @@ def check_yaml(paths: list[str]) -> list[str]:
             errors.append(msg)
         return errors
 
-    for path in regular:
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                text = fh.read()
-        except (OSError, UnicodeDecodeError) as exc:
-            errors.append(f"{path}: {exc}")
-            continue
-        errors.extend(_structural_yaml_check(path, text))
-    return errors
+    # No parser means no answer, and guessing at the syntax line by line refuses
+    # valid files (an apostrophe in a plain value) and passes broken ones.
+    return ["no YAML parser: install PyYAML (pip install pyyaml) or ruby"]
 
 
 def check_trailing_whitespace(paths: list[str]) -> list[str]:

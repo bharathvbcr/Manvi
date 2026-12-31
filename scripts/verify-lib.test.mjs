@@ -516,7 +516,7 @@ test("every job that runs verify.sh runs the log guards, and the long jobs are b
   const splitJobs = (wf) =>
     wf.slice(wf.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
   const verifyJobs = splitJobs(WORKFLOW);
-  assert.deepEqual(verifyJobs.map((j) => j.split(":")[0]).sort(), ["devcouncil-main-compat", "gate", "source-parity", "windows"]);
+  assert.deepEqual(verifyJobs.map((j) => j.split(":")[0]).sort(), ["devcouncil-main-compat", "gate", "route", "source-parity", "windows"]);
   assert.doesNotMatch(WORKFLOW, /^\s*schedule:/m, "schedule trigger belongs in nightly-verify.yml, not verify.yml");
 
   const nightlyJobs = splitJobs(NIGHTLY_WORKFLOW);

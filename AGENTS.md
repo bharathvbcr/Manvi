@@ -65,7 +65,7 @@ bash scripts/fetch-modules.sh --link-main
 
 | Leg | Primary Checks |
 |---|---|
-| `go-test` | Go format/vet/tests, hosttelemetry tests, coverage (>= 78% statement coverage, zero skipped tests), Serve NDJSON wire smoke (`scripts/smoke-serve-wire.mjs`), optional `--race`. |
+| `go-test` | Go format/vet/tests, hosttelemetry tests, coverage (>= 78% statement coverage; every skipped test is named), Serve NDJSON wire smoke (`scripts/smoke-serve-wire.mjs`), optional `--race`. |
 | `rust` | `crates/` `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo audit`, `cargo test`, DevCouncil host / gusset cgo checks. |
 | `checks` | `scripts/verify-lib.test.mjs` and release/script unit tests, `golangci-lint` enforced set + debt ratchet (`manvi/.golangci.yml`, `manvi/.golangci-debt.yml`), `govulncheck`, `nilaway`, `native/` `cargo fmt`/`clippy`/`test`, stack docs, parity matrix, benchmark docs, contracts, mermaid, HTML a11y, research ledger, gap registry, Jarvis consumer compat, footprint gate, optional `--fuzz`. |
 | `bench` | Python benchmark harness suites, `ruff check --no-cache bench scripts/*.py` (against `ruff.toml`), offline `manvibench` replay regression gate. |
@@ -137,5 +137,5 @@ rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clipp
 - **Never bypass hooks**: `git commit --no-verify` / `-n` is refused by the command gate.
 - **Keep `manvi/go.mod` dependencies allowlisted**: any new Go dependency outside `allowed_base` / `allowed_cgo` in `verify.sh` fails the gate.
 - **Keep `manvi/go.mod` language floor at `.0`** (e.g. `go 1.27.0`) with a separate `toolchain` directive; never patch-pin the `go` line.
-- **Update `CHANGELOG.md`** under `## [Unreleased]` in the same commit as the change.
+- **Add a changelog fragment** in `changelog.d/` in the same commit as the change, then run `node scripts/render-changelog.mjs`. `CHANGELOG.md` is generated from the fragments; never edit it by hand (see `changelog.d/README.md`).
 - **Do not modify `bench/tasks/` fixtures** unless specifically authoring or fixing a benchmark task.
