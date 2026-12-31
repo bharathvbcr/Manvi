@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis"
+  ],
+  "summary": "The capability catalog can publish with `Store.PutAutoVersion`: a capability whose content is already stored returns that revision and its status, and otherwise a revision that is taken moves to the next free number. `Store.Put` is unchanged.",
+  "pr": 974
+}

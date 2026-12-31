@@ -4,6 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -151,5 +155,31 @@ func TestPutAutoVersionConcurrentWriters(t *testing.T) {
 	}
 	if len(seen) != workers {
 		t.Fatalf("allocated %d revisions, want %d", len(seen), workers)
+	}
+}
+
+func TestPutAutoVersionRefusesToGuessTheStatusOfAMatch(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	p := catalogFixtureWithDesc(t, "bank.balance", "1", "Balance")
+	if _, _, err := s.PutAutoVersion(p); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Root, "bank.balance", "current.json"), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if e, _, err := s.PutAutoVersion(p); err == nil {
+		t.Fatalf("answered %+v while the pointer that says whether it is revoked could not be read", e)
+	}
+}
+
+func TestPutAutoVersionCountsPastARevisionTooLargeToFollow(t *testing.T) {
+	s := Store{Root: t.TempDir()}
+	huge := strconv.Itoa(math.MaxInt)
+	if _, err := s.Put(catalogFixtureWithDesc(t, "bank.balance", huge, "First")); err != nil {
+		t.Fatal(err)
+	}
+	e, _, err := s.PutAutoVersion(catalogFixtureWithDesc(t, "bank.balance", huge, "Second"))
+	if err != nil || e.Revision != "1" {
+		t.Fatalf("got %+v, %v; want revision 1", e, err)
 	}
 }

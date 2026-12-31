@@ -147,6 +147,10 @@ func (s Store) Put(p *workflow.Program) (Entry, error) {
 	return entry, nil
 }
 
+// maxAutoRevision bounds the numbers PutAutoVersion counts on from. A revision
+// named with a larger one is kept, but the next number would not fit an int.
+const maxAutoRevision = 1 << 30
+
 // ContentDigest returns a stable SHA-256 hex digest of a capability's semantic
 // definition, ignoring its Revision field so structurally identical capabilities
 // can be deduplicated across auto-versioned publications.
@@ -207,7 +211,9 @@ func (s Store) PutAutoVersion(p *workflow.Program) (entry Entry, deduplicated bo
 	}
 	current, hasCurrent, ptrErr := readPointer(dir, c.ID)
 	if ptrErr != nil {
-		hasCurrent = false
+		// Without the pointer a matching revision's status is not known. It may
+		// be revoked, so handing it back as a draft would be a guess (see List).
+		return Entry{}, false, fmt.Errorf("catalog %q: reading its current revision: %w", c.ID, ptrErr)
 	}
 
 	existingNames := map[string]bool{}
@@ -219,7 +225,7 @@ func (s Store) PutAutoVersion(p *workflow.Program) (entry Entry, deduplicated bo
 		}
 		rev := strings.TrimSuffix(name, ".json")
 		existingNames[strings.ToLower(rev)] = true
-		if n, convErr := strconv.Atoi(rev); convErr == nil && n > maxNumericRev {
+		if n, convErr := strconv.Atoi(rev); convErr == nil && n > maxNumericRev && n < maxAutoRevision {
 			maxNumericRev = n
 		}
 		raw, readErr := readRegular(dir, name)
