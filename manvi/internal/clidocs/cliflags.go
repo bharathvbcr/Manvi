@@ -243,6 +243,10 @@ var (
 		Value:       "PATH",
 		Description: "absolute path of the file that records used approval tickets, so none works twice, even after a restart (default: $MANVI_STATE_DIR/approval-nonces.json when that directory is absolute; one of the two is required with --approval-public-key)",
 	}
+	ServeFlagAllowVerificationExec = CLIFlagSpec{
+		Name:        "allow-verification-exec",
+		Description: "opt in to executing sandboxed affected tests and required repository checks during work.review.pr (default off)",
+	}
 	ServeFlags = []CLIFlagSpec{
 		ServeFlagPosture,
 		ServeFlagWorkbenchDB,
@@ -254,6 +258,7 @@ var (
 		ServeFlagSchedules,
 		ServeFlagApprovalPublicKey,
 		ServeFlagApprovalNonceLedger,
+		ServeFlagAllowVerificationExec,
 	}
 
 	ACPFlagStdio = CLIFlagSpec{

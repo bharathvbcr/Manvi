@@ -3608,6 +3608,11 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	// verified. Said before the model is paid for a patch that would be refused.
 	var affectedTests []string
 	if params.RunAffectedTests != nil && *params.RunAffectedTests {
+		if !m.Deps.AllowVerificationExec && m.Deps.RunVerificationCmd == nil {
+			res.VerifySummary = "affected_tests:not_run"
+			res.SkippedReason = "auto-fix with affected tests requires verification command execution (opt in via --allow-verification-exec / AllowVerificationExec)"
+			return res, 0, 0
+		}
 		affectedTests = collectAffectedTestPaths(blast, params.DevMapSlices)
 		if why := autoFixTestsUnavailable(blast, affectedTests); why != "" {
 			res.VerifySummary = "affected_tests:not_run"
@@ -3927,7 +3932,7 @@ func (m *PRReviewModule) verifyAutoFixWorktreeWithDevmap(ctx context.Context, de
 		for _, tc := range testChecks {
 			notes = append(notes, fmt.Sprintf("%s:%s", tc.Name, tc.Status))
 			if tc.Status != PRCheckPassed {
-				return strings.Join(notes, ", "), fmt.Errorf("affected test check %s %s: %s", tc.Name, tc.Status, tc.Reason)
+				return strings.Join(notes, ", "), formatAutoFixCheckError(tc)
 			}
 		}
 	}
@@ -4702,6 +4707,37 @@ func truncateReviewText(s string, maxLen int) string {
 		cut--
 	}
 	return s[:cut]
+}
+
+// truncateReviewTail trims surrounding whitespace and, when s exceeds maxLen
+// bytes, retains the trailing bytes on a valid UTF-8 rune boundary prefixed
+// with a truncation marker so failing test names at the end of build/test
+// output are preserved.
+func truncateReviewTail(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if maxLen <= 0 {
+		return ""
+	}
+	if len(s) <= maxLen {
+		return s
+	}
+	const marker = "...[truncated]...\n"
+	if maxLen <= len(marker) {
+		start := len(s) - maxLen
+		for start < len(s) && !utf8.RuneStart(s[start]) {
+			start++
+		}
+		return s[start:]
+	}
+	budget := maxLen - len(marker)
+	start := len(s) - budget
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	if nl := strings.IndexByte(s[start:], '\n'); nl >= 0 && len(s)-(start+nl+1) >= budget/2 {
+		start += nl + 1
+	}
+	return marker + s[start:]
 }
 
 // sanitizeReviewQuote preserves leading indentation (tabs/spaces) needed for
