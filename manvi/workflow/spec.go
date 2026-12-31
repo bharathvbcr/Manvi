@@ -1361,15 +1361,26 @@ func validateScriptRoot(root string) error {
 	}
 	// Absolute on some host: a workflow may be checked on one and run on another,
 	// and the runner refuses a root that is not absolute where it runs.
-	separators := "/"
-	if _, _, drive := winpath.SplitDrivePrefix(root); drive && !winpath.IsDriveRelative(root) {
-		separators = `/\`
+	rest, windows := root, len(root) > 1 && strings.ContainsRune(`/\`, rune(root[1])) // a share, on Windows
+	if _, tail, drive := winpath.SplitDrivePrefix(root); drive && !winpath.IsDriveRelative(root) {
+		rest, windows = tail, true
 	} else if !strings.HasPrefix(root, "/") {
 		return errors.New("root must be an absolute path")
 	}
-	for seg := range strings.FieldsFuncSeq(root, func(r rune) bool { return strings.ContainsRune(separators, r) }) {
+	separators := "/"
+	if windows {
+		separators = `/\`
+	}
+	for seg := range strings.FieldsFuncSeq(rest, func(r rune) bool { return strings.ContainsRune(separators, r) }) {
 		if seg == ".." {
 			return errors.New("root must not contain parent directory traversal")
+		}
+		// Windows drops the dots and spaces that end a path, so the directory
+		// entered is not the one the runner compares with allowed_roots.
+		if windows {
+			if err := winpath.ValidateComponent(seg); err != nil {
+				return fmt.Errorf("root names another directory than it reads as: %w", err)
+			}
 		}
 	}
 	return nil
