@@ -277,6 +277,15 @@ func ScriptKeyHandle(key string) NodeHandle {
 	return NodeHandle{Kind: NodeHandleScriptKey, Key: key}
 }
 
+// osPath returns a copy of the accessibility tree path, or nil for a handle that
+// is not one.
+func (h NodeHandle) osPath() []uint32 {
+	if h.Kind != NodeHandleOSPath {
+		return nil
+	}
+	return append([]uint32(nil), h.Path...)
+}
+
 func (h NodeHandle) Clone() NodeHandle {
 	out := h
 	if h.Path != nil {
@@ -380,11 +389,13 @@ type Observation struct {
 	Timings          *ObservationTimings `json:"timings,omitempty"`
 }
 type Selector struct {
-	Visual       *workflow.VisualAnchor `json:"visual,omitempty"`
-	Role         string                 `json:"role,omitempty"`
-	Name         string                 `json:"name,omitempty"`
-	Identifier   string                 `json:"identifier,omitempty"`
-	AncestorName string                 `json:"ancestor_name,omitempty"`
+	Visual       *workflow.VisualAnchor    `json:"visual,omitempty"`
+	Role         string                    `json:"role,omitempty"`
+	Name         string                    `json:"name,omitempty"`
+	Identifier   string                    `json:"identifier,omitempty"`
+	AncestorName string                    `json:"ancestor_name,omitempty"`
+	NativePath   []uint32                  `json:"native_path,omitempty"`
+	Backend      *workflow.BackendSelector `json:"backend,omitempty"`
 }
 
 type Session struct {

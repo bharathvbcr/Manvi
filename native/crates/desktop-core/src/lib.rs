@@ -533,6 +533,16 @@ pub struct Observation {
     pub timings: Option<ObservationTimings>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct BackendSelector {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locator: Option<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub fields: std::collections::BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Selector {
@@ -541,6 +551,10 @@ pub struct Selector {
     pub identifier: Option<String>,
     pub ancestor_name: Option<String>,
     pub visual: Option<VisualAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_path: Option<Vec<u32>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<BackendSelector>,
 }
 
 impl Selector {
@@ -554,6 +568,8 @@ impl Selector {
             ]
             .into_iter()
             .any(Option::is_some)
+                || self.native_path.is_some()
+                || self.backend.is_some()
             {
                 return Err(DesktopError::new(
                     "invalid_selector",
@@ -562,10 +578,55 @@ impl Selector {
             }
             return anchor.validate();
         }
-        if self.name.is_none() && self.identifier.is_none() {
+        if let Some(path) = &self.native_path
+            && (path.is_empty() || path.len() > MAX_DEPTH)
+        {
             return Err(DesktopError::new(
                 "invalid_selector",
-                "An exact name or identifier is required",
+                "native_path must be nonempty and within maximum depth",
+            ));
+        }
+        if let Some(backend) = &self.backend {
+            if backend.kind.trim().is_empty()
+                || backend.kind.len() > 64
+                || backend.kind.contains('\0')
+            {
+                return Err(DesktopError::new(
+                    "invalid_selector",
+                    "Backend selector kind must be nonempty and bounded",
+                ));
+            }
+            if let Some(loc) = &backend.locator
+                && (loc.trim().is_empty() || loc.len() > MAX_TEXT_BYTES || loc.contains('\0'))
+            {
+                return Err(DesktopError::new(
+                    "invalid_selector",
+                    "Backend selector locator must be nonempty and bounded",
+                ));
+            }
+            if backend.fields.len() > 32
+                || backend.fields.iter().any(|(k, v)| {
+                    k.trim().is_empty()
+                        || k.len() > 128
+                        || k.contains('\0')
+                        || v.len() > MAX_TEXT_BYTES
+                        || v.contains('\0')
+                })
+            {
+                return Err(DesktopError::new(
+                    "invalid_selector",
+                    "Backend selector fields must be bounded",
+                ));
+            }
+        }
+        if self.name.is_none()
+            && self.identifier.is_none()
+            && self.native_path.is_none()
+            && self.backend.is_none()
+        {
+            return Err(DesktopError::new(
+                "invalid_selector",
+                "An exact name, identifier, native_path, or backend selector is required",
             ));
         }
         if [
@@ -595,6 +656,17 @@ pub fn resolve<'a>(nodes: &'a [Node], selector: &Selector) -> Result<&'a Node> {
             "Visual anchors require tagged target resolution",
         ));
     }
+    // Even beside a name: matching only the part of a selector that this resolver
+    // understands would claim an element its author did not describe.
+    if let Some(backend) = &selector.backend {
+        return Err(DesktopError::new(
+            "unsupported_backend",
+            format!(
+                "Desktop resolver does not execute backend selector kind {:?}",
+                backend.kind
+            ),
+        ));
+    }
     let matches = |node: &&Node| {
         if selector.role.as_ref().is_some_and(|s| &node.role != s)
             || selector.name.as_ref().is_some_and(|s| &node.name != s)
@@ -602,6 +674,10 @@ pub fn resolve<'a>(nodes: &'a [Node], selector: &Selector) -> Result<&'a Node> {
                 .identifier
                 .as_ref()
                 .is_some_and(|s| node.identifier.as_ref() != Some(s))
+            || selector
+                .native_path
+                .as_ref()
+                .is_some_and(|p| node.handle != NodeHandle::os_path(p.clone()))
         {
             return false;
         }
@@ -1963,5 +2039,61 @@ mod tests {
         let mut wrong_kind = base.clone();
         wrong_kind.kind = ActionKind::Press;
         assert_eq!(wrong_kind.validate().unwrap_err().code, "invalid_action");
+    }
+    #[test]
+    fn native_path_selector_resolves_uniquely_and_disambiguates() {
+        let mut first = node("n1", "Submit");
+        first.handle = NodeHandle::os_path(vec![0, 1, 2]);
+        let mut second = node("n2", "Submit");
+        second.handle = NodeHandle::os_path(vec![0, 1, 3]);
+        let nodes = vec![first, second];
+
+        let selected = resolve(
+            &nodes,
+            &Selector {
+                native_path: Some(vec![0, 1, 3]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(selected.id, "n2");
+
+        let missing = resolve(
+            &nodes,
+            &Selector {
+                native_path: Some(vec![0, 9, 9]),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, "target_missing");
+
+        let empty_path = Selector {
+            native_path: Some(vec![]),
+            ..Default::default()
+        };
+        assert_eq!(empty_path.validate().unwrap_err().code, "invalid_selector");
+    }
+    #[test]
+    fn backend_selector_envelope_validates_and_fails_closed_on_desktop() {
+        let mut fields = std::collections::BTreeMap::new();
+        fields.insert("data-testid".into(), "search-btn".into());
+        let sel = Selector {
+            backend: Some(BackendSelector {
+                kind: "dom".into(),
+                locator: Some("button[data-testid='search-btn']".into()),
+                fields,
+            }),
+            ..Default::default()
+        };
+        sel.validate().unwrap();
+        let err = resolve(&[node("n1", "Search")], &sel).unwrap_err();
+        assert_eq!(err.code, "unsupported_backend");
+        let mixed = Selector {
+            name: Some("Search".into()),
+            ..sel
+        };
+        let err = resolve(&[node("n1", "Search")], &mixed).unwrap_err();
+        assert_eq!(err.code, "unsupported_backend");
     }
 }

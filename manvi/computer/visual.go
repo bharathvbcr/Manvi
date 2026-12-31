@@ -59,7 +59,14 @@ func validateResolved(r ResolvedTarget, s Selector) error {
 		return nil
 	}
 	v := r.Visual
-	if r.Kind != "visual" || r.Node != nil || v == nil || v.TargetID == "" || v.AnchorSHA256 != s.Visual.SHA256 || !v.Matched.Inside(s.Visual.FrameWidth, s.Visual.FrameHeight) || v.Matched.Width != s.Visual.Width || v.Matched.Height != s.Visual.Height {
+	if r.Kind != "visual" || r.Node != nil || v == nil || v.TargetID == "" || v.AnchorSHA256 != s.Visual.SHA256 {
+		return errors.New("invalid visual target response")
+	}
+	if s.Visual.ScaleTolerance == 0 {
+		if !v.Matched.Inside(s.Visual.FrameWidth, s.Visual.FrameHeight) || v.Matched.Width != s.Visual.Width || v.Matched.Height != s.Visual.Height {
+			return errors.New("invalid visual target response")
+		}
+	} else if v.Matched.Width == 0 || v.Matched.Height == 0 {
 		return errors.New("invalid visual target response")
 	}
 	if v.FrameSHA256 != "" {
@@ -93,7 +100,15 @@ func resolveTarget(ctx context.Context, d Desktop, s Session, observationID stri
 }
 func selectorFrom(s workflow.Selector) Selector {
 	s = s.Clone()
-	return Selector{Role: s.Role, Name: s.Name, Identifier: s.Identifier, AncestorName: s.Ancestor, Visual: s.Visual}
+	return Selector{
+		Role:         s.Role,
+		Name:         s.Name,
+		Identifier:   s.Identifier,
+		AncestorName: s.Ancestor,
+		Visual:       s.Visual,
+		NativePath:   s.NativePath,
+		Backend:      s.Backend,
+	}
 }
 
 // Check the trusted current frame before resolving any imported anchor. The
@@ -111,10 +126,43 @@ func validateVisualPrivacy(raw Observation, policy PrivacyPolicy, a *VisualAncho
 	}
 	bounds, okBounds := raw.Surface.EffectiveBounds()
 	scale, okScale := raw.Surface.EffectiveScale()
-	if !okBounds || !okScale || a.FrameWidth != raw.Screenshot.Width || a.FrameHeight != raw.Screenshot.Height || a.WindowWidth != bounds.Width || a.WindowHeight != bounds.Height || a.Scale != scale {
+	if !okBounds || !okScale {
 		return errors.New("visual geometry differs from current scoped observation")
 	}
-	return checkProtectedSearch(raw, policy, a.Search)
+	search := a.Search
+	if a.ScaleTolerance == 0 {
+		if a.FrameWidth != raw.Screenshot.Width || a.FrameHeight != raw.Screenshot.Height || a.WindowWidth != bounds.Width || a.WindowHeight != bounds.Height || a.Scale != scale {
+			return errors.New("visual geometry differs from current scoped observation")
+		}
+	} else {
+		if raw.Screenshot.Width == 0 || raw.Screenshot.Height == 0 || bounds.Width <= 0 || bounds.Height <= 0 || scale <= 0 {
+			return errors.New("visual geometry differs from current scoped observation")
+		}
+		rx := float64(raw.Screenshot.Width) / float64(a.FrameWidth)
+		ry := float64(raw.Screenshot.Height) / float64(a.FrameHeight)
+		rscale := scale / a.Scale
+		rw := bounds.Width / a.WindowWidth
+		rh := bounds.Height / a.WindowHeight
+		tol := a.ScaleTolerance
+		if math.Abs(rx-1) > tol || math.Abs(ry-1) > tol || math.Abs(rscale-1) > tol || math.Abs(rw-1) > tol || math.Abs(rh-1) > tol {
+			return errors.New("visual geometry differs beyond scale_tolerance from current scoped observation")
+		}
+		// This must be exactly the region the broker will search
+		// (desktop_core::visual::effective_geometry), or it could look at protected
+		// pixels that were never checked here.
+		x, width := scaledSpan(a.Search.X, a.Search.Width, a.Width, raw.Screenshot.Width, rx)
+		y, height := scaledSpan(a.Search.Y, a.Search.Height, a.Height, raw.Screenshot.Height, ry)
+		search = PixelRect{X: x, Y: y, Width: width, Height: height}
+	}
+	return checkProtectedSearch(raw, policy, search)
+}
+
+// scaledSpan scales one axis of an anchor's search region to a frame of limit
+// pixels, keeping room for the scaled template.
+func scaledSpan(start, length, template, limit uint32, ratio float64) (uint32, uint32) {
+	size := min(max(uint32(math.Round(float64(template)*ratio)), 1), limit)
+	at := min(uint32(math.Floor(float64(start)*ratio)), limit-size)
+	return at, min(max(uint32(math.Ceil(float64(length)*ratio)), size), limit-at)
 }
 func checkProtectedSearch(raw Observation, policy PrivacyPolicy, search PixelRect) error {
 	if raw.Screenshot == nil {

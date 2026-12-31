@@ -647,6 +647,13 @@ fn dispatch(
                     "Visual input always requires explicit approval",
                 ));
             }
+            // A tree position alone names whatever control sits there next.
+            if selector.name.is_none() && selector.identifier.is_none() {
+                return Err(error(
+                    "invalid_policy",
+                    "A read-only target must be named by its name or identifier",
+                ));
+            }
         }
         if attach.focus && pending.values().any(|p| owns_input(&p.request)) {
             return Err(error(
@@ -1619,6 +1626,9 @@ mod tests {
                 height: 100,
             },
             click: desktop_core::PixelPoint { x: 4, y: 4 },
+            scale_tolerance: 0.0,
+            max_channel_diff: 0,
+            min_similarity: 0.0,
         };
         // This policy fixture represents a matcher result already in the broker
         // cache. PNG decoding/uniqueness have separate core matcher regressions.
