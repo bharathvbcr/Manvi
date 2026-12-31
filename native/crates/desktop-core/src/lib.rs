@@ -1,9 +1,16 @@
 //! Versioned native desktop contracts. Platform handles never cross this boundary.
 mod capture_flow;
+mod frame;
+mod privacy;
 mod visual;
 pub use capture_flow::{
     BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
     observe_bracketed, settle_attach,
+};
+pub use frame::BgraFrame;
+pub use privacy::{
+    CapturePlan, PASSWORD_MANAGER_APPS, PASSWORD_MANAGER_TITLES, TargetBinding, VisibleWindow,
+    blackout_rgba, hidden_after_grab, is_password_manager, is_password_node,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

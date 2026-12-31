@@ -23,6 +23,13 @@ func selfTest(ctx context.Context) error {
 	return classify(gussetfn.SelfTest(ctx))
 }
 
+func checkPolicyGate(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return classify(gussetfn.CheckPolicyGate(ctx))
+}
+
 func shutdownEngine(drain time.Duration) error {
 	return gussetfn.Shutdown(drain)
 }

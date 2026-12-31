@@ -524,6 +524,20 @@ func (r pendingResult) unwrap() (json.RawMessage, error) {
 func (c *Client) Probe(ctx context.Context) (json.RawMessage, error) {
 	return c.Call(ctx, "probe", nil, nil)
 }
+
+// HasPreEncodePasswordMasking reports whether a broker probe payload explicitly
+// advertises pre-encode password-manager pixel masking.
+func HasPreEncodePasswordMasking(probe json.RawMessage) bool {
+	var parsed struct {
+		ScreenCapture struct {
+			PreEncodePasswordMasking bool `json:"pre_encode_password_masking"`
+		} `json:"screen_capture"`
+	}
+	if err := json.Unmarshal(probe, &parsed); err != nil {
+		return false
+	}
+	return parsed.ScreenCapture.PreEncodePasswordMasking
+}
 func (c *Client) Attach(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
 	return c.attach(ctx, runID, pid, readOnly, false)
 }
