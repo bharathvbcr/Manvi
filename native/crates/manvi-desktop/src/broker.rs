@@ -1288,6 +1288,9 @@ mod tests {
             editable: true,
             actions: vec!["set_value".into()],
             handle: NodeHandle::os_path(vec![]),
+            toggle_state: None,
+            focused: false,
+            secure: false,
         };
         let observation = Observation {
             observation_id: "observed".into(),

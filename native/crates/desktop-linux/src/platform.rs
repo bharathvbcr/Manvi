@@ -9,11 +9,12 @@ use atspi::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
-    Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, OBSERVE_SETTLE_MS, Observation,
-    ObservationTimings, Receipt, ReceiptTimings, ResolvedTarget, Result, Screenshot, Surface,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, elapsed_ms, err, now_ms,
-    revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    Action, ActionKind, ActionReadback, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH,
+    MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, OBSERVE_SETTLE_MS, Observation,
+    ObservationTimings, READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, Receipt, ReceiptTimings,
+    ResolvedTarget, Result, Screenshot, Surface, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    bounded_text, elapsed_ms, err, evaluate_readback_snapshot, now_ms, revalidate_visual,
+    same_target, state_difference, state_fingerprint, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -631,11 +632,37 @@ async fn describe(
         Role::Label => "text",
         Role::CheckBox => "checkbox",
         Role::RadioButton => "radio",
+        Role::ToggleButton => "toggle",
         Role::ComboBox => "combo_box",
         Role::ScrollPane => "scroll_area",
         Role::Table => "table",
         Role::TableRow => "row",
+        Role::PopupMenu => "popup_menu",
+        Role::Menu | Role::MenuBar => "menu",
+        Role::MenuItem | Role::CheckMenuItem | Role::RadioMenuItem => "menu_item",
+        Role::PageTab => "tab",
+        Role::PageTabList => "tab_list",
         _ => "group",
+    };
+    let secure = role == Role::PasswordText;
+    let focused = state.contains(State::Focused);
+    let toggle_state = if matches!(
+        role,
+        Role::CheckBox
+            | Role::RadioButton
+            | Role::ToggleButton
+            | Role::CheckMenuItem
+            | Role::RadioMenuItem
+    ) {
+        Some(if state.contains(State::Indeterminate) {
+            "mixed".into()
+        } else if state.contains(State::Checked) {
+            "on".into()
+        } else {
+            "off".into()
+        })
+    } else {
+        None
     };
     let name = bounded_text(proxy.name().await.map_err(native)?)?;
     let identifier = bounded_text(proxy.accessible_id().await.map_err(native)?)?;
@@ -660,7 +687,7 @@ async fn describe(
     if editable {
         actions.extend(["set_value".into(), "type_text".into()]);
     }
-    let value = if interfaces.contains(Interface::Text) && role != Role::PasswordText {
+    let value = if interfaces.contains(Interface::Text) && !secure {
         let text = text_proxy(connection, object).await?;
         let count = text.character_count().await.map_err(native)?;
         if count > MAX_TEXT_BYTES as i32 {
@@ -693,6 +720,9 @@ async fn describe(
         editable,
         actions,
         handle: NodeHandle::os_path(path),
+        toggle_state,
+        focused,
+        secure,
     })
 }
 async fn tree(
@@ -884,17 +914,77 @@ async fn act(
             display.pointer(&fresh, b, action, || Ok(()))?;
         }
     }
+    // Dispatch latency excludes the bounded readback poll that follows it.
+    let dispatch_ms = elapsed_ms(dispatch_started);
+    let readback = readback_linux(
+        display,
+        connection,
+        &fresh,
+        &nodes,
+        Some(&nodes[index]),
+        action,
+    )
+    .await;
     Ok(Receipt {
         action_id: action.action_id.clone(),
         delivery: Delivery::Sent,
         dispatched_at_ms,
-        verified: false,
+        verified: readback.changed,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
         timings: Some(ReceiptTimings {
             worker_spawn_ms: None,
-            dispatch_ms: Some(elapsed_ms(dispatch_started)),
+            dispatch_ms: Some(dispatch_ms),
         }),
+        readback: Some(readback),
+    })
+}
+
+async fn readback_linux(
+    display: &Display,
+    connection: &AccessibilityConnection,
+    window: &Window,
+    before_nodes: &[Node],
+    before_target: Option<&Node>,
+    action: &Action,
+) -> ActionReadback {
+    let started = tokio::time::Instant::now();
+    let mut last: Option<ActionReadback> = None;
+    loop {
+        let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        if let Ok(current_win) = u32::try_from(window.window_id)
+            .map_err(native)
+            .and_then(|id| display.window(id))
+            && let Ok((after_nodes, _, _)) = tree(display, connection, &current_win).await
+        {
+            let snapshot = evaluate_readback_snapshot(
+                before_nodes,
+                &after_nodes,
+                before_target,
+                action,
+                current_win.title,
+                elapsed,
+            );
+            if snapshot.changed {
+                return snapshot;
+            }
+            last = Some(snapshot);
+        }
+        if elapsed >= READBACK_WINDOW_MS {
+            break;
+        }
+        let remaining = READBACK_WINDOW_MS.saturating_sub(elapsed);
+        tokio::time::sleep(Duration::from_millis(
+            READBACK_POLL_INTERVAL_MS.min(remaining),
+        ))
+        .await;
+    }
+    last.unwrap_or_else(|| ActionReadback {
+        observed: false,
+        changed: false,
+        waited_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+        target_secure: action.sensitive || before_target.is_some_and(|n| n.secure),
+        ..ActionReadback::default()
     })
 }
 async fn keyboard_text(
@@ -1142,17 +1232,21 @@ async fn act_visual(
         }
         revalidate_visual(&after, &display.capture(&after)?, anchor, visual, action).map(|_| ())
     })?;
+    // Dispatch latency excludes the bounded readback poll that follows it.
+    let dispatch_ms = elapsed_ms(dispatch_started);
+    let readback = readback_linux(display, connection, &fresh, &nodes, None, action).await;
     Ok(Receipt {
         action_id: action.action_id.clone(),
         delivery: Delivery::Sent,
         dispatched_at_ms,
-        verified: false,
+        verified: readback.changed,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
         timings: Some(ReceiptTimings {
             worker_spawn_ms: None,
-            dispatch_ms: Some(elapsed_ms(dispatch_started)),
+            dispatch_ms: Some(dispatch_ms),
         }),
+        readback: Some(readback),
     })
 }
 async fn execute_async(request: WorkerRequest) -> Result<Value> {
@@ -1161,7 +1255,7 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
         let a11y = atspi::connection::read_session_accessibility().await;
         let screen_reader = screen_reader_enabled().await;
         return Ok(
-            json!({"protocol_version":1,"platform":"linux","architecture":std::env::consts::ARCH,"session":"x11","external_input":{"implementation":"unavailable","continuous":false,"qualification":"not_tested"},"screen_capture":{"backend":"x11_get_image","scope":"unoccluded_window","state":if display.is_ok(){"available"}else{"unavailable"}},"accessibility":{"backend":"atspi","state":match a11y{Ok(true)=>"enabled",Ok(false)=>"disabled",Err(_)=>"unavailable"},"screen_reader_enabled":screen_reader.as_ref().ok(),"accesskit_activation":match screen_reader{Ok(true)=>"enabled",Ok(false)=>"inactive",Err(_)=>"unavailable"}},"qualification":"not_tested"}),
+            json!({"protocol_version":1,"action_readback":true,"sensitive_action_hint":true,"platform":"linux","architecture":std::env::consts::ARCH,"session":"x11","external_input":{"implementation":"unavailable","continuous":false,"qualification":"not_tested"},"screen_capture":{"backend":"x11_get_image","scope":"unoccluded_window","state":if display.is_ok(){"available"}else{"unavailable"}},"accessibility":{"backend":"atspi","state":match a11y{Ok(true)=>"enabled",Ok(false)=>"disabled",Err(_)=>"unavailable"},"screen_reader_enabled":screen_reader.as_ref().ok(),"accesskit_activation":match screen_reader{Ok(true)=>"enabled",Ok(false)=>"inactive",Err(_)=>"unavailable"}},"qualification":"not_tested"}),
         );
     }
     let display = Display::new()?;

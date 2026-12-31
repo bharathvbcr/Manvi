@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -303,17 +304,20 @@ func (h NodeHandle) Equal(other NodeHandle) bool {
 }
 
 type Node struct {
-	ID         string     `json:"id"`
-	Role       string     `json:"role"`
-	Name       string     `json:"name"`
-	Value      *string    `json:"value,omitempty"`
-	Identifier *string    `json:"identifier,omitempty"`
-	Parent     *string    `json:"parent,omitempty"`
-	Bounds     *Bounds    `json:"bounds,omitempty"`
-	Enabled    bool       `json:"enabled"`
-	Editable   bool       `json:"editable"`
-	Actions    []string   `json:"actions"`
-	Handle     NodeHandle `json:"handle"`
+	ID          string     `json:"id"`
+	Role        string     `json:"role"`
+	Name        string     `json:"name"`
+	Value       *string    `json:"value,omitempty"`
+	Identifier  *string    `json:"identifier,omitempty"`
+	Parent      *string    `json:"parent,omitempty"`
+	Bounds      *Bounds    `json:"bounds,omitempty"`
+	Enabled     bool       `json:"enabled"`
+	Editable    bool       `json:"editable"`
+	Actions     []string   `json:"actions"`
+	Handle      NodeHandle `json:"handle"`
+	ToggleState *string    `json:"toggle_state,omitempty"`
+	Focused     bool       `json:"focused,omitempty"`
+	Secure      bool       `json:"secure,omitempty"`
 }
 type Screenshot struct {
 	MIMEType  string     `json:"mime_type"`
@@ -421,6 +425,9 @@ type Action struct {
 	Effect        string   `json:"effect"`
 	ApprovalID    string   `json:"approval_id,omitempty"`
 	RecoveryScope string   `json:"recovery_scope,omitempty"`
+	// Sensitive hints to the native broker that this action targets a
+	// PrivacyPolicy-protected control and readback must never return raw values.
+	Sensitive bool `json:"sensitive,omitempty"`
 }
 type ReceiptTimings struct {
 	WorkerSpawnMillis *uint64 `json:"worker_spawn_ms,omitempty"`
@@ -437,6 +444,27 @@ func (t *ReceiptTimings) Clone() *ReceiptTimings {
 	}
 }
 
+// ActionReadback captures bounded post-action accessibility state observed
+// natively by the broker without requiring a full screenshot capture.
+type ActionReadback struct {
+	Observed            bool    `json:"observed"`
+	Changed             bool    `json:"changed"`
+	WaitedMillis        uint64  `json:"waited_ms,omitempty"`
+	TargetPresent       bool    `json:"target_present,omitempty"`
+	TargetRole          string  `json:"target_role,omitempty"`
+	TargetName          string  `json:"target_name,omitempty"`
+	TargetValue         *string `json:"target_value,omitempty"`
+	PreviousValue       *string `json:"previous_value,omitempty"`
+	ToggleState         *string `json:"toggle_state,omitempty"`
+	PreviousToggleState *string `json:"previous_toggle_state,omitempty"`
+	Focused             bool    `json:"focused,omitempty"`
+	TargetSecure        bool    `json:"target_secure,omitempty"`
+	ValueSkippedReason  string  `json:"value_skipped_reason,omitempty"`
+	ActiveMenuLayer     bool    `json:"active_menu_layer,omitempty"`
+	WindowTitle         string  `json:"window_title,omitempty"`
+	StateDiff           string  `json:"state_diff,omitempty"`
+}
+
 type Receipt struct {
 	ActionID           string `json:"action_id"`
 	Delivery           string `json:"delivery"`
@@ -447,6 +475,7 @@ type Receipt struct {
 	// AX actions can ever report it.
 	PointerMotion bool            `json:"pointer_motion,omitempty"`
 	Timings       *ReceiptTimings `json:"timings,omitempty"`
+	Readback      *ActionReadback `json:"readback,omitempty"`
 }
 type BrokerError struct {
 	Code     string `json:"code"`
@@ -502,20 +531,22 @@ type pendingResult struct {
 	err      error
 }
 type Client struct {
-	cmd           *exec.Cmd
-	in            io.WriteCloser
-	write         chan struct{}
-	stopOnce      sync.Once
-	stopErr       error
-	mu            sync.Mutex
-	pending       map[string]chan pendingResult
-	closed        bool
-	terminal      error
-	next          atomic.Uint64
-	done          chan struct{}
-	waitErr       error
-	deltaMu       sync.Mutex
-	deltaSessions map[string]*sessionDeltaState
+	cmd              *exec.Cmd
+	in               io.WriteCloser
+	write            chan struct{}
+	stopOnce         sync.Once
+	stopErr          error
+	mu               sync.Mutex
+	pending          map[string]chan pendingResult
+	closed           bool
+	terminal         error
+	next             atomic.Uint64
+	done             chan struct{}
+	waitErr          error
+	deltaMu          sync.Mutex
+	deltaSessions    map[string]*sessionDeltaState
+	legacyActionWire atomic.Bool
+	supportsReadback atomic.Bool
 }
 
 func Start(ctx context.Context, binary string) (*Client, error) {
@@ -826,7 +857,24 @@ func (r pendingResult) unwrap() (json.RawMessage, error) {
 }
 
 func (c *Client) Probe(ctx context.Context) (json.RawMessage, error) {
-	return c.Call(ctx, "probe", nil, nil)
+	raw, err := c.Call(ctx, "probe", nil, nil)
+	if err == nil {
+		var caps struct {
+			ActionReadback      bool `json:"action_readback"`
+			SensitiveActionHint bool `json:"sensitive_action_hint"`
+		}
+		if json.Unmarshal(raw, &caps) == nil {
+			c.supportsReadback.Store(caps.ActionReadback)
+			c.legacyActionWire.Store(!caps.SensitiveActionHint)
+		}
+	}
+	return raw, err
+}
+
+// SupportsReadback reports whether the probed broker advertised native
+// post-action accessibility readback.
+func (c *Client) SupportsReadback() bool {
+	return c.supportsReadback.Load()
 }
 func (c *Client) Attach(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
 	return c.attach(ctx, runID, pid, readOnly, false)
@@ -988,6 +1036,22 @@ func (c *Client) Act(ctx context.Context, s Session, a Action) (Receipt, error) 
 // dispatch sends an action over op and checks the receipt answers it. Act and
 // HumanAct differ only in the operation and in how a mismatch is described.
 func (c *Client) dispatch(ctx context.Context, op string, s Session, a Action, mismatch string) (Receipt, error) {
+	if a.Sensitive && c.legacyActionWire.Load() {
+		a.Sensitive = false
+	}
+	receipt, err := c.dispatchOnce(ctx, op, s, a, mismatch)
+	if err != nil && a.Sensitive {
+		var be *BrokerError
+		if errors.As(err, &be) && be.Delivery == "not_sent" && be.Code == "invalid_request" && strings.Contains(be.Message, "sensitive") {
+			c.legacyActionWire.Store(true)
+			a.Sensitive = false
+			return c.dispatchOnce(ctx, op, s, a, mismatch)
+		}
+	}
+	return receipt, err
+}
+
+func (c *Client) dispatchOnce(ctx context.Context, op string, s Session, a Action, mismatch string) (Receipt, error) {
 	var receipt Receipt
 	p, err := json.Marshal(a)
 	if err != nil {
@@ -1007,11 +1071,26 @@ func (c *Client) dispatch(ctx context.Context, op string, s Session, a Action, m
 	return receipt, nil
 }
 func (c *Client) Approve(ctx context.Context, s Session, a Action) (string, error) {
+	if a.Sensitive && c.legacyActionWire.Load() {
+		a.Sensitive = false
+	}
 	p, err := json.Marshal(a)
 	if err != nil {
 		return "", err
 	}
 	raw, err := c.Call(ctx, "approve", &s, p)
+	if err != nil && a.Sensitive {
+		var be *BrokerError
+		if errors.As(err, &be) && be.Delivery == "not_sent" && be.Code == "invalid_request" && strings.Contains(be.Message, "sensitive") {
+			c.legacyActionWire.Store(true)
+			a.Sensitive = false
+			p, err = json.Marshal(a)
+			if err != nil {
+				return "", err
+			}
+			raw, err = c.Call(ctx, "approve", &s, p)
+		}
+	}
 	if err != nil {
 		return "", err
 	}

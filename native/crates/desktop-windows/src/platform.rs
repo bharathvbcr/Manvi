@@ -2,10 +2,11 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, Node, NodeHandle, OBSERVE_SETTLE_MS, Observation, ObservationTimings, Receipt,
-    ReceiptTimings, ResolvedTarget, Result, Screenshot, Surface, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, bounded_utf16_text, elapsed_ms, err, is_no_element, now_ms, revalidate_visual,
-    same_target, state_difference, state_fingerprint, validate_state,
+    MAX_NODES, Node, NodeHandle, OBSERVE_SETTLE_MS, Observation, ObservationTimings,
+    READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, ReadbackSource, Receipt, ReceiptTimings,
+    ResolvedTarget, Result, Screenshot, Surface, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    bounded_utf16_text, elapsed_ms, err, is_no_element, now_ms, poll_action_readback,
+    revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -38,10 +39,13 @@ use windows::{
         UI::{
             Accessibility::{
                 CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
-                IUIAutomationInvokePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+                IUIAutomationInvokePattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+                IUIAutomationValuePattern, ToggleState_Indeterminate, ToggleState_On,
                 UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
-                UIA_EditControlTypeId, UIA_InvokePatternId, UIA_RadioButtonControlTypeId,
-                UIA_TextControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+                UIA_EditControlTypeId, UIA_InvokePatternId, UIA_MenuBarControlTypeId,
+                UIA_MenuControlTypeId, UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId,
+                UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+                UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
             },
             HiDpi::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -282,9 +286,32 @@ impl Automation {
                 "combo_box"
             } else if control == UIA_WindowControlTypeId {
                 "window"
+            } else if control == UIA_MenuControlTypeId || control == UIA_MenuBarControlTypeId {
+                "menu"
+            } else if control == UIA_MenuItemControlTypeId {
+                "menu_item"
+            } else if control == UIA_TabControlTypeId {
+                "tab_list"
+            } else if control == UIA_TabItemControlTypeId {
+                "tab"
             } else {
                 "group"
             };
+            let secure = element.CurrentIsPassword().map_err(native)?.as_bool();
+            let focused = element.CurrentHasKeyboardFocus().map_err(native)?.as_bool();
+            let toggle_state = element
+                .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .ok()
+                .and_then(|p| p.CurrentToggleState().ok())
+                .map(|s| {
+                    if s == ToggleState_On {
+                        "on".into()
+                    } else if s == ToggleState_Indeterminate {
+                        "mixed".into()
+                    } else {
+                        "off".into()
+                    }
+                });
             let name = bounded_utf16_text(&element.CurrentName().map_err(native)?)?;
             let identifier = bounded_utf16_text(&element.CurrentAutomationId().map_err(native)?)?;
             let rect = element.CurrentBoundingRectangle().map_err(native)?;
@@ -295,14 +322,18 @@ impl Automation {
                 Some(p) => !p.CurrentIsReadOnly().map_err(native)?.as_bool(),
                 None => false,
             };
-            let value = value_pattern
-                .as_ref()
-                .map(|p| {
-                    p.CurrentValue()
-                        .map_err(native)
-                        .and_then(|v| bounded_utf16_text(&v))
-                })
-                .transpose()?;
+            let value = if secure {
+                None
+            } else {
+                value_pattern
+                    .as_ref()
+                    .map(|p| {
+                        p.CurrentValue()
+                            .map_err(native)
+                            .and_then(|v| bounded_utf16_text(&v))
+                    })
+                    .transpose()?
+            };
             let mut actions = Vec::new();
             if element
                 .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
@@ -334,6 +365,9 @@ impl Automation {
                 editable,
                 actions,
                 handle: NodeHandle::os_path(path),
+                toggle_state,
+                focused,
+                secure,
             })
         }
     }
@@ -644,18 +678,56 @@ fn visual_act(
         .map_err(DesktopError::uncertain)?;
     visual_recipient(&after_move, x, y).map_err(DesktopError::uncertain)?;
     send(&events[1..])?;
+    let mut rb_source = WinReadbackSource {
+        automation,
+        window: after_move.clone(),
+    };
+    // Dispatch latency excludes the bounded readback poll that follows it.
+    let dispatch_ms = elapsed_ms(dispatch_started);
+    let readback = poll_action_readback(
+        &mut rb_source,
+        &nodes,
+        None,
+        action,
+        READBACK_WINDOW_MS,
+        READBACK_POLL_INTERVAL_MS,
+    );
     Ok(Receipt {
         action_id: action.action_id.clone(),
         delivery: Delivery::Sent,
         dispatched_at_ms,
-        verified: false,
+        verified: readback.changed,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
         timings: Some(ReceiptTimings {
             worker_spawn_ms: None,
-            dispatch_ms: Some(elapsed_ms(dispatch_started)),
+            dispatch_ms: Some(dispatch_ms),
         }),
+        readback: Some(readback),
     })
+}
+
+struct WinReadbackSource<'a> {
+    automation: &'a Automation,
+    window: Window,
+}
+
+impl ReadbackSource for WinReadbackSource<'_> {
+    fn window_title(&mut self) -> Result<String> {
+        let fresh = window_info(hwnd(self.window.window_id)?)?;
+        self.window = fresh;
+        Ok(self.window.title.clone())
+    }
+    fn tree(&mut self) -> Result<Vec<Node>> {
+        let (nodes, _) = self.automation.tree(&self.window)?;
+        Ok(nodes)
+    }
+    fn now_ms(&self) -> u64 {
+        now_ms()
+    }
+    fn pause_ms(&mut self, ms: u64) {
+        thread::sleep(Duration::from_millis(ms));
+    }
 }
 
 fn act(
@@ -776,17 +848,32 @@ fn act(
             }
         }
     }
+    let mut rb_source = WinReadbackSource {
+        automation,
+        window: fresh.clone(),
+    };
+    // Dispatch latency excludes the bounded readback poll that follows it.
+    let dispatch_ms = elapsed_ms(dispatch_started);
+    let readback = poll_action_readback(
+        &mut rb_source,
+        &nodes,
+        Some(target),
+        action,
+        READBACK_WINDOW_MS,
+        READBACK_POLL_INTERVAL_MS,
+    );
     Ok(Receipt {
         action_id: action.action_id.clone(),
         delivery: Delivery::Sent,
         dispatched_at_ms,
-        verified: false,
+        verified: readback.changed,
         // No hardware admission guard on this platform; nothing is observed.
         pointer_motion: false,
         timings: Some(ReceiptTimings {
             worker_spawn_ms: None,
-            dispatch_ms: Some(elapsed_ms(dispatch_started)),
+            dispatch_ms: Some(dispatch_ms),
         }),
+        readback: Some(readback),
     })
 }
 
@@ -820,7 +907,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
     if request.op == "probe" {
         let _automation = Automation::new()?;
         return Ok(
-            json!({"protocol_version":1,"platform":"windows","architecture":std::env::consts::ARCH,"accessibility":{"backend":"uia","state":"available"},"screen_capture":{"backend":"gdi_print_window","scope":"window","state":"not_tested"},"external_input":{"implementation":"unavailable","continuous":false,"qualification":"not_tested"},"qualification":"not_tested"}),
+            json!({"protocol_version":1,"action_readback":true,"sensitive_action_hint":true,"platform":"windows","architecture":std::env::consts::ARCH,"accessibility":{"backend":"uia","state":"available"},"screen_capture":{"backend":"gdi_print_window","scope":"window","state":"not_tested"},"external_input":{"implementation":"unavailable","continuous":false,"qualification":"not_tested"},"qualification":"not_tested"}),
         );
     }
     let automation = Automation::new()?;
