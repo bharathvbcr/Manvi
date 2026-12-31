@@ -47,19 +47,24 @@ func TestContractEnvelopeHostStateGoldenAndStrictRejection(t *testing.T) {
 		t.Fatalf("swap_total_bytes = %v, want 4294967296", snap.SwapTotalBytes)
 	}
 
-	// 2. Unknown field fails loudly with ErrUnknownField and log entry.
-	t.Run("unknown_field_rejected", func(t *testing.T) {
+	// 2. Forward-compatible additive field on v1 is accepted by runtime reader,
+	// while DecodeEnvelopeStrict rejects it loudly with ErrUnknownField.
+	t.Run("unknown_additive_field_forward_compat", func(t *testing.T) {
+		body := []byte(`{"schema_version":1,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000,"drift_field":true}`)
+		var strict hosttelemetry.HostSnapshot
+		if err := hosttelemetry.DecodeEnvelopeStrict(body, hosttelemetry.KindHostSnapshot, &strict); !errors.Is(err, hosttelemetry.ErrUnknownField) {
+			t.Fatalf("DecodeEnvelopeStrict(unknown field) = %v, want ErrUnknownField", err)
+		}
 		logs := captureServeSlog(t)
-		bad := filepath.Join(t.TempDir(), "state.json")
-		if err := os.WriteFile(bad, []byte(`{"schema_version":1,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000,"drift_field":true}`), 0o600); err != nil {
+		fwd := filepath.Join(t.TempDir(), "state.json")
+		if err := os.WriteFile(fwd, body, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		_, err := readHostStateSnapshot(bad, now, hosttelemetry.DefaultMaxAge)
-		if !errors.Is(err, hosttelemetry.ErrUnknownField) {
-			t.Fatalf("readHostStateSnapshot(unknown field) = %v, want ErrUnknownField", err)
+		if _, err := readHostStateSnapshot(fwd, now, hosttelemetry.DefaultMaxAge); err != nil {
+			t.Fatalf("readHostStateSnapshot(additive field) = %v, want nil", err)
 		}
-		if !strings.Contains(logs.String(), "rejected host state file envelope") {
-			t.Fatalf("expected loud warning log, got: %q", logs.String())
+		if logs.Len() != 0 {
+			t.Fatalf("expected zero warning logs on additive field, got: %q", logs.String())
 		}
 	})
 
@@ -102,20 +107,17 @@ func TestContractEnvelopeForgeStatusCacheGoldenAndStrictRejection(t *testing.T) 
 		t.Fatalf("ReadCachedForgeStatus(golden) = %+v, want clear available", st)
 	}
 
-	// 2. Unknown field in cachedProbe fails loudly.
-	t.Run("unknown_field_rejected", func(t *testing.T) {
-		logs := captureServeSlog(t)
-		bad := filepath.Join(t.TempDir(), "status.json")
-		body := `{"schema_version":1,"kind":"forge_probe_cache","fetched_at":"2026-12-15T12:00:01Z","extra_field":1}`
-		if err := os.WriteFile(bad, []byte(body), 0o600); err != nil {
+	// 2. Forward-compatible additive field in cachedProbe is accepted while
+	// DecodeEnvelopeStrict rejects it, and nested forge_status v2 is accepted.
+	t.Run("v2_nested_status_accepted", func(t *testing.T) {
+		v2Path := filepath.Join(t.TempDir(), "status_v2.json")
+		body := `{"schema_version":1,"kind":"forge_probe_cache","fetched_at":"2026-12-15T12:00:01Z","status":{"schema_version":2,"kind":"forge_status","updated":"2026-12-15T12:00:00Z","tier":"clear","rebalance_enabled":true,"slots_in_force":{"heavy":1},"class_priority_eta_sec":{"heavy":{"land":10,"adhoc":120}}}}`
+		if err := os.WriteFile(v2Path, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		got := ReadCachedForgeStatus(bad, now, 30*time.Second)
-		if got.Available {
-			t.Fatalf("unknown field accepted: %+v", got)
-		}
-		if !strings.Contains(logs.String(), "rejected forge status cache envelope") {
-			t.Fatalf("expected loud warning log, got: %q", logs.String())
+		got := ReadCachedForgeStatus(v2Path, now, 30*time.Second)
+		if !got.Available || got.Tier != "clear" || got.SchemaError {
+			t.Fatalf("ReadCachedForgeStatus(v2 nested status) = %+v, want clear available", got)
 		}
 	})
 
@@ -123,7 +125,7 @@ func TestContractEnvelopeForgeStatusCacheGoldenAndStrictRejection(t *testing.T) 
 	t.Run("unsupported_version_rejected", func(t *testing.T) {
 		for name, body := range map[string]string{
 			"outer_v2": `{"schema_version":2,"kind":"forge_probe_cache","fetched_at":"2026-12-15T12:00:01Z"}`,
-			"inner_v2": `{"schema_version":1,"kind":"forge_probe_cache","fetched_at":"2026-12-15T12:00:01Z","status":{"schema_version":2,"kind":"forge_status","updated":"2026-12-15T12:00:00Z","tier":"clear","slots_in_force":{"heavy":1}}}`,
+			"inner_v3": `{"schema_version":1,"kind":"forge_probe_cache","fetched_at":"2026-12-15T12:00:01Z","status":{"schema_version":3,"kind":"forge_status","updated":"2026-12-15T12:00:00Z","tier":"clear","slots_in_force":{"heavy":1}}}`,
 		} {
 			logs := captureServeSlog(t)
 			bad := filepath.Join(t.TempDir(), name+".json")

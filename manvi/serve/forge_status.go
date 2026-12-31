@@ -165,12 +165,13 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 		slog.Warn("serve: rejected forge status payload", "path", path, "err", err)
 		return forgeUnavailable(fmt.Sprintf("forge status unreadable: %v", err), cp.FetchedAt, "")
 	}
-	if st.SchemaVersion != hosttelemetry.SchemaVersion || st.Kind != hosttelemetry.KindForgeStatus {
+	validStatusVersion := st.SchemaVersion == hosttelemetry.SchemaVersion || st.SchemaVersion == hosttelemetry.ForgeStatusSchemaVersionV2
+	if !validStatusVersion || st.Kind != hosttelemetry.KindForgeStatus {
 		slog.Warn("serve: rejected forge status envelope", "path", path, "schema_version", st.SchemaVersion, "kind", st.Kind)
 		msg := fmt.Sprintf("forge status invalid envelope (schema_version=%d kind=%q)", st.SchemaVersion, st.Kind)
-		isSchemaErr := st.SchemaVersion != hosttelemetry.SchemaVersion
+		isSchemaErr := !validStatusVersion
 		if isSchemaErr {
-			msg = fmt.Sprintf("%v: forge status version %d (supported: %d)", ErrUnsupportedSchemaVersion, st.SchemaVersion, hosttelemetry.SchemaVersion)
+			msg = fmt.Sprintf("%v: forge status version %d (supported: %d, %d)", ErrUnsupportedSchemaVersion, st.SchemaVersion, hosttelemetry.SchemaVersion, hosttelemetry.ForgeStatusSchemaVersionV2)
 		}
 		res := forgeUnavailable(msg, cp.FetchedAt, "")
 		res.SchemaError = isSchemaErr
