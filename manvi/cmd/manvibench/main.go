@@ -41,6 +41,7 @@ func runCLI(args []string) error {
 		benchRoot                  string
 		tasksDir                   string
 		manifestPath               string
+		tier                       string
 		resultsDir                 string
 		workDir                    string
 		provider                   string
@@ -76,6 +77,12 @@ func runCLI(args []string) error {
 		allowUncontained           bool
 		allowUncontainedPeers      bool
 		transcripts                bool
+		skipPreflight              bool
+		requireNumCtx              bool
+		pilotTasks                 int
+		pilotMinPassRate           float64
+		pilotMaxCapShare           float64
+		pilotAbort                 bool
 		allowRemoteBase            bool
 		localServerVersion         string
 		allowUnversionedServer     bool
@@ -96,7 +103,8 @@ func runCLI(args []string) error {
 	)
 	fs.StringVar(&benchRoot, "bench-root", defaultBenchRoot(), "Path to the bench/ directory")
 	fs.StringVar(&tasksDir, "tasks-dir", "", "Path to bench/tasks/ (default: <bench-root>/tasks)")
-	fs.StringVar(&manifestPath, "manifest", "", "Path to a pinned public-repo task manifest JSON")
+	fs.StringVar(&manifestPath, "manifest", "", "Path to a pinned public-repo or tiered local task manifest JSON")
+	fs.StringVar(&tier, "tier", "", "Optional tier filter when loading a tiered --manifest (e.g. local-calibration or public-fixed)")
 	fs.StringVar(&resultsDir, "results-dir", "", "Path to bench/results/ (default: <bench-root>/results)")
 	fs.StringVar(&workDir, "work-dir", "", "Working directory for episode sandboxes")
 	fs.StringVar(&provider, "provider", "", "LLM provider adapter (anthropic, gemini, xai, local, labs, bedrock, replay)")
@@ -136,7 +144,13 @@ func runCLI(args []string) error {
 	fs.StringVar(&localServerVersion, "local-server-version", "", "Operator-supplied local server version when the runtime exposes no HTTP version endpoint (--provider local only)")
 	fs.BoolVar(&allowUnversionedServer, "allow-unversioned-server", false, "Explicitly opt out of local server version attestation; stamps local_server_version=\"unversioned\" (--provider local only)")
 	fs.BoolVar(&forwardProviderCredentials, "forward-provider-credentials", false, "Give the first-party manvi-cli harness the selected provider's API key and the run's MANVI_* settings (default off; aider and pi never receive them)")
-	fs.BoolVar(&transcripts, "transcripts", false, "Write each episode's scrubbed raw NDJSON transcript (0600) under <cell>/transcripts/")
+	fs.BoolVar(&transcripts, "transcripts", true, "Write each episode's scrubbed raw NDJSON transcript (0600) under <cell>/transcripts/ (default true)")
+	fs.BoolVar(&skipPreflight, "skip-preflight", false, "Skip pre-sweep confound preflight checks (not recommended for published sweeps)")
+	fs.BoolVar(&requireNumCtx, "require-num-ctx", false, "Require explicit --num-ctx declaration during preflight on local runs")
+	fs.IntVar(&pilotTasks, "pilot-tasks", 0, "Run a pilot calibration subset of N tasks before the full sweep (0 disables pilot mode)")
+	fs.Float64Var(&pilotMinPassRate, "pilot-min-pass-rate", 0.15, "Minimum aggregate pass rate (0.0-1.0) required in pilot calibration mode")
+	fs.Float64Var(&pilotMaxCapShare, "pilot-max-cap-share", 0.25, "Maximum max_steps cap-hit share (0.0-1.0) allowed in pilot calibration mode")
+	fs.BoolVar(&pilotAbort, "pilot-abort", true, "Abort sweep when pilot calibration fails (false logs a warning and continues)")
 	fs.StringVar(&devmapMode, "devmap-mode", DevMapModeOff, "DevMap lift evaluation arm mode (off or on)")
 	fs.StringVar(&devmapBin, "devmap-bin", "", "Path to pinned devmap binary (used when --devmap-mode=on)")
 	fs.StringVar(&devmapSHA256, "devmap-sha256", "", "Expected hex SHA-256 checksum of the devmap binary")
@@ -212,6 +226,7 @@ func runCLI(args []string) error {
 		BenchRoot:                  benchRoot,
 		TasksDir:                   tasksDir,
 		ManifestPath:               manifestPath,
+		Tier:                       tier,
 		ResultsDir:                 resultsDir,
 		WorkDir:                    workDir,
 		Provider:                   provider,
@@ -247,6 +262,13 @@ func runCLI(args []string) error {
 		AllowUncontained:           allowUncontained,
 		AllowUncontainedPeers:      allowUncontainedPeers,
 		Transcripts:                transcripts,
+		DisableTranscripts:         !transcripts,
+		SkipPreflight:              skipPreflight,
+		RequireNumCtx:              requireNumCtx,
+		PilotTasks:                 pilotTasks,
+		PilotMinPassRate:           pilotMinPassRate,
+		PilotMaxCapShare:           pilotMaxCapShare,
+		PilotAbort:                 pilotAbort,
 		AllowRemoteBaseURL:         allowRemoteBase,
 		LocalServerVersion:         localServerVersion,
 		AllowUnversionedServer:     allowUnversionedServer,

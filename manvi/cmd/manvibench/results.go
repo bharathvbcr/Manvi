@@ -253,6 +253,8 @@ type HarnessSummaryStats struct {
 	NStarved          int                         `json:"n_starved"`
 	NCutOff           int                         `json:"n_cut_off,omitempty"`
 	NNotStarted       int                         `json:"n_not_started,omitempty"`
+	NMaxSteps         int                         `json:"n_max_steps,omitempty"`
+	NTimeout          int                         `json:"n_timeout,omitempty"`
 	NRepeats          int                         `json:"n_repeats"`
 	Passed            int                         `json:"passed"`
 	PassRate          float64                     `json:"pass_rate"`
@@ -292,7 +294,33 @@ type HeadToHeadReport struct {
 	Harnesses        []HarnessSummaryStats `json:"harnesses"`
 	PairedDeltas     []PairedHarnessDelta  `json:"paired_deltas,omitempty"`
 	NoiseFloor       *NoiseFloor           `json:"noise_floor,omitempty"`
+	Validity         *PublishValidity      `json:"validity,omitempty"`
 	ExecutionOrder   []RoundOrder          `json:"execution_order,omitempty"`
+}
+
+// ValidityFlag names a single statistical or accounting confound detected at
+// publish time.
+type ValidityFlag struct {
+	Code     string `json:"code"`
+	Severity string `json:"severity"`
+	Detail   string `json:"detail"`
+}
+
+// PublishValidity summarizes automated publish-time validity checks stamped
+// into published summary.json, head_to_head.json, and report.md.
+type PublishValidity struct {
+	Status             string         `json:"status"`
+	TotalEpisodes      int            `json:"total_episodes"`
+	UsableEpisodes     int            `json:"usable_episodes"`
+	PassedEpisodes     int            `json:"passed_episodes"`
+	AggregatePassRate  float64        `json:"aggregate_pass_rate"`
+	MaxStepsCapCount   int            `json:"max_steps_cap_count"`
+	MaxStepsCapShare   float64        `json:"max_steps_cap_share"`
+	CutOffCount        int            `json:"n_cut_off"`
+	TimeoutCount       int            `json:"timeout_count"`
+	WallSlowdownRatio  float64        `json:"wall_slowdown_ratio,omitempty"`
+	TranscriptsEnabled *bool          `json:"transcripts_enabled,omitempty"`
+	Flags              []ValidityFlag `json:"flags,omitempty"`
 }
 
 // EpisodePayload is the JSON object written to {task}.rep{n}.json.
@@ -416,10 +444,10 @@ type episodeTranscript struct {
 	scrub func(string) string
 }
 
-// writeEpisodeTranscript writes the episode's raw transcript only when the
-// run opted in with --transcripts; it returns "" and writes nothing otherwise.
+// writeEpisodeTranscript writes the episode's scrubbed raw transcript by
+// default unless disabled via cfg.DisableTranscripts (--transcripts=false).
 func writeEpisodeTranscript(cfg RunnerConfig, outdir, task string, rep int, model string, tr *episodeTranscript) (string, error) {
-	if !cfg.Transcripts || tr == nil {
+	if cfg.DisableTranscripts || tr == nil {
 		return "", nil
 	}
 	return WriteTranscript(outdir, task, rep, model, tr.log, tr.usage, tr.scrub)
@@ -1019,13 +1047,17 @@ func meanTaskMinOfN(perTask map[string]TaskHarnessStats) float64 {
 func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessSummaryStats {
 	perTask := computePerTaskStats(rows)
 	usable := usableRows(rows)
-	nCutOff, notStarted := 0, 0
+	nCutOff, notStarted, nMaxSteps, nTimeout := 0, 0, 0, 0
 	for _, r := range rows {
 		switch r["stop_reason"] {
 		case stopCutOff:
 			nCutOff++
 		case "start_error", "init_error", "turn_start_error":
 			notStarted++
+		case "max_steps":
+			nMaxSteps++
+		case "timeout":
+			nTimeout++
 		}
 	}
 	nStarved := len(rows) - len(usable) - nCutOff
@@ -1086,6 +1118,8 @@ func ComputeHarnessStats(harness, binary string, rows []map[string]any) HarnessS
 		NStarved:       nStarved,
 		NCutOff:        nCutOff,
 		NNotStarted:    notStarted,
+		NMaxSteps:      nMaxSteps,
+		NTimeout:       nTimeout,
 		NRepeats:       passCI.NRepeats,
 		Passed:         passed,
 		PassRate:       passRate,
@@ -1158,6 +1192,28 @@ func RenderHeadToHeadMarkdown(report HeadToHeadReport) string {
 	fmt.Fprintf(&b, "- **Schedule**: `%s` (%srepeat=%d)\n", report.ScheduleMode, shuffleSeed, report.Repeat)
 	fmt.Fprintf(&b, "- **Tasks**: %s\n", strings.Join(report.Tasks, ", "))
 	fmt.Fprintf(&b, "- **Active harnesses**: %s\n\n", strings.Join(report.ActiveHarnesses, ", "))
+
+	if report.Validity != nil {
+		v := report.Validity
+		b.WriteString("## Validity Status\n\n")
+		fmt.Fprintf(&b, "- **Status**: `%s`\n", v.Status)
+		fmt.Fprintf(&b, "- **Aggregate pass rate**: %.1f%% (%d/%d usable episodes)\n", v.AggregatePassRate*100, v.PassedEpisodes, v.UsableEpisodes)
+		fmt.Fprintf(&b, "- **`max_steps` cap share**: %.1f%% (%d/%d episodes)\n", v.MaxStepsCapShare*100, v.MaxStepsCapCount, v.TotalEpisodes)
+		fmt.Fprintf(&b, "- **Cut-off episodes (`n_cut_off`)**: %d\n", v.CutOffCount)
+		if v.TimeoutCount > 0 {
+			fmt.Fprintf(&b, "- **Timeouts**: %d\n", v.TimeoutCount)
+		}
+		if v.WallSlowdownRatio > 1.0 {
+			fmt.Fprintf(&b, "- **Observed wall-time slowdown ratio**: %.2fx\n", v.WallSlowdownRatio)
+		}
+		if len(v.Flags) > 0 {
+			b.WriteString("\n### Confound Flags\n\n")
+			for _, f := range v.Flags {
+				fmt.Fprintf(&b, "- `[%s]` `%s`: %s\n", f.Severity, f.Code, f.Detail)
+			}
+		}
+		b.WriteString("\n")
+	}
 
 	b.WriteString("## Harness Summary\n\n")
 	b.WriteString("| Harness | Status | Passed | Starved | Pass Rate | 95% Bootstrap CI | Mean of Best per Task (s) | Wall Min / Med / Max (s) | IQR (s) | Tool Errors | Cost ($) |\n")
@@ -1569,6 +1625,7 @@ type PublishedSummaryV1 struct {
 	Tools            map[string]PublishedToolV1 `json:"tools"`
 	Corpora          []PublishedCorpusV1        `json:"corpora"`
 	Metrics          []PublishedMetricV1        `json:"metrics"`
+	Validity         *PublishValidity           `json:"validity,omitempty"`
 	Notes            []string                   `json:"notes,omitempty"`
 }
 
@@ -1631,6 +1688,11 @@ type PublishOptions struct {
 	Endpoint         string
 	ToolVersions     map[string]string
 	Notes            []string
+	// Episodes, when provided, enables repeat-drift slowdown computation during
+	// publish-time validity checks.
+	Episodes []map[string]any
+	// TranscriptsEnabled records whether scrubbed transcripts were enabled for the run.
+	TranscriptsEnabled *bool
 	// ParityProbes maps stage ("tool_call_reliability" or "secret_containment")
 	// -> tool_id -> measured ParityProbeSummary. When populated,
 	// BuildPublishedSummaryV1 emits the corresponding ingestible metric stages
@@ -1835,6 +1897,17 @@ func BuildPublishedSummaryV1(report HeadToHeadReport, opts PublishOptions) (Publ
 		}
 	}
 
+	validity := EvaluatePublishValidity(report, opts.Episodes, opts.TranscriptsEnabled)
+	if len(validity.Flags) > 0 {
+		codes := make([]string, 0, len(validity.Flags))
+		for _, f := range validity.Flags {
+			codes = append(codes, f.Code)
+		}
+		notes = append(notes, fmt.Sprintf("Validity: %s (%s)", validity.Status, strings.Join(codes, ", ")))
+	} else {
+		notes = append(notes, fmt.Sprintf("Validity: %s", validity.Status))
+	}
+
 	manifest := PublishedSummaryV1{
 		SchemaVersion:    1,
 		RunID:            runID,
@@ -1851,6 +1924,7 @@ func BuildPublishedSummaryV1(report HeadToHeadReport, opts PublishOptions) (Publ
 		Tools:            tools,
 		Corpora:          corpora,
 		Metrics:          metrics,
+		Validity:         &validity,
 		Notes:            notes,
 	}
 	if err := ValidatePublishedSummaryV1(manifest); err != nil {
@@ -1946,6 +2020,9 @@ func ExportPublishedRun(
 	if err != nil {
 		return "", err
 	}
+	if manifest.Validity != nil && report.Validity == nil {
+		report.Validity = manifest.Validity
+	}
 	runDir := filepath.Join(publishDir, manifest.RunID)
 	if err := os.MkdirAll(runDir, 0o750); err != nil {
 		return "", fmt.Errorf("create publish dir %q: %w", runDir, err)
@@ -1954,6 +2031,9 @@ func ExportPublishedRun(
 		return "", fmt.Errorf("write published report.md: %w", err)
 	}
 	if headToHeadSummary != nil {
+		if manifest.Validity != nil {
+			headToHeadSummary["validity"] = manifest.Validity
+		}
 		if err := WriteJSONAtomic(filepath.Join(runDir, "head_to_head.json"), headToHeadSummary); err != nil {
 			return "", fmt.Errorf("write published head_to_head.json: %w", err)
 		}
@@ -2014,4 +2094,193 @@ func ExportPublishedRun(
 		return "", fmt.Errorf("write published summary.json: %w", err)
 	}
 	return summaryPath, nil
+}
+
+const (
+	validityMaxStepsCapErrorShare = 0.15
+	validityMaxStepsCapWarnShare  = 0.05
+	validityPassRateFloorCollapse = 0.15
+	validitySlowdownWarnRatio     = 1.40
+	validitySlowdownErrorRatio    = 1.70
+	validityTimeoutErrorShare     = 0.05
+)
+
+// EvaluatePublishValidity computes automated publish-time statistical and
+// accounting validity checks (cap-hit share, n_cut_off, pass-rate floor
+// collapse, server slowdown drift, timeouts, and transcript capture).
+func EvaluatePublishValidity(report HeadToHeadReport, episodes []map[string]any, transcriptsEnabled *bool) PublishValidity {
+	v := PublishValidity{
+		Status:             "valid",
+		TranscriptsEnabled: transcriptsEnabled,
+	}
+	activeCount := 0
+	for _, h := range report.Harnesses {
+		if !h.Available {
+			continue
+		}
+		activeCount++
+		v.TotalEpisodes += h.N
+		usable := h.NUsable
+		if usable == 0 && h.NStarved+h.NCutOff == 0 {
+			usable = h.N
+		}
+		v.UsableEpisodes += usable
+		v.PassedEpisodes += h.Passed
+		v.CutOffCount += h.NCutOff
+		v.MaxStepsCapCount += h.NMaxSteps
+		v.TimeoutCount += h.NTimeout
+	}
+
+	// If raw episode rows were passed and HarnessSummaryStats didn't already
+	// populate NMaxSteps/NTimeout (e.g. from legacy summaries), recover them.
+	if len(episodes) > 0 && v.MaxStepsCapCount == 0 && v.TimeoutCount == 0 {
+		for _, r := range episodes {
+			switch asString(r["stop_reason"]) {
+			case "max_steps":
+				v.MaxStepsCapCount++
+			case "timeout":
+				v.TimeoutCount++
+			}
+		}
+	}
+
+	if v.UsableEpisodes > 0 {
+		v.AggregatePassRate = round2(float64(v.PassedEpisodes) / float64(v.UsableEpisodes))
+	}
+	if v.TotalEpisodes > 0 {
+		v.MaxStepsCapShare = round2(float64(v.MaxStepsCapCount) / float64(v.TotalEpisodes))
+	}
+	v.WallSlowdownRatio = computeWallSlowdownRatio(episodes)
+
+	addFlag := func(code, severity, detail string) {
+		v.Flags = append(v.Flags, ValidityFlag{
+			Code:     code,
+			Severity: severity,
+			Detail:   detail,
+		})
+	}
+
+	// 1. max_steps cap-hit share.
+	if v.TotalEpisodes > 0 {
+		rawCapShare := float64(v.MaxStepsCapCount) / float64(v.TotalEpisodes)
+		if rawCapShare > validityMaxStepsCapErrorShare {
+			addFlag("high_max_steps_cap_share", "error", fmt.Sprintf(
+				"%.1f%% (%d/%d) of episodes stopped at max_steps (safe bound <= %.0f%%)",
+				rawCapShare*100, v.MaxStepsCapCount, v.TotalEpisodes, validityMaxStepsCapErrorShare*100,
+			))
+		} else if rawCapShare > validityMaxStepsCapWarnShare {
+			addFlag("elevated_max_steps_cap_share", "warning", fmt.Sprintf(
+				"%.1f%% (%d/%d) of episodes stopped at max_steps",
+				rawCapShare*100, v.MaxStepsCapCount, v.TotalEpisodes,
+			))
+		}
+	}
+
+	// 2. Cut-off episodes (n_cut_off).
+	if v.CutOffCount > 0 {
+		addFlag("cut_off_episodes", "error", fmt.Sprintf(
+			"%d episode(s) were cut off while background model requests were still in flight",
+			v.CutOffCount,
+		))
+	}
+
+	// 3. Pass-rate floor collapse.
+	if v.UsableEpisodes > 0 {
+		rawPassRate := float64(v.PassedEpisodes) / float64(v.UsableEpisodes)
+		if rawPassRate < validityPassRateFloorCollapse {
+			addFlag("pass_rate_floor_collapse", "error", fmt.Sprintf(
+				"aggregate pass rate %.1f%% (%d/%d usable) collapsed below %.0f%% floor; paired comparisons lack statistical separation",
+				rawPassRate*100, v.PassedEpisodes, v.UsableEpisodes, validityPassRateFloorCollapse*100,
+			))
+		}
+	}
+
+	// 4. Timeouts.
+	if v.TimeoutCount > 0 && v.TotalEpisodes > 0 {
+		timeoutShare := float64(v.TimeoutCount) / float64(v.TotalEpisodes)
+		sev := "warning"
+		if timeoutShare > validityTimeoutErrorShare {
+			sev = "error"
+		}
+		addFlag("timeout_episodes", sev, fmt.Sprintf(
+			"%d/%d episodes (%.1f%%) timed out",
+			v.TimeoutCount, v.TotalEpisodes, timeoutShare*100,
+		))
+	}
+
+	// 5. Server slowdown across repeats.
+	if v.WallSlowdownRatio >= validitySlowdownErrorRatio {
+		addFlag("server_slowdown", "error", fmt.Sprintf(
+			"later repeats ran %.2fx slower than initial repeats (exceeds %.2fx error bound)",
+			v.WallSlowdownRatio, validitySlowdownErrorRatio,
+		))
+	} else if v.WallSlowdownRatio >= validitySlowdownWarnRatio {
+		addFlag("server_slowdown", "warning", fmt.Sprintf(
+			"later repeats ran %.2fx slower than initial repeats (exceeds %.2fx warning bound)",
+			v.WallSlowdownRatio, validitySlowdownWarnRatio,
+		))
+	}
+
+	// 6. Disabled transcripts.
+	if transcriptsEnabled != nil && !*transcriptsEnabled {
+		addFlag("transcripts_disabled", "warning", "scrubbed NDJSON transcripts were disabled for this run")
+	}
+
+	for _, f := range v.Flags {
+		if f.Severity == "error" {
+			v.Status = "invalid"
+			return v
+		}
+	}
+	if len(v.Flags) > 0 {
+		v.Status = "degraded"
+	}
+	return v
+}
+
+// computeWallSlowdownRatio compares the earliest and latest repeat wall times
+// across identical (harness, task) pairs that completed without timeout/cap,
+// returning the median late/early wall-time ratio (0 when insufficient data).
+func computeWallSlowdownRatio(episodes []map[string]any) float64 {
+	if len(episodes) < 2 {
+		return 0
+	}
+	type key struct {
+		harness string
+		task    string
+	}
+	type sample struct {
+		rep   int
+		wallS float64
+	}
+	byPair := map[key][]sample{}
+	for _, r := range episodes {
+		sr := asString(r["stop_reason"])
+		if sr == "timeout" || sr == "max_steps" || sr == stopCutOff {
+			continue
+		}
+		w := asFloat(r["wall_s"])
+		if w <= 0 {
+			continue
+		}
+		k := key{harness: asString(r["harness"]), task: asString(r["task"])}
+		byPair[k] = append(byPair[k], sample{rep: asInt(r["rep"]), wallS: w})
+	}
+	var ratios []float64
+	for _, list := range byPair {
+		if len(list) < 2 {
+			continue
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].rep < list[j].rep })
+		first := list[0].wallS
+		last := list[len(list)-1].wallS
+		if first > 0 && last > 0 {
+			ratios = append(ratios, last/first)
+		}
+	}
+	if len(ratios) == 0 {
+		return 0
+	}
+	sort.Float64s(ratios)
+	return round2(percentile(ratios, 0.50))
 }

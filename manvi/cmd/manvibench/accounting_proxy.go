@@ -355,6 +355,7 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p.steps++
+		turnIdx := p.steps - 1
 		p.inFlight++
 		p.sawAnthropic = p.sawAnthropic || kind == llmEndpointAnthropicMessages
 		p.mu.Unlock()
@@ -371,7 +372,7 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		_ = r.Body.Close()
 
-		modified := p.inspectAndNormalizeRequest(kind, rawReq)
+		modified := p.inspectAndNormalizeRequestTurn(kind, rawReq, turnIdx)
 		outBody = bytes.NewReader(modified)
 		outBodyLen = int64(len(modified))
 	}
@@ -446,6 +447,10 @@ func (p *accountingProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *accountingProxy) inspectAndNormalizeRequest(kind llmEndpointKind, raw []byte) []byte {
+	return p.inspectAndNormalizeRequestTurn(kind, raw, 0)
+}
+
+func (p *accountingProxy) inspectAndNormalizeRequestTurn(kind llmEndpointKind, raw []byte, turnIdx int) []byte {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return raw
@@ -469,12 +474,20 @@ func (p *accountingProxy) inspectAndNormalizeRequest(kind llmEndpointKind, raw [
 		changed = true
 	}
 	if p.cfg.Seed != nil {
+		// Advance seed by turnIdx (0-based) so each turn gets a distinct deterministic
+		// seed instead of repeating one fixed seed that encourages repetition loops.
+		turnSeed := *p.cfg.Seed + turnIdx
 		if kind == llmEndpointAnthropicMessages {
 			// The format has no seed. llama.cpp takes its other options from here and
 			// drops a top-level one.
-			payload["extra_params"] = map[string]any{"seed": *p.cfg.Seed}
+			ep, _ := payload["extra_params"].(map[string]any)
+			if ep == nil {
+				ep = map[string]any{}
+			}
+			ep["seed"] = turnSeed
+			payload["extra_params"] = ep
 		} else {
-			payload["seed"] = *p.cfg.Seed
+			payload["seed"] = turnSeed
 		}
 		changed = true
 	}
