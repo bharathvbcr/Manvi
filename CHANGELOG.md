@@ -145,6 +145,7 @@ under **Unreleased** in the same commit as the code.
 
 ### Added
 
+- [waylode, serve] Added `work.mavi.set_model` (`MaviSetModelParams`, `MaviSetModelResult`) and `ManviSession.SetModel` (`session/set_model` worker RPC + `agent.Loop.SetModel`) to switch the active local model live on running `"manvi"` Mavi sessions while rejecting non-`"manvi"` providers and invalid model names (`contracts/serve.ops.schema.json`).
 - [waylode, vani, serve] Added non-retryable `E_PROVIDER_AUTH` serve error code for rejected provider credentials (such as Anthropic HTTP 401), background caller-class rate and daily token budgets on `work.assist.complete`, optional `harness.resolve` op, and additive `armed_follows` and `blocked_checkouts` summaries on `serve.status` within protocol version 1 (`contracts/serve.ops.schema.json`).
 - [waylode, cli, serve] Added provider-adaptive tool profiles (`harness.tool_profile`: `minimal`, `standard`, `full`, plus `harness.tool_idle_turns`) with KV-cache-stable `ActiveSchemas()` ordering, `tool/activated` and `tool/deactivated` session log replay, and strict `additionalProperties: false` JSON Schema validation for native tool inputs in `tools.Registry`.
 - [cli] Added live terminal tab titles (`MANVI_TERM_TITLE`), OSC 9;4 progress indicators (`MANVI_TERM_PROGRESS`), animated TUI mark, bounded unified diff previews on file-tool approval cards (`write_file`, `patch_file`, `delete_file`), and compact/one-row approval strips for short panes. (#386)
