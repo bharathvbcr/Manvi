@@ -63,9 +63,10 @@ type RunOptions struct {
 	// Session.RunID and Session.Window.PID rather than failing NewState with a
 	// generic identity error. Generated capability Invoke still receives a
 	// session the host already attached.
-	Session  Session
-	Privacy  PrivacyPolicy
-	OnRecord func(Record) error
+	Session    Session
+	Privacy    PrivacyPolicy
+	OffDesktop *OffDesktopPolicy
+	OnRecord   func(Record) error
 	// reduce replaces workflow.Reduce; tests set it to drive the loop with a
 	// reducer they control. Nil means workflow.Reduce.
 	reduce func(*workflow.Program, workflow.State, workflow.Event, map[string]workflow.Value) (workflow.State, []workflow.Command, error)
@@ -91,14 +92,29 @@ type Run struct {
 }
 
 func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
-	if opts.Program == nil || opts.Desktop == nil {
+	if opts.Program == nil {
+		return nil, errors.New("program required")
+	}
+	if opts.Desktop == nil && opts.Program.HasUISteps() {
 		return nil, errors.New("program and desktop required")
 	}
 	if err := opts.Program.ValidateInputs(opts.Inputs); err != nil {
 		return nil, err
 	}
-	if err := attachNativeSession(ctx, &opts); err != nil {
-		return nil, err
+	if opts.Desktop != nil {
+		if err := attachNativeSession(ctx, &opts); err != nil {
+			return nil, err
+		}
+	} else {
+		if opts.Session.RunID == "" {
+			return nil, errors.New("headless run requires run identity")
+		}
+		if opts.Session.ID == "" {
+			opts.Session.ID = opts.Session.RunID + ":headless"
+		}
+		if opts.Session.Epoch == 0 {
+			opts.Session.Epoch = 1
+		}
 	}
 	initial, err := workflow.NewState(opts.Program, opts.Session.RunID, opts.Session.ID, opts.Session.Epoch)
 	if err != nil {
@@ -410,7 +426,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 		if cancelWork != nil {
 			cancelWork()
 		}
-		if executionErr != nil || s.Phase != workflow.Completed {
+		if (executionErr != nil || s.Phase != workflow.Completed) && opts.Desktop != nil {
 			fenceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			updated, fenceErr := opts.Desktop.Control(fenceCtx, session, "pause")
 			cancel()
@@ -739,6 +755,8 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				continue
 			}
 			if s.Phase != workflow.Paused {
+				publish()
+			} else if opts.Desktop == nil {
 				publish()
 			} else {
 				fenceCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -1143,6 +1161,9 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		}
 	}
 	if command.Kind == "act" {
+		if workflow.IsOffDesktopStepKind(command.Step.Kind) {
+			return executeOffDesktopStep(ctx, opts, session, outputs, command)
+		}
 		a := Action{ActionID: command.ActionID, ObservationID: command.ObservationID, TargetID: command.TargetID, Kind: command.Step.Kind, Effect: command.Step.Effect}
 		if command.RecoveryID != "" {
 			a.RecoveryScope = fmt.Sprintf("%s:%d", command.RecoveryID, command.RecoveryCount)

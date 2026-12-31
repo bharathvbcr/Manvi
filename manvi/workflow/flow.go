@@ -9,11 +9,14 @@ import (
 // predecessors. An output must exist on every path reaching its use; merely
 // appearing earlier in the artifact does not establish that a branch produced it.
 func validateFlow(p *Program, params map[string]Parameter) error {
-	steps := p.spec.Steps
+	return validateStepFlow(p.spec.Steps, p.positions, params, p.spec.Outputs, p.spec.Outcomes)
+}
+
+func validateStepFlow(steps []Step, positions map[string]int, params map[string]Parameter, capOutputs []OutputDecl, capOutcomes []OutcomeDef) error {
 	predecessors := make([][]int, len(steps))
 	outputs := map[string]bool{}
 	for i, s := range steps {
-		if s.Kind == "extract" {
+		if s.Kind == "extract" || (IsOffDesktopStepKind(s.Kind) && s.Output != "") {
 			if outputs[s.Output] {
 				return fmt.Errorf("output %q has more than one definition", s.Output)
 			}
@@ -24,13 +27,13 @@ func validateFlow(p *Program, params map[string]Parameter) error {
 		}
 		next := i + 1
 		if s.Next != "" {
-			next = p.positions[s.Next]
+			next = positions[s.Next]
 		}
 		if next < len(steps) {
 			predecessors[next] = append(predecessors[next], i)
 		}
 		if s.Kind == "branch" {
-			otherwise := p.positions[s.Otherwise]
+			otherwise := positions[s.Otherwise]
 			if otherwise != next {
 				predecessors[otherwise] = append(predecessors[otherwise], i)
 			}
@@ -94,21 +97,42 @@ func validateFlow(p *Program, params map[string]Parameter) error {
 					return errors.New("contains requires a string expectation")
 				}
 			}
+		case "http_request":
+			if s.HTTP != nil {
+				for _, ref := range s.HTTP.Headers {
+					if _, err := refType(ref); err != nil {
+						return err
+					}
+				}
+				if s.HTTP.Body != nil {
+					if _, err := refType(*s.HTTP.Body); err != nil {
+						return err
+					}
+				}
+			}
+		case "exec_script":
+			if s.Script != nil {
+				for _, ref := range s.Script.Args {
+					if _, err := refType(ref); err != nil {
+						return err
+					}
+				}
+			}
 		}
-		if s.Kind == "extract" {
+		if s.Kind == "extract" || (IsOffDesktopStepKind(s.Kind) && s.Output != "") {
 			available[s.Output] = s.OutputType
 		}
 		definitions[i] = available
 	}
-	if len(p.spec.Outputs) == 0 && len(p.spec.Outcomes) == 0 {
+	if len(capOutputs) == 0 && len(capOutcomes) == 0 {
 		return nil
 	}
 	decls := map[string]OutputDecl{}
-	for _, d := range p.spec.Outputs {
+	for _, d := range capOutputs {
 		decls[d.Name] = d
 	}
 	outcomes := map[string]OutcomeDef{}
-	for _, o := range p.spec.Outcomes {
+	for _, o := range capOutcomes {
 		outcomes[o.ID] = o
 	}
 	successPaths := 0
@@ -126,7 +150,7 @@ func validateFlow(p *Program, params map[string]Parameter) error {
 			successPaths++
 			if len(decls) > 0 {
 				required = make([]string, 0, len(decls))
-				for _, d := range p.spec.Outputs {
+				for _, d := range capOutputs {
 					required = append(required, d.Name)
 				}
 			}
