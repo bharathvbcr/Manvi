@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "OpenAI-compatible reasoning tag filtering now defers ambiguous stray closing-tag seam checks across SSE chunk boundaries so a `</think>` or `</thought>` at the end of a chunk cannot splice adjacent chunks into a synthetic `<tool_call>`, `<think>`, or `<thought>` marker, while still dropping deferred closing tags cleanly at EOF."
+}

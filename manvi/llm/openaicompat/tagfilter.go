@@ -42,6 +42,12 @@ type tagFilter struct {
 	depth   int
 	inThink bool
 	carry   string
+	// seamDeferred records that carry starts with a stray closing tag (plus an
+	// optional short tail) whose seam-fusion check could not be settled yet
+	// because not enough bytes followed it in the current chunk. The next feed
+	// re-evaluates the seam once more bytes arrive; flush drops the closing tag
+	// cleanly if the stream ends first.
+	seamDeferred bool
 	// resolved records that the prefill question is settled — an opening tag
 	// arrived, or an unmatched closing tag was seen.
 	resolved bool
@@ -365,6 +371,29 @@ func wouldFuse(before, after string) bool {
 	return false
 }
 
+// couldFuse reports whether before and after can still complete a carryTags
+// marker across the next chunk boundary.
+//
+// wouldFuse only sees the bytes already present in the current chunk. When a
+// stray closing tag ends a chunk or leaves a short tail that matches the start
+// of a marker's suffix, dropping the tag blind would let the next chunk splice
+// with before into a synthetic marker. Deferring the seam check while
+// couldFuse is true keeps the held buffer bounded to at most len("</thought>")
+// plus len(longestCarryTag)-2 bytes.
+func couldFuse(before, after string) bool {
+	if before == "" {
+		return false
+	}
+	for _, t := range carryTags {
+		for p := 1; p < len(t); p++ {
+			if len(after) < len(t)-p && strings.HasSuffix(before, t[:p]) && strings.HasPrefix(t[p:], after) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (f *tagFilter) feed(raw string) []filteredChunk {
 	if !f.started {
 		f.started = true
@@ -378,6 +407,7 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 
 	data := f.carry + raw
 	f.carry = ""
+	f.seamDeferred = false
 	var out []filteredChunk
 
 	for len(data) > 0 {
@@ -556,15 +586,26 @@ func (f *tagFilter) feed(raw string) []filteredChunk {
 				// template framing, not content, and emitting it as text is
 				// how "</think>" ends up in an answer.
 				//
-				// The bytes either side of it are about to become adjacent, so
-				// a tag-length tail is withheld and re-scanned rather than
-				// emitted blind. See seamHold.
+				// The bytes either side of it are about to become adjacent.
+				// Keep the tag if dropping it would splice a marker right now;
+				// if too few bytes follow in this chunk to rule out a splice
+				// with the next chunk, defer the decision in carry until more
+				// bytes arrive or flush sees EOF.
 				rest := data[closeIdx+closeLen:]
-				if wouldFuse(f.visibleTail+data[:closeIdx], rest) {
+				before := f.visibleTail + data[:closeIdx]
+				if wouldFuse(before, rest) {
 					// Keep the tag rather than splice a marker into being.
 					out = f.emit(out, filteredChunk{text: data[:closeIdx+closeLen]})
 					data = rest
 					continue
+				}
+				if couldFuse(before, rest) {
+					if closeIdx > 0 {
+						out = f.emit(out, filteredChunk{text: data[:closeIdx]})
+					}
+					f.carry = data[closeIdx:]
+					f.seamDeferred = true
+					break
 				}
 				if closeIdx > 0 {
 					out = f.emit(out, filteredChunk{text: data[:closeIdx]})
@@ -665,5 +706,16 @@ func (f *tagFilter) flush() filteredChunk {
 	}
 	pending := f.carry
 	f.carry = ""
+	if f.seamDeferred {
+		f.seamDeferred = false
+		for _, tag := range closeTags {
+			if rest, ok := strings.CutPrefix(pending, tag); ok {
+				if rest == "" {
+					return filteredChunk{}
+				}
+				return filteredChunk{text: rest}
+			}
+		}
+	}
 	return f.classify(pending)
 }
