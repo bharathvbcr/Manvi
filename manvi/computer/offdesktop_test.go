@@ -308,7 +308,10 @@ func TestHeadlessFailedChangeIsUnknownOnceSent(t *testing.T) {
 		http.Error(w, "broke halfway", http.StatusInternalServerError)
 	}))
 	defer srv.Close()
-	u, _ := url.Parse(srv.URL)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, tc := range []struct {
@@ -338,7 +341,10 @@ func TestHeadlessRehearsalSendsNothing(t *testing.T) {
 	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
 	defer srv.Close()
-	u, _ := url.Parse(srv.URL)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for output, want := range map[string]workflow.Phase{"": workflow.Completed, "body": workflow.Failed} {
 		run, err := StartRun(context.Background(), RunOptions{
 			Mode: ModeDryRun, Program: httpProgram(t, "read", "GET", srv.URL, output),

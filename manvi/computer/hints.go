@@ -63,7 +63,7 @@ func cloneRuntimeHints(h *RuntimeHints) *RuntimeHints {
 	if len(h.AutoRecoveries) > 0 {
 		out.AutoRecoveries = make([]RuntimeRecoveryRule, len(h.AutoRecoveries))
 		for i, rule := range h.AutoRecoveries {
-			rule.Target = ownedSelectors([]Selector{rule.Target})[0]
+			rule.Target = ownedSelector(rule.Target)
 			out.AutoRecoveries[i] = rule
 		}
 	}
@@ -108,6 +108,19 @@ func orderedLadder(targetName string, target workflow.Selector, step workflow.St
 		order = append(order, len(compiled)+j)
 	}
 	return rungs, order
+}
+
+// fallback returns a copy of target's n-th learned rung, or nil if there is none.
+func (h *RuntimeHints) fallback(target string, n int) *workflow.Selector {
+	if h == nil {
+		return nil
+	}
+	learned := h.FallbackSelectors[target]
+	if n < 0 || n >= len(learned) {
+		return nil
+	}
+	s := learned[n].Clone()
+	return &s
 }
 
 type autoRecoveryTracker struct {

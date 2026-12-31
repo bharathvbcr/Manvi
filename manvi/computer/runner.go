@@ -1449,9 +1449,8 @@ func (r *workResult) stampRung(o *workflow.Observation, opts RunOptions, tried i
 		return
 	}
 	o.LadderRung = &rung
-	if rung >= compiled {
-		fallback := opts.Hints.FallbackSelectors[r.target][rung-compiled].Clone()
-		o.Fallback = &fallback
+	if learned := opts.Hints.fallback(r.target, rung-compiled); learned != nil {
+		o.Fallback = learned
 	}
 }
 
@@ -1518,7 +1517,10 @@ func performResolve(ctx context.Context, opts RunOptions, session Session, outpu
 	if err != nil {
 		return decline("unresolved", err.Error())
 	}
-	timings := &workflow.EventTimings{ResolveMillis: cloneUint64Ptr(safe.Timings.ResolveMillis)}
+	timings := &workflow.EventTimings{}
+	if took := safe.Timings; took != nil {
+		timings.ResolveMillis = cloneUint64Ptr(took.ResolveMillis)
+	}
 	if target.Visual != nil {
 		visual, err := publicVisualMatch(safe, *target.Visual)
 		if err != nil {
