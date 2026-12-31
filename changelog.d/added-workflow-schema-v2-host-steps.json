@@ -1,0 +1,10 @@
+{
+  "kind": "added",
+  "consumers": ["jarvis"],
+  "summary": "Workflow `schema_version` 2 adds execution tiers and five step kinds that are not UI actions: `http_request` and `exec_script`, bounded by the host's `OffDesktopPolicy`, and `run_command`, `run_applescript` and `run_browser_script`, judged by the host's `ScriptRunner`. An overlay of schema_version 2 can narrow the script policy. A change effect always waits for a person's approval, and a change that was dispatched and did not succeed ends as `unknown`, never as `failed`. Schema version 1 artifacts are read as before and cannot use any of this.",
+  "migration_steps": [
+    "Set `schema_version` to 2 in a capability that uses a new step kind.",
+    "Put an AppleScript or browser script in `script_text`; `script` is exec_script's program and arguments.",
+    "Give run_command `argv`. A `command` beside it has to spell the same words, and a `command` alone cannot use shell syntax."
+  ]
+}
