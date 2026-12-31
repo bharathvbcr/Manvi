@@ -843,3 +843,100 @@ func mustJSON(t *testing.T, v any) []byte {
 	}
 	return b
 }
+
+func TestForgeRouteEnvForwardsCalmMacSpillVars(t *testing.T) {
+	t.Setenv("FORGE_ROUTE_FORGE_SPEEDUP", "3.5")
+	t.Setenv("FORGE_ROUTE_CALM_SPILL", "1")
+	t.Setenv("FORGE_ROUTE_CALM_SPILL_MIN_MEM_MIB", "4096")
+	t.Setenv("FORGE_ROUTE_SHARDS", "auto")
+
+	root := t.TempDir()
+	for name, env := range map[string][]string{
+		"ForgeRouteProbeEnv": ForgeRouteProbeEnv(root),
+		"forgeRouteEnv":      forgeRouteEnv(root),
+	} {
+		joined := "\n" + strings.Join(env, "\n") + "\n"
+		for _, want := range []string{
+			"FORGE_ROUTE_FORGE_SPEEDUP=3.5",
+			"FORGE_ROUTE_CALM_SPILL=1",
+			"FORGE_ROUTE_CALM_SPILL_MIN_MEM_MIB=4096",
+			"FORGE_ROUTE_SHARDS=auto",
+		} {
+			if !strings.Contains(joined, "\n"+want+"\n") {
+				t.Errorf("%s missing %s", name, want)
+			}
+		}
+	}
+}
+
+func TestTryForgeOffloadDetailedCalmMacWithoutForce(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	root := t.TempDir()
+	cacheDir := t.TempDir()
+	t.Setenv("XDG_CACHE_HOME", cacheDir)
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	t.Setenv("FORGE_ROUTE_FORCE", "")
+	t.Setenv("FORGE_ROUTE_FORGE_SPEEDUP", "3.5")
+	t.Setenv("FORGE_ROUTE_CALM_SPILL", "1")
+	t.Setenv("FORGE_ROUTE_CALM_SPILL_MIN_MEM_MIB", "4096")
+
+	fakeBin := filepath.Join(t.TempDir(), "forge-route")
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+  if [ "$arg" = "--force" ]; then
+    echo "unexpected --force flag" >&2
+    exit 78
+  fi
+done
+if [ -n "${FORGE_ROUTE_FORCE:-}" ]; then
+  echo "unexpected FORGE_ROUTE_FORCE=$FORGE_ROUTE_FORCE" >&2
+  exit 78
+fi
+if [ "${FORGE_ROUTE_FORGE_SPEEDUP:-}" != "3.5" ] || [ "${FORGE_ROUTE_CALM_SPILL:-}" != "1" ] || [ "${FORGE_ROUTE_CALM_SPILL_MIN_MEM_MIB:-}" != "4096" ]; then
+  echo "missing calm-mac spill env vars" >&2
+  exit 78
+fi
+if [ -z "${FORGE_ROUTE_STATE_FILE:-}" ] || [ ! -f "$FORGE_ROUTE_STATE_FILE" ]; then
+  echo "missing calm FORGE_ROUTE_STATE_FILE" >&2
+  exit 78
+fi
+echo "calm-mac offload ok: $*"
+exit 0
+`
+	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC()
+	calmSnap := PressureSnapshot{
+		Tier:          "clear",
+		PressureLevel: hosttelemetry.PressureNormal,
+		Load1:         1.0,
+		SwapHot:       false,
+		SampledAt:     now,
+	}
+	reg := &Registry{
+		deps: Deps{
+			Root:          root,
+			ForgeRouteBin: fakeBin,
+			PressureSnapshot: func() (PressureSnapshot, bool) {
+				return calmSnap, true
+			},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, code, timedOut, runErr, offloaded, fallbackReason := reg.tryForgeOffloadDetailed(ctx, "cargo test --workspace")
+	if !offloaded || code != 0 || timedOut || runErr != nil || fallbackReason != "" {
+		t.Fatalf("tryForgeOffloadDetailed(calm Mac without FORGE_ROUTE_FORCE): offloaded=%v code=%d timedOut=%v err=%v fallback=%q out=%q",
+			offloaded, code, timedOut, runErr, fallbackReason, out)
+	}
+	if !strings.Contains(out, "calm-mac offload ok:") {
+		t.Fatalf("unexpected offload output: %q", out)
+	}
+}
+
