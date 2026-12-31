@@ -158,6 +158,7 @@ mod tests {
                 editable: false,
                 actions: vec!["press".into()],
                 native_path: vec![i as u32],
+                ..Node::default()
             })
             .collect();
         TreeRead {

@@ -1,6 +1,6 @@
 use crate::{
-    Action, ActionKind, Bounds, DesktopError, MAX_IMAGE_PIXELS, Node, Result, Screenshot, Window,
-    sha256_hex,
+    Action, ActionKind, Bounds, DesktopError, MAX_IMAGE_PIXELS, MAX_SCREENSHOT_BYTES, Node, Result,
+    Screenshot, Window, mask_password_fields, sha256_hex,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ImageFormat, ImageReader, Limits, RgbaImage};
@@ -21,7 +21,7 @@ pub struct PixelRect {
 }
 
 impl PixelRect {
-    fn inside(self, width: u32, height: u32) -> bool {
+    pub(crate) fn inside(self, width: u32, height: u32) -> bool {
         self.width > 0
             && self.height > 0
             && self.x.checked_add(self.width).is_some_and(|v| v <= width)
@@ -207,15 +207,15 @@ fn validate_frame_geometry(
     Ok(())
 }
 
-fn decode_and_hash_frame(capture: &Screenshot) -> Result<(RgbaImage, String)> {
-    let (_, frame) = decode_png(
+/// Decodes a captured window image within its declared dimensions.
+pub(crate) fn decode_frame(capture: &Screenshot) -> Result<RgbaImage> {
+    decode_png(
         &capture.base64,
         capture.width,
         capture.height,
-        12 * 1024 * 1024,
-    )?;
-    let frame_hash = sha256_hex(frame.as_raw());
-    Ok((frame, frame_hash))
+        MAX_SCREENSHOT_BYTES,
+    )
+    .map(|(_, frame)| frame)
 }
 
 fn matched_frame(
@@ -243,7 +243,8 @@ fn matched_frame(
             "A visual anchor must be opaque and nonuniform",
         ));
     }
-    let (frame, frame_hash) = decode_and_hash_frame(capture)?;
+    let frame = decode_frame(capture)?;
+    let frame_hash = sha256_hex(frame.as_raw());
     let mut found = None;
     let mut compared = 0u64;
     for y in anchor.search.y..=anchor.search.y + anchor.search.height - anchor.height {
@@ -332,6 +333,7 @@ pub fn resolve_visual(
 pub fn revalidate_visual(
     window: &Window,
     capture: &Screenshot,
+    nodes: &[Node],
     anchor: &VisualAnchor,
     expected: &VisualMatch,
     action: &Action,
@@ -363,7 +365,11 @@ pub fn revalidate_visual(
             "Scoped pixels or anchor position changed after approval; observe and approve again",
         ));
     }
-    let (_, frame_hash) = decode_and_hash_frame(capture)?;
+    // The approved frame had its password fields blacked out, so hide the same
+    // ones here: `nodes` were already found equal to the approved ones.
+    let mut frame = decode_frame(capture)?;
+    mask_password_fields(window, &mut frame, nodes)?;
+    let frame_hash = sha256_hex(frame.as_raw());
     if frame_hash != expected.frame_sha256 {
         return Err(failure(
             "visual_state_changed",
@@ -509,6 +515,7 @@ mod tests {
             revalidate_visual(
                 &window,
                 &capture,
+                &[],
                 &anchor,
                 &matched,
                 &action(matched.target_id.clone())
@@ -555,6 +562,7 @@ mod tests {
             revalidate_visual(
                 &window,
                 &capture,
+                &[],
                 &anchor,
                 &matched,
                 &action(matched.target_id.clone())
@@ -572,7 +580,7 @@ mod tests {
         let mut a = action(matched.target_id.clone());
         a.x = Some(2.);
         assert_eq!(
-            revalidate_visual(&window, &capture, &anchor, &matched, &a)
+            revalidate_visual(&window, &capture, &[], &anchor, &matched, &a)
                 .unwrap_err()
                 .code,
             "invalid_action"
@@ -580,7 +588,7 @@ mod tests {
         a.x = None;
         a.kind = ActionKind::Press;
         assert_eq!(
-            revalidate_visual(&window, &capture, &anchor, &matched, &a)
+            revalidate_visual(&window, &capture, &[], &anchor, &matched, &a)
                 .unwrap_err()
                 .code,
             "invalid_action"
@@ -694,6 +702,7 @@ mod tests {
             revalidate_visual(
                 &window,
                 &capture,
+                &[],
                 &anchor,
                 &matched,
                 &action(matched.target_id.clone())
@@ -714,7 +723,7 @@ mod tests {
         let mut bad_dims = matched.clone();
         bad_dims.matched.width = 9;
         assert_eq!(
-            revalidate_visual(&window, &capture, &anchor, &bad_dims, &act)
+            revalidate_visual(&window, &capture, &[], &anchor, &bad_dims, &act)
                 .unwrap_err()
                 .code,
             "visual_state_changed"
@@ -733,9 +742,16 @@ mod tests {
         outside_search.screen_bounds =
             screen_bounds(&window, &narrow_anchor, outside_search.matched);
         assert_eq!(
-            revalidate_visual(&window, &capture, &narrow_anchor, &outside_search, &act)
-                .unwrap_err()
-                .code,
+            revalidate_visual(
+                &window,
+                &capture,
+                &[],
+                &narrow_anchor,
+                &outside_search,
+                &act
+            )
+            .unwrap_err()
+            .code,
             "visual_state_changed"
         );
 
@@ -743,7 +759,7 @@ mod tests {
         let mut overflow_rect = matched.clone();
         overflow_rect.matched.x = u32::MAX;
         assert_eq!(
-            revalidate_visual(&window, &capture, &anchor, &overflow_rect, &act)
+            revalidate_visual(&window, &capture, &[], &anchor, &overflow_rect, &act)
                 .unwrap_err()
                 .code,
             "visual_state_changed"
@@ -753,7 +769,7 @@ mod tests {
         let mut bad_bounds = matched.clone();
         bad_bounds.screen_bounds.x += 1.0;
         assert_eq!(
-            revalidate_visual(&window, &capture, &anchor, &bad_bounds, &act)
+            revalidate_visual(&window, &capture, &[], &anchor, &bad_bounds, &act)
                 .unwrap_err()
                 .code,
             "visual_state_changed"
@@ -763,7 +779,7 @@ mod tests {
         let mut empty_digest = matched.clone();
         empty_digest.frame_sha256.clear();
         assert_eq!(
-            revalidate_visual(&window, &capture, &anchor, &empty_digest, &act)
+            revalidate_visual(&window, &capture, &[], &anchor, &empty_digest, &act)
                 .unwrap_err()
                 .code,
             "visual_state_changed"
@@ -772,7 +788,7 @@ mod tests {
         // Window moved on screen without changing size
         window.bounds.x += 5.0;
         assert_eq!(
-            revalidate_visual(&window, &capture, &anchor, &matched, &act)
+            revalidate_visual(&window, &capture, &[], &anchor, &matched, &act)
                 .unwrap_err()
                 .code,
             "visual_state_changed"
@@ -788,7 +804,7 @@ mod tests {
         let mut bad_scale = window.clone();
         bad_scale.scale = 1.0;
         assert_eq!(
-            revalidate_visual(&bad_scale, &capture, &anchor, &matched, &act)
+            revalidate_visual(&bad_scale, &capture, &[], &anchor, &matched, &act)
                 .unwrap_err()
                 .code,
             "visual_geometry_changed"
@@ -797,7 +813,7 @@ mod tests {
         let mut bad_window = window.clone();
         bad_window.bounds.width = 64.0;
         assert_eq!(
-            revalidate_visual(&bad_window, &capture, &anchor, &matched, &act)
+            revalidate_visual(&bad_window, &capture, &[], &anchor, &matched, &act)
                 .unwrap_err()
                 .code,
             "visual_geometry_changed"
@@ -806,7 +822,7 @@ mod tests {
         let mut bad_capture = capture.clone();
         bad_capture.mime_type = "image/jpeg".into();
         assert_eq!(
-            revalidate_visual(&window, &bad_capture, &anchor, &matched, &act)
+            revalidate_visual(&window, &bad_capture, &[], &anchor, &matched, &act)
                 .unwrap_err()
                 .code,
             "visual_geometry_changed"
@@ -815,7 +831,7 @@ mod tests {
         let mut bad_frame_dims = capture.clone();
         bad_frame_dims.width = 63;
         assert_eq!(
-            revalidate_visual(&window, &bad_frame_dims, &anchor, &matched, &act)
+            revalidate_visual(&window, &bad_frame_dims, &[], &anchor, &matched, &act)
                 .unwrap_err()
                 .code,
             "visual_geometry_changed"
@@ -876,7 +892,7 @@ mod tests {
         };
         let act = action(expected.target_id.clone());
 
-        let (x, y) = revalidate_visual(&window, &capture, &anchor, &expected, &act).unwrap();
+        let (x, y) = revalidate_visual(&window, &capture, &[], &anchor, &expected, &act).unwrap();
         assert_eq!((x, y), (50., 64.));
     }
 }

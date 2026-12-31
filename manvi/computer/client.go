@@ -74,6 +74,11 @@ type Node struct {
 	Editable   bool     `json:"editable"`
 	Actions    []string `json:"actions"`
 	NativePath []uint32 `json:"native_path"`
+	// Source is "ocr_text" for text recognized in the pixels of a window whose
+	// accessibility tree says little, and empty for an accessibility element.
+	Source string `json:"source,omitempty"`
+	// Password marks what the platform calls a password field.
+	Password bool `json:"password,omitempty"`
 }
 type Screenshot struct {
 	MIMEType  string     `json:"mime_type"`
@@ -100,6 +105,12 @@ type Observation struct {
 	ChangedRect      *[]uint32 `json:"changed_rect,omitempty"`
 	VerifiedAtMillis uint64    `json:"verified_t,omitempty"`
 	Heartbeat        bool      `json:"heartbeat,omitempty"`
+	// Unchanged means the accessibility tree and window equal those of
+	// DeltaFromObservationID, so the pixels and CapturedAtMillis are still its.
+	Unchanged              bool   `json:"unchanged,omitempty"`
+	DeltaFromObservationID string `json:"delta_from_observation_id,omitempty"`
+	// OCRError is why recognizing text in a sparse window added nothing.
+	OCRError string `json:"ocr_error,omitempty"`
 }
 type Selector struct {
 	Visual       *workflow.VisualAnchor `json:"visual,omitempty"`

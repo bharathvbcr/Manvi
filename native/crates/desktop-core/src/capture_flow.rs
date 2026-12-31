@@ -8,8 +8,11 @@
 //! so it is exercised with a scripted source instead; a backend only supplies
 //! the three primitive reads.
 use crate::{
-    Node, Observation, Result, Screenshot, Window, WorkerRequest, err, state_difference,
-    state_fingerprint,
+    Bounds, Node, Observation, Result, Screenshot, Window, WorkerRequest, encode_screenshot, err,
+    is_password_node, mask_password_fields,
+    ocr::{OcrEngine, run_ocr_fallback, should_run_ocr},
+    state_difference, state_fingerprint,
+    visual::decode_frame,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,7 +64,7 @@ fn same_tree(a: &TreeRead, b: &TreeRead) -> Result<bool> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviousObservation {
     pub observation_id: String,
-    /// [`state_fingerprint`] of the previous nodes.
+    /// [`state_fingerprint`] of the previous accessibility nodes.
     pub state: String,
     pub window: Window,
 }
@@ -185,8 +188,12 @@ fn bracket<S: CaptureSource>(
 /// Runs the observation a worker request asks for and shapes it as the wire
 /// [`Observation`]. Every backend goes through here, so a mode exists once. The
 /// caller adds what only it knows: the input stamp and pointer motion.
+///
+/// After the capture, password fields are blacked out of the image, and `ocr`
+/// reads a window whose tree says little.
 pub fn observe_requested<S: CaptureSource>(
     src: &mut S,
+    ocr: &dyn OcrEngine,
     request: &WorkerRequest,
 ) -> Result<Observation> {
     let expected = request
@@ -214,6 +221,12 @@ pub fn observe_requested<S: CaptureSource>(
             observation.window = bracketed.window;
             observation.nodes = bracketed.nodes;
             observation.screenshot = bracketed.screenshot;
+            finish_image(
+                &mut observation,
+                bracketed.complete,
+                ocr,
+                &request.protected_regions,
+            )?;
             bracketed.complete
         }
     };
@@ -222,6 +235,39 @@ pub fn observe_requested<S: CaptureSource>(
         observation.truncated_reason = Some("node_or_depth_limit".into());
     }
     Ok(observation)
+}
+
+/// Works on the captured pixels before anything leaves the helper. The bracket
+/// just proved that the nodes describe the image, so their bounds can be used.
+fn finish_image(
+    observation: &mut Observation,
+    complete: bool,
+    ocr: &dyn OcrEngine,
+    protected_regions: &[Bounds],
+) -> Result<()> {
+    let recognize = should_run_ocr(&observation.nodes, complete);
+    if !recognize && !observation.nodes.iter().any(is_password_node) {
+        return Ok(());
+    }
+    let mut image = decode_frame(&observation.screenshot)?;
+    if !mask_password_fields(&observation.window, &mut image, &observation.nodes)?.is_empty() {
+        let (width, height) = image.dimensions();
+        observation.screenshot = encode_screenshot(width, height, image.as_raw().clone())?;
+    }
+    if recognize {
+        // A machine without a recognizer still gets its observation.
+        match run_ocr_fallback(
+            ocr,
+            &observation.window,
+            image,
+            &observation.nodes,
+            protected_regions,
+        ) {
+            Ok(found) => observation.nodes.extend(found),
+            Err(e) => observation.ocr_error = Some(e.code),
+        }
+    }
+    Ok(())
 }
 
 /// How long and how often attach re-reads the tree before it calls the target
@@ -292,7 +338,6 @@ pub fn settle_attach<S: CaptureSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Bounds;
     use std::collections::VecDeque;
 
     fn node(path: &[u32], name: &str) -> Node {
@@ -308,6 +353,7 @@ mod tests {
             editable: false,
             actions: vec![],
             native_path: path.to_vec(),
+            ..Node::default()
         }
     }
     fn nodes(count: usize) -> Vec<Node> {
@@ -359,6 +405,7 @@ mod tests {
         clock: u64,
         walk_cost_ms: u64,
         image_window: Window,
+        shot: Screenshot,
     }
     impl Fake {
         fn new(trees: Vec<TreeRead>) -> Self {
@@ -373,6 +420,7 @@ mod tests {
                 clock: 1_000,
                 walk_cost_ms: 0,
                 image_window: window(),
+                shot: shot(),
             }
         }
     }
@@ -395,7 +443,7 @@ mod tests {
             self.log.push("image".into());
             self.enumerations += 1;
             self.images += 1;
-            Ok((self.image_window.clone(), shot()))
+            Ok((self.image_window.clone(), self.shot.clone()))
         }
         fn now_ms(&self) -> u64 {
             self.clock
@@ -630,13 +678,13 @@ mod tests {
             window: Some(window()),
             ..WorkerRequest::default()
         };
-        let full = observe_requested(&mut Fake::new(vec![read(20)]), &request).unwrap();
+        let full = observe_requested(&mut Fake::new(vec![read(20)]), &NoOcr, &request).unwrap();
         assert!(!full.unchanged);
         assert_eq!(full.screenshot.width, 200);
         assert_eq!(full.truncated_reason, None);
 
         request.previous = Some(previous(20));
-        let same = observe_requested(&mut Fake::new(vec![read(20)]), &request).unwrap();
+        let same = observe_requested(&mut Fake::new(vec![read(20)]), &NoOcr, &request).unwrap();
         assert!(same.unchanged && same.complete);
         assert_eq!(same.delta_from_observation_id.as_deref(), Some("obs-1"));
         assert_eq!(same.captured_at_ms, 0, "no pixels were read");
@@ -644,7 +692,110 @@ mod tests {
 
         let mut cut = read(20);
         cut.complete = false;
-        let cut = observe_requested(&mut Fake::new(vec![cut]), &request).unwrap();
+        let mut src = Fake::new(vec![cut]);
+        src.shot = grey_shot();
+        let cut = observe_requested(&mut src, &NoOcr, &request).unwrap();
+        assert_eq!(cut.ocr_error.as_deref(), Some("ocr_unavailable"));
         assert_eq!(cut.truncated_reason.as_deref(), Some("node_or_depth_limit"));
+    }
+
+    struct NoOcr;
+    impl OcrEngine for NoOcr {
+        fn recognize(&self, _: &crate::ocr::MaskedOcrFrame) -> Result<Vec<crate::ocr::OcrTextBox>> {
+            Err(err("ocr_unavailable", "none here"))
+        }
+    }
+    /// The window at twice its size, all one grey.
+    fn grey_shot() -> Screenshot {
+        encode_screenshot(200, 100, [90, 90, 90, 255].repeat(200 * 100)).unwrap()
+    }
+
+    #[test]
+    fn password_fields_are_black_in_the_returned_image() {
+        let request = WorkerRequest {
+            window: Some(window()),
+            ..WorkerRequest::default()
+        };
+        let mut tree = read(20);
+        tree.nodes[3].password = true;
+        tree.nodes[3].bounds = Some(Bounds {
+            x: 10.0,
+            y: 5.0,
+            width: 20.0,
+            height: 10.0,
+        });
+        let mut src = Fake::new(vec![tree.clone()]);
+        src.shot = grey_shot();
+        let seen = observe_requested(&mut src, &NoOcr, &request).unwrap();
+        let image = decode_frame(&seen.screenshot).unwrap();
+        // Two pixels a point, one more pixel on each side.
+        for (x, y, dark) in [
+            (19, 9, true),
+            (40, 20, true),
+            (60, 30, true),
+            (18, 20, false),
+            (61, 20, false),
+            (40, 31, false),
+        ] {
+            assert_eq!(image.get_pixel(x, y)[0] == 0, dark, "pixel {x},{y}");
+        }
+
+        // A password field that is nowhere cannot be hidden.
+        tree.nodes[3].bounds = None;
+        let mut src = Fake::new(vec![tree]);
+        src.shot = grey_shot();
+        assert_eq!(
+            observe_requested(&mut src, &NoOcr, &request)
+                .unwrap_err()
+                .code,
+            "mask_bounds_missing"
+        );
+    }
+
+    #[test]
+    fn recognized_text_joins_a_sparse_tree_only() {
+        struct Reads(std::cell::Cell<usize>);
+        impl OcrEngine for Reads {
+            fn recognize(
+                &self,
+                frame: &crate::ocr::MaskedOcrFrame,
+            ) -> Result<Vec<crate::ocr::OcrTextBox>> {
+                self.0.set(self.0.get() + 1);
+                assert_eq!(frame.image().get_pixel(0, 0)[0], 0, "protected");
+                Ok(vec![crate::ocr::OcrTextBox {
+                    text: "Total".into(),
+                    rect: crate::PixelRect {
+                        x: 100,
+                        y: 50,
+                        width: 40,
+                        height: 10,
+                    },
+                    confidence: 0.9,
+                }])
+            }
+        }
+        let request = WorkerRequest {
+            window: Some(window()),
+            protected_regions: vec![Bounds {
+                x: 0.0,
+                y: 0.0,
+                width: 5.0,
+                height: 5.0,
+            }],
+            ..WorkerRequest::default()
+        };
+        let engine = Reads(std::cell::Cell::new(0));
+        let mut src = Fake::new(vec![read(1)]);
+        src.shot = grey_shot();
+        let seen = observe_requested(&mut src, &engine, &request).unwrap();
+        assert_eq!(seen.nodes.len(), 2);
+        assert_eq!(
+            seen.nodes[1].source.as_deref(),
+            Some(crate::OCR_TEXT_SOURCE)
+        );
+        assert_eq!(seen.ocr_error, None);
+
+        observe_requested(&mut Fake::new(vec![read(20)]), &engine, &request).unwrap();
+        assert_eq!(engine.0.get(), 1, "a tree with text needs none");
     }
 }

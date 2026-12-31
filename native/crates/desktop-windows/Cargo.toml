@@ -32,6 +32,11 @@ windows = { version = "0.101", features = [
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Media_Ocr",
+    "Graphics_Imaging",
+    "Security_Cryptography",
+    "Storage_Streams",
+    "Foundation_Collections",
 ] }
 
 [lints]

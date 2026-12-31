@@ -759,6 +759,8 @@ async fn describe_with_children(
         editable,
         actions: actions_res?,
         native_path: path,
+        password: role == Role::PasswordText,
+        source: None,
     };
     Ok((node, children))
 }
@@ -1235,7 +1237,7 @@ async fn act_visual(
     }
     validate_state(expected_nodes, &nodes, expected_state)?;
     let capture = display.capture(&fresh)?;
-    let (x, y) = revalidate_visual(&fresh, &capture, anchor, visual, action)?;
+    let (x, y) = revalidate_visual(&fresh, &capture, expected_nodes, anchor, visual, action)?;
     let mut derived = action.clone();
     derived.x = Some(x);
     derived.y = Some(y);
@@ -1249,7 +1251,15 @@ async fn act_visual(
                 "Visual target lost foreground ownership after pointer movement",
             ));
         }
-        revalidate_visual(&after, &display.capture(&after)?, anchor, visual, action).map(|_| ())
+        revalidate_visual(
+            &after,
+            &display.capture(&after)?,
+            expected_nodes,
+            anchor,
+            visual,
+            action,
+        )
+        .map(|_| ())
     })?;
     let post_stamp = display.snapshot_input().map_err(DesktopError::uncertain)?;
     Ok(Receipt {
@@ -1399,6 +1409,10 @@ fn execute_probe(rt: &tokio::runtime::Runtime, deadline: Instant) -> Result<Valu
             "state": if display.is_ok() { "available" } else { "unavailable" },
             "pre_encode_password_masking": true
         },
+        "ocr": {
+            "backend": "tesseract",
+            "state": if crate::ocr::TesseractOcrEngine::is_available() { "available" } else { "unavailable" }
+        },
         "accessibility": {
             "backend": "atspi",
             "state": match a11y { Ok(true) => "enabled", Ok(false) => "disabled", Err(_) => "unavailable" },
@@ -1490,7 +1504,11 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 window_id,
                 deadline,
             };
-            let mut observation = observe_requested(&mut source, &request)?;
+            let mut observation = observe_requested(
+                &mut source,
+                &crate::ocr::TesseractOcrEngine::default(),
+                &request,
+            )?;
             pointer_motion |=
                 display.check_semantic_input(&input_stamp)? == Interference::PointerMotion;
             observation.input_stamp = Some(input_stamp);
@@ -1706,6 +1724,7 @@ fn linux_attach_settle_and_observe_bracketed_enforce_stability_contract() {
                 editable: false,
                 actions: vec!["press".into()],
                 native_path: vec![i as u32],
+                ..Node::default()
             })
             .collect(),
         complete: true,
@@ -1777,7 +1796,7 @@ fn diagnostic_selected_window_roots() {
     tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
             let display = Display::new().unwrap();
-            let window = display.attach(&Attach { pid, window_id: None, focus: false, read_only_targets: Vec::new(), capabilities: Vec::new() }).unwrap();
+            let window = display.attach(&Attach { pid, window_id: None, focus: false, ..Attach::default() }).unwrap();
             println!("selected_x11_window={}", serde_json::to_string(&window).unwrap());
             let connection = AccessibilityConnection::new().await.unwrap();
             let registry = connection.root_accessible_on_registry().await.unwrap();

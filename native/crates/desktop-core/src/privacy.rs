@@ -6,6 +6,7 @@
 //! RGBA pixel redaction before PNG/JPEG encoding.
 
 use crate::{Bounds, Node, PixelRect, Result, Window, err};
+use image::RgbaImage;
 
 /// Known password-manager application names / bundle stems (case-insensitive).
 pub const PASSWORD_MANAGER_APPS: &[&str] = &[
@@ -150,6 +151,9 @@ pub fn is_password_manager(app_name: &str, title: &str) -> bool {
 /// Reports whether an accessibility node represents a password field,
 /// including unfocused web password fields (Freefall PR #3608).
 pub fn is_password_node(node: &Node) -> bool {
+    if node.password {
+        return true;
+    }
     let role = node.role.to_ascii_lowercase();
     if matches!(
         role.as_str(),
@@ -282,13 +286,17 @@ pub fn hidden_after_grab(target: &Window, windows_after: &[VisibleWindow]) -> Ve
     rects
 }
 
-fn overlap_to_pixel_rect(
+/// The pixels `other` covers in an `img_w` x `img_h` image of `target`. The
+/// ratio of the image to the window decides, not `Window::scale`: bounds are
+/// points on macOS but physical pixels on Windows, where the scale is only the
+/// DPI factor. Rounded outwards.
+pub(crate) fn overlap_to_pixel_rect(
     target: &Window,
     other: Bounds,
     img_w: u32,
     img_h: u32,
 ) -> Option<PixelRect> {
-    if !other.valid() {
+    if !other.valid() || !target.bounds.valid() {
         return None;
     }
     let left = other.x.max(target.bounds.x);
@@ -298,12 +306,14 @@ fn overlap_to_pixel_rect(
     if right <= left || bottom <= top {
         return None;
     }
-    let x0 = ((left - target.bounds.x) * target.scale).floor().max(0.0) as u32;
-    let y0 = ((top - target.bounds.y) * target.scale).floor().max(0.0) as u32;
-    let x1 = ((right - target.bounds.x) * target.scale)
+    let sx = f64::from(img_w) / target.bounds.width;
+    let sy = f64::from(img_h) / target.bounds.height;
+    let x0 = ((left - target.bounds.x) * sx).floor().max(0.0) as u32;
+    let y0 = ((top - target.bounds.y) * sy).floor().max(0.0) as u32;
+    let x1 = ((right - target.bounds.x) * sx)
         .ceil()
         .min(f64::from(img_w)) as u32;
-    let y1 = ((bottom - target.bounds.y) * target.scale)
+    let y1 = ((bottom - target.bounds.y) * sy)
         .ceil()
         .min(f64::from(img_h)) as u32;
     if x1 <= x0 || y1 <= y0 {
@@ -315,6 +325,61 @@ fn overlap_to_pixel_rect(
         width: x1 - x0,
         height: y1 - y0,
     })
+}
+
+/// Blacks out `regions` of an image of `window`, one pixel wider on each side
+/// so an antialiased edge does not survive, and returns what was covered.
+pub(crate) fn mask_regions(
+    window: &Window,
+    image: &mut RgbaImage,
+    regions: impl IntoIterator<Item = Bounds>,
+) -> Result<Vec<PixelRect>> {
+    let (width, height) = image.dimensions();
+    let rects: Vec<PixelRect> = regions
+        .into_iter()
+        .filter_map(|region| overlap_to_pixel_rect(window, region, width, height))
+        .map(|r| {
+            let (x, y) = (r.x.saturating_sub(1), r.y.saturating_sub(1));
+            PixelRect {
+                x,
+                y,
+                width: (r.x + r.width + 1).min(width) - x,
+                height: (r.y + r.height + 1).min(height) - y,
+            }
+        })
+        .collect();
+    blackout_rgba(image, width, height, &rects)?;
+    Ok(rects)
+}
+
+/// Blacks out every password field of `nodes` in an image of `window`. `nodes`
+/// must describe the window as it was when the image was taken. A field the
+/// platform calls a password but gives no place for cannot be covered, so the
+/// image is refused.
+pub fn mask_password_fields(
+    window: &Window,
+    image: &mut RgbaImage,
+    nodes: &[Node],
+) -> Result<Vec<PixelRect>> {
+    let fields = || nodes.iter().filter(|n| is_password_node(n));
+    if fields().next().is_none() {
+        return Ok(Vec::new());
+    }
+    let unplaced = |n: &Node| {
+        n.password
+            && n.bounds.is_none_or(|b| {
+                ![b.x, b.y, b.width, b.height]
+                    .into_iter()
+                    .all(f64::is_finite)
+            })
+    };
+    if !window.bounds.valid() || fields().any(unplaced) {
+        return Err(err(
+            "mask_bounds_missing",
+            "A password field has no bounds, so its pixels cannot be hidden",
+        ));
+    }
+    mask_regions(window, image, fields().filter_map(|n| n.bounds))
 }
 
 /// Blacks out every rectangle in `rects` inside an RGBA8 pixel buffer in-place
@@ -429,6 +494,7 @@ mod tests {
             editable: true,
             actions: vec![],
             native_path: vec![0],
+            ..Node::default()
         }];
 
         let mut plan = CapturePlan::build(&target, &binding, &pre_windows, &nodes).unwrap();

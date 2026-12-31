@@ -3,11 +3,12 @@
 use crate::platform::{SupervisedChild, inherit_lease, terminate, watch_parent};
 use crate::region_delta::{CAPABILITY_SCREEN_DELTA, RegionDelta};
 use desktop_core::err as error;
+use desktop_core::ocr::{accessibility_nodes, click_target};
 use desktop_core::{
-    Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, PreviousObservation, Request,
-    ResolvedTarget, Response, Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    now_ms, resolve, resolve_visual, state_fingerprint,
+    Action, Attach, Bounds, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE, Observation,
+    PreviousObservation, Request, ResolvedTarget, Response, Result, Selector, VisualAnchor,
+    VisualMatch, Window, WorkerRequest, now_ms, resolve, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -135,6 +136,7 @@ struct Session {
     input_stamp: Option<InputStamp>,
     visual_targets: HashMap<String, (VisualMatch, VisualAnchor)>,
     read_only_targets: Vec<Selector>,
+    protected_regions: Vec<Bounds>,
     approvals: HashMap<String, String>,
     actions: HashMap<(String, Option<String>), (String, Response)>,
     pending: Option<String>,
@@ -571,6 +573,15 @@ fn dispatch(
         if attach.read_only_targets.len() > 64 {
             return Err(error("policy_limit", "Too many read-only target selectors"));
         }
+        if attach.protected_regions.len() > 64 {
+            return Err(error("policy_limit", "Too many protected regions"));
+        }
+        if attach.protected_regions.iter().any(|r| !r.valid()) {
+            return Err(error(
+                "invalid_policy",
+                "A protected region must be a rectangle with an area",
+            ));
+        }
         for selector in &attach.read_only_targets {
             selector.validate()?;
             if selector.visual.is_some() {
@@ -700,6 +711,7 @@ fn dispatch(
             }
             let mut worker = make_worker("observe");
             worker.window = Some(session.window.clone());
+            worker.protected_regions = session.protected_regions.clone();
             if payload.delta && !payload.full {
                 worker.previous = previous_observation(session)?;
             }
@@ -843,8 +855,10 @@ fn dispatch(
                     "Cannot act using an incomplete observation",
                 ));
             }
-            let expected_state = state_fingerprint(&observed.nodes)?;
-            let expected_nodes = observed.nodes.clone();
+            // The helper compares with a new accessibility walk, which has no
+            // recognized text in it.
+            let expected_nodes = accessibility_nodes(&observed.nodes);
+            let expected_state = state_fingerprint(&expected_nodes)?;
             let (target, visual_anchor) =
                 if let Some((visual, anchor)) = session.visual_targets.get(&action.target_id) {
                     if !matches!(action.kind, desktop_core::ActionKind::Click)
@@ -876,16 +890,38 @@ fn dispatch(
                             )
                         })?
                         .clone();
-                    (ResolvedTarget::Semantic { node }, None)
+                    if node.source.as_deref() == Some(OCR_TEXT_SOURCE) {
+                        if !matches!(action.kind, desktop_core::ActionKind::Click)
+                            || action.x.is_some()
+                            || action.y.is_some()
+                        {
+                            return Err(error(
+                                "invalid_action",
+                                "Recognized text accepts only a click on its middle",
+                            ));
+                        }
+                        let (visual, anchor) = click_target(
+                            &observed.window,
+                            &observed.screenshot,
+                            &node,
+                            &observed.observation_id,
+                        )?;
+                        (ResolvedTarget::Visual { visual }, Some(anchor))
+                    } else {
+                        (ResolvedTarget::Semantic { node }, None)
+                    }
                 };
             let needs_approval = match &target {
                 ResolvedTarget::Visual { .. } => true,
                 ResolvedTarget::Semantic { node } => {
+                    // Recognized text often repeats a control's name; it must not
+                    // make a trusted selector ambiguous, nor ever satisfy one.
+                    let nodes = accessibility_nodes(&observed.nodes);
                     action.effect == Effect::Change
                         || !session
                             .read_only_targets
                             .iter()
-                            .any(|s| resolve(&observed.nodes, s).is_ok_and(|n| n.id == node.id))
+                            .any(|s| resolve(&nodes, s).is_ok_and(|n| n.id == node.id))
                 }
             };
             if request.op == "approve" {
@@ -986,7 +1022,7 @@ fn previous_observation(session: &Session) -> Result<Option<PreviousObservation>
     }
     Ok(Some(PreviousObservation {
         observation_id: observed.observation_id.clone(),
-        state: state_fingerprint(&observed.nodes)?,
+        state: state_fingerprint(&accessibility_nodes(&observed.nodes))?,
         window: observed.window.clone(),
     }))
 }
@@ -1006,6 +1042,10 @@ fn adopt_previous_pixels(session: &Session, observed: &mut Observation) -> Resul
         })?;
     observed.screenshot = previous.screenshot.clone();
     observed.captured_at_ms = previous.captured_at_ms;
+    // So was the text read from them.
+    let recognized = previous.nodes.iter().filter(|n| n.source.is_some());
+    observed.nodes.extend(recognized.cloned());
+    observed.ocr_error = previous.ocr_error.clone();
     Ok(())
 }
 
@@ -1130,6 +1170,7 @@ fn completed(
                     input_stamp: None,
                     visual_targets: HashMap::new(),
                     read_only_targets: attach.read_only_targets,
+                    protected_regions: attach.protected_regions,
                     approvals: HashMap::new(),
                     actions: HashMap::new(),
                     pending: None,
@@ -1464,6 +1505,7 @@ mod tests {
                 input_stamp: None,
                 visual_targets: HashMap::new(),
                 read_only_targets: vec![],
+                protected_regions: vec![],
                 approvals: HashMap::new(),
                 actions: HashMap::new(),
                 pending: None,
@@ -1509,6 +1551,7 @@ mod tests {
             editable: true,
             actions: vec!["set_value".into()],
             native_path: vec![],
+            ..desktop_core::Node::default()
         };
         let observation = Observation {
             observation_id: "observed".into(),
@@ -1539,6 +1582,7 @@ mod tests {
             input_stamp: None,
             visual_targets: HashMap::new(),
             read_only_targets: vec![],
+            protected_regions: vec![],
             approvals: HashMap::new(),
             actions: HashMap::new(),
             pending: None,
@@ -2478,6 +2522,7 @@ mod tests {
                         editable: false,
                         actions: vec!["press".into()],
                         native_path: vec![0],
+                        ..desktop_core::Node::default()
                     };
                     // Answers "unchanged" exactly when the broker offers something
                     // to compare with, as observe_delta does for an idle window.
@@ -2489,7 +2534,16 @@ mod tests {
                             title: format!("pid:{my_pid}"),
                             ..win
                         },
-                        nodes: vec![node],
+                        nodes: if unchanged {
+                            vec![node]
+                        } else {
+                            let text = desktop_core::Node {
+                                id: "ocr-0".into(),
+                                source: Some(OCR_TEXT_SOURCE.into()),
+                                ..node.clone()
+                            };
+                            vec![node, text]
+                        },
                         screenshot: if unchanged {
                             desktop_core::Screenshot::default()
                         } else {
@@ -2874,6 +2928,7 @@ mod tests {
             Some(first.observation_id.as_str())
         );
         assert_ne!(same.observation_id, first.observation_id);
+        assert_eq!(same.nodes.len(), 2, "text read from the same pixels stays");
         assert_eq!(same.screenshot.base64, first.screenshot.base64);
         assert_eq!(
             same.captured_at_ms, first.captured_at_ms,
@@ -2942,6 +2997,76 @@ mod tests {
                 .unwrap_err()
                 .code,
             "invalid_request"
+        );
+    }
+
+    #[test]
+    fn recognized_text_accepts_only_an_approved_click() {
+        let (mut sessions, mut request) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        // Even a trusted read-only selector that matches does not exempt it.
+        session.read_only_targets.push(Selector {
+            name: Some("Approve Wire".into()),
+            ..Selector::default()
+        });
+        let observed = session.observation.as_mut().unwrap();
+        let mut pixels = [200u8, 200, 200, 255].repeat(100 * 100);
+        pixels[(15 * 100 + 30) * 4] = 0;
+        observed.screenshot = desktop_core::encode_screenshot(100, 100, pixels).unwrap();
+        observed.nodes.push(desktop_core::Node {
+            id: "ocr-0".into(),
+            role: "text".into(),
+            name: "Approve Wire".into(),
+            bounds: Some(Bounds {
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 15.0,
+            }),
+            enabled: true,
+            source: Some(OCR_TEXT_SOURCE.into()),
+            ..desktop_core::Node::default()
+        });
+        request.payload = json!({
+            "action_id": "ocr-click",
+            "observation_id": "observed",
+            "target_id": "ocr-0",
+            "kind": "click",
+            "effect": "read"
+        });
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "approval_required"
+        );
+        request.payload["kind"] = json!("press");
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "invalid_action"
+        );
+    }
+
+    #[test]
+    fn attach_refuses_a_protected_region_that_protects_nothing() {
+        let request = Request {
+            id: "attach".into(),
+            op: "attach".into(),
+            session_id: None,
+            run_id: Some("run".into()),
+            epoch: None,
+            payload: json!({
+                "pid": 42,
+                "protected_regions": [{"x": 0.0, "y": 0.0, "width": 0.0, "height": 10.0}]
+            }),
+        };
+        assert_eq!(
+            dispatch_without_helper(&request, &mut HashMap::new())
+                .unwrap_err()
+                .code,
+            "invalid_policy"
         );
     }
 }

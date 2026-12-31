@@ -1,6 +1,7 @@
 //! Versioned native desktop contracts. Platform handles never cross this boundary.
 mod capture_flow;
 mod frame;
+pub mod ocr;
 mod privacy;
 mod visual;
 pub use capture_flow::{
@@ -9,9 +10,10 @@ pub use capture_flow::{
     observe_requested, settle_attach,
 };
 pub use frame::{BgraFrame, MAX_SCREENSHOT_BYTES, encode_screenshot};
+pub use ocr::{OCR_TEXT_SOURCE, OcrEngine};
 pub use privacy::{
     CapturePlan, PASSWORD_MANAGER_APPS, PASSWORD_MANAGER_TITLES, TargetBinding, VisibleWindow,
-    blackout_rgba, hidden_after_grab, is_password_manager, is_password_node,
+    blackout_rgba, hidden_after_grab, is_password_manager, is_password_node, mask_password_fields,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -258,6 +260,14 @@ pub struct Node {
     pub editable: bool,
     pub actions: Vec<String>,
     pub native_path: Vec<u32>,
+    /// Where a node that is not an accessibility element came from; see
+    /// [`OCR_TEXT_SOURCE`]. Absent for accessibility nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The platform calls this a password field. Its value is never read and
+    /// its pixels are blacked out before the image leaves the helper.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub password: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -370,6 +380,10 @@ pub struct Observation {
     /// The observation `unchanged` was measured against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_from_observation_id: Option<String>,
+    /// Why the local text recognition a sparse tree asked for added nothing:
+    /// an error code such as `ocr_unavailable`. The observation itself stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ocr_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -490,6 +504,9 @@ pub struct Attach {
     /// Optional additive capabilities requested by the host (e.g. `"screen.delta"`).
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// Desktop rectangles the host declares off limits to text recognition.
+    #[serde(default)]
+    pub protected_regions: Vec<Bounds>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -632,6 +649,9 @@ pub struct WorkerRequest {
     /// Lets the worker answer "unchanged" after one walk; see `observe_delta`.
     #[serde(default)]
     pub previous: Option<PreviousObservation>,
+    /// [`Attach::protected_regions`] of the session.
+    #[serde(default)]
+    pub protected_regions: Vec<Bounds>,
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
@@ -651,6 +671,7 @@ pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
                 n.enabled,
                 n.editable,
                 &n.actions,
+                n.password,
             )
         })
         .collect();
@@ -696,6 +717,9 @@ pub fn state_difference(expected: &[Node], actual: &[Node]) -> String {
             }
             if before.actions != after.actions {
                 fields.push("actions");
+            }
+            if before.password != after.password {
+                fields.push("password");
             }
             if !fields.is_empty() {
                 total += 1;
@@ -835,6 +859,7 @@ mod tests {
             editable: false,
             actions: vec!["press".into()],
             native_path: vec![],
+            ..Node::default()
         }
     }
     #[test]

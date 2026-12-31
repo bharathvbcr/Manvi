@@ -457,6 +457,8 @@ impl Automation {
                     editable,
                     actions,
                     native_path: path,
+                    password: under_password,
+                    source: None,
                 },
                 under_password,
             ))
@@ -784,7 +786,7 @@ fn visual_act(
     }
     validate_state(expected_nodes, &nodes, expected_state)?;
     let image = capture(&fresh)?;
-    let (x, y) = revalidate_visual(&fresh, &image, anchor, visual, action)?;
+    let (x, y) = revalidate_visual(&fresh, &image, expected_nodes, anchor, visual, action)?;
     visual_recipient(&fresh, x, y)?;
     let events = pointer_events(x, y, &ActionKind::Click, None)?;
     let dispatched_at_ms = now_ms();
@@ -805,7 +807,7 @@ fn visual_act(
         .uncertain());
     }
     let image = capture(&after_move).map_err(DesktopError::uncertain)?;
-    revalidate_visual(&after_move, &image, anchor, visual, action)
+    revalidate_visual(&after_move, &image, expected_nodes, anchor, visual, action)
         .map_err(DesktopError::uncertain)?;
     visual_recipient(&after_move, x, y).map_err(DesktopError::uncertain)?;
     input_guard::check(&after_move_input).map_err(DesktopError::uncertain)?;
@@ -1008,6 +1010,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
         return Ok(json!({
             "protocol_version": 1,
             "platform": "windows",
+            "ocr": {"backend": "windows_media_ocr", "state": if crate::ocr::WindowsOcrEngine::is_available() { "available" } else { "unavailable" }},
             "architecture": std::env::consts::ARCH,
             "accessibility": {
                 "backend": "uia",
@@ -1077,6 +1080,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     automation: &automation,
                     window_id: expected.window_id,
                 },
+                &crate::ocr::WindowsOcrEngine,
                 &request,
             )?;
             input_guard::check(&input_stamp)?;

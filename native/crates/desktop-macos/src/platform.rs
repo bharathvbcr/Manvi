@@ -1,6 +1,6 @@
 //! macOS operations run only in a disposable helper process. All AX references are
 //! retained locally, checked by CoreFoundation type ID, and dropped before exit.
-use crate::{input_guard, policy};
+use crate::{input_guard, ocr::VisionOcrEngine, policy};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
@@ -428,8 +428,7 @@ fn focus_window(window: &Window, admission: bool) -> Result<Window> {
                 pid: window.pid,
                 window_id: Some(window.window_id),
                 focus: false,
-                read_only_targets: vec![],
-                capabilities: vec![],
+                ..Attach::default()
             },
             false,
         )?;
@@ -482,7 +481,7 @@ fn exact_foreground(app: &AXUIElement, window: &Window) -> Result<bool> {
 fn normalized_role(role: &str) -> String {
     match role {
         "AXButton" => "button",
-        "AXTextField" | "AXTextArea" => "text_field",
+        "AXTextField" | "AXTextArea" | "AXSecureTextField" => "text_field",
         "AXStaticText" => "text",
         "AXWindow" => "window",
         "AXCheckBox" => "checkbox",
@@ -739,6 +738,8 @@ fn describe(
         editable,
         actions,
         native_path: path,
+        password: policy::is_secure_text_field(&raw_role, subrole.as_deref()),
+        source: None,
     })
 }
 fn walk(
@@ -791,9 +792,7 @@ impl LiveSource {
         Attach {
             pid: self.pid,
             window_id,
-            read_only_targets: vec![],
-            focus: false,
-            capabilities: vec![],
+            ..Attach::default()
         }
     }
 }
@@ -827,9 +826,7 @@ fn current_window(expected: &Window) -> Result<Window> {
         &Attach {
             pid: expected.pid,
             window_id: Some(expected.window_id),
-            read_only_targets: vec![],
-            focus: false,
-            capabilities: vec![],
+            ..Attach::default()
         },
         false,
     )?;
@@ -908,8 +905,7 @@ fn visual_act(
             pid: window.pid,
             window_id: Some(window.window_id),
             focus: false,
-            read_only_targets: vec![],
-            capabilities: vec![],
+            ..Attach::default()
         },
         true,
     )?;
@@ -936,7 +932,7 @@ fn visual_act(
             "Visual revalidation requires scoped pixels",
         )
     })?;
-    let (x, y) = revalidate_visual(&captured, &image, anchor, visual, action)?;
+    let (x, y) = revalidate_visual(&captured, &image, expected_nodes, anchor, visual, action)?;
     check_unoccluded(&captured, visual.screen_bounds)?;
     visual_recipient(&root, &captured, x, y)?;
     let mut input = Enigo::new(&Settings {
@@ -957,15 +953,14 @@ fn visual_act(
             pid: window.pid,
             window_id: Some(window.window_id),
             focus: false,
-            read_only_targets: vec![],
-            capabilities: vec![],
+            ..Attach::default()
         },
         true,
     )
     .map_err(DesktopError::uncertain)?;
     let image =
         image.ok_or_else(|| err("capture_failed", "Post-movement frame missing").uncertain())?;
-    revalidate_visual(&after_move, &image, anchor, visual, action)
+    revalidate_visual(&after_move, &image, expected_nodes, anchor, visual, action)
         .map_err(DesktopError::uncertain)?;
     visual_recipient(&root, &after_move, x, y).map_err(DesktopError::uncertain)?;
     input_guard::check(expected_input).map_err(DesktopError::uncertain)?;
@@ -1211,7 +1206,7 @@ fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
     }
     match request.op.as_str() {
         "probe" => Ok(
-            json!({"protocol_version":1,"platform":"macos","architecture":std::env::consts::ARCH,"accessibility":{"state":if unsafe { AXIsProcessTrusted() } {"granted"} else {"denied"}},"screen_capture":{"state":if CGPreflightScreenCaptureAccess() {"granted"} else {"denied"},"backend":"screencapturekit","scope":"window","pre_encode_password_masking":true},"external_input":{"implementation":"bounded_hid_counter","hardware_qualification":"not_tested","synthetic_sources":"unclassified","continuous":false,"stored_data":"counters_only"},"qualification":"not_tested"}),
+            json!({"protocol_version":1,"platform":"macos","architecture":std::env::consts::ARCH,"accessibility":{"state":if unsafe { AXIsProcessTrusted() } {"granted"} else {"denied"}},"screen_capture":{"state":if CGPreflightScreenCaptureAccess() {"granted"} else {"denied"},"backend":"screencapturekit","scope":"window","pre_encode_password_masking":true},"ocr":{"backend":"vision","state":if VisionOcrEngine::is_available() {"available"} else {"unavailable"}},"external_input":{"implementation":"bounded_hid_counter","hardware_qualification":"not_tested","synthetic_sources":"unclassified","continuous":false,"stored_data":"counters_only"},"qualification":"not_tested"}),
         ),
         "attach" => {
             let attach = request
@@ -1262,6 +1257,7 @@ fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
                     pid: expected.pid,
                     window_id: expected.window_id,
                 },
+                &VisionOcrEngine,
                 &request,
             )?;
             pointer_motion |= input_guard::check_semantic(&input_stamp)?

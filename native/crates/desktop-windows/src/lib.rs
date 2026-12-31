@@ -13,4 +13,6 @@ mod gdi;
 #[cfg(any(target_os = "windows", test))]
 mod identity;
 #[cfg(any(target_os = "windows", test))]
+mod ocr;
+#[cfg(any(target_os = "windows", test))]
 mod uia;
