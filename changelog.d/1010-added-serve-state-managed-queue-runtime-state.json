@@ -5,6 +5,6 @@
     "serve",
     "cli"
   ],
-  "summary": "Added structured cached Forge occupancy fields (`slots_in_force`, `queue_depth`, `running` with redacted CI-versus-offload attribution and `updated_at`), a read-only `serve.state` RPC consolidating host resources, Forge occupancy, managed run queue summaries, scheduled approvals, and bounded live interactive prompts, a dedicated `work.runs.managed.queue` RPC supporting per-item `edit`, `delete`, exact-set `reorder`, and `clear`, and a read-only `devcouncil_runtime_state` core tool backed by `Deps.RuntimeState` (failing closed when unconfigured). Existing `serve.status`, `host.resources.status`, and `work.runs.managed.continue` contracts remain unchanged.",
+  "summary": "Added structured cached Forge occupancy fields (`slots_in_force`, `queue_depth`, `running` with redacted CI-versus-offload attribution and `updated_at`), a read-only `serve.state` RPC consolidating host resources, Forge occupancy, managed run queue summaries, scheduled approvals, and bounded live interactive prompts, a dedicated `work.runs.managed.queue` RPC supporting per-item `edit`, `delete`, exact-set `reorder`, and `clear`, and a read-only `devcouncil_runtime_state` core tool that answers from memguard's host state file and `forge-route`'s status cache in a CLI session. Existing `serve.status`, `host.resources.status`, and `work.runs.managed.continue` contracts remain unchanged.",
   "pr": 1010
 }

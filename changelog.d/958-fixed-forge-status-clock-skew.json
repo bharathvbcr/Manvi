@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "serve"
+  ],
+  "summary": "A Forge status whose `updated` time is up to 5 seconds ahead of this machine's clock is accepted instead of making Forge look unavailable.",
+  "pr": 958
+}
