@@ -245,7 +245,8 @@ type State struct {
 	Reuse string `json:"reuse,omitempty"`
 	// Captures counts the complete frames taken since the last thing that can
 	// change what is on screen (an act, a resume, a window activation). It exists only
-	// while the run is observing; see Reduce.
+	// while the run is observing; see Reduce. An input the runner makes inside an
+	// observe command is not counted here: the runner declines the reuse itself.
 	Captures       int              `json:"captures,omitempty"`
 	Outputs        map[string]Value `json:"outputs"`
 	Outcome        string           `json:"outcome,omitempty"`
@@ -461,7 +462,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 	s.Sequence = event.Sequence
 	s.ElapsedMillis = event.ElapsedMillis
 	if s.ElapsedMillis > int64(p.spec.Limits.ActiveSeconds)*1000 {
-		if s.Phase == Acting {
+		if s.Phase == Acting || event.Delivery == "unknown" {
 			s.Phase = Unknown
 		} else {
 			s.Phase = Failed

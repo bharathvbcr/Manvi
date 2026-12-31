@@ -31,6 +31,19 @@ func TestResultFailureCodeMatchesCause(t *testing.T) {
 		}
 	})
 
+	// The run loop reports an input it made inside an observation this way: the
+	// phase alone does not show that one is unresolved.
+	t.Run("deadline with an unresolved input", func(t *testing.T) {
+		s := start(t, p)
+		e := inputEvent(s, "cancel")
+		e.Delivery = "unknown"
+		e.ElapsedMillis = int64(p.Capability().Limits.ActiveSeconds)*1000 + 1
+		s, _, err := Reduce(p, s, e, nil)
+		if err != nil || s.Phase != Unknown || s.Cause != FailureDeadline {
+			t.Fatalf("%+v %v", s, err)
+		}
+	})
+
 	t.Run("action limit", func(t *testing.T) {
 		s := start(t, p)
 		s.Actions = p.Capability().Limits.MaxActions

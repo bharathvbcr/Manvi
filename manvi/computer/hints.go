@@ -158,6 +158,81 @@ func (t *autoRecoveryTracker) tryAcquire(rule RuntimeRecoveryRule) (int, int, bo
 	return t.counts[rule.ID], t.seq, true
 }
 
+// runtimePress is what one launched command did to the desktop through a runtime
+// auto-recovery. The command is an "observe" to the reducer, so the run loop
+// learns of the input from here, even if the work never returns its result.
+type runtimePress struct {
+	mu       sync.Mutex
+	closed   bool
+	inFlight bool // an input was handed to the desktop and its delivery is not known
+	sent     bool
+	receipts []Receipt
+}
+
+// begin is called just before the input is dispatched. It is false once the run
+// loop stopped waiting for the work: nothing may be pressed after that.
+func (p *runtimePress) begin() bool {
+	if p == nil {
+		return true
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.closed {
+		return false
+	}
+	p.inFlight = true
+	return true
+}
+
+// finish takes what became of the input: "sent", "not_sent" or, for anything
+// that is not certain, "unknown".
+func (p *runtimePress) finish(delivery string, receipt Receipt) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.inFlight = delivery == "unknown"
+	p.sent = p.sent || delivery == "sent"
+	if delivery != "not_sent" {
+		p.receipts = append(p.receipts, ownedReceipt(receipt))
+	}
+}
+
+// interrupt closes p to further input and reports whether one is unresolved.
+func (p *runtimePress) interrupt() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.closed = true
+	return p.inFlight
+}
+
+// state reports whether the desktop may have received an input, and whether
+// that input's delivery is still unknown.
+func (p *runtimePress) state() (touched, unresolved bool) {
+	if p == nil {
+		return false, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sent || p.inFlight, p.inFlight
+}
+
+// takeReceipts returns the receipts not taken before.
+func (p *runtimePress) takeReceipts() []Receipt {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := p.receipts
+	p.receipts = nil
+	return out
+}
+
 // boundedStartupSettle computes the startup settle wait from RuntimeHints,
 // strictly bounded by Limits.ActiveSeconds and never widening capability limits.
 func boundedStartupSettle(hints *RuntimeHints, limits workflow.Limits) time.Duration {
@@ -218,8 +293,20 @@ func tryRuntimeAutoRecovery(ctx context.Context, opts RunOptions, session Sessio
 		if err := opts.OnRecord(rec); err != nil {
 			return false, err
 		}
+		if !opts.press.begin() {
+			return false, context.Canceled
+		}
 		receipt, actErr := opts.Desktop.Act(ctx, session, a)
 		receipt = opts.Privacy.SanitizeReceipt(receipt, &node)
+		delivery := pressDelivery(receipt, actErr)
+		if receipt.Delivery == "" {
+			// An error comes with no receipt of its own.
+			receipt.ActionID, receipt.Delivery = a.ActionID, delivery
+		}
+		opts.press.finish(delivery, receipt)
+		if delivery == "unknown" && actErr == nil {
+			actErr = &BrokerError{Code: "delivery_unknown", Delivery: "unknown", Message: fmt.Sprintf("recovery press answered %q", receipt.Delivery)}
+		}
 		rec.Kind, rec.Receipt = "receipt", &receipt
 		if actErr != nil {
 			rec.Reason = actErr.Error()
@@ -227,14 +314,33 @@ func tryRuntimeAutoRecovery(ctx context.Context, opts RunOptions, session Sessio
 		if err := opts.OnRecord(rec); err != nil {
 			return false, err
 		}
-		var refused *BrokerError
-		if errors.As(actErr, &refused) && refused.Delivery == "not_sent" && receipt.Delivery != "sent" && receipt.Delivery != "unknown" {
+		switch delivery {
+		case "sent":
+			return true, nil
+		case "not_sent":
 			// Nothing was pressed: the step goes on as if there were no rule.
 			return false, nil
+		default:
+			return false, actErr
 		}
-		return receipt.Delivery == "sent", actErr
 	}
 	return false, nil
+}
+
+// pressDelivery is "sent" or "not_sent" only if the desktop's answer leaves no
+// doubt of it, and "unknown" otherwise.
+func pressDelivery(receipt Receipt, err error) string {
+	if err == nil {
+		if receipt.Delivery == "sent" || receipt.Delivery == "not_sent" {
+			return receipt.Delivery
+		}
+		return "unknown"
+	}
+	var refused *BrokerError
+	if errors.As(err, &refused) && refused.Delivery == "not_sent" && receipt.Delivery != "sent" && receipt.Delivery != "unknown" {
+		return "not_sent"
+	}
+	return "unknown"
 }
 
 // blocked reports whether o shows what the rule is about.
