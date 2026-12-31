@@ -31,7 +31,28 @@ name: verify
 on:
   push:
     branches: [main, 'release/v*']
-  pull_request:
+  workflow_call:
+    inputs:
+      run_gate:
+        description: "Run the go-test, rust, checks, and bench OS matrix legs"
+        required: false
+        type: boolean
+        default: true
+      run_windows:
+        description: "Run the Windows Go and native crate check job"
+        required: false
+        type: boolean
+        default: true
+      run_devcouncil_main_compat:
+        description: "Run the DevCouncil main contract parity job"
+        required: false
+        type: boolean
+        default: true
+      run_source_parity:
+        description: "Run the source-only parity gate"
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
 
 # A superseded push has nothing to say about the branch's current head. The
@@ -72,6 +93,7 @@ jobs:
   # key, and a leg's cache holds what that leg builds.
   gate:
     name: ${{ matrix.leg }} (${{ matrix.os }})
+    if: ${{ inputs.run_gate != false }}
     runs-on: ${{ matrix.os }}
     # An explicit bound, because the default is six hours and a wedged step
     # would hold the runner for all of them. A leg is measured in minutes; this
@@ -551,6 +573,7 @@ jobs:
   # bound, not an exclusion: a test that needs longer fails here, by name.
   windows:
     name: go test (windows-latest)
+    if: ${{ inputs.run_windows != false }}
     runs-on: windows-latest
     # Cold, the first cargo build of rusqlite is most of the compile and is done
     # by its own step below; each package's tests are bounded at 20 minutes.
@@ -797,6 +820,7 @@ jobs:
   # DevCouncil are caught before users install incompatible main binaries.
   devcouncil-main-compat:
     name: DevCouncil main contract parity
+    if: ${{ inputs.run_devcouncil_main_compat != false }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -870,6 +894,7 @@ jobs:
   # serve.ops.schema.json digest/checksums without building binaries.
   source-parity:
     name: Source parity gate
+    if: ${{ inputs.run_source_parity != false }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
