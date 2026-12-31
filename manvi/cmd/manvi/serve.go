@@ -636,8 +636,9 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	// Last, so that a clash with a built-in operation is refused as the module's.
 	modules = append(modules, external...)
 	var ticketVerifier *policy.TicketVerifier
+	var nonceLedgerPath string
 	if len(approvalPubKeys) > 0 {
-		nonceLedgerPath, err := approvalNonceLedgerPath(approvalNonceLedger, os.Getenv("MANVI_STATE_DIR"))
+		nonceLedgerPath, err = approvalNonceLedgerPath(approvalNonceLedger, os.Getenv("MANVI_STATE_DIR"))
 		if err != nil {
 			return err
 		}
@@ -648,19 +649,20 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		ticketVerifier = policy.NewTicketVerifier(approvalPubKeys, ledger)
 	}
 	options := serve.Options{
-		HardRules:              hardRules,
-		HardRulesOrigin:        string(hardOrigin),
-		AllowNeighbors:         neighbors,
-		AllowSameDir:           sameDir,
-		Posture:                posture,
-		PostureTier:            harnessPosture,
-		WeakenedFlags:          weakened,
-		Subsystems:             devmapPool.SubsystemsForRoot,
-		Modules:                modules,
-		Diagnostics:            notes,
-		HostRPC:                hostRPC,
-		ResourceSteward:        resourceSteward,
-		ApprovalTicketVerifier: ticketVerifier,
+		HardRules:               hardRules,
+		HardRulesOrigin:         string(hardOrigin),
+		AllowNeighbors:          neighbors,
+		AllowSameDir:            sameDir,
+		Posture:                 posture,
+		PostureTier:             harnessPosture,
+		WeakenedFlags:           weakened,
+		Subsystems:              devmapPool.SubsystemsForRoot,
+		Modules:                 modules,
+		Diagnostics:             notes,
+		HostRPC:                 hostRPC,
+		ResourceSteward:         resourceSteward,
+		ApprovalTicketVerifier:  ticketVerifier,
+		ApprovalNonceLedgerPath: nonceLedgerPath,
 	}
 	var closeOnce sync.Once
 	var runnersClosed bool

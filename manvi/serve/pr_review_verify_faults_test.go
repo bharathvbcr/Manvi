@@ -81,7 +81,7 @@ func TestResolveVerifyExecutablePreservesSymlinkNameAndRejectsCheckout(t *testin
 	prVerifyWrapExec = func(_ context.Context, _ sandbox.WorkspaceSpec, argv []string) (*sandbox.WrappedCommand, error) {
 		return &sandbox.WrappedCommand{Argv: argv}, nil
 	}
-	res := defaultPRVerifyCmdRunnerForRoot(root)(t.Context(), root, []string{"cargo", "test"}, 15*time.Second)
+	res := defaultPRVerifyCmdRunnerForRoot(root)(t.Context(), root, []string{"cargo", "version"}, 15*time.Second)
 	if res.ExitCode != 0 || res.Err != nil || !strings.Contains(res.Output, "invoked_as=cargo") {
 		t.Fatalf("expected cargo symlink to run as cargo, got exit=%d err=%v out=%q", res.ExitCode, res.Err, res.Output)
 	}
@@ -319,7 +319,7 @@ func TestAffectedTestsGateBuildEnvAndPlanPrivateCopyMdbookStyle(t *testing.T) {
 	writeVerifyFixture(t, repo, "deps/lib.txt", "keep")
 	writeVerifyFixture(t, repo, "node_modules/pkg/index.js", "aside")
 
-	_, private, err := planPrivateCopy(t.Context(), repo, repo)
+	_, private, err := planPrivateCopy(t.Context(), repo, repo, false)
 	if err != nil {
 		t.Fatalf("planPrivateCopy: %v", err)
 	}
@@ -342,7 +342,7 @@ func TestAffectedTestsGateBuildEnvAndPlanPrivateCopyMdbookStyle(t *testing.T) {
 	writeVerifyFixture(t, nonGit, ".env", "SECRET=1")
 	writeVerifyFixture(t, nonGit, "target/debug/x", "stale")
 	writeVerifyFixture(t, nonGit, "build/gen.go", "package build\n")
-	names, nonGitPriv, err := planPrivateCopy(t.Context(), nonGit, nonGit)
+	names, nonGitPriv, err := planPrivateCopy(t.Context(), nonGit, nonGit, false)
 	if err != nil {
 		t.Fatalf("planPrivateCopy non-git: %v", err)
 	}
@@ -363,7 +363,7 @@ func TestPlanPrivateCopyRefusesABrokenRepository(t *testing.T) {
 	root := t.TempDir()
 	writeVerifyFixture(t, root, "go.mod", "module broken\n")
 	writeVerifyFixture(t, root, ".git", "gitdir: /nowhere/at/all\n")
-	if names, _, err := planPrivateCopy(t.Context(), root, root); err == nil {
+	if names, _, err := planPrivateCopy(t.Context(), root, root, false); err == nil {
 		t.Fatalf("a repository git cannot read was copied: %v", names)
 	}
 }
@@ -376,7 +376,7 @@ func TestPlanPrivateCopyLeavesSecretsOutUnderALinkedRoot(t *testing.T) {
 	if err := os.Symlink(real, link); err != nil {
 		t.Skipf("no symlinks here: %v", err)
 	}
-	names, _, err := planPrivateCopy(t.Context(), link, link)
+	names, _, err := planPrivateCopy(t.Context(), link, link, false)
 	if err != nil {
 		t.Fatal(err)
 	}

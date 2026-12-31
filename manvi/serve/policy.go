@@ -1,6 +1,7 @@
 package serve
 
 import (
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/base64"
@@ -24,6 +25,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 	"github.com/bharathvbcr/Manvi/manvi/gussetcheck"
+	"github.com/bharathvbcr/Manvi/manvi/internal/filelock"
 	"github.com/bharathvbcr/Manvi/manvi/ui"
 	"mvdan.cc/sh/v3/expand"
 	"mvdan.cc/sh/v3/syntax"
@@ -1972,6 +1974,12 @@ type CommandCheckParams struct {
 	// Evaluated only after org policy bundles, SecretGate, AllowedPushBranch,
 	// and force-push checks pass.
 	ApprovalTicket *policy.ApprovalTicket `json:"approval_ticket,omitempty"`
+	// PRHeadOID is the pull request's head commit as the host sees it now, a full
+	// SHA. An approval ticket signs the head it was given for. `gh pr merge` pins
+	// that head itself; no other `gh pr` command can, so for those this is what
+	// the signed head is compared with, and a difference refuses the command.
+	// Without it the signed head is not compared, and the allow says so.
+	PRHeadOID string `json:"pr_head_oid,omitempty"`
 }
 
 // SecretGateReport describes a secret-scan verdict produced by an external
@@ -2419,6 +2427,38 @@ func commandPreconditionRefusal(p CommandCheckParams, id string) (policy.Decisio
 	return policy.Decision{}, false
 }
 
+// approvalLedgerLockWait bounds the wait for another server's use of the ledger,
+// which is one read and one small write.
+var approvalLedgerLockWait = 5 * time.Second
+
+// consumeApprovalTicket checks the ticket against the command and records it as
+// used. Several servers can share one ledger file, and the ledger serialises
+// only its own process, so the read, the check and the write happen under a
+// lock beside the file. A ledger that cannot be locked accepts nothing.
+func (s *Server) consumeApprovalTicket(p CommandCheckParams) error {
+	if s.ticketLedgerPath != "" {
+		if err := os.MkdirAll(filepath.Dir(s.ticketLedgerPath), 0o700); err != nil {
+			return fmt.Errorf("lock the approval nonce ledger: %w", err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), approvalLedgerLockWait)
+		defer cancel()
+		unlock, err := filelock.Lock(ctx, s.ticketLedgerPath+".lock")
+		if err != nil {
+			return fmt.Errorf("lock the approval nonce ledger: %w", err)
+		}
+		defer unlock()
+	}
+	return s.ticketVerifier.VerifyAndConsumeForCommand(p.ApprovalTicket, p.Command, p.PRHeadOID)
+}
+
+// signedHeadUnchecked reports whether a command that a ticket allowed carries a
+// signed head nobody compared. The verifier lets through only a plain
+// `gh pr <verb>`, a merge only with its head pinned, and a create signs no head.
+func signedHeadUnchecked(p CommandCheckParams) bool {
+	words := strings.Fields(p.Command)
+	return strings.TrimSpace(p.PRHeadOID) == "" && len(words) > 2 && words[2] != "merge" && words[2] != "create"
+}
+
 // checkCommandLine evaluates one command line by the ordinary rules.
 func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error) {
 	// Root is optional on the wire; empty keeps the fail-closed behaviour in
@@ -2467,7 +2507,7 @@ func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error
 	if prMutationDenied && p.ApprovalTicket != nil {
 		if s.ticketVerifier == nil {
 			d.Reason = d.Reason + " (approval ticket rejected: no trusted approval public keys configured)"
-		} else if err := s.ticketVerifier.VerifyAndConsumeForCommand(p.ApprovalTicket, p.Command, ""); err != nil {
+		} else if err := s.consumeApprovalTicket(p); err != nil {
 			d.Reason = fmt.Sprintf("%s (approval ticket rejected: %v)", d.Reason, err)
 		} else {
 			d = policy.Decision{
@@ -2479,11 +2519,9 @@ func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error
 				TaskID:   id,
 			}
 			// gh can pin a head only for a merge, and this check asks no network,
-			// so for the rest the commit the person signed for is not compared.
+			// so for the rest it is compared only when the host said what it is.
 			// Say so, rather than let the allow read as if it had been.
-			if !strings.Contains(p.Command, "--match-head-commit") && slices.ContainsFunc(p.ApprovalTicket.Items, func(item policy.BulkPlanItem) bool {
-				return strings.TrimSpace(item.HeadOID) != ""
-			}) {
+			if signedHeadUnchecked(p) {
 				d.Reason += "; the signed head commit was not compared with the pull request's current head"
 			}
 		}

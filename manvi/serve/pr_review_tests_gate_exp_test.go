@@ -297,6 +297,8 @@ func TestTestsRanNeedsATest(t *testing.T) {
 		{"go", "ok  \tm/a\t0.004s [no tests to run]\n", false},
 		{"go", "?   \tm/integ\t[no test files]\nok  \tm/a\t0.004s\n", true},
 		{"pytest", "3 skipped in 0.01s", false},
+		{"pytest", ".s                                  [100%]\n", true},
+		{"pytest", "ss                                  [100%]\n", false},
 		{"pytest", "\x1b[32m\x1b[1m1017 passed\x1b[0m, 2 skipped in 7.58s", true},
 		{"sh", " \x1b[2m      Tests \x1b[22m \x1b[1m\x1b[32m3598 passed\x1b[39m\x1b[22m (3598)\n", true},
 		{"sh", "No test files found, exiting with code 0\n", false},
@@ -416,7 +418,7 @@ func TestPlanPrivateCopyExcludesIgnoredBuildOutputDirs(t *testing.T) {
 	write("deps/lib.txt", "installed")
 	write("node_modules/pkg/index.js", "installed")
 
-	names, private, err := planPrivateCopy(t.Context(), root, root)
+	names, private, err := planPrivateCopy(t.Context(), root, root, false)
 	if err != nil {
 		t.Fatalf("planPrivateCopy: %v", err)
 	}

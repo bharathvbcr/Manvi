@@ -846,3 +846,43 @@ core-alias = { package = "core", path = "crates/core" }
 		}
 	})
 }
+
+// DevMap names a test in a crate the changed crate's workspace does not hold. It
+// is run by itself, or reported; it is never left out without a word.
+func TestAffectedTestInACrateOutsideTheWorkspaceIsNotDropped(t *testing.T) {
+	t.Setenv(affectedTestsGateEnv, "")
+	root := t.TempDir()
+	writeVerifyFixture(t, root, "Cargo.toml", "[workspace]\nmembers = [\"core\"]\nexclude = [\"ext\"]\n")
+	writeVerifyFixture(t, root, "core/Cargo.toml", crateManifest("core1", ""))
+	writeVerifyFixture(t, root, "core/src/lib.rs", "")
+	for _, dir := range []string{"ext", "stray"} {
+		writeVerifyFixture(t, root, dir+"/Cargo.toml", crateManifest(dir, "[dependencies]\ncore1 = { path = \"../core\" }\n"))
+		writeVerifyFixture(t, root, dir+"/tests/t.rs", "")
+	}
+	var ran []string
+	runner := func(_ context.Context, dir string, argv []string, _ time.Duration) PRVerifyCmdResult {
+		rel, err := filepath.Rel(root, dir)
+		if err != nil {
+			t.Error(err)
+		}
+		ran = append(ran, filepath.ToSlash(rel)+"> "+strings.Join(argv, " "))
+		if rel == "ext" {
+			return PRVerifyCmdResult{ExitCode: 101, Err: errors.New("exit status 101")}
+		}
+		return PRVerifyCmdResult{}
+	}
+	checks := runAffectedTestsInDirWithChanged(t.Context(), root, []string{"core/src/lib.rs"}, []string{"ext/tests/t.rs", "stray/tests/t.rs"}, runner)
+	if want := []string{".> cargo test -p core1", "ext> cargo test"}; !slices.Equal(ran, want) {
+		t.Errorf("ran %q, want %q", ran, want)
+	}
+	got := map[string]PRVerificationCheck{}
+	for _, c := range checks {
+		got[c.Name] = c
+	}
+	if got["affected_tests:rust"].Status != PRCheckPassed || got["affected_tests:rust:ext"].Status != PRCheckFailed {
+		t.Errorf("checks = %+v", checks)
+	}
+	if c := got["affected_tests:unsupported"]; c.Status != PRCheckNotRun || !slices.Equal(c.Targets, []string{"stray/tests/t.rs"}) {
+		t.Errorf("a crate that is neither member nor excluded: %+v", c)
+	}
+}

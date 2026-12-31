@@ -1,0 +1,8 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Required checks of a pull request review see git-ignored build outputs such as `dist/`, `build/` and `coverage/` again when they run in the private copy under bubblewrap. Up to 256 MB of them are copied and writable; larger ones are shown read-only. Affected tests still start without them."
+}
