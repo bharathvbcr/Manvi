@@ -1,9 +1,14 @@
 //! Versioned native desktop contracts. Platform handles never cross this boundary.
 mod capture_flow;
+mod readback;
 mod visual;
 pub use capture_flow::{
     BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
     observe_bracketed, settle_attach,
+};
+pub use readback::{
+    ActionReadback, READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, ReadbackSource,
+    evaluate_readback_snapshot, has_active_menu_layer, poll_action_readback,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -224,6 +229,12 @@ pub struct Node {
     pub editable: bool,
     pub actions: Vec<String>,
     pub native_path: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_state: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focused: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub secure: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,6 +428,10 @@ pub struct Action {
     pub approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_scope: Option<String>,
+    /// Host privacy hint: when true, the target is protected by PrivacyPolicy
+    /// and post-action readback must never return raw values across IPC.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sensitive: bool,
 }
 
 impl Action {
@@ -496,6 +511,10 @@ pub struct Receipt {
     /// here. Always false where no hardware admission guard exists.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pointer_motion: bool,
+    /// Structured post-action accessibility readback observed by the native
+    /// worker within a bounded window, without an extra screenshot capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readback: Option<ActionReadback>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -532,6 +551,9 @@ pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
                 n.enabled,
                 n.editable,
                 &n.actions,
+                &n.toggle_state,
+                n.focused,
+                n.secure,
             )
         })
         .collect();
@@ -577,6 +599,15 @@ pub fn state_difference(expected: &[Node], actual: &[Node]) -> String {
             }
             if before.actions != after.actions {
                 fields.push("actions");
+            }
+            if before.toggle_state != after.toggle_state {
+                fields.push("toggle_state");
+            }
+            if before.focused != after.focused {
+                fields.push("focused");
+            }
+            if before.secure != after.secure {
+                fields.push("secure");
             }
             if !fields.is_empty() {
                 total += 1;
@@ -716,6 +747,9 @@ mod tests {
             editable: false,
             actions: vec!["press".into()],
             native_path: vec![],
+            toggle_state: None,
+            focused: false,
+            secure: false,
         }
     }
     #[test]
@@ -770,6 +804,7 @@ mod tests {
             effect: Effect::Change,
             approval_id: None,
             recovery_scope: None,
+            sensitive: false,
         };
         let hash = a.binding("s", "r", 1).unwrap();
         assert_ne!(hash, a.binding("s", "r", 2).unwrap());
@@ -796,6 +831,7 @@ mod tests {
             effect: Effect::Read,
             approval_id: None,
             recovery_scope: None,
+            sensitive: false,
         };
         a.validate().unwrap();
         a.recovery_scope = Some("dismiss_overlay:1".into());

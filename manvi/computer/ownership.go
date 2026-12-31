@@ -31,6 +31,35 @@ func ownedAction(a Action) Action {
 	return a
 }
 
+func ownedReadback(rb *ActionReadback) *ActionReadback {
+	if rb == nil {
+		return nil
+	}
+	cp := *rb
+	if rb.TargetValue != nil {
+		v := *rb.TargetValue
+		cp.TargetValue = &v
+	}
+	if rb.PreviousValue != nil {
+		v := *rb.PreviousValue
+		cp.PreviousValue = &v
+	}
+	if rb.ToggleState != nil {
+		v := *rb.ToggleState
+		cp.ToggleState = &v
+	}
+	if rb.PreviousToggleState != nil {
+		v := *rb.PreviousToggleState
+		cp.PreviousToggleState = &v
+	}
+	return &cp
+}
+
+func ownedReceipt(r Receipt) Receipt {
+	r.Readback = ownedReadback(r.Readback)
+	return r
+}
+
 func ownedRecord(r Record) Record {
 	if r.Observation != nil {
 		o := ownedObservation(*r.Observation)
@@ -42,7 +71,7 @@ func ownedRecord(r Record) Record {
 		r.Event = &e
 	}
 	if r.Receipt != nil {
-		receipt := *r.Receipt
+		receipt := ownedReceipt(*r.Receipt)
 		r.Receipt = &receipt
 	}
 	return r

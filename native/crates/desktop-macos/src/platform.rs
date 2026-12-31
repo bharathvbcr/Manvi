@@ -5,9 +5,10 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, InputStamp,
-    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt,
-    ResolvedTarget, Result, Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, err, now_ms, observe_bracketed, revalidate_visual, same_target, settle_attach,
+    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation,
+    READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, ReadbackSource, Receipt, ResolvedTarget, Result,
+    Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest, err,
+    now_ms, observe_bracketed, poll_action_readback, revalidate_visual, same_target, settle_attach,
     validate_state,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
@@ -465,18 +466,25 @@ fn exact_foreground(app: &AXUIElement, window: &Window) -> Result<bool> {
             && bounds(&focused)?.is_some_and(|b| b.near(window.bounds, 2.0)),
     )
 }
-fn normalized_role(role: &str) -> String {
+fn normalized_role(role: &str, subrole: Option<&str>) -> String {
+    if subrole == Some("AXTabButton") {
+        return "tab".into();
+    }
     match role {
         "AXButton" => "button",
-        "AXTextField" | "AXTextArea" => "text_field",
+        "AXTextField" | "AXTextArea" | "AXSecureTextField" => "text_field",
         "AXStaticText" => "text",
         "AXWindow" => "window",
         "AXCheckBox" => "checkbox",
         "AXRadioButton" => "radio",
+        "AXSwitch" => "toggle",
         "AXComboBox" => "combo_box",
         "AXScrollArea" => "scroll_area",
         "AXTable" => "table",
         "AXRow" => "row",
+        "AXMenu" | "AXMenuBar" => "menu",
+        "AXMenuItem" => "menu_item",
+        "AXTabGroup" => "tab_list",
         _ => "group",
     }
     .into()
@@ -488,6 +496,9 @@ fn describe(
     parent: Option<String>,
 ) -> Result<Node> {
     let raw_role = string_attr(element, "AXRole")?.unwrap_or_default();
+    let subrole = string_attr(element, "AXSubrole")?;
+    let secure = raw_role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField");
+    let focused = bool_attr(element, "AXFocused")?.unwrap_or(false);
     let mut name = string_attr(element, "AXTitle")?.filter(|s| !s.is_empty());
     if name.is_none() {
         name = string_attr(element, "AXDescription")?.filter(|s| !s.is_empty());
@@ -497,7 +508,8 @@ fn describe(
     {
         name = string_attr(&label, "AXValue")?.or(string_attr(&label, "AXTitle")?);
     }
-    let text_role = raw_role == "AXTextField" || raw_role == "AXTextArea";
+    let text_role =
+        raw_role == "AXTextField" || raw_role == "AXTextArea" || raw_role == "AXSecureTextField";
     let mut settable = 0u8;
     let settable_status = unsafe {
         element.is_attribute_settable(&CFString::from_str("AXValue"), NonNull::from(&mut settable))
@@ -530,14 +542,35 @@ fn describe(
     if editable {
         actions.extend(["set_value".into(), "type_text".into()]);
     }
-    let value = if text_role || raw_role == "AXStaticText" {
+    let value = if (text_role || raw_role == "AXStaticText") && !secure {
         string_attr(element, "AXValue")?
+    } else {
+        None
+    };
+    let toggle_state = if matches!(
+        raw_role.as_str(),
+        "AXCheckBox" | "AXRadioButton" | "AXSwitch"
+    ) {
+        attr(element, "AXValue")?.and_then(|v| {
+            if let Ok(b) = v.clone().downcast::<CFBoolean>() {
+                Some(if b.value() { "on".into() } else { "off".into() })
+            } else if let Ok(s) = v.downcast::<CFString>() {
+                match s.to_string().as_str() {
+                    "1" | "true" | "on" => Some("on".into()),
+                    "0" | "false" | "off" => Some("off".into()),
+                    "2" | "mixed" => Some("mixed".into()),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
     } else {
         None
     };
     Ok(Node {
         id,
-        role: normalized_role(&raw_role),
+        role: normalized_role(&raw_role, subrole.as_deref()),
         name: name.unwrap_or_default(),
         value,
         identifier: string_attr(element, "AXIdentifier")?,
@@ -547,6 +580,9 @@ fn describe(
         editable,
         actions,
         native_path: path,
+        toggle_state,
+        focused,
+        secure,
     })
 }
 fn walk(
@@ -786,15 +822,57 @@ fn visual_act(
     input
         .button(Button::Left, Direction::Click)
         .map_err(|e| DesktopError::new("input_failed", e.to_string()).uncertain())?;
+    let mut rb_source = MacReadbackSource {
+        window: after_move.clone(),
+    };
+    let readback = poll_action_readback(
+        &mut rb_source,
+        &nodes,
+        None,
+        action,
+        READBACK_WINDOW_MS,
+        READBACK_POLL_INTERVAL_MS,
+    );
     Ok(Receipt {
         action_id: action.action_id.clone(),
         delivery: Delivery::Sent,
         dispatched_at_ms,
-        verified: false,
+        verified: readback.changed,
         // Coordinate-addressed clicks refuse every counter change, motion
         // included, so a receipt from this path never reports motion.
         pointer_motion: false,
+        readback: Some(readback),
     })
+}
+
+struct MacReadbackSource {
+    window: Window,
+}
+
+impl ReadbackSource for MacReadbackSource {
+    fn window_title(&mut self) -> Result<String> {
+        let (w, _) = capture(
+            &Attach {
+                pid: self.window.pid,
+                window_id: Some(self.window.window_id),
+                focus: false,
+                read_only_targets: vec![],
+            },
+            false,
+        )?;
+        self.window = w;
+        Ok(self.window.title.clone())
+    }
+    fn tree(&mut self) -> Result<Vec<Node>> {
+        let (_, nodes, _, _) = tree(&self.window)?;
+        Ok(nodes)
+    }
+    fn now_ms(&self) -> u64 {
+        now_ms()
+    }
+    fn pause_ms(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
 }
 
 fn act(
@@ -987,12 +1065,24 @@ fn act(
             }
         }
     }
+    let mut rb_source = MacReadbackSource {
+        window: fresh.clone(),
+    };
+    let readback = poll_action_readback(
+        &mut rb_source,
+        &nodes,
+        Some(actual),
+        action,
+        READBACK_WINDOW_MS,
+        READBACK_POLL_INTERVAL_MS,
+    );
     Ok(Receipt {
         action_id: action.action_id.clone(),
         delivery: Delivery::Sent,
         dispatched_at_ms: dispatch,
-        verified: false,
+        verified: readback.changed,
         pointer_motion,
+        readback: Some(readback),
     })
 }
 
@@ -1017,7 +1107,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
     }
     match request.op.as_str() {
         "probe" => Ok(
-            json!({"protocol_version":1,"platform":"macos","architecture":std::env::consts::ARCH,"accessibility":{"state":if unsafe { AXIsProcessTrusted() } {"granted"} else {"denied"}},"screen_capture":{"state":if CGPreflightScreenCaptureAccess() {"granted"} else {"denied"},"backend":"screencapturekit","scope":"window"},"external_input":{"implementation":"bounded_hid_counter","hardware_qualification":"not_tested","synthetic_sources":"unclassified","continuous":false,"stored_data":"counters_only"},"qualification":"not_tested"}),
+            json!({"protocol_version":1,"action_readback":true,"sensitive_action_hint":true,"platform":"macos","architecture":std::env::consts::ARCH,"accessibility":{"state":if unsafe { AXIsProcessTrusted() } {"granted"} else {"denied"}},"screen_capture":{"state":if CGPreflightScreenCaptureAccess() {"granted"} else {"denied"},"backend":"screencapturekit","scope":"window"},"external_input":{"implementation":"bounded_hid_counter","hardware_qualification":"not_tested","synthetic_sources":"unclassified","continuous":false,"stored_data":"counters_only"},"qualification":"not_tested"}),
         ),
         "attach" => {
             let attach = request

@@ -178,6 +178,9 @@ mod tests {
             editable: false,
             actions: vec![],
             native_path: path.to_vec(),
+            toggle_state: None,
+            focused: false,
+            secure: false,
         }
     }
     fn nodes(count: usize) -> Vec<Node> {

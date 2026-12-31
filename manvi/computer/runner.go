@@ -71,11 +71,13 @@ type RunOptions struct {
 	reduce func(*workflow.Program, workflow.State, workflow.Event, map[string]workflow.Value) (workflow.State, []workflow.Command, error)
 }
 type RunResult struct {
-	Initial workflow.State   `json:"initial"`
-	State   workflow.State   `json:"state"`
-	Events  []workflow.Event `json:"events"`
-	Result  workflow.Result  `json:"result"`
-	Error   string           `json:"error,omitempty"`
+	Initial     workflow.State   `json:"initial"`
+	State       workflow.State   `json:"state"`
+	Events      []workflow.Event `json:"events"`
+	Result      workflow.Result  `json:"result"`
+	Receipts    []Receipt        `json:"receipts,omitempty"`
+	LastReceipt *Receipt         `json:"last_receipt,omitempty"`
+	Error       string           `json:"error,omitempty"`
 }
 type Run struct {
 	control       chan Control
@@ -259,6 +261,17 @@ func (r *Run) Wait(ctx context.Context) (RunResult, error) {
 		for i := range out.Events {
 			out.Events[i].Observation = out.Events[i].Observation.Clone()
 		}
+		if len(out.Receipts) > 0 {
+			receipts := make([]Receipt, len(out.Receipts))
+			for i, rec := range out.Receipts {
+				receipts[i] = ownedReceipt(rec)
+			}
+			out.Receipts = receipts
+		}
+		if out.LastReceipt != nil {
+			last := ownedReceipt(*out.LastReceipt)
+			out.LastReceipt = &last
+		}
 		return out, r.err
 	}
 }
@@ -285,6 +298,10 @@ func ownedObservation(o Observation) Observation {
 		if n.Bounds != nil {
 			v := *n.Bounds
 			nodes[i].Bounds = &v
+		}
+		if n.ToggleState != nil {
+			v := *n.ToggleState
+			nodes[i].ToggleState = &v
 		}
 	}
 	o.Nodes = nodes
@@ -374,6 +391,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 	s := initial
 	session := opts.Session
 	events := []workflow.Event{}
+	var receipts []Receipt
 	results := make(chan workResult, 2)
 	var executionErr error
 	var cancelWork context.CancelFunc
@@ -437,7 +455,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 		}
 		r.mu.Lock()
 		r.state = ownedState(s)
-		r.result = RunResult{Initial: initial, State: ownedState(s), Events: events, Result: workflow.ResultFromState(opts.Program, s)}
+		var lastReceipt *Receipt
+		if len(receipts) > 0 {
+			cp := ownedReceipt(receipts[len(receipts)-1])
+			lastReceipt = &cp
+		}
+		r.result = RunResult{Initial: initial, State: ownedState(s), Events: events, Result: workflow.ResultFromState(opts.Program, s), Receipts: receipts, LastReceipt: lastReceipt}
 		if executionErr != nil {
 			r.result.Error = opts.Privacy.Scrub(executionErr.Error())
 		}
@@ -623,6 +646,8 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					executionErr = err
 					continue
 				}
+			} else if !result.human && result.receipt != nil {
+				receipts = append(receipts, ownedReceipt(*result.receipt))
 			}
 			if result.observation != nil {
 				reviewed = result.nextReviewed(reviewed)
@@ -1188,6 +1213,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			}
 			r.observationRecorded = true
 		}
+		var targetNode *Node
 		if a.Kind == "set_value" || a.Kind == "type_text" || a.Kind == "scroll" {
 			v, err := workflow.Resolve(command.Step.Input, opts.Inputs, outputs)
 			if err != nil {
@@ -1205,6 +1231,9 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				text := v.Display()
 				a.Text = &text
 			}
+		}
+		if actionIsSensitive(opts, command, targetNode) {
+			a.Sensitive = true
 		}
 		if a.Effect == "change" {
 			f, ok := opts.Desktop.(Focuser)
@@ -1239,6 +1268,10 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				a.TargetID = target.Visual.TargetID
 			} else {
 				a.TargetID = target.Node.ID
+				targetNode = target.Node
+				if actionIsSensitive(opts, command, targetNode) {
+					a.Sensitive = true
+				}
 			}
 			if err := opts.OnRecord(Record{Kind: "observation", Stage: "approval_revalidation", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Observation: r.observation, RecoveryID: command.RecoveryID, StrategyIndex: index}); err != nil {
 				r.err = err
@@ -1253,6 +1286,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			a.ApprovalID = approval
 		}
 		receipt, err := opts.Desktop.Act(ctx, session, a)
+		receipt = opts.Privacy.SanitizeReceipt(receipt, targetNode)
 		r.err = err
 		r.receipt = &receipt
 		r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery}
@@ -1328,6 +1362,30 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		r.retain = &retainedObservation{safe: ownedObservation(safe), semantic: r.semantic, takeover: r.takeoverFingerprint, at: capturedAt}
 	}
 	return r
+}
+
+func actionIsSensitive(opts RunOptions, command workflow.Command, target *Node) bool {
+	if target != nil && (target.Secure || opts.Privacy.sensitive(*target)) {
+		return true
+	}
+	if opts.Program != nil && command.Step.Input.Source == "input" {
+		for _, p := range opts.Program.Capability().Parameters {
+			if p.Name == command.Step.Input.Key && p.Sensitive {
+				return true
+			}
+		}
+	}
+	for _, rung := range command.Selector.Ladder() {
+		probe := Node{Role: rung.Role, Name: rung.Name}
+		if rung.Identifier != "" {
+			id := rung.Identifier
+			probe.Identifier = &id
+		}
+		if (probe.Role != "" || probe.Name != "" || probe.Identifier != nil) && opts.Privacy.sensitive(probe) {
+			return true
+		}
+	}
+	return false
 }
 
 func ParseValue(text, typ, currency string) (workflow.Value, error) {

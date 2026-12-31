@@ -171,8 +171,14 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 			bounds := *node.Bounds
 			n.Bounds = &bounds
 		}
+		if node.ToggleState != nil {
+			ts := *node.ToggleState
+			n.ToggleState = &ts
+		}
 		n.Name = policy.Scrub(n.Name)
-		if node.Value != nil {
+		if node.Secure {
+			n.Value = nil
+		} else if node.Value != nil {
 			v := policy.Scrub(*node.Value)
 			n.Value = &v
 		}
@@ -189,7 +195,7 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 				n.Identifier = &s
 			}
 		}
-		if plan.sensitive[i] {
+		if plan.sensitive[i] || (node.Secure && validBounds(node.Bounds)) {
 			rect, err := sensitivePixelRect(node, w, config.Width, config.Height)
 			if err != nil {
 				return Observation{}, frameDigests{}, fmt.Errorf("sensitive control %s: %w", policy.describeNode(node), err)
@@ -198,8 +204,12 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 				draw.Draw(masked, rect, image.NewUniform(color.RGBA{20, 20, 24, 255}), image.Point{}, draw.Src)
 				masks = append(masks, rect)
 			}
-			v := redactedText
-			n.Value = &v
+			if node.Secure {
+				n.Value = nil
+			} else {
+				v := redactedText
+				n.Value = &v
+			}
 		}
 		out.Nodes[i] = n
 	}
@@ -221,3 +231,50 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 	return out, digests, nil
 }
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
+// SanitizeReceipt returns an owned copy of r with any sensitive or watched
+// readback values stripped and remaining text scrubbed.
+func (p PrivacyPolicy) SanitizeReceipt(r Receipt, target *Node) Receipt {
+	out := ownedReceipt(r)
+	if out.Readback == nil {
+		return out
+	}
+	rb := out.Readback
+	m := p.matcher()
+	isSensitive := rb.TargetSecure
+	if target != nil && (target.Secure || p.sensitiveWith(m, *target)) {
+		isSensitive = true
+	}
+	if !isSensitive {
+		probe := Node{Role: rb.TargetRole, Name: rb.TargetName}
+		if p.sensitiveWith(m, probe) {
+			isSensitive = true
+		}
+	}
+	if !isSensitive && rb.TargetValue != nil && m.carries(*rb.TargetValue) {
+		isSensitive = true
+	}
+	if !isSensitive && rb.PreviousValue != nil && m.carries(*rb.PreviousValue) {
+		isSensitive = true
+	}
+	if isSensitive {
+		rb.TargetSecure = true
+		rb.TargetValue = nil
+		rb.PreviousValue = nil
+		if rb.ValueSkippedReason == "" {
+			rb.ValueSkippedReason = "privacy_policy"
+		}
+	} else {
+		if rb.TargetValue != nil {
+			v := p.Scrub(*rb.TargetValue)
+			rb.TargetValue = &v
+		}
+		if rb.PreviousValue != nil {
+			v := p.Scrub(*rb.PreviousValue)
+			rb.PreviousValue = &v
+		}
+	}
+	rb.TargetName = p.Scrub(rb.TargetName)
+	rb.WindowTitle = p.Scrub(rb.WindowTitle)
+	return out
+}
