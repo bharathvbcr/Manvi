@@ -5,11 +5,12 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, InputStamp,
-    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Observation, Overlay,
-    READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, ReadbackSource, Receipt, ReceiptTimings,
-    ResolvedTarget, Response, Result, Screenshot, SessionMode, SettlePolicy, Surface, TreeRead,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, elapsed_ms, err, now_ms, observe_bracketed,
-    poll_action_readback, revalidate_visual, same_target, settle_attach, validate_state,
+    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Observation,
+    OverlayFrame, READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, ReadbackSource, Receipt,
+    ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode, SettlePolicy, Surface,
+    TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest, elapsed_ms, err, now_ms,
+    observe_bracketed, poll_action_readback, revalidate_visual, same_target, serve_overlays,
+    settle_attach, validate_state,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly};
@@ -24,13 +25,13 @@ use objc2_core_foundation::{
     CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGImage, CGPreflightScreenCaptureAccess};
-use objc2_foundation::{NSDictionary, NSError, NSString};
+use objc2_foundation::{NSDate, NSDictionary, NSError, NSRunLoop, NSString};
 use objc2_screen_capture_kit::{
     SCContentFilter, SCScreenshotManager, SCShareableContent, SCStreamConfiguration,
 };
 use serde_json::{Value, json};
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    io,
     ptr::NonNull,
     sync::mpsc,
     time::{Duration, Instant},
@@ -1441,105 +1442,99 @@ pub fn run_overlay_worker() -> Result<()> {
             "Cannot prohibit overlay helper activation",
         ));
     }
-    let mut overlay_window: Option<objc2::rc::Retained<NSWindow>> = None;
-    let stdin = io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
-    let stdout = io::stdout();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| err("transport", e.to_string()))?;
-        if read == 0 {
-            break;
-        }
-        let reply = match serde_json::from_str::<Overlay>(&line) {
-            Ok(cmd) => match cmd.validate() {
-                Ok(()) => {
-                    if cmd.clear {
-                        if let Some(win) = overlay_window.take() {
-                            win.orderOut(None);
-                            win.close();
-                        }
-                        Response::success("overlay", json!({"cleared": true}))
-                    } else if let Some(bounds) = cmd.bounds {
-                        // Convert top-left screen coordinates to AppKit bottom-left coordinates.
-                        let screen_height = NSScreen::mainScreen(mtm)
-                            .map(|s| s.frame().size.height)
-                            .unwrap_or(bounds.y + bounds.height);
-                        let label_h = if cmd.label.is_empty() { 0.0 } else { 24.0 };
-                        let cocoa_y = (screen_height - (bounds.y + bounds.height)).max(0.0);
-                        let rect = CGRect::new(
-                            CGPoint::new(bounds.x, cocoa_y),
-                            CGSize::new(bounds.width.max(4.0), (bounds.height + label_h).max(4.0)),
-                        );
-                        let win = match overlay_window.take() {
-                            Some(existing) => {
-                                existing.setFrame_display(rect, true);
-                                existing
-                            }
-                            None => unsafe {
-                                let w = NSWindow::initWithContentRect_styleMask_backing_defer(
-                                    NSWindow::alloc(mtm),
-                                    rect,
-                                    NSWindowStyleMask::Borderless,
-                                    NSBackingStoreType::Buffered,
-                                    false,
-                                );
-                                w.setOpaque(false);
-                                w.setBackgroundColor(Some(
-                                    &NSColor::colorWithSRGBRed_green_blue_alpha(
-                                        1.0, 0.7, 0.0, 0.22,
-                                    ),
-                                ));
-                                w.setHasShadow(false);
-                                // Click-through: excluded from copy_element_at_position hit-testing.
-                                w.setIgnoresMouseEvents(true);
-                                // Excluded from ScreenCaptureKit / window capture.
-                                w.setSharingType(NSWindowSharingType::None);
-                                w.setLevel(NSFloatingWindowLevel);
-                                w
-                            },
-                        };
-                        if !cmd.label.is_empty() {
-                            let label_field =
-                                NSTextField::labelWithString(&NSString::from_str(&cmd.label), mtm);
-                            label_field.setTextColor(Some(&NSColor::blackColor()));
-                            label_field.setBackgroundColor(Some(
-                                &NSColor::colorWithSRGBRed_green_blue_alpha(1.0, 0.75, 0.0, 0.92),
-                            ));
-                            label_field.setDrawsBackground(true);
-                            win.setContentView(Some(&label_field));
-                        }
-                        win.orderFrontRegardless();
-                        overlay_window = Some(win);
-                        Response::success("overlay", json!({"shown": true}))
-                    } else {
-                        Response::failure(
-                            "overlay",
-                            err("invalid_overlay", "Overlay bounds are required"),
-                        )
-                    }
-                }
-                Err(e) => Response::failure("overlay", e),
-            },
-            Err(e) => Response::failure("overlay", err("invalid_overlay", e.to_string())),
+    let mut overlay: Option<GuideWindow> = None;
+    serve_overlays(io::stdin().lock(), io::stdout(), |frame| {
+        let Some(frame) = frame else {
+            overlay = None;
+            return Ok(());
         };
-        let mut bytes =
-            serde_json::to_vec(&reply).map_err(|e| err("serialization", e.to_string()))?;
-        bytes.push(b'\n');
-        let mut writer = stdout.lock();
-        writer
-            .write_all(&bytes)
-            .and_then(|()| writer.flush())
-            .map_err(|e| err("transport", e.to_string()))?;
+        // Replacing the window is simpler than reshaping one, and leaves nothing of
+        // the previous label behind.
+        let window = GuideWindow::new(mtm, &frame)?;
+        overlay = Some(window);
+        // This process has no event loop. Give AppKit one turn so the window
+        // reaches the window server before the broker is told that it did.
+        NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+        Ok(())
+    })
+}
+
+struct GuideWindow(objc2::rc::Retained<NSWindow>);
+
+impl GuideWindow {
+    fn new(mtm: MainThreadMarker, frame: &OverlayFrame) -> Result<Self> {
+        const LABEL_HEIGHT: f64 = 24.0;
+        let OverlayFrame { bounds, label, rgb } = frame;
+        // Accessibility coordinates start at the top left of the primary screen,
+        // AppKit's at its bottom left. Other screens lie above, below or beside it.
+        let primary = NSScreen::screens(mtm)
+            .firstObject()
+            .ok_or_else(|| err("display_missing", "No screen can show the overlay"))?
+            .frame();
+        let label_height = if label.is_empty() { 0.0 } else { LABEL_HEIGHT };
+        let (width, height) = (bounds.width.max(4.0), bounds.height.max(4.0));
+        let rect = CGRect::new(
+            CGPoint::new(bounds.x, primary.size.height - bounds.y - height),
+            CGSize::new(width, height + label_height),
+        );
+        let window = unsafe {
+            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                rect,
+                NSWindowStyleMask::Borderless,
+                NSBackingStoreType::Buffered,
+                false,
+            );
+            // This side owns the window; close must not release it again.
+            window.setReleasedWhenClosed(false);
+            window
+        };
+        let window = Self(window);
+        let [r, g, b] = rgb.map(|c| f64::from(c) / 255.0);
+        window.0.setOpaque(false);
+        window
+            .0
+            .setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                r, g, b, 0.22,
+            )));
+        window.0.setHasShadow(false);
+        // Click-through: excluded from copy_element_at_position hit-testing.
+        window.0.setIgnoresMouseEvents(true);
+        // Excluded from ScreenCaptureKit / window capture.
+        window.0.setSharingType(NSWindowSharingType::None);
+        window.0.setLevel(NSFloatingWindowLevel);
+        if !label.is_empty()
+            && let Some(content) = window.0.contentView()
+        {
+            // The label sits above the target, never over it.
+            let field = NSTextField::labelWithString(&NSString::from_str(label), mtm);
+            field.setFrame(CGRect::new(
+                CGPoint::new(0.0, height),
+                CGSize::new(width, LABEL_HEIGHT),
+            ));
+            let ink = if r * 3.0 + g * 6.0 + b > 5.0 {
+                NSColor::blackColor()
+            } else {
+                NSColor::whiteColor()
+            };
+            field.setTextColor(Some(&ink));
+            field.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
+                r, g, b, 0.92,
+            )));
+            field.setDrawsBackground(true);
+            content.addSubview(&field);
+        }
+        window.0.orderFrontRegardless();
+        window.0.displayIfNeeded();
+        Ok(window)
     }
-    if let Some(win) = overlay_window.take() {
-        win.orderOut(None);
-        win.close();
+}
+
+impl Drop for GuideWindow {
+    fn drop(&mut self) {
+        self.0.orderOut(None);
+        self.0.close();
     }
-    Ok(())
 }
 
 #[cfg(test)]

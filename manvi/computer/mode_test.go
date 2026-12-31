@@ -18,7 +18,7 @@ type modeDesktop struct {
 	focusCalls   int
 	approveCalls int
 	actCalls     int
-	overlays     []*Overlay
+	overlays     []OverlayCommand
 	delivery     string
 }
 
@@ -47,16 +47,14 @@ func (d *modeDesktop) Act(ctx context.Context, s Session, a Action) (Receipt, er
 	return d.testDesktop.Act(ctx, s, a)
 }
 
-func (d *modeDesktop) Overlay(_ context.Context, _ Session, overlay *Overlay) error {
+func (d *modeDesktop) ShowOverlay(_ context.Context, _ Session, overlay OverlayCommand) (OverlayReceipt, error) {
+	if err := overlay.Validate(); err != nil {
+		return OverlayReceipt{}, err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if overlay == nil {
-		d.overlays = append(d.overlays, nil)
-		return nil
-	}
-	cp := *overlay
-	d.overlays = append(d.overlays, &cp)
-	return nil
+	d.overlays = append(d.overlays, overlay)
+	return OverlayReceipt{ActionID: overlay.ActionID, Verb: overlay.Verb, Rendered: true, ClickThrough: true, FocusPreserved: true}, nil
 }
 
 func TestNormalizeSessionMode(t *testing.T) {
@@ -228,10 +226,7 @@ func TestRunGuideRendersPrivacyMaskedOverlayAndClearsOnExit(t *testing.T) {
 		t.Fatalf("expected at least 3 overlay calls (2 steps + clear), got %d", len(d.overlays))
 	}
 	first := d.overlays[0]
-	if first == nil {
-		t.Fatalf("first overlay was nil")
-	}
-	if first.Bounds != fieldBounds {
+	if first.Bounds == nil || *first.Bounds != fieldBounds {
 		t.Fatalf("first overlay bounds=%+v want=%+v", first.Bounds, fieldBounds)
 	}
 	if strings.Contains(first.Label, secretPIN) {
@@ -241,11 +236,11 @@ func TestRunGuideRendersPrivacyMaskedOverlayAndClearsOnExit(t *testing.T) {
 		t.Fatalf("guide overlay label should contain %q for sensitive input, got %q", redactedText, first.Label)
 	}
 	second := d.overlays[1]
-	if second == nil || second.Bounds != btnBounds {
+	if second.Bounds == nil || *second.Bounds != btnBounds {
 		t.Fatalf("second overlay=%+v want bounds=%+v", second, btnBounds)
 	}
-	if d.overlays[len(d.overlays)-1] != nil {
-		t.Fatalf("expected final overlay call to clear (nil), got %+v", d.overlays[len(d.overlays)-1])
+	if d.overlays[len(d.overlays)-1].Verb != OverlayClear {
+		t.Fatalf("expected final overlay call to clear, got %+v", d.overlays[len(d.overlays)-1])
 	}
 }
 

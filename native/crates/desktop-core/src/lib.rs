@@ -12,7 +12,10 @@ pub use readback::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    io::{BufRead, Write},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
 pub use visual::{
     PixelPoint, PixelRect, ResolvedTarget, VisualAnchor, VisualMatch, resolve_visual,
     revalidate_visual,
@@ -653,41 +656,231 @@ pub struct Attach {
     pub capabilities: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+/// Non-mutating broker operations allowed on a guide-mode session. `resume` only
+/// lifts a pause: without it a paused guide run could never continue, and it
+/// grants nothing, because every operation that acts stays off this list.
+pub const GUIDE_OPS: &[&str] = &[
+    "observe",
+    "resolve",
+    "resolve_target",
+    "overlay",
+    "pause",
+    "resume",
+    "detach",
+    "cancel",
+];
+
+/// Returns true iff `op` is permitted on a guide-mode session.
+pub fn is_guide_op(op: &str) -> bool {
+    GUIDE_OPS.contains(&op)
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayVerb {
+    Highlight,
+    Pointer,
+    Callout,
+    Clear,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Overlay {
+pub struct OverlayCommand {
+    pub action_id: String,
+    #[serde(default)]
+    pub observation_id: Option<String>,
+    pub verb: OverlayVerb,
     #[serde(default)]
     pub bounds: Option<Bounds>,
     #[serde(default)]
-    pub label: String,
+    pub x: Option<f64>,
     #[serde(default)]
-    pub clear: bool,
+    pub y: Option<f64>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
 }
 
-impl Overlay {
+impl OverlayCommand {
     pub fn validate(&self) -> Result<()> {
-        if self.label.len() > MAX_TEXT_BYTES || self.label.contains('\0') {
+        if self.action_id.is_empty() || self.action_id.len() > 160 || self.action_id.contains('\0')
+        {
             return Err(DesktopError::new(
                 "invalid_overlay",
-                "Overlay label exceeds limit or contains a NUL",
+                "Overlay action_id must be nonempty, bounded, and contain no NUL",
             ));
         }
-        if !self.clear {
-            let Some(bounds) = self.bounds else {
-                return Err(DesktopError::new(
-                    "invalid_overlay",
-                    "Overlay bounds are required unless clearing",
-                ));
-            };
-            if !bounds.valid() {
-                return Err(DesktopError::new(
-                    "invalid_overlay",
-                    "Overlay bounds must be finite and positive",
-                ));
+        if self
+            .observation_id
+            .as_deref()
+            .is_some_and(|s| s.len() > 160 || s.contains('\0'))
+        {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay observation_id must be bounded and contain no NUL",
+            ));
+        }
+        if self
+            .label
+            .as_deref()
+            .is_some_and(|s| s.len() > 1024 || s.contains('\0'))
+        {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay label must be bounded and contain no NUL",
+            ));
+        }
+        if self
+            .color
+            .as_deref()
+            .is_some_and(|s| s.len() > 32 || s.contains('\0'))
+        {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay color must be bounded and contain no NUL",
+            ));
+        }
+        if let Some(b) = self.bounds
+            && !b.valid()
+        {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay bounds must be finite with positive width and height",
+            ));
+        }
+        if self.x.is_some() != self.y.is_some() {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay x and y coordinates must be provided together",
+            ));
+        }
+        if self.x.is_some_and(|v| !v.is_finite()) || self.y.is_some_and(|v| !v.is_finite()) {
+            return Err(DesktopError::new(
+                "invalid_overlay",
+                "Overlay coordinates must be finite",
+            ));
+        }
+        match self.verb {
+            OverlayVerb::Highlight => {
+                if self.bounds.is_none() {
+                    return Err(DesktopError::new(
+                        "invalid_overlay",
+                        "Highlight overlay requires valid bounds",
+                    ));
+                }
             }
+            OverlayVerb::Pointer => {
+                if self.x.is_none() && self.bounds.is_none() {
+                    return Err(DesktopError::new(
+                        "invalid_overlay",
+                        "Pointer overlay requires coordinates or bounds",
+                    ));
+                }
+            }
+            OverlayVerb::Callout => {
+                if self.label.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                    return Err(DesktopError::new(
+                        "invalid_overlay",
+                        "Callout overlay requires a non-empty label",
+                    ));
+                }
+                if self.bounds.is_none() && self.x.is_none() {
+                    return Err(DesktopError::new(
+                        "invalid_overlay",
+                        "Callout overlay requires bounds or coordinates",
+                    ));
+                }
+            }
+            OverlayVerb::Clear => {}
         }
         Ok(())
     }
+
+    /// The box to draw in screen coordinates, or `None` when clearing. A pointer
+    /// prefers its exact point; anything else prefers the bounds it names.
+    pub fn frame(&self) -> Option<Bounds> {
+        const POINT_BOX: f64 = 24.0;
+        let point = self.x.zip(self.y).map(|(x, y)| Bounds {
+            x: x - POINT_BOX / 2.0,
+            y: y - POINT_BOX / 2.0,
+            width: POINT_BOX,
+            height: POINT_BOX,
+        });
+        match self.verb {
+            OverlayVerb::Clear => None,
+            OverlayVerb::Pointer => point.or(self.bounds),
+            OverlayVerb::Highlight | OverlayVerb::Callout => self.bounds.or(point),
+        }
+    }
+
+    /// The requested `#RRGGBB` tint, or the default amber.
+    pub fn rgb(&self) -> [u8; 3] {
+        self.color
+            .as_deref()
+            .and_then(|s| s.strip_prefix('#'))
+            .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .map_or([0xFF, 0xB3, 0x00], |v| {
+                let [_, r, g, b] = v.to_be_bytes();
+                [r, g, b]
+            })
+    }
+}
+
+/// What a native overlay window has to put on screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayFrame {
+    pub bounds: Bounds,
+    pub label: String,
+    pub rgb: [u8; 3],
+}
+
+/// Serves overlay commands, one JSON line each, until the broker closes `input`.
+/// `render` shows a frame in place of the previous one, or removes it for `None`.
+pub fn serve_overlays(
+    input: impl BufRead,
+    mut output: impl Write,
+    mut render: impl FnMut(Option<OverlayFrame>) -> Result<()>,
+) -> Result<()> {
+    for line in input.lines() {
+        let line = line.map_err(|e| DesktopError::new("transport", e.to_string()))?;
+        let shown = serde_json::from_str::<OverlayCommand>(&line)
+            .map_err(|e| DesktopError::new("invalid_overlay", e.to_string()))
+            .and_then(|command| {
+                command.validate()?;
+                render(command.frame().map(|bounds| OverlayFrame {
+                    bounds,
+                    rgb: command.rgb(),
+                    label: command.label.unwrap_or_default(),
+                }))
+            });
+        let reply = match shown {
+            Ok(()) => Response::success("overlay", serde_json::json!({"rendered": true})),
+            Err(e) => Response::failure("overlay", e),
+        };
+        let mut bytes = serde_json::to_vec(&reply)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
+        bytes.push(b'\n');
+        output
+            .write_all(&bytes)
+            .and_then(|()| output.flush())
+            .map_err(|e| DesktopError::new("transport", e.to_string()))?;
+    }
+    render(None)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverlayReceipt {
+    pub action_id: String,
+    pub verb: OverlayVerb,
+    pub rendered: bool,
+    pub click_through: bool,
+    pub focus_preserved: bool,
+    pub dispatched_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -859,8 +1052,6 @@ pub struct WorkerRequest {
     pub expected_nodes: Option<Vec<Node>>,
     #[serde(default)]
     pub expected_input: Option<InputStamp>,
-    #[serde(default)]
-    pub overlay: Option<Overlay>,
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
@@ -1500,52 +1691,119 @@ mod tests {
         assert_eq!(attach_bg.mode, SessionMode::Background);
     }
     #[test]
-    fn overlay_validation_requires_valid_bounds_unless_clearing() {
-        let clear = Overlay {
-            bounds: None,
-            label: String::new(),
-            clear: true,
+    fn guide_ops_allowlist_blocks_mutating_operations() {
+        for op in [
+            "observe",
+            "resolve",
+            "resolve_target",
+            "overlay",
+            "pause",
+            "resume",
+            "detach",
+            "cancel",
+        ] {
+            assert!(is_guide_op(op), "expected {op} allowed in guide mode");
+        }
+        for op in ["act", "human_act", "approve", "focus", "attach"] {
+            assert!(!is_guide_op(op), "expected {op} blocked in guide mode");
+        }
+    }
+    #[test]
+    fn overlay_command_validation_enforces_verb_contracts() {
+        let valid_bounds = Bounds {
+            x: 10.0,
+            y: 20.0,
+            width: 80.0,
+            height: 30.0,
         };
-        clear.validate().unwrap();
-        let missing_bounds = Overlay {
+        let highlight = OverlayCommand {
+            action_id: "ov-1".into(),
+            observation_id: None,
+            verb: OverlayVerb::Highlight,
+            bounds: Some(valid_bounds),
+            x: None,
+            y: None,
+            label: Some("Search".into()),
+            color: None,
+            duration_ms: Some(1500),
+        };
+        assert!(highlight.validate().is_ok());
+        let missing_bounds = OverlayCommand {
             bounds: None,
-            label: "Click Submit".into(),
-            clear: false,
+            ..highlight.clone()
         };
         assert_eq!(
             missing_bounds.validate().unwrap_err().code,
             "invalid_overlay"
         );
-        let invalid_bounds = Overlay {
-            bounds: Some(Bounds {
-                x: 0.0,
-                y: 0.0,
-                width: 0.0,
-                height: 20.0,
-            }),
-            label: "Click Submit".into(),
-            clear: false,
+        for bad in [
+            OverlayCommand {
+                bounds: Some(Bounds {
+                    width: 0.0,
+                    ..valid_bounds
+                }),
+                ..highlight.clone()
+            },
+            OverlayCommand {
+                label: Some("Click\0Submit".into()),
+                ..highlight.clone()
+            },
+        ] {
+            assert_eq!(bad.validate().unwrap_err().code, "invalid_overlay");
+        }
+        let empty_callout = OverlayCommand {
+            verb: OverlayVerb::Callout,
+            label: Some("   ".into()),
+            ..highlight.clone()
         };
         assert_eq!(
-            invalid_bounds.validate().unwrap_err().code,
+            empty_callout.validate().unwrap_err().code,
             "invalid_overlay"
         );
-        let valid = Overlay {
-            bounds: Some(Bounds {
-                x: 10.0,
-                y: 20.0,
-                width: 120.0,
-                height: 36.0,
-            }),
-            label: "Click Submit".into(),
-            clear: false,
+        let clear = OverlayCommand {
+            action_id: "ov-2".into(),
+            observation_id: None,
+            verb: OverlayVerb::Clear,
+            bounds: None,
+            x: None,
+            y: None,
+            label: None,
+            color: None,
+            duration_ms: None,
         };
-        valid.validate().unwrap();
-        let nul_label = Overlay {
-            bounds: valid.bounds,
-            label: "Click\0Submit".into(),
-            clear: false,
-        };
-        assert_eq!(nul_label.validate().unwrap_err().code, "invalid_overlay");
+        assert!(clear.validate().is_ok());
+    }
+    #[test]
+    fn overlay_worker_renders_replaces_and_clears() {
+        let lines = [
+            r##"{"action_id":"a","verb":"pointer","x":50,"y":60,"color":"#2563EB"}"##,
+            r#"{"action_id":"b","verb":"callout","bounds":{"x":1,"y":2,"width":3,"height":4},"label":"Here","color":"teal"}"#,
+            r#"{"action_id":"c","verb":"clear"}"#,
+            r#"{"overlay":null}"#,
+        ];
+        let mut frames = Vec::new();
+        let mut out = Vec::new();
+        serve_overlays(lines.join("\n").as_bytes(), &mut out, |frame| {
+            frames.push(frame);
+            Ok(())
+        })
+        .unwrap();
+        let first = frames[0].as_ref().unwrap();
+        assert_eq!(first.rgb, [0x25, 0x63, 0xEB]);
+        assert!(first.bounds.contains(50.0, 60.0));
+        let second = frames[1].as_ref().unwrap();
+        assert_eq!((second.bounds.x, second.label.as_str()), (1.0, "Here"));
+        assert_eq!(second.rgb, [0xFF, 0xB3, 0x00]);
+        // The explicit clear, and the one that follows the broker closing the pipe.
+        assert_eq!(frames[2..], [None, None]);
+        let replies: Vec<Response> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            replies.iter().map(|r| r.ok).collect::<Vec<_>>(),
+            [true, true, true, false]
+        );
     }
 }

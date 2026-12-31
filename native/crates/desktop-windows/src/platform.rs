@@ -3,17 +3,17 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
     MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, OBSERVE_SETTLE_MS, Observation,
-    ObservationTimings, Overlay, READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, ReadbackSource,
-    Receipt, ReceiptTimings, ResolvedTarget, Response, Result, Screenshot, SessionMode, Surface,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, elapsed_ms, err,
-    is_no_element, now_ms, poll_action_readback, revalidate_visual, same_target, state_difference,
-    state_fingerprint, validate_state,
+    ObservationTimings, OverlayFrame, READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS,
+    ReadbackSource, Receipt, ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode,
+    Surface, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_utf16_text, elapsed_ms, err,
+    is_no_element, now_ms, poll_action_readback, revalidate_visual, same_target, serve_overlays,
+    state_difference, state_fingerprint, validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
 use std::{
     ffi::c_void,
-    io::{self, BufRead, BufReader, Cursor, Write},
+    io::{self, Cursor},
     mem::size_of,
     thread,
     time::{Duration, Instant},
@@ -66,7 +66,7 @@ use windows::{
                 GetForegroundWindow, GetSystemMetrics, GetWindowRect, GetWindowTextW,
                 GetWindowThreadProcessId, HWND_TOPMOST, IsIconic, IsWindowVisible, LWA_COLORKEY,
                 RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-                SM_YVIRTUALSCREEN, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
                 SetForegroundWindow, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
                 SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED,
                 WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -1245,14 +1245,28 @@ impl LayeredOverlay {
             )
             .map_err(native)?;
             // Color key pure magenta (0x00FF00FF) as fully transparent interior.
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0x00FF_00FF), 255, LWA_COLORKEY);
+            let overlay = Self { hwnd };
+            SetLayeredWindowAttributes(hwnd, COLORREF(0x00FF_00FF), 255, LWA_COLORKEY)
+                .map_err(native)?;
             // Exclude overlay from screen capture so Observe never sees it.
-            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-            Ok(Self { hwnd })
+            SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).map_err(native)?;
+            Ok(overlay)
         }
     }
 
-    fn show(&self, bounds: Bounds, label: &str) -> Result<()> {
+    fn show(&self, frame: &OverlayFrame) -> Result<()> {
+        let OverlayFrame { bounds, label, rgb } = frame;
+        let [r, g, b] = rgb.map(u32::from);
+        let mut tint = COLORREF(b << 16 | g << 8 | r);
+        if tint == COLORREF(0x00FF_00FF) {
+            // The window's transparent color key.
+            tint = COLORREF(0x00FE_00FF);
+        }
+        let ink = COLORREF(if r * 3 + g * 6 + b > 1_280 {
+            0x0011_1111
+        } else {
+            0x00FF_FFFF
+        });
         let label_h = if label.is_empty() { 0 } else { 22 };
         let x = bounds.x.round() as i32;
         let y = (bounds.y.round() as i32 - label_h).max(0);
@@ -1281,13 +1295,13 @@ impl LayeredOverlay {
                 };
                 FillRect(dc, &full, key_brush);
                 let _ = DeleteObject(key_brush.into());
-                let pen = CreatePen(PS_SOLID, 3, COLORREF(0x0000_B3FF));
+                let pen = CreatePen(PS_SOLID, 3, tint);
                 let old_pen = SelectObject(dc, pen.into());
                 let _ = Rectangle(dc, 1, label_h + 1, w - 1, h - 1);
                 SelectObject(dc, old_pen);
                 let _ = DeleteObject(pen.into());
                 if label_h > 0 {
-                    let bar_brush = CreateSolidBrush(COLORREF(0x0000_B3FF));
+                    let bar_brush = CreateSolidBrush(tint);
                     let bar = RECT {
                         left: 0,
                         top: 0,
@@ -1297,7 +1311,7 @@ impl LayeredOverlay {
                     FillRect(dc, &bar, bar_brush);
                     let _ = DeleteObject(bar_brush.into());
                     SetBkMode(dc, TRANSPARENT);
-                    SetTextColor(dc, COLORREF(0x0011_1111));
+                    SetTextColor(dc, ink);
                     let mut wide: Vec<u16> = label.encode_utf16().take(128).collect();
                     let mut text_rect = RECT {
                         left: 4,
@@ -1311,12 +1325,6 @@ impl LayeredOverlay {
             }
         }
         Ok(())
-    }
-
-    fn hide(&self) {
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
     }
 }
 
@@ -1333,60 +1341,17 @@ pub fn run_overlay_worker() -> Result<()> {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let mut overlay: Option<LayeredOverlay> = None;
-    let stdin = io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
-    let stdout = io::stdout();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| err("transport", e.to_string()))?;
-        if read == 0 {
-            break;
-        }
-        let reply = match serde_json::from_str::<Overlay>(&line) {
-            Ok(cmd) => match cmd.validate() {
-                Ok(()) => {
-                    if cmd.clear {
-                        if let Some(win) = &overlay {
-                            win.hide();
-                        }
-                        overlay = None;
-                        Response::success("overlay", json!({"cleared": true}))
-                    } else if let Some(bounds) = cmd.bounds {
-                        let res = (|| -> Result<Value> {
-                            if overlay.is_none() {
-                                overlay = Some(LayeredOverlay::new()?);
-                            }
-                            if let Some(win) = &overlay {
-                                win.show(bounds, &cmd.label)?;
-                            }
-                            Ok(json!({"shown": true}))
-                        })();
-                        match res {
-                            Ok(val) => Response::success("overlay", val),
-                            Err(e) => Response::failure("overlay", e),
-                        }
-                    } else {
-                        Response::failure(
-                            "overlay",
-                            err("invalid_overlay", "Overlay bounds are required"),
-                        )
-                    }
-                }
-                Err(e) => Response::failure("overlay", e),
-            },
-            Err(e) => Response::failure("overlay", err("invalid_overlay", e.to_string())),
+    serve_overlays(io::stdin().lock(), io::stdout(), |frame| {
+        let Some(frame) = frame else {
+            overlay = None;
+            return Ok(());
         };
-        let mut bytes =
-            serde_json::to_vec(&reply).map_err(|e| err("serialization", e.to_string()))?;
-        bytes.push(b'\n');
-        let mut writer = stdout.lock();
-        writer
-            .write_all(&bytes)
-            .and_then(|()| writer.flush())
-            .map_err(|e| err("transport", e.to_string()))?;
-    }
-    Ok(())
+        let window = match overlay.take() {
+            Some(window) => window,
+            None => LayeredOverlay::new()?,
+        };
+        window.show(&frame)?;
+        overlay = Some(window);
+        Ok(())
+    })
 }

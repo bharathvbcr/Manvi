@@ -31,7 +31,7 @@ type Focuser interface {
 
 // Overlayer renders or clears a click-through guide overlay in ModeGuide sessions.
 type Overlayer interface {
-	Overlay(context.Context, Session, *Overlay) error
+	ShowOverlay(context.Context, Session, OverlayCommand) (OverlayReceipt, error)
 }
 type Control struct {
 	Kind          string `json:"kind"`
@@ -44,6 +44,7 @@ type Control struct {
 	reply chan<- error
 }
 type Record struct {
+	SchemaVersion int             `json:"schema_version,omitempty"`
 	Kind          string          `json:"kind"`
 	Stage         string          `json:"stage,omitempty"`
 	StepKind      string          `json:"step_kind,omitempty"`
@@ -55,6 +56,7 @@ type Record struct {
 	Observation   *Observation    `json:"observation,omitempty"`
 	Receipt       *Receipt        `json:"receipt,omitempty"`
 	Event         *workflow.Event `json:"event,omitempty"`
+	Timing        *ActionTiming   `json:"timing,omitempty"`
 	Reason        string          `json:"reason,omitempty"`
 }
 type RunOptions struct {
@@ -525,7 +527,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 		if opts.Mode == ModeGuide {
 			if ov, ok := opts.Desktop.(Overlayer); ok {
 				clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
-				_ = ov.Overlay(clearCtx, session, nil)
+				_, _ = ov.ShowOverlay(clearCtx, session, OverlayCommand{ActionID: "guide:clear", Verb: OverlayClear})
 				cancel()
 			}
 		}
@@ -1391,7 +1393,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				return r
 			}
 			label := guideOverlayLabel(opts, command, a, targetName)
-			if err := ov.Overlay(ctx, session, &Overlay{Bounds: bounds, Label: label}); err != nil {
+			if _, err := ov.ShowOverlay(ctx, session, OverlayCommand{ActionID: command.ActionID, Verb: OverlayHighlight, Bounds: &bounds, Label: label}); err != nil {
 				r.err = err
 				return r
 			}
@@ -1757,7 +1759,7 @@ func guideOverlayLabel(opts RunOptions, command workflow.Command, a Action, targ
 	if target == "" {
 		target = "target"
 	}
-	sensitiveInput := false
+	sensitiveInput := a.Sensitive
 	if opts.Program != nil && command.Step.Input.Source == "input" {
 		for _, p := range opts.Program.Capability().Parameters {
 			if p.Name == command.Step.Input.Key && p.Sensitive {

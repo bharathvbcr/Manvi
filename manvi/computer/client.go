@@ -387,12 +387,6 @@ type Selector struct {
 	AncestorName string                 `json:"ancestor_name,omitempty"`
 }
 
-// Overlay describes a non-interactive click-through guide highlight rendered over the target window.
-type Overlay struct {
-	Bounds Bounds `json:"bounds"`
-	Label  string `json:"label"`
-}
-
 type Session struct {
 	ID      string  `json:"session_id"`
 	RunID   string  `json:"run_id"`
@@ -817,6 +811,8 @@ func (c *Client) cancelReadOnly(ctx context.Context, targetID string, session *S
 //	probe, observe, resolve, resolve_target  read the desktop or the broker's state;
 //	                                         cancelling them sends a bounded cancel
 //	                                         request so orphaned helpers stop immediately.
+//	overlay                                  draws or clears a click-through guide layer;
+//	                                         a late one posts no input.
 //	pause                                    fences actions; a late pause leaves later
 //	                                         actions refused on a stale epoch, never performed.
 //	detach                                   ends the session; a late detach performs no input.
@@ -901,6 +897,13 @@ func (c *Client) AttachFocused(ctx context.Context, runID string, pid uint32, re
 // Non-drive modes never activate the target window and reject focus=true.
 func (c *Client) AttachWithMode(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode, focus bool) (Session, error) {
 	return c.attach(ctx, runID, pid, readOnly, mode, focus)
+}
+
+// AttachGuide attaches in strict non-mutating guide mode without stealing focus.
+// The broker refuses all mutating operations (act, human_act, approve, focus)
+// on a guide session and permits only observation and visual overlays.
+func (c *Client) AttachGuide(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
+	return c.attach(ctx, runID, pid, readOnly, ModeGuide, false)
 }
 
 func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode, focus bool) (Session, error) {
@@ -989,19 +992,6 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 		return s, errors.New("invalid native attachment identity")
 	}
 	return s, nil
-}
-
-// Overlay renders or clears (when overlay is nil) a click-through guide highlight
-// over the attached window. Only valid in ModeGuide sessions.
-func (c *Client) Overlay(ctx context.Context, s Session, overlay *Overlay) error {
-	payload, err := json.Marshal(struct {
-		Overlay *Overlay `json:"overlay"`
-	}{Overlay: overlay})
-	if err != nil {
-		return err
-	}
-	_, err = c.Call(ctx, "overlay", &s, payload)
-	return err
 }
 
 func (c *Client) Focus(ctx context.Context, s Session) (Session, error) {
@@ -1213,4 +1203,31 @@ func (c *Client) Resume(ctx context.Context, s Session, observationID string) (S
 // operation.
 func (c *Client) HumanAct(ctx context.Context, s Session, a Action) (Receipt, error) {
 	return c.dispatch(ctx, "human_act", s, a, "human receipt identity mismatch")
+}
+
+// ShowOverlay sends a non-mutating visual guide overlay command (highlight,
+// pointer, callout, or clear) to the native broker, which accepts it only on a
+// ModeGuide session. At most one overlay is on screen: each one replaces the
+// last. Overlays are strictly
+// click-through and never steal focus or mutate OS input state.
+func (c *Client) ShowOverlay(ctx context.Context, s Session, cmd OverlayCommand) (OverlayReceipt, error) {
+	if err := cmd.Validate(); err != nil {
+		return OverlayReceipt{}, err
+	}
+	payload, err := json.Marshal(cmd)
+	if err != nil {
+		return OverlayReceipt{}, err
+	}
+	raw, err := c.Call(ctx, "overlay", &s, payload)
+	if err != nil {
+		return OverlayReceipt{}, err
+	}
+	var receipt OverlayReceipt
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return OverlayReceipt{}, err
+	}
+	if receipt.ActionID != cmd.ActionID || receipt.Verb != cmd.Verb {
+		return OverlayReceipt{}, errors.New("overlay receipt identity mismatch")
+	}
+	return receipt, nil
 }

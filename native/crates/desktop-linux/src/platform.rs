@@ -11,17 +11,17 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
     Action, ActionKind, ActionReadback, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH,
     MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, OBSERVE_SETTLE_MS, Observation,
-    ObservationTimings, Overlay, READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, Receipt,
-    ReceiptTimings, ResolvedTarget, Response, Result, Screenshot, SessionMode, Surface,
-    VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, elapsed_ms, err,
-    evaluate_readback_snapshot, now_ms, revalidate_visual, same_target, state_difference,
-    state_fingerprint, validate_state,
+    ObservationTimings, OverlayFrame, READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS, Receipt,
+    ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode, Surface, VisualAnchor,
+    VisualMatch, Window, WorkerRequest, bounded_text, elapsed_ms, err, evaluate_readback_snapshot,
+    now_ms, revalidate_visual, same_target, serve_overlays, state_difference, state_fingerprint,
+    validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    io::{self, BufRead, BufReader, Cursor, Write},
+    io::{self, Cursor},
     time::{Duration, Instant},
 };
 use x11rb::{
@@ -29,9 +29,10 @@ use x11rb::{
     protocol::{
         shape::{ConnectionExt as ShapeExt, SK, SO},
         xproto::{
-            AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateGCAux,
-            CreateWindowAux, EventMask, ImageFormat as XImageFormat, ImageOrder, MapState,
-            PropMode, Rectangle, StackMode, WindowClass,
+            AtomEnum, ChangeGCAux, ChangeWindowAttributesAux, ClientMessageEvent,
+            ConfigureWindowAux, ConnectionExt, CreateGCAux, CreateWindowAux, EventMask,
+            ImageFormat as XImageFormat, ImageOrder, MapState, PropMode, Rectangle, StackMode,
+            WindowClass,
         },
         xtest::ConnectionExt as XTestExt,
     },
@@ -244,12 +245,17 @@ impl Display {
             if attrs.map_state != MapState::VIEWABLE || attrs.class == WindowClass::INPUT_ONLY {
                 continue;
             }
-            // Click-through guide overlays tag themselves so they never trigger window_occluded.
+            // Click-through guide overlays tag themselves so they never trigger
+            // window_occluded. Any client can set the tag, so the exemption also
+            // requires what makes it safe: a window that takes no pointer input.
             if let Ok(cookie) =
                 self.connection
                     .get_property(false, *id, overlay_atom, AtomEnum::CARDINAL, 0, 1)
                 && let Ok(reply) = cookie.reply()
                 && reply.value32().and_then(|mut it| it.next()) == Some(1)
+                && let Ok(cookie) = self.connection.shape_get_rectangles(*id, SK::INPUT)
+                && let Ok(shape) = cookie.reply()
+                && shape.rectangles.is_empty()
             {
                 continue;
             }
@@ -1718,7 +1724,34 @@ impl X11OverlayWindow {
         })
     }
 
-    fn show(&self, bounds: Bounds, label: &str) -> Result<()> {
+    fn show(&self, frame: &OverlayFrame) -> Result<()> {
+        let OverlayFrame { bounds, label, rgb } = frame;
+        let [r, g, b] = rgb.map(u32::from);
+        let pixel = r << 16 | g << 8 | b;
+        // Dark text on a light tint, light text on a dark one.
+        let ink = if r * 3 + g * 6 + b > 1_280 {
+            0x0011_1111
+        } else {
+            0x00FF_FFFF
+        };
+        self.display
+            .connection
+            .change_window_attributes(
+                self.window,
+                &ChangeWindowAttributesAux::new().background_pixel(pixel),
+            )
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
+        self.display
+            .connection
+            .change_gc(
+                self.gc,
+                &ChangeGCAux::new().foreground(ink).background(pixel),
+            )
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
         let x = bounds.x.round().clamp(i16::MIN as f64, i16::MAX as f64) as i32;
         let y = bounds.y.round().clamp(i16::MIN as f64, i16::MAX as f64) as i32;
         let w = bounds.width.round().clamp(4.0, u16::MAX as f64) as u32;
@@ -1798,6 +1831,13 @@ impl X11OverlayWindow {
             .map_err(native)?
             .check()
             .map_err(native)?;
+        // A frame that replaces another repaints over the old label.
+        self.display
+            .connection
+            .clear_area(false, self.window, 0, 0, 0, 0)
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
         if !label.is_empty() {
             let ascii: Vec<u8> = label
                 .bytes()
@@ -1814,17 +1854,6 @@ impl X11OverlayWindow {
         self.display.connection.flush().map_err(native)?;
         Ok(())
     }
-
-    fn hide(&self) -> Result<()> {
-        self.display
-            .connection
-            .unmap_window(self.window)
-            .map_err(native)?
-            .check()
-            .map_err(native)?;
-        self.display.connection.flush().map_err(native)?;
-        Ok(())
-    }
 }
 
 impl Drop for X11OverlayWindow {
@@ -1836,64 +1865,20 @@ impl Drop for X11OverlayWindow {
 }
 
 pub fn run_overlay_worker() -> Result<()> {
-    let mut overlay_window: Option<X11OverlayWindow> = None;
-    let stdin = io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
-    let stdout = io::stdout();
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| err("transport", e.to_string()))?;
-        if read == 0 {
-            break;
-        }
-        let reply = match serde_json::from_str::<Overlay>(&line) {
-            Ok(cmd) => match cmd.validate() {
-                Ok(()) => {
-                    if cmd.clear {
-                        if let Some(win) = &overlay_window {
-                            let _ = win.hide();
-                        }
-                        overlay_window = None;
-                        Response::success("overlay", json!({"cleared": true}))
-                    } else if let Some(bounds) = cmd.bounds {
-                        let res = (|| -> Result<Value> {
-                            if overlay_window.is_none() {
-                                let display = Display::new()?;
-                                overlay_window = Some(X11OverlayWindow::new(display)?);
-                            }
-                            if let Some(win) = &overlay_window {
-                                win.show(bounds, &cmd.label)?;
-                            }
-                            Ok(json!({"shown": true}))
-                        })();
-                        match res {
-                            Ok(val) => Response::success("overlay", val),
-                            Err(e) => Response::failure("overlay", e),
-                        }
-                    } else {
-                        Response::failure(
-                            "overlay",
-                            err("invalid_overlay", "Overlay bounds are required"),
-                        )
-                    }
-                }
-                Err(e) => Response::failure("overlay", e),
-            },
-            Err(e) => Response::failure("overlay", err("invalid_overlay", e.to_string())),
+    let mut overlay: Option<X11OverlayWindow> = None;
+    serve_overlays(io::stdin().lock(), io::stdout(), |frame| {
+        let Some(frame) = frame else {
+            overlay = None;
+            return Ok(());
         };
-        let mut bytes =
-            serde_json::to_vec(&reply).map_err(|e| err("serialization", e.to_string()))?;
-        bytes.push(b'\n');
-        let mut writer = stdout.lock();
-        writer
-            .write_all(&bytes)
-            .and_then(|()| writer.flush())
-            .map_err(|e| err("transport", e.to_string()))?;
-    }
-    Ok(())
+        let window = match overlay.take() {
+            Some(window) => window,
+            None => X11OverlayWindow::new(Display::new()?)?,
+        };
+        window.show(&frame)?;
+        overlay = Some(window);
+        Ok(())
+    })
 }
 
 #[cfg(test)]

@@ -5,16 +5,17 @@ use crate::region_delta::{CAPABILITY_SCREEN_DELTA, RegionDelta};
 use desktop_core::err as error;
 use desktop_core::{
     Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Overlay, Receipt, Request,
-    ResolvedTarget, Response, Result, Selector, SessionMode, Surface, VisualAnchor, VisualMatch,
-    Window, WorkerRequest, elapsed_ms, now_ms, resolve, resolve_visual, state_fingerprint,
+    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, OverlayCommand, OverlayReceipt,
+    OverlayVerb, Receipt, Request, ResolvedTarget, Response, Result, Selector, SessionMode,
+    Surface, VisualAnchor, VisualMatch, Window, WorkerRequest, elapsed_ms, is_guide_op, now_ms,
+    resolve, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, BufRead, BufReader, Write},
-    process::{ChildStdin, ChildStdout, Command, Stdio},
+    process::{ChildStdin, Command, Stdio},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -25,10 +26,55 @@ const OBSERVATION_TTL_MS: u64 = 120_000;
 const MAX_SESSIONS: usize = 16;
 const MAX_HELPERS: usize = 4;
 
+/// The window that puts a guide session's overlay on screen. Dropping it takes
+/// the overlay down.
+trait OverlayRenderer {
+    fn render(&mut self, command: &OverlayCommand) -> Result<()>;
+}
+
+/// Replaces, or on `clear` removes, the session's single overlay. Any failure
+/// drops the renderer, so an overlay in an unknown state never stays up.
+fn show_overlay(
+    session: &mut Session,
+    command: &OverlayCommand,
+    start: impl FnOnce() -> Result<Box<dyn OverlayRenderer>>,
+) -> Result<()> {
+    let renderer = session.overlay.take();
+    session.overlay_until = None;
+    if command.verb == OverlayVerb::Clear {
+        return Ok(());
+    }
+    let mut renderer = match renderer {
+        Some(renderer) => renderer,
+        None => start()?,
+    };
+    renderer.render(command)?;
+    session.overlay = Some(renderer);
+    session.overlay_until = command
+        .duration_ms
+        .filter(|ms| *ms > 0)
+        .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+    Ok(())
+}
+
+fn expire_overlays(sessions: &mut HashMap<String, Session>) {
+    let now = Instant::now();
+    for session in sessions.values_mut() {
+        if session.overlay_until.is_some_and(|until| until <= now) {
+            session.overlay_until = None;
+            session.overlay = None;
+        }
+    }
+}
+
+/// Bounds how long an unresponsive overlay window can hold up the broker, which
+/// also serves pause requests.
+const OVERLAY_TIMEOUT: Duration = Duration::from_secs(3);
+
 struct OverlayProcess {
     _child: SupervisedChild,
     stdin: ChildStdin,
-    stdout: BufReader<ChildStdout>,
+    replies: mpsc::Receiver<Result<Response>>,
 }
 
 impl OverlayProcess {
@@ -55,34 +101,57 @@ impl OverlayProcess {
             .stdout
             .take()
             .ok_or_else(|| error("helper_start", "Missing overlay output pipe"))?;
+        let (tx, replies) = mpsc::channel();
+        // Ends when the helper exits, which dropping the child guarantees.
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let reply = match read_bounded(&mut reader, MAX_RESPONSE_BYTES) {
+                    Ok(Some(bytes)) => serde_json::from_slice(&bytes)
+                        .map_err(|e| DesktopError::new("helper_protocol", e.to_string())),
+                    Ok(None) => return,
+                    Err(e) => Err(DesktopError::new("helper_transport", e.to_string())),
+                };
+                let failed = reply.is_err();
+                if tx.send(reply).is_err() || failed {
+                    return;
+                }
+            }
+        });
         Ok(Self {
             _child: child,
             stdin,
-            stdout: BufReader::new(stdout),
+            replies,
         })
     }
+}
 
-    fn send(&mut self, overlay: &Overlay) -> Result<Value> {
-        let mut bytes = serde_json::to_vec(overlay)
+impl OverlayRenderer for OverlayProcess {
+    fn render(&mut self, command: &OverlayCommand) -> Result<()> {
+        let mut bytes = serde_json::to_vec(command)
             .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
         bytes.push(b'\n');
         self.stdin
             .write_all(&bytes)
             .and_then(|()| self.stdin.flush())
             .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?;
-        let reply_bytes = read_bounded(&mut self.stdout, MAX_RESPONSE_BYTES)
-            .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?
-            .ok_or_else(|| error("helper_exit", "Overlay helper exited without a response"))?;
-        let response: Response = serde_json::from_slice(&reply_bytes)
-            .map_err(|e| DesktopError::new("helper_protocol", e.to_string()))?;
-        if response.ok {
-            response
-                .result
-                .ok_or_else(|| error("helper_protocol", "Missing overlay helper result"))
-        } else {
-            Err(response
-                .error
-                .unwrap_or_else(|| error("helper_protocol", "Missing overlay helper error")))
+        let response = self
+            .replies
+            .recv_timeout(OVERLAY_TIMEOUT)
+            .map_err(|e| match e {
+                mpsc::RecvTimeoutError::Timeout => {
+                    error("helper_timeout", "Overlay helper did not respond")
+                }
+                mpsc::RecvTimeoutError::Disconnected => {
+                    error("helper_exit", "Overlay helper exited without a response")
+                }
+            })??;
+        match response.error {
+            None if response.ok => Ok(()),
+            failure => {
+                Err(failure
+                    .unwrap_or_else(|| error("helper_protocol", "Missing overlay helper error")))
+            }
         }
     }
 }
@@ -102,7 +171,9 @@ struct Session {
     pending: Option<String>,
     screen_delta: bool,
     delta_state: Option<RegionDelta>,
-    overlay: Option<OverlayProcess>,
+    overlay: Option<Box<dyn OverlayRenderer>>,
+    /// When the overlay on screen asked to be removed.
+    overlay_until: Option<Instant>,
 }
 struct Pending {
     child: SupervisedChild,
@@ -291,7 +362,6 @@ pub fn run() -> Result<()> {
                 expected_state: None,
                 expected_nodes: None,
                 expected_input: None,
-                overlay: None,
             })?;
             output(Response::success("probe", value))
         }
@@ -455,7 +525,6 @@ fn dispatch(
         expected_state: None,
         expected_nodes: None,
         expected_input: None,
-        overlay: None,
     };
     if request.id.is_empty() || request.id.len() > 160 {
         return Err(error(
@@ -598,6 +667,12 @@ fn dispatch(
         return Ok(None);
     }
     let session = context(sessions, request)?;
+    if session.mode == SessionMode::Guide && !is_guide_op(request.op.as_str()) {
+        return Err(error(
+            "mode_violation",
+            "Mutating operation is forbidden in guide mode",
+        ));
+    }
     if request.op == "pause" || request.op == "detach" {
         let mut uncertain = false;
         if let Some(id) = session.pending.take()
@@ -789,39 +864,29 @@ fn dispatch(
                     "Overlay is only available in guide sessions",
                 ));
             }
-            let overlay: Overlay = decode(request.payload.clone())?;
-            overlay.validate()?;
-            if overlay.clear {
-                if let Some(mut proc) = session.overlay.take() {
-                    let _ = proc.send(&overlay);
-                }
-                return Ok(Some(json!({"cleared": true})));
+            let command: OverlayCommand = decode(request.payload.clone())?;
+            command.validate()?;
+            if let Some(id) = command.observation_id.as_deref()
+                && !id.is_empty()
+            {
+                observation(session, id)?;
             }
-            if session.overlay.is_none() {
-                session.overlay = Some(OverlayProcess::start(std::process::id())?);
-            }
-            let result = session
-                .overlay
-                .as_mut()
-                .ok_or_else(|| error("helper_start", "Overlay helper unavailable"))?
-                .send(&overlay);
-            match result {
-                Ok(value) => Ok(Some(value)),
-                Err(e) => {
-                    session.overlay = None;
-                    Err(e)
-                }
-            }
+            show_overlay(session, &command, || {
+                OverlayProcess::start(std::process::id()).map(|p| Box::new(p) as Box<_>)
+            })?;
+            serde_json::to_value(OverlayReceipt {
+                action_id: command.action_id,
+                verb: command.verb,
+                // The native window confirmed the change, or the call failed above.
+                rendered: true,
+                click_through: true,
+                focus_preserved: true,
+                dispatched_at_ms: now_ms(),
+            })
+            .map(Some)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))
         }
         "approve" | "act" | "human_act" => {
-            if session.mode == SessionMode::Guide
-                && matches!(request.op.as_str(), "act" | "human_act")
-            {
-                return Err(error(
-                    "mode_violation",
-                    "Guide sessions cannot dispatch input actions",
-                ));
-            }
             if session.mode == SessionMode::DryRun && request.op == "human_act" {
                 return Err(error(
                     "mode_violation",
@@ -1097,6 +1162,7 @@ fn completed(
                         None
                     },
                     overlay: None,
+                    overlay_until: None,
                 },
             );
             let surface = Surface::from(window.clone());
@@ -1298,6 +1364,7 @@ fn serve() -> Result<()> {
     let mut ids = HashSet::new();
     let mut counter = 0;
     loop {
+        expire_overlays(&mut sessions);
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(Event::Request(request)) => {
                 if ids.len() >= 100_000 {
@@ -1378,7 +1445,8 @@ fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use desktop_core::NodeHandle;
+    use desktop_core::{Bounds, NodeHandle};
+    use std::{cell::RefCell, rc::Rc};
     // The lease deliberately crosses exec. Serialize fixture spawns so another
     // concurrent test cannot inherit a lease whose ownership it is not testing.
     use crate::platform::CHILD_FIXTURE_LOCK;
@@ -1419,6 +1487,7 @@ mod tests {
                 screen_delta: false,
                 delta_state: None,
                 overlay: None,
+                overlay_until: None,
             },
         );
         let request = Request {
@@ -1501,6 +1570,7 @@ mod tests {
             screen_delta: false,
             delta_state: None,
             overlay: None,
+            overlay_until: None,
         };
         let request = Request {
             id: "request".into(),
@@ -2387,55 +2457,147 @@ mod tests {
         }
     }
 
+    struct FakeOverlay(Rc<RefCell<Vec<String>>>);
+    impl OverlayRenderer for FakeOverlay {
+        fn render(&mut self, command: &OverlayCommand) -> Result<()> {
+            if command.action_id == "fail" {
+                return Err(error("helper_exit", "gone"));
+            }
+            self.0.borrow_mut().push(command.action_id.clone());
+            Ok(())
+        }
+    }
+
     #[test]
-    fn guide_mode_refuses_act_and_non_guide_refuses_overlay() {
-        let (mut sessions, act_req) = fixture();
-        sessions.get_mut("session").unwrap().mode = SessionMode::Guide;
+    fn guide_mode_blocks_mutating_ops_and_renders_click_through_overlays() {
+        let (mut sessions, mut act_req) = fixture();
+        let shown = Rc::new(RefCell::new(Vec::new()));
+        let session = sessions.get_mut("session").unwrap();
+        session.mode = SessionMode::Guide;
+        session.overlay = Some(Box::new(FakeOverlay(shown.clone())));
+
+        // Mutating ops must be rejected at the broker boundary in guide mode.
+        for op in ["act", "human_act", "approve", "focus"] {
+            act_req.op = op.into();
+            let err = dispatch_without_helper(&act_req, &mut sessions).unwrap_err();
+            assert_eq!(
+                err.code, "mode_violation",
+                "expected {op} rejected with mode_violation"
+            );
+        }
+
+        // Attach with mode=guide and focus=true must be rejected so focus is never stolen.
+        let bad_attach = Request {
+            id: "attach-guide-focus".into(),
+            op: "attach".into(),
+            session_id: None,
+            run_id: Some("run-guide".into()),
+            epoch: None,
+            payload: json!({"pid": 42, "focus": true, "mode": "guide", "read_only_targets": []}),
+        };
         assert_eq!(
-            dispatch_without_helper(&act_req, &mut sessions)
-                .unwrap_err()
-                .code,
-            "mode_violation"
-        );
-        let mut human_act = act_req.clone();
-        human_act.op = "human_act".into();
-        sessions.get_mut("session").unwrap().paused = true;
-        assert_eq!(
-            dispatch_without_helper(&human_act, &mut sessions)
+            dispatch_without_helper(&bad_attach, &mut sessions)
                 .unwrap_err()
                 .code,
             "mode_violation"
         );
 
-        // Clearing an overlay with no active overlay process succeeds cleanly in guide mode.
-        let clear_req = Request {
-            id: "overlay-clear".into(),
+        // Non-mutating overlay commands (highlight, pointer, callout, clear) succeed with
+        // click_through=true and focus_preserved=true, and never claim input ownership.
+        let highlight = Request {
+            id: "ov-highlight".into(),
             op: "overlay".into(),
             session_id: Some("session".into()),
             run_id: Some("run".into()),
             epoch: Some(1),
-            payload: json!({"clear": true}),
+            payload: json!({
+                "action_id": "guide:1",
+                "observation_id": "observed",
+                "verb": "highlight",
+                "bounds": {"x": 10.0, "y": 10.0, "width": 50.0, "height": 20.0},
+                "label": "Member ID"
+            }),
         };
-        let cleared = dispatch_without_helper(&clear_req, &mut sessions)
+        assert!(!owns_input(&highlight));
+        let resp = dispatch_without_helper(&highlight, &mut sessions)
             .unwrap()
             .unwrap();
-        assert_eq!(cleared["cleared"], true);
+        assert_eq!(resp["rendered"], true);
+        assert_eq!(resp["click_through"], true);
+        assert_eq!(resp["focus_preserved"], true);
+        assert_eq!(*shown.borrow(), ["guide:1"]);
+        assert!(sessions["session"].overlay.is_some());
 
-        // Non-guide modes reject overlay requests.
+        let clear = Request {
+            id: "ov-clear".into(),
+            op: "overlay".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "action_id": "guide:2",
+                "verb": "clear"
+            }),
+        };
+        let resp = dispatch_without_helper(&clear, &mut sessions)
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp["verb"], "clear");
+        assert!(sessions["session"].overlay.is_none());
+
+        // Clearing with nothing on screen succeeds, and only guide sessions may ask.
+        assert!(dispatch_without_helper(&clear, &mut sessions).is_ok());
         for mode in [
             SessionMode::Drive,
             SessionMode::DryRun,
             SessionMode::Background,
         ] {
-            let (mut sessions, _) = fixture();
             sessions.get_mut("session").unwrap().mode = mode;
             assert_eq!(
-                dispatch_without_helper(&clear_req, &mut sessions)
+                dispatch_without_helper(&clear, &mut sessions)
                     .unwrap_err()
                     .code,
                 "mode_violation"
             );
         }
+    }
+
+    #[test]
+    fn overlay_expires_after_its_duration_and_a_failure_takes_it_down() {
+        let (mut sessions, _) = fixture();
+        let shown = Rc::new(RefCell::new(Vec::new()));
+        let command = |id: &str, duration_ms| OverlayCommand {
+            action_id: id.into(),
+            observation_id: None,
+            verb: OverlayVerb::Highlight,
+            bounds: Some(Bounds {
+                x: 1.0,
+                y: 1.0,
+                width: 5.0,
+                height: 5.0,
+            }),
+            x: None,
+            y: None,
+            label: None,
+            color: None,
+            duration_ms,
+        };
+        let session = sessions.get_mut("session").unwrap();
+        let start = || Ok(Box::new(FakeOverlay(shown.clone())) as Box<dyn OverlayRenderer>);
+        show_overlay(session, &command("stays", Some(60_000)), start).unwrap();
+        expire_overlays(&mut sessions);
+        assert!(sessions["session"].overlay.is_some());
+        let session = sessions.get_mut("session").unwrap();
+        show_overlay(session, &command("brief", Some(1)), start).unwrap();
+        thread::sleep(Duration::from_millis(5));
+        expire_overlays(&mut sessions);
+        assert!(sessions["session"].overlay.is_none());
+
+        let session = sessions.get_mut("session").unwrap();
+        show_overlay(session, &command("again", None), start).unwrap();
+        assert!(show_overlay(session, &command("fail", None), start).is_err());
+        assert!(session.overlay.is_none());
+        assert_eq!(*shown.borrow(), ["stays", "brief", "again"]);
     }
 
     #[test]
