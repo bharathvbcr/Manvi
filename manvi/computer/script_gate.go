@@ -43,8 +43,9 @@ var hardInjectionDenyRules = sync.OnceValue(func() []hardDenyPattern {
 		{
 			rule:   "script.injection.destructive_rm",
 			reason: "destructive recursive delete on root or home is denied",
-			// The first two do not match a bare "/": no word boundary follows it.
-			pattern: regexp.MustCompile(`(?i)\brm\b[^;&|\n]*\s(-[a-z]*r|--recursive\b)[^;&|\n]*\s["']?(/|~|\$HOME|\$\{HOME\})["']?/?\*?(\s|[;&|]|$)|\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(/|~|\$HOME)\b|\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+(/|~|\$HOME)\b`),
+			// The first form takes the options in any order and names only the root or
+			// home itself. The second is rm -rf on any absolute path.
+			pattern: regexp.MustCompile(`(?i)\brm\b[^;&|\n]*\s(-[a-z]*r|--recursive\b)[^;&|\n]*\s["']?(/|~|\$HOME|\$\{HOME\})["']?/?\*?(\s|[;&|]|$)|\brm\s+-[a-z]*(r[a-z]*f|f[a-z]*r)[a-z]*\s+["']?(/|(~|\$HOME)\b)`),
 		},
 		{
 			rule:    "script.injection.privilege_escalation",
@@ -62,9 +63,11 @@ var hardInjectionDenyRules = sync.OnceValue(func() []hardDenyPattern {
 			pattern: regexp.MustCompile(`(?i)(^|[/\\\s"'])(\.local|\.devcouncil|\.ssh|\.aws|\.gnupg|\.kube|\.netrc|\.git-credentials|\.env|id_rsa|id_ed25519|authorized_keys|/etc/shadow|/etc/sudoers)(/|\\|\s|"|'|$)`),
 		},
 		{
-			rule:    "script.injection.destructive_disk",
-			reason:  "formatting or writing a raw disk is denied",
-			pattern: regexp.MustCompile(`(?i)(^|[;&|\s])(\S*/)?(mkfs(\.\w+)?|dd\s+(\S+\s+)*(if|of)=)`),
+			rule:   "script.injection.destructive_disk",
+			reason: "formatting or writing a raw disk is denied",
+			// Anything but a word may come before the name: the command can be a quoted
+			// argument of a shell, as in sh -c 'dd if=...'.
+			pattern: regexp.MustCompile(`(?i)(^|[^\w.-])(mkfs(\.\w+)?|dd\s+(\S+\s+)*(if|of)=)`),
 		},
 		{
 			rule:    "script.injection.eval_exec",

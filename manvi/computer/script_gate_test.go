@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
 func TestCheckScriptPreDispatchBlocksInjectionsAndSensitivePaths(t *testing.T) {
@@ -155,5 +157,38 @@ func TestOwnedActionClonesScriptFields(t *testing.T) {
 	orig.Argv[0], *orig.Script, *orig.Interpreter, *orig.WorkingDir, *orig.Origin, timeout = "x", "x", "x", "x", "x", 9
 	if owned.Argv[0] != "echo" || *owned.Script != "a" || *owned.Interpreter != "b" || *owned.WorkingDir != "c" || *owned.Origin != "d" || *owned.TimeoutMS != 5 {
 		t.Fatalf("shared with the caller: %+v", owned)
+	}
+}
+
+// The command a shell is told to run is a quoted argument. Approval must not be
+// all that stands between it and a disk, and a host that lists "sh *" as
+// read-only would not even ask.
+func TestDestructiveCommandsInAQuotedArgumentAreDenied(t *testing.T) {
+	gate := NewSafetyGate(SafetyGateConfig{UnattendedChange: true, ReadOnlyCommands: []string{"sh *", "rm *", "echo *"}})
+	for _, tc := range []struct {
+		argv []string
+		rule string
+	}{
+		{[]string{"sh", "-c", "dd if=/dev/zero of=/dev/sda"}, "script.injection.destructive_disk"},
+		{[]string{"sh", "-c", "(dd bs=1M of=/dev/sda)"}, "script.injection.destructive_disk"},
+		{[]string{"sh", "-c", "mkfs.ext4 /dev/sda"}, "script.injection.destructive_disk"},
+		{[]string{"sh", "-c", "/sbin/mkfs.ext4 /dev/sda"}, "script.injection.destructive_disk"},
+		{[]string{"rm", "-rf", "/.hidden"}, "script.injection.destructive_rm"},
+		{[]string{"rm", "-fr", "/etc/a b"}, "script.injection.destructive_rm"},
+		{[]string{"rm", "-rf", "build/out"}, ""},
+		{[]string{"echo", "add if=x"}, ""},
+	} {
+		line := workflow.ShellLine(tc.argv)
+		want := SafetyDeny
+		if tc.rule == "" {
+			want = SafetyAllow
+			if tc.argv[0] == "rm" {
+				want = SafetyConfirm
+			}
+		}
+		r := gate.Evaluate(workflow.Step{Kind: "run_command", Effect: "read"}, tc.argv[0], line)
+		if r.Decision != want || (tc.rule != "" && r.Rule != tc.rule) {
+			t.Errorf("%s: %s %s, want %s %s", line, r.Decision, r.Rule, want, tc.rule)
+		}
 	}
 }
