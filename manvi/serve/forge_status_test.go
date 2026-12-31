@@ -154,6 +154,98 @@ func TestReadCachedForgeStatus(t *testing.T) {
 			t.Fatalf("want missing file unavailable, got %+v", st)
 		}
 	})
+
+	t.Run("zero heavy slots with open light slots unavailable", func(t *testing.T) {
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "elevated",
+				"slots_in_force": map[string]int{"heavy": 0, "light": 2},
+				"queue":          []any{},
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if st.Available || !strings.Contains(st.Reason, "0 heavy slots") {
+			t.Fatalf("want unavailable when heavy=0 light=2, got %+v", st)
+		}
+	})
+
+	t.Run("heavy queue ETA exceeding default cap unavailable", func(t *testing.T) {
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "clear",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 2},
+				"class_eta_sec":  map[string]float64{"heavy": 900, "light": 0},
+				"queue":          []any{map[string]any{"id": "q1"}},
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if st.Available || !strings.Contains(st.Reason, "ETA") {
+			t.Fatalf("want unavailable when heavy queue ETA exceeds cap, got %+v", st)
+		}
+	})
+
+	t.Run("heavy queue ETA respects MANVI_FORGE_MAX_WAIT_ETA override", func(t *testing.T) {
+		t.Setenv("MANVI_FORGE_MAX_WAIT_ETA", "60s")
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "clear",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 2},
+				"class_eta_sec":  map[string]float64{"heavy": 90, "light": 0},
+				"queue":          []any{},
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if st.Available || !strings.Contains(st.Reason, "ETA") {
+			t.Fatalf("want unavailable when heavy ETA 90s exceeds 60s override, got %+v", st)
+		}
+	})
+
+	t.Run("low heavy queue ETA admits even when queue length exceeds legacy cap", func(t *testing.T) {
+		queue := make([]any, 8)
+		for i := range queue {
+			queue[i] = map[string]any{"id": "q"}
+		}
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "clear",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 2},
+				"class_eta_sec":  map[string]float64{"heavy": 45, "light": 10},
+				"queue":          queue,
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if !st.Available {
+			t.Fatalf("want available when heavy ETA 45s is within cap despite 8 fast queued jobs, got %+v", st)
+		}
+	})
+
+	t.Run("legacy status without class_eta_sec falls back to queue count cap", func(t *testing.T) {
+		queue := make([]any, 6)
+		for i := range queue {
+			queue[i] = map[string]any{"id": "q"}
+		}
+		p := writeForgeCacheFile(t, t.TempDir(), map[string]any{
+			"fetched_at": now.Add(-1 * time.Second),
+			"status": map[string]any{
+				"updated":        now.Add(-2 * time.Second),
+				"tier":           "clear",
+				"slots_in_force": map[string]int{"heavy": 1, "light": 2},
+				"queue":          queue,
+			},
+		})
+		st := ReadCachedForgeStatus(p, now, 30*time.Second)
+		if st.Available || !strings.Contains(st.Reason, "queue is full") {
+			t.Fatalf("want legacy queue cap refusal when class_eta_sec is omitted, got %+v", st)
+		}
+	})
 }
 
 // healthyForgeCache is a cache ReadCachedForgeStatus accepts at now; each
