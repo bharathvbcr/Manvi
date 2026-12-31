@@ -1,14 +1,11 @@
 package computer
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -34,9 +31,16 @@ type ScriptPolicyConfig struct {
 	AllowedEnvKeys        []string
 	AllowedBrowserOrigins []string
 	AlwaysConfirmBinaries []string
-	UnattendedChange      bool
-	MaxOutputBytes        int
-	TimeoutSeconds        int
+	// UnattendedChange stops the safety gate from asking for a change only
+	// because it is one. The run still does: workflow.Reduce sends every change
+	// effect to a person.
+	UnattendedChange bool
+	MaxOutputBytes   int
+	TimeoutSeconds   int
+	// AcceptHostBuilt lets a step's host_built claim reach the command policy as
+	// HostArgv, which waives some refusals. Set it only for programs the host
+	// wrote itself: an artifact from anywhere else can claim it just as well.
+	AcceptHostBuilt bool
 }
 
 // CommandPolicyRequest mirrors serve.CommandCheckParams so manvi/computer can
@@ -159,29 +163,44 @@ func (sr *ScriptRunner) safetyGate() *SafetyGate {
 	})
 }
 
-// Check evaluates step against script_policy allowlists, policy.check.command,
-// secret scanning, and the four-stage SafetyGate. It never spawns a subprocess.
-func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy PrivacyPolicy) (SafetyDecision, ScriptRecord) {
-	argv, cmdLine, binary := scriptInvocation(step)
-	argvHash := hashStrings(argv)
+// invocation is what a script step runs, and how it is described to a policy.
+type invocation struct {
+	argv []string
+	// line is argv as a shell would have to be told it. The command policy reads
+	// this and never the artifact's own command text, so what is judged is what
+	// runs.
+	line   string
+	binary string
+	// err is why the step does not say one thing.
+	err error
+}
+
+func (sr *ScriptRunner) newRecord(step workflow.Step, inv invocation) ScriptRecord {
 	scriptHash := hashBytes([]byte(step.ScriptText))
 	if step.Kind == "run_command" {
-		scriptHash = hashBytes([]byte(cmdLine))
+		scriptHash = hashBytes([]byte(inv.line))
 	}
-	decisionID := "script-decision:" + hashStrings([]string{step.ID, step.Kind, step.Effect, step.Root, step.Origin, argvHash, scriptHash})[:16]
-
-	rec := ScriptRecord{
-		DecisionID:   decisionID,
+	argvHash := hashStrings(inv.argv)
+	return ScriptRecord{
+		DecisionID:   "script-decision:" + hashStrings([]string{step.ID, step.Kind, step.Effect, step.Root, step.Origin, argvHash, scriptHash})[:16],
 		Kind:         step.Kind,
 		Effect:       step.Effect,
 		Root:         step.Root,
 		Origin:       step.Origin,
 		Language:     step.Language,
-		Binary:       binary,
+		Binary:       inv.binary,
 		ArgvSHA256:   argvHash,
 		ScriptSHA256: scriptHash,
 		EnvKeys:      append([]string(nil), step.EnvKeys...),
 	}
+}
+
+// Check evaluates step against script_policy allowlists, policy.check.command,
+// secret scanning, and the four-stage SafetyGate. It never spawns a subprocess.
+func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy PrivacyPolicy) (SafetyDecision, ScriptRecord) {
+	inv := scriptInvocation(step)
+	argv, cmdLine, binary := inv.argv, inv.line, inv.binary
+	rec := sr.newRecord(step, inv)
 
 	deny := func(rule, severity, stage, reason string) (SafetyDecision, ScriptRecord) {
 		rec.Decision = string(SafetyDeny)
@@ -206,11 +225,17 @@ func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy P
 	secretStatus, secretReason, secretHits := scanScriptSecrets(cmdLine, step.ScriptText)
 	switch step.Kind {
 	case "run_command":
-		if binary == "" || !binaryAllowed(binary, sr.Policy.AllowedBinaries) {
+		if inv.err != nil {
+			return deny("script_policy.command_ambiguous", "hard", "policy_allowlist", inv.err.Error())
+		}
+		if binary == "" || !binaryListed(binary, sr.Policy.AllowedBinaries) {
 			return deny("script_policy.binary_not_allowed", "hard", "policy_allowlist", fmt.Sprintf("binary %q is not in script_policy allowed_binaries", binary))
 		}
 		if len(sr.Policy.AllowedArgvPatterns) > 0 && !argvPatternAllowed(cmdLine, sr.Policy.AllowedArgvPatterns) {
 			return deny("script_policy.argv_not_allowed", "hard", "policy_allowlist", fmt.Sprintf("command %q does not match script_policy allowed_argv_patterns", binary))
+		}
+		if secretStatus != "clean" {
+			return deny("secret_gate.blocked", "hard", "secret_gate", secretReason)
 		}
 		if sr.CommandGate == nil {
 			return deny("policy.command_gate_missing", "hard", "policy_check_command", "policy.check.command gate is not configured")
@@ -225,7 +250,7 @@ func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy P
 			SecretGateReason: secretReason,
 			SecretGateHits:   secretHits,
 		}
-		if step.HostBuilt && len(argv) > 0 {
+		if step.HostBuilt && sr.Policy.AcceptHostBuilt {
 			req.HostArgv = append([]string(nil), argv...)
 		}
 		dec, err := sr.CommandGate.CheckCommand(ctx, req)
@@ -243,7 +268,7 @@ func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy P
 		}
 
 	case "run_applescript":
-		if !binaryAllowed("osascript", sr.Policy.AllowedBinaries) {
+		if !binaryListed("osascript", sr.Policy.AllowedBinaries) {
 			return deny("script_policy.binary_not_allowed", "hard", "policy_allowlist", "osascript is not in script_policy allowed_binaries")
 		}
 		if secretStatus != "clean" {
@@ -273,209 +298,162 @@ func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy P
 	return safety.Decision, rec
 }
 
-// Execute runs an already-approved script step on the host plane with scrubbed
-// environment, bound working directory, timeout, and bounded stdout/stderr.
+// Execute runs a script step the run has admitted, with a scrubbed environment,
+// a bound working directory, a timeout, and bounded stdout and stderr. It asks
+// Check again first and refuses what Check denies, so neither a caller nor a
+// change in between can run a step outside the policy.
+//
+// ScriptRecord.Executed says whether anything ran. On an error it is the
+// difference between a step that did nothing and one that may have done its work.
 func (sr *ScriptRunner) Execute(ctx context.Context, step workflow.Step, privacy PrivacyPolicy) (ScriptRecord, error) {
-	argv, cmdLine, binary := scriptInvocation(step)
-	argvHash := hashStrings(argv)
-	scriptHash := hashBytes([]byte(step.ScriptText))
-	if step.Kind == "run_command" {
-		scriptHash = hashBytes([]byte(cmdLine))
-	}
-	rec := ScriptRecord{
-		Kind:         step.Kind,
-		Effect:       step.Effect,
-		Root:         step.Root,
-		Origin:       step.Origin,
-		Language:     step.Language,
-		Binary:       binary,
-		ArgvSHA256:   argvHash,
-		ScriptSHA256: scriptHash,
-		EnvKeys:      append([]string(nil), step.EnvKeys...),
-		Decision:     string(SafetyAllow),
-	}
-
-	// Re-verify root and env keys right before spawn so no race or caller
-	// bypass can execute outside policy bounds.
-	if !rootAllowed(step.Root, sr.Policy.AllowedRoots) {
-		rec.Decision = string(SafetyDeny)
-		rec.Reason = fmt.Sprintf("working directory %q is outside allowed_roots", step.Root)
+	decision, rec := sr.Check(ctx, step, privacy)
+	if decision != SafetyAllow && decision != SafetyConfirm {
 		return rec, errors.New(rec.Reason)
 	}
-	if err := validateStepEnvKeys(step.EnvKeys, sr.Policy.AllowedEnvKeys); err != nil {
-		rec.Decision = string(SafetyDeny)
-		rec.Reason = err.Error()
-		return rec, err
+	rec.Decision, rec.Reason = string(SafetyAllow), ""
+	refuse := func(err error) (ScriptRecord, error) {
+		rec.Reason = privacy.Scrub(err.Error())
+		return rec, errors.New(rec.Reason)
 	}
 
+	inv := scriptInvocation(step)
 	env := sr.scrubbedEnv(step.EnvKeys)
 	maxBytes := sr.maxOutputBytes()
 	execCtx, cancel := context.WithTimeout(ctx, sr.timeout())
 	defer cancel()
 
 	start := time.Now()
-	var stdout, stderr []byte
-	var stdoutTrunc, stderrTrunc bool
-	var exitCode int
+	var out hostChildResult
 	var runErr error
-
 	switch step.Kind {
 	case "run_command":
-		if len(argv) == 0 {
-			return rec, errors.New("run_command has empty argv")
+		path, err := lookBinary(inv.binary)
+		if err != nil {
+			return refuse(err)
 		}
-		cmd := exec.CommandContext(execCtx, argv[0], argv[1:]...)
-		cmd.Dir = step.Root
-		cmd.Env = env
-		cmd.WaitDelay = 2 * time.Second
-		outBuf := &cappedBuffer{limit: maxBytes}
-		errBuf := &cappedBuffer{limit: maxBytes}
-		cmd.Stdout = outBuf
-		cmd.Stderr = errBuf
-		runErr = cmd.Run()
-		stdout, stdoutTrunc = outBuf.Bytes(), outBuf.truncated
-		stderr, stderrTrunc = errBuf.Bytes(), errBuf.truncated
-		exitCode = exitCodeFromErr(runErr)
+		out, runErr = hostChild{path: path, name: inv.argv[0], args: inv.argv[1:], dir: step.Root, env: env, stdoutLimit: maxBytes, stderrLimit: maxBytes}.run(execCtx)
 
 	case "run_applescript":
-		lang := step.Language
-		if lang == "" {
-			lang = "applescript"
-		}
+		lang := scriptLanguage(step)
 		if sr.AppleScriptExec != nil {
-			stdout, stderr, exitCode, runErr = sr.AppleScriptExec(execCtx, lang, step.ScriptText, step.Root, env, maxBytes)
-		} else {
-			if runtime.GOOS != "darwin" {
-				return rec, errors.New("osascript is only available on macOS")
-			}
-			args := []string{}
-			if lang == "jxa" || lang == "javascript" {
-				args = append(args, "-l", "JavaScript")
-			}
-			args = append(args, "-e", step.ScriptText)
-			cmd := exec.CommandContext(execCtx, "osascript", args...)
-			cmd.Dir = step.Root
-			cmd.Env = env
-			cmd.WaitDelay = 2 * time.Second
-			outBuf := &cappedBuffer{limit: maxBytes}
-			errBuf := &cappedBuffer{limit: maxBytes}
-			cmd.Stdout = outBuf
-			cmd.Stderr = errBuf
-			runErr = cmd.Run()
-			stdout, stdoutTrunc = outBuf.Bytes(), outBuf.truncated
-			stderr, stderrTrunc = errBuf.Bytes(), errBuf.truncated
-			exitCode = exitCodeFromErr(runErr)
+			out.started = true
+			out.stdout, out.stderr, out.exitCode, runErr = sr.AppleScriptExec(execCtx, lang, step.ScriptText, step.Root, env, maxBytes)
+			break
 		}
+		if runtime.GOOS != "darwin" {
+			return refuse(errors.New("osascript is only available on macOS"))
+		}
+		path, err := lookBinary("osascript")
+		if err != nil {
+			return refuse(err)
+		}
+		args := []string{}
+		if lang != "applescript" {
+			args = append(args, "-l", "JavaScript")
+		}
+		args = append(args, "-e", step.ScriptText)
+		out, runErr = hostChild{path: path, name: "osascript", args: args, dir: step.Root, env: env, stdoutLimit: maxBytes, stderrLimit: maxBytes}.run(execCtx)
 
 	case "run_browser_script":
 		if sr.BrowserScriptExec == nil {
-			return rec, errors.New("browser script executor is not configured")
+			return refuse(errors.New("browser script executor is not configured"))
 		}
-		stdout, stderr, exitCode, runErr = sr.BrowserScriptExec(execCtx, step.Origin, step.ScriptText, step.Root, maxBytes)
+		out.started = true
+		out.stdout, out.stderr, out.exitCode, runErr = sr.BrowserScriptExec(execCtx, step.Origin, step.ScriptText, step.Root, maxBytes)
 	default:
-		return rec, fmt.Errorf("unsupported script step kind %q", step.Kind)
+		return refuse(fmt.Errorf("unsupported script step kind %q", step.Kind))
 	}
 
-	if len(stdout) > maxBytes {
-		stdout = stdout[:maxBytes]
-		stdoutTrunc = true
-	}
-	if len(stderr) > maxBytes {
-		stderr = stderr[:maxBytes]
-		stderrTrunc = true
-	}
-	scrubbedOut := privacy.Scrub(string(stdout))
-	scrubbedErr := privacy.Scrub(string(stderr))
-
-	rec.Executed = true
-	rec.ExitCode = exitCode
-	rec.Stdout = scrubbedOut
-	rec.Stderr = scrubbedErr
-	rec.StdoutSHA256 = hashBytes([]byte(scrubbedOut))
-	rec.StderrSHA256 = hashBytes([]byte(scrubbedErr))
-	rec.StdoutTruncated = stdoutTrunc
-	rec.StderrTruncated = stderrTrunc
+	rec.Executed = out.started
+	rec.ExitCode = out.exitCode
+	rec.Stdout, rec.StdoutTruncated = boundedOutput(out.stdout, out.stdoutCut, maxBytes, privacy)
+	rec.Stderr, rec.StderrTruncated = boundedOutput(out.stderr, out.stderrCut, maxBytes, privacy)
+	rec.StdoutSHA256 = hashBytes([]byte(rec.Stdout))
+	rec.StderrSHA256 = hashBytes([]byte(rec.Stderr))
 	rec.DurationMillis = time.Since(start).Milliseconds()
 
 	if runErr != nil {
-		rec.Reason = privacy.Scrub(runErr.Error())
-		return rec, runErr
+		return refuse(runErr)
 	}
-	if exitCode != 0 {
-		rec.Reason = fmt.Sprintf("script exited with status %d", exitCode)
-		return rec, errors.New(rec.Reason)
+	if out.exitCode != 0 {
+		return refuse(fmt.Errorf("script exited with status %d", out.exitCode))
 	}
 	return rec, nil
 }
 
-// scrubbedEnv builds an explicit allowlisted environment slice (never nil)
-// containing ONLY keys permitted by script_policy (and requested by the step if
-// stepEnvKeys is non-empty), excluding every childenv.Withheld() secret.
-func (sr *ScriptRunner) scrubbedEnv(stepEnvKeys []string) []string {
-	withheld := map[string]bool{}
-	for _, k := range childenv.Withheld() {
-		withheld[childenv.Key(k)] = true
+// boundedOutput is what may be recorded of a stream: at most limit bytes of it,
+// with every watched secret gone, one that the limit cut through included.
+func boundedOutput(raw []byte, cut bool, limit int, privacy PrivacyPolicy) (string, bool) {
+	if len(raw) > limit {
+		raw, cut = raw[:limit], true
 	}
-	keys := sr.Policy.AllowedEnvKeys
-	if len(stepEnvKeys) > 0 {
-		allowed := map[string]bool{}
-		for _, k := range sr.Policy.AllowedEnvKeys {
-			allowed[childenv.Key(k)] = true
-		}
-		filtered := make([]string, 0, len(stepEnvKeys))
-		for _, k := range stepEnvKeys {
-			if allowed[childenv.Key(k)] {
-				filtered = append(filtered, k)
-			}
-		}
-		keys = filtered
+	if cut {
+		return privacy.scrubCut(string(raw)), true
 	}
-	env := make([]string, 0, len(keys))
-	seen := map[string]bool{}
-	for _, k := range keys {
-		ck := childenv.Key(k)
-		if withheld[ck] || seen[ck] {
-			continue
-		}
-		seen[ck] = true
-		if val, ok := os.LookupEnv(k); ok {
-			env = append(env, k+"="+val)
-		}
-	}
-	return env
+	return privacy.Scrub(string(raw)), false
 }
 
-func scriptInvocation(step workflow.Step) (argv []string, cmdLine, binary string) {
+// scrubbedEnv is the environment a script gets: the names script_policy allows,
+// or those of them the step asked for, and never a withheld credential.
+func (sr *ScriptRunner) scrubbedEnv(stepEnvKeys []string) []string {
+	if len(stepEnvKeys) == 0 {
+		return childenv.Allowlisted(sr.Policy.AllowedEnvKeys)
+	}
+	allowed := map[string]bool{}
+	for _, k := range sr.Policy.AllowedEnvKeys {
+		allowed[childenv.Key(k)] = true
+	}
+	asked := make([]string, 0, len(stepEnvKeys))
+	for _, k := range stepEnvKeys {
+		if allowed[childenv.Key(k)] {
+			asked = append(asked, k)
+		}
+	}
+	return childenv.Allowlisted(asked)
+}
+
+func scriptLanguage(step workflow.Step) string {
+	if step.Language == "" {
+		return "applescript"
+	}
+	return step.Language
+}
+
+func scriptInvocation(step workflow.Step) invocation {
 	switch step.Kind {
 	case "run_command":
-		if len(step.Argv) > 0 {
-			argv = append([]string(nil), step.Argv...)
-			cmdLine = step.Command
-			if strings.TrimSpace(cmdLine) == "" {
-				cmdLine = strings.Join(argv, " ")
-			}
-			binary = argv[0]
-			return argv, cmdLine, binary
-		}
-		cmdLine = strings.TrimSpace(step.Command)
-		argv = strings.Fields(cmdLine)
-		if len(argv) > 0 {
-			binary = argv[0]
-		}
-		return argv, cmdLine, binary
+		return commandInvocation(step)
 	case "run_applescript":
-		lang := step.Language
-		if lang == "" {
-			lang = "applescript"
-		}
-		argv = []string{"osascript", "-l", lang, "-e", step.ScriptText}
-		return argv, "osascript", "osascript"
+		return invocation{argv: []string{"osascript", "-l", scriptLanguage(step), "-e", step.ScriptText}, line: "osascript", binary: "osascript"}
 	case "run_browser_script":
-		argv = []string{"browser_script", step.Origin, step.ScriptText}
-		return argv, "browser_script " + step.Origin, "browser_script"
-	default:
-		return nil, "", ""
+		return invocation{argv: []string{"browser_script", step.Origin, step.ScriptText}, line: "browser_script " + step.Origin, binary: "browser_script"}
 	}
+	return invocation{}
+}
+
+// commandInvocation reads a run_command step. Nothing here starts a shell, so a
+// command line on its own has to be plain words: with a quote, an expansion or an
+// operator in it, it would mean one thing to the person and the policy that read
+// it as shell and another to the program that got its pieces.
+func commandInvocation(step workflow.Step) invocation {
+	text := strings.TrimSpace(step.Command)
+	if len(step.Argv) == 0 {
+		inv := invocation{argv: strings.Fields(text), line: text}
+		if len(inv.argv) == 0 {
+			inv.err = errors.New("run_command has nothing to run")
+			return inv
+		}
+		inv.binary = inv.argv[0]
+		if strings.ContainsAny(text, "'\"\\$`*?[]{}()<>|&;~#!\r\n\x00") {
+			inv.err = errors.New("command uses shell syntax, which no shell will read; give argv instead")
+		}
+		return inv
+	}
+	inv := invocation{argv: append([]string(nil), step.Argv...), line: shellLine(step.Argv), binary: step.Argv[0]}
+	if text != "" && text != inv.line && text != strings.Join(step.Argv, " ") {
+		inv.err = errors.New("command does not say what argv runs")
+	}
+	return inv
 }
 
 func rootAllowed(root string, allowedRoots []string) bool {
@@ -502,22 +480,6 @@ func rootAllowed(root string, allowedRoots []string) bool {
 		}
 		rel, err := filepath.Rel(cleanAllowed, cleanRoot)
 		if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
-			return true
-		}
-	}
-	return false
-}
-
-func binaryAllowed(binary string, allowedBinaries []string) bool {
-	if binary == "" || strings.Contains(binary, "..") {
-		return false
-	}
-	base := filepath.Base(binary)
-	for _, a := range allowedBinaries {
-		if a == "" || a == "*" || a == "**" {
-			continue
-		}
-		if a == binary || (!strings.Contains(a, "/") && a == base) {
 			return true
 		}
 	}
@@ -608,42 +570,6 @@ func scanScriptSecrets(cmdLine, script string) (status, reason string, hits int)
 		return "blocked", fmt.Sprintf("script payload contains %d embedded credential marker(s)", hits), hits
 	}
 	return "clean", "", 0
-}
-
-type cappedBuffer struct {
-	buf       bytes.Buffer
-	limit     int
-	truncated bool
-}
-
-func (c *cappedBuffer) Write(p []byte) (int, error) {
-	remaining := c.limit - c.buf.Len()
-	if remaining <= 0 {
-		c.truncated = true
-		return len(p), nil
-	}
-	if len(p) > remaining {
-		_, _ = c.buf.Write(p[:remaining])
-		c.truncated = true
-		return len(p), nil
-	}
-	_, _ = c.buf.Write(p)
-	return len(p), nil
-}
-
-func (c *cappedBuffer) Bytes() []byte {
-	return c.buf.Bytes()
-}
-
-func exitCodeFromErr(err error) int {
-	if err == nil {
-		return 0
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return exitErr.ExitCode()
-	}
-	return 1
 }
 
 func hashBytes(b []byte) string {

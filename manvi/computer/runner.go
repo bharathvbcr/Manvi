@@ -100,6 +100,9 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 	if opts.Program == nil {
 		return nil, errors.New("program required")
 	}
+	if tiers := opts.Program.TierNames(); len(tiers) > 0 && len(opts.Program.Capability().Steps) == 0 {
+		return nil, fmt.Errorf("program has only execution tiers (%s); choose one with SelectTier", strings.Join(tiers, ", "))
+	}
 	if opts.Desktop == nil && opts.Program.HasUISteps() {
 		return nil, errors.New("program and desktop required")
 	}
@@ -120,6 +123,7 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 		if opts.Session.Epoch == 0 {
 			opts.Session.Epoch = 1
 		}
+		opts.Desktop = headlessDesktop{}
 	}
 	initial, err := workflow.NewState(opts.Program, opts.Session.RunID, opts.Session.ID, opts.Session.Epoch)
 	if err != nil {
@@ -431,7 +435,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 		if cancelWork != nil {
 			cancelWork()
 		}
-		if (executionErr != nil || s.Phase != workflow.Completed) && opts.Desktop != nil {
+		if (executionErr != nil || s.Phase != workflow.Completed) && !isHeadless(opts.Desktop) {
 			fenceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			updated, fenceErr := opts.Desktop.Control(fenceCtx, session, "pause")
 			cancel()
@@ -565,7 +569,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			}
 		}
 		pending = true
-		inputPending = command.Kind == "act" || (command.Kind == "run_script" && command.Step.Effect == "change")
+		inputPending = command.Kind == "act" || command.Kind == "run_script"
 		if inputPending || command.Refocus {
 			// An act outdates every earlier capture; a refocus activates the window
 			// before it captures. Either way the next frame is the first one taken
@@ -573,7 +577,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			keeper.screenChanged()
 		}
 		retained := keeper.kept
-		workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
+		workCtx, cancel := context.WithTimeout(ctx, workTimeout(opts, command))
 		cancelWork = cancel
 		capturedSession := session
 		outputs := ownedState(s).Outputs
@@ -761,8 +765,6 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			}
 			if s.Phase != workflow.Paused {
 				publish()
-			} else if opts.Desktop == nil {
-				publish()
 			} else {
 				fenceCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 				updated, fenceErr := opts.Desktop.Control(fenceCtx, session, "pause")
@@ -840,6 +842,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					r.setController(ControllerHuman)
 				}
 			case "resume", "handback", "refresh", "focus":
+				if control.Kind == "refresh" && isHeadless(opts.Desktop) {
+					if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: "this run has no desktop to refresh"}); err != nil {
+						executionErr = err
+					}
+					continue
+				}
 				if control.Kind == "focus" {
 					if _, ok := opts.Desktop.(Focuser); !ok {
 						if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: "desktop does not support focus"}); err != nil {
@@ -861,6 +869,25 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 						}
 						continue
 					}
+				}
+				if isHeadless(opts.Desktop) {
+					// Nothing to capture first: the step starts over at its own gate.
+					updated, err := opts.Desktop.Resume(ctx, session, "")
+					if err != nil {
+						executionErr = err
+						continue
+					}
+					session = updated
+					commands, err := apply(workflow.Event{Kind: "resume", NextEpoch: updated.Epoch})
+					if err != nil {
+						executionErr = err
+						continue
+					}
+					r.finishIntervention(InterventionReturned)
+					for _, cmd := range commands {
+						launch(cmd)
+					}
+					continue
 				}
 				pending = true
 				workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
@@ -895,6 +922,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			case "human_act", "assisted_action":
 				if s.Phase != workflow.Paused || pending {
 					if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: "human action requires idle paused run"}); err != nil {
+						executionErr = err
+					}
+					continue
+				}
+				if isHeadless(opts.Desktop) {
+					if err := record(Record{Kind: "control_refused", Epoch: s.Epoch, Reason: "this run has no desktop to act on"}); err != nil {
 						executionErr = err
 					}
 					continue
@@ -1419,12 +1452,31 @@ func performRunScript(ctx context.Context, opts RunOptions, session Session, com
 	}
 	rec, err := opts.ScriptRunner.Execute(ctx, command.Step, opts.Privacy)
 	if recordErr := opts.OnRecord(Record{Kind: "script_result", Stage: "run_script", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Script: &rec, Reason: rec.Reason}); recordErr != nil {
+		// The journal is what failed, not the script. A run that cannot write
+		// down what it did must not report that it did nothing.
+		if rec.Executed {
+			r.receipt = &Receipt{ActionID: command.ActionID, Delivery: "unknown"}
+		}
 		r.err = recordErr
 		return r
 	}
 	if err != nil {
-		r.event = workflow.Event{Kind: "script_failed", ActionID: command.ActionID, FailureCode: string(workflow.FailureScriptFailed), Reason: rec.Reason}
+		if rec.Decision == string(SafetyDeny) {
+			r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: rec.Reason}
+			return r
+		}
+		r.event = workflow.Event{Kind: "script_failed", ActionID: command.ActionID, Delivery: failedDelivery(command.Step, rec.Executed), FailureCode: string(workflow.FailureScriptFailed), Reason: rec.Reason}
 		return r
+	}
+	value := workflow.Value{}
+	if command.Step.Output != "" {
+		if rec.StdoutTruncated {
+			r.event = workflow.Event{Kind: "script_failed", ActionID: command.ActionID, Delivery: failedDelivery(command.Step, true), FailureCode: string(workflow.FailureScriptFailed), Reason: "script output exceeds the size limit, so the step's output would be a part of it"}
+			return r
+		}
+		// The final line ending belongs to the program's printing, not to the
+		// value it printed; a shell's $(...) drops it for the same reason.
+		value = workflow.Value{Type: "string", Text: strings.TrimRight(rec.Stdout, "\r\n")}
 	}
 	r.event = workflow.Event{
 		Kind:     "script_completed",
@@ -1433,7 +1485,7 @@ func performRunScript(ctx context.Context, opts RunOptions, session Session, com
 		Observation: workflow.Observation{
 			ID:       command.ActionID + ":result",
 			Complete: true,
-			Value:    workflow.Value{Type: "string", Text: rec.Stdout},
+			Value:    value,
 		},
 	}
 	return r

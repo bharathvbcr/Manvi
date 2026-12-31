@@ -151,6 +151,26 @@ func (g *SafetyGate) Evaluate(step workflow.Step, binary string, commandLine str
 	}
 }
 
+// appleScriptEscapes are the ways out of a script into a program, or into code
+// that is not in the step. They are matched in the text with its white space made
+// single and again with none, which is how JavaScript spells them.
+//
+// This is a list of names and not a sandbox: it stops a script that asks for one
+// plainly. What a script may touch is bounded by osascript being on
+// allowed_binaries at all and by the person who reviewed it.
+var appleScriptEscapes = []string{
+	"do shell script", "doshellscript",
+	"do script", "doscript",
+	"run script", "runscript", "load script", "loadscript",
+	"use framework", "objc.import", "nstask", "nsapplescript", "osascript",
+}
+
+// appleScriptWords is lower with each run of white space made one space, and a
+// line continuation counted as white space.
+func appleScriptWords(lower string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(lower, "\u00ac", " ")), " ")
+}
+
 func stage1HardDeny(step workflow.Step, binary, commandLine string) (string, string, bool) {
 	payload := commandLine
 	if step.Kind == "run_applescript" || step.Kind == "run_browser_script" {
@@ -207,8 +227,12 @@ func stage1HardDeny(step workflow.Step, binary, commandLine string) (string, str
 
 	case "run_applescript":
 		lower := strings.ToLower(step.ScriptText)
-		if strings.Contains(lower, "do shell script") {
-			return "safety.hard.applescript_shell_escape", "AppleScript 'do shell script' shell escape is forbidden; use run_command instead", true
+		for _, form := range []string{appleScriptWords(lower), strings.Join(strings.Fields(lower), "")} {
+			for _, escape := range appleScriptEscapes {
+				if strings.Contains(form, escape) {
+					return "safety.hard.applescript_shell_escape", fmt.Sprintf("AppleScript %q can run a program or code this gate did not read; use run_command instead", escape), true
+				}
+			}
 		}
 		if strings.Contains(lower, "find-generic-password") || strings.Contains(lower, "find-internet-password") {
 			return "safety.hard.keychain_access", "keychain secret extraction via AppleScript is forbidden", true
@@ -247,7 +271,12 @@ func (g *SafetyGate) stage2AlwaysConfirm(step workflow.Step, binary, commandLine
 			}
 		}
 	case "run_applescript":
-		lower := strings.ToLower(step.ScriptText)
+		if scriptLanguage(step) != "applescript" {
+			// JavaScript can spell any name at run time, so a list of names to
+			// refuse says little about what one of these does.
+			return "safety.confirm.jxa", "JavaScript for Automation requires explicit human confirmation", true
+		}
+		lower := appleScriptWords(strings.ToLower(step.ScriptText))
 		for _, pat := range []string{"keystroke", "click ", "set value", "delete ", "quit"} {
 			if strings.Contains(lower, pat) {
 				return "safety.confirm.applescript_mutation", fmt.Sprintf("AppleScript action %q requires explicit human confirmation", strings.TrimSpace(pat)), true

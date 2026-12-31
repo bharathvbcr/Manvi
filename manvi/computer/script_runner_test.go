@@ -124,6 +124,7 @@ func TestScriptRunnerAllowlistedCommandScrubsEnvAndBoundsOutput(t *testing.T) {
 		AllowedEnvKeys:      []string{"PATH", "JARVIS_ALLOWED_VAR"},
 		MaxOutputBytes:      4096,
 		TimeoutSeconds:      5,
+		AcceptHostBuilt:     true,
 	}, stubCommandGate{fn: func(_ context.Context, req CommandPolicyRequest) (CommandPolicyDecision, error) {
 		capturedReq = req
 		return CommandPolicyDecision{Action: "allow"}, nil
