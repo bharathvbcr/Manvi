@@ -364,15 +364,22 @@ func (r *Run) Send(ctx context.Context, control Control) error {
 	case err := <-reply:
 		return err
 	case <-ctx.Done():
-		return ctx.Err()
+		return settled(reply, ctx.Err())
 	case <-r.done:
-		// The control may be what ended the run: its answer is sent first.
-		select {
-		case err := <-reply:
-			return err
-		default:
-			return ErrRunEnded
-		}
+		return settled(reply, ErrRunEnded)
+	}
+}
+
+// settled is the answer the run already gave, or other when it gave none. An
+// admitted control can itself end the run or cancel the caller's context, and
+// its answer is sent before either, so the answer wins: a caller told an
+// admitted control was not would send it again.
+func settled(reply <-chan error, other error) error {
+	select {
+	case err := <-reply:
+		return err
+	default:
+		return other
 	}
 }
 func (r *Run) Snapshot() workflow.State {
