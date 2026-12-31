@@ -447,7 +447,7 @@ func (d *semanticBrokerDesktop) ObserveMode(ctx context.Context, s Session, mode
 	d.mu2.Lock()
 	d.modes = append(d.modes, mode)
 	d.mu2.Unlock()
-	o, err := d.brokerDesktop.Observe(ctx, s)
+	o, err := d.Observe(ctx, s)
 	if err != nil {
 		return o, err
 	}
