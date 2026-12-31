@@ -412,6 +412,8 @@ test("verify.sh parses its arguments under the bash macOS ships", { skip: !exist
 const WORKFLOW_FILE = readFileSync(path.join(ROOT, ".github/workflows/verify.yml"), "utf8");
 // Comments explain the pins; only what a runner executes is checked.
 const WORKFLOW = WORKFLOW_FILE.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+const NIGHTLY_WORKFLOW_FILE = readFileSync(path.join(ROOT, ".github/workflows/nightly-verify.yml"), "utf8");
+const NIGHTLY_WORKFLOW = NIGHTLY_WORKFLOW_FILE.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
 const RELEASE_WORKFLOW_FILE = readFileSync(path.join(ROOT, ".github/workflows/release.yml"), "utf8");
 const RELEASE_WORKFLOW = RELEASE_WORKFLOW_FILE.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
 const VERSIONS = Object.fromEntries(
@@ -422,17 +424,19 @@ const VERSIONS = Object.fromEntries(
 );
 
 test("the workflow installs no tool from a floating reference", () => {
-  assert.doesNotMatch(WORKFLOW, /@latest\b/);
-  assert.doesNotMatch(WORKFLOW, /toolchain install stable|default stable/);
-  assert.doesNotMatch(RELEASE_WORKFLOW, /@latest\b/);
-  assert.doesNotMatch(RELEASE_WORKFLOW, /toolchain install stable|default stable/);
-  for (const tool of ["golangci-lint", "govulncheck", "nilaway"]) {
-    for (const m of WORKFLOW.matchAll(new RegExp(`go install [^\\n]*${tool}@(\\S+)`, "g"))) {
-      assert.match(m[1], /^"?\$[A-Z_]+_VERSION"?$/, `${tool} must install the pinned version: ${m[0]}`);
-    }
+  for (const wf of [WORKFLOW, NIGHTLY_WORKFLOW, RELEASE_WORKFLOW]) {
+    assert.doesNotMatch(wf, /@latest\b/);
+    assert.doesNotMatch(wf, /toolchain install stable|default stable/);
   }
-  for (const m of WORKFLOW.matchAll(/cargo install cargo-audit[^\n]*/g)) {
-    assert.match(m[0], /--version "\$CARGO_AUDIT_VERSION"/, m[0]);
+  for (const wf of [WORKFLOW, NIGHTLY_WORKFLOW]) {
+    for (const tool of ["golangci-lint", "govulncheck", "nilaway"]) {
+      for (const m of wf.matchAll(new RegExp(`go install [^\\n]*${tool}@(\\S+)`, "g"))) {
+        assert.match(m[1], /^"?\$[A-Z_]+_VERSION"?$/, `${tool} must install the pinned version: ${m[0]}`);
+      }
+    }
+    for (const m of wf.matchAll(/cargo install cargo-audit[^\n]*/g)) {
+      assert.match(m[0], /--version "\$CARGO_AUDIT_VERSION"/, m[0]);
+    }
   }
 });
 
@@ -440,8 +444,8 @@ test("the job that runs the bench leg installs ruff at the pinned version", () =
   // verify.sh's Python lint is a step of the bench leg and reports "ruff is not
   // installed" without it; check-verify-log.sh rejects that as a provisioning
   // failure, so a bench leg without ruff cannot pass. No other leg runs ruff, so
-  // the one install is gated to the leg that does, and the deep jobs, which run
-  // the go-test and checks legs, install none.
+  // the one install is gated to the leg that does, and the nightly jobs, which
+  // run race shards and checks --fuzz, install none.
   assert.equal([...WORKFLOW.matchAll(/pipx install "ruff==\$RUFF_VERSION"/g)].length, 1);
   assert.match(WORKFLOW, /name: Python lint tool\n\s+if: matrix\.leg == 'bench'/);
   assert.doesNotMatch(WORKFLOW, /ruff(==|@)(?!\$RUFF_VERSION)/, "ruff must be installed from the pin, not a literal or a float");
@@ -467,17 +471,23 @@ test("every job that runs the checks leg starts the pinned local model server be
   // verify.sh's local provider gate makes its one real tool-calling round trip
   // only when a local server answers; with none it reports NOT COVERED, and that
   // gap is no longer excused (it is not in verify-expected-gaps.json). So the
-  // server must be up before verify.sh in every job whose matrix runs checks,
-  // and it is pinned, by version and digest, like every other tool CI installs.
-  const jobs = WORKFLOW.slice(WORKFLOW.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
-  const checksJobs = jobs.filter((j) => /leg: checks|leg: \[[^\]]*\bchecks\b/.test(j));
-  assert.deepEqual(checksJobs.map((j) => j.split(":")[0]).sort(), ["deep", "gate"]);
-  for (const job of checksJobs) {
+  // server must be up before verify.sh in every job that runs checks (gate in
+  // verify.yml, fuzz in nightly-verify.yml), and it is pinned, by version and
+  // digest, like every other tool CI installs.
+  const splitJobs = (wf) =>
+    wf.slice(wf.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
+  const verifyChecksJobs = splitJobs(WORKFLOW).filter((j) => /leg: checks|leg: \[[^\]]*\bchecks\b/.test(j));
+  const nightlyChecksJobs = splitJobs(NIGHTLY_WORKFLOW).filter((j) => /--leg checks\b/.test(j));
+  assert.deepEqual(verifyChecksJobs.map((j) => j.split(":")[0]).sort(), ["gate"]);
+  assert.deepEqual(nightlyChecksJobs.map((j) => j.split(":")[0]).sort(), ["fuzz"]);
+  for (const job of [...verifyChecksJobs, ...nightlyChecksJobs]) {
     const start = job.indexOf('bash scripts/local-model-server.sh start "$HOME/.cache/manvi-local-model"');
     const verify = job.search(/run: \.\/verify\.sh --leg/);
     assert.ok(start > 0, `${job.split(":")[0]} must start the local model server`);
     assert.ok(verify > start, `${job.split(":")[0]} must start the server before verify.sh`);
-    assert.match(job.slice(job.lastIndexOf("- name:", start), start), /if: matrix\.leg == 'checks'/);
+    if (job.startsWith("gate:")) {
+      assert.match(job.slice(job.lastIndexOf("- name:", start), start), /if: matrix\.leg == 'checks'/);
+    }
     // The repository config names a model this server does not serve; the
     // job has to name the one it does, or the gate refuses to probe.
     assert.match(job.slice(start, verify), /echo "MANVI_LLM_LOCAL_MODEL=\$LOCAL_PROBE_MODEL_ALIAS" >> "\$GITHUB_ENV"/);
@@ -498,7 +508,7 @@ test("every job that runs the checks leg starts the pinned local model server be
   assert.match(LOCAL.LOCAL_PROBE_MODEL_ALIAS ?? "", /^[a-z0-9.-]+$/);
 });
 
-test("the pinned values are real versions, and node and rust match verify.yml and release.yml", () => {
+test("the pinned values are real versions, and node and rust match verify.yml, nightly-verify.yml and release.yml", () => {
   assert.match(VERSIONS.GOLANGCI_LINT_VERSION, /^v\d+\.\d+\.\d+$/);
   assert.match(VERSIONS.GOVULNCHECK_VERSION, /^v\d+\.\d+\.\d+$/);
   assert.match(VERSIONS.NILAWAY_VERSION, /^v\d+\.\d+\.\d+-\d{14}-[0-9a-f]{12}$|^v\d+\.\d+\.\d+$/);
@@ -507,6 +517,9 @@ test("the pinned values are real versions, and node and rust match verify.yml an
   const nodes = [...WORKFLOW.matchAll(/node-version: (\S+)/g)].map((m) => m[1]);
   assert.ok(nodes.length >= 2);
   for (const n of nodes) assert.equal(n, VERSIONS.NODE_VERSION);
+  const nightlyNodes = [...NIGHTLY_WORKFLOW.matchAll(/node-version: (\S+)/g)].map((m) => m[1]);
+  assert.ok(nightlyNodes.length >= 2, "nightly-verify.yml must pin node-version in race and fuzz jobs");
+  for (const n of nightlyNodes) assert.equal(n, VERSIONS.NODE_VERSION, "nightly-verify.yml node-version must match tool-versions.env");
   const releaseNodes = [...RELEASE_WORKFLOW.matchAll(/node-version:\s*"?([^"\s]+)"?/g)].map((m) => m[1]);
   assert.ok(releaseNodes.length >= 2, "release.yml must pin node-version in build and publish jobs");
   for (const n of releaseNodes) assert.equal(n, VERSIONS.NODE_VERSION, "release.yml node-version must match tool-versions.env");
@@ -515,10 +528,19 @@ test("the pinned values are real versions, and node and rust match verify.yml an
 });
 
 test("every job that runs verify.sh runs the log guards, and the long jobs are bounded", () => {
-  const jobs = WORKFLOW.slice(WORKFLOW.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
-  const names = jobs.map((j) => j.split(":")[0]);
-  assert.deepEqual(names.sort(), ["consumer-compat", "deep", "devcouncil-main-compat", "gate", "source-parity", "windows"]);
-  for (const job of jobs) {
+  const splitJobs = (wf) =>
+    wf.slice(wf.indexOf("\njobs:\n")).split(/^  (?=[a-z-]+:\n)/m).filter((j) => /^[a-z-]+:\n/.test(j));
+  const verifyJobs = splitJobs(WORKFLOW);
+  assert.deepEqual(verifyJobs.map((j) => j.split(":")[0]).sort(), ["devcouncil-main-compat", "gate", "route", "source-parity", "windows"]);
+  assert.doesNotMatch(WORKFLOW, /^\s*schedule:/m, "schedule trigger belongs in nightly-verify.yml, not verify.yml");
+
+  const nightlyJobs = splitJobs(NIGHTLY_WORKFLOW);
+  assert.deepEqual(nightlyJobs.map((j) => j.split(":")[0]).sort(), ["consumer-compat", "fuzz", "race"]);
+  assert.match(NIGHTLY_WORKFLOW, /^\s*schedule:/m, "nightly-verify.yml must have a schedule trigger");
+  assert.match(NIGHTLY_WORKFLOW, /^\s*workflow_dispatch:/m, "nightly-verify.yml must allow workflow_dispatch");
+  assert.match(NIGHTLY_WORKFLOW, /^permissions:\n  contents: read$/m, "nightly-verify.yml must preserve workflow-level permissions: contents: read");
+
+  for (const job of [...verifyJobs, ...nightlyJobs]) {
     const name = job.split(":")[0];
     if (/\.\/verify\.sh/.test(job)) {
       assert.match(job, /tee verify\.log/, `${name} keeps no log`);
@@ -528,24 +550,90 @@ test("every job that runs verify.sh runs the log guards, and the long jobs are b
   }
 });
 
-test("every job hands its leg to verify.sh and to the guard, and a deep job runs the leg that owns its mode", () => {
+test("every job hands its leg to verify.sh and to the guard, and nightly fuzz uses fetch-depth: 0", () => {
   // The gate runs one leg per job. If the matrix leg reached verify.sh but not the
   // guard, the guard would judge a leg's log against the whole script's entries.
   assert.match(WORKFLOW, /\.\/verify\.sh --leg \$\{\{ matrix\.leg \}\} 2>&1/);
   assert.match(WORKFLOW, /check-verify-log\.sh verify\.log \$\{\{ matrix\.os \}\} default \$\{\{ matrix\.leg \}\}/);
-  assert.match(WORKFLOW, /\.\/verify\.sh --leg \$\{\{ matrix\.leg \}\} --\$\{\{ matrix\.mode \}\}/);
-  assert.match(WORKFLOW, /check-verify-log\.sh verify\.log ubuntu-latest \$\{\{ matrix\.mode \}\} \$\{\{ matrix\.leg \}\}/);
-  // verify.sh refuses --race outside go-test and --fuzz outside checks, so a
-  // wrong pairing would fail at run time; this fails it here, in review.
-  const owner = { race: "go-test", fuzz: "checks" };
-  const deep = WORKFLOW.slice(WORKFLOW.indexOf("\n  deep:\n"));
-  const pairs = [...deep.matchAll(/- mode: (\w+)\n\s+leg: ([a-z-]+)/g)].map((m) => [m[1], m[2]]);
-  assert.deepEqual(pairs.map(([mode]) => mode).sort(), ["fuzz", "race"], "a deep mode lost its job");
-  for (const [mode, leg] of pairs) assert.equal(leg, owner[mode], `--${mode} is a step of ${owner[mode]}, not ${leg}`);
+  assert.match(NIGHTLY_WORKFLOW, /\.\/verify\.sh --leg checks --fuzz 2>&1/);
+  assert.match(NIGHTLY_WORKFLOW, /check-verify-log\.sh verify\.log ubuntu-latest fuzz checks/);
+
+  // The fuzz job runs scripts/check-release.mjs (via the checks leg), which
+  // checks hosttelemetry commit ancestry and degrades to NOT COVERED on a
+  // shallow checkout.
+  const fuzzJob = NIGHTLY_WORKFLOW.slice(NIGHTLY_WORKFLOW.indexOf("\n  fuzz:\n"), NIGHTLY_WORKFLOW.indexOf("\n  consumer-compat:\n"));
+  assert.match(fuzzJob, /actions\/checkout@[\s\S]*?fetch-depth: 0/, "fuzz job must set fetch-depth: 0 on actions/checkout");
+});
+
+test("go-race-shard.sh partitions every manvi/ package into exactly one shard and matches nightly-verify.yml", () => {
+  const shardScript = path.join(HERE, "go-race-shard.sh");
+  const listRun = spawnSync("bash", [shardScript, "--list-shards"], { encoding: "utf8" });
+  assert.equal(listRun.status, 0, listRun.stderr);
+  const shards = listRun.stdout.split("\n").filter(Boolean);
+  assert.ok(shards.length >= 4, `expected at least 4 race shards, got ${shards.join(", ")}`);
+
+  // The nightly-verify.yml race matrix must match go-race-shard.sh --list-shards.
+  const raceMatrix = /^\s+shard: \[([^\]]+)\]$/m.exec(NIGHTLY_WORKFLOW);
+  assert.ok(raceMatrix, "nightly-verify.yml race job names no shard matrix");
+  assert.deepEqual(
+    raceMatrix[1].split(",").map((s) => s.trim()),
+    shards,
+    "nightly-verify.yml race shard matrix and scripts/go-race-shard.sh --list-shards differ",
+  );
+  assert.match(NIGHTLY_WORKFLOW, /bash scripts\/go-race-shard\.sh "\$\{\{ matrix\.shard \}\}"/);
+  assert.match(NIGHTLY_WORKFLOW, /node scripts\/go-test-report\.mjs report/);
+
+  // Build the real package list from manvi/ directories that contain .go files
+  // so this test runs offline without needing sibling checkouts.
+  const findRun = spawnSync("find", [path.join(ROOT, "manvi"), "-name", "*.go"], { encoding: "utf8" });
+  assert.equal(findRun.status, 0, findRun.stderr);
+  const allPkgs = [
+    ...new Set(
+      findRun.stdout
+        .split("\n")
+        .filter(Boolean)
+        .map((f) => "github.com/bharathvbcr/Manvi/" + path.relative(ROOT, path.dirname(f)).split(path.sep).join("/")),
+    ),
+  ].sort();
+  assert.ok(allPkgs.length > 20, `expected >20 packages in manvi/, got ${allPkgs.length}`);
+
+  const dir = mkdtempSync(path.join(tmpdir(), "race-shards-"));
+  const pkgFile = path.join(dir, "pkgs.txt");
+  writeFileSync(pkgFile, `${allPkgs.join("\n")}\n`);
+
+  const seen = new Map();
+  for (const shard of shards) {
+    const r = spawnSync("bash", [shardScript, "--list-packages", shard], {
+      encoding: "utf8",
+      env: { ...process.env, MANVI_RACE_PACKAGES_FILE: pkgFile },
+    });
+    assert.equal(r.status, 0, `${shard}: ${r.stderr}`);
+    const pkgs = r.stdout.split("\n").filter(Boolean);
+    assert.ok(pkgs.length > 0, `shard ${shard} is empty`);
+    for (const p of pkgs) {
+      assert.equal(seen.has(p), false, `package ${p} assigned to both ${seen.get(p)} and ${shard}`);
+      seen.set(p, shard);
+    }
+  }
+  assert.deepEqual([...seen.keys()].sort(), allPkgs, "union of race shards must equal every Go package in manvi/");
+
+  // Fail closed when an explicitly named package disappears or a shard name is unknown.
+  const missingFile = path.join(dir, "missing.txt");
+  writeFileSync(missingFile, `${allPkgs.filter((p) => !p.endsWith("/devcouncil")).join("\n")}\n`);
+  const missing = spawnSync("bash", [shardScript, "--list-packages", "devcouncil"], {
+    encoding: "utf8",
+    env: { ...process.env, MANVI_RACE_PACKAGES_FILE: missingFile },
+  });
+  assert.notEqual(missing.status, 0, "missing explicit package must fail closed");
+  const unknown = spawnSync("bash", [shardScript, "--list-packages", "nonexistent"], {
+    encoding: "utf8",
+    env: { ...process.env, MANVI_RACE_PACKAGES_FILE: pkgFile },
+  });
+  assert.equal(unknown.status, 2, "unknown shard must exit 2");
 });
 
 test("the deep jobs are guarded with their own mode, and an unlisted gap there fails", () => {
-  assert.match(WORKFLOW, /check-verify-log\.sh verify\.log ubuntu-latest \$\{\{ matrix\.mode \}\}/);
+  assert.match(NIGHTLY_WORKFLOW, /check-verify-log\.sh verify\.log ubuntu-latest fuzz checks/);
   const expected = JSON.parse(readFileSync(path.join(HERE, "verify-expected-gaps.json"), "utf8"));
   const fuzzLog = [
     "\x1b[33mPASS\x1b[0m with gates that did not run:",
@@ -1028,3 +1116,183 @@ test("footprint and benchmark gate step lives in the checks leg and keeps ALL_LE
   );
 });
 
+// ---------------------------------------------------------------- pre-commit & AGENTS.md
+
+test(".pre-commit-config.yaml is valid YAML, uses repo: local (or SHA-pinned repos), excludes bench fixtures, and references existing scripts", () => {
+  const cfgPath = path.join(ROOT, ".pre-commit-config.yaml");
+  assert.ok(existsSync(cfgPath), ".pre-commit-config.yaml must exist at repo root");
+  const raw = readFileSync(cfgPath, "utf8");
+  const nonComments = raw
+    .split("\n")
+    .filter((l) => !/^\s*#/.test(l))
+    .join("\n");
+
+  // Validate YAML syntax via the hygiene script itself.
+  const yamlCheck = spawnSync("python3", [path.join(HERE, "pre-commit-hygiene.py"), "yaml", cfgPath], {
+    encoding: "utf8",
+  });
+  assert.equal(yamlCheck.status, 0, `.pre-commit-config.yaml failed YAML validation:\n${yamlCheck.stderr}`);
+
+  // Every repo entry must be `local`, or if external, pinned by a 40-char commit SHA.
+  const repoLines = [...nonComments.matchAll(/^\s*-\s*repo:\s*(\S+)/gm)].map((m) => m[1]);
+  assert.ok(repoLines.length >= 1, ".pre-commit-config.yaml must declare at least one repo");
+  assert.ok(repoLines.includes("local"), ".pre-commit-config.yaml must include a repo: local section");
+  for (const repo of repoLines) {
+    if (repo === "local") continue;
+    const block = nonComments.slice(nonComments.indexOf(`repo: ${repo}`));
+    const rev = /^\s*rev:\s*["']?([^"'\s#]+)["']?/m.exec(block)?.[1] ?? "";
+    assert.match(rev, /^[0-9a-f]{40}$/, `external pre-commit repo ${repo} must be pinned to a 40-char commit SHA, got '${rev}'`);
+  }
+
+  // Global exclusion must protect bench/tasks/ and bench/results/.
+  assert.match(nonComments, /^exclude:\s*.*bench\/tasks\/.*bench\/results\//m, "must exclude bench/tasks/ and bench/results/");
+
+  // Required hook IDs across Go, Rust, Python, docs/contracts, and hygiene.
+  const hookIds = [...nonComments.matchAll(/^\s*-\s*id:\s*([a-z0-9-]+)\s*$/gm)].map((m) => m[1]);
+  const expectedIds = [
+    "go-fmt",
+    "golangci-lint",
+    "rust-fmt-crates",
+    "rust-fmt-native",
+    "ruff-check",
+    "check-stack-docs",
+    "check-parity-matrix",
+    "check-benchmark-docs",
+    "check-contracts",
+    "check-merge-conflict",
+    "check-json",
+    "check-yaml",
+    "trailing-whitespace",
+  ];
+  for (const id of expectedIds) {
+    assert.ok(hookIds.includes(id), `.pre-commit-config.yaml is missing required hook '${id}'`);
+  }
+
+  // Every scripts/... path referenced in entry lines must exist on disk.
+  const entries = [...nonComments.matchAll(/^\s*entry:\s*(.+)$/gm)].map((m) => m[1].trim());
+  assert.equal(entries.length, hookIds.length, "every hook must declare an entry");
+  const pkg = JSON.parse(readFileSync(path.join(ROOT, "package.json"), "utf8"));
+  for (const entry of entries) {
+    for (const m of entry.matchAll(/\b(scripts\/[A-Za-z0-9_./-]+)/g)) {
+      assert.ok(existsSync(path.join(ROOT, m[1])), `pre-commit entry references missing file: ${m[1]}`);
+    }
+    const npmRun = /\bnpm run ([A-Za-z0-9:_-]+)/.exec(entry);
+    if (npmRun) {
+      assert.ok(
+        Object.prototype.hasOwnProperty.call(pkg.scripts ?? {}, npmRun[1]),
+        `pre-commit entry references unknown package.json script: ${npmRun[1]}`,
+      );
+    }
+  }
+});
+
+test("pre-commit-hygiene.py fails closed on conflict markers, invalid JSON/YAML, and trailing whitespace", () => {
+  const hygiene = path.join(HERE, "pre-commit-hygiene.py");
+  const dir = mkdtempSync(path.join(tmpdir(), "pre-commit-hygiene-"));
+
+  const cleanGo = path.join(dir, "clean.go");
+  writeFileSync(cleanGo, 'package p\nvar s = "answer \u2028 ok"\n');
+  assert.equal(spawnSync("python3", [hygiene, "trailing-whitespace", cleanGo], { encoding: "utf8" }).status, 0);
+  assert.equal(spawnSync("python3", [hygiene, "merge-conflict", cleanGo], { encoding: "utf8" }).status, 0);
+
+  const conflictFile = path.join(dir, "conflict.txt");
+  writeFileSync(conflictFile, "a\n<<<<<<< HEAD\nb\n=======\nc\n>>>>>>> branch\n");
+  const mc = spawnSync("python3", [hygiene, "merge-conflict", conflictFile], { encoding: "utf8" });
+  assert.equal(mc.status, 1);
+  assert.match(mc.stderr, /merge conflict marker/);
+
+  const badJson = path.join(dir, "bad.json");
+  writeFileSync(badJson, '{"a": 1,}\n');
+  const bj = spawnSync("python3", [hygiene, "json", badJson], { encoding: "utf8" });
+  assert.equal(bj.status, 1);
+  assert.match(bj.stderr, /invalid JSON/);
+
+  const badYaml = path.join(dir, "bad.yaml");
+  writeFileSync(badYaml, "repos:\n\t- repo: local\n");
+  const by = spawnSync("python3", [hygiene, "yaml", badYaml], { encoding: "utf8" });
+  assert.equal(by.status, 1);
+
+  const wsFile = path.join(dir, "ws.go");
+  writeFileSync(wsFile, "package p   \n");
+  const tw = spawnSync("python3", [hygiene, "trailing-whitespace", wsFile], { encoding: "utf8" });
+  assert.equal(tw.status, 1);
+  assert.match(tw.stderr, /trailing whitespace/);
+});
+
+test("pre-commit-run.sh fails closed when gofmt finds unformatted files or a pinned tool is missing", () => {
+  const runner = path.join(HERE, "pre-commit-run.sh");
+  const dir = mkdtempSync(path.join(tmpdir(), "pre-commit-run-"));
+  const badGo = path.join(dir, "bad.go");
+  writeFileSync(badGo, "package p\nfunc f(){}\n");
+
+  const fmtRun = spawnSync("bash", [runner, "go-fmt", badGo], { encoding: "utf8" });
+  assert.equal(fmtRun.status, 1, "go-fmt must fail closed on unformatted Go files");
+  assert.match(fmtRun.stderr, /gofmt required/);
+
+  // With an empty PATH containing only standard utilities (no golangci-lint), it must fail closed with the pinned version.
+  const emptyBin = mkdtempSync(path.join(tmpdir(), "pre-commit-emptybin-"));
+  const missingLint = spawnSync("/bin/bash", [runner, "golangci-lint"], {
+    encoding: "utf8",
+    env: { PATH: emptyBin, HOME: process.env.HOME ?? tmpdir() },
+  });
+  assert.equal(missingLint.status, 1, "golangci-lint hook must fail closed when binary is absent");
+  assert.match(missingLint.stderr, new RegExp(VERSIONS.GOLANGCI_LINT_VERSION.replace(/\./g, "\\.")));
+});
+
+test("root AGENTS.md documents verify.sh legs, sibling setup, check scripts, and pre-commit", () => {
+  const agentsPath = path.join(ROOT, "AGENTS.md");
+  assert.ok(existsSync(agentsPath), "AGENTS.md must exist at repo root");
+  const body = readFileSync(agentsPath, "utf8");
+  for (const leg of LEGS) {
+    assert.match(body, new RegExp(`--leg ${leg}`), `AGENTS.md must document ./verify.sh --leg ${leg}`);
+  }
+  for (const required of [
+    "./verify.sh",
+    "scripts/fetch-modules.sh",
+    "pre-commit install",
+    "pre-commit run --all-files",
+    "node scripts/gen-docs.mjs --check",
+    "npm run check:parity-matrix",
+    "npm run check:benchmark-docs",
+    "npm run check:contracts",
+    "scripts/tool-versions.env",
+  ]) {
+    assert.ok(body.includes(required), `AGENTS.md must document '${required}'`);
+  }
+});
+
+
+
+test("the local model server gives each request slot the whole LOCAL_PROBE_CTX", { skip: process.platform === "win32" }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "local-server-"));
+  const cache = path.join(dir, "cache");
+  const env = Object.fromEntries([...readFileSync(path.join(HERE, "local-model.env"), "utf8").matchAll(/^([A-Z0-9_]+)=(.*)$/gm)].map((m) => [m[1], m[2]]));
+  // Stand-ins for the downloads, so that only the server's arguments are real.
+  const stub = (name, body) => {
+    writeFileSync(path.join(dir, name), `#!/bin/bash\n${body}\n`);
+    chmodSync(path.join(dir, name), 0o755);
+  };
+  stub("uname", 'if [[ "$1" == -s ]]; then echo Linux; else echo x86_64; fi');
+  stub("curl", 'while (($#)); do if [[ "$1" == -o ]]; then : >"$2"; fi; shift; done');
+  stub("sha256sum", `case "$1" in *.tar.gz.part) echo ${env.LLAMA_CPP_SHA256_UBUNTU_X64} ;; *) echo ${env.LOCAL_PROBE_MODEL_SHA256} ;; esac`);
+  stub("tar", 'while [[ "$1" != -C ]]; do shift; done; cp "$SERVER_STUB" "$2/llama-server"');
+  stub("server", 'printf "%s\\n" "$@" >"$ARGS_FILE.part"; mv "$ARGS_FILE.part" "$ARGS_FILE"; exec sleep 30');
+  const args = path.join(dir, "args");
+  const run = (action, extra = {}) =>
+    spawnSync("bash", [path.join(HERE, "local-model-server.sh"), action, cache], {
+      encoding: "utf8",
+      timeout: 60_000,
+      env: { PATH: `${dir}:${process.env.PATH}`, HOME: dir, SERVER_STUB: path.join(dir, "server"), ARGS_FILE: args, ...extra },
+    });
+  try {
+    const started = run("start", { LOCAL_PROBE_CTX: "8192", LOCAL_PROBE_SLOTS: "3" });
+    assert.equal(started.status, 0, started.stderr);
+    for (let i = 0; i < 500 && !existsSync(args); i++) spawnSync("sleep", ["0.01"]);
+    const got = readFileSync(args, "utf8").split("\n");
+    assert.equal(got[got.indexOf("-np") + 1], "3");
+    assert.equal(got[got.indexOf("-c") + 1], String(8192 * 3));
+    assert.equal(run("start", { LOCAL_PROBE_SLOTS: "0" }).status, 2);
+  } finally {
+    run("stop");
+  }
+});

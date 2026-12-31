@@ -496,6 +496,7 @@ type Registry struct {
 	bus                *bus.Bus
 	outputCapEnabled   bool
 	claimVerifier      *ClaimVerifier
+	derived            bool
 	// scrub removes watched credentials from every result text. Nil means no
 	// scrubbing, which is what a registry built without a composition root
 	// gets — tests, mostly.
@@ -1727,7 +1728,7 @@ func (r *Registry) Subset(keep func(Tool) bool) *Registry {
 		onActivationChange: r.onActivationChange,
 		bus:                r.bus,
 		outputCapEnabled:   r.outputCapEnabled,
-		claimVerifier:      r.claimVerifier,
+		derived:            true,
 		scrub:              r.scrub,
 	}
 	for name, t := range r.tools {
@@ -1780,7 +1781,7 @@ func (r *Registry) CloneEmpty() *Registry {
 		groupLastUsed:    make(map[string]int),
 		bus:              r.bus,
 		outputCapEnabled: r.outputCapEnabled,
-		claimVerifier:    r.claimVerifier,
+		derived:          true,
 		scrub:            r.scrub,
 	}
 }
@@ -1991,7 +1992,12 @@ func (r *Registry) run(ctx context.Context, call Call, override Handler) (result
 		return cancelledBeforeRun("admission", err)
 	}
 
-	pre, err := r.preExecute(ctx, call)
+	// Route claim verification bus events to this registry's verifier (or an
+	// explicit nil binding for unattached derived child registries) without
+	// mutating the ctx passed to tool handlers.
+	busCtx := r.claimVerifyContext(ctx)
+
+	pre, err := r.preExecute(busCtx, call)
 	if err != nil {
 		return Errorf("tool pipeline: %v", err)
 	}
@@ -2030,7 +2036,7 @@ func (r *Registry) run(ctx context.Context, call Call, override Handler) (result
 		result = execResult
 	}
 
-	post, panicked, err := r.postExecute(ctx, call, result)
+	post, panicked, err := r.postExecute(busCtx, call, result)
 	if err != nil {
 		return Errorf("tool pipeline: %v", err)
 	}

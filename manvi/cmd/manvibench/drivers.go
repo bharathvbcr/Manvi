@@ -143,9 +143,11 @@ type EpisodeRequest struct {
 	// DevMapEnabled tells the in-process agent the sandbox carries a DevMap
 	// index (--devmap-mode=on); ExtraDenyPaths are further paths its OS
 	// containment denies (the control arm's host devmap binaries).
-	DevMapEnabled  bool
-	DevMapBin      string
-	ExtraDenyPaths []string
+	DevMapEnabled        bool
+	DevMapBin            string
+	ExtraDenyPaths       []string
+	TaskRouterLiteModel  string
+	TaskRouterHeavyModel string
 	// Gate arms the in-process agent's end-of-turn verification sensor.
 	Gate episodeGate
 }
@@ -306,8 +308,12 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 					// Untitled, it spends a model request on naming the session.
 					args = append(args, "--title", "task")
 				}
+				var cfgForwarded map[string]bool
+				if baseURL != "" {
+					cfgForwarded = map[string]bool{"num_ctx": true}
+				}
 				var parity *ParameterParity
-				args, parity = appendProbedPeerFlags(args, req, caps, nil)
+				args, parity = appendProbedPeerFlags(args, req, caps, cfgForwarded)
 				return append(args, "--", prompt), parity
 			},
 			BuildEnv: func(req EpisodeRequest) []string {
@@ -531,6 +537,7 @@ func ResolveDriver(name string, cfg DriverFactoryConfig) (HarnessDriver, error) 
 						"temperature": true,
 						"top_p":       true,
 						"seed":        true,
+						"num_ctx":     true,
 					}
 				}
 				var parity *ParameterParity
@@ -608,10 +615,15 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	subMeter := &SubAgentMeter{}
 	subRunner := newMeteredSubAgentRunner(subMeter, req.SubAgentOverride)
 
+	devMapBin := ""
+	if req.DevMapEnabled {
+		devMapBin = req.DevMapBin
+	}
+
 	pipeline, err := harnessrun.BuildPipeline(ctx, harnessrun.PipelineConfig{
 		Flags:                    req.Flags,
 		Root:                     req.SandboxDir,
-		DevMapBin:                taskRouterDevMapBin(req),
+		DevMapBin:                devMapBin,
 		GrepBin:                  companionBinary(dcgrep.BinaryEnv, "dcgrep"),
 		VerifierBin:              companionBinary("MANVI_VERIFY_BINARY", "dcverify"),
 		ExecContainment:          containmentMode,
@@ -628,6 +640,14 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 		return DriverOutcome{}, err
 	}
 	defer pipeline.Close()
+
+	codeMapConfigured := pipeline.Native.CodeMapConfigured()
+	if req.DevMapEnabled && !codeMapConfigured {
+		return DriverOutcome{}, fmt.Errorf("manvibench: devmap enabled (--devmap-mode=on) but code map is not configured (devmap_bin=%q)", req.DevMapBin)
+	}
+	if !req.DevMapEnabled && codeMapConfigured {
+		return DriverOutcome{}, fmt.Errorf("manvibench: devmap disabled (--devmap-mode=off) but code map is unexpectedly configured")
+	}
 
 	epCtx, cancel := context.WithTimeout(ctx, req.Timeout)
 	defer cancel()
@@ -708,7 +728,7 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 			model:           env.Model,
 			effort:          env.Effort,
 			effortCeiling:   env.EffortCeiling,
-			tiers:           taskRouterTierProfile(env.Provider, env.Model),
+			tiers:           taskRouterTierProfile(env.Provider, env.Model, req.TaskRouterLiteModel, req.TaskRouterHeavyModel),
 			coreToolsOnly:   coreOnly,
 			assertInvariant: harnessrun.AssertInvariant(req.Flags),
 			systemPrompt:    systemPrompt,
@@ -764,8 +784,17 @@ func (d *ManviInProcessDriver) RunEpisode(ctx context.Context, req EpisodeReques
 	finished := loopErr == nil && !outcome.TruncatedBySteps && !outcome.FinalTruncated && !outcome.FinalEmpty
 	exitCode := 0
 	if loopErr != nil {
-		stopReason = "loop_error"
-		exitCode = 1
+		switch {
+		case errors.Is(epCtx.Err(), context.DeadlineExceeded) || errors.Is(loopErr, context.DeadlineExceeded):
+			stopReason = "timeout"
+			exitCode = 124
+		case errors.Is(epCtx.Err(), context.Canceled):
+			stopReason = "canceled"
+			exitCode = 130
+		default:
+			stopReason = "loop_error"
+			exitCode = 1
+		}
 		errSamples = append(errSamples, env.Scrubber.Clean(loopErr.Error()))
 	} else if outcome.TruncatedBySteps {
 		stopReason = "max_steps"
@@ -890,7 +919,9 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 		env = mergeNonCredentialEnv(env, manviCLIFlagEnv(req))
 	}
 	res := runSubprocessWithEnv(ctx, bin, args, req.SandboxDir, req.Timeout, env)
+	pending := 0
 	if proxy != nil {
+		pending = proxy.CutOffRequests(res.exited)
 		_ = proxy.Close() //nolint:contextcheck // the proxy is shut down after the episode, whose context may have ended
 	}
 	out := newMissingDriverOutcome()
@@ -905,10 +936,16 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 	}
 	// Parse optional NDJSON metrics emitted by `manvi run --json`.
 	parseManviJSONEvents(res.stdout, &out)
-	if !res.timedOut && (res.exitCode == 10 || res.exitCode == 11) {
-		// The turn ended by itself; the code reports the check of its changes.
+	if !res.timedOut && res.exitCode == 10 {
+		// Exit 10 reports a completed turn whose post-turn check failed.
 		out.Finished = true
 		out.StopReason = "end_turn"
+	} else if !res.timedOut && res.exitCode == 11 {
+		// Preserve exit 11 (errVerifyNotRun) distinctly so verification gaps
+		// are never silently masked as normal end_turn completions.
+		out.ExitCode = 11
+		out.Finished = false
+		out.StopReason = "verify_not_run"
 	}
 	if proxy != nil {
 		parity := &ParameterParity{Forwarded: []string{"base_url", "json_output"}}
@@ -921,12 +958,18 @@ func (d *ManviCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Dr
 		if req.TopP != nil {
 			parity.Forwarded = append(parity.Forwarded, "top_p")
 		}
+		if req.NumCtx > 0 {
+			parity.Forwarded = append(parity.Forwarded, "num_ctx")
+		}
 		if req.MaxSteps > 0 {
 			parity.Unsupported = []string{"max_steps"}
 		}
+		slices.Sort(parity.Forwarded)
+		slices.Sort(parity.Unsupported)
 		out.ParameterParity = parity
 	}
 	proxy.MergeInto(&out)
+	markCutOff(&out, pending)
 	return out, nil
 }
 
@@ -1292,6 +1335,9 @@ func claudeDriverOptions(bin, absSandbox string, req EpisodeRequest) (codingagen
 	if req.Seed != nil {
 		parity.Unsupported = append(parity.Unsupported, "seed")
 	}
+	if req.NumCtx > 0 {
+		parity.Unsupported = append(parity.Unsupported, "num_ctx")
+	}
 	slices.Sort(parity.Forwarded)
 	slices.Sort(parity.Unsupported)
 	return opts, parity
@@ -1452,6 +1498,9 @@ func codexDriverOptions(bin, absSandbox string, req EpisodeRequest) (codingagent
 	if req.Seed != nil {
 		parity.Unsupported = append(parity.Unsupported, "seed")
 	}
+	if req.NumCtx > 0 {
+		parity.Unsupported = append(parity.Unsupported, "num_ctx")
+	}
 	slices.Sort(parity.Forwarded)
 	slices.Sort(parity.Unsupported)
 	return opts, parity
@@ -1535,12 +1584,17 @@ func (d *CodexDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (Drive
 		return out, nil
 	}
 
-	out, err := drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, sess.Close)
+	pending := 0
+	out, err := drainManagedSession(epCtx, started, req.Model, sess.Effective, sess.Next, sess.Respond, func() (codingagent.Exit, error) {
+		pending = proxy.InFlight()
+		return sess.Close()
+	})
 	out.ParameterParity = parity
 	if err != nil {
 		return out, err
 	}
 	proxy.MergeInto(&out)
+	markCutOff(&out, pending)
 	return out, nil
 }
 
@@ -1843,7 +1897,9 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		}
 	}
 	res := runSubprocessWithEnv(ctx, bin, args, proxyReq.SandboxDir, proxyReq.Timeout, env)
+	pending := 0
 	if proxy != nil {
+		pending = proxy.CutOffRequests(res.exited)
 		_ = proxy.Close() //nolint:contextcheck // shutting down must outlive the episode's own context
 	}
 	out := newMissingDriverOutcome()
@@ -1863,6 +1919,7 @@ func (d *GenericCLIDriver) RunEpisode(ctx context.Context, req EpisodeRequest) (
 		}
 	}
 	proxy.MergeInto(&out)
+	markCutOff(&out, pending)
 	if proxy != nil && !res.timedOut && proxy.Snapshot().Steps == 0 {
 		// It quit without one model call, typically over a flag or config key this
 		// version rejects, and some exit 0: nothing about the task was measured.
@@ -1954,6 +2011,16 @@ func appendProbedPeerFlags(args []string, req EpisodeRequest, caps ProbedCapabil
 			parity.Forwarded = append(parity.Forwarded, "seed")
 		} else {
 			parity.Unsupported = append(parity.Unsupported, "seed")
+		}
+	}
+	if req.NumCtx > 0 {
+		if flag, ok := caps.Flag("num_ctx"); ok {
+			args = append(args, flag, strconv.Itoa(req.NumCtx))
+			parity.Forwarded = append(parity.Forwarded, "num_ctx")
+		} else if configForwarded["num_ctx"] {
+			parity.Forwarded = append(parity.Forwarded, "num_ctx")
+		} else {
+			parity.Unsupported = append(parity.Unsupported, "num_ctx")
 		}
 	}
 	slices.Sort(parity.Forwarded)
@@ -2476,6 +2543,8 @@ type subprocessResult struct {
 	stdout     string
 	stderr     string
 	errMsg     string
+	// exited is when the program ended, before what it left behind was killed.
+	exited time.Time
 }
 
 func runSubprocess(ctx context.Context, bin string, args []string, cwd string, timeout time.Duration) subprocessResult {
@@ -2526,6 +2595,7 @@ func runSubprocessWithEnv(ctx context.Context, bin string, args []string, cwd st
 	<-outDone
 
 	waitErr := cmd.Wait()
+	exited := time.Now()
 	// Always tear down any surviving child processes in the process group.
 	proc.KillGroup(pid)
 
@@ -2534,6 +2604,7 @@ func runSubprocessWithEnv(ctx context.Context, bin string, args []string, cwd st
 		wallS:  wallS,
 		stdout: stdoutBuf.String(),
 		stderr: stderrBuf.String(),
+		exited: exited,
 	}
 
 	if errors.Is(epCtx.Err(), context.DeadlineExceeded) {
@@ -2893,8 +2964,8 @@ func appendErrSample(samples []string, msg string) []string {
 
 func truncateErr(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) > 200 {
-		return s[:200]
+	if len(s) > 1000 {
+		return s[:1000]
 	}
 	return s
 }

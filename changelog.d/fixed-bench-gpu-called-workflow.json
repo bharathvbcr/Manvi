@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "The GPU benchmark workflow runs its jobs when another workflow calls it. They were always skipped, so a release gate that called it passed without running anything."
+}

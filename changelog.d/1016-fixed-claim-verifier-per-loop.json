@@ -1,0 +1,6 @@
+{
+  "kind": "fixed",
+  "consumers": ["cli", "serve"],
+  "summary": "With `MANVI_EXP_CLAIM_VERIFY=1`, each sub-agent has its own claim verifier. A child used to take over its parent's, so the parent's claim report was lost and its receipts were cleared when the child finished.",
+  "pr": 1016
+}

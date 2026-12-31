@@ -63,7 +63,7 @@ const PUBLIC_DOC_ROOT_DIRS = new Set([
 const WALK_SKIP_DIRS = new Set([".git", "node_modules", "target", ".devcouncil"]);
 const TABLE_SEPARATOR_RE = /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/;
 const COMPETITOR_HEADER_RE =
-  /\b(swe-agent|openhands|aider|claude\s*code|oh\s*my\s*pi|pi|kon|autogen|crewai|typical\s+agent\s+harnesses|interactive\s+coding\s+clis|competitor|comparator|other\s+harnesses)\b/i;
+  /\b(swe-agent|openhands|aider|claude\s*code|codex(?:\s+cli)?|opencode|oh\s*my\s*pi|pi|kon|autogen|crewai|typical\s+agent\s+harnesses|interactive\s+coding\s+clis|competitor|comparator|other\s+harnesses)\b/i;
 const MANVI_OR_DIM_HEADER_RE = /^\*{0,2}\s*(?:manvi(?:\s+harness)?|dimension|feature|category|metric)\s*\*{0,2}$/i;
 const PUBLIC_URL_RE = /https?:\/\/\S+/i;
 const INLINE_DATE_RE = /\b\d{4}-\d{2}-\d{2}\b/;
@@ -726,9 +726,19 @@ export function extractRunDiagnostics(run, runDir) {
           }
         }
         if (Array.isArray(h2h.paired_deltas)) {
+          const seenDegenerate = new Set();
           for (const d of h2h.paired_deltas) {
-            if (d && typeof d === "object" && d.verdict === "degenerate" && typeof d.comparator === "string") {
-              diag.degenerateComparators.push(d.comparator);
+            if (!d || typeof d !== "object" || d.verdict !== "degenerate") continue;
+            const rawName =
+              typeof d.harness === "string" && d.harness.trim()
+                ? d.harness
+                : typeof d.comparator === "string"
+                  ? d.comparator
+                  : "";
+            const name = rawName.trim();
+            if (name && !seenDegenerate.has(name)) {
+              seenDegenerate.add(name);
+              diag.degenerateComparators.push(name);
             }
           }
         }

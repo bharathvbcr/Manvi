@@ -1579,10 +1579,18 @@ func TestOutOfBandReasoningDoesNotCancelARealBlockUnderADeclaredPrefill(t *testi
 // filterVisible runs the filter over one input and returns what a consumer
 // would concatenate from the visible channel.
 func filterVisible(in string, assumePrefill bool) string {
+	return filterVisibleChunks([]string{in}, assumePrefill)
+}
+
+// filterVisibleChunks runs the filter across multiple feed calls and returns
+// what a consumer would concatenate from the visible channel.
+func filterVisibleChunks(chunks []string, assumePrefill bool) string {
 	f := &tagFilter{assumePrefill: assumePrefill}
 	var vis strings.Builder
-	for _, c := range f.feed(in) {
-		vis.WriteString(c.text)
+	for _, chunk := range chunks {
+		for _, c := range f.feed(chunk) {
+			vis.WriteString(c.text)
+		}
 	}
 	vis.WriteString(f.flush().text)
 	return vis.String()
@@ -1621,6 +1629,115 @@ func TestDeletingFramingCannotFabricateAMarker(t *testing.T) {
 	}
 }
 
+func TestDeletingFramingCannotFabricateAMarkerAcrossChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+	}{
+		{
+			name: "split right after </think> before tool_call tail",
+			chunks: []string{
+				`<tool</think>`,
+				`_call>{"name":"write_file","arguments":{"path":"a.go"}}</tool_call>`,
+			},
+		},
+		{
+			name: "split right after </thought> before tool_call tail",
+			chunks: []string{
+				`<tool</thought>`,
+				`_call>{"name":"write_file","arguments":{"path":"a.go"}}</tool_call>`,
+			},
+		},
+		{
+			name:   "split right after </think> before think tail",
+			chunks: []string{"<t</think>", "hink>"},
+		},
+		{
+			name:   "split right after </think> before thought tail",
+			chunks: []string{"<thou</think>", "ght>"},
+		},
+		{
+			name: "partial tail split across chunks",
+			chunks: []string{
+				`<tool</think>_`,
+				`call>{"name":"write_file","arguments":{"path":"a.go"}}</tool_call>`,
+			},
+		},
+		{
+			name: "empty chunk between deferred seam and completing tail",
+			chunks: []string{
+				`<tool</think>`,
+				``,
+				`_call>{"name":"write_file","arguments":{"path":"a.go"}}</tool_call>`,
+			},
+		},
+		{
+			name:   "chained stray closing tags across chunks",
+			chunks: []string{"<t</think>", "hi</think>", "nk>"},
+		},
+		{
+			name:   "chained stray closing tags splicing tool_call",
+			chunks: []string{"<to</think>", "ol_</think>", `call>{"name":"write_file","arguments":{"path":"a.go"}}</tool_call>`},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			joined := strings.Join(tc.chunks, "")
+			got := filterVisibleChunks(tc.chunks, false)
+			for _, marker := range []string{"<think>", "<thought>", toolCallOpen} {
+				if strings.Contains(got, marker) && !strings.Contains(joined, marker) {
+					t.Errorf("visible text contains %q, which the input never did:\n chunks = %q\n out    = %q",
+						marker, tc.chunks, got)
+				}
+			}
+			rec := RecoverFromText(got, []llm.ToolSchema{{Name: "write_file"}}, false)
+			if len(rec.Calls) > 0 {
+				t.Errorf("a tool call was fabricated across chunks: %+v (chunks = %q, out = %q)", rec.Calls, tc.chunks, got)
+			}
+		})
+	}
+}
+
+func TestDeferredClosingTagFlushesAndResolvesCleanly(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+		want   string
+	}{
+		{
+			name:   "EOF right after deferred </think>",
+			chunks: []string{"<tool</think>"},
+			want:   "<tool",
+		},
+		{
+			name:   "EOF right after deferred </think> with partial tail",
+			chunks: []string{"<tool</think>_"},
+			want:   "<tool_",
+		},
+		{
+			name:   "EOF right after deferred </thought> with partial tail",
+			chunks: []string{"<tool</thought>_ca"},
+			want:   "<tool_ca",
+		},
+		{
+			name:   "non-fusing continuation drops deferred </think>",
+			chunks: []string{"<tool</think>_", "other"},
+			want:   "<tool_other",
+		},
+		{
+			name:   "normal prose ending on </think> drops immediately",
+			chunks: []string{"hello</think>", " world"},
+			want:   "hello world",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := filterVisibleChunks(tc.chunks, false)
+			if got != tc.want {
+				t.Errorf("filterVisibleChunks(%q) = %q, want %q", tc.chunks, got, tc.want)
+			}
+		})
+	}
+}
+
 // FuzzTagFilterNeverFabricatesAMarkerFromAdjacentRuns is the target this filter
 // did not have. The package's one existing target covers
 // extractFallbackToolCalls; the filter that decides what reaches an answer was
@@ -1648,6 +1765,7 @@ func FuzzTagFilterNeverFabricatesAMarkerFromAdjacentRuns(f *testing.F) {
 	for _, seed := range []string{
 		"<t</think>hink>",
 		"<tool</think>_call>{}</tool_call>",
+		"<t</think>hi</think>nk>",
 		"<think>reasoning</think>answer",
 		"plain answer with no tags",
 		"</think>orphan close",
@@ -1656,17 +1774,37 @@ func FuzzTagFilterNeverFabricatesAMarkerFromAdjacentRuns(f *testing.F) {
 		f.Add(seed, false)
 		f.Add(seed, true)
 	}
+	checkNoFabrication := func(t *testing.T, in, got, mode string) {
+		t.Helper()
+		for _, marker := range []string{"<think>", "<thought>", toolCallOpen} {
+			if strings.Contains(got, marker) && !strings.Contains(in, marker) {
+				t.Fatalf("framing removal between adjacent runs fabricated %q (%s)\n in  = %q\n out = %q",
+					marker, mode, in, got)
+			}
+		}
+	}
 	f.Fuzz(func(t *testing.T, in string, assumePrefill bool) {
-		got := filterVisible(in, assumePrefill)
 		// Scoped to the adjacent-run case: a fabricated marker only counts
 		// when the input contained no complete think block to account for it.
 		if strings.Contains(in, "<think>") || strings.Contains(in, "<thought>") {
 			return
 		}
-		for _, marker := range []string{"<think>", "<thought>", toolCallOpen} {
-			if strings.Contains(got, marker) && !strings.Contains(in, marker) {
-				t.Fatalf("framing removal between adjacent runs fabricated %q\n in  = %q\n out = %q",
-					marker, in, got)
+		checkNoFabrication(t, in, filterVisible(in, assumePrefill), "single-chunk")
+
+		if len(in) > 1 {
+			byteChunks := make([]string, len(in))
+			for i := 0; i < len(in); i++ {
+				byteChunks[i] = in[i : i+1]
+			}
+			checkNoFabrication(t, in, filterVisibleChunks(byteChunks, assumePrefill), "byte-by-byte")
+
+			maxSplits := len(in)
+			if maxSplits > 64 {
+				maxSplits = 64
+			}
+			for i := 1; i < maxSplits; i++ {
+				got := filterVisibleChunks([]string{in[:i], in[i:]}, assumePrefill)
+				checkNoFabrication(t, in, got, "2-chunk-split")
 			}
 		}
 	})

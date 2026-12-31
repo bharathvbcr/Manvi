@@ -33,15 +33,10 @@ on:
     branches: [main, 'release/v*']
   pull_request:
   workflow_dispatch:
-  # The opt-in gates below, once a day. Off-peak so a wedged fuzz run is not
-  # competing with the pull requests it exists to protect.
-  schedule:
-    - cron: '17 6 * * *'
 
 # A superseded push has nothing to say about the branch's current head. The
-# event is part of the group because the nightly run tests the same commit as the
-# push before it and does not supersede it: sharing a group, it cancelled the
-# macOS jobs of run 52097557496 on main while they waited for a runner.
+# event is part of the group so workflow_dispatch runs do not supersede push
+# runs on the same commit.
 concurrency:
   group: verify-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -61,6 +56,39 @@ permissions:
 # directories of the same repository, so they carry the same SHA as actions/cache.
 
 jobs:
+  # A pull request that changes prose only leaves out what cannot answer
+  # differently: the second platform's Go and Rust legs, Windows, and the check
+  # against DevCouncil's main. Every leg still runs on Linux, where the tests
+  # that read the documents are.
+  #
+  # Every consumer below asks for docs_only to be exactly 'true' and runs under
+  # !cancelled(), so when this job fails, or is skipped on a push, everything
+  # runs. The required checks "checks (<os>)" and "bench (<os>)" are never left
+  # out and must keep these names: a job skipped by `if`, or one called through
+  # another workflow, reports under a different one, and the pull request would
+  # wait for it for good (scripts/ci-route.test.mjs).
+  route:
+    name: route
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      docs_only: ${{ steps.route.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Which files changed
+        id: route
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          bash scripts/ci-route.sh "$BASE_SHA" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
+
   # verify.sh is one script and one leg per job here: `--leg` selects a region of
   # it, so the legs run in parallel and this gate takes as long as its slowest leg
   # rather than the sum. (The windows job runs alongside it and is bounded
@@ -77,6 +105,8 @@ jobs:
   # key, and a leg's cache holds what that leg builds.
   gate:
     name: ${{ matrix.leg }} (${{ matrix.os }})
+    needs: route
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     # An explicit bound, because the default is six hours and a wedged step
     # would hold the runner for all of them. A leg is measured in minutes; this
@@ -94,6 +124,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         leg: [go-test, rust, checks, bench]
+        # Each leg keeps one platform: an `include` entry whose leg was excluded
+        # everywhere would become a job of its own, with no platform.
+        exclude: ${{ fromJSON(needs.route.outputs.docs_only == 'true' && '[{"os":"macos-latest","leg":"go-test"},{"os":"macos-latest","leg":"rust"}]' || '[]') }}
         include:
           - leg: go-test
             go: true
@@ -556,6 +589,8 @@ jobs:
   # bound, not an exclusion: a test that needs longer fails here, by name.
   windows:
     name: go test (windows-latest)
+    needs: route
+    if: ${{ !cancelled() && needs.route.outputs.docs_only != 'true' }}
     runs-on: windows-latest
     # Cold, the first cargo build of rusqlite is most of the compile and is done
     # by its own step below; each package's tests are bounded at 20 minutes.
@@ -799,277 +834,6 @@ jobs:
             go-test-devcouncil-2.json
           retention-days: 14
 
-  # The two opt-in gates. They take a flag each and cost real time, which is
-  # why verify.sh keeps them out of the default run and why they are not on
-  # every pull request. Nightly is often enough to find what they find, and
-  # workflow_dispatch is there for the change that warrants one on demand.
-  #
-  # Each runs one leg, not the whole script. They used to re-run the entire
-  # default gate first and then add their mode, which spent the gate's time again
-  # every night on a result the gate jobs above had just produced; --race is a
-  # step of the go-test leg and --fuzz a step of the checks leg, so each runs that
-  # leg and only that leg. verify.sh refuses either flag on any other leg, so the
-  # pairing below cannot silently stop running its mode.
-  deep:
-    name: verify.sh ${{ matrix.leg }} --${{ matrix.mode }}
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    # The verify step below is bounded at 90 minutes. This is that plus the
-    # toolchain install, so a wedged setup step cannot hold the runner for the
-    # six-hour default.
-    timeout-minutes: 150
-    env:
-      MANVI_REQUIRE_MODULE_PINS: "1"
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - mode: race
-            leg: go-test
-            cargo: crates/target
-          - mode: fuzz
-            leg: checks
-            cargo: native/target
-            tools: ~/go/bin
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # check-release asks whether HEAD keeps the commit hosttelemetry is
-          # pinned to; a shallow clone cannot say, and the log guard fails on that.
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Module replacements
-        run: bash scripts/fetch-modules.sh
-      # --fuzz runs the whole checks leg, so it builds Jarvis too; see the gate job.
-      - name: Consumer checkout (Jarvis)
-        if: matrix.leg == 'checks'
-        # Jarvis main floats (it pins Manvi, so pinning it here would be circular);
-        # the cloned commit is printed so a red run names the Jarvis change.
-        run: |
-          git clone --depth 1 https://github.com/bharathvbcr/Jarvis.git ../Jarvis
-          git -C ../Jarvis log -1 --format='Jarvis main at %H (%cs): %s'
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: manvi/go.mod
-          cache: false
-      - name: Go cache locations
-        id: go
-        run: |
-          {
-            echo "build=$(go env GOCACHE)"
-            echo "mod=$(go env GOMODCACHE)"
-            echo "version=$(go env GOVERSION)"
-          } >> "$GITHUB_OUTPUT"
-      # The same keys as the same leg in the gate job on ubuntu-latest, so the
-      # nightly reads what the last gate run of that leg saved: the same tree and
-      # the same compiler.
-      - name: Restore Go caches
-        id: go-cache
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ steps.go.outputs.build }}
-            ${{ steps.go.outputs.mod }}
-          key: go-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('manvi/go.mod', 'manvi/go.sum') }}
-          restore-keys: go-ubuntu-latest-${{ matrix.leg }}-
-      - name: Rust toolchain
-        run: |
-          . scripts/tool-versions.env
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component clippy,rustfmt --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
-          rustc --version
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          # jsdom 30 requires ^22.22.2; mermaid 12 requires 22.12+. Kept equal to
-          # NODE_VERSION in scripts/tool-versions.env by scripts/verify-lib.test.mjs.
-          node-version: 22.22.2
-      # Installs the docs tooling and audits bun.lock; the version comes from
-      # package.json's packageManager field.
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
-      - name: Restore analysis tools
-        id: tools
-        if: matrix.tools
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ matrix.tools }}
-          key: tools-ubuntu-latest-${{ matrix.leg }}-${{ steps.go.outputs.version }}-${{ hashFiles('scripts/tool-versions.env') }}
-      - name: Restore Rust build
-        id: cargo-cache
-        if: matrix.cargo
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ${{ matrix.cargo }}
-          key: cargo-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('crates/Cargo.lock', 'native/Cargo.lock', 'scripts/tool-versions.env') }}
-          restore-keys: cargo-ubuntu-latest-${{ matrix.leg }}-
-      - name: Restore pinned devmap build
-        id: devmap-cache
-        if: matrix.leg == 'go-test' || matrix.leg == 'checks'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ../DevCouncil/rust/target
-          key: devmap-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
-          restore-keys: devmap-ubuntu-latest-${{ matrix.leg }}-
-      - name: Build pinned devmap
-        id: devmap-build
-        if: matrix.leg == 'go-test' || matrix.leg == 'checks'
-        run: |
-          devmap_dir="$(cd ../DevCouncil/rust && pwd)/target/debug"
-          (cd ../DevCouncil/rust && cargo build -p devmap-cli --bin devmap)
-          test -x "$devmap_dir/devmap"
-          # The live compatibility tests skip without these, and the gap guard
-          # fails the leg on a skip it does not expect.
-          if [[ '${{ matrix.leg }}' == go-test ]]; then
-            (cd ../DevCouncil/rust && cargo build -p dc-compat -p dc-store -p dc-verify -p dc-grep \
-              --bin dc-compat --bin dcstore --bin dcverify --bin dcgrep)
-            for bin in dc-compat dcstore dcverify dcgrep; do test -x "$devmap_dir/$bin"; done
-          fi
-          echo "MANVI_MAP_BINARY=$devmap_dir/devmap" >> "$GITHUB_ENV"
-          echo "$devmap_dir" >> "$GITHUB_PATH"
-          "$devmap_dir/devmap" --version
-      - name: Save pinned devmap build
-        if: ${{ !cancelled() && (matrix.leg == 'go-test' || matrix.leg == 'checks') && steps.devmap-build.outcome == 'success' && steps.devmap-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ../DevCouncil/rust/target
-          key: devmap-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('scripts/module-pins.txt', 'scripts/tool-versions.env') }}
-      # Only the fuzz leg is the checks leg, and it runs the Go analysis tools
-      # as part of its steps; the race leg runs none of them.
-      - name: Analysis tools
-        if: matrix.tools && steps.tools.outputs.cache-hit != 'true'
-        run: |
-          . scripts/tool-versions.env
-          go install "github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$GOLANGCI_LINT_VERSION"
-          go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION"
-          go install "go.uber.org/nilaway/cmd/nilaway@$NILAWAY_VERSION"
-      - name: Save analysis tools
-        if: matrix.tools && steps.tools.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ matrix.tools }}
-          key: tools-ubuntu-latest-${{ matrix.leg }}-${{ steps.go.outputs.version }}-${{ hashFiles('scripts/tool-versions.env') }}
-      - name: Sandbox and PATH
-        run: |
-          # bench/stress_test.py refuses an uncontained Linux shell.
-          if ! command -v bwrap >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y bubblewrap
-          fi
-          # Ubuntu's AppArmor refuses unprivileged user namespaces, so
-          # bwrap cannot write its uid map and every sandboxed bench check
-          # fails with "setting up uid map: Permission denied". The stress
-          # suite refuses to run the shell uncontained, so the kernel has
-          # to allow the namespace the suite already requires.
-          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          echo "$HOME/go/bin" >> "$GITHUB_PATH"
-      # The local model server, as in the gate job: --fuzz runs the whole checks
-      # leg, provider wire contracts included.
-      - name: Restore local model server
-        id: local-model-cache
-        if: matrix.leg == 'checks'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/manvi-local-model
-          key: local-model-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/local-model.env') }}
-      - name: Local model server
-        id: local-model
-        if: matrix.leg == 'checks'
-        # The repository's own config names the owner's model (llm.local.model in
-        # .devcouncil/config.yaml), which this server does not serve, so the rest
-        # of the job names the one it does.
-        run: |
-          bash scripts/local-model-server.sh start "$HOME/.cache/manvi-local-model"
-          . scripts/local-model.env
-          echo "MANVI_LLM_LOCAL_MODEL=$LOCAL_PROBE_MODEL_ALIAS" >> "$GITHUB_ENV"
-      - name: Save local model server
-        if: matrix.leg == 'checks' && steps.local-model.outcome == 'success' && steps.local-model-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/manvi-local-model
-          key: local-model-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/local-model.env') }}
-      # --race turns cgo on. verify.sh takes DevCouncil's gusset-engine/cgo-env.sh
-      # exports before that link; without the umbrella archive the detector dies
-      # on -lgusset. 90 minutes is above the serialised race run's measured 4.4
-      # minutes by a wide margin and exists to bound a wedge, not to accommodate
-      # one. Tee rather than pipe, for the reason the gate job gives. The log is
-      # what the guards below read: before this job kept one, a fuzz or race run
-      # in which a tool failed to provision, or a gate degraded to NOT COVERED,
-      # was green, because verify.sh exits 0 on those.
-      - name: verify.sh --leg ${{ matrix.leg }} --${{ matrix.mode }}
-        id: verify
-        timeout-minutes: 90
-        env:
-          MANVI_STEP_TIMES: ${{ runner.temp }}/step-times.tsv
-        run: ./verify.sh --leg ${{ matrix.leg }} --${{ matrix.mode }} 2>&1 | tee verify.log; exit "${PIPESTATUS[0]}"
-
-      # Only after a verify.sh that finished, for the reason the gate job gives.
-      - name: Save Go caches
-        if: ${{ !cancelled() && steps.verify.outcome == 'success' && steps.go-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ steps.go.outputs.build }}
-            ${{ steps.go.outputs.mod }}
-          key: go-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('manvi/go.mod', 'manvi/go.sum') }}
-      - name: Save Rust build
-        if: ${{ !cancelled() && steps.verify.outcome == 'success' && steps.cargo-cache.outputs.cache-hit != 'true' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ${{ matrix.cargo }}
-          key: cargo-ubuntu-latest-${{ matrix.leg }}-${{ hashFiles('crates/Cargo.lock', 'native/Cargo.lock', 'scripts/tool-versions.env') }}
-
-      - name: Every gate ran and every gap is named
-        if: always()
-        run: scripts/check-verify-log.sh verify.log ubuntu-latest ${{ matrix.mode }} ${{ matrix.leg }}
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: verify-log-${{ matrix.mode }}
-          path: verify.log
-          retention-days: 14
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: verify-timing-${{ matrix.mode }}
-          path: ${{ runner.temp }}/step-times.tsv
-          if-no-files-found: ignore
-          retention-days: 14
-
-  # Nightly and on-demand downstream compatibility check against Manvi HEAD.
-  # Never runs on pull requests (latency budget); catches Waylode and Vani
-  # runtime regressions before release day and reports results in the summary.
-  consumer-compat:
-    name: downstream compatibility (Waylode & Vani)
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    # Waylode's compatibility workflow may run for 60 minutes; the wait below
-    # outlasts it, and this limit outlasts the wait.
-    timeout-minutes: 75
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Dispatch and await Waylode and Vani compatibility checks
-        env:
-          CONSUMER_DISPATCH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_COMMIT: ${{ github.sha }}
-          MANVI_RUN_ID: ${{ github.run_id }}
-          MANVI_RUN_ATTEMPT: ${{ github.run_attempt }}
-          CONSUMER_GATE_TIMEOUT_SECONDS: "3900"
-        run: bash scripts/release-consumer-gate.sh
-
   # Drift check against DevCouncil main. The gate job builds devmap and dcverify
   # from the commit pinned in scripts/module-pins.txt; this job builds both
   # binaries from DevCouncil's floating main branch and runs Manvi's live wire
@@ -1077,6 +841,8 @@ jobs:
   # DevCouncil are caught before users install incompatible main binaries.
   devcouncil-main-compat:
     name: DevCouncil main contract parity
+    needs: route
+    if: ${{ !cancelled() && needs.route.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:

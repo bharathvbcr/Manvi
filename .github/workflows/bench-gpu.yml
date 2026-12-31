@@ -9,8 +9,9 @@
 #      passes --share-gpu.
 #   4. Zero unapproved spend: paid hosted providers and paid competitor arms
 #      (claude, codex) run ONLY in the separate `paid-comparison` job on manual
-#      workflow_dispatch with explicit opt-in, approval phrase, repository
-#      environment approval (`gpu-bench-paid-approval`), and configured secrets.
+#      workflow_dispatch or explicit workflow_call with explicit opt-in,
+#      approval phrase (`APPROVE-PAID-BENCH`), repository environment approval
+#      (`gpu-bench-paid-approval`), and configured secrets.
 #   5. All five locally runnable peers (`aider`, `pi`, `opencode`, `openhands`,
 #      `swe-agent`) are capability-probed before episodes run and excluded from
 #      the white-box Manvi regression gate.
@@ -20,6 +21,77 @@ on:
   schedule:
     # Nightly off-peak run on main.
     - cron: '23 7 * * *'
+  # A called workflow sees its CALLER's github.event_name, never 'workflow_call',
+  # so the jobs tell a call apart by `called`, an input no other trigger has.
+  workflow_call:
+    inputs:
+      called:
+        description: 'Marks this run as a workflow_call; callers leave it at its default'
+        required: false
+        type: boolean
+        default: true
+      release_tag:
+        description: 'Optional release tag being gated (for provenance)'
+        required: false
+        type: string
+        default: ''
+      runtime:
+        description: 'Local GPU runtime to run (all, ollama, vllm, or lm-studio)'
+        required: false
+        type: string
+        default: all
+      model_override:
+        description: 'Optional pinned model tag override for local GPU runs'
+        required: false
+        type: string
+        default: ''
+      local_harnesses:
+        description: 'Interleaved harnesses for local GPU runs (capability-probed local peers only)'
+        required: false
+        type: string
+        default: manvi,aider
+      capture_baseline:
+        description: 'Capture candidate baseline JSON instead of failing on missing baseline'
+        required: false
+        type: boolean
+        default: false
+      enable_paid_arms:
+        description: 'Run owner-approved paid hosted provider / competitor comparison (requires APPROVE-PAID-BENCH and gpu-bench-paid-approval)'
+        required: false
+        type: boolean
+        default: false
+      paid_provider:
+        description: 'Paid hosted provider (used only when enable_paid_arms is true)'
+        required: false
+        type: string
+        default: anthropic
+      paid_model:
+        description: 'Pinned model ID for paid comparison (defaults to bench/baselines/hosted-live/manifest.json)'
+        required: false
+        type: string
+        default: ''
+      paid_harnesses:
+        description: 'Interleaved harnesses for paid comparison (verified harnesses only)'
+        required: false
+        type: string
+        default: manvi,aider
+      paid_max_episodes:
+        description: 'Maximum total episodes allowed for owner-approved paid run (tasks x repeats x harnesses)'
+        required: false
+        type: string
+        default: '190'
+      owner_approval:
+        description: 'Must equal APPROVE-PAID-BENCH to confirm paid API spend (used only when enable_paid_arms is true)'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      ANTHROPIC_API_KEY:
+        required: false
+      GEMINI_API_KEY:
+        required: false
+      XAI_API_KEY:
+        required: false
   workflow_dispatch:
     inputs:
       runtime:
@@ -93,8 +165,9 @@ jobs:
   gpu-local-matrix:
     name: gpu-local (${{ matrix.runtime }})
     if: >-
-      (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && inputs.enable_paid_arms != true)
+      (inputs.called != true && github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+      (inputs.called != true && github.event_name == 'workflow_dispatch' && inputs.enable_paid_arms != true) ||
+      (inputs.called == true && !startsWith(github.event_name, 'pull_request') && inputs.enable_paid_arms != true)
     runs-on: [self-hosted, linux, gpu]
     timeout-minutes: 360
     strategy:
@@ -117,15 +190,15 @@ jobs:
       - name: Guard trigger and runtime selection
         id: select
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: ${{ inputs.called == true && 'workflow_call' || github.event_name }}
           INPUT_RUNTIME: ${{ inputs.runtime || 'all' }}
           MATRIX_RUNTIME: ${{ matrix.runtime }}
         run: |
-          if [[ "$EVENT_NAME" != "schedule" && "$EVENT_NAME" != "workflow_dispatch" ]]; then
+          if [[ "$EVENT_NAME" != "schedule" && "$EVENT_NAME" != "workflow_dispatch" && "$EVENT_NAME" != "workflow_call" ]]; then
             echo "Refusing unsupported trigger event: $EVENT_NAME" >&2
             exit 1
           fi
-          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_RUNTIME" != "all" && "$INPUT_RUNTIME" != "$MATRIX_RUNTIME" ]]; then
+          if [[ ( "$EVENT_NAME" == "workflow_dispatch" || "$EVENT_NAME" == "workflow_call" ) && "$INPUT_RUNTIME" != "all" && "$INPUT_RUNTIME" != "$MATRIX_RUNTIME" ]]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -217,8 +290,8 @@ jobs:
           retention-days: 30
 
   paid-comparison:
-    name: paid-comparison (${{ inputs.paid_provider }})
-    if: github.event_name == 'workflow_dispatch' && inputs.enable_paid_arms == true
+    name: paid-comparison (${{ inputs.paid_provider || 'anthropic' }})
+    if: github.event_name == 'workflow_dispatch' && inputs.enable_paid_arms == true && inputs.owner_approval == 'APPROVE-PAID-BENCH' || (inputs.called == true && !startsWith(github.event_name, 'pull_request') && inputs.enable_paid_arms == true && inputs.owner_approval == 'APPROVE-PAID-BENCH')
     environment: gpu-bench-paid-approval
     runs-on: ubuntu-latest
     timeout-minutes: 180
@@ -226,8 +299,8 @@ jobs:
       - name: Verify explicit owner approval and required secrets
         env:
           OWNER_APPROVAL: ${{ inputs.owner_approval }}
-          PAID_PROVIDER: ${{ inputs.paid_provider }}
-          PAID_HARNESSES: ${{ inputs.paid_harnesses }}
+          PAID_PROVIDER: ${{ inputs.paid_provider || 'anthropic' }}
+          PAID_HARNESSES: ${{ inputs.paid_harnesses || 'manvi,aider' }}
           PAID_MAX_EPISODES: ${{ inputs.paid_max_episodes || '190' }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -284,9 +357,9 @@ jobs:
 
       - name: Run owner-approved paid benchmark comparison
         env:
-          PAID_PROVIDER: ${{ inputs.paid_provider }}
+          PAID_PROVIDER: ${{ inputs.paid_provider || 'anthropic' }}
           PAID_MODEL: ${{ inputs.paid_model }}
-          PAID_HARNESSES: ${{ inputs.paid_harnesses }}
+          PAID_HARNESSES: ${{ inputs.paid_harnesses || 'manvi,aider' }}
           PAID_MAX_EPISODES: ${{ inputs.paid_max_episodes || '190' }}
           CAPTURE_BASELINE: ${{ inputs.capture_baseline == true && '1' || '0' }}
           OWNER_APPROVAL: ${{ inputs.owner_approval }}
@@ -332,7 +405,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bench-paid-${{ inputs.paid_provider }}-${{ github.run_id }}
-          path: ${{ runner.temp }}/bench-paid-${{ inputs.paid_provider }}
+          name: bench-paid-${{ inputs.paid_provider || 'anthropic' }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/bench-paid-${{ inputs.paid_provider || 'anthropic' }}
           if-no-files-found: warn
           retention-days: 30

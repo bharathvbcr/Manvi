@@ -3,6 +3,7 @@ package fetch
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -145,6 +146,8 @@ func TestRoundTripHonoursTheTimeout(t *testing.T) {
 
 		<-r.Context().Done()
 	})
+	// One limit for the whole fetch and for the client, as New sets them.
+	c.limits.Timeout = 300 * time.Millisecond
 	c.http.Timeout = 300 * time.Millisecond
 
 	start := time.Now()
@@ -153,6 +156,28 @@ func TestRoundTripHonoursTheTimeout(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 5*time.Second {
 		t.Fatalf("the fetch took %s against a 300ms timeout", elapsed)
+	}
+}
+
+// lateAnswer is what net/http does when a response and the deadline meet: it
+// returns the response, with no error.
+type lateAnswer struct{}
+
+func (lateAnswer) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+}
+
+func TestAnAnswerAfterTheLimitIsNotADocument(t *testing.T) {
+	c := New([]string{"docs.example"}, Limits{Timeout: 50 * time.Millisecond})
+	c.resolve = func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+	c.http.Transport = lateAnswer{}
+
+	doc, err := fetchPath(t, c, "/late")
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("doc = %+v, err = %v, want the deadline", doc, err)
 	}
 }
 

@@ -87,7 +87,38 @@ case "$1" in
     [ "\${GO_TIDY:-ok}" = diff ] && { echo "-	golang.org/x/sys v0.1.0"; exit 1; }
     exit 0 ;;
   tool) echo "total:	(statements)	91.0%"; exit \${GO_COVER_STATUS:-0} ;;
-  build|vet) [ "\${GO_BUILD:-ok}" = fail ] && { echo "undefined: workflow.Removed" >&2; exit 1; }; exit 0 ;;
+  build|vet)
+    [ "\${GO_BUILD:-ok}" = fail ] && { echo "undefined: workflow.Removed" >&2; exit 1; }
+    # check-consumers.sh runs what it builds, so a binary it asks for by name
+    # has to exist: one that listens on a socket, and one that refuses the
+    # module until it is trusted and then answers four requests.
+    while [ $# -gt 1 ]; do [ "$1" = -o ] && break; shift; done
+    case "\${2##*/}" in
+      jarvis) cat >"$2" <<'JARVIS'
+#!/usr/bin/env bash
+if [ "$2" = -h ]; then [ "\${JARVIS_LIVE:-ok}" = none ] || echo "  -idle-exit duration"; exit 0; fi
+[ "\${JARVIS_LIVE:-ok}" = fail ] && { echo "listen: refused" >&2; exit 1; }
+exec python3 -c 'import signal, socket, sys
+s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.listen(); signal.pause()' "$3"
+JARVIS
+      ;;
+      manvi) cat >"$2" <<'MANVI'
+#!/usr/bin/env bash
+if [ -z "\${MANVI_MCP_TRUST:-}" ] && [ "\${MANVI_LIVE:-ok}" != trusting ]; then
+  printf 'untrusted module sha256:%064d\n' 0 >&2; exit 1
+fi
+refusal=E_AGENT_REFUSED; [ "\${MANVI_LIVE:-ok}" = admits ] && refusal=E_BAD_PARAMS
+cat >/dev/null
+echo '{"id":"1","ok":true,"result":{"ops":["jarvis.catalog.list","jarvis.doctor"]}}'
+echo '{"id":"2","ok":true,"result":{"entries":[]}}'
+echo '{"id":"3","ok":true,"result":{"job_id":"j"}}'
+echo '{"id":"4","ok":false,"error":{"code":"'$refusal'"}}'
+MANVI
+      ;;
+      *) exit 0 ;;
+    esac
+    chmod +x "$2"
+    exit 0 ;;
   run)
     [ "\${GO_DOCGEN:-ok}" = 127 ] && exit 127
     [ "\${GO_DOCGEN:-ok}" = differ ] && { echo "docgen: 1 file(s) out of date" >&2; exit 1; }
@@ -514,6 +545,25 @@ test("consumers: control — a Jarvis that builds and vets passes and says what 
   assert.match(run.out, /covered: Jarvis builds and vets/);
   assert.match(run.out, /PASS all gates/);
 });
+
+test("consumers: a Jarvis with nothing to run live passes, and the live checks are named as not run", () => {
+  const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis(), JARVIS_LIVE: "none" });
+  assert.equal(run.status, 0, run.out);
+  assert.match(run.out, /the live MCP smoke test did not run/);
+  assert.match(run.out, /the live proxy check did not run/);
+});
+
+for (const [env, named, desc] of [
+  [{ JARVIS_LIVE: "fail" }, /jarvis serve --listen exited early/, "a Jarvis that does not start"],
+  [{ MANVI_LIVE: "trusting" }, /expected untrusted external module declaration to be refused/, "a module accepted without trust"],
+  [{ MANVI_LIVE: "admits" }, /jarvis\.inputs\.get not refused/, "an operation agents may not call, not refused as one"],
+]) {
+  test(`consumers: ${desc} fails the gate`, () => {
+    const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis(), ...env });
+    assert.notEqual(run.status, 0, run.out);
+    assert.match(run.out, named);
+  });
+}
 
 // verify.sh discards a bench suite's output when it passes, so a claim the suite
 // could not check (stress_test.py's C6 fork denial under bwrap) would vanish

@@ -1,0 +1,9 @@
+{
+  "kind": "changed",
+  "consumers": [
+    "serve",
+    "waylode"
+  ],
+  "summary": "In macOS and Linux release builds, the host policy gates of `manvi serve` match patterns with the linked Gusset engine instead of Go's `fnmatch`. Security impact: the two are tested to give the same decisions, and an engine that panics, is poisoned or does not answer makes the gate refuse the write or command instead of falling back.",
+  "pr": 988
+}

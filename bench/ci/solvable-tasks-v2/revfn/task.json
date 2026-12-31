@@ -1,0 +1,1 @@
+{"name": "revfn", "kind": "python", "hidden": "hidden_test.py", "protect": ["test_wordutil.py"], "timeout": 20, "blurb": "implement reverse_words(text) in wordutil.py"}

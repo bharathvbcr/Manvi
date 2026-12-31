@@ -34,7 +34,7 @@
       "aliases": [
         "research_task_router"
       ],
-      "migration_notes": "Renamed from MANVI_RESEARCH_TASK_ROUTER to MANVI_EXP_TASK_ROUTER and kept off by default behind //go:build research_task_router; preregistered record remains untouched in docs/research/003-task-aware-routing-and-selective-fanout.md."
+      "migration_notes": "Renamed from MANVI_RESEARCH_TASK_ROUTER to MANVI_EXP_TASK_ROUTER and kept off by default behind //go:build research_task_router; fixed pre-dispatch blast target/base-ref queries, selective N=2 worktree fan-out, and explicit lite/heavy tier flags in manvibench, verified against a real devmap binary; preregistered record remains untouched in docs/research/003-task-aware-routing-and-selective-fanout.md."
     },
     {
       "study_id": "affected-tests-gate",

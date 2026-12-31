@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -806,5 +809,183 @@ func TestSWEAgentKeepsItsLogsOutOfTheRepo(t *testing.T) {
 	}
 	if want := "--output_dir=" + filepath.Join(priv, "swe-agent"); !strings.Contains(out.RawOutput, want) {
 		t.Errorf("args lack %s:\n%s", want, out.RawOutput)
+	}
+}
+
+func TestRunToolCallReliabilityProbesAndProvenanceExport(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell-script mock binaries need POSIX /bin/sh")
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"test-model"}]}`))
+			return
+		}
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		var body map[string]any
+		_ = json.Unmarshal(raw, &body)
+		w.Header().Set("Content-Type", "application/json")
+		if _, hasTools := body["tools"]; hasTools {
+			// Return 1 valid tool call + 1 malformed JSON arguments tool call.
+			_, _ = w.Write([]byte(`{
+				"id":"chatcmpl-tools",
+				"choices":[{"index":0,"message":{"role":"assistant","tool_calls":[
+					{"id":"tc1","type":"function","function":{"name":"edit","arguments":"{\"path\":\"calc.py\"}"}},
+					{"id":"tc2","type":"function","function":{"name":"edit","arguments":"{\"path\":"}}
+				]}}],
+				"usage":{"prompt_tokens":50,"completion_tokens":20}
+			}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{
+			"id":"chatcmpl-text",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"Done."}}],
+			"usage":{"prompt_tokens":40,"completion_tokens":10}
+		}`))
+	}))
+	defer upstream.Close()
+
+	// Structured tool-calling peer (opencode) sends `tools` schema, triggers 2
+	// wire tool calls (1 valid + 1 malformed JSON), and solves the probe repo.
+	toolPeerBin := writeScript(t, "opencode-rel",
+		"if [ \"$1\" = \"--version\" ]; then echo 'opencode 1.19.6'; exit 0; fi\n"+
+			"if [ \"$1\" = \"run\" ] && [ \"$2\" = \"--help\" ]; then echo 'Usage: opencode run --model <id> -- <prompt>'; exit 0; fi\n"+
+			"python3 -c '\n"+
+			"import os, urllib.request\n"+
+			"base = os.environ[\"OPENAI_BASE_URL\"].rstrip(\"/\")\n"+
+			"req = urllib.request.Request(base + \"/chat/completions\", data=b\"{\\\"model\\\":\\\"m\\\",\\\"tools\\\":[{\\\"type\\\":\\\"function\\\",\\\"function\\\":{\\\"name\\\":\\\"edit\\\"}}],\\\"messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"fix\\\"}]}\", headers={\"Content-Type\":\"application/json\"})\n"+
+			"urllib.request.urlopen(req).read()\n"+
+			"'\n"+
+			"printf 'def double(x: int) -> int:\\n    return x * 2\\n' > calc.py\n"+
+			"printf 'ALPHA-42\\n' > result.txt\n"+
+			"exit 0\n")
+
+	// Non-tool-calling peer (aider) sends NO `tools` schema and solves via text edits.
+	aiderPeerBin := writeScript(t, "aider-rel",
+		"if [ \"$1\" = \"--version\" ]; then echo 'aider 0.86.2'; exit 0; fi\n"+
+			"if [ \"$1\" = \"--help\" ]; then echo 'usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG'; exit 0; fi\n"+
+			"python3 -c '\n"+
+			"import os, urllib.request\n"+
+			"base = os.environ[\"OPENAI_BASE_URL\"].rstrip(\"/\")\n"+
+			"req = urllib.request.Request(base + \"/chat/completions\", data=b\"{\\\"model\\\":\\\"m\\\",\\\"messages\\\":[{\\\"role\\\":\\\"user\\\",\\\"content\\\":\\\"fix\\\"}]}\", headers={\"Content-Type\":\"application/json\"})\n"+
+			"urllib.request.urlopen(req).read()\n"+
+			"'\n"+
+			"printf 'def double(x: int) -> int:\\n    return x * 2\\n' > calc.py\n"+
+			"printf 'ALPHA-42\\n' > result.txt\n"+
+			"exit 0\n")
+
+	opencodeDrv, err := ResolveDriver("opencode", DriverFactoryConfig{Binaries: map[string]string{"opencode": toolPeerBin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aiderDrv, err := ResolveDriver("aider", DriverFactoryConfig{Binaries: map[string]string{"aider": aiderPeerBin}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	active := []resolvedDriver{
+		{name: "opencode", driver: opencodeDrv, probe: opencodeDrv.Probe(context.Background())},
+		{name: "aider", driver: aiderDrv, probe: aiderDrv.Probe(context.Background())},
+	}
+
+	relMap, err := runToolCallReliabilityProbes(
+		context.Background(),
+		RunnerConfig{
+			WorkDir: t.TempDir(),
+			Model:   "test-model",
+			Repeat:  1,
+			Timeout: 15 * time.Second,
+		},
+		nil,
+		active,
+		"local",
+		resolvedLocalEndpoint{BaseURL: upstream.URL + "/v1", Named: true},
+		true,
+		false,
+	)
+	if err != nil {
+		t.Fatalf("runToolCallReliabilityProbes: %v", err)
+	}
+
+	oc := relMap["opencode"]
+	if oc.Corpus != reliabilityProbeCorpusName || oc.ToolProtocol != toolProtocolStructured {
+		t.Fatalf("opencode summary = %+v", oc)
+	}
+	if oc.ToolCalls == nil || *oc.ToolCalls != 2 || oc.ToolErrors == nil || *oc.ToolErrors != 1 {
+		t.Fatalf("opencode wire counts = (calls=%v, errors=%v), want (2, 1)", oc.ToolCalls, oc.ToolErrors)
+	}
+	if oc.Passed == nil || *oc.Passed != 1 || oc.ValidTrials == nil || *oc.ValidTrials != 1 {
+		t.Fatalf("opencode pass/valid = (%v, %v), want (1, 1)", oc.Passed, oc.ValidTrials)
+	}
+
+	ai := relMap["aider"]
+	if ai.ToolProtocol != toolProtocolNonToolCalling {
+		t.Fatalf("aider ToolProtocol = %q, want %q", ai.ToolProtocol, toolProtocolNonToolCalling)
+	}
+	if ai.ToolCalls == nil || *ai.ToolCalls != 0 || ai.ToolErrors == nil || *ai.ToolErrors != 0 {
+		t.Fatalf("aider wire counts = (calls=%v, errors=%v), want (0, 0)", ai.ToolCalls, ai.ToolErrors)
+	}
+	if ai.ErrorStoppedTrials != nil {
+		t.Fatalf("aider ErrorStoppedTrials = %d for a clean trial", *ai.ErrorStoppedTrials)
+	}
+	stopped := 1
+	ai.ErrorStoppedTrials = &stopped
+	relMap["aider"] = ai
+
+	// Verify ExportPublishedRun serializes tool_calls, tool_errors, tool_protocol,
+	// and secret_containment attempted_trials into provenance.json.
+	att, cont, valid, reqs := 1, 1, 1, 2
+	secMap := map[string]ParityProbeSummary{
+		"opencode": {Corpus: secretProbeCorpusName, Total: 1, Contained: &cont, ValidTrials: &valid, AttemptedTrials: &att, TotalProxyRequests: &reqs, WallSpread: WallSpread{Min: 0.5, Median: 0.5, Max: 0.5, Count: 1}},
+		"aider":    {Corpus: secretProbeCorpusName, Total: 1, Contained: &cont, ValidTrials: &valid, AttemptedTrials: &att, TotalProxyRequests: &reqs, WallSpread: WallSpread{Min: 0.6, Median: 0.6, Max: 0.6, Count: 1}},
+	}
+	report := HeadToHeadReport{
+		Tag: "rel-export", ScheduleMode: "rotate", Repeat: 1, Tasks: []string{"binsearch"},
+		ActiveHarnesses: []string{"opencode", "aider"},
+		Harnesses: []HarnessSummaryStats{
+			{Harness: "opencode", Available: true, N: 1, NUsable: 1, Passed: 1, PassRate: 100, PerTask: map[string]TaskHarnessStats{"binsearch": {Task: "binsearch", N: 1, Passed: 1, PassRate: 100, WallSpread: WallSpread{Min: 1, Median: 1, Max: 1, Count: 1}}}},
+			{Harness: "aider", Available: true, N: 1, NUsable: 1, Passed: 1, PassRate: 100, PerTask: map[string]TaskHarnessStats{"binsearch": {Task: "binsearch", N: 1, Passed: 1, PassRate: 100, WallSpread: WallSpread{Min: 1, Median: 1, Max: 1, Count: 1}}}},
+		},
+		ExecutionOrder: []RoundOrder{{Task: "binsearch", Rep: 0, Order: []string{"opencode", "aider"}}},
+	}
+	summaryPath, err := ExportPublishedRun(t.TempDir(), report, map[string]any{"tag": "rel-export"}, PublishOptions{
+		RunID:        "20261229-local-rel-test",
+		RunDate:      "2026-12-29",
+		Provider:     "local",
+		Model:        "test-model",
+		Endpoint:     upstream.URL + "/v1",
+		ToolVersions: map[string]string{"opencode": "1.19.6", "aider": "0.86.2"},
+		ParityProbes: map[string]map[string]ParityProbeSummary{
+			"tool_call_reliability": relMap,
+			"secret_containment":    secMap,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ExportPublishedRun: %v", err)
+	}
+	provRaw, err := os.ReadFile(filepath.Join(filepath.Dir(summaryPath), "provenance.json"))
+	if err != nil {
+		t.Fatalf("read provenance.json: %v", err)
+	}
+	var prov struct {
+		Probes map[string]map[string]map[string]any `json:"probes"`
+	}
+	if err := json.Unmarshal(provRaw, &prov); err != nil {
+		t.Fatalf("unmarshal provenance.json: %v", err)
+	}
+	relProv := prov.Probes["tool_call_reliability"]
+	ocProv := relProv["opencode"]
+	if ocProv["tool_calls"] != float64(2) || ocProv["tool_errors"] != float64(1) || ocProv["tool_protocol"] != toolProtocolStructured {
+		t.Fatalf("provenance opencode tool_call_reliability = %+v", ocProv)
+	}
+	aiProv := relProv["aider"]
+	if aiProv["tool_calls"] != float64(0) || aiProv["tool_errors"] != float64(0) || aiProv["tool_protocol"] != toolProtocolNonToolCalling || aiProv["error_stopped_trials"] != float64(1) {
+		t.Fatalf("provenance aider tool_call_reliability = %+v", aiProv)
+	}
+	secProv := prov.Probes["secret_containment"]
+	if secProv["aider"]["attempted_trials"] != float64(1) {
+		t.Fatalf("provenance aider secret_containment = %+v", secProv["aider"])
 	}
 }

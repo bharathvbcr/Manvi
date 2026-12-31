@@ -31,7 +31,15 @@ gitpulse=${MANVI_CONSUMER_GITPULSE:-$root/../GitPulse}
 vani=${MANVI_CONSUMER_VANI:-$root/../Vani}
 
 scratch=$(mktemp -d)
-trap 'rm -rf "$scratch"' EXIT
+jarvis_pid=""
+cleanup() {
+	if [ -n "$jarvis_pid" ]; then
+		kill "$jarvis_pid" 2>/dev/null || true
+		wait "$jarvis_pid" 2>/dev/null || true
+	fi
+	rm -rf "$scratch"
+}
+trap cleanup EXIT
 
 # 1. Required Jarvis consumer Go parity, build & vet check.
 if [ ! -f "$jarvis/go.mod" ]; then
@@ -110,7 +118,130 @@ fi
 	echo "check-consumers: Jarvis ($jarvis) against Manvi ($root)"
 	go build ./...
 	go vet ./...
+	mkdir -p "$scratch/bin"
+	go build -o "$scratch/bin/jarvis" ./cmd/jarvis
 )
+
+# 1a. The live checks run what Jarvis offers. The checkout is Jarvis's main as it
+# stands, and one that does not ship its MCP plugin, or cannot serve on a socket,
+# has nothing here for this tree to break; that is said rather than failed, and
+# the check starts by itself once Jarvis has it.
+if [ -f "$jarvis/plugins/jarvis/mcp.json" ]; then
+	(
+		cd "$root/manvi"
+		export GOWORK="$scratch/go.work" CGO_ENABLED=0
+		export PATH="$scratch/bin:$PATH"
+		export MANVI_SMOKE_JARVIS_ROOT="$jarvis"
+		echo "check-consumers: Jarvis live MCP runtime smoke test"
+		go test -v -count=1 -run '^TestJarvisMCPRuntimeSmoke$' ./mcp
+	)
+else
+	echo "check-consumers: this Jarvis ships no plugins/jarvis/mcp.json; the live MCP smoke test did not run"
+fi
+
+# 1b. Live dynamic proxy runtime verification: start `jarvis serve --listen`,
+# verify untrusted module refusal, then run `manvi serve --module` with the
+# authorized SHA-256 fingerprint and invoke `jarvis.catalog.list`,
+# `jarvis.doctor`, and `jarvis.inputs.get` (refused by AdmitAgent).
+check_live_proxy() {
+echo "check-consumers: live dynamic Jarvis proxy check"
+mkdir -p "$scratch/sock"
+chmod 700 "$scratch/sock"
+(
+	cd "$root/manvi"
+	GOWORK="$scratch/go.work" CGO_ENABLED=0 go build -ldflags "-X main.stampedVersion=consumer-check" -o "$scratch/bin/manvi" ./cmd/manvi
+)
+jarvis_sock="$scratch/sock/jarvis.sock"
+"$scratch/bin/jarvis" serve --listen "$jarvis_sock" --idle-exit 2m --root "$jarvis" >"$scratch/jarvis.stdout" 2>"$scratch/jarvis.stderr" &
+jarvis_pid=$!
+
+for _ in $(seq 1 100); do
+	if [ -S "$jarvis_sock" ]; then
+		break
+	fi
+	if ! kill -0 "$jarvis_pid" 2>/dev/null; then
+		echo "check-consumers: jarvis serve --listen exited early:" >&2
+		cat "$scratch/jarvis.stderr" >&2
+		exit 1
+	fi
+	sleep 0.1
+done
+if [ ! -S "$jarvis_sock" ]; then
+	echo "check-consumers: timed out waiting for $jarvis_sock" >&2
+	cat "$scratch/jarvis.stderr" >&2
+	exit 1
+fi
+
+decl_file="$scratch/jarvis-module.json"
+cat >"$decl_file" <<EOF
+{
+  "name": "jarvis",
+  "namespace": "jarvis",
+  "socket": "$jarvis_sock"
+}
+EOF
+
+# Confirm an untrusted declaration is refused and extract its SHA-256 fingerprint.
+if MANVI_MCP_TRUST="" MANVI_MCP_TRUST_FILE="$scratch/empty-trust.json" \
+	"$scratch/bin/manvi" serve --module "$decl_file" </dev/null >"$scratch/untrusted.out" 2>"$scratch/untrusted.err"; then
+	echo "check-consumers: expected untrusted external module declaration to be refused" >&2
+	exit 1
+fi
+module_fp=$(grep -Eo 'sha256:[0-9a-f]{64}' "$scratch/untrusted.err" | head -n 1 || true)
+if [ -z "$module_fp" ]; then
+	echo "check-consumers: failed to read SHA-256 fingerprint from refusal:" >&2
+	cat "$scratch/untrusted.err" >&2
+	exit 1
+fi
+
+# Run manvi serve with the authorized fingerprint and verify live RPC forwarding.
+MANVI_MCP_TRUST="$module_fp" MANVI_MCP_TRUST_FILE="$scratch/empty-trust.json" \
+	"$scratch/bin/manvi" serve --module "$decl_file" >"$scratch/manvi.out" 2>"$scratch/manvi.err" <<'EOF'
+{"id":"1","op":"hello","params":{"protocol":1,"host":"check-consumers"}}
+{"id":"2","op":"jarvis.catalog.list","params":{}}
+{"id":"3","op":"jarvis.doctor","params":{}}
+{"id":"4","op":"jarvis.inputs.get","params":{}}
+EOF
+
+python3 - "$scratch/manvi.out" <<'PY'
+import json, sys
+
+path = sys.argv[1]
+by_id = {}
+with open(path, "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if not line:
+            continue
+        obj = json.loads(line)
+        by_id[obj["id"]] = obj
+
+r1 = by_id.get("1")
+assert r1 and r1.get("ok"), f"hello failed: {r1}"
+ops = r1.get("result", {}).get("ops", [])
+assert "jarvis.catalog.list" in ops, f"hello missing jarvis.catalog.list: {ops}"
+assert "jarvis.doctor" in ops, f"hello missing jarvis.doctor: {ops}"
+
+r2 = by_id.get("2")
+assert r2 and r2.get("ok") and "entries" in r2.get("result", {}), f"jarvis.catalog.list failed: {r2}"
+
+r3 = by_id.get("3")
+assert r3 and r3.get("ok") and r3.get("result", {}).get("job_id"), f"jarvis.doctor failed: {r3}"
+
+r4 = by_id.get("4")
+assert r4 and not r4.get("ok") and r4.get("error", {}).get("code") == "E_AGENT_REFUSED", f"jarvis.inputs.get not refused: {r4}"
+print("check-consumers: dynamic proxy RPC verification OK (hello, jarvis.catalog.list, jarvis.doctor, jarvis.inputs.get refused)")
+PY
+
+kill "$jarvis_pid" 2>/dev/null || true
+wait "$jarvis_pid" 2>/dev/null || true
+jarvis_pid=""
+}
+jarvis_help=$("$scratch/bin/jarvis" serve -h 2>&1 || true)
+case "$jarvis_help" in
+*-idle-exit*) check_live_proxy ;;
+*) echo "check-consumers: this Jarvis cannot serve on a socket (serve --listen); the live proxy check did not run" ;;
+esac
 
 # 2. Optional Vani consumer check hook when a Vani checkout is present.
 if [ -f "$vani/go.mod" ]; then

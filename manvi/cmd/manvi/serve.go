@@ -122,6 +122,19 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	schedules := false
 	workbenchDB := ""
 	legacyWorkbenchCRUD := false
+	var moduleDeclPaths []string
+	if rawModules := strings.TrimSpace(os.Getenv("MANVI_SERVE_MODULES")); rawModules != "" {
+		for _, p := range filepath.SplitList(rawModules) {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			if !filepath.IsAbs(p) || strings.ContainsRune(p, '\x00') {
+				return fmt.Errorf("MANVI_SERVE_MODULES needs absolute module declaration paths")
+			}
+			moduleDeclPaths = append(moduleDeclPaths, filepath.Clean(p))
+		}
+	}
 	memguardSocket := strings.TrimSpace(os.Getenv("MANVI_MEMGUARD_SOCKET"))
 	if memguardSocket != "" {
 		// The variable gets the same check as --memguard-socket: a relative
@@ -202,6 +215,15 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 				return fmt.Errorf("--memguard-socket needs an absolute unix socket path")
 			}
 			memguardSocket = filepath.Clean(args[i])
+		case clidocs.ServeFlagModule.Flag():
+			if i+1 >= len(args) {
+				return fmt.Errorf("--module needs an absolute external module declaration path")
+			}
+			i++
+			if !filepath.IsAbs(args[i]) || strings.ContainsRune(args[i], '\x00') {
+				return fmt.Errorf("--module needs an absolute external module declaration path")
+			}
+			moduleDeclPaths = append(moduleDeclPaths, filepath.Clean(args[i]))
 		default:
 			nextIdx, handled, herr := applyHostResourceFlag(args, i, &hostResourceCfg)
 			if herr != nil {
@@ -267,6 +289,14 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	// wire, which the host then reports as a protocol error against itself.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM) //nolint:gocritic // CLI serve entry point originates the signal-bound root context
 	defer stop()
+
+	// Opened before anything that would have to be stopped again when a module
+	// is refused.
+	external, closeExternal, err := openExternalModules(ctx, notes, moduleDeclPaths)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = closeExternal() }()
 
 	var hostRPC *serve.HostRPC
 	var creditAuthProvider func() serve.RelayCreditAuthorizer
@@ -562,6 +592,8 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		// The operations stay registered so that a caller is told why.
 		modules = append(modules, serve.ScheduleModule{})
 	}
+	// Last, so that a clash with a built-in operation is refused as the module's.
+	modules = append(modules, external...)
 	options := serve.Options{
 		HardRules:       hardRules,
 		HardRulesOrigin: string(hardOrigin),
@@ -605,6 +637,7 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 			if client != nil {
 				client.Close()
 			}
+			closeErr = errors.Join(closeErr, closeExternal())
 		})
 		return closeErr
 	}
@@ -635,6 +668,41 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	// After Shutdown, so the drain sees anything the drain logged.
 	_, _ = gussetcheck.DrainLogs(notes)
 	return err
+}
+
+// openExternalModules loads every declared external module. The function it
+// returns closes them all, and may be called more than once.
+func openExternalModules(ctx context.Context, notes io.Writer, declPaths []string) ([]serve.Module, func() error, error) {
+	var proxies []*serve.ExternalModuleProxy
+	closeAll := func() error {
+		var err error
+		for _, p := range proxies {
+			err = errors.Join(err, p.Close())
+		}
+		return err
+	}
+	if len(declPaths) == 0 {
+		return nil, closeAll, nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, nil, fmt.Errorf("external modules: %w", err)
+	}
+	var modules []serve.Module
+	for _, path := range declPaths {
+		decl, err := serve.LoadExternalModuleDecl(path)
+		if err != nil {
+			return nil, nil, errors.Join(err, closeAll())
+		}
+		proxy, err := serve.OpenExternalModuleProxy(ctx, cwd, decl, notes)
+		if err != nil {
+			return nil, nil, errors.Join(err, closeAll())
+		}
+		proxies = append(proxies, proxy)
+		modules = append(modules, proxy)
+		_, _ = fmt.Fprintf(notes, "manvi serve: loaded external module %q (namespace %s, %d ops)\n", decl.Name, decl.Namespace, len(proxy.Operations()))
+	}
+	return modules, closeAll, nil
 }
 
 // takeSocketFlags removes --listen, --attach, and --idle-exit, with their

@@ -5,9 +5,10 @@
 // diagnostic engine is reported as a failure, not treated as a match.
 //
 // Release binaries link the archive (scripts/release-build.sh) for `manvi
-// gusset-check`; a CGO_ENABLED=0 build has no engine and returns
-// ErrNotLinked. No policy gate asks the engine: fnmatch is the one
-// production matcher (DevCouncil's docs/gusset-candidates.md).
+// gusset-check` and for the host policy gates of `manvi serve`; a CGO_ENABLED=0
+// build has no engine, returns ErrNotLinked from SelfTest, and returns nil from
+// Matcher so those gates use Go fnmatch. Every other policy gate always uses
+// fnmatch.
 package gussetcheck
 
 import (
@@ -15,10 +16,27 @@ import (
 	"errors"
 	"io"
 	"time"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
 
 // ErrNotLinked is the result of a build that does not contain the engine.
 var ErrNotLinked = errors.New("gusset: engine is not linked into this build")
+
+// Matcher returns a policy.Matcher backed by the linked Gusset engine on
+// cgo-enabled Unix builds, or nil on builds without the engine (such as
+// CGO_ENABLED=0 or Windows), where policy gates fall back to Go fnmatch.
+func Matcher() policy.Matcher {
+	return newMatcher(nil)
+}
+
+// MatcherWithLogWriter returns a Gusset-backed policy.Matcher that drains the
+// engine's Rust log ring to w whenever a match call fails, so worker respawns
+// and caught panics are not silently evicted. When w is nil, errors drain to
+// os.Stderr. On !cgo or Windows builds it returns nil.
+func MatcherWithLogWriter(w io.Writer) policy.Matcher {
+	return newMatcher(w)
+}
 
 // SelfTest checks the linked engine (the pool ceiling is read from Gusset, so
 // a build that imported a different module fails here instead of at a later

@@ -320,21 +320,26 @@ function startMockLocalServer(cfg) {
         const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
         const messages = body.messages || [];
         const toolResults = messages.filter((m) => m.role === "tool").length;
-        if (toolResults === 0) {
+        // A real server calls no tool for a request that offers none.
+        const offersTools = (body.tools || []).length > 0;
+        if (toolResults === 0 && (offersTools || !cfg.onlyCountToolOffers)) {
           episodeCount += 1;
         }
         const shouldPass =
-          cfg.mode === "pass" || (cfg.mode === "mixed" && episodeCount % 2 === 1);
-        // A real server calls no tool for a request that offers none.
-        const offersTools = (body.tools || []).length > 0;
+          cfg.mode === "pass" ||
+          (cfg.mode === "mixed" && episodeCount % 2 === 1) ||
+          (cfg.mode === "one-of-five" && episodeCount % 5 === 1);
         res.writeHead(200, { "Content-Type": "text/event-stream" });
         if (offersTools && shouldPass && toolResults < 2) {
           const isClassfix = cfg.task === "classfix";
+          const readArgs = cfg.repairableArgs
+            ? `{"path": "${isClassfix ? "slugify.py" : "searchlib.py"}",}`
+            : JSON.stringify({ path: isClassfix ? "slugify.py" : "searchlib.py" });
           const toolCall =
             toolResults === 0
               ? {
                   name: "devcouncil_read_file",
-                  arguments: JSON.stringify({ path: isClassfix ? "slugify.py" : "searchlib.py" }),
+                  arguments: readArgs,
                 }
               : {
                   name: "devcouncil_write_file",
@@ -672,6 +677,10 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
       assert.equal(rPass.status, 0, `passing gate failed:\n${rPass.stdout}\n${rPass.stderr}`);
       const passGate = JSON.parse(readFileSync(path.join(passDir, "gate.json"), "utf8"));
       assert.equal(passGate.regression_gate.passed, true);
+      assert.equal(passGate.regression_gate.max_drop, 0.05);
+      const passDecodingGate = JSON.parse(readFileSync(path.join(passDir, "manvi-decoding-gate.json"), "utf8"));
+      assert.equal(passDecodingGate.regression_gate.passed, true);
+      assert.equal(passDecodingGate.regression_gate.max_drop, 0.05);
       const passH2H = JSON.parse(readFileSync(path.join(passDir, "head-to-head.json"), "utf8"));
       assert.ok(passH2H.deltas["mock-vllm-model|aider"], "head-to-head report must include paired manvi vs aider delta");
 
@@ -921,6 +930,222 @@ test("bench-gpu-run.sh dry-run against mock local endpoints passes baseline gate
       assert.notEqual(mixedDoc.coverage.skipped, true);
     } finally {
       await vllmMixed.close();
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("bench-gpu-run.sh decoding gate uses configured 0.05 max-drop while still failing closed on >0.05 pass drop or >0.02 decoding increase", async () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), "bench-gpu-maxdrop-"));
+  const binPath = path.join(tmp, "manvibench");
+  const aiderBin = path.join(tmp, "aider");
+  try {
+    const build = spawnSync("go", ["build", "-o", binPath, "./cmd/manvibench"], {
+      cwd: path.join(ROOT, "manvi"),
+      encoding: "utf8",
+      env: { ...process.env, CGO_ENABLED: "0" },
+    });
+    assert.equal(build.status, 0, `go build manvibench failed:\n${build.stdout}\n${build.stderr}`);
+
+    const peerProxyCall = `python3 -c 'import os,urllib.request; u=os.environ.get("OPENAI_BASE_URL","").rstrip("/"); u and urllib.request.urlopen(urllib.request.Request(u+"/chat/completions", data=b"{\\"model\\":\\"mock-vllm-model\\",\\"stream\\":true,\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"hi\\"}]}", headers={"Content-Type":"application/json"})).read()'`;
+    writeFileSync(
+      aiderBin,
+      `#!/usr/bin/env bash\nif [[ "\${1:-}" == "--version" ]]; then echo 'aider 0.86.1'; exit 0; fi\nif [[ "\${1:-}" == "--help" ]]; then echo 'usage: aider --yes-always --no-auto-commits --model MODEL --openai-api-base URL --message MSG'; exit 0; fi\n${peerProxyCall}\necho 'aider stub done'\nexit 0\n`,
+    );
+    chmodSync(aiderBin, 0o755);
+
+    const hasBwrap = spawnSync("which", ["bwrap"]).status === 0;
+    const baseEnv = {
+      ...process.env,
+      PATH: `${dcstoreDir()}${path.delimiter}${process.env.PATH}`,
+      MANVIBENCH_AIDER_BIN: aiderBin,
+      ...(hasBwrap ? {} : { MH_UNCONTAINED_SHELL: "1" }),
+    };
+
+    const manifest = JSON.parse(readFileSync(MANIFEST_PATH, "utf8"));
+    const expectedMaxDrop = manifest.gate_thresholds.max_drop;
+    assert.equal(expectedMaxDrop, 0.05);
+
+    // Capture a baseline with manvi passing 1/5 episodes on classfix (non-degenerate, cur_hi < 0.90)
+    // and aider stub (so gate.json excludes decoding telemetry and manvi-decoding-gate.json is the
+    // sole enforcer of white-box decoding rates).
+    const srv = await startMockLocalServer({
+      runtime: "vllm",
+      model: "mock-vllm-model",
+      mode: "one-of-five",
+      task: "classfix",
+      onlyCountToolOffers: true,
+    });
+    try {
+      const capDir = path.join(tmp, "art-cap");
+      const rCap = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", srv.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi,aider",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--manvibench-bin", binPath,
+          "--artifact-dir", capDir,
+          "--capture-baseline",
+          "--allow-short-dry-run",
+          "--no-coverage-audit",
+          "--allow-uncontained",
+        ],
+        { env: baseEnv },
+      );
+      assert.equal(rCap.status, 0, `capture failed:\n${rCap.stdout}\n${rCap.stderr}`);
+      const capBaseline = JSON.parse(readFileSync(path.join(capDir, "baseline-candidate.json"), "utf8"));
+      const cellKey = "mock-vllm-model|manvi";
+      const curHi = capBaseline.cells[cellKey].hi;
+      assert.ok(curHi < 0.90, `expected cur_hi < 0.90 so drop_ci_lo in (0, 0.05] and > 0.05 are constructible, got ${curHi}`);
+
+      // 1. Baseline yielding 0.0 < drop_ci_lo <= 0.05 with unchanged decoding rates:
+      //    must pass both gate.json and manvi-decoding-gate.json with max_drop === 0.05.
+      const smallDropBase = structuredClone(capBaseline);
+      smallDropBase.cells[cellKey].mean = Number((curHi + 0.03).toFixed(6));
+      const smallDropFile = path.join(tmp, "baseline-small-drop.json");
+      writeFileSync(smallDropFile, JSON.stringify(smallDropBase, null, 2));
+
+      const smallDropDir = path.join(tmp, "art-small-drop");
+      const rSmallDrop = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", srv.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi,aider",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--baseline", smallDropFile,
+          "--manvibench-bin", binPath,
+          "--artifact-dir", smallDropDir,
+          "--allow-short-dry-run",
+          "--no-coverage-audit",
+          "--allow-uncontained",
+        ],
+        { env: baseEnv },
+      );
+      assert.equal(
+        rSmallDrop.status,
+        0,
+        `run with 0 < drop_ci_lo <= 0.05 must pass both gates:\n${rSmallDrop.stdout}\n${rSmallDrop.stderr}`,
+      );
+      const smallGate = JSON.parse(readFileSync(path.join(smallDropDir, "gate.json"), "utf8"));
+      const smallDecGate = JSON.parse(readFileSync(path.join(smallDropDir, "manvi-decoding-gate.json"), "utf8"));
+      assert.equal(smallGate.regression_gate.passed, true);
+      assert.equal(smallGate.regression_gate.max_drop, expectedMaxDrop);
+      assert.equal(smallDecGate.regression_gate.passed, true);
+      assert.equal(smallDecGate.regression_gate.max_drop, expectedMaxDrop);
+      assert.ok(
+        smallDecGate.regression_gate.cells[cellKey].drop_ci_lo > 0.0 &&
+          smallDecGate.regression_gate.cells[cellKey].drop_ci_lo <= expectedMaxDrop,
+        `expected 0 < drop_ci_lo <= 0.05, got ${smallDecGate.regression_gate.cells[cellKey].drop_ci_lo}`,
+      );
+
+      // 2. Baseline yielding drop_ci_lo > 0.05 must still fail closed with regression.
+      const bigDropBase = structuredClone(capBaseline);
+      bigDropBase.cells[cellKey].mean = Number((curHi + 0.08).toFixed(6));
+      const bigDropFile = path.join(tmp, "baseline-big-drop.json");
+      writeFileSync(bigDropFile, JSON.stringify(bigDropBase, null, 2));
+
+      const bigDropDir = path.join(tmp, "art-big-drop");
+      const rBigDrop = await runAsync(
+        "bash",
+        [
+          RUN_SCRIPT,
+          "--runtime", "vllm",
+          "--model", "mock-vllm-model",
+          "--base-url", srv.baseURL,
+          "--repeat", "5",
+          "--seed", "0",
+          "--harnesses", "manvi,aider",
+          "--schedule", "rotate",
+          "--tasks", "classfix",
+          "--max-steps", "4",
+          "--timeout", "1m",
+          "--baseline", bigDropFile,
+          "--manvibench-bin", binPath,
+          "--artifact-dir", bigDropDir,
+          "--allow-short-dry-run",
+          "--no-coverage-audit",
+          "--allow-uncontained",
+        ],
+        { env: baseEnv },
+      );
+      assert.notEqual(rBigDrop.status, 0, "drop_ci_lo > 0.05 must fail closed");
+      const bigGate = JSON.parse(readFileSync(path.join(bigDropDir, "gate.json"), "utf8"));
+      assert.equal(bigGate.regression_gate.passed, false);
+      assert.ok(bigGate.regression_gate.failure_reasons.includes("regression"), JSON.stringify(bigGate.regression_gate));
+
+      // 3. Decoding-rate increase above 0.02 (repair_rate_per_call > 0.02) must still fail closed
+      //    in manvi-decoding-gate.json even when pass-rate drop is within [0, 0.05].
+      const srvRepair = await startMockLocalServer({
+        runtime: "vllm",
+        model: "mock-vllm-model",
+        mode: "one-of-five",
+        task: "classfix",
+        onlyCountToolOffers: true,
+        repairableArgs: true,
+      });
+      try {
+        const decBase = structuredClone(smallDropBase);
+        for (const p of Object.values(decBase.provenance)) {
+          p.protocol.local_base_url = srvRepair.baseURL;
+        }
+        const decBaseFile = path.join(tmp, "baseline-decoding-regress.json");
+        writeFileSync(decBaseFile, JSON.stringify(decBase, null, 2));
+
+        const decDir = path.join(tmp, "art-decoding-regress");
+        const rDec = await runAsync(
+          "bash",
+          [
+            RUN_SCRIPT,
+            "--runtime", "vllm",
+            "--model", "mock-vllm-model",
+            "--base-url", srvRepair.baseURL,
+            "--repeat", "5",
+            "--seed", "0",
+            "--harnesses", "manvi,aider",
+            "--schedule", "rotate",
+            "--tasks", "classfix",
+            "--max-steps", "4",
+            "--timeout", "1m",
+            "--baseline", decBaseFile,
+            "--manvibench-bin", binPath,
+            "--artifact-dir", decDir,
+            "--allow-short-dry-run",
+            "--no-coverage-audit",
+            "--allow-uncontained",
+          ],
+          { env: baseEnv },
+        );
+        assert.notEqual(rDec.status, 0, "decoding-rate increase > 0.02 must fail closed");
+        const decGate = JSON.parse(readFileSync(path.join(decDir, "manvi-decoding-gate.json"), "utf8"));
+        assert.equal(decGate.regression_gate.passed, false);
+        assert.equal(decGate.regression_gate.max_drop, expectedMaxDrop);
+        assert.ok(
+          decGate.regression_gate.failure_reasons.includes("tool_call_decoding_regression"),
+          JSON.stringify(decGate.regression_gate),
+        );
+      } finally {
+        await srvRepair.close();
+      }
+    } finally {
+      await srv.close();
     }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
@@ -1363,6 +1588,348 @@ test("bench/capture_baselines.py handles status, sequential GPU capture, zero-pa
       await vllmSrv.close();
       await lmsSrv.close();
     }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------- 5. Consolidated live gating & release-bench-gate.sh
+
+test("bench-live.yml is retired, no workflow schedules paid runs or collides on the GPU cron, and bench-gpu.yml exposes governed workflow_call", () => {
+  const workflowsDir = path.join(ROOT, ".github/workflows");
+  assert.equal(
+    existsSync(path.join(workflowsDir, "bench-live.yml")),
+    false,
+    ".github/workflows/bench-live.yml must be retired",
+  );
+
+  // Across all workflows, only bench-gpu.yml may schedule [self-hosted, linux, gpu] runs,
+  // and no workflow may run paid hosted providers on a schedule without explicit approval.
+  const workflowFiles = readdirSync(workflowsDir).filter((f) => f.endsWith(".yml") || f.endsWith(".yaml"));
+  const gpuScheduledWorkflows = [];
+  for (const wf of workflowFiles) {
+    const raw = readFileSync(path.join(workflowsDir, wf), "utf8");
+    const stripped = raw.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+    const hasSchedule = /^\s+schedule:/m.test(stripped);
+    const usesGpuRunner = /runs-on:\s*\[[^\]]*self-hosted[^\]]*gpu[^\]]*\]/.test(stripped);
+    if (hasSchedule && usesGpuRunner) {
+      gpuScheduledWorkflows.push(wf);
+    }
+    if (hasSchedule && /--provider\s+"?\$(?:HOSTED_PROVIDER|PAID_PROVIDER)|--provider\s+(?:anthropic|gemini|xai)/.test(stripped)) {
+      // Any scheduled workflow that also contains a hosted provider job must gate that job
+      // off schedule (i.e. never run paid hosted arms on schedule).
+      assert.doesNotMatch(
+        stripped,
+        /if:\s*[^\n]*github\.event_name\s*==\s*'schedule'[^\n]*paid/i,
+        `${wf} must not run paid hosted arms on schedule`,
+      );
+      if (wf !== "bench-gpu.yml" && wf !== "bench-nightly.yml") {
+        assert.fail(`${wf} schedules a hosted provider run without governance`);
+      }
+    }
+  }
+  assert.deepEqual(
+    gpuScheduledWorkflows,
+    ["bench-gpu.yml"],
+    "only .github/workflows/bench-gpu.yml may schedule [self-hosted, linux, gpu] runs",
+  );
+
+  // bench-gpu.yml exposes workflow_call while preserving strict paid-spend approval gates.
+  const onBlock = WORKFLOW.slice(WORKFLOW.indexOf("\non:\n"), WORKFLOW.indexOf("\nconcurrency:\n"));
+  assert.match(onBlock, /^\s+workflow_call:/m, "bench-gpu.yml must expose a workflow_call trigger");
+
+  const paidIdx = WORKFLOW.indexOf("\n  paid-comparison:\n");
+  assert.ok(paidIdx > 0, "paid-comparison job must exist");
+  const paidJob = WORKFLOW.slice(paidIdx);
+  // In a called workflow github.event_name is the caller's event, so a job that
+  // waits for 'workflow_call' never runs and the gate that called it passes empty.
+  const live = WORKFLOW.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.doesNotMatch(live, /github\.event_name\s*==\s*'workflow_call'/);
+  const callBlock = onBlock.slice(onBlock.indexOf("  workflow_call:"), onBlock.indexOf("  workflow_dispatch:"));
+  assert.match(callBlock, /called:[\s\S]*?type: boolean\s+default: true/);
+  assert.doesNotMatch(onBlock.slice(onBlock.indexOf("  workflow_dispatch:")), /called:/);
+  const localJob = WORKFLOW.slice(WORKFLOW.indexOf("\n  gpu-local-matrix:\n"), paidIdx);
+  for (const job of [localJob, paidJob]) {
+    assert.match(job, /inputs\.called == true && !startsWith\(github\.event_name, 'pull_request'\)/);
+  }
+  assert.match(
+    paidJob,
+    /if:[^\n]*inputs\.enable_paid_arms == true[^\n]*inputs\.owner_approval == 'APPROVE-PAID-BENCH'/,
+    "paid-comparison job if: must require enable_paid_arms == true and owner_approval == 'APPROVE-PAID-BENCH'",
+  );
+  assert.match(paidJob, /environment:\s*gpu-bench-paid-approval/);
+});
+
+test("fabricated baselines under bench/ci/live-baselines/ are removed and docs point to bench-gpu.yml without false release.yml claims", () => {
+  const liveBaselinesDir = path.join(ROOT, "bench/ci/live-baselines");
+  assert.equal(
+    existsSync(path.join(liveBaselinesDir, "local-ollama.json")),
+    false,
+    "fabricated bench/ci/live-baselines/local-ollama.json must be removed",
+  );
+  assert.equal(
+    existsSync(path.join(liveBaselinesDir, "hosted-anthropic.json")),
+    false,
+    "fabricated bench/ci/live-baselines/hosted-anthropic.json must be removed",
+  );
+  if (existsSync(liveBaselinesDir)) {
+    const jsonFiles = readdirSync(liveBaselinesDir).filter((f) => f.endsWith(".json"));
+    assert.deepEqual(jsonFiles, [], "no fabricated JSON baselines may remain in bench/ci/live-baselines/");
+  }
+
+  const gpuRunnerDoc = readFileSync(path.join(ROOT, "docs/SELF_HOSTED_GPU_RUNNER.md"), "utf8");
+  assert.match(gpuRunnerDoc, /\.github\/workflows\/bench-gpu\.yml/);
+  assert.match(gpuRunnerDoc, /bench\/baselines\/gpu-live\//);
+  assert.match(gpuRunnerDoc, /bench\/baselines\/hosted-live\//);
+  assert.doesNotMatch(
+    gpuRunnerDoc,
+    /workflow_call\s*\(from\s+`\.github\/workflows\/release\.yml`\)|release\.yml.*bench-live\.yml/i,
+    "docs/SELF_HOSTED_GPU_RUNNER.md must not falsely claim release.yml invokes bench-live.yml",
+  );
+
+  const liveReadmePath = path.join(liveBaselinesDir, "README.md");
+  if (existsSync(liveReadmePath)) {
+    const liveReadme = readFileSync(liveReadmePath, "utf8");
+    assert.match(liveReadme, /\.github\/workflows\/bench-gpu\.yml/);
+    assert.match(liveReadme, /bench\/baselines\/gpu-live\//);
+    assert.match(liveReadme, /bench\/baselines\/hosted-live\//);
+    assert.doesNotMatch(liveReadme, /--strict-gate/);
+    assert.doesNotMatch(
+      liveReadme,
+      /used by `\.github\/workflows\/bench-live\.yml` and `\.github\/workflows\/release\.yml`/,
+      "bench/ci/live-baselines/README.md must not falsely claim release.yml uses bench-live.yml",
+    );
+  }
+});
+
+test("scripts/release-bench-gate.sh invokes compare.py with --gate-profile stochastic, blocks regressions, and restricts break-glass to unserved_episodes", () => {
+  const gateScript = path.join(HERE, "release-bench-gate.sh");
+  const compareScript = path.join(ROOT, "bench/compare.py");
+  const tmp = mkdtempSync(path.join(tmpdir(), "release-bench-gate-test-"));
+
+  const writeSummaryDir = (resultsDir, tag, opts = {}) => {
+    const cellDir = path.join(resultsDir, `test-model__manvi__${tag}`);
+    const tasks = ["binsearch", "classfix", "cryptic", "globmatch", "intervals", "multifile"];
+    const repeats = 3;
+    const rows = [];
+    for (let rep = 0; rep < repeats; rep += 1) {
+      for (let ti = 0; ti < tasks.length; ti += 1) {
+        // Non-degenerate baseline: per-repeat pass rates vary (5/6, 4/6, 3/6 -> mean 66.7%, lo < hi).
+        const defaultPass = ti < 5 - rep;
+        const passed = opts.forcePass !== undefined ? opts.forcePass(ti, rep) : defaultPass;
+        const isUnserved = opts.isUnserved ? opts.isUnserved(ti, rep) : false;
+        rows.push({
+          task: tasks[ti],
+          rep,
+          seed: rep,
+          passed: isUnserved ? false : passed,
+          outcome: isUnserved ? "unserved" : (passed ? "pass" : "fail"),
+          stop_reason: isUnserved ? "error:AccountRefused: provider outage" : "stop",
+          unserved: isUnserved,
+          unserved_reason: isUnserved ? "provider_http_503" : "",
+          starved: false,
+          wall_s: opts.wallS ?? 12.0 + rep * 0.5,
+          prompt_tokens: opts.promptTokens ?? 1000 + rep * 10,
+          output_tokens: opts.outputTokens ?? 200 + rep * 5,
+          tool_calls: 4,
+          tool_errors: opts.toolErrors ?? 0,
+          infra_errors: isUnserved ? 1 : 0,
+          tool_call_telemetry: {
+            malformed_calls: 0,
+            fallback_parses: 0,
+            arguments_repaired: 0,
+            duplicate_ids_refused: 0,
+            reasoning_reclassified: 0,
+            prefill_disproved: 0,
+            unknown_kinds: 0,
+            unknown_tool_errors: 0,
+            disabled_tool_errors: 0,
+            invalid_arg_errors: 0,
+            execution_errors: 0,
+            panicked: 0,
+            malformed_exhausted: false,
+            malformed_exhausted_reason: "",
+            tool_surface_narrowed: false,
+            fallback_formats: {},
+            malformed_reasons: {},
+          },
+        });
+      }
+    }
+    const n = rows.length;
+    const passedCount = rows.filter((r) => r.passed).length;
+    const summary = {
+      model: "test-model",
+      config: { name: "manvi" },
+      n,
+      passed: passedCount,
+      pass_rate: Math.round((1000 * passedCount) / n) / 10,
+      wall_s: rows.reduce((a, r) => a + r.wall_s, 0),
+      prompt_tokens: rows.reduce((a, r) => a + r.prompt_tokens, 0),
+      output_tokens: rows.reduce((a, r) => a + r.output_tokens, 0),
+      tool_calls: rows.reduce((a, r) => a + r.tool_calls, 0),
+      tool_errors: rows.reduce((a, r) => a + r.tool_errors, 0),
+      infra_errors: rows.reduce((a, r) => a + r.infra_errors, 0),
+      tool_error_rate_per_episode: rows.reduce((a, r) => a + r.tool_errors, 0) / n,
+      tool_error_rate_per_call: 0.0,
+      tool_call_telemetry: rows[0].tool_call_telemetry,
+      malformed_rate_per_call: 0.0,
+      fallback_rate_per_call: 0.0,
+      repair_rate_per_call: 0.0,
+      seed_base: 0,
+      repeat: repeats,
+      rep_offset: 0,
+      reps: [0, repeats - 1],
+      protocol: {
+        runner: "manvibench",
+        harness: "manvi",
+        local_runtime: "ollama",
+        local_server_version: "0.6.5",
+        containment: true,
+        share_gpu: false,
+        schedule_mode: "rotate",
+      },
+      rows,
+    };
+    spawnSync("mkdir", ["-p", cellDir]);
+    writeFileSync(path.join(cellDir, "summary.json"), JSON.stringify(summary, null, 2));
+  };
+
+  try {
+    // Build a valid temporary baseline using compare.py.
+    const baseResults = path.join(tmp, "res-base");
+    writeSummaryDir(baseResults, "base-tag");
+    const baselinePath = path.join(tmp, "baseline.json");
+    const rBase = spawnSync(
+      "python3",
+      [compareScript, "--tag", "base-tag", "--no-coverage-audit", "--json-out", baselinePath],
+      { encoding: "utf8", env: { ...process.env, MH_RESULTS: baseResults } },
+    );
+    assert.equal(rBase.status, 0, `failed to generate temporary baseline:\n${rBase.stdout}\n${rBase.stderr}`);
+
+    // 1. Passing run exits 0 with stochastic gate profile.
+    const passOut = path.join(tmp, "gate-pass.json");
+    const rPass = spawnSync("bash", [gateScript], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        RESULTS_DIR: baseResults,
+        BENCH_TAG: "base-tag",
+        BASELINE_PATH: baselinePath,
+        GATE_JSON_OUT: passOut,
+        REQUIRE_SEEDED: "1",
+      },
+    });
+    assert.equal(rPass.status, 0, `expected exit 0 on passing gate, got ${rPass.status}:\n${rPass.stdout}\n${rPass.stderr}`);
+    const passDoc = JSON.parse(readFileSync(passOut, "utf8"));
+    assert.equal(passDoc.regression_gate.passed, true);
+    assert.equal(passDoc.regression_gate.gate_profile, "stochastic");
+
+    // 2. Pass-rate regression exits 1 (not exit 2 from invalid CLI flag).
+    const regResults = path.join(tmp, "res-regress");
+    writeSummaryDir(regResults, "reg-tag", { forcePass: (ti, rep) => ti === 0 && rep === 0 });
+    const regOut = path.join(tmp, "gate-reg.json");
+    const rReg = spawnSync("bash", [gateScript], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        RESULTS_DIR: regResults,
+        BENCH_TAG: "reg-tag",
+        BASELINE_PATH: baselinePath,
+        GATE_JSON_OUT: regOut,
+      },
+    });
+    assert.equal(rReg.status, 1, `expected exit 1 on pass-rate regression, got ${rReg.status}:\n${rReg.stderr}`);
+    const regDoc = JSON.parse(readFileSync(regOut, "utf8"));
+    assert.equal(regDoc.regression_gate.passed, false);
+    assert.ok(regDoc.regression_gate.failure_reasons.includes("regression"), JSON.stringify(regDoc.regression_gate));
+
+    // 3. Metric regression (prompt_tokens doubled) exits 1.
+    const metricResults = path.join(tmp, "res-metric");
+    writeSummaryDir(metricResults, "metric-tag", { promptTokens: 2500 });
+    const metricOut = path.join(tmp, "gate-metric.json");
+    const rMetric = spawnSync("bash", [gateScript], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        RESULTS_DIR: metricResults,
+        BENCH_TAG: "metric-tag",
+        BASELINE_PATH: baselinePath,
+        GATE_JSON_OUT: metricOut,
+      },
+    });
+    assert.equal(rMetric.status, 1, `expected exit 1 on prompt_tokens regression, got ${rMetric.status}:\n${rMetric.stderr}`);
+    const metricDoc = JSON.parse(readFileSync(metricOut, "utf8"));
+    assert.equal(metricDoc.regression_gate.passed, false);
+
+    // 4. Break-glass override MUST be rejected when a regression occurs.
+    const rBreakReg = spawnSync("bash", [gateScript], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        RESULTS_DIR: regResults,
+        BENCH_TAG: "reg-tag",
+        BASELINE_PATH: baselinePath,
+        GATE_JSON_OUT: path.join(tmp, "gate-break-reg.json"),
+        BREAK_GLASS_UNSERVED_OVERRIDE: "true",
+        BREAK_GLASS_REASON: "attempting to waive a real regression",
+      },
+    });
+    assert.equal(rBreakReg.status, 1, "break-glass override must refuse to waive a regression");
+    assert.match(rBreakReg.stderr, /break-glass override refused/);
+
+    // 5. Break-glass override works ONLY when failure_reasons is strictly ["unserved_episodes"]
+    //    and a non-empty BREAK_GLASS_REASON is provided.
+    const unservedResults = path.join(tmp, "res-unserved");
+    // Mark one already-failing episode (ti=5, rep=0 -> defaultPass=false) as unserved
+    // so served pass rate does not regress.
+    writeSummaryDir(unservedResults, "unserved-tag", { isUnserved: (ti, rep) => ti === 5 && rep === 0 });
+    const unservedOut = path.join(tmp, "gate-unserved.json");
+    const rUnservedBlocked = spawnSync("bash", [gateScript], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        RESULTS_DIR: unservedResults,
+        BENCH_TAG: "unserved-tag",
+        BASELINE_PATH: baselinePath,
+        GATE_JSON_OUT: unservedOut,
+      },
+    });
+    assert.equal(rUnservedBlocked.status, 1, "unserved episodes must fail closed without break-glass override");
+
+    const rUnservedNoReason = spawnSync("bash", [gateScript], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        RESULTS_DIR: unservedResults,
+        BENCH_TAG: "unserved-tag",
+        BASELINE_PATH: baselinePath,
+        GATE_JSON_OUT: path.join(tmp, "gate-unserved-noreason.json"),
+        BREAK_GLASS_UNSERVED_OVERRIDE: "true",
+        BREAK_GLASS_REASON: "   ",
+      },
+    });
+    assert.equal(rUnservedNoReason.status, 1, "break-glass override must require a non-empty reason");
+
+    const auditOut = path.join(tmp, "break-glass-audit.json");
+    const rUnservedWaived = spawnSync("bash", [gateScript], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        RESULTS_DIR: unservedResults,
+        BENCH_TAG: "unserved-tag",
+        BASELINE_PATH: baselinePath,
+        GATE_JSON_OUT: path.join(tmp, "gate-unserved-waived.json"),
+        BREAK_GLASS_UNSERVED_OVERRIDE: "true",
+        BREAK_GLASS_REASON: "Provider 503 outage verified on status page",
+        BREAK_GLASS_AUDIT_OUT: auditOut,
+      },
+    });
+    assert.equal(rUnservedWaived.status, 0, `expected exit 0 for valid unserved-only break-glass:\n${rUnservedWaived.stderr}`);
+    assert.ok(existsSync(auditOut), "break-glass audit JSON must be written");
+    const auditDoc = JSON.parse(readFileSync(auditOut, "utf8"));
+    assert.equal(auditDoc.override, "break_glass_unserved_episodes");
+    assert.equal(auditDoc.reason, "Provider 503 outage verified on status page");
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

@@ -89,17 +89,25 @@ func errorInFrame(frame string) *transport.Error {
 		// `code` is read alongside `status` because this wire uses the first
 		// and the decoder was only reading the second — which is why these
 		// failures reported an empty parenthesis where the reason belonged.
-		reason := payload.Error.Status
-		if reason == "" {
-			reason = payload.Error.Code
-		}
-		message := payload.Error.Message
-		if reason != "" {
-			message += " (" + reason + ")"
-		}
-		return transport.StreamFailure(Name, message, 0, retryableMessage(payload.Error.Message, reason))
+		return streamErrorFailure(payload.Error.Message, payload.Error.Status, payload.Error.Code)
 	}
 	return nil
+}
+
+// streamErrorFailure classifies a Gemini SSE error frame into a typed in-stream
+// *transport.Error. Used by both preflight and post-preflight stream decoding
+// so transient errors and permanent/context-length refusals carry identical
+// classification.
+func streamErrorFailure(message, status, code string) *transport.Error {
+	reason := status
+	if reason == "" {
+		reason = code
+	}
+	full := message
+	if reason != "" {
+		full += " (" + reason + ")"
+	}
+	return transport.StreamFailure(Name, full, 0, retryableMessage(message, reason))
 }
 
 // retryableMessage decides whether a failure reported in a frame is worth
@@ -112,8 +120,12 @@ func errorInFrame(frame string) *transport.Error {
 // Anything unrecognised is retried, because the alternative — treating an
 // unknown transient as permanent — is what discarded whole turns, and a retry
 // of a genuinely malformed request costs three more refusals and reports the
-// same error.
+// same error. Context-length overflow messages are explicitly excluded so they
+// route directly to reactive overflow compaction instead of retry backoff.
 func retryableMessage(message, reason string) bool {
+	if transport.HasContextLengthMarker(message) || transport.HasContextLengthMarker(reason) {
+		return false
+	}
 	lower := strings.ToLower(message)
 	for _, permanent := range []string{
 		"unknown parameter",

@@ -1114,7 +1114,7 @@
       <div class="plane-card go-card">
         <span class="plane-tag go-tag">Go Execution Plane</span>
         <h3 class="plane-title">Concurrency &amp; Interaction</h3>
-        <p class="plane-desc">The <code>manvi</code> binary. Static on Linux (musl); macOS and Linux release builds link exactly one Rust archive, the Gusset umbrella archive (for <code>manvi gusset-check</code>; Go's <code>fnmatch</code> runs all policy pattern matching). Beyond the standard library, the Go module takes only the allowlisted direct dependencies declared in <code>manvi/go.mod</code>.</p>
+        <p class="plane-desc">The <code>manvi</code> binary. Static on Linux (musl); macOS and Linux release builds link exactly one Rust archive, the Gusset umbrella archive (for <code>manvi gusset-check</code>; <code>manvi serve</code>'s host policy gates also ask it, and Go's <code>fnmatch</code> runs all other policy pattern matching). Beyond the standard library, the Go module takes only the allowlisted direct dependencies declared in <code>manvi/go.mod</code>.</p>
         <ul class="component-list">
           <li><span class="pkg">manvi/agent</span> <span class="role">Turn/step state machine</span></li>
           <li><span class="pkg">manvi/llm</span> <span class="role">Anthropic, Bedrock, Gemini, Labs proxy, xAI, local models</span></li>
@@ -1154,7 +1154,7 @@
 
     <div class="callout">
       <!-- BEGIN GENERATED: visual-guide-gusset-callout -->
-      <strong>The one linked archive (and where policy matching runs).</strong> Go's <code>fnmatch</code> answers every policy pattern question on every platform (secret paths, protected paths, planned-file globs, command allowlists) — both in cgo release binaries and in <code>CGO_ENABLED=0</code> builds, and no policy gate calls the Gusset engine. macOS and Linux release binaries link the <strong>Gusset</strong> umbrella archive (statically via musl on Linux) for the <code>manvi gusset-check</code> boundary and panic-firewall self-test; Windows and <code>CGO_ENABLED=0</code> builds omit the archive and return <code>ErrNotLinked</code> from <code>manvi gusset-check</code>.
+      <strong>The one linked archive (and where policy matching runs).</strong> Go's <code>fnmatch</code> answers policy pattern questions (secret paths, protected paths, planned-file globs, command allowlists), except that where the archive is linked the host policy gates of <code>manvi serve</code> ask the Gusset engine and refuse when it fails. macOS and Linux release binaries link the <strong>Gusset</strong> umbrella archive (statically via musl on Linux) for the <code>manvi gusset-check</code> boundary and panic-firewall self-test; Windows and <code>CGO_ENABLED=0</code> builds omit the archive and return <code>ErrNotLinked</code> from <code>manvi gusset-check</code>.
       <!-- END GENERATED: visual-guide-gusset-callout -->
     </div>
 
@@ -1549,7 +1549,7 @@ const COMPONENTS = [
     fail: 'Local-model wire quirks (Hermes and Qwen3 XML tool calls, think tags, truncation) are recovered at the wire level.' },
   { group: GO, kind: 'go', lang: 'Go (DevCouncil module)', name: 'gate + policy',
     owns: 'The write and command ladders, posture, grant consultation and TUI approval. Rule definitions are pure in policy; gate combines them with grants and posture.',
-    reach: 'In-process; asked about every write and every command. Go\'s fnmatch decides every pattern question on every platform (both cgo and CGO_ENABLED=0 builds).',
+    reach: 'In-process; asked about every write and every command. Go\'s fnmatch decides every pattern question, except in manvi serve\'s host gates where the Gusset engine is linked.',
     fail: 'Policy gates never call the Gusset engine; rule evaluation is deterministic and in-process.' },
   { group: GO, kind: 'go', lang: 'Go (DevCouncil module)', name: 'grants',
     owns: 'The override ledger. Human and agent grants with mandatory justification, scoped patterns and a bounded TTL (15 minutes by default).',
@@ -1594,13 +1594,13 @@ const COMPONENTS = [
     fail: 'Code-graph tools are unavailable without it; see manvi doctor for what was found.' },
   { group: RS, kind: 'rust', lang: 'Rust', name: 'dc-glob',
     owns: 'CPython fnmatch semantics (* crosses directory separators, character classes behave the same). Implemented twice, in Rust and in Go, pinned by a shared 775-case parity fixture.',
-    reach: 'A library, never a process. Linked into dcverify on the Rust side, while Go policy gates use Go\'s fnmatch on every platform.',
+    reach: 'A library, never a process. Linked into dcverify on the Rust side, and into manvi serve\'s host policy gates through the Gusset archive; other Go gates use Go\'s fnmatch.',
     fail: 'Both implementations are held identical by the 775-case CPython fnmatch parity fixture.' },
 
   { group: LK, kind: 'link', lang: 'Rust archive, linked via cgo', name: 'Gusset engine',
-    owns: 'DevCouncil\'s shared Gusset umbrella archive, linked into macOS/Linux release binaries for the manvi gusset-check boundary and panic-firewall self-test (policy pattern matching runs in Go\'s fnmatch).',
+    owns: 'DevCouncil\'s shared Gusset umbrella archive, linked into macOS/Linux release binaries for the manvi gusset-check boundary and panic-firewall self-test and manvi serve\'s host policy gates (all other policy pattern matching runs in Go\'s fnmatch).',
     reach: 'The one linked archive in macOS/Linux release binaries (static against musl on Linux, so each target builds on a native runner). manvi gusset-check proves it, including a deliberate Rust panic that must surface as ErrPanic then ErrPoisoned.',
-    fail: 'Windows and CGO_ENABLED=0 builds omit the archive and return ErrNotLinked from manvi gusset-check; policy checks are unaffected because they use Go\'s fnmatch. The handle is released on exit with a bounded 2 s join.' }
+    fail: 'Windows and CGO_ENABLED=0 builds omit the archive and return ErrNotLinked from manvi gusset-check; their policy checks use Go\'s fnmatch. A linked engine that fails makes the gate refuse. The handle is released on exit with a bounded 2 s join.' }
 ];
 
 function renderExplorer() {
