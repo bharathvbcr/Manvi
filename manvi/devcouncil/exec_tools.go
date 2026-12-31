@@ -138,7 +138,10 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		offloaded bool
 		advisory  execAdvisory
 	)
-	var leaseNotes []string
+	var (
+		leaseNotes   []string
+		leaseLossErr error
+	)
 	if offloadTimeout > 0 {
 		offloadCtx, offloadCancel := context.WithTimeout(ctx, offloadTimeout)
 		defer offloadCancel()
@@ -148,7 +151,7 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 			if split.refused != nil {
 				return *split.refused
 			}
-			outText, exitCode, timedOut, runErr = split.out, split.exitCode, split.timedOut, split.runErr
+			outText, exitCode, timedOut, runErr, leaseLossErr = split.out, split.exitCode, split.timedOut, split.runErr, split.leaseLossErr
 			activeTimeout = split.timeout
 			offloaded = true
 		} else {
@@ -162,11 +165,24 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		if local.refused != nil {
 			return *local.refused
 		}
-		outText, exitCode, timedOut, runErr = local.out, local.exitCode, local.timedOut, local.runErr
+		outText, exitCode, timedOut, runErr, leaseLossErr = local.out, local.exitCode, local.timedOut, local.runErr, local.leaseLossErr
 	}
 	elapsed := time.Since(start)
 
-	res := r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed, activeTimeout)
+	var res tools.Result
+	if leaseLossErr != nil {
+		leaseNotes = append(leaseNotes, fmt.Sprintf("mac lease lost during execution: %v", leaseLossErr))
+		msg := fmt.Sprintf("command cancelled due to Mac build lease loss (%v)", leaseLossErr)
+		if trimmed := strings.TrimRight(outText, "\n"); trimmed != "" {
+			msg += ":\n" + trimmed
+		}
+		res = annotate(tools.Result{
+			Text:    msg,
+			IsError: true,
+		}, decision)
+	} else {
+		res = r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed, activeTimeout)
+	}
 	// After the command however it ended, including a timeout or a failure.
 	guardFinished = true
 	violation, between := r.guardFinish(ctx, run, args.Command)
@@ -200,50 +216,61 @@ func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout t
 	// Acquire a PID-bound Mac host build lease outside containedShellArgv
 	// (never inside the Seatbelt/bwrap sandbox) using its own capped wait
 	// independent of the 5-minute command execution timeout.
-	leaseCtx, releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "adhoc", "manvi:exec")
+	lease, leaseErr := r.acquireMacLease(ctx, command, "adhoc", "manvi:exec")
 	if leaseErr != nil {
 		refused := tools.Errorf("acquiring Mac build lease: %v", leaseErr)
 		return phaseOutcome{refused: &refused}
 	}
-	if leaseNote != "" {
-		*leaseNotes = append(*leaseNotes, leaseNote)
+	if lease.degradedNote != "" {
+		*leaseNotes = append(*leaseNotes, lease.degradedNote)
 	}
-	defer releaseLease()
+	defer lease.release()
 
-	cmdCtx, cancel := context.WithTimeout(leaseCtx, timeout)
+	cmdCtx, cancel := context.WithTimeout(lease.ctx, timeout)
 	defer cancel()
 
 	// Containment is built after the gate and before anything runs, and an
 	// argv that could not be contained is never run uncontained.
 	wrapped, err := r.containedShellArgv(cmdCtx, command)
 	if err != nil {
+		if lossErr := lease.lossErr(); lossErr != nil {
+			return phaseOutcome{timeout: timeout, leaseLossErr: lossErr}
+		}
 		refused := tools.Errorf("%v", err)
 		return phaseOutcome{refused: &refused}
 	}
 	defer func() { _ = wrapped.Close() }()
 
-	env, clamp := r.localExecEnvDetailedFor(r.deps.Root, leaseAcquired)
+	env, clamp := r.localExecEnvDetailedFor(r.deps.Root, lease.acquired)
 	advisory.applyClamp(clamp)
 
 	outText, exitCode, timedOut, runErr := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
-	if lostErr := macLeaseLostCause(leaseCtx); lostErr != nil {
-		*leaseNotes = append(*leaseNotes, fmt.Sprintf("mac build lease lost during execution (%v); command cancelled", lostErr))
-		timedOut = false
-		runErr = lostErr
+	leaseLossErr, leaseWarning := lease.endedCommand(exitCode, runErr)
+	if leaseWarning != "" {
+		*leaseNotes = append(*leaseNotes, leaseWarning)
 	}
-	return phaseOutcome{out: outText, exitCode: exitCode, timedOut: timedOut, timeout: timeout, runErr: runErr}
+	return phaseOutcome{
+		out:          outText,
+		exitCode:     exitCode,
+		timedOut:     timedOut,
+		timeout:      timeout,
+		runErr:       runErr,
+		leaseLossErr: leaseLossErr,
+	}
 }
 
 // phaseOutcome is the result of one phase, or of a command run as phases: then
 // exitCode, timedOut, timeout and runErr are those of the last phase that ran.
-// refused is set when the phase could not start.
+// refused is set when the phase could not start, and leaseLossErr when the phase
+// was cancelled because its Mac build lease was lost.
 type phaseOutcome struct {
-	out      string
-	exitCode int
-	timedOut bool
-	timeout  time.Duration
-	runErr   error
-	refused  *tools.Result
+	out          string
+	exitCode     int
+	timedOut     bool
+	timeout      time.Duration
+	runErr       error
+	leaseLossErr error
+	refused      *tools.Result
 }
 
 // execSplitCommand runs the forge phase and then the local one, as `&&` or `;`
@@ -287,10 +314,10 @@ func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTime
 				res.refused = refused
 				return res
 			}
-			out, res.exitCode, res.timedOut, res.timeout, res.runErr = local.out, local.exitCode, local.timedOut, local.timeout, local.runErr
+			out, res.exitCode, res.timedOut, res.timeout, res.runErr, res.leaseLossErr = local.out, local.exitCode, local.timedOut, local.timeout, local.runErr, local.leaseLossErr
 		}
 		appendOut(out)
-		if res.timedOut || res.runErr != nil {
+		if res.timedOut || res.runErr != nil || res.leaseLossErr != nil {
 			break
 		}
 	}

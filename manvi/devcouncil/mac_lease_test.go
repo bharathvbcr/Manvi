@@ -27,6 +27,9 @@ func TestMacLeaseForgeSchedV1ContractFixture(t *testing.T) {
 		AcquireRequest          map[string]any `json:"acquire_request"`
 		AcquireGrantResponse    map[string]any `json:"acquire_grant_response"`
 		AcquireRefusedResponse  map[string]any `json:"acquire_refused_response"`
+		RenewRequest            map[string]any `json:"renew_request"`
+		RenewResponse           map[string]any `json:"renew_response"`
+		RenewRefusedResponse    map[string]any `json:"renew_refused_response"`
 		ReleaseRequest          map[string]any `json:"release_request"`
 		ReleaseResponse         map[string]any `json:"release_response"`
 		VersionMismatchResponse map[string]any `json:"version_mismatch_response"`
@@ -37,8 +40,14 @@ func TestMacLeaseForgeSchedV1ContractFixture(t *testing.T) {
 	if fixture.ProtocolVersion != macLeaseProtocolVersion {
 		t.Fatalf("fixture protocol_version = %d, want %d", fixture.ProtocolVersion, macLeaseProtocolVersion)
 	}
+	if len(fixture.RenewRequest) == 0 || len(fixture.RenewResponse) == 0 || len(fixture.RenewRefusedResponse) == 0 {
+		t.Fatalf("contract fixture missing renew_request, renew_response, or renew_refused_response")
+	}
+	if _, ok := fixture.AcquireRequest["ttl_sec"]; !ok {
+		t.Fatalf("contract fixture acquire_request missing ttl_sec")
+	}
 
-	// Verify Manvi's acquire request encodes identically to the v1 contract.
+	// Verify Manvi's acquire request (including ttl_sec) encodes identically to the v1 contract.
 	acqReq := macLeaseRequest{
 		V:          macLeaseProtocolVersion,
 		Op:         "acquire",
@@ -48,6 +57,7 @@ func TestMacLeaseForgeSchedV1ContractFixture(t *testing.T) {
 		PID:        4242,
 		Wait:       true,
 		TimeoutSec: 600,
+		TTLSec:     60,
 	}
 	acqBytes, err := json.Marshal(acqReq)
 	if err != nil {
@@ -60,6 +70,27 @@ func TestMacLeaseForgeSchedV1ContractFixture(t *testing.T) {
 	for k, want := range fixture.AcquireRequest {
 		if gotAcq[k] != want {
 			t.Errorf("acquire request field %q = %#v, want %#v", k, gotAcq[k], want)
+		}
+	}
+
+	// Verify Manvi's renew request encodes identically to the v1 contract.
+	renReq := macLeaseRequest{
+		V:      macLeaseProtocolVersion,
+		Op:     "renew",
+		ID:     "lease-20261215-120000-1",
+		TTLSec: 60,
+	}
+	renBytes, err := json.Marshal(renReq)
+	if err != nil {
+		t.Fatalf("marshal renew request: %v", err)
+	}
+	var gotRen map[string]any
+	if err := json.Unmarshal(renBytes, &gotRen); err != nil {
+		t.Fatalf("unmarshal renew request: %v", err)
+	}
+	for k, want := range fixture.RenewRequest {
+		if gotRen[k] != want {
+			t.Errorf("renew request field %q = %#v, want %#v", k, gotRen[k], want)
 		}
 	}
 
@@ -108,6 +139,32 @@ func TestMacLeaseForgeSchedV1ContractFixture(t *testing.T) {
 	}
 	if refused.V != 1 || refused.OK || refused.Code != 75 || refused.Error != "queue full" {
 		t.Fatalf("unexpected decoded refusal: %+v", refused)
+	}
+
+	// Verify renew response decoding.
+	renRespBytes, err := json.Marshal(fixture.RenewResponse)
+	if err != nil {
+		t.Fatalf("marshal fixture renew response: %v", err)
+	}
+	var renResp macLeaseResponse
+	if err := json.Unmarshal(renRespBytes, &renResp); err != nil {
+		t.Fatalf("decode renew response: %v", err)
+	}
+	if renResp.V != 1 || !renResp.OK || renResp.Lease == nil || renResp.Lease.ID != "lease-20261215-120000-1" {
+		t.Fatalf("unexpected decoded renew response: %+v", renResp)
+	}
+
+	// Verify renew refusal response decoding.
+	renRefBytes, err := json.Marshal(fixture.RenewRefusedResponse)
+	if err != nil {
+		t.Fatalf("marshal fixture renew refusal: %v", err)
+	}
+	var renRef macLeaseResponse
+	if err := json.Unmarshal(renRefBytes, &renRef); err != nil {
+		t.Fatalf("decode renew refusal response: %v", err)
+	}
+	if renRef.V != 1 || renRef.OK || renRef.Code != 75 || !strings.Contains(renRef.Error, "unknown lease") {
+		t.Fatalf("unexpected decoded renew refusal: %+v", renRef)
 	}
 
 	// Verify release response decoding.
@@ -244,15 +301,15 @@ func TestMacLeaseRejectsRelativeAndInRootSocket(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			reg := &Registry{deps: Deps{Root: root, LeaseBrokerSock: tc.sock}}
-			_, _, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:test")
+			lease, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:test")
 			if err == nil {
-				t.Fatalf("expected error for untrusted socket %q, got nil (acquired=%v note=%q)", tc.sock, acquired, note)
+				t.Fatalf("expected error for untrusted socket %q, got nil (acquired=%v note=%q)", tc.sock, lease.acquired, lease.degradedNote)
 			}
 			var retryErr *macLeaseRetryableError
 			if !errors.As(err, &retryErr) || !retryErr.Retryable() {
 				t.Fatalf("expected retryable error, got %T: %v", err, err)
 			}
-			if acquired {
+			if lease.acquired {
 				t.Fatalf("expected acquired=false for rejected socket")
 			}
 		})
@@ -390,9 +447,9 @@ func TestMacLeaseAcquireSendsTTLRenewsPast2xTTLAndStopsOnRelease(t *testing.T) {
 	})
 
 	reg := &Registry{deps: Deps{Root: t.TempDir(), LeaseBrokerSock: sock}}
-	_, release, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
-	if err != nil || !acquired || note != "" {
-		t.Fatalf("acquireMacLease failed: acquired=%v note=%q err=%v", acquired, note, err)
+	lease, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+	if err != nil || !lease.acquired || lease.degradedNote != "" {
+		t.Fatalf("acquireMacLease failed: acquired=%v note=%q err=%v", lease.acquired, lease.degradedNote, err)
 	}
 
 	// Simulate a command running longer than 2x the 1s TTL.
@@ -414,9 +471,12 @@ func TestMacLeaseAcquireSendsTTLRenewsPast2xTTLAndStopsOnRelease(t *testing.T) {
 	if renewsSoFar < 4 {
 		t.Fatalf("expected >= 4 renewals over 2.3s at 250ms interval, got %d", renewsSoFar)
 	}
+	if lease.lossErr() != nil {
+		t.Fatalf("expected nil lease lossErr during healthy renewal, got %v", lease.lossErr())
+	}
 
 	// Stop renewal and release cleanly.
-	release()
+	lease.release()
 
 	// Wait longer than one renew interval to verify the renewal ticker stopped before release.
 	time.Sleep(400 * time.Millisecond)
@@ -519,11 +579,11 @@ func TestMacLeaseFallsBackCleanlyWhenOlderBrokerRejectsTTLSec(t *testing.T) {
 	})
 
 	reg := &Registry{deps: Deps{Root: t.TempDir(), LeaseBrokerSock: sock}}
-	_, release, acquired, _, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
-	if err != nil || !acquired {
-		t.Fatalf("expected fallback acquire to succeed, got acquired=%v err=%v", acquired, err)
+	lease, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+	if err != nil || !lease.acquired {
+		t.Fatalf("expected fallback acquire to succeed, got acquired=%v err=%v", lease.acquired, err)
 	}
-	release()
+	lease.release()
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -642,23 +702,23 @@ func TestMacLeaseBackgroundRenewFailureSurfacesDegradedWarning(t *testing.T) {
 			}}
 
 			// 1. Direct acquireMacLease exposes the renewal failure as the lease context's cause.
-			leaseCtx, release, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
-			if err != nil || !acquired || note != "" {
-				t.Fatalf("acquireMacLease failed: acquired=%v note=%q err=%v", acquired, note, err)
+			lease, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+			if err != nil || !lease.acquired || lease.degradedNote != "" {
+				t.Fatalf("acquireMacLease failed: acquired=%v note=%q err=%v", lease.acquired, lease.degradedNote, err)
 			}
 			select {
 			case <-renewHit:
 			case <-time.After(2 * time.Second):
-				release()
+				lease.release()
 				t.Fatal("timed out waiting for background renew call")
 			}
 			select {
-			case <-leaseCtx.Done():
+			case <-lease.ctx.Done():
 			case <-time.After(2 * time.Second):
 				t.Error("the lease context was not cancelled by the refused renewal")
 			}
-			release()
-			warn := fmt.Sprint(macLeaseLostCause(leaseCtx))
+			lease.release()
+			warn := fmt.Sprint(lease.lossErr())
 			for _, want := range []string{leaseID, tc.wantCode, tc.errMsg} {
 				if !strings.Contains(warn, want) {
 					t.Errorf("lease loss = %q, want substring %q", warn, want)
