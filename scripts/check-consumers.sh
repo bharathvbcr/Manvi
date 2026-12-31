@@ -69,6 +69,24 @@ check_go_version_floor() {
 	echo "check-consumers: Go version OK ($label: go $other_version, manvi: go $manvi_go_version)"
 }
 
+# DevCouncil is the other way round: manvi requires it, so it may declare less
+# than manvi, and a floor above manvi's is what Go would refuse.
+check_go_dependency_floor() {
+	local label="$1"
+	local go_mod="$2"
+	local other_version
+	other_version=$(awk '/^go /{print $2; exit}' "$go_mod")
+	if [ -z "$other_version" ]; then
+		echo "check-consumers: could not read go directive from $label ($go_mod)" >&2
+		exit 1
+	fi
+	if [ "$(printf '%s\n%s\n' "$manvi_go_version" "$other_version" | sort -V | tail -n 1)" != "$manvi_go_version" ]; then
+		echo "check-consumers: $label ($go_mod) declares go $other_version, above the go $manvi_go_version of manvi/go.mod, which requires it" >&2
+		exit 1
+	fi
+	echo "check-consumers: Go version OK ($label: go $other_version, manvi: go $manvi_go_version)"
+}
+
 # newest_go <go.mod>: the higher of its go line and manvi's, which is the least
 # a go.work using both may declare.
 newest_go() {
@@ -88,7 +106,7 @@ fi
 check_go_version_floor "Jarvis" "$jarvis/go.mod"
 
 if [ -f "$devcouncil/backend/go_orchestrator/go.mod" ]; then
-	check_go_version_floor "DevCouncil" "$devcouncil/backend/go_orchestrator/go.mod"
+	check_go_dependency_floor "DevCouncil" "$devcouncil/backend/go_orchestrator/go.mod"
 fi
 
 if [ -f "$gitpulse/go/go.mod" ]; then

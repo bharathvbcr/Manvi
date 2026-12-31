@@ -508,6 +508,18 @@ test("consumers: a Jarvis on a newer Go patch than Manvi's floor passes", () => 
   assert.equal(run.status, 0, run.out);
 });
 
+// manvi requires DevCouncil, so its floor may be below manvi's and not above it.
+test("consumers: DevCouncil, which manvi requires, may declare a lower Go and not a higher one", () => {
+  for (const [goVersion, ok] of [["1.26.9", true], [MANVI_GO_VERSION, true], ["1.27.99", false]]) {
+    const dir = mkdtempSync(path.join(tmpdir(), "gate-devcouncil-"));
+    mkdirSync(path.join(dir, "backend", "go_orchestrator"), { recursive: true });
+    writeFileSync(path.join(dir, "backend", "go_orchestrator", "go.mod"), `module example.com/dc\n\ngo ${goVersion}\n`);
+    const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis(), MANVI_CONSUMER_DEVCOUNCIL: dir });
+    assert.equal(run.status === 0, ok, run.out);
+    if (!ok) assert.match(run.out, /above the go \S+ of manvi\/go\.mod/);
+  }
+});
+
 test("consumers: control — a Jarvis that builds and vets passes and says what it covered", () => {
   const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis() });
   assert.equal(run.status, 0, run.out);

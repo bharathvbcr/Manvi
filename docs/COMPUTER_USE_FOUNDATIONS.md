@@ -167,6 +167,22 @@ runs fence the broker and record its newer epoch, including the terminal `fence`
 event. Clean completion keeps its last capture epoch. Recorder failures remain
 errors and any unresolved delivery remains `outcome_unknown`.
 
+A run and the session it drives share one `computer.SessionMode`, and the broker
+and the runner both hold to it. A `schema_version` 2 step that no broker serves
+follows the same mode:
+
+| Mode | Desktop steps | `http_request`, `exec_script`, `run_command` | `run_applescript`, `run_browser_script` |
+| --- | --- | --- | --- |
+| `drive` | dispatched | run | run |
+| `background` | accessibility actions only, never focus | run | refused: a script can take the foreground |
+| `dry_run` | resolved and validated, no input | judged by the host's policy, not run | judged, not run |
+| `guide` | marked by a click-through overlay | judged, not run | judged, not run |
+
+A step that was only judged leaves a `planned_action` record and a `dry_run`
+receipt, and the plan goes on. If the step declares an output, the run ends there
+as not sent, because nothing produced the value. A change effect asks for its
+approval in every mode.
+
 Approval binds epoch, action and reviewed observation. After explicit approval,
 the runner focuses the attached window, captures it again and compares private
 semantic form state, including protected values. Focus, timestamp, observation
