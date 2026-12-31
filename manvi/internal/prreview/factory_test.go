@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/Manvi/manvi/internal/hostprogram"
 	"github.com/bharathvbcr/Manvi/manvi/llm/anthropic"
 	"github.com/bharathvbcr/Manvi/manvi/llm/bedrock"
 	"github.com/bharathvbcr/Manvi/manvi/llm/local"
@@ -158,6 +159,47 @@ func TestNewModuleWiresDepsAndRunsCleanup(t *testing.T) {
 	cleanup() // idempotent
 	if !cleaned {
 		t.Fatalf("expected cleanup callback to run")
+	}
+}
+
+func TestNewModulePropagatesHostprogramRefused(t *testing.T) {
+	mapComp := hostprogram.Setting("MANVI_MAP_BINARY", "devmap", "off")
+	verifyComp := hostprogram.Setting("MANVI_VERIFY_BINARY", "dcverify", "dcverify")
+	grepComp := hostprogram.Setting("MANVI_GREP_BINARY", "dcgrep", "none")
+
+	mod, cleanup, err := NewModule(ModuleConfig{
+		Getenv:          func(string) string { return "" },
+		MapBinary:       mapComp.Path,
+		MapChosen:       mapComp.Chosen,
+		MapRefused:      mapComp.Refused,
+		VerifierBinary:  verifyComp.Path,
+		VerifierChosen:  verifyComp.Chosen,
+		VerifierRefused: verifyComp.Refused,
+		GrepBinary:      grepComp.Path,
+		GrepChosen:      grepComp.Chosen,
+		GrepRefused:     grepComp.Refused,
+	})
+	if err != nil {
+		t.Fatalf("NewModule: %v", err)
+	}
+	defer cleanup()
+
+	if mod.Deps.VerifierRefused != verifyComp.Refused {
+		t.Errorf("VerifierRefused = %q, want %q", mod.Deps.VerifierRefused, verifyComp.Refused)
+	}
+	if mod.Deps.GrepRefused != grepComp.Refused {
+		t.Errorf("GrepRefused = %q, want %q", mod.Deps.GrepRefused, grepComp.Refused)
+	}
+
+	// Devmap pool created by NewModule must return the refusal error instead of
+	// an exec error on the synthetic /manvi-... path.
+	dm := mod.Deps.Devmap(context.Background(), t.TempDir())
+	_, statusErr := dm.Status(context.Background())
+	if statusErr == nil {
+		t.Fatal("expected Devmap.Status refusal error, got nil")
+	}
+	if statusErr.Error() != mapComp.Refused {
+		t.Errorf("Devmap.Status err = %q, want %q", statusErr.Error(), mapComp.Refused)
 	}
 }
 

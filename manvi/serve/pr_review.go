@@ -467,6 +467,9 @@ type PRReviewDeps struct {
 	VerifierChosen, GrepChosen bool
 	// VerifierRejected says a dcverify was found at start and not taken.
 	VerifierRejected bool
+	// VerifierRefused and GrepRefused, when set, say why the person's setting
+	// runs nothing.
+	VerifierRefused, GrepRefused string
 	// RedactBinary is the optional pinned dcredact executable path.
 	// It is validated to lie strictly outside the untrusted checkout root.
 	RedactBinary string
@@ -3732,7 +3735,12 @@ func (m *PRReviewModule) verifyAutoFixWorktreeWithRoot(ctx context.Context, devm
 }
 
 func (m *PRReviewModule) verifier() hostprogram.Component {
-	return hostprogram.Component{Path: strings.TrimSpace(m.Deps.VerifierBinary), Chosen: m.Deps.VerifierChosen}
+	return hostprogram.Component{
+		Path:     strings.TrimSpace(m.Deps.VerifierBinary),
+		Chosen:   m.Deps.VerifierChosen,
+		Rejected: m.Deps.VerifierRejected,
+		Refused:  m.Deps.VerifierRefused,
+	}
 }
 
 func (m *PRReviewModule) verifyAutoFixWorktreeWithDevmap(ctx context.Context, devmapRoot, wtDir string, changed []string, affectedTests []string, expectedIndex *mapclient.Status) (string, error) {
@@ -3740,7 +3748,7 @@ func (m *PRReviewModule) verifyAutoFixWorktreeWithDevmap(ctx context.Context, de
 	// Deterministic dcverify path-scoped rigor checks. Nothing else checks the
 	// patch, so with no verifier configured it is not verified: reporting it
 	// so would make an unexamined patch look like one that passed.
-	if m.Deps.NewVerifier == nil && strings.TrimSpace(m.Deps.VerifierBinary) == "" {
+	if m.Deps.NewVerifier == nil && strings.TrimSpace(m.Deps.VerifierBinary) == "" && m.Deps.VerifierRefused == "" {
 		return "dcverify:not_configured", errors.New("no dcverify is configured, so nothing checked the patch")
 	}
 	newVerifier := m.Deps.NewVerifier
