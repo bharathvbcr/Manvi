@@ -1,6 +1,6 @@
 //! macOS operations run only in a disposable helper process. All AX references are
 //! retained locally, checked by CoreFoundation type ID, and dropped before exit.
-use crate::input_guard;
+use crate::{input_guard, keyboard_layout::KeyboardLayout, rules};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
@@ -22,7 +22,7 @@ use objc2_app_kit::{
 };
 use objc2_application_services::{AXError, AXIsProcessTrusted, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
+    CFArray, CFBoolean, CFNumber, CFRetained, CFString, CFType, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGImage, CGPreflightScreenCaptureAccess};
 use objc2_foundation::{NSDate, NSDictionary, NSError, NSRunLoop, NSString};
@@ -567,6 +567,8 @@ fn describe(
         attr(element, "AXValue")?.and_then(|v| {
             if let Ok(b) = v.clone().downcast::<CFBoolean>() {
                 Some(if b.value() { "on".into() } else { "off".into() })
+            } else if let Ok(n) = v.clone().downcast::<CFNumber>() {
+                n.as_i64().and_then(rules::toggle_state).map(str::to_owned)
             } else if let Ok(s) = v.downcast::<CFString>() {
                 match s.to_string().as_str() {
                     "1" | "true" | "on" => Some("on".into()),
@@ -894,9 +896,11 @@ struct MacReadbackSource {
     window: Window,
 }
 
-impl ReadbackSource for MacReadbackSource {
-    fn window_title(&mut self) -> Result<String> {
-        let (w, _) = capture(
+impl MacReadbackSource {
+    /// Reads the window again by its ID. The accessibility window is found by title
+    /// and position, and the action may just have changed either.
+    fn refresh(&mut self) -> Result<()> {
+        let (window, _) = capture(
             &Attach {
                 pid: self.window.pid,
                 window_id: Some(self.window.window_id),
@@ -907,10 +911,24 @@ impl ReadbackSource for MacReadbackSource {
             },
             false,
         )?;
-        self.window = w;
+        if window.process_identity != self.window.process_identity {
+            return Err(err(
+                "process_changed",
+                "Application process identity changed",
+            ));
+        }
+        self.window = window;
+        Ok(())
+    }
+}
+
+impl ReadbackSource for MacReadbackSource {
+    /// The title the last tree was read under.
+    fn window_title(&mut self) -> Result<String> {
         Ok(self.window.title.clone())
     }
     fn tree(&mut self) -> Result<Vec<Node>> {
+        self.refresh()?;
         let (_, nodes, _, _) = tree(&self.window)?;
         Ok(nodes)
     }
@@ -926,16 +944,7 @@ fn try_ax_background_scroll(element: &AXUIElement, scroll_y: i32) -> Result<bool
     if scroll_y == 0 {
         return Ok(false);
     }
-    let step_action = if scroll_y < 0 {
-        "AXIncrement"
-    } else {
-        "AXDecrement"
-    };
-    let page_action = if scroll_y < 0 {
-        "AXScrollDownByPage"
-    } else {
-        "AXScrollUpByPage"
-    };
+    let (step_action, page_action) = rules::scroll_actions(scroll_y);
     let steps = scroll_y.unsigned_abs().min(20);
     let mut cursor = Some(CFRetained::from(element));
     for _ in 0..8 {
@@ -1256,10 +1265,13 @@ fn act(
                     "Key chord requires a normalized key token",
                 )
             })?;
-            let key = macos_enigo_key(key_token)?;
+            let (key, needs_shift) = macos_enigo_key(key_token)?;
             let mut mods = Vec::new();
             for m in action.modifiers.as_deref().unwrap_or(&[]) {
                 mods.push(macos_enigo_modifier(m)?);
+            }
+            if needs_shift && !mods.contains(&Key::Shift) {
+                mods.push(Key::Shift);
             }
             let settings = Settings {
                 open_prompt_to_get_permissions: false,
@@ -1335,52 +1347,54 @@ fn macos_enigo_modifier(token: &str) -> Result<Key> {
     }
 }
 
-fn macos_enigo_key(token: &str) -> Result<Key> {
+/// The key for a chord token, and whether the current layout types it only with
+/// Shift held. Without that Shift the chord would be another key's shortcut.
+fn macos_enigo_key(token: &str) -> Result<(Key, bool)> {
     if token.len() == 1 {
         let ch = token
             .chars()
             .next()
             .ok_or_else(|| err("invalid_action", "Key chord key token is empty"))?;
-        let key = Key::Unicode(ch);
-        // Enigo answers key code 0, the ANSI "a" key, for a character the current
-        // layout cannot type. Pressing that would run some other shortcut.
-        if ch != 'a' && u16::try_from(key).unwrap_or(0) == 0 {
-            return Err(err(
-                "keyboard_mapping_unavailable",
-                "Key chord cannot be represented by the current keyboard layout",
-            ));
-        }
-        return Ok(key);
+        let layout = KeyboardLayout::current()?;
+        let key =
+            rules::character_key(ch, |code, shift| layout.types(code, shift)).ok_or_else(|| {
+                err(
+                    "keyboard_mapping_unavailable",
+                    "Key chord cannot be represented by the current keyboard layout",
+                )
+            })?;
+        return Ok((Key::Other(u32::from(key.code)), key.shift));
     }
-    match token {
-        "enter" => Ok(Key::Return),
-        "tab" => Ok(Key::Tab),
-        "escape" => Ok(Key::Escape),
-        "space" => Ok(Key::Space),
-        "backspace" => Ok(Key::Backspace),
-        "delete" => Ok(Key::Delete),
-        "up" => Ok(Key::UpArrow),
-        "down" => Ok(Key::DownArrow),
-        "left" => Ok(Key::LeftArrow),
-        "right" => Ok(Key::RightArrow),
-        "home" => Ok(Key::Home),
-        "end" => Ok(Key::End),
-        "page_up" => Ok(Key::PageUp),
-        "page_down" => Ok(Key::PageDown),
-        "f1" => Ok(Key::F1),
-        "f2" => Ok(Key::F2),
-        "f3" => Ok(Key::F3),
-        "f4" => Ok(Key::F4),
-        "f5" => Ok(Key::F5),
-        "f6" => Ok(Key::F6),
-        "f7" => Ok(Key::F7),
-        "f8" => Ok(Key::F8),
-        "f9" => Ok(Key::F9),
-        "f10" => Ok(Key::F10),
-        "f11" => Ok(Key::F11),
-        "f12" => Ok(Key::F12),
-        _ => Err(err("invalid_action", "Unsupported key chord key token")),
-    }
+    let key = match token {
+        "enter" => Key::Return,
+        "tab" => Key::Tab,
+        "escape" => Key::Escape,
+        "space" => Key::Space,
+        "backspace" => Key::Backspace,
+        "delete" => Key::Delete,
+        "up" => Key::UpArrow,
+        "down" => Key::DownArrow,
+        "left" => Key::LeftArrow,
+        "right" => Key::RightArrow,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "page_up" => Key::PageUp,
+        "page_down" => Key::PageDown,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
+        _ => return Err(err("invalid_action", "Unsupported key chord key token")),
+    };
+    Ok((key, false))
 }
 
 pub fn execute(request: WorkerRequest) -> Result<Value> {
