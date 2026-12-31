@@ -1277,6 +1277,16 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				a.Text = &text
 			}
 		}
+		if a.Kind == "key_chord" {
+			if err := workflow.ValidateKeyChord(command.Step.Modifiers, command.Step.Key); err != nil {
+				r.err = err
+				return r
+			}
+			if len(command.Step.Modifiers) > 0 {
+				a.Modifiers = append([]string(nil), command.Step.Modifiers...)
+			}
+			a.Key = command.Step.Key
+		}
 		if opts.Mode == ModeGuide {
 			ov, ok := opts.Desktop.(Overlayer)
 			if !ok {
@@ -1602,6 +1612,8 @@ func guideOverlayLabel(opts RunOptions, command workflow.Command, a Action, targ
 		} else {
 			label = fmt.Sprintf("Enter value in %s", target)
 		}
+	case "key_chord":
+		label = fmt.Sprintf("Press %s in %s", strings.Join(append(append([]string(nil), a.Modifiers...), a.Key), "+"), target)
 	case "scroll":
 		if a.ScrollY != nil {
 			label = fmt.Sprintf("Scroll %s (%d)", target, *a.ScrollY)

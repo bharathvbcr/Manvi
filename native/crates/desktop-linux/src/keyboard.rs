@@ -151,6 +151,116 @@ pub(super) fn plan(
     Ok(result)
 }
 
+fn key_token_to_keysym(token: &str) -> Option<u32> {
+    if let [b] = token.as_bytes() {
+        return Some(u32::from(*b));
+    }
+    Some(match token {
+        "enter" => 0xff0d,
+        "tab" => 0xff09,
+        "escape" => 0xff1b,
+        "space" => 0x0020,
+        "backspace" => 0xff08,
+        "delete" => 0xffff,
+        "up" => 0xff52,
+        "down" => 0xff54,
+        "left" => 0xff51,
+        "right" => 0xff53,
+        "home" => 0xff50,
+        "end" => 0xff57,
+        "page_up" => 0xff55,
+        "page_down" => 0xff56,
+        "f1" => 0xffbe,
+        "f2" => 0xffbf,
+        "f3" => 0xffc0,
+        "f4" => 0xffc1,
+        "f5" => 0xffc2,
+        "f6" => 0xffc3,
+        "f7" => 0xffc4,
+        "f8" => 0xffc5,
+        "f9" => 0xffc6,
+        "f10" => 0xffc7,
+        "f11" => 0xffc8,
+        "f12" => 0xffc9,
+        _ => return None,
+    })
+}
+
+/// One stroke for a chord of validated tokens.
+pub(super) fn plan_chord(
+    first: u8,
+    per: u8,
+    symbols: &[u32],
+    modifiers: &[u8],
+    chord_modifiers: &[String],
+    key_token: &str,
+) -> Result<Stroke> {
+    let fail = || {
+        DesktopError::new(
+            "keyboard_mapping_unavailable",
+            "Key chord cannot be represented safely by the current X11 keyboard mapping",
+        )
+    };
+    if per < 2
+        || symbols.is_empty()
+        || !symbols.len().is_multiple_of(usize::from(per))
+        || modifiers.is_empty()
+        || !modifiers.len().is_multiple_of(8)
+    {
+        return Err(fail());
+    }
+    let group = modifiers.len() / 8;
+    let rows = || {
+        symbols
+            .chunks_exact(usize::from(per))
+            .enumerate()
+            .filter_map(|(i, row)| Some((u8::try_from(usize::from(first) + i).ok()?, row)))
+    };
+    // A key only acts as a modifier while the server maps it to one.
+    let find_mod = |wanted: [u32; 2], groups: std::ops::Range<usize>| {
+        wanted.into_iter().find_map(|symbol| {
+            rows().find_map(|(code, row)| {
+                (row[0] == symbol
+                    && modifiers[groups.start * group..groups.end * group].contains(&code))
+                .then_some(code)
+            })
+        })
+    };
+    let shift = || find_mod([0xffe1, 0xffe2], 0..1).ok_or_else(fail);
+    let mut held = Vec::with_capacity(chord_modifiers.len() + 1);
+    for name in chord_modifiers {
+        held.push(match name.as_str() {
+            "shift" => shift()?,
+            "ctrl" => find_mod([0xffe3, 0xffe4], 2..3).ok_or_else(fail)?,
+            "alt" => find_mod([0xffe9, 0xffea], 3..8).ok_or_else(fail)?,
+            "meta" => find_mod([0xffeb, 0xffec], 3..8).ok_or_else(fail)?,
+            _ => return Err(fail()),
+        });
+    }
+    let keysym = key_token_to_keysym(key_token).ok_or_else(fail)?;
+    let at_level = |level: usize| {
+        rows().find_map(|(code, row)| {
+            (row[level] == keysym && !modifiers.contains(&code)).then_some(code)
+        })
+    };
+    // A key that needs no shift is preferred wherever it is on the keyboard.
+    let code = match at_level(0) {
+        Some(code) => code,
+        None => {
+            let code = at_level(1).ok_or_else(fail)?;
+            let shift = shift()?;
+            if !held.contains(&shift) {
+                held.push(shift);
+            }
+            code
+        }
+    };
+    Ok(Stroke {
+        code,
+        modifiers: held,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +363,55 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn plans_key_chord_with_modifiers_and_rejects_unmapped_tokens() {
+        let map = [
+            0xffe1,
+            0xffe1, // code 8: Shift
+            0xffe3,
+            0xffe3, // code 9: Control
+            0xffe9,
+            0xffe9, // code 10: Alt
+            0xffeb,
+            0xffeb, // code 11: Super/Meta
+            0xff09,
+            0xff09, // code 12: Tab
+            b'f' as u32,
+            b'F' as u32, // code 13: f
+            b'=' as u32,
+            b'+' as u32, // code 14: = / +
+        ];
+        let modifiers = [8, 0, 9, 10, 0, 0, 11, 0];
+        let chord = plan_chord(
+            8,
+            2,
+            &map,
+            &modifiers,
+            &["ctrl".into(), "shift".into()],
+            "tab",
+        )
+        .unwrap();
+        assert_eq!(
+            chord,
+            Stroke {
+                code: 12,
+                modifiers: vec![9, 8],
+            }
+        );
+        let zoom_in = plan_chord(8, 2, &map, &modifiers, &["ctrl".into()], "+").unwrap();
+        assert_eq!(
+            zoom_in,
+            Stroke {
+                code: 14,
+                modifiers: vec![9, 8],
+            }
+        );
+        assert!(plan_chord(8, 2, &map, &modifiers, &["ctrl".into()], "unknown").is_err());
+        assert!(plan_chord(8, 2, &map, &modifiers, &["bogus".into()], "f").is_err());
+        // An Alt key that the server maps to no modifier would type plain "f".
+        let no_alt = [8, 0, 9, 0, 0, 0, 11, 0];
+        assert!(plan_chord(8, 2, &map, &no_alt, &["alt".into()], "f").is_err());
     }
 }

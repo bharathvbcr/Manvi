@@ -7,10 +7,11 @@ use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Receipt,
     ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, background_text, check_unobscured, err, now_ms, observe_requested,
-    revalidate_visual, same_target, settle_attach, validate_state,
+    WorkerRequest, background_text, check_chord_scope, check_unobscured, chord_key,
+    chord_recipient, err, now_ms, observe_requested, revalidate_visual, same_target, settle_attach,
+    validate_state,
 };
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
@@ -1092,6 +1093,12 @@ fn act(
     let mut pointer_motion =
         input_guard::check_semantic(expected_input)? == input_guard::Interference::PointerMotion;
     action.validate()?;
+    if matches!(action.kind, ActionKind::KeyChord) {
+        check_chord_scope(
+            action.modifiers.as_deref().unwrap_or_default(),
+            chord_key(action.key.as_deref())?,
+        )?;
+    }
     let fresh = current_window(window)?;
     let (root, nodes, complete, foreground) = tree(&fresh)?;
     if !complete {
@@ -1275,6 +1282,50 @@ fn act(
                 _ => unreachable!(),
             }
         }
+        ActionKind::KeyChord => {
+            if mode == SessionMode::Background || !foreground {
+                return Err(err(
+                    "foreground_mismatch",
+                    "A key chord requires the exact target window in the foreground",
+                ));
+            }
+            let (key, shifted) = macos_enigo_key(chord_key(action.key.as_deref())?)?;
+            let mut held = Vec::new();
+            for m in action.modifiers.as_deref().unwrap_or_default() {
+                held.push(macos_enigo_modifier(m)?);
+            }
+            if shifted && !held.contains(&Key::Shift) {
+                held.push(Key::Shift);
+            }
+            let settings = Settings {
+                open_prompt_to_get_permissions: false,
+                independent_of_keyboard_state: true,
+                ..Settings::default()
+            };
+            let mut input = Enigo::new(&settings)
+                .map_err(|e| DesktopError::new("input_unavailable", e.to_string()))?;
+            chord_recipient(actual, bool_attr(&element, "AXFocused")?.unwrap_or(false))?;
+            input_guard::check(expected_input)?;
+            let failed =
+                |e: enigo::InputError| DesktopError::new("input_failed", e.to_string()).uncertain();
+            let mut pressed = Vec::with_capacity(held.len());
+            let mut result = Ok(());
+            for m in held {
+                // Released below even when the press reports a failure.
+                pressed.push(m);
+                result = input.key(m, Direction::Press).map_err(failed);
+                if result.is_err() {
+                    break;
+                }
+            }
+            if result.is_ok() {
+                result = input.key(key, Direction::Click).map_err(failed);
+            }
+            for m in pressed.into_iter().rev() {
+                result = result.and(input.key(m, Direction::Release).map_err(failed));
+            }
+            result?;
+        }
     }
     Ok(Receipt {
         action_id: action.action_id.clone(),
@@ -1424,6 +1475,62 @@ fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
         }
         _ => Err(err("unknown_operation", "Unknown native helper operation")),
     }
+}
+
+fn macos_enigo_modifier(token: &str) -> Result<Key> {
+    match token {
+        "ctrl" => Ok(Key::Control),
+        "alt" => Ok(Key::Option),
+        "shift" => Ok(Key::Shift),
+        "meta" => Ok(Key::Meta),
+        _ => Err(err(
+            "invalid_action",
+            "Unsupported key chord modifier token",
+        )),
+    }
+}
+
+/// The key of a token, and whether it takes shift on this keyboard.
+fn macos_enigo_key(token: &str) -> Result<(Key, bool)> {
+    if let [character] = token.as_bytes() {
+        let (code, shifted) = crate::keyboard::keycode(*character).ok_or_else(|| {
+            err(
+                "keyboard_mapping_unavailable",
+                "The current keyboard layout has no key for this chord",
+            )
+        })?;
+        return Ok((Key::Other(u32::from(code)), shifted));
+    }
+    let key = match token {
+        "enter" => Key::Return,
+        "tab" => Key::Tab,
+        "escape" => Key::Escape,
+        "space" => Key::Space,
+        "backspace" => Key::Backspace,
+        "delete" => Key::Delete,
+        "up" => Key::UpArrow,
+        "down" => Key::DownArrow,
+        "left" => Key::LeftArrow,
+        "right" => Key::RightArrow,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "page_up" => Key::PageUp,
+        "page_down" => Key::PageDown,
+        "f1" => Key::F1,
+        "f2" => Key::F2,
+        "f3" => Key::F3,
+        "f4" => Key::F4,
+        "f5" => Key::F5,
+        "f6" => Key::F6,
+        "f7" => Key::F7,
+        "f8" => Key::F8,
+        "f9" => Key::F9,
+        "f10" => Key::F10,
+        "f11" => Key::F11,
+        "f12" => Key::F12,
+        _ => return Err(err("invalid_action", "Unsupported key chord key token")),
+    };
+    Ok((key, false))
 }
 
 #[cfg(test)]

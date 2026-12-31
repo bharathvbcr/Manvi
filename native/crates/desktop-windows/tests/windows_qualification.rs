@@ -291,6 +291,8 @@ mod live_windows {
                 x: None,
                 y: None,
                 scroll_y: None,
+                modifiers: None,
+                key: None,
                 effect: Effect::Change,
                 approval_id: None,
                 recovery_scope: None,

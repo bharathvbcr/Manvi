@@ -20,8 +20,9 @@ use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Receipt,
     ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, bounded_text, check_unobscured, encode_screenshot, err, now_ms,
-    observe_requested, revalidate_visual, same_target, settle_attach, validate_state,
+    WorkerRequest, bounded_text, check_chord_scope, check_unobscured, chord_key, chord_recipient,
+    encode_screenshot, err, now_ms, observe_requested, revalidate_visual, same_target,
+    settle_attach, validate_state,
 };
 use serde_json::{Value, json};
 use std::{
@@ -33,8 +34,9 @@ use x11rb::{
     connection::Connection,
     protocol::{
         xproto::{
-            AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, ImageFormat as XImageFormat,
-            ImageOrder, MapState, WindowClass,
+            AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, GetKeyboardMappingReply,
+            GetModifierMappingReply, ImageFormat as XImageFormat, ImageOrder, MapState,
+            WindowClass,
         },
         xtest::ConnectionExt as XTestExt,
     },
@@ -925,6 +927,12 @@ async fn act(
     let mut pointer_motion =
         display.check_semantic_input(expected_input)? == Interference::PointerMotion;
     action.validate()?;
+    if matches!(action.kind, ActionKind::KeyChord) {
+        check_chord_scope(
+            action.modifiers.as_deref().unwrap_or_default(),
+            chord_key(action.key.as_deref())?,
+        )?;
+    }
     let fresh = display.window(u32::try_from(window.window_id).map_err(native)?)?;
     if fresh.process_identity != window.process_identity || !fresh.bounds.near(window.bounds, 1.0) {
         return Err(err("window_changed", "Window changed; observe again"));
@@ -1119,6 +1127,20 @@ async fn act(
             display.pointer(&fresh, b, action, || Ok(()))?;
             used_xtest = true;
         }
+        ActionKind::KeyChord if background => return Err(keyboard_unavailable()),
+        ActionKind::KeyChord => {
+            keyboard_chord(
+                display,
+                connection,
+                &fresh,
+                object,
+                &nodes[index],
+                action,
+                expected_input,
+            )
+            .await?;
+            used_xtest = true;
+        }
     }
     let post_stamp = if used_xtest {
         // The input is already delivered: a baseline that cannot be read must
@@ -1136,6 +1158,184 @@ async fn act(
         input_stamp: post_stamp,
     })
 }
+/// The keyboard as it was when the strokes were planned.
+struct KeyboardMap {
+    first: u8,
+    count: u8,
+    mapping: GetKeyboardMappingReply,
+    modifiers: GetModifierMappingReply,
+}
+
+impl KeyboardMap {
+    fn read(display: &Display) -> Result<Self> {
+        let first = display.connection.setup().min_keycode;
+        let count = display
+            .connection
+            .setup()
+            .max_keycode
+            .checked_sub(first)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| err("keyboard_mapping_unavailable", "Invalid X11 keycode range"))?;
+        Ok(Self {
+            first,
+            count,
+            mapping: display
+                .connection
+                .get_keyboard_mapping(first, count)
+                .map_err(native)?
+                .reply()
+                .map_err(native)?,
+            modifiers: display
+                .connection
+                .get_modifier_mapping()
+                .map_err(native)?
+                .reply()
+                .map_err(native)?,
+        })
+    }
+
+    /// Whether the next stroke reaches exactly this window and means what was
+    /// planned: nothing else is held and the keyboard is still mapped the same.
+    fn check_ready(&self, display: &Display, window: &Window) -> Result<()> {
+        let current = display.window(u32::try_from(window.window_id).map_err(native)?)?;
+        if current.process_identity != window.process_identity
+            || !current.foreground
+            || !current.bounds.near(window.bounds, 0.0)
+        {
+            return Err(err(
+                "foreground_mismatch",
+                "Keyboard target lost exact foreground window ownership",
+            ));
+        }
+        display.unobscured(&current)?;
+        let focus = display
+            .connection
+            .get_input_focus()
+            .map_err(native)?
+            .reply()
+            .map_err(native)?;
+        if u64::from(focus.focus) != window.window_id {
+            return Err(err(
+                "focus_required",
+                "Native keyboard recipient is not the attached X11 window",
+            ));
+        }
+        let keys = display
+            .connection
+            .query_keymap()
+            .map_err(native)?
+            .reply()
+            .map_err(native)?;
+        let pointer = display
+            .connection
+            .query_pointer(display.root)
+            .map_err(native)?
+            .reply()
+            .map_err(native)?;
+        if keys.keys.iter().any(|v| *v != 0) || u16::from(pointer.mask) != 0 {
+            return Err(err(
+                "keyboard_busy",
+                "User input or modifiers are held; physical keyboard input is refused",
+            ));
+        }
+        let fresh = Self::read(display)?;
+        if fresh.count != self.count
+            || fresh.mapping.keysyms_per_keycode != self.mapping.keysyms_per_keycode
+            || fresh.mapping.keysyms != self.mapping.keysyms
+            || fresh.modifiers.keycodes != self.modifiers.keycodes
+        {
+            return Err(err(
+                "keyboard_mapping_changed",
+                "Keyboard mapping changed before typing",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Presses and releases one stroke. Every failure is uncertain: part of it may
+/// have been delivered.
+fn send_stroke(display: &Display, stroke: &crate::keyboard::Stroke) -> Result<()> {
+    let mut pressed = Vec::new();
+    let mut cookies = Vec::new();
+    let mut failure = None;
+    for code in stroke
+        .modifiers
+        .iter()
+        .copied()
+        .chain(std::iter::once(stroke.code))
+    {
+        pressed.push(code);
+        match display
+            .connection
+            .xtest_fake_input(2, code, 0, display.root, 0, 0, 0)
+        {
+            Ok(cookie) => cookies.push(cookie),
+            Err(e) => {
+                failure = Some(native(e));
+                break;
+            }
+        }
+    }
+    // Queue releases before waiting for any server acknowledgement. A
+    // stalled response must not leave our modifier pressed while we wait.
+    for code in pressed.into_iter().rev() {
+        match display
+            .connection
+            .xtest_fake_input(3, code, 0, display.root, 0, 0, 0)
+        {
+            Ok(cookie) => cookies.push(cookie),
+            Err(e) => failure = Some(native(e)),
+        }
+    }
+    if let Err(e) = display.connection.flush() {
+        failure = Some(native(e));
+    }
+    for cookie in cookies {
+        if let Err(e) = cookie.check() {
+            failure = Some(native(e));
+        }
+    }
+    match failure {
+        Some(e) => Err(e.uncertain()),
+        None => Ok(()),
+    }
+}
+
+async fn keyboard_chord(
+    display: &Display,
+    connection: &AccessibilityConnection,
+    window: &Window,
+    object: &ObjectRefOwned,
+    node: &Node,
+    action: &Action,
+    expected_input: &InputStamp,
+) -> Result<()> {
+    let key = chord_key(action.key.as_deref())?;
+    let held = action.modifiers.as_deref().unwrap_or_default();
+    let keyboard = KeyboardMap::read(display)?;
+    let stroke = crate::keyboard::plan_chord(
+        keyboard.first,
+        keyboard.mapping.keysyms_per_keycode,
+        &keyboard.mapping.keysyms,
+        &keyboard.modifiers.keycodes,
+        held,
+        key,
+    )?;
+    let focused = object
+        .as_accessible_proxy(connection.connection())
+        .await
+        .map_err(native)?
+        .get_state()
+        .await
+        .map_err(native)?
+        .contains(State::Focused);
+    chord_recipient(node, focused)?;
+    keyboard.check_ready(display, window)?;
+    display.check_input(expected_input)?;
+    send_stroke(display, &stroke)
+}
+
 async fn keyboard_text(
     display: &Display,
     connection: &AccessibilityConnection,
@@ -1146,26 +1346,7 @@ async fn keyboard_text(
     expected_input: &InputStamp,
 ) -> Result<()> {
     display.check_input(expected_input)?;
-    let first = display.connection.setup().min_keycode;
-    let count = display
-        .connection
-        .setup()
-        .max_keycode
-        .checked_sub(first)
-        .and_then(|n| n.checked_add(1))
-        .ok_or_else(|| err("keyboard_mapping_unavailable", "Invalid X11 keycode range"))?;
-    let mapping = display
-        .connection
-        .get_keyboard_mapping(first, count)
-        .map_err(native)?
-        .reply()
-        .map_err(native)?;
-    let modifiers = display
-        .connection
-        .get_modifier_mapping()
-        .map_err(native)?
-        .reply()
-        .map_err(native)?;
+    let keyboard = KeyboardMap::read(display)?;
     let text = action
         .text
         .as_deref()
@@ -1173,10 +1354,10 @@ async fn keyboard_text(
     // Build the complete sequence before focus or any physical input. A single
     // unsupported character rejects the entire operation without partial typing.
     let strokes = crate::keyboard::plan(
-        first,
-        mapping.keysyms_per_keycode,
-        &mapping.keysyms,
-        &modifiers.keycodes,
+        keyboard.first,
+        keyboard.mapping.keysyms_per_keycode,
+        &keyboard.mapping.keysyms,
+        &keyboard.modifiers.keycodes,
         text,
         matches!(action.kind, ActionKind::SetValue),
     )?;
@@ -1197,17 +1378,7 @@ async fn keyboard_text(
     let mut delivered = false;
     for stroke in strokes {
         let guard = async {
-            let current = display.window(u32::try_from(window.window_id).map_err(native)?)?;
-            if current.process_identity != window.process_identity
-                || !current.foreground
-                || !current.bounds.near(window.bounds, 0.0)
-            {
-                return Err(err(
-                    "foreground_mismatch",
-                    "Text target lost exact foreground window ownership",
-                ));
-            }
-            display.unobscured(&current)?;
+            keyboard.check_ready(display, window)?;
             let state = proxy.get_state().await.map_err(native)?;
             if !extents(connection, object).await?.near(bounds, 0.0)
                 || ![
@@ -1224,111 +1395,14 @@ async fn keyboard_text(
                     "Exact editable target is no longer focused",
                 ));
             }
-            let focus = display
-                .connection
-                .get_input_focus()
-                .map_err(native)?
-                .reply()
-                .map_err(native)?;
-            if u64::from(focus.focus) != window.window_id {
-                return Err(err(
-                    "focus_required",
-                    "Native keyboard recipient is not the attached X11 window",
-                ));
-            }
-            let keys = display
-                .connection
-                .query_keymap()
-                .map_err(native)?
-                .reply()
-                .map_err(native)?;
-            let pointer = display
-                .connection
-                .query_pointer(display.root)
-                .map_err(native)?
-                .reply()
-                .map_err(native)?;
-            if keys.keys.iter().any(|v| *v != 0) || u16::from(pointer.mask) != 0 {
-                return Err(err(
-                    "keyboard_busy",
-                    "User input or modifiers are held; physical text is refused",
-                ));
-            }
-            let fresh = display
-                .connection
-                .get_keyboard_mapping(first, count)
-                .map_err(native)?
-                .reply()
-                .map_err(native)?;
-            let mods = display
-                .connection
-                .get_modifier_mapping()
-                .map_err(native)?
-                .reply()
-                .map_err(native)?;
-            if fresh.keysyms_per_keycode != mapping.keysyms_per_keycode
-                || fresh.keysyms != mapping.keysyms
-                || mods.keycodes != modifiers.keycodes
-            {
-                return Err(err(
-                    "keyboard_mapping_changed",
-                    "Keyboard mapping changed before typing",
-                ));
-            }
             Ok(())
         }
         .await;
         if let Err(e) = guard {
             return Err(if delivered { e.uncertain() } else { e });
         }
-        let mut pressed = Vec::new();
-        let mut cookies = Vec::new();
-        let mut failure = None;
-        for code in stroke
-            .modifiers
-            .iter()
-            .copied()
-            .chain(std::iter::once(stroke.code))
-        {
-            pressed.push(code);
-            match display
-                .connection
-                .xtest_fake_input(2, code, 0, display.root, 0, 0, 0)
-            {
-                Ok(cookie) => cookies.push(cookie),
-                Err(e) => {
-                    failure = Some(native(e));
-                    break;
-                }
-            }
-        }
-        // Queue releases before waiting for any server acknowledgement. A
-        // stalled response must not leave our modifier pressed while we wait.
-        for code in pressed.into_iter().rev() {
-            match display
-                .connection
-                .xtest_fake_input(3, code, 0, display.root, 0, 0, 0)
-            {
-                Ok(cookie) => cookies.push(cookie),
-                Err(e) => failure = Some(native(e)),
-            }
-        }
-        if let Err(e) = display.connection.flush() {
-            failure = Some(native(e));
-        }
-        for cookie in cookies {
-            if let Err(e) = cookie.check() {
-                failure = Some(native(e));
-            }
-        }
+        send_stroke(display, &stroke)?;
         delivered = true;
-        if let Some(e) = failure {
-            return Err(e.uncertain());
-        }
-        display
-            .connection
-            .flush()
-            .map_err(|e| native(e).uncertain())?;
     }
     Ok(())
 }

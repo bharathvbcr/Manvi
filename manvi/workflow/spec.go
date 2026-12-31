@@ -150,6 +150,8 @@ type Step struct {
 	Target     string    `json:"target,omitempty"`
 	Effect     string    `json:"effect,omitempty"`
 	Input      Ref       `json:"input"`
+	Modifiers  []string  `json:"modifiers,omitempty"`
+	Key        string    `json:"key,omitempty"`
 	Predicate  Predicate `json:"predicate"`
 	Output     string    `json:"output,omitempty"`
 	OutputType string    `json:"output_type,omitempty"`
@@ -158,6 +160,62 @@ type Step struct {
 	Next       string    `json:"next,omitempty"`
 	Otherwise  string    `json:"otherwise,omitempty"`
 }
+
+// IsValidModifierToken reports whether token is a canonical lowercase modifier token.
+func IsValidModifierToken(token string) bool {
+	switch token {
+	case "ctrl", "alt", "shift", "meta":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidKeyToken reports whether token is a canonical lowercase key token.
+func IsValidKeyToken(token string) bool {
+	if len(token) == 1 {
+		b := token[0]
+		if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+			return true
+		}
+		switch b {
+		case '+', '-', '=', '[', ']', '\\', ';', '\'', ',', '.', '/', '`':
+			return true
+		default:
+			return false
+		}
+	}
+	switch token {
+	case "enter", "tab", "escape", "space", "backspace", "delete",
+		"up", "down", "left", "right", "home", "end", "page_up", "page_down",
+		"f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateKeyChord enforces normalized modifier and key tokens for key_chord steps.
+func ValidateKeyChord(modifiers []string, key string) error {
+	if !IsValidKeyToken(key) {
+		return fmt.Errorf("invalid key_chord key token %q", key)
+	}
+	if len(modifiers) > 4 {
+		return errors.New("key_chord supports at most 4 modifiers")
+	}
+	seen := make(map[string]bool, len(modifiers))
+	for _, m := range modifiers {
+		if !IsValidModifierToken(m) {
+			return fmt.Errorf("invalid key_chord modifier token %q", m)
+		}
+		if seen[m] {
+			return fmt.Errorf("duplicate key_chord modifier %q", m)
+		}
+		seen[m] = true
+	}
+	return nil
+}
+
 type Limits struct {
 	MaxActions          int `json:"max_actions"`
 	ActiveSeconds       int `json:"active_seconds"`
@@ -197,7 +255,13 @@ func (p *Program) Digest() string { return p.digest }
 func (p *Program) Capability() Capability {
 	c := p.spec
 	c.Parameters = append([]Parameter(nil), c.Parameters...)
-	c.Steps = append([]Step(nil), c.Steps...)
+	c.Steps = make([]Step, len(p.spec.Steps))
+	for i, s := range p.spec.Steps {
+		if len(s.Modifiers) > 0 {
+			s.Modifiers = append([]string(nil), s.Modifiers...)
+		}
+		c.Steps[i] = s
+	}
 	c.Outputs = append([]OutputDecl(nil), c.Outputs...)
 	c.Outcomes = make([]OutcomeDef, len(c.Outcomes))
 	for i, o := range p.spec.Outcomes {
@@ -450,8 +514,8 @@ func Compile(raw []byte) (*Program, error) {
 		}
 		p.positions[s.ID] = i
 		if s.Kind == "conclude" {
-			if s.Target != "" || s.Effect != "" {
-				return nil, fmt.Errorf("conclude step %s must not set target or effect", s.ID)
+			if s.Target != "" || s.Effect != "" || len(s.Modifiers) > 0 || s.Key != "" {
+				return nil, fmt.Errorf("conclude step %s must not set target, effect, or key_chord fields", s.ID)
 			}
 			if s.Outcome == "" || outcomes[s.Outcome].ID == "" {
 				return nil, fmt.Errorf("conclude step %s needs a declared outcome", s.ID)
@@ -472,6 +536,10 @@ func Compile(raw []byte) (*Program, error) {
 		}
 		switch s.Kind {
 		case "press", "click":
+		case "key_chord":
+			if err := ValidateKeyChord(s.Modifiers, s.Key); err != nil {
+				return nil, fmt.Errorf("step %s: %w", s.ID, err)
+			}
 		case "set_value", "type_text", "scroll":
 			if err := validateRef(s.Input, params); err != nil {
 				return nil, fmt.Errorf("step %s: %w", s.ID, err)
@@ -500,6 +568,9 @@ func Compile(raw []byte) (*Program, error) {
 			}
 		default:
 			return nil, fmt.Errorf("unsupported step kind %q", s.Kind)
+		}
+		if s.Kind != "key_chord" && (len(s.Modifiers) > 0 || s.Key != "") {
+			return nil, fmt.Errorf("step %s: modifiers and key are only valid on key_chord steps", s.ID)
 		}
 		if (s.Kind == "extract" || s.Kind == "assert" || s.Kind == "branch" || s.Kind == "wait") && s.Effect != "read" {
 			return nil, errors.New("observation steps must be read-only")

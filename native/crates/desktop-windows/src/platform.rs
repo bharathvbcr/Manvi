@@ -13,8 +13,9 @@ use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, Node, PixelRect, Receipt, ResolvedTarget,
     Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    background_text, bounded_utf16_text, check_unobscured, encode_screenshot, err, is_no_element,
-    now_ms, observe_requested, revalidate_visual, same_target, settle_attach, validate_state,
+    background_text, bounded_utf16_text, check_chord_scope, check_unobscured, chord_key,
+    chord_recipient, encode_screenshot, err, is_no_element, now_ms, observe_requested,
+    revalidate_visual, same_target, settle_attach, validate_state,
 };
 use serde_json::{Value, json};
 use std::{ffi::c_void, mem::size_of, thread, time::Duration};
@@ -47,10 +48,12 @@ use windows::{
                 SetThreadDpiAwarenessContext,
             },
             Input::KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-                KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-                MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-                SendInput, VIRTUAL_KEY,
+                GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
+                KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+                MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+                MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
+                VK_CONTROL, VK_DELETE, VK_DOWN, VK_LWIN, VK_MENU, VK_PRIOR, VK_RWIN, VK_SHIFT,
+                VkKeyScanW,
             },
             WindowsAndMessaging::{
                 EnumChildWindows, EnumWindows, GA_ROOT, GW_HWNDPREV, GetAncestor, GetClassNameW,
@@ -921,6 +924,12 @@ fn act(
 ) -> Result<Receipt> {
     input_guard::check(expected_input)?;
     action.validate()?;
+    if matches!(action.kind, ActionKind::KeyChord) {
+        check_chord_scope(
+            action.modifiers.as_deref().unwrap_or_default(),
+            chord_key(action.key.as_deref())?,
+        )?;
+    }
     let fresh = window_info(hwnd(window.window_id)?)?;
     if fresh.pid != window.pid
         || fresh.process_identity != window.process_identity
@@ -948,7 +957,7 @@ fn act(
     let physical = !background
         && matches!(
             action.kind,
-            ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll
+            ActionKind::TypeText | ActionKind::Click | ActionKind::Scroll | ActionKind::KeyChord
         );
     unsafe {
         match action.kind {
@@ -1045,6 +1054,37 @@ fn act(
                     input_guard::check(expected_input)?;
                     send(&events)?;
                 }
+            }
+            ActionKind::KeyChord => {
+                if background
+                    || !fresh.foreground
+                    || GetForegroundWindow() != hwnd(window.window_id)?
+                {
+                    return Err(err(
+                        "foreground_mismatch",
+                        "A key chord requires the exact foreground window",
+                    ));
+                }
+                let events = chord_events(
+                    action.modifiers.as_deref().unwrap_or_default(),
+                    chord_key(action.key.as_deref())?,
+                )?;
+                chord_recipient(
+                    target,
+                    element.CurrentHasKeyboardFocus().map_err(native)?.as_bool(),
+                )?;
+                // Whatever the person holds down would become part of the chord.
+                if [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+                    .into_iter()
+                    .any(|key| GetAsyncKeyState(i32::from(key.0)) < 0)
+                {
+                    return Err(err(
+                        "keyboard_busy",
+                        "Modifiers are held; the key chord is refused",
+                    ));
+                }
+                input_guard::check(expected_input)?;
+                send(&events)?;
             }
         }
     }
@@ -1233,4 +1273,95 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
         }
         _ => Err(err("unknown_operation", "Unknown native helper operation")),
     }
+}
+
+/// The key and shift state that type a character on the current layout.
+fn character_key(character: u8) -> Result<(VIRTUAL_KEY, bool)> {
+    let [low, state] = unsafe { VkKeyScanW(u16::from(character)) }.to_le_bytes();
+    // Neither -1 (no such key) nor anything that takes Ctrl or Alt as well.
+    if state > 1 {
+        return Err(err(
+            "keyboard_mapping_unavailable",
+            "The current keyboard layout has no key for this chord",
+        ));
+    }
+    Ok((VIRTUAL_KEY(u16::from(low)), state == 1))
+}
+
+fn chord_events(modifiers: &[String], key: &str) -> Result<Vec<INPUT>> {
+    let mut held = Vec::with_capacity(modifiers.len() + 1);
+    for modifier in modifiers {
+        held.push(match modifier.as_str() {
+            "ctrl" => VK_CONTROL,
+            "alt" => VK_MENU,
+            "shift" => VK_SHIFT,
+            _ => return Err(err("invalid_action", "Unsupported key chord modifier")),
+        });
+    }
+    let key = if let [character] = key.as_bytes() {
+        let (key, shifted) = character_key(*character)?;
+        if shifted && !held.contains(&VK_SHIFT) {
+            held.push(VK_SHIFT);
+        }
+        key
+    } else {
+        named_key(key)?
+    };
+    let event = |key: VIRTUAL_KEY, up: bool| {
+        let mut flags = KEYBD_EVENT_FLAGS::default();
+        if up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        // Without this the navigation keys are those of the numeric keypad,
+        // which type digits or cancel a held shift.
+        if (VK_PRIOR.0..=VK_DOWN.0).contains(&key.0) || key == VK_DELETE {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: key,
+                    dwFlags: flags,
+                    ..KEYBDINPUT::default()
+                },
+            },
+        }
+    };
+    let down = held.iter().chain([&key]).map(|k| event(*k, false));
+    let up = held.iter().chain([&key]).rev().map(|k| event(*k, true));
+    Ok(down.chain(up).collect())
+}
+
+fn named_key(token: &str) -> Result<VIRTUAL_KEY> {
+    let code = match token {
+        "enter" => 0x0D,
+        "tab" => 0x09,
+        "escape" => 0x1B,
+        "space" => 0x20,
+        "backspace" => 0x08,
+        "delete" => 0x2E,
+        "up" => 0x26,
+        "down" => 0x28,
+        "left" => 0x25,
+        "right" => 0x27,
+        "home" => 0x24,
+        "end" => 0x23,
+        "page_up" => 0x21,
+        "page_down" => 0x22,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "f6" => 0x75,
+        "f7" => 0x76,
+        "f8" => 0x77,
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f11" => 0x7A,
+        "f12" => 0x7B,
+        _ => return Err(err("invalid_action", "Unsupported key chord key token")),
+    };
+    Ok(VIRTUAL_KEY(code))
 }
