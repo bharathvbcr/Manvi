@@ -139,6 +139,29 @@ func TestRunCommandIsJudgedByWhatRuns(t *testing.T) {
 	}
 }
 
+func TestABareNameDoesNotLeadIntoTheWorkingDirectory(t *testing.T) {
+	needUnixTools(t, "sh")
+	root := t.TempDir()
+	tool := filepath.Join(root, "bin", "listed-tool")
+	if err := os.Mkdir(filepath.Dir(tool), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\n"), 0o700); err != nil { //nolint:gosec // a planted program has to be executable
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Dir(tool)+string(os.PathListSeparator)+os.Getenv("PATH"))
+	step := workflow.Step{ID: "s", Kind: "run_command", Effect: "read", Root: root, Argv: []string{"listed-tool"}}
+	for _, tc := range []struct {
+		allowed string
+		want    SafetyDecision
+	}{{"listed-tool", SafetyDeny}, {tool, SafetyAllow}} {
+		sr := NewScriptRunner(ScriptPolicyConfig{AllowedBinaries: []string{tc.allowed}, AllowedRoots: []string{root}}, stubCommandGate{})
+		if d, rec := sr.Check(context.Background(), step, PrivacyPolicy{}); d != tc.want {
+			t.Errorf("listed as %q: %s %+v", tc.allowed, d, rec)
+		}
+	}
+}
+
 func TestExecuteRefusesWhatCheckDenies(t *testing.T) {
 	needUnixTools(t, "touch")
 	root := t.TempDir()

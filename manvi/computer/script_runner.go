@@ -231,6 +231,14 @@ func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy P
 		if binary == "" || !binaryListed(binary, sr.Policy.AllowedBinaries) {
 			return deny("script_policy.binary_not_allowed", "hard", "policy_allowlist", fmt.Sprintf("binary %q is not in script_policy allowed_binaries", binary))
 		}
+		// A program in the folder the step works in can have been written by an
+		// earlier step. A name that leads there is not the program the host had
+		// in mind when it listed the name; the full path says it is.
+		if bareName(binary) {
+			if path, err := lookBinary(binary); err == nil && insideDir(path, step.Root) && !slices.Contains(sr.Policy.AllowedBinaries, path) {
+				return deny("script_policy.binary_inside_root", "hard", "policy_allowlist", fmt.Sprintf("binary %q resolves inside the step's own working directory; list its full path to allow it", binary))
+			}
+		}
 		if len(sr.Policy.AllowedArgvPatterns) > 0 && !argvPatternAllowed(cmdLine, sr.Policy.AllowedArgvPatterns) {
 			return deny("script_policy.argv_not_allowed", "hard", "policy_allowlist", fmt.Sprintf("command %q does not match script_policy allowed_argv_patterns", binary))
 		}

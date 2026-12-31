@@ -67,6 +67,31 @@ func lookBinary(binary string) (string, error) {
 	return filepath.Clean(path), nil
 }
 
+// insideDir reports whether path is under dir, links in either followed. A path
+// that cannot be followed counts as inside.
+func insideDir(path, dir string) bool {
+	realPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return true
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return true
+	}
+	for _, p := range []string{path, realPath} {
+		for _, d := range []string{dir, realDir} {
+			rel, err := filepath.Rel(d, p)
+			if err != nil {
+				continue
+			}
+			if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // hostChild is one bounded run of a program.
 type hostChild struct {
 	path string
