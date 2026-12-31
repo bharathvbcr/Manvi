@@ -16,7 +16,8 @@ import (
 
 const (
 	defaultForgeRefreshInterval   = 12 * time.Second
-	defaultForgeProbeTimeout      = 2 * time.Second
+	defaultForgeProbeTimeout      = 5 * time.Second
+	forgeProbeContextGrace        = 1 * time.Second
 	defaultForgeRefreshMaxBackoff = 2 * time.Minute
 	maxForgeProbeStderrBytes      = 4096
 )
@@ -35,7 +36,9 @@ type ForgeRefresherConfig struct {
 	// (defaults to 12s, keeping ~/.cache/forge-route/status.json well within
 	// the 20s status.updated and 30s fetched_at freshness windows).
 	Interval time.Duration
-	// ProbeTimeout bounds each `forge-route --probe` invocation (defaults to 2s).
+	// ProbeTimeout bounds each `forge-route --probe` invocation. When unset
+	// (<= 0), StartForgeStatusRefresher honors FORGE_ROUTE_PROBE_TIMEOUT if
+	// valid and otherwise defaults to 5s.
 	ProbeTimeout time.Duration
 	// MaxBackoff caps exponential backoff during repeated SSH failures
 	// (defaults to 2m).
@@ -61,6 +64,18 @@ type ForgeStatusRefresher struct {
 	stopOnce sync.Once
 }
 
+func resolveForgeProbeTimeout(configured time.Duration) (effective time.Duration, explicit bool) {
+	if configured > 0 {
+		return configured, true
+	}
+	if raw := strings.TrimSpace(os.Getenv("FORGE_ROUTE_PROBE_TIMEOUT")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			return d, false
+		}
+	}
+	return defaultForgeProbeTimeout, false
+}
+
 // StartForgeStatusRefresher starts a background refresher when both
 // MANVI_FORGE_OFFLOAD and MANVI_FORGE_PRESSURE_ADMIT are enabled and a
 // validated forge-route binary (or test ProbeFn) is configured. It returns nil
@@ -73,10 +88,7 @@ func StartForgeStatusRefresher(cfg ForgeRefresherConfig) *ForgeStatusRefresher {
 	if interval <= 0 {
 		interval = defaultForgeRefreshInterval
 	}
-	probeTimeout := cfg.ProbeTimeout
-	if probeTimeout <= 0 {
-		probeTimeout = defaultForgeProbeTimeout
-	}
+	probeTimeout, explicitProbeTimeout := resolveForgeProbeTimeout(cfg.ProbeTimeout)
 	maxBackoff := cfg.MaxBackoff
 	if maxBackoff <= 0 {
 		maxBackoff = defaultForgeRefreshMaxBackoff
@@ -100,7 +112,11 @@ func StartForgeStatusRefresher(cfg ForgeRefresherConfig) *ForgeStatusRefresher {
 		}
 		root := cfg.Root
 		probeFn = func(ctx context.Context) error {
-			cmd := exec.CommandContext(ctx, bin, "--probe", "--probe-timeout", probeTimeout.String())
+			args := []string{"--probe"}
+			if explicitProbeTimeout {
+				args = append(args, "--probe-timeout", probeTimeout.String())
+			}
+			cmd := exec.CommandContext(ctx, bin, args...)
 			cmd.Env = devcouncil.ForgeRouteProbeEnv(root)
 			cmd.Stdout = io.Discard
 			var stderr boundedBuffer
@@ -123,7 +139,7 @@ func StartForgeStatusRefresher(cfg ForgeRefresherConfig) *ForgeStatusRefresher {
 		trigger: make(chan struct{}, 1),
 		log:     logOut,
 	}
-	go r.loop(ctx, interval, probeTimeout, maxBackoff, cfg.SkipInitialProbe, probeFn)
+	go r.loop(ctx, interval, probeTimeout+forgeProbeContextGrace, maxBackoff, cfg.SkipInitialProbe, probeFn)
 	return r
 }
 
