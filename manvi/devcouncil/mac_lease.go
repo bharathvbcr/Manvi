@@ -252,8 +252,8 @@ func macLeasePriority(defaultPriority string) string {
 // legacy WAYLODE_LEASE_BIN/GITPULSE_LEASE_BIN shim. Refusals, timeouts,
 // malformed replies, version mismatches, or untrusted socket paths/owners/peers
 // return a retryable error and do not run the command.
-func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority, holder string) (release func(), acquired bool, degradedNote string, err error) {
-	noop := func() {}
+func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority, holder string) (release func() string, acquired bool, degradedNote string, err error) {
+	noop := func() string { return "" }
 	sock := r.macLeaseBrokerSock()
 	if sock == "" {
 		return noop, false, "", nil
@@ -339,6 +339,10 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 	leaseID := resp.Lease.ID
 	var stopRenew context.CancelFunc
 	var renewDone chan struct{}
+	var (
+		renewWarnMu sync.Mutex
+		renewWarn   string
+	)
 	if ttlSec > 0 && renewInterval > 0 {
 		var renewCtx context.Context
 		renewCtx, stopRenew = context.WithCancel(context.Background())
@@ -363,6 +367,13 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 						return
 					}
 					if rErr == nil && !rResp.OK && (rResp.Code == 2 || rResp.Code == 75) {
+						msg := strings.TrimSpace(rResp.Error)
+						if msg == "" {
+							msg = "renewal refused"
+						}
+						renewWarnMu.Lock()
+						renewWarn = fmt.Sprintf("mac lease %s renewal failed (code %d): %s; command continued without active lease protection", leaseID, rResp.Code, msg)
+						renewWarnMu.Unlock()
 						return
 					}
 				}
@@ -371,7 +382,7 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 	}
 
 	var once sync.Once
-	return func() {
+	return func() string {
 		once.Do(func() {
 			if stopRenew != nil {
 				stopRenew()
@@ -384,6 +395,9 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 				ID: leaseID,
 			})
 		})
+		renewWarnMu.Lock()
+		defer renewWarnMu.Unlock()
+		return renewWarn
 	}, true, "", nil
 }
 

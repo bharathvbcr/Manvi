@@ -536,3 +536,139 @@ func TestMacLeaseFallsBackCleanlyWhenOlderBrokerRejectsTTLSec(t *testing.T) {
 		t.Fatal("expected release to be sent")
 	}
 }
+
+func TestMacLeaseBackgroundRenewFailureSurfacesDegradedWarning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test")
+	}
+	t.Setenv("MANVI_LEASE_SOCK", "")
+	t.Setenv("FORGE_MAC_LEASE_SOCK", "")
+
+	origTTL := macLeaseTTL
+	origRenew := macLeaseRenewInterval
+	macLeaseTTL = 1 * time.Second
+	macLeaseRenewInterval = 40 * time.Millisecond
+	t.Cleanup(func() {
+		macLeaseTTL = origTTL
+		macLeaseRenewInterval = origRenew
+	})
+
+	cases := []struct {
+		name     string
+		code     int
+		errMsg   string
+		wantCode string
+	}{
+		{name: "broker_code_75", code: 75, errMsg: "unknown lease after broker restart", wantCode: "75"},
+		{name: "broker_code_2", code: 2, errMsg: "lease renewal is not supported", wantCode: "2"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, err := os.MkdirTemp("", "manvi-renew-fail")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			sock := filepath.Join(dir, "lease.sock")
+			ln, err := net.Listen("unix", sock)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(sock, 0o600); err != nil {
+				_ = ln.Close()
+				t.Fatal(err)
+			}
+
+			const leaseID = "lease-20261229-120000-deadbe"
+			renewHit := make(chan struct{}, 1)
+
+			srvDone := make(chan struct{})
+			go func() {
+				defer close(srvDone)
+				for {
+					conn, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					go func(c net.Conn) {
+						defer func() { _ = c.Close() }()
+						line, err := bufio.NewReader(c).ReadBytes('\n')
+						if err != nil {
+							return
+						}
+						var req macLeaseRequest
+						if err := json.Unmarshal(line, &req); err != nil {
+							return
+						}
+						var resp macLeaseResponse
+						switch req.Op {
+						case "acquire":
+							resp = macLeaseResponse{
+								V:  1,
+								OK: true,
+								Lease: &macLeaseGrant{
+									ID:     leaseID,
+									Class:  req.Class,
+									Slot:   "heavy-1",
+									Holder: req.Holder,
+									PID:    req.PID,
+								},
+							}
+						case "renew":
+							select {
+							case renewHit <- struct{}{}:
+							default:
+							}
+							resp = macLeaseResponse{V: 1, OK: false, Code: tc.code, Error: tc.errMsg}
+						case "release":
+							resp = macLeaseResponse{V: 1, OK: false, Code: 75, Error: "unknown lease"}
+						}
+						out, _ := json.Marshal(resp)
+						_, _ = c.Write(append(out, '\n'))
+					}(conn)
+				}
+			}()
+			t.Cleanup(func() {
+				_ = ln.Close()
+				<-srvDone
+			})
+
+			reg := &Registry{deps: Deps{
+				Root:            t.TempDir(),
+				ExecContainment: ContainmentOff,
+				LeaseBrokerSock: sock,
+			}}
+
+			// 1. Direct acquireMacLease exposes the renewal warning from release().
+			release, acquired, note, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+			if err != nil || !acquired || note != "" {
+				t.Fatalf("acquireMacLease failed: acquired=%v note=%q err=%v", acquired, note, err)
+			}
+			select {
+			case <-renewHit:
+			case <-time.After(2 * time.Second):
+				_ = release()
+				t.Fatal("timed out waiting for background renew call")
+			}
+			// Give goroutine a moment to record the failure before release cancels renewCtx.
+			time.Sleep(25 * time.Millisecond)
+			warn := release()
+			for _, want := range []string{leaseID, tc.wantCode, tc.errMsg} {
+				if !strings.Contains(warn, want) {
+					t.Errorf("release() renewal warning = %q, want substring %q", warn, want)
+				}
+			}
+
+			// 2. runVerifyCommand appends the renewal warning to report.Degraded.
+			report := PathReport{Verdict: VerdictPassed}
+			reg.runVerifyCommand(context.Background(), "sleep 0.15", &report)
+			joined := strings.Join(report.Degraded, "\n")
+			for _, want := range []string{leaseID, tc.wantCode, tc.errMsg} {
+				if !strings.Contains(joined, want) {
+					t.Errorf("runVerifyCommand report.Degraded = %q, want substring %q", joined, want)
+				}
+			}
+		})
+	}
+}

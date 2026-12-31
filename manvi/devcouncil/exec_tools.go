@@ -208,7 +208,11 @@ func (r *Registry) execLocalPhase(ctx context.Context, command string, timeout t
 	if leaseNote != "" {
 		*leaseNotes = append(*leaseNotes, leaseNote)
 	}
-	defer releaseLease()
+	defer func() {
+		if renewWarn := releaseLease(); renewWarn != "" {
+			*leaseNotes = append(*leaseNotes, renewWarn)
+		}
+	}()
 
 	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
