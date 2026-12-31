@@ -7,7 +7,7 @@
 // Release binaries link the archive (scripts/release-build.sh) for `manvi
 // gusset-check` and production Unix policy gates; a CGO_ENABLED=0 build has no
 // engine, returns ErrNotLinked from SelfTest, and returns nil from Matcher so
-// policy gates fall back to Go fnmatch.
+// policy gates ask Go fnmatch.
 package gussetcheck
 
 import (
@@ -24,7 +24,7 @@ var ErrNotLinked = errors.New("gusset: engine is not linked into this build")
 
 // Matcher returns a policy.Matcher backed by the linked Gusset engine on
 // cgo-enabled Unix builds, or nil on builds without the engine (such as
-// CGO_ENABLED=0 or Windows), where policy gates fall back to Go fnmatch.
+// CGO_ENABLED=0 or Windows), where policy gates ask Go fnmatch.
 func Matcher() policy.Matcher {
 	return newMatcher(nil)
 }

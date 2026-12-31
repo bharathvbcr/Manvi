@@ -1114,7 +1114,7 @@
       <div class="plane-card go-card">
         <span class="plane-tag go-tag">Go Execution Plane</span>
         <h3 class="plane-title">Concurrency &amp; Interaction</h3>
-        <p class="plane-desc">The <code>manvi</code> binary. Static on Linux (musl); macOS and Linux release builds link exactly one Rust archive, the Gusset umbrella archive (for <code>manvi gusset-check</code>; Go's <code>fnmatch</code> runs all policy pattern matching). Beyond the standard library, the Go module takes only the allowlisted direct dependencies declared in <code>manvi/go.mod</code>.</p>
+        <p class="plane-desc">The <code>manvi</code> binary. Static on Linux (musl); macOS and Linux release builds link exactly one Rust archive, the Gusset umbrella archive (for the <code>manvi serve</code> host policy gates and <code>manvi gusset-check</code>). Beyond the standard library, the Go module takes only the allowlisted direct dependencies declared in <code>manvi/go.mod</code>.</p>
         <ul class="component-list">
           <li><span class="pkg">manvi/agent</span> <span class="role">Turn/step state machine</span></li>
           <li><span class="pkg">manvi/llm</span> <span class="role">Anthropic, Bedrock, Gemini, Labs proxy, xAI, local models</span></li>
@@ -1154,7 +1154,7 @@
 
     <div class="callout">
       <!-- BEGIN GENERATED: visual-guide-gusset-callout -->
-      <strong>The one linked archive (and where policy matching runs).</strong> Go's <code>fnmatch</code> answers every policy pattern question on every platform (secret paths, protected paths, planned-file globs, command allowlists) — both in cgo release binaries and in <code>CGO_ENABLED=0</code> builds, and no policy gate calls the Gusset engine. macOS and Linux release binaries link the <strong>Gusset</strong> umbrella archive (statically via musl on Linux) for the <code>manvi gusset-check</code> boundary and panic-firewall self-test; Windows and <code>CGO_ENABLED=0</code> builds omit the archive and return <code>ErrNotLinked</code> from <code>manvi gusset-check</code>.
+      <strong>The one linked archive (and where policy matching runs).</strong> macOS and Linux release binaries link the <strong>Gusset</strong> umbrella archive (statically via musl on Linux). In them the <code>manvi serve</code> host gates ask the engine each policy pattern question (secret paths, protected paths, planned-file globs, command allowlists) and deny when it cannot answer; the command-line gate and builds without the archive ask Go's <code>fnmatch</code>, which tests hold to the same answers. <code>manvi gusset-check</code> is the boundary and panic-firewall self-test; Windows and <code>CGO_ENABLED=0</code> builds omit the archive and return <code>ErrNotLinked</code> from <code>manvi gusset-check</code>.
       <!-- END GENERATED: visual-guide-gusset-callout -->
     </div>
 
@@ -1418,7 +1418,7 @@
     <div class="cards">
       <div class="card">
         <!-- BEGIN GENERATED: visual-guide-go-dependencies -->
-        <span class="tag">Go module</span><h3>8 direct dependencies</h3><p><code>manvi/go.mod</code> (<code>go 1.27.0</code>) declares <code>awnumar/memguard</code> (seals credentials at rest), <code>bharathvbcr/DevCouncil/backend/go_orchestrator</code> (pinned DevCouncil Go packages), <code>bharathvbcr/Manvi/hosttelemetry</code> (this repository's host telemetry module (admission gating)), <code>bharathvbcr/gusset</code> (cgo-only archive for <code>manvi gusset-check</code>), <code>quasilyte/go-ruleguard/dsl</code> (lint-only ruleguard DSL), <code>golang.org/x/sys</code> (OS/syscall helpers), <code>modernc.org/sqlite</code> (pure-Go SQLite WAL session store), <code>mvdan.cc/sh/v3</code> (POSIX/Bash shell AST parser for command policy guards) — all enforced by <code>verify.sh</code>'s <code>allowed_nocgo</code>/<code>allowed_cgo</code> allowlists. Everything else is the Go standard library.</p>
+        <span class="tag">Go module</span><h3>8 direct dependencies</h3><p><code>manvi/go.mod</code> (<code>go 1.27.5</code>) declares <code>awnumar/memguard</code> (seals credentials at rest), <code>bharathvbcr/DevCouncil/backend/go_orchestrator</code> (pinned DevCouncil Go packages), <code>bharathvbcr/Manvi/hosttelemetry</code> (this repository's host telemetry module (admission gating)), <code>bharathvbcr/gusset</code> (cgo-only archive for the <code>manvi serve</code> policy gates and <code>manvi gusset-check</code>), <code>quasilyte/go-ruleguard/dsl</code> (lint-only ruleguard DSL), <code>golang.org/x/sys</code> (OS/syscall helpers), <code>modernc.org/sqlite</code> (pure-Go SQLite WAL session store), <code>mvdan.cc/sh/v3</code> (POSIX/Bash shell AST parser for command policy guards) — all enforced by <code>verify.sh</code>'s <code>allowed_nocgo</code>/<code>allowed_cgo</code> allowlists. Everything else is the Go standard library.</p>
         <!-- END GENERATED: visual-guide-go-dependencies -->
       </div>
       <div class="card"><span class="tag">Rust crates</span><h3>Workspace dependencies</h3><p><code>rusqlite</code> (bundled) in <code>dc-store</code>, ripgrep's engine crates in <code>dc-grep</code>, <code>tree-sitter</code> grammars in <code>dc-verify</code>, <code>sha2</code> in <code>dc-evidence</code>, and <code>libc</code> in <code>dc-proc</code>. <code>dc-glob</code> has no external dependencies, and <code>cargo audit</code> runs on every gate with no exceptions.</p></div>
@@ -1549,7 +1549,7 @@ const COMPONENTS = [
     fail: 'Local-model wire quirks (Hermes and Qwen3 XML tool calls, think tags, truncation) are recovered at the wire level.' },
   { group: GO, kind: 'go', lang: 'Go (DevCouncil module)', name: 'gate + policy',
     owns: 'The write and command ladders, posture, grant consultation and TUI approval. Rule definitions are pure in policy; gate combines them with grants and posture.',
-    reach: 'In-process; asked about every write and every command. Go\'s fnmatch decides every pattern question on every platform (both cgo and CGO_ENABLED=0 builds).',
+    reach: 'In-process; asked about every write and every command. In macOS/Linux release binaries manvi serve asks the linked Gusset engine; the command-line gate and other builds ask Go\'s fnmatch.',
     fail: 'Policy gates never call the Gusset engine; rule evaluation is deterministic and in-process.' },
   { group: GO, kind: 'go', lang: 'Go (DevCouncil module)', name: 'grants',
     owns: 'The override ledger. Human and agent grants with mandatory justification, scoped patterns and a bounded TTL (15 minutes by default).',
@@ -1594,13 +1594,13 @@ const COMPONENTS = [
     fail: 'Code-graph tools are unavailable without it; see manvi doctor for what was found.' },
   { group: RS, kind: 'rust', lang: 'Rust', name: 'dc-glob',
     owns: 'CPython fnmatch semantics (* crosses directory separators, character classes behave the same). Implemented twice, in Rust and in Go, pinned by a shared 775-case parity fixture.',
-    reach: 'A library, never a process. Linked into dcverify on the Rust side, while Go policy gates use Go\'s fnmatch on every platform.',
+    reach: 'A library, never a process. Linked into dcverify on the Rust side, and into the Gusset archive on the Go side, beside Go\'s own fnmatch port.',
     fail: 'Both implementations are held identical by the 775-case CPython fnmatch parity fixture.' },
 
   { group: LK, kind: 'link', lang: 'Rust archive, linked via cgo', name: 'Gusset engine',
-    owns: 'DevCouncil\'s shared Gusset umbrella archive, linked into macOS/Linux release binaries for the manvi gusset-check boundary and panic-firewall self-test (policy pattern matching runs in Go\'s fnmatch).',
+    owns: 'DevCouncil\'s shared Gusset umbrella archive, linked into macOS/Linux release binaries for the manvi serve host policy gates and the manvi gusset-check self-test.',
     reach: 'The one linked archive in macOS/Linux release binaries (static against musl on Linux, so each target builds on a native runner). manvi gusset-check proves it, including a deliberate Rust panic that must surface as ErrPanic then ErrPoisoned.',
-    fail: 'Windows and CGO_ENABLED=0 builds omit the archive and return ErrNotLinked from manvi gusset-check; policy checks are unaffected because they use Go\'s fnmatch. The handle is released on exit with a bounded 2 s join.' }
+    fail: 'Windows and CGO_ENABLED=0 builds omit the archive and return ErrNotLinked from manvi gusset-check; their policy checks use Go\'s fnmatch. Where the engine is linked and cannot answer, the check denies. The handle is released on exit with a bounded 2 s join.' }
 ];
 
 function renderExplorer() {
