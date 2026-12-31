@@ -741,10 +741,7 @@ func (s *HostResourceSteward) observeDaemonSnapshot(sample HostResourceSample, s
 	reasons := slices.Clone(snap.Reasons)
 	forgeStatus := s.readForgeOffloadStatus(s.now())
 	cleanReasons := sanitizeDirectiveReasons(reasons)
-	cause := EscalationCauseNone
-	if snap.Tier != ResourceTierClear {
-		cause = EscalationCausePressure
-	}
+	cause := deriveEscalationCause(snap.Tier, reasons)
 	directives, codes, hint, recFlags := directivesForTier(snap.Tier, cause, cleanReasons, forgeStatus)
 
 	s.mu.Lock()
@@ -872,11 +869,8 @@ func (s *HostResourceSteward) Status() HostResourceStatusResult {
 			if rawTier == "" {
 				rawTier = ts.Tier
 			}
-			cause := EscalationCauseNone
-			if ts.Tier != ResourceTierClear {
-				cause = EscalationCausePressure
-			}
 			reasons := slices.Clone(ts.Reasons)
+			cause := deriveEscalationCause(ts.Tier, reasons)
 			dirs, _, _, _ := directivesForTier(ts.Tier, cause, reasons, forgeStatus)
 			out.Tier = ts.Tier
 			out.RawTier = rawTier
@@ -909,8 +903,8 @@ func (s *HostResourceSteward) Directives() HostResourceDirectivesResult {
 			tier = ResourceTierSevere
 			cause = EscalationCauseSensorUnavailable
 			reasons = []string{"memguard_schema_error: " + ts.SchemaErr}
-		} else if tier != ResourceTierClear {
-			cause = EscalationCausePressure
+		} else {
+			cause = deriveEscalationCause(tier, reasons)
 		}
 		forgeStatus := s.readForgeOffloadStatus(s.now())
 		cleanReasons := sanitizeDirectiveReasons(reasons)
@@ -940,34 +934,24 @@ func (s *HostResourceSteward) CheckAdmission() *Error {
 	return s.CheckAdmissionFor("")
 }
 
-// CheckAdmissionFor returns a retryable E_BUSY error tailored to op when the
-// steward's current tier is severe, using the structured EscalationCause from
-// hosttelemetry.Observation to distinguish sensor-unavailable escalations from
-// real resource pressure.
+// CheckAdmissionFor returns a structured refusal error tailored to op when the
+// steward's current tier is severe (or when live memguard reports a schema
+// contract mismatch), using EscalationCause to distinguish sensor-unavailable
+// escalations from real resource pressure.
 func (s *HostResourceSteward) CheckAdmissionFor(op AdmissionOperation) *Error {
 	if s == nil || s.inactive {
 		return nil
 	}
+	subject := stewardAdmissionSubject(op)
 	if ts, ok := s.liveMemguardTier(); ok {
 		if ts.SchemaErr != "" {
-			return &Error{
-				Code:      ErrBusy,
-				Message:   fmt.Sprintf("memguard IPC contract error (%s); new session launches are paused until memguard and Manvi versions match", ts.SchemaErr),
-				Retryable: true,
-			}
+			return memguardSchemaMismatchRefusal(subject, ts.SchemaErr)
 		}
 		if ts.Tier != ResourceTierSevere {
 			return nil
 		}
-		msg := "host resource pressure is severe; new session launches are paused until pressure clears"
-		if len(ts.Reasons) > 0 {
-			msg = fmt.Sprintf("%s (%s)", msg, strings.Join(ts.Reasons, "; "))
-		}
-		return &Error{
-			Code:      ErrBusy,
-			Message:   msg,
-			Retryable: true,
-		}
+		cause := deriveEscalationCause(ts.Tier, ts.Reasons)
+		return stewardSevereAdmissionRefusal(subject, cause, ts.Reasons, ReasonHostPressureSevere, false)
 	}
 	s.mu.RLock()
 	tier := s.status.Tier
@@ -977,27 +961,82 @@ func (s *HostResourceSteward) CheckAdmissionFor(op AdmissionOperation) *Error {
 	if tier != ResourceTierSevere {
 		return nil
 	}
-	subject := "new session launches"
-	if op != "" {
-		subject = admissionOpSubject(op)
+	return stewardSevereAdmissionRefusal(subject, cause, reasons, ReasonHostPressureSevere, false)
+}
+
+func deriveEscalationCause(tier ResourceTier, reasons []string) EscalationCause {
+	if tier == ResourceTierClear || tier == "" {
+		return EscalationCauseNone
 	}
+	var hasSensor, hasPressure bool
+	for _, raw := range reasons {
+		r := strings.TrimSpace(raw)
+		if r == "" {
+			continue
+		}
+		if strings.HasPrefix(r, "sensor_unavailable:") {
+			hasSensor = true
+		} else {
+			hasPressure = true
+		}
+	}
+	switch {
+	case hasSensor && hasPressure:
+		return EscalationCauseMixed
+	case hasSensor:
+		return EscalationCauseSensorUnavailable
+	default:
+		return EscalationCausePressure
+	}
+}
+
+func stewardAdmissionSubject(op AdmissionOperation) string {
+	if op != "" {
+		return admissionOpSubject(op)
+	}
+	return "new session launches"
+}
+
+func memguardSchemaMismatchRefusal(subject, schemaErr string) *Error {
+	return &Error{
+		Code:      ErrDependency,
+		Message:   fmt.Sprintf("memguard IPC contract error (%s); %s are paused until memguard and Manvi versions match", schemaErr, subject),
+		Retryable: false,
+		Reason:    ReasonMemguardSchemaMismatch,
+	}
+}
+
+func stewardSevereAdmissionRefusal(subject string, cause EscalationCause, reasons []string, pressureReason string, withForge bool) *Error {
 	var msg string
+	reason := pressureReason
 	switch cause {
 	case EscalationCauseSensorUnavailable:
 		msg = fmt.Sprintf("host telemetry sensors are unavailable; %s are paused fail-closed until sensor readings recover", subject)
+		reason = ReasonHostSensorUnavailable
 	case EscalationCauseMixed:
 		msg = fmt.Sprintf("host resource pressure is severe and telemetry sensors are unavailable; %s are paused until pressure and sensor health recover", subject)
+		reason = ReasonHostSensorUnavailable
 	default:
 		msg = fmt.Sprintf("host resource pressure is severe; %s are paused until pressure clears", subject)
 	}
 	if len(reasons) > 0 {
 		msg = fmt.Sprintf("%s (%s)", msg, strings.Join(reasons, "; "))
 	}
+	if withForge {
+		switch cause {
+		case EscalationCauseSensorUnavailable:
+			msg += " (forge offload does not admit unavailable host telemetry sensors)"
+		case EscalationCauseMixed:
+			msg += " (forge offload does not admit severe host pressure or unavailable telemetry sensors)"
+		default:
+			msg += " (forge offload does not admit severe host resource pressure)"
+		}
+	}
 	return &Error{
 		Code:         ErrBusy,
 		Message:      msg,
 		Retryable:    true,
-		Reason:       ReasonHostPressureSevere,
+		Reason:       reason,
 		RetryAfterMs: retryAfterPressureMs,
 	}
 }

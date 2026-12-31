@@ -339,33 +339,14 @@ func (c *MemguardClient) formatAdmission(op AdmissionOperation, withForge, forge
 	}
 	subject := admissionOpSubject(op)
 	if schemaErr != "" {
-		return &Error{
-			Code: ErrBusy,
-			Message: fmt.Sprintf(
-				"memguard IPC contract error (%s); %s are paused until memguard and Manvi versions match",
-				schemaErr, subject,
-			),
-			Retryable: true,
-		}
+		return memguardSchemaMismatchRefusal(subject, schemaErr)
 	}
 	if hasTier {
 		if tier != hosttelemetry.TierSevere {
 			return nil
 		}
-		msg := fmt.Sprintf("%s are paused while host resource pressure is severe; retry once pressure clears", subject)
-		if len(reasons) > 0 {
-			msg = fmt.Sprintf("%s (%s)", msg, strings.Join(reasons, "; "))
-		}
-		if withForge {
-			msg += " (forge offload does not admit critical memory pressure)"
-		}
-		return &Error{
-			Code:         ErrBusy,
-			Message:      msg,
-			Retryable:    true,
-			Reason:       ReasonMemguardPressure,
-			RetryAfterMs: retryAfterPressureMs,
-		}
+		cause := deriveEscalationCause(tier, reasons)
+		return stewardSevereAdmissionRefusal(subject, cause, reasons, ReasonMemguardPressure, withForge)
 	}
 	if level >= memguardPressureWarning {
 		if withForge && level < memguardPressureCritical && forgeAvailable {

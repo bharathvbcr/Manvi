@@ -124,7 +124,8 @@ type Error struct {
 	Retryable bool `json:"retryable,omitempty"`
 	// Reason is an optional machine-readable snake_case sub-reason that
 	// distinguishes specific refusal causes sharing a canonical error code
-	// (such as E_BUSY, E_CLOSED, or E_BUDGET_REFUSED) without parsing Message.
+	// (such as E_BUSY, E_CLOSED, E_DEPENDENCY, or E_BUDGET_REFUSED) without
+	// parsing Message.
 	Reason string `json:"reason,omitempty"`
 	// RetryAfterMs is an optional advisory backoff in milliseconds for
 	// retryable refusals. Non-retryable refusals omit this field.
@@ -134,23 +135,28 @@ type Error struct {
 func (e *Error) Error() string { return e.Code + ": " + e.Message }
 
 // Machine-readable sub-reasons populated in Error.Reason for E_BUSY, E_CLOSED,
-// and E_BUDGET_REFUSED refusals.
+// E_DEPENDENCY, and E_BUDGET_REFUSED refusals.
 const (
 	// E_BUSY sub-reasons.
-	ReasonLaneQueueFull      = "lane_queue_full"
-	ReasonHostPressureSevere = "host_pressure_severe"
-	ReasonMemguardPressure   = "memguard_pressure"
-	ReasonMemguardSwap       = "memguard_swap"
-	ReasonSessionCapReached  = "session_cap_reached"
-	ReasonMaviCapReached     = "mavi_cap_reached"
-	ReasonAssistCapReached   = "assist_cap_reached"
-	ReasonQueuePaused        = "queue_paused"
-	ReasonScanRootBusy       = "scan_root_busy"
-	ReasonScanCapReached     = "scan_cap_reached"
-	ReasonVerifyCapReached   = "verify_cap_reached"
+	ReasonLaneQueueFull         = "lane_queue_full"
+	ReasonHostPressureSevere    = "host_pressure_severe"
+	ReasonHostSensorUnavailable = "host_sensor_unavailable"
+	ReasonMemguardPressure      = "memguard_pressure"
+	ReasonMemguardSwap          = "memguard_swap"
+	ReasonSessionCapReached     = "session_cap_reached"
+	ReasonMaviCapReached        = "mavi_cap_reached"
+	ReasonAssistCapReached      = "assist_cap_reached"
+	ReasonQueuePaused           = "queue_paused"
+	ReasonScanRootBusy          = "scan_root_busy"
+	ReasonScanCapReached        = "scan_cap_reached"
+	ReasonVerifyCapReached      = "verify_cap_reached"
+
+	// E_DEPENDENCY sub-reasons.
+	ReasonMemguardSchemaMismatch = "memguard_schema_mismatch"
 
 	// E_CLOSED sub-reasons.
-	ReasonRunnerClosed = "runner_closed"
+	ReasonRunnerClosed        = "runner_closed"
+	ReasonPressureHoldExpired = "pressure_hold_expired"
 
 	// E_BUDGET_REFUSED sub-reasons.
 	ReasonBudgetKeyUnavailable    = "budget_key_unavailable"

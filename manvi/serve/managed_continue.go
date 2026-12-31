@@ -922,10 +922,10 @@ func (r *ManagedRunner) awaitContinuation(job *managedJob, thread string, turn *
 	}
 }
 
-// expirePressureHold terminates queued continuations with an explicit E_BUSY
-// expiration reason once managedPressureHoldBudget is exhausted, and ends the
-// parked run so the provider process is not kept alive indefinitely under
-// sustained host memory pressure.
+// expirePressureHold terminates queued continuations with a non-retryable
+// E_CLOSED expiration reason once managedPressureHoldBudget is exhausted, and
+// ends the parked run so the provider process is not kept alive indefinitely
+// under sustained host memory pressure.
 func (r *ManagedRunner) expirePressureHold(job *managedJob, c *continuation, holdReason string) bool {
 	job.mu.Lock()
 	c.clearPressureHold()
@@ -938,9 +938,10 @@ func (r *ManagedRunner) expirePressureHold(job *managedJob, c *continuation, hol
 		msg += ": " + trimmed
 	}
 	expErr := &Error{
-		Code:      ErrBusy,
+		Code:      ErrClosed,
 		Message:   msg,
-		Retryable: true,
+		Retryable: false,
+		Reason:    ReasonPressureHoldExpired,
 	}
 	c.lastRefusal = expErr
 	c.lastRefusalRequestID = c.queued[0].id
