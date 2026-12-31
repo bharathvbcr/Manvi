@@ -1,6 +1,6 @@
 //! Linux execution is explicitly X11 + AT-SPI; Wayland sessions fail closed.
 use atspi::{
-    AccessibilityConnection, CoordType, Interface, ObjectRefOwned, Role, State,
+    AccessibilityConnection, CoordType, Interface, ObjectRefOwned, Role, State, StateSet,
     proxy::{
         accessible::ObjectRefExt, action::ActionProxy, component::ComponentProxy,
         editable_text::EditableTextProxy, text::TextProxy, value::ValueProxy,
@@ -677,7 +677,7 @@ async fn describe(
     ) {
         Some(if state.contains(State::Indeterminate) {
             "mixed".into()
-        } else if state.contains(State::Checked) {
+        } else if is_on(role, state) {
             "on".into()
         } else {
             "off".into()
@@ -811,6 +811,41 @@ async fn value_proxy<'a>(
         .map_err(native)
 }
 
+/// A toggle button that is held down reports Pressed; most toolkits do not also
+/// report Checked for it, which is what the other two-state roles use.
+fn is_on(role: Role, state: StateSet) -> bool {
+    state.contains(State::Checked) || (role == Role::ToggleButton && state.contains(State::Pressed))
+}
+
+/// The value that scrolls a range by `scroll_y` steps. Positive is down, as for the
+/// wheel, and down is towards the maximum. `None` when the range cannot move: it
+/// comes from the application, so it can be empty, inverted or not a number.
+fn scroll_destination(current: f64, min: f64, max: f64, step: f64, scroll_y: i32) -> Option<f64> {
+    if !current.is_finite() || !min.is_finite() || !max.is_finite() || min >= max {
+        return None;
+    }
+    let step = if step.is_finite() && step > 0.0 {
+        step
+    } else {
+        (max - min) * 0.05
+    };
+    let next = (current + step * f64::from(scroll_y)).clamp(min, max);
+    next.is_finite().then_some(next)
+}
+
+/// Whether a scroll bar moves its content up and down. A toolkit that states no
+/// orientation is judged by the bar's shape.
+fn scrolls_vertically(state: StateSet, shape: Option<Bounds>) -> bool {
+    match (
+        state.contains(State::Vertical),
+        state.contains(State::Horizontal),
+    ) {
+        (true, _) => true,
+        (false, true) => false,
+        (false, false) => shape.is_some_and(|b| b.height > b.width),
+    }
+}
+
 async fn try_atspi_value_scroll(
     connection: &AccessibilityConnection,
     candidate: &ObjectRefOwned,
@@ -824,23 +859,22 @@ async fn try_atspi_value_scroll(
     if !interfaces.contains(Interface::Value) {
         return Ok(false);
     }
+    if proxy.get_role().await.map_err(native)? == Role::ScrollBar
+        && !scrolls_vertically(
+            proxy.get_state().await.map_err(native)?,
+            extents(connection, candidate).await.ok(),
+        )
+    {
+        return Ok(false);
+    }
     let val = value_proxy(connection, candidate).await?;
     let current = val.current_value().await.map_err(native)?;
     let min = val.minimum_value().await.map_err(native)?;
     let max = val.maximum_value().await.map_err(native)?;
     let step = val.minimum_increment().await.unwrap_or(0.0);
-    let delta = if step.is_finite() && step > 0.0 {
-        step * f64::from(-scroll_y)
-    } else if (max - min).is_finite() && max > min {
-        ((max - min) * 0.05) * f64::from(-scroll_y)
-    } else {
-        f64::from(-scroll_y)
-    };
-    // The range comes from the application: clamp would panic on a NaN or inverted one.
-    if !current.is_finite() || !min.is_finite() || !max.is_finite() || min > max {
+    let Some(next) = scroll_destination(current, min, max, step, scroll_y) else {
         return Ok(false);
-    }
-    let next = (current + delta).clamp(min, max);
+    };
     val.set_current_value(next)
         .await
         .map_err(|e| native(e).uncertain())?;
@@ -874,6 +908,7 @@ async fn try_atspi_background_scroll(
 
 #[allow(clippy::too_many_arguments)]
 async fn act(
+    progress: &Progress,
     display: &Display,
     connection: &AccessibilityConnection,
     window: &Window,
@@ -915,6 +950,7 @@ async fn act(
         return Ok(Receipt::dry_run(action, dispatched_at_ms, false));
     }
     let dispatch_started = Instant::now();
+    progress.dispatching();
     match action.kind {
         ActionKind::Press => {
             let proxy = action_proxy(connection, object).await?;
@@ -1074,6 +1110,7 @@ async fn act(
     // Dispatch latency excludes the bounded readback poll that follows it.
     let dispatch_ms = elapsed_ms(dispatch_started);
     let readback = readback_linux(
+        progress,
         display,
         connection,
         &fresh,
@@ -1098,6 +1135,7 @@ async fn act(
 }
 
 async fn readback_linux(
+    progress: &Progress,
     display: &Display,
     connection: &AccessibilityConnection,
     window: &Window,
@@ -1105,21 +1143,46 @@ async fn readback_linux(
     before_target: Option<&Node>,
     action: &Action,
 ) -> ActionReadback {
+    poll_readback(
+        progress.readback_deadline(),
+        before_nodes,
+        before_target,
+        action,
+        async || {
+            let id = u32::try_from(window.window_id).map_err(native)?;
+            let current = display.window(id)?;
+            let (nodes, _, _) = tree(display, connection, &current).await?;
+            Ok((nodes, current.title))
+        },
+    )
+    .await
+}
+
+/// The async twin of `desktop_core::poll_action_readback`. The action is already
+/// delivered, so an application that stops answering costs the evidence, never the
+/// receipt: a walk still running at `deadline` is abandoned.
+async fn poll_readback(
+    deadline: tokio::time::Instant,
+    before_nodes: &[Node],
+    before_target: Option<&Node>,
+    action: &Action,
+    mut walk: impl AsyncFnMut() -> Result<(Vec<Node>, String)>,
+) -> ActionReadback {
     let started = tokio::time::Instant::now();
+    let since_start = || started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
     let mut last: Option<ActionReadback> = None;
     loop {
-        let elapsed = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        if let Ok(current_win) = u32::try_from(window.window_id)
-            .map_err(native)
-            .and_then(|id| display.window(id))
-            && let Ok((after_nodes, _, _)) = tree(display, connection, &current_win).await
-        {
+        let Ok(walked) = tokio::time::timeout_at(deadline, walk()).await else {
+            break;
+        };
+        let elapsed = since_start();
+        if let Ok((after_nodes, title)) = walked {
             let snapshot = evaluate_readback_snapshot(
                 before_nodes,
                 &after_nodes,
                 before_target,
                 action,
-                current_win.title,
+                title,
                 elapsed,
             );
             if snapshot.changed {
@@ -1459,6 +1522,7 @@ async fn keyboard_text(
 }
 #[allow(clippy::too_many_arguments)]
 async fn act_visual(
+    progress: &Progress,
     display: &Display,
     connection: &AccessibilityConnection,
     window: &Window,
@@ -1515,6 +1579,7 @@ async fn act_visual(
     derived.x = Some(x);
     derived.y = Some(y);
     let dispatch_started = Instant::now();
+    progress.dispatching();
     display.pointer(&fresh, visual.screen_bounds, &derived, || {
         let after = display.window(u32::try_from(window.window_id).map_err(native)?)?;
         if after.process_identity != fresh.process_identity || !after.foreground {
@@ -1527,7 +1592,8 @@ async fn act_visual(
     })?;
     // Dispatch latency excludes the bounded readback poll that follows it.
     let dispatch_ms = elapsed_ms(dispatch_started);
-    let readback = readback_linux(display, connection, &fresh, &nodes, None, action).await;
+    let readback =
+        readback_linux(progress, display, connection, &fresh, &nodes, None, action).await;
     Ok(Receipt {
         action_id: action.action_id.clone(),
         delivery: Delivery::Sent,
@@ -1542,7 +1608,52 @@ async fn act_visual(
         readback: Some(readback),
     })
 }
-async fn execute_async(request: WorkerRequest) -> Result<Value> {
+/// How far one helper operation got, for judging what running out of time means.
+struct Progress {
+    deadline: tokio::time::Instant,
+    dispatching: std::cell::Cell<bool>,
+}
+impl Progress {
+    /// Input may reach the application from here on.
+    fn dispatching(&self) {
+        self.dispatching.set(true);
+    }
+    /// Ends the readback early enough for the receipt to beat the deadline.
+    fn readback_deadline(&self) -> tokio::time::Instant {
+        (tokio::time::Instant::now() + READBACK_LIMIT)
+            .min(self.deadline - Duration::from_millis(500))
+    }
+}
+/// The longest a readback may take. One walk of a large tree can outlast the
+/// polling window, and it is the only evidence there is.
+const READBACK_LIMIT: Duration = Duration::from_secs(3);
+const OPERATION_LIMIT: Duration = Duration::from_secs(10);
+
+/// Runs `operation` for at most `limit`. Once it began dispatching, a timeout
+/// leaves the outcome unknown and says so: it is never reported as nothing sent.
+async fn within<T>(
+    limit: Duration,
+    operation: impl AsyncFnOnce(&Progress) -> Result<T>,
+) -> Result<T> {
+    let progress = Progress {
+        deadline: tokio::time::Instant::now() + limit,
+        dispatching: std::cell::Cell::new(false),
+    };
+    tokio::time::timeout_at(progress.deadline, operation(&progress))
+        .await
+        .unwrap_or_else(|_| {
+            let timeout = err(
+                "accessibility_timeout",
+                "AT-SPI operation deadline exceeded",
+            );
+            Err(if progress.dispatching.get() {
+                timeout.uncertain()
+            } else {
+                timeout
+            })
+        })
+}
+async fn execute_async(request: WorkerRequest, progress: &Progress) -> Result<Value> {
     if request.op == "probe" {
         let display = Display::new();
         let a11y = atspi::connection::read_session_accessibility().await;
@@ -1680,6 +1791,7 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
             let receipt = match target {
                 ResolvedTarget::Semantic { node } => {
                     act(
+                        progress,
                         &display,
                         &connection,
                         &window,
@@ -1693,6 +1805,7 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
                 }
                 ResolvedTarget::Visual { visual } => {
                     act_visual(
+                        progress,
                         &display,
                         &connection,
                         &window,
@@ -1753,16 +1866,9 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
         .enable_time()
         .build()
         .map_err(native)?
-        .block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), execute_async(request))
-                .await
-                .map_err(|_| {
-                    err(
-                        "accessibility_timeout",
-                        "AT-SPI operation deadline exceeded",
-                    )
-                })?
-        })
+        .block_on(within(OPERATION_LIMIT, async |progress| {
+            execute_async(request, progress).await
+        }))
 }
 
 struct X11OverlayWindow {
@@ -1850,7 +1956,7 @@ impl X11OverlayWindow {
     }
 
     fn show(&self, frame: &OverlayFrame) -> Result<()> {
-        let OverlayFrame { bounds, label, rgb } = frame;
+        let OverlayFrame { label, rgb, .. } = frame;
         let [r, g, b] = rgb.map(u32::from);
         let pixel = r << 16 | g << 8 | b;
         // Dark text on a light tint, light text on a dark one.
@@ -1877,22 +1983,35 @@ impl X11OverlayWindow {
             .map_err(native)?
             .check()
             .map_err(native)?;
-        let x = bounds.x.round().clamp(i16::MIN as f64, i16::MAX as f64) as i32;
-        let y = bounds.y.round().clamp(i16::MIN as f64, i16::MAX as f64) as i32;
-        let w = bounds.width.round().clamp(4.0, u16::MAX as f64) as u32;
-        let h = bounds.height.round().clamp(4.0, u16::MAX as f64) as u32;
-        let label_h: u16 = if label.is_empty() { 0 } else { 22 };
-        let total_h = (h + u32::from(label_h)).min(u32::from(u16::MAX));
-        let top_y = (y - i32::from(label_h)).max(0);
+        const LABEL_HEIGHT: u16 = 22;
+        let label_h = if label.is_empty() { 0 } else { LABEL_HEIGHT };
+        let screen_height = self
+            .display
+            .connection
+            .get_geometry(self.display.root)
+            .map_err(native)?
+            .reply()
+            .map_err(native)?
+            .height;
+        let layout = frame.layout(i32::from(LABEL_HEIGHT), 0, i32::from(screen_height));
+        let position = |v: i32| v.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+        // Shape rectangles carry signed 16-bit offsets, so sizes stay within them.
+        let size = |v: i32| v.clamp(4, i32::from(i16::MAX)) as u16;
+        let (uw, uh, total_h) = (
+            size(layout.width),
+            size(layout.box_height),
+            size(layout.height),
+        );
+        let (box_y, label_y) = (position(layout.box_y), position(layout.label_y) as i16);
         self.display
             .connection
             .configure_window(
                 self.window,
                 &ConfigureWindowAux::new()
-                    .x(x)
-                    .y(top_y)
-                    .width(w)
-                    .height(total_h)
+                    .x(position(layout.x))
+                    .y(position(layout.y))
+                    .width(u32::from(uw))
+                    .height(u32::from(total_h))
                     .stack_mode(StackMode::ABOVE),
             )
             .map_err(native)?
@@ -1900,30 +2019,30 @@ impl X11OverlayWindow {
             .map_err(native)?;
         // Shape the bounding region to a 3px frame + optional label bar so the interior is transparent.
         let bw: u16 = 3;
-        let uw = w as u16;
-        let uh = h as u16;
+        let bottom_y = position(box_y + i32::from(uh.saturating_sub(bw))) as i16;
+        let box_y = box_y as i16;
         let mut rects = vec![
             Rectangle {
                 x: 0,
-                y: label_h as i16,
+                y: box_y,
                 width: uw,
                 height: bw,
             },
             Rectangle {
                 x: 0,
-                y: (label_h + uh.saturating_sub(bw)) as i16,
+                y: bottom_y,
                 width: uw,
                 height: bw,
             },
             Rectangle {
                 x: 0,
-                y: label_h as i16,
+                y: box_y,
                 width: bw,
                 height: uh,
             },
             Rectangle {
                 x: uw.saturating_sub(bw) as i16,
-                y: label_h as i16,
+                y: box_y,
                 width: bw,
                 height: uh,
             },
@@ -1931,7 +2050,7 @@ impl X11OverlayWindow {
         if label_h > 0 {
             rects.push(Rectangle {
                 x: 0,
-                y: 0,
+                y: label_y,
                 width: uw,
                 height: label_h,
             });
@@ -1970,10 +2089,13 @@ impl X11OverlayWindow {
                 .take(128)
                 .collect();
             if !ascii.is_empty() {
-                let _ = self
-                    .display
-                    .connection
-                    .image_text8(self.window, self.gc, 6, 15, &ascii);
+                let _ = self.display.connection.image_text8(
+                    self.window,
+                    self.gc,
+                    6,
+                    label_y.saturating_add(15),
+                    &ascii,
+                );
             }
         }
         self.display.connection.flush().map_err(native)?;
@@ -2004,6 +2126,100 @@ pub fn run_overlay_worker() -> Result<()> {
         overlay = Some(window);
         Ok(())
     })
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_timeout_before_dispatch_is_reported_as_nothing_sent() {
+    let run = |dispatch: bool| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(within(Duration::from_millis(5), async |progress| {
+                if dispatch {
+                    progress.dispatching();
+                }
+                std::future::pending::<Result<()>>().await
+            }))
+            .unwrap_err()
+    };
+    let before = run(false);
+    assert_eq!(before.code, "accessibility_timeout");
+    assert_eq!(before.delivery, err("x", "x").delivery);
+    let after = run(true);
+    assert_eq!(after.code, "accessibility_timeout");
+    assert_eq!(after.delivery, err("x", "x").uncertain().delivery);
+}
+
+#[cfg(test)]
+#[test]
+fn an_application_that_hangs_after_dispatch_costs_only_the_readback() {
+    let action: Action = serde_json::from_value(json!({
+        "action_id":"a","observation_id":"o","target_id":"t","kind":"press","effect":"read"
+    }))
+    .unwrap();
+    let readback = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(poll_readback(
+            tokio::time::Instant::now() + Duration::from_millis(5),
+            &[],
+            None,
+            &action,
+            async || std::future::pending().await,
+        ));
+    assert!(!readback.observed && !readback.changed);
+}
+
+#[cfg(test)]
+#[test]
+fn background_scroll_goes_the_way_the_wheel_does() {
+    // Button 5, wheel down, is what a positive amount presses in drive mode.
+    assert_eq!(scroll_destination(50.0, 0.0, 100.0, 10.0, 2), Some(70.0));
+    assert_eq!(scroll_destination(50.0, 0.0, 100.0, 10.0, -2), Some(30.0));
+    assert_eq!(scroll_destination(50.0, 0.0, 100.0, 0.0, 1), Some(55.0));
+    assert_eq!(scroll_destination(95.0, 0.0, 100.0, 10.0, 1), Some(100.0));
+    // Nothing to scroll: writing a value there would claim input that did nothing.
+    assert_eq!(scroll_destination(0.0, 0.0, 0.0, 1.0, 1), None);
+    assert_eq!(scroll_destination(0.0, 9.0, 1.0, 1.0, 1), None);
+    assert_eq!(scroll_destination(0.0, 0.0, f64::NAN, 1.0, 1), None);
+}
+
+#[cfg(test)]
+#[test]
+fn horizontal_scroll_bars_are_not_used_for_vertical_scrolling() {
+    let shape = |width, height| {
+        Some(Bounds {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+        })
+    };
+    let none = StateSet::empty();
+    assert!(scrolls_vertically(
+        State::Vertical.into(),
+        shape(100.0, 9.0)
+    ));
+    assert!(!scrolls_vertically(
+        State::Horizontal.into(),
+        shape(9.0, 100.0)
+    ));
+    assert!(scrolls_vertically(none, shape(9.0, 100.0)));
+    assert!(!scrolls_vertically(none, shape(100.0, 9.0)));
+    assert!(!scrolls_vertically(none, None));
+}
+
+#[cfg(test)]
+#[test]
+fn a_pressed_toggle_button_is_on() {
+    assert!(is_on(Role::ToggleButton, State::Pressed.into()));
+    assert!(is_on(Role::ToggleButton, State::Checked.into()));
+    assert!(!is_on(Role::ToggleButton, StateSet::empty()));
+    // Pressed on a check box is only the mouse button being held on it.
+    assert!(!is_on(Role::CheckBox, State::Pressed.into()));
 }
 
 #[cfg(test)]
