@@ -1988,7 +1988,7 @@ fn linux_attach_settle_and_observe_bracketed_enforce_stability_contract() {
     };
     let settled = settle_attach(&mut attach_src, &window, ATTACH_SETTLE, true).unwrap();
     assert_eq!(settled.nodes.len(), 2);
-    assert_eq!(attach_src.walks, 3);
+    assert_eq!(attach_src.walks, 4);
     assert_eq!(attach_src.images, 0);
 
     // observe_bracketed brackets one image between two equal trees and refuses drift.

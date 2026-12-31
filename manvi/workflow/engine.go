@@ -103,6 +103,12 @@ func ResultFromState(p *Program, s State) Result {
 	case Paused:
 		out.Kind = ResultRecoverableExhausted
 		out.Failure = &ResultFailure{Observed: s.Reason, Code: s.failureCode(FailureAmbiguousTarget)}
+		if p != nil && s.StepIndex >= 0 && s.StepIndex < len(p.spec.Steps) {
+			out.Failure.Step = p.spec.Steps[s.StepIndex].ID
+		}
+		if s.Retry != nil && s.Retry.Expected != "" {
+			out.Failure.Expected = s.Retry.Expected
+		}
 	default:
 		out.Kind = ResultOutcomeUnknown
 	}
@@ -192,6 +198,22 @@ type Event struct {
 	Timings       *EventTimings `json:"timings,omitempty"`
 }
 
+// RetryDiagnostic captures structured context for the most recent bounded
+// observation or wait retry so paused runs identify the exact step, target,
+// cause, attempt budget, backoff delay, and (for wait steps) predicate mismatch
+// without disclosing sensitive input values.
+type RetryDiagnostic struct {
+	Step      string      `json:"step,omitempty"`
+	Target    string      `json:"target,omitempty"`
+	Cause     FailureCode `json:"cause,omitempty"`
+	Attempt   int         `json:"attempt,omitempty"`
+	Budget    int         `json:"budget,omitempty"`
+	DelayMs   int64       `json:"delay_ms,omitempty"`
+	Predicate string      `json:"predicate,omitempty"`
+	Expected  string      `json:"expected,omitempty"`
+	Observed  string      `json:"observed,omitempty"`
+}
+
 type State struct {
 	RunID            string `json:"run_id"`
 	SessionID        string `json:"session_id"`
@@ -237,7 +259,8 @@ type State struct {
 	// happens to mention a deadline or a takeover. Empty means no code was
 	// recorded (traces written before it existed), and readers fall back to
 	// the phase's default.
-	Cause FailureCode `json:"cause,omitempty"`
+	Cause FailureCode      `json:"cause,omitempty"`
+	Retry *RetryDiagnostic `json:"retry,omitempty"`
 }
 
 // knownFailure is code when it is in the taxonomy and empty otherwise, so an
@@ -267,6 +290,9 @@ func (s State) failureCode(fallback FailureCode) FailureCode {
 func (s *State) settle(cause FailureCode, reason string) {
 	s.Cause = cause
 	s.Reason = reason
+	if cause == "" && reason == "" {
+		s.Retry = nil
+	}
 }
 
 type Command struct {
@@ -352,6 +378,10 @@ func (s State) Clone() State {
 			counts[k] = v
 		}
 		s.RecoveryCounts = counts
+	}
+	if s.Retry != nil {
+		r := *s.Retry
+		s.Retry = &r
 	}
 	return s
 }
@@ -608,7 +638,22 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			}
 			if !passed {
 				if step.Kind == "wait" {
-					return retryObservation(p, s, command("observe"), FailureCheckpoint, "wait predicate not yet satisfied")
+					expectedDisplay := expected.Display()
+					observedDisplay := event.Observation.Value.Display()
+					if step.Predicate.Op == "exists" {
+						expectedDisplay = "exists"
+					} else if isSensitiveRef(p, step.Predicate.Expected) {
+						expectedDisplay = "[redacted]"
+						observedDisplay = "[redacted]"
+					}
+					diag := &RetryDiagnostic{
+						Predicate: step.Predicate.Op,
+						Expected:  brief(expectedDisplay),
+						Observed:  brief(observedDisplay),
+					}
+					reason := fmt.Sprintf("wait predicate not yet satisfied (step=%s target=%s op=%s attempt=%d/%d observed=%q expected=%q)",
+						step.ID, step.Target, step.Predicate.Op, s.Attempts+1, p.spec.Limits.ObservationAttempts, diag.Observed, diag.Expected)
+					return retryObservationWithDiagnostic(p, s, command("observe"), FailureCheckpoint, reason, diag)
 				}
 				return fail(s, FailureCheckpoint, "checkpoint predicate failed")
 			}
@@ -934,10 +979,69 @@ func finishConclude(p *Program, s State, step Step) (State, []Command, error) {
 	return s, nil, nil
 }
 
+// waitBackoffMillis returns a bounded exponential backoff for wait-step retries
+// (250ms, 500ms, 1000ms, capped at 2000ms) so transient UI renders have time
+// to settle without increasing the configured attempt budget.
+func waitBackoffMillis(attempt int) int64 {
+	if attempt <= 1 {
+		return 250
+	}
+	delay := int64(250)
+	for i := 1; i < attempt && delay < 2000; i++ {
+		delay *= 2
+	}
+	if delay > 2000 {
+		return 2000
+	}
+	return delay
+}
+
+// brief keeps a diagnostic value to a readable length: a control can hold 64 KiB.
+func brief(text string) string {
+	const limit = 200
+	if len(text) <= limit {
+		return text
+	}
+	return strings.ToValidUTF8(text[:limit], "") + "..."
+}
+
+func isSensitiveRef(p *Program, ref Ref) bool {
+	if p == nil || ref.Source != "input" {
+		return false
+	}
+	for _, param := range p.spec.Parameters {
+		if param.Name == ref.Key && param.Sensitive {
+			return true
+		}
+	}
+	return false
+}
+
 func retryObservation(p *Program, s State, cmd Command, cause FailureCode, reason string) (State, []Command, error) {
+	return retryObservationWithDiagnostic(p, s, cmd, cause, reason, nil)
+}
+
+func retryObservationWithDiagnostic(p *Program, s State, cmd Command, cause FailureCode, reason string, diag *RetryDiagnostic) (State, []Command, error) {
 	s.Attempts++
 	s.settle(cause, reason)
+	delay := int64(200)
+	if cmd.Step.Kind == "wait" {
+		delay = waitBackoffMillis(s.Attempts)
+	}
+	d := RetryDiagnostic{
+		Step:    cmd.Step.ID,
+		Target:  cmd.Step.Target,
+		Cause:   cause,
+		Attempt: s.Attempts,
+		Budget:  p.spec.Limits.ObservationAttempts,
+	}
+	if diag != nil {
+		d.Predicate = diag.Predicate
+		d.Expected = diag.Expected
+		d.Observed = diag.Observed
+	}
 	if s.Attempts >= p.spec.Limits.ObservationAttempts {
+		s.Retry = &d
 		if s.Phase == PostAction {
 			s.ResumePhase = PostAction
 		} else {
@@ -949,7 +1053,9 @@ func retryObservation(p *Program, s State, cmd Command, cause FailureCode, reaso
 	if s.Phase == PostAction {
 		cmd.Kind = "observe_after"
 	}
-	cmd.DelayMillis = 200
+	d.DelayMs = delay
+	s.Retry = &d
+	cmd.DelayMillis = delay
 	return s, []Command{cmd}, nil
 }
 

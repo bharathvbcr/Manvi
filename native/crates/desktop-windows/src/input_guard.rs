@@ -178,6 +178,7 @@ mod tests {
             SettlePolicy {
                 interval_ms: 150,
                 deadline_ms: 3_000,
+                stable_intervals: 1,
             },
             true,
         )
