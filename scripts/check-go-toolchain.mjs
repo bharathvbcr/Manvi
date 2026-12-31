@@ -157,7 +157,7 @@ export function checkGoModContent(content, relPath, options = {}) {
     );
   }
 
-  const needsToolchain = 
+  const needsToolchain =
     requiresToolchain(goVer) && !dependencyFloor && !optionalToolchainModules.has(relPath);
   if (!toolchainDirective) {
     if (needsToolchain) {
