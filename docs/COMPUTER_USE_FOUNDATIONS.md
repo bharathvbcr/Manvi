@@ -217,6 +217,11 @@ as not sent, because nothing produced the value. A change effect asks for its
 approval in every mode. Pausing or cancelling a run in `dry_run` or `guide` never
 leaves an unknown outcome, because nothing was sent.
 
+`StartRun` refuses `background`, `dry_run` and `guide` on an attached session whose
+`Session.Mode` is empty: such a session is a `drive` session, and its broker would
+post what the run only means to rehearse. A run that names no mode takes the
+session's.
+
 The effect of a step is the artifact's own claim, so a host step is asked about
 unless its kind bears the claim out. `http_request` is held to it by the method.
 `run_command` runs unasked only if the program can write nothing under any option
@@ -290,7 +295,8 @@ resume and canonical workflow checkpoints. Read-only means no business/account
 change: reviewed form entry stays read-only under the broker's trusted target
 allowlist. No model is available to deterministic replay or to the native broker.
 `RunOptions.ReadOnlyAllowlist` replaces Back and Dismiss with the host's own
-selectors.
+selectors. Each needs a name or an identifier, as the broker's
+`read_only_targets` do: a tree position does not say what a control does.
 
 `RunOptions.Hints` carries what a host learned from earlier runs. It can change
 the order of a target's compiled rungs, add `native_path` rungs (or, for an

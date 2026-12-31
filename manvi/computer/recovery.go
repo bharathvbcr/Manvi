@@ -66,6 +66,11 @@ func recoverySelector(o Observation, id string, allowlist []Selector) (Selector,
 		allowlist = []Selector{{Role: "button", Name: "Back"}, {Role: "button", Name: "Dismiss"}}
 	}
 	for _, allowed := range allowlist {
+		if allowed.Name == "" && allowed.Identifier == "" {
+			// The broker refuses the same as a read_only_targets entry: a position
+			// in the tree does not say what the button there does.
+			continue
+		}
 		matches := func(n Node) bool {
 			return n.Enabled && n.Role == "button" && nodeMatchesSelector(o.Nodes, n, allowed)
 		}
