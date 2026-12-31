@@ -23,7 +23,7 @@ func routeChildWithTaskRouter(req *SubAgentRequest, def agents.Definition, expli
 
 type selectiveFanoutPlan struct{}
 
-func (r *Registry) prepareSelectiveFanout(_ context.Context, f fanout) (fanout, *selectiveFanoutPlan) {
+func (r *Registry) prepareSelectiveFanout(_ context.Context, _ agents.Bounds, f fanout) (fanout, *selectiveFanoutPlan) {
 	return f, nil
 }
 

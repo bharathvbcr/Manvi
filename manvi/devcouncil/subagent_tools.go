@@ -1590,7 +1590,7 @@ type fanout struct {
 // runFanout narrows the width to where the children will run, runs them on a
 // bounded pool, and reports what each one produced.
 func (r *Registry) runFanout(ctx context.Context, bounds agents.Bounds, f fanout) tools.Result {
-	f, selectivePlan := r.prepareSelectiveFanout(ctx, f)
+	f, selectivePlan := r.prepareSelectiveFanout(ctx, bounds, f)
 	maxFanout, narrowed := agents.FanoutFor(bounds, f.placements)
 
 	pool, err := agents.New(bounds.MaxDepth, maxFanout, r.deps.Store)

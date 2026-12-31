@@ -15,6 +15,9 @@ func taskRouterDevMapBin(_ EpisodeRequest) string {
 	return ""
 }
 
+// taskRouterActive reports whether this run routes sub-agents by tier.
+func taskRouterActive() bool { return false }
+
 func taskRouterTierProfile(_ llm.Provider, _, _, _ string) agents.TierProfile {
 	return nil
 }

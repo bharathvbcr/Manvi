@@ -257,6 +257,10 @@ func resolveRegularRepoFile(absRoot, candidate string) (string, bool) {
 	} else {
 		full = filepath.Join(absRoot, filepath.FromSlash(cleaned))
 	}
+	// The prompt is model-written: do not stat another volume or a network share.
+	if !strings.EqualFold(filepath.VolumeName(full), filepath.VolumeName(absRoot)) {
+		return "", false
+	}
 	info, err := os.Stat(full)
 	if err != nil || info.IsDir() || !info.Mode().IsRegular() {
 		return "", false
@@ -429,19 +433,24 @@ func (r *Registry) selectiveFanoutWorkspaces(ctx context.Context) WorkspaceCoord
 // prepareSelectiveFanout expands any write child with req.FanoutN == 2 into two
 // isolated worktree candidates so both are admitted together by SubAgentAdmitter
 // and bounded by agents.Bounds. When worktree isolation is unavailable, it keeps
-// N=1 so two writers never collide on the same working tree.
-func (r *Registry) prepareSelectiveFanout(ctx context.Context, f fanout) (fanout, *selectiveFanoutPlan) {
+// N=1 so two writers never collide on the same working tree. So does a child
+// that names a task or a team member, which only one child may hold at a time,
+// and one whose second candidate would not fit the dispatch's fan-out bound: the
+// pool refuses a dispatch wider than that whole, and a second opinion is not
+// worth losing the first.
+func (r *Registry) prepareSelectiveFanout(ctx context.Context, bounds agents.Bounds, f fanout) (fanout, *selectiveFanoutPlan) {
 	if !agents.TaskRouterEnabled() || r == nil || !r.hasTaskRouterVerifier() {
 		return f, nil
 	}
-	hasSelective := false
-	for _, req := range f.requests {
-		if req.FanoutN == 2 && !req.ReadOnly {
-			hasSelective = true
-			break
+	maxFanout, _ := agents.FanoutFor(bounds, f.placements)
+	room := maxFanout - len(f.requests)
+	doubled := make(map[int]bool)
+	for i, req := range f.requests {
+		if req.FanoutN == 2 && !req.ReadOnly && req.TaskID == "" && req.Member == "" && len(doubled) < room {
+			doubled[i] = true
 		}
 	}
-	if !hasSelective {
+	if len(doubled) == 0 {
 		return f, nil
 	}
 	coord := r.selectiveFanoutWorkspaces(ctx)
@@ -467,7 +476,7 @@ func (r *Registry) prepareSelectiveFanout(ctx context.Context, f fanout) (fanout
 
 	for i, req := range f.requests {
 		start := len(expandedRequests)
-		if req.FanoutN == 2 && !req.ReadOnly {
+		if doubled[i] {
 			for c := 0; c < 2; c++ {
 				cand := req
 				cand.Label = fmt.Sprintf("%s#%d", req.Label, c+1)
@@ -543,7 +552,8 @@ func scoreFanoutCandidate(ctx context.Context, r *Registry, res agents.Result, l
 	if res.Err != nil {
 		return fanoutCandidateScore{rank: 1, verdict: "failed"}
 	}
-	score := fanoutCandidateScore{rank: 3, verdict: VerdictPassed}
+	// Until a verifier says otherwise nothing about this candidate was checked.
+	score := fanoutCandidateScore{rank: 3, verdict: "unverified"}
 	val, _ := res.Value.(map[string]any)
 	if steps, ok := val["steps"].(int); ok {
 		score.steps = steps
@@ -573,17 +583,17 @@ func scoreFanoutCandidate(ctx context.Context, r *Registry, res agents.Result, l
 			score.findings = len(rep.Findings)
 			switch rep.Verdict {
 			case VerdictPassed:
-				score.rank = 4
+				score.rank = 5
 			case VerdictDegraded:
-				score.rank = 3
+				score.rank = 4
 			default:
 				score.rank = 2
 			}
 		}
 	} else if val != nil {
-		// No files written in worktree; score based on clean completion.
-		score.rank = 4
-		score.verdict = VerdictPassed
+		// It finished and changed nothing, so there was nothing to verify: worth
+		// less than any change that was, and more than one that was blocked.
+		score.verdict = "no_changes"
 	}
 	return score
 }
@@ -649,7 +659,7 @@ func (p *selectiveFanoutPlan) settle(ctx context.Context, r *Registry, results [
 		// Release losing worktrees immediately; settle winning worktree with
 		// retainDirty=true so the parent can inspect or apply the verified diff.
 		var winRetained bool
-		var winReleaseErr error
+		var winReleaseErr, loserReleaseErr error
 		var winLease *WorkspaceLease
 		for c := 0; c < g.candCount; c++ {
 			lease := p.leaseFor(g.candStart + c)
@@ -660,13 +670,22 @@ func (p *selectiveFanoutPlan) settle(ctx context.Context, r *Registry, results [
 				winLease = lease
 				winRetained, winReleaseErr = p.coord.ReleaseWorktree(context.WithoutCancel(ctx), lease, true)
 			} else {
-				_, _ = p.coord.ReleaseWorktree(context.WithoutCancel(ctx), lease, false)
+				if _, err := p.coord.ReleaseWorktree(context.WithoutCancel(ctx), lease, false); err != nil {
+					loserReleaseErr = err
+				}
 			}
 		}
 
 		winner := cands[winIdx]
 		winner.Label = g.origLabel
-		if m, ok := winner.Value.(map[string]any); ok {
+		m, ok := winner.Value.(map[string]any)
+		if !ok && (mergedUsage.Any() || winLease != nil) {
+			// A winner that failed with nothing to say still spent, and may have
+			// left a worktree the parent has to be told about.
+			m = map[string]any{}
+			winner.Value = m
+		}
+		if m != nil {
 			if mergedUsage.Any() {
 				m["usage"] = mergedUsage
 			}
@@ -691,20 +710,15 @@ func (p *selectiveFanoutPlan) settle(ctx context.Context, r *Registry, results [
 				}
 				wtState.annotate(m)
 			}
-			m["selective_fanout"] = map[string]any{
+			selective := map[string]any{
 				"candidates": g.candCount,
 				"selected":   winIdx + 1,
 				"verdicts":   verdicts,
 			}
-		} else if mergedUsage.Any() {
-			winner.Value = map[string]any{
-				"usage": mergedUsage,
-				"selective_fanout": map[string]any{
-					"candidates": g.candCount,
-					"selected":   winIdx + 1,
-					"verdicts":   verdicts,
-				},
+			if loserReleaseErr != nil {
+				selective["release_error"] = loserReleaseErr.Error()
 			}
+			m["selective_fanout"] = selective
 		}
 		settled = append(settled, winner)
 	}

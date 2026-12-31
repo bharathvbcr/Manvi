@@ -556,6 +556,14 @@ func Run(ctx context.Context, cfg RunnerConfig) (RunResult, error) {
 		"dcverify_gate":         cfg.DCVerifyGate,
 		"post_turn_max_bounces": effectiveMaxBounces,
 	}
+	if taskRouterActive() {
+		if m := strings.TrimSpace(cfg.TaskRouterLiteModel); m != "" {
+			configMeta["task_router_lite_model"] = m
+		}
+		if m := strings.TrimSpace(cfg.TaskRouterHeavyModel); m != "" {
+			configMeta["task_router_heavy_model"] = m
+		}
+	}
 	strictToolDecoding := appliedStrictToolDecoding(cfg, providerName, resolvedLocal.Runtime)
 	protocol := buildProtocol(ctx, cfg, reg, providerName, maxSteps, allowUncontained, strictToolDecoding, extProv, resolvedLocal, taskNames)
 	protocol["schedule_mode"] = scheduleMode
@@ -1612,6 +1620,9 @@ func appliedStrictToolDecoding(cfg RunnerConfig, providerName string, rt local.R
 }
 
 func refuseUnappliedProtocolFlags(cfg RunnerConfig, providerName string) error {
+	if (strings.TrimSpace(cfg.TaskRouterLiteModel) != "" || strings.TrimSpace(cfg.TaskRouterHeavyModel) != "") && !taskRouterActive() {
+		return errors.New("--task-router-lite-model and --task-router-heavy-model apply only to a build with -tags research_task_router run with MANVI_EXP_TASK_ROUTER=1; this run would not place any sub-agent on them")
+	}
 	if cfg.ProviderOverride != nil || strings.TrimSpace(cfg.ReplayDir) != "" {
 		return nil
 	}

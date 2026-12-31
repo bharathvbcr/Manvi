@@ -24,9 +24,11 @@ func TestAdversarialExportedFiltersWithFoldOnRealEnviron(t *testing.T) {
 	old := foldEnvNames
 	t.Cleanup(func() { foldEnvNames = old })
 	foldEnvNames = true
-	t.Setenv("Anthropic_Api_Key", "secret")
+	// A value nothing else in the environment holds: CI exports the branch name.
+	const canary = "canary-7f3b1c"
+	t.Setenv("Anthropic_Api_Key", canary)
 	for _, e := range Inherit() {
-		if strings.Contains(e, "secret") {
+		if strings.Contains(e, canary) {
 			t.Fatalf("leaked: %q", e)
 		}
 	}
