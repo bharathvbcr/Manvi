@@ -111,3 +111,47 @@ func TestApprovalTicketIsRefusedWhenTheLedgerCannotBeLocked(t *testing.T) {
 		t.Fatalf("the refused try used the ticket up: %+v", d)
 	}
 }
+
+// gh cannot pin a head for anything but a merge, so the host says what the head
+// is now. One that moved since the signature is refused.
+func TestApprovalTicketComparesTheHeadTheHostReports(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pushed = "fedcba9876543210fedcba9876543210fedcba98"
+	opts := ticketServer(t, filepath.Join(t.TempDir(), "approval-nonces.json"), pub)
+	for _, tc := range []struct {
+		action, method, command string
+	}{
+		{"review", "approve", "gh pr review 7 --approve --repo acme/gitpulse"},
+		{"ready", "", "gh pr ready 7 --repo acme/gitpulse"},
+		{"close", "", "gh pr close 7 --repo acme/gitpulse"},
+		{"reopen", "", "gh pr reopen 7 --repo acme/gitpulse"},
+	} {
+		ticket := signTicket(t, priv, policy.BulkPlanItem{Number: 7, Action: tc.action, HeadOID: ticketHead, Method: tc.method})
+		ask := func(head string) policy.Decision {
+			t.Helper()
+			return decodeDecision(t, roundTrip(t, opts, commandCheckWith(t, CommandCheckParams{
+				Command: tc.command, ApprovalTicket: ticket, PRHeadOID: head,
+			}))[0])
+		}
+		for _, head := range []string{pushed, "0123456", "not a commit"} {
+			if d := ask(head); d.Action != policy.Deny || d.Severity != policy.Hard || !strings.Contains(d.Reason, "head_oid mismatch") {
+				t.Errorf("%s with the head at %q: %+v", tc.action, head, d)
+			}
+		}
+		if d := ask(strings.ToUpper(ticketHead)); d.Action != policy.Allow || strings.Contains(d.Reason, "not compared") {
+			t.Errorf("%s with the signed head: %+v", tc.action, d)
+		}
+	}
+
+	// A blank head is no head, and a comment that names the merge flag pins nothing.
+	ticket := signTicket(t, priv, policy.BulkPlanItem{Number: 7, Action: "review", HeadOID: ticketHead, Method: "comment"})
+	d := decodeDecision(t, roundTrip(t, opts, commandCheckWith(t, CommandCheckParams{
+		Command: "gh pr review 7 --comment --body 'use --match-head-commit' --repo acme/gitpulse", ApprovalTicket: ticket, PRHeadOID: " ",
+	}))[0])
+	if d.Action != policy.Allow || !strings.Contains(d.Reason, "head commit was not compared") {
+		t.Errorf("without a head: %+v", d)
+	}
+}

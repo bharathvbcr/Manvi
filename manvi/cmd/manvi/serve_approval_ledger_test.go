@@ -82,7 +82,7 @@ func TestTwoServersAcceptOneApprovalTicketOnce(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		params, err := json.Marshal(serve.CommandCheckParams{Command: "gh pr ready 7 --repo acme/gitpulse", ApprovalTicket: ticket})
+		params, err := json.Marshal(serve.CommandCheckParams{Command: "gh pr ready 7 --repo acme/gitpulse", ApprovalTicket: ticket, PRHeadOID: head})
 		if err != nil {
 			t.Fatal(err)
 		}
