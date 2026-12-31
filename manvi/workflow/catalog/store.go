@@ -192,12 +192,12 @@ func (s Store) PutAutoVersion(p *workflow.Program) (entry Entry, deduplicated bo
 	if err != nil {
 		return Entry{}, false, err
 	}
-	defer root.Close()
+	defer func() { _ = root.Close() }()
 	dir, err := openChild(root, c.ID, true)
 	if err != nil {
 		return Entry{}, false, err
 	}
-	defer dir.Close()
+	defer func() { _ = dir.Close() }()
 
 	unlock, err := s.lockCurrent(dir, c.ID)
 	if err != nil {

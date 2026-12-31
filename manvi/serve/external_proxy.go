@@ -486,7 +486,8 @@ func connectOrSpawnExternal(ctx context.Context, decl ExternalModuleDecl, sockPa
 		return nil, nil, fmt.Errorf("connect to %s: %w", sockPath, err)
 	}
 
-	cmd := exec.Command(decl.Command, decl.Args...) // #nosec G204 -- command was verified by mcp.CheckTrust
+	// The program outlives the start that found it missing; stop ends it.
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), decl.Command, decl.Args...) // #nosec G204 -- command was verified by mcp.CheckTrust
 	if decl.Cwd != "" {
 		cmd.Dir = decl.Cwd
 	}

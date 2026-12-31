@@ -72,7 +72,7 @@ func scriptedModule(t *testing.T, onLine func(req Request) bool) ExternalModuleD
 	}
 	t.Cleanup(func() { _ = os.RemoveAll(dir) })
 	sock := filepath.Join(dir, "m.sock")
-	l, err := net.Listen("unix", sock)
+	l, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -83,7 +83,7 @@ func scriptedModule(t *testing.T, onLine func(req Request) bool) ExternalModuleD
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		br := bufio.NewReader(conn)
 		for {
 			line, err := br.ReadBytes('\n')
@@ -116,7 +116,7 @@ func TestExternalModuleCancelsTheRemoteCallItStopsWaitingFor(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 	<-calls // hello
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
@@ -142,7 +142,7 @@ func TestExternalModuleThatStopsReadingDoesNotHoldEveryCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer p.Close()
+	defer func() { _ = p.Close() }()
 
 	big := json.RawMessage(`"` + strings.Repeat("x", 8<<20) + `"`)
 	done := make(chan *Error, 1)
@@ -186,7 +186,7 @@ func TestExternalModuleProgramThatEndsIsReportedAtOnceWithItsOwnEnvironment(t *t
 	if took := time.Since(start); took > defaultProxyStartup/2 {
 		t.Errorf("a program that ended was waited for %s", took)
 	}
-	env, err := os.ReadFile(out)
+	env, err := os.ReadFile(filepath.Clean(out))
 	if err != nil {
 		t.Fatal(err)
 	}

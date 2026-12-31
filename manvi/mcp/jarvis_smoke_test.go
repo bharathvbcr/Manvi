@@ -26,6 +26,12 @@ func TestJarvisMCPRuntimeSmoke(t *testing.T) {
 	if jarvisRoot == "" {
 		t.Skip("MANVI_SMOKE_JARVIS_ROOT not set")
 	}
+	// From inside the checkout, as manvi is run.
+	t.Chdir(jarvisRoot)
+	jarvisRoot, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Isolate trust store and runtime socket directory outside jarvisRoot.
 	trustDir := t.TempDir()
@@ -35,9 +41,6 @@ func TestJarvisMCPRuntimeSmoke(t *testing.T) {
 
 	runtimeDir, err := os.MkdirTemp("/tmp", "mvs-")
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(runtimeDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -140,7 +143,7 @@ func stopDaemonsInDir(runtimeDir string) {
 			continue
 		}
 		sock := filepath.Join(runtimeDir, "jarvis", entry.Name())
-		conn, err := net.DialTimeout("unix", sock, time.Second)
+		conn, err := (&net.Dialer{Timeout: time.Second}).DialContext(context.Background(), "unix", sock)
 		if err != nil {
 			continue
 		}

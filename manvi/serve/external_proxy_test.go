@@ -42,7 +42,7 @@ func TestExternalModuleProxyTrustAndForwarding(t *testing.T) {
 	if err := os.MkdirAll(sockDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	defer os.RemoveAll(sockDir)
+	defer func() { _ = os.RemoveAll(sockDir) }()
 	sockPath := filepath.Join(sockDir, "jarvis.sock")
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -84,7 +84,7 @@ func TestExternalModuleProxyTrustAndForwarding(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OpenExternalModuleProxy: %v", err)
 	}
-	defer proxy.Close()
+	defer func() { _ = proxy.Close() }()
 
 	// Must discover only jarvis.* ops and ignore other.secret.op and built-ins.
 	ops := proxy.Operations()
