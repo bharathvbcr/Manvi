@@ -179,7 +179,7 @@ func checkProtectedSearch(raw Observation, policy PrivacyPolicy, search PixelRec
 	region := image.Rect(int(search.X), int(search.Y), int(search.X+search.Width), int(search.Y+search.Height))
 	plan := policy.plan(raw.Nodes)
 	for i, n := range raw.Nodes {
-		if plan.sensitive[i] || (n.Value != nil && *n.Value == redactedText) {
+		if plan.sensitive[i] || (n.Secure && validBounds(n.Bounds)) || (n.Value != nil && *n.Value == redactedText) {
 			r, err := sensitivePixelRect(n, bounds, int(w), int(h))
 			if err != nil {
 				return fmt.Errorf("sensitive control %s: %w", policy.describeNode(n), err)

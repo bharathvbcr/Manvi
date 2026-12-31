@@ -287,6 +287,13 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 	}
 	return out, digests, nil
 }
+
+// protects reports whether the value of n, raw or already sanitized, must not be
+// read back or recorded.
+func (p PrivacyPolicy) protects(n Node) bool {
+	return n.Secure || p.sensitive(n) || (n.Value != nil && *n.Value == redactedText)
+}
+
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
 // SanitizeReceipt returns an owned copy of r with any sensitive or watched
@@ -331,7 +338,9 @@ func (p PrivacyPolicy) SanitizeReceipt(r Receipt, target *Node) Receipt {
 			rb.PreviousValue = &v
 		}
 	}
+	rb.TargetRole = p.Scrub(rb.TargetRole)
 	rb.TargetName = p.Scrub(rb.TargetName)
+	rb.StateDiff = p.Scrub(rb.StateDiff)
 	rb.WindowTitle = p.Scrub(rb.WindowTitle)
 	return out
 }

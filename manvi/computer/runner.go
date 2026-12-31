@@ -1195,9 +1195,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				go func() {
 					fresh, freshErr := revalidateHumanAction(workCtx, opts, capturedSession, review)
 					err := freshErr
+					var targetNode *Node
 					if err == nil {
 						a.ObservationID = fresh.observation.ID
 						a.TargetID = fresh.targetID
+						targetNode = observedNode(a, fresh.observation, nil)
+						a.Sensitive = a.Sensitive || (targetNode != nil && opts.Privacy.protects(*targetNode))
 						err = record(Record{Kind: "observation", Stage: "human_revalidation", StepKind: a.Kind, ActionID: a.ActionID, Actor: actor, Epoch: capturedSession.Epoch, Observation: fresh.observation})
 					}
 					if err == nil && actor == "model_recovery" {
@@ -1221,6 +1224,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					if err == nil {
 						dispatchStart := time.Now()
 						receipt, err = opts.Desktop.HumanAct(workCtx, capturedSession, a)
+						receipt = opts.Privacy.SanitizeReceipt(receipt, targetNode)
 						if err == nil {
 							if receipt.Timings == nil {
 								receipt.Timings = &ReceiptTimings{}
@@ -1461,7 +1465,7 @@ func tryRuntimeAutoRecovery(ctx context.Context, opts RunOptions, session Sessio
 			Effect:        "read",
 			RecoveryScope: fmt.Sprintf("runtime:%s:%d", rule.ID, count),
 		}
-		if opts.Privacy.sensitive(node) || node.Secure {
+		if opts.Privacy.protects(node) {
 			a.Sensitive = true
 		}
 		receipt, actErr := opts.Desktop.Act(ctx, session, a)
@@ -1602,6 +1606,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		if command.RecoveryID != "" {
 			a.RecoveryScope = fmt.Sprintf("%s:%d", command.RecoveryID, command.RecoveryCount)
 		}
+		var targetNode *Node
 		if command.RecoveryID != "" || a.TargetID == "" || a.ObservationID == "" {
 			raw, err := opts.Desktop.Observe(ctx, session)
 			if err != nil {
@@ -1632,6 +1637,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				a.TargetID = target.Visual.TargetID
 			} else {
 				node := *target.Node
+				targetNode = target.Node
 				o.TargetID = node.ID
 				o.Actionable = node.Enabled
 				a.TargetID = node.ID
@@ -1644,7 +1650,9 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			}
 			r.observationRecorded = true
 		}
-		var targetNode *Node
+		if targetNode == nil {
+			targetNode = observedNode(a, r.observation, kept)
+		}
 		if a.Kind == "set_value" || a.Kind == "type_text" || a.Kind == "scroll" {
 			v, err := workflow.Resolve(command.Step.Input, opts.Inputs, outputs)
 			if err != nil {
@@ -1887,8 +1895,24 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 	return r
 }
 
+// observedNode finds the action's target in the observation that chose it, when
+// this run still holds that one.
+func observedNode(a Action, observed *Observation, kept *retainedObservation) *Node {
+	if observed == nil && kept != nil {
+		observed = &kept.safe
+	}
+	if observed == nil || a.TargetID == "" || observed.ID != a.ObservationID {
+		return nil
+	}
+	i := slices.IndexFunc(observed.Nodes, func(n Node) bool { return n.ID == a.TargetID })
+	if i < 0 {
+		return nil
+	}
+	return &observed.Nodes[i]
+}
+
 func actionIsSensitive(opts RunOptions, command workflow.Command, target *Node) bool {
-	if target != nil && (target.Secure || opts.Privacy.sensitive(*target)) {
+	if target != nil && opts.Privacy.protects(*target) {
 		return true
 	}
 	if opts.Program != nil && command.Step.Input.Source == "input" {

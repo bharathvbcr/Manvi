@@ -268,3 +268,43 @@ func TestRuntimeAutoRecoveryExecutesWithoutPausing(t *testing.T) {
 		t.Fatal("expected runtime auto-recovery action_started record")
 	}
 }
+
+func TestRuntimeAutoRecoveryNeverRunsWhereTheModePostsNoInput(t *testing.T) {
+	obs := observationFixture(t)
+	obs.Nodes = []Node{{ID: "dismiss", Role: "button", Name: "Dismiss", Enabled: true}}
+	obs.ID = "obs-blocked"
+	for _, tc := range []struct {
+		mode SessionMode
+		kind string
+		want bool
+	}{
+		{ModeDryRun, "press", false}, {ModeGuide, "press", false},
+		{ModeBackground, "click", false}, {ModeBackground, "press", true}, {ModeDrive, "click", true},
+	} {
+		d := &autoRecoveryDesktop{baseObs: obs}
+		var stages []string
+		opts := RunOptions{Desktop: d, Mode: tc.mode, OnRecord: func(r Record) error { stages = append(stages, r.Kind); return nil },
+			Hints: &RuntimeHints{AutoRecoveries: []RuntimeRecoveryRule{{ID: "r", ActionKind: tc.kind, Target: Selector{Name: "Dismiss"}, Max: 1}}}}
+		s := Session{ID: "s", RunID: "run", Epoch: 1, Surface: obs.Surface, Mode: tc.mode}
+		tracker := &autoRecoveryTracker{}
+		got, err := tryRuntimeAutoRecovery(t.Context(), opts, s, obs, workflow.Command{}, tracker)
+		if err != nil || got != tc.want || d.dismissed != tc.want {
+			t.Errorf("%s %s: recovered=%v dispatched=%v err=%v, want %v", tc.mode, tc.kind, got, d.dismissed, err, tc.want)
+		}
+		if tc.want && !slices.Equal(stages, []string{"action_started", "receipt"}) {
+			t.Errorf("%s %s: records %v", tc.mode, tc.kind, stages)
+		}
+	}
+}
+
+func TestLadderHintsSkipFallbacksTheDesktopCannotJudge(t *testing.T) {
+	hints := &RuntimeHints{FallbackSelectors: map[string][]workflow.Selector{"go": {
+		{Backend: &workflow.BackendSelector{Kind: "dom", Locator: "#go"}, Name: "Go"},
+		{Strategies: []workflow.Selector{{Name: "Go"}}},
+	}}}
+	target := workflow.Selector{Name: "Go"}
+	ladder, _ := orderedLadder("go", target, workflow.Step{Kind: "press", Effect: "read"}, hints)
+	if len(ladder) != 1 {
+		t.Fatalf("ladder = %+v", ladder)
+	}
+}

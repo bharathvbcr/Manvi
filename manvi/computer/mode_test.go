@@ -449,6 +449,58 @@ func TestRunnerBackgroundModeSkipsFocusForChangeActionsAndBlocksPhysicalInput(t 
 	})
 }
 
+// A paused run still takes requests from people and from an assistant. In a mode
+// that promises no input or no focus they must not become a way around it.
+func TestPausedControlsRespectTheMode(t *testing.T) {
+	for _, mode := range []SessionMode{ModeDryRun, ModeGuide, ModeBackground} {
+		t.Run(string(mode), func(t *testing.T) {
+			opts, base := runFixture(t, true)
+			d := &humanAdmissionDesktop{testDesktop: base}
+			opts.Desktop, opts.Mode = d, mode
+			records := make(chan Record, 64)
+			opts.OnRecord = func(r Record) error { records <- r; return nil }
+			ctx := safetyContext(t)
+			run, err := StartRun(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := waitPhase(t, ctx, run, workflow.AwaitingApproval)
+			if err := run.Send(ctx, Control{Kind: "pause", Epoch: s.Epoch}); err != nil {
+				t.Fatal(err)
+			}
+			s = waitPhase(t, ctx, run, workflow.Paused)
+			act := Action{ActionID: "manual", ObservationID: "o", TargetID: "search", Kind: "click", Effect: "change"}
+			for _, control := range []Control{
+				{Kind: "focus", Epoch: s.Epoch},
+				{Kind: "human_act", Epoch: s.Epoch, Action: act},
+				{Kind: "assisted_action", Epoch: s.Epoch, Action: act},
+			} {
+				if err := run.Send(ctx, control); err != nil {
+					t.Fatal(err)
+				}
+				for refused := false; !refused; {
+					select {
+					case r := <-records:
+						refused = r.Kind == "control_refused" && strings.Contains(r.Reason, "mode "+string(mode))
+						if r.Kind == "control_refused" && !refused {
+							t.Fatalf("%s refused for another reason: %s", control.Kind, r.Reason)
+						}
+					case <-ctx.Done():
+						t.Fatalf("%s was not refused", control.Kind)
+					}
+				}
+			}
+			_ = run.Send(ctx, Control{Kind: "cancel", Epoch: s.Epoch})
+			_, _ = run.Wait(ctx)
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if d.focuses != 0 || d.humanAttempts != 0 || d.grants != 0 {
+				t.Fatalf("focus=%d human=%d approvals=%d, want none", d.focuses, d.humanAttempts, d.grants)
+			}
+		})
+	}
+}
+
 func TestRunnerRejectsInvalidMode(t *testing.T) {
 	opts, _ := runFixture(t, false)
 	opts.Mode = ExecutionMode("telepathy")

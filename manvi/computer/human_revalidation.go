@@ -134,6 +134,10 @@ func sameHumanTarget(a, b Node) bool {
 	if a.Role != b.Role || a.Name != b.Name || a.Enabled != b.Enabled || a.Editable != b.Editable || !a.Handle.Equal(b.Handle) || !slices.Equal(a.Actions, b.Actions) {
 		return false
 	}
+	// A toggle that moved meanwhile would reverse what the person asked for.
+	if a.Secure != b.Secure || (a.ToggleState == nil) != (b.ToggleState == nil) || (a.ToggleState != nil && *a.ToggleState != *b.ToggleState) {
+		return false
+	}
 	if (a.Identifier == nil) != (b.Identifier == nil) || (a.Identifier != nil && *a.Identifier != *b.Identifier) {
 		return false
 	}

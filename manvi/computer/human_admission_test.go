@@ -25,6 +25,7 @@ type humanAdmissionDesktop struct {
 	mutateTargetOnFocus  bool
 	interfereAtDispatch  bool
 	onFocus              func(*Observation)
+	readback             *ActionReadback
 	approved             Action
 	dispatched           Action
 }
@@ -88,14 +89,16 @@ func (d *humanAdmissionDesktop) HumanAct(_ context.Context, _ Session, a Action)
 		return Receipt{ActionID: a.ActionID, Delivery: "not_sent"}, &BrokerError{Code: "external_interaction", Delivery: "not_sent"}
 	}
 	d.humanSent++
-	return Receipt{ActionID: a.ActionID, Delivery: "sent"}, nil
+	return Receipt{ActionID: a.ActionID, Delivery: "sent", Readback: d.readback}, nil
 }
 
 func TestHumanControlClickReobservesUnchangedFormBeforeInput(t *testing.T) {
 	opts, base := runFixture(t, true)
+	secret := "readback-secret"
+	opts.Privacy.SensitiveTargets = []Selector{{Name: "Search"}}
 	base.observation.Nodes[0].Bounds = &Bounds{X: 5, Y: 5, Width: 20, Height: 10}
 	base.observation.Nodes[0].Actions = []string{"press"}
-	d := &humanAdmissionDesktop{testDesktop: base}
+	d := &humanAdmissionDesktop{testDesktop: base, readback: &ActionReadback{Observed: true, TargetValue: &secret, PreviousValue: &secret}}
 	opts.Desktop = d
 	records := make(chan Record, 64)
 	opts.OnRecord = func(r Record) error { records <- r; return nil }
@@ -151,8 +154,14 @@ func TestHumanControlClickReobservesUnchangedFormBeforeInput(t *testing.T) {
 	if receipt.Delivery != "sent" {
 		t.Fatalf("trusted control click was refused against the stale HID baseline: %+v", receipt)
 	}
+	if rb := receipt.Readback; rb == nil || rb.TargetValue != nil || rb.PreviousValue != nil {
+		t.Fatalf("the value of a sensitive control was journaled from a human action: %+v", receipt.Readback)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if !d.approved.Sensitive || !d.dispatched.Sensitive {
+		t.Fatal("the broker was not told that the control is sensitive")
+	}
 	if d.focuses != focusBefore+1 || d.captures <= capturesBefore || d.grants != 1 || d.humanSent != 1 {
 		t.Fatalf("manual admission skipped focus/fresh capture: focus=%d captures=%d grants=%d sent=%d", d.focuses, d.captures, d.grants, d.humanSent)
 	}
