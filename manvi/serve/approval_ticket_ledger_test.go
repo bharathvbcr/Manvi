@@ -112,6 +112,44 @@ func TestApprovalTicketIsRefusedWhenTheLedgerCannotBeLocked(t *testing.T) {
 	}
 }
 
+// A request that was given up stops waiting for the ledger, and its ticket is
+// still good for the next one.
+func TestApprovalTicketStopsWaitingForTheLedgerWhenTheRequestEnds(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := approvalLedgerLockWait
+	approvalLedgerLockWait = time.Minute
+	t.Cleanup(func() { approvalLedgerLockWait = old })
+	path := filepath.Join(t.TempDir(), "approval-nonces.json")
+	srv := New(nil, ticketServer(t, path, pub))
+	params := CommandCheckParams{
+		Command:        "gh pr ready 7 --repo acme/gitpulse",
+		ApprovalTicket: signTicket(t, priv, policy.BulkPlanItem{Number: 7, Action: "ready", HeadOID: ticketHead}),
+	}
+
+	unlock, err := filelock.Lock(context.Background(), path+".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	started := time.Now()
+	d, rpcErr := srv.checkCommand(ctx, params)
+	waited := time.Since(started)
+	unlock()
+	if rpcErr != nil || d.Action != policy.Deny || d.Severity != policy.Hard || !strings.Contains(d.Reason, "lock the approval nonce ledger") {
+		t.Fatalf("with the request ended: %+v, %v", d, rpcErr)
+	}
+	if waited > 30*time.Second {
+		t.Fatalf("an ended request waited %s for the ledger", waited)
+	}
+	if d, rpcErr := srv.checkCommand(t.Context(), params); rpcErr != nil || d.Action != policy.Allow {
+		t.Fatalf("the refused try used the ticket up: %+v, %v", d, rpcErr)
+	}
+}
+
 // gh cannot pin a head for anything but a merge, so the host says what the head
 // is now. One that moved since the signature is refused.
 func TestApprovalTicketComparesTheHeadTheHostReports(t *testing.T) {

@@ -109,6 +109,9 @@ func TestExecPlacementSessionRoundTripAndWireIsolation(t *testing.T) {
 		t.Fatalf("expected nil ExecPlacement for non-exec call, got %+v", gotNonExec.ExecPlacement)
 	}
 	wantPlacement := placement.Clone()
+	if wantPlacement == nil {
+		t.Fatal("Clone lost the placement")
+	}
 	wantPlacement.Phases[0].FallbackReason = "note [redacted]"
 	if !reflect.DeepEqual(gotExec.ExecPlacement, wantPlacement) {
 		t.Fatalf("round-tripped ExecPlacement mismatch:\ngot:  %+v\nwant: %+v", gotExec.ExecPlacement, wantPlacement)

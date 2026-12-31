@@ -78,6 +78,9 @@ func TestExecPlacementCloneAndRegistryScrub(t *testing.T) {
 		},
 	}
 	cloned := orig.Clone()
+	if cloned == nil {
+		t.Fatal("Clone lost the placement")
+	}
 	cloned.Phases[0].ActualHost = "forge"
 	if orig.Phases[0].ActualHost != "mac" {
 		t.Fatalf("Clone aliased Phases slice")

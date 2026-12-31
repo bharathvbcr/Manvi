@@ -908,6 +908,9 @@ func TestRunToolCallReliabilityProbesAndProvenanceExport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("runToolCallReliabilityProbes: %v", err)
 	}
+	if relMap == nil {
+		t.Fatal("runToolCallReliabilityProbes ran no probe")
+	}
 
 	oc := relMap["opencode"]
 	if oc.Corpus != reliabilityProbeCorpusName || oc.ToolProtocol != toolProtocolStructured {

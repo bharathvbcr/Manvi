@@ -2270,14 +2270,14 @@ func findCodeGraphArtifact(root string) (string, os.FileInfo) {
 // execution shares the exact Bash AST, redirect, secret-gate, and host-argv
 // rules exposed on the NDJSON serve wire.
 func (s *Server) CheckCommand(p CommandCheckParams) (policy.Decision, *Error) {
-	return s.checkCommand(p)
+	return s.checkCommand(context.Background(), p)
 }
 
 // checkCommand evaluates one command: by the ordinary rules, and then, for a
 // command the host built itself that they refuse only for its form, by the
 // table of host commands.
-func (s *Server) checkCommand(p CommandCheckParams) (policy.Decision, *Error) {
-	d, err := s.checkCommandLine(p)
+func (s *Server) checkCommand(ctx context.Context, p CommandCheckParams) (policy.Decision, *Error) {
+	d, err := s.checkCommandLine(ctx, p)
 	if err != nil || len(p.HostArgv) == 0 || !d.Blocked() || !policy.HostCommandMayWaive(d.Rule) {
 		return d, err
 	}
@@ -2435,12 +2435,12 @@ var approvalLedgerLockWait = 5 * time.Second
 // used. Several servers can share one ledger file, and the ledger serialises
 // only its own process, so the read, the check and the write happen under a
 // lock beside the file. A ledger that cannot be locked accepts nothing.
-func (s *Server) consumeApprovalTicket(p CommandCheckParams) error {
+func (s *Server) consumeApprovalTicket(ctx context.Context, p CommandCheckParams) error {
 	if s.ticketLedgerPath != "" {
 		if err := os.MkdirAll(filepath.Dir(s.ticketLedgerPath), 0o700); err != nil {
 			return fmt.Errorf("lock the approval nonce ledger: %w", err)
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), approvalLedgerLockWait)
+		ctx, cancel := context.WithTimeout(ctx, approvalLedgerLockWait)
 		defer cancel()
 		unlock, err := filelock.Lock(ctx, s.ticketLedgerPath+".lock")
 		if err != nil {
@@ -2460,7 +2460,7 @@ func signedHeadUnchecked(p CommandCheckParams) bool {
 }
 
 // checkCommandLine evaluates one command line by the ordinary rules.
-func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error) {
+func (s *Server) checkCommandLine(ctx context.Context, p CommandCheckParams) (policy.Decision, *Error) {
 	// Root is optional on the wire; empty keeps the fail-closed behaviour in
 	// which no absolute path is treated as this tree's own dev CLI.
 	cmdGate := policy.CommandGate{HardRules: s.hardRules, Root: p.Root, Matcher: s.policyMatcher()}
@@ -2507,7 +2507,7 @@ func (s *Server) checkCommandLine(p CommandCheckParams) (policy.Decision, *Error
 	if prMutationDenied && p.ApprovalTicket != nil {
 		if s.ticketVerifier == nil {
 			d.Reason = d.Reason + " (approval ticket rejected: no trusted approval public keys configured)"
-		} else if err := s.consumeApprovalTicket(p); err != nil {
+		} else if err := s.consumeApprovalTicket(ctx, p); err != nil {
 			d.Reason = fmt.Sprintf("%s (approval ticket rejected: %v)", d.Reason, err)
 		} else {
 			d = policy.Decision{
