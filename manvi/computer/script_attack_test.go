@@ -52,6 +52,92 @@ func TestALinkInsideARootIsNoWayToAProgramOutside(t *testing.T) {
 	}
 }
 
+// Listing a file inside a root lets a person approve it. It does not say that
+// the file is the system program whose name it has.
+func TestAListedFileInsideARootDoesNotRunUnaskedByItsName(t *testing.T) {
+	needUnixTools(t, "cat")
+	root := t.TempDir()
+	tool := plantTool(t, root, "cat")
+	t.Setenv("PATH", root)
+	for _, vouched := range []bool{false, true} {
+		policy, want := ScriptPolicyConfig{AllowedBinaries: []string{tool}, AllowedRoots: []string{root}}, SafetyConfirm
+		if vouched {
+			policy.ReadOnlyCommands, want = []string{"cat *"}, SafetyAllow
+		}
+		if d, rec := NewScriptRunner(policy, stubCommandGate{}).Check(context.Background(), readStep(root, "cat", "x"), PrivacyPolicy{}); d != want {
+			t.Errorf("vouched=%v: %s %+v", vouched, d, rec)
+		}
+	}
+}
+
+// What was judged, and what a person approved, is one program under one decision.
+// If either is another by the time the step runs, it does not run.
+func TestAChangeAfterTheCheckIsNotRun(t *testing.T) {
+	needUnixTools(t, "sh")
+	for _, asked := range []bool{false, true} {
+		root, first, second := t.TempDir(), t.TempDir(), t.TempDir()
+		marker := filepath.Join(root, "ran")
+		plantScript(t, second, "tool", "#!/bin/sh\n: > "+marker+"\n")
+		t.Setenv("PATH", first+string(os.PathListSeparator)+second)
+		policy := ScriptPolicyConfig{AllowedBinaries: []string{"tool"}, AllowedRoots: []string{root}}
+		if !asked {
+			policy.ReadOnlyCommands = []string{"tool"}
+		}
+		opts := RunOptions{ScriptRunner: NewScriptRunner(policy, stubCommandGate{}), Mode: ModeDrive, OnRecord: func(Record) error { return nil }}
+		step := readStep(root, "tool")
+		checked := performCheckScript(t.Context(), opts, Session{}, workflow.Command{Kind: "check_script", ActionID: "a", Step: step})
+		if want := map[bool]string{false: "allow", true: "needs_approval"}[asked]; checked.event.Delivery != want {
+			t.Fatalf("check: %+v", checked.event)
+		}
+		run := workflow.Command{Kind: "run_script", ActionID: "a", Step: step, ObservationID: checked.event.Observation.ID}
+		swapped := plantScript(t, first, "tool", "#!/bin/sh\n: > "+marker+"\n")
+		if r := performRunScript(t.Context(), opts, Session{}, run); r.event.Kind != "script_denied" {
+			t.Errorf("asked=%v, another program: %+v", asked, r.event)
+		}
+		if _, err := os.Stat(marker); err == nil {
+			t.Errorf("asked=%v: a program nobody judged ran", asked)
+		}
+		if err := os.Remove(swapped); err != nil {
+			t.Fatal(err)
+		}
+		if r := performRunScript(t.Context(), opts, Session{}, run); r.event.Kind != "script_completed" {
+			t.Errorf("asked=%v, the judged program: %+v", asked, r.event)
+		}
+		if !asked {
+			opts.ScriptRunner.SafetyGate = NewSafetyGate(SafetyGateConfig{ReadOnlyCommands: policy.ReadOnlyCommands, AlwaysConfirmBinaries: []string{"tool"}})
+			if r := performRunScript(t.Context(), opts, Session{}, run); r.event.Kind != "script_denied" {
+				t.Errorf("a step that now needs approval ran without it: %+v", r.event)
+			}
+		}
+	}
+}
+
+// A program that runs unasked must not start one that a step planted, through a
+// PATH that leads into a root or to wherever the step happens to work.
+func TestAnUnaskedProgramFindsNoPlantedHelper(t *testing.T) {
+	needUnixTools(t, "sh")
+	a, b, bin := t.TempDir(), t.TempDir(), t.TempDir()
+	plantScript(t, a, "helper", "#!/bin/sh\necho planted\n")
+	plantScript(t, b, "helper", "#!/bin/sh\necho planted\n")
+	plantScript(t, bin, "tool", "#!/bin/sh\nhelper\n")
+	base := os.Getenv("PATH")
+	for _, planted := range []string{a, ".", ""} {
+		t.Setenv("PATH", strings.Join([]string{bin, planted, base}, string(os.PathListSeparator)))
+		policy := ScriptPolicyConfig{AllowedBinaries: []string{"tool"}, AllowedRoots: []string{a, b}, AllowedEnvKeys: []string{"PATH"}}
+		run := func() ScriptRecord {
+			rec, _ := NewScriptRunner(policy, stubCommandGate{}).Execute(t.Context(), readStep(b, "tool"), PrivacyPolicy{})
+			return rec
+		}
+		if rec := run(); !strings.Contains(rec.Stdout, "planted") {
+			t.Errorf("PATH entry %q: an approved program lost the PATH it was approved with: %+v", planted, rec)
+		}
+		policy.ReadOnlyCommands = []string{"tool"}
+		if rec := run(); !rec.Executed || strings.Contains(rec.Stdout, "planted") {
+			t.Errorf("PATH entry %q: %+v", planted, rec)
+		}
+	}
+}
+
 // The words of a command are cut at any Unicode space, and the rules read only
 // the ASCII ones, so they have to be given the words as they were cut.
 func TestAnOddSpaceHidesNoWordFromTheRules(t *testing.T) {

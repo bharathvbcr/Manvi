@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -187,7 +188,7 @@ func (sr *ScriptRunner) newRecord(step workflow.Step, inv invocation) ScriptReco
 	}
 	argvHash := hashStrings(inv.argv)
 	return ScriptRecord{
-		DecisionID:   "script-decision:" + hashStrings([]string{step.ID, step.Kind, step.Effect, step.Root, step.Origin, argvHash, scriptHash})[:16],
+		DecisionID:   scriptDecisionID(step.ID, step.Kind, step.Effect, step.Root, step.Origin, argvHash, scriptHash),
 		Kind:         step.Kind,
 		Effect:       step.Effect,
 		Root:         step.Root,
@@ -203,17 +204,30 @@ func (sr *ScriptRunner) newRecord(step workflow.Step, inv invocation) ScriptReco
 // Check evaluates step against script_policy allowlists, policy.check.command,
 // secret scanning, and the four-stage SafetyGate. It never spawns a subprocess.
 func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy PrivacyPolicy) (SafetyDecision, ScriptRecord) {
+	decision, rec, _ := sr.check(ctx, step, privacy)
+	return decision, rec
+}
+
+// judgedProgram is the file that a run_command step was judged to start.
+type judgedProgram struct {
+	path string // Empty if the name leads to no program.
+	// inRoot says that a step could have written it.
+	inRoot bool
+}
+
+func (sr *ScriptRunner) check(ctx context.Context, step workflow.Step, privacy PrivacyPolicy) (SafetyDecision, ScriptRecord, judgedProgram) {
+	var program judgedProgram
 	inv := scriptInvocation(step)
 	cmdLine, binary := inv.line, inv.binary
 	rec := sr.newRecord(step, inv)
 
-	deny := func(rule, severity, stage, reason string) (SafetyDecision, ScriptRecord) {
+	deny := func(rule, severity, stage, reason string) (SafetyDecision, ScriptRecord, judgedProgram) {
 		rec.Decision = string(SafetyDeny)
 		rec.PolicyRule = rule
 		rec.PolicySeverity = severity
 		rec.SafetyStage = stage
 		rec.Reason = privacy.Scrub(reason)
-		return SafetyDeny, rec
+		return SafetyDeny, rec, program
 	}
 
 	// 1. Validate explicit working directory root against allowed_roots.
@@ -240,11 +254,10 @@ func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy P
 		// earlier step, whichever of those folders this step is in. A listed name
 		// that leads there, however the artifact spells it, is not the program the
 		// host had in mind when it listed the name; the full path says it is.
-		if path, err := lookBinary(binary); err == nil && !pathListed(path, sr.Policy.AllowedBinaries) {
-			for _, root := range append(usableRoots(sr.Policy.AllowedRoots), step.Root) {
-				if insideDir(path, root) {
-					return deny("script_policy.binary_inside_root", "hard", "policy_allowlist", fmt.Sprintf("binary %q resolves inside a folder that steps may work in; list its full path to allow it", binary))
-				}
+		if path, err := lookBinary(binary); err == nil {
+			program = judgedProgram{path: path, inRoot: sr.insideAnyRoot(path, step.Root)}
+			if program.inRoot && !pathListed(path, sr.Policy.AllowedBinaries) {
+				return deny("script_policy.binary_inside_root", "hard", "policy_allowlist", fmt.Sprintf("binary %q resolves inside a folder that steps may work in; list its full path to allow it", binary))
 			}
 		}
 		if len(sr.Policy.AllowedArgvPatterns) > 0 && !argvPatternAllowed(cmdLine, sr.Policy.AllowedArgvPatterns) {
@@ -302,25 +315,93 @@ func (sr *ScriptRunner) Check(ctx context.Context, step workflow.Step, privacy P
 
 	// 4. Four-stage SafetyGate evaluation.
 	safety := sr.safetyGate().Evaluate(step, binary, cmdLine)
+	if safety.Decision == SafetyAllow && program.inRoot && !argvPatternAllowed(cmdLine, sr.Policy.ReadOnlyCommands) {
+		// The host listed this file, and a step may have changed it since. That it
+		// has the name of a program which only reads says nothing about it.
+		safety.Decision, safety.Stage, safety.Rule = SafetyConfirm, "stage2_always_confirm", "safety.confirm.program_inside_root"
+		safety.Reason = fmt.Sprintf("binary %q lies in a folder that steps may work in, so this command requires explicit human confirmation", binary)
+	}
 	rec.SafetyStage = safety.Stage
 	rec.SafetyRule = safety.Rule
 	rec.RiskScore = safety.RiskScore
 	rec.RiskFactors = append([]string(nil), safety.RiskFactors...)
 	rec.Decision = string(safety.Decision)
 	rec.Reason = privacy.Scrub(safety.Reason)
-	return safety.Decision, rec
+	// The decision's name covers what was decided about which file, so that a
+	// caller can tell whether a later check decided the same.
+	rec.DecisionID = scriptDecisionID(rec.DecisionID, rec.Decision, fileStamp(program.path))
+	return safety.Decision, rec, program
+}
+
+func scriptDecisionID(parts ...string) string {
+	return "script-decision:" + hashStrings(parts)[:16]
+}
+
+// fileStamp tells one program file, links followed, from another and from itself
+// after a change.
+func fileStamp(path string) string {
+	if path == "" {
+		return ""
+	}
+	realPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return path
+	}
+	info, err := os.Stat(realPath)
+	if err != nil {
+		return path + "\x00" + realPath
+	}
+	return fmt.Sprintf("%s\x00%s\x00%d\x00%d", path, realPath, info.Size(), info.ModTime().UnixNano())
+}
+
+// insideAnyRoot reports whether path is in a folder that some step may work in.
+func (sr *ScriptRunner) insideAnyRoot(path, stepRoot string) bool {
+	return slices.ContainsFunc(append(usableRoots(sr.Policy.AllowedRoots), stepRoot), func(root string) bool { return insideDir(path, root) })
+}
+
+// withoutPlantedPath is env with a PATH that leads to no program a step could
+// have written: no relative entry, and none in an allowed root.
+func (sr *ScriptRunner) withoutPlantedPath(env []string, stepRoot string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		name, value, _ := strings.Cut(entry, "=")
+		if !strings.EqualFold(name, "PATH") {
+			out = append(out, entry)
+			continue
+		}
+		dirs := slices.DeleteFunc(filepath.SplitList(value), func(dir string) bool {
+			return !filepath.IsAbs(dir) || sr.insideAnyRoot(dir, stepRoot)
+		})
+		// An empty PATH would mean the working directory to some programs.
+		if len(dirs) > 0 {
+			out = append(out, name+"="+strings.Join(dirs, string(os.PathListSeparator)))
+		}
+	}
+	return out
 }
 
 // Execute runs a script step the run has admitted, with a scrubbed environment,
 // a bound working directory, a timeout, and bounded stdout and stderr. It asks
 // Check again first and refuses what Check denies, so neither a caller nor a
-// change in between can run a step outside the policy.
+// change in between can run a step outside the policy. It cannot know whether a
+// person was asked, so a step that Check would confirm runs.
 //
 // ScriptRecord.Executed says whether anything ran. On an error it is the
 // difference between a step that did nothing and one that may have done its work.
 func (sr *ScriptRunner) Execute(ctx context.Context, step workflow.Step, privacy PrivacyPolicy) (ScriptRecord, error) {
-	decision, rec := sr.Check(ctx, step, privacy)
+	return sr.execute(ctx, step, privacy, func(string) bool { return true })
+}
+
+// execute is Execute for a step that runs only under a decision the caller
+// admits, by its DecisionID.
+func (sr *ScriptRunner) execute(ctx context.Context, step workflow.Step, privacy PrivacyPolicy, admitted func(decisionID string) bool) (ScriptRecord, error) {
+	decision, rec, program := sr.check(ctx, step, privacy)
 	if decision != SafetyAllow && decision != SafetyConfirm {
+		return rec, errors.New(rec.Reason)
+	}
+	if !admitted(rec.DecisionID) {
+		rec.Decision, rec.PolicyRule, rec.PolicySeverity = string(SafetyDeny), "script_policy.changed_since_check", "hard"
+		rec.Reason = "the program or the decision about it changed after the step was checked"
 		return rec, errors.New(rec.Reason)
 	}
 	rec.Decision, rec.Reason = string(SafetyAllow), ""
@@ -331,6 +412,9 @@ func (sr *ScriptRunner) Execute(ctx context.Context, step workflow.Step, privacy
 
 	inv := scriptInvocation(step)
 	env := sr.scrubbedEnv(step.EnvKeys)
+	if decision == SafetyAllow && !program.inRoot {
+		env = sr.withoutPlantedPath(env, step.Root)
+	}
 	maxBytes := sr.maxOutputBytes()
 	execCtx, cancel := context.WithTimeout(ctx, sr.timeout())
 	defer cancel()
@@ -340,11 +424,10 @@ func (sr *ScriptRunner) Execute(ctx context.Context, step workflow.Step, privacy
 	var runErr error
 	switch step.Kind {
 	case "run_command":
-		path, err := lookBinary(inv.binary)
-		if err != nil {
-			return refuse(err)
+		if program.path == "" {
+			return refuse(fmt.Errorf("%q leads to no program under a full path", inv.binary))
 		}
-		out, runErr = hostChild{path: path, name: inv.argv[0], args: inv.argv[1:], dir: step.Root, env: env, stdoutLimit: maxBytes, stderrLimit: maxBytes}.run(execCtx)
+		out, runErr = hostChild{path: program.path, name: inv.argv[0], args: inv.argv[1:], dir: step.Root, env: env, stdoutLimit: maxBytes, stderrLimit: maxBytes}.run(execCtx)
 
 	case "run_applescript":
 		lang := scriptLanguage(step)

@@ -2067,7 +2067,9 @@ func performRunScript(ctx context.Context, opts RunOptions, session Session, com
 		// check_script has judged it already; that is all a preview does.
 		return planHostStep(opts, session, command)
 	}
-	rec, err := opts.ScriptRunner.Execute(ctx, command.Step, opts.Privacy)
+	// The command carries the decision that let the step through, alone or with a
+	// person's approval. Another one now is not that decision.
+	rec, err := opts.ScriptRunner.execute(ctx, command.Step, opts.Privacy, func(id string) bool { return id == command.ObservationID })
 	if recordErr := opts.OnRecord(Record{Kind: "script_result", Stage: "run_script", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Script: &rec, Reason: rec.Reason}); recordErr != nil {
 		// The journal is what failed, not the script. A run that cannot write
 		// down what it did must not report that it did nothing.
