@@ -414,6 +414,9 @@ type childTurn struct {
 	// carries only the kind of marker, which every file in a repository can
 	// spell.
 	verdictMarker string
+	// claimVerifier is the isolated per-child claim verifier bound to the
+	// child's registry and context when parent claim verification is active.
+	claimVerifier *tools.ClaimVerifier
 }
 
 func (c childTurn) close() {
@@ -481,6 +484,9 @@ func (r *subAgentRunner) attemptWithEffort(ctx context.Context, cfg *subAgentCon
 	childCtx := ctx
 	if cfg.native != nil {
 		childCtx = devcouncil.WithSession(ctx, cfg.native.RootSession().NewChildSession(req.Leases))
+	}
+	if child.claimVerifier != nil {
+		childCtx = tools.WithClaimVerifier(childCtx, child.claimVerifier)
 	}
 
 	outcome, err := loop.Run(childCtx, llm.Message{
@@ -765,6 +771,23 @@ func (r *subAgentRunner) prepareWithEffort(ctx context.Context, cfg *subAgentCon
 		registry = narrowed
 	}
 
+	var childCV *tools.ClaimVerifier
+	if parentCV := cfg.registry.ClaimVerifier(); parentCV != nil {
+		childRoot := strings.TrimSpace(req.WorktreePath)
+		if childRoot == "" {
+			childRoot = parentCV.WorkspaceRoot()
+		}
+		var err error
+		childCV, err = tools.NewClaimVerifier(childRoot)
+		if err != nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			return childTurn{}, fmt.Errorf("sub-agent %q could not initialize claim verifier: %w", req.Label, err)
+		}
+		registry.SetClaimVerifier(childCV)
+	}
+
 	// A child gets its own log. Sharing the parent's would interleave two
 	// conversations into one projection, and the projection is what the next
 	// request is built from — the parent would find the child's tool results
@@ -879,6 +902,7 @@ func (r *subAgentRunner) prepareWithEffort(ctx context.Context, cfg *subAgentCon
 		loop: loop, prompt: prompt, provider: placed.provider, model: placed.model,
 		effort: placed.effort, effortPlan: placed.effortPlan,
 		notes: placed.notes, cleanup: cleanup, verdictMarker: verdictMarker,
+		claimVerifier: childCV,
 	}, nil
 }
 

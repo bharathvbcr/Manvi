@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -204,6 +205,73 @@ func NewClaimVerifier(workspaceRoot string) (*ClaimVerifier, error) {
 	}, nil
 }
 
+// WorkspaceRoot returns the cleaned workspace root configured for this
+// ClaimVerifier, or empty if none was set.
+func (cv *ClaimVerifier) WorkspaceRoot() string {
+	if cv == nil {
+		return ""
+	}
+	return cv.workspaceRoot
+}
+
+type claimVerifierCtxKey struct{}
+
+type claimVerifierBinding struct {
+	cv *ClaimVerifier
+}
+
+// WithClaimVerifier binds cv to ctx so PreExecute and PostExecute bus listeners
+// route probes and receipts for calls executed under ctx to cv rather than the
+// root registry's verifier. Passing a nil cv explicitly suppresses fallback to
+// the root verifier for calls under ctx.
+func WithClaimVerifier(ctx context.Context, cv *ClaimVerifier) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, claimVerifierCtxKey{}, claimVerifierBinding{cv: cv})
+}
+
+// ClaimVerifierFromContext returns the ClaimVerifier bound to ctx via
+// WithClaimVerifier, or nil if none was bound.
+func ClaimVerifierFromContext(ctx context.Context) *ClaimVerifier {
+	cv, _ := claimVerifierFromContextBound(ctx)
+	return cv
+}
+
+func claimVerifierFromContextBound(ctx context.Context) (*ClaimVerifier, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	b, ok := ctx.Value(claimVerifierCtxKey{}).(claimVerifierBinding)
+	if !ok {
+		return nil, false
+	}
+	return b.cv, true
+}
+
+// claimVerifyContext derives the context passed to PreExecute and PostExecute
+// bus waterfalls. If ctx already carries an explicit WithClaimVerifier binding,
+// it is preserved unchanged. Otherwise, a registry with an attached verifier
+// binds that verifier, and a derived child registry with no verifier binds nil
+// so detached or background tool calls never fall back to mutating the parent
+// registry's verifier.
+func (r *Registry) claimVerifyContext(ctx context.Context) context.Context {
+	if _, bound := claimVerifierFromContextBound(ctx); bound {
+		return ctx
+	}
+	r.mu.RLock()
+	cv := r.claimVerifier
+	derived := r.derived
+	r.mu.RUnlock()
+	if cv != nil {
+		return WithClaimVerifier(ctx, cv)
+	}
+	if derived {
+		return WithClaimVerifier(ctx, nil)
+	}
+	return ctx
+}
+
 // SetBufferCaps configures the per-turn ring-buffer capacities for retained
 // pre-execution probes and HMAC-signed tool receipts. Non-positive values fall
 // back to DefaultMaxProbesPerTurn and DefaultMaxReceiptsPerTurn. If existing
@@ -305,7 +373,13 @@ func (r *Registry) EnableClaimVerify(workspaceRoot string) (*ClaimVerifier, erro
 	}
 
 	disposePre, err := bus.OnWaterfall(b, func(e PreExecute, next bus.Next[PreExecute]) PreExecute {
-		cv.probePreExecute(e.Call)
+		target, bound := claimVerifierFromContextBound(e.Ctx)
+		if !bound {
+			target = cv
+		}
+		if target != nil {
+			target.probePreExecute(e.Call)
+		}
 		// Strictly advisory: never set e.Decided or mutate e.Call.
 		return next(e)
 	})
@@ -315,7 +389,13 @@ func (r *Registry) EnableClaimVerify(workspaceRoot string) (*ClaimVerifier, erro
 	_, err = bus.OnWaterfall(b, func(e PostExecute, next bus.Next[PostExecute]) PostExecute {
 		out := next(e)
 		// Strictly advisory: record signed receipt without mutating out.Result.
-		cv.recordPostExecute(out.Call, out.Result)
+		target, bound := claimVerifierFromContextBound(out.Ctx)
+		if !bound {
+			target = cv
+		}
+		if target != nil {
+			target.recordPostExecute(out.Call, out.Result)
+		}
 		return out
 	})
 	if err != nil {
@@ -327,6 +407,15 @@ func (r *Registry) EnableClaimVerify(workspaceRoot string) (*ClaimVerifier, erro
 	r.claimVerifier = cv
 	r.mu.Unlock()
 	return cv, nil
+}
+
+// SetClaimVerifier binds an existing ClaimVerifier to this registry without
+// registering additional bus listeners. Intended for derived child registries
+// sharing an event bus where EnableClaimVerify already registered listeners.
+func (r *Registry) SetClaimVerifier(cv *ClaimVerifier) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.claimVerifier = cv
 }
 
 // ClaimVerifier returns the active ClaimVerifier for this registry, or nil if
