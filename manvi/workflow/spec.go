@@ -1235,18 +1235,20 @@ func validHeaderName(name string) bool {
 	return true
 }
 
+// httpMethods is every method an http_request may use, and whether it only reads.
+// Spelled out because this package does not import a network client.
+var httpMethods = map[string]bool{"GET": true, "HEAD": true, "POST": false, "PUT": false, "PATCH": false, "DELETE": false}
+
 func validateHTTPRequestSpec(s Step, params map[string]Parameter) error {
 	stepID, h := s.ID, s.HTTP
-	switch h.Method {
-	case "GET", "HEAD":
-	case "POST", "PUT", "PATCH", "DELETE":
-		// A read runs without asking anyone, so the label has to be one the
-		// method can keep.
-		if s.Effect == "read" {
-			return fmt.Errorf("step %s: %s requires effect change; a read-effect http_request uses GET or HEAD", stepID, h.Method)
-		}
-	default:
+	readOnly, supported := httpMethods[h.Method]
+	if !supported {
 		return fmt.Errorf("step %s has unsupported HTTP method %q", stepID, h.Method)
+	}
+	// A read runs without asking anyone, so the label has to be one the method
+	// can keep.
+	if s.Effect == "read" && !readOnly {
+		return fmt.Errorf("step %s: %s requires effect change; a read-effect http_request uses GET or HEAD", stepID, h.Method)
 	}
 	u, err := url.Parse(h.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
