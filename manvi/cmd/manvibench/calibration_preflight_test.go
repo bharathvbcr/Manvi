@@ -63,19 +63,29 @@ func TestAccountingProxyAdvancesSeedPerTurn(t *testing.T) {
 	defer func() { _ = proxy.Close() }()
 
 	for i := range 3 {
-		resp, err := http.Post(proxy.URL()+"/chat/completions", "application/json", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"go"}]}`))
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, proxy.URL()+"/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"go"}]}`))
+		if err != nil {
+			t.Fatalf("openai req %d: %v", i, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("openai turn %d: %v", i, err)
 		}
-		_, _ = io.ReadAll(resp.Body)
+		_, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
 	}
 	for i := range 2 {
-		resp, err := http.Post(proxy.URL()+"/messages", "application/json", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"go"}]}`))
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, proxy.URL()+"/messages", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"go"}]}`))
+		if err != nil {
+			t.Fatalf("anthropic req %d: %v", i, err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("anthropic turn %d: %v", i, err)
 		}
-		_, _ = io.ReadAll(resp.Body)
+		_, _ = io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
 	}
 
@@ -100,10 +110,15 @@ func TestDefaultBenchMaxStepsRaisedAbove30(t *testing.T) {
 // TestLocalModelServerScriptConfiguresParallelSlots verifies Requirement 1:
 // scripts/local-model-server.sh passes -np with a multi-slot default.
 func TestLocalModelServerScriptConfiguresParallelSlots(t *testing.T) {
-	scriptPath := filepath.Join(repoBenchRoot(t), "..", "scripts", "local-model-server.sh")
-	raw, err := os.ReadFile(scriptPath)
+	scriptsDir := filepath.Join(repoBenchRoot(t), "..", "scripts")
+	root, err := os.OpenRoot(scriptsDir)
 	if err != nil {
-		t.Fatalf("read %s: %v", scriptPath, err)
+		t.Fatalf("open %s: %v", scriptsDir, err)
+	}
+	defer func() { _ = root.Close() }()
+	raw, err := root.ReadFile("local-model-server.sh")
+	if err != nil {
+		t.Fatalf("read local-model-server.sh: %v", err)
 	}
 	content := string(raw)
 	if !strings.Contains(content, "-np") {
@@ -140,7 +155,10 @@ func TestNumCtxParityTrackedAcrossAllDrivers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveDriver(%s): %v", name, err)
 		}
-		cli := drv.(*GenericCLIDriver)
+		cli, ok := drv.(*GenericCLIDriver)
+		if !ok {
+			t.Fatalf("ResolveDriver(%s) returned %T, want *GenericCLIDriver", name, drv)
+		}
 		_, parity := cli.BuildArgsWithCaps(req, "fix", ProbedCapabilities{})
 		if !slices.Contains(parity.Forwarded, "num_ctx") {
 			t.Errorf("%s parity.Forwarded = %v, want num_ctx", name, parity.Forwarded)
@@ -152,7 +170,10 @@ func TestNumCtxParityTrackedAcrossAllDrivers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveDriver(%s): %v", name, err)
 		}
-		cli := drv.(*GenericCLIDriver)
+		cli, ok := drv.(*GenericCLIDriver)
+		if !ok {
+			t.Fatalf("ResolveDriver(%s) returned %T, want *GenericCLIDriver", name, drv)
+		}
 		_, parity := cli.BuildArgsWithCaps(req, "fix", ProbedCapabilities{})
 		if !slices.Contains(parity.Unsupported, "num_ctx") {
 			t.Errorf("%s parity.Unsupported = %v, want num_ctx", name, parity.Unsupported)
@@ -569,7 +590,12 @@ func TestPublishValidityStampsConfoundFlagsInSummaryAndReport(t *testing.T) {
 		t.Fatalf("ExportPublishedRun: %v", err)
 	}
 
-	raw, err := os.ReadFile(summaryPath)
+	pubRoot, err := os.OpenRoot(filepath.Dir(summaryPath))
+	if err != nil {
+		t.Fatalf("open publish dir: %v", err)
+	}
+	defer func() { _ = pubRoot.Close() }()
+	raw, err := pubRoot.ReadFile(filepath.Base(summaryPath))
 	if err != nil {
 		t.Fatalf("read summary.json: %v", err)
 	}
