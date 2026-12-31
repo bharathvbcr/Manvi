@@ -15,7 +15,7 @@ func taskRouterDevMapBin(_ EpisodeRequest) string {
 	return ""
 }
 
-func taskRouterTierProfile(_ llm.Provider, _ string) agents.TierProfile {
+func taskRouterTierProfile(_ llm.Provider, _, _, _ string) agents.TierProfile {
 	return nil
 }
 

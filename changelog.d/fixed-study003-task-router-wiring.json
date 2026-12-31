@@ -1,0 +1,7 @@
+{
+  "kind": "fixed",
+  "consumers": [
+    "cli"
+  ],
+  "summary": "Experimental, off by default (`-tags research_task_router`, `MANVI_EXP_TASK_ROUTER=1`): fixed Study 003 task-router wiring defects by replacing hardcoded `devmap blast --since HEAD` with prompt-derived `--at <path[:line]>` or committed branch base-ref `--since` queries, wiring `req.FanoutN == 2` into `runFanout` with isolated worktrees, verifier scoring, and combined `SubAgentUsage`/`SubAgentAdmitter` accounting, and adding `--task-router-lite-model` / `--task-router-heavy-model` flags to `manvibench` so non-Anthropic providers preserve distinct `TierLite` and `TierHeavy` specs."
+}

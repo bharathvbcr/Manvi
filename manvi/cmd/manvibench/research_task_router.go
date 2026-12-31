@@ -23,9 +23,30 @@ func taskRouterDevMapBin(req EpisodeRequest) string {
 	return req.DevMapBin
 }
 
-func taskRouterTierProfile(provider llm.Provider, model string) agents.TierProfile {
+func taskRouterTierProfile(provider llm.Provider, model, liteModel, heavyModel string) agents.TierProfile {
 	if !agents.TaskRouterEnabled() || provider == nil {
 		return nil
+	}
+	lite := strings.TrimSpace(liteModel)
+	heavy := strings.TrimSpace(heavyModel)
+	base := strings.TrimSpace(model)
+	if lite != "" || heavy != "" {
+		if heavy == "" {
+			heavy = base
+		}
+		if lite == "" {
+			lite = base
+		}
+		profile := agents.TierProfile{}
+		if lite != "" {
+			profile[agents.TierLite] = agents.TierSpec{Model: lite}
+		}
+		if heavy != "" {
+			profile[agents.TierHeavy] = agents.TierSpec{Model: heavy}
+		}
+		if len(profile) > 0 {
+			return profile
+		}
 	}
 	defaults := agents.DefaultTierProfile()
 	profile := agents.TierProfile{}
@@ -37,12 +58,12 @@ func taskRouterTierProfile(provider llm.Provider, model string) agents.TierProfi
 	if len(profile) > 0 {
 		return profile
 	}
-	if strings.TrimSpace(model) == "" {
+	if base == "" {
 		return nil
 	}
 	return agents.TierProfile{
-		agents.TierHeavy: {Model: model},
-		agents.TierLite:  {Model: model},
+		agents.TierHeavy: {Model: base},
+		agents.TierLite:  {Model: base},
 	}
 }
 
@@ -161,6 +182,10 @@ func runBenchChildAttempt(
 	placed benchChildPlacement,
 	meter *SubAgentMeter,
 ) (devcouncil.SubAgentResult, agent.Outcome, error) {
+	repoPath := cfg.repoPath
+	if wt := strings.TrimSpace(req.WorktreePath); wt != "" {
+		repoPath = wt
+	}
 	childLog := session.NewLog()
 	loop, err := harnessrun.NewTurnLoop(ctx, harnessrun.TurnFace{
 		MaxSteps: maxBenchSubAgentSteps,
@@ -174,7 +199,7 @@ func runBenchChildAttempt(
 		CoreToolsOnly:   cfg.coreToolsOnly,
 		AssertInvariant: cfg.assertInvariant,
 		SessionID:       cfg.sessionID,
-		RepoPath:        cfg.repoPath,
+		RepoPath:        repoPath,
 		Log:             childLog,
 		Tools:           childTools,
 	})

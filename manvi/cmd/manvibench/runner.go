@@ -96,6 +96,11 @@ type RunnerConfig struct {
 	DevMapMode   string
 	DevMapBin    string
 	DevMapSHA256 string
+	// TaskRouterLiteModel and TaskRouterHeavyModel override Study 003 TierLite
+	// and TierHeavy models for non-Anthropic providers (--task-router-lite-model,
+	// --task-router-heavy-model).
+	TaskRouterLiteModel  string
+	TaskRouterHeavyModel string
 	// EndOfTurnCheck, DCVerifyGate, DCVerifyBin and PostTurnMaxBounces arm
 	// the in-process agent's end-of-turn verification sensor
 	// (--end-of-turn-check, --dcverify-gate, --dcverify-bin,
@@ -1055,6 +1060,8 @@ func runOneEpisodeWithDriver(
 		DevMapEnabled:              devmapCfg.Mode == DevMapModeOn,
 		DevMapBin:                  devmapCfg.BinPath,
 		ExtraDenyPaths:             devmapDeny,
+		TaskRouterLiteModel:        cfg.TaskRouterLiteModel,
+		TaskRouterHeavyModel:       cfg.TaskRouterHeavyModel,
 		Gate:                       gate,
 	})
 	if n := killStragglers(epRoot); n > 0 {
@@ -1335,19 +1342,21 @@ func stampCredentialForwarding(protocol map[string]any, rd resolvedDriver, on bo
 // that decide which variables manvi-cli is given, without a task or sandbox.
 func settingsRequest(cfg RunnerConfig, providerName string, resolvedLocal resolvedLocalEndpoint) EpisodeRequest {
 	return EpisodeRequest{
-		Provider:      providerName,
-		Model:         cfg.Model,
-		Effort:        cfg.Effort,
-		EffortCeiling: cfg.EffortCeiling,
-		Seed:          cfg.Seed,
-		Temperature:   cfg.Temperature,
-		TopP:          cfg.TopP,
-		NumCtx:        cfg.NumCtx,
-		NumPredict:    cfg.NumPredict,
-		Think:         cfg.Think,
-		BaseURL:       cfg.BaseURL,
-		CoreToolsOnly: cfg.CoreToolsOnly,
-		ResolvedLocal: resolvedLocal,
+		Provider:             providerName,
+		Model:                cfg.Model,
+		Effort:               cfg.Effort,
+		EffortCeiling:        cfg.EffortCeiling,
+		Seed:                 cfg.Seed,
+		Temperature:          cfg.Temperature,
+		TopP:                 cfg.TopP,
+		NumCtx:               cfg.NumCtx,
+		NumPredict:           cfg.NumPredict,
+		Think:                cfg.Think,
+		BaseURL:              cfg.BaseURL,
+		CoreToolsOnly:        cfg.CoreToolsOnly,
+		ResolvedLocal:        resolvedLocal,
+		TaskRouterLiteModel:  cfg.TaskRouterLiteModel,
+		TaskRouterHeavyModel: cfg.TaskRouterHeavyModel,
 	}
 }
 
