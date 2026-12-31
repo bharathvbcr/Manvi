@@ -63,5 +63,9 @@ func ownedRecord(r Record) Record {
 		receipt.Timings = receipt.Timings.Clone()
 		r.Receipt = &receipt
 	}
+	if r.Timing != nil {
+		timing := *r.Timing
+		r.Timing = &timing
+	}
 	return r
 }

@@ -1,0 +1,11 @@
+{
+  "overlay_command": [
+    {"action_id": "run:1", "observation_id": "o-1", "verb": "highlight", "bounds": {"x": 1.5, "y": 2, "width": 30, "height": 40}, "label": "Click", "duration_ms": 1500},
+    {"action_id": "run:2", "verb": "pointer", "x": 12.5, "y": 24},
+    {"action_id": "run:3", "verb": "callout", "x": 12.5, "y": 24, "label": "Here"},
+    {"action_id": "guide:end", "verb": "clear"}
+  ],
+  "overlay_receipt": [
+    {"action_id": "run:1", "verb": "highlight", "rendered": true, "click_through": true, "focus_preserved": true, "dispatched_at_ms": 5}
+  ]
+}

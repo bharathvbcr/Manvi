@@ -475,12 +475,6 @@ type ScriptExecutionResult struct {
 	Violations      []SandboxViolation `json:"violations,omitempty"`
 }
 
-// Overlay describes a non-interactive click-through guide highlight rendered over the target window.
-type Overlay struct {
-	Bounds Bounds `json:"bounds"`
-	Label  string `json:"label"`
-}
-
 type Session struct {
 	ID          string  `json:"session_id"`
 	RunID       string  `json:"run_id"`
@@ -981,6 +975,12 @@ func (c *Client) AttachWithMode(ctx context.Context, runID string, pid uint32, r
 	return c.attach(ctx, runID, pid, readOnly, mode, focus, nil)
 }
 
+// AttachGuide attaches in ModeGuide, in which the broker refuses every operation
+// that acts, approves or focuses, and draws overlays.
+func (c *Client) AttachGuide(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
+	return c.attach(ctx, runID, pid, readOnly, ModeGuide, false, nil)
+}
+
 func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly []Selector, mode SessionMode, focus bool, sandbox *SandboxManifest) (Session, error) {
 	if runID == "" || pid == 0 {
 		return Session{}, errors.New("run identity and target PID required")
@@ -1063,23 +1063,6 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 		return s, fmt.Errorf("broker attached in %q mode instead of %q", reply.Mode, normalized)
 	}
 	return s, nil
-}
-
-// Overlay renders or clears (when overlay is nil) a click-through guide highlight
-// over the attached window. Only valid in ModeGuide sessions.
-func (c *Client) Overlay(ctx context.Context, s Session, overlay *Overlay) error {
-	var request any = struct {
-		Clear bool `json:"clear"`
-	}{true}
-	if overlay != nil {
-		request = overlay
-	}
-	payload, err := json.Marshal(request)
-	if err != nil {
-		return err
-	}
-	_, err = c.Call(ctx, "overlay", &s, payload)
-	return err
 }
 
 func (c *Client) Focus(ctx context.Context, s Session) (Session, error) {
@@ -1311,4 +1294,32 @@ func (c *Client) Resume(ctx context.Context, s Session, observationID string) (S
 // operation.
 func (c *Client) HumanAct(ctx context.Context, s Session, a Action) (Receipt, error) {
 	return c.dispatch(ctx, "human_act", s, a, "human receipt identity mismatch")
+}
+
+// ShowOverlay sends a non-mutating visual guide overlay command (highlight,
+// pointer, callout, or clear) to the native broker. Overlays are strictly
+// click-through and never steal focus or mutate OS input state.
+func (c *Client) ShowOverlay(ctx context.Context, s Session, cmd OverlayCommand) (OverlayReceipt, error) {
+	if err := cmd.Validate(); err != nil {
+		return OverlayReceipt{}, err
+	}
+	payload, err := json.Marshal(cmd)
+	if err != nil {
+		return OverlayReceipt{}, err
+	}
+	raw, err := c.Call(ctx, "overlay", &s, payload)
+	if err != nil {
+		return OverlayReceipt{}, err
+	}
+	var receipt OverlayReceipt
+	if err := json.Unmarshal(raw, &receipt); err != nil {
+		return OverlayReceipt{}, err
+	}
+	if receipt.ActionID != cmd.ActionID || receipt.Verb != cmd.Verb {
+		return OverlayReceipt{}, errors.New("overlay receipt identity mismatch")
+	}
+	if receipt.Rendered != (cmd.Verb != OverlayClear) || !receipt.ClickThrough || !receipt.FocusPreserved {
+		return OverlayReceipt{}, errors.New("overlay was not carried out as a click-through mark")
+	}
+	return receipt, nil
 }

@@ -18,7 +18,7 @@ pub use chord::{
 };
 pub use frame::{BgraFrame, MAX_SCREENSHOT_BYTES, encode_screenshot};
 pub use ocr::{OCR_TEXT_SOURCE, OcrEngine};
-pub use overlay::{Overlay, OverlaySurface, serve_overlay};
+pub use overlay::{OverlayCommand, OverlayReceipt, OverlaySurface, OverlayVerb, serve_overlay};
 pub use privacy::{
     CapturePlan, PASSWORD_MANAGER_APPS, PASSWORD_MANAGER_TITLES, TargetBinding, VisibleWindow,
     blackout_rgba, hidden_after_grab, is_password_manager, is_password_node, mask_password_fields,
@@ -147,6 +147,24 @@ impl SessionMode {
             _ => Ok(()),
         }
     }
+}
+
+/// The operations a guide session answers. It shows and observes, so nothing
+/// that dispatches, approves or focuses is among them.
+pub const GUIDE_OPS: &[&str] = &[
+    "observe",
+    "resolve",
+    "resolve_target",
+    "overlay",
+    "pause",
+    "resume",
+    "detach",
+    "cancel",
+];
+
+/// Whether a guide session answers `op`.
+pub fn is_guide_op(op: &str) -> bool {
+    GUIDE_OPS.contains(&op)
 }
 
 /// The whole new value of a field a background session types into. Setting a
@@ -1968,5 +1986,24 @@ mod tests {
         let raw_r_with = serde_json::to_string(&receipt_with).unwrap();
         let decoded_r_with: Receipt = serde_json::from_str(&raw_r_with).unwrap();
         assert_eq!(decoded_r_with.timings, receipt_with.timings);
+    }
+
+    #[test]
+    fn guide_ops_allowlist_blocks_mutating_operations() {
+        for op in [
+            "observe",
+            "resolve",
+            "resolve_target",
+            "overlay",
+            "pause",
+            "resume",
+            "detach",
+            "cancel",
+        ] {
+            assert!(is_guide_op(op), "expected {op} allowed in guide mode");
+        }
+        for op in ["act", "human_act", "approve", "focus"] {
+            assert!(!is_guide_op(op), "expected {op} blocked in guide mode");
+        }
     }
 }

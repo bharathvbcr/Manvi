@@ -78,6 +78,12 @@ func (c *Client) attachReady(ctx context.Context, runID string, pid uint32, read
 	}, attachmentAttempts, attachmentBackoff)
 }
 
+// AttachGuideReady waits for the selected application's window to become
+// available in strict non-mutating guide mode without stealing window focus.
+func (c *Client) AttachGuideReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
+	return c.attachReady(ctx, runID, pid, readOnly, ModeGuide, nil)
+}
+
 // waitForAttachment starts attempts while window is open and runs each one
 // under call, which window is derived from. So the window running out ends the
 // loop between attempts, after the last attempt's reason is recorded, and only

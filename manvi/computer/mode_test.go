@@ -20,7 +20,7 @@ type modeDesktop struct {
 	focusCalls   int
 	approveCalls int
 	actCalls     int
-	overlays     []*Overlay
+	overlays     []OverlayCommand
 	delivery     string
 }
 
@@ -49,16 +49,11 @@ func (d *modeDesktop) Act(ctx context.Context, s Session, a Action) (Receipt, er
 	return d.testDesktop.Act(ctx, s, a)
 }
 
-func (d *modeDesktop) Overlay(_ context.Context, _ Session, overlay *Overlay) error {
+func (d *modeDesktop) ShowOverlay(_ context.Context, _ Session, cmd OverlayCommand) (OverlayReceipt, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if overlay == nil {
-		d.overlays = append(d.overlays, nil)
-		return nil
-	}
-	cp := *overlay
-	d.overlays = append(d.overlays, &cp)
-	return nil
+	d.overlays = append(d.overlays, cmd)
+	return OverlayReceipt{ActionID: cmd.ActionID, Verb: cmd.Verb}, cmd.Validate()
 }
 
 func TestNormalizeSessionMode(t *testing.T) {
@@ -229,10 +224,7 @@ func TestRunGuideRendersPrivacyMaskedOverlayAndClearsOnExit(t *testing.T) {
 		t.Fatalf("expected at least 3 overlay calls (2 steps + clear), got %d", len(d.overlays))
 	}
 	first := d.overlays[0]
-	if first == nil {
-		t.Fatalf("first overlay was nil")
-	}
-	if first.Bounds != fieldBounds {
+	if first.Verb != OverlayHighlight || *first.Bounds != fieldBounds {
 		t.Fatalf("first overlay bounds=%+v want=%+v", first.Bounds, fieldBounds)
 	}
 	if strings.Contains(first.Label, secretPIN) {
@@ -242,11 +234,11 @@ func TestRunGuideRendersPrivacyMaskedOverlayAndClearsOnExit(t *testing.T) {
 		t.Fatalf("guide overlay label should contain %q for sensitive input, got %q", redactedText, first.Label)
 	}
 	second := d.overlays[1]
-	if second == nil || second.Bounds != btnBounds {
+	if second.Verb != OverlayHighlight || *second.Bounds != btnBounds {
 		t.Fatalf("second overlay=%+v want bounds=%+v", second, btnBounds)
 	}
-	if d.overlays[len(d.overlays)-1] != nil {
-		t.Fatalf("expected final overlay call to clear (nil), got %+v", d.overlays[len(d.overlays)-1])
+	if d.overlays[len(d.overlays)-1].Verb != OverlayClear {
+		t.Fatalf("expected final overlay call to clear, got %+v", d.overlays[len(d.overlays)-1])
 	}
 }
 
@@ -256,26 +248,6 @@ func TestStartRunRejectsMismatchedSessionMode(t *testing.T) {
 	opts.Session.Mode = ModeGuide
 	if _, err := StartRun(context.Background(), opts); err == nil {
 		t.Fatal("expected error for mismatched RunOptions.Mode and Session.Mode")
-	}
-}
-
-// The broker refuses unknown fields, so these are the exact payloads it reads
-// (`Overlay` in desktop-core).
-func TestOverlayWireForm(t *testing.T) {
-	c, sent := recordingClient(t, `{"shown":true}`)
-	ctx := context.Background()
-	s := Session{ID: "s", RunID: "r", Epoch: 1, Mode: ModeGuide}
-	if err := c.Overlay(ctx, s, &Overlay{Bounds: Bounds{1, 2, 30, 40}, Label: "Click"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Overlay(ctx, s, nil); err != nil {
-		t.Fatal(err)
-	}
-	want := []string{`{"bounds":{"x":1,"y":2,"width":30,"height":40},"label":"Click"}`, `{"clear":true}`}
-	for i, w := range want {
-		if got := string(<-sent); got != w {
-			t.Fatalf("overlay %d payload = %s, want %s", i, got, w)
-		}
 	}
 }
 

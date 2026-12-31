@@ -7,10 +7,10 @@ use desktop_core::ocr::{accessibility_nodes, click_target};
 use desktop_core::{
     Action, Attach, Bounds, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE, Observation, ObservationMode,
-    Overlay, PreviousObservation, Receipt, Request, ResolvedTarget, Response, Result,
-    SandboxManifest, Selector, SessionMode, Surface, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, elapsed_ms, now_ms, resolve, resolve_script_invocation, resolve_visual,
-    state_fingerprint,
+    OverlayCommand, OverlayVerb, PreviousObservation, Receipt, Request, ResolvedTarget, Response,
+    Result, SandboxManifest, Selector, SessionMode, Surface, VisualAnchor, VisualMatch, Window,
+    WorkerRequest, elapsed_ms, is_guide_op, now_ms, resolve, resolve_script_invocation,
+    resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -160,8 +160,8 @@ impl OverlayProcess {
     }
 
     /// After an error the helper must be dropped: its answer may still come.
-    fn send(&mut self, overlay: &Overlay, timeout: Duration) -> Result<Value> {
-        let mut bytes = serde_json::to_vec(overlay)
+    fn send(&mut self, command: &OverlayCommand, timeout: Duration) -> Result<Value> {
+        let mut bytes = serde_json::to_vec(command)
             .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
         bytes.push(b'\n');
         self.worker.send("overlay".into(), bytes)?;
@@ -775,6 +775,12 @@ fn dispatch(
         return Ok(None);
     }
     let session = context(sessions, request)?;
+    if session.mode == SessionMode::Guide && !is_guide_op(&request.op) {
+        return Err(error(
+            "mode_violation",
+            "Guide sessions only observe and draw overlays",
+        ));
+    }
     if request.op == "pause" || request.op == "detach" {
         let mut uncertain = false;
         // Control leaves automation: no helper of this session stays behind.
@@ -995,27 +1001,26 @@ fn dispatch(
                     "Overlay is only available in guide sessions",
                 ));
             }
-            let overlay: Overlay = decode(request.payload.clone())?;
-            overlay.validate()?;
-            if overlay.clear {
+            let command: OverlayCommand = decode(request.payload.clone())?;
+            command.validate()?;
+            if let Some(id) = &command.observation_id {
+                observation(session, id)?;
+            }
+            if command.verb == OverlayVerb::Clear {
                 session.overlay = None;
-                return Ok(Some(json!({"cleared": true})));
+                return serde_json::to_value(command.receipt())
+                    .map(Some)
+                    .map_err(|e| error("serialization", e.to_string()));
             }
             let mut process = match session.overlay.take() {
                 Some(process) => process,
                 None => OverlayProcess::start()?,
             };
-            let shown = process.send(&overlay, OVERLAY_TIMEOUT)?;
+            let shown = process.send(&command, OVERLAY_TIMEOUT)?;
             session.overlay = Some(process);
             Ok(Some(shown))
         }
         "approve" | "act" | "human_act" => {
-            if session.mode == SessionMode::Guide && request.op != "approve" {
-                return Err(error(
-                    "mode_violation",
-                    "Guide sessions cannot dispatch input actions",
-                ));
-            }
             if session.mode == SessionMode::DryRun && request.op == "human_act" {
                 return Err(error(
                     "mode_violation",
@@ -3442,12 +3447,13 @@ mod tests {
             session_id: Some("session".into()),
             run_id: Some("run".into()),
             epoch: Some(1),
-            payload: json!({"clear": true}),
+            payload: json!({"action_id": "guide:end", "verb": "clear"}),
         };
         let cleared = dispatch_without_helper(&clear_req, &mut sessions)
             .unwrap()
             .unwrap();
-        assert_eq!(cleared["cleared"], true);
+        assert_eq!(cleared["action_id"], "guide:end");
+        assert_eq!(cleared["rendered"], false);
 
         // Non-guide modes reject overlay requests.
         for mode in [
@@ -3492,11 +3498,8 @@ mod tests {
             OverlayProcess::spawn(command).unwrap()
         };
         let started = Instant::now();
-        let overlay = Overlay {
-            bounds: None,
-            label: String::new(),
-            clear: true,
-        };
+        let overlay: OverlayCommand =
+            serde_json::from_value(json!({"action_id": "guide:end", "verb": "clear"})).unwrap();
         let refused = stuck().send(&overlay, Duration::from_millis(100));
         assert_eq!(refused.unwrap_err().code, "helper_timeout");
         assert!(started.elapsed() < Duration::from_secs(5));
@@ -3771,5 +3774,63 @@ mod tests {
             request(SessionMode::Guide, manifest).unwrap_err().code,
             "mode_violation"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guide_session_only_observes_and_shows_overlays() {
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        let (mut sessions, mut act) = fixture();
+        sessions.get_mut("session").unwrap().mode = SessionMode::Guide;
+        for op in ["act", "human_act", "approve", "focus"] {
+            act.op = op.into();
+            let refused = dispatch_without_helper(&act, &mut sessions).unwrap_err();
+            assert_eq!(refused.code, "mode_violation", "{op}");
+        }
+
+        // The helper's answer comes back as the receipt, and the helper stays
+        // for the next command.
+        let answer = Response::success("overlay", json!({"action_id": "guide:1"}));
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "while read -r _; do printf '%s\\n' \"$0\"; done"])
+            .arg(serde_json::to_string(&answer).unwrap());
+        sessions.get_mut("session").unwrap().overlay =
+            Some(OverlayProcess::spawn(command).unwrap());
+        let overlay = |payload: Value| Request {
+            id: "overlay".into(),
+            op: "overlay".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload,
+        };
+        let mut highlight = json!({
+            "action_id": "guide:1",
+            "observation_id": "observed",
+            "verb": "highlight",
+            "bounds": {"x": 10.0, "y": 10.0, "width": 50.0, "height": 20.0},
+            "label": "Member ID"
+        });
+        assert!(!owns_input(&overlay(highlight.clone())));
+        for _ in 0..2 {
+            let shown = dispatch_without_helper(&overlay(highlight.clone()), &mut sessions)
+                .unwrap()
+                .unwrap();
+            assert_eq!(shown["action_id"], "guide:1");
+        }
+        assert!(sessions["session"].overlay.is_some());
+
+        // Geometry of an observation that is no longer current is refused.
+        highlight["observation_id"] = json!("older");
+        let stale = dispatch_without_helper(&overlay(highlight), &mut sessions).unwrap_err();
+        assert_eq!(stale.code, "stale_observation");
+
+        let clear = overlay(json!({"action_id": "guide:2", "verb": "clear"}));
+        let cleared = dispatch_without_helper(&clear, &mut sessions)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared["verb"], "clear");
+        assert!(sessions["session"].overlay.is_none());
     }
 }
