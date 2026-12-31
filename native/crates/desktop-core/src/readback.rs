@@ -238,7 +238,9 @@ pub trait ReadbackSource {
 
 /// Polls `src` within `window_ms` (default [`READBACK_WINDOW_MS`]) until an
 /// observable accessibility change lands, returning the final [`ActionReadback`].
-/// Never fails a delivered action: if the tree cannot be read (for example, the
+/// The clock is read again after every walk, because a walk is the slow part: once
+/// the window has passed no further walk starts, so the poll takes at most the
+/// window plus one walk. Never fails a delivered action: if the tree cannot be read (for example, the
 /// window closed during dismissal), returns `observed: false`.
 pub fn poll_action_readback<S: ReadbackSource>(
     src: &mut S,
@@ -252,8 +254,9 @@ pub fn poll_action_readback<S: ReadbackSource>(
     let step = interval_ms.max(1);
     let mut last: Option<ActionReadback> = None;
     loop {
+        let walked = src.tree();
         let elapsed = src.now_ms().saturating_sub(started);
-        if let Ok(nodes) = src.tree() {
+        if let Ok(nodes) = walked {
             let title = src.window_title().unwrap_or_default();
             let snapshot = evaluate_readback_snapshot(
                 before_nodes,
@@ -362,6 +365,7 @@ mod tests {
         title: String,
         clock: u64,
         polls: usize,
+        walk_ms: u64,
     }
 
     impl ReadbackSource for FakeReadback {
@@ -370,6 +374,7 @@ mod tests {
         }
         fn tree(&mut self) -> Result<Vec<Node>> {
             self.polls += 1;
+            self.clock += self.walk_ms;
             if let Some(next) = self.snapshots.pop_front() {
                 self.last = Some(next);
             }
@@ -393,6 +398,7 @@ mod tests {
             title: "Bank".into(),
             clock: 1_000,
             polls: 0,
+            walk_ms: 0,
         };
         let action = make_action(ActionKind::SetValue, Some("M-1001"), false);
         let rb = poll_action_readback(
@@ -504,6 +510,7 @@ mod tests {
             title: "Settings".into(),
             clock: 500,
             polls: 0,
+            walk_ms: 0,
         };
         let action = make_action(ActionKind::Press, None, false);
         let rb = poll_action_readback(
@@ -518,5 +525,29 @@ mod tests {
         assert!(!rb.changed);
         assert_eq!(rb.waited_ms, READBACK_WINDOW_MS);
         assert!(!rb.active_menu_layer);
+    }
+
+    #[test]
+    fn a_walk_that_outlasts_the_window_is_the_last_one() {
+        let before = vec![toggle_node("Apply", "off")];
+        let mut src = FakeReadback {
+            snapshots: VecDeque::from([before.clone()]),
+            last: None,
+            title: "Settings".into(),
+            clock: 500,
+            polls: 0,
+            walk_ms: 5_000,
+        };
+        let rb = poll_action_readback(
+            &mut src,
+            &before,
+            Some(&before[0]),
+            &make_action(ActionKind::Press, None, false),
+            READBACK_WINDOW_MS,
+            READBACK_POLL_INTERVAL_MS,
+        );
+        assert_eq!(src.polls, 1);
+        assert!(rb.observed);
+        assert_eq!(rb.waited_ms, 5_000);
     }
 }
