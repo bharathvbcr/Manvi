@@ -1247,3 +1247,37 @@ test("root AGENTS.md documents verify.sh legs, sibling setup, check scripts, and
 });
 
 
+
+test("the local model server gives each request slot the whole LOCAL_PROBE_CTX", { skip: process.platform === "win32" }, () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "local-server-"));
+  const cache = path.join(dir, "cache");
+  const env = Object.fromEntries([...readFileSync(path.join(HERE, "local-model.env"), "utf8").matchAll(/^([A-Z0-9_]+)=(.*)$/gm)].map((m) => [m[1], m[2]]));
+  // Stand-ins for the downloads, so that only the server's arguments are real.
+  const stub = (name, body) => {
+    writeFileSync(path.join(dir, name), `#!/bin/bash\n${body}\n`);
+    chmodSync(path.join(dir, name), 0o755);
+  };
+  stub("uname", 'if [[ "$1" == -s ]]; then echo Linux; else echo x86_64; fi');
+  stub("curl", 'while (($#)); do if [[ "$1" == -o ]]; then : >"$2"; fi; shift; done');
+  stub("sha256sum", `case "$1" in *.tar.gz.part) echo ${env.LLAMA_CPP_SHA256_UBUNTU_X64} ;; *) echo ${env.LOCAL_PROBE_MODEL_SHA256} ;; esac`);
+  stub("tar", 'while [[ "$1" != -C ]]; do shift; done; cp "$SERVER_STUB" "$2/llama-server"');
+  stub("server", 'printf "%s\\n" "$@" >"$ARGS_FILE.part"; mv "$ARGS_FILE.part" "$ARGS_FILE"; exec sleep 30');
+  const args = path.join(dir, "args");
+  const run = (action, extra = {}) =>
+    spawnSync("bash", [path.join(HERE, "local-model-server.sh"), action, cache], {
+      encoding: "utf8",
+      timeout: 60_000,
+      env: { PATH: `${dir}:${process.env.PATH}`, HOME: dir, SERVER_STUB: path.join(dir, "server"), ARGS_FILE: args, ...extra },
+    });
+  try {
+    const started = run("start", { LOCAL_PROBE_CTX: "8192", LOCAL_PROBE_SLOTS: "3" });
+    assert.equal(started.status, 0, started.stderr);
+    for (let i = 0; i < 500 && !existsSync(args); i++) spawnSync("sleep", ["0.01"]);
+    const got = readFileSync(args, "utf8").split("\n");
+    assert.equal(got[got.indexOf("-np") + 1], "3");
+    assert.equal(got[got.indexOf("-c") + 1], String(8192 * 3));
+    assert.equal(run("start", { LOCAL_PROBE_SLOTS: "0" }).status, 2);
+  } finally {
+    run("stop");
+  }
+});
