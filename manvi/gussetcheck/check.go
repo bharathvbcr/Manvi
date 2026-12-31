@@ -30,12 +30,6 @@ func SelfTest(ctx context.Context) error {
 	return selfTest(ctx)
 }
 
-// CheckPolicyGate verifies that the jarvis.policy_gate opcode is registered
-// and functioning inside the single Gusset umbrella archive.
-func CheckPolicyGate(ctx context.Context) error {
-	return checkPolicyGate(ctx)
-}
-
 // Shutdown releases the engine at process exit within drain: it cancels
 // every job and refuses new work process-wide, then joins. An engine still
 // running at the deadline is reported and left to process exit rather than
