@@ -12,7 +12,6 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
-	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 func TestExecPlacementCleanForgeAndJobID(t *testing.T) {
@@ -26,7 +25,7 @@ func TestExecPlacementCleanForgeAndJobID(t *testing.T) {
 			"echo 'forge-route: offloaded to forge job 20261230-101500-abc123 (Manvi@deadbeef1234, heavy)' >&2\n" +
 			"echo 'ok github.com/example/pkg 0.1s'\n" +
 			"exit 0\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -65,7 +64,7 @@ func TestExecPlacementCleanForgeAndJobID(t *testing.T) {
 			"echo 'forge-route: job_id=sk-leaked-secret-value' >&2\n" +
 			"echo 'ok'\n" +
 			"exit 0\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -142,7 +141,7 @@ func TestExecPlacementCleanSplit(t *testing.T) {
 		"echo 'forge-route: offloaded to forge job 20261230-112233-split1 (Manvi@abc123, heavy)' >&2\n" +
 		"echo 'forge-phase-output'\n" +
 		"exit 0\n"
-	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+	if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -194,7 +193,7 @@ func TestExecPlacementSplitAllForgeFallbacks(t *testing.T) {
 		script := "#!/bin/sh\n" +
 			"echo 'forge-route: local (forge tier is severe)' >&2\n" +
 			"exit 78\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -250,7 +249,7 @@ func TestExecPlacementSplitAllForgeFallbacks(t *testing.T) {
 			"  echo 'forge-route: local (second fallback reason token=secret2)' >&2\n" +
 			"  exit 78\n" +
 			"fi\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -323,7 +322,7 @@ func TestExecPlacementSplitTimeoutAndFailureAttribution(t *testing.T) {
 
 	t.Run("timed-out local phase names phase index and host while preserving completed forge output", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route")
-		if err := execfiletest.WriteFile(fakeBin, []byte("#!/bin/sh\necho forge-phase-ok\n")); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte("#!/bin/sh\necho forge-phase-ok\n")); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -373,7 +372,7 @@ func TestExecPlacementSplitTimeoutAndFailureAttribution(t *testing.T) {
 			"echo 'forge-route: offloaded to forge job 20261230-timeout-1 (Manvi@abc, heavy)' >&2\n" +
 			"echo 'partial-forge-out'\n" +
 			"sleep 10\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -403,7 +402,7 @@ func TestExecPlacementSplitTimeoutAndFailureAttribution(t *testing.T) {
 
 	t.Run("failing local phase names phase index and host while preserving forge phase output", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route")
-		if err := execfiletest.WriteFile(fakeBin, []byte("#!/bin/sh\necho forge-ok-before-fail\nexit 0\n")); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte("#!/bin/sh\necho forge-ok-before-fail\nexit 0\n")); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")

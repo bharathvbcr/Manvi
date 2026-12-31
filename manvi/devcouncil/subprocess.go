@@ -60,7 +60,8 @@ type procSpec struct {
 	stdoutLimit, stderrLimit int
 	combined                 bool
 	// onOutput, when non-nil, receives each captured output chunk as bytes
-	// arrive. Write errors from onOutput are ignored so a slow or broken sink
+	// arrive, from both streams but one chunk at a time, and none after runProc
+	// has returned. Write errors from onOutput are ignored so a slow or broken sink
 	// never causes os/exec to tear down the child's pipe with SIGPIPE.
 	onOutput io.Writer
 	// keepTail, when true, splits the capture limit into a fixed head slice
@@ -202,10 +203,18 @@ func runProc(ctx context.Context, spec procSpec) procResult {
 		cmd.ExtraFiles = spec.extraFiles
 	}
 
-	stdout := newCapture(spec.stdoutLimit, spec.keepTail, spec.onOutput)
+	var live io.Writer
+	if spec.onOutput != nil {
+		lo := &liveOutput{w: spec.onOutput}
+		// A copy goroutine abandoned at the deadline must not keep writing to
+		// the caller's sink after this call has returned.
+		defer lo.stop()
+		live = lo
+	}
+	stdout := newCapture(spec.stdoutLimit, spec.keepTail, live)
 	stderr := stdout
 	if !spec.combined {
-		stderr = newCapture(spec.stderrLimit, spec.keepTail, spec.onOutput)
+		stderr = newCapture(spec.stderrLimit, spec.keepTail, live)
 	}
 	cmd.Stdout = stdout
 	if spec.stdout != nil {
@@ -302,9 +311,9 @@ const (
 // every written chunk is also teed to onOutput as bytes arrive.
 type lockedCapture struct {
 	mu       sync.Mutex
-	outMu    sync.Mutex
 	onOutput io.Writer
 	keepTail bool
+	total    int64 // bytes written to it, kept or not
 
 	// Head-only capture state (keepTail == false).
 	buf bytes.Buffer
@@ -352,15 +361,42 @@ func (c *lockedCapture) Write(p []byte) (int, error) {
 	} else {
 		_, _ = c.lw.Write(p)
 	}
-	onOutput := c.onOutput
+	c.total += int64(len(p))
 	c.mu.Unlock()
-	if onOutput != nil && len(p) > 0 {
-		c.outMu.Lock()
-		_, _ = onOutput.Write(p)
-		c.outMu.Unlock()
+	// Outside mu, so a slow sink cannot hold up snapshot at a deadline.
+	if c.onOutput != nil && len(p) > 0 {
+		_, _ = c.onOutput.Write(p)
 	}
 	return len(p), nil
 }
+
+// written is how many bytes have been written so far, kept or not.
+func (c *lockedCapture) written() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.total
+}
+
+// liveOutput passes output on to w one chunk at a time, whichever stream it
+// came from, until stop. It never reports an error: see procSpec.onOutput.
+type liveOutput struct {
+	mu      sync.Mutex
+	w       io.Writer
+	stopped atomic.Bool
+}
+
+func (l *liveOutput) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.stopped.Load() {
+		_, _ = l.w.Write(p)
+	}
+	return len(p), nil
+}
+
+// stop ends the forwarding. It does not wait for a write in progress, which a
+// blocked sink could hold forever.
+func (l *liveOutput) stop() { l.stopped.Store(true) }
 
 func (c *lockedCapture) writeHeadTailLocked(p []byte) {
 	if len(p) == 0 {

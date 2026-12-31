@@ -23,6 +23,19 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
+// writeForegroundForgeRoute writes a fake forge-route that is too old to submit
+// detached jobs, so that the script's body is what running a job in the
+// foreground does.
+func writeForegroundForgeRoute(path string, script []byte) error {
+	shebang, body, _ := strings.Cut(string(script), "\n")
+	return execfiletest.WriteFile(path, []byte(shebang+`
+case " $* " in *" --heartbeat-ttl "*)
+  echo 'flag provided but not defined: -heartbeat-ttl' >&2
+  exit 2
+esac
+`+body))
+}
+
 // offloadParts spreads an outcome for assertions on all of its parts.
 func offloadParts(o forgeOffloadOutcome) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool, fallbackReason string) {
 	return o.outText, o.exitCode, o.timedOut, o.runErr, o.offloaded, o.fallbackReason
@@ -135,7 +148,7 @@ fi
 echo "remote offload ok: $*"
 exit 0
 `
-	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+	if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -163,7 +176,7 @@ exit 0
 
 	// 3) Offloaded job exit code is preserved (non-zero).
 	fakeBinFail := filepath.Join(t.TempDir(), "forge-route-fail")
-	if err := execfiletest.WriteFile(fakeBinFail, []byte("#!/usr/bin/env bash\necho 'remote fail'\nexit 3\n")); err != nil {
+	if err := writeForegroundForgeRoute(fakeBinFail, []byte("#!/usr/bin/env bash\necho 'remote fail'\nexit 3\n")); err != nil {
 		t.Fatal(err)
 	}
 	regFail := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBinFail}}
@@ -174,7 +187,7 @@ exit 0
 
 	// 4) Exit 78 requests clean local fallback.
 	fakeBinFallback := filepath.Join(t.TempDir(), "forge-route-fallback")
-	if err := execfiletest.WriteFile(fakeBinFallback, []byte("#!/usr/bin/env bash\necho 'forge unreachable' >&2\nexit 78\n")); err != nil {
+	if err := writeForegroundForgeRoute(fakeBinFallback, []byte("#!/usr/bin/env bash\necho 'forge unreachable' >&2\nexit 78\n")); err != nil {
 		t.Fatal(err)
 	}
 	regFB := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBinFallback}}
@@ -202,7 +215,7 @@ func TestForgeOffloadIsStrictlyOptIn(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if err := execfiletest.WriteFile(path, []byte("#!/bin/sh\necho offloaded\nexit 0\n")); err != nil {
+		if err := writeForegroundForgeRoute(path, []byte("#!/bin/sh\necho offloaded\nexit 0\n")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -280,7 +293,7 @@ printf 'LEGACY=%s\n' "${FORGE_ROUTE_PRESSURE_STATE:-}"
 printf 'SECRET=%s\n' "${ANTHROPIC_API_KEY:-}"
 exit 0
 `
-	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+	if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -652,7 +665,7 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 
 	t.Run("execCommand enforces configurable offload timeout and reports active duration", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-slow")
-		if err := execfiletest.WriteFile(fakeBin, []byte("#!/bin/sh\necho starting-offload\nsleep 10\n")); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte("#!/bin/sh\necho starting-offload\nsleep 10\n")); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -671,7 +684,7 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 	t.Run("invalid env timeout fails loud before anything runs, only for offloaded commands", func(t *testing.T) {
 		marker := filepath.Join(t.TempDir(), "ran")
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-marker")
-		if err := execfiletest.WriteFile(fakeBin, []byte("#!/bin/sh\ntouch "+marker+"\n")); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte("#!/bin/sh\ntouch "+marker+"\n")); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -694,7 +707,7 @@ func TestForgeOffloadTimeoutConfigAndExecCommand(t *testing.T) {
 
 	t.Run("Deps.ForgeOffloadTimeout overrides env in execCommand", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-slow2")
-		if err := execfiletest.WriteFile(fakeBin, []byte("#!/bin/sh\nsleep 10\n")); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte("#!/bin/sh\nsleep 10\n")); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -903,7 +916,7 @@ echo 'forge-route: local (forge wait failed: connection reset token=dummy-secret
 echo 'trailing extra debug line' >&2
 exit 78
 `
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
@@ -925,7 +938,7 @@ exit 78
 	t.Run("plain fallback output without prefix still uses first sanitized line", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-plain-fallback")
 		script := "#!/bin/sh\necho 'forge unreachable' >&2\necho 'second debug line' >&2\nexit 78\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
@@ -942,7 +955,7 @@ exit 78
 	t.Run("empty exit 78 output keeps default fallback message", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-empty-fallback")
 		script := "#!/bin/sh\nexit 78\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
@@ -1014,7 +1027,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 			"head -c 1400000 /dev/zero | tr '\\0' 'a'\n" +
 			"printf '\\nFORGE_FAILURE_SUMMARY: test Foo failed (exit 1)\\n' >&2\n" +
 			"exit 1\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1095,7 +1108,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 			"head -c 1300000 /dev/zero | tr '\\0' 'b'\n" +
 			"printf '\\nTAIL_NIL_SINK\\n'\n" +
 			"exit 2\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1126,7 +1139,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 			"printf '\\nTAIL_FAILING_SINK\\n'\n" +
 			"touch \"" + doneFile + "\"\n" +
 			"exit 0\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1161,7 +1174,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 			"head -c 1200000 /dev/zero | tr '\\0' 'd'\n" +
 			"printf '\\nTRAILING_LINE\\n'\n" +
 			"exit 78\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 
@@ -1185,4 +1198,210 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 			t.Fatalf("fallbackReason = %q, want sanitized first line", fb)
 		}
 	})
+}
+
+func TestTryForgeOffloadDetachedReattachWithOffsetsAndDedup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	callsFile := filepath.Join(stateDir, "calls.log")
+	attemptFile := filepath.Join(stateDir, "attempt.txt")
+	fakeBin := filepath.Join(t.TempDir(), "forge-route")
+
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "` + callsFile + `"
+if [ "${1:-}" = "attach" ]; then
+  job_id="${2:-}"
+  offset=0
+  shift 2 || true
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --offset)
+        offset="${2:-0}"
+        shift 2
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+  n=0
+  if [ -f "` + attemptFile + `" ]; then
+    n=$(cat "` + attemptFile + `")
+  fi
+  n=$((n + 1))
+  printf '%s' "$n" > "` + attemptFile + `"
+  full_log=$'line-1-alpha\nline-2-beta\nline-3-gamma\n'
+  if [ "$n" -eq 1 ]; then
+    # Emit first 13 bytes ("line-1-alpha\n") and simulate SSH drop (255).
+    printf '%s' "${full_log:$offset:13}"
+    echo "ssh: connection reset" >&2
+    exit 255
+  fi
+  if [ "$n" -eq 2 ]; then
+    # Simulate daemon restart (69) with no additional bytes.
+    echo "forge-sched: daemon unavailable" >&2
+    exit 69
+  fi
+  # Attempt 3: emit remaining unseen bytes from offset and succeed.
+  printf '%s' "${full_log:$offset}"
+  exit 0
+fi
+
+# Submit path must pass --detach and --heartbeat-ttl 180.
+has_detach=0
+has_ttl=0
+prev=""
+for arg in "$@"; do
+  if [ "$arg" = "--detach" ]; then
+    has_detach=1
+  fi
+  if [ "$prev" = "--heartbeat-ttl" ] && [ "$arg" = "180" ]; then
+    has_ttl=1
+  fi
+  prev="$arg"
+done
+if [ "$has_detach" -ne 1 ] || [ "$has_ttl" -ne 1 ]; then
+  echo "missing --detach or --heartbeat-ttl 180: $*" >&2
+  exit 99
+fi
+echo "forge-route: offloaded to forge job job-reattach-7" >&2
+echo "job-reattach-7"
+exit 0
+`
+	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	out, code, timedOut, runErr, offloaded, fallbackReason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+	if !offloaded || timedOut || runErr != nil || code != 0 || fallbackReason != "" {
+		t.Fatalf("tryForgeOffloadDetailed = (code=%d timedOut=%v err=%v offloaded=%v fallback=%q out=%q), want exit 0 offloaded",
+			code, timedOut, runErr, offloaded, fallbackReason, out)
+	}
+	wantOut := "line-1-alpha\nline-2-beta\nline-3-gamma\n"
+	if out != wantOut {
+		t.Fatalf("combined stdout = %q, want deduplicated %q", out, wantOut)
+	}
+	rawCalls, err := os.ReadFile(callsFile)
+	if err != nil {
+		t.Fatalf("read calls log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawCalls)), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 forge-route invocations (1 submit + 3 attach), got %d:\n%s", len(lines), string(rawCalls))
+	}
+	if !strings.Contains(lines[0], "--detach") || !strings.Contains(lines[0], "--heartbeat-ttl 180") {
+		t.Fatalf("submit call missing --detach --heartbeat-ttl 180: %q", lines[0])
+	}
+	wantAttach := []string{
+		"attach job-reattach-7 --offset 0",
+		"attach job-reattach-7 --offset 13",
+		"attach job-reattach-7 --offset 13",
+	}
+	for i, want := range wantAttach {
+		if lines[i+1] != want {
+			t.Errorf("attach attempt %d = %q, want %q", i+1, lines[i+1], want)
+		}
+	}
+}
+
+func TestTryForgeOffloadCancelDuringAttachCallsForgeRouteCancel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	dir := t.TempDir()
+	stateDir := t.TempDir()
+	attachedMarker := filepath.Join(stateDir, "attached")
+	cancelFile := filepath.Join(stateDir, "canceled.txt")
+	fakeBin := filepath.Join(t.TempDir(), "forge-route")
+
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "attach" ]; then
+  touch "` + attachedMarker + `"
+  sleep 30
+  exit 0
+fi
+if [ "${1:-}" = "cancel" ]; then
+  printf '%s\n' "${2:-}" > "` + cancelFile + `"
+  exit 0
+fi
+echo "job-cancel-99"
+exit 0
+`
+	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	go func() {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if _, err := os.Stat(attachedMarker); err == nil {
+				cancel()
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	}()
+
+	_, _, _, _, offloaded, _ := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+	if !offloaded {
+		t.Fatal("expected offloaded=true")
+	}
+	canceled, err := os.ReadFile(cancelFile)
+	if err != nil {
+		t.Fatalf("expected forge-route cancel <job-id> to be invoked on ctx cancel, read %s: %v", cancelFile, err)
+	}
+	if strings.TrimSpace(string(canceled)) != "job-cancel-99" {
+		t.Fatalf("canceled job id = %q, want %q", strings.TrimSpace(string(canceled)), "job-cancel-99")
+	}
+}
+
+func TestTryForgeOffloadFallsBackToStandardOffloadOnOlderForgeRoute(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	dir := t.TempDir()
+	fakeBin := filepath.Join(t.TempDir(), "forge-route-legacy")
+	script := `#!/usr/bin/env bash
+set -euo pipefail
+for arg in "$@"; do
+  if [ "$arg" = "--heartbeat-ttl" ]; then
+    echo "flag provided but not defined: -heartbeat-ttl" >&2
+    exit 2
+  fi
+done
+echo "legacy offload ok"
+exit 0
+`
+	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
+	reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	out, code, timedOut, runErr, offloaded, fallbackReason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
+	if !offloaded || timedOut || runErr != nil || code != 0 || fallbackReason != "" {
+		t.Fatalf("legacy fallback = (code=%d timedOut=%v err=%v offloaded=%v fallback=%q out=%q)",
+			code, timedOut, runErr, offloaded, fallbackReason, out)
+	}
+	if strings.TrimSpace(out) != "legacy offload ok" {
+		t.Fatalf("legacy fallback stdout = %q, want %q", out, "legacy offload ok\n")
+	}
 }

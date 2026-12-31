@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
-	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 func TestOffloadAndMacLeaseAlignment(t *testing.T) {
@@ -55,7 +54,7 @@ func TestExecCommandMixedChainSplitsForgeAndLocalContainedPhases(t *testing.T) {
 			"printf '%s\\n' \"$*\" >> " + logFile + "\n" +
 			"echo 'forge-phase-ok'\n" +
 			"exit 0\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -84,7 +83,7 @@ func TestExecCommandMixedChainSplitsForgeAndLocalContainedPhases(t *testing.T) {
 	t.Run("&& short-circuits local phase when forge phase fails", func(t *testing.T) {
 		fakeBin := filepath.Join(t.TempDir(), "forge-route-fail")
 		script := "#!/bin/sh\necho 'forge-phase-failed'\nexit 7\n"
-		if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
+		if err := writeForegroundForgeRoute(fakeBin, []byte(script)); err != nil {
 			t.Fatal(err)
 		}
 		t.Setenv("MANVI_FORGE_OFFLOAD", "1")
@@ -108,7 +107,7 @@ func TestSplitCommandReportsTheStepThatFailed(t *testing.T) {
 		t.Skip("shell script fakes require unix")
 	}
 	fakeBin := filepath.Join(t.TempDir(), "forge-route")
-	if err := execfiletest.WriteFile(fakeBin, []byte("#!/bin/sh\necho forge-phase-ok\n")); err != nil {
+	if err := writeForegroundForgeRoute(fakeBin, []byte("#!/bin/sh\necho forge-phase-ok\n")); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
