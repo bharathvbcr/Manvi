@@ -21,6 +21,7 @@ func (r *workResult) capture(raw Observation, privacy PrivacyPolicy) error {
 	r.observation = &safe
 	r.takeoverFingerprint = digests.frame
 	r.semantic = digests.semantic
+	r.luma = digests.luma
 	return nil
 }
 

@@ -437,6 +437,8 @@ type workResult struct {
 	retain         *retainedObservation
 	observeMillis  *uint64
 	sanitizeMillis *uint64
+	// luma is the grid sampled from the sanitized frame; nil without pixels.
+	luma *LumaGrid
 }
 
 // reuseMaxAge bounds how old a retained observation may be when a later step
@@ -463,6 +465,7 @@ var runnerWorkTimeout = 14 * time.Second
 type captureKeeper struct {
 	since int
 	kept  *retainedObservation
+	gate  *LumaGate
 }
 
 // screenChanged is called for everything the loop does that can change what is on
@@ -470,7 +473,12 @@ type captureKeeper struct {
 // window activation (a command that refocuses). Not for "dispatch" as the
 // implementation happens to define it: for anything that reaches the desktop and
 // is not a pure capture or lookup.
-func (k *captureKeeper) screenChanged() { k.since, k.kept = 0, nil }
+func (k *captureKeeper) screenChanged() {
+	k.since, k.kept = 0, nil
+	if k.gate != nil {
+		k.gate.Reset()
+	}
+}
 
 // captured is called for every capture the loop took; got is nil when the
 // capture produced no usable frame.
@@ -480,6 +488,19 @@ func (k *captureKeeper) captured(got *retainedObservation) {
 		return
 	}
 	k.since++
+	if got.safe.Unchanged {
+		// Only the tree was read again: the pixels are those of the frame before,
+		// which says nothing about what is on the screen now.
+		got.luma = nil
+	}
+	if got.luma != nil {
+		if k.gate == nil {
+			k.gate = NewLumaGate()
+		}
+		diff := k.gate.EvaluateGrid(*got.luma)
+		got.unchanged = !diff.Changed
+		got.dirtyBounds = diff.DirtyBounds
+	}
 	if k.since >= 2 {
 		k.kept = got
 	}
@@ -487,13 +508,17 @@ func (k *captureKeeper) captured(got *retainedObservation) {
 
 // retainedObservation is the sanitized result of the latest capture plus the
 // executor-private digests computed from the raw frame. Raw pixels are not kept:
-// reuse is limited to semantic locators, which need only the sanitized tree and
-// the semantic digest. It lives in the run goroutine and is never recorded.
+// reuse covers semantic locators and visual anchors whose search bounding box
+// sits outside any dirty region reported by the 256x160 luma gate. It lives in
+// the run goroutine and is never recorded.
 type retainedObservation struct {
-	safe     Observation
-	semantic [32]byte
-	takeover [32]byte
-	at       time.Time
+	safe        Observation
+	semantic    [32]byte
+	takeover    [32]byte
+	at          time.Time
+	luma        *LumaGrid
+	dirtyBounds *PixelRect
+	unchanged   bool
 }
 
 func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.State) {
@@ -1207,26 +1232,51 @@ func performResolve(ctx context.Context, opts RunOptions, session Session, outpu
 	case time.Since(kept.at) > reuseMaxAge:
 		return decline("stale_observation", "retained capture is too old to decide this step")
 	}
+	hasVisual := false
 	for _, rung := range command.Selector.Ladder() {
 		if rung.Visual != nil {
-			return decline("unsupported", "visual locators are resolved against a fresh capture")
+			hasVisual = true
+			if kept.luma == nil {
+				return decline("unsupported", "visual locators require luma gate evidence")
+			}
+			if !kept.unchanged {
+				if kept.dirtyBounds == nil {
+					return decline("dirty_region", "visual locator invalidated by unknown dirty region")
+				}
+				if RectsOverlap(rung.Visual.Search, *kept.dirtyBounds) {
+					return decline("dirty_region", "visual anchor overlaps dirty region")
+				}
+			}
 		}
 	}
 	safe := ownedObservation(kept.safe)
 	r.observation = &safe
 	r.fingerprint, r.takeoverFingerprint, r.semantic, r.fingerprinted = kept.semantic, kept.takeover, kept.semantic, true
+	if hasVisual {
+		r.fingerprint = kept.takeover
+	}
 	o := workflow.Observation{ID: safe.ID, Complete: true, Target: command.Step.Target}
 	resolveStart := time.Now()
 	target, index, err := resolveLadder(ctx, opts.Desktop, session, safe, opts.Privacy, command.Selector)
 	if err != nil {
 		return decline("unresolved", err.Error())
 	}
-	if target.Node == nil {
-		return decline("unresolved", "resolve returned no node")
-	}
 	// The capture was timed by the step that took it; this one only resolved.
 	safe.Timings = nil
 	safe.stampResolve(resolveStart)
+	timings := eventTimingsFromObservation(&safe, nil)
+	if target.Visual != nil {
+		visual, err := publicVisualMatch(safe, *target.Visual)
+		if err != nil {
+			return decline("unresolved", err.Error())
+		}
+		o.Matches, o.StrategyIndex, o.Visual, o.TargetID, o.Actionable = 1, index, &visual, target.Visual.TargetID, true
+		r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o, Timings: timings}
+		return r
+	}
+	if target.Node == nil {
+		return decline("unresolved", "resolve returned no node")
+	}
 	node := *target.Node
 	o.Matches, o.StrategyIndex, o.TargetID, o.Actionable = 1, index, node.ID, node.Enabled
 	o.Value, err = observedValue(opts, outputs, command, safe, node)
@@ -1237,7 +1287,7 @@ func performResolve(ctx context.Context, opts RunOptions, session Session, outpu
 		Kind:        "observed",
 		ActionID:    command.ActionID,
 		Observation: o,
-		Timings:     eventTimingsFromObservation(&safe, nil),
+		Timings:     timings,
 	}
 	return r
 }
@@ -1558,6 +1608,9 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				o.TargetID = target.Visual.TargetID
 				o.Actionable = true
 				r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o, Timings: eventTimingsFromObservation(r.observation, r.observeMillis)}
+				if raw.Complete {
+					r.retain = &retainedObservation{safe: ownedObservation(safe), semantic: r.semantic, takeover: r.takeoverFingerprint, at: capturedAt, luma: r.luma}
+				}
 				return r
 			}
 			node := *target.Node
@@ -1574,7 +1627,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 	// Offered to the run loop, which keeps it only if it is not the first frame
 	// taken since the last dispatch (see the result handler).
 	if raw.Complete {
-		r.retain = &retainedObservation{safe: ownedObservation(safe), semantic: r.semantic, takeover: r.takeoverFingerprint, at: capturedAt}
+		r.retain = &retainedObservation{safe: ownedObservation(safe), semantic: r.semantic, takeover: r.takeoverFingerprint, at: capturedAt, luma: r.luma}
 	}
 	return r
 }
