@@ -56,4 +56,8 @@ func Use(t testing.TB) {
 		t.Fatal(err)
 	}
 	t.Setenv(dcredact.BinaryEnv, self)
+	// The stand-in is this test binary run again. Built with -race, a process
+	// waits a second before it exits unless told not to, which a suggestion that
+	// asks for several redactions does not have time for.
+	t.Setenv("GORACE", "atexit_sleep_ms=0")
 }
