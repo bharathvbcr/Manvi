@@ -520,7 +520,7 @@ func TestInTreeTargetAndWritableBook(t *testing.T) {
 		t.Fatalf("in-tree target + ignored book/ failed: exit=%d err=%v output=%s", res.ExitCode, res.Err, res.Output)
 	}
 	// Host checkout must remain untouched.
-	if b, err := os.ReadFile(filepath.Join(checkout, "book", "stale.html")); err != nil || string(b) != "host-stale" {
+	if b, err := os.ReadFile(filepath.Join(checkout, "book", "stale.html")); err != nil || string(b) != "host-stale" { //nolint:gosec // G304: file under this test's own t.TempDir
 		t.Fatalf("host book/stale.html was modified: %q %v", b, err)
 	}
 	if _, err := os.Lstat(filepath.Join(checkout, "book", "generated.html")); err == nil {
@@ -573,7 +573,7 @@ func TestRunAffectedTestsGateDowngradesPreBrokenBaselineToNotRun(t *testing.T) {
 	var calls int
 	runner := func(_ context.Context, dir string, _ []string, _ time.Duration) PRVerifyCmdResult {
 		calls++
-		b, err := os.ReadFile(filepath.Join(dir, "src", "lib.rs"))
+		b, err := os.ReadFile(filepath.Join(dir, "src", "lib.rs")) //nolint:gosec // G304: file under this test's own t.TempDir
 		if err != nil {
 			return PRVerifyCmdResult{ExitCode: -1, Err: err}
 		}
