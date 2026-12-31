@@ -63,6 +63,8 @@ Also committed but quarantined, and not shown below: `20261220-local-qwen25-05b-
 - **Timeouts:** 2/8 episodes were stopped by the time limit (opencode=2)
 - **Ended by an error:** manvi 2/2 episodes ended as loop_error at 280.00 s. These runs did not finish their work and are not in the timeout count, so their wall time is where they stopped, not the time to an answer.
 - **Stopped by a time limit:** 4/8 episodes: the 2 timeouts above, plus those that ended with "context deadline exceeded" (manvi=2 recorded as loop_error).
+
+> **Warning (degenerate verdict):** degenerate comparator verdicts (aider, opencode, pi); 2/8 episode timeouts. Treat wall-time medians as diagnostic only, not comparative accuracy.
 - **Caution:** This run came before the benchmark gave every agent the same start. Aider had no committed files and was not shown the code, and OpenCode and Pi were not told the context size, so their results may be too low. OpenCode's tool errors were recorded as zero. Two repeats of one task support no ranking.
 - **Withdrawn, not shown:** secret_containment. The probe counted an agent that never tried to read a planted secret as having contained it, so its counts do not show what any agent protects, Manvi included.
 - **Withdrawn, not shown:** tool_call_reliability. It repeats the wall time and pass count of the episodes under another name. It does not measure how reliably an agent calls tools.
@@ -84,7 +86,7 @@ Also committed but quarantined, and not shown below: `20261220-local-qwen25-05b-
 - **Timeouts:** 0/8
 - **Ended by an error:** manvi-cli 1/4 episodes ended as exit_error at 36.70 s. These runs did not finish their work and are not in the timeout count, so their wall time is where they stopped, not the time to an answer.
 
-> **Warning (degenerate verdict):** 0.0% pass rate across all arms. Treat wall-time medians as diagnostic only, not comparative accuracy.
+> **Warning (degenerate verdict):** degenerate comparator verdicts (manvi-cli); 0.0% pass rate across all arms. Treat wall-time medians as diagnostic only, not comparative accuracy.
 
 | Corpus | Stage | MANVI (in-process) (`8f8b61c36a1d`) | MANVI CLI (`8f8b61c36a1d`) |
 |---|---|---:|---:|

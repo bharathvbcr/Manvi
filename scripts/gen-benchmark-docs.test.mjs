@@ -255,6 +255,28 @@ describe("validateComparisonClaims", () => {
     assert.equal(violations[2].rule, "unsourced-competitor-claim");
   });
 
+  it("flags unsourced Codex CLI and OpenCode matrix rows while allowing dated citations and unverified", () => {
+    const doc = [
+      "# Parity",
+      "",
+      "| Dimension | Codex CLI | OpenCode | Codex | **MANVI** |",
+      "|---|---|---|---|---|",
+      "| **Safety** | Sandboxed shell execution. | Approval prompts for shell commands. | Sandboxed by default. | **6-Rung Policy Ladder** |",
+      "| **Sourced** | Documented ([docs](https://developers.openai.com/codex/cli), checked 2026-12-22). | Unverified in this repo. | Measured per bench/published/20261226-run/summary.json (2026-12-26). | **MANVI** |",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/COMPARISON.md");
+    assert.equal(violations.length, 3);
+    assert.deepEqual(
+      violations.map((v) => ({ file: v.file, line: v.line, rule: v.rule })),
+      [
+        { file: "docs/COMPARISON.md", line: 5, rule: "unsourced-competitor-claim" },
+        { file: "docs/COMPARISON.md", line: 5, rule: "unsourced-competitor-claim" },
+        { file: "docs/COMPARISON.md", line: 5, rule: "unsourced-competitor-claim" },
+      ]
+    );
+  });
+
   it("flags unbacked numeric performance and zero-allocation claims outside generated blocks", () => {
     const doc = [
       "# Notes",
@@ -530,6 +552,58 @@ describe("quarantine registry and degenerate/timeout disclosures", () => {
       assert.match(rendered, /Timeouts:/i);
       assert.match(rendered, /2\/4/);
       assert.match(rendered, /aider=2/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces degenerate verdict banner from paired_deltas.harness even when pass rate is non-zero", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "manvi-degenerate-harness-"));
+    try {
+      const runDir = path.join(tmp, "20261222-degen-harness");
+      fs.mkdirSync(runDir, { recursive: true });
+      const manifest = makeValidManifest({
+        run_id: "20261222-degen-harness",
+        session_id: "20261222-degen-harness",
+        run_date: "2026-12-22",
+        raw_paths: ["head_to_head.json"],
+        notes: ["Model: qwen3-4b-instruct-2507 (provider=local, schedule=rotate, repeat=2)"],
+      });
+      fs.writeFileSync(path.join(runDir, "summary.json"), JSON.stringify(manifest));
+      fs.writeFileSync(
+        path.join(runDir, "head_to_head.json"),
+        JSON.stringify({
+          harnesses: [
+            { harness: "manvi", passed: 0, n: 2, n_usable: 2, pass_rate: 0.0 },
+            { harness: "aider", passed: 2, n: 2, n_usable: 2, pass_rate: 100.0 },
+            { harness: "opencode", passed: 0, n: 2, n_usable: 2, pass_rate: 0.0 },
+            { harness: "pi", passed: 0, n: 2, n_usable: 2, pass_rate: 0.0 },
+          ],
+          paired_deltas: [
+            { harness: " aider ", verdict: "degenerate" },
+            { harness: "opencode", verdict: "degenerate" },
+            { harness: "aider", verdict: "degenerate" },
+            { harness: "   ", comparator: "pi", verdict: "degenerate" },
+            { harness: "   ", comparator: "  ", verdict: "degenerate" },
+          ],
+          episodes: [
+            { harness: "manvi", exit_code: 0, stop_reason: "end_turn", passed: false },
+            { harness: "aider", exit_code: 0, stop_reason: "end_turn", passed: true },
+          ],
+        })
+      );
+
+      const runs = discoverRuns(tmp);
+      const rendered = renderBenchmarkStatusBlock(runs, {
+        benchReadmeLink: "bench/README.md",
+        schemaLink: "bench/summary.schema.json",
+        relResultsBase: "bench/published",
+      });
+      assert.match(
+        rendered,
+        /> \*\*Warning \(degenerate verdict\):\*\* degenerate comparator verdicts \(aider, opencode, pi\)\./
+      );
+      assert.doesNotMatch(rendered, /0\.0% pass rate across all arms/);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
