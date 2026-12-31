@@ -225,3 +225,57 @@ func TestCommandsThatNeedTheMacCanBeOverridden(t *testing.T) {
 		}
 	}
 }
+
+func TestMacLeaseClass(t *testing.T) {
+	cases := []struct {
+		shell string
+		argv  []string
+		want  Class
+	}{
+		// Parsed heavy & GPU workloads
+		{shell: "go build ./...", want: ClassHeavy},
+		{shell: "go build -race ./cmd/manvi", want: ClassHeavy},
+		{shell: "cargo build --release", want: ClassHeavy},
+		{shell: "cargo build --workspace", want: ClassHeavy},
+		{shell: "cargo test", want: ClassHeavy},
+		{shell: "cargo test open_socket", want: ClassHeavy},
+		{shell: "go test ./...", want: ClassHeavy},
+		{shell: "go test -race ./devcouncil", want: ClassHeavy},
+		{shell: "go test ./internal/security/...", want: ClassHeavy},
+		{shell: `go test -run "TestA>B" ./...`, want: ClassHeavy},
+		{shell: "./verify.sh", want: ClassHeavy},
+		{shell: "pytest", want: ClassHeavy},
+		{shell: "nvcc kernel.cu -o kernel", want: ClassHeavy},
+		{shell: "cargo test --workspace && codesign --verify app", want: ClassHeavy},
+		{shell: "VERTEX_API_KEY=secret cargo test", want: ClassHeavy},
+		{shell: "cd sub && cargo test && codesign --verify app", want: ClassHeavy},
+
+		// Parsed light & unclassified local commands
+		{shell: "go build ./cmd/manvi", want: ClassLight},
+		{shell: "go test ./devcouncil", want: ClassLight},
+		{shell: "cargo clippy", want: ClassLight},
+		{shell: "echo hello", want: ClassLight},
+		{shell: "codesign --verify app", want: ClassLight},
+		{shell: "VERTEX_API_KEY=secret true", want: ClassLight},
+
+		// Unparsed compound shell commands must not under-size heavy builds
+		{shell: "(cd crates && cargo build -q)", want: ClassHeavy},
+		{shell: "(cd manvi && go test -race ./...) || exit 1", want: ClassHeavy},
+		{shell: "out=$(cargo test 2>&1); echo $out", want: ClassHeavy},
+		{shell: "cargo test --workspace | tee out.log", want: ClassHeavy},
+		{shell: "./verify.sh || true", want: ClassHeavy},
+		{shell: "cargo clippy && sudo cargo test", want: ClassHeavy},
+		{shell: "(cd manvi && go test ./devcouncil)", want: ClassLight},
+
+		// Argv-only inputs
+		{argv: []string{"go", "build", "./cmd/manvi"}, want: ClassLight},
+		{argv: []string{"cargo", "build", "--release"}, want: ClassHeavy},
+		{argv: []string{"sh", "-c", "(cd crates && cargo build -q)"}, want: ClassHeavy},
+		{argv: []string{"echo", "hello"}, want: ClassLight},
+	}
+	for _, tc := range cases {
+		if got := MacLeaseClass(tc.shell, tc.argv); got != tc.want {
+			t.Errorf("MacLeaseClass(%q, %v) = %q, want %q", tc.shell, tc.argv, got, tc.want)
+		}
+	}
+}
