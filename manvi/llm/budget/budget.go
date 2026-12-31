@@ -330,6 +330,10 @@ type Limits struct {
 	RunID string
 	// Now returns the current time for UTC day bucketing. Nil uses time.Now.
 	Now func() time.Time
+	// PricePolicy optionally overrides the inner provider's published price
+	// table for every budget.Provider metering against this Ledger. When nil,
+	// budget.Provider falls back to Inner.PriceOf unchanged.
+	PricePolicy PricePolicy
 }
 
 // ProcessRunID returns the default per-process run identifier shared across
@@ -353,11 +357,12 @@ type Ledger struct {
 	// one-slot channel rather than a sync.Mutex because a Mutex cannot be
 	// abandoned: a caller whose context ended would otherwise sit in the
 	// queue for as long as whoever is ahead of it waits on the file lock.
-	turn   chan struct{}
-	path   string
-	limits Limits
-	runID  string
-	now    func() time.Time
+	turn        chan struct{}
+	path        string
+	limits      Limits
+	runID       string
+	now         func() time.Time
+	pricePolicy PricePolicy
 }
 
 func newLedger(path string, limits Limits) *Ledger {
@@ -370,11 +375,12 @@ func newLedger(path string, limits Limits) *Ledger {
 		nowFn = time.Now
 	}
 	return &Ledger{
-		turn:   make(chan struct{}, 1),
-		path:   path,
-		limits: limits,
-		runID:  runID,
-		now:    nowFn,
+		turn:        make(chan struct{}, 1),
+		path:        path,
+		limits:      limits,
+		runID:       runID,
+		now:         nowFn,
+		pricePolicy: limits.PricePolicy,
 	}
 }
 
@@ -451,6 +457,14 @@ func (l *Ledger) RunID() string { return l.runID }
 
 // Path is the ledger file.
 func (l *Ledger) Path() string { return l.path }
+
+// PricePolicy returns the explicit price policy attached to this ledger, if any.
+func (l *Ledger) PricePolicy() PricePolicy {
+	if l == nil {
+		return nil
+	}
+	return l.pricePolicy
+}
 
 // Headroom is what may still be reserved: the tightest remaining allowance
 // across all active caps (lifetime, UTC daily, per-run), never below zero.
