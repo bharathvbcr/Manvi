@@ -191,10 +191,10 @@ fn attach(payload: &Attach) -> Result<Window> {
         unsafe {
             GetWindowThreadProcessId(handle, Some(&mut pid));
         }
-        if pid == payload.pid {
-            if let Ok(window) = window_info(handle) {
-                candidates.push(window);
-            }
+        if pid == payload.pid
+            && let Ok(window) = window_info(handle)
+        {
+            candidates.push(window);
         }
     }
     if candidates.len() != 1 {
@@ -520,7 +520,7 @@ fn capture(window: &Window) -> Result<Screenshot> {
                 "Capture returned incomplete pixel rows",
             ));
         }
-        for pixel in pixels.chunks_exact_mut(4) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel.swap(0, 2);
             pixel[3] = 255;
         }
