@@ -123,7 +123,7 @@ func TestSplitCommandReportsTheStepThatFailed(t *testing.T) {
 		)
 		offloadCtx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
-		got := reg.execSplitCommand(ctx, offloadCtx, time.Minute, local, phases, nil, &advisory, &notes)
+		got := reg.execSplitCommand(ctx, offloadCtx, phases, unifiedExecOpts{localTimeout: local, offloadTimeout: time.Minute, advisory: &advisory}, &notes)
 		if advisory.ForgeFallback != "" {
 			t.Errorf("the forge phase fell back: %s", advisory.ForgeFallback)
 		}

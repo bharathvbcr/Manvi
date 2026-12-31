@@ -266,7 +266,7 @@ func TestExecPlacementSplitAllForgeFallbacks(t *testing.T) {
 		var leaseNotes []string
 		offloadCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		split := reg.execSplitCommand(context.Background(), offloadCtx, time.Minute, time.Minute, phases, nil, &advisory, &leaseNotes)
+		split := reg.execSplitCommand(context.Background(), offloadCtx, phases, unifiedExecOpts{localTimeout: time.Minute, offloadTimeout: time.Minute, advisory: &advisory}, &leaseNotes)
 		placement := buildSplitExecPlacement("multi-phase split", split.phases)
 		res := reg.commandResult("sh verify.sh && sh verify.sh", policy.Decision{Action: policy.Allow}, split.out, split.exitCode, split.timedOut, split.runErr, 10*time.Millisecond, split.timeout, placement)
 		if banner := advisory.banner(); banner != "" {
@@ -337,7 +337,7 @@ func TestExecPlacementSplitTimeoutAndFailureAttribution(t *testing.T) {
 		offloadCtx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
 
-		split := reg.execSplitCommand(context.Background(), offloadCtx, time.Minute, 200*time.Millisecond, plan.Phases, nil, &advisory, &leaseNotes)
+		split := reg.execSplitCommand(context.Background(), offloadCtx, plan.Phases, unifiedExecOpts{localTimeout: 200 * time.Millisecond, offloadTimeout: time.Minute, advisory: &advisory}, &leaseNotes)
 		placement := buildSplitExecPlacement(plan.Reason, split.phases)
 		res := reg.commandResult("cargo test --workspace; sleep 5", policy.Decision{Action: policy.Allow}, split.out, split.exitCode, split.timedOut, split.runErr, 200*time.Millisecond, split.timeout, placement)
 

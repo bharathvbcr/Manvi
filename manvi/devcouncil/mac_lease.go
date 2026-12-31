@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry/cmdclassify"
+	"github.com/bharathvbcr/Manvi/hosttelemetry/workloadid"
 	"github.com/bharathvbcr/Manvi/manvi/internal/unixpeer"
 )
 
@@ -72,6 +73,10 @@ type macLeaseRequest struct {
 	TimeoutSec int    `json:"timeout_sec,omitempty"`
 	TTLSec     int    `json:"ttl_sec,omitempty"`
 	ID         string `json:"id,omitempty"`
+	Repo       string `json:"repo,omitempty"`
+	SHA        string `json:"sha,omitempty"`
+	Subdir     string `json:"subdir,omitempty"`
+	DedupeKey  string `json:"dedupe_key,omitempty"`
 }
 
 // macLeaseGrant is the subset of forge-sched/internal/lease.LeaseInfo Manvi
@@ -328,6 +333,12 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 			ttlSec = 1
 		}
 	}
+	var wid workloadid.Identity
+	if root != "" {
+		inspectCtx, inspectCancel := context.WithTimeout(acqCtx, 2*time.Second)
+		wid = workloadid.InspectLocalShell(inspectCtx, root, command)
+		inspectCancel()
+	}
 	req := macLeaseRequest{
 		Op:         "acquire",
 		Class:      macLeaseClass(command),
@@ -337,13 +348,22 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 		Wait:       true,
 		TimeoutSec: timeoutSec,
 		TTLSec:     ttlSec,
+		Repo:       wid.Repo,
+		SHA:        wid.SHA,
+		Subdir:     wid.Subdir,
+		DedupeKey:  wid.DedupeKey,
 	}
 	resp, callErr := macLeaseClient{socket: sock}.do(acqCtx, req)
-	if callErr == nil && !resp.OK && resp.Code == 2 && req.TTLSec > 0 && strings.Contains(resp.Error, "ttl_sec") {
-		// Older forge-sched brokers enable json.RejectUnknownMembers(true) and do not
-		// yet understand ttl_sec; retry once without ttl_sec and skip renew heartbeats.
-		req.TTLSec = 0
-		ttlSec = 0
+	for range 2 {
+		if callErr != nil || resp.OK || resp.Code != 2 {
+			break
+		}
+		if !stripUnknownMacLeaseFields(&req, resp.Error) {
+			break
+		}
+		if req.TTLSec == 0 {
+			ttlSec = 0
+		}
 		resp, callErr = macLeaseClient{socket: sock}.do(acqCtx, req)
 	}
 	if callErr != nil {
@@ -444,6 +464,47 @@ func (r *Registry) acquireMacLease(ctx context.Context, command, defaultPriority
 		release:  releaseFn,
 		acquired: true,
 	}, nil
+}
+
+// stripUnknownMacLeaseFields clears optional extension fields rejected by older
+// forge-sched brokers that decode requests with json.RejectUnknownMembers(true).
+// It reports whether at least one field was cleared so the caller can retry.
+func stripUnknownMacLeaseFields(req *macLeaseRequest, errMsg string) bool {
+	hasIdentity := req.Repo != "" || req.SHA != "" || req.Subdir != "" || req.DedupeKey != ""
+	hasTTL := req.TTLSec > 0
+	if !hasIdentity && !hasTTL {
+		return false
+	}
+
+	changed := false
+	if hasTTL && strings.Contains(errMsg, `"ttl_sec"`) {
+		req.TTLSec = 0
+		changed = true
+	}
+	if hasIdentity && (strings.Contains(errMsg, `"repo"`) ||
+		strings.Contains(errMsg, `"sha"`) ||
+		strings.Contains(errMsg, `"subdir"`) ||
+		strings.Contains(errMsg, `"dedupe_key"`)) {
+		req.Repo = ""
+		req.SHA = ""
+		req.Subdir = ""
+		req.DedupeKey = ""
+		changed = true
+	}
+	if !changed && (strings.Contains(errMsg, "unknown member") || strings.Contains(errMsg, "unknown field")) {
+		if hasIdentity {
+			req.Repo = ""
+			req.SHA = ""
+			req.Subdir = ""
+			req.DedupeKey = ""
+			changed = true
+		}
+		if hasTTL {
+			req.TTLSec = 0
+			changed = true
+		}
+	}
+	return changed
 }
 
 // stripLeaseShimDirsFromPATH removes Waylode/GitPulse lease-shim directories
