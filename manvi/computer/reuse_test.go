@@ -187,7 +187,7 @@ func bankRun(t *testing.T, mutate func(*brokerDesktop)) (RunResult, *brokerDeskt
 	}
 	var mu sync.Mutex
 	var records []Record
-	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 		Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}},
 		OnRecord: func(r Record) error {
 			mu.Lock()
@@ -351,9 +351,9 @@ func TestPerformResolveDeclinesWhatItCannotVouchFor(t *testing.T) {
 func TestKeptCaptureAgeIsMonotonic(t *testing.T) {
 	o := observationFixture(t)
 	d := &brokerDesktop{testDesktop: &testDesktop{observation: o}}
-	opts := RunOptions{Desktop: d, Privacy: PrivacyPolicy{PID: o.Window.PID, WindowID: o.Window.ID}}
+	opts := RunOptions{Desktop: d, Privacy: PrivacyPolicy{PID: o.Surface.PID, WindowID: o.Surface.WindowID}}
 	cmd := workflow.Command{Kind: "observe", ActionID: "run:read", Step: workflow.Step{ID: "read", Kind: "extract", Target: "t", Effect: "read", OutputType: "string"}, Selector: workflow.Selector{Name: "Member ID"}}
-	r := perform(context.Background(), opts, Session{ID: "s", RunID: "run", Epoch: 1, Window: o.Window}, nil, cmd, [32]byte{}, nil)
+	r := perform(context.Background(), opts, Session{ID: "s", RunID: "run", Epoch: 1, Surface: o.Surface}, nil, cmd, [32]byte{}, nil, nil)
 	if r.err != nil || r.retain == nil {
 		t.Fatalf("%+v", r)
 	}
@@ -413,7 +413,7 @@ func TestRunnerNeverReadsTheFrameTakenRightAfterARecoveryClick(t *testing.T) {
 		}
 		return out
 	}
-	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window}}
+	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface}}
 	ctx := safetyContext(t)
 	run, err := StartRun(ctx, opts)
 	if err != nil {
@@ -435,5 +435,111 @@ func TestRunnerNeverReadsTheFrameTakenRightAfterARecoveryClick(t *testing.T) {
 	t.Logf("recovery capability through the runner: %d dispatches, %d native observes, %d resolve calls", acts, observes, resolves)
 	if acts != 2 {
 		t.Fatalf("want the press and the recovery click, got %d dispatches", acts)
+	}
+}
+
+type semanticBrokerDesktop struct {
+	*brokerDesktop
+	modes []ObservationMode
+}
+
+func (d *semanticBrokerDesktop) ObserveMode(ctx context.Context, s Session, mode ObservationMode) (Observation, error) {
+	d.mu2.Lock()
+	d.modes = append(d.modes, mode)
+	d.mu2.Unlock()
+	o, err := d.Observe(ctx, s)
+	if err != nil {
+		return o, err
+	}
+	if mode == ObservationModeSemantic {
+		o.Mode = ObservationModeSemantic
+		o.Screenshot = nil
+	} else {
+		o.Mode = ObservationModeBracketed
+	}
+	return o, nil
+}
+
+func TestSemanticObserveModeAndBracketedGuards(t *testing.T) {
+	// 1. Guardrail: change-effect steps and visual locators force bracketed mode.
+	if got := observeModeForCommand(workflow.Command{Step: workflow.Step{Kind: "press", Effect: "change"}}); got != ObservationModeBracketed {
+		t.Fatalf("change step mode = %q, want bracketed", got)
+	}
+	visualSel := workflow.Selector{Strategies: []workflow.Selector{{Visual: &workflow.VisualAnchor{}}}}
+	if got := observeModeForCommand(workflow.Command{Step: workflow.Step{Kind: "press", Effect: "read"}, Selector: visualSel}); got != ObservationModeBracketed {
+		t.Fatalf("visual step mode = %q, want bracketed", got)
+	}
+	if got := observeModeForCommand(workflow.Command{Step: workflow.Step{Kind: "extract", Effect: "read"}}); got != ObservationModeSemantic {
+		t.Fatalf("semantic read step mode = %q, want semantic", got)
+	}
+	if got := observeModeForCommand(workflow.Command{DelayMillis: 200, Step: workflow.Step{Kind: "extract", Effect: "read"}}); got != ObservationModeBracketed {
+		t.Fatalf("retry mode = %q, want bracketed", got)
+	}
+	// Approval refuses semantic observation for visual selector.
+	var wr workResult
+	semRaw := Observation{ID: "sem-1", Epoch: 1, Mode: ObservationModeSemantic, Complete: true, Surface: OSWindowSurface(Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}})}
+	if _, err := wr.approval(semRaw, PrivacyPolicy{PID: 1, WindowID: 2}, visualSel); err == nil {
+		t.Fatal("visual selector approval accepted semantic observation")
+	}
+	if _, err := reviewHumanAction(Control{Epoch: 1, Action: Action{ActionID: "a", ObservationID: "sem-1", TargetID: "n"}}, &semRaw, [32]byte{}); err == nil || !strings.Contains(err.Error(), "refresh first") {
+		t.Fatalf("human action on a frame without pixels: %v", err)
+	}
+
+	// 2. Full bank balance run with ModeObserver. The frame taken right after each
+	// action still shows the previous member's balance, so the wait must look
+	// again; the branch and the extract may then use what it saw.
+	o := observationFixture(t)
+	status, balance, member := "Member found", "$1,250.00", ""
+	o.Nodes = []Node{
+		{ID: "member", Role: "text_field", Name: "Member ID", Value: &member, Enabled: true, Editable: true, Actions: []string{"set_value"}, Bounds: &Bounds{10, 10, 40, 20}},
+		{ID: "search", Role: "button", Name: "Search", Enabled: true, Actions: []string{"press"}},
+		{ID: "status", Role: "text_field", Name: "Status", Value: &status, Enabled: true},
+		{ID: "balance", Role: "text_field", Name: "Balance", Value: &balance, Enabled: true},
+	}
+	p, err := workflow.Compile([]byte(bankBalanceJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &semanticBrokerDesktop{brokerDesktop: &brokerDesktop{testDesktop: &testDesktop{observation: o}}}
+	d.script = func(nodes []Node, acts int, first bool) []Node {
+		out := append([]Node(nil), nodes...)
+		for i := range out {
+			if acts > 0 && first && out[i].Name == "Balance" {
+				stale := "$999.00"
+				out[i].Value = &stale
+			}
+		}
+		return out
+	}
+	opts := RunOptions{
+		Program: p,
+		Desktop: d,
+		Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
+		Inputs:  map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}},
+	}
+	ctx := safetyContext(t)
+	run, err := StartRun(ctx, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := run.Wait(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.State.Phase != workflow.Completed || result.State.Outputs["balance"].Integer != 125000 {
+		t.Fatalf("unexpected run result: phase=%s balance=%+v", result.State.Phase, result.State.Outputs["balance"])
+	}
+	d.mu2.Lock()
+	observes := d.observes
+	modes := append([]ObservationMode(nil), d.modes...)
+	d.mu2.Unlock()
+	// Two steps act (observe and observe_after each) and the wait observes.
+	if observes != 5 {
+		t.Fatalf("expected 5 semantic observes, got %d (modes=%v)", observes, modes)
+	}
+	for i, m := range modes {
+		if m != ObservationModeSemantic {
+			t.Fatalf("observe %d requested %q, want semantic", i, m)
+		}
 	}
 }

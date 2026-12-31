@@ -9,16 +9,31 @@ import (
 	"fmt"
 )
 
+// ScriptPolicyOverlay optionally narrows script execution rules in a tenant
+// overlay. Hosts enforce that every listed binary, pattern, root, env key, and
+// browser origin is a subset of the reviewed PolicyDocument.ScriptPolicy.
+type ScriptPolicyOverlay struct {
+	AllowedBinaries       []string `json:"allowed_binaries,omitempty"`
+	AllowedArgvPatterns   []string `json:"allowed_argv_patterns,omitempty"`
+	AllowedRoots          []string `json:"allowed_roots,omitempty"`
+	AllowedEnvKeys        []string `json:"allowed_env_keys,omitempty"`
+	AllowedBrowserOrigins []string `json:"allowed_browser_origins,omitempty"`
+	MaxOutputBytes        int      `json:"max_output_bytes,omitempty"`
+	TimeoutSeconds        int      `json:"timeout_seconds,omitempty"`
+}
+
 // Overlay is a compile-time tenant patch over a base capability. It may replace
-// target ladders and optionally narrow limits — never widen budgets or invent
-// new target keys. Digest of CompileWithOverlay is sha256(base ‖ overlay).
+// target ladders and optionally narrow limits or script policy — never widen
+// budgets, script allowlists, or invent new target keys. Digest of
+// CompileWithOverlay is sha256(base ‖ overlay).
 type Overlay struct {
-	SchemaVersion int                 `json:"schema_version"`
-	CapabilityID  string              `json:"capability_id"`
-	Revision      string              `json:"revision"`
-	Tenant        string              `json:"tenant"`
-	Targets       map[string]Selector `json:"targets,omitempty"`
-	Limits        *Limits             `json:"limits,omitempty"`
+	SchemaVersion int                  `json:"schema_version"`
+	CapabilityID  string               `json:"capability_id"`
+	Revision      string               `json:"revision"`
+	Tenant        string               `json:"tenant"`
+	Targets       map[string]Selector  `json:"targets,omitempty"`
+	Limits        *Limits              `json:"limits,omitempty"`
+	ScriptPolicy  *ScriptPolicyOverlay `json:"script_policy,omitempty"`
 }
 
 // DecodeOverlay strictly decodes and validates overlay identity/shape.
@@ -40,7 +55,7 @@ func (o Overlay) validate() error {
 	if !namePattern.MatchString(o.CapabilityID) || o.Revision == "" || o.Tenant == "" {
 		return errors.New("overlay requires capability_id, revision, and tenant")
 	}
-	if len(o.Targets) == 0 && o.Limits == nil {
+	if len(o.Targets) == 0 && o.Limits == nil && o.ScriptPolicy == nil {
 		return errors.New("overlay must replace targets or narrow limits")
 	}
 	if len(o.Targets) > 128 {
@@ -88,7 +103,13 @@ func ApplyOverlay(base Capability, o Overlay) (Capability, error) {
 	}
 	out := base
 	out.Parameters = append([]Parameter(nil), base.Parameters...)
-	out.Steps = append([]Step(nil), base.Steps...)
+	out.Steps = cloneSteps(base.Steps)
+	if len(base.Tiers) > 0 {
+		out.Tiers = make([]ExecutionTier, len(base.Tiers))
+		for i, t := range base.Tiers {
+			out.Tiers[i] = t.Clone()
+		}
+	}
 	out.Outputs = append([]OutputDecl(nil), base.Outputs...)
 	out.Outcomes = make([]OutcomeDef, len(base.Outcomes))
 	for i, oc := range base.Outcomes {
@@ -101,10 +122,19 @@ func ApplyOverlay(base Capability, o Overlay) (Capability, error) {
 		out.Targets[k] = v.Clone()
 	}
 	for k, replacement := range o.Targets {
-		if _, ok := out.Targets[k]; !ok {
+		_, known := out.Targets[k]
+		if known {
+			out.Targets[k] = replacement.Clone()
+		}
+		for i := range out.Tiers {
+			if _, ok := out.Tiers[i].Targets[k]; ok {
+				out.Tiers[i].Targets[k] = replacement.Clone()
+				known = true
+			}
+		}
+		if !known {
 			return Capability{}, fmt.Errorf("overlay references unknown target %q", k)
 		}
-		out.Targets[k] = replacement.Clone()
 	}
 	if o.Limits != nil {
 		narrowed, err := narrowLimits(base.Limits, *o.Limits)
@@ -112,8 +142,26 @@ func ApplyOverlay(base Capability, o Overlay) (Capability, error) {
 			return Capability{}, err
 		}
 		out.Limits = narrowed
+		// A tier with limits of its own does not run under the capability's.
+		for i := range out.Tiers {
+			if l := out.Tiers[i].Limits; l != nil {
+				*l = capLimits(*l, narrowed)
+			}
+		}
 	}
 	return out, nil
+}
+
+// capLimits is l with nothing above most.
+func capLimits(l, most Limits) Limits {
+	l.MaxActions = min(l.MaxActions, most.MaxActions)
+	l.ActiveSeconds = min(l.ActiveSeconds, most.ActiveSeconds)
+	l.ObservationAttempts = min(l.ObservationAttempts, most.ObservationAttempts)
+	l.InterventionSeconds = min(l.InterventionSeconds, most.InterventionSeconds)
+	if effectiveApprovalRetries(l) > effectiveApprovalRetries(most) {
+		l.MaxApprovalRetries = most.MaxApprovalRetries
+	}
+	return l
 }
 
 func narrowLimits(base, over Limits) (Limits, error) {

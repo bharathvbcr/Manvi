@@ -1,33 +1,49 @@
-//! Linux execution is explicitly X11 + AT-SPI; Wayland sessions fail closed.
+//! Linux execution uses X11 + AT-SPI with a bounded X11 external-input guard,
+//! and session-type detection. Wayland is refused (see `wayland`).
+use crate::{
+    input_guard::{self, Interference, X11InputGuard},
+    overlay::GUIDE_OVERLAY_ATOM,
+    portal::{PortalAvailability, probe_portal},
+    pw::pipewire_available,
+    session::SessionKind,
+    wayland,
+};
 use atspi::{
-    AccessibilityConnection, CoordType, Interface, ObjectRefOwned, Role, State,
+    AccessibilityConnection, CoordType, Interface, ObjectRefOwned, Role, State, StateSet,
     proxy::{
         accessible::ObjectRefExt, action::ActionProxy, component::ComponentProxy,
-        editable_text::EditableTextProxy, text::TextProxy,
+        editable_text::EditableTextProxy, text::TextProxy, value::ValueProxy,
     },
     zbus::{self, proxy::CacheProperties},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
-    Action, ActionKind, Attach, Bounds, Delivery, DesktopError, MAX_DEPTH, MAX_IMAGE_PIXELS,
-    MAX_NODES, MAX_TEXT_BYTES, Node, OBSERVE_SETTLE_MS, Observation, Receipt, ResolvedTarget,
-    Result, Screenshot, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, err,
-    now_ms, revalidate_visual, same_target, state_difference, state_fingerprint, validate_state,
+    ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
+    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle,
+    READBACK_WINDOW_MS, Receipt, ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode,
+    TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, check_chord_scope,
+    check_unobscured, chord_key, chord_recipient, elapsed_ms, encode_screenshot, err, now_ms,
+    observe_requested, read_back, revalidate_visual, same_target, settle_attach, validate_state,
 };
-use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
-use std::{collections::HashSet, io::Cursor, time::Duration};
+use std::{
+    collections::HashSet,
+    future::Future,
+    time::{Duration, Instant},
+};
 use x11rb::{
     connection::Connection,
     protocol::{
         xproto::{
-            AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, ImageFormat as XImageFormat,
-            ImageOrder, MapState, WindowClass,
+            AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, GetKeyboardMappingReply,
+            GetModifierMappingReply, ImageFormat as XImageFormat, ImageOrder, MapState,
+            WindowClass,
         },
         xtest::ConnectionExt as XTestExt,
     },
     rust_connection::RustConnection,
 };
+
+const WORKER_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn native(e: impl std::fmt::Display) -> DesktopError {
     err("native_api", e.to_string())
@@ -47,18 +63,34 @@ fn process_identity(pid: u32) -> Result<String> {
 struct Display {
     connection: RustConnection,
     root: u32,
+    input_guard: X11InputGuard,
+    mode: SessionMode,
 }
 impl Display {
-    fn new() -> Result<Self> {
-        if std::env::var("XDG_SESSION_TYPE").is_ok_and(|v| v == "wayland") {
-            return Err(err(
-                "unsupported_session",
-                "Linux backend requires an X11 desktop session",
-            ));
+    fn new(mode: SessionMode) -> Result<Self> {
+        if SessionKind::detect() == SessionKind::Wayland {
+            return Err(wayland::refuse());
         }
         let (connection, screen) = x11rb::connect(None).map_err(native)?;
         let root = connection.setup().roots[screen].root;
-        Ok(Self { connection, root })
+        let input_guard = X11InputGuard::new(&connection)?;
+        Ok(Self {
+            connection,
+            root,
+            input_guard,
+            mode,
+        })
+    }
+    fn snapshot_input(&self) -> Result<InputStamp> {
+        self.input_guard.snapshot(&self.connection, self.root)
+    }
+    fn check_input(&self, expected: &InputStamp) -> Result<()> {
+        self.input_guard
+            .check(&self.connection, self.root, expected)
+    }
+    fn check_semantic_input(&self, expected: &InputStamp) -> Result<Interference> {
+        self.input_guard
+            .check_semantic(&self.connection, self.root, expected)
     }
     fn atom(&self, name: &str) -> Result<u32> {
         Ok(self
@@ -192,6 +224,10 @@ impl Display {
         }
         Ok(count)
     }
+    /// Whether `id` is the highlight of a guide session.
+    fn is_guide_overlay(&self, id: u32) -> Result<bool> {
+        Ok(self.cardinal(id, GUIDE_OVERLAY_ATOM)?.first() == Some(&1))
+    }
     fn unobscured(&self, window: &Window) -> Result<()> {
         let mut top = u32::try_from(window.window_id).map_err(native)?;
         for _ in 0..64 {
@@ -222,6 +258,7 @@ impl Display {
                 "Cannot establish window stacking order",
             )
         })?;
+        let mut above = Vec::new();
         for id in &children[position + 1..] {
             let attrs = self
                 .connection
@@ -230,6 +267,12 @@ impl Display {
                 .reply()
                 .map_err(native)?;
             if attrs.map_state != MapState::VIEWABLE || attrs.class == WindowClass::INPUT_ONLY {
+                continue;
+            }
+            // Its own highlight is meant to be over the window of a guide
+            // session. Every other mode treats it like any window above: it
+            // would be part of the captured pixels.
+            if self.mode == SessionMode::Guide && self.is_guide_overlay(*id)? {
                 continue;
             }
             let geometry = self
@@ -244,24 +287,16 @@ impl Display {
                 width: f64::from(geometry.width),
                 height: f64::from(geometry.height),
             };
-            let a = window.bounds;
-            if a.x < b.x + b.width
-                && b.x < a.x + a.width
-                && a.y < b.y + b.height
-                && b.y < a.y + a.height
-            {
-                #[cfg(test)]
+            #[cfg(test)]
+            if window.bounds.overlaps(b) {
                 eprintln!(
                     "occlusion_diagnostic={}",
                     json!({"attached_window":window.window_id,"attached_frame":top,"above_window":id,"above_bounds":b,"above_attributes":format!("{attrs:?}"),"above_pid":self.cardinal(*id,"_NET_WM_PID").ok(),"screen":self.connection.setup().roots.iter().map(|root| (root.width_in_pixels,root.height_in_pixels)).collect::<Vec<_>>()})
                 );
-                return Err(err(
-                    "window_occluded",
-                    "X11 cannot prove a clean window capture while another window overlaps it",
-                ));
             }
+            above.push(b);
         }
-        Ok(())
+        check_unobscured(window.bounds, above)
     }
     fn capture(&self, window: &Window) -> Result<Screenshot> {
         self.unobscured(window)?;
@@ -333,21 +368,7 @@ impl Display {
             }
         }
         self.unobscured(window)?;
-        let image = RgbaImage::from_raw(u32::from(width), u32::from(height), pixels)
-            .ok_or_else(|| err("image_encoding", "Invalid pixel buffer"))?;
-        let mut encoded = Cursor::new(Vec::new());
-        DynamicImage::ImageRgba8(image)
-            .write_to(&mut encoded, ImageFormat::Png)
-            .map_err(native)?;
-        if encoded.get_ref().len() > 12 * 1024 * 1024 {
-            return Err(err("image_limit", "Encoded screenshot exceeds byte limit"));
-        }
-        Ok(Screenshot {
-            mime_type: "image/png".into(),
-            base64: STANDARD.encode(encoded.into_inner()),
-            width: u32::from(width),
-            height: u32::from(height),
-        })
+        encode_screenshot(u32::from(width), u32::from(height), pixels)
     }
     fn exact_pointer_recipient(&self, window: &Window, x: i16, y: i16) -> Result<()> {
         let target = u32::try_from(window.window_id).map_err(native)?;
@@ -470,6 +491,7 @@ macro_rules! proxy_builder {
 proxy_builder!(component, ComponentProxy);
 proxy_builder!(action_proxy, ActionProxy);
 proxy_builder!(text_proxy, TextProxy);
+proxy_builder!(value_proxy, ValueProxy);
 proxy_builder!(editable_proxy, EditableTextProxy);
 async fn extents(connection: &AccessibilityConnection, object: &ObjectRefOwned) -> Result<Bounds> {
     let (x, y, w, h) = component(connection, object)
@@ -604,20 +626,90 @@ async fn root(
     }
     Ok(candidates.remove(0))
 }
-async fn describe(
+/// Awaits both on this task, so their D-Bus calls are in flight together.
+async fn join2<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output, F2::Output) {
+    let mut f1 = Box::pin(f1);
+    let mut f2 = Box::pin(f2);
+    let mut o1 = None;
+    let mut o2 = None;
+    std::future::poll_fn(|cx: &mut std::task::Context<'_>| {
+        if o1.is_none()
+            && let std::task::Poll::Ready(v) = std::pin::Pin::as_mut(&mut f1).poll(cx)
+        {
+            o1 = Some(v);
+        }
+        if o2.is_none()
+            && let std::task::Poll::Ready(v) = std::pin::Pin::as_mut(&mut f2).poll(cx)
+        {
+            o2 = Some(v);
+        }
+        if o1.is_some() && o2.is_some() {
+            std::task::Poll::Ready((o1.take().unwrap(), o2.take().unwrap()))
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Polls three futures concurrently so optional AT-SPI interface fetches
+/// (`Action`, `Text`, `Component`) pipeline over the same D-Bus socket.
+async fn join3<F1: Future, F2: Future, F3: Future>(
+    f1: F1,
+    f2: F2,
+    f3: F3,
+) -> (F1::Output, F2::Output, F3::Output) {
+    let ((a, b), c) = join2(join2(f1, f2), f3).await;
+    (a, b, c)
+}
+/// `on`, `off` or `mixed` for a control that has such a state. Toolkits report a
+/// toggle button that is down as checked, pressed or both.
+fn toggle_state(role: Role, state: StateSet) -> Option<String> {
+    let down = match role {
+        Role::CheckBox | Role::RadioButton | Role::CheckMenuItem | Role::RadioMenuItem => {
+            state.contains(State::Checked)
+        }
+        Role::ToggleButton => state.contains(State::Checked) || state.contains(State::Pressed),
+        _ => return None,
+    };
+    let name = if state.contains(State::Indeterminate) {
+        "mixed"
+    } else if down {
+        "on"
+    } else {
+        "off"
+    };
+    Some(name.into())
+}
+
+/// One node and the children to walk next. The calls are pipelined on one
+/// connection: each is a D-Bus round trip, and a walk makes several per node.
+async fn describe_with_children(
     connection: &AccessibilityConnection,
     object: &ObjectRefOwned,
     path: Vec<u32>,
     id: String,
     parent: Option<String>,
-) -> Result<Node> {
+) -> Result<(Node, Vec<ObjectRefOwned>)> {
     let proxy = object
         .as_accessible_proxy(connection.connection())
         .await
         .map_err(native)?;
-    let role = proxy.get_role().await.map_err(native)?;
-    let state = proxy.get_state().await.map_err(native)?;
-    let interfaces = proxy.get_interfaces().await.map_err(native)?;
+    // Pipeline all six core Accessible calls concurrently on the same proxy.
+    let ((role, state, interfaces), (raw_name, raw_id, children)) = join2(
+        join3(proxy.get_role(), proxy.get_state(), proxy.get_interfaces()),
+        join3(proxy.name(), proxy.accessible_id(), proxy.get_children()),
+    )
+    .await;
+    let role = role.map_err(native)?;
+    let state = state.map_err(native)?;
+    let interfaces = interfaces.map_err(native)?;
+    let name = bounded_text(raw_name.map_err(native)?)?;
+    let identifier = bounded_text(raw_id.map_err(native)?)?;
+    let children = children.map_err(native)?;
+    if children.len() > MAX_NODES {
+        return Err(err("node_limit", "Child array exceeds limit"));
+    }
     let role_name = match role {
         Role::Button => "button",
         Role::Entry | Role::Text | Role::PasswordText => "text_field",
@@ -625,70 +717,99 @@ async fn describe(
         Role::Label => "text",
         Role::CheckBox => "checkbox",
         Role::RadioButton => "radio",
+        Role::ToggleButton => "toggle",
         Role::ComboBox => "combo_box",
         Role::ScrollPane => "scroll_area",
         Role::Table => "table",
         Role::TableRow => "row",
+        Role::PopupMenu => "popup_menu",
+        Role::MenuBar => "menu_bar",
+        Role::Menu => "menu",
+        Role::MenuItem | Role::CheckMenuItem | Role::RadioMenuItem => "menu_item",
+        Role::PageTab => "tab",
+        Role::PageTabList => "tab_list",
         _ => "group",
     };
-    let name = bounded_text(proxy.name().await.map_err(native)?)?;
-    let identifier = bounded_text(proxy.accessible_id().await.map_err(native)?)?;
     // AccessKit currently exposes Editable + Text without EditableText. Such
     // controls require the separately fenced physical keyboard path below.
     let editable = state.contains(State::Editable)
         && (interfaces.contains(Interface::EditableText) || interfaces.contains(Interface::Text));
-    let mut actions = Vec::new();
-    if interfaces.contains(Interface::Action) {
-        let advertised = action_proxy(connection, object)
-            .await?
-            .get_actions()
-            .await
-            .map_err(native)?;
-        if advertised
-            .iter()
-            .any(|a| ["click", "press", "activate"].contains(&a.name.as_str()))
-        {
-            actions.push("press".into());
-        }
-    }
-    if editable {
-        actions.extend(["set_value".into(), "type_text".into()]);
-    }
-    let value = if interfaces.contains(Interface::Text) && role != Role::PasswordText {
-        let text = text_proxy(connection, object).await?;
-        let count = text.character_count().await.map_err(native)?;
-        if count > MAX_TEXT_BYTES as i32 {
-            return Err(err("attribute_limit", "Text exceeds character limit"));
-        }
-        Some(bounded_text(
-            text.get_text(0, count).await.map_err(native)?,
-        )?)
-    } else {
-        None
-    };
-    let bounds = if interfaces.contains(Interface::Component) {
-        Some(extents(connection, object).await?)
-    } else {
-        None
-    };
-    Ok(Node {
+
+    let read_value = interfaces.contains(Interface::Text) && role != Role::PasswordText;
+    let has_action = interfaces.contains(Interface::Action);
+    let has_component = interfaces.contains(Interface::Component);
+
+    // Pipeline optional interface fetches concurrently; never invoke TextProxy
+    // when Role::PasswordText is set.
+    let (actions_res, value_res, bounds_res) = join3(
+        async {
+            let mut actions = Vec::new();
+            if has_action {
+                let advertised = action_proxy(connection, object)
+                    .await?
+                    .get_actions()
+                    .await
+                    .map_err(native)?;
+                if advertised
+                    .iter()
+                    .any(|a| ["click", "press", "activate"].contains(&a.name.as_str()))
+                {
+                    actions.push("press".into());
+                }
+            }
+            if editable {
+                actions.extend(["set_value".into(), "type_text".into()]);
+            }
+            Ok::<Vec<String>, DesktopError>(actions)
+        },
+        async {
+            if read_value {
+                let text = text_proxy(connection, object).await?;
+                let count = text.character_count().await.map_err(native)?;
+                if count > MAX_TEXT_BYTES as i32 {
+                    return Err(err("attribute_limit", "Text exceeds character limit"));
+                }
+                Ok::<Option<String>, DesktopError>(Some(bounded_text(
+                    text.get_text(0, count).await.map_err(native)?,
+                )?))
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if has_component {
+                Ok::<Option<Bounds>, DesktopError>(Some(extents(connection, object).await?))
+            } else {
+                Ok(None)
+            }
+        },
+    )
+    .await;
+
+    let node = Node {
         id,
         role: role_name.into(),
         name,
-        value,
+        value: value_res?,
         identifier: if identifier.is_empty() {
             None
         } else {
             Some(identifier)
         },
         parent,
-        bounds,
+        bounds: bounds_res?,
         enabled: state.contains(State::Enabled) && state.contains(State::Sensitive),
         editable,
-        actions,
-        native_path: path,
-    })
+        actions: actions_res?,
+        handle: NodeHandle::os_path(path),
+        password: role == Role::PasswordText,
+        source: None,
+        toggle_state: toggle_state(role, state),
+        focused: state.contains(State::Focused),
+    };
+    Ok((node, children))
 }
+
 async fn tree(
     display: &Display,
     connection: &AccessibilityConnection,
@@ -716,15 +837,9 @@ async fn tree(
             ));
         }
         let id = format!("n{}", nodes.len());
-        nodes.push(describe(connection, &object, path.clone(), id.clone(), parent).await?);
-        let proxy = object
-            .as_accessible_proxy(connection.connection())
-            .await
-            .map_err(native)?;
-        let children = proxy.get_children().await.map_err(native)?;
-        if children.len() > MAX_NODES {
-            return Err(err("node_limit", "Child array exceeds limit"));
-        }
+        let (node, children) =
+            describe_with_children(connection, &object, path.clone(), id.clone(), parent).await?;
+        nodes.push(node);
         for (index, child) in children.into_iter().enumerate().rev() {
             let mut next = path.clone();
             next.push(index as u32);
@@ -734,6 +849,99 @@ async fn tree(
     }
     Ok((nodes, objects, complete))
 }
+fn keyboard_unavailable() -> DesktopError {
+    err(
+        "foreground_mismatch",
+        "A background session needs AT-SPI EditableText and cannot use the keyboard",
+    )
+}
+
+/// The new value of a scroll bar after `lines` of the wheel; up is positive.
+fn scrolled(current: f64, min: f64, max: f64, step: f64, lines: i32) -> Result<f64> {
+    if ![current, min, max].into_iter().all(f64::is_finite) || max <= min {
+        return Err(err(
+            "foreground_mismatch",
+            "The scroll bar reports no usable range",
+        ));
+    }
+    let step = if step.is_finite() && step > 0.0 {
+        step
+    } else {
+        (max - min) * 0.05
+    };
+    Ok((current - step * f64::from(lines)).clamp(min, max))
+}
+
+/// Moves the vertical scroll bar that is the target or one of its children. Any
+/// other control with a value, such as a slider, would change what it means.
+async fn scroll_in_background(
+    connection: &AccessibilityConnection,
+    object: &ObjectRefOwned,
+    lines: i32,
+) -> Result<()> {
+    let proxy = object
+        .as_accessible_proxy(connection.connection())
+        .await
+        .map_err(native)?;
+    let mut candidates = vec![object.clone()];
+    candidates.extend(
+        proxy
+            .get_children()
+            .await
+            .map_err(native)?
+            .into_iter()
+            .take(64),
+    );
+    for candidate in &candidates {
+        let bar = candidate
+            .as_accessible_proxy(connection.connection())
+            .await
+            .map_err(native)?;
+        if bar.get_role().await.map_err(native)? != Role::ScrollBar
+            || !bar
+                .get_state()
+                .await
+                .map_err(native)?
+                .contains(State::Vertical)
+            || !bar
+                .get_interfaces()
+                .await
+                .map_err(native)?
+                .contains(Interface::Value)
+        {
+            continue;
+        }
+        let value = value_proxy(connection, candidate).await?;
+        let next = scrolled(
+            value.current_value().await.map_err(native)?,
+            value.minimum_value().await.map_err(native)?,
+            value.maximum_value().await.map_err(native)?,
+            value.minimum_increment().await.unwrap_or(0.0),
+            lines,
+        )?;
+        return value
+            .set_current_value(next)
+            .await
+            .map_err(|e| native(e).uncertain());
+    }
+    Err(err(
+        "foreground_mismatch",
+        "A background scroll needs an accessible vertical scroll bar",
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn a_background_scroll_moves_like_the_wheel_and_stays_in_range() {
+    // Down is negative, and moves the bar towards its maximum.
+    assert_eq!(scrolled(10.0, 0.0, 100.0, 3.0, -2).unwrap(), 16.0);
+    assert_eq!(scrolled(10.0, 0.0, 100.0, 3.0, 20).unwrap(), 0.0);
+    assert_eq!(scrolled(50.0, 0.0, 100.0, 0.0, -1).unwrap(), 55.0);
+    assert!(scrolled(0.0, 0.0, 0.0, 1.0, -1).is_err());
+    assert!(scrolled(0.0, 0.0, f64::NAN, 1.0, -1).is_err());
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn act(
     display: &Display,
     connection: &AccessibilityConnection,
@@ -742,8 +950,18 @@ async fn act(
     action: &Action,
     expected_state: &str,
     expected_nodes: &[Node],
+    expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
+    let mut pointer_motion =
+        display.check_semantic_input(expected_input)? == Interference::PointerMotion;
     action.validate()?;
+    if matches!(action.kind, ActionKind::KeyChord) {
+        check_chord_scope(
+            action.modifiers.as_deref().unwrap_or_default(),
+            chord_key(action.key.as_deref())?,
+        )?;
+    }
     let fresh = display.window(u32::try_from(window.window_id).map_err(native)?)?;
     if fresh.process_identity != window.process_identity || !fresh.bounds.near(window.bounds, 1.0) {
         return Err(err("window_changed", "Window changed; observe again"));
@@ -758,13 +976,19 @@ async fn act(
     validate_state(expected_nodes, &nodes, expected_state)?;
     let index = nodes
         .iter()
-        .position(|n| n.native_path == node.native_path)
-        .ok_or_else(|| err("target_missing", "Target path disappeared"))?;
+        .position(|n| n.handle == node.handle)
+        .ok_or_else(|| err("target_missing", "Target handle disappeared"))?;
     if !same_target(node, &nodes[index]) {
         return Err(err("target_changed", "Target identity or geometry changed"));
     }
     let object = &objects[index];
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action));
+    }
+    let background = mode == SessionMode::Background;
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
+    let mut used_xtest = false;
     match action.kind {
         ActionKind::Press => {
             let proxy = action_proxy(connection, object).await?;
@@ -781,6 +1005,8 @@ async fn act(
                     "Target requires one exact activation action",
                 ));
             }
+            pointer_motion |=
+                display.check_semantic_input(expected_input)? == Interference::PointerMotion;
             if !proxy
                 .do_action(indices[0] as i32)
                 .await
@@ -800,20 +1026,38 @@ async fn act(
                 .get_interfaces()
                 .await
                 .map_err(native)?;
-            if !interfaces.contains(Interface::EditableText) {
-                keyboard_text(display, connection, &fresh, object, node, action).await?;
-            } else if !editable_proxy(connection, object)
-                .await?
-                .set_text_contents(
-                    action
-                        .text
-                        .as_deref()
-                        .ok_or_else(|| err("invalid_action", "Text required"))?,
+            if interfaces.contains(Interface::EditableText) {
+                pointer_motion |=
+                    display.check_semantic_input(expected_input)? == Interference::PointerMotion;
+                if !editable_proxy(connection, object)
+                    .await?
+                    .set_text_contents(
+                        action
+                            .text
+                            .as_deref()
+                            .ok_or_else(|| err("invalid_action", "Text required"))?,
+                    )
+                    .await
+                    .map_err(|e| native(e).uncertain())?
+                {
+                    return Err(
+                        err("action_failed", "AT-SPI rejected text replacement").uncertain()
+                    );
+                }
+            } else if background {
+                return Err(keyboard_unavailable());
+            } else {
+                keyboard_text(
+                    display,
+                    connection,
+                    &fresh,
+                    object,
+                    node,
+                    action,
+                    expected_input,
                 )
-                .await
-                .map_err(|e| native(e).uncertain())?
-            {
-                return Err(err("action_failed", "AT-SPI rejected text replacement").uncertain());
+                .await?;
+                used_xtest = true;
             }
         }
         ActionKind::TypeText => {
@@ -824,11 +1068,12 @@ async fn act(
                 .as_accessible_proxy(connection.connection())
                 .await
                 .map_err(native)?;
-            if !proxy
-                .get_state()
-                .await
-                .map_err(native)?
-                .contains(State::Focused)
+            if !background
+                && !proxy
+                    .get_state()
+                    .await
+                    .map_err(native)?
+                    .contains(State::Focused)
             {
                 return Err(err(
                     "focus_required",
@@ -839,24 +1084,58 @@ async fn act(
                 .text
                 .as_deref()
                 .ok_or_else(|| err("invalid_action", "Text required"))?;
-            let caret = text_proxy(connection, object)
-                .await?
-                .caret_offset()
-                .await
-                .map_err(native)?;
+            let content = text_proxy(connection, object).await?;
+            // Without the focus there is no caret to speak of: append.
+            let caret = if background {
+                content.character_count().await
+            } else {
+                content.caret_offset().await
+            }
+            .map_err(native)?;
             let interfaces = proxy.get_interfaces().await.map_err(native)?;
-            if !interfaces.contains(Interface::EditableText) {
-                keyboard_text(display, connection, &fresh, object, node, action).await?;
-            } else if !editable_proxy(connection, object)
-                .await?
-                .insert_text(caret, text, text.chars().count() as i32)
-                .await
-                .map_err(|e| native(e).uncertain())?
-            {
-                return Err(err("action_failed", "AT-SPI rejected text insertion").uncertain());
+            if interfaces.contains(Interface::EditableText) {
+                pointer_motion |=
+                    display.check_semantic_input(expected_input)? == Interference::PointerMotion;
+                if !editable_proxy(connection, object)
+                    .await?
+                    .insert_text(caret, text, text.chars().count() as i32)
+                    .await
+                    .map_err(|e| native(e).uncertain())?
+                {
+                    return Err(err("action_failed", "AT-SPI rejected text insertion").uncertain());
+                }
+            } else if background {
+                return Err(keyboard_unavailable());
+            } else {
+                keyboard_text(
+                    display,
+                    connection,
+                    &fresh,
+                    object,
+                    node,
+                    action,
+                    expected_input,
+                )
+                .await?;
+                used_xtest = true;
             }
         }
+        ActionKind::Click | ActionKind::Scroll if background => {
+            let Some(lines) = action
+                .scroll_y
+                .filter(|_| matches!(action.kind, ActionKind::Scroll))
+            else {
+                return Err(err(
+                    "foreground_mismatch",
+                    "A background session cannot use the pointer",
+                ));
+            };
+            pointer_motion |=
+                display.check_semantic_input(expected_input)? == Interference::PointerMotion;
+            scroll_in_background(connection, object, lines).await?;
+        }
         ActionKind::Click | ActionKind::Scroll => {
+            display.check_input(expected_input)?;
             let b = node
                 .bounds
                 .ok_or_else(|| err("geometry_unavailable", "Target has no bounds"))?;
@@ -874,18 +1153,234 @@ async fn act(
                     "Cannot establish that the exact target receives pointer input",
                 ));
             }
+            display.check_input(expected_input)?;
             display.pointer(&fresh, b, action, || Ok(()))?;
+            used_xtest = true;
+        }
+        ActionKind::RunCommand | ActionKind::RunScript | ActionKind::EvalBrowserScript => {
+            return Err(err("invalid_action", "Scripts run in the sandbox only"));
+        }
+        ActionKind::KeyChord if background => return Err(keyboard_unavailable()),
+        ActionKind::KeyChord => {
+            keyboard_chord(
+                display,
+                connection,
+                &fresh,
+                object,
+                &nodes[index],
+                action,
+                expected_input,
+            )
+            .await?;
+            used_xtest = true;
+        }
+        ActionKind::DomQuery
+        | ActionKind::DomWrite
+        | ActionKind::DomReadback
+        | ActionKind::DomFrameState => {
+            return Err(err(
+                "unsupported_action",
+                "DOM actions require a browser DOM adapter",
+            ));
         }
     }
+    let post_stamp = if used_xtest {
+        // The input is already delivered: a baseline that cannot be read must
+        // not be reported as an action that was never sent.
+        Some(display.snapshot_input().map_err(DesktopError::uncertain)?)
+    } else {
+        None
+    };
     Ok(Receipt {
         action_id: action.action_id.clone(),
         delivery: Delivery::Sent,
         dispatched_at_ms,
         verified: false,
-        // No hardware admission guard on this platform; nothing is observed.
-        pointer_motion: false,
+        pointer_motion,
+        input_stamp: post_stamp,
+        script_result: None,
+        timings: ReceiptTimings::dispatched(dispatch_started),
+        readback: None,
     })
 }
+/// The keyboard as it was when the strokes were planned.
+struct KeyboardMap {
+    first: u8,
+    count: u8,
+    mapping: GetKeyboardMappingReply,
+    modifiers: GetModifierMappingReply,
+}
+
+impl KeyboardMap {
+    fn read(display: &Display) -> Result<Self> {
+        let first = display.connection.setup().min_keycode;
+        let count = display
+            .connection
+            .setup()
+            .max_keycode
+            .checked_sub(first)
+            .and_then(|n| n.checked_add(1))
+            .ok_or_else(|| err("keyboard_mapping_unavailable", "Invalid X11 keycode range"))?;
+        Ok(Self {
+            first,
+            count,
+            mapping: display
+                .connection
+                .get_keyboard_mapping(first, count)
+                .map_err(native)?
+                .reply()
+                .map_err(native)?,
+            modifiers: display
+                .connection
+                .get_modifier_mapping()
+                .map_err(native)?
+                .reply()
+                .map_err(native)?,
+        })
+    }
+
+    /// Whether the next stroke reaches exactly this window and means what was
+    /// planned: nothing else is held and the keyboard is still mapped the same.
+    fn check_ready(&self, display: &Display, window: &Window) -> Result<()> {
+        let current = display.window(u32::try_from(window.window_id).map_err(native)?)?;
+        if current.process_identity != window.process_identity
+            || !current.foreground
+            || !current.bounds.near(window.bounds, 0.0)
+        {
+            return Err(err(
+                "foreground_mismatch",
+                "Keyboard target lost exact foreground window ownership",
+            ));
+        }
+        display.unobscured(&current)?;
+        let focus = display
+            .connection
+            .get_input_focus()
+            .map_err(native)?
+            .reply()
+            .map_err(native)?;
+        if u64::from(focus.focus) != window.window_id {
+            return Err(err(
+                "focus_required",
+                "Native keyboard recipient is not the attached X11 window",
+            ));
+        }
+        let keys = display
+            .connection
+            .query_keymap()
+            .map_err(native)?
+            .reply()
+            .map_err(native)?;
+        let pointer = display
+            .connection
+            .query_pointer(display.root)
+            .map_err(native)?
+            .reply()
+            .map_err(native)?;
+        if keys.keys.iter().any(|v| *v != 0) || u16::from(pointer.mask) != 0 {
+            return Err(err(
+                "keyboard_busy",
+                "User input or modifiers are held; physical keyboard input is refused",
+            ));
+        }
+        let fresh = Self::read(display)?;
+        if fresh.count != self.count
+            || fresh.mapping.keysyms_per_keycode != self.mapping.keysyms_per_keycode
+            || fresh.mapping.keysyms != self.mapping.keysyms
+            || fresh.modifiers.keycodes != self.modifiers.keycodes
+        {
+            return Err(err(
+                "keyboard_mapping_changed",
+                "Keyboard mapping changed before typing",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Presses and releases one stroke. Every failure is uncertain: part of it may
+/// have been delivered.
+fn send_stroke(display: &Display, stroke: &crate::keyboard::Stroke) -> Result<()> {
+    let mut pressed = Vec::new();
+    let mut cookies = Vec::new();
+    let mut failure = None;
+    for code in stroke
+        .modifiers
+        .iter()
+        .copied()
+        .chain(std::iter::once(stroke.code))
+    {
+        pressed.push(code);
+        match display
+            .connection
+            .xtest_fake_input(2, code, 0, display.root, 0, 0, 0)
+        {
+            Ok(cookie) => cookies.push(cookie),
+            Err(e) => {
+                failure = Some(native(e));
+                break;
+            }
+        }
+    }
+    // Queue releases before waiting for any server acknowledgement. A
+    // stalled response must not leave our modifier pressed while we wait.
+    for code in pressed.into_iter().rev() {
+        match display
+            .connection
+            .xtest_fake_input(3, code, 0, display.root, 0, 0, 0)
+        {
+            Ok(cookie) => cookies.push(cookie),
+            Err(e) => failure = Some(native(e)),
+        }
+    }
+    if let Err(e) = display.connection.flush() {
+        failure = Some(native(e));
+    }
+    for cookie in cookies {
+        if let Err(e) = cookie.check() {
+            failure = Some(native(e));
+        }
+    }
+    match failure {
+        Some(e) => Err(e.uncertain()),
+        None => Ok(()),
+    }
+}
+
+async fn keyboard_chord(
+    display: &Display,
+    connection: &AccessibilityConnection,
+    window: &Window,
+    object: &ObjectRefOwned,
+    node: &Node,
+    action: &Action,
+    expected_input: &InputStamp,
+) -> Result<()> {
+    let key = chord_key(action.key.as_deref())?;
+    let held = action.modifiers.as_deref().unwrap_or_default();
+    let keyboard = KeyboardMap::read(display)?;
+    let stroke = crate::keyboard::plan_chord(
+        keyboard.first,
+        keyboard.mapping.keysyms_per_keycode,
+        &keyboard.mapping.keysyms,
+        &keyboard.modifiers.keycodes,
+        held,
+        key,
+    )?;
+    let focused = object
+        .as_accessible_proxy(connection.connection())
+        .await
+        .map_err(native)?
+        .get_state()
+        .await
+        .map_err(native)?
+        .contains(State::Focused);
+    chord_recipient(node, focused)?;
+    keyboard.check_ready(display, window)?;
+    display.check_input(expected_input)?;
+    send_stroke(display, &stroke)
+}
+
 async fn keyboard_text(
     display: &Display,
     connection: &AccessibilityConnection,
@@ -893,27 +1388,10 @@ async fn keyboard_text(
     object: &ObjectRefOwned,
     node: &Node,
     action: &Action,
+    expected_input: &InputStamp,
 ) -> Result<()> {
-    let first = display.connection.setup().min_keycode;
-    let count = display
-        .connection
-        .setup()
-        .max_keycode
-        .checked_sub(first)
-        .and_then(|n| n.checked_add(1))
-        .ok_or_else(|| err("keyboard_mapping_unavailable", "Invalid X11 keycode range"))?;
-    let mapping = display
-        .connection
-        .get_keyboard_mapping(first, count)
-        .map_err(native)?
-        .reply()
-        .map_err(native)?;
-    let modifiers = display
-        .connection
-        .get_modifier_mapping()
-        .map_err(native)?
-        .reply()
-        .map_err(native)?;
+    display.check_input(expected_input)?;
+    let keyboard = KeyboardMap::read(display)?;
     let text = action
         .text
         .as_deref()
@@ -921,10 +1399,10 @@ async fn keyboard_text(
     // Build the complete sequence before focus or any physical input. A single
     // unsupported character rejects the entire operation without partial typing.
     let strokes = crate::keyboard::plan(
-        first,
-        mapping.keysyms_per_keycode,
-        &mapping.keysyms,
-        &modifiers.keycodes,
+        keyboard.first,
+        keyboard.mapping.keysyms_per_keycode,
+        &keyboard.mapping.keysyms,
+        &keyboard.modifiers.keycodes,
         text,
         matches!(action.kind, ActionKind::SetValue),
     )?;
@@ -945,17 +1423,7 @@ async fn keyboard_text(
     let mut delivered = false;
     for stroke in strokes {
         let guard = async {
-            let current = display.window(u32::try_from(window.window_id).map_err(native)?)?;
-            if current.process_identity != window.process_identity
-                || !current.foreground
-                || !current.bounds.near(window.bounds, 0.0)
-            {
-                return Err(err(
-                    "foreground_mismatch",
-                    "Text target lost exact foreground window ownership",
-                ));
-            }
-            display.unobscured(&current)?;
+            keyboard.check_ready(display, window)?;
             let state = proxy.get_state().await.map_err(native)?;
             if !extents(connection, object).await?.near(bounds, 0.0)
                 || ![
@@ -972,110 +1440,14 @@ async fn keyboard_text(
                     "Exact editable target is no longer focused",
                 ));
             }
-            let focus = display
-                .connection
-                .get_input_focus()
-                .map_err(native)?
-                .reply()
-                .map_err(native)?;
-            if u64::from(focus.focus) != window.window_id {
-                return Err(err(
-                    "focus_required",
-                    "Native keyboard recipient is not the attached X11 window",
-                ));
-            }
-            let keys = display
-                .connection
-                .query_keymap()
-                .map_err(native)?
-                .reply()
-                .map_err(native)?;
-            let pointer = display
-                .connection
-                .query_pointer(display.root)
-                .map_err(native)?
-                .reply()
-                .map_err(native)?;
-            if keys.keys.iter().any(|v| *v != 0) || u16::from(pointer.mask) != 0 {
-                return Err(err(
-                    "keyboard_busy",
-                    "User input or modifiers are held; physical text is refused",
-                ));
-            }
-            let fresh = display
-                .connection
-                .get_keyboard_mapping(first, count)
-                .map_err(native)?
-                .reply()
-                .map_err(native)?;
-            let mods = display
-                .connection
-                .get_modifier_mapping()
-                .map_err(native)?
-                .reply()
-                .map_err(native)?;
-            if fresh.keysyms_per_keycode != mapping.keysyms_per_keycode
-                || fresh.keysyms != mapping.keysyms
-                || mods.keycodes != modifiers.keycodes
-            {
-                return Err(err(
-                    "keyboard_mapping_changed",
-                    "Keyboard mapping changed before typing",
-                ));
-            }
             Ok(())
         }
         .await;
         if let Err(e) = guard {
             return Err(if delivered { e.uncertain() } else { e });
         }
-        let mut pressed = Vec::new();
-        let mut cookies = Vec::new();
-        let mut failure = None;
-        for code in stroke
-            .modifier
-            .into_iter()
-            .chain(std::iter::once(stroke.code))
-        {
-            pressed.push(code);
-            match display
-                .connection
-                .xtest_fake_input(2, code, 0, display.root, 0, 0, 0)
-            {
-                Ok(cookie) => cookies.push(cookie),
-                Err(e) => {
-                    failure = Some(native(e));
-                    break;
-                }
-            }
-        }
-        // Queue releases before waiting for any server acknowledgement. A
-        // stalled response must not leave our modifier pressed while we wait.
-        for code in pressed.into_iter().rev() {
-            match display
-                .connection
-                .xtest_fake_input(3, code, 0, display.root, 0, 0, 0)
-            {
-                Ok(cookie) => cookies.push(cookie),
-                Err(e) => failure = Some(native(e)),
-            }
-        }
-        if let Err(e) = display.connection.flush() {
-            failure = Some(native(e));
-        }
-        for cookie in cookies {
-            if let Err(e) = cookie.check() {
-                failure = Some(native(e));
-            }
-        }
+        send_stroke(display, &stroke)?;
         delivered = true;
-        if let Some(e) = failure {
-            return Err(e.uncertain());
-        }
-        display
-            .connection
-            .flush()
-            .map_err(|e| native(e).uncertain())?;
     }
     Ok(())
 }
@@ -1089,7 +1461,10 @@ async fn act_visual(
     action: &Action,
     expected_state: &str,
     expected_nodes: &[Node],
+    expected_input: &InputStamp,
+    mode: SessionMode,
 ) -> Result<Receipt> {
+    display.check_input(expected_input)?;
     let fresh = display.window(u32::try_from(window.window_id).map_err(native)?)?;
     if fresh.process_identity != window.process_identity
         || !fresh.bounds.near(window.bounds, 0.0)
@@ -1100,7 +1475,7 @@ async fn act_visual(
             "Visual window identity or geometry changed",
         ));
     }
-    if !fresh.foreground {
+    if mode != SessionMode::DryRun && !fresh.foreground {
         return Err(err(
             "foreground_mismatch",
             "Visual action requires the foreground window",
@@ -1115,11 +1490,16 @@ async fn act_visual(
     }
     validate_state(expected_nodes, &nodes, expected_state)?;
     let capture = display.capture(&fresh)?;
-    let (x, y) = revalidate_visual(&fresh, &capture, anchor, visual, action)?;
+    let (x, y) = revalidate_visual(&fresh, &capture, expected_nodes, anchor, visual, action)?;
+    if mode == SessionMode::DryRun {
+        return Ok(Receipt::dry_run(action));
+    }
     let mut derived = action.clone();
     derived.x = Some(x);
     derived.y = Some(y);
     let dispatched_at_ms = now_ms();
+    let dispatch_started = Instant::now();
+    display.check_input(expected_input)?;
     display.pointer(&fresh, visual.screen_bounds, &derived, || {
         let after = display.window(u32::try_from(window.window_id).map_err(native)?)?;
         if after.process_identity != fresh.process_identity || !after.foreground {
@@ -1128,117 +1508,285 @@ async fn act_visual(
                 "Visual target lost foreground ownership after pointer movement",
             ));
         }
-        revalidate_visual(&after, &display.capture(&after)?, anchor, visual, action).map(|_| ())
+        revalidate_visual(
+            &after,
+            &display.capture(&after)?,
+            expected_nodes,
+            anchor,
+            visual,
+            action,
+        )
+        .map(|_| ())
     })?;
+    let post_stamp = display.snapshot_input().map_err(DesktopError::uncertain)?;
     Ok(Receipt {
         action_id: action.action_id.clone(),
         delivery: Delivery::Sent,
         dispatched_at_ms,
         verified: false,
-        // No hardware admission guard on this platform; nothing is observed.
+        // Coordinate-addressed clicks refuse every input change, so a receipt
+        // from this path never reports pointer motion.
         pointer_motion: false,
+        input_stamp: Some(post_stamp),
+        script_result: None,
+        timings: ReceiptTimings::dispatched(dispatch_started),
+        readback: None,
     })
 }
-async fn execute_async(request: WorkerRequest) -> Result<Value> {
-    if request.op == "probe" {
-        let display = Display::new();
-        let a11y = atspi::connection::read_session_accessibility().await;
-        let screen_reader = screen_reader_enabled().await;
-        return Ok(
-            json!({"protocol_version":1,"platform":"linux","architecture":std::env::consts::ARCH,"session":"x11","external_input":{"implementation":"unavailable","continuous":false,"qualification":"not_tested"},"screen_capture":{"backend":"x11_get_image","scope":"unoccluded_window","state":if display.is_ok(){"available"}else{"unavailable"}},"accessibility":{"backend":"atspi","state":match a11y{Ok(true)=>"enabled",Ok(false)=>"disabled",Err(_)=>"unavailable"},"screen_reader_enabled":screen_reader.as_ref().ok(),"accesskit_activation":match screen_reader{Ok(true)=>"enabled",Ok(false)=>"inactive",Err(_)=>"unavailable"}},"qualification":"not_tested"}),
-        );
+
+fn block_on_bounded<T, F: Future<Output = Result<T>>>(
+    rt: &tokio::runtime::Runtime,
+    deadline: Instant,
+    fut: F,
+) -> Result<T> {
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return Err(err(
+            "accessibility_timeout",
+            "AT-SPI operation deadline exceeded",
+        ));
+    };
+    rt.block_on(async {
+        tokio::time::timeout(remaining, fut).await.map_err(|_| {
+            err(
+                "accessibility_timeout",
+                "AT-SPI operation deadline exceeded",
+            )
+        })?
+    })
+}
+
+/// Live X11 + AT-SPI adapter for `desktop_core::capture_flow`.
+struct LinuxSource<'a> {
+    display: &'a Display,
+    connection: &'a AccessibilityConnection,
+    rt: &'a tokio::runtime::Runtime,
+    window_id: u32,
+    deadline: Instant,
+}
+
+impl CaptureSource for LinuxSource<'_> {
+    fn window(&mut self) -> Result<Window> {
+        self.display.window(self.window_id)
     }
-    let display = Display::new()?;
-    if !atspi::connection::read_session_accessibility()
-        .await
-        .map_err(native)?
-    {
+
+    fn tree(&mut self, window: &Window) -> Result<TreeRead> {
+        let fresh = self.display.window(self.window_id)?;
+        if fresh.process_identity != window.process_identity {
+            return Err(err(
+                "process_changed",
+                "Application process identity changed",
+            ));
+        }
+        let (nodes, _, complete) = block_on_bounded(
+            self.rt,
+            self.deadline,
+            tree(self.display, self.connection, &fresh),
+        )?;
+        Ok(TreeRead {
+            nodes,
+            complete,
+            foreground: fresh.foreground,
+        })
+    }
+
+    fn image(&mut self, window: &Window) -> Result<(Window, Screenshot)> {
+        let screenshot = self.display.capture(window)?;
+        let captured = self.display.window(self.window_id)?;
+        Ok((captured, screenshot))
+    }
+
+    fn now_ms(&self) -> u64 {
+        now_ms()
+    }
+
+    fn pause_ms(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+}
+
+fn execute_probe(rt: &tokio::runtime::Runtime, deadline: Instant) -> Result<Value> {
+    let session = SessionKind::detect();
+    let a11y = block_on_bounded(rt, deadline, async {
+        atspi::connection::read_session_accessibility()
+            .await
+            .map_err(native)
+    });
+    let screen_reader = block_on_bounded(rt, deadline, screen_reader_enabled());
+
+    if session == SessionKind::Wayland {
+        let portal = block_on_bounded(rt, deadline, async { Ok(probe_portal().await) })
+            .unwrap_or(PortalAvailability::NONE);
+        return Ok(json!({
+            "protocol_version": 1,
+            "action_readback": true,
+            "sensitive_action_hint": true,
+            "platform": "linux",
+            "architecture": std::env::consts::ARCH,
+            "session": session.as_str(),
+            "wayland_portal": wayland::probe_json(portal, pipewire_available()),
+            "external_input": {
+                "implementation": "unavailable",
+                "continuous": false,
+                "qualification": "not_tested"
+            },
+            "screen_capture": {
+                "backend": "xdg_desktop_portal_screencast",
+                "scope": "private_window",
+                "state": "unavailable"
+            },
+            "accessibility": {
+                "backend": "atspi",
+                "state": match a11y { Ok(true) => "enabled", Ok(false) => "disabled", Err(_) => "unavailable" },
+                "screen_reader_enabled": screen_reader.as_ref().ok(),
+                "accesskit_activation": match screen_reader { Ok(true) => "enabled", Ok(false) => "inactive", Err(_) => "unavailable" }
+            },
+            "qualification": "not_tested"
+        }));
+    }
+
+    let display = Display::new(SessionMode::Drive);
+    let external_input = match &display {
+        Ok(d) => json!({
+            "implementation": "bounded_x11_sync_counter",
+            "device_idle_counters": d.input_guard.has_device_counters(),
+            "continuous": false,
+            "stored_data": "counters_only",
+            "qualification": "not_tested"
+        }),
+        Err(_) => json!({
+            "implementation": "unavailable",
+            "continuous": false,
+            "qualification": "not_tested"
+        }),
+    };
+    Ok(json!({
+        "protocol_version": 1,
+        "action_readback": true,
+        "sensitive_action_hint": true,
+        "platform": "linux",
+        "architecture": std::env::consts::ARCH,
+        "session": session.as_str(),
+        "external_input": external_input,
+        "screen_capture": {
+            "backend": "x11_get_image",
+            "scope": "unoccluded_window",
+            "state": if display.is_ok() { "available" } else { "unavailable" },
+            "pre_encode_password_masking": true
+        },
+        "ocr": {
+            "backend": "tesseract",
+            "state": if crate::ocr::TesseractOcrEngine::is_available() { "available" } else { "unavailable" }
+        },
+        "accessibility": {
+            "backend": "atspi",
+            "state": match a11y { Ok(true) => "enabled", Ok(false) => "disabled", Err(_) => "unavailable" },
+            "screen_reader_enabled": screen_reader.as_ref().ok(),
+            "accesskit_activation": match screen_reader { Ok(true) => "enabled", Ok(false) => "inactive", Err(_) => "unavailable" }
+        },
+        "qualification": "not_tested"
+    }))
+}
+
+pub fn execute(request: WorkerRequest) -> Result<Value> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .map_err(native)?;
+    let started = Instant::now();
+    let deadline = started + WORKER_TIMEOUT;
+
+    if request.op == "probe" {
+        return execute_probe(&rt, deadline);
+    }
+
+    let display = Display::new(request.mode)?;
+    let a11y_enabled = block_on_bounded(&rt, deadline, async {
+        atspi::connection::read_session_accessibility()
+            .await
+            .map_err(native)
+    })?;
+    if !a11y_enabled {
         return Err(err(
             "accessibility_disabled",
             "AT-SPI accessibility is not enabled in this desktop session",
         ));
     }
-    let connection = AccessibilityConnection::new().await.map_err(native)?;
+    let connection = block_on_bounded(&rt, deadline, async {
+        AccessibilityConnection::new().await.map_err(native)
+    })?;
+
     match request.op.as_str() {
         "attach" => {
             let payload = request
                 .attach
                 .ok_or_else(|| err("invalid_request", "Attach required"))?;
             let window = display.attach(&payload)?;
-            root(&display, &connection, &window).await?;
-            let window = if payload.focus {
-                focus_window(&display, &window).await?
+            let mut window = if payload.focus {
+                block_on_bounded(&rt, deadline, focus_window(&display, &window))?
             } else {
                 window
             };
+            block_on_bounded(&rt, deadline, root(&display, &connection, &window))?;
+            let window_id = u32::try_from(window.window_id).map_err(native)?;
+            let mut source = LinuxSource {
+                display: &display,
+                connection: &connection,
+                rt: &rt,
+                window_id,
+                deadline,
+            };
+            let settled = settle_attach(&mut source, &window, ATTACH_SETTLE, payload.focus)?;
+            window.foreground = settled.foreground;
             serde_json::to_value(window).map_err(native)
         }
         "focus" => {
             let window = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            serde_json::to_value(focus_window(&display, &window).await?).map_err(native)
-        }
-
-        "observe" => {
-            let expected = request
-                .window
-                .ok_or_else(|| err("invalid_request", "Window required"))?;
-            let mut window = display.window(u32::try_from(expected.window_id).map_err(native)?)?;
-            if window.process_identity != expected.process_identity {
-                return Err(err(
-                    "process_changed",
-                    "Application process identity changed",
-                ));
-            }
-            let tree_at_ms = now_ms();
-            let (nodes, _, complete) = tree(&display, &connection, &window).await?;
-            tokio::time::sleep(Duration::from_millis(OBSERVE_SETTLE_MS)).await;
-            let screenshot = display.capture(&window)?;
-            let after = display.window(u32::try_from(window.window_id).map_err(native)?)?;
-            if after.process_identity != window.process_identity
-                || !after.bounds.near(window.bounds, 0.0)
-                || after.scale != window.scale
-            {
-                return Err(err(
-                    "observation_inconsistent",
-                    "Window geometry changed between accessibility and image capture",
-                ));
-            }
-            let (stable_nodes, _, stable_complete) = tree(&display, &connection, &window).await?;
-            if complete != stable_complete
-                || state_fingerprint(&nodes)? != state_fingerprint(&stable_nodes)?
-            {
-                return Err(err(
-                    "observation_inconsistent",
-                    format!(
-                        "Accessibility state changed between two scoped captures: {}",
-                        state_difference(&nodes, &stable_nodes)
-                    ),
-                ));
-            }
-            window.foreground = after.foreground;
-            serde_json::to_value(Observation {
-                input_stamp: None,
-                // No hardware admission guard on this platform.
-                pointer_motion: false,
-                observation_id: String::new(),
-                epoch: 0,
-                captured_at_ms: now_ms(),
-                tree_at_ms,
-                window,
-                nodes,
-                screenshot,
-                complete,
-                truncated_reason: if complete {
-                    None
-                } else {
-                    Some("node_or_depth_limit".into())
-                },
-            })
+            serde_json::to_value(block_on_bounded(
+                &rt,
+                deadline,
+                focus_window(&display, &window),
+            )?)
             .map_err(native)
         }
+        "observe" => {
+            let input_stamp = display.snapshot_input()?;
+            let mut pointer_motion = false;
+            if let Some(expected) = request.expected_input.as_ref() {
+                pointer_motion =
+                    input_guard::classify(expected, &input_stamp)? == Interference::PointerMotion;
+            }
+            let expected = request
+                .window
+                .as_ref()
+                .ok_or_else(|| err("invalid_request", "Window required"))?;
+            let window_id = u32::try_from(expected.window_id).map_err(native)?;
+            let mut source = LinuxSource {
+                display: &display,
+                connection: &connection,
+                rt: &rt,
+                window_id,
+                deadline,
+            };
+            let mut observation = observe_requested(
+                &mut source,
+                &crate::ocr::TesseractOcrEngine::default(),
+                &request,
+            )?;
+            pointer_motion |=
+                display.check_semantic_input(&input_stamp)? == Interference::PointerMotion;
+            observation.input_stamp = Some(input_stamp);
+            observation.pointer_motion = pointer_motion;
+            serde_json::to_value(observation).map_err(native)
+        }
         "act" => {
+            let expected_input = request.expected_input.ok_or_else(|| {
+                err(
+                    "input_guard_missing",
+                    "X11 external-input admission baseline required",
+                )
+            })?;
             let window = request
                 .window
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
@@ -1254,35 +1802,61 @@ async fn execute_async(request: WorkerRequest) -> Result<Value> {
             let expected_state = request
                 .expected_state
                 .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
-            let receipt = match target {
-                ResolvedTarget::Semantic { node } => {
+            request.mode.admit(&target)?;
+            let mut receipt = match &target {
+                ResolvedTarget::Semantic { node } => block_on_bounded(
+                    &rt,
+                    deadline,
                     act(
                         &display,
                         &connection,
                         &window,
-                        &node,
+                        node,
                         &action,
                         &expected_state,
                         &expected_nodes,
-                    )
-                    .await?
-                }
-                ResolvedTarget::Visual { visual } => {
+                        &expected_input,
+                        request.mode,
+                    ),
+                )?,
+                ResolvedTarget::Visual { visual } => block_on_bounded(
+                    &rt,
+                    deadline,
                     act_visual(
                         &display,
                         &connection,
                         &window,
-                        &visual,
+                        visual,
                         &request
                             .visual_anchor
                             .ok_or_else(|| err("invalid_request", "Visual anchor required"))?,
                         &action,
                         &expected_state,
                         &expected_nodes,
-                    )
-                    .await?
-                }
+                        &expected_input,
+                        request.mode,
+                    ),
+                )?,
             };
+            let mut source = LinuxSource {
+                display: &display,
+                connection: &connection,
+                rt: &rt,
+                window_id: u32::try_from(window.window_id).map_err(native)?,
+                // One walk more than the readback waits; the action is sent, so
+                // its receipt must not wait for a provider that hangs.
+                deadline: deadline
+                    .min(Instant::now() + Duration::from_millis(2 * READBACK_WINDOW_MS)),
+            };
+            read_back(
+                &mut source,
+                &window,
+                &expected_nodes,
+                &target,
+                &action,
+                elapsed_ms(started),
+                &mut receipt,
+            );
             serde_json::to_value(receipt).map_err(native)
         }
         _ => Err(err("unknown_operation", "Unknown native helper operation")),
@@ -1322,22 +1896,6 @@ async fn focus_window(display: &Display, window: &Window) -> Result<Window> {
         "foreground_denied",
         "Window manager declined exact window activation",
     ))
-}
-pub fn execute(request: WorkerRequest) -> Result<Value> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_time()
-        .build()
-        .map_err(native)?
-        .block_on(async {
-            tokio::time::timeout(Duration::from_secs(10), execute_async(request))
-                .await
-                .map_err(|_| {
-                    err(
-                        "accessibility_timeout",
-                        "AT-SPI operation deadline exceeded",
-                    )
-                })?
-        })
 }
 
 #[cfg(test)]
@@ -1396,6 +1954,126 @@ fn unnamed_root_requires_unique_native_window_and_exact_window_role_and_geometry
 
 #[cfg(test)]
 #[test]
+fn linux_attach_settle_and_observe_bracketed_enforce_stability_contract() {
+    use std::collections::VecDeque;
+
+    struct ScriptedSource {
+        window: Window,
+        trees: VecDeque<TreeRead>,
+        last: Option<TreeRead>,
+        clock: u64,
+        walks: usize,
+        images: usize,
+    }
+    impl CaptureSource for ScriptedSource {
+        fn window(&mut self) -> Result<Window> {
+            Ok(self.window.clone())
+        }
+        fn tree(&mut self, _window: &Window) -> Result<TreeRead> {
+            self.walks += 1;
+            if let Some(next) = self.trees.pop_front() {
+                self.last = Some(next);
+            }
+            Ok(self.last.clone().expect("scripted tree"))
+        }
+        fn image(&mut self, _window: &Window) -> Result<(Window, Screenshot)> {
+            self.images += 1;
+            Ok((
+                self.window.clone(),
+                Screenshot {
+                    mime_type: "image/png".into(),
+                    base64: "AAAA".into(),
+                    width: 953,
+                    height: 758,
+                    delta_rect: None,
+                },
+            ))
+        }
+        fn now_ms(&self) -> u64 {
+            self.clock
+        }
+        fn pause_ms(&mut self, ms: u64) {
+            self.clock += ms;
+        }
+    }
+
+    let make_tree = |count: usize| TreeRead {
+        nodes: (0..count)
+            .map(|i| Node {
+                id: format!("n{i}"),
+                role: "button".into(),
+                name: format!("Item {i}"),
+                value: None,
+                identifier: None,
+                parent: None,
+                bounds: None,
+                enabled: true,
+                editable: false,
+                actions: vec!["press".into()],
+                handle: NodeHandle::os_path(vec![i as u32]),
+                ..Node::default()
+            })
+            .collect(),
+        complete: true,
+        foreground: true,
+    };
+    let window = Window {
+        pid: 42,
+        window_id: 99,
+        title: "Jarvis Bank".into(),
+        process_identity: "42:100:/usr/bin/jarvis-bank".into(),
+        bounds: Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 953.0,
+            height: 758.0,
+        },
+        foreground: true,
+        scale: 1.0,
+    };
+
+    // settle_attach waits for a growing tree to stabilize without capturing images.
+    let mut attach_src = ScriptedSource {
+        window: window.clone(),
+        trees: VecDeque::from([make_tree(1), make_tree(2), make_tree(2)]),
+        last: None,
+        clock: 1_000,
+        walks: 0,
+        images: 0,
+    };
+    let settled = settle_attach(&mut attach_src, &window, ATTACH_SETTLE, true).unwrap();
+    assert_eq!(settled.nodes.len(), 2);
+    assert_eq!(attach_src.walks, 4);
+    assert_eq!(attach_src.images, 0);
+
+    // observe_bracketed brackets one image between two equal trees and refuses drift.
+    let mut ok_src = ScriptedSource {
+        window: window.clone(),
+        trees: VecDeque::from([make_tree(2), make_tree(2)]),
+        last: None,
+        clock: 2_000,
+        walks: 0,
+        images: 0,
+    };
+    let obs = desktop_core::observe_bracketed(&mut ok_src, &window.process_identity).unwrap();
+    assert_eq!(obs.nodes.len(), 2);
+    assert_eq!(ok_src.images, 1);
+
+    let mut drift_src = ScriptedSource {
+        window: window.clone(),
+        trees: VecDeque::from([make_tree(1), make_tree(2)]),
+        last: None,
+        clock: 3_000,
+        walks: 0,
+        images: 0,
+    };
+    let err =
+        desktop_core::observe_bracketed(&mut drift_src, &window.process_identity).unwrap_err();
+    assert_eq!(err.code, "observation_inconsistent");
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires MANVI_LINUX_DIAGNOSTIC_PID for one owned synthetic X11 window"]
 fn diagnostic_selected_window_roots() {
     let pid: u32 = std::env::var("MANVI_LINUX_DIAGNOSTIC_PID")
@@ -1404,8 +2082,8 @@ fn diagnostic_selected_window_roots() {
         .expect("PID must be numeric");
     tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
         tokio::time::timeout(Duration::from_secs(10), async {
-            let display = Display::new().unwrap();
-            let window = display.attach(&Attach { pid, window_id: None, focus: false, read_only_targets: Vec::new() }).unwrap();
+            let display = Display::new(SessionMode::Drive).unwrap();
+            let window = display.attach(&Attach { pid, window_id: None, focus: false, ..Attach::default() }).unwrap();
             println!("selected_x11_window={}", serde_json::to_string(&window).unwrap());
             let connection = AccessibilityConnection::new().await.unwrap();
             let registry = connection.root_accessible_on_registry().await.unwrap();

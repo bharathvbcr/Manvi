@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
 use crate::platform::{SupervisedChild, inherit_lease, terminate, watch_parent};
+use crate::region_delta::{CAPABILITY_SCREEN_DELTA, RegionDelta};
 use desktop_core::err as error;
+use desktop_core::ocr::{accessibility_nodes, click_target};
 use desktop_core::{
-    Action, Attach, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
-    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, Observation, Request, ResolvedTarget, Response,
-    Result, Selector, VisualAnchor, VisualMatch, Window, WorkerRequest, now_ms, resolve,
+    Action, Attach, Bounds, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
+    MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE, Observation, ObservationMode,
+    OverlayCommand, OverlayVerb, PreviousObservation, Receipt, Request, ResolvedTarget, Response,
+    Result, SandboxManifest, Selector, SessionMode, Surface, VisualAnchor, VisualMatch, Window,
+    WorkerRequest, elapsed_ms, is_guide_op, now_ms, resolve, resolve_script_invocation,
     resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
@@ -24,23 +28,183 @@ const OBSERVATION_TTL_MS: u64 = 120_000;
 const MAX_SESSIONS: usize = 16;
 const MAX_HELPERS: usize = 4;
 
+/// One helper process that answers requests one after another. A driver thread
+/// owns both pipes: it writes a request, reads the one reply, and stops after
+/// the first transport failure, so a reply can never be paired with a later
+/// request. Dropping this kills and reaps the process.
+struct SessionWorker {
+    req_tx: mpsc::SyncSender<(String, Vec<u8>)>,
+    child: SupervisedChild,
+    idle_since: Instant,
+}
+
+impl SessionWorker {
+    fn spawn(
+        command: Command,
+        tx: mpsc::SyncSender<Event>,
+        lease: Option<&std::fs::File>,
+    ) -> Result<Self> {
+        Self::spawn_inner(command, tx, lease, None)
+    }
+
+    fn spawn_inner(
+        mut command: Command,
+        tx: mpsc::SyncSender<Event>,
+        lease: Option<&std::fs::File>,
+        ready_sentinel: Option<&'static str>,
+    ) -> Result<Self> {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        inherit_lease(&mut command, lease);
+        let mut child = SupervisedChild::new(
+            command
+                .spawn()
+                .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
+        )?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| error("helper_start", "Missing helper input pipe"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| error("helper_start", "Missing helper output pipe"))?;
+        let (req_tx, req_rx) = mpsc::sync_channel::<(String, Vec<u8>)>(1);
+        thread::spawn(move || {
+            let mut writer = stdin;
+            let mut reader = BufReader::new(stdout);
+            if let Some(sentinel) = ready_sentinel {
+                while let Ok(Some(line)) = read_bounded(&mut reader, MAX_RESPONSE_BYTES) {
+                    if std::str::from_utf8(&line).map(str::trim) == Ok(sentinel) {
+                        break;
+                    }
+                }
+            }
+            while let Ok((id, bytes)) = req_rx.recv() {
+                let result = (|| -> Result<Value> {
+                    writer
+                        .write_all(&bytes)
+                        .and_then(|()| writer.flush())
+                        .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?;
+                    let resp_bytes = read_bounded(&mut reader, MAX_RESPONSE_BYTES)
+                        .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?
+                        .ok_or_else(|| {
+                            error("helper_exit", "Native helper exited without a response")
+                        })?;
+                    let response: Response = serde_json::from_slice(&resp_bytes)
+                        .map_err(|e| DesktopError::new("helper_protocol", e.to_string()))?;
+                    if response.ok {
+                        response
+                            .result
+                            .ok_or_else(|| error("helper_protocol", "Missing helper result"))
+                    } else {
+                        Err(response
+                            .error
+                            .unwrap_or_else(|| error("helper_protocol", "Missing helper error")))
+                    }
+                })();
+                let broken = matches!(&result, Err(e) if e.code.starts_with("helper_"));
+                if tx.send(Event::Done(id, result)).is_err() || broken {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            req_tx,
+            child,
+            idle_since: Instant::now(),
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn send(&mut self, id: String, bytes: Vec<u8>) -> Result<()> {
+        self.req_tx
+            .send((id, bytes))
+            .map_err(|_| error("helper_exit", "Native helper driver stopped"))
+    }
+}
+
+/// How long the broker waits for its overlay helper, during which it answers
+/// nobody. Drawing a frame takes a few milliseconds.
+const OVERLAY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// The helper that draws the highlight of a guide session. It ends with this
+/// value, and the window system removes the highlight with it.
+struct OverlayProcess {
+    worker: SessionWorker,
+    replies: mpsc::Receiver<Event>,
+}
+
+impl OverlayProcess {
+    fn start() -> Result<Self> {
+        let exe = std::env::current_exe()
+            .map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
+        let mut command = Command::new(exe);
+        command
+            .arg("overlay-worker")
+            .arg(std::process::id().to_string());
+        Self::spawn(command)
+    }
+
+    fn spawn(command: Command) -> Result<Self> {
+        let (tx, replies) = mpsc::sync_channel(1);
+        Ok(Self {
+            worker: SessionWorker::spawn(command, tx, None)?,
+            replies,
+        })
+    }
+
+    /// After an error the helper must be dropped: its answer may still come.
+    fn send(&mut self, command: &OverlayCommand, timeout: Duration) -> Result<Value> {
+        let mut bytes = serde_json::to_vec(command)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
+        bytes.push(b'\n');
+        self.worker.send("overlay".into(), bytes)?;
+        match self.replies.recv_timeout(timeout) {
+            Ok(Event::Done(_, result)) => result,
+            Ok(_) => Err(error("helper_protocol", "Unexpected overlay answer")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                Err(error("helper_timeout", "Overlay helper did not answer"))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Err(error("helper_exit", "Overlay helper stopped"))
+            }
+        }
+    }
+}
+
 struct Session {
     run_id: String,
     epoch: u64,
+    mode: SessionMode,
     paused: bool,
     window: Window,
     observation: Option<Observation>,
     input_stamp: Option<InputStamp>,
     visual_targets: HashMap<String, (VisualMatch, VisualAnchor)>,
     read_only_targets: Vec<Selector>,
+    sandbox: Option<SandboxManifest>,
+    protected_regions: Vec<Bounds>,
     approvals: HashMap<String, String>,
     actions: HashMap<(String, Option<String>), (String, Response)>,
     pending: Option<String>,
+    /// The helper kept warm between operations; never while one is running.
+    worker: Option<SessionWorker>,
+    screen_delta: bool,
+    delta_state: Option<RegionDelta>,
+    overlay: Option<OverlayProcess>,
 }
 struct Pending {
-    child: SupervisedChild,
+    worker: SessionWorker,
     request: Request,
     started: Instant,
+    deadline: Duration,
+    worker_spawn_ms: u64,
     action_binding: Option<String>,
 }
 enum Event {
@@ -100,6 +264,48 @@ fn read_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<V
     }
 }
 
+/// Runs a script action in the sandbox of this OS, or refuses. There is no way
+/// to run one without.
+fn run_script(request: WorkerRequest) -> Result<Value> {
+    #[cfg(target_os = "linux")]
+    use desktop_linux::execute_sandboxed_script;
+    #[cfg(target_os = "macos")]
+    use desktop_macos::execute_sandboxed_script;
+    #[cfg(target_os = "windows")]
+    use desktop_windows::execute_sandboxed_script;
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    fn execute_sandboxed_script(_: &Action, _: &SandboxManifest) -> Result<Receipt> {
+        Err(error(
+            "sandbox_unavailable",
+            "This OS has no script sandbox",
+        ))
+    }
+
+    let action = request
+        .action
+        .ok_or_else(|| error("invalid_request", "Action required"))?;
+    let manifest = request.sandbox.ok_or_else(|| {
+        error(
+            "sandbox_required",
+            "Session has no sandbox manifest for script execution",
+        )
+    })?;
+    let receipt = match request.mode {
+        SessionMode::Drive | SessionMode::Background => {
+            execute_sandboxed_script(&action, &manifest)?
+        }
+        SessionMode::DryRun => {
+            action.validate_dispatch()?;
+            manifest.scoped_to(&action.effect)?;
+            Receipt::dry_run(&action)
+        }
+        SessionMode::Guide => {
+            return Err(error("mode_violation", "Guide sessions run no scripts"));
+        }
+    };
+    serde_json::to_value(receipt).map_err(|e| DesktopError::new("serialization", e.to_string()))
+}
+
 fn platform(request: WorkerRequest) -> Result<Value> {
     if request.op == "resolve_target" {
         let window = request
@@ -117,6 +323,10 @@ fn platform(request: WorkerRequest) -> Result<Value> {
         let visual = resolve_visual(&window, &capture, &anchor, &observation_id)?;
         return serde_json::to_value(ResolvedTarget::Visual { visual })
             .map_err(|e| DesktopError::new("serialization", e.to_string()));
+    }
+
+    if request.op == "act" && request.action.as_ref().is_some_and(|a| a.kind.is_script()) {
+        return run_script(request);
     }
 
     #[cfg(target_os = "macos")]
@@ -141,6 +351,28 @@ fn platform(request: WorkerRequest) -> Result<Value> {
     }
 }
 
+fn run_overlay_platform() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        desktop_macos::run_overlay_worker()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        desktop_windows::run_overlay_worker()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        desktop_linux::run_overlay_worker()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        Err(error(
+            "unsupported_platform",
+            "This executable has no overlay backend for this OS",
+        ))
+    }
+}
+
 pub fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
         Some("--version" | "-V" | "-v" | "version") => {
@@ -154,38 +386,24 @@ pub fn run() -> Result<()> {
             println!("{payload}");
             Ok(())
         }
-        Some("worker") => {
-            let mut reader = BufReader::new(io::stdin());
-            let bytes = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES)
-                .map_err(|e| DesktopError::new("transport", e.to_string()))?
-                .ok_or_else(|| error("invalid_request", "Missing worker request"))?;
-            let request: WorkerRequest = serde_json::from_slice(&bytes)
-                .map_err(|e| DesktopError::new("invalid_request", e.to_string()))?;
-            watch_parent(request.broker_pid.ok_or_else(|| {
-                error(
-                    "parent_missing",
-                    "Native worker requires its supervisor identity",
-                )
-            })?)?;
-            match platform(request) {
-                Ok(value) => output(Response::success("worker", value)),
-                Err(e) => output(Response::failure("worker", e)),
-            }
+        Some("worker") => serve_worker(),
+        Some("overlay-worker") => {
+            let broker_pid = std::env::args()
+                .nth(2)
+                .and_then(|pid| pid.parse().ok())
+                .ok_or_else(|| {
+                    error(
+                        "parent_missing",
+                        "Native overlay worker requires its supervisor identity",
+                    )
+                })?;
+            watch_parent(broker_pid)?;
+            run_overlay_platform()
         }
         Some("probe") => {
             let value = platform(WorkerRequest {
                 op: "probe".into(),
-                broker_pid: None,
-                attach: None,
-                window: None,
-                action: None,
-                target: None,
-                visual_anchor: None,
-                capture: None,
-                observation_id: None,
-                expected_state: None,
-                expected_nodes: None,
-                expected_input: None,
+                ..WorkerRequest::default()
             })?;
             output(Response::success("probe", value))
         }
@@ -194,86 +412,139 @@ pub fn run() -> Result<()> {
     }
 }
 
+/// Answers one request line at a time until the broker closes the pipe. The
+/// supervisor named by the first request stays the supervisor.
+fn serve_worker() -> Result<()> {
+    let mut reader = BufReader::new(io::stdin());
+    let mut supervisor = None;
+    while let Some(bytes) = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES)
+        .map_err(|e| DesktopError::new("transport", e.to_string()))?
+    {
+        let request: WorkerRequest = serde_json::from_slice(&bytes)
+            .map_err(|e| DesktopError::new("invalid_request", e.to_string()))?;
+        let broker_pid = request.broker_pid.ok_or_else(|| {
+            error(
+                "parent_missing",
+                "Native worker requires its supervisor identity",
+            )
+        })?;
+        match supervisor {
+            None => {
+                watch_parent(broker_pid)?;
+                supervisor = Some(broker_pid);
+            }
+            Some(known) if known != broker_pid => {
+                return Err(error(
+                    "parent_missing",
+                    "Native worker supervisor identity changed",
+                ));
+            }
+            Some(_) => {}
+        }
+        output(match platform(request) {
+            Ok(value) => Response::success("worker", value),
+            Err(e) => Response::failure("worker", e),
+        })?;
+    }
+    if supervisor.is_none() {
+        return Err(error("invalid_request", "Missing worker request"));
+    }
+    Ok(())
+}
+
+/// Names the test function that stands in for `manvi-desktop worker`.
+#[cfg(test)]
+static TEST_WORKER_FIXTURE: std::sync::Mutex<Option<&'static str>> = std::sync::Mutex::new(None);
+
+fn spawn_worker(
+    tx: mpsc::SyncSender<Event>,
+    lease: Option<&std::fs::File>,
+) -> Result<SessionWorker> {
+    let exe =
+        std::env::current_exe().map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
+    let mut command = Command::new(exe);
+    #[cfg(test)]
+    if let Some(test_name) = *TEST_WORKER_FIXTURE.lock().unwrap() {
+        command
+            .args(["--exact", test_name, "--nocapture"])
+            .env("MANVI_TEST_PERSISTENT_WORKER", "1");
+        return SessionWorker::spawn_inner(command, tx, lease, Some("MANVI_FIXTURE_READY"));
+    }
+    command.arg("worker");
+    SessionWorker::spawn(command, tx, lease)
+}
+
+/// Sends one request to `warm` when it is still alive, else to a new helper.
 fn start(
     request: Request,
-    worker: WorkerRequest,
+    worker_request: WorkerRequest,
     tx: mpsc::SyncSender<Event>,
     binding: Option<String>,
     lease: Option<&std::fs::File>,
+    warm: Option<SessionWorker>,
 ) -> Result<Pending> {
-    let exe =
-        std::env::current_exe().map_err(|e| DesktopError::new("helper_start", e.to_string()))?;
-    if worker.op != "probe" && lease.is_none() {
+    if worker_request.op != "probe" && lease.is_none() {
         return Err(error(
             "input_lease",
             "Attached native work requires an input lease",
         ));
     }
-    let mut command = Command::new(exe);
-    command
-        .arg("worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    inherit_lease(&mut command, lease);
-    let mut child = SupervisedChild::new(
-        command
-            .spawn()
-            .map_err(|e| DesktopError::new("helper_start", e.to_string()))?,
-    )?;
-    let mut bytes = serde_json::to_vec(&worker)
+    let mut bytes = serde_json::to_vec(&worker_request)
         .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
     bytes.push(b'\n');
     if bytes.len() > MAX_WORKER_REQUEST_BYTES {
-        let _killed = child.kill();
-        let _reaped = child.wait();
         return Err(error("request_limit", "Worker request exceeds byte limit"));
     }
-    let mut input = child
-        .stdin
-        .take()
-        .ok_or_else(|| error("helper_start", "Missing helper input pipe"))?;
-    let write_tx = tx.clone();
-    let write_id = request.id.clone();
-    thread::spawn(move || {
-        if let Err(e) = input.write_all(&bytes) {
-            let _closed = write_tx.send(Event::Done(
-                write_id,
-                Err(DesktopError::new("helper_transport", e.to_string())),
-            ));
+    // A script has a time limit of its own; this one only has to be longer.
+    let script_time = match (&worker_request.sandbox, &worker_request.action) {
+        (Some(manifest), Some(action)) => manifest.effective_timeout_ms(action.timeout_ms),
+        _ => 0,
+    };
+    let deadline = HELPER_TIMEOUT + Duration::from_millis(script_time);
+    // A driver that stopped took nothing, so sending again cannot repeat work.
+    let warm = warm.and_then(|mut worker| {
+        (worker.is_alive() && worker.send(request.id.clone(), bytes.clone()).is_ok())
+            .then_some(worker)
+    });
+    // A warm helper costs no start at all.
+    let mut worker_spawn_ms = 0;
+    let worker = match warm {
+        Some(worker) => worker,
+        None => {
+            let spawn_started = Instant::now();
+            let mut worker = spawn_worker(tx, lease)?;
+            worker_spawn_ms = elapsed_ms(spawn_started);
+            worker.send(request.id.clone(), bytes)?;
+            worker
         }
-    });
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| error("helper_start", "Missing helper output pipe"))?;
-    let id = request.id.clone();
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let result = (|| -> Result<Value> {
-            let bytes = read_bounded(&mut reader, MAX_RESPONSE_BYTES)
-                .map_err(|e| DesktopError::new("helper_transport", e.to_string()))?
-                .ok_or_else(|| error("helper_exit", "Native helper exited without a response"))?;
-            let response: Response = serde_json::from_slice(&bytes)
-                .map_err(|e| DesktopError::new("helper_protocol", e.to_string()))?;
-            if response.ok {
-                response
-                    .result
-                    .ok_or_else(|| error("helper_protocol", "Missing helper result"))
-            } else {
-                Err(response
-                    .error
-                    .unwrap_or_else(|| error("helper_protocol", "Missing helper error")))
-            }
-        })();
-        let _closed = tx.send(Event::Done(id, result));
-    });
+    };
     Ok(Pending {
-        child,
+        worker,
         request,
         started: Instant::now(),
+        deadline,
+        worker_spawn_ms,
         action_binding: binding,
     })
+}
+
+/// Keeps busy plus warm helpers within `MAX_HELPERS`: a request about to need a
+/// new process ends the longest-idle helper of another session first.
+fn evict_warm_worker(sessions: &mut HashMap<String, Session>, busy: usize, keep: Option<&str>) {
+    let warm = sessions.values().filter(|s| s.worker.is_some()).count();
+    let reuses = keep
+        .and_then(|id| sessions.get(id))
+        .is_some_and(|s| s.worker.is_some());
+    if reuses || busy + warm < MAX_HELPERS {
+        return;
+    }
+    if let Some(session) = sessions
+        .values_mut()
+        .filter(|s| s.worker.is_some())
+        .min_by_key(|s| s.worker.as_ref().map(|w| w.idle_since))
+    {
+        session.worker = None;
+    }
 }
 
 fn context<'a>(
@@ -335,16 +606,7 @@ fn dispatch(
     let make_worker = |op: &str| WorkerRequest {
         op: op.into(),
         broker_pid: Some(std::process::id()),
-        attach: None,
-        window: None,
-        action: None,
-        target: None,
-        visual_anchor: None,
-        capture: None,
-        observation_id: None,
-        expected_state: None,
-        expected_nodes: None,
-        expected_input: None,
+        ..WorkerRequest::default()
     };
     if request.id.is_empty() || request.id.len() > 160 {
         return Err(error(
@@ -358,6 +620,12 @@ fn dispatch(
             "broker_busy",
             "Native helper concurrency limit reached",
         ));
+    }
+    if matches!(
+        request.op.as_str(),
+        "probe" | "attach" | "focus" | "observe" | "resolve_target" | "act" | "human_act"
+    ) {
+        evict_warm_worker(sessions, pending.len(), request.session_id.as_deref());
     }
     if request.op == "cancel" {
         #[derive(serde::Deserialize)]
@@ -404,7 +672,7 @@ fn dispatch(
             ));
         }
         if let Some(mut operation) = pending.remove(&payload.request_id) {
-            terminate(&mut operation.child)?;
+            terminate(&mut operation.worker.child)?;
             let response = Response::failure(
                 operation.request.id.clone(),
                 error("cancelled", "Native read-only operation cancelled"),
@@ -423,6 +691,7 @@ fn dispatch(
                 request.clone(),
                 make_worker("probe"),
                 tx.clone(),
+                None,
                 None,
                 None,
             )?,
@@ -447,8 +716,29 @@ fn dispatch(
             return Err(error("run_required", "Attach requires a bounded run_id"));
         }
         let attach: Attach = decode(request.payload.clone())?;
+        if attach.capabilities.len() > 16 {
+            return Err(error("policy_limit", "Too many requested capabilities"));
+        }
+        if attach.mode != SessionMode::Drive && attach.focus {
+            return Err(error(
+                "mode_violation",
+                "Window activation is not allowed in this session mode",
+            ));
+        }
+        if let Some(sandbox) = &attach.sandbox {
+            sandbox.validate()?;
+        }
         if attach.read_only_targets.len() > 64 {
             return Err(error("policy_limit", "Too many read-only target selectors"));
+        }
+        if attach.protected_regions.len() > 64 {
+            return Err(error("policy_limit", "Too many protected regions"));
+        }
+        if attach.protected_regions.iter().any(|r| !r.valid()) {
+            return Err(error(
+                "invalid_policy",
+                "A protected region must be a rectangle with an area",
+            ));
         }
         for selector in &attach.read_only_targets {
             selector.validate()?;
@@ -466,24 +756,41 @@ fn dispatch(
             ));
         }
         let mut worker = make_worker("attach");
+        worker.mode = attach.mode;
         worker.attach = Some(attach);
         if lease.is_none() {
             *lease = Some(input_lease()?);
         }
         pending.insert(
             request.id.clone(),
-            start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+            start(
+                request.clone(),
+                worker,
+                tx.clone(),
+                None,
+                lease.as_ref(),
+                None,
+            )?,
         );
         return Ok(None);
     }
     let session = context(sessions, request)?;
+    if session.mode == SessionMode::Guide && !is_guide_op(&request.op) {
+        return Err(error(
+            "mode_violation",
+            "Guide sessions only observe and draw overlays",
+        ));
+    }
     if request.op == "pause" || request.op == "detach" {
         let mut uncertain = false;
+        // Control leaves automation: no helper of this session stays behind.
+        session.worker = None;
+        session.overlay = None;
         if let Some(id) = session.pending.take()
             && let Some(mut operation) = pending.remove(&id)
         {
             uncertain = matches!(operation.request.op.as_str(), "act" | "human_act");
-            terminate(&mut operation.child)?;
+            terminate(&mut operation.worker.child)?;
             let mut failure = error(
                 "cancelled",
                 "Native operation cancelled during control transfer",
@@ -512,6 +819,9 @@ fn dispatch(
         session.input_stamp = None;
         session.visual_targets.clear();
         session.approvals.clear();
+        if let Some(delta) = &mut session.delta_state {
+            delta.reset();
+        }
         let result = json!({"epoch":session.epoch,"paused":true,"uncertain_delivery":uncertain});
         if request.op == "detach" {
             sessions.remove(
@@ -531,6 +841,12 @@ fn dispatch(
     }
     match request.op.as_str() {
         "focus" => {
+            if session.mode != SessionMode::Drive {
+                return Err(error(
+                    "mode_violation",
+                    "Window activation is not allowed in this session mode",
+                ));
+            }
             if pending.values().any(|p| owns_input(&p.request)) {
                 return Err(error(
                     "input_owned",
@@ -541,24 +857,51 @@ fn dispatch(
             session.input_stamp = None;
             session.visual_targets.clear();
             session.approvals.clear();
+            if let Some(delta) = &mut session.delta_state {
+                delta.reset();
+            }
             let mut worker = make_worker("focus");
             worker.window = Some(session.window.clone());
             pending.insert(
                 request.id.clone(),
-                start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                start(
+                    request.clone(),
+                    worker,
+                    tx.clone(),
+                    None,
+                    lease.as_ref(),
+                    session.worker.take(),
+                )?,
             );
             session.pending = Some(request.id.clone());
             Ok(None)
         }
         "observe" => {
+            let payload: ObservePayload = decode_or_default(request.payload.clone())?;
+            if payload.delta_base.as_ref().is_some_and(|id| id.len() > 160) {
+                return Err(error("invalid_id", "Delta base must be bounded"));
+            }
             let mut worker = make_worker("observe");
             worker.window = Some(session.window.clone());
+            worker.protected_regions = session.protected_regions.clone();
+            worker.mode = session.mode;
+            worker.observe_mode = payload.mode;
+            if payload.delta && !payload.full && payload.mode.is_bracketed() {
+                worker.previous = previous_observation(session)?;
+            }
             if !session.paused {
                 worker.expected_input = session.input_stamp.clone();
             }
             pending.insert(
                 request.id.clone(),
-                start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                start(
+                    request.clone(),
+                    worker,
+                    tx.clone(),
+                    None,
+                    lease.as_ref(),
+                    session.worker.take(),
+                )?,
             );
             session.pending = Some(request.id.clone());
             Ok(None)
@@ -592,14 +935,28 @@ fn dispatch(
                         "Visual target cache is full; observe again",
                     ));
                 }
+                let window = observed.os_window()?;
+                let capture = observed.pixels().cloned().ok_or_else(|| {
+                    error(
+                        "visual_capture_required",
+                        "Visual anchors require a bracketed observation with a screenshot",
+                    )
+                })?;
                 let mut worker = make_worker("resolve_target");
-                worker.window = Some(observed.window.clone());
-                worker.capture = Some(observed.screenshot.clone());
+                worker.window = Some(window);
+                worker.capture = Some(capture);
                 worker.observation_id = Some(payload.observation_id);
                 worker.visual_anchor = Some(anchor);
                 pending.insert(
                     request.id.clone(),
-                    start(request.clone(), worker, tx.clone(), None, lease.as_ref())?,
+                    start(
+                        request.clone(),
+                        worker,
+                        tx.clone(),
+                        None,
+                        lease.as_ref(),
+                        session.worker.take(),
+                    )?,
                 );
                 session.pending = Some(request.id.clone());
                 return Ok(None);
@@ -632,9 +989,44 @@ fn dispatch(
             session.observation = None;
             session.visual_targets.clear();
             session.approvals.clear();
+            if let Some(delta) = &mut session.delta_state {
+                delta.reset();
+            }
             Ok(Some(json!({"epoch":session.epoch,"paused":false})))
         }
+        "overlay" => {
+            if session.mode != SessionMode::Guide {
+                return Err(error(
+                    "mode_violation",
+                    "Overlay is only available in guide sessions",
+                ));
+            }
+            let command: OverlayCommand = decode(request.payload.clone())?;
+            command.validate()?;
+            if let Some(id) = &command.observation_id {
+                observation(session, id)?;
+            }
+            if command.verb == OverlayVerb::Clear {
+                session.overlay = None;
+                return serde_json::to_value(command.receipt())
+                    .map(Some)
+                    .map_err(|e| error("serialization", e.to_string()));
+            }
+            let mut process = match session.overlay.take() {
+                Some(process) => process,
+                None => OverlayProcess::start()?,
+            };
+            let shown = process.send(&command, OVERLAY_TIMEOUT)?;
+            session.overlay = Some(process);
+            Ok(Some(shown))
+        }
         "approve" | "act" | "human_act" => {
+            if session.mode == SessionMode::DryRun && request.op == "human_act" {
+                return Err(error(
+                    "mode_violation",
+                    "Dry-run sessions cannot dispatch human input",
+                ));
+            }
             let action: Action = decode(request.payload.clone())?;
             action.validate()?;
             let session_id = request
@@ -669,6 +1061,12 @@ fn dispatch(
                     "Human input requires pausing automation first",
                 ));
             }
+            if action.kind.is_dom() {
+                return Err(error(
+                    "unsupported_action",
+                    "DOM actions require a browser DOM adapter",
+                ));
+            }
             let observed = observation(session, &action.observation_id)?;
             if !observed.complete {
                 return Err(error(
@@ -676,49 +1074,97 @@ fn dispatch(
                     "Cannot act using an incomplete observation",
                 ));
             }
-            let expected_state = state_fingerprint(&observed.nodes)?;
-            let expected_nodes = observed.nodes.clone();
-            let (target, visual_anchor) =
-                if let Some((visual, anchor)) = session.visual_targets.get(&action.target_id) {
+            // The helper compares with a new accessibility walk, which has no
+            // recognized text in it.
+            let expected_nodes = accessibility_nodes(&observed.nodes);
+            let expected_state = state_fingerprint(&expected_nodes)?;
+            // A script has no target on the screen, only the limits of the session.
+            let sandbox = if action.kind.is_script() {
+                let manifest = session.sandbox.clone().ok_or_else(|| {
+                    error(
+                        "sandbox_required",
+                        "Session has no sandbox manifest for script execution",
+                    )
+                })?;
+                let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
+                resolve_script_invocation(&action, &manifest, shell)?;
+                Some(manifest)
+            } else {
+                None
+            };
+            let (target, visual_anchor) = if sandbox.is_some() {
+                (None, None)
+            } else if let Some((visual, anchor)) = session.visual_targets.get(&action.target_id) {
+                if !matches!(action.kind, desktop_core::ActionKind::Click)
+                    || action.x.is_some()
+                    || action.y.is_some()
+                    || action.text.is_some()
+                    || action.scroll_y.is_some()
+                    || action.modifiers.is_some()
+                    || action.key.is_some()
+                {
+                    return Err(error(
+                        "invalid_action",
+                        "Visual targets accept only their bound click offset",
+                    ));
+                }
+                (
+                    Some(ResolvedTarget::Visual {
+                        visual: visual.clone(),
+                    }),
+                    Some(anchor.clone()),
+                )
+            } else {
+                let node = observed
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == action.target_id)
+                    .ok_or_else(|| {
+                        error(
+                            "target_missing",
+                            "Target does not belong to this observation",
+                        )
+                    })?
+                    .clone();
+                if node.source.as_deref() == Some(OCR_TEXT_SOURCE) {
                     if !matches!(action.kind, desktop_core::ActionKind::Click)
                         || action.x.is_some()
                         || action.y.is_some()
-                        || action.text.is_some()
-                        || action.scroll_y.is_some()
                     {
                         return Err(error(
                             "invalid_action",
-                            "Visual targets accept only their bound click offset",
+                            "Recognized text accepts only a click on its middle",
                         ));
                     }
-                    (
-                        ResolvedTarget::Visual {
-                            visual: visual.clone(),
-                        },
-                        Some(anchor.clone()),
-                    )
-                } else {
-                    let node = observed
-                        .nodes
-                        .iter()
-                        .find(|n| n.id == action.target_id)
-                        .ok_or_else(|| {
+                    let (visual, anchor) = click_target(
+                        &observed.os_window()?,
+                        observed.pixels().ok_or_else(|| {
                             error(
-                                "target_missing",
-                                "Target does not belong to this observation",
+                                "visual_capture_required",
+                                "Recognized text has no pixels to click on",
                             )
-                        })?
-                        .clone();
-                    (ResolvedTarget::Semantic { node }, None)
-                };
+                        })?,
+                        &node,
+                        &observed.observation_id,
+                    )?;
+                    (Some(ResolvedTarget::Visual { visual }), Some(anchor))
+                } else {
+                    (Some(ResolvedTarget::Semantic { node }), None)
+                }
+            };
             let needs_approval = match &target {
-                ResolvedTarget::Visual { .. } => true,
-                ResolvedTarget::Semantic { node } => {
+                // What is declared to read gets nothing writable, see `scoped_to`.
+                None => action.effect == Effect::Change,
+                Some(ResolvedTarget::Visual { .. }) => true,
+                Some(ResolvedTarget::Semantic { node }) => {
+                    // Recognized text often repeats a control's name; it must not
+                    // make a trusted selector ambiguous, nor ever satisfy one.
+                    let nodes = accessibility_nodes(&observed.nodes);
                     action.effect == Effect::Change
                         || !session
                             .read_only_targets
                             .iter()
-                            .any(|s| resolve(&observed.nodes, s).is_ok_and(|n| n.id == node.id))
+                            .any(|s| resolve(&nodes, s).is_ok_and(|n| n.id == node.id))
                 }
             };
             if request.op == "approve" {
@@ -760,9 +1206,11 @@ fn dispatch(
                 ));
             }
             let mut worker = make_worker("act");
+            worker.mode = session.mode;
             worker.window = Some(session.window.clone());
             worker.action = Some(action);
-            worker.target = Some(target);
+            worker.target = target;
+            worker.sandbox = sandbox;
             worker.visual_anchor = visual_anchor;
             worker.expected_state = Some(expected_state);
             worker.expected_nodes = Some(expected_nodes);
@@ -775,6 +1223,7 @@ fn dispatch(
                     tx.clone(),
                     Some(binding),
                     lease.as_ref(),
+                    session.worker.take(),
                 )?,
             );
             session.pending = Some(request.id.clone());
@@ -782,6 +1231,69 @@ fn dispatch(
         }
         _ => Err(error("unknown_operation", "Unknown broker operation")),
     }
+}
+
+/// Payload of `observe`. Absent or null means a full observation.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ObservePayload {
+    /// Accept "unchanged" when the accessibility tree and window are the same.
+    /// Off by default: pixels no accessibility node describes can differ.
+    delta: bool,
+    /// Overrides `delta`: take new pixels whatever the tree says.
+    full: bool,
+    /// The observation whose frame the client holds as `screen.delta` baseline.
+    delta_base: Option<String>,
+    /// `semantic` asks for one tree walk and no pixels.
+    mode: ObservationMode,
+}
+fn decode_or_default<T: DeserializeOwned + Default>(v: Value) -> Result<T> {
+    if v.is_null() {
+        return Ok(T::default());
+    }
+    decode(v)
+}
+
+/// What a delta observation may be compared with. An observation past half its
+/// lifetime is not offered: "unchanged" keeps the old capture time, and a tree
+/// that never changes must still yield new pixels before the old ones expire.
+fn previous_observation(session: &Session) -> Result<Option<PreviousObservation>> {
+    let Some(observed) = &session.observation else {
+        return Ok(None);
+    };
+    if !observed.complete
+        || observed.pixels().is_none()
+        || now_ms().saturating_sub(observed.captured_at_ms) > OBSERVATION_TTL_MS / 2
+    {
+        return Ok(None);
+    }
+    Ok(Some(PreviousObservation {
+        observation_id: observed.observation_id.clone(),
+        state: state_fingerprint(&accessibility_nodes(&observed.nodes))?,
+        window: observed.os_window()?,
+    }))
+}
+
+/// Completes an "unchanged" answer with the pixels it refers to and the time
+/// they were captured. They were not read again, so that time must not move.
+fn adopt_previous_pixels(session: &Session, observed: &mut Observation) -> Result<()> {
+    let previous = session
+        .observation
+        .as_ref()
+        .filter(|o| Some(&o.observation_id) == observed.delta_from_observation_id.as_ref())
+        .ok_or_else(|| {
+            error(
+                "stale_observation",
+                "The observation this answer refers to is no longer held",
+            )
+        })?;
+    observed.screenshot = previous.screenshot.clone();
+    observed.captured_at_ms = previous.captured_at_ms;
+    // So was the text read from them.
+    let recognized = previous.nodes.iter().filter(|n| n.source.is_some());
+    observed.nodes.extend(recognized.cloned());
+    observed.ocr_error = previous.ocr_error.clone();
+    Ok(())
 }
 
 fn cache_visual_target(
@@ -809,11 +1321,29 @@ fn cache_observation(session: &mut Session, mut observed: Observation) -> Result
     // after our own actions so intervening hardware input cannot be forgotten by
     // merely requesting another observation.
     session.input_stamp = observed.input_stamp.take();
-    session.window = observed.window.clone();
+    if let Some(window) = observed.surface.os_window() {
+        session.window = window;
+    }
     session.approvals.clear();
     session.visual_targets.clear();
-    let value = serde_json::to_value(&observed)
-        .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
+    // Without pixels there is nothing to encode, and the frame the client holds
+    // stays the baseline.
+    let value = if session.screen_delta && observed.mode.is_bracketed() {
+        let delta = session.delta_state.get_or_insert_with(RegionDelta::new);
+        let ts = if observed.captured_at_ms > 0 {
+            observed.captured_at_ms
+        } else {
+            now_ms()
+        };
+        let wire = delta.encode_observation(&observed, ts)?;
+        serde_json::to_value(&wire)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))?
+    } else {
+        serde_json::to_value(&observed)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))?
+    };
+    // Always retain the full uncropped observation in broker memory for visual
+    // target matching (`resolve_target`).
     session.observation = Some(observed);
     Ok(value)
 }
@@ -827,25 +1357,44 @@ fn suspend_external_interaction(session: &mut Session, response: &Response) {
         // Do not invisibly advance epoch: the host receives the explicit error
         // and calls pause to acquire the next epoch for reconciliation.
         session.paused = true;
+        session.worker = None;
         session.observation = None;
         session.input_stamp = None;
         session.visual_targets.clear();
         session.approvals.clear();
+        if let Some(delta) = &mut session.delta_state {
+            delta.reset();
+        }
     }
 }
 
 fn completed(
-    mut operation: Pending,
+    operation: Pending,
     result: Result<Value>,
     sessions: &mut HashMap<String, Session>,
     counter: &mut u64,
     lease: &mut Option<std::fs::File>,
     pending: &HashMap<String, Pending>,
 ) -> Result<()> {
-    // The helper emits its final response only after native work finishes. Reap it
-    // without allowing a stuck teardown to freeze the broker.
-    terminate(&mut operation.child)?;
-    let request = operation.request;
+    let Pending {
+        worker,
+        request,
+        action_binding,
+        ..
+    } = operation;
+    // The helper answers only after native work finishes, so an answer leaves it
+    // idle and fit for the next request. A transport failure or a timeout does
+    // not, and a probe has no session to keep one for; those are reaped here.
+    let mut idle = None;
+    if request.op == "probe" || matches!(&result, Err(e) if e.code.starts_with("helper_")) {
+        let mut worker = worker;
+        terminate(&mut worker.child)?;
+    } else {
+        idle = Some(SessionWorker {
+            idle_since: Instant::now(),
+            ..worker
+        });
+    }
     let result = (|| -> Result<Value> {
         let value = result?;
         if request.op == "attach" {
@@ -857,23 +1406,43 @@ fn completed(
                 .run_id
                 .clone()
                 .ok_or_else(|| error("run_required", "Missing run ID"))?;
+            let screen_delta = attach
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_SCREEN_DELTA);
             sessions.insert(
                 id.clone(),
                 Session {
                     run_id,
                     epoch: 1,
+                    mode: attach.mode,
                     paused: false,
                     window: window.clone(),
                     observation: None,
                     input_stamp: None,
                     visual_targets: HashMap::new(),
                     read_only_targets: attach.read_only_targets,
+                    protected_regions: attach.protected_regions,
+                    sandbox: attach.sandbox,
                     approvals: HashMap::new(),
                     actions: HashMap::new(),
                     pending: None,
+                    worker: idle.take(),
+                    screen_delta,
+                    delta_state: if screen_delta {
+                        Some(RegionDelta::new())
+                    } else {
+                        None
+                    },
+                    overlay: None,
                 },
             );
-            return Ok(json!({"session_id":id,"epoch":1,"window":window}));
+            let surface = Surface::from(window.clone());
+            let mut reply = json!({"session_id":id,"epoch":1,"surface":surface,"window":window,"mode":attach.mode});
+            if screen_delta {
+                reply["capabilities"] = json!([CAPABILITY_SCREEN_DELTA]);
+            }
+            return Ok(reply);
         }
         if let Some(id) = &request.session_id {
             let session = sessions
@@ -888,7 +1457,8 @@ fn completed(
             if request.op == "focus" {
                 let window: Window = decode(value)?;
                 session.window = window.clone();
-                return Ok(json!({"window": window, "epoch": session.epoch}));
+                let surface = Surface::from(window.clone());
+                return Ok(json!({"surface": surface, "window": window, "epoch": session.epoch}));
             }
             if request.op == "resolve_target" {
                 let target: ResolvedTarget = decode(value.clone())?;
@@ -918,12 +1488,37 @@ fn completed(
             }
             if request.op == "observe" {
                 let mut observation: Observation = decode(value)?;
+                if observation.unchanged {
+                    adopt_previous_pixels(session, &mut observation)?;
+                }
+                let payload: ObservePayload = decode_or_default(request.payload.clone())?;
+                if let Some(delta) = &mut session.delta_state {
+                    delta.expect_baseline(payload.delta_base.as_deref());
+                }
                 *counter += 1;
                 observation.observation_id = format!("observation-{}-{counter}", now_ms());
                 observation.epoch = session.epoch;
+                observation
+                    .timings
+                    .get_or_insert_with(Default::default)
+                    .worker_spawn_ms = Some(operation.worker_spawn_ms);
                 // Keep one bounded raw frame only in memory for supervised visual
                 // matching. Observation replacement/control transfer drops it.
                 return cache_observation(session, observation);
+            }
+            if matches!(request.op.as_str(), "act" | "human_act") {
+                // The helper answered after native work, so an answer that
+                // cannot be read says nothing about whether input was sent.
+                let mut receipt: Receipt = decode(value).map_err(DesktopError::uncertain)?;
+                if let Some(stamp) = receipt.input_stamp.take() {
+                    session.input_stamp = Some(stamp);
+                }
+                receipt
+                    .timings
+                    .get_or_insert_with(Default::default)
+                    .worker_spawn_ms = Some(operation.worker_spawn_ms);
+                return serde_json::to_value(&receipt)
+                    .map_err(|e| DesktopError::new("serialization", e.to_string()));
             }
         }
         Ok(value)
@@ -941,13 +1536,19 @@ fn completed(
         && let Some(session) = sessions.get_mut(id)
     {
         session.pending = None;
+        // A person holds the controls while paused; nothing native stays warm.
+        if !session.paused {
+            session.worker = idle.take();
+        }
         suspend_external_interaction(session, &response);
         if matches!(request.op.as_str(), "act" | "human_act") {
             session.observation = None;
             session.visual_targets.clear();
             session.approvals.clear();
-            if let (Some(binding), Ok(action)) =
-                (operation.action_binding, decode::<Action>(request.payload))
+            if let Some(delta) = &mut session.delta_state {
+                delta.reset();
+            }
+            if let (Some(binding), Ok(action)) = (action_binding, decode::<Action>(request.payload))
             {
                 session.actions.insert(
                     (action.action_id, action.recovery_scope),
@@ -956,6 +1557,7 @@ fn completed(
             }
         }
     }
+    drop(idle);
     release_idle_lease(lease, sessions, pending);
     output(response)
 }
@@ -1098,6 +1700,7 @@ fn serve() -> Result<()> {
             Ok(Event::Invalid(e)) => output(Response::failure("invalid", e))?,
             Ok(Event::Eof) => {
                 pending.clear();
+                sessions.clear();
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -1105,12 +1708,12 @@ fn serve() -> Result<()> {
         }
         let expired: Vec<_> = pending
             .iter()
-            .filter(|(_, p)| p.started.elapsed() > HELPER_TIMEOUT)
+            .filter(|(_, p)| p.started.elapsed() > p.deadline)
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
             if let Some(mut operation) = pending.remove(&id) {
-                let _killed = operation.child.kill();
+                let _killed = operation.worker.child.kill();
                 completed(
                     operation,
                     Err(error("helper_timeout", "Native helper deadline exceeded")),
@@ -1128,6 +1731,7 @@ fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use desktop_core::NodeHandle;
     // The lease deliberately crosses exec. Serialize fixture spawns so another
     // concurrent test cannot inherit a lease whose ownership it is not testing.
     use crate::platform::CHILD_FIXTURE_LOCK;
@@ -1147,6 +1751,7 @@ mod tests {
             Session {
                 run_id: "r".into(),
                 epoch: 2,
+                mode: SessionMode::Drive,
                 paused: false,
                 window: Window {
                     pid: 1,
@@ -1161,9 +1766,15 @@ mod tests {
                 input_stamp: None,
                 visual_targets: HashMap::new(),
                 read_only_targets: vec![],
+                protected_regions: vec![],
+                sandbox: None,
                 approvals: HashMap::new(),
                 actions: HashMap::new(),
                 pending: None,
+                worker: None,
+                screen_delta: false,
+                delta_state: None,
+                overlay: None,
             },
         );
         let request = Request {
@@ -1202,38 +1813,48 @@ mod tests {
             enabled: true,
             editable: true,
             actions: vec!["set_value".into()],
-            native_path: vec![],
+            handle: NodeHandle::os_path(vec![]),
+            ..desktop_core::Node::default()
         };
         let observation = Observation {
             observation_id: "observed".into(),
             epoch: 1,
             captured_at_ms: now_ms(),
             tree_at_ms: now_ms(),
-            window: window.clone(),
+            surface: Surface::from(window.clone()),
             nodes: vec![node],
-            screenshot: desktop_core::Screenshot {
+            screenshot: Some(desktop_core::Screenshot {
                 mime_type: "image/png".into(),
                 base64: String::new(),
                 width: 100,
                 height: 100,
-            },
+                delta_rect: None,
+            }),
             complete: true,
             pointer_motion: false,
             input_stamp: None,
             truncated_reason: None,
+            ..Observation::default()
         };
         let session = Session {
             run_id: "run".into(),
             epoch: 1,
+            mode: SessionMode::Drive,
             paused: false,
             window,
             observation: Some(observation),
             input_stamp: None,
             visual_targets: HashMap::new(),
             read_only_targets: vec![],
+            protected_regions: vec![],
+            sandbox: None,
             approvals: HashMap::new(),
             actions: HashMap::new(),
             pending: None,
+            worker: None,
+            screen_delta: false,
+            delta_state: None,
+            overlay: None,
         };
         let request = Request {
             id: "request".into(),
@@ -1280,6 +1901,9 @@ mod tests {
                 height: 100,
             },
             click: desktop_core::PixelPoint { x: 4, y: 4 },
+            scale_tolerance: 0.0,
+            max_channel_diff: 0,
+            min_similarity: 0.0,
         };
         // This policy fixture represents a matcher result already in the broker
         // cache. PNG decoding/uniqueness have separate core matcher regressions.
@@ -1324,6 +1948,39 @@ mod tests {
             panic!("private admission baseline must be retained")
         };
         assert_eq!(counters, &[73; 15]);
+
+        let mut linux_observed = session.observation.clone().unwrap();
+        linux_observed.input_stamp = Some(InputStamp::LinuxX11 {
+            idle_time_ms: 500,
+            sampled_at_ms: 12_345,
+            keyboard_idle_ms: Some(500),
+            pointer_idle_ms: Some(800),
+            active_counts: [0, 0],
+        });
+        let linux_public = cache_observation(session, linux_observed).unwrap();
+        assert!(linux_public.get("input_stamp").is_none());
+        assert!(matches!(
+            session.input_stamp.as_ref(),
+            Some(InputStamp::LinuxX11 {
+                idle_time_ms: 500,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn windows_input_stamp_is_cached_privately_and_omitted_from_public_observation() {
+        let (mut sessions, _) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        let mut observed = session.observation.clone().unwrap();
+        observed.input_stamp = Some(InputStamp::windows_last_input(912_345));
+        let public = cache_observation(session, observed).unwrap();
+        assert!(public.get("input_stamp").is_none());
+        assert!(session.observation.as_ref().unwrap().input_stamp.is_none());
+        assert_eq!(
+            session.input_stamp,
+            Some(InputStamp::windows_last_input(912_345))
+        );
     }
 
     #[test]
@@ -1660,9 +2317,11 @@ mod tests {
         let mut pending = HashMap::from([(
             "inflight".into(),
             Pending {
-                child: SupervisedChild::new(child).unwrap(),
+                worker: SessionWorker::from_blocked_child(SupervisedChild::new(child).unwrap()),
                 request: pause.clone(),
                 started: Instant::now(),
+                deadline: HELPER_TIMEOUT,
+                worker_spawn_ms: 0,
                 action_binding: Some("cancelled-binding".into()),
             },
         )]);
@@ -1764,7 +2423,17 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
-    fn spawn_blocked_helper() -> SupervisedChild {
+    impl SessionWorker {
+        fn from_blocked_child(child: SupervisedChild) -> Self {
+            let (req_tx, _) = mpsc::sync_channel(1);
+            Self {
+                req_tx,
+                child,
+                idle_since: Instant::now(),
+            }
+        }
+    }
+    fn spawn_blocked_helper() -> SessionWorker {
         let child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -1775,7 +2444,7 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        SupervisedChild::new(child).unwrap()
+        SessionWorker::from_blocked_child(SupervisedChild::new(child).unwrap())
     }
 
     #[test]
@@ -1797,9 +2466,11 @@ mod tests {
         let mut pending = HashMap::from([(
             "obs-1".into(),
             Pending {
-                child: spawn_blocked_helper(),
+                worker: spawn_blocked_helper(),
                 request: observe_req,
                 started: Instant::now(),
+                deadline: HELPER_TIMEOUT,
+                worker_spawn_ms: 0,
                 action_binding: None,
             },
         )]);
@@ -1809,7 +2480,7 @@ mod tests {
             pending.insert(
                 probe_id.clone(),
                 Pending {
-                    child: spawn_blocked_helper(),
+                    worker: spawn_blocked_helper(),
                     request: Request {
                         id: probe_id,
                         op: "probe".into(),
@@ -1819,6 +2490,8 @@ mod tests {
                         payload: json!({}),
                     },
                     started: Instant::now(),
+                    deadline: HELPER_TIMEOUT,
+                    worker_spawn_ms: 0,
                     action_binding: None,
                 },
             );
@@ -1931,9 +2604,11 @@ mod tests {
         pending.insert(
             "act-1".into(),
             Pending {
-                child: spawn_blocked_helper(),
+                worker: spawn_blocked_helper(),
                 request: act_req,
                 started: Instant::now(),
+                deadline: HELPER_TIMEOUT,
+                worker_spawn_ms: 0,
                 action_binding: Some("binding".into()),
             },
         );
@@ -1964,5 +2639,1219 @@ mod tests {
 
         // Clean up remaining helper processes.
         pending.clear();
+    }
+
+    fn test_png_base64(
+        width: u32,
+        height: u32,
+        fill: [u8; 3],
+        patch: Option<([u32; 4], [u8; 3])>,
+    ) -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let mut img = image::RgbImage::from_pixel(width, height, image::Rgb(fill));
+        if let Some(([x0, y0, w, h], color)) = patch {
+            for y in y0..(y0 + h) {
+                for x in x0..(x0 + w) {
+                    img.put_pixel(x, y, image::Rgb(color));
+                }
+            }
+        }
+        let png = crate::region_delta::encode_rgb_png(&img).unwrap();
+        STANDARD.encode(png)
+    }
+
+    #[test]
+    fn screen_delta_cache_observation_emits_keyframe_unchanged_region_and_heartbeat() {
+        let (mut sessions, _) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        session.screen_delta = true;
+        session.delta_state = Some(RegionDelta::new());
+
+        let base_png = test_png_base64(64, 64, [20, 30, 40], None);
+        let mut obs = session.observation.clone().unwrap();
+        let shot = obs.screenshot.as_mut().unwrap();
+        shot.width = 64;
+        shot.height = 64;
+        shot.base64 = base_png.clone();
+        obs.captured_at_ms = 1_000;
+
+        // 1. Keyframe
+        let wire1: Observation =
+            serde_json::from_value(cache_observation(session, obs.clone()).unwrap()).unwrap();
+        assert_eq!(wire1.changed_rect, Some(vec![0, 0, 64, 64]));
+        assert_eq!(wire1.verified_t, Some(1_000));
+        assert!(!wire1.heartbeat);
+        assert!(wire1.pixels().unwrap().delta_rect.is_none());
+
+        // 2. Unchanged -> empty base64 on wire, full screenshot retained in broker memory.
+        obs.captured_at_ms = 1_400;
+        let wire2: Observation =
+            serde_json::from_value(cache_observation(session, obs.clone()).unwrap()).unwrap();
+        assert_eq!(wire2.changed_rect, Some(vec![]));
+        assert_eq!(wire2.verified_t, Some(1_400));
+        assert!(!wire2.heartbeat);
+        assert!(wire2.pixels().is_none());
+        assert!(session.observation.as_ref().unwrap().pixels().is_some());
+
+        // 3. Small region change -> cropped payload with delta_rect.
+        obs.screenshot.as_mut().unwrap().base64 = test_png_base64(
+            64,
+            64,
+            [20, 30, 40],
+            Some(([8, 12, 10, 10], [200, 210, 220])),
+        );
+        obs.captured_at_ms = 1_600;
+        let wire3: Observation =
+            serde_json::from_value(cache_observation(session, obs.clone()).unwrap()).unwrap();
+        assert_eq!(wire3.changed_rect, Some(vec![8, 12, 10, 10]));
+        assert_eq!(wire3.pixels().unwrap().delta_rect, Some([8, 12, 10, 10]));
+        assert_eq!(wire3.verified_t, Some(1_600));
+        assert!(!wire3.heartbeat);
+
+        // 4. Heartbeat after 1s unchanged -> full PNG with changed_rect: [] and heartbeat: true.
+        obs.captured_at_ms = 2_600;
+        let wire4: Observation =
+            serde_json::from_value(cache_observation(session, obs).unwrap()).unwrap();
+        assert_eq!(wire4.changed_rect, Some(vec![]));
+        assert!(wire4.pixels().unwrap().delta_rect.is_none());
+        assert_eq!(wire4.verified_t, Some(2_600));
+        assert!(wire4.heartbeat);
+    }
+
+    #[test]
+    fn legacy_session_without_screen_delta_omits_delta_fields() {
+        let (mut sessions, _) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        let mut obs = session.observation.clone().unwrap();
+        let shot = obs.screenshot.as_mut().unwrap();
+        shot.width = 32;
+        shot.height = 32;
+        shot.base64 = test_png_base64(32, 32, [50, 50, 50], None);
+        let val = cache_observation(session, obs).unwrap();
+        assert!(val.get("changed_rect").is_none());
+        assert!(val.get("verified_t").is_none());
+        assert!(val.get("heartbeat").is_none());
+        assert!(val["screenshot"].get("delta_rect").is_none());
+    }
+
+    #[test]
+    fn persistent_worker_fixture_loop() {
+        if std::env::var_os("MANVI_TEST_PERSISTENT_WORKER").is_none() {
+            return;
+        }
+        {
+            let stdout = io::stdout();
+            let mut writer = stdout.lock();
+            writer.write_all(b"MANVI_FIXTURE_READY\n").unwrap();
+            writer.flush().unwrap();
+        }
+        let mut reader = BufReader::new(io::stdin());
+        let my_pid = std::process::id();
+        while let Ok(Some(bytes)) = read_bounded(&mut reader, MAX_WORKER_REQUEST_BYTES) {
+            let req: WorkerRequest = serde_json::from_slice(&bytes).unwrap();
+            let resp = match req.op.as_str() {
+                "attach" => {
+                    let attach = req.attach.unwrap();
+                    let window = Window {
+                        pid: attach.pid,
+                        window_id: 7,
+                        title: format!("pid:{my_pid}"),
+                        process_identity: format!("{}:1:/bank", attach.pid),
+                        bounds: desktop_core::Bounds {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 100.0,
+                            height: 100.0,
+                        },
+                        foreground: true,
+                        scale: 1.0,
+                    };
+                    Response::success("worker", serde_json::to_value(window).unwrap())
+                }
+                "observe" => {
+                    let win = req.window.unwrap();
+                    if win.title == "CRASH" {
+                        std::process::exit(99);
+                    }
+                    if win.title == "HANG" {
+                        let mut sink = Vec::new();
+                        let _ = std::io::Read::read_to_end(&mut reader, &mut sink);
+                        break;
+                    }
+                    let node = desktop_core::Node {
+                        id: "btn-1".into(),
+                        role: "button".into(),
+                        name: "Search".into(),
+                        value: None,
+                        identifier: None,
+                        parent: None,
+                        bounds: Some(win.bounds),
+                        enabled: true,
+                        editable: false,
+                        actions: vec!["press".into()],
+                        handle: desktop_core::NodeHandle::os_path(vec![0]),
+                        ..desktop_core::Node::default()
+                    };
+                    // Answers "unchanged" exactly when the broker offers something
+                    // to compare with, as observe_delta does for an idle window.
+                    let unchanged = req.previous.is_some();
+                    let semantic = req.observe_mode == ObservationMode::Semantic;
+                    let obs = Observation {
+                        captured_at_ms: if unchanged { 0 } else { now_ms() },
+                        tree_at_ms: now_ms(),
+                        surface: Surface::from(Window {
+                            title: format!("pid:{my_pid}"),
+                            ..win
+                        }),
+                        nodes: if unchanged || semantic {
+                            vec![node]
+                        } else {
+                            let text = desktop_core::Node {
+                                id: "ocr-0".into(),
+                                source: Some(OCR_TEXT_SOURCE.into()),
+                                ..node.clone()
+                            };
+                            vec![node, text]
+                        },
+                        screenshot: if unchanged || semantic {
+                            None
+                        } else {
+                            Some(desktop_core::Screenshot {
+                                mime_type: "image/png".into(),
+                                base64: "AAAA".into(),
+                                width: 100,
+                                height: 100,
+                                delta_rect: None,
+                            })
+                        },
+                        unchanged,
+                        mode: req.observe_mode,
+                        delta_from_observation_id: req.previous.map(|p| p.observation_id),
+                        complete: true,
+                        ..Observation::default()
+                    };
+                    Response::success("worker", serde_json::to_value(obs).unwrap())
+                }
+                "act" => {
+                    let action = req.action.unwrap();
+                    let receipt = desktop_core::Receipt {
+                        action_id: action.action_id,
+                        delivery: Delivery::Sent,
+                        dispatched_at_ms: now_ms(),
+                        verified: true,
+                        pointer_motion: false,
+                        input_stamp: None,
+                        script_result: None,
+                        timings: None,
+                        readback: None,
+                    };
+                    Response::success("worker", serde_json::to_value(receipt).unwrap())
+                }
+                other => Response::failure("worker", error("unknown", other)),
+            };
+            output(resp).unwrap();
+        }
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn persistent_worker_reuses_one_pid_and_respawns_after_crash_or_timeout() {
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        struct ResetFixture;
+        impl Drop for ResetFixture {
+            fn drop(&mut self) {
+                *TEST_WORKER_FIXTURE.lock().unwrap() = None;
+            }
+        }
+        *TEST_WORKER_FIXTURE.lock().unwrap() =
+            Some("broker::tests::persistent_worker_fixture_loop");
+        let _reset = ResetFixture;
+
+        let lease_path = std::env::temp_dir().join(format!(
+            "manvi-persistent-worker-test-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let lease_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&lease_path)
+            .unwrap();
+        lease_file.try_lock().unwrap();
+        let mut lease = Some(lease_file);
+        let mut sessions = HashMap::new();
+        let mut pending = HashMap::new();
+        let (tx, rx) = mpsc::sync_channel(32);
+        let mut counter = 0u64;
+
+        let run_rpc = |req: Request,
+                       sessions: &mut HashMap<String, Session>,
+                       pending: &mut HashMap<String, Pending>,
+                       counter: &mut u64,
+                       lease: &mut Option<std::fs::File>| {
+            assert!(
+                dispatch(&req, sessions, pending, &tx, counter, lease)
+                    .unwrap()
+                    .is_none()
+            );
+            let (id, result) = loop {
+                let Event::Done(id, result) = rx.recv_timeout(Duration::from_secs(5)).unwrap()
+                else {
+                    panic!("expected Done event");
+                };
+                if pending.contains_key(&id) {
+                    break (id, result);
+                }
+            };
+            assert_eq!(id, req.id);
+            let op = pending.remove(&id).unwrap();
+            completed(op, result, sessions, counter, lease, pending).unwrap();
+        };
+
+        // 1. Attach spawns a session worker and transfers it into Session.
+        run_rpc(
+            Request {
+                id: "req-attach".into(),
+                op: "attach".into(),
+                session_id: None,
+                run_id: Some("run-1".into()),
+                epoch: None,
+                payload: json!({
+                    "pid": 42,
+                    "read_only_targets": [{"role": "button", "name": "Search"}]
+                }),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        assert_eq!(sessions.len(), 1);
+        let session_id = sessions.keys().next().unwrap().clone();
+        let pid_after_attach = sessions[&session_id].worker.as_ref().unwrap().child.id();
+
+        // 2. Observe reuses the exact same worker PID.
+        run_rpc(
+            Request {
+                id: "req-observe".into(),
+                op: "observe".into(),
+                session_id: Some(session_id.clone()),
+                run_id: Some("run-1".into()),
+                epoch: Some(1),
+                payload: json!({}),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        let pid_after_observe = sessions[&session_id].worker.as_ref().unwrap().child.id();
+        assert_eq!(pid_after_attach, pid_after_observe);
+        let obs = sessions[&session_id].observation.as_ref().unwrap();
+        assert_eq!(obs.surface.title(), format!("pid:{pid_after_attach}"));
+        let obs_id = obs.observation_id.clone();
+
+        // 3. Act reuses the exact same worker PID.
+        run_rpc(
+            Request {
+                id: "req-act".into(),
+                op: "act".into(),
+                session_id: Some(session_id.clone()),
+                run_id: Some("run-1".into()),
+                epoch: Some(1),
+                payload: json!({
+                    "action_id": "act-1",
+                    "observation_id": obs_id,
+                    "target_id": "btn-1",
+                    "kind": "press",
+                    "effect": "read"
+                }),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        let pid_after_act = sessions[&session_id].worker.as_ref().unwrap().child.id();
+        assert_eq!(pid_after_attach, pid_after_act);
+
+        // 4. Simulated crash: worker exits mid-observe -> broker clears worker and respawns cleanly on next observe.
+        sessions.get_mut(&session_id).unwrap().window.title = "CRASH".into();
+        run_rpc(
+            Request {
+                id: "req-observe-crash".into(),
+                op: "observe".into(),
+                session_id: Some(session_id.clone()),
+                run_id: Some("run-1".into()),
+                epoch: Some(1),
+                payload: json!({}),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        assert!(sessions[&session_id].worker.is_none());
+
+        sessions.get_mut(&session_id).unwrap().window.title = "OK".into();
+        run_rpc(
+            Request {
+                id: "req-observe-after-crash".into(),
+                op: "observe".into(),
+                session_id: Some(session_id.clone()),
+                run_id: Some("run-1".into()),
+                epoch: Some(1),
+                payload: json!({}),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        let pid_after_crash = sessions[&session_id].worker.as_ref().unwrap().child.id();
+        assert_ne!(pid_after_crash, pid_after_attach);
+
+        // 5. Simulated timeout: worker hangs -> broker kills it, clears worker, and respawns cleanly on next observe.
+        sessions.get_mut(&session_id).unwrap().window.title = "HANG".into();
+        let hang_req = Request {
+            id: "req-observe-hang".into(),
+            op: "observe".into(),
+            session_id: Some(session_id.clone()),
+            run_id: Some("run-1".into()),
+            epoch: Some(1),
+            payload: json!({}),
+        };
+        assert!(
+            dispatch(
+                &hang_req,
+                &mut sessions,
+                &mut pending,
+                &tx,
+                &mut counter,
+                &mut lease,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let mut hung = pending.remove("req-observe-hang").unwrap();
+        let _ = hung.worker.child.kill();
+        completed(
+            hung,
+            Err(error("helper_timeout", "Native helper deadline exceeded")),
+            &mut sessions,
+            &mut counter,
+            &mut lease,
+            &pending,
+        )
+        .unwrap();
+        assert!(sessions[&session_id].worker.is_none());
+
+        sessions.get_mut(&session_id).unwrap().window.title = "OK".into();
+        run_rpc(
+            Request {
+                id: "req-observe-after-timeout".into(),
+                op: "observe".into(),
+                session_id: Some(session_id.clone()),
+                run_id: Some("run-1".into()),
+                epoch: Some(1),
+                payload: json!({}),
+            },
+            &mut sessions,
+            &mut pending,
+            &mut counter,
+            &mut lease,
+        );
+        let pid_after_timeout = sessions[&session_id].worker.as_ref().unwrap().child.id();
+        assert_ne!(pid_after_timeout, pid_after_crash);
+
+        // 6. Detach terminates the persistent worker and releases the session.
+        let detach_req = Request {
+            id: "req-detach".into(),
+            op: "detach".into(),
+            session_id: Some(session_id.clone()),
+            run_id: Some("run-1".into()),
+            epoch: Some(1),
+            payload: json!({}),
+        };
+        dispatch(
+            &detach_req,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut counter,
+            &mut lease,
+        )
+        .unwrap();
+        assert!(sessions.is_empty());
+        release_idle_lease(&mut lease, &sessions, &pending);
+        assert!(lease.is_none());
+        let _ = std::fs::remove_file(lease_path);
+    }
+
+    /// A broker whose helpers are `persistent_worker_fixture_loop` processes.
+    struct Rig {
+        sessions: HashMap<String, Session>,
+        pending: HashMap<String, Pending>,
+        tx: mpsc::SyncSender<Event>,
+        rx: mpsc::Receiver<Event>,
+        counter: u64,
+        lease: Option<std::fs::File>,
+        lease_path: std::path::PathBuf,
+        calls: usize,
+        _serial: std::sync::MutexGuard<'static, ()>,
+    }
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            *TEST_WORKER_FIXTURE.lock().unwrap() = None;
+            let _ = std::fs::remove_file(&self.lease_path);
+        }
+    }
+    impl Rig {
+        fn new(name: &str) -> Self {
+            let serial = CHILD_FIXTURE_LOCK.lock().unwrap();
+            *TEST_WORKER_FIXTURE.lock().unwrap() =
+                Some("broker::tests::persistent_worker_fixture_loop");
+            let lease_path = std::env::temp_dir().join(format!(
+                "manvi-{name}-{}-{}",
+                std::process::id(),
+                now_ms()
+            ));
+            let lease = std::fs::File::create_new(&lease_path).unwrap();
+            let (tx, rx) = mpsc::sync_channel(32);
+            Self {
+                sessions: HashMap::new(),
+                pending: HashMap::new(),
+                tx,
+                rx,
+                counter: 0,
+                lease: Some(lease),
+                lease_path,
+                calls: 0,
+                _serial: serial,
+            }
+        }
+        fn send(&mut self, op: &str, session: Option<&str>, payload: Value) -> Option<Value> {
+            self.calls += 1;
+            let request = Request {
+                id: format!("call-{}", self.calls),
+                op: op.into(),
+                session_id: session.map(str::to_owned),
+                run_id: Some("run".into()),
+                epoch: session.map(|id| self.sessions[id].epoch),
+                payload,
+            };
+            dispatch(
+                &request,
+                &mut self.sessions,
+                &mut self.pending,
+                &self.tx,
+                &mut self.counter,
+                &mut self.lease,
+            )
+            .unwrap()
+        }
+        fn finish(&mut self) {
+            let Event::Done(id, result) = self.rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected Done")
+            };
+            let operation = self.pending.remove(&id).unwrap();
+            completed(
+                operation,
+                result,
+                &mut self.sessions,
+                &mut self.counter,
+                &mut self.lease,
+                &self.pending,
+            )
+            .unwrap();
+        }
+        fn attach(&mut self) -> String {
+            let before: HashSet<String> = self.sessions.keys().cloned().collect();
+            assert!(self.send("attach", None, json!({"pid": 42})).is_none());
+            self.finish();
+            let id = self.sessions.keys().find(|id| !before.contains(*id));
+            id.expect("attach made a session").clone()
+        }
+        fn observe(&mut self, session: &str, payload: Value) -> &Observation {
+            assert!(self.send("observe", Some(session), payload).is_none());
+            self.finish();
+            self.sessions[session].observation.as_ref().unwrap()
+        }
+        fn warm(&self) -> usize {
+            self.sessions
+                .values()
+                .filter(|s| s.worker.is_some())
+                .count()
+        }
+    }
+
+    #[test]
+    fn a_semantic_observation_has_no_pixels_and_no_delta() {
+        let mut rig = Rig::new("semantic");
+        let session = rig.attach();
+        rig.observe(&session, Value::Null);
+        let seen = rig
+            .observe(&session, json!({"mode": "semantic", "delta": true}))
+            .clone();
+        assert_eq!(seen.mode, ObservationMode::Semantic);
+        assert!(!seen.unchanged && seen.screenshot.is_none());
+        // It has no pixels to answer a later delta request with.
+        assert!(!rig.observe(&session, json!({"delta": true})).unchanged);
+    }
+
+    #[test]
+    fn a_delta_observation_keeps_the_pixels_and_their_capture_time() {
+        let mut rig = Rig::new("delta");
+        let session = rig.attach();
+        let first = rig.observe(&session, json!({"delta": true})).clone();
+        assert!(!first.unchanged, "there was nothing to compare with");
+
+        let same = rig.observe(&session, json!({"delta": true})).clone();
+        assert!(same.unchanged);
+        assert_eq!(
+            same.delta_from_observation_id.as_deref(),
+            Some(first.observation_id.as_str())
+        );
+        assert_ne!(same.observation_id, first.observation_id);
+        assert_eq!(same.nodes.len(), 2, "text read from the same pixels stays");
+        assert_eq!(
+            same.pixels().unwrap().base64,
+            first.pixels().unwrap().base64
+        );
+        assert_eq!(
+            same.captured_at_ms, first.captured_at_ms,
+            "pixels that were not read again must not look fresh"
+        );
+
+        // Delta is opt-in, and `full` wins over it.
+        assert!(!rig.observe(&session, Value::Null).unchanged);
+        assert!(
+            !rig.observe(&session, json!({"delta": true, "full": true}))
+                .unchanged
+        );
+        // Old pixels are taken again before they expire, incomplete ones always.
+        let age = OBSERVATION_TTL_MS / 2 + 1_000;
+        let held = rig.sessions.get_mut(&session).unwrap();
+        held.observation.as_mut().unwrap().captured_at_ms -= age;
+        assert!(!rig.observe(&session, json!({"delta": true})).unchanged);
+        let held = rig.sessions.get_mut(&session).unwrap();
+        held.observation.as_mut().unwrap().complete = false;
+        assert!(!rig.observe(&session, json!({"delta": true})).unchanged);
+    }
+
+    #[test]
+    fn warm_workers_count_against_the_helper_limit() {
+        let mut rig = Rig::new("evict");
+        let ids: Vec<String> = (0..MAX_HELPERS).map(|_| rig.attach()).collect();
+        assert_eq!(rig.warm(), MAX_HELPERS);
+        let first = rig.sessions[&ids[0]].worker.as_ref().unwrap().child.id();
+        // Using a warm worker evicts nobody.
+        rig.observe(&ids[0], Value::Null);
+        assert_eq!(rig.warm(), MAX_HELPERS);
+        assert_eq!(
+            rig.sessions[&ids[0]].worker.as_ref().unwrap().child.id(),
+            first
+        );
+        // One more session ends the longest-idle helper, now the second one.
+        rig.attach();
+        assert_eq!(rig.warm(), MAX_HELPERS);
+        assert!(rig.sessions[&ids[1]].worker.is_none());
+        // Its session works on with a new helper.
+        assert!(rig.observe(&ids[1], Value::Null).complete);
+        assert_eq!(rig.warm(), MAX_HELPERS);
+    }
+
+    #[test]
+    fn no_worker_stays_warm_while_a_person_has_control() {
+        let mut rig = Rig::new("pause");
+        let session = rig.attach();
+        assert_eq!(rig.warm(), 1);
+        let started = Instant::now();
+        rig.send("pause", Some(&session), json!({}));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(rig.warm(), 0);
+        // Observing for the resume does not leave one behind either.
+        rig.observe(&session, Value::Null);
+        assert_eq!(rig.warm(), 0);
+    }
+
+    #[test]
+    fn observe_refuses_unknown_payload_fields() {
+        let (mut sessions, mut request) = fixture();
+        request.op = "observe".into();
+        request.payload = json!({"delta": true, "force": true});
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "invalid_request"
+        );
+    }
+
+    #[test]
+    fn recognized_text_accepts_only_an_approved_click() {
+        let (mut sessions, mut request) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        // Even a trusted read-only selector that matches does not exempt it.
+        session.read_only_targets.push(Selector {
+            name: Some("Approve Wire".into()),
+            ..Selector::default()
+        });
+        let observed = session.observation.as_mut().unwrap();
+        let mut pixels = [200u8, 200, 200, 255].repeat(100 * 100);
+        pixels[(15 * 100 + 30) * 4] = 0;
+        observed.screenshot = Some(desktop_core::encode_screenshot(100, 100, pixels).unwrap());
+        observed.nodes.push(desktop_core::Node {
+            id: "ocr-0".into(),
+            role: "text".into(),
+            name: "Approve Wire".into(),
+            bounds: Some(Bounds {
+                x: 10.0,
+                y: 10.0,
+                width: 40.0,
+                height: 15.0,
+            }),
+            enabled: true,
+            source: Some(OCR_TEXT_SOURCE.into()),
+            ..desktop_core::Node::default()
+        });
+        request.payload = json!({
+            "action_id": "ocr-click",
+            "observation_id": "observed",
+            "target_id": "ocr-0",
+            "kind": "click",
+            "effect": "read"
+        });
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "approval_required"
+        );
+        request.payload["kind"] = json!("press");
+        assert_eq!(
+            dispatch_without_helper(&request, &mut sessions)
+                .unwrap_err()
+                .code,
+            "invalid_action"
+        );
+    }
+
+    #[test]
+    fn attach_refuses_a_protected_region_that_protects_nothing() {
+        let request = Request {
+            id: "attach".into(),
+            op: "attach".into(),
+            session_id: None,
+            run_id: Some("run".into()),
+            epoch: None,
+            payload: json!({
+                "pid": 42,
+                "protected_regions": [{"x": 0.0, "y": 0.0, "width": 0.0, "height": 10.0}]
+            }),
+        };
+        assert_eq!(
+            dispatch_without_helper(&request, &mut HashMap::new())
+                .unwrap_err()
+                .code,
+            "invalid_policy"
+        );
+    }
+
+    #[test]
+    fn visual_resolve_target_refuses_semantic_observation() {
+        let (mut sessions, _) = visual_fixture();
+        let session = sessions.get_mut("session").unwrap();
+        let obs = session.observation.as_mut().unwrap();
+        obs.mode = ObservationMode::Semantic;
+        obs.screenshot = None;
+        let anchor = session.visual_targets.values().next().unwrap().1.clone();
+        let req = Request {
+            id: "resolve-visual".into(),
+            op: "resolve_target".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "observation_id": "observed",
+                "selector": {"visual": anchor}
+            }),
+        };
+        assert_eq!(
+            dispatch_without_helper(&req, &mut sessions)
+                .unwrap_err()
+                .code,
+            "visual_capture_required"
+        );
+    }
+
+    #[test]
+    fn non_drive_modes_reject_focus_and_attach_with_focus() {
+        for mode in ["dry_run", "background", "guide"] {
+            let attach_req = Request {
+                id: format!("attach-{mode}"),
+                op: "attach".into(),
+                session_id: None,
+                run_id: Some("run".into()),
+                epoch: None,
+                payload: json!({"pid": 42, "focus": true, "mode": mode}),
+            };
+            let mut sessions = HashMap::new();
+            assert_eq!(
+                dispatch_without_helper(&attach_req, &mut sessions)
+                    .unwrap_err()
+                    .code,
+                "mode_violation"
+            );
+        }
+        for mode in [
+            SessionMode::DryRun,
+            SessionMode::Background,
+            SessionMode::Guide,
+        ] {
+            let (mut sessions, _) = fixture();
+            sessions.get_mut("session").unwrap().mode = mode;
+            let focus_req = Request {
+                id: "focus".into(),
+                op: "focus".into(),
+                session_id: Some("session".into()),
+                run_id: Some("run".into()),
+                epoch: Some(1),
+                payload: Value::Null,
+            };
+            assert_eq!(
+                dispatch_without_helper(&focus_req, &mut sessions)
+                    .unwrap_err()
+                    .code,
+                "mode_violation"
+            );
+        }
+    }
+
+    #[test]
+    fn guide_mode_refuses_act_and_non_guide_refuses_overlay() {
+        let (mut sessions, act_req) = fixture();
+        sessions.get_mut("session").unwrap().mode = SessionMode::Guide;
+        assert_eq!(
+            dispatch_without_helper(&act_req, &mut sessions)
+                .unwrap_err()
+                .code,
+            "mode_violation"
+        );
+        let mut human_act = act_req.clone();
+        human_act.op = "human_act".into();
+        sessions.get_mut("session").unwrap().paused = true;
+        assert_eq!(
+            dispatch_without_helper(&human_act, &mut sessions)
+                .unwrap_err()
+                .code,
+            "mode_violation"
+        );
+
+        // Clearing an overlay with no active overlay process succeeds cleanly in guide mode.
+        let clear_req = Request {
+            id: "overlay-clear".into(),
+            op: "overlay".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({"action_id": "guide:end", "verb": "clear"}),
+        };
+        let cleared = dispatch_without_helper(&clear_req, &mut sessions)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared["action_id"], "guide:end");
+        assert_eq!(cleared["rendered"], false);
+
+        // Non-guide modes reject overlay requests.
+        for mode in [
+            SessionMode::Drive,
+            SessionMode::DryRun,
+            SessionMode::Background,
+        ] {
+            let (mut sessions, _) = fixture();
+            sessions.get_mut("session").unwrap().mode = mode;
+            assert_eq!(
+                dispatch_without_helper(&clear_req, &mut sessions)
+                    .unwrap_err()
+                    .code,
+                "mode_violation"
+            );
+        }
+    }
+
+    #[test]
+    fn dry_run_mode_refuses_human_act() {
+        let (mut sessions, mut req) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        session.mode = SessionMode::DryRun;
+        session.paused = true;
+        req.op = "human_act".into();
+        assert_eq!(
+            dispatch_without_helper(&req, &mut sessions)
+                .unwrap_err()
+                .code,
+            "mode_violation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pausing_removes_the_overlay_and_a_stuck_one_does_not_hold_the_broker() {
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        let (mut sessions, _) = fixture();
+        let stuck = || {
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            OverlayProcess::spawn(command).unwrap()
+        };
+        let started = Instant::now();
+        let overlay: OverlayCommand =
+            serde_json::from_value(json!({"action_id": "guide:end", "verb": "clear"})).unwrap();
+        let refused = stuck().send(&overlay, Duration::from_millis(100));
+        assert_eq!(refused.unwrap_err().code, "helper_timeout");
+        assert!(started.elapsed() < Duration::from_secs(5));
+
+        let session = sessions.get_mut("session").unwrap();
+        session.mode = SessionMode::Guide;
+        session.overlay = Some(stuck());
+        let pause = Request {
+            id: "pause".into(),
+            op: "pause".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: Value::Null,
+        };
+        dispatch_without_helper(&pause, &mut sessions).unwrap();
+        assert!(sessions["session"].overlay.is_none());
+    }
+
+    #[test]
+    fn key_chord_approve_and_validation_enforces_normalized_tokens() {
+        let (mut sessions, _) = fixture();
+        let mut pending = HashMap::new();
+        let (tx, _rx) = mpsc::sync_channel(8);
+        let mut counter = 0;
+
+        // Valid key_chord approve succeeds and returns a single-use approval_id.
+        let approve_ok = Request {
+            id: "approve-chord-1".into(),
+            op: "approve".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "action_id": "chord-1",
+                "observation_id": "observed",
+                "target_id": "field",
+                "kind": "key_chord",
+                "modifiers": ["ctrl", "shift"],
+                "key": "tab",
+                "effect": "read"
+            }),
+        };
+        let approved = dispatch(
+            &approve_ok,
+            &mut sessions,
+            &mut pending,
+            &tx,
+            &mut counter,
+            &mut None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(approved["approval_id"].as_str().is_some());
+
+        // Invalid modifier alias ("cmd" instead of normalized "meta") is rejected.
+        let approve_bad_mod = Request {
+            id: "approve-chord-2".into(),
+            op: "approve".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "action_id": "chord-2",
+                "observation_id": "observed",
+                "target_id": "field",
+                "kind": "key_chord",
+                "modifiers": ["cmd"],
+                "key": "f",
+                "effect": "read"
+            }),
+        };
+        assert_eq!(
+            dispatch(
+                &approve_bad_mod,
+                &mut sessions,
+                &mut pending,
+                &tx,
+                &mut counter,
+                &mut None,
+            )
+            .unwrap_err()
+            .code,
+            "invalid_action"
+        );
+
+        // Missing key is rejected.
+        let approve_no_key = Request {
+            id: "approve-chord-3".into(),
+            op: "approve".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload: json!({
+                "action_id": "chord-3",
+                "observation_id": "observed",
+                "target_id": "field",
+                "kind": "key_chord",
+                "modifiers": ["ctrl"],
+                "effect": "read"
+            }),
+        };
+        assert_eq!(
+            dispatch(
+                &approve_no_key,
+                &mut sessions,
+                &mut pending,
+                &tx,
+                &mut counter,
+                &mut None,
+            )
+            .unwrap_err()
+            .code,
+            "invalid_action"
+        );
+    }
+
+    #[test]
+    fn script_action_fails_closed_without_sandbox_manifest() {
+        let (mut sessions, mut request) = fixture();
+        request.payload = json!({
+            "action_id": "script-1",
+            "observation_id": "observed",
+            "target_id": "sandbox",
+            "kind": "run_command",
+            "argv": ["/bin/echo", "hi"],
+            "effect": "read"
+        });
+        let err = dispatch_without_helper(&request, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "sandbox_required");
+        assert_eq!(err.delivery, Delivery::NotSent);
+    }
+
+    #[test]
+    fn change_effect_script_requires_single_use_approval_bound_to_epoch() {
+        let (mut sessions, mut request) = fixture();
+        sessions.get_mut("session").unwrap().sandbox = Some(SandboxManifest {
+            read_paths: vec!["/tmp".into()],
+            write_paths: vec!["/tmp".into()],
+            allowed_binaries: vec!["/bin/sh".into()],
+            network_mode: desktop_core::NetworkEgressMode::DenyAll,
+            network_egress: vec![],
+            denied_paths: vec![],
+            max_timeout_ms: Some(2_000),
+            max_output_bytes: Some(desktop_core::MAX_TEXT_BYTES),
+        });
+        request.payload = json!({
+            "action_id": "script-change-1",
+            "observation_id": "observed",
+            "target_id": "sandbox",
+            "kind": "run_script",
+            "script": "echo ok",
+            "effect": "change"
+        });
+        // Acting without approval_id fails closed before spawning any worker.
+        let err = dispatch_without_helper(&request, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "approval_required");
+        assert_eq!(err.delivery, Delivery::NotSent);
+
+        // Requesting approval binds the exact script action and epoch.
+        let mut approve_req = request.clone();
+        approve_req.id = "approve-1".into();
+        approve_req.op = "approve".into();
+        let approved = dispatch_without_helper(&approve_req, &mut sessions)
+            .unwrap()
+            .unwrap();
+        let approval_id = approved["approval_id"].as_str().unwrap().to_string();
+        assert!(sessions["session"].approvals.contains_key(&approval_id));
+
+        // Mutating the script after approval invalidates the approval binding.
+        let mut tampered = request.clone();
+        tampered.id = "tampered-1".into();
+        tampered.payload = json!({
+            "action_id": "script-change-1",
+            "observation_id": "observed",
+            "target_id": "sandbox",
+            "kind": "run_script",
+            "script": "echo tampered",
+            "effect": "change",
+            "approval_id": approval_id
+        });
+        let err = dispatch_without_helper(&tampered, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "approval_required");
+    }
+
+    #[test]
+    fn attach_rejects_sandbox_manifest_allowing_local_or_devcouncil() {
+        let mut sessions = HashMap::new();
+        let req = Request {
+            id: "attach-bad-sb".into(),
+            op: "attach".into(),
+            session_id: None,
+            run_id: Some("run-1".into()),
+            epoch: None,
+            payload: json!({
+                "pid": 42,
+                "sandbox": {
+                    "read_paths": ["/repo/.devcouncil"],
+                    "allowed_binaries": ["/bin/cat"]
+                }
+            }),
+        };
+        let err = dispatch_without_helper(&req, &mut sessions).unwrap_err();
+        assert_eq!(err.code, "invalid_sandbox");
+    }
+
+    #[test]
+    fn a_script_runs_for_as_long_as_its_manifest_allows() {
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        *TEST_WORKER_FIXTURE.lock().unwrap() = Some("broker::tests::no_such_fixture");
+        let mut worker = WorkerRequest {
+            op: "act".into(),
+            ..WorkerRequest::default()
+        };
+        worker.action = Some(
+            serde_json::from_value(json!({
+                "action_id": "s", "observation_id": "o", "target_id": "t",
+                "kind": "run_script", "script": "true", "effect": "read", "timeout_ms": 60_000,
+            }))
+            .unwrap(),
+        );
+        worker.sandbox = Some(SandboxManifest {
+            max_timeout_ms: Some(30_000),
+            ..SandboxManifest::default()
+        });
+        let (tx, _rx) = mpsc::sync_channel(4);
+        let path = std::env::temp_dir().join(format!("manvi-script-time-{}", std::process::id()));
+        let lease = std::fs::File::create(&path).unwrap();
+        let (_, request) = fixture();
+        let pending = start(request, worker, tx, None, Some(&lease), None);
+        *TEST_WORKER_FIXTURE.lock().unwrap() = None;
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            pending.unwrap().deadline,
+            HELPER_TIMEOUT + Duration::from_secs(30)
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_worker_runs_scripts_by_mode_and_never_without_a_manifest() {
+        let request = |mode, sandbox| {
+            let mut worker = WorkerRequest {
+                op: "act".into(),
+                ..WorkerRequest::default()
+            };
+            worker.mode = mode;
+            worker.sandbox = sandbox;
+            worker.action = Some(
+                serde_json::from_value(json!({
+                    "action_id": "s", "observation_id": "o", "target_id": "t",
+                    "kind": "run_script", "script": "echo ran", "effect": "read",
+                }))
+                .unwrap(),
+            );
+            platform(worker)
+        };
+        let manifest = Some(SandboxManifest {
+            allowed_binaries: vec!["sh".into()],
+            ..SandboxManifest::default()
+        });
+        assert_eq!(
+            request(SessionMode::Drive, None).unwrap_err().code,
+            "sandbox_required"
+        );
+        let ran = request(SessionMode::Background, manifest.clone()).unwrap();
+        assert_eq!(ran["script_result"]["stdout_preview"], "ran\n");
+        let rehearsed = request(SessionMode::DryRun, manifest.clone()).unwrap();
+        assert_eq!(rehearsed["delivery"], "dry_run");
+        assert!(rehearsed.get("script_result").is_none());
+        assert_eq!(
+            request(SessionMode::Guide, manifest).unwrap_err().code,
+            "mode_violation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_guide_session_only_observes_and_shows_overlays() {
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        let (mut sessions, mut act) = fixture();
+        sessions.get_mut("session").unwrap().mode = SessionMode::Guide;
+        for op in ["act", "human_act", "approve", "focus"] {
+            act.op = op.into();
+            let refused = dispatch_without_helper(&act, &mut sessions).unwrap_err();
+            assert_eq!(refused.code, "mode_violation", "{op}");
+        }
+
+        // The helper's answer comes back as the receipt, and the helper stays
+        // for the next command.
+        let answer = Response::success("overlay", json!({"action_id": "guide:1"}));
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "while read -r _; do printf '%s\\n' \"$0\"; done"])
+            .arg(serde_json::to_string(&answer).unwrap());
+        sessions.get_mut("session").unwrap().overlay =
+            Some(OverlayProcess::spawn(command).unwrap());
+        let overlay = |payload: Value| Request {
+            id: "overlay".into(),
+            op: "overlay".into(),
+            session_id: Some("session".into()),
+            run_id: Some("run".into()),
+            epoch: Some(1),
+            payload,
+        };
+        let mut highlight = json!({
+            "action_id": "guide:1",
+            "observation_id": "observed",
+            "verb": "highlight",
+            "bounds": {"x": 10.0, "y": 10.0, "width": 50.0, "height": 20.0},
+            "label": "Member ID"
+        });
+        assert!(!owns_input(&overlay(highlight.clone())));
+        for _ in 0..2 {
+            let shown = dispatch_without_helper(&overlay(highlight.clone()), &mut sessions)
+                .unwrap()
+                .unwrap();
+            assert_eq!(shown["action_id"], "guide:1");
+        }
+        assert!(sessions["session"].overlay.is_some());
+
+        // Geometry of an observation that is no longer current is refused.
+        highlight["observation_id"] = json!("older");
+        let stale = dispatch_without_helper(&overlay(highlight), &mut sessions).unwrap_err();
+        assert_eq!(stale.code, "stale_observation");
+
+        let clear = overlay(json!({"action_id": "guide:2", "verb": "clear"}));
+        let cleared = dispatch_without_helper(&clear, &mut sessions)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleared["verb"], "clear");
+        assert!(sessions["session"].overlay.is_none());
+    }
+
+    #[test]
+    fn dom_actions_are_refused_before_a_helper_starts() {
+        for kind in ["dom_query", "dom_write", "dom_readback", "dom_frame_state"] {
+            let (mut sessions, mut act) = fixture();
+            act.payload["kind"] = json!(kind);
+            let refused = dispatch_without_helper(&act, &mut sessions).unwrap_err();
+            assert_eq!(refused.code, "unsupported_action", "{kind}");
+            assert_eq!(refused.delivery, Delivery::NotSent);
+        }
     }
 }

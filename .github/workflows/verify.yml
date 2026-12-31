@@ -744,14 +744,18 @@ jobs:
         run: go test -json -count=1 -timeout 20m -skip "$DEVCOUNCIL_FIRST_HALF" ./devcouncil | tee ../go-test-devcouncil-2.json | node ../scripts/go-test-report.mjs text
       # native/ is the desktop broker's own workspace, and its Windows code is
       # behind cfg(windows), so verify.sh on ubuntu and macOS compiles none of
-      # it and a `windows` crate bump could break it unnoticed. A check, not a
-      # build: it needs no linker. After the Go tests, so a failure here does
-      # not stop them.
-      - name: Native crates compile for Windows
+      # it. Run its tests here, including the live window qualification, and
+      # check that the ARM64 target still compiles. After the Go tests, so a
+      # failure here does not stop them.
+      - name: Native crates Windows qualification and ARM64 check
         if: ${{ !cancelled() && steps.rust.outcome == 'success' }}
         timeout-minutes: 15
+        shell: bash
         working-directory: native
-        run: cargo check --locked --workspace --all-targets --target x86_64-pc-windows-msvc
+        run: |
+          cargo test --locked --workspace --target x86_64-pc-windows-msvc
+          rustup target add aarch64-pc-windows-msvc
+          cargo check --locked --workspace --all-targets --target aarch64-pc-windows-msvc
       # Both caches are complete by the time the tests start, so a failing suite
       # does not make them partial. A failed prebuild or build does, and is not
       # saved.

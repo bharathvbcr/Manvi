@@ -137,7 +137,9 @@ func (p PrivacyPolicy) plan(nodes []Node) maskPlan {
 	m := p.matcher()
 	out := maskPlan{sensitive: make([]bool, len(nodes)), hide: make([]redacted, len(nodes))}
 	for i, n := range nodes {
-		out.sensitive[i] = p.sensitiveWith(m, n)
+		// The broker has blacked out a password field already, if it is one that
+		// does so; without a place there is nothing more to hide.
+		out.sensitive[i] = p.sensitiveWith(m, n) || (n.Password && validBounds(n.Bounds))
 	}
 	m.markSplit(nodes, &out)
 	if p.memory != nil {

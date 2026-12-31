@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Desktop sessions have a mode that the broker enforces: `drive`, `dry_run` (checks every action and dispatches none), `background` (never takes the focus, pointer or keyboard) and `guide` (highlights what a person should do next). A broker that does not confirm the requested mode is refused at attach, so a rehearsal can never dispatch.",
+  "pr": 985
+}

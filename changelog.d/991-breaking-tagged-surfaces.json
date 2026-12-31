@@ -1,0 +1,13 @@
+{
+  "kind": "breaking",
+  "consumers": [
+    "jarvis",
+    "cli",
+    "serve"
+  ],
+  "summary": "Desktop observations carry a tagged `surface` (`os_window`, `dom_frame` or `script_context`) instead of `window`, nodes carry a tagged `handle` instead of `native_path`, and `screenshot` is absent when nothing was captured. Desktop windows still need a screenshot for every bracketed observation.",
+  "migration_steps": [
+    "Read `Observation.Surface` (use `Surface.OSWindow()` for a desktop window) and `Node.Handle` instead of `Observation.Window` and `Node.NativePath`, treat `Observation.Screenshot` as a pointer that can be nil, and upgrade the `manvi-desktop` broker together with the host."
+  ],
+  "pr": 991
+}

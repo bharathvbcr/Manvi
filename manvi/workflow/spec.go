@@ -5,34 +5,177 @@ package workflow
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
+	"slices"
 	"strings"
 	"unicode"
 )
 
 const SchemaVersion = 1
+const SchemaVersionV2 = 2
 const MaxArtifactBytes = 1 << 20
+const MaxStructuredJSONBytes = 256 << 10
+const MaxFileAttachmentBytes = 512 << 10
+
+// AllowedFileMIMEType reports whether mime is on the file attachment allowlist.
+func AllowedFileMIMEType(mime string) bool {
+	return mime == "application/pdf"
+}
+
+// JSONData holds compact canonical JSON text for structured "object" and
+// "array" values while keeping Value comparable with ==.
+type JSONData string
+
+// MarshalJSON writes raw JSON bytes for structured values.
+func (j JSONData) MarshalJSON() ([]byte, error) {
+	if j == "" {
+		return []byte("null"), nil
+	}
+	if json.Valid([]byte(j)) {
+		return []byte(j), nil
+	}
+	return json.Marshal(string(j))
+}
+
+// UnmarshalJSON validates and brings to one form a raw JSON object or array value.
+func (j *JSONData) UnmarshalJSON(raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*j = ""
+		return nil
+	}
+	if len(trimmed) > MaxStructuredJSONBytes {
+		return errors.New("structured JSON value exceeds maximum size")
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, trimmed); err != nil {
+		return errors.New("invalid structured JSON value")
+	}
+	// Marshaling escapes these characters, so a value read back stays equal.
+	var canonical bytes.Buffer
+	json.HTMLEscape(&canonical, compact.Bytes())
+	*j = JSONData(canonical.String())
+	return nil
+}
+
+// FileAttachment describes a bounded file parameter. Data carries base64 bytes
+// on write and is cleared once persisted to a content-addressed blob store.
+type FileAttachment struct {
+	Filename string `json:"filename,omitempty"`
+	MIMEType string `json:"mime_type,omitempty"`
+	Size     int64  `json:"size,omitempty"`
+	SHA256   string `json:"sha256,omitempty"`
+	Data     string `json:"data,omitempty"`
+}
+
+func isValidSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func validAttachmentFilename(name string) bool {
+	if name == "" || len(name) > 255 || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") || strings.ContainsRune(name, 0) {
+		return false
+	}
+	return true
+}
+
+// DecodeBytes decodes base64 Data and verifies byte bounds, PDF magic bytes,
+// declared Size, and SHA-256 digest.
+func (f FileAttachment) DecodeBytes() ([]byte, string, error) {
+	if f.Data == "" {
+		return nil, "", errors.New("file attachment data is empty")
+	}
+	raw, err := base64.StdEncoding.DecodeString(f.Data)
+	if err != nil {
+		return nil, "", errors.New("file attachment data is not valid base64")
+	}
+	if len(raw) == 0 || len(raw) > MaxFileAttachmentBytes {
+		return nil, "", fmt.Errorf("file attachment exceeds %d byte limit", MaxFileAttachmentBytes)
+	}
+	if f.Size != 0 && f.Size != int64(len(raw)) {
+		return nil, "", errors.New("file attachment size does not match data length")
+	}
+	if f.MIMEType == "application/pdf" && !bytes.HasPrefix(raw, []byte("%PDF-")) {
+		return nil, "", errors.New("file attachment does not have a valid PDF header")
+	}
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
+	if f.SHA256 != "" && f.SHA256 != digest {
+		return nil, "", errors.New("file attachment sha256 mismatch")
+	}
+	return raw, digest, nil
+}
+
+// Validate checks file attachment metadata and, when Data is present, its bytes.
+func (f FileAttachment) Validate() error {
+	if !validAttachmentFilename(f.Filename) {
+		return errors.New("invalid file attachment filename")
+	}
+	if !AllowedFileMIMEType(f.MIMEType) {
+		return fmt.Errorf("unsupported file attachment mime_type %q", f.MIMEType)
+	}
+	if f.Data != "" {
+		if _, _, err := f.DecodeBytes(); err != nil {
+			return err
+		}
+		return nil
+	}
+	if f.Size <= 0 || f.Size > MaxFileAttachmentBytes {
+		return fmt.Errorf("file attachment size must be within 1..%d bytes", MaxFileAttachmentBytes)
+	}
+	if !isValidSHA256Hex(f.SHA256) {
+		return errors.New("file attachment requires a valid lowercase sha256 digest")
+	}
+	return nil
+}
+
+// IsOffDesktopStepKind reports whether kind runs on the host and not in a window.
+// All of them came with schema_version 2.
+func IsOffDesktopStepKind(kind string) bool {
+	switch kind {
+	case "http_request", "exec_script", "run_command", "run_applescript", "run_browser_script":
+		return true
+	}
+	return false
+}
 
 type Value struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	Integer  int64  `json:"integer,omitempty"`
-	Boolean  bool   `json:"boolean,omitempty"`
-	Currency string `json:"currency,omitempty"`
+	Type     string         `json:"type"`
+	Text     string         `json:"text,omitempty"`
+	Integer  int64          `json:"integer,omitempty"`
+	Boolean  bool           `json:"boolean,omitempty"`
+	Currency string         `json:"currency,omitempty"`
+	JSON     JSONData       `json:"json,omitzero"`
+	File     FileAttachment `json:"file,omitzero"`
 }
 
 func (v Value) Validate() error {
 	switch v.Type {
 	case "string":
-		if len(v.Text) > 65536 || v.Integer != 0 || v.Boolean || v.Currency != "" {
+		if len(v.Text) > 65536 || v.Integer != 0 || v.Boolean || v.Currency != "" || v.JSON != "" || v.File != (FileAttachment{}) {
 			return errors.New("invalid string value")
 		}
 	case "integer", "money":
-		if v.Text != "" || v.Boolean {
+		if v.Text != "" || v.Boolean || v.JSON != "" || v.File != (FileAttachment{}) {
 			return errors.New("invalid integer value")
 		}
 		if v.Type == "money" && !currencyPattern.MatchString(v.Currency) {
@@ -42,13 +185,89 @@ func (v Value) Validate() error {
 			return errors.New("integer cannot have currency")
 		}
 	case "boolean":
-		if v.Text != "" || v.Integer != 0 || v.Currency != "" {
+		if v.Text != "" || v.Integer != 0 || v.Currency != "" || v.JSON != "" || v.File != (FileAttachment{}) {
 			return errors.New("invalid boolean value")
 		}
+	case "object":
+		if v.Text != "" || v.Integer != 0 || v.Boolean || v.Currency != "" || v.File != (FileAttachment{}) {
+			return errors.New("invalid object value")
+		}
+		s := strings.TrimSpace(string(v.JSON))
+		if len(s) < 2 || len(s) > MaxStructuredJSONBytes || s[0] != '{' || s[len(s)-1] != '}' || !json.Valid([]byte(s)) {
+			return errors.New("object value must be a bounded JSON object")
+		}
+	case "array":
+		if v.Text != "" || v.Integer != 0 || v.Boolean || v.Currency != "" || v.File != (FileAttachment{}) {
+			return errors.New("invalid array value")
+		}
+		s := strings.TrimSpace(string(v.JSON))
+		if len(s) < 2 || len(s) > MaxStructuredJSONBytes || s[0] != '[' || s[len(s)-1] != ']' || !json.Valid([]byte(s)) {
+			return errors.New("array value must be a bounded JSON array")
+		}
+	case "file":
+		if v.Text != "" || v.Integer != 0 || v.Boolean || v.Currency != "" || v.JSON != "" {
+			return errors.New("invalid file value")
+		}
+		return v.File.Validate()
 	default:
 		return fmt.Errorf("unsupported value type %q", v.Type)
 	}
 	return nil
+}
+
+// structuredType reports whether typ has no single text that a control or an
+// argument could take.
+func structuredType(typ string) bool { return typ == "object" || typ == "array" || typ == "file" }
+
+// size is what Parameter.MaxBytes limits.
+func (v Value) size() int64 {
+	switch v.Type {
+	case "file":
+		if v.File.Data != "" {
+			return int64(base64.StdEncoding.DecodedLen(len(v.File.Data)) - strings.Count(v.File.Data, "="))
+		}
+		return v.File.Size
+	case "object", "array":
+		return int64(len(v.JSON))
+	}
+	return 0
+}
+
+// Secrets lists the texts that disclose v if it is sensitive: what it displays
+// as and, for a structured value, each text in it and each number of 4 digits or
+// more. Shorter ones occur everywhere and would hide a whole screen.
+func (v Value) Secrets() []string {
+	out := []string{v.Display()}
+	var walk func(any)
+	walk = func(node any) {
+		switch n := node.(type) {
+		case string:
+			if len(strings.TrimSpace(n)) >= 3 {
+				out = append(out, n)
+			}
+		case json.Number:
+			if len(n) >= 4 {
+				out = append(out, n.String())
+			}
+		case []any:
+			for _, item := range n {
+				walk(item)
+			}
+		case map[string]any:
+			for _, item := range n {
+				walk(item)
+			}
+		}
+	}
+	if v.JSON != "" {
+		var tree any
+		dec := json.NewDecoder(strings.NewReader(string(v.JSON)))
+		dec.UseNumber()
+		if dec.Decode(&tree) == nil {
+			walk(tree)
+		}
+	}
+	return out
 }
 
 func (v Value) Display() string {
@@ -62,6 +281,10 @@ func (v Value) Display() string {
 		return "false"
 	case "money":
 		return fmt.Sprintf("%d %s", v.Integer, v.Currency)
+	case "object", "array":
+		return string(v.JSON)
+	case "file":
+		return v.File.Filename
 	default:
 		return fmt.Sprint(v.Integer)
 	}
@@ -71,7 +294,34 @@ type Parameter struct {
 	Name      string `json:"name"`
 	Type      string `json:"type"`
 	Sensitive bool   `json:"sensitive"`
+	MIMEType  string `json:"mime_type,omitempty"`
+	MaxBytes  int64  `json:"max_bytes,omitempty"`
 }
+
+// validate checks the declaration. The structured types came with version 2.
+func (p Parameter) validate(schemaVersion int) error {
+	limit := int64(0)
+	switch p.Type {
+	case "string", "integer", "boolean", "money":
+	case "object", "array":
+		limit = MaxStructuredJSONBytes
+	case "file":
+		limit = MaxFileAttachmentBytes
+	default:
+		return errors.New("unsupported parameter type")
+	}
+	if limit > 0 && schemaVersion < SchemaVersionV2 {
+		return fmt.Errorf("parameter %s of type %s requires schema_version 2", p.Name, p.Type)
+	}
+	if p.MIMEType != "" && (p.Type != "file" || !AllowedFileMIMEType(p.MIMEType)) {
+		return fmt.Errorf("parameter %s has an unsupported mime_type", p.Name)
+	}
+	if p.MaxBytes < 0 || p.MaxBytes > limit {
+		return fmt.Errorf("parameter %s max_bytes must be 0..%d", p.Name, limit)
+	}
+	return nil
+}
+
 type Ref struct {
 	Source  string `json:"source"`
 	Key     string `json:"key,omitempty"`
@@ -82,15 +332,25 @@ type Ref struct {
 // remain interchangeable for existing fixtures.
 type Target = Selector
 
+// BackendSelector is an extensible envelope for non-desktop selector backends
+// (such as future browser or DOM drivers).
+type BackendSelector struct {
+	Kind    string            `json:"kind"`
+	Locator string            `json:"locator,omitempty"`
+	Fields  map[string]string `json:"fields,omitempty"`
+}
+
 type Selector struct {
-	Visual     *VisualAnchor `json:"visual,omitempty"`
-	Role       string        `json:"role,omitempty"`
-	Name       string        `json:"name,omitempty"`
-	Identifier string        `json:"identifier,omitempty"`
-	Ancestor   string        `json:"ancestor,omitempty"`
-	Strategies []Selector    `json:"strategies,omitempty"`
-	Rationale  string        `json:"rationale,omitempty"`
-	Stability  string        `json:"stability,omitempty"`
+	Visual     *VisualAnchor    `json:"visual,omitempty"`
+	Role       string           `json:"role,omitempty"`
+	Name       string           `json:"name,omitempty"`
+	Identifier string           `json:"identifier,omitempty"`
+	Ancestor   string           `json:"ancestor,omitempty"`
+	NativePath []uint32         `json:"native_path,omitempty"`
+	Backend    *BackendSelector `json:"backend,omitempty"`
+	Strategies []Selector       `json:"strategies,omitempty"`
+	Rationale  string           `json:"rationale,omitempty"`
+	Stability  string           `json:"stability,omitempty"`
 }
 
 // Primary returns the first ladder rung, or the flat shorthand selector itself.
@@ -144,20 +404,203 @@ type Recovery struct {
 	Action RecoveryAction `json:"action"`
 	Max    int            `json:"max"`
 }
-type Step struct {
-	ID         string    `json:"id"`
-	Kind       string    `json:"kind"`
-	Target     string    `json:"target,omitempty"`
-	Effect     string    `json:"effect,omitempty"`
-	Input      Ref       `json:"input"`
-	Predicate  Predicate `json:"predicate"`
-	Output     string    `json:"output,omitempty"`
-	OutputType string    `json:"output_type,omitempty"`
-	Currency   string    `json:"currency,omitempty"`
-	Outcome    string    `json:"outcome,omitempty"`
-	Next       string    `json:"next,omitempty"`
-	Otherwise  string    `json:"otherwise,omitempty"`
+
+// HTTPRequestSpec configures a native off-desktop http_request step (schema_version 2).
+type HTTPRequestSpec struct {
+	Method        string         `json:"method"`
+	URL           string         `json:"url"`
+	Headers       map[string]Ref `json:"headers,omitempty"`
+	Body          *Ref           `json:"body,omitempty"`
+	TimeoutMillis int            `json:"timeout_millis,omitempty"`
+	ExtractPath   string         `json:"extract_path,omitempty"`
 }
+
+func (h *HTTPRequestSpec) Clone() *HTTPRequestSpec {
+	if h == nil {
+		return nil
+	}
+	c := *h
+	if h.Headers != nil {
+		c.Headers = make(map[string]Ref, len(h.Headers))
+		for k, v := range h.Headers {
+			c.Headers[k] = v
+		}
+	}
+	if h.Body != nil {
+		b := *h.Body
+		c.Body = &b
+	}
+	return &c
+}
+
+// ExecScriptSpec configures a native off-desktop exec_script step (schema_version 2).
+type ExecScriptSpec struct {
+	Binary        string `json:"binary"`
+	Args          []Ref  `json:"args,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
+	TimeoutMillis int    `json:"timeout_millis,omitempty"`
+	ExtractPath   string `json:"extract_path,omitempty"`
+}
+
+func (e *ExecScriptSpec) Clone() *ExecScriptSpec {
+	if e == nil {
+		return nil
+	}
+	c := *e
+	if e.Args != nil {
+		c.Args = append([]Ref(nil), e.Args...)
+	}
+	return &c
+}
+
+// ExecutionTier defines a named execution path inside a schema_version 2 capability.
+// Kind must be "off_desktop", "ui", or "hybrid".
+type ExecutionTier struct {
+	Name       string              `json:"name"`
+	Kind       string              `json:"kind"`
+	Targets    map[string]Selector `json:"targets,omitempty"`
+	Recoveries []Recovery          `json:"recoveries,omitempty"`
+	Steps      []Step              `json:"steps"`
+	Limits     *Limits             `json:"limits,omitempty"`
+}
+
+func (t ExecutionTier) Clone() ExecutionTier {
+	out := t
+	if t.Targets != nil {
+		out.Targets = make(map[string]Selector, len(t.Targets))
+		for k, v := range t.Targets {
+			out.Targets[k] = v.Clone()
+		}
+	}
+	out.Recoveries = append([]Recovery(nil), t.Recoveries...)
+	out.Steps = cloneSteps(t.Steps)
+	if t.Limits != nil {
+		l := *t.Limits
+		out.Limits = &l
+	}
+	return out
+}
+
+func cloneSteps(steps []Step) []Step {
+	if steps == nil {
+		return nil
+	}
+	out := make([]Step, len(steps))
+	for i, s := range steps {
+		out[i] = s.Clone()
+	}
+	return out
+}
+
+type Step struct {
+	ID         string           `json:"id"`
+	Kind       string           `json:"kind"`
+	Target     string           `json:"target,omitempty"`
+	Effect     string           `json:"effect,omitempty"`
+	Input      Ref              `json:"input"`
+	Modifiers  []string         `json:"modifiers,omitempty"`
+	Key        string           `json:"key,omitempty"`
+	Predicate  Predicate        `json:"predicate"`
+	Output     string           `json:"output,omitempty"`
+	OutputType string           `json:"output_type,omitempty"`
+	Currency   string           `json:"currency,omitempty"`
+	Outcome    string           `json:"outcome,omitempty"`
+	Next       string           `json:"next,omitempty"`
+	Otherwise  string           `json:"otherwise,omitempty"`
+	Command    string           `json:"command,omitempty"`
+	Argv       []string         `json:"argv,omitempty"`
+	Script     string           `json:"script,omitempty"`
+	Language   string           `json:"language,omitempty"`
+	Origin     string           `json:"origin,omitempty"`
+	Root       string           `json:"root,omitempty"`
+	EnvKeys    []string         `json:"env_keys,omitempty"`
+	HTTP       *HTTPRequestSpec `json:"http,omitempty"`
+	Exec       *ExecScriptSpec  `json:"exec,omitempty"`
+	HostBuilt  bool             `json:"host_built,omitempty"`
+}
+
+// setsHostFields reports whether s sets a field that only off-desktop kinds read.
+func (s Step) setsHostFields() bool {
+	return s.Command != "" || s.Argv != nil || s.Script != "" || s.Language != "" || s.Origin != "" ||
+		s.Root != "" || s.EnvKeys != nil || s.HostBuilt || s.HTTP != nil || s.Exec != nil
+}
+
+// IsScript reports whether s is a host-plane script step kind.
+func (s Step) IsScript() bool {
+	return s.Kind == "run_command" || s.Kind == "run_applescript" || s.Kind == "run_browser_script"
+}
+
+// Clone returns a deep copy of Step so slice fields cannot alias caller state.
+func (s Step) Clone() Step {
+	if s.Modifiers != nil {
+		s.Modifiers = append([]string(nil), s.Modifiers...)
+	}
+	if s.Argv != nil {
+		s.Argv = append([]string(nil), s.Argv...)
+	}
+	if s.EnvKeys != nil {
+		s.EnvKeys = append([]string(nil), s.EnvKeys...)
+	}
+	s.HTTP = s.HTTP.Clone()
+	s.Exec = s.Exec.Clone()
+	return s
+}
+
+// IsValidModifierToken reports whether token is a canonical lowercase modifier token.
+func IsValidModifierToken(token string) bool {
+	switch token {
+	case "ctrl", "alt", "shift", "meta":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidKeyToken reports whether token is a canonical lowercase key token.
+func IsValidKeyToken(token string) bool {
+	if len(token) == 1 {
+		b := token[0]
+		if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+			return true
+		}
+		switch b {
+		case '+', '-', '=', '[', ']', '\\', ';', '\'', ',', '.', '/', '`':
+			return true
+		default:
+			return false
+		}
+	}
+	switch token {
+	case "enter", "tab", "escape", "space", "backspace", "delete",
+		"up", "down", "left", "right", "home", "end", "page_up", "page_down",
+		"f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateKeyChord enforces normalized modifier and key tokens for key_chord steps.
+func ValidateKeyChord(modifiers []string, key string) error {
+	if !IsValidKeyToken(key) {
+		return fmt.Errorf("invalid key_chord key token %q", key)
+	}
+	if len(modifiers) > 4 {
+		return errors.New("key_chord supports at most 4 modifiers")
+	}
+	seen := make(map[string]bool, len(modifiers))
+	for _, m := range modifiers {
+		if !IsValidModifierToken(m) {
+			return fmt.Errorf("invalid key_chord modifier token %q", m)
+		}
+		if seen[m] {
+			return fmt.Errorf("duplicate key_chord modifier %q", m)
+		}
+		seen[m] = true
+	}
+	return nil
+}
+
 type Limits struct {
 	MaxActions          int `json:"max_actions"`
 	ActiveSeconds       int `json:"active_seconds"`
@@ -177,12 +620,24 @@ type Capability struct {
 	Application   string              `json:"application"`
 	Description   string              `json:"description"`
 	Parameters    []Parameter         `json:"parameters"`
-	Targets       map[string]Selector `json:"targets"`
+	Targets       map[string]Selector `json:"targets,omitempty"`
 	Outputs       []OutputDecl        `json:"outputs,omitempty"`
 	Outcomes      []OutcomeDef        `json:"outcomes,omitempty"`
 	Recoveries    []Recovery          `json:"recoveries,omitempty"`
-	Steps         []Step              `json:"steps"`
+	Steps         []Step              `json:"steps,omitempty"`
+	Tiers         []ExecutionTier     `json:"tiers,omitempty"`
 	Limits        Limits              `json:"limits"`
+}
+
+// HasUISteps reports whether the capability's active step list contains any
+// interactive UI step (any step other than conclude and the off-desktop kinds).
+func (c Capability) HasUISteps() bool {
+	for _, s := range c.Steps {
+		if s.Kind != "conclude" && !IsOffDesktopStepKind(s.Kind) {
+			return true
+		}
+	}
+	return false
 }
 
 type Program struct {
@@ -194,10 +649,64 @@ type Program struct {
 
 func (p *Program) Bytes() []byte  { return bytes.Clone(p.raw) }
 func (p *Program) Digest() string { return p.digest }
+func (p *Program) HasUISteps() bool {
+	return p != nil && p.spec.HasUISteps()
+}
+
+// TierNames returns the declared execution tier names in definition order.
+func (p *Program) TierNames() []string {
+	if p == nil || len(p.spec.Tiers) == 0 {
+		return nil
+	}
+	names := make([]string, len(p.spec.Tiers))
+	for i, t := range p.spec.Tiers {
+		names[i] = t.Name
+	}
+	return names
+}
+
+// SelectTier materializes a runnable Program for the named execution tier while
+// preserving the parent capability's immutable SHA-256 digest so catalog gates
+// and evidence bundles remain bound to the single reviewed artifact.
+func (p *Program) SelectTier(name string) (*Program, error) {
+	if p == nil {
+		return nil, errors.New("program is nil")
+	}
+	for _, tier := range p.spec.Tiers {
+		if tier.Name != name {
+			continue
+		}
+		c := p.Capability()
+		c.Tiers = nil
+		c.Steps = cloneSteps(tier.Steps)
+		c.Recoveries = append([]Recovery(nil), tier.Recoveries...)
+		if c.Targets == nil {
+			c.Targets = map[string]Selector{}
+		}
+		for k, v := range tier.Targets {
+			c.Targets[k] = v.Clone()
+		}
+		if tier.Limits != nil {
+			c.Limits = *tier.Limits
+		}
+		positions := make(map[string]int, len(c.Steps))
+		for i, s := range c.Steps {
+			positions[s.ID] = i
+		}
+		return &Program{
+			raw:       bytes.Clone(p.raw),
+			digest:    p.digest,
+			spec:      c,
+			positions: positions,
+		}, nil
+	}
+	return nil, fmt.Errorf("unknown execution tier %q", name)
+}
+
 func (p *Program) Capability() Capability {
 	c := p.spec
 	c.Parameters = append([]Parameter(nil), c.Parameters...)
-	c.Steps = append([]Step(nil), c.Steps...)
+	c.Steps = cloneSteps(c.Steps)
 	c.Outputs = append([]OutputDecl(nil), c.Outputs...)
 	c.Outcomes = make([]OutcomeDef, len(c.Outcomes))
 	for i, o := range p.spec.Outcomes {
@@ -205,9 +714,17 @@ func (p *Program) Capability() Capability {
 		c.Outcomes[i] = o
 	}
 	c.Recoveries = append([]Recovery(nil), c.Recoveries...)
-	c.Targets = make(map[string]Selector, len(p.spec.Targets))
-	for k, v := range p.spec.Targets {
-		c.Targets[k] = v.Clone()
+	if p.spec.Targets != nil {
+		c.Targets = make(map[string]Selector, len(p.spec.Targets))
+		for k, v := range p.spec.Targets {
+			c.Targets[k] = v.Clone()
+		}
+	}
+	if len(p.spec.Tiers) > 0 {
+		c.Tiers = make([]ExecutionTier, len(p.spec.Tiers))
+		for i, t := range p.spec.Tiers {
+			c.Tiers[i] = t.Clone()
+		}
 	}
 	return c
 }
@@ -333,14 +850,29 @@ func Compile(raw []byte) (*Program, error) {
 	if err := DecodeStrict(raw, &c); err != nil {
 		return nil, fmt.Errorf("capability: %w", err)
 	}
-	if c.SchemaVersion != SchemaVersion {
+	if c.SchemaVersion != SchemaVersion && c.SchemaVersion != SchemaVersionV2 {
 		return nil, errors.New("unsupported capability schema")
+	}
+	if c.SchemaVersion == SchemaVersion && len(c.Tiers) > 0 {
+		return nil, errors.New("execution tiers require schema_version 2")
 	}
 	if !namePattern.MatchString(c.ID) || c.Revision == "" || c.Application == "" {
 		return nil, errors.New("capability requires valid id, revision and application")
 	}
-	if len(c.Steps) == 0 || len(c.Steps) > 128 || len(c.Targets) == 0 || len(c.Targets) > 128 {
-		return nil, errors.New("capability requires 1..128 steps and targets")
+	if c.SchemaVersion == SchemaVersion {
+		if len(c.Steps) == 0 || len(c.Steps) > 128 || len(c.Targets) == 0 || len(c.Targets) > 128 {
+			return nil, errors.New("capability requires 1..128 steps and targets")
+		}
+	} else {
+		if len(c.Steps) == 0 && len(c.Tiers) == 0 {
+			return nil, errors.New("schema_version 2 capability requires steps or tiers")
+		}
+		if len(c.Steps) > 128 || len(c.Targets) > 128 {
+			return nil, errors.New("capability supports at most 128 steps and targets")
+		}
+		if len(c.Tiers) > 16 {
+			return nil, errors.New("capability supports at most 16 execution tiers")
+		}
 	}
 	if err := validateLimits(c.Limits); err != nil {
 		return nil, err
@@ -353,8 +885,8 @@ func Compile(raw []byte) (*Program, error) {
 		if !namePattern.MatchString(v.Name) || params[v.Name].Name != "" {
 			return nil, errors.New("invalid or duplicate parameter")
 		}
-		if v.Type != "string" && v.Type != "integer" && v.Type != "boolean" && v.Type != "money" {
-			return nil, errors.New("unsupported parameter type")
+		if err := v.validate(c.SchemaVersion); err != nil {
+			return nil, err
 		}
 		params[v.Name] = v
 	}
@@ -407,51 +939,125 @@ func Compile(raw []byte) (*Program, error) {
 			return nil, err
 		}
 	}
-	recoveries := map[string]Recovery{}
-	if len(c.Recoveries) > 64 {
-		return nil, errors.New("capability supports at most 64 recoveries")
+	if err := validateRecoveries(c.Recoveries, c.Targets, params); err != nil {
+		return nil, err
 	}
-	for _, r := range c.Recoveries {
-		if !namePattern.MatchString(r.ID) || recoveries[r.ID].ID != "" {
-			return nil, errors.New("invalid or duplicate recovery")
+	p := &Program{raw: bytes.Clone(raw), spec: c, positions: map[string]int{}}
+	if len(c.Steps) > 0 {
+		pos, err := validateSteps(c.SchemaVersion, c.Steps, c.Targets, params, outputDecls, outcomes, c.Outputs, c.Outcomes, "")
+		if err != nil {
+			return nil, err
 		}
-		whenTarget, ok := c.Targets[r.When.Target]
+		p.positions = pos
+	}
+	seenTiers := map[string]bool{}
+	for _, tier := range c.Tiers {
+		if !namePattern.MatchString(tier.Name) || seenTiers[tier.Name] {
+			return nil, fmt.Errorf("invalid or duplicate execution tier %q", tier.Name)
+		}
+		seenTiers[tier.Name] = true
+		if tier.Kind != "off_desktop" && tier.Kind != "ui" && tier.Kind != "hybrid" {
+			return nil, fmt.Errorf("tier %q has unsupported kind %q", tier.Name, tier.Kind)
+		}
+		if len(tier.Steps) == 0 || len(tier.Steps) > 128 {
+			return nil, fmt.Errorf("tier %q requires 1..128 steps", tier.Name)
+		}
+		if len(tier.Targets) > 128 {
+			return nil, fmt.Errorf("tier %q supports at most 128 targets", tier.Name)
+		}
+		mergedTargets := make(map[string]Selector, len(c.Targets)+len(tier.Targets))
+		for k, v := range c.Targets {
+			mergedTargets[k] = v
+		}
+		for k, s := range tier.Targets {
+			if !namePattern.MatchString(k) {
+				return nil, fmt.Errorf("tier %q target %q needs a valid name", tier.Name, k)
+			}
+			if err := validateTargetSelector(k, s); err != nil {
+				return nil, fmt.Errorf("tier %q: %w", tier.Name, err)
+			}
+			mergedTargets[k] = s
+		}
+		if tier.Limits != nil {
+			if err := validateLimits(*tier.Limits); err != nil {
+				return nil, fmt.Errorf("tier %q: %w", tier.Name, err)
+			}
+		}
+		if err := validateRecoveries(tier.Recoveries, mergedTargets, params); err != nil {
+			return nil, fmt.Errorf("tier %q: %w", tier.Name, err)
+		}
+		if _, err := validateSteps(c.SchemaVersion, tier.Steps, mergedTargets, params, outputDecls, outcomes, c.Outputs, c.Outcomes, tier.Kind); err != nil {
+			return nil, fmt.Errorf("tier %q: %w", tier.Name, err)
+		}
+	}
+	h := sha256.Sum256(raw)
+	p.digest = hex.EncodeToString(h[:])
+	return p, nil
+}
+
+func validateRecoveries(list []Recovery, targets map[string]Selector, params map[string]Parameter) error {
+	recoveries := map[string]Recovery{}
+	if len(list) > 64 {
+		return errors.New("capability supports at most 64 recoveries")
+	}
+	for _, r := range list {
+		if !namePattern.MatchString(r.ID) || recoveries[r.ID].ID != "" {
+			return errors.New("invalid or duplicate recovery")
+		}
+		whenTarget, ok := targets[r.When.Target]
 		if !ok {
-			return nil, fmt.Errorf("recovery %s references missing when.target", r.ID)
+			return fmt.Errorf("recovery %s references missing when.target", r.ID)
 		}
 		if selectorHasVisual(whenTarget) {
-			return nil, fmt.Errorf("recovery %s cannot use visual target %q", r.ID, r.When.Target)
+			return fmt.Errorf("recovery %s cannot use visual target %q", r.ID, r.When.Target)
 		}
 		if r.Action.Kind != "press" {
-			return nil, fmt.Errorf("recovery %s action must be press", r.ID)
+			return fmt.Errorf("recovery %s action must be press", r.ID)
 		}
-		actionTarget, ok := c.Targets[r.Action.Target]
+		actionTarget, ok := targets[r.Action.Target]
 		if !ok {
-			return nil, fmt.Errorf("recovery %s references missing action.target", r.ID)
+			return fmt.Errorf("recovery %s references missing action.target", r.ID)
 		}
 		if selectorHasVisual(actionTarget) {
-			return nil, fmt.Errorf("recovery %s cannot use visual target %q", r.ID, r.Action.Target)
+			return fmt.Errorf("recovery %s cannot use visual target %q", r.ID, r.Action.Target)
 		}
 		if r.Max < 1 || r.Max > 5 {
-			return nil, fmt.Errorf("recovery %s max must be 1..5", r.ID)
+			return fmt.Errorf("recovery %s max must be 1..5", r.ID)
 		}
 		if err := validatePredicate(r.When.Predicate, params); err != nil {
-			return nil, fmt.Errorf("recovery %s: %w", r.ID, err)
+			return fmt.Errorf("recovery %s: %w", r.ID, err)
 		}
 		recoveries[r.ID] = r
 	}
-	p := &Program{raw: bytes.Clone(raw), spec: c, positions: map[string]int{}}
-	for i, s := range c.Steps {
+	return nil
+}
+
+func validateSteps(
+	schemaVersion int,
+	steps []Step,
+	targets map[string]Selector,
+	params map[string]Parameter,
+	outputDecls map[string]OutputDecl,
+	outcomes map[string]OutcomeDef,
+	capOutputs []OutputDecl,
+	capOutcomes []OutcomeDef,
+	tierKind string,
+) (map[string]int, error) {
+	positions := map[string]int{}
+	for i, s := range steps {
 		if !namePattern.MatchString(s.ID) {
 			return nil, errors.New("invalid step id")
 		}
-		if _, ok := p.positions[s.ID]; ok {
+		if _, ok := positions[s.ID]; ok {
 			return nil, errors.New("duplicate step id")
 		}
-		p.positions[s.ID] = i
+		positions[s.ID] = i
+		if schemaVersion == SchemaVersion && (s.setsHostFields() || IsOffDesktopStepKind(s.Kind)) {
+			return nil, fmt.Errorf("step %s uses schema_version 2 off-desktop fields in schema_version 1", s.ID)
+		}
 		if s.Kind == "conclude" {
-			if s.Target != "" || s.Effect != "" {
-				return nil, fmt.Errorf("conclude step %s must not set target or effect", s.ID)
+			if s.Target != "" || s.Effect != "" || len(s.Modifiers) > 0 || s.Key != "" || s.setsHostFields() {
+				return nil, fmt.Errorf("conclude step %s must not set target, effect, or the fields of another kind", s.ID)
 			}
 			if s.Outcome == "" || outcomes[s.Outcome].ID == "" {
 				return nil, fmt.Errorf("conclude step %s needs a declared outcome", s.ID)
@@ -461,35 +1067,84 @@ func Compile(raw []byte) (*Program, error) {
 			}
 			continue
 		}
-		if _, ok := c.Targets[s.Target]; !ok {
-			return nil, fmt.Errorf("step %s references missing target", s.ID)
+		if tierKind == "off_desktop" && !IsOffDesktopStepKind(s.Kind) {
+			return nil, fmt.Errorf("off_desktop tier cannot contain UI step %s (%q)", s.ID, s.Kind)
+		}
+		if tierKind == "ui" && IsOffDesktopStepKind(s.Kind) {
+			return nil, fmt.Errorf("ui tier cannot contain off-desktop step %s (%q)", s.ID, s.Kind)
+		}
+		if s.IsScript() {
+			if s.HTTP != nil || s.Exec != nil {
+				return nil, fmt.Errorf("%s step %s cannot set http or exec", s.Kind, s.ID)
+			}
+			if err := validateScriptStep(s, outputDecls); err != nil {
+				return nil, err
+			}
+			continue
 		}
 		if s.Effect != "read" && s.Effect != "change" {
 			return nil, fmt.Errorf("step %s needs explicit effect", s.ID)
 		}
-		if selectorHasVisual(c.Targets[s.Target]) && (s.Kind != "click" || s.Effect != "change") {
+		if IsOffDesktopStepKind(s.Kind) {
+			if s.Target != "" {
+				return nil, fmt.Errorf("off-desktop step %s must not set UI target", s.ID)
+			}
+			if s.Outcome != "" {
+				return nil, fmt.Errorf("step %s cannot set outcome unless conclude", s.ID)
+			}
+			own := s
+			own.HTTP, own.Exec = nil, nil
+			if own.setsHostFields() || s.Input != (Ref{}) || s.Predicate != (Predicate{}) || s.Key != "" || len(s.Modifiers) > 0 {
+				return nil, fmt.Errorf("off-desktop step %s sets fields of another kind", s.ID)
+			}
+			if s.Kind == "http_request" {
+				if s.HTTP == nil || s.Exec != nil {
+					return nil, fmt.Errorf("http_request step %s requires http spec only", s.ID)
+				}
+				// A read runs without approval, so it may only be a request that asks.
+				if s.HTTP != nil && s.Effect == "read" && s.HTTP.Method != http.MethodGet && s.HTTP.Method != http.MethodHead {
+					return nil, fmt.Errorf("http_request step %s: a %s request needs effect change", s.ID, s.HTTP.Method)
+				}
+				if err := validateHTTPRequestSpec(s.ID, s.HTTP, params); err != nil {
+					return nil, err
+				}
+			} else {
+				if s.Exec == nil || s.HTTP != nil {
+					return nil, fmt.Errorf("exec_script step %s requires exec spec only", s.ID)
+				}
+				if err := validateExecScriptSpec(s.ID, s.Exec, params); err != nil {
+					return nil, err
+				}
+			}
+			if s.Output != "" || s.OutputType != "" || s.Currency != "" {
+				if err := validateOutputBinding(s, outputDecls); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		if s.setsHostFields() {
+			return nil, fmt.Errorf("UI step %s must not set the fields of an off-desktop step", s.ID)
+		}
+		if _, ok := targets[s.Target]; !ok {
+			return nil, fmt.Errorf("step %s references missing target", s.ID)
+		}
+		if selectorHasVisual(targets[s.Target]) && (s.Kind != "click" || s.Effect != "change") {
 			return nil, errors.New("visual targets support only explicitly approved change-effect clicks")
 		}
 		switch s.Kind {
 		case "press", "click":
+		case "key_chord":
+			if err := ValidateKeyChord(s.Modifiers, s.Key); err != nil {
+				return nil, fmt.Errorf("step %s: %w", s.ID, err)
+			}
 		case "set_value", "type_text", "scroll":
 			if err := validateRef(s.Input, params); err != nil {
 				return nil, fmt.Errorf("step %s: %w", s.ID, err)
 			}
 		case "extract":
-			if !namePattern.MatchString(s.Output) || (s.OutputType != "string" && s.OutputType != "integer" && s.OutputType != "money" && s.OutputType != "boolean") {
-				return nil, errors.New("extraction needs named typed output")
-			}
-			if s.OutputType == "money" && !currencyPattern.MatchString(s.Currency) {
-				return nil, errors.New("money extraction needs currency")
-			}
-			if decl, ok := outputDecls[s.Output]; ok {
-				if decl.Type != s.OutputType {
-					return nil, fmt.Errorf("extract %s type does not match output declaration", s.ID)
-				}
-				if decl.Type == "money" && decl.Currency != s.Currency {
-					return nil, fmt.Errorf("extract %s currency does not match output declaration", s.ID)
-				}
+			if err := validateOutputBinding(s, outputDecls); err != nil {
+				return nil, err
 			}
 		case "assert", "branch", "wait":
 			if err := validatePredicate(s.Predicate, params); err != nil {
@@ -501,6 +1156,9 @@ func Compile(raw []byte) (*Program, error) {
 		default:
 			return nil, fmt.Errorf("unsupported step kind %q", s.Kind)
 		}
+		if s.Kind != "key_chord" && (len(s.Modifiers) > 0 || s.Key != "") {
+			return nil, fmt.Errorf("step %s: modifiers and key are only valid on key_chord steps", s.ID)
+		}
 		if (s.Kind == "extract" || s.Kind == "assert" || s.Kind == "branch" || s.Kind == "wait") && s.Effect != "read" {
 			return nil, errors.New("observation steps must be read-only")
 		}
@@ -508,12 +1166,12 @@ func Compile(raw []byte) (*Program, error) {
 			return nil, fmt.Errorf("step %s cannot set outcome unless conclude", s.ID)
 		}
 	}
-	for i, s := range c.Steps {
+	for i, s := range steps {
 		for _, edge := range []string{s.Next, s.Otherwise} {
 			if edge == "" {
 				continue
 			}
-			j, ok := p.positions[edge]
+			j, ok := positions[edge]
 			if !ok || j <= i {
 				return nil, errors.New("edges must name a later step; cycles are forbidden")
 			}
@@ -522,16 +1180,210 @@ func Compile(raw []byte) (*Program, error) {
 			return nil, errors.New("otherwise is only valid for branches")
 		}
 	}
-	last := c.Steps[len(c.Steps)-1]
-	if last.Kind != "assert" && last.Kind != "extract" && last.Kind != "wait" && last.Kind != "conclude" {
+	last := steps[len(steps)-1]
+	lastOK := last.Kind == "assert" || last.Kind == "extract" || last.Kind == "wait" || last.Kind == "conclude" ||
+		(schemaVersion == SchemaVersionV2 && IsOffDesktopStepKind(last.Kind))
+	if !lastOK {
 		return nil, errors.New("capability must finish with an observed checkpoint")
 	}
-	if err := validateFlow(p, params); err != nil {
+	if err := validateStepFlow(steps, positions, params, capOutputs, capOutcomes); err != nil {
 		return nil, err
 	}
-	h := sha256.Sum256(raw)
-	p.digest = hex.EncodeToString(h[:])
-	return p, nil
+	return positions, nil
+}
+
+func validateOutputBinding(s Step, outputDecls map[string]OutputDecl) error {
+	if !namePattern.MatchString(s.Output) || (s.OutputType != "string" && s.OutputType != "integer" && s.OutputType != "money" && s.OutputType != "boolean") {
+		return errors.New("extraction needs named typed output")
+	}
+	if s.OutputType == "money" && !currencyPattern.MatchString(s.Currency) {
+		return errors.New("money extraction needs currency")
+	}
+	if decl, ok := outputDecls[s.Output]; ok {
+		if decl.Type != s.OutputType {
+			return fmt.Errorf("extract %s type does not match output declaration", s.ID)
+		}
+		if decl.Type == "money" && decl.Currency != s.Currency {
+			return fmt.Errorf("extract %s currency does not match output declaration", s.ID)
+		}
+	}
+	return nil
+}
+
+func validateHTTPRequestSpec(stepID string, h *HTTPRequestSpec, params map[string]Parameter) error {
+	switch h.Method {
+	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead:
+	default:
+		return fmt.Errorf("step %s has unsupported HTTP method %q", stepID, h.Method)
+	}
+	u, err := url.Parse(h.URL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+		return fmt.Errorf("step %s requires a valid http/https URL without userinfo", stepID)
+	}
+	if len(h.Headers) > 32 {
+		return fmt.Errorf("step %s supports at most 32 headers", stepID)
+	}
+	for k, ref := range h.Headers {
+		if strings.TrimSpace(k) == "" || len(k) > 128 {
+			return fmt.Errorf("step %s has invalid header name", stepID)
+		}
+		if err := validateRef(ref, params); err != nil {
+			return fmt.Errorf("step %s header %q: %w", stepID, k, err)
+		}
+	}
+	if h.Body != nil {
+		if err := validateRef(*h.Body, params); err != nil {
+			return fmt.Errorf("step %s body: %w", stepID, err)
+		}
+	}
+	if h.TimeoutMillis < 0 || h.TimeoutMillis > 60000 {
+		return fmt.Errorf("step %s timeout_millis must be 0..60000", stepID)
+	}
+	if len(h.ExtractPath) > 256 {
+		return fmt.Errorf("step %s extract_path exceeds 256 bytes", stepID)
+	}
+	return nil
+}
+
+func validateExecScriptSpec(stepID string, e *ExecScriptSpec, params map[string]Parameter) error {
+	if strings.TrimSpace(e.Binary) == "" || len(e.Binary) > 256 {
+		return fmt.Errorf("step %s requires a bounded binary name", stepID)
+	}
+	if len(e.Args) > 64 {
+		return fmt.Errorf("step %s supports at most 64 script args", stepID)
+	}
+	for i, ref := range e.Args {
+		if err := validateRef(ref, params); err != nil {
+			return fmt.Errorf("step %s arg %d: %w", stepID, i, err)
+		}
+	}
+	if e.SHA256 != "" {
+		if len(e.SHA256) != 64 {
+			return fmt.Errorf("step %s sha256 must be 64 hex characters", stepID)
+		}
+		if _, err := hex.DecodeString(e.SHA256); err != nil {
+			return fmt.Errorf("step %s sha256 must be valid hex", stepID)
+		}
+	}
+	if e.TimeoutMillis < 0 || e.TimeoutMillis > 60000 {
+		return fmt.Errorf("step %s timeout_millis must be 0..60000", stepID)
+	}
+	if len(e.ExtractPath) > 256 {
+		return fmt.Errorf("step %s extract_path exceeds 256 bytes", stepID)
+	}
+	return nil
+}
+
+func validateScriptStep(s Step, outputDecls map[string]OutputDecl) error {
+	if s.Target != "" {
+		return fmt.Errorf("script step %s must not set a GUI target", s.ID)
+	}
+	if s.Effect != "read" && s.Effect != "change" {
+		return fmt.Errorf("script step %s needs explicit read or change effect", s.ID)
+	}
+	if err := validateScriptRoot(s.Root); err != nil {
+		return fmt.Errorf("script step %s: %w", s.ID, err)
+	}
+	if s.Outcome != "" {
+		return fmt.Errorf("step %s cannot set outcome unless conclude", s.ID)
+	}
+	if s.Input != (Ref{}) || s.Predicate != (Predicate{}) || s.Key != "" || len(s.Modifiers) > 0 {
+		return fmt.Errorf("script step %s cannot set input, predicate, key or modifiers", s.ID)
+	}
+	for _, k := range s.EnvKeys {
+		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "=\x00 \t\r\n") {
+			return fmt.Errorf("script step %s has invalid env key %q", s.ID, k)
+		}
+	}
+	switch s.Kind {
+	case "run_command":
+		if strings.TrimSpace(s.Command) == "" && len(s.Argv) == 0 {
+			return fmt.Errorf("run_command step %s requires command or argv", s.ID)
+		}
+		// Two spellings that differ would let a review read one command and the
+		// host run the other.
+		if s.Command != "" && len(s.Argv) > 0 && !slices.Equal(strings.Fields(s.Command), s.Argv) {
+			return fmt.Errorf("run_command step %s command and argv name different commands", s.ID)
+		}
+		for _, a := range s.Argv {
+			if strings.ContainsRune(a, 0) {
+				return fmt.Errorf("run_command step %s argv contains NUL byte", s.ID)
+			}
+		}
+		if s.Script != "" || s.Language != "" || s.Origin != "" {
+			return fmt.Errorf("run_command step %s cannot set script, language, or origin", s.ID)
+		}
+	case "run_applescript":
+		if strings.TrimSpace(s.Script) == "" {
+			return fmt.Errorf("run_applescript step %s requires script body", s.ID)
+		}
+		if s.Language != "" && s.Language != "applescript" && s.Language != "jxa" && s.Language != "javascript" {
+			return fmt.Errorf("run_applescript step %s has unsupported language %q", s.ID, s.Language)
+		}
+		if s.Command != "" || len(s.Argv) > 0 || s.Origin != "" {
+			return fmt.Errorf("run_applescript step %s cannot set command, argv, or origin", s.ID)
+		}
+	case "run_browser_script":
+		if strings.TrimSpace(s.Script) == "" {
+			return fmt.Errorf("run_browser_script step %s requires script body", s.ID)
+		}
+		if err := validateBrowserOrigin(s.Origin); err != nil {
+			return fmt.Errorf("run_browser_script step %s: %w", s.ID, err)
+		}
+		if s.Command != "" || len(s.Argv) > 0 || s.Language != "" {
+			return fmt.Errorf("run_browser_script step %s cannot set command, argv, or language", s.ID)
+		}
+	}
+	if s.Output != "" {
+		if !namePattern.MatchString(s.Output) {
+			return fmt.Errorf("script step %s has invalid output name", s.ID)
+		}
+		if s.OutputType != "" && s.OutputType != "string" {
+			return fmt.Errorf("script step %s output_type must be string", s.ID)
+		}
+		if s.Currency != "" {
+			return errors.New("only money outputs can declare currency")
+		}
+		if decl, ok := outputDecls[s.Output]; ok && decl.Type != "string" {
+			return fmt.Errorf("script step %s output %q type does not match output declaration", s.ID, s.Output)
+		}
+	}
+	return nil
+}
+
+func validateScriptRoot(root string) error {
+	if strings.TrimSpace(root) == "" {
+		return errors.New("explicit root working directory is required")
+	}
+	if strings.ContainsRune(root, 0) {
+		return errors.New("root contains NUL byte")
+	}
+	if !strings.HasPrefix(root, "/") {
+		return errors.New("root must be an absolute path")
+	}
+	for _, seg := range strings.Split(root, "/") {
+		if seg == ".." {
+			return errors.New("root must not contain parent directory traversal")
+		}
+	}
+	return nil
+}
+
+func validateBrowserOrigin(origin string) error {
+	if strings.TrimSpace(origin) == "" {
+		return errors.New("explicit browser origin is required")
+	}
+	rest, ok := strings.CutPrefix(origin, "https://")
+	if !ok {
+		rest, ok = strings.CutPrefix(origin, "http://")
+	}
+	if !ok {
+		return errors.New("browser origin must use http:// or https://")
+	}
+	if rest == "" || strings.ContainsAny(rest, "/*?# \t\r\n@") {
+		return errors.New("browser origin must be a concrete scheme://host[:port] without wildcards or paths")
+	}
+	return nil
 }
 
 func selectorHasVisual(s Selector) bool {
@@ -545,16 +1397,16 @@ func selectorHasVisual(s Selector) bool {
 
 func validateTargetSelector(name string, s Selector) error {
 	if len(s.Strategies) > 0 {
-		if s.Role != "" || s.Name != "" || s.Identifier != "" || s.Ancestor != "" || s.Visual != nil {
+		if s.Role != "" || s.Name != "" || s.Identifier != "" || s.Ancestor != "" || s.Visual != nil || len(s.NativePath) > 0 || s.Backend != nil {
 			return fmt.Errorf("target %q mixes flat selector fields with strategies", name)
 		}
 		if s.Rationale == "" {
 			return fmt.Errorf("target %q strategies require rationale", name)
 		}
 		switch s.Stability {
-		case "semantic", "identifier", "visual":
+		case "semantic", "identifier", "visual", "structural":
 		default:
-			return fmt.Errorf("target %q stability must be semantic, identifier, or visual", name)
+			return fmt.Errorf("target %q stability must be semantic, identifier, structural, or visual", name)
 		}
 		hasVisual := false
 		hasSemantic := false
@@ -584,7 +1436,7 @@ func validateTargetSelector(name string, s Selector) error {
 
 func validateFlatSelector(name string, s Selector) error {
 	if s.Visual != nil {
-		if s.Role != "" || s.Name != "" || s.Identifier != "" || s.Ancestor != "" {
+		if s.Role != "" || s.Name != "" || s.Identifier != "" || s.Ancestor != "" || len(s.NativePath) > 0 || s.Backend != nil {
 			return fmt.Errorf("target %q mixes visual and semantic selection", name)
 		}
 		if err := s.Visual.Validate(); err != nil {
@@ -592,8 +1444,47 @@ func validateFlatSelector(name string, s Selector) error {
 		}
 		return nil
 	}
-	if (s.Name == "" && s.Identifier == "") || len(s.Name) > 512 || len(s.Identifier) > 512 || len(s.Ancestor) > 512 {
-		return fmt.Errorf("target %q needs a bounded name or identifier", name)
+	if len(s.NativePath) > 64 {
+		return fmt.Errorf("target %q native_path exceeds maximum depth", name)
+	}
+	if s.Backend != nil {
+		if err := validateBackendSelector(name, *s.Backend); err != nil {
+			return err
+		}
+	}
+	if (s.Name == "" && s.Identifier == "" && len(s.NativePath) == 0 && s.Backend == nil) || len(s.Name) > 512 || len(s.Identifier) > 512 || len(s.Ancestor) > 512 {
+		return fmt.Errorf("target %q needs a bounded name or identifier (or native_path/backend selector)", name)
+	}
+	return nil
+}
+
+// ValidateFallback checks a rung that is not part of the reviewed artifact and
+// that the host adds for one step: a place in the tree, or for an approved click
+// a picture.
+func (s Selector) ValidateFallback(step Step) error {
+	if len(s.Strategies) > 0 || s.Backend != nil || (s.Visual == nil) == (len(s.NativePath) == 0) {
+		return errors.New("a fallback selector needs either native_path or visual")
+	}
+	if s.Visual != nil && (step.Kind != "click" || step.Effect != "change") {
+		return errors.New("visual targets support only explicitly approved change-effect clicks")
+	}
+	return validateFlatSelector("fallback", s)
+}
+
+func validateBackendSelector(name string, b BackendSelector) error {
+	if b.Kind == "" || len(b.Kind) > 64 || strings.ContainsRune(b.Kind, 0) {
+		return fmt.Errorf("target %q backend selector requires a bounded kind", name)
+	}
+	if len(b.Locator) > 512 || strings.ContainsRune(b.Locator, 0) {
+		return fmt.Errorf("target %q backend selector locator exceeds bounds", name)
+	}
+	if len(b.Fields) > 32 {
+		return fmt.Errorf("target %q backend selector has too many fields", name)
+	}
+	for k, v := range b.Fields {
+		if k == "" || len(k) > 128 || len(v) > 512 || strings.ContainsRune(k, 0) || strings.ContainsRune(v, 0) {
+			return fmt.Errorf("target %q backend selector field %q is invalid", name, k)
+		}
 	}
 	return nil
 }
@@ -643,6 +1534,12 @@ func (p *Program) ValidateInputs(inputs map[string]Value) error {
 		}
 		if err := v.Validate(); err != nil {
 			return fmt.Errorf("parameter %s: %w", parameter.Name, err)
+		}
+		if parameter.MIMEType != "" && v.File.MIMEType != parameter.MIMEType {
+			return fmt.Errorf("parameter %s must be of type %s", parameter.Name, parameter.MIMEType)
+		}
+		if size := v.size(); parameter.MaxBytes > 0 && size > parameter.MaxBytes {
+			return fmt.Errorf("parameter %s has %d bytes, more than %d", parameter.Name, size, parameter.MaxBytes)
 		}
 	}
 	return nil

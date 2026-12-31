@@ -59,7 +59,10 @@ func validateResolved(r ResolvedTarget, s Selector) error {
 		return nil
 	}
 	v := r.Visual
-	if r.Kind != "visual" || r.Node != nil || v == nil || v.TargetID == "" || v.AnchorSHA256 != s.Visual.SHA256 || !v.Matched.Inside(s.Visual.FrameWidth, s.Visual.FrameHeight) || v.Matched.Width != s.Visual.Width || v.Matched.Height != s.Visual.Height {
+	if r.Kind != "visual" || r.Node != nil || v == nil || v.TargetID == "" || v.AnchorSHA256 != s.Visual.SHA256 {
+		return errors.New("invalid visual target response")
+	}
+	if !s.Visual.Admits(v.Matched) {
 		return errors.New("invalid visual target response")
 	}
 	if v.FrameSHA256 != "" {
@@ -93,7 +96,15 @@ func resolveTarget(ctx context.Context, d Desktop, s Session, observationID stri
 }
 func selectorFrom(s workflow.Selector) Selector {
 	s = s.Clone()
-	return Selector{Role: s.Role, Name: s.Name, Identifier: s.Identifier, AncestorName: s.Ancestor, Visual: s.Visual}
+	return Selector{
+		Role:         s.Role,
+		Name:         s.Name,
+		Identifier:   s.Identifier,
+		AncestorName: s.Ancestor,
+		Visual:       s.Visual,
+		NativePath:   s.NativePath,
+		Backend:      s.Backend,
+	}
 }
 
 // Check the trusted current frame before resolving any imported anchor. The
@@ -106,12 +117,55 @@ func validateVisualPrivacy(raw Observation, policy PrivacyPolicy, a *VisualAncho
 	if err := a.Validate(); err != nil {
 		return err
 	}
-	if a.FrameWidth != raw.Screenshot.Width || a.FrameHeight != raw.Screenshot.Height || a.WindowWidth != raw.Window.Bounds.Width || a.WindowHeight != raw.Window.Bounds.Height || a.Scale != raw.Window.Scale {
-		return errors.New("visual geometry differs from current scoped observation")
+	search, err := currentSearch(raw, a)
+	if err != nil {
+		return err
 	}
-	return checkProtectedSearch(raw, policy, a.Search)
+	return checkProtectedSearch(raw, policy, search)
 }
+
+// currentSearch is the region of raw's frame that a's search covers. An anchor
+// without scale tolerance fits only the frame it was made from.
+func currentSearch(raw Observation, a *VisualAnchor) (PixelRect, error) {
+	if raw.Screenshot == nil {
+		return PixelRect{}, errors.New("visual anchor requires a PNG screenshot")
+	}
+	bounds, okBounds := raw.Surface.EffectiveBounds()
+	scale, okScale := raw.Surface.EffectiveScale()
+	w, h := raw.Screenshot.Width, raw.Screenshot.Height
+	if !okBounds || !okScale || w == 0 || h == 0 {
+		return PixelRect{}, errors.New("visual geometry differs from current scoped observation")
+	}
+	rx, ry := float64(w)/float64(a.FrameWidth), float64(h)/float64(a.FrameHeight)
+	for _, ratio := range []float64{rx, ry, scale / a.Scale, bounds.Width / a.WindowWidth, bounds.Height / a.WindowHeight} {
+		if !(math.Abs(ratio-1) <= a.ScaleTolerance) {
+			return PixelRect{}, errors.New("visual geometry differs from current scoped observation")
+		}
+	}
+	if a.ScaleTolerance == 0 {
+		return a.Search, nil
+	}
+	// One pixel wider than the exact region: the matcher rounds the template and
+	// the origin separately.
+	side := func(at, size, frame uint32, ratio float64) (uint32, uint32) {
+		from := min(uint32(max(math.Floor(float64(at)*ratio)-1, 0)), frame-1)
+		to := min(uint32(math.Ceil(float64(at+size)*ratio))+1, frame)
+		return from, max(to, from+1) - from
+	}
+	var r PixelRect
+	r.X, r.Width = side(a.Search.X, a.Search.Width, w, rx)
+	r.Y, r.Height = side(a.Search.Y, a.Search.Height, h, ry)
+	return r, nil
+}
+
 func checkProtectedSearch(raw Observation, policy PrivacyPolicy, search PixelRect) error {
+	if raw.Screenshot == nil {
+		return errors.New("visual search requires a PNG screenshot")
+	}
+	bounds, ok := raw.Surface.EffectiveBounds()
+	if !ok {
+		return errors.New("capture geometry is unavailable")
+	}
 	w, h := raw.Screenshot.Width, raw.Screenshot.Height
 	if !search.Inside(w, h) {
 		return errors.New("visual search is outside scoped frame")
@@ -120,7 +174,7 @@ func checkProtectedSearch(raw Observation, policy PrivacyPolicy, search PixelRec
 	plan := policy.plan(raw.Nodes)
 	for i, n := range raw.Nodes {
 		if plan.sensitive[i] || (n.Value != nil && *n.Value == redactedText) {
-			r, err := sensitivePixelRect(n, raw.Window.Bounds, int(w), int(h))
+			r, err := sensitivePixelRect(n, bounds, int(w), int(h))
 			if err != nil {
 				return fmt.Errorf("sensitive control %s: %w", policy.describeNode(n), err)
 			}
@@ -140,6 +194,14 @@ func CreateVisualAnchor(raw Observation, policy PrivacyPolicy, crop, search Pixe
 	safe, err := Sanitize(raw, policy)
 	if err != nil {
 		return VisualAnchor{}, err
+	}
+	if safe.Screenshot == nil {
+		return VisualAnchor{}, errors.New("visual anchor requires a PNG screenshot")
+	}
+	bounds, okBounds := raw.Surface.EffectiveBounds()
+	scale, okScale := raw.Surface.EffectiveScale()
+	if !okBounds || !okScale {
+		return VisualAnchor{}, errors.New("capture geometry is unavailable")
 	}
 	w, h := safe.Screenshot.Width, safe.Screenshot.Height
 	if !crop.Inside(w, h) || !search.Inside(w, h) || crop.X < search.X || crop.Y < search.Y || uint64(crop.X)+uint64(crop.Width) > uint64(search.X)+uint64(search.Width) || uint64(crop.Y)+uint64(crop.Height) > uint64(search.Y)+uint64(search.Height) {
@@ -164,7 +226,7 @@ func CreateVisualAnchor(raw Observation, policy PrivacyPolicy, crop, search Pixe
 		return VisualAnchor{}, err
 	}
 	digest := sha256.Sum256(out.Bytes())
-	a := VisualAnchor{PNGBase64: base64.StdEncoding.EncodeToString(out.Bytes()), SHA256: hex.EncodeToString(digest[:]), Width: crop.Width, Height: crop.Height, FrameWidth: w, FrameHeight: h, WindowWidth: raw.Window.Bounds.Width, WindowHeight: raw.Window.Bounds.Height, Scale: raw.Window.Scale, Search: search, Click: click}
+	a := VisualAnchor{PNGBase64: base64.StdEncoding.EncodeToString(out.Bytes()), SHA256: hex.EncodeToString(digest[:]), Width: crop.Width, Height: crop.Height, FrameWidth: w, FrameHeight: h, WindowWidth: bounds.Width, WindowHeight: bounds.Height, Scale: scale, Search: search, Click: click}
 	if err = a.Validate(); err != nil {
 		return VisualAnchor{}, err
 	}
@@ -212,10 +274,12 @@ func frameDigest(o Observation, rgba []byte) ([32]byte, error) {
 	h := sha256.New()
 	h.Write(semantic[:])
 	h.Write(rgba)
+	bounds, _ := o.Surface.EffectiveBounds()
+	scale, _ := o.Surface.EffectiveScale()
 	geometry, err := json.Marshal(struct {
 		Bounds Bounds
 		Scale  float64
-	}{o.Window.Bounds, o.Window.Scale})
+	}{bounds, scale})
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -225,6 +289,9 @@ func frameDigest(o Observation, rgba []byte) ([32]byte, error) {
 	return sum, nil
 }
 func frameRGBA(o Observation) ([]byte, error) {
+	if o.Screenshot == nil {
+		return nil, errors.New("frame requires a PNG screenshot")
+	}
 	if o.Screenshot.MIMEType != "image/png" || len(o.Screenshot.Base64) > 16<<20 {
 		return nil, errors.New("unsupported or oversized frame")
 	}
@@ -233,7 +300,7 @@ func frameRGBA(o Observation) ([]byte, error) {
 		return nil, err
 	}
 	cfg, err := png.DecodeConfig(bytes.NewReader(raw))
-	if err != nil || cfg.Width < 1 || cfg.Height < 1 || uint64(cfg.Width)*uint64(cfg.Height) > 8_000_000 || uint32(cfg.Width) != o.Screenshot.Width || uint32(cfg.Height) != o.Screenshot.Height {
+	if err != nil || cfg.Width < 1 || cfg.Height < 1 || uint64(cfg.Width)*uint64(cfg.Height) > 8_000_000 || int64(cfg.Width) != int64(o.Screenshot.Width) || int64(cfg.Height) != int64(o.Screenshot.Height) {
 		return nil, errors.New("invalid frame dimensions")
 	}
 	img, err := png.Decode(bytes.NewReader(raw))

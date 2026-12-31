@@ -5,19 +5,36 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
 func (r *workResult) capture(raw Observation, privacy PrivacyPolicy) error {
+	sanitizeStart := time.Now()
 	safe, digests, err := sanitizeFrame(raw, privacy, true)
 	if err != nil {
 		return err
 	}
+	sanitizeMS := elapsedUint64Millis(sanitizeStart)
+	r.sanitizeMillis = &sanitizeMS
 	r.observation = &safe
 	r.takeoverFingerprint = digests.frame
 	r.semantic = digests.semantic
+	r.luma = digests.luma
 	return nil
+}
+
+func (r *workResult) attachSanitizeTiming() {
+	if r.observation == nil || r.sanitizeMillis == nil {
+		return
+	}
+	timings := r.observation.Timings.Clone()
+	if timings == nil {
+		timings = &ObservationTimings{}
+	}
+	timings.SanitizeFrameMillis = cloneUint64Ptr(r.sanitizeMillis)
+	r.observation.Timings = timings
 }
 
 // approval captures raw and returns the fingerprint a person's review of that
@@ -33,6 +50,12 @@ func (r *workResult) approval(raw Observation, privacy PrivacyPolicy, s workflow
 	r.fingerprinted = true
 	for _, rung := range s.Ladder() {
 		if rung.Visual != nil {
+			if raw.Mode == ObservationModeSemantic {
+				return [32]byte{}, errors.New("visual locator requires bracketed observation")
+			}
+			if raw.Screenshot == nil {
+				return [32]byte{}, errors.New("visual anchor requires a PNG screenshot")
+			}
 			return r.takeoverFingerprint, nil
 		}
 	}
@@ -69,6 +92,9 @@ func reviewHumanAction(c Control, o *Observation, fingerprint [32]byte) (humanAc
 	a := c.Action
 	if o == nil || !o.Complete || o.ID == "" || o.Epoch != c.Epoch || a.ObservationID != o.ID || (c.ObservationID != "" && c.ObservationID != o.ID) || (c.ActionID != "" && c.ActionID != a.ActionID) {
 		return humanActionReview{}, errors.New("human action requires the current complete paused observation")
+	}
+	if o.Mode == ObservationModeSemantic {
+		return humanActionReview{}, errors.New("human action requires an observation with a screenshot; refresh first")
 	}
 	if a.ActionID == "" || len(a.ActionID) > 160 || a.TargetID == "" || len(a.TargetID) > 160 || a.ApprovalID != "" || (a.Effect != "read" && a.Effect != "change") {
 		return humanActionReview{}, errors.New("human action identity or approval binding is invalid")
@@ -112,7 +138,7 @@ func reviewHumanAction(c Control, o *Observation, fingerprint [32]byte) (humanAc
 }
 
 func sameHumanTarget(a, b Node) bool {
-	if a.Role != b.Role || a.Name != b.Name || a.Enabled != b.Enabled || a.Editable != b.Editable || !slices.Equal(a.NativePath, b.NativePath) || !slices.Equal(a.Actions, b.Actions) {
+	if a.Role != b.Role || a.Name != b.Name || a.Enabled != b.Enabled || a.Editable != b.Editable || !a.Handle.Equal(b.Handle) || !slices.Equal(a.Actions, b.Actions) {
 		return false
 	}
 	if (a.Identifier == nil) != (b.Identifier == nil) || (a.Identifier != nil && *a.Identifier != *b.Identifier) {
@@ -126,16 +152,21 @@ func revalidateHumanAction(ctx context.Context, opts RunOptions, session Session
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
-	focuser, ok := opts.Desktop.(Focuser)
-	if !ok {
-		return result, errors.New("desktop cannot focus for human action revalidation")
-	}
-	if _, err := focuser.Focus(ctx, session); err != nil {
-		return result, err
+	if opts.Mode.RequiresForeground() {
+		focuser, ok := opts.Desktop.(Focuser)
+		if !ok {
+			return result, errors.New("desktop cannot focus for human action revalidation")
+		}
+		if _, err := focuser.Focus(ctx, session); err != nil {
+			return result, err
+		}
 	}
 	raw, err := opts.Desktop.Observe(ctx, session)
 	if err != nil {
 		return result, err
+	}
+	if raw.Mode == ObservationModeSemantic {
+		return result, errors.New("human action revalidation requires bracketed observation")
 	}
 	if raw.ID == "" || raw.ID == review.action.ObservationID || raw.Epoch != review.epoch || raw.Epoch != session.Epoch {
 		return result, errors.New("human action revalidation did not produce a fresh same-epoch observation")

@@ -42,6 +42,8 @@ const (
 	FailureDeadline            FailureCode = "deadline_exceeded"
 	FailureHumanDenied         FailureCode = "human_denied"
 	FailureHumanTakeover       FailureCode = "human_takeover"
+	FailurePolicyDenied        FailureCode = "policy_denied"
+	FailureScriptFailed        FailureCode = "script_failed"
 )
 
 type ResultKind string
@@ -101,6 +103,12 @@ func ResultFromState(p *Program, s State) Result {
 	case Paused:
 		out.Kind = ResultRecoverableExhausted
 		out.Failure = &ResultFailure{Observed: s.Reason, Code: s.failureCode(FailureAmbiguousTarget)}
+		if p != nil && s.StepIndex >= 0 && s.StepIndex < len(p.spec.Steps) {
+			out.Failure.Step = p.spec.Steps[s.StepIndex].ID
+		}
+		if s.Retry != nil && s.Retry.Expected != "" {
+			out.Failure.Expected = s.Retry.Expected
+		}
 	default:
 		out.Kind = ResultOutcomeUnknown
 	}
@@ -118,9 +126,16 @@ type Observation struct {
 	Reason        string       `json:"reason,omitempty"`
 	StrategyIndex int          `json:"strategy_index,omitempty"`
 	Target        string       `json:"target,omitempty"`
+	// Fallback is the rung that matched when the host's runtime hints supplied
+	// it: StrategyIndex then lies past the compiled ladder.
+	Fallback *Selector `json:"fallback,omitempty"`
 }
 
 func (o Observation) Clone() Observation {
+	if o.Fallback != nil {
+		f := o.Fallback.Clone()
+		o.Fallback = &f
+	}
 	if o.Visual != nil {
 		v := *o.Visual
 		o.Visual = &v
@@ -128,19 +143,75 @@ func (o Observation) Clone() Observation {
 	return o
 }
 
+// EventTimings records monotonic sub-phase durations in milliseconds for a
+// workflow event. Every field is optional so legacy traces decode unchanged.
+type EventTimings struct {
+	WorkerSpawnMillis       *uint64 `json:"worker_spawn_ms,omitempty"`
+	TreeWalk1Millis         *uint64 `json:"tree_walk_1_ms,omitempty"`
+	SettlePauseMillis       *uint64 `json:"settle_pause_ms,omitempty"`
+	ScreenshotCaptureMillis *uint64 `json:"screenshot_capture_ms,omitempty"`
+	TreeWalk2Millis         *uint64 `json:"tree_walk_2_ms,omitempty"`
+	ObserveMillis           *uint64 `json:"observe_ms,omitempty"`
+	SanitizeFrameMillis     *uint64 `json:"sanitize_frame_ms,omitempty"`
+	ResolveMillis           *uint64 `json:"resolve_ms,omitempty"`
+	DispatchMillis          *uint64 `json:"dispatch_ms,omitempty"`
+}
+
+func cloneUint64Ptr(v *uint64) *uint64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func (t *EventTimings) Clone() *EventTimings {
+	if t == nil {
+		return nil
+	}
+	return &EventTimings{
+		WorkerSpawnMillis:       cloneUint64Ptr(t.WorkerSpawnMillis),
+		TreeWalk1Millis:         cloneUint64Ptr(t.TreeWalk1Millis),
+		SettlePauseMillis:       cloneUint64Ptr(t.SettlePauseMillis),
+		ScreenshotCaptureMillis: cloneUint64Ptr(t.ScreenshotCaptureMillis),
+		TreeWalk2Millis:         cloneUint64Ptr(t.TreeWalk2Millis),
+		ObserveMillis:           cloneUint64Ptr(t.ObserveMillis),
+		SanitizeFrameMillis:     cloneUint64Ptr(t.SanitizeFrameMillis),
+		ResolveMillis:           cloneUint64Ptr(t.ResolveMillis),
+		DispatchMillis:          cloneUint64Ptr(t.DispatchMillis),
+	}
+}
+
 type Event struct {
-	Sequence      uint64      `json:"sequence"`
-	RunID         string      `json:"run_id"`
-	SessionID     string      `json:"session_id"`
-	Epoch         uint64      `json:"epoch"`
-	NextEpoch     uint64      `json:"next_epoch,omitempty"`
-	ElapsedMillis int64       `json:"elapsed_millis"`
-	Kind          string      `json:"kind"`
-	ActionID      string      `json:"action_id,omitempty"`
-	Observation   Observation `json:"observation"`
-	Delivery      string      `json:"delivery,omitempty"`
-	FailureCode   string      `json:"failure_code,omitempty"`
-	Reason        string      `json:"reason,omitempty"`
+	Sequence      uint64        `json:"sequence"`
+	RunID         string        `json:"run_id"`
+	SessionID     string        `json:"session_id"`
+	Epoch         uint64        `json:"epoch"`
+	NextEpoch     uint64        `json:"next_epoch,omitempty"`
+	ElapsedMillis int64         `json:"elapsed_millis"`
+	Kind          string        `json:"kind"`
+	ActionID      string        `json:"action_id,omitempty"`
+	Observation   Observation   `json:"observation"`
+	Delivery      string        `json:"delivery,omitempty"`
+	FailureCode   string        `json:"failure_code,omitempty"`
+	Reason        string        `json:"reason,omitempty"`
+	Timings       *EventTimings `json:"timings,omitempty"`
+}
+
+// RetryDiagnostic captures structured context for the most recent bounded
+// observation or wait retry so paused runs identify the exact step, target,
+// cause, attempt budget, backoff delay, and (for wait steps) predicate mismatch
+// without disclosing sensitive input values.
+type RetryDiagnostic struct {
+	Step      string      `json:"step,omitempty"`
+	Target    string      `json:"target,omitempty"`
+	Cause     FailureCode `json:"cause,omitempty"`
+	Attempt   int         `json:"attempt,omitempty"`
+	Budget    int         `json:"budget,omitempty"`
+	DelayMs   int64       `json:"delay_ms,omitempty"`
+	Predicate string      `json:"predicate,omitempty"`
+	Expected  string      `json:"expected,omitempty"`
+	Observed  string      `json:"observed,omitempty"`
 }
 
 type State struct {
@@ -188,7 +259,8 @@ type State struct {
 	// happens to mention a deadline or a takeover. Empty means no code was
 	// recorded (traces written before it existed), and readers fall back to
 	// the phase's default.
-	Cause FailureCode `json:"cause,omitempty"`
+	Cause FailureCode      `json:"cause,omitempty"`
+	Retry *RetryDiagnostic `json:"retry,omitempty"`
 }
 
 // knownFailure is code when it is in the taxonomy and empty otherwise, so an
@@ -197,7 +269,7 @@ func knownFailure(code string) FailureCode {
 	switch c := FailureCode(code); c {
 	case FailureExternalInteraction, FailureWindowChanged, FailureStateChanged, FailureAmbiguousTarget,
 		FailureIncompleteObserve, FailureNotActionable, FailureCheckpoint, FailureActionLimit,
-		FailureDeadline, FailureHumanDenied, FailureHumanTakeover:
+		FailureDeadline, FailureHumanDenied, FailureHumanTakeover, FailurePolicyDenied, FailureScriptFailed:
 		return c
 	}
 	return ""
@@ -218,6 +290,9 @@ func (s State) failureCode(fallback FailureCode) FailureCode {
 func (s *State) settle(cause FailureCode, reason string) {
 	s.Cause = cause
 	s.Reason = reason
+	if cause == "" && reason == "" {
+		s.Retry = nil
+	}
 }
 
 type Command struct {
@@ -237,6 +312,9 @@ type Command struct {
 func NewState(p *Program, runID, sessionID string, epoch uint64) (State, error) {
 	if p == nil || runID == "" || sessionID == "" || epoch == 0 {
 		return State{}, errors.New("program, run, session and positive epoch required")
+	}
+	if len(p.spec.Steps) == 0 {
+		return State{}, errors.New("program has only execution tiers; select one first")
 	}
 	// RecoveryCounts stays nil: it is tagged omitempty, so an eagerly allocated
 	// empty map would be dropped on encode and decode back as nil, breaking
@@ -300,6 +378,10 @@ func (s State) Clone() State {
 			counts[k] = v
 		}
 		s.RecoveryCounts = counts
+	}
+	if s.Retry != nil {
+		r := *s.Retry
+		s.Retry = &r
 	}
 	return s
 }
@@ -424,7 +506,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if step.Target != "" {
 			sel = p.spec.Targets[step.Target].Clone()
 		}
-		return Command{Kind: kind, Refocus: kind == "observe" && s.ActionAttempt > 0, ActionID: s.ActionID(p), Step: step, Selector: sel, ObservationID: s.Observation.ID, TargetID: s.Observation.TargetID, Epoch: s.Epoch}
+		return Command{Kind: kind, Refocus: kind == "observe" && s.ActionAttempt > 0, ActionID: s.ActionID(p), Step: step.Clone(), Selector: sel, ObservationID: s.Observation.ID, TargetID: s.Observation.TargetID, Epoch: s.Epoch}
 	}
 	switch event.Kind {
 	case "start":
@@ -435,11 +517,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			return previous, nil, err
 		}
 		s.Actions = 1
-		if step.Kind == "conclude" {
-			return finishConclude(p, s, step)
-		}
-		s.Phase = Observing
-		return s, []Command{command("observe")}, nil
+		return enterStep(p, s, step, "")
 	case "resume":
 		if err := s.ValidateResume(p); err != nil {
 			return previous, nil, err
@@ -460,6 +538,11 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		s.Attempts = 0
 		s.ApprovalAttempts = 0
 		s.settle("", "")
+		if IsOffDesktopStepKind(step.Kind) {
+			// There is no window to look at again: the step starts over, with its
+			// check or its approval.
+			return enterStep(p, s, step, "")
+		}
 		return s, []Command{command(kind)}, nil
 	case "observe_failed":
 		if (s.Phase != Observing && s.Phase != PostAction) || event.ActionID != s.ActionID(p) {
@@ -503,14 +586,22 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			return retryObservation(p, s, command("observe"), FailureAmbiguousTarget, fmt.Sprintf("target resolves to %d elements", event.Observation.Matches))
 		}
 		ladder := p.spec.Targets[step.Target].Ladder()
-		if event.Observation.StrategyIndex < 0 || event.Observation.StrategyIndex >= len(ladder) {
+		index, fallback := event.Observation.StrategyIndex, event.Observation.Fallback
+		if index < 0 || (index >= len(ladder)) != (fallback != nil) {
 			return previous, nil, errors.New("strategy_index out of range")
 		}
 		s.Observation = event.Observation
-		rung := ladder[event.Observation.StrategyIndex]
+		var rung Selector
+		if fallback == nil {
+			rung = ladder[index]
+		} else if err := fallback.ValidateFallback(step); err != nil {
+			return previous, nil, err
+		} else {
+			rung = *fallback
+		}
 		if anchor := rung.Visual; anchor != nil {
 			v := event.Observation.Visual
-			if v == nil || v.TargetID != event.Observation.TargetID || v.AnchorSHA256 != anchor.SHA256 || len(v.FrameSHA256) != 64 || !v.Matched.Inside(anchor.FrameWidth, anchor.FrameHeight) || v.Matched.Width != anchor.Width || v.Matched.Height != anchor.Height {
+			if v == nil || v.TargetID != event.Observation.TargetID || v.AnchorSHA256 != anchor.SHA256 || len(v.FrameSHA256) != 64 || !anchor.Admits(v.Matched) {
 				return previous, nil, errors.New("visual observation lacks its native match binding")
 			}
 		} else if event.Observation.Visual != nil {
@@ -547,7 +638,22 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			}
 			if !passed {
 				if step.Kind == "wait" {
-					return retryObservation(p, s, command("observe"), FailureCheckpoint, "wait predicate not yet satisfied")
+					expectedDisplay := expected.Display()
+					observedDisplay := event.Observation.Value.Display()
+					if step.Predicate.Op == "exists" {
+						expectedDisplay = "exists"
+					} else if isSensitiveRef(p, step.Predicate.Expected) {
+						expectedDisplay = "[redacted]"
+						observedDisplay = "[redacted]"
+					}
+					diag := &RetryDiagnostic{
+						Predicate: step.Predicate.Op,
+						Expected:  brief(expectedDisplay),
+						Observed:  brief(observedDisplay),
+					}
+					reason := fmt.Sprintf("wait predicate not yet satisfied (step=%s target=%s op=%s attempt=%d/%d observed=%q expected=%q)",
+						step.ID, step.Target, step.Predicate.Op, s.Attempts+1, p.spec.Limits.ObservationAttempts, diag.Observed, diag.Expected)
+					return retryObservationWithDiagnostic(p, s, command("observe"), FailureCheckpoint, reason, diag)
 				}
 				return fail(s, FailureCheckpoint, "checkpoint predicate failed")
 			}
@@ -580,7 +686,73 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		}
 		s.DispatchSeq++
 		s.Phase = Acting
+		if step.IsScript() {
+			return s, []Command{command("run_script")}, nil
+		}
 		return s, []Command{command("act")}, nil
+	case "script_checked":
+		if !step.IsScript() || s.Phase != Observing || event.ActionID != s.ActionID(p) || event.Observation.ID == "" {
+			return previous, nil, errors.New("script check does not match pending script step")
+		}
+		s.Observation = event.Observation
+		switch event.Delivery {
+		case "needs_approval":
+			s.Phase = AwaitingApproval
+			s.settle("", event.Reason)
+			return s, []Command{command("request_approval")}, nil
+		case "allow":
+			s.DispatchSeq++
+			s.Phase = Acting
+			return s, []Command{command("run_script")}, nil
+		default:
+			return previous, nil, fmt.Errorf("unsupported script check disposition %q", event.Delivery)
+		}
+	case "script_denied":
+		if !step.IsScript() || (s.Phase != Observing && s.Phase != Acting) || event.ActionID != s.ActionID(p) {
+			return previous, nil, errors.New("script denial does not match pending script step")
+		}
+		cause := knownFailure(event.FailureCode)
+		if cause == "" {
+			cause = FailurePolicyDenied
+		}
+		reason := event.Reason
+		if reason == "" {
+			reason = "script denied by policy"
+		}
+		return fail(s, cause, reason)
+	case "script_completed":
+		if !step.IsScript() || s.Phase != Acting || event.ActionID != s.ActionID(p) {
+			return previous, nil, errors.New("script completion does not match in-flight script step")
+		}
+		if step.Output != "" {
+			val := event.Observation.Value
+			if val.Type == "" {
+				val = Value{Type: "string"}
+			}
+			if val.Type != "string" || val.Validate() != nil {
+				return fail(s, FailureScriptFailed, "script output is not a valid string value")
+			}
+			s.Outputs[step.Output] = val
+		}
+		return advance(p, s, step.Next, "")
+	case "script_failed":
+		if !step.IsScript() || s.Phase != Acting || event.ActionID != s.ActionID(p) {
+			return previous, nil, errors.New("script failure does not match in-flight script step")
+		}
+		cause := knownFailure(event.FailureCode)
+		if cause == "" {
+			cause = FailureScriptFailed
+		}
+		reason := event.Reason
+		if reason == "" {
+			reason = "script execution failed"
+		}
+		if event.Delivery == "unknown" {
+			s.Phase = Unknown
+			s.settle(cause, reason)
+			return s, nil, nil
+		}
+		return fail(s, cause, reason)
 	case "deny":
 		if s.Phase != AwaitingApproval || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("denial does not match pending action")
@@ -592,8 +764,31 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if s.Phase != Acting || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("receipt does not match in-flight action")
 		}
+		if IsOffDesktopStepKind(step.Kind) {
+			switch event.Delivery {
+			case "sent", "dry_run":
+				if step.Output != "" {
+					if event.Observation.Value.Type != step.OutputType || event.Observation.Value.Validate() != nil {
+						return fail(s, FailureCheckpoint, "off-desktop output has wrong type")
+					}
+					if step.OutputType == "money" && event.Observation.Value.Currency != step.Currency {
+						return fail(s, FailureCheckpoint, "off-desktop currency differs")
+					}
+					s.Outputs[step.Output] = event.Observation.Value
+				}
+				return advance(p, s, step.Next, "")
+			case "not_sent":
+				return fail(s, knownFailure(event.FailureCode), "off-desktop step failed: "+event.Reason)
+			case "unknown":
+				s.Phase = Unknown
+				s.settle("", event.Reason)
+				return s, nil, nil
+			default:
+				return previous, nil, errors.New("unsupported action disposition")
+			}
+		}
 		switch event.Delivery {
-		case "sent":
+		case "sent", "dry_run":
 			if s.ActiveRecovery != "" {
 				s.ActiveRecovery = ""
 				s.Observation = Observation{}
@@ -784,10 +979,69 @@ func finishConclude(p *Program, s State, step Step) (State, []Command, error) {
 	return s, nil, nil
 }
 
+// waitBackoffMillis returns a bounded exponential backoff for wait-step retries
+// (250ms, 500ms, 1000ms, capped at 2000ms) so transient UI renders have time
+// to settle without increasing the configured attempt budget.
+func waitBackoffMillis(attempt int) int64 {
+	if attempt <= 1 {
+		return 250
+	}
+	delay := int64(250)
+	for i := 1; i < attempt && delay < 2000; i++ {
+		delay *= 2
+	}
+	if delay > 2000 {
+		return 2000
+	}
+	return delay
+}
+
+// brief keeps a diagnostic value to a readable length: a control can hold 64 KiB.
+func brief(text string) string {
+	const limit = 200
+	if len(text) <= limit {
+		return text
+	}
+	return strings.ToValidUTF8(text[:limit], "") + "..."
+}
+
+func isSensitiveRef(p *Program, ref Ref) bool {
+	if p == nil || ref.Source != "input" {
+		return false
+	}
+	for _, param := range p.spec.Parameters {
+		if param.Name == ref.Key && param.Sensitive {
+			return true
+		}
+	}
+	return false
+}
+
 func retryObservation(p *Program, s State, cmd Command, cause FailureCode, reason string) (State, []Command, error) {
+	return retryObservationWithDiagnostic(p, s, cmd, cause, reason, nil)
+}
+
+func retryObservationWithDiagnostic(p *Program, s State, cmd Command, cause FailureCode, reason string, diag *RetryDiagnostic) (State, []Command, error) {
 	s.Attempts++
 	s.settle(cause, reason)
+	delay := int64(200)
+	if cmd.Step.Kind == "wait" {
+		delay = waitBackoffMillis(s.Attempts)
+	}
+	d := RetryDiagnostic{
+		Step:    cmd.Step.ID,
+		Target:  cmd.Step.Target,
+		Cause:   cause,
+		Attempt: s.Attempts,
+		Budget:  p.spec.Limits.ObservationAttempts,
+	}
+	if diag != nil {
+		d.Predicate = diag.Predicate
+		d.Expected = diag.Expected
+		d.Observed = diag.Observed
+	}
 	if s.Attempts >= p.spec.Limits.ObservationAttempts {
+		s.Retry = &d
 		if s.Phase == PostAction {
 			s.ResumePhase = PostAction
 		} else {
@@ -799,7 +1053,9 @@ func retryObservation(p *Program, s State, cmd Command, cause FailureCode, reaso
 	if s.Phase == PostAction {
 		cmd.Kind = "observe_after"
 	}
-	cmd.DelayMillis = 200
+	d.DelayMs = delay
+	s.Retry = &d
+	cmd.DelayMillis = delay
 	return s, []Command{cmd}, nil
 }
 
@@ -910,11 +1166,29 @@ func advance(p *Program, s State, next, observed string) (State, []Command, erro
 		return fail(s, FailureActionLimit, "action limit exceeded")
 	}
 	step := p.spec.Steps[i]
+	return enterStep(p, s, step, observed)
+}
+
+func enterStep(p *Program, s State, step Step, observed string) (State, []Command, error) {
 	if step.Kind == "conclude" {
 		return finishConclude(p, s, step)
 	}
+	if step.IsScript() {
+		s.Phase = Observing
+		return s, []Command{{Kind: "check_script", ActionID: s.ActionID(p), Step: step.Clone(), Epoch: s.Epoch}}, nil
+	}
+	if IsOffDesktopStepKind(step.Kind) {
+		if step.Effect == "change" {
+			s.Phase = AwaitingApproval
+			s.Observation = Observation{ID: s.ActionID(p) + ":preflight", Complete: true}
+			return s, []Command{{Kind: "request_approval", ActionID: s.ActionID(p), Step: step.Clone(), ObservationID: s.Observation.ID, Epoch: s.Epoch}}, nil
+		}
+		s.DispatchSeq++
+		s.Phase = Acting
+		return s, []Command{{Kind: "act", ActionID: s.ActionID(p), Step: step.Clone(), Epoch: s.Epoch}}, nil
+	}
 	s.Phase = Observing
-	cmd := Command{Kind: "observe", ActionID: s.ActionID(p), Step: step, Selector: p.spec.Targets[step.Target].Clone(), Epoch: s.Epoch}
+	cmd := Command{Kind: "observe", ActionID: s.ActionID(p), Step: step.Clone(), Selector: p.spec.Targets[step.Target].Clone(), Epoch: s.Epoch}
 	if observed != "" && reusable(p, step) {
 		cmd.Kind, cmd.ObservationID = "resolve", observed
 		s.Reuse = observed

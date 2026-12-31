@@ -2,6 +2,7 @@ package computer
 
 import (
 	"errors"
+	"slices"
 	"sort"
 
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -56,6 +57,8 @@ func Diagnose(selector workflow.Selector, o Observation) MatchDiagnostics {
 		check("role", selector.Role != "", n.Role == selector.Role)
 		check("name", selector.Name != "", n.Name == selector.Name)
 		check("identifier", selector.Identifier != "", n.Identifier != nil && *n.Identifier == selector.Identifier)
+		check("native_path", len(selector.NativePath) > 0, slices.Equal(n.Handle.OSPath(), selector.NativePath))
+		check("backend", selector.Backend != nil, false)
 		ancestorMatched := false
 		parent := n.Parent
 		visited := map[string]bool{}
@@ -108,12 +111,13 @@ func Diagnose(selector workflow.Selector, o Observation) MatchDiagnostics {
 
 // TargetDrift is a read-only ladder walk result for one capability target.
 type TargetDrift struct {
-	Target        string `json:"target"`
-	StrategyIndex int    `json:"strategy_index"`
-	Matches       int    `json:"matches"`
-	Ambiguous     bool   `json:"ambiguous"`
-	Found         bool   `json:"found"`
-	Reason        string `json:"reason,omitempty"`
+	Target         string   `json:"target"`
+	StrategyIndex  int      `json:"strategy_index"`
+	Matches        int      `json:"matches"`
+	Ambiguous      bool     `json:"ambiguous"`
+	Found          bool     `json:"found"`
+	NodeNativePath []uint32 `json:"node_native_path,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
 }
 
 // DryResolveLadder walks target.Ladder() against a single observation using
@@ -126,7 +130,16 @@ func DryResolveLadder(targetName string, target workflow.Selector, o Observation
 		d := Diagnose(rung, o)
 		switch {
 		case d.ExactMatches == 1:
-			return TargetDrift{Target: targetName, StrategyIndex: i, Matches: 1, Found: true}
+			var nativePath []uint32
+			if len(d.Candidates) > 0 {
+				for _, n := range o.Nodes {
+					if n.ID == d.Candidates[0].NodeID {
+						nativePath = n.Handle.OSPath()
+						break
+					}
+				}
+			}
+			return TargetDrift{Target: targetName, StrategyIndex: i, Matches: 1, Found: true, NodeNativePath: nativePath}
 		case d.ExactMatches > 1:
 			return TargetDrift{Target: targetName, StrategyIndex: i, Matches: d.ExactMatches, Ambiguous: true, Reason: "ambiguous"}
 		}

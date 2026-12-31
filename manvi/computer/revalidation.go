@@ -17,19 +17,23 @@ func (*approvalChanged) Error() string { return "application state changed durin
 func semanticFingerprint(o Observation) [32]byte {
 	type semanticNode struct {
 		Role, Name, Identifier, Value string
+		Toggle                        string `json:",omitempty"`
 		HasValue, Enabled, Editable   bool
-		Path                          []uint32
+		Handle                        NodeHandle
 		Actions                       []string
 	}
 	nodes := make([]string, 0, len(o.Nodes))
 	for _, n := range o.Nodes {
-		v := semanticNode{Role: n.Role, Name: n.Name, Enabled: n.Enabled, Editable: n.Editable, Path: n.NativePath, Actions: append([]string(nil), n.Actions...)}
+		v := semanticNode{Role: n.Role, Name: n.Name, Enabled: n.Enabled, Editable: n.Editable, Handle: n.Handle, Actions: append([]string(nil), n.Actions...)}
 		if n.Identifier != nil {
 			v.Identifier = *n.Identifier
 		}
 		if n.Value != nil {
 			v.HasValue = true
 			v.Value = *n.Value
+		}
+		if n.ToggleState != nil {
+			v.Toggle = *n.ToggleState
 		}
 		sort.Strings(v.Actions)
 		raw, err := json.Marshal(v)
@@ -40,11 +44,10 @@ func semanticFingerprint(o Observation) [32]byte {
 	}
 	sort.Strings(nodes)
 	raw, err := json.Marshal(struct {
-		PID            uint32
-		ID             uint64
-		Process, Title string
-		Nodes          []string
-	}{o.Window.PID, o.Window.ID, o.Window.ProcessIdentity, o.Window.Title, nodes})
+		Surface surfaceIdentity
+		Title   string
+		Nodes   []string
+	}{o.Surface.identity(), o.Surface.Title, nodes})
 	if err != nil {
 		panic(err)
 	}

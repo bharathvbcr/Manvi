@@ -158,6 +158,38 @@ same typed predicate as `assert`, reobserves with a 200 ms command delay, and <!
 pauses after the configured observation-attempt bound. The pure reducer contains
 no provider, driver, network or clock imports; offline replay cannot send input.
 
+### Steps that need no window
+
+`schema_version: 2` adds five step kinds that run on the host. Version 1 refuses
+them and their fields.
+
+| Kind | What it says | Who allows it |
+| --- | --- | --- |
+| `http_request` | `http`: method, URL, headers and body from references, `extract_path` | `OffDesktopPolicy.AllowedHosts`, checked again on every redirect |
+| `exec_script` | `exec`: binary, arguments from references, optional `sha256`, `extract_path` | `OffDesktopPolicy.AllowedBinaries` (absolute paths; `PATH` is not searched) and `AllowedScriptDigests` |
+| `run_command` | `argv` or `command` without shell syntax, `root`, `env_keys` | `ScriptPolicyConfig`, `policy.check.command`, `SafetyGate` |
+| `run_applescript` | `script`, `language`, `root` | the same, without the command gate |
+| `run_browser_script` | `script`, `origin`, `root`; needs a host-supplied executor | the same, plus `AllowedBrowserOrigins` |
+
+A `change` waits for approval; the script policy may waive that with
+`unattended_change`. A `read` HTTP request can only be `GET` or `HEAD`. A change
+that fails after it started ends the run as `outcome_unknown`. A `dry_run` or
+`guide` run records these steps as planned and starts none; a step whose output
+later steps need then ends the run. These programs are not in the native
+sandbox: that is the broker's `run_command`, `run_script` and
+`eval_browser_script` actions.
+
+Version 2 also adds the parameter types `object` and `array` (JSON, at most
+256 KiB) and `file` (a PDF of at most 512 KiB, with its size and SHA-256). A
+declaration can narrow them with `max_bytes`, and a file with `mime_type`. Only
+an `http_request` body can carry one, a file as its bytes. When one is
+sensitive, each text in it is masked, not only the whole.
+
+A version 2 capability can also name `tiers` (`off_desktop`, `ui`, `hybrid`),
+each a full list of steps for the same outcome. `Program.SelectTier` returns the
+program for one, with the digest of the whole artifact. A program without
+interface steps needs no `Desktop`.
+
 `computer.StartRun` owns input/privacy snapshots and serializes state transitions.
 A sent receipt requires a fresh post-action capture. Pausing at this stage saves
 `ResumePhase=post_action`; resume recaptures without repeating the input. Safe
@@ -208,6 +240,17 @@ observation. Its actor is
 resume and canonical workflow checkpoints. Read-only means no business/account
 change: reviewed form entry stays read-only under the broker's trusted target
 allowlist. No model is available to deterministic replay or to the native broker.
+`RunOptions.ReadOnlyAllowlist` replaces Back and Dismiss with the host's own
+selectors.
+
+`RunOptions.Hints` carries what a host learned from earlier runs. It can change
+the order of a target's compiled rungs, add `native_path` rungs (or, for an
+approved click, a visual one) after them, wait at most 5 seconds or a quarter of <!-- claim-lint-ignore: operational-timer -->
+`active_seconds` before the first step, and press a button of the same read-only
+allowlist when a target is missing: at most 5 times for a rule and 10 in a run.
+It drops no rung and permits nothing the allowlist does not. `strategy_index`
+always counts compiled rungs; `ladder_order` on the record says what was tried
+first, and an added rung is in the event as `fallback`, so a replay needs no hints.
 
 The client bounds request size and pending calls. A cancelled or short blocked
 pipe write retires the broker process; a partial send remains uncertain. Closing

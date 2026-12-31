@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,10 +24,22 @@ type Desktop interface {
 	HumanAct(context.Context, Session, Action) (Receipt, error)
 }
 
+// ModeObserver is an optional extension of Desktop that supports explicit
+// semantic vs bracketed observation modes. Desktops that do not implement it
+// always use Observe (bracketed).
+type ModeObserver interface {
+	ObserveMode(context.Context, Session, ObservationMode) (Observation, error)
+}
+
 // Focuser is required for native approval revalidation and explicit focus.
 // It invalidates older observations without changing the session epoch.
 type Focuser interface {
 	Focus(context.Context, Session) (Session, error)
+}
+
+// Overlayer renders or clears a click-through guide overlay in ModeGuide sessions.
+type Overlayer interface {
+	ShowOverlay(context.Context, Session, OverlayCommand) (OverlayReceipt, error)
 }
 type Control struct {
 	Kind          string `json:"kind"`
@@ -39,6 +52,7 @@ type Control struct {
 	reply chan<- error
 }
 type Record struct {
+	SchemaVersion int             `json:"schema_version,omitempty"`
 	Kind          string          `json:"kind"`
 	Stage         string          `json:"stage,omitempty"`
 	StepKind      string          `json:"step_kind,omitempty"`
@@ -47,35 +61,57 @@ type Record struct {
 	Epoch         uint64          `json:"epoch"`
 	StrategyIndex int             `json:"strategy_index,omitempty"`
 	RecoveryID    string          `json:"recovery_id,omitempty"`
+	Target        string          `json:"target,omitempty"`
+	NativePath    []uint32        `json:"native_path,omitempty"`
+	LadderOrder   []int           `json:"ladder_order,omitempty"`
 	Observation   *Observation    `json:"observation,omitempty"`
 	Receipt       *Receipt        `json:"receipt,omitempty"`
 	Event         *workflow.Event `json:"event,omitempty"`
-	Reason        string          `json:"reason,omitempty"`
+	// Timing is for a host that measures whole actions with an ActionClock; the
+	// runner itself reports its phases in Event.Timings.
+	Timing *ActionTiming `json:"timing,omitempty"`
+	Script *ScriptRecord `json:"script,omitempty"`
+	Reason string        `json:"reason,omitempty"`
 }
+
 type RunOptions struct {
-	// Assisted permits one read-only Back/Dismiss recovery while paused.
+	// Assisted permits one read-only policy-allowed recovery while paused.
 	Assisted bool
-	Program  *workflow.Program
-	Inputs   map[string]workflow.Value
-	Desktop  Desktop
+	// Mode selects the execution mode (drive, dry_run, background, guide).
+	// Empty defaults to ModeDrive.
+	Mode SessionMode
+	// ReadOnlyAllowlist overrides the default Back/Dismiss assisted recovery
+	// allowlist when populated from PolicyDocument.ReadOnlyTargets.
+	ReadOnlyAllowlist []Selector
+	// Hints carries optional learned startup settle, ladder ordering, and
+	// read-only auto-recovery rules from the runtime memory store.
+	Hints   *RuntimeHints
+	Program *workflow.Program
+	Inputs  map[string]workflow.Value
+	Desktop Desktop
 	// Session is the attached native identity. When Desktop is a *Client and
 	// Session.ID is empty, StartRun waits for AttachFocusedReady using
 	// Session.RunID and Session.Window.PID rather than failing NewState with a
 	// generic identity error. Generated capability Invoke still receives a
 	// session the host already attached.
-	Session  Session
-	Privacy  PrivacyPolicy
-	OnRecord func(Record) error
+	Session      Session
+	Privacy      PrivacyPolicy
+	ScriptRunner *ScriptRunner
+	OffDesktop   *OffDesktopPolicy
+	OnRecord     func(Record) error
 	// reduce replaces workflow.Reduce; tests set it to drive the loop with a
 	// reducer they control. Nil means workflow.Reduce.
-	reduce func(*workflow.Program, workflow.State, workflow.Event, map[string]workflow.Value) (workflow.State, []workflow.Command, error)
+	reduce      func(*workflow.Program, workflow.State, workflow.Event, map[string]workflow.Value) (workflow.State, []workflow.Command, error)
+	autoTracker *autoRecoveryTracker
 }
 type RunResult struct {
-	Initial workflow.State   `json:"initial"`
-	State   workflow.State   `json:"state"`
-	Events  []workflow.Event `json:"events"`
-	Result  workflow.Result  `json:"result"`
-	Error   string           `json:"error,omitempty"`
+	Initial     workflow.State   `json:"initial"`
+	State       workflow.State   `json:"state"`
+	Events      []workflow.Event `json:"events"`
+	Result      workflow.Result  `json:"result"`
+	Receipts    []Receipt        `json:"receipts,omitempty"`
+	LastReceipt *Receipt         `json:"last_receipt,omitempty"`
+	Error       string           `json:"error,omitempty"`
 }
 type Run struct {
 	control       chan Control
@@ -91,13 +127,47 @@ type Run struct {
 }
 
 func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
-	if opts.Program == nil || opts.Desktop == nil {
+	if opts.Program == nil {
+		return nil, errors.New("program required")
+	}
+	if opts.Desktop == nil && opts.Program.HasUISteps() {
 		return nil, errors.New("program and desktop required")
+	}
+	mode, err := NormalizeSessionMode(opts.Mode)
+	if err != nil {
+		return nil, err
+	}
+	opts.Mode = mode
+	// A session that names no mode is a drive session: the broker would dispatch
+	// what the run only means to rehearse.
+	if opts.Session.ID != "" {
+		sessionMode, err := NormalizeSessionMode(opts.Session.Mode)
+		if err != nil {
+			return nil, err
+		}
+		if opts.Mode == ModeDrive && sessionMode != ModeDrive {
+			opts.Mode = sessionMode
+		} else if sessionMode != opts.Mode {
+			return nil, fmt.Errorf("run mode %q does not match attached session mode %q", opts.Mode, sessionMode)
+		}
 	}
 	if err := opts.Program.ValidateInputs(opts.Inputs); err != nil {
 		return nil, err
 	}
-	if err := attachNativeSession(ctx, &opts); err != nil {
+	if opts.Desktop == nil {
+		if opts.Session.RunID == "" {
+			return nil, errors.New("headless run requires run identity")
+		}
+		opts.Desktop = headlessDesktop{}
+		if opts.Session.ID == "" {
+			opts.Session.ID = opts.Session.RunID + ":headless"
+		}
+		if opts.Session.Epoch == 0 {
+			opts.Session.Epoch = 1
+		}
+		opts.Session.Mode = opts.Mode
+		opts.Session.Surface = headlessSurface(opts.Session)
+	} else if err := attachNativeSession(ctx, &opts); err != nil {
 		return nil, err
 	}
 	initial, err := workflow.NewState(opts.Program, opts.Session.RunID, opts.Session.ID, opts.Session.Epoch)
@@ -109,9 +179,21 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 		inputCopy[k] = v
 	}
 	opts.Inputs = inputCopy
+	opts.ReadOnlyAllowlist = ownedSelectors(opts.ReadOnlyAllowlist)
+	opts.Hints = cloneRuntimeHints(opts.Hints)
 	opts.Privacy = EffectivePolicy(opts.Program, opts.Privacy, opts.Inputs)
-	opts.Privacy.PID = opts.Session.Window.PID
-	opts.Privacy.WindowID = opts.Session.Window.ID
+	surface := opts.Session.EffectiveSurface()
+	if surface.ValidIdentity() {
+		s := surface.Clone()
+		opts.Privacy.Surface = &s
+		if w, ok := s.OSWindow(); ok {
+			opts.Privacy.PID = w.PID
+			opts.Privacy.WindowID = w.ID
+		}
+	} else {
+		opts.Privacy.PID = opts.Session.Window.PID
+		opts.Privacy.WindowID = opts.Session.Window.ID
+	}
 	r := &Run{control: make(chan Control, 16), done: make(chan struct{}), state: initial, controller: ControllerAutomation}
 	go r.execute(ctx, opts, initial)
 	return r, nil
@@ -132,7 +214,7 @@ func attachNativeSession(ctx context.Context, opts *RunOptions) error {
 	if opts.Session.RunID == "" || opts.Session.Window.PID == 0 {
 		return errors.New("unattached native run requires run identity and target PID")
 	}
-	session, _, err := client.AttachFocusedReady(ctx, opts.Session.RunID, opts.Session.Window.PID, nil)
+	session, _, err := client.AttachReadyWithMode(ctx, opts.Session.RunID, opts.Session.Window.PID, nil, opts.Mode)
 	if err != nil {
 		return err
 	}
@@ -258,6 +340,18 @@ func (r *Run) Wait(ctx context.Context) (RunResult, error) {
 		out.Events = append([]workflow.Event(nil), out.Events...)
 		for i := range out.Events {
 			out.Events[i].Observation = out.Events[i].Observation.Clone()
+			out.Events[i].Timings = out.Events[i].Timings.Clone()
+		}
+		if len(out.Receipts) > 0 {
+			receipts := make([]Receipt, len(out.Receipts))
+			for i, rec := range out.Receipts {
+				receipts[i] = ownedReceipt(rec)
+			}
+			out.Receipts = receipts
+		}
+		if out.LastReceipt != nil {
+			last := ownedReceipt(*out.LastReceipt)
+			out.LastReceipt = &last
 		}
 		return out, r.err
 	}
@@ -265,11 +359,24 @@ func (r *Run) Wait(ctx context.Context) (RunResult, error) {
 func (r *Run) Done() <-chan struct{}             { return r.done }
 func ownedState(s workflow.State) workflow.State { return s.Clone() }
 func ownedObservation(o Observation) Observation {
+	o.Surface = o.Surface.Clone()
+	if o.Screenshot != nil {
+		sc := *o.Screenshot
+		if sc.DeltaRect != nil {
+			rect := *sc.DeltaRect
+			sc.DeltaRect = &rect
+		}
+		o.Screenshot = &sc
+	}
+	if o.ChangedRect != nil {
+		rect := slices.Clone(*o.ChangedRect)
+		o.ChangedRect = &rect
+	}
 	nodes := make([]Node, len(o.Nodes))
 	for i, n := range o.Nodes {
 		nodes[i] = n
 		nodes[i].Actions = append([]string(nil), n.Actions...)
-		nodes[i].NativePath = append([]uint32(nil), n.NativePath...)
+		nodes[i].Handle = n.Handle.Clone()
 		if n.Value != nil {
 			v := *n.Value
 			nodes[i].Value = &v
@@ -286,9 +393,75 @@ func ownedObservation(o Observation) Observation {
 			v := *n.Bounds
 			nodes[i].Bounds = &v
 		}
+		if n.ToggleState != nil {
+			v := *n.ToggleState
+			nodes[i].ToggleState = &v
+		}
 	}
 	o.Nodes = nodes
+	o.Timings = o.Timings.Clone()
 	return o
+}
+
+func elapsedUint64Millis(started time.Time) uint64 {
+	d := time.Since(started).Milliseconds()
+	if d < 0 {
+		return 0
+	}
+	return uint64(d)
+}
+
+// stampResolve records how long finding the target in o took.
+func (o *Observation) stampResolve(started time.Time) {
+	if o.Timings == nil {
+		o.Timings = &ObservationTimings{}
+	}
+	ms := elapsedUint64Millis(started)
+	o.Timings.ResolveMillis = &ms
+}
+
+// stampDispatch records the round trip of a dispatch whose broker measured none.
+func (r *Receipt) stampDispatch(started time.Time) {
+	if r.Timings == nil {
+		r.Timings = &ReceiptTimings{}
+	}
+	if r.Timings.DispatchMillis == nil {
+		ms := elapsedUint64Millis(started)
+		r.Timings.DispatchMillis = &ms
+	}
+}
+
+func eventTimingsFromObservation(obs *Observation, observeMS *uint64) *workflow.EventTimings {
+	var t *ObservationTimings
+	if obs != nil {
+		t = obs.Timings
+	}
+	if t == nil && observeMS == nil {
+		return nil
+	}
+	out := &workflow.EventTimings{
+		ObserveMillis: cloneUint64Ptr(observeMS),
+	}
+	if t != nil {
+		out.WorkerSpawnMillis = cloneUint64Ptr(t.WorkerSpawnMillis)
+		out.TreeWalk1Millis = cloneUint64Ptr(t.TreeWalk1Millis)
+		out.SettlePauseMillis = cloneUint64Ptr(t.SettlePauseMillis)
+		out.ScreenshotCaptureMillis = cloneUint64Ptr(t.ScreenshotCaptureMillis)
+		out.TreeWalk2Millis = cloneUint64Ptr(t.TreeWalk2Millis)
+		out.SanitizeFrameMillis = cloneUint64Ptr(t.SanitizeFrameMillis)
+		out.ResolveMillis = cloneUint64Ptr(t.ResolveMillis)
+	}
+	return out
+}
+
+func eventTimingsFromReceipt(receipt *Receipt) *workflow.EventTimings {
+	if receipt == nil || receipt.Timings == nil {
+		return nil
+	}
+	return &workflow.EventTimings{
+		WorkerSpawnMillis: cloneUint64Ptr(receipt.Timings.WorkerSpawnMillis),
+		DispatchMillis:    cloneUint64Ptr(receipt.Timings.DispatchMillis),
+	}
 }
 
 type workResult struct {
@@ -310,7 +483,14 @@ type workResult struct {
 	fingerprinted bool
 	// retain is set by a successful observe or observe_after so the next step may
 	// resolve against it instead of capturing the same screen again.
-	retain *retainedObservation
+	retain         *retainedObservation
+	observeMillis  *uint64
+	sanitizeMillis *uint64
+	// luma is the grid sampled from the sanitized frame; nil without pixels.
+	luma        *LumaGrid
+	target      string
+	nativePath  []uint32
+	ladderOrder []int
 }
 
 // reuseMaxAge bounds how old a retained observation may be when a later step
@@ -337,6 +517,7 @@ var runnerWorkTimeout = 14 * time.Second
 type captureKeeper struct {
 	since int
 	kept  *retainedObservation
+	gate  *LumaGate
 }
 
 // screenChanged is called for everything the loop does that can change what is on
@@ -344,7 +525,12 @@ type captureKeeper struct {
 // window activation (a command that refocuses). Not for "dispatch" as the
 // implementation happens to define it: for anything that reaches the desktop and
 // is not a pure capture or lookup.
-func (k *captureKeeper) screenChanged() { k.since, k.kept = 0, nil }
+func (k *captureKeeper) screenChanged() {
+	k.since, k.kept = 0, nil
+	if k.gate != nil {
+		k.gate.Reset()
+	}
+}
 
 // captured is called for every capture the loop took; got is nil when the
 // capture produced no usable frame.
@@ -354,6 +540,19 @@ func (k *captureKeeper) captured(got *retainedObservation) {
 		return
 	}
 	k.since++
+	if got.safe.Unchanged {
+		// Only the tree was read again: the pixels are those of the frame before,
+		// which says nothing about what is on the screen now.
+		got.luma = nil
+	}
+	if got.luma != nil {
+		if k.gate == nil {
+			k.gate = NewLumaGate()
+		}
+		diff := k.gate.EvaluateGrid(*got.luma)
+		got.unchanged = !diff.Changed
+		got.dirtyBounds = diff.DirtyBounds
+	}
 	if k.since >= 2 {
 		k.kept = got
 	}
@@ -361,19 +560,24 @@ func (k *captureKeeper) captured(got *retainedObservation) {
 
 // retainedObservation is the sanitized result of the latest capture plus the
 // executor-private digests computed from the raw frame. Raw pixels are not kept:
-// reuse is limited to semantic locators, which need only the sanitized tree and
-// the semantic digest. It lives in the run goroutine and is never recorded.
+// reuse covers semantic locators and visual anchors whose search bounding box
+// sits outside any dirty region reported by the 256x160 luma gate. It lives in
+// the run goroutine and is never recorded.
 type retainedObservation struct {
-	safe     Observation
-	semantic [32]byte
-	takeover [32]byte
-	at       time.Time
+	safe        Observation
+	semantic    [32]byte
+	takeover    [32]byte
+	at          time.Time
+	luma        *LumaGrid
+	dirtyBounds *PixelRect
+	unchanged   bool
 }
 
 func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.State) {
 	s := initial
 	session := opts.Session
 	events := []workflow.Event{}
+	var receipts []Receipt
 	results := make(chan workResult, 2)
 	var executionErr error
 	var cancelWork context.CancelFunc
@@ -383,6 +587,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 	var reviewed [32]byte
 	var reviewedTakeover [32]byte
 	var keeper captureKeeper
+	opts.autoTracker = &autoRecoveryTracker{}
 	var apply func(workflow.Event) ([]workflow.Command, error)
 	lastClock := time.Now()
 	interventionStart := time.Time{}
@@ -409,6 +614,13 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 	defer func() {
 		if cancelWork != nil {
 			cancelWork()
+		}
+		if opts.Mode == ModeGuide {
+			if ov, ok := opts.Desktop.(Overlayer); ok {
+				clearCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+				_, _ = ov.ShowOverlay(clearCtx, session, OverlayCommand{ActionID: "guide:end", Verb: OverlayClear})
+				cancel()
+			}
 		}
 		if executionErr != nil || s.Phase != workflow.Completed {
 			fenceCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
@@ -437,7 +649,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 		}
 		r.mu.Lock()
 		r.state = ownedState(s)
-		r.result = RunResult{Initial: initial, State: ownedState(s), Events: events, Result: workflow.ResultFromState(opts.Program, s)}
+		var lastReceipt *Receipt
+		if len(receipts) > 0 {
+			cp := ownedReceipt(receipts[len(receipts)-1])
+			lastReceipt = &cp
+		}
+		r.result = RunResult{Initial: initial, State: ownedState(s), Events: events, Result: workflow.ResultFromState(opts.Program, s), Receipts: receipts, LastReceipt: lastReceipt}
 		if executionErr != nil {
 			r.result.Error = opts.Privacy.Scrub(executionErr.Error())
 		}
@@ -533,7 +750,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			executionErr = errors.New("execution attempted overlapping native requests")
 			return
 		}
-		if command.Kind == "act" || ((command.Kind == "observe" || command.Kind == "resolve") && (command.Step.Kind == "extract" || command.Step.Kind == "assert" || command.Step.Kind == "branch" || command.Step.Kind == "wait")) {
+		if command.Kind == "act" || command.Kind == "check_script" || command.Kind == "run_script" || ((command.Kind == "observe" || command.Kind == "resolve") && (command.Step.Kind == "extract" || command.Step.Kind == "assert" || command.Step.Kind == "branch" || command.Step.Kind == "wait")) {
 			actor := "automation"
 			if command.RecoveryID != "" {
 				actor = "recovery"
@@ -544,7 +761,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			}
 		}
 		pending = true
-		inputPending = command.Kind == "act"
+		inputPending = command.Kind == "act" || (command.Kind == "run_script" && command.Step.Effect == "change")
 		if inputPending || command.Refocus {
 			// An act outdates every earlier capture; a refocus activates the window
 			// before it captures. Either way the next frame is the first one taken
@@ -552,19 +769,41 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 			keeper.screenChanged()
 		}
 		retained := keeper.kept
-		workCtx, cancel := context.WithTimeout(ctx, runnerWorkTimeout)
+		workTimeout := runnerWorkTimeout
+		if command.Kind == "run_script" && opts.ScriptRunner != nil {
+			// The script has a limit of its own, and reports reaching it.
+			workTimeout = opts.ScriptRunner.timeout() + scriptStopGrace
+		} else if command.Kind == "act" && command.Step.HTTP != nil {
+			workTimeout = stepTimeout(command.Step.HTTP.TimeoutMillis, opts.OffDesktop) + scriptStopGrace
+		} else if command.Kind == "act" && command.Step.Exec != nil {
+			workTimeout = stepTimeout(command.Step.Exec.TimeoutMillis, opts.OffDesktop) + scriptStopGrace
+		}
+		workCtx, cancel := context.WithTimeout(ctx, workTimeout)
 		cancelWork = cancel
 		capturedSession := session
 		outputs := ownedState(s).Outputs
 		review := reviewed
+		// What the step was resolved against, to know the control it is about.
+		seen := r.Observation()
 		go func() {
-			result := perform(workCtx, opts, capturedSession, outputs, command, review, retained)
+			result := perform(workCtx, opts, capturedSession, outputs, command, review, retained, seen)
 			select {
 			case results <- result:
 			case <-ctx.Done():
 			case <-r.done:
 			}
 		}()
+	}
+	if settle := boundedStartupSettle(opts.Hints, opts.Program.Capability().Limits); settle > 0 && opts.Program.HasUISteps() {
+		timer := time.NewTimer(settle)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_, reduceErr := apply(interruption("cancel", "caller cancelled"))
+			executionErr = errors.Join(ctx.Err(), reduceErr)
+			return
+		case <-timer.C:
+		}
 	}
 	commands, err := apply(workflow.Event{Kind: "start"})
 	if err != nil {
@@ -623,6 +862,8 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					executionErr = err
 					continue
 				}
+			} else if !result.human && result.receipt != nil {
+				receipts = append(receipts, ownedReceipt(*result.receipt))
 			}
 			if result.observation != nil {
 				reviewed = result.nextReviewed(reviewed)
@@ -639,7 +880,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					}
 				}
 				if !result.observationRecorded {
-					rec := Record{Kind: "observation", Stage: result.command.Kind, StepKind: result.command.Step.Kind, ActionID: result.command.ActionID, Actor: actor, Epoch: s.Epoch, Observation: &safe, RecoveryID: result.command.RecoveryID, StrategyIndex: result.event.Observation.StrategyIndex}
+					rec := Record{Kind: "observation", Stage: result.command.Kind, StepKind: result.command.Step.Kind, ActionID: result.command.ActionID, Actor: actor, Epoch: s.Epoch, Observation: &safe, RecoveryID: result.command.RecoveryID, StrategyIndex: result.event.Observation.StrategyIndex, Target: result.target, NativePath: result.nativePath, LadderOrder: result.ladderOrder}
 					if err := record(rec); err != nil {
 						executionErr = err
 						continue
@@ -702,6 +943,9 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					observing := result.command.Kind == "observe" || result.command.Kind == "observe_after"
 					if transient, ok := TransientObservation(result.err); observing && ok {
 						result.event = workflow.Event{Kind: "observe_failed", ActionID: result.command.ActionID, FailureCode: transient.Code, Reason: transient.Error()}
+						if result.observeMillis != nil {
+							result.event.Timings = &workflow.EventTimings{ObserveMillis: cloneUint64Ptr(result.observeMillis)}
+						}
 					}
 					if observing && errors.As(result.err, &captureError) && captureError.Delivery == "not_sent" && captureError.Code == "external_interaction" {
 						result.event = workflow.Event{Kind: "external_interaction", ActionID: result.command.ActionID, FailureCode: captureError.Code, Reason: captureError.Error()}
@@ -845,21 +1089,24 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				capturedSession := session
 				resume := control.Kind == "resume" || control.Kind == "handback"
 				go func() {
-					if f, ok := opts.Desktop.(Focuser); ok {
-						_, err := f.Focus(workCtx, capturedSession)
-						if err != nil {
-							select {
-							case results <- workResult{epoch: capturedSession.Epoch, err: err, resume: resume, human: !resume}:
-							case <-ctx.Done():
-							case <-r.done:
+					if opts.Mode.RequiresForeground() {
+						if f, ok := opts.Desktop.(Focuser); ok {
+							_, err := f.Focus(workCtx, capturedSession)
+							if err != nil {
+								select {
+								case results <- workResult{epoch: capturedSession.Epoch, err: err, resume: resume, human: !resume}:
+								case <-ctx.Done():
+								case <-r.done:
+								}
+								return
 							}
-							return
 						}
 					}
 					raw, err := opts.Desktop.Observe(workCtx, capturedSession)
 					result := workResult{epoch: capturedSession.Epoch, err: err, resume: resume, human: !resume, command: workflow.Command{Kind: "refresh"}}
 					if err == nil {
 						if result.err = result.capture(raw, opts.Privacy); result.err == nil {
+							result.attachSanitizeTiming()
 							result.fingerprint, result.fingerprinted = result.semantic, true
 						}
 					}
@@ -890,7 +1137,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 				}
 				if control.Kind == "assisted_action" {
 					var err error
-					recoverySelector, err = validateRecovery(control, r.Observation(), opts.Assisted, assistedUsed)
+					recoverySelector, err = validateRecovery(control, r.Observation(), opts.Assisted, assistedUsed, opts.ReadOnlyAllowlist...)
 					if err != nil {
 						if recordErr := record(Record{Kind: "control_refused", Epoch: s.Epoch, Actor: "model_recovery", Reason: err.Error()}); recordErr != nil {
 							executionErr = recordErr
@@ -911,17 +1158,20 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 					continue
 				}
 				go func() {
+					var target *Node
 					fresh, freshErr := revalidateHumanAction(workCtx, opts, capturedSession, review)
 					err := freshErr
 					if err == nil {
 						a.ObservationID = fresh.observation.ID
 						a.TargetID = fresh.targetID
+						target = observedNode(a, fresh.observation)
+						a.Sensitive = opts.Privacy.hidesNode(target)
 						err = record(Record{Kind: "observation", Stage: "human_revalidation", StepKind: a.Kind, ActionID: a.ActionID, Actor: actor, Epoch: capturedSession.Epoch, Observation: fresh.observation})
 					}
 					if err == nil && actor == "model_recovery" {
 						node, resolveErr := opts.Desktop.Resolve(workCtx, capturedSession, a.ObservationID, recoverySelector)
 						err = resolveErr
-						if err == nil && (node.ID != a.TargetID || node.Role != recoverySelector.Role || node.Name != recoverySelector.Name || !node.Enabled) {
+						if err == nil && (node.ID != a.TargetID || !node.Enabled || !nodeMatchesSelector(node, recoverySelector)) {
 							err = errors.New("recovery target changed")
 						}
 					}
@@ -937,8 +1187,12 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 						err = workCtx.Err()
 					}
 					if err == nil {
+						dispatchStart := time.Now()
 						receipt, err = opts.Desktop.HumanAct(workCtx, capturedSession, a)
-						if err != nil {
+						if err == nil {
+							receipt.stampDispatch(dispatchStart)
+							receipt = opts.Privacy.SanitizeReceipt(receipt, target)
+						} else {
 							receipt = Receipt{ActionID: a.ActionID, Delivery: "unknown"}
 							var e *BrokerError
 							if errors.As(err, &e) && e.Delivery == "not_sent" {
@@ -951,6 +1205,7 @@ func (r *Run) execute(ctx context.Context, opts RunOptions, initial workflow.Sta
 						raw, observeErr := opts.Desktop.Observe(workCtx, capturedSession)
 						if observeErr == nil {
 							if safeErr := result.capture(raw, opts.Privacy); safeErr == nil {
+								result.attachSanitizeTiming()
 								result.fingerprint, result.fingerprinted = result.semantic, true
 							} else {
 								observeErr = safeErr
@@ -1047,7 +1302,9 @@ func resolveLadder(ctx context.Context, d Desktop, s Session, raw Observation, p
 // returned as errors, because those must stop the run, not retry it; a timeout of
 // the step's own context is a decline.
 func performResolve(ctx context.Context, opts RunOptions, session Session, outputs map[string]workflow.Value, command workflow.Command, kept *retainedObservation) workResult {
+	command, ladder := opts.Hints.apply(command)
 	r := workResult{epoch: session.Epoch, command: command}
+	ladder.note(&r)
 	decline := func(code, reason string) workResult {
 		// A timeout of this step's own context is only a reason not to trust the
 		// reused capture; a caller cancellation still stops the run.
@@ -1064,29 +1321,66 @@ func performResolve(ctx context.Context, opts RunOptions, session Session, outpu
 	case time.Since(kept.at) > reuseMaxAge:
 		return decline("stale_observation", "retained capture is too old to decide this step")
 	}
+	hasVisual := false
 	for _, rung := range command.Selector.Ladder() {
 		if rung.Visual != nil {
-			return decline("unsupported", "visual locators are resolved against a fresh capture")
+			hasVisual = true
+			if kept.luma == nil {
+				return decline("unsupported", "visual locators require luma gate evidence")
+			}
+			if !kept.unchanged {
+				if kept.dirtyBounds == nil {
+					return decline("dirty_region", "visual locator invalidated by unknown dirty region")
+				}
+				if search, err := currentSearch(kept.safe, rung.Visual); err != nil || RectsOverlap(search, *kept.dirtyBounds) {
+					return decline("dirty_region", "visual anchor overlaps dirty region")
+				}
+			}
 		}
 	}
 	safe := ownedObservation(kept.safe)
 	r.observation = &safe
 	r.fingerprint, r.takeoverFingerprint, r.semantic, r.fingerprinted = kept.semantic, kept.takeover, kept.semantic, true
+	if hasVisual {
+		r.fingerprint = kept.takeover
+	}
 	o := workflow.Observation{ID: safe.ID, Complete: true, Target: command.Step.Target}
+	resolveStart := time.Now()
 	target, index, err := resolveLadder(ctx, opts.Desktop, session, safe, opts.Privacy, command.Selector)
 	if err != nil {
 		return decline("unresolved", err.Error())
+	}
+	// The capture was timed by the step that took it; this one only resolved.
+	safe.Timings = nil
+	safe.stampResolve(resolveStart)
+	timings := eventTimingsFromObservation(&safe, nil)
+	if target.Visual != nil {
+		visual, err := publicVisualMatch(safe, *target.Visual)
+		if err != nil {
+			return decline("unresolved", err.Error())
+		}
+		o.Matches, o.Visual, o.TargetID, o.Actionable = 1, &visual, target.Visual.TargetID, true
+		ladder.stamp(&o, index)
+		r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o, Timings: timings}
+		return r
 	}
 	if target.Node == nil {
 		return decline("unresolved", "resolve returned no node")
 	}
 	node := *target.Node
-	o.Matches, o.StrategyIndex, o.TargetID, o.Actionable = 1, index, node.ID, node.Enabled
+	r.nativePath = node.Handle.OSPath()
+	o.Matches, o.TargetID, o.Actionable = 1, node.ID, node.Enabled
+	ladder.stamp(&o, index)
 	o.Value, err = observedValue(opts, outputs, command, safe, node)
 	if err != nil {
 		return decline("unresolved", err.Error())
 	}
-	r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o}
+	r.event = workflow.Event{
+		Kind:        "observed",
+		ActionID:    command.ActionID,
+		Observation: o,
+		Timings:     timings,
+	}
 	return r
 }
 
@@ -1127,10 +1421,43 @@ func observedValue(opts RunOptions, outputs map[string]workflow.Value, command w
 	return ParseValue(text, typ, currency)
 }
 
-func perform(ctx context.Context, opts RunOptions, session Session, outputs map[string]workflow.Value, command workflow.Command, reviewed [32]byte, kept *retainedObservation) workResult {
+func observeDesktop(ctx context.Context, d Desktop, s Session, mode ObservationMode) (Observation, error) {
+	if mo, ok := d.(ModeObserver); ok {
+		return mo.ObserveMode(ctx, s, mode)
+	}
+	return d.Observe(ctx, s)
+}
+
+// observeModeForCommand chooses semantic mode for read-only semantic commands
+// and forces bracketed mode for any step that uses a visual anchor or requests
+// human approval (Effect == "change"). A semantic frame is one tree walk, so it
+// proves less about a screen that is still changing, not more: captureKeeper
+// treats both kinds alike. A retry (which is delayed) takes the pixels too:
+// if it fails as well, the run may pause with it, and a person can only review
+// and act on a frame that shows the screen.
+func observeModeForCommand(command workflow.Command) ObservationMode {
+	if command.Step.Effect == "change" || command.DelayMillis > 0 {
+		return ObservationModeBracketed
+	}
+	for _, rung := range command.Selector.Ladder() {
+		if rung.Visual != nil {
+			return ObservationModeBracketed
+		}
+	}
+	return ObservationModeSemantic
+}
+
+func perform(ctx context.Context, opts RunOptions, session Session, outputs map[string]workflow.Value, command workflow.Command, reviewed [32]byte, kept *retainedObservation, seen *Observation) workResult {
+	if command.Kind == "check_script" {
+		return performCheckScript(ctx, opts, session, command)
+	}
+	if command.Kind == "run_script" {
+		return performRunScript(ctx, opts, session, command)
+	}
 	if command.Kind == "resolve" {
 		return performResolve(ctx, opts, session, outputs, command, kept)
 	}
+	command, ladder := opts.Hints.apply(command)
 	r := workResult{epoch: session.Epoch, command: command}
 	if command.DelayMillis > 0 {
 		timer := time.NewTimer(time.Duration(command.DelayMillis) * time.Millisecond)
@@ -1143,6 +1470,9 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		}
 	}
 	if command.Kind == "act" {
+		if workflow.IsOffDesktopStepKind(command.Step.Kind) {
+			return executeOffDesktopStep(ctx, opts, session, outputs, command)
+		}
 		a := Action{ActionID: command.ActionID, ObservationID: command.ObservationID, TargetID: command.TargetID, Kind: command.Step.Kind, Effect: command.Step.Effect}
 		if command.RecoveryID != "" {
 			a.RecoveryScope = fmt.Sprintf("%s:%d", command.RecoveryID, command.RecoveryCount)
@@ -1157,13 +1487,18 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				r.err = err
 				return r
 			}
+			r.attachSanitizeTiming()
+			resolveStart := time.Now()
 			target, index, err := resolveLadder(ctx, opts.Desktop, session, raw, opts.Privacy, command.Selector)
 			if err != nil {
 				r.err = err
 				return r
 			}
+			r.observation.stampResolve(resolveStart)
 			safe := *r.observation
-			o := workflow.Observation{ID: raw.ID, Complete: raw.Complete, Reason: raw.TruncatedReason, Matches: 1, StrategyIndex: index, Target: command.Step.Target}
+			o := workflow.Observation{ID: raw.ID, Complete: raw.Complete, Reason: raw.TruncatedReason, Matches: 1, Target: command.Step.Target}
+			ladder.stamp(&o, index)
+			var nativePath []uint32
 			if target.Visual != nil {
 				visual, err := publicVisualMatch(safe, *target.Visual)
 				if err != nil {
@@ -1179,10 +1514,11 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				o.TargetID = node.ID
 				o.Actionable = node.Enabled
 				a.TargetID = node.ID
+				nativePath = node.Handle.OSPath()
 			}
 			a.ObservationID = raw.ID
 			r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o}
-			if err := opts.OnRecord(Record{Kind: "observation", Stage: "recovery_resolve", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "recovery", Epoch: session.Epoch, Observation: &safe, RecoveryID: command.RecoveryID, StrategyIndex: index}); err != nil {
+			if err := opts.OnRecord(Record{Kind: "observation", Stage: "recovery_resolve", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "recovery", Epoch: session.Epoch, Observation: &safe, RecoveryID: command.RecoveryID, StrategyIndex: ladder.index(index), Target: command.Step.Target, NativePath: nativePath, LadderOrder: ladder.order}); err != nil {
 				r.err = err
 				return r
 			}
@@ -1206,15 +1542,66 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				a.Text = &text
 			}
 		}
-		if a.Effect == "change" {
-			f, ok := opts.Desktop.(Focuser)
-			if !ok {
-				r.err = errors.New("desktop cannot focus for approval revalidation")
-				return r
-			}
-			if _, err := f.Focus(ctx, session); err != nil {
+		if !opts.Mode.AllowsInput() {
+			if err := opts.OnRecord(Record{
+				Kind: "planned_action", Stage: string(opts.Mode), StepKind: command.Step.Kind,
+				ActionID: command.ActionID, Actor: "planner", Epoch: session.Epoch,
+				Reason: fmt.Sprintf("mode %s planned %s without OS input", opts.Mode, a.Kind),
+			}); err != nil {
 				r.err = err
 				return r
+			}
+		} else if !opts.Mode.AllowsActionKind(a.Kind) {
+			r.err = &BrokerError{Code: "background_mode_unsupported", Delivery: "not_sent", Message: fmt.Sprintf("mode %s does not permit %s", opts.Mode, a.Kind)}
+			return r
+		}
+		if a.Kind == "key_chord" {
+			if err := workflow.ValidateKeyChord(command.Step.Modifiers, command.Step.Key); err != nil {
+				r.err = err
+				return r
+			}
+			if len(command.Step.Modifiers) > 0 {
+				a.Modifiers = append([]string(nil), command.Step.Modifiers...)
+			}
+			a.Key = command.Step.Key
+		}
+		if opts.Mode == ModeGuide {
+			ov, ok := opts.Desktop.(Overlayer)
+			if !ok {
+				r.err = errors.New("desktop does not support guide overlays")
+				return r
+			}
+			bounds, targetName, err := resolveGuideTarget(ctx, opts, session, command, a, r.observation, kept)
+			if err != nil {
+				r.err = err
+				return r
+			}
+			label := guideOverlayLabel(opts, command, a, targetName)
+			if _, err := ov.ShowOverlay(ctx, session, OverlayCommand{ActionID: command.ActionID, Verb: OverlayHighlight, Bounds: &bounds, Label: label}); err != nil {
+				r.err = err
+				return r
+			}
+			receipt := Receipt{
+				ActionID:           command.ActionID,
+				Delivery:           "dry_run",
+				DispatchedAtMillis: uint64(time.Now().UnixMilli()),
+				Verified:           false,
+			}
+			r.receipt = &receipt
+			r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery}
+			return r
+		}
+		if a.Effect == "change" {
+			if opts.Mode.RequiresForeground() {
+				f, ok := opts.Desktop.(Focuser)
+				if !ok {
+					r.err = errors.New("desktop cannot focus for approval revalidation")
+					return r
+				}
+				if _, err := f.Focus(ctx, session); err != nil {
+					r.err = err
+					return r
+				}
 			}
 			raw, err := opts.Desktop.Observe(ctx, session)
 			if err != nil {
@@ -1225,26 +1612,32 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				r.err = err
 				return r
 			}
+			r.attachSanitizeTiming()
 			if r.fingerprint != reviewed {
 				r.err = &approvalChanged{}
 				return r
 			}
+			resolveStart := time.Now()
 			target, index, err := resolveLadder(ctx, opts.Desktop, session, raw, opts.Privacy, command.Selector)
 			if err != nil {
 				r.err = err
 				return r
 			}
+			r.observation.stampResolve(resolveStart)
 			a.ObservationID = raw.ID
+			var nativePath []uint32
 			if target.Visual != nil {
 				a.TargetID = target.Visual.TargetID
 			} else {
 				a.TargetID = target.Node.ID
+				nativePath = target.Node.Handle.OSPath()
 			}
-			if err := opts.OnRecord(Record{Kind: "observation", Stage: "approval_revalidation", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Observation: r.observation, RecoveryID: command.RecoveryID, StrategyIndex: index}); err != nil {
+			if err := opts.OnRecord(Record{Kind: "observation", Stage: "approval_revalidation", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Observation: r.observation, RecoveryID: command.RecoveryID, StrategyIndex: ladder.index(index), Target: command.Step.Target, NativePath: nativePath, LadderOrder: ladder.order}); err != nil {
 				r.err = err
 				return r
 			}
 			r.observationRecorded = true
+			a.Sensitive = actionIsSensitive(opts, command, observedNode(a, r.observation))
 			approval, err := opts.Desktop.Approve(ctx, session, a)
 			if err != nil {
 				r.err = err
@@ -1252,13 +1645,23 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			}
 			a.ApprovalID = approval
 		}
+		target := observedNode(a, r.observation, seen)
+		a.Sensitive = actionIsSensitive(opts, command, target)
+		dispatchStart := time.Now()
 		receipt, err := opts.Desktop.Act(ctx, session, a)
+		if err == nil {
+			receipt.stampDispatch(dispatchStart)
+			if receipt.Delivery == "dry_run" && opts.Mode != ModeDryRun {
+				err = fmt.Errorf("broker answered dry_run in %s mode", opts.Mode)
+			}
+		}
+		receipt = opts.Privacy.SanitizeReceipt(receipt, target)
 		r.err = err
 		r.receipt = &receipt
-		r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery}
+		r.event = workflow.Event{Kind: "receipt", ActionID: command.ActionID, Delivery: receipt.Delivery, Timings: eventTimingsFromReceipt(&receipt)}
 		return r
 	}
-	if command.Refocus {
+	if command.Refocus && opts.Mode.RequiresForeground() {
 		f, ok := opts.Desktop.(Focuser)
 		if !ok {
 			r.err = errors.New("desktop cannot focus for pre-dispatch recovery")
@@ -1273,7 +1676,10 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 	// than it was taken and a wall-clock step cannot stretch or shrink its age.
 	// The broker's own frame stamps are wall-clock and are not used.
 	capturedAt := time.Now()
-	raw, err := opts.Desktop.Observe(ctx, session)
+	mode := observeModeForCommand(command)
+	raw, err := observeDesktop(ctx, opts.Desktop, session, mode)
+	obsMS := elapsedUint64Millis(capturedAt)
+	r.observeMillis = &obsMS
 	if err != nil {
 		r.err = err
 		return r
@@ -1282,10 +1688,37 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 		r.err = err
 		return r
 	}
+	r.attachSanitizeTiming()
 	safe := *r.observation
 	o := workflow.Observation{ID: raw.ID, Complete: raw.Complete, Reason: raw.TruncatedReason, Target: command.Step.Target}
 	if command.Kind != "observe_after" {
+		resolveStart := time.Now()
 		target, index, err := resolveLadder(ctx, opts.Desktop, session, raw, opts.Privacy, command.Selector)
+		if err != nil && command.Kind == "observe" && command.RecoveryID == "" {
+			recovered, recErr := tryRuntimeAutoRecovery(ctx, opts, session, raw, command)
+			if recErr != nil {
+				r.err = recErr
+				return r
+			}
+			if recovered {
+				if raw, err = observeDesktop(ctx, opts.Desktop, session, mode); err != nil {
+					r.err = err
+					return r
+				}
+				capturedAt = time.Now()
+				if r.fingerprint, err = r.approval(raw, opts.Privacy, command.Selector); err != nil {
+					r.err = err
+					return r
+				}
+				r.attachSanitizeTiming()
+				o = workflow.Observation{ID: raw.ID, Complete: raw.Complete, Reason: raw.TruncatedReason, Target: command.Step.Target}
+				resolveStart = time.Now()
+				target, index, err = resolveLadder(ctx, opts.Desktop, session, raw, opts.Privacy, command.Selector)
+			}
+		}
+		r.observation.stampResolve(resolveStart)
+		safe = *r.observation
+		ladder.note(&r)
 		if err != nil {
 			reason, matches, handled := ExplainResolve(err, command.Selector.Primary(), raw)
 			if !handled {
@@ -1298,7 +1731,7 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			o.Value = workflow.Value{Type: "string"}
 		} else {
 			o.Matches = 1
-			o.StrategyIndex = index
+			ladder.stamp(&o, index)
 			if target.Visual != nil {
 				visual, err := publicVisualMatch(safe, *target.Visual)
 				if err != nil {
@@ -1308,10 +1741,14 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 				o.Visual = &visual
 				o.TargetID = target.Visual.TargetID
 				o.Actionable = true
-				r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o}
+				r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o, Timings: eventTimingsFromObservation(r.observation, r.observeMillis)}
+				if raw.Complete {
+					r.retain = &retainedObservation{safe: ownedObservation(safe), semantic: r.semantic, takeover: r.takeoverFingerprint, at: capturedAt, luma: r.luma}
+				}
 				return r
 			}
 			node := *target.Node
+			r.nativePath = node.Handle.OSPath()
 			o.TargetID = node.ID
 			o.Actionable = node.Enabled
 			o.Value, err = observedValue(opts, outputs, command, safe, node)
@@ -1321,13 +1758,151 @@ func perform(ctx context.Context, opts RunOptions, session Session, outputs map[
 			}
 		}
 	}
-	r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o}
+	r.event = workflow.Event{Kind: "observed", ActionID: command.ActionID, Observation: o, Timings: eventTimingsFromObservation(r.observation, r.observeMillis)}
 	// Offered to the run loop, which keeps it only if it is not the first frame
 	// taken since the last dispatch (see the result handler).
 	if raw.Complete {
-		r.retain = &retainedObservation{safe: ownedObservation(safe), semantic: r.semantic, takeover: r.takeoverFingerprint, at: capturedAt}
+		r.retain = &retainedObservation{safe: ownedObservation(safe), semantic: r.semantic, takeover: r.takeoverFingerprint, at: capturedAt, luma: r.luma}
 	}
 	return r
+}
+
+func performCheckScript(ctx context.Context, opts RunOptions, session Session, command workflow.Command) workResult {
+	r := workResult{epoch: session.Epoch, command: command}
+	if opts.ScriptRunner == nil {
+		rec := ScriptRecord{
+			Kind:           command.Step.Kind,
+			Effect:         command.Step.Effect,
+			Root:           command.Step.Root,
+			Origin:         command.Step.Origin,
+			Decision:       string(SafetyDeny),
+			PolicyRule:     "script_runner.unconfigured",
+			PolicySeverity: "hard",
+			Reason:         "host-plane script runner is not configured",
+		}
+		if err := opts.OnRecord(Record{Kind: "script_decision", Stage: "check_script", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Script: &rec, Reason: rec.Reason}); err != nil {
+			r.err = err
+			return r
+		}
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: rec.Reason}
+		return r
+	}
+	decision, rec := opts.ScriptRunner.Check(ctx, command.Step, opts.Privacy)
+	if err := opts.OnRecord(Record{Kind: "script_decision", Stage: "check_script", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Script: &rec, Reason: rec.Reason}); err != nil {
+		r.err = err
+		return r
+	}
+	switch decision {
+	case SafetyDeny:
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: rec.Reason}
+	case SafetyConfirm:
+		r.event = workflow.Event{
+			Kind:        "script_checked",
+			ActionID:    command.ActionID,
+			Delivery:    "needs_approval",
+			Observation: workflow.Observation{ID: rec.DecisionID, Complete: true, Actionable: true, Reason: rec.Reason},
+			Reason:      rec.Reason,
+		}
+	case SafetyAllow:
+		r.event = workflow.Event{
+			Kind:        "script_checked",
+			ActionID:    command.ActionID,
+			Delivery:    "allow",
+			Observation: workflow.Observation{ID: rec.DecisionID, Complete: true, Actionable: true},
+		}
+	default:
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: "unrecognized safety gate decision"}
+	}
+	return r
+}
+
+func performRunScript(ctx context.Context, opts RunOptions, session Session, command workflow.Command) workResult {
+	r := workResult{epoch: session.Epoch, command: command}
+	if opts.ScriptRunner == nil {
+		r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: "host-plane script runner is not configured"}
+		return r
+	}
+	if !opts.Mode.AllowsInput() {
+		if err := opts.OnRecord(Record{Kind: "planned_action", Stage: string(opts.Mode), StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "planner", Epoch: session.Epoch, Reason: fmt.Sprintf("mode %s runs no scripts", opts.Mode)}); err != nil {
+			r.err = err
+			return r
+		}
+		if command.Step.Output != "" {
+			r.event = workflow.Event{Kind: "script_denied", ActionID: command.ActionID, FailureCode: string(workflow.FailurePolicyDenied), Reason: fmt.Sprintf("mode %s runs no scripts, so output %q is unknown", opts.Mode, command.Step.Output)}
+			return r
+		}
+		r.event = workflow.Event{Kind: "script_completed", ActionID: command.ActionID, Delivery: "dry_run"}
+		return r
+	}
+	rec, err := opts.ScriptRunner.Execute(ctx, command.Step, opts.Privacy)
+	if recordErr := opts.OnRecord(Record{Kind: "script_result", Stage: "run_script", StepKind: command.Step.Kind, ActionID: command.ActionID, Actor: "automation", Epoch: session.Epoch, Script: &rec, Reason: rec.Reason}); recordErr != nil {
+		r.err = recordErr
+		return r
+	}
+	if err != nil {
+		r.event = workflow.Event{Kind: "script_failed", ActionID: command.ActionID, FailureCode: string(workflow.FailureScriptFailed), Reason: rec.Reason}
+		if rec.Executed && command.Step.Effect == "change" {
+			// It may have changed something before it failed.
+			r.event.Delivery = "unknown"
+		}
+		return r
+	}
+	r.event = workflow.Event{
+		Kind:     "script_completed",
+		ActionID: command.ActionID,
+		Delivery: "sent",
+		Observation: workflow.Observation{
+			ID:       command.ActionID + ":result",
+			Complete: true,
+			Value:    workflow.Value{Type: "string", Text: strings.TrimRight(rec.Stdout, "\r\n")},
+		},
+	}
+	return r
+}
+
+// observedNode is the node a addresses in the observation it names, if that is
+// one of those given and the target is not a visual match.
+func observedNode(a Action, observations ...*Observation) *Node {
+	for _, o := range observations {
+		if o == nil || o.ID != a.ObservationID {
+			continue
+		}
+		for i := range o.Nodes {
+			if o.Nodes[i].ID == a.TargetID {
+				return &o.Nodes[i]
+			}
+		}
+	}
+	return nil
+}
+
+// actionIsSensitive reports whether the control's value must not come back in
+// the receipt.
+func actionIsSensitive(opts RunOptions, command workflow.Command, target *Node) bool {
+	if target == nil && len(opts.Privacy.SensitiveTargets)+len(opts.Privacy.Watched) > 0 {
+		return true // It may be one of them.
+	}
+	if opts.Privacy.hidesNode(target) {
+		return true
+	}
+	if opts.Program != nil && command.Step.Input.Source == "input" {
+		for _, p := range opts.Program.Capability().Parameters {
+			if p.Name == command.Step.Input.Key && p.Sensitive {
+				return true
+			}
+		}
+	}
+	for _, rung := range command.Selector.Ladder() {
+		probe := Node{Role: rung.Role, Name: rung.Name}
+		if rung.Identifier != "" {
+			id := rung.Identifier
+			probe.Identifier = &id
+		}
+		if (probe.Role != "" || probe.Name != "" || probe.Identifier != nil) && opts.Privacy.sensitive(probe) {
+			return true
+		}
+	}
+	return false
 }
 
 func ParseValue(text, typ, currency string) (workflow.Value, error) {
@@ -1423,4 +1998,101 @@ func parseMinorUnits(s, currency string) (int64, error) {
 		return -int64(minor), nil
 	}
 	return int64(minor), nil
+}
+
+func resolveGuideTarget(ctx context.Context, opts RunOptions, session Session, command workflow.Command, a Action, obs *Observation, kept *retainedObservation) (Bounds, string, error) {
+	findNode := func(o *Observation) (Bounds, string, bool) {
+		if o == nil || a.TargetID == "" {
+			return Bounds{}, "", false
+		}
+		for _, n := range o.Nodes {
+			if n.ID == a.TargetID && n.Bounds != nil && n.Bounds.Width > 0 && n.Bounds.Height > 0 {
+				return *n.Bounds, n.Name, true
+			}
+		}
+		return Bounds{}, "", false
+	}
+	if b, name, ok := findNode(obs); ok {
+		return b, name, nil
+	}
+	if kept != nil {
+		if b, name, ok := findNode(&kept.safe); ok {
+			return b, name, nil
+		}
+	}
+	raw, err := opts.Desktop.Observe(ctx, session)
+	if err != nil {
+		return Bounds{}, "", err
+	}
+	target, _, err := resolveLadder(ctx, opts.Desktop, session, raw, opts.Privacy, command.Selector)
+	if err != nil {
+		return Bounds{}, "", err
+	}
+	if target.Visual != nil {
+		sb := target.Visual.ScreenBounds
+		if sb.Width > 0 && sb.Height > 0 {
+			return Bounds{X: sb.X, Y: sb.Y, Width: sb.Width, Height: sb.Height}, command.Step.Target, nil
+		}
+	}
+	if target.Node != nil {
+		if target.Node.Bounds != nil && target.Node.Bounds.Width > 0 && target.Node.Bounds.Height > 0 {
+			return *target.Node.Bounds, target.Node.Name, nil
+		}
+		if window, ok := raw.Surface.EffectiveBounds(); ok && window.Width > 0 && window.Height > 0 {
+			return window, target.Node.Name, nil
+		}
+	}
+	return Bounds{}, "", errors.New("guide overlay target has no valid bounds")
+}
+
+func guideOverlayLabel(opts RunOptions, command workflow.Command, a Action, targetName string) string {
+	target := strings.TrimSpace(targetName)
+	if target == "" {
+		target = strings.TrimSpace(command.Step.Target)
+	}
+	if target == "" {
+		target = "target"
+	}
+	sensitiveInput := false
+	if opts.Program != nil && command.Step.Input.Source == "input" {
+		for _, p := range opts.Program.Capability().Parameters {
+			if p.Name == command.Step.Input.Key && p.Sensitive {
+				sensitiveInput = true
+				break
+			}
+		}
+	}
+	var label string
+	switch a.Kind {
+	case "click", "press", "double_click":
+		label = fmt.Sprintf("Click %s", target)
+	case "type_text", "set_value":
+		if sensitiveInput {
+			label = fmt.Sprintf("Enter %s in %s", redactedText, target)
+		} else if a.Text != nil {
+			label = fmt.Sprintf("Enter %q in %s", *a.Text, target)
+		} else {
+			label = fmt.Sprintf("Enter value in %s", target)
+		}
+	case "key_chord":
+		label = fmt.Sprintf("Press %s in %s", strings.Join(append(append([]string(nil), a.Modifiers...), a.Key), "+"), target)
+	case "scroll":
+		if a.ScrollY != nil {
+			label = fmt.Sprintf("Scroll %s (%d)", target, *a.ScrollY)
+		} else {
+			label = fmt.Sprintf("Scroll %s", target)
+		}
+	default:
+		label = fmt.Sprintf("%s %s", a.Kind, target)
+	}
+	label = opts.Privacy.Scrub(label)
+	const maxOverlayLabelBytes = 256
+	if len(label) > maxOverlayLabelBytes {
+		runes := []rune(label)
+		for len(string(runes)) > maxOverlayLabelBytes {
+			runes = runes[:len(runes)-1]
+		}
+		label = string(runes)
+	}
+	return label
 }

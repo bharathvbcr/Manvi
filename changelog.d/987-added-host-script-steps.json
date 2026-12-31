@@ -1,0 +1,9 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "Workflows (`schema_version: 2`) can mix scripts with interface steps: `run_command`, `run_applescript` and `run_browser_script` run on the host through `computer.ScriptRunner`, after its allowlists, `policy.check.command` and a four-stage `SafetyGate`, with approval for every change unless the policy document says otherwise. The policy reads exactly the words that run, a script and all it started end at its time limit, and dry_run and guide runs start none. `(*serve.Server).CheckCommand` replaces `CheckCommandPrecheck` for in-process hosts.",
+  "pr": 987
+}
