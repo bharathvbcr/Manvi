@@ -1641,7 +1641,17 @@ test("bench-live.yml is retired, no workflow schedules paid runs or collides on 
   const paidIdx = WORKFLOW.indexOf("\n  paid-comparison:\n");
   assert.ok(paidIdx > 0, "paid-comparison job must exist");
   const paidJob = WORKFLOW.slice(paidIdx);
-  assert.match(paidJob, /github\.event_name == 'workflow_call'/, "paid-comparison must support workflow_call");
+  // In a called workflow github.event_name is the caller's event, so a job that
+  // waits for 'workflow_call' never runs and the gate that called it passes empty.
+  const live = WORKFLOW.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+  assert.doesNotMatch(live, /github\.event_name\s*==\s*'workflow_call'/);
+  const callBlock = onBlock.slice(onBlock.indexOf("  workflow_call:"), onBlock.indexOf("  workflow_dispatch:"));
+  assert.match(callBlock, /called:[\s\S]*?type: boolean\s+default: true/);
+  assert.doesNotMatch(onBlock.slice(onBlock.indexOf("  workflow_dispatch:")), /called:/);
+  const localJob = WORKFLOW.slice(WORKFLOW.indexOf("\n  gpu-local-matrix:\n"), paidIdx);
+  for (const job of [localJob, paidJob]) {
+    assert.match(job, /inputs\.called == true && !startsWith\(github\.event_name, 'pull_request'\)/);
+  }
   assert.match(
     paidJob,
     /if:[^\n]*inputs\.enable_paid_arms == true[^\n]*inputs\.owner_approval == 'APPROVE-PAID-BENCH'/,

@@ -21,8 +21,15 @@ on:
   schedule:
     # Nightly off-peak run on main.
     - cron: '23 7 * * *'
+  # A called workflow sees its CALLER's github.event_name, never 'workflow_call',
+  # so the jobs tell a call apart by `called`, an input no other trigger has.
   workflow_call:
     inputs:
+      called:
+        description: 'Marks this run as a workflow_call; callers leave it at its default'
+        required: false
+        type: boolean
+        default: true
       release_tag:
         description: 'Optional release tag being gated (for provenance)'
         required: false
@@ -158,9 +165,9 @@ jobs:
   gpu-local-matrix:
     name: gpu-local (${{ matrix.runtime }})
     if: >-
-      (github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'workflow_dispatch' && inputs.enable_paid_arms != true) ||
-      (github.event_name == 'workflow_call' && inputs.enable_paid_arms != true)
+      (inputs.called != true && github.event_name == 'schedule' && github.ref == 'refs/heads/main') ||
+      (inputs.called != true && github.event_name == 'workflow_dispatch' && inputs.enable_paid_arms != true) ||
+      (inputs.called == true && !startsWith(github.event_name, 'pull_request') && inputs.enable_paid_arms != true)
     runs-on: [self-hosted, linux, gpu]
     timeout-minutes: 360
     strategy:
@@ -183,7 +190,7 @@ jobs:
       - name: Guard trigger and runtime selection
         id: select
         env:
-          EVENT_NAME: ${{ github.event_name }}
+          EVENT_NAME: ${{ inputs.called == true && 'workflow_call' || github.event_name }}
           INPUT_RUNTIME: ${{ inputs.runtime || 'all' }}
           MATRIX_RUNTIME: ${{ matrix.runtime }}
         run: |
@@ -284,7 +291,7 @@ jobs:
 
   paid-comparison:
     name: paid-comparison (${{ inputs.paid_provider || 'anthropic' }})
-    if: github.event_name == 'workflow_dispatch' && inputs.enable_paid_arms == true && inputs.owner_approval == 'APPROVE-PAID-BENCH' || (github.event_name == 'workflow_call' && inputs.enable_paid_arms == true && inputs.owner_approval == 'APPROVE-PAID-BENCH')
+    if: github.event_name == 'workflow_dispatch' && inputs.enable_paid_arms == true && inputs.owner_approval == 'APPROVE-PAID-BENCH' || (inputs.called == true && !startsWith(github.event_name, 'pull_request') && inputs.enable_paid_arms == true && inputs.owner_approval == 'APPROVE-PAID-BENCH')
     environment: gpu-bench-paid-approval
     runs-on: ubuntu-latest
     timeout-minutes: 180
