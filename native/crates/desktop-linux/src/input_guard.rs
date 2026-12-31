@@ -184,6 +184,16 @@ pub(crate) fn classify(expected: &InputStamp, actual: &InputStamp) -> Result<Int
     })
 }
 
+/// Counts the pointer buttons and held modifiers (Shift, Control, Mod1, Mod4) in
+/// an X11 pointer mask. CapsLock, NumLock (Mod2), the other modifiers and the
+/// keyboard group stay set while nobody touches the keyboard, so they are not
+/// input; a key that is held for one of them is still counted in the keymap.
+fn held_count(mask: u16) -> u32 {
+    const SHIFT_CONTROL_MOD1_MOD4: u16 = 0x004d;
+    const BUTTONS_1_TO_5: u16 = 0x1f00;
+    (mask & (SHIFT_CONTROL_MOD1_MOD4 | BUTTONS_1_TO_5)).count_ones()
+}
+
 #[cfg(target_os = "linux")]
 fn int64_to_u64(v: sync::Int64) -> u64 {
     let signed = (i64::from(v.hi) << 32) | i64::from(v.lo);
@@ -333,14 +343,13 @@ impl X11InputGuard {
             .map_err(|e| native(&e))?
             .reply()
             .map_err(|e| native(&e))?;
-        let held_buttons_and_mods = u16::from(pointer.mask).count_ones();
 
         Ok(InputStamp::LinuxX11 {
             idle_time_ms: int64_to_u64(idle.counter_value),
             sampled_at_ms,
             keyboard_idle_ms,
             pointer_idle_ms,
-            active_counts: [held_keys, held_buttons_and_mods],
+            active_counts: [held_keys, held_count(pointer.mask.into())],
         })
     }
 
@@ -367,7 +376,7 @@ impl X11InputGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::{Interference, classify, compare};
+    use super::{Interference, classify, compare, held_count};
     use desktop_core::{Delivery, InputStamp};
 
     fn stamp(
@@ -422,6 +431,19 @@ mod tests {
     }
 
     #[test]
+    fn locks_and_keyboard_group_are_not_held_input() {
+        // CapsLock, NumLock, Mod3, Mod5, XKB group 2.
+        for mask in [0x0002, 0x0010, 0x0020, 0x0080, 0x2000, 0x20b2] {
+            assert_eq!(held_count(mask), 0, "mask {mask:#06x}");
+        }
+        // Shift, Control, Mod1, Mod4, Button1, Button5; then with both locks on.
+        for mask in [0x0001, 0x0004, 0x0008, 0x0040, 0x0100, 0x1000] {
+            assert_eq!(held_count(mask), 1, "mask {mask:#06x}");
+            assert_eq!(held_count(mask | 0x0012), 1, "mask {mask:#06x} with locks");
+        }
+    }
+
+    #[test]
     fn isolated_pointer_reset_is_tolerated_only_in_semantic_classify() {
         let before = stamp(1_000, 10_000, Some(1_000), Some(1_000), [0, 0]);
         let moved = stamp(5, 10_150, Some(1_150), Some(5), [0, 0]);
@@ -448,6 +470,64 @@ mod tests {
         );
     }
 
+    /// The live tests press keys on one display, so they take turns.
+    #[cfg(target_os = "linux")]
+    static LIVE_DISPLAY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_x11_lock_left_on_is_not_refused() {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{
+            ConnectionExt as XProtoExt, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, KeyButMask,
+        };
+        use x11rb::protocol::xtest::ConnectionExt as XTestExt;
+
+        if std::env::var_os("DISPLAY").is_none() {
+            return;
+        }
+        let _turn = LIVE_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok((conn, screen_num)) = x11rb::rust_connection::RustConnection::connect(None) else {
+            return;
+        };
+        let root = conn.setup().roots[screen_num].root;
+        let guard = super::X11InputGuard::new(&conn).expect("initialize X11InputGuard");
+        let mask = || u16::from(conn.query_pointer(root).unwrap().reply().unwrap().mask);
+        let map = conn.get_modifier_mapping().unwrap().reply().unwrap();
+        let per_modifier = map.keycodes.len() / 8;
+        // Rows of the modifier map: CapsLock is the second, NumLock the fifth.
+        for (row, bit) in [(1, KeyButMask::LOCK), (4, KeyButMask::MOD2)] {
+            let codes = &map.keycodes[row * per_modifier..(row + 1) * per_modifier];
+            let Some(&code) = codes.iter().find(|c| **c != 0) else {
+                continue;
+            };
+            let tap = || {
+                for event in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+                    conn.xtest_fake_input(event, code, 0, root, 0, 0, 0)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                }
+            };
+            let was_on = mask() & u16::from(bit) != 0;
+            if !was_on {
+                tap();
+            }
+            let on = mask() & u16::from(bit) != 0;
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let before = guard.snapshot(&conn, root).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let semantic = guard.check_semantic(&conn, root, &before);
+            let strict = guard.check(&conn, root, &before);
+            if !was_on {
+                tap();
+            }
+            assert!(on, "tapping keycode {code} did not turn {bit:?} on");
+            assert_eq!(semantic.unwrap(), Interference::None, "{bit:?}");
+            strict.unwrap();
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn live_x11_injected_key_triggers_external_interaction_refusal() {
@@ -458,6 +538,7 @@ mod tests {
         if std::env::var_os("DISPLAY").is_none() {
             return;
         }
+        let _turn = LIVE_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
         let (conn, screen_num) = match x11rb::rust_connection::RustConnection::connect(None) {
             Ok(pair) => pair,
             Err(_) => return,

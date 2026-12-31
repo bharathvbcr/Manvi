@@ -104,12 +104,14 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 
 	// Artifacts land in the repository without the command's redirect rung
 	// having seen their paths, so the write gate's hard rules (git metadata,
-	// secrets) are asked about each here.
-	artifacts, err := cleanArtifactPatterns(args.Artifacts)
+	// secrets) are asked about each: here about the patterns, to refuse a named
+	// path before anything runs, and in admit about the files that come back,
+	// because a glob or a directory matches paths it does not name.
+	patterns, err := cleanArtifactPatterns(args.Artifacts)
 	if err != nil {
 		return tools.Errorf("bad arguments: %v", err)
 	}
-	for _, pattern := range artifacts {
+	for _, pattern := range patterns {
 		d, err := r.deps.Gate.EvaluateWrite(pattern, task, dc.OpWrite)
 		if err != nil {
 			return unavailable("artifact path policy decision", err)
@@ -117,6 +119,19 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		if d.Blocked() && d.Severity == policy.Hard {
 			return r.refusal(d)
 		}
+	}
+	var artifacts *artifactRequest
+	if len(patterns) > 0 {
+		artifacts = &artifactRequest{patterns: patterns, admit: func(rel string) error {
+			d, err := r.deps.Gate.EvaluateWrite(rel, task, dc.OpWrite)
+			if err != nil {
+				return fmt.Errorf("artifact path policy decision: %w", err)
+			}
+			if d.Blocked() && d.Severity == policy.Hard {
+				return fmt.Errorf("%s: %s", d.Rule, d.Reason)
+			}
+			return nil
+		}}
 	}
 
 	// An offload deadline that is set but invalid fails here, before the ref
@@ -189,6 +204,11 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	if len(ran.retrieved) > 0 {
 		res.Text = joinOutput(strings.TrimRight(res.Text, "\n"), "Retrieved artifacts: "+strings.Join(ran.retrieved, ", "))
 	}
+	if len(ran.withheld) > 0 {
+		res.Text = joinOutput(strings.TrimRight(res.Text, "\n"), "Artifacts not written to the repository:\n"+strings.Join(ran.withheld, "\n"))
+		res.Degraded = append(res.Degraded, fmt.Sprintf("%d artifact(s) were not written to the repository", len(ran.withheld)))
+		res.IsError = res.IsError || ran.artifactsFailed
+	}
 	if banner := advisory.banner(); banner != "" {
 		if res.Text == "" {
 			res.Text = banner
@@ -209,9 +229,9 @@ type unifiedExecOpts struct {
 	forgePriority      string // forge-route --priority for a whole command
 	forgeSplitPriority string // and for the forge phase of a split one
 	localTimeout       time.Duration
-	offloadTimeout     time.Duration // 0 keeps the command on this machine
-	artifacts          []string
-	advisory           *execAdvisory // filled in; never nil
+	offloadTimeout     time.Duration    // 0 keeps the command on this machine
+	artifacts          *artifactRequest // nil for none
+	advisory           *execAdvisory    // filled in; never nil
 }
 
 // unifiedExecResult is what became of the command. The embedded timeout is the
@@ -243,12 +263,13 @@ func (r *Registry) runUnifiedCommand(ctx context.Context, command string, opts u
 		off := r.tryForgeOffloadDetailed(offloadCtx, command, opts.forgePriority, opts.artifacts)
 		if off.offloaded {
 			res.phaseOutcome = phaseOutcome{
-				out:       off.outText,
-				exitCode:  off.exitCode,
-				timedOut:  off.timedOut,
-				timeout:   opts.offloadTimeout,
-				runErr:    off.runErr,
-				retrieved: off.retrieved,
+				out:      off.outText,
+				exitCode: off.exitCode,
+				timedOut: off.timedOut,
+				timeout:  opts.offloadTimeout,
+				runErr:   off.runErr,
+
+				artifactOutcome: off.artifactOutcome,
 			}
 			res.placement = &tools.ExecPlacement{
 				Placement:   "forge",
@@ -322,15 +343,15 @@ func (r *Registry) execLocalPhase(ctx context.Context, command string, opts unif
 // refused is set when the phase could not start, and leaseLossErr when the phase
 // was cancelled because its Mac build lease was lost.
 type phaseOutcome struct {
-	out          string
-	exitCode     int
-	timedOut     bool
-	timeout      time.Duration
-	runErr       error
-	leaseLossErr error
-	refused      *tools.Result
-	phases       []tools.ExecPhasePlacement
-	retrieved    []string // artifacts Forge sent back, from every phase
+	out             string
+	exitCode        int
+	timedOut        bool
+	timeout         time.Duration
+	runErr          error
+	leaseLossErr    error
+	refused         *tools.Result
+	phases          []tools.ExecPhasePlacement
+	artifactOutcome // from every phase
 }
 
 // execSplitCommand runs the forge phase and then the local one, as `&&` or `;`
@@ -369,11 +390,7 @@ func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, phases []cm
 			res.timeout = opts.offloadTimeout
 			off := r.tryForgeOffloadDetailed(offloadCtx, phase.Command, opts.forgeSplitPriority, opts.artifacts)
 			if off.offloaded {
-				for _, p := range off.retrieved {
-					if !slices.Contains(res.retrieved, p) {
-						res.retrieved = append(res.retrieved, p)
-					}
-				}
+				res.add(off.artifactOutcome)
 				offloaded = true
 				pp.ActualHost = "forge"
 				pp.ForgeJobID = off.jobID

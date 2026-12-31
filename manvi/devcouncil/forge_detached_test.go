@@ -262,7 +262,7 @@ func TestForgeRouteWithoutAFlagWeNeedFallsBackToLocal(t *testing.T) {
 		t.Skip("shell script fakes require unix")
 	}
 	t.Setenv("MANVI_FORGE_OFFLOAD", "1")
-	for flag, artifacts := range map[string][]string{"priority": nil, "artifact-dir": {"dist/app"}} {
+	for flag, artifacts := range map[string]*artifactRequest{"priority": nil, "artifact-dir": {patterns: []string{"dist/app"}}} {
 		bin := filepath.Join(t.TempDir(), "forge-route")
 		if err := execfiletest.WriteFile(bin, []byte("#!/bin/sh\necho 'flag provided but not defined: -"+flag+"' >&2\nexit 2\n")); err != nil {
 			t.Fatal(err)

@@ -1426,10 +1426,11 @@ if [ "${FAKE_FALLBACK:-}" = "1" ]; then
   echo "forge-route: local (forge unreachable)" >&2
   exit 78
 fi
+while [ "$1" != --artifact-dir ]; do shift; done
+mkdir -p "$2/dist" "$2/reports"
+echo app > "$2/dist/app"
+echo cover > "$2/reports/coverage.out"
 echo "build ok"
-echo "forge-route: artifact dist/app" >&2
-echo "forge-route: artifact reports/coverage.out" >&2
-echo "forge-route: artifact ../escape.txt" >&2
 exit 0
 `
 	if err := execfiletest.WriteFile(fakeBin, []byte(script)); err != nil {
@@ -1441,9 +1442,9 @@ exit 0
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// 1. Artifact patterns forward to forge-route with --artifact-dir <root> and --artifact <pat>,
-	//    and retrieved artifact paths are surfaced (filtering out any traversal entries).
-	patterns := []string{"dist/app", "reports/*.out"}
+	// 1. Artifact patterns forward to forge-route with --artifact <pat> and an --artifact-dir
+	//    outside the repository, and the files put there are written to the repository.
+	patterns := &artifactRequest{patterns: []string{"dist/app", "reports/*.out"}, admit: func(string) error { return nil }}
 	outcome := reg.tryForgeOffloadDetailed(ctx, "go test ./...", "", patterns)
 	out, code, timedOut, offloaded, fallbackReason, runErr := offloadParts(outcome)
 	retrieved := outcome.retrieved
@@ -1455,15 +1456,19 @@ exit 0
 		t.Fatalf("read captured args: %v", err)
 	}
 	gotArgs := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
-	wantSubseq := []string{"--artifact-dir", dir, "--artifact", "dist/app", "--artifact", "reports/*.out"}
-	for i := 0; i < len(wantSubseq); i += 2 {
-		flagIdx := slices.Index(gotArgs, wantSubseq[i])
-		if flagIdx < 0 || flagIdx+1 >= len(gotArgs) {
-			t.Fatalf("missing %s in forge-route argv: %v", wantSubseq[i], gotArgs)
-		}
+	dirIdx := slices.Index(gotArgs, "--artifact-dir")
+	if dirIdx < 0 || dirIdx+1 >= len(gotArgs) {
+		t.Fatalf("missing --artifact-dir in forge-route argv: %v", gotArgs)
+	}
+	staged := gotArgs[dirIdx+1]
+	if pathWithin(dir, staged) {
+		t.Fatalf("forge-route was told to write artifacts to %q, inside the repository", staged)
+	}
+	if _, err := os.Stat(staged); !os.IsNotExist(err) {
+		t.Fatalf("the directory artifacts were received in is still there: %v", err)
 	}
 	joinedArgs := strings.Join(gotArgs, "\n")
-	for _, want := range []string{"--artifact-dir\n" + dir, "--artifact\ndist/app", "--artifact\nreports/*.out"} {
+	for _, want := range []string{"--artifact\ndist/app", "--artifact\nreports/*.out"} {
 		if !strings.Contains(joinedArgs, want) {
 			t.Fatalf("forge-route argv missing %q:\n%s", want, joinedArgs)
 		}
@@ -1471,6 +1476,9 @@ exit 0
 	wantRetrieved := []string{"dist/app", "reports/coverage.out"}
 	if !slices.Equal(retrieved, wantRetrieved) {
 		t.Fatalf("retrieved artifacts = %v, want %v", retrieved, wantRetrieved)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "dist", "app")); err != nil || string(got) != "app\n" {
+		t.Fatalf("dist/app = %q, %v", got, err)
 	}
 
 	// 2. Exit 78 local fallback is preserved when artifact patterns are passed.

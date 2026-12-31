@@ -4,6 +4,6 @@
     "cli",
     "serve"
   ],
-  "summary": "`devcouncil_exec_command` takes `artifacts`, repository-relative paths or globs that `forge-route` brings back when the command runs on Forge; the result lists what was retrieved. Patterns that leave the repository, and paths the write gate's hard rules protect, are refused before anything runs.",
+  "summary": "`devcouncil_exec_command` takes `artifacts`, repository-relative paths or globs that `forge-route` brings back when the command runs on Forge; the result lists what was retrieved. Patterns that leave the repository, and paths the write gate's hard rules protect, are refused before anything runs. A file that a glob or a directory matched is checked by its own path before it is written, so none of them can replace `.env` or `.devcouncil/config.yaml`; the result names each file that was not written.",
   "pr": 966
 }

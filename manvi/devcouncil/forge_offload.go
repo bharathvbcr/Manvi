@@ -378,8 +378,7 @@ type forgeOffloadOutcome struct {
 	offloaded      bool
 	fallbackReason string
 	jobID          string
-	// retrieved are the repo-relative artifacts forge-route put in the workspace.
-	retrieved []string
+	artifactOutcome
 }
 
 // Compiled on first use: nothing here is needed at startup, and package-level
@@ -483,28 +482,6 @@ func repoRelative(p string) bool {
 		path.Clean(p) != "." && !slices.Contains(strings.Split(p, "/"), "..")
 }
 
-// parseRetrievedArtifacts extracts the repo-relative artifact paths forge-route
-// announces (`forge-route: artifact <relpath>`), leaving out any that would not
-// be within root.
-func parseRetrievedArtifacts(output, root string) []string {
-	var out []string
-	for line := range strings.Lines(output) {
-		rel, ok := strings.CutPrefix(strings.TrimSpace(line), "forge-route: artifact ")
-		rel = strings.TrimSpace(rel)
-		if !ok || !repoRelative(rel) {
-			continue
-		}
-		rel = path.Clean(rel)
-		if root != "" && !pathWithin(root, filepath.Join(root, filepath.FromSlash(rel))) {
-			continue
-		}
-		if !slices.Contains(out, rel) {
-			out = append(out, rel)
-		}
-	}
-	return out
-}
-
 // parseDetachedJobID reads the job ID that `forge-route --detach` prints alone
 // on stdout.
 func parseDetachedJobID(stdout string) (string, bool) {
@@ -584,14 +561,13 @@ func forgeLostContactError(jobID string, exitCode int) error {
 }
 
 // forgeCall is one validated forge-route invocation: the binary, its
-// environment, the arguments that describe the job, whether the job has
-// artifacts to bring back, and the live output sink (nil for none).
+// environment, the arguments that describe the job, and the live output sink
+// (nil for none).
 type forgeCall struct {
-	bin       string
-	env       []string
-	jobArgs   []string
-	artifacts bool
-	live      io.Writer
+	bin     string
+	env     []string
+	jobArgs []string
+	live    io.Writer
 }
 
 // tryForgeOffloadDetailed is tryForgeOffload with a concise, sanitized
@@ -602,10 +578,10 @@ type forgeCall struct {
 //
 // The job is submitted detached and its log followed by attach, so a dropped
 // connection does not lose it. A forge-route too old for that runs it in the
-// foreground, and so does a job with artifacts (patterns that passed
-// cleanArtifactPatterns): the forge-route that waits for the job is the one that
-// writes them into the repository.
-func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command, priority string, artifacts []string) forgeOffloadOutcome {
+// foreground, and so does a job with artifacts (nil for none): the forge-route
+// that waits for the job is the one that fetches them. It puts them in a
+// directory of their own, and installArtifacts moves them into the repository.
+func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command, priority string, artifacts *artifactRequest) forgeOffloadOutcome {
 	if !looksOffloadableCommand(command) {
 		return forgeOffloadOutcome{}
 	}
@@ -624,29 +600,39 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command, priorit
 		}
 	}
 	jobArgs := []string{"--priority", cmp.Or(strings.TrimSpace(priority), forgeOffloadPriorityInteractive), "--dir", r.deps.Root}
-	if len(artifacts) > 0 {
-		jobArgs = append(jobArgs, "--artifact-dir", r.deps.Root)
-		for _, pattern := range artifacts {
+	var artifactDir string
+	if artifacts != nil {
+		dir, err := os.MkdirTemp("", "manvi-artifacts-")
+		if err != nil {
+			return forgeOffloadOutcome{fallbackReason: "no directory to receive artifacts in: " + sanitizeAdvisoryLine(err.Error())}
+		}
+		defer func() { _ = os.RemoveAll(dir) }()
+		artifactDir = dir
+		jobArgs = append(jobArgs, "--artifact-dir", dir)
+		for _, pattern := range artifacts.patterns {
 			jobArgs = append(jobArgs, "--artifact", pattern)
 		}
 	}
 	call := forgeCall{
-		bin:       bin,
-		env:       forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
-		jobArgs:   append(jobArgs, "--shell", command),
-		artifacts: len(artifacts) > 0,
+		bin:     bin,
+		env:     forgeRouteEnvForWithPressure(r.deps.Root, brokerSock != "", brokerSock, snapPtr),
+		jobArgs: append(jobArgs, "--shell", command),
 	}
 	if r.deps.ForgeOffloadOutput != nil {
 		live := &liveOutput{w: r.deps.ForgeOffloadOutput}
 		defer live.stop()
 		call.live = live
 	}
-	if !call.artifacts {
+	if artifacts == nil {
 		if out, supported := r.runDetachedForge(ctx, call); supported {
 			return out
 		}
 	}
-	return r.runForegroundForge(ctx, call)
+	out := r.runForegroundForge(ctx, call)
+	if artifacts != nil && out.offloaded && !out.timedOut && out.runErr == nil {
+		out.artifactOutcome = installArtifacts(r.deps.Root, artifactDir, artifacts.admit)
+	}
+	return out
 }
 
 // runForegroundForge runs the job with forge-route attached to it throughout.
@@ -677,9 +663,6 @@ func (r *Registry) runForegroundForge(ctx context.Context, call forgeCall) forge
 	out := forgeOffloadOutcome{outText: output, exitCode: res.exitCode, offloaded: true, jobID: jobID}
 	if forgeContactLost(res.exitCode) {
 		out.runErr = forgeLostContactError(jobID, res.exitCode)
-	}
-	if call.artifacts {
-		out.retrieved = parseRetrievedArtifacts(output, r.deps.Root)
 	}
 	return out
 }
