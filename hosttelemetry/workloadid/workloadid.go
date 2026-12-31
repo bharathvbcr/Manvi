@@ -8,10 +8,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -189,8 +191,11 @@ func InspectLocalShell(ctx context.Context, dir, shell string) Identity {
 }
 
 func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
-	env, cleanPATH := envWithCleanPATH(os.Environ(), os.Getenv("WAYLODE_LEASE_BIN"), os.Getenv("GITPULSE_LEASE_BIN"))
-	gitBin := lookPathIn("git", cleanPATH)
+	env, cleanPATH := envWithCleanPATH(runtime.GOOS, os.Environ(), os.Getenv("WAYLODE_LEASE_BIN"), os.Getenv("GITPULSE_LEASE_BIN"))
+	gitBin := lookPathIn(runtime.GOOS, "git", cleanPATH)
+	if gitBin == "" {
+		return "", errGitNotFound
+	}
 	cmd := exec.CommandContext(ctx, gitBin, args...)
 	cmd.Dir = dir
 	cmd.Env = append(env,
@@ -216,7 +221,10 @@ func gitOut(ctx context.Context, dir string, args ...string) (string, error) {
 	return strings.TrimSpace(out.String()), nil
 }
 
-func stripLeaseShimDirs(pathVal string, shimDirs ...string) string {
+func stripLeaseShimDirs(goos, pathVal string, shimDirs ...string) string {
+	samePath := func(a, b string) bool {
+		return a == b || goos == "windows" && strings.EqualFold(a, b)
+	}
 	var exclude []string
 	for _, raw := range shimDirs {
 		raw = strings.TrimSpace(raw)
@@ -238,14 +246,14 @@ func stripLeaseShimDirs(pathVal string, shimDirs ...string) string {
 		}
 		clean := filepath.Clean(entry)
 		for _, ex := range exclude {
-			if clean == ex {
+			if samePath(clean, ex) {
 				return true
 			}
 		}
 		if resolved, err := filepath.EvalSymlinks(clean); err == nil {
 			resolved = filepath.Clean(resolved)
 			for _, ex := range exclude {
-				if resolved == ex {
+				if samePath(resolved, ex) {
 					return true
 				}
 			}
@@ -262,40 +270,52 @@ func stripLeaseShimDirs(pathVal string, shimDirs ...string) string {
 	return strings.Join(kept, string(os.PathListSeparator))
 }
 
-func lookPathIn(file, pathVal string) string {
+// errGitNotFound is returned instead of running a bare "git": os/exec would look
+// that up on this process's own PATH, which still has the lease shims on it.
+var errGitNotFound = errors.New("git was not found on PATH outside the lease shim directories")
+
+// lookPathIn finds file in the absolute directories of pathVal, or returns "".
+// Windows has no execute bit and names programs by extension. Only .exe is
+// accepted there: a batch file would hand the arguments to cmd.exe.
+func lookPathIn(goos, file, pathVal string) string {
+	if goos == "windows" {
+		file += ".exe"
+	}
 	for _, dir := range filepath.SplitList(pathVal) {
-		if dir == "" {
+		if !filepath.IsAbs(dir) {
 			continue
 		}
 		cand := filepath.Join(dir, file)
-		if info, err := os.Stat(cand); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
+		info, err := os.Stat(cand)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if goos == "windows" || info.Mode()&0o111 != 0 {
 			return cand
 		}
 	}
-	return file
+	return ""
 }
 
-func envWithCleanPATH(baseEnv []string, shimDirs ...string) ([]string, string) {
-	var origPATH string
-	for _, kv := range baseEnv {
-		if strings.HasPrefix(kv, "PATH=") {
-			origPATH = strings.TrimPrefix(kv, "PATH=")
-			break
-		}
+// envWithCleanPATH returns baseEnv with the shim directories taken off PATH, and
+// that PATH. Windows usually spells the variable "Path" and ignores its case.
+func envWithCleanPATH(goos string, baseEnv []string, shimDirs ...string) ([]string, string) {
+	isPATH := func(kv string) (string, bool) {
+		name, val, ok := strings.Cut(kv, "=")
+		return val, ok && (name == "PATH" || goos == "windows" && strings.EqualFold(name, "PATH"))
 	}
-	cleanPATH := stripLeaseShimDirs(origPATH, shimDirs...)
-	out := make([]string, 0, len(baseEnv))
-	replaced := false
+	cleanPATH, found := "", false
+	out := make([]string, 0, len(baseEnv)+1)
 	for _, kv := range baseEnv {
-		if strings.HasPrefix(kv, "PATH=") {
-			out = append(out, "PATH="+cleanPATH)
-			replaced = true
+		val, ok := isPATH(kv)
+		if !ok {
+			out = append(out, kv)
 			continue
 		}
-		out = append(out, kv)
-	}
-	if !replaced && cleanPATH != "" {
-		out = append(out, "PATH="+cleanPATH)
+		if !found {
+			cleanPATH, found = stripLeaseShimDirs(goos, val, shimDirs...), true
+			out = append(out, "PATH="+cleanPATH)
+		}
 	}
 	return out, cleanPATH
 }

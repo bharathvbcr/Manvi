@@ -2,6 +2,7 @@ package workloadid
 
 import (
 	"context"
+	"errors"
 	json "encoding/json/v2"
 	"os"
 	"os/exec"
@@ -171,5 +172,52 @@ func TestCleanGitCheckoutAndInspectLocalShell(t *testing.T) {
 	idNonGit := InspectLocalShell(ctx, nonGit, "go test ./...")
 	if idNonGit != (Identity{}) {
 		t.Fatalf("non-git identity = %+v, want zero Identity", idNonGit)
+	}
+}
+
+// Windows spells the variable "Path", ignores case in it and in directory names,
+// and marks no file executable, so git.exe has to be found by its name.
+func TestCleanPATHOnWindowsSkipsTheLeaseShims(t *testing.T) {
+	root := t.TempDir()
+	shim, real := filepath.Join(root, "Shims"), filepath.Join(root, "Git")
+	for _, dir := range []string{shim, real} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "git.exe"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	base := []string{"A=1", "Path=" + shim + string(os.PathListSeparator) + real}
+	env, clean := envWithCleanPATH("windows", base, strings.ToLower(shim))
+	if clean != real {
+		t.Fatalf("clean PATH = %q, want %q", clean, real)
+	}
+	if got := strings.Join(env, "|"); got != "A=1|PATH="+real {
+		t.Fatalf("env = %q", got)
+	}
+	if got, want := lookPathIn("windows", "git", clean), filepath.Join(real, "git.exe"); got != want {
+		t.Fatalf("lookPathIn = %q, want %q", got, want)
+	}
+}
+
+// With git only in a shim directory there is no git to run: falling back to the
+// bare name would find the shim again.
+func TestGitOnlyInALeaseShimIsNotRun(t *testing.T) {
+	shim := t.TempDir()
+	marker := filepath.Join(shim, "ran")
+	for _, name := range []string{"git", "git.exe"} {
+		// #nosec G306 -- the stand-in has to be executable.
+		if err := os.WriteFile(filepath.Join(shim, name), []byte("#!/bin/sh\n: > '"+marker+"'\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", shim)
+	t.Setenv("WAYLODE_LEASE_BIN", shim)
+	if _, err := gitOut(t.Context(), t.TempDir(), "status"); !errors.Is(err, errGitNotFound) {
+		t.Fatalf("gitOut error = %v, want errGitNotFound", err)
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("the lease shim was run as git")
 	}
 }
