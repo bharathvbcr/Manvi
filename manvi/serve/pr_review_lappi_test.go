@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -431,6 +432,127 @@ func TestPRReviewLappiDisableAndShadowMissRate(t *testing.T) {
 		}
 		if res.LappiFirstPass == nil || res.LappiFirstPass.MissedFinding == nil || *res.LappiFirstPass.MissedFinding {
 			t.Fatalf("expected MissedFinding=false when full review found 0 findings, got %+v", res.LappiFirstPass)
+		}
+	})
+
+	t.Run("shadow_mode_records_miss_when_pr_gate_reports_blocking_finding", func(t *testing.T) {
+		sarifPath := filepath.Join(t.TempDir(), "semgrep.sarif")
+		sarif := `{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"Semgrep"}},"results":[{"ruleId":"go.sqli","level":"error","message":{"text":"blocking finding"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"main.go"},"region":{"startLine":3}}}]}]}]}`
+		if err := os.WriteFile(sarifPath, []byte(sarif), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		triager := &mockLappiTriager{} // returns pass
+		mod, calls := newFakeBedrockModule(t, `{"summary":"clean","findings":[]}`, triager)
+		res, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
+			CheckoutPath:   repoDir,
+			BaseSHA:        base,
+			HeadSHA:        head,
+			LappiShadow:    true,
+			SARIFInputs:    []string{sarifPath},
+			EgressConsent:  &PRReviewEgressConsent{Approved: true, Provider: PRReviewEndpointAWSBedrock},
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		})
+		if rpcErr != nil {
+			t.Fatalf("RunPRReview error: %+v", rpcErr)
+		}
+		if res.PRGate == nil || res.PRGate.Summary.BlockingFindings == 0 || !prGateHasBlockers(*res.PRGate) {
+			t.Fatalf("expected pr_gate blocking finding, got %+v", res.PRGate)
+		}
+		if triager.calls.Load() != 1 {
+			t.Fatalf("LappiTriage calls = %d, want 1 in shadow mode", triager.calls.Load())
+		}
+		if len(*calls) < 2 {
+			t.Fatalf("LLM calls = %d, want >= 2 in shadow mode", len(*calls))
+		}
+		if res.LappiFirstPass == nil || !res.LappiFirstPass.Shadow || res.LappiFirstPass.Decision != lappi.PRTriageDecisionPass {
+			t.Fatalf("unexpected shadow LappiFirstPass: %+v", res.LappiFirstPass)
+		}
+		if res.LappiFirstPass.FullReviewFindings != 0 {
+			t.Fatalf("FullReviewFindings = %d, want 0", res.LappiFirstPass.FullReviewFindings)
+		}
+		if res.LappiFirstPass.MissedFinding == nil || !*res.LappiFirstPass.MissedFinding {
+			t.Fatalf("expected MissedFinding=true when pr_gate has blocking findings, got %+v", res.LappiFirstPass)
+		}
+	})
+
+	t.Run("shadow_mode_records_miss_when_verification_check_fails", func(t *testing.T) {
+		triager := &mockLappiTriager{} // returns pass
+		mod, calls := newFakeBedrockModule(t, `{"summary":"clean","findings":[]}`, triager)
+		mod.Deps.RunVerificationCmd = func(context.Context, string, []string, time.Duration) PRVerifyCmdResult {
+			return PRVerifyCmdResult{ExitCode: 1, Output: "FAIL", Err: errors.New("exit status 1")}
+		}
+		res, rpcErr := mod.RunPRReview(context.Background(), PRReviewParams{
+			CheckoutPath:   repoDir,
+			BaseSHA:        base,
+			HeadSHA:        head,
+			LappiShadow:    true,
+			RequiredChecks: []PRRequiredCheck{{Name: "unit_tests", Command: []string{"go", "test", "./..."}}},
+			EgressConsent:  &PRReviewEgressConsent{Approved: true, Provider: PRReviewEndpointAWSBedrock},
+			BudgetEnvelope: PRReviewBudgetEnvelope{MaxSpendNanoUSD: 5_000_000_000},
+		})
+		if rpcErr != nil {
+			t.Fatalf("RunPRReview error: %+v", rpcErr)
+		}
+		if res.Verification == nil || !prVerificationHasFailure(*res.Verification) {
+			t.Fatalf("expected failed verification check, got %+v", res.Verification)
+		}
+		if res.Verdict.Recommendation != PRVerdictChangesRequired {
+			t.Fatalf("Verdict = %q, want %q", res.Verdict.Recommendation, PRVerdictChangesRequired)
+		}
+		if triager.calls.Load() != 1 {
+			t.Fatalf("LappiTriage calls = %d, want 1 in shadow mode", triager.calls.Load())
+		}
+		if len(*calls) < 2 {
+			t.Fatalf("LLM calls = %d, want >= 2 in shadow mode", len(*calls))
+		}
+		if res.LappiFirstPass == nil || !res.LappiFirstPass.Shadow || res.LappiFirstPass.Decision != lappi.PRTriageDecisionPass {
+			t.Fatalf("unexpected shadow LappiFirstPass: %+v", res.LappiFirstPass)
+		}
+		if res.LappiFirstPass.FullReviewFindings != 0 {
+			t.Fatalf("FullReviewFindings = %d, want 0", res.LappiFirstPass.FullReviewFindings)
+		}
+		if res.LappiFirstPass.MissedFinding == nil || !*res.LappiFirstPass.MissedFinding {
+			t.Fatalf("expected MissedFinding=true when verification check fails, got %+v", res.LappiFirstPass)
+		}
+	})
+}
+
+func TestFinalizeLappiMissRate(t *testing.T) {
+	t.Run("preserves_nil_when_skipped_or_not_run", func(t *testing.T) {
+		for _, status := range []string{PRLappiStatusSkipped, PRLappiStatusNotRun} {
+			fp := &PRLappiFirstPass{Status: status, Decision: lappi.PRTriageDecisionPass}
+			finalizeLappiMissRate(fp, 0, true)
+			if fp.MissedFinding != nil {
+				t.Fatalf("status=%s: MissedFinding = %v, want nil", status, *fp.MissedFinding)
+			}
+		}
+	})
+
+	t.Run("counts_deterministic_blockers_without_inflating_full_review_findings", func(t *testing.T) {
+		fp := &PRLappiFirstPass{Status: PRLappiStatusPassed, Decision: lappi.PRTriageDecisionPass}
+		finalizeLappiMissRate(fp, 0, true)
+		if fp.FullReviewFindings != 0 {
+			t.Fatalf("FullReviewFindings = %d, want 0", fp.FullReviewFindings)
+		}
+		if fp.MissedFinding == nil || !*fp.MissedFinding {
+			t.Fatalf("MissedFinding = %v, want true", fp.MissedFinding)
+		}
+	})
+
+	t.Run("clean_pass_with_zero_blockers_is_not_a_miss", func(t *testing.T) {
+		fp := &PRLappiFirstPass{Status: PRLappiStatusPassed, Decision: lappi.PRTriageDecisionPass}
+		finalizeLappiMissRate(fp, 0, false)
+		if fp.MissedFinding == nil || *fp.MissedFinding {
+			t.Fatalf("MissedFinding = %v, want false", fp.MissedFinding)
+		}
+	})
+
+	t.Run("escalate_decision_with_blockers_is_not_a_miss", func(t *testing.T) {
+		fp := &PRLappiFirstPass{Status: PRLappiStatusEscalated, Decision: lappi.PRTriageDecisionEscalate}
+		finalizeLappiMissRate(fp, 0, true)
+		if fp.MissedFinding == nil || *fp.MissedFinding {
+			t.Fatalf("MissedFinding = %v, want false", fp.MissedFinding)
 		}
 	})
 }
