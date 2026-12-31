@@ -20,6 +20,7 @@ const envDoc = docRoot + "/docs/CLI_AND_CONFIGURATION.md"
 // tool-binary search reads it the way the OS resolver does.
 var envExempt = map[string]bool{
 	"DCREDACTTEST_FAIL_ON": true, // internal/dcredacttest is test support compiled as production code
+	"GORACE":               true, // the Go race runtime's options; internal/dcredacttest adds one for the test programs it starts
 	"HOME":                 true,
 	"TMPDIR":               true,
 	"USER":                 true,
