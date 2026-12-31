@@ -11,10 +11,10 @@ use crate::{
 };
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
-    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, Node, PixelRect, Receipt, ResolvedTarget,
-    Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    background_text, bounded_utf16_text, check_chord_scope, check_unobscured, chord_key,
-    chord_recipient, encode_screenshot, err, is_no_element, now_ms, observe_requested,
+    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, Node, NodeHandle, PixelRect, Receipt,
+    ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window,
+    WorkerRequest, background_text, bounded_utf16_text, check_chord_scope, check_unobscured,
+    chord_key, chord_recipient, encode_screenshot, err, is_no_element, now_ms, observe_requested,
     revalidate_visual, same_target, settle_attach, validate_state,
 };
 use serde_json::{Value, json};
@@ -461,7 +461,7 @@ impl Automation {
                     enabled: element.CachedIsEnabled().map_err(native)?.as_bool(),
                     editable,
                     actions,
-                    native_path: path,
+                    handle: NodeHandle::os_path(path),
                     password: under_password,
                     source: None,
                 },
@@ -516,9 +516,15 @@ impl Automation {
         Ok((nodes, complete))
     }
     fn target(&self, window: &Window, node: &Node) -> Result<IUIAutomationElement> {
+        let path = node.handle.as_os_path().ok_or_else(|| {
+            err(
+                "invalid_target",
+                "Windows desktop target requires an os_path handle",
+            )
+        })?;
         let mut element = self.root(window)?;
         let mut ancestor_is_password = cached_is_password(&element);
-        for index in &node.native_path {
+        for index in path {
             element = self
                 .children(&element)?
                 .into_iter()
@@ -530,7 +536,7 @@ impl Automation {
         }
         let (fresh, _) = self.describe(
             &element,
-            node.native_path.clone(),
+            path.to_vec(),
             node.id.clone(),
             node.parent.clone(),
             ancestor_is_password,

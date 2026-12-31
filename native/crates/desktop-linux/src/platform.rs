@@ -18,7 +18,7 @@ use atspi::{
 };
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
-    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Receipt,
+    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Receipt,
     ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window,
     WorkerRequest, bounded_text, check_chord_scope, check_unobscured, chord_key, chord_recipient,
     encode_screenshot, err, now_ms, observe_requested, revalidate_visual, same_target,
@@ -774,7 +774,7 @@ async fn describe_with_children(
         enabled: state.contains(State::Enabled) && state.contains(State::Sensitive),
         editable,
         actions: actions_res?,
-        native_path: path,
+        handle: NodeHandle::os_path(path),
         password: role == Role::PasswordText,
         source: None,
     };
@@ -947,8 +947,8 @@ async fn act(
     validate_state(expected_nodes, &nodes, expected_state)?;
     let index = nodes
         .iter()
-        .position(|n| n.native_path == node.native_path)
-        .ok_or_else(|| err("target_missing", "Target path disappeared"))?;
+        .position(|n| n.handle == node.handle)
+        .ok_or_else(|| err("target_missing", "Target handle disappeared"))?;
     if !same_target(node, &nodes[index]) {
         return Err(err("target_changed", "Target identity or geometry changed"));
     }
@@ -1942,7 +1942,7 @@ fn linux_attach_settle_and_observe_bracketed_enforce_stability_contract() {
                 enabled: true,
                 editable: false,
                 actions: vec!["press".into()],
-                native_path: vec![i as u32],
+                handle: NodeHandle::os_path(vec![i as u32]),
                 ..Node::default()
             })
             .collect(),

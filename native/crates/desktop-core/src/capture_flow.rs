@@ -220,7 +220,7 @@ pub fn observe_requested<S: CaptureSource>(
                 mode: ObservationMode::Semantic,
                 captured_at_ms: seen.captured_at_ms,
                 tree_at_ms: seen.tree_at_ms,
-                window: seen.window,
+                surface: seen.window.into(),
                 nodes: seen.nodes,
                 complete: seen.complete,
                 ..Observation::default()
@@ -238,16 +238,16 @@ pub fn observe_requested<S: CaptureSource>(
             observation.unchanged = true;
             observation.delta_from_observation_id = previous.map(|p| p.observation_id.clone());
             observation.tree_at_ms = tree_at_ms;
-            observation.window = window;
+            observation.surface = window.into();
             observation.nodes = nodes;
             true
         }
         DeltaObservation::Changed(bracketed) => {
             observation.captured_at_ms = bracketed.captured_at_ms;
             observation.tree_at_ms = bracketed.tree_at_ms;
-            observation.window = bracketed.window;
+            observation.surface = bracketed.window.into();
             observation.nodes = bracketed.nodes;
-            observation.screenshot = bracketed.screenshot;
+            observation.screenshot = Some(bracketed.screenshot);
             finish_image(
                 &mut observation,
                 bracketed.complete,
@@ -292,20 +292,19 @@ fn finish_image(
     if !recognize && !observation.nodes.iter().any(is_password_node) {
         return Ok(());
     }
-    let mut image = decode_frame(&observation.screenshot)?;
-    if !mask_password_fields(&observation.window, &mut image, &observation.nodes)?.is_empty() {
+    let window = observation.os_window()?;
+    let mut image = decode_frame(
+        observation
+            .pixels()
+            .ok_or_else(|| err("screenshot_required", "The capture returned no image"))?,
+    )?;
+    if !mask_password_fields(&window, &mut image, &observation.nodes)?.is_empty() {
         let (width, height) = image.dimensions();
-        observation.screenshot = encode_screenshot(width, height, image.as_raw().clone())?;
+        observation.screenshot = Some(encode_screenshot(width, height, image.as_raw().clone())?);
     }
     if recognize {
         // A machine without a recognizer still gets its observation.
-        match run_ocr_fallback(
-            ocr,
-            &observation.window,
-            image,
-            &observation.nodes,
-            protected_regions,
-        ) {
+        match run_ocr_fallback(ocr, &window, image, &observation.nodes, protected_regions) {
             Ok(found) => observation.nodes.extend(found),
             Err(e) => observation.ocr_error = Some(e.code),
         }
@@ -381,6 +380,7 @@ pub fn settle_attach<S: CaptureSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::NodeHandle;
     use std::collections::VecDeque;
 
     fn node(path: &[u32], name: &str) -> Node {
@@ -395,7 +395,7 @@ mod tests {
             enabled: true,
             editable: false,
             actions: vec![],
-            native_path: path.to_vec(),
+            handle: NodeHandle::os_path(path.to_vec()),
             ..Node::default()
         }
     }
@@ -723,7 +723,7 @@ mod tests {
         };
         let full = observe_requested(&mut Fake::new(vec![read(20)]), &NoOcr, &request).unwrap();
         assert!(!full.unchanged);
-        assert_eq!(full.screenshot.width, 200);
+        assert_eq!(full.pixels().unwrap().width, 200);
         assert_eq!(full.truncated_reason, None);
 
         request.previous = Some(previous(20));
@@ -731,7 +731,7 @@ mod tests {
         assert!(same.unchanged && same.complete);
         assert_eq!(same.delta_from_observation_id.as_deref(), Some("obs-1"));
         assert_eq!(same.captured_at_ms, 0, "no pixels were read");
-        assert!(same.screenshot.base64.is_empty());
+        assert!(same.screenshot.is_none());
 
         let mut cut = read(20);
         cut.complete = false;
@@ -789,7 +789,7 @@ mod tests {
         let seen = observe_requested(&mut src, &NoOcr, &request).unwrap();
         assert_eq!(src.log, ["window", "tree"]);
         assert_eq!(seen.mode, ObservationMode::Semantic);
-        assert!(seen.screenshot.base64.is_empty());
+        assert!(seen.screenshot.is_none());
         assert!(seen.complete);
         assert_eq!(seen.nodes.len(), 20);
 
@@ -797,7 +797,7 @@ mod tests {
         src.shot = grey_shot();
         let seen = observe_requested(&mut src, &NoOcr, &request).unwrap();
         assert_eq!(seen.mode, ObservationMode::Bracketed);
-        assert!(!seen.screenshot.base64.is_empty());
+        assert!(seen.pixels().is_some());
         assert_eq!(seen.ocr_error.as_deref(), Some("ocr_unavailable"));
     }
 
@@ -818,7 +818,7 @@ mod tests {
         let mut src = Fake::new(vec![tree.clone()]);
         src.shot = grey_shot();
         let seen = observe_requested(&mut src, &NoOcr, &request).unwrap();
-        let image = decode_frame(&seen.screenshot).unwrap();
+        let image = decode_frame(seen.pixels().unwrap()).unwrap();
         // Two pixels a point, one more pixel on each side.
         for (x, y, dark) in [
             (19, 9, true),

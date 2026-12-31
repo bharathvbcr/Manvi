@@ -5,7 +5,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
-    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Receipt,
+    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Receipt,
     ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor, VisualMatch, Window,
     WorkerRequest, background_text, check_chord_scope, check_unobscured, chord_key,
     chord_recipient, err, now_ms, observe_requested, revalidate_visual, same_target, settle_attach,
@@ -738,7 +738,7 @@ fn describe(
         enabled,
         editable,
         actions,
-        native_path: path,
+        handle: NodeHandle::os_path(path),
         password: policy::is_secure_text_field(&raw_role, subrole.as_deref()),
         source: None,
     })
@@ -1109,10 +1109,16 @@ fn act(
         ));
     }
     validate_state(expected_nodes, &nodes, expected_state)?;
+    let expected_path = expected.handle.as_os_path().ok_or_else(|| {
+        err(
+            "invalid_target",
+            "macOS desktop target requires an os_path handle",
+        )
+    })?;
     let actual = nodes
         .iter()
-        .find(|n| n.native_path == expected.native_path)
-        .ok_or_else(|| err("target_missing", "Target path no longer exists"))?;
+        .find(|n| n.handle == expected.handle)
+        .ok_or_else(|| err("target_missing", "Target handle no longer exists"))?;
     if !same_target(expected, actual) {
         return Err(err(
             "target_changed",
@@ -1120,7 +1126,7 @@ fn act(
         ));
     }
     let mut element = root;
-    for index in &expected.native_path {
+    for index in expected_path {
         element = children(&element, "AXChildren")?
             .into_iter()
             .nth(*index as usize)
@@ -1129,7 +1135,7 @@ fn act(
     // A second direct read closes the traversal-to-action gap as far as AX allows.
     let final_node = describe(
         &element,
-        expected.native_path.clone(),
+        expected_path.to_vec(),
         expected.id.clone(),
         expected.parent.clone(),
     )?;

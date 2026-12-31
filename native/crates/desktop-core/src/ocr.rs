@@ -293,7 +293,7 @@ mod tests {
             enabled: true,
             editable: false,
             actions: vec![],
-            native_path: vec![],
+            handle: crate::NodeHandle::os_path(vec![]),
             ..Node::default()
         }]
     }
@@ -345,7 +345,7 @@ mod tests {
                 enabled: true,
                 editable: false,
                 actions: vec!["press".into()],
-                native_path: vec![0],
+                handle: crate::NodeHandle::os_path(vec![0]),
                 ..Node::default()
             },
             Node {
@@ -359,7 +359,7 @@ mod tests {
                 enabled: true,
                 editable: false,
                 actions: vec![],
-                native_path: vec![1],
+                handle: crate::NodeHandle::os_path(vec![1]),
                 ..Node::default()
             },
         ];
@@ -391,7 +391,7 @@ mod tests {
             enabled: true,
             editable: true,
             actions: vec![],
-            native_path: vec![0],
+            handle: crate::NodeHandle::os_path(vec![0]),
             password: true,
             ..Node::default()
         });
@@ -485,7 +485,7 @@ mod tests {
             enabled: true,
             editable: true,
             actions: vec![],
-            native_path: vec![0],
+            handle: crate::NodeHandle::os_path(vec![0]),
             password: true,
             ..Node::default()
         });

@@ -187,7 +187,7 @@ func bankRun(t *testing.T, mutate func(*brokerDesktop)) (RunResult, *brokerDeskt
 	}
 	var mu sync.Mutex
 	var records []Record
-	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 		Inputs: map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}},
 		OnRecord: func(r Record) error {
 			mu.Lock()
@@ -351,9 +351,9 @@ func TestPerformResolveDeclinesWhatItCannotVouchFor(t *testing.T) {
 func TestKeptCaptureAgeIsMonotonic(t *testing.T) {
 	o := observationFixture(t)
 	d := &brokerDesktop{testDesktop: &testDesktop{observation: o}}
-	opts := RunOptions{Desktop: d, Privacy: PrivacyPolicy{PID: o.Window.PID, WindowID: o.Window.ID}}
+	opts := RunOptions{Desktop: d, Privacy: PrivacyPolicy{PID: o.Surface.PID, WindowID: o.Surface.WindowID}}
 	cmd := workflow.Command{Kind: "observe", ActionID: "run:read", Step: workflow.Step{ID: "read", Kind: "extract", Target: "t", Effect: "read", OutputType: "string"}, Selector: workflow.Selector{Name: "Member ID"}}
-	r := perform(context.Background(), opts, Session{ID: "s", RunID: "run", Epoch: 1, Window: o.Window}, nil, cmd, [32]byte{}, nil)
+	r := perform(context.Background(), opts, Session{ID: "s", RunID: "run", Epoch: 1, Surface: o.Surface}, nil, cmd, [32]byte{}, nil)
 	if r.err != nil || r.retain == nil {
 		t.Fatalf("%+v", r)
 	}
@@ -413,7 +413,7 @@ func TestRunnerNeverReadsTheFrameTakenRightAfterARecoveryClick(t *testing.T) {
 		}
 		return out
 	}
-	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window}}
+	opts := RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface}}
 	ctx := safetyContext(t)
 	run, err := StartRun(ctx, opts)
 	if err != nil {
@@ -453,7 +453,7 @@ func (d *semanticBrokerDesktop) ObserveMode(ctx context.Context, s Session, mode
 	}
 	if mode == ObservationModeSemantic {
 		o.Mode = ObservationModeSemantic
-		o.Screenshot = Screenshot{}
+		o.Screenshot = nil
 	} else {
 		o.Mode = ObservationModeBracketed
 	}
@@ -477,7 +477,7 @@ func TestSemanticObserveModeAndBracketedGuards(t *testing.T) {
 	}
 	// Approval refuses semantic observation for visual selector.
 	var wr workResult
-	semRaw := Observation{ID: "sem-1", Epoch: 1, Mode: ObservationModeSemantic, Complete: true, Window: Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}}}
+	semRaw := Observation{ID: "sem-1", Epoch: 1, Mode: ObservationModeSemantic, Complete: true, Surface: OSWindowSurface(Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}})}
 	if _, err := wr.approval(semRaw, PrivacyPolicy{PID: 1, WindowID: 2}, visualSel); err == nil {
 		t.Fatal("visual selector approval accepted semantic observation")
 	}
@@ -514,7 +514,7 @@ func TestSemanticObserveModeAndBracketedGuards(t *testing.T) {
 	opts := RunOptions{
 		Program: p,
 		Desktop: d,
-		Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 		Inputs:  map[string]workflow.Value{"member_id": {Type: "string", Text: "M-1001"}},
 	}
 	ctx := safetyContext(t)

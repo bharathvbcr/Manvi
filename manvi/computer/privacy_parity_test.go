@@ -25,13 +25,13 @@ import (
 // measures against. Do not "improve" them.
 
 func oracleSanitize(raw Observation, policy PrivacyPolicy) (Observation, []image.Rectangle, error) {
-	if policy.PID == 0 || policy.WindowID == 0 || raw.Window.PID != policy.PID || raw.Window.ID != policy.WindowID {
-		return Observation{}, nil, errors.New("capture is outside approved window")
+	if policy.PID == 0 || policy.WindowID == 0 || raw.Surface.Kind != SurfaceOSWindow || raw.Surface.PID != policy.PID || raw.Surface.WindowID != policy.WindowID {
+		return Observation{}, nil, errors.New("capture is outside approved surface")
 	}
 	if !raw.Complete || len(raw.Nodes) > 2000 {
 		return Observation{}, nil, errors.New("incomplete accessibility evidence cannot establish capture privacy")
 	}
-	if raw.Screenshot.MIMEType != "image/png" || len(raw.Screenshot.Base64) > 16<<20 {
+	if raw.Screenshot == nil || raw.Screenshot.MIMEType != "image/png" || len(raw.Screenshot.Base64) > 16<<20 {
 		return Observation{}, nil, errors.New("unsupported or oversized screenshot")
 	}
 	b, err := base64.StdEncoding.DecodeString(raw.Screenshot.Base64)
@@ -45,8 +45,8 @@ func oracleSanitize(raw Observation, policy PrivacyPolicy) (Observation, []image
 	if config.Width < 1 || config.Height < 1 || int64(config.Width)*int64(config.Height) > 8_000_000 || int64(config.Width) != int64(raw.Screenshot.Width) || int64(config.Height) != int64(raw.Screenshot.Height) {
 		return Observation{}, nil, errors.New("screenshot dimensions are invalid")
 	}
-	w := raw.Window.Bounds
-	if !finite(w.X) || !finite(w.Y) || !finite(w.Width) || !finite(w.Height) || w.Width <= 0 || w.Height <= 0 {
+	w, ok := raw.Surface.EffectiveBounds()
+	if !ok || !finite(w.X) || !finite(w.Y) || !finite(w.Width) || !finite(w.Height) || w.Width <= 0 || w.Height <= 0 {
 		return Observation{}, nil, errors.New("capture geometry is unavailable")
 	}
 	decoded, err := png.Decode(bytes.NewReader(b))
@@ -57,12 +57,13 @@ func oracleSanitize(raw Observation, policy PrivacyPolicy) (Observation, []image
 	draw.Draw(masked, masked.Bounds(), decoded, decoded.Bounds().Min, draw.Src)
 	var masks []image.Rectangle
 	out := raw
+	out.Surface = raw.Surface.Clone()
 	out.Nodes = make([]Node, len(raw.Nodes))
-	out.Window.Title = policy.Scrub(out.Window.Title)
+	out.Surface.Title = policy.Scrub(out.Surface.Title)
 	for i, node := range raw.Nodes {
 		n := node
 		n.Actions = append([]string(nil), node.Actions...)
-		n.NativePath = append([]uint32(nil), node.NativePath...)
+		n.Handle = node.Handle.Clone()
 		if node.Identifier != nil {
 			s := policy.Scrub(*node.Identifier)
 			n.Identifier = &s
@@ -98,13 +99,15 @@ func oracleSanitize(raw Observation, policy PrivacyPolicy) (Observation, []image
 	if err := png.Encode(&result, masked); err != nil {
 		return Observation{}, nil, err
 	}
-	out.Screenshot.Base64 = base64.StdEncoding.EncodeToString(result.Bytes())
+	shot := *raw.Screenshot
+	shot.Base64 = base64.StdEncoding.EncodeToString(result.Bytes())
+	out.Screenshot = &shot
 	return out, masks, nil
 }
 
 func oracleFrameFingerprint(o Observation) ([32]byte, error) {
 	semantic := semanticFingerprint(o)
-	if o.Screenshot.MIMEType != "image/png" || len(o.Screenshot.Base64) > 16<<20 {
+	if o.Screenshot == nil || o.Screenshot.MIMEType != "image/png" || len(o.Screenshot.Base64) > 16<<20 {
 		return [32]byte{}, errors.New("unsupported or oversized frame")
 	}
 	raw, err := base64.StdEncoding.DecodeString(o.Screenshot.Base64)
@@ -124,10 +127,12 @@ func oracleFrameFingerprint(o Observation) ([32]byte, error) {
 	h := sha256.New()
 	h.Write(semantic[:])
 	h.Write(rgba.Pix)
+	bounds, _ := o.Surface.EffectiveBounds()
+	scale, _ := o.Surface.EffectiveScale()
 	geometry, err := json.Marshal(struct {
 		Bounds Bounds
 		Scale  float64
-	}{o.Window.Bounds, o.Window.Scale})
+	}{bounds, scale})
 	if err != nil {
 		return [32]byte{}, err
 	}
@@ -260,9 +265,9 @@ func patterned(w, h int, kind string) image.Image {
 func parityObservation(t testing.TB, w, h int, kind string, nodes []Node) Observation {
 	t.Helper()
 	return Observation{ID: "o", Epoch: 1, Complete: true,
-		Window:     Window{PID: 1, ID: 2, Title: "Bank - synthetic-secret", Bounds: Bounds{0, 0, float64(w), float64(h)}, Scale: 1},
+		Surface:    OSWindowSurface(Window{PID: 1, ID: 2, Title: "Bank - synthetic-secret", Bounds: Bounds{0, 0, float64(w), float64(h)}, Scale: 1}),
 		Nodes:      nodes,
-		Screenshot: Screenshot{MIMEType: "image/png", Base64: encodePNG(t, patterned(w, h, kind)), Width: dim32(w), Height: dim32(h)}}
+		Screenshot: &Screenshot{MIMEType: "image/png", Base64: encodePNG(t, patterned(w, h, kind)), Width: dim32(w), Height: dim32(h)}}
 }
 
 func sensitiveNode(id, name string, x, y, w, h float64) Node {
@@ -340,13 +345,13 @@ func TestCaptureRefusesWhatTheOracleRefuses(t *testing.T) {
 	policy := PrivacyPolicy{PID: 1, WindowID: 2}
 	good := parityObservation(t, 40, 30, "rgba", nil)
 	cases := map[string]func(*Observation){
-		"wrong pid":        func(o *Observation) { o.Window.PID = 9 },
+		"wrong pid":        func(o *Observation) { o.Surface.PID = 9 },
 		"incomplete":       func(o *Observation) { o.Complete = false },
 		"wrong mime":       func(o *Observation) { o.Screenshot.MIMEType = "image/jpeg" },
 		"bad base64":       func(o *Observation) { o.Screenshot.Base64 = "!!!" },
 		"not a png":        func(o *Observation) { o.Screenshot.Base64 = base64.StdEncoding.EncodeToString([]byte("nope")) },
 		"width lies":       func(o *Observation) { o.Screenshot.Width++ },
-		"no geometry":      func(o *Observation) { o.Window.Bounds = Bounds{} },
+		"no geometry":      func(o *Observation) { o.Surface.Bounds = &Bounds{} },
 		"truncated pixels": func(o *Observation) { o.Screenshot.Base64 = o.Screenshot.Base64[:len(o.Screenshot.Base64)/2] },
 	}
 	for name, mutate := range cases {

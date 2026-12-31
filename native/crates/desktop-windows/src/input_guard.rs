@@ -41,8 +41,8 @@ pub(crate) fn check(expected: &InputStamp) -> Result<()> {
 mod tests {
     use super::compare;
     use desktop_core::{
-        Bounds, CaptureSource, Delivery, InputStamp, Node, OBSERVE_SETTLE_MS, Result, Screenshot,
-        SettlePolicy, TreeRead, Window, observe_bracketed, settle_attach,
+        Bounds, CaptureSource, Delivery, InputStamp, Node, NodeHandle, OBSERVE_SETTLE_MS, Result,
+        Screenshot, SettlePolicy, TreeRead, Window, observe_bracketed, settle_attach,
     };
     use std::collections::VecDeque;
 
@@ -157,7 +157,7 @@ mod tests {
                 enabled: true,
                 editable: false,
                 actions: vec!["press".into()],
-                native_path: vec![i as u32],
+                handle: NodeHandle::os_path(vec![i as u32]),
                 ..Node::default()
             })
             .collect();

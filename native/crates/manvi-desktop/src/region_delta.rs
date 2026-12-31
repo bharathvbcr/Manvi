@@ -285,8 +285,11 @@ impl RegionDelta {
     /// Applies `RegionDelta` to a full `Observation` captured by a platform helper,
     /// returning the wire `Observation` to send to a `screen.delta`-enabled client.
     pub fn encode_observation(&mut self, full: &Observation, now_ms: u64) -> Result<Observation> {
+        let mut shot = full.screenshot.clone().ok_or_else(|| {
+            DesktopError::new("screenshot_required", "There is no frame to compare")
+        })?;
         let raw_png = STANDARD
-            .decode(&full.screenshot.base64)
+            .decode(&shot.base64)
             .map_err(|e| DesktopError::new("invalid_image", e.to_string()))?;
         let decoded = image::load_from_memory(&raw_png)
             .map_err(|e| DesktopError::new("invalid_image", e.to_string()))?;
@@ -297,8 +300,8 @@ impl RegionDelta {
 
         let decision = self.diff_rgb(width, height, rgb.as_raw(), now_ms)?;
         let mut wire = full.clone();
-        wire.screenshot.width = width;
-        wire.screenshot.height = height;
+        shot.width = width;
+        shot.height = height;
 
         match decision {
             DeltaDecision::Keyframe {
@@ -306,20 +309,20 @@ impl RegionDelta {
                 height,
                 verified_t,
             } => {
-                wire.screenshot.delta_rect = None;
+                shot.delta_rect = None;
                 wire.changed_rect = Some(vec![0, 0, width, height]);
                 wire.verified_t = Some(verified_t);
                 wire.heartbeat = false;
             }
             DeltaDecision::Heartbeat { verified_t, .. } => {
-                wire.screenshot.delta_rect = None;
+                shot.delta_rect = None;
                 wire.changed_rect = Some(Vec::new());
                 wire.verified_t = Some(verified_t);
                 wire.heartbeat = true;
             }
             DeltaDecision::Unchanged { verified_t } => {
-                wire.screenshot.base64.clear();
-                wire.screenshot.delta_rect = None;
+                shot.base64.clear();
+                shot.delta_rect = None;
                 wire.changed_rect = Some(Vec::new());
                 wire.verified_t = Some(verified_t);
                 wire.heartbeat = false;
@@ -331,13 +334,14 @@ impl RegionDelta {
                 cropped
                     .write_to(&mut encoded, ImageFormat::Png)
                     .map_err(|e| DesktopError::new("image_encoding", e.to_string()))?;
-                wire.screenshot.base64 = STANDARD.encode(encoded.into_inner());
-                wire.screenshot.delta_rect = Some(rect);
+                shot.base64 = STANDARD.encode(encoded.into_inner());
+                shot.delta_rect = Some(rect);
                 wire.changed_rect = Some(rect.to_vec());
                 wire.verified_t = Some(verified_t);
                 wire.heartbeat = false;
             }
         }
+        wire.screenshot = Some(shot);
         self.sent_as = Some(full.observation_id.clone());
         Ok(wire)
     }
@@ -590,24 +594,27 @@ mod tests {
             observation_id: "o1".into(),
             ..Observation::default()
         };
-        observed.screenshot.base64 = STANDARD.encode(png);
+        observed.screenshot = Some(desktop_core::Screenshot {
+            base64: STANDARD.encode(png),
+            ..desktop_core::Screenshot::default()
+        });
         let mut delta = RegionDelta::new();
         delta.expect_baseline(None);
         let first = delta.encode_observation(&observed, 100).unwrap();
-        assert!(!first.screenshot.base64.is_empty());
+        assert!(first.pixels().is_some());
 
         // The client applied o1: nothing changed, nothing is sent.
         observed.observation_id = "o2".into();
         delta.expect_baseline(Some("o1"));
         let same = delta.encode_observation(&observed, 200).unwrap();
-        assert!(same.screenshot.base64.is_empty());
+        assert!(same.pixels().is_none());
 
         // The client never saw o2, or holds nothing at all.
         for base in [Some("o1"), None] {
             delta.expect_baseline(base);
             let full = delta.encode_observation(&observed, 300).unwrap();
             assert_eq!(full.changed_rect, Some(vec![0, 0, 100, 100]));
-            assert!(!full.screenshot.base64.is_empty());
+            assert!(full.pixels().is_some());
         }
     }
 }

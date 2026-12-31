@@ -493,7 +493,7 @@ mod tests {
             enabled: true,
             editable: true,
             actions: vec![],
-            native_path: vec![0],
+            handle: crate::NodeHandle::os_path(vec![0]),
             ..Node::default()
         }];
 

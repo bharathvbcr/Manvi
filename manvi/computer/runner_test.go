@@ -107,7 +107,7 @@ func runFixture(t *testing.T, change bool) (RunOptions, *testDesktop) {
 		t.Fatal(err)
 	}
 	d := &testDesktop{observation: o}
-	return RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window}}, d
+	return RunOptions{Program: p, Desktop: d, Session: Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface}}, d
 }
 
 func TestRunnerCompletesWithFreshObservationAndNoModel(t *testing.T) {

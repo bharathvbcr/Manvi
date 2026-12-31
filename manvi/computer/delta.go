@@ -104,7 +104,7 @@ func (c *Client) LatestObservation(sessionID string) (Observation, bool) {
 	if !ok || len(st.ring) == 0 {
 		return Observation{}, false
 	}
-	return st.ring[len(st.ring)-1], true
+	return ownedObservation(st.ring[len(st.ring)-1]), true
 }
 
 // ObservationRing returns a snapshot copy of the bounded observation ring for
@@ -117,11 +117,14 @@ func (c *Client) ObservationRing(sessionID string) []Observation {
 		return nil
 	}
 	out := make([]Observation, len(st.ring))
-	copy(out, st.ring)
+	for i, o := range st.ring {
+		out[i] = ownedObservation(o)
+	}
 	return out
 }
 
 func pushRing(st *sessionDeltaState, o Observation) {
+	o = ownedObservation(o)
 	if len(st.ring) >= observationRingCapacity {
 		copy(st.ring, st.ring[1:])
 		st.ring[len(st.ring)-1] = o
@@ -135,6 +138,13 @@ func pushRing(st *sessionDeltaState, o Observation) {
 // computer.Sanitize, and updates the per-session baseline and observation ring.
 func (c *Client) reconstructObservation(s Session, o *Observation) error {
 	if o == nil {
+		return nil
+	}
+	if o.Screenshot == nil {
+		if o.ChangedRect != nil {
+			return errors.New("screen delta observation carries no screenshot")
+		}
+		// Nothing was captured; the frame held stays the baseline.
 		return nil
 	}
 	c.deltaMu.Lock()

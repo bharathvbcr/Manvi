@@ -196,8 +196,8 @@ func TestRunGuideRendersPrivacyMaskedOverlayAndClearsOnExit(t *testing.T) {
 		Program: prog,
 		Inputs:  map[string]workflow.Value{"pin": {Type: "string", Text: secretPIN}},
 		Desktop: d,
-		Session: Session{ID: "session-guide", RunID: "run-guide", Epoch: 1, Window: o.Window, Mode: ModeGuide},
-		Privacy: PrivacyPolicy{PID: o.Window.PID, WindowID: o.Window.ID, Watched: []string{"TOPSECRET"}},
+		Session: Session{ID: "session-guide", RunID: "run-guide", Epoch: 1, Surface: o.Surface, Mode: ModeGuide},
+		Privacy: PrivacyPolicy{PID: o.Surface.PID, WindowID: o.Surface.WindowID, Watched: []string{"TOPSECRET"}},
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

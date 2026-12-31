@@ -236,9 +236,9 @@ mod live_windows {
         let obs: Observation =
             serde_json::from_value(execute(obs_req).expect("full observe on fixture window"))
                 .expect("decode Observation");
-        assert_eq!(obs.screenshot.mime_type, "image/png");
-        assert!(!obs.screenshot.base64.is_empty());
-        assert!(obs.screenshot.width > 0 && obs.screenshot.height > 0);
+        let shot = obs.pixels().expect("a bracketed observation has pixels");
+        assert_eq!(shot.mime_type, "image/png");
+        assert!(shot.width > 0 && shot.height > 0);
         assert!(!obs.nodes.is_empty());
         for node in &obs.nodes {
             assert_ne!(
@@ -252,17 +252,17 @@ mod live_windows {
         //    and skip the 150ms settle sleep + duplicate PNG capture.
         let fp = state_fingerprint(&obs.nodes).expect("fingerprint");
         let mut delta_req = base_request("observe");
-        delta_req.window = Some(obs.window.clone());
+        delta_req.window = Some(obs.os_window().expect("window"));
         delta_req.previous = Some(PreviousObservation {
             observation_id: "obs_qualify_1".into(),
             state: fp.clone(),
-            window: obs.window.clone(),
+            window: obs.os_window().expect("window"),
         });
         let started = Instant::now();
         let delta_val = execute(delta_req).expect("delta observe on unchanged fixture");
         let delta: Observation = serde_json::from_value(delta_val).expect("decode delta");
         assert!(delta.unchanged);
-        assert!(delta.screenshot.base64.is_empty());
+        assert!(delta.screenshot.is_none());
         assert_eq!(
             delta.delta_from_observation_id.as_deref(),
             Some("obs_qualify_1")
@@ -281,7 +281,7 @@ mod live_windows {
             .cloned()
         {
             let mut act_req = base_request("act");
-            act_req.window = Some(obs.window.clone());
+            act_req.window = Some(obs.os_window().expect("window"));
             act_req.action = Some(Action {
                 action_id: "qualify-set-value".into(),
                 observation_id: "obs_qualify_1".into(),
@@ -314,7 +314,7 @@ mod live_windows {
 
             // Re-observe to confirm the text field updated.
             let mut verify_req = base_request("observe");
-            verify_req.window = Some(obs.window);
+            verify_req.window = Some(obs.os_window().expect("window"));
             let after: Observation =
                 serde_json::from_value(execute(verify_req).expect("re-observe after SetValue"))
                     .expect("decode post-act Observation");

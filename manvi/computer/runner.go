@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -146,8 +147,18 @@ func StartRun(ctx context.Context, opts RunOptions) (*Run, error) {
 	}
 	opts.Inputs = inputCopy
 	opts.Privacy = EffectivePolicy(opts.Program, opts.Privacy, opts.Inputs)
-	opts.Privacy.PID = opts.Session.Window.PID
-	opts.Privacy.WindowID = opts.Session.Window.ID
+	surface := opts.Session.EffectiveSurface()
+	if surface.ValidIdentity() {
+		s := surface.Clone()
+		opts.Privacy.Surface = &s
+		if w, ok := s.OSWindow(); ok {
+			opts.Privacy.PID = w.PID
+			opts.Privacy.WindowID = w.ID
+		}
+	} else {
+		opts.Privacy.PID = opts.Session.Window.PID
+		opts.Privacy.WindowID = opts.Session.Window.ID
+	}
 	r := &Run{control: make(chan Control, 16), done: make(chan struct{}), state: initial, controller: ControllerAutomation}
 	go r.execute(ctx, opts, initial)
 	return r, nil
@@ -301,11 +312,24 @@ func (r *Run) Wait(ctx context.Context) (RunResult, error) {
 func (r *Run) Done() <-chan struct{}             { return r.done }
 func ownedState(s workflow.State) workflow.State { return s.Clone() }
 func ownedObservation(o Observation) Observation {
+	o.Surface = o.Surface.Clone()
+	if o.Screenshot != nil {
+		sc := *o.Screenshot
+		if sc.DeltaRect != nil {
+			rect := *sc.DeltaRect
+			sc.DeltaRect = &rect
+		}
+		o.Screenshot = &sc
+	}
+	if o.ChangedRect != nil {
+		rect := slices.Clone(*o.ChangedRect)
+		o.ChangedRect = &rect
+	}
 	nodes := make([]Node, len(o.Nodes))
 	for i, n := range o.Nodes {
 		nodes[i] = n
 		nodes[i].Actions = append([]string(nil), n.Actions...)
-		nodes[i].NativePath = append([]uint32(nil), n.NativePath...)
+		nodes[i].Handle = n.Handle.Clone()
 		if n.Value != nil {
 			v := *n.Value
 			nodes[i].Value = &v
@@ -1576,8 +1600,8 @@ func resolveGuideTarget(ctx context.Context, opts RunOptions, session Session, c
 		if target.Node.Bounds != nil && target.Node.Bounds.Width > 0 && target.Node.Bounds.Height > 0 {
 			return *target.Node.Bounds, target.Node.Name, nil
 		}
-		if raw.Window.Bounds.Width > 0 && raw.Window.Bounds.Height > 0 {
-			return raw.Window.Bounds, target.Node.Name, nil
+		if window, ok := raw.Surface.EffectiveBounds(); ok && window.Width > 0 && window.Height > 0 {
+			return window, target.Node.Name, nil
 		}
 	}
 	return Bounds{}, "", errors.New("guide overlay target has no valid bounds")

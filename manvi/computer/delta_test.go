@@ -158,8 +158,8 @@ func TestObserveReconstructsRegionDeltaAndUnchangedFrames(t *testing.T) {
 			rect := []uint32{0, 0, 32, 32}
 			obs = Observation{
 				ID: "obs-1", Epoch: 1, CapturedAtMillis: 1000, TreeAtMillis: 1000,
-				Window: win, Complete: true,
-				Screenshot:       Screenshot{MIMEType: "image/png", Base64: keyframeB64, Width: 32, Height: 32},
+				Surface: OSWindowSurface(win), Complete: true,
+				Screenshot:       &Screenshot{MIMEType: "image/png", Base64: keyframeB64, Width: 32, Height: 32},
 				ChangedRect:      &rect,
 				VerifiedAtMillis: 1000,
 			}
@@ -168,8 +168,8 @@ func TestObserveReconstructsRegionDeltaAndUnchangedFrames(t *testing.T) {
 			delta := [4]uint32{4, 6, 8, 8}
 			obs = Observation{
 				ID: "obs-2", Epoch: 1, CapturedAtMillis: 1200, TreeAtMillis: 1200,
-				Window: win, Complete: true,
-				Screenshot:       Screenshot{MIMEType: "image/png", Base64: patchB64, Width: 32, Height: 32, DeltaRect: &delta},
+				Surface: OSWindowSurface(win), Complete: true,
+				Screenshot:       &Screenshot{MIMEType: "image/png", Base64: patchB64, Width: 32, Height: 32, DeltaRect: &delta},
 				ChangedRect:      &rect,
 				VerifiedAtMillis: 1200,
 			}
@@ -177,8 +177,8 @@ func TestObserveReconstructsRegionDeltaAndUnchangedFrames(t *testing.T) {
 			empty := []uint32{}
 			obs = Observation{
 				ID: "obs-3", Epoch: 1, CapturedAtMillis: 1500, TreeAtMillis: 1500,
-				Window: win, Complete: true,
-				Screenshot:       Screenshot{MIMEType: "image/png", Base64: "", Width: 32, Height: 32},
+				Surface: OSWindowSurface(win), Complete: true,
+				Screenshot:       &Screenshot{MIMEType: "image/png", Base64: "", Width: 32, Height: 32},
 				ChangedRect:      &empty,
 				VerifiedAtMillis: 1500,
 			}
@@ -255,8 +255,8 @@ func TestObserveRejectsOutOfBoundsDeltaRectAndMissingBaseline(t *testing.T) {
 		delta := [4]uint32{0, 0, 8, 8}
 		c := scriptedBrokerClient(t, func(req request) response {
 			obs := Observation{
-				ID: "obs-1", Epoch: 1, Window: win, Complete: true,
-				Screenshot: Screenshot{MIMEType: "image/png", Base64: patchB64, Width: 32, Height: 32, DeltaRect: &delta},
+				ID: "obs-1", Epoch: 1, Surface: OSWindowSurface(win), Complete: true,
+				Screenshot: &Screenshot{MIMEType: "image/png", Base64: patchB64, Width: 32, Height: 32, DeltaRect: &delta},
 			}
 			raw, _ := json.Marshal(obs)
 			return response{OK: true, Result: raw}
@@ -272,16 +272,16 @@ func TestObserveRejectsOutOfBoundsDeltaRectAndMissingBaseline(t *testing.T) {
 			step++
 			if step == 1 {
 				obs := Observation{
-					ID: "obs-1", Epoch: 1, Window: win, Complete: true,
-					Screenshot: Screenshot{MIMEType: "image/png", Base64: keyframeB64, Width: 32, Height: 32},
+					ID: "obs-1", Epoch: 1, Surface: OSWindowSurface(win), Complete: true,
+					Screenshot: &Screenshot{MIMEType: "image/png", Base64: keyframeB64, Width: 32, Height: 32},
 				}
 				raw, _ := json.Marshal(obs)
 				return response{OK: true, Result: raw}
 			}
 			oob := [4]uint32{28, 28, 8, 8} // 28+8 = 36 > 32
 			obs := Observation{
-				ID: "obs-2", Epoch: 1, Window: win, Complete: true,
-				Screenshot: Screenshot{MIMEType: "image/png", Base64: patchB64, Width: 32, Height: 32, DeltaRect: &oob},
+				ID: "obs-2", Epoch: 1, Surface: OSWindowSurface(win), Complete: true,
+				Screenshot: &Screenshot{MIMEType: "image/png", Base64: patchB64, Width: 32, Height: 32, DeltaRect: &oob},
 			}
 			raw, _ := json.Marshal(obs)
 			return response{OK: true, Result: raw}
@@ -306,16 +306,17 @@ func TestObserveNamesTheFrameItHolds(t *testing.T) {
 		}
 		_ = json.Unmarshal(req.Payload, &p)
 		bases = append(bases, p.DeltaBase)
-		obs := Observation{ID: fmt.Sprintf("obs-%d", len(bases)), Epoch: 1, Window: win, Complete: true}
+		obs := Observation{ID: fmt.Sprintf("obs-%d", len(bases)), Epoch: 1, Surface: OSWindowSurface(win), Complete: true}
 		switch len(bases) {
 		case 2:
 			// Refused by the client, so it must keep naming obs-1.
-			obs.Screenshot = Screenshot{MIMEType: "image/png", Base64: key, Width: 32, Height: 32, DeltaRect: &[4]uint32{30, 30, 8, 8}}
+			obs.Screenshot = &Screenshot{MIMEType: "image/png", Base64: key, Width: 32, Height: 32, DeltaRect: &[4]uint32{30, 30, 8, 8}}
 		case 3:
 			empty := []uint32{}
 			obs.ChangedRect = &empty
+			obs.Screenshot = &Screenshot{MIMEType: "image/png", Width: 32, Height: 32}
 		default:
-			obs.Screenshot = Screenshot{MIMEType: "image/png", Base64: key, Width: 32, Height: 32}
+			obs.Screenshot = &Screenshot{MIMEType: "image/png", Base64: key, Width: 32, Height: 32}
 		}
 		raw, _ := json.Marshal(obs)
 		return response{OK: true, Result: raw}
@@ -338,7 +339,7 @@ func TestPauseDropsHeldFrames(t *testing.T) {
 		if req.Op == "pause" {
 			return response{OK: true, Result: json.RawMessage(`{"epoch":2}`)}
 		}
-		raw, _ := json.Marshal(Observation{ID: "obs-1", Epoch: 1, Window: win, Screenshot: Screenshot{MIMEType: "image/png", Base64: key, Width: 8, Height: 8}})
+		raw, _ := json.Marshal(Observation{ID: "obs-1", Epoch: 1, Surface: OSWindowSurface(win), Screenshot: &Screenshot{MIMEType: "image/png", Base64: key, Width: 8, Height: 8}})
 		return response{OK: true, Result: raw}
 	})
 	if _, err := c.Observe(context.Background(), s); err != nil {

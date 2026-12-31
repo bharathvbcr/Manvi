@@ -8,8 +8,8 @@ use desktop_core::{
     Action, Attach, Bounds, Delivery, DesktopError, Effect, InputStamp, MAX_REQUEST_BYTES,
     MAX_RESPONSE_BYTES, MAX_WORKER_REQUEST_BYTES, OCR_TEXT_SOURCE, Observation, ObservationMode,
     Overlay, PreviousObservation, Receipt, Request, ResolvedTarget, Response, Result,
-    SandboxManifest, Selector, SessionMode, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    now_ms, resolve, resolve_script_invocation, resolve_visual, state_fingerprint,
+    SandboxManifest, Selector, SessionMode, Surface, VisualAnchor, VisualMatch, Window,
+    WorkerRequest, now_ms, resolve, resolve_script_invocation, resolve_visual, state_fingerprint,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -916,21 +916,22 @@ fn dispatch(
                         "Visual anchors require resolve_target",
                     ));
                 }
-                if observed.screenshot.base64.is_empty() {
-                    return Err(error(
-                        "visual_capture_required",
-                        "Visual anchors require a bracketed observation with a screenshot",
-                    ));
-                }
                 if session.visual_targets.len() >= 64 {
                     return Err(error(
                         "target_limit",
                         "Visual target cache is full; observe again",
                     ));
                 }
+                let window = observed.os_window()?;
+                let capture = observed.pixels().cloned().ok_or_else(|| {
+                    error(
+                        "visual_capture_required",
+                        "Visual anchors require a bracketed observation with a screenshot",
+                    )
+                })?;
                 let mut worker = make_worker("resolve_target");
-                worker.window = Some(observed.window.clone());
-                worker.capture = Some(observed.screenshot.clone());
+                worker.window = Some(window);
+                worker.capture = Some(capture);
                 worker.observation_id = Some(payload.observation_id);
                 worker.visual_anchor = Some(anchor);
                 pending.insert(
@@ -1118,8 +1119,13 @@ fn dispatch(
                         ));
                     }
                     let (visual, anchor) = click_target(
-                        &observed.window,
-                        &observed.screenshot,
+                        &observed.os_window()?,
+                        observed.pixels().ok_or_else(|| {
+                            error(
+                                "visual_capture_required",
+                                "Recognized text has no pixels to click on",
+                            )
+                        })?,
                         &node,
                         &observed.observation_id,
                     )?;
@@ -1238,7 +1244,7 @@ fn previous_observation(session: &Session) -> Result<Option<PreviousObservation>
         return Ok(None);
     };
     if !observed.complete
-        || observed.screenshot.base64.is_empty()
+        || observed.pixels().is_none()
         || now_ms().saturating_sub(observed.captured_at_ms) > OBSERVATION_TTL_MS / 2
     {
         return Ok(None);
@@ -1246,7 +1252,7 @@ fn previous_observation(session: &Session) -> Result<Option<PreviousObservation>
     Ok(Some(PreviousObservation {
         observation_id: observed.observation_id.clone(),
         state: state_fingerprint(&accessibility_nodes(&observed.nodes))?,
-        window: observed.window.clone(),
+        window: observed.os_window()?,
     }))
 }
 
@@ -1297,7 +1303,9 @@ fn cache_observation(session: &mut Session, mut observed: Observation) -> Result
     // after our own actions so intervening hardware input cannot be forgotten by
     // merely requesting another observation.
     session.input_stamp = observed.input_stamp.take();
-    session.window = observed.window.clone();
+    if let Some(window) = observed.surface.os_window() {
+        session.window = window;
+    }
     session.approvals.clear();
     session.visual_targets.clear();
     // Without pixels there is nothing to encode, and the frame the client holds
@@ -1411,7 +1419,8 @@ fn completed(
                     overlay: None,
                 },
             );
-            let mut reply = json!({"session_id":id,"epoch":1,"window":window,"mode":attach.mode});
+            let surface = Surface::from(window.clone());
+            let mut reply = json!({"session_id":id,"epoch":1,"surface":surface,"window":window,"mode":attach.mode});
             if screen_delta {
                 reply["capabilities"] = json!([CAPABILITY_SCREEN_DELTA]);
             }
@@ -1430,7 +1439,8 @@ fn completed(
             if request.op == "focus" {
                 let window: Window = decode(value)?;
                 session.window = window.clone();
-                return Ok(json!({"window": window, "epoch": session.epoch}));
+                let surface = Surface::from(window.clone());
+                return Ok(json!({"surface": surface, "window": window, "epoch": session.epoch}));
             }
             if request.op == "resolve_target" {
                 let target: ResolvedTarget = decode(value.clone())?;
@@ -1696,6 +1706,7 @@ fn serve() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use desktop_core::NodeHandle;
     // The lease deliberately crosses exec. Serialize fixture spawns so another
     // concurrent test cannot inherit a lease whose ownership it is not testing.
     use crate::platform::CHILD_FIXTURE_LOCK;
@@ -1777,7 +1788,7 @@ mod tests {
             enabled: true,
             editable: true,
             actions: vec!["set_value".into()],
-            native_path: vec![],
+            handle: NodeHandle::os_path(vec![]),
             ..desktop_core::Node::default()
         };
         let observation = Observation {
@@ -1785,15 +1796,15 @@ mod tests {
             epoch: 1,
             captured_at_ms: now_ms(),
             tree_at_ms: now_ms(),
-            window: window.clone(),
+            surface: Surface::from(window.clone()),
             nodes: vec![node],
-            screenshot: desktop_core::Screenshot {
+            screenshot: Some(desktop_core::Screenshot {
                 mime_type: "image/png".into(),
                 base64: String::new(),
                 width: 100,
                 height: 100,
                 delta_rect: None,
-            },
+            }),
             complete: true,
             pointer_motion: false,
             input_stamp: None,
@@ -2626,9 +2637,10 @@ mod tests {
 
         let base_png = test_png_base64(64, 64, [20, 30, 40], None);
         let mut obs = session.observation.clone().unwrap();
-        obs.screenshot.width = 64;
-        obs.screenshot.height = 64;
-        obs.screenshot.base64 = base_png.clone();
+        let shot = obs.screenshot.as_mut().unwrap();
+        shot.width = 64;
+        shot.height = 64;
+        shot.base64 = base_png.clone();
         obs.captured_at_ms = 1_000;
 
         // 1. Keyframe
@@ -2637,8 +2649,7 @@ mod tests {
         assert_eq!(wire1.changed_rect, Some(vec![0, 0, 64, 64]));
         assert_eq!(wire1.verified_t, Some(1_000));
         assert!(!wire1.heartbeat);
-        assert!(wire1.screenshot.delta_rect.is_none());
-        assert!(!wire1.screenshot.base64.is_empty());
+        assert!(wire1.pixels().unwrap().delta_rect.is_none());
 
         // 2. Unchanged -> empty base64 on wire, full screenshot retained in broker memory.
         obs.captured_at_ms = 1_400;
@@ -2647,19 +2658,11 @@ mod tests {
         assert_eq!(wire2.changed_rect, Some(vec![]));
         assert_eq!(wire2.verified_t, Some(1_400));
         assert!(!wire2.heartbeat);
-        assert!(wire2.screenshot.base64.is_empty());
-        assert!(
-            !session
-                .observation
-                .as_ref()
-                .unwrap()
-                .screenshot
-                .base64
-                .is_empty()
-        );
+        assert!(wire2.pixels().is_none());
+        assert!(session.observation.as_ref().unwrap().pixels().is_some());
 
         // 3. Small region change -> cropped payload with delta_rect.
-        obs.screenshot.base64 = test_png_base64(
+        obs.screenshot.as_mut().unwrap().base64 = test_png_base64(
             64,
             64,
             [20, 30, 40],
@@ -2669,20 +2672,18 @@ mod tests {
         let wire3: Observation =
             serde_json::from_value(cache_observation(session, obs.clone()).unwrap()).unwrap();
         assert_eq!(wire3.changed_rect, Some(vec![8, 12, 10, 10]));
-        assert_eq!(wire3.screenshot.delta_rect, Some([8, 12, 10, 10]));
+        assert_eq!(wire3.pixels().unwrap().delta_rect, Some([8, 12, 10, 10]));
         assert_eq!(wire3.verified_t, Some(1_600));
         assert!(!wire3.heartbeat);
-        assert!(!wire3.screenshot.base64.is_empty());
 
         // 4. Heartbeat after 1s unchanged -> full PNG with changed_rect: [] and heartbeat: true.
         obs.captured_at_ms = 2_600;
         let wire4: Observation =
             serde_json::from_value(cache_observation(session, obs).unwrap()).unwrap();
         assert_eq!(wire4.changed_rect, Some(vec![]));
-        assert!(wire4.screenshot.delta_rect.is_none());
+        assert!(wire4.pixels().unwrap().delta_rect.is_none());
         assert_eq!(wire4.verified_t, Some(2_600));
         assert!(wire4.heartbeat);
-        assert!(!wire4.screenshot.base64.is_empty());
     }
 
     #[test]
@@ -2690,9 +2691,10 @@ mod tests {
         let (mut sessions, _) = fixture();
         let session = sessions.get_mut("session").unwrap();
         let mut obs = session.observation.clone().unwrap();
-        obs.screenshot.width = 32;
-        obs.screenshot.height = 32;
-        obs.screenshot.base64 = test_png_base64(32, 32, [50, 50, 50], None);
+        let shot = obs.screenshot.as_mut().unwrap();
+        shot.width = 32;
+        shot.height = 32;
+        shot.base64 = test_png_base64(32, 32, [50, 50, 50], None);
         let val = cache_observation(session, obs).unwrap();
         assert!(val.get("changed_rect").is_none());
         assert!(val.get("verified_t").is_none());
@@ -2755,7 +2757,7 @@ mod tests {
                         enabled: true,
                         editable: false,
                         actions: vec!["press".into()],
-                        native_path: vec![0],
+                        handle: desktop_core::NodeHandle::os_path(vec![0]),
                         ..desktop_core::Node::default()
                     };
                     // Answers "unchanged" exactly when the broker offers something
@@ -2765,10 +2767,10 @@ mod tests {
                     let obs = Observation {
                         captured_at_ms: if unchanged { 0 } else { now_ms() },
                         tree_at_ms: now_ms(),
-                        window: Window {
+                        surface: Surface::from(Window {
                             title: format!("pid:{my_pid}"),
                             ..win
-                        },
+                        }),
                         nodes: if unchanged || semantic {
                             vec![node]
                         } else {
@@ -2780,15 +2782,15 @@ mod tests {
                             vec![node, text]
                         },
                         screenshot: if unchanged || semantic {
-                            desktop_core::Screenshot::default()
+                            None
                         } else {
-                            desktop_core::Screenshot {
+                            Some(desktop_core::Screenshot {
                                 mime_type: "image/png".into(),
                                 base64: "AAAA".into(),
                                 width: 100,
                                 height: 100,
                                 delta_rect: None,
-                            }
+                            })
                         },
                         unchanged,
                         mode: req.observe_mode,
@@ -2913,7 +2915,7 @@ mod tests {
         let pid_after_observe = sessions[&session_id].worker.as_ref().unwrap().child.id();
         assert_eq!(pid_after_attach, pid_after_observe);
         let obs = sessions[&session_id].observation.as_ref().unwrap();
-        assert_eq!(obs.window.title, format!("pid:{pid_after_attach}"));
+        assert_eq!(obs.surface.title(), format!("pid:{pid_after_attach}"));
         let obs_id = obs.observation_id.clone();
 
         // 3. Act reuses the exact same worker PID.
@@ -3160,7 +3162,7 @@ mod tests {
             .observe(&session, json!({"mode": "semantic", "delta": true}))
             .clone();
         assert_eq!(seen.mode, ObservationMode::Semantic);
-        assert!(!seen.unchanged && seen.screenshot.base64.is_empty());
+        assert!(!seen.unchanged && seen.screenshot.is_none());
         // It has no pixels to answer a later delta request with.
         assert!(!rig.observe(&session, json!({"delta": true})).unchanged);
     }
@@ -3180,7 +3182,10 @@ mod tests {
         );
         assert_ne!(same.observation_id, first.observation_id);
         assert_eq!(same.nodes.len(), 2, "text read from the same pixels stays");
-        assert_eq!(same.screenshot.base64, first.screenshot.base64);
+        assert_eq!(
+            same.pixels().unwrap().base64,
+            first.pixels().unwrap().base64
+        );
         assert_eq!(
             same.captured_at_ms, first.captured_at_ms,
             "pixels that were not read again must not look fresh"
@@ -3263,7 +3268,7 @@ mod tests {
         let observed = session.observation.as_mut().unwrap();
         let mut pixels = [200u8, 200, 200, 255].repeat(100 * 100);
         pixels[(15 * 100 + 30) * 4] = 0;
-        observed.screenshot = desktop_core::encode_screenshot(100, 100, pixels).unwrap();
+        observed.screenshot = Some(desktop_core::encode_screenshot(100, 100, pixels).unwrap());
         observed.nodes.push(desktop_core::Node {
             id: "ocr-0".into(),
             role: "text".into(),
@@ -3327,7 +3332,7 @@ mod tests {
         let session = sessions.get_mut("session").unwrap();
         let obs = session.observation.as_mut().unwrap();
         obs.mode = ObservationMode::Semantic;
-        obs.screenshot = desktop_core::Screenshot::default();
+        obs.screenshot = None;
         let anchor = session.visual_targets.values().next().unwrap().1.clone();
         let req = Request {
             id: "resolve-visual".into(),

@@ -94,7 +94,7 @@ func TestSensitiveInputNodeIsMaskedWhenTheApplicationReformatsTheSecret(t *testi
 	opts := RunOptions{
 		Program: compileSensitiveEntry(t), Desktop: d,
 		Inputs:   map[string]workflow.Value{"card": {Type: "string", Text: secret}},
-		Session:  Session{ID: "session", RunID: "run", Epoch: 1, Window: o.Window},
+		Session:  Session{ID: "session", RunID: "run", Epoch: 1, Surface: o.Surface},
 		OnRecord: func(r Record) error { records = append(records, r); return nil },
 	}
 	ctx := safetyContext(t)

@@ -25,7 +25,7 @@ func observationFixture(t *testing.T) Observation {
 	}
 	value := "synthetic-member-42"
 	bounds := Bounds{10, 10, 40, 20}
-	return Observation{ID: "o", Epoch: 1, Complete: true, Window: Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}}, Nodes: []Node{{ID: "n", Role: "text_field", Name: "Member ID", Value: &value, Bounds: &bounds}}, Screenshot: Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}}
+	return Observation{ID: "o", Epoch: 1, Complete: true, Surface: OSWindowSurface(Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}}), Nodes: []Node{{ID: "n", Role: "text_field", Name: "Member ID", Value: &value, Bounds: &bounds}}, Screenshot: &Screenshot{MIMEType: "image/png", Base64: base64.StdEncoding.EncodeToString(b.Bytes()), Width: 100, Height: 80}}
 }
 func TestPrivacyMasksBeforeSerializationAndOwnsData(t *testing.T) {
 	raw := observationFixture(t)
@@ -85,9 +85,9 @@ func TestPrivacySemanticScrubsWithoutScreenshot(t *testing.T) {
 		Epoch:    1,
 		Mode:     ObservationModeSemantic,
 		Complete: true,
-		Window:   Window{PID: 1, ID: 2, Title: "Account for secret-ssn-999", Bounds: Bounds{0, 0, 100, 80}},
+		Surface:  OSWindowSurface(Window{PID: 1, ID: 2, Title: "Account for secret-ssn-999", Bounds: Bounds{0, 0, 100, 80}}),
 		Nodes: []Node{
-			{ID: "n1", Role: "text_field", Name: "Member ID secret-ssn-999", Value: &val, Identifier: &id, Bounds: nil, Actions: []string{"set_value"}, NativePath: []uint32{0, 1}},
+			{ID: "n1", Role: "text_field", Name: "Member ID secret-ssn-999", Value: &val, Identifier: &id, Bounds: nil, Actions: []string{"set_value"}, Handle: OSPathHandle(0, 1)},
 		},
 	}
 	policy := PrivacyPolicy{
@@ -100,7 +100,7 @@ func TestPrivacySemanticScrubsWithoutScreenshot(t *testing.T) {
 	if err != nil {
 		t.Fatalf("semantic sanitizeFrame failed: %v", err)
 	}
-	if safe.Mode != ObservationModeSemantic || safe.Screenshot.Base64 != "" || safe.Screenshot.MIMEType != "" {
+	if safe.Mode != ObservationModeSemantic || safe.Screenshot != nil {
 		t.Fatalf("unexpected semantic screenshot/mode: %+v", safe.Screenshot)
 	}
 	b, err := json.Marshal(safe)
@@ -130,13 +130,13 @@ func TestPrivacySemanticRejectsIncompleteAndScreenshotBytes(t *testing.T) {
 		Epoch:    1,
 		Mode:     ObservationModeSemantic,
 		Complete: false,
-		Window:   Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}},
+		Surface:  OSWindowSurface(Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}}),
 	}
 	if _, err := Sanitize(sem, policy); err == nil {
 		t.Fatal("incomplete semantic observation accepted")
 	}
 	sem.Complete = true
-	sem.Screenshot = Screenshot{MIMEType: "image/png", Base64: "AAAA", Width: 10, Height: 10}
+	sem.Screenshot = &Screenshot{MIMEType: "image/png", Base64: "AAAA", Width: 10, Height: 10}
 	if _, err := Sanitize(sem, policy); err == nil {
 		t.Fatal("semantic observation carrying screenshot bytes accepted")
 	}
@@ -146,7 +146,7 @@ func TestPrivacySemanticRejectsIncompleteAndScreenshotBytes(t *testing.T) {
 		Epoch:    1,
 		Mode:     ObservationModeBracketed,
 		Complete: true,
-		Window:   Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}},
+		Surface:  OSWindowSurface(Window{PID: 1, ID: 2, Bounds: Bounds{0, 0, 100, 80}}),
 	}
 	if _, err := Sanitize(bracketed, policy); err == nil {
 		t.Fatal("bracketed observation without PNG screenshot accepted")

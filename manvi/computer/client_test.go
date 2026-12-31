@@ -133,7 +133,7 @@ func TestObserveModeWireFramingAndFailClosedCheck(t *testing.T) {
 				Epoch:    1,
 				Mode:     mode,
 				Complete: true,
-				Window:   Window{PID: 7, ID: 9, ProcessIdentity: "7:1:/app"},
+				Surface:  OSWindowSurface(Window{PID: 7, ID: 9, ProcessIdentity: "7:1:/app"}),
 			}
 			res, _ := json.Marshal(obs)
 			out, _ := json.Marshal(response{ID: req.ID, OK: true, Result: res})
