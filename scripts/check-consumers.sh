@@ -19,7 +19,8 @@
 #                              go.work, for a checkout whose siblings are not
 #                              where manvi/go.mod expects them
 #
-# Exit: 0 every consumer builds and vets; 1 a consumer check fails; 2 the check
+# Exit: 0 every consumer builds and vets, with a "NOT COVERED: " line on stdout
+# for each live Jarvis check that could not run; 1 a consumer check fails; 2 the check
 # could not run (Jarvis missing). 2 is not a pass: a gate that cannot reach its
 # consumer must not read as one that checked it.
 set -euo pipefail
@@ -124,8 +125,12 @@ fi
 
 # 1a. The live checks run what Jarvis offers. The checkout is Jarvis's main as it
 # stands, and one that does not ship its MCP plugin, or cannot serve on a socket,
-# has nothing here for this tree to break; that is said rather than failed, and
-# the check starts by itself once Jarvis has it.
+# has nothing here for this tree to break. That is not a failure, but it is a
+# check that did not run: a line that starts "NOT COVERED: " says so, verify.sh
+# carries it to its verdict, and CI accepts it only while
+# scripts/verify-expected-gaps.json lists it. The check starts by itself once
+# Jarvis has the feature; delete its entry there then, or a later Jarvis that
+# loses the feature stays excused.
 if [ -f "$jarvis/plugins/jarvis/mcp.json" ]; then
 	(
 		cd "$root/manvi"
@@ -136,7 +141,7 @@ if [ -f "$jarvis/plugins/jarvis/mcp.json" ]; then
 		go test -v -count=1 -run '^TestJarvisMCPRuntimeSmoke$' ./mcp
 	)
 else
-	echo "check-consumers: this Jarvis ships no plugins/jarvis/mcp.json; the live MCP smoke test did not run"
+	echo "NOT COVERED: this Jarvis ships no plugins/jarvis/mcp.json, so the live MCP smoke test did not run"
 fi
 
 # 1b. Live dynamic proxy runtime verification: start `jarvis serve --listen`,
@@ -240,7 +245,7 @@ jarvis_pid=""
 jarvis_help=$("$scratch/bin/jarvis" serve -h 2>&1 || true)
 case "$jarvis_help" in
 *-idle-exit*) check_live_proxy ;;
-*) echo "check-consumers: this Jarvis cannot serve on a socket (serve --listen); the live proxy check did not run" ;;
+*) echo "NOT COVERED: this Jarvis cannot serve on a socket (serve --listen), so the live proxy check did not run" ;;
 esac
 
 # 2. Optional Vani consumer check hook when a Vani checkout is present.

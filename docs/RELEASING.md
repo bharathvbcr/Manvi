@@ -88,7 +88,7 @@ The Windows binary is not signed. Authenticode signing needs a different certifi
 
 ## Minor release branches (N and N-1) and consumer notifications
 
-MANVI maintains protected `release/vX.Y` branches for the current minor line (`N`) and the previous minor line (`N-1`). Pushes and pull requests targeting `release/v*` run the full cross-platform `.github/workflows/verify.yml` gate (Linux, macOS, and Windows) with `MANVI_REQUIRE_MODULE_PINS=1`. Patch tags (`vX.Y.Z`) pushed on a `release/vX.Y` branch trigger `.github/workflows/release.yml`, which requires a passing `verify.yml` run on that commit, builds and signs every target, generates SBOMs and `PROVENANCE.json`, publishes the GitHub Release, and dispatches a `manvi_release_published` `repository_dispatch` event to registered consumer repositories.
+MANVI maintains protected `release/vX.Y` branches for the current minor line (`N`) and the previous minor line (`N-1`). Pushes and pull requests targeting `release/v*` run the full cross-platform `.github/workflows/verify.yml` gate (Linux, macOS, and Windows) with `MANVI_REQUIRE_MODULE_PINS=1`, except that a pull request changing prose only leaves out macOS Go and Rust, Windows and the DevCouncil-main check (`scripts/ci-route.sh`). Patch tags (`vX.Y.Z`) pushed on a `release/vX.Y` branch trigger `.github/workflows/release.yml`, which requires a passing `verify.yml` run on that commit from a push or a manual run (a pull request's run does not count), builds and signs every target, generates SBOMs and `PROVENANCE.json`, publishes the GitHub Release, and dispatches a `manvi_release_published` `repository_dispatch` event to registered consumer repositories.
 
 Cross-repository notifications (`scripts/release-notify-consumers.sh`) use:
 

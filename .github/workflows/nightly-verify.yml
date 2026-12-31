@@ -142,6 +142,12 @@ jobs:
           MANVI_RACE_TIMEOUT: 15m
         run: bash scripts/go-race-shard.sh "${{ matrix.shard }}"
 
+      # `go test` exits 0 when its live tests skip, so a shard whose devmap,
+      # dcverify or bwrap went missing is green without this.
+      - name: Every skipped test is named
+        if: always()
+        run: node scripts/check-verify-gaps.mjs --go-json ubuntu-latest race go-test "$RUNNER_TEMP"/race-json/go-test-race-*.json
+
       - name: Save Go caches
         if: ${{ !cancelled() && steps.race.outcome == 'success' && steps.go-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

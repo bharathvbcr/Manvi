@@ -1615,13 +1615,22 @@ step "Consumers — Jarvis builds and vets against this checkout"
 # called while every gate here stayed green. The compiler is the only check
 # that sees those callers, and scripts/check-consumers.sh runs it. Its exit 2
 # is a Jarvis checkout that is not there to build: a gate that did not run.
+# A Jarvis too old for a live check builds and vets, so the script passes, and
+# says which check it left out on a line that starts "NOT COVERED: ".
 consumers_status=0
-scripts/check-consumers.sh || consumers_status=$?
+consumers_log="$(mktemp)"
+scripts/check-consumers.sh | tee "$consumers_log" || consumers_status=$?
 case "$consumers_status" in
-  0) printf '    covered: Jarvis builds and vets against this manvi/ tree\n' ;;
+  0)
+    printf '    covered: Jarvis builds and vets against this manvi/ tree\n'
+    while IFS= read -r consumers_gap; do
+      notcovered "consumers: ${consumers_gap#NOT COVERED: }"
+    done < <(grep '^NOT COVERED: ' "$consumers_log" || true)
+    ;;
   2) notcovered "no Jarvis checkout beside this repository (set MANVI_CONSUMER_JARVIS) — an export Jarvis calls could be removed unnoticed" ;;
   *) fail "Jarvis no longer builds or vets against this checkout (scripts/check-consumers.sh)" ;;
 esac
+rm -f "$consumers_log"
 
 # The live wire contracts. Every provider constant was transcribed from
 # documentation, and documentation is a claim about an API rather than the API.

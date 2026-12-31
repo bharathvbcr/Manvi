@@ -9,15 +9,15 @@ Canonical gap inventory rendered deterministically from [`docs/gaps.yaml`](gaps.
 
 | Status | Count |
 |---|---|
-| `open` | 5 |
+| `open` | 6 |
 | `in_progress` | 0 |
 | `parked` | 3 |
 | `verified_closed` | 0 |
-| **Total** | **8** |
+| **Total** | **9** |
 
 Default verification freshness window for active gaps: **90 days**.
 
-## Open (5)
+## Open (6)
 
 | ID | Title | Owning Loop | Issue | Last Verified | Evidence |
 |---|---|---|---|---|---|
@@ -26,6 +26,7 @@ Default verification freshness window for active gaps: **90 days**.
 | `MANVI-GAP-004` | treefile post-merge follow-ups: QuotePath collisions, cannotConfirm ErrRefused pass-through, nlink_other wrapping, and probe/Windows coverage | `storage-hardening` | [#45](https://github.com/bharathvbcr/Manvi/issues/45) | `2026-12-15` | `manvi/internal/treefile/treefile.go`<br>`manvi/internal/treefile/probe.go`<br>`manvi/internal/treefile/nlink_other.go`<br>`manvi/internal/treefile/nlink_windows.go`<br>`manvi/internal/treefile/publish_windows_test.go` |
 | `MANVI-GAP-008` | Call graph still blind or partial for some languages (archived GAP-1 residue): vb, cobol, cfml and hcl have no call extraction; Ruby methods defined without def are not symbols; Scala bare member sends are refused | `devcouncil-devmap` | — | `2026-10-06` | `docs/archive/KNOWN_GAPS.md` |
 | `MANVI-GAP-009` | Linux and Windows coverage is thinner than macOS; Windows go test (windows-latest) is red on main | `verify-ci` | — | `2026-12-15` | `.github/workflows/verify.yml`<br>`scripts/verify-expected-gaps.json`<br>`docs/archive/KNOWN_GAPS.md` |
+| `MANVI-GAP-010` | The live Jarvis MCP runtime and module proxy checks do not run: Jarvis's main ships neither feature | `verify-ci` | — | `2026-12-31` | `scripts/check-consumers.sh`<br>`scripts/verify-expected-gaps.json` |
 
 ### Details
 
@@ -44,6 +45,10 @@ Default verification freshness window for active gaps: **90 days**.
 
 - **`MANVI-GAP-009`** (Linux and Windows coverage is thinner than macOS; Windows go test (windows-latest) is red on main)
   - Notes: Migrated from the archived KNOWN_GAPS.md (GAP-18). verify.sh runs on ubuntu-latest and macos-latest; Windows runs only go test, and that job is red on main in manvi/serve and manvibench (recorded 2026-12-15 by the round-9 coordinator; a separate lane is fixing it). Platform filesystem differences remain explicit expected skips.
+
+- **`MANVI-GAP-010`** (The live Jarvis MCP runtime and module proxy checks do not run: Jarvis's main ships neither feature)
+  - Notes: scripts/check-consumers.sh builds and vets Jarvis's main, and starts each live check only when that Jarvis has plugins/jarvis/mcp.json or a `serve` with -idle-exit. At Jarvis 03baea69 it has neither, so verify.sh reports both NOT COVERED. Delete each entry in scripts/verify-expected-gaps.json when Jarvis ships its feature.
+  - Covered CI expected gaps: `consumers: this Jarvis ships no plugins/jarvis/mcp.json, so the live MCP smoke test did not run`, `consumers: this Jarvis cannot serve on a socket (serve --listen), so the live proxy check did not run`
 
 ## In Progress (0)
 

@@ -105,3 +105,16 @@ gaps:
       - docs/archive/KNOWN_GAPS.md
     last_verified: "2026-12-15"
     notes: "Migrated from the archived KNOWN_GAPS.md (GAP-18). verify.sh runs on ubuntu-latest and macos-latest; Windows runs only go test, and that job is red on main in manvi/serve and manvibench (recorded 2026-12-15 by the round-9 coordinator; a separate lane is fixing it). Platform filesystem differences remain explicit expected skips."
+
+  - id: MANVI-GAP-010
+    title: "The live Jarvis MCP runtime and module proxy checks do not run: Jarvis's main ships neither feature"
+    status: open
+    owning_loop: verify-ci
+    evidence:
+      - scripts/check-consumers.sh
+      - scripts/verify-expected-gaps.json
+    last_verified: "2026-12-31"
+    notes: "scripts/check-consumers.sh builds and vets Jarvis's main, and starts each live check only when that Jarvis has plugins/jarvis/mcp.json or a `serve` with -idle-exit. At Jarvis 03baea69 it has neither, so verify.sh reports both NOT COVERED. Delete each entry in scripts/verify-expected-gaps.json when Jarvis ships its feature."
+    verify_gaps:
+      - "consumers: this Jarvis ships no plugins/jarvis/mcp.json, so the live MCP smoke test did not run"
+      - "consumers: this Jarvis cannot serve on a socket (serve --listen), so the live proxy check did not run"

@@ -1934,3 +1934,40 @@ test("scripts/release-bench-gate.sh invokes compare.py with --gate-profile stoch
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+// workflow_call inputs have no `choice` type, so a caller can pass any string.
+test("the local GPU job refuses a runtime it does not have instead of skipping every leg", () => {
+  const job = WORKFLOW.slice(WORKFLOW.indexOf("\n  gpu-local-matrix:\n"), WORKFLOW.indexOf("\n  paid-comparison:\n"));
+  const legs = [...job.matchAll(/^ {10}- runtime: (\S+)$/gm)].map((m) => m[1]);
+  assert.equal(legs.length, 3);
+  const block = /id: select\n[\s\S]*?\n {8}run: \|\n((?: {10}.*\n)+)/.exec(job);
+  assert.ok(block, "the runtime selection step has no script");
+  const script = block[1].replace(/^ {10}/gm, "");
+  const tmp = mkdtempSync(path.join(tmpdir(), "bench-gpu-select-"));
+  try {
+    const select = (runtime, leg, event = "workflow_call") => {
+      const output = path.join(tmp, "output");
+      writeFileSync(output, "");
+      const r = spawnSync("bash", ["-e", "-c", script], {
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, EVENT_NAME: event, INPUT_RUNTIME: runtime, MATRIX_RUNTIME: leg },
+      });
+      return { status: r.status, err: r.stderr, output: readFileSync(output, "utf8").trim() };
+    };
+    for (const leg of legs) {
+      for (const runtime of ["lmstudio", "Ollama", "ollama,vllm", " ollama", "*"]) {
+        const r = select(runtime, leg);
+        assert.notEqual(r.status, 0, `${JSON.stringify(runtime)} on ${leg}: ${r.output}`);
+        assert.match(r.err, /Unknown runtime/);
+      }
+      assert.deepEqual(select("all", leg), { status: 0, err: "", output: "run=true" });
+      assert.deepEqual(select("all", leg, "schedule"), { status: 0, err: "", output: "run=true" });
+      // Each name in the matrix is accepted, and starts its own leg only.
+      for (const runtime of legs) {
+        assert.deepEqual(select(runtime, leg), { status: 0, err: "", output: `run=${runtime === leg}` });
+      }
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

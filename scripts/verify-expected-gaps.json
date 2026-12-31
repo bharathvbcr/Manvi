@@ -21,6 +21,28 @@
         "bench"
       ],
       "why": "Denying fork under bwrap needs a seccomp filter the bench does not build. The Linux worker's helpers stay inside its pid and network namespaces and die with it, and C6 shows they cannot read the hidden tests or signal the harness."
+    },
+    {
+      "text": "consumers: this Jarvis ships no plugins/jarvis/mcp.json, so the live MCP smoke test did not run",
+      "os": [
+        "ubuntu-latest",
+        "macos-latest"
+      ],
+      "legs": [
+        "checks"
+      ],
+      "why": "The job builds Jarvis's main, which has no plugins/ directory (checked 2026-12-31 at 03baea69), so there is no MCP runtime to start. The check runs by itself once Jarvis ships one; delete this entry then, so that losing it again fails."
+    },
+    {
+      "text": "consumers: this Jarvis cannot serve on a socket (serve --listen), so the live proxy check did not run",
+      "os": [
+        "ubuntu-latest",
+        "macos-latest"
+      ],
+      "legs": [
+        "checks"
+      ],
+      "why": "The job builds Jarvis's main, whose `jarvis serve` has no -idle-exit flag (checked 2026-12-31 at 03baea69), so there is no socket for `manvi serve --module` to reach. The check runs by itself once Jarvis has it; delete this entry then, so that a renamed flag fails."
     }
   ],
   "skips": [
