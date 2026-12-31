@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +23,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	dcredact "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 	"github.com/bharathvbcr/Manvi/manvi/agents"
 	"github.com/bharathvbcr/Manvi/manvi/codingagent"
 	"github.com/bharathvbcr/Manvi/manvi/credentials"
@@ -122,6 +125,8 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 	schedules := false
 	workbenchDB := ""
 	legacyWorkbenchCRUD := false
+	var approvalPubKeys []ed25519.PublicKey
+	approvalNonceLedger := ""
 	memguardSocket := strings.TrimSpace(os.Getenv("MANVI_MEMGUARD_SOCKET"))
 	if memguardSocket != "" {
 		// The variable gets the same check as --memguard-socket: a relative
@@ -202,6 +207,25 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 				return fmt.Errorf("--memguard-socket needs an absolute unix socket path")
 			}
 			memguardSocket = filepath.Clean(args[i])
+		case clidocs.ServeFlagApprovalPublicKey.Flag():
+			if i+1 >= len(args) {
+				return fmt.Errorf("--approval-public-key needs a base64 or hex Ed25519 public key")
+			}
+			i++
+			pub, err := parseApprovalPublicKey(args[i])
+			if err != nil {
+				return fmt.Errorf("--approval-public-key: %w", err)
+			}
+			approvalPubKeys = append(approvalPubKeys, pub)
+		case clidocs.ServeFlagApprovalNonceLedger.Flag():
+			if i+1 >= len(args) {
+				return fmt.Errorf("--approval-nonce-ledger needs a file path")
+			}
+			i++
+			if strings.TrimSpace(args[i]) == "" || strings.ContainsRune(args[i], '\x00') {
+				return fmt.Errorf("--approval-nonce-ledger needs a valid file path")
+			}
+			approvalNonceLedger = filepath.Clean(args[i])
 		default:
 			nextIdx, handled, herr := applyHostResourceFlag(args, i, &hostResourceCfg)
 			if herr != nil {
@@ -562,19 +586,34 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		// The operations stay registered so that a caller is told why.
 		modules = append(modules, serve.ScheduleModule{})
 	}
+	var ticketVerifier *policy.TicketVerifier
+	if len(approvalPubKeys) > 0 {
+		nonceLedgerPath := approvalNonceLedger
+		if nonceLedgerPath == "" {
+			if stateDir := strings.TrimSpace(os.Getenv("MANVI_STATE_DIR")); stateDir != "" {
+				nonceLedgerPath = filepath.Join(stateDir, "approval-nonces.json")
+			}
+		}
+		ledger, err := policy.NewNonceLedger(nonceLedgerPath)
+		if err != nil {
+			return fmt.Errorf("init approval nonce ledger: %w", err)
+		}
+		ticketVerifier = policy.NewTicketVerifier(approvalPubKeys, ledger)
+	}
 	options := serve.Options{
-		HardRules:       hardRules,
-		HardRulesOrigin: string(hardOrigin),
-		AllowNeighbors:  neighbors,
-		AllowSameDir:    sameDir,
-		Posture:         posture,
-		PostureTier:     harnessPosture,
-		WeakenedFlags:   weakened,
-		Subsystems:      devmapPool.SubsystemsForRoot,
-		Modules:         modules,
-		Diagnostics:     notes,
-		HostRPC:         hostRPC,
-		ResourceSteward: resourceSteward,
+		HardRules:              hardRules,
+		HardRulesOrigin:        string(hardOrigin),
+		AllowNeighbors:         neighbors,
+		AllowSameDir:           sameDir,
+		Posture:                posture,
+		PostureTier:            harnessPosture,
+		WeakenedFlags:          weakened,
+		Subsystems:             devmapPool.SubsystemsForRoot,
+		Modules:                modules,
+		Diagnostics:            notes,
+		HostRPC:                hostRPC,
+		ResourceSteward:        resourceSteward,
+		ApprovalTicketVerifier: ticketVerifier,
 	}
 	var closeOnce sync.Once
 	var runnersClosed bool
@@ -1096,4 +1135,24 @@ func loadPRReviewSigningKeyFromEnv() (string, ed25519.PrivateKey, error) {
 		return "", nil, fmt.Errorf("%s: key_id %q is reserved for ephemeral keys", prReviewSigningKeyFileEnv, keyID)
 	}
 	return keyID, privKey, nil
+}
+
+// parseApprovalPublicKey decodes a 32-byte Ed25519 public key from standard
+// base64, raw base64, or 64-character hex.
+func parseApprovalPublicKey(raw string) (ed25519.PublicKey, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, fmt.Errorf("empty Ed25519 public key")
+	}
+	if len(s) == ed25519.PublicKeySize*2 {
+		if b, err := hex.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+			return ed25519.PublicKey(b), nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding} {
+		if b, err := enc.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+			return ed25519.PublicKey(b), nil
+		}
+	}
+	return nil, fmt.Errorf("expected 32-byte Ed25519 public key encoded as base64 or hex")
 }

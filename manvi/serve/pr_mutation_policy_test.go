@@ -1,8 +1,12 @@
 package serve
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
 )
@@ -627,4 +631,212 @@ func TestPostureHostBlocksGhIssueCloseAndGraphQLUpdatePullRequest(t *testing.T) 
 				cmd, d.Action, d.Rule, d.Severity, d.Demoted)
 		}
 	}
+}
+
+func TestPostureHostAdmitsSignedApprovalTicketsForAllFivePRWrites(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	oid := "0123456789abcdef0123456789abcdef01234567"
+	otherOID := "fedcba9876543210fedcba9876543210fedcba98"
+
+	cases := []struct {
+		name    string
+		item    policy.BulkPlanItem
+		command string
+	}{
+		{
+			name:    "create",
+			item:    policy.BulkPlanItem{Number: 0, Action: "create"},
+			command: "gh pr create --title 'Add feature' --body 'Body' --base main --head feat --repo acme/gitpulse",
+		},
+		{
+			name:    "review",
+			item:    policy.BulkPlanItem{Number: 7, Action: "review", HeadOID: oid, Method: "comment"},
+			command: "gh pr review 7 --comment --body 'LGTM' --repo acme/gitpulse",
+		},
+		{
+			name:    "ready",
+			item:    policy.BulkPlanItem{Number: 7, Action: "ready", HeadOID: oid},
+			command: "gh pr ready 7 --repo acme/gitpulse",
+		},
+		{
+			name:    "merge",
+			item:    policy.BulkPlanItem{Number: 42, Action: "merge", HeadOID: oid, Method: "squash", DeleteBranch: true},
+			command: "gh pr merge 42 --squash --match-head-commit " + oid + " --delete-branch --repo acme/gitpulse",
+		},
+		{
+			name:    "close",
+			item:    policy.BulkPlanItem{Number: 43, Action: "close", HeadOID: otherOID},
+			command: "gh pr close 43 --comment superseded --repo acme/gitpulse",
+		},
+		{
+			name:    "reopen",
+			item:    policy.BulkPlanItem{Number: 43, Action: "reopen", HeadOID: otherOID},
+			command: "gh pr reopen 43 --repo acme/gitpulse",
+		},
+	}
+
+	// Verify across repeated runs with zero variance.
+	for run := 0; run < 3; run++ {
+		ledger, err := policy.NewNonceLedger(filepath.Join(t.TempDir(), "nonces.json"))
+		if err != nil {
+			t.Fatalf("NewNonceLedger: %v", err)
+		}
+		verifier := policy.NewTicketVerifier([]ed25519.PublicKey{pub}, ledger)
+		opts := hostOpts()
+		opts.ApprovalTicketVerifier = verifier
+
+		for _, tc := range cases {
+			ticket, err := policy.SignApprovalTicket(priv, "acme/gitpulse", []policy.BulkPlanItem{tc.item}, "human:waylode-desktop", now, 5*time.Minute)
+			if err != nil {
+				t.Fatalf("SignApprovalTicket(%s): %v", tc.name, err)
+			}
+			d := decodeDecision(t, roundTrip(t, opts, commandCheckWith(t, CommandCheckParams{
+				Command:        tc.command,
+				ApprovalTicket: ticket,
+			}))[0])
+			if d.Action != policy.Allow {
+				t.Errorf("run %d %s: got action=%q rule=%q severity=%q reason=%q, want allow",
+					run, tc.name, d.Action, d.Rule, d.Severity, d.Reason)
+				continue
+			}
+			if !strings.Contains(d.Reason, ticket.TicketID) {
+				t.Errorf("run %d %s: Reason = %q, want ticket ID %q", run, tc.name, d.Reason, ticket.TicketID)
+			}
+			if !strings.Contains(d.Reason, ticket.KeyID) {
+				t.Errorf("run %d %s: Reason = %q, want key ID %q", run, tc.name, d.Reason, ticket.KeyID)
+			}
+		}
+	}
+}
+
+func TestPostureHostApprovalTicketNegativeSecurityCases(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	_, unknownPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey(unknown): %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	oid := "0123456789abcdef0123456789abcdef01234567"
+	otherOID := "fedcba9876543210fedcba9876543210fedcba98"
+	mergeCmd := "gh pr merge 42 --squash --match-head-commit " + oid + " --repo acme/gitpulse"
+
+	ledger, err := policy.NewNonceLedger(filepath.Join(t.TempDir(), "nonces.json"))
+	if err != nil {
+		t.Fatalf("NewNonceLedger: %v", err)
+	}
+	verifier := policy.NewTicketVerifier([]ed25519.PublicKey{pub}, ledger)
+	opts := hostOpts()
+	opts.ApprovalTicketVerifier = verifier
+
+	assertHardDeny := func(label string, p CommandCheckParams) {
+		t.Helper()
+		d := decodeDecision(t, roundTrip(t, opts, commandCheckWith(t, p))[0])
+		if d.Action != policy.Deny || d.Severity != policy.Hard || d.Demoted != "" {
+			t.Errorf("%s: got action=%q severity=%q rule=%q demoted=%q reason=%q, want Hard deny",
+				label, d.Action, d.Severity, d.Rule, d.Demoted, d.Reason)
+		}
+	}
+
+	// 1. Ticketless command -> Hard deny.
+	assertHardDeny("ticketless merge", CommandCheckParams{Command: mergeCmd})
+
+	// 2. Valid ticket succeeds once, then replay -> Hard deny.
+	validTicket, err := policy.SignApprovalTicket(priv, "acme/gitpulse", []policy.BulkPlanItem{
+		{Number: 42, Action: "merge", HeadOID: oid, Method: "squash"},
+	}, "human:waylode-desktop", now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("SignApprovalTicket: %v", err)
+	}
+	first := decodeDecision(t, roundTrip(t, opts, commandCheckWith(t, CommandCheckParams{
+		Command:        mergeCmd,
+		ApprovalTicket: validTicket,
+	}))[0])
+	if first.Action != policy.Allow {
+		t.Fatalf("first valid merge ticket: got %+v, want allow", first)
+	}
+	assertHardDeny("replayed nonce", CommandCheckParams{
+		Command:        mergeCmd,
+		ApprovalTicket: validTicket,
+	})
+
+	// 3. Expired ticket -> Hard deny.
+	expiredTicket, err := policy.SignApprovalTicket(priv, "acme/gitpulse", []policy.BulkPlanItem{
+		{Number: 42, Action: "merge", HeadOID: oid, Method: "squash"},
+	}, "human:waylode-desktop", now.Add(-10*time.Minute), 5*time.Minute)
+	if err != nil {
+		t.Fatalf("SignApprovalTicket(expired): %v", err)
+	}
+	assertHardDeny("expired ticket", CommandCheckParams{
+		Command:        mergeCmd,
+		ApprovalTicket: expiredTicket,
+	})
+
+	// 4. Wrong head_oid pin -> Hard deny.
+	wrongOIDTicket, err := policy.SignApprovalTicket(priv, "acme/gitpulse", []policy.BulkPlanItem{
+		{Number: 42, Action: "merge", HeadOID: otherOID, Method: "squash"},
+	}, "human:waylode-desktop", now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("SignApprovalTicket(wrong oid): %v", err)
+	}
+	assertHardDeny("wrong head_oid", CommandCheckParams{
+		Command:        mergeCmd,
+		ApprovalTicket: wrongOIDTicket,
+	})
+
+	// 5. Wrong PR number -> Hard deny.
+	wrongPRTicket, err := policy.SignApprovalTicket(priv, "acme/gitpulse", []policy.BulkPlanItem{
+		{Number: 99, Action: "merge", HeadOID: oid, Method: "squash"},
+	}, "human:waylode-desktop", now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("SignApprovalTicket(wrong PR): %v", err)
+	}
+	assertHardDeny("wrong PR number", CommandCheckParams{
+		Command:        mergeCmd,
+		ApprovalTicket: wrongPRTicket,
+	})
+
+	// 6. Unknown signing key -> Hard deny.
+	unknownKeyTicket, err := policy.SignApprovalTicket(unknownPriv, "acme/gitpulse", []policy.BulkPlanItem{
+		{Number: 42, Action: "merge", HeadOID: oid, Method: "squash"},
+	}, "human:waylode-desktop", now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("SignApprovalTicket(unknown key): %v", err)
+	}
+	assertHardDeny("unknown signing key", CommandCheckParams{
+		Command:        mergeCmd,
+		ApprovalTicket: unknownKeyTicket,
+	})
+
+	// 7. Branch-pinned auto-fix lane -> Hard deny EVEN WITH a valid ticket.
+	pinnedTicket, err := policy.SignApprovalTicket(priv, "acme/gitpulse", []policy.BulkPlanItem{
+		{Number: 42, Action: "merge", HeadOID: oid, Method: "squash"},
+	}, "human:waylode-desktop", now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("SignApprovalTicket(pinned): %v", err)
+	}
+	assertHardDeny("branch-pinned auto-fix lane with valid ticket", CommandCheckParams{
+		Command:           mergeCmd,
+		AllowedPushBranch: "feat/auto-fix",
+		ApprovalTicket:    pinnedTicket,
+	})
+
+	// 8. SecretGate blocked -> Hard deny EVEN WITH a valid ticket.
+	secretTicket, err := policy.SignApprovalTicket(priv, "acme/gitpulse", []policy.BulkPlanItem{
+		{Number: 42, Action: "merge", HeadOID: oid, Method: "squash"},
+	}, "human:waylode-desktop", now, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("SignApprovalTicket(secret): %v", err)
+	}
+	assertHardDeny("secret gate blocked with valid ticket", CommandCheckParams{
+		Command:        mergeCmd,
+		SecretGate:     &SecretGateReport{Status: "blocked", Gate: "push", Engine: "dc-redact", Reason: "secret detected", HitsTotal: 1},
+		ApprovalTicket: secretTicket,
+	})
 }

@@ -82,8 +82,8 @@ manvi serve --listen /absolute/private-dir/serve.sock --schedules
     "allow_same_dir": false,
     "budget_authority_enforced": false,
     "command_allowlist_default": "demote",
-    "contract_digest": "045b8d01a71b896ef81395065110747a869d669075327b1684dec473284a39cd",
-    "contract_manifest_digest": "c6992216e341f758a2eef76412a5e6dc85927d71ac7196fc84f84dc26fc077f5",
+    "contract_digest": "171d5f701a2e70d10ea532dec35c7696b614afa6df5d1dbf61a8399f9603498a",
+    "contract_manifest_digest": "de95bcac267eda0cc93fb7856bf3c5300e93438df05159e8e27f9b93e0cfe817",
     "contract_package_version": "1.2.0",
     "governance": {
       "active_grant_count": 0,
@@ -452,6 +452,7 @@ demotion.
 |---|---|---|---|
 | `allowed_commands` | `string[]` | no | omitempty; nullable |
 | `allowed_push_branch` | `string` | no | omitempty |
+| `approval_ticket` | `object` | no | omitempty; nullable |
 | `command` | `string` | yes | — |
 | `enforce_allowlist` | `boolean` | no | omitempty |
 | `host_argv` | `string[]` | no | omitempty; nullable |
