@@ -364,14 +364,14 @@ func TestAffectedTestsGateCleanTreeBaselinePreflight(t *testing.T) {
 			baseCalled++
 			return PRVerifyCmdResult{ExitCode: 1, Output: "FAIL TestTLSFixture", Err: errors.New("exit status 1")}
 		}
-		checks := runAffectedTestsGateWithBaseline(t.Context(), root, "", []string{"a.go"}, nil, false, changedRunner, baseRunner)
+		checks := runAffectedTestsGate(t.Context(), root, []string{"a.go"}, nil, false, changedRunner, sameTreeBaseline(root, baseRunner))
 		if baseCalled != 1 {
 			t.Fatalf("expected baseline preflight to run once, ran %d times", baseCalled)
 		}
 		if len(checks) != 1 || checks[0].Status != PRCheckNotRun {
 			t.Fatalf("expected PRCheckNotRun on unchanged-tree failure, got %+v", checks)
 		}
-		if !strings.Contains(checks[0].Reason, "unchanged-tree baseline") {
+		if !strings.Contains(checks[0].Reason, "on the unchanged tree") {
 			t.Fatalf("expected explicit baseline diagnostic reason, got %q", checks[0].Reason)
 		}
 	})
@@ -383,7 +383,7 @@ func TestAffectedTestsGateCleanTreeBaselinePreflight(t *testing.T) {
 		baseRunner := func(context.Context, string, []string, time.Duration) PRVerifyCmdResult {
 			return PRVerifyCmdResult{ExitCode: 0, Output: "ok  \texample.com/basepreflight\t0.01s\n"}
 		}
-		checks := runAffectedTestsGateWithBaseline(t.Context(), root, "", []string{"a.go"}, nil, false, changedRunner, baseRunner)
+		checks := runAffectedTestsGate(t.Context(), root, []string{"a.go"}, nil, false, changedRunner, sameTreeBaseline(root, baseRunner))
 		if len(checks) != 1 || checks[0].Status != PRCheckFailed {
 			t.Fatalf("expected PRCheckFailed when baseline passes, got %+v", checks)
 		}
@@ -398,7 +398,7 @@ func TestAffectedTestsGateCleanTreeBaselinePreflight(t *testing.T) {
 			baseCalled++
 			return PRVerifyCmdResult{ExitCode: 1, Err: errors.New("should not run")}
 		}
-		checks := runAffectedTestsGateWithBaseline(t.Context(), root, "", []string{"a.go"}, nil, false, changedRunner, baseRunner)
+		checks := runAffectedTestsGate(t.Context(), root, []string{"a.go"}, nil, false, changedRunner, sameTreeBaseline(root, baseRunner))
 		if baseCalled != 0 {
 			t.Fatalf("expected baseline preflight to be skipped on green run, ran %d times", baseCalled)
 		}
@@ -432,7 +432,7 @@ func TestAffectedTestsGateCleanTreeBaselinePreflight(t *testing.T) {
 			}
 			return PRVerifyCmdResult{ExitCode: 1, Output: "FAIL TestV", Err: errors.New("exit status 1")}
 		}
-		checks := runAffectedTestsGateWithBaseline(t.Context(), repo, baseSHA, []string{"a.go"}, nil, false, changedRunner, baseRunner)
+		checks := runAffectedTestsGate(t.Context(), repo, []string{"a.go"}, nil, false, changedRunner, gitBaselineCheck(repo, baseSHA, "", baseRunner))
 		if len(checks) != 1 || checks[0].Status != PRCheckNotRun {
 			t.Fatalf("expected PRCheckNotRun when git baseline also fails, got %+v", checks)
 		}
@@ -443,6 +443,11 @@ func TestAffectedTestsGateCleanTreeBaselinePreflight(t *testing.T) {
 			t.Fatalf("expected temporary baseline worktree %q to be cleaned up", sawBaseDir)
 		}
 	})
+}
+
+// sameTreeBaseline runs the unchanged tree's side with runner, in dir.
+func sameTreeBaseline(dir string, runner PRVerifyCmdRunner) baselineCheckFunc {
+	return func(context.Context) (string, PRVerifyCmdRunner, func(), error) { return dir, runner, func() {}, nil }
 }
 
 func gitOut(t *testing.T, dir string, args ...string) string {

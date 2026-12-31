@@ -21,7 +21,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/testplan"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/Manvi/manvi/gitversion"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -353,7 +355,10 @@ func writeCopyArchive(w io.Writer, root string, names []string) error {
 func isIgnoredBuildOutputDir(base string) bool {
 	switch base {
 	case ".", ".devmap", "target", "coverage", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
-		"book", "dist", "build", "out", "htmlcov", ".cache", ".next", ".nuxt", ".turbo", ".tox", ".nox", ".hypothesis":
+		"book", "build", "dist", "out", "_build", "htmlcov", ".cache",
+		".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache",
+		".vite", ".vitest", ".jest", ".tox", ".nox", ".hypothesis", ".eggs",
+		".coverage", "test-results", "playwright-report", "tmp":
 		return true
 	}
 	return false
@@ -476,70 +481,117 @@ func planPrivateCopyNonGit(root, at string, secret func(rel string) bool) ([]str
 	return names, out, nil
 }
 
-// runAffectedTestsGate plans and runs. It always returns at least one check, so
-// a selection of nothing is reported as not run and never as silence. whole is for
-// a list of reached tests that was computed for other changes than these.
-func runAffectedTestsGate(ctx context.Context, root string, changed, reached []string, whole bool, runner PRVerifyCmdRunner) []PRVerificationCheck {
-	return runAffectedTestsGateWithBaseline(ctx, root, "", changed, reached, whole, runner, nil)
+// baselineCheckFunc lazily materializes the unchanged base tree and returns a
+// runner for it along with a cleanup callback. Called only when a planned test
+// command fails on the changed tree.
+type baselineCheckFunc func(ctx context.Context) (baseDir string, baseRunner PRVerifyCmdRunner, cleanup func(), err error)
+
+// gitBaselineCheck returns a baselineCheckFunc that checks out the merge base
+// (or baseSHA when headSHA is empty) into a temporary detached worktree on
+// demand and cleans it up when done.
+func gitBaselineCheck(root, baseSHA, headSHA string, injected PRVerifyCmdRunner) baselineCheckFunc {
+	baseSHA = strings.TrimSpace(baseSHA)
+	headSHA = strings.TrimSpace(headSHA)
+	if baseSHA == "" {
+		return nil
+	}
+	return func(ctx context.Context) (string, PRVerifyCmdRunner, func(), error) {
+		ref := baseSHA
+		if headSHA != "" {
+			if mb, err := prMergeBase(ctx, root, baseSHA, headSHA); err == nil {
+				ref = mb
+			}
+		}
+		resolved, err := scanGit(ctx, root, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("resolve baseline ref %q: %w", ref, err)
+		}
+		sha := strings.TrimSpace(string(resolved))
+		if !isPRReviewSHA40(sha) {
+			return "", nil, nil, fmt.Errorf("baseline ref %q resolved to invalid commit %q", ref, sha)
+		}
+		wtParent, err := os.MkdirTemp("", "manvi-baseline-wt-*")
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("create baseline worktree dir: %w", err)
+		}
+		wtDir := filepath.Join(wtParent, "wt")
+		wtAddArgs := []string{"worktree", "add"}
+		if gitversion.SupportsRelativeWorktreePaths(ctx, root) {
+			wtAddArgs = append(wtAddArgs, "--relative-paths")
+		}
+		wtAddArgs = append(wtAddArgs, "--detach", wtDir, sha)
+		if _, err := scanGit(ctx, root, wtAddArgs...); err != nil {
+			_ = os.RemoveAll(wtParent)
+			return "", nil, nil, fmt.Errorf("create baseline worktree at %s: %w", sha, err)
+		}
+		cleanup := func() {
+			rmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			_, _ = scanGit(rmCtx, root, "worktree", "remove", "--force", wtDir)
+			_ = os.RemoveAll(wtParent)
+		}
+		baseRunner := injected
+		if baseRunner == nil {
+			baseRunner = affectedTestsGateRunner(wtDir, root)
+		}
+		return wtDir, baseRunner, cleanup, nil
+	}
 }
 
-// runAffectedTestsGateWithBaseline behaves like runAffectedTestsGate and,
-// whenever a planned command returns PRCheckFailed, re-runs that command on the
-// unchanged baseline tree (identified by baseRef or baselineRunner). If the
-// unchanged tree also fails (or cannot run), the check is converted to
-// PRCheckNotRun with an explicit diagnostic reason so pre-existing or
-// sandbox-environment reds do not produce false alarms.
-func runAffectedTestsGateWithBaseline(ctx context.Context, root, baseRef string, changed, reached []string, whole bool, runner, baselineRunner PRVerifyCmdRunner) []PRVerificationCheck {
+// baselineHasTargets reports whether the group's working directory and any
+// explicit file or Go package targets already exist on the unchanged tree.
+// A newly added test file or package that fails on the changed tree must not
+// be downgraded just because it does not exist on the base commit.
+func baselineHasTargets(baseDir string, g testplan.Group) bool {
+	baseWorkDir := filepath.Join(baseDir, filepath.FromSlash(g.WorkDir))
+	info, err := os.Stat(baseWorkDir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if g.Kind == testplan.LangGo {
+		for _, target := range g.Targets {
+			if target == "" || target == "./..." || target == "..." {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(baseWorkDir, filepath.FromSlash(target))); err != nil {
+				return false
+			}
+		}
+	}
+	for _, f := range g.Files {
+		if f == "" {
+			continue
+		}
+		_, errRoot := os.Stat(filepath.Join(baseDir, filepath.FromSlash(f)))
+		_, errWork := os.Stat(filepath.Join(baseWorkDir, filepath.FromSlash(f)))
+		if errRoot != nil && errWork != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// runAffectedTestsGate plans and runs. It always returns at least one check, so
+// a selection of nothing is reported as not run and never as silence. whole is for
+// a list of reached tests that was computed for other changes than these. When
+// baseline is non-nil and a planned command fails, the same command is replayed
+// against the unchanged tree; if it also fails there, the check is downgraded
+// to PRCheckNotRun with the baseline failure reason.
+func runAffectedTestsGate(ctx context.Context, root string, changed, reached []string, whole bool, runner PRVerifyCmdRunner, baseline baselineCheckFunc) []PRVerificationCheck {
 	groups, unplaced := planAffectedTestsGate(root, changed, reached, whole)
 	var (
-		checks       []PRVerificationCheck
-		baseWT       string
-		baseCleanup  func()
-		baseInitDone bool
-		baseInitErr  error
+		baseReady   bool
+		baseErr     error
+		baseDir     string
+		baseRunner  PRVerifyCmdRunner
+		baseCleanup func()
 	)
 	defer func() {
 		if baseCleanup != nil {
 			baseCleanup()
 		}
 	}()
-	runBaseline := func(workDirRel string, argv []string) (PRVerifyCmdResult, bool) {
-		if baselineRunner != nil && strings.TrimSpace(baseRef) == "" {
-			return baselineRunner(ctx, filepath.Join(root, filepath.FromSlash(workDirRel)), argv, maxPRVerifyCheckTimeout), true
-		}
-		ref := strings.TrimSpace(baseRef)
-		if ref == "" {
-			return PRVerifyCmdResult{}, false
-		}
-		if !baseInitDone {
-			baseInitDone = true
-			wtParent, err := os.MkdirTemp("", "manvi-baseline-wt-*")
-			if err != nil {
-				baseInitErr = err
-			} else {
-				wtDir := filepath.Join(wtParent, "wt")
-				if _, err := scanGit(ctx, root, "worktree", "add", "--detach", wtDir, ref); err != nil {
-					_ = os.RemoveAll(wtParent)
-					baseInitErr = err
-				} else {
-					baseWT = wtDir
-					baseCleanup = func() {
-						_, _ = scanGit(context.WithoutCancel(ctx), root, "worktree", "remove", "--force", wtDir)
-						_ = os.RemoveAll(wtParent)
-					}
-				}
-			}
-		}
-		if baseInitErr != nil || baseWT == "" {
-			return PRVerifyCmdResult{}, false
-		}
-		bRunner := baselineRunner
-		if bRunner == nil {
-			bRunner = affectedTestsGateRunner(baseWT, root)
-		}
-		return bRunner(ctx, filepath.Join(baseWT, filepath.FromSlash(workDirRel)), argv, maxPRVerifyCheckTimeout), true
-	}
-
+	var checks []PRVerificationCheck
 	for i, g := range groups {
 		name := "affected_tests:" + g.Kind
 		if g.WorkDir != "." && g.WorkDir != "" {
@@ -552,12 +604,19 @@ func runAffectedTestsGateWithBaseline(ctx context.Context, root, baseRef string,
 		}
 		res := runner(ctx, filepath.Join(root, filepath.FromSlash(g.WorkDir)), g.Argv, maxPRVerifyCheckTimeout)
 		chk := verifyCmdResultToCheck(name, PRCheckKindAffectedTests, g.Targets, res)
-		if chk.Status == PRCheckFailed {
-			if baseRes, ok := runBaseline(g.WorkDir, g.Argv); ok {
+		if chk.Status == PRCheckFailed && baseline != nil && ctx.Err() == nil {
+			if !baseReady {
+				baseReady = true
+				baseDir, baseRunner, baseCleanup, baseErr = baseline(ctx)
+			}
+			if baseErr == nil && baseRunner != nil && baselineHasTargets(baseDir, g) {
+				baseRes := baseRunner(ctx, filepath.Join(baseDir, filepath.FromSlash(g.WorkDir)), g.Argv, maxPRVerifyCheckTimeout)
 				baseChk := verifyCmdResultToCheck(name, PRCheckKindAffectedTests, g.Targets, baseRes)
-				if baseChk.Status != PRCheckPassed {
+				chk.DurationMS += baseRes.DurationMS
+				missingNewCrate := g.Kind == testplan.LangRust && strings.Contains(baseRes.Output, "did not match any packages")
+				if baseChk.Status != PRCheckPassed && !missingNewCrate {
 					chk.Status = PRCheckNotRun
-					chk.Reason = fmt.Sprintf("unchanged-tree baseline also %s (%s); cannot attribute failure to this change", baseChk.Status, baseChk.Reason)
+					chk.Reason = fmt.Sprintf("command also %s on the unchanged tree (%s): %s", baseChk.Status, baseChk.Reason, chk.Reason)
 				}
 			}
 		}
@@ -588,8 +647,18 @@ func (m *PRReviewModule) verifyAutoFixTestsGate(ctx context.Context, checkout, w
 		}
 		runner = affectedTestsGateRunner(wtDir, checkout)
 	}
+	var baseline baselineCheckFunc
+	if checkout != "" && checkout != wtDir {
+		baseline = func(context.Context) (string, PRVerifyCmdRunner, func(), error) {
+			baseRunner := m.Deps.RunVerificationCmd
+			if baseRunner == nil {
+				baseRunner = affectedTestsGateRunner(checkout, checkout)
+			}
+			return checkout, baseRunner, func() {}, nil
+		}
+	}
 	var refused, undecided error
-	for _, tc := range runAffectedTestsGate(ctx, wtDir, changed, reached, true, runner) {
+	for _, tc := range runAffectedTestsGate(ctx, wtDir, changed, reached, true, runner, baseline) {
 		notes = append(notes, fmt.Sprintf("%s:%s", tc.Name, tc.Status))
 		why := formatAutoFixCheckError(tc)
 		switch {

@@ -603,11 +603,8 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	rustChanged := changedRustFiles(changed)
 	if runAffected {
 		if affectedTestsGateOn() && execAllowed && len(changed) > 0 {
-			var baselineRunner PRVerifyCmdRunner
-			if strings.TrimSpace(params.BaseSHA) != "" {
-				baselineRunner = m.Deps.RunVerificationCmd
-			}
-			checks = append(checks, runAffectedTestsGateWithBaseline(ctx, root, params.BaseSHA, changed, testPaths, false, runner, baselineRunner)...)
+			baseline := gitBaselineCheck(root, params.BaseSHA, params.HeadSHA, m.Deps.RunVerificationCmd)
+			checks = append(checks, runAffectedTestsGate(ctx, root, changed, testPaths, false, runner, baseline)...)
 		} else if len(testPaths) == 0 && len(rustChanged) == 0 {
 			checks = append(checks, PRVerificationCheck{
 				Name:   "affected_tests",
