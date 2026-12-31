@@ -21,7 +21,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/testplan"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
+	"github.com/bharathvbcr/Manvi/manvi/gitversion"
 	"github.com/bharathvbcr/Manvi/manvi/sandbox"
 )
 
@@ -46,18 +48,24 @@ func affectedTestsGateOn() bool { return os.Getenv(affectedTestsGateEnv) == "1" 
 // affectedTestsGateScratch is inside the sandbox's own /tmp, never the host's.
 const affectedTestsGateScratch = "/tmp/manvi-affected-tests"
 
-// affectedTestsGateBuildEnv points build tools at the sandbox's private
-// temporary directory. The checkout and the user's caches stay read-only.
-func affectedTestsGateBuildEnv() []string {
+// affectedTestsGateBuildEnv points build tools at writable locations inside the
+// sandbox: caches in its private /tmp and Cargo's target directory inside the
+// in-memory private copy of checkoutDir so tests that invoke cargo from target/
+// stay under the workspace. The host checkout and user caches stay read-only.
+func affectedTestsGateBuildEnv(checkoutDir string) []string {
 	name := "manvi"
 	if u, err := user.Current(); err == nil && u.Username != "" {
 		name = u.Username
+	}
+	cargoTargetDir := affectedTestsGateScratch + "/target"
+	if checkoutDir != "" {
+		cargoTargetDir = filepath.Join(checkoutDir, "target")
 	}
 	return []string{
 		"USER=" + name, // HOME already says as much, and tests ask for it
 		"XDG_RUNTIME_DIR=" + affectedTestsGateScratch + "/run",
 		"GOCACHE=" + affectedTestsGateScratch + "/go-build",
-		"CARGO_TARGET_DIR=" + affectedTestsGateScratch + "/target",
+		"CARGO_TARGET_DIR=" + cargoTargetDir,
 		"CARGO_INCREMENTAL=0",
 		"TMPDIR=/tmp", "TMP=/tmp", "TEMP=/tmp", // the host's may not be writable here
 		"CARGO_PROFILE_DEV_DEBUG=0", // the directory is memory-backed
@@ -233,7 +241,7 @@ func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
 		cmd.ExtraFiles = append(cmd.ExtraFiles, wrapped.ExtraFiles...)
 		proc.ConfigureGroup(cmd)
 		cmd.Dir = at
-		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), affectedTestsGateBuildEnv()...)
+		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), affectedTestsGateBuildEnv(at)...)
 		archive, writer := io.Pipe()
 		copied := make(chan error, 1)
 		go func() {
@@ -383,8 +391,12 @@ func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.P
 	for rel := range strings.SplitSeq(".git\x00"+string(ignored), "\x00") {
 		rel = strings.TrimSuffix(rel, "/")
 		switch path.Base(rel) {
-		case ".", ".devmap", "target", "coverage", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache":
-			continue // empty, or something the command makes for itself
+		case ".", ".devmap", "target", "coverage", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+			"book", "build", "dist", "out", "_build", "htmlcov",
+			".next", ".nuxt", ".svelte-kit", ".turbo", ".parcel-cache",
+			".vite", ".vitest", ".jest", ".tox", ".nox", ".hypothesis", ".eggs",
+			".coverage", "test-results", "playwright-report", "tmp":
+			continue // empty, or build/test output the command creates or replaces in the private copy
 		}
 		info, err := os.Lstat(filepath.Join(at, filepath.FromSlash(rel)))
 		if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) || seen[rel] {
@@ -402,11 +414,116 @@ func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.P
 	return names, out, nil
 }
 
+// baselineCheckFunc lazily materializes the unchanged base tree and returns a
+// runner for it along with a cleanup callback. Called only when a planned test
+// command fails on the changed tree.
+type baselineCheckFunc func(ctx context.Context) (baseDir string, baseRunner PRVerifyCmdRunner, cleanup func(), err error)
+
+// gitBaselineCheck returns a baselineCheckFunc that checks out the merge base
+// (or baseSHA when headSHA is empty) into a temporary detached worktree on
+// demand and cleans it up when done.
+func gitBaselineCheck(root, baseSHA, headSHA string, injected PRVerifyCmdRunner) baselineCheckFunc {
+	baseSHA = strings.TrimSpace(baseSHA)
+	headSHA = strings.TrimSpace(headSHA)
+	if baseSHA == "" {
+		return nil
+	}
+	return func(ctx context.Context) (string, PRVerifyCmdRunner, func(), error) {
+		ref := baseSHA
+		if headSHA != "" {
+			if mb, err := prMergeBase(ctx, root, baseSHA, headSHA); err == nil {
+				ref = mb
+			}
+		}
+		resolved, err := scanGit(ctx, root, "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("resolve baseline ref %q: %w", ref, err)
+		}
+		sha := strings.TrimSpace(string(resolved))
+		if !isPRReviewSHA40(sha) {
+			return "", nil, nil, fmt.Errorf("baseline ref %q resolved to invalid commit %q", ref, sha)
+		}
+		wtParent, err := os.MkdirTemp("", "manvi-baseline-wt-*")
+		if err != nil {
+			return "", nil, nil, fmt.Errorf("create baseline worktree dir: %w", err)
+		}
+		wtDir := filepath.Join(wtParent, "wt")
+		wtAddArgs := []string{"worktree", "add"}
+		if gitversion.SupportsRelativeWorktreePaths(ctx, root) {
+			wtAddArgs = append(wtAddArgs, "--relative-paths")
+		}
+		wtAddArgs = append(wtAddArgs, "--detach", wtDir, sha)
+		if _, err := scanGit(ctx, root, wtAddArgs...); err != nil {
+			_ = os.RemoveAll(wtParent)
+			return "", nil, nil, fmt.Errorf("create baseline worktree at %s: %w", sha, err)
+		}
+		cleanup := func() {
+			rmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancel()
+			_, _ = scanGit(rmCtx, root, "worktree", "remove", "--force", wtDir)
+			_ = os.RemoveAll(wtParent)
+		}
+		baseRunner := injected
+		if baseRunner == nil {
+			baseRunner = affectedTestsGateRunner(wtDir, root)
+		}
+		return wtDir, baseRunner, cleanup, nil
+	}
+}
+
+// baselineHasTargets reports whether the group's working directory and any
+// explicit file or Go package targets already exist on the unchanged tree.
+// A newly added test file or package that fails on the changed tree must not
+// be downgraded just because it does not exist on the base commit.
+func baselineHasTargets(baseDir string, g testplan.Group) bool {
+	baseWorkDir := filepath.Join(baseDir, filepath.FromSlash(g.WorkDir))
+	info, err := os.Stat(baseWorkDir)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	if g.Kind == testplan.LangGo {
+		for _, target := range g.Targets {
+			if target == "" || target == "./..." || target == "..." {
+				continue
+			}
+			if _, err := os.Stat(filepath.Join(baseWorkDir, filepath.FromSlash(target))); err != nil {
+				return false
+			}
+		}
+	}
+	for _, f := range g.Files {
+		if f == "" {
+			continue
+		}
+		_, errRoot := os.Stat(filepath.Join(baseDir, filepath.FromSlash(f)))
+		_, errWork := os.Stat(filepath.Join(baseWorkDir, filepath.FromSlash(f)))
+		if errRoot != nil && errWork != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // runAffectedTestsGate plans and runs. It always returns at least one check, so
 // a selection of nothing is reported as not run and never as silence. whole is for
-// a list of reached tests that was computed for other changes than these.
-func runAffectedTestsGate(ctx context.Context, root string, changed, reached []string, whole bool, runner PRVerifyCmdRunner) []PRVerificationCheck {
+// a list of reached tests that was computed for other changes than these. When
+// baseline is non-nil and a planned command fails, the same command is replayed
+// against the unchanged tree; if it also fails there, the check is downgraded
+// to PRCheckNotRun with the baseline failure reason.
+func runAffectedTestsGate(ctx context.Context, root string, changed, reached []string, whole bool, runner PRVerifyCmdRunner, baseline baselineCheckFunc) []PRVerificationCheck {
 	groups, unplaced := planAffectedTestsGate(root, changed, reached, whole)
+	var (
+		baseReady   bool
+		baseErr     error
+		baseDir     string
+		baseRunner  PRVerifyCmdRunner
+		baseCleanup func()
+	)
+	defer func() {
+		if baseCleanup != nil {
+			baseCleanup()
+		}
+	}()
 	var checks []PRVerificationCheck
 	for i, g := range groups {
 		name := "affected_tests:" + g.Kind
@@ -419,7 +536,24 @@ func runAffectedTestsGate(ctx context.Context, root string, changed, reached []s
 			continue
 		}
 		res := runner(ctx, filepath.Join(root, filepath.FromSlash(g.WorkDir)), g.Argv, maxPRVerifyCheckTimeout)
-		checks = append(checks, verifyCmdResultToCheck(name, PRCheckKindAffectedTests, g.Targets, res))
+		chk := verifyCmdResultToCheck(name, PRCheckKindAffectedTests, g.Targets, res)
+		if chk.Status == PRCheckFailed && baseline != nil && ctx.Err() == nil {
+			if !baseReady {
+				baseReady = true
+				baseDir, baseRunner, baseCleanup, baseErr = baseline(ctx)
+			}
+			if baseErr == nil && baseRunner != nil && baselineHasTargets(baseDir, g) {
+				baseRes := baseRunner(ctx, filepath.Join(baseDir, filepath.FromSlash(g.WorkDir)), g.Argv, maxPRVerifyCheckTimeout)
+				baseChk := verifyCmdResultToCheck(name, PRCheckKindAffectedTests, g.Targets, baseRes)
+				chk.DurationMS += baseRes.DurationMS
+				missingNewCrate := g.Kind == testplan.LangRust && strings.Contains(baseRes.Output, "did not match any packages")
+				if baseChk.Status != PRCheckPassed && !missingNewCrate {
+					chk.Status = PRCheckNotRun
+					chk.Reason = fmt.Sprintf("command also %s on the unchanged tree (%s): %s", baseChk.Status, baseChk.Reason, chk.Reason)
+				}
+			}
+		}
+		checks = append(checks, chk)
 	}
 	if len(unplaced) > 0 {
 		checks = append(checks, PRVerificationCheck{Name: "affected_tests:unsupported", Kind: PRCheckKindAffectedTests, Status: PRCheckNotRun,
@@ -446,8 +580,18 @@ func (m *PRReviewModule) verifyAutoFixTestsGate(ctx context.Context, checkout, w
 		}
 		runner = affectedTestsGateRunner(wtDir, checkout)
 	}
+	var baseline baselineCheckFunc
+	if checkout != "" && checkout != wtDir {
+		baseline = func(context.Context) (string, PRVerifyCmdRunner, func(), error) {
+			baseRunner := m.Deps.RunVerificationCmd
+			if baseRunner == nil {
+				baseRunner = affectedTestsGateRunner(checkout, checkout)
+			}
+			return checkout, baseRunner, func() {}, nil
+		}
+	}
 	var refused, undecided error
-	for _, tc := range runAffectedTestsGate(ctx, wtDir, changed, reached, true, runner) {
+	for _, tc := range runAffectedTestsGate(ctx, wtDir, changed, reached, true, runner, baseline) {
 		notes = append(notes, fmt.Sprintf("%s:%s", tc.Name, tc.Status))
 		why := fmt.Errorf("affected test check %s %s: %s", tc.Name, tc.Status, tc.Reason)
 		switch {

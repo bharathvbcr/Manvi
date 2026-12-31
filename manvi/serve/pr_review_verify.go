@@ -396,7 +396,8 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	testPaths := collectAffectedTestPaths(blast, slicesIn)
 	if runAffected {
 		if affectedTestsGateOn() && execAllowed && len(changed) > 0 {
-			checks = append(checks, runAffectedTestsGate(ctx, root, changed, testPaths, false, runner)...)
+			baseline := gitBaselineCheck(root, params.BaseSHA, params.HeadSHA, m.Deps.RunVerificationCmd)
+			checks = append(checks, runAffectedTestsGate(ctx, root, changed, testPaths, false, runner, baseline)...)
 		} else if len(testPaths) == 0 {
 			checks = append(checks, PRVerificationCheck{
 				Name:   "affected_tests",
