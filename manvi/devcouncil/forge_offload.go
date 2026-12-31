@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry"
@@ -325,14 +327,65 @@ func forgeRouteEnvForWithPressure(dir string, hostBrokerActive bool, brokerSock 
 	return env
 }
 
+// forgeOffloadOutcome captures the result of one forge-route offload attempt,
+// including an optional sanitized Forge job ID and any fallback reason when
+// execution fell back to Mac.
+type forgeOffloadOutcome struct {
+	outText        string
+	exitCode       int
+	timedOut       bool
+	runErr         error
+	offloaded      bool
+	fallbackReason string
+	jobID          string
+}
+
+// Compiled on first use: nothing here is needed at startup, and package-level
+// regexps count against the init budget.
+var (
+	forgeJobLineRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)^forge(?:-route|-sched)?:.*?\b(?:offloaded to forge job|identical job|job)\s+([A-Za-z0-9._:-]+)`)
+	})
+	forgeJobKVRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)(?:^|\s)(?:forge_job_id|job_id)=([A-Za-z0-9._:-]+)`)
+	})
+)
+
+// extractForgeJobID parses an optional Forge job ID emitted by forge-route,
+// forge, or forge-sched and sanitizes it with sanitizeAdvisoryLine.
+func extractForgeJobID(output string) string {
+	for _, rawLine := range strings.Split(strings.ReplaceAll(output, "\r", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if m := forgeJobLineRe().FindStringSubmatch(line); len(m) == 2 {
+			if id := sanitizeForgeJobID(m[1]); id != "" {
+				return id
+			}
+		}
+		if m := forgeJobKVRe().FindStringSubmatch(line); len(m) == 2 {
+			if id := sanitizeForgeJobID(m[1]); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
+}
+
+func sanitizeForgeJobID(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), ".,;:)]}")
+	return sanitizeAdvisoryLine(trimmed)
+}
+
 // tryForgeOffload attempts to offload an eligible heavy build/test command via
 // forge-route after EvaluateCommand, EvaluateRedirectsOpsInRoot, and guardBegin
 // have already succeeded. It returns offloaded=false whenever forge-route is
 // unavailable, disabled, or requests local fallback (exit 78), so the caller
 // falls back cleanly to local contained execution.
 func (r *Registry) tryForgeOffload(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool) {
-	outText, exitCode, timedOut, runErr, offloaded, _ = r.tryForgeOffloadDetailed(ctx, command)
-	return outText, exitCode, timedOut, runErr, offloaded
+	out := r.tryForgeOffloadDetailed(ctx, command)
+	return out.outText, out.exitCode, out.timedOut, out.runErr, out.offloaded
 }
 
 const forgeRouteLocalPrefix = "forge-route: local ("
@@ -358,14 +411,15 @@ func extractForgeFallbackDetail(raw string) string {
 
 // tryForgeOffloadDetailed is tryForgeOffload with a concise, sanitized
 // single-line fallbackReason populated whenever an attempted offload falls back
-// to local execution (forge-route launch failure or exit 78).
-func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool, fallbackReason string) {
+// to local execution (forge-route launch failure or exit 78), plus an optional
+// sanitized Forge job ID when forge-route emits one.
+func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) forgeOffloadOutcome {
 	if !looksOffloadableCommand(command) {
-		return "", 0, false, nil, false, ""
+		return forgeOffloadOutcome{}
 	}
 	bin := r.resolveForgeRouteBin()
 	if bin == "" {
-		return "", 0, false, nil, false, ""
+		return forgeOffloadOutcome{}
 	}
 	brokerSock := r.macLeaseBrokerSock()
 	if brokerSock != "" && validateMacLeaseSockPath(brokerSock, r.deps.Root) != nil {
@@ -388,26 +442,38 @@ func (r *Registry) tryForgeOffloadDetailed(ctx context.Context, command string) 
 		gracefulStop: forgeOffloadGracefulStop,
 	})
 	if res.timedOut {
-		return string(res.stdout), 0, true, nil, true, ""
+		out := string(res.stdout)
+		return forgeOffloadOutcome{
+			outText:   out,
+			timedOut:  true,
+			offloaded: true,
+			jobID:     extractForgeJobID(out),
+		}
 	}
 	if res.failedToRun() {
 		// Never block local execution if forge-route cannot be launched.
 		detail := sanitizeAdvisoryLine(res.err.Error())
 		if detail == "" {
-			return "", 0, false, nil, false, "forge-route launch failed"
+			return forgeOffloadOutcome{fallbackReason: "forge-route launch failed"}
 		}
-		return "", 0, false, nil, false, "forge-route launch failed: " + detail
+		return forgeOffloadOutcome{fallbackReason: "forge-route launch failed: " + detail}
 	}
 	if res.exitCode == forgeRouteFallbackCode {
 		detail := extractForgeFallbackDetail(string(res.stdout))
 		if detail == "" {
-			return "", 0, false, nil, false, "forge-route requested local fallback (exit 78)"
+			return forgeOffloadOutcome{fallbackReason: "forge-route requested local fallback (exit 78)"}
 		}
-		return "", 0, false, nil, false, "forge-route local fallback (exit 78): " + detail
+		return forgeOffloadOutcome{fallbackReason: "forge-route local fallback (exit 78): " + detail}
 	}
 	output := string(res.stdout)
+	jobID := extractForgeJobID(output)
 	if res.stdoutNote != "" && !strings.Contains(output, res.stdoutNote) {
 		output = strings.TrimRight(output, "\n") + "\n" + res.stdoutNote + "\n"
 	}
-	return output, res.exitCode, false, nil, true, ""
+	return forgeOffloadOutcome{
+		outText:   output,
+		exitCode:  res.exitCode,
+		offloaded: true,
+		jobID:     jobID,
+	}
 }

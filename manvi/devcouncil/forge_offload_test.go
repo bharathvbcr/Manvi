@@ -23,6 +23,11 @@ import (
 	"github.com/bharathvbcr/Manvi/manvi/tools"
 )
 
+// offloadParts spreads an outcome for assertions on all of its parts.
+func offloadParts(o forgeOffloadOutcome) (outText string, exitCode int, timedOut bool, runErr error, offloaded bool, fallbackReason string) {
+	return o.outText, o.exitCode, o.timedOut, o.runErr, o.offloaded, o.fallbackReason
+}
+
 func TestLooksOffloadableCommand(t *testing.T) {
 	yes := []string{
 		"go test -race ./...",
@@ -902,7 +907,7 @@ exit 78
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
-		_, _, timedOut, runErr, offloaded, reason := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
 		if offloaded || timedOut || runErr != nil {
 			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
 		}
@@ -924,7 +929,7 @@ exit 78
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
-		_, _, timedOut, runErr, offloaded, reason := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
 		if offloaded || timedOut || runErr != nil {
 			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
 		}
@@ -941,7 +946,7 @@ exit 78
 			t.Fatal(err)
 		}
 		reg := &Registry{deps: Deps{Root: dir, ForgeRouteBin: fakeBin}}
-		_, _, timedOut, runErr, offloaded, reason := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		_, _, timedOut, runErr, offloaded, reason := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
 		if offloaded || timedOut || runErr != nil {
 			t.Fatalf("got offloaded=%v timedOut=%v runErr=%v, want local fallback", offloaded, timedOut, runErr)
 		}
@@ -1038,7 +1043,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		go func() {
-			out, code, timedOut, runErr, offloaded, fb := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+			out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
 			done <- offloadOutcome{out, code, timedOut, runErr, offloaded, fb}
 		}()
 
@@ -1099,7 +1104,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		out, code, timedOut, runErr, offloaded, fb := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
 		if !offloaded || timedOut || runErr != nil || code != 2 || fb != "" {
 			t.Fatalf("unexpected outcome: offloaded=%v code=%d timedOut=%v err=%v fb=%q", offloaded, code, timedOut, runErr, fb)
 		}
@@ -1136,7 +1141,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		out, code, timedOut, runErr, offloaded, fb := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
 		if !offloaded || timedOut || runErr != nil || code != 0 || fb != "" {
 			t.Fatalf("unexpected outcome: offloaded=%v code=%d timedOut=%v err=%v fb=%q", offloaded, code, timedOut, runErr, fb)
 		}
@@ -1172,7 +1177,7 @@ func TestTryForgeOffloadStreamsLiveOutputAndKeepsFailureTail(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 
-		out, code, timedOut, runErr, offloaded, fb := reg.tryForgeOffloadDetailed(ctx, "go test ./...")
+		out, code, timedOut, runErr, offloaded, fb := offloadParts(reg.tryForgeOffloadDetailed(ctx, "go test ./..."))
 		if offloaded || timedOut || runErr != nil || code != 0 || out != "" {
 			t.Fatalf("unexpected fallback outcome: offloaded=%v code=%d timedOut=%v err=%v out=%q", offloaded, code, timedOut, runErr, out)
 		}

@@ -233,7 +233,11 @@ func (l *Loop) recordCallOutcome(out *Outcome, scope callScope, id llm.CallID, n
 	}
 
 	ev, err := l.log.Append(session.ToolResult, session.ToolResultData{
-		ToolCallID: id, Text: result.Text, Content: result.Content, IsError: result.IsError,
+		ToolCallID:    id,
+		Text:          result.Text,
+		Content:       result.Content,
+		IsError:       result.IsError,
+		ExecPlacement: result.ExecPlacement,
 	})
 	if err != nil {
 		return err

@@ -1,6 +1,7 @@
 package devcouncil
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -130,13 +131,15 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 	const localExecTimeout = 5 * time.Minute
 	activeTimeout := localExecTimeout
 	start := time.Now()
+	plan := cmdclassify.Split(args.Command, nil)
 	var (
 		outText   string
 		exitCode  int
 		timedOut  bool
 		runErr    error
-		offloaded bool
+		executed  bool
 		advisory  execAdvisory
+		placement *tools.ExecPlacement
 	)
 	var (
 		leaseNotes   []string
@@ -146,19 +149,31 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 		offloadCtx, offloadCancel := context.WithTimeout(ctx, offloadTimeout)
 		defer offloadCancel()
 		activeTimeout = offloadTimeout
-		if plan := cmdclassify.Split(args.Command, nil); plan.Route == cmdclassify.RouteSplit {
+		if plan.Route == cmdclassify.RouteSplit {
 			split := r.execSplitCommand(ctx, offloadCtx, offloadTimeout, localExecTimeout, plan.Phases, &advisory, &leaseNotes)
 			if split.refused != nil {
 				return *split.refused
 			}
 			outText, exitCode, timedOut, runErr, leaseLossErr = split.out, split.exitCode, split.timedOut, split.runErr, split.leaseLossErr
 			activeTimeout = split.timeout
-			offloaded = true
+			placement = buildSplitExecPlacement(plan.Reason, split.phases)
+			executed = true
 		} else {
-			outText, exitCode, timedOut, runErr, offloaded, advisory.ForgeFallback = r.tryForgeOffloadDetailed(offloadCtx, args.Command)
+			off := r.tryForgeOffloadDetailed(offloadCtx, args.Command)
+			if off.offloaded {
+				outText, exitCode, timedOut, runErr = off.outText, off.exitCode, off.timedOut, off.runErr
+				placement = &tools.ExecPlacement{
+					Placement:   "forge",
+					RouteReason: sanitizeAdvisoryLine(plan.Reason),
+					ForgeJobID:  off.jobID,
+				}
+				executed = true
+			} else if off.fallbackReason != "" {
+				advisory.addForgeFallback(0, off.fallbackReason)
+			}
 		}
 	}
-	if !offloaded {
+	if !executed {
 		activeTimeout = localExecTimeout
 		start = time.Now()
 		local := r.execLocalPhase(ctx, args.Command, localExecTimeout, &advisory, &leaseNotes)
@@ -166,22 +181,19 @@ func (r *Registry) execCommand(ctx context.Context, call tools.Call) tools.Resul
 			return *local.refused
 		}
 		outText, exitCode, timedOut, runErr, leaseLossErr = local.out, local.exitCode, local.timedOut, local.runErr, local.leaseLossErr
+		placement = &tools.ExecPlacement{
+			Placement:   "mac",
+			RouteReason: localExecRouteReason(plan, offloadTimeout, advisory.ForgeFallback),
+		}
 	}
 	elapsed := time.Since(start)
 
 	var res tools.Result
 	if leaseLossErr != nil {
 		leaseNotes = append(leaseNotes, fmt.Sprintf("mac lease lost during execution: %v", leaseLossErr))
-		msg := fmt.Sprintf("command cancelled due to Mac build lease loss (%v)", leaseLossErr)
-		if trimmed := strings.TrimRight(outText, "\n"); trimmed != "" {
-			msg += ":\n" + trimmed
-		}
-		res = annotate(tools.Result{
-			Text:    msg,
-			IsError: true,
-		}, decision)
+		res = leaseLossResult(decision, outText, leaseLossErr, placement)
 	} else {
-		res = r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed, activeTimeout)
+		res = r.commandResult(args.Command, decision, outText, exitCode, timedOut, runErr, elapsed, activeTimeout, placement)
 	}
 	// After the command however it ended, including a timeout or a failure.
 	guardFinished = true
@@ -271,17 +283,21 @@ type phaseOutcome struct {
 	runErr       error
 	leaseLossErr error
 	refused      *tools.Result
+	phases       []tools.ExecPhasePlacement
 }
 
 // execSplitCommand runs the forge phase and then the local one, as `&&` or `;`
 // between them says. A phase that forge hands back runs locally.
 func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTimeout, localTimeout time.Duration, phases []cmdclassify.Phase, advisory *execAdvisory, leaseNotes *[]string) phaseOutcome {
 	var res phaseOutcome
-	appendOut := func(s string) {
-		if res.out != "" && s != "" && !strings.HasSuffix(res.out, "\n") {
+	appendPhaseOut := func(pp tools.ExecPhasePlacement, s string) {
+		if res.out != "" && !strings.HasSuffix(res.out, "\n") {
 			res.out += "\n"
 		}
-		res.out += s
+		res.out += formatPhaseBoundary(pp)
+		if s != "" {
+			res.out += "\n" + s
+		}
 	}
 	for i, phase := range phases {
 		if i > 0 && phase.Operator == "&&" && res.exitCode != 0 {
@@ -291,16 +307,34 @@ func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTime
 			res.runErr = err // cancelled: `;` must not start the next phase
 			break
 		}
+		phaseIdx := i + 1
+		pp := tools.ExecPhasePlacement{
+			Index:        phaseIdx,
+			PlannedRoute: string(phase.Route),
+			Operator:     phase.Operator,
+			RouteReason:  sanitizeAdvisoryLine(phase.Reason),
+		}
 		var (
 			out       string
 			offloaded bool
-			fallback  string
 		)
 		if phase.Route == cmdclassify.RouteForge {
 			res.timeout = offloadTimeout
-			out, res.exitCode, res.timedOut, res.runErr, offloaded, fallback = r.tryForgeOffloadDetailed(offloadCtx, phase.Command)
-			if advisory.ForgeFallback == "" {
-				advisory.ForgeFallback = fallback
+			off := r.tryForgeOffloadDetailed(offloadCtx, phase.Command)
+			if off.offloaded {
+				offloaded = true
+				pp.ActualHost = "forge"
+				pp.ForgeJobID = off.jobID
+				pp.ExitCode = off.exitCode
+				pp.TimedOut = off.timedOut
+				if off.runErr != nil {
+					pp.Error = sanitizeAdvisoryLine(off.runErr.Error())
+				}
+				out, res.exitCode, res.timedOut, res.runErr = off.outText, off.exitCode, off.timedOut, off.runErr
+			} else if off.fallbackReason != "" {
+				fb := sanitizeAdvisoryLine(off.fallbackReason)
+				pp.FallbackReason = fb
+				advisory.addForgeFallback(phaseIdx, fb)
 			}
 		}
 		if !offloaded {
@@ -314,14 +348,127 @@ func (r *Registry) execSplitCommand(ctx, offloadCtx context.Context, offloadTime
 				res.refused = refused
 				return res
 			}
+			pp.ActualHost = "mac"
+			pp.ExitCode = local.exitCode
+			pp.TimedOut = local.timedOut
+			if err := cmp.Or(local.leaseLossErr, local.runErr); err != nil {
+				pp.Error = sanitizeAdvisoryLine(err.Error())
+			}
 			out, res.exitCode, res.timedOut, res.timeout, res.runErr, res.leaseLossErr = local.out, local.exitCode, local.timedOut, local.timeout, local.runErr, local.leaseLossErr
 		}
-		appendOut(out)
+		res.phases = append(res.phases, pp)
+		appendPhaseOut(pp, out)
 		if res.timedOut || res.runErr != nil || res.leaseLossErr != nil {
 			break
 		}
 	}
 	return res
+}
+
+func localExecRouteReason(plan cmdclassify.Plan, offloadTimeout time.Duration, fallback string) string {
+	if fb := sanitizeAdvisoryLine(fallback); fb != "" {
+		return fb
+	}
+	if (plan.Route == cmdclassify.RouteForge || plan.Route == cmdclassify.RouteSplit) && offloadTimeout == 0 {
+		if forgeOffloadEnabled() {
+			return "forge-route binary unavailable"
+		}
+		return "forge offload disabled"
+	}
+	return sanitizeAdvisoryLine(plan.Reason)
+}
+
+func buildSplitExecPlacement(planReason string, phases []tools.ExecPhasePlacement) *tools.ExecPlacement {
+	var (
+		sawForge   bool
+		sawMac     bool
+		forgeJobID string
+	)
+	for _, p := range phases {
+		switch p.ActualHost {
+		case "forge":
+			sawForge = true
+			if forgeJobID == "" && p.ForgeJobID != "" {
+				forgeJobID = p.ForgeJobID
+			}
+		case "mac":
+			sawMac = true
+		}
+	}
+	agg := "mac"
+	switch {
+	case sawForge && sawMac:
+		agg = "split"
+	case sawForge:
+		agg = "forge"
+	}
+	return &tools.ExecPlacement{
+		Placement:   agg,
+		RouteReason: sanitizeAdvisoryLine(planReason),
+		ForgeJobID:  sanitizeAdvisoryLine(forgeJobID),
+		Phases:      slices.Clone(phases),
+	}
+}
+
+func formatPhaseBoundary(pp tools.ExecPhasePlacement) string {
+	meta := pp.ActualHost
+	if pp.ForgeJobID != "" {
+		meta += ", job_id=" + pp.ForgeJobID
+	}
+	if pp.FallbackReason != "" {
+		meta += ", fallback from forge"
+	}
+	return fmt.Sprintf("--- phase %d (%s) ---", pp.Index, meta)
+}
+
+func formatExecPlacementHeader(p *tools.ExecPlacement) string {
+	if p == nil || p.Placement == "" {
+		return ""
+	}
+	parts := []string{"placement=" + p.Placement}
+	if p.ForgeJobID != "" {
+		parts = append(parts, "job_id="+p.ForgeJobID)
+	}
+	if p.RouteReason != "" {
+		parts = append(parts, "reason="+p.RouteReason)
+	}
+	return "[exec-placement: " + strings.Join(parts, " ") + "]"
+}
+
+// failingPhase is the phase a failed split command's result is about: the last
+// one that ran, since that is whose exit code, timeout and error are reported.
+func failingPhase(p *tools.ExecPlacement) (tools.ExecPhasePlacement, bool) {
+	if p == nil || len(p.Phases) == 0 {
+		return tools.ExecPhasePlacement{}, false
+	}
+	last := p.Phases[len(p.Phases)-1]
+	return last, last.TimedOut || last.Error != "" || last.ExitCode != 0
+}
+
+// withPlacementHeader puts the line that says where a command ran above body.
+func withPlacementHeader(placement *tools.ExecPlacement, body string) string {
+	if header := formatExecPlacementHeader(placement); header != "" {
+		return header + "\n" + body
+	}
+	return body
+}
+
+// leaseLossResult is what the model is told about a command that was cancelled
+// because its Mac build lease was lost.
+func leaseLossResult(decision policy.Decision, outText string, lossErr error, placement *tools.ExecPlacement) tools.Result {
+	where := ""
+	if ph, ok := failingPhase(placement); ok {
+		where = fmt.Sprintf(" (phase %d on %s)", ph.Index, ph.ActualHost)
+	}
+	msg := fmt.Sprintf("command cancelled%s due to Mac build lease loss (%v)", where, lossErr)
+	if trimmed := strings.TrimRight(outText, "\n"); trimmed != "" {
+		msg += ":\n" + trimmed
+	}
+	return annotate(tools.Result{
+		Text:          withPlacementHeader(placement, msg),
+		IsError:       true,
+		ExecPlacement: placement,
+	}, decision)
 }
 
 func formatExecTimeout(d time.Duration) string {
@@ -356,24 +503,51 @@ func (r *Registry) demoteYoloUnreadableCommand(d policy.Decision) policy.Decisio
 }
 
 // commandResult is what the model is told about a command that ran.
-func (r *Registry) commandResult(command string, decision policy.Decision, outText string, exitCode int, timedOut bool, runErr error, elapsed, timeout time.Duration) tools.Result {
+func (r *Registry) commandResult(command string, decision policy.Decision, outText string, exitCode int, timedOut bool, runErr error, elapsed, timeout time.Duration, placement *tools.ExecPlacement) tools.Result {
 	if timedOut {
+		var body string
+		if ph, ok := failingPhase(placement); ok {
+			body = fmt.Sprintf("command timed out after %s (phase %d on %s):\n%s", formatExecTimeout(timeout), ph.Index, ph.ActualHost, outText)
+		} else {
+			body = fmt.Sprintf("command timed out after %s:\n%s", formatExecTimeout(timeout), outText)
+		}
 		return annotate(tools.Result{
-			Text:    fmt.Sprintf("command timed out after %s:\n%s", formatExecTimeout(timeout), outText),
-			IsError: true,
+			Text:          withPlacementHeader(placement, body),
+			IsError:       true,
+			ExecPlacement: placement,
 		}, decision)
 	}
 	if runErr != nil {
+		var body string
+		if ph, ok := failingPhase(placement); ok && ph.Error != "" {
+			body = fmt.Sprintf("failed to execute command %q (phase %d on %s): %v", command, ph.Index, ph.ActualHost, runErr)
+		} else {
+			body = fmt.Sprintf("failed to execute command %q: %v", command, runErr)
+		}
+		if outText != "" {
+			body += "\n" + outText
+		}
 		return annotate(tools.Result{
-			Text:    fmt.Sprintf("failed to execute command %q: %v", command, runErr),
-			IsError: true,
+			Text:          strings.TrimRight(withPlacementHeader(placement, body), "\n"),
+			IsError:       true,
+			ExecPlacement: placement,
 		}, decision)
 	}
 
-	resultText := fmt.Sprintf("exit code %d (took %s)\n%s", exitCode, elapsed.Round(time.Millisecond), outText)
+	var resultText string
+	if exitCode != 0 {
+		if ph, ok := failingPhase(placement); ok {
+			resultText = fmt.Sprintf("exit code %d (phase %d on %s, took %s)\n%s", exitCode, ph.Index, ph.ActualHost, elapsed.Round(time.Millisecond), outText)
+		} else {
+			resultText = fmt.Sprintf("exit code %d (took %s)\n%s", exitCode, elapsed.Round(time.Millisecond), outText)
+		}
+	} else {
+		resultText = fmt.Sprintf("exit code %d (took %s)\n%s", exitCode, elapsed.Round(time.Millisecond), outText)
+	}
 	return annotate(tools.Result{
-		Text:    strings.TrimRight(resultText, "\n"),
-		IsError: exitCode != 0,
+		Text:          strings.TrimRight(withPlacementHeader(placement, resultText), "\n"),
+		IsError:       exitCode != 0,
+		ExecPlacement: placement,
 	}, decision)
 }
 
@@ -433,9 +607,14 @@ type clampAdvisory struct {
 	Note          string
 }
 
+type forgeFallbackEntry struct {
+	Phase  int // 0 for whole-command, 1-based for split phases
+	Reason string
+}
+
 // execAdvisory captures structured slowdown diagnostics for one
 // devcouncil_exec_command invocation: local parallelism clamping and any
-// Forge offload fallback reason.
+// Forge offload fallback reasons.
 type execAdvisory struct {
 	Tier               string
 	PressureLevel      int
@@ -443,6 +622,21 @@ type execAdvisory struct {
 	ModifiedVars       []string
 	ClampNote          string
 	ForgeFallback      string
+	ForgeFallbacks     []forgeFallbackEntry
+}
+
+func (a *execAdvisory) addForgeFallback(phase int, reason string) {
+	fb := sanitizeAdvisoryLine(reason)
+	if fb == "" {
+		return
+	}
+	if a.ForgeFallback == "" {
+		a.ForgeFallback = fb
+	}
+	a.ForgeFallbacks = append(a.ForgeFallbacks, forgeFallbackEntry{
+		Phase:  phase,
+		Reason: fb,
+	})
 }
 
 func (a *execAdvisory) applyClamp(c clampAdvisory) {
@@ -457,12 +651,22 @@ func (a *execAdvisory) applyClamp(c clampAdvisory) {
 }
 
 func (a execAdvisory) empty() bool {
-	return a.ClampNote == "" && a.ForgeFallback == "" && len(a.ModifiedVars) == 0
+	return a.ClampNote == "" && a.ForgeFallback == "" && len(a.ForgeFallbacks) == 0 && len(a.ModifiedVars) == 0
 }
 
 func (a execAdvisory) degradedEntries() []string {
 	var out []string
-	if fb := sanitizeAdvisoryLine(a.ForgeFallback); fb != "" {
+	if len(a.ForgeFallbacks) > 0 {
+		for _, entry := range a.ForgeFallbacks {
+			if fb := sanitizeAdvisoryLine(entry.Reason); fb != "" {
+				if entry.Phase > 0 {
+					out = append(out, fmt.Sprintf("forge_offload_fallback (phase %d): %s", entry.Phase, fb))
+				} else {
+					out = append(out, "forge_offload_fallback: "+fb)
+				}
+			}
+		}
+	} else if fb := sanitizeAdvisoryLine(a.ForgeFallback); fb != "" {
 		out = append(out, "forge_offload_fallback: "+fb)
 	}
 	if note := sanitizeAdvisoryLine(a.ClampNote); note != "" {
@@ -476,7 +680,17 @@ func (a execAdvisory) banner() string {
 		return ""
 	}
 	var parts []string
-	if fb := sanitizeAdvisoryLine(a.ForgeFallback); fb != "" {
+	if len(a.ForgeFallbacks) > 0 {
+		for _, entry := range a.ForgeFallbacks {
+			if fb := sanitizeAdvisoryLine(entry.Reason); fb != "" {
+				if entry.Phase > 0 {
+					parts = append(parts, fmt.Sprintf("forge_fallback_phase_%d=%s", entry.Phase, fb))
+				} else {
+					parts = append(parts, "forge_fallback="+fb)
+				}
+			}
+		}
+	} else if fb := sanitizeAdvisoryLine(a.ForgeFallback); fb != "" {
 		parts = append(parts, "forge_fallback="+fb)
 	}
 	if a.ClampedMaxParallel > 0 {
