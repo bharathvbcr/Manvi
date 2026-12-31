@@ -43,7 +43,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           EVENT_ACTION: ${{ github.event.action }}
-          HELD_FILES: '^\.github/|^(verify\.sh|action\.yml)$|^scripts/(verify|check|release|fetch-modules|go-race)[^/]*$|(^|/)(go\.mod|go\.work|module-pins\.txt|upstream\.lock\.json|(tool-)?versions\.env|deps\.lock|\.bun-version|rust-toolchain(\.toml)?)$|^app/engine/Cargo\.toml$'
+          HELD_FILES: '^\.github/|^(verify\.sh|action\.yml)$|^scripts/(verify|check|release|fetch-modules|go-race|ci-route)[^/]*$|(^|/)(go\.mod|go\.work|module-pins\.txt|upstream\.lock\.json|(tool-)?versions\.env|deps\.lock|\.bun-version|rust-toolchain(\.toml)?)$|^app/engine/Cargo\.toml$'
         run: |
           set -euo pipefail
           if [ -z "$GH_TOKEN" ]; then

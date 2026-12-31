@@ -31,28 +31,7 @@ name: verify
 on:
   push:
     branches: [main, 'release/v*']
-  workflow_call:
-    inputs:
-      run_gate:
-        description: "Run the go-test, rust, checks, and bench OS matrix legs"
-        required: false
-        type: boolean
-        default: true
-      run_windows:
-        description: "Run the Windows Go and native crate check job"
-        required: false
-        type: boolean
-        default: true
-      run_devcouncil_main_compat:
-        description: "Run the DevCouncil main contract parity job"
-        required: false
-        type: boolean
-        default: true
-      run_source_parity:
-        description: "Run the source-only parity gate"
-        required: false
-        type: boolean
-        default: true
+  pull_request:
   workflow_dispatch:
 
 # A superseded push has nothing to say about the branch's current head. The
@@ -77,6 +56,39 @@ permissions:
 # directories of the same repository, so they carry the same SHA as actions/cache.
 
 jobs:
+  # A pull request that changes prose only leaves out what cannot answer
+  # differently: the second platform's Go and Rust legs, Windows, and the check
+  # against DevCouncil's main. Every leg still runs on Linux, where the tests
+  # that read the documents are.
+  #
+  # Every consumer below asks for docs_only to be exactly 'true' and runs under
+  # !cancelled(), so when this job fails, or is skipped on a push, everything
+  # runs. The required checks "checks (<os>)" and "bench (<os>)" are never left
+  # out and must keep these names: a job skipped by `if`, or one called through
+  # another workflow, reports under a different one, and the pull request would
+  # wait for it for good (scripts/ci-route.test.mjs).
+  route:
+    name: route
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      docs_only: ${{ steps.route.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Which files changed
+        id: route
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          bash scripts/ci-route.sh "$BASE_SHA" "$HEAD_SHA" | tee -a "$GITHUB_OUTPUT"
+
   # verify.sh is one script and one leg per job here: `--leg` selects a region of
   # it, so the legs run in parallel and this gate takes as long as its slowest leg
   # rather than the sum. (The windows job runs alongside it and is bounded
@@ -93,7 +105,8 @@ jobs:
   # key, and a leg's cache holds what that leg builds.
   gate:
     name: ${{ matrix.leg }} (${{ matrix.os }})
-    if: ${{ inputs.run_gate != false }}
+    needs: route
+    if: ${{ !cancelled() }}
     runs-on: ${{ matrix.os }}
     # An explicit bound, because the default is six hours and a wedged step
     # would hold the runner for all of them. A leg is measured in minutes; this
@@ -111,6 +124,9 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
         leg: [go-test, rust, checks, bench]
+        # Each leg keeps one platform: an `include` entry whose leg was excluded
+        # everywhere would become a job of its own, with no platform.
+        exclude: ${{ fromJSON(needs.route.outputs.docs_only == 'true' && '[{"os":"macos-latest","leg":"go-test"},{"os":"macos-latest","leg":"rust"}]' || '[]') }}
         include:
           - leg: go-test
             go: true
@@ -573,7 +589,8 @@ jobs:
   # bound, not an exclusion: a test that needs longer fails here, by name.
   windows:
     name: go test (windows-latest)
-    if: ${{ inputs.run_windows != false }}
+    needs: route
+    if: ${{ !cancelled() && needs.route.outputs.docs_only != 'true' }}
     runs-on: windows-latest
     # Cold, the first cargo build of rusqlite is most of the compile and is done
     # by its own step below; each package's tests are bounded at 20 minutes.
@@ -820,7 +837,8 @@ jobs:
   # DevCouncil are caught before users install incompatible main binaries.
   devcouncil-main-compat:
     name: DevCouncil main contract parity
-    if: ${{ inputs.run_devcouncil_main_compat != false }}
+    needs: route
+    if: ${{ !cancelled() && needs.route.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
@@ -894,7 +912,6 @@ jobs:
   # serve.ops.schema.json digest/checksums without building binaries.
   source-parity:
     name: Source parity gate
-    if: ${{ inputs.run_source_parity != false }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
