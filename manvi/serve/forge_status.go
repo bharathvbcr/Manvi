@@ -2,11 +2,9 @@ package serve
 
 import (
 	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log/slog"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -42,20 +40,6 @@ type forgeCachedProbe struct {
 	FetchedAt time.Time      `json:"fetched_at"`
 	Status    jsontext.Value `json:"status,omitempty"`
 	Error     string         `json:"error,omitempty"`
-}
-
-// forgeSpoolStatus is forge-route's view of the Forge spool. Updated and
-// Slots are pointers/maps so a cache that leaves them out is told apart from
-// one that reports them: either missing makes Forge unavailable.
-type forgeSpoolStatus struct {
-	hosttelemetry.Envelope
-	Updated      *time.Time         `json:"updated"`
-	Tier         string             `json:"tier"`
-	Reasons      []string           `json:"reasons,omitempty"`
-	Slots        map[string]int     `json:"slots_in_force"`
-	Queue        []jsontext.Value   `json:"queue"`
-	ActiveDedupe []jsontext.Value   `json:"active_dedupe,omitempty"`
-	ClassETASec  map[string]float64 `json:"class_eta_sec,omitempty"`
 }
 
 // ForgeOffloadEnabled reports whether the operator enabled forge-route offload
@@ -182,64 +166,39 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	if rawStatus == "" || rawStatus == "null" {
 		return forgeUnavailable("no forge status in cache", cp.FetchedAt, "")
 	}
-	var st forgeSpoolStatus
-	if err := json.Unmarshal(cp.Status, &st); err != nil {
+	gate, err := hosttelemetry.ParseForgeStatusGate(cp.Status)
+	if err != nil {
+		if errors.Is(err, hosttelemetry.ErrUnsupportedVersion) {
+			slog.Warn("serve: rejected forge status envelope", "path", path, "err", err)
+			res := forgeUnavailable(fmt.Sprintf("%v: %v", ErrUnsupportedSchemaVersion, err), cp.FetchedAt, "")
+			res.SchemaError = true
+			return res
+		}
+		if errors.Is(err, hosttelemetry.ErrUnexpectedKind) {
+			slog.Warn("serve: rejected forge status envelope", "path", path, "err", err)
+			return forgeUnavailable(fmt.Sprintf("forge status invalid envelope: %v", err), cp.FetchedAt, "")
+		}
 		slog.Warn("serve: rejected forge status payload", "path", path, "err", err)
 		return forgeUnavailable(fmt.Sprintf("forge status unreadable: %v", err), cp.FetchedAt, "")
 	}
-	if st.SchemaVersion != hosttelemetry.SchemaVersion || st.Kind != hosttelemetry.KindForgeStatus {
-		slog.Warn("serve: rejected forge status envelope", "path", path, "schema_version", st.SchemaVersion, "kind", st.Kind)
-		msg := fmt.Sprintf("forge status invalid envelope (schema_version=%d kind=%q)", st.SchemaVersion, st.Kind)
-		isSchemaErr := st.SchemaVersion != hosttelemetry.SchemaVersion
-		if isSchemaErr {
-			msg = fmt.Sprintf("%v: forge status version %d (supported: %d)", ErrUnsupportedSchemaVersion, st.SchemaVersion, hosttelemetry.SchemaVersion)
-		}
-		res := forgeUnavailable(msg, cp.FetchedAt, "")
-		res.SchemaError = isSchemaErr
+	avail := hosttelemetry.EvaluateForgeAvailability(gate, hosttelemetry.ForgeAvailabilityOptions{
+		Now:          now,
+		MaxAge:       defaultForgeStatusMaxAge,
+		MaxClockSkew: hosttelemetry.MaxCrossHostClockSkew,
+		// Only heavy work is ever admitted on Forge's account.
+		Class:       "heavy",
+		MaxClassETA: forgeMaxHeavyETA(),
+		MaxQueue:    defaultForgeMaxQueue,
+	})
+	if !avail.Available {
+		res := forgeUnavailable(avail.Reason, cp.FetchedAt, avail.Tier)
+		res.StaleOrMissing = avail.Stale
 		return res
-	}
-	tier := strings.ToLower(strings.TrimSpace(st.Tier))
-	switch {
-	case st.Updated == nil || st.Updated.IsZero():
-		return forgeUnavailable("forge status has no updated time", cp.FetchedAt, tier)
-	case hosttelemetry.CheckRemoteTimestamp(*st.Updated, now) != nil:
-		return forgeUnavailable("forge status updated time is in the future", cp.FetchedAt, tier)
-	case now.Sub(*st.Updated) > defaultForgeStatusMaxAge:
-		res := forgeUnavailable(fmt.Sprintf("forge status is stale (%s old)", now.Sub(*st.Updated).Round(time.Second)), cp.FetchedAt, tier)
-		res.StaleOrMissing = true
-		return res
-	}
-	if tier != "clear" && tier != "elevated" {
-		reason := fmt.Sprintf("forge tier is %s", tier)
-		if tier == "" {
-			reason = "forge tier is unknown"
-		}
-		if len(st.Reasons) > 0 {
-			reason += " (" + strings.Join(st.Reasons, "; ") + ")"
-		}
-		return forgeUnavailable(reason, cp.FetchedAt, tier)
-	}
-	if st.Slots == nil {
-		return forgeUnavailable("forge status has no slots_in_force", cp.FetchedAt, tier)
-	}
-	if st.Slots["heavy"] <= 0 {
-		return forgeUnavailable(fmt.Sprintf("forge has 0 heavy slots available at tier %s", tier), cp.FetchedAt, tier)
-	}
-	if heavyETA, hasHeavyETA := st.ClassETASec["heavy"]; hasHeavyETA {
-		maxETA := forgeMaxHeavyETA()
-		if math.IsNaN(heavyETA) || math.IsInf(heavyETA, 0) || heavyETA < 0 {
-			return forgeUnavailable("forge status has invalid heavy queue ETA", cp.FetchedAt, tier)
-		}
-		if heavyETA > maxETA.Seconds() {
-			return forgeUnavailable(fmt.Sprintf("forge heavy queue ETA %.0fs exceeds limit %.0fs", heavyETA, maxETA.Seconds()), cp.FetchedAt, tier)
-		}
-	} else if len(st.Queue) >= defaultForgeMaxQueue {
-		return forgeUnavailable(fmt.Sprintf("forge queue is full (%d/%d)", len(st.Queue), defaultForgeMaxQueue), cp.FetchedAt, tier)
 	}
 	return ForgeStatus{
 		Available: true,
-		Tier:      tier,
-		Reason:    fmt.Sprintf("forge tier %s available", tier),
+		Tier:      avail.Tier,
+		Reason:    avail.Reason,
 		FetchedAt: cp.FetchedAt,
 	}
 }

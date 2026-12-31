@@ -146,14 +146,19 @@ func isUnknownMemberErr(err error) bool {
 // exceeds now by more than MaxCrossHostClockSkew. If now is zero, time.Now() is
 // used; a zero ts is ignored so callers can report missing timestamps directly.
 func CheckRemoteTimestamp(ts, now time.Time) error {
+	return checkTimestampSkew(ts, now, MaxCrossHostClockSkew)
+}
+
+// checkTimestampSkew is CheckRemoteTimestamp with the caller's own allowance.
+func checkTimestampSkew(ts, now time.Time, maxSkew time.Duration) error {
 	if ts.IsZero() {
 		return nil
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
-	if ts.After(now.Add(MaxCrossHostClockSkew)) {
-		return fmt.Errorf("%w: remote timestamp %s is after now %s (max skew %s)", ErrFutureTimestamp, ts.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano), MaxCrossHostClockSkew)
+	if ts.After(now.Add(maxSkew)) {
+		return fmt.Errorf("%w: remote timestamp %s is after now %s (max skew %s)", ErrFutureTimestamp, ts.UTC().Format(time.RFC3339Nano), now.UTC().Format(time.RFC3339Nano), maxSkew)
 	}
 	return nil
 }
