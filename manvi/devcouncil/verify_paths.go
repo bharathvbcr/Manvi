@@ -520,6 +520,11 @@ func (r *Registry) runVerifyCommand(ctx context.Context, command string, report 
 			report.Degraded = append(report.Degraded, fmt.Sprintf("forge offload refused: %v", err))
 			return
 		}
+		// The gates and the critic run after this command on the same ctx, so an
+		// offload takes at most half of what the caller has left.
+		if deadline, ok := ctx.Deadline(); ok {
+			d = min(d, max((time.Until(deadline)/2).Truncate(time.Second), time.Second))
+		}
 		offloadTimeout = d
 	}
 

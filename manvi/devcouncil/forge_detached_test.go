@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -213,6 +214,26 @@ func TestSplitCommandStopsAtAPhaseForgeLost(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err == nil {
 		t.Error("the local phase ran after the lost one")
+	}
+}
+
+// The gates and the critic run on the same deadline after the command, so an
+// offload that hangs may not use all of it.
+func TestVerifyCommandOffloadLeavesTimeForTheOtherChecks(t *testing.T) {
+	reg, calls := fakeForge(t, "exec sleep 60")
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	report := PathReport{Verdict: VerdictPassed}
+	reg.runVerifyCommand(ctx, "go test ./...", &report)
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("the offload used up its caller's whole deadline: %v", err)
+	}
+	degraded := strings.Join(report.Degraded, "\n")
+	if report.Verdict != VerdictDegraded || !regexp.MustCompile(`did not finish within [1-9]s`).MatchString(degraded) {
+		t.Errorf("verdict = %q degraded = %q, want the timeout that applied, under 10s", report.Verdict, degraded)
+	}
+	if c := forgeCalls(t, calls, "cancel"); len(c) != 1 {
+		t.Errorf("cancel calls = %q, want one", c)
 	}
 }
 
