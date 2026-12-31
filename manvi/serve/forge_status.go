@@ -19,11 +19,8 @@ import (
 const (
 	defaultForgeCacheMaxAge  = 30 * time.Second
 	defaultForgeStatusMaxAge = 20 * time.Second
-	// defaultForgeClockSkew bounds accepted forward wall-clock drift between the
-	// remote Forge host (which stamps status.updated) and the local host.
-	defaultForgeClockSkew   = 5 * time.Second
-	defaultForgeMaxQueue    = 6
-	defaultForgeMaxHeavyETA = 5 * time.Minute
+	defaultForgeMaxQueue     = 6
+	defaultForgeMaxHeavyETA  = 5 * time.Minute
 	// maxForgeCacheBytes bounds one read of forge-route's status cache.
 	maxForgeCacheBytes = 1 << 20
 )
@@ -134,9 +131,9 @@ func sanitizeForgeCacheReadError(err error) string {
 // file is trusted only under the rules the host state file is: opened without
 // following a symlink, a regular file owned by this user and writable by no one
 // else, at most 1 MiB. A missing, untrusted, corrupt or stale cache, a
-// fetched_at in the future or an updated more than defaultForgeClockSkew ahead
-// of now, and a status without updated or without slots_in_force all read as
-// unavailable.
+// fetched_at in the future, an updated time more than
+// hosttelemetry.MaxCrossHostClockSkew in the future, and a status without
+// updated or without slots_in_force all read as unavailable.
 func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) ForgeStatus {
 	if strings.TrimSpace(path) == "" {
 		path = defaultForgeCacheFile()
@@ -205,7 +202,7 @@ func ReadCachedForgeStatus(path string, now time.Time, maxAge time.Duration) For
 	switch {
 	case st.Updated == nil || st.Updated.IsZero():
 		return forgeUnavailable("forge status has no updated time", cp.FetchedAt, tier)
-	case st.Updated.After(now.Add(defaultForgeClockSkew)):
+	case hosttelemetry.CheckRemoteTimestamp(*st.Updated, now) != nil:
 		return forgeUnavailable("forge status updated time is in the future", cp.FetchedAt, tier)
 	case now.Sub(*st.Updated) > defaultForgeStatusMaxAge:
 		res := forgeUnavailable(fmt.Sprintf("forge status is stale (%s old)", now.Sub(*st.Updated).Round(time.Second)), cp.FetchedAt, tier)

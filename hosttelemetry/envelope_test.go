@@ -250,4 +250,51 @@ func TestReadSnapshotFreshRejectsFutureTimestampAndUntrustedFile(t *testing.T) {
 			t.Fatalf("ValidateTrustedFileInfo(foreign uid) = %v, want ErrUntrustedFile", err)
 		}
 	})
+
+	t.Run("local_state_file_rejects_small_forward_skew", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "state.json")
+		if err := WriteSnapshotAtomic(p, calmSnap(now.Add(time.Millisecond))); err != nil {
+			t.Fatalf("WriteSnapshotAtomic: %v", err)
+		}
+		_, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
+		if fresh || !errors.Is(err, ErrFutureTimestamp) {
+			t.Fatalf("ReadSnapshotFresh(+1ms) = (fresh=%v, err=%v), want ErrFutureTimestamp", fresh, err)
+		}
+	})
+}
+
+func TestCheckRemoteTimestamp(t *testing.T) {
+	if MaxCrossHostClockSkew != 5*time.Second {
+		t.Fatalf("MaxCrossHostClockSkew = %s, want 5s", MaxCrossHostClockSkew)
+	}
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+
+	cases := []struct {
+		name    string
+		ts      time.Time
+		wantErr bool
+	}{
+		{name: "zero_timestamp_ignored", ts: time.Time{}, wantErr: false},
+		{name: "past_1s_accepted", ts: now.Add(-time.Second), wantErr: false},
+		{name: "0s_skew_accepted", ts: now, wantErr: false},
+		{name: "900ms_skew_accepted", ts: now.Add(900 * time.Millisecond), wantErr: false},
+		{name: "5s_skew_accepted", ts: now.Add(MaxCrossHostClockSkew), wantErr: false},
+		{name: "5s_plus_1ns_skew_rejected", ts: now.Add(MaxCrossHostClockSkew + time.Nanosecond), wantErr: true},
+		{name: "6s_skew_rejected", ts: now.Add(6 * time.Second), wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckRemoteTimestamp(tc.ts, now)
+			if tc.wantErr {
+				if !errors.Is(err, ErrFutureTimestamp) {
+					t.Fatalf("CheckRemoteTimestamp(%s, %s) = %v, want wrapped ErrFutureTimestamp", tc.ts, now, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("CheckRemoteTimestamp(%s, %s) = %v, want nil", tc.ts, now, err)
+			}
+		})
+	}
 }
