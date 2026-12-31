@@ -192,7 +192,7 @@ type ModuleConfig struct {
 	// Refused fields, when set, say why the person's setting runs nothing.
 	MapRefused, VerifierRefused, GrepRefused string
 	// VerifierRejected says a dcverify was found at start and not taken.
-	VerifierRejected bool
+	VerifierRejected      bool
 	Scrubber              *credentials.Scrubber
 	ArmScrubber           func(s *credentials.Scrubber, r *credentials.Resolver)
 	NewSessionLog         func() *session.Log

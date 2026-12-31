@@ -494,9 +494,9 @@ func serveCommandRun(out, notes io.Writer, loadReg func() (*flags.Registry, erro
 		critic := newServeCritic(reg)
 		critic.egress.Program = egressProgram
 		verify, err = serve.NewVerifyRunner(serve.VerifyDeps{
-			Client:         client,
-			Critic:         critic,
-			Command:        operatorVerifyCommand(),
+			Client:          client,
+			Critic:          critic,
+			Command:         operatorVerifyCommand(),
 			VerifierBinary:  verifierProgram.Path,
 			VerifierChosen:  verifierProgram.Chosen,
 			VerifierRefused: verifierProgram.Refused,

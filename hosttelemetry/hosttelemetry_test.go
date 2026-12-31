@@ -1,13 +1,13 @@
 package hosttelemetry
 
 import (
-	"strconv"
 	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"

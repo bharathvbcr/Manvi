@@ -36,12 +36,12 @@ func TestWorkerPropagatesRefusedCodebaseProgramOverrides(t *testing.T) {
 	signingKeyPath, _ := writeTestSigningKey(t, tmp, "manvi-worker-refusal-key")
 
 	cases := []struct {
-		name           string
-		cfg            workerCLIConfig
-		env            map[string]string
-		wantMapErr     string
-		wantVerifyRef  string
-		wantGrepRef    string
+		name          string
+		cfg           workerCLIConfig
+		env           map[string]string
+		wantMapErr    string
+		wantVerifyRef string
+		wantGrepRef   string
 	}{
 		{
 			name: "map bare name via env",

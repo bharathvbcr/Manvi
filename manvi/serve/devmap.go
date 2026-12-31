@@ -234,12 +234,17 @@ func (p *WarmDevmapPool) entryLocked(canon, program string, resolveErr error, id
 	if existing, ok := p.clients[id]; ok {
 		return existing
 	}
+	// A refusal owns no child, so it takes no slot, and it is judged afresh on
+	// the next request: a kept one would outlive the reason for it.
+	if resolveErr != nil {
+		return p.unpooled(canon, program, resolveErr)
+	}
 	if len(p.clients) >= maxWarmDevmapPoolEntries && !p.evictOldestIdleLocked() {
 		return p.unpooled(canon, program, resolveErr)
 	}
 	c := mapclient.New(program, canon)
 	c.EnableWarmMCP()
-	w := &PooledDevmap{pool: p, root: canon, id: id, client: c, resolveErr: resolveErr, pooled: true, lastUsed: p.now()}
+	w := &PooledDevmap{pool: p, root: canon, id: id, client: c, pooled: true, lastUsed: p.now()}
 	p.clients[id] = w
 	return w
 }
@@ -326,9 +331,6 @@ func (p *WarmDevmapPool) reap() {
 // mapclient start a replacement child, and nothing else would stop it.
 func (w *PooledDevmap) lease(ctx context.Context) (*mapclient.Client, func()) {
 	c, done, _ := w.leaseWithErr(ctx)
-	if done == nil {
-		done = func() {}
-	}
 	return c, done
 }
 
@@ -361,7 +363,7 @@ func (w *PooledDevmap) leaseWithErr(ctx context.Context) (*mapclient.Client, fun
 		}
 		target = p.entryLocked(canon, program, resolveErr, id, usable)
 	}
-	if !target.pooled || target.resolveErr != nil {
+	if !target.pooled {
 		dropped := p.takePendingLocked()
 		p.mu.Unlock()
 		p.retire(dropped)

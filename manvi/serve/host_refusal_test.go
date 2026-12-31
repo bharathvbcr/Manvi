@@ -62,6 +62,14 @@ func TestWarmDevmapPoolPropagatesRepoLocalAndSlowLookupErrors(t *testing.T) {
 			t.Errorf("Status err leaked synthetic path: %v", err)
 		}
 		standIn.Untouched(t)
+
+		// A refusal is not kept: a program that is fine by the next request runs.
+		pool.mu.Lock()
+		kept := len(pool.clients)
+		pool.mu.Unlock()
+		if w.pooled || kept != 0 {
+			t.Errorf("a refused program is pooled (pooled=%v, entries=%d)", w.pooled, kept)
+		}
 	})
 
 	t.Run("slow lookup returns *hostprogram.SlowLookup without synthetic path", func(t *testing.T) {
