@@ -9,7 +9,7 @@ use crate::{
     wayland,
 };
 use atspi::{
-    AccessibilityConnection, CoordType, Interface, ObjectRefOwned, Role, State,
+    AccessibilityConnection, CoordType, Interface, ObjectRefOwned, Role, State, StateSet,
     proxy::{
         accessible::ObjectRefExt, action::ActionProxy, component::ComponentProxy,
         editable_text::EditableTextProxy, text::TextProxy, value::ValueProxy,
@@ -18,11 +18,11 @@ use atspi::{
 };
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
-    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Receipt,
-    ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor,
-    VisualMatch, Window, WorkerRequest, bounded_text, check_chord_scope, check_unobscured,
-    chord_key, chord_recipient, encode_screenshot, err, now_ms, observe_requested,
-    revalidate_visual, same_target, settle_attach, validate_state,
+    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle,
+    READBACK_WINDOW_MS, Receipt, ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode,
+    TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest, bounded_text, check_chord_scope,
+    check_unobscured, chord_key, chord_recipient, elapsed_ms, encode_screenshot, err, now_ms,
+    observe_requested, read_back, revalidate_visual, same_target, settle_attach, validate_state,
 };
 use serde_json::{Value, json};
 use std::{
@@ -662,6 +662,26 @@ async fn join3<F1: Future, F2: Future, F3: Future>(
     let ((a, b), c) = join2(join2(f1, f2), f3).await;
     (a, b, c)
 }
+/// `on`, `off` or `mixed` for a control that has such a state. Toolkits report a
+/// toggle button that is down as checked, pressed or both.
+fn toggle_state(role: Role, state: StateSet) -> Option<String> {
+    let down = match role {
+        Role::CheckBox | Role::RadioButton | Role::CheckMenuItem | Role::RadioMenuItem => {
+            state.contains(State::Checked)
+        }
+        Role::ToggleButton => state.contains(State::Checked) || state.contains(State::Pressed),
+        _ => return None,
+    };
+    let name = if state.contains(State::Indeterminate) {
+        "mixed"
+    } else if down {
+        "on"
+    } else {
+        "off"
+    };
+    Some(name.into())
+}
+
 /// One node and the children to walk next. The calls are pipelined on one
 /// connection: each is a D-Bus round trip, and a walk makes several per node.
 async fn describe_with_children(
@@ -697,10 +717,17 @@ async fn describe_with_children(
         Role::Label => "text",
         Role::CheckBox => "checkbox",
         Role::RadioButton => "radio",
+        Role::ToggleButton => "toggle",
         Role::ComboBox => "combo_box",
         Role::ScrollPane => "scroll_area",
         Role::Table => "table",
         Role::TableRow => "row",
+        Role::PopupMenu => "popup_menu",
+        Role::MenuBar => "menu_bar",
+        Role::Menu => "menu",
+        Role::MenuItem | Role::CheckMenuItem | Role::RadioMenuItem => "menu_item",
+        Role::PageTab => "tab",
+        Role::PageTabList => "tab_list",
         _ => "group",
     };
     // AccessKit currently exposes Editable + Text without EditableText. Such
@@ -777,6 +804,8 @@ async fn describe_with_children(
         handle: NodeHandle::os_path(path),
         password: role == Role::PasswordText,
         source: None,
+        toggle_state: toggle_state(role, state),
+        focused: state.contains(State::Focused),
     };
     Ok((node, children))
 }
@@ -1171,6 +1200,7 @@ async fn act(
         input_stamp: post_stamp,
         script_result: None,
         timings: ReceiptTimings::dispatched(dispatch_started),
+        readback: None,
     })
 }
 /// The keyboard as it was when the strokes were planned.
@@ -1500,6 +1530,7 @@ async fn act_visual(
         input_stamp: Some(post_stamp),
         script_result: None,
         timings: ReceiptTimings::dispatched(dispatch_started),
+        readback: None,
     })
 }
 
@@ -1587,6 +1618,8 @@ fn execute_probe(rt: &tokio::runtime::Runtime, deadline: Instant) -> Result<Valu
             .unwrap_or(PortalAvailability::NONE);
         return Ok(json!({
             "protocol_version": 1,
+            "action_readback": true,
+            "sensitive_action_hint": true,
             "platform": "linux",
             "architecture": std::env::consts::ARCH,
             "session": session.as_str(),
@@ -1628,6 +1661,8 @@ fn execute_probe(rt: &tokio::runtime::Runtime, deadline: Instant) -> Result<Valu
     };
     Ok(json!({
         "protocol_version": 1,
+        "action_readback": true,
+        "sensitive_action_hint": true,
         "platform": "linux",
         "architecture": std::env::consts::ARCH,
         "session": session.as_str(),
@@ -1657,7 +1692,8 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
         .enable_time()
         .build()
         .map_err(native)?;
-    let deadline = Instant::now() + WORKER_TIMEOUT;
+    let started = Instant::now();
+    let deadline = started + WORKER_TIMEOUT;
 
     if request.op == "probe" {
         return execute_probe(&rt, deadline);
@@ -1767,7 +1803,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 .expected_state
                 .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
             request.mode.admit(&target)?;
-            let receipt = match target {
+            let mut receipt = match &target {
                 ResolvedTarget::Semantic { node } => block_on_bounded(
                     &rt,
                     deadline,
@@ -1775,7 +1811,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                         &display,
                         &connection,
                         &window,
-                        &node,
+                        node,
                         &action,
                         &expected_state,
                         &expected_nodes,
@@ -1790,7 +1826,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                         &display,
                         &connection,
                         &window,
-                        &visual,
+                        visual,
                         &request
                             .visual_anchor
                             .ok_or_else(|| err("invalid_request", "Visual anchor required"))?,
@@ -1802,6 +1838,25 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     ),
                 )?,
             };
+            let mut source = LinuxSource {
+                display: &display,
+                connection: &connection,
+                rt: &rt,
+                window_id: u32::try_from(window.window_id).map_err(native)?,
+                // One walk more than the readback waits; the action is sent, so
+                // its receipt must not wait for a provider that hangs.
+                deadline: deadline
+                    .min(Instant::now() + Duration::from_millis(2 * READBACK_WINDOW_MS)),
+            };
+            read_back(
+                &mut source,
+                &window,
+                &expected_nodes,
+                &target,
+                &action,
+                elapsed_ms(started),
+                &mut receipt,
+            );
             serde_json::to_value(receipt).map_err(native)
         }
         _ => Err(err("unknown_operation", "Unknown native helper operation")),

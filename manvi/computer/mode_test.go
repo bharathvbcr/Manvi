@@ -146,7 +146,7 @@ func TestPerformRefocusBypassesFocusInNonDriveModes(t *testing.T) {
 			Step:     workflow.Step{ID: "search", Kind: "press", Target: "search", Effect: "read"},
 			Selector: workflow.Selector{Name: "Search"},
 		}
-		res := perform(context.Background(), opts, opts.Session, nil, cmd, [32]byte{}, nil)
+		res := perform(context.Background(), opts, opts.Session, nil, cmd, [32]byte{}, nil, nil)
 		if res.err != nil {
 			t.Fatalf("perform(%s) err=%v", mode, res.err)
 		}

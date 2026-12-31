@@ -273,8 +273,14 @@ func (p PrivacyPolicy) redactNodes(nodes []Node) ([]Node, []bool) {
 			bounds := *node.Bounds
 			n.Bounds = &bounds
 		}
+		if node.ToggleState != nil {
+			s := *node.ToggleState
+			n.ToggleState = &s
+		}
 		n.Name = p.Scrub(n.Name)
-		if node.Value != nil {
+		if node.Password {
+			n.Value = nil
+		} else if node.Value != nil {
 			v := p.Scrub(*node.Value)
 			n.Value = &v
 		}
@@ -289,8 +295,41 @@ func (p PrivacyPolicy) redactNodes(nodes []Node) ([]Node, []bool) {
 		if plan.sensitive[i] || (hide.value && n.Value != nil) {
 			v := redactedText
 			n.Value = &v
+			n.ToggleState = nil
 		}
 		out[i] = n
 	}
 	return out, plan.sensitive
+}
+
+// SanitizeReceipt returns a copy of r whose readback holds no secret. target is
+// the node the action addressed, if known.
+func (p PrivacyPolicy) SanitizeReceipt(r Receipt, target *Node) Receipt {
+	out := ownedReceipt(r)
+	rb := out.Readback
+	if rb == nil {
+		return out
+	}
+	m := p.matcher()
+	hidden := rb.TargetSecure || p.hidesNode(target) || p.sensitiveWith(m, Node{Role: rb.TargetRole, Name: rb.TargetName})
+	for _, value := range []*string{rb.TargetValue, rb.PreviousValue} {
+		hidden = hidden || (value != nil && m.carries(*value))
+	}
+	if hidden {
+		rb.TargetSecure = true
+		rb.TargetValue, rb.PreviousValue = nil, nil
+		rb.ToggleState, rb.PreviousToggleState = nil, nil
+		if rb.ValueSkippedReason == "" {
+			rb.ValueSkippedReason = "privacy_policy"
+		}
+	}
+	rb.TargetName = p.Scrub(rb.TargetName)
+	rb.WindowTitle = p.Scrub(rb.WindowTitle)
+	return out
+}
+
+// hidesNode reports whether n, raw or already sanitized, is a control whose
+// value the policy hides.
+func (p PrivacyPolicy) hidesNode(n *Node) bool {
+	return n != nil && (n.Password || (n.Value != nil && *n.Value == redactedText) || p.sensitive(*n))
 }

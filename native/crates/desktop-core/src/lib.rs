@@ -6,6 +6,7 @@ mod frame;
 pub mod ocr;
 mod overlay;
 mod privacy;
+mod readback;
 mod sandbox;
 mod sandbox_io;
 mod visual;
@@ -29,6 +30,10 @@ pub use overlay::{OverlayCommand, OverlayReceipt, OverlaySurface, OverlayVerb, s
 pub use privacy::{
     CapturePlan, PASSWORD_MANAGER_APPS, PASSWORD_MANAGER_TITLES, TargetBinding, VisibleWindow,
     blackout_rgba, hidden_after_grab, is_password_manager, is_password_node, mask_password_fields,
+};
+pub use readback::{
+    ActionReadback, READBACK_MAX_SPENT_MS, READBACK_POLL_INTERVAL_MS, READBACK_WINDOW_MS,
+    has_active_menu_layer, read_back,
 };
 pub use sandbox::{
     DEFAULT_DENIED_PATH_SEGMENTS, DEFAULT_SCRIPT_TIMEOUT_MS, MAX_SANDBOX_ENTRIES, MAX_SCRIPT_ARGS,
@@ -577,6 +582,11 @@ pub struct Node {
     /// its pixels are blacked out before the image leaves the helper.
     #[serde(default, skip_serializing_if = "is_false")]
     pub password: bool,
+    /// `on`, `off` or `mixed` for a control that has such a state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toggle_state: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub focused: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -1037,6 +1047,10 @@ pub struct Action {
     pub approval_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_scope: Option<String>,
+    /// Host privacy hint: when true, the target is protected by PrivacyPolicy
+    /// and post-action readback must never return raw values across IPC.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sensitive: bool,
 }
 
 impl Action {
@@ -1187,6 +1201,9 @@ pub struct Receipt {
     pub script_result: Option<ScriptExecutionResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timings: Option<ReceiptTimings>,
+    /// What the accessibility tree showed after the action; see [`read_back`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readback: Option<ActionReadback>,
 }
 
 impl ReceiptTimings {
@@ -1211,6 +1228,7 @@ impl Receipt {
             input_stamp: None,
             script_result: None,
             timings: None,
+            readback: None,
         }
     }
 }
@@ -1264,6 +1282,8 @@ pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
                 n.editable,
                 &n.actions,
                 n.password,
+                &n.toggle_state,
+                n.focused,
             ))
             .map_err(|e| DesktopError::new("serialization", e.to_string()))
         })
@@ -1314,6 +1334,12 @@ pub fn state_difference(expected: &[Node], actual: &[Node]) -> String {
             }
             if before.password != after.password {
                 fields.push("password");
+            }
+            if before.toggle_state != after.toggle_state {
+                fields.push("toggle_state");
+            }
+            if before.focused != after.focused {
+                fields.push("focused");
             }
             if !fields.is_empty() {
                 total += 1;
@@ -1520,6 +1546,7 @@ mod tests {
             effect: Effect::Change,
             approval_id: None,
             recovery_scope: None,
+            sensitive: false,
         };
         let hash = a.binding("s", "r", 1).unwrap();
         assert_ne!(hash, a.binding("s", "r", 2).unwrap());
@@ -1554,6 +1581,7 @@ mod tests {
             effect: Effect::Read,
             approval_id: None,
             recovery_scope: None,
+            sensitive: false,
         };
         a.validate().unwrap();
         a.recovery_scope = Some("dismiss_overlay:1".into());
@@ -1657,6 +1685,7 @@ mod tests {
             input_stamp: None,
             script_result: None,
             timings: None,
+            readback: None,
         };
         let json = serde_json::to_value(&receipt).unwrap();
         assert!(json.get("input_stamp").is_none());
@@ -1853,6 +1882,7 @@ mod tests {
             effect: Effect::Read,
             approval_id: None,
             recovery_scope: None,
+            sensitive: false,
         };
         base.validate().unwrap();
         let serialized = serde_json::to_string(&base).unwrap();
@@ -2065,6 +2095,7 @@ mod tests {
             input_stamp: None,
             script_result: None,
             timings: None,
+            readback: None,
         };
         let raw_r_without = serde_json::to_string(&receipt_without).unwrap();
         assert!(!raw_r_without.contains("timings"));

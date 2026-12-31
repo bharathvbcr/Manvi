@@ -209,6 +209,7 @@ func tryRuntimeAutoRecovery(ctx context.Context, opts RunOptions, session Sessio
 			Kind:          rule.ActionKind,
 			Effect:        "read",
 			RecoveryScope: fmt.Sprintf("runtime:%s:%d", rule.ID, count),
+			Sensitive:     opts.Privacy.hidesNode(&node),
 		}
 		rec := Record{
 			Kind: "action_started", Stage: "runtime_recovery", StepKind: rule.ActionKind, ActionID: a.ActionID,
@@ -218,6 +219,7 @@ func tryRuntimeAutoRecovery(ctx context.Context, opts RunOptions, session Sessio
 			return false, err
 		}
 		receipt, actErr := opts.Desktop.Act(ctx, session, a)
+		receipt = opts.Privacy.SanitizeReceipt(receipt, &node)
 		rec.Kind, rec.Receipt = "receipt", &receipt
 		if actErr != nil {
 			rec.Reason = actErr.Error()

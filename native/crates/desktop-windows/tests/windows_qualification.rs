@@ -302,6 +302,7 @@ mod live_windows {
                 effect: Effect::Change,
                 approval_id: None,
                 recovery_scope: None,
+                sensitive: false,
             });
             act_req.target = Some(ResolvedTarget::Semantic { node: edit_node });
             act_req.expected_nodes = Some(obs.nodes.clone());

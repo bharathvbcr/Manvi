@@ -14,11 +14,22 @@ pub(crate) const BATCHED_AX_ATTRIBUTES: &[&str] = &[
     "AXSize",
     "AXEnabled",
     "AXTitleUIElement",
+    "AXFocused",
 ];
 
 /// Whether macOS calls this element a password field.
 pub(crate) fn is_secure_text_field(role: &str, subrole: Option<&str>) -> bool {
     role == "AXSecureTextField" || subrole == Some("AXSecureTextField")
+}
+
+/// What the number in `AXValue` of a checkbox, radio button or switch means.
+pub(crate) fn toggle_state(value: i32) -> Option<&'static str> {
+    match value {
+        0 => Some("off"),
+        1 => Some("on"),
+        2 => Some("mixed"),
+        _ => None,
+    }
 }
 
 /// Returns `true` only when reading `AXValue` is safe and meaningful.
@@ -39,6 +50,14 @@ mod tests {
         assert!(!BATCHED_AX_ATTRIBUTES.contains(&"AXValue"));
         assert!(BATCHED_AX_ATTRIBUTES.contains(&"AXSubrole"));
         assert!(BATCHED_AX_ATTRIBUTES.contains(&"AXRole"));
+    }
+
+    #[test]
+    fn toggle_states_are_named() {
+        assert_eq!(
+            [0, 1, 2, -1].map(toggle_state),
+            [Some("off"), Some("on"), Some("mixed"), None]
+        );
     }
 
     #[test]

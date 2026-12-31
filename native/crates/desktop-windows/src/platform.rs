@@ -14,8 +14,9 @@ use desktop_core::{
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, Node, NodeHandle, PixelRect, Receipt,
     ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor,
     VisualMatch, Window, WorkerRequest, background_text, bounded_utf16_text, check_chord_scope,
-    check_unobscured, chord_key, chord_recipient, encode_screenshot, err, is_no_element, now_ms,
-    observe_requested, revalidate_visual, same_target, settle_attach, validate_state,
+    check_unobscured, chord_key, chord_recipient, elapsed_ms, encode_screenshot, err,
+    is_no_element, now_ms, observe_requested, read_back, revalidate_visual, same_target,
+    settle_attach, validate_state,
 };
 use serde_json::{Value, json};
 use std::{
@@ -42,11 +43,14 @@ use windows::{
             Accessibility::{
                 CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest,
                 IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationScrollPattern,
-                IUIAutomationTreeWalker, IUIAutomationValuePattern, ScrollAmount_NoAmount,
-                ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement, UIA_ButtonControlTypeId,
+                IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+                ScrollAmount_NoAmount, ScrollAmount_SmallDecrement, ScrollAmount_SmallIncrement,
+                ToggleState_Indeterminate, ToggleState_On, UIA_ButtonControlTypeId,
                 UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_EditControlTypeId,
-                UIA_InvokePatternId, UIA_RadioButtonControlTypeId, UIA_ScrollPatternId,
-                UIA_TextControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+                UIA_InvokePatternId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+                UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_ScrollPatternId,
+                UIA_TabControlTypeId, UIA_TabItemControlTypeId, UIA_TextControlTypeId,
+                UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowControlTypeId,
             },
             HiDpi::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow,
@@ -406,6 +410,16 @@ impl Automation {
                 "combo_box"
             } else if control == UIA_WindowControlTypeId {
                 "window"
+            } else if control == UIA_MenuBarControlTypeId {
+                "menu_bar"
+            } else if control == UIA_MenuControlTypeId {
+                "menu"
+            } else if control == UIA_MenuItemControlTypeId {
+                "menu_item"
+            } else if control == UIA_TabControlTypeId {
+                "tab_list"
+            } else if control == UIA_TabItemControlTypeId {
+                "tab"
             } else {
                 "group"
             };
@@ -414,6 +428,20 @@ impl Automation {
             let name = bounded_utf16_text(&element.CachedName().map_err(native)?)?;
             let identifier = bounded_utf16_text(&element.CachedAutomationId().map_err(native)?)?;
             let rect = element.CachedBoundingRectangle().map_err(native)?;
+            // Like the value, the state is read when asked for and not cached.
+            let toggle_state = element
+                .GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .ok()
+                .and_then(|p| p.CurrentToggleState().ok())
+                .map(|s| {
+                    if s == ToggleState_On {
+                        "on".into()
+                    } else if s == ToggleState_Indeterminate {
+                        "mixed".into()
+                    } else {
+                        "off".into()
+                    }
+                });
             let value_pattern = element
                 .GetCachedPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
                 .ok();
@@ -469,6 +497,8 @@ impl Automation {
                     handle: NodeHandle::os_path(path),
                     password: under_password,
                     source: None,
+                    toggle_state,
+                    focused: element.CachedHasKeyboardFocus().map_err(native)?.as_bool(),
                 },
                 under_password,
             ))
@@ -845,6 +875,7 @@ fn visual_act(
         input_stamp: Some(own_input_baseline()?),
         script_result: None,
         timings: ReceiptTimings::dispatched(dispatch_started),
+        readback: None,
     })
 }
 
@@ -1128,6 +1159,7 @@ fn act(
         },
         script_result: None,
         timings: ReceiptTimings::dispatched(dispatch_started),
+        readback: None,
     })
 }
 
@@ -1155,6 +1187,7 @@ fn focus_window(window: &Window) -> Result<Window> {
     Ok(focused)
 }
 pub fn execute(request: WorkerRequest) -> Result<Value> {
+    let started = Instant::now();
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -1172,6 +1205,8 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
         };
         return Ok(json!({
             "protocol_version": 1,
+            "action_readback": true,
+            "sensitive_action_hint": true,
             "platform": "windows",
             "ocr": {"backend": "windows_media_ocr", "state": if crate::ocr::WindowsOcrEngine::is_available() { "available" } else { "unavailable" }},
             "architecture": std::env::consts::ARCH,
@@ -1273,11 +1308,11 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 .expected_state
                 .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
             request.mode.admit(&target)?;
-            let receipt = match target {
+            let mut receipt = match &target {
                 ResolvedTarget::Semantic { node } => act(
                     &automation,
                     &window,
-                    &node,
+                    node,
                     &action,
                     &expected_state,
                     &expected_nodes,
@@ -1287,7 +1322,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 ResolvedTarget::Visual { visual } => visual_act(
                     &automation,
                     &window,
-                    &visual,
+                    visual,
                     &request
                         .visual_anchor
                         .ok_or_else(|| err("invalid_request", "Visual anchor required"))?,
@@ -1298,6 +1333,18 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                     request.mode,
                 )?,
             };
+            read_back(
+                &mut LiveSource {
+                    automation: &automation,
+                    window_id: window.window_id,
+                },
+                &window,
+                &expected_nodes,
+                &target,
+                &action,
+                elapsed_ms(started),
+                &mut receipt,
+            );
             serde_json::to_value(receipt).map_err(|e| err("serialization", e.to_string()))
         }
         _ => Err(err("unknown_operation", "Unknown native helper operation")),

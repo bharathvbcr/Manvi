@@ -8,8 +8,8 @@ use desktop_core::{
     InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, NodeHandle, Receipt,
     ReceiptTimings, ResolvedTarget, Result, Screenshot, SessionMode, TreeRead, VisualAnchor,
     VisualMatch, Window, WorkerRequest, background_text, check_chord_scope, check_unobscured,
-    chord_key, chord_recipient, err, now_ms, observe_requested, revalidate_visual, same_target,
-    settle_attach, validate_state,
+    chord_key, chord_recipient, elapsed_ms, err, now_ms, observe_requested, read_back,
+    revalidate_visual, same_target, settle_attach, validate_state,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker};
@@ -483,7 +483,12 @@ fn exact_foreground(app: &AXUIElement, window: &Window) -> Result<bool> {
             && bounds(&focused)?.is_some_and(|b| b.near(window.bounds, 2.0)),
     )
 }
-fn normalized_role(role: &str) -> String {
+fn normalized_role(role: &str, subrole: Option<&str>) -> String {
+    match subrole {
+        Some("AXTabButton") => return "tab".into(),
+        Some("AXSwitch") => return "toggle".into(),
+        _ => {}
+    }
     match role {
         "AXButton" => "button",
         "AXTextField" | "AXTextArea" | "AXSecureTextField" => "text_field",
@@ -491,10 +496,15 @@ fn normalized_role(role: &str) -> String {
         "AXWindow" => "window",
         "AXCheckBox" => "checkbox",
         "AXRadioButton" => "radio",
+        "AXSwitch" => "toggle",
         "AXComboBox" => "combo_box",
         "AXScrollArea" => "scroll_area",
         "AXTable" => "table",
         "AXRow" => "row",
+        "AXMenuBar" => "menu_bar",
+        "AXMenu" => "menu",
+        "AXMenuItem" => "menu_item",
+        "AXTabGroup" => "tab_list",
         _ => "group",
     }
     .into()
@@ -681,6 +691,7 @@ fn describe(
     let identifier = cftype_to_string(values[4].take())?;
     let node_bounds = cftypes_to_bounds(values[5].take(), values[6].take())?;
     let enabled = cftype_to_bool(values[7].take())?.unwrap_or(false);
+    let focused = cftype_to_bool(values[9].take())?.unwrap_or(false);
     let title_ui_element = values[8]
         .take()
         .map(|v| {
@@ -693,7 +704,8 @@ fn describe(
     {
         name = string_attr(&label, "AXValue")?.or(string_attr(&label, "AXTitle")?);
     }
-    let text_role = raw_role == "AXTextField" || raw_role == "AXTextArea";
+    let text_role =
+        raw_role == "AXTextField" || raw_role == "AXTextArea" || raw_role == "AXSecureTextField";
     let mut settable = 0u8;
     let settable_status = unsafe {
         element.is_attribute_settable(&CFString::from_str("AXValue"), NonNull::from(&mut settable))
@@ -731,9 +743,33 @@ fn describe(
     } else {
         None
     };
+    let toggle_state = if matches!(
+        raw_role.as_str(),
+        "AXCheckBox" | "AXRadioButton" | "AXSwitch"
+    ) {
+        // A boolean or, for a control with a third state, the number 0, 1 or 2.
+        attr(element, "AXValue")?.and_then(|v| {
+            let state = match v.downcast::<CFBoolean>() {
+                Ok(on) => i32::from(on.value()),
+                Err(v) => {
+                    let mut state = -1;
+                    let read = v.downcast::<CFNumber>().is_ok_and(|n| unsafe {
+                        n.value(
+                            objc2_core_foundation::CFNumberType::SInt32Type,
+                            (&mut state as *mut i32).cast(),
+                        )
+                    });
+                    if read { state } else { -1 }
+                }
+            };
+            policy::toggle_state(state).map(str::to_owned)
+        })
+    } else {
+        None
+    };
     Ok(Node {
         id,
-        role: normalized_role(&raw_role),
+        role: normalized_role(&raw_role, subrole.as_deref()),
         name: name.unwrap_or_default(),
         value,
         identifier,
@@ -745,6 +781,8 @@ fn describe(
         handle: NodeHandle::os_path(path),
         password: policy::is_secure_text_field(&raw_role, subrole.as_deref()),
         source: None,
+        toggle_state,
+        focused,
     })
 }
 fn walk(
@@ -989,6 +1027,7 @@ fn visual_act(
         input_stamp: None,
         script_result: None,
         timings: ReceiptTimings::dispatched(dispatch_started),
+        readback: None,
     })
 }
 
@@ -1362,6 +1401,7 @@ fn act(
         input_stamp: None,
         script_result: None,
         timings: ReceiptTimings::dispatched(dispatch_started),
+        readback: None,
     })
 }
 
@@ -1371,6 +1411,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
     objc2::rc::autoreleasepool(|_| execute_in_pool(request))
 }
 fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
+    let started = Instant::now();
     // A fresh CLI helper has no AppKit/WindowServer connection. ScreenCaptureKit
     // otherwise aborts inside CGS_REQUIRE_INIT instead of returning an error.
     // Prohibited activation initializes that connection without focusing us.
@@ -1391,7 +1432,7 @@ fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
     }
     match request.op.as_str() {
         "probe" => Ok(
-            json!({"protocol_version":1,"platform":"macos","architecture":std::env::consts::ARCH,"accessibility":{"state":if unsafe { AXIsProcessTrusted() } {"granted"} else {"denied"}},"screen_capture":{"state":if CGPreflightScreenCaptureAccess() {"granted"} else {"denied"},"backend":"screencapturekit","scope":"window","pre_encode_password_masking":true},"ocr":{"backend":"vision","state":if VisionOcrEngine::is_available() {"available"} else {"unavailable"}},"external_input":{"implementation":"bounded_hid_counter","hardware_qualification":"not_tested","synthetic_sources":"unclassified","continuous":false,"stored_data":"counters_only"},"qualification":"not_tested"}),
+            json!({"protocol_version":1,"action_readback":true,"sensitive_action_hint":true,"platform":"macos","architecture":std::env::consts::ARCH,"accessibility":{"state":if unsafe { AXIsProcessTrusted() } {"granted"} else {"denied"}},"screen_capture":{"state":if CGPreflightScreenCaptureAccess() {"granted"} else {"denied"},"backend":"screencapturekit","scope":"window","pre_encode_password_masking":true},"ocr":{"backend":"vision","state":if VisionOcrEngine::is_available() {"available"} else {"unavailable"}},"external_input":{"implementation":"bounded_hid_counter","hardware_qualification":"not_tested","synthetic_sources":"unclassified","continuous":false,"stored_data":"counters_only"},"qualification":"not_tested"}),
         ),
         "attach" => {
             let attach = request
@@ -1475,10 +1516,10 @@ fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
                 .expected_state
                 .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
             request.mode.admit(&target)?;
-            let receipt = match target {
+            let mut receipt = match &target {
                 ResolvedTarget::Semantic { node } => act(
                     &window,
-                    &node,
+                    node,
                     &action,
                     &expected_state,
                     &expected_nodes,
@@ -1487,7 +1528,7 @@ fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
                 )?,
                 ResolvedTarget::Visual { visual } => visual_act(
                     &window,
-                    &visual,
+                    visual,
                     &request
                         .visual_anchor
                         .ok_or_else(|| err("invalid_request", "Visual anchor required"))?,
@@ -1498,6 +1539,18 @@ fn execute_in_pool(request: WorkerRequest) -> Result<Value> {
                     request.mode,
                 )?,
             };
+            read_back(
+                &mut LiveSource {
+                    pid: window.pid,
+                    window_id: window.window_id,
+                },
+                &window,
+                &expected_nodes,
+                &target,
+                &action,
+                elapsed_ms(started),
+                &mut receipt,
+            );
             serde_json::to_value(receipt)
                 .map_err(|e| DesktopError::new("serialization", e.to_string()))
         }

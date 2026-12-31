@@ -58,7 +58,7 @@ mod win {
     use desktop_core::{DesktopError, Result, err};
     use windows::Win32::UI::Accessibility::{
         IUIAutomation, IUIAutomationCacheRequest, TreeScope, TreeScope_Children, TreeScope_Element,
-        UIA_InvokePatternId, UIA_PROPERTY_ID, UIA_ValuePatternId,
+        UIA_InvokePatternId, UIA_PROPERTY_ID, UIA_TogglePatternId, UIA_ValuePatternId,
     };
 
     fn native(e: windows::core::Error) -> DesktopError {
@@ -79,6 +79,7 @@ mod win {
             }
             cache.AddPattern(UIA_InvokePatternId).map_err(native)?;
             cache.AddPattern(UIA_ValuePatternId).map_err(native)?;
+            cache.AddPattern(UIA_TogglePatternId).map_err(native)?;
             cache
                 .SetTreeScope(TreeScope(TreeScope_Element.0 | TreeScope_Children.0))
                 .map_err(native)?;

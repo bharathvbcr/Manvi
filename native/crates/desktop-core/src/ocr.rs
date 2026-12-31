@@ -656,6 +656,7 @@ mod tests {
             effect: Effect::Change,
             approval_id: None,
             recovery_scope: None,
+            sensitive: false,
         };
         // The middle of the text, in desktop coordinates.
         let at = revalidate_visual(&window, &shot, &[], &anchor, &visual, &action).unwrap();

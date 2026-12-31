@@ -1,8 +1,9 @@
 //! The wire shapes the Go host and this broker must agree on. The host's
 //! `TestWireFixtures` reads the same file.
 use desktop_core::{
-    DomQueryRequest, DomQueryResult, DomWriteRequest, DomWriteResult, FlowStateSnapshot,
-    OverlayCommand, OverlayReceipt, ReadbackResult,
+    Action, DomQueryRequest, DomQueryResult, DomWriteRequest, DomWriteResult, FlowStateSnapshot,
+    Node, Observation, OverlayCommand, OverlayReceipt, ReadbackResult, Receipt, SandboxManifest,
+    ScriptExecutionResult, Selector,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
@@ -53,6 +54,13 @@ fn wire_fixtures_round_trip() {
                 "dom_write_request" => round_trip::<DomWriteRequest>(sample),
                 "dom_write_result" => round_trip::<DomWriteResult>(sample),
                 "readback_result" => round_trip::<ReadbackResult>(sample),
+                "action" => round_trip::<Action>(sample),
+                "receipt" => round_trip::<Receipt>(sample),
+                "selector" => round_trip::<Selector>(sample),
+                "observation" => round_trip::<Observation>(sample),
+                "sandbox" => round_trip::<SandboxManifest>(sample),
+                "script_result" => round_trip::<ScriptExecutionResult>(sample),
+                "node" => round_trip::<Node>(sample),
                 "flow_state" => round_trip::<FlowStateSnapshot>(sample),
                 other => panic!("no type for fixture {other}"),
             };

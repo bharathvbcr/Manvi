@@ -1,0 +1,12 @@
+{
+  "kind": "added",
+  "consumers": [
+    "cli",
+    "serve"
+  ],
+  "summary": "After an action the desktop broker reads the accessibility tree again, for at most 800 ms, and the receipt carries a `readback` of the target; `verified` now means that the target shows the requested text or its toggle flipped. A run returns its receipts. Nodes report `toggle_state` and `focused`, and menus, tabs and toggle buttons have roles of their own instead of `group`. The readback leaves out the value of a password field and of any control the privacy policy covers, for which the host marks the action `sensitive`.",
+  "migration_steps": [
+    "A selector that names the role `group` for a menu, tab or toggle button needs the new role."
+  ],
+  "pr": 1033
+}

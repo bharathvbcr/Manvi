@@ -138,7 +138,7 @@ func TestFailedApprovalCaptureKeepsTheLastReviewedDigest(t *testing.T) {
 	opts.OnRecord = func(Record) error { return nil }
 	command := workflow.Command{Kind: "act", ActionID: "run:search", RecoveryID: "rec-1", Step: workflow.Step{ID: "search", Kind: "press", Target: "search", Effect: "change"}, Selector: workflow.Selector{Role: "button", Name: "Search"}}
 	last := [32]byte{1, 2, 3}
-	result := perform(context.Background(), opts, opts.Session, nil, command, last, nil)
+	result := perform(context.Background(), opts, opts.Session, nil, command, last, nil, nil)
 	if result.err == nil || result.observation == nil {
 		t.Fatalf("want a recovery frame and a failed approval capture, got err=%v observation=%v", result.err, result.observation != nil)
 	}

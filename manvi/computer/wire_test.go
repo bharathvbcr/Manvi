@@ -63,6 +63,13 @@ func TestWireFixtures(t *testing.T) {
 		"dom_write_request": func() any { return new(DOMWriteRequest) },
 		"dom_write_result":  func() any { return new(DOMWriteResult) },
 		"readback_result":   func() any { return new(ReadbackResult) },
+		"action":            func() any { return new(Action) },
+		"receipt":           func() any { return new(Receipt) },
+		"selector":          func() any { return new(Selector) },
+		"node":              func() any { return new(Node) },
+		"observation":       func() any { return new(Observation) },
+		"sandbox":           func() any { return new(SandboxManifest) },
+		"script_result":     func() any { return new(ScriptExecutionResult) },
 		"flow_state":        func() any { return new(FlowStateSnapshot) },
 	}
 	var fixtures map[string][]json.RawMessage

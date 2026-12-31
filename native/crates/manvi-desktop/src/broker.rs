@@ -2843,6 +2843,7 @@ mod tests {
                         input_stamp: None,
                         script_result: None,
                         timings: None,
+                        readback: None,
                     };
                     Response::success("worker", serde_json::to_value(receipt).unwrap())
                 }

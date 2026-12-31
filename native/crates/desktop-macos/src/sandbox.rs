@@ -209,6 +209,7 @@ mod tests {
             effect: Effect::Change,
             approval_id: None,
             recovery_scope: None,
+            sensitive: false,
         };
         let err = execute_sandboxed_script(&action, &manifest).unwrap_err();
         assert_eq!(err.code, "approval_required");

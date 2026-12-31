@@ -494,6 +494,7 @@ mod tests {
             effect,
             approval_id: None,
             recovery_scope: None,
+            sensitive: false,
         }
     }
 
