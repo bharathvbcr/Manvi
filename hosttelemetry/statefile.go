@@ -107,9 +107,9 @@ func WriteSnapshotAtomic(path string, snap HostSnapshot) error {
 
 // ReadSnapshotFresh reads a HostSnapshot from path if it exists, is a trusted
 // user-owned non-symlink regular file (not group- or world-writable), decodes
-// strictly as a schema_version=1 host_snapshot envelope, is not future-dated
-// (> now), and is no older than maxAge (defaults to DefaultMaxAge = 10s when
-// <= 0).
+// as a forward-compatible schema_version=1 host_snapshot envelope, validates
+// any supplied daemon tier fields, is not future-dated (> now), and is no older
+// than maxAge (defaults to DefaultMaxAge = 10s when <= 0).
 func ReadSnapshotFresh(path string, now time.Time, maxAge time.Duration) (HostSnapshot, bool, error) {
 	path = strings.TrimSpace(path)
 	if path == "" || strings.ContainsRune(path, '\x00') {

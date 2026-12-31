@@ -28,8 +28,8 @@ func TestEnvelopeGoldenStateFixture(t *testing.T) {
 		t.Fatalf("read golden state_v1.json: %v", err)
 	}
 	var snap HostSnapshot
-	if err := DecodeEnvelope(raw, KindHostSnapshot, &snap); err != nil {
-		t.Fatalf("DecodeEnvelope(state_v1.json): %v", err)
+	if err := DecodeEnvelopeStrict(raw, KindHostSnapshot, &snap); err != nil {
+		t.Fatalf("DecodeEnvelopeStrict(state_v1.json): %v", err)
 	}
 	if snap.SchemaVersion != SchemaVersion || snap.Kind != KindHostSnapshot {
 		t.Fatalf("envelope = (%d, %q), want (%d, %q)", snap.SchemaVersion, snap.Kind, SchemaVersion, KindHostSnapshot)
@@ -44,8 +44,8 @@ func TestEnvelopeGoldenStateFixture(t *testing.T) {
 		t.Fatalf("MarshalEnvelope: %v", err)
 	}
 	var roundTrip HostSnapshot
-	if err := DecodeEnvelope(out, KindHostSnapshot, &roundTrip); err != nil {
-		t.Fatalf("round-trip DecodeEnvelope: %v", err)
+	if err := DecodeEnvelopeStrict(out, KindHostSnapshot, &roundTrip); err != nil {
+		t.Fatalf("round-trip DecodeEnvelopeStrict: %v", err)
 	}
 	if roundTrip.SchemaVersion != SchemaVersion || roundTrip.Kind != KindHostSnapshot {
 		t.Fatalf("round-trip envelope = (%d, %q)", roundTrip.SchemaVersion, roundTrip.Kind)
@@ -73,22 +73,135 @@ func TestEnvelopeGoldenStateFixture(t *testing.T) {
 	}
 }
 
+func TestDecodeEnvelopeForwardCompatAndStrictHelper(t *testing.T) {
+	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
+
+	t.Run("accepts_unknown_additive_field_in_v1_envelope", func(t *testing.T) {
+		raw := []byte(`{"schema_version":1,"kind":"host_snapshot","tier":"elevated","raw_tier":"elevated","reasons":["pressure_level=2 (elevated)"],"sampled_at_unix_ms":1797336000000,"future_additive_metric":{"nested":true},"extra_flag":123}`)
+		var snap HostSnapshot
+		if err := DecodeEnvelope(raw, KindHostSnapshot, &snap); err != nil {
+			t.Fatalf("DecodeEnvelope(additive field) = %v, want nil", err)
+		}
+		if !snap.HasDaemonTier() || snap.Tier != TierElevated || snap.RawTier != TierElevated {
+			t.Fatalf("decoded snapshot = %+v, want HasDaemonTier()==true and tier=elevated", snap)
+		}
+
+		// Strict helper still catches unknown fields for golden/contract tests.
+		var strictSnap HostSnapshot
+		if err := DecodeEnvelopeStrict(raw, KindHostSnapshot, &strictSnap); !errors.Is(err, ErrUnknownField) {
+			t.Fatalf("DecodeEnvelopeStrict(additive field) = %v, want ErrUnknownField", err)
+		}
+
+		// ReadSnapshotFresh also accepts the forward-compatible v1 file with zero warnings.
+		logs := captureSlog(t)
+		p := filepath.Join(t.TempDir(), "state.json")
+		if err := os.WriteFile(p, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
+		if err != nil || !fresh {
+			t.Fatalf("ReadSnapshotFresh(additive field) = (fresh=%v, err=%v), want fresh and nil err", fresh, err)
+		}
+		if !got.HasDaemonTier() || got.Tier != TierElevated {
+			t.Fatalf("ReadSnapshotFresh tier = %q (HasDaemonTier=%v), want elevated", got.Tier, got.HasDaemonTier())
+		}
+		if logs.Len() != 0 {
+			t.Fatalf("expected zero warning logs on forward-compatible v1 payload, got: %q", logs.String())
+		}
+	})
+
+	t.Run("rejects_bad_version_and_wrong_kind_even_with_unknown_field", func(t *testing.T) {
+		var snap HostSnapshot
+		badVer := []byte(`{"schema_version":2,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000,"future_field":1}`)
+		if err := DecodeEnvelope(badVer, KindHostSnapshot, &snap); !errors.Is(err, ErrUnsupportedVersion) {
+			t.Fatalf("DecodeEnvelope(v2 + unknown) = %v, want ErrUnsupportedVersion", err)
+		}
+		wrongKind := []byte(`{"schema_version":1,"kind":"forge_status","sampled_at_unix_ms":1797336000000,"future_field":1}`)
+		if err := DecodeEnvelope(wrongKind, KindHostSnapshot, &snap); !errors.Is(err, ErrUnexpectedKind) {
+			t.Fatalf("DecodeEnvelope(wrong kind + unknown) = %v, want ErrUnexpectedKind", err)
+		}
+	})
+}
+
+func TestEnvelopeVersionedStatusSupport(t *testing.T) {
+	type dummyStatus struct {
+		Envelope
+		Tier string `json:"tier"`
+	}
+
+	// MarshalEnvelopeVersion stamps v1 by default and allows explicit v2.
+	v1 := dummyStatus{Tier: "clear"}
+	v1Bytes, err := MarshalEnvelopeVersion(&v1, KindForgeStatus, SchemaVersion, ForgeStatusSchemaVersionV2)
+	if err != nil {
+		t.Fatalf("MarshalEnvelopeVersion(default v1): %v", err)
+	}
+	if v1.SchemaVersion != SchemaVersion || v1.Kind != KindForgeStatus {
+		t.Fatalf("v1 envelope = (%d, %q), want (1, %q)", v1.SchemaVersion, v1.Kind, KindForgeStatus)
+	}
+
+	v2 := dummyStatus{Envelope: Envelope{SchemaVersion: ForgeStatusSchemaVersionV2}, Tier: "elevated"}
+	v2Bytes, err := MarshalEnvelopeVersion(&v2, KindForgeStatus, SchemaVersion, ForgeStatusSchemaVersionV2)
+	if err != nil {
+		t.Fatalf("MarshalEnvelopeVersion(v2): %v", err)
+	}
+	if v2.SchemaVersion != ForgeStatusSchemaVersionV2 || v2.Kind != KindForgeStatus {
+		t.Fatalf("v2 envelope = (%d, %q), want (2, %q)", v2.SchemaVersion, v2.Kind, KindForgeStatus)
+	}
+
+	// v3 is rejected by PrepareEnvelopeVersion.
+	v3 := dummyStatus{Envelope: Envelope{SchemaVersion: 3}, Tier: "clear"}
+	if _, err := MarshalEnvelopeVersion(&v3, KindForgeStatus, SchemaVersion, ForgeStatusSchemaVersionV2); !errors.Is(err, ErrUnsupportedVersion) {
+		t.Fatalf("MarshalEnvelopeVersion(v3) = %v, want ErrUnsupportedVersion", err)
+	}
+
+	// DecodeEnvelopeVersions accepts both v1 and v2 (including additive fields),
+	// and rejects v0, v3, and wrong kind.
+	var gotV1, gotV2 dummyStatus
+	if err := DecodeEnvelopeVersions(v1Bytes, KindForgeStatus, &gotV1, SchemaVersion, ForgeStatusSchemaVersionV2); err != nil {
+		t.Fatalf("DecodeEnvelopeVersions(v1): %v", err)
+	}
+	if gotV1.SchemaVersion != SchemaVersion || gotV1.Tier != "clear" {
+		t.Fatalf("gotV1 = %+v", gotV1)
+	}
+	if err := DecodeEnvelopeVersions(v2Bytes, KindForgeStatus, &gotV2, SchemaVersion, ForgeStatusSchemaVersionV2); err != nil {
+		t.Fatalf("DecodeEnvelopeVersions(v2): %v", err)
+	}
+	if gotV2.SchemaVersion != ForgeStatusSchemaVersionV2 || gotV2.Tier != "elevated" {
+		t.Fatalf("gotV2 = %+v", gotV2)
+	}
+
+	v2Additive := []byte(`{"schema_version":2,"kind":"forge_status","tier":"clear","future_v2_field":42}`)
+	var gotAdditive dummyStatus
+	if err := DecodeEnvelopeVersions(v2Additive, KindForgeStatus, &gotAdditive, SchemaVersion, ForgeStatusSchemaVersionV2); err != nil {
+		t.Fatalf("DecodeEnvelopeVersions(v2 additive): %v", err)
+	}
+	if err := DecodeEnvelopeStrictVersions(v2Additive, KindForgeStatus, &gotAdditive, SchemaVersion, ForgeStatusSchemaVersionV2); !errors.Is(err, ErrUnknownField) {
+		t.Fatalf("DecodeEnvelopeStrictVersions(v2 additive) = %v, want ErrUnknownField", err)
+	}
+
+	for name, raw := range map[string]struct {
+		body    string
+		wantErr error
+	}{
+		"missing_version": {`{"kind":"forge_status","tier":"clear"}`, ErrUnsupportedVersion},
+		"v3":              {`{"schema_version":3,"kind":"forge_status","tier":"clear"}`, ErrUnsupportedVersion},
+		"wrong_kind":      {`{"schema_version":2,"kind":"host_snapshot","tier":"clear"}`, ErrUnexpectedKind},
+	} {
+		var dst dummyStatus
+		if err := DecodeEnvelopeVersions([]byte(raw.body), KindForgeStatus, &dst, SchemaVersion, ForgeStatusSchemaVersionV2); !errors.Is(err, raw.wantErr) {
+			t.Fatalf("%s: DecodeEnvelopeVersions = %v, want %v", name, err, raw.wantErr)
+		}
+	}
+}
+
 func TestEnvelopeRejectsUnknownFieldsAndBadVersionLoudly(t *testing.T) {
 	now := time.Date(2026, 12, 15, 12, 0, 0, 0, time.UTC)
 
-	t.Run("unknown_field_in_state_file", func(t *testing.T) {
-		logs := captureSlog(t)
-		p := filepath.Join(t.TempDir(), "state.json")
-		raw := `{"schema_version":1,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000,"unexpected_field":123}`
-		if err := os.WriteFile(p, []byte(raw), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		_, fresh, err := ReadSnapshotFresh(p, now, DefaultMaxAge)
-		if fresh || !errors.Is(err, ErrUnknownField) {
-			t.Fatalf("ReadSnapshotFresh(unknown field) = (fresh=%v, err=%v), want ErrUnknownField", fresh, err)
-		}
-		if !strings.Contains(logs.String(), "unexpected_field") && !strings.Contains(logs.String(), "unknown") {
-			t.Fatalf("expected loud log entry for unknown field, got: %q", logs.String())
+	t.Run("strict_decoder_rejects_unknown_field", func(t *testing.T) {
+		raw := []byte(`{"schema_version":1,"kind":"host_snapshot","sampled_at_unix_ms":1797336000000,"unexpected_field":123}`)
+		var snap HostSnapshot
+		if err := DecodeEnvelopeStrict(raw, KindHostSnapshot, &snap); !errors.Is(err, ErrUnknownField) {
+			t.Fatalf("DecodeEnvelopeStrict(unknown field) = %v, want ErrUnknownField", err)
 		}
 	})
 

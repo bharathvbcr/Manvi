@@ -7,12 +7,18 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 // SchemaVersion is the current canonical version for state.json, status.json,
 // and cachedProbe JSON envelopes shared across memguard, Manvi, and forge-sched.
 const SchemaVersion = 1
+
+// ForgeStatusSchemaVersionV2 is the v2 schema version for forge-sched
+// status.json envelopes carrying elastic headroom floor/cooldown, rebalancing
+// state, per-run live CPU weight/I/O ease, and priority-tiered class ETAs.
+const ForgeStatusSchemaVersionV2 = 2
 
 // Canonical envelope kinds for cross-repository JSON contracts.
 const (
@@ -51,6 +57,14 @@ func (e *Envelope) EnvelopeHeader() *Envelope { return e }
 // target's embedded Envelope and verifies both match SchemaVersion and
 // expectedKind.
 func PrepareEnvelope(target EnvelopeTarget, expectedKind string) error {
+	return PrepareEnvelopeVersion(target, expectedKind, SchemaVersion)
+}
+
+// PrepareEnvelopeVersion stamps the first allowed schema version (when zero;
+// defaults to SchemaVersion if allowedVersions is empty) and Kind (when empty)
+// on target's embedded Envelope, then verifies SchemaVersion is in
+// allowedVersions and Kind matches expectedKind.
+func PrepareEnvelopeVersion(target EnvelopeTarget, expectedKind string, allowedVersions ...int) error {
 	if target == nil {
 		return errors.New("hosttelemetry: nil envelope target")
 	}
@@ -58,10 +72,13 @@ func PrepareEnvelope(target EnvelopeTarget, expectedKind string) error {
 	if hdr == nil {
 		return errors.New("hosttelemetry: nil envelope header")
 	}
+	if len(allowedVersions) == 0 {
+		allowedVersions = []int{SchemaVersion}
+	}
 	if hdr.SchemaVersion == 0 {
-		hdr.SchemaVersion = SchemaVersion
-	} else if hdr.SchemaVersion != SchemaVersion {
-		return fmt.Errorf("%w: got %d, want %d", ErrUnsupportedVersion, hdr.SchemaVersion, SchemaVersion)
+		hdr.SchemaVersion = allowedVersions[0]
+	} else if !slices.Contains(allowedVersions, hdr.SchemaVersion) {
+		return fmt.Errorf("%w: got %d, want one of %v", ErrUnsupportedVersion, hdr.SchemaVersion, allowedVersions)
 	}
 	if expectedKind != "" {
 		if hdr.Kind == "" {
@@ -76,21 +93,63 @@ func PrepareEnvelope(target EnvelopeTarget, expectedKind string) error {
 // MarshalEnvelope validates and stamps the embedded Envelope header and
 // marshals src to deterministic JSON using encoding/json/v2.
 func MarshalEnvelope(src EnvelopeTarget, expectedKind string) ([]byte, error) {
-	if err := PrepareEnvelope(src, expectedKind); err != nil {
+	return MarshalEnvelopeVersion(src, expectedKind, SchemaVersion)
+}
+
+// MarshalEnvelopeVersion validates and stamps the embedded Envelope header
+// against allowedVersions (defaulting to SchemaVersion when empty) and
+// marshals src to deterministic JSON using encoding/json/v2.
+func MarshalEnvelopeVersion(src EnvelopeTarget, expectedKind string, allowedVersions ...int) ([]byte, error) {
+	if err := PrepareEnvelopeVersion(src, expectedKind, allowedVersions...); err != nil {
 		return nil, err
 	}
 	return json.Marshal(src, json.Deterministic(true))
 }
 
-// DecodeEnvelope strictly decodes JSON bytes into dst using encoding/json/v2
-// with RejectUnknownMembers(true), then validates that schema_version equals
+// DecodeEnvelope decodes JSON bytes into dst using encoding/json/v2, ignoring
+// unknown additive JSON members so older v1 readers remain forward-compatible
+// with newer v1 producers, while strictly validating that schema_version equals
 // SchemaVersion and kind equals expectedKind (when non-empty).
 func DecodeEnvelope(data []byte, expectedKind string, dst EnvelopeTarget) error {
+	return decodeEnvelope(data, expectedKind, dst, false, SchemaVersion)
+}
+
+// DecodeEnvelopeVersions decodes JSON bytes into dst using encoding/json/v2,
+// ignoring unknown additive JSON members while strictly validating that
+// schema_version is in allowedVersions (defaulting to SchemaVersion when empty)
+// and kind equals expectedKind (when non-empty).
+func DecodeEnvelopeVersions(data []byte, expectedKind string, dst EnvelopeTarget, allowedVersions ...int) error {
+	return decodeEnvelope(data, expectedKind, dst, false, allowedVersions...)
+}
+
+// DecodeEnvelopeStrict decodes JSON bytes into dst using encoding/json/v2 with
+// RejectUnknownMembers(true), then validates that schema_version equals
+// SchemaVersion and kind equals expectedKind (when non-empty). Use this in
+// contract fixture and golden-file tests so CI detects misspelled keys.
+func DecodeEnvelopeStrict(data []byte, expectedKind string, dst EnvelopeTarget) error {
+	return decodeEnvelope(data, expectedKind, dst, true, SchemaVersion)
+}
+
+// DecodeEnvelopeStrictVersions decodes JSON bytes into dst with
+// RejectUnknownMembers(true) and validates schema_version against
+// allowedVersions (defaulting to SchemaVersion when empty) and expectedKind.
+func DecodeEnvelopeStrictVersions(data []byte, expectedKind string, dst EnvelopeTarget, allowedVersions ...int) error {
+	return decodeEnvelope(data, expectedKind, dst, true, allowedVersions...)
+}
+
+func decodeEnvelope(data []byte, expectedKind string, dst EnvelopeTarget, rejectUnknown bool, allowedVersions ...int) error {
 	if dst == nil {
 		return errors.New("hosttelemetry: nil decode target")
 	}
-	if err := json.Unmarshal(data, dst, json.RejectUnknownMembers(true)); err != nil {
-		if isUnknownMemberErr(err) {
+	if len(allowedVersions) == 0 {
+		allowedVersions = []int{SchemaVersion}
+	}
+	var opts []json.Options
+	if rejectUnknown {
+		opts = append(opts, json.RejectUnknownMembers(true))
+	}
+	if err := json.Unmarshal(data, dst, opts...); err != nil {
+		if rejectUnknown && isUnknownMemberErr(err) {
 			return fmt.Errorf("%w: %w", ErrUnknownField, err)
 		}
 		return err
@@ -99,8 +158,8 @@ func DecodeEnvelope(data []byte, expectedKind string, dst EnvelopeTarget) error 
 	if hdr == nil {
 		return errors.New("hosttelemetry: nil envelope header")
 	}
-	if hdr.SchemaVersion != SchemaVersion {
-		return fmt.Errorf("%w: got %d, want %d", ErrUnsupportedVersion, hdr.SchemaVersion, SchemaVersion)
+	if !slices.Contains(allowedVersions, hdr.SchemaVersion) {
+		return fmt.Errorf("%w: got %d, want one of %v", ErrUnsupportedVersion, hdr.SchemaVersion, allowedVersions)
 	}
 	if expectedKind != "" && hdr.Kind != expectedKind {
 		return fmt.Errorf("%w: got %q, want %q", ErrUnexpectedKind, hdr.Kind, expectedKind)
