@@ -42,7 +42,7 @@ func handleStillNamed(root *os.Root, f *os.File, name string) (bool, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			// Not wrapped: the directory's absence is a failed confirmation, and
 			// wrapping it would let it read as fs.ErrNotExist for the file.
-			return false, fmt.Errorf("opening directory %s: %s", QuotePath(dir), err.Error())
+			return false, fmt.Errorf("opening directory %q: %s", dir, err.Error())
 		}
 		return false, err
 	}

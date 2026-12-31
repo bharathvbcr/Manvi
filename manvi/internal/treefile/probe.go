@@ -50,7 +50,7 @@ func ProbeSingleLinkFileSystemUnder(anchor, rel string) (FileSystemProbe, error)
 	rel = filepath.Clean(rel)
 	probe := FileSystemProbe{Dir: filepath.Join(anchor, rel), Probed: anchor}
 	if rel != "." && !filepath.IsLocal(rel) {
-		return probe, refusal(rel, "leaves the directory it is resolved under")
+		return probe, pathRefusal(rel, "leaves the directory it is resolved under")
 	}
 	root, err := Open(anchor)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -63,13 +63,13 @@ func ProbeSingleLinkFileSystemUnder(anchor, rel string) (FileSystemProbe, error)
 			return probe, fmt.Errorf("%w: %w", ErrFileSystemUnknown, err)
 		}
 		if root, err = Open(probed); err != nil {
-			return probe, fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, probed, err)
+			return probe, fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, QuotePath(probed), err)
 		}
 		defer func() { _ = root.Close() }()
 		return answer(probe, root, true)
 	}
 	if err != nil {
-		return probe, fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, anchor, err)
+		return probe, fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, QuotePath(anchor), err)
 	}
 	if rel == "." {
 		defer func() { _ = root.Close() }()
@@ -83,10 +83,10 @@ func ProbeSingleLinkFileSystemUnder(anchor, rel string) (FileSystemProbe, error)
 			return answer(probe, current, true)
 		}
 		if errors.Is(err, ErrRefused) {
-			return probe, fmt.Errorf("opening %s: %w", filepath.Join(probe.Probed, part), err)
+			return probe, fmt.Errorf("opening %s: %w", QuotePath(filepath.Join(probe.Probed, part)), err)
 		}
 		if err != nil {
-			return probe, fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, filepath.Join(probe.Probed, part), err)
+			return probe, fmt.Errorf("%w: opening %s: %w", ErrFileSystemUnknown, QuotePath(filepath.Join(probe.Probed, part)), err)
 		}
 		_ = current.Close()
 		current = next
@@ -121,24 +121,24 @@ func nearestExistingDirectory(path string) (string, error) {
 			info, err := os.Stat(p)
 			switch {
 			case errors.Is(err, fs.ErrNotExist):
-				return p, refusal(p, "is a dangling symbolic link")
+				return p, pathRefusal(p, "is a dangling symbolic link")
 			case err != nil:
 				return p, err
 			case info.IsDir():
 				return p, nil
 			default:
-				return p, fmt.Errorf("%s exists and is not a directory", p)
+				return p, fmt.Errorf("%s exists and is not a directory", QuotePath(p))
 			}
 		case lerr == nil && linfo.IsDir():
 			return p, nil
 		case lerr == nil:
-			return p, fmt.Errorf("%s exists and is not a directory", p)
+			return p, fmt.Errorf("%s exists and is not a directory", QuotePath(p))
 		case !errors.Is(lerr, fs.ErrNotExist):
 			return p, lerr
 		}
 		parent := filepath.Dir(p)
 		if parent == p {
-			return p, fmt.Errorf("no part of %s exists", path)
+			return p, fmt.Errorf("no part of %s exists", QuotePath(path))
 		}
 		p = parent
 	}

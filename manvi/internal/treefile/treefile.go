@@ -93,6 +93,11 @@ func refusal(name, why string) error {
 	return fmt.Errorf("%w: %q %s", ErrRefused, name, why)
 }
 
+// pathRefusal is refusal of an operating-system path, not a name in the tree.
+func pathRefusal(p, why string) error {
+	return fmt.Errorf("%w: %s %s", ErrRefused, QuotePath(p), why)
+}
+
 // Open opens the directory anchor itself, which the caller trusts. It is
 // os.OpenRoot, named here so that a caller has one import for the whole walk.
 func Open(anchor string) (*os.Root, error) {
@@ -158,7 +163,7 @@ func descendWith(root *os.Root, rel string, child func(*os.Root, string) (*os.Ro
 		return root.OpenRoot(".")
 	}
 	if !filepath.IsLocal(rel) {
-		return nil, refusal(rel, "leaves the directory it is resolved under")
+		return nil, pathRefusal(rel, "leaves the directory it is resolved under")
 	}
 	current := root
 	for _, part := range strings.Split(rel, string(filepath.Separator)) {
@@ -505,9 +510,11 @@ var ErrCannotConfirmSingleLink = fmt.Errorf("a single-link read cannot be confir
 // support the step (an error matching errors.ErrUnsupported: ENOTSUP, ENOSYS,
 // ERROR_NOT_SUPPORTED and the like). Such an answer says the single link could
 // not be confirmed, not that the file could not be read. Any other error, and
-// one already carrying a more precise sentinel, is returned as it is.
+// one already carrying a more precise sentinel, is returned as it is. A refusal
+// (ErrRefused) is one: a link that was found must not also read as one that
+// could not be looked for.
 func cannotConfirm(err error) error {
-	if err == nil || !errors.Is(err, errors.ErrUnsupported) ||
+	if err == nil || !errors.Is(err, errors.ErrUnsupported) || errors.Is(err, ErrRefused) ||
 		errors.Is(err, ErrCannotConfirmSingleLink) || errors.Is(err, ErrUnsupportedFileSystem) {
 		return err
 	}
