@@ -830,6 +830,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # check-release asks whether HEAD keeps the commit hosttelemetry is
+          # pinned to; a shallow clone cannot say, and the log guard fails on that.
+          fetch-depth: 0
           persist-credentials: false
       - name: Module replacements
         run: bash scripts/fetch-modules.sh
