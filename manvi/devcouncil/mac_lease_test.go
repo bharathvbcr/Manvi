@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/bharathvbcr/Manvi/hosttelemetry/workloadid"
 )
 
 func TestMacLeaseForgeSchedV1ContractFixture(t *testing.T) {
@@ -535,4 +538,260 @@ func TestMacLeaseFallsBackCleanlyWhenOlderBrokerRejectsTTLSec(t *testing.T) {
 	if !wasReleased {
 		t.Fatal("expected release to be sent")
 	}
+}
+
+func initCleanGitRepoForLeaseTest(t *testing.T, name string) (repoDir, subDir, headSHA string) {
+	t.Helper()
+	repoDir = filepath.Join(t.TempDir(), name)
+	subDir = filepath.Join(repoDir, "pkg", "sub")
+	if err := os.MkdirAll(subDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "main.go"), []byte("package sub\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", args...) //nolint:gosec // test helper invokes literal git binary with fixed test args
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	runGit("init", "-q")
+	runGit("add", ".")
+	runGit("commit", "-q", "-m", "initial")
+	headSHA = strings.ToLower(runGit("rev-parse", "HEAD"))
+	return repoDir, subDir, headSHA
+}
+
+func TestMacLeaseSendsWorkloadIdentityAndRetriesUnknownMembers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test")
+	}
+	t.Setenv("MANVI_LEASE_SOCK", "")
+	t.Setenv("FORGE_MAC_LEASE_SOCK", "")
+
+	startFakeBroker := func(t *testing.T, handler func(raw map[string]any, req macLeaseRequest) macLeaseResponse) string {
+		t.Helper()
+		dir, err := os.MkdirTemp("", "manvi-wid")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		sock := filepath.Join(dir, "lease.sock")
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(sock, 0o600); err != nil {
+			_ = ln.Close()
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer func() { _ = c.Close() }()
+					line, err := bufio.NewReader(c).ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var raw map[string]any
+					_ = json.Unmarshal(line, &raw)
+					var req macLeaseRequest
+					if err := json.Unmarshal(line, &req); err != nil {
+						return
+					}
+					resp := handler(raw, req)
+					out, _ := json.Marshal(resp)
+					_, _ = c.Write(append(out, '\n'))
+				}(conn)
+			}
+		}()
+		t.Cleanup(func() {
+			_ = ln.Close()
+			<-done
+		})
+		return sock
+	}
+
+	t.Run("clean_checkout_root_and_subdir_and_dirty_omits_sha_and_dedupe_key", func(t *testing.T) {
+		repoDir, subDir, headSHA := initCleanGitRepoForLeaseTest(t, "Manvi")
+		const cmd = "go test ./..."
+
+		var (
+			mu      sync.Mutex
+			acqs    []macLeaseRequest
+			rawAcqs []map[string]any
+		)
+		sock := startFakeBroker(t, func(raw map[string]any, req macLeaseRequest) macLeaseResponse {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "acquire":
+				acqs = append(acqs, req)
+				rawAcqs = append(rawAcqs, raw)
+				return macLeaseResponse{V: 1, OK: true, Lease: &macLeaseGrant{ID: "lease-1", Class: req.Class}}
+			case "release":
+				return macLeaseResponse{V: 1, OK: true, Released: true}
+			default:
+				return macLeaseResponse{V: 1, OK: true}
+			}
+		})
+
+		// Clean checkout at repo root.
+		regRoot := &Registry{deps: Deps{Root: repoDir, LeaseBrokerSock: sock}}
+		rel, acq, _, err := regRoot.acquireMacLease(context.Background(), cmd, "gate", "manvi:verify")
+		if err != nil || !acq {
+			t.Fatalf("root acquire failed: acq=%v err=%v", acq, err)
+		}
+		rel()
+
+		// Clean checkout in subdirectory.
+		regSub := &Registry{deps: Deps{Root: subDir, LeaseBrokerSock: sock}}
+		rel, acq, _, err = regSub.acquireMacLease(context.Background(), cmd, "adhoc", "manvi:exec")
+		if err != nil || !acq {
+			t.Fatalf("subdir acquire failed: acq=%v err=%v", acq, err)
+		}
+		rel()
+
+		// Dirty checkout: sha and dedupe_key must be omitted.
+		if err := os.WriteFile(filepath.Join(subDir, "main.go"), []byte("package sub\n// dirty\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rel, acq, _, err = regSub.acquireMacLease(context.Background(), cmd, "gate", "manvi:verify")
+		if err != nil || !acq {
+			t.Fatalf("dirty acquire failed: acq=%v err=%v", acq, err)
+		}
+		rel()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(acqs) != 3 {
+			t.Fatalf("got %d acquire requests, want 3", len(acqs))
+		}
+
+		wantRootKey := workloadid.Spec{Repo: "Manvi", SHA: headSHA, Shell: cmd}.WorkloadDigest()
+		if acqs[0].Repo != "Manvi" || acqs[0].SHA != headSHA || acqs[0].Subdir != "" || acqs[0].DedupeKey != wantRootKey {
+			t.Fatalf("root acquire identity = %+v, want repo=Manvi sha=%s subdir='' dedupe_key=%s", acqs[0], headSHA, wantRootKey)
+		}
+
+		wantSubKey := workloadid.Spec{Repo: "Manvi", SHA: headSHA, Subdir: "pkg/sub", Shell: cmd}.WorkloadDigest()
+		if acqs[1].Repo != "Manvi" || acqs[1].SHA != headSHA || acqs[1].Subdir != "pkg/sub" || acqs[1].DedupeKey != wantSubKey {
+			t.Fatalf("subdir acquire identity = %+v, want repo=Manvi sha=%s subdir='pkg/sub' dedupe_key=%s", acqs[1], headSHA, wantSubKey)
+		}
+
+		if acqs[2].Repo != "Manvi" || acqs[2].SHA != "" || acqs[2].Subdir != "" || acqs[2].DedupeKey != "" {
+			t.Fatalf("dirty acquire identity = %+v, want repo=Manvi with empty sha/subdir/dedupe_key", acqs[2])
+		}
+		if _, hasSHA := rawAcqs[2]["sha"]; hasSHA {
+			t.Fatalf("dirty wire request included sha field: %v", rawAcqs[2])
+		}
+		if _, hasKey := rawAcqs[2]["dedupe_key"]; hasKey {
+			t.Fatalf("dirty wire request included dedupe_key field: %v", rawAcqs[2])
+		}
+	})
+
+	t.Run("retries_cleanly_when_broker_rejects_identity_fields_and_keeps_ttl", func(t *testing.T) {
+		repoDir, _, _ := initCleanGitRepoForLeaseTest(t, "Manvi")
+		var (
+			mu       sync.Mutex
+			attempts int
+			lastReq  macLeaseRequest
+		)
+		sock := startFakeBroker(t, func(_ map[string]any, req macLeaseRequest) macLeaseResponse {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "acquire":
+				attempts++
+				lastReq = req
+				if req.Repo != "" || req.SHA != "" || req.Subdir != "" || req.DedupeKey != "" {
+					return macLeaseResponse{V: 1, OK: false, Code: 2, Error: `bad request: json: cannot unmarshal: unknown member "repo"`}
+				}
+				return macLeaseResponse{V: 1, OK: true, Lease: &macLeaseGrant{ID: "lease-no-id", Class: req.Class}}
+			case "release":
+				return macLeaseResponse{V: 1, OK: true, Released: true}
+			default:
+				return macLeaseResponse{V: 1, OK: true}
+			}
+		})
+
+		reg := &Registry{deps: Deps{Root: repoDir, LeaseBrokerSock: sock}}
+		rel, acq, _, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+		if err != nil || !acq {
+			t.Fatalf("acquire failed: acq=%v err=%v", acq, err)
+		}
+		rel()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if attempts != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts)
+		}
+		if lastReq.TTLSec <= 0 {
+			t.Fatalf("expected ttl_sec to remain set when only identity fields were rejected, got %d", lastReq.TTLSec)
+		}
+	})
+
+	t.Run("retries_cleanly_when_broker_rejects_both_ttl_and_identity_fields", func(t *testing.T) {
+		repoDir, _, _ := initCleanGitRepoForLeaseTest(t, "Manvi")
+		var (
+			mu       sync.Mutex
+			attempts int
+			sawRenew bool
+		)
+		sock := startFakeBroker(t, func(_ map[string]any, req macLeaseRequest) macLeaseResponse {
+			mu.Lock()
+			defer mu.Unlock()
+			switch req.Op {
+			case "acquire":
+				attempts++
+				if req.TTLSec > 0 {
+					return macLeaseResponse{V: 1, OK: false, Code: 2, Error: `bad request: json: cannot unmarshal: unknown member "ttl_sec"`}
+				}
+				if req.Repo != "" || req.SHA != "" || req.Subdir != "" || req.DedupeKey != "" {
+					return macLeaseResponse{V: 1, OK: false, Code: 2, Error: `bad request: json: cannot unmarshal: unknown member "repo"`}
+				}
+				return macLeaseResponse{V: 1, OK: true, Lease: &macLeaseGrant{ID: "lease-ancient", Class: req.Class}}
+			case "renew":
+				sawRenew = true
+				return macLeaseResponse{V: 1, OK: false, Code: 2, Error: `unknown op "renew"`}
+			case "release":
+				return macLeaseResponse{V: 1, OK: true, Released: true}
+			default:
+				return macLeaseResponse{V: 1, OK: true}
+			}
+		})
+
+		reg := &Registry{deps: Deps{Root: repoDir, LeaseBrokerSock: sock}}
+		rel, acq, _, err := reg.acquireMacLease(context.Background(), "go test ./...", "gate", "manvi:verify")
+		if err != nil || !acq {
+			t.Fatalf("acquire failed: acq=%v err=%v", acq, err)
+		}
+		rel()
+
+		mu.Lock()
+		defer mu.Unlock()
+		if attempts != 3 {
+			t.Fatalf("attempts = %d, want 3 (ttl_sec rejected, then repo rejected, then granted)", attempts)
+		}
+		if sawRenew {
+			t.Fatal("expected no renew requests after falling back without ttl_sec")
+		}
+	})
 }

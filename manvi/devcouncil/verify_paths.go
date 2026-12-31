@@ -512,56 +512,48 @@ func (r *Registry) untrackedAmong(ctx context.Context, paths []string) ([]string
 // installed" are different facts, and collapsing them teaches an operator to
 // ignore the one that matters.
 func (r *Registry) runVerifyCommand(ctx context.Context, command string, report *PathReport) {
-	// Acquire a PID-bound Mac host build lease outside containedShellArgv when
-	// the broker is configured, queuing verify runs at "gate" priority with its
-	// own capped wait independent of verifyCommandTimeout.
-	releaseLease, leaseAcquired, leaseNote, leaseErr := r.acquireMacLease(ctx, command, "gate", "manvi:verify")
-	if leaseErr != nil {
-		report.Verdict = VerdictDegraded
-		report.Degraded = append(report.Degraded, fmt.Sprintf("acquiring Mac build lease failed (%v)", leaseErr))
-		return
+	var offloadTimeout time.Duration
+	if r.willOffload(command) {
+		d, terr := r.forgeOffloadTimeout()
+		if terr != nil {
+			report.Verdict = VerdictDegraded
+			report.Degraded = append(report.Degraded, fmt.Sprintf("forge offload refused: %v", terr))
+			return
+		}
+		offloadTimeout = d
 	}
-	if leaseNote != "" {
-		report.Degraded = append(report.Degraded, leaseNote)
-	}
-	defer releaseLease()
 
-	cmdCtx, cancel := context.WithTimeout(ctx, verifyCommandTimeout)
-	defer cancel()
-
-	wrapped, err := r.containedShellArgv(cmdCtx, command)
-	if err != nil {
-		report.Verdict = VerdictDegraded
-		report.Degraded = append(report.Degraded, err.Error())
-		return
+	execRes := r.runUnifiedCommand(ctx, command, unifiedExecOpts{
+		leasePriority:  "gate",
+		leaseHolder:    "manvi:verify",
+		localTimeout:   verifyCommandTimeout,
+		offloadTimeout: offloadTimeout,
+	})
+	report.Degraded = append(report.Degraded, execRes.leaseNotes...)
+	if execRes.clampNote != "" {
+		report.Degraded = append(report.Degraded, execRes.clampNote)
 	}
-	defer func() { _ = wrapped.Close() }()
-
-	// The same environment devcouncil_exec_command gets, parallelism cap
-	// included. A capped run is not the run the operator configured, so the
-	// cap is reported as degraded rather than passed over.
-	env, clampNote := r.localExecEnvFor(r.deps.Root, leaseAcquired)
-	if clampNote != "" {
-		report.Degraded = append(report.Degraded, clampNote)
-	}
-	out, exit, timedOut, err := runArgvWithEnv(cmdCtx, r.deps.Root, wrapped.Argv, env, wrapped.ExtraFiles...)
 	switch {
-	case timedOut:
+	case execRes.refused != nil:
+		report.Verdict = VerdictDegraded
+		report.Degraded = append(report.Degraded, execRes.refused.Text)
+		return
+	case execRes.timedOut:
 		report.Verdict = VerdictDegraded
 		report.Degraded = append(report.Degraded, fmt.Sprintf(
 			"the verification command did not finish within %s, so it proved nothing",
-			verifyCommandTimeout))
+			execRes.timeout))
 		return
-	case err != nil:
+	case execRes.runErr != nil:
 		report.Verdict = VerdictDegraded
 		report.Degraded = append(report.Degraded, fmt.Sprintf(
-			"the verification command could not be started (%v), so it did not run", err))
+			"the verification command could not be started (%v), so it did not run", execRes.runErr))
 		return
-	case exit != 0:
+	case execRes.exitCode != 0:
 		report.Verdict = VerdictFailed
 		report.Findings = append(report.Findings, fmt.Sprintf(
 			"the verification command exited %d:\n%s",
-			exit, truncateOutput(strings.TrimSpace(out))))
+			execRes.exitCode, truncateOutput(strings.TrimSpace(execRes.out))))
 		if report.GateFindings == nil {
 			report.GateFindings = map[string]int{}
 		}
