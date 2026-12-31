@@ -16,6 +16,12 @@ func TestSelfTestAndShutdownWithoutTheEngine(t *testing.T) {
 	if err := Shutdown(time.Second); err != nil {
 		t.Fatalf("Shutdown() = %v, want nil", err)
 	}
+	if m := Matcher(); m != nil {
+		t.Fatalf("Matcher() = %T, want nil on !cgo build", m)
+	}
+	if m := MatcherWithLogWriter(nil); m != nil {
+		t.Fatalf("MatcherWithLogWriter(nil) = %T, want nil on !cgo build", m)
+	}
 }
 
 func TestSelfTestPreservesCancellation(t *testing.T) {
