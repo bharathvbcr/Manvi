@@ -10,10 +10,10 @@ use crate::{
 };
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
-    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, Node, Observation, PixelRect, Receipt,
-    ResolvedTarget, Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    bounded_utf16_text, encode_screenshot, err, is_no_element, now_ms, observe_bracketed,
-    revalidate_visual, same_target, settle_attach, validate_state,
+    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, Node, PixelRect, Receipt, ResolvedTarget,
+    Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    bounded_utf16_text, check_unobscured, encode_screenshot, err, is_no_element, now_ms,
+    observe_requested, revalidate_visual, same_target, settle_attach, validate_state,
 };
 use serde_json::{Value, json};
 use std::{ffi::c_void, mem::size_of, thread, time::Duration};
@@ -583,7 +583,7 @@ fn unobscured(window: &Window) -> Result<()> {
             }
         }
     }
-    capture_checks::verify_unobscured(window.bounds, &above_bounds)
+    check_unobscured(window.bounds, above_bounds)
 }
 
 fn capture(window: &Window) -> Result<Screenshot> {
@@ -1070,37 +1070,18 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             }
             let expected = request
                 .window
+                .as_ref()
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
-            let bracketed = observe_bracketed(
+            let mut observation = observe_requested(
                 &mut LiveSource {
                     automation: &automation,
                     window_id: expected.window_id,
                 },
-                &expected.process_identity,
+                &request,
             )?;
             input_guard::check(&input_stamp)?;
-            let complete = bracketed.complete;
-            serde_json::to_value(Observation {
-                observation_id: String::new(),
-                epoch: 0,
-                captured_at_ms: bracketed.captured_at_ms,
-                tree_at_ms: bracketed.tree_at_ms,
-                window: bracketed.window,
-                nodes: bracketed.nodes,
-                screenshot: bracketed.screenshot,
-                complete,
-                input_stamp: Some(input_stamp),
-                pointer_motion: false,
-                truncated_reason: if complete {
-                    None
-                } else {
-                    Some("node_or_depth_limit".into())
-                },
-                changed_rect: None,
-                verified_t: None,
-                heartbeat: false,
-            })
-            .map_err(|e| err("serialization", e.to_string()))
+            observation.input_stamp = Some(input_stamp);
+            serde_json::to_value(observation).map_err(|e| err("serialization", e.to_string()))
         }
         "act" => {
             let expected_input = request.expected_input.ok_or_else(|| {

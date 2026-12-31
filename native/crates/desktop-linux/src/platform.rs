@@ -17,10 +17,10 @@ use atspi::{
 };
 use desktop_core::{
     ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
-    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt,
+    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Receipt,
     ResolvedTarget, Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
-    bounded_text, encode_screenshot, err, now_ms, observe_bracketed, revalidate_visual,
-    same_target, settle_attach, validate_state,
+    bounded_text, check_unobscured, encode_screenshot, err, now_ms, observe_requested,
+    revalidate_visual, same_target, settle_attach, validate_state,
 };
 use serde_json::{Value, json};
 use std::{
@@ -249,6 +249,7 @@ impl Display {
                 "Cannot establish window stacking order",
             )
         })?;
+        let mut above = Vec::new();
         for id in &children[position + 1..] {
             let attrs = self
                 .connection
@@ -271,24 +272,16 @@ impl Display {
                 width: f64::from(geometry.width),
                 height: f64::from(geometry.height),
             };
-            let a = window.bounds;
-            if a.x < b.x + b.width
-                && b.x < a.x + a.width
-                && a.y < b.y + b.height
-                && b.y < a.y + a.height
-            {
-                #[cfg(test)]
+            #[cfg(test)]
+            if window.bounds.overlaps(b) {
                 eprintln!(
                     "occlusion_diagnostic={}",
                     json!({"attached_window":window.window_id,"attached_frame":top,"above_window":id,"above_bounds":b,"above_attributes":format!("{attrs:?}"),"above_pid":self.cardinal(*id,"_NET_WM_PID").ok(),"screen":self.connection.setup().roots.iter().map(|root| (root.width_in_pixels,root.height_in_pixels)).collect::<Vec<_>>()})
                 );
-                return Err(err(
-                    "window_occluded",
-                    "X11 cannot prove a clean window capture while another window overlaps it",
-                ));
             }
+            above.push(b);
         }
-        Ok(())
+        check_unobscured(window.bounds, above)
     }
     fn capture(&self, window: &Window) -> Result<Screenshot> {
         self.unobscured(window)?;
@@ -617,20 +610,70 @@ async fn root(
     }
     Ok(candidates.remove(0))
 }
-async fn describe(
+/// Awaits both on this task, so their D-Bus calls are in flight together.
+async fn join2<F1: Future, F2: Future>(f1: F1, f2: F2) -> (F1::Output, F2::Output) {
+    let mut f1 = Box::pin(f1);
+    let mut f2 = Box::pin(f2);
+    let mut o1 = None;
+    let mut o2 = None;
+    std::future::poll_fn(|cx: &mut std::task::Context<'_>| {
+        if o1.is_none()
+            && let std::task::Poll::Ready(v) = std::pin::Pin::as_mut(&mut f1).poll(cx)
+        {
+            o1 = Some(v);
+        }
+        if o2.is_none()
+            && let std::task::Poll::Ready(v) = std::pin::Pin::as_mut(&mut f2).poll(cx)
+        {
+            o2 = Some(v);
+        }
+        if o1.is_some() && o2.is_some() {
+            std::task::Poll::Ready((o1.take().unwrap(), o2.take().unwrap()))
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
+/// Polls three futures concurrently so optional AT-SPI interface fetches
+/// (`Action`, `Text`, `Component`) pipeline over the same D-Bus socket.
+async fn join3<F1: Future, F2: Future, F3: Future>(
+    f1: F1,
+    f2: F2,
+    f3: F3,
+) -> (F1::Output, F2::Output, F3::Output) {
+    let ((a, b), c) = join2(join2(f1, f2), f3).await;
+    (a, b, c)
+}
+/// One node and the children to walk next. The calls are pipelined on one
+/// connection: each is a D-Bus round trip, and a walk makes several per node.
+async fn describe_with_children(
     connection: &AccessibilityConnection,
     object: &ObjectRefOwned,
     path: Vec<u32>,
     id: String,
     parent: Option<String>,
-) -> Result<Node> {
+) -> Result<(Node, Vec<ObjectRefOwned>)> {
     let proxy = object
         .as_accessible_proxy(connection.connection())
         .await
         .map_err(native)?;
-    let role = proxy.get_role().await.map_err(native)?;
-    let state = proxy.get_state().await.map_err(native)?;
-    let interfaces = proxy.get_interfaces().await.map_err(native)?;
+    // Pipeline all six core Accessible calls concurrently on the same proxy.
+    let ((role, state, interfaces), (raw_name, raw_id, children)) = join2(
+        join3(proxy.get_role(), proxy.get_state(), proxy.get_interfaces()),
+        join3(proxy.name(), proxy.accessible_id(), proxy.get_children()),
+    )
+    .await;
+    let role = role.map_err(native)?;
+    let state = state.map_err(native)?;
+    let interfaces = interfaces.map_err(native)?;
+    let name = bounded_text(raw_name.map_err(native)?)?;
+    let identifier = bounded_text(raw_id.map_err(native)?)?;
+    let children = children.map_err(native)?;
+    if children.len() > MAX_NODES {
+        return Err(err("node_limit", "Child array exceeds limit"));
+    }
     let role_name = match role {
         Role::Button => "button",
         Role::Entry | Role::Text | Role::PasswordText => "text_field",
@@ -644,64 +687,82 @@ async fn describe(
         Role::TableRow => "row",
         _ => "group",
     };
-    let name = bounded_text(proxy.name().await.map_err(native)?)?;
-    let identifier = bounded_text(proxy.accessible_id().await.map_err(native)?)?;
     // AccessKit currently exposes Editable + Text without EditableText. Such
     // controls require the separately fenced physical keyboard path below.
     let editable = state.contains(State::Editable)
         && (interfaces.contains(Interface::EditableText) || interfaces.contains(Interface::Text));
-    let mut actions = Vec::new();
-    if interfaces.contains(Interface::Action) {
-        let advertised = action_proxy(connection, object)
-            .await?
-            .get_actions()
-            .await
-            .map_err(native)?;
-        if advertised
-            .iter()
-            .any(|a| ["click", "press", "activate"].contains(&a.name.as_str()))
-        {
-            actions.push("press".into());
-        }
-    }
-    if editable {
-        actions.extend(["set_value".into(), "type_text".into()]);
-    }
-    let value = if interfaces.contains(Interface::Text) && role != Role::PasswordText {
-        let text = text_proxy(connection, object).await?;
-        let count = text.character_count().await.map_err(native)?;
-        if count > MAX_TEXT_BYTES as i32 {
-            return Err(err("attribute_limit", "Text exceeds character limit"));
-        }
-        Some(bounded_text(
-            text.get_text(0, count).await.map_err(native)?,
-        )?)
-    } else {
-        None
-    };
-    let bounds = if interfaces.contains(Interface::Component) {
-        Some(extents(connection, object).await?)
-    } else {
-        None
-    };
-    Ok(Node {
+
+    let read_value = interfaces.contains(Interface::Text) && role != Role::PasswordText;
+    let has_action = interfaces.contains(Interface::Action);
+    let has_component = interfaces.contains(Interface::Component);
+
+    // Pipeline optional interface fetches concurrently; never invoke TextProxy
+    // when Role::PasswordText is set.
+    let (actions_res, value_res, bounds_res) = join3(
+        async {
+            let mut actions = Vec::new();
+            if has_action {
+                let advertised = action_proxy(connection, object)
+                    .await?
+                    .get_actions()
+                    .await
+                    .map_err(native)?;
+                if advertised
+                    .iter()
+                    .any(|a| ["click", "press", "activate"].contains(&a.name.as_str()))
+                {
+                    actions.push("press".into());
+                }
+            }
+            if editable {
+                actions.extend(["set_value".into(), "type_text".into()]);
+            }
+            Ok::<Vec<String>, DesktopError>(actions)
+        },
+        async {
+            if read_value {
+                let text = text_proxy(connection, object).await?;
+                let count = text.character_count().await.map_err(native)?;
+                if count > MAX_TEXT_BYTES as i32 {
+                    return Err(err("attribute_limit", "Text exceeds character limit"));
+                }
+                Ok::<Option<String>, DesktopError>(Some(bounded_text(
+                    text.get_text(0, count).await.map_err(native)?,
+                )?))
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if has_component {
+                Ok::<Option<Bounds>, DesktopError>(Some(extents(connection, object).await?))
+            } else {
+                Ok(None)
+            }
+        },
+    )
+    .await;
+
+    let node = Node {
         id,
         role: role_name.into(),
         name,
-        value,
+        value: value_res?,
         identifier: if identifier.is_empty() {
             None
         } else {
             Some(identifier)
         },
         parent,
-        bounds,
+        bounds: bounds_res?,
         enabled: state.contains(State::Enabled) && state.contains(State::Sensitive),
         editable,
-        actions,
+        actions: actions_res?,
         native_path: path,
-    })
+    };
+    Ok((node, children))
 }
+
 async fn tree(
     display: &Display,
     connection: &AccessibilityConnection,
@@ -729,15 +790,9 @@ async fn tree(
             ));
         }
         let id = format!("n{}", nodes.len());
-        nodes.push(describe(connection, &object, path.clone(), id.clone(), parent).await?);
-        let proxy = object
-            .as_accessible_proxy(connection.connection())
-            .await
-            .map_err(native)?;
-        let children = proxy.get_children().await.map_err(native)?;
-        if children.len() > MAX_NODES {
-            return Err(err("node_limit", "Child array exceeds limit"));
-        }
+        let (node, children) =
+            describe_with_children(connection, &object, path.clone(), id.clone(), parent).await?;
+        nodes.push(node);
         for (index, child) in children.into_iter().enumerate().rev() {
             let mut next = path.clone();
             next.push(index as u32);
@@ -1425,6 +1480,7 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
             }
             let expected = request
                 .window
+                .as_ref()
                 .ok_or_else(|| err("invalid_request", "Window required"))?;
             let window_id = u32::try_from(expected.window_id).map_err(native)?;
             let mut source = LinuxSource {
@@ -1434,31 +1490,12 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 window_id,
                 deadline,
             };
-            let bracketed = observe_bracketed(&mut source, &expected.process_identity)?;
+            let mut observation = observe_requested(&mut source, &request)?;
             pointer_motion |=
                 display.check_semantic_input(&input_stamp)? == Interference::PointerMotion;
-            let complete = bracketed.complete;
-            serde_json::to_value(Observation {
-                input_stamp: Some(input_stamp),
-                pointer_motion,
-                observation_id: String::new(),
-                epoch: 0,
-                captured_at_ms: bracketed.captured_at_ms,
-                tree_at_ms: bracketed.tree_at_ms,
-                window: bracketed.window,
-                nodes: bracketed.nodes,
-                screenshot: bracketed.screenshot,
-                complete,
-                truncated_reason: if complete {
-                    None
-                } else {
-                    Some("node_or_depth_limit".into())
-                },
-                changed_rect: None,
-                verified_t: None,
-                heartbeat: false,
-            })
-            .map_err(native)
+            observation.input_stamp = Some(input_stamp);
+            observation.pointer_motion = pointer_motion;
+            serde_json::to_value(observation).map_err(native)
         }
         "act" => {
             let expected_input = request.expected_input.ok_or_else(|| {
@@ -1712,7 +1749,7 @@ fn linux_attach_settle_and_observe_bracketed_enforce_stability_contract() {
         walks: 0,
         images: 0,
     };
-    let obs = observe_bracketed(&mut ok_src, &window.process_identity).unwrap();
+    let obs = desktop_core::observe_bracketed(&mut ok_src, &window.process_identity).unwrap();
     assert_eq!(obs.nodes.len(), 2);
     assert_eq!(ok_src.images, 1);
 
@@ -1724,7 +1761,8 @@ fn linux_attach_settle_and_observe_bracketed_enforce_stability_contract() {
         walks: 0,
         images: 0,
     };
-    let err = observe_bracketed(&mut drift_src, &window.process_identity).unwrap_err();
+    let err =
+        desktop_core::observe_bracketed(&mut drift_src, &window.process_identity).unwrap_err();
     assert_eq!(err.code, "observation_inconsistent");
 }
 

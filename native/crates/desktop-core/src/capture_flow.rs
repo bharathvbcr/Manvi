@@ -7,7 +7,11 @@
 //! backend, where it can only be exercised against a live screen. It lives here
 //! so it is exercised with a scripted source instead; a backend only supplies
 //! the three primitive reads.
-use crate::{Node, Result, Screenshot, Window, err, state_difference, state_fingerprint};
+use crate::{
+    Node, Observation, Result, Screenshot, Window, WorkerRequest, err, state_difference,
+    state_fingerprint,
+};
+use serde::{Deserialize, Serialize};
 
 /// Pause between the first tree walk and the image. Long enough that an
 /// asynchronous repaint triggered by the walk has landed before the pixels are
@@ -52,6 +56,30 @@ fn same_tree(a: &TreeRead, b: &TreeRead) -> Result<bool> {
     Ok(a.complete == b.complete && state_fingerprint(&a.nodes)? == state_fingerprint(&b.nodes)?)
 }
 
+/// What the previous complete, bracketed observation of a session looked like.
+/// Supplying it lets [`observe_delta`] answer "nothing changed" after one walk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviousObservation {
+    pub observation_id: String,
+    /// [`state_fingerprint`] of the previous nodes.
+    pub state: String,
+    pub window: Window,
+}
+
+/// Outcome of a change-gated observation.
+#[derive(Debug)]
+pub enum DeltaObservation {
+    /// The tree and the window equal the previous observation: no pause, no
+    /// image and no second walk ran. Pixels were NOT read again.
+    Unchanged {
+        window: Window,
+        nodes: Vec<Node>,
+        tree_at_ms: u64,
+    },
+    /// First observation, or something changed: the bracketed capture ran.
+    Changed(BracketedObservation),
+}
+
 /// Observe once: window metadata, tree, pause, image, tree.
 ///
 /// Two window enumerations (one for the metadata the walk needs, one inside the
@@ -63,6 +91,46 @@ pub fn observe_bracketed<S: CaptureSource>(
     src: &mut S,
     expected_identity: &str,
 ) -> Result<BracketedObservation> {
+    let (window, first, tree_at_ms) = first_walk(src, expected_identity)?;
+    bracket(src, window, first, tree_at_ms)
+}
+
+/// Observe with an early answer. After the first walk, a complete tree whose
+/// fingerprint, window identity, title, bounds and scale all equal `previous`
+/// is reported as [`DeltaObservation::Unchanged`]. Everything else runs the
+/// rest of [`observe_bracketed`], starting from the walk already taken.
+///
+/// Accessibility says nothing about pixels it does not describe (a canvas, a
+/// video), so a caller must ask for this explicitly and keep the capture time
+/// of the image it already holds.
+pub fn observe_delta<S: CaptureSource>(
+    src: &mut S,
+    expected_identity: &str,
+    previous: Option<&PreviousObservation>,
+) -> Result<DeltaObservation> {
+    let (window, first, tree_at_ms) = first_walk(src, expected_identity)?;
+    if let Some(previous) = previous
+        && first.complete
+        && previous.window.process_identity == window.process_identity
+        && previous.window.window_id == window.window_id
+        && previous.window.title == window.title
+        && previous.window.bounds.near(window.bounds, 0.0)
+        && previous.window.scale == window.scale
+        && previous.state == state_fingerprint(&first.nodes)?
+    {
+        return Ok(DeltaObservation::Unchanged {
+            window,
+            nodes: first.nodes,
+            tree_at_ms,
+        });
+    }
+    bracket(src, window, first, tree_at_ms).map(DeltaObservation::Changed)
+}
+
+fn first_walk<S: CaptureSource>(
+    src: &mut S,
+    expected_identity: &str,
+) -> Result<(Window, TreeRead, u64)> {
     let mut window = src.window()?;
     if window.process_identity != expected_identity {
         return Err(err(
@@ -73,6 +141,15 @@ pub fn observe_bracketed<S: CaptureSource>(
     let tree_at_ms = src.now_ms();
     let first = src.tree(&window)?;
     window.foreground = first.foreground;
+    Ok((window, first, tree_at_ms))
+}
+
+fn bracket<S: CaptureSource>(
+    src: &mut S,
+    mut window: Window,
+    first: TreeRead,
+    tree_at_ms: u64,
+) -> Result<BracketedObservation> {
     src.pause_ms(OBSERVE_SETTLE_MS);
     let (captured, screenshot) = src.image(&window)?;
     if captured.process_identity != window.process_identity
@@ -103,6 +180,48 @@ pub fn observe_bracketed<S: CaptureSource>(
         captured_at_ms: src.now_ms(),
         screenshot,
     })
+}
+
+/// Runs the observation a worker request asks for and shapes it as the wire
+/// [`Observation`]. Every backend goes through here, so a mode exists once. The
+/// caller adds what only it knows: the input stamp and pointer motion.
+pub fn observe_requested<S: CaptureSource>(
+    src: &mut S,
+    request: &WorkerRequest,
+) -> Result<Observation> {
+    let expected = request
+        .window
+        .as_ref()
+        .ok_or_else(|| err("invalid_request", "Window required"))?;
+    let previous = request.previous.as_ref();
+    let mut observation = Observation::default();
+    let complete = match observe_delta(src, &expected.process_identity, previous)? {
+        DeltaObservation::Unchanged {
+            window,
+            nodes,
+            tree_at_ms,
+        } => {
+            observation.unchanged = true;
+            observation.delta_from_observation_id = previous.map(|p| p.observation_id.clone());
+            observation.tree_at_ms = tree_at_ms;
+            observation.window = window;
+            observation.nodes = nodes;
+            true
+        }
+        DeltaObservation::Changed(bracketed) => {
+            observation.captured_at_ms = bracketed.captured_at_ms;
+            observation.tree_at_ms = bracketed.tree_at_ms;
+            observation.window = bracketed.window;
+            observation.nodes = bracketed.nodes;
+            observation.screenshot = bracketed.screenshot;
+            bracketed.complete
+        }
+    };
+    observation.complete = complete;
+    if !complete {
+        observation.truncated_reason = Some("node_or_depth_limit".into());
+    }
+    Ok(observation)
 }
 
 /// How long and how often attach re-reads the tree before it calls the target
@@ -444,5 +563,88 @@ mod tests {
         let ready = settle_attach(&mut src, &window(), POLICY, false).unwrap();
         assert!(!ready.complete, "completeness comes from the stable pair");
         assert_eq!(src.walks, 3);
+    }
+
+    fn previous(count: usize) -> PreviousObservation {
+        PreviousObservation {
+            observation_id: "obs-1".into(),
+            state: state_fingerprint(&nodes(count)).unwrap(),
+            window: window(),
+        }
+    }
+
+    #[test]
+    fn unchanged_delta_observation_skips_settle_pause_and_screenshot() {
+        let mut src = Fake::new(vec![read(20)]);
+        let outcome = observe_delta(&mut src, "7:1:2:/x", Some(&previous(20))).unwrap();
+        let DeltaObservation::Unchanged { window, nodes, .. } = outcome else {
+            panic!("expected an unchanged answer")
+        };
+        assert!(window.foreground, "foreground comes from this walk");
+        assert_eq!(nodes.len(), 20);
+        assert_eq!(src.log, ["window", "tree"]);
+        assert!(src.pauses.is_empty(), "must not sleep the settle pause");
+        assert_eq!(src.images, 0, "must not take an image");
+    }
+
+    #[test]
+    fn a_change_in_tree_or_window_runs_the_bracketed_capture() {
+        let mut moved = previous(20);
+        moved.window.bounds.x += 5.0;
+        let mut rescaled = previous(20);
+        rescaled.window.scale = 1.0;
+        let mut retitled = previous(20);
+        retitled.window.title = "other".into();
+        let mut other_window = previous(20);
+        other_window.window.window_id += 1;
+        for previous in [
+            None,
+            Some(previous(19)),
+            Some(moved),
+            Some(rescaled),
+            Some(retitled),
+            Some(other_window),
+        ] {
+            let mut src = Fake::new(vec![read(20)]);
+            let outcome = observe_delta(&mut src, "7:1:2:/x", previous.as_ref()).unwrap();
+            assert!(matches!(outcome, DeltaObservation::Changed(_)));
+            assert_eq!(src.log, ["window", "tree", "pause:150", "image", "tree"]);
+        }
+    }
+
+    #[test]
+    fn a_truncated_walk_is_never_reported_as_unchanged() {
+        // Two walks cut at the same limit compare equal, but what lies past the
+        // limit was not looked at.
+        let mut cut = read(20);
+        cut.complete = false;
+        let mut src = Fake::new(vec![cut]);
+        let outcome = observe_delta(&mut src, "7:1:2:/x", Some(&previous(20))).unwrap();
+        assert!(matches!(outcome, DeltaObservation::Changed(_)));
+    }
+
+    #[test]
+    fn observe_requested_reports_the_mode_it_ran() {
+        let mut request = WorkerRequest {
+            op: "observe".into(),
+            window: Some(window()),
+            ..WorkerRequest::default()
+        };
+        let full = observe_requested(&mut Fake::new(vec![read(20)]), &request).unwrap();
+        assert!(!full.unchanged);
+        assert_eq!(full.screenshot.width, 200);
+        assert_eq!(full.truncated_reason, None);
+
+        request.previous = Some(previous(20));
+        let same = observe_requested(&mut Fake::new(vec![read(20)]), &request).unwrap();
+        assert!(same.unchanged && same.complete);
+        assert_eq!(same.delta_from_observation_id.as_deref(), Some("obs-1"));
+        assert_eq!(same.captured_at_ms, 0, "no pixels were read");
+        assert!(same.screenshot.base64.is_empty());
+
+        let mut cut = read(20);
+        cut.complete = false;
+        let cut = observe_requested(&mut Fake::new(vec![cut]), &request).unwrap();
+        assert_eq!(cut.truncated_reason.as_deref(), Some("node_or_depth_limit"));
     }
 }

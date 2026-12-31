@@ -54,6 +54,8 @@ pub struct RegionDelta {
     baseline: Option<BaselineCanvas>,
     last_emit_ms: u64,
     last_verified_t: u64,
+    /// The observation the baseline was last sent with.
+    sent_as: Option<String>,
 }
 
 fn compute_scale(width: u32, height: u32) -> u32 {
@@ -110,6 +112,16 @@ impl RegionDelta {
         self.baseline = None;
         self.last_emit_ms = 0;
         self.last_verified_t = 0;
+        self.sent_as = None;
+    }
+
+    /// Starts over with a keyframe unless the client holds the frame this side
+    /// compares against. A reply the client never applied (it gave up waiting,
+    /// or the reply was refused) otherwise leaves a stale patch on its screen.
+    pub fn expect_baseline(&mut self, client_base: Option<&str>) {
+        if self.sent_as.is_none() || self.sent_as.as_deref() != client_base {
+            self.reset();
+        }
     }
 
     #[cfg(test)]
@@ -197,7 +209,7 @@ impl RegionDelta {
         }
 
         if !changed {
-            return Ok(self.unchanged_or_heartbeat(width, height, now_ms));
+            return Ok(self.unchanged_or_heartbeat(width, height, scaled, now_ms));
         }
 
         let fx = min_x.saturating_mul(scale);
@@ -210,23 +222,34 @@ impl RegionDelta {
         // Suppress isolated text-caret blinks (<= 4x48 px) without replacing the
         // baseline canvas so the subsequent blink-off frame also compares unchanged.
         if fw <= CARET_MAX_WIDTH && fh <= CARET_MAX_HEIGHT {
-            return Ok(self.unchanged_or_heartbeat(width, height, now_ms));
+            return Ok(self.unchanged_or_heartbeat(width, height, scaled, now_ms));
         }
 
-        if let Some(base) = &mut self.baseline {
-            base.rgb = scaled;
-        }
         self.last_emit_ms = now_ms;
         self.last_verified_t = now_ms;
 
         let changed_area = u64::from(fw).saturating_mul(u64::from(fh));
         let total_area = u64::from(width).saturating_mul(u64::from(height));
         if changed_area.saturating_mul(2) >= total_area {
+            if let Some(base) = &mut self.baseline {
+                base.rgb = scaled;
+            }
             return Ok(DeltaDecision::Keyframe {
                 width,
                 height,
                 verified_t: now_ms,
             });
+        }
+
+        // The client receives only this rectangle. Differences outside it, each
+        // below the threshold, must stay measured against what the client has,
+        // or a slow fade is never sent.
+        if let Some(base) = &mut self.baseline {
+            for y in min_y..=max_y {
+                let row = (y as usize) * (sw as usize);
+                let span = (row + min_x as usize) * 3..(row + max_x as usize + 1) * 3;
+                base.rgb[span.clone()].copy_from_slice(&scaled[span]);
+            }
         }
 
         Ok(DeltaDecision::Region {
@@ -235,10 +258,20 @@ impl RegionDelta {
         })
     }
 
-    fn unchanged_or_heartbeat(&mut self, width: u32, height: u32, now_ms: u64) -> DeltaDecision {
+    fn unchanged_or_heartbeat(
+        &mut self,
+        width: u32,
+        height: u32,
+        scaled: Vec<u8>,
+        now_ms: u64,
+    ) -> DeltaDecision {
         self.last_verified_t = now_ms;
         if now_ms.saturating_sub(self.last_emit_ms) >= HEARTBEAT_INTERVAL_MS {
             self.last_emit_ms = now_ms;
+            // A heartbeat carries the whole frame, so that is what is held now.
+            if let Some(base) = &mut self.baseline {
+                base.rgb = scaled;
+            }
             DeltaDecision::Heartbeat {
                 width,
                 height,
@@ -305,6 +338,7 @@ impl RegionDelta {
                 wire.heartbeat = false;
             }
         }
+        self.sent_as = Some(full.observation_id.clone());
         Ok(wire)
     }
 }
@@ -501,5 +535,79 @@ mod tests {
                 verified_t: 200,
             }
         );
+    }
+
+    #[test]
+    fn a_slow_fade_outside_a_sent_region_is_still_sent() {
+        let mut delta = RegionDelta::new();
+        let mut frame = solid_rgb(200, 200, [100, 100, 100]);
+        delta.diff_rgb(200, 200, &frame, 100).unwrap();
+        // Below the threshold in one corner while another corner is sent.
+        paint_rect(&mut frame, 200, 150, 150, 20, 20, [105, 105, 105]);
+        paint_rect(&mut frame, 200, 0, 0, 20, 20, [200, 0, 0]);
+        assert_eq!(
+            delta.diff_rgb(200, 200, &frame, 200).unwrap(),
+            DeltaDecision::Region {
+                rect: [0, 0, 20, 20],
+                verified_t: 200,
+            }
+        );
+        // Ten levels from what the client has, five from the previous frame.
+        paint_rect(&mut frame, 200, 150, 150, 20, 20, [110, 110, 110]);
+        assert_eq!(
+            delta.diff_rgb(200, 200, &frame, 300).unwrap(),
+            DeltaDecision::Region {
+                rect: [150, 150, 20, 20],
+                verified_t: 300,
+            }
+        );
+    }
+
+    #[test]
+    fn a_heartbeat_becomes_the_baseline() {
+        let mut delta = RegionDelta::new();
+        let mut frame = solid_rgb(200, 200, [100, 100, 100]);
+        delta.diff_rgb(200, 200, &frame, 100).unwrap();
+        paint_rect(&mut frame, 200, 50, 50, 20, 20, [106, 106, 106]);
+        assert!(matches!(
+            delta.diff_rgb(200, 200, &frame, 1_200).unwrap(),
+            DeltaDecision::Heartbeat { .. }
+        ));
+        // Seven levels from the first keyframe, one from the heartbeat.
+        paint_rect(&mut frame, 200, 50, 50, 20, 20, [107, 107, 107]);
+        assert_eq!(
+            delta.diff_rgb(200, 200, &frame, 1_300).unwrap(),
+            DeltaDecision::Unchanged { verified_t: 1_300 }
+        );
+    }
+
+    #[test]
+    fn a_client_without_the_last_sent_frame_gets_a_keyframe() {
+        let png =
+            encode_rgb_png(&RgbImage::from_raw(100, 100, solid_rgb(100, 100, [9, 9, 9])).unwrap())
+                .unwrap();
+        let mut observed = Observation {
+            observation_id: "o1".into(),
+            ..Observation::default()
+        };
+        observed.screenshot.base64 = STANDARD.encode(png);
+        let mut delta = RegionDelta::new();
+        delta.expect_baseline(None);
+        let first = delta.encode_observation(&observed, 100).unwrap();
+        assert!(!first.screenshot.base64.is_empty());
+
+        // The client applied o1: nothing changed, nothing is sent.
+        observed.observation_id = "o2".into();
+        delta.expect_baseline(Some("o1"));
+        let same = delta.encode_observation(&observed, 200).unwrap();
+        assert!(same.screenshot.base64.is_empty());
+
+        // The client never saw o2, or holds nothing at all.
+        for base in [Some("o1"), None] {
+            delta.expect_baseline(base);
+            let full = delta.encode_observation(&observed, 300).unwrap();
+            assert_eq!(full.changed_rect, Some(vec![0, 0, 100, 100]));
+            assert!(!full.screenshot.base64.is_empty());
+        }
     }
 }

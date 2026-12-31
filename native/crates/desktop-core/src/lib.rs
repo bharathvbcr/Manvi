@@ -4,8 +4,9 @@ mod frame;
 mod privacy;
 mod visual;
 pub use capture_flow::{
-    ATTACH_SETTLE, BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
-    observe_bracketed, settle_attach,
+    ATTACH_SETTLE, BracketedObservation, CaptureSource, DeltaObservation, OBSERVE_SETTLE_MS,
+    PreviousObservation, SettlePolicy, TreeRead, observe_bracketed, observe_delta,
+    observe_requested, settle_attach,
 };
 pub use frame::{BgraFrame, MAX_SCREENSHOT_BYTES, encode_screenshot};
 pub use privacy::{
@@ -201,9 +202,35 @@ impl Bounds {
             && x < self.x + self.width
             && y < self.y + self.height
     }
+    /// True when two valid rectangles share a positive area. Touching edges do
+    /// not overlap.
+    pub fn overlaps(self, other: Self) -> bool {
+        self.valid()
+            && other.valid()
+            && self.x < other.x + other.width
+            && other.x < self.x + self.width
+            && self.y < other.y + other.height
+            && other.y < self.y + self.height
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The one occlusion rule, for captures and for physical input: refuses when a
+/// visible window stacked above `target` covers any part of it, or when the
+/// target's own rectangle proves nothing.
+pub fn check_unobscured(target: Bounds, above: impl IntoIterator<Item = Bounds>) -> Result<()> {
+    if !target.valid() {
+        return Err(err("geometry_invalid", "Target window bounds are invalid"));
+    }
+    if above.into_iter().any(|other| target.overlaps(other)) {
+        return Err(err(
+            "window_occluded",
+            "Cannot prove an unobscured target while another window overlaps it",
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Window {
     pub pid: u32,
     pub window_id: u64,
@@ -214,7 +241,7 @@ pub struct Window {
     pub scale: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Node {
     pub id: String,
     pub role: String,
@@ -233,7 +260,7 @@ pub struct Node {
     pub native_path: Vec<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Screenshot {
     pub mime_type: String,
     pub base64: String,
@@ -305,7 +332,7 @@ impl InputStamp {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Observation {
     pub observation_id: String,
     pub epoch: u64,
@@ -336,6 +363,13 @@ pub struct Observation {
     /// True when this observation is a periodic full-frame heartbeat emitted after 1s unchanged.
     #[serde(default, skip_serializing_if = "is_false")]
     pub heartbeat: bool,
+    /// The accessibility tree and window equal the previous observation, so no
+    /// image was taken: the pixels, and `captured_at_ms`, are the previous ones.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unchanged: bool,
+    /// The observation `unchanged` was measured against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_from_observation_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -441,7 +475,7 @@ pub fn resolve<'a>(nodes: &'a [Node], selector: &Selector) -> Result<&'a Node> {
     Ok(first)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Attach {
     pub pid: u32,
@@ -580,7 +614,7 @@ pub struct Receipt {
     pub input_stamp: Option<InputStamp>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkerRequest {
     pub op: String,
     pub broker_pid: Option<u32>,
@@ -595,6 +629,9 @@ pub struct WorkerRequest {
     pub expected_nodes: Option<Vec<Node>>,
     #[serde(default)]
     pub expected_input: Option<InputStamp>,
+    /// Lets the worker answer "unchanged" after one walk; see `observe_delta`.
+    #[serde(default)]
+    pub previous: Option<PreviousObservation>,
 }
 
 pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
@@ -1028,5 +1065,53 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn rect(x: f64, y: f64, width: f64, height: f64) -> Bounds {
+        Bounds {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn unobscured_accepts_disjoint_and_edge_touching_windows_including_negative_origins() {
+        let target = rect(-1920.0, 100.0, 800.0, 600.0);
+        let above = [
+            // Touching right edge
+            rect(-1120.0, 100.0, 400.0, 600.0),
+            // Touching bottom edge
+            rect(-1920.0, 700.0, 800.0, 200.0),
+            // Disjoint on primary monitor
+            rect(0.0, 0.0, 1280.0, 720.0),
+            // Degenerate zero-area window ignored
+            rect(-1500.0, 200.0, 0.0, 100.0),
+        ];
+        check_unobscured(target, above).unwrap();
+    }
+
+    #[test]
+    fn unobscured_rejects_partial_and_full_overlap_with_not_sent_delivery() {
+        let target = rect(100.0, 100.0, 800.0, 600.0);
+        let partial = [rect(850.0, 650.0, 200.0, 200.0)];
+        let err = check_unobscured(target, partial).unwrap_err();
+        assert_eq!(err.code, "window_occluded");
+        assert_eq!(err.delivery, Delivery::NotSent);
+
+        let full = [rect(0.0, 0.0, 1920.0, 1080.0)];
+        assert_eq!(
+            check_unobscured(target, full).unwrap_err().code,
+            "window_occluded"
+        );
+        assert!(rect(-500.0, -300.0, 400.0, 300.0).overlaps(rect(-200.0, -100.0, 300.0, 300.0)));
+    }
+
+    #[test]
+    fn unobscured_rejects_invalid_target_bounds() {
+        let err = check_unobscured(rect(0.0, 0.0, 0.0, 100.0), []).unwrap_err();
+        assert_eq!(err.code, "geometry_invalid");
+        assert_eq!(err.delivery, Delivery::NotSent);
     }
 }
