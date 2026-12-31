@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +67,26 @@ func TestRuntimeStateFromCaches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if b, err := json.Marshal(got); err != nil || strings.Contains(string(b), "SECRET") {
+		t.Errorf("snapshot leaks a running command (err=%v): %s", err, b)
+	}
+
+	gone, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := RuntimeStateFromCaches(gone, statePath, now); !errors.Is(err, context.Canceled) {
+		t.Errorf("err after cancel = %v, want context.Canceled", err)
+	}
+
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		// Who wrote a file cannot be checked here, so what it says is not used.
+		if host := got.HostResources; host.Active || host.Tier != "" || len(host.Reasons) == 0 {
+			t.Errorf("host = %+v, want the unchecked file refused with a reason", host)
+		}
+		if forge := got.Forge; !forge.Enabled || forge.Available || forge.Reason != "forge status cache untrusted" || forge.SlotsInForce != nil {
+			t.Errorf("forge = %+v, want the unchecked cache refused", forge)
+		}
+		return
+	}
 	host := got.HostResources
 	if !host.Active || host.Tier != "severe" || host.Cause != "pressure" || host.RecommendedMaxParallel != 1 ||
 		host.SwapUsedMiB == nil || *host.SwapUsedMiB != 2 || len(host.Directives) != 2 {
@@ -76,14 +97,5 @@ func TestRuntimeStateFromCaches(t *testing.T) {
 	if !forge.Enabled || forge.Available || !strings.Contains(forge.Reason, "paused: maintenance") ||
 		forge.SlotsInForce["heavy"] != 1 || forge.Running.CI != 1 || forge.UpdatedAt != "2026-12-30T12:00:00Z" {
 		t.Errorf("forge = %+v, want paused with its occupancy", forge)
-	}
-	if b, err := json.Marshal(got); err != nil || strings.Contains(string(b), "SECRET") {
-		t.Errorf("snapshot leaks a running command (err=%v): %s", err, b)
-	}
-
-	gone, cancel := context.WithCancel(t.Context())
-	cancel()
-	if _, err := RuntimeStateFromCaches(gone, statePath, now); !errors.Is(err, context.Canceled) {
-		t.Errorf("err after cancel = %v, want context.Canceled", err)
 	}
 }
