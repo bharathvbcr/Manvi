@@ -158,6 +158,9 @@ func TestNumCtxParityTrackedAcrossAllDrivers(t *testing.T) {
 			t.Fatalf("ResolveDriver(%s) returned %T, want *GenericCLIDriver", name, drv)
 		}
 		_, parity := cli.BuildArgsWithCaps(req, "fix", ProbedCapabilities{})
+		if parity == nil {
+			t.Fatalf("%s reports no parameter parity", name)
+		}
 		if !slices.Contains(parity.Forwarded, "num_ctx") {
 			t.Errorf("%s parity.Forwarded = %v, want num_ctx", name, parity.Forwarded)
 		}
@@ -173,6 +176,9 @@ func TestNumCtxParityTrackedAcrossAllDrivers(t *testing.T) {
 			t.Fatalf("ResolveDriver(%s) returned %T, want *GenericCLIDriver", name, drv)
 		}
 		_, parity := cli.BuildArgsWithCaps(req, "fix", ProbedCapabilities{})
+		if parity == nil {
+			t.Fatalf("%s reports no parameter parity", name)
+		}
 		if !slices.Contains(parity.Unsupported, "num_ctx") {
 			t.Errorf("%s parity.Unsupported = %v, want num_ctx", name, parity.Unsupported)
 		}

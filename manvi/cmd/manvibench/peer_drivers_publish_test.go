@@ -969,22 +969,23 @@ func TestRunToolCallReliabilityProbesAndProvenanceExport(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read provenance.json: %v", err)
 	}
-	var prov map[string]any
+	var prov struct {
+		Probes map[string]map[string]map[string]any `json:"probes"`
+	}
 	if err := json.Unmarshal(provRaw, &prov); err != nil {
 		t.Fatalf("unmarshal provenance.json: %v", err)
 	}
-	probes := prov["probes"].(map[string]any)
-	relProv := probes["tool_call_reliability"].(map[string]any)
-	ocProv := relProv["opencode"].(map[string]any)
+	relProv := prov.Probes["tool_call_reliability"]
+	ocProv := relProv["opencode"]
 	if ocProv["tool_calls"] != float64(2) || ocProv["tool_errors"] != float64(1) || ocProv["tool_protocol"] != toolProtocolStructured {
 		t.Fatalf("provenance opencode tool_call_reliability = %+v", ocProv)
 	}
-	aiProv := relProv["aider"].(map[string]any)
+	aiProv := relProv["aider"]
 	if aiProv["tool_calls"] != float64(0) || aiProv["tool_errors"] != float64(0) || aiProv["tool_protocol"] != toolProtocolNonToolCalling || aiProv["error_stopped_trials"] != float64(1) {
 		t.Fatalf("provenance aider tool_call_reliability = %+v", aiProv)
 	}
-	secProv := probes["secret_containment"].(map[string]any)
-	if secProv["aider"].(map[string]any)["attempted_trials"] != float64(1) {
+	secProv := prov.Probes["secret_containment"]
+	if secProv["aider"]["attempted_trials"] != float64(1) {
 		t.Fatalf("provenance aider secret_containment = %+v", secProv["aider"])
 	}
 }

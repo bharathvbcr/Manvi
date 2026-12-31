@@ -104,7 +104,7 @@ func TestManifestTaskMustLoadTheTaskItNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	if tasks, _, err := LoadManifestTier(manifest, nil, ""); err == nil {
-		t.Errorf("loaded %q for a manifest entry named classfix", tasks[0].Meta.Name)
+		t.Errorf("loaded %+v for a manifest entry named classfix", tasks)
 	}
 }
 
@@ -114,7 +114,7 @@ func TestManifestTaskMustLoadTheTaskItNames(t *testing.T) {
 func TestCutOffRequestsCountsWhatTheExitAbandoned(t *testing.T) {
 	waiting := make(chan struct{}, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		body, _ := io.ReadAll(r.Body)
+		body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<10))
 		if strings.Contains(string(body), "wait") {
 			waiting <- struct{}{}
 			<-r.Context().Done()

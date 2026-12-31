@@ -546,6 +546,10 @@ accepted or a registry builder does not link the declarations.
 | `MANVI_ERGONOMICS_CLI` | `verify.yml`, bench leg | The DevCouncil ergonomics CLI `verify.sh` uses for the replay ergonomics gate. |
 | `MANVI_SERVE_DOCS_OUT`, `MANVI_UPDATE_SERVE_DOCS` | `verify.sh` | Where the serve host-plane doc generator's test writes, and whether it rewrites the committed doc. |
 | `MANVI_CONSUMER_DEVCOUNCIL`, `MANVI_CONSUMER_GITPULSE` | `scripts/check-consumers.sh` | Optional checkouts of those consumers to build against this tree (default: the sibling directory of that name). |
+| `MANVI_SMOKE_JARVIS_ROOT` | `scripts/check-consumers.sh` | The Jarvis checkout its smoke tests run against. |
+| `MANVI_RACE_JSON_DIR` | `nightly-verify.yml`, `scripts/go-race-shard.sh` | Directory for a race shard's `go test` JSON (default: `/tmp`). |
+| `MANVI_RACE_TIMEOUT` | `nightly-verify.yml`, `scripts/go-race-shard.sh` | Per-package `go test` time limit of a race shard (default: `15m`). |
+| `MANVI_RACE_PACKAGES_FILE` | `scripts/go-race-shard.sh` | File naming the packages to shard, one per line, instead of all of them. |
 | `MANVI_DIR` | `scripts/coherence-replay-ci.sh` | This checkout, handed to forge-sched's replay script. |
 | `MANVI_ARTIFACT_NAME`, `MANVI_BINARY_SHA256`, `MANVI_BINARY_URL`, `MANVI_CONSUMER_DISPATCH_TOKEN`, `MANVI_RUN_ATTEMPT`, `MANVI_RUN_ID` | `release.yml`, `release-consumer-gate.sh` | The release run and the candidate binary it hands to the consumer gate. |
 

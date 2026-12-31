@@ -86,7 +86,7 @@ func verifyReliabilityProbeRepo(ctx context.Context, benchRoot, dir, privateTmpD
 		if err != nil {
 			return false, fmt.Errorf("contain probe check: %w", err)
 		}
-		defer wrapped.Close()
+		defer func() { _ = wrapped.Close() }()
 		argv, extraFiles = wrapped.Argv, wrapped.ExtraFiles
 	}
 	cmd := exec.CommandContext(runCtx, argv[0], argv[1:]...) //nolint:gosec // the configured python on a fixed script, or its containment wrapper
