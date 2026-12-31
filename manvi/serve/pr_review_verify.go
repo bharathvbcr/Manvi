@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -397,21 +398,156 @@ func collectAffectedTestPaths(blast *mapclient.Blast, slicesIn []PRDevMapSlice) 
 }
 
 func planAffectedTests(root string, testPaths []string) affectedTestPlan {
-	shared := testplan.PlanTests(root, testPaths, testplan.Options{})
+	return planAffectedTestsWithChanged(root, nil, testPaths)
+}
+
+func changedRustFiles(changed []string) []string {
+	var rust []string
+	for _, f := range changed {
+		cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(f)))
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		if testplan.DetectLanguage(cleaned) == testplan.LangRust {
+			rust = append(rust, cleaned)
+		}
+	}
+	return rust
+}
+
+// planAffectedTestsWithChanged plans affected test commands for the shipped
+// review verification path. For non-Rust changes, behavior is identical to
+// testplan.PlanTests(root, testPaths). When Rust files are changed, each
+// changed Rust crate plus its transitive Cargo workspace dependents (matching
+// dctestselect's crate-dependent widening) are scheduled while excluding
+// crates outside the active Cargo workspace boundary.
+func planAffectedTestsWithChanged(root string, changed, testPaths []string) affectedTestPlan {
+	rustChanged := changedRustFiles(changed)
+	if len(rustChanged) == 0 {
+		shared := testplan.PlanTests(root, testPaths, testplan.Options{})
+		plan := affectedTestPlan{
+			GoModules:    make(map[string][]string),
+			RustCrates:   make(map[string][]string),
+			Groups:       shared.Groups,
+			Unsupported:  shared.Unsupported,
+			AllTestPaths: shared.AllTestPaths,
+		}
+		for _, g := range shared.Groups {
+			switch g.Kind {
+			case testplan.LangGo:
+				plan.GoModules[g.WorkDir] = slices.Clone(g.Targets)
+			case testplan.LangRust:
+				plan.RustCrates[g.WorkDir] = slices.Clone(g.Targets)
+			}
+		}
+		return plan
+	}
+
+	var nonRustTestPaths, rustTestPaths []string
+	for _, p := range testPaths {
+		cleaned := path.Clean(filepath.ToSlash(strings.TrimSpace(p)))
+		if cleaned == "" || cleaned == "." {
+			continue
+		}
+		if testplan.DetectLanguage(cleaned) == testplan.LangRust {
+			rustTestPaths = append(rustTestPaths, cleaned)
+		} else {
+			nonRustTestPaths = append(nonRustTestPaths, p)
+		}
+	}
+
+	shared := testplan.PlanTests(root, nonRustTestPaths, testplan.Options{})
 	plan := affectedTestPlan{
 		GoModules:    make(map[string][]string),
 		RustCrates:   make(map[string][]string),
-		Groups:       shared.Groups,
-		Unsupported:  shared.Unsupported,
-		AllTestPaths: shared.AllTestPaths,
+		Groups:       slices.Clone(shared.Groups),
+		Unsupported:  slices.Clone(shared.Unsupported),
+		AllTestPaths: slices.Clone(shared.AllTestPaths),
 	}
 	for _, g := range shared.Groups {
-		switch g.Kind {
-		case testplan.LangGo:
+		if g.Kind == testplan.LangGo {
 			plan.GoModules[g.WorkDir] = slices.Clone(g.Targets)
-		case testplan.LangRust:
-			plan.RustCrates[g.WorkDir] = slices.Clone(g.Targets)
 		}
+	}
+
+	crates := unitSet{}
+	alone := map[string]bool{}
+	workspaces := map[string]*cargoWorkspace{}
+	getWorkspace := func(dir string) *cargoWorkspace {
+		w := workspaces[dir]
+		if w == nil {
+			w = readCargoWorkspace(root, dir)
+			workspaces[dir] = w
+		}
+		return w
+	}
+
+	for _, file := range rustChanged {
+		dir, ok := cargoWorkspaceOf(root, file)
+		if !ok {
+			plan.Unsupported = append(plan.Unsupported, file)
+			continue
+		}
+		w := getWorkspace(dir)
+		home, isCrate := crateOf(root, file)
+		name := w.names[home]
+		switch {
+		case isCrate && name != "" && w.complete:
+			crates.add(dir, w.dependents(name)...)
+		case isCrate && w.excludes(home):
+			alone[home] = true
+		default:
+			crates.all(dir)
+		}
+	}
+
+	for _, file := range rustTestPaths {
+		dir, ok := cargoWorkspaceOf(root, file)
+		if !ok {
+			plan.Unsupported = append(plan.Unsupported, file)
+			continue
+		}
+		w := getWorkspace(dir)
+		home, isCrate := crateOf(root, file)
+		name := w.names[home]
+		switch {
+		case isCrate && name != "":
+			crates.add(dir, name)
+		case isCrate && w.excludes(home):
+			// Excluded fixture/example crate outside the active workspace.
+		case isCrate && w.complete:
+			// Standalone crate outside active workspace members (e.g. examples/demo_trycmd).
+		default:
+			plan.Unsupported = append(plan.Unsupported, file)
+		}
+	}
+
+	for _, dir := range sortedNames(crates) {
+		argv, targets := cargoTest(root, dir), sortedNames(crates[dir])
+		if crates[dir] == nil {
+			argv, targets = append(argv, "--workspace"), []string{"--workspace"}
+		}
+		for _, c := range sortedNames(crates[dir]) {
+			argv = append(argv, "-p", c)
+		}
+		plan.RustCrates[dir] = slices.Clone(targets)
+		plan.Groups = append(plan.Groups, testplan.Group{
+			Kind:    testplan.LangRust,
+			Runner:  testplan.RunnerCargo,
+			WorkDir: dir,
+			Targets: targets,
+			Argv:    argv,
+		})
+	}
+	for _, dir := range sortedNames(alone) {
+		plan.RustCrates[dir] = []string{"."}
+		plan.Groups = append(plan.Groups, testplan.Group{
+			Kind:    testplan.LangRust,
+			Runner:  testplan.RunnerCargo,
+			WorkDir: dir,
+			Targets: []string{"."},
+			Argv:    cargoTest(root, dir),
+		})
 	}
 	return plan
 }
@@ -464,6 +600,7 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	// 2. Opt-in, default-off DevMap-selected affected tests.
 	runAffected := params.RunAffectedTests != nil && *params.RunAffectedTests
 	testPaths := collectAffectedTestPaths(blast, slicesIn)
+	rustChanged := changedRustFiles(changed)
 	if runAffected {
 		if affectedTestsGateOn() && execAllowed && len(changed) > 0 {
 			var baselineRunner PRVerifyCmdRunner
@@ -471,7 +608,7 @@ func (m *PRReviewModule) runPRVerificationChecks(
 				baselineRunner = m.Deps.RunVerificationCmd
 			}
 			checks = append(checks, runAffectedTestsGateWithBaseline(ctx, root, params.BaseSHA, changed, testPaths, false, runner, baselineRunner)...)
-		} else if len(testPaths) == 0 {
+		} else if len(testPaths) == 0 && len(rustChanged) == 0 {
 			checks = append(checks, PRVerificationCheck{
 				Name:   "affected_tests",
 				Kind:   PRCheckKindAffectedTests,
@@ -479,15 +616,19 @@ func (m *PRReviewModule) runPRVerificationChecks(
 				Reason: affectedTestsZeroPathsReason(blast),
 			})
 		} else if !execAllowed {
+			targets := testPaths
+			if len(targets) == 0 {
+				targets = rustChanged
+			}
 			checks = append(checks, PRVerificationCheck{
 				Name:    "affected_tests",
 				Kind:    PRCheckKindAffectedTests,
 				Status:  PRCheckNotRun,
 				Reason:  "repository verification command execution is disabled by default; opt in via AllowVerificationExec",
-				Targets: testPaths,
+				Targets: targets,
 			})
 		} else {
-			checks = append(checks, runAffectedTestsInDir(ctx, root, testPaths, runner)...)
+			checks = append(checks, runAffectedTestsInDirWithChanged(ctx, root, changed, testPaths, runner)...)
 		}
 	}
 
@@ -563,6 +704,10 @@ func autoFixTestsUnavailable(blast *mapclient.Blast, testPaths []string) string 
 }
 
 func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string, runner PRVerifyCmdRunner) []PRVerificationCheck {
+	return runAffectedTestsInDirWithChanged(ctx, root, nil, testPaths, runner)
+}
+
+func runAffectedTestsInDirWithChanged(ctx context.Context, root string, changed, testPaths []string, runner PRVerifyCmdRunner) []PRVerificationCheck {
 	var checks []PRVerificationCheck
 	if len(testPaths) > maxPRAffectedTestPaths {
 		checks = append(checks, PRVerificationCheck{
@@ -574,7 +719,7 @@ func runAffectedTestsInDir(ctx context.Context, root string, testPaths []string,
 		testPaths = testPaths[:maxPRAffectedTestPaths]
 	}
 
-	plan := planAffectedTests(root, testPaths)
+	plan := planAffectedTestsWithChanged(root, changed, testPaths)
 	runsExecuted := 0
 
 	for _, g := range plan.Groups {

@@ -3928,7 +3928,7 @@ func (m *PRReviewModule) verifyAutoFixWorktreeWithDevmap(ctx context.Context, de
 		if runner == nil {
 			runner = defaultPRVerifyCmdRunnerForRoot(wtDir)
 		}
-		testChecks := runAffectedTestsInDir(ctx, wtDir, affectedTests, runner)
+		testChecks := runAffectedTestsInDirWithChanged(ctx, wtDir, changed, affectedTests, runner)
 		for _, tc := range testChecks {
 			notes = append(notes, fmt.Sprintf("%s:%s", tc.Name, tc.Status))
 			if tc.Status != PRCheckPassed {
