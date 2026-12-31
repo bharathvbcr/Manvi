@@ -1082,7 +1082,8 @@ fn cache_observation(session: &mut Session, mut observed: Observation) -> Result
     }
     session.approvals.clear();
     session.visual_targets.clear();
-    let value = if session.screen_delta {
+    let window = observed.surface.os_window();
+    let mut value = if session.screen_delta {
         let delta = session.delta_state.get_or_insert_with(RegionDelta::new);
         let ts = if observed.captured_at_ms > 0 {
             observed.captured_at_ms
@@ -1096,6 +1097,11 @@ fn cache_observation(session: &mut Session, mut observed: Observation) -> Result
         serde_json::to_value(&observed)
             .map_err(|e| DesktopError::new("serialization", e.to_string()))?
     };
+    // Clients that predate tagged surfaces read the window from here, as they do
+    // in attach and focus replies.
+    if let Some(window) = window {
+        value["window"] = json!(window);
+    }
     // Always retain the full uncropped observation in broker memory for visual
     // target matching (`resolve_target`).
     session.observation = Some(observed);
@@ -1229,6 +1235,14 @@ fn completed(
                 *counter += 1;
                 observation.observation_id = format!("observation-{}-{counter}", now_ms());
                 observation.epoch = session.epoch;
+                // Platform helpers skip these already. A value that got past one
+                // still stops here, before it can leave the broker.
+                for node in observation.nodes.iter_mut().filter(|n| n.secure) {
+                    node.value = None;
+                }
+                if let Some(delta) = &mut session.delta_state {
+                    delta.sync_client(request.payload.get("delta_base").and_then(Value::as_str));
+                }
                 observation
                     .timings
                     .get_or_insert_with(Default::default)
@@ -1239,6 +1253,12 @@ fn completed(
             }
             if matches!(request.op.as_str(), "act" | "human_act") {
                 let mut receipt: Receipt = decode(value)?;
+                if let Some(readback) = &mut receipt.readback
+                    && readback.target_secure
+                {
+                    readback.target_value = None;
+                    readback.previous_value = None;
+                }
                 receipt
                     .timings
                     .get_or_insert_with(Default::default)
@@ -1776,23 +1796,30 @@ mod tests {
     }
 
     #[test]
-    fn visual_targets_cannot_enter_trusted_read_allowance() {
+    fn unnamed_targets_cannot_enter_trusted_read_allowance() {
         let (sessions, _) = visual_fixture();
         let anchor = &sessions["session"].visual_targets["visual-fixture"].1;
-        let request = Request {
-            id: "attach".into(),
-            op: "attach".into(),
-            session_id: None,
-            run_id: Some("run".into()),
-            epoch: None,
-            payload: json!({"pid":42,"read_only_targets":[{"visual":anchor}]}),
-        };
-        assert_eq!(
-            dispatch_without_helper(&request, &mut HashMap::new())
-                .unwrap_err()
-                .code,
-            "invalid_policy"
-        );
+        for selector in [
+            json!({"visual": anchor}),
+            // A place in the tree or in another backend does not say what a control does.
+            json!({"native_path": [0, 1]}),
+            json!({"backend": {"kind": "dom", "locator": "#go"}}),
+        ] {
+            let request = Request {
+                id: "attach".into(),
+                op: "attach".into(),
+                session_id: None,
+                run_id: Some("run".into()),
+                epoch: None,
+                payload: json!({"pid":42,"read_only_targets":[selector]}),
+            };
+            assert_eq!(
+                dispatch_without_helper(&request, &mut HashMap::new())
+                    .unwrap_err()
+                    .code,
+                "invalid_policy"
+            );
+        }
     }
     #[test]
     fn read_effect_cannot_bypass_form_input_policy() {
@@ -2412,6 +2439,62 @@ mod tests {
     }
 
     #[test]
+    fn a_delta_only_follows_a_frame_the_client_says_it_holds() {
+        let (mut sessions, _) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        session.screen_delta = true;
+        let mut delta = RegionDelta::new();
+        let mut obs = session.observation.clone().unwrap();
+        obs.screenshot.as_mut().unwrap().base64 = test_png_base64(16, 16, [9, 9, 9], None);
+        obs.observation_id = "first".into();
+        delta.encode_observation(&obs, 1_000).unwrap();
+        for (base, full) in [
+            (Some("first"), false),
+            (Some("other"), true),
+            (Some("first"), false),
+            (None, true),
+        ] {
+            delta.sync_client(base);
+            let wire = delta.encode_observation(&obs, 1_100).unwrap();
+            assert_eq!(
+                !wire.screenshot.unwrap().base64.is_empty(),
+                full,
+                "base {base:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn observe_drops_a_secure_value_the_helper_reported() {
+        let (mut sessions, mut request) = fixture();
+        let mut observed = sessions["session"].observation.clone().unwrap();
+        observed.nodes[0].secure = true;
+        observed.nodes[0].value = Some("hunter2".into());
+        request.op = "observe".into();
+        request.payload = Value::Null;
+        completed(
+            Pending {
+                child: SupervisedChild::new(std::process::Command::new("true").spawn().unwrap())
+                    .unwrap(),
+                request,
+                started: Instant::now(),
+                worker_spawn_ms: 0,
+                action_binding: None,
+            },
+            Ok(serde_json::to_value(&observed).unwrap()),
+            &mut sessions,
+            &mut 0,
+            &mut None,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let kept = sessions["session"].observation.as_ref().unwrap();
+        assert_ne!(kept.observation_id, "observed");
+        assert_eq!(kept.nodes[0].value, None);
+    }
+
+    #[test]
     fn legacy_session_without_screen_delta_omits_delta_fields() {
         let (mut sessions, _) = fixture();
         let session = sessions.get_mut("session").unwrap();
@@ -2420,6 +2503,8 @@ mod tests {
         obs.screenshot.as_mut().unwrap().height = 32;
         obs.screenshot.as_mut().unwrap().base64 = test_png_base64(32, 32, [50, 50, 50], None);
         let val = cache_observation(session, obs).unwrap();
+        // Clients that predate tagged surfaces still find the window here.
+        assert_eq!(val["window"]["pid"], val["surface"]["pid"]);
         assert!(val.get("changed_rect").is_none());
         assert!(val.get("verified_t").is_none());
         assert!(val.get("heartbeat").is_none());

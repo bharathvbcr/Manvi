@@ -3,6 +3,7 @@ package computer
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -19,6 +20,8 @@ const CapabilityScreenDelta = "screen.delta"
 const observationRingCapacity = 4
 
 type sessionDeltaState struct {
+	// base is the observation whose frame baseline holds.
+	base     string
 	baseline *image.RGBA
 	fullPNG  string
 	width    uint32
@@ -26,14 +29,18 @@ type sessionDeltaState struct {
 	ring     []Observation
 }
 
-func isUnknownCapabilitiesField(err error) bool {
+func isUnknownCapabilitiesField(err error) bool { return isUnknownField(err, "capabilities") }
+
+// isUnknownField reports whether a broker refused a request, before acting on it,
+// because it predates field.
+func isUnknownField(err error, field string) bool {
 	var be *BrokerError
-	if !errors.As(err, &be) || be.Code != "invalid_request" {
+	if !errors.As(err, &be) || be.Code != "invalid_request" || (be.Delivery != "" && be.Delivery != "not_sent") {
 		return false
 	}
 	// serde names the offending field first and then lists the accepted ones, so
 	// only the quoted field right after "unknown field" identifies the refusal.
-	return strings.Contains(be.Message, "unknown field `capabilities`")
+	return strings.Contains(be.Message, "unknown field `"+field+"`")
 }
 
 func (c *Client) deltaStateLocked(sessionID string) *sessionDeltaState {
@@ -63,12 +70,30 @@ func (c *Client) resetDeltaBaseline(sessionID string) {
 	}
 	c.deltaMu.Lock()
 	if st, ok := c.deltaSessions[sessionID]; ok {
+		st.base = ""
 		st.baseline = nil
 		st.fullPNG = ""
 		st.width = 0
 		st.height = 0
 	}
 	c.deltaMu.Unlock()
+}
+
+// observePayload names the frame this client can patch, so a broker whose last
+// reply never arrived sends a full frame instead of a change to an unseen one.
+func (c *Client) observePayload(s Session) (json.RawMessage, error) {
+	if !s.ScreenDelta {
+		return nil, nil
+	}
+	c.deltaMu.Lock()
+	base := ""
+	if st, ok := c.deltaSessions[s.ID]; ok {
+		base = st.base
+	}
+	c.deltaMu.Unlock()
+	return json.Marshal(struct {
+		DeltaBase string `json:"delta_base,omitempty"`
+	}{base})
 }
 
 // LatestObservation returns the newest reconstructed observation stored in the
@@ -163,6 +188,7 @@ func (c *Client) reconstructObservation(s Session, o *Observation) error {
 		o.Screenshot.DeltaRect = nil
 		st.baseline = reconstructed
 		st.fullPNG = fullB64
+		st.base = o.ID
 		pushRing(st, *o)
 		return nil
 	}
@@ -179,6 +205,7 @@ func (c *Client) reconstructObservation(s Session, o *Observation) error {
 		o.Screenshot.Width = st.width
 		o.Screenshot.Height = st.height
 		o.Screenshot.Base64 = st.fullPNG
+		st.base = o.ID
 		if len(st.ring) > 0 && o.VerifiedAtMillis > 0 {
 			st.ring[len(st.ring)-1].VerifiedAtMillis = o.VerifiedAtMillis
 		}
@@ -205,6 +232,7 @@ func (c *Client) reconstructObservation(s Session, o *Observation) error {
 		st := c.deltaStateLocked(s.ID)
 		st.baseline = rgba
 		st.fullPNG = o.Screenshot.Base64
+		st.base = o.ID
 		st.width = uint32(bw)
 		st.height = uint32(bh)
 		pushRing(st, *o)

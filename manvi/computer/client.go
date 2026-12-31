@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -1040,12 +1039,19 @@ func (c *Client) Focus(ctx context.Context, s Session) (Session, error) {
 }
 func (c *Client) Observe(ctx context.Context, s Session) (Observation, error) {
 	var o Observation
-	raw, err := c.Call(ctx, "observe", &s, nil)
+	payload, err := c.observePayload(s)
+	if err != nil {
+		return o, err
+	}
+	raw, err := c.Call(ctx, "observe", &s, payload)
 	if err != nil {
 		return o, err
 	}
 	if err := json.Unmarshal(raw, &o); err != nil {
 		return o, err
+	}
+	if err := adoptLegacyWindow(raw, &o); err != nil {
+		return Observation{}, err
 	}
 	expected := s.EffectiveSurface()
 	if o.ID == "" || o.Epoch != s.Epoch || !o.Surface.ValidIdentity() || !expected.SameIdentity(o.Surface) {
@@ -1059,10 +1065,42 @@ func (c *Client) Observe(ctx context.Context, s Session) (Observation, error) {
 	}
 	return o, nil
 }
+
+// adoptLegacyWindow fills in the tagged surface and node handles of an
+// observation from a broker that predates them. Those send the window as
+// `window` and each node's tree path as `native_path`.
+func adoptLegacyWindow(raw json.RawMessage, o *Observation) error {
+	if o.Surface.Kind != "" {
+		return nil
+	}
+	var legacy struct {
+		Window Window `json:"window"`
+		Nodes  []struct {
+			NativePath []uint32 `json:"native_path"`
+		} `json:"nodes"`
+	}
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return err
+	}
+	if legacy.Window.PID == 0 {
+		return nil
+	}
+	o.Surface = OSWindowSurface(legacy.Window)
+	for i := range o.Nodes {
+		if o.Nodes[i].Handle.Kind == "" {
+			o.Nodes[i].Handle = OSPathHandle(legacy.Nodes[i].NativePath...)
+		}
+	}
+	return nil
+}
+
 func (c *Client) Resolve(ctx context.Context, s Session, observationID string, selector Selector) (Node, error) {
 	var reply struct {
 		TargetID string `json:"target_id"`
-		Node     Node   `json:"node"`
+		Node     struct {
+			Node
+			NativePath []uint32 `json:"native_path"` // brokers that predate handle
+		} `json:"node"`
 	}
 	p, err := json.Marshal(struct {
 		ObservationID string   `json:"observation_id"`
@@ -1081,7 +1119,11 @@ func (c *Client) Resolve(ctx context.Context, s Session, observationID string, s
 	if reply.TargetID == "" || reply.Node.ID != reply.TargetID {
 		return Node{}, errors.New("invalid resolved target")
 	}
-	return reply.Node, nil
+	node := reply.Node.Node
+	if node.Handle.Kind == "" {
+		node.Handle = OSPathHandle(reply.Node.NativePath...)
+	}
+	return node, nil
 }
 
 // Act dispatches one action and returns the broker's receipt for it.
@@ -1097,8 +1139,7 @@ func (c *Client) dispatch(ctx context.Context, op string, s Session, a Action, m
 	}
 	receipt, err := c.dispatchOnce(ctx, op, s, a, mismatch)
 	if err != nil && a.Sensitive {
-		var be *BrokerError
-		if errors.As(err, &be) && be.Delivery == "not_sent" && be.Code == "invalid_request" && strings.Contains(be.Message, "sensitive") {
+		if isUnknownField(err, "sensitive") {
 			c.legacyActionWire.Store(true)
 			a.Sensitive = false
 			return c.dispatchOnce(ctx, op, s, a, mismatch)
@@ -1136,8 +1177,7 @@ func (c *Client) Approve(ctx context.Context, s Session, a Action) (string, erro
 	}
 	raw, err := c.Call(ctx, "approve", &s, p)
 	if err != nil && a.Sensitive {
-		var be *BrokerError
-		if errors.As(err, &be) && be.Delivery == "not_sent" && be.Code == "invalid_request" && strings.Contains(be.Message, "sensitive") {
+		if isUnknownField(err, "sensitive") {
 			c.legacyActionWire.Store(true)
 			a.Sensitive = false
 			p, err = json.Marshal(a)

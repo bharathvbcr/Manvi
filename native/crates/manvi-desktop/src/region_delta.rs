@@ -54,6 +54,8 @@ pub struct RegionDelta {
     baseline: Option<BaselineCanvas>,
     last_emit_ms: u64,
     last_verified_t: u64,
+    /// The observation whose frame `baseline` stands for.
+    observation_id: Option<String>,
 }
 
 fn compute_scale(width: u32, height: u32) -> u32 {
@@ -110,6 +112,16 @@ impl RegionDelta {
         self.baseline = None;
         self.last_emit_ms = 0;
         self.last_verified_t = 0;
+        self.observation_id = None;
+    }
+
+    /// Starts over with a full frame unless `base`, the observation the client can
+    /// patch, is the one sent last. A reply that the client never took (its call
+    /// timed out, say) would otherwise leave every later frame missing a change.
+    pub fn sync_client(&mut self, base: Option<&str>) {
+        if self.observation_id.as_deref() != base {
+            self.reset();
+        }
     }
 
     #[cfg(test)]
@@ -197,7 +209,7 @@ impl RegionDelta {
         }
 
         if !changed {
-            return Ok(self.unchanged_or_heartbeat(width, height, now_ms));
+            return Ok(self.unchanged_or_heartbeat(width, height, scaled, now_ms));
         }
 
         let fx = min_x.saturating_mul(scale);
@@ -210,18 +222,30 @@ impl RegionDelta {
         // Suppress isolated text-caret blinks (<= 4x48 px) without replacing the
         // baseline canvas so the subsequent blink-off frame also compares unchanged.
         if fw <= CARET_MAX_WIDTH && fh <= CARET_MAX_HEIGHT {
-            return Ok(self.unchanged_or_heartbeat(width, height, now_ms));
+            return Ok(self.unchanged_or_heartbeat(width, height, scaled, now_ms));
         }
 
-        if let Some(base) = &mut self.baseline {
-            base.rgb = scaled;
-        }
         self.last_emit_ms = now_ms;
         self.last_verified_t = now_ms;
 
         let changed_area = u64::from(fw).saturating_mul(u64::from(fh));
         let total_area = u64::from(width).saturating_mul(u64::from(height));
-        if changed_area.saturating_mul(2) >= total_area {
+        let whole = changed_area.saturating_mul(2) >= total_area;
+        if let Some(base) = &mut self.baseline {
+            if whole {
+                base.rgb = scaled;
+            } else {
+                // The client patches only this region. Taking the rest of the frame
+                // too would forget changes below the threshold that it never
+                // received, and slow ones would never add up to a difference.
+                for y in min_y..=max_y {
+                    let start = ((y * sw + min_x) * 3) as usize;
+                    let end = ((y * sw + max_x + 1) * 3) as usize;
+                    base.rgb[start..end].copy_from_slice(&scaled[start..end]);
+                }
+            }
+        }
+        if whole {
             return Ok(DeltaDecision::Keyframe {
                 width,
                 height,
@@ -235,10 +259,20 @@ impl RegionDelta {
         })
     }
 
-    fn unchanged_or_heartbeat(&mut self, width: u32, height: u32, now_ms: u64) -> DeltaDecision {
+    fn unchanged_or_heartbeat(
+        &mut self,
+        width: u32,
+        height: u32,
+        scaled: Vec<u8>,
+        now_ms: u64,
+    ) -> DeltaDecision {
         self.last_verified_t = now_ms;
         if now_ms.saturating_sub(self.last_emit_ms) >= HEARTBEAT_INTERVAL_MS {
             self.last_emit_ms = now_ms;
+            // A heartbeat carries the whole frame.
+            if let Some(base) = &mut self.baseline {
+                base.rgb = scaled;
+            }
             DeltaDecision::Heartbeat {
                 width,
                 height,
@@ -313,6 +347,7 @@ impl RegionDelta {
             }
         }
         wire.screenshot = Some(frame);
+        self.observation_id = Some(full.observation_id.clone());
         Ok(wire)
     }
 }
@@ -507,6 +542,33 @@ mod tests {
                 width: 120,
                 height: 100,
                 verified_t: 200,
+            }
+        );
+    }
+
+    #[test]
+    fn changes_the_client_did_not_receive_still_add_up() {
+        let mut delta = RegionDelta::new();
+        let mut frame = solid_rgb(100, 100, [100, 100, 100]);
+        delta.diff_rgb(100, 100, &frame, 100).unwrap();
+
+        // One area drifts by less than the threshold while another really changes.
+        paint_rect(&mut frame, 100, 60, 60, 20, 20, [105, 100, 100]);
+        paint_rect(&mut frame, 100, 0, 0, 10, 10, [200, 100, 100]);
+        assert_eq!(
+            delta.diff_rgb(100, 100, &frame, 200).unwrap(),
+            DeltaDecision::Region {
+                rect: [0, 0, 10, 10],
+                verified_t: 200,
+            }
+        );
+        // The same drift again is ten away from the pixels the client holds.
+        paint_rect(&mut frame, 100, 60, 60, 20, 20, [110, 100, 100]);
+        assert_eq!(
+            delta.diff_rgb(100, 100, &frame, 300).unwrap(),
+            DeltaDecision::Region {
+                rect: [60, 60, 20, 20],
+                verified_t: 300,
             }
         );
     }
