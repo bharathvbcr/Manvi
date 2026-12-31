@@ -2,8 +2,8 @@ package workloadid
 
 import (
 	"context"
-	"errors"
 	json "encoding/json/v2"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
