@@ -1,5 +1,5 @@
 {
   "kind": "fixed",
   "consumers": ["jarvis", "waylode"],
-  "summary": "A price policy that declines a model refuses the request whichever authorizer settles it. With a host authorizer it was reserved at zero cost."
+  "summary": "A price policy that declines a model refuses the request whichever authorizer settles it. With a host authorizer it was reserved at zero cost. An authority inside `budget.Stack` keeps its price policy, and a PR review meters a provider at the prices the host gave it."
 }
