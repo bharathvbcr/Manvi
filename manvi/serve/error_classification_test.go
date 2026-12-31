@@ -502,10 +502,15 @@ func TestAllBusyRefusalSourcesHaveDistinctReasonsAndBoundedRetryAfter(t *testing
 	}
 }
 
+// calmSampler keeps a steward active on platforms with no sensors of their own
+// (Windows), where one without a sampler is inactive and never refuses.
+func calmSampler(context.Context) HostResourceSample { return calmSample() }
+
 func TestLiveMemguardAndLocalStewardAdmissionRefusals(t *testing.T) {
 	t.Run("live memguard severe pressure includes op subject, reason, and retry_after_ms", func(t *testing.T) {
 		steward := NewHostResourceSteward(HostResourceConfig{
 			SkipInitialSample: true,
+			Sampler:           calmSampler,
 		})
 		steward.memguardTier = func() MemguardTierSnapshot {
 			return MemguardTierSnapshot{
@@ -566,6 +571,7 @@ func TestLiveMemguardAndLocalStewardAdmissionRefusals(t *testing.T) {
 			t.Run("live/"+tc.name, func(t *testing.T) {
 				steward := NewHostResourceSteward(HostResourceConfig{
 					SkipInitialSample: true,
+					Sampler:           calmSampler,
 				})
 				steward.memguardTier = func() MemguardTierSnapshot {
 					return MemguardTierSnapshot{
@@ -600,7 +606,7 @@ func TestLiveMemguardAndLocalStewardAdmissionRefusals(t *testing.T) {
 			})
 
 			t.Run("daemon_snapshot/"+tc.name, func(t *testing.T) {
-				steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true})
+				steward := NewHostResourceSteward(HostResourceConfig{SkipInitialSample: true, Sampler: calmSampler})
 				snap := hosttelemetry.HostSnapshot{
 					Tier:    ResourceTierSevere,
 					RawTier: ResourceTierSevere,
@@ -643,6 +649,7 @@ func TestLiveMemguardAndLocalStewardAdmissionRefusals(t *testing.T) {
 func TestMemguardSchemaMismatchReturnsNonRetryableDependency(t *testing.T) {
 	steward := NewHostResourceSteward(HostResourceConfig{
 		SkipInitialSample: true,
+		Sampler:           calmSampler,
 	})
 	steward.memguardTier = func() MemguardTierSnapshot {
 		return MemguardTierSnapshot{

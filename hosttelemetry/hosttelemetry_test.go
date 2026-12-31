@@ -458,3 +458,58 @@ func TestVersionedTierContractAndSnapshotRoundTrip(t *testing.T) {
 		t.Fatalf("ReadSnapshotFresh(future) = (fresh=%v, err=%v), want error", fresh, err)
 	}
 }
+
+func TestGovernorSync(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+
+	// Nil receiver must not panic.
+	var nilGov *Governor
+	nilGov.Sync(TierSevere, EscalationCausePressure)
+
+	gov := NewGovernor(DefaultTierPolicy())
+
+	// Seed stale enter history (2 elevated samples), then Sync to severe.
+	elev := calmSnap(now)
+	elev.MemAvailMiB = Float64Ptr(1536)
+	gov.Observe(elev)
+	gov.Observe(elev)
+
+	gov.Sync(TierSevere, EscalationCausePressure)
+	if got := gov.Current(); got != TierSevere {
+		t.Fatalf("Current() after Sync(severe) = %q, want %q", got, TierSevere)
+	}
+
+	// Local severe sample stays severe immediately on tick 1 & 2.
+	sev := calmSnap(now)
+	sev.MemAvailMiB = Float64Ptr(512)
+	for i := range 2 {
+		obs := gov.Observe(sev)
+		if obs.Tier != TierSevere || obs.Cause != EscalationCausePressure {
+			t.Fatalf("severe tick %d after Sync: got (tier=%q, cause=%q), want (severe, pressure)", i+1, obs.Tier, obs.Cause)
+		}
+	}
+
+	// Sync resets stale history so 5 full clear samples are required to exit severe.
+	gov.Sync(TierSevere, EscalationCauseNone)
+	for i := range 4 {
+		obs := gov.Observe(calmSnap(now))
+		if obs.Tier != TierSevere || obs.Cause != EscalationCausePressure {
+			t.Fatalf("clear tick %d after Sync(severe): got (tier=%q, cause=%q), want (severe, pressure)", i+1, obs.Tier, obs.Cause)
+		}
+	}
+	obs := gov.Observe(calmSnap(now))
+	if obs.Tier != TierClear || obs.Cause != EscalationCauseNone {
+		t.Fatalf("5th clear tick after Sync(severe): got (tier=%q, cause=%q), want (clear, none)", obs.Tier, obs.Cause)
+	}
+
+	// Sync to clear resets tier and cause cleanly.
+	gov.Sync(TierSevere, EscalationCauseSensorUnavailable)
+	gov.Sync(TierClear, EscalationCausePressure)
+	if got := gov.Current(); got != TierClear {
+		t.Fatalf("Current() after Sync(clear) = %q, want %q", got, TierClear)
+	}
+	obs = gov.Observe(calmSnap(now))
+	if obs.Tier != TierClear || obs.Cause != EscalationCauseNone {
+		t.Fatalf("Observe(calm) after Sync(clear): got (tier=%q, cause=%q), want (clear, none)", obs.Tier, obs.Cause)
+	}
+}

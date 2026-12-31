@@ -266,33 +266,366 @@ func TestCrossGuardCoherenceScenarios(t *testing.T) {
 		t.Fatalf("S3: disconnected MemguardClient should return nil, got %+v", err)
 	}
 
-	// Expire state.json past StateMaxAge and drive local Governor to Severe (3 ticks) then Clear (5 ticks).
+	// Expire state.json past StateMaxAge and verify local Governor stays Severe
+	// immediately on tick 1 and tick 2 after disconnect (zero fail-open ticks),
+	// then recovers to Clear after 5 consecutive local clear ticks.
 	clock.now = clock.now.Add(hosttelemetry.DefaultMaxAge + 2*time.Second)
 	localMu.Lock()
 	localSevere = true
 	localMu.Unlock()
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 2; i++ {
 		clock.now = clock.now.Add(5 * time.Second)
 		steward.Tick(context.Background())
-	}
-	if got := steward.Status().Tier; got != ResourceTierSevere {
-		t.Fatalf("S3: local fallback did not reach TierSevere after 3 local severe ticks: tier=%q", got)
-	}
-	if err := steward.CheckAdmission(); err == nil || err.Code != ErrBusy {
-		t.Fatalf("S3: local fallback CheckAdmission = %+v, want E_BUSY", err)
+		if got := steward.Status().Tier; got != ResourceTierSevere {
+			t.Fatalf("S3 tick %d: local fallback dropped out of TierSevere after disconnect: tier=%q", i+1, got)
+		}
+		if err := steward.CheckAdmissionFor(AdmissionOpLaunch); err == nil || err.Code != ErrBusy {
+			t.Fatalf("S3 tick %d: local fallback CheckAdmissionFor = %+v, want E_BUSY", i+1, err)
+		}
 	}
 
 	localMu.Lock()
 	localSevere = false
 	localMu.Unlock()
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 4; i++ {
 		clock.now = clock.now.Add(5 * time.Second)
 		steward.Tick(context.Background())
+		if got := steward.Status().Tier; got != ResourceTierSevere {
+			t.Fatalf("S3 clear tick %d: local fallback exited TierSevere before 5 clear samples: tier=%q", i+1, got)
+		}
 	}
+	clock.now = clock.now.Add(5 * time.Second)
+	steward.Tick(context.Background())
 	if got := steward.Status().Tier; got != ResourceTierClear {
 		t.Fatalf("S3: local fallback did not recover to TierClear after 5 local clear ticks: tier=%q", got)
 	}
 	if err := steward.CheckAdmission(); err != nil {
 		t.Fatalf("S3: local fallback CheckAdmission after recovery = %+v, want nil", err)
 	}
+}
+
+func TestCrossGuardDaemonDiskCompositionGovernorSyncAndRetryMetadata(t *testing.T) {
+	t.Run("case1_local_disk_low_and_unreadable_override_clear_daemon", func(t *testing.T) {
+		srv := startMockMemguardServer(t)
+		statePath := filepath.Join(t.TempDir(), "memguard", "state.json")
+		clock := &stateStewardClock{now: time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)}
+
+		var (
+			diskMu  sync.Mutex
+			diskGiB = 1.0
+			diskOK  = true
+		)
+		diskFn := func(string) (float64, bool) {
+			diskMu.Lock()
+			defer diskMu.Unlock()
+			return diskGiB, diskOK
+		}
+
+		var logBuf syncBuffer
+		client := NewMemguardClient(srv.path, &logBuf)
+		t.Cleanup(func() { _ = client.Close() })
+		waitUntil(t, client.Connected, "memguard client did not connect")
+
+		steward := NewHostResourceSteward(HostResourceConfig{
+			StateFile:         statePath,
+			StateMaxAge:       hosttelemetry.DefaultMaxAge,
+			DiskPath:          t.TempDir(),
+			Now:               clock.Now,
+			SkipInitialSample: true,
+			directSample:      calmDirect(clock.Now),
+			diskFreeGiB:       diskFn,
+		})
+		steward.SetMemguardStatusSource(client.Status)
+		steward.SetMemguardTierSource(client.TierState)
+		steward.SetMemguardSnapshotSource(client.LatestSnapshot)
+
+		publishClearDaemon := func() {
+			clock.now = clock.now.Add(2 * time.Second)
+			snap := hosttelemetry.HostSnapshot{
+				SchemaVersion:   hosttelemetry.SnapshotSchemaVersion,
+				Tier:            hosttelemetry.TierClear,
+				RawTier:         hosttelemetry.TierClear,
+				PressureLevel:   hosttelemetry.IntPtr(hosttelemetry.PressureNormal),
+				Load1:           hosttelemetry.Float64Ptr(0.5),
+				Load1PerCPU:     hosttelemetry.Float64Ptr(0.1),
+				CPUs:            4,
+				SwapUsedBytes:   hosttelemetry.Uint64Ptr(0),
+				PhysBytes:       hosttelemetry.Uint64Ptr(64 << 30),
+				MemAvailMiB:     hosttelemetry.Float64Ptr(32768),
+				DiskFreeGiB:     hosttelemetry.Float64Ptr(500),
+				SampledAtUnixMS: clock.Now().UnixMilli(),
+			}
+			if err := hosttelemetry.WriteSnapshotAtomic(statePath, snap); err != nil {
+				t.Fatalf("WriteSnapshotAtomic: %v", err)
+			}
+			evBytes, err := json.Marshal(map[string]any{
+				"type":           "pressure",
+				"schema_version": hosttelemetry.SnapshotSchemaVersion,
+				"tier":           hosttelemetry.TierClear,
+				"raw_tier":       hosttelemetry.TierClear,
+				"level":          hosttelemetry.PressureNormal,
+			})
+			if err != nil {
+				t.Fatalf("marshal pressure event: %v", err)
+			}
+			srv.send(t, string(evBytes))
+			snapBytes, err := json.Marshal(memguardEvent{Type: "snapshot", Snapshot: &snap})
+			if err != nil {
+				t.Fatalf("marshal snapshot event: %v", err)
+			}
+			srv.send(t, string(snapBytes))
+			waitUntil(t, func() bool {
+				ts := client.TierState()
+				gotSnap, ok := client.LatestSnapshot()
+				return ts.Connected && ts.HasTier && ts.Tier == hosttelemetry.TierClear && ok && gotSnap.SampledAtUnixMS == snap.SampledAtUnixMS
+			}, "client did not observe clear daemon tier and snapshot")
+		}
+
+		// Subcase 1a: DiskPath < 2 GiB while memguard reports clear.
+		publishClearDaemon()
+		st := steward.Tick(context.Background())
+		if st.Tier != ResourceTierSevere {
+			t.Fatalf("low disk Tick().Tier = %q, want %q", st.Tier, ResourceTierSevere)
+		}
+		if got := steward.Status().Tier; got != ResourceTierSevere {
+			t.Fatalf("low disk Status().Tier = %q, want %q", got, ResourceTierSevere)
+		}
+		if dirs := steward.Directives(); !dirs.PauseNewLaunches || dirs.Tier != ResourceTierSevere {
+			t.Fatalf("low disk Directives() = %+v, want Tier=severe and PauseNewLaunches=true", dirs)
+		}
+		if err := steward.CheckAdmissionFor(AdmissionOpLaunch); err == nil || err.Code != ErrBusy || err.Reason != ReasonHostPressureSevere || err.RetryAfterMs <= 0 {
+			t.Fatalf("low disk CheckAdmissionFor = %+v, want E_BUSY with ReasonHostPressureSevere and RetryAfterMs > 0", err)
+		}
+
+		// Subcase 1b: DiskPath unreadable (statfs fails) while memguard reports clear.
+		diskMu.Lock()
+		diskOK = false
+		diskMu.Unlock()
+		publishClearDaemon()
+		st = steward.Tick(context.Background())
+		if st.Tier != ResourceTierSevere || st.Cause != EscalationCauseSensorUnavailable {
+			t.Fatalf("unreadable disk Tick() = (tier=%q, cause=%q), want (severe, sensor_unavailable)", st.Tier, st.Cause)
+		}
+		if st := steward.Status(); st.Tier != ResourceTierSevere || st.Cause != EscalationCauseSensorUnavailable {
+			t.Fatalf("unreadable disk Status() = (tier=%q, cause=%q), want (severe, sensor_unavailable)", st.Tier, st.Cause)
+		}
+		if dirs := steward.Directives(); !dirs.PauseNewLaunches || dirs.Tier != ResourceTierSevere || dirs.Cause != EscalationCauseSensorUnavailable {
+			t.Fatalf("unreadable disk Directives() = %+v, want Tier=severe Cause=sensor_unavailable PauseNewLaunches=true", dirs)
+		}
+		if err := steward.CheckAdmissionFor(AdmissionOpLaunch); err == nil || err.Code != ErrBusy || err.Reason != ReasonHostSensorUnavailable || err.RetryAfterMs <= 0 {
+			t.Fatalf("unreadable disk CheckAdmissionFor = %+v, want E_BUSY with ReasonHostSensorUnavailable and RetryAfterMs > 0", err)
+		}
+	})
+
+	t.Run("case2_disconnect_from_severe_preserves_severe_then_recovers_after_5_clear_ticks", func(t *testing.T) {
+		srv := startMockMemguardServer(t)
+		statePath := filepath.Join(t.TempDir(), "memguard", "state.json")
+		clock := &stateStewardClock{now: time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)}
+
+		var (
+			localMu     sync.Mutex
+			localSevere = true
+		)
+		directSampler := func(context.Context, string) hosttelemetry.HostSnapshot {
+			localMu.Lock()
+			sev := localSevere
+			localMu.Unlock()
+			memAvail := 32768.0
+			pressure := hosttelemetry.PressureNormal
+			if sev {
+				memAvail = 256.0
+				pressure = hosttelemetry.PressureCritical
+			}
+			return hosttelemetry.HostSnapshot{
+				PressureLevel:   hosttelemetry.IntPtr(pressure),
+				Load1:           hosttelemetry.Float64Ptr(0.5),
+				Load1PerCPU:     hosttelemetry.Float64Ptr(0.1),
+				CPUs:            4,
+				SwapUsedBytes:   hosttelemetry.Uint64Ptr(0),
+				PhysBytes:       hosttelemetry.Uint64Ptr(64 << 30),
+				MemAvailMiB:     hosttelemetry.Float64Ptr(memAvail),
+				DiskFreeGiB:     hosttelemetry.Float64Ptr(500),
+				SampledAtUnixMS: clock.Now().UnixMilli(),
+			}
+		}
+
+		var logBuf syncBuffer
+		client := NewMemguardClient(srv.path, &logBuf)
+		t.Cleanup(func() { _ = client.Close() })
+		waitUntil(t, client.Connected, "memguard client did not connect")
+
+		steward := NewHostResourceSteward(HostResourceConfig{
+			StateFile:         statePath,
+			StateMaxAge:       hosttelemetry.DefaultMaxAge,
+			DiskPath:          t.TempDir(),
+			Now:               clock.Now,
+			SkipInitialSample: true,
+			directSample:      directSampler,
+			diskFreeGiB:       func(string) (float64, bool) { return 500, true },
+		})
+		steward.SetMemguardTierSource(client.TierState)
+		steward.SetMemguardSnapshotSource(client.LatestSnapshot)
+
+		// Daemon reports severe over IPC + snapshot; steward observes it.
+		clock.now = clock.now.Add(2 * time.Second)
+		sevSnap := hosttelemetry.HostSnapshot{
+			SchemaVersion:   hosttelemetry.SnapshotSchemaVersion,
+			Tier:            hosttelemetry.TierSevere,
+			RawTier:         hosttelemetry.TierSevere,
+			Reasons:         []string{"pressure_level=4 (severe)"},
+			PressureLevel:   hosttelemetry.IntPtr(hosttelemetry.PressureCritical),
+			Load1:           hosttelemetry.Float64Ptr(0.5),
+			Load1PerCPU:     hosttelemetry.Float64Ptr(0.1),
+			CPUs:            4,
+			SwapUsedBytes:   hosttelemetry.Uint64Ptr(0),
+			PhysBytes:       hosttelemetry.Uint64Ptr(64 << 30),
+			MemAvailMiB:     hosttelemetry.Float64Ptr(256),
+			DiskFreeGiB:     hosttelemetry.Float64Ptr(500),
+			SampledAtUnixMS: clock.Now().UnixMilli(),
+		}
+		evBytes, err := json.Marshal(map[string]any{
+			"type":           "pressure",
+			"schema_version": hosttelemetry.SnapshotSchemaVersion,
+			"tier":           hosttelemetry.TierSevere,
+			"raw_tier":       hosttelemetry.TierSevere,
+			"reasons":        sevSnap.Reasons,
+			"level":          hosttelemetry.PressureCritical,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.send(t, string(evBytes))
+		snapBytes, err := json.Marshal(memguardEvent{Type: "snapshot", Snapshot: &sevSnap})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.send(t, string(snapBytes))
+		waitUntil(t, func() bool {
+			ts := client.TierState()
+			_, ok := client.LatestSnapshot()
+			return ts.Connected && ts.HasTier && ts.Tier == hosttelemetry.TierSevere && ok
+		}, "client did not observe severe daemon tier")
+
+		steward.Tick(context.Background())
+		if got := steward.Status().Tier; got != ResourceTierSevere {
+			t.Fatalf("connected severe tier = %q, want severe", got)
+		}
+
+		// Disconnect memguard and expire state.json.
+		_ = srv.ln.Close()
+		srv.mu.Lock()
+		if srv.conn != nil {
+			_ = srv.conn.Close()
+		}
+		srv.mu.Unlock()
+		waitUntil(t, func() bool { return !client.Connected() }, "client did not disconnect")
+		clock.now = clock.now.Add(hosttelemetry.DefaultMaxAge + 2*time.Second)
+
+		// Tick 1 and Tick 2 must remain severe and reject launches with ErrBusy.
+		for i := 0; i < 2; i++ {
+			clock.now = clock.now.Add(5 * time.Second)
+			steward.Tick(context.Background())
+			if got := steward.Status().Tier; got != ResourceTierSevere {
+				t.Fatalf("disconnect tick %d: Status().Tier = %q, want severe", i+1, got)
+			}
+			if err := steward.CheckAdmissionFor(AdmissionOpLaunch); err == nil || err.Code != ErrBusy {
+				t.Fatalf("disconnect tick %d: CheckAdmissionFor = %+v, want E_BUSY", i+1, err)
+			}
+		}
+
+		// 5 consecutive local clear ticks recover to clear.
+		localMu.Lock()
+		localSevere = false
+		localMu.Unlock()
+		for i := 0; i < 4; i++ {
+			clock.now = clock.now.Add(5 * time.Second)
+			steward.Tick(context.Background())
+			if got := steward.Status().Tier; got != ResourceTierSevere {
+				t.Fatalf("clear tick %d: Status().Tier = %q, want severe before 5th clear tick", i+1, got)
+			}
+		}
+		clock.now = clock.now.Add(5 * time.Second)
+		steward.Tick(context.Background())
+		if got := steward.Status().Tier; got != ResourceTierClear {
+			t.Fatalf("5th clear tick: Status().Tier = %q, want clear", got)
+		}
+		if err := steward.CheckAdmissionFor(AdmissionOpLaunch); err != nil {
+			t.Fatalf("5th clear tick: CheckAdmissionFor = %+v, want nil", err)
+		}
+	})
+
+	t.Run("case3_connected_liveMemguardTier_populates_reason_retry_after_and_op_subject", func(t *testing.T) {
+		srv := startMockMemguardServer(t)
+		var logBuf syncBuffer
+		client := NewMemguardClient(srv.path, &logBuf)
+		t.Cleanup(func() { _ = client.Close() })
+		waitUntil(t, client.Connected, "memguard client did not connect")
+
+		steward := NewHostResourceSteward(HostResourceConfig{
+			DisableStateFile:  true,
+			DiskPath:          t.TempDir(),
+			SkipInitialSample: true,
+			diskFreeGiB:       func(string) (float64, bool) { return 500, true },
+		})
+		steward.SetMemguardTierSource(client.TierState)
+
+		evBytes, err := json.Marshal(map[string]any{
+			"type":           "pressure",
+			"schema_version": hosttelemetry.SnapshotSchemaVersion,
+			"tier":           hosttelemetry.TierSevere,
+			"raw_tier":       hosttelemetry.TierSevere,
+			"reasons":        []string{"pressure_level=4 (severe)"},
+			"level":          hosttelemetry.PressureCritical,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv.send(t, string(evBytes))
+		waitUntil(t, func() bool {
+			ts := client.TierState()
+			return ts.Connected && ts.HasTier && ts.Tier == hosttelemetry.TierSevere
+		}, "client did not observe severe tier")
+
+		for _, op := range []AdmissionOperation{AdmissionOpLaunch, AdmissionOpContinue, AdmissionOpMavi} {
+			got := steward.CheckAdmissionFor(op)
+			if got == nil {
+				t.Fatalf("op=%q: CheckAdmissionFor = nil, want E_BUSY", op)
+			}
+			if got.Code != ErrBusy || !got.Retryable {
+				t.Fatalf("op=%q: got code=%q retryable=%v, want retryable E_BUSY", op, got.Code, got.Retryable)
+			}
+			if got.Reason != ReasonHostPressureSevere {
+				t.Fatalf("op=%q: Reason = %q, want %q", op, got.Reason, ReasonHostPressureSevere)
+			}
+			if got.RetryAfterMs != retryAfterPressureMs {
+				t.Fatalf("op=%q: RetryAfterMs = %d, want %d", op, got.RetryAfterMs, retryAfterPressureMs)
+			}
+			wantSubject := admissionOpSubject(op)
+			if !strings.Contains(got.Message, wantSubject) {
+				t.Fatalf("op=%q: Message = %q, want substring %q", op, got.Message, wantSubject)
+			}
+		}
+
+		// Schema mismatch over IPC must keep distinct contract error wording and
+		// admissionOpSubject(op), and is not retryable: only a version change fixes it.
+		srv.send(t, `{"type":"pressure","schema_version":99,"tier":"clear","raw_tier":"clear","level":1}`)
+		waitUntil(t, func() bool {
+			return client.TierState().SchemaErr != ""
+		}, "client did not observe schema error")
+		for _, op := range []AdmissionOperation{AdmissionOpLaunch, AdmissionOpContinue, AdmissionOpMavi} {
+			got := steward.CheckAdmissionFor(op)
+			if got == nil || got.Code != ErrDependency || got.Retryable || got.Reason != ReasonMemguardSchemaMismatch {
+				t.Fatalf("schema err op=%q: got %+v, want non-retryable E_DEPENDENCY", op, got)
+			}
+			if !strings.Contains(got.Message, "memguard IPC contract error") {
+				t.Fatalf("schema err op=%q: Message = %q, want distinct IPC contract error wording", op, got.Message)
+			}
+			if !strings.Contains(got.Message, admissionOpSubject(op)) {
+				t.Fatalf("schema err op=%q: Message = %q, want op subject %q", op, got.Message, admissionOpSubject(op))
+			}
+			if got.RetryAfterMs != 0 {
+				t.Fatalf("schema err op=%q: RetryAfterMs = %d, want none", op, got.RetryAfterMs)
+			}
+		}
+	})
 }
