@@ -15,6 +15,7 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { compare, parseVerdict } from "./check-verify-gaps.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const VERIFY = readFileSync(path.join(HERE, "..", "verify.sh"), "utf8").split("\n");
@@ -540,17 +541,30 @@ test("consumers: a Jarvis on a newer Go patch than Manvi's floor passes", () => 
 });
 
 test("consumers: control — a Jarvis that builds and vets passes and says what it covered", () => {
-  const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis() });
+  const jarvis = fakeJarvis();
+  mkdirSync(path.join(jarvis, "plugins", "jarvis"), { recursive: true });
+  writeFileSync(path.join(jarvis, "plugins", "jarvis", "mcp.json"), "{}\n");
+  const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: jarvis });
   assert.equal(run.status, 0, run.out);
   assert.match(run.out, /covered: Jarvis builds and vets/);
   assert.match(run.out, /PASS all gates/);
 });
 
-test("consumers: a Jarvis with nothing to run live passes, and the live checks are named as not run", () => {
+// Building and vetting still pass, so the step is not a failure; the two live
+// checks it left out are gates that did not run, and CI excuses only these texts.
+test("consumers: a Jarvis with nothing to run live names both live checks as gates that did not run", () => {
   const run = runGate([SEGMENTS.consumers], ["go"], { MANVI_CONSUMER_JARVIS: fakeJarvis(), JARVIS_LIVE: "none" });
   assert.equal(run.status, 0, run.out);
-  assert.match(run.out, /the live MCP smoke test did not run/);
-  assert.match(run.out, /the live proxy check did not run/);
+  assert.match(run.out, /covered: Jarvis builds and vets/);
+  assertNotAPass(run, "no live Jarvis check");
+  const { gaps } = parseVerdict(run.out);
+  assert.equal(gaps.length, 2, run.out);
+  assert.match(gaps[0], /plugins\/jarvis\/mcp\.json.*live MCP smoke test did not run/);
+  assert.match(gaps[1], /serve --listen.*live proxy check did not run/);
+  const expected = JSON.parse(readFileSync(path.join(HERE, "verify-expected-gaps.json"), "utf8"));
+  for (const os of ["ubuntu-latest", "macos-latest"]) {
+    assert.deepEqual(compare({ gaps, skips: [] }, expected, os, "default", "checks").unexpectedGaps, [], os);
+  }
 });
 
 for (const [env, named, desc] of [
