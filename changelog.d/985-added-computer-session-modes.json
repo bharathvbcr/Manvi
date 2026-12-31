@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis"
+  ],
+  "summary": "Desktop sessions and runs have a mode: `drive`, `background` (accessibility actions only, never focus), `dry_run` (resolve and validate without input) and `guide` (a click-through overlay marks the target). The broker enforces the mode of the session and the runner that of the run. `ExecutionMode` is another name for `SessionMode`, and both write `dry_run`.",
+  "pr": "970, 971, 985"
+}

@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis"
+  ],
+  "summary": "Added optional, additive monotonic millisecond phase timings (`timings`) on `computer.Observation`, `computer.Receipt`, `workflow.Event`, and the native `desktop-core` / `manvi-desktop` wire types (`worker_spawn_ms`, `tree_walk_1_ms`, `settle_pause_ms`, `screenshot_capture_ms`, `tree_walk_2_ms`, `sanitize_frame_ms`, `resolve_ms`, `observe_ms`, and `dispatch_ms`) so downstream harnesses can attribute desktop latency end-to-end without breaking older consumers.",
+  "pr": 989
+}

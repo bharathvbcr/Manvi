@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis"
+  ],
+  "summary": "`computer.RunOptions` takes `Hints` (locator order, extra locators, learned read-only recoveries and a startup wait, all within the compiled policy) and `ReadOnlyAllowlist` for assisted recovery. Selectors can name a `native_path` or another `backend`, and visual anchors can opt into bounded scale, color and similarity tolerance.",
+  "pr": 992
+}

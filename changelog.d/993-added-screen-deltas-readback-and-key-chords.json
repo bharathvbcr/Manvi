@@ -1,0 +1,8 @@
+{
+  "kind": "added",
+  "consumers": [
+    "jarvis"
+  ],
+  "summary": "The desktop broker can send only the changed part of a frame (`screen.delta`), reads the state of the target back after an action (`Receipt.Readback`, never for secure or sensitive values), and accepts `key_chord` steps with one key and modifiers.",
+  "pr": "981, 993, 1033"
+}

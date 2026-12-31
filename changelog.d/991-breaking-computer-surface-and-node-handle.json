@@ -1,0 +1,13 @@
+{
+  "kind": "breaking",
+  "consumers": [
+    "jarvis"
+  ],
+  "summary": "`computer.Observation` and `computer.Node` describe more than operating-system windows: `Observation.Window` is now the tagged `Observation.Surface`, `Node.NativePath` is now `Node.Handle`, and `Observation.Screenshot` is a pointer. Clients and brokers from before the change still work with those after it.",
+  "migration_steps": [
+    "Replace `Window: w` in a `computer.Observation` with `Surface: computer.OSWindowSurface(w)`, and read a window back with `Surface.OSWindow()`.",
+    "Replace `NativePath: []uint32{0, 1}` in a `computer.Node` with `Handle: computer.OSPathHandle(0, 1)`, and read `Handle.Path` when `Handle.Kind` is `os_path`.",
+    "Check `Observation.Screenshot` for nil, and set it to a pointer."
+  ],
+  "pr": 991
+}
