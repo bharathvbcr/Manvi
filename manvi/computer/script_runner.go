@@ -472,6 +472,8 @@ func commandInvocation(step workflow.Step) invocation {
 	return inv
 }
 
+// rootAllowed reports whether root is one of the allowed folders or inside one,
+// links followed. A file system root (/ or C:\) on the list admits nothing.
 func rootAllowed(root string, allowedRoots []string) bool {
 	if strings.TrimSpace(root) == "" || len(allowedRoots) == 0 {
 		return false

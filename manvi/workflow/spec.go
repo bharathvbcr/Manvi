@@ -1504,11 +1504,8 @@ func validateScriptRoot(root string) error {
 	} else if !strings.HasPrefix(root, "/") {
 		return errors.New("root must be an absolute path")
 	}
-	separators := "/"
-	if windows {
-		separators = `/\`
-	}
-	for seg := range strings.FieldsFuncSeq(rest, func(r rune) bool { return strings.ContainsRune(separators, r) }) {
+	// Either separator on every host, so an artifact is valid or not wherever it is read.
+	for seg := range strings.FieldsFuncSeq(rest, func(r rune) bool { return r == '/' || r == '\\' }) {
 		if seg == ".." {
 			return errors.New("root must not contain parent directory traversal")
 		}
