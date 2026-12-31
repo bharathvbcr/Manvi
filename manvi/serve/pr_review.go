@@ -97,6 +97,9 @@ const (
 	maxAutoFixReadBytes      = 32 << 10
 	maxAutoFixTotalReadBytes = 64 << 10
 	maxAutoFixFindings       = 8
+	// maxPRWalkthroughRenderedFiles bounds the file list in the summary; the
+	// structured walkthrough names them all.
+	maxPRWalkthroughRenderedFiles = 100
 	// maxPRSuggestedPatchBytes bounds one inline comment's suggested_patch.
 	maxPRSuggestedPatchBytes = 4096
 	// maxAutoFixScanBytes bounds what is read to reach the window: a finding
@@ -3627,6 +3630,14 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 	keptPathSet := make(map[string]struct{}, len(targetPaths))
 	var keptPaths []string
 	totalReadBytes := 0
+	firstRefusal := "no qualifying localized finding for auto-fix"
+	refused := false
+	// One finding whose file cannot be read does not stop the others.
+	refuse := func(why string) {
+		if !refused {
+			firstRefusal, refused = why, true
+		}
+	}
 	for _, target := range targets {
 		remaining := maxAutoFixTotalReadBytes - totalReadBytes
 		if remaining <= 0 {
@@ -3635,19 +3646,13 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		limit := min(maxAutoFixReadBytes, remaining)
 		fileWindow, startLine, endLine, truncated, err := readBoundedLineWindow(ctx, root, target.Path, target.Line, autoFixContextLines, limit)
 		if err != nil {
-			if len(keptTargets) == 0 {
-				res.SkippedReason = fmt.Sprintf("unable to read target file: %v", err)
-				return res, 0, 0
-			}
+			refuse(fmt.Sprintf("unable to read target file: %v", err))
 			continue
 		}
 		// A NUL byte means the target is not text: a patch to it could not be
 		// applied by line, and its bytes are not a prompt.
 		if strings.ContainsRune(fileWindow, 0) || !utf8.ValidString(fileWindow) {
-			if len(keptTargets) == 0 {
-				res.SkippedReason = "target file is not UTF-8 text, so auto-fix does not patch it"
-				return res, 0, 0
-			}
+			refuse("target file is not UTF-8 text, so auto-fix does not patch it")
 			continue
 		}
 		totalReadBytes += len(fileWindow)
@@ -3666,7 +3671,7 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		})
 	}
 	if len(keptTargets) == 0 || len(windows) == 0 {
-		res.SkippedReason = "no qualifying localized finding for auto-fix"
+		res.SkippedReason = firstRefusal
 		return res, 0, 0
 	}
 
@@ -3695,8 +3700,12 @@ func (m *PRReviewModule) runAutoFix(ctx context.Context, root string, params PRR
 		if w.truncated {
 			windowHeader = fmt.Sprintf("Current file (%s, bounded window lines %d-%d):", target.Path, w.startLine, w.endLine)
 		}
-		fmt.Fprintf(&fixPromptBuf, "Generate a minimal unified diff (git apply format, starting with --- a/%s and +++ b/%s) fixing ONLY this finding:\nPath: %s:%d\nFinding: %s\n\n%s\n%s\n\nReturn ONLY the unified diff.",
-			target.Path, target.Path, target.Path, target.Line, target.Body, windowHeader, w.content)
+		fmt.Fprintf(&fixPromptBuf, "Generate a minimal unified diff (git apply format, starting with --- a/%s and +++ b/%s) fixing ONLY this finding:\nPath: %s:%d\nFinding: %s\n",
+			target.Path, target.Path, target.Path, target.Line, target.Body)
+		if target.SuggestedPatch != "" {
+			fmt.Fprintf(&fixPromptBuf, "Suggested replacement:\n%s\n", target.SuggestedPatch)
+		}
+		fmt.Fprintf(&fixPromptBuf, "\n%s\n%s\n\nReturn ONLY the unified diff.", windowHeader, w.content)
 	} else {
 		fmt.Fprintf(&fixPromptBuf, "Generate a single minimal unified diff (git apply format, with --- a/<path> and +++ b/<path> headers for each modified file) fixing ONLY these %d findings:\n", len(keptTargets))
 		for i, target := range keptTargets {
@@ -5064,7 +5073,8 @@ func prReviewRedactionLayer(s *dcredact.Scrubber) string {
 }
 
 // sanitizeReviewSuggestedPatch cleans an optional per-finding code replacement
-// while preserving newlines and indentation, bounding length at maxBytes.
+// while preserving newlines and indentation. One longer than maxBytes is
+// dropped, not cut: half a replacement applied to a file breaks it.
 func sanitizeReviewSuggestedPatch(raw string, maxBytes int) string {
 	if strings.TrimSpace(raw) == "" {
 		return ""
@@ -5087,13 +5097,36 @@ func sanitizeReviewSuggestedPatch(raw string, maxBytes int) string {
 		return ""
 	}
 	if maxBytes > 0 && len(s) > maxBytes {
-		cut := maxBytes
-		for cut > 0 && !utf8.RuneStart(s[cut]) {
-			cut--
-		}
-		s = strings.TrimRight(s[:cut], "\n")
+		return ""
 	}
 	return s
+}
+
+// prDiffFileStats reads what one file's diff section did to it. Only hunk lines
+// are counted, and every one of them is: a removed "-- comment" line reads
+// "--- comment" in the diff and is content, not a header.
+func prDiffFileStats(f prDiffFile) (changeType string, added, removed int) {
+	changeType = "modified"
+	if f.deleted {
+		changeType = "deleted"
+	}
+	inHunk := false
+	for line := range strings.SplitSeq(f.text, "\n") {
+		switch {
+		case strings.HasPrefix(line, "@@"):
+			inHunk = true
+		case inHunk && strings.HasPrefix(line, "+"):
+			added++
+		case inHunk && strings.HasPrefix(line, "-"):
+			removed++
+		case inHunk:
+		case strings.HasPrefix(line, "new file mode "):
+			changeType = "added"
+		case strings.HasPrefix(line, "rename to "):
+			changeType = "renamed"
+		}
+	}
+	return changeType, added, removed
 }
 
 // buildPRReviewWalkthrough constructs a deterministic structured per-file
@@ -5103,41 +5136,10 @@ func buildPRReviewWalkthrough(scope prDiffScope, comments []PRInlineComment, fin
 		added, removed int
 		changeType     string
 	}
-	stats := make(map[string]*diffStat, len(scope.FilesReviewed))
-	var cur *diffStat
-	pendingChangeType := "modified"
-	for _, line := range strings.Split(strings.ReplaceAll(scope.DiffText, "\r\n", "\n"), "\n") {
-		switch {
-		case strings.HasPrefix(line, "diff --git "):
-			cur = nil
-			pendingChangeType = "modified"
-		case strings.HasPrefix(line, "new file mode "):
-			pendingChangeType = "added"
-		case strings.HasPrefix(line, "deleted file mode "):
-			pendingChangeType = "deleted"
-		case strings.HasPrefix(line, "rename to "):
-			pendingChangeType = "renamed"
-		case strings.HasPrefix(line, "+++ b/"):
-			p := strings.TrimSpace(strings.TrimPrefix(line, "+++ b/"))
-			if p != "" {
-				st := stats[p]
-				if st == nil {
-					st = &diffStat{changeType: pendingChangeType}
-					stats[p] = st
-				} else if pendingChangeType != "modified" {
-					st.changeType = pendingChangeType
-				}
-				cur = st
-			}
-		case strings.HasPrefix(line, "+++ /dev/null"):
-			if cur != nil {
-				cur.changeType = "deleted"
-			}
-		case cur != nil && strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++"):
-			cur.added++
-		case cur != nil && strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---"):
-			cur.removed++
-		}
+	stats := make(map[string]diffStat, len(scope.FilesReviewed))
+	for _, f := range splitPRDiff(scope.DiffText) {
+		ct, added, removed := prDiffFileStats(f)
+		stats[f.path] = diffStat{added: added, removed: removed, changeType: ct}
 	}
 
 	findingCounts := make(map[string]int, len(scope.FilesReviewed))
@@ -5149,12 +5151,9 @@ func buildPRReviewWalkthrough(scope prDiffScope, comments []PRInlineComment, fin
 
 	files := make([]PRWalkthroughFile, 0, len(scope.FilesReviewed))
 	for _, p := range scope.FilesReviewed {
-		st := stats[p]
-		ct := "modified"
-		added, removed := 0, 0
-		if st != nil {
-			ct = st.changeType
-			added, removed = st.added, st.removed
+		ct, added, removed := "modified", 0, 0
+		if st, ok := stats[p]; ok {
+			ct, added, removed = st.changeType, st.added, st.removed
 		}
 		fc := findingCounts[p]
 		summary := fmt.Sprintf("%s (+%d/-%d lines)", ct, added, removed)
@@ -5192,8 +5191,12 @@ func renderPRReviewWalkthroughMarkdown(w *PRReviewWalkthrough) string {
 		b.WriteString(strings.TrimSpace(w.Overview))
 		b.WriteString("\n")
 	}
-	for _, f := range w.Files {
-		fmt.Fprintf(&b, "- `%s`: %s\n", f.Path, f.Summary)
+	for i, f := range w.Files {
+		if i == maxPRWalkthroughRenderedFiles {
+			fmt.Fprintf(&b, "- and %d more file(s)\n", len(w.Files)-i)
+			break
+		}
+		fmt.Fprintf(&b, "- `%s`: %s\n", strings.ReplaceAll(sanitizeReviewSingleLine(f.Path, 512), "`", "'"), f.Summary)
 	}
 	return strings.TrimRight(b.String(), "\n")
 }

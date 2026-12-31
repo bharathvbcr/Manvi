@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	stdjson "encoding/json"
@@ -11,9 +12,10 @@ import (
 	"io"
 	"os"
 	"path"
-	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -598,17 +600,11 @@ func (m *PRReviewModule) handleReviewLearningsAppend(ctx context.Context, raw st
 	if err := decodeParams(raw, OpWorkReviewLearningsAppend, &params, json.RejectUnknownMembers(true)); err != nil {
 		return nil, err
 	}
-	root := strings.TrimSpace(params.CheckoutPath)
-	if root == "" {
-		return nil, &Error{Code: ErrBadRequest, Message: "checkout_path is required"}
-	}
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return nil, &Error{Code: ErrBadRequest, Message: fmt.Sprintf("resolve checkout_path: %v", err)}
-	}
-	info, err := os.Stat(absRoot)
-	if err != nil || !info.IsDir() {
-		return nil, &Error{Code: ErrBadRequest, Message: "checkout_path must be an existing directory"}
+	// The file this writes is one a review reads, so the root is held to the
+	// same rule as work.review.pr's.
+	absRoot, rootErr := canonicalRepoRoot(ctx, "checkout_path", params.CheckoutPath)
+	if rootErr != nil {
+		return nil, rootErr
 	}
 
 	action := strings.ToLower(strings.TrimSpace(params.Action))
@@ -705,108 +701,92 @@ func (m *PRReviewModule) handleReviewLearningsAppend(ctx context.Context, raw st
 	return res, nil
 }
 
+// prLearningsAppendMu orders read-modify-write of learnings files, so two
+// appends on one server cannot drop one another's entry.
+var prLearningsAppendMu sync.Mutex
+
+// appendPRReviewLearningFile adds entry to the learnings file under absRoot.
+// Every step goes through an os.Root, so a link swapped in while it runs
+// cannot move the read or the write out of the checkout.
 func appendPRReviewLearningFile(absRoot string, entry prLearningEntry) (PRReviewLearningsAppendResult, error) {
-	dcDir := filepath.Join(absRoot, ".devcouncil")
-	if linfo, err := os.Lstat(dcDir); err == nil {
+	prLearningsAppendMu.Lock()
+	defer prLearningsAppendMu.Unlock()
+
+	zero := PRReviewLearningsAppendResult{}
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		return zero, fmt.Errorf("open checkout: %w", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	dcDir := path.Dir(defaultPRReviewLearningsPath)
+	if linfo, err := root.Lstat(dcDir); err == nil {
 		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.IsDir() {
-			return PRReviewLearningsAppendResult{}, &Error{Code: ErrBadRequest, Message: ".devcouncil must be a regular directory, not a symlink"}
+			return zero, badRequest("%s must be a regular directory, not a symlink", dcDir)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return PRReviewLearningsAppendResult{}, fmt.Errorf("stat .devcouncil: %w", err)
+		return zero, fmt.Errorf("stat %s: %w", dcDir, err)
 	}
 
-	targetPath := filepath.Join(absRoot, filepath.FromSlash(defaultPRReviewLearningsPath))
 	lf := &prLearningsFile{Version: 1}
-	if linfo, err := os.Lstat(targetPath); err == nil {
-		if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
-			return PRReviewLearningsAppendResult{}, &Error{Code: ErrBadRequest, Message: fmt.Sprintf("%s must be a regular file, not a symlink", defaultPRReviewLearningsPath)}
+	var raw []byte
+	mode := os.FileMode(0o600)
+	if linfo, err := root.Lstat(defaultPRReviewLearningsPath); err == nil {
+		if !linfo.Mode().IsRegular() {
+			return zero, badRequest("%s must be a regular file, not a symlink", defaultPRReviewLearningsPath)
 		}
-		if linfo.Size() > maxPRLearningsFileBytes {
-			return PRReviewLearningsAppendResult{}, &Error{Code: ErrBadRequest, Message: fmt.Sprintf("learnings file %s exceeds %d-byte cap", defaultPRReviewLearningsPath, maxPRLearningsFileBytes)}
-		}
-		f, err := os.OpenInRoot(absRoot, defaultPRReviewLearningsPath)
+		mode = linfo.Mode().Perm()
+		raw, err = readPRLearningsFile(root)
 		if err != nil {
-			return PRReviewLearningsAppendResult{}, fmt.Errorf("open %s: %w", defaultPRReviewLearningsPath, err)
+			return zero, err
 		}
-		raw, readErr := io.ReadAll(io.LimitReader(f, maxPRLearningsFileBytes+1))
-		_ = f.Close()
-		if readErr != nil {
-			return PRReviewLearningsAppendResult{}, fmt.Errorf("read %s: %w", defaultPRReviewLearningsPath, readErr)
+		if lf, err = parsePRLearnings(raw); err != nil {
+			return zero, badRequest("existing %s is invalid: %v", defaultPRReviewLearningsPath, err)
 		}
-		if len(raw) > maxPRLearningsFileBytes {
-			return PRReviewLearningsAppendResult{}, &Error{Code: ErrBadRequest, Message: fmt.Sprintf("learnings file %s exceeds %d-byte cap", defaultPRReviewLearningsPath, maxPRLearningsFileBytes)}
-		}
-		parsed, parseErr := parsePRLearnings(raw)
-		if parseErr != nil {
-			return PRReviewLearningsAppendResult{}, &Error{Code: ErrBadRequest, Message: fmt.Sprintf("existing %s is invalid: %v", defaultPRReviewLearningsPath, parseErr)}
-		}
-		lf = parsed
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return PRReviewLearningsAppendResult{}, fmt.Errorf("stat %s: %w", defaultPRReviewLearningsPath, err)
+		return zero, fmt.Errorf("stat %s: %w", defaultPRReviewLearningsPath, err)
 	}
 
-	// Deduplicate against existing entries by ID or normalized (scope, category, rule).
 	normKey := func(e prLearningEntry) string {
 		return strings.ToLower(strings.TrimSpace(e.Scope)) + "\x00" +
 			strings.ToLower(strings.TrimSpace(e.Category)) + "\x00" +
 			strings.ToLower(strings.TrimSpace(e.Rule))
 	}
 	wantKey := normKey(entry)
+	idTaken := false
 	for _, existing := range lf.Learnings {
-		if existing.ID == entry.ID || normKey(existing) == wantKey {
-			serialized := marshalPRLearningsYAML(lf)
-			sum := sha256.Sum256(serialized)
+		if normKey(existing) == wantKey {
+			sum := sha256.Sum256(raw)
 			return PRReviewLearningsAppendResult{
 				OK:           true,
 				Path:         defaultPRReviewLearningsPath,
 				SHA256:       hex.EncodeToString(sum[:]),
 				EntryID:      existing.ID,
-				Appended:     false,
 				Deduplicated: true,
 				TotalEntries: len(lf.Learnings),
 			}, nil
 		}
+		idTaken = idTaken || existing.ID == entry.ID
 	}
-
+	if idTaken {
+		// Answering "deduplicated" would drop the caller's rule and say it was kept.
+		return zero, badRequest("learning id %q already names a different rule in %s", entry.ID, defaultPRReviewLearningsPath)
+	}
 	if len(lf.Learnings) >= maxPRLearningsEntries {
-		return PRReviewLearningsAppendResult{}, &Error{Code: ErrBadRequest, Message: fmt.Sprintf("learnings file %s already has %d entries (cap %d)", defaultPRReviewLearningsPath, len(lf.Learnings), maxPRLearningsEntries)}
+		return zero, badRequest("learnings file %s already has %d entries (cap %d)", defaultPRReviewLearningsPath, len(lf.Learnings), maxPRLearningsEntries)
 	}
 	lf.Learnings = append(lf.Learnings, entry)
 
-	serialized := marshalPRLearningsYAML(lf)
-	if len(serialized) > maxPRLearningsFileBytes {
-		return PRReviewLearningsAppendResult{}, &Error{Code: ErrBadRequest, Message: fmt.Sprintf("learnings file %s would exceed %d-byte cap", defaultPRReviewLearningsPath, maxPRLearningsFileBytes)}
-	}
-	if _, err := parsePRLearnings(serialized); err != nil {
-		return PRReviewLearningsAppendResult{}, fmt.Errorf("serialized learnings failed validation: %w", err)
-	}
-
-	if err := os.MkdirAll(dcDir, 0o750); err != nil {
-		return PRReviewLearningsAppendResult{}, fmt.Errorf("create .devcouncil dir: %w", err)
-	}
-	tmp, err := os.CreateTemp(dcDir, ".review_learnings.*.tmp")
+	serialized, err := appendPRLearningText(raw, lf)
 	if err != nil {
-		return PRReviewLearningsAppendResult{}, fmt.Errorf("create temp learnings file: %w", err)
+		return zero, err
 	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(serialized); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return PRReviewLearningsAppendResult{}, fmt.Errorf("write temp learnings file: %w", err)
+	if len(serialized) > maxPRLearningsFileBytes {
+		return zero, badRequest("learnings file %s would exceed %d-byte cap", defaultPRReviewLearningsPath, maxPRLearningsFileBytes)
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return PRReviewLearningsAppendResult{}, fmt.Errorf("close temp learnings file: %w", err)
+	if err := writePRLearningsFile(root, dcDir, serialized, mode); err != nil {
+		return zero, err
 	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		_ = os.Remove(tmpName)
-		return PRReviewLearningsAppendResult{}, fmt.Errorf("chmod temp learnings file: %w", err)
-	}
-	if err := os.Rename(tmpName, targetPath); err != nil {
-		_ = os.Remove(tmpName)
-		return PRReviewLearningsAppendResult{}, fmt.Errorf("rename learnings file: %w", err)
-	}
-
 	sum := sha256.Sum256(serialized)
 	return PRReviewLearningsAppendResult{
 		OK:           true,
@@ -816,6 +796,85 @@ func appendPRReviewLearningFile(absRoot string, entry prLearningEntry) (PRReview
 		Appended:     true,
 		TotalEntries: len(lf.Learnings),
 	}, nil
+}
+
+func readPRLearningsFile(root *os.Root) ([]byte, error) {
+	f, err := root.Open(defaultPRReviewLearningsPath)
+	if err != nil {
+		return nil, fmt.Errorf("open %s: %w", defaultPRReviewLearningsPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxPRLearningsFileBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", defaultPRReviewLearningsPath, err)
+	}
+	if len(raw) > maxPRLearningsFileBytes {
+		return nil, badRequest("learnings file %s exceeds %d-byte cap", defaultPRReviewLearningsPath, maxPRLearningsFileBytes)
+	}
+	return raw, nil
+}
+
+// appendPRLearningText returns the file holding lf, whose last entry is new.
+// It adds the entry's lines to raw when that reads back as lf, which keeps the
+// comments and layout of a file a person wrote, and writes the file afresh
+// otherwise (no file yet, an empty list, or the JSON shape).
+func appendPRLearningText(raw []byte, lf *prLearningsFile) ([]byte, error) {
+	if len(raw) > 0 {
+		var b strings.Builder
+		b.Write(raw)
+		if raw[len(raw)-1] != '\n' {
+			b.WriteByte('\n')
+		}
+		writePRLearningYAML(&b, lf.Learnings[len(lf.Learnings)-1])
+		if got, err := parsePRLearnings([]byte(b.String())); err == nil && samePRLearnings(got, lf) {
+			return []byte(b.String()), nil
+		}
+	}
+	serialized := marshalPRLearningsYAML(lf)
+	got, err := parsePRLearnings(serialized)
+	if err != nil {
+		return nil, fmt.Errorf("serialized learnings failed validation: %w", err)
+	}
+	if !samePRLearnings(got, lf) {
+		return nil, errors.New("serialized learnings do not read back as written")
+	}
+	return serialized, nil
+}
+
+// samePRLearnings compares entries as the parser reads them.
+func samePRLearnings(got, want *prLearningsFile) bool {
+	normalized := slices.Clone(want.Learnings)
+	for i := range normalized {
+		if err := normalizePRLearningEntry(&normalized[i]); err != nil {
+			return false
+		}
+	}
+	return slices.Equal(got.Learnings, normalized)
+}
+
+// writePRLearningsFile replaces the learnings file in one rename.
+func writePRLearningsFile(root *os.Root, dcDir string, data []byte, mode os.FileMode) error {
+	if err := root.MkdirAll(dcDir, 0o750); err != nil {
+		return fmt.Errorf("create %s: %w", dcDir, err)
+	}
+	tmpName := path.Join(dcDir, ".review_learnings."+rand.Text()+".tmp")
+	tmp, err := root.OpenFile(tmpName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return fmt.Errorf("create temp learnings file: %w", err)
+	}
+	_, writeErr := tmp.Write(data)
+	if writeErr == nil {
+		writeErr = tmp.Sync()
+	}
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		_ = root.Remove(tmpName)
+		return fmt.Errorf("write temp learnings file: %w", err)
+	}
+	if err := root.Rename(tmpName, defaultPRReviewLearningsPath); err != nil {
+		_ = root.Remove(tmpName)
+		return fmt.Errorf("rename learnings file: %w", err)
+	}
+	return nil
 }
 
 // marshalPRLearningsYAML serializes lf into the exact strict YAML subset
@@ -829,26 +888,30 @@ func marshalPRLearningsYAML(lf *prLearningsFile) []byte {
 	}
 	b.WriteString("learnings:\n")
 	for _, e := range lf.Learnings {
-		fmt.Fprintf(&b, "  - id: %s\n", strconv.Quote(e.ID))
-		if e.Scope != "" {
-			fmt.Fprintf(&b, "    scope: %s\n", strconv.Quote(e.Scope))
-		}
-		if e.Category != "" {
-			fmt.Fprintf(&b, "    category: %s\n", strconv.Quote(e.Category))
-		}
-		fmt.Fprintf(&b, "    rule: %s\n", strconv.Quote(e.Rule))
-		if e.Action != "" {
-			fmt.Fprintf(&b, "    action: %s\n", strconv.Quote(e.Action))
-		}
-		if e.SourcePR > 0 {
-			fmt.Fprintf(&b, "    source_pr: %d\n", e.SourcePR)
-		}
-		if e.SourceEvent != "" {
-			fmt.Fprintf(&b, "    source_event: %s\n", strconv.Quote(e.SourceEvent))
-		}
-		if e.AuthorRole != "" {
-			fmt.Fprintf(&b, "    author_role: %s\n", strconv.Quote(e.AuthorRole))
-		}
+		writePRLearningYAML(&b, e)
 	}
 	return []byte(b.String())
+}
+
+func writePRLearningYAML(b *strings.Builder, e prLearningEntry) {
+	fmt.Fprintf(b, "  - id: %s\n", strconv.Quote(e.ID))
+	if e.Scope != "" {
+		fmt.Fprintf(b, "    scope: %s\n", strconv.Quote(e.Scope))
+	}
+	if e.Category != "" {
+		fmt.Fprintf(b, "    category: %s\n", strconv.Quote(e.Category))
+	}
+	fmt.Fprintf(b, "    rule: %s\n", strconv.Quote(e.Rule))
+	if e.Action != "" {
+		fmt.Fprintf(b, "    action: %s\n", strconv.Quote(e.Action))
+	}
+	if e.SourcePR > 0 {
+		fmt.Fprintf(b, "    source_pr: %d\n", e.SourcePR)
+	}
+	if e.SourceEvent != "" {
+		fmt.Fprintf(b, "    source_event: %s\n", strconv.Quote(e.SourceEvent))
+	}
+	if e.AuthorRole != "" {
+		fmt.Fprintf(b, "    author_role: %s\n", strconv.Quote(e.AuthorRole))
+	}
 }

@@ -1853,7 +1853,7 @@ func TestPRReviewStructuredWalkthroughAndScrubbing(t *testing.T) {
 }
 
 func TestPRReviewLearningsAppendAndHardSafetyGuard(t *testing.T) {
-	repoDir := t.TempDir()
+	repoDir, _, _, _ := makeTestGitRepo(t)
 	mod := &PRReviewModule{Deps: PRReviewDeps{AllowBuiltinRedaction: true}}
 
 	// 1. Append a valid suppression learning.
@@ -1948,7 +1948,12 @@ func TestPRReviewV3LoopbackAnchoringAndReflectionRegression(t *testing.T) {
 	// a local model quotes the added line wrapped in markdown backticks with a leading '+'
 	// and a slightly off line number. Previously this failed anchoring and produced
 	// unanchored_finding:f-1 with 0 inline comments.
-	repoDir := t.TempDir()
+	// The review refuses a root that passes through a symlink, which macOS
+	// TempDir does.
+	repoDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	runGit := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", args...) //nolint:gosec // G204: test fixture runs git with constant args in t.TempDir()
