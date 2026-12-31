@@ -221,3 +221,37 @@ func TestGitOnlyInALeaseShimIsNotRun(t *testing.T) {
 		t.Fatal("the lease shim was run as git")
 	}
 }
+
+// A caller that brings its own git gets the same identity, and no other git runs.
+func TestInspectLocalShellWithUsesOnlyTheGivenGit(t *testing.T) {
+	repoDir, headSHA := initTestGitRepo(t, "Manvi")
+	want := InspectLocalShell(t.Context(), repoDir, "go test ./...")
+	if want.SHA != headSHA {
+		t.Fatalf("identity = %+v, want sha %s", want, headSHA)
+	}
+	answers := map[string]string{}
+	for _, args := range [][]string{
+		{"rev-parse", "--path-format=absolute", "--git-common-dir"},
+		{"rev-parse", "--show-toplevel"},
+		{"status", "--porcelain"},
+		{"rev-parse", "HEAD"},
+		{"rev-parse", "--show-prefix"},
+	} {
+		out, err := gitOut(t.Context(), repoDir, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		answers[strings.Join(args, " ")] = out
+	}
+	t.Setenv("PATH", t.TempDir()) // a git started any other way is not found
+	got := InspectLocalShellWith(t.Context(), repoDir, "go test ./...", func(_ context.Context, dir string, args ...string) (string, error) {
+		out, ok := answers[strings.Join(args, " ")]
+		if !ok || dir != repoDir {
+			return "", errors.New("unexpected git call")
+		}
+		return out, nil
+	})
+	if got != want {
+		t.Fatalf("identity = %+v, want %+v", got, want)
+	}
+}
