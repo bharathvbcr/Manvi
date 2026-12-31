@@ -4,11 +4,10 @@ use crate::input_guard;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
-    Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, InputStamp,
-    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt,
-    ResolvedTarget, Result, Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, err, now_ms, observe_bracketed, revalidate_visual, same_target, settle_attach,
-    validate_state,
+    ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
+    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt,
+    ResolvedTarget, Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    err, now_ms, observe_bracketed, revalidate_visual, same_target, settle_attach, validate_state,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use objc2::{AnyThread, MainThreadMarker};
@@ -631,17 +630,6 @@ impl CaptureSource for LiveSource {
         std::thread::sleep(Duration::from_millis(ms));
     }
 }
-
-/// Attach waits for the target's tree to hold still: two walks 150 ms apart
-/// must be equal. An attempt can run past three seconds (the deadline is checked
-/// after a pause and a walk) and the broker allows its helper twelve. The host
-/// (computer.AttachFocusedReady) starts attempts for ten seconds, retrying
-/// `accessibility_pending`, and lets the attempt in flight at that point finish,
-/// so a slow attempt ends as an answer rather than a cancelled attach.
-const ATTACH_SETTLE: SettlePolicy = SettlePolicy {
-    interval_ms: 150,
-    deadline_ms: 3_000,
-};
 
 fn current_window(expected: &Window) -> Result<Window> {
     let (window, _) = capture(

@@ -1417,6 +1417,21 @@ mod tests {
     }
 
     #[test]
+    fn windows_input_stamp_is_cached_privately_and_omitted_from_public_observation() {
+        let (mut sessions, _) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        let mut observed = session.observation.clone().unwrap();
+        observed.input_stamp = Some(InputStamp::windows_last_input(912_345));
+        let public = cache_observation(session, observed).unwrap();
+        assert!(public.get("input_stamp").is_none());
+        assert!(session.observation.as_ref().unwrap().input_stamp.is_none());
+        assert_eq!(
+            session.input_stamp,
+            Some(InputStamp::windows_last_input(912_345))
+        );
+    }
+
+    #[test]
     fn hardware_interference_suspends_without_hiding_epoch_change_and_pause_still_fences() {
         let (mut sessions, mut request) = visual_fixture();
         let session = sessions.get_mut("session").unwrap();

@@ -15,11 +15,11 @@ use atspi::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use desktop_core::{
-    Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError, InputStamp,
-    MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt,
-    ResolvedTarget, Result, Screenshot, SettlePolicy, TreeRead, VisualAnchor, VisualMatch, Window,
-    WorkerRequest, bounded_text, err, now_ms, observe_bracketed, revalidate_visual, same_target,
-    settle_attach, validate_state,
+    ATTACH_SETTLE, Action, ActionKind, Attach, Bounds, CaptureSource, Delivery, DesktopError,
+    InputStamp, MAX_DEPTH, MAX_IMAGE_PIXELS, MAX_NODES, MAX_TEXT_BYTES, Node, Observation, Receipt,
+    ResolvedTarget, Result, Screenshot, TreeRead, VisualAnchor, VisualMatch, Window, WorkerRequest,
+    bounded_text, err, now_ms, observe_bracketed, revalidate_visual, same_target, settle_attach,
+    validate_state,
 };
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde_json::{Value, json};
@@ -39,11 +39,6 @@ use x11rb::{
         xtest::ConnectionExt as XTestExt,
     },
     rust_connection::RustConnection,
-};
-
-const ATTACH_SETTLE: SettlePolicy = SettlePolicy {
-    interval_ms: 150,
-    deadline_ms: 3_000,
 };
 
 const WORKER_TIMEOUT: Duration = Duration::from_secs(10);

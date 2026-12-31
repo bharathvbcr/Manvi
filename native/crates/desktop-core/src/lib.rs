@@ -4,7 +4,7 @@ mod frame;
 mod privacy;
 mod visual;
 pub use capture_flow::{
-    BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
+    ATTACH_SETTLE, BracketedObservation, CaptureSource, OBSERVE_SETTLE_MS, SettlePolicy, TreeRead,
     observe_bracketed, settle_attach,
 };
 pub use frame::BgraFrame;
@@ -263,6 +263,46 @@ pub enum InputStamp {
         pointer_idle_ms: Option<u64>,
         active_counts: [u32; 2],
     },
+    /// Bounded Win32 `GetLastInputInfo` tick timestamp (`dwTime`, 32-bit ms).
+    /// Stores only the coarse tick counter — never keycodes, text, or pointer
+    /// coordinates.
+    WindowsLastInput {
+        last_input_tick: u32,
+    },
+}
+
+impl InputStamp {
+    pub fn windows_last_input(last_input_tick: u32) -> Self {
+        Self::WindowsLastInput { last_input_tick }
+    }
+
+    /// Compares two Windows last-input timestamps. Equality rather than
+    /// ordering handles 32-bit `GetTickCount` wraparound (~49.7 days). The
+    /// refusal message never discloses raw tick values, keycodes, text, or
+    /// pointer coordinates.
+    pub fn compare_windows(&self, actual: &Self) -> Result<()> {
+        let (
+            Self::WindowsLastInput {
+                last_input_tick: before,
+            },
+            Self::WindowsLastInput {
+                last_input_tick: after,
+            },
+        ) = (self, actual)
+        else {
+            return Err(DesktopError::new(
+                "input_guard_mismatch",
+                "Expected a Windows external-input admission baseline",
+            ));
+        };
+        if before != after {
+            return Err(DesktopError::new(
+                "external_interaction",
+                "External input changed since admission; automation requires reconciliation",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -942,5 +982,51 @@ mod tests {
         };
         let json = serde_json::to_value(&receipt).unwrap();
         assert!(json.get("input_stamp").is_none());
+    }
+
+    #[test]
+    fn windows_input_stamp_detects_changes_wraparound_and_redacts_values() {
+        let baseline = InputStamp::windows_last_input(u32::MAX);
+        baseline.compare_windows(&baseline).unwrap();
+
+        let wrapped = InputStamp::windows_last_input(0);
+        let err_wrap = baseline.compare_windows(&wrapped).unwrap_err();
+        assert_eq!(err_wrap.code, "external_interaction");
+        assert_eq!(err_wrap.delivery, Delivery::NotSent);
+        assert!(!err_wrap.message.contains("4294967295"));
+
+        let err_reverse = wrapped.compare_windows(&baseline).unwrap_err();
+        assert_eq!(err_reverse.code, "external_interaction");
+        assert_eq!(err_reverse.delivery, Delivery::NotSent);
+
+        let a = InputStamp::windows_last_input(123_456_789);
+        let b = InputStamp::windows_last_input(987_654_321);
+        let err_privacy = a.compare_windows(&b).unwrap_err();
+        assert_eq!(err_privacy.code, "external_interaction");
+        assert!(!err_privacy.message.contains("123456789"));
+        assert!(!err_privacy.message.contains("987654321"));
+
+        let macos = InputStamp::MacosHid { counters: [1; 15] };
+        let err_mismatch = a.compare_windows(&macos).unwrap_err();
+        assert_eq!(err_mismatch.code, "input_guard_mismatch");
+        assert_eq!(err_mismatch.delivery, Delivery::NotSent);
+    }
+
+    #[test]
+    fn windows_input_stamp_serializes_bounded_tick_and_rejects_unknown_fields() {
+        let stamp = InputStamp::windows_last_input(42);
+        let json = serde_json::to_string(&stamp).unwrap();
+        assert_eq!(
+            json,
+            r#"{"kind":"windows_last_input","last_input_tick":42}"#
+        );
+        let roundtrip: InputStamp = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, stamp);
+        assert!(
+            serde_json::from_str::<InputStamp>(
+                r#"{"kind":"windows_last_input","last_input_tick":42,"keycode":65}"#
+            )
+            .is_err()
+        );
     }
 }
