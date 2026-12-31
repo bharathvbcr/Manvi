@@ -82,15 +82,32 @@ func MarshalEnvelope(src EnvelopeTarget, expectedKind string) ([]byte, error) {
 	return json.Marshal(src, json.Deterministic(true))
 }
 
-// DecodeEnvelope strictly decodes JSON bytes into dst using encoding/json/v2
-// with RejectUnknownMembers(true), then validates that schema_version equals
+// DecodeEnvelope decodes JSON bytes into dst using encoding/json/v2, ignoring
+// unknown additive JSON members so older v1 readers remain forward-compatible
+// with newer v1 producers, while strictly validating that schema_version equals
 // SchemaVersion and kind equals expectedKind (when non-empty).
 func DecodeEnvelope(data []byte, expectedKind string, dst EnvelopeTarget) error {
+	return decodeEnvelope(data, expectedKind, dst, false)
+}
+
+// DecodeEnvelopeStrict decodes JSON bytes into dst using encoding/json/v2 with
+// RejectUnknownMembers(true), then validates that schema_version equals
+// SchemaVersion and kind equals expectedKind (when non-empty). Use this in
+// contract fixture and golden-file tests so CI detects misspelled keys.
+func DecodeEnvelopeStrict(data []byte, expectedKind string, dst EnvelopeTarget) error {
+	return decodeEnvelope(data, expectedKind, dst, true)
+}
+
+func decodeEnvelope(data []byte, expectedKind string, dst EnvelopeTarget, rejectUnknown bool) error {
 	if dst == nil {
 		return errors.New("hosttelemetry: nil decode target")
 	}
-	if err := json.Unmarshal(data, dst, json.RejectUnknownMembers(true)); err != nil {
-		if isUnknownMemberErr(err) {
+	var opts []json.Options
+	if rejectUnknown {
+		opts = append(opts, json.RejectUnknownMembers(true))
+	}
+	if err := json.Unmarshal(data, dst, opts...); err != nil {
+		if rejectUnknown && isUnknownMemberErr(err) {
 			return fmt.Errorf("%w: %w", ErrUnknownField, err)
 		}
 		return err
