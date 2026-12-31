@@ -3,6 +3,8 @@ package catalog
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/internal/treefile"
@@ -142,6 +145,142 @@ func (s Store) Put(p *workflow.Program) (Entry, error) {
 		}
 	}
 	return entry, nil
+}
+
+// ContentDigest returns a stable SHA-256 hex digest of a capability's semantic
+// definition, ignoring its Revision field so structurally identical capabilities
+// can be deduplicated across auto-versioned publications.
+func ContentDigest(c workflow.Capability) (string, error) {
+	c.Revision = ""
+	raw, err := json.Marshal(c)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+// PutAutoVersion publishes a compiled capability with content-digest
+// deduplication and automatic numeric revision incrementing.
+//
+// If an existing revision under the same capability ID already has the exact
+// same semantic content (ignoring Revision), PutAutoVersion returns that
+// existing Entry with deduplicated=true without creating a duplicate revision.
+// Otherwise, if the requested revision is unoccupied it is published as-is; if
+// it collides with a different revision, the next unused positive integer
+// revision is allocated, re-compiled, and published as an immutable draft.
+func (s Store) PutAutoVersion(p *workflow.Program) (entry Entry, deduplicated bool, err error) {
+	if p == nil {
+		return Entry{}, false, errors.New("compiled capability required")
+	}
+	c := p.Capability()
+	if !segment.MatchString(c.ID) || strings.EqualFold(c.Revision, "current") {
+		return Entry{}, false, errors.New("invalid or reserved catalog identity")
+	}
+	if c.Revision != "" && !segment.MatchString(c.Revision) {
+		return Entry{}, false, errors.New("invalid or reserved catalog identity")
+	}
+	wantDigest, err := ContentDigest(c)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	root, err := s.open(true)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	defer root.Close()
+	dir, err := openChild(root, c.ID, true)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	defer dir.Close()
+
+	unlock, err := s.lockCurrent(dir, c.ID)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	defer unlock()
+
+	files, err := directoryEntries(dir)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	current, hasCurrent, ptrErr := readPointer(dir, c.ID)
+	if ptrErr != nil {
+		hasCurrent = false
+	}
+
+	existingNames := map[string]bool{}
+	maxNumericRev := 0
+	for _, file := range files {
+		name := file.Name()
+		if name == "current.json" || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+		rev := strings.TrimSuffix(name, ".json")
+		existingNames[strings.ToLower(rev)] = true
+		if n, convErr := strconv.Atoi(rev); convErr == nil && n > maxNumericRev {
+			maxNumericRev = n
+		}
+		raw, readErr := readRegular(dir, name)
+		if readErr != nil {
+			continue
+		}
+		existingProg, compErr := workflow.Compile(raw)
+		if compErr != nil {
+			continue
+		}
+		existingCap := existingProg.Capability()
+		if existingCap.ID != c.ID || existingCap.Revision != rev {
+			continue
+		}
+		gotDigest, digErr := ContentDigest(existingCap)
+		if digErr == nil && gotDigest == wantDigest {
+			e := draftEntry(c.ID, rev, existingProg.Digest(), existingCap.Description, filepath.Join(s.Root, c.ID, name))
+			if hasCurrent && current.ID == c.ID && current.Revision == rev && current.SHA256 == existingProg.Digest() {
+				e.Status = current.Status
+				e.Promoted = current.Status == StatusApproved
+				e.Stability = current.Stability
+			}
+			return e, true, nil
+		}
+	}
+
+	targetRev := c.Revision
+	if targetRev == "" || existingNames[strings.ToLower(targetRev)] {
+		next := maxNumericRev + 1
+		for existingNames[strings.ToLower(strconv.Itoa(next))] {
+			next++
+		}
+		targetRev = strconv.Itoa(next)
+	}
+
+	publishProg := p
+	if targetRev != c.Revision {
+		updated := c
+		updated.Revision = targetRev
+		raw, marshalErr := json.MarshalIndent(updated, "", "  ")
+		if marshalErr != nil {
+			return Entry{}, false, marshalErr
+		}
+		publishProg, err = workflow.Compile(raw)
+		if err != nil {
+			return Entry{}, false, err
+		}
+	}
+
+	name := targetRev + ".json"
+	entry = draftEntry(c.ID, targetRev, publishProg.Digest(), publishProg.Capability().Description, filepath.Join(s.Root, c.ID, name))
+	if err := publishNew(dir, name, publishProg.Bytes()); err != nil {
+		if errors.Is(err, treefile.ErrAliased) {
+			return Entry{}, false, fmt.Errorf("catalog revision %q of %q: %w", targetRev, c.ID, err)
+		}
+		if errors.Is(err, ErrPublishedUnsynced) {
+			return entry, false, err
+		}
+		return Entry{}, false, err
+	}
+	return entry, false, nil
 }
 
 // EntryError names one catalog entry List could not return and why. Name is the
