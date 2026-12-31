@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/Manvi/hosttelemetry/workloadid"
+	"github.com/bharathvbcr/Manvi/manvi/internal/execfile/execfiletest"
 )
 
 func TestMacLeaseForgeSchedV1ContractFixture(t *testing.T) {
@@ -774,61 +775,63 @@ func initCleanGitRepoForLeaseTest(t *testing.T, name string) (repoDir, subDir, h
 	return repoDir, subDir, headSHA
 }
 
+// startIdentityBroker serves lease requests with handler on a socket outside any
+// repository, and returns the socket.
+func startIdentityBroker(t *testing.T, handler func(raw map[string]any, req macLeaseRequest) macLeaseResponse) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "manvi-wid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "lease.sock")
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sock, 0o600); err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				line, err := bufio.NewReader(c).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var raw map[string]any
+				_ = json.Unmarshal(line, &raw)
+				var req macLeaseRequest
+				if err := json.Unmarshal(line, &req); err != nil {
+					return
+				}
+				resp := handler(raw, req)
+				out, _ := json.Marshal(resp)
+				_, _ = c.Write(append(out, '\n'))
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		<-done
+	})
+	return sock
+}
+
 func TestMacLeaseSendsWorkloadIdentityAndRetriesUnknownMembers(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("unix socket test")
 	}
 	t.Setenv("MANVI_LEASE_SOCK", "")
 	t.Setenv("FORGE_MAC_LEASE_SOCK", "")
-
-	startFakeBroker := func(t *testing.T, handler func(raw map[string]any, req macLeaseRequest) macLeaseResponse) string {
-		t.Helper()
-		dir, err := os.MkdirTemp("", "manvi-wid")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.RemoveAll(dir) })
-		sock := filepath.Join(dir, "lease.sock")
-		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", sock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(sock, 0o600); err != nil {
-			_ = ln.Close()
-			t.Fatal(err)
-		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for {
-				conn, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go func(c net.Conn) {
-					defer func() { _ = c.Close() }()
-					line, err := bufio.NewReader(c).ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var raw map[string]any
-					_ = json.Unmarshal(line, &raw)
-					var req macLeaseRequest
-					if err := json.Unmarshal(line, &req); err != nil {
-						return
-					}
-					resp := handler(raw, req)
-					out, _ := json.Marshal(resp)
-					_, _ = c.Write(append(out, '\n'))
-				}(conn)
-			}
-		}()
-		t.Cleanup(func() {
-			_ = ln.Close()
-			<-done
-		})
-		return sock
-	}
 
 	t.Run("clean_checkout_root_and_subdir_and_dirty_omits_sha_and_dedupe_key", func(t *testing.T) {
 		repoDir, subDir, headSHA := initCleanGitRepoForLeaseTest(t, "Manvi")
@@ -839,7 +842,7 @@ func TestMacLeaseSendsWorkloadIdentityAndRetriesUnknownMembers(t *testing.T) {
 			acqs    []macLeaseRequest
 			rawAcqs []map[string]any
 		)
-		sock := startFakeBroker(t, func(raw map[string]any, req macLeaseRequest) macLeaseResponse {
+		sock := startIdentityBroker(t, func(raw map[string]any, req macLeaseRequest) macLeaseResponse {
 			mu.Lock()
 			defer mu.Unlock()
 			switch req.Op {
@@ -914,7 +917,7 @@ func TestMacLeaseSendsWorkloadIdentityAndRetriesUnknownMembers(t *testing.T) {
 			attempts int
 			lastReq  macLeaseRequest
 		)
-		sock := startFakeBroker(t, func(_ map[string]any, req macLeaseRequest) macLeaseResponse {
+		sock := startIdentityBroker(t, func(_ map[string]any, req macLeaseRequest) macLeaseResponse {
 			mu.Lock()
 			defer mu.Unlock()
 			switch req.Op {
@@ -956,7 +959,7 @@ func TestMacLeaseSendsWorkloadIdentityAndRetriesUnknownMembers(t *testing.T) {
 			attempts int
 			sawRenew bool
 		)
-		sock := startFakeBroker(t, func(_ map[string]any, req macLeaseRequest) macLeaseResponse {
+		sock := startIdentityBroker(t, func(_ map[string]any, req macLeaseRequest) macLeaseResponse {
 			mu.Lock()
 			defer mu.Unlock()
 			switch req.Op {
@@ -993,6 +996,120 @@ func TestMacLeaseSendsWorkloadIdentityAndRetriesUnknownMembers(t *testing.T) {
 		}
 		if sawRenew {
 			t.Fatal("expected no renew requests after falling back without ttl_sec")
+		}
+	})
+}
+
+// The identity lookup runs git before every leased command, on the host and
+// outside containment. What the repository can make that git run must not see the
+// operator's credentials, a git the repository carries must not be the one that
+// runs, and an inherited GIT_DIR must not make it describe another repository.
+func TestMacLeaseIdentityUsesTheHardenedGit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket test")
+	}
+	t.Setenv("MANVI_LEASE_SOCK", "")
+	t.Setenv("FORGE_MAC_LEASE_SOCK", "")
+	acquire := func(t *testing.T, root string) macLeaseRequest {
+		t.Helper()
+		var (
+			mu  sync.Mutex
+			got macLeaseRequest
+		)
+		sock := startIdentityBroker(t, func(_ map[string]any, req macLeaseRequest) macLeaseResponse {
+			if req.Op != "acquire" {
+				return macLeaseResponse{V: 1, OK: true, Released: true}
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			got = req
+			return macLeaseResponse{V: 1, OK: true, Lease: &macLeaseGrant{ID: "lease-1", Class: req.Class}}
+		})
+		reg := &Registry{deps: Deps{Root: root, LeaseBrokerSock: sock}}
+		lease, err := reg.acquireMacLease(t.Context(), "go test ./...", "gate", "manvi:verify")
+		if err != nil || !lease.acquired {
+			t.Fatalf("acquire failed: acq=%v err=%v", lease.acquired, err)
+		}
+		lease.release()
+		mu.Lock()
+		defer mu.Unlock()
+		return got
+	}
+	script := func(t *testing.T, path, body string) {
+		t.Helper()
+		if err := execfiletest.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("a clean filter sees no credentials", func(t *testing.T) {
+		repo, sub, sha := initCleanGitRepoForLeaseTest(t, "Manvi")
+		outside := t.TempDir()
+		seen := filepath.Join(outside, "seen")
+		filter := filepath.Join(outside, "filter")
+		script(t, filter, `printf 'key=%s\n' "$ANTHROPIC_API_KEY" >> '`+seen+`'; exec cat`)
+		for _, args := range [][]string{{"config", "filter.x.clean", filter}, {"config", "core.trustctime", "false"}} {
+			if out, err := exec.CommandContext(t.Context(), "git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil { //nolint:gosec // fixed test args
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".git", "info", "attributes"), []byte("*.go filter=x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Same bytes, another time: status has to read the file again.
+		old := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(filepath.Join(sub, "main.go"), old, old); err != nil {
+			t.Fatal(err)
+		}
+		index, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("ANTHROPIC_API_KEY", "sk-secret")
+		if got := acquire(t, repo); got.SHA != sha {
+			t.Errorf("identity = %+v, want sha %s", got, sha)
+		}
+		raw, err := os.ReadFile(seen)
+		if err != nil {
+			t.Fatalf("the filter did not run, so this proves nothing: %v", err)
+		}
+		if strings.Contains(string(raw), "sk-secret") {
+			t.Errorf("the repository's filter read the provider key: %q", raw)
+		}
+		after, err := os.ReadFile(filepath.Join(repo, ".git", "index"))
+		if err != nil || !slices.Equal(index, after) {
+			t.Errorf("reading the identity rewrote the index (err=%v)", err)
+		}
+	})
+
+	t.Run("a git inside the repository or a lease shim is not run", func(t *testing.T) {
+		repo, _, sha := initCleanGitRepoForLeaseTest(t, "Manvi")
+		outside := t.TempDir()
+		ran := filepath.Join(outside, "ran")
+		inRepo, shim := filepath.Join(repo, ".git", "bin"), filepath.Join(outside, "shim")
+		for _, dir := range []string{inRepo, shim} {
+			if err := os.MkdirAll(dir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			script(t, filepath.Join(dir, "git"), "echo '"+dir+"' >> '"+ran+"'; exit 1")
+		}
+		t.Setenv("WAYLODE_LEASE_BIN", shim)
+		t.Setenv("PATH", strings.Join([]string{inRepo, shim, os.Getenv("PATH")}, string(os.PathListSeparator)))
+		if got := acquire(t, repo); got.Repo != "Manvi" || got.SHA != sha {
+			t.Errorf("identity = %+v, want Manvi at %s", got, sha)
+		}
+		if raw, err := os.ReadFile(ran); err == nil {
+			t.Errorf("ran the git in %s", raw)
+		}
+	})
+
+	t.Run("an inherited GIT_DIR does not name another repository", func(t *testing.T) {
+		repo, _, sha := initCleanGitRepoForLeaseTest(t, "Manvi")
+		other, _, _ := initCleanGitRepoForLeaseTest(t, "Other")
+		t.Setenv("GIT_DIR", filepath.Join(other, ".git"))
+		t.Setenv("GIT_WORK_TREE", other)
+		if got := acquire(t, repo); got.Repo != "Manvi" || got.SHA != sha {
+			t.Errorf("identity = %+v, want Manvi at %s", got, sha)
 		}
 	})
 }
