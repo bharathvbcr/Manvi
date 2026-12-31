@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -46,7 +45,7 @@ func (j JSONData) MarshalJSON() ([]byte, error) {
 	return json.Marshal(string(j))
 }
 
-// UnmarshalJSON validates and brings to one form a raw JSON object or array value.
+// UnmarshalJSON validates and compacts a raw JSON object or array value.
 func (j *JSONData) UnmarshalJSON(raw []byte) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -60,11 +59,55 @@ func (j *JSONData) UnmarshalJSON(raw []byte) error {
 	if err := json.Compact(&compact, trimmed); err != nil {
 		return errors.New("invalid structured JSON value")
 	}
-	// Marshaling escapes these characters, so a value read back stays equal.
-	var canonical bytes.Buffer
-	json.HTMLEscape(&canonical, compact.Bytes())
-	*j = JSONData(canonical.String())
+	*j = JSONData(unescapeHTMLJSON(compact.String()))
 	return nil
+}
+
+// unescapeHTMLJSON undoes the five \uXXXX escapes encoding/json adds to the
+// output of a Marshaler (&, <, >, U+2028, U+2029). Without it a JSONData that
+// was encoded and decoded is not equal to the one it came from, and Display
+// would hand an application the escapes instead of the text.
+func unescapeHTMLJSON(s string) string {
+	if !strings.Contains(s, `\u`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		// Every backslash starts an escape here: the one it escapes is
+		// consumed with it, so `\\u0026` stays a backslash and four digits.
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		if s[i+1] == 'u' && i+6 <= len(s) {
+			switch strings.ToLower(s[i+2 : i+6]) {
+			case "0026":
+				b.WriteByte('&')
+				i += 5
+				continue
+			case "003c":
+				b.WriteByte('<')
+				i += 5
+				continue
+			case "003e":
+				b.WriteByte('>')
+				i += 5
+				continue
+			case "2028":
+				b.WriteString("\u2028")
+				i += 5
+				continue
+			case "2029":
+				b.WriteString("\u2029")
+				i += 5
+				continue
+			}
+		}
+		b.WriteString(s[i : i+2])
+		i++
+	}
+	return b.String()
 }
 
 // FileAttachment describes a bounded file parameter. Data carries base64 bytes
@@ -150,14 +193,34 @@ func (f FileAttachment) Validate() error {
 	return nil
 }
 
-// IsOffDesktopStepKind reports whether kind runs on the host and not in a window.
-// All of them came with schema_version 2.
+// Schema version 2 adds five step kinds that are not UI actions, in two groups
+// that differ in who decides whether they may run:
+//
+//   - IsOffDesktopStepKind: http_request and exec_script, bounded by the host's
+//     off-desktop allowlists and dispatched as one "act".
+//   - Step.IsScript: run_command, run_applescript and run_browser_script, judged
+//     by the host's command policy and safety gate ("check_script") first.
+//
+// Schema version 1 refuses all five, and every field that belongs to them. A
+// change effect waits for a person's approval in both groups.
+
+// IsOffDesktopStepKind reports whether kind is a native off-desktop step kind
+// introduced in schema_version 2.
 func IsOffDesktopStepKind(kind string) bool {
-	switch kind {
-	case "http_request", "exec_script", "run_command", "run_applescript", "run_browser_script":
-		return true
-	}
-	return false
+	return kind == "http_request" || kind == "exec_script"
+}
+
+// isScriptStepKind reports whether kind is a host-plane script step kind
+// introduced in schema_version 2.
+func isScriptStepKind(kind string) bool {
+	return kind == "run_command" || kind == "run_applescript" || kind == "run_browser_script"
+}
+
+// needsDesktop reports whether a step of this kind drives, reads or shares the
+// person's desktop. An AppleScript or a browser script does, although it has no
+// target: it must not run beside another run that holds the desktop.
+func needsDesktop(kind string) bool {
+	return kind != "conclude" && kind != "run_command" && !IsOffDesktopStepKind(kind)
 }
 
 type Value struct {
@@ -407,6 +470,61 @@ type Recovery struct {
 	Max    int            `json:"max"`
 }
 
+// IsValidModifierToken reports whether token is a canonical lowercase modifier token.
+func IsValidModifierToken(token string) bool {
+	switch token {
+	case "ctrl", "alt", "shift", "meta":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidKeyToken reports whether token is a canonical lowercase key token.
+func IsValidKeyToken(token string) bool {
+	if len(token) == 1 {
+		b := token[0]
+		if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+			return true
+		}
+		switch b {
+		case '+', '-', '=', '[', ']', '\\', ';', '\'', ',', '.', '/', '`':
+			return true
+		default:
+			return false
+		}
+	}
+	switch token {
+	case "enter", "tab", "escape", "space", "backspace", "delete",
+		"up", "down", "left", "right", "home", "end", "page_up", "page_down",
+		"f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidateKeyChord enforces normalized modifier and key tokens for key_chord steps.
+func ValidateKeyChord(modifiers []string, key string) error {
+	if !IsValidKeyToken(key) {
+		return fmt.Errorf("invalid key_chord key token %q", key)
+	}
+	if len(modifiers) > 4 {
+		return errors.New("key_chord supports at most 4 modifiers")
+	}
+	seen := make(map[string]bool, len(modifiers))
+	for _, m := range modifiers {
+		if !IsValidModifierToken(m) {
+			return fmt.Errorf("invalid key_chord modifier token %q", m)
+		}
+		if seen[m] {
+			return fmt.Errorf("duplicate key_chord modifier %q", m)
+		}
+		seen[m] = true
+	}
+	return nil
+}
+
 // HTTPRequestSpec configures a native off-desktop http_request step (schema_version 2).
 type HTTPRequestSpec struct {
 	Method        string         `json:"method"`
@@ -503,36 +621,45 @@ type Step struct {
 	Modifiers  []string         `json:"modifiers,omitempty"`
 	Key        string           `json:"key,omitempty"`
 	Predicate  Predicate        `json:"predicate"`
+	HTTP       *HTTPRequestSpec `json:"http,omitempty"`
+	Script     *ExecScriptSpec  `json:"script,omitempty"`
 	Output     string           `json:"output,omitempty"`
 	OutputType string           `json:"output_type,omitempty"`
 	Currency   string           `json:"currency,omitempty"`
 	Outcome    string           `json:"outcome,omitempty"`
 	Next       string           `json:"next,omitempty"`
 	Otherwise  string           `json:"otherwise,omitempty"`
-	Command    string           `json:"command,omitempty"`
-	Argv       []string         `json:"argv,omitempty"`
-	Script     string           `json:"script,omitempty"`
-	Language   string           `json:"language,omitempty"`
-	Origin     string           `json:"origin,omitempty"`
-	Root       string           `json:"root,omitempty"`
-	EnvKeys    []string         `json:"env_keys,omitempty"`
-	HTTP       *HTTPRequestSpec `json:"http,omitempty"`
-	Exec       *ExecScriptSpec  `json:"exec,omitempty"`
-}
 
-// setsHostFields reports whether s sets a field that only off-desktop kinds read.
-func (s Step) setsHostFields() bool {
-	return s.Command != "" || s.Argv != nil || s.Script != "" || s.Language != "" || s.Origin != "" ||
-		s.Root != "" || s.EnvKeys != nil || s.HTTP != nil || s.Exec != nil
+	// The fields below belong to the host-plane script kinds (IsScript).
+
+	// Command is run_command's command line. With Argv set it is only a label
+	// for people and must spell the same words; Argv is what runs.
+	Command string   `json:"command,omitempty"`
+	Argv    []string `json:"argv,omitempty"`
+	// ScriptText is the AppleScript, JXA or browser script itself. ("script" is
+	// exec_script's program and arguments.)
+	ScriptText string `json:"script_text,omitempty"`
+	Language   string `json:"language,omitempty"`
+	Origin     string `json:"origin,omitempty"`
+	// Root is the working directory, which the host's policy has to allow.
+	Root    string   `json:"root,omitempty"`
+	EnvKeys []string `json:"env_keys,omitempty"`
 }
 
 // IsScript reports whether s is a host-plane script step kind.
-func (s Step) IsScript() bool {
-	return s.Kind == "run_command" || s.Kind == "run_applescript" || s.Kind == "run_browser_script"
-}
+func (s Step) IsScript() bool { return isScriptStepKind(s.Kind) }
 
-// Clone returns a deep copy of Step so slice fields cannot alias caller state.
+// MayChange reports whether running s has to be treated as a change: it waits
+// for a person, and a run of it that does not succeed is an unknown outcome. The
+// artifact writes the effect label itself. For an http_request the label is held
+// to the method; nothing can hold a program to one, so exec_script always counts.
+func (s Step) MayChange() bool { return s.Effect != "read" || s.Kind == "exec_script" }
+
+// Clone returns a deep copy of Step so pointer and slice fields cannot alias
+// caller state.
 func (s Step) Clone() Step {
+	s.HTTP = s.HTTP.Clone()
+	s.Script = s.Script.Clone()
 	if s.Modifiers != nil {
 		s.Modifiers = append([]string(nil), s.Modifiers...)
 	}
@@ -542,64 +669,43 @@ func (s Step) Clone() Step {
 	if s.EnvKeys != nil {
 		s.EnvKeys = append([]string(nil), s.EnvKeys...)
 	}
-	s.HTTP = s.HTTP.Clone()
-	s.Exec = s.Exec.Clone()
 	return s
 }
 
-// IsValidModifierToken reports whether token is a canonical lowercase modifier token.
-func IsValidModifierToken(token string) bool {
-	switch token {
-	case "ctrl", "alt", "shift", "meta":
-		return true
-	default:
-		return false
-	}
+// CommandSpellsArgv reports whether Command, if it is there beside Argv, says
+// what Argv runs. Two spellings that differ would let a review read one command
+// and the host run the other.
+func (s Step) CommandSpellsArgv() bool {
+	text := strings.TrimSpace(s.Command)
+	return text == "" || len(s.Argv) == 0 || text == ShellLine(s.Argv) || slices.Equal(strings.Fields(text), s.Argv)
 }
 
-// IsValidKeyToken reports whether token is a canonical lowercase key token.
-func IsValidKeyToken(token string) bool {
-	if len(token) == 1 {
-		b := token[0]
-		if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
-			return true
-		}
-		switch b {
-		case '+', '-', '=', '[', ']', '\\', ';', '\'', ',', '.', '/', '`':
-			return true
-		default:
-			return false
-		}
+// ShellLine is argv as a shell would have to be told it, so a policy that parses
+// a command line reads the arguments that are actually passed.
+func ShellLine(argv []string) string {
+	words := make([]string, len(argv))
+	for i, a := range argv {
+		words[i] = shellWord(a)
 	}
-	switch token {
-	case "enter", "tab", "escape", "space", "backspace", "delete",
-		"up", "down", "left", "right", "home", "end", "page_up", "page_down",
-		"f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12":
-		return true
-	default:
-		return false
-	}
+	return strings.Join(words, " ")
 }
 
-// ValidateKeyChord enforces normalized modifier and key tokens for key_chord steps.
-func ValidateKeyChord(modifiers []string, key string) error {
-	if !IsValidKeyToken(key) {
-		return fmt.Errorf("invalid key_chord key token %q", key)
+func shellWord(s string) string {
+	safe := s != ""
+	for i := 0; i < len(s) && safe; i++ {
+		c := s[i]
+		safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strings.IndexByte("_-./@+=:,%", c) >= 0
 	}
-	if len(modifiers) > 4 {
-		return errors.New("key_chord supports at most 4 modifiers")
+	if safe {
+		return s
 	}
-	seen := make(map[string]bool, len(modifiers))
-	for _, m := range modifiers {
-		if !IsValidModifierToken(m) {
-			return fmt.Errorf("invalid key_chord modifier token %q", m)
-		}
-		if seen[m] {
-			return fmt.Errorf("duplicate key_chord modifier %q", m)
-		}
-		seen[m] = true
-	}
-	return nil
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// hasScriptFields reports whether s sets a field only a script kind may set.
+func (s Step) hasScriptFields() bool {
+	return s.Command != "" || len(s.Argv) > 0 || s.ScriptText != "" || s.Language != "" ||
+		s.Origin != "" || s.Root != "" || len(s.EnvKeys) > 0
 }
 
 type Limits struct {
@@ -630,11 +736,12 @@ type Capability struct {
 	Limits        Limits              `json:"limits"`
 }
 
-// HasUISteps reports whether the capability's active step list contains any
-// interactive UI step (any step other than conclude and the off-desktop kinds).
+// HasUISteps reports whether the capability's active step list needs a desktop:
+// any step other than conclude, http_request, exec_script or run_command. The
+// AppleScript and browser-script kinds count, because they act on it.
 func (c Capability) HasUISteps() bool {
 	for _, s := range c.Steps {
-		if s.Kind != "conclude" && !IsOffDesktopStepKind(s.Kind) {
+		if needsDesktop(s.Kind) {
 			return true
 		}
 	}
@@ -644,12 +751,16 @@ func (c Capability) HasUISteps() bool {
 type Program struct {
 	raw       []byte
 	digest    string
+	tier      string
 	spec      Capability
 	positions map[string]int
 }
 
 func (p *Program) Bytes() []byte  { return bytes.Clone(p.raw) }
 func (p *Program) Digest() string { return p.digest }
+
+// Tier is the execution tier SelectTier chose, or "" for the artifact's own steps.
+func (p *Program) Tier() string { return p.tier }
 func (p *Program) HasUISteps() bool {
 	return p != nil && p.spec.HasUISteps()
 }
@@ -668,7 +779,8 @@ func (p *Program) TierNames() []string {
 
 // SelectTier materializes a runnable Program for the named execution tier while
 // preserving the parent capability's immutable SHA-256 digest so catalog gates
-// and evidence bundles remain bound to the single reviewed artifact.
+// and evidence bundles remain bound to the single reviewed artifact. Bytes is
+// that whole artifact too; State.Tier records which tier a run was on.
 func (p *Program) SelectTier(name string) (*Program, error) {
 	if p == nil {
 		return nil, errors.New("program is nil")
@@ -697,6 +809,7 @@ func (p *Program) SelectTier(name string) (*Program, error) {
 		return &Program{
 			raw:       bytes.Clone(p.raw),
 			digest:    p.digest,
+			tier:      tier.Name,
 			spec:      c,
 			positions: positions,
 		}, nil
@@ -996,6 +1109,12 @@ func Compile(raw []byte) (*Program, error) {
 	return p, nil
 }
 
+// scalarType reports whether typ is one of the types a step can read, write or
+// compare. "object", "array" and "file" are valid Values but not among them.
+func scalarType(typ string) bool {
+	return typ == "string" || typ == "integer" || typ == "boolean" || typ == "money"
+}
+
 func validateRecoveries(list []Recovery, targets map[string]Selector, params map[string]Parameter) error {
 	recoveries := map[string]Recovery{}
 	if len(list) > 64 {
@@ -1053,12 +1172,12 @@ func validateSteps(
 			return nil, errors.New("duplicate step id")
 		}
 		positions[s.ID] = i
-		if schemaVersion == SchemaVersion && (s.setsHostFields() || IsOffDesktopStepKind(s.Kind)) {
-			return nil, fmt.Errorf("step %s uses schema_version 2 off-desktop fields in schema_version 1", s.ID)
+		if err := validateStepShape(schemaVersion, s); err != nil {
+			return nil, err
 		}
 		if s.Kind == "conclude" {
-			if s.Target != "" || s.Effect != "" || len(s.Modifiers) > 0 || s.Key != "" || s.setsHostFields() {
-				return nil, fmt.Errorf("conclude step %s must not set target, effect, or the fields of another kind", s.ID)
+			if s.Target != "" || s.Effect != "" {
+				return nil, fmt.Errorf("conclude step %s must not set target or effect", s.ID)
 			}
 			if s.Outcome == "" || outcomes[s.Outcome].ID == "" {
 				return nil, fmt.Errorf("conclude step %s needs a declared outcome", s.ID)
@@ -1068,16 +1187,13 @@ func validateSteps(
 			}
 			continue
 		}
-		if tierKind == "off_desktop" && !IsOffDesktopStepKind(s.Kind) {
-			return nil, fmt.Errorf("off_desktop tier cannot contain UI step %s (%q)", s.ID, s.Kind)
+		if tierKind == "off_desktop" && needsDesktop(s.Kind) {
+			return nil, fmt.Errorf("off_desktop tier cannot contain desktop step %s (%q)", s.ID, s.Kind)
 		}
-		if tierKind == "ui" && IsOffDesktopStepKind(s.Kind) {
+		if tierKind == "ui" && (IsOffDesktopStepKind(s.Kind) || s.IsScript()) {
 			return nil, fmt.Errorf("ui tier cannot contain off-desktop step %s (%q)", s.ID, s.Kind)
 		}
 		if s.IsScript() {
-			if s.HTTP != nil || s.Exec != nil {
-				return nil, fmt.Errorf("%s step %s cannot set http or exec", s.Kind, s.ID)
-			}
 			if err := validateScriptStep(s, outputDecls); err != nil {
 				return nil, err
 			}
@@ -1087,35 +1203,12 @@ func validateSteps(
 			return nil, fmt.Errorf("step %s needs explicit effect", s.ID)
 		}
 		if IsOffDesktopStepKind(s.Kind) {
-			if s.Target != "" {
-				return nil, fmt.Errorf("off-desktop step %s must not set UI target", s.ID)
-			}
-			if s.Outcome != "" {
-				return nil, fmt.Errorf("step %s cannot set outcome unless conclude", s.ID)
-			}
-			own := s
-			own.HTTP, own.Exec = nil, nil
-			if own.setsHostFields() || s.Input != (Ref{}) || s.Predicate != (Predicate{}) || s.Key != "" || len(s.Modifiers) > 0 {
-				return nil, fmt.Errorf("off-desktop step %s sets fields of another kind", s.ID)
-			}
 			if s.Kind == "http_request" {
-				if s.HTTP == nil || s.Exec != nil {
-					return nil, fmt.Errorf("http_request step %s requires http spec only", s.ID)
-				}
-				// A read runs without approval, so it may only be a request that asks.
-				if s.HTTP != nil && s.Effect == "read" && s.HTTP.Method != http.MethodGet && s.HTTP.Method != http.MethodHead {
-					return nil, fmt.Errorf("http_request step %s: a %s request needs effect change", s.ID, s.HTTP.Method)
-				}
-				if err := validateHTTPRequestSpec(s.ID, s.HTTP, params); err != nil {
+				if err := validateHTTPRequestSpec(s, params); err != nil {
 					return nil, err
 				}
-			} else {
-				if s.Exec == nil || s.HTTP != nil {
-					return nil, fmt.Errorf("exec_script step %s requires exec spec only", s.ID)
-				}
-				if err := validateExecScriptSpec(s.ID, s.Exec, params); err != nil {
-					return nil, err
-				}
+			} else if err := validateExecScriptSpec(s.ID, s.Script, params); err != nil {
+				return nil, err
 			}
 			if s.Output != "" || s.OutputType != "" || s.Currency != "" {
 				if err := validateOutputBinding(s, outputDecls); err != nil {
@@ -1123,9 +1216,6 @@ func validateSteps(
 				}
 			}
 			continue
-		}
-		if s.setsHostFields() {
-			return nil, fmt.Errorf("UI step %s must not set the fields of an off-desktop step", s.ID)
 		}
 		if _, ok := targets[s.Target]; !ok {
 			return nil, fmt.Errorf("step %s references missing target", s.ID)
@@ -1157,9 +1247,6 @@ func validateSteps(
 		default:
 			return nil, fmt.Errorf("unsupported step kind %q", s.Kind)
 		}
-		if s.Kind != "key_chord" && (len(s.Modifiers) > 0 || s.Key != "") {
-			return nil, fmt.Errorf("step %s: modifiers and key are only valid on key_chord steps", s.ID)
-		}
 		if (s.Kind == "extract" || s.Kind == "assert" || s.Kind == "branch" || s.Kind == "wait") && s.Effect != "read" {
 			return nil, errors.New("observation steps must be read-only")
 		}
@@ -1183,7 +1270,7 @@ func validateSteps(
 	}
 	last := steps[len(steps)-1]
 	lastOK := last.Kind == "assert" || last.Kind == "extract" || last.Kind == "wait" || last.Kind == "conclude" ||
-		(schemaVersion == SchemaVersionV2 && IsOffDesktopStepKind(last.Kind))
+		IsOffDesktopStepKind(last.Kind) || last.IsScript()
 	if !lastOK {
 		return nil, errors.New("capability must finish with an observed checkpoint")
 	}
@@ -1211,11 +1298,72 @@ func validateOutputBinding(s Step, outputDecls map[string]OutputDecl) error {
 	return nil
 }
 
-func validateHTTPRequestSpec(stepID string, h *HTTPRequestSpec, params map[string]Parameter) error {
-	switch h.Method {
-	case http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodHead:
-	default:
+// validateStepShape is the one place that says which step kinds and fields a
+// schema version has, and which kind a field belongs to. A step that carries
+// another kind's field is refused rather than ignored: a person reviewing the
+// artifact would read an address or a command that does nothing, or miss one.
+func validateStepShape(schemaVersion int, s Step) error {
+	v2Kind := IsOffDesktopStepKind(s.Kind) || s.IsScript()
+	if schemaVersion == SchemaVersion && (v2Kind || s.HTTP != nil || s.Script != nil || s.hasScriptFields()) {
+		return fmt.Errorf("step %s (%q) uses kinds or fields that require schema_version 2", s.ID, s.Kind)
+	}
+	if (s.HTTP != nil) != (s.Kind == "http_request") {
+		return fmt.Errorf("step %s: http is required by http_request and belongs to no other kind", s.ID)
+	}
+	if (s.Script != nil) != (s.Kind == "exec_script") {
+		return fmt.Errorf("step %s: script is required by exec_script and belongs to no other kind", s.ID)
+	}
+	if s.hasScriptFields() && !s.IsScript() {
+		return fmt.Errorf("step %s (%q) sets fields that belong to run_command, run_applescript or run_browser_script", s.ID, s.Kind)
+	}
+	// key_chord is a desktop step both schema versions have, so its fields are
+	// held to it here rather than by the version.
+	if s.Kind != "key_chord" && (len(s.Modifiers) > 0 || s.Key != "") {
+		return fmt.Errorf("step %s: modifiers and key are only valid on key_chord steps", s.ID)
+	}
+	if !v2Kind {
+		return nil
+	}
+	if s.Target != "" {
+		return fmt.Errorf("step %s (%q) must not set a GUI target", s.ID, s.Kind)
+	}
+	if s.Input != (Ref{}) || s.Predicate != (Predicate{}) {
+		return fmt.Errorf("step %s (%q) must not set input or predicate", s.ID, s.Kind)
+	}
+	if s.Outcome != "" {
+		return fmt.Errorf("step %s cannot set outcome unless conclude", s.ID)
+	}
+	return nil
+}
+
+func validHeaderName(name string) bool {
+	if name == "" || len(name) > 128 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0 {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// httpMethods is every method an http_request may use, and whether it only reads.
+// Spelled out because this package does not import a network client.
+var httpMethods = map[string]bool{"GET": true, "HEAD": true, "POST": false, "PUT": false, "PATCH": false, "DELETE": false}
+
+func validateHTTPRequestSpec(s Step, params map[string]Parameter) error {
+	stepID, h := s.ID, s.HTTP
+	readOnly, supported := httpMethods[h.Method]
+	if !supported {
 		return fmt.Errorf("step %s has unsupported HTTP method %q", stepID, h.Method)
+	}
+	// A read runs without asking anyone, so the label has to be one the method
+	// can keep.
+	if s.Effect == "read" && !readOnly {
+		return fmt.Errorf("step %s: %s requires effect change; a read-effect http_request uses GET or HEAD", stepID, h.Method)
 	}
 	u, err := url.Parse(h.URL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
@@ -1225,7 +1373,7 @@ func validateHTTPRequestSpec(stepID string, h *HTTPRequestSpec, params map[strin
 		return fmt.Errorf("step %s supports at most 32 headers", stepID)
 	}
 	for k, ref := range h.Headers {
-		if strings.TrimSpace(k) == "" || len(k) > 128 {
+		if !validHeaderName(k) {
 			return fmt.Errorf("step %s has invalid header name", stepID)
 		}
 		if err := validateRef(ref, params); err != nil {
@@ -1276,20 +1424,11 @@ func validateExecScriptSpec(stepID string, e *ExecScriptSpec, params map[string]
 }
 
 func validateScriptStep(s Step, outputDecls map[string]OutputDecl) error {
-	if s.Target != "" {
-		return fmt.Errorf("script step %s must not set a GUI target", s.ID)
-	}
 	if s.Effect != "read" && s.Effect != "change" {
 		return fmt.Errorf("script step %s needs explicit read or change effect", s.ID)
 	}
 	if err := validateScriptRoot(s.Root); err != nil {
 		return fmt.Errorf("script step %s: %w", s.ID, err)
-	}
-	if s.Outcome != "" {
-		return fmt.Errorf("step %s cannot set outcome unless conclude", s.ID)
-	}
-	if s.Input != (Ref{}) || s.Predicate != (Predicate{}) || s.Key != "" || len(s.Modifiers) > 0 {
-		return fmt.Errorf("script step %s cannot set input, predicate, key or modifiers", s.ID)
 	}
 	for _, k := range s.EnvKeys {
 		if strings.TrimSpace(k) == "" || strings.ContainsAny(k, "=\x00 \t\r\n") {
@@ -1301,9 +1440,7 @@ func validateScriptStep(s Step, outputDecls map[string]OutputDecl) error {
 		if strings.TrimSpace(s.Command) == "" && len(s.Argv) == 0 {
 			return fmt.Errorf("run_command step %s requires command or argv", s.ID)
 		}
-		// Two spellings that differ would let a review read one command and the
-		// host run the other.
-		if s.Command != "" && len(s.Argv) > 0 && !slices.Equal(strings.Fields(s.Command), s.Argv) {
+		if !s.CommandSpellsArgv() {
 			return fmt.Errorf("run_command step %s command and argv name different commands", s.ID)
 		}
 		for _, a := range s.Argv {
@@ -1311,12 +1448,12 @@ func validateScriptStep(s Step, outputDecls map[string]OutputDecl) error {
 				return fmt.Errorf("run_command step %s argv contains NUL byte", s.ID)
 			}
 		}
-		if s.Script != "" || s.Language != "" || s.Origin != "" {
-			return fmt.Errorf("run_command step %s cannot set script, language, or origin", s.ID)
+		if s.ScriptText != "" || s.Language != "" || s.Origin != "" {
+			return fmt.Errorf("run_command step %s cannot set script_text, language, or origin", s.ID)
 		}
 	case "run_applescript":
-		if strings.TrimSpace(s.Script) == "" {
-			return fmt.Errorf("run_applescript step %s requires script body", s.ID)
+		if strings.TrimSpace(s.ScriptText) == "" {
+			return fmt.Errorf("run_applescript step %s requires script_text", s.ID)
 		}
 		if s.Language != "" && s.Language != "applescript" && s.Language != "jxa" && s.Language != "javascript" {
 			return fmt.Errorf("run_applescript step %s has unsupported language %q", s.ID, s.Language)
@@ -1325,8 +1462,8 @@ func validateScriptStep(s Step, outputDecls map[string]OutputDecl) error {
 			return fmt.Errorf("run_applescript step %s cannot set command, argv, or origin", s.ID)
 		}
 	case "run_browser_script":
-		if strings.TrimSpace(s.Script) == "" {
-			return fmt.Errorf("run_browser_script step %s requires script body", s.ID)
+		if strings.TrimSpace(s.ScriptText) == "" {
+			return fmt.Errorf("run_browser_script step %s requires script_text", s.ID)
 		}
 		if err := validateBrowserOrigin(s.Origin); err != nil {
 			return fmt.Errorf("run_browser_script step %s: %w", s.ID, err)
@@ -1390,11 +1527,13 @@ func validateBrowserOrigin(origin string) error {
 	if strings.TrimSpace(origin) == "" {
 		return errors.New("explicit browser origin is required")
 	}
-	rest, ok := strings.CutPrefix(origin, "https://")
-	if !ok {
-		rest, ok = strings.CutPrefix(origin, "http://")
-	}
-	if !ok {
+	var rest string
+	switch {
+	case strings.HasPrefix(origin, "https://"):
+		rest = strings.TrimPrefix(origin, "https://")
+	case strings.HasPrefix(origin, "http://"):
+		rest = strings.TrimPrefix(origin, "http://")
+	default:
 		return errors.New("browser origin must use http:// or https://")
 	}
 	if rest == "" || strings.ContainsAny(rest, "/*?# \t\r\n@") {
@@ -1451,6 +1590,9 @@ func validateTargetSelector(name string, s Selector) error {
 	return validateFlatSelector(name, s)
 }
 
+// maxNativePathDepth is the native broker's MAX_DEPTH: no tree it reports is deeper.
+const maxNativePathDepth = 40
+
 func validateFlatSelector(name string, s Selector) error {
 	if s.Visual != nil {
 		if s.Role != "" || s.Name != "" || s.Identifier != "" || s.Ancestor != "" || len(s.NativePath) > 0 || s.Backend != nil {
@@ -1461,7 +1603,7 @@ func validateFlatSelector(name string, s Selector) error {
 		}
 		return nil
 	}
-	if len(s.NativePath) > 64 {
+	if len(s.NativePath) > maxNativePathDepth {
 		return fmt.Errorf("target %q native_path exceeds maximum depth", name)
 	}
 	if s.Backend != nil {
@@ -1524,6 +1666,9 @@ func validateRef(r Ref, params map[string]Parameter) error {
 	case "literal":
 		if r.Key != "" {
 			return errors.New("literal cannot have a key")
+		}
+		if !scalarType(r.Literal.Type) {
+			return fmt.Errorf("unsupported literal type %q", r.Literal.Type)
 		}
 		return r.Literal.Validate()
 	case "input":

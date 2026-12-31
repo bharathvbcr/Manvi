@@ -1,6 +1,6 @@
 //! The guide highlight on macOS: a borderless panel that ignores the mouse and
 //! is left out of every capture.
-use desktop_core::{Bounds, OverlaySurface, Result, err, serve_overlay};
+use desktop_core::{OverlayFrame, OverlaySurface, Result, err, serve_overlay};
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
@@ -10,7 +10,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::{CFRunLoop, CGPoint, CGRect, CGSize, kCFRunLoopDefaultMode};
 use objc2_foundation::NSString;
 
-const LABEL_HEIGHT: f64 = 24.0;
+const LABEL_HEIGHT: i32 = 24;
 
 struct Surface {
     main: MainThreadMarker,
@@ -41,45 +41,74 @@ impl Surface {
 }
 
 impl OverlaySurface for Surface {
-    fn show(&mut self, bounds: Bounds, label: &str) -> Result<()> {
+    fn show(&mut self, overlay: &OverlayFrame) -> Result<()> {
         // Desktop coordinates grow downwards from the top of the first screen;
-        // AppKit's grow upwards from its bottom.
-        let screen_height = NSScreen::screens(self.main)
+        // AppKit's grow upwards from its bottom. The other screens lie above,
+        // below or beside it.
+        let screens = NSScreen::screens(self.main);
+        let primary = screens
             .firstObject()
-            .map(|s| s.frame().size.height)
-            .ok_or_else(|| err("display_missing", "No screen to draw on"))?;
-        let label_height = if label.is_empty() { 0.0 } else { LABEL_HEIGHT };
-        let width = bounds.width.max(4.0);
-        let height = bounds.height.max(4.0);
-        let frame = CGRect::new(
-            CGPoint::new(bounds.x, screen_height - (bounds.y + height)),
-            CGSize::new(width, height + label_height),
+            .ok_or_else(|| err("display_missing", "No screen to draw on"))?
+            .frame()
+            .size
+            .height;
+        let bounds = overlay.bounds;
+        let (middle_x, middle_y) = (
+            bounds.x + bounds.width / 2.0,
+            primary - (bounds.y + bounds.height / 2.0),
         );
+        // A target between screens is laid out as on the first one.
+        let screen = screens
+            .iter()
+            .map(|s| s.frame())
+            .find(|f| {
+                (f.origin.x..f.origin.x + f.size.width).contains(&middle_x)
+                    && (f.origin.y..f.origin.y + f.size.height).contains(&middle_y)
+            })
+            .unwrap_or(CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(0.0, primary),
+            ));
+        let layout = overlay.layout(
+            LABEL_HEIGHT,
+            (primary - screen.origin.y - screen.size.height).ceil() as i32,
+            (primary - screen.origin.y).floor() as i32,
+        );
+        let [r, g, b] = overlay.rgb.map(|c| f64::from(c) / 255.0);
+        let color = |alpha| NSColor::colorWithSRGBRed_green_blue_alpha(r, g, b, alpha);
+        let width = f64::from(layout.width);
+        let height = f64::from(layout.height);
+        let frame = CGRect::new(
+            CGPoint::new(f64::from(layout.x), primary - f64::from(layout.y) - height),
+            CGSize::new(width, height),
+        );
+        // A part's place in the window, whose own coordinates grow upwards too.
+        let part = |top: i32, part_height: i32| {
+            CGRect::new(
+                CGPoint::new(0.0, height - f64::from(top) - f64::from(part_height)),
+                CGSize::new(width, f64::from(part_height)),
+            )
+        };
         let content = NSView::initWithFrame(
             NSView::alloc(self.main),
             CGRect::new(CGPoint::new(0.0, 0.0), frame.size),
         );
         // Only a tint, so that what a person has to act on stays readable.
         let tint = NSTextField::labelWithString(&NSString::new(), self.main);
-        tint.setFrame(CGRect::new(
-            CGPoint::new(0.0, 0.0),
-            CGSize::new(width, height),
-        ));
-        tint.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-            1.0, 0.7, 0.0, 0.22,
-        )));
+        tint.setFrame(part(layout.box_y, layout.box_height));
+        tint.setBackgroundColor(Some(&color(0.22)));
         tint.setDrawsBackground(true);
         content.addSubview(&tint);
-        if !label.is_empty() {
-            let bar = NSTextField::labelWithString(&NSString::from_str(label), self.main);
-            bar.setFrame(CGRect::new(
-                CGPoint::new(0.0, height),
-                CGSize::new(width, label_height),
-            ));
-            bar.setTextColor(Some(&NSColor::blackColor()));
-            bar.setBackgroundColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(
-                1.0, 0.75, 0.0, 0.92,
-            )));
+        if layout.label_height > 0 {
+            let bar = NSTextField::labelWithString(&NSString::from_str(&overlay.label), self.main);
+            bar.setFrame(part(layout.label_y, layout.label_height));
+            let ink = if overlay.dark_ink() {
+                NSColor::blackColor()
+            } else {
+                NSColor::whiteColor()
+            };
+            bar.setTextColor(Some(&ink));
+            bar.setBackgroundColor(Some(&color(0.92)));
             bar.setDrawsBackground(true);
             content.addSubview(&bar);
         }

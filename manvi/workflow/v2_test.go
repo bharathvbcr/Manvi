@@ -110,7 +110,7 @@ func TestSchemaV1RejectsV2Features(t *testing.T) {
 		"parameters": [],
 		"targets": {"t": {"role": "text_field", "name": "Status"}},
 		"steps": [{"id": "s1", "kind": "extract", "target": "t", "effect": "read", "output": "x", "output_type": "string"}],
-		"tiers": [{"name": "api", "kind": "off_desktop", "steps": [{"id": "s1", "kind": "exec_script", "effect": "read", "exec": {"binary": "echo"}}]}],
+		"tiers": [{"name": "api", "kind": "off_desktop", "steps": [{"id": "s1", "kind": "exec_script", "effect": "read", "script": {"binary": "echo"}}]}],
 		"limits": {"max_actions": 10, "active_seconds": 60, "observation_attempts": 3, "intervention_seconds": 60}
 	}`
 	if _, err := Compile([]byte(v1WithTiers)); err == nil {
@@ -141,7 +141,7 @@ func TestSchemaV2ValidationRejectsInvalidSpecsAndCycles(t *testing.T) {
 				SchemaVersion: SchemaVersionV2, ID: "bad.ui", Revision: "1", Application: "app", Description: "d",
 				Tiers: []ExecutionTier{{
 					Name: "ui", Kind: "ui",
-					Steps: []Step{{ID: "s1", Kind: "exec_script", Effect: "read", Exec: &ExecScriptSpec{Binary: "echo"}}},
+					Steps: []Step{{ID: "s1", Kind: "exec_script", Effect: "read", Script: &ExecScriptSpec{Binary: "echo"}}},
 				}},
 				Limits: DefaultLimits(),
 			},
@@ -158,7 +158,7 @@ func TestSchemaV2ValidationRejectsInvalidSpecsAndCycles(t *testing.T) {
 			name: "invalid_script_sha256",
 			cap: Capability{
 				SchemaVersion: SchemaVersionV2, ID: "bad.sha", Revision: "1", Application: "app", Description: "d",
-				Steps:  []Step{{ID: "s1", Kind: "exec_script", Effect: "read", Exec: &ExecScriptSpec{Binary: "echo", SHA256: "not-hex"}}},
+				Steps:  []Step{{ID: "s1", Kind: "exec_script", Effect: "read", Script: &ExecScriptSpec{Binary: "echo", SHA256: "not-hex"}}},
 				Limits: DefaultLimits(),
 			},
 		},
@@ -167,8 +167,8 @@ func TestSchemaV2ValidationRejectsInvalidSpecsAndCycles(t *testing.T) {
 			cap: Capability{
 				SchemaVersion: SchemaVersionV2, ID: "bad.cycle", Revision: "1", Application: "app", Description: "d",
 				Steps: []Step{
-					{ID: "s1", Kind: "exec_script", Effect: "read", Exec: &ExecScriptSpec{Binary: "echo"}, Next: "s2"},
-					{ID: "s2", Kind: "exec_script", Effect: "read", Exec: &ExecScriptSpec{Binary: "echo"}, Next: "s1"},
+					{ID: "s1", Kind: "exec_script", Effect: "read", Script: &ExecScriptSpec{Binary: "echo"}, Next: "s2"},
+					{ID: "s2", Kind: "exec_script", Effect: "read", Script: &ExecScriptSpec{Binary: "echo"}, Next: "s1"},
 				},
 				Limits: DefaultLimits(),
 			},

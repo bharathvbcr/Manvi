@@ -145,8 +145,10 @@ func currentSearch(raw Observation, a *VisualAnchor) (PixelRect, error) {
 	if a.ScaleTolerance == 0 {
 		return a.Search, nil
 	}
-	// One pixel wider than the exact region: the matcher rounds the template and
-	// the origin separately.
+	// This has to cover every pixel the broker may look at
+	// (desktop_core::visual::effective_geometry). It is one pixel wider than the
+	// exact region, because the matcher rounds the template and the origin
+	// separately.
 	side := func(at, size, frame uint32, ratio float64) (uint32, uint32) {
 		from := min(uint32(max(math.Floor(float64(at)*ratio)-1, 0)), frame-1)
 		to := min(uint32(math.Ceil(float64(at+size)*ratio))+1, frame)
@@ -173,7 +175,7 @@ func checkProtectedSearch(raw Observation, policy PrivacyPolicy, search PixelRec
 	region := image.Rect(int(search.X), int(search.Y), int(search.X+search.Width), int(search.Y+search.Height))
 	plan := policy.plan(raw.Nodes)
 	for i, n := range raw.Nodes {
-		if plan.sensitive[i] || (n.Value != nil && *n.Value == redactedText) {
+		if plan.sensitive[i] || (n.Secure && validBounds(n.Bounds)) || (n.Value != nil && *n.Value == redactedText) {
 			r, err := sensitivePixelRect(n, bounds, int(w), int(h))
 			if err != nil {
 				return fmt.Errorf("sensitive control %s: %w", policy.describeNode(n), err)

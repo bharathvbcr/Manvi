@@ -3,9 +3,9 @@ use crate::{
     Screenshot, Window, mask_password_fields, sha256_hex,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ImageFormat, ImageReader, Limits, RgbaImage};
+use image::{ImageFormat, ImageReader, Limits, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
-use std::io::Cursor;
+use std::{collections::HashMap, io::Cursor};
 
 const MAX_TEMPLATE_BYTES: usize = 96 * 1024;
 const MAX_CANDIDATES: u64 = 1_000_000;
@@ -94,7 +94,7 @@ impl VisualAnchor {
             || self.scale <= 0.0
             || self.scale > 8.0
             || !self.scale_tolerance.is_finite()
-            || !(0.0..=2.0).contains(&self.scale_tolerance)
+            || !(0.0..=1.0).contains(&self.scale_tolerance)
             || self.max_channel_diff > 64
             || (self.min_similarity != 0.0
                 && !(MIN_SIMILARITY..=1.0).contains(&self.min_similarity))
@@ -199,6 +199,8 @@ fn decode_png(
 /// The least share of pixels that can still be called a match. The Go client has
 /// the same limit.
 const MIN_SIMILARITY: f64 = 0.8;
+/// The smallest template, also after scaling, that can identify a control.
+const MIN_TEMPLATE: u32 = 8;
 
 #[derive(Debug, Clone, Copy)]
 struct ScaledGeometry {
@@ -266,6 +268,14 @@ fn effective_geometry(
     }
     let template_width = ((f64::from(anchor.width) * rx).round() as u32).clamp(1, capture.width);
     let template_height = ((f64::from(anchor.height) * ry).round() as u32).clamp(1, capture.height);
+    if template_width < MIN_TEMPLATE || template_height < MIN_TEMPLATE {
+        return Err(failure(
+            "visual_geometry_changed",
+            "Visual anchor is too small to identify at the current scale",
+        ));
+    }
+    // Hosts check this region for protected pixels first (currentSearch in
+    // computer/visual.go); theirs must cover every pixel of this one.
     let sx = ((f64::from(anchor.search.x) * rx).floor() as u32)
         .min(capture.width.saturating_sub(template_width));
     let sy = ((f64::from(anchor.search.y) * ry).floor() as u32)
@@ -376,6 +386,28 @@ fn matched_frame(
         1.0
     };
     let max_mismatches = ((1.0 - min_sim) * total_pixels as f64).floor().max(0.0) as u64;
+    // With tolerance, a nearly uniform template would match any flat area of about
+    // its color. It must differ from its own background by more than is forgiven.
+    if tolerant {
+        let mut counts = HashMap::new();
+        for pixel in template.pixels() {
+            *counts.entry(*pixel).or_insert(0u64) += 1;
+        }
+        let background = counts
+            .into_iter()
+            .max_by_key(|(pixel, count)| (*count, pixel.0))
+            .map_or(Rgba([0; 4]), |(pixel, _)| pixel);
+        let distinct = template
+            .pixels()
+            .filter(|p| !pixels_within_tolerance(p, &background, anchor.max_channel_diff))
+            .count() as u64;
+        if distinct <= max_mismatches {
+            return Err(failure(
+                "visual_invalid",
+                "Visual anchor is too uniform for its tolerance",
+            ));
+        }
+    }
     let mut best: Option<(PixelRect, u64)> = None;
     let mut compared = 0u64;
     for y in geom.search.y..=geom.search.y + geom.search.height - geom.template_height {
@@ -1115,7 +1147,16 @@ mod tests {
         image::imageops::replace(&mut frame, &template, 36, 40);
         capture.base64 = STANDARD.encode(png(&frame));
         anchor.max_channel_diff = 4;
+        // Forgiving six of the 64 pixels would forgive the one that is not
+        // background, and then any flat area of that color would match.
         anchor.min_similarity = 0.9;
+        assert_eq!(
+            resolve_visual(&window, &capture, &anchor, "obs-flat")
+                .unwrap_err()
+                .code,
+            "visual_invalid"
+        );
+        anchor.min_similarity = 0.99;
         assert_eq!(
             resolve_visual(&window, &capture, &anchor, "obs-dup")
                 .unwrap_err()

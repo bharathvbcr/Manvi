@@ -47,8 +47,8 @@ func (p PrivacyPolicy) approvedSurface() (Surface, bool) {
 // the application echoes back into them, because an application may reformat a
 // secret ("4111 1111 1111 1111") so that the literal-string Scrub no longer
 // recognises it. Every ladder rung of the step's target is included, so
-// whichever rung resolves is covered. A rung with no role, name or identifier
-// (a purely visual anchor) is skipped: an empty selector matches every node,
+// whichever rung resolves is covered. A rung with no role, name, identifier or
+// native path (a purely visual anchor) is skipped: an empty selector matches every node,
 // and a visual rung has no semantic node to name. Such a target stays covered
 // by the string match only.
 func sensitiveInputTargets(c workflow.Capability) []Selector {
@@ -64,7 +64,7 @@ func sensitiveInputTargets(c workflow.Capability) []Selector {
 			continue
 		}
 		for _, rung := range c.Targets[step.Target].Ladder() {
-			if s := selectorFrom(rung); s.Role != "" || s.Name != "" || s.Identifier != "" {
+			if s := selectorFrom(rung); s.Role != "" || s.Name != "" || s.Identifier != "" || len(s.NativePath) > 0 {
 				s.Visual = nil
 				out = append(out, s)
 			}
@@ -194,11 +194,11 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 		draw.Draw(masked, masked.Bounds(), decoded, decoded.Bounds().Min, draw.Src)
 	}
 	out := raw
+	out.Surface = raw.Surface.Clone()
 	if raw.ChangedRect != nil {
-		rect := append([]uint32(nil), (*raw.ChangedRect)...)
+		rect := append([]uint32{}, (*raw.ChangedRect)...)
 		out.ChangedRect = &rect
 	}
-	out.Surface = raw.Surface.Clone()
 	out.Surface.Title = policy.Scrub(out.Surface.Title)
 	out.Surface.URL = policy.Scrub(out.Surface.URL)
 	nodes, sensitive := policy.redactNodes(raw.Nodes)
@@ -228,6 +228,9 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 		grid := SampleLumaGrid(masked)
 		digests := frameDigests{semantic: bindMasks(semanticFingerprint(raw), masks), luma: &grid}
 		if digest {
+			if decoded == nil {
+				return Observation{}, frameDigests{}, errors.New("screenshot was not decoded")
+			}
 			// Taken from the unmasked decode: masked is a separate image, so decoded
 			// still holds every original pixel.
 			frame, err := frameDigest(raw, nrgbaPix(decoded))
@@ -248,7 +251,6 @@ func sanitizeFrame(raw Observation, policy PrivacyPolicy, digest bool) (Observat
 	}
 	return out, digests, nil
 }
-func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
 
 // redactNodes returns copies of nodes that share nothing with them, with every
 // secret and the value of every sensitive control hidden, and which nodes are
@@ -278,7 +280,7 @@ func (p PrivacyPolicy) redactNodes(nodes []Node) ([]Node, []bool) {
 			n.ToggleState = &s
 		}
 		n.Name = p.Scrub(n.Name)
-		if node.Password {
+		if node.Secure {
 			n.Value = nil
 		} else if node.Value != nil {
 			v := p.Scrub(*node.Value)
@@ -302,6 +304,14 @@ func (p PrivacyPolicy) redactNodes(nodes []Node) ([]Node, []bool) {
 	return out, plan.sensitive
 }
 
+// protects reports whether the value of n, raw or already sanitized, must not be
+// read back or recorded.
+func (p PrivacyPolicy) protects(n Node) bool {
+	return n.Secure || p.sensitive(n) || (n.Value != nil && *n.Value == redactedText)
+}
+
+func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }
+
 // SanitizeReceipt returns a copy of r whose readback holds no secret. target is
 // the node the action addressed, if known.
 func (p PrivacyPolicy) SanitizeReceipt(r Receipt, target *Node) Receipt {
@@ -311,7 +321,7 @@ func (p PrivacyPolicy) SanitizeReceipt(r Receipt, target *Node) Receipt {
 		return out
 	}
 	m := p.matcher()
-	hidden := rb.TargetSecure || p.hidesNode(target) || p.sensitiveWith(m, Node{Role: rb.TargetRole, Name: rb.TargetName})
+	hidden := rb.TargetSecure || (target != nil && p.protects(*target)) || p.sensitiveWith(m, Node{Role: rb.TargetRole, Name: rb.TargetName})
 	for _, value := range []*string{rb.TargetValue, rb.PreviousValue} {
 		hidden = hidden || (value != nil && m.carries(*value))
 	}
@@ -323,13 +333,15 @@ func (p PrivacyPolicy) SanitizeReceipt(r Receipt, target *Node) Receipt {
 			rb.ValueSkippedReason = "privacy_policy"
 		}
 	}
+	for _, value := range []**string{&rb.TargetValue, &rb.PreviousValue} {
+		if *value != nil {
+			v := p.Scrub(**value)
+			*value = &v
+		}
+	}
+	rb.TargetRole = p.Scrub(rb.TargetRole)
 	rb.TargetName = p.Scrub(rb.TargetName)
+	rb.StateDiff = p.Scrub(rb.StateDiff)
 	rb.WindowTitle = p.Scrub(rb.WindowTitle)
 	return out
-}
-
-// hidesNode reports whether n, raw or already sanitized, is a control whose
-// value the policy hides.
-func (p PrivacyPolicy) hidesNode(n *Node) bool {
-	return n != nil && (n.Password || (n.Value != nil && *n.Value == redactedText) || p.sensitive(*n))
 }

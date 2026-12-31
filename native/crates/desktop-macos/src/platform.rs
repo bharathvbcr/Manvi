@@ -1,6 +1,11 @@
 //! macOS operations run only in a disposable helper process. All AX references are
 //! retained locally, checked by CoreFoundation type ID, and dropped before exit.
-use crate::{input_guard, ocr::VisionOcrEngine, policy};
+use crate::{
+    input_guard,
+    ocr::VisionOcrEngine,
+    policy,
+    rules::{self, CharacterKey},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use block2::RcBlock;
 use desktop_core::{
@@ -748,7 +753,14 @@ fn describe(
         "AXCheckBox" | "AXRadioButton" | "AXSwitch"
     ) {
         // A boolean or, for a control with a third state, the number 0, 1 or 2.
+        // Some toolkits write the same as text.
         attr(element, "AXValue")?.and_then(|v| {
+            let v = match v.downcast::<CFString>() {
+                Ok(text) => {
+                    return policy::toggle_state_text(&text.to_string()).map(str::to_owned);
+                }
+                Err(v) => v,
+            };
             let state = match v.downcast::<CFBoolean>() {
                 Ok(on) => i32::from(on.value()),
                 Err(v) => {
@@ -779,7 +791,7 @@ fn describe(
         editable,
         actions,
         handle: NodeHandle::os_path(path),
-        password: policy::is_secure_text_field(&raw_role, subrole.as_deref()),
+        secure: policy::is_secure_text_field(&raw_role, subrole.as_deref()),
         source: None,
         toggle_state,
         focused,
@@ -1047,7 +1059,7 @@ fn act_in_background(
     };
     match action.kind {
         ActionKind::TypeText => {
-            if !node.editable || node.password {
+            if !node.editable || node.secure {
                 return Err(err(
                     "foreground_mismatch",
                     "Background typing needs an editable field that is not a password",
@@ -1082,13 +1094,14 @@ fn act_in_background(
     }
 }
 
-/// Steps the vertical scroll bar of the nearest container that has one.
+/// Steps the vertical scroll bar of the nearest container that has one, or
+/// scrolls the nearest one that can by a page. Positive is down, like the wheel.
 fn scroll_in_background(element: &AXUIElement, lines: i32) -> Result<()> {
-    let step = CFString::from_str(if lines < 0 {
-        "AXIncrement"
-    } else {
-        "AXDecrement"
-    });
+    if lines == 0 {
+        return Err(err("invalid_action", "Scroll distance required"));
+    }
+    let (step, page) = rules::scroll_actions(lines);
+    let (step, page) = (CFString::from_str(step), CFString::from_str(page));
     let mut cursor = Some(element.retain());
     for _ in 0..8 {
         let Some(current) = cursor else {
@@ -1114,11 +1127,22 @@ fn scroll_in_background(element: &AXUIElement, lines: i32) -> Result<()> {
             }
             return Ok(());
         }
+        match unsafe { current.perform_action(&page) } {
+            AXError::Success => return Ok(()),
+            AXError::ActionUnsupported | AXError::NotImplemented => {}
+            status => {
+                return Err(err(
+                    "action_failed",
+                    format!("Page scroll returned {}", status.0),
+                )
+                .uncertain());
+            }
+        }
         cursor = element_attr(&current, "AXParent")?;
     }
     Err(err(
         "foreground_mismatch",
-        "A background scroll needs an accessible vertical scroll bar",
+        "A background scroll needs an accessible scroll bar or page action",
     ))
 }
 
@@ -1574,13 +1598,14 @@ fn macos_enigo_modifier(token: &str) -> Result<Key> {
 /// The key of a token, and whether it takes shift on this keyboard.
 fn macos_enigo_key(token: &str) -> Result<(Key, bool)> {
     if let [character] = token.as_bytes() {
-        let (code, shifted) = crate::keyboard::keycode(*character).ok_or_else(|| {
-            err(
-                "keyboard_mapping_unavailable",
-                "The current keyboard layout has no key for this chord",
-            )
-        })?;
-        return Ok((Key::Other(u32::from(code)), shifted));
+        let CharacterKey { code, shift } = crate::keyboard::keycode(char::from(*character))
+            .ok_or_else(|| {
+                err(
+                    "keyboard_mapping_unavailable",
+                    "The current keyboard layout has no key for this chord",
+                )
+            })?;
+        return Ok((Key::Other(u32::from(code)), shift));
     }
     let key = match token {
         "enter" => Key::Return,

@@ -126,19 +126,28 @@ type Observation struct {
 	Reason        string       `json:"reason,omitempty"`
 	StrategyIndex int          `json:"strategy_index,omitempty"`
 	Target        string       `json:"target,omitempty"`
-	// Fallback is the rung that matched when the host's runtime hints supplied
-	// it: StrategyIndex then lies past the compiled ladder.
+	// LadderRung is set when learned hints changed the ladder, so StrategyIndex,
+	// the position that was tried, does not name the compiled rung. It is the
+	// compiled index of the rung that resolved, or len(ladder)+n for the nth
+	// fallback the hints added: the numbering of computer.Record.LadderOrder.
+	LadderRung *int `json:"ladder_rung,omitempty"`
+	// Fallback is the rung itself when LadderRung names one the hints added. The
+	// program does not hold it, so its match is checked against this one.
 	Fallback *Selector `json:"fallback,omitempty"`
 }
 
 func (o Observation) Clone() Observation {
+	if o.Visual != nil {
+		v := *o.Visual
+		o.Visual = &v
+	}
 	if o.Fallback != nil {
 		f := o.Fallback.Clone()
 		o.Fallback = &f
 	}
-	if o.Visual != nil {
-		v := *o.Visual
-		o.Visual = &v
+	if o.LadderRung != nil {
+		n := *o.LadderRung
+		o.LadderRung = &n
 	}
 	return o
 }
@@ -219,9 +228,13 @@ type State struct {
 	SessionID        string `json:"session_id"`
 	Epoch            uint64 `json:"epoch"`
 	CapabilitySHA256 string `json:"capability_sha256"`
-	Sequence         uint64 `json:"sequence"`
-	ElapsedMillis    int64  `json:"elapsed_millis"`
-	Phase            Phase  `json:"phase"`
+	// Tier is the execution tier this run was started on. Every tier of a
+	// capability shares its digest, so the digest alone does not say which steps
+	// the run is on.
+	Tier          string `json:"tier,omitempty"`
+	Sequence      uint64 `json:"sequence"`
+	ElapsedMillis int64  `json:"elapsed_millis"`
+	Phase         Phase  `json:"phase"`
 	// ResumePhase prevents replaying an action whose receipt was already sent.
 	ResumePhase Phase `json:"resume_phase,omitempty"`
 	StepIndex   int   `json:"step_index"`
@@ -245,8 +258,7 @@ type State struct {
 	Reuse string `json:"reuse,omitempty"`
 	// Captures counts the complete frames taken since the last thing that can
 	// change what is on screen (an act, a resume, a window activation). It exists only
-	// while the run is observing; see Reduce. An input the runner makes inside an
-	// observe command is not counted here: the runner declines the reuse itself.
+	// while the run is observing; see Reduce.
 	Captures       int              `json:"captures,omitempty"`
 	Outputs        map[string]Value `json:"outputs"`
 	Outcome        string           `json:"outcome,omitempty"`
@@ -321,15 +333,20 @@ func NewState(p *Program, runID, sessionID string, epoch uint64) (State, error) 
 	// empty map would be dropped on encode and decode back as nil, breaking
 	// round-trip equality for recorded traces. consultRecovery allocates it
 	// before the first write. Outputs has no omitempty and so stays allocated.
-	return State{RunID: runID, SessionID: sessionID, Epoch: epoch, CapabilitySHA256: p.Digest(), Phase: Ready, Outputs: map[string]Value{}}, nil
+	return State{RunID: runID, SessionID: sessionID, Epoch: epoch, CapabilitySHA256: p.Digest(), Tier: p.tier, Phase: Ready, Outputs: map[string]Value{}}, nil
 }
 func (s State) Terminal() bool {
 	return s.Phase == Completed || s.Phase == Concluded || s.Phase == Failed || s.Phase == Cancelled || s.Phase == Unknown
 }
 
+// runs reports whether p is the program, tier included, this state belongs to.
+func (s State) runs(p *Program) bool {
+	return p != nil && s.CapabilitySHA256 == p.digest && s.Tier == p.tier
+}
+
 // ValidateResume checks policy before the host changes the native session epoch.
 func (s State) ValidateResume(p *Program) error {
-	if p == nil || s.CapabilitySHA256 != p.Digest() {
+	if !s.runs(p) {
 		return errors.New("program identity mismatch")
 	}
 	if s.Phase != Paused {
@@ -424,7 +441,7 @@ func Reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 
 func reduce(p *Program, previous State, event Event, inputs map[string]Value) (State, []Command, error) {
 	event.Observation = event.Observation.Clone()
-	if p == nil || previous.CapabilitySHA256 != p.Digest() {
+	if !previous.runs(p) {
 		return previous, nil, errors.New("program identity mismatch")
 	}
 	if previous.ActionAttempt < 0 || previous.ActionAttempt > p.spec.Limits.ObservationAttempts {
@@ -470,8 +487,11 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		s.settle(FailureDeadline, "active execution deadline exceeded")
 		return s, nil, nil
 	}
+	// notSent says the pending act cannot have reached the application: the run's
+	// mode sends no input.
+	notSent := event.Delivery == "not_sent"
 	if event.Kind == "cancel" {
-		if s.Phase == Acting || event.Delivery == "unknown" {
+		if (s.Phase == Acting && !notSent) || event.Delivery == "unknown" {
 			s.Phase = Unknown
 			s.settle("", "cancelled while action delivery was unresolved")
 		} else {
@@ -489,10 +509,12 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		s.Reuse = ""
 		if s.Phase == PostAction {
 			s.ResumePhase = PostAction
+		} else if s.Phase == Ready {
+			s.ResumePhase = Ready
 		} else if s.Phase != Paused {
 			s.ResumePhase = Observing
 		}
-		if s.Phase == Acting || event.Delivery == "unknown" {
+		if (s.Phase == Acting && !notSent) || event.Delivery == "unknown" {
 			s.Phase = Unknown
 			s.settle(FailureHumanTakeover, "takeover after possible dispatch requires outcome reconciliation")
 		} else {
@@ -508,6 +530,14 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			sel = p.spec.Targets[step.Target].Clone()
 		}
 		return Command{Kind: kind, Refocus: kind == "observe" && s.ActionAttempt > 0, ActionID: s.ActionID(p), Step: step.Clone(), Selector: sel, ObservationID: s.Observation.ID, TargetID: s.Observation.TargetID, Epoch: s.Epoch}
+	}
+	if !observedStep(step) {
+		switch event.Kind {
+		case "observed", "observe_failed", "reuse_declined", "external_interaction", "approval_changed":
+			// Accepting one would let a screen decide a step that has none, and
+			// carry a script past its check.
+			return previous, nil, fmt.Errorf("event %q does not apply to a %s step", event.Kind, step.Kind)
+		}
 	}
 	switch event.Kind {
 	case "start":
@@ -529,6 +559,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if event.NextEpoch > s.Epoch {
 			s.Epoch = event.NextEpoch
 		}
+		unstarted := s.ResumePhase == Ready
 		s.Phase = Observing
 		kind := "observe"
 		if s.ResumePhase == PostAction {
@@ -539,9 +570,18 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		s.Attempts = 0
 		s.ApprovalAttempts = 0
 		s.settle("", "")
-		if IsOffDesktopStepKind(step.Kind) {
-			// There is no window to look at again: the step starts over, with its
-			// check or its approval.
+		if unstarted {
+			// Paused before it started: this is the start.
+			if err := p.ValidateInputs(inputs); err != nil {
+				return previous, nil, err
+			}
+			s.Actions = 1
+			return enterStep(p, s, step, "")
+		}
+		if !observedStep(step) {
+			// There is no screen to look at again: such a step starts over at
+			// its own first gate, so an approval given before the pause is
+			// asked for again.
 			return enterStep(p, s, step, "")
 		}
 		return s, []Command{command(kind)}, nil
@@ -587,14 +627,22 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			return retryObservation(p, s, command("observe"), FailureAmbiguousTarget, fmt.Sprintf("target resolves to %d elements", event.Observation.Matches))
 		}
 		ladder := p.spec.Targets[step.Target].Ladder()
-		index, fallback := event.Observation.StrategyIndex, event.Observation.Fallback
-		if index < 0 || (index >= len(ladder)) != (fallback != nil) {
+		at, fallback := event.Observation.StrategyIndex, event.Observation.Fallback
+		if at < 0 || (event.Observation.LadderRung == nil && at >= len(ladder)) {
 			return previous, nil, errors.New("strategy_index out of range")
+		}
+		if event.Observation.LadderRung != nil {
+			if at = *event.Observation.LadderRung; at < 0 {
+				return previous, nil, errors.New("ladder_rung out of range")
+			}
+		}
+		if (at >= len(ladder)) != (fallback != nil) {
+			return previous, nil, errors.New("a rung outside the compiled ladder comes with its fallback selector, and no other does")
 		}
 		s.Observation = event.Observation
 		var rung Selector
 		if fallback == nil {
-			rung = ladder[index]
+			rung = ladder[at]
 		} else if err := fallback.ValidateFallback(step); err != nil {
 			return previous, nil, err
 		} else {
@@ -695,19 +743,20 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if !step.IsScript() || s.Phase != Observing || event.ActionID != s.ActionID(p) || event.Observation.ID == "" {
 			return previous, nil, errors.New("script check does not match pending script step")
 		}
+		if event.Delivery != "allow" && event.Delivery != "needs_approval" {
+			return previous, nil, fmt.Errorf("unsupported script check disposition %q", event.Delivery)
+		}
 		s.Observation = event.Observation
-		switch event.Delivery {
-		case "needs_approval":
+		// The host's gate can ask for an approval a read would not need. It
+		// cannot waive the one a change always needs.
+		if event.Delivery == "needs_approval" || step.Effect != "read" {
 			s.Phase = AwaitingApproval
 			s.settle("", event.Reason)
 			return s, []Command{command("request_approval")}, nil
-		case "allow":
-			s.DispatchSeq++
-			s.Phase = Acting
-			return s, []Command{command("run_script")}, nil
-		default:
-			return previous, nil, fmt.Errorf("unsupported script check disposition %q", event.Delivery)
 		}
+		s.DispatchSeq++
+		s.Phase = Acting
+		return s, []Command{command("run_script")}, nil
 	case "script_denied":
 		if !step.IsScript() || (s.Phase != Observing && s.Phase != Acting) || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("script denial does not match pending script step")
@@ -725,17 +774,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if !step.IsScript() || s.Phase != Acting || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("script completion does not match in-flight script step")
 		}
-		if step.Output != "" {
-			val := event.Observation.Value
-			if val.Type == "" {
-				val = Value{Type: "string"}
-			}
-			if val.Type != "string" || val.Validate() != nil {
-				return fail(s, FailureScriptFailed, "script output is not a valid string value")
-			}
-			s.Outputs[step.Output] = val
-		}
-		return advance(p, s, step.Next, "")
+		return completeOffDesktop(p, s, step, event.Observation.Value, FailureScriptFailed)
 	case "script_failed":
 		if !step.IsScript() || s.Phase != Acting || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("script failure does not match in-flight script step")
@@ -749,11 +788,12 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 			reason = "script execution failed"
 		}
 		if event.Delivery == "unknown" {
+			// The host does not vouch for the step's read label.
 			s.Phase = Unknown
 			s.settle(cause, reason)
 			return s, nil, nil
 		}
-		return fail(s, cause, reason)
+		return failOffDesktop(s, step, event.Delivery == "not_sent", cause, reason)
 	case "deny":
 		if s.Phase != AwaitingApproval || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("denial does not match pending action")
@@ -765,21 +805,24 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		if s.Phase != Acting || event.ActionID != s.ActionID(p) {
 			return previous, nil, errors.New("receipt does not match in-flight action")
 		}
-		if IsOffDesktopStepKind(step.Kind) {
+		if !observedStep(step) {
 			switch event.Delivery {
-			case "sent", "dry_run":
+			case "sent":
+				if step.IsScript() {
+					return previous, nil, errors.New("a script step completes with script_completed")
+				}
+				return completeOffDesktop(p, s, step, event.Observation.Value, FailureCheckpoint)
+			case "dry_run":
+				// The step was judged and not run, so the plan goes on, unless a
+				// later step or the result was promised a value nothing produced.
 				if step.Output != "" {
-					if event.Observation.Value.Type != step.OutputType || event.Observation.Value.Validate() != nil {
-						return fail(s, FailureCheckpoint, "off-desktop output has wrong type")
-					}
-					if step.OutputType == "money" && event.Observation.Value.Currency != step.Currency {
-						return fail(s, FailureCheckpoint, "off-desktop currency differs")
-					}
-					s.Outputs[step.Output] = event.Observation.Value
+					return failOffDesktop(s, step, true, knownFailure(event.FailureCode), "step was planned and not run, so output "+step.Output+" has no value")
 				}
 				return advance(p, s, step.Next, "")
 			case "not_sent":
-				return fail(s, knownFailure(event.FailureCode), "off-desktop step failed: "+event.Reason)
+				return failOffDesktop(s, step, true, knownFailure(event.FailureCode), "off-desktop step not dispatched: "+event.Reason)
+			case "failed":
+				return failOffDesktop(s, step, false, knownFailure(event.FailureCode), "off-desktop step failed: "+event.Reason)
 			case "unknown":
 				s.Phase = Unknown
 				s.settle("", event.Reason)
@@ -886,7 +929,7 @@ func reduce(p *Program, previous State, event Event, inputs map[string]Value) (S
 		s.settle("", event.Reason)
 		return s, nil, nil
 	case "error":
-		if s.Phase == Acting || s.Phase == PostAction || event.Delivery == "unknown" {
+		if ((s.Phase == Acting || s.Phase == PostAction) && !notSent) || event.Delivery == "unknown" {
 			s.Phase = Unknown
 			s.settle("", event.Reason)
 			return s, nil, nil
@@ -905,6 +948,43 @@ func fail(s State, cause FailureCode, reason string) (State, []Command, error) {
 	s.Phase = Failed
 	s.settle(cause, reason)
 	return s, nil, nil
+}
+
+// observedStep reports whether step is decided on what is on the screen.
+func observedStep(step Step) bool {
+	return !IsOffDesktopStepKind(step.Kind) && !step.IsScript()
+}
+
+// completeOffDesktop takes the result of an http_request, exec_script or script
+// step that ran, and moves on.
+func completeOffDesktop(p *Program, s State, step Step, value Value, cause FailureCode) (State, []Command, error) {
+	if step.Output != "" {
+		typ := outputType(step)
+		if step.IsScript() && value.Type == "" {
+			value = Value{Type: typ}
+		}
+		if value.Type != typ || value.Validate() != nil {
+			return failOffDesktop(s, step, false, cause, "step output is not a valid "+typ+" value")
+		}
+		if typ == "money" && value.Currency != step.Currency {
+			return failOffDesktop(s, step, false, cause, "step output currency differs")
+		}
+		s.Outputs[step.Output] = value
+	}
+	return advance(p, s, step.Next, "")
+}
+
+// failOffDesktop ends a run whose off-desktop or script step did not succeed.
+// Failed tells a caller that nothing happened and another way may be tried. A
+// change that was dispatched may have happened whatever it answered, so it ends
+// as an unknown outcome, which a person has to reconcile.
+func failOffDesktop(s State, step Step, notDispatched bool, cause FailureCode, reason string) (State, []Command, error) {
+	if step.MayChange() && !notDispatched {
+		s.Phase = Unknown
+		s.settle(cause, reason)
+		return s, nil, nil
+	}
+	return fail(s, cause, reason)
 }
 
 func consultRecovery(p *Program, s State, step Step, obs Observation, inputs map[string]Value) (State, []Command, bool, error) {
@@ -1179,7 +1259,7 @@ func enterStep(p *Program, s State, step Step, observed string) (State, []Comman
 		return s, []Command{{Kind: "check_script", ActionID: s.ActionID(p), Step: step.Clone(), Epoch: s.Epoch}}, nil
 	}
 	if IsOffDesktopStepKind(step.Kind) {
-		if step.Effect == "change" {
+		if step.MayChange() {
 			s.Phase = AwaitingApproval
 			s.Observation = Observation{ID: s.ActionID(p) + ":preflight", Complete: true}
 			return s, []Command{{Kind: "request_approval", ActionID: s.ActionID(p), Step: step.Clone(), ObservationID: s.Observation.ID, Epoch: s.Epoch}}, nil
@@ -1199,7 +1279,16 @@ func enterStep(p *Program, s State, step Step, observed string) (State, []Comman
 
 // Replay reconstructs recorded transitions. It has no executor to dispatch the
 // resulting commands, even when the original journal includes native actions.
+// p may be the whole artifact, compiled from its bytes, for a run of one tier:
+// the state names the tier.
 func Replay(p *Program, initial State, events []Event, inputs map[string]Value) (State, error) {
+	if p != nil && p.tier == "" && initial.Tier != "" {
+		tiered, err := p.SelectTier(initial.Tier)
+		if err != nil {
+			return initial, err
+		}
+		p = tiered
+	}
 	s, err := replayStrict(p, initial, events, inputs)
 	if err != nil && isLegacyTrace(initial, events) {
 		if legacyState, legacyErr := replayLegacy(p, initial, events, inputs); legacyErr == nil {

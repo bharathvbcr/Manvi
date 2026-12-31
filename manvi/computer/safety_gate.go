@@ -3,6 +3,7 @@ package computer
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/bharathvbcr/Manvi/manvi/workflow"
@@ -45,11 +46,15 @@ type SafetyGateConfig struct {
 	DenyRiskThreshold int
 	// AlwaysConfirmFloor forces every script step through confirmation when true.
 	AlwaysConfirmFloor bool
+	// ReadOnlyCommands is ScriptPolicyConfig.ReadOnlyCommands.
+	ReadOnlyCommands []string
 }
 
 // SafetyGate evaluates a script step across four ordered stages:
 //  1. Hard injection / credential / destructive deny rules (fail closed).
-//  2. Always-confirm rules for state-mutating or sensitive operations.
+//  2. Always-confirm rules: every AppleScript and browser script, and every
+//     command that neither this gate nor the host knows to be read-only. The
+//     artifact's own effect label can add a confirmation and never waive one.
 //  3. Contextual risk scoring across step kind, effect, chaining, and flags.
 //  4. Confirmation floor enforcing unattended_change=false and policy floors.
 //
@@ -151,10 +156,30 @@ func (g *SafetyGate) Evaluate(step workflow.Step, binary string, commandLine str
 	}
 }
 
+// appleScriptEscapes are the ways out of a script into a program, or into code
+// that is not in the step. They are matched in the text with its white space made
+// single and again with none, which is how JavaScript spells them.
+//
+// This is a list of names and not a sandbox: it stops a script that asks for one
+// plainly. What a script may touch is bounded by osascript being on
+// allowed_binaries at all and by the person who is asked before each one runs.
+var appleScriptEscapes = []string{
+	"do shell script", "doshellscript",
+	"do script", "doscript",
+	"run script", "runscript", "load script", "loadscript",
+	"use framework", "objc.import", "nstask", "nsapplescript", "osascript",
+}
+
+// appleScriptWords is lower with each run of white space made one space, and a
+// line continuation counted as white space.
+func appleScriptWords(lower string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(lower, "\u00ac", " ")), " ")
+}
+
 func stage1HardDeny(step workflow.Step, binary, commandLine string) (string, string, bool) {
 	payload := commandLine
 	if step.Kind == "run_applescript" || step.Kind == "run_browser_script" {
-		payload = step.Script
+		payload = step.ScriptText
 	}
 	if strings.ContainsRune(payload, 0) {
 		return "safety.hard.nul_byte", "script payload contains NUL byte", true
@@ -168,6 +193,20 @@ func stage1HardDeny(step workflow.Step, binary, commandLine string) (string, str
 		if deny, denied := denyInjection(commandLine); denied {
 			return deny.rule, deny.reason, true
 		}
+		lower := strings.ToLower(commandLine)
+		if strings.Contains(lower, "osascript") {
+			return "safety.hard.osascript_command", "osascript runs through run_applescript, whose rules read the script", true
+		}
+		// denyInjection reads credential files as whole path elements. This reads
+		// them anywhere in the text.
+		for _, secretPat := range []string{
+			".env", "/.ssh/", "id_rsa", "id_ed25519", "authorized_keys",
+			"/etc/shadow", "/etc/sudoers", ".aws/credentials", ".netrc",
+		} {
+			if strings.Contains(lower, secretPat) {
+				return "safety.hard.credential_path", fmt.Sprintf("command references protected credential path %q", secretPat), true
+			}
+		}
 		baseBin := filepath.Base(binary)
 		switch baseBin {
 		case "sudo", "su", "doas", "eval":
@@ -175,16 +214,25 @@ func stage1HardDeny(step workflow.Step, binary, commandLine string) (string, str
 		}
 
 	case "run_applescript":
-		lower := strings.ToLower(step.Script)
-		if strings.Contains(lower, "do shell script") {
-			return "safety.hard.applescript_shell_escape", "AppleScript 'do shell script' shell escape is forbidden; use run_command instead", true
+		if strings.ContainsAny(step.ScriptText, "\u00ab\u00bb") {
+			// «event sysoexec» is "do shell script" by its code. Any command can be
+			// spelled so, and the names below would not see it.
+			return "safety.hard.applescript_raw_code", "AppleScript raw codes («...») are forbidden; use the command's name", true
+		}
+		lower := strings.ToLower(step.ScriptText)
+		for _, form := range []string{appleScriptWords(lower), strings.Join(strings.Fields(lower), "")} {
+			for _, escape := range appleScriptEscapes {
+				if strings.Contains(form, escape) {
+					return "safety.hard.applescript_shell_escape", fmt.Sprintf("AppleScript %q can run a program or code this gate did not read; use run_command instead", escape), true
+				}
+			}
 		}
 		if strings.Contains(lower, "find-generic-password") || strings.Contains(lower, "find-internet-password") {
 			return "safety.hard.keychain_access", "keychain secret extraction via AppleScript is forbidden", true
 		}
 
 	case "run_browser_script":
-		if rule, reason, denied := denyBrowserScript(step.Script); denied {
+		if rule, reason, denied := denyBrowserScript(step.ScriptText); denied {
 			return rule, reason, true
 		}
 	}
@@ -211,22 +259,53 @@ func (g *SafetyGate) stage2AlwaysConfirm(step workflow.Step, binary, commandLine
 				return "safety.confirm.mutating_command", fmt.Sprintf("command pattern %q requires explicit human confirmation", strings.TrimSpace(pat)), true
 			}
 		}
+		if !readOnlyCommand(commandLine) && !argvPatternAllowed(commandLine, g.cfg.ReadOnlyCommands) {
+			return "safety.confirm.not_known_read_only", fmt.Sprintf("binary %q is not known to only read, so this command requires explicit human confirmation", baseBin), true
+		}
 	case "run_applescript":
-		lower := strings.ToLower(step.Script)
+		if scriptLanguage(step) != "applescript" {
+			// JavaScript can spell any name at run time, so a list of names to
+			// refuse says little about what one of these does.
+			return "safety.confirm.jxa", "JavaScript for Automation requires explicit human confirmation", true
+		}
+		lower := appleScriptWords(strings.ToLower(step.ScriptText))
 		for _, pat := range []string{"keystroke", "click ", "set value", "delete ", "quit"} {
 			if strings.Contains(lower, pat) {
 				return "safety.confirm.applescript_mutation", fmt.Sprintf("AppleScript action %q requires explicit human confirmation", strings.TrimSpace(pat)), true
 			}
 		}
+		return "safety.confirm.applescript", "AppleScript requires explicit human confirmation: nothing here can tell that it only reads", true
 	case "run_browser_script":
-		lower := strings.ToLower(step.Script)
+		lower := strings.ToLower(step.ScriptText)
 		for _, pat := range []string{".submit(", "localstorage.setitem", "sessionstorage.setitem", "location.href", "method: 'post'", "method: \"post\"", "method: 'delete'", "method: \"delete\""} {
 			if strings.Contains(lower, pat) {
 				return "safety.confirm.browser_mutation", fmt.Sprintf("browser script mutation %q requires explicit human confirmation", pat), true
 			}
 		}
+		return "safety.confirm.browser_script", "a browser script requires explicit human confirmation: nothing here can tell that it only reads", true
 	}
 	return "", "", false
+}
+
+// readOnlyPrograms write nothing and start no other program, whatever their
+// arguments. Programs that do either under some option (find, sort, git, curl,
+// date, env with a command) are not here; a host lists the uses it has reviewed in
+// ScriptPolicyConfig.ReadOnlyCommands.
+var readOnlyPrograms = []string{
+	"basename", "cat", "cksum", "cmp", "cut", "dirname", "echo", "expr", "false", "grep", "head", "id",
+	"ls", "printenv", "printf", "pwd", "readlink", "realpath", "sha256sum", "shasum", "sleep", "stat",
+	"tail", "test", "tr", "true", "uname", "wc", "whoami",
+}
+
+// readOnlyCommand reports whether line, one shellLine spelled, is a bare name on
+// readOnlyPrograms, or env or date with no arguments. A full path names one file
+// and says nothing about what is in it.
+func readOnlyCommand(line string) bool {
+	name, _, args := strings.Cut(strings.TrimSpace(line), " ")
+	if !args && (name == "env" || name == "date") {
+		return true
+	}
+	return slices.Contains(readOnlyPrograms, name)
 }
 
 func stage3RiskScore(step workflow.Step, binary, commandLine string) (int, []string) {
@@ -258,14 +337,14 @@ func stage3RiskScore(step workflow.Step, binary, commandLine string) (int, []str
 	case "run_applescript":
 		score += 15
 		factors = append(factors, "applescript_host_bridge")
-		if len(step.Script) > 2048 {
+		if len(step.ScriptText) > 2048 {
 			score += 15
 			factors = append(factors, "large_script")
 		}
 	case "run_browser_script":
 		score += 15
 		factors = append(factors, "browser_script_injection")
-		if len(step.Script) > 2048 {
+		if len(step.ScriptText) > 2048 {
 			score += 15
 			factors = append(factors, "large_script")
 		}

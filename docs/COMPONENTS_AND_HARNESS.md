@@ -75,7 +75,7 @@ that needed MANVI to run would stop being a building block.
 | **Ships** | Standalone binaries and crates, one contract each | One self-contained Go binary (macOS/Linux releases link Gusset via cgo, static via musl on Linux; Windows builds `CGO_ENABLED=0` without Gusset), plus `manvi serve` | Desktop app that vendors selected crates and runs `manvi serve` |
 | **Owns** | Code intelligence, task/lease state, verification, search — and the planning council as it lands | Turn loop, provider seam, policy ladder, grants, session log, TUI, tool suite | Git UI, ledger, worktrees, and the surfaces that present Manvi/DevCouncil results |
 | **Consumed by** | MANVI, Waylode, and anything else that speaks JSON on stdio or links a crate | IDEs, editors, host applications, CI | Operators of the desktop app |
-| **Depends on** | Nothing in MANVI | DevCouncil's pure-Go `backend/go_orchestrator` module (`policy`, `gate`, `grants`, `flags`, `fnmatch`, `repomap`, `dc/*` clients), the Gusset umbrella archive (on macOS/Linux releases for `manvi gusset-check`), and every Rust DevCouncil component over the JSON/stdio process boundary | Selected modules only — not the whole suite |
+| **Depends on** | Nothing in MANVI | DevCouncil's pure-Go `backend/go_orchestrator` module (`policy`, `gate`, `grants`, `flags`, `fnmatch`, `repomap`, `dc/*` clients), the Gusset umbrella archive (on macOS/Linux releases, for the `manvi serve` host policy gates and `manvi gusset-check`), and every Rust DevCouncil component over the JSON/stdio process boundary | Selected modules only — not the whole suite |
 
 That one-way dependency is what keeps the components reusable: a component that
 had to be told about the harness would be a harness feature wearing a
@@ -99,8 +99,8 @@ make a component consumable by an agent that is not MANVI.
    (`github.com/bharathvbcr/DevCouncil/backend/go_orchestrator` — `policy`,
    `gate`, `grants`, `flags`, `repomap`, and the typed `dc/*` IPC clients) and
    links the Gusset umbrella archive on macOS/Linux (statically on Linux) for
-   `manvi gusset-check` and `manvi serve`'s host policy gates, while matching
-   patterns for every other gate in Go's `fnmatch` and reaching every
+   the `manvi serve` host policy gates and `manvi gusset-check`, while reaching
+   every
    Rust DevCouncil component (`devmap`, `dcstore`, `dcverify`, `dcgrep`) strictly
    as JSON on stdio — one call per process, or a warm `serve`/`mcp` session
    answering many over one. MANVI never links Rust DevCouncil crates directly;
@@ -131,7 +131,7 @@ consumer be written once against the contract instead of against a build.
 MANVI's reason to exist is that a set of good components is not a thing you can
 run. Somebody has to drive a turn, decide whether a write is allowed, keep the
 model's view of history honest, and hand results back. That is the harness, and
-because it is a self-contained Go binary (macOS and Linux release binaries link the Gusset umbrella archive via cgo for `manvi gusset-check`, statically via musl on Linux; only the Windows release binary and the `verify.sh` pure-Go check build with `CGO_ENABLED=0`, where Go's `fnmatch` runs all policy pattern matching) whose only external
+because it is a self-contained Go binary (macOS and Linux release binaries link the Gusset umbrella archive via cgo for the `manvi serve` host policy gates and `manvi gusset-check`, statically via musl on Linux; the Windows release binary and the `verify.sh` pure-Go check build with `CGO_ENABLED=0` and ask Go's `fnmatch` instead) whose only external
 contract is `fork`/`exec` plus line-delimited JSON, it embeds into other
 applications without dragging an interpreter, a shared library, or a package
 manager behind it.
@@ -352,8 +352,10 @@ weekly and does no heavy lifting belongs in Go even when Rust would work.
 
 **Constraint on the Go side: one archive.** Shipped macOS and Linux release builds link
 exactly one Rust staticlib via cgo, the Gusset umbrella archive, for the
-`manvi gusset-check` boundary self-test and the host policy gates of
-`manvi serve` (every other gate matches patterns with Go's `fnmatch`). Linux releases stay a single static binary by
+`manvi serve` host policy gates and the `manvi gusset-check` self-test. A gate
+denies when the engine cannot answer; it does not try Go's `fnmatch` in its
+place. The command-line gate, Windows and `CGO_ENABLED=0` builds ask Go's
+`fnmatch` throughout. Linux releases stay a single static binary by
 linking against musl; the Windows release binary builds with `CGO_ENABLED=0` and
 no Gusset archive (see [`RELEASING.md`](RELEASING.md)). Cross-compilation is
 gone for cgo targets, so each target builds on its own runner. The Go module

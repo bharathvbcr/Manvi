@@ -880,7 +880,7 @@ mod tests {
             ..WorkerRequest::default()
         };
         let mut tree = read(20);
-        tree.nodes[3].password = true;
+        tree.nodes[3].secure = true;
         tree.nodes[3].bounds = Some(Bounds {
             x: 10.0,
             y: 5.0,

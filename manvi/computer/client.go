@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -265,14 +264,6 @@ type NodeHandle struct {
 	Key       string   `json:"key,omitempty"`
 }
 
-// OSPath is a copy of the accessibility path, or nil for another kind of handle.
-func (h NodeHandle) OSPath() []uint32 {
-	if h.Kind != NodeHandleOSPath {
-		return nil
-	}
-	return append([]uint32(nil), h.Path...)
-}
-
 func OSPathHandle(path ...uint32) NodeHandle {
 	return NodeHandle{Kind: NodeHandleOSPath, Path: append([]uint32(nil), path...)}
 }
@@ -283,6 +274,15 @@ func DOMBackendIDHandle(backendID uint64) NodeHandle {
 
 func ScriptKeyHandle(key string) NodeHandle {
 	return NodeHandle{Kind: NodeHandleScriptKey, Key: key}
+}
+
+// osPath returns a copy of the accessibility tree path, or nil for a handle that
+// is not one.
+func (h NodeHandle) osPath() []uint32 {
+	if h.Kind != NodeHandleOSPath {
+		return nil
+	}
+	return append([]uint32(nil), h.Path...)
 }
 
 func (h NodeHandle) Clone() NodeHandle {
@@ -323,14 +323,33 @@ type Node struct {
 	Editable   bool       `json:"editable"`
 	Actions    []string   `json:"actions"`
 	Handle     NodeHandle `json:"handle"`
-	// Source is "ocr_text" for text recognized in the pixels of a window whose
-	// accessibility tree says little, and empty for an accessibility element.
-	Source string `json:"source,omitempty"`
-	// Password marks what the platform calls a password field.
-	Password bool `json:"password,omitempty"`
 	// ToggleState is "on", "off" or "mixed" for a control that has such a state.
 	ToggleState *string `json:"toggle_state,omitempty"`
 	Focused     bool    `json:"focused,omitempty"`
+	// Secure marks what the platform calls a password field.
+	Secure bool `json:"secure,omitempty"`
+	// Source is "ocr_text" for text recognized in the pixels of a window whose
+	// accessibility tree says little, and empty for an accessibility element.
+	Source string `json:"source,omitempty"`
+}
+
+// UnmarshalJSON also reads what other brokers call the same things: "password"
+// for secure, and "native_path" for the handle of an accessibility element.
+func (n *Node) UnmarshalJSON(raw []byte) error {
+	type plain Node
+	in := struct {
+		*plain
+		Password   bool      `json:"password"`
+		NativePath *[]uint32 `json:"native_path"`
+	}{plain: (*plain)(n)}
+	if err := json.Unmarshal(raw, &in); err != nil {
+		return err
+	}
+	n.Secure = n.Secure || in.Password
+	if n.Handle.Kind == "" && in.NativePath != nil {
+		n.Handle = OSPathHandle(*in.NativePath...)
+	}
+	return nil
 }
 
 // ObservationMode selects how the native broker captures the attached window.
@@ -471,19 +490,16 @@ type ScriptExecutionResult struct {
 }
 
 type Session struct {
-	ID          string  `json:"session_id"`
-	RunID       string  `json:"run_id"`
-	Epoch       uint64  `json:"epoch"`
-	Surface     Surface `json:"surface,omitzero"`
-	Window      Window  `json:"window,omitzero"`
-	ScreenDelta bool    `json:"-"`
-	// Mode is what the broker enforces for this session.
+	ID      string  `json:"session_id"`
+	RunID   string  `json:"run_id"`
+	Epoch   uint64  `json:"epoch"`
+	Surface Surface `json:"surface,omitzero"`
+	Window  Window  `json:"window,omitzero"`
+	// ScreenDelta records that this broker negotiated screen.delta at attach.
+	ScreenDelta bool `json:"-"`
+	// Mode is the execution mode the broker enforces for this session. Empty on
+	// a hand-built session means the mode was never confirmed by a broker.
 	Mode SessionMode `json:"mode,omitempty"`
-}
-
-// HasCapability reports whether the broker negotiated capability cap for s.
-func (s Session) HasCapability(cap string) bool {
-	return cap == CapabilityScreenDelta && s.ScreenDelta
 }
 
 // EffectiveSurface returns the session's tagged Surface, synthesizing an
@@ -496,6 +512,11 @@ func (s Session) EffectiveSurface() Surface {
 		return OSWindowSurface(s.Window)
 	}
 	return Surface{}
+}
+
+// HasCapability reports whether the broker negotiated capability cap for s.
+func (s Session) HasCapability(cap string) bool {
+	return cap == CapabilityScreenDelta && s.ScreenDelta
 }
 
 type Action struct {
@@ -903,10 +924,11 @@ func (c *Client) cancelReadOnly(ctx context.Context, targetID string, session *S
 //	probe, observe, resolve, resolve_target  read the desktop or the broker's state;
 //	                                         cancelling them sends a bounded cancel
 //	                                         request so orphaned helpers stop immediately.
+//	overlay                                  draws or clears a click-through guide layer;
+//	                                         a late one posts no input.
 //	pause                                    fences actions; a late pause leaves later
 //	                                         actions refused on a stale epoch, never performed.
 //	detach                                   ends the session; a late detach performs no input.
-//	overlay                                  draws a highlight that takes no input.
 //
 // Retired on cancel: act and human_act (input), approve (grants authority to
 // act), attach (it may focus the window, and an uncertain attachment must not be
@@ -1016,8 +1038,9 @@ func (c *Client) AttachWithMode(ctx context.Context, runID string, pid uint32, r
 	return c.attach(ctx, runID, pid, readOnly, mode, focus, nil)
 }
 
-// AttachGuide attaches in ModeGuide, in which the broker refuses every operation
-// that acts, approves or focuses, and draws overlays.
+// AttachGuide attaches in strict non-mutating guide mode without stealing focus.
+// The broker refuses all mutating operations (act, human_act, approve, focus)
+// on a guide session and permits only observation and visual overlays.
 func (c *Client) AttachGuide(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, error) {
 	return c.attach(ctx, runID, pid, readOnly, ModeGuide, false, nil)
 }
@@ -1036,30 +1059,33 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 	if readOnly == nil {
 		readOnly = []Selector{}
 	}
-	// Drive is not named: a broker from before modes existed refuses the field.
-	wireMode := normalized
-	if normalized == ModeDrive {
-		wireMode = ""
+	// Drive is every broker's default, so it is left off the wire. Any other mode
+	// is always sent: a broker that predates modes rejects the unknown field, and
+	// that refusal is returned rather than retried as a drive session.
+	var wireMode SessionMode
+	if normalized != ModeDrive {
+		wireMode = normalized
 	}
 	payload, err := json.Marshal(struct {
 		PID          uint32           `json:"pid"`
 		ReadOnly     []Selector       `json:"read_only_targets"`
 		Focus        bool             `json:"focus"`
-		Capabilities []string         `json:"capabilities,omitempty"`
 		Mode         SessionMode      `json:"mode,omitempty"`
+		Capabilities []string         `json:"capabilities,omitempty"`
 		Sandbox      *SandboxManifest `json:"sandbox,omitempty"`
-	}{pid, readOnly, focus, []string{CapabilityScreenDelta}, wireMode, sandbox})
+	}{pid, readOnly, focus, wireMode, []string{CapabilityScreenDelta}, sandbox})
 	if err != nil {
 		return Session{}, err
 	}
 	s := Session{RunID: runID}
 	raw, err := c.Call(ctx, "attach", &s, payload)
-	if err != nil && normalized == ModeDrive && sandbox == nil && isUnknownCapabilitiesField(err) {
+	if err != nil && sandbox == nil && isUnknownCapabilitiesField(err) {
 		legacyPayload, merr := json.Marshal(struct {
-			PID      uint32     `json:"pid"`
-			ReadOnly []Selector `json:"read_only_targets"`
-			Focus    bool       `json:"focus"`
-		}{pid, readOnly, focus})
+			PID      uint32      `json:"pid"`
+			ReadOnly []Selector  `json:"read_only_targets"`
+			Focus    bool        `json:"focus"`
+			Mode     SessionMode `json:"mode,omitempty"`
+		}{pid, readOnly, focus, wireMode})
 		if merr != nil {
 			return Session{}, merr
 		}
@@ -1084,24 +1110,25 @@ func (c *Client) attach(ctx context.Context, runID string, pid uint32, readOnly 
 	s.Surface = reply.Surface
 	s.Window = reply.Window
 	s.RunID = runID
+	if s.Surface.Kind == "" && (s.Window.PID != 0 || s.Window.ID != 0) {
+		s.Surface = OSWindowSurface(s.Window)
+	}
+	if w, ok := s.Surface.OSWindow(); ok && s.Window.PID == 0 {
+		s.Window = w
+	}
 	for _, capName := range reply.Capabilities {
 		if capName == CapabilityScreenDelta {
 			s.ScreenDelta = true
 			break
 		}
 	}
-	if s.Surface.Kind == "" && (s.Window.PID != 0 || s.Window.ID != 0) {
-		s.Surface = OSWindowSurface(s.Window)
-	}
-	if w, ok := s.Surface.OSWindow(); ok {
-		s.Window = w
+	// A reply that names no mode comes from a drive session, which would perform
+	// what this one asked only to rehearse or point at.
+	if s.Mode, err = NormalizeSessionMode(reply.Mode); err != nil || s.Mode != normalized {
+		return s, fmt.Errorf("broker attached in %q mode, want %q", reply.Mode, normalized)
 	}
 	if s.ID == "" || s.Epoch == 0 || s.Window.PID != pid {
 		return s, errors.New("invalid native attachment identity")
-	}
-	if s.Mode, err = NormalizeSessionMode(reply.Mode); err != nil || s.Mode != normalized {
-		// It would perform what this session asked only to rehearse or point at.
-		return s, fmt.Errorf("broker attached in %q mode instead of %q", reply.Mode, normalized)
 	}
 	return s, nil
 }
@@ -1127,10 +1154,10 @@ func (c *Client) Focus(ctx context.Context, s Session) (Session, error) {
 	if reply.Epoch != s.Epoch || !replySurface.ValidIdentity() || !expected.SameIdentity(replySurface) {
 		return s, errors.New("focus changed attached session identity")
 	}
+	c.resetDeltaBaseline(s.ID)
 	if expected.Kind == SurfaceOSWindow && replySurface.ProcessIdentity != expected.ProcessIdentity {
 		return s, errors.New("focus changed attached session identity")
 	}
-	c.resetDeltaBaseline(s.ID)
 	s.Surface = replySurface
 	if w, ok := replySurface.OSWindow(); ok {
 		s.Window = w
@@ -1173,6 +1200,9 @@ func (c *Client) ObserveMode(ctx context.Context, s Session, mode ObservationMod
 	if err := json.Unmarshal(raw, &o); err != nil {
 		return o, err
 	}
+	if err := adoptLegacyWindow(raw, &o); err != nil {
+		return Observation{}, err
+	}
 	expected := s.EffectiveSurface()
 	if o.ID == "" || o.Epoch != s.Epoch || !o.Surface.ValidIdentity() || !expected.SameIdentity(o.Surface) {
 		return o, errors.New("native observation scope changed")
@@ -1192,6 +1222,25 @@ func (c *Client) ObserveMode(ctx context.Context, s Session, mode ObservationMod
 	}
 	return o, nil
 }
+
+// adoptLegacyWindow fills in the tagged surface of an observation from a broker
+// that predates it and sends the window as `window`.
+func adoptLegacyWindow(raw json.RawMessage, o *Observation) error {
+	if o.Surface.Kind != "" {
+		return nil
+	}
+	var legacy struct {
+		Window Window `json:"window"`
+	}
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return err
+	}
+	if legacy.Window.PID != 0 {
+		o.Surface = OSWindowSurface(legacy.Window)
+	}
+	return nil
+}
+
 func (c *Client) Resolve(ctx context.Context, s Session, observationID string, selector Selector) (Node, error) {
 	var reply struct {
 		TargetID string `json:"target_id"`
@@ -1240,8 +1289,7 @@ func (c *Client) dispatch(ctx context.Context, op string, s Session, a Action, m
 func (c *Client) withHint(a Action, send func(Action) error) error {
 	a.Sensitive = a.Sensitive && !c.legacyActionWire.Load()
 	err := send(a)
-	var refused *BrokerError
-	if a.Sensitive && errors.As(err, &refused) && refused.Delivery == "not_sent" && refused.Code == "invalid_request" && strings.Contains(refused.Message, "`sensitive`") {
+	if a.Sensitive && isUnknownField(err, "sensitive") {
 		c.legacyActionWire.Store(true)
 		a.Sensitive = false
 		return send(a)
@@ -1366,7 +1414,9 @@ func (c *Client) HumanAct(ctx context.Context, s Session, a Action) (Receipt, er
 }
 
 // ShowOverlay sends a non-mutating visual guide overlay command (highlight,
-// pointer, callout, or clear) to the native broker. Overlays are strictly
+// pointer, callout, or clear) to the native broker, which accepts it only on a
+// ModeGuide session. At most one overlay is on screen: each one replaces the
+// last. Overlays are strictly
 // click-through and never steal focus or mutate OS input state.
 func (c *Client) ShowOverlay(ctx context.Context, s Session, cmd OverlayCommand) (OverlayReceipt, error) {
 	if err := cmd.Validate(); err != nil {

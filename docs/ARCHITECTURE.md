@@ -12,7 +12,7 @@ DevCouncil owns the components. Four are already Rust and ship as standalone bin
 
 MANVI is the harness that wraps them into a working coding agent: it drives the turn loop, the provider seam, the policy ladder, the session log and the terminal, and it reaches every component across that one boundary. It is not a rewrite of DevCouncil and does not replace it; it is what turns a set of components into something an operator or another application can run. Waylode uses that wrap for policy, workbench, and agent hosting, and selected DevCouncil crates for code intelligence.
 
-**That makes MANVI embeddable.** Because the harness is a single Go binary (static on Linux) whose only external contract is `fork`/`exec` plus line-delimited JSON, it drops into other applications without dragging an interpreter, a shared library, or a package manager behind it. macOS and Linux release builds link exactly one Rust archive, the Gusset umbrella archive (for `manvi gusset-check` and the host policy gates of `manvi serve`; Go's `fnmatch` runs every other policy pattern decision); no DevCouncil component is ever linked. `manvi serve` exposes the whole harness — policy enforcement, capability discovery, token budgeting, completion settling — over NDJSON on stdio, which is what an IDE, an editor extension, or a host process integrates against. See [`SERVE_HOST_PLANE.md`](SERVE_HOST_PLANE.md).
+**That makes MANVI embeddable.** Because the harness is a single Go binary (static on Linux) whose only external contract is `fork`/`exec` plus line-delimited JSON, it drops into other applications without dragging an interpreter, a shared library, or a package manager behind it. macOS and Linux release builds link exactly one Rust archive, the Gusset umbrella archive (for the `manvi serve` host policy gates and `manvi gusset-check`); no DevCouncil component is ever linked. `manvi serve` exposes the whole harness — policy enforcement, capability discovery, token budgeting, completion settling — over NDJSON on stdio, which is what an IDE, an editor extension, or a host process integrates against. See [`SERVE_HOST_PLANE.md`](SERVE_HOST_PLANE.md).
 
 The host plane is assembled from immutable per-server modules. Built-in policy,
 local-model, and chat handlers use the same router as optional services; the
@@ -141,7 +141,7 @@ flowchart TB
 
 ### Architectural Axioms
 
-1. **Process Boundary, Not CGO**: Go and Rust communicate strictly over child process boundaries, exchanging JSON objects over `stdin`/`stdout`. Linking components via `cgo` would sacrifice instantaneous cross-compilation, static binary portability, and process isolation. The one exception is the **Gusset umbrella archive**: macOS and Linux release binaries link that single Rust archive for the `manvi gusset-check` boundary self-test (Linux releases stay static against musl), and for the host policy gates of `manvi serve`, while every other gate matches patterns with Go's `fnmatch` (Windows and `CGO_ENABLED=0` builds omit the archive and return `ErrNotLinked` from `gusset-check`). What the axiom fixes is the *process*, not a fork per call: `dcstore` is additionally reachable as a `serve` session that answers many requests over one process, holding one SQLite connection across them, and gives up none of the four.
+1. **Process Boundary, Not CGO**: Go and Rust communicate strictly over child process boundaries, exchanging JSON objects over `stdin`/`stdout`. Linking components via `cgo` would sacrifice instantaneous cross-compilation, static binary portability, and process isolation. The one exception is the **Gusset umbrella archive**: macOS and Linux release binaries link that single Rust archive for the `manvi serve` host policy gates and the `manvi gusset-check` self-test (Linux releases stay static against musl). Windows and `CGO_ENABLED=0` builds omit it, ask Go's `fnmatch` instead, and return `ErrNotLinked` from `gusset-check`. What the axiom fixes is the *process*, not a fork per call: `dcstore` is additionally reachable as a `serve` session that answers many requests over one process, holding one SQLite connection across them, and gives up none of the four.
 2. **Mutual Exclusion in Storage, Not Application Code**: Multi-agent task concurrency is guaranteed by SQLite's partial unique index (`ON task_leases (task_id) WHERE status = 'active'`), not by an in-memory lock in Go.
 3. **Session Log Invariant**: The history provided to LLMs is *always* projected on demand from the append-only session log, never accumulated in volatile local memory.
 4. **Restricted Third-Party Dependencies in Go**: The Go execution plane uses standard library `syscall` termios, pure Unicode width routines and custom damage-diffed terminal painting. The only non-standard-library packages are the allowlisted direct dependencies listed in [section 7](#7-restricted-dependency-design) (`manvi/go.mod`, enforced by `verify.sh`).
@@ -277,7 +277,7 @@ flowchart LR
 
 ## 5. Process Boundary & IPC Protocol
 
-The interface between Go and the DevCouncil components avoids CGO by invoking command-line tools with structured JSON stdio. (The Gusset umbrella archive is the single linked exception on macOS/Linux for `manvi gusset-check`, not a DevCouncil component; where it is linked, the host policy gates of `manvi serve` match patterns with it, and every other gate uses Go's `fnmatch`.)
+The interface between Go and the DevCouncil components avoids CGO by invoking command-line tools with structured JSON stdio. (The Gusset umbrella archive is the single linked exception on macOS/Linux, for the `manvi serve` host policy gates and `manvi gusset-check`; it is not a DevCouncil component.)
 
 ```mermaid
 sequenceDiagram
@@ -356,13 +356,13 @@ the allowlist being edited and reviewed alongside it.
 | `github.com/awnumar/memguard` | `cgo-off + cgo` | Seals credentials at rest (brings `memcall`, `x/crypto`, and `x/sys`) |
 | `github.com/bharathvbcr/DevCouncil/backend/go_orchestrator` | `cgo-off + cgo` | Pinned DevCouncil Go packages (`policy`, `gate`, `grants`, `flags`, `fnmatch`, `dc/*`) |
 | `github.com/bharathvbcr/Manvi/hosttelemetry` | `cgo-off + cgo` | This repository's own host telemetry module (`hosttelemetry/`): memory, swap and load snapshots for admission gating in `manvi/serve` and `manvi/devcouncil` |
-| `github.com/bharathvbcr/gusset` | `cgo-only` | Gusset umbrella archive cgo seam linked on macOS/Linux for `manvi gusset-check` and `manvi serve`'s host policy gates |
+| `github.com/bharathvbcr/gusset` | `cgo-only` | Gusset umbrella archive cgo seam linked on macOS/Linux for the `manvi serve` host policy gates and `manvi gusset-check` |
 | `github.com/quasilyte/go-ruleguard/dsl` | `lint-only` | Lint-only custom ruleguard DSL excluded from every build by the `ruleguard` tag |
 | `golang.org/x/sys` | `cgo-off + cgo` | OS and syscall helpers (also used by `memguard`) |
 | `modernc.org/sqlite` | `cgo-off + cgo` | Pure-Go SQLite WAL engine for indexed session persistence and on-demand event paging (`manvi/session/store_sqlite.go`) |
 | `mvdan.cc/sh/v3` | `cgo-off + cgo` | POSIX/Bash shell AST parser for hard command policy guards (`manvi/serve/policy.go`) |
 
-**Policy matching & Gusset linking:** Go's `fnmatch` (`DevCouncil/backend/go_orchestrator/fnmatch`) decides every policy pattern question, except those of `manvi serve`'s host policy gates in a build that links the Gusset umbrella archive. macOS and Linux release binaries link it, for those gates and for `manvi gusset-check`. An engine that panics, is poisoned or does not answer makes the gate refuse; it never falls back to a permit. Both matchers must agree, which `manvi/serve/gusset_policy_test.go` checks. Windows and `CGO_ENABLED=0` builds omit the archive and return `ErrNotLinked` from `gusset-check`. Everything else in the Go plane uses the standard library.
+**Policy matching & Gusset linking:** macOS and Linux release binaries link the Gusset umbrella archive. In them the `manvi serve` host policy gates ask the engine each pattern question, and deny with `path.engine_unavailable` or `command.engine_unavailable` when it cannot answer. The command-line gate, Windows and `CGO_ENABLED=0` builds ask Go's `fnmatch` (`DevCouncil/backend/go_orchestrator/fnmatch`); builds without the archive return `ErrNotLinked` from `gusset-check`. Tests hold the two matchers to the same answers. Everything else in the Go plane uses the standard library.
 <!-- END GENERATED: architecture-go-dependencies -->
 
 ### Rust Workspace Dependencies (`crates/Cargo.toml`)

@@ -151,7 +151,7 @@ pub fn is_password_manager(app_name: &str, title: &str) -> bool {
 /// Reports whether an accessibility node represents a password field,
 /// including unfocused web password fields (Freefall PR #3608).
 pub fn is_password_node(node: &Node) -> bool {
-    if node.password {
+    if node.secure {
         return true;
     }
     let role = node.role.to_ascii_lowercase();
@@ -366,7 +366,7 @@ pub fn mask_password_fields(
         return Ok(Vec::new());
     }
     let unplaced = |n: &Node| {
-        n.password
+        n.secure
             && n.bounds.is_none_or(|b| {
                 ![b.x, b.y, b.width, b.height]
                     .into_iter()

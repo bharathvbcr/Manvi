@@ -8,6 +8,8 @@ mod ocr;
 mod platform;
 #[cfg(any(target_os = "macos", test))]
 mod policy;
+#[cfg(any(target_os = "macos", test))]
+mod rules;
 #[cfg(target_os = "macos")]
 pub use platform::execute;
 #[cfg(target_os = "macos")]

@@ -44,7 +44,7 @@ type AttachmentReadiness struct {
 // bound. A successful or uncertain attachment is never retried; callers must
 // retire the client on an uncertain error.
 func (c *Client) AttachFocusedReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
-	return c.attachReady(ctx, runID, pid, readOnly, ModeDrive, true, nil)
+	return c.AttachReadyWithMode(ctx, runID, pid, readOnly, ModeDrive)
 }
 
 // AttachFocusedReadyWithSandbox is AttachFocusedReady for a session that may run
@@ -54,9 +54,11 @@ func (c *Client) AttachFocusedReadyWithSandbox(ctx context.Context, runID string
 }
 
 // AttachBackgroundReady waits for the selected application's window to become
-// available for a ModeBackground session, without focusing it.
+// available and attaches a ModeBackground session without focusing it. Dry-run
+// and guide sessions name their own mode through AttachReadyWithMode, because
+// the broker refuses input for them.
 func (c *Client) AttachBackgroundReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
-	return c.attachReady(ctx, runID, pid, readOnly, ModeBackground, false, nil)
+	return c.AttachReadyWithMode(ctx, runID, pid, readOnly, ModeBackground)
 }
 
 // AttachReady waits for the selected application's window to become available
@@ -92,7 +94,7 @@ func (c *Client) attachReady(ctx context.Context, runID string, pid uint32, read
 // AttachGuideReady waits for the selected application's window to become
 // available in strict non-mutating guide mode without stealing window focus.
 func (c *Client) AttachGuideReady(ctx context.Context, runID string, pid uint32, readOnly []Selector) (Session, AttachmentReadiness, error) {
-	return c.attachReady(ctx, runID, pid, readOnly, ModeGuide, false, nil)
+	return c.AttachReadyWithMode(ctx, runID, pid, readOnly, ModeGuide)
 }
 
 // waitForAttachment starts attempts while window is open and runs each one

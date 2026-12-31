@@ -395,7 +395,7 @@ mod tests {
             editable: true,
             actions: vec![],
             handle: crate::NodeHandle::os_path(vec![0]),
-            password: true,
+            secure: true,
             ..Node::default()
         });
         // Host-declared protected region: x=110..160, y=250..270 => pixels: x=20..120, y=100..140
@@ -489,7 +489,7 @@ mod tests {
             editable: true,
             actions: vec![],
             handle: crate::NodeHandle::os_path(vec![0]),
-            password: true,
+            secure: true,
             ..Node::default()
         });
         let err = mask_frame_for_ocr(&window, img.clone(), &nodes, &[]).unwrap_err();

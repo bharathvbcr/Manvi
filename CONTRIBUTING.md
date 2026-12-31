@@ -219,7 +219,8 @@ cached lease is a lease that has already expired somewhere else.
 
 **MANVI links no Rust DevCouncil component crate.** It imports DevCouncil's
 pure-Go `backend/go_orchestrator` module (and macOS/Linux release binaries link
-the Gusset umbrella archive for `manvi gusset-check`), while every Rust
+the Gusset umbrella archive for the `manvi serve` host policy gates and
+`manvi gusset-check`), while every Rust
 DevCouncil component is resolved as a binary
 (`MANVI_<NAME>_BINARY` → `PATH` → a local build) and spoken to in JSON over
 stdio. That rule is what keeps the harness a single static binary on Linux that

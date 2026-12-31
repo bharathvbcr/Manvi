@@ -32,6 +32,16 @@ pub(crate) fn toggle_state(value: i32) -> Option<&'static str> {
     }
 }
 
+/// The same for a toolkit that reports the state as text.
+pub(crate) fn toggle_state_text(value: &str) -> Option<&'static str> {
+    match value {
+        "0" | "false" | "off" => Some("off"),
+        "1" | "true" | "on" => Some("on"),
+        "2" | "mixed" => Some("mixed"),
+        _ => None,
+    }
+}
+
 /// Returns `true` only when reading `AXValue` is safe and meaningful.
 /// Password fields (`AXSecureTextField` subrole or role) ALWAYS return `false`.
 pub(crate) fn should_read_macos_value(role: &str, subrole: Option<&str>) -> bool {
@@ -53,9 +63,13 @@ mod tests {
     }
 
     #[test]
-    fn toggle_states_are_named() {
+    fn numeric_toggle_values_are_states() {
         assert_eq!(
-            [0, 1, 2, -1].map(toggle_state),
+            [0, 1, 2, -1, 3].map(toggle_state),
+            [Some("off"), Some("on"), Some("mixed"), None, None]
+        );
+        assert_eq!(
+            ["0", "true", "mixed", "yes"].map(toggle_state_text),
             [Some("off"), Some("on"), Some("mixed"), None]
         );
     }

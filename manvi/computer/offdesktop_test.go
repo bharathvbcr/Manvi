@@ -43,7 +43,10 @@ func TestHeadlessHTTPRequestExecutionAndPrivacyScrub(t *testing.T) {
 		_, _ = w.Write([]byte(`{"data":{"balance":"1250.00 USD","echo":"secret M-1001"}}`))
 	}))
 	defer srv.Close()
-	u, _ := url.Parse(srv.URL)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	p := compileV2Program(t, workflow.Capability{
 		SchemaVersion: workflow.SchemaVersionV2,
@@ -167,7 +170,7 @@ func TestHeadlessExecScriptStripsProviderEnvAndChecksDigest(t *testing.T) {
 	dir := t.TempDir()
 	scriptPath := filepath.Join(dir, "check_env.sh")
 	scriptBody := "#!/bin/sh\nif [ -n \"$ANTHROPIC_API_KEY\" ] || [ -n \"$GEMINI_API_KEY\" ]; then\n  echo \"LEAKED\" >&2\n  exit 1\nfi\necho '{\"balance\":\"42.50 USD\"}'\n"
-	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0700); err != nil {
+	if err := os.WriteFile(scriptPath, []byte(scriptBody), 0o700); err != nil { //nolint:gosec // G306: a stand-in program under t.TempDir must be executable
 		t.Fatal(err)
 	}
 	sumBytes := sha256.Sum256([]byte(scriptBody))
@@ -186,7 +189,7 @@ func TestHeadlessExecScriptStripsProviderEnvAndChecksDigest(t *testing.T) {
 				ID:         "run_script",
 				Kind:       "exec_script",
 				Effect:     "read",
-				Exec:       &workflow.ExecScriptSpec{Binary: scriptPath, SHA256: sumHex, ExtractPath: "balance"},
+				Script:     &workflow.ExecScriptSpec{Binary: scriptPath, SHA256: sumHex, ExtractPath: "balance"},
 				Output:     "balance",
 				OutputType: "money",
 				Currency:   "USD",
@@ -209,6 +212,7 @@ func TestHeadlessExecScriptStripsProviderEnvAndChecksDigest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	approve(t, run, p)
 	res, err := run.Wait(context.Background())
 	if err != nil {
 		t.Fatal(err)
@@ -228,7 +232,10 @@ func TestHeadlessChangeEffectPausesForApprovalAndFailsClosedOnDeny(t *testing.T)
 		_, _ = w.Write([]byte("ok"))
 	}))
 	defer srv.Close()
-	u, _ := url.Parse(srv.URL)
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	p := compileV2Program(t, workflow.Capability{
 		SchemaVersion: workflow.SchemaVersionV2,

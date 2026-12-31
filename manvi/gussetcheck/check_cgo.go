@@ -68,7 +68,7 @@ func (m *engineMatcher) drainOnError() {
 	if dst == nil {
 		dst = os.Stderr
 	}
-	_, _ = drainLogs(dst)
+	_, _ = drainLogs(dst) //nolint:errcheck // the failure whose log this is has already been returned to the caller
 }
 
 func selfTest(ctx context.Context) error {

@@ -69,8 +69,7 @@ type Pricer interface {
 
 // PricePolicy supplies explicit per-model prices that take precedence over an
 // inner provider's published PriceOf table when configured on a Ledger or
-// Provider. It asks the same question as Pricer, of the host rather than of
-// the provider.
+// Provider. It is a Pricer: what differs is who answers, not what is asked.
 type PricePolicy = Pricer
 
 // PricePolicyFunc adapts a per-model lookup function to PricePolicy.

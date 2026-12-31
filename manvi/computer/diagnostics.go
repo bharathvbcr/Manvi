@@ -57,7 +57,9 @@ func Diagnose(selector workflow.Selector, o Observation) MatchDiagnostics {
 		check("role", selector.Role != "", n.Role == selector.Role)
 		check("name", selector.Name != "", n.Name == selector.Name)
 		check("identifier", selector.Identifier != "", n.Identifier != nil && *n.Identifier == selector.Identifier)
-		check("native_path", len(selector.NativePath) > 0, slices.Equal(n.Handle.OSPath(), selector.NativePath))
+		check("native_path", len(selector.NativePath) > 0, slices.Equal(n.Handle.osPath(), selector.NativePath))
+		// Accessibility nodes never satisfy another backend's selector, whatever else
+		// it names; the broker refuses it too.
 		check("backend", selector.Backend != nil, false)
 		ancestorMatched := false
 		parent := n.Parent
@@ -133,8 +135,8 @@ func DryResolveLadder(targetName string, target workflow.Selector, o Observation
 			var nativePath []uint32
 			if len(d.Candidates) > 0 {
 				for _, n := range o.Nodes {
-					if n.ID == d.Candidates[0].NodeID {
-						nativePath = n.Handle.OSPath()
+					if n.ID == d.Candidates[0].NodeID && n.Handle.Kind == NodeHandleOSPath {
+						nativePath = n.Handle.osPath()
 						break
 					}
 				}

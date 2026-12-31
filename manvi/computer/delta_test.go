@@ -249,7 +249,7 @@ func TestObserveRejectsOutOfBoundsDeltaRectAndMissingBaseline(t *testing.T) {
 	keyframeB64 := solidPNGBase64(t, 32, 32, color.RGBA{R: 1, G: 2, B: 3, A: 255})
 	patchB64 := solidPNGBase64(t, 8, 8, color.RGBA{R: 9, G: 9, B: 9, A: 255})
 	win := Window{PID: 42, ID: 7, ProcessIdentity: "p", Bounds: Bounds{Width: 32, Height: 32}, Scale: 1}
-	s := Session{ID: "s1", RunID: "run-1", Epoch: 1, Window: win, ScreenDelta: true}
+	s := Session{ID: "s1", RunID: "run-1", Epoch: 1, Surface: OSWindowSurface(win), ScreenDelta: true}
 
 	t.Run("rejects delta without prior baseline", func(t *testing.T) {
 		delta := [4]uint32{0, 0, 8, 8}

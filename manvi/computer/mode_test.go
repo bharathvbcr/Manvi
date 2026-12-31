@@ -4,14 +4,15 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"io"
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
 type modeDesktop struct {
@@ -49,11 +50,14 @@ func (d *modeDesktop) Act(ctx context.Context, s Session, a Action) (Receipt, er
 	return d.testDesktop.Act(ctx, s, a)
 }
 
-func (d *modeDesktop) ShowOverlay(_ context.Context, _ Session, cmd OverlayCommand) (OverlayReceipt, error) {
+func (d *modeDesktop) ShowOverlay(_ context.Context, _ Session, overlay OverlayCommand) (OverlayReceipt, error) {
+	if err := overlay.Validate(); err != nil {
+		return OverlayReceipt{}, err
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	d.overlays = append(d.overlays, cmd)
-	return OverlayReceipt{ActionID: cmd.ActionID, Verb: cmd.Verb}, cmd.Validate()
+	d.overlays = append(d.overlays, overlay)
+	return OverlayReceipt{ActionID: overlay.ActionID, Verb: overlay.Verb, Rendered: true, ClickThrough: true, FocusPreserved: true}, nil
 }
 
 func TestNormalizeSessionMode(t *testing.T) {
@@ -65,9 +69,10 @@ func TestNormalizeSessionMode(t *testing.T) {
 		{"", ModeDrive, false},
 		{ModeDrive, ModeDrive, false},
 		{ModeDryRun, ModeDryRun, false},
+		{"dry-run", ModeDryRun, false},
+		{"Dry-Run", ModeDryRun, false},
 		{ModeBackground, ModeBackground, false},
 		{ModeGuide, ModeGuide, false},
-		{"Dry-Run", ModeDryRun, false},
 		{SessionMode("bogus"), "", true},
 	}
 	for _, tc := range cases {
@@ -146,7 +151,7 @@ func TestPerformRefocusBypassesFocusInNonDriveModes(t *testing.T) {
 			Step:     workflow.Step{ID: "search", Kind: "press", Target: "search", Effect: "read"},
 			Selector: workflow.Selector{Name: "Search"},
 		}
-		res := perform(context.Background(), opts, opts.Session, nil, cmd, [32]byte{}, nil, nil)
+		res := perform(context.Background(), opts, opts.Session, nil, cmd, [32]byte{}, nil)
 		if res.err != nil {
 			t.Fatalf("perform(%s) err=%v", mode, res.err)
 		}
@@ -235,7 +240,7 @@ func TestRunGuideRendersPrivacyMaskedOverlayAndClearsOnExit(t *testing.T) {
 		t.Fatalf("expected at least 3 overlay calls (2 steps + clear), got %d", len(d.overlays))
 	}
 	first := d.overlays[0]
-	if first.Verb != OverlayHighlight || *first.Bounds != fieldBounds {
+	if first.Verb != OverlayHighlight || first.Bounds == nil || *first.Bounds != fieldBounds {
 		t.Fatalf("first overlay bounds=%+v want=%+v", first.Bounds, fieldBounds)
 	}
 	if strings.Contains(first.Label, secretPIN) {
@@ -245,7 +250,7 @@ func TestRunGuideRendersPrivacyMaskedOverlayAndClearsOnExit(t *testing.T) {
 		t.Fatalf("guide overlay label should contain %q for sensitive input, got %q", redactedText, first.Label)
 	}
 	second := d.overlays[1]
-	if second.Verb != OverlayHighlight || *second.Bounds != btnBounds {
+	if second.Verb != OverlayHighlight || second.Bounds == nil || *second.Bounds != btnBounds {
 		t.Fatalf("second overlay=%+v want bounds=%+v", second, btnBounds)
 	}
 	if d.overlays[len(d.overlays)-1].Verb != OverlayClear {
@@ -262,69 +267,14 @@ func TestStartRunRejectsMismatchedSessionMode(t *testing.T) {
 	}
 }
 
-// A broker that does not know modes would perform what the run only rehearses.
-func TestAttachRefusesABrokerThatIgnoresTheMode(t *testing.T) {
-	const reply = `{"session_id":"s","epoch":1,"window":{"pid":7,"window_id":9}}`
-	ctx := context.Background()
-	c, sent := recordingClient(t, reply)
-	if s, err := c.AttachWithMode(ctx, "r", 7, nil, ModeDryRun, false); err == nil {
-		t.Fatalf("attached without the mode: %+v", s)
-	}
-	if got := string(<-sent); !strings.Contains(got, `"mode":"dry_run"`) {
-		t.Fatalf("attach payload = %s", got)
-	}
-	s, err := c.Attach(ctx, "r", 7, nil)
-	if err != nil || s.Mode != ModeDrive {
-		t.Fatalf("drive attach: %+v, %v", s, err)
-	}
-	if got := string(<-sent); strings.Contains(got, "mode") {
-		t.Fatalf("a drive attach must stay readable for older brokers: %s", got)
-	}
-
-	opts, _ := runFixture(t, false)
-	opts.Mode, opts.Session.Mode = ModeDryRun, ""
-	if _, err := StartRun(ctx, opts); err == nil {
-		t.Fatal("dry run started on a session that names no mode")
-	}
+type focusCountingDesktop struct {
+	*testDesktop
+	focusCalls atomic.Int32
 }
 
-func TestHumanActionInBackgroundModeDoesNotFocus(t *testing.T) {
-	opts, base := runFixture(t, false)
-	d := &modeDesktop{testDesktop: base}
-	opts.Desktop, opts.Mode = d, ModeBackground
-	_, err := revalidateHumanAction(context.Background(), opts, opts.Session, humanActionReview{epoch: opts.Session.Epoch})
-	if err == nil {
-		t.Fatal("an empty review was accepted")
-	}
-	if d.focusCalls != 0 {
-		t.Fatalf("background mode focused %d times", d.focusCalls)
-	}
-}
-
-// recordingClient answers every request with reply and hands out the payloads.
-func recordingClient(t *testing.T, reply string) (*Client, <-chan json.RawMessage) {
-	t.Helper()
-	reqR, reqW := io.Pipe()
-	respR, respW := io.Pipe()
-	c := &Client{cmd: &exec.Cmd{}, in: reqW, write: make(chan struct{}, 1), pending: map[string]chan pendingResult{}, done: make(chan struct{})}
-	go c.read(respR)
-	sent := make(chan json.RawMessage, 8)
-	go func() {
-		sc := bufio.NewScanner(reqR)
-		for sc.Scan() {
-			var req request
-			if json.Unmarshal(sc.Bytes(), &req) != nil {
-				return
-			}
-			sent <- req.Payload
-			out, _ := json.Marshal(response{ID: req.ID, OK: true, Result: json.RawMessage(reply)})
-			if _, err := respW.Write(append(out, '\n')); err != nil {
-				return
-			}
-		}
-	}()
-	t.Cleanup(func() { _ = respW.Close(); _ = reqR.Close() })
-	return c, sent
+func (d *focusCountingDesktop) Focus(ctx context.Context, s Session) (Session, error) {
+	d.focusCalls.Add(1)
+	return d.testDesktop.Focus(ctx, s)
 }
 
 func TestParseExecutionMode(t *testing.T) {
@@ -377,6 +327,49 @@ func TestAttachBackgroundReadySendsFocusFalse(t *testing.T) {
 		if payload.PID != 77 || payload.Focus || payload.Mode != ModeBackground {
 			t.Fatalf("AttachBackgroundReady sent focus=%v pid=%d, want focus=false pid=77", payload.Focus, payload.PID)
 		}
+	}
+}
+
+func TestRunnerDryRunAndGuideDispatchZeroOSInput(t *testing.T) {
+	for _, mode := range []ExecutionMode{ModeDryRun, ModeGuide} {
+		t.Run(string(mode), func(t *testing.T) {
+			opts, base := runFixture(t, false)
+			d := &focusCountingDesktop{testDesktop: base}
+			opts.Desktop = d
+			opts.Mode = mode
+			var planned int
+			opts.OnRecord = func(r Record) error {
+				if r.Kind == "planned_action" && r.Stage == string(mode) {
+					planned++
+				}
+				return nil
+			}
+			// The session names no mode, so its broker would post the input.
+			if _, err := StartRun(safetyContext(t), opts); err == nil {
+				t.Fatalf("a %s run started on a session that names no mode", mode)
+			}
+			step := opts.Program.Capability().Steps[0]
+			res := perform(safetyContext(t), opts, opts.Session, nil, workflow.Command{
+				Kind: "act", ActionID: "a1", ObservationID: base.observation.ID, TargetID: base.observation.Nodes[0].ID,
+				Step: step, Selector: opts.Program.Capability().Targets[step.Target],
+			}, [32]byte{}, nil)
+			var refused *BrokerError
+			if !errors.As(res.err, &refused) || refused.Delivery != "not_sent" {
+				t.Fatalf("mode %s: err = %v, want a refusal before dispatch", mode, res.err)
+			}
+			if base.acts != 0 {
+				t.Fatalf("mode %s dispatched %d OS actions, want 0", mode, base.acts)
+			}
+			if d.focusCalls.Load() != 0 {
+				t.Fatalf("mode %s called Focus %d times, want 0", mode, d.focusCalls.Load())
+			}
+			if planned == 0 {
+				t.Fatalf("mode %s emitted 0 planned_action records, want >= 1", mode)
+			}
+			if res.event.Delivery != "not_sent" {
+				t.Fatalf("mode %s reported delivery %q without dispatching", mode, res.event.Delivery)
+			}
+		})
 	}
 }
 
@@ -474,4 +467,129 @@ func TestRunnerBackgroundModeSkipsFocusForChangeActionsAndBlocksPhysicalInput(t 
 			t.Fatalf("got phase %s, want failed for unsupported physical click in background mode", res.State.Phase)
 		}
 	})
+}
+
+// A paused run still takes requests from people and from an assistant. In a mode
+// that promises no input or no focus they must not become a way around it.
+func TestPausedControlsRespectTheMode(t *testing.T) {
+	for _, mode := range []SessionMode{ModeDryRun, ModeGuide, ModeBackground} {
+		t.Run(string(mode), func(t *testing.T) {
+			opts, base := runFixture(t, true)
+			d := &humanAdmissionDesktop{testDesktop: base}
+			opts.Desktop, opts.Mode, opts.Session.Mode = d, mode, mode
+			records := make(chan Record, 64)
+			opts.OnRecord = func(r Record) error { records <- r; return nil }
+			ctx := safetyContext(t)
+			run, err := StartRun(ctx, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := waitPhase(t, ctx, run, workflow.AwaitingApproval)
+			if err := run.Send(ctx, Control{Kind: "pause", Epoch: s.Epoch}); err != nil {
+				t.Fatal(err)
+			}
+			s = waitPhase(t, ctx, run, workflow.Paused)
+			act := Action{ActionID: "manual", ObservationID: "o", TargetID: "search", Kind: "click", Effect: "change"}
+			for _, control := range []Control{
+				{Kind: "focus", Epoch: s.Epoch},
+				{Kind: "human_act", Epoch: s.Epoch, Action: act},
+				{Kind: "assisted_action", Epoch: s.Epoch, Action: act},
+			} {
+				if err := run.Send(ctx, control); err != nil {
+					t.Fatal(err)
+				}
+				for refused := false; !refused; {
+					select {
+					case r := <-records:
+						refused = r.Kind == "control_refused" && strings.Contains(r.Reason, "mode "+string(mode))
+						if r.Kind == "control_refused" && !refused {
+							t.Fatalf("%s refused for another reason: %s", control.Kind, r.Reason)
+						}
+					case <-ctx.Done():
+						t.Fatalf("%s was not refused", control.Kind)
+					}
+				}
+			}
+			_ = run.Send(ctx, Control{Kind: "cancel", Epoch: s.Epoch})
+			_, _ = run.Wait(ctx)
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if d.focuses != 0 || d.humanAttempts != 0 || d.grants != 0 {
+				t.Fatalf("focus=%d human=%d approvals=%d, want none", d.focuses, d.humanAttempts, d.grants)
+			}
+		})
+	}
+}
+
+func TestRunnerRejectsInvalidMode(t *testing.T) {
+	opts, _ := runFixture(t, false)
+	opts.Mode = ExecutionMode("telepathy")
+	if _, err := StartRun(safetyContext(t), opts); err == nil {
+		t.Fatal("expected StartRun to reject invalid mode")
+	}
+}
+
+// A broker that does not know modes would perform what the run only rehearses.
+func TestAttachRefusesABrokerThatIgnoresTheMode(t *testing.T) {
+	const reply = `{"session_id":"s","epoch":1,"window":{"pid":7,"window_id":9}}`
+	ctx := context.Background()
+	c, sent := recordingClient(t, reply)
+	if s, err := c.AttachWithMode(ctx, "r", 7, nil, ModeDryRun, false); err == nil {
+		t.Fatalf("attached without the mode: %+v", s)
+	}
+	if got := string(<-sent); !strings.Contains(got, `"mode":"dry_run"`) {
+		t.Fatalf("attach payload = %s", got)
+	}
+	s, err := c.Attach(ctx, "r", 7, nil)
+	if err != nil || s.Mode != ModeDrive {
+		t.Fatalf("drive attach: %+v, %v", s, err)
+	}
+	if got := string(<-sent); strings.Contains(got, "mode") {
+		t.Fatalf("a drive attach must stay readable for older brokers: %s", got)
+	}
+
+	opts, _ := runFixture(t, false)
+	opts.Mode, opts.Session.Mode = ModeDryRun, ""
+	if _, err := StartRun(ctx, opts); err == nil {
+		t.Fatal("dry run started on a session that names no mode")
+	}
+}
+
+func TestHumanActionInBackgroundModeDoesNotFocus(t *testing.T) {
+	opts, base := runFixture(t, false)
+	d := &modeDesktop{testDesktop: base}
+	opts.Desktop, opts.Mode = d, ModeBackground
+	_, err := revalidateHumanAction(context.Background(), opts, opts.Session, humanActionReview{epoch: opts.Session.Epoch})
+	if err == nil {
+		t.Fatal("an empty review was accepted")
+	}
+	if d.focusCalls != 0 {
+		t.Fatalf("background mode focused %d times", d.focusCalls)
+	}
+}
+
+// recordingClient answers every request with reply and hands out the payloads.
+func recordingClient(t *testing.T, reply string) (*Client, <-chan json.RawMessage) {
+	t.Helper()
+	reqR, reqW := io.Pipe()
+	respR, respW := io.Pipe()
+	c := &Client{cmd: &exec.Cmd{}, in: reqW, write: make(chan struct{}, 1), pending: map[string]chan pendingResult{}, done: make(chan struct{})}
+	go c.read(respR)
+	sent := make(chan json.RawMessage, 8)
+	go func() {
+		sc := bufio.NewScanner(reqR)
+		for sc.Scan() {
+			var req request
+			if json.Unmarshal(sc.Bytes(), &req) != nil {
+				return
+			}
+			sent <- req.Payload
+			out, _ := json.Marshal(response{ID: req.ID, OK: true, Result: json.RawMessage(reply)})
+			if _, err := respW.Write(append(out, '\n')); err != nil {
+				return
+			}
+		}
+	}()
+	t.Cleanup(func() { _ = respW.Close(); _ = reqR.Close() })
+	return c, sent
 }

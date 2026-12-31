@@ -285,9 +285,12 @@ impl RegionDelta {
     /// Applies `RegionDelta` to a full `Observation` captured by a platform helper,
     /// returning the wire `Observation` to send to a `screen.delta`-enabled client.
     pub fn encode_observation(&mut self, full: &Observation, now_ms: u64) -> Result<Observation> {
-        let mut shot = full.screenshot.clone().ok_or_else(|| {
-            DesktopError::new("screenshot_required", "There is no frame to compare")
-        })?;
+        // Without pixels there is nothing to compare: pass the observation on
+        // unmarked rather than claiming an unchanged frame.
+        let Some(mut shot) = full.screenshot.clone() else {
+            self.reset();
+            return Ok(full.clone());
+        };
         let raw_png = STANDARD
             .decode(&shot.base64)
             .map_err(|e| DesktopError::new("invalid_image", e.to_string()))?;
@@ -616,5 +619,32 @@ mod tests {
             assert_eq!(full.changed_rect, Some(vec![0, 0, 100, 100]));
             assert!(full.pixels().is_some());
         }
+    }
+
+    #[test]
+    fn changes_the_client_did_not_receive_still_add_up() {
+        let mut delta = RegionDelta::new();
+        let mut frame = solid_rgb(100, 100, [100, 100, 100]);
+        delta.diff_rgb(100, 100, &frame, 100).unwrap();
+
+        // One area drifts by less than the threshold while another really changes.
+        paint_rect(&mut frame, 100, 60, 60, 20, 20, [105, 100, 100]);
+        paint_rect(&mut frame, 100, 0, 0, 10, 10, [200, 100, 100]);
+        assert_eq!(
+            delta.diff_rgb(100, 100, &frame, 200).unwrap(),
+            DeltaDecision::Region {
+                rect: [0, 0, 10, 10],
+                verified_t: 200,
+            }
+        );
+        // The same drift again is ten away from the pixels the client holds.
+        paint_rect(&mut frame, 100, 60, 60, 20, 20, [110, 100, 100]);
+        assert_eq!(
+            delta.diff_rgb(100, 100, &frame, 300).unwrap(),
+            DeltaDecision::Region {
+                rect: [60, 60, 20, 20],
+                verified_t: 300,
+            }
+        );
     }
 }

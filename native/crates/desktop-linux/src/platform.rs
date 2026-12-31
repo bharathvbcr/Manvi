@@ -26,6 +26,7 @@ use desktop_core::{
 };
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::HashSet,
     future::Future,
     time::{Duration, Instant},
@@ -802,7 +803,7 @@ async fn describe_with_children(
         editable,
         actions: actions_res?,
         handle: NodeHandle::os_path(path),
-        password: role == Role::PasswordText,
+        secure: role == Role::PasswordText,
         source: None,
         toggle_state: toggle_state(role, state),
         focused: state.contains(State::Focused),
@@ -856,7 +857,8 @@ fn keyboard_unavailable() -> DesktopError {
     )
 }
 
-/// The new value of a scroll bar after `lines` of the wheel; up is positive.
+/// The new value of a scroll bar after `lines` of the wheel; down is positive, as
+/// for the wheel button of a drive session, and is towards the maximum.
 fn scrolled(current: f64, min: f64, max: f64, step: f64, lines: i32) -> Result<f64> {
     if ![current, min, max].into_iter().all(f64::is_finite) || max <= min {
         return Err(err(
@@ -869,7 +871,20 @@ fn scrolled(current: f64, min: f64, max: f64, step: f64, lines: i32) -> Result<f
     } else {
         (max - min) * 0.05
     };
-    Ok((current - step * f64::from(lines)).clamp(min, max))
+    Ok((current + step * f64::from(lines)).clamp(min, max))
+}
+
+/// Whether a scroll bar moves its content up and down. A toolkit that states no
+/// orientation is judged by the bar's shape.
+fn scrolls_vertically(state: StateSet, shape: Option<Bounds>) -> bool {
+    match (
+        state.contains(State::Vertical),
+        state.contains(State::Horizontal),
+    ) {
+        (true, _) => true,
+        (false, true) => false,
+        (false, false) => shape.is_some_and(|b| b.height > b.width),
+    }
 }
 
 /// Moves the vertical scroll bar that is the target or one of its children. Any
@@ -898,11 +913,10 @@ async fn scroll_in_background(
             .await
             .map_err(native)?;
         if bar.get_role().await.map_err(native)? != Role::ScrollBar
-            || !bar
-                .get_state()
-                .await
-                .map_err(native)?
-                .contains(State::Vertical)
+            || !scrolls_vertically(
+                bar.get_state().await.map_err(native)?,
+                extents(connection, candidate).await.ok(),
+            )
             || !bar
                 .get_interfaces()
                 .await
@@ -933,12 +947,51 @@ async fn scroll_in_background(
 #[cfg(test)]
 #[test]
 fn a_background_scroll_moves_like_the_wheel_and_stays_in_range() {
-    // Down is negative, and moves the bar towards its maximum.
-    assert_eq!(scrolled(10.0, 0.0, 100.0, 3.0, -2).unwrap(), 16.0);
-    assert_eq!(scrolled(10.0, 0.0, 100.0, 3.0, 20).unwrap(), 0.0);
-    assert_eq!(scrolled(50.0, 0.0, 100.0, 0.0, -1).unwrap(), 55.0);
-    assert!(scrolled(0.0, 0.0, 0.0, 1.0, -1).is_err());
-    assert!(scrolled(0.0, 0.0, f64::NAN, 1.0, -1).is_err());
+    // Button 5, wheel down, is what a positive amount presses in drive mode.
+    assert_eq!(scrolled(10.0, 0.0, 100.0, 3.0, 2).unwrap(), 16.0);
+    assert_eq!(scrolled(10.0, 0.0, 100.0, 3.0, -20).unwrap(), 0.0);
+    assert_eq!(scrolled(50.0, 0.0, 100.0, 0.0, 1).unwrap(), 55.0);
+    assert_eq!(scrolled(95.0, 0.0, 100.0, 10.0, 1).unwrap(), 100.0);
+    // Nothing to scroll: writing a value there would claim input that did nothing.
+    assert!(scrolled(0.0, 0.0, 0.0, 1.0, 1).is_err());
+    assert!(scrolled(0.0, 9.0, 1.0, 1.0, 1).is_err());
+    assert!(scrolled(0.0, 0.0, f64::NAN, 1.0, 1).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn horizontal_scroll_bars_are_not_used_for_vertical_scrolling() {
+    let shape = |width, height| {
+        Some(Bounds {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+        })
+    };
+    let none = StateSet::empty();
+    assert!(scrolls_vertically(
+        State::Vertical.into(),
+        shape(100.0, 9.0)
+    ));
+    assert!(!scrolls_vertically(
+        State::Horizontal.into(),
+        shape(9.0, 100.0)
+    ));
+    assert!(scrolls_vertically(none, shape(9.0, 100.0)));
+    assert!(!scrolls_vertically(none, shape(100.0, 9.0)));
+    assert!(!scrolls_vertically(none, None));
+}
+
+#[cfg(test)]
+#[test]
+fn a_pressed_toggle_button_is_on() {
+    let state = |role, state: StateSet| toggle_state(role, state).unwrap();
+    assert_eq!(state(Role::ToggleButton, State::Pressed.into()), "on");
+    assert_eq!(state(Role::ToggleButton, State::Checked.into()), "on");
+    assert_eq!(state(Role::ToggleButton, StateSet::empty()), "off");
+    // Pressed on a check box is only the mouse button being held on it.
+    assert_eq!(state(Role::CheckBox, State::Pressed.into()), "off");
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -952,6 +1005,7 @@ async fn act(
     expected_nodes: &[Node],
     expected_input: &InputStamp,
     mode: SessionMode,
+    dispatching: &Cell<bool>,
 ) -> Result<Receipt> {
     let mut pointer_motion =
         display.check_semantic_input(expected_input)? == Interference::PointerMotion;
@@ -987,6 +1041,8 @@ async fn act(
     }
     let background = mode == SessionMode::Background;
     let dispatched_at_ms = now_ms();
+    // Input may reach the application from here on.
+    dispatching.set(true);
     let dispatch_started = Instant::now();
     let mut used_xtest = false;
     match action.kind {
@@ -1463,6 +1519,7 @@ async fn act_visual(
     expected_nodes: &[Node],
     expected_input: &InputStamp,
     mode: SessionMode,
+    dispatching: &Cell<bool>,
 ) -> Result<Receipt> {
     display.check_input(expected_input)?;
     let fresh = display.window(u32::try_from(window.window_id).map_err(native)?)?;
@@ -1498,6 +1555,8 @@ async fn act_visual(
     derived.x = Some(x);
     derived.y = Some(y);
     let dispatched_at_ms = now_ms();
+    // Input may reach the application from here on.
+    dispatching.set(true);
     let dispatch_started = Instant::now();
     display.check_input(expected_input)?;
     display.pointer(&fresh, visual.screen_bounds, &derived, || {
@@ -1531,6 +1590,24 @@ async fn act_visual(
         script_result: None,
         timings: ReceiptTimings::dispatched(dispatch_started),
         readback: None,
+    })
+}
+
+/// Like [`block_on_bounded`] for an action, which sets the flag before its first
+/// input. From then on a timeout leaves the outcome unknown and says so: it is
+/// never reported as nothing sent.
+fn block_on_dispatch<T>(
+    rt: &tokio::runtime::Runtime,
+    deadline: Instant,
+    action: impl AsyncFnOnce(&Cell<bool>) -> Result<T>,
+) -> Result<T> {
+    let dispatching = Cell::new(false);
+    block_on_bounded(rt, deadline, action(&dispatching)).map_err(|e| {
+        if dispatching.get() && e.code == "accessibility_timeout" {
+            e.uncertain()
+        } else {
+            e
+        }
     })
 }
 
@@ -1804,39 +1881,44 @@ pub fn execute(request: WorkerRequest) -> Result<Value> {
                 .ok_or_else(|| err("invalid_request", "Expected observation state required"))?;
             request.mode.admit(&target)?;
             let mut receipt = match &target {
-                ResolvedTarget::Semantic { node } => block_on_bounded(
-                    &rt,
-                    deadline,
-                    act(
-                        &display,
-                        &connection,
-                        &window,
-                        node,
-                        &action,
-                        &expected_state,
-                        &expected_nodes,
-                        &expected_input,
-                        request.mode,
-                    ),
-                )?,
-                ResolvedTarget::Visual { visual } => block_on_bounded(
-                    &rt,
-                    deadline,
-                    act_visual(
-                        &display,
-                        &connection,
-                        &window,
-                        visual,
-                        &request
-                            .visual_anchor
-                            .ok_or_else(|| err("invalid_request", "Visual anchor required"))?,
-                        &action,
-                        &expected_state,
-                        &expected_nodes,
-                        &expected_input,
-                        request.mode,
-                    ),
-                )?,
+                ResolvedTarget::Semantic { node } => {
+                    block_on_dispatch(&rt, deadline, async |dispatching| {
+                        act(
+                            &display,
+                            &connection,
+                            &window,
+                            node,
+                            &action,
+                            &expected_state,
+                            &expected_nodes,
+                            &expected_input,
+                            request.mode,
+                            dispatching,
+                        )
+                        .await
+                    })?
+                }
+                ResolvedTarget::Visual { visual } => {
+                    block_on_dispatch(&rt, deadline, async |dispatching| {
+                        act_visual(
+                            &display,
+                            &connection,
+                            &window,
+                            visual,
+                            request
+                                .visual_anchor
+                                .as_ref()
+                                .ok_or_else(|| err("invalid_request", "Visual anchor required"))?,
+                            &action,
+                            &expected_state,
+                            &expected_nodes,
+                            &expected_input,
+                            request.mode,
+                            dispatching,
+                        )
+                        .await
+                    })?
+                }
             };
             let mut source = LinuxSource {
                 display: &display,
@@ -1896,6 +1978,96 @@ async fn focus_window(display: &Display, window: &Window) -> Result<Window> {
         "foreground_denied",
         "Window manager declined exact window activation",
     ))
+}
+
+#[cfg(test)]
+fn test_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_timeout_before_dispatch_is_reported_as_nothing_sent() {
+    let run = |sent: bool| {
+        let deadline = Instant::now() + Duration::from_millis(5);
+        block_on_dispatch(&test_runtime(), deadline, async |dispatching| {
+            dispatching.set(sent);
+            std::future::pending::<Result<()>>().await
+        })
+        .unwrap_err()
+    };
+    let before = run(false);
+    assert_eq!(before.code, "accessibility_timeout");
+    assert_eq!(before.delivery, err("x", "x").delivery);
+    let after = run(true);
+    assert_eq!(after.code, "accessibility_timeout");
+    assert_eq!(after.delivery, err("x", "x").uncertain().delivery);
+}
+
+#[cfg(test)]
+#[test]
+fn an_application_that_hangs_after_dispatch_costs_only_the_readback() {
+    struct Hung(tokio::runtime::Runtime, Window);
+    impl CaptureSource for Hung {
+        fn window(&mut self) -> Result<Window> {
+            Ok(self.1.clone())
+        }
+        fn tree(&mut self, _: &Window) -> Result<TreeRead> {
+            block_on_bounded(
+                &self.0,
+                Instant::now() + Duration::from_millis(5),
+                std::future::pending(),
+            )
+        }
+        fn image(&mut self, _: &Window) -> Result<(Window, Screenshot)> {
+            panic!("a readback takes no image")
+        }
+        fn now_ms(&self) -> u64 {
+            now_ms()
+        }
+        fn pause_ms(&mut self, ms: u64) {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    }
+    let action: Action = serde_json::from_value(json!({
+        "action_id":"a","observation_id":"o","target_id":"t","kind":"press","effect":"read"
+    }))
+    .unwrap();
+    let window = Window {
+        pid: 1,
+        window_id: 2,
+        title: "hung".into(),
+        process_identity: "fixture".into(),
+        bounds: Bounds {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        },
+        foreground: true,
+        scale: 1.0,
+    };
+    let mut receipt = Receipt {
+        delivery: Delivery::Sent,
+        ..Receipt::dry_run(&action)
+    };
+    read_back(
+        &mut Hung(test_runtime(), window.clone()),
+        &window,
+        &[],
+        &ResolvedTarget::Semantic {
+            node: Node::default(),
+        },
+        &action,
+        0,
+        &mut receipt,
+    );
+    assert_eq!(receipt.delivery, Delivery::Sent);
+    let readback = receipt.readback.unwrap();
+    assert!(!receipt.verified && !readback.observed && !readback.changed);
 }
 
 #[cfg(test)]

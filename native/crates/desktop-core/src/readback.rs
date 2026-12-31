@@ -275,6 +275,8 @@ mod tests {
     struct Fake {
         reads: VecDeque<Result<Vec<Node>>>,
         clock: u64,
+        /// How long one walk of the tree takes.
+        walk_ms: u64,
         walks: usize,
         identity: &'static str,
     }
@@ -302,6 +304,7 @@ mod tests {
         }
         fn tree(&mut self, _: &Window) -> Result<TreeRead> {
             self.walks += 1;
+            self.clock += self.walk_ms;
             let nodes = if self.reads.len() > 1 {
                 self.reads.pop_front().unwrap()
             } else {
@@ -328,6 +331,7 @@ mod tests {
         let mut src = Fake {
             reads: reads.into(),
             clock: 1_000,
+            walk_ms: 0,
             walks: 0,
             identity: "app",
         };
@@ -415,7 +419,7 @@ mod tests {
     #[test]
     fn values_of_password_fields_and_sensitive_actions_stay_here() {
         let mut password = text_node("old-secret");
-        password.password = true;
+        password.secure = true;
         let mut sensitive = action(ActionKind::SetValue, Some("new-secret"));
         for (before, reason) in [
             (password, "secure_field"),
@@ -473,6 +477,35 @@ mod tests {
     }
 
     #[test]
+    fn a_walk_that_outlasts_the_window_is_the_last_one() {
+        let before = toggle_node("off");
+        let press = action(ActionKind::Press, None);
+        let mut src = Fake {
+            reads: vec![Ok(vec![before.clone()])].into(),
+            clock: 500,
+            walk_ms: 5_000,
+            walks: 0,
+            identity: "app",
+        };
+        let mut receipt = sent(&press);
+        read_back(
+            &mut src,
+            &window("app"),
+            std::slice::from_ref(&before),
+            &ResolvedTarget::Semantic {
+                node: before.clone(),
+            },
+            &press,
+            0,
+            &mut receipt,
+        );
+        assert_eq!(src.walks, 1);
+        let seen = receipt.readback.unwrap();
+        assert!(seen.observed && !receipt.verified);
+        assert_eq!(seen.waited_ms, 5_000, "the walk is part of the wait");
+    }
+
+    #[test]
     fn nothing_is_read_from_another_process_or_when_time_is_short_or_nothing_was_sent() {
         let before = toggle_node("off");
         let press = action(ActionKind::Press, None);
@@ -482,6 +515,7 @@ mod tests {
         let mut src = Fake {
             reads: vec![Ok(vec![toggle_node("on")])].into(),
             clock: 0,
+            walk_ms: 0,
             walks: 0,
             identity: "other",
         };

@@ -20,22 +20,27 @@ const CapabilityScreenDelta = "screen.delta"
 const observationRingCapacity = 4
 
 type sessionDeltaState struct {
+	// base is the observation whose frame baseline holds.
+	base     string
 	baseline *image.RGBA
-	// baseID is the observation baseline was built from. The broker is told it
-	// with every observe and sends a whole frame when it last sent another one.
-	baseID  string
-	fullPNG string
-	width   uint32
-	height  uint32
-	ring    []Observation
+	fullPNG  string
+	width    uint32
+	height   uint32
+	ring     []Observation
 }
 
-func isUnknownCapabilitiesField(err error) bool {
+func isUnknownCapabilitiesField(err error) bool { return isUnknownField(err, "capabilities") }
+
+// isUnknownField reports whether a broker refused a request, before acting on it,
+// because it predates field.
+func isUnknownField(err error, field string) bool {
 	var be *BrokerError
-	if !errors.As(err, &be) || be.Code != "invalid_request" {
+	if !errors.As(err, &be) || be.Code != "invalid_request" || (be.Delivery != "" && be.Delivery != "not_sent") {
 		return false
 	}
-	return strings.Contains(be.Message, "unknown field") && strings.Contains(be.Message, "capabilities")
+	// serde names the offending field first and then lists the accepted ones, so
+	// only the quoted field right after "unknown field" identifies the refusal.
+	return strings.Contains(be.Message, "unknown field `"+field+"`")
 }
 
 func (c *Client) deltaStateLocked(sessionID string) *sessionDeltaState {
@@ -65,8 +70,8 @@ func (c *Client) resetDeltaBaseline(sessionID string) {
 	}
 	c.deltaMu.Lock()
 	if st, ok := c.deltaSessions[sessionID]; ok {
+		st.base = ""
 		st.baseline = nil
-		st.baseID = ""
 		st.fullPNG = ""
 		st.width = 0
 		st.height = 0
@@ -74,24 +79,20 @@ func (c *Client) resetDeltaBaseline(sessionID string) {
 	c.deltaMu.Unlock()
 }
 
-// observePayload is what observe sends for s: nothing, or the observation whose
-// frame this client holds, so that a reply it never applied (a cancelled call, a
-// refused frame) cannot leave the next patch pasted onto the wrong picture.
+// observePayload names the frame this client can patch, so a broker whose last
+// reply never arrived sends a full frame instead of a change to an unseen one.
 func (c *Client) observePayload(s Session) (json.RawMessage, error) {
-	if !s.HasCapability(CapabilityScreenDelta) {
+	if !s.ScreenDelta {
 		return nil, nil
 	}
 	c.deltaMu.Lock()
 	base := ""
-	if st, ok := c.deltaSessions[s.ID]; ok && st.baseline != nil {
-		base = st.baseID
+	if st, ok := c.deltaSessions[s.ID]; ok {
+		base = st.base
 	}
 	c.deltaMu.Unlock()
-	if base == "" {
-		return nil, nil
-	}
 	return json.Marshal(struct {
-		DeltaBase string `json:"delta_base"`
+		DeltaBase string `json:"delta_base,omitempty"`
 	}{base})
 }
 
@@ -117,8 +118,8 @@ func (c *Client) ObservationRing(sessionID string) []Observation {
 		return nil
 	}
 	out := make([]Observation, len(st.ring))
-	for i, o := range st.ring {
-		out[i] = ownedObservation(o)
+	for i := range st.ring {
+		out[i] = ownedObservation(st.ring[i])
 	}
 	return out
 }
@@ -192,8 +193,8 @@ func (c *Client) reconstructObservation(s Session, o *Observation) error {
 		o.Screenshot.Base64 = fullB64
 		o.Screenshot.DeltaRect = nil
 		st.baseline = reconstructed
-		st.baseID = o.ID
 		st.fullPNG = fullB64
+		st.base = o.ID
 		pushRing(st, *o)
 		return nil
 	}
@@ -210,7 +211,7 @@ func (c *Client) reconstructObservation(s Session, o *Observation) error {
 		o.Screenshot.Width = st.width
 		o.Screenshot.Height = st.height
 		o.Screenshot.Base64 = st.fullPNG
-		st.baseID = o.ID
+		st.base = o.ID
 		if len(st.ring) > 0 && o.VerifiedAtMillis > 0 {
 			st.ring[len(st.ring)-1].VerifiedAtMillis = o.VerifiedAtMillis
 		}
@@ -236,8 +237,8 @@ func (c *Client) reconstructObservation(s Session, o *Observation) error {
 		draw.Draw(rgba, rgba.Bounds(), img, img.Bounds().Min, draw.Src)
 		st := c.deltaStateLocked(s.ID)
 		st.baseline = rgba
-		st.baseID = o.ID
 		st.fullPNG = o.Screenshot.Base64
+		st.base = o.ID
 		st.width = uint32(bw)
 		st.height = uint32(bh)
 		pushRing(st, *o)

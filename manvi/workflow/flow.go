@@ -12,11 +12,25 @@ func validateFlow(p *Program, params map[string]Parameter) error {
 	return validateStepFlow(p.spec.Steps, p.positions, params, p.spec.Outputs, p.spec.Outcomes)
 }
 
+// definesOutput reports whether s produces the output it names.
+func definesOutput(s Step) bool {
+	return s.Kind == "extract" || (s.Output != "" && (IsOffDesktopStepKind(s.Kind) || s.IsScript()))
+}
+
+// outputType is the type of the output s defines. A script step may leave it
+// out, because its standard output is always a string.
+func outputType(s Step) string {
+	if s.IsScript() {
+		return "string"
+	}
+	return s.OutputType
+}
+
 func validateStepFlow(steps []Step, positions map[string]int, params map[string]Parameter, capOutputs []OutputDecl, capOutcomes []OutcomeDef) error {
 	predecessors := make([][]int, len(steps))
 	outputs := map[string]bool{}
 	for i, s := range steps {
-		if s.Kind == "extract" || (IsOffDesktopStepKind(s.Kind) && !s.IsScript() && s.Output != "") {
+		if definesOutput(s) {
 			if outputs[s.Output] {
 				return fmt.Errorf("output %q has more than one definition", s.Output)
 			}
@@ -24,11 +38,6 @@ func validateStepFlow(steps []Step, positions map[string]int, params map[string]
 			if s.OutputType != "money" && s.Currency != "" {
 				return errors.New("only money outputs can declare currency")
 			}
-		} else if s.IsScript() && s.Output != "" {
-			if outputs[s.Output] {
-				return fmt.Errorf("output %q has more than one definition", s.Output)
-			}
-			outputs[s.Output] = true
 		}
 		next := i + 1
 		if s.Next != "" {
@@ -78,7 +87,6 @@ func validateStepFlow(steps []Step, positions map[string]int, params map[string]
 				return "", errors.New("invalid reference source")
 			}
 		}
-		// Only a request body can carry an object, an array or a file.
 		refType := func(r Ref) (string, error) {
 			typ, err := anyType(r)
 			if err == nil && structuredType(typ) {
@@ -124,18 +132,16 @@ func validateStepFlow(steps []Step, positions map[string]int, params map[string]
 				}
 			}
 		case "exec_script":
-			if s.Exec != nil {
-				for _, ref := range s.Exec.Args {
+			if s.Script != nil {
+				for _, ref := range s.Script.Args {
 					if _, err := refType(ref); err != nil {
 						return err
 					}
 				}
 			}
 		}
-		if s.Kind == "extract" || (IsOffDesktopStepKind(s.Kind) && !s.IsScript() && s.Output != "") {
-			available[s.Output] = s.OutputType
-		} else if s.IsScript() && s.Output != "" {
-			available[s.Output] = "string"
+		if definesOutput(s) {
+			available[s.Output] = outputType(s)
 		}
 		definitions[i] = available
 	}

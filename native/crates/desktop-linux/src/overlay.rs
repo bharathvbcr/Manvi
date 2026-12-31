@@ -1,14 +1,15 @@
 //! The guide highlight on X11: an override-redirect window that is shaped to a
 //! frame and takes no input.
 use crate::session::SessionKind;
-use desktop_core::{Bounds, DesktopError, OverlaySurface, Result, err, serve_overlay};
+use desktop_core::{DesktopError, OverlayFrame, OverlaySurface, Result, err, serve_overlay};
 use x11rb::{
     connection::Connection,
     protocol::{
         shape::{ConnectionExt as ShapeExt, SK, SO},
         xproto::{
-            AtomEnum, ClipOrdering, ConfigureWindowAux, ConnectionExt, CreateGCAux,
-            CreateWindowAux, PropMode, Rectangle, StackMode, WindowClass,
+            AtomEnum, ChangeGCAux, ChangeWindowAttributesAux, ClipOrdering, ConfigureWindowAux,
+            ConnectionExt, CreateGCAux, CreateWindowAux, PropMode, Rectangle, StackMode,
+            WindowClass,
         },
     },
     rust_connection::RustConnection,
@@ -27,6 +28,7 @@ fn native(e: impl std::fmt::Display) -> DesktopError {
 
 struct X11Overlay {
     connection: RustConnection,
+    root: u32,
     window: u32,
     gc: u32,
 }
@@ -35,6 +37,7 @@ impl X11Overlay {
     fn new() -> Result<Self> {
         let (connection, screen) = x11rb::connect(None).map_err(native)?;
         let screen = &connection.setup().roots[screen];
+        let root = screen.root;
         let window = connection.generate_id().map_err(native)?;
         connection
             .create_window(
@@ -48,10 +51,7 @@ impl X11Overlay {
                 0,
                 WindowClass::INPUT_OUTPUT,
                 screen.root_visual,
-                &CreateWindowAux::new()
-                    .override_redirect(1)
-                    .background_pixel(0x00FF_B300)
-                    .border_pixel(0x00FF_B300),
+                &CreateWindowAux::new().override_redirect(1).border_pixel(0),
             )
             .map_err(native)?
             .check()
@@ -91,25 +91,50 @@ impl X11Overlay {
             .map_err(native)?;
         let gc = connection.generate_id().map_err(native)?;
         connection
-            .create_gc(
-                gc,
-                window,
-                &CreateGCAux::new()
-                    .foreground(0x0011_1111)
-                    .background(0x00FF_B300),
-            )
+            .create_gc(gc, window, &CreateGCAux::new())
             .map_err(native)?
             .check()
             .map_err(native)?;
         Ok(Self {
             connection,
+            root,
             window,
             gc,
         })
     }
 
-    fn show(&self, bounds: Bounds, label: &str) -> Result<()> {
-        let layout = Layout::new(bounds, !label.is_empty());
+    fn show(&self, frame: &OverlayFrame) -> Result<()> {
+        let screen_height = self
+            .connection
+            .get_geometry(self.root)
+            .map_err(native)?
+            .reply()
+            .map_err(native)?
+            .height;
+        let layout = Layout::new(frame, i32::from(screen_height));
+        let [r, g, b] = frame.rgb.map(u32::from);
+        let tint = r << 16 | g << 8 | b;
+        let ink = if frame.dark_ink() {
+            0x0011_1111
+        } else {
+            0x00FF_FFFF
+        };
+        self.connection
+            .change_window_attributes(
+                self.window,
+                &ChangeWindowAttributesAux::new().background_pixel(tint),
+            )
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
+        self.connection
+            .change_gc(
+                self.gc,
+                &ChangeGCAux::new().foreground(ink).background(tint),
+            )
+            .map_err(native)?
+            .check()
+            .map_err(native)?;
         self.connection
             .configure_window(
                 self.window,
@@ -147,14 +172,15 @@ impl X11Overlay {
             .check()
             .map_err(native)?;
         // The core font only has Latin letters; the frame alone still points.
-        let text: Vec<u8> = label
+        let text: Vec<u8> = frame
+            .label
             .bytes()
             .filter(|b| (0x20..=0x7E).contains(b))
             .take(128)
             .collect();
         if !text.is_empty() {
             self.connection
-                .image_text8(self.window, self.gc, 6, 15, &text)
+                .image_text8(self.window, self.gc, 6, layout.label_y + 15, &text)
                 .map_err(native)?
                 .check()
                 .map_err(native)?;
@@ -170,43 +196,48 @@ struct Layout {
     y: i32,
     width: u16,
     height: u16,
-    label: u16,
+    box_y: i16,
+    box_height: u16,
+    label_y: i16,
+    label_height: u16,
 }
 
 impl Layout {
-    fn new(bounds: Bounds, label: bool) -> Self {
+    fn new(frame: &OverlayFrame, screen_height: i32) -> Self {
+        let layout = frame.layout(i32::from(LABEL_HEIGHT), 0, screen_height);
         // X11 window sizes and shape offsets must fit 15 bits.
-        let side = |v: f64| v.round().clamp(2.0 * f64::from(FRAME), 16_000.0) as u16;
-        let place = |v: f64| v.round().clamp(-32_000.0, 32_000.0) as i32;
-        // At the top of the screen the label is cut off; the frame must not move.
-        let y = place(bounds.y);
-        let label = if label { LABEL_HEIGHT } else { 0 };
+        let side = |v: i32| v.clamp(2 * i32::from(FRAME), 16_000) as u16;
+        let place = |v: i32| v.clamp(-32_000, 32_000);
+        let inside = |v: i32| v.clamp(0, 16_000) as i16;
+        let label_height = layout.label_height as u16;
         Self {
-            x: place(bounds.x),
-            y: y - i32::from(label),
-            width: side(bounds.width),
-            height: side(bounds.height) + label,
-            label,
+            x: place(layout.x),
+            y: place(layout.y),
+            width: side(layout.width),
+            height: side(layout.height),
+            box_y: inside(layout.box_y),
+            box_height: side(layout.box_height),
+            label_y: inside(layout.label_y),
+            label_height,
         }
     }
 
     fn shape(&self) -> Vec<Rectangle> {
-        let (w, top) = (self.width, self.label);
-        let h = self.height - top;
-        let rect = |x: u16, y: u16, width, height| Rectangle {
+        let (w, h, top) = (self.width, self.box_height, self.box_y);
+        let rect = |x: u16, y: i16, width, height| Rectangle {
             x: x as i16,
-            y: y as i16,
+            y,
             width,
             height,
         };
         let mut shape = vec![
             rect(0, top, w, FRAME),
-            rect(0, top + h - FRAME, w, FRAME),
+            rect(0, top + (h - FRAME) as i16, w, FRAME),
             rect(0, top, FRAME, h),
             rect(w - FRAME, top, FRAME, h),
         ];
-        if top > 0 {
-            shape.push(rect(0, 0, w, top));
+        if self.label_height > 0 {
+            shape.push(rect(0, self.label_y, w, self.label_height));
         }
         shape
     }
@@ -217,7 +248,7 @@ impl Layout {
 struct Surface(Option<X11Overlay>);
 
 impl OverlaySurface for Surface {
-    fn show(&mut self, bounds: Bounds, label: &str) -> Result<()> {
+    fn show(&mut self, frame: &OverlayFrame) -> Result<()> {
         if self.0.is_none() {
             if SessionKind::detect() == SessionKind::Wayland {
                 return Err(err(
@@ -228,7 +259,7 @@ impl OverlaySurface for Surface {
             self.0 = Some(X11Overlay::new()?);
         }
         match &self.0 {
-            Some(overlay) => overlay.show(bounds, label),
+            Some(overlay) => overlay.show(frame),
             None => Ok(()),
         }
     }
@@ -245,26 +276,39 @@ pub fn run_overlay_worker() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use desktop_core::Bounds;
+
+    fn frame(y: f64) -> OverlayFrame {
+        OverlayFrame {
+            bounds: Bounds {
+                x: 40.0,
+                y,
+                width: 100.0,
+                height: 30.0,
+            },
+            label: "Click Search".into(),
+            rgb: [0x25, 0x63, 0xEB],
+        }
+    }
 
     #[test]
     fn the_frame_surrounds_the_target_and_leaves_its_middle_open() {
-        let bounds = Bounds {
-            x: 40.0,
-            y: 10.0,
-            width: 100.0,
-            height: 30.0,
-        };
-        let layout = Layout::new(bounds, true);
-        // The label may leave the screen at the top; the frame never moves.
-        assert_eq!((layout.x, layout.y), (40, -12));
-        let covers = |x: i16, y: i16| {
+        let covers = |layout: &Layout, x: i16, y: i16| {
             layout.shape().iter().any(|r| {
                 x >= r.x && y >= r.y && x < r.x + r.width as i16 && y < r.y + r.height as i16
             })
         };
-        assert!(covers(0, 22) && covers(99, 51), "corners of the target");
-        assert!(covers(50, 5), "label");
-        assert!(!covers(50, 37), "middle of the target");
+        let layout = Layout::new(&frame(60.0), 1080);
+        assert_eq!((layout.x, layout.y), (40, 38));
+        assert!(covers(&layout, 0, 22) && covers(&layout, 99, 51), "corners");
+        assert!(covers(&layout, 50, 5), "label");
+        assert!(!covers(&layout, 50, 37), "middle of the target");
+        // Without room above, the label goes below; the frame never moves.
+        let layout = Layout::new(&frame(10.0), 1080);
+        assert_eq!((layout.x, layout.y), (40, 10));
+        assert!(covers(&layout, 0, 0) && covers(&layout, 99, 29), "corners");
+        assert!(covers(&layout, 50, 35), "label");
+        assert!(!covers(&layout, 50, 15), "middle of the target");
     }
 
     /// Needs a display, as CI gives with xvfb-run; says so when it has none.
@@ -275,13 +319,7 @@ mod tests {
             return;
         }
         let overlay = X11Overlay::new().unwrap();
-        let bounds = Bounds {
-            x: 40.0,
-            y: 60.0,
-            width: 100.0,
-            height: 30.0,
-        };
-        overlay.show(bounds, "Click Search").unwrap();
+        overlay.show(&frame(60.0)).unwrap();
         let c = &overlay.connection;
         let input = c
             .shape_get_rectangles(overlay.window, SK::INPUT)

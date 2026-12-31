@@ -3,25 +3,30 @@ package computer
 func ownedSelectors(values []Selector) []Selector {
 	out := append([]Selector(nil), values...)
 	for i := range out {
-		if out[i].Visual != nil {
-			v := *out[i].Visual
-			out[i].Visual = &v
-		}
-		if len(out[i].NativePath) > 0 {
-			out[i].NativePath = append([]uint32(nil), out[i].NativePath...)
-		}
-		if out[i].Backend != nil {
-			b := *out[i].Backend
-			if len(out[i].Backend.Fields) > 0 {
-				b.Fields = make(map[string]string, len(out[i].Backend.Fields))
-				for k, v := range out[i].Backend.Fields {
-					b.Fields[k] = v
-				}
-			}
-			out[i].Backend = &b
-		}
+		out[i] = ownedSelector(out[i])
 	}
 	return out
+}
+
+func ownedSelector(s Selector) Selector {
+	if s.Visual != nil {
+		v := *s.Visual
+		s.Visual = &v
+	}
+	if len(s.NativePath) > 0 {
+		s.NativePath = append([]uint32(nil), s.NativePath...)
+	}
+	if s.Backend != nil {
+		b := *s.Backend
+		if len(s.Backend.Fields) > 0 {
+			b.Fields = make(map[string]string, len(s.Backend.Fields))
+			for k, v := range s.Backend.Fields {
+				b.Fields[k] = v
+			}
+		}
+		s.Backend = &b
+	}
+	return s
 }
 
 func ownedAction(a Action) Action {
@@ -109,6 +114,12 @@ func ownedRecord(r Record) Record {
 		timing := *r.Timing
 		r.Timing = &timing
 	}
+	if len(r.NativePath) > 0 {
+		r.NativePath = append([]uint32(nil), r.NativePath...)
+	}
+	if len(r.LadderOrder) > 0 {
+		r.LadderOrder = append([]int(nil), r.LadderOrder...)
+	}
 	if r.Script != nil {
 		script := *r.Script
 		if script.EnvKeys != nil {
@@ -118,12 +129,6 @@ func ownedRecord(r Record) Record {
 			script.RiskFactors = append([]string(nil), script.RiskFactors...)
 		}
 		r.Script = &script
-	}
-	if len(r.NativePath) > 0 {
-		r.NativePath = append([]uint32(nil), r.NativePath...)
-	}
-	if len(r.LadderOrder) > 0 {
-		r.LadderOrder = append([]int(nil), r.LadderOrder...)
 	}
 	return r
 }

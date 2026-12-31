@@ -76,13 +76,12 @@ type accountingProxy struct {
 	srv       *http.Server
 	transport *http.Transport
 
-	watchCancel  context.CancelFunc
-	serveDone    chan struct{}
-	watchDone    chan struct{}
-	shutdownOnce sync.Once
-	shutdownErr  error
-	closeOnce    sync.Once
-	closeErr     error
+	watchCancel context.CancelFunc
+	serveDone   chan struct{}
+	watchDone   chan struct{}
+	shutdownErr error
+	closeOnce   sync.Once
+	closeErr    error
 
 	mu                 sync.Mutex
 	steps              int
@@ -166,8 +165,9 @@ func startAccountingProxy(ctx context.Context, cfg accountingProxyConfig) (*acco
 	go func() {
 		defer close(p.watchDone)
 		<-watchCtx.Done()
-		// Tear down the listener on episode context cancellation.
-		_ = p.shutdownServer()
+		// Tear down the listener when the episode's context is cancelled or Close
+		// is called.
+		p.shutdownErr = p.shutdownServer(watchCtx)
 	}()
 
 	return p, nil
@@ -177,25 +177,25 @@ func (p *accountingProxy) URL() string {
 	return p.listenURL
 }
 
-func (p *accountingProxy) shutdownServer() error {
-	p.shutdownOnce.Do(func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), proxyShutdownTimeout)
-		defer cancel()
-		err := p.srv.Shutdown(shutCtx)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			_ = p.srv.Close()
-			p.shutdownErr = err
-		}
-	})
-	return p.shutdownErr
+// shutdownServer stops the server, giving requests in flight proxyShutdownTimeout
+// although ctx is already cancelled.
+func (p *accountingProxy) shutdownServer(ctx context.Context) error {
+	shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), proxyShutdownTimeout)
+	defer cancel()
+	err := p.srv.Shutdown(shutCtx)
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		_ = p.srv.Close()
+		return err
+	}
+	return nil
 }
 
 func (p *accountingProxy) Close() error {
 	p.closeOnce.Do(func() {
 		p.watchCancel()
-		p.closeErr = p.shutdownServer()
 		<-p.serveDone
 		<-p.watchDone
+		p.closeErr = p.shutdownErr
 		p.transport.CloseIdleConnections()
 	})
 	return p.closeErr

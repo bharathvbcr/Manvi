@@ -206,7 +206,7 @@ func TestRunHidesReadbackOfSensitiveControls(t *testing.T) {
 
 func TestPasswordFieldIsHiddenWhateverTheBrokerSends(t *testing.T) {
 	o := observationFixture(t)
-	o.Nodes = []Node{{ID: "p", Role: "text_field", Name: "PIN", Password: true, Value: strPtr("1234")}}
+	o.Nodes = []Node{{ID: "p", Role: "text_field", Name: "PIN", Secure: true, Value: strPtr("1234")}}
 	safe, err := Sanitize(o, PrivacyPolicy{Surface: &o.Surface})
 	if err != nil {
 		t.Fatal(err)

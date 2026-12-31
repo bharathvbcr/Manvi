@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"image"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -137,9 +138,9 @@ func (p PrivacyPolicy) plan(nodes []Node) maskPlan {
 	m := p.matcher()
 	out := maskPlan{sensitive: make([]bool, len(nodes)), hide: make([]redacted, len(nodes))}
 	for i, n := range nodes {
-		// The broker has blacked out a password field already, if it is one that
+		// The broker has blacked out a secure field already, if it is one that
 		// does so; without a place there is nothing more to hide.
-		out.sensitive[i] = p.sensitiveWith(m, n) || (n.Password && validBounds(n.Bounds))
+		out.sensitive[i] = p.sensitiveWith(m, n) || (n.Secure && validBounds(n.Bounds))
 	}
 	m.markSplit(nodes, &out)
 	if p.memory != nil {
@@ -153,6 +154,14 @@ func (p PrivacyPolicy) sensitive(n Node) bool { return p.sensitiveWith(p.matcher
 
 func (p PrivacyPolicy) sensitiveWith(m secretMatcher, n Node) bool {
 	for _, target := range p.SensitiveTargets {
+		if len(target.NativePath) > 0 && target.Role == "" && target.Name == "" && target.Identifier == "" {
+			// The path is all there is to go by. Beside another attribute it is not
+			// asked for: the control stays protected when it moves.
+			if slices.Equal(target.NativePath, n.Handle.osPath()) {
+				return true
+			}
+			continue
+		}
 		if (target.Role == "" || target.Role == n.Role) && (target.Name == "" || target.Name == n.Name) && (target.Identifier == "" || (n.Identifier != nil && target.Identifier == *n.Identifier)) {
 			return true
 		}

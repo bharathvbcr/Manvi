@@ -13,6 +13,7 @@ use std::{
 const PUMP_INTERVAL: Duration = Duration::from_millis(50);
 /// The side of the box around a marked point.
 const POINTER_SIZE: f64 = 24.0;
+const AMBER: [u8; 3] = [0xFF, 0xB3, 0x00];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -42,7 +43,10 @@ pub struct OverlayCommand {
     pub y: Option<f64>,
     #[serde(default)]
     pub label: Option<String>,
-    /// How long the mark stays; without it, until the next command.
+    /// The tint as `#RRGGBB`; anything else is drawn in the default amber.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// How long the mark stays; without it, or at 0, until the next command.
     #[serde(default)]
     pub duration_ms: Option<u64>,
 }
@@ -74,6 +78,16 @@ impl OverlayCommand {
             return Err(err(
                 "invalid_overlay",
                 "Overlay label must be bounded and contain no NUL",
+            ));
+        }
+        if self
+            .color
+            .as_deref()
+            .is_some_and(|s| s.len() > 32 || s.contains('\0'))
+        {
+            return Err(err(
+                "invalid_overlay",
+                "Overlay color must be bounded and contain no NUL",
             ));
         }
         if let Some(b) = self.bounds
@@ -130,20 +144,32 @@ impl OverlayCommand {
     }
 
     /// The box to mark, or none to clear. A bare point gets a small box around
-    /// it.
-    fn frame(&self) -> Option<Bounds> {
-        if self.verb == OverlayVerb::Clear {
-            return None;
+    /// it. A pointer prefers its exact point; anything else the bounds it names.
+    pub fn frame(&self) -> Option<Bounds> {
+        let point = self.x.zip(self.y).map(|(x, y)| Bounds {
+            x: x - POINTER_SIZE / 2.0,
+            y: y - POINTER_SIZE / 2.0,
+            width: POINTER_SIZE,
+            height: POINTER_SIZE,
+        });
+        match self.verb {
+            OverlayVerb::Clear => None,
+            OverlayVerb::Pointer => point.or(self.bounds),
+            OverlayVerb::Highlight | OverlayVerb::Callout => self.bounds.or(point),
         }
-        self.bounds.or_else(|| {
-            let (x, y) = (self.x?, self.y?);
-            Some(Bounds {
-                x: x - POINTER_SIZE / 2.0,
-                y: y - POINTER_SIZE / 2.0,
-                width: POINTER_SIZE,
-                height: POINTER_SIZE,
+    }
+
+    /// The requested `#RRGGBB` tint, or the default amber.
+    pub fn rgb(&self) -> [u8; 3] {
+        self.color
+            .as_deref()
+            .and_then(|s| s.strip_prefix('#'))
+            .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .map_or(AMBER, |v| {
+                let [_, r, g, b] = v.to_be_bytes();
+                [r, g, b]
             })
-        })
     }
 
     /// The answer to this command once it is carried out.
@@ -171,11 +197,78 @@ pub struct OverlayReceipt {
     pub dispatched_at_ms: u64,
 }
 
+/// What an [`OverlaySurface`] has to put on the screen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayFrame {
+    /// The target, in desktop coordinates.
+    pub bounds: Bounds,
+    pub label: String,
+    pub rgb: [u8; 3],
+}
+
+/// Where an overlay window and its two parts go: the box always exactly on the
+/// target, the label wherever the screen has room for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayLayout {
+    /// Screen position and size of the window that holds both parts.
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    /// Offsets of the box and the label from the top of that window.
+    pub box_y: i32,
+    pub label_y: i32,
+    pub box_height: i32,
+    /// 0 without a label.
+    pub label_height: i32,
+}
+
+impl OverlayFrame {
+    /// Lays the label out above the target, below it when the screen between
+    /// `screen_top` and `screen_bottom` ends first, and over its upper edge when
+    /// neither side has room. The screen's top is negative on a monitor placed
+    /// above the primary one.
+    pub fn layout(&self, label_height: i32, screen_top: i32, screen_bottom: i32) -> OverlayLayout {
+        let label_height = if self.label.is_empty() {
+            0
+        } else {
+            label_height
+        };
+        let top = self.bounds.y.round() as i32;
+        let box_height = (self.bounds.height.round() as i32).max(4);
+        let above = top.saturating_sub(label_height) >= screen_top;
+        let below = top.saturating_add(box_height).saturating_add(label_height) <= screen_bottom;
+        let (y, height, box_y, label_y) = if above {
+            let y = top.saturating_sub(label_height);
+            (y, box_height.saturating_add(label_height), label_height, 0)
+        } else if below {
+            (top, box_height.saturating_add(label_height), 0, box_height)
+        } else {
+            (top, box_height.max(label_height), 0, 0)
+        };
+        OverlayLayout {
+            x: self.bounds.x.round() as i32,
+            y,
+            width: (self.bounds.width.round() as i32).max(4),
+            height,
+            box_y,
+            label_y,
+            box_height,
+            label_height,
+        }
+    }
+
+    /// Whether text on the tint is readable in black rather than in white.
+    pub fn dark_ink(&self) -> bool {
+        let [r, g, b] = self.rgb.map(u32::from);
+        r * 3 + g * 6 + b > 1_280
+    }
+}
+
 /// A click-through window that marks a place on the desktop.
 pub trait OverlaySurface {
-    /// Draws a frame around `bounds` (desktop coordinates) with `label` at it,
-    /// instead of what was drawn before.
-    fn show(&mut self, bounds: Bounds, label: &str) -> Result<()>;
+    /// Draws `frame`, instead of what was drawn before.
+    fn show(&mut self, frame: &OverlayFrame) -> Result<()>;
     fn clear(&mut self);
     /// Handles pending window events.
     fn pump(&mut self) {}
@@ -189,13 +282,18 @@ fn answer(
     let command: OverlayCommand =
         serde_json::from_slice(line).map_err(|e| err("invalid_overlay", e.to_string()))?;
     command.validate()?;
-    let Some(frame) = command.frame() else {
+    let Some(bounds) = command.frame() else {
         surface.clear();
         return Ok((command.receipt(), None));
     };
-    surface.show(frame, command.label.as_deref().unwrap_or_default())?;
+    surface.show(&OverlayFrame {
+        bounds,
+        label: command.label.clone().unwrap_or_default(),
+        rgb: command.rgb(),
+    })?;
     let expires = command
         .duration_ms
+        .filter(|ms| *ms > 0)
         .and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     Ok((command.receipt(), expires))
 }
@@ -276,6 +374,7 @@ mod tests {
             x: None,
             y: None,
             label: Some(label.into()),
+            color: None,
             duration_ms: None,
         }
     }
@@ -338,13 +437,80 @@ mod tests {
         let frame = pointer.frame().unwrap();
         assert_eq!((frame.x, frame.y), (88.0, 38.0));
         assert_eq!((frame.width, frame.height), (POINTER_SIZE, POINTER_SIZE));
+        // With both given, a pointer goes to its point and a highlight to its box.
+        let both = OverlayCommand {
+            bounds: shown("").bounds,
+            ..pointer
+        };
+        assert_eq!(both.frame(), Some(frame));
+        let highlight = OverlayCommand {
+            verb: OverlayVerb::Highlight,
+            ..both
+        };
+        assert_eq!(highlight.frame(), highlight.bounds);
+    }
+
+    #[test]
+    fn a_color_tints_the_mark_and_anything_else_is_amber() {
+        let tinted = |color: &str| OverlayCommand {
+            color: Some(color.into()),
+            ..shown("")
+        };
+        assert_eq!(shown("").rgb(), AMBER);
+        assert_eq!(tinted("#0a80fF").rgb(), [0x0A, 0x80, 0xFF]);
+        for odd in ["blue", "#0a80f", "#0a80fff", "#+a80ff", "0a80ff"] {
+            tinted(odd).validate().unwrap();
+            assert_eq!(tinted(odd).rgb(), AMBER, "{odd}");
+        }
+        for bad in ["#0a80f\0".to_string(), "#".repeat(33)] {
+            assert_eq!(tinted(&bad).validate().unwrap_err().code, "invalid_overlay");
+        }
+    }
+
+    #[test]
+    fn overlay_box_stays_on_its_target_wherever_the_label_goes() {
+        let at = |y: f64, height: f64, label: &str| OverlayFrame {
+            bounds: Bounds {
+                x: 40.0,
+                y,
+                width: 200.0,
+                height,
+            },
+            label: label.into(),
+            rgb: AMBER,
+        };
+        // (frame, screen top, window y, box offset, label offset)
+        for (frame, screen_top, y, box_y, label_y) in [
+            (at(300.0, 30.0, "Press"), 0, 278, 22, 0),
+            // No room above: the label goes below and the box does not move.
+            (at(4.0, 30.0, "Press"), 0, 4, 0, 30),
+            // A monitor above the primary one has room at negative coordinates.
+            (at(-500.0, 30.0, "Press"), -1080, -522, 22, 0),
+            (at(-1078.0, 30.0, "Press"), -1080, -1078, 0, 30),
+            // A target as tall as the screen gets its label over the upper edge.
+            (at(0.0, 1080.0, "Press"), 0, 0, 0, 0),
+            (at(4.0, 30.0, ""), 0, 4, 0, 0),
+        ] {
+            let layout = frame.layout(22, screen_top, screen_top + 1080);
+            assert_eq!(
+                (layout.y, layout.box_y, layout.label_y),
+                (y, box_y, label_y),
+                "{frame:?}"
+            );
+            assert_eq!(f64::from(layout.y + layout.box_y), frame.bounds.y);
+            assert_eq!(f64::from(layout.box_height), frame.bounds.height);
+            assert!(layout.height >= layout.box_y + layout.box_height);
+            assert!(layout.height >= layout.label_y + layout.label_height);
+            let label = layout.y + layout.label_y;
+            assert!(label >= screen_top && label + layout.label_height <= screen_top + 1080);
+        }
     }
 
     #[test]
     fn a_mark_goes_away_after_its_duration() {
         struct Timed(mpsc::Sender<()>);
         impl OverlaySurface for Timed {
-            fn show(&mut self, _: Bounds, _: &str) -> Result<()> {
+            fn show(&mut self, _: &OverlayFrame) -> Result<()> {
                 Ok(())
             }
             fn clear(&mut self) {
@@ -374,9 +540,9 @@ mod tests {
         #[derive(Default)]
         struct Fake(Vec<String>);
         impl OverlaySurface for Fake {
-            fn show(&mut self, _: Bounds, label: &str) -> Result<()> {
-                self.0.push(label.into());
-                if label == "refused" {
+            fn show(&mut self, frame: &OverlayFrame) -> Result<()> {
+                self.0.push(frame.label.clone());
+                if frame.label == "refused" {
                     return Err(err("native_api", "no"));
                 }
                 Ok(())

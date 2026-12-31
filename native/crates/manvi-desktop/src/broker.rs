@@ -751,6 +751,13 @@ fn dispatch(
                     "Visual input always requires explicit approval",
                 ));
             }
+            // A tree position alone names whatever control sits there next.
+            if selector.name.is_none() && selector.identifier.is_none() {
+                return Err(error(
+                    "invalid_policy",
+                    "A read-only target must be named by its name or identifier",
+                ));
+            }
         }
         if attach.focus && pending.values().any(|p| owns_input(&p.request)) {
             return Err(error(
@@ -1323,14 +1330,15 @@ fn cache_observation(session: &mut Session, mut observed: Observation) -> Result
     // after our own actions so intervening hardware input cannot be forgotten by
     // merely requesting another observation.
     session.input_stamp = observed.input_stamp.take();
-    if let Some(window) = observed.surface.os_window() {
-        session.window = window;
+    let window = observed.surface.os_window();
+    if let Some(window) = &window {
+        session.window = window.clone();
     }
     session.approvals.clear();
     session.visual_targets.clear();
     // Without pixels there is nothing to encode, and the frame the client holds
     // stays the baseline.
-    let value = if session.screen_delta && observed.mode.is_bracketed() {
+    let mut value = if session.screen_delta && observed.mode.is_bracketed() {
         let delta = session.delta_state.get_or_insert_with(RegionDelta::new);
         let ts = if observed.captured_at_ms > 0 {
             observed.captured_at_ms
@@ -1344,6 +1352,11 @@ fn cache_observation(session: &mut Session, mut observed: Observation) -> Result
         serde_json::to_value(&observed)
             .map_err(|e| DesktopError::new("serialization", e.to_string()))?
     };
+    // Clients from before `surface` read the window here, as on attach and focus.
+    if let Some(window) = window {
+        value["window"] = serde_json::to_value(window)
+            .map_err(|e| DesktopError::new("serialization", e.to_string()))?;
+    }
     // Always retain the full uncropped observation in broker memory for visual
     // target matching (`resolve_target`).
     session.observation = Some(observed);
@@ -1490,6 +1503,11 @@ fn completed(
             }
             if request.op == "observe" {
                 let mut observation: Observation = decode(value)?;
+                // Platform helpers skip these already. A value that got past one
+                // still stops here, before it can leave the broker.
+                for node in observation.nodes.iter_mut().filter(|n| n.secure) {
+                    node.value = None;
+                }
                 if observation.unchanged {
                     adopt_previous_pixels(session, &mut observation)?;
                 }
@@ -1512,6 +1530,12 @@ fn completed(
                 // The helper answered after native work, so an answer that
                 // cannot be read says nothing about whether input was sent.
                 let mut receipt: Receipt = decode(value).map_err(DesktopError::uncertain)?;
+                if let Some(readback) = &mut receipt.readback
+                    && readback.target_secure
+                {
+                    readback.target_value = None;
+                    readback.previous_value = None;
+                }
                 if let Some(stamp) = receipt.input_stamp.take() {
                     session.input_stamp = Some(stamp);
                 }
@@ -2086,23 +2110,30 @@ mod tests {
     }
 
     #[test]
-    fn visual_targets_cannot_enter_trusted_read_allowance() {
+    fn unnamed_targets_cannot_enter_trusted_read_allowance() {
         let (sessions, _) = visual_fixture();
         let anchor = &sessions["session"].visual_targets["visual-fixture"].1;
-        let request = Request {
-            id: "attach".into(),
-            op: "attach".into(),
-            session_id: None,
-            run_id: Some("run".into()),
-            epoch: None,
-            payload: json!({"pid":42,"read_only_targets":[{"visual":anchor}]}),
-        };
-        assert_eq!(
-            dispatch_without_helper(&request, &mut HashMap::new())
-                .unwrap_err()
-                .code,
-            "invalid_policy"
-        );
+        for selector in [
+            json!({"visual": anchor}),
+            // A place in the tree or in another backend does not say what a control does.
+            json!({"native_path": [0, 1]}),
+            json!({"backend": {"kind": "dom", "locator": "#go"}}),
+        ] {
+            let request = Request {
+                id: "attach".into(),
+                op: "attach".into(),
+                session_id: None,
+                run_id: Some("run".into()),
+                epoch: None,
+                payload: json!({"pid":42,"read_only_targets":[selector]}),
+            };
+            assert_eq!(
+                dispatch_without_helper(&request, &mut HashMap::new())
+                    .unwrap_err()
+                    .code,
+                "invalid_policy"
+            );
+        }
     }
     #[test]
     fn read_effect_cannot_bypass_form_input_policy() {
@@ -2398,7 +2429,14 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        other.try_lock().unwrap();
+        // spawn returns once exec closes its status pipe, which can be a moment
+        // before exec closes the lease. The helper blocks until it is dropped, so
+        // one that had inherited the lease would hold it for the whole wait.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Err(e) = other.try_lock() {
+            assert!(Instant::now() < deadline, "helper holds the lease: {e}");
+            thread::sleep(Duration::from_millis(5));
+        }
         drop(child);
         drop(other);
         std::fs::remove_file(path).unwrap();
@@ -2734,6 +2772,92 @@ mod tests {
         assert!(val.get("verified_t").is_none());
         assert!(val.get("heartbeat").is_none());
         assert!(val["screenshot"].get("delta_rect").is_none());
+        assert!(val["window"]["pid"].is_u64());
+        assert_eq!(val["window"]["pid"], val["surface"]["pid"]);
+    }
+
+    #[test]
+    fn a_delta_only_follows_a_frame_the_client_says_it_holds() {
+        let (mut sessions, _) = fixture();
+        let session = sessions.get_mut("session").unwrap();
+        let mut delta = RegionDelta::new();
+        let mut obs = session.observation.clone().unwrap();
+        obs.screenshot.as_mut().unwrap().base64 = test_png_base64(16, 16, [9, 9, 9], None);
+        obs.observation_id = "first".into();
+        delta.encode_observation(&obs, 1_000).unwrap();
+        for (base, full) in [
+            (Some("first"), false),
+            (Some("other"), true),
+            (Some("first"), false),
+            (None, true),
+        ] {
+            delta.expect_baseline(base);
+            let wire = delta.encode_observation(&obs, 1_100).unwrap();
+            assert_eq!(wire.pixels().is_some(), full, "base {base:?}");
+        }
+        // Without pixels nothing is claimed, and the next frame is whole again.
+        let blind = Observation {
+            screenshot: None,
+            ..obs.clone()
+        };
+        let wire = delta.encode_observation(&blind, 1_200).unwrap();
+        assert!(wire.changed_rect.is_none() && wire.verified_t.is_none());
+        let wire = delta.encode_observation(&obs, 1_300).unwrap();
+        assert!(wire.pixels().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_values_a_helper_reported_stop_in_the_broker() {
+        let _fixture_guard = CHILD_FIXTURE_LOCK.lock().unwrap();
+        let answered = |op: &str, answer: Value, sessions: &mut HashMap<String, Session>| {
+            let (_, mut request) = fixture();
+            request.op = op.into();
+            if op == "observe" {
+                request.payload = Value::Null;
+            }
+            let (tx, _rx) = mpsc::sync_channel(1);
+            let mut command = Command::new("sleep");
+            command.arg("30");
+            completed(
+                Pending {
+                    worker: SessionWorker::spawn(command, tx, None).unwrap(),
+                    request,
+                    started: Instant::now(),
+                    deadline: Duration::from_secs(5),
+                    worker_spawn_ms: 0,
+                    action_binding: Some("binding".into()),
+                },
+                Ok(answer),
+                sessions,
+                &mut 0,
+                &mut None,
+                &HashMap::new(),
+            )
+            .unwrap();
+        };
+        let (mut sessions, _) = fixture();
+        let mut observed = sessions["session"].observation.clone().unwrap();
+        observed.nodes[0].secure = true;
+        observed.nodes[0].value = Some("hunter2".into());
+        answered("observe", json!(observed), &mut sessions);
+        let kept = sessions["session"].observation.as_ref().unwrap();
+        assert_ne!(kept.observation_id, "observed");
+        assert_eq!(kept.nodes[0].value, None);
+
+        let receipt = json!({
+            "action_id": "a", "delivery": "sent", "dispatched_at_ms": 1, "verified": false,
+            "readback": {
+                "observed": true, "changed": true, "target_secure": true,
+                "target_value": "hunter2", "previous_value": "hunter1"
+            }
+        });
+        answered("act", receipt, &mut sessions);
+        let actions = &sessions["session"].actions;
+        let (_, response) = actions.values().next().unwrap();
+        let wire = serde_json::to_string(response).unwrap();
+        assert!(response.ok, "{wire}");
+        assert!(!wire.contains("hunter"), "{wire}");
     }
 
     #[test]
@@ -3832,6 +3956,19 @@ mod tests {
             assert_eq!(shown["action_id"], "guide:1");
         }
         assert!(sessions["session"].overlay.is_some());
+
+        // A command the helper refuses takes the mark before it down as well.
+        let refusal = Response::failure("overlay", error("native_api", "no"));
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "while read -r _; do printf '%s\\n' \"$0\"; done"])
+            .arg(serde_json::to_string(&refusal).unwrap());
+        sessions.get_mut("session").unwrap().overlay =
+            Some(OverlayProcess::spawn(command).unwrap());
+        let failed =
+            dispatch_without_helper(&overlay(highlight.clone()), &mut sessions).unwrap_err();
+        assert_eq!(failed.code, "native_api");
+        assert!(sessions["session"].overlay.is_none());
 
         // Geometry of an observation that is no longer current is refused.
         highlight["observation_id"] = json!("older");

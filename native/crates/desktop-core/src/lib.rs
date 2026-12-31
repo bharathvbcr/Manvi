@@ -26,7 +26,10 @@ pub use chord::{
 };
 pub use frame::{BgraFrame, MAX_SCREENSHOT_BYTES, encode_screenshot};
 pub use ocr::{OCR_TEXT_SOURCE, OcrEngine};
-pub use overlay::{OverlayCommand, OverlayReceipt, OverlaySurface, OverlayVerb, serve_overlay};
+pub use overlay::{
+    OverlayCommand, OverlayFrame, OverlayLayout, OverlayReceipt, OverlaySurface, OverlayVerb,
+    serve_overlay,
+};
 pub use privacy::{
     CapturePlan, PASSWORD_MANAGER_APPS, PASSWORD_MANAGER_TITLES, TargetBinding, VisibleWindow,
     blackout_rgba, hidden_after_grab, is_password_manager, is_password_node, mask_password_fields,
@@ -581,7 +584,7 @@ pub struct Node {
     /// The platform calls this a password field. Its value is never read and
     /// its pixels are blacked out before the image leaves the helper.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub password: bool,
+    pub secure: bool,
     /// `on`, `off` or `mixed` for a control that has such a state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toggle_state: Option<String>,
@@ -1281,7 +1284,7 @@ pub fn state_fingerprint(nodes: &[Node]) -> Result<String> {
                 n.enabled,
                 n.editable,
                 &n.actions,
-                n.password,
+                n.secure,
                 &n.toggle_state,
                 n.focused,
             ))
@@ -1332,8 +1335,8 @@ pub fn state_difference(expected: &[Node], actual: &[Node]) -> String {
             if before.actions != after.actions {
                 fields.push("actions");
             }
-            if before.password != after.password {
-                fields.push("password");
+            if before.secure != after.secure {
+                fields.push("secure");
             }
             if before.toggle_state != after.toggle_state {
                 fields.push("toggle_state");

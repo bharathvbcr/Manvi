@@ -70,66 +70,45 @@ func cloneRuntimeHints(h *RuntimeHints) *RuntimeHints {
 	return out
 }
 
-// hintedLadder is the order in which a command tries the rungs of its target.
-// order names each by its place in the compiled ladder; a fallback comes after
-// all of those.
-type hintedLadder struct {
-	target   string
-	rungs    []workflow.Selector
-	order    []int
-	compiled int
-}
-
-// apply returns command with the ladder its hints ask for. No compiled rung is
-// dropped.
-func (h *RuntimeHints) apply(command workflow.Command) (workflow.Command, hintedLadder) {
-	name, compiled := command.Step.Target, command.Selector.Ladder()
-	out := hintedLadder{target: name, compiled: len(compiled)}
+// orderedLadder permutes compiled rungs according to hints.TargetOrder[targetName]
+// and optionally appends policy-verified native_path or visual fallbacks from
+// hints.FallbackSelectors[targetName]. It never drops a compiled rung. The second
+// result is each rung's compiled index, or len(compiled)+n for fallback n.
+func orderedLadder(targetName string, target workflow.Selector, step workflow.Step, hints *RuntimeHints) ([]workflow.Selector, []int) {
+	compiled := target.Ladder()
+	if hints == nil || targetName == "" {
+		order := make([]int, len(compiled))
+		for i := range compiled {
+			order[i] = i
+		}
+		return compiled, order
+	}
 	seen := make([]bool, len(compiled))
-	add := func(i int) {
-		if i >= 0 && i < len(compiled) && !seen[i] {
-			seen[i] = true
-			out.rungs, out.order = append(out.rungs, compiled[i]), append(out.order, i)
+	rungs := make([]workflow.Selector, 0, len(compiled))
+	order := make([]int, 0, len(compiled))
+	for _, idx := range hints.TargetOrder[targetName] {
+		if idx < 0 || idx >= len(compiled) || seen[idx] {
+			continue
+		}
+		seen[idx] = true
+		rungs = append(rungs, compiled[idx])
+		order = append(order, idx)
+	}
+	for i, rung := range compiled {
+		if !seen[i] {
+			rungs = append(rungs, rung)
+			order = append(order, i)
 		}
 	}
-	if h != nil && name != "" {
-		for _, i := range h.TargetOrder[name] {
-			add(i)
+	for j, fb := range hints.FallbackSelectors[targetName] {
+		if fb.ValidateFallback(step) != nil {
+			continue
 		}
+		rungs = append(rungs, fb.Clone())
+		order = append(order, len(compiled)+j)
 	}
-	for i := range compiled {
-		add(i)
-	}
-	if h == nil || name == "" {
-		return command, out
-	}
-	for j, rung := range h.FallbackSelectors[name] {
-		if rung.ValidateFallback(command.Step) == nil {
-			out.rungs, out.order = append(out.rungs, rung.Clone()), append(out.order, len(compiled)+j)
-		}
-	}
-	command.Selector = workflow.Selector{Strategies: out.rungs}
-	return command, out
+	return rungs, order
 }
-
-// index is the compiled place of the rung tried at position i.
-func (l hintedLadder) index(i int) int {
-	if i < len(l.order) {
-		return l.order[i]
-	}
-	return i
-}
-
-// stamp says in o which rung matched, as the reducer counts them.
-func (l hintedLadder) stamp(o *workflow.Observation, i int) {
-	o.StrategyIndex = l.index(i)
-	if o.StrategyIndex >= l.compiled && i < len(l.rungs) {
-		rung := l.rungs[i].Clone()
-		o.Fallback = &rung
-	}
-}
-
-func (l hintedLadder) note(r *workResult) { r.target, r.ladderOrder = l.target, l.order }
 
 type autoRecoveryTracker struct {
 	mu     sync.Mutex
@@ -257,17 +236,19 @@ func boundedStartupSettle(hints *RuntimeHints, limits workflow.Limits) time.Dura
 }
 
 // tryRuntimeAutoRecovery presses one button that a hint names, if the step's
-// target is missing and the button is one the host lets a model press.
+// target is missing and the button is one the host lets a model press. A press
+// that is refused before dispatch changes nothing: the step goes on as if the rule
+// had not been there.
 func tryRuntimeAutoRecovery(ctx context.Context, opts RunOptions, session Session, raw Observation, command workflow.Command) (bool, error) {
 	if opts.Hints == nil || opts.autoTracker == nil || !opts.Mode.AllowsInput() {
 		return false, nil
 	}
 	for _, rule := range opts.Hints.AutoRecoveries {
-		if rule.ID == "" || (rule.ActionKind != "press" && rule.ActionKind != "click") || !opts.Mode.AllowsActionKind(rule.ActionKind) || !rule.blocked(raw) {
+		if rule.ID == "" || (rule.ActionKind != "press" && rule.ActionKind != "click") || modeRefusesKind(opts.Mode, session, rule.ActionKind) != nil || !rule.blocked(raw) {
 			continue
 		}
 		node, err := opts.Desktop.Resolve(ctx, session, raw.ID, rule.Target)
-		if err != nil {
+		if err != nil || !node.Enabled {
 			continue
 		}
 		if _, err := recoverySelector(raw, node.ID, opts.ReadOnlyAllowlist); err != nil {
@@ -284,13 +265,16 @@ func tryRuntimeAutoRecovery(ctx context.Context, opts RunOptions, session Sessio
 			Kind:          rule.ActionKind,
 			Effect:        "read",
 			RecoveryScope: fmt.Sprintf("runtime:%s:%d", rule.ID, count),
-			Sensitive:     opts.Privacy.hidesNode(&node),
+			Sensitive:     opts.Privacy.protects(node),
 		}
 		rec := Record{
 			Kind: "action_started", Stage: "runtime_recovery", StepKind: rule.ActionKind, ActionID: a.ActionID,
 			Actor: "recovery", Epoch: session.Epoch, RecoveryID: rule.ID, Target: command.Step.Target,
 		}
 		if err := opts.OnRecord(rec); err != nil {
+			return false, err
+		}
+		if err := ctx.Err(); err != nil {
 			return false, err
 		}
 		if !opts.press.begin() {
@@ -312,16 +296,15 @@ func tryRuntimeAutoRecovery(ctx context.Context, opts RunOptions, session Sessio
 			rec.Reason = actErr.Error()
 		}
 		if err := opts.OnRecord(rec); err != nil {
-			return false, err
+			return false, errors.Join(actErr, err)
 		}
 		switch delivery {
 		case "sent":
 			return true, nil
 		case "not_sent":
-			// Nothing was pressed: the step goes on as if there were no rule.
-			return false, nil
+			// Nothing was pressed. Another rule may still fit.
 		default:
-			return false, actErr
+			return false, errors.Join(actErr, fmt.Errorf("outcome of learned recovery %s is unknown", rule.ID))
 		}
 	}
 	return false, nil

@@ -47,8 +47,7 @@ func IsGuideVerb(verb string) bool { return GuideVerbs[verb] }
 
 // OverlayCommand instructs the native broker to draw or clear a non-mutating,
 // click-through visual guide overlay without stealing focus or altering the
-// target application's accessibility tree. Each command takes the place of what
-// was shown before it.
+// target application's accessibility tree.
 type OverlayCommand struct {
 	ActionID string `json:"action_id"`
 	// ObservationID, when set, must name the session's current observation.
@@ -58,8 +57,10 @@ type OverlayCommand struct {
 	X             *float64 `json:"x,omitempty"`
 	Y             *float64 `json:"y,omitempty"`
 	Label         string   `json:"label,omitempty"`
-	// DurationMS is how long the mark stays; zero leaves it until the next
-	// command.
+	// Color is an optional "#RRGGBB" tint. Any other value draws the default.
+	Color string `json:"color,omitempty"`
+	// DurationMS removes the overlay after that long. Zero leaves it up until it is
+	// replaced, cleared, or the session ends.
 	DurationMS uint64 `json:"duration_ms,omitempty"`
 }
 
@@ -76,6 +77,9 @@ func (c OverlayCommand) Validate() error {
 	}
 	if len(c.Label) > 1024 || strings.ContainsRune(c.Label, '\x00') {
 		return errors.New("overlay label must be bounded and contain no NUL")
+	}
+	if len(c.Color) > 32 || strings.ContainsRune(c.Color, '\x00') {
+		return errors.New("overlay color must be bounded and contain no NUL")
 	}
 	if c.Bounds != nil {
 		b := c.Bounds
@@ -123,8 +127,10 @@ func (c OverlayCommand) Scrub(clean func(string) string) OverlayCommand {
 	return c
 }
 
-// OverlayReceipt confirms a non-mutating overlay operation rendered by the broker.
-// Rendered says whether a mark is on the screen now, so it is false after clear.
+// OverlayReceipt reports a non-mutating overlay operation. The broker sends one
+// only after the native overlay window confirmed the change, so Rendered means
+// a mark is on the screen now and is false after clear; a failure to draw is an
+// error instead.
 type OverlayReceipt struct {
 	ActionID       string `json:"action_id"`
 	Verb           string `json:"verb"`

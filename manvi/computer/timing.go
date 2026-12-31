@@ -17,6 +17,12 @@ const (
 // modeled on monotonic per-stage instrumentation (observation, transport,
 // inference, dispatch, app_response, feedback, line, total).
 //
+// These are the clocks of whoever decides the actions: only that host can time
+// model inference, transport, and feedback, so the runner never fills them in
+// and a host attaches them to its own Records. They are distinct from
+// ObservationTimings and ReceiptTimings, which break one broker operation into
+// the native phases the broker and client measured themselves.
+//
 // All fields are exported value types so ownedRecord and Jarvis's ownedCopy
 // copy ActionTiming without hidden references.
 type ActionTiming struct {

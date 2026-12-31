@@ -1030,10 +1030,10 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 				return &Error{Code: ErrInternal, Message: fmt.Sprintf("open budget ledger: %v", ledgerErr)}
 			}
 
-			metered, outerAuthority := prReviewMetering(baseProvider)
+			metered, outerAuthority, pricePolicy := prReviewMetering(baseProvider)
 			unpriced = false
 			if endpointClass == PRReviewEndpointLoopback {
-				probe := &budget.Provider{Inner: metered}
+				probe := &budget.Provider{Inner: metered, PricePolicy: pricePolicy}
 				for _, p := range personas {
 					if _, ok := probe.PriceOf(p.Model); !ok {
 						unpriced = true
@@ -1049,9 +1049,10 @@ func (m *PRReviewModule) RunPRReview(ctx context.Context, params PRReviewParams)
 					authority = budget.Stack(outerAuthority, ledger)
 				}
 				meteredProvider = &budget.Provider{
-					Inner:      metered,
-					Authorizer: authority,
-					TaskID:     prReviewTaskID(params),
+					Inner:       metered,
+					Authorizer:  authority,
+					PricePolicy: pricePolicy,
+					TaskID:      prReviewTaskID(params),
 				}
 				egressInner = meteredProvider
 			}
@@ -3287,9 +3288,10 @@ func (m *PRReviewModule) prReviewerShareProviders(ctx context.Context, ledger *b
 		}
 		set.providers[i] = &redact.Provider{
 			Inner: &budget.Provider{
-				Inner:      metered.Inner,
-				Authorizer: budget.Stack(metered.Authority(), own),
-				TaskID:     metered.TaskID,
+				Inner:       metered.Inner,
+				Authorizer:  budget.Stack(metered.Authority(), own),
+				PricePolicy: metered.EffectivePricePolicy(),
+				TaskID:      metered.TaskID,
 			},
 			DCRedact:         egress.DCRedact,
 			Credentials:      egress.Credentials,

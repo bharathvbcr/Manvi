@@ -54,8 +54,8 @@ func (r PixelRect) Inside(w, h uint32) bool {
 	return r.Width > 0 && r.Height > 0 && uint64(r.X)+uint64(r.Width) <= uint64(w) && uint64(r.Y)+uint64(r.Height) <= uint64(h)
 }
 
-// minVisualSimilarity is the least share of pixels that can still be called a
-// match. The native matcher has the same limit.
+// minVisualSimilarity is the loosest match an anchor may ask for. Below it, a
+// match no longer says that the pixels are those of the reviewed control.
 const minVisualSimilarity = 0.8
 
 // Admits reports whether matched can be a match of a: of its exact size and in
@@ -76,14 +76,14 @@ func (a VisualAnchor) Validate() error {
 	if a.Width < 8 || a.Width > 128 || a.Height < 8 || a.Height > 128 || a.FrameWidth == 0 || a.FrameHeight == 0 || uint64(a.FrameWidth)*uint64(a.FrameHeight) > 8_000_000 || !positive(a.WindowWidth) || !positive(a.WindowHeight) || !positive(a.Scale) || a.Scale > 8 || !a.Search.Inside(a.FrameWidth, a.FrameHeight) || a.Search.Width < a.Width || a.Search.Height < a.Height || a.Click.X >= a.Width || a.Click.Y >= a.Height {
 		return errors.New("visual anchor geometry is invalid or exceeds limits")
 	}
-	if a.ScaleTolerance < 0 || a.ScaleTolerance > 2 || math.IsNaN(a.ScaleTolerance) || math.IsInf(a.ScaleTolerance, 0) {
-		return errors.New("visual scale_tolerance must be in [0, 2]")
+	if a.ScaleTolerance < 0 || a.ScaleTolerance > 1 || math.IsNaN(a.ScaleTolerance) || math.IsInf(a.ScaleTolerance, 0) {
+		return errors.New("visual scale_tolerance must be in [0, 1]")
 	}
 	if a.MaxChannelDiff > 64 {
 		return errors.New("visual max_channel_diff exceeds 64")
 	}
 	if a.MinSimilarity != 0 && !(a.MinSimilarity >= minVisualSimilarity && a.MinSimilarity <= 1) {
-		return errors.New("visual min_similarity must be 0 or in [0.8, 1]")
+		return errors.New("visual min_similarity must be zero (exact) or in [0.8, 1]")
 	}
 	if uint64(a.Search.Width-a.Width+1)*uint64(a.Search.Height-a.Height+1) > 1_000_000 {
 		return errors.New("visual search exceeds one million placements")

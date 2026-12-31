@@ -495,7 +495,7 @@ impl Automation {
                     editable,
                     actions,
                     handle: NodeHandle::os_path(path),
-                    password: under_password,
+                    secure: under_password,
                     source: None,
                     toggle_state,
                     focused: element.CachedHasKeyboardFocus().map_err(native)?.as_bool(),
@@ -896,7 +896,7 @@ fn act_in_background(
             }
             .ok()
             .filter(|p| {
-                !target.password && unsafe { p.CurrentIsReadOnly() }.is_ok_and(|r| !r.as_bool())
+                !target.secure && unsafe { p.CurrentIsReadOnly() }.is_ok_and(|r| !r.as_bool())
             })
             .ok_or_else(|| {
                 err(
@@ -1142,7 +1142,12 @@ fn act(
                     ));
                 }
                 input_guard::check(expected_input)?;
-                send(&events)?;
+                if let Err(failure) = send(&events) {
+                    // A partial insertion must not leave keys held down. The
+                    // second half of the events releases them all.
+                    let _released = send(&events[events.len() / 2..]);
+                    return Err(failure);
+                }
             }
         }
     }

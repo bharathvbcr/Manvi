@@ -17,23 +17,21 @@ func (*approvalChanged) Error() string { return "application state changed durin
 func semanticFingerprint(o Observation) [32]byte {
 	type semanticNode struct {
 		Role, Name, Identifier, Value string
-		Toggle                        string `json:",omitempty"`
 		HasValue, Enabled, Editable   bool
+		Toggle                        *string
+		Secure                        bool
 		Handle                        NodeHandle
 		Actions                       []string
 	}
 	nodes := make([]string, 0, len(o.Nodes))
 	for _, n := range o.Nodes {
-		v := semanticNode{Role: n.Role, Name: n.Name, Enabled: n.Enabled, Editable: n.Editable, Handle: n.Handle, Actions: append([]string(nil), n.Actions...)}
+		v := semanticNode{Role: n.Role, Name: n.Name, Enabled: n.Enabled, Editable: n.Editable, Handle: n.Handle, Toggle: n.ToggleState, Secure: n.Secure, Actions: append([]string(nil), n.Actions...)}
 		if n.Identifier != nil {
 			v.Identifier = *n.Identifier
 		}
 		if n.Value != nil {
 			v.HasValue = true
 			v.Value = *n.Value
-		}
-		if n.ToggleState != nil {
-			v.Toggle = *n.ToggleState
 		}
 		sort.Strings(v.Actions)
 		raw, err := json.Marshal(v)

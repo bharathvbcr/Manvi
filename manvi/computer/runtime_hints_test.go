@@ -3,11 +3,10 @@ package computer
 import (
 	"context"
 	"encoding/json"
+	"github.com/bharathvbcr/Manvi/manvi/workflow"
 	"slices"
 	"testing"
 	"time"
-
-	"github.com/bharathvbcr/Manvi/manvi/workflow"
 )
 
 func TestRuntimeHintsReorderLadderAndResolveFirstTriedRung(t *testing.T) {
@@ -79,8 +78,8 @@ func TestRuntimeHintsReorderLadderAndResolveFirstTriedRung(t *testing.T) {
 	for _, rec := range records {
 		if rec.Kind == "observation" && rec.Target == "search_btn" {
 			foundHit = true
-			if rec.StrategyIndex != 1 {
-				t.Fatalf("expected the compiled index of the rung, got %d", rec.StrategyIndex)
+			if rec.StrategyIndex != 0 {
+				t.Fatalf("expected reordered rung to resolve at tried index 0, got %d", rec.StrategyIndex)
 			}
 			if !slices.Equal(rec.LadderOrder, []int{1, 0}) {
 				t.Fatalf("expected ladder order [1 0], got %v", rec.LadderOrder)
@@ -162,7 +161,7 @@ func (d *autoRecoveryDesktop) Observe(ctx context.Context, s Session) (Observati
 	status := "Ready"
 	obs := ownedObservation(d.baseObs)
 	obs.Epoch = s.Epoch
-	obs.Surface = s.EffectiveSurface()
+	obs.Surface = s.Surface
 	if !d.dismissed {
 		obs.ID = "obs-blocked"
 		obs.Nodes = []Node{
@@ -269,6 +268,46 @@ func TestRuntimeAutoRecoveryExecutesWithoutPausing(t *testing.T) {
 	}
 }
 
+func TestRuntimeAutoRecoveryNeverRunsWhereTheModePostsNoInput(t *testing.T) {
+	obs := observationFixture(t)
+	obs.Nodes = []Node{{ID: "dismiss", Role: "button", Name: "Dismiss", Enabled: true}}
+	obs.ID = "obs-blocked"
+	for _, tc := range []struct {
+		mode SessionMode
+		kind string
+		want bool
+	}{
+		{ModeDryRun, "press", false}, {ModeGuide, "press", false},
+		{ModeBackground, "click", false}, {ModeBackground, "press", true}, {ModeDrive, "click", true},
+	} {
+		d := &autoRecoveryDesktop{baseObs: obs}
+		var stages []string
+		opts := RunOptions{Desktop: d, Mode: tc.mode, OnRecord: func(r Record) error { stages = append(stages, r.Kind); return nil },
+			Hints: &RuntimeHints{AutoRecoveries: []RuntimeRecoveryRule{{ID: "r", ActionKind: tc.kind, Target: Selector{Name: "Dismiss"}, Max: 1}}}}
+		s := Session{ID: "s", RunID: "run", Epoch: 1, Surface: obs.Surface, Mode: tc.mode}
+		opts.autoTracker = &autoRecoveryTracker{}
+		got, err := tryRuntimeAutoRecovery(t.Context(), opts, s, obs, workflow.Command{})
+		if err != nil || got != tc.want || d.dismissed != tc.want {
+			t.Errorf("%s %s: recovered=%v dispatched=%v err=%v, want %v", tc.mode, tc.kind, got, d.dismissed, err, tc.want)
+		}
+		if tc.want && !slices.Equal(stages, []string{"action_started", "receipt"}) {
+			t.Errorf("%s %s: records %v", tc.mode, tc.kind, stages)
+		}
+	}
+}
+
+func TestLadderHintsSkipFallbacksTheDesktopCannotJudge(t *testing.T) {
+	hints := &RuntimeHints{FallbackSelectors: map[string][]workflow.Selector{"go": {
+		{Backend: &workflow.BackendSelector{Kind: "dom", Locator: "#go"}, Name: "Go"},
+		{Strategies: []workflow.Selector{{Name: "Go"}}},
+	}}}
+	target := workflow.Selector{Name: "Go"}
+	ladder, _ := orderedLadder("go", target, workflow.Step{Kind: "press", Effect: "read"}, hints)
+	if len(ladder) != 1 {
+		t.Fatalf("ladder = %+v", ladder)
+	}
+}
+
 func hintRun(t *testing.T, target workflow.Selector, d Desktop, base Observation, change func(*RunOptions)) (workflow.State, []Record) {
 	t.Helper()
 	raw, err := json.Marshal(workflow.Capability{
@@ -343,7 +382,7 @@ func TestRuntimeHintFallbackIsRecordedAndReplays(t *testing.T) {
 	for _, rec := range records {
 		if rec.Kind == "event" && rec.Event.Kind == "observed" {
 			o := rec.Event.Observation
-			if o.StrategyIndex != 2 || o.Fallback == nil || !slices.Equal(o.Fallback.NativePath, []uint32{0, 3}) {
+			if o.StrategyIndex != 1 || o.LadderRung == nil || *o.LadderRung != 2 || o.Fallback == nil || !slices.Equal(o.Fallback.NativePath, []uint32{0, 3}) {
 				t.Fatalf("event = %+v", o)
 			}
 			return

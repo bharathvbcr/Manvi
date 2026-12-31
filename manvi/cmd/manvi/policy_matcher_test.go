@@ -6,12 +6,11 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 )
 
-// fnmatch is the matcher this command's own gate decides with (DevCouncil's
-// docs/gusset-candidates.md): a nil Matcher is fnmatch. Only manvi serve's host
-// gates ask the linked engine. The gate used to be
-// handed the Gusset engine in a cgo build, which answered the same questions
-// about twice as slowly and could refuse a decision under
-// path.engine_unavailable.
+// The command-line gate decides with fnmatch (DevCouncil's
+// docs/gusset-candidates.md): a nil Matcher is fnmatch. Only `manvi serve` hands
+// its host gates the Gusset engine; this one used to be handed it in a cgo build,
+// which answered the same questions about twice as slowly and could refuse a
+// decision under path.engine_unavailable.
 func TestBuildGateDecidesWithFnmatch(t *testing.T) {
 	cleanup := setProjectRootForTest(t.TempDir())
 	defer cleanup()

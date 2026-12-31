@@ -1,23 +1,28 @@
 //! The guide highlight on Windows: a layered topmost window that input passes
 //! through and captures leave out.
-use desktop_core::{Bounds, DesktopError, OverlaySurface, Result, err, serve_overlay};
+use desktop_core::{
+    Bounds, DesktopError, OverlayFrame, OverlaySurface, Result, err, serve_overlay,
+};
+use std::mem::size_of;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM},
         Graphics::Gdi::{
             CreatePen, CreateSolidBrush, DT_NOPREFIX, DT_SINGLELINE, DeleteObject, DrawTextW,
-            FillRect, GetDC, GetStockObject, NULL_BRUSH, PS_INSIDEFRAME, Rectangle, ReleaseDC,
+            FillRect, GetDC, GetMonitorInfoW, GetStockObject, MONITOR_DEFAULTTONEAREST,
+            MONITORINFO, MonitorFromRect, NULL_BRUSH, PS_INSIDEFRAME, Rectangle, ReleaseDC,
             SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         UI::{
             HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
-                GetClassNameW, GetWindowLongPtrW, HWND_TOPMOST, LWA_COLORKEY, MSG, PM_REMOVE,
-                PeekMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-                SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos,
-                WDA_EXCLUDEFROMCAPTURE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+                GetClassNameW, GetSystemMetrics, GetWindowLongPtrW, HWND_TOPMOST, LWA_COLORKEY,
+                MSG, PM_REMOVE, PeekMessageW, RegisterClassW, SM_CYVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes,
+                SetWindowDisplayAffinity, SetWindowPos, WDA_EXCLUDEFROMCAPTURE, WNDCLASSW,
+                WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                WS_EX_TRANSPARENT, WS_POPUP,
             },
         },
     },
@@ -28,7 +33,6 @@ const CLASS_NAME: PCWSTR = w!("ManviGuideOverlay");
 const LABEL_HEIGHT: i32 = 22;
 /// Painted where the window is to be see-through.
 const COLOR_KEY: COLORREF = COLORREF(0x00FF_00FF);
-const AMBER: COLORREF = COLORREF(0x0000_B3FF);
 
 fn native(e: windows::core::Error) -> DesktopError {
     err("native_api", e.to_string())
@@ -53,6 +57,32 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// The top and bottom of the monitor that shows most of `bounds`. A monitor above
+/// the primary one has negative coordinates.
+fn monitor_span(bounds: &Bounds) -> (i32, i32) {
+    let rect = RECT {
+        left: bounds.x.round() as i32,
+        top: bounds.y.round() as i32,
+        right: (bounds.x + bounds.width).round() as i32,
+        bottom: (bounds.y + bounds.height).round() as i32,
+    };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    unsafe {
+        let monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return (info.rcMonitor.top, info.rcMonitor.bottom);
+        }
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        (
+            top,
+            top.saturating_add(GetSystemMetrics(SM_CYVIRTUALSCREEN)),
+        )
+    }
 }
 
 struct LayeredOverlay {
@@ -97,16 +127,27 @@ impl LayeredOverlay {
         }
     }
 
-    fn show(&self, bounds: Bounds, label: &str) -> Result<()> {
-        let label_height = if label.is_empty() { 0 } else { LABEL_HEIGHT };
-        let width = bounds.width.round().max(4.0) as i32;
-        let height = bounds.height.round().max(4.0) as i32 + label_height;
+    fn show(&self, frame: &OverlayFrame) -> Result<()> {
+        let [r, g, b] = frame.rgb.map(u32::from);
+        let mut tint = COLORREF(b << 16 | g << 8 | r);
+        if tint == COLOR_KEY {
+            // The mark itself would be see-through.
+            tint = COLORREF(0x00FE_00FF);
+        }
+        let ink = COLORREF(if frame.dark_ink() {
+            0x0011_1111
+        } else {
+            0x00FF_FFFF
+        });
+        let (screen_top, screen_bottom) = monitor_span(&frame.bounds);
+        let layout = frame.layout(LABEL_HEIGHT, screen_top, screen_bottom);
+        let (width, height) = (layout.width, layout.height);
         unsafe {
             SetWindowPos(
                 self.window,
                 Some(HWND_TOPMOST),
-                bounds.x.round() as i32,
-                bounds.y.round() as i32 - label_height,
+                layout.x,
+                layout.y,
                 width,
                 height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -130,24 +171,25 @@ impl LayeredOverlay {
             fill(all, COLOR_KEY);
             // Without the null brush the frame would be filled in, and hide the
             // control it points at.
-            let pen = CreatePen(PS_INSIDEFRAME, 3, AMBER);
+            let pen = CreatePen(PS_INSIDEFRAME, 3, tint);
             let old_pen = SelectObject(dc, pen.into());
             let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-            let _drawn = Rectangle(dc, 0, label_height, width, height);
+            let _drawn = Rectangle(dc, 0, layout.box_y, width, layout.box_y + layout.box_height);
             SelectObject(dc, old_brush);
             SelectObject(dc, old_pen);
             let _deleted = DeleteObject(pen.into());
-            if label_height > 0 {
+            if layout.label_height > 0 {
                 let mut bar = RECT {
-                    bottom: label_height,
+                    top: layout.label_y,
+                    bottom: layout.label_y + layout.label_height,
                     ..all
                 };
-                fill(bar, AMBER);
+                fill(bar, tint);
                 SetBkMode(dc, TRANSPARENT);
-                SetTextColor(dc, COLORREF(0x0011_1111));
+                SetTextColor(dc, ink);
                 bar.left = 4;
-                bar.top = 2;
-                let mut text: Vec<u16> = label.encode_utf16().take(128).collect();
+                bar.top += 2;
+                let mut text: Vec<u16> = frame.label.encode_utf16().take(128).collect();
                 DrawTextW(dc, &mut text, &mut bar, DT_NOPREFIX | DT_SINGLELINE);
             }
             ReleaseDC(Some(self.window), dc);
@@ -166,12 +208,12 @@ impl Drop for LayeredOverlay {
 struct Surface(Option<LayeredOverlay>);
 
 impl OverlaySurface for Surface {
-    fn show(&mut self, bounds: Bounds, label: &str) -> Result<()> {
+    fn show(&mut self, frame: &OverlayFrame) -> Result<()> {
         if self.0.is_none() {
             self.0 = Some(LayeredOverlay::new()?);
         }
         match &self.0 {
-            Some(overlay) => overlay.show(bounds, label),
+            Some(overlay) => overlay.show(frame),
             None => Ok(()),
         }
     }

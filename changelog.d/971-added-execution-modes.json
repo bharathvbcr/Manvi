@@ -1,9 +1,10 @@
 {
   "kind": "added",
   "consumers": [
+    "jarvis",
     "cli",
     "serve"
   ],
-  "summary": "A run's mode also accepts `dry-run` and any letter case, a mode a person leaves out means a dry run (`ParseExecutionMode`), rehearsed and guided steps are recorded as `planned_action`, and a background run refuses clicks and key chords before it asks the broker.",
+  "summary": "`computer.ExecutionMode` is another name for `SessionMode`. A run's mode also accepts `dry-run` and any letter case and is always written `dry_run`, a mode a person leaves out means a dry run (`ParseExecutionMode`), rehearsed and guided steps are recorded as `planned_action`, and a background run refuses clicks and key chords before it asks the broker.",
   "pr": 971
 }

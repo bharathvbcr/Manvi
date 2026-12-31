@@ -2051,7 +2051,7 @@ func (s *Server) evaluateHostWrite(
 // policyMatcher returns the pattern matcher for host policy gates. On
 // cgo-enabled Unix builds this is the linked Gusset engine (draining its Rust
 // log ring to diagnostics on error); on !cgo or Windows builds it is nil so
-// policy gates fall back to Go fnmatch.
+// policy gates ask Go fnmatch.
 func (s *Server) policyMatcher() policy.Matcher {
 	if s.matcher != nil {
 		return s.matcher

@@ -11,6 +11,7 @@
         "height": 40
       },
       "label": "Click",
+      "color": "#2563EB",
       "duration_ms": 1500
     },
     {
@@ -288,7 +289,7 @@
           1
         ]
       },
-      "password": true,
+      "secure": true,
       "source": "ocr_text",
       "toggle_state": "mixed",
       "focused": true
@@ -365,7 +366,7 @@
               1
             ]
           },
-          "password": true,
+          "secure": true,
           "source": "ocr_text",
           "toggle_state": "mixed",
           "focused": true

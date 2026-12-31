@@ -1,6 +1,7 @@
 {
   "kind": "added",
   "consumers": [
+    "jarvis",
     "cli",
     "serve"
   ],
