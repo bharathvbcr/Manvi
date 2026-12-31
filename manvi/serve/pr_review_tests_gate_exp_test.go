@@ -416,7 +416,7 @@ func TestPlanPrivateCopyExcludesIgnoredBuildOutputDirs(t *testing.T) {
 	write("deps/lib.txt", "installed")
 	write("node_modules/pkg/index.js", "installed")
 
-	names, private, err := planPrivateCopy(t.Context(), root, root)
+	names, private, err := planPrivateCopy(t.Context(), root, root, false)
 	if err != nil {
 		t.Fatalf("planPrivateCopy: %v", err)
 	}

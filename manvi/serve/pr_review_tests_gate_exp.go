@@ -166,6 +166,14 @@ func runsTests(program string, argv []string) bool {
 	return program == "pytest"
 }
 
+// ranNoTest reports whether a test command ended well without running a test.
+func ranNoTest(program string, argv []string, exitCode int, output string) bool {
+	if program == "pytest" && exitCode == 5 { // pytest's own status for "no tests collected"
+		return true
+	}
+	return exitCode == 0 && runsTests(program, argv) && !testsRan(program, output)
+}
+
 // testsRan reports whether the output of a command that exited 0 shows a test.
 func testsRan(program, output string) bool {
 	output = gatePatterns().ansiCodes.ReplaceAllString(output, "")
@@ -185,14 +193,13 @@ func testsRan(program, output string) bool {
 // differs from root when an auto-fix worktree stands in for the reviewed
 // checkout. A command that exits 0 without running a test has not run.
 func affectedTestsGateRunner(root, at string) PRVerifyCmdRunner {
-	return privateCopyVerifyRunner(root, at, true)
+	return privateCopyVerifyRunner(root, at, verifyRunOptions{testsMustRun: true})
 }
 
 // privateCopyVerifyRunner executes a verification command inside a bubblewrap
 // private in-memory copy of root mounted at at, keeping all host paths
-// read-only. When requireTestsRan is true, test-runner commands that exit 0
-// without running a test are reported as not_run.
-func privateCopyVerifyRunner(root, at string, requireTestsRan bool) PRVerifyCmdRunner {
+// read-only.
+func privateCopyVerifyRunner(root, at string, opts verifyRunOptions) PRVerifyCmdRunner {
 	return func(ctx context.Context, dir string, argv []string, timeout time.Duration) PRVerifyCmdResult {
 		notRun := func(err error) PRVerifyCmdResult { return PRVerifyCmdResult{ExitCode: -1, Err: err} }
 		if len(argv) == 0 {
@@ -231,7 +238,7 @@ func privateCopyVerifyRunner(root, at string, requireTestsRan bool) PRVerifyCmdR
 		if err != nil {
 			return notRun(err)
 		}
-		names, private, err := planPrivateCopy(ctx, root, at)
+		names, private, err := planPrivateCopy(ctx, root, at, opts.showBuildOutputs)
 		if err != nil {
 			return notRun(fmt.Errorf("plan the private copy: %w", err))
 		}
@@ -264,8 +271,11 @@ func privateCopyVerifyRunner(root, at string, requireTestsRan bool) PRVerifyCmdR
 		cmd.ExtraFiles = append(cmd.ExtraFiles, wrapped.ExtraFiles...)
 		proc.ConfigureGroup(cmd)
 		cmd.Dir = at
-		workInCopy := filepath.Join(at, filepath.FromSlash(rel))
-		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), affectedTestsGateBuildEnv(workInCopy)...)
+		buildIn := filepath.Join(at, filepath.FromSlash(rel))
+		if slices.Contains(private.Keep, path.Join(filepath.ToSlash(rel), "target")) {
+			buildIn = "" // the checkout's own target is shown read-only, so cargo builds elsewhere
+		}
+		cmd.Env = append(sandbox.SanitizedSandboxEnv(prVerifyAllowlistedEnv()), affectedTestsGateBuildEnv(buildIn)...)
 		archive, writer := io.Pipe()
 		copied := make(chan error, 1)
 		go func() {
@@ -293,11 +303,9 @@ func privateCopyVerifyRunner(root, at string, requireTestsRan bool) PRVerifyCmdR
 			res.ExitCode, res.Err = -1, copyErr
 		case res.ExitCode == affectedTestsGateCopyFailed:
 			res.ExitCode, res.Err = -1, fmt.Errorf("the tests could not be started: %s", res.Output)
-		case requireTestsRan && program == "pytest" && res.ExitCode == 5: // pytest's own status for "no tests collected"
-			res.ExitCode, res.Err = -1, errNoTestRan
 		case classifyVerifyBuildNotReady(program, res.ExitCode, output) != nil:
 			res.ExitCode, res.Err = -1, classifyVerifyBuildNotReady(program, res.ExitCode, output)
-		case requireTestsRan && res.ExitCode == 0 && err == nil && runsTests(program, argv) && !testsRan(program, output):
+		case opts.testsMustRun && ranNoTest(program, argv, res.ExitCode, output):
 			res.ExitCode, res.Err = -1, errNoTestRan
 		}
 		return res
@@ -395,7 +403,11 @@ func isCommandMadeDir(base string) bool {
 // finds, and what is shown in place from at: its git metadata and whatever git
 // ignores there, which is where dependencies are installed. Links are never
 // bound, since one could point at something the sandbox masks.
-func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.PrivateCopy, error) {
+//
+// An ignored build output is left out, so that the command starts without one,
+// unless showOutputs asks for it. It is then copied, for a command that builds
+// again has to replace it, or shown read-only when it is too large for memory.
+func planPrivateCopy(ctx context.Context, root, at string, showOutputs bool) ([]string, *sandbox.PrivateCopy, error) {
 	secretFiles, secretDirs, err := sandbox.FindSecretPaths(ctx, root, nil)
 	if err != nil {
 		return nil, nil, err
@@ -450,10 +462,17 @@ func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.P
 	if root != at {
 		out.Hide = []string{root}
 	}
+	outputs := buildOutputBudget{files: affectedTestsGateMaxFiles, bytes: buildOutputsMaxBytes}
 	for rel := range strings.SplitSeq(".git\x00"+string(ignored), "\x00") {
 		rel = strings.TrimSuffix(rel, "/")
-		if isIgnoredBuildOutputDir(path.Base(rel)) {
-			continue // empty, or generated output the command makes/replaces for itself
+		if base := path.Base(rel); isIgnoredBuildOutputDir(base) {
+			if !showOutputs || root != at || base == "." || base == ".devmap" {
+				continue // empty, or generated output the command makes/replaces for itself
+			}
+			if copied, ok := outputs.take(root, rel, secret); ok {
+				names = append(names, copied...)
+				continue
+			}
 		}
 		info, err := os.Lstat(filepath.Join(at, filepath.FromSlash(rel)))
 		if err != nil || (!info.IsDir() && !info.Mode().IsRegular()) || seen[rel] {
@@ -469,6 +488,59 @@ func planPrivateCopy(ctx context.Context, root, at string) ([]string, *sandbox.P
 		}
 	}
 	return names, out, nil
+}
+
+// buildOutputsMaxBytes bounds the build outputs copied into the sandbox's
+// memory-backed checkout.
+const buildOutputsMaxBytes = 256 << 20
+
+// buildOutputBudget is how much more build output one private copy may hold.
+type buildOutputBudget struct {
+	files int
+	bytes int64
+}
+
+// take lists the build output at rel for copying and pays for it. It takes all
+// of it but the secrets, or nothing: what does not fit, cannot be read, or holds
+// a repository of its own, whose metadata only a mount keeps apart, is left to
+// be shown in place.
+func (b *buildOutputBudget) take(root, rel string, secret func(rel string) bool) ([]string, bool) {
+	left := *b
+	var names []string
+	err := filepath.WalkDir(filepath.Join(root, filepath.FromSlash(rel)), func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		name = filepath.ToSlash(name)
+		if secret(name) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() {
+			left.bytes -= info.Size()
+		}
+		left.files--
+		if left.files < 0 || left.bytes < 0 || d.Name() == ".git" {
+			return errors.New("not copied")
+		}
+		names = append(names, name)
+		return nil
+	})
+	if err != nil {
+		return nil, false
+	}
+	*b = left
+	return names, true
 }
 
 // planPrivateCopyNonGit plans a private copy for a checkout directory without

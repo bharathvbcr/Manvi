@@ -258,17 +258,35 @@ func removeVerifyTemp(dir string) {
 // writable /tmp caches under bubblewrap, read-only host paths, deny-all
 // network egress, auto-discovered secret hides), strips credentials from the
 // child environment, and bounds execution with a capped process-group timeout.
-// Fails closed if containment is unavailable.
+// Fails closed if containment is unavailable. It runs affected tests: a test
+// command that exits 0 without running a test has not run.
 func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
+	return containedVerifyRunner(root, verifyRunOptions{testsMustRun: true})
+}
+
+// requiredCheckRunnerForRoot is the same for the checks an operator named. Those
+// may read what an earlier build left in an ignored directory, and their exit
+// status is the answer: `cargo test --no-run` passes when it exits 0.
+func requiredCheckRunnerForRoot(root string) PRVerifyCmdRunner {
+	return containedVerifyRunner(root, verifyRunOptions{testsMustRun: affectedTestsGateOn(), showBuildOutputs: true})
+}
+
+// verifyRunOptions is how an affected test and a required check differ.
+type verifyRunOptions struct {
+	testsMustRun     bool // a test command that exits 0 having run no test is not run
+	showBuildOutputs bool // the command sees the git-ignored build outputs of the checkout
+}
+
+func containedVerifyRunner(root string, opts verifyRunOptions) PRVerifyCmdRunner {
 	if affectedTestsGateOn() {
-		return affectedTestsGateRunner(root, root)
+		return privateCopyVerifyRunner(root, root, opts)
 	}
 	return func(ctx context.Context, dir string, argv []string, timeout time.Duration) PRVerifyCmdResult {
 		if len(argv) == 0 {
 			return PRVerifyCmdResult{ExitCode: -1, Err: errors.New("empty command")}
 		}
 		if prVerifyProbeContainment(ctx).Backend == sandbox.ContainmentBackendBwrap {
-			return privateCopyVerifyRunner(root, root, false)(ctx, dir, argv, timeout)
+			return privateCopyVerifyRunner(root, root, opts)(ctx, dir, argv, timeout)
 		}
 		if timeout <= 0 {
 			timeout = defaultPRVerifyCheckTimeout
@@ -345,6 +363,9 @@ func defaultPRVerifyCmdRunnerForRoot(root string) PRVerifyCmdRunner {
 		if notReadyErr := classifyVerifyBuildNotReady(program, exitCode, output); notReadyErr != nil {
 			exitCode = -1
 			err = notReadyErr
+		} else if opts.testsMustRun && ranNoTest(program, argv, exitCode, output) {
+			exitCode = -1
+			err = errNoTestRan
 		}
 		return PRVerifyCmdResult{
 			ExitCode:   exitCode,
@@ -603,9 +624,9 @@ func (m *PRReviewModule) runPRVerificationChecks(
 	changed ...string,
 ) PRReviewVerification {
 	execAllowed := m.Deps.AllowVerificationExec || m.Deps.RunVerificationCmd != nil
-	runner := m.Deps.RunVerificationCmd
+	runner, checkRunner := m.Deps.RunVerificationCmd, m.Deps.RunVerificationCmd
 	if runner == nil {
-		runner = defaultPRVerifyCmdRunnerForRoot(root)
+		runner, checkRunner = defaultPRVerifyCmdRunnerForRoot(root), requiredCheckRunnerForRoot(root)
 	}
 
 	var checks []PRVerificationCheck
@@ -684,7 +705,7 @@ func (m *PRReviewModule) runPRVerificationChecks(
 			})
 			continue
 		}
-		checks = append(checks, runOneRequiredCheck(ctx, root, rc, runner))
+		checks = append(checks, runOneRequiredCheck(ctx, root, rc, checkRunner))
 	}
 
 	// 4. Record dcgrep tool unavailability when explicitly configured/expected
