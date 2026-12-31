@@ -198,7 +198,7 @@ func TestEvaluateHostWriteFailsClosedOnPoisonedHandle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("gusset.Open: %v", err)
 	}
-	defer h.Close()
+	defer func() { _ = h.Close() }()
 
 	_, panicErr := h.Call(ctx, nil)
 	if !errors.Is(panicErr, gusset.ErrPanic) {

@@ -547,7 +547,11 @@ func TestPRReviewKeepsTheProvidersPrices(t *testing.T) {
 	if rpcErr != nil {
 		t.Fatalf("handleReviewPR: %+v", rpcErr)
 	}
-	b := out.(PRReviewResult).Budget
+	res, ok := out.(PRReviewResult)
+	if !ok {
+		t.Fatalf("result is %T", out)
+	}
+	b := res.Budget
 	tokens := int64(b.InputTokens + b.OutputTokens + b.CacheReadTokens + b.CacheWriteTokens)
 	if tokens == 0 || b.SettledNanoUSD != rate*tokens {
 		t.Fatalf("%d tokens settled at %d nano-USD, want %d each", tokens, b.SettledNanoUSD, rate)

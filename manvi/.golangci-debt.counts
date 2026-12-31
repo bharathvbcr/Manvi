@@ -179,7 +179,7 @@
 # same); each line records the maximum. nilaway, whose ceiling lives in
 # verify.sh, measures 226 on linux (225 on darwin) and stays at 226.
 bodyclose 18
-contextcheck 73
+contextcheck 72
 errcheck 177
 errorlint 26
 forcetypeassert 165
@@ -192,12 +192,12 @@ forcetypeassert 165
 # findings and pty_darwin_test.go had one, so a count measured on darwin
 # failed the Ubuntu job by one. Do not lower this number from a darwin-only
 # recount that still includes those lines.
-gosec 573
+gosec 571
 # nilerr 6 -> 0 (2026-12-24): two defects fixed (gemini stripThoughtSummary,
 # readPipedPrompt), four deliberate nil returns marked //nolint:nilerr with the
 # reason. Measured 0 on GOOS=linux CGO_ENABLED=0 and 1 and GOOS=darwin
 # CGO_ENABLED=0.
 nilerr 0
-noctx 74
+noctx 73
 staticcheck 76
 wastedassign 8
