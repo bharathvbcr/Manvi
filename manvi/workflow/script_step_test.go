@@ -65,6 +65,16 @@ func TestCompileScriptStepsValidation(t *testing.T) {
 		}
 	})
 
+	for _, root := range []string{`C:\work`, "d:/work/repo", `/tmp/a\..b`} {
+		raw := baseScriptCapability([]Step{
+			{ID: "s1", Kind: "run_command", Effect: "read", Root: root, Command: "echo hi", Next: "ok"},
+			{ID: "ok", Kind: "conclude", Outcome: "done"},
+		})
+		if _, err := Compile(raw); err != nil {
+			t.Errorf("absolute root %q: %v", root, err)
+		}
+	}
+
 	cases := []struct {
 		name    string
 		step    Step
@@ -84,6 +94,21 @@ func TestCompileScriptStepsValidation(t *testing.T) {
 			name:    "traversal_root_fails_closed",
 			step:    Step{ID: "s1", Kind: "run_command", Effect: "read", Root: "/tmp/../etc", Command: "echo hi", Next: "ok"},
 			wantErr: "parent directory traversal",
+		},
+		{
+			name:    "windows_traversal_root_fails_closed",
+			step:    Step{ID: "s1", Kind: "run_command", Effect: "read", Root: `C:\work\..\Windows`, Command: "echo hi", Next: "ok"},
+			wantErr: "parent directory traversal",
+		},
+		{
+			name:    "drive_relative_root_fails_closed",
+			step:    Step{ID: "s1", Kind: "run_command", Effect: "read", Root: "C:work", Command: "echo hi", Next: "ok"},
+			wantErr: "root must be an absolute path",
+		},
+		{
+			name:    "rootless_windows_root_fails_closed",
+			step:    Step{ID: "s1", Kind: "run_command", Effect: "read", Root: `\work`, Command: "echo hi", Next: "ok"},
+			wantErr: "root must be an absolute path",
 		},
 		{
 			name:    "missing_effect_fails_closed",
